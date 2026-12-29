@@ -70,22 +70,202 @@
   ;; file work still run on the dirty I/O pool.
   (def- node-workers () -> str "ALIEN_ACR_WORKERS=2")
 
-  ;; Create a node data directory (mode 0700) and, best effort, mark it no-copy-on-write so that the WAL and
-  ;; checkpoints created inside skip CoW and compression on btrfs (the usual database setting there; fdatasync
-  ;; semantics are unchanged, WAL frames keep their own CRC32C); elsewhere the chattr simply fails and is ignored.
-  (def- prep-dir ((dir str)) -> bool (!exec !try)
-    (let* ((_m (xa-try (lambda () (sys-exec (list "mkdir" "-p" "-m" "700" dir) "")))) (_c (xa-try (lambda () (sys-exec (list "chattr" "+C" dir) ""))))) t))
+  ;; True when a segment of path from byte i on is "." or "..".
+  (def- dot-seg-p ((path str) (i i64)) -> bool
+    (let* ((j (string-find path "/" i)) (seg (sub path i (if (fx< j 0) (len path) j))))
+      (cond ((or (equal seg ".") (equal seg "..")) t) ((fx< j 0) nil) (t (dot-seg-p path (fx+ j 1))))))
 
-  ;; Spawn one node under a hard 900 s kill timeout and parse its "READY <pid> <port>" banner.
-  (def- spawn-node ((exe str) (gid i64) (rep i64) (args (list str)) (primary bool)) -> (? DanProc) (!exec !try)
-    (match (res/from-try (xa-try (lambda () -> i64 (let ((_d (prep-dir (nth 2 args))))
-                                                     (proc-spawn (append (list "env" (node-workers) "timeout" "-s" "KILL" "900" exe "--call" "main" "--" "--dan-node") args))))))
-      ((res/Err _) nil)
-      ((res/Ok h)
-       (let* ((line (proc-read-line h)) (ws (if (null line) nil (words line))))
-         (if (and (or (fx= (len ws) 3) (fx= (len ws) 4)) (equal (car ws) "READY"))
-           (make-danproc gid rep (int (nth 2 ws)) (nth 1 ws) h (put-port args (int (nth 2 ws))) primary (if (fx= (len ws) 4) (int (nth 3 ws)) 0))
-           (let ((_ (xa-try (lambda () (proc-wait h))))) nil))))))
+  ;; Last non-slash index of path from i down to 0 (keeping index 0 even if '/').
+  (def- last-non-slash ((path str) (i i64)) -> i64
+    (if (and (fx> i 0) (fx= (byte path i) 47)) (last-non-slash path (fx- i 1)) i))
+
+  ;; Path without trailing slashes (keeping "/" itself), so symlink checks judge the entry itself.
+  (def- trim-slashes ((path str)) -> str
+    (let ((n (len path)))
+      (if (fx<= n 1) path
+        (let ((end (last-non-slash path (fx- n 1))))
+          (if (fx= end (fx- n 1)) path (sub path 0 (fx+ end 1)))))))
+
+  ;; Scan back from i for the last '/' in a trimmed path.
+  (def- parent-at ((dir str) (i i64)) -> str
+    (cond ((fx< i 0) ".") ((fx= (byte dir i) 47) (if (fx= i 0) "/" (trim-slashes (sub dir 0 i)))) (t (parent-at dir (fx- i 1)))))
+
+  ;; Parent directory of a trimmed path ("/" for "/foo", "." for "foo").
+  (def- parent-dir ((dir str)) -> str (parent-at dir (fx- (len dir) 1)))
+
+  ;; Strip one trailing newline from s.
+  (def- trim-nl ((s str)) -> str
+    (let ((n (len s))) (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s)))
+
+  ;; True when every byte of s from i on is an ASCII decimal digit.
+  (def- digits-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (let ((c (byte s i))) (and (fx>= c 48) (fx<= c 57) (digits-p s (fx+ i 1))))))
+
+  ;; Decimal integer of s when it has 1..max-len ASCII digits, else -1.
+  (def- parse-dec ((s str) (max-len i64)) -> i64
+    (if (and (fx>= (len s) 1) (fx<= (len s) max-len) (digits-p s 0)) (int s) -1))
+
+  ;; POSIX shell helper (requires GNU stat -c) written as one literal to avoid runtime concatenation: creates missing
+  ;; parents/base/node dirs mode 0700 under umask 077 (EEXIST judged as existing), runs chk in a subshell with distinct
+  ;; names from mk, always checks the requested target, enters relative dirs via ./name (so "-" is safe), refuses
+  ;; root by device/inode, symlinks, non-directories, foreign owners, sticky dirs, mode & 022 writable dirs, and an
+  ;; existing base lacking u+rwx. Only base is never chmodded. Paths arrive only as positional args ($1=base, $2=node).
+  (def- prep-dir-script () -> str
+    "IFS=' \t\n'
+set -f
+unset -f mkdir stat id chmod cd pwd 2>/dev/null
+fail() { printf '%s' \"$1\"; exit 1; }
+umask 077 || fail 'cannot set umask 077'
+_me=$(id -u 2>/dev/null) || fail 'cannot determine current user id'
+chk() {
+(
+_d=$1; _ctight=$2
+[ -L \"$_d\" ] && fail \"data directory is a symlink: $_d\"
+[ -d \"$_d\" ] || fail \"data directory is not a directory: $_d\"
+case \"$_d\" in
+/*) _chk=$_d; _cd=$_d ;;
+*) _orig=$(pwd -P; printf x) || fail 'cannot determine working directory'; _orig=${_orig%??}; _chk=$_orig/$_d; _cd=./$_d ;;
+esac
+cd -P -- \"$_cd\" 2>/dev/null || fail \"cannot enter data directory: $_d\"
+[ ! -L \"$_chk\" ] && [ \"$_chk\" -ef . ] || fail \"data directory changed during check: $_d\"
+[ . -ef / ] && fail \"refusing root data directory: $_d\"
+_st=$(stat -c '%u:%04a' -- . 2>/dev/null) || fail \"cannot stat data directory: $_d\"
+_o=${_st%%:*}; _m=${_st#*:}
+[ \"$_o\" = \"$_me\" ] || fail \"data directory does not belong to the current user: $_d\"
+case \"$_m\" in [1357]???) fail \"data directory has sticky bit (shared directory): $_d\" ;; esac
+case \"$_m\" in ??[2367]?|???[2367])
+if [ \"$_ctight\" = 0 ]; then fail \"data directory is writable by group or others: $_d (check mtls.cfg, then chmod 0700 $_d)\"
+else fail \"data directory is writable by group or others: $_d (chmod 0700 $_d)\"; fi ;;
+esac
+if [ \"$_ctight\" = 0 ]; then
+case \"$_m\" in ?[0-6]??) fail \"data directory does not give its owner full access: $_d (chmod 0700 $_d)\" ;; esac
+elif [ \"$_m\" != 0700 ]; then
+chmod -- u=rwx,go=,a-st . 2>/dev/null || fail \"cannot set mode 0700 on data directory: $_d\"
+[ ! -L \"$_chk\" ] && [ \"$_chk\" -ef . ] || fail \"data directory changed during check: $_d\"
+_st=$(stat -c '%u:%04a' -- . 2>/dev/null) || fail \"cannot stat data directory: $_d\"
+[ \"${_st%%:*}\" = \"$_me\" ] || fail \"data directory does not belong to the current user: $_d\"
+[ \"${_st#*:}\" = 0700 ] || fail \"data directory does not have mode 0700: $_d\"
+fi
+) || exit 1
+}
+mk() {
+_t=$1; _mtight=$2
+[ -L \"$_t\" ] && fail \"data directory is a symlink: $_t\"
+if [ ! -e \"$_t\" ]; then
+_cur=$_t; set --
+while [ ! -e \"$_cur\" ] && [ ! -L \"$_cur\" ]; do
+case \"$_cur\" in */*) _p=${_cur%/*}; [ -z \"$_p\" ] && _p=/ ;; *) _p=. ;; esac
+while [ \"$_p\" != / ] && [ \"$_p\" != . ] && [ \"${_p%/}\" != \"$_p\" ]; do _p=${_p%/}; done
+[ \"$_p\" = \"$_cur\" ] && break
+if [ ! -e \"$_p\" ] && [ ! -L \"$_p\" ]; then set -- \"$_p\" \"$@\"; fi
+_cur=$_p
+done
+for _x in \"$@\"; do
+if ! _err=$(mkdir -m 700 -- \"$_x\" 2>&1); then
+if [ -e \"$_x\" ] || [ -L \"$_x\" ]; then chk \"$_x\" 0
+else fail \"mkdir failed for $_x: $_err\"; fi
+else chk \"$_x\" 1; fi
+done
+if [ ! -e \"$_t\" ] && [ ! -L \"$_t\" ]; then
+if ! _err=$(mkdir -m 700 -- \"$_t\" 2>&1); then
+if [ -e \"$_t\" ] || [ -L \"$_t\" ]; then chk \"$_t\" \"$_mtight\"
+else fail \"mkdir failed for $_t: $_err\"; fi
+else chk \"$_t\" 1; return 0; fi
+fi
+fi
+chk \"$_t\" \"$_mtight\"
+}
+mk \"$1\" 0
+mk \"$2\" 1")
+
+  ;; Validate base and node data directory (requires GNU stat -c; macOS not tested). Only base and the node
+  ;; directory are judged; every directory above base must be trusted (as in docs/db.md for db.acr_dist_aql_alnr).
+  ;; Differs from sibling lib/db/acr_mods/acr_dist_aql_alnr.aln (base-open): prep-dir also refuses the caller's own
+  ;; sticky directories, and tightens an existing owned non-sticky non-writable node dir to 0700 because this library
+  ;; created it. An existing base is never chmodded and is refused if root, a symlink, not a directory, foreign-owned,
+  ;; sticky, group/other-writable, or lacking u+rwx. Best effort, mark the verified node dir no-copy-on-write.
+  (def- prep-dir ((dir str)) -> (res/Result bool str) (!exec !try)
+    (let ((d (trim-slashes dir)))
+      (cond ((fx= (len d) 0) (res/Err "data directory path is empty"))
+            ((dot-seg-p d 0) (res/Err (cat "data directory " d " has a . or .. path segment")))
+            (t (let ((b (parent-dir d)))
+                 (match (res/from-try (xa-try (lambda ()
+                                                (sys-exec (list "env" "-i" "PATH=/usr/bin:/bin" "/bin/sh" "-c" (prep-dir-script) "sh" b d) ""))))
+                   ((res/Err e) (res/Err (cat "data directory setup failed: " e)))
+                   ((res/Ok v)
+                    (if (not (fx= (car v) 0))
+                      (let ((msg (trim-nl (cadr v))))
+                        (res/Err (if (fx> (len msg) 0) msg (cat "data directory setup failed for " d))))
+                      (let* ((cd (if (and (fx> (len d) 0) (fx= (byte d 0) 45)) (cat "./" d) d))
+                             (_c (xa-try (lambda () (sys-exec (list "chattr" "+C" "--" cd) "")))))
+                        (res/Ok t))))))))))
+
+  ;; Kill the process group of a spawned handle (covering its timeout wrapper and node) and reap it.
+  (def- kill-and-reap-handle ((h i64)) -> bool (!exec !try)
+    (let* ((_k (xa-try (lambda () (proc-kill-pgrp h))))
+           (_w (xa-try (lambda () -> i64 (proc-wait h)))))
+      t))
+
+  ;; Kill the process group of every started handle (covering each timeout wrapper and node).
+  (def- kill-all-handles ((ps (list DanProc))) -> bool (!exec !try)
+    (if (null ps) t
+      (let ((_k (xa-try (lambda () (proc-kill-pgrp (danproc-handle (car ps)))))))
+        (kill-all-handles (cdr ps)))))
+
+  ;; Reap every started handle in ps.
+  (def- wait-all-handles ((ps (list DanProc))) -> bool (!exec !try)
+    (if (null ps) t
+      (let ((_w (xa-try (lambda () -> i64 (proc-wait (danproc-handle (car ps)))))))
+        (wait-all-handles (cdr ps)))))
+
+  ;; End and reap every process in ps by its process-group handle (never by matching command lines).
+  (def- kill-and-reap-all ((ps (list DanProc))) -> bool (!exec !try)
+    (let ((_k (kill-all-handles ps))) (wait-all-handles ps)))
+
+  ;; Parse and validate "READY <pid> <port> [tport]" (decimal pid 2..4194304, ports 1..65535); nil when malformed.
+  (def- parse-ready ((ws (list str)) (gid i64) (rep i64) (h i64) (args (list str)) (primary bool)) -> (? DanProc)
+    (if (and (or (fx= (len ws) 3) (fx= (len ws) 4)) (equal (car ws) "READY"))
+      (let* ((pid-n (parse-dec (nth 1 ws) 7))
+             (port-n (parse-dec (nth 2 ws) 5))
+             (tport-n (if (fx= (len ws) 4) (parse-dec (nth 3 ws) 5) 0))
+             (tport-ok (if (fx= (len ws) 4) (and (fx>= tport-n 1) (fx<= tport-n 65535)) t)))
+        (if (and (fx>= pid-n 2) (fx<= pid-n 4194304) (fx>= port-n 1) (fx<= port-n 65535) tport-ok)
+          (make-danproc gid rep port-n (str pid-n) h (put-port args port-n) primary tport-n)
+          nil))
+      nil))
+
+  ;; Spawn one node in its own process group under a hard 900 s kill timeout and parse its "READY <pid> <port>" banner.
+  ;; One xa-try guards read-line, line-length cap (256 B), words, parse-ready, and make-danproc, killing and reaping h on
+  ;; any failure or exception. proc-read-line has no deadline without adding !actors, so a silent child waits for 900 s.
+  (def- spawn-node ((exe str) (gid i64) (rep i64) (args (list str)) (primary bool)) -> (res/Result DanProc str) (!exec !try)
+    (match (prep-dir (nth 2 args))
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (match (res/from-try (xa-try (lambda () -> i64
+                                      (proc-spawn-pgrp (append (list "env" (node-workers) "timeout" "-s" "KILL" "900" exe "--call" "main" "--" "--dan-node") args)))))
+         ((res/Err e) (res/Err e))
+         ((res/Ok h)
+          (match (res/from-try (xa-try (lambda () -> (res/Result DanProc str)
+                                         (let ((line (proc-read-line h)))
+                                           (cond ((null line) (res/Err "node failed to start"))
+                                                 ((fx> (len line) 256)
+                                                  (res/Err (if (string-eq-at line 0 "FAIL ")
+                                                             (sub line 5 256)
+                                                             "node sent oversized startup line")))
+                                                 ((and (fx>= (len line) 5) (string-eq-at line 0 "FAIL "))
+                                                  (res/Err (sub line 5 (len line))))
+                                                 (t (let* ((ws (words line))
+                                                           (p (parse-ready ws gid rep h args primary)))
+                                                      (cond ((not (null p)) (res/Ok p))
+                                                            ((and (not (null ws)) (equal (car ws) "READY"))
+                                                             (res/Err "node sent invalid READY banner"))
+                                                            (t (res/Err "node failed to start"))))))))))
+            ((res/Err e) (let ((_ (kill-and-reap-handle h))) (res/Err (cat "node failed to start: " e))))
+            ((res/Ok r)
+             (match r
+               ((res/Ok p) (res/Ok p))
+               ((res/Err e) (let ((_ (kill-and-reap-handle h))) (res/Err e)))))))))))
 
   ;; Space-separated fields of a line (empty fields dropped).
   (def- words ((line str)) -> (list str) (words-from line 0 nil))
@@ -115,37 +295,66 @@
     (let* ((span (if hash (dn/dan-hash-max) (fx+ kmax 1))) (lo (fx/ (fx* g span) n)))
       (cons lo (cond ((fx< g (fx- n 1)) (fx- (fx/ (fx* (fx+ g 1) span) n) 1)) (hash (fx- (dn/dan-hash-max) 1)) (t (dbt/DB-I61-MAX))))))
 
-  ;; Launch followers 1..rf-1 of a group (empty acc on any failure is detected by the caller).
-  (def- launch-fols ((cl DanCluster) (g i64) (lo i64) (hi i64) (r i64) (acc (list DanProc))) -> (list DanProc) (!exec !try)
-    (if (fx>= r (dancluster-rf cl)) (reverse acc)
-      (let ((p (spawn-node (dancluster-exe cl) g r (node-args cl g r nil lo hi nil) nil)))
-        (if (null p) (error "follower launch failed") (launch-fols cl g lo hi (fx+ r 1) (cons p acc))))))
+  ;; Launch followers 1..rf-1 of a group, carrying already-started processes through any error or exception.
+  (def- launch-fols ((cl DanCluster) (g i64) (lo i64) (hi i64) (r i64) (acc (list DanProc)))
+      -> (res/Result (list DanProc) (pair (list DanProc) str)) (!exec !try)
+    (if (fx>= r (dancluster-rf cl)) (res/Ok (reverse acc))
+      (match (res/from-try (xa-try (lambda () -> (res/Result DanProc str)
+                                     (spawn-node (dancluster-exe cl) g r (node-args cl g r nil lo hi nil) nil))))
+        ((res/Err e) (res/Err (cons acc (cat "follower launch failed: " e))))
+        ((res/Ok sr)
+         (match sr
+           ((res/Err e) (res/Err (cons acc (cat "follower launch failed: " e))))
+           ((res/Ok p) (launch-fols cl g lo hi (fx+ r 1) (cons p acc))))))))
 
   ;; Ports of procs.
   (def- ports-of ((ps (list DanProc)) (acc (list i64))) -> (list i64)
     (if (null ps) (reverse acc) (ports-of (cdr ps) (cons (danproc-port (car ps)) acc))))
 
-  ;; Launch one replica group (followers first, then the primary attached to them).
-  (def- launch-group ((cl DanCluster) (g i64) (lo i64) (hi i64)) -> (list DanProc) (!exec !try)
-    (let* ((fs (launch-fols cl g lo hi 1 nil))
-           (p (spawn-node (dancluster-exe cl) g 0 (node-args cl g 0 t lo hi (ports-of fs nil)) t)))
-      (if (null p) (error "primary launch failed") (cons p fs))))
+  ;; Launch one replica group (followers first, then the primary), carrying started processes through any error or exception.
+  (def- launch-group ((cl DanCluster) (g i64) (lo i64) (hi i64))
+      -> (res/Result (list DanProc) (pair (list DanProc) str)) (!exec !try)
+    (match (launch-fols cl g lo hi 1 nil)
+      ((res/Err pe) (res/Err pe))
+      ((res/Ok fs)
+       (match (res/from-try (xa-try (lambda () -> (res/Result DanProc str)
+                                      (spawn-node (dancluster-exe cl) g 0 (node-args cl g 0 t lo hi (ports-of fs nil)) t))))
+         ((res/Err e) (res/Err (cons fs (cat "primary launch failed: " e))))
+         ((res/Ok sr)
+          (match sr
+            ((res/Err e) (res/Err (cons fs (cat "primary launch failed: " e))))
+            ((res/Ok p) (res/Ok (cons p fs)))))))))
 
-  ;; Launch groups g.. (spares beyond n start with an empty interval).
-  (def- launch-all ((cl DanCluster) (kmax i64) (n i64) (g i64) (total i64) (acc (list DanProc))) -> (list DanProc) (!exec !try)
-    (if (fx= g total) acc
-      (let* ((r (if (fx< g n) (group-range (dancluster-hash cl) kmax n g) (cons 1 0)))
-             (ps (launch-group cl g (car r) (cdr r))))
-        (launch-all cl kmax n (fx+ g 1) total (append acc ps)))))
+  ;; Launch groups g.., carrying every already-started process through any error or exception.
+  (def- launch-all ((cl DanCluster) (kmax i64) (n i64) (g i64) (total i64) (acc (list DanProc)))
+      -> (res/Result (list DanProc) (pair (list DanProc) str)) (!exec !try)
+    (if (fx= g total) (res/Ok acc)
+      (match (res/from-try (xa-try (lambda () -> (res/Result (list DanProc) (pair (list DanProc) str))
+                                     (let ((r (if (fx< g n) (group-range (dancluster-hash cl) kmax n g) (cons 1 0))))
+                                       (launch-group cl g (car r) (cdr r))))))
+        ((res/Err e) (res/Err (cons acc e)))
+        ((res/Ok gr)
+         (match gr
+           ((res/Err pe) (res/Err (cons (append acc (car pe)) (cdr pe))))
+           ((res/Ok ps)
+            (match (res/from-try (xa-try (lambda () -> (list DanProc) (append acc ps))))
+              ((res/Err e) (let ((_ (kill-and-reap-all ps))) (res/Err (cons acc e))))
+              ((res/Ok next) (launch-all cl kmax n (fx+ g 1) total next)))))))))
 
   ;; Start n active groups plus spare empty groups, each with rf replicas; mode 0 fdatasync, 1 buffered WAL.
-  ;; Every process already started is killed again when a later launch fails.
+  ;; Missing parents, base, and node dirs are created mode 0700. An existing base is never chmodded and is refused
+  ;; if root, a symlink, not a directory, foreign-owned, sticky, or group/other-writable. On failure or exception,
+  ;; only processes started by this launch are killed and reaped (by handle); a pre-spawn refusal kills nothing.
   (def dist-alnr-launch ((exe str) (base str) (n i64) (spares i64) (rf i64) (mode i64) (hash bool) (kmax i64))
       -> (res/Result DanCluster str) (!exec !try)
     (let ((cl (make-dancluster exe base mode hash rf (fx+ n spares) nil)))
-      (match (res/from-try (xa-try (lambda () -> (list DanProc) (launch-all cl kmax n 0 (fx+ n spares) nil))))
-        ((res/Ok ps) (res/Ok (dancluster-with-procs cl ps)))
-        ((res/Err e) (let ((_ (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) ""))))) (res/Err e))))))
+      (match (res/from-try (xa-try (lambda () -> (res/Result (list DanProc) (pair (list DanProc) str))
+                                     (launch-all cl kmax n 0 (fx+ n spares) nil))))
+        ((res/Err e) (res/Err e))
+        ((res/Ok lr)
+         (match lr
+           ((res/Ok ps) (res/Ok (dancluster-with-procs cl ps)))
+           ((res/Err pe) (let ((_ (kill-and-reap-all (car pe)))) (res/Err (cdr pe)))))))))
 
   ;; Every replica port (the session seed list).
   (def dancluster-seeds ((cl DanCluster)) -> (list i64) (ports-of (dancluster-procs cl) nil))
@@ -164,6 +373,8 @@
           (t (drop-proc (cdr ps) gid rep (cons (car ps) acc)))))
 
   ;; SIGKILL one replica process and reap it; returns the cluster without it and the exit status (137 expected).
+  ;; Uses the validated decimal pid (2..4194304 from parse-ready) rather than proc-kill-pgrp because w14 expects
+  ;; /bin/kill's timing for an already-pipelined secondary COMMIT before shard 1 dies.
   (def dist-alnr-kill9 ((cl DanCluster) (gid i64) (rep i64)) -> (pair DanCluster i64) (!exec !try)
     (let ((p (dist-alnr-proc cl gid rep)))
       (if (null p) (cons cl -1)
@@ -174,9 +385,9 @@
 
   ;; Restart a killed replica from its data directory on its old port (WAL recovery happens at open).
   (def dist-alnr-restart ((cl DanCluster) (old DanProc)) -> (res/Result DanCluster str) (!exec !try)
-    (let ((p (spawn-node (dancluster-exe cl) (danproc-gid old) (danproc-rep old) (danproc-args old) (danproc-primary old))))
-      (if (null p) (res/Err "restart failed")
-        (res/Ok (dancluster-with-procs cl (cons p (dancluster-procs cl)))))))
+    (match (spawn-node (dancluster-exe cl) (danproc-gid old) (danproc-rep old) (danproc-args old) (danproc-primary old))
+      ((res/Err e) (res/Err (cat "restart failed: " e)))
+      ((res/Ok p) (res/Ok (dancluster-with-procs cl (cons p (dancluster-procs cl)))))))
 
   ;; Close stdin of every node (graceful flush and exit) and reap it; returns the number of clean exits.
   (def dist-alnr-shutdown ((cl DanCluster)) -> i64 (!exec !try)
@@ -1061,10 +1272,10 @@
   ;; attached after the primary replays its WAL tail. Use dist-alnr-wait-followers to await the attach.
   (def dist-alnr-rejoin ((cl DanCluster) (old DanProc)) -> (res/Result DanCluster str) (!exec !try)
     (let* ((a (danproc-args old)) (peers (other-ports (group-procs (dancluster-procs cl) (danproc-gid old) nil) old nil))
-           (args (append (list (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) "0" (nth 6 a) (nth 7 a) (nth 8 a)) (strs peers nil)))
-           (p (spawn-node (dancluster-exe cl) (danproc-gid old) (danproc-rep old) args nil)))
-      (if (null p) (res/Err "rejoin restart failed")
-        (res/Ok (dancluster-with-procs cl (cons p (dancluster-procs cl)))))))
+           (args (append (list (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) "0" (nth 6 a) (nth 7 a) (nth 8 a)) (strs peers nil))))
+      (match (spawn-node (dancluster-exe cl) (danproc-gid old) (danproc-rep old) args nil)
+        ((res/Err e) (res/Err (cat "rejoin restart failed: " e)))
+        ((res/Ok p) (res/Ok (dancluster-with-procs cl (cons p (dancluster-procs cl))))))))
 
   ;; STATS of the node at port: (committed transactions, attached followers, commit groups, largest group), or nil.
   (def dist-alnr-stats ((port i64)) -> (? (list i64)) !io
@@ -1149,13 +1360,14 @@
       (if (or (null p) (null h) (null m)) (res/Err "no live primary")
         (let* ((base (member-base cl gid m nil)) (peers (ports-of (group-procs (dancluster-procs cl) gid nil) nil))
                (args (node-args (dancluster-with-rf cl (fx+ 1 (len base))) gid rep nil
-                       (danhealth-lo h) (danhealth-hi h) peers))
-               (np (spawn-node (dancluster-exe cl) gid rep args nil)))
-          (if (null np) (res/Err "replica spawn failed")
-            (let ((cl2 (dancluster-with-procs cl (append (dancluster-procs cl) (list np)))))
-              (match (member-change (danproc-port p) 62 m (danproc-port np) (cons (danproc-port np) base))
-                ((res/Err e) (let ((_ (dist-alnr-kill9 cl2 gid rep))) (res/Err e)))
-                ((res/Ok ep) (res/Ok (cons cl2 ep))))))))))
+                       (danhealth-lo h) (danhealth-hi h) peers)))
+          (match (spawn-node (dancluster-exe cl) gid rep args nil)
+            ((res/Err e) (res/Err (cat "replica spawn failed: " e)))
+            ((res/Ok np)
+             (let ((cl2 (dancluster-with-procs cl (append (dancluster-procs cl) (list np)))))
+               (match (member-change (danproc-port p) 62 m (danproc-port np) (cons (danproc-port np) base))
+                 ((res/Err e) (let ((_ (dist-alnr-kill9 cl2 gid rep))) (res/Err e)))
+                 ((res/Ok ep) (res/Ok (cons cl2 ep)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 9. Online 2PC Reaper

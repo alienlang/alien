@@ -721,15 +721,15 @@
   (inject pid log "trace=pwrite64" "inject=pwrite64:error=ENOSPC" "ENOSPC"))
 
 ;; A reachable survivor that can't write its epoch still reports newer writes than the lagging replica, so
-;; promotion refuses instead of crowning the lagging one. Without injection the phase simply shuts down.
-(def- diskfull-phase ((exe str) (base str)) -> bool (!fs-ro !io !actors !try !exec)
+;; promotion refuses instead of crowning the lagging one. Without injection returns (shutdown-ok . t).
+(def- diskfull-phase ((exe str) (base str)) -> (pair bool bool) (!fs-ro !io !actors !try !exec)
   (let* ((cl (lagged exe (cat base "/d2"))) (k (da/dist-alnr-kill9 cl 0 0)) (cl2 (car k))
          (r1 (must-proc (da/dist-alnr-proc cl2 0 1))) (live (disk-full (da/danproc-pid r1) (cat base "/d2.strace"))))
-    (if (not live) (fx= (da/dist-alnr-shutdown cl2) 2)
+    (if (not live) (cons (fx= (da/dist-alnr-shutdown cl2) 2) t)
       (let* ((p (da/dist-alnr-promote cl2 0))
              (_c (check "a survivor that can't fence can't be bypassed by a lagging replica"
                    (and (refused-p p) (fx= (seq-at (port-of cl2 2)) 10) (fx= (seq-at (da/danproc-port r1)) 80)))))
-        (check "disk-full cluster shutdown" (fx= (da/dist-alnr-shutdown cl2) 2))))))
+        (cons (check "disk-full cluster shutdown" (fx= (da/dist-alnr-shutdown cl2) 2)) nil)))))
 
 ;; Cycle one node's role n times, leaving it primary with no followers and a much higher epoch.
 (def- role-cycles ((port i64) (n i64)) -> bool !io
@@ -757,7 +757,7 @@
 
 ;; Two nodes claim primary and restart lists the outdated one first. Promoting a full-disk current follower
 ;; refuses after fencing, and restoration must choose the valid highest-seq primary rather than the first claim.
-(def- restore-valid-phase ((exe str) (base str)) -> bool (!fs-ro !io !actors !try !exec)
+(def- restore-valid-phase ((exe str) (base str)) -> (pair bool bool) (!fs-ro !io !actors !try !exec)
   (let* ((cl (must (da/dist-alnr-launch exe (cat base "/d5") 1 0 3 0 nil 1048575)))
          (s (hash-puts (da/dist-alnr-session (da/dancluster-seeds cl) nil 935) 0 30)) (_ (da/dist-alnr-close s))
          (old (must-proc (da/dist-alnr-proc cl 0 0))) (k (da/dist-alnr-kill9 cl 0 0))
@@ -766,11 +766,11 @@
          (cl3 (must (da/dist-alnr-restart cl2 old))) (valid (primary-port (da/dancluster-procs cl3)))
          (other (if (fx= valid (port-of cl3 1)) 2 1))
          (live (disk-full (da/danproc-pid (must-proc (da/dist-alnr-proc cl3 0 other))) (cat base "/d5.strace"))))
-    (if (not live) (fx= (da/dist-alnr-shutdown cl3) 3)
+    (if (not live) (cons (fx= (da/dist-alnr-shutdown cl3) 3) t)
       (let* ((r (da/dist-alnr-promote-to cl3 0 other))
              (_c (check "a refused promotion restores the valid primary, not an outdated restarted one"
                    (and (refused-p r) (primary-at valid) (not (primary-at (port-of cl3 0)))))))
-        (check "restore-valid cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl3) 3))))))
+        (cons (check "restore-valid cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl3) 3)) nil)))))
 
 ;; The extended fence refuses an ahead follower in the same reply that proves its epoch didn't move, legacy
 ;; requests keep their five-byte reply, and promotion converges both survivors above their drifted epochs.
@@ -825,15 +825,15 @@
 
 ;; A full-disk primary can't durable-fence itself, but demotion still clears its role and sessions. It gets
 ;; no vote, yet it also can't remain a second primary beside the failover winner.
-(def- fulldisk-primary-phase ((exe str) (base str)) -> bool (!fs-ro !io !actors !try !exec)
+(def- fulldisk-primary-phase ((exe str) (base str)) -> (pair bool bool) (!fs-ro !io !actors !try !exec)
   (let* ((cl (must (da/dist-alnr-launch exe (cat base "/d9") 1 0 3 0 nil 1048575)))
          (s (hash-puts (da/dist-alnr-session (da/dancluster-seeds cl) nil 940) 0 30)) (_ (da/dist-alnr-close s))
          (r0 (must-proc (da/dist-alnr-proc cl 0 0))) (live (disk-full (da/danproc-pid r0) (cat base "/d9.strace"))))
-    (if (not live) (fx= (da/dist-alnr-shutdown cl) 3)
+    (if (not live) (cons (fx= (da/dist-alnr-shutdown cl) 3) t)
       (let* ((d (raw-reply (da/danproc-port r0) 58 (role-body 0 0 -1)))
              (_c (check "a full-disk demotion returns status 4 and still clears the primary role"
                    (and (fx= (byte d 0) 4) (not (primary-at (da/danproc-port r0)))))))
-        (check "full-disk primary cluster shutdown" (fx= (da/dist-alnr-shutdown cl) 3))))))
+        (cons (check "full-disk primary cluster shutdown" (fx= (da/dist-alnr-shutdown cl) 3)) nil)))))
 
 ;; Messages from the delayed-fdatasync writer.
 (data RaceMsg (RaceReady) (RaceDone (st i64)))
@@ -845,14 +845,14 @@
 
 ;; Delay follower fdatasyncs by 0.1s and 1.5s, then kill the primary during a write. The old HEALTH seq for
 ;; the slow follower lagged its appended replication; the atomic fence waits it out and attaches it cleanly.
-(def- fdatasync-race-phase ((exe str) (base str)) -> bool (!fs-ro !io !actors !try !exec)
+(def- fdatasync-race-phase ((exe str) (base str)) -> (pair bool bool) (!fs-ro !io !actors !try !exec)
   (let* ((cl (must (da/dist-alnr-launch exe (cat base "/d10") 1 0 3 0 nil 1048575)))
          (s (hash-puts (da/dist-alnr-session (da/dancluster-seeds cl) nil 942) 0 10)) (_ (da/dist-alnr-close s))
          (a (inject (da/danproc-pid (must-proc (da/dist-alnr-proc cl 0 1))) (cat base "/d10a.strace")
               "trace=fdatasync" "inject=fdatasync:delay_exit=100ms" "fdatasync-delay"))
          (b (and a (inject (da/danproc-pid (must-proc (da/dist-alnr-proc cl 0 2))) (cat base "/d10b.strace")
                      "trace=fdatasync" "inject=fdatasync:delay_exit=1500ms" "fdatasync-delay"))))
-    (if (not b) (fx= (da/dist-alnr-shutdown cl) 3)
+    (if (not b) (cons (fx= (da/dist-alnr-shutdown cl) 3) t)
       (let* ((_w (spawn (lambda ((sd (list i64)) (p (pid RaceMsg))) -> i64 (race-writer sd p))
                    (list (da/dancluster-seeds cl) (self))))
              (_r (recv-match ((RaceReady) t) ((:after 30000) (error "race writer did not start"))))
@@ -860,35 +860,642 @@
              (_d (recv-match ((RaceDone _) t) ((:after 120000) (error "race writer did not finish"))))
              (_c (check "promotion attaches a follower whose fdatasync was still pending at the kill"
                    (and (not (refused-p p)) (fx= (cdr (must p)) 1)))))
-        (check "fdatasync-race cluster clean shutdown" (fx= (da/dist-alnr-shutdown (car (must p))) 2))))))
+        (cons (check "fdatasync-race cluster clean shutdown" (fx= (da/dist-alnr-shutdown (car (must p))) 2)) nil)))))
 
-;; Run every phase.
-(def- run-all ((exe str) (base str)) -> bool (!fs-ro !io !actors !try !exec)
-  (and (recovery-table (list 0 1 2 4) (list 0 1 2 3 4)) (cluster-a exe base) (cluster-b exe base) (cluster-c exe base)
-       (refused-phase exe base) (diskfull-phase exe base) (stale-primary-phase exe base) (restore-valid-phase exe base)
-       (demote-wire-phase exe base) (fence-reply-phase exe base) (fulldisk-primary-phase exe base) (fdatasync-race-phase exe base)))
+;; Run a command and return its exit code and stdout.
+(def- sh-run ((argv (list str))) -> (pair i64 str) !exec
+  (let* ((v (sys-exec argv "")) ((rc i64) (at v 0)) ((out str) (at v 1))) (cons rc out)))
+
+;; Octal permission mode of p without trailing newline, or "" on error.
+(def- mode-of ((p str)) -> str !exec
+  (let ((r (sh-run (list "stat" "-c" "%a" "--" p))))
+    (if (and (fx= (car r) 0) (fx> (len (cdr r)) 0)) (sub (cdr r) 0 (fx- (len (cdr r)) 1)) "")))
+
+;; True when r is a launch failure whose message contains needle.
+(def- launch-err-has ((r (res/Result da/DanCluster str)) (needle str)) -> bool (!exec !try)
+  (match r
+    ((res/Ok cl) (let ((_ (da/dist-alnr-shutdown cl))) nil))
+    ((res/Err e) (fx>= (string-find e needle 0) 0))))
+
+;; Child helper: launch a 1-node cluster in dir, check base/node modes are 700, and shut it down.
+(def- dir-fresh-child ((exe str) (root str)) -> i64 (!io !actors !try !exec)
+  (let* ((b1 (cat root "/fresh")) (b2 (cat root "/p/q"))
+         (r1 (da/dist-alnr-launch exe b1 1 0 1 1 nil 1024))
+         (ok1 (match r1
+                ((res/Err _) nil)
+                ((res/Ok cl)
+                 (let ((_ (da/dist-alnr-shutdown cl)))
+                   (and (equal (mode-of b1) "700") (equal (mode-of (cat b1 "/g0r0")) "700"))))))
+         (r2 (da/dist-alnr-launch exe b2 1 0 1 1 nil 1024))
+         (ok2 (match r2
+                ((res/Err _) nil)
+                ((res/Ok cl)
+                 (let ((_ (da/dist-alnr-shutdown cl)))
+                   (and (equal (mode-of (cat root "/p")) "700") (equal (mode-of b2) "700")
+                        (equal (mode-of (cat b2 "/g0r0")) "700")))))))
+    (if (and ok1 ok2) 0 1)))
+
+;; Record one sub-check without stopping early so every sub-check prints in one run.
+(def- sub-check ((label str) (ok bool)) -> bool !io
+  (let ((_ (print (cat (if ok "[PASS] " "[FAIL] ") label)))) ok))
+
+;; Run a command and return (exit-code, stdout, stderr).
+(def- sh-run3 ((argv (list str))) -> (tuple i64 str str) !exec
+  (let* ((v (sys-exec argv "")) ((rc i64) (at v 0)) ((out str) (at v 1)) ((err str) (at v 2)))
+    (vec rc out err)))
+
+;; Escape POSIX ERE metacharacters in s from byte i on so pgrep/pkill match literally.
+(def- re-esc-from ((s str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len s)) (bytes-concat (reverse acc))
+    (let* ((c (byte s i))
+           (ch (sub s i (fx+ i 1)))
+           (meta (or (fx= c 46) (fx= c 94) (fx= c 36) (fx= c 42) (fx= c 43) (fx= c 63)
+                     (fx= c 40) (fx= c 41) (fx= c 91) (fx= c 93) (fx= c 123) (fx= c 125)
+                     (fx= c 124) (fx= c 92))))
+      (re-esc-from s (fx+ i 1) (cons (if meta (cat "\\" ch) ch) acc)))))
+
+;; True only when every byte of s from i on is non-newline (safe for pgrep/pkill/rm).
+(def- no-nl-p ((s str) (i i64)) -> bool
+  (or (fx>= i (len s)) (and (not (fx= (byte s i) 10)) (no-nl-p s (fx+ i 1)))))
+
+;; Last index of '/' (47) in s from i down to 0, or -1.
+(def- last-slash-at ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (byte s i) 47) i) (t (last-slash-at s (fx- i 1)))))
+
+;; True only for an absolute mktemp path whose last segment starts with "dalnr-w11-test." (allows +, space, $,
+;; parent dirs named dalnr-w11-test.*, and ..).
+(def- safe-mktemp-base-p ((base str)) -> bool
+  (and (fx> (len base) 16)
+       (string-eq-at base 0 "/")
+       (no-nl-p base 0)
+       (let ((pos (last-slash-at base (fx- (len base) 1))))
+         (and (fx>= pos 0)
+              (fx>= (len base) (fx+ pos 24))
+              (string-eq-at base pos "/dalnr-w11-test.")))))
+
+;; Count lines in s starting from byte i whose first byte is 'Z' (90).
+(def- count-z ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc
+    (let* ((nl (string-find s "\n" i))
+           (next (if (fx< nl 0) (len s) (fx+ nl 1))))
+      (count-z s next (if (fx= (byte s i) 90) (fx+ acc 1) acc)))))
+
+;; Zombie count from running argv; returns 0 only for exit 1 with empty stdout/stderr (no matches), -1 on failure.
+(def- zombie-count-cmd ((argv (list str))) -> i64 !exec
+  (let* ((v (sh-run3 argv)) ((rc i64) (at v 0)) ((out str) (at v 1)) ((err str) (at v 2)))
+    (cond ((and (fx= rc 0) (fx= (len err) 0)) (count-z out 0 0))
+          ((and (fx= rc 1) (fx= (len out) 0) (fx= (len err) 0)) 0)
+          (t -1))))
+
+;; True when OS process pid is alive and not a zombie.
+(def- pid-alive-p ((pid str)) -> bool !exec
+  (if (fx= (len pid) 0) nil
+    (let ((r (sh-run (list "ps" "-o" "stat=" "-p" pid))))
+      (and (fx= (car r) 0) (fx> (len (cdr r)) 0) (not (fx= (byte (cdr r) 0) 90))))))
+
+;; Number of zombie (defunct) direct children of this process (-1 if ps fails).
+(def- zombie-children-count () -> i64 (!fs-ro !exec)
+  (let ((me (sys-readlink "/proc/self")))
+    (if (null me) -1 (zombie-count-cmd (list "ps" "-o" "stat=" "--ppid" me)))))
+
+;; True when every node dir listed in names under base has zero lingering processes.
+(def- all-gone-p ((base str) (names (list str))) -> bool (!exec !try)
+  (or (null names)
+      (and (fx= (da/dist-alnr-lingering (re-esc-from (cat base "/" (car names)) 0 nil)) 0)
+           (all-gone-p base (cdr names)))))
+
+;; Count processes whose command line literally contains needle (handles +, space, etc.).
+(def- lingering-lit ((needle str)) -> i64 (!exec !try)
+  (da/dist-alnr-lingering (re-esc-from needle 0 nil)))
+
+;; Result sent back by one concurrent launch worker.
+(data RaceRes (RaceRes (id i64) (ok bool)))
+
+;; Spawned worker: launch a 1-node cluster in dir, shut it down, and report success to parent.
+(def- race-worker ((exe str) (dir str) (id i64) (to (pid RaceRes))) -> i64 (!io !actors !try !exec)
+  (let ((ok (match (da/dist-alnr-launch exe dir 1 0 1 1 nil 1024)
+              ((res/Err _) nil)
+              ((res/Ok cl) (let ((_ (da/dist-alnr-shutdown cl))) t)))))
+    (send to (RaceRes id ok))
+    0))
+
+;; Run one concurrent-launch race round under a fresh missing common parent; true if both succeed with 0700 dirs.
+(def- race-round ((exe str) (d str) (i i64)) -> bool (!io !actors !try !exec)
+  (let* ((p (cat d "/r" (str i) "/common"))
+         (a (cat p "/a"))
+         (b (cat p "/b"))
+         (me (self))
+         (_t1 (spawn (lambda ((e str) (dir str) (id i64) (to (pid RaceRes))) -> i64 (race-worker e dir id to))
+                (list exe a 1 me)))
+         (_t2 (spawn (lambda ((e str) (dir str) (id i64) (to (pid RaceRes))) -> i64 (race-worker e dir id to))
+                (list exe b 2 me)))
+         (r1 (recv-match ((RaceRes 1 ok) ok) ((:after 60000) nil)))
+         (r2 (recv-match ((RaceRes 2 ok) ok) ((:after 60000) nil))))
+    (and r1 r2 (equal (mode-of p) "700") (equal (mode-of a) "700") (equal (mode-of b) "700")
+         (equal (mode-of (cat a "/g0r0")) "700") (equal (mode-of (cat b "/g0r0")) "700"))))
+
+;; Repeat concurrent-launch race rounds below missing common parents.
+(def- race-rounds ((exe str) (d str) (i i64) (n i64)) -> bool (!io !actors !try !exec)
+  (if (fx>= i n) t (and (race-round exe d i) (race-rounds exe d (fx+ i 1) n))))
+
+;; Next index >= i where s has '"' (34) or '\\' (92).
+(def- next-esc-or-quote ((s str) (i i64)) -> i64
+  (if (fx>= i (len s)) i
+    (let ((c (byte s i)))
+      (if (or (fx= c 34) (fx= c 92)) i (next-esc-or-quote s (fx+ i 1))))))
+
+;; Unescape one Alien string literal starting right after its opening '"' at index i.
+(def- unesc-str ((s str) (i i64) (acc (list str))) -> (? str)
+  (if (fx>= i (len s)) nil
+    (let ((c (byte s i)))
+      (cond ((fx= c 34) (bytes-concat (reverse acc)))
+            ((fx= c 92)
+             (if (fx>= (fx+ i 1) (len s)) nil
+               (let ((nc (byte s (fx+ i 1))))
+                 (unesc-str s (fx+ i 2)
+                   (cons (cond ((fx= nc 34) "\"")
+                               ((fx= nc 92) "\\")
+                               ((fx= nc 116) "\t")
+                               ((fx= nc 110) "\n")
+                               (t (sub s i (fx+ i 2))))
+                         acc)))))
+            (t (let ((j (next-esc-or-quote s i)))
+                 (unesc-str s j (cons (sub s i j) acc))))))))
+
+;; Extract the prep-dir-script string literal from lib/db/acr_dist_alnr.aln source text (no regex, no Python).
+(def- extract-prep-script ((src str)) -> (? str)
+  (let ((k (string-find src "(def- prep-dir-script () -> str" 0)))
+    (if (fx< k 0) nil
+      (let ((q (string-find src "\"" (fx+ k 31))))
+        (if (fx< q 0) nil (unesc-str src (fx+ q 1) nil))))))
+
+;; Replace the first occurrence of old in s with new; nil if old is absent.
+(def- replace-once ((s str) (old str) (new str)) -> (? str)
+  (let ((i (string-find s old 0)))
+    (if (fx< i 0) nil
+      (cat (sub s 0 i) new (sub s (fx+ i (len old)) (len s))))))
+
+;; True when s contains needle.
+(def- has-sub ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+;; Run a command via env with test-only PATH and paths in environment variables (never interpolated into shell text).
+(def- run-scr-env ((wb str) (rmk str) (b1 str) (b2 str) (b4 str) (scr str) (a1 str) (a2 str)) -> (tuple i64 str str) !exec
+  (sh-run3 (list "env" "-i" (cat "PATH=" wb ":/usr/bin:/bin") (cat "T_RMK=" rmk)
+                 (cat "T_B1=" b1) (cat "T_B2=" b2) (cat "T_B4=" b4) "/bin/sh" "-c" scr "sh" a1 a2)))
+
+;; True when path has a "." or ".." segment starting at byte i.
+(def- dot-seg-p ((path str) (i i64)) -> bool
+  (let* ((j (string-find path "/" i)) (seg (sub path i (if (fx< j 0) (len path) j))))
+    (cond ((or (equal seg ".") (equal seg "..")) t) ((fx< j 0) nil) (t (dot-seg-p path (fx+ j 1))))))
+
+;; Current millisecond epoch clock from date (nil if unavailable).
+(def- now-ms () -> (? i64) !exec
+  (let ((r (sh-run (list "date" "+%s%3N"))))
+    (if (and (fx= (car r) 0) (fx> (len (cdr r)) 1)) (int (sub (cdr r) 0 (fx- (len (cdr r)) 1))) nil)))
+
+;; Child helper: launch a 1-node cluster in relative base "-" (chattr argv cannot be observed via a PATH shim
+;; because Alien's sys-exec searches only system directories).
+(def- chattr-dash-child ((exe str)) -> i64 (!io !actors !try !exec)
+  (match (da/dist-alnr-launch exe "-" 1 0 1 1 nil 1024)
+    ((res/Err _) 1)
+    ((res/Ok cl) (let ((_ (da/dist-alnr-shutdown cl))) 0))))
+
+;; Pure-Alien deterministic checks on prep-dir-script read from lib/db/acr_dist_alnr.aln (or ALIEN_TEST_DIST_ALNR).
+;; Returns (ok . skipped); missing source reports [SKIP] and sets skipped=t so the final line says PASSED-WITH-SKIPS.
+(def- script-race-checks ((d str)) -> (pair bool bool) (!fs !fs-ro !io !try !exec)
+  (let* ((ev (sh-run (list "printenv" "ALIEN_TEST_DIST_ALNR")))
+         (ev-s (if (and (fx= (car ev) 0) (fx> (len (cdr ev)) 1)) (sub (cdr ev) 0 (fx- (len (cdr ev)) 1)) ""))
+         (_info (if (fx> (len ev-s) 0) (print (cat "[INFO] reading prep-dir-script from ALIEN_TEST_DIST_ALNR=" ev-s)) t))
+         (src-path (if (fx> (len ev-s) 0) ev-s "lib/db/acr_dist_alnr.aln"))
+         (rmk-r (sh-run (list "/usr/bin/which" "mkdir")))
+         (rmk (if (and (fx= (car rmk-r) 0) (fx> (len (cdr rmk-r)) 1)) (sub (cdr rmk-r) 0 (fx- (len (cdr rmk-r)) 1)) "/bin/mkdir")))
+    (cond
+      ((null (sys-lstat src-path))
+       (let ((_ (print (cat "[SKIP] deterministic prep-dir-script checks: " src-path " not found"))))
+         (cons t t)))
+      ((null (sys-lstat rmk))
+       (let ((_ (print (cat "[SKIP] deterministic prep-dir-script checks: " rmk " not found"))))
+         (cons t t)))
+      (t
+       (let ((scr (extract-prep-script (read-file src-path))))
+         (if (null scr)
+           (cons (sub-check "extract prep-dir-script literal from library source" nil) nil)
+           (let* ((rd (cat d "/sc"))
+                  (wb (cat rd "/bin"))
+                  (mkw (cat wb "/mkdir"))
+                  (b1 (cat rd "/p1/b"))
+                  (b2 (cat rd "/p2/b"))
+                  (b3 (cat rd "/p3"))
+                  (b4 (cat rd "/p4/sub"))
+                  (b4t (cat b4 "/b"))
+                  (sg (cat rd "/sg"))
+                  (sgnp (cat sg "/np"))
+                  (sgb (cat sgnp "/b"))
+                  (dash (cat rd "/-"))
+                  (_m1 (sh-run (list rmk "-m" "700" rd)))
+                  (_m2 (sh-run (list rmk "-m" "700" wb)))
+                  (_w (write-file mkw
+                        "#!/bin/sh\nfor a in \"$@\"; do _l=$a; done\nif [ \"$_l\" = \"$T_B1\" ]; then \"$T_RMK\" -m 755 -- \"$_l\" && printf '%s\\n' 'File exists' >&2; exit 1; fi\nif [ \"$_l\" = \"$T_B2\" ]; then \"$T_RMK\" -m 775 -- \"$_l\" && printf '%s\\n' 'File exists' >&2; exit 1; fi\nif [ \"$_l\" = \"$T_B4\" ]; then \"$T_RMK\" -m 775 -- \"$_l\" && printf '%s\\n' 'File exists' >&2; exit 1; fi\nexec \"$T_RMK\" \"$@\"\n"))
+                  (_cm (sh-run (list "chmod" "755" mkw)))
+                  ;; 1. Parent created then base appears as 0755 (EEXIST): base stays 0755, node is 0700.
+                  (r1 (run-scr-env wb rmk b1 b2 b4 scr b1 (cat b1 "/g0r0")))
+                  (ok1 (and (fx= (at r1 0) 0) (equal (mode-of b1) "755") (equal (mode-of (cat b1 "/g0r0")) "700")))
+                  ;; 2. Parent created then base appears as 0775 (EEXIST): refused with mtls.cfg guidance, mode 0775.
+                  (r2 (run-scr-env wb rmk b1 b2 b4 scr b2 (cat b2 "/g0r0")))
+                  (ok2 (and (fx= (at r2 0) 1) (has-sub (at r2 1) "check mtls.cfg, then chmod 0700")
+                            (equal (mode-of b2) "775")))
+                  ;; 3. Target missing at [ ! -e "$_t" ] then appears as 0775 before while loop: still refused by chk.
+                  (scr3 (replace-once scr "if [ ! -e \"$_t\" ]; then\n"
+                          "if [ ! -e \"$_t\" ]; then\nmkdir -m 775 -- \"$_t\" 2>/dev/null || true\n"))
+                  (ok3 (if (null scr3) nil
+                         (let ((r3 (sh-run3 (list "env" "-i" "PATH=/usr/bin:/bin" "/bin/sh" "-c" scr3 "sh" b3 (cat b3 "/g0r0")))))
+                           (and (fx= (at r3 0) 1) (has-sub (at r3 1) "data directory is writable by group or others: ")
+                                (equal (mode-of b3) "775")))))
+                  ;; 4. Relative base named "-" enters ./- instead of OLDPWD and keeps 0755 unchanged.
+                  (_md (sh-run (list rmk "-m" "700" dash)))
+                  (_cd (sh-run (list "chmod" "755" dash)))
+                  (r4 (sh-run3 (list "env" "-i" "PATH=/usr/bin:/bin" "/bin/sh" "-c"
+                                 "cd -- \"$1\" && shift && _s=$1 && shift && exec /bin/sh -c \"$_s\" sh \"$@\""
+                                 "wrap" rd scr "-" "-/g0r0")))
+                  (ok4 (and (fx= (at r4 0) 0) (equal (mode-of dash) "755") (equal (mode-of (cat dash "/g0r0")) "700")))
+                  ;; 5. Newly created parent, base, and node under a setgid (2700) folder must all become 0700.
+                  (_msg (sh-run (list rmk "-m" "700" sg)))
+                  (_csg (sh-run (list "chmod" "2700" sg)))
+                  (r5 (sh-run3 (list "env" "-i" "PATH=/usr/bin:/bin" "/bin/sh" "-c" scr "sh" sgb (cat sgb "/g0r0"))))
+                  (ok5 (and (fx= (at r5 0) 0) (equal (mode-of sgnp) "700")
+                            (equal (mode-of sgb) "700") (equal (mode-of (cat sgb "/g0r0")) "700")))
+                  ;; 6. Parent appearing as 0775 (EEXIST) during creation must be caught by chk.
+                  (r6 (run-scr-env wb rmk b1 b2 b4 scr b4t (cat b4t "/g0r0")))
+                  (ok6 (and (fx= (at r6 0) 1) (has-sub (at r6 1) "data directory is writable by group or others: ")
+                            (equal (mode-of b4) "775"))))
+             (cons (sub-check "deterministic pure-Alien prep-dir-script checks pass"
+                     (and ok1 ok2 ok3 ok4 ok5 ok6))
+                   nil))))))))
+
+;; Verify failure cleanup catches forgotten earlier groups, forgotten earlier followers, un-killed EOF-ignoring
+;; nodes (incl. two followers so stopping after the first fails), >16 MiB caught-exception cleanup in spawn-node,
+;; unreaped zombies, invalid/oversized READY banners, failing ps, and concurrent parent creation.
+(def- launch-cleanup-phase ((exe str) (d str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
+  (let* ((btgt (cat d "/ct"))
+         (_mt (sh-run (list "mkdir" "-m" "700" btgt)))
+         ;; Later group failure (3 groups of 2): symlink on g2r0 must end g0r0, g0r1, g1r0, g1r1, g2r1.
+         (bfg (cat d "/fg"))
+         (_mg (sh-run (list "mkdir" "-m" "700" bfg)))
+         (_lg (sh-run (list "ln" "-s" btgt (cat bfg "/g2r0"))))
+         (err-fg (launch-err-has (da/dist-alnr-launch exe bfg 3 0 2 1 nil 1024) "symlink"))
+         (_ng (nap 100))
+         (ok-fg (sub-check "failure in group 2 kills all earlier groups and leaves zero zombies"
+                  (and err-fg (all-gone-p bfg (list "g0r0" "g0r1" "g1r0" "g1r1" "g2r1"))
+                       (fx= (zombie-children-count) 0))))
+         ;; Later follower failure (1 group of 3): symlink on g0r2 must end g0r1.
+         (bff (cat d "/ff"))
+         (_mf (sh-run (list "mkdir" "-m" "700" bff)))
+         (_lf (sh-run (list "ln" "-s" btgt (cat bff "/g0r2"))))
+         (err-ff (launch-err-has (da/dist-alnr-launch exe bff 1 0 3 1 nil 1024) "symlink"))
+         (_nf (nap 100))
+         (ok-ff (sub-check "failure of follower g0r2 kills earlier follower g0r1 and leaves zero zombies"
+                  (and err-ff (all-gone-p bff (list "g0r1")) (fx= (zombie-children-count) 0))))
+         ;; Two followers that say READY and ignore stdin EOF plus a failing primary: stopping after the first
+         ;; handle leaves the second sleeping 15 s.
+         (big (cat d "/ig"))
+         (iscr (cat d "/ig-node"))
+         (_mi (sh-run (list "mkdir" "-m" "700" big)))
+         (_wi (write-file iscr "#!/bin/sh\ncase \"$*\" in *\"/g0r0 \"*) echo 'FAIL boom'; exit 1 ;; esac\necho \"READY $$ 1\"\nsleep 15 </dev/null >/dev/null 2>&1; :\n"))
+         (_ci (sh-run (list "chmod" "755" iscr)))
+         (t0 (net/acr-monotonic-ns))
+         (err-ig (launch-err-has (da/dist-alnr-launch iscr big 1 0 3 1 nil 1024) "boom"))
+         (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+         (_ni (nap 100))
+         (ok-ig (sub-check "two EOF-ignoring followers are both killed promptly with zero zombies"
+                  (and err-ig (fx< ms 10000) (all-gone-p big (list "g0r1" "g0r2")) (fx= (zombie-children-count) 0))))
+         ;; First line > 16 MiB forces proc-read-line to raise inside spawn-node; node and timeout must still be killed.
+         ;; The launcher helper stays alive (blocked on stdin) while we check that the node and its timeout are gone,
+         ;; and hscr ignores SIGPIPE and sleeps with closed fds so it survives a closed pipe too.
+         (bhg (cat d "/hg"))
+         (hscr (cat d "/hg-node"))
+         (tfile (cat d "/hg.t0"))
+         (pfile (cat d "/hg.pid"))
+         (_mhg (sh-run (list "mkdir" "-m" "700" bhg)))
+         (_whg (write-file hscr "#!/bin/sh\ntrap '' PIPE\necho $$ > \"$T_PFILE\"\ndate +%s%3N > \"$T_TFILE\"\ndd if=/dev/zero bs=1048576 count=17 2>/dev/null | tr '\\000' 'A'\nprintf '\\n'\nexec sleep 90 </dev/null >/dev/null 2>&1\n"))
+         (_chg (sh-run (list "chmod" "755" hscr)))
+         (hh (proc-spawn-pgrp (list "env" (cat "T_TFILE=" tfile) (cat "T_PFILE=" pfile) exe "--call" "main" "--" "--hg-launch" hscr bhg)))
+         (hline (let ((l (proc-read-line hh))) (if (null l) "" l)))
+         (t-end (now-ms))
+         (t-start (if (null (sys-lstat tfile)) nil
+                    (let ((s (read-file tfile))) (if (fx> (len s) 1) (int (sub s 0 (fx- (len s) 1))) nil))))
+         (ms1 (if (and (not (null t-start)) (not (null t-end))) (fx- t-end t-start) 99999))
+         (_nhg (nap 100))
+         (hg-gone (all-gone-p bhg (list "g0r0")))
+         ;; On a red run, end the surviving mock's process group by its recorded PID so it does not linger 90 s.
+         (_hgk (if (or hg-gone (null (sys-lstat pfile))) nil
+                 (let* ((ps (read-file pfile))
+                        (hpid (if (fx> (len ps) 1) (sub ps 0 (fx- (len ps) 1)) "")))
+                   (if (fx> (len hpid) 0)
+                     (xa-try (lambda () (sys-exec (list "/bin/sh" "-c" "_pg=$(ps -o pgid= -p \"$1\" 2>/dev/null | tr -d ' '); [ -n \"$_pg\" ] && kill -9 -- \"-$_pg\"" "sh" hpid) "")))
+                     nil))))
+         (_hgo (xa-try (lambda () (proc-write hh "go\n"))))
+         (_heof (xa-try (lambda () (proc-write hh nil))))
+         (_hw (xa-try (lambda () (proc-wait hh))))
+         (ok-hg (sub-check "17 MiB first line exception kills node and timeout wrapper"
+                  (and (has-sub hline "node failed to start: ") (fx< ms1 60000) hg-gone)))
+         ;; Relative base "-" launches cleanly; a fake chattr on PATH cannot observe prep-dir's chattr argv because
+         ;; Alien's sys-exec searches only system directories (/usr/bin, /bin, /usr/local/bin) for bare program names.
+         (cb (cat d "/cb"))
+         (_mcb (sh-run (list "mkdir" "-m" "700" cb)))
+         (cr (sh-run3 (list "/bin/sh" "-c"
+                        "cd -- \"$1\" && exec \"$2\" --call main -- --chattr-dash"
+                        "wrap" cb exe)))
+         (ok-ch (sub-check "relative base - launches and creates private node dir (chattr argv not interceptable via PATH)"
+                  (and (fx= (at cr 0) 0) (equal (at cr 1) "0\n") (equal (mode-of (cat cb "/-")) "700")
+                       (equal (mode-of (cat cb "/-/g0r0")) "700"))))
+         ;; Invalid and oversized READY banners must be refused and reaped with zero zombies.
+         (br (cat d "/br"))
+         (rscr (cat d "/br-node"))
+         (_mr (sh-run (list "mkdir" "-m" "700" br)))
+         (_w1 (write-file rscr "#!/bin/sh\necho 'READY x abc'\nsleep 15 </dev/null >/dev/null 2>&1; :\n"))
+         (_c1 (sh-run (list "chmod" "755" rscr)))
+         (br1 (launch-err-has (da/dist-alnr-launch rscr br 1 0 1 1 nil 1024) "invalid READY"))
+         (_w2 (write-file rscr "#!/bin/sh\necho 'READY 1 8080'\nsleep 15 </dev/null >/dev/null 2>&1; :\n"))
+         (br2 (launch-err-has (da/dist-alnr-launch rscr br 1 0 1 1 nil 1024) "invalid READY"))
+         (_w3 (write-file rscr "#!/bin/sh\necho 'READY 100 0'\nsleep 15 </dev/null >/dev/null 2>&1; :\n"))
+         (br3 (launch-err-has (da/dist-alnr-launch rscr br 1 0 1 1 nil 1024) "invalid READY"))
+         (_w4 (write-file rscr "#!/bin/sh\necho 'READY 100 70000'\nsleep 15 </dev/null >/dev/null 2>&1; :\n"))
+         (br4 (launch-err-has (da/dist-alnr-launch rscr br 1 0 1 1 nil 1024) "invalid READY"))
+         (_w5 (write-file rscr "#!/bin/sh\necho 'READY 100 8080 0'\nsleep 15 </dev/null >/dev/null 2>&1; :\n"))
+         (br5 (launch-err-has (da/dist-alnr-launch rscr br 1 0 1 1 nil 1024) "invalid READY"))
+         (_w6 (write-file rscr "#!/bin/sh\necho 'READY 100 8080 70000'\nsleep 15 </dev/null >/dev/null 2>&1; :\n"))
+         (br6 (launch-err-has (da/dist-alnr-launch rscr br 1 0 1 1 nil 1024) "invalid READY"))
+         (_w7 (write-file rscr "#!/bin/sh\necho 'READY 5000000 8080'\nsleep 15 </dev/null >/dev/null 2>&1; :\n"))
+         (br7 (launch-err-has (da/dist-alnr-launch rscr br 1 0 1 1 nil 1024) "invalid READY"))
+         (_w8 (write-file rscr "#!/bin/sh\nprintf 'READY 100 8080 '; printf '%0300d\\n' 0; sleep 15 </dev/null >/dev/null 2>&1; :\n"))
+         (br8 (launch-err-has (da/dist-alnr-launch rscr br 1 0 1 1 nil 1024) "oversized"))
+         (_nr (nap 100))
+         (ok-br (sub-check "invalid and oversized READY banners refused and reaped with zero zombies"
+                  (and br1 br2 br3 br4 br5 br6 br7 br8 (all-gone-p br (list "g0r0")) (fx= (zombie-children-count) 0))))
+         ;; Failing ps must report -1, never 0.
+         (ok-ps (sub-check "failing ps returns -1 instead of 0"
+                  (fx= (zombie-count-cmd (list "ps" "--bogus-flag")) -1)))
+         ;; Deterministic pure-Alien EEXIST, TOCTOU, setgid, and parent-race checks.
+         (sc-r (script-race-checks d))
+         ;; Concurrent launches under a missing common parent must both succeed with 0700 dirs.
+         (ok-rc (sub-check "parallel launches under missing common parent succeed (12 rounds)"
+                  (race-rounds exe d 0 12))))
+    (cons (and ok-fg ok-ff ok-ig ok-hg ok-ch ok-br ok-ps (car sc-r) ok-rc) (cdr sc-r))))
+
+;; Verify a failed launch kills and reaps only processes it started (including a non-READY node and its timeout
+;; wrapper) while leaving an unrelated bystander whose command line contains the unique base path alive.
+(def- bystander-phase ((exe str) (d str)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (let* ((bby (cat d "/by1"))
+         (btgt (cat d "/by_t"))
+         (_m1 (sh-run (list "mkdir" "-m" "700" bby)))
+         (_m2 (sh-run (list "mkdir" "-m" "700" btgt)))
+         (_ln (sh-run (list "ln" "-s" btgt (cat bby "/g0r0"))))
+         (bh (proc-spawn-pgrp (list "/bin/sh" "-c" "echo $$; sleep 120; :" "by" bby)))
+         (bpid (let ((l (proc-read-line bh))) (if (null l) "" l)))
+         (pg1-pre (lingering-lit bby))
+         ;; Follower g0r1 starts, then primary g0r0 is refused by the symlink; only g0r1 may be killed.
+         (err1 (launch-err-has (da/dist-alnr-launch exe bby 1 0 2 1 nil 1024) "data directory is a symlink:"))
+         (_n1 (nap 100))
+         (alive1 (pid-alive-p bpid))
+         (pg1-post (lingering-lit bby))
+         (gone1 (fx= (lingering-lit (cat bby "/g0r1")) 0))
+         ;; Refusal before the first spawn (symlink base) must kill nothing.
+         (bsym (cat d "/by3"))
+         (_ls (sh-run (list "ln" "-s" btgt bsym)))
+         (bh3 (proc-spawn-pgrp (list "/bin/sh" "-c" "echo $$; sleep 120; :" "by" bsym)))
+         (bpid3 (let ((l (proc-read-line bh3))) (if (null l) "" l)))
+         (pg3-pre (lingering-lit bsym))
+         (err3 (launch-err-has (da/dist-alnr-launch exe bsym 1 0 1 1 nil 1024) "data directory is a symlink:"))
+         (_n3 (nap 50))
+         (alive3 (pid-alive-p bpid3))
+         (pg3-post (lingering-lit bsym))
+         ;; Node that prints FAIL and keeps running must have both itself and its timeout wrapper killed and reaped.
+         (bhang (cat d "/by2"))
+         (hscr (cat d "/by2-node"))
+         (_mh (sh-run (list "mkdir" "-m" "700" bhang)))
+         (_wh (write-file hscr "#!/bin/sh\necho 'FAIL boom'\nsleep 120\n"))
+         (_ch (sh-run (list "chmod" "755" hscr)))
+         (bh2 (proc-spawn-pgrp (list "/bin/sh" "-c" "echo $$; sleep 120; :" "by" bhang)))
+         (bpid2 (let ((l (proc-read-line bh2))) (if (null l) "" l)))
+         (pg2-pre (lingering-lit bhang))
+         (err2 (launch-err-has (da/dist-alnr-launch hscr bhang 1 0 1 1 nil 1024) "boom"))
+         (_n2 (nap 100))
+         (alive2 (pid-alive-p bpid2))
+         (pg2-post (lingering-lit bhang))
+         (gone2 (fx= (lingering-lit (cat bhang "/g0r0")) 0))
+         (_kb1 (xa-try (lambda () (proc-kill-pgrp bh))))
+         (_wb1 (xa-try (lambda () (proc-wait bh))))
+         (_kb2 (xa-try (lambda () (proc-kill-pgrp bh2))))
+         (_wb2 (xa-try (lambda () (proc-wait bh2))))
+         (_kb3 (xa-try (lambda () (proc-kill-pgrp bh3))))
+         (_wb3 (xa-try (lambda () (proc-wait bh3))))
+         (ok1 (sub-check "partial launch failure kills started node and spares bystander"
+                (and (fx= pg1-pre 1) err1 alive1 (fx= pg1-post 1) gone1)))
+         (ok2 (sub-check "non-READY node failure kills node and timeout wrapper and spares bystander"
+                (and (fx= pg2-pre 1) err2 alive2 (fx= pg2-post 1) gone2)))
+         (ok3 (sub-check "pre-spawn refusal kills nothing and spares bystander"
+                (and (fx= pg3-pre 1) err3 alive3 (fx= pg3-post 1)))))
+    (and ok1 ok2 ok3)))
+
+;; Verify data directory rules using neutral folder names and exact error text checks. Returns (ok . skipped).
+(def- dir-mode-phase ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
+  (let* ((d (cat base "/dm"))
+         (_m0 (sh-run (list "mkdir" "-m" "700" d)))
+         ;; 1. Fresh base and nested missing parents under umask 0002.
+         (fr (cat d "/u0"))
+         (_mf (sh-run (list "mkdir" "-m" "700" fr)))
+         (u02 (sh-run (list "/bin/sh" "-c" "umask 0002 && exec \"$@\"" "sh" exe "--call" "main" "--" "--dir-fresh" fr)))
+         (ok1 (sub-check "fresh base and nested parents under umask 0002 end up mode 0700"
+                (and (fx= (car u02) 0) (equal (cdr u02) "0\n")
+                     (equal (mode-of (cat fr "/fresh")) "700")
+                     (equal (mode-of (cat fr "/fresh/g0r0")) "700")
+                     (equal (mode-of (cat fr "/p")) "700")
+                     (equal (mode-of (cat fr "/p/q")) "700")
+                     (equal (mode-of (cat fr "/p/q/g0r0")) "700"))))
+         ;; 2. Existing base 0775, 0757, 0777 refused with exact guidance; 0300 refused; 0755 kept unchanged.
+         (b2a (cat d "/d1")) (_m2a (sh-run (list "mkdir" "-m" "700" b2a))) (_c2a (sh-run (list "chmod" "775" b2a)))
+         (b2b (cat d "/d2")) (_m2b (sh-run (list "mkdir" "-m" "700" b2b))) (_c2b (sh-run (list "chmod" "757" b2b)))
+         (b2c (cat d "/d3")) (_m2c (sh-run (list "mkdir" "-m" "700" b2c))) (_c2c (sh-run (list "chmod" "777" b2c)))
+         (b2u (cat d "/d4")) (_m2u (sh-run (list "mkdir" "-m" "700" b2u))) (_c2u (sh-run (list "chmod" "300" b2u)))
+         (ok2a (sub-check "existing bases 0775/0757/0777 refused with mtls.cfg guidance and modes unchanged"
+                 (and (launch-err-has (da/dist-alnr-launch exe b2a 1 0 1 1 nil 1024) "data directory is writable by group or others: ")
+                      (launch-err-has (da/dist-alnr-launch exe b2a 1 0 1 1 nil 1024) "(check mtls.cfg, then chmod 0700 ")
+                      (equal (mode-of b2a) "775")
+                      (launch-err-has (da/dist-alnr-launch exe b2b 1 0 1 1 nil 1024) "(check mtls.cfg, then chmod 0700 ")
+                      (equal (mode-of b2b) "757")
+                      (launch-err-has (da/dist-alnr-launch exe b2c 1 0 1 1 nil 1024) "(check mtls.cfg, then chmod 0700 ")
+                      (equal (mode-of b2c) "777"))))
+         (ok2u (sub-check "existing base 0300 lacking u+rwx refused and mode unchanged"
+                 (and (launch-err-has (da/dist-alnr-launch exe b2u 1 0 1 1 nil 1024) "does not give its owner full access: ")
+                      (equal (mode-of b2u) "300"))))
+         (_cu (sh-run (list "chmod" "700" b2u)))
+         (b2r (cat d "/d5")) (_m2r (sh-run (list "mkdir" "-m" "700" b2r))) (_c2r (sh-run (list "chmod" "755" b2r)))
+         (cl2r (must (da/dist-alnr-launch exe b2r 1 0 1 1 nil 1024)))
+         (ok2b (sub-check "existing base 0755 accepted unchanged and node dir is 0700"
+                 (and (equal (mode-of b2r) "755") (equal (mode-of (cat b2r "/g0r0")) "700"))))
+         (_s2r (da/dist-alnr-shutdown cl2r))
+         ;; 3. Existing node dir 0755 tightened to 0700; existing node dir 0775 refused untouched without mtls.cfg text.
+         (b3 (cat d "/d6")) (n3 (cat b3 "/g0r0"))
+         (_m3 (sh-run (list "mkdir" "-m" "700" b3))) (_mn3 (sh-run (list "mkdir" "-m" "755" n3)))
+         (cl3 (must (da/dist-alnr-launch exe b3 1 0 1 1 nil 1024)))
+         (ok3a (sub-check "existing node dir 0755 tightened to 0700"
+                 (and (equal (mode-of b3) "700") (equal (mode-of n3) "700"))))
+         (_s3 (da/dist-alnr-shutdown cl3))
+         (b3w (cat d "/d7")) (n3w (cat b3w "/g0r0"))
+         (_m3w (sh-run (list "mkdir" "-m" "700" b3w))) (_mn3w (sh-run (list "mkdir" "-m" "700" n3w)))
+         (_cn3w (sh-run (list "chmod" "775" n3w)))
+         (ok3b (sub-check "existing node dir 0775 refused and mode unchanged"
+                 (let ((r (da/dist-alnr-launch exe b3w 1 0 1 1 nil 1024)))
+                   (and (launch-err-has r "data directory is writable by group or others: ")
+                        (not (launch-err-has r "mtls.cfg"))
+                        (equal (mode-of n3w) "775")))))
+         ;; 4. Restart on existing private 0700 dir preserves mode and data.
+         (b5 (cat d "/d8")) (n5 (cat b5 "/g0r0"))
+         (_m5 (sh-run (list "mkdir" "-m" "700" b5))) (_mn5 (sh-run (list "mkdir" "-m" "700" n5)))
+         (cl5 (must (da/dist-alnr-launch exe b5 1 0 1 1 nil 1024)))
+         (s5 (da/dist-alnr-put (da/dist-alnr-session (da/dancluster-seeds cl5) nil 945) 42 777))
+         (_c5 (da/dist-alnr-close (car s5)))
+         (v5 (must-proc (da/dist-alnr-proc cl5 0 0)))
+         (k5 (da/dist-alnr-kill9 cl5 0 0))
+         (cl5b (must (da/dist-alnr-restart (car k5) v5)))
+         (g5 (da/dist-alnr-get (da/dist-alnr-session (da/dancluster-seeds cl5b) nil 946) 42))
+         (gv5 (cdr g5))
+         (_c5b (da/dist-alnr-close (car g5)))
+         (ok5 (sub-check "restart on existing private 0700 dir keeps data and mode 0700"
+                (and (fx= (cdr s5) 0) (not (null gv5)) (fx= (car gv5) 777)
+                     (equal (mode-of b5) "700") (equal (mode-of n5) "700"))))
+         (_s5 (da/dist-alnr-shutdown cl5b))
+         ;; 5. Symlink in place of node dir (live and dangling) and base dir; refused node leaves 0755 base unchanged.
+         (b4 (cat d "/d9")) (t4 (cat d "/t0")) (gone (cat d "/g0"))
+         (_m4 (sh-run (list "mkdir" "-m" "700" b4))) (_c4 (sh-run (list "chmod" "755" b4)))
+         (_mt4 (sh-run (list "mkdir" "-m" "700" t4))) (_ct4 (sh-run (list "chmod" "755" t4)))
+         (t4-m (mode-of t4)) (b4-m (mode-of b4))
+         (_l4 (sh-run (list "ln" "-s" t4 (cat b4 "/g0r0"))))
+         (ok4a (sub-check "symlink node dir refused leaving target and 0755 base untouched"
+                 (and (launch-err-has (da/dist-alnr-launch exe b4 1 0 1 1 nil 1024) "data directory is a symlink: ")
+                      (equal (mode-of t4) t4-m) (equal (mode-of b4) b4-m))))
+         (b4d (cat d "/d10")) (_m4d (sh-run (list "mkdir" "-m" "700" b4d)))
+         (_l4d (sh-run (list "ln" "-s" gone (cat b4d "/g0r0"))))
+         (ok4b (sub-check "dangling symlink node dir refused and target not created"
+                 (and (launch-err-has (da/dist-alnr-launch exe b4d 1 0 1 1 nil 1024) "data directory is a symlink: ")
+                      (null (sys-lstat gone)))))
+         (b4b (cat d "/d11")) (_l4b (sh-run (list "ln" "-s" t4 b4b)))
+         (ok4c (sub-check "symlink base dir (plain, one and many trailing slashes) refused and target untouched"
+                 (and (launch-err-has (da/dist-alnr-launch exe b4b 1 0 1 1 nil 1024) "data directory is a symlink: ")
+                      (launch-err-has (da/dist-alnr-launch exe (cat b4b "/") 1 0 1 1 nil 1024) "data directory is a symlink: ")
+                      (launch-err-has (da/dist-alnr-launch exe (cat b4b "///") 1 0 1 1 nil 1024) "data directory is a symlink: ")
+                      (null (sys-lstat (cat t4 "/g0r0")))
+                      (equal (mode-of t4) t4-m))))
+         ;; 6. Bystander and cleanup/race/READY checks before any shared-path refusal checks.
+         (okb (bystander-phase exe d))
+         (okcl (launch-cleanup-phase exe d))
+         ;; 7. Sticky-bit base (1777 and 3700) and node directories (neutral names!) refused with exact error and mode unchanged.
+         (bstk (cat d "/d12")) (_ms1 (sh-run (list "mkdir" "-m" "700" bstk))) (_cs1 (sh-run (list "chmod" "1777" bstk)))
+         (bsg (cat d "/d14")) (_msg1 (sh-run (list "mkdir" "-m" "700" bsg))) (_csg1 (sh-run (list "chmod" "3700" bsg)))
+         (ok7s (sub-check "sticky base dirs 1777 and 3700 refused without changing mode"
+                 (and (equal (mode-of bstk) "1777")
+                      (launch-err-has (da/dist-alnr-launch exe bstk 1 0 1 1 nil 1024) "data directory has sticky bit (shared directory): ")
+                      (equal (mode-of bstk) "1777")
+                      (equal (mode-of bsg) "3700")
+                      (launch-err-has (da/dist-alnr-launch exe bsg 1 0 1 1 nil 1024) "data directory has sticky bit (shared directory): ")
+                      (equal (mode-of bsg) "3700"))))
+         (bnst (cat d "/d13")) (nstk (cat bnst "/g0r0"))
+         (_ms2 (sh-run (list "mkdir" "-m" "700" bnst))) (_ms3 (sh-run (list "mkdir" "-m" "700" nstk)))
+         (_cs2 (sh-run (list "chmod" "1777" nstk)))
+         (ok7n (sub-check "sticky node dir 1777 refused without changing mode"
+                 (and (equal (mode-of nstk) "1777")
+                      (launch-err-has (da/dist-alnr-launch exe bnst 1 0 1 1 nil 1024) "data directory has sticky bit (shared directory): ")
+                      (equal (mode-of nstk) "1777"))))
+         ;; 8. Root ("/", "//"), /tmp, //tmp, dot segments, and mkdir failure reason under regular file.
+         (pf (cat d "/f0")) (_wf (write-file pf "x"))
+         (tmp-m (mode-of "/tmp"))
+         (uid-r (sh-run (list "id" "-u")))
+         (is-root (and (fx= (car uid-r) 0) (equal (cdr uid-r) "0\n")))
+         (okr (sub-check "root base / and // refused by device/inode"
+                (and (launch-err-has (da/dist-alnr-launch exe "/" 1 0 1 1 nil 1024) "refusing root data directory: ")
+                     (launch-err-has (da/dist-alnr-launch exe "//" 1 0 1 1 nil 1024) "refusing root data directory: "))))
+         (ok6a (sub-check "sticky /tmp and //tmp refused without changing mode"
+                 (let ((want (if is-root "data directory has sticky bit (shared directory): " "data directory does not belong to the current user: ")))
+                   (and (launch-err-has (da/dist-alnr-launch exe "/tmp" 1 0 1 1 nil 1024) want)
+                        (launch-err-has (da/dist-alnr-launch exe "//tmp" 1 0 1 1 nil 1024) want)
+                        (equal (mode-of "/tmp") tmp-m)))))
+         (ok6b (sub-check "dot segment in base refused"
+                 (launch-err-has (da/dist-alnr-launch exe (cat b5 "/.") 1 0 1 1 nil 1024) "has a . or .. path segment")))
+         (ok6c (sub-check "mkdir failure under regular file includes reason"
+                 (launch-err-has (da/dist-alnr-launch exe (cat pf "/sub") 1 0 1 1 nil 1024) "Not a directory")))
+         ;; 9. Foreign-owned directory (skipped if running as root).
+         (ok7 (if is-root (let ((_ (print "[SKIP] foreign-owner check: running as root"))) t)
+                (sub-check "foreign-owned base /proc refused"
+                  (launch-err-has (da/dist-alnr-launch exe "/proc" 1 0 1 1 nil 1024) "data directory does not belong to the current user: ")))))
+    (cons (check "dir-mode-phase all checks passed"
+            (and ok1 ok2a ok2u ok2b ok3a ok3b ok4a ok4b ok4c ok5 okb (car okcl) ok7s ok7n okr ok6a ok6b ok6c ok7))
+          (or (cdr okcl) is-root))))
+
+;; Run every phase; returns (ok . skipped), propagating skips from dir-mode-phase and the four strace phases.
+(def- run-all ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
+  (let* ((rt (recovery-table (list 0 1 2 4) (list 0 1 2 3 4)))
+         (dm (dir-mode-phase exe base))
+         (ca (cluster-a exe base))
+         (cb (cluster-b exe base))
+         (cc (cluster-c exe base))
+         (rf (refused-phase exe base))
+         (df (diskfull-phase exe base))
+         (sp (stale-primary-phase exe base))
+         (rv (restore-valid-phase exe base))
+         (dw (demote-wire-phase exe base))
+         (fr (fence-reply-phase exe base))
+         (fp (fulldisk-primary-phase exe base))
+         (fd (fdatasync-race-phase exe base)))
+    (cons (and rt (car dm) ca cb cc rf (car df) sp (car rv) dw fr (car fp) (car fd))
+          (or (cdr dm) (cdr df) (cdr rv) (cdr fp) (cdr fd)))))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
+;; The final pkill sweep matches by command line on the unique mktemp path (regex-escaped via re-esc-from).
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
-  (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "dalnr-w11-test.XXXXXXXX") ""))
-         ((out str) (at mk 1)))
-    (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2))
-      (error "mktemp -d failed")
-      (let* ((base (sub out 0 (fx- (len out) 1)))
-             (r (res/from-try (xa-try (lambda () -> bool (run-all (sys-readlink "/proc/self/exe") base)))))
-             (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) ""))))
-             (_n (nap 200))
-             (left (da/dist-alnr-lingering base))
-             (rm (sys-exec (list "rm" "-rf" "--" base) "")))
-        (match r
-          ((res/Err e) (error e))
-          ((res/Ok _)
-            (let* ((_p (check "zero lingering shard processes" (fx= left 0)))
-                   (_d (check "scratch directory removed" (and (fx= (at rm 0) 0) (null (sys-lstat base)))))
-                   (_ (print "[PASS] ALL W11 DISTRIBUTED ALNR JEPSEN CHECKS PASSED")))
-              0)))))))
+  (let* ((td-r (sh-run (list "printenv" "TMPDIR")))
+         (td (if (and (fx= (car td-r) 0) (fx> (len (cdr td-r)) 1)) (sub (cdr td-r) 0 (fx- (len (cdr td-r)) 1)) "")))
+    (if (and (fx> (len td) 0) (or (not (string-eq-at td 0 "/")) (dot-seg-p td 0)))
+      (error (cat "[FAIL] refusing relative or dot-segment TMPDIR: " td))
+      (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "dalnr-w11-test.XXXXXXXX") ""))
+             ((out str) (at mk 1)))
+        (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2))
+          (error "mktemp -d failed")
+          (let ((base (sub out 0 (fx- (len out) 1))))
+            (if (not (safe-mktemp-base-p base))
+              (error (cat "unexpected mktemp base: " base))
+              (let* ((pat (re-esc-from base 0 nil))
+                     (r (res/from-try (xa-try (lambda () -> (pair bool bool) (run-all (sys-readlink "/proc/self/exe") base)))))
+                     (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" "--" pat) ""))))
+                     (_n (nap 200))
+                     (left (da/dist-alnr-lingering pat))
+                     (rm (sys-exec (list "rm" "-rf" "--" base) "")))
+                (match r
+                  ((res/Err e) (error e))
+                  ((res/Ok res-pair)
+                   (let* ((_p (check "zero lingering shard processes" (fx= left 0)))
+                          (_d (check "scratch directory removed" (and (fx= (at rm 0) 0) (null (sys-lstat base))))))
+                     (if (not (car res-pair))
+                       (error "[FAIL] one or more W11 phases returned false")
+                       (let ((_ (print (if (cdr res-pair)
+                                         "[PASS-WITH-SKIPS] W11 DISTRIBUTED ALNR JEPSEN CHECKS PASSED-WITH-SKIPS"
+                                         "[PASS] ALL W11 DISTRIBUTED ALNR JEPSEN CHECKS PASSED"))))
+                         0)))))))))))))
 
-;; Shard node children and the suite share one binary.
+;; Child helper for the 17 MiB first-line test: prints the launch error and waits for a line on stdin
+;; so the parent checks that the node and timeout wrapper are gone while this launcher is still alive.
+(def- hg-launch-child ((hscr str) (dir str)) -> i64 (!io !actors !try !exec)
+  (match (da/dist-alnr-launch hscr dir 1 0 1 1 nil 1024)
+    ((res/Ok cl) (let ((_ (da/dist-alnr-shutdown cl))) 1))
+    ((res/Err e) (let* ((_p (print e)) (_w (read-line))) 0))))
+
+;; Shard node children, the fresh-base umask/chattr/hg helpers and the suite share one binary.
 (def main () -> i64 (!fs !fs-ro !io !actors !try !exec)
   (let ((args (cli-args)))
-    (if (da/dist-alnr-child-p args) (dn/dan-node-main (cdr args)) (run-suite))))
+    (cond ((da/dist-alnr-child-p args) (dn/dan-node-main (cdr args)))
+          ((and (fx= (len args) 2) (equal (car args) "--dir-fresh"))
+           (dir-fresh-child (sys-readlink "/proc/self/exe") (nth 1 args)))
+          ((and (fx= (len args) 1) (equal (car args) "--chattr-dash"))
+           (chattr-dash-child (sys-readlink "/proc/self/exe")))
+          ((and (fx= (len args) 3) (equal (car args) "--hg-launch"))
+           (hg-launch-child (nth 1 args) (nth 2 args)))
+          (t (run-suite)))))
