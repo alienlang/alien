@@ -848,6 +848,25 @@
                  (same "out of range generation refused" (e/rocmans-rc (e/rocm-stream-create exhausted)) -1)
                  (same "close oracle consumed" (tape-steps (e/rocmsession-world after)) nil)))))
 
+;; The strict tape pins the exact graph-destroy order: the owned stream drains first, the device
+;; sync follows, and only then does the destroy itself run. A second destroy stays local.
+(def- test-graph-destroy-drain-order () -> i64
+  (let* ((steps (list (handle-step "stream-create" 0 1 "" 8192)
+                      (handle-step "capture-end" 8192 0 "" 16384)
+                      (small-step "stream-capturing" 8192 0 0 0 "") (status-step "stream-sync" 8192 0 0)
+                      (small-step "stream-capturing" 0 0 0 0 "") (status-step "device-sync" 0 0 0)
+                      (status-step "graph-destroy" 16384 0 0)))
+         (x (e/rocm-session-new (make-tape steps) 1 23))
+         (s (e/rocm-stream-create x)) (g (e/rocm-capture-end (e/rocmans-session s) (e/rocmans-handle s)))
+         (r (e/rocm-graph-destroy (e/rocmans-session g) (e/rocmans-handle g)))
+         (again (e/rocm-graph-destroy (e/rocmans-session r) (e/rocmans-handle g))))
+    (tally (list (same "graph destroy drains stream then device, destroys, and twice is local"
+                       (list (e/rocmans-rc r) (len (e/rocmsession-resources (e/rocmans-session r)))
+                             (tape-steps (e/rocmsession-world (e/rocmans-session r)))
+                             (e/rocmans-rc again)
+                             (tape-steps (e/rocmsession-world (e/rocmans-session again))))
+                       (list 0 1 nil -1 nil))))))
+
 ;; Driver that performs real output.
 (struct IoMock (n i64))
 ;; Effectful driver answering a healthy device probe.
@@ -871,7 +890,7 @@
                      (fx+ (test-load-refusals) (fx+ (test-live-capture) (test-pending-and-generation)))))
          (regressions (fx+ (fx+ (test-close-allocs) (test-close-modules))
                            (fx+ (test-image-release) (test-fault-boundaries))))
-         (guards (fx+ (test-launch-overlaps) (test-duplicate-handle)))
+         (guards (fx+ (fx+ (test-launch-overlaps) (test-duplicate-handle)) (test-graph-destroy-drain-order)))
          (r (e/rocm-init-device (e/rocm-session-new (make-iomock 0) 1 1) 0)))
     (chk "io driver init" (and (fx= (e/rocmans-rc r) 0)
                                (fx= (iomock-n (e/rocmsession-world (e/rocmans-session r))) 5)))

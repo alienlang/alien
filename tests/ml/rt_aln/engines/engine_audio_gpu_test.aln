@@ -1256,12 +1256,35 @@
                 (+ (same "poisoned" (g/agrt-rc poisoned) -100)
                    (+ (same "poisoned destroy" (g/agrt-rc gone) 0)
                       (clean-count (g/agrt-world gone))))))))))
+;; Commands the engine itself never builds still have to stop in ag-run. A layout whose leading
+;; dimension can't hold its rows, and a 4096-byte path, never reach the driver.
+(def- test-cmd-refusals () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (e (must-eng a h)) (c0 (o/ag-enter (o/ag-cx (g/agrt-world a) (g/agrt-global a) e)))
+         (calls0 (mock-calls (o/agcx-world c0)))
+         (bad-layout (o/ag-run (o/LtLayoutCreate 8 4 7) c0))
+         (good-layout (o/ag-run (o/LtLayoutCreate 8 4 8) c0))
+         (layout-gone (o/ag-run (o/LtLayoutDel (o/ag-vint good-layout)) good-layout))
+         (bad-path (o/ag-run (o/FileOpen (bytes-from-tvec (u8-vec-make 4096 97) 0 4096)) c0))
+         (opened (o/ag-run (o/FileOpen (bytes-from-tvec (u8-vec-make 4095 97) 0 4095)) c0))
+         (closed (o/ag-run (o/FileClose (o/ag-vint opened)) opened))
+         (gone (g/ag-engine-destroy a h 4194304)))
+    (+ (same "layout leading dimension below rows refused locally"
+             (list (o/agcx-st bad-layout) (mock-calls (o/agcx-world bad-layout))) (list -1 calls0))
+       (+ (same "layout leading dimension at rows runs"
+                (list (o/agcx-st good-layout) (o/agcx-st layout-gone)) (list 0 0))
+          (+ (same "4096 byte path refused locally"
+                   (list (o/agcx-st bad-path) (mock-calls (o/agcx-world bad-path))) (list -1 calls0))
+             (+ (same "4095 byte path opens and closes"
+                      (list (o/agcx-st opened) (o/agcx-st closed)) (list 0 0))
+                (+ (same "cmd refusals destroy" (g/agrt-rc gone) 0)
+                   (clean-count (g/agrt-world gone)))))))))
 ;; Runs every suite and reports the exact check count.
 (def xa-cli-main () -> i64 (!io !try)
   (let* ((a (test-pure)) (b (test-lifecycle)) (c (test-create-edges)) (d (test-validation))
          (e (test-faults)) (f (test-mock)) (g (test-more)) (h (test-staging)) (i (test-kernel18))
          (j (test-graphs)) (k (test-io)) (l (test-lost)) (m (test-first)) (n1 (test-planmap)) (n2 (test-fd0)) (n3 (test-bursts))
          (o1 (test-fatal-close)) (o2 (test-stream-read)) (o3 (test-probe-query)) (o4 (test-fatal-scope)) (o5 (test-general-decode))
-         (o6 (test-syncs)) (o7 (test-audit-enc)) (o8 (test-enter-fail)) (o9 (test-status-codes))
-         (n (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h (+ i (+ j (+ k (+ l (+ m (+ n1 (+ n2 (+ n3 (+ o1 (+ o2 (+ o3 (+ o4 (+ o5 (+ o6 (+ o7 (+ o8 o9))))))))))))))))))))))))))
+         (o6 (test-syncs)) (o7 (test-audit-enc)) (o8 (test-enter-fail)) (o9 (test-status-codes)) (o10 (test-cmd-refusals))
+         (n (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h (+ i (+ j (+ k (+ l (+ m (+ n1 (+ n2 (+ n3 (+ o1 (+ o2 (+ o3 (+ o4 (+ o5 (+ o6 (+ o7 (+ o8 (+ o9 o10)))))))))))))))))))))))))))
     (print (cat "engine_audio_gpu_test PASS " (str n) " checks")) 0))

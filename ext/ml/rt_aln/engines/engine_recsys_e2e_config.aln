@@ -17,10 +17,10 @@
           cfg-with-tables cfg-with-rows cfg-with-dim cfg-with-pool cfg-with-seed cfg-with-batch cfg-with-steps cfg-with-warmup
           cfg-with-gpus cfg-with-lr cfg-with-sparse-lr cfg-with-dense-mean cfg-with-dense-std cfg-with-spec cfg-with-shard
           cfg-with-ckpt-load cfg-with-ckpt-save cfg-with-out-json cfg-with-train cfg-with-fp8 cfg-with-graph
-          cfg-with-self-test cfg-with-help default-cfg usage parse-args apply-spec spec-ok? parse-f32-bits f32-of
+          cfg-with-self-test cfg-with-help default-cfg usage parse-args apply-spec parse-f32-bits f32-of
           f32-bits-of valid-steps? run-validation preflight same-path? paths-safe?
-          at-or list-len map-l filter-l fold-l range-l put-at member? assoc-or u32-at u64-at i64-at u64-of
-          u16-at put-u32 put-u64 put-u16 put-bytes zeros f32-at bf16-of span-ok? overlap? spans-ok?)
+          at-or list-len map-l filter-l fold-l range-l put-at member? assoc-or u32-at u64-at u64-of
+          u16-at put-u32 put-u64 put-bytes zeros f32-at bf16-of span-ok? overlap? spans-ok?)
 
   ;; ------------------------------------------------------------------ small shared helpers
 
@@ -57,7 +57,6 @@
   (def u32-at ((s str) (i any)) -> i64 (bytes-u32-at s i))
   (def u16-at ((s str) (i any)) -> i64 (fxor (byte s i) (fxshl (byte s (fx+ i 1)) 8)))
   (def u64-at ((s str) (i any)) -> int (+ (bytes-u32-at s i) (* (bytes-u32-at s (+ i 4)) 4294967296)))
-  (def i64-at ((s str) (i any)) -> int (let ((v (u64-at s i))) (if (>= v 9223372036854775808) (- v 18446744073709551616) v)))
   ;; The unsigned 64-bit word of x. A driver may answer with the high bit set as a negative signed i64 (for example
   ;; 0xb400000000001000 as -5476377146882519040); this is the same word, so handles judged below use it and never leak.
   (def u64-of ((x any)) -> int (if (integerp x) (mod x 18446744073709551616) 0))
@@ -70,7 +69,6 @@
   (def put-bytes ((s str) (i i64) (b str)) -> str
     (cat (sub s 0 i) b (sub s (fx+ i (len b)) (len s))))
   (def put-u32 ((s str) (i i64) (v int)) -> str (put-bytes s i (word-bytes v 4 0 "")))
-  (def put-u16 ((s str) (i i64) (v int)) -> str (put-bytes s i (word-bytes v 2 0 "")))
   (def put-u64 ((s str) (i i64) (v int)) -> str (put-bytes s i (word-bytes v 8 0 "")))
   (def- word-bytes ((v int) (n i64) (i i64) (acc str)) -> str
     (if (fx>= i n)
@@ -313,9 +311,6 @@
                      (if (fx= (ws s (fx+ j 1)) (len s)) (spec-set c kid v) nil))
                     ((or (fx>= j (len s)) (not (fx= (byte s j) 44))) nil)
                     (t (spec-from (spec-set c kid v) s (ws s (fx+ j 1)) (fxor seen (fxshl 1 kid)))))))))))
-  ;; True when a spec file's bytes are a document this program takes. The reader caps the file at 8192 bytes plus the byte
-  ;; that proves it was longer, and a NUL anywhere ends the C string early, so both are errors here too.
-  (def spec-ok? ((s str)) -> bool (and (fx<= (len s) 8192) (not (null (apply-spec (default-cfg) s)))))
 
   ;; ------------------------------------------------------------------ command line
 

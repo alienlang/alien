@@ -111,6 +111,14 @@
       (chk "utf8 surrogate refused"
            (not (e/fsm-utf8-valid (cat (byte-str 237) (byte-str 160) (byte-str 128)))))
       (chk "utf8 truncated refused" (not (e/fsm-utf8-valid (byte-str 195))))
+      ;; U+10FFFF is the last scalar value, and the next four-byte sequence names none.
+      (chk "utf8 U+10FFFF ok"
+           (e/fsm-utf8-valid (cat (byte-str 244) (byte-str 143) (byte-str 191) (byte-str 191))))
+      (chk "utf8 past U+10FFFF refused"
+           (not (e/fsm-utf8-valid (cat (byte-str 244) (byte-str 144) (byte-str 128) (byte-str 128)))))
+      ;; F5 is the first lead byte past the four-byte range, so F5 80 80 80 can't start a scalar.
+      (chk "utf8 F5 lead refused"
+           (not (e/fsm-utf8-valid (cat (byte-str 245) (byte-str 128) (byte-str 128) (byte-str 128)))))
       (same "empty vocab" (car (e/fsm-vocab-new nil nil nil)) -1)
       (same "eos out of range" (car (e/fsm-vocab-new (list "a") (list 1) (list 0))) -1)
       (same "too many eos"

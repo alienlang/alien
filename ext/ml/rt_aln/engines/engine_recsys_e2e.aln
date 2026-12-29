@@ -81,9 +81,6 @@
       (if (fx= (ret-rc r) 0) (cons nil s) (cons (status-err "cuCtxSynchronize" (ret-rc r)) (poison s)))))
   (def- (current d !e :where (Drv d !e)) ((s (Sess d)) (rank i64)) -> (pair any (Sess d)) !e
     (must s "cuCtxSetCurrent" (list (get (rank-of s rank) "ctx"))))
-  ;; A host operation that has to succeed.
-  (def- (host d !e :where (Drv d !e)) ((s (Sess d)) (op sym) (args list) (what str)) -> (pair any (Sess d)) !e
-    (with-step r s (ask s op args) (cons (if (fx= (ret-rc r) 0) (okv r) what) s)))
   ;; Steps over indices until one fails. The function runs at once and is never stored.
   (def- (each-rank d !e :where (Drv d !e)) ((s (Sess d)) (xs list) (f (fn ((Sess d) any) (pair any (Sess d)) !e))) -> (pair any (Sess d)) !e
     (if (null xs) (cons nil s) (go s (funcall f s (car xs)) (each-rank s (cdr xs) f))))
