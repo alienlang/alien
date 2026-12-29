@@ -2907,7 +2907,6 @@
            (ok (if (equal want "") (equal got "") (fx>= (string-find got want 0) 0))))
       (print (cat "[void-class] " (nth 0 c) ": " (if ok "PASS" "FAIL") " expected '" want "', got '" got "'"))
       (xav-sd-void-loop (cdr cs) (fx+ n 1) (if ok bad (cons c bad))))))
-
 ;; Both native architectures run through the same strict whole-program path used by --dump.
 (def- xav-sd-void-selftest () -> (pair bool str) (!io)
   (xav-sd-void-loop (append (xav-sd-void-call-cases t nil) (xav-sd-void-call-cases t t) (xav-sd-void-exit-cases t)
@@ -2917,3 +2916,83 @@
                           (xav-sd-void-tail-cases t) (xav-sd-void-tail-cases nil) (xav-sd-void-state-cases)
                           (xav-sd-void-summary-cases t) (xav-sd-void-summary-cases nil)
                           (xav-sd-r3-fp-cases) (xav-sd-r3-ret-class-cases) (xav-sd-r3-adr-cases) (xav-sd-r3-dump-cases) (xav-sd-ext-fp-cases) (xav-sd-fp-sys-livein-cases) (xav-a64b-mv-slot-cases) (xav-negc-push-value-cases)) 0 nil))
+;; Check the abstract result of in-place SUBS without needing a memory access on either edge.
+(def- xav-test-subk-flags () -> (? str)
+  (let* ((st (xav-sd-mk-st (map) (map) (vec 0 'subk 4) nil 0 nil))
+         (max (xav-sd-max))
+         (wrapped (xav-sd-set-raw st 0 (xav-sd-k max)))
+         (mixed (xav-sd-set-raw st 0 (xav-sd-iv (- max 4) max nil)))
+         (ordinary (xav-sd-set-raw st 0 (xav-sd-iv -8 8 nil)))
+         (sign-edge (xav-sd-edge ordinary "mi" t))
+         (order-edge (xav-sd-edge ordinary "lo" t)))
+    (cond
+      ((not (equal (xav-sd-edge wrapped "lt" t) wrapped)) "SUBS: wrapped inverse cannot rule out signed LT")
+      ((not (equal (xav-sd-edge mixed "lt" t) mixed)) "SUBS: partially wrapped inverse cannot rule out signed LT")
+      ((not (null (xav-sd-edge wrapped "mi" t))) "SUBS: N comes from the machine result")
+      ((not (null (xav-sd-edge wrapped "eq" t))) "SUBS: Z comes from the machine result")
+      ((not (= (xav-sd-hi (xav-sd-get sign-edge 0)) -1)) "SUBS: MI bounds the result")
+      ((not (equal (xav-sd-const (xav-sd-get (xav-sd-edge ordinary "eq" t) 0)) 0)) "SUBS: EQ means a zero result")
+      ((not (and (= (xav-sd-lo (xav-sd-get order-edge 0)) -4) (= (xav-sd-hi (xav-sd-get order-edge 0)) -1)))
+       "SUBS: LO refines a representable inverse using the original operand")
+      (t nil))))
+;; Run one instruction through the actual static-data transfer, with no label or memory side effects.
+(def- xav-test-flag-step ((x64 bool) (st vec) (ins list)) -> vec
+  (let* ((ctx (vec "flags" 0 x64))
+         (r (if x64 (xav-sd-x64-step st ins (map) ctx) (xav-sd-a64-step st ins (map) ctx))))
+    (if (null (car r)) (error (cat "flag transfer failed: " (cdr r))) (car r))))
+;; The AArch64 compare record names the actual operand, and flag-neutral writes invalidate only stale register references.
+(def- xav-test-a64-flags () -> (? str) !try
+  (let* ((rec (vec 0 1))
+         (st (xav-sd-mk-st (map) (map) rec nil 0 nil))
+         (st (xav-sd-set-raw (xav-sd-set-raw st 31 (xav-sd-fv -16)) 2 (xav-sd-pvx (vec nil nil nil 8) 0 0 8 nil)))
+         (cmp (xav-test-flag-step nil st '(cmp-r 0 31)))
+         (keep (xav-test-flag-step nil st '(orr-r 3 2 1)))
+         (keep-alias (xav-test-flag-step nil st '(orr-r 1 2 1)))
+         (kill (xav-test-flag-step nil st '(orr-r 0 2 1))))
+    (cond
+      ((not (equal (xav-sd-const (xav-sd-get (xav-sd-edge cmp "eq" t) 0)) 0)) "CMP xN, XZR must refine against zero")
+      ((not (null (at (xav-test-flag-step nil st '(cmp-r 31 0)) 2))) "CMP XZR, xN must not name SP")
+      ((not (null (at (xav-test-flag-step nil st '(tst-r 31 31)) 2))) "TST XZR, XZR must not name SP")
+      ((not (null (at (xav-test-flag-step nil st '(tst-bm 31 0 2)) 2))) "TST XZR, #imm must not name SP")
+      ((not (null (at (xav-test-flag-step nil st '(fcmp-s 0 1)) 2))) "FCMP must replace an integer NZCV record")
+      ((not (and (equal (at keep 2) rec) (equal (at keep-alias 2) rec))) "ORR must preserve an unrelated NZCV record")
+      ((not (null (at kill 2))) "ORR must drop a compare record naming its destination")
+      (t nil))))
+;; MOV, MOVZX and SHLX preserve EFLAGS; BZHI and both scalar float compares replace them.
+(def- xav-test-x64-flags () -> (? str) !try
+  (let* ((rec (vec 0 'reg 1))
+         (st (xav-sd-mk-st (map) (map) rec nil 0 nil))
+         (st (xav-sd-set-raw st 2 (xav-sd-taint)))
+         (setcc (xav-test-flag-step t st '(140 "e" 2)))
+         (zx (xav-test-flag-step t setcc '(141 2)))
+         (pair-zx (car (xav-sd-setcc-zx setcc (put (map) 0 '(140 "e" 2)) 1 '(141 2) t)))
+         (feature (vec 0 0 nil 1 nil)))
+    (cond
+      ((not (equal (at (xav-test-flag-step t st '(56 2 3)) 2) rec)) "MOV r32 must preserve an unrelated compare")
+      ((not (null (at (xav-test-flag-step t st '(56 1 3)) 2))) "MOV r32 must invalidate a written RHS")
+      ((not (and (equal (at zx 2) rec) (= (xav-sd-lo (xav-sd-get zx 2)) 0) (= (xav-sd-hi (xav-sd-get zx 2)) 1)))
+       "SETcc/MOVZX must yield a boolean and preserve the unrelated compare")
+      ((not (equal pair-zx zx)) "adjacent SETcc/MOVZX transfer must agree with the individual steps")
+      ((not (null (at (xav-test-flag-step t st '(141 0)) 2))) "MOVZX must invalidate a written LHS")
+      ((not (equal (at (xav-test-flag-step t st '(384 3 4 5)) 2) rec)) "SHLX must preserve an unrelated compare")
+      ((not (null (at (xav-test-flag-step t st '(392 3 4 5)) 2))) "BZHI must replace static-data EFLAGS provenance")
+      ((not (fx= (at (xav-amir-fpx-step feature '(392 3 4 5)) 3) 0)) "BZHI must replace CPU feature EFLAGS provenance")
+      ((or (not (null (at (xav-test-flag-step t st '(91 0 1)) 2)))
+           (not (null (at (xav-test-flag-step t st '(416 0 1)) 2)))) "UCOMISD/UCOMISS must replace an integer EFLAGS record")
+      (t nil))))
+;; The four ADDS/SUBS forms discard XZR writes, while shifted immediates preserve frame offsets in real destinations.
+(def- xav-test-flag-csp () -> (? str)
+  (let* ((st (put (put (xav-a64-csp-st-entry) 31 (cons 'f -32)) 2 (cons 'k 8)))
+         (cx (vec (map) (map) (map) (map) (map) (map) (map))))
+    (cond
+      ((not (equal (xav-a64-csp-step-raw st '(adds-i 31 2 16) 0 cx) st)) "ADDS to XZR must leave SP unchanged")
+      ((not (equal (xav-a64-csp-step-raw st '(subs-i 31 2 16) 0 cx) st)) "SUBS to XZR must leave SP unchanged")
+      ((not (equal (xav-a64-csp-step-raw st '(adds-i12 31 31 1) 0 cx) st)) "shifted ADDS to XZR must leave SP unchanged")
+      ((not (equal (xav-a64-csp-step-raw st '(subs-i12 31 31 1) 0 cx) st)) "shifted SUBS to XZR must leave SP unchanged")
+      ((not (equal (at (xav-a64-csp-step-raw st '(adds-i12 3 31 1) 0 cx) 3) (cons 'f 4064))) "shifted ADDS must carry the SP-derived offset")
+      ((not (equal (at (xav-a64-csp-step-raw st '(subs-i12 3 31 1) 0 cx) 3) (cons 'f -4128))) "shifted SUBS must carry the SP-derived offset")
+      ((not (equal (at (xav-a64-csp-step-raw st '(sub-i12 31 31 1) 0 cx) 31) (cons 'f -4128))) "unflagged SUB still writes SP")
+      (t nil))))
+;; Run flag-transfer invariants before the full compiler fixture suite.
+(def xav-test-flag-transfers () -> (? str) !try
+  (or (xav-test-subk-flags) (xav-test-a64-flags) (xav-test-x64-flags) (xav-test-flag-csp)))
