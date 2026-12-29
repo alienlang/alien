@@ -163,16 +163,21 @@
   ;; Conservative wire encoded byte size of one SyncRow (used to enforce 2.5 MiB row-payload limit, section 9.6).
   (def sync-row-est-bytes ((r SyncRow)) -> i64 (row-est-bytes nil r))
 
-  ;; sync-row-est-bytes of r. A valid row of table st needs no sorted key list.
-  (def- row-est-bytes ((st (? SyncTable)) (r SyncRow)) -> i64
+  ;; Shared byte-size core for est (eb=1, acc=32, del=32) and ADMC wire (eb=0, acc=28, del=26) forms.
+  ;; A wire alive Gran tuple is exactly est minus 4, which is (tuple bytes + 28).
+  (def- row-bytes-core ((st (? SyncTable)) (r SyncRow) (eb i64) (acc i64) (del i64)) -> i64
     (match r
       ((SyncRowCell cr)
        (let ((cols (rg/cellrow-cols cr)))
-         (rg/cell-cols-est-bytes (if (null st) (map-keys cols) (row-col-ids st cols)) cols 1 32)))
+         (rg/cell-cols-est-bytes (if (null st) (map-keys cols) (row-col-ids st cols)) cols eb acc)))
       ((SyncRowGran rr)
        (match (rg/rowgranrow-val rr)
-         ((rg/RowRegDeleted) 32)
-         ((rg/RowRegAlive vs) (rg/vec-vals-est-bytes vs 0 (vec-len vs) 32))))))
+         ((rg/RowRegDeleted) del)
+         ((rg/RowRegAlive vs) (rg/vec-vals-est-bytes vs 0 (vec-len vs) acc))))))
+
+  ;; sync-row-est-bytes of r. A valid row of table st needs no sorted key list.
+  (def- row-est-bytes ((st (? SyncTable)) (r SyncRow)) -> i64
+    (row-bytes-core st r 1 32 32))
 
   ;; Column ids of a valid cell row's registers, in no fixed order: a row with a register for each column but the key has
   ;; those of its table.
@@ -181,12 +186,9 @@
       (synctable-reg-cids st)
       (map-keys cols)))
 
-  ;; Exact ADMC wire bytes of r.
+  ;; Exact ADMC wire bytes of r (same single match as est, with wire constants).
   (def- sync-row-wire-bytes ((r SyncRow)) -> i64
-    (match r
-      ((SyncRowCell cr) (rg/cell-cols-est-bytes (map-keys (rg/cellrow-cols cr)) (rg/cellrow-cols cr) 0 28))
-      ((SyncRowGran rr)
-       (match (rg/rowgranrow-val rr) ((rg/RowRegDeleted) 26) ((rg/RowRegAlive _) (fx- (sync-row-est-bytes r) 4))))))
+    (row-bytes-core nil r 0 28 26))
 
   ;; Exact ADMC wire bytes of rows, added to acc (100% tail-recursive).
   (def- rows-wire-bytes ((rs (list SyncRow)) (acc i64)) -> i64
