@@ -1192,6 +1192,18 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
 
 ---
 
+### Native IR Verifier Condition Flags
+
+The freestanding static-data verifier keeps a compare record separate from register values. Flag writers replace
+that record. A flag-preserving instruction keeps it only if all named operands still hold their compared values.
+For example, x86-64 `movzx` and AArch64 `orr` preserve flags, while `bzhi`, `ucomiss` and `fcmp` do not.
+
+For AArch64 in-place `subs`, N and Z describe the machine result. Signed and unsigned ordering describe the
+original operand. The verifier reconstructs that operand only if the entire inverse interval fits in signed
+64 bits; otherwise it keeps the edge without narrowing. In immediate `adds` and `subs`, operand 31 reads SP
+but destination 31 discards the result as XZR. The safepoint verifier tracks stack-derived results in real
+registers, including for immediates shifted by 12. Register `cmp` and `tst` read XZR, not SP.
+
 ## Known Issues & Open Work
 
 - **Legacy `append` on flat vectors**: An untyped call such as `(append (vec 1 2) (vec 3))` may return only the second vector. Use [`vec-append`](api-reference.md#family-preserving-vector-operations), which checks that both operands belong to the same vector family and copies both payloads.

@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **IR verifier condition flags:** AArch64 in-place `subs` uses the result for sign and zero tests and does not
+  prune ordering edges from a potentially wrapped inverse. Flag-setting immediate forms discard XZR writes,
+  while their shifted GPR results preserve stack-derived provenance. The x86-64 verifier no longer carries a
+  comparison across `bzhi`, and retains valid comparisons across unrelated `mov` and `movzx` writes.
 - **Plugin and WASAPI teardown with a late callback:** When a stop timed out, `destroy` of the CLAP adapter and of the WASAPI shim
   freed the retired context even if its callback was still inside, and the CLAP adapter with it. The callback then read freed
   memory. The slab and the sample buffers were never freed. Now destroy frees each idle retired context with its buffers, and

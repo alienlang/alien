@@ -2856,8 +2856,14 @@
         (xav-run-sh-units-rt-loop (cdr cases) comp rt-tbls (fx+ cnt 1) verbose
           (if verbose (cons (cat "  [OK] " (nth 0 (car cases)) " -> output verifies") logs-rev) logs-rev))))))
 
-;; Run compiler fixtures, rejection tests, encoder and ELF-binding checks with the heaviest jobs first.
+;; Check flag-transfer invariants before launching the compiler fixtures.
 (def xav-run-self-test ((comp str) (td str) verbose (jobs i64)) (!io !fs !exec !actors !try)
+  (let ((err (xav-test-flag-transfers)))
+    (if (null err) (xav-run-self-test-fixtures comp td verbose jobs)
+      (values nil (cat "Condition-flag transfer: " err)))))
+
+;; Run compiler fixtures, rejection tests, encoder and ELF-binding checks with the heaviest jobs first.
+(def- xav-run-self-test-fixtures ((comp str) (td str) verbose (jobs i64)) (!io !fs !exec !actors !try)
   (let* ((rt-tbls (xav-make-rt-tables))
          (n22-lp (xav-write-n22-reg td))
          (r3-lp (xav-write-r3-reg td))
