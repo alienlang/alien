@@ -1,11 +1,4 @@
-/*
- * ext/touch/core/am_mem.h -- Freestanding C11 memory, LE wire, UTF-8, and
- * UB-free I_MOB checked arithmetic primitives for AlienTouch (touch).
- *
- * Zero libc <string.h>/<stdlib.h> dependency so cross-object builds for
- * arm64-apple-ios17.0 (Mach-O) and aarch64-linux-android29 (PIC ELF) compile
- * cleanly off-SDK on Linux.
- */
+/* Temporary compatibility for the C adapters, emitted C11 apps, and the C ABI tests. */
 #ifndef ALIEN_TOUCH_MEM_H
 #define ALIEN_TOUCH_MEM_H
 
@@ -17,11 +10,7 @@
 extern "C" {
 #endif
 
-/* Under -DAM_WASM_OUTLINE_HELPERS (used by ext/touch/web/build_wasm.aln),
- * Wasm32 shared helpers are emitted once in am_runtime.c (AM_WASM_OUTLINE_IMPL).
- * Under explicit -DAM_NATIVE_OUTLINE_HELPERS, selected large cold helpers are
- * emitted once in am_runtime.c (AM_NATIVE_OUTLINE_IMPL) while all hot per-node
- * and per-value accessors remain static inline. */
+/* Wasm32 memory helpers are emitted once by am_runtime.c with AM_WASM_OUTLINE_IMPL. */
 #if defined(AM_WASM_OUTLINE_HELPERS) && defined(AM_NATIVE_OUTLINE_HELPERS)
 #  error "Define only one of AM_WASM_OUTLINE_HELPERS or AM_NATIVE_OUTLINE_HELPERS"
 #endif
@@ -37,10 +26,8 @@ extern "C" {
     !defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_NATIVE_OUTLINE_HELPERS)
 #  define AM_SHARED(link, type, name, args) \
     __attribute__((weak, visibility("hidden"))) type name args __asm__("am_priv_" #name); type name args
-#  define AM_SIZE_NOINLINE __attribute__((noinline))
 #else
 #  define AM_SHARED(link, type, name, args) link type name args
-#  define AM_SIZE_NOINLINE
 #endif
 
 /* ========================================================================= */
@@ -71,22 +58,6 @@ static inline void *am_memcpy(void *dst, const void *src, size_t n) {
 #endif
 }
 
-static inline int am_memcmp(const void *a, const void *b, size_t n) {
-#if defined(__OPTIMIZE_SIZE__)
-    return (n != 0) ? __builtin_memcmp(a, b, n) : 0;
-#else
-    if (__builtin_constant_p(n)) return (n != 0) ? __builtin_memcmp(a, b, n) : 0;
-    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
-    while (n >= 8U) {
-        uint64_t va, vb;
-        __builtin_memcpy(&va, pa, 8U); __builtin_memcpy(&vb, pb, 8U);
-        if (va != vb) break;
-        pa += 8U; pb += 8U; n -= 8U;
-    }
-    for (size_t i = 0; i < n; ++i) if (pa[i] != pb[i]) return (pa[i] < pb[i]) ? -1 : 1;
-    return 0;
-#endif
-}
 #define AM_MEM_BULK 0
 #else
 #if defined(AM_WASM_AOT_ONLY) && defined(__wasm32__) && defined(__wasm_bulk_memory__)
@@ -137,20 +108,6 @@ AM_OUT_LINK void *am_memset(void *dst, int v, size_t n) {
 }
 #endif
 
-#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
-int am_memcmp(const void *a, const void *b, size_t n);
-#else
-AM_OUT_LINK int am_memcmp(const void *a, const void *b, size_t n) {
-    const uint8_t *pa = (const uint8_t *)a;
-    const uint8_t *pb = (const uint8_t *)b;
-    for (size_t i = 0; i < n; ++i) {
-        if (pa[i] != pb[i]) {
-            return (pa[i] < pb[i]) ? -1 : 1;
-        }
-    }
-    return 0;
-}
-#endif
 #endif
 
 #ifdef AM_MEM_BULK
@@ -194,7 +151,6 @@ static inline uint32_t am_rd_u32(const uint8_t *p) { uint32_t v; __builtin_memcp
 static inline uint64_t am_rd_u64(const uint8_t *p) { uint64_t v; __builtin_memcpy(&v, p, 8); return v; }
 static inline int32_t  am_rd_i32(const uint8_t *p) { int32_t  v; __builtin_memcpy(&v, p, 4); return v; }
 static inline int64_t  am_rd_i64(const uint8_t *p) { int64_t  v; __builtin_memcpy(&v, p, 8); return v; }
-static inline void am_wr_u16(uint8_t *p, uint16_t v) { __builtin_memcpy(p, &v, 2); }
 static inline void am_wr_u32(uint8_t *p, uint32_t v) { __builtin_memcpy(p, &v, 4); }
 static inline void am_wr_u64(uint8_t *p, uint64_t v) { __builtin_memcpy(p, &v, 8); }
 static inline void am_wr_i32(uint8_t *p, int32_t  v) { __builtin_memcpy(p, &v, 4); }
@@ -221,11 +177,6 @@ static inline int32_t am_rd_i32(const uint8_t *p) {
 
 static inline int64_t am_rd_i64(const uint8_t *p) {
     return am_u64_to_i64(am_rd_u64(p));
-}
-
-static inline void am_wr_u16(uint8_t *p, uint16_t v) {
-    p[0] = (uint8_t)(v & 0xFFU);
-    p[1] = (uint8_t)((v >> 8) & 0xFFU);
 }
 
 static inline void am_wr_u32(uint8_t *p, uint32_t v) {

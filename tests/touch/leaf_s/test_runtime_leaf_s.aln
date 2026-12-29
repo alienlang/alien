@@ -142,9 +142,9 @@
         ((equal (car paths) path) (without (cdr paths) path))
         (t (cons (car paths) (without (cdr paths) path)))))
 
-;; The historical Git inputs retain am_reconcile.c and its .aln leaf; today's am_runtime.c keeps only a thin wrapper
-;; around am_reconcile_leaf_s.als. Substitute the historical objects; the current header lacks their scratch macro.
-(def- historical-reconciler ((cc str) (dir str) (defs (list str)) (base str) (common (list str))) -> (list str) (!fs !exec)
+;; The historical Git inputs retain am_reconcile.c and its .aln leaf. Use the last VM's private memory header with
+;; current layouts; the reconciler's older header lacks the unsigned conversion needed by the shared protocol.
+(def- historical-reconciler ((cc str) (dir str) (defs (list str)) (base str) (memory str) (common (list str))) -> (list str) (!fs !exec)
   (let ((src (cat dir "/original_reconcile.c")) (obj (cat dir "/original_reconcile.o"))
         (leaf-src (cat dir "/original_reconcile_leaf.aln")) (leaf (cat dir "/original_reconcile_leaf.o"))
         (current (cat dir "/am_reconcile_leaf_s.o")))
@@ -153,7 +153,7 @@
       (run-ok "read historical reconcile leaf" (list "git" "show" (cat base ":ext/touch/core/am_reconcile_leaf_s.aln"))))
     (build-leaf (native/dbm-host-alien-target) "-O2" leaf-src leaf nil)
     (run-ok "compile the historical reconciler"
-      (append (list cc "-O2" "-std=c11" "-Iext/touch/core" "-DAM_LIS_SCRATCH(m)=(10U*(uint32_t)(m)+8U)") defs
+      (append (list cc "-O2" "-std=c11" "-Iext/touch/core" "-include" memory "-DAM_LIS_SCRATCH(m)=(10U*(uint32_t)(m)+8U)") defs
               (list "-c" src "-o" obj)))
     (cons obj (cons leaf (without common current)))))
 
@@ -169,8 +169,8 @@
         ((or (s/ends-with (car objs) "/am_vm_leaf_s.o") (s/ends-with (car objs) "/am_rt_leaf_s.o")) (without-values (cdr objs)))
         (t (cons (car objs) (without-values (cdr objs))))))
 
-;; The historical runtime needs the last C VM and its leaf. Compile that VM with the headers of its own revision,
-;; not with current headers that have dropped the helpers it used.
+;; Use the last VM's source, its leaf, and its own headers, unchanged from Git. Share only its memory header with the older
+;; reconciler, which still uses the current layouts.
 (def- old-values ((cc str) (dir str) (defs (list str)) (common (list str))) -> (list str) (!fs !exec)
   (let* ((base "c020cb95447bf2410b1e41dffcda356b5c994178") (core (cat base ":ext/touch/core/"))
          (hdr (cat dir "/original_vm_headers")) (obj (cat dir "/original_vm.o"))
@@ -202,7 +202,8 @@
         (run-ok "historical C runtime"
           (build-probe cc "-O2" dir
             (cons (cat "-I" (old-headers base (cat dir "/original") (old-header-names))) defs)
-            (without-layout (historical-reconciler cc dir defs base (old-values cc dir defs common))) (at r 1) (list obj layout) nil)))
+            (without-layout (historical-reconciler cc dir defs base (cat dir "/original_vm_headers/am_mem.h") (old-values cc dir defs common)))
+            (at r 1) (list obj layout) nil)))
       (progn (print "[INFO] Git baseline unavailable. Using the recorded trace of the original C runtime.")
              (expected-trace (not (null defs)))))))
 
