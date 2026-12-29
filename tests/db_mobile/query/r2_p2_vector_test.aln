@@ -1,10 +1,128 @@
 ;;; Pure native and wasm32-wasi checks for ADMH views, mapped VecSidecars and FullState.
 ;;; Exercise malformed segments, legacy actions 25/26, planner regimes, memory budgets and SIMD rescoring.
-;;; The checks of each topic live beside this file in r2_p2_vector_*.aln.
+;;; Older topics live beside this file in r2_p2_vector_*.aln. Snapshot boundaries live here.
+(import result :as res)
+(import db_mobile.vector :as vc)
+(import db_mobile.vector_seg :as vseg)
+(import db_mobile.vector_seg_view :as vsv)
+(import r2_p2_vector_kit :only (with-ok first-failure int-error-p vec-error-p with-crc patch-crc
+                                patch-u32-crc open-view build-small-admh))
 (import r2_p2_vector_segments :only (test-open-and-csr-negatives test-f32-f64-validators test-legacy-actions-25-26))
 (import r2_p2_vector_search :only (test-planner-bridge-and-600x384-parity test-lifecycle-budget-and-1000x128))
 (import r2_p2_vector_review :only (test-review-regressions))
 (import r2_p2_vector_simd :only (test-p21b-simd-leaves-and-gates))
+
+;; Pin every field of the one-row ADMV control that the framing checks damage.
+(def- admv-one-p ((raw str)) -> bool
+  (with-ok ((d (vc/vec-seg-decode raw)))
+    (let ((es (cdr (cdr d))))
+      (and (equal (car d) (vc/MetricL2)) (fx= (car (cdr d)) 2) (fx= (len es) 1)
+           (fx= (car (car es)) 7) (equal (car (cdr (car es))) (vc/make-vectoken 3 4))
+           (f64= (f32-vec-ref (cdr (cdr (car es))) 0) 1.0)
+           (f64= (f32-vec-ref (cdr (cdr (car es))) 1) -2.0)))))
+
+;; A CRC-valid ADMV still needs its exact row count and a known metric tag.
+(def- admv-framing-p () -> bool
+  (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 2 1048576))
+            (s1 (vc/vec-put s0 7 (vec 1.0 -2.0) (vc/make-vectoken 3 4))))
+    (let* ((raw (vc/vec-seg-encode s1))
+           (body (sub raw 0 (fx- (len raw) 4))))
+      (and (admv-one-p raw) (vec-error-p (vc/vec-seg-decode (patch-u32-crc raw 8 0)) 6)
+           (admv-one-p raw) (vec-error-p (vc/vec-seg-decode (with-crc (cat body "JUNK"))) 6)
+           (admv-one-p raw) (vec-error-p (vc/vec-seg-decode (patch-crc raw 5 (bytes-byte 4))) 6)
+           (admv-one-p raw) (vec-error-p (vc/vec-seg-decode (patch-crc raw 5 (bytes-byte 0))) 6)))))
+
+;; Pin the small ADMH control beside each header or framing fault below.
+(def- admh-ten-p ((raw str)) -> bool
+  (with-ok ((vw (open-view raw nil nil "")))
+    (let ((h (vsv/vectorsegview-hdr vw)))
+      (and (fx= (vsv/vsegheader-n-nodes h) 10) (fx= (vsv/vsegheader-n-live h) 10)
+           (fx= (vsv/vsegheader-dim h) 4) (fx= (vsv/vsegheader-m-param h) 4)
+           (fx= (vsv/vsegheader-ef-con h) 32)))))
+
+;; The view admits the largest graph parameters, then stops at the next value.
+(def- admh-parameter-p ((raw str) (off i64) (limit i64)) -> bool
+  (and (admh-ten-p raw)
+       (with-ok ((vw (open-view (patch-u32-crc raw off limit) nil nil "")))
+         (fx= (if (fx= off 24) (vsv/vsegheader-m-param (vsv/vectorsegview-hdr vw))
+                (vsv/vsegheader-ef-con (vsv/vectorsegview-hdr vw))) limit))
+       (int-error-p (open-view (patch-u32-crc raw off (fx+ limit 1)) nil nil "") 6)))
+
+;; Level padding stays zero, and node tokens stay inside the signed 61-bit domain.
+(def- admh-framing-p () -> bool
+  (let* ((raw (build-small-admh (vc/MetricL2) 4 10 nil))
+         (goff (bytes-u32-at raw 52)) (poff (bytes-u32-at raw 56)))
+    (and (admh-parameter-p raw 24 255) (admh-parameter-p raw 28 65536)
+         (admh-ten-p raw)
+         (int-error-p (open-view (patch-crc raw (fx+ goff 10) (bytes-byte 1)) nil nil "") 6)
+         (admh-ten-p raw)
+         (int-error-p (open-view (patch-u32-crc raw (fx+ poff 12) 268435456) nil nil "") 6)
+         (admh-ten-p raw)
+         (int-error-p (open-view (patch-u32-crc raw (fx+ poff 20) 268435456) nil nil "") 6))))
+
+;; Export preflight uses exact empty, file-size, slab-lane and graph-lane limits.
+(def- preflight-p () -> bool
+  (let ((check vseg/admv-preflight-admh-p))
+    (and (check 0 4 92) (not (check 0 4 91))
+         (check 1 1 149) (not (check 1 1 148))
+         ;; Dim 4088 pads to 4096 lanes, so 4096 rows land exactly on 2^24 slab lanes.
+         (check 4096 4088 1000000000) (not (check 4097 4088 1000000000))
+         ;; 508399 is the largest count that fits both preflight and the mandatory M + 1 = 17
+         ;; upper-layer lanes admv-peek-header checks, so a preflight fix for 508400 won't break it.
+         (check 508399 1 1000000000) (not (check 508401 1 1000000000)))))
+
+;; Nine mapped nodes need two overlay bytes, and their exact charge admits the delete.
+(def- mapped-nine-p () -> bool
+  (let ((raw (build-small-admh (vc/MetricL2) 4 9 nil)))
+    (with-ok ((vw (open-view raw t nil "mapped-nine"))
+              (first (vsv/vseg-read-node-pk vw 0)) (last (vsv/vseg-read-node-pk vw 8))
+              (vs (vc/vec-sidecar-from-mapped-view vw 1062)))
+      (let* ((gone (vc/vec-delete vs last))
+             (sh (car (vc/vec-sidecar-shards gone))) (bm (vc/vec-shard-ov-bm sh)))
+        (and (vec-error-p (vc/vec-sidecar-from-mapped-view vw 1061) 5)
+             (fx= (vc/vec-sidecar-live-count vs) 9) (fx= (vc/vec-sidecar-est-bytes vs) 1062)
+             (with-ok ((row (vc/vec-sidecar-get vs last))) (not (null row)))
+             (fx= (vc/vec-sidecar-live-count gone) 8) (fx= (vc/vec-sidecar-est-bytes gone) 1062)
+             (fx= (vc/vec-shard-ov-count sh) 1) (not (null bm)) (fx= (u8-vec-len bm) 2)
+             (with-ok ((row (vc/vec-sidecar-get gone last))
+                       (tok (vc/vec-sidecar-token gone last))
+                       (kept (vc/vec-sidecar-get gone first)))
+               (and (null row) (null tok) (not (null kept)))))))))
+
+;; A tombstoned row leaves the decoded token map, while all three slots keep their charge.
+(def- decoded-tokens-p () -> bool
+  (with-ok ((idx (vseg/admv-index-build 1 1 (vc/MetricL2) 1 4 16 (vec 10 20 30)
+                   (vec (vec 1.0) (vec 2.0) (vec 3.0))
+                   (vec (vc/make-vectoken 10 1) (vc/make-vectoken 20 2) (vc/make-vectoken 30 3))))
+            (pr (vseg/admv-decode-to-shard (vseg/admv-encode (vseg/admv-delete idx 20)) 7)))
+    (let ((sh (car pr)) (toks (cdr pr)))
+      (and (fx= (vc/vec-shard-id sh) 7) (fx= (vc/vec-shard-live-count sh) 2)
+           (fx= (vec-len (vc/vec-shard-pks sh)) 3) (has (vc/vec-shard-deleted sh) 1)
+           (fx= (map-len toks) 2) (equal (get toks 10) (vc/make-vectoken 10 1))
+           (equal (get toks 30) (vc/make-vectoken 30 3)) (not (has toks 20))
+           (vec-error-p (vc/vec-sidecar-from-shards (vc/MetricL2) 1 4991 (list sh) toks) 5)
+           (with-ok ((vs (vc/vec-sidecar-from-shards (vc/MetricL2) 1 4992 (list sh) toks))
+                     (gone (vc/vec-sidecar-get vs 20)) (kept (vc/vec-sidecar-get vs 30)))
+             (and (fx= (vc/vec-sidecar-live-count vs) 2) (fx= (vc/vec-sidecar-est-bytes vs) 4992)
+                  (null gone) (not (null kept))))))))
+
+;; Canonical entries need distinct keys before the encoder builds a graph.
+(def- canon-entries-p () -> bool
+  (let* ((a (f32-vec-set (f32-vec-make 2 0.0) 0 1.0))
+         (b (f32-vec-set (f32-vec-make 2 0.0) 1 1.0))
+         (one (cons 5 (cons (vc/make-vectoken 5 1) a)))
+         (two (cons 6 (cons (vc/make-vectoken 6 1) b)))
+         (again (cons 5 (cons (vc/make-vectoken 5 2) b))))
+    (and (with-ok ((raw (vseg/admv-encode-canon-entries 1 1 (vc/MetricL2) 2 (list one two)))
+                   (hdr (vseg/admv-peek-header raw)) (idx (vseg/admv-decode raw)))
+           (and (fx= (vseg/admvheader-n-nodes hdr) 2) (fx= (vseg/admv-index-live-count idx) 2)
+                (not (null (vseg/admv-index-get idx 5))) (not (null (vseg/admv-index-get idx 6)))))
+         (vec-error-p (vseg/admv-encode-canon-entries 1 1 (vc/MetricL2) 2 (list one again)) 1))))
+
+;; Keep framing, admission and token boundaries as one numbered group.
+(def- test-snapshot-boundaries () -> i64
+  (first-failure (list (admv-framing-p) (admh-framing-p) (preflight-p)
+                       (mapped-nine-p) (decoded-tokens-p) (canon-entries-p)) 1))
 
 ;; Fold every group into the original positional result, including two-digit row failures.
 (def- failure-output ((groups (list i64)) (acc i64)) -> i64
@@ -14,4 +132,5 @@
 (def main () -> i64
   (failure-output (list (test-open-and-csr-negatives) (test-f32-f64-validators) (test-legacy-actions-25-26)
                         (test-planner-bridge-and-600x384-parity) (test-lifecycle-budget-and-1000x128)
-                        (test-review-regressions) (test-p21b-simd-leaves-and-gates)) 0))
+                        (test-review-regressions) (test-p21b-simd-leaves-and-gates)
+                        (test-snapshot-boundaries)) 0))
