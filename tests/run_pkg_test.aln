@@ -1228,10 +1228,10 @@
       (run-modes-call repo-dir alien label file extra "main" nil marker modes tally))))
 
 ;; Runs a test that counts the work of a library with tests/stdlib/growth/wasm_count.aln, which needs the compiler that the
-;; suites test. The count is of an -O2 Wasm build whatever the mode, so the mode that builds fastest is enough.
-(def run-growth (repo-dir alien label file marker tally) (!io !fs-ro !exec !try)
-  (run-modes-call repo-dir alien label file (list "--lib-dir" "tests/stdlib/growth" "--strict-types" "--caps" "fs,exec,try") "main"
-                  (list "--args" (format-sexp (list alien))) marker (list 'o1) tally))
+;; suites test, and args after it. The count is of an -O2 Wasm build whatever the mode, so the mode that builds fastest is enough.
+(def run-growth (repo-dir alien label file args marker tally) (!io !fs-ro !exec !try)
+  (run-modes-call repo-dir alien label file (list "--lib-dir" "tests/stdlib/growth" "--strict-types" "--caps" "io,fs,exec,try") "main"
+                  (list "--args" (format-sexp (cons alien args))) marker (list 'o1) tally))
 
 ;; Index JSON target statuses once, so checking every selected kernel is linear rather than quadratic.
 (def- opt-status-index (entries i acc)
@@ -7422,7 +7422,9 @@
       (rat run-pure-wasm32-compact "csv" "tests/stdlib/formats/csv_test.aln")
       (rat run-pure-wasm32-opts "csv_par" "tests/stdlib/formats/json/csv_par_test.aln"
         ("--wasm-compact" "--wasm-no-tail-call" "--wasm-max-pages" "8192") " compact/no-tail-call" "_cmp")
-      (ra run-modes "csv 100k rows in <100 ms" "tests/stdlib/formats/csv_scale_test.aln" ("--strict-types" "--caps" "io") "CSV_SCALE_OK" (o2))))
+      (ra run-modes "csv 100k rows in <100 ms" "tests/stdlib/formats/csv_scale_test.aln" ("--strict-types" "--caps" "io") "CSV_SCALE_OK" (o2))
+      (ra run-growth "wasm_count refuses cost functions that measure nothing" "tests/stdlib/growth/wasm_count_test.aln" nil "WASM_COUNT_OK")
+      (ra run-growth "csv: how the work grows" "tests/stdlib/growth/growth_test.aln" ("csv") "GROWTH_OK")))
     (section-row-template)
     ;; Section glob: zero-caps compile check of text.glob, pure suite in every mode and on AArch64, and ReDoS timing guard.
     (sec "glob" '((rat run-pdf-compiles ("text.glob"))
@@ -8436,6 +8438,7 @@
       (rat run-a64-file nil "[SKIP] xlsx_hostile aarch64 -O2: qemu-aarch64 not found" "xlsx_hostile_a64" "xlsx_hostile build aarch64 -O2"
         ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,fs-ro,try") "tests/stdlib/formats/xlsx_hostile_test.aln"
         "xlsx_hostile aarch64 -O2 (qemu-aarch64)" "main-quick" "ALL_TESTS_PASSED")
+      (ra run-growth "xlsx: how the work grows" "tests/stdlib/growth/growth_test.aln" ("xlsx") "GROWTH_OK")
       (rat run-xlsx-oracle)))))
 
 ;; Section rows, part 9 of 12, in `all` execution order (see section-table).
@@ -8676,7 +8679,7 @@
     (sec "csv_checked" '((rat run-checked-codec "csv_checked" "tests/stdlib/checked/csv_checked_test.aln" "CSV_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section xml_checked: XML 1.0 well-formedness, limits, encoder and data.xml parity on x86-64, AArch64, and Wasm32 compact.
     (sec "xml_checked" '((rat run-checked-codec "xml_checked" "tests/stdlib/checked/xml_checked_test.aln" "XML_CHECKED_OK ALL_TESTS_PASSED")
-      (ra run-growth "xml_checked long colliding attribute names" "tests/stdlib/checked/xml_checked_scale_test.aln" "XML_CHECKED_SCALE_OK")))
+      (ra run-growth "xml_checked long colliding attribute names" "tests/stdlib/checked/xml_checked_scale_test.aln" nil "XML_CHECKED_SCALE_OK")))
     ;; Section flatbuffers_checked: FlatBuffers wire conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "flatbuffers_checked" '((rat run-checked-codec "flatbuffers_checked" "tests/stdlib/checked/flatbuffers_checked_test.aln" "FLATBUFFERS_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section graphql_checked: GraphQL checked lexer, DoS-bounded validator, and canonical string emitter conformance.

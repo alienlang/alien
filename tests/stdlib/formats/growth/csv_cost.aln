@@ -1,0 +1,26 @@
+;;; tests/stdlib/formats/growth/csv_cost.aln -- Cost functions of data.csv for tests/stdlib/growth/growth_test.aln
+;;; csv_scale_test.aln parses and formats the same texts natively at their full size.
+(module growth.csv_cost
+  (import data.csv :as csv)
+  (import formats_test_helpers :as th)
+  (import result :as res)
+  (export parse parse-cr parse-mixed format)
+
+  ;; Rows of a parsed text, or its length when run is 0.
+  (def- rows ((src str) (run i64)) -> i64
+    (if (fx= run 0) (len src) (match (csv/csv-parse src) ((res/Ok rs) (len rs)) ((res/Err _) -1))))
+
+  ;; n rows of cols fields with size digits each.
+  (def- text ((n i64) (cols i64) (size i64)) -> str
+    (let ((f (th/rep "7" size))) (th/rep (cat f (th/rep (cat "," f) (fx- cols 1)) "\r\n") n)))
+
+  (def parse ((n i64) (cols i64) (size i64) (run i64)) -> i64 (rows (text n cols size) run))
+  ;; n short rows that end in CR alone, so a search for the next LF finds none.
+  (def parse-cr ((n i64) (run i64)) -> i64 (rows (th/rep "a,b\r" n) run))
+  ;; n short rows and then n / 8 rows of 1,000 bytes, all ended by CR.
+  (def parse-mixed ((n i64) (run i64)) -> i64 (rows (cat (th/rep "a,b\r" n) (th/rep (cat (th/rep "x" 999) "\r") (fxshr n 3))) run))
+  ;; Format such a text again. The result is its length.
+  (def format ((n i64) (cols i64) (size i64) (run i64)) -> i64
+    (match (csv/csv-parse (text n cols size))
+      ((res/Err _) -1)
+      ((res/Ok rs) (if (fx= run 0) (len rs) (match (csv/csv-format rs) ((res/Ok s) (len s)) ((res/Err _) -1)))))))

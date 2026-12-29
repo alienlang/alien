@@ -41,26 +41,23 @@
                   (equal (at rows (fx- want-rows 1)) last-row))
            (best-cr src want-rows first-row last-row (fx- left 1) (if (fx< ns fastest) ns fastest)) -1))))))
 
-;; Verify CR-only and LF-sparse CSV inputs stay linear (O(N), not O(N^2) scanning for absent LF).
+;; Verify CR-only and LF-sparse CSV inputs at full size. How the work grows is counted in tests/stdlib/growth/growth_test.aln.
 (def- check-cr-linear () -> str !io
-  (let* ((cr10k (fixture "a,b\r" 10000))
-         (cr100k (fixture "a,b\r" 100000))
+  (let* ((cr100k (fixture "a,b\r" 100000))
          (x999 (fixture "x" 999))
          (cr-mix (cat cr100k (fixture (cat x999 "\r") 15000)))
          (ab (vec "a" "b"))
-         (t10 (best-cr cr10k 10000 ab ab 3 1000000000))
          (t100 (best-cr cr100k 100000 ab ab 3 1000000000))
-         (tmix (best-cr cr-mix 115000 ab (vec x999) 2 1000000000))
-         (ratio-cap (if (fx> (fx* t10 30) 50000000) (fx* t10 30) 50000000)))
+         (tmix (best-cr cr-mix 115000 ab (vec x999) 2 1000000000)))
     (cond
-      ((or (fx< t10 0) (fx< t100 0) (fx< tmix 0)) "FAIL: CR-only CSV parse correctness")
-      ((or (fx>= t100 100000000) (fx> t100 ratio-cap))
-       (cat "FAIL: CR-only CSV non-linear 10k=" (str t10) " ns, 100k=" (str t100) " ns"))
+      ((or (fx< t100 0) (fx< tmix 0)) "FAIL: CR-only CSV parse correctness")
+      ((fx>= t100 100000000)
+       (cat "FAIL: 100k-row CR-only CSV parse ns=" (str t100)))
       ((fx>= tmix 250000000)
        (cat "FAIL: 15.4 MB CR-mixed CSV slow ns=" (str tmix)))
-      (t (cat "cr10k=" (str t10) " ns, cr100k=" (str t100) " ns, crmix=" (str tmix) " ns")))))
+      (t (cat "cr100k=" (str t100) " ns, crmix=" (str tmix) " ns")))))
 
-;; Enforce 100 ms budgets for 100,000-row parse and format and linear CR-only scaling.
+;; Enforce 100 ms budgets for 100,000-row parse and format, also with CR-only rows.
 (def main () -> str !io
   (let* ((src (fixture "123,alpha,7.5\r\n" 100000))
          (ns (best src 5 1000000000))

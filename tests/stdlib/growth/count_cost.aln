@@ -1,0 +1,29 @@
+;;; tests/stdlib/growth/count_cost.aln -- Good and bad cost functions for tests/stdlib/growth/wasm_count_test.aln
+(module count_cost
+  (export good fills fills-after-input three-long-args same turned fails-building fails big-input endless)
+
+  (def- work ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (work (fx- n 1) (fxxor acc n))))
+
+  (def good ((n i64) (run i64)) -> i64 (if (fx= run 0) 0 (work n 0)))
+  ;; Fills a new vector of n words, which costs little fuel.
+  (def fills ((n i64) (run i64)) -> i64 (if (fx= run 0) 0 (vec-len (vec-make n run))))
+  ;; The same after an input of m words, whose own bytes must not count.
+  (def fills-after-input ((m i64) (n i64) (run i64)) -> i64
+    (let ((input (vec-make m run))) (if (fx= run 0) (vec-len input) (vec-len (vec-make n (vec-len input))))))
+  ;; Tells its arguments apart.
+  (def three-long-args ((a i64) (b i64) (c i64) (run i64)) -> i64 (if (fx= run 0) 0 (fx+ (work 9 0) (fx+ (fx* 10000 a) (fx+ (fx* 100 b) c)))))
+  ;; Does the work also without the call, or only then.
+  (def same ((n i64) (run i64)) -> i64 (fx+ (work n 0) (fx* 0 run)))
+  (def turned ((n i64) (run i64)) -> i64 (if (fx= run 1) 0 (work n 0)))
+  (def fails-building ((n i64) (run i64)) -> i64 (let ((x (if (fx> n 0) (error "no input") 1))) (if (fx= run 0) x 0)))
+  (def fails ((n i64) (run i64)) -> i64
+    (cond
+      ((fx= run 0) 0)
+      ((fx> n 0) (error "no result"))
+      (t 1)))
+  (def big-input ((n i64) (run i64)) -> i64 (let ((x (work n 0))) (if (fx= run 0) x (work 5 x))))
+  (def endless ((n i64) (run i64)) -> i64
+    (cond
+      ((fx= run 0) 0)
+      ((fx> n 0) (endless n (fx+ run 1)))
+      (t 1))))
