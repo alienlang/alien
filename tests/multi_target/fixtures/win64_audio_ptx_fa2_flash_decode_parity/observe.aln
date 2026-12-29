@@ -1,0 +1,89 @@
+(module observe
+  (export flag hex-u32 fnv1a32-range djb2-range crc32-range count-sub slice-vec join-lines find-line-from list-eq-prefix? list-to-vec)
+
+  ;; Encode booleans as a single stable ASCII digit.
+  (def flag ((ok bool)) -> str (if ok "1" "0"))
+
+  ;; Render one hex nibble 0..15 in lowercase.
+  (def- hex-digit ((n i64)) -> str
+    (sub "0123456789abcdef" n (fx+ n 1)))
+
+  ;; Render an unsigned 32-bit value as 8 lowercase hex digits.
+  (def- hex-u32-loop ((v i64) (digits i64) (acc str)) -> str
+    (if (fx= digits 0) acc
+      (hex-u32-loop (fx/ v 16) (fx- digits 1) (cat (hex-digit (fxand v 15)) acc))))
+
+  ;; Render the low 32 bits of v as 8 lowercase hex digits.
+  (def hex-u32 ((v i64)) -> str (hex-u32-loop (fxand v 4294967295) 8 ""))
+
+  ;; Accumulate 32-bit FNV-1a over bytes [lo, hi) of text.
+  (def fnv1a32-range ((text str) (lo i64) (hi i64) (h i64)) -> i64
+    (if (fx>= lo hi) h
+      (let ((x (fxxor h (byte text lo))))
+        (fnv1a32-range text (fx+ lo 1) hi (fxand (fx* x 16777619) 4294967295)))))
+
+  ;; Accumulate 32-bit djb2 over bytes [lo, hi) of text.
+  (def djb2-range ((text str) (lo i64) (hi i64) (h i64)) -> i64
+    (if (fx>= lo hi) h
+      (djb2-range text (fx+ lo 1) hi (fxand (fx+ (fx* h 33) (byte text lo)) 4294967295))))
+
+  ;; Apply 8 bitwise IEEE 802.3 CRC-32 steps (polynomial 0xEDB88320).
+  (def- crc32-byte-steps ((crc i64) (bits i64)) -> i64
+    (if (fx= bits 0) crc
+      (let ((next (if (fx= (fxand crc 1) 1)
+                      (fxxor (fx/ crc 2) 3988292384)
+                      (fx/ crc 2))))
+        (crc32-byte-steps next (fx- bits 1)))))
+
+  ;; Accumulate raw (unfinalized) IEEE 802.3 CRC-32 state over bytes [lo, hi) of text.
+  (def crc32-range ((text str) (lo i64) (hi i64) (crc i64)) -> i64
+    (if (fx>= lo hi) crc
+      (crc32-range text (fx+ lo 1) hi (crc32-byte-steps (fxxor crc (byte text lo)) 8))))
+
+  ;; Count non-overlapping occurrences of needle in text.
+  (def- count-sub-go ((text str) (needle str) (pos i64) (nl i64) (acc i64)) -> i64
+    (let ((hit (string-find text needle pos)))
+      (if (fx< hit 0) acc
+        (count-sub-go text needle (fx+ hit nl) nl (fx+ acc 1)))))
+
+  ;; Return non-overlapping occurrence count of needle in text.
+  (def count-sub ((text str) (needle str)) -> i64
+    (let ((nl (len needle)))
+      (if (fx<= nl 0) 0 (count-sub-go text needle 0 nl 0))))
+
+  ;; Copy lines [lo, hi) of a vector into a list in order.
+  (def- slice-vec-go ((v (vec str)) (lo i64) (hi i64) (acc (list str))) -> (list str)
+    (if (fx>= lo hi) (reverse acc)
+      (slice-vec-go v (fx+ lo 1) hi (cons (at v lo) acc))))
+
+  ;; Return lines [lo, hi) of a vector as a list.
+  (def slice-vec ((v (vec str)) (lo i64) (hi i64)) -> (list str)
+    (slice-vec-go v lo hi nil))
+
+  ;; Join lines with trailing newline matching Python "\n".join(lines) + "\n".
+  (def join-lines ((lines (list str))) -> str
+    (if (null lines) "" (cat (string-join lines "\n") "\n")))
+
+  ;; Find first line index >= i equal to target, or -1.
+  (def find-line-from ((v (vec str)) (target str) (i i64) (hi i64)) -> i64
+    (cond
+      ((fx>= i hi) -1)
+      ((equal (at v i) target) i)
+      (t (find-line-from v target (fx+ i 1) hi))))
+
+  ;; True when vector slice starting at idx matches expected list element-for-element.
+  (def list-eq-prefix? ((v (vec str)) (idx i64) (hi i64) (want (list str))) -> bool
+    (cond
+      ((null want) t)
+      ((fx>= idx hi) nil)
+      ((not (equal (at v idx) (car want))) nil)
+      (t (list-eq-prefix? v (fx+ idx 1) hi (cdr want)))))
+
+  ;; Convert a list of strings to a vector in O(N) tail-recursive order.
+  (def- list-to-vec-go ((xs (list str)) (acc (vec str))) -> (vec str)
+    (if (null xs) acc
+      (list-to-vec-go (cdr xs) (vec-push acc (car xs)))))
+
+  ;; Return a vector holding elements of xs in order.
+  (def list-to-vec ((xs (list str))) -> (vec str)
+    (list-to-vec-go xs (vec))))
