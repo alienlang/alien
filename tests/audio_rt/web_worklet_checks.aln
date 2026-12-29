@@ -77,6 +77,8 @@
           (p3 (get g "diffPg3")) (p1 (get g "diffPg1")) (pv (get g "pgVals")))
       (chk (fx= (int (get g "natBiqInit")) 0) "nat_biq_init")
       (chk (and (fx= (len (get g "diffBiq")) 8) (pairs-eq-p (get g "diffBiq") 0)) "diff_biq 8 batches")
+      ;; Equal codes alone would also pass if both sides refused the valid batch, so batch 0 has to be accepted.
+      (chk (let ((ok (at (get g "diffBiq") 0))) (and (fx= (int (at ok 0)) 0) (fx= (int (at ok 1)) 0))) "diff_biq_valid_accepted")
       (chk (fx= (int (get g "rcNull")) -4) "null_member_rej")
       (chk (fx= (int (get g "rcBig")) -4) "bigint_val_rej")
       (chk (let ((sn (get g "slabSnaps"))) (and (fx= (len (at sn 0)) 192) (int-vecs-eq-p (at sn 0) (at sn 1) 0))) "no_slab_write_on_rej")

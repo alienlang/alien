@@ -63,7 +63,10 @@
 ;; The three-state init gate, the saturating callback depth, and the trap decision.
 (def- check-state ((st int)) -> i64 !ffi
   (first-failure
+    ;; A slice shorter than the 8-byte gate is refused in the state where a full one would be taken or published.
+    ((and (= (init-try st 7) 1) (= (init-try st 0) 1)) 29)
     ((and (= (init-ready st 8) 0) (= (init-try st 8) 0)) 9)
+    ((and (= (init-finish st 7) -1) (= (init-finish st 0) -1)) 30)
     ((and (= (init-try st 8) 1) (= (init-ready st 8) 0) (= (init-finish st 8) 0)) 10)
     ((and (= (init-ready st 8) 1) (= (init-try st 8) 2)) 11)
     ;; The same ready word must be rejected when its slice is shorter than the eight-byte atomic gate.
