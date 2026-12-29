@@ -119,13 +119,14 @@
     (let ((hi (bytes-u32-at raw (fx+ off 4))))
       (if (fx>= hi 268435456) -1 (fx+ (bytes-u32-at raw off) (fx* hi 4294967296)))))
 
-  ;; Decode and validate a log header at the start of raw: magic, then version, then CRC, then field ranges.
+  ;; Bytes followed by their little-endian CRC32C have residue 1214729159.
+  ;; Check the full header against that residue before interpreting its fields.
   (def adml-header-decode ((raw str)) -> (res/Result LogHeader str)
     (cond
       ((fx< (len raw) (ADML-HEADER-BYTES)) (res/Err "truncated header"))
       ((not (string-eq-at raw 0 "ADML")) (res/Err "bad magic"))
       ((not (fx= (bytes-u32-at raw 4) (ADML-VERSION))) (res/Err "unsupported version"))
-      ((not (fx= (bytes-u32-at raw 32) (crc32c-str 0 raw 0 32))) (res/Err "header CRC mismatch"))
+      ((not (fx= (crc32c-str 0 raw 0 36) 1214729159)) (res/Err "header CRC mismatch"))
       (t (let ((seq (lane-lsn raw 8)) (first (lane-lsn raw 24)))
            (if (or (fx<= seq 0) (fx<= first 0)) (res/Err "invalid LSN") (res/Ok (make-logheader seq (sub raw 16 24) first)))))))
 
@@ -136,7 +137,7 @@
               (fx> (fx+ plen (ADML-FRAME-OVERHEAD)) (ADML-MAX-FRAME-BYTES)))
         (res/Err "adml")
         (let* (((hb !strbuf)
-                (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new (fx+ plen 24)) plen) opcode) lsn))
+                (strbuf-push-u64! (strbuf-push-u64! (strbuf-new (fx+ plen 24)) (fxor plen (fxshl opcode 32))) lsn))
                (hcrc (let ((head (strbuf-to-str hb))) (crc32c-str (crc32c-str 0 salt 0 8) head 0 16)))
                (fcrc (crc32c-str hcrc payload 0 plen))
                ((sb !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-push-u32! hb hcrc) payload) fcrc)))
@@ -165,7 +166,7 @@
   (def- frame-boundary ((raw str) (off i64) (seed i64) (expected i64)) -> (values i64 (? str))
     (let ((rlen (len raw)))
       (cond
-        ((or (fx< off 0) (fx> off rlen) (fx< seed 0) (not (adml-lsn-valid-p expected)))
+        ((or (fx< (fxor off seed) 0) (fx> off rlen) (not (adml-lsn-valid-p expected)))
          (values -2 "frame header invalid"))
         ((fx= off rlen) (values -3 nil))
         ((fx< (fx- rlen off) 20) (values -1 nil))

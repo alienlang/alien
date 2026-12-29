@@ -225,9 +225,8 @@
 
   ;; Decode an unsigned 60-bit little-endian integer at off, returning -1 if the top 4 bits are nonzero.
   (def read-u60 ((raw str) (off i64)) -> i64
-    (let* ((lo (bytes-u32-at raw off))
-           (hi (bytes-u32-at raw (fx+ off 4))))
-      (if (not (fx= (fxand hi 4026531840) 0)) -1 (fxor lo (fxshl hi 32)))))
+    (let ((hi (bytes-u32-at raw (fx+ off 4))))
+      (if (fx>= hi 268435456) -1 (fxor (bytes-u32-at raw off) (fxshl hi 32)))))
 
   ;; Read an unsigned 16-bit little-endian integer at off.
   (def- read-u16 ((raw str) (off i64)) -> i64
@@ -315,14 +314,14 @@
   (def admn-structurally-valid-p ((slot str)) -> bool
     (fx> (valid-generation slot) 0))
 
-  ;; Verify a full slot in place. Generation zero denotes an invalid slot.
+  ;; Verify a full slot in place using the CRC32C residue of bytes followed by their little-endian checksum.
   (def- admn-gen-at ((raw str) (base i64)) -> (values i64 (? SegErr))
     (let ((rlen (len raw)) (sbytes (ADMN-SLOT-BYTES)))
       (cond
         ((or (fx< base 0) (fx< rlen sbytes) (fx> base (fx- rlen sbytes))) (values 0 (SegBadLength)))
         ((not (string-eq-at raw base "ADMN")) (values 0 (SegBadMagic)))
         ((not (fx= (bytes-u32-at raw (fx+ base 4)) (ADMN-VERSION))) (values 0 (SegBadVersion)))
-        ((not (fx= (bytes-crc32c raw base (fx- sbytes 4)) (bytes-u32-at raw (fx+ base (fx- sbytes 4)))))
+        ((not (fx= (bytes-crc32c raw base sbytes) 1214729159))
          (values 0 (SegBadCrc)))
         (t (let ((gen (read-u60 raw (fx+ base 8))))
              (cond
@@ -440,9 +439,8 @@
       sb
       (let* ((e (car xs))
              ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb (structentry-id e)) (structentry-def-version e)))
-             ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s1 (structentry-kind e))
-                                              (if (structentry-available e) 1 0))))
-        (push-structs! (strbuf-push-u16! s2 0) (cdr xs)))))
+             ((s2 !strbuf) (strbuf-push-u32! s1 (fxor (fxand (structentry-kind e) 255) (if (structentry-available e) 256 0)))))
+        (push-structs! s2 (cdr xs)))))
 
   ;; Push segment entries into sb (72 bytes each).
   (def push-segs! ((sb !strbuf) (xs (list SegEntry))) -> !strbuf
@@ -451,7 +449,7 @@
       (let* ((e (car xs))
              (nm (segentry-name e))
              (nlen (len nm))
-             ((s1 !strbuf) (push-zeros! (strbuf-push-byte! sb (segentry-kind e)) 3))
+             ((s1 !strbuf) (strbuf-push-u32! sb (fxand (segentry-kind e) 255)))
              ((s2 !strbuf) (push-zeros! (strbuf-push-str! (strbuf-push-u16! s1 nlen) nm) (fx- 32 nlen)))
              ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u16! s2 0) (segentry-length e)))
              ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 (segentry-crc32c e)) 0))
@@ -493,17 +491,16 @@
                (pad (fx- (fx- (ADMN-SLOT-BYTES) 4) used))
                ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (ADMN-SLOT-BYTES)) "ADMN") (ADMN-VERSION)))
                ((s1 !strbuf)
-                (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u64! s0 (manifest-generation m))
-                                                                 (manifest-dur-mode m))
-                                              (manifest-dur-class m))
-                           (manifest-feat-flags m)))
+                (strbuf-push-u32! (strbuf-push-u64! s0 (manifest-generation m))
+                                  (fxor (manifest-dur-mode m) (fxor (fxshl (manifest-dur-class m) 8)
+                                                                   (fxshl (manifest-feat-flags m) 16)))))
                ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-push-u64! s1 (manifest-heap-budget m))
                                                                  (manifest-schema-fp m))
                                                (manifest-schema-version m)))
                ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! s2 (manifest-cut-lsn m))
                                                                  (manifest-durable-frontier m))
                                                (manifest-active-log-seq m)))
-               ((s4 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! s3 ns) ng) nl) 0))
+               ((s4 !strbuf) (strbuf-push-u64! s3 (fxor ns (fxor (fxshl ng 16) (fxshl nl 32)))))
                ((s5 !strbuf) (push-logs! (push-segs! (push-structs! s4 (manifest-structs m)) (manifest-segs m))
                                        (manifest-logs m)))
                (crc (let ((body (strbuf-to-str s5))) (bytes-crc32c body 0 used)))
@@ -664,9 +661,9 @@
         ((fx> plen (ADMS-MAX-PAYLOAD-BYTES)) (SegPayloadTooLarge))
         (t nil))))
 
-  ;; Push the 80-byte ADMS v1/v2 header onto sb (shared by adms-encode and adms-encode-v2).
+  ;; Push the shared 80-byte header. Its first word pairs little-endian ADMS (1397572673) with the version.
   (def- push-adms-hdr! ((sb !strbuf) (ver i64) (hdr SegHeader) (plen i64)) -> !strbuf
-    (let* (((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! sb "ADMS") ver))
+    (let* (((s0 !strbuf) (strbuf-push-u64! sb (fxor 1397572673 (fxshl ver 32))))
            ((s1 !strbuf) (strbuf-push-u32! s0 (segheader-kind hdr)))
            ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-str! s1 (segheader-schema-fp hdr))
                                            (segheader-schema-version hdr)))
@@ -753,16 +750,14 @@
          (let* ((plen (len payload)) (nb (adms-v2-block-count plen))
                 (ft-body-len (fx+ 16 (fx* 4 nb)))
                 (total (fx+ (ADMS-MIN-BYTES) (fx+ plen ft-body-len)))
-                ((out0 !strbuf) (push-adms-hdr! (strbuf-new total) (ADMS-V2-VERSION) hdr plen))
-                (hcrc (let ((h (strbuf-to-str out0))) (crc32c-str 0 h 0 (ADMS-HEADER-BYTES))))
-                ;; The two words contain ADMB + block size, then block count + zero reserved field.
-                ((f0 !strbuf) (strbuf-push-u64!
-                                (strbuf-push-u64! (strbuf-new ft-body-len)
-                                                  (fxor (bytes-u32-at "ADMB" 0) (fxshl (ADMS-V2-BLOCK-BYTES) 32)))
-                                nb))
-                (ft-b (strbuf-to-str (push-v2-block-crcs! f0 payload plen 0 nb)))
-                (mcrc (crc32c-str hcrc ft-b 0 ft-body-len))
-                ((out1 !strbuf) (strbuf-push-str! (strbuf-push-str! out0 payload) ft-b)))
+                (meta-len (fx+ (ADMS-HEADER-BYTES) ft-body-len))
+                ((header !strbuf) (push-adms-hdr! (strbuf-new meta-len) (ADMS-V2-VERSION) hdr plen))
+                ;; Pack ADMB and the 64 KiB block size. The metadata CRC covers the header and footer body.
+                ((f0 !strbuf) (strbuf-push-u64! (strbuf-push-u64! header 281476089070657) nb))
+                (meta (strbuf-to-str (push-v2-block-crcs! f0 payload plen 0 nb)))
+                (mcrc (crc32c-str 0 meta 0 meta-len))
+                ((out0 !strbuf) (strbuf-push-slice! (strbuf-new total) meta 0 (ADMS-HEADER-BYTES)))
+                ((out1 !strbuf) (strbuf-push-slice! (strbuf-push-str! out0 payload) meta (ADMS-HEADER-BYTES) meta-len)))
            (res/Ok (strbuf-to-str (strbuf-push-u32! out1 mcrc))))))))
 
   ;; Verify ADMS v2 ADMB footer structure and meta_crc32c over ext-bytes (returns Ok meta_crc32c, zero payload sweep).
@@ -819,9 +814,8 @@
 
   ;; Decode an unsigned 60-bit little-endian integer at off in an ext-bytes view, returning -1 if top 4 bits nonzero.
   (def read-u60-ext ((raw ext-bytes) (off i64)) -> i64
-    (let* ((lo (ext-bytes-u32-at raw off))
-           (hi (ext-bytes-u32-at raw (fx+ off 4))))
-      (if (not (fx= (fxand hi 4026531840) 0)) -1 (fxor lo (fxshl hi 32)))))
+    (let ((hi (ext-bytes-u32-at raw (fx+ off 4))))
+      (if (fx>= hi 268435456) -1 (fxor (ext-bytes-u32-at raw off) (fxshl hi 32)))))
 
   ;; Decode and validate only the 80-byte ADMS v1/v2 header directly from an ext-bytes view (v2 strictly SEG-KIND-ROWS).
   (def adms-header-decode-ext ((raw ext-bytes)) -> (res/Result SegHeader SegErr)
@@ -842,7 +836,7 @@
                        (verr (validate-seg-header h)))
                   (if (not (null verr)) (res/Err verr) (res/Ok h)))))))))
 
-  ;; Check the payload and envelope trailer after validating the header.
+  ;; Check the payload and envelope trailer after validating the header. V1 uses the full-envelope CRC32C residue.
   (def- adms-body-error ((raw ext-bytes) (hdr SegHeader) (n i64)) -> (? SegErr)
     (let ((plen (segheader-payload-len hdr)))
       (cond
@@ -853,7 +847,7 @@
             (verify-v2-blocks-ext-loop raw plen (fx+ (fx+ (ADMS-HEADER-BYTES) plen) 16)
                                        0 (adms-v2-block-count plen)))))
         ((not (fx= n (fx+ (ADMS-MIN-BYTES) plen))) (SegBadLength))
-        ((not (fx= (ext-bytes-crc32c 0 raw 0 (fx- n 4)) (ext-bytes-u32-at raw (fx- n 4)))) (SegBadCrc))
+        ((not (fx= (ext-bytes-crc32c 0 raw 0 n) 1214729159)) (SegBadCrc))
         (t nil))))
 
   ;; Validate the complete envelope without materializing a payload slice.
