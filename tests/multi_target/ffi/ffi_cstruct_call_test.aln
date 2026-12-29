@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+#!/usr/bin/env -S alien-run --lib-dir lib
 ;;; tests/multi_target/ffi/ffi_cstruct_call_test.aln -- outbound C struct-by-value calls on every hosted target.
 ;;; One full 19-shape fixture covers Rect and Point, mixed (i64+f64), odd 12-byte, indirect 32-byte, stack 16-byte
 ;;; with trailing scalar, floating exhaustion, packed 16-byte, sret 32-byte, i64/u64 single-field, 1/2/3/5/7-byte
@@ -7,7 +7,9 @@
 ;;; GC collections (GC_COLLECTIONS > 0), canary overrun checks, a Wasm32 shadow 100k loop with one struct call per
 ;;; iteration, call-site disassembly, and c-sig mismatch rejection (count and size). SysV, Wasm32 Node and
 ;;; AArch64 qemu live run the full 19 shapes; Apple and Win64 get verified objects with disassembly, and Win64
-;;; also runs live under wine when present. Reentrant GC is tested natively and in Wasm; result buffers are
+;;; also runs live when MinGW and a working wine/wine64 are present. Only Windows dependency skips use the
+;;; hosted CI=true ALIEN_NO_SKIP=1 exception; --no-skip and ALIEN_REQUIRE_WINE still require them.
+;;; Reentrant GC is tested natively and in Wasm; result buffers are
 ;;; cleared before each call and every field and byte is compared. The frontend does not size-check raw pointer
 ;;; arguments, so each call passes a buffer of at least the struct's layout size. Total embedded C is 180
 ;;; formatted lines (164 fixture plus 16 freestanding stubs) by balanced-paren extraction and
@@ -15,18 +17,40 @@
 
 (import str :as s)
 (import sh :as sh)
-(import mt_test_helpers :only (no-skip-mode-p))
 
-;; Record one check in `#(pass fail)`.
+;; Record one check in `#(pass fail skip)`.
 (def- chk ((st vec) (ok bool) (msg str)) -> vec !io
   (progn (print (cat (if ok "[PASS] " "[FAIL] ") msg))
-         (vec (fx+ (at st 0) (if ok 1 0)) (fx+ (at st 1) (if ok 0 1)))))
+         (vec (fx+ (at st 0) (if ok 1 0)) (fx+ (at st 1) (if ok 0 1)) (at st 2))))
 
-;; Record a skip, or a failure under --no-skip / ALIEN_NO_SKIP (H4c).
-(def- skp ((st vec) (msg str)) -> vec (!io !exec)
-  (if (no-skip-mode-p)
-    (chk st nil (cat msg " (ALIEN_NO_SKIP=1/--no-skip)"))
-    (progn (print (cat "[SKIP] " msg)) st)))
+;; Match mt_test_helpers/no-skip-mode-p without requiring an extra --lib-dir for this standalone test.
+(def- no-skip-mode-p () -> bool (!io !exec)
+  (let ((env (sh/getenv "ALIEN_NO_SKIP")) (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp env) (fx> (len env) 0) (not (equal env "0"))) (equal ci "1"))))
+
+;; Match the Windows-only hosted-CI exception in mt_test_helpers/wine-skips-fail-p.
+(def- win-skips-fail-p () -> bool (!io !exec)
+  (let ((req (sh/getenv-or "ALIEN_REQUIRE_WINE" "")) (ns (sh/getenv-or "ALIEN_NO_SKIP" "")) (ci (sh/getenv-or "CI" "")))
+    (cond
+      ((or (not (null (member "--no-skip" (sys-argv)))) (switch-on-p req)) t)
+      ((and (equal ci "true") (equal ns "1")) nil)
+      (t (or (switch-on-p ns) (switch-on-p ci))))))
+
+;; True unless an environment switch is unset, empty, zero or false.
+(def- switch-on-p ((v str)) -> bool (not (or (equal v "") (equal v "0") (equal v "false"))))
+
+;; Record a visible dependency skip, or a failure when the applicable policy requires it.
+(def- note-skip ((st vec) (msg str) (fatal bool)) -> vec !io
+  (if fatal (chk st nil (cat msg " (skips are not allowed here)"))
+    (progn (print (cat "[SKIP] " msg)) (vec (at st 0) (at st 1) (fx+ (at st 2) 1)))))
+
+;; Non-Windows optional checks retain the ordinary strict skip policy.
+(def- skp ((st vec) (msg str)) -> vec (!io !exec) (note-skip st msg (no-skip-mode-p)))
+
+;; Only auto-discovered Windows dependencies get the hosted-CI exception; explicit overrides fail closed.
+(def- win-skp ((st vec) (msg str) (override any)) -> vec (!io !exec)
+  (note-skip st msg (or (not (null override)) (win-skips-fail-p))))
 
 ;; Run a command with no standard input.
 (def- run ((argv (list str))) -> vec !exec (sh/exec-cmd argv ""))
@@ -519,9 +543,10 @@
              (_st (write-file (sh/path-join dir "p.c") (stubs-src)))
              (_ss (write-file (sh/path-join dir "s.S") (start-src)))
              (_j (write-file (sh/path-join dir "u.js") (js-src)))
-             (st0 (compile-targets (vec 0 0) dir src
+             (st0 (compile-targets (vec 0 0 0) dir src
                     (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "aarch64-apple-ios" "x86-64-windows" "wasm32")))
-             (cc (which "gcc")) (mingw (which "x86_64-w64-mingw32-gcc")) (acc (which "aarch64-linux-gnu-gcc"))
+             (cc (which "gcc")) (mingw-env (sh/getenv "ALIEN_WIN64_CC"))
+             (mingw (if (null mingw-env) (which "x86_64-w64-mingw32-gcc") mingw-env)) (acc (which "aarch64-linux-gnu-gcc"))
              (qemu (which "qemu-aarch64")) (node (which "node"))
              (s64o (sh/path-join dir "s.aarch64-linux.o"))
              (s64r (run (list "./build/alien" "--target" "aarch64-linux" "--lib" "-O2" "--caps" "ffi,try"
@@ -548,21 +573,28 @@
                     (chk st3pre (and (ok-p lr) (ok-p rr)) (cat "SysV live full 19 shapes against host C compiler " (at lr 2)))))
              (swobj (sh/path-join dir "s.x86-64-windows.o"))
              (swR (run (list "./build/alien" "--target" "x86-64-windows" "--lib" "-O2" "--caps" "ffi,try" "--gc-size" "65536" "--verify-ir" "--file" src "--out-obj" swobj)))
+             (st_winobj (chk st1 (ok-p swR) (cat "Win64 verified full 19-shape object " (at swR 2))))
              (wr (if (and (fx> (len mingw) 0) (ok-p swR))
                    (run (list mingw "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" cfile swobj "-o" (sh/path-join dir "u.exe") "-lws2_32"))
-                   (vec 0 "" "")))
-             (st2 (if (fx= (len mingw) 0) (skp st1 "Win64 MinGW link (no MinGW compiler; install x86_64-w64-mingw32-gcc or set ALIEN_WIN64_CC)")
-                    (chk st1 (ok-p wr) (cat "Win64 full 19-shape object links against MinGW C " (at wr 2)))))
+                   (vec 1 "" "Win64 object compilation failed")))
+             (st2 (if (fx= (len mingw) 0) (win-skp st_winobj "Win64 MinGW link: x86_64-w64-mingw32-gcc not found" mingw-env)
+                    (chk st_winobj (ok-p wr) (cat "Win64 full 19-shape object links against MinGW C " (at wr 2)))))
              (wine-env (sh/getenv "ALIEN_WINE"))
-             (wine64 (if (and (not (null wine-env)) (fx> (len wine-env) 0)) wine-env (which "wine64")))
-             (wine (if (fx> (len wine64) 0) wine64 (which "wine")))
+             (wine64 (if (null wine-env) (which "wine64") wine-env))
+             (wine (if (or (not (null wine-env)) (fx> (len wine64) 0)) wine64 (which "wine")))
              (wexe (sh/path-join dir "u.exe"))
-             (wrun (if (and (fx> (len wine) 0) (fx> (len mingw) 0) (ok-p wr))
-                   (run (list wine wexe))
-                   nil))
-             (st2b (if (null wrun)
-                    (skp st2 "Win64 live via wine (ALIEN_WINE/wine absent)")
-                    (chk st2 (ok-p wrun) (cat "Win64 live full 19 shapes via wine " (at wrun 2)))))
+             (wprobe (if (and (fx> (len mingw) 0) (ok-p wr) (fx> (len wine) 0))
+                       (run-env (list (cons "WINEDEBUG" "-all")) (list wine "cmd" "/c" "exit 0")) nil))
+             (wine-ok (and wprobe (ok-p wprobe) (equal (at wprobe 1) "")))
+             (wrun (if (and wine-ok (fx> (len mingw) 0) (ok-p wr)) (run (list wine wexe)) nil))
+             (st2b (cond
+                     ((fx= (len mingw) 0) (win-skp st2 "Win64 live via wine: x86_64-w64-mingw32-gcc not found" mingw-env))
+                     ((not (ok-p wr)) (chk st2 nil "Win64 live via wine: MinGW link or object compilation failed"))
+                     ((fx= (len wine) 0) (win-skp st2 "Win64 live via wine: wine/wine64 not found" wine-env))
+                     ((not wine-ok) (win-skp st2 (cat "Win64 live via wine: " wine " cmd /c exit 0 probe failed ("
+                                                     (if (ok-p wprobe) (cat "unexpected stdout: " (at wprobe 1))
+                                                       (cat "exit=" (str (at wprobe 0)))) ") " (at wprobe 2)) wine-env))
+                     (t (chk st2 (ok-p wrun) (cat "Win64 live full 19 shapes via wine " (at wrun 2))))))
              (st3 (if (fx= (len acc) 0)
                     (skp st2b "AArch64 C compiler (aarch64-linux-gnu-gcc missing)")
                     (chk st2b (ok-p ar) (cat "AArch64 C fixture compiles with the cross compiler " (at ar 2)))))
@@ -623,4 +655,7 @@
              (st9a (gc-probe st8 dir "-O1"))
              (st9b (gc-probe st9a dir "-O2"))
               (st9 (gc-probe st9b dir "-Os")))
-        (progn (print (cat (str (at st9 0)) " passed, " (str (at st9 1)) " failed")) (at st9 1))))))
+        (progn
+          (print (cat (str (at st9 0)) " passed, " (str (at st9 1)) " failed, " (str (at st9 2)) " skipped"))
+          (print (cat (cond ((fx> (at st9 1) 0) "FAILED ") ((fx> (at st9 2) 0) "PASSED-WITH-SKIPS ") (t "PASSED ")) "ffi_cstruct_call"))
+          (at st9 1))))))
