@@ -102,8 +102,8 @@
 (def- build-heavy-map ((xs (list str)) (m (map str bool))) -> (map str bool)
   (if (null xs) m (build-heavy-map (cdr xs) (put m (car xs) t))))
 
-;; Ordered list of slowest known multi-target suites (longest first).
-(def- heavy-names () -> (list str)
+;; The slowest known multi-target suites, longest first: the first part of `heavy-names`.
+(def- heavy-names-1 () -> (list str)
   (list "leaf_cabi_test.aln"
     "win64_parity_harness_self_test.aln"
     "win64_crypto_tls_parity_test.aln"
@@ -154,8 +154,11 @@
     "win64_jpeg_containers_parity_test.aln"
     "win64_acr_ets_pubsub_parity_test.aln"
     "win64_http_ws_live_parity_test.aln"
-    "win64_mvc_auth_policy_parity_test.aln"
-    "win64_acr_timers_supervision_parity_test.aln"
+    "win64_mvc_auth_policy_parity_test.aln"))
+
+;; The second part of `heavy-names`, in the same order.
+(def- heavy-names-2 () -> (list str)
+  (list "win64_acr_timers_supervision_parity_test.aln"
     "win64_crypto_mac_kdf_parity_test.aln"
     "win64_checked_media_net_parity_test.aln"
     "win64_formats_parsers_parity_test.aln"
@@ -205,8 +208,11 @@
     "win64_audio_rt_parity_test.aln"
     "win64_touch_jtools_parity_test.aln"
     "win64_hal_gpio_psci_uart_otp_parity_test.aln"
-    "win64_jpeg_enc_media_meta_parity_test.aln"
-    "win64_game_hud_web_core_aql_multi_parity_test.aln"
+    "win64_jpeg_enc_media_meta_parity_test.aln"))
+
+;; The last part of `heavy-names`, in the same order. New suites go here.
+(def- heavy-names-3 () -> (list str)
+  (list "win64_game_hud_web_core_aql_multi_parity_test.aln"
     "win64_ml_mobile_bpe_parity_test.aln"
     "win64_pqc_keysched_parity_test.aln"
     "win64_db_mobile_profiles_core_search_parity_test.aln"
@@ -222,7 +228,8 @@
     "win64_media_geom_paint_band_parity_test.aln"
     "win64_uuid_ini_checked_parity_test.aln"
     "win64_gpu_fusion_wasm_host_codec_seal_parity_test.aln"
-    "win64_checked_snappy_sqlite_parity_test.aln"    "win64_arrow_meta_jsonschema_parity_test.aln"
+    "win64_checked_snappy_sqlite_parity_test.aln"
+    "win64_arrow_meta_jsonschema_parity_test.aln"
     "win64_regex_syntax_dfa_parity_test.aln"
     "win64_touch_am_core_leaf_parity_test.aln"
     "win64_bf16_recsys_lower_parity_test.aln"
@@ -255,8 +262,12 @@
     "win64_gpuir_shapefast_parity_test.aln"
     "win64_diff_myers_markdown_inline_parity_test.aln"
     "win64_hpack_huff_http2_frame_parity_test.aln"
-    "win64_tar_num_crypto_scalar25519_parity_test.aln"
-))
+    "win64_tar_num_crypto_scalar25519_parity_test.aln"))
+
+;; Ordered list of slowest known multi-target suites (longest first). It stands in three parts, because a function has at most
+;; 150 lines.
+(def- heavy-names () -> (list str)
+  (append (heavy-names-1) (append (heavy-names-2) (heavy-names-3))))
 
 ;; First name that `xs` has twice, or nil. Such a suite would run twice.
 (def- repeated-name ((xs (list str)) (seen (map str bool))) -> (? str)
