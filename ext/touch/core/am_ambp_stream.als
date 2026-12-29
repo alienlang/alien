@@ -11,9 +11,9 @@
   (chunk0_full_reset u8) (pad u8))
 
 ;; Wire chunks can be unaligned. Typed Alien-S pointer loads/stores are unaligned and exact width.
-(def- half-address ((a c-ptr)) -> (values (ptr u16 mut) (ptr u16)) (return (values a a)))
+(def- half-address ((a i64)) -> (values (ptr u16 mut) (ptr u16)) (return (values a a)))
 ;; Caller-validated records also use exact-width stores, including paired fields.
-(def- int-address ((a c-ptr)) -> (values (ptr u32 mut) (ptr u32)) (return (values a a)))
+(def- int-address ((a i64)) -> (values (ptr u32 mut) (ptr u32)) (return (values a a)))
 ;; Read only the requested halfword of a wire header.
 (def- get2 ((p (ptr u8)) (off i64)) -> i64
   (let-mv ((ignored (ptr u16 mut)) (p16 (ptr u16))) (call-leaf half-address (+ (ptr-addr p) off))
@@ -49,15 +49,15 @@
   (if (= n 4) (call-leaf put4 p off v) (call-leaf put8 p off v))
   (return))
 ;; Recover caller-owned byte and pointer-slot addresses on native and Wasm32 targets.
-(def- address ((a c-ptr)) -> (values (ptr u8 mut) (ptr u8)) (return (values a a)))
+(def- address ((a i64)) -> (values (ptr u8 mut) (ptr u8)) (return (values a a)))
 ;; Unaligned word views copy only complete eight-byte blocks of live payload spans.
-(def- wide-address ((a c-ptr)) -> (values (ptr u64 mut) (ptr u64)) (return (values a a)))
+(def- wide-address ((a i64)) -> (values (ptr u64 mut) (ptr u64)) (return (values a a)))
 ;; Build both output views from the same live byte address.
-(def- copy-out ((a c-ptr)) -> (values (ptr u8 mut) (ptr u64 mut)) (return (values a a)))
+(def- copy-out ((a i64)) -> (values (ptr u8 mut) (ptr u64 mut)) (return (values a a)))
 ;; Build both input views from the same live byte address.
-(def- copy-in ((a c-ptr)) -> (values (ptr u8) (ptr u64)) (return (values a a)))
+(def- copy-in ((a i64)) -> (values (ptr u8) (ptr u64)) (return (values a a)))
 ;; The public pointer output slot follows the target's native pointer width.
-(def- pointer-slot ((a c-ptr)) -> (values (ptr u32 mut) (ptr u64 mut)) (return (values a a)))
+(def- pointer-slot ((a i64)) -> (values (ptr u32 mut) (ptr u64 mut)) (return (values a a)))
 ;; Zero all fields and padding, matching C aggregate initialization.
 (def- zero ((p (ptr u8 mut)) (n i64)) -> void
   (let ((i i64 0))
