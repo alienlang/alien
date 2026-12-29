@@ -1,0 +1,165 @@
+;;; Direct boundary contracts for shipped open, handle, pool and runtime leaves.
+;;; Synthetic records never allocate the advertised slab or launch worker threads.
+
+(module rt_runtime_boundaries
+  (export check-runtime-boundaries)
+
+  (import rt_ffi_common :as fc)
+
+  (extern-c sizing "ampk_open_e8_prep_sizing"
+    ((pmin i64) (base i64) (model i64) (pool i64) (io c-ptr) (n i64)) -> i64)
+  (extern-c slot-op "ampk_ffi_e3_slot_op" ((slots c-ptr) (n i64) (arg i64) (mode i64)) -> u64)
+  (extern-c layout "ampk_open_layout"
+    ((out c-ptr) (on i64) (sizes c-ptr) (sn i64) (meta c-ptr) (mn i64)
+     (opts c-ptr) (opn i64) (budget c-ptr) (bn i64)) -> i64)
+  (extern-c pool-record "ampk_pool_record_s" ((pool c-ptr) (n i64) (tid i64) (leaf i64)) -> i64)
+  (extern-c profile "ampk_run_profile" ((model c-ptr) (n i64)) -> i64)
+
+  ;; Every mismatch names the boundary and prints both values, including unsigned endpoints.
+  (def- want ((name str) (got int) (expected int)) -> bool !io
+    (if (= got expected) t
+      (progn (print-err (cat "[FAIL] runtime boundary " name ": got=" (str got) " want=" (str expected))) nil)))
+
+  ;; Poisoned bytes after the visible record detect writes beyond a successful or refused call.
+  (def- bytes-are ((p int) (n i64) (value i64) (i i64)) -> bool !ffi
+    (or (fx= i n) (and (fx= (ffi-read-u8 p i) value) (bytes-are p n value (fx+ i 1)))))
+
+  ;; Set one effective worker so the model or pool alignment endpoint can be tested without their sum wrapping.
+  (def- size-case ((io int) (name str) (stack int) (model int) (pool int) (rc i64)
+                  (want-stack int) (want-r0 int)) -> bool (!io !ffi)
+    (ffi-memset io 165 24)
+    (ffi-write-u64 io 0 1) (ffi-write-u64 io 8 1)
+    (let* ((a (want name (sizing stack 65536 model pool io 16) rc))
+           (b (want (cat name " stack") (ffi-read-u64 io 0) (if (fx= rc 1) want-stack 1)))
+           (c (want (cat name " region0") (ffi-read-u64 io 8) (if (fx= rc 1) want-r0 1)))
+           (d (want (cat name " canary") (if (bytes-are (+ io 16) 8 165 0) 1 0) 1)))
+      (and a b c d)))
+
+  ;; UINT64_MAX minus alignment-1 is valid; the next byte must be refused with the entire input unchanged.
+  (def- check-sizing () -> bool (!io !ffi)
+    (let ((io (fc/xalloc 24)))
+      (if (= io 0) (want "sizing allocation" 0 1)
+        (let* ((a (size-case io "stack alignment endpoint" -65536 64 64 1 18446744073709486080 64))
+               (b (size-case io "stack alignment overflow" -65535 64 64 0 0 0))
+               (c (size-case io "model alignment endpoint" 0 -64 64 1 65536 18446744073709551552))
+               (d (size-case io "model alignment overflow" 0 -63 64 0 0 0))
+               (e (size-case io "pool alignment endpoint" 0 64 -64 1 65536 64))
+               (f (size-case io "pool alignment overflow" 0 64 -63 0 0 0)))
+          (fc/xfree io) (and a b c d e f)))))
+
+  ;; Allocate all 64 slots in order, not just the first two; each handle keeps its one-based slot bits.
+  (def- fill-slots ((p int) (i i64)) -> bool (!io !ffi)
+    (or (fx= i 64)
+        (and (want (cat "handle allocation slot " (str i)) (slot-op p 1536 (fx+ 4096 i) 0) (fx+ 129 i))
+             (fill-slots p (fx+ i 1)))))
+
+  ;; Exercise the last legal slot, full-table refusal, exact and short spans, and the last reusable generation.
+  (def- check-slots () -> bool (!io !ffi)
+    (let ((p (fc/xalloc 1544)))
+      (if (= p 0) (want "handle allocation" 0 1)
+        (let* ((_ (ffi-memset p 0 1536)) (_ (ffi-memset (+ p 1536) 165 8))
+               (a (fill-slots p 0))
+               (b (want "handle table full" (slot-op p 1536 8192 0) 0))
+               (c (want "last handle acquire" (slot-op p 1536 192 1) 4159))
+               (d (want "last handle busy close" (slot-op p 1536 192 2) 3))
+               (_ (ffi-write-i32 p 1524 0))
+               (e (want "last handle close" (slot-op p 1536 192 2) 4159))
+               (f (want "last handle stale" (slot-op p 1536 192 1) 2))
+               (g (want "last handle reuse" (slot-op p 1536 8192 0) 320))
+               (h (want "handle table canary" (if (bytes-are (+ p 1536) 8 165 0) 1 0) 1))
+               (_ (ffi-memset p 0 48))
+               (i (want "exact handle allocation" (slot-op p 24 4096 0) 129))
+               (j (want "short handle acquire" (slot-op p 23 129 1) 1))
+               (k (want "short handle no busy write" (ffi-read-u32 p 12) 0))
+               (l (want "exact handle acquire" (slot-op p 24 129 1) 4096))
+               (_ (ffi-write-i32 p 12 0))
+               (m (want "exact handle close" (slot-op p 24 129 2) 4096))
+               (_ (ffi-write-u64 p 0 4096)) (_ (ffi-write-i32 p 8 16777214))
+               (n (want "penultimate generation close" (slot-op p 48 2147483393 2) 4096))
+               (o (want "penultimate generation not retired" (ffi-read-u32 p 16) 0))
+               (q (want "last generation allocation" (slot-op p 48 8192 0) 2147483521))
+               (r (want "last generation close" (slot-op p 48 2147483521 2) 8192))
+               (s (want "last generation retired" (ffi-read-u32 p 16) 1))
+               (u (want "retired slot skipped" (slot-op p 48 12288 0) 130)))
+          (fc/xfree p) (and a b c d e f g h i j k l m n o q r s u)))))
+
+  ;; Minimal validated text dimensions, with zero section sizes and one worker.
+  (def- init-layout ((l int) (s int) (m int) (o int)) -> i64 !ffi
+    (ffi-memset l 0 296) (ffi-memset s 0 104) (ffi-memset m 0 176) (ffi-memset o 0 64)
+    (ffi-write-i32 m 0 1) (ffi-write-i32 m 36 1) (ffi-write-i32 m 56 1)
+    (ffi-write-i32 m 60 32) (ffi-write-i32 m 68 131072) (ffi-write-i32 m 76 1)
+    (ffi-write-i32 m 172 1)
+    0)
+
+  ;; Pin maximum context and the exact 48-bit slab ceiling without mapping large memory.
+  (def- check-layout () -> bool (!io !ffi)
+    (let* ((l (fc/xalloc 304))
+           (s (fc/xalloc 104))
+           (m (fc/xalloc 176))
+           (o (fc/xalloc 64))
+           (ok
+             (if (or (= l 0) (= s 0) (= m 0) (= o 0)) (want "layout allocation" 0 1)
+               (let* ((_ (init-layout l s m o)) (_ (ffi-memset (+ l 296) 165 8))
+                      (a (want "maximum open context" (layout l 296 s 104 m 176 o 64 0 0) 0))
+                      (b (want "maximum context retained" (ffi-read-u32 l 288) 131072))
+                      (c (want "maximum context KV bytes" (ffi-read-u64 l 64) 16777216))
+                      (_ (ffi-write-i32 m 68 131073))
+                      (d (want "context above maximum" (layout l 296 s 104 m 176 o 64 0 0) 4))
+                      (_ (init-layout l s m o)) (_ (ffi-write-i32 m 68 1))
+                      ;; R5 begins at 131072; only the second copied-weight case ends at 2^48 after alignment.
+                      (_ (ffi-write-u64 s 16 281474976514048))
+                      (e (want "slab below allocation limit" (layout l 296 s 104 m 176 o 64 0 0) 0))
+                      (f (want "slab below limit bytes" (ffi-read-u64 l 104) 281474976645120))
+                      (_ (ffi-write-u64 s 16 281474976579584))
+                      (g (want "slab at allocation limit" (layout l 296 s 104 m 176 o 64 0 0) 4))
+                      (_ (ffi-write-u64 s 16 281474976579585))
+                      (h (want "slab above allocation limit" (layout l 296 s 104 m 176 o 64 0 0) 4))
+                      (i (want "layout canary" (if (bytes-are (+ l 296) 8 165 0) 1 0) 1)))
+                 (and a b c d e f g h i)))))
+      (fc/xfree o)
+      (fc/xfree m)
+      (fc/xfree s)
+      (fc/xfree l)
+      ok))
+
+  ;; A fabricated anchor tests saturation, monotonicity and invalid worker indexes without dereferencing it.
+  (def- check-watermark () -> bool (!io !ffi)
+    (let ((p (fc/xalloc 5568)))
+      (if (= p 0) (want "pool watermark allocation" 0 1)
+        (let* ((_ (ffi-memset p 0 5568)) (_ (ffi-write-i32 p 0 2))
+               (_ (ffi-write-u64 p 400 4294967297))
+               (_ (pool-record p 5568 1 1))
+               (a (want "pool watermark saturation" (ffi-read-u32 p 24) 4294967295))
+               (_ (pool-record p 5568 1 4294967296))
+               (b (want "pool watermark monotonic" (ffi-read-u32 p 24) 4294967295))
+               ;; Both invalid slots must have anchors that would raise the watermark without the tid guard.
+               (_ (ffi-write-u64 p 336 16)) (_ (ffi-write-u64 p 464 32))
+               (_ (ffi-write-i32 p 24 7)) (_ (pool-record p 5568 0 1))
+               (c (want "pool watermark invalid tid 0" (ffi-read-u32 p 24) 7))
+               (_ (ffi-write-i32 p 24 7)) (_ (pool-record p 5568 2 1))
+               (d (want "pool watermark invalid tid nthreads" (ffi-read-u32 p 24) 7)))
+          (fc/xfree p) (and a b c d)))))
+
+  ;; Invalid profiles must not escape the public accessor, even if Metal reports itself active.
+  (def- check-profile () -> bool (!io !ffi)
+    (let ((m (fc/xalloc 3792)))
+      (if (= m 0) (want "profile allocation" 0 1)
+        (let* ((_ (ffi-memset m 0 3792)) (_ (ffi-write-i32 m 3664 1)) (_ (ffi-write-i32 m 3676 2))
+               (a (want "last valid runtime profile" (profile m 3792) 2))
+               (_ (ffi-write-i32 m 3676 3))
+               (b (want "invalid runtime profile" (profile m 3792) 0))
+               (_ (ffi-write-i32 m 3676 2)) (_ (ffi-write-i32 m 3664 0))
+               (c (want "inactive runtime profile" (profile m 3792) 0))
+               ;; RunModel mirrors 3776 bytes, excluding the C host's two trailing callback pointers.
+               ;; Keep the profile active: 3791 is valid for this leaf, while 3775 must fail only on length.
+               (_ (ffi-write-i32 m 3664 1))
+               (d (want "exact runtime profile prefix" (profile m 3776) 2))
+               (e (want "runtime profile without host callback tail" (profile m 3791) 2))
+               (f (want "short runtime profile" (profile m 3775) 0)))
+          (fc/xfree m) (and a b c d e f)))))
+
+  ;; Evaluate all families on normal returns; a saturation fault can trap before later checks.
+  (def check-runtime-boundaries () -> bool (!io !ffi)
+    (let* ((a (check-sizing)) (b (check-slots)) (c (check-layout))
+           (d (check-watermark)) (e (check-profile)))
+      (and a b c d e))))

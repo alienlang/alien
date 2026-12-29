@@ -12,6 +12,7 @@
 (import ml_mobile.rt_native :as native)
 (import rt_ffi_common :as fc)
 (import rt_prefill_env :as pe)
+(import rt_runtime_boundaries :as boundaries)
 
 (extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
 (extern-c c-getpid "getpid" () -> i32)
@@ -1898,7 +1899,8 @@
               nil)
              ((not (fx= (c-pool-run mem 16 (ffi-null-ptr) (ffi-null-ptr)) (err-arg)))
               (progn (print-err "[FAIL] pool-audit: NULL fn accepted") nil))
-             (t (and (check-e3-host-leaves)
+             (t (and (boundaries/check-runtime-boundaries)
+                     (check-e3-host-leaves)
                      (pool-check-dirty-args hc ec post)
                      (pool-check-nts mem (list 2 4 8) cb-huge cb-noop cb-ex hc ec post))))))
     (fc/xfree mem)

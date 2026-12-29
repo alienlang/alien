@@ -234,6 +234,7 @@ tests/ml_mobile/runtime/rt_ffi_shared.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_kernel_unit.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_runtime_alien.aln runtime,packer,fmt,size
 tests/ml_mobile/runtime/rt_runtime_state.aln runtime,fmt,size
+tests/ml_mobile/runtime/rt_runtime_boundaries.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_hot_alloc.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_pool_callbacks.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_pool_host_probe.aln runtime,fmt,size
