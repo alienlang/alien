@@ -959,6 +959,11 @@
 ;; Verify FP/SIMD return count `n` fits within the XMM return registers of frame `fr` (xmm0..xmm7, xmm0..xmm5 on Win64).
 (def xa-be-x64-fp-ret-count-ok-p (fr n) (fx<= n (xa-be-x64-fr-fp-args fr)))
 
+;; Scrub the overflow scratch area after receiving wide results, without clobbering any result register.
+(def- xa-be-x64-clear-mv-extra (st)
+  (->> st (xa-be-x64-emit '(150 232 0)) (xa-be-x64-emit '(150 240 0))
+    (xa-be-x64-emit '(150 248 0)) (xa-be-x64-emit '(150 256 0))))
+
 ;; Receive multi-value return slots 4..7 from gs:[232..256], clamping missing values to nil via mv-count.
 (def- xa-be-x64-emit-recv-mv-extra-4plus (xlocs lives idx fr st)
   (cond
@@ -1029,7 +1034,8 @@
                 (xa-be-x64-emit-parcopy-movs movs123 fr st3)))
          (rest4 (xa-be-x64-drop-first-n xlocs 4))
          (rest4-l (xa-be-x64-drop-first-n live-flags 4))
-         (st4b (xa-be-x64-emit-recv-mv-extra-4plus rest4 rest4-l 4 fr st4))
+         (st4b (if (null rest4) st4
+                 (xa-be-x64-clear-mv-extra (xa-be-x64-emit-recv-mv-extra-4plus rest4 rest4-l 4 fr st4))))
          (st4c (if live0
                  (->> st4b (xa-be-x64-emit (list 2 11 5 tmp0)) (xa-be-x64-store-gpr xloc0 11))
                  st4b))
@@ -1128,10 +1134,15 @@
       (if (and (pairp movs) (eq (car movs) 'err))
         (error (cat "MV exact recv parcopy error: " (nth 1 movs)))
         (xa-be-x64-emit-parcopy-movs movs fr st1))
-      (xa-be-x64-emit-recv-exact-4plus (xa-be-x64-drop-first-n gpr-xl 4)
-        (xa-be-x64-drop-first-n gpr-live 4)
-        4)
+      (xa-be-x64-emit-recv-exact-extra gpr-xl gpr-live)
       (xa-be-x64-emit (list 150 224 0)))))
+
+;; Receive any overflow lanes before clearing the shared scratch area.
+(def- xa-be-x64-emit-recv-exact-extra (gpr-xl gpr-live st)
+  (let ((rest4 (xa-be-x64-drop-first-n gpr-xl 4)))
+    (if (null rest4) st
+      (xa-be-x64-clear-mv-extra
+        (xa-be-x64-emit-recv-exact-4plus rest4 (xa-be-x64-drop-first-n gpr-live 4) 4 st)))))
 
 ;; Load exact-MV results 4..7 from the thread-context mv-roots area gs:[232..256] into their live destinations.
 (def- xa-be-x64-emit-recv-exact-4plus (xlocs lives idx st)

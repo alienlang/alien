@@ -274,7 +274,7 @@
     (let ((s (cat "(def bf-" (str i) " () -> any " (str (fx+ 10 i)) pad ")\n")))
       (mk-const-bigints (fx+ i 1) n pad (cons s acc)))))
 
-;; Unfrozen const-global and TC mv-roots major-GC root-scan fixture.
+;; Verify unfrozen const-global roots and reclaim discarded TC multi-value return scratch.
 (def- src-los-roots () -> str
   (cat "(def- churn-40m ((k i64) (acc i64)) -> i64\n"
        "  (if (fx<= k 0) acc\n"
@@ -624,9 +624,12 @@
       (chk (and (fx= (at cr 0) 0) (fx= (at ru 0) 0) (equal (s/trim (at ru 1)) "84"))
            "los_roots unfrozen const global survives major GC during xa_init_program"
            (cat (at cr 2) (at ru 1) (at ru 2)))
+      ;; The received 32 MiB LOS dies before 40 MiB churn; a stale return root would push the peak above 70 MiB.
       (chk (and (fx= (at cr 0) 0) (fx= (at rm 0) 0) (equal (s/trim (at rm 1)) "88")
-                (fx>= (gc-stat-field sm "PEAK_LOS=") 70000000))
-           "los_roots TC mv-roots [232..264] retains 32M LOS across major GC (PEAK_LOS >= 70M)"
+                (fx>= (gc-stat-field sm "MAJOR=") 1)
+                (fx>= (gc-stat-field sm "PEAK_LOS=") 41943040)
+                (fx< (gc-stat-field sm "PEAK_LOS=") 50331648))
+           "los_roots received 32M LOS is valid, then reclaimed before 40M churn (40 MiB <= PEAK_LOS < 48 MiB)"
            sm))))
 
 ;; Run direct-LOS RLIMIT_AS reclaim, os==0 512 MiB escalation, proportional GC, and safety pins.

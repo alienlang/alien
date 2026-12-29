@@ -253,13 +253,13 @@
       '(((sys-void munmap m bytes) . (call-void "rt_w2p_xf_blk_release" m bytes))
         ((sys-void munmap blk bsz) . (call-void "rt_w2p_xf_blk_release" blk bsz))))
     (xa-acr-win-root-scan base "rt_w1s_gc_scan_all_roots_minor"
-      '(call-void "rt_w1s_gc_scan_range_minor" (+ tc 232) (+ tc 264) ns nsz to_slot)
+      '(call-void "rt_w1s_gc_scan_range_minor" (+ tc 65480) (+ tc 65488) ns nsz to_slot)
       '(call-void "rt_w1s_gc_scan_range_minor" (+ tc 123032) (+ tc 123096) ns nsz to_slot))
     (xa-acr-win-root-scan base "rt_w1s_gc_scan_all_roots"
       '(call-void "rt_w1s_gc_scan_jit_2gen" tc ns ne os oe to_slot)
       '(call-void "rt_w1s_gc_scan_range_2gen" (+ tc 123032) (+ tc 123096) ns ne os oe to_slot 1))
     (xa-acr-win-root-scan base "rt_w1s_fwd_all_roots"
-      '(call-void "rt_w1s_fwd_range" (+ tc 232) (+ tc 264))
+      '(call-void "rt_w1s_fwd_range" (+ tc 65480) (+ tc 65488))
       '(call-void "rt_w1s_fwd_range" (+ tc 123032) (+ tc 123096)))))
 
 ;; Index each routine entry alias under the canonical parameter and result types.

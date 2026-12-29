@@ -1082,8 +1082,10 @@
         (while (and (!= seg 0) (== (and seg 7) 0))
           (call-void "rt_w1s_gc_scan_frames_minor" (load i64 (i64->ptr seg) 8) ns nsz to_slot)
           (set! seg (load i64 (i64->ptr seg) 0))))
-      ;; TC MV roots, root stash, active JEV vals vector & cached parse-lisp syms
-      (call-void "rt_w1s_gc_scan_range_minor" (+ tc 232) (+ tc 264) ns nsz to_slot)
+      ;; TC+232..263 are return scratch, like the secondary result registers: no safepoint before receipt.
+      ;; Unwind-protect saves live results in counted stack slots before running cleanup. An ignored result
+      ;; can leave both the count and the scratch stale; neither makes these slots GC roots.
+      ;; Scan the root stash, active JEV vals vector, and cached parse-lisp symbols.
       (call-void "rt_w1s_gc_scan_range_minor" (+ tc 65480) (+ tc 65488) ns nsz to_slot)
       (call-void "rt_w1s_gc_scan_range_minor" (+ tc 69744) (+ tc 69800) ns nsz to_slot)
       ;; Outlined JIT root tables/chain and R1 library handle table (independently aliased to `rt_freeze_noop`).
@@ -1206,8 +1208,8 @@
       ;; args 6..7 through TC[512..527] and clears TC[200] on callee entry).
       (let* ((eargc i64 (tc-load extra-argc)) (ep i64 (ptr->i64 (alloca 16)))
              (cur_fp i64 (fp-get)) (seg i64 (tc-load ffi-saved-fp))
-             (rlim i64 (if (!= (tc-load non-main) 0) 5
-                         (if (== (load i64 (i64->ptr (sym-addr "rt_const_frozen")) 0) 0) 8 7)))
+             (rlim i64 (if (!= (tc-load non-main) 0) 4
+                         (if (== (load i64 (i64->ptr (sym-addr "rt_const_frozen")) 0) 0) 7 6)))
              (ri i64 0) (ph i64 0))
         (if (> eargc 0)
           (progn
@@ -1228,14 +1230,13 @@
                   (set! ph 1)))
               (if (< ri rlim)
                 (progn
-                  (if (== ri 0) (progn (set! a (+ tc 232)) (set! b (+ tc 264)))
-                    (if (== ri 1) (progn (set! a (+ tc 65480)) (set! b (+ tc 65488)))
-                      (if (== ri 2) (progn (set! a (+ tc 69744)) (set! b (+ tc 69800)))
-                        (if (== ri 3) (if (> eargc 0) (progn (set! a ep) (set! b (+ ep (if (> eargc 1) 16 8)))))
-                          (if (== ri 4) (if (> eargc 2) (progn (set! a (+ tc 528)) (set! b (+ tc (+ 512 (shl eargc 3))))))
-                            (if (== ri 5) (progn (set! a (sym-addr "rt_static_roots_start")) (set! b (sym-addr "rt_static_roots_end")))
-                              (if (== ri 6) (progn (set! a (sym-addr "xa_mut_globals_start")) (set! b (sym-addr "xa_mut_globals_end")))
-                                (progn (set! a (sym-addr "xa_const_globals_start")) (set! b (sym-addr "xa_const_globals_end"))))))))))
+                  (if (== ri 0) (progn (set! a (+ tc 65480)) (set! b (+ tc 65488)))
+                    (if (== ri 1) (progn (set! a (+ tc 69744)) (set! b (+ tc 69800)))
+                      (if (== ri 2) (if (> eargc 0) (progn (set! a ep) (set! b (+ ep (if (> eargc 1) 16 8)))))
+                        (if (== ri 3) (if (> eargc 2) (progn (set! a (+ tc 528)) (set! b (+ tc (+ 512 (shl eargc 3))))))
+                          (if (== ri 4) (progn (set! a (sym-addr "rt_static_roots_start")) (set! b (sym-addr "rt_static_roots_end")))
+                            (if (== ri 5) (progn (set! a (sym-addr "xa_mut_globals_start")) (set! b (sym-addr "xa_mut_globals_end")))
+                              (progn (set! a (sym-addr "xa_const_globals_start")) (set! b (sym-addr "xa_const_globals_end")))))))))
                   (set! ri (+ ri 1)))
                 (set! ph 2)))
             (if (and (!= a 0) (u< a b))
@@ -1715,7 +1716,7 @@
                     (if (!= (and hdr 1) 0) (store i64 (i64->ptr cur) 0 (or (- hdr 1) tg))))))))
           (set! cur (+ cur 8)))))
     ;; After the const-globals freeze, repoint every GC root that may still name a forwarded pre-freeze object: the
-    ;; root set rt_w1s_gc_scan_all_roots scans minus the frozen constants (counted stack frames, TC MV roots, root stash,
+    ;; root set rt_w1s_gc_scan_all_roots scans minus the frozen constants (counted stack frames, TC root stash,
     ;; the parse-lisp reader-symbol cache at TC+69752.., JIT root tables, extra args, main-thread static roots such as
     ;; rt_val_t, main-thread mutable globals, and remembered-set slots). Standalone xa_init_program freezes right after
     ;; constant init so counted stack slots spilled during quote init and rt_val_t are redirected before top-level forms
@@ -1737,7 +1738,6 @@
                     (call-void "rt_w1s_fwd_range" (- sfp (* (+ nslots 1) 8)) (- sfp 8))))
                 (set! sfp (load i64 (i64->ptr sfp) 0))))
             (set! seg (load i64 (i64->ptr seg) 0))))
-        (call-void "rt_w1s_fwd_range" (+ tc 232) (+ tc 264))
         (call-void "rt_w1s_fwd_range" (+ tc 65480) (+ tc 65488))
         (call-void "rt_w1s_fwd_range" (+ tc 69744) (+ tc 69800))
         (call-void "rt_w1s_fwd_jit" tc)

@@ -302,15 +302,15 @@ These **12** 1-token defaults are statically specialized when operand types are 
 
 ### Pairs & Lists (`15`)
 
-- **[`cons`](../src/air/rt/xa_air_rt_core.aln#L732):**
+- **[`cons`](../src/air/rt/xa_air_rt_core.aln#L731):**
   - **Signature:** `(cons a d)`
   - **Cap:** `pure`
   - **Description:** Construct a pair `(a . d)`.
-- **[`car`](../src/air/rt/xa_air_rt_core.aln#L734):**
+- **[`car`](../src/air/rt/xa_air_rt_core.aln#L733):**
   - **Signature:** `(car p)`
   - **Cap:** `pure`
   - **Description:** First element of pair (`nil` -> `nil`).
-- **[`cdr`](../src/air/rt/xa_air_rt_core.aln#L736):**
+- **[`cdr`](../src/air/rt/xa_air_rt_core.aln#L735):**
   - **Signature:** `(cdr p)`
   - **Cap:** `pure`
   - **Description:** Rest of pair (`nil` -> `nil`).
@@ -330,27 +330,27 @@ These **12** 1-token defaults are statically specialized when operand types are 
   - **Signature:** `(cddr p)`
   - **Cap:** `pure`
   - **Description:** `(cdr (cdr p))`.
-- **[`list`](../src/air/rt/xa_air_rt_core.aln#L757):**
+- **[`list`](../src/air/rt/xa_air_rt_core.aln#L756):**
   - **Signature:** `(list x ...)`
   - **Cap:** `pure`
   - **Description:** Build a proper list from 0 or more elements (variadic; unbounded via `apply`).
-- **[`append`](../src/air/rt/xa_air_rt_core.aln#L761):**
+- **[`append`](../src/air/rt/xa_air_rt_core.aln#L760):**
   - **Signature:** `(append xs ...)`
   - **Cap:** `pure`
   - **Description:** Concatenate 0 or more lists (variadic; unbounded via `apply`).
-- **[`reverse`](../src/air/rt/xa_air_rt_core.aln#L755):**
+- **[`reverse`](../src/air/rt/xa_air_rt_core.aln#L754):**
   - **Signature:** `(reverse xs)`
   - **Cap:** `pure`
   - **Description:** Reverse a proper list (statically proven FBIP [`rt_fbip_reverse`](../src/xa_air_rt_w1_sys.aln#L81) in `-O2`).
-- **[`length`](../src/air/rt/xa_air_rt_core.aln#L738):**
+- **[`length`](../src/air/rt/xa_air_rt_core.aln#L737):**
   - **Signature:** `(length xs)`
   - **Cap:** `pure`
   - **Description:** Number of elements in a proper list.
-- **[`nth`](../src/air/rt/xa_air_rt_core.aln#L742):**
+- **[`nth`](../src/air/rt/xa_air_rt_core.aln#L741):**
   - **Signature:** `(nth i xs)`
   - **Cap:** `pure`
   - **Description:** 0-based `i`-th element of list `xs` (note argument order: index first).
-- **[`elt`](../src/air/rt/xa_air_rt_core.aln#L746):**
+- **[`elt`](../src/air/rt/xa_air_rt_core.aln#L745):**
   - **Signature:** `(elt xs i)`
   - **Cap:** `pure`
   - **Description:** 0-based `i`-th element of list/sequence `xs` (sequence first).
@@ -367,43 +367,43 @@ These **12** 1-token defaults are statically specialized when operand types are 
 
 Integers use tagged 61-bit fixnums on the fast path and automatically promote to arbitrary-precision BigInts on overflow. Annotate such a value `int` to keep the promotion (the `i64` annotation guards the 61-bit range and rejects a promoted result), and `num` where an `f64` is also expected.
 
-- **[`+`](../src/air/rt/xa_air_rt_core.aln#L590):**
+- **[`+`](../src/air/rt/xa_air_rt_core.aln#L589):**
   - **Signature:** `(+ x ...)`
   - **Cap:** `pure`
   - **Description:** Sum of 0+ integers (0 args -> `0`; unbounded via `apply`); also `f64` for 2+ `f64` args.
-- **[`-`](../src/air/rt/xa_air_rt_core.aln#L662):**
+- **[`-`](../src/air/rt/xa_air_rt_core.aln#L661):**
   - **Signature:** `(- x y ...)`
   - **Cap:** `pure`
   - **Description:** Unary negation `(- x)` (integers only) or left-associative difference (2+ integers or `f64`).
-- **[`*`](../src/air/rt/xa_air_rt_core.aln#L658):**
+- **[`*`](../src/air/rt/xa_air_rt_core.aln#L657):**
   - **Signature:** `(* x ...)`
   - **Cap:** `pure`
   - **Description:** Product of 0+ integers (0 args -> `1`; unbounded via `apply`); also `f64` for 2+ `f64` args.
-- **[`/`](../src/air/rt/xa_air_rt_core.aln#L549):**
+- **[`/`](../src/air/rt/xa_air_rt_core.aln#L548):**
   - **Signature:** `(/ a b)`
   - **Cap:** `pure`
   - **Description:** Floored integer division (traps on zero); also binary `f64` division. In [Typed Alien-S](alien-s.md#arithmetic-bit-manipulation-hardware-crc32c-and-comparisons) (`--alien-s`), binary `(/ a b)` performs signed 64-bit `i64` division truncating toward zero, trapping fail-closed on zero via `rt_prim_oob` and wrapping `INT64_MIN / -1` to `INT64_MIN`.
-- **[`mod`](../src/air/rt/xa_air_rt_core.aln#L555):**
+- **[`mod`](../src/air/rt/xa_air_rt_core.aln#L554):**
   - **Signature:** `(mod a b)`
   - **Cap:** `pure`
   - **Description:** Floored integer remainder (sign matches divisor `b`; traps on zero). In [Typed Alien-S](alien-s.md#arithmetic-bit-manipulation-hardware-crc32c-and-comparisons) (`--alien-s`), binary `(mod a b)` performs signed 64-bit `i64` truncating remainder paired with `/` (sign matches dividend `a`, `a = (+ (* (/ a b) b) (mod a b))`), trapping fail-closed on zero via `rt_prim_oob` and returning `0` for `(mod INT64_MIN -1)`.
-- **[`<`](../src/air/rt/xa_air_rt_core.aln#L542):**
+- **[`<`](../src/air/rt/xa_air_rt_core.aln#L541):**
   - **Signature:** `(< a b)`
   - **Cap:** `pure`
   - **Description:** Strictly less than (`t`/`nil`); also `f64`.
-- **[`>`](../src/air/rt/xa_air_rt_core.aln#L542):**
+- **[`>`](../src/air/rt/xa_air_rt_core.aln#L541):**
   - **Signature:** `(> a b)`
   - **Cap:** `pure`
   - **Description:** Strictly greater than (`t`/`nil`); also `f64`.
-- **[`<=`](../src/air/rt/xa_air_rt_core.aln#L543):**
+- **[`<=`](../src/air/rt/xa_air_rt_core.aln#L542):**
   - **Signature:** `(<= a b)`
   - **Cap:** `pure`
   - **Description:** Less than or equal (integers only; `Expected integer` on `f64`).
-- **[`>=`](../src/air/rt/xa_air_rt_core.aln#L544):**
+- **[`>=`](../src/air/rt/xa_air_rt_core.aln#L543):**
   - **Signature:** `(>= a b)`
   - **Cap:** `pure`
   - **Description:** Greater than or equal (integers only; `Expected integer` on `f64`).
-- **[`=`](../src/air/rt/xa_air_rt_core.aln#L545):**
+- **[`=`](../src/air/rt/xa_air_rt_core.aln#L544):**
   - **Signature:** `(= a b)`
   - **Cap:** `pure`
   - **Description:** Numeric equality (`t`/`nil`); also `f64` (`NaN` is never equal).
@@ -463,27 +463,27 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - Core predicates: `null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, `integerp`, `fixnump`, `functionp`, `f64p`
 - Container & handle predicates: `vecp`, `pvecp`, `mapp`, `slicep`, [`pidp`](#os-thread-actors--distributed-tcp-nodes) (tests `pid` and `(pid M)`), `futurep`, `strbufp`, packed vector predicates, and `<struct>-p`/`<data>-p`
 
-- **[`null`](../src/air/rt/xa_air_rt_core.aln#L613):**
+- **[`null`](../src/air/rt/xa_air_rt_core.aln#L612):**
   - **Signature:** `(null x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is `nil`; narrows `(? T)` to `nil` in the true branch and `T` in the false branch.
-- **[`not`](../src/air/rt/xa_air_rt_core.aln#L614):**
+- **[`not`](../src/air/rt/xa_air_rt_core.aln#L613):**
   - **Signature:** `(not x)`
   - **Cap:** `pure`
   - **Description:** Logical negation (`t` iff `x` is `nil`); composes with `(null x)` and predicates for flow-sensitive narrowing.
-- **[`pairp`](../src/air/rt/xa_air_rt_core.aln#L606):**
+- **[`pairp`](../src/air/rt/xa_air_rt_core.aln#L605):**
   - **Signature:** `(pairp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a cons pair (narrows `(? T)` / `any`).
-- **[`symbolp`](../src/air/rt/xa_air_rt_core.aln#L606):**
+- **[`symbolp`](../src/air/rt/xa_air_rt_core.aln#L605):**
   - **Signature:** `(symbolp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an interned symbol (narrows `(? T)` / `any`).
-- **[`stringp`](../src/air/rt/xa_air_rt_core.aln#L606):**
+- **[`stringp`](../src/air/rt/xa_air_rt_core.aln#L605):**
   - **Signature:** `(stringp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a string (narrows `(? T)` / `any`).
-- **[`numberp`](../src/air/rt/xa_air_rt_core.aln#L611):**
+- **[`numberp`](../src/air/rt/xa_air_rt_core.aln#L610):**
   - **Signature:** `(numberp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an exact integer (fixnum or BigInt; `nil` for `f64`; narrows `(? i64)` / `(? f64)`). It is also the guard behind the `int` annotation, and narrows a `num`-typed value to the exact-integer case.
@@ -495,15 +495,15 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(fixnump x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an exact integer inside the 61-bit tagged-fixnum range `[-1152921504606846976, 1152921504606846975]`; `nil` for a wider BigInt, for an `f64` and for every non-number. It is the guard behind the `i64` annotation: in the true branch of a `fixnump` test an `int`- or `num`-typed value narrows to `i64`, which is what makes the [`fx` operators](#7-unchecked-61-bit-fixnum--bitwise-operations-16) available on it. The false branch, an unrelated boolean guard and a shadowed `fixnump` narrow nothing.
-- **[`functionp`](../src/air/rt/xa_air_rt_core.aln#L607):**
+- **[`functionp`](../src/air/rt/xa_air_rt_core.aln#L606):**
   - **Signature:** `(functionp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a closure/function value (narrows `(? T)` / `any`).
-- **[`eq`](../src/air/rt/xa_air_rt_core.aln#L576):**
+- **[`eq`](../src/air/rt/xa_air_rt_core.aln#L575):**
   - **Signature:** `(eq a b)`
   - **Cap:** `pure`
   - **Description:** Value equality for fixnums, symbols, `nil`, `t`; pointer identity (implementation-defined) on heap objects. See [Equality](language-guide.md#equality-eq-vs-equal).
-- **[`equal`](../src/air/rt/xa_air_rt_core.aln#L925):**
+- **[`equal`](../src/air/rt/xa_air_rt_core.aln#L924):**
   - **Signature:** `(equal a b)`
   - **Cap:** `pure`
   - **Description:** Deep structural equality across all types (IEEE-style on `f64` and `f64-vec`: `0.0 == -0.0`, `NaN != NaN`).
@@ -611,7 +611,7 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
   - **Signature:** `(vec-make n init)`
   - **Cap:** `pure`
   - **Description:** `i64 a -> (vec a)`, or `(vec a N)` for a literal count `N`. Allocates a fresh `n`-slot flat vector with every slot holding `init` (shared, not copied). `0 <= n <= 33554432`; raises `Expected integer` for a non-integer count and `Vector size out of range` past the cap. **Uniqueness**: the result is a fresh `!vec`; a `!T` `init` (a unique variable or a fresh unique value) is rejected at compile time, since every slot would alias one unique handle.
-- **[`vecp`](../src/air/rt/xa_air_rt_core.aln#L572):**
+- **[`vecp`](../src/air/rt/xa_air_rt_core.aln#L571):**
   - **Signature:** `(vecp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a flat vector (narrows `(? T)` / `any`).
@@ -2266,79 +2266,79 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 
 Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 2^60 - 1`). Arithmetic ops (`fx+`, `fx-`, `fx*`, `fxshl`) wrap modulo 61 bits without promoting to BigInt; passing a BigInt traps at runtime.
 
-- **[`fx+`](../src/air/rt/xa_air_rt_core.aln#L534):**
+- **[`fx+`](../src/air/rt/xa_air_rt_core.aln#L533):**
   - **Signature:** `(fx+ a b)`
   - **Cap:** `pure`
   - **Description:** 61-bit wrapping addition.
-- **[`fx-`](../src/air/rt/xa_air_rt_core.aln#L534):**
+- **[`fx-`](../src/air/rt/xa_air_rt_core.aln#L533):**
   - **Signature:** `(fx- a)` or `(fx- a b)`
   - **Cap:** `pure`
   - **Description:** 61-bit wrapping unary negation (1 arg) or subtraction (2 args).
-- **[`fx*`](../src/air/rt/xa_air_rt_core.aln#L535):**
+- **[`fx*`](../src/air/rt/xa_air_rt_core.aln#L534):**
   - **Signature:** `(fx* a b)`
   - **Cap:** `pure`
   - **Description:** 61-bit wrapping multiplication.
-- **[`fx/`](../src/air/rt/xa_air_rt_core.aln#L535):**
+- **[`fx/`](../src/air/rt/xa_air_rt_core.aln#L534):**
   - **Signature:** `(fx/ a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum division (traps on zero).
-- **[`fxmod`](../src/air/rt/xa_air_rt_core.aln#L536):**
+- **[`fxmod`](../src/air/rt/xa_air_rt_core.aln#L535):**
   - **Signature:** `(fxmod a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum remainder (traps on zero).
-- **[`fx<`](../src/air/rt/xa_air_rt_core.aln#L536):**
+- **[`fx<`](../src/air/rt/xa_air_rt_core.aln#L535):**
   - **Signature:** `(fx< a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `<`.
-- **[`fx>`](../src/air/rt/xa_air_rt_core.aln#L537):**
+- **[`fx>`](../src/air/rt/xa_air_rt_core.aln#L536):**
   - **Signature:** `(fx> a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `>`.
-- **[`fx<=`](../src/air/rt/xa_air_rt_core.aln#L537):**
+- **[`fx<=`](../src/air/rt/xa_air_rt_core.aln#L536):**
   - **Signature:** `(fx<= a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `<=`.
-- **[`fx>=`](../src/air/rt/xa_air_rt_core.aln#L538):**
+- **[`fx>=`](../src/air/rt/xa_air_rt_core.aln#L537):**
   - **Signature:** `(fx>= a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `>=`.
-- **[`fx=`](../src/air/rt/xa_air_rt_core.aln#L538):**
+- **[`fx=`](../src/air/rt/xa_air_rt_core.aln#L537):**
   - **Signature:** `(fx= a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `=`.
-- **[`fxand`](../src/air/rt/xa_air_rt_core.aln#L623):**
+- **[`fxand`](../src/air/rt/xa_air_rt_core.aln#L622):**
   - **Signature:** `(fxand a b)`
   - **Cap:** `pure`
   - **Description:** Bitwise AND.
-- **[`fxor`](../src/air/rt/xa_air_rt_core.aln#L623):**
+- **[`fxor`](../src/air/rt/xa_air_rt_core.aln#L622):**
   - **Signature:** `(fxor a b)`
   - **Cap:** `pure`
   - **Description:** Bitwise OR.
-- **[`fxxor`](../src/air/rt/xa_air_rt_core.aln#L624):**
+- **[`fxxor`](../src/air/rt/xa_air_rt_core.aln#L623):**
   - **Signature:** `(fxxor a b)`
   - **Cap:** `pure`
   - **Description:** Bitwise XOR.
-- **[`fxshl`](../src/air/rt/xa_air_rt_core.aln#L625):**
+- **[`fxshl`](../src/air/rt/xa_air_rt_core.aln#L624):**
   - **Signature:** `(fxshl a n)`
   - **Cap:** `pure`
   - **Description:** Bitwise left shift by `n` (wraps at 61 bits).
-- **[`fxshr`](../src/air/rt/xa_air_rt_core.aln#L626):**
+- **[`fxshr`](../src/air/rt/xa_air_rt_core.aln#L625):**
   - **Signature:** `(fxshr a n)`
   - **Cap:** `pure`
   - **Description:** Arithmetic right shift by `n`.
-- **[`fxmulhi`](../src/air/rt/xa_air_rt_core.aln#L628):**
+- **[`fxmulhi`](../src/air/rt/xa_air_rt_core.aln#L627):**
   - **Signature:** `(fxmulhi a b)`
   - **Cap:** `pure`
   - **Description:** High half of the exact product, `floor(a * b / 2^60)` (signed; a negative product rounds toward negative infinity), so `a * b = (fxmulhi a b) * 2^60 + (fxand (fx* a b) (2^60 - 1))`. Only `(fxmulhi -2^60 -2^60)` wraps, to `-2^60`. Lowered to one `imul` (x86-64) or `smulh` (AArch64) plus two ALU ops.
-- **[`i64-popcnt`](../src/air/rt/xa_air_rt_core.aln#L708):**
+- **[`i64-popcnt`](../src/air/rt/xa_air_rt_core.aln#L707):**
   - **Signature:** `(i64-popcnt x)`
   - **Cap:** `pure`
   - **Description:** 64-bit population count (`0..64`) of the two's-complement bit pattern of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to hardware `popcnt` (x86-64) or `cnt`/`addv` (AArch64).
-- **[`i64-ctz`](../src/air/rt/xa_air_rt_core.aln#L709):**
+- **[`i64-ctz`](../src/air/rt/xa_air_rt_core.aln#L708):**
   - **Signature:** `(i64-ctz x)`
   - **Cap:** `pure`
   - **Description:** 64-bit trailing zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) on x86-64 to `tzcnt` inside BMI2 clones, a bare `bsf` when proven nonzero, or branch-free `bsf`+`cmov`, and to `rbit`+`clz` on AArch64.
-- **[`i64-clz`](../src/air/rt/xa_air_rt_core.aln#L710):**
+- **[`i64-clz`](../src/air/rt/xa_air_rt_core.aln#L709):**
   - **Signature:** `(i64-clz x)`
   - **Cap:** `pure`
   - **Description:** 64-bit leading zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to branch-free `bsr`+`cmov`+`xor 63` (x86-64) and `clz` (AArch64).

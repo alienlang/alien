@@ -227,6 +227,8 @@
             (let ((ep ptr (i64->ptr (+ tc 77384)))) (if (== (load i64 ep 0) 0) (store i64 ep 0 1))))
             (portable (progn)))) (portable (progn)))
           ($x12 (tc-load arena-epoch) (tc-store arena-epoch depth)) (ret))))
+    ;; Nonlocal return may already have staged results in the ABI's unrooted registers and TC overflow slots.
+    ;; Unwind must not collect before handing these results to the handler.
     (routine "rt_arena_unwind_to" (($x7 fp cb)) -> () (attrs noguard)
       ($x8
         (orig_depth (tc-load arena-depth) depth orig_depth tc (tc-load base) arr (+ tc 63424) new_abase 0)
@@ -1002,13 +1004,7 @@
              (if (or (u< cur_hp saved_hp)
                      (and (== cur_hp saved_hp) (== (load i64 (i64->ptr (+ tc 73960)) 0) 0)))
                (tailcall "rt_w1s_arena_exit_dirty" v)) _
-             ;; Every path below may rewind the heap over [saved_hp, cur_hp). The GC-scanned TC mv-roots can still hold
-             ;; arena-born values 4..7 of a multiple-value return made in the region (nothing clears them after the
-             ;; receive), and a later minor GC would treat such a stale root as an object start inside whatever is
-             ;; allocated there next, writing its forwarding word into that live object. No multiple-value result is in
-             ;; flight across h.arena.exit, so drop them before the region is reused.
-             (tc-store mv-roots 0 (nil)) (tc-store mv-roots 1 (nil)) (tc-store mv-roots 2 (nil))
-             (tc-store mv-roots 3 (nil)) (if (!= (and flags 2) 0) (tailcall "rt_w1s_arena_exit_remchk" v))
+             (if (!= (and flags 2) 0) (tailcall "rt_w1s_arena_exit_remchk" v))
              (let ((z i64 (- depth 1))) (tc-store arena-depth z) (tc-store arena-base z))
              (let* ((vw i64 (val->i64 v)) (tg i64 (and vw 7)))
                (if (and (u< (- tg 1) 6) (u< (- (- vw tg) saved_hp) (- cur_hp saved_hp)))
@@ -1042,8 +1038,7 @@
              (if (or (u< cur_hp saved_hp)
                      (and (== cur_hp saved_hp) (== (load i64 (i64->ptr (+ tc 73960)) 0) 0)))
                (tailcall "rt_w1s_arena_exit_dirty" v))
-             (call-void "rt_w1s_sync_arenas" (+ tc 63424) 0) (tc-store mv-roots 0 (nil))
-             (tc-store mv-roots 1 (nil)) (tc-store mv-roots 2 (nil)) (tc-store mv-roots 3 (nil))
+             (call-void "rt_w1s_sync_arenas" (+ tc 63424) 0)
              (if (!= (and flags 2) 0) (tailcall "rt_w1s_arena_exit_remchk" v))
              (tc-store arena-depth new_depth) (tc-store arena-base (load i64 (i64->ptr (- ent 32)) 0))
              (tc-store arena-epoch (loadx i64 (i64->ptr (+ tc 72192)) new_depth 8 0))
@@ -1857,7 +1852,6 @@
                     (progn (set! hp 1) (if (== hs 0) (break)))
                     (if (!= hs 0) (call-void "rt_w1s_arena_mark_escaped" tc w (+ nd 1))))))
               (set! c (+ c 8)))
-            (tc-store mv-roots 0 (nil)) (tc-store mv-roots 1 (nil)) (tc-store mv-roots 2 (nil)) (tc-store mv-roots 3 (nil))
             (if (== hp 0)
               (progn
                 (if (and (!= sb 2) (!= (and rw 511) 0)) (store i64 (i64->ptr ca) 0 (if (!= ac 0) (shl ac 16) (and rw -512))))
