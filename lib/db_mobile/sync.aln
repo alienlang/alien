@@ -553,20 +553,6 @@
       (let ((stamp (rg/regver-hlc (rg/cellreg-ver (get cols (car cids))))))
         (fold-all-cell-ok (cdr cids) cols lim (max-ok-stamp stamp lim best)))))
 
-  ;; Find the latest changed column stamp. Compare full registers at equal stamps.
-  (def- max-changed-cell-stamp ((cids (list i64)) (old-c (map i64 rg/CellReg))
-                               (new-c (map i64 rg/CellReg)) (best i64)) -> i64
-    (if (null cids)
-      best
-      (let* ((cid (car cids))
-             (nr (get new-c cid))
-             (stamp (rg/regver-hlc (rg/cellreg-ver nr)))
-             (old (if (fx> stamp best) (get-or old-c cid nil) nil)))
-        (max-changed-cell-stamp (cdr cids) old-c new-c
-          (if (and (fx> stamp best)
-                   (or (null old) (not (fx= stamp (rg/regver-hlc (rg/cellreg-ver old)))) (not (equal old nr))))
-            stamp best)))))
-
   ;; Conservative native heap-byte charge for row r of table st (registers, versions, values and map
   ;; entries, tuple vectors and tombstones). A cell row also pays 118 B for each column without a
   ;; register, which a peer or an added column can leave out. A delete writes erased registers of that
@@ -631,28 +617,49 @@
   (def- same-cell-row-p ((a rg/CellRow) (b rg/CellRow)) -> bool
     (and (rg/livereg-eq-p (rg/cellrow-live a) (rg/cellrow-live b)) (equal (rg/cellrow-cols a) (rg/cellrow-cols b))))
 
+  ;; Both maps are canonical. Reuse the old map and track the latest stamp of the winning changes.
+  (def- join-canonical-cols ((ids (list i64)) (cols (map i64 rg/CellReg)) (out (map i64 rg/CellReg))
+                             (latest i64)) -> (values (map i64 rg/CellReg) i64)
+    (if (null ids)
+      (values out latest)
+      (let* ((cid (car ids)) (incoming (get cols cid)) (old (get-or out cid nil))
+             (win (if (null old) incoming (rg/cell-reg-join old incoming))))
+        (if (equal old win)
+          (join-canonical-cols (cdr ids) cols out latest)
+          (let ((stamp (rg/regver-hlc (rg/cellreg-ver win))))
+            (join-canonical-cols (cdr ids) cols (put out cid win) (if (fx> stamp latest) stamp latest)))))))
+
   ;; Merge a validated cell row. Stored, incoming and joined rows are all canonical.
   (def- merge-one-cell ((tid i64) (cr rg/CellRow) (acc MergeLoopRes) (lim i64) (check-ceil bool)) -> (? MergeLoopRes)
     (let* ((st (mergeloopres-st acc))
-           (old (get-or (synctable-cell-rows st) (rg/cellrow-pk cr) nil))
+           (pk (rg/cellrow-pk cr))
+           (old (get-or (synctable-cell-rows st) pk nil))
            (cols (rg/cellrow-cols cr))
            (keys (row-col-ids st cols))
-           (live-stamp (rg/regver-hlc (rg/livereg-ver (rg/cellrow-live cr))))
-           (mo (fold-all-cell-ok keys cols lim (max-ok-stamp live-stamp lim (mergeloopres-max-ok acc))))
-           (joined (cond ((null old) cr) ((same-cell-row-p old cr) old) (t (rg/cell-row-join old cr)))))
-      (if (and (not (null old)) (same-cell-row-p old joined))
-        (merge-seen acc mo)
-        (let* ((jl (rg/cellrow-live joined))
-               (jc (rg/cellrow-cols joined))
-               (jks (if (null old) keys (row-col-ids st jc)))
-               (new-live (if (or (null old) (not (rg/livereg-eq-p (rg/cellrow-live old) jl)))
-                           (rg/regver-hlc (rg/livereg-ver jl)) -1)))
-          (merge-store tid acc (if (null old) nil (SyncRowCell old)) (SyncRowCell joined)
-                       (rg/cell-cols-est-bytes jks jc 1 32) mo
-                       (if (fx< lim 0)
-                         -1
-                         (max-changed-cell-stamp jks (if (null old) (map) (rg/cellrow-cols old)) jc new-live))
-                       lim check-ceil)))))
+           (live (rg/cellrow-live cr))
+           (live-stamp (rg/regver-hlc (rg/livereg-ver live)))
+           (prior (mergeloopres-max-ok acc))
+           (largest (fold-all-cell-ok keys cols -1 live-stamp))
+           (mo (if (or (fx< lim 0) (fx<= (fxshr largest 16) lim))
+                 (if (fx> largest prior) largest prior)
+                 (fold-all-cell-ok keys cols lim (max-ok-stamp live-stamp lim prior)))))
+      (bind (joined latest)
+            (cond
+              ((null old) (values cr largest))
+              ((same-cell-row-p old cr) (values nil -1))
+              (t
+               (let* ((old-live (rg/cellrow-live old))
+                      (joined-live (rg/live-reg-join old-live live))
+                      (changed-live (if (rg/livereg-eq-p old-live joined-live)
+                                      -1 (rg/regver-hlc (rg/livereg-ver joined-live)))))
+                 (bind (out stamp) (join-canonical-cols keys cols (rg/cellrow-cols old) changed-live)
+                   (values (if (fx< stamp 0) nil (rg/make-cellrow pk joined-live out)) stamp)))))
+        (if (null joined)
+          (merge-seen acc mo)
+          (let* ((out (rg/cellrow-cols joined))
+                 (ids (if (null old) keys (row-col-ids st out))))
+            (merge-store tid acc (if (null old) nil (SyncRowCell old)) (SyncRowCell joined)
+                         (rg/cell-cols-est-bytes ids out 1 32) mo latest lim check-ceil))))))
 
   ;; Canonical form of a valid row register: without trailing nulls.
   (def- trimmed-gran ((rr rg/RowGranRow)) -> rg/RowGranRow
@@ -721,18 +728,19 @@
   ;; Internal merge entrypoint supporting optional peer-ingress ceiling enforcement and a log-frame limit.
   (def- sync-replica-merge-rows-opts ((rep SyncReplica) (tid i64) (rows (list SyncRow)) (pt i64)
                                       (check-ceil bool) (room i64)) -> (res/Result SyncMergeResult SyncErr)
-    (let ((tbls (syncreplica-tables rep)))
+    (let* ((tbls (syncreplica-tables rep)) (st (get-or tbls tid nil)))
       (cond
         ((syncreplica-read-only rep) (sync-err (SyncReadOnly)))
-        ((not (has tbls tid)) (sync-err (SyncNotFound)))
+        ((null st) (sync-err (SyncNotFound)))
         (t
-         (match (merge-rows-loop (fx+ tid 0) rows (make-mergeloopres (get tbls tid) nil -1 nil 0 nil)
+         (match (merge-rows-loop (fx+ tid 0) rows (make-mergeloopres st nil -1 nil 0 nil)
                                  (sl/dbm-add-u60 pt (syncreplica-max-skew-ms rep)) check-ceil nil room)
            ((res/Err e) (sync-err e))
            ((res/Ok mr)
-            (finalize-msg-merge rep (put tbls tid (mergeloopres-st mr)) (mergeloopres-changed mr)
-                                (mergeloopres-max-ok mr) (mergeloopres-saw-q mr) pt
-                                (mergeloopres-frame-bytes mr) (mergeloopres-unmerged mr))))))))
+            (let* ((chg (mergeloopres-changed mr))
+                   (next (if chg (put tbls tid (mergeloopres-st mr)) tbls)))
+              (finalize-msg-merge rep next chg (mergeloopres-max-ok mr) (mergeloopres-saw-q mr) pt
+                                  (mergeloopres-frame-bytes mr) (mergeloopres-unmerged mr)))))))))
 
   ;; Merge incoming rows into table tid of rep for local restore/replay (preserves all valid persisted < C stamps).
   (def sync-replica-merge-rows ((rep SyncReplica) (tid i64) (rows (list SyncRow)) (pt i64))
@@ -891,8 +899,9 @@
                                  lim t t room)
            ((res/Err e) (res/Err (match e ((SyncClockSkew) (RespClockSkew)) (_ (RespProtocolError)))))
            ((res/Ok ml)
-            (let ((tbls1 (put tbls tid (mergeloopres-st ml))) (ans1 (cons (AnsPushOk tid (len rs)) ans))
-                  (fb1 (mergeloopres-frame-bytes ml)) (left (mergeloopres-unmerged ml)))
+            (let* ((fb1 (mergeloopres-frame-bytes ml)) (left (mergeloopres-unmerged ml))
+                   (tbls1 (if (fx= fb fb1) tbls (put tbls tid (mergeloopres-st ml))))
+                   (ans1 (cons (AnsPushOk tid (len rs)) ans)))
               (if (null left)
                 (respond-pushes-acc (cdr items) tbls1 lim (mergeloopres-changed ml)
                                     (mergeloopres-max-ok ml) (mergeloopres-saw-q ml) ans1 fb1 room)
@@ -1097,19 +1106,18 @@
 
   ;; Finish merged pushes `pa` with one HLC receive fold and the heap budget, and answer the queries qs. A caller with a
   ;; budget stores the merge, so its log frame and the answer share one step response: an answer that does not fit there
-  ;; is built again with less room. `more` marks the answer to a push merged only in part. Returns the result and
-  ;; whether the step fits.
+  ;; is built again with less room. `more` marks the answer to a push merged only in part. Nil requests a smaller merge.
   (def- answer-merged ((rep SyncReplica) (req SyncReq) (pa PushAccRes) (qs (list SyncReqItem)) (more bool)
-                       (pt i64) (max-resp-rows i64) (max-sync-bytes i64)) -> (pair RespondResult bool)
+                       (pt i64) (max-resp-rows i64) (max-sync-bytes i64)) -> (? RespondResult)
     (let ((hdr (syncreq-hdr req)))
       (match (finalize-msg-merge rep (pushaccres-tbls pa) (pushaccres-changed pa)
                                  (pushaccres-max-ok pa) (pushaccres-saw-q pa) pt (pushaccres-frame-bytes pa) nil)
-        ((res/Err e) (cons (resp-err rep hdr (match e ((SyncClockSkew) (RespClockSkew)) (_ (RespProtocolError)))) t))
+        ((res/Err e) (resp-err rep hdr (match e ((SyncClockSkew) (RespClockSkew)) (_ (RespProtocolError)))))
         ((res/Ok mr)
          (let* ((rep1 (syncmergeresult-replica mr)) (chg (syncmergeresult-changed mr))
                 (sb (if (and (fx>= max-sync-bytes 0) chg) (sync-replica-est-bytes rep1) 0)))
            (if (and (fx>= max-sync-bytes 0) chg (or (fx< sb 0) (fx> sb max-sync-bytes)))
-             (cons (resp-err rep hdr (RespCapacityExceeded)) nil)
+             nil
              (let* ((lim (cond
                            ((fx< max-resp-rows 1) 1)
                            ((fx> max-resp-rows (SYNC-MAX-MSG-ROWS)) (SYNC-MAX-MSG-ROWS))
@@ -1119,9 +1127,11 @@
                     (used (if (or (fx= (row-bytes-beside bound) (SYNC-MAX-ROW-BYTES)) (answer-fits-p ans bound))
                             0
                             (sync-merge-frame-bytes rep (syncreplica-tables rep1))))
-                    (less (if (answer-fits-p ans used) ans (answer-page pa qs more rep1 lim (row-bytes-beside used)))))
-               (cons (make-respondresult rep1 (make-syncresp hdr (RespOk) less) chg (syncmergeresult-clock-skew-diag mr))
-                     (answer-fits-p less used)))))))))
+                    (fits (answer-fits-p ans used))
+                    (less (if fits ans (answer-page pa qs more rep1 lim (row-bytes-beside used)))))
+               (if (or fits (answer-fits-p less used))
+                 (make-respondresult rep1 (make-syncresp hdr (RespOk) less) chg (syncmergeresult-clock-skew-diag mr))
+                 nil))))))))
 
   ;; Merge a whole validated push first, or a prefix after the frame/heap limit is hit. Only a matching rows-for
   ;; query can acknowledge part of a push, and its answer leaves the unmerged keys for the next request.
@@ -1139,7 +1149,7 @@
              (let* ((out (answer-merged rep req pa qs (not (null left)) pt max-resp-rows max-sync-bytes))
                     (fb (pushaccres-frame-bytes pa)))
                (cond
-                 ((cdr out) (car out))
+                 ((not (null out)) out)
                  ((fx< room 0) (respond-merge rep req pt max-resp-rows max-sync-bytes (SYNC-DUPLEX-ROOM)))
                  ;; A first changed row can exceed room. A smaller room would choose the same row.
                  ((or (fx= room 0) (fx> fb room)) (resp-err rep hdr (RespCapacityExceeded)))
@@ -1380,10 +1390,11 @@
       (_ x)))
 
   ;; Step after merge result mr, beside a log frame of `used` bytes; `done` is the transfer state after all rows.
-  (def- step-after-merge ((p SyncPass) (gid i64) (mr SyncMergeResult) (rows (list SyncRow)) (done PassXfer)
-                          (used i64)) -> PassStep
-    (let ((left (syncmergeresult-unmerged mr)))
-      (advance-pass (pass-set-fx p (syncpass-frontier p) (if (null left) done (xfer-from-left (syncpass-xfer p) rows left)))
+  (def- step-after-merge ((p SyncPass) (rt i64) (rem i64) (gid i64) (mr SyncMergeResult)
+                          (rows (list SyncRow)) (done PassXfer) (used i64)) -> PassStep
+    (let* ((left (syncmergeresult-unmerged mr))
+           (xfer (if (null left) done (xfer-from-left (syncpass-xfer p) rows left))))
+      (advance-pass (pass-set-rt p rt rem (PhaseActive) (syncpass-pending-tables p) (syncpass-frontier p) xfer)
                     (syncmergeresult-replica mr) gid (syncmergeresult-clock-skew-diag mr) used)))
 
   ;; Log-frame bytes for the leading rows of a reply whose rows take fb: a full frame if it leaves rows out of a pull,
@@ -1402,8 +1413,7 @@
       ((res/Err e) (fail-pass p (map-pull-merge-err e) rep))
       ((res/Ok mr)
        (let* ((bound (frame-bound (syncmergeresult-frame-bytes mr)))
-              (q (pass-set-rt p rt rem (PhaseActive) (syncpass-pending-tables p) (syncpass-frontier p) (syncpass-xfer p)))
-              (st (step-after-merge q gid mr rows done (if (null (syncmergeresult-unmerged mr)) 0 bound))))
+              (st (step-after-merge p rt rem gid mr rows done (if (null (syncmergeresult-unmerged mr)) 0 bound))))
          (if (or (fx= (row-bytes-beside bound) (SYNC-MAX-ROW-BYTES))
                  (step-fits-p bound (step-msg-bytes st) (SYNC-REQ-FIXED))
                  (step-fits-p (sync-merge-frame-bytes rep (syncreplica-tables (syncmergeresult-replica mr)))
@@ -1412,7 +1422,7 @@
            (match (sync-replica-merge-rows-opts rep tid rows pt t (partial-room (syncpass-xfer p) (syncmergeresult-frame-bytes mr)))
              ((res/Err e) (fail-pass p (map-pull-merge-err e) rep))
              ((res/Ok part)
-              (step-after-merge q gid part rows done (frame-bound (syncmergeresult-frame-bytes part))))))))))
+              (step-after-merge p rt rem gid part rows done (frame-bound (syncmergeresult-frame-bytes part))))))))))
 
   ;; MixedKey of the last row of non-empty rs, or of the last one before `stop` (100% tail-recursive).
   (def- last-row-mk ((rs (list SyncRow)) (stop (? SyncRow)) (acc rg/MixedKey)) -> rg/MixedKey
@@ -1560,40 +1570,40 @@
 
   ;; Validate AnsRows items (strictly ascending mix(pk) inside pref & > after, <= 10,000 rows & <= 2.5 MiB bytes).
   (def- check-ans-rows ((rs (list SyncRow)) (pref ft/Prefix) (has-a bool) (after rg/MixedKey) (cnt i64) (bytes i64))
-      -> (res/Result (pair bool rg/MixedKey) SyncErr)
+      -> (? rg/MixedKey)
     (if (null rs)
-      (res/Ok (cons has-a after))
+      after
       (let* ((r (car rs))
              (mk (rg/mix-pk (sync-row-pk r)))
              (nc (fx+ cnt 1))
              (nb (fx+ bytes (sync-row-est-bytes r))))
         (if (or (fx> nc (SYNC-MAX-MSG-ROWS)) (fx> nb (SYNC-MAX-ROW-BYTES))
                 (not (ft/prefix-contains-p pref mk)) (and has-a (fx<= (rg/mixedkey-cmp mk after) 0)))
-          (res/Err (SyncProtocolErr))
+          nil
           (check-ans-rows (cdr rs) pref t mk nc nb)))))
 
-  ;; Validate AnsRowsFor covers a NON-EMPTY leading prefix of requested `pks`, matching exact keys in order,
+  ;; Validate AnsRowsFor against a leading prefix of requested keys, matching exact keys in order,
   ;; enforcing <= 10,000 rows & <= 2.5 MiB bytes, and checking `more` consistency (section 9.6).
-  (def- check-ans-rows-for ((want (list i64)) (got (list SyncRowOrAbsent)) (more bool) (saw-any bool)
+  (def- check-ans-rows-for ((want (list i64)) (got (list SyncRowOrAbsent)) (more bool)
                             (rcnt i64) (rbytes i64) (acc (list SyncRow)))
-      -> (res/Result (pair (list SyncRow) (list i64)) SyncErr)
+      -> (res/Result (list SyncRow) SyncErr)
     (cond
       ((null got)
-       (if (or (and more (or (null want) (not saw-any))) (and (not more) (not (null want))))
+       (if (eq more (null want))
          (sync-err (SyncProtocolErr))
-         (res/Ok (cons (reverse acc) want))))
+         (res/Ok (reverse acc))))
       ((null want) (sync-err (SyncProtocolErr)))
       (t (let ((wpk (car want)))
            (match (car got)
              ((SyncGotAbsent apk)
               (if (not (fx= wpk apk))
                 (sync-err (SyncProtocolErr))
-                (check-ans-rows-for (cdr want) (cdr got) more t rcnt rbytes acc)))
+                (check-ans-rows-for (cdr want) (cdr got) more rcnt rbytes acc)))
              ((SyncGotRow sr)
               (let ((nc (fx+ rcnt 1)) (nb (fx+ rbytes (sync-row-est-bytes sr))))
                 (if (or (not (fx= wpk (sync-row-pk sr))) (fx> nc (SYNC-MAX-MSG-ROWS)) (fx> nb (SYNC-MAX-ROW-BYTES)))
                   (sync-err (SyncProtocolErr))
-                  (check-ans-rows-for (cdr want) (cdr got) more t nc nb (cons sr acc))))))))))
+                  (check-ans-rows-for (cdr want) (cdr got) more nc nb (cons sr acc))))))))))
 
   ;; Drop `n` leading elements from i64 list (100% tail-recursive).
   (def- drop-i64 ((xs (list i64)) (n i64)) -> (list i64)
@@ -1732,11 +1742,11 @@
       ((AnsRows atid apref rows more)
        (if (or (not (fx= tid atid)) (not (pref-eq-p pref apref)) (and more (null rows)))
          (fail-proto p rep)
-         (match (check-ans-rows rows pref has-a after 0 0)
-           ((res/Err e) (fail-pass p e rep))
-           ((res/Ok mk-pr)
-            (merge-reply p rt1 rem1 rep gid tid rows pt
-                         (if more (XferPullRows tid pref (car mk-pr) (cdr mk-pr)) (XferNone)) room)))))
+         (let ((last (check-ans-rows rows pref has-a after 0 0)))
+           (if (null last)
+             (fail-proto p rep)
+             (merge-reply p rt1 rem1 rep gid tid rows pt
+                          (if more (XferPullRows tid pref t last) (XferNone)) room)))))
       (_ (fail-proto p rep))))
 
   ;; Handle validated push-only AnsPushOk response item (advances XferPushOnly cursor ONLY upon ack!).
@@ -1776,15 +1786,15 @@
               ((ReqRowsFor tid slice-pks)
                (match rf-ans
                  ((AnsRowsFor atid got-its more)
-                  (if (not (fx= tid atid))
+                  (if (or (not (fx= tid atid)) (and more (null got-its)))
                     (fail-proto p rep)
-                    (match (check-ans-rows-for slice-pks got-its more nil 0 0 nil)
+                    (match (check-ans-rows-for slice-pks got-its more 0 0 nil)
                       ((res/Err e) (fail-pass p e rep))
-                      ((res/Ok pr)
-                       (merge-reply p rt1 rem1 rep gid tid (car pr) pt
+                      ((res/Ok rows)
+                       (merge-reply p rt1 rem1 rep gid tid rows pt
                                     (match (syncpass-xfer p)
                                       ((XferDiffKeys xt xp dpks pmap)
-                                       (let ((rest (drop-i64 dpks (fx- (len slice-pks) (len (cdr pr))))))
+                                       (let ((rest (drop-i64 dpks (len got-its))))
                                          (if (null rest) (XferNone) (XferDiffKeys xt xp rest pmap))))
                                       (_ (XferNone))) room)))))
                  (_ (fail-proto p rep))))
