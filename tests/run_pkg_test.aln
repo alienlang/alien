@@ -443,6 +443,10 @@
 ;;;   email_checked RFC 5321/5322 addr-spec validator and canonical wire emitter, strict zero-caps
 ;;;         native/AArch64/compact Wasm parity, -O1/-O2 --check-contracts, 10k-call zero-allocation
 ;;;         probes and scratch --lib-dir targeted semantic mutation checks.
+;;;   ip_addr_checked RFC 4291/5952/6874 IPv4 and IPv6 address validator, classifier,
+;;;         RFC 6874 zone parser, binary encoder and RFC 5952 canonical emitter,
+;;;         strict zero-caps native/AArch64/compact Wasm parity, -O1/-O2 --check-contracts
+;;;         and 10k-call zero-allocation probes.
 ;;;   urn_checked RFC 8141 strict URN validator/slicer, Sec 3.1 equivalence and canonical emitter,
 ;;;         all native modes, -Os, -O1/-O2 --check-contracts, AArch64 and compact Wasm32;
 ;;;         every public zero-GC API has an exact 0 B delta over 10,000 reusable rounds.
@@ -2302,6 +2306,7 @@
     ((equal name "urn_checked") '(("0" "gc-probe-0") ("0" "gc-probe-10k")))
     ((equal name "data_uri_checked") '(("0" "gc-probe-1") ("0" "gc-probe-2000") ("0" "gc-probe" "--args" "(0)")))
     ((equal name "email_checked") '(("0" "gc-probe" "--args" "(1)") ("0" "gc-probe" "--args" "(9999)")))
+    ((equal name "ip_addr_checked") '(("0" "gc-probe" "--args" "(1)") ("0" "gc-probe" "--args" "(9999)")))
     ((equal name "accept_lang_checked") '(("\"ALANG_ALLOC_OK\"" "gc-probe-0") ("\"ALANG_ALLOC_OK\"" "gc-probe-10000") ("0" "gc-probe-loop")))
     ((equal name "hex_checked") '(("\"HEX_GC_OK\"" "gc-probe-0") ("\"HEX_GC_OK\"" "gc-probe-10000") ("0" "gc-probe" "--args" "(0)")))
     ((equal name "cidr_checked") '(("0" "gc-probe" "--args" "(1)") ("0" "gc-probe" "--args" "(9999)") ("0" "gc-probe-loop")))
@@ -9900,6 +9905,13 @@
       (r run-marker-check "email_checked allocations and scratch targeted mutations"
         ("build/alien-run" "--lib-dir" "lib" "tests/stdlib/checked/net/email_checked_mutation_test.aln") nil
         "EMAIL_EVIDENCE_OK faults=50 allocations=0B")))
+    ;; Section ip_addr_checked: strict RFC 4291/5952/6874 address grammar, zone parsing,
+    ;; RFC 5952 canonical emission, caller contracts and zero-GC reuse.
+    (sec "ip_addr_checked" '((rat run-checked-codec "ip_addr_checked" "tests/stdlib/checked/net/ip_addr_checked_test.aln" "IP_ADDR_CHECKED_OK ALL_TESTS_PASSED")
+      (ra run-modes "ip_addr_checked --check-contracts" "tests/stdlib/checked/net/ip_addr_checked_test.aln"
+        ("--strict-types" "--caps" "none" "--check-contracts") "IP_ADDR_CHECKED_OK ALL_TESTS_PASSED" (o1 o2))
+      (ra run-modes "ip_addr_checked early refusals of 1 MiB inputs, 10000 rounds <= 25 ms" "tests/stdlib/checked/net/ip_addr_checked_time_test.aln"
+        ("--strict-types" "--caps" "io") "IP_ADDR_CHECKED_TIME_OK" (o1 o2))))
     ;; Section accept_lang_checked: RFC 9110 / RFC 4647 Accept-Language conformance, contracts, and 0 B GC64K probe.
     (sec "accept_lang_checked" '((rat run-checked-codec "accept_lang_checked" "tests/stdlib/checked/net/accept_lang_checked_test.aln" "ACCEPT_LANG_CHECKED_OK ALL_TESTS_PASSED")
       (rat run-accept-lang-zero-alloc)))
@@ -10526,7 +10538,7 @@
            (list "prometheus_text_checked" "sqlite" "git" "flatbuffers" "arrow" "server_timing_checked" "uri_template_checked" "varint_checked"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "peg"
+    "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "sexp_checked" "css_color_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
@@ -10637,7 +10649,7 @@
    (append (media-sections)
            (list "prometheus_text_checked" "automata" "raft" "cryptoproto" "server_timing_checked" "uri_template_checked" "varint_checked"
     "ropecrdt" "tls13" "http2" "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "css_color_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
 
 ;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,
