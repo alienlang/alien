@@ -1,0 +1,596 @@
+;;; Tests for lib/checked_mods/hex_checked.aln (--caps none --strict-types --fail-on-opt-fallback):
+;;; - RFC 4648 section 10 Base16 vectors, all 256 byte values in all 12 output layouts, MAC and fingerprint texts
+;;; - every error code with its exact absolute offset, at zero and nonzero `start`, over a dirty meta buffer
+;;; - a second implementation of the grammar (positions modulo 2 or 3, not a state machine) against the scanner:
+;;;   every text up to 4 bytes over a 10-byte alphabet, every byte value in 7 contexts, and 6,000 random texts,
+;;;   each under all 24 usable flag words
+;;; - bad caller arguments, unusable flags, short meta buffers and encoded sizes at the i64 limit
+;;; - exact fit, one byte short, canaries and untouched output for the decoder and the encoder
+;;; - parity with crypto/hex-encode and crypto/hex-decode, and an allocation probe
+(import hex_checked :as h)
+(import crypto :as c)
+(import result :as res)
+
+;; ============================================================================
+;; Helpers
+;; ============================================================================
+
+;; Fail loudly unless `got` equals `want`.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Fail loudly unless `ok` holds.
+(def- ok! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name))))
+
+;; Fail loudly unless the strings are equal.
+(def- str! ((name str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; Copy the bytes of `s` from index `i` to `out`.
+(def- put-str ((out !u8-vec) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str (u8-vec-set out i (byte s i)) s (fx+ i 1))))
+
+;; Bytes of `s` as a fresh vector.
+(def- vec-of ((s str)) -> !u8-vec
+  (put-str (u8-vec-make (len s) 0) s 0))
+
+;; `v[i..n)` as a string.
+(def- str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; The whole vector as a string.
+(def- str-of ((v &u8-vec)) -> str
+  (str-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v))))
+
+;; Append `n` copies of byte `b`.
+(def- fill-loop ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (fill-loop (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; `n` canary bytes (170).
+(def- pad ((n i64)) -> str
+  (fill-loop n 170 (strbuf-new n)))
+
+;; Byte `b` as a one-byte string.
+(def- chr ((b i64)) -> str
+  (fill-loop 1 b (strbuf-new 1)))
+
+;; A meta buffer full of junk, so a slot that is not rewritten shows up.
+(def- dirty () -> !i64-vec
+  (i64-vec-make 10 7777))
+
+;; Check that `m` reports `rc` at `off` and that slots 0..7 all hold -1.
+(def- failed-loop ((name str) (m &i64-vec) (i i64)) -> i64
+  (if (fx>= i 8) 0 (progn (eq! (cat name " slot " (str i)) (i64-vec-ref m i) -1) (failed-loop name m (fx+ i 1)))))
+(def- failed! ((name str) (m &i64-vec) (rc i64) (off i64)) -> i64
+  (progn
+    (eq! (cat name " rc") (i64-vec-ref m 8) rc)
+    (eq! (cat name " off") (i64-vec-ref m 9) off)
+    (eq! (cat name " meta-rc") (h/hex-meta-rc m) rc)
+    (failed-loop name m 0)))
+
+;; Expect error `rc` at text offset `off` through every entry point, and no output. There are `pre` zeros before the
+;; text and two valid digits after it, so a scan that looks outside the span gives another answer.
+(def- bad-at ((name str) (text str) (flags i64) (rc i64) (off i64) (pre i64)) -> i64
+  (let* ((v (vec-of (cat (fill-loop pre 48 (strbuf-new pre)) text "0a")))
+         (end (fx+ pre (len text)))
+         ((m !i64-vec) (h/hex-validate-into v pre end flags (dirty))))
+    (progn
+      (failed! name m rc (fx+ pre off))
+      (eq! (cat name " validate") (h/hex-validate v pre end flags) rc)
+      (ok! (cat name " valid?") (not (h/hex-valid? v pre end flags)))
+      (eq! (cat name " decoded-size") (h/hex-decoded-size v pre end flags) rc)
+      (eq! (cat name " decode-check") (h/hex-decode-check 99 2 v pre end flags) rc)
+      ;; The text error is reported even when nothing would fit.
+      (eq! (cat name " decode-check no room") (h/hex-decode-check 0 1 v pre end flags) rc)
+      (str! (cat name " decode") (str-of (h/hex-decode-into (vec-of (pad 99)) 2 v pre end flags)) (pad 99)))))
+
+;; `bad-at` at three start offsets.
+(def- bad! ((name str) (text str) (flags i64) (rc i64) (off i64)) -> i64
+  (progn (bad-at name text flags rc off 0) (bad-at (cat name " +1") text flags rc off 1)
+         (bad-at (cat name " +6") text flags rc off 6)))
+
+;; Check all ten slots of a valid text of `n` bytes; `pul` is prefix*100 + uppercase*10 + lowercase.
+(def- slots! ((name str) (m &i64-vec) (n i64) (seps i64) (pul i64) (flags i64) (kind i64)) -> i64
+  (progn
+    (eq! (cat name " bytes") (i64-vec-ref m 0) n)
+    (eq! (cat name " digits") (i64-vec-ref m 1) (fx* 2 n))
+    (eq! (cat name " separators") (i64-vec-ref m 2) seps)
+    (eq! (cat name " prefix") (i64-vec-ref m 3) (/ pul 100))
+    (eq! (cat name " upper") (i64-vec-ref m 4) (mod (/ pul 10) 10))
+    (eq! (cat name " lower") (i64-vec-ref m 5) (mod pul 10))
+    (eq! (cat name " flags") (i64-vec-ref m 6) flags)
+    (eq! (cat name " kind") (i64-vec-ref m 7) kind)
+    (eq! (cat name " code") (i64-vec-ref m 8) 0)
+    (eq! (cat name " off") (i64-vec-ref m 9) -1)
+    (eq! (cat name " meta-rc") (h/hex-meta-rc m) 0)))
+
+;; Expect `text` to hold the bytes `raw`, with `pre` zeros before it: slots, sizes, exact fit, room to spare and
+;; one byte short.
+(def- good-at ((name str) (text str) (raw str) (flags i64) (seps i64) (pul i64) (kind i64) (pre i64)) -> i64
+  (let* ((v (vec-of (cat (fill-loop pre 48 (strbuf-new pre)) text "g"))) (end (fx+ pre (len text))) (n (len raw))
+         ((m !i64-vec) (h/hex-validate-into v pre end flags (dirty))))
+    (progn
+      (slots! name m n seps pul flags kind)
+      (eq! (cat name " validate") (h/hex-validate v pre end flags) 0)
+      (ok! (cat name " valid?") (h/hex-valid? v pre end flags))
+      (eq! (cat name " decoded-size") (h/hex-decoded-size v pre end flags) n)
+      (eq! (cat name " check exact") (h/hex-decode-check (fx+ pre n) pre v pre end flags) n)
+      (str! (cat name " exact") (str-of (h/hex-decode-into (vec-of (pad (fx+ pre n))) pre v pre end flags)) (cat (pad pre) raw))
+      (str! (cat name " roomy") (str-of (h/hex-decode-into (vec-of (pad (fx+ pre (fx+ n 3)))) pre v pre end flags))
+            (cat (pad pre) raw (pad 3)))
+      (eq! (cat name " check short") (h/hex-decode-check (fx+ pre n) (fx+ pre 1) v pre end flags) -7)
+      (str! (cat name " short") (str-of (h/hex-decode-into (vec-of (pad (fx+ pre n))) (fx+ pre 1) v pre end flags)) (pad (fx+ pre n))))))
+
+;; `good-at` at two start offsets.
+(def- good! ((name str) (text str) (raw str) (flags i64) (seps i64) (pul i64) (kind i64)) -> i64
+  (progn (good-at name text raw flags seps pul kind 0) (good-at (cat name " +3") text raw flags seps pul kind 3)))
+
+;; Expect `raw` to encode as `text`: size, exact fit, room to spare and one byte short, at `wp` 0 and 5.
+(def- enc-at ((name str) (raw str) (flags i64) (text str) (wp i64)) -> i64
+  (let* ((v (vec-of (cat (pad 2) raw (pad 1)))) (end (fx+ 2 (len raw))) (n (len text)) (exact (fx+ wp n)))
+    (progn
+      (eq! (cat name " size") (h/hex-encoded-size (len raw) flags) n)
+      (eq! (cat name " enc check") (h/hex-encode-check exact wp v 2 end flags) n)
+      (str! (cat name " enc exact") (str-of (h/hex-encode-into (vec-of (pad exact)) wp v 2 end flags)) (cat (pad wp) text))
+      (str! (cat name " enc roomy") (str-of (h/hex-encode-into (vec-of (pad (fx+ exact 4))) wp v 2 end flags)) (cat (pad wp) text (pad 4)))
+      (eq! (cat name " enc check short") (h/hex-encode-check exact (fx+ wp 1) v 2 end flags) -7)
+      (str! (cat name " enc short") (str-of (h/hex-encode-into (vec-of (pad exact)) (fx+ wp 1) v 2 end flags)) (pad exact)))))
+(def- enc! ((name str) (raw str) (flags i64) (text str)) -> i64
+  (progn (enc-at name raw flags text 0) (enc-at (cat name " +5") raw flags text 5)))
+
+;; ============================================================================
+;; Vectors
+;; ============================================================================
+
+;; One RFC 4648 section 10 vector: `up` as printed there, `low` the same digits in lowercase.
+(def- vector! ((raw str) (up str) (low str)) -> i64
+  (let ((letters (not (equal up low))))
+    (progn
+      (good! (cat "rfc " up) up raw 0 0 (if letters 10 0) 0)
+      (good! (cat "rfc upper " up) up raw 2 0 (if letters 10 0) 0)
+      (good! (cat "rfc lower " low) low raw 1 0 (if letters 1 0) 0)
+      (enc! (cat "rfc enc " up) raw 2 up)
+      (enc! (cat "rfc enc " low) raw 0 low)
+      (enc! (cat "rfc enc lower " low) raw 1 low))))
+
+;; RFC 4648 section 10, then prefixes, separators, whitespace and every kind.
+(def test-vectors () -> i64
+  (let* ((mac (cat (chr 0) (chr 27) (chr 68) (chr 17) (chr 58) (chr 183)))
+         (sha "e3:b0:c4:42:98:fc:1c:14:9a:fb:f4:c8:99:6f:b9:24:27:ae:41:e4:64:9b:93:4c:a4:95:99:1b:78:52:b8:55")
+         (shaup "E3:B0:C4:42:98:FC:1C:14:9A:FB:F4:C8:99:6F:B9:24:27:AE:41:E4:64:9B:93:4C:A4:95:99:1B:78:52:B8:55")
+         (empty (c/sha256 "")) (sha1 "00:11:22:33:44:55:66:77:88:99:00:11:22:33:44:55:66:77:88:99")
+         (r20 (str-of (h/hex-decode-into (u8-vec-make 20 0) 0 (vec-of sha1) 0 59 8))))
+    (progn
+      (vector! "" "" "") (vector! "f" "66" "66") (vector! "fo" "666F" "666f") (vector! "foo" "666F6F" "666f6f")
+      (vector! "foob" "666F6F62" "666f6f62") (vector! "fooba" "666F6F6261" "666f6f6261")
+      (vector! "foobar" "666F6F626172" "666f6f626172")
+      (good! "mac" "00:1b:44:11:3a:b7" mac 8 5 1 2)
+      (good! "mac upper" "00:1B:44:11:3A:B7" mac 10 5 10 2)
+      (good! "mac mixed" "00:1B:44:11:3a:b7" mac 8 5 11 2)
+      (good! "mac plain" "001b44113ab7" mac 8 0 1 0)
+      (good! "mac prefix" "0x00:1b:44:11:3a:b7" mac 12 5 101 1)
+      (good! "eui64" "00:1b:44:ff:fe:11:3a:b7" (cat (sub mac 0 3) (chr 255) (chr 254) (sub mac 3 6)) 8 7 1 3)
+      (good! "sha1" sha1 r20 8 19 0 4)
+      (eq! "sha1 byte 19" (byte r20 19) 153)
+      (good! "sha256" sha empty 9 31 1 5)
+      (good! "sha256 upper" shaup empty 10 31 10 5)
+      (enc! "sha256" empty 8 sha) (enc! "sha256 upper" empty 10 shaup)
+      (enc! "mac" mac 8 "00:1b:44:11:3a:b7") (enc! "mac prefix upper" mac 14 "0x00:1B:44:11:3A:B7")
+      (good! "one byte" "0f" (chr 15) 8 0 1 0) (enc! "one byte" (chr 15) 8 "0f") (enc! "one byte prefix" (chr 240) 12 "0xf0")
+      (good! "two bytes" "f0:0f" (cat (chr 240) (chr 15)) 8 1 1 1) (enc! "two bytes" (cat (chr 240) (chr 15)) 8 "f0:0f")
+      (good! "prefix" "0xdeadBEEF" (cat (chr 222) (chr 173) (chr 190) (chr 239)) 4 0 111 0)
+      (good! "prefix digits" "0x00" (chr 0) 4 0 100 0) (good! "prefix 0x" "0X12" (chr 18) 4 0 100 0)
+      (good! "prefix 0X upper" "0XAB" (chr 171) 6 0 110 0) (good! "prefix 0x upper" "0xAB" (chr 171) 6 0 110 0)
+      (good! "prefix 0x lower" "0xab" (chr 171) 5 0 101 0) (good! "prefix absent" "ab" (chr 171) 4 0 1 0)
+      (enc! "prefix" (chr 171) 4 "0xab") (enc! "prefix upper" (chr 171) 6 "0xAB")
+      (good! "space" " 12\t34\r\n56 " (cat (chr 18) "4V") 16 0 0 0)
+      (good! "space only" " \t\r\n" "" 28 0 0 0)
+      (good! "space prefix" "\n0x 1a " (chr 26) 20 0 101 0)
+      (good! "space separators" "1a :\n 2b" (cat (chr 26) "+") 24 1 1 1))))
+
+;; Every code at its exact offset.
+(def test-errors () -> i64
+  (progn
+    ;; -2: the bytes next to each digit range, NUL, high bytes, and syntax whose flag is off.
+    (bad! "slash" "0/" 0 -2 1) (bad! "colon off" "0:" 0 -2 1) (bad! "at" "a@" 0 -2 1) (bad! "bracket" "a[" 0 -2 1)
+    (bad! "backtick" "aa`" 0 -2 2) (bad! "brace" "{" 0 -2 0) (bad! "big g" "aG" 0 -2 1) (bad! "small g" "aag" 0 -2 2)
+    (bad! "nul" (cat "00" (chr 0)) 28 -2 2) (bad! "high" (chr 176) 0 -2 0) (bad! "byte 255" (cat "a" (chr 255)) 0 -2 1)
+    (bad! "hyphen" "00-11" 28 -2 2) (bad! "separator off" "aa:bb" 20 -2 2) (bad! "prefix off" "0x12" 24 -2 1)
+    (bad! "space off" "12 34" 12 -2 2) (bad! "newline tail" "12\n" 0 -2 2) (bad! "vtab" (cat "12" (chr 11)) 16 -2 2)
+    (bad! "x alone" "x" 4 -2 0) (bad! "x after 1" "1x22" 4 -2 1) (bad! "x after byte" "00x12" 4 -2 2)
+    (bad! "x after third" "000x12" 4 -2 3) (bad! "prefix twice" "0x0x12" 4 -2 3) (bad! "g after prefix" "0xg" 4 -2 2)
+    ;; -3
+    (bad! "one digit" "a" 0 -3 1) (bad! "three digits" "abc" 0 -3 3) (bad! "prefix odd" "0x1" 4 -3 3)
+    (bad! "lone zero" "0" 4 -3 1) (bad! "separator odd" "aa:b" 8 -3 4) (bad! "split byte" "1 2" 16 -3 1)
+    (bad! "split tail" "12 3 " 16 -3 4) (bad! "split prefix" "0 x12" 20 -3 1)
+    ;; -4
+    (bad! "separator first" ":aa" 8 -4 0) (bad! "separator only" ":" 8 -4 0) (bad! "separator last" "aa:" 8 -4 3)
+    (bad! "separator double" "aa::bb" 8 -4 3) (bad! "separator in byte" "a:bb" 8 -4 1)
+    (bad! "separator in later byte" "aa:b:cc" 8 -4 4) (bad! "separator missing" "aa:bbcc" 8 -4 5)
+    (bad! "separator late" "aabb:cc" 8 -4 4) (bad! "separator after prefix" "0x:aa" 12 -4 2)
+    (bad! "separator last, space" "aa: " 24 -4 4) (bad! "space for separator" "aa:bb cc" 24 -4 6)
+    (bad! "separators, spaces" "aa : : bb" 24 -4 5)
+    ;; -5
+    (bad! "prefix only" "0x" 4 -5 2) (bad! "prefix only 0X" "0X" 6 -5 2) (bad! "prefix, space" "0x \n" 20 -5 4)
+    (bad! "0X lower" "0X12" 5 -5 1) (bad! "0X lower only" "0X" 5 -5 1)
+    ;; -6
+    (bad! "upper" "aB" 1 -6 1) (bad! "upper F" "F0" 1 -6 0) (bad! "lower" "Ab" 2 -6 1) (bad! "lower f" "00f" 2 -6 2)
+    (bad! "upper after prefix" "0xaaA" 5 -6 4) (bad! "case before separator" "aa:bbC" 9 -6 5)
+    ;; The first failure wins over anything later.
+    (bad! "g, then odd" "agb" 0 -2 1) (bad! "g, then case" "gA" 1 -2 0) (bad! "case, then g" "Ag" 1 -6 0)
+    (bad! "double, then g" "aa::g" 8 -4 3) (bad! "g, then double" "ag::" 8 -2 1)
+    (bad! "case, then end" "aA:" 9 -6 1) (bad! "0X, then g" "0Xg" 5 -5 1)))
+
+;; ============================================================================
+;; Second implementation of the grammar
+;; ============================================================================
+
+;; True iff `b` is a hex digit in a letter case that `flags` accepts, or in either case when `flags` is 0.
+(def- ref-digit? ((b i64) (flags i64)) -> bool
+  (or (and (>= b 48) (<= b 57))
+      (and (>= b 97) (<= b 102) (= (fxand flags 2) 0))
+      (and (>= b 65) (<= b 70) (= (fxand flags 1) 0))))
+
+;; True iff `b` is one of the four whitespace bytes.
+(def- ref-space? ((b i64)) -> bool
+  (or (= b 32) (and (>= b 9) (<= b 13) (not (= b 11)) (not (= b 12)))))
+
+;; `s` without whitespace.
+(def- strip ((s str) (i i64) (sb !strbuf)) -> str
+  (cond ((fx>= i (len s)) (strbuf-to-str sb))
+        ((ref-space? (byte s i)) (strip s (fx+ i 1) sb))
+        (t (strip s (fx+ i 1) (strbuf-push-byte! sb (byte s i))))))
+
+;; True iff `w[p..)` is digits, with `:` at every index 2 modulo 3 when `period` is 3.
+(def- shape? ((w str) (p i64) (i i64) (period i64) (flags i64)) -> bool
+  (cond ((fx>= (fx+ p i) (len w)) t)
+        ((= (mod i period) 2) (and (= (byte w (fx+ p i)) 58) (shape? w p (fx+ i 1) period flags)))
+        (t (and (ref-digit? (byte w (fx+ p i)) flags) (shape? w p (fx+ i 1) period flags)))))
+
+;; True iff no whitespace in `s` splits the prefix or a byte. `j` counts the other bytes before index `i`.
+(def- gaps? ((s str) (i i64) (j i64) (p i64) (period i64)) -> bool
+  (cond ((fx>= i (len s)) t)
+        ((not (ref-space? (byte s i))) (gaps? s (fx+ i 1) (fx+ j 1) p period))
+        ((or (and (= p 2) (= j 1)) (and (fx>= j p) (= (mod (fx- j p) period) 1))) nil)
+        (t (gaps? s (fx+ i 1) j p period))))
+
+;; Bytes before the first digit of `w`: 2 for an accepted prefix, else 0.
+(def- ref-lead ((w str) (flags i64)) -> i64
+  (cond ((or (= (fxand flags 4) 0) (< (len w) 2) (not (= (byte w 0) 48))) 0)
+        ((= (byte w 1) 120) 2)
+        ((and (= (byte w 1) 88) (= (fxand flags 1) 0)) 2)
+        (t 0)))
+
+;; Period of the layout of `s`: 2 plain, 3 separated, or 0 when `s` is not valid.
+(def- ref-period ((s str) (flags i64)) -> i64
+  (let* ((space (fx> (fxand flags 16) 0)) (w (if space (strip s 0 (strbuf-new (len s))) s))
+         (p (ref-lead w flags)) (n (fx- (len w) p)))
+    (cond
+      ((and (= p 2) (= n 0)) 0)
+      ((and (= (mod n 2) 0) (shape? w p 0 2 flags)) (if (or (not space) (gaps? s 0 0 p 2)) 2 0))
+      ((and (fx> (fxand flags 8) 0) (= (mod n 3) 2) (shape? w p 0 3 flags)) (if (or (not space) (gaps? s 0 0 p 3)) 3 0))
+      (t 0))))
+
+;; True iff some text starting with `s` is valid; one or two more digits are always enough to see that.
+(def- viable? ((s str) (flags i64)) -> bool
+  (or (fx> (ref-period s flags) 0) (fx> (ref-period (cat s "0") flags) 0) (fx> (ref-period (cat s "00") flags) 0)))
+
+;; Length of the longest viable prefix of `s`, which is where a scan has to stop.
+(def- stop-at ((s str) (k i64) (flags i64)) -> i64
+  (if (and (fx< k (len s)) (viable? (sub s 0 (fx+ k 1)) flags)) (stop-at s (fx+ k 1) flags) k))
+
+;; Code for an invalid `s` that stops at `k`, from the byte there or from how the text ended.
+(def- ref-code ((s str) (k i64) (flags i64)) -> i64
+  (if (fx= k (len s))
+    (let* ((w (strip s 0 (strbuf-new (len s)))) (b (byte w (fx- (len w) 1))))
+      (cond ((= b 58) -4) ((= (fxor b 32) 120) -5) (t -3)))
+    (let ((b (byte s k)))
+      (cond
+        ((ref-digit? b flags) -4)
+        ((ref-digit? b 0) -6)
+        ((and (= b 58) (fx> (fxand flags 8) 0)) -4)
+        ((and (ref-space? b) (fx> (fxand flags 16) 0)) -3)
+        ((and (= b 88) (= (fxand flags 5) 5)
+              (equal (strip (sub s 0 k) 0 (strbuf-new k)) "0") (or (fx> (fxand flags 16) 0) (fx= k 1))) -5)
+        (t -2)))))
+
+;; `s` from index `i` keeping only hex digits.
+(def- digits-of ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+    (digits-of s (fx+ i 1) (if (ref-digit? (byte s i) 0) (strbuf-push-byte! sb (byte s i)) sb))))
+
+;; 1 if a byte of `s` from index `i` lies in `lo..hi`, else 0.
+(def- seen ((s str) (i i64) (lo i64) (hi i64)) -> i64
+  (cond ((fx>= i (len s)) 0) ((and (>= (byte s i) lo) (<= (byte s i) hi)) 1) (t (seen s (fx+ i 1) lo hi))))
+
+;; Bytes of the plain hex text `s` according to `crypto/hex-decode`, or "undecodable".
+(def- crypto-decode ((s str)) -> str
+  (res/result-unwrap-or (c/hex-decode s) "undecodable"))
+
+;; Compare one text under one flag word with the reference; decoded bytes come from `crypto/hex-decode`.
+(def- compare! ((s str) (flags i64) (m !i64-vec)) -> !i64-vec
+  (let* ((v (vec-of s)) (period (ref-period s flags))
+         ((m1 !i64-vec) (h/hex-validate-into v 0 (len s) flags m)))
+    (progn
+      (if (fx= period 0)
+        (let ((k (stop-at s 0 flags)))
+          (failed! (cat "ref [" s "] " (str flags)) m1 (ref-code s k flags) k))
+        (let* ((w (strip s 0 (strbuf-new (len s)))) (p (ref-lead w flags))
+               (ds (digits-of (sub w p (len w)) 0 (strbuf-new (len w)))) (raw (crypto-decode ds)) (n (len raw)))
+          (progn
+            (eq! (cat "ref [" s "] " (str flags) " code") (i64-vec-ref m1 8) 0)
+            (eq! (cat "ref [" s "] bytes") (i64-vec-ref m1 0) n)
+            (eq! (cat "ref [" s "] separators") (i64-vec-ref m1 2) (if (fx= period 3) (fx- n 1) 0))
+            (eq! (cat "ref [" s "] prefix") (i64-vec-ref m1 3) (/ p 2))
+            (eq! (cat "ref [" s "] upper") (i64-vec-ref m1 4) (seen ds 0 65 70))
+            (eq! (cat "ref [" s "] lower") (i64-vec-ref m1 5) (seen ds 0 97 102))
+            (str! (cat "ref [" s "] decode") (str-of (h/hex-decode-into (u8-vec-make n 0) 0 v 0 (len s) flags)) raw))))
+      m1)))
+
+;; `compare!` under every usable flag word.
+(def- all-flags ((s str) (flags i64) (m !i64-vec)) -> !i64-vec
+  (cond ((fx>= flags 32) m)
+        ((fx= (fxand flags 3) 3) (all-flags s (fx+ flags 1) m))
+        (t (all-flags s (fx+ flags 1) (compare! s flags m)))))
+
+;; Sampled bytes: digits, both letter cases, both prefix letters, the separator, whitespace and a non-hex letter.
+(def- alphabet () -> str "0:aBxX 1\ng")
+
+;; Every text of at most `depth` more bytes after `s`.
+(def- every-text ((s str) (i i64) (depth i64) (m !i64-vec)) -> !i64-vec
+  (cond
+    ((fx= i 0) (let (((m1 !i64-vec) (all-flags s 0 m))) (if (fx= depth 0) m1 (every-text s 1 depth m1))))
+    ((fx> i 10) m)
+    (t (let (((m1 !i64-vec) (every-text (cat s (sub (alphabet) (fx- i 1) i)) 0 (fx- depth 1) m)))
+         (every-text s (fx+ i 1) depth m1)))))
+
+;; Byte `b` and all later ones in each position a byte can have.
+(def- every-byte ((b i64) (m !i64-vec)) -> !i64-vec
+  (if (fx>= b 256) m
+    (let* ((x (chr b))
+           ((m1 !i64-vec) (all-flags (cat "0x" x "0") 0 (all-flags (cat "0" x "11") 0 (all-flags x 0 m))))
+           ((m2 !i64-vec) (all-flags (cat "aa:" x "b") 0 (all-flags (cat "aa" x "bb") 0 (all-flags (cat "a" x) 0 m1)))))
+      (every-byte (fx+ b 1) (all-flags (cat "aa:bb" x "cc") 0 m2)))))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- next ((x i64)) -> i64
+  (mod (+ (* x 1103515245) 12345) 2147483648))
+
+;; Text of up to `n` random pieces that are mostly valid together, so long valid texts occur.
+(def- random-text ((x i64) (n i64) (sep str) (s str)) -> str
+  (if (fx<= n 0) s
+    (let* ((k (mod (/ x 65536) 40))
+           (piece (cond ((fx< k 12) "a1") ((fx< k 24) "0F") ((fx< k 34) "77")
+                        ((fx< k 36) " ") ((fx= k 36) "g") ((fx= k 37) ":") ((fx= k 38) "c") (t "0x"))))
+      (random-text (next x) (fx- n 1) sep (cat s piece (if (fx< k 34) sep ""))))))
+
+;; `n` random texts, some with a prefix, some separated, with the final separator usually removed.
+(def- random-loop ((n i64) (x i64) (m !i64-vec)) -> !i64-vec
+  (if (fx<= n 0) m
+    (let* ((x1 (next x)) (x2 (next x1)) (sep (if (fx= (mod (/ x1 65536) 2) 0) ":" ""))
+           (body (random-text x2 (fx+ 1 (mod (/ x2 65536) 9)) sep (if (fx= (mod (/ x2 1048576) 3) 0) "0x" "")))
+           (cut (if (fx= (mod n 8) 0) 0 (len sep)))
+           (s (if (fx> cut 0) (sub body 0 (fx- (len body) 1)) body)))
+      (random-loop (fx- n 1) (next (+ x2 n)) (all-flags s 0 m)))))
+
+;; Exhaustive short texts, every byte value, then random texts, all through one reused meta buffer.
+(def test-reference () -> i64
+  (let (((m !i64-vec) (random-loop 6000 20240507 (every-byte 0 (every-text "" 0 4 (dirty))))))
+    (eq! "reference meta" (i64-vec-len m) 10)))
+
+;; ============================================================================
+;; Caller arguments and metadata
+;; ============================================================================
+
+;; Expect -1 with offset -1 and no output from every entry point for one bad span or flag word.
+(def- args! ((name str) (start i64) (end i64) (flags i64)) -> i64
+  (let* ((v (vec-of "a1b2c3")) ((m !i64-vec) (h/hex-validate-into v start end flags (dirty))))
+    (progn
+      (failed! name m -1 -1)
+      (eq! (cat name " validate") (h/hex-validate v start end flags) -1)
+      (ok! (cat name " valid?") (not (h/hex-valid? v start end flags)))
+      (eq! (cat name " decoded-size") (h/hex-decoded-size v start end flags) -1)
+      (eq! (cat name " decode-check") (h/hex-decode-check 0 0 v start end flags) -1)
+      (eq! (cat name " encode-check") (h/hex-encode-check 0 0 v start end flags) -1)
+      (str! (cat name " decode") (str-of (h/hex-decode-into (vec-of (pad 20)) 0 v start end flags)) (pad 20))
+      (str! (cat name " encode") (str-of (h/hex-encode-into (vec-of (pad 20)) 0 v start end flags)) (pad 20)))))
+
+;; Expect `rc` from both checks at `wp` in a 20-byte buffer, and no output.
+(def- wp! ((name str) (wp i64) (rc i64)) -> i64
+  (let ((v (vec-of "a1b2c3")))
+    (progn
+      (eq! (cat name " decode-check") (h/hex-decode-check 20 wp v 0 6 0) rc)
+      (eq! (cat name " encode-check") (h/hex-encode-check 20 wp v 0 6 0) rc)
+      (str! (cat name " decode") (str-of (h/hex-decode-into (vec-of (pad 20)) wp v 0 6 0)) (pad 20))
+      (str! (cat name " encode") (str-of (h/hex-encode-into (vec-of (pad 20)) wp v 0 6 0)) (pad 20)))))
+
+;; Slots `i..` of a short buffer still hold 5.
+(def- short-slots ((m &i64-vec) (i i64)) -> i64
+  (if (fx>= i (i64-vec-len m)) 0 (progn (eq! "short slot" (i64-vec-ref m i) 5) (short-slots m (fx+ i 1)))))
+
+;; Meta buffers of 0..9 slots are refused and left alone, for valid text, bad text and bad arguments.
+(def- short-meta ((n i64)) -> i64
+  (if (fx>= n 10) 0
+    (let* ((v (vec-of "a1g"))
+           ((m !i64-vec) (h/hex-validate-into v 0 9 0 (h/hex-validate-into v 0 3 0 (h/hex-validate-into v 0 2 0 (i64-vec-make n 5))))))
+      (progn (eq! "short rc" (h/hex-meta-rc m) -1) (eq! "short len" (i64-vec-len m) n) (short-slots m 0)
+             (eq! "short zero rc" (h/hex-meta-rc (i64-vec-make n 0)) -1)
+             (short-meta (fx+ n 1))))))
+
+;; A code slot holding `x`, a 64-bit value outside the i64 range, reads as -1 instead of trapping.
+(def- wide-code ((x int)) -> i64
+  (eq! (cat "wide code " (str x)) (h/hex-meta-rc (i64-vec-set (i64-vec-make 10 0) 8 x)) -1))
+
+;; Bad bounds, unusable flags, bad write positions and odd meta buffers, including the i64 extremes.
+(def test-arguments () -> i64
+  (let* ((hi 1152921504606846975) (lo -1152921504606846976) (v (vec-of "a1"))
+         ((big !i64-vec) (h/hex-validate-into v 0 2 0 (i64-vec-make 12 7))))
+    (progn
+      (args! "start -1" -1 6 0) (args! "start min" lo 6 0) (args! "end 7" 0 7 0) (args! "end max" 0 hi 0)
+      (args! "start > end" 4 3 0) (args! "start past end" 7 7 0) (args! "start max" hi hi 0) (args! "extremes" lo hi 0)
+      (args! "end negative" 0 -1 0) (args! "both negative" -1 -1 0)
+      (args! "both cases" 0 6 3) (args! "both cases, all" 0 6 31) (args! "flag 32" 0 6 32) (args! "flag 33" 0 6 33)
+      (args! "flag -1" 0 6 -1) (args! "flag min" 0 6 lo) (args! "flag max" 0 6 hi)
+      (wp! "wp -1" -1 -1) (wp! "wp min" lo -1) (wp! "wp 21" 21 -7) (wp! "wp 18" 18 -7) (wp! "wp max" hi -7)
+      (eq! "empty at end" (h/hex-decode-check 20 20 v 2 2 0) 0) (eq! "empty past end" (h/hex-decode-check 20 21 v 2 2 0) -7)
+      (eq! "empty enc at end" (h/hex-encode-check 20 20 v 2 2 0) 0) (eq! "empty enc past end" (h/hex-encode-check 20 21 v 2 2 8) -7)
+      ;; A bad `wp` or `out-len` is reported before bad text, an odd digit count or a bare prefix.
+      (eq! "wp -1, bad text" (h/hex-decode-check 20 -1 (vec-of "zz") 0 2 0) -1)
+      (eq! "wp min, odd text" (h/hex-decode-check 20 lo v 0 1 0) -1)
+      (eq! "out-len -1, bad text" (h/hex-decode-check -1 0 (vec-of "zz") 0 2 0) -1)
+      (eq! "wp -1, bare prefix" (h/hex-encode-check 20 -1 v 2 2 4) -1)
+      (eq! "out-len -1, bare prefix" (h/hex-encode-check -1 0 v 2 2 4) -1)
+      (eq! "decode out-len -1" (h/hex-decode-check -1 0 v 0 2 0) -1) (eq! "encode out-len -1" (h/hex-encode-check -1 0 v 0 2 0) -1)
+      (eq! "decode out-len min" (h/hex-decode-check lo hi v 0 2 0) -1) (eq! "encode out-len min" (h/hex-encode-check lo hi v 0 2 0) -1)
+      (eq! "flags" (+ (+ (h/FLAG-LOWERCASE-ONLY) (* 10 (h/FLAG-UPPERCASE-ONLY))) (+ (* 100 (h/FLAG-ALLOW-0X-PREFIX))
+                      (+ (* 1000 (h/FLAG-ALLOW-COLON-SEP)) (* 10000 (h/FLAG-ALLOW-WHITESPACE))))) 168421)
+      (eq! "kinds" (+ (+ (h/KIND-PLAIN) (* 10 (h/KIND-COLON))) (+ (* 100 (h/KIND-MAC48)) (+ (* 1000 (h/KIND-EUI64))
+                      (+ (* 10000 (h/KIND-SHA1)) (* 100000 (h/KIND-SHA256)))))) 543210)
+      (eq! "long meta rc" (h/hex-meta-rc big) 0) (eq! "long meta slot 10" (i64-vec-ref big 10) 7)
+      (failed! "fresh meta" (h/hex-meta-new) -1 -1) (eq! "fresh meta len" (i64-vec-len (h/hex-meta-new)) 10)
+      (eq! "junk meta" (h/hex-meta-rc (dirty)) -1) (eq! "junk negative" (h/hex-meta-rc (i64-vec-make 10 -7)) -1)
+      (eq! "lowest code" (h/hex-meta-rc (i64-vec-make 10 -6)) -6)
+      (wide-code 1152921504606846976) (wide-code -1152921504606846977)
+      (wide-code 9223372036854775807) (wide-code -9223372036854775808)
+      (short-meta 0))))
+
+;; One buffer across success, late refusal, success with other values, and an argument error.
+(def test-reuse () -> i64
+  (let* ((v (vec-of "0xAa:bB:g1"))
+         ((m1 !i64-vec) (h/hex-validate-into v 0 7 12 (dirty)))
+         (_1 (slots! "reuse 1" m1 2 1 111 12 1))
+         ((m2 !i64-vec) (h/hex-validate-into v 0 10 12 m1))
+         (_2 (failed! "reuse 2" m2 -2 8))
+         ((m3 !i64-vec) (h/hex-validate-into v 9 9 1 m2))
+         (_3 (slots! "reuse 3" m3 0 0 0 1 0))
+         ((m4 !i64-vec) (h/hex-validate-into v 0 11 12 m3)))
+    (failed! "reuse 4" m4 -1 -1)))
+
+;; ============================================================================
+;; Encoder
+;; ============================================================================
+
+;; Sizes at and just above the largest encodable length for a layout, then the extremes.
+(def- size-limit ((flags i64) (n i64) (want i64)) -> i64
+  (progn
+    (eq! "size limit" (h/hex-encoded-size n flags) want)
+    (eq! "size over" (h/hex-encoded-size (+ n 1) flags) -1)
+    (eq! "size max" (h/hex-encoded-size 1152921504606846975 flags) -1)
+    (eq! "size -1" (h/hex-encoded-size -1 flags) -1)
+    (eq! "size min" (h/hex-encoded-size -1152921504606846976 flags) -1)))
+
+;; Refused encodings write nothing and report the same code everywhere.
+(def- enc-refused ((name str) (flags i64) (start i64) (rc i64)) -> i64
+  (let ((v (vec-of "abc")))
+    (progn
+      (eq! (cat name " size") (h/hex-encoded-size (fx- 3 start) flags) rc)
+      (eq! (cat name " check") (h/hex-encode-check 0 0 v start 3 flags) rc)
+      (str! (cat name " into") (str-of (h/hex-encode-into (vec-of (pad 20)) 4 v start 3 flags)) (pad 20)))))
+
+;; Size arithmetic and refusals.
+(def test-encoder () -> i64
+  (progn
+    (size-limit 0 576460752303423487 1152921504606846974)
+    (size-limit 6 576460752303423486 1152921504606846974)
+    (size-limit 8 384307168202282325 1152921504606846974)
+    (size-limit 13 384307168202282324 1152921504606846973)
+    (enc-refused "whitespace" 16 0 -1) (enc-refused "whitespace, empty" 16 3 -1) (enc-refused "both cases" 3 0 -1)
+    (enc-refused "both cases, empty" 3 3 -1) (enc-refused "unknown flag" 32 0 -1) (enc-refused "unknown flag, empty" 32 3 -1)
+    (enc-refused "negative flags" -1 0 -1) (enc-refused "bare prefix" 4 3 -5) (enc-refused "bare prefix, all" 14 3 -5)))
+
+;; Bytes 0..255 in order.
+(def- ramp ((v !u8-vec) (i i64)) -> !u8-vec
+  (if (fx>= i 256) v (ramp (u8-vec-set v i i) (fx+ i 1))))
+
+;; Encode, validate and decode `raw` under `flags`; the text must pass under the same flags.
+(def- round-trip ((raw str) (flags i64)) -> i64
+  (let* ((v (vec-of raw)) (n (h/hex-encoded-size (len raw) flags))
+         (text (h/hex-encode-into (vec-of (pad (fx+ n 2))) 1 v 0 (len raw) flags))
+         ((m !i64-vec) (h/hex-validate-into text 1 (fx+ n 1) flags (dirty))))
+    (progn
+      (eq! "round trip code" (h/hex-meta-rc m) 0)
+      (eq! "round trip bytes" (i64-vec-ref m 0) (len raw))
+      (eq! "round trip separators" (i64-vec-ref m 2) (if (fx= (fxand flags 8) 0) 0 (fx- (len raw) 1)))
+      (eq! "round trip prefix" (i64-vec-ref m 3) (if (fx= (fxand flags 4) 0) 0 1))
+      (ok! "round trip canary" (and (fx= (u8-vec-ref text 0) 170) (fx= (u8-vec-ref text (fx+ n 1)) 170)))
+      (str! "round trip" (str-of (h/hex-decode-into (u8-vec-make (len raw) 0) 0 text 1 (fx+ n 1) flags)) raw))))
+
+;; Every layout for `raw`.
+(def- round-trips ((raw str) (flags i64)) -> i64
+  (cond ((fx>= flags 16) 0)
+        ((fx= (fxand flags 3) 3) (round-trips raw (fx+ flags 1)))
+        (t (progn (round-trip raw flags) (round-trips raw (fx+ flags 1))))))
+
+;; Each byte value alone, in every layout.
+(def- single-bytes ((b i64)) -> i64
+  (if (fx>= b 256) 0 (progn (round-trips (chr b) 0) (single-bytes (fx+ b 1)))))
+
+;; Parity with crypto/hex-encode and crypto/hex-decode on prefixes of `all`, and on the text with one byte replaced.
+(def- parity-loop ((all str) (n i64) (x i64)) -> i64
+  (if (fx> n 256) 0
+    (let* ((raw (sub all 0 n)) (text (c/hex-encode raw)) (v (vec-of raw)) (k (len text)) (x1 (next (+ x n)))
+           (p (if (fx= k 0) 0 (mod (/ x1 65536) k)))
+           (mut (if (fx= k 0) "g" (cat (sub text 0 p) (chr (mod (/ x1 256) 256)) (sub text (fx+ p 1) k)))))
+      (progn
+        (str! "crypto encode parity" (str-of (h/hex-encode-into (u8-vec-make k 0) 0 v 0 n 0)) text)
+        (str! "crypto decode parity" (str-of (h/hex-decode-into (u8-vec-make n 0) 0 (vec-of text) 0 k 0)) raw)
+        (ok! (cat "crypto verdict parity " mut)
+             (eq (not (equal (crypto-decode mut) "undecodable")) (h/hex-valid? (vec-of mut) 0 (len mut) 0)))
+        (parity-loop all (fx+ n 1) x1)))))
+
+;; Every code has its own message and unknown codes share one.
+(def- messages ((rc i64) (seen str)) -> i64
+  (if (fx< rc -7) 0
+    (let ((msg (cat "|" (h/hex-err-msg rc) "|")))
+      (progn (ok! (cat "message " msg) (and (fx> (len msg) 3) (fx< (string-find seen msg 0) 0)))
+             (messages (fx- rc 1) (cat seen msg))))))
+
+;; Round trips over all byte values, parity and the message table.
+(def test-round-trips () -> i64
+  (let ((all (str-of (ramp (u8-vec-make 256 0) 0))))
+    (progn
+      (single-bytes 0) (round-trips all 0) (parity-loop all 0 7)
+      (str! "message ok" (h/hex-err-msg 0) "ok")
+      (str! "message -6" (h/hex-err-msg -6) "letter case not allowed")
+      (str! "message -7" (h/hex-err-msg -7) "destination too small")
+      (messages 0 (cat "|" (h/hex-err-msg 1) "|"))
+      (str! "message unknown" (h/hex-err-msg -8) (h/hex-err-msg 1)))))
+
+;; ============================================================================
+;; Allocation
+;; ============================================================================
+
+;; One pass over every entry point with caller-owned buffers, `n` times; returns the number of wrong results.
+(def- spin ((n i64) (good &u8-vec) (bad &u8-vec) (raw !u8-vec) (out !u8-vec) (m !i64-vec) (wrong i64)) -> i64
+  (if (fx<= n 0) wrong
+    (let* (((m1 !i64-vec) (h/hex-validate-into bad 0 19 28 m))
+           (r1 (h/hex-meta-rc m1))
+           ((m2 !i64-vec) (h/hex-validate-into good 0 19 28 m1))
+           (r2 (h/hex-meta-rc m2))
+           ((raw1 !u8-vec) (h/hex-decode-into raw 0 good 0 19 28))
+           ((raw2 !u8-vec) (h/hex-decode-into raw1 0 bad 0 19 28))
+           ((out1 !u8-vec) (h/hex-encode-into out 0 raw2 0 6 14))
+           (ok (and (fx= r1 -2) (fx= r2 0) (fx= (h/hex-validate good 0 19 28) 0) (h/hex-valid? good 0 19 28)
+                    (fx= (h/hex-decoded-size good 0 19 28) 6) (fx= (h/hex-decode-check 6 0 good 0 19 28) 6)
+                    (fx= (h/hex-encode-check 19 0 raw2 0 6 14) 19) (fx= (u8-vec-ref out1 18) 55))))
+      (spin (fx- n 1) good bad raw2 out1 m2 (if ok wrong (fx+ wrong 1))))))
+
+;; Allocation probe over `n` passes.
+(def gc-probe ((n i64)) -> i64
+  (spin n (vec-of "0x00:1b:44:11:3a:b7") (vec-of "0x00:1b:44:11:3a:bg") (u8-vec-make 6 0) (u8-vec-make 19 0) (h/hex-meta-new) 0))
+
+;; Setup cost alone, the baseline for `gc-probe-10000`.
+(def gc-probe-0 () -> str
+  (if (fx= (gc-probe 0) 0) "HEX_GC_OK" "HEX_GC_BAD"))
+
+;; The same setup plus 10,000 passes; the runner bounds its total allocation far below one word per pass.
+(def gc-probe-10000 () -> str
+  (if (fx= (gc-probe 10000) 0) "HEX_GC_OK" "HEX_GC_BAD"))
+
+;; Run every suite.
+(def main () -> str
+  (progn
+    (test-vectors) (test-errors) (test-arguments) (test-reuse) (test-encoder) (test-round-trips) (test-reference)
+    (eq! "reuse" (gc-probe 100) 0)
+    "HEX_CHECKED_OK ALL_TESTS_PASSED"))
