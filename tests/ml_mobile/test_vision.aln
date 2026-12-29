@@ -62,6 +62,7 @@
         (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
         (cons "rt-guard" (list "tests/ml_mobile/runtime/rt_ffi_guard.aln"))
+        (cons "leaves-adv" (list "tests/ml_mobile/vision_data/vision_leaves_adv.aln"))
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
         (cons "hf-siglip" (list "tests/ml_mobile/vision_data/vision_hf_siglip_base_patch16_224.json"))
         (cons "hf-clip" (list "tests/ml_mobile/vision_data/vision_hf_clip_vit_base_patch32_pr15.json"))
@@ -792,6 +793,25 @@
         (if (fx= (at r 0) 0)
           (cons 0 obj)
           (progn (print-err (cat "[FAIL] rt_vision_e2e.o build: " (cat (at r 1) (at r 2)))) (cons 1 "")))))))
+
+;; Link the direct leaf harness against the shipping vision object that build-rt-vision-obj already
+;; built into dir, and nothing else. The leaf has no undefined symbols, so a guard regression can't
+;; hide behind the hosted runtime, and the harness reaches boundaries no valid model produces.
+(def- run-vision-leaves-adv ((cc str) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((obj (cat dir "/vision_leaves_adv.o")) (bin (cat dir "/vision_leaves_adv"))
+         (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (input-of "fenv"))
+                               "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                               "--target" (tc/host-alien-target) "--file" (input-of "leaves-adv")
+                               "--out-obj" obj) ""))
+         (l (if (fx= (at r 0) 0)
+              (sh/exec-cmd (cons cc (append (tc/base-flags)
+                                            (list obj (cat dir "/ampk_ops_vision_s.o"))
+                                            (tc/host-link-libs) (list "-lm" "-o" bin))) "")
+              r)))
+    (if (not (fx= (at l 0) 0))
+      (progn (print-err (cat "[FAIL] vision leaves adversarial build: " (cat (at l 1) (at l 2)))) 1)
+      (let ((run (run-pass "vision leaves adversarial" (list bin))))
+        (if (car run) (progn (print (cdr run)) 0) 1)))))
 
 ;; Build pure-Alien rt_vision_e2e binary (diff-ops + vision-e2e + vision-fault): (ok . path).
 (def- build-hosted ((cc str) (opt str) (extra (list str)) (with-wrap bool) (rt-obj str) (dir str) (tag str))
@@ -1699,21 +1719,23 @@
                         (fx+ (cdr bw) (fx+ (if (null (car bw)) 0 (check-wasm-grow (car bw)))
                                   (tc/skip
                                       "vision wasm32 E2E: unsupported host target for Alien native object link")))))))
-         (sk (fx+ (tc/skip "vision diff-ops: unsupported host target for Alien native object link")
+         (sk (fx+ (tc/skip "vision leaves adversarial: unsupported host target for Alien native object link")
+                  (fx+ (tc/skip "vision diff-ops: unsupported host target for Alien native object link")
                   (fx+ (tc/skip "vision standalone profile: unsupported host target for Alien native object link")
-                       (tc/skip "vision alien ffi e2e: unsupported host target for Alien native object link")))))
+                       (tc/skip "vision alien ffi e2e: unsupported host target for Alien native object link"))))))
     (fx+ r-ao (fx+ fa64 (fx+ fw sk)))))
 
 ;; Emit explicit [SKIP] lines for every native/cross-target vision family when no host C compiler is installed.
 (def- skip-all-native-vision () -> i64 !io
-  (fx+ (tc/skip "vision diff-ops: no C compiler")
+  (fx+ (tc/skip "vision leaves adversarial: no C compiler")
+       (fx+ (tc/skip "vision diff-ops: no C compiler")
        (fx+ (tc/skip "vision E2E parity: no C compiler")
             (fx+ (tc/skip "vision standalone profile: no C compiler")
                  (fx+ (tc/skip "vision AArch64 E2E parity: no C compiler")
                       (fx+ (tc/skip "vision weak/strong pruning: no C compiler")
                            (fx+ (tc/skip "vision wasm single memory.grow audit: no C compiler")
                                 (fx+ (tc/skip "vision wasm32 E2E: no C compiler")
-                                     (tc/skip "vision alien ffi e2e: no C compiler")))))))))
+                                     (tc/skip "vision alien ffi e2e: no C compiler"))))))))))
 
 ;; A leg finishes only after its checks return; the pool binds the final record to its submitted id.
 (def- run-leg ((id str) (dir str) (root str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -1780,19 +1802,20 @@
                     (let* ((e-cl (cat dir "/leg-clang/vision_e2e_clang"))
                            (e-ub (cat dir "/leg-ubsan/vision_e2e_ubsan"))
                            (e-gc (if (null gcc-opt) nil (cat dir "/leg-gcc/vision_e2e_gcc")))
+                           (fl (run-vision-leaves-adv cl dir))
                            (fd (run-diff dir (append (list e-cl e-ub) (if (null e-gc) nil (list e-gc)))))
                            (sk-g (if (null gcc-opt) (tc/skip "vision GCC-O2 parity: gcc not found") 0))
                            (sk-a (if (null gap) 0 (tc/skip (cat "vision zero-alloc hot interval: " gap))))
                            (me (run-e2e-matrix dir pk e-cl e-ub e-gc rt-obj (null gap) full cl))
                            (ss (car (cdr me))) (cs (cdr (cdr me))))
                       (if (or (null ss) (null cs))
-                        (fx+ 1 (fx+ fd (fx+ sk-g (fx+ sk-a (car me)))))
+                        (fx+ 1 (fx+ fl (fx+ fd (fx+ sk-g (fx+ sk-a (car me))))))
                         (let* ((legs (list (leg-worker dir "profile" (list cl rt-obj (car ss) (car cs)))
                                            (leg-worker dir "a64" (list (car ss) (car cs)))
                                            (leg-worker dir "wasm" (list (string-join ss "\n") (string-join cs "\n")))
                                            (leg-worker dir "ffi" (list cl (at-s cs 1)))))
                                (cross (run-legs dir jobs legs)))
-                          (fx+ fd (fx+ sk-g (fx+ sk-a (fx+ (car me) cross))))))))))))))))
+                          (fx+ fl (fx+ fd (fx+ sk-g (fx+ sk-a (fx+ (car me) cross)))))))))))))))))
 
 ;; Entry point (supports --emit DIR for tests/tooling/run_sanitizers_test.aln, --fast DIR, --full DIR).
 (def- run-cli ((dir str) (emit-only bool) (full bool) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)

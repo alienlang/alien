@@ -137,7 +137,7 @@
            (list "vision e2e parity") (list "vision standalone profile") (list "vision aarch64 e2e parity")
            (list "vision weak/strong pruning" "vision wasm32 e2e: no clang" "vision wasm32 e2e: wasm-ld")
            (list "vision wasm single memory.grow" "vision wasm32 e2e: no clang" "vision wasm32 e2e: wasm-ld") (list "vision wasm32 e2e")
-           (list "vision alien ffi e2e") (list "vision:")))
+           (list "vision alien ffi e2e") (list "vision leaves adversarial") (list "vision:")))
     ((equal id "w7_kernels")
      (list (list "w7 alien ref parity") (list "w7 air-l audit") (list "w7 x86-64 instruction audit")
            (list "w7 aarch64 instruction audit") (list "scalar boundaries") (list "w7 x86-64 native parity")
