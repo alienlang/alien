@@ -1,0 +1,114 @@
+;;; tests/web/slice_w_host_dev_sw_mods/dev_core.aln -- DevClient keyed check helpers for slice_w_host_dev_sw.aln.
+
+(module slice_w_host_dev_sw_mods.dev_core
+  (export kbin dev-keyed dev-act run-dev-part-a)
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import str :as s)
+  (import web_test_helpers :as h)
+
+  ;; Encode a binary action JSON object for dev_act.
+  (def kbin ((hex str)) -> str (cat "{\"k\":\"bin\",\"hex\":" (j/encode hex) "}"))
+  ;; Encode a keyed dev_new command with optional deterministic client nonce hex.
+  (def dev-keyed ((k-hex str) (nc-hex str)) -> str
+    (cat "{\"op\":\"dev_new\",\"mode\":\"keyed\",\"amdvKey\":" (j/encode k-hex)
+         (if (fx> (len nc-hex) 0) (cat ",\"ncHex\":" (j/encode nc-hex)) "") "}"))
+  ;; Encode a dev_act command from a list of action JSON strings.
+  (def dev-act ((acts (list str))) -> str (cat "{\"op\":\"dev_act\",\"acts\":[" (string-join acts ",") "]}"))
+
+  ;; Run first 9 DevClient tests and return dynamic pass count.
+  (def run-dev-part-a ((node-bin str)) -> i64 !exec
+    (let* ((k1 (s/repeat "A" 32)) (k1-hex (s/bytes-to-hex k1)) (sid1 "12345678") (sid2 "87654321")
+           (nh1 (s/repeat "N" 32)) (nh2 (s/repeat "M" 32)) (nh3 (s/repeat "P" 32)) (k-bad (s/repeat "B" 32))
+           (r1 (w/run-shim node-bin (list
+                 "{\"op\":\"dev_new\",\"hostname\":\"example.com\"}" "{\"op\":\"dev_new\",\"search\":\"\"}" "{\"op\":\"dev_new\",\"cfg\":null}"
+                 "{\"op\":\"dev_new\",\"cfg\":{\"path\":\"//evil/ws\"}}" "{\"op\":\"dev_new\",\"cfg\":{\"path\":\"ws://x\"}}"
+                 "{\"op\":\"dev_new\",\"noHr\":true}" "{\"op\":\"dev_new\"}"
+                 (dev-act (list "{\"k\":\"json\",\"v\":{\"type\":\"hello\",\"protocol\":\"alien-dev-v1\",\"sessionId\":\"a1\",\"app\":\"alienpic\",\"rev\":2}}"
+                                (kbin (w/amdv-legacy-frame 2 10)) (kbin (w/amdv-legacy-frame 2 11)) (kbin (w/amdv-legacy-frame 1 12))
+                                "{\"k\":\"busy\",\"v\":true}" (kbin (w/amdv-legacy-frame 3 13)) (kbin (w/amdv-legacy-frame 4 14))
+                                "{\"k\":\"busy\",\"v\":false}" "{\"k\":\"adv\",\"ms\":16}" "{\"k\":\"json\",\"v\":{\"type\":\"error\",\"rev\":5}}"
+                                (kbin (w/amdv-legacy-frame 5 15)) "{\"k\":\"json\",\"v\":{\"type\":\"hello\",\"protocol\":\"alien-dev-v1\",\"sessionId\":\"b2\",\"rev\":1}}"
+                                (kbin (w/amdv-legacy-frame 1 16)) "{\"k\":\"close_sock\"}" "{\"k\":\"adv\",\"ms\":250}"
+                                (cat "{\"k\":\"bin\",\"si\":0,\"hex\":" (j/encode (w/amdv-legacy-frame 9 17)) "}") "{\"k\":\"close_cl\"}"))
+                 (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                 (cat "{\"op\":\"h_cfg\",\"attachHotReload\":" (j/encode (w/base-tree 5 nil)) "}")
+                 "{\"op\":\"h_act\",\"acts\":[{\"k\":\"hr\",\"n\":16},{\"k\":\"busy\",\"v\":true},{\"k\":\"hr\",\"n\":1},{\"k\":\"busy\",\"v\":false}]}" "{\"op\":\"h_snap\"}"
+                 (dev-keyed "zz" "") (dev-keyed k1-hex "")
+                 (dev-act (list "{\"k\":\"json\",\"v\":{\"type\":\"hello\",\"protocol\":\"alien-dev-v1\",\"sessionId\":\"x\"}}" (kbin (w/amdv-hello sid1 nh1 2)))))))
+           (n3 (w/t-sum (list
+                 (progn (w/chk (and (not (j/jget-bool (at r1 0) "connected" t)) (not (j/jget-bool (at r1 1) "connected" t))
+                                    (not (j/jget-bool (at r1 2) "connected" t)) (not (j/jget-bool (at r1 3) "connected" t))
+                                    (not (j/jget-bool (at r1 4) "connected" t)) (not (j/jget-bool (at r1 5) "connected" t))
+                                    (j/jget-bool (at r1 6) "connected" nil)) "dev gates") 1)
+                 (let ((d7 (at r1 7)))
+                   (h/chk-ivec (j/jget-vec d7 "applied" (vec)) (list 10 14 16) 0 "legacy catch-up")
+                   (w/chk (j/jget-bool (at (j/jget-vec d7 "socks" (vec)) 1) "closed" nil) "close_cl") 1)
+                 (progn (w/chk (and (fx= (at (j/jget-vec (at r1 10) "rets" (vec)) 0) 2) (fx= (at (j/jget-vec (at r1 10) "rets" (vec)) 1) -21)
+                                    (fx= (at (j/jget-vec (at r1 11) "applied" (vec)) 0) 5)) "hotReload tx") 1)) 0))
+           (_ (w/chk (not (j/jget-bool (at r1 12) "connected" t)) "malformed amdvKey"))
+           (a1-hex (str (at (j/jget-vec (at (j/jget-vec (at r1 14) "socks" (vec)) 0) "sent" (vec)) 0)))
+           (au1 (w/amdv-auth-kc k1 nh1 a1-hex))
+           (_ (w/chk (and (at au1 0) (fx= (at au1 1) 0) (equal (at au1 2) "0000000000000000") (not (at (w/amdv-auth-kc k-bad nh1 a1-hex) 0))) "Pure-Alien HMAC AUTH"))
+           (r2 (w/run-shim node-bin (list (dev-keyed k1-hex "") (dev-act (list (kbin (w/amdv-hello sid1 nh1 1))))
+                                          (dev-keyed k1-hex "") (dev-act (list (kbin (w/amdv-legacy-frame 1 4)) (kbin (w/amdv-hello sid1 nh1 2))))))))
+      (w/chk (and (j/jget-bool (at (j/jget-vec (at r2 1) "socks" (vec)) 0) "closed" nil)
+                  (fx= (len (j/jget-vec (at (j/jget-vec (at r2 1) "socks" (vec)) 0) "sent" (vec))) 0)
+                  (j/jget-bool (at (j/jget-vec (at r2 3) "socks" (vec)) 0) "closed" nil)
+                  (fx= (len (j/jget-vec (at (j/jget-vec (at r2 3) "socks" (vec)) 0) "sent" (vec))) 0)) "v1 HELLO + legacy rev refused")
+      (fx+ n3 (run-dev-keyed-live node-bin k1 k1-hex sid1 sid2 nh1 nh2 nh3))))
+
+  ;; Repeat a bad-auth reconnect step n times for backoff test 9.
+  (def- bad-reconn-steps ((step (list str)) (n i64) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc (bad-reconn-steps step (fx- n 1) (append step acc))))
+
+  ;; Run keyed AMDV v2 live-session tests (replay/forged/reconnect/busy-queue/unauth-hello/diag-err/backoff).
+  (def- run-dev-keyed-live ((node-bin str) (k1 str) (k1-hex str) (sid1 str) (sid2 str) (nh1 str) (nh2 str) (nh3 str)) -> i64 !exec
+    (let* ((nc1 (s/repeat "C" 32)) (nc-hex (s/bytes-to-hex nc1))
+           (kc1 (hmac-sha256 k1 (cat "AMDV2 conn" nh1 nc1))) (kc2 (hmac-sha256 k1 (cat "AMDV2 conn" nh2 nc1)))
+           (kc3 (hmac-sha256 k1 (cat "AMDV2 conn" nh3 nc1))) (kc-bad (s/repeat "Z" 32))
+           (dk (dev-keyed k1-hex nc-hex))
+           (bad-step (list "{\"k\":\"open\"}" (kbin (w/amdv-hello sid2 nh2 2)) (kbin (w/amdv-frame kc-bad 0 1 0 (w/bytes-of (list 1)) nil)) "{\"k\":\"close_sock\"}" "{\"k\":\"reconn\"}"))
+           (r (w/run-shim node-bin (list
+                dk (dev-act (list (kbin (w/amdv-hello sid1 nh1 2)) (kbin (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 1 2 3)) nil))
+                                  (kbin (w/amdv-frame kc1 1 5 0 "" nil)) "{\"k\":\"dlen\",\"v\":2}"
+                                  (kbin (w/amdv-frame kc1 2 2 1 (w/bytes-of (list 9 9)) nil)) (kbin (w/amdv-frame kc1 2 2 1 (w/bytes-of (list 9 9)) nil))))
+                dk (dev-act (list (kbin (w/amdv-hello sid1 nh1 2)) (kbin (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 5)) t))))
+                dk (dev-act (list (kbin (w/amdv-hello sid1 nh1 2)) (kbin (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 1)) nil))
+                                  "{\"k\":\"dlen\",\"v\":1}" (kbin (w/amdv-frame kc1 1 2 1 (w/bytes-of (list 2)) nil)) "{\"k\":\"close_sock\"}" "{\"k\":\"adv\",\"ms\":250}"
+                                  (kbin (w/amdv-hello sid1 nh2 2)) (kbin (w/amdv-frame kc2 0 2 2 (w/bytes-of (list 3)) nil)) (kbin (w/amdv-frame kc2 1 5 2 "" nil))
+                                  "{\"k\":\"close_sock\"}" "{\"k\":\"adv\",\"ms\":500}" (kbin (w/amdv-hello sid2 nh3 2)) (kbin (w/amdv-frame kc3 0 1 0 (w/bytes-of (list 7 7)) nil))))
+                dk (dev-act (list (kbin (w/amdv-hello sid1 nh1 2)) (kbin (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 1)) nil))
+                                  "{\"k\":\"busy\",\"v\":true}" "{\"k\":\"dlen\",\"v\":1}" (kbin (w/amdv-frame kc1 1 2 1 (w/bytes-of (list 2)) nil))
+                                  (kbin (w/amdv-frame kc1 2 2 2 (w/bytes-of (list 3)) nil)) (kbin (w/amdv-frame kc1 3 3 3 "boom" nil)) "{\"k\":\"busy\",\"v\":false}" "{\"k\":\"adv\",\"ms\":16}"))
+                dk (dev-act (list (kbin (w/amdv-hello sid1 nh1 2)) (kbin (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 1)) nil))
+                                  "{\"k\":\"busy\",\"v\":true}" "{\"k\":\"dlen\",\"v\":1}" (kbin (w/amdv-frame kc1 1 2 1 (w/bytes-of (list 2)) nil))
+                                  "{\"k\":\"close_sock\"}" "{\"k\":\"reconn\"}" (kbin (w/amdv-hello sid2 nh2 2))
+                                  (kbin (w/amdv-frame kc-bad 0 1 9 (w/bytes-of (list 6)) nil)) (kbin (w/amdv-hello sid2 nh2 2))
+                                  "{\"k\":\"reconn\"}" "{\"k\":\"busy\",\"v\":false}" "{\"k\":\"adv\",\"ms\":16}"
+                                  (kbin (w/amdv-hello sid1 nh3 2)) (kbin (w/amdv-frame kc3 0 2 2 (w/bytes-of (list 3)) nil))))
+                dk (dev-act (list (kbin (w/amdv-hello sid1 nh1 2)) (kbin (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 1)) nil))
+                                  (kbin (w/amdv-frame kc1 1 3 1 "boom" nil)) "{\"k\":\"close_sock\"}" "{\"k\":\"adv\",\"ms\":250}"
+                                  (kbin (w/amdv-hello sid1 nh2 2)) (kbin (w/amdv-frame kc2 0 5 1 "" nil))))
+                dk (dev-act (append (bad-reconn-steps bad-step 6 nil)
+                                    (list "{\"k\":\"open\"}" (kbin (w/amdv-hello sid1 nh1 2)) (kbin (w/amdv-frame kc1 0 5 0 "" nil)) "{\"k\":\"close_sock\"}" "{\"k\":\"reconn\"}"
+                                          "{\"k\":\"open\"}" "{\"k\":\"adv\",\"ms\":5000}" "{\"k\":\"reconn\"}"
+                                          (kbin (w/amdv-hello sid2 nh2 2)) "{\"k\":\"adv\",\"ms\":5000}" "{\"k\":\"reconn\"}"
+                                          (kbin (w/amdv-hello sid1 nh3 2)) (kbin (w/amdv-frame kc3 0 5 0 "" nil)) "{\"k\":\"adv\",\"ms\":60000}" "{\"k\":\"close_cl\"}"))))))
+           (d4a (at r 1)) (d4b (at r 3)) (d5 (at r 5)) (d6 (at r 7)) (d7 (at r 9)) (d8 (at r 11)) (d9 (at r 13)))
+      (w/t-sum (list
+        (progn (w/chk (and (fx= (len (j/jget-vec d4a "calls" (vec))) 3) (equal (str (at (j/jget-vec d4a "calls" (vec)) 0)) "hot_reload:3")
+                           (equal (str (at (j/jget-vec d4a "calls" (vec)) 1)) "delta:1.2.3") (j/jget-bool (at (j/jget-vec d4a "socks" (vec)) 0) "closed" nil)
+                           (j/jget-bool (at (j/jget-vec d4b "socks" (vec)) 0) "closed" nil) (fx= (len (j/jget-vec d4b "calls" (vec))) 0)) "keyed tagged+replay+forged") 1)
+        (let* ((a5-1 (w/amdv-auth-kc k1 nh2 (str (at (j/jget-vec (at (j/jget-vec d5 "socks" (vec)) 1) "sent" (vec)) 0))))
+               (a5-2 (w/amdv-auth-kc k1 nh3 (str (at (j/jget-vec (at (j/jget-vec d5 "socks" (vec)) 2) "sent" (vec)) 0)))))
+          (w/chk (and (at a5-1 0) (fx= (at a5-1 1) 1) (equal (at a5-1 2) (s/bytes-to-hex sid1))
+                      (at a5-2 0) (fx= (at a5-2 1) 2) (equal (at a5-2 2) (s/bytes-to-hex sid1))
+                      (equal (j/jget-str (j/jget-map d5 "st" (map)) "lastSeq" "") "0n")) "reconnect resume") 1)
+        (progn (w/chk (and (fx= (len (j/jget-vec d6 "calls" (vec))) 5) (equal (j/jget-str (j/jget-map d6 "st" (map)) "diag" "") "boom")) "busy queue+DIAG_ERR") 1)
+        (progn (w/chk (and (fx= (at (j/jget-vec d7 "rets" (vec)) 1) 500) (equal (j/jget-str (j/jget-map d7 "st" (map)) "lastSeq" "") "2n")) "unauth HELLO") 1)
+        (progn (w/chk (and (fx= (len (j/jget-vec d8 "errs" (vec))) 1) (fx= (at (j/jget-vec d8 "errs" (vec)) 0) 1)
+                           (equal (j/jget-str (j/jget-map d8 "st" (map)) "diag" "") "boom")) "DIAG_ERR resume") 1)
+        (progn (h/chk-ivec (j/jget-vec d9 "rets" (vec)) (list 250 500 1000 2000 4000 4000 250 500 1000) 0 "backoff")
+               (w/chk-eq-i (j/jget-int d9 "timersLen" -1) 0 "backoff timersLen") 1)) 0)))
+)
