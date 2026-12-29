@@ -32,7 +32,8 @@
           check-refute-axioms-ok? seal-lean-fuel seal-lean-fuel-native prune-lean-fuel-native diag-hits-target-error? diag-hit-snippet diag-hit-col-snippet
           diag-hit-spans-snippet sanitize-json-str
           parse-manifest extract-aln-imports filter-mutants suite-passed? suite-exit-code report->json
-          format-summary print-report slice-report->json slice-summary print-slice-report discover-lean run-mutant-suite)
+          format-summary print-report slice-report->json slice-summary print-slice-report discover-lean run-mutant-suite
+          resource-failure? proof-kill-snippet clean-control? kill-verdict witness-term? witness-list-error judge-mutant lean-env)
 
   ;; Single unique substring edit against a relative file ("" targets the suite source file).
   (struct MutantEdit (file str) (needle str) (repl str))
@@ -1561,6 +1562,172 @@
   (def diag-hits-target-error? ((diag str) (proof-file str) (lo i64) (hi i64)) -> bool
     (fx> (len (diag-hit-snippet diag proof-file lo hi)) 0))
 
+  ;; True iff lowercased line lo has the word `oom` outside a word or a path. A `.` or `/` before it marks a scratch path.
+  (def- line-oom? ((lo str) (from i64)) -> bool
+    (let* ((p (string-find lo "oom" from)) (q (fx+ p 3)) (n (len lo)))
+      (and (fx>= p 0)
+           (or (and (or (fx= p 0) (let ((c (byte lo (fx- p 1)))) (not (or (ident-byte? c nil) (fx= c 45) (fx= c 46) (fx= c 47)))))
+                    (or (fx>= q n) (let ((c (byte lo q))) (not (or (ident-byte? c nil) (fx= c 45) (fx= c 47))))))
+               (line-oom? lo q)))))
+  ;; Lean's note that it stops after `maxErrors` errors, on a lowercased line. It is no failure, because the errors before it stand.
+  (def- max-errors-note? ((lo str)) -> bool
+    (and (s/contains lo ": error: maximum number of errors (") (s/ends-with lo "; from option `maxerrors`) reached, exiting")))
+  ;; Failures of the checker instead of the proof: time, recursion, size, memory and signals, on lowercased text. A search for
+  ;; an instance fails with the same words when it reaches its size limit, so that failure is none either. The words are looked for in
+  ;; goals, too: a goal that has one cancels a real kill, which turns the suite red and never hides a survivor.
+  (def- resource-text? ((lo str)) -> bool
+    (or (line-timeout-poison? lo) (line-oom? lo 0)
+        (match-any? lo (list "timeout" "time limit exceeded" "maxrecdepth" "stack overflow" "excessive memory" "out of memory"
+                             "out-of-memory" "not enough memory" "cannot allocate memory" "memory limit" "memory exhausted"
+                             "bad_alloc" "oom-kill" "oomkill" "oom_kill" "oom killer" "oom_reaper" "interrupted" "abort"
+                             "segfault" "segmentation fault" "killed" "exceeds threshold" "exceeds the threshold" "thresholds reached"
+                             "exceeds maximum" "exceeded maximum" "exponent too large" "the kernel refused" "internal panic" "failed to synthesize") t)))
+  ;; All lines as one lowercased text with one space between them, because Lean breaks long messages, without the note above.
+  (def- joined-text ((lines (list str)) (acc (list str))) -> str
+    (if (null lines) (string-join (reverse acc) " ")
+      (let ((lo (s/trim (ascii-lower (car lines))))) (joined-text (cdr lines) (if (or (equal lo "") (max-errors-note? lo)) acc (cons lo acc))))))
+  ;; True iff a tactic failed without a reason, like a quiet `grind`: its diagnostics would name a limit. quiet holds from the
+  ;; line of such an error until the diagnostics come. The next message ends the search for them.
+  (def- quiet-failure? ((lines (list str)) (pfx str) (quiet bool)) -> bool
+    (if (null lines) quiet
+      (let ((lo (s/trim-right (ascii-lower (car lines)))))
+        (or (and quiet (or (s/starts-with lo "'") (not (eq (diag-hdr-kind (car lines) pfx) 'none))))
+            (quiet-failure? (cdr lines) pfx
+              (or (and (s/contains lo ": error: `") (s/ends-with lo "` failed"))
+                  (and quiet (not (s/starts-with lo "[grind] goal diagnostics")))))))))
+  ;; True iff the output of a check of proof-file reports a failure of the checker.
+  (def resource-failure? ((diag str) (proof-file str)) -> bool
+    (let ((lines (s/split-lines diag))) (or (resource-text? (joined-text lines nil)) (quiet-failure? lines (cat proof-file ":") nil))))
+  ;; True iff any line has `sorry` or `sorryAx` other than in an axiom report. A theorem that failed is reported with
+  ;; `sorryAx`, so those reports are left out up to their `]`. They may span lines, which start with a space then. A report
+  ;; without its `]` counts as `sorry`, because it could hide one. File names are read, too, on the safe side.
+  (def- stray-sorry? ((lines (list str)) (report bool)) -> bool
+    (if (null lines) report
+      (let* ((lo (ascii-lower (car lines))) (more (and report (s/starts-with lo " ")))
+             (at (cond (more 0) ((s/starts-with lo "'") (string-find lo "' depends on axioms: [" 0)) (t -1)))
+             (end (if (fx< at 0) -1 (bytes-find-byte lo at 93))))
+        (or (and report (not more))
+            (s/contains (cond ((fx< at 0) lo) ((fx< end 0) "") (t (sub lo end (len lo)))) "sorry")
+            (stray-sorry? (cdr lines) (and (fx>= at 0) (fx< end 0)))))))
+  ;; Strict rules give no credit for a proof error when any line, before or after it and inside or outside the target,
+  ;; reports a failure of the checker or `sorry`.
+  (def- strict-veto? ((diag str) (proof-file str)) -> bool
+    (or (resource-failure? diag proof-file) (stray-sorry? (s/split-lines diag) nil)))
+  ;; True iff any line reports an unknown identifier.
+  (def- any-unknown-ident? ((lines (list str))) -> bool
+    (and (pairp lines) (or (line-unknown-ident? (ascii-lower (car lines))) (any-unknown-ident? (cdr lines)))))
+  ;; Evidence that theorem thm lost its proof through a lemma: Lean reports it with `sorryAx`, which the clean proof never has,
+  ;; and there is a clean proof error in the file. An unknown name anywhere rejects this, since a name can be missing for
+  ;; reasons that say nothing about the mutant.
+  (def- tainted-snippet ((diag str) (proof-file str) (thm str)) -> str
+    (bind ((ok bool) (tbl (map str (list str)))) (parse-axioms-output diag)
+      (bind ((qok bool) (q str)) (match-target-qthm thm (map-keys tbl) "")
+        (if (not (and ok qok (member "sorryAx" (get-or tbl q nil)) (not (any-unknown-ident? (s/split-lines diag))))) ""
+          (let ((sn (diag-hit-col-snippet diag proof-file (make-ThmSpan 1 -1 999999999 -1)))) (if (equal sn "") "" (cat "through a lemma that failed: " sn)))))))
+  ;; The diagnostic that kills a mutant of theorem thm, or "". Lean must reject the proof with exit status 1 and a clean error
+  ;; in span sp of the theorem. Rule 'span asks for no more, 'strict also applies `strict-veto?`, and 'strict-tainted accepts
+  ;; besides the theorem itself a lemma that it needs.
+  (def proof-kill-snippet ((rc i64) (diag str) (proof-file str) (sp ThmSpan) (thm str) (rule sym)) -> str
+    (if (or (not (fx= rc 1)) (and (not (eq rule 'span)) (strict-veto? diag proof-file))) ""
+      (let ((sn (diag-hit-col-snippet diag proof-file sp)))
+        (if (and (equal sn "") (eq rule 'strict-tainted)) (tainted-snippet diag proof-file thm) sn))))
+
+  ;; Why a mutant does not count as killed, or "" if it does. direct and lemma are its evidence under the rules 'strict and
+  ;; 'strict-tainted. A proof script can break on an equal program, so a kill that comes only through a lemma needs a witness:
+  ;; the suite lists the mutant with a call and its value, and witness is "" when the kernel has proved that the call has this
+  ;; value in the clean code and another one in the mutant. The list has to be exact, so a listed mutant that dies in its target
+  ;; fails. The call should be one that a user of the module can make, but only the reader of the list can see that.
+  (def kill-verdict ((direct str) (lemma str) (listed bool) (witness str)) -> str
+    (cond ((not (equal direct "")) (if listed "is killed in its target, so its witness must be removed" ""))
+          ((equal lemma "") "has no clean proof error in its target or in a lemma that the target needs")
+          ((not listed) "is killed only through a lemma and has no witness")
+          (t witness)))
+  ;; True iff every word in text[i..n) may stand in a witness: a number or, in a call, any function of a checked module, also a
+  ;; private one, `true`, `false` or `List.replicate`. So no word can be a keyword of Lean.
+  (def- witness-words? ((text str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte text i)))
+        (if (not (or (ident-byte? c nil) (fx= c 46)))
+          (witness-words? text (fx+ i 1) n)
+          (let* ((e (scan-ident-end text i n))
+                 (w (sub text i e)))
+            (and
+              (or (scan-seg? w 0 (len w) 'digit)
+                (member w (list "true" "false" "List.replicate"))
+                (and (scan-seg? w 0 (len w) 'ident) (s/contains w "_checked_") (s/ends-with w "_typed")))
+              (witness-words? text e n)))))))
+  ;; True iff text[i..n) has only words, spaces, commas, `+`, a `-` before a digit, and brackets that close in order. open is the
+  ;; stack of closing brackets that are still due.
+  (def- witness-shape? ((text str) (i i64) (n i64) (open (list i64))) -> bool
+    (if (fx>= i n) (null open)
+      (let ((c (byte text i)))
+        (cond
+          ((fx= c 40) (witness-shape? text (fx+ i 1) n (cons 41 open)))
+          ((fx= c 91) (witness-shape? text (fx+ i 1) n (cons 93 open)))
+          ((or (fx= c 41) (fx= c 93)) (and (pairp open) (fx= c (car open)) (witness-shape? text (fx+ i 1) n (cdr open))))
+          ((fx= c 45) (and (fx< (fx+ i 1) n) (fx>= (byte text (fx+ i 1)) 48) (fx<= (byte text (fx+ i 1)) 57) (witness-shape? text (fx+ i 1) n open)))
+          (t (and (or (ident-byte? c nil) (fx= c 32) (fx= c 43) (fx= c 44) (fx= c 46)) (witness-shape? text (fx+ i 1) n open)))))))
+  ;; True iff every text in xs is a number, with spaces before it and a `-` or not.
+  (def- all-numbers? ((xs (list str))) -> bool
+    (or (null xs)
+        (let* ((x (s/trim-left (car xs))) (i (if (s/starts-with x "-") 1 0)))
+          (and (fx> (len x) i) (scan-seg? x i (len x) 'digit) (all-numbers? (cdr xs))))))
+  ;; True iff text is a closed term that may stand in a witness. A value is a number or a list of numbers.
+  (def witness-term? ((text str) (value bool)) -> bool
+    (let ((n (len text)))
+      (and (fx> n 0) (witness-shape? text 0 n nil)
+           (cond ((not value) (witness-words? text 0 n)) ((equal text "[]") t)
+                 ((s/starts-with text "[") (all-numbers? (s/split-str (sub text 1 (fx- n 1)) ",")))
+                 (t (all-numbers? (list text)))))))
+  ;; Statement of a witness as Lean prints it: the call has the value, or with differs has not. Both are names, because Lean
+  ;; breaks a long value over several lines.
+  (def- witness-statement ((differs bool)) -> str
+    (if differs "decide (mutant_call = mutant_value) = false" "mutant_call = mutant_value"))
+  ;; Lean file in which the kernel proves that statement for the code in module mod, and prints what it proved.
+  (def- witness-file ((mod str) (call str) (value str) (differs bool)) -> str
+    (cat "import AlienTypedPrelude\nimport " mod "\nopen AlienPrelude " mod "\ndef mutant_call := (" call ")\n"
+         "def mutant_value : type_of% mutant_call := " value "\ntheorem mutant_witness : " (witness-statement differs) " := by decide +kernel\n#check @mutant_witness\n#print axioms mutant_witness\n"))
+  ;; Rows of a witness list are (id call value), and those of the catalog ms start with the id. Returns the first problem, or "".
+  (def witness-list-error ((ws (list (list str))) (ms (list (list str))) (seen (list str))) -> str
+    (if (null ws) ""
+      (let ((w (car ws)))
+        (cond ((not (fx= (len w) 3)) "a witness needs an id, a call and a value")
+              ((null (find-witness ms (car w))) (cat "witness for an unknown mutant: " (car w)))
+              ((member (car w) seen) (cat "second witness for mutant " (car w)))
+              ((not (and (witness-term? (nth 1 w) nil) (witness-term? (nth 2 w) t))) (cat "a call or value that is no plain term in the witness of " (car w)))
+              (t (witness-list-error (cdr ws) ms (cons (car w) seen)))))))
+  ;; Row of mutant id in a witness list or a catalog, or nil.
+  (def- find-witness ((ws (list (list str))) (id str)) -> (list str)
+    (cond ((null ws) nil) ((equal (car (car ws)) id) (car ws)) (t (find-witness (cdr ws) id))))
+  ;; Let Lean check witness w against the extraction in path. Returns "" when the kernel accepts it, and Lean prints exactly the
+  ;; statement that was meant.
+  (def- run-witness ((lean str) (path str) (file str) (mod str) (w (list str)) (differs bool)) -> str (!fs !exec !try)
+    (cond
+      ((not (and (witness-term? (nth 1 w) nil) (witness-term? (nth 2 w) t))) "has a witness that is no plain term")
+      ((not (sh/write-atomic file (witness-file mod (nth 1 w) (nth 2 w) differs) 420)) (cat "cannot write " file))
+      (t
+       (let* ((r (sh/exec-timeout 300 (lean-env path) (list lean "-DwarningAsError=true" file) "")) (out (cat (at r 1) (at r 2))))
+         (if (and (fx= (at r 0) 0) (check-refute-axioms-ok? out (list "mutant_witness"))
+                  (member (cat "mutant_witness : " (witness-statement differs)) (s/split-lines out))) ""
+           (cat "has a witness that is not true for the " (if differs "mutated" "clean") " code: " (s/trim out)))))))
+  ;; Judge mutant id from Lean's status and output, as `(values evidence problem)`: it counts as killed iff problem is "".
+  ;; base has the clean extraction of module mod, and mdir the mutant's one in mdir/olean. ws is the suite's witness list.
+  (def judge-mutant ((lean str) (base str) (mdir str) (mod str) (proof-file str) (sp ThmSpan) (thm str) (id str) (rc i64) (diag str)
+                     (ws (list (list str)))) -> (values str str) (!fs !exec !try)
+    (let* ((direct (proof-kill-snippet rc diag proof-file sp thm 'strict))
+           (lemma (if (equal direct "") (proof-kill-snippet rc diag proof-file sp thm 'strict-tainted) ""))
+           (w (find-witness ws id))
+           (e1 (if (or (equal lemma "") (null w)) ""
+                 (run-witness lean base (sh/path-join mdir "WitnessClean.lean") mod w nil)))
+           (e2 (if (or (equal lemma "") (null w) (not (equal e1 ""))) e1
+                 (run-witness lean (cat (sh/path-join mdir "olean") ":" base) (sh/path-join mdir "WitnessMutant.lean") mod w t))))
+      (values (if (equal direct "") lemma direct) (kill-verdict direct lemma (pairp w) e2))))
+  ;; True iff Lean accepted the clean proof without a warning or `sorry`, which a file can hide from the exit status.
+  (def clean-control? ((rc i64) (out str)) -> bool (and (fx= rc 0) (not (ctrl-has-sorry-or-warn? out))))
+  ;; Environment of every Lean process: where it finds modules, and system messages in English, because the rules read them.
+  (def lean-env ((path str)) -> (list (pair str str)) (list (cons "LEAN_PATH" path) (cons "LC_ALL" "C")))
+
   ;; True iff every byte of id is in `[A-Za-z0-9._-]` (forbids colons splitting LEAN_PATH and path separators) (Sol M5).
   (def- safe-id-bytes? ((id str) (i i64) (n i64)) -> bool
     (if (fx>= i n) (fx> n 0)
@@ -2010,7 +2177,7 @@
                        (append (MutantSuite-expand-args suite) (list "--file" entry "--lib-dir" clib "--out" cexp))) ""))
                  (r2 (if (fx= (at r1 0) 0) (sh/exec-timeout 120 nil (append (list (RunCtx-alen ctx) "--file" cexp "--roots" r
                        "--module" emod) (append (extract-cli-args (MutantSuite-extract-args suite)) (list "--out" cext))) "") r1))
-                 (r3 (if (fx= (at r2 0) 0) (sh/exec-timeout 300 (list (cons "LEAN_PATH" (cat rdir ":" base)))
+                 (r3 (if (fx= (at r2 0) 0) (sh/exec-timeout 300 (lean-env (cat rdir ":" base))
                        (append (list (RunCtx-lean ctx) "-R" rdir) (append largs (list "-o" cole cext))) "") r2))
                  (out3 (cat (at r3 1) (at r3 2))))
             (if (or (not (fx= (at r3 0) 0)) (ctrl-has-sorry-or-warn? out3))
@@ -2060,7 +2227,7 @@
   ;; Compile proof file + `#print axioms` for targeted theorems against `lp-dir:base` requiring rc=0, zero warnings/sorry, and standard axioms only.
   (def- run-ctrl-proof-check ((ctx RunCtx) (lp-dir str) (cpath str) (qthms (list str)) (lbl str)) -> (values bool str) (!fs-ro !exec !try)
     (let* ((slargs (strict-lean-args (MutantSuite-lean-args (RunCtx-suite ctx))))
-           (res (sh/exec-timeout 300 (list (cons "LEAN_PATH" (cat lp-dir ":" (RunCtx-base ctx))))
+           (res (sh/exec-timeout 300 (lean-env (cat lp-dir ":" (RunCtx-base ctx)))
                   (append (list (RunCtx-lean ctx)) (append slargs (list cpath))) ""))
            (out (cat (at res 1) (at res 2))))
       (if (and (fx= (at res 0) 0) (not (ctrl-has-sorry-or-warn? out))
@@ -2079,7 +2246,7 @@
                (pext (sh/path-join pdir (cat emod ".lean")))
                (pole (sh/path-join pdir (cat emod ".olean"))))
           (if (not (and (sh/mkdir-p pdir) (sh/write-atomic pext pruned 420))) (make-PrunedCtrl nil nil)
-            (let* ((res (sh/exec-timeout 300 (list (cons "LEAN_PATH" (RunCtx-base ctx)))
+            (let* ((res (sh/exec-timeout 300 (lean-env (RunCtx-base ctx))
                           (append (list (RunCtx-lean ctx) "-R" pdir) (append largs (list "-o" pole pext))) ""))
                    (out (cat (at res 1) (at res 2))))
               (if (not (and (fx= (at res 0) 0) (not (ctrl-has-sorry-or-warn? out)))) (make-PrunedCtrl nil nil)
@@ -2120,7 +2287,7 @@
                                       (sole (sh/path-join sdir (cat emod ".olean"))))
                                  (if (not (and (sh/mkdir-p sdir) (sh/write-atomic sext new 420)))
                                    (values nil pruned "write sealed AlienNative positive control extraction failed")
-                                   (let* ((sres (sh/exec-timeout 300 (list (cons "LEAN_PATH" (RunCtx-base ctx)))
+                                   (let* ((sres (sh/exec-timeout 300 (lean-env (RunCtx-base ctx))
                                                   (append (list (RunCtx-lean ctx) "-R" sdir) (append largs (list "-o" sole sext))) ""))
                                           (sout (cat (at sres 1) (at sres 2))))
                                      (if (not (and (fx= (at sres 0) 0) (not (ctrl-has-sorry-or-warn? sout))))
@@ -2156,7 +2323,7 @@
              (r0 (MutantSpec-roots sp)) (r (if (fx> (len r0) 0) r0 (RunCtx-roots ctx)))
              (rdir (get-or rdirs r "")) (slargs (lean-par-args (strict-lean-args (MutantSuite-lean-args suite)) jw))
              (sub-o (sh/path-join odir (cat "o" (str idx) "_" id))) (opath (sh/path-join sub-o "Oracle.lean"))
-             (lp (list (cons "LEAN_PATH" (cat rdir ":" (RunCtx-base ctx)))))
+             (lp (lean-env (cat rdir ":" (RunCtx-base ctx))))
              (has-ref (fx> (len (MutantSpec-refute sp)) 0))
              (sub-r (sh/path-join odir (cat "r" (str idx) "_" id))) (rpath (sh/path-join sub-r "Refute.lean"))
              (rbody (if has-ref (cat (MutantSuite-oracle-prefix suite) "\n" (MutantSpec-refute sp) "\n") "")))
@@ -2221,7 +2388,7 @@
   (def- compile-prelude-mods ((ctx RunCtx) (pdir str) (base str) (largs (list str)) (mods (list (pair str str)))) -> (values bool str) (!fs-ro !exec !try)
     (if (null mods) (values t "")
       (let* ((nm (car (car mods))) (src (cdr (car mods)))
-             (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" base))
+             (r (sh/exec-timeout 300 (lean-env base)
                   (append (list (RunCtx-lean ctx) "-R" pdir) (append largs (list "-o" (sh/path-join base (cat nm ".olean")) src))) ""))
              (out (cat (at r 1) (at r 2))))
         (if (and (fx= (at r 0) 0) (not (ctrl-has-sorry-or-warn? out)))
@@ -2243,7 +2410,7 @@
                     (sole (sh/path-join sdir (cat emod ".olean"))))
                (if (not (and (sh/mkdir-p sdir) (sh/write-atomic sext new 420)))
                  (values nil sdirs "write sealed positive control extraction failed")
-                 (let* ((res (sh/exec-timeout 300 (list (cons "LEAN_PATH" (RunCtx-base ctx)))
+                 (let* ((res (sh/exec-timeout 300 (lean-env (RunCtx-base ctx))
                                (append (list (RunCtx-lean ctx) "-R" sdir) (append largs (list "-o" sole sext))) ""))
                         (out (cat (at res 1) (at res 2))))
                    (if (and (fx= (at res 0) 0) (not (ctrl-has-sorry-or-warn? out)))
@@ -2261,7 +2428,7 @@
           (let* ((sdir (get-or sdirs r ""))
                  (slargs (lean-par-args (strict-lean-args (MutantSuite-lean-args suite)) jw))
                  (opath (sh/path-join (sh/path-join odir (cat "o" (str idx) "_" id)) "Oracle.lean"))
-                 (lp (list (cons "LEAN_PATH" (cat sdir ":" (RunCtx-base ctx)))))
+                 (lp (lean-env (cat sdir ":" (RunCtx-base ctx))))
                  (sj (vec id (append (list (RunCtx-lean ctx)) (append slargs (list opath))) lp nil 300)))
             (build-sealed-ctrl-oracle-jobs ctx jw odir sdirs (cdr ms) (cdr ometa) (fx+ idx 1)
               (cons sj sjobs) (cons id sids) (cons thms smeta)))))))
@@ -2375,11 +2542,11 @@
       (let* ((suite (RunCtx-suite ctx)) (p (car preps)) (id (MutantSpec-id (PrepItem-spec p)))
              (mdir (PrepItem-mdir p)) (moln (PrepItem-moln p)) (emod (MutantSuite-extracted-mod suite))
              (exp (sh/path-join mdir (cat emod ".expanded.aln"))) (ext (sh/path-join mdir (cat emod ".lean")))
-             (oln (sh/path-join moln (cat emod ".olean"))) (lp (list (cons "LEAN_PATH" (cat moln ":" (RunCtx-base ctx)))))
+             (oln (sh/path-join moln (cat emod ".olean"))) (lp (lean-env (cat moln ":" (RunCtx-base ctx))))
              (sdir (sh/path-join mdir "sealed")) (sext (sh/path-join sdir (cat emod ".lean")))
-             (soln (sh/path-join sdir (cat emod ".olean"))) (slp (list (cons "LEAN_PATH" (cat sdir ":" (RunCtx-base ctx)))))
+             (soln (sh/path-join sdir (cat emod ".olean"))) (slp (lean-env (cat sdir ":" (RunCtx-base ctx))))
              (pdir (sh/path-join mdir "pruned_native")) (pext (sh/path-join pdir (cat emod ".lean")))
-             (poln (sh/path-join pdir (cat emod ".olean"))) (plp (list (cons "LEAN_PATH" (cat pdir ":" (RunCtx-base ctx)))))
+             (poln (sh/path-join pdir (cat emod ".olean"))) (plp (lean-env (cat pdir ":" (RunCtx-base ctx))))
              (largs (MutantSuite-lean-args suite)) (slargs (lean-par-args (strict-lean-args largs) jw)) (lb (RunCtx-lean ctx))
              (job (cond
                     ((eq kind 'expand) (vec id (append (list (RunCtx-alien ctx) "--expand-macros") (append (MutantSuite-expand-args suite)
@@ -2390,12 +2557,12 @@
                     ((eq kind 'proof) (vec id (append (list lb) (append slargs (list (PrepItem-proof-path p)))) lp nil 300))
                     ((eq kind 'sealed-olean)
                      (vec id (append (list lb "-R" sdir) (append slargs (list "-o" soln sext)))
-                          (list (cons "LEAN_PATH" (RunCtx-base ctx))) nil 300))
+                          (lean-env (RunCtx-base ctx)) nil 300))
                     ((eq kind 'sealed-refute)
                      (vec id (append (list lb) (append slargs (list (sh/path-join mdir "Refute.lean")))) slp nil 300))
                     ((eq kind 'pruned-olean)
                      (vec id (append (list lb "-R" pdir) (append slargs (list "-o" poln pext)))
-                          (list (cons "LEAN_PATH" (RunCtx-base ctx))) nil 300))
+                          (lean-env (RunCtx-base ctx)) nil 300))
                     ((eq kind 'pruned-proof)
                      (vec id (append (list lb) (append slargs (list (PrepItem-proof-path p)))) plp nil 300))
                     (t (vec id (append (list lb) (append slargs (list (sh/path-join mdir "Refute.lean")))) lp nil 300)))))

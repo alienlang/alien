@@ -1609,10 +1609,11 @@ theorem mp4_encode_min_into_canary_preservation_universal
         exact hz.2 j hj (by omega)
       . intro _ hchk
         have hbounds : 0 <= wp /\ wp + 152 + mdat_len <= aU8VecLenTyped dst := by
+          clear hc hz hz1 hd3_len hcopy_eq hftyp_len hmoov_len hftyp_out hmoov_out
           unfold mp4_checked_mp4_encode_min_check_typed at hchk; grind
         refine And.intro ?_ ?_
         . intro i hi0 hi1
-          exact hc.2.2 (by omega) (by rw [hd3_len]; omega) i hi0 hi1 (by omega)
+          with_reducible exact hc.2.2 (by omega) (by rw [hd3_len]; omega) i hi0 hi1 (by omega)
         . have hout140 : forall d : Int, 0 <= d -> d < 4 ->
               mp4_checked_get_u8_typed (mp4_checked_copy_u8_loop_typed
                 (mp4_checked_put_be32_typed (mp4_checked_put_be32_typed

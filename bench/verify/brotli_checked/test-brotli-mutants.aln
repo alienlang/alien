@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; Real-production mutant testing + 500,000-iteration decorrelated property fuzzer
 ;;; + 10,000-iteration raw random-byte robustness sweep for `lib/brotli_checked.aln`
 ;;; (RFC 7932 Brotli WBITS, meta-block framing, decompression-bomb anti-CVE checked
@@ -36,6 +36,7 @@
 (import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
+(import verify_mutants :as vm)
 (import brotli_checked :as br)
 
 ;; ============================================================================
@@ -105,106 +106,14 @@
   (let ((sp (get idx target-thm)))
     (if (null sp) (cons -1 -1) sp)))
 
-;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
-(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i (len s))
-    (if seen acc -1)
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t -1)))))
-
-;; True for lowercased ASCII bytes that extend a word or filesystem path segment on the left.
-(def- oom-left-char? ((c i64)) -> bool
-  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))
-      (fx= c 46) (fx= c 95) (fx= c 45) (fx= c 47)))
-
-;; True for lowercased ASCII bytes that extend a word or filesystem path segment on the right (drops `.`).
-(def- oom-right-char? ((c i64)) -> bool
-  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))
-      (fx= c 95) (fx= c 45) (fx= c 47)))
-
-;; Match standalone ASCII `oom` when left byte is not in `[a-z0-9._-/]` and right byte is not in `[a-z0-9_-/]`.
-(def- standalone-oom? ((lc str) (i i64)) -> bool
-  (let* ((p (string-find lc "oom" i)) (q (fx+ p 3)))
-    (and (fx>= p 0)
-         (or (and (or (fx= p 0) (not (oom-left-char? (byte lc (fx- p 1)))))
-                  (or (fx>= q (len lc)) (not (oom-right-char? (byte lc q)))))
-             (standalone-oom? lc q)))))
-
-;; True when a diagnostic block reports Lean resource/heartbeat exhaustion rather than a semantic proof refutation.
-(def- diag-is-resource-err? ((txt str)) -> bool
-  (let ((lc (string-downcase txt)))
-    (or (standalone-oom? lc 0)
-        (s/contains lc "heartbeat") (s/contains lc "timeout") (s/contains lc "time limit exceeded")
-        (s/contains lc "stack overflow") (s/contains lc "deep recursion") (s/contains lc "maxrecdepth")
-        (s/contains lc "maximum recursion") (s/contains lc "excessive memory") (s/contains lc "out of memory")
-        (s/contains lc "out-of-memory") (s/contains lc "oom-kill") (s/contains lc "oomkill")
-        (s/contains lc "oom_kill") (s/contains lc "oom killer") (s/contains lc "oom_reaper")
-        (s/contains lc "fatal error: oom") (s/contains lc "killed")
-        (s/contains lc "not enough memory") (s/contains lc "memory exhausted") (s/contains lc "memory limit")
-        (s/contains lc "bad_alloc") (s/contains lc "interrupted") (s/contains lc "abort")
-        (s/contains lc "unknown module") (s/contains lc "no such file"))))
-
-;; True when line starts a new Lean diagnostic header for proof-file (`pfx`).
-(def- is-diag-hdr? ((ln str) (pfx str)) -> bool
-  (and (s/starts-with ln pfx)
-       (or (fx>= (string-find ln ": error:" 0) 0)
-           (fx>= (string-find ln ": warning:" 0) 0)
-           (fx>= (string-find ln ": info:" 0) 0))))
-
-;; Group multi-line Lean diagnostics for proof-file into `(cons line-no full-block-text)` entries in O(n) time.
-(def- collect-diag-blocks-loop ((lines (list str)) (pfx str) (cur-line i64) (cur-rev (list str))
-                                (acc (list (pair i64 str)))) -> (list (pair i64 str))
-  (if (null lines)
-    (let ((acc1 (if (fx>= cur-line 0) (cons (cons cur-line (string-join (reverse cur-rev) "\n")) acc) acc)))
-      (reverse acc1))
-    (let ((ln (car lines)))
-      (cond
-        ((is-diag-hdr? ln pfx)
-         (let ((acc1 (if (fx>= cur-line 0) (cons (cons cur-line (string-join (reverse cur-rev) "\n")) acc) acc))
-               (lno (parse-uint ln (len pfx) 0 nil)))
-           (collect-diag-blocks-loop (cdr lines) pfx lno (list ln) acc1)))
-        ((s/starts-with ln "'BrotliCheckedProof.")
-         (let ((acc1 (if (fx>= cur-line 0) (cons (cons cur-line (string-join (reverse cur-rev) "\n")) acc) acc)))
-           (collect-diag-blocks-loop (cdr lines) pfx -1 nil acc1)))
-        ((fx>= cur-line 0)
-         (collect-diag-blocks-loop (cdr lines) pfx cur-line (cons ln cur-rev) acc))
-        (t
-         (collect-diag-blocks-loop (cdr lines) pfx cur-line cur-rev acc))))))
-
-;; Parse Lean output lines into per-diagnostic `(line-no . full-block)` records for proof-file.
-(def- collect-diag-blocks ((lines (list str)) (pfx str)) -> (list (pair i64 str))
-  (collect-diag-blocks-loop lines pfx -1 nil nil))
-
-;; After the global resource check, exclude linter noise and both spellings of Lean placeholder diagnostics.
-(def- block-is-substantive-err? ((blk str)) -> bool
-  (and (fx>= (string-find blk ": error:" 0) 0)
-       (fx< (string-find blk "linter." 0) 0)
-       (fx< (string-find blk "unused" 0) 0)
-       (not (s/contains blk "declaration uses 'sorry'"))
-       (not (s/contains blk "declaration uses `sorry`"))
-       (not (s/contains blk "sorryAx"))))
-
-;; True when any parsed diagnostic block reports a substantive proof error inside [lo, hi] of proof-file.
-(def- blocks-hit-target-substantive? ((blks (list (pair i64 str))) (lo i64) (hi i64)) -> bool
-  (if (null blks)
-    nil
-    (let* ((b (car blks))
-           (lno (car b))
-           (txt (cdr b)))
-      (if (and (fx>= lno lo) (fx<= lno hi) (block-is-substantive-err? txt))
-        t
-        (blocks-hit-target-substantive? (cdr blks) lo hi)))))
-
 ;; Classify both streams before matching spans: 0 direct kill, 1 wrong exit, 2 resource, 3 no proof error.
 (def- classify-proof ((rc i64) (diag str) (pfx str) (lo i64) (hi i64)) -> i64
-  (cond
-    ((or (fx= rc 124) (diag-is-resource-err? diag)) 2)
-    ((not (fx= rc 1)) 1)
-    ((blocks-hit-target-substantive? (collect-diag-blocks (s/split-lines diag) pfx) lo hi) 0)
-    (t 3)))
+  (let ((file (sub pfx 0 (fx- (len pfx) 1))))
+    (cond
+      ((or (fx= rc 124) (vm/resource-failure? diag file)) 2)
+      ((not (fx= rc 1)) 1)
+      ((equal "" (vm/proof-kill-snippet rc diag file (vm/make-ThmSpan lo -1 hi -1) "" 'strict)) 3)
+      (t 0))))
 
 ;; Reject every OOM marker whether on stdout (before) or stderr (after) an in-span proof error.
 (def- oom-rejects? ((xs (list str)) (hit str) (pfx str)) -> bool
@@ -251,6 +160,7 @@
          (fx= (classify-proof 1 (cat "Stack overflow\n" hit) p 10 15) 2)
          (fx= (classify-proof 1 (cat hit "Other.lean:99:1: error: deep recursion") p 10 15) 2)
          (fx= (classify-proof 1 (cat hit "maxRecDepth") p 10 15) 2)
+         (fx= (classify-proof 1 (cat hit p "13:3: error: `simp` failed: maximum number of steps exceeded") p 10 15) 2)
          (fx= (classify-proof 1 (cat hit "maximum recursion") p 10 15) 2)
          (fx= (classify-proof 1 (cat hit "maxHeartbeats") p 10 15) 2)
          (fx= (classify-proof 1 (cat hit "TIMEOUT") p 10 15) 2)
@@ -1304,23 +1214,23 @@
 ;; Build AlienPrelude.olean + AlienTypedPrelude.olean + unmutated BrotliCheckedExtracted.olean
 ;; once per run and verify BrotliCheckedProof.lean compiles cleanly.
 (def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
                                 "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
          (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+               (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
                                   "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
                                   "bench/verify/AlienTypedPrelude.lean") "")
                r0))
          (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+               (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
                                   "-o" (sh/path-join base-dir "BrotliCheckedExtracted.olean")
                                   "bench/verify/brotli_checked/BrotliCheckedExtracted.lean") "")
                r1))
          (r3 (if (fx= (at r2 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+               (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
                                   proof-file) "")
                r2)))
-    (if (fx= (at r3 0) 0)
+    (if (vm/clean-control? (at r3 0) (cat (at r3 1) (at r3 2)))
       (progn (print "[PASS] positive control: unmutated BrotliCheckedProof.lean compiles cleanly") t)
       (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
 
@@ -1363,7 +1273,7 @@
            (expanded (sh/path-join mdir "BrotliCheckedExtracted.expanded.aln"))
            (ext-lean (sh/path-join mdir "BrotliCheckedExtracted.lean"))
            (ext-oln (sh/path-join moln "BrotliCheckedExtracted.olean"))
-           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (lp (vm/lean-env (cat moln ":" base-dir)))
            (spec (cond
                    ((fx= phase 0)
                     (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))

@@ -422,6 +422,157 @@
                     (fx= (run (list "--fuzz-only" "--shard" "0" "--shards" "2")) 2) (fx= (run (list "--mutants-only" "--shard" "0")) 2))))
       (if ok (test-conflicts (cdr runners)) (progn (print-err (cat (car (car runners)) ": conflicting options accepted")) nil)))))
 
+;; An error in the target theorem at lines 5 to 6 counts, and no longer does with `bad` before it, after it or below it.
+(def- vetoes? ((bads (list str))) -> bool !io
+  (or (null bads)
+      (let* ((sp (vm/make-ThmSpan 5 -1 6 -1)) (hit "P:5:1: error: unsolved goals\n") (bad (car bads))
+             (kills (lambda ((diag str)) -> bool (not (equal "" (vm/proof-kill-snippet 1 diag "P" sp "a" 'strict-tainted))))))
+        (if (or (funcall kills (cat hit bad)) (funcall kills (cat bad "\n" hit)) (funcall kills (cat hit "  " bad "\n"))
+                (funcall kills (cat hit "P:93:1: error: " bad "\n")) (funcall kills (cat "P:93:1: error: " bad "\n" hit)))
+          (progn (print-err (cat "strict kill rule accepted: " bad)) nil)
+          (vetoes? (cdr bads))))))
+
+;; Only exit status 1 is a proof error.
+(def- rejects-status? ((rcs (list i64))) -> bool
+  (or (null rcs) (and (equal "" (vm/proof-kill-snippet (car rcs) "P:5:1: error: unsolved goals" "P" (vm/make-ThmSpan 5 -1 6 -1) "a" 'strict))
+                      (rejects-status? (cdr rcs)))))
+
+;; Outputs that are a kill (want is t) or are none under a rule, for a target `a` at lines 5 to 6.
+(def- judged? ((rule sym) (want bool) (diags (list str))) -> bool !io
+  (or (null diags)
+      (if (eq want (not (equal "" (vm/proof-kill-snippet 1 (car diags) "P" (vm/make-ThmSpan 5 -1 6 -1) "a" rule)))) (judged? rule want (cdr diags))
+        (progn (print-err (cat "kill rule " (str rule) " misjudged: " (car diags))) nil))))
+
+;; Controls for the strict kill rules of `proof-kill-snippet`.
+(def- strict-controls? () -> bool !io
+  (let ((hit "P:5:1: error: unsolved goals\n"))
+    (and (rejects-status? (list -1 0 2 124 134 137 139 255))
+         (vetoes? (list "deep recursion" "maxRecDepth" "maximum recursion" "heartbeat" "maxHeartbeats" "TIMEOUT"
+                        "Timed out" "time limit exceeded" "maximum number of steps"
+                        "maximum number of heartbeats (200000) has been reached" "excessive memory" "Stack overflow"
+                        "Out of memory" "out-of-memory" "std::bad_alloc" "Cannot allocate memory"
+                        "Memory limit exceeded" "memory exhausted" "Not enough memory" "Interrupted" "Aborting"
+                        "Aborted" "Segfault" "Segmentation fault (core dumped)" "Killed" "OOM" "OOM." "(oom)" ": oom"
+                        "oom: killed" "oom!" "oom-kill:constraint=x" "OOMKilled" "oom-killer" "oom_kill" "oom killer"
+                        "oom_reaper: reaped process 123 (lean)" "fatal error: oom" "Built /tmp/x.ihkOOM/out_bin OOM"
+                        "sorryAx" "declaration uses 'sorry'" "declaration uses `sorry`" "declaration uses\n  `sorry`"
+                        "unknown module" "no such file" "maximum term generation" "recursion limit" "step limit" "round limit"
+                        "iteration limit" "depth limit" "search limit" "depth exceeded" "fuel exhausted" "[limits] Thresholds reached"
+                        "ring polynomial degree 7 exceeds threshold `(ringMaxDegree := 7)`" "exponent 300 exceeds the threshold 256"
+                        "(kernel) the kernel refused to evaluate `Nat.pow` because its second argument does not fit in a 32-bit unsigned integer"
+                        "INTERNAL PANIC: Nat.shiftl exponent is too big" "`x` exceeds maximum offset `3`" "body exceeded maximum size of 3" "exponent too large" "Backtrack exceeded the recursion limit"
+                        "P.lean:9:1: error(lean.synthInstanceFailed): failed to synthesize instance of type class"
+                        "P.lean:9:1: error: `grind` failed" "P.lean:9:1: error: `finish` failed\ncase grind\nx : Nat" "`simp` failed: maximum number of\n  steps exceeded" "`simp` failed: maximum\n  number\n\n  of\n  steps exceeded" "P.lean:9:1: error: failed to synthesize\n  Decidable (mkP 10)"
+                        "P.lean:9:1: error: `grind` failed\ncase grind\nP.lean:9:2: error: `grind` failed\n[grind] Goal diagnostics"
+                        "P.lean:9:1: error: `grind` failed\ncase grind\nP.lean:9:2: error: x\n[grind] Goal diagnostics"
+                        "P.lean:9:1: error: `grind` failed\n'T.b' depends on axioms: [propext]\n[grind] Goal diagnostics"))
+         (judged? 'strict t (list hit "P:6:20: error(lean.typeMismatch): mismatch" (cat hit "Built /tmp/x.ihkOOM/out_bin") (cat "Built /tmp/x.OOM.bin\n" hit)
+                          (cat "OOM123\n" hit) (cat hit "  hroom zoom") (cat hit "  oom/x x/oom oom_x")
+                          (cat hit "P.lean:9:1: error: `grind` failed\ncase grind\nx : Nat\n[grind] Goal diagnostics\n  [facts] x")
+                          (cat hit "P:99:1: error: maximum number of errors (100; from option `maxErrors`) reached, exiting\n") (cat hit "P:9:1: error: maximum number of errors (2; from option `maxErrors`) reached, exiting")
+                          (cat hit "'T.a' depends on axioms: [propext, sorryAx]") (cat hit "'T.a' depends on axioms: [propext,\n sorryAx,\n Quot.sound]")))
+         (judged? 'strict nil (list "" "P:4:1: error: unsolved goals" "P:7:1: error: unsolved goals" "Q:5:1: error: unsolved goals"
+                            "P:5:1: warning: example: error: text" "P:5:1: info: example: error: text" "P:5:: error: text" "P:5:1x: error: text"
+                            "P:5:1: error: unused variable `x`\n\nNote: This linter can be disabled"
+                            (cat hit "'T.a' depends on axioms: [propext]\n  sorryAx") (cat hit "'T.a' depends on axioms: [propext,\n Quot.sound]\nsorryAx")
+                            (cat hit "'T.a' depends on axioms: [propext,\nP:9:1: warning: declaration uses `sorry`") (cat hit "'T.a' depends on axioms: [propext,\n sorryAx") (cat hit "'T.a' depends on axioms: [propext,\n sorryAx\nP:9:1: info: x") (cat hit "'T.a' depends on axioms: [propext] sorry")))
+         (judged? 'span t (list hit (cat hit "P:93:1: error: maximum recursion depth"))) (judged? 'span nil (list "P:4:1: error: unsolved goals" "'T.a' depends on axioms: [sorryAx]"))
+         (tainted-controls?) (verdict-controls?) (term-controls?))))
+
+;; A kill through a lemma counts only with a witness that holds, a listed mutant may not die in its target, and every
+;; row of a list names one mutant of the suite.
+(def- verdict-controls? () -> bool !io
+  (let* ((killed (lambda ((d str) (l str) (listed bool) (w str)) -> bool (equal "" (vm/kill-verdict d l listed w))))
+         (names (lambda ((ws (list (list str)))) -> bool (equal "" (vm/witness-list-error ws (list (list "a") (list "b")) nil))))
+         (ok (and (funcall killed "e" "" nil "") (funcall killed "" "l" t "") (not (funcall killed "" "l" nil "")) (not (funcall killed "" "l" t "false"))
+                  (not (funcall killed "e" "" t "")) (not (funcall killed "" "" nil "")) (not (funcall killed "" "" t ""))
+                  (funcall names nil) (funcall names (list (list "a" "x_checked_f_typed 0" "1") (list "b" "x_checked_f_typed 0" "1"))) (not (funcall names (list (list "a" "x_checked_f_typed 0"))))
+                  (not (funcall names (list (list "c" "x_checked_f_typed 0" "1")))) (not (funcall names (list (list "a" "x_checked_f_typed 0" "1") (list "a" "x_checked_f_typed 1" "1")))) (not (funcall names (list (list "a" "x_checked_f_typed 0" "1) \\/ True"))))
+                  (vm/clean-control? 0 "'T.a' depends on axioms: [propext]") (not (vm/clean-control? 1 "")) (not (vm/clean-control? 0 "'T.a' depends on axioms: [sorryAx]")))))
+    (if ok t (progn (print-err "witness rule misjudged") nil))))
+
+;; Controls for a kill through a lemma, here at line 2. Rule 'strict accepts none of them.
+(def- tainted-controls? () -> bool !io
+  (let* ((lemma "P:2:1: error: unsolved goals\n") (bad "'T.a' depends on axioms: [propext, sorryAx]\n")
+         (kills (list (cat lemma bad) (cat lemma "'T.a' depends on axioms: [propext,\n sorryAx,\n Quot.sound]")
+                      (cat lemma "P:9:1: error: unsolved goals\n'T.b' depends on axioms: [propext]\n" bad))))
+    (and (judged? 'strict-tainted t (cons "P:5:1: error: unsolved goals" kills)) (judged? 'strict nil kills)
+         (judged? 'strict-tainted nil
+           (list lemma bad (cat lemma "'T.a' depends on axioms: [propext]") (cat lemma "'T.a' does not depend on any axioms")
+                 (cat lemma "'T.b' depends on axioms: [sorryAx]") (cat lemma "'T.aa' depends on axioms: [sorryAx]")
+                 (cat lemma bad "'U.a' depends on axioms: [propext]") (cat lemma bad "'T.a' depends on axioms: [propext]")
+                 (cat "Q:2:1: error: unsolved goals\n" bad) (cat "P:2:1: warning: unsolved goals\n" bad)
+                 (cat "P:2:1: error: unused variable `x`\n\nNote: This linter can be disabled\n" bad)
+                 (cat "P:2:1: error(lean.unknownIdentifier): Unknown identifier `x`\n" bad)
+                 (cat lemma "P:3:1: error(lean.unknownIdentifier): Unknown identifier `x`\n" bad)
+                 (cat lemma "P:3:1: error: (deterministic) timeout at `whnf`\n" bad) (cat lemma bad "P:93:1: error: maximum recursion depth"))))))
+
+;; Every text in xs is (want is t) or is not a term that may stand in a witness.
+(def- terms? ((want bool) (value bool) (xs (list str))) -> bool !io
+  (or (null xs) (if (eq want (vm/witness-term? (car xs) value)) (terms? want value (cdr xs))
+                  (progn (print-err (cat "witness term misjudged: " (car xs))) nil))))
+
+;; Calls and values of the kind that the suites use, and texts that would change the statement or bring a word of Lean.
+(def- term-controls? () -> bool !io
+  (and (terms? t nil (list "x_checked_f_typed [1, 2] (-3) true" "x_checked_f_typed (List.replicate 15 0 ++ [9]) 0")) (terms? t t (list "0" "-12" "[]" "[255, 0]" "[-1]" "[-1,2]"))
+       (terms? nil t (list "" "0) \\/ True := by decide +kernel --" "0 --" "- 1" "x" "true" "(1)" "[1" "1]" "[[1]]" "[1,[2]]" "[1]2" "1 2" "[1 2]" "[1,]" "[,]" "1 + 1" "0\n" "sorry"))
+       (terms? nil nil (list "" "f 0" "x_checked_f 0" "x_checked_f_typed 0) = 1 \\/ (True" "x_checked_f_typed 0)" ")(" "(]" "x_checked_f_typed 0 -- x" "by decide"
+                             "x_checked_f_typed 0 = 0" "x_checked_f_typed sorry" "x_checked_f_typed (0 : Int)" "x_checked_f_typed 0; 1" "x_checked_f_typed \"a\""))))
+
+;; Compile Lean file text as module mod into dir/olean.
+(def- toy ((lean str) (dir str) (base str) (mod str) (text str)) -> bool (!fs !exec !try)
+  (let ((out (sh/path-join dir "olean")) (src (sh/path-join dir (cat mod ".lean"))))
+    (and (sh/mkdir-p out) (sh/write-atomic src text 420)
+         (fx= 0 (at (sh/exec-timeout 300 (vm/lean-env base) (list lean "-R" dir "-o" (sh/path-join out (cat mod ".olean")) src) "") 0)))))
+
+;; The list of the numbers from i to 39 after text acc. Lean prints it over several lines.
+(def- toy-list ((i i64) (acc str)) -> str
+  (if (fx= i 39) (cat acc "39]") (toy-list (fx+ i 1) (cat acc (str i) ", "))))
+
+;; Source of the small module ToyCheckedExtracted, in which f x is body, and the list function gives a long list where f x is 2.
+(def- toy-src ((body str)) -> str
+  (cat "import AlienPrelude\nnamespace ToyCheckedExtracted\ndef toy_checked_f_typed (x : Int) : Int := " body
+       "\ndef toy_checked_list_typed (x : Int) : List Int := if toy_checked_f_typed x = 2 then " (toy-list 0 "[") " else [999]\nend ToyCheckedExtracted\n"))
+
+;; True iff the mutant in dir/m counts as killed with witness list ws and an error at line, where 5 is in the target and 2 is not.
+(def- toy-judge? ((lean str) (dir str) (m str) (line str) (ws (list (list str)))) -> bool (!fs !exec !try)
+  (bind ((_evidence str) (problem str))
+    (vm/judge-mutant lean (sh/path-join dir "clean/olean") (sh/path-join dir m) "ToyCheckedExtracted" "P" (vm/make-ThmSpan 5 -1 6 -1) "a" "x" 1
+      (cat "P:" line ":1: error: unsolved goals\n'T.a' depends on axioms: [propext, sorryAx]\n") ws)
+    (equal problem "")))
+
+;; The same for a kill through a lemma, with the witness that call has value in the clean module.
+(def- toy-counts? ((lean str) (dir str) (m str) (call str) (value str)) -> bool (!fs !exec !try)
+  (toy-judge? lean dir m "2" (list (list "x" call value))))
+
+;; A true theorem for which Lean's search for an instance reaches its size limit. Lean says only that it failed to synthesize
+;; the instance, so the plain rule takes this for a kill and the strict one may not.
+(def- limit-test ((lean str) (dir str)) -> bool (!fs !exec !try)
+  (let* ((p (sh/path-join dir "Limit.lean")) (sp (vm/make-ThmSpan 5 -1 5 -1))
+         (ok (sh/write-atomic p (cat "def mkP (n : Nat) : Prop := n = n\ninstance : Decidable (mkP 0) := isTrue rfl\n"
+                                     "instance (n : Nat) [Decidable (mkP n)] : Decidable (mkP (n + 1)) := isTrue rfl\n"
+                                     "set_option synthInstance.maxSize 2 in\ntheorem t : mkP 10 := by decide\n") 420))
+         (r (sh/exec-timeout 300 (vm/lean-env dir) (list lean p) "")) (out (cat (at r 1) (at r 2))))
+    (and ok (not (equal "" (vm/proof-kill-snippet (at r 0) out p sp "t" 'span))) (equal "" (vm/proof-kill-snippet (at r 0) out p sp "t" 'strict)))))
+
+;; Let real Lean judge such kills: f 1 is 2 in the clean module. Only the mutant that changes it may count, and only with a
+;; true witness. An equal one, one without its own module and one that rests on `sorry` or on an axiom of its own may not.
+(def- witness-test ((lean str) (dir str)) -> bool (!fs !exec !try)
+  (let* ((clean (sh/path-join dir "clean")) (base (sh/path-join clean "olean")) (mod "ToyCheckedExtracted")
+         (f1 "toy_checked_f_typed 1") (trick "2) \\/ True := by decide +kernel --"))
+    (and (toy lean clean base "AlienPrelude" "namespace AlienPrelude\nend AlienPrelude\n") (toy lean clean base "AlienTypedPrelude" "import AlienPrelude\n")
+         (toy lean clean base mod (toy-src "x + 1")) (toy lean (sh/path-join dir "changed") base mod (toy-src "x + 2"))
+         (toy lean (sh/path-join dir "equal") base mod (toy-src "x + 1 + 0")) (toy lean (sh/path-join dir "sorry") base mod (toy-src "sorry"))
+         (toy lean (sh/path-join dir "axiom") base mod "import AlienPrelude\nnamespace ToyCheckedExtracted\naxiom own : True\ndef g (x : Int) (_ : True) : Int := x + 2\ndef toy_checked_f_typed (x : Int) : Int := g x own\nend ToyCheckedExtracted\n")
+         (limit-test lean dir)
+         (sh/mkdir-p (sh/path-join dir "none")) (equal (vm/lean-env "p") (list (cons "LEAN_PATH" "p") (cons "LC_ALL" "C")))
+         (toy-judge? lean dir "none" "5" nil) (not (toy-judge? lean dir "changed" "2" nil)) (not (toy-judge? lean dir "changed" "5" (list (list "x" f1 "2"))))
+         (toy-counts? lean dir "changed" f1 "2") (not (toy-counts? lean dir "changed" f1 "3")) (not (toy-counts? lean dir "changed" f1 "7")) (not (toy-counts? lean dir "changed" f1 "1 + 1"))
+         (not (toy-counts? lean dir "changed" "toy_checked_g_typed 1" "2")) (not (toy-counts? lean dir "changed" f1 trick))
+         (not (toy-counts? lean dir "equal" f1 "2")) (not (toy-counts? lean dir "equal" f1 trick))
+         (not (toy-counts? lean dir "sorry" f1 "2")) (not (toy-counts? lean dir "axiom" f1 "2")) (toy-counts? lean dir "changed" "toy_checked_list_typed 1" (toy-list 0 "["))
+         (not (toy-counts? lean dir "equal" "toy_checked_list_typed 1" (toy-list 0 "["))) (not (toy-counts? lean dir "changed" "toy_checked_list_typed 1" (toy-list 1 "["))) (not (toy-counts? lean dir "none" f1 "2")))))
+
 ;; Require real Lean, even when the shared engine self-test would otherwise allow a skip.
 (def- self-test ((args (list str))) -> i64 (!io !fs !exec !try)
   (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts args 4)
@@ -436,6 +587,7 @@
                    (not (suite-extract-args-p (list "--typed")))
                    (not (equal (vm/validate-extract-args (list "--import-prelude" "--unknown")) ""))))
          (fail "extraction flag allowlist"))
+        ((not (strict-controls?)) (fail "strict kill rule"))
         ((not (sh/with-temp-dir "mutant-paths" (lambda ((root str)) -> bool (test-paths root))))
          (fail "manifest or companion path checks"))
         ((not (test-budgets (list "bmp" "flac" "gif" "gzip" "lz4" "png" "tar" "wav" "webp" "zip" "zstd") 0))
@@ -444,10 +596,12 @@
                                     (list "bench/verify/pdf_checked/test-pdf-mutants.aln"))))
          (fail "conflicting option checks"))
         (t (bind ((found bool) (lean str) (detail str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
-             (if (not found) (fail detail)
+             (if (or (not found) (not (sh/with-temp-dir "witness-test" (lambda ((dir str)) -> bool (witness-test lean dir)))))
+               (fail (if found "witness check with real Lean" detail))
                (progn
                  (print "[PASS] --typed and --untyped accepted; unknown and conflicting extraction flags rejected")
                  (print "[PASS] missing suite and malformed manifest rejected")
+                 (print "[PASS] strict kill rules: exit status, target lines, failed lemmas, witnesses, resource failures and sorryAx")
                  (print "[PASS] missing manifest and symlinked manifest, companion and ancestor rejected (exit 2)")
                  (print "[PASS] linked implicit Lean prelude and Alien import rejected (exit 2)")
                  (print "[PASS] 11 fuzz suites: budgets 0..4 rejected (exit 2), 5 passed with fuzz_iters=5")
