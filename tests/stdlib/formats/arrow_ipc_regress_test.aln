@@ -3445,6 +3445,56 @@
          (equal (match (a/stream-open ds) ((r/Ok st) (cursor-entries st nil)) (_ nil)) (list "q" "r" "z" "z"))
          (equal (match (a/read-stream ds) ((r/Ok tb) (table-entries (a/table-batches tb) nil)) (_ nil)) (list "q" "r" "z" "z")))))
 
+;; Packs one index without narrowing the 64-bit hostile values used below.
+(def- scalar-index-bytes ((w i64) (x int)) -> str
+  (case w ((1) (bytes-byte x)) ((2) (sub (bytes-u32 x) 0 2)) ((4) (bytes-u32 x)) (else (bytes-u64 x))))
+
+;; Builds a forged dictionary array with a nonzero view offset and unrelated suffix bytes.
+(def- scalar-index-array ((w i64) (signed bool) (cnt i64) (n i64) (nulls i64) (valid str) (data str) (size i64)) -> m/Array
+  (let* ((e (m/empty-buf)) (chunk (m/make-array (m/TNull) cnt cnt e e e (vec) nil))
+         (d (m/make-dict 0 (m/TInt (fxshl w 3) signed) (vec chunk) cnt)))
+    (m/make-array (m/TNull) n nulls (m/make-buf (cat "validity" valid "TAIL") 8 (len valid))
+                  (m/make-buf (cat "indices!" data (bytes-u64 0)) 8 size) e (vec) d)))
+
+;; Extracts the exact validation error, without hiding an unexpected successful result.
+(def- scalar-index-error ((x m/Array)) -> str
+  (match (rd/validate-array x) ((r/Err e) e) (_ "")))
+
+;; Forces the packed scan into its scalar tail at a null invalid index, then checks every width and end boundary.
+(def- scalar-index-width? ((w i64)) -> bool
+  (let* ((cnt (case w ((1) 200) ((2) 40000) (else 2147483647)))
+         (good (scalar-index-bytes w (fx- cnt 1))) (bad (th/rep (bytes-byte 255) w))
+         (data (cat bad (th/rep good 8))) (valid (cat (bytes-byte 254) (bytes-byte 1)))
+         (size (fx* 9 w)) (mk (lambda ((s bool) (nb i64) (v str) (bytes str) (z i64)) -> m/Array
+                               (scalar-index-array w s cnt 9 nb v bytes z))))
+    (and (r/ok-p (rd/validate-array (funcall mk nil 1 valid data size)))
+         (equal (scalar-index-error (funcall mk nil 1 valid data (fx- size 1))) "arrow: dictionary indices buffer too short")
+         (equal (scalar-index-error (funcall mk nil 1 (bytes-byte 254) data size)) "arrow: validity bitmap too short")
+         (equal (scalar-index-error (funcall mk nil 1 valid (cat bad (th/rep good 7) (scalar-index-bytes w cnt)) size))
+                "arrow: dictionary index out of range")
+         (equal (scalar-index-error (funcall mk nil 0 valid data size)) "arrow: dictionary index out of range")
+         (equal (scalar-index-error (funcall mk nil 9 (cat (bytes-byte 255) (bytes-byte 1)) data size))
+                "arrow: dictionary index out of range")
+         (if (fx< w 4)
+           (equal (scalar-index-error (funcall mk t 1 valid data size)) "arrow: dictionary index out of range")
+           (r/ok-p (rd/validate-array (funcall mk t 1 valid data size)))))))
+
+;; The scalar loop must preserve unsigned loads, 60-bit rejection, empty buffers, and prior shape-error precedence.
+(def- scalar-index-boundaries? () -> bool
+  (let* ((v (cat (bytes-byte 254) (bytes-byte 1))) (zero (bytes-u64 0))
+         (data (cat (bytes-u64 -1) (th/rep zero 7) (bytes-u64 1152921504606846976)))
+         (hostile (scalar-index-array 8 nil 1 9 1 v data 72))
+         (empty (scalar-index-array 4 t 1 0 0 "" "" 0))
+         (tiny (scalar-index-array 4 t 1 1 1 (bytes-byte 0) (bytes-u32 4294967295) 4))
+         (width (scalar-index-array 3 t 1 1 0 "" "abc" 3)))
+    (and (scalar-index-width? 1) (scalar-index-width? 2) (scalar-index-width? 4) (scalar-index-width? 8)
+         (equal (scalar-index-error hostile) "arrow: dictionary index out of range")
+         (r/ok-p (rd/validate-array empty)) (r/ok-p (rd/validate-array tiny))
+         (equal (scalar-index-error width) "arrow: invalid dictionary index type")
+         (equal (scalar-index-error (m/make-array (m/array-type tiny) 1 2 (m/array-validity tiny)
+                                                 (m/array-b1 tiny) (m/array-b2 tiny) (vec) (m/array-dict tiny)))
+                "arrow: invalid length or null count"))))
+
 ;; Entry point.
 (def main () -> str (!io !try)
   (let* ((pure (run-all (list (cons "H2a nested dictionary replacement" (lambda () (nested-replacement?)))
@@ -3507,7 +3557,8 @@
                               (cons "concat child range ending at the largest fixnum" (lambda () (concat-largest-end?)))
                               (cons "concat reversed child range whose length wraps positive" (lambda () (concat-reversed-wrap?)))
                               (cons "stream messages decoded once: order of errors, dictionaries, finished cursor" (lambda () (stream-once?)))
-                              (cons "stream batch and byte limits in both readers" (lambda () (stream-budgets?))))
+                              (cons "stream batch and byte limits in both readers" (lambda () (stream-budgets?)))
+                              (cons "dictionary scalar index widths, nulls and validated buffer boundaries" (lambda () (scalar-index-boundaries?))))
                         t))
          (h6 (report "H6 builder raises" (builder-raises?))) (h7 (report "H7 vector shapes" (vector-shapes?)))
          (m2 (report "M2 decimal precision" (decimal-precision?))) (m3 (report "M3 list offsets" (list-offsets?)))
