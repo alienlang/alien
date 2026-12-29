@@ -84,7 +84,14 @@
            (m5 (car (mgr-start (car stray) a "p5" 5 5)))
            (fresh (mgr-start (sy/sync-mgr-empty) a "done" 8 5))
            (running (sy/sync-mgr-on-resp (car fresh) a "done" (answer-to b (cdr fresh)) 9000))
-           (done (sy/sync-mgr-on-resp (car fresh) a "done" (answer-to a (cdr fresh)) 9000)))
+           (done (sy/sync-mgr-on-resp (car fresh) a "done" (answer-to a (cdr fresh)) 9000))
+           (failing (mgr-start (sy/sync-mgr-empty) a "fail" 11 5))
+           (fail-bad (match (cdr failing)
+                       ((sy/PassSendReq _ rq _ _)
+                        (sy/make-syncresp (sy/syncreq-hdr rq) (sy/RespProtocolError) nil))
+                       (_ (error "FAIL: no request"))))
+           (failed-out (sy/sync-mgr-on-resp (car failing) a "fail" fail-bad 9000))
+           (retry (mgr-start (car failed-out) a "fail" 999 5)))
       (and (f/want "unfinished managed pass is retained" 1 (sy/sync-mgr-count (car running)))
            (f/chk "unfinished managed pass sends its first pull"
                   (match (cdr running)
@@ -111,7 +118,12 @@
            (f/want "evicted paused p1 starts a new pass" 999
                    (match (cdr (mgr-start m5 a "p1" 999 5))
                      ((sy/PassSendReq p _ _ _) (sy/syncpass-pass-id p)) (_ -1)))
-           (f/want "passes after an abort" 3 (sy/sync-mgr-count (sy/sync-mgr-abort m5 "p3"))))))
+           (f/want "passes after an abort" 3 (sy/sync-mgr-count (sy/sync-mgr-abort m5 "p3")))
+           (f/want "failed managed pass is removed" 0 (sy/sync-mgr-count (car failed-out)))
+           (f/want "failed managed pass reports protocol error" 8
+                   (match (cdr failed-out) ((sy/PassFailed _ e _) (sy/sync-err-code e)) (_ -1)))
+           (f/want "failed pass does not replay on retry" 999
+                   (match (cdr retry) ((sy/PassSendReq p _ _ _) (sy/syncpass-pass-id p)) (_ -1))))))
 
   ;; Group 7b: a pass ends with fresh roots, so a write that reaches the responder just before them is still pulled.
   (def g-final-roots () -> bool

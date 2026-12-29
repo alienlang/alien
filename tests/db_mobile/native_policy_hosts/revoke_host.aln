@@ -174,6 +174,7 @@
       ((not (fx= (c-revoke-plan 0 -2 0) -1)) 10)
       ((not (fx= (c-revoke-plan 0 -2 1) -21)) 11)
       ((not (fx= (c-revoke-plan 0 -13 0) -21)) 12)
+      ((not (fx= (c-revoke-plan 0 -14 0) -1)) 24)
       (t 0))))
 
 ;; Force revokes of a full and then a failed table, as checks 13 and 14. Only the leaf walk needs the 449th row, so from
