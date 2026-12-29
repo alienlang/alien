@@ -365,7 +365,11 @@
                    "empty, NUL, trailing slash and overlong spellings are refused"))
          (st0b (chk st1 (equal (read-err pol (deep-nest (sess f) 97)) (walk-err))
                     "a 3000-char path passes the precheck and dies in the walk, not the precheck"))
-         (st2 (chk st0b (and (not (reads? pol "fifo")) (not (reads? pol "sub"))
+         (st0c (chk st0b (equal (read-err pol (xs 255)) (walk-err))
+                    "a 255-byte leaf passes the precheck and dies in the walk, not the precheck"))
+         (st0d (chk st0c (equal (read-err pol (cat (xs 255) "/" (xs 255) "/" (xs 255) "/" (xs 255) "/" (xs 255) "/" (xs 255) "/" (xs 255) "/" (xs 255) "/" (xs 255) "/" (xs 255) "/" (xs 255) "/" (xs 255) "/" (xs 255) "/" (xs 255) "/" (xs 255) "/" (xs 255))) (walk-err))
+                    "a 4095-byte path passes the precheck and dies in the walk, not the precheck"))
+         (st2 (chk st0d (and (not (reads? pol "fifo")) (not (reads? pol "sub"))
                             (not (reads? pol (sp f "fifo"))))
                    "a FIFO and a directory aren't regular files"))
          (walk (cat "ERR_IO|path is not reachable under its root "
