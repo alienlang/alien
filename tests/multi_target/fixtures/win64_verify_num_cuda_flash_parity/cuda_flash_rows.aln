@@ -1,0 +1,289 @@
+(import ml.cuda_node_flash_sm90a :as f)
+(import observe :as o)
+
+;; Mask flag as the one letter the entry names use.
+(def- mask-tag ((m bool)) -> str (if m "m" "u"))
+
+;; Run a thunk and print its ok or err result, message included.
+(def- try-row ((name str) (g (fn () str))) -> any (!io !try)
+  (let ((r (xa-try g)))
+    (print (cat name "=" (str (at r 0)) ":" (str (at r 1))))))
+
+;; Forward entry names for one dtype, masked first.
+(def- fwd-name-masks ((dt sym) (xs (list bool))) -> any !io
+  (if (null xs) 0
+    (progn
+      (print (cat "fwdname-" (str dt) "-" (mask-tag (car xs)) "="
+               (f/node-flash-fwd-fast-name dt (car xs))))
+      (fwd-name-masks dt (cdr xs)))))
+
+;; Forward entry names for each dtype.
+(def- fwd-name-rows ((xs (list sym))) -> any !io
+  (if (null xs) 0 (progn (fwd-name-masks (car xs) (list t nil)) (fwd-name-rows (cdr xs)))))
+
+;; Backward entry names for one dtype and mask, depths in order.
+(def- bwd-name-depths ((dt sym) (m bool) (xs (list i64))) -> any !io
+  (if (null xs) 0
+    (progn
+      (print (cat "bwdname-" (str dt) "-" (mask-tag m) "-d" (str (car xs)) "="
+               (f/node-flash-bwd-s1-fast-name dt m (car xs))))
+      (bwd-name-depths dt m (cdr xs)))))
+
+;; Backward entry names for one dtype, masked first.
+(def- bwd-name-masks ((dt sym) (xs (list bool))) -> any !io
+  (if (null xs) 0
+    (progn (bwd-name-depths dt (car xs) (list 1 2 3 4 5 6)) (bwd-name-masks dt (cdr xs)))))
+
+;; Backward entry names for each dtype.
+(def- bwd-name-rows ((xs (list sym))) -> any !io
+  (if (null xs) 0 (progn (bwd-name-masks (car xs) (list t nil)) (bwd-name-rows (cdr xs)))))
+
+;; Name refusals, one bad input per row so the named check is the one that fires.
+(def- name-errors () -> any (!io !try)
+  (progn
+    (try-row "fwdname-bad-f64" (lambda () -> str (f/node-flash-fwd-fast-name 'f64 t)))
+    (try-row "fwdname-bad-i32" (lambda () -> str (f/node-flash-fwd-fast-name 'i32 nil)))
+    (try-row "fwdname-bad-f32x" (lambda () -> str (f/node-flash-fwd-fast-name 'f32x t)))
+    (bwd-name-rows (list 'f32 'bf16 'f16))
+    (try-row "bwdname-depth-m100"
+      (lambda () -> str (f/node-flash-bwd-s1-fast-name 'f32 t -100)))
+    (try-row "bwdname-depth-m1" (lambda () -> str (f/node-flash-bwd-s1-fast-name 'f32 t -1)))
+    (try-row "bwdname-depth-0" (lambda () -> str (f/node-flash-bwd-s1-fast-name 'f32 t 0)))
+    (try-row "bwdname-depth-7" (lambda () -> str (f/node-flash-bwd-s1-fast-name 'f32 t 7)))
+    (try-row "bwdname-depth-8" (lambda () -> str (f/node-flash-bwd-s1-fast-name 'f32 t 8)))
+    (try-row "bwdname-depth-100"
+      (lambda () -> str (f/node-flash-bwd-s1-fast-name 'f32 t 100)))
+    (try-row "bwdname-bad-f64" (lambda () -> str (f/node-flash-bwd-s1-fast-name 'f64 t 3)))
+    (try-row "bwdname-bad-i64" (lambda () -> str (f/node-flash-bwd-s1-fast-name 'i64 nil 3)))))
+
+;; Forward grids for named batch sizes, sign and tile boundaries included.
+(def- fwd-grid-rows ((xs (list i64))) -> any !io
+  (if (null xs) 0
+    (progn
+      (print (cat "fwdgrid-" (o/tag (car xs)) "=" (o/ints (f/node-flash-fwd-fast-grid (car xs)))))
+      (fwd-grid-rows (cdr xs)))))
+
+;; Adaptive split counts for named batch and element-count pairs.
+(def- split-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "splits-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "="
+                 (str (f/node-flash-fast-num-splits (nth 0 t) (nth 1 t)))))
+        (split-rows (cdr xs))))))
+
+;; Backward grids for named batch, tree, depth and column tuples.
+(def- bwd-grid-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "bwdgrid-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "-" (o/tag (nth 2 t))
+                 "-" (o/tag (nth 3 t)) "="
+                 (o/ints (f/node-flash-bwd-s1-fast-grid (nth 0 t) (nth 1 t) (nth 2 t) (nth 3 t)))))
+        (bwd-grid-rows (cdr xs))))))
+
+;; Thread counts and forward grids in table order.
+(def- launch-rows () -> any !io
+  (progn
+    (print (cat "threads=" (o/ints (list (f/node-flash-fwd-fast-threads)
+                                     (f/node-flash-bwd-s1-fast-threads)))))
+    (fwd-grid-rows (list
+    -4294967296 -5 -4 -1 0 1 2 3 4 5 6 7 8 9 15 16 17 63 64 65 127 128 129 1023 1024 1025
+    100000 100001 4294967295 4294967296))))
+
+;; Split counts, batch sweep first and element-count guard ends after it.
+(def- split-table () -> any !io
+  (split-rows (list
+    (list -100 1)
+    (list -1 1)
+    (list 0 1)
+    (list 1 1)
+    (list 2 1)
+    (list 3 1)
+    (list 15 1)
+    (list 16 1)
+    (list 17 1)
+    (list 31 1)
+    (list 32 1)
+    (list 63 1)
+    (list 64 1)
+    (list 65 1)
+    (list 127 1)
+    (list 128 1)
+    (list 129 1)
+    (list 191 1)
+    (list 192 1)
+    (list 193 1)
+    (list 255 1)
+    (list 256 1)
+    (list 257 1)
+    (list 512 1)
+    (list 959 1)
+    (list 960 1)
+    (list 961 1)
+    (list 1023 1)
+    (list 1024 1)
+    (list 1025 1)
+    (list 4096 1)
+    (list 100000 1)
+    (list 4294967295 1)
+    (list 0 0)
+    (list 1 0)
+    (list 2 0)
+    (list 64 0)
+    (list 1024 0)
+    (list 100000 0)
+    (list 1 -7)
+    (list 2 -7)
+    (list 64 -7)
+    (list 1024 -7)
+    (list 100000 -7)
+    (list 1024 2)
+    (list 1024 100)
+    (list 1024 1000000)
+    (list 1024 268435454)
+    (list 1024 268435455)
+    (list 1024 268435456)
+    (list 1024 268435457)
+    (list 1024 4294967295)
+    (list 1024 4294967296)
+    (list 1024 8589934592)
+    (list 128 2147483647)
+    (list 128 2147483648)
+    (list 128 2147483649)
+    (list 64 4294967295)
+    (list 64 4294967296)
+    (list 65 2147483647)
+    (list 65 2147483648)
+    (list 960 286331152)
+    (list 960 286331153)
+    (list 960 286331154)
+    (list 17 4294967295)
+    (list 17 4294967296)
+    (list 100000 268435455)
+    (list 100000 268435456))))
+
+;; Backward grids, depth sweep first and named corners after it.
+(def- bwd-grid-table () -> any !io
+  (bwd-grid-rows (list
+    (list 64 8 1 1)
+    (list 1024 8 1 4)
+    (list 100000 64 1 4)
+    (list 64 8 2 1)
+    (list 1024 8 2 4)
+    (list 100000 64 2 4)
+    (list 64 8 3 1)
+    (list 1024 8 3 4)
+    (list 100000 64 3 4)
+    (list 64 8 4 1)
+    (list 1024 8 4 4)
+    (list 100000 64 4 4)
+    (list 64 8 5 1)
+    (list 1024 8 5 4)
+    (list 100000 64 5 4)
+    (list 64 8 6 1)
+    (list 1024 8 6 4)
+    (list 100000 64 6 4)
+    (list 0 0 3 1)
+    (list 1 1 1 1)
+    (list 2 1 6 4)
+    (list -5 8 3 4)
+    (list 1024 0 3 4)
+    (list 1024 -3 3 4)
+    (list 1024 8 0 4)
+    (list 1024 8 -3 4)
+    (list 1024 8 7 4)
+    (list 1024 8 10 4)
+    (list 1024 8 30 1)
+    (list 1024 8 61 4)
+    (list 1024 8 62 4)
+    (list 1024 100000 6 4)
+    (list 1024 1048576 6 4)
+    (list 1024 1048577 6 4)
+    (list 4294967295 1 1 1)
+    (list 65 3 2 2)
+    (list 960 17 5 3)
+    (list 961 17 5 3)
+    (list 128 1000 4 0)
+    (list 128 1000 4 -1)
+    (list 100000 100000 6 4)
+    (list 3 7 3 3))))
+
+;; One forward PTX digest row.
+(def- fwd-ptx-row ((arch str) (dt sym) (m bool)) -> any !io
+  (print (cat "ptx-fwd-" arch "-" (str dt) "-" (mask-tag m) "="
+           (o/ptx-image (f/node-flash-fwd-fast-ptx-for arch dt m)))))
+
+;; Forward PTX for one arch and dtype, masked first.
+(def- fwd-ptx-masks ((arch str) (dt sym) (xs (list bool))) -> any !io
+  (if (null xs) 0 (progn (fwd-ptx-row arch dt (car xs)) (fwd-ptx-masks arch dt (cdr xs)))))
+
+;; Forward PTX for one arch, dtypes in order.
+(def- fwd-ptx-dts ((arch str) (xs (list sym))) -> any !io
+  (if (null xs) 0 (progn (fwd-ptx-masks arch (car xs) (list t nil)) (fwd-ptx-dts arch (cdr xs)))))
+
+;; Forward PTX for each arch.
+(def- fwd-ptx-rows ((xs (list str))) -> any !io
+  (if (null xs) 0
+    (progn (fwd-ptx-dts (car xs) (list 'f32 'bf16 'f16)) (fwd-ptx-rows (cdr xs)))))
+
+;; One backward PTX digest row.
+(def- bwd-ptx-row ((arch str) (dt sym) (m bool) (dep i64)) -> any !io
+  (print (cat "ptx-bwd-" arch "-" (str dt) "-" (mask-tag m) "-d" (str dep) "="
+           (o/ptx-image (f/node-flash-bwd-s1-fast-ptx-for arch dt m dep)))))
+
+;; Backward PTX depths for one arch, dtype and mask.
+(def- bwd-ptx-depths ((arch str) (dt sym) (m bool) (xs (list i64))) -> any !io
+  (if (null xs) 0
+    (progn (bwd-ptx-row arch dt m (car xs)) (bwd-ptx-depths arch dt m (cdr xs)))))
+
+;; Hopper backward PTX for one dtype, masked first.
+(def- bwd-ptx-masks ((dt sym) (xs (list bool))) -> any !io
+  (if (null xs) 0
+    (progn (bwd-ptx-depths "sm_90a" dt (car xs) (list 1 2 3 4 5 6))
+      (bwd-ptx-masks dt (cdr xs)))))
+
+;; Hopper backward PTX for each dtype.
+(def- bwd-ptx-rows ((xs (list sym))) -> any !io
+  (if (null xs) 0 (progn (bwd-ptx-masks (car xs) (list t nil)) (bwd-ptx-rows (cdr xs)))))
+
+;; Older-arch backward PTX at the depth ends.
+(def- bwd-ptx-archs ((xs (list str))) -> any !io
+  (if (null xs) 0
+    (progn (bwd-ptx-depths (car xs) 'f32 t (list 1 6)) (bwd-ptx-archs (cdr xs)))))
+
+;; PTX heads for each arch, forward first, so version lines stay readable.
+(def- head-rows () -> any !io
+  (progn
+    (print (cat "ptxhead-fwd-sm_80-f32-m=" (o/head4 (f/node-flash-fwd-fast-ptx-for "sm_80" 'f32 t))))
+    (print (cat "ptxhead-fwd-sm_90-f32-m=" (o/head4 (f/node-flash-fwd-fast-ptx-for "sm_90" 'f32 t))))
+    (print (cat "ptxhead-fwd-sm_90a-f32-m="
+             (o/head4 (f/node-flash-fwd-fast-ptx-for "sm_90a" 'f32 t))))
+    (print (cat "ptxhead-bwd-sm_80-f32-m-d3="
+             (o/head4 (f/node-flash-bwd-s1-fast-ptx-for "sm_80" 'f32 t 3))))
+    (print (cat "ptxhead-bwd-sm_90-f32-m-d3="
+             (o/head4 (f/node-flash-bwd-s1-fast-ptx-for "sm_90" 'f32 t 3))))
+    (print (cat "ptxhead-bwd-sm_90a-f32-m-d3="
+             (o/head4 (f/node-flash-bwd-s1-fast-ptx-for "sm_90a" 'f32 t 3))))))
+
+;; PTX refusals, one bad input per row.
+(def- ptx-errors () -> any (!io !try)
+  (progn
+    (try-row "ptx-bad-arch" (lambda () -> str (f/node-flash-fwd-fast-ptx-for "sm_100" 'f32 t)))
+    (try-row "ptx-bad-arch2" (lambda () -> str (f/node-flash-fwd-fast-ptx-for "sm_86" 'f32 t)))
+    (try-row "ptx-bad-dt" (lambda () -> str (f/node-flash-fwd-fast-ptx-for "sm_90a" 'f64 t)))
+    (try-row "ptxbwd-bad-arch"
+      (lambda () -> str (f/node-flash-bwd-s1-fast-ptx-for "sm_100" 'f32 t 3)))
+    (try-row "ptxbwd-bad-dt"
+      (lambda () -> str (f/node-flash-bwd-s1-fast-ptx-for "sm_90a" 'f64 t 3)))
+    (try-row "ptxbwd-depth-0"
+      (lambda () -> str (f/node-flash-bwd-s1-fast-ptx-for "sm_90a" 'f32 t 0)))
+    (try-row "ptxbwd-depth-7"
+      (lambda () -> str (f/node-flash-bwd-s1-fast-ptx-for "sm_90a" 'f32 t 7)))))
+
+;; End the transcript after the last result.
+(def xa-cli-main () -> i64 (!io !try)
+  (progn (fwd-name-rows (list 'f32 'bf16 'f16)) (name-errors) (launch-rows) (split-table)
+    (bwd-grid-table) (head-rows)
+    (fwd-ptx-rows (list "sm_80" "sm_90" "sm_90a")) (bwd-ptx-rows (list 'f32 'bf16 'f16))
+    (bwd-ptx-archs (list "sm_80" "sm_90")) (ptx-errors) (print "complete") 0))
