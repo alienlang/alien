@@ -25,7 +25,7 @@
 (import apple.macho_audit :as ma)
 (import bridges.a64_smoke_abi :as abi)
 (import bridges.a64_smoke_layout :as layout)
-(import audio_rt_host_helpers :only (ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags find-qemu find-tool repo-root))
+(import audio_rt_host_helpers :only (aa-core-leaf-flags ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags find-qemu find-tool repo-root))
 (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
 (import audio_rt_test_helpers :only (hex32))
 (import sh :as sh)
@@ -172,6 +172,7 @@
          (flags (cond ((equal name "a64_smoke_s.aln") (list "--allow-fp-simd" "--emit-struct-defs"))
                       ((equal name "a64_smoke_state.als") (list "--allow-static-mut"))
                       ((equal name "adsp_shim_leaf_s.aln") (list "--allow-fp-simd" "--emit-leaf-sigs"))
+                      ((equal name "adsp_aaudio_core_leaf_s.als") (aa-core-leaf-flags))
                       ((equal name "adsp_coreaudio_core_leaf_s.als") (ca-core-leaf-flags))
                       ((member name (list "adsp_coreaudio_host_leaf_s.aln" "adsp_native_core_leaf_s.aln")) (list "--allow-fp-simd"))
                       (t nil)))
@@ -187,6 +188,7 @@
          (flags (cond ((equal name "a64_smoke_s.aln") (list "--allow-fp-simd" "--emit-struct-defs"))
                       ((equal name "a64_smoke_state.als") (list "--allow-static-mut"))
                       ((equal name "adsp_shim_leaf_s.aln") (list "--allow-fp-simd" "--emit-leaf-sigs"))
+                      ((equal name "adsp_aaudio_core_leaf_s.als") (aa-core-leaf-flags))
                       ((equal name "adsp_coreaudio_core_leaf_s.als") (ca-core-leaf-flags))
                       ((member name (list "adsp_coreaudio_host_leaf_s.aln" "adsp_native_core_leaf_s.aln")) (list "--allow-fp-simd"))
                       (t nil))))
@@ -228,7 +230,7 @@
 (def- smoke-state () -> str "tests/audio_rt/bridges/a64_smoke_state.als")
 
 ;; Leaf module of the AAudio adapter's core, then those of the CoreAudio adapter's core and host.
-(def- aaudio-core-leaf () -> str "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln")
+(def- aaudio-core-leaf () -> str "ext/audio_rt/android/adsp_aaudio_core_leaf_s.als")
 (def- coreaudio-core-leaf () -> str "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als")
 (def- coreaudio-host-leaf () -> str "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln")
 

@@ -282,7 +282,7 @@ build/alien --alien-s --hidden -O2 --verify-ir --target <target> \
 build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_native_core_leaf_s.aln \
   --out-obj <out>/adsp_native_core_leaf_s.o --emit-header <out>/adsp_native_core_leaf_s.h
-# Include --emit-leaf-sigs when linking the Android duplex, CoreAudio duplex, or CoreAudio core leaf with the shared shim leaf.
+# Include --emit-leaf-sigs when linking the Android or CoreAudio core or duplex leaf with the shared shim leaf.
 build/alien --alien-s --hidden --allow-fp-simd --emit-leaf-sigs -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_shim_leaf_s.aln \
   --out-obj <out>/adsp_shim_leaf_s.o --emit-header <out>/adsp_shim_leaf_s.h
@@ -299,10 +299,15 @@ build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir \
   --file ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln \
   --out-obj <out>/adsp_auv3_objc_leaf_s.o \
   --emit-header <out>/adsp_auv3_objc_leaf_s.h
-# The AAudio core also needs its own policy leaves. Android spells the target out in full,
-# because the API level is part of the object contract:
+# The AAudio core also needs its own policy leaves, which call the shared shim leaves above. Android spells the
+# target out in full, because the API level is part of the object contract:
+aa_externs=adsp_s_sh_core_cfg_ok:5:gpr:0,adsp_s_sh_aa_ctx_init:10:gpr:0,adsp_s_sh_aa_validate_cb:3:gpr:0
+aa_externs=$aa_externs,adsp_s_sh_aa_cb_gate:6:gpr:0,adsp_s_sh_core_val_prep:8:gpr:0,adsp_s_sh_aa_chunk_prep:8:gpr:0
+aa_externs=$aa_externs,adsp_s_sh_interleave:4:gpr:0,adsp_s_sh_zero_u32:3:gpr:0,adsp_s_sh_aa_stop_step:3:gpr:0
+aa_externs=$aa_externs,adsp_s_sh_aa_wait_rem:4:gpr:0,adsp_s_sh_slab_reusable:5:gpr:0
+aa_externs=$aa_externs,adsp_s_sh_aa_stream_info_ok:4:gpr:0,adsp_s_sh_aa_default_info:4:gpr:0
 build/alien --alien-s --hidden -O2 --verify-ir --target aarch64-linux-android --android-api 29 \
-  --file ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln \
+  --allow-extern-leaf "$aa_externs" --file ext/audio_rt/android/adsp_aaudio_core_leaf_s.als \
   --out-obj <out>/adsp_aaudio_core_leaf_s.o --emit-header <out>/adsp_aaudio_core_leaf_s.h
 aarch64-linux-android29-clang -std=c11 -O2 -Wall -Wextra -Werror -Iext/audio_rt -I<out> \
   -c ext/audio_rt/android/adsp_aaudio_core.c -o <out>/adsp_aaudio_core.o
@@ -492,12 +497,11 @@ before (roughly 28% slower). These timings are development measurements.
   Build the Oboe adapter's policy object with `--alien-s --verify-ir --hidden` and
   `--emit-header adsp_oboe_host_leaf_s.h`. Add the generated header's directory to the C++ include path and
   link the object into the same executable or shared library as the adapter. The AAudio core has the same
-  shape: callback plans and plain lifecycle state live in `adsp_aaudio_core_leaf_s.aln`, while the C shell
-  keeps kernel and platform dispatch, synchronization atomics, allocation and hooks, because Typed Alien-S
-  has no indirect C calls. The extra object costs 4,696 bytes on x86-64 and 4,584 bytes on AArch64 and
-  Android arm64, with 29 hidden leaves, no undefined symbols and no dynamic exports. A rendered callback
-  spends four direct calls to the new leaves plus one or two per chunk, and the C shell is 12 lines smaller than the
-  core it replaced.
+  shape: callback steps and plain lifecycle state live in `adsp_aaudio_core_leaf_s.als`, while the C shell
+  keeps kernel and platform dispatch, gate entry and exit, the teardown word, allocation and hooks, because
+  Typed Alien-S has no indirect C calls. The object exports 23 hidden leaves, imports 13 of the shared shim
+  leaves and has no data and no dynamic exports. A rendered callback spends one direct call to admit the
+  block, plus two for each kernel call.
 - **Plugin Formats, Win64 COFF & Cross-Pillar Bridges (`x64_obj_coff*.aln`, [`x64_audit_coff.aln`](../lib/audio_rt/x64_mods/x64_audit_coff.aln), `ext/audio_rt/{clap,apple,windows}`, [`os_media_bridge.aln`](../lib/audio_rt/os_media_bridge.aln), [`lib/browser/web_legacy_mods/web_audio_dsp.aln`](../lib/browser/web_legacy_mods/web_audio_dsp.aln))**:
   - Direct zero-clang Win64 ABI & COFF `.obj` emitter with `.pdata`/`.xdata` unwind generation, independent COFF decoder, software unwind walker, and fail-closed auditor (`audit-x64-coff`, CLI `--target coff`).
   - Real-time plugin and Windows shims: CLAP v1.2 adapter (`ext/audio_rt/clap/adsp_clap_adapter.{h,c}`,

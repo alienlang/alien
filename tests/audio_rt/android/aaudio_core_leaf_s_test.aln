@@ -6,21 +6,26 @@
 (import sh :as sh)
 (import apple.core_leaf_suite)
 (import apple.core_leaf_suite :as cs)
-(import audio_rt_host_helpers :only (find-tool))
+(import audio_rt_host_helpers :only (aa-core-leaf-flags find-tool))
 (import android.aaudio_core_leaf_pins :only (header-pins leaf-records))
 (import android.aaudio_core_leaf_mutations :only (leaf-mutations adapter-mutations stray-mutations))
 (import bridges.core_header_pins :only (check-leaf-layouts))
 
 ;; The leaves the C shell may name, and no others.
 (def- expected-syms () -> (list str)
-  (list "adsp_s_aa_ctx_buf_samples" "adsp_s_aa_ctx_buf_swap" "adsp_s_aa_cb_frames" "adsp_s_aa_cb_plan"
-        "adsp_s_aa_cb_unready" "adsp_s_aa_cb_invalid" "adsp_s_aa_cb_rendered" "adsp_s_aa_cb_render_plan"
-        "adsp_s_aa_cb_chunk" "adsp_s_aa_cb_direct_in" "adsp_s_aa_cb_chunk_error" "adsp_s_aa_info_reset"
-        "adsp_s_aa_stop_begin" "adsp_s_aa_stream_result" "adsp_s_aa_retire_active" "adsp_s_aa_mgr_fail"
-        "adsp_s_aa_clear_retired" "adsp_s_aa_abort_plan" "adsp_s_aa_abort_finish" "adsp_s_aa_slab_plan"
-        "adsp_s_aa_slab_store" "adsp_s_aa_mgr_failed" "adsp_s_aa_start_ready" "adsp_s_aa_ctx_rate"
-        "adsp_s_aa_ctx_adopt" "adsp_s_aa_mgr_publish" "adsp_s_aa_mgr_live" "adsp_s_aa_poll_result"
-        "adsp_s_aa_can_free_slab"))
+  (list "adsp_s_aa_ctx_setup" "adsp_s_aa_ctx_buf_samples" "adsp_s_aa_ctx_buf_swap" "adsp_s_aa_cb_admit"
+        "adsp_s_aa_cb_chunk" "adsp_s_aa_cb_chunk_end" "adsp_s_aa_stop_begin" "adsp_s_aa_wait_next"
+        "adsp_s_aa_retire_active" "adsp_s_aa_mgr_fail" "adsp_s_aa_clear_retired" "adsp_s_aa_abort_plan"
+        "adsp_s_aa_abort_finish" "adsp_s_aa_slab_plan" "adsp_s_aa_slab_store" "adsp_s_aa_mgr_failed"
+        "adsp_s_aa_start_ready" "adsp_s_aa_negotiate" "adsp_s_aa_ctx_adopt" "adsp_s_aa_mgr_publish"
+        "adsp_s_aa_mgr_live" "adsp_s_aa_poll_result" "adsp_s_aa_can_free_slab"))
+
+;; The shared shim leaves it calls, which are its only undefined symbols.
+(def- shim-imports () -> (list str)
+  (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_aa_ctx_init" "adsp_s_sh_aa_validate_cb" "adsp_s_sh_aa_cb_gate"
+        "adsp_s_sh_core_val_prep" "adsp_s_sh_aa_chunk_prep" "adsp_s_sh_interleave" "adsp_s_sh_zero_u32"
+        "adsp_s_sh_aa_stop_step" "adsp_s_sh_aa_wait_rem" "adsp_s_sh_slab_reusable" "adsp_s_sh_aa_stream_info_ok"
+        "adsp_s_sh_aa_default_info"))
 
 ;; The public functions the adapter driver calls, each through a register guard.
 (def- adapter-calls () -> (list str)
@@ -39,13 +44,13 @@
 
 ;; Compile the leaf for one target, writing the generated header the C shell includes.
 (def- build-leaf ((c cs/Core) (target str) (api (list str))) -> bool (!exec !io)
-  (compile-checked (core-root c) target (core-src c "_leaf_s.aln") (core-obj c target) api
+  (compile-checked (core-root c) target (core-src c (core-leaf-file c)) (core-obj c target) (append (core-leaf-flags c) api)
                    (list "--emit-struct-defs" "--emit-header" (core-path c "adsp_aaudio_core_leaf_s.h"))))
 
 ;; Verify and audit all three ELF targets, even when the host can't run them.
 (def- verify-objects ((c cs/Core)) -> bool (!exec !io !fs-ro)
   (let ((audit (lambda ((target str) (machine i64)) -> bool
-                 (audit-elf "AAudio core" target machine (core-obj c target) (expected-syms)))))
+                 (audit-elf-imports "AAudio core" target machine (core-obj c target) (expected-syms) (shim-imports)))))
     (and (build-leaf c "x86-64-linux" nil) (build-leaf c "aarch64-linux" nil)
          (build-leaf c "aarch64-linux-android" (list "--android-api" "29"))
          (compile-checked (core-root c) "x86-64-linux" (sh/path-join (core-root c) "ext/audio_rt/native/adsp_shim_leaf_s.aln")
@@ -67,4 +72,5 @@
 ;; Audit all three objects, then run the host tests.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (run-suite "AAudio" "android" "aaudio" (expected-syms) (adapter-calls) (header-pins)
-             "[OK] aaudio core leaf parity: 5144 cases" "[FAIL] aaudio core leaf parity: " "_leaf_s.aln" nil verify-objects host-tests))
+             "[OK] aaudio core leaf parity: 13341 cases" "[FAIL] aaudio core leaf parity: " "_leaf_s.als" (aa-core-leaf-flags)
+             verify-objects host-tests))
