@@ -432,17 +432,123 @@
   (if (null names) nil
     (append (list (cat "-Wl,--wrap=" (car names)) (cat "-Wl,--defsym=__wrap_" (car names) "=mlm_wrap_" (car names))) (wrap-flags (cdr names)))))
 
+;; Drive individual continuation states to check C return widths and completion status without SDK heuristics.
+;; The record and model are physically large enough; only the advertised host slice is writable.
+(def- host-boundary-driver () -> str
+  (cat "\n(extern-c host-next \"mlm_ampk_metal_step\" ((s c-ptr) (n i64) (rc i64)) -> i64)\n"
+       ";; Name every continuation boundary and show its observed value.\n"
+       "(def- boundary-expect ((name str) (want int) (got int)) -> i64 !io\n"
+       "  (if (= want got) 0 (progn (print-err (cat \"[FAIL] metal host boundary \" name \" want=\" (str want) \" got=\" (str got))) 1)))\n"
+       ";; Seed a continuation and preserve a trailing eight-byte guard.\n"
+       "(def- boundary-state ((s int) (m int) (state i64)) -> i64 !ffi\n"
+       "  (ffi-memset s 0 576) (ffi-write-u64 s 576 123456789)\n"
+       "  (ffi-write-u64 s 128 state) (ffi-write-ptr s 328 m) 0)\n"
+       ";; A completed status asks for error; every other status goes straight back to the bridge.\n"
+       "(def- boundary-status ((s int) (m int) (status i64)) -> i64 (!io !ffi)\n"
+       "  (boundary-state s m 58)\n"
+       "  (let* ((rc (host-next s 576 status))\n"
+       "         (a (boundary-expect (cat \"command status \" (str status) \" yields a call\") 1 rc))\n"
+       "         (b (boundary-expect (cat \"command status \" (str status) \" continuation\")\n"
+       "                             (if (fx= status 4) 59 18) (ffi-read-u64 s 128))))\n"
+       "    (fx+ a b)))\n"
+       ";; C int results sign-extend low 32 bits; injected hook results ignore the undefined upper half.\n"
+       "(def- boundary-ints ((s int) (m int)) -> i64 (!io !ffi)\n"
+       "  (boundary-state s m 20)\n"
+       "  (let* ((rc (host-next s 576 4294967295))\n"
+       "         (a (boundary-expect \"C int yields a call\" 1 rc))\n"
+       "         (b (boundary-expect \"C int sign extension\" -1 (ffi-read-i64 s 136)))\n"
+       "         (c (boundary-expect \"C int bridge argument\" -1 (ffi-read-i64 s 56)))\n"
+       "         (_ (boundary-state s m 14)) (_ (ffi-write-u64 s 432 1))\n"
+       "         (next (host-next s 576 4294967296))\n"
+       "         (d (boundary-expect \"hook yields a call\" 1 next))\n"
+       "         (e (boundary-expect \"hook ignores upper return bits\" 1 (ffi-read-u64 s 432))))\n"
+       "    (fx+ (fx+ a b) (fx+ c (fx+ d e)))))\n"
+       ";; The footprint-hook predicate is a C int; a zero result selects the real footprint function.\n"
+       "(def- boundary-footprint ((s int) (m int)) -> i64 (!io !ffi)\n"
+       "  (boundary-state s m 22)\n"
+       "  (let* ((_ (host-next s 576 0)) (clean (ffi-read-ptr s 0))\n"
+       "         (_ (boundary-state s m 22)) (_ (host-next s 576 4294967296)))\n"
+       "    (boundary-expect \"footprint hook ignores upper return bits\" 1 (if (= clean (ffi-read-ptr s 0)) 1 0))))\n"
+       ";; NSError is an opaque nonnull pointer, even when its low 32 bits are zero.\n"
+       "(def- boundary-error ((s int) (m int)) -> i64 (!io !ffi)\n"
+       "  (boundary-state s m 59)\n"
+       "  (let* ((_ (host-next s 576 4294967296))\n"
+       "         (a (boundary-expect \"nonnull NSError pointer width\" 0 (ffi-read-u64 s 136)))\n"
+       "         (_ (boundary-state s m 59)) (_ (host-next s 576 0))\n"
+       "         (b (boundary-expect \"null NSError positive control\" 1 (ffi-read-u64 s 136))))\n"
+       "    (fx+ a b)))\n"
+       ";; Open continuations consume C ints, never their undefined upper halves.\n"
+       "(def- boundary-open ((s int) (m int)) -> i64 (!io !ffi)\n"
+       "  (boundary-state s m 23)\n"
+       "  (let* ((_ (host-next s 576 4294967296)))\n"
+       "    (boundary-expect \"open hook ignores upper return bits\" 24 (ffi-read-u64 s 128))))\n"
+       ";; Objective-C BOOL is one byte, including when the family search reaches its lower bound.\n"
+       "(def- boundary-family ((s int) (m int)) -> i64 (!io !ffi)\n"
+       "  (boundary-state s m 25) (ffi-write-u64 s 144 1009)\n"
+       "  (let* ((_ (host-next s 576 256))\n"
+       "         (a (boundary-expect \"family BOOL ignores upper bytes\" 25 (ffi-read-u64 s 128)))\n"
+       "         (b (boundary-expect \"family BOOL continues search\" 1008 (ffi-read-u64 s 144)))\n"
+       "         (_ (boundary-state s m 25)) (_ (ffi-write-u64 s 144 1001))\n"
+       "         (_ (host-next s 576 256))\n"
+       "         (c (boundary-expect \"family exhaustion continuation\" 26 (ffi-read-u64 s 128)))\n"
+       "         (d (boundary-expect \"family exhaustion BOOL width\" 1000 (ffi-read-u64 s 144))))\n"
+       "    (fx+ (fx+ a b) (fx+ c d))))\n"
+       ";; GPU status is a full unsigned word and a non-sampling command clears the cached slot.\n"
+       "(def- boundary-post ((ctrl int) (io int) (status int)) -> i64 (!io !ffi)\n"
+       "  (ffi-memset ctrl 0 8) (ffi-write-i32 ctrl 0 status) (ffi-write-i32 ctrl 4 3)\n"
+       "  (ffi-memset io 0 40) (ffi-write-i32 io 24 16)\n"
+       "  (ffi-write-i32 io 28 1) (ffi-write-i32 io 32 7)\n"
+       "  (let* ((rc (ma/e5-post-step ctrl 8 io 40 1))\n"
+       "         (a (boundary-expect (cat \"GPU status unsigned word \" (str status)) status rc))\n"
+       "         (b (boundary-expect \"post-step cached index cleared\" 0 (ffi-read-u32 io 32)))\n"
+       "         (c (boundary-expect \"post-step cache invalidated\" 0 (ffi-read-u32 io 28))))\n"
+       "    (fx+ a (fx+ b c))))\n"
+       ";; A short view I/O record must reject before either output or its guard is touched.\n"
+       "(def- boundary-buffer ((views int) (mp int) (io int)) -> i64 (!io !ffi)\n"
+       "  (ffi-memset views 0 32) (ffi-write-u64 views 8 3) (ffi-write-i32 views 16 12)\n"
+       "  (ffi-memset mp 0 48) (ffi-write-u16 mp 8 1) (ffi-write-u64 mp 24 5)\n"
+       "  (ffi-memset io 0 48) (ffi-write-u64 io 0 64) (ffi-write-u64 io 16 123456789)\n"
+       "  (let* ((rc (ma/e3-buf-view views 32 mp 48 io 23))\n"
+       "         (a (boundary-expect \"view I/O one byte short\" 0 rc))\n"
+       "         (b (boundary-expect \"short view I/O offset no-write\" 64 (ffi-read-u64 io 0)))\n"
+       "         (c (boundary-expect \"short view I/O stride no-write\" 0 (ffi-read-u64 io 8)))\n"
+       "         (d (boundary-expect \"short view I/O trailing guard\" 123456789 (ffi-read-u64 io 16)))\n"
+       "         (ok (ma/e3-buf-view views 32 mp 48 io 24))\n"
+       "         (e (boundary-expect \"view I/O exact size positive control\" 1 ok))\n"
+       "         (f (boundary-expect \"view I/O resolved offset\" 72 (ffi-read-u64 io 0))))\n"
+       "    (fx+ (fx+ a b) (fx+ (fx+ c d) (fx+ e f)))))\n"
+       ";; Keep the old SDK coverage and run the new boundary checks even if one fails.\n"
+       "(def xa-cli-main () -> i64 (!io !fs !ffi)\n"
+       "  (let* ((old (sdk-main)) (s (fc/xalloc 584)) (m (fc/xalloc 3792))\n"
+       "         (a (boundary-status s m 0)) (b (boundary-status s m 3))\n"
+       "         (c (boundary-status s m 4)) (d (boundary-status s m 5))\n"
+       "         (e (boundary-status s m 6)) (f (boundary-ints s m))\n"
+       "         (g (boundary-open s m)) (h (boundary-family s m)) (i (boundary-error s m))\n"
+       "         (j (boundary-footprint s m))\n"
+       "         (k (boundary-expect \"continuation trailing guard\" 123456789 (ffi-read-u64 s 576)))\n"
+       "         (views (fc/xalloc 32)) (mp (fc/xalloc 48)) (io (fc/xalloc 48)) (ctrl (fc/xalloc 8))\n"
+       "         (l (boundary-post ctrl io 0)) (n (boundary-post ctrl io 256))\n"
+       "         (p (boundary-post ctrl io 2147483648)) (q (boundary-buffer views mp io))\n"
+       "         (bad (fx+ (fx+ (fx+ l n) (fx+ p q))\n"
+       "                   (fx+ k (fx+ j (fx+ (fx+ (fx+ old a) (fx+ b c)) (fx+ (fx+ d e) (fx+ (fx+ f g) (fx+ h i)))))))))\n"
+       "    (fc/xfree ctrl) (fc/xfree io) (fc/xfree mp) (fc/xfree views) (fc/xfree m) (fc/xfree s)\n"
+       "    (if (fx= bad 0) (progn (print \"[PASS] metal host boundaries: completion, C int, BOOL and NSError widths\") 0) 1)))\n"))
+
 ;; Run ampk_metal_host_s.als against the scripted SDK. Its entry points get a prefix, because the runtime of this host
 ;; defines the emulated ones.
 (def- run-calls ((cc str) (extra (list str)) (scratch str) (dir str) (pq str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((tgt (tc/host-alien-target)) (main (cat scratch "/rt_metal_calls.o")) (bin (cat scratch "/metal_calls"))
+         (driver (cat scratch "/rt_metal_calls.aln"))
+         (_ (write-file driver (cat (s/replace-all (read-file (input-of "rt-calls")) "(def xa-cli-main " "(def sdk-main ")
+                                    (host-boundary-driver))))
          (services (cat scratch "/metal_services.o"))
          (host (shader/build-host tgt "" scratch (list "--sym-prefix" "mlm_")))
          (sv (sh/exec-cmd (list "build/alien" "--alien-s" "-Os" "--hidden" "--allow-static-mut" "--allow-extern-c" "--allow-extern-leaf"
                                "mlm_real_qual_next:15:gpr" "--target" tgt "--file" (input-of "metal-services") "--out-obj" services) ""))
          (m (if (not (fx= (at sv 0) 0)) sv
-              (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--verify-ir" "--caps" "ffi,io,fs" "--target" tgt
-                               "--file" (input-of "rt-calls") "--out-obj" main) "")))
+              (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (input-of "rt-calls"))
+                               "--strict-types" "--verify-ir" "--caps" "ffi,io,fs" "--target" tgt
+                               "--file" driver "--out-obj" main) "")))
          (objs (if (fx= (at m 0) 0) (runtime-objs cc "-O1" (cons "-DAMPK_METAL_CALLS=1" extra) scratch "calls" dir) (cons nil (list (at m 2)))))
          (link (if (car objs)
                  (sh/exec-cmd (cons cc (append extra (list main host services) (cdr objs)

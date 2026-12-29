@@ -1043,11 +1043,74 @@
               (mutant (if (or (null cl) (not (fx= (car r6) 0)) (not (fx= (cdr r6) 0))) 0 (run-mxcsr-mutant cl mx-o kpath dir))))
          (cons (fx+ (fx+ (car r6) (car r7)) mutant) (fx+ (cdr r6) (cdr r7))))))))
 
+;; Exercise the shipped slice quantizer through its C ABI, not a copied rounding implementation.
+;; One nonzero input fixes every quantized lane and sum; poison covers rejection and trailing storage.
+(def- quant-boundary-driver () -> str
+  (cat "(extern-c alloc \"calloc\" ((n i64) (size i64)) -> c-ptr)\n"
+       "(extern-c free \"free\" ((p c-ptr)) -> void)\n"
+       "(extern-c quant \"ampk_scalar_quant\" ((x c-ptr) (n i64) (o c-ptr) (ol i64) (ne i64)) -> i64)\n"
+       ";; Report each boundary independently, including the observed return code.\n"
+       "(def- expect ((name str) (ok bool) (rc i64)) -> i64 !io\n"
+       "  (if ok 0 (progn (print-err (cat \"[FAIL] metal quant boundary \" name \" (rc=\" (str rc) \")\")) 1)))\n"
+       ";; Check every byte of a no-write or trailing region.\n"
+       "(def- filled ((p int) (i i64) (n i64) (v i64)) -> bool !ffi\n"
+       "  (or (fx>= i n) (and (fx= (ffi-read-u8 p i) v) (filled p (fx+ i 1) n v))))\n"
+       ";; Physical input/output capacity exceeds the advertised lengths, with a poisoned output guard.\n"
+       "(def- check ((x int) (o int) (name str) (bits i64) (n i64) (ne i64) (want i64) (scale i64)) -> i64 (!io !ffi)\n"
+       "  (ffi-memset x 0 1056) (ffi-write-i32 x 0 bits) (ffi-memset o 165 296)\n"
+       "  (let* ((size (if (fx= ne 256) 276 36)) (head (if (fx= ne 256) 20 4))\n"
+       "         (rc (quant x n o size ne))\n"
+       "         (bytes (if (or (not (fx= want 0)) (fx= n 0)) (filled o 0 296 165)\n"
+       "                  (and (= (if (fx= ne 256) (ffi-read-u32 o 0) (ffi-read-u16 o 0)) scale)\n"
+       "                       (= (ffi-read-u16 o (if (fx= ne 256) 4 2)) 127)\n"
+       "                       (if (fx= ne 256) (filled o 6 20 0) t)\n"
+       "                       (= (ffi-read-u8 o head) 127) (filled o (fx+ head 1) size 0)\n"
+       "                       (filled o size 296 165)))))\n"
+       "    (expect name (and (fx= rc want) bytes) rc)))\n"
+       ";; Exact binary32 inputs bracket the finite limit, tiny scale and binary16 ties.\n"
+       "(def xa-cli-main () -> i64 (!io !ffi)\n"
+       "  (let* ((x (alloc 1 1056)) (o (alloc 1 296))\n"
+       "         (a (check x o \"unsupported block width\" 0 0 64 1 0))\n"
+       "         (b (check x o \"empty input no-write\" 0 0 32 0 0))\n"
+       "         (c (check x o \"positive infinity error\" 2139095040 32 32 5 0))\n"
+       "         (d (check x o \"wide finite limit inclusive\" 1602224128 256 256 0 1543569924))\n"
+       "         (e (check x o \"half scale overflow error\" 1266679808 32 32 6 0))\n"
+       "         (f (check x o \"wide tiny threshold inclusive\" 394264576 256 256 0 335610372))\n"
+       "         (g (check x o \"half odd tie rounds even\" 1123966784 32 32 0 15362))\n"
+       "         (h (check x o \"half subnormal rounds up\" 918454272 32 32 0 1))\n"
+       "         (i (check x o \"wide finite limit exceeded\" 1602224129 256 256 6 0))\n"
+       "         (j (check x o \"negative infinity error\" 4286578688 256 256 5 0))\n"
+       "         (k (check x o \"signaling NaN error\" 2139095041 32 32 5 0))\n"
+       "         (l (check x o \"quiet NaN error\" 2143289344 256 256 5 0))\n"
+       "         (m (check x o \"largest finite half scale\" 1258152000 32 32 0 31743))\n"
+       "         (bad (fx+ m (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ (fx+ e f) (fx+ g h)) (fx+ (fx+ i j) (fx+ k l)))))))\n"
+       "    (free o) (free x)\n"
+       "    (if (fx= bad 0) (progn (print \"[PASS] metal quant boundaries: 13 exact ABI checks\") 0) 1)))\n"))
+
+;; Build a Pure-Alien caller and the live quantizer; absent optional compilers are skips, never passes.
+(def- run-quant-boundaries ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (or (tc/find-clang) (sh/sys-which "gcc"))) (tgt (tc/host-alien-target)))
+    (cond
+      ((null cc) (tc/skip "metal quant boundaries: C compiler not found"))
+      ((equal tgt "") (tc/skip "metal quant boundaries: unsupported host target"))
+      (t
+       (let* ((src (cat dir "/quant_boundaries.aln")) (obj (cat dir "/quant_boundaries.o")) (bin (cat dir "/quant_boundaries"))
+              (_ (write-file src (quant-boundary-driver)))
+              (c (sh/exec-cmd (list "build/alien" "--lib-dir" "lib"
+                                   "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" tgt "--file" src "--out-obj" obj) ""))
+              (b (if (fx= (at c 0) 0)
+                   (sh/exec-cmd (append (list cc obj (shader/build-linked-scalar tgt "" dir)) (tc/host-link-libs) (list "-o" bin)) "") c))
+              (r (if (fx= (at b 0) 0) (sh/exec-cmd (list bin) "") b)))
+         (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "[PASS] metal quant boundaries: 13 exact ABI checks") (equal (at r 2) ""))
+           (progn (print (s/trim (at r 1))) 0)
+           (progn (print-err (cat "[FAIL] metal quant boundaries (exit " (str (at r 0)) "): " (at r 1) (at r 2))) 1)))))))
+
 ;; Run one worker in its own directory and finish with its counts.
 (def- run-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((id (car args)) (dir (pool/worker-dir (at args 1) id)) (base (at args 2)) (mode (at args 3))
          (kpath (cat base "/k.metal")))
     (cond
+      ((equal id "quant-boundaries") (let ((v (run-quant-boundaries dir))) (pool/finish id (tc/skips-of v) (tc/fails-of v))))
       ((equal id "apple") (let ((v (audit-apple-objects dir kpath))) (pool/finish id (tc/skips-of v) (tc/fails-of v))))
       ((equal id "build") (let ((v (check-build-metal dir))) (pool/finish id (tc/skips-of v) (tc/fails-of v))))
       ((equal id "host-ios") (let ((v (audit-host-calls "aarch64-apple-ios" "15.0" "ios" "2 18" dir))) (pool/finish id (tc/skips-of v) (tc/fails-of v))))
@@ -1066,7 +1129,7 @@
 ;; The canonical pool owns each worker's scratch, deadline, budget and ordered result validation.
 (def- metal-workers ((exe str) (root str) (base str) (mode str)) -> (list pool/Worker)
   (let ((mk (lambda ((id str)) -> pool/Worker (pool/make-worker id id (list exe "--worker" id root base mode) 900000))))
-    (list (mk "apple") (mk "build") (mk "host-ios") (mk "host-darwin") (mk "instrumenter") (mk "mutants") (mk "lower")
+    (list (mk "quant-boundaries") (mk "apple") (mk "build") (mk "host-ios") (mk "host-darwin") (mk "instrumenter") (mk "mutants") (mk "lower")
           (mk "clang-emu") (mk "gcc-emu") (mk "ubsan") (mk "ftz-clang") (mk "ftz-gcc") (mk "mxcsr-group"))))
 
 ;; Run the dumped prechecks, then every independent check in the pool, and print the suite verdict.
@@ -1082,6 +1145,9 @@
        (progn (print-err "[FAIL] metal emu: cannot resolve scratch directory") 1))
       ((null d-cc)
        (progn (print "[SKIP] metal msl freshness: no C compiler found")
+              (print "[SKIP] metal quant boundaries: no C compiler found")
+              (print "[SKIP] metal calls aarch64-apple-ios: prerequisite C compiler not found")
+              (print "[SKIP] metal calls aarch64-apple-darwin: prerequisite C compiler not found")
               (print "[SKIP] metal emu clang: clang not found")
               (print "[SKIP] metal emu gcc: gcc not found")
               (print "[SKIP] metal emu trapping ubsan: clang not found")
