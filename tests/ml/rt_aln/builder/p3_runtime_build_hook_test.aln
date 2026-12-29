@@ -311,7 +311,27 @@
     (reject-bytes tmp (patch-int b 24 8 0) nil "entry point is outside file-backed executable PT_LOAD")
     (reject-bytes tmp (patch-int b (fx+ interp 1) 1 64) nil "missing or non-executable interpreter")
     (reject-bytes tmp (patch-int b interp 1 64) nil "invalid PT_INTERP path")
-    (reject-bytes tmp (patch-int b 54 2 64) nil "invalid ELF64 header layout")))
+    (reject-bytes tmp (patch-int (patch-int b (fx+ p 32) 8 2) (fx+ interp 1) 1 0) nil "missing or non-executable interpreter")
+    (reject-bytes tmp (patch-int b 54 2 64) nil "invalid ELF64 header layout")
+    (reject-bytes tmp (patch-int b 32 8 56) nil "invalid ELF64 header layout")))
+
+;; Build a wider dynamic table at the file end, for images with very many entries.
+(def- wide-dynamic ((bytes str)) -> str
+  (let* ((n (len bytes))
+         (entry (cat (bytes-u64 31) (bytes-u64 0)))
+         (entries (bytes-concat (list (s/repeat entry 300) (cat (bytes-u64 0) (bytes-u64 0)))))
+         (tab (bytes-concat (list bytes entries)))
+         (q (ph-field bytes 2 0 0))
+         (seg (ph-field bytes 1 0 0))
+         (lfs (w/u64-fit-at bytes (fx+ seg 32) nil))
+         (lms (w/u64-fit-at bytes (fx+ seg 40) nil))
+         (size (fx+ (fx- n lfs) (len entries)))
+         (l1 (patch-int tab (fx+ seg 32) 8 (fx+ lfs size)))
+         (l2 (patch-int l1 (fx+ seg 40) 8 (fx+ lms size)))
+         (l3 (patch-int l2 (fx+ q 8) 8 n))
+         (l4 (patch-int l3 (fx+ q 16) 8 (fx+ (w/u64-fit-at bytes (fx+ seg 16) nil) n)))
+         (l5 (patch-int l4 (fx+ q 40) 8 (len entries))))
+    (patch-int l5 (fx+ q 32) 8 (len entries))))
 
 ;; Find the section entry for an exact symbol name in a native test image.
 (def- sym-index ((syms (vec elf/ElfSym)) (name str) (i i64)) -> i64
@@ -356,6 +376,7 @@
     (reject-bytes tmp (patch-int b (fx+ o 8) 8 0) t "invalid required function export")
     (reject-bytes tmp (patch-int b (fx+ o 6) 2 0) t (cat "missing required exports: " name))
     (reject-bytes tmp (patch-int b (fx+ vers (fx* 2 i)) 2 32766) t "unexpected undefined strong symbol: getenv")
+    (reject-bytes tmp (wide-dynamic b) t "invalid dynamic string table")
     (check "sectionless shared library still verifies from PT_DYNAMIC and the loader symbol table"
       (eq (car (rb/verify-shared (put-file tmp "verify-fixtures/sectionless.so" stripped))) 'ok))
     (check "ELF without section headers (e_shnum=0) still verifies"
