@@ -201,6 +201,24 @@
       (let ((base (fx* (fx/ at (fx* n n)) (fx* n n))) (i (fxmod (fx/ at n) n)) (j (fxmod at n)))
         (el a (fx+ base (fx+ (fx* j n) i)))))))
 
+;; [[1, x], [x, 1]] with pivot 1 - x * x of exactly 9 eps factors, and with 8 eps, the limit itself, it is refused.
+(def- check-cholesky-tight-pivot ((e Env)) -> bool (!ffi !dyn)
+  (let ((m (lambda (x) (list (h (tensor e (rt/DT-F64) (list 2 2) (list 1.0 x x 1.0)))))))
+    (run1 e "LINALG_CHOLESKY" (m 0.999999999999999))
+    (expect-error e "LINALG_CHOLESKY" (m 0.9999999999999991) "ERR_NOT_SPD")
+    t))
+
+;; The largest allowed dimension, 2^28, passes the size check and is then refused as not square; one more is
+;; refused by the size check. The empty batch keeps the tensors without data.
+(def- check-max-dim ((e Env)) -> bool (!ffi !dyn)
+  (let ((msg (lambda (n)
+               (let ((r (rt/verb-dispatch (env-reg e) (env-st e) "LINALG_INV"
+                          (list (h (zeros e (rt/DT-F32) (list 0 n 1)))))))
+                 (if (eq (car r) 'err) (rt/rterr-msg (cdr r)) "accepted")))))
+    (check (equal (msg 268435456) "a must be square") "the largest allowed dimension passes the size check")
+    (check (equal (msg 268435457) "a has an empty or oversized matrix dimension") "one more is refused by size")
+    t))
+
 ;; Rejections: indefinite, semidefinite up to rounding, asymmetric, not finite, and not square.
 (def- check-cholesky-errors ((e Env) (dt i64)) -> bool (!ffi !dyn)
   (progn
@@ -658,6 +676,8 @@
     (check (fx= (length (rt/verb-names reg)) 14) "registered verb count")
     (group reg "Cholesky reconstruction, 6 sizes x f32/f64 x lower/upper"
       (lambda (e) (for-sizes e (dtypes) (list 1 2 3 8 17 40) check-cholesky)))
+    (group reg "Cholesky pivot at and just above the limit of 8 eps" check-cholesky-tight-pivot)
+    (group reg "largest matrix dimension" check-max-dim)
     (group reg "triangular solve, 8 flag combinations x 4 sizes x f32/f64"
       (lambda (e) (for-sizes e (dtypes) (list 1 2 7 24) (lambda (e2 dt n) (check-triangular e2 dt n 0)))))
     (group reg "LU solve and inverse, 6 sizes x f32/f64" (lambda (e) (for-sizes e (dtypes) (list 1 2 3 8 17 40) check-lu)))
