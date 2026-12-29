@@ -383,6 +383,13 @@
       (check c "flat l2 ties order by user id" (equal (labels c s) (list 10 20 30 50 99)))
       (check c "flat l2 squared distances"
              (and (near (f32-vec-ref (dists c s) 0) 1.0) (near (f32-vec-ref (dists c s) 4) 25.0))))
+    (let* ((mx (create c "flat max-id create" (list "flat" "l2" "2")))
+           (_mb (ok c "flat max-id add"
+                    (call c "ANN_PQ_ADD" (list mx (f32-tensor c (list 1.0 2.0))
+                                               "1" (i64-tensor c (list 1152921504606846975))))))
+           (ms (ok c "flat max-id search" (call c "ANN_PQ_SEARCH" (list mx (f32-tensor c (list 1.0 2.0)) "1" "1")))))
+      (check c "flat max user id" (equal (labels c ms) (list 1152921504606846975)))
+      (expect-err c "user id 2^60 refused" (call c "ANN_PQ_ADD" (list mx (f32-tensor c (list 1.0 2.0)) "1" (i64-tensor c (list 1152921504606846976)))) "ERR_RANGE"))
     ;; The allowlist excludes the exact winners, so a scan-time filter has to reach
     ;; past them; trimming a finished top-k couldn't produce three hits here.
     (let* ((allow (i64-tensor c (list 99 50 20 20 12345)))
