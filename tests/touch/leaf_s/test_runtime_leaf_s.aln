@@ -172,11 +172,18 @@
 ;; The same objects with the last am_vm.c and its leaf instead, unchanged from Git. The historical runtime has none of the VM
 ;; entry points that am_runtime.c has taken over from that file.
 (def- old-values ((cc str) (dir str) (defs (list str)) (common (list str))) -> (list str) (!fs !exec)
-  (let* ((core "c020cb95447bf2410b1e41dffcda356b5c994178:ext/touch/core/") (obj (cat dir "/original_vm.o"))
-         (leaf-src (cat dir "/original_vm_leaf.als")) (leaf (cat dir "/original_vm_leaf.o"))
-         (vm (sh/exec-cmd (append (list cc "-O2" "-std=c11" "-Iext/touch/core") (append defs (list "-x" "c" "-c" "-" "-o" obj)))
-                          (run-ok "read the last am_vm.c" (list "git" "show" (cat core "am_vm.c"))))))
-    (if (not (= (at vm 0) 0)) (error (cat "compile the last am_vm.c:\n" (at vm 2))))
+  (let* ((base "c020cb95447bf2410b1e41dffcda356b5c994178") (core (cat base ":ext/touch/core/"))
+         (obj (cat dir "/original_vm.o")) (hdr-dir (cat dir "/original-vm"))
+         (leaf-src (cat dir "/original_vm_leaf.als")) (leaf (cat dir "/original_vm_leaf.o")))
+    ;; The historical VM needs am_arena_fits. Include its own arena header before the live runtime header
+    ;; can select its sibling am_arena.h. The probe and other objects keep their existing headers.
+    (if (not (sh/mkdir-p hdr-dir)) (error (cat "cannot create " hdr-dir)) nil)
+    (old-headers base hdr-dir (list "am_arena.h"))
+    (let ((vm (sh/exec-cmd
+                (append (list cc "-O2" "-std=c11" "-Iext/touch/core" "-include" (cat hdr-dir "/am_arena.h"))
+                        (append defs (list "-x" "c" "-c" "-" "-o" obj)))
+                (run-ok "read the last am_vm.c" (list "git" "show" (cat core "am_vm.c"))))))
+      (if (not (= (at vm 0) 0)) (error (cat "compile the last am_vm.c:\n" (at vm 2)))))
     (write-file leaf-src (run-ok "read its leaf" (list "git" "show" (cat core "am_vm_leaf_s.als"))))
     (build-leaf (native/dbm-host-alien-target) "-O2" leaf-src leaf nil)
     (cons obj (cons leaf (without-values common)))))
