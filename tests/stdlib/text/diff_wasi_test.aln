@@ -6,6 +6,7 @@
 ;;; Run with `--strict-types --caps none`; prints ALL_TESTS_PASSED.
 
 (import text.diff :as df)
+(import text.diff_myers :as dm)
 (import result :as r)
 
 ;; Repeats s k times into a string via one affine !strbuf.
@@ -196,6 +197,39 @@
                    ((r/Err e) (fx>= (string-find e "max-edit-d" 0) 0)) (_ nil))))
     (and ok-m1 ok-m2 ok-d12 ok-uniq ok-nonuniq ok-coll ok-cols ok-lim)))
 
+;; Tests the exact half-open box, including the common left boundary on both sides.
+(def- region? ((a (vec str)) (b (vec str)) (ids i32-vec) (h i64) (p i64) (x i64) (y i64)) -> bool
+  (let ((rg (dm/gnu-region a b ids h)))
+    (and (fx= (dm/dbox-x0 rg) p) (fx= (dm/dbox-x1 rg) x)
+         (fx= (dm/dbox-y0 rg) p) (fx= (dm/dbox-y1 rg) y))))
+
+;; Empty bounds, horizon, asymmetric suffix indexing, exact byte limits, and forged id geometry.
+(def- test-gnu-trim () -> bool
+  (let* ((a (vec "old\n" "u\n" "v\n"))
+         (b (vec "u\n" "v\n"))
+         (ids (dm/intern-all a b))
+         (empty (vec))
+         (za (vec "" ""))
+         (zb (vec ""))
+         (ra (vec "v\n" "v\n"))
+         (rb (vec "v\n" "v\n" "v\n")))
+    (and (region? empty empty (i32-vec-make 0 0) 0 0 0 0)
+         (region? empty b (dm/intern-all empty b) 0 0 0 2)
+         (region? a empty (dm/intern-all a empty) 0 0 3 0)
+         (region? a b ids -1 0 1 0)
+         (region? a b ids 1 0 2 1)
+         (region? a b ids 2 0 3 2)
+         (region? za zb (dm/intern-all za zb) 0 1 1 0)
+         (region? ra rb (dm/intern-all ra rb) 0 2 2 3)
+         (region? (vec "short\n" "u\n" "v\n") (vec "u\n" "x\n" "v\n")
+                  (dm/intern-all (vec "short\n" "u\n" "v\n") (vec "u\n" "x\n" "v\n")) 0 0 2 2)
+         ;; Last ids match, but a newline mismatch still prevents suffix trimming.
+         (region? (vec "p" "tail") (vec "q" "newline\n")
+                  (i32-vec-set (i32-vec-make 4 0) 2 1) 0 0 2 2)
+         ;; With an oversized first token on a, total b bytes minus prefix a is negative.
+         (region? (vec "longer\n" "b\n" "T\n") (vec "q\n" "z\n" "T\n")
+                  (i32-vec-set (i32-vec-make 6 0) 4 1) 0 1 3 3))))
+
 ;; Runs all diff Wasm32 & fast-path regression checks, returning ALL_TESTS_PASSED on success.
 (def main () -> str
   (cond
@@ -203,4 +237,5 @@
     ((not (test-anchor-cuts)) "FAIL: unique-anchor cut decomposition")
     ((not (test-shapes)) "FAIL: short/medium/long/crlf/no-nl/disjoint shapes")
     ((not (test-mutant-killers)) "FAIL: mutant-killing boundary regressions")
+    ((not (test-gnu-trim)) "FAIL: GNU common-end trimming boundaries")
     (t "ALL_TESTS_PASSED")))
