@@ -890,23 +890,29 @@ rt_acr_win_thread_start calls rt_acr_win_free_tc tc=rt_acr_win_alloc_tc() x1 win
 rt_acr_win_unpark_signal calls rt_acr_wake_sleeping_peer skip_w=index[&-2] x1 windows
 rt_acr_worker_entry ClBot ge 16 x4 unix
 rt_acr_worker_entry ClBot ge clCap x4 unix
-rt_acr_worker_entry ClBot gt [[arg:w+48]+127936] x4 unix
+rt_acr_worker_entry ClBot gt [[arg:w+48]+127936] x4 unix(!cleanup)
+rt_acr_worker_entry ClBot gt [[arg:w+48]+127936] x5 unix(cleanup)
 rt_acr_worker_entry ClBot gt [[arg:w+48]+128000] x6 unix
 rt_acr_worker_entry ClBot gt [[arg:w+48]+130440] x3 unix
 rt_acr_worker_entry ClBot gt [tc+127936] x5 unix
-rt_acr_worker_entry ClBot gt [tc+128000] x2 unix
+rt_acr_worker_entry ClBot gt [tc+128000] x2 unix(!cleanup)
+rt_acr_worker_entry ClBot gt [tc+128000] x3 unix(cleanup)
 rt_acr_worker_entry ClBot gt [tc+130440] x2 unix
 rt_acr_worker_entry ClBot le [[arg:w+48]+127936] x1 unix
-rt_acr_worker_entry ClBot le [[arg:w+48]+130440] x5 unix
+rt_acr_worker_entry ClBot le [[arg:w+48]+130440] x5 unix(!cleanup)
+rt_acr_worker_entry ClBot le [[arg:w+48]+130440] x6 unix(cleanup)
 rt_acr_worker_entry ClBot le [tc+127936] x3 unix
-rt_acr_worker_entry ClBot load [arg:w+48] x17 unix
-rt_acr_worker_entry ClBot load tc x12 unix
+rt_acr_worker_entry ClBot load [arg:w+48] x17 unix(!cleanup)
+rt_acr_worker_entry ClBot load [arg:w+48] x18 unix(cleanup)
+rt_acr_worker_entry ClBot load tc x12 unix(!cleanup)
+rt_acr_worker_entry ClBot load tc x13 unix(cleanup)
 rt_acr_worker_entry ClBot lt clCap x4 unix
 rt_acr_worker_entry ClBot store [arg:w+48] x16 unix
 rt_acr_worker_entry ClBot store tc x6 unix
 rt_acr_worker_entry ClBot sub 1 x3 unix
 rt_acr_worker_entry ClBot sub 8 x4 unix
-rt_acr_worker_entry ClBot sub [[arg:w+48]+127936] x4 unix
+rt_acr_worker_entry ClBot sub [[arg:w+48]+127936] x4 unix(!cleanup)
+rt_acr_worker_entry ClBot sub [[arg:w+48]+127936] x5 unix(cleanup)
 rt_acr_worker_entry ClBot sub [[arg:w+48]+127936]|[[arg:w+48]+130440] x4 unix
 rt_acr_worker_entry ClBot sub [[arg:w+48]+128000] x4 unix
 rt_acr_worker_entry ClBot sub [[arg:w+48]+130440] x4 unix
@@ -915,9 +921,11 @@ rt_acr_worker_entry ClBot sub from clCap x3 unix
 rt_acr_worker_entry ClBuf load [arg:w+48] [&clMask]x8 x12 unix
 rt_acr_worker_entry ClBuf store [arg:w+48] [&clMask]x8 x4 unix
 rt_acr_worker_entry ClBuf store tc [&clMask]x8 x6 unix
-rt_acr_worker_entry ClCtop load [arg:w+48] x15 unix
+rt_acr_worker_entry ClCtop load [arg:w+48] x15 unix(!cleanup)
+rt_acr_worker_entry ClCtop load [arg:w+48] x16 unix(cleanup)
 rt_acr_worker_entry ClCtop load tc x2 unix
-rt_acr_worker_entry ClCtop store [arg:w+48] x21 unix
+rt_acr_worker_entry ClCtop store [arg:w+48] x21 unix(!cleanup)
+rt_acr_worker_entry ClCtop store [arg:w+48] x22 unix(cleanup)
 rt_acr_worker_entry ClCtop store tc x3 unix
 rt_acr_worker_entry ClSkipEp eq 0 x1 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_worker_entry ClSkipEp load tc x1 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
@@ -925,11 +933,13 @@ rt_acr_worker_entry ClSkipEp ne 0 x1 android-a64,apple,object-a64,object-x64 lin
 rt_acr_worker_entry ClSkipEp store tc x1 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
 rt_acr_worker_entry ClSplit gt [[arg:w+48]+130440] x3 unix
 rt_acr_worker_entry ClSplit load [arg:w+48] x13 unix
-rt_acr_worker_entry ClSplit load tc x2 unix
+rt_acr_worker_entry ClSplit load tc x2 unix(!cleanup)
+rt_acr_worker_entry ClSplit load tc x3 unix(cleanup)
 rt_acr_worker_entry ClSplit lt [[arg:w+48]+130432] x3 unix
 rt_acr_worker_entry ClSplit store [arg:w+48] x3 unix
 rt_acr_worker_entry ClSplit store-rel [arg:w+48] x17 unix
-rt_acr_worker_entry ClSplit store-rel tc x8 unix
+rt_acr_worker_entry ClSplit store-rel tc x8 unix(!cleanup)
+rt_acr_worker_entry ClSplit store-rel tc x9 unix(cleanup)
 rt_acr_worker_entry ClSplit sub 1 x3 unix
 rt_acr_worker_entry ClStolen load-acq tc x3 unix
 rt_acr_worker_entry ClStolen ne 0 x3 unix
@@ -938,13 +948,16 @@ rt_acr_worker_entry ClTop cas sc [arg:w+48] x6 unix
 rt_acr_worker_entry ClTop eq [[arg:w+48]+128000]+-1 x3 unix
 rt_acr_worker_entry ClTop eq [[arg:w+48]+130432] x3 unix
 rt_acr_worker_entry ClTop ge [[arg:w+48]+128000]|[[arg:w+48]+128000]+1|[[arg:w+48]+128000]+2|[[arg:w+48]+128000]+3|[[arg:w+48]+128000]+4|[[arg:w+48]+128000][*] x3 unix
-rt_acr_worker_entry ClTop load-acq [arg:w+48] x15 unix
+rt_acr_worker_entry ClTop load-acq [arg:w+48] x15 unix(!cleanup)
+rt_acr_worker_entry ClTop load-acq [arg:w+48] x16 unix(cleanup)
 rt_acr_worker_entry ClTop load-acq tc x8 unix
 rt_acr_worker_entry ClTop lt [[arg:w+48]+128000]+-1 x3 unix
 rt_acr_worker_entry InboxHead eq 0 x11 unix
 rt_acr_worker_entry InboxHead load-acq [arg:w+48] x6 unix
-rt_acr_worker_entry InboxHead load-acq tc x20 unix
-rt_acr_worker_entry InboxHead ne 0 x15 unix
+rt_acr_worker_entry InboxHead load-acq tc x20 unix(!cleanup)
+rt_acr_worker_entry InboxHead load-acq tc x21 unix(cleanup)
+rt_acr_worker_entry InboxHead ne 0 x15 unix(!cleanup)
+rt_acr_worker_entry InboxHead ne 0 x16 unix(cleanup)
 rt_acr_worker_entry calls rt_acr_free_actor_region x1 unix
 rt_acr_worker_entry calls rt_acr_inbox_drain tc=tc x5 unix
 rt_acr_worker_entry calls rt_acr_peer_runnext_locked sometimes holding arg:w+176 sometimes with no lock seen x1 linux(no-reactor)
@@ -958,13 +971,15 @@ rt_acr_worker_entry calls rt_acr_show_private w=arg:w x2 unix
 rt_acr_worker_entry calls rt_acr_try_steal w=arg:w sometimes holding arg:w+176 x1 linux(no-reactor)
 rt_acr_worker_entry calls rt_acr_try_steal w=arg:w x2 linux(no-reactor)
 rt_acr_worker_entry calls rt_acr_try_steal w=arg:w x3 android-a64,apple,object-a64,object-x64 linux(!no-reactor)
-rt_acr_worker_entry calls rt_acr_wake_sleeping_peer skip_w=arg:w x10 unix
+rt_acr_worker_entry calls rt_acr_wake_sleeping_peer skip_w=arg:w x10 unix(!cleanup)
+rt_acr_worker_entry calls rt_acr_wake_sleeping_peer skip_w=arg:w x11 unix(cleanup)
 rt_acr_worker_entry calls rt_acr_win_dispatch act=rt_acr_win_idle()|rt_acr_win_pick() x1 windows
 rt_acr_worker_entry calls rt_acr_win_pick w=arg:w x1 windows
 rt_acr_worker_entry fence sc x10 unix
 rt_acr_worker_entry frees [arg:w+88]+64 x1 unix
 rt_acr_worker_entry frees [arg:w+96]+64 x1 unix
-rt_acr_worker_entry frees arg:w x21 unix
+rt_acr_worker_entry frees arg:w x21 unix(!cleanup)
+rt_acr_worker_entry frees arg:w x22 unix(cleanup)
 rt_acr_worker_entry frees arg:w+176 sometimes without holding it x3 linux(no-reactor)
 rt_acr_worker_entry frees arg:w+176 x3 linux(no-reactor)
 rt_acr_worker_entry takes [arg:w+88]+64 x2 unix
