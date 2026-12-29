@@ -24,7 +24,8 @@
 ;;;  19. AlienBrowser V15 Web Minifier, Mobile Wasm32 Ratchet & AlienOS Desktop Shell Non-Regression Gate
 ;;;  20. AlienBrowser V15 Sub-750 KiB Cold Wasm32 Ratchet, Live-Realm JS ABI, Pike VM ReDoS, AlienAudio PCM & ADMC v2 3-Table E2E Gate
 ;;; The suite builds each shared bundle once, then runs the independent gate jobs in parallel, so no gate pays for
-;;; a bundle another gate already built. `BROWSER_TEST_JOBS` sets the worker count outright. The default is
+;;; a bundle another gate already built. `BROWSER_TEST_JOBS` sets the worker count within the CPU/memory safety cap.
+;;; The default is
 ;;; `min(4, nproc)`, capped further by the memory the host actually has at 6.5 GiB per worker for the largest -O2
 ;;; compile, which means a 16 GiB CI runner runs two workers even though its four cores would fit more. Every build
 ;;; artifact goes to a private per-run sh/with-temp-dir directory, with a directory of its own for each job and
@@ -32,7 +33,9 @@
 ;;; wall-clock budget run under `nice`, so the layout, hover and regression timing checks keep the core they had
 ;;; when the suite was serial while compiles fill whatever is left. Jobs stay in the runner's own process group,
 ;;; so an outer timeout or Ctrl-C reaches all of them at once. Results print in gate
-;;; order however the jobs finish, and a failed job never hides the checks that used to run after it.
+;;; order however the jobs finish. Failed shared builds fail every dependent gate, including partial artifacts.
+;;; Compound suite loops are split by family to avoid serial compile tails; every optimization mode still runs.
+;;; Set `BROWSER_TEST_PROFILE=1` for per-job wall time and the compiler's own build-time receipts.
 ;;; Without `lean` the two Lean gates print `[SKIP]`; with `--require-lean` a missing `lean` fails closed instead.
 ;;; Run: ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln [--require-lean]
 ;;; Wave 12A only: ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln -- --w12a-only
@@ -73,7 +76,7 @@
 
 ;; Build shell snippet running a native Alien binary and asserting exit=0 AND last printed line == "0".
 (def- run-bin-zero ((bin str) (args str)) -> str
-  (cat "out=$(" bin " " args ") && printf '%s\\n' \"$out\" && test \"$(printf '%s\\n' \"$out\" | tail -n 1)\" = \"0\""))
+  (cat "{ rc=0; out=$(" bin " " args ") || rc=$?; printf '%s\\n' \"$out\"; test \"$rc\" -eq 0 && test \"$(printf '%s\\n' \"$out\" | tail -n 1)\" = \"0\"; }"))
 
 ;; True when name resolves on PATH (with $HOME/.local/bin prepended, where the setup script installs tools).
 (def- has-bin? ((name str)) -> bool !exec
@@ -178,15 +181,39 @@
 (def- sort-jobs ((xs (list Scheduled)) (acc (list Scheduled))) -> (list Scheduled)
   (if (null xs) acc (sort-jobs (cdr xs) (insert-job (car xs) acc))))
 
-;; Turn scheduled jobs into sh/run-parallel specs. No job gets a timeout here, because the serial runner had none
-;; either and a slow runner must fail a real check rather than a budget nobody chose. A host without `nice` runs
-;; every job at the same priority instead, which is the serial runner's behavior with less margin.
-(def- job-specs ((xs (list Scheduled)) (nice? bool) (setpriv? bool) (acc (list Spec))) -> (list Spec)
+;; Match a failed shared build to the exact bundle a check reads. Touch consumers need both modes.
+(def- shared-output ((name str)) -> str
+  (cond
+    ((equal name "shared-wasm-full") "/ab.wasm")
+    ((equal name "shared-wasm-media") "/ab_media.wasm")
+    ((equal name "shared-wasm-symbols") "/ab_web.sym.wasm")
+    ((equal name "shared-wasm-web") "/ab_web.wasm")
+    ((equal name "shared-wasm-js") "/ab_js.wasm")
+    ((equal name "shared-wasm-imgdec") "/ab_imgdec.wasm")
+    ((equal name "shared-wasm-slim") "/ab_slim.wasm")
+    ((equal name "shared-wasm-core") "/ab_core.wasm")
+    ((equal name "shared-wasm-shell") "/ab_shell.wasm")
+    ((equal name "shared-wasm-png-tall") "/png_tall.wasm")
+    ((or (equal name "shared-touch-aot") (equal name "shared-touch-ambc")) "/shared-touch")
+    (t "")))
+
+;; A partial artifact from a failed build is never a successful dependency, even if it is executable.
+(def- guarded-cmd ((j Job) (early (list Done))) -> str
+  (if (null early)
+    (at j 2)
+    (let* ((d (car early)) (out (shared-output (at d 1))))
+      (if (and (not (fx= (at d 2) 0)) (fx> (len out) 0) (fx>= (string-find (at j 2) out 0) 0))
+        (cat "printf '[FAIL] shared build " (at d 1) " failed; refusing dependent check\\n' >&2; exit 1")
+        (guarded-cmd j (cdr early))))))
+
+;; Keep every job isolated, retain timing-sensitive priority, and propagate failed shared builds explicitly.
+(def- job-specs ((xs (list Scheduled)) (early (list Done)) (nice? bool) (setpriv? bool) (acc (list Spec))) -> (list Spec)
   (if (null xs)
     (reverse acc)
     (let ((x (car xs)))
-      (job-specs (cdr xs) nice? setpriv?
-                 (cons (vec (at x 0) (shell-argv (at (at x 1) 2) (and nice? (not (at (at x 1) 3))) setpriv?) nil nil nil) acc)))))
+      (job-specs (cdr xs) early nice? setpriv?
+                 (cons (vec (at x 0) (shell-argv (guarded-cmd (at x 1) early) (and nice? (not (at (at x 1) 3))) setpriv?)
+                            (list (cons "ALIEN_POOL_MAX_WORKERS" "4")) nil nil) acc)))))
 
 ;; Pair results back with the jobs that produced them, which holds because run-parallel answers in submission
 ;; order however the workers finished.
@@ -196,12 +223,33 @@
     (let ((x (car xs)) (r (car rs)))
       (zip-done (cdr xs) (cdr rs) (cons (vec (at x 0) (at (at x 1) 1) (at r 1) (at r 2) (at r 3)) acc)))))
 
-;; Run one phase across the worker pool and return every job's outcome.
-(def- run-phase ((workers i64) (gates (list Gate)) (early? bool)) -> (list Done) (!io !fs-ro !exec !actors !try)
+;; Opt-in build receipts retain the compiler's own timing text without changing the gate output.
+(def- profile-builds ((name str) (lines (list str))) -> nil !io
+  (if (null lines)
+    nil
+    (progn
+      (if (fx= (string-find (car lines) "Built " 0) 0)
+        (print (cat "[PROFILE-BUILD] " name " " (car lines) "\n")) nil)
+      (profile-builds name (cdr lines)))))
+
+;; sh/run-parallel measures each job in milliseconds; compiler receipts separate compile from runtime.
+(def- profile-jobs ((xs (list Scheduled)) (rs (list Res))) -> nil !io
+  (if (null xs)
+    nil
+    (let ((name (at (at (car xs) 1) 1)) (r (car rs)))
+      (print (cat "[PROFILE] " name " elapsed_ms=" (str (at r 4)) " exit=" (str (at r 1)) "\n"))
+      (profile-builds name (s/split-lines (at r 2)))
+      (profile-builds name (s/split-lines (at r 3)))
+      (profile-jobs (cdr xs) (cdr rs)))))
+
+;; Run one bounded phase. A missing pool result fails closed instead of silently passing an unrun check.
+(def- run-phase ((workers i64) (gates (list Gate)) (early? bool) (early (list Done))) -> (list Done) (!io !fs-ro !exec !actors !try)
   (let ((xs (sort-jobs (phase-jobs-go gates 0 early? nil) nil)))
     (if (null xs)
       nil
-      (let (((rs (list Res)) (sh/run-parallel workers (job-specs xs (has-bin? "nice") (has-bin? "/usr/bin/setpriv") nil))))
+      (let (((rs (list Res)) (sh/run-parallel workers (job-specs xs early (has-bin? "nice") (has-bin? "/usr/bin/setpriv") nil))))
+        (if (not (fx= (len xs) (len rs))) (error "[FAIL] browser worker pool returned an incomplete result list") nil)
+        (if (equal (sh/getenv "BROWSER_TEST_PROFILE") "1") (profile-jobs xs rs) nil)
         (zip-done xs rs nil)))))
 
 ;; The finished jobs that report under one gate.
@@ -292,10 +340,8 @@
     (let ((n (fx/ bytes 6979321856)))
       (if (fx< n 1) 1 n))))
 
-;; The worker count: `BROWSER_TEST_JOBS` when the caller sets a positive integer, and otherwise `min(4, nproc)`
-;; capped by memory. An explicit value wins over both caps, because someone setting it knows their host. A value
-;; that isn't a positive integer fails closed, since silently running some other width would hide the typo in
-;; exactly the run someone set it for. sh/run-parallel clamps the pool to 16 workers on its own.
+;; Default to min(4, nproc), capped by memory. Explicit widths must stay inside the same safety envelope.
+;; Invalid or oversized requests fail closed instead of silently oversubscribing a CI runner.
 (def- browser-test-jobs () -> i64 (!fs-ro !exec)
   (let* ((raw (sh/getenv "BROWSER_TEST_JOBS"))
          (cpus (sh/nproc))
@@ -305,9 +351,12 @@
     (if (or (null raw) (equal raw ""))
       fallback
       (let ((n (s/parse-pos-int raw)))
-        (if (null n)
-          (error (cat "BROWSER_TEST_JOBS must be a positive integer, got: " raw))
-          n)))))
+        (cond
+          ((null n)
+           (error (cat "BROWSER_TEST_JOBS must be a positive integer, got: " raw)))
+          ((fx> n fallback)
+           (error (cat "BROWSER_TEST_JOBS exceeds the CPU/memory safety cap: " (str fallback))))
+          (t n))))))
 
 ;; Gate 6 JS checks (parameterized on Wasm exports `e` for BOTH Full `browser_wasm.aln` and V12 Lean Split `browser_wasm_web.aln`):
 ;; generation-scoped node handles, streaming partial->final render isolation, duplicate/spoof-id password isolation & V11
@@ -644,7 +693,7 @@
        tmp "/mob_wasm --release --aot-only --a11y-strict && "
        "sz=$(wc -c < " tmp "/mob_wasm/app.aot.wasm) && test \"$sz\" -le 21500 && "
        "./build/alien-run --lib-dir lib examples/alien_browser/render_showcase_gif.aln --check && "
-       "./build/alien-run --lib-dir lib tests/os/desktop/run_os_desktop_test.aln | tail -n 5"))
+       "out=$(./build/alien-run --lib-dir lib tests/os/desktop/run_os_desktop_test.aln) && printf '%s\\n' \"$out\" | tail -n 5"))
 
 ;; Build shell command for Gate 20: V15 Live-Realm JS ABI, Pike VM ReDoS, AlienAudio PCM & ADMC v2 3-Table E2E in Node.js.
 (def- gate20-v15-live-e2e-cmd ((tmp str)) -> str
@@ -732,8 +781,8 @@
 ;; Build shell command for Gate 22: AlienBrowser V17 Diet Wave 7 (< 485 KiB gz9 BOTH gzip-9 & node-gz9, < 1.30M raw,
 ;; 0/34 exact section 12.3.3 banned cold modules parsed from Wasm name section + full non-custom section parity, 0 Wasm imports),
 ;; authoritative PresentedFrame monotonic frame_id + dev-px scroll/click/hover/close-realm-ingress & host-only JS Canvas 2D E2E.
-(def- gate22-v17-live-e2e-cmd ((tmp str)) -> str
-  (cat "gz9=$(gzip -9 -c " tmp "/ab_web.wasm | wc -c) && test \"$gz9\" -lt 496640 && "
+(def- gate22-v17-live-e2e-cmd ((tmp str) (d str)) -> str
+  (cat "gzip -9 -c " tmp "/ab_web.wasm > " d "/web.gz && gz9=$(wc -c < " d "/web.gz) && test \"$gz9\" -gt 0 && test \"$gz9\" -lt 496640 && "
        "node -e '"
        "const fs=require(\"fs\"),zlib=require(\"zlib\"),a=require(\"assert\"),TE=new TextEncoder(),TD=new TextDecoder();"
        "(async()=>{"
@@ -815,8 +864,8 @@
 ;;   - Cold `browser_web_bidi_strip` verification
 ;;   - Wave R0 `--caps none --strict-types` check across all pure V18 modules (incl. `webauthn_v18_autofill.aln`)
 ;;   - The native V18 smoke runs separately below so it does not depend on Node.
-(def- gate23-v18-e2e-cmd ((tmp str)) -> str
-  (cat "gz9=$(gzip -9 -n -c " tmp "/ab_web.wasm | wc -c) && test -n \"$gz9\" && test \"$gz9\" -gt 0 && test \"$gz9\" -le 450560 && "
+(def- gate23-v18-e2e-cmd ((tmp str) (d str)) -> str
+  (cat "gzip -9 -n -c " tmp "/ab_web.wasm > " d "/web.gz && gz9=$(wc -c < " d "/web.gz) && test -n \"$gz9\" && test \"$gz9\" -gt 0 && test \"$gz9\" -le 450560 && "
        "node -e '"
        "const fs=require(\"fs\"),zlib=require(\"zlib\"),a=require(\"assert\"),TE=new TextEncoder(),TD=new TextDecoder();"
        "(async()=>{"
@@ -860,24 +909,54 @@
        "./build/alien --check-only --caps io,fs-ro,try,actors --strict-types --lib-dir lib --file lib/browser/net_mods/net_ws_sse.aln >/dev/null"))
 
 ;; Build the lazy-JS, raster and selector part of Gate 4 at -O2 and at -O1 with contracts.
-(def- js-sel-checks-cmd ((tmp str)) -> str
-  (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_js_w9b.aln --bin " tmp "/tw9b && "
-       "out=$(" tmp "/tw9b) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
-       "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_js_w9b.aln --bin " tmp "/tw9b_c && "
-       "out=$(" tmp "/tw9b_c) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
-       "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_js_w10.aln --bin " tmp "/tjs10 && "
-       (run-bin-zero (cat tmp "/tjs10") "--call main") " && "
-       "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_js_w10.aln --bin " tmp "/tjs10_c && "
-       (run-bin-zero (cat tmp "/tjs10_c") "--call main") " && "
-       "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10b_js.aln --bin " tmp "/tw10b && out=$(" tmp "/tw10b) && printf '%s\\n' \"$out\" | grep -qxF 'W10B_JS_OK' || exit 1; done && "
-       "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w9c_raster.aln --bin " tmp "/tw9c && "
-       (run-bin-zero (cat tmp "/tw9c") "--call main") " && "
-       "./build/alien --lib-dir lib -O1 --check-contracts --strict-types --file tests/browser/test_browser_w9c_raster.aln --bin " tmp "/tw9c_c && "
-       (run-bin-zero (cat tmp "/tw9c_c") "--call main") " && "
-       "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w9d_sel.aln --bin " tmp "/tw9d && "
-       (run-bin-zero (cat tmp "/tw9d") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
-       "./build/alien --lib-dir lib -O1 --check-contracts --strict-types --file tests/browser/test_browser_w9d_sel.aln --bin " tmp "/tw9d_c && "
-       (run-bin-zero (cat tmp "/tw9d_c") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED'"))
+(def- js-sel-checks-cmd ((tmp str) (part i64)) -> str
+  (cond
+    ((fx= part 0) (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_js_w9b.aln --bin "
+      tmp
+      "/tw9b && "
+      "out=$("
+      tmp
+      "/tw9b) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
+      "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_js_w9b.aln --bin "
+      tmp
+      "/tw9b_c && "
+      "out=$("
+      tmp
+      "/tw9b_c) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED'"))
+    ((fx= part 1) (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_js_w10.aln --bin "
+      tmp
+      "/tjs10 && "
+      (run-bin-zero (cat tmp "/tjs10") "--call main")
+      " && "
+      "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_js_w10.aln --bin "
+      tmp
+      "/tjs10_c && "
+      (run-bin-zero (cat tmp "/tjs10_c") "--call main")))
+    ((fx= part 2) (cat "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10b_js.aln --bin "
+      tmp
+      "/tw10b && out=$("
+      tmp
+      "/tw10b) && printf '%s\\n' \"$out\" | grep -qxF 'W10B_JS_OK' || exit 1; done"))
+    ((fx= part 3) (cat "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w9c_raster.aln --bin "
+      tmp
+      "/tw9c && "
+      (run-bin-zero (cat tmp "/tw9c") "--call main")
+      " && "
+      "./build/alien --lib-dir lib -O1 --check-contracts --strict-types --file tests/browser/test_browser_w9c_raster.aln --bin "
+      tmp
+      "/tw9c_c && "
+      (run-bin-zero (cat tmp "/tw9c_c") "--call main")))
+    ((fx= part 4) (cat "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w9d_sel.aln --bin "
+      tmp
+      "/tw9d && "
+      (run-bin-zero (cat tmp "/tw9d") "--call main")
+      " && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
+      "./build/alien --lib-dir lib -O1 --check-contracts --strict-types --file tests/browser/test_browser_w9d_sel.aln --bin "
+      tmp
+      "/tw9d_c && "
+      (run-bin-zero (cat tmp "/tw9d_c") "--call main")
+      " && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED'"))
+    (t (error "invalid browser suite part"))))
 
 ;; Pin the Wave 12A native exit and printed result, then check the pure library separately.
 (def- w12a-native-cmd ((tmp str)) -> str
@@ -899,51 +978,86 @@
        " --bin " tmp "/" bin " && " (run-bin-zero (cat tmp "/" bin) "--call main") " || exit 1; done"))
 
 ;; The Wave 10 security, network and storage suite in both modes.
-(def- w10-sec-cmd ((tmp str)) -> str
-  (cat "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_sec_net_w10.aln --bin " tmp "/tw10c && "
-       (run-bin-zero (cat tmp "/tw10c") "--call main") " && "
-       "./build/alien --lib-dir lib -O1 --check-contracts --strict-types --file tests/browser/test_browser_sec_net_w10.aln --bin " tmp "/tw10c_c && "
-       (run-bin-zero (cat tmp "/tw10c_c") "--call main")))
+(def- w10-sec-cmd ((tmp str) (part i64)) -> str
+  (cond
+    ((fx= part 0) (cat "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_sec_net_w10.aln --bin "
+      tmp
+      "/tw10c && "
+      (run-bin-zero (cat tmp "/tw10c") "--call main")))
+    ((fx= part 1) (cat "./build/alien --lib-dir lib -O1 --check-contracts --strict-types --file tests/browser/test_browser_sec_net_w10.aln --bin "
+      tmp
+      "/tw10c_c && "
+      (run-bin-zero (cat tmp "/tw10c_c") "--call main")))
+    (t (error "invalid browser suite part"))))
 
 ;; Canvas natively and in Wasm32, then the network and media suites.
-(def- w10-canvas-cmd ((tmp str)) -> str
-  (cat "f=tests/browser/test_browser_w10c_canvas.aln && for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file $f --bin " tmp "/tcv && " (run-bin-zero (cat tmp "/tcv") "--call main") " || exit 1; done && a=$(ALIEN_GC_STATS=1 " tmp "/tcv --call w10c-stroke-allocs 2>&1 | sed -n 's/.*ALLOC_BYTES=\\([0-9]*\\).*/\\1/p') && test \"${a:-262144}\" -lt 262144 && { cat $f; echo '(export-c \"w10c_failures\" w10c-failures () -> i64)'; } > " tmp "/tcv_w.aln && ./build/alien --lib-dir lib -O1 --target wasm32-web --lib --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --file " tmp "/tcv_w.aln --out-obj " tmp "/tcv.wasm && node --stack-size=60 -e 'WebAssembly.instantiate(require(\"fs\").readFileSync(process.argv[1]),{}).then(r=>process.exit(Number(r.instance.exports.w10c_failures())),()=>process.exit(1))' " tmp "/tcv.wasm && "
-       "./build/alien --lib-dir lib -O2 --caps none --file tests/browser/test_browser_w10e_net.aln --bin " tmp "/tw10e && " (run-bin-zero (cat tmp "/tw10e") "--call main") " && "
-       "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w10f_media.aln --bin " tmp "/tw10f && " (run-bin-zero (cat tmp "/tw10f") "--call main")))
+(def- w10-canvas-cmd ((tmp str) (part i64)) -> str
+  (cond
+    ((fx= part 0) (cat "f=tests/browser/test_browser_w10c_canvas.aln && for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file $f --bin "
+      tmp
+      "/tcv && "
+      (run-bin-zero (cat tmp "/tcv") "--call main")
+      " || exit 1; done && alloc_out=$(ALIEN_GC_STATS=1 "
+      tmp
+      "/tcv --call w10c-stroke-allocs 2>&1) && a=$(printf '%s\\n' \"$alloc_out\" | sed -n 's/.*ALLOC_BYTES=\\([0-9]*\\).*/\\1/p') && test \"${a:-262144}\" -lt 262144 && { cat $f; echo '(export-c \"w10c_failures\" w10c-failures () -> i64)'; } > "
+      tmp
+      "/tcv_w.aln && ./build/alien --lib-dir lib -O1 --target wasm32-web --lib --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --file "
+      tmp
+      "/tcv_w.aln --out-obj "
+      tmp
+      "/tcv.wasm && node --stack-size=60 -e 'WebAssembly.instantiate(require(\"fs\").readFileSync(process.argv[1]),{}).then(r=>process.exit(Number(r.instance.exports.w10c_failures())),()=>process.exit(1))' "
+      tmp
+      "/tcv.wasm"))
+    ((fx= part 1) (cat "./build/alien --lib-dir lib -O2 --caps none --file tests/browser/test_browser_w10e_net.aln --bin "
+      tmp
+      "/tw10e && "
+      (run-bin-zero (cat tmp "/tw10e") "--call main")))
+    ((fx= part 2) (cat "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w10f_media.aln --bin "
+      tmp
+      "/tw10f && "
+      (run-bin-zero (cat tmp "/tw10f") "--call main")))
+    (t (error "invalid browser suite part"))))
 
 ;; AML, HTML5, WPT size, burn-down and shell-logic suites.
-(def- w10-aml-cmd ((tmp str)) -> str
-  (cat "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10a_aml.aln --bin "
-       tmp "/tw10a && " (run-bin-zero (cat tmp "/tw10a") "--call main") " && ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10i_html5.aln --bin "
-       tmp "/tw10i && " (run-bin-zero (cat tmp "/tw10i") "--call main") " && ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10h_wpt_size.aln --bin "
-       tmp "/tw10h && " (run-bin-zero (cat tmp "/tw10h") "--call main") " || exit 1; done && "
-       "./build/alien --lib-dir lib --lib-dir examples/alien_browser -O2 --caps none --file tests/browser/test_browser_w10d_burndown.aln --bin " tmp "/tw10d && " (run-bin-zero (cat tmp "/tw10d") "--call main") " && "
-       "./build/alien --lib-dir lib --lib-dir examples/alien_browser -O1 --check-contracts --caps none --file tests/browser/test_browser_w10d_burndown.aln --bin " tmp "/tw10d_c && " (run-bin-zero (cat tmp "/tw10d_c") "--call main") " && "
-       "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib --lib-dir examples/alien_browser $o --strict-types --caps none --file tests/browser/test_browser_shell_logic.aln --bin "
-       tmp "/tshl && " (run-bin-zero (cat tmp "/tshl") "--call main") " || exit 1; done"))
+(def- w10-aml-cmd ((tmp str) (part i64)) -> str
+  (cond
+    ((fx= part 0) (two-opt-cmd tmp "" "--strict-types " "tests/browser/test_browser_w10a_aml.aln" "tw10a"))
+    ((fx= part 1) (two-opt-cmd tmp "" "--strict-types " "tests/browser/test_browser_w10i_html5.aln" "tw10i"))
+    ((fx= part 2) (two-opt-cmd tmp "" "--strict-types " "tests/browser/test_browser_w10h_wpt_size.aln" "tw10h"))
+    ((fx= part 3) (two-opt-cmd tmp "--lib-dir examples/alien_browser " "--caps none " "tests/browser/test_browser_w10d_burndown.aln" "tw10d"))
+    ((fx= part 4) (two-opt-cmd tmp "--lib-dir examples/alien_browser " "--strict-types --caps none " "tests/browser/test_browser_shell_logic.aln" "tshl"))
+    (t (error "invalid browser suite part"))))
 
 ;; Color and security, the HTML5 diet and the web suite. The network and AML suite runs as a job of its own
 ;; below, because its two compiles together outweigh these three.
-(def- w10-color-cmd ((tmp str)) -> str
-  (cat (two-opt-cmd tmp "" "--strict-types " "tests/browser/test_browser_w10j_color_sec.aln" "tw10j") " && "
-       (two-opt-cmd tmp "" "--strict-types " "tests/browser/html5/test_browser_w10l_html5_diet.aln" "tw10l") " && "
-       (two-opt-cmd tmp "" "--strict-types " "tests/browser/css/test_browser_w10k_web.aln" "tw10w") " && "
-       (two-opt-cmd tmp "" "--strict-types " "tests/browser/css/test_browser_css_aml_boundaries.aln" "twb")))
+(def- w10-color-cmd ((tmp str) (part i64)) -> str
+  (cond
+    ((fx= part 0) (cat (two-opt-cmd tmp "" "--strict-types " "tests/browser/test_browser_w10j_color_sec.aln" "tw10j")))
+    ((fx= part 1) (cat (two-opt-cmd tmp "" "--strict-types " "tests/browser/html5/test_browser_w10l_html5_diet.aln" "tw10l")))
+    ((fx= part 2) (cat (two-opt-cmd tmp "" "--strict-types " "tests/browser/css/test_browser_w10k_web.aln" "tw10w")))
+    ((fx= part 3) (cat (two-opt-cmd tmp "" "--strict-types " "tests/browser/css/test_browser_css_aml_boundaries.aln" "twb")))
+    (t (error "invalid browser suite part"))))
 
 ;; Wave 12A natively, then the full Wave 10 suite.
-(def- w10-full-cmd ((tmp str)) -> str
-  (cat (w12a-native-cmd tmp) " && "
-       "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --file tests/browser/test_browser_w10k_full.aln --bin "
-       tmp "/tw10k && " (run-bin-zero (cat tmp "/tw10k") "--call main") " || exit 1; done"))
+(def- w10-full-cmd ((tmp str) (part i64)) -> str
+  (cond
+    ((fx= part 0) (cat (w12a-native-cmd tmp)))
+    ((fx= part 1) (cat "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --file tests/browser/test_browser_w10k_full.aln --bin "
+      tmp
+      "/tw10k && "
+      (run-bin-zero (cat tmp "/tw10k") "--call main")
+      " || exit 1; done"))
+    (t (error "invalid browser suite part"))))
 
 ;; The render-quality benchmark checks in both modes.
 (def- w11-render-cmd ((tmp str)) -> str
   (cat "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib --lib-dir bench/browser/render_quality $o --strict-types --file tests/browser/render/test_browser_w11a_render_bench.aln --bin "
        tmp "/tw11a && " (run-bin-zero (cat tmp "/tw11a") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'W11A_RENDER_BENCH_OK' || exit 1; done"))
 
-;; The AML and CSS script suite, whose cold script compile is the slow part.
-(def- w10p-cmd ((tmp str)) -> str
-  (cat "out=$(./build/alien-run --lib-dir lib tests/browser/w10p/test_browser_w10p_aml_css.aln) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'W10P_AML_CSS_OK'"))
+;; The AML/CSS checks reuse the identical Full, Media and Shell builds, retaining isolated Node execution.
+(def- w10p-cmd ((tmp str) (w str)) -> str
+  (cat "out=$(ALIEN_FULL_WASM=" w "/ab.wasm ALIEN_MEDIA_WASM=" w "/ab_media.wasm ALIEN_SHELL_WASM=" w
+       "/ab_shell.wasm ./build/alien-run --lib-dir lib tests/browser/w10p/test_browser_w10p_aml_css.aln) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'W10P_AML_CSS_OK'"))
 
 ;; Run the named golden differential suites in compact Wasm32 on a 60 KiB Node stack. Jobs name a few suites each,
 ;; which keeps the one slow Wasm32 compile from holding the rest of them behind it.
@@ -986,17 +1100,31 @@
       (bin-cmd d "--lib-dir lib -O1 --check-contracts " "tests/browser/test_browser_regress.aln" "treg_c" "--call main" "")))
     (job-in tmp 54 "g04-w10-net-aml" (lambda ((d str)) -> str
       (two-opt-cmd d "" "--strict-types " "tests/browser/test_browser_w10o_net_aml.aln" "tw10o")))
-    (job-in tmp 48 "g04-js-selectors" (lambda ((d str)) -> str (js-sel-checks-cmd d)))
-    (job-in tmp 46 "g04-w10-security" (lambda ((d str)) -> str (w10-sec-cmd d)))
-    (job-timed tmp 42 "g04-w10p" (lambda ((d str)) -> str (w10p-cmd d)))
-    (job-in tmp 38 "g04-w10-color" (lambda ((d str)) -> str (w10-color-cmd d)))
-    (job-timed tmp 34 "g04-w10-aml" (lambda ((d str)) -> str (w10-aml-cmd d)))
+    (job-in tmp 16 "g04-js-selectors-w9b" (lambda ((d str)) -> str (js-sel-checks-cmd d 0)))
+    (job-in tmp 12 "g04-js-selectors-w10" (lambda ((d str)) -> str (js-sel-checks-cmd d 1)))
+    (job-in tmp 9 "g04-js-selectors-w10b" (lambda ((d str)) -> str (js-sel-checks-cmd d 2)))
+    (job-in tmp 12 "g04-js-selectors-raster" (lambda ((d str)) -> str (js-sel-checks-cmd d 3)))
+    (job-in tmp 10 "g04-js-selectors-selector" (lambda ((d str)) -> str (js-sel-checks-cmd d 4)))
+    (job-in tmp 30 "g04-w10-security-o2" (lambda ((d str)) -> str (w10-sec-cmd d 0)))
+    (job-in tmp 16 "g04-w10-security-contracts" (lambda ((d str)) -> str (w10-sec-cmd d 1)))
+    (job-timed tmp 42 "g04-w10p" (lambda ((d str)) -> str (w10p-cmd d (cat tmp "/shared-wasm"))))
+    (job-in tmp 12 "g04-w10-color-color" (lambda ((d str)) -> str (w10-color-cmd d 0)))
+    (job-in tmp 10 "g04-w10-color-html5-diet" (lambda ((d str)) -> str (w10-color-cmd d 1)))
+    (job-in tmp 10 "g04-w10-color-web" (lambda ((d str)) -> str (w10-color-cmd d 2)))
+    (job-in tmp 6 "g04-w10-color-boundaries" (lambda ((d str)) -> str (w10-color-cmd d 3)))
+    (job-timed tmp 12 "g04-w10-aml-aml" (lambda ((d str)) -> str (w10-aml-cmd d 0)))
+    (job-timed tmp 8 "g04-w10-aml-html5" (lambda ((d str)) -> str (w10-aml-cmd d 1)))
+    (job-timed tmp 8 "g04-w10-aml-wpt-size" (lambda ((d str)) -> str (w10-aml-cmd d 2)))
+    (job-timed tmp 18 "g04-w10-aml-burndown" (lambda ((d str)) -> str (w10-aml-cmd d 3)))
+    (job-timed tmp 6 "g04-w10-aml-shell" (lambda ((d str)) -> str (w10-aml-cmd d 4)))
     (job-timed tmp 34 "g04-render-bench" (lambda ((d str)) -> str (w11-render-cmd d)))
     (job-in tmp 28 "g04-net-live" (lambda ((d str)) -> str
       (bin-cmd d "--acr --lib-dir lib -O2 " "tests/browser/test_browser_net_live.aln" "tnet" "--call main" "")))
     (job-in tmp 28 "g04-media-shell" (lambda ((d str)) -> str
       "out=$(./build/alien-run --lib-dir lib tests/browser/test_browser_media_shell.aln) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'BROWSER_MEDIA_SHELL_OK 292/292'"))
-    (job-in tmp 26 "g04-w10-canvas" (lambda ((d str)) -> str (w10-canvas-cmd d)))
+    (job-in tmp 16 "g04-w10-canvas-canvas" (lambda ((d str)) -> str (w10-canvas-cmd d 0)))
+    (job-in tmp 5 "g04-w10-canvas-net" (lambda ((d str)) -> str (w10-canvas-cmd d 1)))
+    (job-in tmp 5 "g04-w10-canvas-media" (lambda ((d str)) -> str (w10-canvas-cmd d 2)))
     (job-timed tmp 22 "g04-security-v18" (lambda ((d str)) -> str
       (cat (bin-cmd d "--lib-dir lib -O2 " "tests/browser/test_browser_security_v18.aln" "tsec18" "--call main"
                     (cat (str (TSEC-V18-ASSERTIONS)) "/" (str (TSEC-V18-ASSERTIONS)) " V18 security assertions PASSED"))
@@ -1013,7 +1141,8 @@
            (bin-cmd d "--lib-dir lib -O1 --check-contracts " "tests/browser/test_browser_touch_bridge.aln" "ttb_c" "--call main" "ALL_TESTS_PASSED"))))
     (job-in tmp 8 "g04-render-math" (lambda ((d str)) -> str
       (bin-cmd d "--lib-dir lib -O2 --strict-types " "tests/browser/test_browser_render_math.aln" "trm" "--call main" "")))
-    (job-timed tmp 6 "g04-w12a-full" (lambda ((d str)) -> str (w10-full-cmd d)))))
+    (job-timed tmp 3 "g04-w12a-full-w12a" (lambda ((d str)) -> str (w10-full-cmd d 0)))
+    (job-timed tmp 3 "g04-w12a-full-full" (lambda ((d str)) -> str (w10-full-cmd d 1)))))
 
 ;; The Wasm32 bundles more than one gate reads, each built once in the first phase. The image decoder used to be
 ;; built again, byte for byte, inside gate 23, and the demo race used to compile the shell bundle for itself part
@@ -1046,11 +1175,15 @@
              "/ab_imgdec.wasm ALIEN_JS_WASM=" w "/ab_js.wasm ALIEN_MEDIA_WASM=" w "/ab_media.wasm ALIEN_SHELL_WASM=" w
              "/ab_shell.wasm ./build/alien-run --lib-dir lib tests/browser/test_browser_demo_race.aln")))
       (job-in tmp 28 "g06-wasm-net-aml" (lambda ((d str)) -> str (w10-wasm-cmd d "w10o_net_aml")))
-      (job-in tmp 20 "g06-wasm-html5" (lambda ((d str)) -> str
-        (w10-wasm-cmd d "w10i_html5 w10j_color_sec html5/w10l_html5_diet")))
-      (job-timed tmp 18 "g06-wasm-web" (lambda ((d str)) -> str
-        (cat (w10-wasm-cmd d "css/w10k_web shell_logic w10k_full") " && " (w12a-wasm-cmd d))))
-      (job-timed tmp 16 "g06-wasm-aml" (lambda ((d str)) -> str (w10-wasm-cmd d "w10a_aml w10h_wpt_size")))
+      (job-in tmp 5 "g06-wasm-html5-0" (lambda ((d str)) -> str (w10-wasm-cmd d "w10i_html5")))
+      (job-in tmp 8 "g06-wasm-html5-1" (lambda ((d str)) -> str (w10-wasm-cmd d "w10j_color_sec")))
+      (job-in tmp 7 "g06-wasm-html5-2" (lambda ((d str)) -> str (w10-wasm-cmd d "html5/w10l_html5_diet")))
+      (job-timed tmp 8 "g06-wasm-web-0" (lambda ((d str)) -> str (w10-wasm-cmd d "css/w10k_web")))
+      (job-timed tmp 4 "g06-wasm-web-1" (lambda ((d str)) -> str (w10-wasm-cmd d "shell_logic")))
+      (job-timed tmp 4 "g06-wasm-web-2" (lambda ((d str)) -> str (w10-wasm-cmd d "w10k_full")))
+      (job-timed tmp 2 "g06-wasm-w12a" (lambda ((d str)) -> str (w12a-wasm-cmd d)))
+      (job-timed tmp 10 "g06-wasm-aml-0" (lambda ((d str)) -> str (w10-wasm-cmd d "w10a_aml")))
+      (job-timed tmp 6 "g06-wasm-aml-1" (lambda ((d str)) -> str (w10-wasm-cmd d "w10h_wpt_size")))
       (job-timed tmp 4 "g06-node-full" (lambda ((d str)) -> str (gate6-wasm-full-cmd w)))
       (job-timed tmp 4 "g06-node-split" (lambda ((d str)) -> str (gate6-wasm-split-cmd w)))
       (job-in tmp 2 "g06-node-js" (lambda ((d str)) -> str (gate6-wasm-js-cmd w))))))
@@ -1149,7 +1282,7 @@
       (node-gate "21. AlienBrowser V16/V17 Cold Wasm32 Ratchet, Opt-In v16_promises + rAF, Reset Fence, 10->12->11 Rollback Rejection, missing_canvases Recovery & scroll_at_rgba E2E" "[SKIP] 21. V16 Live Wasm32 E2E (node not on PATH)\n" nil
                  (list (job-in tmp 2 "g21-cold-raf" (lambda ((d str)) -> str (gate21-v16-live-e2e-cmd w)))) node?)
       (node-gate "22. AlienBrowser V18 Diet Wave 8 (<440 KiB gz9, <=483,488 B GNU gz9 & <=484,921 B Node gz9, 0/54 banned cold modules + <=21 leaf verify_sec (<=4 KiB) + 0 poly rt fns + sym parity, 0 imports) + Live Dev-Px Scroll/Click/Hover/Close-Ingress & Canvas 2D E2E" "[SKIP] 22. V17/V18 Live Wasm32 E2E (node not on PATH)\n" nil
-                 (list (job-in tmp 3 "g22-diet-canvas" (lambda ((d str)) -> str (gate22-v17-live-e2e-cmd w)))) node?)
+                 (list (job-in tmp 3 "g22-diet-canvas" (lambda ((d str)) -> str (gate22-v17-live-e2e-cmd w d)))) node?)
       (gate "23. Mobile V18 AOT smoke_v18.aln (16 checks at -O1 and -O2)" nil
             (list (job-in tmp 5 "g23-mobile-v18" (lambda ((d str)) -> str
                     "./build/alien-run --lib-dir lib tests/browser/run_mobile_smokes.aln v18"))))
@@ -1157,7 +1290,7 @@
             (list (job-timed tmp 118 "g23-mac-runner" (lambda ((d str)) -> str
                     "./build/alien-run --lib-dir lib --lib-dir bench/browser/macos --lib-dir tests/browser tests/browser/run_macos_v18_test.aln"))))
       (node-gate "23. AlienBrowser V18 64 MiB ImgDec Sandbox (max_pages=1024, no-eh, 0 imports), Chrome BiDi Strip, Pure V18 --caps none --strict-types" "[SKIP] 23. V18 ImgDec E2E (node not on PATH)\n" nil
-                 (list (job-in tmp 19 "g23-imgdec-checks" (lambda ((d str)) -> str (gate23-v18-e2e-cmd w)))) node?)
+                 (list (job-in tmp 19 "g23-imgdec-checks" (lambda ((d str)) -> str (gate23-v18-e2e-cmd w d)))) node?)
       (gate "24. AlienBrowser Formal Extraction Zero-Drift SHA-256 Manifest, 0-Sorry/Axiom/Mathlib Audit & 9/9 V18 Production Caller Pinning" nil
             (list (job-in tmp 4 "g24-extraction" (lambda ((d str)) -> str
                     "./build/alien-run --lib-dir lib tests/browser/check_browser_extraction.aln"))))
@@ -1175,8 +1308,8 @@
   (let* ((c (vec tmp (has-bin? "node") (or (has-bin? "clang") (has-bin? "cc")) (has-bin? "lean")))
          (gates (append (gates-a c require-lean) (gates-b c)))
          (workers (browser-test-jobs))
-         (early (run-phase workers gates t))
-         (done (run-phase workers gates nil)))
+         (early (run-phase workers gates t nil))
+         (done (run-phase workers gates nil early)))
     (report-gates gates 0 (append early done))))
 
 ;; Focused Wave 12A runner uses the same gate snippets as the full browser matrix.
