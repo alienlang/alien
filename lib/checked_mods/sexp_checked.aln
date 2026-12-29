@@ -1,0 +1,546 @@
+;;; Pure, bounded linear O(n) S-expression wire validator and canonical
+;;; string/atom emitters (`--caps none --strict-types --fail-on-opt-fallback`,
+;;; ZERO imports, strictly self-tail-recursive, Wasm32 `--wasm-no-tail-call` safe).
+;;; The `-into` entry points take the caller vector and are zero-alloc;
+;;; the `sexp-validate` wrapper allocates its own meta vector.
+;;;
+;;; Grammar: balanced `(...)` lists, `;` line comments to LF or EOF, `"..."` strings
+;;; with strict escapes (`\"` `\\` `\n` `\r` `\t` `\xHH` `\uXXXX`), and atoms
+;;; (maximal runs of bytes excluding whitespace, parens, quote, and semicolon).
+;;; This is a standalone wire S-expression profile for checked framing; it is not
+;;; Alien's own `lib/surface/sexpr.aln` reader syntax.
+;;; Whitespace bytes are space, tab, LF, FF, and CR in CRLF only (bare CR fails).
+;;; Strict RFC 3629 UTF-8 is enforced over the whole span first, rejecting bare CR,
+;;; C0 controls except tab/LF/FF/CR, DEL, C1 controls, and stray BOM.
+;;; Optional BOM skip applies only to one leading BOM at `start` when mask 1 (BOM) is set.
+;;; The `\xHH` escape denotes a code point in 0..255, judged by the same decoded-value
+;;; rule as `\uXXXX` (not a raw byte). Surrogate code points D800..DFFF are refused,
+;;; so a surrogate pair spelled as two `\u` escapes is refused rather than joined.
+;;; The `max-str-len` budget and `meta[8]` count raw content bytes including escapes,
+;;; not decoded characters. Adjacent atoms are caller separated: two atoms with no
+;;; intervening delimiter validate as one atom, so emit callers insert a delimiter
+;;; when separate atoms are wanted.
+;;; Error codes: -1 bad args/bounds/flags/caps/short meta, -2 strict UTF-8 failure,
+;;; -3 malformed structure (unbalanced, unterminated string, empty, second datum
+;;; under single mode, stray close), -4 max-depth, -5 max-nodes, -6 max-atom-len,
+;;; -7 max-str-len, -8 invalid string escape. On success meta[0] is `end`.
+;;; Meta (10 slots): [0]=rc/next_pos, [1]=absolute error offset, or -1 when there
+;;; is no offset (bad args/bounds/flags/caps, even when start > 0),
+;;; [2]=node_count, [3]=max_depth, [4]=top_count, [5]=str_count, [6]=atom_count,
+;;; [7]=max_atom_len, [8]=max_str_len, [9]=bom_skipped (0/1).
+;;; An empty span (no top-level datum) reports -3 at `start`. An unterminated
+;;; string reports -3 at `end`; a lone trailing backslash reports -8 at the
+;;; backslash index.
+;;; Every `-into` emitter leaves `out` unchanged when its size function reports -1
+;;; or the emitted span does not fit at `wp`. The destination fit pre-check is
+;;; `(sexp-span-ok? (u8-vec-len out) wp size)`; span checks are exported as
+;;; `sexp-bounds-ok?` and `sexp-span-ok?` for caller reuse.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module sexp_checked
+  (export sexp-bounds-ok? sexp-span-ok? sexp-flags-valid? sexp-meta-new sexp-meta-rc
+          sexp-utf8-valid-span? sexp-validate-into sexp-validate sexp-valid?
+          sexp-str-wire-size sexp-emit-str-into sexp-atom-wire-size sexp-emit-atom-into
+          sexp-err-msg)
+
+  ;; True iff [pos..end) is a valid subrange of a buffer of length n.
+  ;; Callers reuse this span check before indexing.
+  (def sexp-bounds-ok? ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; Safe byte read returning 0 when i is out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe byte write leaving out unchanged when wp or b is out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe metadata slot read returning -1 when i is out of bounds.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Safe metadata slot write leaving m unchanged when i is out of bounds.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; True when flags only sets known masks 1 and 2 (0 <= flags <= 3).
+  (def sexp-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 3)))
+
+  ;; Extract mask 1 (BOM) (allow one leading BOM skip).
+  (def- flag-bom? ((flags i64)) -> bool
+    (= (mod flags 2) 1))
+
+  ;; Extract mask 2 (single datum) (require exactly one top-level datum).
+  (def- flag-single? ((flags i64)) -> bool
+    (= (mod (/ flags 2) 2) 1))
+
+  ;; Allocate a fresh 10-slot metadata vector initialized to -1.
+  (def sexp-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Return meta[0] when meta holds a valid result (len >= 10), else -1.
+  (def sexp-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Clear slots i..i+rem of an undersized metadata vector to -1.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond ((<= rem 0) meta) ((>= i (i64-vec-len meta)) meta)
+          (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  ;; Clear every slot of an undersized (< 10-slot) metadata vector to -1.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta))) (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; Overwrite all 10 slots of meta (or clear every slot to -1 when len < 10).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10) (clear-short-meta meta)
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+        5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+
+  ;; Record negative error code err in meta[0] and clear slots 1..9 to -1.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Record error err with absolute offending offset off in meta[1].
+  (def- meta-fail-at ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
+    (meta-write meta err off -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; True when b is whitespace (space, tab, LF, FF, CR part of CRLF).
+  (def- is-ws-byte? ((b i64)) -> bool
+    (or (= b 32) (= b 9) (= b 10) (= b 12) (= b 13)))
+
+  ;; True when b may appear inside an atom (not whitespace/paren/quote/semicolon).
+  (def- is-atom-byte? ((b i64)) -> bool
+    (and (not (is-ws-byte? b)) (not (= b 40)) (not (= b 41))
+         (not (= b 34)) (not (= b 59))))
+
+  ;; True when b is a delimiter that can never appear inside an atom.
+  (def- is-delim-byte? ((b i64)) -> bool
+    (or (is-ws-byte? b) (= b 40) (= b 41) (= b 34) (= b 59)))
+
+  ;; Hex digit value of b (0..15) or -1 when b is not 0-9/a-f/A-F.
+  (def- hex-val ((b i64)) -> i64
+    (cond ((and (>= b 48) (<= b 57)) (- b 48))
+          ((and (>= b 65) (<= b 70)) (+ (- b 65) 10))
+          ((and (>= b 97) (<= b 102)) (+ (- b 97) 10))
+          (t -1)))
+
+  ;; Parse exactly two hex digits at buf[p..p+2); 0..255 or -1.
+  (def- parse-hex2 ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (cond ((or (< p 0) (> (+ p 2) end)) -1)
+          (t
+           (let ((h1 (hex-val (get-u8 buf p))) (h2 (hex-val (get-u8 buf (+ p 1)))))
+             (if (or (< h1 0) (< h2 0)) -1 (+ (* h1 16) h2))))))
+
+  ;; Parse exactly four hex digits at buf[p..p+4); 0..65535 or -1.
+  (def- parse-hex4 ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (cond ((or (< p 0) (> (+ p 4) end)) -1)
+          (t
+           (let ((h1 (hex-val (get-u8 buf p))) (h2 (hex-val (get-u8 buf (+ p 1))))
+                 (h3 (hex-val (get-u8 buf (+ p 2)))) (h4 (hex-val (get-u8 buf (+ p 3)))))
+             (if (or (< h1 0) (< h2 0) (< h3 0) (< h4 0))
+               -1
+               (+ (* (+ (* h1 16) h2) 256) (+ (* h3 16) h4)))))))
+
+  ;; True when buf[i] is in-bounds of buf[0..end) and lies in [lo, hi].
+  (def- utf8-cont? ((buf &u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (if (and (>= i 0) (< i end) (< i (u8-vec-len buf)))
+      (let ((b (u8-vec-ref buf i))) (and (>= b lo) (<= b hi)))
+      nil))
+
+  ;; Return valid RFC 3629 UTF-8 codepoint byte width (1..4) at buf[i..end), or 0.
+  (def- utf8-step ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (or (< i 0) (>= i end) (>= i (u8-vec-len buf)))
+      0
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((< b 128) 1)
+          ((< b 194) 0)
+          ((< b 224)
+           (if (and (<= (+ i 2) end) (utf8-cont? buf (+ i 1) end 128 191)) 2 0))
+          ((< b 240)
+           (if (and (<= (+ i 3) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 224) 160 128) (if (= b 237) 159 191))
+                    (utf8-cont? buf (+ i 2) end 128 191))
+             3
+             0))
+          ((< b 245)
+           (if (and (<= (+ i 4) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 240) 144 128) (if (= b 244) 143 191))
+                    (utf8-cont? buf (+ i 2) end 128 191)
+                    (utf8-cont? buf (+ i 3) end 128 191))
+             4
+             0))
+          (t 0)))))
+
+  ;; Decode the scalar value at buf[i..end) using step w, or -1 when invalid.
+  (def- utf8-scalar ((buf &u8-vec) (i i64) (end i64) (w i64)) -> i64
+    (cond
+      ((= w 1) (get-u8 buf i))
+      ((= w 2)
+       (let ((b0 (get-u8 buf i)) (b1 (get-u8 buf (+ i 1))))
+         (+ (* (mod b0 32) 64) (mod b1 64))))
+      ((= w 3)
+       (let ((b0 (get-u8 buf i)) (b1 (get-u8 buf (+ i 1))) (b2 (get-u8 buf (+ i 2))))
+         (+ (* (+ (* (mod b0 16) 64) (mod b1 64)) 64) (mod b2 64))))
+      ((= w 4)
+       (let ((b0 (get-u8 buf i)) (b1 (get-u8 buf (+ i 1)))
+             (b2 (get-u8 buf (+ i 2))) (b3 (get-u8 buf (+ i 3))))
+         (+ (* (+ (* (+ (* (mod b0 8) 64) (mod b1 64)) 64) (mod b2 64)) 64) (mod b3 64))))
+      (t -1)))
+
+  ;; True when scalar value v is a forbidden control or stray BOM (FEFF).
+  (def- scalar-forbidden? ((v i64)) -> bool
+    (or (and (>= v 0) (<= v 8)) (= v 11) (and (>= v 14) (<= v 31))
+        (= v 127) (and (>= v 128) (<= v 159)) (= v 65279)))
+
+  ;; True when decoded escape value v is a legal scalar (not surrogate/control/BOM).
+  (def- esc-decoded-ok? ((v i64)) -> bool
+    (and (not (scalar-forbidden? v))
+         (not (and (>= v 55296) (<= v 57343)))))
+
+  ;; Find the first strict UTF-8/control error in buf[i..end), or -1 when clean.
+  ;; Error offset is the absolute index of the offending codepoint first byte.
+  (def- utf8-find-error ((buf &u8-vec) (i i64) (end i64) (check-cr bool)
+                         (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) -1)
+      ((<= rem 0) i)
+      (t
+       (let ((w (utf8-step buf i end)))
+         (cond
+           ((= w 0) i)
+           ((scalar-forbidden? (utf8-scalar buf i end w)) i)
+           ((and check-cr (= (get-u8 buf i) 13)
+                 (or (>= (+ i 1) end) (not (= (get-u8 buf (+ i 1)) 10))))
+            i)
+           (t (utf8-find-error buf (+ i w) end check-cr (- rem 1))))))))
+
+  ;; True when buf[pos..end) is strict RFC 3629 UTF-8 with no forbidden controls.
+  ;; This check is strict (no BOM allowance, FEFF forbidden, bare CR forbidden).
+  (def sexp-utf8-valid-span? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf)))
+      nil
+      (= (utf8-find-error buf pos end t (- end pos)) -1)))
+
+  ;; True when buf[pos..end) begins with the 3-byte UTF-8 BOM EF BB BF.
+  (def- has-bom? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (>= (- end pos) 3)
+         (= (get-u8 buf pos) 239) (= (get-u8 buf (+ pos 1)) 187)
+         (= (get-u8 buf (+ pos 2)) 191)))
+
+  ;; Scan string payload from p (just after opening quote) to the closing quote.
+  ;; Returns next-pos (>= 0) on success, or -(offset+1) where offset is end for
+  ;; unterminated (-3) or the backslash index for a bad escape (-8). Caller decodes.
+  (def- sexp-scan-string ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p end) (- -1 end))
+      ((<= rem 0) (- -1 end))
+      (t
+       (let ((b (get-u8 buf p)))
+         (cond
+           ((= b 34) (+ p 1))
+           ((= b 92)
+            (let ((e (get-u8 buf (+ p 1))))
+              (cond
+                ((>= (+ p 1) end) (- -1 p))
+                ((or (= e 34) (= e 92) (= e 110) (= e 114) (= e 116))
+                 (sexp-scan-string buf (+ p 2) end (- rem 1)))
+                ((= e 120)
+                 (let ((v (parse-hex2 buf (+ p 2) end)))
+                   (cond
+                     ((< v 0) (- -1 p))
+                     ((not (esc-decoded-ok? v)) (- -1 p))
+                     (t (sexp-scan-string buf (+ p 4) end (- rem 1))))))
+                ((= e 117)
+                 (let ((v (parse-hex4 buf (+ p 2) end)))
+                   (cond
+                     ((< v 0) (- -1 p))
+                     ((not (esc-decoded-ok? v)) (- -1 p))
+                     (t (sexp-scan-string buf (+ p 6) end (- rem 1))))))
+                (t (- -1 p)))))
+           (t (sexp-scan-string buf (+ p 1) end (- rem 1))))))))
+
+  ;; Advance past whitespace and ; comments from i, returning the next datum index.
+  ;; cc is true inside a comment; only LF ends a comment (CRLF counts as LF).
+  (def- sexp-skip ((buf &u8-vec) (i i64) (end i64) (cc bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) i)
+      ((<= rem 0) i)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((and cc (= b 10)) (sexp-skip buf (+ i 1) end nil (- rem 1)))
+           (cc (sexp-skip buf (+ i 1) end t (- rem 1)))
+           ((= b 59) (sexp-skip buf (+ i 1) end t (- rem 1)))
+           ((is-ws-byte? b) (sexp-skip buf (+ i 1) end nil (- rem 1)))
+           (t i))))))
+
+  ;; Advance past the atom starting at i, returning the first delimiter index.
+  (def- sexp-atom-end ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) i)
+      ((<= rem 0) i)
+      ((is-atom-byte? (get-u8 buf i))
+       (sexp-atom-end buf (+ i 1) end (- rem 1)))
+      (t i)))
+
+  ;; Main single-pass structural scan over buf starting at i (after BOM skip).
+  ;; Threaded counts live in meta[2..8]; depth and fuel are carried explicitly.
+  ;; meta[9] is scratch for the string helper (next-pos or error code).
+  ;; Finish a scan that reached end-of-input, writing final counts or -3.
+  (def- sexp-finish ((start i64) (end i64) (depth i64) (nodes i64) (top i64)
+                    (s-cnt i64) (a-cnt i64) (maxd i64) (maxa i64) (maxs i64)
+                    (bom i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((not (= depth 0)) (meta-fail-at meta -3 end))
+      ((= top 0) (meta-fail-at meta -3 start))
+      (t (meta-write meta end -1 nodes maxd top s-cnt a-cnt maxa maxs bom))))
+
+  (def- sexp-scan ((buf &u8-vec) (start i64) (end i64) (i i64) (depth i64)
+                   (nodes i64) (top i64) (s-cnt i64) (a-cnt i64) (maxd i64)
+                   (maxa i64) (maxs i64) (rem i64) (flags i64)
+                   (max-depth i64) (max-nodes i64) (max-atom i64) (max-str i64)
+                   (bom i64) (meta !i64-vec)) -> !i64-vec
+    (requires (and (>= rem 0) (>= i 0) (<= i end) (<= end (u8-vec-len buf))))
+    (decreases rem)
+    (let ((j (sexp-skip buf i end nil (- end i))))
+      (cond
+        ((>= j end)
+         (sexp-finish start end depth nodes top s-cnt a-cnt maxd maxa maxs bom meta))
+        ((<= rem 0) (meta-fail-at meta -3 end))
+        ((and (flag-single? flags) (= depth 0) (>= top 1)) (meta-fail-at meta -3 j))
+        (t
+         (let ((b (get-u8 buf j)))
+           (cond
+             ((= b 40)
+              (let ((d2 (+ depth 1))
+                    (n2 (+ nodes 1))
+                    (t2 (if (= depth 0) (+ top 1) top))
+                    (md (if (> (+ depth 1) maxd) (+ depth 1) maxd)))
+                (cond
+                  ((> d2 max-depth) (meta-fail-at meta -4 j))
+                  ((> n2 max-nodes) (meta-fail-at meta -5 j))
+                  (t
+                   (sexp-scan buf start end (+ j 1) d2 n2 t2 s-cnt a-cnt md maxa maxs
+                              (- rem 1) flags max-depth max-nodes max-atom max-str bom meta)))))
+             ((= b 41)
+              (cond
+                ((= depth 0) (meta-fail-at meta -3 j))
+                (t
+                 (sexp-scan buf start end (+ j 1) (- depth 1) nodes top s-cnt a-cnt
+                            maxd maxa maxs (- rem 1) flags max-depth max-nodes
+                            max-atom max-str bom meta))))
+             ((= b 34)
+              (let ((rc (sexp-scan-string buf (+ j 1) end (- end (+ j 1)))))
+                (cond
+                  ((< rc 0)
+                   (let* ((off (- -1 rc))
+                          (code (if (= off end) -3 -8)))
+                     (meta-fail-at meta code off)))
+                  (t
+                   (let* ((next rc)
+                          (slen (- (- next j) 2))
+                          (n2 (+ nodes 1))
+                          (t2 (if (= depth 0) (+ top 1) top))
+                          (sc (+ s-cnt 1))
+                          (mx (if (> slen maxs) slen maxs)))
+                     (cond
+                       ((> slen max-str) (meta-fail-at meta -7 j))
+                       ((> n2 max-nodes) (meta-fail-at meta -5 j))
+                       (t
+                        (sexp-scan buf start end next depth n2 t2 sc a-cnt maxd maxa mx
+                                   (- rem 1) flags max-depth max-nodes max-atom max-str bom meta))))))))
+             (t
+              (let* ((k (sexp-atom-end buf j end (- end j)))
+                     (alen (- k j))
+                     (n2 (+ nodes 1))
+                     (t2 (if (= depth 0) (+ top 1) top))
+                     (ac (+ a-cnt 1))
+                     (mx (if (> alen maxa) alen maxa)))
+                (cond
+                  ((<= alen 0) (meta-fail-at meta -3 j))
+                  ((> alen max-atom) (meta-fail-at meta -6 j))
+                  ((> n2 max-nodes) (meta-fail-at meta -5 j))
+                  (t
+                   (sexp-scan buf start end k depth n2 t2 s-cnt ac maxd mx maxs
+                              (- rem 1) flags max-depth max-nodes max-atom max-str bom meta)))))))))))
+
+  ;; Zero-alloc validator reusing caller meta (len >= 10).
+  ;; On success meta[0] is end; on failure meta[0] is err and meta[1] is the
+  ;; absolute offset (-1 when there is no offset, even when start > 0; empty
+  ;; input reports start). Bad caller bounds fail closed with -1.
+  (def sexp-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                           (max-depth i64) (max-nodes i64) (max-atom i64)
+                           (max-str i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (sexp-bounds-ok? (u8-vec-len buf) pos end))
+           (not (sexp-flags-valid? flags))
+           (<= max-depth 0) (<= max-nodes 0) (<= max-atom 0) (<= max-str 0))
+       (meta-fail meta -1))
+      (t
+       (let* ((p0 (if (and (flag-bom? flags) (has-bom? buf pos end)) (+ pos 3) pos))
+              (bom (if (= p0 pos) 0 1))
+              (eoff (utf8-find-error buf p0 end t (- end p0))))
+         (if (>= eoff 0)
+           (meta-fail-at meta -2 eoff)
+           (sexp-scan buf pos end p0 0 0 0 0 0 0 0 0 (- end p0) flags
+                      max-depth max-nodes max-atom max-str bom
+                      (meta-write meta -1 -1 0 0 0 0 0 0 0 0)))))))
+
+  ;; Convenience validator returning end on success or -1..-8 on error.
+  ;; Allocates its own meta vector; prefer sexp-validate-into for zero-alloc reuse.
+  (def sexp-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                      (max-depth i64) (max-nodes i64) (max-atom i64)
+                      (max-str i64)) -> i64
+    (sexp-meta-rc
+      (sexp-validate-into buf pos end flags max-depth max-nodes max-atom max-str
+                          (sexp-meta-new))))
+
+  ;; Boolean predicate true iff buf[pos..end) holds one valid datum sequence.
+  (def sexp-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                    (max-depth i64) (max-nodes i64) (max-atom i64)
+                    (max-str i64)) -> bool
+    (>= (sexp-validate buf pos end flags max-depth max-nodes max-atom max-str) 0))
+
+  ;; Overflow-free span check: 0 <= sp, 0 <= slen, and sp+slen within blen.
+  ;; Callers reuse this span check before touching src[sp..sp+slen).
+  (def sexp-span-ok? ((blen i64) (sp i64) (slen i64)) -> bool
+    (and (>= sp 0) (>= slen 0) (<= sp blen) (<= slen (- blen sp))))
+
+  ;; Count bytes in src[sp..sp+slen) needing an escape (quote/backslash/LF/CR/tab).
+  ;; Strictly self-tail-recursive in acc, so the C stack stays O(1) in slen.
+  (def- str-special-count ((src &u8-vec) (sp i64) (slen i64) (acc i64) (rem i64)) -> i64
+    (requires (and (>= rem 0) (>= acc 0)))
+    (decreases rem)
+    (cond
+      ((<= rem 0) acc)
+      ((<= slen 0) acc)
+      (t
+       (let* ((b (get-u8 src sp))
+              (inc (if (or (= b 34) (= b 92) (= b 10) (= b 13) (= b 9)) 1 0)))
+         (str-special-count src (+ sp 1) (- slen 1) (+ acc inc) (- rem 1))))))
+
+  ;; Exact canonical wire byte length of a quoted string, or -1 when invalid.
+  ;; Precondition for the span: src[sp..sp+slen) must be strict UTF-8 with no
+  ;; forbidden controls except tab/LF/CR and no stray BOM; invalid spans fail.
+  (def sexp-str-wire-size ((src &u8-vec) (sp i64) (slen i64)) -> i64
+    (if (or (not (sexp-span-ok? (u8-vec-len src) sp slen))
+            (not (= (utf8-find-error src sp (+ sp slen) nil slen) -1)))
+      -1
+      (+ (+ slen (str-special-count src sp slen 0 slen)) 2)))
+
+  ;; Copy src[so..so+n) into out[do..do+n) in rem steps.
+  (def- copy-span ((out !u8-vec) (do i64) (src &u8-vec) (so i64) (n i64)
+                   (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((<= n 0) out)
+      (t (copy-span (put-u8 out do (get-u8 src so)) (+ do 1) src (+ so 1)
+                    (- n 1) (- rem 1)))))
+
+  ;; Write escaped string payload src[sp..sp+slen) into out starting at dst.
+  (def- emit-payload ((out !u8-vec) (dst i64) (src &u8-vec) (sp i64)
+                      (slen i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= slen 0) out)
+      ((<= rem 0) out)
+      (t
+       (let ((b (get-u8 src sp)))
+         (cond
+           ((= b 34) (emit-payload (put-u8 (put-u8 out dst 92) (+ dst 1) 34)
+                                    (+ dst 2) src (+ sp 1) (- slen 1) (- rem 1)))
+           ((= b 92) (emit-payload (put-u8 (put-u8 out dst 92) (+ dst 1) 92)
+                                    (+ dst 2) src (+ sp 1) (- slen 1) (- rem 1)))
+           ((= b 10) (emit-payload (put-u8 (put-u8 out dst 92) (+ dst 1) 110)
+                                    (+ dst 2) src (+ sp 1) (- slen 1) (- rem 1)))
+           ((= b 13) (emit-payload (put-u8 (put-u8 out dst 92) (+ dst 1) 114)
+                                    (+ dst 2) src (+ sp 1) (- slen 1) (- rem 1)))
+           ((= b 9) (emit-payload (put-u8 (put-u8 out dst 92) (+ dst 1) 116)
+                                   (+ dst 2) src (+ sp 1) (- slen 1) (- rem 1)))
+           (t (emit-payload (put-u8 out dst b) (+ dst 1) src (+ sp 1)
+                            (- slen 1) (- rem 1))))))))
+
+  ;; Canonical quoted-string emitter into out[wp..wp+size).
+  ;; Precondition: src[sp..sp+slen) must be strict UTF-8 without forbidden
+  ;; controls except tab/LF/CR and without stray BOM. On invalid span, bad
+  ;; bounds, or O(1) capacity failure, out is returned byte-identical.
+  ;; The destination fit pre-check is `(sexp-span-ok? (u8-vec-len out) wp size)`.
+  (def sexp-emit-str-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64)
+                           (slen i64)) -> !u8-vec
+    (let ((sz (sexp-str-wire-size src sp slen)))
+      (if (or (< sz 0) (< wp 0) (> wp (u8-vec-len out))
+              (> sz (- (u8-vec-len out) wp)))
+        out
+        (let* (((o1 !u8-vec) (put-u8 out wp 34))
+               ((o2 !u8-vec) (emit-payload o1 (+ wp 1) src sp slen slen)))
+          (put-u8 o2 (+ wp (- sz 1)) 34)))))
+
+  ;; True iff every byte in src[sp..sp+slen) is a legal atom byte (no delimiter).
+  (def- atom-bytes-ok? ((src &u8-vec) (sp i64) (slen i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= slen 0) t)
+      ((<= rem 0) nil)
+      (t
+       (let ((b (get-u8 src sp)))
+         (if (is-delim-byte? b)
+           nil
+           (atom-bytes-ok? src (+ sp 1) (- slen 1) (- rem 1)))))))
+
+  ;; Exact canonical wire byte length of an atom (its span length), or -1.
+  ;; Precondition: src[sp..sp+slen) must be strict UTF-8 without forbidden
+  ;; controls/BOM and without any delimiter byte, with slen >= 1.
+  (def sexp-atom-wire-size ((src &u8-vec) (sp i64) (slen i64)) -> i64
+    (if (or (not (sexp-span-ok? (u8-vec-len src) sp slen)) (<= slen 0)
+            (not (= (utf8-find-error src sp (+ sp slen) nil slen) -1))
+            (not (atom-bytes-ok? src sp slen slen)))
+      -1
+      slen))
+
+  ;; Canonical atom emitter copying src[sp..sp+slen) into out[wp..wp+slen).
+  ;; Same UTF-8 precondition as sexp-atom-wire-size. On invalid span or O(1)
+  ;; capacity failure, out is returned byte-identical.
+  ;; The destination fit pre-check is `(sexp-span-ok? (u8-vec-len out) wp size)`.
+  (def sexp-emit-atom-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64)
+                            (slen i64)) -> !u8-vec
+    (let ((sz (sexp-atom-wire-size src sp slen)))
+      (if (or (< sz 0) (< wp 0) (> wp (u8-vec-len out))
+              (> sz (- (u8-vec-len out) wp)))
+        out
+        (copy-span out wp src sp slen slen))))
+
+  ;; Human-readable diagnostic string for error codes -1..-8.
+  (def sexp-err-msg ((r i64)) -> str
+    (case r
+      (-1 "sexp: bad args, bounds, flags, caps, or undersized meta")
+      (-2 "sexp: invalid UTF-8 or forbidden control or bare CR or stray BOM")
+      (-3 "sexp: unbalanced parens or unterminated string or empty or extra datum")
+      (-4 "sexp: max-depth exceeded")
+      (-5 "sexp: max-nodes exceeded")
+      (-6 "sexp: max-atom-len exceeded")
+      (-7 "sexp: max-str-len exceeded")
+      (-8 "sexp: invalid string escape")
+      (else "sexp: malformed"))))

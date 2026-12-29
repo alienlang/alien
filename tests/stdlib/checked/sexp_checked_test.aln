@@ -1,0 +1,691 @@
+;;; tests/stdlib/checked/sexp_checked_test.aln -- S-expression wire validator,
+;;; strict UTF-8 scanner, balanced-list/comment/string checks, DoS budgets,
+;;; and canonical string/atom emitters with zero-alloc reuse tests.
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import sexp_checked :as sx)
+
+;; Copy binary string s into !u8-vec starting at index i.
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+(def- u8-from-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+;; Build a u8-vec from a list of byte values.
+(def- u8-list-loop ((out !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (fx+ i 1) (cdr xs))))
+
+(def- u8-of ((xs (list i64))) -> u8-vec
+  (u8-list-loop (u8-vec-make (length xs) 0) 0 xs))
+
+;; True iff all bytes in buf[i..end) equal val.
+(def- all-u8-eq? ((buf &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref buf i) val)) nil)
+    (t (all-u8-eq? buf (fx+ i 1) end val))))
+
+;; True iff all slots i..end of v equal val.
+(def- all-i64-eq? ((v &i64-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) end val))))
+
+;; Convenience default validator wrapper over full buf.
+(def- val-def ((buf &u8-vec) (flags i64)) -> i64
+  (sx/sexp-validate buf 0 (u8-vec-len buf) flags 32 1024 256 256))
+
+;; Build buf = prefix (5 bytes A..E) + payload, for start>0 absolute-offset checks.
+(def- u8-prefix-plus ((pre (list i64)) (pay (list i64))) -> u8-vec
+  (u8-of (append pre pay)))
+
+;; Return true iff sx/sexp-validate-into gives err code and absolute off.
+(def- check-err-off ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                    (maxd i64) (maxn i64) (maxa i64) (maxs i64)
+                    (err i64) (off i64)) -> bool
+  (let* (((m !i64-vec)
+          (sx/sexp-validate-into buf start end flags maxd maxn maxa maxs (sx/sexp-meta-new)))
+         (rc (sx/sexp-meta-rc m))
+         (o1 (i64-vec-ref m 1)))
+    (and (fx= rc err) (fx= o1 off))))
+
+;; Return true iff validator succeeds with next_pos end and meta[1] == -1.
+(def- check-ok ((buf &u8-vec) (start i64) (end i64) (flags i64)
+               (maxd i64) (maxn i64) (maxa i64) (maxs i64)) -> bool
+  (let* (((m !i64-vec)
+          (sx/sexp-validate-into buf start end flags maxd maxn maxa maxs (sx/sexp-meta-new)))
+         (r0 (i64-vec-ref m 0))
+         (r1 (i64-vec-ref m 1)))
+    (and (fx= r0 end) (fx= r1 -1))))
+
+;; True iff u8-vecs a[0..n) and b[0..n) hold identical bytes.
+(def- u8-vec-eq-loop ((a &u8-vec) (b &u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-vec-eq-loop a b (fx+ i 1) n))))
+
+;; True iff out[0..n) holds the n bytes of want (used after canary fills).
+(def- u8-prefix-eq? ((out &u8-vec) (want &u8-vec) (n i64)) -> bool
+  (and (fx= (u8-vec-len want) n) (u8-vec-eq-loop out want 0 n)))
+
+;; True iff out[off..off+n) holds the n bytes of want.
+(def- u8-slice-eq-loop ((out &u8-vec) (want &u8-vec) (off i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref out (fx+ off i)) (u8-vec-ref want i))) nil)
+    (t (u8-slice-eq-loop out want off (fx+ i 1) n))))
+
+(def- u8-slice-eq? ((out &u8-vec) (want &u8-vec) (off i64) (n i64)) -> bool
+  (and (fx= (u8-vec-len want) n) (u8-slice-eq-loop out want off 0 n)))
+
+;; True iff slots 0..9 of m equal the 10 expected values in want, in order.
+(def- meta10-loop ((m &i64-vec) (xs (list i64)) (i i64)) -> bool
+  (cond
+    ((null xs) t)
+    ((fx>= i 10) nil)
+    ((fx>= i (i64-vec-len m)) nil)
+    ((not (fx= (i64-vec-ref m i) (car xs))) nil)
+    (t (meta10-loop m (cdr xs) (fx+ i 1)))))
+
+;; True iff m holds exactly the 10 expected slots.
+(def- meta10-eq? ((m &i64-vec) (want (list i64))) -> bool
+  (and (fx= (i64-vec-len m) 10)
+       (fx= (length want) 10)
+       (meta10-loop m want 0)))
+
+;; Validate with a 777-prefilled meta, requiring all 10 slots equal want.
+(def- check-ok10 ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                  (maxd i64) (maxn i64) (maxa i64) (maxs i64)
+                  (want (list i64))) -> bool
+  (let* (((m !i64-vec)
+          (sx/sexp-validate-into buf start end flags maxd maxn maxa maxs (i64-vec-make 10 777))))
+    (meta10-eq? m want)))
+
+;; Validate with a 777-prefilled meta, requiring err/off and slots 2..9 at -1.
+(def- check-err10 ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                   (maxd i64) (maxn i64) (maxa i64) (maxs i64)
+                   (err i64) (off i64)) -> bool
+  (check-ok10 buf start end flags maxd maxn maxa maxs
+              (list err off -1 -1 -1 -1 -1 -1 -1 -1)))
+
+;; Fill buf[0..n) with 97, except every 1000th byte (i mod 1000 == 999) is 10.
+(def- fill-long-loop ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (let ((b (if (fx= (mod i 1000) 999) 10 97)))
+      (fill-long-loop (u8-vec-set out i b) (fx+ i 1) n))))
+
+;; Count bytes in buf[0..n) needing a two-byte escape (34, 92, 10, 13, 9).
+(def- count-specials-loop ((buf &u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i n) acc)
+    (t (let ((b (u8-vec-ref buf i)))
+         (count-specials-loop buf (fx+ i 1) n
+           (fx+ acc (if (or (fx= b 34) (fx= b 92) (fx= b 10)
+                             (fx= b 13) (fx= b 9)) 1 0)))))))
+
+;; Build the escaped payload of src[sp..sp+slen) into dst starting at dp.
+;; Written by hand here so an emitter slip cannot hide behind itself.
+(def- build-expected-loop ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64) (slen i64)) -> !u8-vec
+  (if (fx<= slen 0)
+    dst
+    (let ((b (u8-vec-ref src sp)))
+      (cond
+        ((fx= b 34)
+         (build-expected-loop (u8-vec-set (u8-vec-set dst dp 92) (fx+ dp 1) 34)
+                              (fx+ dp 2) src (fx+ sp 1) (fx- slen 1)))
+        ((fx= b 92)
+         (build-expected-loop (u8-vec-set (u8-vec-set dst dp 92) (fx+ dp 1) 92)
+                              (fx+ dp 2) src (fx+ sp 1) (fx- slen 1)))
+        ((fx= b 10)
+         (build-expected-loop (u8-vec-set (u8-vec-set dst dp 92) (fx+ dp 1) 110)
+                              (fx+ dp 2) src (fx+ sp 1) (fx- slen 1)))
+        ((fx= b 13)
+         (build-expected-loop (u8-vec-set (u8-vec-set dst dp 92) (fx+ dp 1) 114)
+                              (fx+ dp 2) src (fx+ sp 1) (fx- slen 1)))
+        ((fx= b 9)
+         (build-expected-loop (u8-vec-set (u8-vec-set dst dp 92) (fx+ dp 1) 116)
+                              (fx+ dp 2) src (fx+ sp 1) (fx- slen 1)))
+        (t (build-expected-loop (u8-vec-set dst dp b) (fx+ dp 1)
+                                src (fx+ sp 1) (fx- slen 1)))))))
+
+;; Long string: wire size, byte-exact emit, canary, and full round trip at n.
+(def- check-long-at ((n i64)) -> bool
+  (let* ((src (fill-long-loop (u8-vec-make n 0) 0 n))
+         (spc (count-specials-loop src 0 n 0))
+         (sz (sx/sexp-str-wire-size src 0 n))
+         (raw (fx+ n spc))
+         (out (sx/sexp-emit-str-into (u8-vec-make (fx+ sz 8) 170) 0 src 0 n))
+         ((w !u8-vec) (build-expected-loop (u8-vec-set (u8-vec-make sz 170) 0 34)
+                                             1 src 0 n))
+         (want (u8-vec-set w (fx- sz 1) 34)))
+    (and (fx= sz (fx+ raw 2))
+         (u8-prefix-eq? out want sz)
+         (all-u8-eq? out sz (fx+ sz 8) 170)
+         (fx= (u8-vec-ref out 0) 34)
+         (fx= (u8-vec-ref out (fx- sz 1)) 34)
+         (check-ok10 out 0 sz 0 32 1024 256 raw (list sz -1 1 0 1 1 0 0 raw 0)))))
+
+;; 1. Flags, metadata buffers, short-meta clearing, span helpers, capsule caps.
+(def- check-short-metas ((ok &u8-vec) (k i64)) -> bool
+  (if (fx>= k 10)
+    t
+    (let (((sm !i64-vec)
+           (sx/sexp-validate-into ok 0 (u8-vec-len ok) 0 32 1024 256 256
+                                  (i64-vec-make k 777))))
+      (and (fx= (i64-vec-len sm) k)
+           (all-i64-eq? sm 0 k -1)
+           (fx= (sx/sexp-meta-rc sm) -1)
+           (check-short-metas ok (fx+ k 1))))))
+
+(def- test-flags-and-meta () -> bool
+  (let* ((ok (u8-from-str "(a b)"))
+         (have (u8-vec-len ok)))
+    (and (sx/sexp-flags-valid? 0)
+         (sx/sexp-flags-valid? 1)
+         (sx/sexp-flags-valid? 2)
+         (sx/sexp-flags-valid? 3)
+         (not (sx/sexp-flags-valid? -1))
+         (not (sx/sexp-flags-valid? 4))
+         (not (sx/sexp-flags-valid? 99))
+         (fx= (i64-vec-len (sx/sexp-meta-new)) 10)
+         (all-i64-eq? (sx/sexp-meta-new) 0 10 -1)
+         (check-short-metas ok 0)
+         (fx= (sx/sexp-meta-rc (i64-vec-make 10 777)) 777)
+         (fx= (sx/sexp-meta-rc (i64-vec-make 9 777)) -1)
+         (fx= (sx/sexp-meta-rc (i64-vec-make 0 0)) -1)
+         (fx= (sx/sexp-validate ok -1 have 0 32 1024 256 256) -1)
+         (fx= (sx/sexp-validate ok 10 5 0 32 1024 256 256) -1)
+         (fx= (sx/sexp-validate ok 0 (fx+ have 1) 0 32 1024 256 256) -1)
+         (fx= (sx/sexp-validate ok 0 have -1 32 1024 256 256) -1)
+         (fx= (sx/sexp-validate ok 0 have 4 32 1024 256 256) -1)
+         (fx= (sx/sexp-validate ok 0 have 99 32 1024 256 256) -1)
+         (fx= (sx/sexp-validate ok 0 have 0 0 1024 256 256) -1)
+         (fx= (sx/sexp-validate ok 0 have 0 32 0 256 256) -1)
+         (fx= (sx/sexp-validate ok 0 have 0 32 1024 0 256) -1)
+         (fx= (sx/sexp-validate ok 0 have 0 32 1024 256 0) -1))))
+
+;; Exported span helpers: edges and overflow-free extremes.
+(def- test-span-helpers () -> bool
+  (and (sx/sexp-bounds-ok? 5 0 5)
+       (sx/sexp-bounds-ok? 5 0 0)
+       (sx/sexp-bounds-ok? 5 5 5)
+       (sx/sexp-bounds-ok? 5 3 3)
+       (not (sx/sexp-bounds-ok? 5 6 5))
+       (not (sx/sexp-bounds-ok? 5 -1 5))
+       (not (sx/sexp-bounds-ok? 5 0 6))
+       (not (sx/sexp-bounds-ok? -1 0 0))
+       (sx/sexp-span-ok? 10 2 3)
+       (sx/sexp-span-ok? 10 2 8)
+       (sx/sexp-span-ok? 10 0 10)
+       (sx/sexp-span-ok? 10 10 0)
+       (not (sx/sexp-span-ok? 10 2 9))
+       (not (sx/sexp-span-ok? 10 11 0))
+       (not (sx/sexp-span-ok? 10 -1 1))
+       (not (sx/sexp-span-ok? 10 0 -1))
+       (not (sx/sexp-span-ok? 10 1152921504606846975 1))
+       (not (sx/sexp-span-ok? 10 0 1152921504606846975))
+       (not (sx/sexp-span-ok? 10 -1152921504606846975 1))))
+
+;; 2. Valid basics: atoms, nested lists, strings, comments, BOM, single mode.
+(def- test-valid-basics () -> bool
+  (and
+    (check-ok (u8-from-str "a") 0 1 0 32 1024 256 256)
+    (check-ok (u8-from-str "(a b)") 0 5 0 32 1024 256 256)
+    (check-ok (u8-from-str "()") 0 2 0 32 1024 256 256)
+    (check-ok (u8-from-str "((a) (b c))") 0 11 0 32 1024 256 256)
+    (check-ok (u8-from-str "; hello\n(a)") 0 11 0 32 1024 256 256)
+    (check-ok (u8-from-str "(a ; c\n b)") 0 10 0 32 1024 256 256)
+    (check-ok (u8-from-str "(a b) (c)") 0 9 0 32 1024 256 256)
+    (check-ok (u8-from-str "(a b)") 0 5 2 32 1024 256 256)
+    (sx/sexp-valid? (u8-from-str "(a b)") 0 5 0 32 1024 256 256)
+    (not (sx/sexp-valid? (u8-from-str "(a") 0 2 0 32 1024 256 256))
+    (check-ok (u8-of (list 34 97 34)) 0 3 0 32 1024 256 256)))
+
+(def- test-valid-escapes () -> bool
+  (and
+    (check-ok (u8-of (list 34 97 92 34 98 34)) 0 6 0 32 1024 256 256)
+    (check-ok (u8-of (list 34 97 92 92 98 34)) 0 6 0 32 1024 256 256)
+    (check-ok (u8-of (list 34 97 92 110 98 34)) 0 6 0 32 1024 256 256)
+    (check-ok (u8-of (list 34 97 92 114 98 34)) 0 6 0 32 1024 256 256)
+    (check-ok (u8-of (list 34 97 92 116 98 34)) 0 6 0 32 1024 256 256)
+    (check-ok (u8-of (list 34 97 92 120 52 49 98 34)) 0 8 0 32 1024 256 256)
+    (check-ok (u8-of (list 34 97 92 117 48 48 52 49 98 34)) 0 10 0 32 1024 256 256)
+    (check-ok (u8-of (list 34 92 120 66 70 34)) 0 6 0 32 1024 256 256)
+    (check-ok (u8-of (list 34 92 117 52 69 50 68 34)) 0 8 0 32 1024 256 256)))
+
+(def- test-bom-and-single () -> bool
+  (let ((bom-a (u8-of (list 239 187 191 40 97 41))))
+    (and
+      (check-ok bom-a 0 6 1 32 1024 256 256)
+      (check-err-off bom-a 0 6 0 32 1024 256 256 -2 0)
+      (check-err-off (u8-of (list 40 239 187 191 97 41)) 0 6 1 32 1024 256 256 -2 1)
+      (let (((m !i64-vec)
+             (sx/sexp-validate-into bom-a 0 6 1 32 1024 256 256 (sx/sexp-meta-new))))
+        (and (fx= (i64-vec-ref m 0) 6) (fx= (i64-vec-ref m 9) 1)))
+      (check-err-off (u8-from-str "(a) (b)") 0 7 2 32 1024 256 256 -3 4)
+      (check-ok (u8-from-str "(a)") 0 3 2 32 1024 256 256)
+      (check-ok (u8-from-str "  ; c\n(a)  ; d\n") 0 15 2 32 1024 256 256))))
+
+;; All 10 slots on success with a 777-prefilled meta.
+(def- test-meta10-success () -> bool
+  (and
+    (check-ok10 (u8-from-str "(a b)") 0 5 0 32 1024 256 256 (list 5 -1 3 1 1 0 2 1 0 0))
+    (check-ok10 (u8-from-str "a") 0 1 0 32 1024 256 256 (list 1 -1 1 0 1 0 1 1 0 0))
+    (check-ok10 (u8-of (list 34 97 34)) 0 3 0 32 1024 256 256 (list 3 -1 1 0 1 1 0 0 1 0))
+    (check-ok10 (u8-from-str "((a) (b c))") 0 11 0 32 1024 256 256 (list 11 -1 6 2 1 0 3 1 0 0))
+    (check-ok10 (u8-from-str "()") 0 2 0 32 1024 256 256 (list 2 -1 1 1 1 0 0 0 0 0))
+    (check-ok10 (u8-of (list 239 187 191 40 97 41)) 0 6 1 32 1024 256 256 (list 6 -1 2 1 1 0 1 1 0 1))
+    (check-ok10 (u8-of (list 34 92 120 52 49 34)) 0 6 0 32 1024 256 256 (list 6 -1 1 0 1 1 0 0 4 0))
+    (check-ok10 (u8-from-str "ab") 0 2 0 32 1024 256 256 (list 2 -1 1 0 1 0 1 2 0 0))))
+
+;; All 10 slots after error with a 777-prefilled meta.
+(def- test-meta10-error () -> bool
+  (and
+    (check-err10 (u8-from-str "(a)") 0 3 99 32 1024 256 256 -1 -1)
+    (check-err10 (u8-of (list 97 255 98)) 0 3 0 32 1024 256 256 -2 1)
+    (check-err10 (u8-from-str "(a") 0 2 0 32 1024 256 256 -3 2)
+    (check-err10 (u8-from-str "((((a))))") 0 9 0 3 1024 256 256 -4 3)
+    (check-err10 (u8-from-str "(a b c)") 0 7 0 32 3 256 256 -5 5)
+    (check-err10 (u8-from-str "abcd") 0 4 0 32 1024 3 256 -6 0)
+    (check-err10 (u8-of (list 34 97 98 99 100 34)) 0 6 0 32 1024 256 3 -7 0)
+    (check-err10 (u8-of (list 34 92 113 34)) 0 4 0 32 1024 256 256 -8 1)))
+
+;; 3. UTF-8 strictness: valid multis, overlong/surrogate/truncated, controls, CR.
+(def- test-utf8-valid-spans () -> bool
+  (and
+    (sx/sexp-utf8-valid-span? (u8-of (list 97)) 0 1)
+    (sx/sexp-utf8-valid-span? (u8-of (list 195 169)) 0 2)
+    (sx/sexp-utf8-valid-span? (u8-of (list 226 130 172)) 0 3)
+    (sx/sexp-utf8-valid-span? (u8-of (list 240 159 152 128)) 0 4)
+    (sx/sexp-utf8-valid-span? (u8-of (list 97 9 10 12 13 10 98)) 0 7)
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 192 128)) 0 2))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 224 128 128)) 0 3))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 237 160 128)) 0 3))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 244 144 128 128)) 0 3))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 128)) 0 1))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 195)) 0 1))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 0)) 0 1))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 7)) 0 1))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 11)) 0 1))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 127)) 0 1))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 194 128)) 0 2))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 239 187 191)) 0 3))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 13 97)) 0 2))
+    (sx/sexp-utf8-valid-span? (u8-of (list 13 10)) 0 2)))
+
+(def- test-utf8-errors () -> bool
+  (and
+    (check-err-off (u8-of (list 97 255 98)) 0 3 0 32 1024 256 256 -2 1)
+    (check-err-off (u8-of (list 40 97 0 41)) 0 4 0 32 1024 256 256 -2 2)
+    (check-err-off (u8-of (list 97 13 98)) 0 3 0 32 1024 256 256 -2 1)
+    (check-ok (u8-of (list 97 13 10 98)) 0 4 0 32 1024 256 256)
+    (check-err-off (u8-of (list 97 239 187 191 98)) 0 5 1 32 1024 256 256 -2 1)))
+
+;; Exact UTF-8 edge rejections at span and validator level, full 4-byte ends.
+(def- test-utf8-edges () -> bool
+  (and
+    (sx/sexp-utf8-valid-span? (u8-of (list 224 160 128)) 0 3)
+    (sx/sexp-utf8-valid-span? (u8-of (list 237 159 191)) 0 3)
+    (sx/sexp-utf8-valid-span? (u8-of (list 240 144 128 128)) 0 4)
+    (sx/sexp-utf8-valid-span? (u8-of (list 244 143 191 191)) 0 4)
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 224 128 128)) 0 3))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 224 159 191)) 0 3))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 240 128 128 128)) 0 4))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 240 143 191 191)) 0 4))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 244 144 128 128)) 0 4))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 192 128)) 0 2))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 192 191)) 0 2))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 193 191)) 0 2))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 193 128)) 0 2))
+    (not (sx/sexp-utf8-valid-span? (u8-of (list 245 136 136 136)) 0 4))
+    (check-err-off (u8-of (list 224 128 128)) 0 3 0 32 1024 256 256 -2 0)
+    (check-err-off (u8-of (list 224 159 191)) 0 3 0 32 1024 256 256 -2 0)
+    (check-err-off (u8-of (list 240 128 128 128)) 0 4 0 32 1024 256 256 -2 0)
+    (check-err-off (u8-of (list 240 143 191 191)) 0 4 0 32 1024 256 256 -2 0)
+    (check-err-off (u8-of (list 244 144 128 128)) 0 4 0 32 1024 256 256 -2 0)
+    (check-err-off (u8-of (list 192 128)) 0 2 0 32 1024 256 256 -2 0)
+    (check-err-off (u8-of (list 192 191)) 0 2 0 32 1024 256 256 -2 0)
+    (check-err-off (u8-of (list 193 191)) 0 2 0 32 1024 256 256 -2 0)
+    (check-err-off (u8-of (list 193 128)) 0 2 0 32 1024 256 256 -2 0)
+    (check-err-off (u8-of (list 245 128 128 128)) 0 4 0 32 1024 256 256 -2 0)
+    (check-err-off (u8-prefix-plus (list 65 66 67 68 69) (list 240 128 128 128)) 5 9 0 32 1024 256 256 -2 5)))
+
+;; 4. Structure: unbalanced, empty, stray close, with start>0 exact offsets.
+(def- test-structure () -> bool
+  (and
+    (check-err-off (u8-from-str "(a") 0 2 0 32 1024 256 256 -3 2)
+    (check-err-off (u8-from-str ")") 0 1 0 32 1024 256 256 -3 0)
+    (check-err-off (u8-from-str "") 0 0 0 32 1024 256 256 -3 0)
+    (check-err-off (u8-from-str "   ") 0 3 0 32 1024 256 256 -3 0)
+    (check-err-off (u8-from-str "; only") 0 6 0 32 1024 256 256 -3 0)
+    (check-err-off (u8-of (list 34 97)) 0 2 0 32 1024 256 256 -3 2)))
+
+(def- test-structure-start () -> bool
+  (let ((pre (list 65 66 67 68 69)))
+    (and
+      (check-err-off (u8-prefix-plus pre (list 40 97)) 5 7 0 32 1024 256 256 -3 7)
+      (check-err-off (u8-prefix-plus pre (list 41)) 5 6 0 32 1024 256 256 -3 5)
+      (check-err-off (u8-prefix-plus pre (list 34 97)) 5 7 0 32 1024 256 256 -3 7)
+      (check-ok (u8-prefix-plus pre (list 40 97 41)) 5 8 0 32 1024 256 256))))
+
+;; 5. Budgets: depth/nodes/atom/str edges and start>0 exact offsets.
+(def- test-budgets () -> bool
+  (and
+    (check-ok (u8-from-str "(((a)))") 0 7 0 3 1024 256 256)
+    (check-err-off (u8-from-str "((((a))))") 0 9 0 3 1024 256 256 -4 3)
+    (check-ok (u8-from-str "(a b c)") 0 7 0 32 4 256 256)
+    (check-err-off (u8-from-str "(a b c)") 0 7 0 32 3 256 256 -5 5)
+    (check-ok (u8-from-str "abcd") 0 4 0 32 1024 4 256)
+    (check-err-off (u8-from-str "abcd") 0 4 0 32 1024 3 256 -6 0)
+    (check-ok (u8-of (list 34 97 98 99 100 34)) 0 6 0 32 1024 256 4)
+    (check-err-off (u8-of (list 34 97 98 99 100 34)) 0 6 0 32 1024 256 3 -7 0)))
+
+(def- test-budgets-start () -> bool
+  (let ((pre (list 65 66 67 68 69)))
+    (and
+      (check-err-off (u8-prefix-plus pre (list 40 40 40 40 41 41 41 41)) 5 13 0 2 1024 256 256 -4 7)
+      (check-err-off (u8-prefix-plus pre (list 40 97 32 98 32 99 41)) 5 12 0 32 3 256 256 -5 10)
+      (check-err-off (u8-prefix-plus pre (list 97 98 99 100)) 5 9 0 32 1024 3 256 -6 5)
+      (check-err-off (u8-prefix-plus pre (list 34 97 98 99 100 34)) 5 11 0 32 1024 256 3 -7 5))))
+
+;; Max-nodes cap on list opens and on strings, with exact offsets.
+(def- test-nodes-caps () -> bool
+  (let ((pre (list 65 66 67 68 69)))
+    (and
+      (check-ok (u8-from-str "(((a)))") 0 7 0 32 4 256 256)
+      (check-err-off (u8-from-str "(((a)))") 0 7 0 32 2 256 256 -5 2)
+      (check-err-off (u8-from-str "(((a)))") 0 7 0 32 3 256 256 -5 3)
+      (check-ok (u8-of (list 40 34 97 34 32 34 98 34 32 34 99 34 41)) 0 13 0 32 4 256 256)
+      (check-err-off (u8-of (list 40 34 97 34 32 34 98 34 32 34 99 34 41)) 0 13 0 32 3 256 256 -5 9)
+      (check-err-off (u8-prefix-plus pre (list 40 40 40)) 5 8 0 32 1 256 256 -5 6))))
+
+;; 6. Escapes: bad char/hex/truncated/surrogate/controls, start>0 offsets.
+(def- test-escapes () -> bool
+  (and
+    (check-err-off (u8-of (list 34 92 113 34)) 0 4 0 32 1024 256 256 -8 1)
+    (check-err-off (u8-of (list 34 92 120 71 49 34)) 0 6 0 32 1024 256 256 -8 1)
+    (check-err-off (u8-of (list 34 92 120 49 34)) 0 5 0 32 1024 256 256 -8 1)
+    (check-err-off (u8-of (list 34 92 117 49 50 51 34)) 0 7 0 32 1024 256 256 -8 1)
+    (check-err-off (u8-of (list 34 92 117 68 56 48 48 34)) 0 8 0 32 1024 256 256 -8 1)
+    (check-err-off (u8-of (list 34 92 117 68 70 70 70 34)) 0 8 0 32 1024 256 256 -8 1)
+    (check-err-off (u8-of (list 34 92 120 48 48 34)) 0 6 0 32 1024 256 256 -8 1)
+    (check-err-off (u8-of (list 34 92 117 48 48 49 70 34)) 0 8 0 32 1024 256 256 -8 1)
+    (check-err-off (u8-of (list 34 92 120 55 70 34)) 0 6 0 32 1024 256 256 -8 1)
+    (check-err-off (u8-of (list 34 92)) 0 2 0 32 1024 256 256 -8 1)))
+
+(def- test-escapes-start () -> bool
+  (let ((pre (list 65 66 67 68 69)))
+    (and
+      (check-err-off (u8-prefix-plus pre (list 34 97 92 113 34)) 5 10 0 32 1024 256 256 -8 7)
+      (check-err-off (u8-prefix-plus pre (list 34 92 120 71 49 34)) 5 11 0 32 1024 256 256 -8 6)
+      (check-err-off (u8-prefix-plus pre (list 34 92 117 68 56 48 48 34)) 5 13 0 32 1024 256 256 -8 6)
+      (check-err-off (u8-prefix-plus pre (list 40 0 41)) 5 8 0 32 1024 256 256 -2 6))))
+
+;; Escapes: code point form, surrogate pair refusal, raw-byte string cap.
+(def- test-escapes-extra () -> bool
+  (let ((pre (list 65 66 67 68 69)))
+    (and
+      (check-ok (u8-of (list 34 92 120 52 49 34)) 0 6 0 32 1024 256 4)
+      (check-err-off (u8-of (list 34 92 120 52 49 34)) 0 6 0 32 1024 256 3 -7 0)
+      (check-err-off (u8-of (list 34 92 117 68 56 48 48 92 117 68 67 48 48 34)) 0 14 0 32 1024 256 256 -8 1)
+      (check-err-off (u8-prefix-plus pre (list 34 92 117 68 56 48 48 92 117 68 67 48 48 34)) 5 19 0 32 1024 256 256 -8 6))))
+
+;; 7. Every error code with start>0 plus -1 offset convention.
+(def- test-start-offsets-all () -> bool
+  (let ((pre (list 65 66 67 68 69)))
+    (and
+      (check-err-off (u8-prefix-plus pre (list 97 255)) 5 7 0 32 1024 256 256 -2 6)
+      (check-err-off (u8-prefix-plus pre (list 40)) 5 6 0 32 1024 256 256 -3 6)
+      (check-err-off (u8-prefix-plus pre (list 40 40 41 41)) 5 9 0 1 1024 256 256 -4 6)
+      (check-err-off (u8-prefix-plus pre (list 97 32 98)) 5 8 0 32 1 256 256 -5 7)
+      (check-err-off (u8-prefix-plus pre (list 97 98)) 5 7 0 32 1024 1 256 -6 5)
+      (check-err-off (u8-prefix-plus pre (list 34 97 98 34)) 5 9 0 32 1024 256 1 -7 5)
+      (check-err-off (u8-prefix-plus pre (list 34 92 113 34)) 5 9 0 32 1024 256 256 -8 6)
+      (check-err-off (u8-from-str "(a)") 0 3 99 32 1024 256 256 -1 -1))))
+
+;; 8. Emitters: sizes, invalid spans, canaries, round trips.
+(def- test-emit-str-sizes () -> bool
+  (and
+    (fx= (sx/sexp-str-wire-size (u8-from-str "abc") 0 3) 5)
+    (fx= (sx/sexp-str-wire-size (u8-of (list 97 34 98)) 0 3) 6)
+    (fx= (sx/sexp-str-wire-size (u8-of (list 97 92 98)) 0 3) 6)
+    (fx= (sx/sexp-str-wire-size (u8-of (list 97 10 98)) 0 3) 6)
+    (fx= (sx/sexp-str-wire-size (u8-of (list 97 13 98)) 0 3) 6)
+    (fx= (sx/sexp-str-wire-size (u8-of (list 97 9 98)) 0 3) 6)
+    (fx= (sx/sexp-str-wire-size (u8-of (list 195 169)) 0 2) 4)
+    (fx= (sx/sexp-str-wire-size (u8-of (list 97)) 0 0) 2)
+    (fx= (sx/sexp-str-wire-size (u8-of (list 255)) 0 1) -1)
+    (fx= (sx/sexp-str-wire-size (u8-of (list 0)) 0 1) -1)
+    (fx= (sx/sexp-str-wire-size (u8-of (list 239 187 191)) 0 3) -1)
+    (fx= (sx/sexp-str-wire-size (u8-from-str "abc") 1 3) -1)
+    (fx= (sx/sexp-str-wire-size (u8-from-str "abc") 0 4) -1)
+    (fx= (sx/sexp-str-wire-size (u8-from-str "abc") -1 3) -1)))
+
+(def- test-emit-str-write () -> bool
+  (let* ((src (u8-of (list 97 34 98 10 92 9 13)))
+         (out (sx/sexp-emit-str-into (u8-vec-make 32 170) 0 src 0 7))
+         (want (u8-of (list 34 97 92 34 98 92 110 92 92 92 116 92 114 34))))
+    (and (fx= (u8-vec-len want) 14)
+         (fx= (sx/sexp-str-wire-size src 0 7) 14)
+         (fx= (u8-vec-ref out 0) 34)
+         (u8-prefix-eq? out want 14)
+         (all-u8-eq? out 14 32 170)
+         (check-ok10 out 0 14 0 32 1024 256 256 (list 14 -1 1 0 1 1 0 0 12 0)))))
+
+;; Non-zero source AND destination offsets on a successful string write:
+;; exact bytes, untouched canary bytes on both sides, round-trip read-back.
+(def- test-emit-str-offset () -> bool
+  (let* ((src (u8-of (list 65 66 67 68 97 34 98 10 92 9 13 90)))
+         (out (sx/sexp-emit-str-into (u8-vec-make 24 170) 5 src 4 8))
+         (want (u8-of (list 34 97 92 34 98 92 110 92 92 92 116 92 114 90 34))))
+    (and (fx= (u8-vec-len want) 15)
+         (fx= (sx/sexp-str-wire-size src 4 8) 15)
+         (all-u8-eq? out 0 5 170)
+         (u8-slice-eq? out want 5 15)
+         (all-u8-eq? out 20 24 170)
+         (fx= (u8-vec-ref out 5) 34)
+         (fx= (u8-vec-ref out 19) 34)
+         (check-ok10 out 5 20 0 32 1024 256 256 (list 20 -1 1 0 1 1 0 0 13 0)))))
+
+(def- test-emit-canary () -> bool
+  (let* ((bad (u8-of (list 255 97)))
+         (out (sx/sexp-emit-str-into (u8-vec-make 16 170) 0 bad 0 2))
+         (src (u8-from-str "abcd"))
+         (out2 (sx/sexp-emit-str-into (u8-vec-make 5 170) 0 src 0 4))
+         (out3 (sx/sexp-emit-str-into (u8-vec-make 16 170) 15 src 0 4)))
+    (and (all-u8-eq? out 0 16 170)
+         (all-u8-eq? out2 0 5 170)
+         (all-u8-eq? out3 0 16 170)
+         (fx= (sx/sexp-atom-wire-size (u8-from-str "abc") 0 3) 3)
+         (fx= (sx/sexp-atom-wire-size (u8-from-str "a b") 0 3) -1)
+         (fx= (sx/sexp-atom-wire-size (u8-from-str "") 0 0) -1)
+         (fx= (sx/sexp-atom-wire-size (u8-of (list 34)) 0 1) -1)
+         (fx= (sx/sexp-atom-wire-size (u8-of (list 59)) 0 1) -1)
+         (fx= (sx/sexp-atom-wire-size (u8-of (list 195 169)) 0 2) 2))))
+
+(def- test-emit-atom-roundtrip () -> bool
+  (let* ((src (u8-from-str "hello-1"))
+         (dst (sx/sexp-emit-atom-into (u8-vec-make 16 170) 0 src 0 7))
+         (src2 (u8-of (list 97 34 98)))
+         (dst2 (sx/sexp-emit-str-into (u8-vec-make 16 170) 0 src2 0 3))
+         (src3 (u8-of (list 97 34 98 10 92 9 13)))
+         (dst3 (sx/sexp-emit-str-into (u8-vec-make 32 170) 0 src3 0 7))
+         (src4 (u8-of (list 195 169)))
+         (dst4 (sx/sexp-emit-str-into (u8-vec-make 16 170) 0 src4 0 2)))
+    (and (fx= (u8-vec-ref dst 0) 104)
+         (u8-prefix-eq? dst src 7)
+         (all-u8-eq? dst 7 16 170)
+         (check-ok10 dst 0 7 0 32 1024 256 256 (list 7 -1 1 0 1 0 1 7 0 0))
+         (check-ok10 dst2 0 6 0 32 1024 256 256 (list 6 -1 1 0 1 1 0 0 4 0))
+         (u8-prefix-eq? dst3 (u8-of (list 34 97 92 34 98 92 110 92 92 92 116 92 114 34)) 14)
+         (check-ok10 dst3 0 14 0 32 1024 256 256 (list 14 -1 1 0 1 1 0 0 12 0))
+         (u8-prefix-eq? dst4 (u8-of (list 34 195 169 34)) 4)
+         (check-ok10 dst4 0 4 0 32 1024 256 256 (list 4 -1 1 0 1 1 0 0 2 0))
+         (check-ok (u8-of (list 40 34 97 34 41)) 0 5 0 32 1024 256 256))))
+
+;; Atom writer: room, content, and UTF-8 gates with canaries.
+(def- test-emit-atom () -> bool
+  (let* ((src (u8-from-str "abc"))
+         (exact (sx/sexp-emit-atom-into (u8-vec-make 3 170) 0 src 0 3))
+         (short (sx/sexp-emit-atom-into (u8-vec-make 2 170) 0 src 0 3))
+         (off (sx/sexp-emit-atom-into (u8-vec-make 6 170) 2 src 0 3))
+         (empty (sx/sexp-emit-atom-into (u8-vec-make 4 170) 0 src 0 0))
+         (delim (sx/sexp-emit-atom-into (u8-vec-make 8 170) 0 (u8-from-str "a b") 0 3))
+         (badutf (sx/sexp-emit-atom-into (u8-vec-make 8 170) 0 (u8-of (list 255 97)) 0 2))
+         (utf (sx/sexp-emit-atom-into (u8-vec-make 8 170) 0 (u8-of (list 195 169)) 0 2)))
+    (and (u8-prefix-eq? exact src 3)
+         (all-u8-eq? short 0 2 170)
+         (fx= (u8-vec-ref off 2) 97)
+         (fx= (u8-vec-ref off 3) 98)
+         (fx= (u8-vec-ref off 4) 99)
+         (all-u8-eq? off 0 2 170)
+         (fx= (u8-vec-ref off 5) 170)
+         (all-u8-eq? empty 0 4 170)
+         (all-u8-eq? delim 0 8 170)
+         (all-u8-eq? badutf 0 8 170)
+         (u8-prefix-eq? utf (u8-of (list 195 169)) 2)
+         (all-u8-eq? utf 2 8 170)
+         (fx= (sx/sexp-atom-wire-size (u8-of (list 40 97)) 0 2) -1)
+         (fx= (sx/sexp-atom-wire-size (u8-of (list 97 41)) 0 2) -1)
+         (fx= (sx/sexp-atom-wire-size (u8-of (list 97 59)) 0 2) -1)
+         (fx= (sx/sexp-atom-wire-size (u8-of (list 255)) 0 1) -1)
+         (fx= (sx/sexp-atom-wire-size (u8-of (list 239 187 191)) 0 3) -1))))
+
+;; Non-zero source AND destination offsets on a successful atom write:
+;; exact bytes, untouched sides, round-trip read-back.
+(def- test-emit-atom-offset () -> bool
+  (let* ((src (u8-of (list 88 88 104 101 108 108 111 45 50 88)))
+         (out (sx/sexp-emit-atom-into (u8-vec-make 16 170) 3 src 2 7)))
+    (and (fx= (sx/sexp-atom-wire-size src 2 7) 7)
+         (all-u8-eq? out 0 3 170)
+         (u8-slice-eq? out (u8-from-str "hello-2") 3 7)
+         (fx= (u8-vec-ref out 3) 104)
+         (fx= (u8-vec-ref out 9) 50)
+         (all-u8-eq? out 10 16 170)
+         (check-ok10 out 3 10 0 32 1024 256 256 (list 10 -1 1 0 1 0 1 7 0 0)))))
+
+;; Long strings through size, emit, and full round trip.
+;; 2000 bytes holds under Wasm32 compact/no-tail-call; 100000 proves native.
+(def- test-long-string () -> bool
+  (and (check-long-at 2000) (check-long-at 100000)))
+
+;; 9. Extreme i64 bounds: 61-bit min/max neighbors, overflow-free checks.
+(def- test-extremes () -> bool
+  (let ((ok (u8-from-str "(a)")))
+    (and
+      (fx= (sx/sexp-validate ok 0 3 0 1152921504606846975 1024 256 256) 3)
+      (fx= (sx/sexp-validate ok 1152921504606846975 3 0 32 1024 256 256) -1)
+      (fx= (sx/sexp-validate ok -1152921504606846975 3 0 32 1024 256 256) -1)
+      (fx= (sx/sexp-validate ok 0 1152921504606846975 0 32 1024 256 256) -1)
+      (fx= (sx/sexp-validate ok 0 -1152921504606846975 0 32 1024 256 256) -1)
+      (fx= (sx/sexp-validate ok 1152921504606846975 3 0 32 1024 256 256) -1)
+      (fx= (sx/sexp-validate ok 0 1152921504606846975 0 32 1024 256 256) -1)
+      (fx= (sx/sexp-validate ok 0 3 0 -1152921504606846976 1024 256 256) -1)
+      (fx= (sx/sexp-validate ok 0 3 0 1152921504606846975 1024 256 256) 3)
+      (fx= (sx/sexp-validate ok 0 3 0 32 1152921504606846975 256 256) 3)
+      (fx= (sx/sexp-validate ok 0 3 0 32 1024 1152921504606846975 256) 3)
+      (fx= (sx/sexp-validate ok 0 3 0 32 1024 256 1152921504606846975) 3)
+      (fx= (sx/sexp-str-wire-size ok 1152921504606846975 1) -1)
+      (fx= (sx/sexp-str-wire-size ok -1152921504606846975 1) -1)
+      (fx= (sx/sexp-str-wire-size ok 1152921504606846975 1) -1))))
+
+;; 10. Zero-alloc reuse loop plus harmless reuse after errors.
+(def- reuse-loop ((buf &u8-vec) (meta !i64-vec) (rem i64)) -> bool
+  (let ((n (u8-vec-len buf)))
+    (if (fx<= rem 0)
+      (fx= (sx/sexp-meta-rc meta) n)
+      (let (((m1 !i64-vec) (sx/sexp-validate-into buf 0 n 0 32 1024 256 256 meta)))
+        (if (not (fx= (sx/sexp-meta-rc m1) n))
+          nil
+          (reuse-loop buf m1 (fx- rem 1)))))))
+
+(def- test-reuse () -> bool
+  (let* ((ok (u8-from-str "(a b c)"))
+         (bad (u8-from-str "(a"))
+         ((m0 !i64-vec) (sx/sexp-meta-new))
+         ((m1 !i64-vec) (sx/sexp-validate-into bad 0 (u8-vec-len bad) 0 32 1024 256 256 m0))
+         (rc (sx/sexp-meta-rc m1)))
+    (and (fx= rc -3) (reuse-loop ok m1 500))))
+
+;; All 10 slots on a mixed input with start > 0, re-checked after a second
+;; reuse of the same meta vector with poisoned middle slots.
+(def- test-meta10-start-reuse () -> bool
+  (let* ((pre (list 65 66 67 68 69))
+         (buf (u8-prefix-plus pre (list 40 97 32 34 98 99 34 32 100 100 41)))
+         ((m1 !i64-vec)
+          (sx/sexp-validate-into buf 5 16 0 32 1024 256 256 (i64-vec-make 10 777)))
+         (first-ok (meta10-eq? m1 (list 16 -1 4 1 1 1 2 2 2 0)))
+         ((m2 !i64-vec) (i64-vec-set (i64-vec-set m1 3 999) 6 999))
+         ((m3 !i64-vec) (sx/sexp-validate-into buf 5 16 0 32 1024 256 256 m2)))
+    (and first-ok (meta10-eq? m3 (list 16 -1 4 1 1 1 2 2 2 0)))))
+
+;; 11. Planted faults: truncations never crash and mutants rejected.
+;; Each prefix of a valid input validates or fails closed (never raises).
+(def- trunc-sweep ((buf &u8-vec) (k i64) (n i64)) -> bool
+  (if (fx>= k n)
+    t
+    (let ((rc (sx/sexp-validate buf 0 k 0 32 1024 256 256)))
+      (and (fx>= rc -8)
+           (fx<= rc n)
+           (trunc-sweep buf (fx+ k 1) n)))))
+
+(def- test-faults () -> bool
+  (let ((buf (u8-from-str "(a \"b\\n\" c)")))
+    (and (trunc-sweep buf 0 (u8-vec-len buf))
+         (fx= (sx/sexp-validate (u8-of (list 40 255 41)) 0 3 0 32 1024 256 256) -2)
+         (let (((a !i64-vec) (sx/sexp-validate-into buf 0 (u8-vec-len buf) 0 32 1024 256 256 (sx/sexp-meta-new))))
+           (fx= (sx/sexp-meta-rc a) (u8-vec-len buf))))))
+
+;; 12. Error diagnostics are distinct and non-empty.
+(def- check-err-msgs ((code i64)) -> bool
+  (if (fx< code -9)
+    t
+    (and (fx> (len (sx/sexp-err-msg code)) 8)
+         (check-err-msgs (fx- code 1)))))
+
+(def- test-err-msgs () -> bool
+  (and (check-err-msgs -1)
+       (not (equal (sx/sexp-err-msg -1) (sx/sexp-err-msg -8)))
+       (not (equal (sx/sexp-err-msg -2) (sx/sexp-err-msg -7)))))
+
+(def main () -> str
+  (cond
+    ((not (test-flags-and-meta)) (error "sexp_checked_test: flags/meta failed"))
+    ((not (test-span-helpers)) (error "sexp_checked_test: span helpers failed"))
+    ((not (test-valid-basics)) (error "sexp_checked_test: valid basics failed"))
+    ((not (test-valid-escapes)) (error "sexp_checked_test: valid escapes failed"))
+    ((not (test-bom-and-single)) (error "sexp_checked_test: bom/single failed"))
+    ((not (test-meta10-success)) (error "sexp_checked_test: meta10 success failed"))
+    ((not (test-meta10-error)) (error "sexp_checked_test: meta10 error failed"))
+    ((not (test-utf8-valid-spans)) (error "sexp_checked_test: utf8 spans failed"))
+    ((not (test-utf8-errors)) (error "sexp_checked_test: utf8 errors failed"))
+    ((not (test-utf8-edges)) (error "sexp_checked_test: utf8 edges failed"))
+    ((not (test-structure)) (error "sexp_checked_test: structure failed"))
+    ((not (test-structure-start)) (error "sexp_checked_test: structure start failed"))
+    ((not (test-budgets)) (error "sexp_checked_test: budgets failed"))
+    ((not (test-budgets-start)) (error "sexp_checked_test: budgets start failed"))
+    ((not (test-nodes-caps)) (error "sexp_checked_test: nodes caps failed"))
+    ((not (test-escapes)) (error "sexp_checked_test: escapes failed"))
+    ((not (test-escapes-start)) (error "sexp_checked_test: escapes start failed"))
+    ((not (test-escapes-extra)) (error "sexp_checked_test: escapes extra failed"))
+    ((not (test-start-offsets-all)) (error "sexp_checked_test: start offsets failed"))
+    ((not (test-emit-str-sizes)) (error "sexp_checked_test: emit sizes failed"))
+    ((not (test-emit-str-write)) (error "sexp_checked_test: emit write failed"))
+    ((not (test-emit-str-offset)) (error "sexp_checked_test: emit str offset failed"))
+    ((not (test-emit-canary)) (error "sexp_checked_test: emit canary failed"))
+    ((not (test-emit-atom-roundtrip)) (error "sexp_checked_test: emit roundtrip failed"))
+    ((not (test-emit-atom)) (error "sexp_checked_test: emit atom failed"))
+    ((not (test-emit-atom-offset)) (error "sexp_checked_test: emit atom offset failed"))
+    ((not (test-long-string)) (error "sexp_checked_test: long string failed"))
+    ((not (test-extremes)) (error "sexp_checked_test: extremes failed"))
+    ((not (test-reuse)) (error "sexp_checked_test: reuse failed"))
+    ((not (test-meta10-start-reuse)) (error "sexp_checked_test: meta10 start reuse failed"))
+    ((not (test-faults)) (error "sexp_checked_test: faults failed"))
+    ((not (test-err-msgs)) (error "sexp_checked_test: err-msgs failed"))
+    (t "SEXP_CHECKED_OK ALL_TESTS_PASSED")))

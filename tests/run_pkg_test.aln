@@ -204,6 +204,10 @@
 ;;;            under qemu-aarch64, the bit-exact C SQLite oracle (tests/stdlib/data/sqlite_oracle_test.aln: a Python sqlite3
 ;;;            corpus generated once, then checked in every mode and on AArch64; [SKIP] without python3 sqlite3) and the
 ;;;            mutation-fuzz, cycle/bomb and C SQLite head-to-head gates (tests/stdlib/data/sqlite_scale_test.aln, -O1/-O2).
+;;;   sexp_checked sexp_checked S-expression wire validator and string/atom emitters: zero-caps strict compile,
+;;;            the boundary suite (tests/stdlib/checked/sexp_checked_test.aln) across -O1/-O2/GC64K,
+;;;            -O2 --fail-on-opt-fallback, AArch64 under qemu-aarch64, Wasm32 compact, and the
+;;;            --check-contracts run at -O1/-O2.
 ;;;   git      git.git (--caps none --strict-types) and git.git_fs (--caps fs-ro,try --strict-types) compile checks, pure
 ;;;         synthetic pack/idx/delta/index/revwalk suite across all modes and AArch64 -O2 under qemu-aarch64, hostile
 ;;;         bomb/cycle/deep-chain and scale timing gates (tests/stdlib/net/git_scale_test.aln), and live system git
@@ -3734,6 +3738,22 @@
     (run-pure-a64 repo-dir alien tmp-dir "sqlite_checked" "tests/stdlib/checked/sqlite_checked_test.aln")
     (run-pure-wasm32-compact repo-dir alien tmp-dir "sqlite_checked" "tests/stdlib/checked/sqlite_checked_test.aln")))
 
+
+;; Section sexp_checked: S-expression wire validator and emitters across -O1/-O2/GC64K,
+;; -O2 --fail-on-opt-fallback, AArch64 QEMU, Wasm32 compact, and --check-contracts at -O1/-O2.
+(def run-sexp-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (->> tally
+    (run-modes repo-dir alien "sexp_checked --strict-types --caps none" "tests/stdlib/checked/sexp_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "SEXP_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "sexp_checked --strict-types --caps none --check-contracts" "tests/stdlib/checked/sexp_checked_test.aln"
+      (list "--strict-types" "--caps" "none" "--check-contracts") "SEXP_CHECKED_OK ALL_TESTS_PASSED" (opt-modes))
+    (run-marker-check repo-dir "sexp_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "lib/checked_mods/sexp_checked.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "sexp_checked" "tests/stdlib/checked/sexp_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "sexp_checked" "tests/stdlib/checked/sexp_checked_test.aln")))
+
 ;; Runs the remaining live system git differential oracle modes, threading the row's shared-binary cache.
 ;; [SKIP] (git missing) passes through uncounted.
 (def- run-git-oracle-modes-in ((repo-dir str) (alien str) modes tmp cache (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -5894,6 +5914,7 @@
         (o1 o2))
       (rat run-sqlite-checked)))
     (only "sqlite_checked" run-sqlite-checked)
+    (sec "sexp_checked" '((rat run-sexp-checked)))
     ;; Section git: strict zero-capability compile of git.git and !fs-ro !try compile of git.git_fs, pure unit/synthetic
     ;; suite in every mode and on AArch64, hostile bomb/cycle/scale timing gates, and live system git oracle.
     (sec "git" '((rat run-pdf-compiles ("git.git"))
@@ -7088,7 +7109,7 @@
     "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "json_checked" "graphql_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
-    "snappy_checked" "sqlite_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))))
+    "snappy_checked" "sqlite_checked" "sexp_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))))
 
 ;; True iff every section argument in xs is a recognized section name (O(S + A)).
 (def all-valid-sections-p (xs) (!io !fs !exec !dyn !try)
@@ -7181,7 +7202,7 @@
            (list "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
     "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "json_checked" "graphql_checked" "datalog"
-    "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))))
+    "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))))
 
 ;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,
 ;; deduplicating in deterministic order.
@@ -7829,7 +7850,7 @@
     (cond
       ((or (null split) (not (valid-sections-in-idx-p sections idx (fx= cid 0))))
        (progn
-         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|sexp_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn
