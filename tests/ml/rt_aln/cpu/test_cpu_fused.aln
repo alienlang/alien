@@ -237,7 +237,13 @@
               0 (list 1.0 -4.0 -2.0 5.0 3.0 6.0) tol "gather transpose")
     (let ((g (call f "CPU_STRIDED_GATHER" (list (h x) "2" "2,2" "0,1"))))
       (expected g 0 (list 3.0 -4.0 3.0 -4.0) tol "gather offset and broadcast")
-      (check (equal (rt/tensorslot-shape g) (list 2 2)) "gather shape"))))
+      (check (equal (rt/tensorslot-shape g) (list 2 2)) "gather shape"))
+    ;; Eight axes sit exactly on the gather limit. The six singleton axes
+    ;; don't move the cursor, and the last two take the top-left 2x2 block.
+    (let ((g (call f "CPU_STRIDED_GATHER"
+                   (list (h x) "0" "1,1,1,1,1,1,2,2" "0,0,0,0,0,0,3,1"))))
+      (expected g 0 (list 1.0 -2.0 -4.0 5.0) tol "gather eight axes")
+      (check (equal (rt/tensorslot-shape g) (list 1 1 1 1 1 1 2 2)) "gather eight-axis shape"))))
 
 ;; Fit a simple quadratic with repeated independent moment and parameter storage.
 (def- converge ((f Fixture) (p rt/TensorSlot) (m rt/TensorSlot) (v rt/TensorSlot) (target rt/TensorSlot)

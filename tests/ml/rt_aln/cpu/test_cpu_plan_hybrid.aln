@@ -442,6 +442,12 @@
                        (d reg st "PLAN_COMPILE" (list (str p6) "0" "0"))))
          (kind (want-err h "unknown result kind refuses" "ERR_INVALID_ARG"
                          (d reg st "PLAN_ADD_OP" (list (str p6) "maybe" "T_ECHO" "x"))))
+         ;; The verb-name limit is inclusive. Prefix handlers aren't
+         ;; enumerable, so compilation accepts an unknown 128-byte name.
+         (p7 (want-ok h "long verb plan" (d reg st "PLAN_BEGIN" (list "0"))))
+         (l0 (want-ok h "128-byte verb captured"
+                      (d reg st "PLAN_ADD_OP" (list (str p7) "value" (cat "T" (s/repeat "X" 127))))))
+         (c8 (want-ok h "128-byte verb compiles" (d reg st "PLAN_COMPILE" (list (str p7)))))
          (arity (want-err h "PLAN_BEGIN arity" "ERR_INVALID_ARG" (d reg st "PLAN_BEGIN" (list "1" "2"))))
          (badid (want-err h "non-numeric plan id" "ERR_INVALID_ARG" (d reg st "PLAN_INFO" (list "zz")))))
     (rt/rt-state-destroy! st)))

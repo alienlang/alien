@@ -691,11 +691,16 @@
          (w (mk c (rt/DT-F32) (list 9) 82))
          (xd (mk c (rt/DT-F64) (list 16) 83))
          (short (mk c (rt/DT-F32) (list 7) 85))
+         (xz (mk c (rt/DT-F32) (list 0) 86)) (wz (mk c (rt/DT-F32) (list 1) 87))
          (counts
            (list
              (check-err! c "conv1d arity" "CPU_CONV1D_FWD" (strs (list x w 0 1 1 16)) "ERR_PARSE")
              (check-err! c "conv1d bad integer" "CPU_CONV1D_FWD"
                          (append (strs (list x w 0 1 1 16 1 1 1 0)) (list "z")) "ERR_PARSE")
+             ;; Padding cannot invent an input: a zero length stays invalid
+             ;; even when the padded span would hold the kernel twice over.
+             (check-err! c "conv1d zero length with padding" "CPU_CONV1D"
+                         (strs (list xz wz 0 1 1 0 1 1 1 1 1)) "ERR_INVALID_ARG")
              (check-err! c "conv2d f64 rejected" "CPU_CONV2D_FWD"
                          (strs (list xd w 0 1 1 4 4 1 3 3 1 1 1 1)) "ERR_DTYPE")
              (check-err! c "conv1d groups do not divide" "CPU_CONV1D"

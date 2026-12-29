@@ -295,7 +295,14 @@
     (fill-bits b (list 1))
     (call-ok reg st "f16 subnormal" "DIST_HOST_ALLREDUCE" (list "sum" "2" (h a) (h b) (h o) (h o2)))
     (check "f16 subnormal survives" (bits-from? o (list 2) 0)))
-  8)
+  (let ((a (alloc st 7 1)) (b (alloc st 7 1)) (o (alloc st 7 1)) (o2 (alloc st 7 1)))
+    ;; 1.0 + 2^-11 lands exactly halfway to the next f16. Round-to-even
+    ;; keeps 1.0, whose mantissa is even, rather than rounding ties up.
+    (fill-bits a (list 15360))
+    (fill-bits b (list 4096))
+    (call-ok reg st "f16 tie" "DIST_HOST_ALLREDUCE" (list "sum" "2" (h a) (h b) (h o) (h o2)))
+    (check "f16 tie rounds to even" (bits-from? o (list 15360) 0)))
+  9)
 
 ;; Reduce to one output, broadcast, allgather, and uneven reduce-scatter.
 (def- test-collectives ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)

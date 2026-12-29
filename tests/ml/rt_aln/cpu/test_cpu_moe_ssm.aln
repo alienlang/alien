@@ -162,6 +162,10 @@
     (check-i st (nth 0 r) (list 0 2) nil "empty routes")
     (check-i st (nth 4 r) (list 4) (list 0 0 0 0) "empty offsets")
     (check-f st (nth 6 r) (list 1) (list 0.0) 0.0 "empty aux")
+    ;; K=0 is not an empty batch: every live token still needs a route.
+    (check "top-k zero refuses"
+           (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list (str x) "0" "softmax" "0"))
+                    "ERR_SHAPE" "invalid top-k"))
     (check-i st (nth 0 extreme) (list 2 2) (list 1 0 1 0) "rank logits despite score underflow/saturation")
     (check-f st (nth 1 extreme) (list 2 2) (list 0.7310585786300049 0.2689414213699951 0.5 0.5) 0.000000000001 "stable sigmoid renorm")))
 
