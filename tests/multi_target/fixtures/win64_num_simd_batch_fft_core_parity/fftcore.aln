@@ -1,0 +1,336 @@
+;;;fft_core plan creation, forward/inverse execution, real pairs and limits,
+;;;for win64_num_simd_batch_fft_core_parity_test.aln.
+;;; Every value below is recomputed by an independent Python implementation of the same math.
+;;;Naive DFT is the reference; transcendental-path cases use near with an absolute 1e-9 guard.
+
+(import num.fft_core :as fc)
+(import num.fft_plan :as fp)
+(import result :as res)
+(import w :as w)
+
+;; A plan of size n, unwrapped, or a named failure.
+(def plan ((n i64)) -> fp/FftPlan (w/must "plan" (fc/fft-plan-create n)))
+
+;; Plan for size n with n as the key: returns (n kind aux-len twlen bitrevlen chirplen bfftlen realcoslen).
+(def plan-meta ((p fp/FftPlan)) -> (list any)
+  (list (fp/fftplan-n p) (fp/fftplan-kind p) (fp/fftplan-aux-len p)
+        (f64-vec-len (fp/fftplan-tw-re p)) (i64-vec-len (fp/fftplan-bitrev p))
+        (f64-vec-len (fp/fftplan-chirp-re p)) (f64-vec-len (fp/fftplan-bfft-re p))
+        (f64-vec-len (fp/fftplan-real-cos p))))
+
+;; Bounds of plan creation: each refused case breaks exactly one rule.
+(def- plan-cases () -> str
+  (cat
+    (w/check "plan-zero" (w/err-of (fc/fft-plan-create 0)) "fft: plan length must be positive")
+    (w/check "plan-neg" (w/err-of (fc/fft-plan-create -5)) "fft: plan length must be positive")
+    (w/check "plan-over-max" (w/err-of (fc/fft-plan-create 4194305)) "fft: plan length exceeds maximum limit")
+    (w/check "plan-max-ok" (fp/fftplan-n (w/must "plan-max-ok" (fc/fft-plan-create 4194304))) 4194304)
+    (w/check "plan-over-bluestein" (w/err-of (fc/fft-plan-create 2097153)) "fft: non-power-of-two plan length exceeds maximum Bluestein limit")
+    (w/check "plan-one-meta" (plan-meta (plan 1)) (list 1 'pow2 0 1 1 0 0 0))
+    (w/check "plan-eight-meta" (plan-meta (plan 8)) (list 8 'pow2 0 8 8 8 0 5))
+    (w/check "plan-seven-meta" (plan-meta (plan 7)) (list 7 'bluestein 16 16 16 7 16 4))
+    (w/check "plan-complex-mode" (f64-vec-len (fp/fftplan-real-cos (w/must "plan-complex-mode" (fc/fft-plan-create-for 8 'complex)))) 0)
+    (w/check "plan-validate-ok" (w/must "plan-validate-ok" (fp/fft-plan-validate (plan 16) 'complex)) 16)
+    (w/check "plan-validate-rfft-ok" (w/must "plan-validate-rfft-ok" (fp/fft-plan-validate (plan 16) 'rfft)) 16)
+    (w/check "plan-validate-bluestein-ok" (w/must "plan-validate-bluestein-ok" (fp/fft-plan-validate (plan 9) 'complex)) 9)))
+
+;; Forged plans: wrong twiddle length, wrong bitrev index.
+(def- forged-cases () -> str
+  (let* ((emp (f64-vec-make 0 0.0))
+         (bad-tw (fp/make-fftplan 8 'pow2 (f64-vec-make 4 0.0) (f64-vec-make 4 0.0) (i64-vec-make 8 0) 0 emp emp emp emp emp emp))
+         (bad-br (fp/make-fftplan 8 'pow2 (car (fp/build-twiddles 8)) (cdr (fp/build-twiddles 8))
+                   (i64-vec-from-list (list 0 9 2 3 4 5 6 7)) 0 emp emp emp emp emp emp))
+         (bad-kind (fp/make-fftplan 8 'bogus (car (fp/build-twiddles 8)) (cdr (fp/build-twiddles 8))
+                     (i64-vec-make 8 0) 0 emp emp emp emp emp emp)))
+    (cat
+      (w/check "plan-forged-tw" (w/err-of (fp/fft-plan-validate bad-tw 'complex)) "fft: malformed pow2 plan twiddle tables")
+      (w/check "plan-forged-bitrev" (w/err-of (fp/fft-plan-validate bad-br 'complex)) "fft: malformed pow2 plan bitrev table")
+      (w/check "plan-forged-kind" (w/err-of (fp/fft-plan-validate bad-kind 'complex)) "fft: unknown plan kind")
+      (w/check "plan-forged-exec" (w/err-of (fc/fft-exec-fwd-checked (f64-vec-make 8 0.0) (f64-vec-make 8 0.0) bad-kind)) "fft: unknown plan kind"))))
+
+;; Forward DFT against the naive reference, plus exact delta/constants/small sizes.
+(def- fwd-cases () -> str
+  (let* ((p1 (plan 1)) (p2 (plan 2)) (p4 (plan 4)) (p8 (plan 8)) (p7 (plan 7)) (p13 (plan 13))
+         (nan-v (f64-vec-make 4 (w/nan)))
+         (zero-v (f64-vec-make 4 0.0)))
+    (cat
+      (w/check "fwd-n1-re" (fp/complexvec-re (fc/fft-exec-fwd (w/fv (list 3.0)) (w/fv (list -2.0)) p1)) (w/fv (list 3.0)))
+      (w/check "fwd-n1-im" (fp/complexvec-im (fc/fft-exec-fwd (w/fv (list 3.0)) (w/fv (list -2.0)) p1)) (w/fv (list -2.0)))
+      (w/check "fwd-n2-re" (fp/complexvec-re (fc/fft-exec-fwd (w/fv (list 1.0 2.0)) (w/fv (list 0.5 -0.5)) p2)) (w/fv (list 3.0 -1.0)))
+      (w/check "fwd-n2-im" (fp/complexvec-im (fc/fft-exec-fwd (w/fv (list 1.0 2.0)) (w/fv (list 0.5 -0.5)) p2)) (w/fv (list 0.0 1.0)))
+      (w/check "fwd-delta4-re" (fp/complexvec-re (fc/fft-exec-fwd (w/fv (list 1.0 0.0 0.0 0.0)) zero-v p4)) (w/fv (list 1.0 1.0 1.0 1.0)))
+      (w/check "fwd-delta4-im" (fp/complexvec-im (fc/fft-exec-fwd (w/fv (list 1.0 0.0 0.0 0.0)) zero-v p4)) (w/fv (list 0.0 0.0 0.0 0.0)))
+      (w/check "fwd-const4-re" (fp/complexvec-re (fc/fft-exec-fwd (w/fv (list 2.0 2.0 2.0 2.0)) zero-v p4)) (w/fv (list 8.0 0.0 0.0 0.0)))
+      (w/near "fwd-ramp8-3" (f64-vec-ref (fp/complexvec-re (fc/fft-exec-fwd (w/fv (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)) (f64-vec-make 8 0.0) p8)) 3) -4.0 1.0e-9)
+      (w/near "fwd-ramp8-im3" (f64-vec-ref (fp/complexvec-im (fc/fft-exec-fwd (w/fv (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)) (f64-vec-make 8 0.0) p8)) 3) 1.6568542494923806 1.0e-9)
+      (w/near "fwd-prime7-2" (f64-vec-ref (fp/complexvec-re (fc/fft-exec-fwd (w/fv (list 1.0 0.5 2.0 -1.0 0.0 3.0 1.5)) (w/fv (list 0.0 1.0 -0.5 2.0 1.0 0.0 -1.0)) p7)) 2) -3.1884097978290615 1.0e-9)
+      (w/near "fwd-prime13-5" (f64-vec-ref (fp/complexvec-im (fc/fft-exec-fwd (w/fv (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0)) (f64-vec-make 13 0.0) p13)) 5) 2.465124840138178 1.0e-9)
+      (w/near "fwd-prime7-2-im" (f64-vec-ref (fp/complexvec-im (fc/fft-exec-fwd (w/fv (list 1.0 0.5 2.0 -1.0 0.0 3.0 1.5)) (w/fv (list 0.0 1.0 -0.5 2.0 1.0 0.0 -1.0)) p7)) 2) 2.0801665301236456 1.0e-9)
+      (w/check "fwd-len-mismatch" (w/err-of (fc/fft-exec-fwd-checked (f64-vec-make 3 0.0) (f64-vec-make 3 0.0) p4)) "fft: plan length does not match input length")
+      (w/check "fwd-nan" (w/err-of (fc/fft-exec-fwd-checked nan-v zero-v p4)) "fft: numerical overflow")
+      (w/check "fwd-unchecked-empty" (f64-vec-len (fp/complexvec-re (fc/fft-exec-fwd (f64-vec-make 3 0.0) (f64-vec-make 3 0.0) p4))) 0)
+      (w/near "fwd-bluestein100-17" (f64-vec-ref (fp/complexvec-re (fc/fft-exec-fwd (ramp100) (f64-vec-make 100 0.0) (plan 100))) 17) -50.0 1.0e-9)
+      (w/near "fwd-bluestein100-im17" (f64-vec-ref (fp/complexvec-im (fc/fft-exec-fwd (ramp100) (f64-vec-make 100 0.0) (plan 100))) 17) 84.54538278925065 1.0e-9)
+      (w/check "fwd-checked-equals-unchecked" (fp/complexvec-re (w/must "ce" (fc/fft-exec-fwd-checked (w/fv (list 1.0 2.0 3.0 4.0)) zero-v p4)))
+                           (fp/complexvec-re (fc/fft-exec-fwd (w/fv (list 1.0 2.0 3.0 4.0)) zero-v p4)))
+      (w/check "fwd-checked-equals-unchecked-im" (fp/complexvec-im (w/must "ce2" (fc/fft-exec-fwd-checked (w/fv (list 1.0 2.0 3.0 4.0)) zero-v p4)))
+                                   (fp/complexvec-im (fc/fft-exec-fwd (w/fv (list 1.0 2.0 3.0 4.0)) zero-v p4))))))
+
+;; Inverse DFT on a non-symmetric complex spectrum: sign, scale and lane swaps all change the result.
+(def- inv-checked-rows () -> str
+  (let* ((p8 (plan 8))
+         (spec-re (w/fv (list 4.0 2.0 1.0 0.0 3.0 2.0 0.5 1.0)))
+         (spec-im (w/fv (list 1.0 -3.0 0.5 -2.0 2.0 1.0 -1.0 2.5)))
+         (z (w/must "z" (fc/fft-exec-inv-checked spec-re spec-im p8))))
+    (cat
+      (w/near "inv-checked-r1" (f64-vec-ref (fp/complexvec-re z) 1) 0.7771893026590253 1.0e-12)
+      (w/near "inv-checked-i1" (f64-vec-ref (fp/complexvec-im z) 1) -0.10669417382415938 1.0e-12)
+      (w/near "inv-checked-r3" (f64-vec-ref (fp/complexvec-re z) 3) 0.9754126073623883 1.0e-12)
+      (w/near "inv-checked-i6" (f64-vec-ref (fp/complexvec-im z) 6) 0.0625 1.0e-12)
+      (w/near "inv-checked-unchecked-0" (f64-vec-ref (fp/complexvec-re z) 0) 1.6875 1.0e-12)
+      (w/near "inv-checked-unchecked-6" (f64-vec-ref (fp/complexvec-re (fc/fft-exec-inv spec-re spec-im p8)) 6) 0.375 1.0e-12))))
+
+;; Inverse DFT round trips and its limits.
+(def- inv-cases () -> str
+  (let* ((p8 (plan 8))
+         (x-re (w/fv (list 1.0 -2.0 0.5 4.0 3.0 0.0 -1.0 2.5)))
+         (x-im (w/fv (list 0.5 1.0 -1.0 0.0 2.0 -2.0 1.5 0.5)))
+         (y (fc/fft-exec-fwd x-re x-im p8))
+         (z (fc/fft-exec-inv (fp/complexvec-re y) (fp/complexvec-im y) p8)))
+    (cat
+      (w/near "inv-roundtrip-0" (f64-vec-ref (fp/complexvec-re z) 0) 1.0 1.0e-12)
+      (w/near "inv-roundtrip-1" (f64-vec-ref (fp/complexvec-re z) 1) -2.0 1.0e-12)
+      (w/near "inv-roundtrip-4" (f64-vec-ref (fp/complexvec-im z) 4) 2.0 1.0e-12)
+      (w/check "inv-len-mismatch" (w/err-of (fc/fft-exec-inv-checked (f64-vec-make 3 0.0) (f64-vec-make 3 0.0) p8)) "fft: plan length does not match input length"))))
+
+;; Real-pairs transforms and their limits.
+(def- realpairs-cases () -> str
+  (let* ((p4 (plan 4)) (p7 (plan 7))
+         (x (w/fv (list 1.0 0.0 2.0 0.0 3.0 0.0 4.0 0.0))))
+    (cat
+      (w/check "rp-len" (f64-vec-len (fp/complexvec-re (fc/fft-exec-real-pairs x p4))) 4)
+      (w/check "rp-zero-mode" (f64-vec-ref (fp/complexvec-re (fc/fft-exec-real-pairs x p4)) 0) 10.0)
+      (w/near "rp-k1-re" (f64-vec-ref (fp/complexvec-re (w/must "rp" (fc/fft-exec-real-pairs-checked x p4))) 1) -2.0 1.0e-12)
+      (w/near "rp-k1-im" (f64-vec-ref (fp/complexvec-im (w/must "rp2" (fc/fft-exec-real-pairs-checked x p4))) 1) 2.0 1.0e-12)
+      (w/near "rp-k2-re" (f64-vec-ref (fp/complexvec-re (w/must "rp3" (fc/fft-exec-real-pairs-checked x p4))) 2) -2.0 1.0e-12)
+      (w/near "rp-k2-im" (f64-vec-ref (fp/complexvec-im (w/must "rp4" (fc/fft-exec-real-pairs-checked x p4))) 2) 0.0 1.0e-12)
+      (w/near "rp-im-k1-re" (f64-vec-ref (fp/complexvec-re (w/must "rpi" (fc/fft-exec-real-pairs-checked (w/fv (list 1.0 0.5 2.0 1.5 3.0 2.0 4.0 2.5)) p4))) 1) -3.0 1.0e-12)
+      (w/near "rp-im-k1-im" (f64-vec-ref (fp/complexvec-im (w/must "rpi2" (fc/fft-exec-real-pairs-checked (w/fv (list 1.0 0.5 2.0 1.5 3.0 2.0 4.0 2.5)) p4))) 1) 0.5 1.0e-12)
+      (w/near "rp-im-k2-im" (f64-vec-ref (fp/complexvec-im (w/must "rpi3" (fc/fft-exec-real-pairs-checked (w/fv (list 1.0 0.5 2.0 1.5 3.0 2.0 4.0 2.5)) p4))) 2) -1.5 1.0e-12)
+      (w/check "rp-im-k0" (f64-vec-ref (fp/complexvec-im (w/must "rpi0" (fc/fft-exec-real-pairs-checked (w/fv (list 1.0 0.5 2.0 1.5 3.0 2.0 4.0 2.5)) p4))) 0) 6.5)
+      (w/check "rp-checked-equals-unchecked" (fp/complexvec-re (fc/fft-exec-real-pairs x p4)) (fp/complexvec-re (w/must "rp5" (fc/fft-exec-real-pairs-checked x p4))))
+      (w/check "rp-bluestein" (w/err-of (fc/fft-exec-real-pairs-checked (f64-vec-make 14 0.0) p7)) "fft: real-pairs requires pow2 plan")
+      (w/check "rp-wrong-len" (w/err-of (fc/fft-exec-real-pairs-checked (w/fv (list 1.0 2.0)) p4)) "fft: rfft even-length plan must have length n/2")
+      (w/check "rp-unchecked-empty" (f64-vec-len (fp/complexvec-re (fc/fft-exec-real-pairs x p7))) 0))))
+
+;; rfft pow2 fast path: n=16384 accepted; smaller plans and wrong lengths refused, one rule each.
+(def- rfft-cases () -> str
+  (let* ((p1 (plan 16384))
+         (tiny (plan 16))
+         (x (f64-vec-make 32768 0.0)))
+    (cat
+      (w/check "rfft-small-plan" (w/err-of (fc/fft-exec-rfft-pow2-checked (f64-vec-make 32 0.0) tiny)) "fft: rfft pow2 fast path requires large pow2 plan")
+      (w/check "rfft-short-input" (w/err-of (fc/fft-exec-rfft-pow2-checked (f64-vec-make 100 0.0) p1)) "fft: rfft even-length plan must have length n/2")
+      (w/check "rfft-len" (f64-vec-len (fp/complexvec-re (w/must "rfft" (fc/fft-exec-rfft-pow2-checked x p1)))) 16385)
+      (w/check "rfft-zero-k0" (f64-vec-ref (fp/complexvec-re (w/must "rfft0" (fc/fft-exec-rfft-pow2-checked x p1))) 0) 0.0)
+      (w/near "rfft-delta-k0" (f64-vec-ref (fp/complexvec-re (w/must "rftd" (fc/fft-exec-rfft-pow2-checked (deltax) p1))) 0) 1.0 1.0e-12)
+      (w/near "rfft-delta-k1" (f64-vec-ref (fp/complexvec-re (w/must "rftd1" (fc/fft-exec-rfft-pow2-checked (deltax) p1))) 1) 1.0 1.0e-12)
+      (w/near "rfft-delta-im" (f64-vec-ref (fp/complexvec-im (w/must "rftd2" (fc/fft-exec-rfft-pow2-checked (deltax) p1))) 3) 0.0 1.0e-12))))
+
+;; 32768 lanes, first lane 1.0: a real delta under pairs semantics gives an all-ones spectrum.
+(def deltax () -> f64-vec (f64-vec-set (f64-vec-make 32768 0.0) 0 1.0))
+
+;; Lane ramp 1..16384 for the large-N forward path probe (the packed four-step engine).
+(def ramp16k () -> f64-vec
+  (ramp16k-from 0 (f64-vec-make 16384 0.0)))
+
+(def ramp16k-from ((i i64) (v f64-vec)) -> f64-vec
+  (if (fx>= i 16384)
+    v
+    (ramp16k-from (fx+ i 1) (f64-vec-set v i (f64 (fx+ i 1))))))
+
+(def- large-fwd-cases () -> str
+  (let* ((p (plan 16384))
+         (y (fc/fft-exec-fwd (ramp16k) (f64-vec-make 16384 0.0) p)))
+    (cat
+      (w/near "fwd16k-k0" (f64-vec-ref (fp/complexvec-re y) 0) 134225920.0 1.0e-10)
+      (w/near "fwd16k-k1-re" (f64-vec-ref (fp/complexvec-re y) 1) -8192.0 1.0e-6)
+      (w/near "fwd16k-k1-im" (f64-vec-ref (fp/complexvec-im y) 1) 42722829.19992818 1.0e-6)
+      (w/near "fwd16k-k2-re" (f64-vec-ref (fp/complexvec-re y) 2) -8192.0 1.0e-6)
+      (w/near "fwd16k-k2-im" (f64-vec-ref (fp/complexvec-im y) 2) 21361413.814565975 1.0e-6))))
+
+;; Column-parallel in-place DIF: interleaved columns, plain DFT, DIF (bit-reversed) bins.
+(def- coldif-cases () -> str
+  (let* ((tw4 (fp/build-twiddles 4))
+         (tw8 (fp/build-twiddles 8))
+         (sink (fc/fft-col-dif-inplace (f64-vec-from-list (list 1.0 2.0 3.0 4.0 10.0 20.0 30.0 40.0 0.5 -0.5 1.5 -2.0 3.0 0.0 0.0 0.0 90.0 90.0)) (car tw4) (cdr tw4) 4 2))
+         (sink8 (fc/fft-col-dif-inplace (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 0.0 1.0 0.0 0.0 0.5 -1.0 2.0 1.0 90.0 90.0)) (car tw8) (cdr tw8) 8 1)))
+    (cat
+      (w/check "coldif-len" (f64-vec-len sink) 18)
+      (w/check "coldif-c0" (f64-vec-ref sink 0) 44.0)
+      (w/check "coldif-c1" (f64-vec-ref sink 1) 66.0)
+      (w/check "coldif-c2" (f64-vec-ref sink 2) -22.0)
+      (w/check "coldif-c5" (f64-vec-ref sink 5) -20.0)
+      (w/check "coldif-i1" (f64-vec-ref sink 9) -2.5)
+      (w/check "coldif-i4" (f64-vec-ref sink 12) 24.5)
+      (w/check "coldif-i5" (f64-vec-ref sink 13) 35.5)
+      (w/check "coldif-guard" (f64-vec-ref sink 16) 90.0)
+      (w/near "coldif8-k1" (f64-vec-ref sink8 1) -4.0 1.0e-12)
+      (w/check "coldif8-guard" (f64-vec-ref sink8 16) 90.0)
+      (w/check "coldif-bad-m" (f64-vec-len (fc/fft-col-dif-inplace (f64-vec-from-list (list 1.0 2.0 3.0 4.0)) (car tw4) (cdr tw4) 2 1)) 0)
+      (w/check "coldif-bad-rs" (f64-vec-len (fc/fft-col-dif-inplace (f64-vec-from-list (list 1.0 2.0 3.0 4.0)) (car tw4) (cdr tw4) 4 0)) 0))))
+
+;; Stockham flat: DFT of each column of the nr x w matrix, transposed (out[c][r] = colDFT[r]).
+(def- stockham-cases () -> str
+  (let* ((tw (fp/build-twiddles 16))
+         (re (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0)))
+         (im (f64-vec-make 16 0.0))
+         (out (fc/stockham-flat-fwd re im (car tw) (cdr tw) 4 4 1))
+         (asim (fc/stockham-flat-fwd re (w/fv (list 0.5 -1.0 2.0 -0.5 1.5 0.0 -2.5 1.0 -1.0 3.0 0.5 -0.5 2.0 -2.0 1.0 0.25)) (car tw) (cdr tw) 4 4 1))
+         (one (fc/stockham-flat-fwd (w/fv (list 3.5)) (w/fv (list -2.0)) (car tw) (cdr tw) 1 1 1))
+         (row-a (w/fv (list 1.0 2.0 3.0 4.0)))
+         (row-b (w/fv (list 0.5 -0.5 1.0 0.0)))
+         (zeros4 (f64-vec-make 4 0.0))
+         (tw4 (fp/build-twiddles 4))
+         (tw8 (fp/build-twiddles 8))
+         (single-row (fc/stockham-rows-fwd (vec row-a row-b) (vec zeros4 zeros4) (car tw4) (cdr tw4) 2 1)))
+    (cat
+      (w/check "flat-asym-k1" (f64-vec-ref (car asim) 1) 32.0)
+      (w/check "flat-asym-k4" (f64-vec-ref (car asim) 4) -8.5)
+      (w/check "flat-asym-k4im" (f64-vec-ref (cdr asim) 4) 9.5)
+      (w/check "flat-asym-k12" (f64-vec-ref (car asim) 12) -7.5)
+      (w/check "flat-asym-k12im" (f64-vec-ref (cdr asim) 12) -6.5)
+      (w/check "flat-len" (f64-vec-len (car out)) 16)
+      (w/check "flat-k0" (f64-vec-ref (car out) 0) 28.0)
+      (w/check "flat-k1" (f64-vec-ref (car out) 1) 32.0)
+      (w/check "flat-k4" (f64-vec-ref (car out) 4) -8.0)
+      (w/check "flat-k4im" (f64-vec-ref (cdr out) 4) 8.0)
+      (w/check "flat-k15im" (f64-vec-ref (cdr out) 15) -8.0)
+      (w/check "flat-bad" (f64-vec-len (car (fc/stockham-flat-fwd re im (car tw) (cdr tw) 0 4 1))) 0)
+      (w/check "flat-one" (f64-vec-ref (car one) 0) 3.5)
+      (w/check "eight-len" (f64-vec-len (car (fc/stockham-flat-fwd re im (car tw8) (cdr tw8) 8 2 1))) 16)
+      (w/check "eight-0" (f64-vec-ref (car (fc/stockham-flat-fwd re im (car tw8) (cdr tw8) 8 2 1)) 0) 64.0)
+      (w/near "eight-2" (f64-vec-ref (car (fc/stockham-flat-fwd re im (car tw8) (cdr tw8) 8 2 1)) 2) -8.0 1.0e-9)
+      (w/check "rows-len" (len (car single-row)) 2)
+      (w/check "rows-k1" (vec-ref (car single-row) 0) (w/fv (list 1.5 1.5 4.0 4.0)))
+      (w/check "rows-k1im" (vec-ref (cdr single-row) 0) (f64-vec-make 4 0.0))
+      (w/check "rows-b" (vec-ref (car single-row) 1) (w/fv (list 0.5 2.5 2.0 4.0)))
+
+      )))
+
+;; Lane ramp 0..63 built as ((r*8+c) mod 7) - 3 and ((r+c) mod 5) - 2 for the 8x8 probe.
+(def ramp8x8-re () -> f64-vec
+  (ramp8x8-re-from 0 (f64-vec-make 64 0.0)))
+
+(def ramp8x8-re-from ((i i64) (v f64-vec)) -> f64-vec
+  (if (fx>= i 64) v (ramp8x8-re-from (fx+ i 1) (f64-vec-set v i (f64 (fx- (fxmod i 7) 3))))))
+
+(def ramp8x8-im () -> f64-vec
+  (ramp8x8-im-from 0 (f64-vec-make 64 0.0)))
+
+(def ramp8x8-im-from ((i i64) (v f64-vec)) -> f64-vec
+  (if (fx>= i 64) v (ramp8x8-im-from (fx+ i 1) (f64-vec-set v i (f64 (fx- (fxmod (fx+ (fxshr i 3) (fxand i 7)) 5) 2))))))
+
+;; 2D passes: full separable DFT, single transposed pass, column strips.
+(def- flat2-cases () -> str
+  (let* ((tw (fp/build-twiddles 4))
+         (re (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0)))
+         (im (f64-vec-make 16 0.0))
+         (two (fc/fft2-flat-two-pass re im (car tw) (cdr tw) (car tw) (cdr tw) 4 4 2 2))
+         (pass (fc/fft2-flat-pass re im (car tw) (cdr tw) 4 4 2))
+         (strip (fc/fft2-flat-strip re im (car tw) (cdr tw) 4 4 0 2)))
+    (cat
+      (w/check "two-k0" (f64-vec-ref (car two) 0) 136.0)
+      (w/check "two-k1" (f64-vec-ref (car two) 1) -8.0)
+      (w/check "two-k1im" (f64-vec-ref (cdr two) 1) 8.0)
+      (w/near "two-k5" (f64-vec-ref (car two) 5) 0.0 1.0e-12)
+      (w/near "two-k5im" (f64-vec-ref (cdr two) 5) 0.0 1.0e-12)
+      (w/near "two-k10" (f64-vec-ref (car two) 10) 0.0 1.0e-12)
+      (w/near "two-k15" (f64-vec-ref (car two) 15) 0.0 1.0e-12)
+      (w/check "pass-len" (f64-vec-len (car pass)) 16)
+      (w/check "pass-k0" (f64-vec-ref (car pass) 0) 28.0)
+      (w/check "pass-k4" (f64-vec-ref (car pass) 4) 32.0)
+      (w/check "pass6-len" (f64-vec-len (car (fc/fft2-flat-pass (w/fv (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0)) (f64-vec-make 24 0.0) (car tw) (cdr tw) 4 6 3))) 24)
+      (w/check "pass6-0" (f64-vec-ref (car (fc/fft2-flat-pass (w/fv (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0)) (f64-vec-make 24 0.0) (car tw) (cdr tw) 4 6 3)) 0) 40.0)
+      (w/check "pass6-1-im" (f64-vec-ref (cdr (fc/fft2-flat-pass (w/fv (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0)) (f64-vec-make 24 0.0) (car tw) (cdr tw) 4 6 3)) 1) 12.0)
+      (w/check "pass6-8" (f64-vec-ref (car (fc/fft2-flat-pass (w/fv (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0)) (f64-vec-make 24 0.0) (car tw) (cdr tw) 4 6 3)) 8) 48.0)
+      (w/check "pass4-len" (f64-vec-len (car (fc/fft2-flat-pass re im (car tw) (cdr tw) 4 4 3))) 16)
+      (w/check "pass4-0" (f64-vec-ref (car (fc/fft2-flat-pass re im (car tw) (cdr tw) 4 4 3)) 0) 28.0)
+      (w/check "pass4-1-im" (f64-vec-ref (cdr (fc/fft2-flat-pass re im (car tw) (cdr tw) 4 4 3)) 1) 8.0)
+      (w/check "pass4-12" (f64-vec-ref (car (fc/fft2-flat-pass re im (car tw) (cdr tw) 4 4 3)) 12) 40.0)
+      (w/check "strip-len" (f64-vec-len (car strip)) 8)
+      (w/check "strip-k0" (f64-vec-ref (car strip) 0) 28.0)
+      (w/check "strip-k1" (f64-vec-ref (car strip) 1) -8.0)
+      (w/check "strip-k4" (f64-vec-ref (car strip) 4) 32.0)
+      (w/near "two8-0-5-re" (f64-vec-ref (car (fc/fft2-flat-two-pass (ramp8x8-re) (ramp8x8-im) (car (fp/build-twiddles 8)) (cdr (fp/build-twiddles 8)) (car (fp/build-twiddles 8)) (cdr (fp/build-twiddles 8)) 8 8 2 2)) 5) 3.242640687119285 1.0e-9)
+      (w/near "two8-1-0-im" (f64-vec-ref (cdr (fc/fft2-flat-two-pass (ramp8x8-re) (ramp8x8-im) (car (fp/build-twiddles 8)) (cdr (fp/build-twiddles 8)) (car (fp/build-twiddles 8)) (cdr (fp/build-twiddles 8)) 8 8 2 2)) 8) 6.242640687119285 1.0e-9)
+      (w/near "two8-3-7-re" (f64-vec-ref (car (fc/fft2-flat-two-pass (ramp8x8-re) (ramp8x8-im) (car (fp/build-twiddles 8)) (cdr (fp/build-twiddles 8)) (car (fp/build-twiddles 8)) (cdr (fp/build-twiddles 8)) 8 8 2 2)) 31) -5.0 1.0e-9)
+      (w/near "two8-3-7-im" (f64-vec-ref (cdr (fc/fft2-flat-two-pass (ramp8x8-re) (ramp8x8-im) (car (fp/build-twiddles 8)) (cdr (fp/build-twiddles 8)) (car (fp/build-twiddles 8)) (cdr (fp/build-twiddles 8)) 8 8 2 2)) 31) -12.0 1.0e-9)
+      (w/check "two-bad" (f64-vec-len (car (fc/fft2-flat-two-pass re im (car tw) (cdr tw) (car tw) (cdr tw) 0 4 1 1))) 0)
+      (w/check "strip-oob" (f64-vec-len (car (fc/fft2-flat-strip re im (car tw) (cdr tw) 4 4 5 2))) 0)
+      (w/check "pass-tile0" (f64-vec-len (car (fc/fft2-flat-pass re im (car tw) (cdr tw) 4 4 0))) 0))))
+
+;; Tile gymnastics: exact index copies/transposes (guards: 90.0 sentinel lanes).
+(def- tile-cases () -> str
+  (let* ((src (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0)))
+         (tile (fc/extract-flat-tile src 4 4 1 2))
+         (dst (fc/scatter-flat-tile tile (f64-vec-from-list (list 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0)) 0 4 4 1 2))
+         (tr (fc/transpose-tile-into src (f64-vec-from-list (list 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0)) 0 0 4 4 0)))
+    (cat
+      (w/check "tile-extract" tile (f64-vec-from-list (list 2.0 3.0 6.0 7.0 10.0 11.0 14.0 15.0)))
+      (w/check "tile-scatter-c0" (f64-vec-ref dst 0) 90.0)
+      (w/check "tile-scatter-c1" (f64-vec-ref dst 1) 2.0)
+      (w/check "tile-scatter-c5" (f64-vec-ref dst 5) 6.0)
+      (w/check "tile-scatter-guard" (f64-vec-ref dst 16) 90.0)
+      (w/check "tile-transpose-check" (f64-vec-ref tr 5) 6.0)
+      (w/check "tile-transpose-check2" (f64-vec-ref tr 12) 4.0)
+      (w/check "tile-transpose-guard" (f64-vec-ref tr 16) 90.0)
+      (w/check "tile-extract-oob" (f64-vec-len (fc/extract-flat-tile src 4 4 4 2)) 0)
+      (w/check "tile-scatter-oob" (f64-vec-ref (fc/scatter-flat-tile tile (f64-vec-from-list (list 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0 90.0)) 0 4 4 4 2) 4) 90.0))))
+
+;; Row split/join round trip (empty on out-of-bounds, input buffer otherwise untouched).
+(def- rows-io-cases () -> str
+  (let* ((flat (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+         (rows (fc/split-rows-slice flat (f64-vec-make 4 0.0) 2 4 0 4))
+         (back (fc/join-rows-into rows (f64-vec-make 8 90.0) 0 2 4 0 4)))
+    (cat
+      (w/check "rows-split-len" (len rows) 2)
+      (w/check "rows-split-r1" (vec-ref rows 1) (f64-vec-from-list (list 5.0 6.0 7.0 8.0)))
+      (w/check "rows-roundtrip" back (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+      (w/check "rows-oob" (len (fc/split-rows-slice flat (f64-vec-make 4 0.0) 3 4 0 4)) 0))))
+
+;; Hilbert pair: refusals and accepted-size plumbing (transform math is listed as not covered).
+(def- hilb-cases () -> str
+  (cat
+    (w/check "hilb-short" (w/err-of (fc/fft-pow2-hilb-pair (f64-vec-make 16 0.0))) "fft: invalid pow2 Hilbert pair input")
+    (w/check "hilb-odd" (w/err-of (fc/fft-pow2-hilb-pair (f64-vec-make 33 0.0))) "fft: invalid pow2 Hilbert pair input")
+    (w/check "hilb-nonpow2" (w/err-of (fc/fft-pow2-hilb-pair (f64-vec-make 48 0.0))) "fft: invalid pow2 Hilbert pair input")
+    (w/check "hilb-len-ok" (f64-vec-len (fp/complexvec-re (w/must "hilb" (fc/fft-pow2-hilb-pair (f64-vec-make 32 0.0))))) 16)
+      (w/check "hilb-zeros" (fp/complexvec-re (w/must "hilbz" (fc/fft-pow2-hilb-pair (f64-vec-make 32 0.0)))) (f64-vec-make 16 0.0))))
+
+;; Banded 2D Bluestein: sentinels for undersized inputs (big-engine math listed as not covered).
+(def- bt-cases () -> str
+  (let* ((tw (fp/build-twiddles 128))
+         (twr (fp/build-twiddles 128))
+         (re (f64-vec-make 16384 1.0))
+         (im (f64-vec-make 16384 0.0)))
+    (cat
+      (w/check "bt-two-badrows" (f64-vec-len (car (fc/fft2-bt-two-pass re im (car tw) (cdr tw) (car twr) (cdr twr) 64 128))) 0)
+      (w/check "bt-two-badcols" (f64-vec-len (car (fc/fft2-bt-two-pass re im (car tw) (cdr tw) (car twr) (cdr twr) 128 64))) 0)
+      (w/check "bt-p1-badrows" (f64-vec-len (car (fc/fft2-bt-p1-band re im (car tw) (cdr tw) 64 128 0))) 0)
+      (w/check "bt-p1-badtidx" (f64-vec-len (car (fc/fft2-bt-p1-band re im (car tw) (cdr tw) 128 128 2))) 0)
+      (w/check "bt-p2-rows-small" (f64-vec-len (car (fc/fft2-bt-p2-tile (vec (cons (f64-vec-make 4096 0.0) (f64-vec-make 4096 0.0)) (cons (f64-vec-make 4096 0.0) (f64-vec-make 4096 0.0))) (car twr) (cdr twr) 64 128 0))) 0)
+      (w/check "bt-p2-cols-small" (f64-vec-len (car (fc/fft2-bt-p2-tile (vec (cons (f64-vec-make 8192 1.0) (f64-vec-make 8192 0.0))) (car twr) (cdr twr) 128 64 0))) 0))))
+
+;; Lane ramp 0..99 for the composite (Bluestein) path; built with a tail loop.
+(def ramp100 () -> f64-vec
+  (ramp100-from 0 (f64-vec-make 100 0.0)))
+
+(def ramp100-from ((i i64) (v f64-vec)) -> f64-vec
+  (if (fx>= i 100)
+    v
+    (ramp100-from (fx+ i 1) (f64-vec-set v i (f64 i)))))
+
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish (cat (plan-cases) (forged-cases) (fwd-cases) (inv-cases) (realpairs-cases) (rfft-cases)
+                 (inv-checked-rows) (large-fwd-cases) (coldif-cases) (stockham-cases) (flat2-cases) (tile-cases) (rows-io-cases) (hilb-cases) (bt-cases))))

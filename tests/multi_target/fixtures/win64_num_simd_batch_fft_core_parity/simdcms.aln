@@ -1,0 +1,90 @@
+;;; Saturating u32 Count-Min sketch, for win64_num_simd_batch_fft_core_parity_test.aln.
+;;; Every value below is recomputed by an independent Python implementation of the same math, which prints
+;;; the same LABEL=VALUE lines; expected values here are oracle output, checked with exact equality.
+
+(import num.simd_batch :as sb)
+(import result :as res)
+(import w :as w)
+
+;; Build a biased-lane !i32-vec from unsigned counter values: lane = c - 2147483648 (signed i32).
+(def i32v ((xs (list i64)) (i i64) (v !i32-vec)) -> !i32-vec
+  (if (null xs) v (i32v (cdr xs) (fx+ i 1) (i32-vec-set v i (fx- (car xs) 2147483648)))))
+
+;; Empty biased counters of n lanes (unsigned zero in every lane).
+(def blank32 ((n i64)) -> !i32-vec (i32-vec-make n -2147483648))
+
+;; Keys: repeats, negatives and extremes, so the min-of-rows estimate is exercised, not just round trips.
+(def keys () -> i64-vec
+  (i64-vec-from-list (list 5 5 9 5 17 100 -1 5 4096 100 5)))
+
+;; sat-cms-new / sat-cms-from-cells limits: one rule violated per refused case.
+(def- limits-cases () -> str
+  (cat
+    (w/check "cms-new-width0" (w/err-of (sb/sat-cms-new 0 3 7)) "simd_batch: sat-cms width out of range [1, 1048576]")
+    (w/check "cms-new-width1-ok" (sb/satcms32-width (w/must "cms-new-width1-ok" (sb/sat-cms-new 1 1 7))) 1)
+    (w/check "cms-new-width-max-ok" (sb/satcms32-width (w/must "cms-new-width-max-ok" (sb/sat-cms-new 1048576 1 7))) 1048576)
+    (w/check "cms-new-width-hi" (w/err-of (sb/sat-cms-new 1048577 1 7)) "simd_batch: sat-cms width out of range [1, 1048576]")
+    (w/check "cms-new-depth0" (w/err-of (sb/sat-cms-new 8 0 7)) "simd_batch: sat-cms depth out of range [1, 16]")
+    (w/check "cms-new-depth16-ok" (sb/satcms32-depth (w/must "cms-new-depth16-ok" (sb/sat-cms-new 8 16 7))) 16)
+    (w/check "cms-new-depth17" (w/err-of (sb/sat-cms-new 8 17 7)) "simd_batch: sat-cms depth out of range [1, 16]")
+    (w/check "cms-from-len-mismatch" (w/err-of (sb/sat-cms-from-cells (blank32 5) 4 2 7)) "simd_batch: sat-cms cells length mismatch")
+    (w/check "cms-from-width0" (w/err-of (sb/sat-cms-from-cells (blank32 0) 0 2 7)) "simd_batch: sat-cms width out of range [1, 1048576]")
+    (w/check "cms-from-width-hi" (w/err-of (sb/sat-cms-from-cells (blank32 0) 1048577 2 7)) "simd_batch: sat-cms width out of range [1, 1048576]")
+    (w/check "cms-from-depth0" (w/err-of (sb/sat-cms-from-cells (blank32 0) 4 0 7)) "simd_batch: sat-cms depth out of range [1, 16]")
+    (w/check "cms-from-depth17" (w/err-of (sb/sat-cms-from-cells (blank32 68) 4 17 7)) "simd_batch: sat-cms depth out of range [1, 16]")
+    (w/check "cms-from-ok" (sb/satcms32-width (w/must "cms-from-ok" (sb/sat-cms-from-cells (blank32 8) 4 2 7))) 4)))
+
+;; Depth-3 sketch (the 3-row builtin add path), checked lane-by-lane against the oracle.
+(def- depth3-cases () -> str
+  (let* ((cms (sb/sat-cms-add-batch (w/must "cms-d3" (sb/sat-cms-new 8 3 7)) (keys) 5))
+         (probe (i64-vec-from-list (list 5 9 100 777 17))))
+    (cat
+      (w/check "cms-d3-cells" (sb/satcms32-cells cms) (i32v (list 0 5 0 10 35 0 0 5 0 5 0 35 5 10 0 0 25 5 5 0 0 10 0 10) 0 (blank32 24)))
+      (w/check "cms-d3-query-batch" (sb/sat-cms-query-batch cms probe) (i64-vec-from-list (list 25 5 10 0 5)))
+      (w/check "cms-d3-sum" (sb/sat-cms-sum-batch cms probe) 45)
+      (w/check "cms-d3-single" (sb/sat-cms-query cms 5) 25)
+      (w/check "cms-d3-absent" (sb/sat-cms-query cms 777) 0))))
+
+;; General depth sketch (the general-rows path), checked the same way.
+(def- general-depth-cases () -> str
+  (let* ((cms (sb/sat-cms-add-batch (w/must "cms-d5" (sb/sat-cms-new 4 5 9)) (i64-vec-from-list (list 5 5 9 100)) 3))
+         (cms2 (sb/sat-cms-add-batch (w/must "cms-d2" (sb/sat-cms-new 4 2 9)) (i64-vec-from-list (list 5 9)) 3)))
+    (cat
+      (w/check "cms-d5-cells" (sb/satcms32-cells cms) (i32v (list 3 0 9 0 0 3 6 3 6 6 0 0 0 6 6 0 3 6 0 3) 0 (blank32 20)))
+      (w/check "cms-d5-query" (sb/sat-cms-query-batch cms (i64-vec-from-list (list 5 9 100 1))) (i64-vec-from-list (list 6 3 3 0)))
+      (w/check "cms-d5-sum" (sb/sat-cms-sum-batch cms (i64-vec-from-list (list 5 9 100 1))) 12)
+      (w/check "cms-d2-query" (sb/sat-cms-query-batch cms2 (i64-vec-from-list (list 5 9 3))) (i64-vec-from-list (list 3 3 3)))
+      (w/check "cms-d2-single" (sb/sat-cms-query cms2 9) 3))))
+
+;; Saturation: huge weights twice clamp at unsigned 4294967295, never wrap.
+(def- saturate-cases () -> str
+  (let* ((cms (sb/sat-cms-add-batch (w/must "cms-sat" (sb/sat-cms-new 2 1 3)) (i64-vec-from-list (list 11)) 4294967295))
+         (cms2 (sb/sat-cms-add-batch cms (i64-vec-from-list (list 11)) 4294967295)))
+    (cat
+      (w/check "cms-sat-first" (sb/sat-cms-query cms 11) 4294967295)
+      (w/check "cms-sat-second" (sb/sat-cms-query cms2 11) 4294967295)
+      (w/check "cms-weight0-identity" (sb/satcms32-cells (sb/sat-cms-add-batch cms (i64-vec-from-list (list 1 2 3)) 0)) (sb/satcms32-cells cms)))))
+
+;; Raw add into a pre-filled buffer (90 = unsigned 90 everywhere): catches a path that ignores the buffer.
+;; Errors raise; each is captured with err-raised, one rule per case.
+(def- raw-cases () -> str !try
+  (let* ((cells (sb/sat-cms-add-batch-raw! (i32v (list 90 90 90 90 90 90) 0 (blank32 6)) (i64-vec-from-list (list 5 9)) 3 2 7 4)))
+    (cat
+      (w/check "cms-raw-cells" cells (i32v (list 90 98 90 90 98 90) 0 (blank32 6)))
+      (w/check "cms-raw-bad-dims" (w/err-raised (lambda () (sb/sat-cms-add-batch-raw! (blank32 6) (i64-vec-from-list (list 1)) 3 3 7 4))) "simd_batch: sat-cms-add-batch-raw! invalid width/depth/cells")
+      (w/check "cms-raw-bad-weight" (w/err-raised (lambda () (sb/sat-cms-add-batch-raw! (blank32 6) (i64-vec-from-list (list 1)) 3 2 7 -1))) "simd_batch: sat-cms-add-batch-raw! weight out of u32 range")
+      (w/check "cms-add-bad-weight" (w/err-raised (lambda () (sb/sat-cms-add-batch (w/must "cms-w" (sb/sat-cms-new 4 2 7)) (i64-vec-from-list (list 1)) 4294967296))) "simd_batch: sat-cms-add-batch weight out of u32 range")
+      (w/check "cms-query-key-range" (w/err-raised (lambda () (sb/sat-cms-query (w/must "cms-q" (sb/sat-cms-new 4 2 7)) 9223372036854775808))) "simd_batch: sat-cms-query key out of signed 64-bit range"))))
+
+;; Merge of two compatible sketches; one-rule incompatibility refusals.
+(def- merge-cases () -> str
+  (let* ((a (sb/sat-cms-add-batch (w/must "cms-a" (sb/sat-cms-new 4 2 7)) (i64-vec-from-list (list 5 5)) 3))
+         (b (sb/sat-cms-add-batch (w/must "cms-b" (sb/sat-cms-new 4 2 7)) (i64-vec-from-list (list 5 100)) 4))
+         (m (w/must "cms-merge" (sb/sat-cms-merge a b))))
+    (cat
+      (w/check "cms-merge-cells" (sb/satcms32-cells m) (i32v (list 0 0 14 0 0 14 0 0) 0 (blank32 8)))
+      (w/check "cms-merge-width-mismatch" (w/err-of (sb/sat-cms-merge a (w/must "cms-c" (sb/sat-cms-new 8 2 7)))) "simd_batch: sat-cms-merge incompatible dimensions or seed")
+      (w/check "cms-merge-seed-mismatch" (w/err-of (sb/sat-cms-merge a (w/must "cms-d" (sb/sat-cms-new 4 2 8)))) "simd_batch: sat-cms-merge incompatible dimensions or seed"))))
+
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish (cat (limits-cases) (depth3-cases) (general-depth-cases) (saturate-cases) (raw-cases) (merge-cases))))

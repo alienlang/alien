@@ -1,0 +1,459 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_num_simd_batch_fft_core_parity_test.aln -- Num SIMD batches and FFT core answer known questions on Linux and Windows x64
+;;; The fixtures call the leaf APIs of num.simd_batch and num.fft_core directly (plan creation, checked and
+;;; unchecked forward/inverse transforms, real pair and rfft paths, column DIF, Stockham, the tiled 2D passes,
+;;; the tile and row copies, plus refusal rows) and print named outputs. The expected tables below are
+;;; recomputed by an independent Python oracle (naive DFT and reference hash/date math), so a fault the two
+;;; targets share in the library cannot print the same wrong bytes twice. Each output on Linux at -O1 is
+;;; compared byte for byte with Linux at -O2 and with a stock Windows program at -O1 and -O2. Rules held by rows:
+;;; sat-cms-from-cells depth refusal, fft2-bt-p2-tile column-count refusal, fft-col-dif-inplace m refusal
+;;; and scatter-flat-tile column-width refusal, each backed by a mutant kill at -O1 and -O2.
+;;; All other rules of these modules are only sampled; a fault in them can pass.
+;;; Running the suite needs tools and never skips with --no-skip.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity/win64_num_simd_batch_fft_core_parity_test.aln --no-skip
+;;; win64_parity_harness.aln finds the tools, checks each COFF object and Windows executable, compiles,
+;;; links, runs and compares, stops Wine and cleans up, also after a signal. Its header has the variables,
+;;; the exit codes and when a missing tool is a skip. The Linux programs run when the compiler is present.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+(def- expected-simdbloom () -> str "bloom-new-nbits-63=54:simd_batch: bloom64 nbits out of range [64, 268435456]
+bloom-new-nbits-low-ok=64
+bloom-new-nbits-high-ok=268435456
+bloom-new-k32-ok=32
+bloom-new-nbits-268435457=54:simd_batch: bloom64 nbits out of range [64, 268435456]
+bloom-new-k0=42:simd_batch: bloom64 k out of range [1, 32]
+bloom-new-k1-ok=1
+bloom-new-k33=42:simd_batch: bloom64 k out of range [1, 32]
+bloom-new-round-up=128
+bloom-from-nbits-not-multiple=69:simd_batch: bloom64 nbits must be a multiple of 64 in [64, 268435456]
+bloom-from-words-length=58:simd_batch: bloom64 words length does not match nbits / 64
+bloom-from-k0=42:simd_batch: bloom64 k out of range [1, 32]
+bloom-from-ok-words=#(90)
+bloom-union-words=#(63 252)
+bloom-intersect-words=#(3 192)
+bloom-union-nbits-mismatch=49:simd_batch: bloom64-union incompatible parameters
+bloom-union-k-mismatch=49:simd_batch: bloom64-union incompatible parameters
+bloom-intersect-seed-mismatch=53:simd_batch: bloom64-intersect incompatible parameters
+bloom-k7pow2-words=#(7174316225495908991 12470111193694352 -9223067177358195380 2450003313282258945)
+bloom-k7pow2-count=12
+bloom-k7pow2-probe=#(1 1 1 1 1 0 0 0)
+bloom-k7pow2-popcount=71
+bloom-k7mod-words=#(2462701057180435583 4764934611962843917 -6802654747283978108)
+bloom-k7mod-probe=#(1 1 1 1 1)
+bloom-k7mod-popcount=70
+bloom-k3-words=#(2305945367025369103 11263982876889217)
+bloom-k3-probe=#(1 1 1 1 1)
+bloom-k3-popcount=29
+bloom-single-absent-42=0
+bloom-single-absent-999=0
+bloom-single-extreme-hit=1
+bloom-single-min-hit=1
+bloom-raw-words=#(7174316225495908991 12470111193694352 -9223067177358195380 2450003313282258945)
+bloom-raw-words-90-or=#(7174316225495908991 12470111193694426 -9223067177358195362 2450003313282259035)
+bloom-raw-bad-nbits=61:simd_batch: bloom64-add-batch-raw! invalid nbits/words length
+bloom-raw-words-length=61:simd_batch: bloom64-add-batch-raw! invalid nbits/words length
+bloom-raw-bad-k=57:simd_batch: bloom64-add-batch-raw! k out of range [1, 32]
+bloom-union-bad-length=42:simd_batch: bloom64-union! length mismatch
+bloom-intersect-bad-dst=46:simd_batch: bloom64-intersect! length mismatch
+bitset-set-bytes=#(137 129 0 128)
+bitset-probe=#(1 1 0 1 1 1)
+bitset-union=#(3 7 4 15)
+bitset-and=#(1 0 4 0)
+bitset-popcount=6
+bitset-set-oob=55:simd_batch: bitset-u8-set-batch! bit index out of range
+bitset-probe-oob=56:simd_batch: bitset-u8-probe-batch bit index out of range
+bitset-union-bad=44:simd_batch: bitset-u8-union! length mismatch
+bitset-and-bad=42:simd_batch: bitset-u8-and! length mismatch
+sat-enc-neg=-2147483648
+sat-enc-zero=-2147483648
+sat-enc-mid=0
+sat-enc-max=2147483647
+sat-enc-clamp=2147483647
+sat-dec-min=0
+sat-dec-max=4294967295
+sat-add-clamp=#(2147483647 -2147483633 -2147483648)
+sat-min=#(-2147483647 -2147483641 -2147483648)
+sat-add-scalar=#(2147483647 -2147483640 -2147483647)
+sat-add-bad-len=46:simd_batch: sat-u32-add-batch! length mismatch
+sat-min-bad-len=46:simd_batch: sat-u32-min-batch! length mismatch
+sat-scalar-bad-delta=60:simd_batch: sat-u32-add-scalar-batch! delta out of u32 range
+sat-scalar-delta-hi=60:simd_batch: sat-u32-add-scalar-batch! delta out of u32 range
+sat-scalar-bad-len=53:simd_batch: sat-u32-add-scalar-batch! length mismatch
+u8-set-twice=#(32)
+u8-set-twice-more=#(40)
+u8-set-twice-byte1=#(3 1)
+contains-min-ok=0
+contains-max-ok=0
+contains-key-lo=60:simd_batch: bloom64-contains? key out of signed 64-bit range
+contains-key-hi=60:simd_batch: bloom64-contains? key out of signed 64-bit range
+")
+
+(def- expected-simdcms () -> str "cms-new-width0=51:simd_batch: sat-cms width out of range [1, 1048576]
+cms-new-width1-ok=1
+cms-new-width-max-ok=1048576
+cms-new-width-hi=51:simd_batch: sat-cms width out of range [1, 1048576]
+cms-new-depth0=46:simd_batch: sat-cms depth out of range [1, 16]
+cms-new-depth16-ok=16
+cms-new-depth17=46:simd_batch: sat-cms depth out of range [1, 16]
+cms-from-len-mismatch=41:simd_batch: sat-cms cells length mismatch
+cms-from-width0=51:simd_batch: sat-cms width out of range [1, 1048576]
+cms-from-width-hi=51:simd_batch: sat-cms width out of range [1, 1048576]
+cms-from-depth0=46:simd_batch: sat-cms depth out of range [1, 16]
+cms-from-depth17=46:simd_batch: sat-cms depth out of range [1, 16]
+cms-from-ok=4
+cms-d3-cells=#(-2147483648 -2147483643 -2147483648 -2147483638 -2147483613 -2147483648 -2147483648 -2147483643 -2147483648 -2147483643 -2147483648 -2147483613 -2147483643 -2147483638 -2147483648 -2147483648 -2147483623 -2147483643 -2147483643 -2147483648 -2147483648 -2147483638 -2147483648 -2147483638)
+cms-d3-query-batch=#(25 5 10 0 5)
+cms-d3-sum=45
+cms-d3-single=25
+cms-d3-absent=0
+cms-d5-cells=#(-2147483645 -2147483648 -2147483639 -2147483648 -2147483648 -2147483645 -2147483642 -2147483645 -2147483642 -2147483642 -2147483648 -2147483648 -2147483648 -2147483642 -2147483642 -2147483648 -2147483645 -2147483642 -2147483648 -2147483645)
+cms-d5-query=#(6 3 3 0)
+cms-d5-sum=12
+cms-d2-query=#(3 3 3)
+cms-d2-single=3
+cms-sat-first=4294967295
+cms-sat-second=4294967295
+cms-weight0-identity=#(-2147483648 2147483647)
+cms-raw-cells=#(-2147483558 -2147483550 -2147483558 -2147483558 -2147483550 -2147483558)
+cms-raw-bad-dims=60:simd_batch: sat-cms-add-batch-raw! invalid width/depth/cells
+cms-raw-bad-weight=58:simd_batch: sat-cms-add-batch-raw! weight out of u32 range
+cms-add-bad-weight=53:simd_batch: sat-cms-add-batch weight out of u32 range
+cms-query-key-range=56:simd_batch: sat-cms-query key out of signed 64-bit range
+cms-merge-cells=#(-2147483648 -2147483648 -2147483634 -2147483648 -2147483648 -2147483634 -2147483648 -2147483648)
+cms-merge-width-mismatch=57:simd_batch: sat-cms-merge incompatible dimensions or seed
+cms-merge-seed-mismatch=57:simd_batch: sat-cms-merge incompatible dimensions or seed
+")
+
+(def- expected-simdhash () -> str "ascii-downcase=10:abc xyz 09
+ascii-upcase=10:ABC XYZ 09
+ascii-ieq-yes=1
+ascii-ieq-no=0
+ascii-ieq-len=0
+ascii-count-a=3
+ascii-count-clamped=2
+ascii-count-neg-start=1
+ascii-count-bad-needle=0
+ascii-count-neg-needle=0
+ascii-printable-yes=1
+ascii-printable-empty=1
+ascii-printable-no=0
+hsieh-empty=0
+hsieh-one=390553811
+hsieh-two=74341169
+hsieh-three=799716153
+hsieh-four=4123335826
+hsieh-eight=3182225341
+hsieh-twentythree=2504090689
+hsieh-offset=569272708
+hsieh-oob-start=44:simd_batch: hsieh-hash32 slice out of bounds
+hsieh-oob-len=44:simd_batch: hsieh-hash32 slice out of bounds
+hsieh-oob-past=44:simd_batch: hsieh-hash32 slice out of bounds
+mu3-empty-zero=0
+mu3-empty-seed=1011272156
+mu3-one=1423767502
+mu3-two=4094335635
+mu3-three=1136772405
+mu3-four=1230572953
+mu3-sixteen=919068895
+mu3-negseed=980576390
+mu3-fullseed=980576390
+mu3-oob=46:simd_batch: murmur3-hash32 slice out of bounds
+fmix-batch=#(0 -5451962507482445012 4233148493373801447 -1819968182471218078 7256831767414464289 -6072754518692401686 -8108722261328812909)
+fmix-batch-bad-len=49:simd_batch: murmur3-fmix64-batch! length mismatch
+crc-batch=#(-2116481509 -620688184 -1501182885)
+crc-batch-seed-absent=#(0)
+crc-bad-len=41:simd_batch: crc32c-batch! length mismatch
+crc-bad-span=44:simd_batch: crc32c-batch! span out of bounds
+xxh-batch=#(753694413698530628 -2955866806148157946 -7325094844900244177)
+xxh-bad-len=40:simd_batch: xxh64-batch! length mismatch
+xxh-bad-span=43:simd_batch: xxh64-batch! span out of bounds
+date-packed=#(-1637855 1008543 1008673 2017123 1036612 102400415)
+date-ymd-years=#(-3199 1969 1970 3939 2024 200000)
+date-ymd-months=#(1 12 1 11 10 12)
+date-ymd-days=#(1 31 1 3 4 31)
+date-days=#(0 19782 11016 -25508 47541 157113)
+date-low-out=65:simd_batch: batch day out of supported range [-1887938, 72329337]
+date-high-out=65:simd_batch: batch day out of supported range [-1887938, 72329337]
+date-1900-not-leap=53:simd_batch: invalid proleptic Gregorian date in batch
+date-2023-not-leap=53:simd_batch: invalid proleptic Gregorian date in batch
+date-april-31=53:simd_batch: invalid proleptic Gregorian date in batch
+date-month13=53:simd_batch: invalid proleptic Gregorian date in batch
+date-year-lo=53:simd_batch: invalid proleptic Gregorian date in batch
+date-year-hi=53:simd_batch: invalid proleptic Gregorian date in batch
+date-packed-to-days=#(-1887938 -1 0 719468 20000 72329337)
+date-packed-into=#(-1637855 1008543 1008673 2017123 1036612 102400415)
+date-into-back=#(-1887938 -1 0 719468 20000 72329337)
+date-ymd-into=#(0 19782 11016 -25508 47541 157113)
+date-into-bad-len=54:simd_batch: days-to-packed-batch-into! length mismatch
+date-ymd-into-bad-len=51:simd_batch: ymd-to-days-batch-into! length mismatch
+date-into-bad-date=53:simd_batch: invalid proleptic Gregorian date in batch
+date-ymd-bad-col=52:simd_batch: ymd-to-days-batch column length mismatch
+date-packed-into-bad-len=54:simd_batch: packed-to-days-batch-into! length mismatch
+date-packed-invalid=60:simd_batch: invalid proleptic Gregorian date in packed batch
+")
+
+(def- expected-fftcore () -> str "plan-zero=33:fft: plan length must be positive
+plan-neg=33:fft: plan length must be positive
+plan-over-max=38:fft: plan length exceeds maximum limit
+plan-max-ok=4194304
+plan-over-bluestein=65:fft: non-power-of-two plan length exceeds maximum Bluestein limit
+plan-one-meta=(1 pow2 0 1 1 0 0 0)
+plan-eight-meta=(8 pow2 0 8 8 8 0 5)
+plan-seven-meta=(7 bluestein 16 16 16 7 16 4)
+plan-complex-mode=0
+plan-validate-ok=16
+plan-validate-rfft-ok=16
+plan-validate-bluestein-ok=9
+plan-forged-tw=39:fft: malformed pow2 plan twiddle tables
+plan-forged-bitrev=37:fft: malformed pow2 plan bitrev table
+plan-forged-kind=22:fft: unknown plan kind
+plan-forged-exec=22:fft: unknown plan kind
+fwd-n1-re=#(3.04613937818241073152)
+fwd-n1-im=#(-2.013835058055282163712)
+fwd-n2-re=#(3.04613937818241073152 -1.013830554455654793216)
+fwd-n2-im=#(0.00 1.04607182418800017408)
+fwd-delta4-re=#(1.04607182418800017408 1.04607182418800017408 1.04607182418800017408 1.04607182418800017408)
+fwd-delta4-im=#(0.00 0.00 0.00 0.00)
+fwd-const4-re=#(8.04620693217682128896 0.00 0.00 0.00)
+fwd-ramp8-3=-4.013839561654909534208
+fwd-ramp8-im3=1.6568544610140626229654228
+fwd-prime7-2=-3.1884113837734116698745398
+fwd-prime13-5=2.4651254612733386815728255
+fwd-prime7-2-im=2.0801674611866538463051609
+fwd-len-mismatch=44:fft: plan length does not match input length
+fwd-nan=23:fft: numerical overflow
+fwd-unchecked-empty=0
+fwd-bluestein100-17=-50.013855605728582041600
+fwd-bluestein100-im17=84.5453834635649769364599511
+fwd-checked-equals-unchecked=#(10.04621819117588971520 -2.013835058055282163712 -2.013835058055282163712 -2.013835058055282163712)
+fwd-checked-equals-unchecked-im=#(0.00 2.04611686018427387904 0.00 -2.013835058055282163712)
+inv-roundtrip-0=1.04607182418800017408
+inv-roundtrip-1=-2.013835058055282163712
+inv-roundtrip-4=2.04611686018427387904
+inv-len-mismatch=44:fft: plan length does not match input length
+rp-len=4
+rp-zero-mode=10.04621819117588971520
+rp-k1-re=-2.013835058055282163712
+rp-k1-im=2.04611686018427387904
+rp-k2-re=-2.013835058055282163712
+rp-k2-im=0.00
+rp-im-k1-re=-3.013837309855095848960
+rp-im-k1-im=0.54602678819172646912
+rp-im-k2-im=-1.513832806255468478464
+rp-im-k0=6.54619004367821864960
+rp-checked-equals-unchecked=#(10.04621819117588971520 -2.013835058055282163712 -2.013835058055282163712 -2.013835058055282163712)
+rp-bluestein=34:fft: real-pairs requires pow2 plan
+rp-wrong-len=47:fft: rfft even-length plan must have length n/2
+rp-unchecked-empty=0
+rfft-small-plan=49:fft: rfft pow2 fast path requires large pow2 plan
+rfft-short-input=47:fft: rfft even-length plan must have length n/2
+rfft-len=16385
+rfft-zero-k0=0.00
+rfft-delta-k0=1.04607182418800017408
+rfft-delta-k1=1.04607182418800017408
+rfft-delta-im=0.00
+inv-checked-r1=0.7771894605175515726869313
+inv-checked-i1=-0.10669413815724570456223419
+inv-checked-r3=0.9754134606960958791941091
+inv-checked-i6=0.06254589168020290535424
+inv-checked-unchecked-0=1.68754610278643543834624
+inv-checked-unchecked-6=0.3754600427019358961664
+fwd16k-k0=134225920.04728779883616927744
+fwd16k-k1-re=-8192.013889101250810609664
+fwd16k-k1-im=42722829.1999284721002970925855706
+fwd16k-k2-re=-8192.013889101250810609664
+fwd16k-k2-im=21361413.8145664716499371087656540
+coldif-len=18
+coldif-c0=44.04631389266797133824
+coldif-c1=66.04634344754052595712
+coldif-c2=-22.013850257704024539136
+coldif-c5=-20.013849694754071117824
+coldif-i1=-2.513836183955189006336
+coldif-i4=24.54627589354611539968
+coldif-i5=35.54630192998146113536
+coldif-guard=90.04636033603912859648
+coldif8-k1=-4.013839561654909534208
+coldif8-guard=90.04636033603912859648
+coldif-bad-m=0
+coldif-bad-rs=0
+flat-asym-k1=32.04629700416936869888
+flat-asym-k4=-8.513844346729513615360
+flat-asym-k4im=9.54621537642612260864
+flat-asym-k12=-7.513843502304583483392
+flat-asym-k12im=-6.513842376404676640768
+flat-len=16
+flat-k0=28.04628574517030027264
+flat-k1=32.04629700416936869888
+flat-k4=-8.013844065254536904704
+flat-k4im=8.04620693217682128896
+flat-k15im=-8.013844065254536904704
+flat-bad=0
+flat-one=3.54615063718147915776
+eight-len=16
+eight-0=64.04634204016564240384
+eight-2=-8.013844065254536904704
+rows-len=2
+rows-k1=#(1.54609434218613702656 1.54609434218613702656 4.04616189618054758400 4.04616189618054758400)
+rows-k1im=#(0.00 0.00 0.00 0.00)
+rows-b=#(0.54602678819172646912 2.54612811918334230528 2.04611686018427387904 4.04616189618054758400)
+two-k0=136.04638989091168321536
+two-k1=-8.013844065254536904704
+two-k1im=8.04620693217682128896
+two-k5=0.00
+two-k5im=0.00
+two-k10=0.00
+two-k15=0.00
+pass-len=16
+pass-k0=28.04628574517030027264
+pass-k4=32.04629700416936869888
+pass6-len=24
+pass6-0=40.04630826316843712512
+pass6-1-im=12.04622945017495814144
+pass6-8=48.04631952216750555136
+pass4-len=16
+pass4-0=28.04628574517030027264
+pass4-1-im=8.04620693217682128896
+pass4-12=40.04630826316843712512
+strip-len=8
+strip-k0=28.04628574517030027264
+strip-k1=-8.013844065254536904704
+strip-k4=32.04629700416936869888
+two8-0-5-re=3.2426414614484197199665554
+two8-1-0-im=6.2426414618714607347739849
+two8-3-7-re=-5.013840687554816376832
+two8-3-7-im=-12.013846317054350589952
+two-bad=0
+strip-oob=0
+pass-tile0=0
+tile-extract=#(2.04611686018427387904 3.04613937818241073152 6.04618441417868443648 7.04619567317775286272 10.04621819117588971520 11.04622382067542392832 14.04624070917402656768 15.04624633867356078080)
+tile-scatter-c0=90.04636033603912859648
+tile-scatter-c1=2.04611686018427387904
+tile-scatter-c5=6.04618441417868443648
+tile-scatter-guard=90.04636033603912859648
+tile-transpose-check=6.04618441417868443648
+tile-transpose-check2=4.04616189618054758400
+tile-transpose-guard=90.04636033603912859648
+tile-extract-oob=0
+tile-scatter-oob=90.04636033603912859648
+rows-split-len=2
+rows-split-r1=#(5.04617315517961601024 6.04618441417868443648 7.04619567317775286272 8.04620693217682128896)
+rows-roundtrip=#(1.04607182418800017408 2.04611686018427387904 3.04613937818241073152 4.04616189618054758400 5.04617315517961601024 6.04618441417868443648 7.04619567317775286272 8.04620693217682128896)
+rows-oob=0
+hilb-short=36:fft: invalid pow2 Hilbert pair input
+hilb-odd=36:fft: invalid pow2 Hilbert pair input
+hilb-nonpow2=36:fft: invalid pow2 Hilbert pair input
+hilb-len-ok=16
+hilb-zeros=#(0.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00)
+bt-two-badrows=0
+bt-two-badcols=0
+bt-p1-badrows=0
+bt-p1-badtidx=0
+bt-p2-rows-small=0
+bt-p2-cols-small=0
+")
+
+;; Programs of this suite, slowest compile first.
+(def- programs () -> (list str) (list "simdbloom" "simdcms" "simdhash" "fftcore"))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_num_simd_batch_fft_core_parity")
+
+;; One stdout line to its label and value at the first =, which no value here contains.
+(def- row ((line str)) -> (pair str str)
+  (let ((i (s/index-of line "=")))
+    (if (fx< i 0) (cons line "") (cons (sub line 0 i) (sub line (fx+ i 1) (len line))))))
+
+;; Accumulate rows onto acc, newest first (readers reverse at the end).
+(def- newer ((lines (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null lines) acc (newer (cdr lines) (cons (row (car lines)) acc))))
+
+;; Rows until the complete line that ends every run (exclusive), newest first.
+(def- rows-until ((lines (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (or (null lines) (equal (car lines) "complete")) acc (rows-until (cdr lines) (cons (row (car lines)) acc))))
+
+;; Output rows paired into labels and values; the complete line that ends every run is not a row.
+(def- got-rows ((text str)) -> (list (pair str str)) (reverse (rows-until (s/split-lines text) nil)))
+
+;; Expected rows paired into labels and values; expected tables carry rows only.
+(def- want-rows ((text str)) -> (list (pair str str)) (reverse (newer (s/split-lines text) nil)))
+
+;; True when any label repeats.
+(def- dupe? ((labels (list str))) -> bool
+  (if (null labels) nil (or (member (car labels) (cdr labels)) (dupe? (cdr labels)))))
+
+;; Labels of a row list, newest first (readers reverse at the end).
+(def- labels-of ((ws (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null ws) acc (labels-of (cdr ws) (cons (car (car ws)) acc))))
+
+;; Empty when the two tables agree in length, labels, order and values; otherwise the first difference.
+(def- verdict ((want str) (got str)) -> str
+  (let* ((ws (want-rows want))
+         (gs (got-rows got)))
+    (cond
+      ((not (fx= (len ws) (len gs))) "table length mismatch")
+      ((dupe? (labels-of ws nil)) "duplicate label in expected table")
+      ((not (equal (labels-of ws nil) (labels-of gs nil))) "label order mismatch")
+      ((not (equal ws gs)) "value mismatch")
+      (t ""))))
+
+;; Negative controls: the real ordered checker must refuse each damaged table.
+(def- self-tests ((st (list i64))) -> (list i64) !io
+  (let* ((st1 (tally3-check st "checker refuses a short output" (equal (verdict "a=1\nb=2\n" "a=1\ncomplete\n") "table length mismatch")))
+        (st2 (tally3-check st1 "checker refuses a duplicate label both sides" (equal (verdict "a=1\na=2\n" "a=1\na=2\ncomplete\n") "duplicate label in expected table")))
+        (st3 (tally3-check st2 "checker refuses a wrong value" (equal (verdict "a=1\nb=2\n" "a=1\nb=3\ncomplete\n") "value mismatch")))
+        (st4 (tally3-check st3 "checker refuses swapped rows" (equal (verdict "a=1\nb=2\n" "b=2\na=1\ncomplete\n") "label order mismatch"))))
+    st4))
+
+;; The ordered tables of this suite, recomputed by an independent Python oracle.
+(def- expected ((name str)) -> str
+  (cond
+    ((equal name "simdbloom") (expected-simdbloom))
+    ((equal name "simdcms") (expected-simdcms))
+    ((equal name "simdhash") (expected-simdhash))
+    (t (expected-fftcore))))
+
+;; Negative control on every build output: same? must refuse each damaged copy of it, and accept each added byte too.
+(def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") "")))
+      (check-damage
+        (tally3-check st (cat (h/label b) " comparison refuses changed and cut copies of its output") (h/tampering-refused? out))
+        env (cdr bs)))))
+
+;; Every build's output against the ordered oracle table, plus an empty stderr that prints itself when it fails.
+;; The table check beats a whole-program diff, so the runners and commands below only have to produce the two.
+(def- check-tables ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (base (h/file-of env b ".run"))
+           (out (sh/read-file-or (cat base ".out") ""))
+           (err (sh/read-file-or (cat base ".err") ""))
+           (want (expected (h/title b)))
+           (table-ok (equal (verdict want out) ""))
+           (bytes-ok (h/same? (cat want "complete\n") out))
+           (stderr-ok (or (equal err "") (progn (print (cat (h/label b) " stderr:\n" err)) nil))))
+      (check-tables
+        (tally3-check (tally3-check (tally3-check st (cat (h/label b) " ordered oracle table") table-ok) (cat (h/label b) " exact output bytes") bytes-ok)
+                      (cat (h/label b) " empty stderr") stderr-ok)
+        env (cdr bs)))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((st (self-tests (list 0 0 0)))
+         (names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil)) (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t))
+         (wins (append w1 w2)) (all (append w2 l2 w1 l1))
+         (st1 (h/check-compiled st env all (h/compile-all env (fixtures) all)))
+         (ref (h/references st1 env l1 (map)))
+         (st2 (check-tables (check-damage (h/check-outputs (car ref) env l2 nil nil (cdr ref)) env (append l1 l2)) env (append l1 l2))))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (check-tables (check-damage (h/check-outputs st3 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref)) env wins) env wins))))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_num_simd_batch_fft_core_parity" (cdr (sys-argv)) 520 suite))

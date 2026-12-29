@@ -160,6 +160,7 @@
     "win64_checked_media_net_parity_test.aln"
     "win64_formats_parsers_parity_test.aln"
     "win64_math_num_sci_mods_parity_test.aln"
+    "win64_num_simd_batch_fft_core_parity_test.aln"
     "win64_crdt_fsm_parse_parity_test.aln"
     "wasm32_serial_par_r6_test.aln"
     "win64_wide_simd_test.aln"
