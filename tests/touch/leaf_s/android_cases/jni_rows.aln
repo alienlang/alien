@@ -1,4 +1,4 @@
-;;; Case tables of am_jni_bridge.c and am_jni_leaf_s.aln over the mock environment of bridge_mock.als, with the mutants that
+;;; Case tables of the Typed Alien-S JNI bridge and am_jni_leaf_s.aln over the mock environment of bridge_mock.als, with the mutants that
 ;;; each code must kill. Wrapper coverage moved to jni_driver.aln and jni_checks.aln over the compiled Alien JNI bridge.
 (module android_cases.jni_rows
   (import android_cases.rows :only (join))
@@ -117,29 +117,53 @@
       217 (array bd 4 2 kept) (set64 dead 99 99)
       (copy_in env bd 0 1 16 0 0 dead (+ dead 8) -1) (is64 dead 0 0) (g64 (w env 1) 1) (g64 (w env 16) 0)))
 
-  (def bridge-rows () -> any
-    (join (list (slot-rows 96) (slot-rows 112) (cleanup-rows) (plan-rows) (region-rows) (mock-region-rows) (copy-in-rows) (batch-rows) (registry-rows))))
+  ;; A finish-apply that retires a deferred-destroy slot returns 0 without an app, and
+  ;; must not commit (218). Direct and completed AMBS commits reach different gate calls
+  ;; (219), and staged measure metadata carries both committed epochs (220).
+  ;; The bridge must stop there: reading its app word as a live app once freed recycled heap
+  ;; in AndroidPulseFeedSmoke, and Memcheck catches any uninitialized read on this row.
+  (def- deferred-rows () -> any
+    '(218 (mock env) (transition app 7 (tv 4 0)) (transition (tv 4 0) 3 0) (transition (tv 4 0) 1 0)
+      (g64 (w env 29) 0) (live 0 1) (finish env 0 (tv 4 0) 123 0) (g64 (w env 29) 1) (live 0 0)
+      (g64 (w env 51) 0) (finish env 0 (tv 4 0) 123 -1)
+      219 (mock env) (transition app 7 (tv 5 0)) (commitd env 0 (tv 5 0) 1 2 0)
+      (is64 (w env 47) 1 0) (commitc env 0 (tv 5 0) 1 2 0) (is64 (w env 47) 1 1) (destroy env 0 (tv 5 0) 0)
+      220 (mock env) (array la 2 10 rec) (array fresh 1 2 dead) (fill kept 128 0) (p64 kept 42)
+      (p64 (+ kept 16) (+ kept 64)) (p32 (+ kept 24) 2) (set8 (+ kept 64) 7 9) (set64 (w env 49) 7 9)
+      (finish_staged env app 1 0 kept la 0 0 1 fresh) (is64 rec 1 42 9) (g64 (w rec 5) 7) (g64 (w rec 9) 2)
+      (is8 dead 7 9)))
 
-  ;; Mutants of am_jni_bridge.c: (code label needle replacement).
+  (def bridge-rows () -> any
+    (join (list (slot-rows 96) (slot-rows 112) (cleanup-rows) (plan-rows) (region-rows) (mock-region-rows) (copy-in-rows) (batch-rows) (registry-rows) (deferred-rows))))
+
+  ;; Mutants of the Typed Alien-S JNI bridge modules: (code label stem needle replacement).
   (def bridge-mutants () -> any
-    '((71 "outLen zero region count" "(*env)->SetIntArrayRegion(env, ol, 0, 1, &z)" "(*env)->SetIntArrayRegion(env, ol, 0, 2, &z)")
-      (75 "outLen publish region count" "(*env)->SetIntArrayRegion(env, out_len, 0, 1, &(jint){len})" "(*env)->SetIntArrayRegion(env, out_len, 0, 2, &(jint){len})")
-      (81 "AMDP length guard" "  jsize base_len = jni_arr_len(env, base);\n  if (base_len < 0) return NULL;\n  int64_t cap = am_jni_s_check_len(3, base_len,"
-       "  int64_t cap = am_jni_s_check_len(3, jni_arr_len(env, base),")
-      (81 "AMDP length guard" "  if (base_len < 0) return NULL;\n" "")
-      (164 "AOT fallback" "lookup_aot_vtable(nb, AM_JNI_EMBED, false)" "lookup_aot_vtable(nb, NULL, false)")
-      (165 "AOT embedded alias" "(const uint8_t *)AM_ANDROID_EMBEDDED_AOT_NAME" "NULL")
-      (166 "AOT registration" "(int)lookup_aot_vtable(name, vtable, true)" "lookup_aot_vtable(name, vtable, false) != 0")
-      (167 "AOT registry precedence" "lookup_aot_vtable(nb, AM_JNI_EMBED, false)"
-       "lookup_aot_vtable(\"default\", AM_JNI_EMBED, false)")
-      (192 "null install" "&& !rc && handle" "&& !rc") (194 "full slot table" "&& !rc && handle" "&& rc == -1 && handle")
-      (195 "acquired index" "*idx = (uint32_t)handle;" "*idx = 0;")
-      (198 "retired app" "  am_app_destroy(dead.app);" "  am_app_destroy(NULL);")
-      (199 "animation cleanup" "  free(dead.anim);" "") (200 "gate cleanup" "  free(dead.ambs_gate);" "")
-      (201 "stream cleanup" "  free(dead.ambs_buf);" "") (202 "height cleanup" "  free(dead.varlist_heights);" "")
-      (203 "index cleanup" "  free(dead.varlist_bit);" "") (204 "tape cleanup" "  free(dead.dev_tape);" "")
-      (216 "zero-length copy_in_bytes_slice" "if (len <= 0) return (len < 0) ? (int)len : AM_OK;" "if (len <= 0) return (len < 0) ? (int)len : AM_ERR_INVALID;")
-      (217 "pending exception during copy_in_bytes_slice" "  if (jni_pending(env)) { if (buf != sbuf) free(buf); return AM_ERR_INVALID; }\n" "")))
+    '((71 "outLen zero region count" "am_jni_bridge_s" "(j_set_ints env ol 0 1 tmp)" "(j_set_ints env ol 0 2 tmp)")
+      (75 "outLen publish region count" "am_jni_jni_s" "env out_len 0 1 tmp)" "env out_len 0 2 tmp)")
+      (81 "AMDP length guard" "am_jni_dev_s" "    (if (< blen 0) (return 0))\n" "")
+      (164 "AOT fallback" "am_jni_aotreg_s" "(s_registry am_jni_b_aot_tab (* 16 144) nb (b_embed_vt) 0 (b_embed_alias))" "(s_registry am_jni_b_aot_tab (* 16 144) nb 0 0 (b_embed_alias))")
+      (165 "AOT embedded alias" "am_jni_aotreg_s" "(s_registry am_jni_b_aot_tab (* 16 144) nb (b_embed_vt) 0 (b_embed_alias))" "(s_registry am_jni_b_aot_tab (* 16 144) nb (b_embed_vt) 0 0)")
+      (166 "AOT registration" "am_jni_aotreg_s" "(return (call-leaf b-registry name vt 1 (b_embed_alias)))"
+       "(return (if (= (call-leaf b-registry name vt 1 (b_embed_alias)) 0) 1 0))")
+      (167 "AOT registry precedence" "am_jni_aotreg_s" "(s_registry am_jni_b_aot_tab (* 16 144) nb (b_embed_vt) 0 (b_embed_alias))" "(s_registry am_jni_b_aot_tab (* 16 144) 0 (b_embed_vt) 0 (b_embed_alias))")
+      (192 "null install" "am_jni_core_s" "(and (= op 7) (= rc 0) (!= handle 0))" "(and (= op 7) (= rc 0))")
+      (194 "full slot table" "am_jni_core_s" "(if (and (= op 7) (= rc 0) (!= handle 0)) (app_destroy handle))" "")
+      (195 "acquired index" "am_jni_core_s" "(ptr-put-u32! (ptr-cast (call-leaf as-ptr idx_out) (ptr u32 mut)) 0 (bit-and handle 4294967295))"
+       "(ptr-put-u32! (ptr-cast (call-leaf as-ptr idx_out) (ptr u32 mut)) 0 0)")
+      (198 "retired app" "am_jni_core_s" "(app_destroy d6)" "(app_destroy 0)")
+      (199 "animation cleanup" "am_jni_core_s" "(call-leaf free-one d0)" "")
+      (200 "gate cleanup" "am_jni_core_s" "(call-leaf free-one d1)" "")
+      (201 "stream cleanup" "am_jni_core_s" "(call-leaf free-one d2)" "")
+      (202 "height cleanup" "am_jni_core_s" "(call-leaf free-one d3)" "")
+      (203 "index cleanup" "am_jni_core_s" "(call-leaf free-one d4)" "")
+      (204 "tape cleanup" "am_jni_core_s" "(call-leaf free-one d5)" "")
+      (216 "zero-length copy_in_bytes_slice" "am_jni_jni_s" "(if (<= ln 0) (return (if (< ln 0) ln 0)))"
+       "(if (<= ln 0) (return (if (< ln 0) ln -1)))")
+      (218 "finish-apply app guard" "am_jni_bridge_s" "(if (= app 0) (return 0))\n        (let ((idx" "(let ((idx")
+      (219 "AMBS completed commit routing" "am_jni_v2_s" "(ambs_commit_a gg" "(ambs_commit_d gg")
+      (220 "staged code epoch" "am_jni_finish_s" "(shl (call-leaf as-u32 (app_code app)) 32)" "0")
+      (217 "pending exception during copy_in_bytes_slice" "am_jni_jni_s" "env arr 0 ln buf)\n    (if (= (call-leaf jni-pending env) 0) (progn (call-leaf put-word out buf) (return 0)))"
+       "env arr 0 ln buf)\n    (if (= 1 1) (progn (call-leaf put-word out buf) (return 0)))")))
 
   ;; Mutants of am_jni_leaf_s.aln.
   (def plan-mutants () -> any
@@ -172,7 +196,7 @@
       (53 "" "(and (= a 3) (= b 1))" "(and (= a 3) (= b 0))") (54 "" "(and (= a 3) (= b 1))" "(= a 3)")
       (55 "" "(and (= a 3) (= b 1))" "(= b 1)") (57 "" "(and (= a 6) (= c 0))" "(and (= a 6) (< c 0))")
       (58 "" "(and (= a 6) (= c 0))" "(= a 6)") (59 "" "(> a 6)" "(> a 7)") (60 "" "(< a 0) (> a 6)" "(< a -1) (> a 6)")
-      (110 "" "(+ ab (* c 3))" "(+ ab (* c 2))") (111 "" "(< cap total)" "(< (+ cap 1) total)")
+      (110 "" "(+ ab (* c 3))" "(+ ab (* c 2))") (111 "" "(if (< cap total) (return -1))" "(if (< cap total) (return 0))")
       (112 "" "(< cap total)" "(<= cap total)") (113 "" "(ptr-load-u32 events i) 255" "(ptr-load-u32 events i) 65535")
       (114 "" "(ptr-load-u32 revs (- i (shl a 1)))" "(ptr-load-u32 revs 0)")
       (115 "" "(ptr-load-u32 acks (- i ab))" "(ptr-load-u32 acks 0)") (116 "" "(> a 1024)" "(> a 1025)")

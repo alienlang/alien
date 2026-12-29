@@ -1,5 +1,5 @@
 ;;; Delta and effect entries of the JNI bridge, staged through jni_arrays like the wrapper calls. Only the bridge program
-;;; (programs.aln) links am_jni_bridge.c, so these live here separately from the shared staging helpers in jni_arrays.als.
+;;; (programs.aln) links the Typed Alien-S bridge modules, so these live here separately from the shared staging helpers.
 
 ;; Delta rebuild reads two arrays and returns a fresh byte array.
 (extern-leaf raw_delta "Java_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdp" ((e i64) (k i64) (a i64) (b i64)) -> i64)

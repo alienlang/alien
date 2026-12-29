@@ -1,4 +1,4 @@
-;;; File-local state of am_jni_bridge.c, for the bridge cases. That program builds a copy in which g_slots is not static.
+;;; File-local state of the Typed Alien-S JNI bridge, for the bridge cases. That program links the modules with g_slots exported.
 ;;; A slot is 112 bytes with its owned pointers at 24, 32, 40, 72, 80 and 96.
 (static-buf am_aot_vtable 72 :export)
 (const-ptr-table bridge ((link-addr g_slots) (static-addr am_aot_vtable)))

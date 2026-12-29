@@ -6,13 +6,24 @@
   (import helpers.jvm_startup :as jdk)
   (import sh :as sh)
   (import str :as s)
-  (export build-leaf-so jni-clean replace-once check-probe build-fake-so run-java jvm-probe-ok? host-mutant-runs stale-op-probe)
+  (import touch.jni_bridge_build :as jb)
+  (export build-leaf-so jni-clean replace-once check-probe build-fake-so run-java jvm-probe-ok? host-mutant-runs stale-op-probe objcopy-tool)
 
-  ;; Rename symbols only on a probe copy, keeping the original functions available to the fake runtime.
+  ;; The objcopy on PATH, preferring LLVM's, or "" when neither is there. Only the
+  ;; fake-runtime host probes rename symbols, so only they preflight this.
+  (def objcopy-tool () -> str !exec
+    (let ((llvm (sh/exec-cmd (list "sh" "-c" "command -v llvm-objcopy") "")))
+      (if (and (= (at llvm 0) 0) (not (equal (s/trim (at llvm 1)) ""))) (s/trim (at llvm 1))
+        (let ((plain (sh/exec-cmd (list "sh" "-c" "command -v objcopy") "")))
+          (if (= (at plain 0) 0) (s/trim (at plain 1)) "")))))
+
+  ;; Rename symbols only on a probe copy, keeping the original functions available
+  ;; to the fake runtime. Callers preflight objcopy-tool; a missing tool here is a
+  ;; plain failure rather than an exec of a name that isn't there.
   (def- rename-symbols ((src str) (dst str) (flags (list str))) -> (tuple i64 str str) !exec
-    (let* ((found (sh/exec-cmd (list "sh" "-c" "command -v llvm-objcopy") ""))
-           (tool (if (= (at found 0) 0) (s/trim (at found 1)) "objcopy")))
-      (sh/exec-cmd (append (cons tool flags) (list src dst)) "")))
+    (let ((tool (objcopy-tool)))
+      (if (equal tool "") (vec 1 "" "llvm-objcopy or objcopy not found")
+        (sh/exec-cmd (append (cons tool flags) (list src dst)) ""))))
 
   ;; Find any test-only export renames independently of the C linker flags.
   (def- rename-flags ((extra (list str)) (kept (list str)) (renames (list str))) -> (pair (list str) (list str))
@@ -20,19 +31,19 @@
           ((s/starts-with (car extra) "--redefine-sym=") (rename-flags (cdr extra) kept (cons (car extra) renames)))
           (t (rename-flags (cdr extra) (cons (car extra) kept) renames))))
 
-  ;; Link the hosted JNI object + host leaf into dir/libalien_touch_jni.so (the production DSO name).
+  ;; Link the hosted JNI object + host leaf + protocol plan into dir/libalien_touch_jni.so (the production DSO name).
   (def build-leaf-so ((cc str) (jh str) (root str) (jc str) (obj str) (dir str) (htgt str) (extra (list str)))
-                     -> (tuple i64 str str) (!fs !exec)
+                     -> (tuple i64 str str) (!io !fs !exec)
     (let* ((_ (sh/mkdir-p dir)) (plan (cat dir "/jni-plan.o")) (flags (rename-flags extra nil nil))
            (r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--verify-ir" "--target" htgt "-O2"
                                  "--file" (cat root "/lib/touch/am_jni_leaf_s.aln") "--out-obj" plan) ""))
            (bridge (if (null (cdr flags)) jc (cat dir "/probe_bridge.o")))
-           (renamed (if (or (not (= (at r 0) 0)) (null (cdr flags))) r (rename-symbols jc bridge (cdr flags)))))
+           (renamed (if (or (not (= (at r 0) 0)) (null (cdr flags))) r (rename-symbols jc bridge (cdr flags))))
+           (pobj (car (jb/bridge-objs root dir htgt "proto" nil))))
       (if (not (= (at renamed 0) 0)) renamed
-        (sh/exec-cmd (append (list cc "-std=c11" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror" "-fvisibility=hidden"
-                                   "-pthread" "-Wl,-z,nodelete" (cat "-I" jh "/include") (cat "-I" jh "/include/linux") "-DAM_JNI_PROTOCOL_ONLY"
-                                   (cat "-I" (sh/path-join root "ext/touch/core")))
-                             (append (car flags) (list bridge obj (cat root "/ext/touch/android/am_jni_bridge.c") plan
+        (sh/exec-cmd (append (list cc "-fPIC" "-shared" "-fvisibility=hidden"
+                                   "-pthread" "-Wl,-z,nodelete")
+                             (append (car flags) (list bridge obj pobj plan
                                                  "-o" (sh/path-join dir "libalien_touch_jni.so")))) ""))))
 
   ;; 1 iff every -Xcheck:jni WARNING line in ls is the JDK 8 launcher's own CallStaticObjectMethod notice.
@@ -56,7 +67,7 @@
 
   ;; Build the production DSO in wd/dir over the fake runtime of kind k (see fake_runtime.als), whose entry points stand in
   ;; front of the compiled bridge jc and leaf object obj. Tools tl are cc, the JDK home, java, javac, the target, the root, wd and the class path.
-  (def build-fake-so ((tl (vec str)) (jc str) (obj str) (dir str) (k str)) -> (tuple i64 str str) (!fs !fs-ro !exec)
+  (def build-fake-so ((tl (vec str)) (jc str) (obj str) (dir str) (k str)) -> (tuple i64 str str) (!io !fs !fs-ro !exec)
     (let* ((root (at tl 5)) (cases (cat root "/tests/touch/leaf_s/android_cases/")) (src (cat (at tl 6) "/fake" k ".als")) (fake (cat (at tl 6) "/fake" k ".o"))
            (_ (write-file src (cat "(static-i64 kind " k ")\n" (read-file (cat cases "exact_buffers.als"))
                                    (read-file (cat cases "fake_runtime.als")))))

@@ -1,0 +1,326 @@
+;;; tests/touch/leaf_s/helpers/jni_case_cases.aln -- Synthetic ELF objects for
+;;; rename_jni_case.aln, built byte by byte in pure Alien. Each object carries the
+;;; same name three times: once in .rodata, once in the string table where no
+;;; symbol points, and once where .symtab st_name actually points. Only the last
+;;; may change, in ELF32 and ELF64, in either endianness. The mutations then break
+;;; the format one field at a time and require a refusal every time, and the
+;;; expectation cases pin suffix-shared strings, missing or merely referenced
+;;; exports, and definitions whose name sits lines below their def.
+
+(module helpers.jni_case_cases
+  (import sh :as sh)
+  (export check-renamer symbol-object hide-symbol break-strtab-nul duplicate-symtab)
+
+  ;; The lowered export and its exact case, from jni_export_case.txt.
+  (def- low () -> str "java_com_alien_touch_alienjnibridge_nativeabort")
+  (def- exact () -> str "Java_com_alien_touch_AlienJniBridge_nativeAbort")
+
+  ;; A string of n NUL bytes, built by doubling so the builder stays linearithmic.
+  (def- zeros ((n i64)) -> str
+    (cond ((= n 0) "") ((= n 1) (bytes-byte 0))
+          (t (let ((h (zeros (/ n 2)))) (cat h h (if (= (mod n 2) 1) (bytes-byte 0) ""))))))
+
+  ;; Replace the bytes at off with s, keeping the total length.
+  (def- put ((b str) (off i64) (s str)) -> str
+    (cat (sub b 0 off) s (sub b (+ off (len s)) (len b))))
+
+  ;; The n field bytes of v in the chosen endianness (1 little, 2 big).
+  (def- field ((data i64) (n i64) (v i64)) -> str
+    (cond ((= n 0) "")
+          ((= data 1) (cat (bytes-byte (mod v 256)) (field data (- n 1) (/ v 256))))
+          (t (cat (field data (- n 1) (/ v 256)) (bytes-byte (mod v 256))))))
+
+  ;; Write one integer field into the object under construction.
+  (def- put-int ((b str) (data i64) (off i64) (n i64) (v i64)) -> str
+    (put b off (field data n v)))
+
+  ;; Apply (offset width value) field rows in order.
+  (def- put-fields ((b str) (data i64) (rows (list (vec i64)))) -> str
+    (if (null rows) b
+      (put-fields (put-int b data (at (car rows) 0) (at (car rows) 1) (at (car rows) 2))
+                  data (cdr rows))))
+
+  ;; One section header at shoff + i * shentsize, for either class.
+  (def- put-section ((b str) (cls i64) (data i64) (h i64) (ty i64) (off i64) (size i64)
+                     (link i64) (info i64) (entsize i64) (flags i64)) -> str
+    (let ((w (if (= cls 2) 8 4)))
+      (put-fields b data
+        (list (vec (+ h 4) 4 ty) (vec (+ h 8) w flags)
+              (vec (+ h (if (= cls 2) 24 16)) w off)
+              (vec (+ h (if (= cls 2) 32 20)) w size)
+              (vec (+ h (if (= cls 2) 40 24)) 4 link)
+              (vec (+ h (if (= cls 2) 44 28)) 4 info)
+              (vec (+ h (if (= cls 2) 56 36)) w entsize)))))
+
+  ;; Mark the symbol at e with an st_info and st_shndx, whose offsets differ by class.
+  (def- put-symbol-kind ((b str) (data i64) (cls i64) (e i64) (info i64) (shndx i64)) -> str
+    (put-int (put b (+ e (if (= cls 2) 4 12)) (bytes-byte info))
+             data (+ e (if (= cls 2) 6 14)) 2 shndx))
+
+  ;; Mark the symbol at e with an st_other visibility byte.
+  (def- put-symbol-other ((b str) (cls i64) (e i64) (other i64)) -> str
+    (put b (+ e (if (= cls 2) 5 13)) (bytes-byte other)))
+
+  ;; The whole synthetic object: header, decoy .rodata at 128, string table at
+  ;; 256, symbol table at 512, section headers at 768. The string table holds
+  ;; NUL, the referenced name, an ordinary name, and an unreferenced copy of the
+  ;; export; the symbols name the first two, with the export named twice.
+  (def- synthetic ((cls i64) (data i64)) -> str
+    (let* ((eh (if (= cls 2) 64 52)) (sh (if (= cls 2) 64 40)) (sy (if (= cls 2) 24 16))
+           (strs (cat (bytes-byte 0) (low) (bytes-byte 0) "ordinary" (bytes-byte 0)
+                      (low) (bytes-byte 0)))
+           (b (zeros (+ 768 (* 4 sh))))
+           (b (put b 0 (cat (bytes-byte 127) "ELF" (bytes-byte cls) (bytes-byte data) (bytes-byte 1))))
+           (b (put-fields b data
+                (list (vec 16 2 1) (vec 18 2 183) (vec 20 4 1)
+                      (vec (if (= cls 2) 40 32) (if (= cls 2) 8 4) 768)
+                      (vec (if (= cls 2) 52 40) 2 eh)
+                      (vec (if (= cls 2) 58 46) 2 sh)
+                      (vec (if (= cls 2) 60 48) 2 4)
+                      (vec (if (= cls 2) 62 50) 2 0))))
+           (b (put b 128 (cat (low) (bytes-byte 0) "keep")))
+           (b (put b 256 strs))
+           (b (put-int b data (+ 512 sy) 4 1))
+           (b (put-int b data (+ 512 (* 2 sy)) 4 (+ 2 (len (low)))))
+           (b (put-int b data (+ 512 (* 3 sy)) 4 1))
+           (b (put-symbol-kind b data cls (+ 512 sy) 18 1))
+           (b (put-symbol-kind b data cls (+ 512 (* 2 sy)) 18 1))
+           (b (put-symbol-kind b data cls (+ 512 (* 3 sy)) 18 1))
+           (b (put-section b cls data (+ 768 sh) 1 128 (+ 5 (len (low))) 0 0 0 6))
+           (b (put-section b cls data (+ 768 (* 2 sh)) 3 256 (len strs) 0 0 0 0))
+           (b (put-section b cls data (+ 768 (* 3 sh)) 2 512 (* 4 sy) 2 1 sy 0)))
+      b))
+
+  ;; String table bytes for names, with each name's offset in it.
+  (def- name-table ((names (list str)) (at i64) (bytes str) (offs (list i64)))
+    -> (pair str (list i64))
+    (if (null names) (cons bytes (reverse offs))
+      (name-table (cdr names) (+ at (len (car names)) 1)
+                  (cat bytes (car names) (bytes-byte 0)) (cons at offs))))
+
+  ;; Symbol entries from the second slot on, each naming its string with this kind.
+  (def- put-symbols ((b str) (offs (list i64)) (i i64) (shndx i64) (info i64) (other i64) (value i64)) -> str
+    (if (null offs) b
+      (let ((e (+ 4096 (* i 24))))
+        (put-symbols (put-int (put-symbol-other (put-symbol-kind (put-int b 1 e 4 (car offs)) 1 2 e info shndx)
+                                                2 e other)
+                              1 (+ e 8) 8 value)
+                     (cdr offs) (+ i 1) shndx info other value))))
+
+  ;; A bare ELF64 ET_REL object for machine whose .symtab (linked to its .strtab)
+  ;; carries names with this st_info, visibility, and st_value in section shndx,
+  ;; whose flags the caller chooses, or as undefined references when shndx is 0.
+  ;; The packaging test dresses prebuilt
+  ;; bridge objects in it, so the SDK's symbol check reads a real section and
+  ;; symbol table every time.
+  (def symbol-object ((machine i64) (names (list str)) (shndx i64) (info i64) (other i64) (flags i64) (value i64) (codesize i64)) -> str
+    (let* ((tab (name-table names 1 (bytes-byte 0) nil)) (strs (car tab))
+           (b (zeros (+ 8192 (* 4 64))))
+           (b (put b 0 (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1))))
+           (b (put-fields b 1
+                (list (vec 16 2 1) (vec 18 2 machine) (vec 20 4 1) (vec 40 8 8192)
+                      (vec 52 2 64) (vec 58 2 64) (vec 60 2 4) (vec 62 2 0))))
+           (b (put b 128 strs))
+           (b (put-symbols b (cdr tab) 1 shndx info other value))
+           (b (put-section b 2 1 (+ 8192 64) 1 64 codesize 0 0 0 flags))
+           (b (put-section b 2 1 (+ 8192 128) 3 128 (len strs) 0 0 0 0))
+           (b (put-section b 2 1 (+ 8192 192) 2 4096 (* (+ (len names) 1) 24) 2 1 24 0)))
+      b))
+
+  ;; Hide entry i of a symbol-object, counting the null symbol as entry 0.
+  (def hide-symbol ((b str) (i i64)) -> str
+    (put-symbol-other b 2 (+ 4096 (* i 24)) 2))
+
+  ;; A symbol-object whose string table at 128 has lost a boundary NUL that no referenced name
+  ;; reaches. The leading case replaces the byte only the null symbol names, and the trailing
+  ;; case grows the table (section 2, whose sh_size sits at 8320 + 32) by one nonzero byte past
+  ;; the final terminator, so every referenced name still ends where it did. Only a check of
+  ;; the table's own first and last bytes can refuse either one.
+  (def break-strtab-nul ((b str) (leading bool)) -> str
+    (if leading (put b 128 "x")
+      (let ((size (+ (byte b 8352) (* 256 (byte b 8353)))))
+        (put-int (put b (+ 128 size) "x") 1 8352 8 (+ size 1)))))
+
+  ;; A symbol-object with a second SHT_SYMTAB header in section 1, whose sh_type sits at
+  ;; 8256 + 4. The original table is still perfectly readable, so only counting the headers
+  ;; before reading any table refuses it.
+  (def duplicate-symtab ((b str)) -> str
+    (put-int b 1 8260 4 2))
+
+  ;; Run the renamer and return its raw result.
+  (def- rename ((root str) (raw str) (out str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                       (cat root "/ext/touch/android/rename_jni_case.aln")
+                       (cat root "/ext/touch/android") raw out) ""))
+
+  ;; Run the renamer with an expectation source and return its raw result.
+  (def- rename-expect ((root str) (raw str) (out str) (src str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                       (cat root "/ext/touch/android/rename_jni_case.aln")
+                       (cat root "/ext/touch/android") raw out "--expect-src" src) ""))
+
+  ;; One good object must rename only the referenced name, at the same length.
+  (def- good ((root str) (wd str) (cls i64) (data i64)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((tag (cat (str cls) "-" (str data))) (raw (cat wd "/case-" tag ".o"))
+           (out (cat wd "/case-" tag ".out.o")) (b (synthetic cls data))
+           (_ (write-file raw b)) (r (rename root raw out)))
+      (if (not (= (at r 0) 0))
+        (error (cat "renamer refused a valid ELF" tag ": " (at r 2)))
+        (let ((o (read-file out)) (dup (+ 256 (+ 11 (* 1 (len (low)))))))
+          (if (and (= (len o) (len b))
+                   (equal (sub o 257 (+ 257 (len (exact)))) (exact))
+                   (equal (sub o 128 (+ 128 (len (low)))) (low))
+                   (equal (sub o dup (+ dup (len (low)))) (low)))
+            0
+            (error (cat "renamer edited beyond .symtab names in ELF" tag)))))))
+
+  ;; One mutation of the ELF64 little-endian object must be refused.
+  (def- bad ((root str) (wd str) (label str) (b str)) -> i64 (!io !fs !exec)
+    (let* ((raw (cat wd "/case-bad-" label ".o")) (_ (write-file raw b))
+           (r (rename root raw (cat raw ".out"))))
+      (if (= (at r 0) 0) (error (cat "renamer accepted " label)) 0)))
+
+  ;; One mutation that must be refused for this stated reason, not just somehow.
+  (def- bad-why ((root str) (wd str) (label str) (b str) (why str)) -> i64 (!io !fs !exec)
+    (let* ((raw (cat wd "/case-bad-" label ".o")) (_ (write-file raw b))
+           (r (rename root raw (cat raw ".out"))))
+      (if (and (not (= (at r 0) 0)) (>= (string-find (at r 2) why 0) 0)) 0
+        (error (cat "renamer verdict for " label ": exit " (str (at r 0)) " " (at r 2))))))
+
+  ;; In the ELF32 object, the string table moved so the renamed name starts in
+  ;; the last section header's tail. That header stays a valid empty null section
+  ;; (the name lands in its four-byte entsize field), so only the section-table
+  ;; overlap can refuse it.
+  (def- section-table-overlap ((b str)) -> str
+    (let* ((strs (sub b 256 (+ 256 (+ (* 2 (len (low))) 12))))
+           (grown (put (cat b (zeros 512)) 964 strs)))
+      (put-int (put-int grown 1 48 2 5) 1 (+ 848 16) 4 964)))
+
+  ;; Every format mutation, one broken field at a time. Section headers start at
+  ;; 768 and run 64 bytes each in the ELF64 object these mutations patch.
+  (def- mutations ((root str) (wd str)) -> i64 (!io !fs !exec)
+    (let ((b (synthetic 2 1)))
+      (bad root wd "exec-type" (put-int b 1 16 2 2))
+      (bad root wd "dyn-type" (put-int b 1 16 2 3))
+      (bad root wd "class" (put b 4 (bytes-byte 9)))
+      (bad root wd "endianness" (put b 5 (bytes-byte 9)))
+      (bad root wd "version" (put-int b 1 20 4 2))
+      (bad root wd "ehsize" (put-int b 1 52 2 63))
+      (bad root wd "shentsize" (put-int b 1 58 2 63))
+      (bad root wd "shoff-oob" (put-int b 1 40 8 100000))
+      (bad root wd "shnum-oob" (put-int b 1 60 2 99))
+      (bad root wd "section-oob" (put-int b 1 (+ 832 24) 8 100000))
+      (bad root wd "section-size-oob" (put-int b 1 (+ 832 32) 8 100000))
+      (bad root wd "strtab-oob" (put-int b 1 (+ 896 32) 8 100000))
+      (bad root wd "no-symtab" (put-int b 1 (+ 960 4) 4 1))
+      (bad root wd "symtab-link" (put-int b 1 (+ 960 40) 4 1))
+      (bad root wd "symtab-entsize" (put-int b 1 (+ 960 56) 8 23))
+      (bad root wd "symtab-size" (put-int b 1 (+ 960 32) 8 25))
+      (bad root wd "st-name-oob" (put-int b 1 536 4 100000))
+      (bad root wd "strtab-nul" (put b 256 "x"))
+      (bad root wd "truncated" (sub b 0 100))
+      ;; An unrenamed symbol whose st_name points inside the renamed name: the
+      ;; ordinary entry (the third symbol) now shares the export's suffix.
+      (bad root wd "suffix-shared" (put-int b 1 (+ 512 48) 4 11))
+      ;; Another section's file span moved onto the renamed name in the string
+      ;; table, while the symbol table itself stays exactly as it was.
+      (bad root wd "section-overlap" (put-int b 1 (+ 832 24) 8 260))
+      (bad-why root wd "section-table-overlap" (section-table-overlap (synthetic 1 1))
+               "overlaps the ELF header or section table")
+      ;; The symbol table's string table named as the section names, directly and
+      ;; through SHN_XINDEX in section 0's sh_link.
+      (bad-why root wd "shared-shstrtab" (put-int b 1 62 2 2)
+               "shares the section-name string table")
+      (bad-why root wd "shared-shstrtab-xindex"
+               (put-int (put-int b 1 62 2 65535) 1 (+ 768 40) 4 2)
+               "shares the section-name string table")
+      0))
+
+  ;; A symlink destination must be refused with its target untouched.
+  (def- symlink-out ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((victim (cat wd "/case-victim")) (link (cat wd "/case-link.o"))
+           (_ (write-file victim "victim\n"))
+           (_ (sh/exec-cmd (list "ln" "-s" victim link) ""))
+           (r (rename root (cat wd "/case-2-1.o") link)))
+      (if (and (not (= (at r 0) 0)) (equal (read-file victim) "victim\n"))
+        0
+        (error "renamer followed a symlink destination"))))
+
+  ;; One expectation leg: source text against an object, wanting this verdict
+  ;; and, on refusal, this reason in the diagnostic.
+  (def- expect-leg ((root str) (wd str) (label str) (b str) (src str) (ok bool) (why str))
+    -> i64 (!io !fs !exec)
+    (let* ((raw (cat wd "/case-expect-" label ".o")) (sp (cat raw ".als"))
+           (_ (write-file raw b)) (_2 (write-file sp src))
+           (r (rename-expect root raw (cat raw ".out") sp)))
+      (if (if ok (= (at r 0) 0)
+            (and (not (= (at r 0) 0)) (>= (string-find (at r 2) why 0) 0)))
+        0
+        (error (cat "renamer expectation " label ": exit " (str (at r 0)) " " (at r 2))))))
+
+  ;; The publish proof: a module must define callable exports and its marker,
+  ;; its source declares, however the definitions are laid out. Decoys in
+  ;; comments, strings, and private definitions declare nothing.
+  (def- expectations ((root str) (wd str)) -> i64 (!io !fs !exec)
+    (let* ((b (synthetic 2 1)) (abort (exact))
+           (commit "Java_com_alien_touch_AlienJniBridge_nativeCommit")
+           (plain (cat "(def " abort " () -> i64 (return 0))\n")))
+      (expect-leg root wd "defined" b plain t "")
+      (expect-leg root wd "missing" b (cat plain "(def " commit " () -> i64 (return 0))\n")
+                  nil commit)
+      (expect-leg root wd "undefined" (put-symbol-kind (put-symbol-kind b 1 2 536 18 0) 1 2 584 18 0)
+                  plain nil abort)
+      (expect-leg root wd "local" (put-symbol-kind (put-symbol-kind b 1 2 536 2 1) 1 2 584 2 1)
+                  plain nil abort)
+      (expect-leg root wd "marker" b (cat plain "(def am_jni_variant_mode_dev () -> i64 (return 0))\n")
+                  nil "am_jni_variant_mode_dev")
+      ;; The JVM can't call either of these, however exact their names are.
+      (expect-leg root wd "hidden" (put-symbol-other (put-symbol-other b 2 536 2) 2 584 2)
+                  plain nil abort)
+      (expect-leg root wd "object" (put-symbol-kind (put-symbol-kind b 1 2 536 17 1) 1 2 584 17 1)
+                  plain nil abort)
+      (expect-leg root wd "extra" (symbol-object 62 (list (low) commit) 1 18 0 6 0 16)
+                  plain nil "unexpected public symbol")
+      ;; Placement matters as much as the name: data isn't code, and code that
+      ;; starts past its section isn't there. One sound duplicate can't cover
+      ;; for a hidden second entry, in either validator.
+      (expect-leg root wd "non-exec" (put-int b 1 (+ 832 8) 8 2) plain nil abort)
+      (expect-leg root wd "non-alloc" (put-int b 1 (+ 832 8) 8 4) plain nil abort)
+      (expect-leg root wd "out-of-range"
+                  (put-int (put-int b 1 (+ 536 8) 8 999) 1 (+ 584 8) 8 999) plain nil abort)
+      (expect-leg root wd "duplicate-hidden" (put-symbol-other b 2 536 2)
+                  plain nil "bad public symbol entry")
+      ;; The registry carries the public check too: here only its entry (the
+      ;; second symbol, at 4144) is hidden, while the JNI name stays callable.
+      (expect-leg root wd "registry-hidden"
+                  (put-symbol-other (symbol-object 62 (list (low) "am_jni_register_aot_vtable") 1 18 0 6 0 16) 2 4144 2)
+                  (cat plain "(def am_jni_register_aot_vtable () -> i64 (return 0))\n")
+                  nil "am_jni_register_aot_vtable")
+      ;; A name lines below its def, with a comment between, still declares the
+      ;; export: the missing one is refused by name.
+      (expect-leg root wd "multiline-missing" b
+                  (cat "(def\n  ;; the name follows the comment\n  " commit "\n  () -> i64 (return 0))\n")
+                  nil commit)
+      (expect-leg root wd "multiline-unknown" b
+                  (cat "(\n def\n\n\tJava_com_alien_touch_AlienJniBridge_nativeNope () -> i64 (return 0))\n")
+                  nil "jni_export_case.txt misses")
+      ;; The same layout for the export the object has, surrounded by decoys.
+      (expect-leg root wd "multiline-ok" b
+                  (cat ";;; (def " commit " () -> i64 (return 0))\n"
+                       "(def helper () -> str \"(def " commit ")\")\n"
+                       "(def- " commit " () -> i64 (return 0))\n"
+                       "(def\n  ;; exact case, lines down\n  " abort "\n  () -> i64 (return 0))\n")
+                  t "")
+      0))
+
+  ;; The renamer over all four ELF shapes, every mutation, and a symlink output.
+  (def check-renamer ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (good root wd 2 1)
+    (good root wd 2 2)
+    (good root wd 1 1)
+    (good root wd 1 2)
+    (mutations root wd)
+    (expectations root wd)
+    (symlink-out root wd)
+    (print "[PASS] JNI case renamer: symtab-only edits, ELF32/64 both endiannesses, overlap and missing-export refusals")
+    0))

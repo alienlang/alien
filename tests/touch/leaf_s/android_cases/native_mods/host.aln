@@ -9,7 +9,7 @@
   (import android_cases.leaf_verdict_rows :as vr)
   (import android_cases.programs :as pg)
   (import android_cases.common)
-  (import android_cases.native_mods.elf_wrapper :only (check-header-parity))
+  (import touch.layout_build :as layout-build)
   (export run-host-checks probe-san)
 
   ;; Link program kind in wd with extra flags and inputs, run it through the wrapper pre, and require check code 0.
@@ -57,46 +57,129 @@
   (def- leaf-cmd ((root str) (htgt str) (file str) (obj str) (hdr (list str))) -> (list str)
     (append (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt "-O2" "--file" file "--out-obj" obj) hdr))
 
-  ;; C source src with external linkage for each file-local declaration in xs, so that bridge_state.als and the cases can link to it.
-  (def- expose ((src str) (xs (list str))) -> str
-    (if (null xs) src
-      (let ((r (host/replace-once src (cat "static " (car xs)) (car xs)))) (if (null r) (error (cat "no single static " (car xs))) (expose r (cdr xs))))))
+  ;; Bridge module stems with their compiler flags and whether they join the engine layouts.
+  (def- bridge-stems () -> any
+    (list (list "am_jni_core_s" (list "--allow-extern-c" "--allow-static-mut") nil)
+          (list "am_jni_jni_s" (list "--allow-extern-c" "--allow-static-mut") t)
+          (list "am_jni_finish_s" (list "--allow-extern-c") t)
+          (list "am_jni_plan_s" (list "--allow-extern-c") nil)
+          (list "am_jni_bridge_s" (list "--allow-extern-c") t)
+          (list "am_jni_load_s" (list "--allow-extern-c") t)
+          (list "am_jni_aotreg_s" (list "--allow-extern-c" "--allow-static-mut") nil)
+          (list "am_jni_reload_s" (list "--allow-extern-c") t)
+          (list "am_jni_dev_s" (list "--allow-extern-c") t)
+          (list "am_jni_v2_s" (list "--allow-extern-c" "--allow-fp-simd") t)
+          (list "am_jni_v2call_s" (list "--allow-extern-c") t)
+          (list "am_jni_slab_s" (list "--allow-static-mut") nil)
+          (list "am_jni_mode_dev" (list "--allow-extern-c") nil)
+          (list "am_jni_embed_on_demo"
+            (list "--allow-static-mut" "--allow-extern-object" "am_aot_vtable:72:8:linker") nil)))
 
-  ;; Bridge and JNI leaf: the sources pass and the leaf's prototypes match, then every mutant of each fails.
+  ;; Write each bridge module to wd with libc free renamed to the mock's tracked_free (the
+  ;; .als analog of the old -Dfree=tracked_free). Returns ((stem path src)...) entries.
+  (def- write-bridge-sources ((inc str) (wd str) (stems any) (acc any)) -> any (!fs !fs-ro)
+    (if (null stems) acc
+      (let* ((stem (at (car stems) 0)) (path (cat wd "/" stem ".als"))
+             (src (s/replace-all (read-file (cat inc "/" stem ".als")) "\"free\"" "\"tracked_free\"")))
+        (write-file path src)
+        (write-bridge-sources inc wd (cdr stems) (append acc (list (list stem path src)))))))
+
+  ;; Compile command for one bridge entry, joined to the engine layouts when the stem needs them.
+  ;; Emits a raw object; the rename step restores exact JNI case (the compiler lowers def symbols).
+  (def- bridge-cmd ((root str) (htgt str) (wd str) (entry any) (flags any) (layout any)) -> (list str)
+    (let* ((stem (at entry 0))
+           (cmd (append (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt "-O2"
+                              "--verify-ir")
+                        (append flags (list "--file" (at entry 1) "--out-obj" (cat wd "/" stem ".raw.o")))))
+           (core (cat root "/ext/touch/core/")))
+      (if (null layout) cmd
+        (append (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                      (cat core "compile_layout.aln") (cat core "am_layouts.als")) cmd))))
+
+  ;; Compile plus case-rename commands for all bridge entries, pairing each with its stem flags.
+  (def- bridge-build-cmds ((root str) (htgt str) (wd str) (entries any) (stems any)) -> (list (list str))
+    (if (null entries) nil
+      (append (list (bridge-cmd root htgt wd (car entries) (at (car stems) 1) (at (car stems) 2))
+                    (layout-build/jni-case-cmd root (cat wd "/" (at (car entries) 0) ".raw.o")
+                                               (cat wd "/" (at (car entries) 0) ".o") (at (car entries) 1)))
+              (bridge-build-cmds root htgt wd (cdr entries) (cdr stems)))))
+
+  ;; Object paths of all bridge entries.
+  (def- bridge-objs ((wd str) (entries any)) -> (list str)
+    (if (null entries) nil (cons (cat wd "/" (at (car entries) 0) ".o") (bridge-objs wd (cdr entries)))))
+
+  ;; Find one bridge entry by stem.
+  (def- stem-entry ((entries any) (stem str)) -> any
+    (cond ((null entries) nil) ((equal (at (car entries) 0) stem) (car entries))
+          (t (stem-entry (cdr entries) stem))))
+
+  ;; Run file-aware mutants (code label stem needle replacement) of the bridge sources: patch the
+  ;; named file, rebuild with cmds and require its exact check code. Restores each file at once.
+  (def- kill-bridge-mutants ((cmds (list (list str))) (bin str) (entries any) (label str) (ms any) (bad i64))
+    -> i64 (!io !fs !exec)
+    (if (null ms) (if (> bad 0) -1 0)
+      (let* ((m (car ms)) (e (stem-entry entries (nth 2 m)))
+             (patched (if (null e) nil (host/replace-once (nth 2 e) (nth 3 m) (nth 4 m))))
+             (_ (if (null e) nil (write-file (nth 1 e) (if (null patched) (nth 2 e) patched))))
+             (r (build-all cmds))
+             (err (if (null patched) "stem or needle not found once"
+                    (pg/case-verdict (if (= (car r) 0) (sys-exec (list bin) "") r) (car m))))
+             (_ (if (null e) nil (write-file (nth 1 e) (nth 2 e)))))
+        (if (equal err "") (log-ok (cat label (nth 1 m) " (exit " (str (mod (car m) 256)) ", check " (str (car m)) ")"))
+          (log-fail (cat "test_android_leaf_s mutant survived: " label (nth 1 m) " '" (nth 3 m) "': " err)))
+        (kill-bridge-mutants cmds bin entries label (cdr ms) (if (equal err "") bad (+ bad 1))))))
+
+  ;; The bridge objects define the ABI the rows drive. Header layout pins live in
+  ;; test_jni_leaf_s.aln, which reads the emitted macros back in pure Alien.
+  (def- check-bridge-symbols ((wd str) (entries any)) -> i64 (!io !exec !fs-ro)
+    (let ((nm (or (alh/find-tool "llvm-nm") (alh/find-tool "nm"))))
+      (if (null nm) (log-skip "(bridge ABI symbols): nm not found")
+        (let* ((r (sh/exec-cmd (cons nm (bridge-objs wd entries)) ""))
+               (out (cat (at r 1) (at r 2)))
+               (want (list "slot_transition" "slot_release" "g_slots" "copy_in_bytes_slice" "pack_receipts"
+                           "nativeDestroy" "nativeReadEffectsInto" "nativeApplyDeltaAmdp" "nativeRegisterAot"
+                           "am_jni_register_aot_vtable" "am_jni_b_is_release" "am_jni_b_embed_vt"))
+               (missing (s/join-nonempty (missing-syms out want nil) " ")))
+          (gate! (and (= (at r 0) 0) (equal missing "")) "(bridge ABI symbols present)"
+                 (cat "test_android_leaf_s bridge ABI symbols missing: " missing))))))
+  (def- missing-syms ((out str) (want (list str)) (acc (list str))) -> (list str)
+    (if (null want) acc
+      (missing-syms out (cdr want) (if (s/contains out (car want)) acc (cons (car want) acc)))))
+
+  ;; Bridge and JNI leaf: the sources pass and the bridge ABI holds, then every mutant of each fails.
   (def- check-bridge ((root str) (wd str) (cc str) (htgt str) (memcheck (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let* ((inc (cat root "/ext/touch/android")) (leaf (cat wd "/bridge.aln")) (obj (cat wd "/bridge_leaf.o")) (bin (cat wd "/bridge"))
-           (lsrc (read-file (cat root "/lib/touch/am_jni_leaf_s.aln"))) (bfile (cat wd "/am_jni_bridge.c"))
-           (bsrc (expose (read-file (cat inc "/am_jni_bridge.c"))
-                         (list "jlong slot_transition(" "void slot_release(" "jsize pack_receipts(" "AmJniSlot g_slots["
-                               "int copy_in_bytes_slice(")))
-           (_1 (write-file leaf lsrc)) (_2 (write-file bfile bsrc))
-           (c (pg/compile-cases root wd "bridge" htgt)) (build (leaf-cmd root htgt leaf obj (list "--verify-ir" "--emit-header" (cat wd "/bridge_emit.h"))))
-           (link (pg/link-cases cc wd "bridge" (at c 2) "bridge"
-                   (list "-O2" "-Wpedantic" "-ffunction-sections" "-fdata-sections" "-Wl,--gc-sections" (cat "-I" inc) (cat "-I" root "/ext/touch/core")
-                         "-Dfree=tracked_free" "-DALIEN_TOUCH_ANDROID_SHIM" "-DALIEN_TOUCH_EMBED_AOT" "-DAM_ANDROID_EMBEDDED_AOT_NAME=\"demo\""
-                         "-include" (cat wd "/bridge_emit.h") bfile obj (cat wd "/am_android_leaf_s_" htgt ".o"))))
-           (r (if (= (at c 0) 0) (build-all (list build link)) (list -1 "" (at c 1))))
+           (lsrc (read-file (cat root "/lib/touch/am_jni_leaf_s.aln")))
+           (stems (bridge-stems)) (entries (write-bridge-sources inc wd stems nil))
+           (_ (write-file leaf lsrc))
+           (c (pg/compile-cases root wd "bridge" htgt))
+           (builds (bridge-build-cmds root htgt wd entries stems))
+           (build (leaf-cmd root htgt leaf obj (list "--verify-ir")))
+           (objs (append (bridge-objs wd entries) (list obj (cat wd "/am_android_leaf_s_" htgt ".o"))))
+           (link (pg/link-cases cc wd "bridge" (at c 2) "bridge" (append (list "-O2" "-pthread") objs)))
+           (r (if (= (at c 0) 0) (build-all (append builds (list build link))) (list -1 "" (at c 1))))
            (err (if (= (car r) 0) (pg/case-verdict (sys-exec (list bin) "") 0) (nth 2 r))))
       (if (not (equal err "")) (log-fail (cat "test_android_leaf_s bridge cases: " err))
         (chain-zero!
-          ;; ASan global registration would retain unused slab-table sections with unrelated runtime dependencies.
-          ;; Instrument the live C accesses, stack and heap instead; Alien-S objects have no sanitizer lowering.
+          ;; ASan global registration would retain unused sections with unrelated runtime dependencies.
+          ;; The bridge objects have no sanitizer lowering; the allocator interceptors still catch heap faults.
           (if (probe-san cc wd (list "-fsanitize=address,undefined"))
             (let* ((slink (pg/link-cases cc wd "bridge" (at c 2) "bridge_san"
-                            (append (list "-g" "-O2" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer")
-                                  (append (if (s/contains cc "clang") (list "-mllvm" "-asan-globals=0") (list "--param" "asan-globals=0"))
-                                  (list "-Wpedantic" "-ffunction-sections" "-fdata-sections" "-Wl,--gc-sections" (cat "-I" inc) (cat "-I" root "/ext/touch/core")
-                                  "-Dfree=tracked_free" "-DALIEN_TOUCH_ANDROID_SHIM" "-DALIEN_TOUCH_EMBED_AOT" "-DAM_ANDROID_EMBEDDED_AOT_NAME=\"demo\""
-                                  "-include" (cat wd "/bridge_emit.h") bfile obj (cat wd "/am_android_leaf_s_" htgt ".o"))))))
+                            (append (list "-g" "-O2" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer" "-pthread")
+                                    objs)))
                    (serr (pg/case-verdict (pg/run-cases slink (list (sh/path-join wd "bridge_san"))) 0)))
-              (gate! (equal serr "") "(ASan + UBSan bridge: instrumented C accesses, no global redzones)" (cat "test_android_leaf_s ASan + UBSan bridge: " serr)))
+              (gate! (equal serr "") "(ASan + UBSan bridge: allocator interceptors over the Typed Alien-S bridge)"
+                     (cat "test_android_leaf_s ASan + UBSan bridge: " serr)))
             (progn (log-skip "(ASan+UBSan bridge): sanitizer runtime unavailable") 0))
           (if (null memcheck) (progn (log-skip "(Valgrind bridge): valgrind not found") 0)
             (let ((verr (pg/case-verdict (sys-exec (append memcheck (list bin)) "") 0)))
               (gate! (equal verr "") "(Valgrind Memcheck bridge: 0 errors, 0 leaks)" (cat "test_android_leaf_s Valgrind Memcheck bridge: " verr))))
-          (check-header-parity (cat inc "/am_jni_leaf_s.h") (cat wd "/bridge_emit.h"))
-          (kill-mutants (list link) bin bfile bsrc "JNI bridge mutant killed: " (jr/bridge-mutants) 0)
-          (progn (write-file bfile bsrc) (kill-mutants (list build link) bin leaf lsrc "leaf mutant killed: JNI bridge" (jr/plan-mutants) 0))))))
+          (check-bridge-symbols wd entries)
+          (kill-bridge-mutants (append builds (list link)) bin entries "JNI bridge mutant killed: " (jr/bridge-mutants) 0)
+          ;; Mutants restore their sources at once but leave the last objects mutated; rebuild pristine first.
+          (let ((rr (build-all builds)))
+            (gate! (= (car rr) 0) "(pristine bridge rebuild)" (cat "test_android_leaf_s pristine bridge rebuild: " (nth 2 rr))))
+          (kill-mutants (list build link) bin leaf lsrc "leaf mutant killed: JNI bridge" (jr/plan-mutants) 0)))))
 
   ;; Signal deaths have a negative raw status, so they never look like a check code.
   (def- check-exit-raw () -> i64 (!io !exec)

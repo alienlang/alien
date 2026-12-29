@@ -36,7 +36,7 @@ AlienTouch renders **real native platform views** on both mobile operating syste
   `UISheetPresentationController` sheets) with `CATransaction` batching and Core Animation compositing.
   Navigation pushes and pops use a host-managed Core Animation stack
   ([`host_present.als`](../ext/touch/ios/host/host_present.als)) rather than `UINavigationController`.
-- **Android ([`ext/touch/android/`](../ext/touch/android/)):** [`am_jni_bridge.c`](../ext/touch/android/am_jni_bridge.c) and [`AndroidViewBackend.java`](../ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidViewBackend.java) mount real Android Material 3 views (`AlienLayoutViewGroup`, pooled drawables, native scroll containers, inputs, and dialogs).
+- **Android ([`ext/touch/android/`](../ext/touch/android/)):** the Typed Alien-S bridge ([`am_jni_bridge_s.als`](../ext/touch/android/am_jni_bridge_s.als) and its `am_jni_*_s.als` siblings) and [`AndroidViewBackend.java`](../ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidViewBackend.java) mount real Android Material 3 views (`AlienLayoutViewGroup`, pooled drawables, native scroll containers, inputs, and dialogs).
 - **What stays authentic out of the box:** native scroll deceleration and bounce physics, platform IME composition and default spellcheck, Dynamic Type / font scaling, VoiceOver, TalkBack, and GPU-composited native transitions.
 
 ### What happens when Apple or Google ships a brand-new OS UI capability?

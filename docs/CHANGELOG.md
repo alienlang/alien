@@ -243,6 +243,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   than direct to 0.49% larger (2.9% smaller in absolute terms), and `json_web` stays 4.1% smaller than direct. New
   witnesses keep the full paths honest for `with-arena` escapes, FFI handles, indirect closure calls, and dynamic
   interning, and pin cross-unit symbol identity under the deduping interner.
+- **The Android JNI bridge is Typed Alien-S, and `ext/touch/android/` has no C or headers left.** The bridge keeps its exact
+  JNI exports, slot and registry behavior, and build-mode exclusions, because each mode now links only the modules it
+  needs instead of compiling code out. Wave 3 and AOT-only libraries therefore contain no mutable registry at all. The
+  live JVM suites pass in dev and release under `-Xcheck:jni` and AddressSanitizer, and the bridge cases add Memcheck
+  coverage for a finish-apply that retires a deferred-destroy slot. Fixed-size bridge buffers keep the C model's stack
+  storage, so release, destroy and staged publication can't fail on allocation, and a pure-Alien renamer restores JNI
+  symbol case without asking a host `objcopy` to understand the target. The SDK caches each mode and embed variant
+  under its own key and reads a prebuilt object's symbol table at configure time, so a raw or wrong-variant object
+  fails there instead of at load.
 - **Touch layout ABI:** Native packages include the compiler-emitted Typed Alien-S layout header. The layout audit compares emitted record sizes, field offsets and widths against the C hosts, and the compatibility header retains the narrow C ABI and the Wasm build pins.
 
 - `dist-alnr-lingering` reads `/proc`, counts processes with its path, or a path below it, as an argument, and answers `-1` when it

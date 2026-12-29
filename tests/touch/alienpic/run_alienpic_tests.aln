@@ -15,6 +15,7 @@
 (import android_stubs :as ast)
 (import host_source_stubs :as st)
 (import touch_native_support :as ns)
+(import touch.jni_bridge_build :as jb)
 (import sh :as sh)
 (import str :as s)
 
@@ -93,22 +94,29 @@
 (def- build-jni ((dir str) (clang str) (home str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((jni (cat dir "/am_jni_leaf_s.o")) (sdk (cat dir "/am_sdk_leaf_s.o")) (host (cat dir "/am_android_leaf_s.o"))
          (bridge (cat dir "/am_touch_jni_bridge.o"))
+         (tgt (ns/dbm-host-alien-target))
+         (b-dev (jb/bridge-objs-or-nil "." dir tgt "dev" nil))
+         (b-rel (jb/bridge-objs-or-nil "." dir tgt "rel" nil))
          (bad (+ (leaf "AlienPic JNI leaf" "lib/touch/am_jni_leaf_s.aln" jni nil)
                  (leaf "AlienPic SDK leaf" "ext/touch/android/sdk/am_sdk_leaf_s.aln" sdk (list "--allow-fp-simd"))
                  (leaf "AlienPic host leaf" "ext/touch/android/am_android_leaf_s.aln" host (list "--allow-static-mut"))
+                 (if (null b-dev) 1 0)
+                 (if (null b-rel) 1 0)
                  (ns/run "AlienPic JNI bridge"
                    (list "build/alien" "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi,try" "--lib-prefix" "am_touch_"
                          "--function-sections" "-Os" "--target" (ns/dbm-host-alien-target)
                          "--file" "ext/touch/android/am_touch_jni_bridge.aln" "--out-obj" bridge))))
-         (cc (list clang "-shared" "-fPIC" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"
-                   (cat "-I" home "/include") (cat "-I" home "/include/linux")
-                   "-Wl,-z,nodelete" "ext/touch/android/am_jni_bridge.c" bridge jni sdk host "-pthread" "-o")))
+         (cc (list clang "-shared" "-fPIC" "-O2" "-Wl,-z,nodelete" bridge jni sdk host "-pthread" "-o")))
     (sh/mkdir-p (cat dir "/dev"))
     (sh/mkdir-p (cat dir "/release"))
     (if (not (= bad 0)) bad
-      (+ (ns/run "AlienPic JNI library, dev" (append cc (cons (cat dir "/dev/libalien_touch_jni.so") (ns/jni-core-link dir))))
+      (+ (ns/run "AlienPic JNI library, dev"
+                 (append cc (cons (cat dir "/dev/libalien_touch_jni.so")
+                                  (append (if (null b-dev) nil b-dev) (ns/jni-core-link dir)))))
          (ns/run "AlienPic JNI library, release"
-           (append cc (cons (cat dir "/release/libalien_touch_jni.so") (cons "-DALIEN_TOUCH_RELEASE" (ns/jni-core-rel-link dir)))))))))
+           (append cc (cons (cat dir "/release/libalien_touch_jni.so")
+                            (cons "-DALIEN_TOUCH_RELEASE"
+                                  (append (if (null b-rel) nil b-rel) (ns/jni-core-rel-link dir))))))))))
 
 ;; Compile the bytecode of AlienPic to dir/assets.
 (def- build-app ((dir str)) -> i64 (!io !fs !exec)

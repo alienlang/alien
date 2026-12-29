@@ -95,7 +95,7 @@
     (if (or (null cc) (equal tgt ""))
       nil
       (make-JniBuild root cc wd tgt
-        (list "-std=c11" "-Werror" "-DALIEN_TOUCH_ANDROID_SHIM"
+        (list "-std=c11" "-Werror"
               (cat "-I" (sh/path-join root "ext/db_mobile/core"))
               (cat "-I" (sh/path-join root "ext/db_mobile/android")))
         (jni-san-flags root cc wd tgt)

@@ -1,0 +1,440 @@
+#!/usr/bin/env alien-run
+;;; Restore exact JNI case in one relocatable ELF bridge object, with no external object tool.
+;;;
+;;; The compiler lowers every def symbol. Each checked-in pair changes only ASCII case and keeps
+;;; its byte length, so this script can swap a name in place without moving a section, offset, or
+;;; symbol. It edits only names the actual .symtab references through st_name, in the string table
+;;; that table links to; an identical byte run in .rodata, a section name, or a string no symbol
+;;; names stays exactly as it was. That works the same for x86-64 and AArch64, ELF32 and ELF64,
+;;; either endianness, on Linux and macOS, and with or without an Android NDK on PATH.
+;;;
+;;; The script fails closed on anything it can't prove safe: a pair that isn't a case-only
+;;; rename, a bridge JNI export missing from the pair list, input that isn't a valid ET_REL
+;;; object, section or string-table spans outside the file, symbol entries or st_name offsets
+;;; that don't fit, a rename that touches another rename, an unrenamed symbol's string
+;;; (suffix-shared strings included), another section, the ELF header or the section
+;;; header table, or a required rename that didn't land in the result.
+;;;
+;;; With --expect-src the script also proves the module it is publishing: every Java_
+;;; export that source defines, and the AOT registry when it has one, must be a
+;;; default-visible global function placed in executable code in the finished
+;;; object, in exact case. Its variant marker must be a defined global,
+;;; and no lowered or unexpected Java_ name may remain. Every
+;;; production publish passes its source, so a module can't ship missing an export
+;;; just because the shared pair list had nothing to rename. The finished object goes
+;;; out through sh/write-atomic, which refuses to follow a symlink.
+
+(import sh :as sh)
+
+;; Unsigned field of n bytes at i in the object's endianness (data 1 little, 2 big).
+;; Callers bound i + n first.
+(def- int-at ((b str) (data i64) (i i64) (n i64)) -> i64
+  (cond ((= n 0) 0)
+        ((= data 1) (+ (byte b i) (* 256 (int-at b data (+ i 1) (- n 1)))))
+        (t (+ (* (byte b i) (pow256 (- n 1))) (int-at b data (+ i 1) (- n 1))))))
+(def- pow256 ((n i64)) -> i64 (if (= n 0) 1 (* 256 (pow256 (- n 1)))))
+
+;; Split text on newlines from from, dropping a trailing empty line.
+(def- split-lines ((text str) (from i64)) -> (list str)
+  (let ((i (string-find text "\n" from)))
+    (if (< i 0) (if (>= from (len text)) nil (list (sub text from (len text))))
+      (cons (sub text from i) (split-lines text (+ i 1))))))
+
+;; Whether b with its ASCII capitals lowered equals a, byte by byte from i.
+(def- case-only? ((a str) (b str) (i i64)) -> bool
+  (or (>= i (len a))
+      (let ((c (byte b i)))
+        (and (= (byte a i) (if (and (>= c 65) (<= c 90)) (+ c 32) c)) (case-only? a b (+ i 1))))))
+
+;; Parse low=Exact pair lines, rejecting anything that could change a byte length.
+(def- parse-pairs ((lines (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null lines) acc
+    (let* ((line (car lines)) (eq (string-find line "=" 0))
+           (low (if (< eq 1) "" (sub line 0 eq))) (exact (if (< eq 1) "" (sub line (+ eq 1) (len line)))))
+      (if (or (equal low "") (not (= (len low) (len exact))) (not (case-only? low exact 0)))
+        (error (cat "jni_export_case.txt: not a same-length case-only pair: " line))
+        (parse-pairs (cdr lines) (cons (cons low exact) acc))))))
+
+;; Whether a byte is Alien whitespace.
+(def- ws? ((c i64)) -> bool
+  (or (= c 32) (= c 10) (= c 9) (= c 13) (= c 12)))
+
+;; End of the ;-comment starting at i: its newline, or the end of the source.
+(def- skip-comment ((src str) (i i64)) -> i64
+  (if (or (>= i (len src)) (= (byte src i) 10)) i (skip-comment src (+ i 1))))
+
+;; Skip whitespace and comments from i, the way the reader does between tokens.
+(def- skip-space ((src str) (i i64)) -> i64
+  (cond ((>= i (len src)) i)
+        ((ws? (byte src i)) (skip-space src (+ i 1)))
+        ((= (byte src i) 59) (skip-space src (skip-comment src i)))
+        (t i)))
+
+;; Just past the string whose body starts at i. An escape hides the next byte, so a
+;; quoted paren or quote never ends the string early; a string that never ends fails.
+(def- skip-string ((src str) (i i64)) -> i64
+  (cond ((>= i (len src)) (error "jni case: unterminated string in a bridge source"))
+        ((= (byte src i) 92) (skip-string src (+ i 2)))
+        ((= (byte src i) 34) (+ i 1))
+        (t (skip-string src (+ i 1)))))
+
+;; End of the token starting at i: whitespace, a bracket, a comment or a string ends it.
+(def- token-end ((src str) (i i64)) -> i64
+  (if (or (>= i (len src)) (ws? (byte src i)) (= (byte src i) 40) (= (byte src i) 41)
+          (= (byte src i) 91) (= (byte src i) 93) (= (byte src i) 123) (= (byte src i) 125)
+          (= (byte src i) 59) (= (byte src i) 34))
+    i
+    (token-end src (+ i 1))))
+
+;; Names of every (def NAME ...) form in a bridge source, read lexically rather than
+;; as a literal "(def " search: the head and the name are tokens, so whitespace,
+;; newlines and comments may sit after the paren or between them. Strings and
+;; comments are skipped whole, and (def- ...) names a different head token.
+(def- scan-defs ((src str) (i i64) (acc (list str))) -> (list str)
+  (if (>= i (len src)) (reverse acc)
+    (let ((c (byte src i)))
+      (cond ((= c 59) (scan-defs src (skip-comment src i) acc))
+            ((= c 34) (scan-defs src (skip-string src (+ i 1)) acc))
+            ((= c 40)
+             (let* ((j (skip-space src (+ i 1))) (je (token-end src j)))
+               (if (equal (sub src j je) "def")
+                 (let* ((k (skip-space src je)) (ke (token-end src k)))
+                   (if (= k ke) (error "jni case: def without a name in a bridge source")
+                     (scan-defs src ke (cons (sub src k ke) acc))))
+                 (scan-defs src (+ i 1) acc))))
+            (t (scan-defs src (+ i 1) acc))))))
+
+;; Whether name starts with prefix.
+(def- starts? ((name str) (prefix str)) -> bool
+  (and (>= (len name) (len prefix)) (equal (sub name 0 (len prefix)) prefix)))
+
+;; Whether the pair list restores exactly this name.
+(def- paired? ((pairs (list (pair str str))) (name str)) -> bool
+  (and (not (null pairs))
+       (or (equal (cdr (car pairs)) name) (paired? (cdr pairs) name))))
+
+;; Every JNI export among these definitions must have an exact-case pair.
+(def- check-defs ((pairs (list (pair str str))) (defs (list str))) -> i64
+  (cond ((null defs) 0)
+        ((and (starts? (car defs) "Java_") (not (paired? pairs (car defs))))
+         (error (cat "jni_export_case.txt misses " (car defs))))
+        (t (check-defs pairs (cdr defs)))))
+
+;; Check the bridge sources that define JNI exports against the pair list.
+(def- check-coverage ((dir str) (pairs (list (pair str str))) (stems (list str))) -> i64 (!fs-ro)
+  (if (null stems) 0
+    (progn (check-defs pairs (scan-defs (read-file (cat dir "/" (car stems) ".als")) 0 nil))
+           (check-coverage dir pairs (cdr stems)))))
+
+;; Definitions a published module must prove in its object: its exact-case JNI
+;; exports, the AOT registry, and its variant marker, when it has them.
+(def- expected-defs ((defs (list str)) (acc (list str))) -> (list str)
+  (if (null defs) (reverse acc)
+    (expected-defs (cdr defs)
+                   (if (or (starts? (car defs) "Java_") (starts? (car defs) "am_jni_variant_")
+                             (equal (car defs) "am_jni_register_aot_vtable"))
+                     (cons (car defs) acc) acc))))
+
+;; One shape record describes both classes: (class data ehsize shoff shentsize
+;; shnum shstrndx), with SHN_XINDEX already resolved through section 0.
+;; A section is (type link offset size entsize info index flags), all as plain integers.
+;; A symbol is (name start end shndx info other strtab-index value size), where end sits just past
+;; the name's NUL. An edit is (start exact strtab-index).
+
+;; Header fields of a valid ET_REL object, rejecting every other shape. An
+;; extended section count (shnum 0) can't occur in a bridge module, so it fails
+;; closed; SHN_XINDEX for the section names is resolved through section 0's
+;; sh_link once the table itself is known to fit.
+(def- elf-shape ((b str)) -> (vec i64)
+  (if (or (< (len b) 52) (not (= (byte b 0) 127)) (not (equal (sub b 1 4) "ELF"))
+          (not (or (= (byte b 4) 1) (= (byte b 4) 2)))
+          (not (or (= (byte b 5) 1) (= (byte b 5) 2)))
+          (not (= (byte b 6) 1)))
+    (error "jni case: not a valid ELF object")
+    (let* ((cls (byte b 4)) (data (byte b 5)) (eh (if (= cls 2) 64 52)) (sh (if (= cls 2) 64 40)))
+      (if (or (< (len b) eh) (not (= (int-at b data 16 2) 1)) (not (= (int-at b data 20 4) 1)))
+        (error "jni case: not a relocatable (ET_REL) object")
+        (let* ((shoff (int-at b data (if (= cls 2) 40 32) (if (= cls 2) 8 4)))
+               (ehsize (int-at b data (if (= cls 2) 52 40) 2))
+               (shentsize (int-at b data (if (= cls 2) 58 46) 2))
+               (shnum (int-at b data (if (= cls 2) 60 48) 2))
+               (shstrndx (int-at b data (if (= cls 2) 62 50) 2)))
+          (if (or (not (= ehsize eh)) (not (= shentsize sh)) (= shnum 0)
+                  (< shoff eh) (> shoff (len b)) (> (* shnum sh) (- (len b) shoff)))
+            (error "jni case: bad ELF section table")
+            (let ((names (if (= shstrndx 65535)
+                           (int-at b data (+ shoff (if (= cls 2) 40 24)) 4) shstrndx)))
+              (if (>= names shnum)
+                (error "jni case: bad ELF section table")
+                (vec cls data eh shoff sh shnum names)))))))))
+
+;; Section i of the table, with its file span bounded. NOBITS (8) occupies no
+;; file bytes; every other section must lie inside the object.
+(def- section ((b str) (shape (vec i64)) (i i64)) -> (vec i64)
+  (let* ((cls (at shape 0)) (data (at shape 1)) (h (+ (at shape 3) (* i (at shape 4))))
+         (w (if (= cls 2) 8 4))
+         (ty (int-at b data (+ h 4) 4))
+         ;; Only the low flag byte matters here, exactly as CMake reads it.
+         (flags (byte b (+ h 8 (if (= data 1) 0 (- w 1)))))
+         (off (int-at b data (+ h (if (= cls 2) 24 16)) w))
+         (size (int-at b data (+ h (if (= cls 2) 32 20)) w))
+         (link (int-at b data (+ h (if (= cls 2) 40 24)) 4))
+         (info (int-at b data (+ h (if (= cls 2) 44 28)) 4))
+         (entsize (int-at b data (+ h (if (= cls 2) 56 36)) w)))
+    (if (and (not (= ty 8)) (or (< off 0) (< size 0) (> off (len b)) (> size (- (len b) off))))
+      (error "jni case: section outside the object")
+      (vec ty link off size entsize info i flags))))
+
+;; Every section header, in index order.
+(def- sections ((b str) (shape (vec i64)) (i i64) (acc (list (vec i64)))) -> (list (vec i64))
+  (if (>= i (at shape 5)) (reverse acc)
+    (sections b shape (+ i 1) (cons (section b shape i) acc))))
+
+;; Section i of the parsed table.
+(def- nth-section ((ss (list (vec i64))) (i i64)) -> (vec i64)
+  (if (= i 0) (car ss) (nth-section (cdr ss) (- i 1))))
+
+;; Exact case for one lowered or already-exact name, or "" when no pair names it.
+(def- exact-name ((pairs (list (pair str str))) (name str)) -> str
+  (cond ((null pairs) "")
+        ((or (equal (car (car pairs)) name) (equal (cdr (car pairs)) name)) (cdr (car pairs)))
+        (t (exact-name (cdr pairs) name))))
+
+;; Whether [a0, a1) and [b0, b1) share a byte. An empty span shares nothing,
+;; so a zero-size section sitting inside a string table is not an overlap.
+(def- overlaps? ((a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> bool
+  (and (< a0 a1) (< b0 b1) (< a0 b1) (< b0 a1)))
+
+;; Add one edit in start order, deduplicating a name two symbols share and
+;; rejecting two renames that touch one byte. The same name reached through two
+;; different string tables is still one edit, and check-edit then holds it
+;; against the other table's section like any other section.
+(def- add-edit ((edits (list (tuple i64 str i64))) (start i64) (exact str) (strtab i64))
+  -> (list (tuple i64 str i64))
+  (cond ((null edits) (list (vec start exact strtab)))
+        ((= (at (car edits) 0) start)
+         (if (equal (at (car edits) 1) exact) edits (error "jni case: conflicting symbol name edits")))
+        ((overlaps? start (+ start (len exact)) (at (car edits) 0)
+                    (+ (at (car edits) 0) (len (at (car edits) 1))))
+         (error "jni case: overlapping symbol name edits"))
+        ((< start (at (car edits) 0)) (cons (vec start exact strtab) edits))
+        (t (cons (car edits) (add-edit (cdr edits) start exact strtab)))))
+
+;; Every symbol of one table from entry i, renamed or not, because the overlap
+;; proof needs the unrenamed strings as much as the renames. Each st_name must
+;; name a NUL-terminated string inside the linked string table.
+(def- table-symbols ((b str) (shape (vec i64)) (tab (vec i64)) (strs (vec i64)) (i i64)
+                     (acc (list (tuple str i64 i64 i64 i64 i64 i64 i64 i64))))
+  -> (list (tuple str i64 i64 i64 i64 i64 i64 i64 i64))
+  (if (>= (* i (at tab 4)) (at tab 3)) acc
+    (let* ((data (at shape 1)) (cls (at shape 0)) (e (+ (at tab 2) (* i (at tab 4))))
+           (st-name (int-at b data e 4))
+           (start (+ (at strs 2) st-name)) (end (+ (at strs 2) (at strs 3)))
+           (nul (if (< st-name (at strs 3)) (string-find b (bytes-byte 0) start) -1)))
+      (if (or (>= st-name (at strs 3)) (< nul 0) (>= nul end))
+        (error "jni case: st_name outside the linked string table")
+        (table-symbols b shape tab strs (+ i 1)
+          (cons (vec (sub b start nul) start (+ nul 1)
+                     (int-at b data (+ e (if (= cls 2) 6 14)) 2)
+                     (byte b (+ e (if (= cls 2) 4 12)))
+                     (byte b (+ e (if (= cls 2) 5 13))) (at strs 6)
+                     (int-at b data (+ e (if (= cls 2) 8 4)) (if (= cls 2) 8 4))
+                     (int-at b data (+ e (if (= cls 2) 16 8)) (if (= cls 2) 8 4))) acc))))))
+
+;; Symbols from every .symtab, rejecting a table whose shape or linked string
+;; table doesn't hold up. A symbol table may never share the section-name table,
+;; because a rename there could quietly alter a section name that points into
+;; the same bytes. Returns (symbols . symtab-count).
+(def- all-symbols ((b str) (shape (vec i64)) (ss (list (vec i64))) (rest (list (vec i64)))
+                   (acc (list (tuple str i64 i64 i64 i64 i64 i64 i64 i64))) (tabs i64)) -> (pair (list (tuple str i64 i64 i64 i64 i64 i64 i64 i64)) i64)
+  (if (null rest)
+    (cons acc tabs)
+    (let ((tab (car rest)))
+      (if (not (= (at tab 0) 2))
+        (all-symbols b shape ss (cdr rest) acc tabs)
+        (let ((strs (if (< (at tab 1) (len ss)) (nth-section ss (at tab 1)) (vec 0 0 0 0 0 0 -1 0))))
+          (cond
+            ((= (at tab 1) (at shape 6))
+             (error "jni case: .symtab shares the section-name string table"))
+            ((or (not (= (at tab 4) (if (= (at shape 0) 2) 24 16))) (= (at tab 3) 0)
+                 (not (= (mod (at tab 3) (at tab 4)) 0)) (> (at tab 5) (/ (at tab 3) (at tab 4)))
+                 (not (= (at strs 0) 3)) (= (at strs 3) 0)
+                 (not (= (byte b (at strs 2)) 0))
+                 (not (= (byte b (- (+ (at strs 2) (at strs 3)) 1)) 0)))
+             (error "jni case: bad .symtab or linked string table"))
+            (t
+             (all-symbols b shape ss (cdr rest)
+                          (table-symbols b shape tab strs 0 acc) (+ tabs 1)))))))))
+
+;; The required edits of these symbols: one per pair-named string, wherever it sits.
+(def- symbol-edits ((pairs (list (pair str str))) (syms (list (tuple str i64 i64 i64 i64 i64 i64 i64 i64)))
+                    (edits (list (tuple i64 str i64))))
+  -> (list (tuple i64 str i64))
+  (if (null syms) edits
+    (let ((exact (exact-name pairs (at (car syms) 0))))
+      (symbol-edits pairs (cdr syms)
+                    (if (equal exact "") edits
+                      (add-edit edits (at (car syms) 1) exact (at (car syms) 6)))))))
+
+;; One edit may touch no string the pair list isn't renaming. That covers the
+;; suffix-shared case, where an unrenamed symbol's st_name points inside a
+;; renamed name and a same-length swap would quietly rewrite its tail.
+(def- check-edit-symbols ((pairs (list (pair str str))) (e (tuple i64 str i64))
+                          (syms (list (tuple str i64 i64 i64 i64 i64 i64 i64 i64)))) -> i64
+  (cond ((null syms) 0)
+        ((and (equal (exact-name pairs (at (car syms) 0)) "")
+              (overlaps? (at e 0) (+ (at e 0) (len (at e 1))) (at (car syms) 1) (at (car syms) 2)))
+         (error (cat "jni case: rename of " (at e 1) " overlaps unrenamed symbol " (at (car syms) 0))))
+        (t (check-edit-symbols pairs e (cdr syms)))))
+
+;; One edit may touch no file bytes outside its own linked string table. NOBITS
+;; sections hold no file bytes, and that string table itself is the one section
+;; the edit belongs in; every other section, a second string table included,
+;; must stay clear of it.
+(def- check-edit-sections ((e (tuple i64 str i64)) (ss (list (vec i64)))) -> i64
+  (cond ((null ss) 0)
+        ((and (not (= (at (car ss) 6) (at e 2))) (not (= (at (car ss) 0) 8))
+              (overlaps? (at e 0) (+ (at e 0) (len (at e 1)))
+                         (at (car ss) 2) (+ (at (car ss) 2) (at (car ss) 3))))
+         (error (cat "jni case: rename of " (at e 1) " overlaps another section")))
+        (t (check-edit-sections e (cdr ss)))))
+
+;; Hold every edit against the whole object: the ELF header, the section header
+;; table, every other section, and every unrenamed symbol string. add-edit has
+;; already kept the renames clear of each other. Bridge objects carry at most
+;; the pair list's renames, so scanning the symbols per edit stays small.
+(def- check-edits ((shape (vec i64)) (ss (list (vec i64))) (pairs (list (pair str str)))
+                   (syms (list (tuple str i64 i64 i64 i64 i64 i64 i64 i64)))
+                   (edits (list (tuple i64 str i64)))) -> i64
+  (if (null edits) 0
+    (let ((e (car edits)))
+      (if (or (overlaps? (at e 0) (+ (at e 0) (len (at e 1))) 0 (at shape 2))
+              (overlaps? (at e 0) (+ (at e 0) (len (at e 1))) (at shape 3)
+                         (+ (at shape 3) (* (at shape 5) (at shape 4)))))
+        (error (cat "jni case: rename of " (at e 1) " overlaps the ELF header or section table"))
+        (progn (check-edit-sections e ss)
+               (check-edit-symbols pairs e syms)
+               (check-edits shape ss pairs syms (cdr edits)))))))
+
+;; Rebuild the object edit by edit. Everything outside a required name keeps its
+;; exact bytes, and a same-length swap keeps every later offset where it was.
+(def- emit-object ((sb !strbuf) (b str) (pos i64) (edits (list (tuple i64 str i64)))) -> !strbuf
+  (if (null edits) (strbuf-push-slice! sb b pos (len b))
+    (let ((e (car edits)))
+      (emit-object (strbuf-push-str! (strbuf-push-slice! sb b pos (at e 0)) (at e 1))
+                   b (+ (at e 0) (len (at e 1))) (cdr edits)))))
+
+;; True when every required rename landed: the exact name and its NUL sit at the
+;; st_name target in the result, at the original length.
+(def- renamed? ((result str) (edits (list (tuple i64 str i64)))) -> bool
+  (or (null edits)
+      (let ((e (car edits)))
+        (and (equal (sub result (at e 0) (+ (at e 0) (len (at e 1)))) (at e 1))
+             (= (byte result (+ (at e 0) (len (at e 1)))) 0)
+             (renamed? result (cdr edits))))))
+
+;; Whether name is a public function: a JNI entry point or the AOT registry.
+(def- public? ((name str)) -> bool
+  (or (starts? name "Java_") (equal name "am_jni_register_aot_vtable")))
+
+;; Whether one symbol is the definition name needs. Every definition must be a
+;; global in a real, non-reserved section. A public function must also be a
+;; default-visible function placed inside allocated executable PROGBITS, because neither
+;; the JVM nor a generated AOT module can call a hidden name, an object, data,
+;; or code that runs past its section. Internal markers stay hidden, so they
+;; don't carry that requirement.
+(def- definition? ((sym (tuple str i64 i64 i64 i64 i64 i64 i64 i64)) (ss (list (vec i64)))
+                   (shnum i64) (name str)) -> bool
+  (and (equal (at sym 0) name) (> (at sym 3) 0) (< (at sym 3) shnum) (< (at sym 3) 65280)
+       (= (/ (at sym 4) 16) 1)
+       (or (not (public? name))
+           (let ((sec (nth-section ss (at sym 3))))
+             (and (= (mod (at sym 4) 16) 2) (= (mod (at sym 5) 4) 0) (= (at sec 0) 1)
+                  (= (fxand (at sec 7) 6) 6) (>= (at sym 7) 0) (< (at sym 7) (at sec 3))
+                  (>= (at sym 8) 0) (<= (at sym 8) (- (at sec 3) (at sym 7))))))))
+
+;; Whether these symbols define name the way its kind requires. An undefined
+;; reference, a local, or a reserved section index proves nothing.
+(def- defines? ((syms (list (tuple str i64 i64 i64 i64 i64 i64 i64 i64))) (ss (list (vec i64)))
+                (shnum i64) (name str)) -> bool
+  (and (not (null syms))
+       (or (definition? (car syms) ss shnum name) (defines? (cdr syms) ss shnum name))))
+
+;; Every Java_ export, registry, and variant marker the published source defines
+;; must survive in the finished object, each with the symbol kind it needs.
+(def- check-expected ((syms (list (tuple str i64 i64 i64 i64 i64 i64 i64 i64))) (ss (list (vec i64)))
+                      (shnum i64) (names (list str))) -> i64
+  (cond ((null names) 0)
+        ((not (defines? syms ss shnum (car names)))
+         (error (cat "jni case: the object doesn't define " (car names) " with the required symbol kind")))
+        (t (check-expected syms ss shnum (cdr names)))))
+
+;; Whether name is in names.
+(def- named? ((names (list str)) (name str)) -> bool
+  (and (not (null names)) (or (equal (car names) name) (named? (cdr names) name))))
+
+;; Every defined public entry must itself be sound and belong to the published
+;; source. Checking entries rather than names means a hidden, non-function, or
+;; misplaced duplicate can't hide behind a second valid entry with its name,
+;; and an absolute or hidden extra isn't the module's to ship.
+(def- check-public ((syms (list (tuple str i64 i64 i64 i64 i64 i64 i64 i64))) (ss (list (vec i64)))
+                    (shnum i64) (names (list str))) -> i64
+  (cond ((null syms) 0)
+        ((and (public? (at (car syms) 0)) (not (= (at (car syms) 3) 0))
+              (not (named? names (at (car syms) 0))))
+         (error (cat "jni case: unexpected public symbol: " (at (car syms) 0))))
+        ((and (public? (at (car syms) 0)) (not (= (at (car syms) 3) 0))
+              (not (definition? (car syms) ss shnum (at (car syms) 0))))
+         (error (cat "jni case: bad public symbol entry: " (at (car syms) 0))))
+        (t (check-public (cdr syms) ss shnum names))))
+
+;; Whether name is a lowered name from the pair list.
+(def- lowered? ((pairs (list (pair str str))) (name str)) -> bool
+  (and (not (null pairs))
+       (or (equal (car (car pairs)) name) (lowered? (cdr pairs) name))))
+
+;; No lowered JNI name may remain on any symbol of the finished object, whether
+;; that symbol is defined there or only referenced.
+(def- check-no-lowered ((pairs (list (pair str str)))
+                        (syms (list (tuple str i64 i64 i64 i64 i64 i64 i64 i64)))) -> i64
+  (cond ((null syms) 0)
+        ((lowered? pairs (at (car syms) 0))
+         (error (cat "jni case: lowered JNI name remains: " (at (car syms) 0))))
+        (t (check-no-lowered pairs (cdr syms)))))
+
+;; Rename raw into out after validating the object, the symbol tables, and the
+;; result. expect-src is "" or the module source whose exports this object must
+;; define as callable globals in executable code, with its marker defined and
+;; no bad duplicate or extra public entry.
+;; The finished bytes are parsed again from scratch, so the export proof
+;; reads the object that will ship and not the edits that were meant to land.
+(def- rename ((dir str) (raw str) (out str) (expect-src str)) -> i64 (!fs !fs-ro !io !try)
+  (let* ((pairs (parse-pairs (split-lines (read-file (cat dir "/jni_export_case.txt")) 0) nil))
+         (_ (check-coverage dir pairs
+              (list "am_jni_plan_s" "am_jni_bridge_s" "am_jni_load_s" "am_jni_aotreg_s" "am_jni_dev_s" "am_jni_v2_s")))
+         (defs (if (equal expect-src "") nil (scan-defs (read-file expect-src) 0 nil)))
+         (_2 (check-defs pairs defs)) (b (read-file raw))
+         (shape (elf-shape b)) (ss (sections b shape 0 nil))
+         (found (all-symbols b shape ss ss nil 0))
+         (_3 (if (= (cdr found) 0) (error "jni case: no .symtab in the object") 0))
+         (edits (symbol-edits pairs (car found) nil))
+         (_4 (check-edits shape ss pairs (car found) edits))
+         (result (strbuf-to-str (emit-object (strbuf-new (len b)) b 0 edits)))
+         (shape2 (elf-shape result)) (ss2 (sections result shape2 0 nil))
+         (out-syms (car (all-symbols result shape2 ss2 ss2 nil 0)))
+         (_5 (check-no-lowered pairs out-syms))
+         (_6 (check-expected out-syms ss2 (at shape2 5) (expected-defs defs nil)))
+         (_7 (if (equal expect-src "") 0
+               (check-public out-syms ss2 (at shape2 5) (expected-defs defs nil)))))
+    (cond ((not (and (= (len result) (len b)) (renamed? result edits)))
+           (error "jni case: a required rename didn't land"))
+          ((sh/write-atomic out result 420) 0)
+          (t (progn (print-err (cat "jni case: refusing to write through " out)) 1)))))
+
+;; Usage: rename_jni_case.aln ANDROID_DIR RAW_OBJECT OUT_OBJECT [--expect-src MODULE.als]
+(def xa-cli-main () -> i64 (!fs !fs-ro !io !try)
+  (let ((args (cdr (sys-argv))))
+    (cond ((= (len args) 3) (rename (car args) (nth 1 args) (nth 2 args) ""))
+          ((and (= (len args) 5) (equal (nth 3 args) "--expect-src"))
+           (rename (car args) (nth 1 args) (nth 2 args) (nth 4 args)))
+          (t (progn (print-err "rename_jni_case: expected ANDROID_DIR RAW_OBJECT OUT_OBJECT [--expect-src MODULE.als]") 2)))))

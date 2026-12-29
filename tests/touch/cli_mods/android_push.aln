@@ -3,6 +3,7 @@
 (module cli_mods.android_push
   (import sh :as sh)
   (import str :as s)
+  (import touch.jni_bridge_build :as jb)
   (import touch_native_support :only (dbm-host-alien-target jni-core-link))
   (import cli_mods.common)
   (export android-push-client-check)
@@ -327,19 +328,24 @@
                       (sh/exec-cmd (list "build/alien" "--no-macro-cache" "--no-stdlib-cache" "--lib" "--strict-types" "--strict-c-abi"
                                          "--caps" "ffi,try" "--lib-prefix" "am_touch_" "--function-sections" "-Os" "--target" target
                                          "--file" "ext/touch/android/am_touch_jni_host.aln" "--out-obj" shim) "") c3))
-                (link-args (append (list cc "-std=c11" "-shared" "-fPIC" "-O2" "-pthread" "-Wl,-z,nodelete" "-Iext/touch/core"
-                                         (cat "-I" home "/include") (cat "-I" home "/include/linux")
-                                         "ext/touch/android/am_jni_bridge.c" shim jni host)
-                                   (jni-core-link wd)))
-                (link (if (= (at c4 0) 0) (sh/exec-cmd (append link-args (list "-o" dso)) "") c4))
+                (link-base (list cc "-shared" "-fPIC" "-O2" "-pthread" "-Wl,-z,nodelete" shim jni host))
+                (bobjs (if (= (at c4 0) 0) (jb/bridge-objs-or-nil "." wd target "dev" nil) nil))
+                (link-args (append link-base (append (if (null bobjs) nil bobjs) (jni-core-link wd))))
+                (link (cond ((not (= (at c4 0) 0)) c4)
+                            ((null bobjs) (vec 1 "" "Typed Alien-S JNI bridge compile failed"))
+                            (t (sh/exec-cmd (append link-args (list "-o" dso)) ""))))
                 (run-args (list timeout "-k" "2" "20" java "-Xcheck:jni"))
                 (r (if (= (at link 0) 0)
                      (sh/exec-cmd (append run-args (list (cat "-Djava.library.path=" wd)
                                   "-cp" cp "AndroidDeltaRecovery" tool wd ambc)) "") link))
+                ;; The legacy library hides the newest delta entry with a linker
+                ;; version script, so this check needs no objcopy at all.
+                (legacy-map (cat legacy "/legacy.map"))
+                (_ (write-file legacy-map
+                     "{ local: Java_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdpUnverified; };\n"))
                 (old (if (= (at r 0) 0)
-                       (sh/exec-cmd (append link-args (list
-                          "-DJava_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdpUnverified=legacy_hidden_delta"
-                          "-o" (cat legacy "/libalien_touch_jni.so"))) "") r))
+                       (sh/exec-cmd (append link-args (list (cat "-Wl,--version-script=" legacy-map)
+                                                            "-o" (cat legacy "/libalien_touch_jni.so"))) "") r))
                 (compat (if (= (at old 0) 0)
                           (sh/exec-cmd (append run-args (list (cat "-Djava.library.path=" legacy)
                                        "-cp" cp "AndroidDeltaRecovery" tool legacy ambc)) "") old)))

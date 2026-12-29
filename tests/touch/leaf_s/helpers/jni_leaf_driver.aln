@@ -1,5 +1,5 @@
 ;;; C-ABI calls into the audited JNI leaf and its real bridge. Memcheck checks each separate heap buffer;
-;;; am_jni_leaf_s.h pins the record offsets. Every output gets 0xA5 poison before each leaf call, envelope
+;;; am_layouts.als pins the record offsets. Every output gets 0xA5 poison before each leaf call, envelope
 ;;; padding stays poisoned too, and names get exact-size blocks. With an argument, run only the named plan vector.
 (import helpers.jni_plan_cases :only (plan-cases))
 

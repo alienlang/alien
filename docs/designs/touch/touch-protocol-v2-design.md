@@ -129,7 +129,7 @@ All host APIs enforce the existing AlienTouch single-UI-thread confinement contr
 - **iOS (`ext/touch/ios/am_ios_reconciler.h`, `am_ios_host.als`, `AMUIKitHost.{h,m}`):**
   - `int am_ios_apply_ambs_chunk(AmIosReconciler *r, const uint8_t *chunk, size_t len, uint32_t *out_applied);`
   - `- (int)applyAmbsChunk:(NSData *)chunk;` (validates envelope-vs-AMBP header + runs full pre-validated `am_ios_apply_patch` + commits applied watermark iff `AM_OK`).
-- **Android (`ext/touch/android/am_jni_bridge.c`, `AlienJniBridge.java`, `AlienTouchHost.java`):**
+- **Android (`ext/touch/android/am_jni_bridge_s.als` and its `am_jni_*_s.als` siblings, `AlienJniBridge.java`, `AlienTouchHost.java`):**
   - `nativeApplyAmbsChunk(long handle, byte[] chunk, int len)` validates admission & envelope-vs-AMBP header; returns `AM_STATUS_PATCH_PENDING` (`2`) while buffering, `AM_OK` (`0`) when verified and ready, or negative `AmStatus` on abort.
   - `AlienTouchHost.applyAmbsChunk(byte[] chunk)` runs synchronized on the UI thread, retrieves the verified `AMBP` buffer via `nativeTakeCompletedAmbs(handle)`, applies it through `AlienViewReconciler.apply` (which validates all ops before mutating views), and calls `nativeCommitAmbsApplied(handle, epoch, seq)` **only if** `reconciler.apply` succeeds (`AM_OK`); direct `AMBP` apply also calls `nativeCommitAmbsApplied` on success.
 - **Web / Wasm32 (`am_wasm_bridge_s.als`, `ext/touch/web/am_web_host.mjs`):**

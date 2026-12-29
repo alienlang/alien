@@ -107,7 +107,7 @@ Each host manages an optional, lazily initialized `AmVarList` separate from `AM_
     - `am_wasm_prim_pull_step(state:i64, ev:i32, drag_q4:i64) -> i64`
     - `am_wasm_prim_sheet_step(state:i64, ev:i32, y_q4:i64, vel_q4:i64, vp_h_q4:i64, kb_q4:i64, peek_q4:i64, top_q4:i64, dismiss:i32) -> i64`
     - `am_wasm_prim_swipe_step(state:i64, ev:i32, travel_q4:i64, row_w_q4:i64, action_w_q4:i64) -> i64`
-- **Android JNI (`am_jni_bridge.c`, `AlienJniBridge.java`, `AlienTouchHost.java`):**
+- **Android JNI (`am_jni_bridge_s.als` and its `am_jni_*_s.als` siblings, `AlienJniBridge.java`, `AlienTouchHost.java`):**
   - Pre-validates all output arrays (`out != NULL && len >= required`) **before** calling `am_varlist_set_height_anchored` so a bad JNI array can never fail after C mutation. Copies out via `SetLongArrayRegion` and checks `ExceptionCheck`.
   - Methods: `nativeVarListInit`, `nativeVarListSetHeightAnchored`, `nativeVarListWindow`, `nativeStickyHeader`, `nativePullStep`, `nativeSheetStep`, `nativeSwipeStep`.
 - **iOS (`am_ios_reconciler.h`, `am_ios_host.als`, `AMUIKitHost.{h,m}`):**

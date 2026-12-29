@@ -2,7 +2,7 @@
 ;;;
 ;;; An extern-c or export-c form is trusted by the compiler, so a wrong one would only show as a
 ;;; corrupt argument. packaged_consumer_smoke_suite.aln feeds this module the preprocessed core and
-;;; shim headers, AlienDB.kt, adm_jni.aln itself and the driver's own sources before it links
+;;; core header, AlienDB.kt, adm_jni.aln itself and the driver's own sources before it links
 ;;; anything. The bridge is the definition now, so Kotlin and the driver are checked against its
 ;;; exports, its core calls against the headers, and the mock hooks against the symbols the smoke
 ;;; test renames in its copy.
@@ -172,10 +172,10 @@
           ((and (eq (car f) 'slot!) (stringp (cadr f))) (list f))
           (t (append (slot-forms (car f)) (slot-forms (cdr f))))))
 
-  ;; A callback must fit its member of the C function table. The bridge reads one byte of a jboolean result.
+  ;; A callback must fit its pinned JNI declaration. The bridge reads one byte of a jboolean result.
   (def- slot-errors ((f any) (table (list (list str)))) -> (list str)
     (let ((cb (nth 2 f)))
-      (compare (cat "JNI " (nth 1 f)) "the shim" (c-ffis (decl-of (nth 1 f) table) "bool") "the callback"
+      (compare (cat "JNI " (nth 1 f)) "the JNI pins" (c-ffis (decl-of (nth 1 f) table) "bool") "the callback"
                (ffi-types (nth 4 cb) (nth 2 cb)))))
 
   ;; ---- Sets of names ----
@@ -204,7 +204,7 @@
   (def- canonical ((xs (list str)) (name str)) -> str
     (cond ((null xs) "") ((equal (lower (car xs)) name) (car xs)) (t (canonical (cdr xs) name))))
 
-  ;; JNI names that one form calls, with repeats. A call is a bare `(Name)` for a member of the shim table, wherever
+  ;; JNI names that one form calls, with repeats. A call is a bare `(Name)` for a pinned JNI function, wherever
   ;; it sits, so neither the name of the env variable nor a helper that takes the slot can hide one.
   (def- jni-calls ((f any) (table (list str))) -> (list str)
     (cond ((not (pairp f)) nil)
@@ -351,7 +351,7 @@
   ;; are only compared once every name set agrees, since a missing name would otherwise drown the real error.
   (def abi-errors ((c-text str) (kt str) (bridge-text str) (sources (list str))) -> (list str)
     (let* ((forms (all-forms sources)) (slots (slot-forms forms)) (bridge (source-forms bridge-text))
-           (ts (d/c-tokens c-text)) (fns (d/c-functions ts)) (table (d/c-table ts))
+           (ts (d/c-tokens c-text)) (fns (d/c-functions ts)) (table (a/jni-decls))
            (natives (prefixed (exports bridge) "Java_")) (imports (externs bridge))
            (kts (d/kt-natives (d/kt-tokens kt) (a/jni-owner)))
            (kt-names (d/each (lambda ((n str)) -> str (cat (a/jni-prefix) n)) (names kts)))

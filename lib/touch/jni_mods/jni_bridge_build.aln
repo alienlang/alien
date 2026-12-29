@@ -1,0 +1,126 @@
+;;; Compile the Typed Alien-S Android JNI bridge modules and restore exact JNI case.
+;;;
+;;; The compiler lowers every def symbol, so the 54 Java_ exports come out lowercase; the
+;;; pure-Alien rename_jni_case.aln script swaps the checked-in same-length pairs at their .symtab
+;;; st_name targets, which needs no host objcopy that understands the target architecture.
+(module touch.jni_bridge_build
+  (import sh :as sh)
+  (import touch.layout_build :as layout-build)
+  (export bridge-objs bridge-objs-or-nil bridge-headers)
+
+  ;; Space-separated byte list of an alias plus its NUL terminator.
+  (def- alias-bytes ((alias str) (i i64) (acc str)) -> str
+    (if (>= i (len alias)) (cat acc " 0")
+      (alias-bytes alias (+ i 1) (cat acc (if (= i 0) "" " ") (str (at alias i))))))
+
+  ;; Lowercase hex of the alias bytes, which names its variant marker exactly.
+  (def- alias-hex ((alias str) (i i64) (acc str)) -> str
+    (if (>= i (len alias)) acc
+      (let ((b (at alias i)) (d "0123456789abcdef"))
+        (alias-hex alias (+ i 1) (cat acc (sub d (/ b 16) (+ (/ b 16) 1)) (sub d (mod b 16) (+ (mod b 16) 1)))))))
+
+  ;; Write a generated embedded-AOT bridge module for a non-demo alias into dir and return its path.
+  ;; The marker carries the alias in hex, so the SDK can tell one generated alias from another.
+  (def- write-embed-alias ((dir str) (alias str)) -> str (!fs)
+    (let ((path (cat dir "/am_jni_embed_on_gen.als")))
+      (write-file path
+        (cat ";;; generated embedded-AOT variant (the alias is the byte list below).\n"
+             "(static-data emb-gen (array u8 " (str (+ (len alias) 1)) ") (" (alias-bytes alias 0 "") "))\n"
+             "(const-ptr-table am_jni_emb_addrs ((link-addr am_aot_vtable) (static-addr emb-gen)))\n"
+             "(def am_jni_b_embed_vt () -> i64 (return (table-ref am_jni_emb_addrs 0)))\n"
+             "(def am_jni_b_embed_alias () -> i64 (return (table-ref am_jni_emb_addrs 1)))\n"
+             "(def am_jni_variant_embed_on_gen_" (alias-hex alias 0 "") " () -> i64 (return 0))\n"))
+      path))
+
+  ;; Extra compiler flags for one bridge module stem.
+  (def- bridge-flags ((stem str)) -> (list str)
+    (cond
+      ((equal stem "am_jni_core_s") (list "--allow-extern-c" "--allow-static-mut"))
+      ((equal stem "am_jni_jni_s") (list "--allow-extern-c" "--allow-static-mut"))
+      ((equal stem "am_jni_aotreg_s") (list "--allow-extern-c" "--allow-static-mut"))
+      ((equal stem "am_jni_v2_s") (list "--allow-extern-c" "--allow-fp-simd"))
+      ((equal stem "am_jni_slab_s") (list "--allow-static-mut"))
+      ((equal stem "am_jni_mode_dev") (list "--allow-extern-c"))
+      ((or (equal stem "am_jni_mode_rel") (equal stem "am_jni_mode_aot") (equal stem "am_jni_embed_off")) nil)
+      ((or (equal stem "am_jni_embed_on") (equal stem "am_jni_embed_on_demo") (equal stem "am_jni_embed_on_gen"))
+       (if (equal stem "am_jni_embed_on") (list "--allow-extern-object" "am_aot_vtable:72:8:linker")
+         (list "--allow-static-mut" "--allow-extern-object" "am_aot_vtable:72:8:linker")))
+      (t (list "--allow-extern-c"))))
+
+  ;; Source path of one bridge module stem (generated embed aliases live in dir).
+  (def- bridge-src ((root str) (stem str) (dir str) (alias (? str))) -> str (!fs)
+    (if (equal stem "am_jni_embed_on_gen") (write-embed-alias dir (str alias))
+      (cat root "/ext/touch/android/" stem ".als")))
+
+  ;; Stems of one bridge build mode: dev has everything, rel drops the dev module, w3 also drops
+  ;; the mutable AOT registry, aot keeps only plan/core/jni/bridge/v2/slab, proto is plan only.
+  ;; Release-ness is orthogonal (the C bridge answers RELEASE alone): w3_dev is Wave 3 without
+  ;; RELEASE (dev tools, no registry), aot is AOT-only without RELEASE (flag false, stub
+  ;; recorder), and aot_rel is AOT-only with RELEASE (flag true).
+  (def- bridge-stems ((mode str) (alias (? str))) -> (list str)
+    (let ((embed (cond ((or (null alias) (equal alias "")) "am_jni_embed_off")
+                       ((equal alias "demo") "am_jni_embed_on_demo")
+                       ((equal alias "none") "am_jni_embed_on")
+                       (t "am_jni_embed_on_gen")))
+          (base (list "am_jni_core_s" "am_jni_jni_s" "am_jni_finish_s" "am_jni_plan_s" "am_jni_bridge_s" "am_jni_v2_s" "am_jni_v2call_s" "am_jni_slab_s")))
+      (cond
+        ((equal mode "proto") (list "am_jni_plan_s"))
+        ((equal mode "aot") (append base (list "am_jni_mode_aot" embed)))
+        ((equal mode "aot_rel") (append base (list "am_jni_mode_rel" embed)))
+        ((equal mode "w3") (append base (list "am_jni_load_s" "am_jni_mode_rel" embed)))
+        ((equal mode "w3_dev") (append base (list "am_jni_load_s" "am_jni_reload_s" "am_jni_dev_s" "am_jni_mode_dev" embed)))
+        ((equal mode "rel") (append base (list "am_jni_load_s" "am_jni_aotreg_s" "am_jni_mode_rel" embed)))
+        (t (append base (list "am_jni_load_s" "am_jni_aotreg_s" "am_jni_reload_s" "am_jni_dev_s" "am_jni_mode_dev" embed))))))
+
+  ;; Compile one bridge module for target into dir and restore its JNI case; nil (after a
+  ;; diagnostic) when the compiler or renamer fails, so boolean build chains stay graceful.
+  (def- bridge-compile ((root str) (stem str) (dir str) (target str) (alias (? str))) -> (? str)
+    (!io !exec !fs !fs-ro)
+    (let* ((raw (cat dir "/" stem ".raw.o")) (obj (cat dir "/" stem ".o")) (src (bridge-src root stem dir alias))
+           (cmd (layout-build/args root
+                  (append (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" target "-O2" "--verify-ir")
+                          (append (bridge-flags stem) (list "--file" src "--out-obj" raw)))))
+           (c (sh/exec-cmd cmd "")))
+      (if (not (= (at c 0) 0)) (progn (print-err (cat "bridge compile (" stem "): " (at c 2))) nil)
+        (let ((r (sh/exec-cmd (layout-build/jni-case-cmd root raw obj src) "")))
+          (if (not (= (at r 0) 0)) (progn (print-err (cat "bridge case rename (" stem "): " (at r 2))) nil)
+            (progn (sys-unlink raw) obj))))))
+
+  ;; Compile the Typed Alien-S JNI bridge modules for target into dir, or nil when any fails.
+  ;; Alias nil/"" links no embedded AOT, "demo" the checked-in demo variant, "none" an embedded
+  ;; vtable with a null alias, and anything else a generated on-variant with that alias.
+  (def bridge-objs-or-nil ((root str) (dir str) (target str) (mode str) (alias (? str))) -> (? (list str))
+    (!io !exec !fs !fs-ro)
+    (bridge-objs-loop root (bridge-stems mode alias) dir target alias nil))
+  (def- bridge-objs-loop ((root str) (stems (list str)) (dir str) (target str) (alias (? str))
+                           (acc (list str))) -> (? (list str))
+    (!io !exec !fs !fs-ro)
+    (if (null stems) acc
+      (let ((o (bridge-compile root (car stems) dir target alias)))
+        (if (null o) nil
+          (bridge-objs-loop root (cdr stems) dir target alias (append acc (list o)))))))
+
+  ;; Same, but loud: errors when any module fails to compile or rename.
+  (def bridge-objs ((root str) (dir str) (target str) (mode str) (alias (? str))) -> (list str)
+    (!io !exec !fs !fs-ro)
+    (or (bridge-objs-or-nil root dir target mode alias)
+        (error (cat "bridge-objs: cannot compile the " mode " JNI bridge (see diagnostics above)"))))
+
+  ;; Emit the twelve content bridge modules' C headers into dir and return their paths, for ABI
+  ;; layout assertions. Mode and embed modules declare no records, so they are not needed.
+  (def bridge-headers ((root str) (dir str) (target str)) -> (list str) (!io !exec !fs !fs-ro)
+    (bridge-headers-loop root
+      (list "am_jni_core_s" "am_jni_jni_s" "am_jni_finish_s" "am_jni_plan_s" "am_jni_bridge_s" "am_jni_load_s"
+            "am_jni_aotreg_s" "am_jni_reload_s" "am_jni_dev_s" "am_jni_v2_s" "am_jni_v2call_s" "am_jni_slab_s") dir target nil))
+  (def- bridge-headers-loop ((root str) (stems (list str)) (dir str) (target str) (acc (list str))) -> (list str)
+    (!io !exec !fs !fs-ro)
+    (if (null stems) acc
+      (let* ((stem (car stems)) (obj (cat dir "/" stem ".hdrobj.o")) (hdr (cat dir "/" stem ".h"))
+             (cmd (layout-build/args root
+                    (append (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" target "-O2")
+                            (append (bridge-flags stem)
+                                    (list "--file" (cat root "/ext/touch/android/" stem ".als")
+                                          "--out-obj" obj "--emit-header" hdr)))))
+             (c (sh/exec-cmd cmd "")))
+        (if (not (= (at c 0) 0)) (error (cat "bridge header (" stem "): " (at c 2))))
+        (bridge-headers-loop root (cdr stems) dir target (append acc (list hdr)))))))

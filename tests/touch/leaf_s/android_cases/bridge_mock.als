@@ -4,7 +4,8 @@
 ;;; queries and 11 the failing one, 16 and 17 region copies in and out, 18 the publish fault, 20 to 27 the arrays
 ;;; whose length was asked. The runtime stubs use 28 the
 ;;; retired app, 29 retirements, 30 to 32 the effect source, length and status, 33 the bound table, 34 the target check
-;;; of a delta and 35 to 40 the frees of the words at 41. An array is the words kind (1 byte, 2 long, 3 char, 4 int),
+;;; of a delta, 35 to 40 the frees of the words at 41, 47 and 48 direct and AMBS commits, 49 and 50 the committed
+;;; view and code epochs, and 51 app commits. An array is the words kind (1 byte, 2 long, 3 char, 4 int),
 ;;; length, data address, pins, bytes read, bytes written and length queries.
 
 (static-i64 env0 0)
@@ -100,22 +101,37 @@
   (call-leaf enter e)
   (return (if (= (bit-and n 0xfffffffd) 0) (call-leaf slot e 100) 0)))
 
-;; The bridge uses only these members of struct JNINativeInterface_; unused wrapper-only hooks stay null.
-(const-ptr-table members
-  (0 (leaf-addr m-throw) (leaf-addr m-check) 0 0 (leaf-addr m-unlocal)
-   0 0 (leaf-addr m-strlen) (leaf-addr m-strlen) (leaf-addr m-chars) (leaf-addr m-chars)
-   (leaf-addr m-length) 0 0 (leaf-addr m-get-bytes) (leaf-addr m-new-bytes) (leaf-addr m-set-bytes)
-   (leaf-addr m-publish) (leaf-addr m-set-longs) (leaf-addr m-get-longs) 0 0 0))
+;; A class lookup always resolves (no row drives the throw path, but the bridge must never
+;; call a null slot).
+(def- m-findclass ((e i64) (s i64)) -> i64 (call-leaf enter e) (return 1))
+
+;; The bridge uses only these members of struct JNINativeInterface_ at their real slot
+;; numbers (6, 14, 23, 164, 168, 171, 176, 200, 204, 208, 211, 212, 221, 228); every other
+;; slot stays null.
+(const-ptr-table members15 ((leaf-addr m-findclass) (leaf-addr m-throw) (leaf-addr m-unlocal)
+  (leaf-addr m-strlen) (leaf-addr m-length) (leaf-addr m-new-bytes) (leaf-addr m-get-bytes)
+  (leaf-addr m-get-longs) (leaf-addr m-set-bytes) (leaf-addr m-publish) (leaf-addr m-set-longs)
+  (leaf-addr m-chars) (leaf-addr m-check)))
 (def- mock ((m (slice u8 mut)) (base i64) (e i64)) -> i64
-  (let ((i i64 0))
-    (static-set! env0 e)
-    (static-set! array_count 0)
-    (slice-memset! m (- e base) 0 4096)
-    (put-u64! m (- e base) (+ e 1024))
-    (while (< i 24)
-      (put-u64! m (+ (- e base) (+ 1024 (shl i 3))) (table-ref members i))
-      (set! i (+ i 1)))
-    (return 0)))
+  (static-set! env0 e)
+  (static-set! array_count 0)
+  (slice-memset! m (- e base) 0 4096)
+  (put-u64! m (- e base) (+ e 1024))
+  (put-u64! m (+ (- e base) (+ 1024 48)) (table-ref members15 0))
+  (put-u64! m (+ (- e base) (+ 1024 112)) (table-ref members15 1))
+  (put-u64! m (+ (- e base) (+ 1024 184)) (table-ref members15 2))
+  (put-u64! m (+ (- e base) (+ 1024 1312)) (table-ref members15 3))
+  (put-u64! m (+ (- e base) (+ 1024 1344)) (table-ref members15 3))
+  (put-u64! m (+ (- e base) (+ 1024 1368)) (table-ref members15 4))
+  (put-u64! m (+ (- e base) (+ 1024 1408)) (table-ref members15 5))
+  (put-u64! m (+ (- e base) (+ 1024 1600)) (table-ref members15 6))
+  (put-u64! m (+ (- e base) (+ 1024 1632)) (table-ref members15 7))
+  (put-u64! m (+ (- e base) (+ 1024 1664)) (table-ref members15 8))
+  (put-u64! m (+ (- e base) (+ 1024 1688)) (table-ref members15 9))
+  (put-u64! m (+ (- e base) (+ 1024 1696)) (table-ref members15 10))
+  (put-u64! m (+ (- e base) (+ 1024 1768)) (table-ref members15 11))
+  (put-u64! m (+ (- e base) (+ 1024 1824)) (table-ref members15 12))
+  (return 0))
 
 ;; Describe an array, or clear its counters.
 (def- array ((m (slice u8 mut)) (base i64) (a i64) (kind i64) (n i64) (data i64)) -> i64
@@ -131,7 +147,7 @@
   (return 0))
 (def- clear ((m (slice u8 mut)) (base i64) (a i64)) -> i64 (slice-memset! m (+ (- a base) 24) 0 32) (return 0))
 
-;; Runtime calls of am_jni_bridge.c. Count each slot-owned block before passing it on to the real allocator.
+;; Runtime calls of the Typed Alien-S JNI bridge. Count each slot-owned block before passing it on to the real allocator.
 (def tracked_free ((p i64)) -> i64
   (let ((i i64 0) (e i64 (static-get env0)))
     (while (and (!= p 0) (< i 6))
@@ -156,3 +172,49 @@
   (if (or (= b 0) (= d 0) (!= bn 2) (!= dn 2) (< cap 2)) (return -1))
   (call-leaf move out b 2)
   (return (call-leaf wr on 2)))
+
+;; Mostly link-only engine stubs, apart from the counters and epochs above. for the Typed Alien-S bridge objects. No row calls them (the rows
+;; drive slots, copies, receipts, deltas, effects, destroy and the AOT registry only); they
+;; exist so the atomic bridge objects link without the engine. Each ignores its arguments.
+(def am_app_abort ((aa i64) (tok i64) (rr i64)) -> i64 (return 0))
+(def am_app_committed_code_epoch ((aa i64)) -> i64 (return (call-leaf rd (call-leaf slot (static-get env0) 50))))
+(def am_app_committed_view_epoch ((aa i64)) -> i64 (return (call-leaf rd (call-leaf slot (static-get env0) 49))))
+(def am_app_ack_effects ((aa i64)) -> i64 (return 0))
+(def am_app_commit ((aa i64) (tok i64)) -> i64 (call-leaf add (call-leaf slot (static-get env0) 51) 1) (return 0))
+(def am_app_committed_frame_seq ((aa i64)) -> i64 (return 0))
+(def am_app_create ((mask i64)) -> i64 (return 0))
+(def am_app_create_with_config ((mask i64) (cfg i64)) -> i64 (return 0))
+(def am_app_create_with_config_profile ((prof i64) (mask i64) (cfg i64)) -> i64 (return 0))
+(def am_app_emit_recovery_reset ((aa i64) (pp i64)) -> i64 (return 0))
+(def am_app_profile ((aa i64)) -> i64 (return 0))
+(def am_app_provide_measures ((aa i64) (tok i64) (bb i64) (nn i64) (pp i64) (mm i64)) -> i64 (return 0))
+(def am_app_step ((aa i64) (bb i64) (nn i64) (pp i64) (mm i64)) -> i64 (return 0))
+(def am_app_load_bytecode ((aa i64) (bb i64) (nn i64)) -> i64 (return 0))
+(def am_app_hot_reload ((aa i64) (bb i64) (nn i64) (vp i64) (vn i64) (pp i64) (mm i64)) -> i64 (return 0))
+(def am_app_hot_reload_diff ((aa i64) (bb i64) (nn i64) (vp i64) (vn i64) (pp i64) (mm i64)) -> i64 (return 0))
+(def am_app_hot_reload_live ((aa i64) (bb i64) (nn i64) (vp i64) (vn i64) (ff i64) (pp i64) (mm i64) (rr i64)) -> i64 (return 0))
+(def am_dev_tape_checkpoint ((tt i64) (aa i64)) -> i64 (return 0))
+(def am_dev_tape_init ((tt i64)) -> i64 (return 0))
+(def am_dev_tape_replay_reload ((aa i64) (tt i64) (bb i64) (nn i64) (ff i64) (pp i64) (mm i64) (rr i64)) -> i64 (return 0))
+(def am_dev_tape_record ((tt i64) (ev i64) (nn i64)) -> i64 (return 0))
+(def am_ambs_gate_init ((gg i64) (dd i64) (cc i64)) -> i64 (return 0))
+(def am_ambs_gate_admit_direct ((gg i64) (bb i64) (nn i64) (ee i64) (ss i64)) -> i64 (return 0))
+(def am_ambs_gate_commit_direct ((gg i64) (ee i64) (ss i64)) -> i64 (call-leaf add (call-leaf slot (static-get env0) 47) 1) (return 0))
+(def am_ambs_gate_commit_ambs ((gg i64) (ee i64) (ss i64)) -> i64 (call-leaf add (call-leaf slot (static-get env0) 48) 1) (return 0))
+(def am_ambs_gate_feed_chunk ((gg i64) (cc i64) (nn i64) (bp i64) (bl i64) (ee i64) (ss i64)) -> i64 (return 0))
+(def am_ambs_reader_is_complete ((rr i64)) -> i64 (return 0))
+(def am_ambs_gate_abort_inflight ((gg i64)) -> i64 (return 0))
+(def am_ambs_gate_storage ((gg i64) (dd i64) (cc i64) (op i64)) -> i64 (return (cond ((= op 0) 72) ((= op 3) 28) (t 0))))
+(def am_anim_s_init ((ee i64) (nn i64)) -> i64 (return 0))
+(def am_anim_s_spring_start ((ee i64) (nn i64) (nid i64) (pk i64) (vf i64) (pp i64) (vv i64) (tt i64) (cc i64) (cl i64)) -> i64 (return 0))
+(def am_anim_s_spring_retarget ((ee i64) (nn i64) (hh i64) (tt i64)) -> i64 (return 0))
+(def am_anim_s_cancel ((ee i64) (nn i64) (hh i64)) -> i64 (return 0))
+(def am_anim_s_active_count ((ee i64) (nn i64)) -> i64 (return 0))
+(def am_anim_s_tick ((ee i64) (nn i64) (dt i64) (oo i64) (ol i64)) -> i64 (return 0))
+(def am_prim_sheet_anchor ((dd i64) (vp i64) (kb i64) (pk i64) (tp i64)) -> i64 (return 0))
+(def am_prim_pull_step ((ss i64) (ev i64) (dd i64)) -> i64 (return 0))
+(def am_prim_sheet_step ((ss i64) (ev i64) (yy i64) (vv i64) (vp i64) (kb i64) (pk i64) (tp i64) (dm i64)) -> i64 (return 0))
+(def am_prim_swipe_step ((ss i64) (ev i64) (tr i64) (rw i64) (aw i64)) -> i64 (return 0))
+(def am_varlist_init ((vv i64) (hh i64) (bb i64) (cc i64) (nn i64) (ih i64) (dh i64)) -> i64 (return 0))
+(def am_varlist_set_height_anchored ((vv i64) (ii i64) (nh i64) (ai i64) (os i64) (vh i64) (dd i64) (ns i64)) -> i64 (return 0))
+(def am_varlist_window_checked ((vv i64) (sy i64) (vh i64) (ov i64) (ww i64)) -> i64 (return 0))

@@ -52,9 +52,13 @@
       (delta "Java_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdp")
       (delta_unverified "Java_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdpUnverified")
       (effects "Java_com_alien_touch_AlienJniBridge_nativeReadEffectsInto") (destroy "Java_com_alien_touch_AlienJniBridge_nativeDestroy" int)
-      (bind "Java_com_alien_touch_AlienJniBridge_nativeRegisterAot" int) (register_aot "am_jni_register_aot_vtable" int)))
+      (bind "Java_com_alien_touch_AlienJniBridge_nativeRegisterAot" int) (register_aot "am_jni_register_aot_vtable" int)
+      (finish "Java_com_alien_touch_AlienJniBridge_nativeFinishApplyAndCommit" int)
+      (commitd "Java_com_alien_touch_AlienJniBridge_nativeAmbsCommitDirect" int)
+      (commitc "Java_com_alien_touch_AlienJniBridge_nativeAmbsCommitCompleted" int)
+      (finish_staged "am_jni_b_finish_staged")))
 
-  ;; Source of case program kind: "wire" and "verdict" drive the host leaf and "bridge" drives am_jni_bridge.c with its leaf.
+  ;; Source of case program kind: "wire" and "verdict" drive the host leaf and "bridge" drives the Typed Alien-S bridge with its leaf.
   (def- program-source ((root str) (kind str)) -> str !fs-ro
     (let* ((dir (sh/path-join root "tests/touch/leaf_s/android_cases/")) (host (or (equal kind "wire") (equal kind "verdict")))
            (files (cat (read-file (cat dir "exact_buffers.als")) (read-file (cat dir "leaf_cases.als"))

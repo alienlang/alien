@@ -1,6 +1,7 @@
 ;;; Shared host probes, warning checks and native link inputs for the Touch test shards.
 (module touch_native_support
   (import touch.layout_build :as layout-build)
+  (import touch.jni_bridge_build :as jb)
   (import sh :as sh)
   (import valgrind_support :as vgs)
   (import str :as s :only (starts-with ends-with contains trim split-char join-nonempty))
@@ -9,7 +10,7 @@
   (export core-srcs java-srcs run run-to-line valgrind audit-no-reload audit-object cross-loop find-clang ios-asan ios-asan-to-line
           layout-leaf-build core-leaf-objs anim-obj core-link core-rel-link release-srcs aot-only-srcs
           ensure-emit-bin emit-w13b-fixtures ensure-touch-cli-bin with-timeout-120
-          jni-core-link jni-core-rel-link ios-adapter find-java-bin parent-dir c11-warning-gate ubsan-valgrind
+          jni-core-link jni-core-rel-link jni-bridge-objs ios-adapter find-java-bin parent-dir c11-warning-gate ubsan-valgrind
           build-aln-obj find-clang-tool dbm-host-alien-target
           resolve-host-cc resolve-clang resolve-llvm-tool resolve-lld
           resolve-host-cc-with resolve-clang-with resolve-llvm-tool-with
@@ -563,6 +564,13 @@
   (def jni-core-rel-link ((dir str)) -> (list str) (!io !exec !fs-ro)
     (append (core-srcs) (cons (vm-leaf-obj dir) (cons (anim-obj dir) (core-leaf-objs dir)))))
 
+
+  ;; Compile the Typed Alien-S JNI bridge modules for target into dir and return their .o paths.
+  ;; Alias nil/"" links no embedded AOT, "demo" the checked-in demo variant, "none" an embedded
+  ;; vtable with a null alias, and anything else a generated on-variant with that alias.
+  (def jni-bridge-objs ((dir str) (target str) (mode str) (alias (? str))) -> (list str) (!io !exec !fs !fs-ro)
+    (jb/bridge-objs "." dir target mode alias))
+
   ;; Compile lib/touch/am_ios_leaf_s.aln once per scratch dir for host target and return its .o path.
   (def- ios-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
     (let ((o (cat dir "/am_ios_leaf_s.o")))
@@ -623,12 +631,11 @@
       ((= (at path i) 47) i)
       (t (last-slash path (- i 1)))))
 
-  ;; Every remaining core and Android C11 translation unit as (source extra-flag...).
-  ;; The JNI bridge uses its compile-only shim so no JDK is needed. The addon is
-  ;; Typed Alien-S; napi_addon_test.aln builds and checks that separate boundary.
+  ;; Every remaining core C11 translation unit as (source extra-flag...). The JNI bridge and
+  ;; the addon are Typed Alien-S: the bridge modules compile with --verify-ir in the DSO legs,
+  ;; and napi_addon_test.aln builds and checks that separate boundary.
   (def- warning-units () -> (list (list str))
-    (list (list "ext/touch/core/am_runtime.c")
-          (list "ext/touch/android/am_jni_bridge.c" "-DALIEN_TOUCH_ANDROID_SHIM")))
+    (list (list "ext/touch/core/am_runtime.c")))
 
   ;; Compile every warning unit with one compiler in one build mode; returns failures.
   (def- warning-loop ((cc str) (mode (list str)) (units (list (list str)))

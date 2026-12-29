@@ -48,7 +48,7 @@ Verification gates are split across four distinct tiers:
    - C11 core + iOS host (`am_ios_host.als` driving the `AMUIKitOps` vtable over the mock UIKit) under `-Wall -Wextra -Werror -fsanitize=address,undefined`.
    - Mock UIKit in Alien: [`touch.ios_mock`](../../lib/touch/ios_mock.aln) is an immutable value with its own unit tests, and [`touch.ios_mock_ffi`](../../lib/touch/host_mods/ios_mock_ffi.aln) serves it to the reconciler as `AMUIKitOps` callbacks. C programs link [`ios_mock_lib.aln`](../../ext/touch/ios/ios_mock_lib.aln). The smoke, browser, Studio and benchmark programs all run on it, so end-to-end benchmark times include about 0.1 to 0.3 us for each host call.
    - Cross-object compilation of `am_rt_leaf_s.als`, `am_vm_leaf_s.als`, `am_runtime.c`, `am_ios_host.als`, `AMUIKitHost.m` (`-DALIEN_TOUCH_IOS_SHIM -fobjc-arc`), and generated AOT C11 to `Mach-O 64-bit arm64` `.o` files, using Clang for C and Objective-C and Alien for the leaves.
-   - Cross-object compilation of `am_rt_leaf_s.als`, `am_vm_leaf_s.als`, `am_runtime.c`, `am_jni_bridge.c` (`-DALIEN_TOUCH_ANDROID_SHIM` when no NDK sysroot is present), and generated AOT C11 with `clang --target=aarch64-linux-android29 -fPIC` to `ELF 64-bit ARM aarch64` `.o` files.
+   - Cross-object compilation of `am_rt_leaf_s.als`, `am_vm_leaf_s.als`, `am_runtime.c`, the Typed Alien-S bridge modules (`am_jni_*_s.als`), and generated AOT C11 with `clang --target=aarch64-linux-android29 -fPIC` to `ELF 64-bit ARM aarch64` `.o` files.
    - Live Linux JVM (`javac` + `java -Xcheck:jni`) execution of `AlienTouchHost.java` + `AlienViewReconciler.java` + `HeadlessAndroidBackend.java` (including `AndroidWave3Test.java`) calling real compiled Linux `libalien_touch_jni.so`.
      - `AndroidPlatformBackend.java` requires `android.jar` and reports `[SKIP]` when absent.
    - Mechanized Lean 4 (`4.36.0`, `0 sorry` inside Lean) and `build/alien --verify-native` proofs on `verify_touch.aln` with named-theorem audits and negative mutation tests.
@@ -794,14 +794,14 @@ Contiguous sections from offset `48` (checked non-overflowing offsets):
 - **`Package.swift` + `AppDelegate.m`**: Unverified scaffold for macOS/Xcode CI.
 
 ### 5.2 Android Host Adapter (`ext/touch/android/`)
-- **`am_jni_bridge.c` (12 JNI Methods, Zero `GetPrimitiveArrayCritical`, Non-Blurring Commit + Effect Ack)**:
+- **`am_jni_bridge_s.als` and its `am_jni_*_s.als` siblings (12 JNI Methods, Zero `GetPrimitiveArrayCritical`, Non-Blurring Commit + Effect Ack)**:
   - **Methods (core & reload)**: `nativeCreate`, `nativeLoadBytecode`, `nativeRegisterAot`, `nativeHotReload` (omitted in `-DALIEN_TOUCH_RELEASE`), `nativeStep`, `nativeProvideMeasures`, `nativeEmitRecoveryReset`, `nativeAbort`, `nativeDestroy`.
   - **Methods (commit & effects)**: `nativeCommit` (returns `int` status ONLY: **zero JNI allocation, zero failure ambiguity after host apply**), `nativeReadEffects` (retryable copy of committed frame's `AMEF` bytes), `nativeAckEffects` (acknowledges committed effects, unblocking next `nativeStep`).
   - **Universal staged-response rollback**: if ANY JNI allocation, copy, or envelope-construction failure occurs while returning a staged `MEASURE_PENDING` or `PATCH_PENDING` response from **any** entrypoint (`nativeStep`, `nativeProvideMeasures`, `nativeHotReload`, or `nativeEmitRecoveryReset`):
-    - The C bridge calls `am_app_abort(app, token, AM_ABORT_VALIDATION)` BEFORE throwing the Java exception so no pending token is ever stranded.
+    - The bridge calls `am_app_abort(app, token, AM_ABORT_VALIDATION)` BEFORE throwing the Java exception so no pending token is ever stranded.
   - **Safe JNI regions & handle slots**: uses bounded `GetByteArrayRegion` / `NewByteArray` + `SetByteArrayRegion` (checking `jsize`, OOM, `ExceptionCheck()`, `<= 16` local refs, zero cross-thread `JNIEnv*`).
     - Backed by `AmJniSlot[64]` stable generation-checked handles (`jlong = ((uint64_t)gen << 32) | slot_idx`) with exclusive `owner_tid`/`busy` admission and Pass 2 `apply_in_progress`/`deferred_destroy` guard.
-  - Cross-compiled to `ELF 64-bit ARM aarch64` PIC `.o` (`clang --target=aarch64-linux-android29 -fPIC -DALIEN_TOUCH_ANDROID_SHIM -c`) AND compiled as Linux `libalien_touch_jni.so` executed live in JVM with `java -Xcheck:jni`.
+  - Cross-compiled to `ELF 64-bit ARM aarch64` PIC `.o` (the bridge modules through `build/alien --alien-s --verify-ir`, the C core through Clang) AND compiled as Linux `libalien_touch_jni.so` executed live in JVM with `java -Xcheck:jni`.
 - **Java Reconciler (`AlienViewReconciler.java`, `AlienTouchHost.java`)**:
   - Unsigned-safe LE decoder (`& 0xFF`, `u32` kept in `long`, narrowed only for checked array indices), two-pass shadow validation, and `HeadlessAndroidBackend.java` (live JVM JNI).
   - Includes `AndroidPlatformBackend.java` + `AlienLayoutViewGroup.java` (bounded rebased scroll surface + `onLayout` frame apply; requires `android.jar`, reports `[SKIP]` off-SDK; accompanied by `CMakeLists.txt`).
@@ -1001,7 +1001,7 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
   - Verified by kernel differential fuzzing (`layout.aln == am_layout_leaf_s.als`, `reconcile.aln == am_reconcile_leaf_s.als`), nested-reference old-gen compaction + abort/OOM-mid-compaction tests, direct snapshot recovery, ASan/UBSan, `--verify-native`, and Lean 4 machine-checked proofs with negative mutation tests.
 - **Shared Frontend, Dual Compilers & Platform Hosts**:
   - Checked frontend, dual compilers, and dev server (`lib/touch/{fe,fe_emit,bc_emit,aot_c11}.aln`, `lib/touch/host_mods/dev_server.aln`).
-  - iOS Host (`ext/touch/ios/{am_ios_host.als,am_ios_host_dev.als,AMUIKitHost.h,AMUIKitHost.m,ios_mock_lib.aln,ios_shims.h,Package.swift,AppDelegate.m}`) and Android Host (`ext/touch/android/{am_jni_bridge.c,AlienViewReconciler.java,AlienTouchHost.java,HeadlessAndroidBackend.java,AndroidPlatformBackend.java,AlienLayoutViewGroup.java,CMakeLists.txt}`).
+  - iOS Host (`ext/touch/ios/{am_ios_host.als,am_ios_host_dev.als,AMUIKitHost.h,AMUIKitHost.m,ios_mock_lib.aln,ios_shims.h,Package.swift,AppDelegate.m}`) and Android Host (`ext/touch/android/{am_jni_*_s.als,AlienViewReconciler.java,AlienTouchHost.java,HeadlessAndroidBackend.java,AndroidPlatformBackend.java,AlienLayoutViewGroup.java,CMakeLists.txt}`).
   - Verified by 3-way parity (`native_alien == am_vm == aot_c11`, including embedded-NUL strings and metered release-AOT infinite-loop / `fib(90)` / acyclic call-amplification tests) plus `Mach-O 64-bit arm64` and `ELF 64-bit ARM aarch64` cross-object builds.
   - Verified by live iOS host ASan (including `destroy` inside Pass 2), live Android JVM `-Xcheck:jni` fault injection, release-build reload exclusion, and `qemu-aarch64`.
 - **Showcase Apps, Full Test Runner & Benchmarks**:

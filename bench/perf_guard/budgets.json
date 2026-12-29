@@ -378,6 +378,22 @@
       "to": 8232960,
       "reason": "compiler-size-policy: re-baseline to exact measured on ebebb779f8 post 2820d70630 Wave S3-6 (+1.69%, was 0.30% below limit, S2==S3)",
       "approver": "maintainer policy (Yariv Sadan, 2026-12-24)"
+    },
+    {
+      "metric": "size.lib.loc",
+      "old": 1460819,
+      "new": 1460961,
+      "to": 1460961,
+      "reason": "shared Typed Alien-S Android JNI bridge build helper replaces deleted C bridge (paired size.ext_touch.loc -808)",
+      "approver": "perf-guard (paired ext_touch -808 LOC)"
+    },
+    {
+      "metric": "size.lib_touch.loc",
+      "old": 52528,
+      "new": 52670,
+      "to": 52670,
+      "reason": "shared Typed Alien-S Android JNI bridge build helper replaces deleted C bridge (paired size.ext_touch.loc -808)",
+      "approver": "perf-guard (paired ext_touch -808 LOC)"
     }
   ],
   "goals": {
@@ -693,7 +709,7 @@
     "size.ext_ml_h.loc": 133359,
     "size.ext_ml_mobile.loc": 1077,
     "size.ext_other.loc": 8039,
-    "size.ext_touch.loc": 18821,
+    "size.ext_touch.loc": 17924,
     "size.hello_darwin_a64.bytes": 101816,
     "size.hello_darwin_a64.const": 4450,
     "size.hello_darwin_a64.data": 1488,
@@ -749,7 +765,7 @@
     "size.leaf_cabi_x64_r15.rela": 6552,
     "size.leaf_cabi_x64_r15.rodata": 3297,
     "size.leaf_cabi_x64_r15.text": 70128,
-    "size.lib.loc": 1460819,
+    "size.lib.loc": 1460961,
     "size.lib_audio_rt.loc": 72870,
     "size.lib_browser.loc": 60103,
     "size.lib_crypto.loc": 14642,
@@ -760,7 +776,7 @@
     "size.lib_ml_mobile.loc": 13546,
     "size.lib_mvc.loc": 35985,
     "size.lib_os.loc": 205942,
-    "size.lib_touch.loc": 52528,
+    "size.lib_touch.loc": 52670,
     "size.lib_web.loc": 32721,
     "size.media_decode_wasm32.bytes": 399259,
     "size.media_decode_wasm32.code": 364829,

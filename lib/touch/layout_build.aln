@@ -1,7 +1,7 @@
 ;;; Shared argument construction for callers compiling a Typed Alien-S file that uses the engine's records.
 
 (module touch.layout_build
-  (export args opt-flag with-layouts reload-size-abi)
+  (export args opt-flag with-layouts reload-size-abi jni-case-cmd)
 
   ;; extern-c does not yet accept usize, and size_t is not a pointer.
   (def reload-size-abi ((source str) (target str)) -> str
@@ -41,11 +41,27 @@
   ;; Whether the file is one of the reload's two, which call the C runtime.
   (def- reload? ((src str)) -> bool (or (names? src "am_reload_s.als") (names? src "am_reload_auth_s.als")))
 
-  ;; Whether the file uses the layouts.
-  (def- layout-source? ((src str)) -> bool (or (names? src "am_codec_leaf_s.als") (reload? src)))
+  ;; Whether the file uses the layouts: the codec, the reload pair, and the JNI bridge
+  ;; modules that size engine records (joined to am_layouts.als via compile_layout.aln).
+  (def- layout-source? ((src str)) -> bool
+    (or (names? src "am_codec_leaf_s.als") (reload? src) (jni-layout-src? src)))
+
+  ;; Bridge modules joined to the engine layouts.
+  (def- jni-layout-src? ((src str)) -> bool
+    (or (names? src "am_jni_jni_s.als") (names? src "am_jni_finish_s.als") (names? src "am_jni_bridge_s.als") (names? src "am_jni_load_s.als")
+        (names? src "am_jni_reload_s.als") (names? src "am_jni_dev_s.als") (names? src "am_jni_v2_s.als") (names? src "am_jni_v2call_s.als")))
 
   ;; Whether the path names this file, in any directory. The str module would keep strict callers from using this one.
   (def- names? ((path str) (file str)) -> bool
     (let ((dir (- (len path) (len file))))
       (or (equal path file)
-          (and (> dir 0) (equal (sub path (- dir 1) (len path)) (cat "/" file)))))))
+          (and (> dir 0) (equal (sub path (- dir 1) (len path)) (cat "/" file))))))
+
+  ;; Command restoring exact JNI case in one raw bridge object and proving it defines every
+  ;; export of src. The pure-Alien script swaps same-length names at their .symtab st_name targets,
+  ;; so no host objcopy has to understand the target.
+  (def jni-case-cmd ((root str) (raw str) (obj str) (src str)) -> (list str)
+    (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+          (cat root "/ext/touch/android/rename_jni_case.aln") (cat root "/ext/touch/android") raw obj
+          "--expect-src" src))
+)

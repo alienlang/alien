@@ -4,7 +4,7 @@
 ;;; packaged_consumer_jni_check.aln compares them with the bridge and the shipped C headers, and jni_leaf_s_suite.aln
 ;;; compares the bridge's own constants with the JDK's jni.h.
 (module host.packaged_consumer_jni_abi
-  (export jni-slots slot-names slot-index slot-off jni-prefix jni-owner hooks st-ok st-bad-arg st-bad-record st-locked
+  (export jni-slots jni-decls slot-names slot-index slot-off jni-prefix jni-owner hooks st-ok st-bad-arg st-bad-record st-locked
           st-corrupt st-capacity st-unknown st-lost st-io st-bad-profile st-auth st-busy class-power mode-full
           exit-line)
 
@@ -33,6 +33,33 @@
           (cons "GetArrayLength" 171) (cons "NewByteArray" 176) (cons "GetByteArrayRegion" 200)
           (cons "SetByteArrayRegion" 208) (cons "SetIntArrayRegion" 211) (cons "SetLongArrayRegion" 212)
           (cons "GetStringUTFRegion" 221) (cons "ExceptionCheck" 228)))
+
+  ;; Declarations of the JNI functions either Android bridge may reach for, as (name return params...)
+  ;; with "*" for any pointer. The list is wider than jni-slots on purpose: the checker has to
+  ;; recognize a cold call to a neighbour such as FindClass before it can refuse it. Touch's
+  ;; Typed Alien-S bridge retired the C shim that used to spell these, and jni_leaf_s_suite.aln
+  ;; still compares the slot numbers with the JDK's own jni.h whenever a JDK is present.
+  (def jni-decls () -> (list (list str))
+    (list (list "FindClass" "jclass" "*" "*") (list "ThrowNew" "jint" "*" "jclass" "*")
+          (list "ExceptionCheck" "jboolean" "*") (list "NewGlobalRef" "jobject" "*" "jobject")
+          (list "DeleteGlobalRef" "void" "*" "jobject") (list "DeleteLocalRef" "void" "*" "jobject")
+          (list "IsInstanceOf" "jboolean" "*" "jobject" "jclass")
+          (list "IsSameObject" "jboolean" "*" "jobject" "jobject")
+          (list "GetStringLength" "jsize" "*" "jstring") (list "GetStringUTFLength" "jsize" "*" "jstring")
+          (list "GetStringUTFRegion" "void" "*" "jstring" "jsize" "jsize" "*")
+          (list "GetStringRegion" "void" "*" "jstring" "jsize" "jsize" "*")
+          (list "GetArrayLength" "jsize" "*" "*")
+          (list "GetPrimitiveArrayCritical" "*" "*" "jobject" "*")
+          (list "ReleasePrimitiveArrayCritical" "void" "*" "jobject" "*" "jint")
+          (list "GetByteArrayRegion" "void" "*" "jbyteArray" "jsize" "jsize" "*")
+          (list "NewByteArray" "jbyteArray" "*" "jsize")
+          (list "SetByteArrayRegion" "void" "*" "jbyteArray" "jsize" "jsize" "*")
+          (list "SetIntArrayRegion" "void" "*" "jintArray" "jsize" "jsize" "*")
+          (list "SetLongArrayRegion" "void" "*" "jlongArray" "jsize" "jsize" "*")
+          (list "GetLongArrayRegion" "void" "*" "jlongArray" "jsize" "jsize" "*")
+          (list "NewLongArray" "jlongArray" "*" "jsize")
+          (list "GetLongArrayElements" "*" "*" "jlongArray" "*")
+          (list "ReleaseLongArrayElements" "void" "*" "jlongArray" "*" "jint")))
 
   ;; Names of those functions, in slot order.
   (def- names-in ((xs (list (pair str i64)))) -> (list str)

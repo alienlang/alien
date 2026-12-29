@@ -40,6 +40,35 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
   For prebuilt-only builds also compile the Android host leaf with `--allow-static-mut` for the JNI class cache and
   pass `-DALIEN_TOUCH_HOST_LEAF_OBJ=/path/to/am_android_leaf_s.o` and
   `-DALIEN_TOUCH_JNI_BRIDGE_OBJ=/path/to/am_touch_jni_bridge.o`. The library stays mapped for attached Java threads.
+- Typed Alien-S JNI bridge: `CMakeLists.txt` compiles the `am_jni_*` modules in `ext/touch/android/` by default. The
+  compiler lowers every `def` symbol, so each raw object then goes through
+  `build/alien-run --lib-dir lib ext/touch/android/rename_jni_case.aln ext/touch/android <stem>.raw.o <stem>.o --expect-src <stem>.als`,
+  which restores exact `Java_*` case at the `.symtab` names and proves every `Java_*` export and
+  `am_jni_variant_*` marker that source defines, with no extra `Java_*` name. A prebuilt bridge object must be
+  that finished `<stem>.o`, never the `.raw.o`; building the target once with a compiler present leaves the
+  finished objects in the build directory to ship. Configure reads each prebuilt object's ELF64 symbol table,
+  checks all symbols listed for that module, and refuses a raw, hidden or non-function entry point,
+  wrong-module, wrong-variant, or extra-export object. Its linker script names the selected mode's exact entry
+  points too, so a bad object fails at configure rather than as an `UnsatisfiedLinkError` at load.
+  - Every mode needs `-DALIEN_TOUCH_JNI_CORE_OBJ=.../am_jni_core_s.o`, `-DALIEN_TOUCH_JNI_XFER_OBJ=.../am_jni_jni_s.o`,
+    `-DALIEN_TOUCH_JNI_FINISH_OBJ=.../am_jni_finish_s.o`, `-DALIEN_TOUCH_JNI_PLAN_OBJ=.../am_jni_plan_s.o`,
+    `-DALIEN_TOUCH_JNI_NATIVE_OBJ=.../am_jni_bridge_s.o`, `-DALIEN_TOUCH_JNI_V2_OBJ=.../am_jni_v2_s.o`,
+    `-DALIEN_TOUCH_JNI_V2CALL_OBJ=.../am_jni_v2call_s.o`, and `-DALIEN_TOUCH_JNI_SLAB_OBJ=.../am_jni_slab_s.o`.
+  - Dev (the default) adds `-DALIEN_TOUCH_JNI_LOAD_OBJ=.../am_jni_load_s.o`,
+    `-DALIEN_TOUCH_JNI_AOTREG_OBJ=.../am_jni_aotreg_s.o`, `-DALIEN_TOUCH_JNI_RELOAD_OBJ=.../am_jni_reload_s.o`,
+    `-DALIEN_TOUCH_JNI_DEV_OBJ=.../am_jni_dev_s.o`, and `-DALIEN_TOUCH_JNI_MODE_DEV_OBJ=.../am_jni_mode_dev.o`.
+    `ALIEN_TOUCH_WAVE3_SHELL=ON` drops the AOT registry object, and a Wave 3 dev build still takes the dev mode object.
+  - Release (`ALIEN_TOUCH_RELEASE=ON`) takes the load object, the AOT registry object unless Wave 3 drops it, and
+    `-DALIEN_TOUCH_JNI_MODE_RELEASE_OBJ=.../am_jni_mode_rel.o`, with no reload or dev object.
+  - AOT-only (`ALIEN_TOUCH_AOT_ONLY=ON`) takes neither load nor registry. Its mode object is
+    `-DALIEN_TOUCH_JNI_MODE_AOT_OBJ=.../am_jni_mode_aot.o` on its own, or the release mode object when
+    `ALIEN_TOUCH_RELEASE=ON` is set too.
+  - The embed object follows `ALIEN_TOUCH_EMBED_AOT` and `ALIEN_TOUCH_EMBED_AOT_NAME`: off takes
+    `-DALIEN_TOUCH_JNI_EMBED_OFF_OBJ=.../am_jni_embed_off.o`, on with no name takes
+    `-DALIEN_TOUCH_JNI_EMBED_ON_OBJ=.../am_jni_embed_on.o`, the `demo` alias takes
+    `-DALIEN_TOUCH_JNI_EMBED_ON_DEMO_OBJ=.../am_jni_embed_on_demo.o`, and any other alias of at most 64 bytes takes
+    `-DALIEN_TOUCH_JNI_EMBED_ON_GEN_OBJ=.../am_jni_embed_on_gen.o` for that exact alias. Each variant has its own
+    cache key, so toggling a mode or embed option asks for the new variant instead of reusing the cached twin.
 
 ## Building & Running in Android Studio
 
@@ -54,7 +83,7 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
    - If the release build sets `minifyEnabled true`, add `ext/touch/android/consumer-rules.pro` to its `proguardFiles`.
    - Copy `counter.ambc` and `pulse_feed.ambc` into `app/src/main/assets/`.
    - Use the supplied `AndroidManifest.xml` (registers both `AlienPulseFeedActivity` and `AlienCounterActivity`).
-   - Point `android.externalNativeBuild.cmake.path` at `ext/touch/android/sdk/CMakeLists.txt` (do not enable `ALIEN_TOUCH_ANDROID_SHIM` in an APK).
+   - Point `android.externalNativeBuild.cmake.path` at `ext/touch/android/sdk/CMakeLists.txt`.
 3. Launch the 10,000-row virtualized feed or run the live 500-frame UI-thread scroll benchmark via `adb`:
    ```sh
    adb shell am start -n com.alien.touch.sdk/.AlienPulseFeedActivity --ez bench_scroll true

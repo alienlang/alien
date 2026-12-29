@@ -549,9 +549,12 @@
         (log-fail (cat "test_android_leaf_s AAR DSO copy:\n" (at cp 2))))))
 
   ;; Probes of the real AlienTouchHost over the fake runtime, each with its host Java mutants. TrackProbe reuses the DSO of
-  ;; CommitProbe.
+  ;; CommitProbe. These are the only JVM probes that rename symbols on a probe copy, so they alone preflight objcopy and
+  ;; they alone skip when neither spelling is on PATH: 0 ok, 1 skipped, -1 failure.
   (def- check-host-probes ((tl (vec str)) (jc str) (obj str) (srcs (list str))) -> i64 (!io !fs !fs-ro !exec)
-    (chain-zero!
+    (if (equal (host/objcopy-tool) "")
+      (log-skip "(AlienTouchHost fake-runtime probes): llvm-objcopy or objcopy not found")
+      (chain-zero!
       (host/check-probe tl jc obj srcs "HostProbe" "jvm-host" "1"
         (cat "a send re-entering getScrollBindIncarnation keeps the outer scroll AMEV, a same-node one its track and monotonic auxSeq, a"
              " differing-incarnation one 1 stale drop with no outer turn or seq advance; stale / rollover / deep-link events skip the O(n) text cap") nil)
@@ -569,7 +572,7 @@
              " mid-turn moves and closes, a stale op 27 at create and at settle, and 120 failed-apply cleanups against the pre-port precedence")
         (alsh/settle-host-mutants))
       (host/check-probe tl jc obj srcs "TrackProbe" "jvm-commit" "" "tracking, scrolls, receipts, property staging, tree matrix and stale ops 28-31"
-        (tr/track-host-mutants))))
+        (tr/track-host-mutants)))))
 
   ;; Fresh JVM probes: plain -O2 DSO bound lazily, then the loadLibrary() cases (mode 4 and LoadProbe), then an
   ;; ASan/UBSan DSO with the dynamic ASan runtime preloaded; htgt builds the stale leaf object. 0 ok, >= 1 skips,
@@ -578,11 +581,10 @@
     (let ((jh (alh/java-home))
           (javac (or (alh/find-tool "javac") ""))
           (java (or (alh/find-tool "java") ""))
-          (cc (or (alh/find-tool "clang") (alh/find-tool "gcc") ""))
-          (copy (or (alh/find-tool "llvm-objcopy") (alh/find-tool "objcopy"))))
-      (if (or (equal jh "") (equal javac "") (equal java "") (equal cc "") (null copy))
+          (cc (or (alh/find-tool "clang") (alh/find-tool "gcc") "")))
+      (if (or (equal jh "") (equal javac "") (equal java "") (equal cc ""))
         (let ((src (packaging/check-source-bridge root)))
-          (if (< src 0) -1 (log-skip "(fresh JVM probes): JDK (javac/java/jni.h), cc or objcopy not found")))
+          (if (< src 0) -1 (log-skip "(fresh JVM probes): JDK (javac/java/jni.h) or cc not found")))
         (let* ((jdir (sh/path-join root "ext/touch/android/src/main/java/com/alien/touch"))
                (pdir (sh/path-join wd "probe/com/alien/touch"))
                (_ (sh/mkdir-p pdir))
@@ -616,13 +618,13 @@
             ((not (= (at b1 0) 0))
              (log-fail (cat "JVM probe build:\n" (at b1 1) (at b1 2))))
             (t
-             (let ((rc (chain-zero!
-                         (run-probes java cls plain nil 0 "plain")
-                         (run-aar-probe java cls wd plain)
-                         (ld/check-load cc jh javac java (sh/path-join jdir "AlienJniBridge.java") wd cls)
-                         (run-probe java cls nd nil -1 "no-DSO pure-Java")
-                         (check-host-probes (vec cc jh java javac htgt root wd cls) jc obj srcs))))
-               (if (< rc 0) -1
+             (let* ((rc (chain-zero!
+                          (run-probes java cls plain nil 0 "plain")
+                          (run-aar-probe java cls wd plain)
+                          (ld/check-load cc jh javac java (sh/path-join jdir "AlienJniBridge.java") wd cls)
+                          (run-probe java cls nd nil -1 "no-DSO pure-Java")))
+                    (hp (if (< rc 0) -1 (check-host-probes (vec cc jh java javac htgt root wd cls) jc obj srcs))))
+               (if (< hp 0) -1
                  (progn
                    (log-ok* (cat "fresh JVM -Xcheck:jni: 4 lazy-bind entry points + AAR libalientouch-only"
                                  " lazy load and loadLibrary(), 20 library lookups + 17 loader mutants,"
@@ -632,7 +634,7 @@
                                  " 200,000-event host admission parity + op 17 rejects, heap-staged 300-op AMBP +"
                                  " stack-staged framed 512-record AMMQ with exact rejects"))
                    (let ((san (run-jvm-san root wd jc obj cc jh java cls htgt)))
-                     (if (< san 0) -1 (+ jp san))))))))))))
+                     (if (< san 0) -1 (+ jp hp san))))))))))))
 
   ;; ASan/UBSan DSO under a preloaded dynamic ASan runtime (clang -shared-libsan or gcc libasan.so); 0 / 1 / -1.
   (def- run-jvm-san ((root str) (wd str) (jc str) (obj str) (cc str) (jh str) (java str) (cls str) (htgt str))

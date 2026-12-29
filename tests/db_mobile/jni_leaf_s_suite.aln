@@ -308,19 +308,10 @@
     nil))
 
 ;; Locate a full JDK home (bin, include, include/linux) when present, or nil.
-;; Note: jni-cflags below is a legacy C header-flag helper; adm_jni.aln builds without it.
 (def- find-jdk () -> (? (vec str)) (!fs-ro !exec)
   (if-some (home (jvm-home))
     (vec home (sh/path-join home "bin") (sh/path-join home "include") (sh/path-join home "include/linux"))
     nil))
-
-(def- jni-cflags ((root str) (wd str)) -> (list str) (!io !fs !fs-ro !exec)
-  (or (find-jni-headers)
-      (let ((shim (sh/path-join wd "shim_jni")))
-        (sh/mkdir-p shim)
-        (sh/exec-cmd (list "ln" "-sf" (sh/path-join root "ext/touch/android/am_jni_leaf_s.h") (sh/path-join shim "jni.h")) "")
-        (print "[INFO] jni_leaf_s_test (real .so): no JDK headers, building against the tracked Android JNI shim")
-        (list (cat "-I" shim) "-DALIEN_TOUCH_ANDROID_SHIM"))))
 
 ;; All 31 JNI methods must survive hidden-by-default linking; the Alien-S leaves stay local with no PLT calls.
 (def- verify-so-visibility ((re str) (so str) (label str)) -> i64 (!io !exec)
@@ -587,8 +578,7 @@
 ;; Build real libaliendb_mobile.so without --version-script and audit 0 JUMP_SLOT & 0 dynsym.
 (def- build-real-so ((root str) (wd str) (cc str) (htgt str) (jleaf-o str) (shleaf-o str)) -> i64
   (!io !fs !fs-ro !exec)
-  (let* ((jni-inc (jni-cflags root wd))
-         (alien (sh/path-join root "build/alien"))
+  (let* ((alien (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
          (core-dir (sh/path-join root "ext/db_mobile/core"))
          (eng-o (sh/path-join wd "eng.o"))

@@ -41,10 +41,11 @@
         (if (equal miss "") 0 (print-err miss))
         (missed-decl-faults (cdr misses) (if (equal miss "") n (fx+ n 1))))))
 
-  ;; The headers that the declaration check reads: the core header and mock JNI table where they live, and the generated
-  ;; headers for the two leaves and the codec.
+  ;; The headers that the declaration check reads: the core header where it lives, and the generated
+  ;; headers for the two leaves and the codec. The JNI declarations themselves are pinned in
+  ;; host/packaged_consumer_jni_abi.aln, since Touch's Typed Alien-S bridge retired the C shim.
   (def jni-headers ((root str) (wd str)) -> (list str)
-    (list (sh/path-join root "ext/db_mobile/core/adm_core.h") (sh/path-join root "ext/touch/android/am_jni_leaf_s.h")
+    (list (sh/path-join root "ext/db_mobile/core/adm_core.h")
           (sh/path-join wd "leaf.h") (sh/path-join wd "shell_leaf.h") (sh/path-join wd "codec.h")))
 
   ;; Jobs that preprocess them, by path.
@@ -75,7 +76,7 @@
 
   ;; The compiler trusts extern-c, export-c and ffi-callback. Compare Kotlin and the driver's native imports with the
   ;; bridge's exports, the bridge's core calls and the mock core with the headers, the hooks with the imports they
-  ;; replace, and the 11 JNI callbacks and slot numbers with the shim and the bridge. Imports of libc, pthread and
+  ;; replace, and the 11 JNI callbacks and slot numbers with the JNI pins and the bridge. Imports of libc, pthread and
   ;; test helpers are not checked. Then require the check to report each declaration fault.
   (def check-jni-declarations ((root str) (wd str) (runs Runs) (texts (list (pair str str))) (misses (list (future str)))) -> i64 (!io !fs-ro)
     (cond ((not (headers-ok? runs (jni-headers root wd))) 1)

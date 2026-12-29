@@ -5,7 +5,7 @@
 ;;; "*". A type that the readers don't know keeps its own spelling, which no caller accepts. Record layouts come
 ;;; from the same tokens under LP64, so no check has to write C to ask a compiler where a field sits.
 (module host.packaged_consumer_jni_decls
-  (export each drop c-tokens kt-tokens c-functions c-table c-env-calls kt-natives
+  (export each drop c-tokens kt-tokens c-functions kt-natives
           CField cfield-name cfield-offset cfield-size CLayout clayout-size clayout-align clayout-fields
           c-layout c-struct-members)
 
@@ -125,31 +125,10 @@
             (t (c-scan (cdr ts) (cons (car ts) cur) acc)))))
   (def c-functions ((ts (list str))) -> (list (list str)) (c-scan ts nil nil))
 
-  ;; Members of a struct body that are function pointers, `type (*name)(params);`, in order.
-  (def- members ((ts (list str)) (ret (list str)) (acc (list (list str)))) -> (list (list str))
-    (cond ((null ts) (reverse acc))
-          ((equal (car ts) ";") (members (cdr ts) nil acc))
-          ((prefix? (list "(" "*") ts)
-           (let ((g (group (drop 4 ts) 0 nil)))
-             (members (cdr g) nil (cons (cons (nth 2 ts) (cons (c-type (plain (reverse ret) nil))
-                                                               (c-params (plain (car g) nil)))) acc))))
-          (t (members (cdr ts) (cons (car ts) ret) acc))))
-
-  ;; The function table of the JNI header in preprocessed C.
-  (def c-table ((ts (list str))) -> (list (list str))
-    (let ((body (behind (list "struct" "JNINativeInterface_") ts)))
-      (if (and (pairp body) (equal (car body) "{")) (members (car (group body 0 nil)) nil nil) nil)))
-
   ;; Tokens of ts that are in names, with repeats.
   (def- mentions ((ts (list str)) (names (list str)) (acc (list str))) -> (list str)
     (cond ((null ts) (reverse acc)) ((member (car ts) names) (mentions (cdr ts) names (cons (car ts) acc)))
           (t (mentions (cdr ts) names acc))))
-
-  ;; JNI functions that the C names behind the table's declaration, with repeats. Every mention counts, so neither the
-  ;; name of the env variable nor the form of the access, `(*e)->F`, `(**e).F` or a copied table, can hide a call.
-  (def c-env-calls ((ts (list str))) -> (list str)
-    (let ((body (behind (list "struct" "JNINativeInterface_") ts)))
-      (if (null body) nil (mentions (cdr (group body 0 nil)) (each (lambda ((m (list str))) -> str (car m)) (c-table ts)) nil))))
 
   ;; ---- C record layouts ----
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env alien-run
 (import touch.layout_build :as layout-build)
+(import touch.jni_bridge_build :as jb)
 (import android_so :as aso)
 (import touch.fe :as fe)
 (import touch.bc_emit :as bc)
@@ -468,8 +469,11 @@
          (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
          (jni-map (cat dir "/alien_touch_jni.map"))
          (_map (write-file jni-map (android-jni-map t)))
+         (bobjs (jb/bridge-objs-or-nil "." dir "aarch64-linux-android" (if release "rel" "dev")
+                                (if release "pulse_feed" nil)))
          (ok-leaf
-           (and (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
+           (and (not (null bobjs))
+                (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
                            "--android-api" "29" "-Os" "--verify-ir"
                            "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o))
                 (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
@@ -494,8 +498,8 @@
                          "-fvisibility=hidden" "-fno-ident" "-Wl,--gc-sections" "-Wl,--as-needed"
                          "-Wl,--build-id=sha1" "-Wl,-z,nodelete" "-Wl,-soname,libalien_touch_jni.so"
                          (cat "-Wl,--version-script=" jni-map) (cat "-I" dir))
-                   (cflags release) (pack-core-sources)
-                   (list "ext/touch/android/am_jni_bridge.c" bridge
+                   (cflags release) (pack-core-sources) (if (null bobjs) nil bobjs)
+                   (list bridge
                          leaf-o sdk-o host-o core-o aot-o anim-o layout-o rec-o codec-o rt-o runtime-o vm-o
                          (cat dir "/am_ambp_stream.o") "-o" lib))))
     (cond
@@ -506,8 +510,7 @@
          ((aot/AotErr code msg) (progn (fail (cat "APK AOT (" (str code) "): " msg)) nil))
          ((aot/AotOk text)
           (write-file c text)
-          (and (run (append args (list "-DALIEN_TOUCH_ANDROID_EMBED_AOT"
-                                       "-DAM_ANDROID_EMBEDDED_AOT_NAME=\"pulse_feed\"" c)))
+          (and (run (append args (list "-DALIEN_TOUCH_ANDROID_EMBED_AOT" c)))
                (audit lib nil)
                (strip-release-lib cc lib dir)
                (library-ok lib out))))))))
@@ -1640,6 +1643,39 @@
   (if (null specs) nil
     (cons (cat dir "/" (at (car specs) 1) suffix) (pack-leaf-paths dir suffix (cdr specs)))))
 
+;; Typed Alien-S JNI bridge objects for packed AOT-only apps (release, embedded vtable, null alias).
+(def- pack-bridge-specs () -> (list (tuple str str bool))
+  (list (vec "" "am_jni_core_s" nil)
+        (vec "" "am_jni_jni_s" nil)
+        (vec "" "am_jni_finish_s" nil)
+        (vec "" "am_jni_plan_s" nil)
+        (vec "" "am_jni_bridge_s" nil)
+        (vec "" "am_jni_v2_s" nil)
+        (vec "" "am_jni_v2call_s" nil)
+        (vec "" "am_jni_slab_s" nil)
+        (vec "" "am_jni_mode_rel" nil)
+        (vec "" "am_jni_embed_on" nil)))
+
+;; Publish each packed bridge object from private scratch through the no-follow
+;; atomic write, so a planted symlink in the package can't redirect one.
+(def- publish-bridge-objects ((dir str) (rt-dir str) (specs (list (tuple str str bool)))) -> bool
+  (!fs !fs-ro !try)
+  (or (null specs)
+      (let ((name (cat (at (car specs) 1) ".o")))
+        (and (safe-copy-file (cat dir "/" name) (cat rt-dir "/" name))
+             (publish-bridge-objects dir rt-dir (cdr specs))))))
+
+;; Compile the packed bridge in a private temporary directory, then publish only
+;; the listed finished objects. Raw intermediates and generated sources never
+;; enter the package, and unsafe destinations fail before anything is compiled.
+(def- pack-bridge-objects ((rt-dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (and (leaf-outputs-safe? rt-dir ".o" (pack-bridge-specs))
+       (sh/with-temp-dir "touch-pack-bridge"
+         (lambda ((dir str)) -> bool
+           (let ((objs (jb/bridge-objs-or-nil "." dir "aarch64-linux-android" "aot_rel" "none")))
+             (and (not (null objs)) (= (len objs) (len (pack-bridge-specs)))
+                  (publish-bridge-objects dir rt-dir (pack-bridge-specs))))))))
+
 ;; Shared runtime leaves, prefixed by the native host leaves at each call site.
 (def- pack-common-leaves () -> (list (tuple str str bool))
   (list (vec "lib/touch/am_core_leaf_s.aln" "am_core_leaf_s" nil)
@@ -1833,9 +1869,7 @@
          (comp-dir (cat java-dir "/compose"))
          (art-dir (cat and-dir "/Artifacts"))
          (slug (lower-ascii-loop app-name 0 (len app-name) (strbuf-new 32)))
-         (c-files (append (pack-core-sources)
-                    (list "ext/touch/android/am_jni_bridge.c" "ext/touch/android/am_jni_v2_prim.h"
-                          "ext/touch/android/am_jni_leaf_s.h")))
+         (c-files (pack-core-sources))
          (j-files (list "ext/touch/android/src/main/java/com/alien/touch/AlienAccessibility.java"
                         "ext/touch/android/src/main/java/com/alien/touch/AlienDeepLinkQueue.java"
                         "ext/touch/android/src/main/java/com/alien/touch/AlienGestureClassifier.java"
@@ -1888,8 +1922,10 @@
                   (rt-dir (cat and-dir "/src/main/jni/alien_touch_runtime"))
                   (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
                   (platform (list "--target" "aarch64-linux-android" "--android-api" "29"))
+                  (bridge-ok (pack-bridge-objects rt-dir))
                   (ok-leaf
                     (and
+                      bridge-ok
                       (run (append (list alien "--alien-s" "--hidden") platform
                              (list "-Os" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o)))
                       (not (sh/symlink-p bridge-o))
@@ -1920,6 +1956,9 @@
                            "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_touch_jni_host_android_arm64.o "
                            (s/join-nonempty (pack-leaf-paths "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime"
                                                              "_android_arm64.o" (pack-common-leaves)) " ")
+                           " "
+                           (s/join-nonempty (pack-leaf-paths "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime"
+                                                             ".o" (pack-bridge-specs)) " ")
                            " log)\n"))
                   (final-o (cat art-dir "/" slug "_android_arm64.o")))
              (cond

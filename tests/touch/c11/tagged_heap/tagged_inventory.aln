@@ -25,9 +25,18 @@
   ;; A Typed Alien-S leaf by its name.
   (def- leaf? ((path str)) -> bool (or (s/ends-with path ".als") (s/ends-with path "_leaf_s.aln")))
 
+  ;; A flat-C-ABI JNI bridge module: its exports take numbers, not (ptr ...) or (slice ...) parameters, so the
+  ;; coverage below cannot see their addresses, and the mode/embed alternates define the same symbols, so the
+  ;; driver cannot link them together. The JVM and mock suites test them instead, and
+  ;; helpers/jni_fault.als drives a 0xb4 tagged app and tagged copy buffers through the
+  ;; pristine bridge objects, so they stay in `untested` here with that reason.
+  (def- bridge-mod? ((path str)) -> bool
+    (and (s/starts-with path "ext/touch/android/am_jni_") (s/ends-with path ".als")))
+
   ;; The leaves of the Android hosts at any depth, and the JNI leaf. A new one joins without an edit here.
   (def android-leaves () -> (list str) !fs-ro
-    (cons "lib/touch/am_jni_leaf_s.aln" (keep (walk "ext/touch/android/") leaf?)))
+    (cons "lib/touch/am_jni_leaf_s.aln"
+          (keep (walk "ext/touch/android/") (lambda ((p str)) -> bool (and (leaf? p) (not (bridge-mod? p)))))))
 
   ;; The files right in ext/touch/core/. The core has no folders, so a file in one is a stray.
   (def- core-files () -> (list str) !fs-ro
@@ -51,8 +60,16 @@
       (cons "ext/touch/core/" (list "am_layouts.als" "compile_layout.aln"))
       (cons "lib/touch/" (list "layout_build.aln" "wasm_abi.aln"))
       ;; The JNI bridges need a JVM. tests/touch/leaf_s and tests/touch/unit/android_sdk run them on one and on a mock.
+      ;; The flat-C-ABI Typed Alien-S bridge modules cannot join the tagged driver (see bridge-mod?); the JVM and mock
+      ;; suites cover them, helpers/jni_fault.als proves their 0xb4 tagged pointers, and the
+      ;; case file and its pure-Alien renamer are build data.
       (cons "ext/touch/android/"
-        (list "am_jni_bridge.c" "am_touch_jni_abi.aln" "am_touch_jni_bridge.aln" "am_touch_jni_host.aln" "am_touch_jni_sdk.aln"))
+        (list "am_touch_jni_abi.aln" "am_touch_jni_bridge.aln" "am_touch_jni_host.aln" "am_touch_jni_sdk.aln"
+              "am_jni_core_s.als" "am_jni_jni_s.als" "am_jni_finish_s.als" "am_jni_plan_s.als" "am_jni_bridge_s.als" "am_jni_load_s.als"
+              "am_jni_aotreg_s.als" "am_jni_reload_s.als" "am_jni_dev_s.als" "am_jni_v2_s.als" "am_jni_v2call_s.als" "am_jni_slab_s.als"
+              "am_jni_mode_dev.als" "am_jni_mode_rel.als" "am_jni_mode_aot.als"
+              "am_jni_embed_off.als" "am_jni_embed_on.als" "am_jni_embed_on_demo.als"
+              "jni_export_case.txt" "rename_jni_case.aln"))
       ;; iOS gives its heap addresses no tag. tests/touch/leaf_s/test_ios_leaf_s.aln runs this leaf.
       (cons "lib/touch/" (list "am_ios_leaf_s.aln"))
       ;; Runs the compiler on the iOS host of ext/touch/ios.
@@ -75,6 +92,8 @@
         (list "account.aln" "desktop_host.aln" "dev_server.aln" "devtools.aln" "native_project.aln" "offline_sync.aln" "web_bundle.aln"
               "web_bundle_lex.aln"))
       (cons "lib/touch/pack_mods/" (list "apk_check.aln"))
+      ;; The Typed Alien-S JNI bridge build helper: developer-machine build orchestration, not phone code.
+      (cons "lib/touch/jni_mods/" (list "jni_bridge_build.aln"))
       ;; The reference engine on the values of the Alien runtime, which holds no address of the C heap.
       (cons "lib/touch/reconcile_mods/"
         (list "reconcile.aln" "reconcile_dryrun.aln" "reconcile_props.aln" "reconcile_wire.aln"))

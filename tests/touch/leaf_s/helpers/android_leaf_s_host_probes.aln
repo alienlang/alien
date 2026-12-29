@@ -5,13 +5,16 @@
   (import helpers.host_probe_mods.commit :as commit)
   (import helpers.host_probe_mods.stale :as stale)
   (export build-leaf-so jni-clean replace-once check-probe host-probe-java turn-probe-java turn-host-mutants
-          commit-probe-java commit-host-mutants stale-probe-java check-stale-leaf stale-op-probe)
+          commit-probe-java commit-host-mutants stale-probe-java check-stale-leaf stale-op-probe objcopy-tool)
 
   ;; Link the generated wrappers + host leaf into dir/libalien_touch_jni.so (the production DSO name); the JNI
   ;; plan leaf is compiled for host target htgt.
   (def build-leaf-so ((cc str) (jh str) (root str) (jc str) (obj str) (dir str) (htgt str) (extra (list str)))
-                     -> (tuple i64 str str) (!fs !exec)
+                     -> (tuple i64 str str) (!io !fs !exec)
     (common/build-leaf-so cc jh root jc obj dir htgt extra))
+
+  ;; The objcopy the fake-runtime probes need, or "" when neither is on PATH.
+  (def objcopy-tool () -> str !exec (common/objcopy-tool))
 
   ;; 1 iff every -Xcheck:jni WARNING line in ls is the JDK 8 launcher's own CallStaticObjectMethod notice.
   (def jni-clean ((ls (list str))) -> bool

@@ -34,4 +34,4 @@
       (set! i (+ i 1))))
   (return (call-leaf unstage v)))
 
-;; Delta and effect entries live in bridge_arrays.als: only the bridge program links am_jni_bridge.c.
+;; Delta and effect entries live in bridge_arrays.als: only the bridge program links the Typed Alien-S bridge modules.

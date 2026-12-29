@@ -8,6 +8,8 @@
   (import android_leaf_s_helpers :as alh)
   (import android_apk_fixture :as af)
   (import android_cases.common :only (chain-ok! gate! log-ok* log-skip log-fail missing-needles))
+  (import helpers.jni_case_cases :as case)
+  (import touch.jni_bridge_build :as jb)
   (export check-source-bridge run-cli-checks check-cmake-prebuilt)
 
   ;; Text of top-level `(def- name ...)` form in src up to the next top-level def, plus section-table needle audit.
@@ -25,7 +27,7 @@
     (let* ((cli (read-file (sh/path-join root "examples/touch/touch_cli.aln")))
            (helper (def-body cli "android-host-leaf")) (apk (def-body cli "apk-native"))
            (studio (def-body cli "pack-android"))
-           (at-link (string-find apk "\"ext/touch/android/am_jni_bridge.c\"" 0))
+           (at-link (string-find apk "(bobjs (jb/bridge-objs-or-nil" 0))
            (link (if (< at-link 0) "" (sub apk at-link (len apk))))
            (call "(android-host-leaf alien host-o bridge t)")
            (miss (missing-in-sections
@@ -39,10 +41,17 @@
                                          "\"-ffunction-sections\"" "\"-fvisibility=hidden\"" "\"-Wl,--gc-sections\""
                                          "(android-jni-map t)" "(strip-release-lib cc lib dir)"))
                          (cons (def-body cli "build-apk") (list "aarch64-linux-android29-clang"))
-                         (cons link (list "am_jni_bridge.c\" bridge" " sdk-o host-o " " anim-o "))
+                         (cons link (list "\"pulse_feed\"" "(if (null bobjs) nil bobjs)" "(list bridge" " sdk-o host-o " " anim-o "))
                          (cons studio (list "lib/touch/am_jni_leaf_s.aln" "(android-host-leaf alien host-o bridge-o nil)"
                                             "/alien_touch_runtime/am_android_leaf_s_android_arm64.o \""
-                                            "/alien_touch_runtime/am_touch_jni_host_android_arm64.o \""))))))
+                                            "/alien_touch_runtime/am_touch_jni_host_android_arm64.o \""
+                                            "(pack-bridge-specs)" "(pack-bridge-objects rt-dir)"))
+                         (cons (def-body cli "pack-bridge-objects")
+                               (list "sh/with-temp-dir" "\"aot_rel\" \"none\"" "jb/bridge-objs-or-nil"
+                                     "(leaf-outputs-safe? rt-dir" "publish-bridge-objects"))
+                         (cons (def-body cli "publish-bridge-objects") (list "safe-copy-file"))
+                         (cons (def-body cli "pack-bridge-specs")
+                               (list "\"am_jni_core_s\"" "\"am_jni_plan_s\"" "\"am_jni_mode_rel\"" "\"am_jni_embed_on\""))))))
       (gate! (and (null miss) (not (equal helper "")))
              "(touch_cli wiring: android-apk + Studio export link host leaf + JNI)"
              (cat "test_android_leaf_s touch_cli wiring missing: " (if (null miss) "android-host-leaf" (car miss))))))
@@ -305,11 +314,13 @@
       (and (> (count-needle cc "\"command\":" 0 0) 0)
            (= (count-needle cc " -mno-outline-atomics " 0 0) (count-needle cc "\"command\":" 0 0)))))
 
-  ;; Compile examples/touch/touch_cli.aln once per packaging run; "" (with an
-  ;; explicit [FAIL]) when the shared CLI does not build.
-  (def- prebuild-touch-cli ((wd str)) -> str (!io !exec !fs-ro)
+  ;; Compile examples/touch/touch_cli.aln once per packaging run, naming every checkout path through the
+  ;; resolved root so the caller's directory doesn't matter; "" (with an explicit [FAIL]) when it doesn't build.
+  (def- prebuild-touch-cli ((root str) (wd str)) -> str (!io !exec !fs-ro)
     (let* ((bin (sh/path-join wd "touch-cli-bin"))
-           (r (sh/exec-cmd (list "timeout" "120" "build/alien" "--lib-dir" "lib" "-O2" "--file" "examples/touch/touch_cli.aln" "--bin" bin) "")))
+           (r (sh/exec-timeout 120 nil
+                (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "-O2"
+                      "--file" (sh/path-join root "examples/touch/touch_cli.aln") "--bin" bin) "")))
       (if (and (= (at r 0) 0) (sh/file-p bin)) bin
         (progn (print-err (cat "[FAIL] test_android_leaf_s touch_cli prebuild (rc=" (str (at r 0)) "): " (at r 2))) ""))))
 
@@ -387,6 +398,22 @@
                                (check-exports re so nil "Studio CMake wiring + live AArch64 JNI object and host leaf")
                                (check-real-link "generated Studio CMake" wd (cmake-link-args cm (cat main "/cpp"))
                                                 (cat main "/cpp/alientouch.map") nil "")))))))))
+
+  ;; A bridge object planted as a symlink in the package must refuse the whole
+  ;; pack with its target untouched; the finished objects only arrive from
+  ;; private scratch through the no-follow atomic write.
+  (def- check-studio-symlink ((bin str) (root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((out (sh/path-join wd "studio-link"))
+           (rt (sh/path-join out "android/src/main/jni/alien_touch_runtime"))
+           (victim (sh/path-join wd "studio-victim"))
+           (_ (sh/mkdir-p rt)) (_ (write-file victim "victim\n"))
+           (_ (sh/exec-cmd (list "ln" "-s" victim (sh/path-join rt "am_jni_core_s.o")) ""))
+           (pk (run-cli bin root (list "pack" "examples/touch/pulse_feed.aln" "--target" "android" "--out" out
+                                   "--name" "LeafWire"))))
+      (gate! (and (not (= (at pk 0) 0)) (equal (read-file victim) "victim\n")
+                  (not (sh/file-p (sh/path-join rt "am_jni_jni_s.o"))))
+             "(Studio pack: symlinked bridge object refused, target untouched)"
+             (cat "test_android_leaf_s Studio symlink pack: " (str (at pk 0)) "\n" (at pk 1) (at pk 2)))))
 
   ;; Android hosted --lib objects register fork handlers only through __register_atfork, never pthread_atfork.
   ;; Keep exact import names so pthread_atfork, unexpected imports/exports and lookalikes stay refused.
@@ -900,40 +927,467 @@
 
   ;; touch_cli wiring gate: export audit table, source wiring, Studio CMake probe, and the SDK-gated APK link.
   (def run-cli-checks ((root str) (wd str) (re str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((bin (prebuild-touch-cli wd)))
+    (let ((bin (prebuild-touch-cli root wd)))
       (if (equal bin "") (log-fail "test_android_leaf_s touch_cli prebuild failed")
         (chain-ok! (check-publish-operation-parser) (check-export-audit-cases) (check-studio-symbol-cases) (check-cli-wiring root)
-               (check-studio-export bin root wd re) (check-studio-cmake-abi wd) (check-fake-apk bin root wd) (check-apk-jar wd)
-               (check-apk-export bin root wd re)))))
+               (check-studio-export bin root wd re) (check-studio-symlink bin root wd) (check-studio-cmake-abi wd)
+               (check-fake-apk bin root wd) (check-apk-jar wd) (check-apk-export bin root wd re)))))
 
-  ;; Empty placeholder file wd/name for a prebuilt CMake input; returns `-D<var>=<path>`, plus leaf-obj table builder.
-  (def- prebuilt-arg ((wd str) (var str) (name str)) -> str !fs
-    (let ((p (sh/path-join wd name))) (progn (write-file p "") (cat "-D" var "=" p))))
+  ;; A minimal ELF64 ET_REL header for machine, so the SDK's prebuilt check sees
+  ;; the same shape a real object carries without compiling one per leg.
+  (def- elf-header ((machine i64)) -> str
+    (let ((z (bytes-byte 0)))
+      (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1)
+           z z z z z z z z z (bytes-byte 1) z (bytes-byte (mod machine 256)) (bytes-byte (/ machine 256))
+           (elf-zeros 44))))
+  (def- elf-zeros ((n i64)) -> str
+    (cond ((= n 0) "") ((= n 1) (bytes-byte 0))
+          (t (let ((h (elf-zeros (/ n 2)))) (cat h h (if (= (mod n 2) 1) (bytes-byte 0) ""))))))
 
-  (def- prebuilt-leaf-objs ((wd str) (ks (list (pair str str))) (acc (list str))) -> (list str) !fs
+  ;; Prebuilt placeholder wd/name for machine; returns `-D<var>=<path>`.
+  (def- prebuilt-arg ((wd str) (machine i64) (var str) (name str)) -> str !fs
+    (let ((p (sh/path-join wd name))) (progn (write-file p (elf-header machine)) (cat "-D" var "=" p))))
+
+  (def- prebuilt-leaf-objs ((wd str) (machine i64) (ks (list (pair str str))) (acc (list str))) -> (list str) !fs
     (if (null ks) (reverse acc)
       (let ((k (car ks)))
-        (prebuilt-leaf-objs wd (cdr ks)
-          (cons (prebuilt-arg wd (cat "ALIEN_TOUCH_" (car k) "_LEAF_OBJ") (cat "am_" (cdr k) "_leaf_s.o")) acc)))))
+        (prebuilt-leaf-objs wd machine (cdr ks)
+          (cons (prebuilt-arg wd machine (cat "ALIEN_TOUCH_" (car k) "_LEAF_OBJ") (cat "am_" (cdr k) "_leaf_s.o")) acc)))))
+
+  ;; End of a definition name starting at i.
+  (def- def-name-end ((src str) (i i64)) -> i64
+    (if (or (>= i (len src)) (= (byte src i) 32) (= (byte src i) 10) (= (byte src i) 9)
+            (= (byte src i) 40) (= (byte src i) 41))
+      i
+      (def-name-end src (+ i 1))))
+
+  ;; Public definitions of a checked-in bridge source. They sit at the start of a
+  ;; line in the usual layout; the renamer's own lexical scan, not this fixture
+  ;; reader, is what has to survive stranger layouts.
+  (def- source-defs ((src str) (from i64) (acc (list str))) -> (list str)
+    (let ((i (string-find src "(def " from)))
+      (if (< i 0) (reverse acc)
+        (let* ((start (+ i 5)) (end (def-name-end src start)))
+          (source-defs src end (cons (sub src start end) acc))))))
+  (def- defs-of ((root str) (stem str)) -> (list str) !fs-ro
+    (source-defs (read-file (cat root "/ext/touch/android/" stem ".als")) 0 nil))
+
+  ;; Prebuilt bridge objects with a real symbol table: each module's own
+  ;; definitions, read from its source, defined as globals. The SDK must accept
+  ;; exactly these, which also proves its table names no phantom symbol and puts
+  ;; no export in the wrong module.
+  (def- prebuilt-bridge-objs ((root str) (wd str) (machine i64) (ks (list (pair str str))) (acc (list str)))
+    -> (list str) (!fs !fs-ro)
+    (if (null ks) (reverse acc)
+      (let* ((k (car ks)) (p (sh/path-join wd (cat (cdr k) ".o")))
+             (_ (write-file p (case/symbol-object machine (defs-of root (cdr k)) 1 18 0 6 0 16))))
+        (prebuilt-bridge-objs root wd machine (cdr ks)
+          (cons (cat "-DALIEN_TOUCH_" (car k) "_OBJ=" p) acc)))))
+
+  ;; Every prebuilt input of a default (dev, no embed) configure for one machine,
+  ;; with no Alien compiler or runner anywhere in sight.
+  (def- prebuilt-full ((root str) (wd str) (cm str) (pd str) (machine i64)) -> (list str) (!fs !fs-ro)
+    (append (list cm "-S" (sh/path-join root "ext/touch/android/sdk")
+                  (cat "-DALIEN_COMPILER=" (sh/path-join wd "missing/alien"))
+                  (cat "-DALIEN_RUNNER=" (sh/path-join wd "missing/alien-run"))
+                  (let ((p (sh/path-join pd "am_touch_jni_bridge.o")))
+                    (progn (write-file p (case/symbol-object machine (hosted-names root) 1 18 0 6 0 16))
+                           (cat "-DALIEN_TOUCH_JNI_BRIDGE_OBJ=" p)))
+                  (prebuilt-arg pd machine "ALIEN_TOUCH_RT_LEAF_OBJ" "am_rt_leaf_s.o")
+                  (prebuilt-arg pd machine "ALIEN_TOUCH_AMBS_STREAM_OBJ" "am_ambp_stream.o")
+                  (prebuilt-arg pd machine "ALIEN_TOUCH_ANIM_ABI_OBJ" "am_anim_abi.o")
+                  (prebuilt-arg pd machine "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")
+                  (prebuilt-arg pd machine "ALIEN_TOUCH_RELOAD_OBJ" "am_reload_s.o"))
+            (append (prebuilt-leaf-objs pd machine
+                      (list (cons "JNI" "jni") (cons "SDK" "sdk") (cons "CORE" "core")
+                            (cons "CORE_AOT" "core_aot") (cons "LAYOUT" "layout")
+                            (cons "RECONCILE" "reconcile") (cons "RUNTIME" "runtime") (cons "VM" "vm") (cons "CODEC" "codec")
+                            (cons "CORE_RELOAD" "core_reload") (cons "RELOAD" "reload")) nil)
+                    (prebuilt-bridge-objs root pd machine
+                      (list (cons "JNI_CORE" "am_jni_core_s") (cons "JNI_XFER" "am_jni_jni_s") (cons "JNI_FINISH" "am_jni_finish_s")
+                            (cons "JNI_PLAN" "am_jni_plan_s") (cons "JNI_NATIVE" "am_jni_bridge_s") (cons "JNI_V2" "am_jni_v2_s")
+                            (cons "JNI_V2CALL" "am_jni_v2call_s") (cons "JNI_SLAB" "am_jni_slab_s") (cons "JNI_LOAD" "am_jni_load_s")
+                            (cons "JNI_AOTREG" "am_jni_aotreg_s") (cons "JNI_RELOAD" "am_jni_reload_s") (cons "JNI_DEV" "am_jni_dev_s")
+                            (cons "JNI_MODE_DEV" "am_jni_mode_dev") (cons "JNI_EMBED_OFF" "am_jni_embed_off")) nil))))
+
+  ;; Args without the one defining var (a -DVAR=path flag), for fail-closed legs.
+  (def- drop-var ((args (list str)) (var str)) -> (list str)
+    (cond
+      ((null args) nil)
+      ((s/starts-with (car args) (cat "-D" var "="))
+       (drop-var (cdr args) var))
+      (t (cons (car args) (drop-var (cdr args) var)))))
+
+  ;; Args without any of these defining vars.
+  (def- drop-vars ((args (list str)) (vars (list str))) -> (list str)
+    (if (null vars) args (drop-vars (drop-var args (car vars)) (cdr vars))))
+
+  ;; Whether the SDK's symbol table lists name as a whole word, so nativeCreate
+  ;; can't hide behind nativeCreateWithTier.
+  (def- listed? ((cm str) (name str)) -> bool
+    (or (s/contains cm (cat name " ")) (s/contains cm (cat name "\n")) (s/contains cm (cat name ")"))))
+  (def- first-unlisted ((cm str) (names (list str))) -> str
+    (cond ((null names) "")
+          ((listed? cm (car names)) (first-unlisted cm (cdr names)))
+          (t (car names))))
+
+  ;; Exact-case names of the case file, and every checked-in bridge definition.
+  (def- case-names ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines) (reverse acc)
+      (let ((eq (string-find (car lines) "=" 0)))
+        (case-names (cdr lines)
+                    (if (< eq 0) acc (cons (sub (car lines) (+ eq 1) (len (car lines))) acc))))))
+  (def- bridge-stems () -> (list str)
+    (list "am_jni_core_s" "am_jni_jni_s" "am_jni_finish_s" "am_jni_plan_s" "am_jni_bridge_s" "am_jni_v2_s"
+          "am_jni_v2call_s" "am_jni_slab_s" "am_jni_load_s" "am_jni_aotreg_s" "am_jni_reload_s" "am_jni_dev_s"
+          "am_jni_mode_dev" "am_jni_mode_rel" "am_jni_mode_aot" "am_jni_embed_off" "am_jni_embed_on"
+          "am_jni_embed_on_demo"))
+  (def- all-defs ((root str) (stems (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null stems) acc (all-defs root (cdr stems) (append acc (defs-of root (car stems))))))
+
+  ;; Java_ names a hosted JNI source exports to C, for the exact linker script.
+  (def- export-c-names ((src str) (from i64) (acc (list str))) -> (list str)
+    (let ((i (string-find src "(export-c \"" from)))
+      (if (< i 0) (reverse acc)
+        (let* ((start (+ i 11)) (end (string-find src "\"" start)) (name (sub src start end)))
+          (export-c-names src end (if (s/starts-with name "Java_") (cons name acc) acc))))))
+
+  ;; The hosted JNI object's entry points, read from its two sources.
+  (def- hosted-names ((root str)) -> (list str) !fs-ro
+    (append (export-c-names (read-file (cat root "/ext/touch/android/am_touch_jni_host.aln")) 0 nil)
+            (export-c-names (read-file (cat root "/ext/touch/android/am_touch_jni_sdk.aln")) 0 nil)))
+
+  ;; The Java_ names among names, and the complete sorted public set of a mode:
+  ;; its bridge modules' entry points, the hosted names, and the registry when
+  ;; that mode links it.
+  (def- java-names ((names (list str)) (acc (list str))) -> (list str)
+    (if (null names) (reverse acc)
+      (java-names (cdr names) (if (s/starts-with (car names) "Java_") (cons (car names) acc) acc))))
+  (def- mode-exports ((root str) (stems (list str)) (registry bool)) -> (list str) !fs-ro
+    (s/sort-strings (append (append (java-names (all-defs root stems nil) nil) (hosted-names root))
+                            (if registry (list "am_jni_register_aot_vtable") nil))))
+
+  ;; Complete sorted public set of a generated linker script, or nil unless the
+  ;; exact-list block consumes the whole trimmed file. A wildcard reads as one
+  ;; name and simply won't match; stray text on either side won't parse at all.
+  (def- map-names ((text str)) -> (list str)
+    (let* ((t (s/trim text)) (head "{ global: ") (tail "; local: *; };"))
+      (if (or (not (s/starts-with t head)) (not (s/ends-with t tail))
+              (<= (len t) (+ (len head) (len tail))))
+        nil
+        (s/sort-strings (s/split-str (sub t (len head) (- (len t) (len tail))) "; ")))))
+
+  ;; "" when the SDK's prebuilt table still names every case-file export and every
+  ;; bridge definition, plus the hosted names in its linker script. The configure
+  ;; legs cover the other direction, because an
+  ;; object built from the sources can't satisfy a phantom or misplaced name.
+  (def- expected-table-diag ((root str)) -> str !fs-ro
+    (let* ((cm (read-file (cat root "/ext/touch/android/sdk/CMakeLists.txt")))
+           (miss (first-unlisted cm (append (case-names (s/split-lines
+                                              (read-file (cat root "/ext/touch/android/jni_export_case.txt"))) nil)
+                                            (append (all-defs root (bridge-stems) nil)
+                                                    (hosted-names root))))))
+      (if (equal miss "") "" (cat "the SDK prebuilt table doesn't list " miss))))
+
+  ;; Compile one real bridge module that needs no layout join, restoring its case
+  ;; unless restore is nil (the raw object is then the fixture). Returns its path.
+  (def- compile-bridge-one ((root str) (dir str) (target str) (stem str) (flags (list str)) (restore bool)) -> str (!io !exec)
+    (let* ((src (cat root "/ext/touch/android/" stem ".als"))
+           (raw (cat dir "/" stem ".raw.o"))
+           (obj (cat dir "/" stem ".o"))
+           (c (sh/exec-cmd (append (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" target
+                                         "-O2" "--verify-ir")
+                                   (append flags (list "--file" src "--out-obj" raw))) "")))
+      (cond
+        ((not (= (at c 0) 0))
+         (error (cat "bridge fixture compile (" stem "): " (at c 2))))
+        ((not restore) raw)
+        (t
+         (let ((r (sh/exec-cmd (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                                     (cat root "/ext/touch/android/rename_jni_case.aln")
+                                     (cat root "/ext/touch/android") raw obj "--expect-src" src) "")))
+           (if (= (at r 0) 0) obj (error (cat "bridge fixture rename (" stem "): " (at r 2)))))))))
+
+  ;; -DALIEN_TOUCH_<KEY>_OBJ=<dir>/<stem>.o for each pair.
+  (def- object-args ((dir str) (ks (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null ks) (reverse acc)
+      (object-args dir (cdr ks)
+                   (cons (cat "-DALIEN_TOUCH_" (car (car ks)) "_OBJ=" dir "/" (cdr (car ks)) ".o") acc))))
+
+  ;; One configure leg and its verdicts.
+  (def- configure ((args (list str)) (wd str) (name str) (extra (list str))) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (append args (append (list "-B" (sh/path-join wd name)) extra)) ""))
+  (def- refused? ((r (tuple i64 str str)) (needle str)) -> bool
+    (and (not (= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) needle)))
+
+  ;; The strtab-nul legs: "" when configure refuses a plan object whose string table is missing
+  ;; its leading or its trailing NUL, else what configure said. No referenced name reaches
+  ;; either byte, and the parser's fast paths skip the null symbol outright, so these pass
+  ;; only when the table's boundaries are checked in their own right.
+  (def- strtab-nul-diag ((root str) (wd str) (dir str) (full (list str)) (host i64)) -> str (!fs !fs-ro !exec)
+    (let* ((plan (case/symbol-object host (defs-of root "am_jni_plan_s") 1 18 0 6 0 16))
+           (args (drop-var full "ALIEN_TOUCH_JNI_PLAN_OBJ"))
+           (_ (write-file (cat dir "/plan-strtab-nul-leading.o") (case/break-strtab-nul plan t)))
+           (leading (configure args wd "cmake-strtab-nul-leading"
+                      (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-strtab-nul-leading.o"))))
+           (_ (write-file (cat dir "/plan-strtab-nul-trailing.o") (case/break-strtab-nul plan nil)))
+           (trailing (configure args wd "cmake-strtab-nul-trailing"
+                       (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-strtab-nul-trailing.o"))))
+           (needle "doesn't start and end"))
+      (if (and (refused? leading needle) (refused? trailing needle)) ""
+        (cat "strtab-nul leading/trailing was accepted or refused for another reason:\n"
+             (at leading 1) (at leading 2) (at trailing 1) (at trailing 2)))))
+
+  ;; The parser hardening legs: "" when configure holds every boundary the symbol check owes,
+  ;; else what configure said. Ambient cache variables named like the parser's own marks can't
+  ;; allow an extra export or invent a found one, a weak or local Java_ name doesn't count as a
+  ;; definition, duplicate symbol tables refuse outright, and the embed alias stops at 64 bytes,
+  ;; with an alias of exactly that length still configuring.
+  (def- cmake-hardening-diag ((root str) (wd str) (dir str) (full (list str)) (host i64)) -> str (!fs !fs-ro !exec)
+    (let* ((names (defs-of root "am_jni_plan_s")) (plan (car names))
+           (extra-name "Java_com_alien_touch_AlienJniBridge_nativeHotReload")
+           (args (drop-var full "ALIEN_TOUCH_JNI_PLAN_OBJ"))
+           (_ (write-file (cat dir "/plan-ambient-extra.o")
+                          (case/symbol-object host (append names (list extra-name)) 1 18 0 6 0 16)))
+           (ambient-public (configure args wd "cmake-ambient-public"
+                             (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-ambient-extra.o")
+                                   (cat "-D_public_" (s/bytes-to-hex extra-name) "=1"))))
+           (_ (write-file (cat dir "/plan-ambient-undef.o")
+                          (case/symbol-object host names 0 18 0 6 0 16)))
+           (ambient-found (configure args wd "cmake-ambient-found"
+                            (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-ambient-undef.o")
+                                  (cat "-D_found_" (s/bytes-to-hex plan) "=1"))))
+           (_ (write-file (cat dir "/plan-weak.o") (case/symbol-object host names 1 34 0 6 0 16)))
+           (weak (configure args wd "cmake-weak"
+                   (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-weak.o"))))
+           (_ (write-file (cat dir "/plan-local.o") (case/symbol-object host names 1 2 0 6 0 16)))
+           (local (configure args wd "cmake-local"
+                    (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-local.o"))))
+           (_ (write-file (cat dir "/plan-duplicate-symtab.o")
+                          (case/duplicate-symtab (case/symbol-object host names 1 18 0 6 0 16))))
+           (duplicate (configure args wd "cmake-duplicate-symtab"
+                        (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-duplicate-symtab.o"))))
+           (alias (s/repeat "a" 64))
+           (_ (write-file (cat dir "/embed-alias-64.o")
+                          (case/symbol-object host
+                            (list "am_jni_b_embed_vt" "am_jni_b_embed_alias"
+                                  (cat "am_jni_variant_embed_on_gen_" (s/bytes-to-hex alias)))
+                            1 18 0 6 0 16)))
+           (alias-ok (configure (drop-var full "ALIEN_TOUCH_JNI_EMBED_OFF_OBJ") wd "cmake-alias-64"
+                       (list "-DALIEN_TOUCH_EMBED_AOT=ON" (cat "-DALIEN_TOUCH_EMBED_AOT_NAME=" alias)
+                             (cat "-DALIEN_TOUCH_JNI_EMBED_ON_GEN_OBJ=" dir "/embed-alias-64.o"))))
+           (alias-long (configure full wd "cmake-alias-65"
+                         (list "-DALIEN_TOUCH_EMBED_AOT=ON"
+                               (cat "-DALIEN_TOUCH_EMBED_AOT_NAME=" (s/repeat "a" 65))))))
+      (if (and (refused? ambient-public "unexpected public symbol")
+               (refused? ambient-found "doesn't define")
+               (refused? weak "isn't a default-visible")
+               (refused? local "isn't a default-visible")
+               (refused? duplicate "more than one .symtab")
+               (= (at alias-ok 0) 0)
+               (refused? alias-long "alias limit is 64")) ""
+        (cat "ambient-cache, weak/local Java_, duplicate .symtab or alias-limit leg went wrong:\n"
+             (at ambient-public 1) (at ambient-public 2) (at ambient-found 1) (at ambient-found 2)
+             (at weak 1) (at weak 2) (at local 1) (at local 2) (at duplicate 1) (at duplicate 2)
+             (at alias-ok 1) (at alias-ok 2) (at alias-long 1) (at alias-long 2)))))
+
+  ;; Prebuilt bridge validation against real objects: a full case-restored AOT set
+  ;; with a generated alias configures, cache toggles ask for the new variant, the
+  ;; linker script names each mode's exact entry points, and raw, hidden,
+  ;; non-function, extra, wrong-module, undefined, retired-key, twin, string-table
+  ;; boundary, ambient-cache, weak/local, duplicate-table, and overlong-alias cases refuse.
+  (def- check-cmake-variants ((root str) (wd str) (cm str) (full (list str)) (host i64))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let ((diag (expected-table-diag root)))
+      (if (not (equal diag "")) (log-fail (cat "test_android_leaf_s " diag))
+        (let* ((dir (sh/path-join wd "real-bridge")) (_ (sh/mkdir-p dir))
+               (aot (sh/path-join wd "real-aot")) (_ (sh/mkdir-p aot))
+               (target (if (= host 183) "aarch64-linux" "x86-64-linux"))
+               (_built (jb/bridge-objs root aot target "aot" "alpha"))
+               (raw-plan (compile-bridge-one root dir target "am_jni_plan_s" (list "--allow-extern-c") nil))
+               (mode-dev (compile-bridge-one root dir target "am_jni_mode_dev" (list "--allow-extern-c") t))
+               (mode-rel (compile-bridge-one root dir target "am_jni_mode_rel" nil t))
+               (off (compile-bridge-one root dir target "am_jni_embed_off" nil t))
+               (vt (list "--allow-extern-object" "am_aot_vtable:72:8:linker"))
+               (on (compile-bridge-one root dir target "am_jni_embed_on" vt t))
+               (demo (compile-bridge-one root dir target "am_jni_embed_on_demo"
+                                         (cons "--allow-static-mut" vt) t))
+               (bridge-vars (list "ALIEN_TOUCH_JNI_CORE_OBJ" "ALIEN_TOUCH_JNI_XFER_OBJ" "ALIEN_TOUCH_JNI_FINISH_OBJ"
+                                  "ALIEN_TOUCH_JNI_PLAN_OBJ" "ALIEN_TOUCH_JNI_NATIVE_OBJ" "ALIEN_TOUCH_JNI_V2_OBJ"
+                                  "ALIEN_TOUCH_JNI_V2CALL_OBJ" "ALIEN_TOUCH_JNI_SLAB_OBJ" "ALIEN_TOUCH_JNI_LOAD_OBJ"
+                                  "ALIEN_TOUCH_JNI_AOTREG_OBJ" "ALIEN_TOUCH_JNI_RELOAD_OBJ" "ALIEN_TOUCH_JNI_DEV_OBJ"
+                                  "ALIEN_TOUCH_JNI_MODE_DEV_OBJ" "ALIEN_TOUCH_JNI_EMBED_OFF_OBJ"))
+               ;; Every bridge object here is the real case-restored one, generated alias included.
+               (real-aot (configure (drop-vars full bridge-vars) wd "cmake-real-aot"
+                           (append (list "-DALIEN_TOUCH_AOT_ONLY=ON" "-DALIEN_TOUCH_EMBED_AOT=ON"
+                                         "-DALIEN_TOUCH_EMBED_AOT_NAME=alpha")
+                                   (object-args aot (list (cons "JNI_CORE" "am_jni_core_s") (cons "JNI_XFER" "am_jni_jni_s")
+                                                          (cons "JNI_FINISH" "am_jni_finish_s") (cons "JNI_PLAN" "am_jni_plan_s")
+                                                          (cons "JNI_NATIVE" "am_jni_bridge_s") (cons "JNI_V2" "am_jni_v2_s")
+                                                          (cons "JNI_V2CALL" "am_jni_v2call_s") (cons "JNI_SLAB" "am_jni_slab_s")
+                                                          (cons "JNI_MODE_AOT" "am_jni_mode_aot")
+                                                          (cons "JNI_EMBED_ON_GEN" "am_jni_embed_on_gen")) nil))))
+               (demo-ok (configure (drop-var full "ALIEN_TOUCH_JNI_EMBED_OFF_OBJ") wd "cmake-demo"
+                          (list "-DALIEN_TOUCH_EMBED_AOT=ON" "-DALIEN_TOUCH_EMBED_AOT_NAME=demo"
+                                (cat "-DALIEN_TOUCH_JNI_EMBED_ON_DEMO_OBJ=" demo))))
+               ;; Toggling options in one build directory must ask for each new variant.
+               (sdk (list cm "-S" (sh/path-join root "ext/touch/android/sdk")))
+               (tgl (configure full wd "cmake-toggle" nil))
+               (dev-map (read-file (sh/path-join wd "cmake-toggle/alien_touch_jni.map")))
+               (wave3 (configure full wd "cmake-wave3" (list "-DALIEN_TOUCH_WAVE3_SHELL=ON")))
+               (tgl-rel (configure sdk wd "cmake-toggle" (list "-DALIEN_TOUCH_RELEASE=ON")))
+               (tgl-rel-ok (configure sdk wd "cmake-toggle" (list (cat "-DALIEN_TOUCH_JNI_MODE_RELEASE_OBJ=" mode-rel))))
+               (tgl-on (configure sdk wd "cmake-toggle" (list "-DALIEN_TOUCH_EMBED_AOT=ON")))
+               (tgl-on-ok (configure sdk wd "cmake-toggle" (list (cat "-DALIEN_TOUCH_JNI_EMBED_ON_OBJ=" on))))
+               (raw (configure (drop-var full "ALIEN_TOUCH_JNI_PLAN_OBJ") wd "cmake-raw"
+                      (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" raw-plan))))
+               (dev-rel (configure full wd "cmake-dev-rel"
+                          (list "-DALIEN_TOUCH_RELEASE=ON" (cat "-DALIEN_TOUCH_JNI_MODE_RELEASE_OBJ=" mode-dev))))
+               (off-on (configure full wd "cmake-off-on"
+                         (list "-DALIEN_TOUCH_EMBED_AOT=ON" (cat "-DALIEN_TOUCH_JNI_EMBED_ON_OBJ=" off))))
+               (beta (configure full wd "cmake-beta"
+                       (list "-DALIEN_TOUCH_EMBED_AOT=ON" "-DALIEN_TOUCH_EMBED_AOT_NAME=beta"
+                             (cat "-DALIEN_TOUCH_JNI_EMBED_ON_GEN_OBJ=" aot "/am_jni_embed_on_gen.o"))))
+               (on-demo (configure full wd "cmake-on-demo"
+                          (list "-DALIEN_TOUCH_EMBED_AOT=ON" "-DALIEN_TOUCH_EMBED_AOT_NAME=demo"
+                                (cat "-DALIEN_TOUCH_JNI_EMBED_ON_DEMO_OBJ=" on))))
+               (slab-core (configure (drop-var full "ALIEN_TOUCH_JNI_CORE_OBJ") wd "cmake-slab-core"
+                            (list (cat "-DALIEN_TOUCH_JNI_CORE_OBJ=" aot "/am_jni_slab_s.o"))))
+               (_ (write-file (cat dir "/plan-undef.o")
+                              (case/symbol-object host (defs-of root "am_jni_plan_s") 0 18 0 6 0 16)))
+               (undef (configure (drop-var full "ALIEN_TOUCH_JNI_PLAN_OBJ") wd "cmake-undef"
+                        (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-undef.o"))))
+               ;; Exact names the JVM still can't use, and a plan object smuggling a
+               ;; dev export the wildcard script would once have made public.
+               (_ (write-file (cat dir "/plan-hidden.o")
+                              (case/symbol-object host (defs-of root "am_jni_plan_s") 1 18 2 6 0 16)))
+               (hidden (configure (drop-var full "ALIEN_TOUCH_JNI_PLAN_OBJ") wd "cmake-hidden"
+                         (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-hidden.o"))))
+               (_ (write-file (cat dir "/plan-object.o")
+                              (case/symbol-object host (defs-of root "am_jni_plan_s") 1 17 0 6 0 16)))
+               (nonfunc (configure (drop-var full "ALIEN_TOUCH_JNI_PLAN_OBJ") wd "cmake-object"
+                          (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-object.o"))))
+               (_ (write-file (cat dir "/plan-extra.o")
+                              (case/symbol-object host
+                                (append (defs-of root "am_jni_plan_s")
+                                        (list "Java_com_alien_touch_AlienJniBridge_nativeHotReload")) 1 18 0 6 0 16)))
+               (extra (configure (drop-var full "ALIEN_TOUCH_JNI_PLAN_OBJ") wd "cmake-extra"
+                        (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-extra.o"))))
+               (_ (write-file (cat dir "/plan-data.o")
+                              (case/symbol-object host (defs-of root "am_jni_plan_s") 1 18 0 2 0 16)))
+               (nonexec (configure (drop-var full "ALIEN_TOUCH_JNI_PLAN_OBJ") wd "cmake-data"
+                          (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-data.o"))))
+               (_ (write-file (cat dir "/plan-oor.o")
+                              (case/symbol-object host (defs-of root "am_jni_plan_s") 1 18 0 6 16 16)))
+               (oor (configure (drop-var full "ALIEN_TOUCH_JNI_PLAN_OBJ") wd "cmake-oor"
+                      (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-oor.o"))))
+               ;; The hosted object gets the same treatment as a bridge module.
+               (_ (write-file (cat dir "/hosted-hidden.o")
+                              (case/symbol-object host (hosted-names root) 1 18 2 6 0 16)))
+               (hosted-hidden (configure (drop-var full "ALIEN_TOUCH_JNI_BRIDGE_OBJ") wd "cmake-hosted-hidden"
+                                (list (cat "-DALIEN_TOUCH_JNI_BRIDGE_OBJ=" dir "/hosted-hidden.o"))))
+               (_ (write-file (cat dir "/hosted-header.o") (elf-header host)))
+               (hosted-header (configure (drop-var full "ALIEN_TOUCH_JNI_BRIDGE_OBJ") wd "cmake-hosted-header"
+                                (list (cat "-DALIEN_TOUCH_JNI_BRIDGE_OBJ=" dir "/hosted-header.o"))))
+               (_ (write-file (cat dir "/plan-nonalloc.o")
+                              (case/symbol-object host (defs-of root "am_jni_plan_s") 1 18 0 4 0 16)))
+               (nonalloc (configure (drop-var full "ALIEN_TOUCH_JNI_PLAN_OBJ") wd "cmake-nonalloc"
+                           (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-nonalloc.o"))))
+               (_ (write-file (cat dir "/plan-truncated.o")
+                              (case/symbol-object host (defs-of root "am_jni_plan_s") 1 18 0 6 0 999999)))
+               (truncated (configure (drop-var full "ALIEN_TOUCH_JNI_PLAN_OBJ") wd "cmake-truncated"
+                            (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-truncated.o"))))
+               ;; A sound entry covers for none of these: a hidden duplicate of the
+               ;; plan name, a hidden registry, and a registry in the wrong module.
+               (_ (write-file (cat dir "/plan-dup.o")
+                              (case/hide-symbol
+                                (case/symbol-object host
+                                  (append (defs-of root "am_jni_plan_s") (defs-of root "am_jni_plan_s"))
+                                  1 18 0 6 0 16) 1)))
+               (dup (configure (drop-var full "ALIEN_TOUCH_JNI_PLAN_OBJ") wd "cmake-dup"
+                      (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-dup.o"))))
+               (_ (write-file (cat dir "/aotreg-hidden.o")
+                              (case/hide-symbol
+                                (case/symbol-object host (defs-of root "am_jni_aotreg_s") 1 18 0 6 0 16) 1)))
+               (reg-hidden (configure (drop-var full "ALIEN_TOUCH_JNI_AOTREG_OBJ") wd "cmake-reg-hidden"
+                             (list (cat "-DALIEN_TOUCH_JNI_AOTREG_OBJ=" dir "/aotreg-hidden.o"))))
+               (_ (write-file (cat dir "/plan-registry.o")
+                              (case/symbol-object host
+                                (append (defs-of root "am_jni_plan_s") (list "am_jni_register_aot_vtable"))
+                                1 18 0 6 0 16)))
+               (reg-extra (configure (drop-var full "ALIEN_TOUCH_JNI_PLAN_OBJ") wd "cmake-reg-extra"
+                            (list (cat "-DALIEN_TOUCH_JNI_PLAN_OBJ=" dir "/plan-registry.o"))))
+               (aot-map (read-file (sh/path-join wd "cmake-real-aot/alien_touch_jni.map")))
+               (rel-map (read-file (sh/path-join wd "cmake-toggle/alien_touch_jni.map")))
+               (wave3-map (read-file (sh/path-join wd "cmake-wave3/alien_touch_jni.map")))
+               (retired (configure full wd "cmake-retired" (list (cat "-DALIEN_TOUCH_JNI_MODE_OBJ=" mode-dev))))
+               (strtab-nul (strtab-nul-diag root wd dir full host))
+               (hardening (cmake-hardening-diag root wd dir full host)))
+          (cond
+            ((not (and (= (at real-aot 0) 0) (= (at demo-ok 0) 0)))
+             (log-fail (cat "test_android_leaf_s matching case-restored prebuilts must configure:\n"
+                            (at real-aot 1) (at real-aot 2) (at demo-ok 1) (at demo-ok 2))))
+            ((not (and (= (at tgl 0) 0) (refused? tgl-rel "ALIEN_TOUCH_JNI_MODE_RELEASE_OBJ")
+                       (= (at tgl-rel-ok 0) 0) (refused? tgl-on "ALIEN_TOUCH_JNI_EMBED_ON_OBJ")
+                       (= (at tgl-on-ok 0) 0)))
+             (log-fail (cat "test_android_leaf_s a mode or embed toggle mustn't reuse the cached twin:\n"
+                            (at tgl 2) (at tgl-rel 1) (at tgl-rel 2) (at tgl-rel-ok 2)
+                            (at tgl-on 1) (at tgl-on 2) (at tgl-on-ok 2))))
+            ((not (and (refused? raw "ALIEN_TOUCH_JNI_PLAN_OBJ") (refused? dev-rel "am_jni_variant_mode_rel")
+                       (refused? off-on "am_jni_variant_embed_on") (refused? beta "ALIEN_TOUCH_JNI_EMBED_ON_GEN_OBJ")
+                       (refused? on-demo "am_jni_variant_embed_on_demo") (refused? slab-core "ALIEN_TOUCH_JNI_CORE_OBJ")
+                       (refused? undef "Java_com_alien_touch_AmProtocol_plan")
+                       (refused? hidden "isn't a default-visible")
+                       (refused? nonfunc "isn't a default-visible")
+                       (refused? extra "unexpected public symbol")
+                       (refused? nonexec "outside executable code")
+                       (refused? oor "outside executable code")
+                       (refused? hosted-hidden "isn't a default-visible")
+                       (refused? hosted-header "ALIEN_TOUCH_JNI_BRIDGE_OBJ")
+                       (refused? nonalloc "outside executable code")
+                       (refused? truncated "outside executable code")
+                       (refused? dup "isn't a default-visible")
+                       (refused? reg-hidden "isn't a default-visible")
+                       (refused? reg-extra "unexpected public symbol")
+                       (refused? retired "ALIEN_TOUCH_JNI_MODE_OBJ is retired")
+                       (equal strtab-nul "") (equal hardening "")))
+             (log-fail (cat "test_android_leaf_s CMake must refuse raw, twin, wrong-module, undefined and retired prebuilts:\n"
+                            (at raw 2) (at dev-rel 2) (at off-on 2) (at beta 2) (at on-demo 2)
+                            (at slab-core 2) (at undef 2) (at hidden 2) (at nonfunc 2) (at extra 2)
+                            (at nonexec 2) (at oor 2) (at hosted-hidden 2) (at hosted-header 2)
+                            (at nonalloc 2) (at truncated 2) (at dup 2) (at reg-hidden 2) (at reg-extra 2)
+                            (at retired 2) strtab-nul hardening)))
+            ((not (and (= (at wave3 0) 0)
+                       (equal (map-names dev-map)
+                              (mode-exports root (list "am_jni_plan_s" "am_jni_bridge_s" "am_jni_v2_s"
+                                                       "am_jni_load_s" "am_jni_aotreg_s" "am_jni_dev_s") t))
+                       (equal (map-names rel-map)
+                              (mode-exports root (list "am_jni_plan_s" "am_jni_bridge_s" "am_jni_v2_s"
+                                                       "am_jni_load_s" "am_jni_aotreg_s") t))
+                       (equal (map-names aot-map)
+                              (mode-exports root (list "am_jni_plan_s" "am_jni_bridge_s" "am_jni_v2_s") nil))
+                       (equal (map-names wave3-map)
+                              (mode-exports root (list "am_jni_plan_s" "am_jni_bridge_s" "am_jni_v2_s"
+                                                       "am_jni_load_s" "am_jni_dev_s") nil))))
+             (log-fail (cat "test_android_leaf_s the linker script must name each mode's complete exact set:\n"
+                            (at wave3 2) dev-map rel-map aot-map wave3-map)))
+            (t (log-ok* (cat "prebuilt bridge symbols: real case-restored AOT and demo sets accepted, cache toggles "
+                             "ask for the new variant, exact linker scripts, raw, twin, strtab-nul and hardening cases refused"))))))))
 
   ;; Prebuilt-only CMake must configure without ALIEN_COMPILER and name any missing stream or JNI object.
   ;; Dropping only the runtime leaf must still ask for the compiler that would build it.
   (def check-cmake-prebuilt ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cm (alh/find-tool "cmake")))
       (if (null cm) (log-skip "(prebuilt-only CMake configure): cmake not found")
-        (let* ((pd (sh/path-join wd "prebuilt")) (_ (sh/mkdir-p pd))
-               (objs (prebuilt-leaf-objs pd
-                       (list (cons "JNI" "jni") (cons "SDK" "sdk") (cons "CORE" "core")
-                             (cons "CORE_AOT" "core_aot") (cons "LAYOUT" "layout")
-                             (cons "RECONCILE" "reconcile") (cons "RUNTIME" "runtime") (cons "VM" "vm") (cons "CODEC" "codec")
-                             (cons "CORE_RELOAD" "core_reload") (cons "RELOAD" "reload")) nil))
-               (rt (prebuilt-arg pd "ALIEN_TOUCH_RT_LEAF_OBJ" "am_rt_leaf_s.o"))
-               (bridge (prebuilt-arg pd "ALIEN_TOUCH_JNI_BRIDGE_OBJ" "am_touch_jni_bridge.o"))
+        (let* ((host (if (s/contains (at (sh/exec-cmd (list "uname" "-m") "") 1) "aarch64") 183 62))
+               (pd (sh/path-join wd "prebuilt")) (_ (sh/mkdir-p pd))
+               (pa (sh/path-join wd "prebuilt-arm")) (_ (sh/mkdir-p pa))
+               (px (sh/path-join wd "prebuilt-x86")) (_ (sh/mkdir-p px))
+               (full (prebuilt-full root wd cm pd host))
+               (full-arm (prebuilt-full root wd cm pa 183))
+               (full-x86 (prebuilt-full root wd cm px 62))
                ;; All prebuilt files but the value runtime, which also has to be built if only it is missing.
-               (but-rt (append (list cm "-S" (sh/path-join root "ext/touch/android/sdk") bridge)
-                             (append objs (list (prebuilt-arg pd "ALIEN_TOUCH_ANIM_ABI_OBJ" "am_anim_abi.o")
-                                                (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")
-                                                (prebuilt-arg pd "ALIEN_TOUCH_RELOAD_OBJ" "am_reload_s.o")))))
+               (but-rt (drop-var full "ALIEN_TOUCH_RT_LEAF_OBJ"))
                (no-alien (cat "-DALIEN_COMPILER=" (sh/path-join wd "missing/alien")))
                (rt-dir (sh/path-join wd "cmake-rt"))
                (rt-no (sh/exec-cmd (append but-rt (list "-B" (sh/path-join wd "cmake-rt-no") no-alien)) ""))
@@ -941,25 +1395,43 @@
                (rt-made (if (not (= (at rt-conf 0) 0)) rt-conf
                           ;; The top Makefile has no rule for the object of a custom command.
                           (sh/exec-cmd (list "make" "-C" rt-dir "-f" "CMakeFiles/alien_touch_jni.dir/build.make" "VERBOSE=1" "am_rt_leaf_s.o") "")))
-               (base (append (list cm "-S" (sh/path-join root "ext/touch/android/sdk") no-alien rt
-                                   (cat "-DALIEN_RUNNER=" (sh/path-join wd "missing/alien-run")))
-                             (append objs (list (prebuilt-arg pd "ALIEN_TOUCH_ANIM_ABI_OBJ" "am_anim_abi.o")
-                                                (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")
-                                                (prebuilt-arg pd "ALIEN_TOUCH_RELOAD_OBJ" "am_reload_s.o")))))
-               (stream (prebuilt-arg pd "ALIEN_TOUCH_AMBS_STREAM_OBJ" "am_ambp_stream.o"))
-               (full (append base (list stream bridge)))
                (ok (sh/exec-cmd (append full (list "-B" (sh/path-join wd "cmake-ok"))) ""))
                (tc (android-toolchain wd))
-               (arm (sh/path-join wd "cmake-arm64")) (ra (cmake-abi full "arm64-v8a" arm ""))
-               (x86 (sh/path-join wd "cmake-x86")) (rx (cmake-abi full "x86_64" x86 ""))
+               (arm (sh/path-join wd "cmake-arm64")) (ra (cmake-abi full-arm "arm64-v8a" arm ""))
+               (x86 (sh/path-join wd "cmake-x86")) (rx (cmake-abi full-x86 "x86_64" x86 ""))
                (barm (sh/path-join wd "cmake-builtin-arm64"))
-               (rb (if (equal tc "") ra (cmake-abi full "arm64-v8a" barm tc)))
+               (rb (if (equal tc "") ra (cmake-abi full-arm "arm64-v8a" barm tc)))
                (bx86 (sh/path-join wd "cmake-builtin-x86"))
-               (rbx (if (equal tc "") rx (cmake-abi full "x86_64" bx86 tc)))
-               (no (sh/exec-cmd (append base (list stream "-B" (sh/path-join wd "cmake-no"))) ""))
-               (no-stream (sh/exec-cmd (append base (list bridge "-B" (sh/path-join wd "cmake-no-stream"))) ""))
+               (rbx (if (equal tc "") rx (cmake-abi full-x86 "x86_64" bx86 tc)))
+               (no (sh/exec-cmd (append (drop-var full "ALIEN_TOUCH_JNI_BRIDGE_OBJ") (list "-B" (sh/path-join wd "cmake-no"))) ""))
+               (no-stream (sh/exec-cmd (append (drop-var full "ALIEN_TOUCH_AMBS_STREAM_OBJ") (list "-B" (sh/path-join wd "cmake-no-stream"))) ""))
                (mixed (sh/exec-cmd (append full (list "-B" (sh/path-join wd "cmake-mixed") "-DALIEN_TOUCH_RUNTIME_LEAF_OBJ=")) ""))
-               (old (sh/exec-cmd (append full (list "-B" (sh/path-join wd "cmake-old") "-DALIEN_TOUCH_ANIM_LEAF_OBJ=retired.o")) "")))
+               (no-core (sh/exec-cmd (append (drop-var full "ALIEN_TOUCH_JNI_CORE_OBJ") (list "-B" (sh/path-join wd "cmake-no-core"))) ""))
+               ;; Prebuilt inputs that aren't target-matched ELF64 objects must fail at configure.
+               (ghost (sh/exec-cmd (append (drop-var full "ALIEN_TOUCH_JNI_CORE_OBJ")
+                                           (list (cat "-DALIEN_TOUCH_JNI_CORE_OBJ=" (sh/path-join wd "missing-core.o"))
+                                                 "-B" (sh/path-join wd "cmake-ghost"))) ""))
+               (wrong (sh/exec-cmd (append (drop-var full "ALIEN_TOUCH_JNI_CORE_OBJ")
+                                           (list (cat "-DALIEN_TOUCH_JNI_CORE_OBJ="
+                                                      (sh/path-join (if (= host 183) px pa) "am_jni_core_s.o"))
+                                                 "-B" (sh/path-join wd "cmake-wrong"))) ""))
+               (_ (write-file (sh/path-join pd "not-elf.o") "not an object at all, but long enough to read a header from it......"))
+               (junk (sh/exec-cmd (append (drop-var full "ALIEN_TOUCH_JNI_CORE_OBJ")
+                                          (list (cat "-DALIEN_TOUCH_JNI_CORE_OBJ=" (sh/path-join pd "not-elf.o"))
+                                                "-B" (sh/path-join wd "cmake-junk"))) ""))
+               (_ (write-file (sh/path-join pd "empty.o") ""))
+               (empty (sh/exec-cmd (append (drop-var full "ALIEN_TOUCH_JNI_CORE_OBJ")
+                                           (list (cat "-DALIEN_TOUCH_JNI_CORE_OBJ=" (sh/path-join pd "empty.o"))
+                                                 "-B" (sh/path-join wd "cmake-empty"))) ""))
+               (old (sh/exec-cmd (append full (list "-B" (sh/path-join wd "cmake-old") "-DALIEN_TOUCH_ANIM_LEAF_OBJ=retired.o")) ""))
+               ;; A source configure must name every bridge input in its build rules:
+               ;; the layouts and their joiner, the renamer, the case file, every
+               ;; export source the renamer reads, and the library both scripts import.
+               (deps-dir (sh/path-join wd "cmake-deps"))
+               (deps-conf (sh/exec-cmd (list cm "-S" (sh/path-join root "ext/touch/android/sdk")
+                                             "-G" "Unix Makefiles" "-B" deps-dir) ""))
+               (rules (if (sh/file-p (sh/path-join deps-dir "CMakeFiles/alien_touch_jni.dir/build.make"))
+                        (read-file (sh/path-join deps-dir "CMakeFiles/alien_touch_jni.dir/build.make")) "")))
           (cond
             ((not (= (at ok 0) 0))
              (log-fail (cat "test_android_leaf_s prebuilt-only CMake configure:\n" (at ok 1) (at ok 2))))
@@ -969,6 +1441,15 @@
              (log-fail (cat "test_android_leaf_s CMake with every leaf but the runtime one must need ALIEN_COMPILER:\n" (at mixed 1) (at mixed 2))))
             ((or (= (at no-stream 0) 0) (not (s/contains (cat (at no-stream 1) (at no-stream 2)) "ALIEN_TOUCH_AMBS_STREAM_OBJ")))
              (log-fail (cat "test_android_leaf_s CMake without the AMBS object must fail closed:\n" (at no-stream 1) (at no-stream 2))))
+            ((or (= (at no-core 0) 0) (not (s/contains (cat (at no-core 1) (at no-core 2)) "ALIEN_TOUCH_JNI_CORE_OBJ")))
+             (log-fail (cat "test_android_leaf_s CMake without the bridge core object must fail closed:\n" (at no-core 1) (at no-core 2))))
+            ((not (and (not (= (at ghost 0) 0)) (not (= (at wrong 0) 0)) (not (= (at junk 0) 0)) (not (= (at empty 0) 0))
+                       (s/contains (cat (at ghost 1) (at ghost 2)) "ALIEN_TOUCH_JNI_CORE_OBJ")
+                       (s/contains (cat (at wrong 1) (at wrong 2)) "ALIEN_TOUCH_JNI_CORE_OBJ")
+                       (s/contains (cat (at junk 1) (at junk 2)) "ALIEN_TOUCH_JNI_CORE_OBJ")
+                       (s/contains (cat (at empty 1) (at empty 2)) "ALIEN_TOUCH_JNI_CORE_OBJ")))
+             (log-fail (cat "test_android_leaf_s CMake must refuse missing, wrong-machine, junk and empty prebuilts:\n"
+                            (at ghost 2) (at wrong 2) (at junk 2) (at empty 2))))
             ((or (= (at old 0) 0) (not (s/contains (at old 2) "ALIEN_TOUCH_ANIM_LEAF_OBJ is retired")))
              (log-fail (cat "test_android_leaf_s CMake must refuse the retired animation object:\n" (at old 1) (at old 2))))
             ((or (= (at rt-no 0) 0) (not (s/contains (at rt-no 2) "ALIEN_COMPILER not found")))
@@ -979,6 +1460,14 @@
                        (not (s/contains (compile-commands x86) " -mno-outline-atomics "))))
              (log-fail (cat "test_android_leaf_s SDK CMake -mno-outline-atomics must be Android arm64 only:\n"
                             (at ra 1) (at ra 2) (at rx 1) (at rx 2))))
+            ((not (and (= (at deps-conf 0) 0)
+                       (null (missing-needles rules
+                               (list "compile_layout.aln" "am_layouts.als" "layout_build.aln" "lib/sh.aln"
+                                     "rename_jni_case.aln" "jni_export_case.txt" "am_jni_plan_s.als"
+                                     "am_jni_bridge_s.als" "am_jni_load_s.als" "am_jni_aotreg_s.als"
+                                     "am_jni_dev_s.als" "am_jni_v2_s.als" "am_jni_core_s.raw.o")))))
+             (log-fail (cat "test_android_leaf_s SDK CMake dependencies aren't explicit:\n" (at deps-conf 1) (at deps-conf 2))))
+            ((< (check-cmake-variants root wd cm full host) 0) -1)
             ((equal tc "") (log-skip "(SDK CMake built-in Android ABI): clang or make not found"))
             ((not (and (= (at rb 0) 0) (flagged-commands-p barm) (= (at rbx 0) 0)
                        (not (s/contains (compile-commands bx86) " -mno-outline-atomics "))))
