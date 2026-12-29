@@ -1,4 +1,5 @@
-;;; Metal kernel payload, command planner, GPU qualification and the bridge that sequences every SDK call of ampk_metal.m.
+;;; Metal kernel payload, command planner, GPU qualification and the bridge that sequences the calls of
+;;; ampk_metal_host_s.als.
 
 (extern-blob metal-data)
 
@@ -43,7 +44,7 @@
   (r5_off u64) (r5_size u64) (slab_size u64) (per_thread_scratch u64)
   (kv_row_bytes u64) (kv_head_stride u64) (kv_side_stride u64) (kv_layer_stride u64))
 
-;; One dispatch, read by mtl_encode in ampk_metal.m, then the state of one command.
+;; One dispatch, read by ampk_metal_host_s.als, then the state of one command.
 (struct-layout MetalPacket
   (args M3OpArgs) (pipe u32) (gx u32) (gy u32) (tx u32) (weights u32) (aux u32))
 (struct-layout MetalLogits (quant M3OpArgs) (matmul M3OpArgs) (hdr M6LogitsHdr))
@@ -820,8 +821,8 @@
       ((= reason 5) 0x604)
       (t 0x704))))
 
-;; The record of one open, STEP, sample or close: ampk_mtl_run in ampk_metal.h. C sets pc and the inputs from model to
-;; token. The bridge asks for one operation at a time, with its words a to d. C runs it and calls again with the result
+;; The record of one open, STEP, sample or close. The host, ampk_metal_host_s.als, sets pc and the inputs from model to
+;; token. The bridge asks for one operation at a time, with its words a to d. The host runs it and calls again with the result
 ;; rc, leaving further results in got and got2. maps holds the CPU addresses of the three buffers in bufs. The bridge
 ;; owns the handles from lib to bufs until it releases them or the context takes over the device.
 (struct-layout MetalRun
@@ -844,7 +845,7 @@
   (roles (array u64 14)) (role_size (array u64 14)) (tier (array u64 5)) (first_op u32) (op_count u32)
   (speech (array u64 151)) (metal_ctx u64) (active u64) (stats (array u64 3)) (step_bytes u64) (tail (array u64 11)))
 
-;; Operations of ampk_metal.m, with their words and their result rc. Handles and addresses are words, and 0 is nil.
+;; Operations of ampk_metal_host_s.als, with their words and their result rc. Handles and addresses are words, and 0 is nil.
 ;;   0 finish with status a                       1 drain the autorelease pool
 ;;   2 write the footprint to a, or return 0      3 report that Metal objects are about to exist
 ;;   4 default device                             5 highest Apple family of device a, leaving its name in got
@@ -934,7 +935,7 @@
       ((= pc 8)
        (field-put! MetalRun lib s 0 rc)
        (return (values 10 (+ (sizeof MetalHost) (shl (call-leaf span-count m) 3)))))
-      ;; C passes the context as h from the next step on.
+      ;; The host passes the context as h from the next step on.
       (else
        (field-put! MetalRun host s 0 rc)
        (return (values 11 dev))))))

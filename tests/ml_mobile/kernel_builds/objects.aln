@@ -299,7 +299,7 @@
     (let* ((out (cat dir "/darwin-rule"))
            (r (sh/exec-cmd (list mk "-n" "HOST_OS=Darwin" "HOST_ARCH=arm64" "DARWIN_HOST=1" (cat "MLM_BUILD=" out)
                                  "-o" "build/alien" "-o" "build/alien-run" "-o" "build/alien-ir-verify" (cat out "/libampk.a")) ""))
-           (bad (first-found (at r 1) (list "ampk_metal_s" "ampk_metal.m" "ampk_apple" "ampk_metal " "build_metal"
+           (bad (first-found (at r 1) (list "ampk_metal_s" "ampk_metal_host" "ampk_apple" "ampk_metal " "build_metal"
                                             "AMPK_METAL_APPLE_STRONG" "-framework" "--emit-leaf-sigs"))))
       (cond
         ((or (not (fx= (at r 0) 0)) (not (s/contains (at r 1) "xa-mlm-metal-apple-src")))

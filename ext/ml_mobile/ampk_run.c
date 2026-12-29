@@ -611,7 +611,7 @@ RUN_MINSIZE int ampk_metal_exec_step(ampk_model *m, uint32_t p, uint32_t n, int 
 RUN_MINSIZE int ampk_metal_sample_argmax(ampk_model *m, int32_t *ot) { void *ctrl = ot ? mtl_begin_cmd(m, AMPK_MTL_CMD_ERR_SAMPLE) : NULL; return ctrl ? (int)ampk_mtl_sample_argmax(m, ctrl, ot) : AMPK_ERR_BACKEND; }
 void ampk_metal_close(ampk_model *m) { ampk_mtl_close(m); }
 #elif !defined(AMPK_METAL_APPLE_STRONG)
-__attribute__((weak)) int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *oc, ampk_err *e) { (void)m; (void)qe; if (oc) *oc = 0; return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "ampk_metal.m not linked"); }
+__attribute__((weak)) int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *oc, ampk_err *e) { (void)m; (void)qe; if (oc) *oc = 0; return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "ampk_metal_host_s.o not linked"); }
 __attribute__((weak)) int ampk_metal_exec_step(ampk_model *m, uint32_t p, uint32_t n, int rt) { (void)m; (void)p; (void)n; (void)rt; return AMPK_ERR_BACKEND; }
 __attribute__((weak)) int ampk_metal_sample_argmax(ampk_model *m, int32_t *ot) { (void)m; (void)ot; return AMPK_ERR_BACKEND; }
 __attribute__((weak)) void ampk_metal_close(ampk_model *m) { ampk_mtl_close(m); }

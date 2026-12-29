@@ -2,8 +2,9 @@
 
 (module devtools.ml_mobile_metal
   (import sh :as sh)
+  (import str :as s)
   (import ml_mobile.metal_kernels_gpu :as kernels)
-  (export build-test-helpers pack-msl build-object build-test-object build-linked-scalar build-linked-math with-cpu-objects)
+  (export build-test-helpers pack-msl build-object build-test-object build-host build-linked-scalar build-linked-math with-cpu-objects)
 
   ;; Each row is one probe variant, grouped by kernel kind. Field order follows ampk_mtl_op_args.
   ;; in0 in1 out wq aux kv-base kv-side kv-head in0-str in1-str out-str op flags rows pos d0 d1 d2 dt layout kv-row f0 pipe gx tx
@@ -443,6 +444,17 @@
   ;; Compile shipping runtime leaves. Use the linked CPU leaves for the scalar and math references.
   (def build-object ((tgt str) (minos str) (payload str) (obj str)) -> (vec any) (!fs !fs-ro !exec)
     (build-metal-object tgt minos payload obj ""))
+
+  ;; Compile the calls that the bridge names, for iOS or else macOS. The compiler cannot verify the IR of a module that takes
+  ;; C addresses, so every decision stays in the verified ampk_metal_s.als. flags are further compiler options.
+  (def build-host ((tgt str) (minos str) (dir str) (flags (list str))) -> str (!fs !fs-ro !exec)
+    (let ((unit (cat dir "/ampk_metal_host_s.als")) (obj (cat dir "/ampk_metal_host_s.o")))
+      (write-file unit (cat "(const-table apple-platform (array u8 2) (" (if (s/contains tgt "-ios") "2 18" "1 15") "))\n"
+                            (read-file "ext/ml_mobile/metal/ampk_metal_host_s.als")))
+      (let ((r (sh/exec-cmd (append (list "build/alien" "--alien-s" "-Os" "--hidden" "--allow-extern-c" "--allow-static-mut"
+                                          "--target" tgt "--file" unit "--out-obj" obj)
+                                    (append (if (equal minos "") nil (list "--minos" minos)) flags)) "")))
+        (if (fx= (at r 0) 0) obj (error (cat "AMPK Metal calls: " (at r 1) (at r 2)))))))
 
   ;; Add the standalone test vectors used by the MSL and host white-box harnesses.
   (def build-test-object ((tgt str) (minos str) (payload str) (obj str) (vectors str)) -> (vec any) (!fs !fs-ro !exec)

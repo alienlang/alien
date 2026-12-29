@@ -58,7 +58,7 @@
                      (fs-ids (list str)) (fs-outs (list str)) (wt-ids (list str)) (wt-outs (list str))
                      (mtl-nat-id str) (mtl-nat-out str) (mtl-q-out str) (math-l-out str)
                      (e10-ids (list str)) (e10-outs (list str))
-                     (ap-id str) (ap-out str) (mtl-id str) (mtl-out str) (entry-id str) (entry-out str))
+                     (ap-id str) (ap-out str) (mtl-out str) (entry-id str) (entry-out str))
 
 ;; A planned Android NDK report.
 (struct AndroidPlan (dir str) (acc-cc str) (strip-bin str) (ro-bin str)
@@ -1467,13 +1467,7 @@
                            (cons cl (append sdk-flags
                                             (list "-Oz" "-fno-objc-arc" "-fobjc-abi-version=2"
                                                   "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-out)))))
-         (mtl-id (cat tag "_metal_m"))
-         (mtl-out (cat (mk-job-dir tdir mtl-id) "/ampk_metal.o"))
-         (mtl-job (make-job mtl-id
-                            (cons cl (append sdk-flags
-                                             (list "-Oz" "-ffp-contract=off" "-fno-fast-math" "-fno-objc-arc"
-                                                   "-fobjc-abi-version=2" (mlm-include-flag) (mlm-internal-flag)
-                                                   "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_metal.m" "-o" mtl-out)))))
+         (mtl-out (shader/build-host apple-tgt op-min tdir nil))
          (entry-id (cat tag "_entry"))
          (entry-out (sh/path-join (mk-job-dir tdir entry-id) (cat "gate_entry_" tag ".o")))
          (entry-job (make-job entry-id
@@ -1484,8 +1478,8 @@
                                   (cdr tu) (cdr su) (cdr vu) (cdr fu)
                                   (at fs 1) (at fs 2) (at wt 1) (at wt 2)
                                   mtl-ok-id mtl-nat-out mtl-q-out math-l-out (at e10 1) (at e10 2)
-                                  ap-id ap-out mtl-id mtl-out entry-id entry-out))
-         (jobs (append (at fs 0) (at wt 0) (at e10 0) (list entry-job ap-job mtl-job)
+                                  ap-id ap-out mtl-out entry-id entry-out))
+         (jobs (append (at fs 0) (at wt 0) (at e10 0) (list entry-job ap-job)
                        (car tu) (car su) (car vu) (car fu))))
     (cons jobs plan)))
 
@@ -1510,7 +1504,6 @@
          (e10 (if (fx= (at ce10 0) 0)
                 (cons (nth 0 raw-e10) (cons (appletgtplan-math-l-out p) (cddr raw-e10))) nil))
          (ca (if (fx= (at ce10 0) 0) (res-exec-vec (res-lookup cm (appletgtplan-ap-id p))) ce10))
-         (cmv (if (fx= (at ca 0) 0) (res-exec-vec (res-lookup cm (appletgtplan-mtl-id p))) ca))
          (ap-obj (appletgtplan-ap-out p)) (mtl-obj (appletgtplan-mtl-out p))
          (mtl-nat (appletgtplan-mtl-nat-out p)) (mtl-q (appletgtplan-mtl-q-out p))
          (lib-t (cat dir (cat "/libampk_text_" (cat tag ".a"))))
@@ -1518,7 +1511,7 @@
          (lib-v (cat dir (cat "/libampk_vision_" (cat tag ".a"))))
          (lib-f (cat dir (cat "/libampk_full_" (cat tag ".a"))))
          (ar-ok (and (not (null t-objs)) (not (null s-objs)) (not (null v-objs)) (not (null f-objs))
-                     (fx= (at cmv 0) 0)))
+                     (fx= (at ca 0) 0)))
          (ar-map (if ar-ok
                    (run-job-batch jobs tbin tsecs
                      (list (make-job "ar_t" (cons ar-bin (append (list "rcs" lib-t ap-obj mtl-obj mtl-nat mtl-q)
@@ -1568,7 +1561,7 @@
                            (and (fx= (at lp 0) 0) (fx= (at nr 0) 0) (s/contains (at nr 1) "ampk_apple_is_ios_on_mac"))))))
     (cond
       ((not (and (car m0) (fx> g-text 0) (fx> g-speech 0) (fx> g-vision 0) (fx> g-full 0) ios-probe-ok))
-       (let ((reason (cond ((not (fx= (at cmv 0) 0)) (vec-fail-reason cmv tsecs))
+       (let ((reason (cond ((not (fx= (at ca 0) 0)) (vec-fail-reason ca tsecs))
                            ((not (fx= (at l0 0) 0)) (vec-fail-reason l0 tsecs))
                            (t "one or more link/measure jobs failed"))))
          (print-err (cat "[FAIL] size_report apple-" (cat tag (cat " build/measure: " reason)))) 1))

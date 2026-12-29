@@ -1,0 +1,443 @@
+;;; Run ampk_metal_host_s.als on Linux: opens, STEP and argmax commands and closes of a real model against the scripted SDK
+;;; of metal_services.als. Usage: rt_metal_calls <q_pkg>
+
+(import rt_ffi_common :as fc)
+(import rt_metal_host_abi :as ma)
+
+(extern-c sdk-init "mlm_ampk_metal_init" ((m c-ptr) (qe c-ptr) (made c-ptr) (err c-ptr)) -> i32)
+(extern-c sdk-step "mlm_ampk_metal_exec_step" ((m c-ptr) (pos u64) (n u64) (terminal u64)) -> i32)
+(extern-c sdk-argmax "mlm_ampk_metal_sample_argmax" ((m c-ptr) (token c-ptr)) -> i32)
+(extern-c sdk-close "mlm_ampk_metal_close" ((m c-ptr)) -> void)
+(extern-c sdk-reset "mlm_metal_reset" ((k i64)) -> i64)
+(extern-c sdk-rule "mlm_metal_rule" ((i i64) (name c-ptr) (v c-ptr)) -> i64)
+(extern-c sdk-logged "mlm_metal_logged" () -> i64)
+(extern-c sdk-word "mlm_metal_word" ((k i64) (i i64)) -> c-ptr)
+
+;; One logged call: its name, the words that it takes and its result.
+(struct Call (name str) (args (list int)) (result int))
+
+;; The functions that metal_services.als numbers, and how many words each takes.
+(def- functions () -> (list (pair str i64))
+  (list (cons "?" 0) (cons "device" 0) (cons "push" 0) (cons "pop" 1) (cons "release" 1) (cons "version" 4) (cons "footprint" 3)
+        (cons "selector" 1) (cons "class" 1) (cons "qualify" 7) (cons "sizes" 7) (cons "enter" 1) (cons "leave" 1)))
+
+;; Element k of a list, counted by a word.
+(def- (pick a) ((xs (list a)) (k int)) -> a (if (= k 0) (car xs) (pick (cdr xs) (- k 1))))
+
+;; The number of colons in a selector, which is that of its arguments.
+(def- colons ((s str) (i i64) (n i64)) -> i64
+  (if (fx= i (len s)) n (colons s (fx+ i 1) (if (fx= (byte s i) 58) (fx+ n 1) n))))
+
+;; The words of a message: the receiver, its arguments, and what the script logged behind an address.
+(def- message-words ((name str)) -> i64
+  (cond ((equal name "dispatchThreadgroups:threadsPerThreadgroup:") 7) ((equal name "setBytes:length:atIndex:") 7)
+        ((or (equal name "stringWithUTF8String:") (equal name "initWithBytes:length:encoding:")) 5)
+        (t (fx+ 1 (colons name 0 0)))))
+
+;; Words i to n of call k.
+(def- words-at ((k i64) (i i64) (n i64)) -> (list int) !ffi
+  (if (fx> i n) nil (cons (sdk-word k i) (words-at k (fx+ i 1) n))))
+
+;; Call k of the log.
+(def- call-at ((k i64)) -> Call !ffi
+  (let ((who (sdk-word k 0)))
+    (if (< who 13)
+      (let ((f (pick (functions) who))) (make-Call (car f) (words-at k 1 (cdr f)) (sdk-word k 8)))
+      (let ((name (or (ffi-read-cstr who 128) ""))) (make-Call name (words-at k 1 (message-words name)) (sdk-word k 8))))))
+
+;; Calls k to n of the log.
+(def- calls ((k i64) (n i64) (acc (list Call))) -> (list Call) !ffi
+  (if (fx= k n) acc (calls k (fx- n 1) (cons (call-at (fx- n 1)) acc))))
+
+;; The first address that the script hands out as a handle. Call k creates handle k, 16 bytes apart.
+(def- handle-base () -> int 343597383680)
+(def- handle-p ((v int)) -> bool (and (>= v (handle-base)) (< v (+ (handle-base) 32768))))
+
+;; What a run of calls holds: owned handles, autoreleased ones, the open pool, whether the FP environment is saved, and
+;; the first misuse.
+(struct Held (own (list int)) (auto (list int)) (pool int) (env int) (bad str))
+
+;; own without one h.
+(def- without ((h int) (own (list int))) -> (list int)
+  (cond ((null own) nil) ((= (car own) h) (cdr own)) (t (cons (car own) (without h (cdr own))))))
+
+;; Whether every handle among vs is alive.
+(def- alive-p ((vs (list int)) (h Held)) -> bool
+  (or (null vs) (and (or (not (handle-p (car vs))) (member (car vs) (Held-own h)) (member (car vs) (Held-auto h))) (alive-p (cdr vs) h))))
+
+;; Selectors that return an owned object: alloc, init and new. An init consumes its receiver, also when it fails.
+(def- init-p ((name str)) -> bool (fx= (string-find name "init" 0) 0))
+(def- owned-p ((name str)) -> bool (or (equal name "alloc") (init-p name) (fx= (string-find name "new" 0) 0)))
+
+;; Follow the ownership rules of Cocoa through one call.
+(def- track ((c Call) (h Held)) -> Held
+  (let* ((name (Call-name c)) (args (Call-args c)) (r (Call-result c)) (own (Held-own h)) (auto (Held-auto h)) (pool (Held-pool h))
+         (env (Held-env h)) (bad (Held-bad h)) (a (if (null args) 0 (car args))) (more (if (or (= r 0) (not (handle-p r))) nil (list r))))
+    (cond
+      ((not (equal bad "")) h)
+      ((equal name "device") (make-Held (append more own) auto pool env ""))
+      ((equal name "push") (make-Held own auto r env (if (= pool 0) "" "nested pool")))
+      ((equal name "pop") (make-Held own nil 0 env (if (= a pool) "" "wrong pool")))
+      ((equal name "release") (make-Held (without a own) auto pool env (if (or (= a 0) (member a own)) "" "release of a dead handle")))
+      ((equal name "enter") (make-Held own auto pool a (if (= env 0) "" "nested FP environment")))
+      ((equal name "leave") (make-Held own auto pool 0 (if (= env a) "" "wrong FP environment")))
+      ((member name (list "selector" "class" "version" "footprint" "qualify" "sizes")) h)
+      ((not (alive-p args h)) (make-Held own auto pool env (cat "dead handle in " name)))
+      ((owned-p name) (make-Held (append more (if (init-p name) (without a own) own)) auto pool env ""))
+      (t (make-Held own (append more auto) pool env "")))))
+
+;; The complaint after all calls, which must leave n owned handles and no open pool.
+(def- audit ((cs (list Call)) (n i64) (h Held)) -> str
+  (cond ((pairp cs) (audit (cdr cs) n (track (car cs) h)))
+        ((not (equal (Held-bad h) "")) (Held-bad h))
+        ((not (and (= (Held-pool h) 0) (= (Held-env h) 0))) "open pool or FP environment")
+        ((not (fx= (len (Held-own h)) n)) (cat (str (len (Held-own h))) " owned handles"))
+        (t "")))
+(def- nothing () -> Held (make-Held nil nil 0 0 ""))
+
+;; How many of the first k calls have this name.
+(def- count-before ((name str) (cs (list Call)) (k int) (n i64)) -> i64
+  (if (= k 0) n (count-before name (cdr cs) (- k 1) (if (equal (Call-name (car cs)) name) (fx+ n 1) n))))
+
+;; Up to eight characters of a word, until the first NUL.
+(def- word-text ((v int)) -> str
+  (if (= (mod v 256) 0) "" (cat (bytes-byte (mod v 256)) (word-text (/ v 256)))))
+
+;; Addresses and sizes with a name in the text of a call.
+(type Names (list (pair int str)))
+
+;; A word as text. A handle is the call that made it with its number among the calls of that name.
+(def- word-name ((v int) (names Names) (cs (list Call))) -> str
+  (cond ((handle-p v)
+         (let* ((k (/ (- v (handle-base)) 16)) (name (Call-name (pick cs k))) (end (string-find name ":" 0)))
+           (cat (sub name 0 (if (fx< end 0) (len name) end)) (str (count-before name cs k 0)))))
+        ((and (pairp names) (= v (car (car names)))) (cdr (car names)))
+        ((null names) (if (< v 1000000) (str v) "*"))
+        (t (word-name v (cdr names) cs))))
+(def- word-names ((vs (list int)) (names Names) (cs (list Call))) -> str
+  (if (null vs) "" (cat " " (word-name (car vs) names cs) (word-names (cdr vs) names cs))))
+
+;; A call as text. all is the whole log, for the names of its handles.
+(def- show ((c Call) (names Names) (all (list Call))) -> str !ffi
+  (let ((name (Call-name c)) (args (Call-args c)))
+    (cond
+      ((member name (list "selector" "class")) (cat name " " (or (ffi-read-cstr (car args) 128) "")))
+      ((equal name "stringWithUTF8String:") (cat name (word-names (list (car args)) names all) " " (word-text (nth 4 args))))
+      ((equal name "initWithBytes:length:encoding:")
+       (cat name (word-names (list (car args) (nth 2 args) (nth 3 args)) names all) " " (word-text (nth 4 args))))
+      ((equal name "setBytes:length:atIndex:")
+       (cat name (word-names (list (car args) (nth 2 args) (nth 3 args)) names all) " pipe " (str (mod (nth 4 args) 4294967296))))
+      (t (cat name (word-names args names all))))))
+(def- trace ((cs (list Call)) (names Names) (all (list Call))) -> (list str) !ffi
+  (if (null cs) nil (cons (show (car cs) names all) (trace (cdr cs) names all))))
+
+;; The calls of the first open up to the pipelines: every selector and class, then the questions to the OS and the device,
+;; and the library.
+(def- open-text () -> (list str)
+  (list "selector setComputePipelineState:" "selector setBuffer:offset:atIndex:" "selector setBytes:length:atIndex:"
+        "selector dispatchThreadgroups:threadsPerThreadgroup:" "selector supportsFamily:" "selector name" "selector UTF8String"
+        "selector maxBufferLength" "selector alloc" "selector init" "selector initWithBytes:length:encoding:" "selector setMathMode:"
+        "selector setMathFloatingPointFunctions:" "selector newLibraryWithSource:options:error:" "selector newCommandQueue"
+        "selector stringWithUTF8String:" "selector newFunctionWithName:" "selector newComputePipelineStateWithFunction:error:"
+        "selector threadExecutionWidth" "selector maxTotalThreadsPerThreadgroup"
+        "selector newBufferWithBytesNoCopy:length:options:deallocator:" "selector newBufferWithLength:options:" "selector contents"
+        "selector commandBuffer" "selector computeCommandEncoder" "selector endEncoding" "selector commit" "selector waitUntilCompleted"
+        "selector status" "selector error" "class NSString" "class MTLCompileOptions"
+        "version 1 15 0 0" "push" "footprint 0 0 0" "device" "version 1 26 0 0" "supportsFamily: device0 1010" "supportsFamily: device0 1009"
+        "name device0" "UTF8String name0" "maxBufferLength device0" "alloc NSString" "initWithBytes:length:encoding: alloc0 19986 4 #if defi"
+        "alloc MTLCompileOptions" "init alloc1" "setMathMode: init0 0" "setMathFloatingPointFunctions: init0 1"
+        "newLibraryWithSource:options:error: device0 initWithBytes0 init0 0" "release init0" "release initWithBytes0"
+        "newCommandQueue device0"))
+
+;; The twelve pipelines from i on.
+(def- pipeline-text ((names (list str)) (i i64)) -> (list str)
+  (if (null names) nil
+    (let ((n (str i)))
+      (append (list (cat "stringWithUTF8String: NSString " (car names)) (cat "newFunctionWithName: newLibraryWithSource0 stringWithUTF8String" n)
+                    (cat "newComputePipelineStateWithFunction:error: device0 newFunctionWithName" n " 0") (cat "release newFunctionWithName" n)
+                    (cat "threadExecutionWidth newComputePipelineStateWithFunction" n)
+                    (cat "maxTotalThreadsPerThreadgroup newComputePipelineStateWithFunction" n))
+              (pipeline-text (cdr names) (fx+ i 1))))))
+
+;; The buffers of the slab, of the weights and of the qualification.
+(def- buffer-text () -> (list str)
+  (list "newBufferWithBytesNoCopy:length:options:deallocator: device0 slab r5_off 0 0"
+        "newBufferWithBytesNoCopy:length:options:deallocator: device0 weights 49152 0 0"
+        "newBufferWithLength:options: device0 32768 0" "contents newBufferWithLength0"
+        "newBufferWithLength:options: device0 2048 0" "contents newBufferWithLength1"
+        "newBufferWithLength:options: device0 256 0" "contents newBufferWithLength2" "enter *"))
+
+;; Command n over slab: its encoder, and later its end.
+(def- encoder-text ((n str) (slab str)) -> (list str)
+  (let ((buffer (lambda ((i str)) -> str (cat "setBuffer:offset:atIndex: computeCommandEncoder" n " " slab " 0 " i))))
+    (list "commandBuffer newCommandQueue0" (cat "computeCommandEncoder commandBuffer" n) (buffer "0") (buffer "1") (buffer "2"))))
+(def- end-text ((n str)) -> (list str)
+  (list (cat "endEncoding computeCommandEncoder" n) (cat "commit commandBuffer" n) (cat "waitUntilCompleted commandBuffer" n)
+        (cat "status commandBuffer" n) (cat "error commandBuffer" n)))
+
+;; One dispatch of pipeline p in command n: its weights and auxiliary buffers, "" for none, its grid and its threads.
+(def- dispatch-text ((n str) (p i64) (weights str) (aux str) (grid str) (threads i64)) -> (list str)
+  (let ((buffer (lambda ((b str) (i str)) -> (list str)
+                (if (equal b "") nil (list (cat "setBuffer:offset:atIndex: computeCommandEncoder" n " " b " 0 " i))))))
+    (append (list (cat "setComputePipelineState: computeCommandEncoder" n " newComputePipelineStateWithFunction" (str p)))
+            (buffer weights "1") (buffer aux "2")
+            (list (cat "setBytes:length:atIndex: computeCommandEncoder" n " 144 3 pipe " (str p))
+                  (cat "dispatchThreadgroups:threadsPerThreadgroup: computeCommandEncoder" n " " grid " 1 " (str threads) " 1 1")))))
+
+;; Qualification dispatches i to 46, each in a pool of its own. The first one is the real math probe, and the script names
+;; the others.
+(def- qualify-text ((i i64)) -> (list str)
+  (append (list "qualify qe contents0 contents1 contents2 448 1472 *" "sizes 120 32768 2048 256 256 32 448")
+          (if (fx= i 46) nil
+            (append (encoder-text (str i) "newBufferWithLength0")
+                    (if (fx= i 0) (dispatch-text "0" 11 "newBufferWithLength1" "newBufferWithLength2" "1 1" 1)
+                      (dispatch-text (str i) (mod i 12) (if (fx= (mod i 2) 0) "newBufferWithLength1" "") (if (fx= (mod i 3) 0) "newBufferWithLength2" "")
+                                     (cat (str (fx+ i 2)) " 3") 64))
+                    (end-text (str i)) (list (cat "pop push" (str i)) "push") (qualify-text (fx+ i 1))))))
+
+;; What follows the qualification.
+(def- settle-text () -> (list str)
+  (list "leave *" "release newBufferWithLength2" "release newBufferWithLength1" "release newBufferWithLength0" "release 0"
+        "release newLibraryWithSource0" "pop push46" "push" "footprint 0 0 0" "pop push47"))
+
+;; The dispatches of a STEP over two rows: pipeline, columns of the grid, threads, and 1 for weights or 2 for both spans.
+(def- step-text ((ds (list (list i64)))) -> (list str)
+  (if (null ds) nil
+    (let* ((d (car ds)) (w "newBufferWithBytesNoCopy1") (spans (nth 3 d)))
+      (append (dispatch-text "46" (car d) (if (fx> spans 0) w "") (if (fx= spans 2) w "") (cat (str (nth 1 d)) " 1") (nth 2 d))
+              (step-text (cdr ds))))))
+(def- step-dispatches () -> (list (list i64))
+  (list (list 0 2 64 1) (list 1 2 64 1) (list 5 4 128 1) (list 5 2 128 1) (list 5 2 128 1) (list 2 8 64 1) (list 2 4 64 1) (list 7 2 64 2)
+        (list 8 4 64 2) (list 9 8 128 0) (list 3 2 64 0) (list 5 1 128 1) (list 6 2 64 0) (list 1 2 64 1) (list 5 4 128 1) (list 6 2 64 0)
+        (list 5 1 128 1) (list 6 2 64 0) (list 1 2 64 1) (list 3 1 64 0) (list 4 16 128 1) (list 10 1 256 0)))
+
+;; The pipelines, released from the last one to the first.
+(def- release-text ((i i64)) -> (list str)
+  (if (fx< i 0) nil (cons (cat "release newComputePipelineStateWithFunction" (str i)) (release-text (fx- i 1)))))
+
+;; Every call of the first open, a STEP, a sample and a close.
+(def- expected () -> (list str)
+  (append (open-text) (pipeline-text (list "embed" "norm" "head_rms" "quant_a8" "matmul_d" "matmul_p" "elem" "rope" "kv_write" "attn"
+                                              "argmax" "probe_ma") 0)
+          (buffer-text) (qualify-text 0) (settle-text)
+          (list "push" "footprint 0 0 0") (encoder-text "46" "newBufferWithBytesNoCopy0") (step-text (step-dispatches)) (end-text "46")
+          (list "footprint 0 0 0" "pop push48" "push" "pop push49")
+          (list "push" "release newBufferWithBytesNoCopy1") (release-text 11)
+          (list "release newBufferWithBytesNoCopy0" "release newCommandQueue0" "release device0" "pop push50")))
+
+;; The first line that differs, or "".
+(def- difference ((got (list str)) (want (list str)) (i i64)) -> str
+  (cond ((and (null got) (null want)) "")
+        ((or (null got) (null want)) (cat "call " (str i) ": " (if (null got) "missing" (car got))))
+        ((equal (car got) (car want)) (difference (cdr got) (cdr want) (fx+ i 1)))
+        (t (cat "call " (str i) ": " (car got) ", want " (car want)))))
+
+;; The memory of the tests: the model, its qualification entry, the int and the error of an open, the string pool, and the
+;; names of the script's rules from 1 on.
+(struct Rig (m int) (qe int) (made int) (err int) (sp (vec int)) (names (list int)))
+
+;; Open the model with call k failing.
+(def- open-rig ((r Rig) (k i64)) -> i64 !ffi
+  (sdk-reset k)
+  (ffi-memset (Rig-err r) 0 16)
+  (ffi-write-i32 (Rig-made r) 0 7)
+  (sdk-init (Rig-m r) (Rig-qe r) (Rig-made r) (Rig-err r)))
+
+;; What an open reports: its code and message, the rejection reason, and whether Metal objects existed.
+(struct Outcome (code i64) (msg str) (reason i64) (created i64))
+(def- success () -> Outcome (make-Outcome 0 "" 0 1))
+(def- late ((reason i64)) -> Outcome (make-Outcome 4 "Metal initialization failed" reason 1))
+
+;; Whether an open returned rc with this outcome in its error, in the stats, in the int at made and in the context.
+(def- opened-p ((r Rig) (rc i64) (o Outcome)) -> bool !ffi
+  (let ((m (Rig-m r)) (code (Outcome-code o)))
+    (and (fx= rc code) (fx= (ffi-read-i32 (Rig-err r) 0) code) (equal (fc/err-msg (Rig-err r)) (Outcome-msg o))
+         (fx= (ffi-read-u32 m 3672) (if (fx= code 0) 1 0)) (fx= (ffi-read-u32 m 3680) (Outcome-reason o))
+         (= (ffi-read-u64 m 3688) 0) (= (ffi-read-u64 m 3768) 16777216) (fx= (ffi-read-u32 m 3684) (Outcome-created o)) (fx= (ffi-read-u32 (Rig-made r) 0) (Outcome-created o))
+         (if (fx= code 0) (not (= (ffi-read-ptr m 3656) 0)) (= (ffi-read-ptr m 3656) 0)))))
+
+;; What an open reports when call n of a name fails. The other calls have no result that it reads.
+(def- outcome ((name str) (n i64)) -> Outcome
+  (cond
+    ((equal name "version") (if (fx= n 0) (make-Outcome 4 "OS lacks MSL FP contraction control" 22 0) (success)))
+    ((equal name "footprint") (if (fx= n 0) (make-Outcome 3 "Metal init footprint query failed" 27 0) (success)))
+    ((equal name "device") (late 20))
+    ((equal name "supportsFamily:") (if (fx= n 0) (success) (late 30)))
+    ((member name (list "name" "UTF8String")) (late 30))
+    ((equal name "maxBufferLength") (late 21))
+    ((member name (list "alloc" "init" "initWithBytes:length:encoding:" "newLibraryWithSource:options:error:")) (late 23))
+    ((member name (list "newCommandQueue" "newFunctionWithName:" "newComputePipelineStateWithFunction:error:" "threadExecutionWidth"
+                        "maxTotalThreadsPerThreadgroup")) (late 24))
+    ((equal name "newBufferWithBytesNoCopy:length:options:deallocator:") (late 25))
+    ((member name (list "newBufferWithLength:options:" "sizes" "commandBuffer" "computeCommandEncoder" "status")) (late 26))
+    (t (success))))
+
+;; Fail call k of an open and a STEP, whose calls start at first. Without an encoder, or when the GPU did not complete, the
+;; STEP fails. Closing the model must release everything that is left.
+(def- fault-case ((r Rig) (k i64) (first i64) (clean (list Call))) -> str !ffi
+  (let* ((name (Call-name (nth k clean))) (want (if (fx< k first) (outcome name (count-before name clean k 0)) (success)))
+         (opened (opened-p r (open-rig r k) want)) (rc (sdk-step (Rig-m r) 0 2 1)) (_ (sdk-close (Rig-m r)))
+         (step (if (or (not (fx= (Outcome-code want) 0))
+                       (and (fx>= k first) (member name (list "commandBuffer" "computeCommandEncoder" "status")))) 8 0))
+         (bad (audit (calls 0 (sdk-logged) nil) 0 (nothing))))
+    (cond ((not opened) (cat "outcome of the open: " (fc/err-msg (Rig-err r)) " reason " (str (ffi-read-u32 (Rig-m r) 3680))))
+          ((not (fx= rc step)) (cat "STEP returned " (str rc)))
+          (t bad))))
+
+;; Fail each call from k to n, one run at a time.
+(def- fault-cases ((r Rig) (k i64) (n i64) (first i64) (clean (list Call))) -> str !ffi
+  (if (fx= k n) ""
+    (let ((bad (fault-case r k first clean)))
+      (if (equal bad "") (fault-cases r (fx+ k 1) n first clean) (cat "call " (str k) " " (Call-name (nth k clean)) " fails: " bad)))))
+
+;; Open with the state that the caller set up, check the outcome, close, and return how many calls of name there were, or
+;; -1 when the outcome or the ownership is wrong.
+(def- count-open ((r Rig) (o Outcome) (name str)) -> i64 !ffi
+  (let* ((ok (opened-p r (open-rig r -1) o)) (_ (sdk-close (Rig-m r))) (cs (calls 0 (sdk-logged) nil)))
+    (if (and ok (equal (audit cs 0 (nothing)) "")) (count-before name cs (len cs) 0) -1)))
+
+;; The qualification entry, the hash and the tag, and the plan are checked before any object exists. env is the zeroed
+;; memory of a test environment, which can skip the hash.
+(def- check-entry ((r Rig) (env int)) -> str !ffi
+  (let* ((qe (Rig-qe r)) (sp (Rig-sp r)) (hash (make-Outcome 4 "Metal MSL runtime hash or compile options tag mismatch" 5 0))
+         (_ (ffi-write-i32 env 0 1)) (_ (ffi-write-i32 qe 24 1)) (hash-ok (fx= (count-open r hash "footprint") 0))
+         (_ (ffi-write-i32 env 32 1)) (_ (ma/set-env-hook env)) (skip-ok (fx= (count-open r (success) "device") 1))
+         (_ (ma/set-env-hook 0)) (_ (ffi-write-i32 qe 24 (ma/k-msl-lo))) (_ (ffi-write-ptr qe 32 (ma/sp-get sp 9)))
+         (tag-ok (fx= (count-open r hash "footprint") 0)) (_ (ffi-write-ptr qe 32 (ma/sp-get sp 8))) (_ (ffi-write-i32 qe 48 9))
+         (valid-ok (fx= (count-open r (make-Outcome 4 "invalid Metal qualification profile or binding" 29 0) "footprint") 0))
+         (_ (ffi-write-i32 qe 48 1)) (_ (ffi-write-i32 qe 76 1))
+         (plan-ok (fx= (count-open r (make-Outcome 4 "plan outside Metal eligibility or envelope" 12 0) "footprint") 0))
+         (_ (ffi-write-i32 qe 76 4096)))
+    (cond ((not hash-ok) "shader hash") ((not skip-ok) "skipped shader hash") ((not tag-ok) "compile tag") ((not valid-ok) "invalid entry")
+          ((not plan-ok) "plan envelope") (t ""))))
+
+;; Every test hook of the runtime takes the place of its question: the device, the longest buffer, the footprint and the
+;; report that objects are about to exist.
+(def- check-hooks ((r Rig) (env int) (cbox int)) -> str !ffi
+  (let* ((sp (Rig-sp r)) (fp (ma/make-fp-box))
+         (_ (ma/reset-create-box cbox)) (_ (ffi-write-i32 env 0 1)) (_ (ffi-write-i32 env 36 1)) (_ (ffi-write-i32 env 40 1009))
+         (_ (ffi-write-ptr env 48 (ma/sp-get sp 11))) (_ (ma/set-env-hook env)) (same (count-open r (success) "supportsFamily:"))
+         (_ (ffi-write-ptr env 48 (ma/sp-get sp 10))) (_ (ma/set-env-hook env)) (other (count-open r (late 30) "UTF8String"))
+         (_ (ma/set-env-hook 0)) (created (ma/get-create-calls cbox))
+         (_ (ma/set-max-buf-hook 4096)) (small (count-open r (late 21) "maxBufferLength")) (_ (ma/set-max-buf-hook 0))
+         (_ (ma/write-fp-box fp 1000 2000 2000 3)) (_ (ma/set-fp-hook fp)) (hooked (count-open r (success) "footprint"))
+         (_ (ma/write-fp-box fp 1000 900000000 900000000 3))
+         (over (count-open r (make-Outcome 3 "Metal init footprint exceeded allowance" 27 1) "footprint")) (asked (ma/get-fp-idx fp)))
+    (ma/reset-all-hooks cbox)
+    (fc/xfree fp)
+    (cond ((not (fx= same 0)) "test device") ((not (fx= other 0)) "test device with another name") ((not (fx= created 2)) "create callback")
+          ((not (fx= small 1)) "longest buffer") ((not (fx= hooked 0)) "footprint hook")
+          ((not (and (fx= over 0) (fx= asked 3))) "footprint over the allowance") (t ""))))
+
+;; Whether an open without a model or an entry reports that and clears the int at made.
+(def- refused-p ((r Rig) (m int) (qe int)) -> bool !ffi
+  (ffi-memset (Rig-err r) 0 16)
+  (ffi-write-i32 (Rig-made r) 0 7)
+  (let ((rc (sdk-init m qe (Rig-made r) (Rig-err r))))
+    (and (fx= rc 1) (fx= (ffi-read-i32 (Rig-err r) 0) 1) (= (ffi-read-u32 (Rig-made r) 0) 0)
+         (equal (fc/err-msg (Rig-err r)) "invalid Metal init arguments"))))
+
+;; Missing arguments, models without a context, a test error, and words whose upper halves C leaves undefined.
+(def- check-arguments ((r Rig)) -> str !ffi
+  (let* ((m (Rig-m r)) (qe (Rig-qe r)) (made (Rig-made r)) (high 1311768464867721216)
+         (_ (sdk-reset -1)) (none (and (refused-p r 0 qe) (refused-p r m 0) (fx= (sdk-init m 0 0 0) 1)))
+         (closed (and (fx= (sdk-step m 0 1 1) 8) (fx= (sdk-step 0 0 1 1) 8) (fx= (sdk-argmax m made) 8) (fx= (sdk-argmax 0 made) 8)))
+         (_ (sdk-close 0)) (silent (fx= (sdk-logged) 0))
+         (opened (fx= (sdk-init m qe 0 0) 0)) (no-token (fx= (sdk-argmax m 0) 8))
+         (_ (sdk-reset -1)) (clean (sdk-step m 0 2 1)) (n (sdk-logged))
+         (_ (sdk-reset -1)) (dirty (sdk-step m high (+ high 2) (+ high 1))) (same (and (fx= clean 0) (fx= dirty 0) (fx= (sdk-logged) n)))
+         (_ (sdk-reset -1)) (_ (sdk-step m (+ high 3) (+ high 1) high)) (fused (fx< (sdk-logged) n)) (at (positions (calls 0 (sdk-logged) nil)))
+         (_ (ma/set-cmd-err-hook (ma/k-cmd-step) 1)) (_ (sdk-reset -1)) (other (fx= (sdk-argmax m made) 0))
+         (fault (and (fx= (sdk-step m 0 2 1) 8) (fx= (ffi-read-u32 m 3672) 1))) (once (fx= (sdk-step m 0 2 1) 0))
+         (_ (ma/set-cmd-err-hook (ma/k-cmd-sample) 1)) (sample (and (fx= (sdk-argmax m made) 8) (fx= (sdk-argmax m made) 0)))
+         (_ (sdk-close m)) (again (progn (sdk-reset -1) (sdk-close m) (fx= (sdk-logged) 2))))
+    (cond ((not none) "missing argument") ((not closed) "command without a context") ((not silent) "refusal that calls the SDK")
+          ((not (and opened no-token)) "absent error or token") ((not same) "undefined upper halves") ((not fused) "STEP without its terminal")
+          ((not (equal at (list 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3))) "position")
+          ((not (and other fault once)) "injected STEP error") ((not sample) "injected sample error") ((not again) "second close") (t ""))))
+
+;; Rule i of the script answers v.
+(def- answer ((r Rig) (i i64) (v int)) -> i64 !ffi (sdk-rule i (nth (fx- i 1) (Rig-names r)) v))
+
+;; Whether an open has this outcome while rule i answers v instead of was.
+(def- answered-p ((r Rig) (i i64) (v int) (was int) (o Outcome)) -> bool !ffi
+  (answer r i v)
+  (let ((n (count-open r o "push"))) (answer r i was) (fx> n 0)))
+
+;; The limits of a device on both sides, and a GPU error of a completed command.
+(def- check-device ((r Rig)) -> str !ffi
+  (let* ((qe (Rig-qe r)) (slab (ffi-read-ptr (Rig-m r) 768))
+         (length (and (answered-p r 3 slab 1073741824 (success)) (answered-p r 3 (- slab 1) 1073741824 (late 21))))
+         (width (answered-p r 4 16 32 (late 24)))
+         (threads (and (answered-p r 5 128 512 (success)) (answered-p r 5 127 512 (late 24))))
+         (gpu (answered-p r 7 1 0 (late 26)))
+         (_ (ffi-write-i32 qe 52 1001)) (first (and (answered-p r 1 1001 1009 (success)) (answered-p r 1 1 1009 (late 30))))
+         (_ (ffi-write-i32 qe 52 1009)))
+    (cond ((not length) "longest buffer of the device") ((not width) "SIMD width") ((not threads) "threads of a group")
+          ((not gpu) "GPU error") ((not first) "oldest family") (t ""))))
+
+;; The positions in the arguments of each dispatch in the log.
+(def- positions ((cs (list Call))) -> (list int)
+  (cond ((null cs) nil)
+        ((equal (Call-name (car cs)) "setBytes:length:atIndex:") (cons (mod (nth 6 (Call-args (car cs))) 4294967296) (positions (cdr cs))))
+        (t (positions (cdr cs)))))
+
+;; An OS before 15 has no contraction control, and one before 26 no MTLGPUFamilyApple10 to ask for.
+(def- check-old-os ((r Rig)) -> str !ffi
+  (sdk-rule 0 0 14)
+  (let ((n (count-open r (make-Outcome 4 "OS lacks MSL FP contraction control" 22 0) "device")))
+    (sdk-rule 0 0 25)
+    (let ((k (count-open r (success) "supportsFamily:")))
+      (sdk-rule 0 0 26)
+      (cond ((not (fx= n 0)) "OS without contraction control") ((not (fx= k 1)) "OS without family 10") (t "")))))
+
+;; Compare every call of a clean run with its text, then fail each one in turn.
+(def- check-calls ((r Rig)) -> str !ffi
+  (let* ((m (Rig-m r)) (rc (open-rig r -1)) (ok (opened-p r rc (success))) (step (sdk-step m 0 2 1)) (sample (sdk-argmax m (Rig-made r)))
+         (_ (sdk-close m)) (cs (calls 0 (sdk-logged) nil)) (class-of (lambda ((k i64)) -> int (car (Call-args (nth k cs)))))
+         (names (list (cons (ffi-read-ptr m 32) "slab") (cons (ffi-read-ptr m 48) "weights") (cons (ffi-read-ptr m 768) "r5_off")
+                      (cons (Rig-qe r) "qe") (cons (class-of 30) "NSString") (cons (class-of 31) "MTLCompileOptions")))
+         (maps (map-names cs 0)) (diff (difference (trace cs (append maps names) cs) (expected) 0)) (bad (audit cs 0 (nothing))))
+    (cond ((not (and ok (fx= step 0) (fx= sample 0))) (cat "clean run: " (str rc) " " (str step) " " (str sample)))
+          ((not (equal diff "")) diff)
+          ((not (equal bad "")) bad)
+          (t (let* ((_ (open-rig r -1)) (first (sdk-logged)) (_ (sdk-step m 0 2 1)) (_ (sdk-close m)) (clean (calls 0 (sdk-logged) nil)))
+               (if (fx= (len clean) (fx- (len cs) 34)) (fault-cases r 0 (len clean) first clean) "calls of a second open"))))))
+
+;; The CPU addresses of the three qualification buffers, by the calls that returned them.
+(def- map-names ((cs (list Call)) (n i64)) -> Names
+  (cond ((null cs) nil)
+        ((equal (Call-name (car cs)) "contents") (cons (cons (Call-result (car cs)) (cat "contents" (str n))) (map-names (cdr cs) (fx+ n 1))))
+        (t (map-names (cdr cs) n))))
+
+;; Messages that the script answers with these words, from rule i on. Returns the memory of their names.
+(def- write-rules ((rules (list (pair str int))) (i i64)) -> (list int) !ffi
+  (if (null rules) nil
+    (let ((name (fc/xalloc-cstr (car (car rules)))))
+      (sdk-rule i name (cdr (car rules)))
+      (cons name (write-rules (cdr rules) (fx+ i 1))))))
+(def- free-all ((ps (list int))) -> i64 !ffi (if (null ps) 0 (progn (fc/xfree (car ps)) (free-all (cdr ps)))))
+
+;; The first complaint of the checks, or "".
+(def- first-complaint ((r Rig) (env int) (cbox int)) -> str !ffi
+  (let* ((a (check-calls r)) (b (if (equal a "") (check-entry r env) a)) (c (if (equal b "") (check-hooks r env cbox) b))
+         (d (if (equal c "") (check-arguments r) c)))
+    (cond ((not (equal d "")) d) ((not (equal (check-device r) "")) (check-device r)) (t (check-old-os r)))))
+
+(def xa-cli-main () -> i64 (!io !fs !ffi)
+  (let* ((sp (ma/make-str-pool)) (cbox (ma/make-create-box)) (env (fc/xalloc 192)) (opts (fc/xalloc 64)) (out-m (fc/xalloc 8))
+         (qe (fc/xalloc 120)) (made (fc/xalloc 16)) (err (fc/xalloc 16)) (maps (fc/xalloc 98304)) (_ (ma/reset-all-hooks cbox)) (_ (sdk-rule 0 0 26))
+         (names (write-rules (list (cons "supportsFamily:" 1009) (cons "UTF8String" (ma/sp-get sp 11)) (cons "maxBufferLength" 1073741824)
+                                   (cons "threadExecutionWidth" 32) (cons "maxTotalThreadsPerThreadgroup" 512) (cons "status" 4)
+                                   (cons "error" 0) (cons "contents" maps)) 1))
+         (_ (ma/write-qual-entry qe 0 sp 0 (ma/k-prof-strict) (ma/k-fam-a9) 11 16777216))
+         (_ (ma/write-open-opts-mtl opts (ma/k-w-copy) 2 (ma/k-be-cpu) 268435456 1 (ma/k-pol-any)))
+         (rc (ma/open-path (nth 1 (sys-argv)) opts out-m err))
+         (bad (if (fx= rc 0) (first-complaint (make-Rig (ffi-read-ptr out-m 0) qe made err sp names) env cbox) "the model did not open")))
+    (fc/close-if-open out-m)
+    (ma/set-create-cb 0 0)
+    (free-all (append names (list cbox env opts out-m qe made err maps)))
+    (ma/free-str-pool sp)
+    (if (equal bad "")
+      (progn (print "[PASS] metal calls: 1083 calls of an open, a STEP, a sample and a close, 1049 faults, hooks, limits and arguments") 0)
+      (progn (print-err (cat "[FAIL] metal calls: " bad)) 1))))

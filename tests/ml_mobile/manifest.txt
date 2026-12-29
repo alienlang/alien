@@ -37,6 +37,7 @@
 # source-checks: ext/ml_mobile/ampk_xxh64_e11_s.als fmt,size
 # source-checks: ext/ml_mobile/metal/ampk_metal_apple_e3_s.als fmt,size
 # source-checks: ext/ml_mobile/metal/ampk_metal_helpers.als fmt,size
+# source-checks: ext/ml_mobile/metal/ampk_metal_host_s.als fmt,size
 # source-checks: ext/ml_mobile/metal/ampk_metal_quant_s.als fmt,size
 # source-checks: ext/ml_mobile/metal/ampk_metal_s.als fmt,size
 # source-checks: ext/ml_mobile/runtime/ampk_cpu_tiers_s.als fmt,size
@@ -173,6 +174,9 @@ tests/ml_mobile/msl/rt_msl_qual.aln metal_emu,fmt,size
 tests/ml_mobile/msl/rt_msl_vectors.als builds,metal_emu,metal_host
 tests/ml_mobile/msl/rt_msl_mxcsr_smoke.aln metal_emu,fmt,size
 tests/ml_mobile/test_metal_host.aln metal_host,fmt,size
+# source-checks: tests/ml_mobile/runtime/metal_services.als fmt,size
+tests/ml_mobile/runtime/metal_services.als metal_host
+tests/ml_mobile/runtime/rt_metal_calls.aln metal_host,fmt,size
 tests/ml_mobile/runtime/rt_metal_host_abi.aln metal_host,fmt,size
 tests/ml_mobile/mlm_metal_gate.aln metal_host,fmt,size
 tests/ml_mobile/runtime/rt_metal_gate.aln metal_host,fmt,size

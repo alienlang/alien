@@ -380,7 +380,7 @@
           (ptr-put-u64! m 459 0)))
       (return 0))))
 
-;; Command dispatch and the checked parts of the initialization that emulate ampk_metal.m on non-Apple hosts.
+;; Command dispatch and the checked parts of the initialization that emulate the Metal backend on non-Apple hosts.
 (def- xa-mlm-metal-emulated-src ()
   '(;; Clear the command control block of an initialized model. Return its address, or 0 when the slab cannot hold it.
     (def ampk_mtl_begin_cmd ((m (ptr u64))) -> i64
@@ -447,7 +447,7 @@
           (if (= rc 21) (return 5384))
           (return (if (= rc 0) 0 5383)))))))
 
-;; metal_meta_native.o of an Apple image: ampk_metal.m brings the real commands.
+;; metal_meta_native.o of an Apple image: ampk_metal_host_s.als brings the real commands.
 (def xa-mlm-metal-apple-src ()
   (append (xa-mlm-metal-gate-src) (xa-mlm-metal-init-src) (xa-mlm-metal-qual-src) (xa-mlm-metal-state-src)))
 

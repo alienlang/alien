@@ -110,7 +110,7 @@
     (and (sentinel-p mem 304 8) (sentinel-p mem (fx+ (model-at) 3792) 8) (sentinel-p mem (fx+ (host-at) 1304) 8)
          (sentinel-p mem (fx+ (made-at) 4) 12)))
 
-  ;; Whether the words of the nth op of an open or a close are the ones that ampk_metal.m expects.
+  ;; Whether the words of the nth op of an open or a close are the ones that ampk_metal_host_s.als expects.
   (def- open-words-p ((mem int) (op i64) (n i64) (twist i64) (ops (list i64))) -> bool !ffi
     (let* ((a (run-word mem 1)) (b (run-word mem 2)) (c (run-word mem 3)) (d (run-word mem 4))
            (dev (handle mem 4 1)) (host (addr mem (host-at)))

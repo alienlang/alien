@@ -960,7 +960,7 @@
           (fc/xfree buf)
           ok))))
 
-  ;; Run every scripted open, command and close of the bridge that ampk_metal.m drives.
+  ;; Run every scripted open, command and close of the bridge that ampk_metal_host_s.als drives.
   (def- check-metal-bridge () -> bool (!io !ffi)
     (let ((mem (fc/xalloc (mb/memory-bytes))))
       (if (= mem 0)

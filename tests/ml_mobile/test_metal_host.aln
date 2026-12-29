@@ -26,6 +26,8 @@
         (cons "metal-vectors" (list "tests/ml_mobile/msl/rt_msl_vectors.als"))
         (cons "probe-inputs" (list "tests/ml_mobile/common/mlm_metal_probe_inputs.aln"))
         (cons "bridge" (list "tests/ml_mobile/common/mlm_metal_bridge.aln"))
+        (cons "rt-calls" (list "tests/ml_mobile/runtime/rt_metal_calls.aln"))
+        (cons "metal-services" (list "tests/ml_mobile/runtime/metal_services.als"))
         (cons "rt-metal-abi" (list "tests/ml_mobile/runtime/rt_metal_host_abi.aln"))
         (cons "gate-oracle" (list "tests/ml_mobile/runtime/rt_metal_gate.aln"))
         (cons "open-native" (list "ext/ml_mobile/open/ampk_open_layout_s.als"))
@@ -349,7 +351,7 @@
                  (cons "AMPK_METAL_POLICY_ANY" 0) (cons "AMPK_METAL_POLICY_STRICT_ONLY" 1)
                  (cons "AMPK_MTL_PROF_NONE" 0) (cons "AMPK_MTL_PROF_STRICT" 1) (cons "AMPK_MTL_PROF_FTZ_V1" 2)
                  (cons "AMPK_MTL_OK" 0) (cons "AMPK_MTL_REJ_FOOTPRINT" 27) (cons "AMPK_MTL_REJ_DEVICE_BIND" 30)
-                 (cons "AMPK_MTL_FAMILY_APPLE8" 1008) (cons "AMPK_MTL_CMD_ERR_STEP" 1) (cons "AMPK_MTL_CMD_ERR_SAMPLE" 2)))
+                 (cons "AMPK_MTL_CMD_ERR_STEP" 1) (cons "AMPK_MTL_CMD_ERR_SAMPLE" 2)))
          (aln-consts
            (list (cons "k-ok" 0) (cons "k-err-arg" 1) (cons "k-err-format" 2) (cons "k-err-memory" 3)
                  (cons "k-err-unsup" 4) (cons "k-err-backend" 8) (cons "k-w-copy" 0) (cons "k-w-map" 1)
@@ -372,7 +374,7 @@
                       (has-exact-line-p h-mtl "#define AMPK_MTL_COMPILE_TAG \"safe-precise-nocontract\"")
                       (s/contains aln-abi "(fc/xalloc-cstr \"safe-precise-nocontract\")"))))
     (if (and (fx= r-c 0) (fx= r-a 0) ok-str)
-      (progn (print "[PASS] metal host constants: all 23 C-header constants, MSL XXH64 and compile tag match rt_metal_host_abi.aln") 0)
+      (progn (print "[PASS] metal host constants: all 22 C-header constants, MSL XXH64 and compile tag match rt_metal_host_abi.aln") 0)
       (progn (print-err "[FAIL] metal host constants: header/Alien constant drift detected") 1))))
 
 ;; Run Valgrind Memcheck on the unified pure-Alien rt_metal_host binary (all 12 suites incl. white-box).
@@ -395,6 +397,69 @@
              0)
            (progn (print-err (cat "[FAIL] metal host valgrind: " (at ra 2))) 1)))))))
 
+;; Compile the runtime with one compiler and list the objects of a harness link, or return nil and the diagnostics.
+(def- runtime-objs ((cc str) (opt str) (extra (list str)) (dir str) (tag str) (shared-dir str))
+  -> (pair bool (list str)) (!io !fs !fs-ro !exec)
+  (let* ((is-mac (equal (car (tc/host-os-arch)) "Darwin")) (tgt (tc/host-alien-target))
+         (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
+         (fenv-o (cat dir "/fenv_" tag ".o")) (dp-o (cat dir "/dp_" tag ".o")) (i8-o (cat dir "/i8_" tag ".o")) (ap-o (cat dir "/ap_" tag ".o"))
+         (mtl-native (cat dir "/metal_runtime_" tag ".o"))
+         (c0 (shader/build-test-object tgt "" (cat dir "/metal_runtime.metal") mtl-native (input-of "metal-vectors")))
+         (c1 (if (fx= (at c0 0) 0)
+               (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c"
+                                                        "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o))) "")
+               c0))
+         (c2 (if (fx= (at c1 0) 0)
+               (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append extra
+                                             (list "-c" "ext/ml_mobile/ampk_tier_neon.c" "-o" dp-o)))))) "")
+               c1))
+         (c3 (if (fx= (at c2 0) 0)
+               (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
+                                             (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8-o)))))) "")
+               c2))
+         (c4 (if (and is-mac (fx= (at c3 0) 0))
+               (sh/exec-cmd (cons cc (append extra (list opt "-fno-objc-arc" "-fobjc-abi-version=2" "-Wall" "-Wextra" "-Werror"
+                                                         "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-o))) "")
+               c3))
+         (mac-objs (if (and is-mac (fx= (at c4 0) 0))
+                     (list ap-o (shader/build-host tgt "" dir nil) "-framework" "Foundation" "-framework" "Metal") nil))
+         (ro (if (fx= (at c4 0) 0) (compile-c-objs cc base (runtime-c-units) dir tag nil) (cons nil (list (at c4 2))))))
+    (if (car ro)
+      (cons t (append (cdr ro) (shader/with-cpu-objects tgt "" dir (tc/open-native-objs shared-dir) (cat shared-dir "/math_e10_native.o")
+                                                        (cat shared-dir "/ampk_scalar_s.o"))
+                      (list mtl-native dp-o i8-o fenv-o) mac-objs))
+      ro)))
+
+;; Send the calls of each name to mlm_wrap_<name>, because Alien-S reserves names that start with two underscores.
+(def- wrap-flags ((names (list str))) -> (list str)
+  (if (null names) nil
+    (append (list (cat "-Wl,--wrap=" (car names)) (cat "-Wl,--defsym=__wrap_" (car names) "=mlm_wrap_" (car names))) (wrap-flags (cdr names)))))
+
+;; Run ampk_metal_host_s.als against the scripted SDK. Its entry points get a prefix, because the runtime of this host
+;; defines the emulated ones.
+(def- run-calls ((cc str) (extra (list str)) (scratch str) (dir str) (pq str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((tgt (tc/host-alien-target)) (main (cat scratch "/rt_metal_calls.o")) (bin (cat scratch "/metal_calls"))
+         (services (cat scratch "/metal_services.o"))
+         (host (shader/build-host tgt "" scratch (list "--sym-prefix" "mlm_")))
+         (sv (sh/exec-cmd (list "build/alien" "--alien-s" "-Os" "--hidden" "--allow-static-mut" "--allow-extern-c" "--allow-extern-leaf"
+                               "mlm_real_qual_next:15:gpr" "--target" tgt "--file" (input-of "metal-services") "--out-obj" services) ""))
+         (m (if (not (fx= (at sv 0) 0)) sv
+              (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--verify-ir" "--caps" "ffi,io,fs" "--target" tgt
+                               "--file" (input-of "rt-calls") "--out-obj" main) "")))
+         (objs (if (fx= (at m 0) 0) (runtime-objs cc "-O1" (cons "-DAMPK_METAL_CALLS=1" extra) scratch "calls" dir) (cons nil (list (at m 2)))))
+         (link (if (car objs)
+                 (sh/exec-cmd (cons cc (append extra (list main host services) (cdr objs)
+                                               (wrap-flags (list "ampk_mtl_qual_next" "ampk_fenv_enter" "ampk_fenv_leave"))
+                                               (list "-Wl,--defsym=__isPlatformVersionAtLeast=mlm_os_at_least"
+                                                     "-Wl,--defsym=mlm_real_qual_next=__real_ampk_mtl_qual_next"
+                                                     "-Wl,--defsym=xa_leafsig_mlm_real_qual_next_338b38a15d73d586=mlm_real_qual_next")
+                                               (tc/host-link-libs) (list "-o" bin))) "")
+                 (vec 1 "" (car (cdr objs)))))
+         (r (if (fx= (at link 0) 0) (sh/exec-cmd (list bin pq) "") link)))
+    (if (and (fx= (at r 0) 0) (s/starts-with (at r 1) "[PASS] metal calls:") (equal (at r 2) ""))
+      (progn (print (s/trim (at r 1))) 0)
+      (progn (print-err (cat "[FAIL] metal calls (exit " (str (at r 0)) "): " (at r 1) (at r 2))) 1))))
+
 ;; Compile and run unified rt_metal_host (all 12 suites incl. white-box & Wave E3 Apple leaves) with one compiler,
 ;; then, when mutants is set, kill the C caller mutants with the same objects.
 (def- build-and-run ((cc str) (label str) (opt str) (extra (list str)) (dir str) (tag str)
@@ -402,47 +467,10 @@
   -> i64 (!io !fs !fs-ro !exec)
   (if (fx= (len rt-obj) 0)
     (tc/skip (cat label ": rt_metal_host.o unavailable"))
-    (let* ((h (tc/host-os-arch))
-           (is-mac (equal (car h) "Darwin"))
-           (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
-           (fenv-o (cat dir (cat "/fenv_" (cat tag ".o"))))
-           (dp-o (cat dir (cat "/dp_" (cat tag ".o"))))
-           (i8-o (cat dir (cat "/i8_" (cat tag ".o"))))
-           (ap-o (cat dir (cat "/ap_" (cat tag ".o"))))
-           (mt-o (cat dir (cat "/mt_" (cat tag ".o"))))
-           (mtl-native (cat dir (cat "/metal_runtime_" (cat tag ".o"))))
+    (let* ((base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
            (bin-al (cat dir (cat "/mtl_al_" tag)))
-           (c0 (shader/build-test-object (tc/host-alien-target) "" (cat dir "/metal_runtime.metal") mtl-native (input-of "metal-vectors")))
-           (c1 (if (fx= (at c0 0) 0)
-                 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c"
-                                                          "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o))) "")
-                 c0))
-           (c2 (if (fx= (at c1 0) 0)
-                 (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append extra
-                                               (list "-c" "ext/ml_mobile/ampk_tier_neon.c" "-o" dp-o)))))) "")
-                 c1))
-           (c3 (if (fx= (at c2 0) 0)
-                 (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
-                                               (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8-o)))))) "")
-                 c2))
-           (c4 (if (and is-mac (fx= (at c3 0) 0))
-                 (sh/exec-cmd (cons cc (append extra (list opt "-fno-objc-arc" "-fobjc-abi-version=2" "-Wall" "-Wextra" "-Werror"
-                                                           "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-o))) "")
-                 c3))
-           (c5 (if (and is-mac (fx= (at c4 0) 0))
-                 (sh/exec-cmd (cons cc (append extra (list opt "-ffp-contract=off" "-fno-fast-math" "-fno-objc-arc"
-                                                           "-fobjc-abi-version=2" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Wall" "-Wextra" "-Werror"
-                                                           "-c" "ext/ml_mobile/ampk_metal.m" "-o" mt-o))) "")
-                 c4))
-           (mac-objs (if is-mac (list ap-o mt-o "-framework" "Foundation" "-framework" "Metal") nil))
-           (ro (if (fx= (at c5 0) 0) (compile-c-objs cc base (runtime-c-units) dir tag nil) (cons nil (list (at c5 2)))))
-           (shared (if (car ro)
-                     (append (cdr ro)
-                             (append (append (shader/with-cpu-objects (tc/host-alien-target) "" dir (tc/open-native-objs shared-dir)
-                                                                    (cat shared-dir "/math_e10_native.o")
-                                                                      (cat shared-dir "/ampk_scalar_s.o"))
-                                             (list mtl-native dp-o i8-o fenv-o)) mac-objs))
-                     nil))
+           (ro (runtime-objs cc opt extra dir tag shared-dir))
+           (shared (if (car ro) (cdr ro) nil))
            (l-al (if (car ro)
                    (sh/exec-cmd (cons cc (append extra (cons rt-obj (append shared (append (tc/host-link-libs) (list "-o" bin-al)))))) "")
                    (vec 1 "" (car (cdr ro))))))
@@ -568,6 +596,13 @@
          (build-and-run cl "metal host trapping ubsan" "-O1"
                         (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined")
                         scratch "ubsan" rt-obj dir pq pf16 pf32 pvad nil)))
+      ((equal id "calls")
+       (cond
+         (is-mac (tc/skip "metal calls: the scripted SDK needs an ELF linker"))
+         ((and (equal san-cc "") (null cl)) (tc/skip "metal calls: clang not found"))
+         ((equal san-cc "") (run-calls (or cl "") nil scratch dir pq))
+         (t (run-calls san-cc (list "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer" "-fno-sanitize-recover=all")
+                       scratch dir pq))))
       ((equal id "asan+ubsan")
        (if (equal san-cc "") (tc/skip (cat "metal host asan+ubsan: " san-why))
          (build-and-run san-cc "metal host asan+ubsan" "-O1"
@@ -626,7 +661,7 @@
              (ao-ok (and (fx= (tc/fails-of r-ao) 0) (fx> (len rt-obj) 0)))
              (ao-skip (and (fx= (tc/fails-of r-ao) 0) (fx= (len rt-obj) 0)))
              (jobs-dir (jobs-directory dir))
-             (results (sh/run-parallel jobs (leg-specs (list "clang" "gcc" "trapping ubsan" "asan+ubsan" "nolibc" "gate")
+             (results (sh/run-parallel jobs (leg-specs (list "clang" "gcc" "trapping ubsan" "asan+ubsan" "nolibc" "gate" "calls")
                                                   jobs-dir dir rt-obj ao-skip (at p 1) san)))
              (r1 (report-job (nth 0 results)))
              (r2 (report-job (nth 1 results)))
@@ -638,7 +673,8 @@
                    (t (run-valgrind-check (cat jobs-dir "/clang") rt-obj pq pf16 pf32 pvad))))
              (r6 (report-job (nth 4 results)))
              (r7 (report-job (nth 5 results)))
-             (tot (fx+ (fx+ r0 r-ao) (fx+ (fx+ r1 r2) (fx+ (fx+ r3 r4) (fx+ r5 (fx+ r6 r7))))))
+             (r8 (report-job (nth 6 results)))
+             (tot (fx+ (fx+ r0 r-ao) (fx+ (fx+ r1 r2) (fx+ (fx+ r3 r4) (fx+ r5 (fx+ r6 (fx+ r7 r8)))))))
              (fails (tc/fails-of tot))
              (skips (tc/skips-of tot)))
         (cond
