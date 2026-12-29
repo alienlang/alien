@@ -6,7 +6,7 @@
   (import str :as s)
   (import bench_protocol.fixtures :as fxs)
 
-  (export check-git-history-bp09)
+  (export check-git-history-bp09 check-full-check-on-archive history-reported?)
 
   ;; Run a sequence of `git -C repo ...` subcommands, evaluating `repo` once.
   (defmacro git-seq! (repo &rest cmds)
@@ -305,6 +305,359 @@
                     (s/contains (at r-bp35-del 2) "uncommitted deletion of .github/ALLOWED_SIGNERS"))
                "BP-35 uncommitted ALLOWED_SIGNERS deletion not rejected by the worktree signer check!"))))
 
+  ;; True iff a `--check` run exited 0, printed no [FAIL], and said what became of the git history: verified, or skipped
+  ;; because the tree is a source archive. An exit 0 that says neither is refused.
+  (def history-reported? ((r (vec any))) -> bool
+    (let ((out (at r 1)))
+      (and (fx= (at r 0) 0)
+           (not (s/contains out "[FAIL]"))
+           (not (s/contains (at r 2) "[FAIL]"))
+           (or (s/contains out "[PASS] git-history: ")
+               (s/contains out "[SKIP] git-history: not inside a git worktree\n")))))
+
+  ;; Check that a run refused the history with exit code 1, named `why`, and reported neither a pass nor a skip.
+  (def- check-refused ((name str) (r (vec any)) (why str)) -> i64 !io
+    (fb/check-true name
+                   (and (fx= (at r 0) 1)
+                        (s/contains (at r 2) "[FAIL] git-history: ")
+                        (s/contains (at r 2) why)
+                        (not (s/contains (at r 1) "git-history: ")))
+                   (cat "expected exit 1 naming '" why "', got exit " (str (at r 0)) ": " (at r 1) (at r 2))))
+
+  ;; Check that a run skipped the history of a source archive with exit code 0.
+  (def- check-skipped ((name str) (r (vec any))) -> i64 !io
+    (fb/check-true name
+                   (and (history-reported? r) (s/contains (at r 1) "[SKIP] git-history: "))
+                   (cat "expected an archive skip, got exit " (str (at r 0)) ": " (at r 1) (at r 2))))
+
+  ;; Write a git wrapper that never shows real git diagnostics. With FAKE_GIT_FAIL set, commands containing that text
+  ;; exit 128 with FAKE_GIT_ERR; otherwise real git runs and FAKE_GIT_ERR replaces its stderr when it fails.
+  (def- write-fake-git! ((path str) (real-git str)) -> any (!fs !exec)
+    (progn
+      (write-file path
+        (cat "#!/bin/sh\n"
+             "if [ -n \"$FAKE_GIT_FAIL\" ]; then\n"
+             "  case \" $* \" in *\"$FAKE_GIT_FAIL\"*) printf '%s\\n' \"$FAKE_GIT_ERR\" >&2; exit 128 ;; esac\n"
+             "fi\n"
+             "\"" real-git "\" \"$@\" 2>/dev/null\n"
+             "rc=$?\n"
+             "[ \"$rc\" -eq 0 ] || printf '%s\\n' \"$FAKE_GIT_ERR\" >&2\n"
+             "exit \"$rc\"\n"))
+      (sh/exec-cmd (list "chmod" "+x" path) "")))
+
+  ;; Build gen_charts with every `git` command routed to `fake-git`. Programs find `git` only in the system directories,
+  ;; so a wrapper on PATH would never run.
+  (def- build-with-fake-git! ((gen-src str) (pmods (list str)) (dir str) (fake-git str) (bin str)) -> (vec any)
+    (!fs !fs-ro !exec)
+    (let* ((src (read-file gen-src))
+           (patched (s/replace-all src "(list \"git\" " (cat "(list \"" fake-git "\" ")))
+           (path (sh/path-join dir "gen_charts_fake_git.aln")))
+      (sh/mkdir-p dir)
+      (copy-pure-mods pmods dir)
+      (write-file path patched)
+      (if (or (equal src patched) (s/contains patched "\"git\""))
+        (vec 1 "" "gen_charts.aln names git outside (list \"git\" ...)")
+        (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" path "--bin" bin) ""))))
+
+  ;; Run `bin args` against the fake git, failing commands that contain `fail` ("" fails none) with message `err`.
+  (def- run-fake ((bin str) (fail str) (err str) (args (list str))) -> (vec any) !exec
+    (sh/exec-env (list (cons "FAKE_GIT_FAIL" fail) (cons "FAKE_GIT_ERR" err)) (cons bin args) ""))
+
+  ;; Write the smallest bench tree that passes `--check --repo-only`: signers, corpus, models, and one registered
+  ;; cohort. Returns that cohort's event.
+  (def- stage-bench-tree! ((root str)) -> (map str any) (!fs !fs-ro !exec)
+    (fxs/with-paths! root ((bdir "bench/ml_mobile") (adir "bench/ml_mobile/archive_linux") (ghdir ".github"))
+      (let* ((_ (sh/mkdir-p adir))
+             (_ (sh/mkdir-p ghdir))
+             (c0 (fb/mk-verified-corpus 4 4 4))
+             (m0 (fb/base-models-pins))
+             (_ (write-file (sh/path-join ghdir "ALLOWED_SIGNERS") (read-file ".github/ALLOWED_SIGNERS")))
+             (_ (fxs/write-json (sh/path-join bdir "corpus.json") c0))
+             (_ (fxs/write-json (sh/path-join bdir "models.json") m0))
+             (bsha (fxs/write-bundle adir "b1.json" c0 m0))
+             (e0 (fxs/ev-reg (fb/jn) "F1" "decode" 1 (list "s1")
+                             (fxs/mk-dec-a "fa1" "matched" 100000000)
+                             (fxs/mk-dec-c "fc1" "matched" 120000000 "matched_to_row_id" "fa1")
+                             "archive_linux/b1.json" bsha))
+             (_ (fxs/write-json (sh/path-join bdir "cohorts_linux.json") (fxs/jobj! "events" (vec e0)))))
+        e0)))
+
+  ;; Check that `--check` refuses the clean repository `repo` when any one git command it depends on fails.
+  (def- check-each-fault ((bin str) (repo str) (faults (list str))) -> i64 (!io !exec)
+    (if (null faults)
+      0
+      (fx+ (check-refused (cat "git-fault-check:" (car faults))
+                          (run-fake bin (car faults) "injected git fault" (list "--check" "--repo-only" "--root" repo))
+                          "injected git fault")
+           (check-each-fault bin repo (cdr faults)))))
+
+  ;; Fail git commands one at a time over a clean history and over an unsigned repair, and run without English
+  ;; diagnostics. `repo` holds two commits, the first of them a root commit.
+  (def- check-fake-git-faults ((bin str) (repo str) (e0 (map str any))) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-paths! repo ((adir "bench/ml_mobile/archive_linux") (cpath "bench/ml_mobile/cohorts_linux.json"))
+      (let* ((base-sha (git-head repo))
+             (check-args (list "--check" "--repo-only" "--root" repo))
+             (verify-args (list "--verify-git-history" base-sha "--root" repo))
+             (f-clean
+               (fxs/checks!
+                 (:expr (check-each-fault bin repo
+                          (list " rev-parse " " ls-tree --full-tree " " ls-tree -r " " show " " log "
+                                " rev-list --parents " " rev-list --full-history " " diff ")))
+                 (:expr (check-refused "git-fault-parent-english"
+                          (run-fake bin " rev-list --parents "
+                                    "fatal: ambiguous argument 'x^1': unknown revision" check-args)
+                          "ambiguous argument"))
+                 (:expr (check-refused "git-fault-rev-parse-english"
+                          (run-fake bin " rev-parse " "fatal: not a git repository" check-args) "not a git repository"))
+                 (:expr (check-refused "git-fault-rev-list-base-ref"
+                          (run-fake bin " rev-list --topo-order " "injected git fault" verify-args)
+                          "injected git fault"))
+                 (:true "git-root-commit-french"
+                        (history-reported?
+                          (run-fake bin "" "fatal : argument ambigu 'x^1' : revision inconnue" check-args))
+                        "a root commit was refused under French git")))
+             (rn-sha (fxs/write-note adir "rn.json" "r" "lost"))
+             (e-rep (fxs/ev-repair (get e0 "entry_sha256") (get e0 "entry_sha256")
+                                   "archive-lost" "archive_linux/rn.json" rn-sha))
+             (_ (stage-repair-files! adir cpath (vec e0 e-rep) t))
+             (_ (git-commit! repo "unsigned repair"))
+             (log-at (lambda ((ref str)) (cat " show " ref ":bench/ml_mobile/cohorts_linux.json "))))
+        (fxs/checks!
+          (:expr f-clean)
+          (:expr (check-refused "git-unsigned-repair" (run-fake bin "" "" verify-args) "zero pinned signer keys"))
+          (:expr (check-refused "git-unsigned-repair-show-fault"
+                   (run-fake bin " show " "injected git fault" verify-args) "injected git fault"))
+          (:expr (check-refused "git-unsigned-repair-show-head-fault"
+                   (run-fake bin (log-at "HEAD") "injected git fault" verify-args) "injected git fault"))
+          (:expr (check-refused "git-unsigned-repair-show-commit-fault"
+                   (run-fake bin (log-at (git-head repo)) "injected git fault" verify-args) "injected git fault"))
+          (:expr (check-refused "git-unsigned-repair-ls-tree-fault"
+                   (run-fake bin " ls-tree " "injected git fault" verify-args) "injected git fault"))
+          (:expr (check-refused "git-unsigned-repair-diff-fault"
+                   (run-fake bin " diff " "injected git fault" verify-args) "injected git fault"))))))
+
+  ;; Check signed repairs in the shared history `gctx`: a signature that cannot be checked is refused, and an archive
+  ;; that git fails to read is not taken for a missing one, which would let a repair replace a healthy archive.
+  (def- check-signed-repair-faults ((gen-bin str) (bin str) (gctx (map str any))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((repo (get gctx "repo"))
+           (rep-evs (vec (get gctx "e0") (get gctx "e1") (get gctx "e-rep")))
+           (args (list "--verify-git-history" (get gctx "base-sha") "--root" repo))
+           (_ (git-reset! repo (get gctx "clean-sha")))
+           (_ (stage-repair-files! (get gctx "adir") (get gctx "cpath") rep-evs t))
+           (_ (git-commit-signed! repo (get gctx "keyf") "signed repair missing archive"))
+           (r-ok (run-fake bin "" "" args))
+           (r-verify (run-fake bin " verify-commit " "injected git fault" args))
+           (_ (git-seq! repo ("config" "gpg.ssh.program" "/missing/ssh-keygen")))
+           (r-signer (run-git-verify gen-bin (get gctx "base-sha") repo))
+           (_ (git-seq! repo ("config" "--unset" "gpg.ssh.program")))
+           (_ (git-reset! repo (get gctx "clean-sha")))
+           (_ (stage-repair-files! (get gctx "adir") (get gctx "cpath") rep-evs nil))
+           (_ (git-commit-signed! repo (get gctx "keyf") "signed repair healthy archive"))
+           (archive (cat " show " (git-head repo) ":bench/ml_mobile/archive_linux/b1.json "))
+           (r-archive (run-fake bin archive "injected git fault" args)))
+      (fxs/checks!
+        (:ok "git-signed-repair" r-ok)
+        (:expr (check-refused "git-signed-repair-verify-fault" r-verify "injected git fault"))
+        (:expr (check-refused "git-signed-repair-broken-signer" r-signer "failed git verify-commit"))
+        (:expr (check-refused "git-signed-repair-archive-fault" r-archive "injected git fault")))))
+
+  ;; Copy the tree `src` to `dst`, `.git` included.
+  (def- copy-repo! ((src str) (dst str)) -> any !exec
+    (sh/exec-cmd (list "cp" "-R" src dst) ""))
+
+  ;; True iff git finds a repository in `dir` or a parent directory.
+  (def- in-git-repo? ((dir str)) -> bool !exec
+    (fx= (at (sh/exec-cmd (list "git" "-C" dir "rev-parse" "--git-dir") "") 0) 0))
+
+  ;; Return the reason for refusing a repository in `scratch` that git passes over: git finds none, or an outer one.
+  (def- passed-over-reason ((scratch str)) -> str !exec
+    (if (in-git-repo? scratch) "not a usable git worktree" "git rev-parse failed"))
+
+  ;; Check real repositories that git cannot use as a worktree, and a depth-1 clone that it can.
+  (def- check-real-repo-states ((gen-bin str) (repo str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-paths! scratch ((corrupt "git_corrupt_head") (outer "git_outer") (bare "git_core_bare")
+                              (gitfile "git_bad_gitfile") (dangling "git_dangling_link") (shallow "git_shallow"))
+      (let* ((nested (sh/path-join outer "nested"))
+             (unusable "not a usable git worktree")
+             (passed-over (passed-over-reason scratch))
+             (_ (copy-repo! repo corrupt))
+             (_ (write-file (sh/path-join corrupt ".git/HEAD") "not-a-ref-at-all\n"))
+             ;; Git passes over the corrupt nested repository and would audit the outer one, which has no protocol
+             ;; commit.
+             (_ (git-init-repo! outer))
+             (_ (write-file (sh/path-join outer "note.txt") "outer\n"))
+             (_ (git-commit! outer "outer"))
+             (_ (copy-repo! corrupt nested))
+             (_ (copy-repo! repo bare))
+             (_ (git-seq! bare ("config" "core.bare" "true")))
+             (_ (stage-bench-tree! gitfile))
+             (_ (write-file (sh/path-join gitfile ".git") "gitdir: missing\n"))
+             (_ (stage-bench-tree! dangling))
+             (_ (sh/exec-cmd (list "ln" "-s" "missing" (sh/path-join dangling ".git")) ""))
+             (_ (sh/exec-cmd (list "git" "clone" "--depth" "1" (cat "file://" (sh/abs-path repo)) shallow) ""))
+             (r-shallow (run-repo-check gen-bin shallow)))
+        (fxs/checks!
+          (:expr (check-refused "git-corrupt-head" (run-repo-check gen-bin corrupt) passed-over))
+          (:expr (check-refused "git-corrupt-head-nested" (run-repo-check gen-bin nested) unusable))
+          (:expr (check-refused "git-corrupt-head-nested-base-ref" (run-git-verify gen-bin "HEAD" nested) unusable))
+          (:expr (check-refused "git-core-bare" (run-repo-check gen-bin bare) unusable))
+          (:expr (check-refused "git-bad-gitfile" (run-repo-check gen-bin gitfile) "git rev-parse failed"))
+          (:expr (check-refused "git-dangling-link" (run-repo-check gen-bin dangling) passed-over))
+          (:true "git-shallow-depth-1"
+                 (and (sh/file-p (sh/path-join shallow ".git/shallow")) (history-reported? r-shallow)
+                      (s/contains (at r-shallow 1) "over 1 commit(s) and 1 cohort log(s)"))
+                 (cat "depth-1 clone refused: " (at r-shallow 1) (at r-shallow 2)))))))
+
+  ;; Check that a real `git clone --bare` of a history with an unsigned repair is refused, never skipped. A bare
+  ;; repository has no `.git` entry. The bench tree is put into it, and below it, so that only the history can fail.
+  (def- check-bare-clones ((gen-bin str) (repo str) (e0 (map str any)) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-paths! scratch ((src "git_bare_source") (bare "git_bare_clone") (bad-head "git_bare_bad_head")
+                              (no-head "git_bare_no_head") (remnant "git_bare_remnant")
+                              (packed "git_bare_packed_refs"))
+      (let* ((adir (sh/path-join src "bench/ml_mobile/archive_linux"))
+             (below (sh/path-join bare "export"))
+             (unusable "not a usable git worktree")
+             (passed-over (passed-over-reason scratch))
+             (_ (copy-repo! repo src))
+             (rn-sha (fxs/write-note adir "rn.json" "r" "lost"))
+             (e-rep (fxs/ev-repair (get e0 "entry_sha256") (get e0 "entry_sha256")
+                                   "archive-lost" "archive_linux/rn.json" rn-sha))
+             (_ (stage-repair-files! adir (sh/path-join src "bench/ml_mobile/cohorts_linux.json") (vec e0 e-rep) t))
+             (_ (git-commit! src "unsigned repair"))
+             (r-clone (sh/exec-cmd (list "git" "clone" "--bare" (sh/abs-path src) bare) ""))
+             (r-is-bare (sh/exec-cmd (list "git" "-C" bare "rev-parse" "--is-bare-repository") ""))
+             (_ (sh/mkdir-p below))
+             (_ (sh/exec-cmd (list "cp" "-R" (sh/path-join src "bench") (sh/path-join src ".github") below) ""))
+             (_ (sh/exec-cmd (list "cp" "-R" (sh/path-join src "bench") (sh/path-join src ".github") bare) ""))
+             (_ (copy-repo! bare bad-head))
+             (_ (write-file (sh/path-join bad-head "HEAD") "not-a-ref-at-all\n"))
+             (_ (copy-repo! bare no-head))
+             (_ (sh/exec-cmd (list "rm" (sh/path-join no-head "HEAD")) ""))
+             ;; Only the directories of loose objects and refs/tags are left to tell this one by.
+             (_ (copy-repo! no-head remnant))
+             (_ (sh/exec-cmd (list "rm" "-rf" (sh/path-join remnant "objects/info") (sh/path-join remnant "objects/pack")
+                                   (sh/path-join remnant "refs/heads") (sh/path-join remnant "packed-refs")) ""))
+             ;; All refs of this one are in packed-refs, and refs is empty.
+             (_ (copy-repo! no-head packed))
+             (_ (sh/exec-cmd (list "rm" "-rf" (sh/path-join packed "refs")) ""))
+             (_ (sh/mkdir-p (sh/path-join packed "refs"))))
+        (fxs/checks!
+          (:true "git-clone-bare-is-bare"
+                 (and (fx= (at r-clone 0) 0) (equal (at r-is-bare 1) "true\n")
+                      (not (sh/exists-p (sh/path-join bare ".git"))))
+                 (cat "no bare clone: " (at r-clone 2) (at r-is-bare 2)))
+          (:expr (check-refused "git-clone-bare" (run-repo-check gen-bin bare) unusable))
+          (:expr (check-refused "git-clone-bare-base-ref" (run-git-verify gen-bin "HEAD~1" bare) unusable))
+          (:expr (check-refused "git-clone-bare-below" (run-repo-check gen-bin below) unusable))
+          (:expr (check-refused "git-clone-bare-corrupt-head" (run-repo-check gen-bin bad-head) passed-over))
+          (:expr (check-refused "git-clone-bare-lost-head" (run-repo-check gen-bin no-head) passed-over))
+          (:expr (check-refused "git-clone-bare-remnant" (run-repo-check gen-bin remnant) passed-over))
+          (:expr (check-refused "git-clone-bare-packed-refs" (run-repo-check gen-bin packed) passed-over))))))
+
+  ;; Create a temporary directory for a source archive. It must be outside every repository, so /tmp is used when
+  ;; TMPDIR is inside one.
+  (def- mktemp-archive-dir ((prefix str)) -> str (!fs !exec)
+    (let ((made (if (in-git-repo? (sh/getenv-or "TMPDIR" "/tmp"))
+                  (sh/exec-cmd (list "mktemp" "-d" (cat "/tmp/" prefix ".XXXXXX")) "")
+                  (vec 1 "" ""))))
+      (if (fx= (at made 0) 0) (s/trim (at made 1)) (sh/mktemp-dir prefix))))
+
+  ;; Check that a tree with no repository in any parent is skipped, whatever language git reports that in, and also when
+  ;; it has empty folders with the names git uses, or entries with those names that are not of the kind git makes.
+  (def- check-archive-skips ((gen-bin str) (fake-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((dir (mktemp-archive-dir "mlm-archive"))
+           (_ (stage-bench-tree! dir))
+           (args (list "--check" "--repo-only" "--root" dir))
+           (named (sh/path-join dir "named"))
+           (_ (stage-bench-tree! named))
+           (_ (sh/mkdir-p (sh/path-join named "objects")))
+           (_ (sh/mkdir-p (sh/path-join named "refs")))
+           ;; HEAD is one sign of a repository, so counting any other entry here would refuse this archive.
+           (files (sh/path-join dir "files"))
+           (_ (stage-bench-tree! files))
+           (_ (fxs/with-paths! files ((objects "objects") (refs "refs") (packed-refs "packed-refs"))
+                (sh/mkdir-p objects)
+                (sh/mkdir-p refs)
+                (sh/mkdir-p packed-refs)
+                (sh/exec-cmd (list "touch" (sh/path-join files "HEAD") (sh/path-join objects "info")
+                                   (sh/path-join objects "pack") (sh/path-join objects "ab")
+                                   (sh/path-join refs "heads") (sh/path-join refs "tags")) "")))
+           (tot (fxs/checks!
+                  (:expr (check-skipped "archive-skip-empty-objects-refs" (run-repo-check gen-bin named)))
+                  (:expr (check-skipped "archive-skip-git-named-files" (run-repo-check gen-bin files)))
+                  (:expr (check-skipped "archive-skip" (run-repo-check gen-bin dir)))
+                  (:expr (check-skipped "archive-skip-french"
+                           (run-fake fake-bin ""
+                             "fatal: ni ceci ni aucun de ses repertoires parents n'est un depot git" args)))
+                  (:expr (check-skipped "archive-skip-german"
+                                        (run-fake fake-bin "" "Schwerwiegend: Kein Git-Repository" args))))))
+      (sh/exec-cmd (list "rm" "-rf" dir) "")
+      tot))
+
+  ;; Test that the history audit refuses every git failure and unusable repository, and skips only a source archive.
+  (def- check-git-history-faults ((gen-bin str) (gen-src str) (pmods (list str)) (scratch str) (gctx (map str any)))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let (((real-git (? str)) (sh/which "git")))
+      (if (null real-git)
+        (progn (print "[SKIP] bench_protocol git history faults: git not found") 0)
+        (fxs/with-paths! scratch ((repo "git_faults") (fake-git "fake_git") (bin "gen_charts_fake_git_bin"))
+          (let* ((fake-abs (sh/abs-path fake-git))
+                 (_ (write-fake-git! fake-git real-git))
+                 (bld (build-with-fake-git! gen-src pmods (sh/path-join scratch "fake_git_src") fake-abs bin)))
+            (if (not (fx= (at bld 0) 0))
+              (fb/check-true "git-fault-build" nil (at bld 2))
+              (let* ((_ (git-init-repo! repo))
+                     (e0 (stage-bench-tree! repo))
+                     (_ (git-commit! repo "root"))
+                     (_ (write-file (sh/path-join repo "bench/ml_mobile/README.md") "second\n"))
+                     (_ (git-commit! repo "second")))
+                (fxs/checks!
+                  (:expr (check-real-repo-states gen-bin repo scratch))
+                  (:expr (check-bare-clones gen-bin repo e0 scratch))
+                  (:expr (check-archive-skips gen-bin bin))
+                  (:expr (check-signed-repair-faults gen-bin bin gctx))
+                  (:expr (check-fake-git-faults bin repo e0))))))))))
+
+  ;; Copy repository paths into the same places under `dir`.
+  (def- copy-paths! ((paths (list str)) (dir str)) -> any (!fs !exec)
+    (if (null paths)
+      nil
+      (let ((dst (sh/path-join dir (car paths))))
+        (sh/mkdir-p (sh/dirname dst))
+        (sh/copy-tree (car paths) dst)
+        (copy-paths! (cdr paths) dir))))
+
+  ;; Test the acceptance rule for `--check` output, then run the full `--check`, Section 4 fixtures included, in a copy
+  ;; of this tree that has no `.git`. `suite-files` are the sources of this suite. The caller must not run this from
+  ;; inside such a check, which would recurse.
+  (def check-full-check-on-archive ((gen-bin str) (suite-files (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((skip "[SKIP] git-history: not inside a git worktree\n")
+           (dir (mktemp-archive-dir "mlm-archive-full"))
+           (data (list "lib" "bench/ml_mobile" "docs/assets/bench/ml" ".github/ALLOWED_SIGNERS"))
+           (_ (copy-paths! (append data suite-files) dir))
+           (_ (sh/exec-cmd (list "ln" "-s" (sh/abs-path "build") dir) ""))
+           (r (sh/exec-in-dir dir nil (list (sh/abs-path gen-bin) "--check") ""))
+           (tot (fxs/checks!
+                  (:true "history-reported-pass"
+                         (history-reported? (vec 0 "[PASS] git-history: ok\n" "")) "pass refused")
+                  (:true "history-reported-skip" (history-reported? (vec 0 skip "")) "archive skip refused")
+                  (:true "history-reported-silent"
+                         (not (history-reported? (vec 0 "[PASS] manifest\n" ""))) "silent exit 0 accepted")
+                  (:true "history-reported-other-skip"
+                         (not (history-reported? (vec 0 "[SKIP] git-history: git unavailable\n" "")))
+                         "unexplained skip accepted")
+                  (:true "history-reported-fail"
+                         (not (or (history-reported? (vec 0 skip "[FAIL] x\n")) (history-reported? (vec 1 skip ""))))
+                         "failure accepted")
+                  (:expr (check-skipped "archive-full-check" r))
+                  (:true "archive-full-check-ran-fixtures" (s/contains (at r 1) "[PASS] bench_protocol: ")
+                         "the full check of an archive did not run the Section 4 fixtures"))))
+      (sh/exec-cmd (list "rm" "-rf" dir) "")
+      (if (fx= tot 0)
+        (print "[PASS] bench_protocol source archive: full --check passes without a .git")
+        nil)
+      tot))
+
   ;; Test BP-09/22/23/24/29/31/33/34/35/38 --verify-git-history with git/ssh-keygen preflight!
   (def check-git-history-bp09 ((gen-bin str) (gen-src str) (pmods (list str)) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
     (cond
@@ -360,15 +713,17 @@
                   (_ (git-commit! repo "rewrite history"))
                   (r-rew (run-git-verify gen-bin base-sha repo))
                   (gctx (fxs/jobj! "repo" repo "base-sha" base-sha "clean-sha" clean-sha "adir" adir "ghdir" ghdir
-                               "cpath" cpath "pub" pub "e0" e0 "e1" e1 "e-rep" e-rep "a1" a1 "c1" c1))
+                               "cpath" cpath "keyf" keyf "pub" pub "e0" e0 "e1" e1 "e-rep" e-rep "a1" a1 "c1" c1))
                   (tot (fxs/checks!
                          (:expr (check-git-history-r2-attacks gen-bin gen-src pmods scratch gctx))
+                         (:expr (check-git-history-faults gen-bin gen-src pmods scratch gctx))
                          (:ok "bp09-append-only-ok" r-ok)
                          (:fail "bp09-unsigned-repair-rej" r-unsig "unsigned repair accepted!")
                          (:ok "bp09-signed-repair-ok" r-sig-ok)
                          (:fail "bp09-fresh-repair-healthy-rej" r-fresh-bad "repair on healthy archive accepted!")
                          (:fail "bp09-history-rewrite-rej" r-rew "history rewrite accepted!"))))
              (if (fx= tot 0)
-               (print "[PASS] bench_protocol CI git-history append-only, SSH-signed repair, BP-22/23/24/31/33/34/35/38 attacks (21 tests)")
+               (print (cat "[PASS] bench_protocol CI git-history append-only, SSH-signed repair, "
+                           "BP-22/23/24/31/33/34/35/38 attacks, & git failures (63 tests)"))
                nil)
              tot)))))))

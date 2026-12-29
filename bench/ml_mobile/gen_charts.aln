@@ -497,10 +497,37 @@
 (def- str-member? ((x str) (xs (list str))) -> bool
   (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-member? x (cdr xs)))))
 
-;; Read file bytes at `<ref>:<rel>` inside git repo `root`; returns None if path absent at ref.
-(def- git-show-opt ((root str) (ref str) (rel str)) -> (res/Option str) (!exec)
-  (let ((r (sh/exec-cmd (list "git" "-C" root "show" (cat ref ":" rel)) "")))
-    (if (fx= (at r 0) 0) (res/Some (at r 1)) (res/None))))
+;; Run `git -C root <args>` and return its stdout. A nonzero exit is always an error, never empty output.
+(def- git-out ((root str) (args (list str))) -> (res/Result str str) !exec
+  (let ((r (sh/exec-cmd (append (list "git" "-C" root) args) "")))
+    (if (fx= (at r 0) 0)
+      (res/Ok (at r 1))
+      (res/Err (cat "git " (car args) " failed (exit " (str (at r 0)) "): " (s/trim (at r 2)))))))
+
+;; Read file bytes at `<ref>:<rel>`. Only an empty tree listing makes a path absent; a path that is listed but
+;; cannot be shown is an error.
+(def- git-show-opt ((root str) (ref str) (rel str)) -> (res/Result (res/Option str) str) !exec
+  (m/let-result (res/Ok res/Err)
+    ((entry (git-out root (list "ls-tree" "--full-tree" ref "--" rel))))
+    (if (fx= (len (s/trim entry)) 0)
+      (res/Ok (res/None))
+      (res/result-map (git-out root (list "show" (cat ref ":" rel))) (lambda (txt) (res/Some txt))))))
+
+;; Read .github/ALLOWED_SIGNERS at `ref`, or "" when that tree has no such file.
+(def- git-signers-at ((root str) (ref str)) -> (res/Result str str) !exec
+  (res/result-map (git-show-opt root ref ".github/ALLOWED_SIGNERS") (lambda (o) (res/option-unwrap-or o ""))))
+
+;; Return the first parent of `commit` from the commit graph, or the empty tree when it lists none (a root commit
+;; or the boundary of a shallow clone).
+(def- git-first-parent ((root str) (commit str)) -> (res/Result str str) !exec
+  (m/let-result (res/Ok res/Err)
+    ((out (git-out root (list "rev-list" "--parents" "-n" "1" commit "--"))))
+    (let ((ids (s/split-ws out)))
+      (cond
+        ((or (null ids) (not (equal (car ids) commit)))
+         (res/Err (cat "git rev-list --parents did not list commit " commit)))
+        ((null (cdr ids)) (res/Ok (git-empty-tree)))
+        (t (res/Ok (cadr ids)))))))
 
 ;; Parse events[] array from a cohorts JSON text.
 (def- parse-events-arr ((txt str)) -> (res/Result bj/JArrVec str)
@@ -522,8 +549,9 @@
 ;; Verify one cohort log at `new-ref` strictly appends to `old-ref`; returns (old-len . new-events).
 (def- verify-log-append-only ((root str) (old-ref str) (new-ref str) (rel str))
   -> (res/Result (pair i64 bj/JArrVec) str) !exec
-  (let ((o-opt (git-show-opt root old-ref rel))
-        (n-opt (git-show-opt root new-ref rel)))
+  (m/let-result (res/Ok res/Err)
+    ((o-opt (git-show-opt root old-ref rel))
+     (n-opt (git-show-opt root new-ref rel)))
     (match n-opt
       ((res/None)
        (match o-opt
@@ -563,17 +591,20 @@
   (if (null ks) m (put-all-str (cdr ks) (put m (car ks) t))))
 
 ;; Collect all integrity_repair entry_sha256 values present at `ref` across all cohort logs.
-(def- collect-ref-repairs ((root str) (ref str) (logs (list str)) (acc (map str bool))) -> (map str bool) !exec
+(def- collect-ref-repairs ((root str) (ref str) (logs (list str)) (acc (map str bool)))
+  -> (res/Result (map str bool) str) !exec
   (if (null logs)
-    acc
-    (match (git-show-opt root ref (car logs))
-      ((res/None) (collect-ref-repairs root ref (cdr logs) acc))
-      ((res/Some txt)
-       (match (parse-events-arr txt)
-         ((res/Err _) (collect-ref-repairs root ref (cdr logs) acc))
-         ((res/Ok evs)
-          (collect-ref-repairs root ref (cdr logs)
-                               (put-all-str (collect-new-repairs evs 0 (len evs) (map) nil) acc))))))))
+    (res/Ok acc)
+    (m/let-result (res/Ok res/Err)
+      ((log (git-show-opt root ref (car logs))))
+      (match log
+        ((res/None) (collect-ref-repairs root ref (cdr logs) acc))
+        ((res/Some txt)
+         (match (parse-events-arr txt)
+           ((res/Err _) (collect-ref-repairs root ref (cdr logs) acc))
+           ((res/Ok evs)
+            (collect-ref-repairs root ref (cdr logs)
+                                 (put-all-str (collect-new-repairs evs 0 (len evs) (map) nil) acc)))))))))
 
 ;; True iff allowed_signers text contains at least one non-comment, non-blank signer line.
 (def- has-real-signer-line? ((lines (list str))) -> bool
@@ -597,15 +628,18 @@
         (res/Err (cat "commit " commit " failed git verify-commit against base-ref ALLOWED_SIGNERS: " (s/trim (at r 2))))))))
 
 ;; Check whether a single referenced archive path under bench/ml_mobile/ is intact at git commit `commit`.
-(def- git-file-hash-ok? ((root str) (commit str) (rel-in-bench str) (want-sha str)) -> bool !exec
+(def- git-file-hash-ok? ((root str) (commit str) (rel-in-bench str) (want-sha str))
+  -> (res/Result bool str) !exec
   (if (fx= (len rel-in-bench) 0)
-    nil
+    (res/Ok nil)
     (let ((full (if (s/starts-with rel-in-bench "bench/ml_mobile/")
                   rel-in-bench
                   (cat "bench/ml_mobile/" (norm-rel-path rel-in-bench)))))
-      (match (git-show-opt root commit full)
-        ((res/None) nil)
-        ((res/Some raw) (equal (bj/sha256-str raw) want-sha))))))
+      (m/let-result (res/Ok res/Err)
+        ((file (git-show-opt root commit full)))
+        (match file
+          ((res/None) (res/Ok nil))
+          ((res/Some raw) (res/Ok (equal (bj/sha256-str raw) want-sha))))))))
 
 ;; Find log entry with entry_sha256 == want in evs[0..limit).
 (def- find-entry-by-sha ((evs bj/JArrVec) (i i64) (lim i64) (want str)) -> (res/Option bj/JObjMap)
@@ -617,7 +651,7 @@
       (_ (find-entry-by-sha evs (fx+ i 1) lim want)))))
 
 ;; Check whether target entry `te` has an intact archive at commit `commit` (used by --fresh-repair-check!).
-(def- git-entry-intact? ((root str) (commit str) (te bj/JObjMap)) -> bool !exec
+(def- git-entry-intact? ((root str) (commit str) (te bj/JObjMap)) -> (res/Result bool str) !exec
   (let ((et (bj/obj-str te "event_type" "")))
     (cond
       ((equal et "cohort_registered")
@@ -630,7 +664,7 @@
        (git-file-hash-ok? root commit (bj/obj-str te "withdraw_note_file" "") (bj/obj-str te "withdraw_note_sha256" "")))
       ((equal et "quality_archived")
        (git-file-hash-ok? root commit (bj/obj-str te "archive_file" "") (bj/obj-str te "quality_evidence_sha256" "")))
-      (t t))))
+      (t (res/Ok t)))))
 
 ;; Verify newly appended cohort_registered replay_bundle_file snapshots match corpus.json/models.json at `commit` (BP-22).
 (def- verify-new-reg-bundles-at-commit ((root str) (commit str) (evs bj/JArrVec) (i i64) (n i64))
@@ -641,12 +675,15 @@
       ((bj/JObj e)
        (if (not (equal (bj/obj-str e "event_type" "") "cohort_registered"))
          (verify-new-reg-bundles-at-commit root commit evs (fx+ i 1) n)
-         (let* ((bf (bj/obj-str e "replay_bundle_file" ""))
-                (bsha (bj/obj-str e "replay_bundle_sha256" ""))
-                (full (if (s/starts-with bf "bench/ml_mobile/") bf (cat "bench/ml_mobile/" (norm-rel-path bf))))
-                (c-opt (git-show-opt root commit "bench/ml_mobile/corpus.json"))
-                (m-opt (git-show-opt root commit "bench/ml_mobile/models.json")))
-           (match (git-show-opt root commit full)
+         (m/let-result (res/Ok res/Err)
+           ((bf (res/Ok (bj/obj-str e "replay_bundle_file" "")))
+            (bsha (res/Ok (bj/obj-str e "replay_bundle_sha256" "")))
+            (c-opt (git-show-opt root commit "bench/ml_mobile/corpus.json"))
+            (m-opt (git-show-opt root commit "bench/ml_mobile/models.json"))
+            (b-opt (git-show-opt root commit (if (s/starts-with bf "bench/ml_mobile/")
+                                               bf
+                                               (cat "bench/ml_mobile/" (norm-rel-path bf))))))
+           (match b-opt
              ((res/None) (res/Err (cat "commit " commit ": missing replay_bundle_file " bf)))
              ((res/Some braw)
               (if (not (equal (bj/sha256-str braw) bsha))
@@ -696,9 +733,13 @@
              (match (find-entry-by-sha evs 0 i tgt)
                ((res/None) (res/Err (cat "fresh-repair-check: unknown target_entry_sha256 " tgt)))
                ((res/Some te)
-                (if (git-entry-intact? root commit te)
-                  (res/Err (cat "fresh-repair-check: commit " commit " appended integrity_repair against intact archive"))
-                  (verify-fresh-repairs-at-commit root commit evs (fx+ i 1) n base-reps))))))))
+                (match (git-entry-intact? root commit te)
+                  ((res/Err err) (res/Err err))
+                  ((res/Ok intact)
+                   (if intact
+                     (res/Err (cat "fresh-repair-check: commit " commit
+                                   " appended integrity_repair against intact archive"))
+                     (verify-fresh-repairs-at-commit root commit evs (fx+ i 1) n base-reps))))))))))
       (_ (verify-fresh-repairs-at-commit root commit evs (fx+ i 1) n base-reps)))))
 
 ;; Verify all cohort logs modified in one commit `commit` against `parent` (updating verified-repairs map).
@@ -743,8 +784,9 @@
   -> (res/Result str str) (!fs !fs-ro !exec)
   (if (not (str-member? ".github/ALLOWED_SIGNERS" changed))
     (res/Ok cur-signers)
-    (let ((new-sig (res/option-unwrap-or (git-show-opt root c ".github/ALLOWED_SIGNERS") ""))
-          (cur-has-keys (has-real-signer-line? (split-lines cur-signers))))
+    (m/let-result (res/Ok res/Err)
+      ((new-sig (git-signers-at root c))
+       (cur-has-keys (res/Ok (has-real-signer-line? (split-lines cur-signers)))))
       (cond
         ((equal new-sig cur-signers) (res/Ok cur-signers))
         ((and (not cur-has-keys) (fx> (len anchor-sha) 0) (equal (bj/sha256-str new-sig) anchor-sha))
@@ -758,7 +800,7 @@
            ((res/Err e) (res/Err (cat "BP-23/BP-31/BP-35 unauthorized .github/ALLOWED_SIGNERS change in " e)))
            ((res/Ok _) (res/Ok new-sig))))))))
 
-;; Walk commits in topological order, diffing each commit explicitly against its first parent `<c>^1` (BP-24 merge-safe!),
+;; Walk commits in topological order, diffing each commit explicitly against its first parent (BP-24 merge-safe!),
 ;; auditing .github/ALLOWED_SIGNERS against pre-commit trusted signers (BP-23/BP-31), and verifying repairs & bundles.
 ;; When `read-parent-tree` is true (anchor-rooted full-history audit), parent signers come from the already-audited parent commit tree.
 (def- verify-commits-loop ((root str) (commits (list str)) (base-sig str) (sig-map (map str str))
@@ -767,23 +809,19 @@
   -> (res/Result (map str bool) str) (!fs !fs-ro !exec)
   (if (null commits)
     (res/Ok ver-reps)
-    (let* ((c (car commits))
-           (pr (sh/exec-cmd (list "git" "-C" root "rev-parse" (cat c "^1")) ""))
-           (parent (if (fx= (at pr 0) 0) (s/trim (at pr 1)) (git-empty-tree)))
-           (parent-sig (cond
-                         ((has sig-map parent) (get sig-map parent))
-                         (read-parent-tree
-                          (if (equal parent (git-empty-tree))
-                            ""
-                            (res/option-unwrap-or (git-show-opt root parent ".github/ALLOWED_SIGNERS") "")))
-                         (t base-sig)))
-           (dr (sh/exec-cmd (list "git" "-C" root "diff" "--no-renames" "--name-only" parent c) ""))
-           (changed (split-lines (at dr 1)))
-           (logs (filter-cohort-paths changed nil)))
+    (let ((c (car commits)))
       ;; Audit .github/ALLOWED_SIGNERS change BEFORE trusting any new key, and verify logs against pre-commit parent-sig!
       (m/let-result (res/Ok res/Err)
-        ((next-signers (audit-signers-change root c changed parent-sig anchor-sha tmp-dir))
-         (ver2 (verify-commit-logs root parent c logs parent-sig tmp-dir base-reps ver-reps)))
+        ((parent (git-first-parent root c))
+         (parent-sig (cond
+                       ((has sig-map parent) (res/Ok (get sig-map parent)))
+                       (read-parent-tree (git-signers-at root parent))
+                       (t (res/Ok base-sig))))
+         (diff (git-out root (list "diff" "--no-renames" "--name-only" parent c)))
+         (changed (res/Ok (split-lines diff)))
+         (next-signers (audit-signers-change root c changed parent-sig anchor-sha tmp-dir))
+         (ver2 (verify-commit-logs root parent c (filter-cohort-paths changed nil) parent-sig tmp-dir
+                                   base-reps ver-reps)))
         (verify-commits-loop root (cdr commits) base-sig (put sig-map c next-signers)
           anchor-sha read-parent-tree tmp-dir base-reps ver2)))))
 
@@ -803,43 +841,119 @@
       ((res/Err e) (res/Err e))
       ((res/Ok _) (verify-base-to-head-logs root base-ref (cdr logs))))))
 
+;; Verify every cohort log and commit since `base-ref`; returns the number of cohort logs seen.
+(def- verify-history-since ((root str) (base-ref str) (commits (list str)) (anchor-sha str)
+                            (read-parent-tree bool) (tmp-dir str))
+  -> (res/Result i64 str) (!fs !fs-ro !exec)
+  (m/let-result (res/Ok res/Err)
+    ((lb (git-out root (list "ls-tree" "-r" "--name-only" base-ref "bench/ml_mobile")))
+     (lh (git-out root (list "ls-tree" "-r" "--name-only" "HEAD" "bench/ml_mobile")))
+     (all-logs (res/Ok (uniq-strs (filter-cohort-paths (append (split-lines lb) (split-lines lh)) nil) nil)))
+     (base-sig (git-signers-at root base-ref))
+     (base-reps (collect-ref-repairs root base-ref all-logs (map)))
+     (head-reps (collect-ref-repairs root "HEAD" all-logs (map)))
+     (_ (verify-base-to-head-logs root base-ref all-logs))
+     (ver-reps (verify-commits-loop root commits base-sig (map) anchor-sha read-parent-tree tmp-dir base-reps (map)))
+     (_ (check-all-head-repairs-verified (filter-missing-keys (map-keys head-reps) base-reps nil) ver-reps)))
+    (res/Ok (len all-logs))))
+
+;; Report a git-history failure and return exit code 1.
+(def- git-history-fail ((e str)) -> i64 !io
+  (progn (print-err (cat "[FAIL] git-history: " e)) 1))
+
+;; Report a verified git history and return exit code 0.
+(def- git-history-pass ((n-commits i64) (n-logs i64)) -> i64 !io
+  (progn (print (cat "[PASS] git-history: append-only & signed repair verified over "
+                     (str n-commits) " commit(s) and " (str n-logs) " cohort log(s)"))
+         0))
+
 ;; Core git-history verifier supporting explicit base-ref mode (`anchor-sha == ""`) and anchor-rooted full-history mode.
 (def- run-verify-git-history-core ((root str) (base-ref str) (commits (list str)) (anchor-sha str)
                                    (read-parent-tree bool)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((lb (if (equal base-ref (git-empty-tree))
-               (vec 0 "" "")
-               (sh/exec-cmd (list "git" "-C" root "ls-tree" "-r" "--name-only" base-ref "bench/ml_mobile") "")))
-         (lh (sh/exec-cmd (list "git" "-C" root "ls-tree" "-r" "--name-only" "HEAD" "bench/ml_mobile") ""))
-         (all-logs (uniq-strs (filter-cohort-paths (append (split-lines (at lb 1)) (split-lines (at lh 1))) nil) nil))
-         (base-sig (if (equal base-ref (git-empty-tree))
-                     ""
-                     (res/option-unwrap-or (git-show-opt root base-ref ".github/ALLOWED_SIGNERS") "")))
-         (base-reps (if (equal base-ref (git-empty-tree))
-                      (map)
-                      (collect-ref-repairs root base-ref all-logs (map))))
-         (head-reps (collect-ref-repairs root "HEAD" all-logs (map)))
-         (new-head-reps (filter-missing-keys (map-keys head-reps) base-reps nil))
-         (tmp-dir (sh/mktemp-dir "mlm-signers"))
-         (res (m/let-result (res/Ok res/Err)
-                ((_ (verify-base-to-head-logs root base-ref all-logs))
-                 (ver-reps (verify-commits-loop root commits base-sig (map) anchor-sha read-parent-tree tmp-dir base-reps (map))))
-                (check-all-head-repairs-verified new-head-reps ver-reps))))
+  (let* ((tmp-dir (sh/mktemp-dir "mlm-signers"))
+         (res (verify-history-since root base-ref commits anchor-sha read-parent-tree tmp-dir)))
     (sh/exec-cmd (list "rm" "-rf" tmp-dir) "")
     (match res
-      ((res/Err e) (print-err (cat "[FAIL] git-history: " e)) 1)
-      ((res/Ok _)
-       (progn (print (cat "[PASS] git-history: append-only & signed repair verified over "
-                          (str (len commits)) " commit(s) and " (str (len all-logs)) " cohort log(s)"))
-              0)))))
+      ((res/Err e) (git-history-fail e))
+      ((res/Ok n-logs) (git-history-pass (len commits) n-logs)))))
+
+;; True iff `dir` has an entry `name` of any kind, a broken link included.
+(def- has-entry? ((dir str) (name str)) -> bool !fs-ro
+  (let ((path (sh/path-join dir name)))
+    (or (sh/symlink-p path) (sh/exists-p path))))
+
+;; True iff one of `names`, the entries of `objects`, is a directory named by two hex digits, as loose objects are kept.
+(def- has-shard? ((objects str) (names (list str))) -> bool !fs-ro
+  (cond
+    ((null names) nil)
+    ((and (fx= (len (car names)) 2) (not (null (s/hex-to-bytes (car names))))
+          (sh/dir-p (sh/path-join objects (car names))))
+     t)
+    (t (has-shard? objects (cdr names)))))
+
+;; True iff the directory `path` holds a directory git keeps in `objects`: info, pack, or one of loose objects.
+(def- git-objects? ((path str)) -> bool !fs-ro
+  (and (sh/dir-p path)
+       (or (sh/dir-p (sh/path-join path "info")) (sh/dir-p (sh/path-join path "pack"))
+           (has-shard? path (sys-readdir path)))))
+
+;; True iff the directory `path` holds a directory git keeps in `refs`: heads or tags.
+(def- git-refs? ((path str)) -> bool !fs-ro
+  (or (sh/dir-p (sh/path-join path "heads")) (sh/dir-p (sh/path-join path "tags"))))
+
+;; True iff `dir` itself looks like a git directory, as a bare repository does: it has two of HEAD, objects, refs and
+;; packed-refs, the file that takes the place of the files in refs. Two are enough, so a bare repository that lost one
+;; of them is not taken for a source archive. The folders count only by the directories in them, because an archive may
+;; use the same names. A made-up archive with real directories of those exact names is refused on purpose: nothing tells
+;; it from a damaged repository.
+(def- git-dir-layout? ((dir str)) -> bool !fs-ro
+  (fx>= (fx+ (fx+ (if (has-entry? dir "HEAD") 1 0) (if (git-objects? (sh/path-join dir "objects")) 1 0))
+             (fx+ (if (git-refs? (sh/path-join dir "refs")) 1 0) (if (sh/file-p (sh/path-join dir "packed-refs")) 1 0)))
+        2))
+
+;; Walk up from the absolute path `dir` to the nearest git repository, usable or not: a directory with a `.git` entry,
+;; or a bare repository. Returns the "../" steps up to it, which is what `git rev-parse --show-cdup` prints when git
+;; uses that directory as its worktree.
+(def- git-marker-cdup ((dir str) (cdup str)) -> (res/Option str) !fs-ro
+  (let ((up (sh/dirname dir)))
+    (cond
+      ((or (has-entry? dir ".git") (git-dir-layout? dir)) (res/Some cdup))
+      ((equal up dir) (res/None))
+      (t (git-marker-cdup up (cat cdup "../"))))))
+
+;; True iff `root` is in a git worktree, nil iff it is a source archive: neither `root` nor a parent directory is a
+;; repository, and git finds none. With a repository present, a git failure, a bare repository, or git passing over a
+;; corrupt repository for an outer one is an error.
+(def- git-worktree? ((root str)) -> (res/Result bool str) (!fs-ro !exec)
+  (let* (((real (? str)) (sh/realpath root))
+         (probe (git-out root (list "rev-parse" "--is-inside-work-tree" "--show-cdup"))))
+    (if (null real)
+      (res/Err (cat "cannot resolve directory " root))
+      (match (git-marker-cdup real "")
+        ((res/None)
+         (match probe
+           ((res/Err _) (res/Ok nil))
+           ((res/Ok out)
+            (if (s/starts-with out "true\n")
+              (res/Ok t)
+              (res/Err "git found a repository that is not a usable git worktree")))))
+        ((res/Some cdup)
+         (match probe
+           ((res/Err e) (res/Err e))
+           ((res/Ok out)
+            (if (equal out (cat "true\n" cdup "\n"))
+              (res/Ok t)
+              (res/Err "the nearest repository is not a usable git worktree (bare or corrupt repository)")))))))))
 
 ;; Run --verify-git-history <base-ref> [--root <dir>] (Domain 1(b) append-only + BP-23 base-ref signers + BP-24 merge-safe).
 (def- run-verify-git-history ((root str) (base-ref str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((gchk (sh/exec-cmd (list "git" "-C" root "rev-parse" "--verify" base-ref) "")))
-    (if (not (fx= (at gchk 0) 0))
-      (progn (print-err (cat "[FAIL] git-history: invalid base-ref " base-ref ": " (s/trim (at gchk 2)))) 1)
-      (let* ((rl (sh/exec-cmd (list "git" "-C" root "rev-list" "--topo-order" "--reverse" (cat base-ref "..HEAD")) ""))
-             (commits (split-lines (at rl 1))))
-        (run-verify-git-history-core root base-ref commits "" nil)))))
+  (match (m/let-result (res/Ok res/Err)
+           ((_ (git-worktree? root))
+            (_ (res/result-map-err (git-out root (list "rev-parse" "--verify" base-ref))
+                                   (lambda (e) (cat "invalid base-ref " base-ref ": " e)))))
+           (git-out root (list "rev-list" "--topo-order" "--reverse" (cat base-ref "..HEAD"))))
+    ((res/Err e) (git-history-fail e))
+    ((res/Ok out) (run-verify-git-history-core root base-ref (split-lines out) "" nil))))
 
 ;; Return keys from ks that are absent from skip map.
 (def- filter-missing-keys ((ks (list str)) (skip (map str bool)) (acc (list str))) -> (list str)
@@ -849,9 +963,10 @@
 
 ;; Reject uncommitted worktree tampering or deletion of .github/ALLOWED_SIGNERS outside HEAD (or anchor only when HEAD has 0 keys, BP-31/BP-35).
 (def- check-worktree-signers ((root str) (anchor-sha str)) -> (res/Result bool str) (!fs-ro !exec)
-  (let* ((sp (sh/path-join root ".github/ALLOWED_SIGNERS"))
-         (hd (res/option-unwrap-or (git-show-opt root "HEAD" ".github/ALLOWED_SIGNERS") ""))
-         (hd-has-keys (has-real-signer-line? (split-lines hd))))
+  (m/let-result (res/Ok res/Err)
+    ((sp (res/Ok (sh/path-join root ".github/ALLOWED_SIGNERS")))
+     (hd (git-signers-at root "HEAD"))
+     (hd-has-keys (res/Ok (has-real-signer-line? (split-lines hd)))))
     (if (not (sh/file-p sp))
       (if hd-has-keys
         (res/Err "BP-31/BP-35: uncommitted deletion of .github/ALLOWED_SIGNERS")
@@ -863,31 +978,41 @@
           ((and (not hd-has-keys) (not (has-real-signer-line? (split-lines wt)))) (res/Ok t))
           (t (res/Err "BP-31/BP-35: uncommitted .github/ALLOWED_SIGNERS diverges from HEAD")))))))
 
+;; Find the base ref and protocol commits of the anchor-rooted audit; the commit list is empty when no reachable commit
+;; touches .github/ALLOWED_SIGNERS or cohorts_*.json.
+(def- anchor-rooted-range ((root str) (anchor str)) -> (res/Result (pair str (list str)) str) (!fs-ro !exec)
+  (m/let-result (res/Ok res/Err)
+    ((_ (check-worktree-signers root anchor))
+     (lg (git-out root (list "log" "--topo-order" "--reverse" "--no-show-signature" "--format=%H"
+                             "--" ".github/ALLOWED_SIGNERS" ":(glob)bench/ml_mobile/cohorts_*.json")))
+     (hits (res/Ok (split-lines lg))))
+    (if (null hits)
+      (res/Ok (cons (git-empty-tree) nil))
+      (m/let-result (res/Ok res/Err)
+        ((base-ref (git-first-parent root (car hits)))
+         (rl (git-out root (list "rev-list" "--full-history" "--topo-order" "--reverse"
+                                 (if (equal base-ref (git-empty-tree)) "HEAD" (cat base-ref "..HEAD"))
+                                 "--" ".github/ALLOWED_SIGNERS" "bench/ml_mobile"))))
+        (if (null (split-lines rl))
+          (res/Err "git rev-list listed no protocol commit although git log found one")
+          (res/Ok (cons base-ref (split-lines rl))))))))
+
 ;; Automatically run anchor-rooted git-history verification during `gen_charts.aln --check` (BP-09/BP-31).
 ;; Walks EVERY protocol commit from the earliest reachable commit touching .github/ALLOWED_SIGNERS or cohorts_*.json
 ;; through HEAD (even when HEAD == origin/main or on a 1-commit repo!), pinned to TRUST-ANCHOR-SIGNERS-SHA256.
 (def- auto-verify-repo-git-history ((root str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((in-git (sh/exec-cmd (list "git" "-C" root "rev-parse" "--is-inside-work-tree") "")))
-    (if (not (fx= (at in-git 0) 0))
-      (progn (print "[SKIP] git-history: not inside a git worktree or git unavailable") 0)
-      (let ((anchor (trust-anchor-signers-sha256)))
-        (match (check-worktree-signers root anchor)
-          ((res/Err e) (print-err (cat "[FAIL] git-history: " e)) 1)
-          ((res/Ok _)
-           (let* ((lg (sh/exec-cmd (list "git" "-C" root "log" "--topo-order" "--reverse" "--format=%H"
-                                         "--" ".github/ALLOWED_SIGNERS" ":(glob)bench/ml_mobile/cohorts_*.json") ""))
-                  (hits (split-lines (at lg 1))))
-             (if (null hits)
-               (progn (print "[PASS] git-history: append-only & signed repair verified over 0 protocol commit(s) and 0 cohort log(s)") 0)
-               (let* ((first-c (car hits))
-                      (pr (sh/exec-cmd (list "git" "-C" root "rev-parse" (cat first-c "^1")) ""))
-                      (has-par (fx= (at pr 0) 0))
-                      (base-ref (if has-par (s/trim (at pr 1)) (git-empty-tree)))
-                      (range-arg (if has-par (cat base-ref "..HEAD") "HEAD"))
-                      (rl (sh/exec-cmd (list "git" "-C" root "rev-list" "--full-history" "--topo-order" "--reverse"
-                                             range-arg "--" ".github/ALLOWED_SIGNERS" "bench/ml_mobile") ""))
-                      (commits (split-lines (at rl 1))))
-                 (run-verify-git-history-core root base-ref commits anchor t))))))))))
+  (match (git-worktree? root)
+    ((res/Err e) (git-history-fail e))
+    ((res/Ok inside)
+     (if (not inside)
+       (progn (print "[SKIP] git-history: not inside a git worktree") 0)
+       (let ((anchor (trust-anchor-signers-sha256)))
+         (match (anchor-rooted-range root anchor)
+           ((res/Err e) (git-history-fail e))
+           ((res/Ok range)
+            (if (null (cdr range))
+              (git-history-pass 0 0)
+              (run-verify-git-history-core root (car range) (cdr range) anchor t)))))))))
 
 ;; ---- Repository / Directory --check & --render Verification ----
 
