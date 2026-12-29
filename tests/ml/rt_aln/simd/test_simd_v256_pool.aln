@@ -1,0 +1,1818 @@
+;;; tests/ml/rt_aln/simd/test_simd_v256_pool.aln -- Accuracy, safety and speed of cpu/simd/simd_v256_pool.als
+;;;
+;;; Runs the Typed Alien-S kernels at -O1, -O2 and -Os with --verify-ir on x86-64-linux, two library copies
+;;; per level on both dispatch paths (AVX2 + FMA3 wide, and scalar fallback forced with ALIEN_NO_AVX2=1),
+;;; linked with -Wl,-z,defs so a stray undefined symbol fails the link. Also builds -Os on x86-64-linux and
+;;; -O1, -O2, -Os on x86-64-none for nm -u (checked empty) and size prints; Valgrind with DEBUGINFOD_URLS=
+;;; empty and the no-AVX2 runs at each level are verified manually outside the suite (see commit message).
+;;; The 8-lane vector pooling cell runs only for window widths >= 8 and the 8-cell vector resize block only
+;;; for output widths >= 8; the sweeps cover widths 8, 9, 15, 16, 17, 25 explicitly, plus non-square windows
+;;; (3x9, 9x3, 8x11, 16x2) and channels 1, 3, 4.
+;;;   - AvgPool (f64 oracle), MaxPool (PyTorch NaN propagation, exact max), bilinear Resize (f64 oracle) and
+;;;     channel Normalize (bit-exact on both paths for finite results) over sizes 1..19, 31..33, 63..65, 127,
+;;;     257, windows, strides and pads, and long planes. Single peak values at every lane 0..7 of each 8-lane
+;;;     vector, and in every position of every pooling window, prove all 8 lanes are reduced.
+;;;   - Vector rows: avg 1x265 with 1000 at 256..263, avg 2x8 split rows, max 2x8 on 2x9 distinct rows, max
+;;;     1x8 all -Inf and all negative, avg and max with pw = 3 and kw = 8, resize 2x2 to 6x8 cancelling large
+;;;     values, avg 1x32 cancelling with kw = 32, resize 2x2 to 3x9 subnormals, all inside 2^-15 * (1 + |r|)
+;;;     (max exact). Uniform [0,1] 8x8 avg must differ from scalar in at least one last bit, proving AVX2
+;;;     served ordinary cells instead of falling back.
+;;;   - Cancelling windows [1e8, 1, -1e8] on 1x32 and 1x256 planes (exact average 1/3) prove the exact f64
+;;;     repair. Finite-large windows near 2e38 and max 1x9 with tail NaN run under armed feenableexcept
+;;;     traps without tripping (NaN returns before any f64 compare).
+;;;   - Temp-copy witness: wide outputs are copied to a temp buffer and compared, the wide arm must report
+;;;     dispatch AVX2, and the 29 planted faults below mutate vector-only code so a scalar-only execution could
+;;;     not pass the witness (including tail-double-count, NaN-in-tail, channel-offset-0, rows/cols-swapped).
+;;;   - No slow scalar pre-scans: the kernels run integer vector pre-scans, compute the vector path first and
+;;;     recompute only cells whose proven error bound exceeds the 2^-15 tolerance in scalar f64; slots are
+;;;     checked through invalid inputs (Inf, NaN, subnormals, FLT_MAX) for values, and through
+;;;     self-calibrated FE_OVERFLOW / FE_INVALID flags for finite inputs.
+;;;   - Every operand sits between two PROT_NONE pages across the sweeps; odd sizes, empty work, every
+;;;     rejected argument (including all-padding windows with ph >= kh or pw >= kw, wrapping ranges and 2^64
+;;;     wrap through v256_pool_check_overlap with wrapping-vs-empty, overlap edge bytes, a 160-byte scratch
+;;;     overlap refusal for resize, and valid high addresses accepted), plus normalize in-place with bit-exact
+;;;     parity are checked. Rejected calls must not write (arena copy compared after each edit).
+;;;
+;;; The benchmark times both dispatch arms and prints float operations per second plus the speedup ratio:
+;;; 8x8, 16x16, 32x32, 64x64 avgpool (real AVX2 vector pooling on the wide arm), 2x2 pooling (explicitly a
+;;; scalar window on both arms, since the vector pooling cell needs window width >= 8), resize 256 and mixed
+;;; sign resize 512 to 256, and normalize. Speed never fails the test. It is strictly opt-in: it runs ONLY
+;;; when ALIEN_V256_POOL_BENCH=1 (default 0, for example under Valgrind). When unset or 0 the suite prints
+;;; benchmark off and skips it. Without AVX2 + FMA, the scalar suite runs, the wide-path witness and faults
+;;; are skipped, and the suite exits 0 with a column-1 [SKIP].
+
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c t-c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c t-c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c t-c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c t-c-setenv "setenv" ((name c-str) (val c-str) (overwrite i32)) -> i32)
+(extern-c t-c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c t-c-feclearexcept "feclearexcept" ((mask i32)) -> i32)
+(extern-c t-c-fetestexcept "fetestexcept" ((mask i32)) -> i32)
+(extern-c t-c-feenableexcept "feenableexcept" ((v i32)) -> i32)
+(extern-c t-c-fedisableexcept "fedisableexcept" ((v i32)) -> i32)
+(extern-c t-c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c t-c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c t-c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c t-c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+
+;; ---- Kernel library ----
+
+;; Entry points of one loaded library and its asserted dispatch path.
+(struct Arm (name str) (lib i64) (avg i64) (max i64) (res i64) (norm i64) (ovl i64) (has i64) (init i64) (wide bool))
+
+;; Stops the suite with a message unless ok holds.
+(def- must! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "test_simd_v256_pool: " what))))
+
+;; Path of the kernel source from the repository root.
+(def- src-path () -> str "ext/ml/rt_aln/cpu/simd/simd_v256_pool.als")
+
+;; Runs a build step under a 60-second timeout and stops with its output if it fails.
+(def- step! ((label str) (argv (list str))) -> i64 (!exec !fs-ro)
+  (let ((r (sh/exec-timeout 60 nil argv "")))
+    (must! (fx= (at r 0) 0) (cat label " failed: " (at r 1) (at r 2)))))
+
+;; Resolves one exported kernel.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((f (t-c-dlsym lib name)))
+    (must! (not (= f 0)) (cat "missing symbol " name))
+    f))
+
+;; 1 if ALIEN_NO_AVX2 is set to a non-zero value, else 0.
+(def- env-off () -> i64 (!exec !ffi)
+  (let ((v (sh/getenv "ALIEN_NO_AVX2")))
+    (if (and (stringp v) (not (equal v "")) (not (equal v "0"))) 1 0)))
+
+;; Calls a library init with an explicit off value.
+(def- call-init ((f i64) (off i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64) -> i64) f off))
+
+;; Freestanding hardware probe for AVX2 + FMA with YMM state. ALIEN_V256_ZERO_PROBE=1 forces no hardware.
+(def- hardware-v256? ((alien str) (lk (list str)) (dir str)) -> bool (!exec !ffi !fs)
+  (let ((forced (sh/getenv "ALIEN_V256_ZERO_PROBE")))
+    (if (and (stringp forced) (not (equal forced "")) (not (equal forced "0"))) nil
+      (let ((src (cat dir "/probe.als")) (obj (cat dir "/probe.o")) (so (cat dir "/probe.so")))
+    (write-file src
+      (cat "(def probe_init ((off i64)) -> i64 (cpu-features-init! off) (return 0))\n"
+           "(def probe () -> i64 (if (cpu-has-avx2-fma) (return 1)) (return 0))\n"))
+    (step! "compile hardware probe"
+      (list alien "--file" src "--target" "x86-64-none" "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
+    (step! "link hardware probe" (append lk (list "-shared" "-o" so obj)))
+    (let ((lib (t-c-dlopen so 2)))
+      (must! (not (= lib 0)) "cannot load the hardware probe")
+      (let ((got (call-init (entry lib "probe_init") 0))
+            (has (call-c-fn (c-fn () -> i64) (entry lib "probe"))))
+        (t-c-dlclose lib)
+        (must! (and (fx= got 0) (or (fx= has 0) (fx= has 1))) "invalid hardware probe result")
+        (fx= has 1)))))))
+
+;; Loads a private library copy and asserts its cached dispatch choice, then restores ALIEN_NO_AVX2.
+(def- load-arm ((so str) (level str) (off bool) (old (? str)) (wide bool)) -> Arm (!io !exec !ffi)
+  (let* ((lib (t-c-dlopen so 2)) (var "ALIEN_NO_AVX2") (mode (if off "forced off" "original env"))
+         (label (cat level " " mode)))
+    (must! (not (= lib 0)) (cat "cannot load " so))
+    (must! (equal (sh/getenv var) old) (cat label ": original environment changed"))
+    (let ((probe (entry lib "v256_pool_has_avx2")) (init (entry lib "v256_pool_init")) (want (if wide 1 0)))
+      (call-init init (if off 1 (env-off)))
+      (let ((got (call-c-fn (c-fn () -> i64) probe)))
+        (must! (equal (sh/getenv var) old) (cat label ": ALIEN_NO_AVX2 was not restored"))
+        (must! (fx= got want) (cat label ": expected dispatch " (str want) ", got " (str got)))
+        (print (cat "[PASS] " label ": dispatch=" (if wide "AVX2+FMA3" "fallback")))
+        (make-arm (cat (if wide "v256" "fallback") level) lib (entry lib "v256_avgpool2d_f32")
+                  (entry lib "v256_maxpool2d_f32") (entry lib "v256_resize_bilinear_f32")
+                  (entry lib "v256_normalize_f32") (entry lib "v256_pool_check_overlap")
+                  (entry lib "v256_pool_has_avx2") init wide)))))
+
+;; Calls AvgPool with (c hin win hout wout kh kw sh sw ph pw dst src).
+(def- avg! ((f i64) (c i64) (hin i64) (win i64) (hout i64) (wout i64) (kh i64) (kw i64) (sh i64) (sw i64)
+           (ph i64) (pw i64) (dst i64) (src i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 c-ptr c-ptr) -> i64)
+             f c hin win hout wout kh kw sh sw ph pw dst src))
+
+;; Calls MaxPool with the AvgPool layout.
+(def- max! ((f i64) (c i64) (hin i64) (win i64) (hout i64) (wout i64) (kh i64) (kw i64) (sh i64) (sw i64)
+           (ph i64) (pw i64) (dst i64) (src i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 c-ptr c-ptr) -> i64)
+             f c hin win hout wout kh kw sh sw ph pw dst src))
+
+;; Calls Resize with (c hin win hout wout dst src scratch len).
+(def- res! ((f i64) (c i64) (hin i64) (win i64) (hout i64) (wout i64) (dst i64) (src i64) (scratch i64)
+           (slen i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 c-ptr c-ptr c-ptr i64) -> i64)
+             f c hin win hout wout dst src scratch slen))
+
+;; Calls Normalize with (c n dst src means invstds).
+(def- norm! ((f i64) (c i64) (n i64) (dst i64) (src i64) (means i64) (invstds i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr) -> i64) f c n dst src means invstds))
+
+;; Asks the exported range test about [a, a + an) and [b, b + bn), as unsigned 64-bit values.
+(def- ovl! ((f i64) (a int) (an int) (b int) (bn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) f a an b bn))
+
+;; Wrapping-pointer variants of the kernel calls: the dst/src (resp. scratch, means, invstds) pointers are
+;; passed as u64 (arbitrary int values), because the FFI refuses a negative i64 as a c-ptr. The
+;; machine-level call is identical (a 64-bit register either way), so the kernel sees the exact bits it
+;; must reject.
+(def- avg!-u64 ((f i64) (c i64) (hin i64) (win i64) (hout i64) (wout i64) (kh i64) (kw i64) (sh i64) (sw i64)
+                 (ph i64) (pw i64) (dst int) (src int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 u64 u64) -> i64)
+             f c hin win hout wout kh kw sh sw ph pw dst src))
+
+;; Calls MaxPool with the AvgPool layout and wrapping pointers.
+(def- max!-u64 ((f i64) (c i64) (hin i64) (win i64) (hout i64) (wout i64) (kh i64) (kw i64) (sh i64) (sw i64)
+                 (ph i64) (pw i64) (dst int) (src int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 u64 u64) -> i64)
+             f c hin win hout wout kh kw sh sw ph pw dst src))
+
+;; Calls Resize with the scratch pointer as u64 (for the wrapping-scratch pin).
+(def- res!-u64 ((f i64) (c i64) (hin i64) (win i64) (hout i64) (wout i64) (dst i64) (src i64)
+                (scratch int) (slen i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 c-ptr c-ptr u64 i64) -> i64)
+             f c hin win hout wout dst src scratch slen))
+
+;; Calls Normalize with all pointers as u64 (for the wrapping-pointer pin).
+(def- norm!-u64 ((f i64) (c i64) (n i64) (dst int) (src int) (means int) (invstds int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 u64 u64 u64 u64) -> i64) f c n dst src means invstds))
+
+;; Requires that rc is -1 and that the saved arena in buffer 5 still matches buffer 0 (no write happened).
+(def- wrap-check! ((label str) (m Mem) (rc i64)) -> i64 !ffi
+  (must! (and (fx= rc -1) (ffi-memeq (at (mem-slots m) 0) 0 (at (mem-slots m) 5) 0 (mem-body m)))
+         (cat label ", wrapping pointer: did not reject cleanly"))
+  0)
+
+;; Requires that rc is 0 and that the saved arena still matches (empty work accepts high addresses).
+(def- high-check! ((label str) (m Mem) (rc i64)) -> i64 !ffi
+  (must! (and (fx= rc 0) (ffi-memeq (at (mem-slots m) 0) 0 (at (mem-slots m) 5) 0 (mem-body m)))
+         (cat label ", high address: did not accept cleanly"))
+  0)
+
+;; ---- Guarded memory ----
+
+;; Six buffers of body bytes, each between two inaccessible pages. slots holds their addresses.
+(struct Mem (page i64) (body i64) (slots (vec i64)))
+
+;; Maps one buffer of body bytes between two PROT_NONE pages and returns its address.
+(def- map-guarded ((page i64) (body i64)) -> i64 !ffi
+  (let ((p (t-c-mmap 0 (fx+ body (fx* 2 page)) 0 34 -1 0)))
+    (must! (fx> p 0) "mmap failed")
+    (must! (fx= (t-c-mprotect (fx+ p page) body 3) 0) "mprotect failed")
+    (fx+ p page)))
+
+;; Maps the six buffers.
+(def- open-mem () -> Mem !ffi
+  (let* ((page (t-c-sysconf 30)) (body (fx* page (fx/ (fx+ 1048575 page) page))))
+    (must! (fx> page 0) "sysconf(_SC_PAGESIZE) failed")
+    (make-mem page body (vec (map-guarded page body) (map-guarded page body) (map-guarded page body)
+                             (map-guarded page body) (map-guarded page body) (map-guarded page body)))))
+
+;; Unmaps buffers [i, 6).
+(def- close-mem! ((m Mem) (i i64)) -> i64 !ffi
+  (if (fx= i 6) 0
+    (progn
+      (t-c-munmap (fx- (at (mem-slots m) i) (mem-page m)) (fx+ (mem-body m) (fx* 2 (mem-page m))))
+      (close-mem! m (fx+ i 1)))))
+
+;; Address of n bytes in buffer i, touching the page after it (side 0) or the one before it (side 1).
+(def- place ((m Mem) (i i64) (n i64) (side i64)) -> i64
+  (must! (fx<= n (mem-body m)) "operand is larger than its buffer")
+  (fx+ (at (mem-slots m) i) (if (fx= side 0) (fx- (mem-body m) n) 0)))
+
+;; ---- Values and references ----
+
+;; Reads f32 element i.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Writes f32 element i.
+(def- f32! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+;; Reads the bits of f32 element i.
+(def- bits@ ((p i64) (i i64)) -> i64 !ffi (fxand (ffi-read-i32 p (fx* i 4)) 4294967295))
+;; Writes f32 bits at element i.
+(def- bits! ((p i64) (i i64) (b i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p (fx* i 4) (if (fx> b 2147483647) (fx- b 4294967296) b)) 0))
+;; Reads i64 element i.
+(def- i64@ ((p i64) (i i64)) -> i64 !ffi (ffi-read-i64-fx p (fx* i 8)))
+;; Quiet NaN and infinity.
+(def- nan () -> f64 (f32-bits->f64 2143289344))
+(def- inf () -> f64 (f32-bits->f64 2139095040))
+;; True when v is NaN.
+(def- nan? ((v f64)) -> bool (not (f64= v v)))
+;; Absolute value.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Promised tolerance 2^-15 for avgpool and resize gaps.
+(def- tol15 () -> f64 (f64/ 1.0 32768.0))
+
+;; Larger of two gaps. NaN in either one gives infinity, so a NaN cell never passes a limit.
+(def- worse ((a f64) (b f64)) -> f64
+  (cond
+    ((or (nan? a) (nan? b)) (inf))
+    ((f64> a b) a)
+    (t b)))
+
+;; Hashes a 32-bit coordinate.
+(def- mix32 ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Writes a random small integer in [-8, 8) as f32 at element i of p. Exact in f32.
+(def- fill-exact! ((p i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (f32! p i (f64 (fx- (fxmod (mix32 (fx+ i seed)) 16) 8)))
+      (fill-exact! p (fx+ i 1) n seed))))
+
+;; Fills f32 elements [i, n) with full-mantissa values in [lo, lo + 2 * scale).
+(def- fill! ((p i64) (i i64) (n i64) (seed i64) (lo f64) (scale f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (f32! p i (f64+ lo (f64* scale (f64/ (f64 (mix32 (fx+ i seed))) 2147483648.0))))
+      (fill! p (fx+ i 1) n seed lo scale))))
+
+;; Bit patterns of NaN, infinities, zeros, subnormals and values near the ends of the f32 range.
+(def- odd-bits () -> (vec i64)
+  #(2143289344 4290772992 2139095040 4286578688 0 2147483648 1 2147483649 8388607 8388608 2139095039 4286578687
+    1065353216 3212836864 2130706432 2143354880))
+
+;; Replaces about half of the f32 elements [i, n) with odd-bits.
+(def- fill-odd! ((p i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((h (mix32 (fx+ i seed))) (b (at (odd-bits) (fxand (fxshr h 8) 15))))
+      (if (fx= (fxand h 1) 0) (bits! p i b) 0)
+      (fill-odd! p (fx+ i 1) n seed))))
+
+;; Sets f32 elements [i, n) to v.
+(def- set-all! ((p i64) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (f32! p i v) (set-all! p (fx+ i 1) n v))))
+
+;; Gap between f32 element i of got and want: 0 for equal bits, else relative to scale. NaN in either cell
+;; gives NaN (which never passes a limit); exact also accepts any two NaNs.
+(def- cell-gap ((got i64) (i i64) (want f64) (scale f64) (exact bool)) -> f64 !ffi
+  (let ((g (f32@ got i)))
+    (cond
+      ((and exact (nan? g) (nan? want)) 0.0)
+      ((or (nan? g) (nan? want)) (nan))
+      ((fx= (bits@ got i) (f64->f32-bits want)) 0.0)
+      (exact (inf))
+      ((f64= g want) 0.0)
+      (t (f64/ (absf (f64- g want)) scale)))))
+
+;; ---- Pool and resize references ----
+
+;; Expected output size for one pooling axis.
+(def- out-dim ((inp i64) (k i64) (s i64) (p i64)) -> i64
+  (if (fx< (fx+ inp (fx* 2 p)) k) 0 (fx+ (fx/ (fx- (fx+ inp (fx* 2 p)) k) s) 1)))
+
+;; f64 sum of one avg window, computed over the valid rectangle.
+(def- avg-sum ((src i64) (coff i64) (hin i64) (win i64) (oh i64) (ow i64) (kh i64) (kw i64) (sh i64)
+              (sw i64) (ph i64) (pw i64) (ih i64) (iw i64) (sum f64)) -> f64 !ffi
+  (if (fx>= ih kh)
+    sum
+    (let* ((y (fx+ (fx- (fx* oh sh) ph) ih)) (x (fx+ (fx- (fx* ow sw) pw) iw))
+           (v (if (and (fx>= y 0) (fx< y hin) (fx>= x 0) (fx< x win))
+                  (f32@ src (fx+ coff (fx+ (fx* y win) x))) 0.0)))
+      (if (fx>= iw (fx- kw 1))
+        (avg-sum src coff hin win oh ow kh kw sh sw ph pw (fx+ ih 1) 0 (f64+ sum v))
+        (avg-sum src coff hin win oh ow kh kw sh sw ph pw ih (fx+ iw 1) (f64+ sum v))))))
+
+;; Worst avg gap over all output cells of one plane pair.
+(def- avg-gap ((src i64) (dst i64) (coff i64) (doff i64) (hin i64) (win i64) (hout i64) (wout i64)
+              (kh i64) (kw i64) (sh i64) (sw i64) (ph i64) (pw i64) (idx i64) (err f64)) -> f64 !ffi
+  (if (fx>= idx (fx* hout wout)) err
+    (let* ((oh (fx/ idx wout)) (ow (fxmod idx wout))
+           (want (f64/ (avg-sum src coff hin win oh ow kh kw sh sw ph pw 0 0 0.0) (f64 (fx* kh kw)))))
+      (avg-gap src dst coff doff hin win hout wout kh kw sh sw ph pw (fx+ idx 1)
+               (worse err (cell-gap dst (fx+ doff idx) want (f64+ 1.0 (absf want)) nil))))))
+
+;; f64 kernel for one max output cell: any NaN gives NaN, otherwise the maximum.
+(def- max-ref-loop ((src i64) (coff i64) (hin i64) (win i64) (oh i64) (ow i64) (kh i64) (kw i64) (sh i64) (sw i64)
+                   (ph i64) (pw i64) (ih i64) (iw i64) (best f64) (have i64) (nans i64)) -> f64 !ffi
+  (if (fx>= ih kh)
+    (cond ((fx> nans 0) (nan))
+          ((fx= have 0) (f32-bits->f64 4286578688))
+          (t best))
+    (let* ((y (fx+ (fx- (fx* oh sh) ph) ih))
+           (x (fx+ (fx- (fx* ow sw) pw) iw))
+           (ok (and (fx>= y 0) (fx< y hin) (fx>= x 0) (fx< x win)))
+           (v (if ok (f32@ src (fx+ coff (fx+ (fx* y win) x))) 0.0))
+           (nb (if (and ok (nan? v)) (fx+ nans 1) nans))
+           (nb2
+             (cond
+               ((or (not ok) (fx= have 0)) (if (not ok) best v))
+               ((f64> v best) v)
+               (t best)))
+           (nh (if (and ok (fx= have 0)) 1 have)))
+      (if (fx>= iw (fx- kw 1))
+        (max-ref-loop src coff hin win oh ow kh kw sh sw ph pw (fx+ ih 1) 0 nb2 nh nb)
+        (max-ref-loop src coff hin win oh ow kh kw sh sw ph pw ih (fx+ iw 1) nb2 nh nb)))))
+
+;; Worst max gap over all output cells of one plane pair.
+(def- max-gap ((src i64) (dst i64) (coff i64) (doff i64) (hin i64) (win i64) (hout i64) (wout i64)
+              (kh i64) (kw i64) (sh i64) (sw i64) (ph i64) (pw i64) (idx i64) (err f64)) -> f64 !ffi
+  (if (fx>= idx (fx* hout wout)) err
+    (let* ((oh (fx/ idx wout)) (ow (fxmod idx wout))
+           (want (max-ref-loop src coff hin win oh ow kh kw sh sw ph pw 0 0 0.0 0 0)))
+      (max-gap src dst coff doff hin win hout wout kh kw sh sw ph pw (fx+ idx 1)
+               (worse err (cell-gap dst (fx+ doff idx) want (f64+ 1.0 (absf want)) nil))))))
+
+;; One align_corners=0 source floor index for output idx on one axis.
+(def- rc-idx ((idx i64) (inp i64) (outp i64)) -> i64
+  (let* ((scale (f64/ (f64 inp) (f64 outp)))
+         (s0 (f64- (f64* (f64+ (f64 idx) 0.5) scale) 0.5))
+         (top (f64- (f64 inp) 1.0))
+         (s (cond ((f64< s0 0.0) 0.0) ((f64> s0 top) top) (t s0))))
+    (f64->int (f64-floor s))))
+
+;; One align_corners=0 fraction for output idx on one axis.
+(def- rc-frac ((idx i64) (inp i64) (outp i64)) -> f64
+  (let* ((scale (f64/ (f64 inp) (f64 outp)))
+         (s0 (f64- (f64* (f64+ (f64 idx) 0.5) scale) 0.5))
+         (top (f64- (f64 inp) 1.0))
+         (s (cond ((f64< s0 0.0) 0.0) ((f64> s0 top) top) (t s0)))
+         (i0 (f64->int (f64-floor s))))
+    (f64- s (f64 i0))))
+
+;; f64 bilinear value of one output cell with the kernel scalar op order.
+(def- resize-ref ((src i64) (coff i64) (hin i64) (win i64) (hout i64) (wout i64) (oy i64) (ox i64)) -> f64 !ffi
+  (let* ((y0 (rc-idx oy hin hout)) (wy (rc-frac oy hin hout))
+         (x0 (rc-idx ox win wout)) (wx (rc-frac ox win wout))
+         (y1 (if (fx< (fx+ y0 1) hin) (fx+ y0 1) (fx- hin 1)))
+         (x1 (if (fx< (fx+ x0 1) win) (fx+ x0 1) (fx- win 1)))
+         (v00 (f32@ src (fx+ coff (fx+ (fx* y0 win) x0))))
+         (v01 (f32@ src (fx+ coff (fx+ (fx* y0 win) x1))))
+         (v10 (f32@ src (fx+ coff (fx+ (fx* y1 win) x0))))
+         (v11 (f32@ src (fx+ coff (fx+ (fx* y1 win) x1))))
+         (top (f64+ (f64* v00 (f64- 1.0 wx)) (f64* v01 wx)))
+         (bot (f64+ (f64* v10 (f64- 1.0 wx)) (f64* v11 wx))))
+    (f64+ (f64* top (f64- 1.0 wy)) (f64* bot wy))))
+
+;; Worst resize gap over all output cells of one plane pair.
+(def- resize-gap ((src i64) (dst i64) (coff i64) (doff i64) (hin i64) (win i64) (hout i64) (wout i64)
+                 (idx i64) (err f64)) -> f64 !ffi
+  (if (fx>= idx (fx* hout wout)) err
+    (let* ((oy (fx/ idx wout)) (ox (fxmod idx wout))
+           (want (resize-ref src coff hin win hout wout oy ox)))
+      (resize-gap src dst coff doff hin win hout wout (fx+ idx 1)
+                  (worse err (cell-gap dst (fx+ doff idx) want (f64+ 1.0 (absf want)) nil))))))
+
+;; Expected f32 bits of normalize for one element: f32 subtract, f32 multiply, f64 fixup if non-finite.
+(def- norm-expect-bits ((src i64) (srcidx i64) (means i64) (invstds i64) (ch i64) (n i64)) -> i64 !ffi
+  (let* ((xv (f32@ src srcidx)) (mv (f32@ means ch)) (iv (f32@ invstds ch))
+         (s1 (f32-bits->f64 (f64->f32-bits (f64- xv mv))))
+         (b2 (f64->f32-bits (f64* s1 iv))))
+    (if (fx= (fxand b2 2139095040) 2139095040)
+      (f64->f32-bits (f64* (f64- xv mv) iv)) b2)))
+
+;; Worst normalize bit gap over all elements of c planes; NaN cells only require NaN-ness.
+(def- norm-gap ((src i64) (dst i64) (means i64) (invstds i64) (c i64) (n i64) (idx i64) (err f64)) -> f64 !ffi
+  (if (fx>= idx (fx* c n)) err
+    (let* ((ch (fx/ idx n)) (i (fxmod idx n))
+           (want (norm-expect-bits src (fx+ (fx* ch n) i) means invstds ch n))
+           (wb (f32-bits->f64 want))
+           (g (f32@ dst idx)))
+      (norm-gap src dst means invstds c n (fx+ idx 1)
+                (worse err (cond ((and (nan? g) (nan? wb)) 0.0)
+                                 ((or (nan? g) (nan? wb)) (nan))
+                                 ((fx= (bits@ dst idx) want) 0.0)
+                                 (t (inf))))))))
+
+;; ---- Kernel cases ----
+
+;; FP exception mask bits: INVALID 1, DIVBYZERO 4, OVERFLOW 8.
+(def- fp-mask () -> i64 13)
+
+;; One avg case on fresh exact data, output guarded with 64 pad bytes checked after the call.
+(def- avg-case ((arm Arm) (mem Mem) (d i64) (kh i64) (sh i64) (ph i64) (side i64) (seed i64)) -> f64 !ffi
+  (let* ((hout (out-dim d kh sh ph)) (tin (fx* d d)) (tout (fx* hout hout))
+         (src (place mem 1 (fx* tin 4) side)) (dst (place mem 0 (fx* tout 4) side))
+         (pad (if (fx= side 0) (fx- dst 64) (fx+ dst (fx* tout 4)))))
+    (fill-exact! src 0 tin (fx+ seed 1))
+    (ffi-memset dst 165 (fx* tout 4))
+    (ffi-memset pad 10 64)
+    (must! (fx= 0 (avg! (arm-avg arm) 1 d d hout hout kh kh sh sh ph ph dst src)) "avgpool rejected a valid call")
+    (must! (and (fx= (i64@ pad 0) 723401728380766730) (ffi-memeq pad 0 pad 8 56))
+           "avgpool wrote outside its output")
+    (avg-gap src dst 0 0 d d hout hout kh kh sh sh ph ph 0 0.0)))
+
+;; One max case on fresh exact data, output guarded.
+(def- max-case ((arm Arm) (mem Mem) (d i64) (kh i64) (sh i64) (ph i64) (side i64) (seed i64)) -> f64 !ffi
+  (let* ((hout (out-dim d kh sh ph)) (tin (fx* d d)) (tout (fx* hout hout))
+         (src (place mem 1 (fx* tin 4) side)) (dst (place mem 0 (fx* tout 4) side))
+         (pad (if (fx= side 0) (fx- dst 64) (fx+ dst (fx* tout 4)))))
+    (fill-exact! src 0 tin (fx+ seed 1))
+    (ffi-memset dst 165 (fx* tout 4))
+    (ffi-memset pad 10 64)
+    (must! (fx= 0 (max! (arm-max arm) 1 d d hout hout kh kh sh sh ph ph dst src)) "maxpool rejected a valid call")
+    (must! (and (fx= (i64@ pad 0) 723401728380766730) (ffi-memeq pad 0 pad 8 56))
+           "maxpool wrote outside its output")
+    (max-gap src dst 0 0 d d hout hout kh kh sh sh ph ph 0 0.0)))
+
+;; One resize case on fresh fractional data with a 160-byte scratch in buffer 2.
+(def- resize-case ((arm Arm) (mem Mem) (hin i64) (win i64) (hout i64) (wout i64) (side i64) (seed i64)) -> f64 !ffi
+  (let* ((tin (fx* hin win)) (tout (fx* hout wout))
+         (src (place mem 1 (fx* tin 4) side)) (dst (place mem 0 (fx* tout 4) side))
+         (scratch (place mem 2 160 (fxand side 1)))
+         (pad (if (fx= side 0) (fx- dst 64) (fx+ dst (fx* tout 4)))))
+    (fill! src 0 tin (fx+ seed 1) -2.0 4.0)
+    (ffi-memset dst 165 (fx* tout 4))
+    (ffi-memset pad 10 64)
+    (must! (fx= 0 (res! (arm-res arm) 1 hin win hout wout dst src scratch 160)) "resize rejected a valid call")
+    (must! (and (fx= (i64@ pad 0) 723401728380766730) (ffi-memeq pad 0 pad 8 56))
+           "resize wrote outside its output")
+    (resize-gap src dst 0 0 hin win hout wout 0 0.0)))
+
+;; One normalize case on fresh fractional data.
+(def- norm-case ((arm Arm) (mem Mem) (c i64) (n i64) (side i64) (seed i64)) -> f64 !ffi
+  (let* ((total (fx* c n))
+         (src (place mem 1 (fx* total 4) side)) (dst (place mem 0 (fx* total 4) side))
+         (means (place mem 2 (fx* c 4) (fxand side 1))) (inv (place mem 3 (fx* c 4) side))
+         (pad (if (fx= side 0) (fx- dst 64) (fx+ dst (fx* total 4)))))
+    (fill! src 0 total (fx+ seed 1) -3.0 6.0)
+    (fill! means 0 c (fx+ seed 2) -1.0 2.0)
+    (fill! inv 0 c (fx+ seed 3) 0.25 1.5)
+    (ffi-memset dst 165 (fx* total 4))
+    (ffi-memset pad 10 64)
+    (must! (fx= 0 (norm! (arm-norm arm) c n dst src means inv)) "normalize rejected a valid call")
+    (must! (and (fx= (i64@ pad 0) 723401728380766730) (ffi-memeq pad 0 pad 8 56))
+           "normalize wrote outside its output")
+    (norm-gap src dst means inv c n 0 0.0)))
+
+;; Prints a PASS line with the measured gap, or stops if it is above the limit.
+(def- pass! ((label str) (err f64) (limit f64)) -> i64 !io
+  (must! (or (f64= err limit) (f64< err limit)) (cat label ": gap " (str err) " is above " (str limit)))
+  (print (cat "[PASS] " label ": worst gap " (str err) " (limit " (str limit) ")"))
+  0)
+
+;; ---- Rejected and empty calls ----
+
+;; One argument change: position and new value.
+(type Edit (pair i64 i64))
+
+;; Calls kernel f of kind 0 (avg), 1 (max), 2 (resize) or 3 (normalize) with one argument vector.
+(def- call-kind! ((kind i64) (f i64) (a (vec i64))) -> i64 !ffi
+  (cond ((fx= kind 0)
+         (avg! f (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8) (at a 9)
+               (at a 10) (at a 11) (at a 12)))
+        ((fx= kind 1)
+         (max! f (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8) (at a 9)
+               (at a 10) (at a 11) (at a 12)))
+        ((fx= kind 2) (res! f (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8)))
+        (t (norm! f (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5)))))
+
+;; Requires that a kernel returns want for args with each edit applied, and that buffer m0 keeps the bytes saved
+;; in m5.
+(def- edits! ((label str) (m Mem) (kind i64) (f i64) (args (vec i64)) (want i64) (edits (list Edit))) -> i64 !ffi
+  (if (null edits) 0
+    (let* ((e (car edits)) (got (call-kind! kind f (vec-set args (car e) (cdr e)))))
+      (must! (and (fx= got want) (ffi-memeq (at (mem-slots m) 0) 0 (at (mem-slots m) 5) 0 (mem-body m)))
+             (cat label ": argument " (str (car e)) " = " (str (cdr e)) " of " (str args) " gave " (str got)
+                  " or wrote memory"))
+      (edits! label m kind f args want (cdr edits)))))
+
+;; Edits of the dimension arguments that every kernel must refuse.
+(def- shape-edits () -> (list Edit)
+  '((0 . -1) (0 . 1073741825) (0 . 1152921504606846975)))
+
+;; Byte offsets of the operands inside buffer 0 for the argument tests.
+(def- arena ((m Mem) (i i64)) -> i64 (fx+ (at (mem-slots m) 0) (fx* i 8192)))
+
+;; Fills buffer 0 with small values and saves it in buffer 5.
+(def- save-arena! ((m Mem)) -> i64 !ffi
+  (ffi-memcpy (at (mem-slots m) 5) (at (mem-slots m) 0) (mem-body m)))
+
+;; AvgPool with every bad argument, with every dst overlap, and with empty dimensions.
+(def- avg-args! ((label str) (m Mem) (f i64)) -> i64 !ffi
+  (let* ((src (arena m 3)) (dst (arena m 1)) (tin 1024) (tout 256)
+         (args (vec 1 32 32 16 16 3 3 2 2 1 1 dst src))
+         (bad (append (shape-edits) '((5 . 0) (6 . 0) (5 . -1) (6 . 1073741825) (7 . 0) (8 . 0)
+                                      (9 . -1) (10 . -1) (1 . -1) (2 . 1073741825) (3 . 14) (4 . 14)
+                                      (11 . 0) (12 . 0)))))
+    (ffi-memset (at (mem-slots m) 0) 0 (mem-body m))
+    (save-arena! m)
+    (edits! label m 0 f args -1 bad)
+    (edits! (cat label ", empty c") m 0 f (vec-set args 0 0) -1 '((1 . -1) (11 . 0) (12 . 0)))
+    (edits! (cat label ", dst overlap") m 0 f args -1
+            (list (cons 11 src) (cons 11 (fx+ src (fx- tin 4))) (cons 11 (fx- src 1))))
+    (must! (and (fx= 0 (call-kind! 0 f (vec-set args 11 (fx- src (fx* tout 4)))))
+                (fx= 0 (call-kind! 0 f (vec-set args 11 (fx+ src (fx* tin 4))))))
+           (cat label " must accept adjacent dst"))
+    (save-arena! m)
+    (edits! (cat label ", empty c") m 0 f args 0 '((0 . 0)))
+    (edits! (cat label ", hout mismatch") m 0 f args -1 '((3 . 0) (4 . 0)))
+    ;; All-padding windows (hin = win = 0, pad = 1, 2x2 window, dst == src) are rejected, writing nothing.
+    (edits! (cat label ", all-padding") m 0 f
+            (vec-set (vec-set (vec-set (vec-set (vec-set args 1 0) 2 0) 3 1) 4 1) 11 src)
+            -1 '((5 . 2) (6 . 2)))
+    ;; ph >= kh or pw >= kw is all-padding: (1,4,4,9,13,2,8,1,1,3,8) rejected, zero writes.
+    (save-arena! m)
+    (wrap-check! (cat label ", ph>=kh") m
+      (avg! f 1 4 4 9 13 2 8 1 1 3 8 dst src))
+    ;; High addresses with empty work are accepted; wrapping non-empty ranges are rejected.
+    (save-arena! m)
+    (high-check! label m
+      (avg!-u64 f 0 32 32 16 16 3 3 2 2 1 1 18446744073709551612 src))
+    (high-check! label m
+      (avg!-u64 f 0 32 32 16 16 3 3 2 2 1 1 dst 18446744073709551612))
+    (save-arena! m)
+    (wrap-check! label m
+      (avg!-u64 f 1 32 32 16 16 3 3 2 2 1 1 18446744073709551612 src))
+    (wrap-check! label m
+      (avg!-u64 f 1 32 32 16 16 3 3 2 2 1 1 dst 18446744073709551612))))
+
+;; MaxPool with every bad argument and overlap.
+(def- max-args! ((label str) (m Mem) (f i64)) -> i64 !ffi
+  (let* ((src (arena m 3)) (dst (arena m 1)) (tin 1024) (tout 256)
+         (args (vec 1 32 32 16 16 3 3 2 2 1 1 dst src))
+         (bad (append (shape-edits) '((5 . 0) (6 . 0) (7 . 0) (8 . 0) (3 . 14) (11 . 0) (12 . 0)))))
+    (ffi-memset (at (mem-slots m) 0) 0 (mem-body m))
+    (save-arena! m)
+    (edits! label m 1 f args -1 bad)
+    (edits! (cat label ", dst overlap") m 1 f args -1
+            (list (cons 11 src) (cons 11 (fx+ src (fx- tin 4))) (cons 11 (fx- src 1))))
+    (edits! (cat label ", empty c") m 1 f args 0 '((0 . 0)))
+    (edits! (cat label ", hout mismatch") m 1 f args -1 '((3 . 0) (4 . 0)))
+    ;; All-padding windows (hin = win = 0, pad = 1, 2x2 window, dst == src) are rejected, writing nothing.
+    (edits! (cat label ", all-padding") m 1 f
+            (vec-set (vec-set (vec-set (vec-set (vec-set args 1 0) 2 0) 3 1) 4 1) 11 src)
+            -1 '((5 . 2) (6 . 2)))
+    ;; ph >= kh or pw >= kw is all-padding: (1,4,4,9,13,2,8,1,1,3,8) rejected, zero writes.
+    (save-arena! m)
+    (wrap-check! (cat label ", ph>=kh") m
+      (max! f 1 4 4 9 13 2 8 1 1 3 8 dst src))
+    ;; High addresses with empty work are accepted; wrapping non-empty ranges are rejected.
+    (save-arena! m)
+    (high-check! label m
+      (max!-u64 f 0 32 32 16 16 3 3 2 2 1 1 18446744073709551612 src))
+    (high-check! label m
+      (max!-u64 f 0 32 32 16 16 3 3 2 2 1 1 dst 18446744073709551612))
+    (save-arena! m)
+    (wrap-check! label m
+      (max!-u64 f 1 32 32 16 16 3 3 2 2 1 1 18446744073709551612 src))
+    (wrap-check! label m
+      (max!-u64 f 1 32 32 16 16 3 3 2 2 1 1 dst 18446744073709551612))))
+
+;; Resize with every bad argument, scratch overlap and small scratch.
+(def- resize-args! ((label str) (m Mem) (f i64)) -> i64 !ffi
+  (let* ((src (arena m 3)) (dst (arena m 1)) (scratch (arena m 5)) (tin 1024) (tout 3600)
+         (args (vec 1 32 32 60 60 dst src scratch 160))
+         (bad (append (shape-edits) '((1 . 0) (2 . 0) (8 . 159) (7 . 0) (5 . 0) (6 . 0)))))
+    (ffi-memset (at (mem-slots m) 0) 0 (mem-body m))
+    (save-arena! m)
+    (edits! label m 2 f args -1 bad)
+    (edits! (cat label ", dst overlap") m 2 f args -1
+            (list (cons 5 src) (cons 5 (fx+ src (fx- tin 4))) (cons 5 (fx- src 1))))
+    (edits! (cat label ", scratch overlap") m 2 f args -1
+            (list (cons 7 dst) (cons 7 src)))
+    (must! (and (fx= 0 (call-kind! 2 f (vec-set args 7 (fx- dst 160))))
+                (fx= 0 (call-kind! 2 f (vec-set args 7 (fx+ dst (fx* tout 4))))))
+           (cat label " must accept adjacent scratch"))
+    (save-arena! m)
+    (edits! (cat label ", empty dims") m 2 f args 0 '((0 . 0) (3 . 0) (4 . 0)))
+    ;; High non-wrapping scratch with empty work is accepted; wrapping scratch is rejected even empty.
+    (save-arena! m)
+    (high-check! label m
+      (res!-u64 f 0 32 32 60 60 dst src 9223372036854775808 160))
+    (save-arena! m)
+    (wrap-check! label m
+      (res!-u64 f 0 32 32 60 60 dst src 18446744073709551612 160))
+    (save-arena! m)
+    (wrap-check! label m
+      (res!-u64 f 1 32 32 60 60 dst src 18446744073709551612 160))))
+
+;; Normalize with every bad argument, forbidden overlaps and exact in-place acceptance.
+(def- norm-args! ((label str) (m Mem) (f i64)) -> i64 !ffi
+  (let* ((src (arena m 3)) (dst (arena m 1)) (means (arena m 4)) (inv (arena m 5)) (total 512)
+         (args (vec 2 256 dst src means inv))
+         (bad (append (shape-edits) '((1 . -1) (1 . 1073741825) (2 . 0) (3 . 0) (4 . 0) (5 . 0)
+                                      (0 . 1073741825) (1 . 1152921504606846975)))))
+    (ffi-memset (at (mem-slots m) 0) 0 (mem-body m))
+    (save-arena! m)
+    (edits! label m 3 f args -1 bad)
+    (edits! (cat label ", dst overlap") m 3 f args -1
+            (list (cons 2 means) (cons 2 (fx+ means 4)) (cons 2 inv)))
+    (edits! (cat label ", empty") m 3 f args 0 '((0 . 0) (1 . 0)))
+    ;; High addresses with empty work are accepted; wrapping non-empty ranges are rejected.
+    (save-arena! m)
+    (high-check! label m
+      (norm!-u64 f 0 256 18446744073709551612 src means inv))
+    (high-check! label m
+      (norm!-u64 f 0 256 dst 18446744073709551612 means inv))
+    (high-check! label m
+      (norm!-u64 f 0 256 dst src 18446744073709551612 inv))
+    (high-check! label m
+      (norm!-u64 f 0 256 dst src means 18446744073709551612))
+    (save-arena! m)
+    (wrap-check! label m
+      (norm!-u64 f 2 256 18446744073709551612 src means inv))
+    (wrap-check! label m
+      (norm!-u64 f 2 256 dst 18446744073709551612 means inv))
+    (wrap-check! label m
+      (norm!-u64 f 2 256 dst src 18446744073709551612 inv))
+    (wrap-check! label m
+      (norm!-u64 f 2 256 dst src means 18446744073709551612))))
+
+;; The unsigned byte-range test itself, including wrap past 2^64 and empty ranges.
+(def- check-ovl! ((f i64)) -> i64 !ffi
+  (must! (fx= (ovl! f 100 100 200 10) 0) "disjoint spans report overlap")
+  (must! (fx= (ovl! f 100 100 199 10) 1) "one shared byte not reported")
+  (must! (fx= (ovl! f 100 100 100 100) 1) "equal spans not reported")
+  (must! (fx= (ovl! f 100 0 100 100) 0) "empty span reports overlap")
+  (must! (fx= (ovl! f 100 0 200 0) 0) "two empty spans report overlap")
+  (must! (fx= (ovl! f 18446744073709551615 2 0 1) 1)
+         "wrap-past-2^64 not reported as overlap")
+  (must! (fx= (ovl! f 18446744073709551516 200 0 200) 1)
+         "wrapping span not reported as overlap")
+  (must! (fx= (ovl! f 18446744073709551614 4 0 0) 1)
+         "wrapping vs empty not reported as overlap")
+  (must! (fx= (ovl! f 0 0 18446744073709551614 4) 1)
+         "empty vs wrapping not reported as overlap")
+  0)
+
+;; ---- Extremes and FP exceptions ----
+
+;; True when FP flags are live on this host: a runtime f64 value of 1e160 (built by squaring a heap f32, so
+;; nothing is constant-folded) converted to f32 must give +Inf with FE_OVERFLOW. Valgrind does not emulate FP
+;; flags, so the flag half is skipped there; the +Inf value is still required.
+(def- fpenv-live! ((m Mem)) -> bool !ffi
+  (let ((p (place m 0 4 0)))
+    (set-all! p 0 1 1.0e20)
+    (t-c-feclearexcept (fp-mask))
+    (let* ((v (f64* (f32@ p 0) (f32@ p 0)))
+           (r (f64->f32-bits v))
+           (fl (t-c-fetestexcept (fp-mask))))
+      (and (fx= r 2139095040) (fx> (fxand fl 8) 0)))))
+
+;; Checks that a kernel call set no overflow/invalid/divide flag (when flags are live).
+(def- check-fenv! ((label str) (rc i64) (flags i64)) -> i64
+  (must! (and (fx= rc 0) (fx= (fxand flags (fp-mask)) 0))
+         (cat label ": rc=" (str rc) " flags=" (str flags)))
+  0)
+
+;; Tame extreme case for one kernel kind: large cancelling values, exact zeros, subnormals. Values must match
+;; the oracles and (when flags are live) set no listed flag.
+(def- extreme-avg! ((arm Arm) (mem Mem)) -> i64 !ffi
+  (let* ((src (place mem 1 64 0)) (dst (place mem 0 16 0)) (pad (fx- dst 64)))
+    (set-all! src 0 4 1.0e20)
+    (set-all! src 4 8 (f64- 0.0 1.0e20))
+    (set-all! src 8 12 0.0)
+    (bits! src 12 1)
+    (bits! src 13 2147483649)
+    (ffi-memset dst 165 16)
+    (ffi-memset pad 10 64)
+    (t-c-feclearexcept (fp-mask))
+    (let ((rc (avg! (arm-avg arm) 1 4 4 2 2 2 2 2 2 0 0 dst src)))
+      (let ((fl (t-c-fetestexcept (fp-mask))))
+        (must! (fx= rc 0) (cat (arm-name arm) " extreme avgpool rejected"))
+        (if (fpenv-live! mem) (check-fenv! (cat (arm-name arm) " extreme avgpool") rc fl) 0)
+        (must! (fx= (bits@ dst 0) 0) (cat (arm-name arm) " extreme avgpool first cell not +0.0")))
+
+    0)))
+
+;; One normalize call on finite values with a finite result, with no listed FP flag expected on either
+;; path (an overflowing subtract would be a true overflow of the f32 step order, so none may occur here).
+(def- finite-norm! ((arm Arm) (mem Mem)) -> i64 !ffi
+  (let* ((src (place mem 1 256 1))
+         (dst (place mem 0 256 1))
+         (means (place mem 2 4 1))
+         (inv (place mem 3 4 1)))
+    (set-all! src 0 64 1.25)
+    (set-all! means 0 1 0.25)
+    (set-all! inv 0 1 1.0)
+    (ffi-memset dst 165 256)
+    (t-c-feclearexcept (fp-mask))
+    (let* ((rc (norm! (arm-norm arm) 1 64 dst src means inv))
+           (fl (t-c-fetestexcept (fp-mask))))
+      (must! (fx= rc 0) (cat (arm-name arm) " tame normalize rejected"))
+      (if (fpenv-live! mem) (check-fenv! (cat (arm-name arm) " tame normalize") rc fl) 0))
+    0))
+
+;; Total check that an odd-bits normalize input is finite-or-handled correctly by both paths.
+(def- odd-norm! ((arm Arm) (mem Mem)) -> i64 !ffi
+  (let* ((src (place mem 1 1024 0)) (dst (place mem 0 1024 0)) (means (place mem 2 4 0)) (inv (place mem 3 4 0)))
+    (fill-odd! src 0 64 777)
+    (set-all! means 0 1 0.5)
+    (set-all! inv 0 1 2.0)
+    (t-c-feclearexcept (fp-mask))
+    (let ((rc (norm! (arm-norm arm) 1 64 dst src means inv)))
+      (must! (fx= rc 0) (cat (arm-name arm) " odd normalize rejected"))
+      (must! (f64= 0.0 (norm-gap src dst means inv 1 64 0 0.0))
+             (cat (arm-name arm) " odd normalize gap")))
+    0))
+
+;; MaxPool with every odd-bit pattern in every window position: any NaN must give NaN.
+(def- odd-max! ((arm Arm) (mem Mem)) -> i64 !ffi
+  (let* ((src (place mem 1 256 1)) (dst (place mem 0 16 1)))
+    (set-all! src 0 64 1.0)
+    (bits! src 0 (at (odd-bits) 0))
+    (ffi-memset dst 165 16)
+    (must! (fx= 0 (max! (arm-max arm) 1 8 8 1 1 8 8 8 8 0 0 dst src))
+           (cat (arm-name arm) " odd maxpool rejected"))
+    (must! (nan? (f32@ dst 0)) (cat (arm-name arm) " maxpool did not propagate NaN")))
+  0)
+
+;; One resize call with NaN in the source must give NaN outputs on the affected cells (PyTorch rule).
+(def- nan-resize! ((arm Arm) (mem Mem)) -> i64 !ffi
+  (let* ((src (place mem 1 1024 0)) (dst (place mem 0 1024 0)) (scratch (place mem 2 160 0)))
+    (set-all! src 0 256 1.0)
+    (bits! src 0 (at (odd-bits) 0))
+    (ffi-memset dst 165 1024)
+    (must! (fx= 0 (res! (arm-res arm) 1 16 16 16 16 dst src scratch 160))
+           (cat (arm-name arm) " NaN resize rejected"))
+    (must! (nan? (f32@ dst 0)) (cat (arm-name arm) " resize did not propagate NaN")))
+  0)
+
+;; ---- Long planes, lanes, in-place, witness ----
+
+;; Long normalize plane of n = 131072: constant 1.25 with mean 0.25 and inv 1 gives exact 1.0 bits.
+(def- long-norm! ((arm Arm) (mem Mem)) -> i64 !ffi
+  (let* ((src (place mem 1 524288 0)) (dst (place mem 0 524288 0)) (means (place mem 2 4 0))
+         (inv (place mem 3 4 0)))
+    (set-all! src 0 131072 1.25)
+    (set-all! means 0 1 0.25)
+    (set-all! inv 0 1 1.0)
+    (ffi-memset dst 165 524288)
+    (must! (fx= 0 (norm! (arm-norm arm) 1 131072 dst src means inv)) "long normalize rejected")
+    (must! (f64= 0.0 (norm-gap src dst means inv 1 131072 0 0.0))
+           (cat (arm-name arm) " long normalize gap")))
+  0)
+
+;; Long resize row: hin = 1, win = 131072 down to 64 outputs, all ones gives exact ones.
+(def- long-resize! ((arm Arm) (mem Mem)) -> i64 !ffi
+  (let* ((src (place mem 1 524288 0)) (dst (place mem 0 256 0)) (scratch (place mem 2 160 0)))
+    (set-all! src 0 131072 1.0)
+    (ffi-memset dst 165 256)
+    (must! (fx= 0 (res! (arm-res arm) 1 1 131072 1 64 dst src scratch 160)) "long resize rejected")
+    (must! (f64= 0.0 (resize-gap src dst 0 0 1 131072 1 64 0 0.0))
+           (cat (arm-name arm) " long resize gap")))
+  0)
+
+;; A single peak at lane lane (0..7) of an 8-lane run, surrounded by zeros, through normalize and maxpool: every
+;; lane must be reduced, so the peak always reaches the output.
+(def- lanes! ((arm Arm) (mem Mem) (peak i64)) -> i64 !ffi
+  (let* ((src (place mem 1 128 1)) (dst (place mem 0 128 1)) (means (place mem 2 4 1)) (inv (place mem 3 4 1)))
+    (set-all! src 0 32 0.0)
+    (f32! src peak 3.0)
+    (set-all! means 0 1 0.0)
+    (set-all! inv 0 1 1.0)
+    (must! (fx= 0 (norm! (arm-norm arm) 1 32 dst src means inv)) "lane normalize rejected")
+    (must! (f64= (f32@ dst peak) 3.0)
+           (cat (arm-name arm) " normalize lost lane " (str peak)))
+    (let ((msrc (place mem 1 256 0)) (mdst (place mem 0 4 0)))
+      (set-all! msrc 0 64 0.0)
+      (f32! msrc (fx+ 8 peak) 7.0)
+      (must! (fx= 0 (max! (arm-max arm) 1 8 8 1 1 8 8 8 8 0 0 mdst msrc)) "lane maxpool rejected")
+      (must! (f64= (f32@ mdst 0) 7.0)
+             (cat (arm-name arm) " maxpool lost lane " (str peak)))))
+  0)
+
+;; Normalize in-place (dst == src) must match the out-of-place bits exactly; any other overlap is rejected above.
+(def- inplace-norm! ((arm Arm) (mem Mem)) -> i64 !ffi
+  (let* ((total 256) (a (place mem 1 (fx* total 4) 0)) (b (place mem 0 (fx* total 4) 0))
+         (c (place mem 4 (fx* total 4) 0))
+         (f (arm-norm arm))
+         (means (place mem 2 8 0)) (inv (place mem 3 8 0)))
+    (fill! a 0 total 555 -2.0 4.0)
+    (fill! means 0 2 556 -0.5 1.0)
+    (fill! inv 0 2 557 0.5 1.0)
+    (ffi-memcpy b a (fx* total 4))
+    (ffi-memcpy c a (fx* total 4))
+    (must! (fx= 0 (norm! f 2 128 b a means inv)) "out-of-place normalize rejected")
+    (ffi-memcpy a c (fx* total 4))
+    (must! (fx= 0 (norm! f 2 128 a a means inv)) "in-place normalize rejected")
+    (must! (ffi-memeq a 0 b 0 (fx* total 4)) (cat (arm-name arm) " in-place normalize differs"))
+    0))
+
+;; Temp-copy witness: runs each kernel on the wide arm into buffer 0, copies the output to buffer 4 with memcpy,
+;; re-runs into buffer 0 and compares. Returns 1 when the library is caught (fails the witness), else 0.
+(def- witness! ((lib i64) (kind i64)) -> i64 !ffi
+  (let* ((av (entry lib "v256_avgpool2d_f32"))
+         (mx (entry lib "v256_maxpool2d_f32"))
+         (rz (entry lib "v256_resize_bilinear_f32"))
+         (nm (entry lib "v256_normalize_f32"))
+         (ov (entry lib "v256_pool_check_overlap"))
+         (hs (entry lib "v256_pool_has_avx2"))
+         (init (entry lib "v256_pool_init"))
+         (m (open-mem))
+         (src (place m 1 12288 0))
+         (dst (place m 0 4096 0))
+         (tmp (place m 4 4096 0))
+         (scratch (place m 2 160 0))
+         (means (place m 3 8 0))
+         (inv (place m 5 8 0))
+         (ok (progn (call-init init 0) (fx= (call-c-fn (c-fn () -> i64) hs) 1))))
+    (fill-exact! src 0 1024 901)
+    (set-all! src 1024 2048 5.0)
+    (set-all! src 2048 3072 9.0)
+    (set-all! means 0 2 0.5)
+    (set-all! inv 0 2 1.5)
+    (let* ((av0 (avg! av 1 32 32 7 7 8 8 4 4 0 0 dst src))
+           (avq (avg-gap src dst 0 0 32 32 7 7 8 8 4 4 0 0 0 0.0))
+           (cp0 (ffi-memcpy tmp dst 256))
+           (av1 (avg! av 1 32 32 7 7 8 8 4 4 0 0 dst src))
+           (avok (and (fx= av0 0) (fx= av1 0) (ffi-memeq tmp 0 dst 0 196)))
+           (mx0 (max! mx 1 32 32 7 7 8 8 4 4 0 0 dst src))
+           (mxq (max-gap src dst 0 0 32 32 7 7 8 8 4 4 0 0 0 0.0))
+           (cp1 (ffi-memcpy tmp dst 256))
+           (mx1 (max! mx 1 32 32 7 7 8 8 4 4 0 0 dst src))
+           (mxok (and (fx= mx0 0) (fx= mx1 0) (ffi-memeq tmp 0 dst 0 196)))
+           (rz0 (res! rz 1 32 32 16 16 dst src scratch 160))
+           (rzq (resize-gap src dst 0 0 32 32 16 16 0 0.0))
+           (cp2 (ffi-memcpy tmp dst 1024))
+           (rz1 (res! rz 1 32 32 16 16 dst src scratch 160))
+           (rzok (and (fx= rz0 0) (fx= rz1 0) (ffi-memeq tmp 0 dst 0 1024)))
+           (nm0 (norm! nm 2 128 dst src means inv))
+           (nq (norm-gap src dst means inv 2 128 0 0.0))
+           (cp3 (ffi-memcpy tmp dst 1024))
+           (nm1 (norm! nm 2 128 dst src means inv))
+           (nm0s (norm! nm 2 9 dst src means inv))
+           (nqs (norm-gap src dst means inv 2 9 0 0.0))
+           (nmok (and (fx= nm0 0) (fx= nm1 0) (ffi-memeq tmp 0 dst 0 1024) (f64= nq 0.0)
+                    (fx= nm0s 0) (f64= nqs 0.0)))
+           (av0s (avg! av 1 32 32 11 11 3 3 3 3 1 1 dst src))
+           (avqs (avg-gap src dst 0 0 32 32 11 11 3 3 3 3 1 1 0 0.0))
+           (mx0s (max! mx 1 32 32 11 11 3 3 3 3 1 1 dst src))
+           (mxqs (max-gap src dst 0 0 32 32 11 11 3 3 3 3 1 1 0 0.0))
+           (rz0s (res! rz 1 32 32 5 5 dst src scratch 160))
+           (rzqs (resize-gap src dst 0 0 32 32 5 5 0 0.0))
+           ;; Wide-window tail avg (kw = 9: 8 vector lanes plus one scalar tail element per row).
+           (av9 (avg! av 1 32 32 10 10 9 9 3 3 2 2 dst src))
+           (avq9 (avg-gap src dst 0 0 32 32 10 10 9 9 3 3 2 2 0 0.0))
+           ;; Multi-channel avg (c = 3): channel 1 is constant 5.0, channel 2 constant 9.0; a
+           ;; channel-offset-0 fault reads channel 0 for every channel and fails here.
+           (avc (avg! av 3 32 32 7 7 8 8 4 4 0 0 dst src))
+           (avqc0 (avg-gap src dst 0 0 32 32 7 7 8 8 4 4 0 0 0 0.0))
+           (avqc1 (avg-gap src dst 1024 49 32 32 7 7 8 8 4 4 0 0 0 0.0))
+           (avqc2 (avg-gap src dst 2048 98 32 32 7 7 8 8 4 4 0 0 0 0.0))
+           ;; Cancelling windows on a 1x256 plane (exact average 1/3): needs the exact f64 repair.
+           (fillc (cancel-fill! src 0 256))
+           (avc9 (avg! av 1 1 256 1 85 1 3 1 3 0 0 dst src))
+           (avqc9 (avg-gap src dst 0 0 1 256 1 85 1 3 1 3 0 0 0 0.0))
+           ;; Thin windows with a small window area (1x8, 8x1, 1x9, 9x1) so the error-bound repair does
+           ;; not fire and the raw vector arithmetic is observable directly by the fault witness.
+           (avt8 (avg! av 1 32 32 32 4 1 8 1 8 0 0 dst src))
+           (avqt8 (avg-gap src dst 0 0 32 32 32 4 1 8 1 8 0 0 0 0.0))
+           (avt1 (avg! av 1 32 32 4 32 8 1 8 1 0 0 dst src))
+           (avqt1 (avg-gap src dst 0 0 32 32 4 32 8 1 8 1 0 0 0 0.0))
+           (avt9 (avg! av 1 32 32 32 3 1 9 1 9 0 0 dst src))
+           (avqt9 (avg-gap src dst 0 0 32 32 32 3 1 9 1 9 0 0 0 0.0))
+           (vq (and (f64< avq (tol15)) (f64= mxq 0.0) (f64< rzq (tol15))
+                    (fx= av0s 0) (fx= mx0s 0) (fx= rz0s 0)
+                    (f64< avqs (tol15)) (f64= mxqs 0.0) (f64< rzqs (tol15))
+                    (fx= av9 0) (f64< avq9 (tol15))
+                    (fx= avc 0) (f64< avqc0 (tol15)) (f64< avqc1 (tol15)) (f64< avqc2 (tol15))
+                    (fx= avc9 0) (f64< avqc9 (tol15))
+                    (fx= avt8 0) (f64< avqt8 (tol15)) (fx= avt1 0) (f64< avqt1 (tol15))
+                    (fx= avt9 0) (f64< avqt9 (tol15))))
+           (argok (and (fx= -1 (avg! av 1 32 32 7 7 8 8 4 4 0 0 src src))
+                       (fx= -1 (max! mx 1 32 32 7 7 8 8 4 4 0 0 src src))
+                       (fx= -1 (res! rz 1 32 32 16 16 src src scratch 160))
+                       (fx= -1 (res! rz 1 32 32 16 16 dst src dst 160))
+                       (fx= -1 (res! rz 1 32 32 16 16 dst src src 159))
+                       (fx= -1 (res! rz 1 32 32 16 16 dst src scratch 159))
+                       (fx= -1 (avg! av -1 32 32 7 7 8 8 4 4 0 0 dst src))
+                       (fx= -1 (avg! av 1 32 32 9 7 0 8 4 4 0 0 dst src))
+                       (fx= -1 (max! mx 1 32 32 9 7 0 8 4 4 0 0 dst src))
+                       (fx= -1 (avg! av 1 32 32 99 7 8 8 4 4 0 0 dst src))
+                       (fx= -1 (max! mx 1 32 32 7 99 8 8 4 4 0 0 dst src))
+                       (fx= -1 (avg! av 1 4 4 9 13 2 8 1 1 3 8 dst src))
+                       (fx= -1 (max! mx 1 4 4 9 13 2 8 1 1 3 8 dst src))
+                       (fx= -1 (norm! nm 2 128 (fx+ src 4) src means inv))
+                       (fx= 1 (ovl! ov 4294967296 4294967296 4294967296 1))
+                       (fx= 1 (ovl! ov 18446744073709551615 2 0 1))
+                       (fx= 1 (ovl! ov 18446744073709551614 4 0 2))
+                       (fx= 1 (ovl! ov 18446744073709551614 4 0 0))
+                       (fx= 1 (ovl! ov 0 0 18446744073709551614 4)))))
+
+      (set-all! src 0 1 3.4e38)
+      (set-all! means 0 1 (f64- 0.0 3.4e38))
+      (set-all! inv 0 1 1.0)
+      (let* ((nmx (norm! nm 1 8 dst src means inv))
+             (nmxbits (bits@ dst 0))
+             (fixok (and (fx= nmx 0) (fx= nmxbits 2139095040))))
+        (bits! src 0 2139095040)
+        (let* ((avinf (avg! av 1 32 32 7 7 8 8 4 4 0 0 dst src))
+               (avqinf (avg-gap src dst 0 0 32 32 7 7 8 8 4 4 0 0 0 0.0))
+               (fixupok (and (fx= avinf 0) (f64< avqinf (tol15)))))
+          (bits! src 0 2143289344)
+          ;; Row 2, col 8: a later tail element, so an earlier finite tail set have=1 and the NaN flows
+          ;; through the NaN flag only (the first tail element would be adopted as best at have=0 instead).
+          (bits! src 72 2143289344)
+          (let* ((mxnan (max! mx 1 32 32 7 7 8 8 4 4 0 0 dst src))
+                 (mxbits (bits@ dst 0))
+                 ;; Vector-tail NaN: (row 1, col 8) is the scalar tail of an 8x9 window at output (1, 0).
+                 (mxt (max! mx 1 32 32 25 24 8 9 1 1 0 0 dst src))
+                 (mxtbit (bits@ dst 24))
+                 (nmnan (norm! nm 2 128 dst src means inv))
+                 (nmbits (bits@ dst 0))
+                 (rznan (res! rz 1 32 32 16 16 dst src scratch 160))
+                 (nanok (and (fx= mxnan 0) (fx= mxt 0) (fx= nmnan 0) (fx= rznan 0)
+                             (nan? (f32@ dst 0)) (nan? (f32-bits->f64 mxtbit))
+                             (nan? (f32-bits->f64 mxbits)) (nan? (f32-bits->f64 nmbits))))
+                 (vals (and ok avok mxok rzok nmok nanok vq fixupok fixok))
+                 (caught (if (fx= kind 0) (not vals) (not (and vals argok)))))
+                        (close-mem! m 0)
+            (if caught 1 0)))))))
+
+;; ---- Planted faults ----
+
+;; One planted fault: label, old text, new text, witness kind (0 = values, 1 = values and arguments).
+(type Fault (list str))
+
+;; Applies one fault to the kernel text, compiles and links it, and requires a witness or build failure.
+(def- fault-one!
+    ((alien str) (lk (list str)) (dir str) (src-str str) (fl Fault) (n i64))
+    -> i64 (!io !exec !ffi !fs)
+  (let* ((label (nth 0 fl)) (old (nth 1 fl)) (new (nth 2 fl)) (kind (if (equal (nth 3 fl) "1") 1 0))
+         (i (string-find src-str old 0)) (f (cat dir (cat "/fault" (str n))))
+         (mutated (cat (sub src-str 0 i) new (sub src-str (fx+ i (len old)) (len src-str))))
+         (so (cat f ".so")) (obj (cat f ".o")))
+    (must! (fx>= i 0) (cat "fault target missing: " label))
+    (write-file (cat f ".als") mutated)
+    (let ((c (sh/exec-timeout 60 nil
+                (list alien "--file" (cat f ".als") "--target" "x86-64-linux" "-O1"
+                      "--allow-fp-simd" "--verify-ir" "--out-obj" obj) "")))
+      (must! (fx= (at c 0) 0) (cat "fault failed to compile (never counted as caught): " label " " (at c 1) (at c 2)))
+      (let ((l (sh/exec-timeout 60 nil (append lk (list "-shared" "-o" so obj)) "")))
+        (must! (fx= (at l 0) 0) (cat "fault failed to link (never counted as caught): " label))
+        (let ((lib (t-c-dlopen so 2)))
+          (must! (not (fx= lib 0)) (cat "fault library did not load (never counted as caught): " label))
+          (let ((caught (witness! lib kind)))
+            (t-c-dlclose lib)
+            (must! (fx= caught 1) (cat "fault NOT caught: " label))
+            (print (cat "[PASS] fault caught by witness: " label))
+            1))))))
+
+;; Runs every fault in fl starting at n, then returns the count.
+(def- faults-run! ((alien str) (lk (list str)) (dir str) (src-str str) (fl (list Fault)) (n i64) (caught i64))
+    -> i64 (!io !exec !ffi !fs)
+  (if (null fl) caught
+    (faults-run! alien lk dir src-str (cdr fl) (fx+ n 1)
+                 (fx+ caught (fault-one! alien lk dir src-str (car fl) n)))))
+
+;; ---- Suite ----
+
+;; Values, refusals and flags that no sweep above pins: the first column of a padded max window, the row
+;; stride of max on a 2x9 plane, one-column averages, windows with too much padding on one axis only, and no
+;; FE flag for a large finite normalize, for an average over a NaN or over both infinities (in the vector part
+;; and in the tail), or for a large last row.
+(def- guard-rows! ((arm Arm) (mem Mem)) -> i64 !ffi
+  (let* ((src (place mem 1 108 0)) (dst (place mem 0 72 0)) (stat (place mem 2 8 0)))
+    (set-all! src 0 8 -1.0)
+    (f32! src 0 100.0)
+    (must! (fx= 0 (max! (arm-max arm) 1 1 8 1 7 1 8 1 1 0 3 dst src)) "padded max rejected")
+    (must! (and (f64= (f32@ dst 0) 100.0) (f64= (f32@ dst 3) 100.0) (f64= (f32@ dst 4) -1.0)) "padded max left edge")
+    (fill-index! src 0 18)
+    (must! (fx= 0 (max! (arm-max arm) 1 2 9 1 2 2 8 1 1 0 0 dst src)) "2x9 max rejected")
+    (must! (and (f64= (f32@ dst 0) 16.0) (f64= (f32@ dst 1) 17.0)) "2x9 max row stride")
+    (must! (fx= 0 (avg! (arm-avg arm) 1 9 1 9 1 1 1 1 1 0 0 dst src)) "9x1 avg rejected")
+    (must! (and (f64= (f32@ dst 1) 1.0) (f64= (f32@ dst 8) 8.0)) "9x1 avg")
+    (ffi-memset dst 165 72)
+    (must! (and (fx= -1 (avg! (arm-avg arm) 1 2 2 3 5 2 2 1 1 1 2 dst src))
+                (fx= -1 (avg! (arm-avg arm) 1 2 2 5 3 2 2 1 1 2 1 dst src))) "avg took an all-padding window")
+    (must! (and (fx= -1 (max! (arm-max arm) 1 2 2 3 5 2 2 1 1 1 2 dst src))
+                (fx= -1 (max! (arm-max arm) 1 2 2 5 3 2 2 1 1 2 1 dst src))) "max took an all-padding window")
+    (must! (fx= (bits@ dst 0) 2779096485) "refused pooling wrote output")
+    (set-all! src 0 9 3.0e38)
+    (f32! stat 0 -3.0e38)
+    (f32! stat 1 0.25)
+    (t-c-feclearexcept (fp-mask))
+    (must! (fx= 0 (norm! (arm-norm arm) 1 9 dst src stat (fx+ stat 4))) "large normalize rejected")
+    (must! (fx= 0 (t-c-fetestexcept (fp-mask))) "large finite normalize raised an FE flag")
+    (set-all! src 0 8 1.0)
+    (f32! src 0 (f32-bits->f64 2139095040))
+    (f32! src 1 (f32-bits->f64 4286578688))
+    (t-c-feclearexcept (fp-mask))
+    (must! (fx= 0 (avg! (arm-avg arm) 1 1 8 1 1 1 8 1 1 0 0 dst src)) "mixed infinity avg rejected")
+    (must! (fx= 0 (t-c-fetestexcept (fp-mask))) "mixed infinity avg raised an FE flag")
+    (set-all! src 0 10 1.0)
+    (f32! src 0 (f32-bits->f64 2143289344))
+    (t-c-feclearexcept (fp-mask))
+    (must! (fx= 0 (avg! (arm-avg arm) 1 1 8 1 1 1 8 1 1 0 0 dst src)) "NaN avg rejected")
+    (must! (fx= 0 (t-c-fetestexcept (fp-mask))) "NaN avg raised an FE flag")
+    (f32! src 0 1.0)
+    (f32! src 8 (f32-bits->f64 2139095040))
+    (f32! src 9 (f32-bits->f64 4286578688))
+    (t-c-feclearexcept (fp-mask))
+    (must! (fx= 0 (avg! (arm-avg arm) 1 1 10 1 1 1 10 1 1 0 0 dst src)) "mixed infinity tail avg rejected")
+    (must! (fx= 0 (t-c-fetestexcept (fp-mask))) "mixed infinity tail avg raised an FE flag")
+    (set-all! src 0 27 1.0)
+    (f32! src 25 3.0e38)
+    (f32! src 26 3.0e38)
+    (t-c-feclearexcept (fp-mask))
+    (must! (fx= 0 (avg! (arm-avg arm) 1 3 9 1 2 3 8 1 1 0 0 dst src)) "large last row avg rejected")
+    (must! (fx= 0 (t-c-fetestexcept (fp-mask))) "large last row avg raised an FE flag")
+    0))
+
+;; src[i] = i.
+(def- fill-index! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (f32! p i (f64 i)) (fill-index! p (fx+ i 1) n))))
+
+;; Runs every accuracy, guard, extreme and argument check on one arm.
+(def- check-arm! ((arm Arm) (m Mem)) -> i64 (!io !ffi)
+  (let ((nm (arm-name arm)))
+    (pass! (cat nm " avgpool exact, sizes 1..19, 31..33, 63..65, 127, 257")
+           (avg-sweep arm m) (tol15))
+    (pass! (cat nm " maxpool exact, sizes 1..19, 31..33, 63..65, 127, 257")
+           (max-sweep arm m) 0.0)
+    (pass! (cat nm " resize, sizes 1..19, 31..33, 63..65, 127, 257")
+           (resize-sweep arm m) (tol15))
+    (pass! (cat nm " normalize bit-exact, sizes 1..19, 31..33, 63..65, 127, 257")
+           (norm-sweep arm m) 0.0)
+    (pass! (cat nm " avgpool vector widths 8, 9, 15, 16, 17, 25")
+           (avg-wide-sweep arm m) (tol15))
+    (pass! (cat nm " maxpool vector widths 8, 9, 15, 16, 17, 25")
+           (max-wide-sweep arm m) 0.0)
+    (pass! (cat nm " avgpool non-square windows 3x9, 9x3, 8x11, 16x2 and multi-channel")
+           (avg-ns-sweep arm m) (tol15))
+    (pass! (cat nm " maxpool non-square windows and multi-channel")
+           (max-ns-sweep arm m) 0.0)
+    (pass! (cat nm " resize non-square and multi-channel")
+           (resize-ns-sweep arm m) (tol15))
+    (pass! (cat nm " avgpool cancelling [1e8, 1, -1e8] windows, 1x32 and 1x256")
+           (cancelling-sweep arm m) (tol15))
+    (pass! (cat nm " avgpool vector rows 1x265, 2x8, pw3, canc32")
+           (vec-avg-sweep arm m) (tol15))
+    (pass! (cat nm " maxpool vector rows 2x9, neg, pw3")
+           (vec-max-sweep arm m) 0.0)
+    (pass! (cat nm " resize vector canc 2x2 to 6x8 and subn 2x2 to 3x9")
+           (vec-resize-sweep arm m) (tol15))
+    (guard-rows! arm m)
+    (print (cat "[PASS] " nm " padded max edge, 2x9 max stride, 9x1 avg, one-axis padding, FE flags"))
+    (traps! arm m)
+    (extreme-avg! arm m)
+    (print (cat "[PASS] " nm " extreme avgpool (large cancelling, zero, subnormal): fetestexcept=0"))
+    (finite-norm! arm m)
+    (print (cat "[PASS] " nm " finite normalize: fetestexcept=0"))
+    (odd-norm! arm m)
+    (print (cat "[PASS] " nm " odd-bits normalize bit-exact"))
+    (odd-max! arm m)
+    (print (cat "[PASS] " nm " maxpool PyTorch NaN propagation"))
+    (nan-resize! arm m)
+    (print (cat "[PASS] " nm " resize NaN propagation"))
+    (long-norm! arm m)
+    (print (cat "[PASS] " nm " long-plane 131072 normalize bit-exact"))
+    (long-resize! arm m)
+    (print (cat "[PASS] " nm " long-row 131072 resize"))
+    (lanes! arm m 0) (lanes! arm m 1) (lanes! arm m 2) (lanes! arm m 3)
+    (lanes! arm m 4) (lanes! arm m 5) (lanes! arm m 6) (lanes! arm m 7)
+    (print (cat "[PASS] " nm " single peak in every lane 0..7 (normalize and maxpool)"))
+    (inplace-norm! arm m)
+    (print (cat "[PASS] " nm " in-place dst==src with bit-exact parity"))
+    (avg-args! (cat nm " avgpool") m (arm-avg arm))
+    (max-args! (cat nm " maxpool") m (arm-max arm))
+    (resize-args! (cat nm " resize") m (arm-res arm))
+    (norm-args! (cat nm " normalize") m (arm-norm arm))
+    (check-ovl! (arm-ovl arm))
+    (print (cat "[PASS] " nm " special, empty, rejected and overlapping calls, no-write on reject"))
+    0))
+
+;; Worst avg gap over the sweep list.
+(def- avg-sweep ((arm Arm) (mem Mem)) -> f64 !ffi
+  (avg-sweep-dims arm mem '(1 2 3 4 7 9 13 16 17 19 31 32 33 63 64 65 127 257) 0.0))
+
+;; Inner sweep over sizes for one avg case (k=3, s=2, p=1 on every size).
+(def- avg-sweep-dims ((arm Arm) (mem Mem) (ds (list i64)) (err f64)) -> f64 !ffi
+  (if (null ds) err
+    (avg-sweep-dims arm mem (cdr ds)
+                    (worse err (avg-case arm mem (car ds) 3 2 1 (fxmod (car ds) 2) (car ds))))))
+
+;; Worst max gap over the sweep list.
+(def- max-sweep ((arm Arm) (mem Mem)) -> f64 !ffi
+  (max-sweep-dims arm mem '(1 2 3 4 7 9 13 16 17 19 31 32 33 63 64 65 127 257) 0.0))
+
+;; Inner sweep over sizes for one max case.
+(def- max-sweep-dims ((arm Arm) (mem Mem) (ds (list i64)) (err f64)) -> f64 !ffi
+  (if (null ds) err
+    (max-sweep-dims arm mem (cdr ds)
+                    (worse err (max-case arm mem (car ds) 2 1 0 (fxmod (car ds) 2) (fx+ (car ds) 1))))))
+
+;; Worst resize gap over the size list (up 2x, down 2x, same).
+(def- resize-sweep ((arm Arm) (mem Mem)) -> f64 !ffi
+  (resize-sweep-dims arm mem '(1 2 3 4 7 9 13 16 17 19 31 32 33 63 64 65 127 257) 0.0))
+
+;; Inner sweep over sizes for one resize case.
+(def- resize-sweep-dims ((arm Arm) (mem Mem) (ds (list i64)) (err f64)) -> f64 !ffi
+  (if (null ds) err
+    (let* ((d (car ds)) (o (if (fx= (fxmod d 3) 0) d (fx+ d (fxmod d 3)))) )
+      (resize-sweep-dims arm mem (cdr ds)
+                         (worse err (resize-case arm mem d d o o (fxmod d 2) (fx+ d 2)))))))
+
+;; Worst normalize gap over the size list.
+(def- norm-sweep ((arm Arm) (mem Mem)) -> f64 !ffi
+  (norm-sweep-dims arm mem '(1 2 3 4 7 9 13 16 17 19 31 32 33 63 64 65 127 257) 0.0))
+
+;; Inner sweep over sizes for one normalize case.
+(def- norm-sweep-dims ((arm Arm) (mem Mem) (ds (list i64)) (err f64)) -> f64 !ffi
+  (if (null ds) err
+    (norm-sweep-dims arm mem (cdr ds)
+                     (worse err (norm-case arm mem 2 (car ds) (fxmod (car ds) 2) (car ds))))))
+
+;; ---- Rectangular and multi-channel cases ----
+
+;; Worst avg gap over all channels of one case (avg-gap-ch recurses over ch).
+(def- avg-gap-ch ((src i64) (dst i64) (c i64) (hin i64) (win i64) (hout i64) (wout i64) (kh i64) (kw i64)
+                  (sh i64) (sw i64) (ph i64) (pw i64) (ch i64) (err f64)) -> f64 !ffi
+  (if (fx>= ch c) err
+    (avg-gap-ch src dst c hin win hout wout kh kw sh sw ph pw (fx+ ch 1)
+      (worse err (avg-gap src dst (fx* ch (fx* hin win)) (fx* ch (fx* hout wout)) hin win hout wout kh kw
+                         sh sw ph pw 0 0.0)))))
+
+;; Worst max gap over all channels of one case.
+(def- max-gap-ch ((src i64) (dst i64) (c i64) (hin i64) (win i64) (hout i64) (wout i64) (kh i64) (kw i64)
+                  (sh i64) (sw i64) (ph i64) (pw i64) (ch i64) (err f64)) -> f64 !ffi
+  (if (fx>= ch c) err
+    (max-gap-ch src dst c hin win hout wout kh kw sh sw ph pw (fx+ ch 1)
+      (worse err (max-gap src dst (fx* ch (fx* hin win)) (fx* ch (fx* hout wout)) hin win hout wout kh kw
+                         sh sw ph pw 0 0.0)))))
+
+;; Worst resize gap over all channels of one case.
+(def- resize-gap-ch ((src i64) (dst i64) (c i64) (hin i64) (win i64) (hout i64) (wout i64) (ch i64)
+                    (err f64)) -> f64 !ffi
+  (if (fx>= ch c) err
+    (resize-gap-ch src dst c hin win hout wout (fx+ ch 1)
+      (worse err (resize-gap src dst (fx* ch (fx* hin win)) (fx* ch (fx* hout wout)) hin win hout wout 0 0.0)))))
+
+;; Fills channels [ch, c) of a pooled-case source with distinct exact data.
+(def- fill-exact-ch! ((src i64) (hin i64) (win i64) (c i64) (ch i64) (seed i64)) -> i64 !ffi
+  (if (fx>= ch c) 0
+    (progn
+      (fill-exact! src (fx* ch (fx* hin win)) (fx* (fx+ ch 1) (fx* hin win)) (fx+ seed ch))
+      (fill-exact-ch! src hin win c (fx+ ch 1) seed))))
+
+;; Fills channels [ch, c) of a resize-case source with distinct fractional data.
+(def- fill-frac-ch! ((src i64) (hin i64) (win i64) (c i64) (ch i64) (seed i64)) -> i64 !ffi
+  (if (fx>= ch c) 0
+    (progn
+      (fill! src (fx* ch (fx* hin win)) (fx* (fx+ ch 1) (fx* hin win)) (fx+ seed ch) -2.0 4.0)
+      (fill-frac-ch! src hin win c (fx+ ch 1) seed))))
+
+;; One avg case on a rectangular multi-channel shape, output guarded with 64 pad bytes checked after the call.
+(def- avg-case-r ((arm Arm) (mem Mem) (c i64) (hin i64) (win i64) (kh i64) (kw i64) (sh i64) (sw i64)
+                  (ph i64) (pw i64) (side i64) (seed i64)) -> f64 !ffi
+  (let* ((hout (out-dim hin kh sh ph)) (wout (out-dim win kw sw pw))
+         (tin (fx* (fx* c hin) win)) (tout (fx* (fx* c hout) wout))
+         (src (place mem 1 (fx* tin 4) side)) (dst (place mem 0 (fx* tout 4) side))
+         (pad (if (fx= side 0) (fx- dst 64) (fx+ dst (fx* tout 4)))))
+    (must! (fx> tout 0) "avg-case-r needs a positive output")
+    (fill-exact-ch! src hin win c 0 seed)
+    (ffi-memset dst 165 (fx* tout 4))
+    (ffi-memset pad 10 64)
+    (must! (fx= 0 (avg! (arm-avg arm) c hin win hout wout kh kw sh sw ph pw dst src))
+           "avgpool rejected a valid call")
+    (must! (and (fx= (i64@ pad 0) 723401728380766730) (ffi-memeq pad 0 pad 8 56))
+           "avgpool wrote outside its output")
+    (avg-gap-ch src dst c hin win hout wout kh kw sh sw ph pw 0 0.0)))
+
+;; One max case on a rectangular multi-channel shape, output guarded.
+(def- max-case-r ((arm Arm) (mem Mem) (c i64) (hin i64) (win i64) (kh i64) (kw i64) (sh i64) (sw i64)
+                  (ph i64) (pw i64) (side i64) (seed i64)) -> f64 !ffi
+  (let* ((hout (out-dim hin kh sh ph)) (wout (out-dim win kw sw pw))
+         (tin (fx* (fx* c hin) win)) (tout (fx* (fx* c hout) wout))
+         (src (place mem 1 (fx* tin 4) side)) (dst (place mem 0 (fx* tout 4) side))
+         (pad (if (fx= side 0) (fx- dst 64) (fx+ dst (fx* tout 4)))))
+    (must! (fx> tout 0) "max-case-r needs a positive output")
+    (fill-exact-ch! src hin win c 0 seed)
+    (ffi-memset dst 165 (fx* tout 4))
+    (ffi-memset pad 10 64)
+    (must! (fx= 0 (max! (arm-max arm) c hin win hout wout kh kw sh sw ph pw dst src))
+           "maxpool rejected a valid call")
+    (must! (and (fx= (i64@ pad 0) 723401728380766730) (ffi-memeq pad 0 pad 8 56))
+           "maxpool wrote outside its output")
+    (max-gap-ch src dst c hin win hout wout kh kw sh sw ph pw 0 0.0)))
+
+;; One resize case on a rectangular multi-channel shape with a 160-byte scratch in buffer 2.
+(def- resize-case-r ((arm Arm) (mem Mem) (c i64) (hin i64) (win i64) (hout i64) (wout i64) (side i64)
+                    (seed i64)) -> f64 !ffi
+  (let* ((tin (fx* (fx* c hin) win)) (tout (fx* (fx* c hout) wout))
+         (src (place mem 1 (fx* tin 4) side)) (dst (place mem 0 (fx* tout 4) side))
+         (scratch (place mem 2 160 (fxand side 1)))
+         (pad (if (fx= side 0) (fx- dst 64) (fx+ dst (fx* tout 4)))))
+    (fill-frac-ch! src hin win c 0 seed)
+    (ffi-memset dst 165 (fx* tout 4))
+    (ffi-memset pad 10 64)
+    (must! (fx= 0 (res! (arm-res arm) c hin win hout wout dst src scratch 160))
+           "resize rejected a valid call")
+    (must! (and (fx= (i64@ pad 0) 723401728380766730) (ffi-memeq pad 0 pad 8 56))
+           "resize wrote outside its output")
+    (resize-gap-ch src dst c hin win hout wout 0 0.0)))
+
+;; Worst avg gap over wide vector windows (widths 8, 9, 15, 16, 17, 25), where pooling runs 8-lane vector.
+(def- avg-wide-sweep-wvs ((arm Arm) (mem Mem) (ws (list i64)) (err f64)) -> f64 !ffi
+  (if (null ws) err
+    (avg-wide-sweep-wvs arm mem (cdr ws)
+      (worse err (avg-case-r arm mem 1 32 32 (car ws) (car ws) 1 1 0 0 (fxmod (car ws) 2) (fx+ (car ws) 3))))))
+(def- avg-wide-sweep ((arm Arm) (mem Mem)) -> f64 !ffi
+  (avg-wide-sweep-wvs arm mem '(8 9 15 16 17 25) 0.0))
+
+;; Worst max gap over wide vector windows.
+(def- max-wide-sweep-wvs ((arm Arm) (mem Mem) (ws (list i64)) (err f64)) -> f64 !ffi
+  (if (null ws) err
+    (max-wide-sweep-wvs arm mem (cdr ws)
+      (worse err (max-case-r arm mem 1 32 32 (car ws) (car ws) 1 1 0 0 (fxmod (car ws) 2) (fx+ (car ws) 5))))))
+(def- max-wide-sweep ((arm Arm) (mem Mem)) -> f64 !ffi
+  (max-wide-sweep-wvs arm mem '(8 9 15 16 17 25) 0.0))
+
+;; Worst avg gap over non-square windows (3x9, 9x3, 8x11, 16x2) and 3/4 channels.
+(def- avg-ns-sweep ((arm Arm) (mem Mem)) -> f64 !ffi
+  (let* ((e (worse (avg-case-r arm mem 1 24 24 3 9 1 1 0 0 41 0)
+                   (avg-case-r arm mem 1 24 24 9 3 1 1 0 0 42 1)))
+         (e2 (worse e (avg-case-r arm mem 1 24 24 8 11 1 1 0 0 43 0)))
+         (e3 (worse e2 (avg-case-r arm mem 3 16 16 8 8 1 1 0 0 44 1))))
+    (worse e3 (avg-case-r arm mem 4 16 16 16 2 2 1 0 0 45 0))))
+
+;; Worst max gap over non-square windows and 3/4 channels.
+(def- max-ns-sweep ((arm Arm) (mem Mem)) -> f64 !ffi
+  (let* ((e (worse (max-case-r arm mem 1 24 24 3 9 1 1 0 0 51 0)
+                   (max-case-r arm mem 1 24 24 9 3 1 1 0 0 52 1)))
+         (e2 (worse e (max-case-r arm mem 1 24 24 8 11 1 1 0 0 53 0)))
+         (e3 (worse e2 (max-case-r arm mem 3 16 16 8 8 1 1 0 0 54 1))))
+    (worse e3 (max-case-r arm mem 4 16 16 16 2 2 1 0 0 55 0))))
+
+;; Worst resize gap over non-square shapes and 3/4 channels (vector blocks active for wout >= 8).
+(def- resize-ns-sweep ((arm Arm) (mem Mem)) -> f64 !ffi
+  (let* ((e (worse (resize-case-r arm mem 1 16 24 8 40 0 61)
+                   (resize-case-r arm mem 1 24 16 40 8 1 62)))
+         (e2 (worse e (resize-case-r arm mem 3 16 16 32 32 0 63))))
+    (worse e2 (resize-case-r arm mem 4 16 16 9 17 1 64))))
+
+;; ---- Cancelling windows ----
+
+;; Fills f32 elements [i, n) with the repeating cancelling pattern [1e8, 1, -1e8].
+(def- cancel-fill! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (f32! p
+        i
+        (cond
+          ((fx= (fxmod i 3) 0) 1.0e8)
+          ((fx= (fxmod i 3) 1) 1.0)
+          (t (f64- 0.0 1.0e8))))
+      (cancel-fill! p (fx+ i 1) n))))
+
+;; One cancelling case on a 1 x w plane (1x3 windows, exact average 1/3 per window).
+(def- cancel-case! ((arm Arm) (mem Mem) (w i64)) -> f64 !ffi
+  (let* ((wout (fx/ w 3)) (src (place mem 1 (fx* w 4) (fxmod w 2))) (dst (place mem 0 (fx* wout 4) (fxmod w 2))))
+    (cancel-fill! src 0 w)
+    (ffi-memset dst 165 (fx* wout 4))
+    (must! (fx= 0 (avg! (arm-avg arm) 1 1 w 1 wout 1 3 1 3 0 0 dst src))
+           "cancelling avgpool rejected a valid call")
+    (avg-gap src dst 0 0 1 w 1 wout 1 3 1 3 0 0 0 0.0)))
+
+;; Worst cancelling gap over 1x32 and 1x256 planes.
+(def- cancelling-sweep ((arm Arm) (mem Mem)) -> f64 !ffi
+  (worse (cancel-case! arm mem 32) (cancel-case! arm mem 256)))
+
+;; ---- Vector rows (wide windows, tails, edges) ----
+
+;; Avg 1x265, zeros except 1000 at 256..263, window 1x265 gives 8000/265.
+(def- vec-avg-265! ((arm Arm) (mem Mem)) -> f64 !ffi
+  (let* ((src (place mem 1 (fx* 265 4) 0)) (dst (place mem 0 4 0)))
+    (set-all! src 0 265 0.0)
+    (set-all! src 256 264 1000.0)
+    (ffi-memset dst 165 4)
+    (must! (fx= 0 (avg! (arm-avg arm) 1 1 265 1 1 1 265 1 1 0 0 dst src))
+           "vec avg 1x265 rejected")
+    (avg-gap src dst 0 0 1 265 1 1 1 265 1 1 0 0 0 0.0)))
+
+;; Avg 2x8, row 0 zeros, row 1 all 1000, window 2x8 gives 500.
+(def- vec-avg-2x8! ((arm Arm) (mem Mem)) -> f64 !ffi
+  (let* ((src (place mem 1 64 0)) (dst (place mem 0 4 0)))
+    (set-all! src 0 8 0.0)
+    (set-all! src 8 16 1000.0)
+    (ffi-memset dst 165 4)
+    (must! (fx= 0 (avg! (arm-avg arm) 1 2 8 1 1 2 8 1 1 0 0 dst src))
+           "vec avg 2x8 rejected")
+    (avg-gap src dst 0 0 2 8 1 1 2 8 1 1 0 0 0 0.0)))
+
+;; Max 2x8 windows on 2x9 input with distinct rows (row stride, non-square).
+(def- vec-max-2x9! ((arm Arm) (mem Mem)) -> f64 !ffi
+  (let* ((src (place mem 1 (fx* 18 4) 0)) (dst (place mem 0 8 0)))
+    (fill-exact! src 0 9 101)
+    (fill-exact! src 9 18 202)
+    (ffi-memset dst 165 8)
+    (must! (fx= 0 (max! (arm-max arm) 1 2 9 1 2 2 8 1 1 0 0 dst src))
+           "vec max 2x9 rejected")
+    (max-gap src dst 0 0 2 9 1 2 2 8 1 1 0 0 0 0.0)))
+
+;; Max 1x8 all -Inf gives -Inf, and all negative gives the largest negative.
+(def- vec-max-neg! ((arm Arm) (mem Mem)) -> f64 !ffi
+  (let* ((src (place mem 1 32 0)) (dst (place mem 0 4 0)))
+    (set-all! src 0 8 (f32-bits->f64 4286578688))
+    (ffi-memset dst 165 4)
+    (must! (fx= 0 (max! (arm-max arm) 1 1 8 1 1 1 8 1 1 0 0 dst src))
+           "vec max -Inf rejected")
+    (must! (fx= (bits@ dst 0) 4286578688) "vec max -Inf did not give -Inf")
+    (let ((e1 (max-gap src dst 0 0 1 8 1 1 1 8 1 1 0 0 0 0.0)))
+      (f32! src 0 -8.0)
+      (f32! src 1 -7.0)
+      (f32! src 2 -6.0)
+      (f32! src 3 -5.0)
+      (f32! src 4 -4.0)
+      (f32! src 5 -3.0)
+      (f32! src 6 -2.0)
+      (f32! src 7 -1.0)
+      (must! (fx= 0 (max! (arm-max arm) 1 1 8 1 1 1 8 1 1 0 0 dst src))
+             "vec max neg rejected")
+      (must! (f64= (f32@ dst 0) -1.0) "vec max neg did not give -1")
+      (worse e1 (max-gap src dst 0 0 1 8 1 1 1 8 1 1 0 0 0 0.0)))))
+
+;; Avg with pw = 3, kw = 8 (left edge with padding).
+(def- vec-avg-pw3! ((arm Arm) (mem Mem)) -> f64 !ffi
+  (let* ((hin 1) (win 8) (kh 1) (kw 8) (sh 1) (sw 1) (ph 0) (pw 3)
+         (hout (out-dim hin kh sh ph)) (wout (out-dim win kw sw pw))
+         (tin (fx* hin win)) (tout (fx* hout wout))
+         (src (place mem 1 (fx* tin 4) 0)) (dst (place mem 0 (fx* tout 4) 0)))
+    (fill-exact! src 0 tin 301)
+    (ffi-memset dst 165 (fx* tout 4))
+    (must! (fx= 0 (avg! (arm-avg arm) 1 hin win hout wout kh kw sh sw ph pw dst src))
+           "vec avg pw3 rejected")
+    (avg-gap src dst 0 0 hin win hout wout kh kw sh sw ph pw 0 0.0)))
+
+;; Max with pw = 3, kw = 8 (left edge with padding).
+(def- vec-max-pw3! ((arm Arm) (mem Mem)) -> f64 !ffi
+  (let* ((hin 1) (win 8) (kh 1) (kw 8) (sh 1) (sw 1) (ph 0) (pw 3)
+         (hout (out-dim hin kh sh ph)) (wout (out-dim win kw sw pw))
+         (tin (fx* hin win)) (tout (fx* hout wout))
+         (src (place mem 1 (fx* tin 4) 0)) (dst (place mem 0 (fx* tout 4) 0)))
+    (fill-exact! src 0 tin 302)
+    (ffi-memset dst 165 (fx* tout 4))
+    (must! (fx= 0 (max! (arm-max arm) 1 hin win hout wout kh kw sh sw ph pw dst src))
+           "vec max pw3 rejected")
+    (max-gap src dst 0 0 hin win hout wout kh kw sh sw ph pw 0 0.0)))
+
+;; Resize 2x2 to 6x8 of cancelling large values, inside 2^-15 * (1 + |r|).
+(def- vec-resize-canc! ((arm Arm) (mem Mem)) -> f64 !ffi
+  (let* ((src (place mem 1 16 0))
+         (dst (place mem 0 (fx* 48 4) 0))
+         (scratch (place mem 2 160 0)))
+    (f32! src 0 1000002.0)
+    (f32! src 1 1000002.0)
+    (f32! src 2 -2000000.0)
+    (f32! src 3 -2000000.0)
+    (ffi-memset dst 165 (fx* 48 4))
+    (must! (fx= 0 (res! (arm-res arm) 1 2 2 6 8 dst src scratch 160))
+           "vec resize canc rejected")
+    (resize-gap src dst 0 0 2 2 6 8 0 0.0)))
+
+;; Avg 1x32 with kw = 32, 1e8 at 0, 1 at 8, -1e8 at 16 gives 0.03125.
+(def- vec-avg-canc32! ((arm Arm) (mem Mem)) -> f64 !ffi
+  (let* ((src (place mem 1 (fx* 32 4) 0)) (dst (place mem 0 4 0)))
+    (set-all! src 0 32 0.0)
+    (f32! src 0 1.0e8)
+    (f32! src 8 1.0)
+    (f32! src 16 (f64- 0.0 1.0e8))
+    (ffi-memset dst 165 4)
+    (must! (fx= 0 (avg! (arm-avg arm) 1 1 32 1 1 1 32 1 1 0 0 dst src))
+           "vec avg canc32 rejected")
+    (avg-gap src dst 0 0 1 32 1 1 1 32 1 1 0 0 0 0.0)))
+
+;; Worst avg gap over the vector rows.
+(def- vec-avg-sweep ((arm Arm) (mem Mem)) -> f64 !ffi
+  (let ((e (worse (vec-avg-265! arm mem) (vec-avg-2x8! arm mem))))
+    (worse (worse e (vec-avg-pw3! arm mem)) (vec-avg-canc32! arm mem))))
+
+;; Worst max gap over the vector rows.
+(def- vec-max-sweep ((arm Arm) (mem Mem)) -> f64 !ffi
+  (worse (worse (vec-max-2x9! arm mem) (vec-max-neg! arm mem))
+         (vec-max-pw3! arm mem)))
+
+;; Resize 2x2 to 3x9 of subnormal bits [1,2,1,1], inside 2^-15 * (1 + |r|).
+(def- vec-resize-subn! ((arm Arm) (mem Mem)) -> f64 !ffi
+  (let* ((src (place mem 1 16 0))
+         (dst (place mem 0 (fx* 27 4) 0))
+         (scratch (place mem 2 160 0)))
+    (bits! src 0 1)
+    (bits! src 1 2)
+    (bits! src 2 1)
+    (bits! src 3 1)
+    (ffi-memset dst 165 (fx* 27 4))
+    (must! (fx= 0 (res! (arm-res arm) 1 2 2 3 9 dst src scratch 160))
+           "vec resize subnormal rejected")
+    (resize-gap src dst 0 0 2 2 3 9 0 0.0)))
+
+;; Worst resize gap over the vector rows.
+(def- vec-resize-sweep ((arm Arm) (mem Mem)) -> f64 !ffi
+  (worse (vec-resize-canc! arm mem) (vec-resize-subn! arm mem)))
+
+;; Counts differing f32 bits in [i, n) between a and b.
+(def- count-diff ((a i64) (b i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc
+    (count-diff a b (fx+ i 1) n
+      (if (fx= (bits@ a i) (bits@ b i)) acc (fx+ acc 1)))))
+
+;; Proves AVX2 served ordinary cells: uniform [0,1], 8x8 window, wide vs
+;; scalar must differ in at least one last bit, else all fell back to scalar.
+(def- avx2-served! ((wide Arm) (base Arm) (m Mem)) -> i64 (!io !ffi)
+  (let* ((hin 32) (win 32) (kh 8) (kw 8) (sh 1) (sw 1) (ph 0) (pw 0)
+         (hout (out-dim hin kh sh ph)) (wout (out-dim win kw sw pw))
+         (tin (fx* hin win)) (tout (fx* hout wout))
+         (src (place m 1 (fx* tin 4) 0))
+         (dstw (place m 0 (fx* tout 4) 0))
+         (dstb (place m 4 (fx* tout 4) 0)))
+    (fill! src 0 tin 1234 0.0 0.5)
+    (ffi-memset dstw 165 (fx* tout 4))
+    (ffi-memset dstb 165 (fx* tout 4))
+    (must! (fx= 0 (avg! (arm-avg wide) 1 hin win hout wout kh kw sh sw ph pw dstw src))
+           "avx2-served wide avg rejected")
+    (must! (fx= 0 (avg! (arm-avg base) 1 hin win hout wout kh kw sh sw ph pw dstb src))
+           "avx2-served base avg rejected")
+    (let ((diff (count-diff dstw dstb 0 tout 0)))
+      (must! (fx> diff 0)
+        "AVX2 served zero cells: uniform [0,1] 8x8 all fell back to scalar")
+      (print (cat "[PASS] AVX2 served " (str diff) " of " (str tout)
+                  " avg cells (uniform [0,1], 8x8)")))
+    0))
+
+;; ---- FE trap suite ----
+
+;; Negates f32 elements at odd indices of [i, n) (already filled with a constant).
+(def- alt-neg! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (f32! p i (f64- 0.0 (f32@ p i))) (alt-neg! p (+ i 2) n))))
+
+;; Finite-large and wild-value calls with FE traps armed: any trapped FP exception aborts the process, so
+;; reaching the checks proves no kernel raised FE_OVERFLOW, FE_INVALID or FE_DIVBYZERO for these inputs.
+;; Runs only when FP flags are live (skipped with a SKIP line otherwise, e.g. under Valgrind).
+(def- traps! ((arm Arm) (mem Mem)) -> i64 (!io !ffi)
+  (if (not (fpenv-live! mem))
+    (progn (print (cat "[SKIP] " (arm-name arm) " feenableexcept: FP flags not live on this host")) 0)
+    (progn
+      (t-c-feclearexcept (fp-mask))
+      (t-c-feenableexcept (fp-mask))
+      (let* ((nm (arm-name arm))
+             (src (place mem 1 4096 0)) (dst (place mem 0 4096 0)) (scratch (place mem 2 160 0))
+             (means (place mem 3 4 0)) (inv (place mem 4 4 0)))
+        ;; AvgPool 8x8 on 32x32 with alternating +/-2e38: the vector prescan must route to f64 (no trap).
+        (set-all! src 0 1024 2.0e38)
+        (alt-neg! src 1 1024)
+        (let ((rc (avg! (arm-avg arm) 1 32 32 25 25 8 8 1 1 0 0 dst src)))
+          (must! (and (fx= rc 0) (f64= 0.0 (avg-gap src dst 0 0 32 32 25 25 8 8 1 1 0 0 0 0.0)))
+                 (cat nm " armed avgpool near 2e38")))
+        ;; MaxPool with a quiet NaN and FLT_MAX in the window: no FP arithmetic, no trap.
+        (set-all! src 0 64 1.0)
+        (bits! src 0 2143289344)
+        (bits! src 1 2139095039)
+        (let ((rc (max! (arm-max arm) 1 8 8 1 1 8 8 8 8 0 0 dst src)))
+          (must! (and (fx= rc 0) (nan? (f32@ dst 0))) (cat nm " armed maxpool NaN")))
+        ;; MaxPool 1x9 with quiet NaN in the scalar tail: NaN returns before
+        ;; any f64-gt compare, so FE_INVALID never traps even when armed.
+        (set-all! src 0 9 1.0)
+        (bits! src 8 2143289344)
+        (let ((rc (max! (arm-max arm) 1 1 9 1 1 1 9 1 1 0 0 dst src)))
+          (must! (and (fx= rc 0) (nan? (f32@ dst 0)))
+                 (cat nm " armed maxpool 1x9 tail NaN")))
+        ;; Resize 16x16 with alternating +/-3e38 neighbors: must take the f64 path (no trap).
+        (set-all! src 0 256 3.0e38)
+        (alt-neg! src 1 256)
+        (let ((rc (res! (arm-res arm) 1 16 16 16 16 dst src scratch 160)))
+          (must! (and (fx= rc 0) (f64< (resize-gap src dst 0 0 16 16 16 16 0 0.0) (tol15)))
+                 (cat nm " armed resize near 3e38")))
+        ;; Normalize with finite results: x = 2.5e38, mean = 1e38, inv = 1.0 (no f32 overflow anywhere).
+        (set-all! src 0 32 2.5e38)
+        (set-all! means 0 1 1.0e38)
+        (set-all! inv 0 1 1.0)
+        (let ((rc (norm! (arm-norm arm) 1 32 dst src means inv)))
+          (must! (and (fx= rc 0) (f64= 0.0 (norm-gap src dst means inv 1 32 0 0.0)))
+                 (cat nm " armed normalize near 2e38"))))
+      (t-c-fedisableexcept (fp-mask))
+      (print (cat "[PASS] " (arm-name arm)
+                  " armed: avg/max/resize/norm near 2e38, NaN, 1x9 tail NaN, no trap"))
+      0)))
+
+;; ---- Benchmark (opt-in only) ----
+
+;; Maps a flat buffer of n bytes (not guarded; bench only).
+(def- big ((n i64)) -> i64 !ffi
+  (let ((p (t-c-mmap 0 n 3 34 -1 0))) (must! (fx> p 0) "out of memory") p))
+
+;; Formats x with two decimals.
+(def- dec2 ((x f64)) -> str
+  (let ((v (f64->int (f64+ (f64* x 100.0) 0.5))))
+    (cat (str (fx/ v 100)) "." (s/pad-left (str (fxmod v 100)) 2 "0"))))
+
+;; Times one kernel over rounds on a 512x512 image (buffers are 1 MiB). which selects the shape: 0, 1
+;; are 2x2 pooling (scalar windows even on the wide arm), 4, 5 are 8x8 pooling, 6, 7, 8 are 16x16, 32x32,
+;; 64x64 avgpool (real AVX2 vector pooling on the wide arm), 2 is resize 256x256 to 256x256, 9 is resize
+;; 512x512 to 256x256 mixed-sign, 3 is normalize over 262144 elements.
+(def- bench-loop! ((f i64) (which i64) (rounds i64) (i i64) (dst i64) (src i64) (scratch i64) (means i64)
+                  (inv i64)) -> i64 !ffi
+  (if (fx>= i rounds)
+    0
+    (progn
+      (cond
+        ((fx= which 0) (avg! f 1 512 512 256 256 2 2 2 2 0 0 dst src))
+        ((fx= which 1) (max! f 1 512 512 256 256 2 2 2 2 0 0 dst src))
+        ((fx= which 2) (res! f 1 256 256 256 256 dst src scratch 160))
+        ((fx= which 3) (norm! f 1 262144 dst src means inv))
+        ((fx= which 4) (avg! f 1 512 512 64 64 8 8 8 8 0 0 dst src))
+        ((fx= which 5) (max! f 1 512 512 64 64 8 8 8 8 0 0 dst src))
+        ((fx= which 6) (avg! f 1 512 512 32 32 16 16 16 16 0 0 dst src))
+        ((fx= which 7) (avg! f 1 512 512 16 16 32 32 32 32 0 0 dst src))
+        ((fx= which 8) (avg! f 1 512 512 8 8 64 64 64 64 0 0 dst src))
+        (t (res! f 1 512 512 256 256 dst src scratch 160)))
+      (bench-loop! f which rounds (fx+ i 1) dst src scratch means inv))))
+
+;; Times one kernel over rounds; returns nanoseconds per round set.
+(def- bench-one! ((f i64) (which i64) (rounds i64)) -> i64 (!io !exec !actors !ffi !fs !fs-ro !try !dyn)
+  (let* ((src (big 1048576)) (dst (big 1048576)) (scratch (big 256)) (means (big 8)) (inv (big 8)))
+    (fill! src 0 262144 991 -2.0 4.0)
+    (fill! means 0 2 556 -0.5 1.0)
+    (fill! inv 0 2 557 0.5 1.0)
+    (let* ((t0 (sys-time-ns)))
+      (bench-loop! f which rounds 0 dst src scratch means inv)
+      (let* ((el (fx- (sys-time-ns) t0)))
+        (t-c-munmap src 1048576)
+        (t-c-munmap dst 1048576)
+        (t-c-munmap scratch 256)
+        (t-c-munmap means 8)
+        (t-c-munmap inv 8)
+        el))))
+
+;; Prints one benchmark line for both arms with the speedup ratio. Flops per round: every shape moves
+;; 524288 flops (65536 outputs of 2x2, 4096 of 8x8, 1024 of 16x16, 256 of 32x32, 64 of 64x64 pooling,
+;; 65536 resize cells of 8 flops, 262144 normalize elements of 2 flops).
+(def- bench-line! ((label str) (wf i64) (bf i64) (which i64) (flops i64) (rounds i64)) -> i64
+                 (!io !exec !actors !ffi !fs !fs-ro !try !dyn)
+  (let* ((wns (bench-one! wf which rounds)) (wns (if (fx> wns 0) wns 1))
+         (bns (bench-one! bf which rounds)) (bns (if (fx> bns 0) bns 1))
+         (wg (f64/ (f64 (fx* flops rounds)) (f64 wns)))
+         (bg (f64/ (f64 (fx* flops rounds)) (f64 bns))))
+    (print (cat "[BENCH] " label " wide " (dec2 wg) " GFLOP/s base " (dec2 bg)
+                  " GFLOP/s speedup " (dec2 (f64/ wg bg)) "x")))
+  0)
+
+;; Runs the opt-in benchmark for both arms. 8x8 and larger pooling is the real AVX2 vector case; 2x2
+;; pooling is explicitly a scalar window on both arms (the vector pooling cell needs window width >= 8).
+(def- bench! ((wide Arm) (base Arm) (rounds i64)) -> i64 (!io !exec !actors !ffi !fs !fs-ro !try !dyn)
+  (print "[BENCH] v256 pool (1 thread, best-of-1 pass; speed never fails)")
+  (bench-line! "avgpool-512-8x8 (vector on wide)" (arm-avg wide) (arm-avg base) 4 524288 rounds)
+  (bench-line! "avgpool-512-16x16 (vector on wide)" (arm-avg wide) (arm-avg base) 6 524288 rounds)
+  (bench-line! "avgpool-512-32x32 (vector on wide)" (arm-avg wide) (arm-avg base) 7 524288 rounds)
+  (bench-line! "avgpool-512-64x64 (vector on wide)" (arm-avg wide) (arm-avg base) 8 524288 rounds)
+  (bench-line! "avgpool-512-2x2 (scalar window both arms)" (arm-avg wide) (arm-avg base) 0 524288 rounds)
+  (bench-line! "maxpool-512-8x8 (vector on wide)" (arm-max wide) (arm-max base) 5 524288 rounds)
+  (bench-line! "maxpool-512-2x2 (scalar window both arms)" (arm-max wide) (arm-max base) 1 524288 rounds)
+  (bench-line! "resize-256 (vector on wide)" (arm-res wide) (arm-res base) 2 524288 rounds)
+  (bench-line! "resize-512-to-256-mixed (vector on wide)" (arm-res wide) (arm-res base) 9 524288 rounds)
+  (bench-line! "normalize-262144 (vector on wide)" (arm-norm wide) (arm-norm base) 3 524288 rounds)
+  0)
+
+;; ---- Faults, suite and entry point ----
+
+;; The 29 planted faults: label, old text, new text, witness kind ("0" = values, "1" = values and arguments).
+(def- faults () -> (list (list str))
+  (list
+    (list "avg vector lane halved"
+      "(set! s (v256-add-f32 s v))"
+      "(set! s (v256-add-f32 s (v256-mul-f32 v (v256-set1-f32 0.5))))" "0")
+    (list "avg divisor halved" "(res f64 (f64/ acc n64))" "(res f64 (f64/ acc (f64* n64 2.0)))" "0")
+    (list "avg scalar row shift" "(+ coff (+ (* y win) x))" "(+ coff (+ (* y win) (if (= x 0) 1 x)))" "0")
+    (list "avg fixup shifted"
+      "(return (call-leaf pool-avg-scalar-cell src coff hin win oh ow kh kw sh sw ph pw)))"
+      "(return (call-leaf pool-avg-scalar-cell src coff hin win oh (+ ow 1) kh kw sh sw ph pw)))" "0")
+    (list "max vector min" "(v256-max-f32 sv v)" "(v256-min-f32 sv v)" "0")
+    (list "max NaN detector off" "(v256-cmpgt-i32 (v256-and-i256 (v256-cast-f32->i256 v) mantbits) zero)"
+          "(v256-setzero-i256)" "0")
+    (list "max scalar first-wins"
+      "(if (> (call-leaf pool-ordkey d) (call-leaf pool-ordkey best)) (return (values d 1)))"
+      "(if (< (call-leaf pool-ordkey d) (call-leaf pool-ordkey best)) (return (values d 1)))" "0")
+    (list "resize weight frozen" "(ptr-put-f32! bf (+ k 32) (f64->f32 wx))" "(ptr-put-f32! bf (+ k 32) 0.0)" "0")
+    (list "resize neighbor fused"
+      "(v256-fmadd-f32 (v256-sub-f32 t01 t00) w t00)"
+      "(v256-fmadd-f32 (v256-sub-f32 t01 t01) w t00)" "0")
+    (list "resize row shift"
+      "(ptr-load-f32 src (+ coff (+ (* y0 win) x0)))"
+      "(ptr-load-f32 src (+ coff (+ (* y0 win) x1)))" "0")
+    (list "resize scalar weight mirror"
+      "(f64* a00 (f64- 1.0 wx)) (f64* a01 wx)"
+      "(f64* a00 wx) (f64* a01 (f64- 1.0 wx))" "0")
+    (list "normalize vector mean frozen"
+      "(let ((vout f32x8 (v256-mul-f32 (v256-sub-f32 v vm) vr)))"
+      "(let ((vout f32x8 (v256-mul-f32 (v256-sub-f32 (v256-loadu-f32 src off) vm) vr)))" "0")
+    (list "normalize inv crossed" "(v256-set1-f32 inv)" "(v256-set1-f32 mean)" "0")
+    (list "normalize scalar factor" "(f32* (f32- x mean) inv)" "(f32* (f32+ x mean) inv)" "0")
+    (list "normalize f64 fixup dropped"
+      "(fix f64 (f64* d64 (f32->f64 inv)))"
+      "(fix f64 (f64* (f32->f64 mean) (f32->f64 inv)))" "0")
+    (list "normalize tail zeroed"
+      "(ptr-put-f32! dst (+ off i) (call-leaf pool-norm-elem (ptr-load-f32 src (+ off i)) mean inv))"
+      "(ptr-put-f32! dst (+ off i) 0.0)" "0")
+    (list "overlap wrap allowed"
+      "(if (and (!= an 0) (u< (+ a (- an 1)) a)) (return 1))"
+      "(if (= 1 0) (return 1))" "1")
+    (list "hout unchecked"
+      (cat "(if (or (!= (call-leaf pool-out-dim hin kh sh ph) hout) "
+           "(!= (call-leaf pool-out-dim win kw sw pw) wout)) (return -1))")
+      "(if (= -1 0) (return -1))" "1")
+    (list "dst equals src allowed pool"
+      (cat "(if (= (call-leaf v256_pool_check_overlap (ptr-addr dst) (* tout 4) "
+           "(ptr-addr src) (* tin 4)) 1) (return -1))")
+      "(if (= 1 0) (return -1))" "1")
+    (list "scratch len ignored" "(< scratch-len 160)" "(< scratch-len 1)" "1")
+    (list "normalize overlap allowed"
+      (cat "(if (and (= (call-leaf v256_pool_check_overlap da bytes sa bytes) 1) "
+           "(not (= da sa))) (return -1))")
+      "(if (= 1 0) (return -1))" "1")
+    (list "avg block accumulate dropped"
+      "(set! acc (f64+ acc (f32->f64 (v256-hsum-f32 s))))"
+      "(set! acc (f64+ acc (f32->f64 (v256-hsum-f32 (v256-setzero-f32)))))" "0")
+    (list "max reduce inverted"
+      "(if (= (f64-gt d best) 1) (set! best d))"
+      "(if (= (f64-lt d best) 1) (set! best d))" "0")
+    (list "resize index rounded" "(f64->i64 s) 0" "(f64->i64 (f64+ s 0.5)) 0" "0")
+    (list "avg tail double count"
+      "(set! acc (f64+ acc (f32->f64 v)))"
+      "(set! acc (f64+ acc (f64+ (f32->f64 v) (f32->f64 v))))" "0")
+    (list "NaN in max tail ignored"
+      "(let ((v f32 (ptr-load-f32 src (+ coff (+ (* y win) j)))))
+                (if (= (call-leaf pool-isnan32 v) 1) (set! nan 1))"
+      "(let ((v f32 (ptr-load-f32 src (+ coff (+ (* y win) j)))))
+                (if (= 1 0) (set! nan 1))" "0")
+    (list "channel offset zero"
+      "(let* ((coff i64 (* ch (* hin win))) (doff i64 (* ch (* hout wout))) (oh i64 0))"
+      "(let* ((coff i64 0) (doff i64 (* ch (* hout wout))) (oh i64 0))" "0")
+    (list "rows cols swapped" "(let ((v f32x8 (v256-loadu-f32 src (+ coff (+ (* y win) j)))))
+                      (set! s (v256-add-f32 s v))" "(let ((v f32x8 (v256-loadu-f32 src (+ coff (+ (* j win) y)))))
+                      (set! s (v256-add-f32 s v))" "0")
+    (list "all-padding ph>=kh allowed"
+      "(if (or (>= ph kh) (>= pw kw)) (return -1))"
+      "(if (= 1 0) (return -1))" "1")))
+
+;; The nm binary for this host, or nil (bare names are not found by sh/exec-p here, so probe absolute
+;; paths too).
+(def- nm-bin () -> (? str) (!io !exec !fs-ro)
+  (cond
+    ((sh/exec-p "nm") "nm")
+    ((sh/exec-p "/usr/bin/nm") "/usr/bin/nm")
+    ((sh/exec-p "/bin/nm") "/bin/nm")
+    (t nil)))
+
+;; The stat binary for this host, or nil.
+(def- stat-bin () -> (? str) (!io !exec !fs-ro)
+  (cond
+    ((sh/exec-p "stat") "stat")
+    ((sh/exec-p "/usr/bin/stat") "/usr/bin/stat")
+    ((sh/exec-p "/bin/stat") "/bin/stat")
+    (t nil)))
+
+;; Requires that nm -u on obj exits 0 and prints nothing (zero undefined symbols).
+(def- nm-undef! ((nm str) (obj str)) -> i64 (!io !exec !fs-ro)
+  (let ((r (sh/exec-timeout 60 nil (list nm "-u" obj) "")))
+    (must! (fx= (at r 0) 0) (cat "nm failed on " obj " " (at r 1) (at r 2)))
+    (must! (equal (at r 1) "") (cat "undefined symbols in " obj))
+    0))
+
+;; Prints the byte size of obj, or a SKIP line when stat is missing.
+(def- size-line! ((st str) (obj str)) -> i64 (!io !exec !fs-ro)
+  (let ((r (sh/exec-timeout 60 nil (list st "-c" "%s" obj) "")))
+    (if (fx= (at r 0) 0)
+      (print (cat "[PASS] object size " obj " " (at r 1) " bytes"))
+      (print (cat "[SKIP] stat failed for " obj))))
+  0)
+
+;; Compiles the kernels at one level with the IR verifier on and links two copies of the library, one
+;; for each path. Also builds -Os on x86-64-linux (linked with -Wl,-z,defs), the level on x86-64-none,
+;; and -Os on x86-64-none, requiring nm -u to be empty on all of them and printing their sizes.
+(def- build! ((alien str) (lk (list str)) (dir str) (level str) (old (? str)) (wide bool) (scalar bool))
+    -> (list Arm) (!io !exec !ffi !fs-ro)
+  (let* ((obj (cat dir "/v256" level ".o")) (so (cat dir "/v256" level ".so"))
+         (so2 (cat dir "/v256" level "-off.so")) (osobj (cat dir "/v256-Os.o"))
+         (oslink (cat dir "/v256-Os.so")) (noneobj (cat dir "/v256-none" level ".o"))
+         (noneos (cat dir "/v256-none-Os.o")))
+    (step! (cat "compile " level)
+           (list alien "--file" (src-path) "--target" "x86-64-linux" level "--allow-fp-simd" "--verify-ir"
+                 "--out-obj" obj))
+    (step! (cat "link " level " with -Wl,-z,defs") (append lk (list "-shared" "-o" so obj "-Wl,-z,defs")))
+    (step! "link" (append lk (list "-shared" "-o" so2 obj)))
+    (print (cat "[PASS] " level " object passes the IR verifier and links with -Wl,-z,defs"))
+    (step! "compile -Os"
+           (list alien "--file" (src-path) "--target" "x86-64-linux" "-Os" "--allow-fp-simd" "--verify-ir"
+                 "--out-obj" osobj))
+    (step! "link -Os with -Wl,-z,defs" (append lk (list "-shared" "-o" oslink osobj "-Wl,-z,defs")))
+    (print "[PASS] -Os object passes the IR verifier and links with -Wl,-z,defs")
+    (step! (cat "compile x86-64-none " level)
+           (list alien "--file" (src-path) "--target" "x86-64-none" level "--allow-fp-simd" "--verify-ir"
+                 "--out-obj" noneobj))
+    (print (cat "[PASS] x86-64-none " level " object passes the IR verifier"))
+    (step! "compile x86-64-none -Os"
+           (list alien "--file" (src-path) "--target" "x86-64-none" "-Os" "--allow-fp-simd" "--verify-ir"
+                 "--out-obj" noneos))
+    (print "[PASS] x86-64-none -Os object passes the IR verifier")
+    (let ((nm (nm-bin)) (st (stat-bin)))
+      (if nm
+        (progn
+          (nm-undef! nm obj)
+          (nm-undef! nm osobj)
+          (nm-undef! nm noneobj)
+          (nm-undef! nm noneos)
+          (print "[PASS] nm -u empty on all built objects"))
+        (print "[SKIP] nm: not found, undefined-symbol check skipped"))
+      (if st
+        (progn
+          (size-line! st obj)
+          (size-line! st osobj)
+          (size-line! st noneobj)
+          (size-line! st noneos))
+        (print (cat "[SKIP] stat: not found, sizes of " level " objects not printed"))))
+    (list (load-arm so level scalar old wide) (load-arm so2 level t old nil))))
+
+;; Checks each arm and unloads those of xs.
+(def- check-arms! ((xs (list Arm)) (m Mem)) -> i64 (!io !ffi)
+  (if (null xs) 0 (progn (check-arm! (car xs) m) (check-arms! (cdr xs) m))))
+
+;; Unloads each library.
+(def- close-arms! ((xs (list Arm))) -> i64 !ffi
+  (if (null xs) 0 (progn (t-c-dlclose (arm-lib (car xs))) (close-arms! (cdr xs)))))
+
+;; Builds, checks and times the kernels in a scratch directory. When the hardware probe
+;; reports no AVX2 + FMA, the scalar suite still runs, the wide-path witness and
+;; faults are skipped, and the suite exits 0 with a column-1 [SKIP].
+(def- run-suite ((alien str) (lk (list str)) (dir str)) -> i64 (!io !exec !actors !ffi !fs !fs-ro !try !dyn)
+  (let* ((old (sh/getenv "ALIEN_NO_AVX2"))
+         (hw (hardware-v256? alien lk dir))
+         (wide (and hw (not (fx= (env-off) 1))))
+         (arms (append (build! alien lk dir "-O2" old wide (not hw))
+                       (build! alien lk dir "-O1" old wide (not hw))
+                       (build! alien lk dir "-Os" old wide (not hw))))
+         (m (open-mem))
+         (mode (sh/getenv "ALIEN_V256_POOL_BENCH")))
+    (if (not hw)
+      (progn
+        (check-arms! arms m)
+        (print "[SKIP] simd_v256_pool hardware paths: host lacks AVX2 + FMA")
+        (close-mem! m 0)
+        (close-arms! arms)
+        (print "[PASS] simd_v256_pool scalar-only")
+        0)
+      (progn
+        (check-arms! arms m)
+        (if wide
+          (avx2-served! (car arms) (cadr arms) m)
+          (print "[SKIP] AVX2 served cells: wide path forced off (ALIEN_NO_AVX2)"))
+        (close-mem! m 0)
+        (cond
+          ((equal mode "1") (bench! (car arms) (cadr arms) 7))
+          (t (print "[PASS] benchmark off (ALIEN_V256_POOL_BENCH unset or 0)")))
+        (let ((base (witness! (arm-lib (car arms)) 1)))
+          (must! (fx= base 0) "baseline witness failed on the unmodified kernel")
+          (print "[PASS] baseline witness passes on the unmodified kernel"))
+        (let ((caught (faults-run! alien lk dir (read-file (src-path)) (faults) 0 0)))
+          (must! (fx= caught 29) (cat "only " (str caught) " of 29 planted faults were caught (need 100%)"))
+          (print (cat "[PASS] " (str caught) " of 29 planted faults caught")))
+        (close-arms! arms)
+        (print "[PASS] simd_v256_pool")
+        0))))
+
+;; Entry point: runner links this file with --link-exe and calls main.
+(def main () -> i64 (!io !exec !actors !ffi !fs !fs-ro !try !dyn)
+  (let ((alien (or (sh/getenv "ALIEN") "build/alien")) (lk (ch/cc-command)))
+    (cond
+      ((not (equal (ch/host-target) "x86-64-linux")) (print "[SKIP-SUITE] simd_v256_pool: needs an x86-64 host") 0)
+      ((not (sh/exec-p alien)) (print "[SKIP-SUITE] simd_v256_pool: " alien " not found") 0)
+      ((null lk) (print "[SKIP-SUITE] simd_v256_pool: host linker not found") 0)
+      (t (sh/with-temp-dir "v256pool" (lambda ((dir str)) -> i64 (run-suite alien lk dir)))))))
+
