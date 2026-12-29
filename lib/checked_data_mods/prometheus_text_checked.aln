@@ -1,0 +1,514 @@
+;;; Prometheus Text 0.0.4 / OpenMetrics 1.0 checked lexical exposition codec.
+;;; Zero imports; pure --caps none; all loops use direct self-tail recursion only.
+;;; This checks text grammar, not metric-family semantics (ordering, duplicate HELP/
+;;; TYPE, histogram buckets, counter suffixes and series uniqueness).
+;;; OpenMetrics scope: # EOF requires flag 1 and must be final; sample exemplars
+;;; (# {label="val"} value [ts]) are refused here with -12. Created timestamps
+;;; supplied as extra sample fields are refused here with -12; ordinary _created
+;;; samples remain lexical samples. info/stateset/gaugehistogram TYPE tokens are
+;;; accepted, but their metric-family semantics are not checked here.
+;;; Refused here, valid in the format: structural HTAB outside the separator before
+;;; HELP/TYPE/UNIT; more than 64 labels; # EOF without a final LF; OpenMetrics
+;;; timestamps .5, 1. and timestamps with an exponent; non-canonical nan/inf casings.
+;;; No restriction silently accepts a malformed recognized directive as a comment.
+;;; Callers must fail closed on any negative status, enforce series/cardinality caps
+;;; separately, and pass max-labels in 0..64. Duplicate detection rescans at most
+;;; 64 prior labels: O(64*N) worst-case, O(N) with this mandatory fixed ceiling.
+;;; Flags: 1 OpenMetrics (UNIT and EOF enabled, exactly one final EOF required),
+;;; 2 permit CRLF (never bare CR outside quoted values), 4 allow reserved __ labels.
+;;; LF terminates every nonempty physical line, including EOF. SP is structural
+;;; whitespace; SP/HTAB may separate # from HELP/TYPE/UNIT only, not their arguments.
+;;; Labels must immediately follow the metric and a SP
+;;; must precede the value: m {a="b"} 1 and m{a="b"}1 are refused with -11.
+;;; Leading/trailing SP, spaces around label punctuation,
+;;; empty labels and a trailing comma are accepted. Comments begin with # after SP.
+;;; Metric names [A-Za-z_:][A-Za-z0-9_:]*; label names omit colon. HELP accepts only
+;;; \\ and \n escapes in Prometheus mode; labels accept only \\, \" and \n. Raw label bytes exclude
+;;; quote, backslash and LF, and must be RFC 3629 UTF-8 (other ASCII is permitted).
+;;; OpenMetrics HELP additionally accepts escaped quotes. HELP and comments
+;;; must also be RFC 3629 UTF-8. Prometheus # EOF and # UNIT are plain comments.
+;;; Empty HELP without a trailing SP is accepted in both modes.
+;;; Float values: signed decimal mantissa with optional e/E exponent; exactly NaN,
+;;; Inf, +Inf, -Inf are the only special spellings. No hex, underscores or +NaN.
+;;; Overflowing decimal exponents such as 1e99999 are lexically accepted.
+;;; Prometheus timestamps are signed decimal integer milliseconds, checked within
+;;; int64 range. OpenMetrics timestamps are signed decimal seconds, with optional
+;;; fractional part (at least one digit), no exponent; integer part fits int64.
+;;; Types: counter, gauge, histogram, summary, untyped, info, stateset,
+;;; gaugehistogram, unknown. This lexical profile accepts all in either mode.
+;;; UNIT is a nonempty [A-Za-z_][A-Za-z0-9_]* token.
+;;; Errors: -1 arguments/short vectors/size, -2 max-len, -3 max-labels,
+;;; -4 line ending, -5 metric name, -6 directive, -7 label syntax/reserved name,
+;;; -8 duplicate label, -9 escape/quote, -10 UTF-8, -11 float, -12 timestamp,
+;;; -13 missing/nonfinal EOF, -14 destination room. Admission is O(1) before any
+;;; subtraction or scanning. On failure all counts are zero; off is absolute.
+;;; Meta[0..9]: rc (read via prom-meta-rc, not prom-meta-get),
+;;; off (-1 success/argument fault), lines, samples, HELP, TYPE, UNIT, labels,
+;;; canonical bytes, reserved (0). Short vectors and slots >=10 untouched.
+;;; Line[0..11]: metric off/len, label interior or directive body off/len,
+;;; value off/len, timestamp off/len, next pos, rc (0 item, 1 exhausted), kind,
+;;; label count. Kinds: 1 sample, 2 HELP, 3 TYPE, 4 UNIT, 5 EOF, 6 comment, 7 blank.
+;;; Label[0..9]: name off/len, raw escaped value off/len, -1,0,-1,0,next pos,rc.
+;;; Iterator pos contract: ONLY start or the previous result's slot 8, stop on
+;;; nonzero rc. Line start/end delimit the whole exposition; label start/end
+;;; delimit the interior excluding braces. All loads stay within [start,end).
+;;; Line iterators check local grammar, not whole-exposition EOF completeness.
+;;; Before label iteration, validate the line/stream with prom-next-line-into or
+;;; prom-validate-into. Label iteration checks only the current label and bounds,
+;;; not duplicate names or the total cap: O(step), O(N) for the complete walk.
+;;; Arbitrary interior cursors are outside the contract; malformed current labels
+;;; and out-of-window bounds are still refused.
+;;; Canonical form: omit blank lines, normalize CRLF to LF, single sample/header
+;;; separators, no label punctuation whitespace or trailing comma; keep label order,
+;;; names, numeric spellings, escapes, HELP doc whitespace and comment text unchanged.
+;;; Emitters take the exact canonical size, preflight bounds/room BEFORE scanning,
+;;; and leave dst strictly untouched on every error. Source and dst must not alias.
+;;; Zero allocation requires caller-owned writable in-place !dst/!meta vectors.
+;;; Constructors alone allocate. Foreign-slot readers deliberately use raw u64<
+;;; (the exception to fixnum comparisons) BEFORE returning any foreign i64 value.
+(module prometheus_text_checked
+  (export FLAG-OPENMETRICS FLAG-ALLOW-CRLF FLAG-ALLOW-RESERVED-LABELS
+          prom-meta-len prom-meta-new prom-line-new prom-label-new
+          prom-meta-rc prom-meta-err-off prom-meta-get prom-check prom-validate-into
+          prom-next-line-into prom-next-label-into prom-canonical-size
+          prom-emit-canonical-check prom-emit-canonical-into prom-err-msg)
+
+  ;; Require a complete OpenMetrics EOF marker and enable UNIT.
+  (def FLAG-OPENMETRICS () -> i64 1)
+  ;; Accept CR immediately before terminating LF.
+  (def FLAG-ALLOW-CRLF () -> i64 2)
+  ;; Permit the internal double-underscore label prefix.
+  (def FLAG-ALLOW-RESERVED-LABELS () -> i64 4)
+  ;; Number of reusable metadata slots.
+  (def prom-meta-len () -> i64 10)
+  ;; Allocate metadata once, then reuse it.
+  (def prom-meta-new () -> !i64-vec (i64-vec-make 10 -1))
+  ;; Allocate a line iterator result once.
+  (def prom-line-new () -> !i64-vec (i64-vec-make 12 -1))
+  ;; Allocate a label iterator result once.
+  (def prom-label-new () -> !i64-vec (i64-vec-make 10 -1))
+  ;; Raw nonnegative fixnum admission.
+  (def- size? ((n i64)) -> bool (u64< n 1152921504606846976))
+  ;; Foreign scalar slots are range checked without boxing.
+  (def prom-meta-get ((m &i64-vec) (slot i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 10) (u64< slot 10)
+             (u64< (i64-vec-ref m slot) 1152921504606846976))
+      (i64-vec-ref m slot) -1))
+  ;; Read only a supported status, never box corrupt foreign values.
+  (def prom-meta-rc ((m &i64-vec)) -> i64
+    (if (and (fx>= (i64-vec-len m) 10)
+             (or (u64< (i64-vec-ref m 0) 1) (u64< -15 (i64-vec-ref m 0))))
+      (i64-vec-ref m 0) -1))
+  ;; Absolute fault offset, or -1.
+  (def prom-meta-err-off ((m &i64-vec)) -> i64 (prom-meta-get m 1))
+  ;; Write the complete public metadata prefix.
+  (def- meta ((m !i64-vec) (rc i64) (off i64) (ln i64) (sn i64) (hn i64)
+             (tn i64) (un i64) (lc i64) (cn i64) (eof i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc)
+      1 off) 2 ln) 3 sn) 4 hn) 5 tn) 6 un) 7 lc) 8 cn) 9 eof))
+  ;; Fail closed, removing stale successful counts.
+  (def- fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (meta m rc off 0 0 0 0 0 0 0 0))
+  ;; Validate all scalar arguments before subtraction and loads.
+  (def- args? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mc i64)) -> bool
+    (and (size? s) (size? e) (fx<= s e) (fx<= e (u8-vec-len b))
+         (u64< f 8) (size? ml) (u64< mc 65)))
+  ;; O(1) admission with length precedence over syntax.
+  (def- admit ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mc i64)) -> i64
+    (cond ((not (args? b s e f ml mc)) -1) ((fx> (fx- e s) ml) -2) (t 0)))
+  ;; ASCII letter or underscore, independent of metric colon extension.
+  (def- alpha? ((c i64)) -> bool
+    (or (fx= c 95) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+  ;; Decimal digit.
+  (def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+  ;; Name continuation with optional colon.
+  (def- name? ((c i64) (metric bool)) -> bool
+    (or (alpha? c) (digit? c) (and metric (fx= c 58))))
+  ;; End of an ASCII identifier.
+  (def- name-end ((b &u8-vec) (p i64) (e i64) (metric bool)) -> i64
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (if (and (fx< p e) (name? (u8-vec-ref b p) metric))
+      (name-end b (fx+ p 1) e metric) p))
+  ;; Skip SP, never tabs.
+  (def- skip ((b &u8-vec) (p i64) (e i64)) -> i64
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (if (and (fx< p e) (fx= (u8-vec-ref b p) 32)) (skip b (fx+ p 1) e) p))
+  ;; Remove trailing SP without looking before s.
+  (def- trim ((b &u8-vec) (s i64) (e i64)) -> i64
+    (requires (fx<= s e)) (decreases (fx- e s))
+    (if (and (fx> e s) (fx= (u8-vec-ref b (fx- e 1)) 32)) (trim b s (fx- e 1)) e))
+  ;; Find LF; a missing final LF is refused by the caller.
+  (def- line-end ((b &u8-vec) (p i64) (e i64)) -> i64
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (if (or (fx= p e) (fx= (u8-vec-ref b p) 10)) p (line-end b (fx+ p 1) e)))
+  ;; Compare a validated slice to one constant token.
+  (def- same ((b &u8-vec) (s i64) (e i64) (text str) (i i64)) -> bool
+    (if (fx= i (len text)) (fx= (fx+ s i) e)
+      (and (fx< (fx+ s i) e) (fx= (u8-vec-ref b (fx+ s i)) (byte text i))
+           (same b s e text (fx+ i 1)))))
+  ;; A continuation byte, bounded by the logical slice end.
+  (def- cont? ((b &u8-vec) (p i64) (e i64) (lo i64) (hi i64)) -> bool
+    (and (fx< p e) (fx>= (u8-vec-ref b p) lo) (fx<= (u8-vec-ref b p) hi)))
+  ;; RFC 3629 width, rejecting overlongs, surrogates and > U+10FFFF.
+  (def- utf8 ((b &u8-vec) (p i64) (e i64)) -> i64
+    (let ((c (u8-vec-ref b p)))
+      (cond ((fx< c 128) 1) ((fx< c 194) 0)
+        ((fx< c 224) (if (cont? b (fx+ p 1) e 128 191) 2 0))
+        ((fx< c 240) (if (and (cont? b (fx+ p 1) e (if (fx= c 224) 160 128) (if (fx= c 237) 159 191))
+                              (cont? b (fx+ p 2) e 128 191)) 3 0))
+        ((fx< c 245) (if (and (cont? b (fx+ p 1) e (if (fx= c 240) 144 128) (if (fx= c 244) 143 191))
+                              (cont? b (fx+ p 2) e 128 191) (cont? b (fx+ p 3) e 128 191)) 4 0))
+        (t 0))))
+  ;; Text/quoted scanner: q labels stop at quote, help enables only HELP escapes.
+  ;; Returns stop and status; no caller ever reads a byte at e.
+  (def- text-end ((b &u8-vec) (p i64) (e i64) (q bool) (help bool) (om bool)) -> (values i64 i64)
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (if (fx= p e) (values p (if q -9 0))
+      (let ((c (u8-vec-ref b p)))
+        (cond ((and q (fx= c 34)) (values p 0))
+          ((or (fx= c 10) (and (not q) (fx= c 13))) (values p -4))
+          ((and (or q help) (fx= c 92))
+           (if (fx= (fx+ p 1) e) (values e -9)
+             (let ((x (u8-vec-ref b (fx+ p 1))))
+               (if (or (fx= x 92) (fx= x 110) (and (or q om) (fx= x 34)))
+                 (text-end b (fx+ p 2) e q help om) (values (fx+ p 1) -9)))))
+          (t (let ((w (utf8 b p e)))
+               (if (fx= w 0) (values p -10) (text-end b (fx+ p w) e q help om))))))))
+  ;; Digits end, used by floats and timestamps.
+  (def- digits ((b &u8-vec) (p i64) (e i64)) -> i64
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (if (and (fx< p e) (digit? (u8-vec-ref b p))) (digits b (fx+ p 1) e) p))
+  ;; Optional leading sign.
+  (def- signed-start ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (and (fx< p e) (or (fx= (u8-vec-ref b p) 43) (fx= (u8-vec-ref b p) 45))) (fx+ p 1) p))
+  ;; Complete strict float token, lexical only (no floating conversion).
+  (def- float? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (or (same b s e "NaN" 0) (same b s e "Inf" 0) (same b s e "+Inf" 0) (same b s e "-Inf" 0)
+      (let* ((p (signed-start b s e)) (d (digits b p e))
+             (dot (and (fx< d e) (fx= (u8-vec-ref b d) 46)))
+             (a (if dot (digits b (fx+ d 1) e) d)))
+        (and (or (fx> d p) (and dot (fx> a (fx+ d 1))))
+          (or (fx= a e)
+            (and (fx< a e) (or (fx= (u8-vec-ref b a) 101) (fx= (u8-vec-ref b a) 69))
+              (let ((x (signed-start b (fx+ a 1) e))) (and (fx> (digits b x e) x) (fx= (digits b x e) e)))))))))
+  ;; Lexical comparison of nineteen digits avoids boxing an int64 magnitude.
+  (def- int-limit? ((b &u8-vec) (p i64) (limit str) (i i64)) -> bool
+    (if (fx= i 19) t
+      (let ((x (u8-vec-ref b (fx+ p i))) (y (byte limit i)))
+        (cond ((fx< x y) t) ((fx> x y) nil) (t (int-limit? b p limit (fx+ i 1)))))))
+  ;; Skip leading zeroes before comparing against the signed int64 boundary.
+  (def- int-range? ((b &u8-vec) (p i64) (e i64) (negative bool)) -> bool
+    (cond ((fx= p e) t)
+      ((fx= (u8-vec-ref b p) 48) (int-range? b (fx+ p 1) e negative))
+      ((fx< (fx- e p) 19) t) ((fx> (fx- e p) 19) nil)
+      (t (int-limit? b p (if negative "9223372036854775808" "9223372036854775807") 0))))
+  ;; Timestamp integer part fits int64; OpenMetrics permits a fractional suffix.
+  (def- timestamp? ((b &u8-vec) (s i64) (e i64) (f i64)) -> bool
+    (let* ((p (signed-start b s e)) (d (digits b p e)))
+      (and (fx> d p) (int-range? b p d (fx= (u8-vec-ref b s) 45))
+        (or (fx= d e) (and (fx> (fxand f 1) 0) (fx< d e) (fx= (u8-vec-ref b d) 46)
+          (fx> (digits b (fx+ d 1) e) (fx+ d 1)) (fx= (digits b (fx+ d 1) e) e))))))
+  ;; One label, returning name end, value start/end, next and rc.
+  (def- label ((b &u8-vec) (p i64) (e i64) (f i64)) -> (values i64 i64 i64 i64 i64)
+    (let* ((ne (name-end b p e nil)) (eq (skip b ne e)))
+      (cond ((or (fx= p ne) (not (alpha? (u8-vec-ref b p)))
+                  (and (fx= (fxand f 4) 0) (fx> (fx- ne p) 1)
+                       (fx= (u8-vec-ref b p) 95) (fx= (u8-vec-ref b (fx+ p 1)) 95)))
+             (values p 0 0 p -7))
+        ((or (fx= eq e) (not (fx= (u8-vec-ref b eq) 61))) (values p 0 0 eq -7))
+        (t (let ((q (skip b (fx+ eq 1) e)))
+             (if (or (fx= q e) (not (fx= (u8-vec-ref b q) 34))) (values p 0 0 q -9)
+               (bind (ve rc) (text-end b (fx+ q 1) e t nil nil)
+                 (if (fx< rc 0) (values p 0 0 ve rc)
+                   (let ((n (skip b (fx+ ve 1) e)))
+                     (cond ((fx= n e) (values ne (fx+ q 1) ve n 0))
+                       ((fx= (u8-vec-ref b n) 44) (values ne (fx+ q 1) ve (skip b (fx+ n 1) e) 0))
+                       (t (values p 0 0 n -7))))))))))))
+  ;; Compare two bounded name spans.
+  (def- name-equal? ((b &u8-vec) (a i64) (z i64) (p i64)) -> bool
+    (if (fx= a z) t (and (fx= (u8-vec-ref b a) (u8-vec-ref b p))
+      (name-equal? b (fx+ a 1) z (fx+ p 1)))))
+  ;; Skip validated quoted bytes, never calling the label parser back.
+  (def- old-quote ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (fx>= p e) e
+      (case (u8-vec-ref b p) (34 (fx+ p 1)) (92 (old-quote b (fx+ p 2) e))
+        (else (old-quote b (fx+ p 1) e)))))
+  ;; Find opening quote in a previously validated label.
+  (def- old-open ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (or (fx= p e) (fx= (u8-vec-ref b p) 34)) p (old-open b (fx+ p 1) e)))
+  ;; Rescan only prior labels; mandatory 64-label ceiling keeps cost linear.
+  (def- duplicate? ((b &u8-vec) (p i64) (ks i64) (ke i64)) -> bool
+    (let ((s (skip b p ks)))
+      (if (fx= s ks) nil
+        (let ((ne (name-end b s ks nil)))
+          (if (and (fx= (fx- ne s) (fx- ke ks)) (name-equal? b s ne ks)) t
+            (let ((q (old-open b ne ks)))
+              (if (fx= q ks) nil
+                (let ((n (skip b (old-quote b (fx+ q 1) ks) ks)))
+                  (duplicate? b (if (fx< n ks) (fx+ n 1) n) ks ke)))))))))
+  ;; Validate label interior; return fault/stop, count and canonical interior bytes.
+  (def- labels ((b &u8-vec) (s i64) (p i64) (e i64) (f i64) (mc i64) (n i64) (cn i64))
+               -> (values i64 i64 i64)
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (let ((ks (skip b p e)))
+      (cond ((fx= ks e) (values e n cn)) ((fx>= n mc) (values ks -3 0))
+        (t (bind (ne vs ve next rc) (label b ks e f)
+             (cond ((fx< rc 0) (values next rc 0))
+               ((duplicate? b s ks ne) (values ks -8 0))
+               (t (labels b s next e f mc (fx+ n 1)
+                    (fx+ cn (fx+ (fx+ (fx- ne ks) (fx- ve vs)) (if (fx= n 0) 3 4)))))))))))
+  ;; Locate the closing brace respecting quotes and escapes; no mutual recursion.
+  (def- brace-end ((b &u8-vec) (p i64) (e i64) (quote bool) (escape bool)) -> i64
+    (if (fx= p e) e
+      (let ((c (u8-vec-ref b p)))
+        (cond (escape (brace-end b (fx+ p 1) e quote nil))
+          ((and quote (fx= c 92)) (brace-end b (fx+ p 1) e quote t))
+          ((fx= c 34) (brace-end b (fx+ p 1) e (not quote) nil))
+          ((and (not quote) (fx= c 125)) p)
+          (t (brace-end b (fx+ p 1) e quote nil))))))
+  ;; End of a SP-separated scalar token.
+  (def- token-end ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (or (fx= p e) (fx= (u8-vec-ref b p) 32) (fx= (u8-vec-ref b p) 9))
+      p (token-end b (fx+ p 1) e)))
+  ;; Admit SP/HTAB before HELP/TYPE/UNIT only; other comments retain their text.
+  (def- directive-start ((b &u8-vec) (s i64) (p i64) (e i64)) -> i64
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (if (and (fx< p e) (or (fx= (u8-vec-ref b p) 32) (fx= (u8-vec-ref b p) 9)))
+      (directive-start b s (fx+ p 1) e)
+      (let ((z (token-end b p e)))
+        (if (or (same b p z "HELP" 0) (same b p z "TYPE" 0) (same b p z "UNIT" 0)) p s))))
+  ;; Sample suffix carries canonical label bytes from the single validation pass.
+  ;; info = kind + 16*label count; value end is cheaply derived by consumers.
+  (def- sample-tail ((b &u8-vec) (s i64) (ne i64) (bs i64) (be i64) (p i64)
+                    (e i64) (f i64) (lc i64) (cn i64)) -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (let* ((vs (skip b p e)) (ve (token-end b vs e)) (ts (skip b ve e)))
+      (cond ((or (fx= vs p) (and (fx< ve e) (fx= (u8-vec-ref b ve) 9)) (not (float? b vs ve))) (values vs 0 0 0 0 0 -11 0))
+        ((and (fx< ts e) (not (timestamp? b ts e f))) (values ts 0 0 0 0 0 -12 0))
+        (t (values s ne bs be vs (if (fx= ts e) -1 ts) (fx+ 1 (fx* lc 16)) cn)))))
+  ;; Parse one sample; labels immediately follow the metric, per the wire grammar.
+  (def- sample ((b &u8-vec) (s i64) (e i64) (f i64) (mc i64))
+               -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (let ((ne (name-end b s e t)))
+      (cond ((or (fx= ne s) (not (or (alpha? (u8-vec-ref b s)) (fx= (u8-vec-ref b s) 58))))
+             (values s 0 0 0 0 0 -5 0))
+        ((and (fx< ne e) (fx= (u8-vec-ref b ne) 123))
+         (let* ((bs (fx+ ne 1)) (be (brace-end b bs e nil nil)))
+           (bind (off lc cn) (labels b bs bs be f mc 0 0)
+             (cond ((fx< lc 0) (values off 0 0 0 0 0 lc 0))
+               ((fx= be e) (values be 0 0 0 0 0 -7 0))
+               (t (sample-tail b s ne bs be (fx+ be 1) e f lc cn))))))
+        (t (sample-tail b s ne -1 -1 ne e f 0 0)))))
+  ;; Accepted TYPE spellings, exact case.
+  (def- type? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (or (same b s e "counter" 0) (same b s e "gauge" 0) (same b s e "histogram" 0)
+      (same b s e "summary" 0) (same b s e "untyped" 0) (same b s e "info" 0)
+      (same b s e "stateset" 0) (same b s e "gaugehistogram" 0) (same b s e "unknown" 0)))
+  ;; Directive suffix: one metric plus HELP text, TYPE or UNIT token.
+  (def- directive ((b &u8-vec) (p i64) (e i64) (kind i64) (f i64))
+                  -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (let* ((s (skip b p e)) (ne (name-end b s e t)) (bs (skip b ne e)))
+      (cond ((and (fx< p e) (fx= (u8-vec-ref b p) 9)) (values p 0 0 0 0 0 -6 0))
+        ((or (fx= s p) (fx= s ne) (not (or (alpha? (u8-vec-ref b s)) (fx= (u8-vec-ref b s) 58))))
+         (values s 0 0 0 0 0 -5 0))
+        ((and (fx= bs ne) (not (and (fx= kind 2) (fx= ne e)))) (values bs 0 0 0 0 0 -6 0))
+        ((fx= kind 2) (bind (off rc) (text-end b bs e nil t (fx> (fxand f 1) 0))
+                        (if (fx< rc 0) (values off 0 0 0 0 0 rc 0)
+                          (values s ne bs e -1 -1 kind 0))))
+        ((if (fx= kind 3) (type? b bs e)
+           (and (fx< bs e) (alpha? (u8-vec-ref b bs)) (fx= (name-end b bs e nil) e)))
+         (values s ne bs e -1 -1 kind 0))
+        (t (values bs 0 0 0 0 0 -6 0)))))
+  ;; Plain comments preserve their text but must have valid UTF-8 and no bare CR.
+  (def- comment ((b &u8-vec) (s i64) (e i64)) -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (bind (off rc) (text-end b s e nil nil nil)
+      (if (fx< rc 0) (values off 0 0 0 0 0 rc 0)
+        (values -1 -1 s e -1 -1 6 0))))
+  ;; Parse line content (excluding its CRLF/LF) into the shared scalar spans.
+  (def- parse-line ((b &u8-vec) (p i64) (e i64) (f i64) (mc i64))
+                   -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (let ((s (skip b p e)))
+      (cond ((fx= s e) (values -1 -1 -1 -1 -1 -1 7 0))
+        ((not (fx= (u8-vec-ref b s) 35)) (sample b s (trim b s e) f mc))
+        (t (let* ((a0 (skip b (fx+ s 1) e)) (a (directive-start b a0 a0 e)) (z (token-end b a e))
+                  (om (fx> (fxand f 1) 0)))
+             (cond ((same b a z "HELP" 0) (directive b z e 2 f))
+               ((same b a z "TYPE" 0) (directive b z (trim b z e) 3 f))
+               ((same b a z "UNIT" 0) (if om (directive b z (trim b z e) 4 f) (comment b s e)))
+               ((and om (same b a z "EOF" 0))
+                (if (fx= (skip b z e) e) (values -1 -1 -1 -1 -1 -1 5 0)
+                  (values a 0 0 0 0 0 -13 0)))
+               (t (comment b s e))))))))
+  ;; Derive the sample value end without rescanning any labels.
+  (def- value-end ((b &u8-vec) (vs i64) (e i64)) -> i64
+    (if (fx< vs 0) -1 (token-end b vs e)))
+  ;; Physical content end, or -4 for missing LF / disallowed CRLF.
+  (def- content-end ((b &u8-vec) (p i64) (q i64) (e i64) (f i64)) -> i64
+    (cond ((fx= q e) -4)
+      ((and (fx> q p) (fx= (u8-vec-ref b (fx- q 1)) 13))
+       (if (fx> (fxand f 2) 0) (fx- q 1) -4)) (t q)))
+  ;; Canonical bytes of an accepted line, including its final LF.
+  (def- line-size ((ns i64) (ne i64) (bs i64) (be i64) (vs i64)
+                  (ve i64) (ts i64) (e i64) (info i64) (cn i64)) -> i64
+    (let ((k (fxand info 15)))
+      (case k (7 0) (5 6) (6 (fx+ (fx- be bs) 1))
+        (1 (fx+ (fx+ (fx+ (fx- ne ns) (if (fx< bs 0) 0 (fx+ cn 2))) (fx+ (fx- ve vs) 2))
+                (if (fx< ts 0) 0 (fx+ (fx- e ts) 1))))
+        (else (fx+ (fx+ (fx- ne ns) (fx- be bs)) 9)))))
+  ;; Scalar complete-span fold, shared by metadata and size/check entry points.
+  ;; Slot 1 is line count on success, absolute fault offset on error; eight
+  ;; scalar returns fit every target ABI without a vector or heap tuple.
+  (def- fold ((b &u8-vec) (p i64) (e i64) (f i64) (mc i64) (ln i64) (sn i64)
+              (hn i64) (tn i64) (un i64) (lc i64) (cn i64) (eof i64))
+             -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (cond ((fx= p e) (if (and (fx> (fxand f 1) 0) (fx= eof 0))
+                       (values -13 e 0 0 0 0 0 0) (values 0 ln sn hn tn un lc cn)))
+      ((fx> eof 0) (values -13 p 0 0 0 0 0 0))
+      (t (let* ((q (line-end b p e)) (ce (content-end b p q e f)))
+           (if (fx< ce 0) (values -4 q 0 0 0 0 0 0)
+             (bind (ns ne bs be vs ts info lcn) (parse-line b p ce f mc)
+               (if (fx< info 0) (values info ns 0 0 0 0 0 0)
+                 (let ((k (fxand info 15)))
+                   (fold b (fx+ q 1) e f mc (fx+ ln 1) (fx+ sn (if (fx= k 1) 1 0))
+                     (fx+ hn (if (fx= k 2) 1 0)) (fx+ tn (if (fx= k 3) 1 0))
+                     (fx+ un (if (fx= k 4) 1 0)) (fx+ lc (fxshr info 4))
+                     (fx+ cn (line-size ns ne bs be vs (value-end b vs ce) ts (if (fx= k 1) (trim b p ce) ce) info lcn))
+                     (if (fx= k 5) 1 0))))))))))
+  ;; Validate the entire admitted slice into reusable metadata.
+  (def prom-validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64)
+                          (max-labels i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 10) m
+      (let ((rc (admit b s e f max-len max-labels)))
+        (if (fx< rc 0) (fail m rc (if (fx= rc -1) -1 (fx+ s max-len)))
+          (bind (r ln sn hn tn un lc cn) (fold b s e f max-labels 0 0 0 0 0 0 0 0)
+            (if (fx< r 0) (fail m r ln) (meta m r -1 ln sn hn tn un lc cn 0)))))))
+  ;; Exact canonical byte count, or a validator error.
+  (def prom-canonical-size ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64) (max-labels i64)) -> i64
+    (let ((rc (admit b s e f max-len max-labels)))
+      (if (fx< rc 0) rc
+        (bind (r ln sn hn tn un lc cn) (fold b s e f max-labels 0 0 0 0 0 0 0 0)
+          (if (fx< r 0) r cn)))))
+  ;; Allocation-free whole-span status.
+  (def prom-check ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64) (max-labels i64)) -> i64
+    (let ((n (prom-canonical-size b s e f max-len max-labels))) (if (fx< n 0) n 0)))
+  ;; Write the common ten-slot iterator prefix.
+  (def- item ((o !i64-vec) (ns i64) (nl i64) (bs i64) (bl i64) (vs i64)
+              (vl i64) (ts i64) (tl i64) (next i64) (rc i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set o 0 ns)
+      1 nl) 2 bs) 3 bl) 4 vs) 5 vl) 6 ts) 7 tl) 8 next) 9 rc))
+  ;; Reset spans on exhaustion or failure.
+  (def- none ((o !i64-vec) (pos i64) (rc i64)) -> !i64-vec
+    (item o -1 0 -1 0 -1 0 -1 0 pos rc))
+  ;; Local line streaming. pos must be start or a previous slot 8.
+  (def prom-next-line-into ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64)
+                           (max-labels i64) (o !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len o) 12) o)
+      ((not (and (args? b s e f 0 max-labels) (size? pos) (fx>= pos s) (fx<= pos e)))
+       (i64-vec-set (i64-vec-set (none o -1 -1) 10 0) 11 0))
+      ((fx= pos e) (i64-vec-set (i64-vec-set (none o e 1) 10 0) 11 0))
+      (t (let* ((q (line-end b pos e)) (ce (content-end b pos q e f)))
+           (if (fx< ce 0) (i64-vec-set (i64-vec-set (none o q -4) 10 0) 11 0)
+             (bind (ns ne bs be vs ts info cn) (parse-line b pos ce f max-labels)
+               (if (fx< info 0) (i64-vec-set (i64-vec-set (none o ns info) 10 0) 11 0)
+                 (i64-vec-set (i64-vec-set
+                   (item o ns (fx- ne ns) bs (fx- be bs) vs (fx- (value-end b vs ce) vs) ts
+                     (if (fx< ts 0) 0 (fx- (trim b pos ce) ts)) (fx+ q 1) 0)
+                   10 (fxand info 15)) 11 (fxshr info 4)))))))))
+  ;; O(step) label streaming over a validated interior, with local grammar/bounds.
+  ;; Validate first; pos is start or previous slot 8, values are raw escaped slices.
+  (def prom-next-label-into ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64)
+                            (max-labels i64) (o !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len o) 10) o)
+      ((not (and (args? b s e f 0 max-labels) (size? pos) (fx>= pos s) (fx<= pos e))) (none o -1 -1))
+      (t (let ((p (skip b pos e)))
+           (if (fx= p e) (none o e 1)
+             (bind (ne vs ve next rc) (label b p e f)
+               (if (fx< rc 0) (none o next rc)
+                 (item o p (fx- ne p) vs (fx- ve vs) -1 0 -1 0 next 0))))))))
+  ;; Emitter preflight: validate the complete destination window before scanning.
+  (def prom-emit-canonical-check ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64)
+                                 (max-labels i64) (size i64) (dlen i64) (wp i64)) -> i64
+    (if (not (and (args? b s e f max-len max-labels)
+                  (size? size) (size? dlen) (size? wp) (fx<= wp dlen))) -1
+      (let ((room (fx- dlen wp)))
+        (cond ((fx> (fx- e s) max-len) -2) ((fx> size room) -14)
+          (t (let ((n (prom-canonical-size b s e f max-len max-labels)))
+               (if (or (fx< n 0) (fx= n size)) n -1)))))))
+  ;; Copy a validated source span after complete preflight.
+  (def- copy ((d !u8-vec) (wp i64) (b &u8-vec) (p i64) (e i64)) -> !u8-vec
+    (if (fx= p e) d (copy (u8-vec-set d wp (u8-vec-ref b p)) (fx+ wp 1) b (fx+ p 1) e)))
+  ;; Emit a constant header fragment.
+  (def- literal ((d !u8-vec) (wp i64) (text str) (i i64)) -> !u8-vec
+    (if (fx= i (len text)) d (literal (u8-vec-set d (fx+ wp i) (byte text i)) wp text (fx+ i 1))))
+  ;; Emit validated labels without punctuation whitespace in-place.
+  (def- emit-labels ((d !u8-vec) (wp i64) (b &u8-vec) (p i64) (e i64) (f i64) (first bool))
+                    -> !u8-vec
+    (let ((s (skip b p e)))
+      (if (fx= s e) d
+        (bind (ne vs ve next rc) (label b s e f)
+          (let* ((w (if first wp (fx+ wp 1)))
+                 ((d0 !u8-vec) (if first d (u8-vec-set d wp 44)))
+                 (w1 (fx+ w (fx- ne s)))
+                 ((d1 !u8-vec) (u8-vec-set (u8-vec-set (copy d0 w b s ne) w1 61) (fx+ w1 1) 34))
+                 (w2 (fx+ (fx+ w1 2) (fx- ve vs)))
+                 ((d2 !u8-vec) (u8-vec-set (copy d1 (fx+ w1 2) b vs ve) w2 34)))
+            (emit-labels d2 (fx+ w2 1) b next e f nil))))))
+  ;; Emit one validated sample, including LF.
+  (def- emit-sample ((d !u8-vec) (wp i64) (b &u8-vec) (ns i64) (ne i64) (bs i64)
+                     (be i64) (vs i64) (ve i64) (ts i64) (e i64) (f i64) (cn i64)) -> !u8-vec
+    (let* ((w (fx+ wp (fx- ne ns)))
+           ((d0 !u8-vec) (copy d wp b ns ne))
+           (w1 (if (fx< bs 0) w (fx+ (fx+ w 1) cn)))
+           ((d1 !u8-vec) (if (fx< bs 0) d0
+                          (emit-labels (u8-vec-set d0 w 123) (fx+ w 1) b bs be f t)))
+           (v (if (fx< bs 0) w1 (fx+ w1 1)))
+           ((d2 !u8-vec) (if (fx< bs 0) d1 (u8-vec-set d1 w1 125)))
+           ((d3 !u8-vec) (copy (u8-vec-set d2 v 32) (fx+ v 1) b vs ve))
+           (z (fx+ (fx+ v 1) (fx- ve vs))))
+      (if (fx< ts 0) (u8-vec-set d3 z 10)
+        (u8-vec-set (copy (u8-vec-set d3 z 32) (fx+ z 1) b ts e) (fx+ (fx+ z 1) (fx- e ts)) 10))))
+  ;; Emit the complete validated exposition using the same scalar parse as sizing.
+  (def- emit ((d !u8-vec) (wp i64) (b &u8-vec) (p i64) (e i64) (f i64) (mc i64)) -> !u8-vec
+    (if (fx= p e)
+      d
+      (let* ((q (line-end b p e))
+             (ce (content-end b p q e f)))
+        (bind (ns ne bs be vs ts info cn) (parse-line b p ce f mc)
+          (let* ((ve (value-end b vs ce)) (k (fxand info 15))
+                 (end (if (fx= k 1) (trim b p ce) ce))
+                 (n (line-size ns ne bs be vs ve ts end info cn))
+                 ((d1 !u8-vec)
+                   (case k
+                     (7 d)
+                     (5 (literal d wp "# EOF\n" 0))
+                     (6 (u8-vec-set (copy d wp b bs be) (fx+ wp (fx- be bs)) 10))
+                     (1 (emit-sample d wp b ns ne bs be vs ve ts end f cn))
+                     (else
+                       (let* ((w (fx+ wp 7))
+                              ((d0 !u8-vec)
+                                (literal d
+                                  wp
+                                  (cond
+                                    ((fx= k 2) "# HELP ")
+                                    ((fx= k 3) "# TYPE ")
+                                    (t "# UNIT "))
+                                  0))
+                              (z (fx+ w (fx- ne ns)))
+                              ((d2 !u8-vec) (copy (u8-vec-set (copy d0 w b ns ne) z 32) (fx+ z 1) b bs be)))
+                         (u8-vec-set d2 (fx+ (fx+ z 1) (fx- be bs)) 10))))))
+            (emit d1 (fx+ wp n) b (fx+ q 1) e f mc))))))
+  ;; All-or-nothing emission; caller must keep source separate from dst.
+  (def prom-emit-canonical-into ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64)
+                                (max-labels i64) (size i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx< (prom-emit-canonical-check b s e f max-len max-labels size (u8-vec-len d) wp) 0) d
+      (emit d wp b s e f max-labels)))
+  ;; Constant error diagnostics; unknown values are never accepted.
+  (def prom-err-msg ((rc i64)) -> str
+    (case rc (0 "prom: ok") (-1 "prom: arguments or size") (-2 "prom: max-len")
+      (-3 "prom: max-labels") (-4 "prom: line ending") (-5 "prom: metric name")
+      (-6 "prom: directive") (-7 "prom: label syntax or reserved name")
+      (-8 "prom: duplicate label") (-9 "prom: quote or escape") (-10 "prom: UTF-8")
+      (-11 "prom: float") (-12 "prom: timestamp") (-13 "prom: EOF completeness")
+      (-14 "prom: destination room") (else "prom: unknown status"))))
