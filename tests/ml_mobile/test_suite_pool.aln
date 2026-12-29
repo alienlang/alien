@@ -527,12 +527,36 @@
         (list "all verdicts" "echo '[INFO] stdout diagnostic'; echo '[INFO] stderr diagnostic' >&2; echo '[PASS] x'; echo '[PASS-WITH-SKIPS] y' >&2; echo '[SKIP] z' >&2; echo '@@mlm-worker-done w skips=1 fails=0'"
               "tally fails=0 skips=1")))
 
+;; Complete results of a worker that must report the checks of audit-wants: name, script, text. All but the last are refused.
+(def- audit-rows () -> (list (list str))
+  (let ((rec (lambda ((skips str)) (cat "; echo '@@mlm-worker-done w skips=" skips " fails=0'"))))
+    (list (list "check left out" (cat "echo '[PASS] tiers: 3 records'" (rec "0")) "reported no result for: [PASS] NaN words")
+          (list "check left out and another twice" (cat "echo '[PASS] tiers: 3 records'; echo '[PASS] tiers: 3 records'" (rec "0"))
+                "reported no result for: [PASS] NaN words")
+          (list "check that is not expected" (cat "echo '[PASS] tiers: 3 records'; echo '[PASS] NaN words'; echo '[PASS] more'" (rec "0"))
+                "reported an unexpected result: [PASS] more")
+          (list "skip in the place of a check" (cat "echo '[PASS] tiers: 3 records'; echo '[SKIP] NaN words'" (rec "1"))
+                "reported no result for: [PASS] NaN words")
+          (list "every check in another order" (cat "echo '[PASS] NaN words' >&2; echo '[PASS] tiers: 3 records'" (rec "0"))
+                "tally fails=0 skips=0"))))
+
+;; The checks that the worker of an audit row must report.
+(def- audit-wants () -> (list str) (list "[PASS] tiers: " "[PASS] NaN words"))
+
+;; Whether a table has a row with this name.
+(def- has-row ((name str) (table (list (list str)))) -> bool
+  (and (pairp table) (or (equal (car (car table)) name) (has-row name (cdr table)))))
+
 ;; Run the pool of one table row and return the exit status.
 (def- run-row ((name str) (scratch str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((script (cadr (row name (append (fault-table) (other-rows)))))
+  (let* ((script (cadr (row name (append (fault-table) (other-rows) (audit-rows)))))
          (id (cond ((equal name "path as id") "../w") ((equal name "slash in id") "a/b") ((equal name "dot in id") "a.b") (t "w")))
          (w (shell-worker id "worker" script (list scratch) 0))
-         (r (pool/run-pool "demo" scratch 2 30000 300 (lambda ((root str)) (if (equal name "same id twice") (list w w) (list w))))))
+         (make (lambda ((root str)) -> (list pool/Worker) (if (equal name "same id twice") (list w w) (list w))))
+         (r (if (has-row name (audit-rows))
+              (pool/run-checked-pool "demo" scratch 2 30000 300 make
+                                     (lambda ((_w pool/Worker) (lines (list str))) -> str (pool/check-problem (audit-wants) lines)))
+              (pool/run-pool "demo" scratch 2 30000 300 make))))
     (print (cat "tally fails=" (str (car r)) " skips=" (str (cdr r))))
     (if (fx= (car r) 0) 0 1)))
 
@@ -550,11 +574,12 @@
 
 ;; Every fault that could turn a failure into a pass is refused, and correct results are counted as they are.
 (def- case-results ((dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((_m (sh/mkdir-p dir)) (n (fx+ (len (fault-table)) (len (list-faults)))) (rows (other-rows))
+  (let* ((_m (sh/mkdir-p dir)) (n (+ (len (fault-table)) (len (list-faults)) (len (audit-rows)) -1)) (rows (other-rows)) (audits (audit-rows))
          (run (lambda ((mode str) (table (list (list str))) (rc i64)) (row-problems (sh/run-parallel 4 (row-specs mode dir table)) rc))))
     (verdict "refused results" (cat (str n) " faults in output, records and result lists end with exit 1, ordinary failures are counted")
              (append (run "--row" (fault-table) 1) (run "--list" (list-faults) 1) (run "--row" (list (nth 0 rows) (nth 1 rows) (nth 2 rows) (nth 3 rows) (nth 4 rows) (nth 5 rows)) 1)
-                     (run "--row" (list (nth 6 rows)) 0) (run "--list" (list (list "correct results" "" "tally fails=0 skips=0")) 0)
+                     (run "--row" (list (nth 0 audits) (nth 1 audits) (nth 2 audits) (nth 3 audits)) 1)
+                     (run "--row" (list (nth 6 rows) (nth 4 audits)) 0) (run "--list" (list (list "correct results" "" "tally fails=0 skips=0")) 0)
                      (leftovers (list dir) 0)))))
 
 ;; ---- Job budget ----

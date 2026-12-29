@@ -3,6 +3,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import result :as res)
+(import common.mlm_suite_pool :as sp)
 (import mlm_leg_pool :as pool)
 (import mlm_test_common :as tc)
 
@@ -134,7 +136,7 @@
 ;; sleep the supervisor's micro-pauses fall back to one second each, and the eight-second bound still
 ;; leaves headroom for that slower teardown. The hang fixture records its
 ;; exact sleep pid inside its private leg directory, and only that pid is checked. Runs under
-;; MLM_LEG_TIMEOUT_SECS=1, re-entered from --self-test.
+;; MLM_LEG_TIMEOUT_SECS=1, re-entered from timeout-check.
 (def- hang-check ((script str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((entered-path (cat (pool/leg-dir dir "hang") "/entered"))
          (pid-path (cat (pool/leg-dir dir "hang") "/sleep.pid"))
@@ -206,7 +208,7 @@
          (_ (sh/exec-cmd (list "rm" "-f" entered-path pid-path) ""))
          (t0 (sys-time-ns))
          (r (sh/exec-env (list (cons "MLM_LEG_TIMEOUT_SECS" "15"))
-                         (list "timeout" "-k" "2" "2"
+                         (list (or (sh/find-timeout) "timeout") "-k" "2" "2"
                                "build/alien-run" "--lib-dir" "lib" script "--cancel" script cdir) ""))
          (t1 (sys-time-ns))
          (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
@@ -215,7 +217,8 @@
          (gone (and (not (null (s/parse-pos-int pid))) (wait-gone-p pid 20)))
          (ok (and (fx= (at r 0) 124) (fx< dt 5000) entered gone)))
     (if ok
-      t
+      (progn (print (cat "[PASS] ml_mobile leg pool self-test: "
+                         "outside cancellation ends the leg tree")) t)
       (progn (print-err "[FAIL] ml_mobile leg pool outside-cancellation")
              ;; A failed negative run must never leak its sleep: wait briefly for a sleep pid the leg had
              ;; not written yet, then kill it directly so the self-test itself cannot leave a sleep 25
@@ -408,7 +411,7 @@
                      (t0 (sys-time-ns))
                      (r (sh/exec-env (list (cons "PATH" new-path) (cons "MLM_LEG_TIMEOUT_SECS" "15")
                                           (cons "MLM_SLOW_WRAPPER_STAMP" stamp-path))
-                                     (list "timeout" "-k" "2" "-s" "INT" "1"
+                                     (list (or (sh/find-timeout) "timeout") "-k" "2" "-s" "INT" "1"
                                            "build/alien-run" "--lib-dir" "lib" script "--cancel" script cdir) ""))
                      (t1 (sys-time-ns))
                      (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
@@ -431,10 +434,20 @@
                          (kill-leaked-pid pid-path pid)
                          nil))))))))))
 
-;; Exercise invalid markers through real children, alongside an ordinary failure with skips. The
-;; timeout and kill legs run in a child process under MLM_LEG_TIMEOUT_SECS=1; the fold and probe
-;; checks prove folding, saturation and the failure message through real children.
-(def- self-test ((script str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+;; Whether a slowed start is accepted with either of its two endings, and refused with none, both, the same one twice, a
+;; longer or shorter line, the verdict of another part, or a skip.
+(def- ending-checks () -> bool
+  (let* ((say (lambda ((end str)) -> str (cat "[PASS] ml_mobile leg pool self-test: slowed session start" end)))
+         (killed (say " killed by SIGINT before setsid")) (entered (say ": leg entered, recorded sleep is gone"))
+         (ok (lambda ((lines (list str))) -> bool (equal (pool/one-of-problem (pool/part-passes "slow-start") lines) ""))))
+    (and (ok (list killed)) (ok (list entered))
+         (not (or (ok nil) (ok (list killed entered)) (ok (list entered killed)) (ok (list killed killed))
+                  (ok (list (cat killed ", but its sleep is left"))) (ok (list (say ""))) (ok (pool/part-passes "orphan"))
+                  (ok (list "[SKIP] ml_mobile leg pool self-test: slowed session start (no system setsid)")))))))
+
+;; Exercise invalid markers through real children, alongside an ordinary failure with skips. The fold and
+;; probe checks prove folding, saturation and the failure message through real children.
+(def- marker-check ((script str) (dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((ids (list "negative-one" "negative-two" "negative-extra" "oversized-count" "oversized-extra"
                     "malformed" "missing" "duplicate" "mid-marker" "runaway-fails" "runaway-skips"
                     "runaway-extra" "repro-big-fails" "crashed" "mismatch"))
@@ -448,24 +461,79 @@
          (probe-ok (and (s/contains (at probe-r 2) "[FAIL] ml_mobile leg")
                         (not (fx= (at probe-r 0) 0))
                         (s/contains (at probe-r 1) "fails=1")))
-         (hang-r (sh/exec-env (list (cons "MLM_LEG_TIMEOUT_SECS" "1"))
-                              (list "build/alien-run" "--lib-dir" "lib" script "--hang" script
-                                    (cat dir "/hang")) ""))
-         (cancel-ok (cancel-check script dir))
-         (orphan-ok (orphan-check script dir))
-         (no-setsid-ok (no-setsid-check script dir))
-         (slow-ok (slow-start-check script dir))
          (ok (and (fx= (pool/leg-count valid) 1048577) (fx= (pool/leg-extra valid) 7)
                   (invalid-results-ok-p rs ids)
                   (fx= (pool/leg-count repro-big) 1) (fx= (pool/leg-extra repro-big) 0)
                   (fx= (pool/leg-count repro-plain) 1) (fx= (pool/leg-extra repro-plain) 0)
                   (fx= (pool/add-counts 0 (pool/leg-count repro-plain)) 1)
-                  (fold-checks rs) probe-ok (fx= (at hang-r 0) 0) cancel-ok orphan-ok no-setsid-ok slow-ok)))
-    (if (not (equal (at hang-r 1) "")) (print (s/rstrip-nl (at hang-r 1))) nil)
-    (if (not (equal (at hang-r 2) "")) (print-err (s/rstrip-nl (at hang-r 2))) nil)
+                  (fold-checks rs) (ending-checks) probe-ok)))
     (if ok
-      (progn (print "[PASS] ml_mobile leg pool self-test: malformed markers and crashed children fail closed") 0)
-      (progn (pool/fold-legs rs) (print-err "[FAIL] ml_mobile leg pool self-test") 1))))
+      (progn (print "[PASS] ml_mobile leg pool self-test: malformed markers and crashed children fail closed") t)
+      (progn (pool/fold-legs rs) (print-err "[FAIL] ml_mobile leg pool self-test") nil))))
+
+;; The timeout and kill legs, in a child process under MLM_LEG_TIMEOUT_SECS=1.
+(def- timeout-check ((script str) (dir str)) -> bool (!io !exec)
+  (let ((r (sh/exec-env (list (cons "MLM_LEG_TIMEOUT_SECS" "1"))
+                        (list "build/alien-run" "--lib-dir" "lib" script "--hang" script (cat dir "/hang")) "")))
+    (if (equal (at r 1) "") nil (print (s/rstrip-nl (at r 1))))
+    (if (equal (at r 2) "") nil (print-err (s/rstrip-nl (at r 2))))
+    (fx= (at r 0) 0)))
+
+;; One independent part of the self-test: one skip mark when this host lacks a tool, else its failures. Every part
+;; prints a verdict.
+(def- run-part ((part str) (script str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((why (pool/part-skip part)))
+    (cond
+      ((not (equal why "")) (tc/skip why))
+      ((cond
+         ((equal part "orphan") (orphan-check script dir))
+         ((equal part "no-setsid") (no-setsid-check script dir))
+         ((equal part "slow-start") (slow-start-check script dir))
+         ((equal part "cancel") (cancel-check script dir))
+         ((equal part "timeout") (timeout-check script dir))
+         ((equal part "markers") (marker-check script dir))
+         (t (error (cat "unknown leg pool self-test part " part)))) 0)
+      (t 1))))
+
+;; A part as suite pool worker id, below the pool directory root.
+(def- part-worker ((script str) (root str) (id str) (part str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((r (run-part part script (sp/worker-dir root id))))
+    (sp/finish id (tc/skips-of r) (tc/fails-of r))))
+
+;; One worker per part, each with its share of the job budget.
+(def- part-workers ((parts (list (pair str (list str)))) (script str) (root str) (share i64)) -> (list sp/Worker)
+  (if (null parts) nil
+    (let ((id (car (car parts))))
+      (cons (sp/make-worker id id (pool/part-argv script root id id share) 120000)
+            (part-workers (cdr parts) script root share)))))
+
+;; Run every part, at most jobs at a time, below dir (or TMPDIR when it is empty). The suite pool refuses a part that
+;; exits 0 with a [FAIL] line, without its own verdict, or without a completion record.
+(def- self-test ((script str) (dir str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((parts (pool/self-test-parts))
+         (_ (if (or (equal dir "") (sh/mkdir-p dir)) nil (error (cat "cannot create " dir))))
+         (r (sp/run-checked-pool "leg pool self-test" dir jobs 600000 (sp/default-grace-ms)
+                                 (lambda ((root str)) -> (list sp/Worker)
+                                   (part-workers parts script root (sp/child-jobs jobs (len parts))))
+                                 (lambda ((w sp/Worker) (lines (list str))) -> str (pool/part-problem (sp/worker-id w) lines)))))
+    (if (fx= (car r) 0) 0 1)))
+
+;; How many arguments set the number of jobs.
+(def- count-jobs ((args (list str)) (n i64)) -> i64
+  (if (null args) n
+    (count-jobs (cdr args) (if (or (equal (car args) "--jobs") (s/starts-with (car args) "--jobs=")) (fx+ n 1) n))))
+
+;; --self-test with its other arguments. parse-jobs takes the last of several --jobs, so refuse a repeated one here.
+(def- self-test-cli ((args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (match (sp/parse-jobs args (pool/leg-jobs))
+    ((res/Err e) (print-err e) 2)
+    ((res/Ok r)
+     (let ((rest (cdr r)))
+       (cond
+         ((fx> (count-jobs args 0) 1) (print-err "--jobs: given more than once") 2)
+         ((null rest) (self-test "tests/ml_mobile/test_leg_pool.aln" "" (car r)))
+         ((fx= (len rest) 2) (self-test (car rest) (cadr rest) (car r)))
+         (t (print-err "usage: test_leg_pool.aln --self-test [SCRIPT SCRATCH] [--jobs N]") 2))))))
 
 ;; Expose the production fold and exit status for a single selected fault.
 (def- probe ((script str) (dir str) (id str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -475,13 +543,14 @@
     (print (cat id " fails=" (str fails) " skips=" (str (tc/skips-of n)) " extra=" (str (pool/leg-extra r))))
     (if (fx= fails 0) 0 1)))
 
-;; Usage: test_leg_pool.aln --self-test SCRIPT SCRATCH, --hang SCRIPT SCRATCH,
+;; Usage: test_leg_pool.aln --self-test [SCRIPT SCRATCH] [--jobs N], --part SCRIPT ROOT ID PART, --hang SCRIPT SCRATCH,
 ;; --cancel SCRIPT SCRATCH, --no-setsid SCRIPT SCRATCH, or --probe SCRIPT SCRATCH ID.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (cond
       ((equal (car args) "--leg") (fixture (cadr args) (at args 2)))
-      ((equal (car args) "--self-test") (self-test (cadr args) (at args 2)))
+      ((equal (car args) "--self-test") (self-test-cli (cdr args)))
+      ((equal (car args) "--part") (part-worker (cadr args) (at args 2) (at args 3) (at args 4)))
       ((equal (car args) "--hang") (hang-check (cadr args) (at args 2)))
       ((equal (car args) "--cancel") (cancel-run (cadr args) (at args 2)))
       ((equal (car args) "--no-setsid") (no-setsid-run (cadr args) (at args 2)))

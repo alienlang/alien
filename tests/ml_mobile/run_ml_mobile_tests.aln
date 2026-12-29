@@ -756,6 +756,10 @@
                  (t (progn (print-err (cat "[FAIL] no in-process suite " id)) 1)))))
     (if (fx= fails 0) 0 1)))
 
+;; The scripts that take --jobs and divide it among workers of their own.
+(def- takes-jobs ((id str)) -> bool
+  (pairp (member id (list "abi" "kernels" "mobile" "runtime" "w7_kernels" "builds" "speech"))))
+
 ;; The job spec of one suite: a child script through build/alien-run, or this binary with --suite. Each runs in its own
 ;; session, so a time limit or a signal to this runner also stops the workers that the suite started.
 (def- suite-spec ((id str) (tier str) (scratch str) (jobs i64) (guard (list str))) -> (vec any) (!io !fs !fs-ro)
@@ -765,17 +769,19 @@
          (argv (if (null script)
                  (list (car (sys-argv)) "--suite" id tier "--jobs" (str jobs) dir)
                  (let ((prefix (list "build/alien-run" "--lib-dir" "lib" script tier)))
-                   (append prefix (if (member id (list "abi" "mobile" "runtime" "w7_kernels" "builds" "metal_emu" "speech"))
+                   (append prefix (if (or (takes-jobs id) (equal id "metal_emu"))
                                     (list "--jobs" (str jobs) dir) (list dir)))))))
     (vec id (sup/wrap guard (cat dir ".tmp.XXXXXX") argv)
          (if (member id (list "tokenizer" "bench_protocol" "builds" "metal_emu" "speech"))
            (list (cons "MLM_TEST_JOBS" (str jobs))) nil) nil 1800)))
 
-;; The job specs of every suite, in submission order.
-(def- suite-specs ((ids (list str)) (tier str) (scratch str) (jobs i64) (guard (list str)))
+;; The job specs of every suite, in submission order. The first suite that takes --jobs also gets the extra workers.
+(def- suite-specs ((ids (list str)) (tier str) (scratch str) (jobs i64) (extra i64) (guard (list str)))
     -> (list (vec any)) (!io !fs !fs-ro)
   (if (null ids) nil
-    (cons (suite-spec (car ids) tier scratch jobs guard) (suite-specs (cdr ids) tier scratch jobs guard))))
+    (let ((more (if (takes-jobs (car ids)) extra 0)))
+      (cons (suite-spec (car ids) tier scratch (fx+ jobs more) guard)
+            (suite-specs (cdr ids) tier scratch jobs (fx- extra more) guard)))))
 
 ;; Descending suite times from four-worker fast and full profiles. The registry defines which suites run.
 (def- suite-priority ((tier str)) -> (list str)
@@ -841,7 +847,8 @@
   (if (null ids) nil
     (cons (get by-id (car ids)) (results-in-order (cdr ids) by-id))))
 
-;; Divide the budget among active suites. Each suite can use its share for inner workers.
+;; Divide the budget among active suites. Each suite can use its share for inner workers, and one suite gets what the
+;; division leaves over.
 (def- run-suite-jobs ((ids (list str)) (tier str) (jobs i64) (scratch str) (guard (list str)))
     -> (list (vec any)) (!io !fs !fs-ro !exec !actors !try)
   (let* ((priority (suite-priority tier))
@@ -854,7 +861,7 @@
       (let* ((n (len scheduled))
              (lanes (if (fx< jobs n) jobs n))
              (share (fx/ jobs lanes))
-             (results (sh/run-parallel lanes (suite-specs scheduled tier scratch share guard))))
+             (results (sh/run-parallel lanes (suite-specs scheduled tier scratch share (fx- jobs (fx* share lanes)) guard))))
         (if (fx<= jobs 1) results (results-in-order ids (index-results results (map))))))))
 
 ;; Print each line of text and add every distinct [SKIP] line to seen.

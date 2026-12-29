@@ -9,7 +9,7 @@
   (import mlm_test_common :as tc)
   (import sh :as sh)
   (import str :as s)
-  (export check-specs run-check layouts-ok-p)
+  (export check-specs run-check layouts-ok-p check-layouts layout-runs)
 
   ;; One compiler run: its display name, its path (nil when missing) and the probe it compiles.
   (struct Job (name str) (cc (? str)) (probe ap/Probe))
@@ -718,12 +718,26 @@
       (if (null r) 2
         (h/finish-worker dir (list (cons (tc/fails-of r) (tc/skips-of r)))))))
 
-  ;; Whether every row matches under each compiler present. Silent unless a row differs or an Apple check is skipped. jni-dir is "" for a script that
-  ;; does not use the JNI rows. A check without its compiler does not fail.
-  (def layouts-ok-p ((jni-dir str)) -> bool (!io !fs !fs-ro !exec)
+  ;; How many jobs have a compiler.
+  (def- count-judged ((js (list Job)) (n i64)) -> i64
+    (if (null js) n (count-judged (cdr js) (if (null (job-cc (car js))) n (fx+ n 1)))))
+
+  ;; What check-layouts can judge on this host, as (compiler runs that have a compiler . compiler runs). It finds the
+  ;; compilers by the same rules and compiles nothing but the wasm32 probe, in dir, so a parent can state what a worker of
+  ;; check-layouts owes without trusting that worker.
+  (def layout-runs ((dir str) (jni-dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+    (let ((js (harness-jobs dir jni-dir))) (cons (count-judged js 0) (len js))))
+
+  ;; Whether every row matches under each compiler present, with how many compiler runs judged the rows and how many there
+  ;; are. Silent unless a row differs or an Apple check is skipped. jni-dir is "" for a script that does not use the JNI
+  ;; rows. A check without its compiler does not fail.
+  (def check-layouts ((jni-dir str)) -> (tuple bool i64 i64) (!io !fs !fs-ro !exec)
     (let ((d (sh/mktemp-dir "mlm-abi")))
       (if (null d)
-        (progn (print-err "[FAIL] abi pins: no temporary directory") nil)
-        (let ((r (check-jobs (harness-jobs d jni-dir) d jni-dir nil 0)))
+        (progn (print-err "[FAIL] abi pins: no temporary directory") (vec nil 0 0))
+        (let* ((js (harness-jobs d jni-dir)) (r (check-jobs js d jni-dir nil 0)))
           (sh/rm-rf d)
-          (fx= (tc/fails-of r) 0))))))
+          (vec (fx= (tc/fails-of r) 0) (count-judged js 0) (len js))))))
+
+  ;; Whether no row differs under the compilers present.
+  (def layouts-ok-p ((jni-dir str)) -> bool (!io !fs !fs-ro !exec) (at (check-layouts jni-dir) 0)))

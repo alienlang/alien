@@ -1,0 +1,158 @@
+;;; The verdicts that each worker of the bit-exact kernel suite must print, stated by the parent. A worker that leaves out a
+;;; check, for example the signaling NaN records that it runs after its tiers, then fails even when its other verdicts pass.
+;;; A skip counts only when the parent misses the same tool. mlm_leg_pool.aln states the verdicts of its own parts.
+
+(module kernels_bitexact.expected
+  (import sh :as sh)
+  (import str :as s)
+  (import san_probe :as sp)
+  (import mlm_abi_check :as abi)
+  (import mlm_test_common :as tc)
+  (import kernels_bitexact.harness :as kh)
+  (export Suite make-suite reference-checks verdicts)
+
+  ;; What the verdicts depend on: the inputs of the harness, the tiers of this CPU, the compiler whose -O2 build runs the
+  ;; extra native checks, and the JavaScript engines.
+  (struct Suite (inputs kh/HarnessInputs) (tiers (list str)) (main str) (engines (list str)))
+
+  ;; The checks of the reference that need no build, in the order they run.
+  (def reference-checks () -> (list str)
+    (list "reference A8_32 edge blocks" "reference dot products, by hand" "reference K-quant dot products, GGML golden"
+          "reference layout round trips" "reference signed-zero rules" "reference accumulators start at +0"))
+
+  ;; A passed check, up to the part of its line that may vary.
+  (def- pass ((name str)) -> str (cat "[PASS] " name))
+
+  ;; pass for each name.
+  (def- passes ((names (list str))) -> (list str)
+    (if (null names) nil (cons (pass (car names)) (passes (cdr names)))))
+
+  ;; One run over all n records per tier. The harness itself names the tier that ran, and restored for a hostile caller.
+  ;; Compiled for AArch64 (arm) it first checks a tagged pointer.
+  (def- runs ((n str) (label str) (tiers (list str)) (restored bool) (arm bool)) -> (list str)
+    (if (null tiers) nil
+      (let ((name (cat (car tiers) " tier " label ": "))
+            (records (cat n " kernel records bit-exact (tier " (car tiers) (if restored ", hostile caller environment restored)" ")"))))
+        (append (if arm (list (pass (cat name "[PASS] 0xb4 tagged rescale vector and tail")) (pass records))
+                  (list (pass (cat name "[PASS] " records))))
+                (runs n label (cdr tiers) restored arm)))))
+
+  ;; The malformed files and the signaling NaN records on one harness.
+  (def- negatives ((tag str)) -> (list str)
+    (list (pass (cat tag " rejects all 23 malformed KHV1 canaries (rc=2, exact stderr)")) (nan-words tag)))
+
+  ;; The signaling NaN records on one harness.
+  (def- nan-words ((tag str)) -> str
+    (pass (cat tag " keeps signaling NaN words: 4 right records accepted, 3 quieted ones rejected")))
+
+  ;; One skip in the place of want when why names a missing tool.
+  (def- or-skip ((label str) (why str) (want (list str))) -> (list str)
+    (if (equal why "") want (list (cat "[SKIP] " label ": " why))))
+
+  ;; The compiler runs that check the harness literals. Without Clang each Apple run is a skip of its own. Only the
+  ;; compilers of this host decide, by the rules of mlm_abi_check.aln, because a worker that lost a skip or claims too many
+  ;; runs says nothing about it. dir takes a probe file.
+  (def- layouts ((dir str)) -> (list str) (!io !fs !fs-ro !exec)
+    (let* ((apple (lambda ((os str) (order str)) -> str (cat "[SKIP] abi pins " os " clang, " order " first: compiler not found")))
+           (runs (abi/layout-runs dir "")) (judged (car runs)) (all (cdr runs)))
+      (append (if (not (null (tc/find-clang))) nil
+                (list (apple "ios" "ampk.h") (apple "ios" "ampk_numerics.h") (apple "macos" "ampk.h") (apple "macos" "ampk_numerics.h")))
+              (list (cond
+                      ((fx= judged 0) "[SKIP] kernel harness layouts: no compiler (clang, gcc) found")
+                      ((fx= judged all) (pass "kernel harness layouts: every literal matches the headers"))
+                      (t (pass (cat "kernel harness layouts: the literals match the headers in " (str judged) " of " (str all)
+                                    " compiler runs, the others lack their compiler"))))))))
+
+  ;; Whether the tiers of this CPU are those of AArch64.
+  (def- arm-p ((tiers (list str))) -> bool (pairp (member "neon" tiers)))
+
+  ;; The build of one compiler, and the extra checks of the main one at -O2.
+  (def- native ((x Suite) (n str) (name str) (opt str) (skipped bool)) -> (list str) (!io !fs-ro !exec)
+    (let* ((tag (cat name opt)) (why (if skipped (kh/native-skip name) "")) (tiers (Suite-tiers x)) (arm (arm-p tiers)))
+      (append (or-skip (cat "bit-exact kernels " tag) why (runs n tag tiers nil arm))
+              (cond
+                ((not (and (equal opt "-O2") (equal name (Suite-main x)))) nil)
+                ((not (equal why "")) (list "[SKIP] harness negative cases: no C compiler (clang, gcc) found"
+                                            "[SKIP] bit-exact kernels, hostile caller environment: no C compiler (clang, gcc) found"))
+                (t (append (negatives "native harness") (dotprod tiers) (runs n (cat tag ", hostile caller environment") tiers t arm)))))))
+
+  ;; The skip of an AArch64 host that cannot run the DotProd tier.
+  (def- dotprod ((tiers (list str))) -> (list str) (!io !fs-ro !exec)
+    (cond
+      ((not (arm-p tiers)) nil)
+      ((fx= (tc/host-dotprod) -1) (list "[SKIP] bit-exact kernels, dotprod tier natively: the DotProd probe is unavailable"))
+      ((fx= (tc/host-dotprod) 0) (list "[SKIP] bit-exact kernels, dotprod tier natively: this CPU lacks DotProd (qemu-aarch64 covers it)"))
+      (t nil)))
+
+  ;; The AArch64 build at one level, and the extra checks at -O2.
+  (def- aarch64 ((n str) (opt str) (skipped bool)) -> (list str) (!fs-ro !exec)
+    (let ((label (cat "aarch64 clang" opt)) (tiers (list "scalar" "neon" "dotprod" "i8mm")))
+      (or-skip (cat "bit-exact kernels AArch64 clang" opt) (if skipped (kh/a64-skip) "")
+               (append (runs n label tiers nil t)
+                       (if (not (equal opt "-O2")) nil
+                         (append (runs n (cat label ", hostile caller environment") tiers t t) (negatives "aarch64 qemu harness")
+                                 (runs n (cat label " on cortex-a53 (no DotProd)") (list "scalar" "neon") nil t)
+                                 (runs n (cat label " on cortex-a76 (DotProd, no I8MM)") (list "dotprod") nil t)))))))
+
+  ;; One wasm32 tier at one level under each engine. A missing engine is a skip of the main build, SIMD128 at -O2, which
+  ;; also takes the replays, the malformed files and the signaling NaN records.
+  (def- wasm ((x Suite) (n str) (tier str) (opt str) (dir str) (skipped bool)) -> (list str) (!io !fs !fs-ro !exec)
+    (let* ((label (cat "bit-exact kernels wasm32 " tier " clang" opt)) (engines (Suite-engines x))
+           (main (and (equal tier "wasm_simd128") (equal opt "-O2"))))
+      (or-skip label (if skipped (kh/wasm-skip dir) "")
+               (append (if main (missing-engines) (if (null engines) (list (cat "[SKIP] " label ": neither node nor bun found")) nil))
+                       (engine-runs x n tier opt engines dir skipped)
+                       (if (and main (pairp engines)) (append (replays engines) (negatives "wasm32 simd128 harness")) nil)))))
+
+  ;; One skip per engine that is missing.
+  (def- missing-engines () -> (list str) (!fs-ro !exec)
+    (append (if (null (sh/which "node")) (list "[SKIP] bit-exact kernels wasm32 under node: node not found") nil)
+            (if (null (sh/which "bun")) (list "[SKIP] bit-exact kernels wasm32 under bun: bun not found") nil)))
+
+  ;; The run of a wasm32 tier under each engine, or its skip where an engine lacks relaxed SIMD.
+  (def- engine-runs ((x Suite) (n str) (tier str) (opt str) (engines (list str)) (dir str) (skipped bool)) -> (list str) (!io !fs !exec)
+    (if (null engines) nil
+      (let* ((under (cat "wasm32 clang" opt " under " (sh/basename (car engines))))
+             (why (if (and skipped (equal tier "wasm_relaxed")) (kh/relaxed-skip (Suite-inputs x) (car engines) dir) "")))
+        (append (or-skip (cat tier " tier " under) why (runs n under (list tier) nil nil))
+                (engine-runs x n tier opt (cdr engines) dir skipped)))))
+
+  ;; The replays under each engine.
+  (def- replays ((engines (list str))) -> (list str)
+    (if (null engines) nil
+      (cons (pass (cat "kernels wasm32 15-replay under " (sh/basename (car engines)) ": [PASS] wasm replay: 15 identical calls"))
+            (replays (cdr engines)))))
+
+  ;; The skip of a check that needs only clang.
+  (def- clang-why ((skipped bool)) -> str (!fs-ro !exec)
+    (if (and skipped (null (sh/sys-which "clang"))) "clang not found" ""))
+
+  ;; Why no compiler can build with ASan and UBSan. The rest of the line quotes a compiler and varies.
+  (def- sanitizer-why ((skipped bool)) -> str (!fs-ro !exec)
+    (if (and skipped (not (eq (car (sp/probe-sanitizer-cc 'asan-ubsan nil)) 'ok))) "no C compiler compiles, links and runs " ""))
+
+  ;; The start of each verdict line that the worker of check (its name and arguments) must print for n records. skipped
+  ;; tells whether it printed a skip, because only then is it worth looking for the tool that a build missed. dir takes
+  ;; files of that search.
+  (def verdicts ((x Suite) (check (list str)) (n str) (dir str) (skipped bool)) -> (list str) (!io !fs !fs-ro !exec)
+    (let ((kind (car check)) (tiers (Suite-tiers x)))
+      (cond
+        ((equal kind "layouts") (layouts dir))
+        ((equal kind "reference")
+         (append (passes (reference-checks)) (list (pass "ref_numerics & ref_layout hostile guards: ") (pass "kernels_pack self-test: "))))
+        ((equal kind "archive")
+         (or-skip "bit-exact kernels through libampk.a" (if skipped (kh/archive-skip) "") (runs n "through libampk.a" tiers nil (arm-p tiers))))
+        ((equal kind "native") (native x n (cadr check) (nth 2 check) skipped))
+        ((equal kind "aarch64") (aarch64 n (cadr check) skipped))
+        ((equal kind "aarch64-ubsan")
+         (or-skip "bit-exact kernels AArch64 trapping UBSan" (if skipped (kh/a64-skip) "")
+                  (runs n "aarch64 clang trapping UBSan" (list "scalar" "neon" "dotprod" "i8mm") nil t)))
+        ((equal kind "wasm") (wasm x n (cadr check) (nth 2 check) dir skipped))
+        ((equal kind "asan") (or-skip "bit-exact kernels ASan+UBSan" (sanitizer-why skipped) (runs n "ASan+UBSan" tiers nil (arm-p tiers))))
+        ((equal kind "ubsan")
+         (or-skip "bit-exact kernels trapping UBSan" (clang-why skipped)
+                  (append (runs n "trapping UBSan" tiers nil (arm-p tiers)) (list (nan-words "trapping UBSan harness")))))
+        ((equal kind "ubsan-mutant")
+         (or-skip "bit-exact kernels trapping UBSan wrong-return canary" (clang-why skipped)
+                  (list (pass "UBSan wrong-return canary: the typed call traps on a signed quantizer"))))
+        (t (error (cat "no expected verdicts for check " (s/trim (string-join check " ")))))))))
