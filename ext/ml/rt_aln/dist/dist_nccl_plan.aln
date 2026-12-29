@@ -291,7 +291,7 @@
 
   ;; First element of rank r's shard. Shards differ by at most one element.
   (def chunk-start ((n int) (r i64) (w i64)) -> int
-    (if (or (<= n 0) (fx<= r 0)) 0 (let ((q (/ n w))) (+ (* r q) (/ (* r (- n (* q w))) w)))))
+    (if (or (<= n 0) (fx<= w 0) (fx<= r 0)) 0 (let ((q (/ n w))) (+ (* r q) (/ (* r (- n (* q w))) w)))))
   ;; Shards (offset . count) in ring order: own shard, then each predecessor, then own again. A reduction sends
   ;; entries 1..w-1 and an all-gather entries 0..w-2, and each step receives the entry after the one it sends.
   (def- ring-shards-loop ((n int) (r i64) (w i64) (k i64) (acc (list any))) -> (list any)
@@ -323,7 +323,8 @@
     (or (> (* n es) (i64-max)) (> (* (/ (+ n (fx- w 1)) w) (if low 4 es)) (i64-max)) (and low (> (* n 4) (i64-max)))))
   ;; Broadcast relay: 0 nothing, 1 root sends, 2 receives then forwards, 3 only receives.
   (def bcast-role ((rank i64) (src i64) (w i64)) -> i64
-    (cond ((fx< w 2) 0) ((fx= rank src) 1) ((fx= rank (fxmod (fx+ src (fx- w 1)) w)) 3) (t 2)))
+    (cond ((or (fx< w 2) (fx< rank 0) (fx>= rank w) (fx< src 0) (fx>= src w)) 0) ((fx= rank src) 1)
+          ((fx= rank (fxmod (fx+ src (fx- w 1)) w)) 3) (t 2)))
 
   ;;; ---- Collective validation ----
 
@@ -422,7 +423,10 @@
         (car x))))
   ;; Rank whose packet arrives at ring step s, or -1 when the announced length is impossible.
   (def relay-source ((r i64) (w i64) (s i64) (bytes int) (hdr i64) (cap int)) -> i64
-    (if (or (< bytes hdr) (> bytes (+ cap hdr))) -1 (fxmod (fx- (fx+ r (fx* w 2)) (fx+ s 1)) w)))
+    (if (or (fx< w 2) (fx> w 256) (fx< r 0) (fx>= r w) (fx< s 0) (fx>= s (fx- w 1)) (fx<= hdr 0) (< cap 0)
+            (> hdr (- (u64-max) cap)) (< bytes hdr) (> bytes (+ cap hdr)))
+      -1
+      (fxmod (fx- (fx+ r (fx* w 2)) (fx+ s 1)) w)))
 
   ;; Grouped transfers (receive peer byte-offset count), empty ones dropped, sends before receives per peer.
   (def- a2av-ops-loop ((p A2av) (i i64) (acc (list any))) -> (list any)
@@ -1036,8 +1040,8 @@
       ((total) (+ 4096 (* (+ a 1) 16777216)))
       ((record) (+ 512 (* (+ (* (mod a 4) 8) b) 64)))
       ((abort) 2560)
-      (else (let* ((sh (* (/ (/ 1048576 a) 4096) 4096)) (o (* b sh)))
-              (cond ((eq kind 'shard) o) ((= (+ b 1) a) (- 1048576 o)) (t sh))))))
+      (else (if (<= a 0) 0 (let* ((sh (* (/ (/ 1048576 a) 4096) 4096)) (o (* b sh)))
+              (cond ((eq kind 'shard) o) ((= (+ b 1) a) (- 1048576 o)) (t sh)))))))
   ;; True when every rank would take the host path: f32 or bf16 sum or mean of whole 16-byte units above the threshold.
   (def hr-eligible ((cap int) (nccl bool) (w i64) (op i64) (dt i64) (cuda bool) (nb int) (failed bool)) -> bool
     (and (> cap 0) nccl cuda (not failed) (fx>= w 2) (fx<= w 8) (or (fx= op 0) (fx= op 1)) (or (fx= dt 0) (fx= dt 8))
