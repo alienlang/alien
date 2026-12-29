@@ -4,6 +4,7 @@
   (import audio_rt.check :as chk)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
+  (import audio_rt.opt_licm :as opt)
   (import audio_rt.sched :as sc)
   (import audio_rt.graph :as gr)
   (import audio_rt.kernels_w1 :as kw1)
@@ -144,11 +145,25 @@
                                  (ir/SFor "i" 2
                                    (list (leti "i" (ir/XInt (ir/TI32) 5))
                                          (ir/SSet "ai" (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "ai") (ir/XVar "i")))))
-                                 (ir/SOut 0 (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar "ai"))))))))
+                                 (ir/SOut 0 (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar "ai")))))))
+           ;; SFor interchange must refuse a loop body that shadows a segment-hoisted binding `g`
+           ;; (previously `split-vg-body` hoisted the inner `SLet "g"` before earlier reads of outer `g`).
+           (regs5 (list (reg "pr" (ir/EF32) 16 (ir/KParam) "") (reg "st" (ir/EF32) 16 (ir/KState) "n0")))
+           (k5 (n0-kernel "sfi_sh_hoist" 65536 regs5
+                 (list (letf "g" (ld0 "pr"))
+                       (letf "acc" (ir/XF32 0))
+                       (ir/SFor "i" 10
+                         (list (letf "a" (fadd (ir/XVar "g") (ir/XLoad (ir/TF32) "st" (ir/IVar "i"))))
+                               (letf "g" (ir/XLoad (ir/TF32) "pr" (ir/IConst 1)))
+                               (ir/SStore (ir/TF32) "st" (ir/IVar "i") (ir/XVar "g"))
+                               (ir/SSet "acc" (fadd (ir/XVar "acc") (ir/XVar "a")))))
+                       (ir/SOut 0 (ir/XVar "acc")))))
+           (sp5 (split1 k5)))
       (and (fx>= (len (car sp-sv)) 24)
            (null (chk/kernel-check-violations k1))
            (fx= (len (car sp1)) 1) (fx= (len (cdr sp1)) 4)
            (null (sc/program-violations p2)) (audits-wasm p2 nil)
            (fx= (len (car sp3)) 1) (fx= (len (cdr sp3)) 3)
-           sh4-ok (r426-sset-ok (append (car sp4b) (cdr sp4b)) 0))))
+           sh4-ok (r426-sset-ok (append (car sp4b) (cdr sp4b)) 0)
+           (null (opt/step-match-sfor-interchange k5 1 (car sp5) (cdr sp5))))))
 )
