@@ -233,9 +233,25 @@ Large families split into topic folders named after the family, so `cuda/` doesn
 
 **Planned, not in the tree yet:**
 
-- `ffi/`, `wire/`, `bridge/`, and `smoke/`. The landed builder already names its two missing entry points,
-  `wire/cli_entry.aln` and `bridge/libalien_ml_rt_exports.aln`, and fails closed without them, so neither
-  artifact builds today.
+- `ffi/`, `bridge/`, and `smoke/`. `wire/cli_entry.aln` has landed as the Pure Alien UDS daemon entry point.
+  It creates a `0700` temp dir and `0600` socket, ignores `SIGPIPE`, blocks `SIGTERM`/`SIGINT` into a
+  `signalfd` polled beside the listener and each client, arms `PR_SET_PDEATHSIG` before mkdir, sweeps
+  dead `alien-ml-rt.*` dirs at startup, removes socket and dir on every exit (exit `0` on signal,
+  `SHUTDOWN`, or parent death), and prints `READY <socket> <folder> cpu`. Tensor handle blocks come from
+  `getentropy` per daemon so tensor handles practically never validate across daemons (random 44-bit seed). Process-local ids (`DYN_EMB`, `GGUF`) differ from C. Pointers stay `c-ptr`/`int`, never
+  61-bit `i64`. Verbs are `PING`/`VERSION`/`INFO`/`QUIT`/`SHUTDOWN`/`SYNC` (`OK` no-op),
+  `cpu.static_dispatch` verbs, `14` `io.safetensors` verbs (`ST_TEARDOWN` takes no args), `GGUF_*`
+  (`8`), `CKPT_*` (`4`), and `ALLOC`/`FREE`/`GET`/`MATMUL` with exact C codes (`ALLOC` arity/negative/
+  uppercase to `ERR_PARSE`, stale `FREE`/`GET` including max `u64` to `ERR_STALE_HANDLE`). Names in
+  `unported-verb?` that the CPU/IO dispatcher does not handle return `ERR_UNSUPPORTED` (verbs handled
+  on CPU succeed via the CPU path first; other unknown verbs return `ERR_PARSE`). Pure-Alien only:
+  `RESHAPE` returns `OK <new-handle>`,
+  `CKPT_LOAD` returns `OK <handle ...>` in manifest order, `CKPT_MANIFEST` returns `OK version=...`.
+  `--backend cpu --device 1` and `ALIEN_ML_TF32=1` are accepted, a malformed
+  `ALIEN_ML_CU_POOL_MAX_MB` warns without bypassing checks, at most `253` args per line (`256` tokens
+  with the V1 header) for standard verbs including `CKPT_LOAD`, and up to `4096` tokens for `CKPT_SAVE`
+  (300+ tensors), and `TMPDIR` with whitespace or a missing path exits `1` before mkdir.
+  The builder still names one missing entry point, `bridge/libalien_ml_rt_exports.aln`, and fails closed without it, so the shared artifact still does not build today.
 - In `core/`: `core/checked_size.aln`, `core/path_guard.aln`, `core/state_anchor.als`, `core/dlpack_deleter.als`,
   `core/sigbus_guard.als`, and the other modules section 3.3 names. The Typed Alien-S objects land in Phase 1,
   because Phase 2 can't be built on an unproven link route.

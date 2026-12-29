@@ -172,7 +172,7 @@
   ;;     process exceed this many bytes. Nothing here sets it; tests do, to refuse memory deterministically,
   ;;   +136..+175 cpu.fast_lowbit_gemm: 1 once it has looked for its v128 leaves, the process id plus 1 while it does,
   ;;     then their four addresses,
-  ;;   +176 free for this module,
+  ;;   +176 wire.cli_entry per-daemon handle tag (nonzero marks seeded session, owned by wire.cli_entry),
   ;;   +184 dyn_emb root (FFI handle or 0), owned by the state and freed by rt-state-destroy!,
   ;;   +192..+511 sibling anchors, which io-teardown-all! releases before the destroy:
   ;;     +192 io.dlpack ledger, +200 io.shm ledger, +216..+279 cpu.compat_hybrid_optim guard,
@@ -239,6 +239,9 @@
           (fx+ (fxshl (if (fx> gen 0) (fx- gen 1) 0) 24) 1)))))
 
   ;; The next handle of this session, or 0 when no new block is left.
+  ;; A nonzero tag at +176 marks a seeded daemon session; its later blocks
+  ;; advance monotonically by HANDLE-BLOCK-SIZE from the previous end while
+  ;; below 2^59, so handles from daemon A practically never validate on daemon B past block 0.
   (def- alloc-handle! ((raw int)) -> i64 !ffi
     (let ((h (ffi-read-i64-fx raw 0))
           (end (ffi-read-i64-fx raw 112)))
@@ -246,7 +249,10 @@
         (progn
           (ffi-write-i64 raw 0 (fx+ h 1))
           h)
-        (let ((base (next-handle-block-start)))
+        (let* ((tag (ffi-read-i64-fx raw 176))
+               (base (if (fx> tag 0)
+                       (if (fx< (fx+ end 16777216) 576460752303423488) end 0)
+                       (next-handle-block-start))))
           (if (fx<= base 0)
             0
             (progn
