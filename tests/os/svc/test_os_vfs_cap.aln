@@ -2,7 +2,8 @@
 ;;; lib/os/svc_mods/vfs_cap.aln (os.vfs_cap).
 ;;; Exercises upstream os.vfs path canonicalization + strict bounds, decoupled VfsAuthPolicy
 ;;; capability minting (app/shared/system-ro), reusable vs single-use /shared grant enforcement,
-;;; CRUD, O(n log n) sorted listing, atomic subtree rename, quotas, and scoped/auth digests.
+;;; CRUD, O(n log n) sorted listing, atomic subtree rename, quotas, and scoped/auth digests. The
+;;; hand-built snapshot suites cover unsorted order, repeated paths, and every storage fence.
 
 (import os.vfs_cap :as vfs)
 
@@ -52,11 +53,11 @@
          (_ (need (> (len (vfs/vfsstate-nodes (vfs/vfs-init-with-samples))) 4)
                   "vfs-init-with-samples provides optional sample tree"))
          (st0 (vfs/vfs-provision-app-root (vfs/vfs-provision-app-root st-base "app.notes") "app.files"))
-         (pol (vfs/make-vfsauthpolicy nil nil 1 1 "app.notes" nil))
+         (pol (vfs/vfs-make-auth-policy nil nil nil nil nil 1 1 "app.notes" nil))
          (cap-n (vfs/vfs-mint-app-cap "c-notes" "app.notes" "/apps/notes" t 65536 32 pol))
          (_ (need (vfs/vfs-cap-valid? cap-n) "notes app cap minted"))
          ;; Locked policy refuses minting
-         (pol-lck (vfs/make-vfsauthpolicy t nil 1 1 "app.notes" nil))
+         (pol-lck (vfs/vfs-make-auth-policy t nil nil nil nil 1 1 "app.notes" nil))
          (_ (need (not (vfs/vfs-cap-valid?
                          (vfs/vfs-mint-app-cap "c-bad" "app.notes" "/apps/notes" t 4096 8 pol-lck)))
                   "locked policy blocks cap minting"))
@@ -105,20 +106,20 @@
                   "/system write rejected as read-only"))
          ;; Scoped hash is immune to sibling app writes
          (sc-before (vfs/vfs-scoped-state-hash st3 cap-n))
-         (pol-f (vfs/make-vfsauthpolicy nil nil 1 1 "app.files" nil))
+         (pol-f (vfs/vfs-make-auth-policy nil nil nil nil nil 1 1 "app.files" nil))
          (cap-f (vfs/vfs-mint-app-cap "c-files" "app.files" "/apps/files" t 65536 32 pol-f))
          (st4 (vfs/vfsresult-state (vfs/vfs-write st3 pol-f cap-f "/apps/files/other.txt" "isolated")))
          (_ (need (= sc-before (vfs/vfs-scoped-state-hash st4 cap-n))
                   "scoped state hash invariant under sibling app mutation")))
-    18))
+    17))
 
 ;; Test reusable vs single-use /shared grants and live vfs-auth-digest.
 (def- test-shared-reusable-and-once-grants () -> i64
   (let* ((st0 (vfs/vfs-init))
          (g-once (vfs/make-vfsgrant 101 "app.notes" nil 1 1 t))
          (g-wiu (vfs/make-vfsgrant 102 "app.notes" t 1 1 t))
-         (pol-once (vfs/make-vfsauthpolicy nil nil 1 1 "app.notes" (list g-once)))
-         (pol-wiu (vfs/make-vfsauthpolicy nil nil 1 1 "app.notes" (list g-wiu)))
+         (pol-once (vfs/vfs-make-auth-policy nil nil nil nil nil 1 1 "app.notes" (list g-once)))
+         (pol-wiu (vfs/vfs-make-auth-policy nil nil nil nil nil 1 1 "app.notes" (list g-wiu)))
          ;; Single-use grant CANNOT mint reusable /shared VfsCap
          (_ (need (not (vfs/vfs-cap-valid?
                          (vfs/vfs-mint-shared-cap "c-sh-bad" "app.notes" "/shared" t 16384 16 101 pol-once)))
@@ -138,8 +139,8 @@
                        (= (vfs/vfsresult-err-code (vfs/vfsonceresult-result ow2)) (vfs/VFS-ERR-AUTH-DENIED)))
                   "second once-write rejected after grant burned"))
          ;; Fresh single-use grant performs atomic once-read
-         (pol-r (vfs/make-vfsauthpolicy nil nil 1 1 "app.notes"
-                                        (list (vfs/make-vfsgrant 103 "app.notes" nil 1 1 t))))
+         (pol-r (vfs/vfs-make-auth-policy nil nil nil nil nil 1 1 "app.notes"
+                                                  (list (vfs/make-vfsgrant 103 "app.notes" nil 1 1 t))))
          (or1 (vfs/vfs-shared-once-read st1 pol-r "app.notes" "/shared/one.txt"))
          (_ (need (and (vfs/vfsresult-ok (vfs/vfsonceresult-result or1))
                        (= (vfs/vfsonceresult-consumed-grant-id or1) 103)
@@ -147,10 +148,10 @@
                   "once-read returns written content and consumes grant 103"))
          ;; Live auth digest is 64-char SHA-256 and reflects policy state
          (ad1 (vfs/vfs-auth-digest pol-wiu cap-sh))
-         (ad2 (vfs/vfs-auth-digest (vfs/make-vfsauthpolicy t nil 1 1 "app.notes" (list g-wiu)) cap-sh))
+         (ad2 (vfs/vfs-auth-digest (vfs/vfs-make-auth-policy t nil nil nil nil 1 1 "app.notes" (list g-wiu)) cap-sh))
          (_ (need (and (= (len ad1) 64) (not (equal ad1 ad2)))
                   "auth digest changes when policy locks")))
-    7))
+    6))
 
 ;; Repeat string s n times into an affine !strbuf.
 (def- rep-str ((s str) (n i64) (sb !strbuf)) -> str
@@ -198,7 +199,7 @@
          (st0 (vfs/vfs-provision-app-root
                 (vfs/vfs-provision-app-root
                   (vfs/vfs-provision-app-root (vfs/vfs-init) "app.notes") "app.notes-2") "app.notes2"))
-         (pol (vfs/make-vfsauthpolicy nil nil 1 1 "app.notes" nil))
+         (pol (vfs/vfs-make-auth-policy nil nil nil nil nil 1 1 "app.notes" nil))
          (cap-n (vfs/vfs-mint-app-cap "c-n" "app.notes" "/apps/notes" t 65536 32 pol))
          (st1 (vfs/vfsresult-state (vfs/vfs-write st0 pol cap-n "/apps/notes/z.txt" "z")))
          (rls (vfs/vfs-list st1 pol cap-n "/apps/notes" (vfs/SORT-NAME)))
@@ -208,7 +209,7 @@
                   "sorted vfs-list ignores - and 2 sibling dirs accurately"))
          ;; Tampered VfsState with invalid node path fails closed in quota/node accounting
          (bad-nd (vfs/make-vfsnode "/apps/notes/../bad" "bad" (vfs/NODE-FILE) nil "1234" 4 "d" 1))
-         (st-tamp (vfs/make-vfsstate (vec bad-nd (at (vfs/vfsstate-nodes st1) 0)) "td" 999))
+         (st-tamp (tst (vec bad-nd (at (vfs/vfsstate-nodes st1) 0))))
          (_ (need (and (> (vfs/vfs-used-bytes st-tamp "/apps/notes") 0)
                        (= (vfs/vfs-cap-node-count st-tamp "/apps/notes") 1))
                   "tampered invalid node path conservatively counted toward cap quota"))
@@ -217,30 +218,30 @@
          (rself (vfs/vfs-rename st2 pol cap-n "/apps/notes/d" "/apps/notes/d/sub"))
          (_ (need (= (vfs/vfsresult-err-code rself) (vfs/VFS-ERR-INVALID-PATH))
                   "rename into own descendant rejected"))
-         ;; Duplicate paths in hand-built VfsState: vfs-delete must remove EVERY matching node
+         ;; Duplicate paths in hand-built VfsState: a repeated path is read-only for delete, because
+         ;; removing one copy would leave the other and removing both could drop a protected entry
          (dup-f1 (vfs/make-vfsnode "/apps/notes/dup.txt" "dup.txt" (vfs/NODE-FILE) nil "a" 1 "d1" 10))
          (dup-f2 (vfs/make-vfsnode "/apps/notes/dup.txt" "dup.txt" (vfs/NODE-FILE) nil "b" 1 "d2" 11))
-         (st-dup (vfs/make-vfsstate
+         (st-dup (tst
                    (vec (vfs/make-vfsnode "/" "/" (vfs/NODE-DIR) nil "" 0 "r" 1)
                         (vfs/make-vfsnode "/apps" "apps" (vfs/NODE-DIR) t "" 0 "a" 2)
                         (vfs/make-vfsnode "/apps/notes" "notes" (vfs/NODE-DIR) nil "" 0 "n" 3)
-                        dup-f1 dup-f2) "td" 20))
+                        dup-f1 dup-f2)))
          (rdel (vfs/vfs-delete st-dup pol cap-n "/apps/notes/dup.txt"))
-         (_ (need (and (vfs/vfsresult-ok rdel)
-                       (= (vfs/vfsresult-err-code
-                            (vfs/vfs-stat (vfs/vfsresult-state rdel) pol cap-n "/apps/notes/dup.txt"))
-                          (vfs/VFS-ERR-NOT-FOUND)))
-                  "vfs-delete drops all duplicate matching nodes in hand-built state"))
+         (_ (need (and (not (vfs/vfsresult-ok rdel))
+                       (= (vfs/vfsresult-err-code rdel) (vfs/VFS-ERR-READ-ONLY))
+                       (= (len (vfs/vfsstate-nodes st-dup)) 5))
+                  "vfs-delete refuses a repeated path in hand-built state"))
          ;; Unsorted hand-built VfsState: vfs-list still finds all direct children
-         (pol-a (vfs/make-vfsauthpolicy nil nil 1 1 "app.a" nil))
+         (pol-a (vfs/vfs-make-auth-policy nil nil nil nil nil 1 1 "app.a" nil))
          (cap-a (vfs/vfs-mint-app-cap "c-a" "app.a" "/apps/a" t 65536 32 pol-a))
          (st-unsorted
-           (vfs/make-vfsstate
+           (tst
              (vec (vfs/make-vfsnode "/" "/" (vfs/NODE-DIR) nil "" 0 "r" 1)
                   (vfs/make-vfsnode "/apps/a/z" "z" (vfs/NODE-FILE) nil "z" 1 "dz" 2)
                   (vfs/make-vfsnode "/apps/a" "a" (vfs/NODE-DIR) nil "" 0 "da" 3)
                   (vfs/make-vfsnode "/apps/b" "b" (vfs/NODE-DIR) nil "" 0 "db" 4)
-                  (vfs/make-vfsnode "/apps/a/y" "y" (vfs/NODE-FILE) nil "y" 1 "dy" 5)) "td" 10))
+                  (vfs/make-vfsnode "/apps/a/y" "y" (vfs/NODE-FILE) nil "y" 1 "dy" 5))))
          (rls-u (vfs/vfs-list st-unsorted pol-a cap-a "/apps/a" (vfs/SORT-NAME)))
          (_ (need (and (vfs/vfsresult-ok rls-u)
                        (= (len (vfs/vfsresult-entries rls-u)) 2)
@@ -250,26 +251,739 @@
          ;; Rename precedence: later RO descendant beats earlier depth/path-limit error
          (deep-p "/apps/notes/d/1/2/3/4/5/6/7/8/9/a/b/c/e")
          (st-ro-prec
-           (vfs/make-vfsstate
+           (tst
              (vec (vfs/make-vfsnode "/" "/" (vfs/NODE-DIR) nil "" 0 "r" 1)
                   (vfs/make-vfsnode "/apps" "apps" (vfs/NODE-DIR) t "" 0 "a" 2)
                   (vfs/make-vfsnode "/apps/notes" "notes" (vfs/NODE-DIR) nil "" 0 "n" 3)
                   (vfs/make-vfsnode "/apps/notes/d" "d" (vfs/NODE-DIR) nil "" 0 "d" 4)
                   (vfs/make-vfsnode deep-p "e" (vfs/NODE-FILE) nil "x" 1 "de" 5)
                   (vfs/make-vfsnode "/apps/notes/d/z_ro" "z_ro" (vfs/NODE-FILE) t "x" 1 "dz" 6)
-                  (vfs/make-vfsnode "/apps/notes/x" "x" (vfs/NODE-DIR) nil "" 0 "dx" 7)) "td" 10))
+                  (vfs/make-vfsnode "/apps/notes/x" "x" (vfs/NODE-DIR) nil "" 0 "dx" 7))))
          (rro (vfs/vfs-rename st-ro-prec pol cap-n "/apps/notes/d" "/apps/notes/x/y"))
          (_ (need (= (vfs/vfsresult-err-code rro) (vfs/VFS-ERR-READ-ONLY))
                   "rename later read-only descendant beats earlier path-limit error")))
     9))
+
+;; Hand-built directory node at p, so a snapshot can hold any order a caller might produce.
+(def- tdir ((p str) (ro bool) (mt i64)) -> vfs/VfsNode
+  (vfs/make-vfsnode p (vfs/vfs-base-name p) (vfs/NODE-DIR) ro "" 0 "d" mt))
+
+;; Hand-built file node at p with honest size, so quota checks charge exactly its content.
+(def- tfile ((p str) (ro bool) (content str) (mt i64)) -> vfs/VfsNode
+  (vfs/make-vfsnode p (vfs/vfs-base-name p) (vfs/NODE-FILE) ro content (len content) "d" mt))
+
+;; Wrap nodes as a hand-built snapshot, keeping the exact order the test wrote. vfs-make-state
+;; canonicalizes the flag from these very nodes, so equal never depends on who built the snapshot.
+(def- tst ((nodes (vec vfs/VfsNode))) -> vfs/VfsState
+  (vfs/vfs-make-state nodes "td" 100))
+
+;; Count the entries at p from i onward, which is how the tests prove one entry per path.
+(def- path-count-loop ((nodes (vec vfs/VfsNode)) (p str) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i (len nodes)) acc)
+    ((equal (vfs/vfsnode-path (at nodes i)) p) (path-count-loop nodes p (+ i 1) (+ acc 1)))
+    (t (path-count-loop nodes p (+ i 1) acc))))
+
+;; Count every entry at p in st.
+(def- path-count ((st vfs/VfsState) (p str)) -> i64
+  (path-count-loop (vfs/vfsstate-nodes st) p 0 0))
+
+;; Error code of a result, named once so the assertions below stay readable.
+(def- code ((r vfs/VfsResult)) -> i64 (vfs/vfsresult-err-code r))
+
+;; Unfenced policy with app.a in front, for the hand-built snapshot tests.
+(def- a-policy () -> vfs/VfsAuthPolicy
+  (vfs/vfs-make-auth-policy nil nil nil nil nil 1 1 "app.a" nil))
+
+;; Writable /apps/a capability with the quota the caller asks for.
+(def- a-cap ((quota i64)) -> vfs/VfsCap
+  (vfs/vfs-mint-app-cap "c-a" "app.a" "/apps/a" t quota 64 (a-policy)))
+
+;; Wrap a state as an optional, so predicate narrowing can be tested genuinely.
+(def- as-optional-state ((b bool) (st vfs/VfsState)) -> (? vfs/VfsState)
+  (if b st nil))
+
+;; Wrap a policy as an optional, so predicate narrowing can be tested genuinely.
+(def- as-optional-policy ((b bool) (pol vfs/VfsAuthPolicy)) -> (? vfs/VfsAuthPolicy)
+  (if b pol nil))
+
+;; Snapshot a binary search would miss /apps/a/y in, because /apps/b sends it the wrong way.
+(def- unsorted-a () -> vfs/VfsState
+  (tst (vec (tdir "/" nil 1) (tfile "/apps/a/z" nil "z" 2) (tdir "/apps/a" nil 3)
+            (tdir "/apps/b" nil 4) (tfile "/apps/a/y" nil "y-content" 5)
+            (tdir "/apps" t 6) (tdir "/apps/a/d" nil 7) (tfile "/apps/a/d/k" nil "k" 8))))
+
+;; Test that lookup, parents, creation, and delete all see an unsorted snapshot as it really is.
+(def- test-unsorted-lookup () -> i64
+  (let* ((pol (a-policy)) (cap (a-cap 65536)) (st (unsorted-a))
+         (_ (need (= (code (vfs/vfs-stat st pol cap "/apps/a/y")) (vfs/VFS-OK))
+                  "stat finds an entry a binary search would miss"))
+         (rr (vfs/vfs-read st pol cap "/apps/a/y"))
+         (_ (need (and (vfs/vfsresult-ok rr) (equal (vfs/vfsresult-text rr) "y-content"))
+                  "read returns the unsorted entry"))
+         (rls (vfs/vfs-list st pol cap "/apps/a/d" (vfs/SORT-NAME)))
+         (_ (need (and (vfs/vfsresult-ok rls) (= (len (vfs/vfsresult-entries rls)) 1))
+                  "list finds an unsorted directory and its child"))
+         (_ (need (= (code (vfs/vfs-write-exclusive st pol cap "/apps/a/y" "new"))
+                     (vfs/VFS-ERR-ALREADY-EXISTS))
+                  "exclusive write sees the unsorted entry it would clash with"))
+         (_ (need (= (code (vfs/vfs-mkdir st pol cap "/apps/a/d")) (vfs/VFS-ERR-ALREADY-EXISTS))
+                  "mkdir sees the unsorted entry it would clash with"))
+         (_ (need (= (len (vfs/vfsstate-nodes (vfs/vfs-provision-app-root st "app.a"))) 8)
+                  "provisioning does not add a second app root to an unsorted snapshot"))
+         ;; Parents come from the same lookup, so creating under an unsorted directory works and
+         ;; the new entry can be read back from a snapshot that is still unsorted.
+         (rw (vfs/vfs-write st pol cap "/apps/a/d/new.txt" "fresh"))
+         (_ (need (vfs/vfsresult-ok rw) "write finds an unsorted parent directory"))
+         (st1 (vfs/vfsresult-state rw))
+         (_ (need (and (= (path-count st1 "/apps/a/d/new.txt") 1)
+                       (equal (vfs/vfsresult-text (vfs/vfs-read st1 pol cap "/apps/a/d/new.txt"))
+                              "fresh")
+                       (equal (vfs/vfsresult-text (vfs/vfs-read st1 pol cap "/apps/a/y"))
+                              "y-content"))
+                  "a created entry and its unsorted neighbours all stay readable"))
+         (rmk (vfs/vfs-mkdir st pol cap "/apps/a/d/sub"))
+         (_ (need (and (vfs/vfsresult-ok rmk)
+                       (= (code (vfs/vfs-stat (vfs/vfsresult-state rmk) pol cap "/apps/a/d/sub"))
+                          (vfs/VFS-OK)))
+                  "mkdir under an unsorted parent is visible afterwards"))
+         (rdel (vfs/vfs-delete st pol cap "/apps/a/y"))
+         (_ (need (and (vfs/vfsresult-ok rdel)
+                       (= (len (vfs/vfsstate-nodes (vfs/vfsresult-state rdel))) 7)
+                       (= (code (vfs/vfs-stat (vfs/vfsresult-state rdel) pol cap "/apps/a/y"))
+                          (vfs/VFS-ERR-NOT-FOUND)))
+                  "delete removes the unsorted entry and only that entry"))
+         (_ (need (= (code (vfs/vfs-delete st pol cap "/apps/a/d")) (vfs/VFS-ERR-DIR-NOT-EMPTY))
+                  "delete still sees children of an unsorted directory"))
+         ;; Boundaries: an empty snapshot, a snapshot with one entry, and a missing parent.
+         (empty (tst (vec)))
+         (_ (need (and (= (code (vfs/vfs-stat empty pol cap "/apps/a")) (vfs/VFS-ERR-NOT-FOUND))
+                       (= (code (vfs/vfs-list empty pol cap "/apps/a" (vfs/SORT-NAME)))
+                          (vfs/VFS-ERR-NOT-FOUND))
+                       (= (code (vfs/vfs-delete empty pol cap "/apps/a/y")) (vfs/VFS-ERR-NOT-FOUND)))
+                  "an empty snapshot reports not-found rather than guessing"))
+         (one (tst (vec (tdir "/apps/a" nil 1))))
+         (_ (need (and (= (code (vfs/vfs-stat one pol cap "/apps/a")) (vfs/VFS-OK))
+                       (= (code (vfs/vfs-write one pol cap "/apps/a/x/y" "v"))
+                          (vfs/VFS-ERR-NOT-FOUND)))
+                  "a one-entry snapshot resolves itself and refuses a missing parent")))
+    13))
+
+;; Test one entry per path after an overwrite, with the quota released for every old copy.
+(def- test-overwrite-repeated-path () -> i64
+  (let* ((pol (a-policy))
+         (hundred (rep-str "x" 100 (strbuf-new 100)))
+         ;; Both copies of f sit past the place f belongs, so placing the new entry is not enough:
+         ;; the write has to keep looking and drop each old copy it passes.
+         (st (tst (vec (tdir "/" nil 1) (tfile "/apps/a/z" nil "z" 2) (tdir "/apps/a" nil 3)
+                       (tfile "/apps/a/f" nil hundred 4) (tdir "/apps/b" nil 5)
+                       (tfile "/apps/a/f" nil hundred 6))))
+         (used (vfs/vfs-used-bytes st "/apps/a"))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read st pol (a-cap 65536) "/apps/a/f"))
+                         hundred)
+                  "read returns a copy of a repeated unsorted path"))
+         ;; The new file costs more than one old copy and less than both, so a tiny quota accepts
+         ;; it only when the write released the whole cost of the path.
+         (rw (vfs/vfs-write st pol (a-cap 10) "/apps/a/f" (rep-str "n" 250 (strbuf-new 250))))
+         (_ (need (vfs/vfsresult-ok rw) "overwrite releases the cost of every old copy"))
+         (st1 (vfs/vfsresult-state rw))
+         (_ (need (and (= (path-count st1 "/apps/a/f") 1)
+                       (= (len (vfs/vfsstate-nodes st1)) 5)
+                       (= (len (vfs/vfsresult-text (vfs/vfs-read st1 pol (a-cap 65536) "/apps/a/f")))
+                          250))
+                  "an unsorted overwrite leaves exactly one entry at the path"))
+         (_ (need (= (vfs/vfs-used-bytes st1 "/apps/a") (- used 23))
+                  "the quota charges the new file once and forgets both old copies"))
+         ;; Growing past the combined old cost charges only the true delta, at the exact boundary.
+         (big (rep-str "n" 400 (strbuf-new 400)))
+         (_ (need (= (code (vfs/vfs-write st pol (a-cap (+ used 126)) "/apps/a/f" big))
+                     (vfs/VFS-ERR-QUOTA-EXCEEDED))
+                  "one byte under the true delta is still over quota"))
+         (rw2 (vfs/vfs-write st pol (a-cap (+ used 127)) "/apps/a/f" big))
+         (_ (need (and (vfs/vfsresult-ok rw2)
+                       (= (path-count (vfs/vfsresult-state rw2) "/apps/a/f") 1))
+                  "the exact delta over every old copy fits the quota"))
+         ;; The same duplicate in a sorted snapshot, where the copies sit together and the write
+         ;; has to skip past the last one rather than the first.
+         (sorted (tst (vec (tdir "/" nil 1) (tdir "/apps" t 2) (tdir "/apps/a" nil 3)
+                           (tfile "/apps/a/f" nil "first" 4) (tfile "/apps/a/f" nil "second" 5)
+                           (tfile "/apps/a/f" nil "third" 6) (tfile "/apps/a/z" nil "z" 7))))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read sorted pol (a-cap 65536) "/apps/a/f"))
+                         "first")
+                  "a sorted lookup lands on the first copy, not any copy"))
+         (rs (vfs/vfs-write sorted pol (a-cap 65536) "/apps/a/f" "only"))
+         (st2 (vfs/vfsresult-state rs))
+         (_ (need (and (vfs/vfsresult-ok rs) (= (path-count st2 "/apps/a/f") 1)
+                       (nodes-strictly-sorted? (vfs/vfsstate-nodes st2) 0)
+                       (equal (vfs/vfsresult-text (vfs/vfs-read st2 pol (a-cap 65536) "/apps/a/f"))
+                              "only"))
+                  "a sorted overwrite drops every copy and keeps the order"))
+         ;; Step-back kill: six sorted nodes where the binary search lands on the second copy
+         ;; (mid 4, not 3), so only stepping back to the first copy reads "first" and refuses
+         ;; the write as read-only. Removing step-back-to-first returns "second" instead.
+         (stepback (tst (vec (tdir "/" nil 1) (tdir "/apps" t 2) (tdir "/apps/a" nil 3)
+                             (tfile "/apps/a/f" t "first" 4) (tfile "/apps/a/f" nil "second" 5)
+                             (tfile "/apps/a/f" nil "third" 6))))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read stepback pol (a-cap 65536) "/apps/a/f"))
+                         "first")
+                  "a sorted hit on the second copy still reads the first"))
+         (_ (need (= (code (vfs/vfs-write stepback pol (a-cap 65536) "/apps/a/f" "new"))
+                     (vfs/VFS-ERR-READ-ONLY))
+                  "a read-only first copy refuses the overwrite"))
+         ;; Copies at both ends of the vector, with nothing in order anywhere.
+         (ends (tst (vec (tfile "/apps/a/f" nil "head" 1) (tdir "/" nil 2) (tdir "/apps/a" nil 3)
+                         (tfile "/apps/a/f" nil "tail" 4))))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read ends pol (a-cap 65536) "/apps/a/f"))
+                         "head")
+                  "an unsorted lookup returns the first copy at the head"))
+         (re (vfs/vfs-write ends pol (a-cap 65536) "/apps/a/f" "one"))
+         (_ (need (and (vfs/vfsresult-ok re) (= (path-count (vfs/vfsresult-state re) "/apps/a/f") 1))
+                  "copies at both ends of a snapshot still collapse to one entry"))
+         ;; Sorted late copies: the first copy is writable, so scanning only [lb..lb+1) would
+         ;; miss the protected later copy and let the write through.
+         (sorted-ro (tst (vec (tdir "/" nil 1) (tdir "/apps" t 2) (tdir "/apps/a" nil 3)
+                              (tfile "/apps/a/f" nil "first" 4) (tfile "/apps/a/f" t "held" 5)
+                              (tfile "/apps/a/z" nil "z" 6))))
+         (_ (need (and (vfs/vfs-nodes-sorted? (vfs/vfsstate-nodes sorted-ro))
+                       (= (code (vfs/vfs-write sorted-ro pol (a-cap 65536) "/apps/a/f" "new"))
+                          (vfs/VFS-ERR-READ-ONLY)))
+                  "a sorted later read-only copy refuses the overwrite"))
+         (sorted-dir (tst (vec (tdir "/" nil 1) (tdir "/apps" t 2) (tdir "/apps/a" nil 3)
+                               (tfile "/apps/a/f" nil "open" 4) (tdir "/apps/a/f" nil 5)
+                               (tfile "/apps/a/z" nil "z" 6))))
+         (_ (need (and (vfs/vfs-nodes-sorted? (vfs/vfsstate-nodes sorted-dir))
+                       (= (code (vfs/vfs-write sorted-dir pol (a-cap 65536) "/apps/a/f" "new"))
+                          (vfs/VFS-ERR-NOT-A-FILE)))
+                  "a sorted later directory copy refuses the overwrite"))
+         ;; Sorted tight quota across three copies: the new file fits only when every old copy
+         ;; is released, so scanning one copy charges 400 instead of 54 and refuses.
+         (sorted-tight (tst (vec (tdir "/" nil 1) (tdir "/apps" t 2) (tdir "/apps/a" nil 3)
+                                 (tfile "/apps/a/f" nil hundred 4) (tfile "/apps/a/f" nil hundred 5)
+                                 (tfile "/apps/a/f" nil hundred 6) (tfile "/apps/a/z" nil "z" 7))))
+         (used-tight (vfs/vfs-used-bytes sorted-tight "/apps/a"))
+         (big500 (rep-str "n" 500 (strbuf-new 500)))
+         (_ (need (and (vfs/vfs-nodes-sorted? (vfs/vfsstate-nodes sorted-tight))
+                       (= (code (vfs/vfs-write sorted-tight pol (a-cap (+ used-tight 53))
+                                                "/apps/a/f" big500))
+                          (vfs/VFS-ERR-QUOTA-EXCEEDED))
+                       (vfs/vfsresult-ok (vfs/vfs-write sorted-tight pol (a-cap (+ used-tight 54))
+                                                        "/apps/a/f" big500)))
+                  "a sorted overwrite releases all three copies at the exact quota edge"))
+         ;; Step-back by two: nine sorted nodes where the binary search lands on the third copy
+         ;; (mid 4, two past the first), so stepping back by one still reads a later copy.
+         (stepback2 (tst (vec (tdir "/" nil 1) (tdir "/apps" t 2)
+                              (tfile "/apps/a/f" nil "first" 3) (tfile "/apps/a/f" nil "later" 4)
+                              (tfile "/apps/a/f" nil "later" 5) (tfile "/apps/a/f" nil "later" 6)
+                              (tfile "/apps/a/f" nil "later" 7) (tfile "/apps/a/z" nil "z" 8)
+                              (tdir "/apps/b" nil 9))))
+         (_ (need (and (vfs/vfs-nodes-sorted? (vfs/vfsstate-nodes stepback2))
+                       (equal (vfs/vfsresult-text
+                                 (vfs/vfs-read stepback2 pol (a-cap 65536) "/apps/a/f"))
+                              "first"))
+                  "a sorted hit two past the first copy still reads the first")))
+    16))
+
+;; Snapshot whose copies of /apps/a/f are the two nodes given, in that order and out of order overall.
+(def- copies-a ((one vfs/VfsNode) (two vfs/VfsNode)) -> vfs/VfsState
+  (tst (vec (tdir "/" nil 1) (tfile "/apps/a/z" nil "z" 2) (tdir "/apps/a" nil 3) one
+            (tdir "/apps/b" nil 5) two)))
+
+;; Test that a protected copy refuses an overwrite and a repeated parent refuses every change.
+(def- test-repeated-path-protection () -> i64
+  (let* ((pol (a-policy)) (cap (a-cap 65536))
+         (late-ro (copies-a (tfile "/apps/a/f" nil "open" 4) (tfile "/apps/a/f" t "held" 6)))
+         (_ (need (= (code (vfs/vfs-write late-ro pol cap "/apps/a/f" "new")) (vfs/VFS-ERR-READ-ONLY))
+                  "a read-only copy that is not the first match refuses the overwrite"))
+         (_ (need (= (code (vfs/vfs-write-exclusive late-ro pol cap "/apps/a/f" "new"))
+                     (vfs/VFS-ERR-ALREADY-EXISTS))
+                  "an exclusive write still reports a repeated path as existing"))
+         (late-dir (copies-a (tfile "/apps/a/f" nil "open" 4) (tdir "/apps/a/f" nil 6)))
+         (_ (need (= (code (vfs/vfs-write late-dir pol cap "/apps/a/f" "new")) (vfs/VFS-ERR-NOT-A-FILE))
+                  "a directory copy behind a file copy refuses the overwrite"))
+         (ro-first (copies-a (tfile "/apps/a/f" t "held" 4) (tdir "/apps/a/f" nil 6)))
+         (_ (need (= (code (vfs/vfs-write ro-first pol cap "/apps/a/f" "new")) (vfs/VFS-ERR-READ-ONLY))
+                  "the first protected copy decides the error"))
+         (odd (copies-a (tfile "/apps/a/f" nil "open" 4)
+                        (vfs/make-vfsnode "/apps/a/f" "f" 99 nil "" 0 "d" 6)))
+         (_ (need (= (code (vfs/vfs-write odd pol cap "/apps/a/f" "new")) (vfs/VFS-ERR-NOT-A-FILE))
+                  "a copy of unknown kind is not a file an overwrite may replace"))
+         ;; A repeated parent: nothing may be created, changed, or removed beneath it, while the
+         ;; files already there stay readable.
+         (par (tst (vec (tdir "/" nil 1) (tfile "/apps/a/d/k" nil "k" 2) (tdir "/apps/a" nil 3)
+                        (tdir "/apps/a/d" nil 4) (tdir "/apps/b" nil 5) (tdir "/apps/a/d" nil 6))))
+         (_ (need (and (= (code (vfs/vfs-write par pol cap "/apps/a/d/new" "v")) (vfs/VFS-ERR-READ-ONLY))
+                       (= (code (vfs/vfs-write par pol cap "/apps/a/d/k" "v")) (vfs/VFS-ERR-READ-ONLY))
+                       (= (code (vfs/vfs-mkdir par pol cap "/apps/a/d/sub")) (vfs/VFS-ERR-READ-ONLY))
+                       (= (code (vfs/vfs-delete par pol cap "/apps/a/d/k")) (vfs/VFS-ERR-READ-ONLY)))
+                  "a repeated parent refuses create, overwrite, mkdir, and delete alike"))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read par pol cap "/apps/a/d/k")) "k")
+                  "files under a repeated parent stay readable"))
+         (_ (need (= (code (vfs/vfs-mkdir par pol cap "/apps/a/d")) (vfs/VFS-ERR-ALREADY-EXISTS))
+                  "mkdir on a repeated path reports the entry that is already there"))
+         ;; Listing follows the first copy, so a file in front of a directory is not a directory.
+         (file-first (tst (vec (tdir "/" nil 1) (tfile "/apps/a/d" nil "f" 2) (tdir "/apps/a" nil 3)
+                               (tdir "/apps/a/d" nil 4) (tfile "/apps/a/d/k" nil "k" 5))))
+         (_ (need (= (code (vfs/vfs-list file-first pol cap "/apps/a/d" (vfs/SORT-NAME)))
+                     (vfs/VFS-ERR-NOT-A-DIR))
+                  "list judges a repeated path by its first copy"))
+         ;; A repeated root of the capability behaves like any other repeated parent.
+         (root2 (tst (vec (tdir "/" nil 1) (tdir "/apps/a" nil 2) (tfile "/apps/a/z" nil "z" 3)
+                          (tdir "/apps/a" nil 4))))
+         (_ (need (and (= (code (vfs/vfs-write root2 pol cap "/apps/a/new" "v")) (vfs/VFS-ERR-READ-ONLY))
+                       (= (code (vfs/vfs-mkdir root2 pol cap "/apps/a/sub")) (vfs/VFS-ERR-READ-ONLY)))
+                  "a repeated capability root refuses new entries under it")))
+    10))
+
+;; Test unsorted rename collisions, repeated sources and parents, and a clean unsorted move.
+(def- test-unsorted-rename () -> i64
+  (let* ((pol (a-policy)) (cap (a-cap 65536))
+         ;; /apps/a/x does not exist, but its child does, parked past /apps/a/z where a binary
+         ;; search of this order walks straight past it. Moving d onto x would overwrite that child.
+         (clash (tst (vec (tdir "/" nil 1) (tdir "/apps" t 2) (tdir "/apps/a" nil 3)
+                          (tdir "/apps/a/d" nil 4) (tfile "/apps/a/d/k" nil "k" 5)
+                          (tfile "/apps/a/z" nil "z" 6) (tfile "/apps/a/x/k" nil "held" 7))))
+         (_ (need (= (code (vfs/vfs-rename clash pol cap "/apps/a/d" "/apps/a/x"))
+                     (vfs/VFS-ERR-ALREADY-EXISTS))
+                  "rename detects a descendant collision hiding in an unsorted snapshot"))
+         (deep (tst (vec (tfile "/apps/a/x/m/n" nil "held" 1) (tdir "/apps/a/d/m" nil 2)
+                         (tdir "/" nil 3) (tfile "/apps/a/d/m/n" nil "n" 4) (tdir "/apps/a" nil 5)
+                         (tdir "/apps/a/d" nil 6) (tdir "/apps" t 7))))
+         (_ (need (= (code (vfs/vfs-rename deep pol cap "/apps/a/d" "/apps/a/x"))
+                     (vfs/VFS-ERR-ALREADY-EXISTS))
+                  "a collision two levels down is caught in any order"))
+         (_ (need (= (code (vfs/vfs-rename (unsorted-a) pol cap "/apps/a/d" "/apps/a/z"))
+                     (vfs/VFS-ERR-ALREADY-EXISTS))
+                  "an unsorted destination is never overwritten"))
+         (dup-dst (copies-a (tfile "/apps/a/f" nil "one" 4) (tfile "/apps/a/f" nil "two" 6)))
+         (_ (need (= (code (vfs/vfs-rename dup-dst pol cap "/apps/a/z" "/apps/a/f"))
+                     (vfs/VFS-ERR-ALREADY-EXISTS))
+                  "a repeated destination already exists"))
+         (_ (need (= (code (vfs/vfs-rename dup-dst pol cap "/apps/a/f" "/apps/a/g"))
+                     (vfs/VFS-ERR-READ-ONLY))
+                  "a repeated source cannot move, so no copy is left behind"))
+         (dup-kid (tst (vec (tfile "/apps/a/d/k" nil "one" 1) (tdir "/" nil 2) (tdir "/apps/a" nil 3)
+                            (tdir "/apps/a/d" nil 4) (tfile "/apps/a/z" nil "z" 5)
+                            (tfile "/apps/a/d/k" nil "two" 6))))
+         (_ (need (= (code (vfs/vfs-rename dup-kid pol cap "/apps/a/d" "/apps/a/x"))
+                     (vfs/VFS-ERR-READ-ONLY))
+                  "a repeated descendant is refused instead of being moved twice"))
+         (ro-kid (tst (vec (tfile "/apps/a/z" nil "z" 1) (tdir "/" nil 2) (tdir "/apps/a" nil 3)
+                           (tdir "/apps/a/d" nil 4) (tfile "/apps/a/d/k" t "held" 5))))
+         (_ (need (= (code (vfs/vfs-rename ro-kid pol cap "/apps/a/d" "/apps/a/x"))
+                     (vfs/VFS-ERR-READ-ONLY))
+                  "a read-only descendant refuses an unsorted rename"))
+         ;; Distinct parents, so each repeated parent is judged on its own.
+         (two-par (tst (vec (tfile "/apps/a/d/f" nil "f" 1) (tdir "/" nil 2) (tdir "/apps/a/e" nil 3)
+                            (tdir "/apps/a" nil 4) (tdir "/apps/a/d" nil 5) (tdir "/apps/a/d" nil 6))))
+         (_ (need (= (code (vfs/vfs-rename two-par pol cap "/apps/a/d/f" "/apps/a/e/g"))
+                     (vfs/VFS-ERR-READ-ONLY))
+                  "a repeated source parent refuses the rename"))
+         (dst-par (tst (vec (tfile "/apps/a/d/f" nil "f" 1) (tdir "/" nil 2) (tdir "/apps/a/e" nil 3)
+                            (tdir "/apps/a" nil 4) (tdir "/apps/a/d" nil 5) (tdir "/apps/a/e" nil 6))))
+         (_ (need (= (code (vfs/vfs-rename dst-par pol cap "/apps/a/d/f" "/apps/a/e/g"))
+                     (vfs/VFS-ERR-READ-ONLY))
+                  "a repeated destination parent refuses the rename"))
+         ;; A clean move from a shuffled snapshot keeps the same order, with every descendant
+         ;; moved once and nothing else touched.
+         (messy (tst (vec (tfile "/apps/a/z" nil "z" 1) (tfile "/apps/a/d/k" nil "k" 2)
+                          (tdir "/" nil 3) (tdir "/apps/a" nil 4) (tfile "/apps/a/d/a" nil "a" 5)
+                          (tdir "/apps/a/d" nil 6) (tdir "/apps" t 7) (tdir "/apps/b" nil 8))))
+         (rm (vfs/vfs-rename messy pol cap "/apps/a/d" "/apps/a/m"))
+         (st1 (vfs/vfsresult-state rm))
+         (_ (need (and (vfs/vfsresult-ok rm) (= (len (vfs/vfsstate-nodes st1)) 8)
+                       (= (path-count st1 "/apps/a/m/k") 1) (= (path-count st1 "/apps/a/m/a") 1)
+                       (not (null (vfs/vfsresult-node rm)))
+                       (equal (vfs/vfsnode-path (at (vfs/vfsstate-nodes st1) 0)) "/apps/a/z")
+                       (equal (vfs/vfsnode-path (at (vfs/vfsstate-nodes st1) 1)) "/apps/a/m/k")
+                       (equal (vfs/vfsnode-path (at (vfs/vfsstate-nodes st1) 2)) "/")
+                       (equal (vfs/vfsnode-path (at (vfs/vfsstate-nodes st1) 3)) "/apps/a")
+                       (equal (vfs/vfsnode-path (at (vfs/vfsstate-nodes st1) 4)) "/apps/a/m/a")
+                       (equal (vfs/vfsnode-path (at (vfs/vfsstate-nodes st1) 5)) "/apps/a/m")
+                       (equal (vfs/vfsnode-path (at (vfs/vfsstate-nodes st1) 6)) "/apps")
+                       (equal (vfs/vfsnode-path (at (vfs/vfsstate-nodes st1) 7)) "/apps/b")
+                       (equal st1 (vfs/vfs-make-state (vfs/vfsstate-nodes st1)
+                                                      (vfs/vfsstate-tree-digest st1)
+                                                      (vfs/vfsstate-next-mtime-ms st1))))
+                  "an unsorted rename keeps untouched order and retags moved paths in place"))
+         (_ (need (and (equal (vfs/vfsresult-text (vfs/vfs-read st1 pol cap "/apps/a/m/k")) "k")
+                       (equal (vfs/vfsresult-text (vfs/vfs-read st1 pol cap "/apps/a/z")) "z")
+                       (= (code (vfs/vfs-stat st1 pol cap "/apps/a/d/k")) (vfs/VFS-ERR-NOT-FOUND))
+                       (= (code (vfs/vfs-stat st1 pol cap "/apps/a/d")) (vfs/VFS-ERR-NOT-FOUND)))
+                  "moved descendants read back and the old paths are gone"))
+         ;; A single file, and a source that is not there at all.
+         (rf (vfs/vfs-rename messy pol cap "/apps/a/z" "/apps/a/d/z"))
+         (_ (need (and (vfs/vfsresult-ok rf)
+                       (equal (vfs/vfsresult-text
+                                (vfs/vfs-read (vfs/vfsresult-state rf) pol cap "/apps/a/d/z")) "z"))
+                  "one file moves into an unsorted directory"))
+         (_ (need (and (= (code (vfs/vfs-rename messy pol cap "/apps/a/nope" "/apps/a/m"))
+                         (vfs/VFS-ERR-NOT-FOUND))
+                       (= (code (vfs/vfs-rename messy pol cap "/apps/a/d" "/apps/a/gone/m"))
+                         (vfs/VFS-ERR-NOT-FOUND)))
+                  "missing sources and destination parents stay not-found"))
+         ;; App B keeps its exact scoped order, hash, and digest when App A renames in an
+         ;; unsorted snapshot: untouched entries never move.
+         (iso (tst (vec (tdir "/" nil 1) (tdir "/apps" t 2) (tdir "/apps/a" nil 3)
+                        (tfile "/apps/b/z" nil "z" 4) (tfile "/apps/a/f" nil "f" 5)
+                        (tfile "/apps/b/a" nil "a" 6) (tdir "/apps/b" nil 7))))
+         (pol-b (vfs/vfs-make-auth-policy nil nil nil nil nil 1 1 "app.b" nil))
+         (cap-b (vfs/vfs-mint-app-cap "c-b" "app.b" "/apps/b" t 65536 32 pol-b))
+         (sc-before (vfs/vfs-scoped-state iso cap-b))
+         (r-iso (vfs/vfs-rename iso pol cap "/apps/a/f" "/apps/a/g"))
+         (st-iso (vfs/vfsresult-state r-iso))
+         (sc-after (vfs/vfs-scoped-state st-iso cap-b))
+         (_ (need (and (vfs/vfsresult-ok r-iso)
+                       (= (len (vfs/vfsstate-nodes sc-before)) 3)
+                       (= (len (vfs/vfsstate-nodes sc-after)) 3)
+                       (equal (vfs/vfsnode-path (at (vfs/vfsstate-nodes sc-before) 0)) "/apps/b/z")
+                       (equal (vfs/vfsnode-path (at (vfs/vfsstate-nodes sc-before) 1)) "/apps/b/a")
+                       (equal (vfs/vfsnode-path (at (vfs/vfsstate-nodes sc-before) 2)) "/apps/b")
+                       (equal (vfs/vfsnode-path (at (vfs/vfsstate-nodes sc-after) 0)) "/apps/b/z")
+                       (equal (vfs/vfsnode-path (at (vfs/vfsstate-nodes sc-after) 1)) "/apps/b/a")
+                       (equal (vfs/vfsnode-path (at (vfs/vfsstate-nodes sc-after) 2)) "/apps/b")
+                       (= (vfs/vfs-state-hash sc-before) (vfs/vfs-state-hash sc-after))
+                       (equal (vfs/vfs-tree-digest sc-before) (vfs/vfs-tree-digest sc-after))
+                       (= (vfs/vfs-scoped-state-hash iso cap-b)
+                          (vfs/vfs-scoped-state-hash st-iso cap-b))
+                       (equal (vfs/vfs-scoped-tree-digest iso cap-b)
+                              (vfs/vfs-scoped-tree-digest st-iso cap-b)))
+                  "an app-a rename leaves app-b scoped order, hash, and digest byte-identical")))
+    14))
+
+;; Policy for app.notes with exactly one fence raised, by number, and the grants given.
+(def- fence-policy ((n i64) (grants (list vfs/VfsGrant))) -> vfs/VfsAuthPolicy
+  (vfs/vfs-make-auth-policy (= n 1) (= n 2) (= n 3) (= n 4) (= n 5) 1 1 "app.notes" grants))
+
+;; True when every result was refused for authority and carries an empty state, so a fenced caller
+;; learns nothing about the tree it asked about.
+(def- fence-results-denied? ((rs (list vfs/VfsResult))) -> bool
+  (or (null rs)
+      (and (= (code (car rs)) (vfs/VFS-ERR-AUTH-DENIED))
+           (= (len (vfs/vfsstate-nodes (vfs/vfsresult-state (car rs)))) 0)
+           (equal (vfs/vfsresult-text (car rs)) "")
+           (fence-results-denied? (cdr rs)))))
+
+;; True when one fenced policy refuses minting, checking, every operation, and single-use consent,
+;; hands back no files, and leaves the single-use grant live.
+(def- fence-refuses-all? ((st vfs/VfsState) (cap vfs/VfsCap) (cap-sh vfs/VfsCap)
+                          (pol vfs/VfsAuthPolicy)) -> bool
+  (let* ((denied (vfs/VFS-ERR-AUTH-DENIED))
+         (or1 (vfs/vfs-shared-once-read st pol "app.notes" "/shared/s.txt"))
+         (ow1 (vfs/vfs-shared-once-write st pol "app.notes" "/shared/new.txt" "v" 16384 16))
+         (reads (list (vfs/vfs-stat st pol cap "/apps/notes/hello.txt")
+                      (vfs/vfs-read st pol cap "/apps/notes/hello.txt")
+                      (vfs/vfs-list st pol cap "/apps/notes" (vfs/SORT-NAME))
+                      (vfs/vfs-read st pol cap-sh "/shared/s.txt"))))
+    (and (vfs/vfs-storage-fenced? pol)
+         (not (vfs/vfs-cap-valid? (vfs/vfs-mint-app-cap "c" "app.notes" "/apps/notes" t 4096 8 pol)))
+         (not (vfs/vfs-cap-valid? (vfs/vfs-mint-shared-cap "c" "app.notes" "/shared" t 4096 8 102 pol)))
+         (not (vfs/vfs-cap-valid? (vfs/vfs-mint-system-ro-cap "c" "app.notes" pol)))
+         (= (vfs/vfs-cap-auth-check pol cap "/apps/notes/hello.txt") denied)
+         (fence-results-denied? reads)
+         (fence-results-denied?
+           (list (vfs/vfs-write st pol cap "/apps/notes/hello.txt" "x")
+                 (vfs/vfs-write-exclusive st pol cap "/apps/notes/new.txt" "x")
+                 (vfs/vfs-mkdir st pol cap "/apps/notes/sub")
+                 (vfs/vfs-delete st pol cap "/apps/notes/hello.txt")
+                 (vfs/vfs-rename st pol cap "/apps/notes/hello.txt" "/apps/notes/moved.txt")))
+         (= (code (vfs/vfsonceresult-result or1)) denied)
+         (= (code (vfs/vfsonceresult-result ow1)) denied)
+         (= (vfs/vfsonceresult-consumed-grant-id or1) 0)
+         (= (vfs/vfsonceresult-consumed-grant-id ow1) 0)
+         (vfs/vfsgrant-active (car (vfs/vfsauthpolicy-grants (vfs/vfsonceresult-policy or1))))
+         (vfs/vfsgrant-active (car (vfs/vfsauthpolicy-grants (vfs/vfsonceresult-policy ow1))))
+         (= (len (vfs/vfsstate-nodes (vfs/vfsresult-state (vfs/vfsonceresult-result ow1)))) 0))))
+
+;; Run the fence table for fences n through 5, so no single fence can be forgotten.
+(def- fence-table ((st vfs/VfsState) (cap vfs/VfsCap) (cap-sh vfs/VfsCap)
+                   (grants (list vfs/VfsGrant)) (n i64)) -> bool
+  (or (> n 5)
+      (and (fence-refuses-all? st cap cap-sh (fence-policy n grants))
+           (fence-table st cap cap-sh grants (+ n 1)))))
+
+;; Test quarantine and display fencing across every operation, single-use consent included.
+(def- test-storage-fences () -> i64
+  (let* ((grants (list (vfs/make-vfsgrant 101 "app.notes" nil 1 1 t)
+                       (vfs/make-vfsgrant 102 "app.notes" t 1 1 t)))
+         (pol (fence-policy 0 grants))
+         (cap (vfs/vfs-mint-app-cap "c-n" "app.notes" "/apps/notes" t 65536 32 pol))
+         (cap-sh (vfs/vfs-mint-shared-cap "c-sh" "app.notes" "/shared" t 16384 16 102 pol))
+         (st0 (vfs/vfs-provision-app-root (vfs/vfs-init) "app.notes"))
+         (st1 (vfs/vfsresult-state (vfs/vfs-write st0 pol cap "/apps/notes/hello.txt" "hello")))
+         (st (vfs/vfsresult-state (vfs/vfs-write st1 pol cap-sh "/shared/s.txt" "shared")))
+         (_ (need (and (vfs/vfs-cap-valid? cap) (vfs/vfs-cap-valid? cap-sh)
+                       (not (vfs/vfs-storage-fenced? pol)))
+                  "the unfenced baseline mints both capabilities"))
+         (_ (need (fence-table st cap cap-sh grants 1)
+                  "locked, revoking, storage-quarantined, display-locked, and display-quarantined each refuse every operation"))
+         ;; Naming the two quarantine fences out loud, since they are the ones that used to be
+         ;; missing: single-use consent is refused and the grant survives for a later, healthy try.
+         (quar (fence-policy 3 grants))
+         (_ (need (and (vfs/vfsauthpolicy-storage-quarantined quar)
+                       (not (vfs/vfsauthpolicy-locked quar))
+                       (= (code (vfs/vfsonceresult-result
+                                  (vfs/vfs-shared-once-read st quar "app.notes" "/shared/s.txt")))
+                          (vfs/VFS-ERR-AUTH-DENIED)))
+                  "a quarantined storage service alone refuses single-use consent"))
+         (ow (vfs/vfs-shared-once-write st quar "app.notes" "/shared/new.txt" "v" 16384 16))
+         (_ (need (= (vfs/vfsonceresult-consumed-grant-id ow) 0)
+                  "a refused single-use write does not burn the consent"))
+         (ret-w-grants (vfs/vfsauthpolicy-grants (vfs/vfsonceresult-policy ow)))
+         (healthy-w (vfs/vfs-make-auth-policy nil nil nil nil nil 1 1 "app.notes" ret-w-grants))
+         (retry (vfs/vfs-shared-once-write st healthy-w "app.notes" "/shared/new.txt" "v" 16384 16))
+         (_ (need (and (vfs/vfsresult-ok (vfs/vfsonceresult-result retry))
+                       (= (vfs/vfsonceresult-consumed-grant-id retry) 101))
+                  "the returned grant still works once storage is healthy again"))
+         (_ (need (and (vfs/vfsauthpolicy-display-locked (fence-policy 4 grants))
+                       (vfs/vfsauthpolicy-display-quarantined (fence-policy 5 grants))
+                       (= (code (vfs/vfs-read st (fence-policy 5 grants) cap-sh "/shared/s.txt"))
+                          (vfs/VFS-ERR-AUTH-DENIED)))
+                  "a locked or quarantined display fences storage on its own"))
+         ;; The digest records each fence separately, so two different fences never look alike.
+         (base (vfs/vfs-auth-digest pol cap))
+         (_ (need (and (not (equal base (vfs/vfs-auth-digest quar cap)))
+                       (not (equal (vfs/vfs-auth-digest quar cap)
+                                   (vfs/vfs-auth-digest (fence-policy 4 grants) cap)))
+                       (not (equal (vfs/vfs-auth-digest (fence-policy 4 grants) cap)
+                                   (vfs/vfs-auth-digest (fence-policy 5 grants) cap)))
+                       (not (equal (vfs/vfs-auth-digest (fence-policy 1 grants) cap)
+                                   (vfs/vfs-auth-digest quar cap))))
+                  "the authority digest keeps every fence apart"))
+         ;; Genuine optional narrowing: predicates narrow (? VfsState) and (? VfsAuthPolicy) values
+         ;; so accessors work in the then-branch and nil fails the check.
+         (maybe-st (as-optional-state t st))
+         (maybe-pol (as-optional-policy t pol))
+         (_ (need (if (vfs/vfsstate-p maybe-st)
+                      (= (len (vfs/vfsstate-nodes maybe-st)) (len (vfs/vfsstate-nodes st)))
+                      nil)
+                  "vfsstate-p narrows an optional state value"))
+         (_ (need (if (vfs/vfsauthpolicy-p maybe-pol)
+                      (not (vfs/vfs-storage-fenced? maybe-pol))
+                      nil)
+                  "vfsauthpolicy-p narrows an optional policy value"))
+         (_ (need (and (not (vfs/vfsstate-p nil)) (not (vfs/vfsauthpolicy-p nil)))
+                  "predicates reject nil"))
+         ;; Healthy retry from the actual returned grants of a refused single-use read: the refused
+         ;; read keeps grant 101 live, and rebuilding a healthy policy from those very grants reads.
+         (refused-r (vfs/vfs-shared-once-read st quar "app.notes" "/shared/s.txt"))
+         (ret-grants (vfs/vfsauthpolicy-grants (vfs/vfsonceresult-policy refused-r)))
+         (healthy-r (vfs/vfs-make-auth-policy nil nil nil nil nil 1 1 "app.notes" ret-grants))
+         (retry-r (vfs/vfs-shared-once-read st healthy-r "app.notes" "/shared/s.txt"))
+         (_ (need (and (= (code (vfs/vfsonceresult-result refused-r)) (vfs/VFS-ERR-AUTH-DENIED))
+                       (= (vfs/vfsonceresult-consumed-grant-id refused-r) 0)
+                       (vfs/vfsresult-ok (vfs/vfsonceresult-result retry-r))
+                       (= (vfs/vfsonceresult-consumed-grant-id retry-r) 101)
+                       (equal (vfs/vfsresult-text (vfs/vfsonceresult-result retry-r)) "shared"))
+                  "a refused read retry from returned grants still reads"))
+         ;; Single-use access to an unsorted, repeated shared path follows the same rules as a
+         ;; capability write, and a protected copy refuses it after the grant is spent.
+         (shared (tst (vec (tdir "/" nil 1) (tfile "/shared/z" nil "z" 2) (tdir "/shared" nil 3)
+                           (tfile "/shared/f" nil "one" 4) (tdir "/apps" t 5)
+                           (tfile "/shared/f" nil "two" 6))))
+         (once (vfs/vfs-shared-once-write shared pol "app.notes" "/shared/f" "only" 16384 16))
+         (_ (need (and (vfs/vfsresult-ok (vfs/vfsonceresult-result once))
+                       (= (path-count (vfs/vfsresult-state (vfs/vfsonceresult-result once))
+                                      "/shared/f") 1))
+                  "a single-use overwrite leaves one shared entry"))
+         (held (tst (vec (tdir "/" nil 1) (tfile "/shared/z" nil "z" 2) (tdir "/shared" nil 3)
+                         (tfile "/shared/f" nil "one" 4) (tdir "/apps" t 5)
+                         (tfile "/shared/f" t "held" 6))))
+         (_ (need (= (code (vfs/vfsonceresult-result
+                             (vfs/vfs-shared-once-write held pol "app.notes" "/shared/f" "x"
+                                                        16384 16)))
+                     (vfs/VFS-ERR-READ-ONLY))
+                  "a protected shared copy refuses a single-use overwrite")))
+    13))
+
+;; Test that a refused single-use READ keeps its grant for a later healthy read, under both a
+;; lock and a storage quarantine. Both the consumed id and the returned grant list must show the
+;; grant survived.
+(def- test-refused-once-read-keeps-grant () -> i64
+  (let* ((grants (list (vfs/make-vfsgrant 201 "app.notes" nil 1 1 t)
+                       (vfs/make-vfsgrant 202 "app.notes" t 1 1 t)))
+         (pol (vfs/vfs-make-auth-policy nil nil nil nil nil 1 1 "app.notes" grants))
+         (cap (vfs/vfs-mint-app-cap "c-n" "app.notes" "/apps/notes" t 65536 32 pol))
+         (cap-sh (vfs/vfs-mint-shared-cap "c-sh" "app.notes" "/shared" t 16384 16 202 pol))
+         (st0 (vfs/vfs-provision-app-root (vfs/vfs-init) "app.notes"))
+         (st1 (vfs/vfsresult-state (vfs/vfs-write st0 pol cap "/apps/notes/hello.txt" "hello")))
+         (st (vfs/vfsresult-state (vfs/vfs-write st1 pol cap-sh "/shared/s.txt" "shared")))
+         (quar (vfs/vfs-make-auth-policy nil nil t nil nil 1 1 "app.notes" grants))
+         (rr (vfs/vfs-shared-once-read st quar "app.notes" "/shared/s.txt"))
+         (_ (need (and (= (code (vfs/vfsonceresult-result rr)) (vfs/VFS-ERR-AUTH-DENIED))
+                       (= (vfs/vfsonceresult-consumed-grant-id rr) 0)
+                       (vfs/vfsgrant-active (car (vfs/vfsauthpolicy-grants
+                                                   (vfs/vfsonceresult-policy rr)))))
+                  "a quarantined refused read keeps its single-use grant"))
+         (ret-grants (vfs/vfsauthpolicy-grants (vfs/vfsonceresult-policy rr)))
+         (healthy (vfs/vfs-make-auth-policy nil nil nil nil nil 1 1 "app.notes" ret-grants))
+         (ok (vfs/vfs-shared-once-read st healthy "app.notes" "/shared/s.txt"))
+         (_ (need (and (vfs/vfsresult-ok (vfs/vfsonceresult-result ok))
+                       (= (vfs/vfsonceresult-consumed-grant-id ok) 201)
+                       (equal (vfs/vfsresult-text (vfs/vfsonceresult-result ok)) "shared"))
+                  "the returned grant still reads once storage is healthy"))
+         (lck (vfs/vfs-make-auth-policy t nil nil nil nil 1 1 "app.notes" grants))
+         (rl (vfs/vfs-shared-once-read st lck "app.notes" "/shared/s.txt"))
+         (_ (need (and (= (code (vfs/vfsonceresult-result rl)) (vfs/VFS-ERR-AUTH-DENIED))
+                       (= (vfs/vfsonceresult-consumed-grant-id rl) 0)
+                       (vfs/vfsgrant-active (car (vfs/vfsauthpolicy-grants
+                                                   (vfs/vfsonceresult-policy rl)))))
+                  "a locked refused read keeps its single-use grant")))
+    3))
+
+;; Test public match and predicate narrowing on the genuine state and policy ADTs, app-scoped equal
+;; invariance under another app's reorder, per-fence digest separation, and surviving lookups in
+;; states derived from unsorted inputs.
+(def- test-canonical-match-equal-digest () -> i64
+  (let* ((pol (a-policy)) (cap (a-cap 65536)) (st (unsorted-a))
+         (ns (match st ((vfs/VfsState nodes dg mt so) (len nodes))))
+         (_ (need (= ns 8) "match on VfsState binds all four fields"))
+         (nf (match pol ((vfs/VfsAuthPolicy l r se fe fg g sq dl dq) (len g))))
+         (_ (need (= nf 0) "match on VfsAuthPolicy binds all nine fields"))
+         (_ (need (if (vfs/vfsstate-p st) (= (len (vfs/vfsstate-nodes st)) 8) nil)
+                  "vfsstate-p narrows a state value"))
+         (_ (need (if (vfs/vfsauthpolicy-p pol) (not (vfs/vfs-storage-fenced? pol)) nil)
+                  "vfsauthpolicy-p narrows a policy value"))
+         (rr (vfs/vfs-read st pol cap "/apps/a/y"))
+         (nd (vfs/vfsresult-node rr))
+         (_ (need (if (vfs/vfsnode-p nd)
+                      (equal (vfs/vfsnode-content nd) "y-content") nil)
+                  "vfsnode-p narrows an optional read result"))
+         ;; Two globals differing only in another app's node order scope to equal app-A states.
+         (g1 (tst (vec (tdir "/" nil 1) (tdir "/apps/a" nil 2) (tfile "/apps/a/k" nil "k" 3)
+                       (tdir "/apps/b" nil 4) (tfile "/apps/b/z" nil "z" 5))))
+         (g2 (tst (vec (tdir "/" nil 1) (tdir "/apps/b" nil 4) (tfile "/apps/b/z" nil "z" 5)
+                       (tdir "/apps/a" nil 2) (tfile "/apps/a/k" nil "k" 3))))
+         (s1 (vfs/vfs-scoped-state g1 cap)) (s2 (vfs/vfs-scoped-state g2 cap))
+         (_ (need (equal s1 s2) "scoped equal invariant under another-app reorder"))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read s2 pol cap "/apps/a/k")) "k")
+                  "a scoped state derived from unsorted input stays readable"))
+         ;; Flipping each of the five fences alone changes the authority digest.
+         (p1 (vfs/vfs-make-auth-policy t nil nil nil nil 1 1 "app.a" nil))
+         (p2 (vfs/vfs-make-auth-policy nil t nil nil nil 1 1 "app.a" nil))
+         (p3 (vfs/vfs-make-auth-policy nil nil t nil nil 1 1 "app.a" nil))
+         (p4 (vfs/vfs-make-auth-policy nil nil nil t nil 1 1 "app.a" nil))
+         (p5 (vfs/vfs-make-auth-policy nil nil nil nil t 1 1 "app.a" nil))
+         (d0 (vfs/vfs-auth-digest pol cap)) (d1 (vfs/vfs-auth-digest p1 cap))
+         (d2 (vfs/vfs-auth-digest p2 cap)) (d3 (vfs/vfs-auth-digest p3 cap))
+         (d4 (vfs/vfs-auth-digest p4 cap)) (d5 (vfs/vfs-auth-digest p5 cap))
+         (_ (need (and (not (equal d0 d1)) (not (equal d0 d2)) (not (equal d0 d3))
+                       (not (equal d0 d4)) (not (equal d0 d5)) (not (equal d1 d2))
+                       (not (equal d1 d3)) (not (equal d1 d4)) (not (equal d1 d5))
+                       (not (equal d2 d3)) (not (equal d2 d4)) (not (equal d2 d5))
+                       (not (equal d3 d4)) (not (equal d3 d5)) (not (equal d4 d5)))
+                  "each single fence bit changes the authority digest"))
+         ;; Single-bit isolation: toggling each fence against an already-fenced base changes the
+         ;; digest even though both policies are denied (same AUTH-DENIED check), so dropping any
+         ;; single fence bit from vfs-auth-digest fails the suite.
+         (lock-base (vfs/vfs-make-auth-policy t nil nil nil nil 1 1 "app.a" nil))
+         (rev-base (vfs/vfs-make-auth-policy nil t nil nil nil 1 1 "app.a" nil))
+         (lock-rev (vfs/vfs-make-auth-policy t t nil nil nil 1 1 "app.a" nil))
+         (lock-q (vfs/vfs-make-auth-policy t nil t nil nil 1 1 "app.a" nil))
+         (lock-dl (vfs/vfs-make-auth-policy t nil nil t nil 1 1 "app.a" nil))
+         (lock-dq (vfs/vfs-make-auth-policy t nil nil nil t 1 1 "app.a" nil))
+         (_ (need (and (vfs/vfs-storage-fenced? lock-base) (vfs/vfs-storage-fenced? rev-base)
+                       (vfs/vfs-storage-fenced? lock-rev) (vfs/vfs-storage-fenced? lock-q)
+                       (vfs/vfs-storage-fenced? lock-dl) (vfs/vfs-storage-fenced? lock-dq))
+                  "isolation bases are all fenced"))
+         (_ (need (and (not (equal (vfs/vfs-auth-digest rev-base cap)
+                                          (vfs/vfs-auth-digest lock-rev cap)))
+                       (not (equal (vfs/vfs-auth-digest lock-base cap)
+                                          (vfs/vfs-auth-digest lock-rev cap)))
+                       (not (equal (vfs/vfs-auth-digest lock-base cap)
+                                          (vfs/vfs-auth-digest lock-q cap)))
+                       (not (equal (vfs/vfs-auth-digest lock-base cap)
+                                          (vfs/vfs-auth-digest lock-dl cap)))
+                       (not (equal (vfs/vfs-auth-digest lock-base cap)
+                                          (vfs/vfs-auth-digest lock-dq cap))))
+                  "each fence bit alone flips the digest against a fenced base"))
+         ;; Survivors stay readable in states derived from unsorted inputs by delete and seeding.
+         (rdel (vfs/vfs-delete st pol cap "/apps/a/y"))
+         (_ (need (equal (vfs/vfsresult-text
+                           (vfs/vfs-read (vfs/vfsresult-state rdel) pol cap "/apps/a/z")) "z")
+                  "a delete on unsorted input leaves survivors readable"))
+         (psd (vfs/vfs-provision-app-root st "app.q"))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read psd pol cap "/apps/a/y")) "y-content")
+                  "seeding on unsorted input keeps neighbours readable")))
+    12))
+
+;; Test that every mutating branch recomputes the sorted flag from its own result, so survivors
+;; that a binary search would miss stay readable. Each branch starts from the unsorted fixture.
+(def- test-sorted-flag-recompute () -> i64
+  (let* ((pol (a-policy)) (cap (a-cap 65536)) (st (unsorted-a))
+         ;; vfs-delete: remove z, then y and d/k must stay readable (d/k is missed if sorted=t).
+         (rdel (vfs/vfs-delete st pol cap "/apps/a/z"))
+         (_ (need (vfs/vfsresult-ok rdel) "flag: delete z ok"))
+         (std (vfs/vfsresult-state rdel))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read std pol cap "/apps/a/y")) "y-content")
+                  "flag: delete leaves y readable"))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read std pol cap "/apps/a/d/k")) "k")
+                  "flag: delete leaves d/k readable"))
+         ;; vfs-mkdir: add newdir, survivors stay readable.
+         (rmk (vfs/vfs-mkdir st pol cap "/apps/a/newdir"))
+         (_ (need (vfs/vfsresult-ok rmk) "flag: mkdir ok"))
+         (stm (vfs/vfsresult-state rmk))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read stm pol cap "/apps/a/y")) "y-content")
+                  "flag: mkdir leaves y readable"))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read stm pol cap "/apps/a/d/k")) "k")
+                  "flag: mkdir leaves d/k readable"))
+         ;; Non-growing vfs-write: overwrite z with same-size content, survivors stay readable.
+         (rw-small (vfs/vfs-write st pol cap "/apps/a/z" "Z"))
+         (_ (need (vfs/vfsresult-ok rw-small) "flag: non-growing write ok"))
+         (sts (vfs/vfsresult-state rw-small))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read sts pol cap "/apps/a/y")) "y-content")
+                  "flag: non-growing write leaves y readable"))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read sts pol cap "/apps/a/d/k")) "k")
+                  "flag: non-growing write leaves d/k readable"))
+         ;; Growing vfs-write: overwrite z with larger content, survivors stay readable.
+         (rw-big (vfs/vfs-write st pol cap "/apps/a/z" (rep-str "G" 100 (strbuf-new 100))))
+         (_ (need (vfs/vfsresult-ok rw-big) "flag: growing write ok"))
+         (stb (vfs/vfsresult-state rw-big))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read stb pol cap "/apps/a/y")) "y-content")
+                  "flag: growing write leaves y readable"))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read stb pol cap "/apps/a/d/k")) "k")
+                  "flag: growing write leaves d/k readable"))
+         ;; Directory seeding: provision a new app root, survivors stay readable.
+         (psd (vfs/vfs-provision-app-root st "app.q"))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read psd pol cap "/apps/a/y")) "y-content")
+                  "flag: provision leaves y readable"))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read psd pol cap "/apps/a/d/k")) "k")
+                  "flag: provision leaves d/k readable"))
+         ;; Scoped projection: survivors stay readable (z and d/k are missed if sorted=t).
+         (sc (vfs/vfs-scoped-state st cap))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read sc pol cap "/apps/a/z")) "z")
+                  "flag: scoped leaves z readable"))
+         (_ (need (equal (vfs/vfsresult-text (vfs/vfs-read sc pol cap "/apps/a/d/k")) "k")
+                  "flag: scoped leaves d/k readable"))
+         ;; Delete-makes-sorted: removing the sole out-of-order entry leaves a sorted vector,
+         ;; so the result must equal a canonical rebuild (keeping sorted=nil fails).
+         (unso (tst (vec (tdir "/" nil 1) (tdir "/apps" t 2) (tdir "/apps/a" nil 3)
+                         (tfile "/apps/a/z" nil "z" 4) (tfile "/apps/a/a" nil "a" 5))))
+         (rdel-s (vfs/vfs-delete unso pol cap "/apps/a/z"))
+         (after-s (vfs/vfsresult-state rdel-s))
+         (_ (need (and (vfs/vfsresult-ok rdel-s)
+                       (not (vfs/vfs-nodes-sorted? (vfs/vfsstate-nodes unso)))
+                       (vfs/vfs-nodes-sorted? (vfs/vfsstate-nodes after-s))
+                       (equal after-s (vfs/vfs-make-state (vfs/vfsstate-nodes after-s)
+                                                          (vfs/vfsstate-tree-digest after-s)
+                                                          (vfs/vfsstate-next-mtime-ms after-s))))
+                  "flag: delete of the out-of-order entry yields a canonical sorted state")))
+    17))
 
 ;; Execute all os.vfs_cap headless test suites and print ALL_TESTS_PASSED.
 (def main () -> i64 !io
   (let* ((a (test-paths-and-namespaces))
          (b (test-caps-crud-rename-and-quotas))
          (c (test-shared-reusable-and-once-grants))
-         (d (test-path-and-security-edges)))
+         (d (test-path-and-security-edges))
+         (e (test-unsorted-lookup))
+         (f (test-overwrite-repeated-path))
+         (g (test-repeated-path-protection))
+         (h (test-unsorted-rename))
+         (i (test-storage-fences))
+         (j (test-refused-once-read-keeps-grant))
+         (k (test-canonical-match-equal-digest))
+         (l (test-sorted-flag-recompute)))
     (progn
-      (print (cat "test_os_vfs_cap: " (str (+ a (+ b (+ c d)))) " checks passed"))
+      (print (cat "test_os_vfs_cap: " (str (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h (+ i (+ j (+ k l)))))))))))) " checks passed"))
       (print "ALL_TESTS_PASSED")
       0)))
