@@ -16,6 +16,7 @@
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
 (import testkit :as tk)
 (import ml_ffi_test_helpers :only (check!))
@@ -67,10 +68,10 @@
       (if (s/contains macros (cat "#define __" (car (car rows)) "__ 1")) (cons (nth 1 (car rows)) more) more))))
 
 ;; Flags that keep every private function with the calling convention of the C ABI, and private variables open to writes by the program,
-;; which GCC would otherwise take for constants. Clang does that only without optimization. Its own headers then need their feature warning
-;; off.
-(def- keep-flags ((cc str)) -> (list str) !exec
-  (if (clang? cc) (list "-O0" "-femit-all-decls" "-Wno-unknown-warning-option" "-Wno-invalid-feature-combination")
+;; which GCC would otherwise take for constants. Clang does that only without optimization, via the shared AMX/AVX10.1 live probe.
+(def- keep-flags ((cc str) (extra (list str))) -> (list str) !exec
+  (if (clang? cc)
+    (ch/clang-emit-all-decls-flags (list cc) (append (list "-Wall" "-Wextra" "-Werror") extra))
     (list "-O2" "-fkeep-static-functions" "-fkeep-inline-functions" "-fno-ipa-reference-addressable")))
 ;; Floating-point exception flags that a refused request must leave alone, for the program: all of them where GCC and glibc keep their
 ;; promise, and none after Clang, which makes none.
@@ -89,7 +90,7 @@
       (append tool
         (append (list "runtime" obj program cc "-std=gnu11" "-g" "-gdwarf-4" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
                       "-Wno-unused-function" "-Dmain=rt_daemon_main" "-I." "-Iext/ml")
-          (append (keep-flags cc) (append flags (append (link-inputs ov t) (list "-c" "ext/ml/alien_ml_rt.c")))))))
+          (append (keep-flags cc flags) (append flags (append (link-inputs ov t) (list "-c" "ext/ml/alien_ml_rt.c")))))))
     (let ((link (s/split-lines (s/trim (step! (cat "build " name) (append tool (append (list "program" home program cc obj) objs)))))))
       (step! (cat "link " name) (append (list cc obj) (append objs (append flags (append link (list "-o" exe "-pthread" "-ldl" "-lm"))))))
       (list exe (exception-flags cc)))))
