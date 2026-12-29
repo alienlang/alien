@@ -92,20 +92,22 @@
   (def- le32 ((v i64)) -> str
     (strbuf-to-str (sb-push-u32-le! (strbuf-new 4) v)))
 
-  ;; Serialize a record of 32-bit little-endian fields into one buffer. A field written as
-  ;; (:u64 v) takes two words, low half first; its value expression is evaluated twice.
+  ;; Serialize little-endian fields into one buffer. Write (:u64 v) in one push,
+  ;; preserving both halves while avoiding duplicate evaluation and buffer checks.
   (defmacro le-words (&rest vs)
-    (let* ((words (lambda (self xs acc)
-                    (cond
-                      ((null xs) (reverse acc))
-                      ((and (pairp (car xs)) (eq (car (car xs)) ':u64))
-                       (let ((v (cadr (car xs))))
-                         (funcall self self (cdr xs) (cons (list 'fxshr v 32) (cons v acc)))))
-                      (t (funcall self self (cdr xs) (cons (car xs) acc))))))
-           (ws (funcall words words vs nil))
+    (let* ((wide? (lambda (v) (and (pairp v) (eq (car v) ':u64))))
+           (size (lambda (self xs n)
+                   (if (null xs) n
+                     (funcall self self (cdr xs) (+ n (if (funcall wide? (car xs)) 8 4))))))
            (nest (lambda (self xs sb)
-                   (if (null xs) sb (funcall self self (cdr xs) (list 'sb-push-u32-le! sb (car xs)))))))
-      (list 'strbuf-to-str (funcall nest nest ws (list 'strbuf-new (* 4 (len ws)))))))
+                   (if (null xs) sb
+                     (let* ((v (car xs))
+                            (push (if (funcall wide? v)
+                                    (list 'strbuf-push-u64! sb (cadr v))
+                                    (list 'sb-push-u32-le! sb v))))
+                       (funcall self self (cdr xs) push))))))
+      (list 'strbuf-to-str
+            (funcall nest nest vs (list 'strbuf-new (funcall size size vs 0))))))
 
   ;; Emit n zero bytes in O(n) via zero-copy !strbuf.
   (def- zeros-sb ((n i64) (sb !strbuf)) -> str
