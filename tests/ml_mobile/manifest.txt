@@ -252,6 +252,7 @@ tests/ml_mobile/runtime/rt_kernel_unit.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_math_text_adversarial.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_open_adv.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_scalar_meta_adv.aln runtime,fmt,size
+tests/ml_mobile/runtime/rt_ops_text_s_adv.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_runtime_alien.aln runtime,packer,fmt,size
 tests/ml_mobile/runtime/rt_runtime_state.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_runtime_boundaries.aln runtime,fmt,size
