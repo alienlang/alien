@@ -52,7 +52,7 @@ AMPK_DEF_V4_OPS(return vld1q_f32(p), vst1q_f32(p, v), vdupq_n_f32(x), vaddq_f32(
 #define AMPK_HAVE_V4 1
 typedef v128_t ampk_v4f;
 AMPK_DEF_V4_OPS(return wasm_v128_load(p), wasm_v128_store(p, v), wasm_f32x4_splat(x), wasm_f32x4_add(a, b), wasm_f32x4_mul(a, b))
-static inline void ampk_v4f_f16x8_arith(const uint8_t *p, ampk_v4f *w0, ampk_v4f *w1) { ampk_wasm_f16x8_to_f32x4x2(p, w0, w1); }
+AMPK_FINLINE void ampk_v4f_f16x8_arith(const uint8_t *p, ampk_v4f *w0, ampk_v4f *w1) { ampk_wasm_f16x8_to_f32x4x2(p, w0, w1); }
 #elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #define AMPK_HAVE_V4 1
 typedef float ampk_v4f __attribute__((vector_size(16)));
