@@ -19,7 +19,7 @@
         "amdevtape" "amlivereloadreport" "amtapereplayreport" "amreloadauth" "amambpstreamreader" "amambshostgate"
         "amvarlist" "amvarlistwindow" "amnativeserviceargs" "amanimengine" "amanimout" "amspringconfig" "amprimsection" "amprimpinned"
         "ambpop" "amwave3envblock" "amtreehdr" "amtprop" "amtbind" "amtpresent" "ammkey" "ambcview" "amflexitem"
-        "amlazyin" "amlazyout" "amstrobj" "amvecobj" "amstructobj" "amlayoutstyle" "ampropentry" "ambindentry" "amvnodeobj" "nodeidx"
+        "amlazyin" "amlazyout" "amstructobj" "amlayoutstyle" "ampropentry" "ambindentry" "amvnodeobj" "nodeidx"
         "amdecayconfig" "amherorect"))
 
 ;; The native handle and iOS host records are not part of the Wasm bridge.
@@ -29,6 +29,15 @@
 ;; These public host declarations are freestanding even on native targets.
 (def- native-headers () -> (list str)
   '("-include" "ext/touch/ios/am_ios_reconciler.h" "-include" "ext/touch/ios/am_ios_leaf_s.h"))
+
+;; String and vector payloads still start just after AmObjHdr, but neither wrapper is a C record anymore.
+(def- payload-records () -> (list str) '("amstrobj" "amvecobj"))
+
+;; Pin the entire leaf-only inventory, including the member size and zero offset.
+(def- payload-facts ((xs (list str)) (m (map str i64))) -> (map str i64)
+  (if (null xs) m
+    (let ((name (car xs)))
+      (payload-facts (cdr xs) (put (put (put m (cat name ".size") 64) (cat name ".hdr.size") 64) (cat name ".hdr.offset") 0)))))
 
 ;; Force inclusion of the C headers that own the bridge records and constants.
 (def- web-headers () -> (list str)
@@ -191,16 +200,21 @@
          (dump (clang-dump clang ct "ext/touch/core/am_runtime.c" c-flags))
          (release (member "-DALIEN_TOUCH_RELEASE" flags))
          (wanted (if release (release-records all) all))
-         (c (read-dump dump all)) (alien (read-dump (clang-dump clang ct header nil) wanted)))
+         (c (read-dump dump all)) (alien-dump (clang-dump clang ct header nil))
+         (alien (read-dump alien-dump wanted)) (payloads (read-dump alien-dump (payload-records)))
+         (pinned (payload-facts (payload-records) (map))))
         (if (not (and (complete? wanted c) (complete? wanted alien)))
           (progn (print (cat "[FAIL] " label ": a dump is empty or missing an engine record")) 1)
           (let ((bad (+ (compare "C" (map-keys c) c alien 0) (compare "Alien-S" (map-keys alien) alien c 0)
+                        (compare "payload" (map-keys pinned) pinned payloads 0)
+                        (compare "payload" (map-keys payloads) payloads pinned 0)
                         (if web (+ (check-constants clang ct c-flags dump)
                                    (if (packed-bridge? c release) 0
                                      (progn (print "[FAIL] packed Wasm bridge field relationship changed") 1))
                                    (if (app-abi? (app-offsets) c) 0
                                      (progn (print "[FAIL] offsets in compiled Wasm32 app modules changed") 1))) 0))))
-            (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") label ": " (str (map-len c)) " layout checks"
+            (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") label ": " (str (map-len c)) " shared layout checks, "
+                        (str (map-len pinned)) " leaf-only layout checks"
                         (if web (cat ", " (str (- (len (wasm-abi-rows)) (if release 1 0))) " constant checks") "")))
             bad))))
 

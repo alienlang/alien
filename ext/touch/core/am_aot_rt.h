@@ -41,8 +41,6 @@ static inline AmValTag am_val_tag(AmVal v) {
 }
 
 static inline bool am_val_is_fixnum(AmVal v) { return am_val_tag(v) == AM_TAG_FIXNUM; }
-static inline bool am_val_is_ptr(AmVal v)    { return am_val_tag(v) >= AM_TAG_STR && am_val_tag(v) <= AM_TAG_PAIR; }
-static inline bool am_val_is_bool(AmVal v)   { return v == AM_FALSE || v == AM_TRUE; }
 static inline bool am_val_truthy(AmVal v)    { return v != AM_NIL && v != AM_FALSE; }
 
 /* ISO C11 portable 61-bit two's-complement fixnum encode/decode (zero UB). */
@@ -66,10 +64,6 @@ static inline AmVal am_val_from_bool(bool b) {
     return b ? AM_TRUE : AM_FALSE;
 }
 
-static inline AmVal am_val_make_ptr(const void *p, AmValTag tag) {
-    return ((uint64_t)(uintptr_t)p) | (uint64_t)tag;
-}
-
 static inline void *am_val_raw_ptr(AmVal v) {
     return (void *)(uintptr_t)(v & ~AM_TAG_MASK);
 }
@@ -78,7 +72,7 @@ static inline void *am_val_raw_ptr(AmVal v) {
 /* 8-Byte Aligned Arena Objects and Arena Provenance                         */
 /* ========================================================================= */
 
-typedef enum {
+enum {
     AM_ARENA_FRAME   = 0,
     AM_ARENA_STATE_0 = 1,
     AM_ARENA_STATE_1 = 2,
@@ -86,28 +80,18 @@ typedef enum {
     AM_ARENA_OLD_1   = 4,
     AM_ARENA_CODE    = 5,
     AM_ARENA_COUNT   = 6
-} AmArenaId;
+};
 
 #define AM_OBJ_FLAG_FROZEN 0x0001U
 
 typedef struct {
     uint8_t  kind_tag;    /* AmValTag (2..6) */
-    uint8_t  arena_id;    /* AmArenaId */
+    uint8_t  arena_id;
     uint16_t flags;       /* survival age / AM_OBJ_FLAG_FROZEN */
     uint32_t payload_len; /* byte length of payload following this 8-byte hdr */
 } AmObjHdr;
 
 _Static_assert(sizeof(AmObjHdr) == 8, "AmObjHdr must be 8 bytes");
-
-typedef struct {
-    AmObjHdr hdr;
-    /* Followed by payload_len UTF-8 bytes (supports embedded U+0000). */
-} AmStrObj;
-
-typedef struct {
-    AmObjHdr hdr;
-    /* payload_len = count * sizeof(AmVal); elements immediately follow. */
-} AmVecObj;
 
 typedef struct {
     AmObjHdr hdr;
@@ -155,13 +139,6 @@ typedef struct {
 } AmLayoutStyle;
 
 _Static_assert(sizeof(AmLayoutStyle) == 60, "AmLayoutStyle must be 60 bytes");
-
-static inline uint8_t am_layout_flags_wrap(uint8_t f) { return (uint8_t)(f & 0x03U); }
-static inline uint8_t am_layout_flags_align_content(uint8_t f) { return (uint8_t)((f >> 2U) & 0x07U); }
-static inline uint8_t am_layout_flags_rtl(uint8_t f) { return (uint8_t)((f >> 5U) & 0x01U); }
-static inline uint8_t am_layout_flags_pack(uint8_t wrap, uint8_t ac, uint8_t rtl) {
-    return (uint8_t)((wrap & 0x03U) | ((ac & 0x07U) << 2U) | ((rtl & 0x01U) << 5U));
-}
 
 typedef struct {
     uint16_t prop_id;
@@ -281,11 +258,6 @@ typedef struct {
 /* AOT Runtime Helper ABI (called by generated freestanding C11 code)        */
 /* ========================================================================= */
 
-int   am_rt_enter_fn(AmExecCtx *ctx);
-void  am_rt_leave_fn(AmExecCtx *ctx);
-int   am_rt_charge_fuel(AmExecCtx *ctx, int64_t units);
-
-AmVal am_rt_mk_str(AmExecCtx *ctx, const uint8_t *utf8, uint32_t byte_len, int *err);
 AmVal am_rt_const_str(AmExecCtx *ctx, uint32_t str_idx,
                       const uint8_t *utf8, uint32_t byte_len, int *err);
 int   am_rt_const_str_reserve(AmExecCtx *ctx, uint32_t str_count, uint64_t str_arena_bytes);
@@ -318,11 +290,16 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
 AmVal am_rt_mk_effect(AmExecCtx *ctx, int64_t kind, AmVal payload_str, int *err);
 bool  am_rt_val_eq(AmExecCtx *ctx, AmVal a, AmVal b, int *err);
 AmVal am_rt_freeze(AmExecCtx *ctx, AmVal v, int *err);
+
+/* C runtime adapter declarations, not used by emitted C11. */
+int   am_rt_enter_fn(AmExecCtx *ctx);
+AmVal am_rt_mk_str(AmExecCtx *ctx, const uint8_t *utf8, uint32_t byte_len, int *err);
+/* The remaining adapter definitions require prototypes even without C callers. */
 #ifndef __wasm__
 AmVal am_rt_i59_op(AmExecCtx *ctx, uint32_t op_id, AmVal a, AmVal b, int *err);
 AmVal am_rt_i59_clamp(AmExecCtx *ctx, AmVal x, AmVal lo, AmVal hi, int *err);
 #endif
-AmVal am_rt_struct_pred(AmExecCtx *ctx, AmVal obj, uint32_t expected_tag, int *err);
+AmVal am_rt_struct_pred(AmExecCtx *ctx, AmVal obj, uint32_t type_tag, int *err);
 
 /* ========================================================================= */
 /* Public Core Runtime C API (am_runtime.c)                                  */

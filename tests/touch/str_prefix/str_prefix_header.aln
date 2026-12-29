@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
-;;; Inspect the live public header, never a synthesized C client or a copied helper implementation.
+;;; Inspect the live header and check the shipped layout flag operations.
 (import sh :as sh)
 (import str :as s)
+(import touch.ui :as ui)
 
 ;; Fail closed on compiler errors; label identifies the inspected header or stdin source.
 (def- inspect ((cc str) (label str) (flags (list str)) (input str)) -> str !exec
@@ -62,12 +63,6 @@
     ((funcall f (car xs)) (cons (car xs) (filter f (cdr xs))))
     (t (filter f (cdr xs)))))
 
-;; Require exactly one declaration with the original u8 return and parameter types.
-(def- signature ((ast str) (name str) (sig str)) -> bool
-  (let ((lines (filter (lambda ((l str)) -> bool (and (s/contains l "FunctionDecl ") (s/contains l (cat " " name " '"))))
-                       (s/split-lines ast))))
-    (and (= (len lines) 1) (s/contains (car lines) (cat " " name " '" sig "'")))))
-
 ;; Locate the anonymous record through its live source location, not a pinned header line number.
 (def- layout-block ((src str) (dump str)) -> str
   (let* ((end (string-find src "} AmLayoutStyle;" 0))
@@ -93,35 +88,36 @@
 (def- constants ((xs (list str))) -> (list str)
   (if (null xs) nil (cons (str (integer (car xs))) (constants (cdr xs)))))
 
-;; The original client's five macro values, struct size, field offset and field width, in order.
-(def header-facts ((cc str)) -> (list str) (!exec !fs-ro)
+;; Read the live macro and layout facts without compiling a separate C helper object.
+(def- header-facts ((cc str)) -> (list str) (!exec !fs-ro)
   (let* ((hdr "ext/touch/core/am_aot_rt.h") (src (read-file hdr))
          (ast (inspect cc "am_aot_rt.h AST dump" (list "-Xclang" "-ast-dump" "-fsyntax-only" "-x" "c" hdr) ""))
          (dump (inspect cc "am_aot_rt.h record layout" (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only" "-x" "c" hdr) ""))
          (macros (s/split-lines (s/trim (inspect cc "am_aot_rt.h macro expansion" (list "-E" "-P" "-include" hdr "-x" "c" "-")
-                                            "AM_TAG_MASK\nAM_NIL\nAM_FALSE\nAM_TRUE\nAM_OBJ_FLAG_FROZEN\n")))))
-    (if (not (and (signature ast "am_layout_flags_wrap" "uint8_t (uint8_t)")
-                  (signature ast "am_layout_flags_align_content" "uint8_t (uint8_t)")
-                  (signature ast "am_layout_flags_rtl" "uint8_t (uint8_t)")
-                  (signature ast "am_layout_flags_pack" "uint8_t (uint8_t, uint8_t, uint8_t)")))
-      (error "public layout flag helper signature changed"))
-    ;; Preprocessed declarations precede the five expanded names, so only the final five lines are facts.
-    (let ((tail (reverse (first (reverse macros) 5))))
-      (if (not (= (len tail) 5)) (error "missing public constants"))
-      (append (constants tail) (layout-facts src dump ast)))))
+                                            "AM_TAG_MASK\nAM_NIL\nAM_FALSE\nAM_TRUE\nAM_OBJ_FLAG_FROZEN\n"))))
+         (tail (reverse (first (reverse macros) 5))))
+    (append (constants tail) (layout-facts src dump ast))))
 
-;; Compile the production header itself to expose its real inline helpers, not reimplemented ones.
-(def header-object ((cc str) (obj str)) -> bool !exec
-  (let ((r (sh/exec-timeout 300 nil
-             (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-O2" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                   "-Dstatic=" "-Dinline=" "-ffunction-sections" "-x" "c" "-c" "ext/touch/core/am_aot_rt.h" "-o" obj) "")))
-    (if (= (at r 0) 0) t (error (cat "public header object: " (at r 1) (at r 2))))))
+;; Check decoding of every byte, then test canonical packing and rejection against independent arithmetic.
+(def- check-byte ((f i64)) -> i64
+  (if (= f 256) 0
+    (let* ((w (mod f 4)) (c (mod (/ f 4) 8)) (r (mod (/ f 32) 2)) (fields-ok (and (< w 3) (< c 6))))
+      (if (and (= (ui/layout-flags-wrap f) w) (= (ui/layout-flags-align-content f) c) (= (ui/layout-flags-rtl f) r)
+               (= (ui/pack-layout-flags (ui/layout-flags-wrap f) (ui/layout-flags-align-content f) (ui/layout-flags-rtl f))
+                  (if fields-ok (mod f 64) -1))
+               (eq (ui/layout-flags-valid? f) (and fields-ok (< f 64)))
+               (= (ui/pack-layout-flags f 0 0) (if (< f 3) f -1))
+               (= (ui/pack-layout-flags 0 f 0) (if (< f 6) (* f 4) -1))
+               (= (ui/pack-layout-flags 0 0 f) (if (< f 2) (* f 32) -1)))
+        (check-byte (+ f 1))
+        (error (cat "layout flags: byte " (str f)))))))
 
-;; Emit the inspected facts only after the real helper object builds successfully.
+;; Pin the surviving C ABI and test layout flags through the shipped Pure Alien implementation.
 (def xa-cli-main () -> i64 (!io !exec !fs-ro)
   (let ((args (cdr (sys-argv))))
-    (if (not (= (len args) 2)) (error "usage: str_prefix_header.aln CLANG OBJECT"))
-    (let ((facts (header-facts (car args))))
-      (header-object (car args) (cadr args))
-      (print (string-join facts " "))
-      0)))
+    (if (not (= (len args) 1)) (error "usage: str_prefix_header.aln CLANG"))
+    (if (not (equal (header-facts (car args)) '("7" "1" "9" "17" "1" "60" "59" "1")))
+      (error "AmVal or AmLayoutStyle C ABI facts changed"))
+    (check-byte 0)
+    (print "[PASS] header facts and shipped layout flags: all 256 bytes")
+    0))
