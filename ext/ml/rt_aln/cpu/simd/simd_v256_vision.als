@@ -48,10 +48,6 @@
   (cpu-features-init! off)
   (return (cpu-probe-avx2-fma)))
 
-;; Returns 1 if the kernels take the AVX2+FMA3 path in this process, else 0.
-(def v256_vision_has_avx2 () -> i64
-  (return (if (cpu-has-avx2-fma) 1 0)))
-
 ;; Returns 1 if x is a safe element count (0 <= x <= 2^60 - 1, so x * 4 cannot wrap), else 0.
 (def- viz-len ((x i64)) -> i64
   (return (if (and (>= x 0) (<= x 1152921504606846975)) 1 0)))

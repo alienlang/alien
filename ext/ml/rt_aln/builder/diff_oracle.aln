@@ -726,10 +726,6 @@
           (hidden-labels (cdr xs) kinds acc)
           (hidden-labels (cdr xs) kinds (cons mapped acc))))))
 
-  ;; Number of distinct hidden kind labels among tops.
-  (def- hidden-distinct-count ((xs (list ProfTop)) (kinds (list ProfKind))) -> i64
-    (len (hidden-labels xs kinds nil)))
-
   ;; Smallest category total among the visible by_kind entries, or 0 when none are shown.
   (def- min-kind-us ((xs (list ProfKind))) -> i64
     (cond
