@@ -756,9 +756,9 @@
          (argv (if (null script)
                  (list (car (sys-argv)) "--suite" id tier "--jobs" (str jobs) dir)
                  (let ((prefix (list "build/alien-run" "--lib-dir" "lib" script tier)))
-                   (append prefix (if (member id (list "abi" "mobile" "w7_kernels"))
+                   (append prefix (if (member id (list "abi" "mobile" "w7_kernels" "builds" "speech"))
                                     (list "--jobs" (str jobs) dir) (list dir)))))))
-    (vec id argv (if (or (equal id "tokenizer") (equal id "bench_protocol"))
+    (vec id argv (if (member id (list "tokenizer" "bench_protocol" "builds" "speech"))
                    (list (cons "MLM_TEST_JOBS" (str jobs))) nil) nil 1800)))
 
 ;; The job specs of every suite, in submission order.

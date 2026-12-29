@@ -7,7 +7,7 @@
   (import str :as s)
   (import common.mlm_toolchain :as tc)
   (export build-direct-leaf build-whisper build-open-leaf-one view-obj validators-obj compile-validators ship-validators
-          validator-parts validator-defs tok-parts tok-src scanner-obj nolibc-objs leaf-obj counters-obj counters-path
+          validator-parts validator-defs tok-parts tok-src scanner-obj nolibc-objs nolibc-objs-with-clang leaf-obj counters-obj counters-path
           audit-gap wasm-mem-objs wasm-fp-obj fenv-obj layout-obj archive-symbols-ok fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
           e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj runtime-leaves fs-core-objs
           text-native-objs open-native-objs metal-objs build-metal-native-obj build-metal-e3-obj
@@ -115,9 +115,8 @@
 
   ;; Save the kernel's incoming SP before any prologue. The other entry points adapt C ABI names
   ;; to leaves. The main trampoline carries the signature expected by hx_start (three GPRs in, one out).
-  (def- a64-entry-obj ((dir str)) -> str !exec
+  (def- a64-entry-obj ((cc str) (dir str)) -> str !exec
     (let* ((out (sh/path-join dir "a64_entry.o"))
-           (cc (sh/which "clang"))
            (code (bytes-concat
                    (list ".text\n.globl _start\n.type _start,%function\n_start:\n  mov x0, sp\n  b hx_start\n"
                          ".size _start, .-_start\n"
@@ -132,12 +131,17 @@
            (r (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-x" "assembler" "-c" "-" "-o" out) code)))
       (if (fx= (at r 0) 0) out (error (cat "AArch64 entry: " (at r 2))))))
 
-  ;; Link Linux entry, byte operations and libc support into the freestanding harnesses.
-  (def nolibc-objs ((mem str) (io str) (dir str)) -> (list str) !exec
-    (list (a64-entry-obj dir)
+  ;; Link with the caller's resolved compiler, including a Clang present only in MLM_CLANG.
+  (def nolibc-objs-with-clang ((cc str) (mem str) (io str) (dir str)) -> (list str) !exec
+    (list (a64-entry-obj cc dir)
           (harness-obj mem "aarch64-linux" dir nil)
           (harness-obj io "aarch64-linux" dir
                        (list "--allow-syscall" "--allow-static-mut" "--allow-extern-leaf" "hx_test_main:3"))))
+
+  ;; Existing harness callers use the same override-aware compiler discovery.
+  (def nolibc-objs ((mem str) (io str) (dir str)) -> (list str) (!fs-ro !exec)
+    (let ((cc (tc/find-clang)))
+      (if (null cc) (error "AArch64 entry: clang not found") (nolibc-objs-with-clang cc mem io dir))))
 
   ;; One Typed Alien-S test leaf file with the authority flags it needs.
   (def leaf-obj ((src str) (tgt str) (dir str) (flags (list str))) -> str !exec (harness-obj src tgt dir flags))

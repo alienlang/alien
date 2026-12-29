@@ -1,11 +1,13 @@
 ;;; Compiler assembly and cross-target instruction audits.
 (module kernel_builds.isa
-  (export required-flags check-mk-flags run-a64-audit run-x64-audit)
+  (export required-flags check-mk-flags run-a64-audit run-x64-audit run-isa-worker)
 
   (import sh :as sh)
+  (import common.mlm_suite_pool :as pool)
   (import harness.mlm_a64_audit :as a64)
   (import test_kernel_asm :as ka)
   (import str :as s)
+  (import mlm_test_common :as tc)
   (import mlm_test_common :only (run-defs))
   (import kernel_builds.common :only (units unit-name base-flags mk-flags fails-of skip))
   (import kernel_builds.objects :only (decode-insn scan-objs find-a64-objdump reassemblable))
@@ -172,6 +174,10 @@
            (if (and (fx> size 0) (fx<= size 11264) (equal (cdr (cdr fs)) (list "static"))) 0
              (progn (print-err (cat "[FAIL] " label ": full attention worker frame " (car lines))) 1))))))
 
+  ;; Strip only the trailing C suffix; an embedded .c remains part of the filename.
+  (def- source-stem ((name str)) -> str
+    (if (s/ends-with name ".c") (sub name 0 (fx- (len name) 2)) name))
+
   ;; Audit one unit for one AArch64 target at one level: compile, reassemble, scan. Returns the failure count. The
   ;; compile is hosted, like production, with -nostdlibinc so that no host system header leaks into a cross
   ;; target (the units include only the compiler's own headers).
@@ -179,7 +185,7 @@
       !exec)
     (let* ((flags (with-features (cdr tgt) (cdr u)))
            (label (cat (unit-name u) (cat " " (cat (car tgt) opt))))
-           (s-path (cat dir (cat "/" (cat (car tgt) (cat opt (cat "-" (cat (unit-name u) ".s")))))))
+           (s-path (cat dir (cat "/" (cat (car tgt) (cat opt (cat "-" (cat (source-stem (unit-name u)) ".s")))))))
            (su-path (cat (sub s-path 0 (fx- (len s-path) 2)) ".su"))
            (extra (unit-audit-extra (car u) opt t))
            (c (a64/to-asm cl (append (base-flags) (append flags (cons opt (cons "-nostdlibinc" (cons
@@ -220,23 +226,55 @@
                  " fused multiply-add or estimate instructions"))))) 1)
             (t 0))))))
 
-  ;; Audit every unit for every target at every level; returns the failure count.
-  (def- audit-all ((cl str) (tgts (list (pair str (list str)))) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (if (null tgts)
-      0
-      (fx+ (audit-target cl (car tgts) (units) opts dir) (audit-all cl (cdr tgts) opts dir))))
-
-  ;; Audit every unit for one target at every level.
-  (def- audit-target ((cl str) (tgt (pair str (list str))) (us (list (pair str str))) (opts (list str)) (dir str)) -> i64
-      (!io !fs !fs-ro !exec)
+  ;; Audit one target, counting each unit/optimization pair after its checks return.
+  (def- audit-target ((cl str) (tgt (pair str (list str))) (us (list (pair str str))) (opts (list str)) (dir str))
+    -> (pair i64 i64) (!io !fs !fs-ro !exec)
     (if (null us)
-      0
-      (fx+ (audit-opts cl tgt (car us) opts dir) (audit-target cl tgt (cdr us) opts dir))))
+      (cons 0 0)
+      (let* ((here (audit-opts cl tgt (car us) opts dir))
+             (rest (audit-target cl tgt (cdr us) opts dir)))
+        (cons (fx+ (car here) (car rest)) (tc/add-results (cdr here) (cdr rest))))))
 
-  ;; Audit one unit for one target at every level.
-  (def- audit-opts ((cl str) (tgt (pair str (list str))) (u (pair str str)) (opts (list str)) (dir str)) -> i64 (!io !fs
-      !fs-ro !exec)
-    (if (null opts) 0 (fx+ (audit-a64 cl tgt u (car opts) dir) (audit-opts cl tgt u (cdr opts) dir))))
+  ;; The two fields count completed checks and failures/skips, respectively.
+  (def- audit-opts ((cl str) (tgt (pair str (list str))) (u (pair str str)) (opts (list str)) (dir str))
+    -> (pair i64 i64) (!io !fs !fs-ro !exec)
+    (if (null opts)
+      (cons 0 0)
+      (let* ((here (audit-a64 cl tgt u (car opts) dir))
+             (rest (audit-opts cl tgt u (cdr opts) dir)))
+        (cons (fx+ 1 (car rest)) (tc/add-results here (cdr rest))))))
+
+  ;; Each target owns its assembly, stack usage, reassembly object and compiler temp directory.
+  (def- isa-workers ((tgts (list (pair str (list str)))) (cl str) (od str) (root str) (opts (list str)) (expected i64) (exe str))
+      -> (list pool/Worker)
+    (if (null tgts) nil
+      (let* ((id (car (car tgts)))
+             (argv (append (list exe "--isa-worker" id cl od (pool/worker-dir root id) (str expected)) opts)))
+        (cons (pool/make-worker id id argv 600000) (isa-workers (cdr tgts) cl od root opts expected exe)))))
+
+  ;; Validate the exact matrix check count before finishing. Real failures retain their diagnostics and true count.
+  (def run-isa-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (if (fx< (len args) 6) 2
+      (let* ((id (car args)) (tgt (assoc id (a64-targets)))
+             (cl (nth 1 args)) (od (nth 2 args)) (dir (nth 3 args))
+             (expected (s/parse-pos-int (nth 4 args))) (opts (cdr (cdr (cdr (cdr (cdr args)))))))
+        (if (or (null tgt) (null expected) (not (sh/mkdir-p dir))) 2
+          (let* ((r (if (equal od "") (audit-target cl tgt (units) opts dir) (cross-scan-opts cl od tgt opts dir)))
+                 (short (not (fx= (car r) expected)))
+                 (fails (fx+ (tc/fails-of (cdr r)) (if short 1 0))))
+            (cond
+              (short (print-err (cat "[FAIL] ISA " id ": completed " (str (car r)) " checks, expected " (str expected))))
+              ((fx= fails 0)
+               (print (cat "[PASS] ISA " (if (equal od "") "assembly " "decoded ") id ": completed " (str (car r)) " checks"))))
+            (pool/finish id (tc/skips-of (cdr r)) fails))))))
+
+  ;; The canonical janitor removes only its own fresh directory, never the supplied scratch parent.
+  (def- isa-matrix ((jobs i64) (tgts (list (pair str (list str)))) (cl str) (od str) (opts (list str)) (expected i64) (parent str))
+      -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((exe (car (sys-argv)))
+           (counts (pool/run-pool "ISA" parent jobs (pool/max-deadline-ms) (pool/default-grace-ms)
+                     (lambda ((root str)) (isa-workers tgts cl od root opts expected exe)))))
+      (fx+ (car counts) (fx* (cdr counts) (tc/skip-mark)))))
 
   ;; A C source that needs DotProd and LSE when its flags allow them, for the reassembly canary.
   (def- canary-src () -> str
@@ -462,15 +500,15 @@
                1))))
 
   ;; The AArch64 ISA audit with clang (every target) and, when available, an AArch64 GCC (Linux).
-  (def run-a64-audit ((opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((cl (sh/sys-which "clang")))
+  (def run-a64-audit ((opts (list str)) (dir str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let ((cl (tc/find-clang)))
       (if (null cl)
         (skip "AArch64 ISA audit and decoded scan: clang not found")
-        (let* ((fails (fx+ (fx+ (fx+ (fx+ (fx+ (a64-canaries cl dir) (inst-canary cl dir)) (inline-asm-bypass-canary cl
-            dir))
-                                     (custom-section-canary cl dir))
-                                (audit-all cl (a64-targets) opts dir))
-                           (cross-decoded-scan cl opts dir)))
+        (let* ((canaries (fx+ (fx+ (a64-canaries cl dir) (inst-canary cl dir))
+                                 (fx+ (inline-asm-bypass-canary cl dir) (custom-section-canary cl dir))))
+               (asm (isa-matrix jobs (a64-targets) cl "" opts (fx* (len (units)) (len opts)) dir))
+               (decoded (cross-decoded-scan cl opts dir jobs))
+               (fails (tc/add-results (tc/add-results canaries asm) decoded))
                (gcc-fails (a64/run-a64-gcc-audit (units) opts dir)))
           (if (fx= (fails-of fails) 0)
             (print (cat "[PASS] AArch64 ISA audit: " (cat (str (len (units))) (cat " units x " (cat (str (len
@@ -478,7 +516,7 @@
                         (cat " targets x " (cat (str (len opts))
                             " levels: baseline ARMv8-A only, no fused multiply-add")))))))
             nil)
-          (fx+ (ka/stack-call-canary) (fx+ fails gcc-fails))))))
+          (tc/add-results (ka/stack-call-canary) (tc/add-results fails gcc-fails))))))
 
   ;; Scan one compiler's x86-64-v3 output of every unit for fused multiply-adds; returns the failure count.
   (def- x64-units ((cc str) (us (list (pair str str))) (opt str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -553,13 +591,19 @@
   ;; The decoded scan of every unit compiled for every AArch64 target (Linux, Android, and Mach-O macOS/iOS when the
   ;; disassembler decodes Mach-O) at each level: clean code must pass, every decoded instruction must reassemble with
   ;; only its unit's features, and no forbidden instruction may appear. Returns failures + skip marks.
-  (def- cross-decoded-scan ((cl str) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (def- cross-decoded-scan ((cl str) (opts (list str)) (dir str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let ((od (find-a64-objdump (sh/sys-which "objdump"))))
       (if (null od)
         (skip
             "decoded scan of the AArch64 objects: no AArch64 disassembler (set LLVM_OBJDUMP or put llvm-objdump on PATH)")
         (let* ((macho-ok (macho-od-p cl od dir))
-               (fails (cross-scan-targets cl od (a64-targets) macho-ok opts dir)))
+               (tgts (a64-targets))
+               (scan (isa-matrix jobs (if macho-ok tgts (list (car tgts) (cadr tgts))) cl od opts (fx* (len (units)) (len opts)) dir))
+               (fails (if macho-ok scan
+                        (tc/add-results scan
+                          (tc/add-results
+                            (skip "decoded scan of macos AArch64 objects: disassembler does not decode Mach-O (set LLVM_OBJDUMP)")
+                            (skip "decoded scan of ios AArch64 objects: disassembler does not decode Mach-O (set LLVM_OBJDUMP)"))))))
           (if (fx= (fails-of fails) 0)
             (print (cat "[PASS] decoded scan of the AArch64 objects ("
                         (cat (if macho-ok "linux, android, macos, ios" "linux, android")
@@ -570,35 +614,22 @@
             nil)
           fails))))
 
-  ;; Run the decoded scan over each AArch64 target (skipping Mach-O targets only when od cannot decode Mach-O).
-  (def- cross-scan-targets ((cl str) (od str) (tgts (list (pair str (list str)))) (macho-ok bool) (opts (list str)) (dir
-      str)) -> i64 (!io !fs !fs-ro !exec)
-    (if (null tgts)
-      0
-      (let* ((tgt (car tgts))
-             (is-macho (s/contains (car (cdr tgt)) "apple"))
-             (here (if (and is-macho (not macho-ok))
-                     (skip (cat "decoded scan of " (cat (car tgt)
-                         " AArch64 objects: disassembler does not decode Mach-O (set LLVM_OBJDUMP)")))
-                     (cross-scan-opts cl od tgt opts dir))))
-        (fx+ here (cross-scan-targets cl od (cdr tgts) macho-ok opts dir)))))
-
   ;; The compiled cross-scan object filenames of the units (ampk_x.c.o).
   (def- cross-obj-names ((us (list (pair str str)))) -> (list str)
     (if (null us) nil (cons (cat (unit-name (car us)) ".o") (cross-obj-names (cdr us)))))
 
   ;; One target and level: compile every unit into dir/xscan-<tgt><opt>/<unit>.o and scan those exact objects.
-  (def- cross-scan-opts ((cl str) (od str) (tgt (pair str (list str))) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro
+  (def- cross-scan-opts ((cl str) (od str) (tgt (pair str (list str))) (opts (list str)) (dir str)) -> (pair i64 i64) (!io !fs !fs-ro
       !exec)
     (if (null opts)
-      0
+      (cons 0 0)
       (let* ((sub-dir (cat dir (cat "/xscan-" (cat (car tgt) (car opts)))))
-             (_ (sh/mkdir-p sub-dir))
+             (_ (if (sh/mkdir-p sub-dir) t (error (cat "cannot create decoded scan directory: " sub-dir))))
              (built (cross-objs cl tgt (car opts) (units) sub-dir))
              (r (if (fx= built 0) (scan-objs od sub-dir (cross-obj-names (units)) t 0) (cons 0
                  "a unit failed to compile")))
              (bad (or (not (equal (cdr r) "")) (fx> (car r) 0)))
-             (allow (if (fx= built 0) (allowlist-units cl od tgt sub-dir (units)) 0))
+             (allow (if (fx= built 0) (allowlist-units cl od tgt sub-dir (units)) (cons 0 0)))
              (dp (if (and (fx= built 0) (not (s/contains (car (cdr tgt)) "apple")))
                    (fx+ (dotprod-uses-sdot od (cat sub-dir "/ampk_tier_dotprod.c.o"))
                         (i8mm-uses-smmla od (cat sub-dir "/ampk_tier_i8mm.c.o")))
@@ -608,17 +639,18 @@
               (if (equal (cdr r) "")
                           (cat (str (car r)) " forbidden instructions") (cdr r))))))))
           nil)
-        (fx+ (fx+ (if bad 1 0) (fx+ allow dp)) (cross-scan-opts cl od tgt (cdr opts) dir)))))
+        (let ((rest (cross-scan-opts cl od tgt (cdr opts) dir)))
+          (cons (fx+ (car allow) (car rest)) (tc/add-results (fx+ (if bad 1 0) (fx+ (cdr allow) dp)) (cdr rest)))))))
 
   ;; The allowlist check of decoded objects: each unit's disassembly, reassembled with exactly baseline ARMv8-A plus
   ;; the unit's features, must assemble (an optional instruction such as crc32b fails, whatever its mnemonic).
   ;; Mach-O objects are disassembled with --triple=aarch64-linux-gnu so llvm-objdump emits full standard operands
   ;; (avoiding Apple-dialect operand omission on sdot in some LLVM versions) and reassembled with the matching triple.
-  ;; Returns the failure count.
-  (def- allowlist-units ((cl str) (od str) (tgt (pair str (list str))) (dir str) (us (list (pair str str)))) -> i64 (!io
+  ;; Count each completed unit independently of its failure result.
+  (def- allowlist-units ((cl str) (od str) (tgt (pair str (list str))) (dir str) (us (list (pair str str)))) -> (pair i64 i64) (!io
       !fs !fs-ro !exec)
     (if (null us)
-      0
+      (cons 0 0)
       (let* ((u (car us))
              (obj (cat dir (cat "/" (cat (unit-name u) ".o"))))
              (macho (s/contains (car (cdr tgt)) "apple"))
@@ -634,7 +666,8 @@
              (bad (or (not (fx= (at d 0) 0)) (not (fx= (at r 0) 0)))))
         (if bad (print-err (cat "[FAIL] decoded allowlist " (cat (car tgt) (cat " " (cat (car u) (cat ": " (cat (at d 2)
             (at r 2)))))))) nil)
-        (fx+ (if bad 1 0) (allowlist-units cl od tgt dir (cdr us))))))
+        (let ((rest (allowlist-units cl od tgt dir (cdr us))))
+          (cons (fx+ 1 (car rest)) (tc/add-results (if bad 1 0) (cdr rest)))))))
 
   ;; The instruction lines of one function in an objdump listing (after its "<name>:" header).
   (def- function-lines ((lines (list str)) (name str) (in bool) (acc (list str))) -> (list str)

@@ -13,16 +13,18 @@
 ;;; wasm32, plus the host-stubbed reservations, must stay below 200,000 bytes per profile (text, speech, vision, full).
 ;;; - Stack: the full attention callback and its leaf at -O0 with ASan and UBSan stay below AMPK_FA_STACK_BOUND, natively
 ;;;   and under qemu-aarch64.
-;;; Positive canaries prove each audit can fail. Usage: test_kernel_builds.aln [--fast|--full] [--jobs N] SCRATCH_DIR
+;;; Positive canaries prove each audit can fail. Usage: test_kernel_builds.aln [--isa-only] [--fast|--full] [--jobs N] SCRATCH_DIR
 
 (import sh :as sh)
+(import common.mlm_suite_pool :as pool)
+(import result :as res)
 (import test_fp_symbols :as fp)
 (import str :as s)
 (import mlm_abi_check :as abi)
 (import mlm_wt :as wt)
 (import mlm_test_common :as tc)
 (import kernel_builds.common :only (fails-of skips-of check-unit-lists tier-call-inputs))
-(import kernel_builds.isa :only (required-flags check-mk-flags run-a64-audit run-x64-audit))
+(import kernel_builds.isa :only (required-flags check-mk-flags run-a64-audit run-x64-audit run-isa-worker))
 (import kernel_builds.objects :only (run-shipped-audit))
 (import kernel_builds.wasm :only (run-wasm))
 (import kernel_builds.runtime :only (run-fenv-native run-a64-tests))
@@ -54,27 +56,24 @@
 ;; The one file of a single-file group; a group with any other count is an error.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
 
-;; Whether args holds flag as a whole token.
-(def- has-flag ((args (list str)) (flag str)) -> bool
-  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
-
-;; The scratch folder: the first arg that is not --full/--fast and not a --jobs <n> pair; nil when none.
-(def- folder-arg ((args (list str))) -> (? str)
+;; Parse non-job arguments after canonical parse-jobs. Every valid job flag is accepted, with the last one winning.
+(def- parse-cli ((args (list str)) (mode (? str)) (dir (? str))) -> (tuple (? str) str)
   (cond
-    ((null args) nil)
-    ((or (equal (car args) "--full") (equal (car args) "--fast")) (folder-arg (cdr args)))
-    ((equal (car args) "--jobs")
-     (if (pairp (cdr args)) (folder-arg (cddr args)) nil))
-    (t (car args))))
+    ((null args) (vec (or mode "--fast") (or dir "/tmp/ampk-builds")))
+    ((equal (car args) "--isa-only") (parse-cli (cdr args) mode dir))
+    ((member (car args) (list "--full" "--fast"))
+     (if mode (vec nil "") (parse-cli (cdr args) (car args) dir)))
+    ((or dir (equal (car args) "") (s/starts-with (car args) "-")) (vec nil ""))
+    (t (parse-cli (cdr args) mode (car args)))))
 
-;; Entry: run every audit; 0 when nothing failed (skips are printed, never counted as passes).
-(def- run-cli () -> i64 (!io !exec !fs !fs-ro !actors !try)
-  (let* ((args (cdr (sys-argv)))
-         (full (has-flag args "--full"))
-         (folder (folder-arg args))
-         (dir0 (if (null folder) "/tmp/ampk-builds" folder))
-         (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
-         (_ (sh/mkdir-p dir))
+;; Fold suite tallies without carrying a saturated failure field into skips.
+(def- sum-results ((rs (list i64)) (total i64)) -> i64
+  (if (null rs) total (sum-results (cdr rs) (tc/add-results total (car rs)))))
+
+;; Run every audit; report skips independently of failures.
+(def- run-cli ((full bool) (dir0 str) (jobs i64)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let* ((dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
+         (_ (if (sh/mkdir-p dir) t (error (cat "cannot create build scratch: " dir))))
          (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2" "-O3")))
          (flags (check-mk-flags (required-flags)))
          (inventory (check-unit-lists))
@@ -82,7 +81,7 @@
          (shipped (run-shipped-audit dir (input-of "open-native") (input-of "metal-native") (input-of "metal-vectors") (input-of "out-aln")
                                     (input-of "short-write") (input-of "fenv-aln") (input-of "dispatch-aln")
                                     (input-of "fenv") tier-in))
-         (a64 (run-a64-audit opts dir))
+         (a64 (run-a64-audit opts dir jobs))
          (x64 (run-x64-audit opts dir))
          (wasm (run-wasm dir (input-of "open-native") (input-of "wasm-region") (input-of "mem")
                          (input-of "dispatch-wasm-aln") (input-of "wasm-driver")))
@@ -95,8 +94,7 @@
          (symbols (fp/audit dir))
          (tokenizer (wt/run dir full (input-of "tok-fixtures") (input-of "wt-native")
                             (list (input-of "wt-wasm") (input-of "mem") (input-of "wasm-region"))))
-         (total (fx+ (fx+ (fx+ (fx+ flags inventory) shipped) (fx+ a64 x64))
-                     (fx+ (fx+ wasm footprint) (fx+ (fx+ native a64-runtime) (fx+ stack (fx+ symbols tokenizer))))))
+         (total (sum-results (list flags inventory shipped a64 x64 wasm footprint native a64-runtime stack symbols tokenizer) 0))
          (fails (fails-of total))
          (skips (skips-of total)))
     (cond
@@ -108,6 +106,33 @@
        0)
       (t (print "[PASS] kernel builds: ISA, FMA, wasm32, FP-environment and dispatch audits, 0 skipped") 0))))
 
-;; Refuse to run with a harness literal that differs from the headers.
+;; Validate options before creating scratch. --isa-only selects the focused AArch64 audit without unrelated builds.
+(def- public-cli ((args (list str))) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (match (pool/parse-jobs args 4)
+    ((res/Err e) (print-err e) 2)
+    ((res/Ok parsed)
+     (let* ((rest (cdr parsed))
+            (isa-only (not (null (member "--isa-only" rest))))
+            (p (parse-cli rest nil nil))
+            (dir (sh/abs-path (at p 1))) (full (equal (at p 0) "--full")))
+       (cond
+         ((or (null (at p 0)) (null dir) (not (equal (s/split-ws dir) (list dir))))
+          (print-err "usage: test_kernel_builds.aln [--isa-only] [--fast|--full] [--jobs N] [SCRATCH_DIR]") 2)
+         ((not (sh/mkdir-p dir)) (print-err "[FAIL] kernel builds: cannot create scratch parent") 1)
+         ((let ((real (sh/realpath-existing dir)))
+            (or (null real) (not (equal (s/split-ws real) (list real)))))
+          (print-err "[FAIL] kernel builds: resolved scratch parent must have no whitespace") 2)
+         ((not (abi/layouts-ok-p "")) 1)
+         (isa-only
+          (let ((tally (run-a64-audit (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2" "-O3"))
+                                     dir (car parsed))))
+            (if (fx= (fails-of tally) 0) 0
+              (progn (print-err (cat "[FAIL] AArch64 ISA audit: " (str (fails-of tally)) " check(s) failed")) 1))))
+         (t (run-cli full dir (car parsed))))))))
+
+;; A worker executes one matrix target; both public modes pin the ABI before any check.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
-  (if (abi/layouts-ok-p "") (run-cli) 1))
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((equal (car args) "--isa-worker") (run-isa-worker (cdr args)))
+      (t (public-cli args)))))

@@ -3,11 +3,12 @@
 
 (module test_speech_host
   (export check-speech-header-constants build-rt-speech-obj build-speech-hosted
-          build-speech-e2e-only run-pass run-pass-ext extract-field
+          run-pass run-pass-ext extract-field
           check-field check-field-ext run-core-checks run-whisper-matrix run-native-no-alien-obj
-          skip-all-native-speech sig-dec-part)
+          skip-all-native-speech sig-dec-part run-host-worker)
 
   (import sh :as sh)
+  (import common.mlm_suite_pool :as pool)
   (import common.mlm_interpose :as ip)
   (import str :as s)
   (import mlm_test_common :as tc)
@@ -193,7 +194,7 @@
             (cons 0 obj)
             (progn (print-err (cat "[FAIL] rt_speech_e2e.o build: " (cat (at r 1) (at r 2)))) (cons 1 "")))))))
 
-  ;; Build the FP environment object and the DotProd and I8MM tier objects plus open_native_{fits,proc}.o; returns list or nil.
+  ;; Build the auxiliary ISA objects (ampk_fenv, ampk_tier_dotprod, ampk_tier_i8mm) plus open_native_{fits,proc}.o; returns list or nil.
   (def- aux-objs ((cc str) (opt str) (extra (list str)) (dir str) (shared str) (tag str)) -> (? (list str)) (!io !fs-ro !exec)
     (let* ((fenv (cat dir (cat "/fenv_" (cat tag ".o"))))
            (dp (cat dir (cat "/dp_" (cat tag ".o"))))
@@ -211,27 +212,59 @@
                 (list dp i8 fenv (tc/counters-path shared) (cat shared "/fenv_hostile.aln-" (tc/host-alien-target) ".o")))
         (progn (print-err (cat "[FAIL] speech aux build " (cat tag (cat ": " (at c2 2))))) nil))))
 
-  ;; The suite pools whole compiler variants, so the compiler driver runs
-  ;; serially within each leg. Keep the existing source/link order and flags.
-  (def build-speech-hosted ((cc str) (opt str) (extra (list str)) (wrap (? str))
-                            (rt-obj str) (dir str) (tag str))
-    -> (pair bool str) (!io !fs-ro !exec)
+  ;; Each build variant keeps its own objects. The pool separately supplies each compiler's TMPDIR.
+  (def- hosted-unit-dir ((dir str) (tag str) (src str)) -> str
+    (sh/path-join (sh/path-join dir (cat "objects-" tag)) (sh/basename src)))
+
+  ;; Submit translation units in link order. Objects outlive this nested pool but remain inside the owning speech leg.
+  (def- hosted-compile-workers ((srcs (list str)) (cc str) (flags (list str)) (dir str) (tag str) (i i64))
+      -> (list pool/Worker) (!io !fs !fs-ro)
+    (if (null srcs) nil
+      (let* ((src (car srcs)) (id (cat "unit-" (str i)))
+             (job-dir (hosted-unit-dir dir tag src)) (obj (sh/path-join job-dir "unit.o")))
+        (if (not (sh/mkdir-p job-dir)) (error (cat "cannot create speech object directory: " job-dir)) nil)
+        (cons (pool/make-worker id (cat tag " " (sh/basename src))
+                (append (list (car (sys-argv)) "--host-worker" "compile" id obj src tag cc) flags) 300000)
+              (hosted-compile-workers (cdr srcs) cc flags dir tag (fx+ i 1))))))
+
+  ;; Collect fresh objects in link order. Missing outputs also fail at the link boundary.
+  (def- hosted-object-paths ((dir str) (tag str) (srcs (list str))) -> (list str)
+    (if (null srcs)
+      nil
+      (cons (sh/path-join (hosted-unit-dir dir tag (car srcs)) "unit.o") (hosted-object-paths dir tag (cdr srcs)))))
+
+  ;; Link only after the compile batch has produced every required object.
+  (def- link-hosted ((cc str) (flags (list str)) (wrap (? str)) (rt-obj str) (dir str) (tag str)
+                     (objs (list str)) (aux (list str))) -> (pair bool str) (!io !fs-ro !exec)
     (let* ((ebin (cat dir "/speech_e2e_" tag))
-           (aux (aux-objs cc opt extra dir (sh/dirname rt-obj) tag))
-           (flags (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra (list "-DAMPK_SPEECH_STRONG=1")))))
            (wsrc (if (null wrap) nil (ip/wrap-inputs wrap dir)))
-           (srcs (hosted-c-srcs))
-           (r (if (null aux) (vec 1 "" "auxiliary objects")
-                (sh/exec-cmd (cons cc (append flags (list rt-obj (car srcs)) wsrc (cdr srcs) aux
-                                              (tc/host-link-libs) (list "-lm" "-o" ebin))) ""))))
+           (lflags (append (tc/host-link-libs) (list "-lm" "-o" ebin)))
+           (inputs (cons rt-obj (cons (car objs) (append wsrc (append (cdr objs) (append aux lflags))))))
+           (r (sh/exec-cmd (cons cc (append flags inputs)) "")))
       (if (and (fx= (at r 0) 0) (fx> (or (sh/file-size ebin) 0) 0))
         (cons t ebin)
         (progn (print-err (cat "[FAIL] speech build " tag ": " (at r 1) (at r 2))) (cons nil "")))))
 
+  ;; Compile in the shared pool, then link only after every worker proves completion and a nonempty object.
+  ;; wrap is the source of the --wrap leaves, or nil to link without them. The outer pool owns dir and all outputs.
+  (def build-speech-hosted ((cc str) (opt str) (extra (list str)) (wrap (? str))
+                            (rt-obj str) (dir str) (tag str) (jobs i64))
+    -> (pair bool str) (!io !fs-ro !fs !exec !actors !try)
+    (let* ((aux (aux-objs cc opt extra dir (sh/dirname rt-obj) tag))
+           (flags (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra (list "-DAMPK_SPEECH_STRONG=1")))))
+           (srcs (hosted-c-srcs)))
+      (if (null aux) (cons nil "")
+        (let* ((workers (hosted-compile-workers srcs cc flags dir tag 0))
+               (counts (pool/run-pool "speech compile" dir jobs (pool/max-deadline-ms) (pool/default-grace-ms)
+                         (lambda ((root str)) workers))))
+          (if (fx= (car counts) 0)
+            (link-hosted cc flags wrap rt-obj dir tag (hosted-object-paths dir tag srcs) aux)
+            (cons nil ""))))))
+
   ;; Build pure-Alien rt_speech_e2e binary alone (for --full opt-level parity): (ok . path).
-  (def build-speech-e2e-only ((cc str) (opt str) (rt-obj str) (dir str) (tag str))
-    -> (pair bool str) (!io !fs-ro !fs !exec)
-    (build-speech-hosted cc opt nil nil rt-obj dir tag))
+  (def- build-speech-e2e-only ((cc str) (opt str) (rt-obj str) (dir str) (tag str) (jobs i64))
+    -> (pair bool str) (!io !fs-ro !fs !exec !actors !try)
+    (build-speech-hosted cc opt nil nil rt-obj dir tag jobs))
 
   ;; Extract token after prefix key= from stdout line.
   (def extract-field ((txt str) (key str)) -> str
@@ -245,16 +278,19 @@
                           ((fx>= sp 0) sp) ((fx>= nl 0) nl) (t (len txt)))))
           (sub txt st end)))))
 
-  ;; Run command expecting rc=0, [PASS] in stdout, no [FAIL] in stdout/stderr, and clean stderr: (ok . trimmed-stdout).
-  (def run-pass ((label str) (argv (list str))) -> (pair bool str) (!io !exec)
-    (let ((r (sh/exec-cmd argv "")))
-      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS]")
+  ;; Validate a result expecting rc=0, [PASS] in stdout, no [FAIL] in stdout/stderr, and clean stderr: (ok . trimmed-stdout).
+  (def- pass-result ((label str) (r (vec any))) -> (pair bool str) !io
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS]")
                (not (s/contains (at r 1) "[FAIL]"))
                (not (s/contains (at r 2) "[FAIL]"))
                (fx= (len (s/trim (at r 2))) 0))
         (cons t (s/trim (at r 1)))
         (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2))))))))
-               (cons nil "")))))
+               (cons nil ""))))
+
+  ;; Run one command with the hosted PASS and stderr checks.
+  (def run-pass ((label str) (argv (list str))) -> (pair bool str) (!io !exec)
+    (pass-result label (sh/exec-cmd argv "")))
 
   ;; Run external tool (qemu/node/bun) expecting rc=0, [PASS] in stdout, and no [FAIL]; tolerates harmless stderr warnings.
   (def run-pass-ext ((label str) (argv (list str))) -> (pair bool str) (!io !exec)
@@ -266,15 +302,18 @@
         (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2))))))))
                (cons nil "")))))
 
-  ;; Run command and assert extracted key= field equals want; returns failures (0 or 1).
-  (def check-field ((label str) (argv (list str)) (key str) (want str)) -> i64 (!io !exec)
-    (let ((r (run-pass label argv)))
-      (if (not (car r))
+  ;; Assert the extracted key= field equals want; returns failures (0 or 1).
+  (def- check-field-result ((label str) (r (pair bool str)) (key str) (want str)) -> i64 !io
+    (if (not (car r))
         1
         (let ((got (extract-field (cdr r) key)))
           (if (and (fx> (len want) 0) (equal got want))
             0
-            (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat key (cat got (cat " != " want))))))) 1))))))
+            (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat key (cat got (cat " != " want))))))) 1)))))
+
+  ;; Run and validate a single hosted signature.
+  (def check-field ((label str) (argv (list str)) (key str) (want str)) -> i64 (!io !exec)
+    (check-field-result label (run-pass label argv) key want))
 
   ;; Run external tool and assert extracted key= field equals want; returns failures (0 or 1).
   (def check-field-ext ((label str) (argv (list str)) (key str) (want str)) -> i64 (!io !exec)
@@ -286,16 +325,69 @@
             0
             (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat key (cat got (cat " != " want))))))) 1))))))
 
-  ;; Run Whisper command asserting sig=want and (when check-hot is true) hot_allocs=0: failures (0 or 1).
-  (def- check-whisper-run ((label str) (argv (list str)) (want str) (check-hot bool)) -> i64 (!io !exec)
-    (let ((r (run-pass label argv)))
-      (cond
+  ;; Check the Whisper sig=want and (when check-hot is true) hot_allocs=0: failures (0 or 1).
+  (def- check-whisper-result ((label str) (r (pair bool str)) (want str) (check-hot bool)) -> i64 !io
+    (cond
         ((not (car r)) 1)
         ((not (and (fx> (len want) 0) (equal (extract-field (cdr r) "sig=") want)))
          (progn (print-err (cat "[FAIL] " (cat label (cat ": sig=" (cat (extract-field (cdr r) "sig=") (cat " != " want)))))) 1))
         ((and check-hot (not (equal (extract-field (cdr r) "hot_allocs=") "0")))
          (progn (print-err (cat "[FAIL] " (cat label (cat ": hot_allocs=" (extract-field (cdr r) "hot_allocs="))))) 1))
-        (t 0))))
+        (t 0)))
+
+
+  ;; Each hosted test has an opaque id and a result file outside the nested pool, inside the suite's owned TMPDIR.
+  (def- hosted-run-workers ((runs (list (pair str (list str)))) (dir str) (i i64)) -> (list pool/Worker) !io
+    (if (null runs) nil
+      (let ((id (cat "run-" (str i))))
+        (cons (pool/make-worker id (car (car runs))
+                (append (list (car (sys-argv)) "--host-worker" "run" id (cat dir "/" id) (car (car runs)))
+                        (cdr (car runs))) 300000)
+              (hosted-run-workers (cdr runs) dir (fx+ i 1))))))
+
+  ;; Read signatures only after the pool has accepted all bound final records. No failed or incomplete pool yields data.
+  (def- hosted-run-results ((runs (list (pair str (list str)))) (dir str) (i i64) (out (map str (pair bool str))))
+      -> (map str (pair bool str)) !fs-ro
+    (if (null runs) out
+      (let ((path (cat dir "/run-" (str i))))
+        (hosted-run-results (cdr runs) dir (fx+ i 1)
+          (put out (car (car runs)) (if (sh/file-p path) (cons t (read-file path)) (cons nil "")))))))
+
+  ;; Run read-only hosted tests with ordered reporting and the enclosing suite's deadline and job budget.
+  (def- hosted-runs ((jobs i64) (runs (list (pair str (list str)))))
+      -> (map str (pair bool str)) (!io !fs !fs-ro !exec !actors !try)
+    (sh/with-temp-dir-in (sh/getenv-or "TMPDIR" "/tmp") "mlm-speech-results"
+      (lambda (dir)
+        (let* ((workers (hosted-run-workers runs dir 0))
+               (counts (pool/run-pool "speech hosted" dir jobs (pool/max-deadline-ms) (pool/default-grace-ms)
+                         (lambda ((root str)) workers))))
+          (if (fx= (car counts) 0) (hosted-run-results runs dir 0 (map)) (map))))))
+
+  ;; Adapt one compiler or hosted command to the canonical final-record protocol, never a shell supervisor.
+  (def run-host-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (if (or (fx< (len args) 5) (not (member (car args) (list "compile" "run")))) 2
+      (let* ((kind (car args)) (id (cadr args)) (path (nth 2 args)) (label (nth 3 args))
+             (rest (cdr (cdr (cdr (cdr args)))))
+             (variant (if (equal kind "compile") (car rest) ""))
+             (name (if (equal kind "compile") (cat variant " " label) label))
+             (argv (if (equal kind "compile") (cdr rest) rest))
+             (r (if (sh/exists-p path) (vec 1 "" "output already exists")
+                  (sh/exec-cmd (if (equal kind "compile") (append argv (list "-c" label "-o" path)) argv) "")))
+             (ok (if (equal kind "compile")
+                   (and (fx= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) "")
+                        (sh/file-p path) (fx> (or (sh/file-size path) 0) 0))
+                   (car (pass-result label r)))))
+        (cond
+          ((and (equal kind "compile") (not ok))
+           (print-err (cat "[FAIL] speech compile " name ": missing object or compiler diagnostics (rc="
+                           (str (at r 0)) "): " (at r 1) (at r 2))))
+          (ok (if (equal kind "run") (write-file path (s/trim (at r 1))) nil)
+              (print (cat "[PASS] speech " kind " " name))))
+        (pool/finish id 0 (if ok 0 1)))))
+
+  ;; An absent result is a failed check, including when the pool exits without writing evidence.
+  (def- hosted-result ((results (map str (pair bool str))) (label str)) -> (pair bool str)
+    (or (get results label) (cons nil "")))
 
   ;; Extract the comma-separated decoded token list (4th colon field) from a Whisper sig string.
   (def sig-dec-part ((sig str)) -> str
@@ -303,11 +395,11 @@
       (if (fx>= (len ps) 4) (at ps 3) "")))
 
   ;; Run --full opt-level parity (-O0, -O3, -Os) on Whisper E2E.
-  (def- run-whisper-opts ((cl str) (rt-obj str) (dir str) (wen str) (wmu str) (s-en str) (s-mu str))
-    -> i64 (!io !fs-ro !fs !exec)
-    (let* ((b0 (build-speech-e2e-only cl "-O0" rt-obj dir "o0"))
-           (b3 (build-speech-e2e-only cl "-O3" rt-obj dir "o3"))
-           (bs (build-speech-e2e-only cl "-Os" rt-obj dir "os")))
+  (def- run-whisper-opts ((cl str) (rt-obj str) (dir str) (wen str) (wmu str) (s-en str) (s-mu str) (jobs i64))
+    -> i64 (!io !fs-ro !fs !exec !actors !try)
+    (let* ((b0 (build-speech-e2e-only cl "-O0" rt-obj dir "o0" jobs))
+           (b3 (build-speech-e2e-only cl "-O3" rt-obj dir "o3" jobs))
+           (bs (build-speech-e2e-only cl "-Os" rt-obj dir "os" jobs)))
       (if (and (car b0) (car b3) (car bs))
         (let ((f (fx+ (check-field "whisper-en -O0" (list (cdr b0) "whisper-e2e" wen "2") "sig=" s-en)
                       (fx+ (check-field "whisper-mu -O3" (list (cdr b3) "whisper-e2e" wmu "2") "sig=" s-mu)
@@ -329,11 +421,22 @@
 
   ;; Run Whisper E2E across threads 1/2/4, GCC, UBSan, CLI usage checks, and (in --full) opt levels; returns (fails . sigs).
   (def run-whisper-matrix ((dir str) (bin str) (ubin str) (gbin str) (has-gcc bool) (full bool) (cl str)
-                           (rt-obj str) (audited bool)) -> (pair i64 (list str)) (!io !fs !fs-ro !exec)
+                           (rt-obj str) (audited bool) (jobs i64)) -> (pair i64 (list str)) (!io !fs !fs-ro !exec !actors !try)
     (let* ((wen (cat dir "/whisper_en_f16kv.ampk"))
            (wmu (cat dir "/whisper_multi_q8kv.ampk"))
-           (r-en (run-pass "whisper-en ref" (list bin "whisper-e2e" wen "1")))
-           (r-mu (run-pass "whisper-multi ref" (list bin "whisper-e2e" wmu "1")))
+           (runs (hosted-runs jobs
+                   (append (list (cons "whisper-en ref" (list bin "whisper-e2e" wen "1"))
+                                 (cons "whisper-multi ref" (list bin "whisper-e2e" wmu "1"))
+                                 (cons "whisper-en t=2" (list bin "whisper-e2e" wen "2"))
+                                 (cons "whisper-en t=4" (list bin "whisper-e2e" wen "4"))
+                                 (cons "whisper-mu t=2" (list bin "whisper-e2e" wmu "2"))
+                                 (cons "whisper-mu t=4" (list bin "whisper-e2e" wmu "4"))
+                                 (cons "whisper-en ubsan" (list ubin "whisper-e2e" wen "2"))
+                                 (cons "whisper-mu ubsan" (list ubin "whisper-e2e" wmu "2")))
+                           (if has-gcc (list (cons "whisper-en gcc" (list gbin "whisper-e2e" wen "2"))
+                                             (cons "whisper-mu gcc" (list gbin "whisper-e2e" wmu "2"))) nil))))
+           (r-en (hosted-result runs "whisper-en ref"))
+           (r-mu (hosted-result runs "whisper-multi ref"))
            (s-en (if (car r-en) (extract-field (cdr r-en) "sig=") ""))
            (f-en (if (car r-en) (extract-field (cdr r-en) "fnv=") ""))
            (s-mu (if (car r-mu) (extract-field (cdr r-mu) "sig=") ""))
@@ -341,17 +444,18 @@
            (hot-ok (or (not audited) (and (equal (extract-field (cdr r-en) "hot_allocs=") "0")
                                            (equal (extract-field (cdr r-mu) "hot_allocs=") "0"))))
            (_h (if hot-ok nil (print-err "[FAIL] speech Whisper hot interval: encode/prefill/decode allocated or unchecked")))
-           (f0 (fx+ (fx+ (check-golden "whisper-en" s-en (whisper-en-sig)) (check-golden "whisper-mu" s-mu (whisper-mu-sig)))
-                    (if hot-ok 0 1)))
-           (f1 (fx+ (check-whisper-run "whisper-en t=2" (list bin "whisper-e2e" wen "2") s-en audited)
-                    (fx+ (check-whisper-run "whisper-en t=4" (list bin "whisper-e2e" wen "4") s-en audited)
-                         (fx+ (check-whisper-run "whisper-mu t=2" (list bin "whisper-e2e" wmu "2") s-mu audited)
-                              (fx+ (check-whisper-run "whisper-mu t=4" (list bin "whisper-e2e" wmu "4") s-mu audited)
-                                   (fx+ (check-whisper-run "whisper-en ubsan" (list ubin "whisper-e2e" wen "2") s-en nil)
-                                        (check-whisper-run "whisper-mu ubsan" (list ubin "whisper-e2e" wmu "2") s-mu nil)))))))
+           (f0 (tc/add-results
+                 (fx+ (fx+ (if (car r-en) 0 1) (if (car r-mu) 0 1)) (if hot-ok 0 1))
+                 (fx+ (check-golden "whisper-en" s-en (whisper-en-sig)) (check-golden "whisper-mu" s-mu (whisper-mu-sig)))))
+           (f1 (fx+ (check-whisper-result "whisper-en t=2" (hosted-result runs "whisper-en t=2") s-en audited)
+                    (fx+ (check-whisper-result "whisper-en t=4" (hosted-result runs "whisper-en t=4") s-en audited)
+                         (fx+ (check-whisper-result "whisper-mu t=2" (hosted-result runs "whisper-mu t=2") s-mu audited)
+                              (fx+ (check-whisper-result "whisper-mu t=4" (hosted-result runs "whisper-mu t=4") s-mu audited)
+                                   (fx+ (check-whisper-result "whisper-en ubsan" (hosted-result runs "whisper-en ubsan") s-en nil)
+                                        (check-whisper-result "whisper-mu ubsan" (hosted-result runs "whisper-mu ubsan") s-mu nil)))))))
            (f2 (if has-gcc
-                 (fx+ (check-whisper-run "whisper-en gcc" (list gbin "whisper-e2e" wen "2") s-en nil)
-                      (check-whisper-run "whisper-mu gcc" (list gbin "whisper-e2e" wmu "2") s-mu nil))
+                 (fx+ (check-whisper-result "whisper-en gcc" (hosted-result runs "whisper-en gcc") s-en nil)
+                      (check-whisper-result "whisper-mu gcc" (hosted-result runs "whisper-mu gcc") s-mu nil))
                  (tc/skip "speech GCC-O2 parity: gcc not found")))
            (r-u (sh/exec-cmd (list bin) ""))
            (r-t0 (sh/exec-cmd (list bin "whisper-e2e" wen "0") ""))
@@ -399,8 +503,8 @@
                                                        "/" (str (at r-ws6 0)) "/" (str (at r-wsm 0)) "/" (str (at r-wsd 0))
                                                        "/" (str (at r-wsa4 0)) "/" (str (at r-wsnt 0)))))
                         1))))
-           (f3 (if full (run-whisper-opts cl rt-obj dir wen wmu s-en s-mu) 0))
-           (tot (fx+ f0 (fx+ f1 (fx+ f2 (fx+ fu f3))))))
+           (f3 (if full (run-whisper-opts cl rt-obj dir wen wmu s-en s-mu jobs) 0))
+           (tot (tc/add-results (fx+ f0 f1) (tc/add-results f2 (tc/add-results fu f3)))))
       (if (fx= (tc/fails-of tot) 0)
         (print (cat "[PASS] speech Whisper E2E parity: English-only (" (cat s-en (cat ") and multilingual (" (cat s-mu (cat ") bit-exact across threads 1/2/4, P>1 prefill==append (incl. forced timestamps), startofprev, mid-header reset, vad_step UNSUPPORTED, Clang/GCC and UBSan" (if audited ", 0 hot allocs on encode+decode" "")))))))
         nil)
@@ -511,8 +615,8 @@
   ;; Run diff-ops (plus negative/FIFO/hostile-bounds/0xA5-poison-canary checks), whisper-state, and vad-e2e across Clang -O2, GCC -O2, and UBSan.
   ;; gap is the reason why ebin has no allocation audit, or nil.
   (def run-core-checks ((dir str) (ebin str) (eubin str) (egbin str)
-                        (has-gcc bool) (gap (? str)) (cl str) (rt-obj str) (whisper-s str) (ops str))
-    -> (pair i64 (pair str str)) (!io !fs !fs-ro !exec)
+                        (has-gcc bool) (gap (? str)) (cl str) (rt-obj str) (whisper-s str) (ops str) (jobs i64))
+    -> (pair i64 (pair str str)) (!io !fs !fs-ro !exec !actors !try)
     (let* ((dv (cat dir "/diff_vectors.txt"))
            (leaf (run-pass "speech direct leaf ABI" (list ebin "leaf-checks")))
            (_leaf (if (car leaf) (print (cdr leaf)) nil))
@@ -527,18 +631,25 @@
                           (cat dir "/bad_wmeta_1.ampk") (cat dir "/bad_wmeta_2.ampk") (cat dir "/bad_wmeta_3.ampk")
                           (cat dir "/bad_wmeta_4.ampk") (cat dir "/bad_wmeta_5.ampk") (cat dir "/bad_wmeta_6.ampk")
                           (cat dir "/bad_wmeta_7.ampk")))
-           (rs1 (run-pass "whisper-state clang" (cons ebin st-args)))
-           (rs2 (run-pass "whisper-state ubsan" (cons eubin st-args)))
-           (_p2 (if (and (car rs1) (car rs2)) (print (cdr rs1)) nil))
            (vb (cat dir "/vad_biased.ampk")) (vu (cat dir "/vad_unbiased.ampk")) (vo (cat dir "/vad_ovf.ampk"))
-           (rv1 (run-pass "vad-e2e clang" (list ebin "vad-e2e" vb vu vo "1000" (if (null gap) "1" "0"))))
+           (vad (list "vad-e2e" vb vu vo "1000"))
+           (runs (hosted-runs jobs
+                   (append (list (cons "whisper-state clang" (cons ebin st-args))
+                                 (cons "whisper-state ubsan" (cons eubin st-args))
+                                 (cons "vad-e2e clang" (cons ebin (append vad (list (if (null gap) "1" "0")))))
+                                 (cons "vad-e2e ubsan" (cons eubin (append vad (list "0")))))
+                           (if has-gcc (list (cons "vad-e2e gcc" (cons egbin (append vad (list "0"))))) nil))))
+           (rs1 (hosted-result runs "whisper-state clang"))
+           (rs2 (hosted-result runs "whisper-state ubsan"))
+           (_p2 (if (and (car rs1) (car rs2)) (print (cdr rs1)) nil))
+           (rv1 (hosted-result runs "vad-e2e clang"))
            (vsig (if (car rv1) (extract-field (cdr rv1) "sig=") ""))
            (v100 (if (car rv1) (extract-field (cdr rv1) "v100=") ""))
            (vfnv (if (car rv1) (extract-field (cdr rv1) "fnv100=") ""))
            (vhot-ok (or (not (null gap)) (equal (extract-field (cdr rv1) "hot_allocs=") "0")))
            (_vh (if vhot-ok nil (print-err "[FAIL] speech VAD hot interval: hot_allocs != 0")))
-           (fv2 (check-field "vad-e2e ubsan" (list eubin "vad-e2e" vb vu vo "1000" "0") "sig=" vsig))
-           (fv3 (if has-gcc (check-field "vad-e2e gcc" (list egbin "vad-e2e" vb vu vo "1000" "0") "sig=" vsig) 0))
+           (fv2 (check-field-result "vad-e2e ubsan" (hosted-result runs "vad-e2e ubsan") "sig=" vsig))
+           (fv3 (if has-gcc (check-field-result "vad-e2e gcc" (hosted-result runs "vad-e2e gcc") "sig=" vsig) 0))
            (sk-alloc (if (null gap) 0 (tc/skip (cat "speech VAD and Whisper zero-alloc: " gap))))
            (fails (fx+ (fx+ (fx+ fneg fpoi) (fx+ (if (car rd1) 0 1) (fx+ (if (car rd2) 0 1) (if (car rd3) 0 1))))
                        (fx+ (fx+ (if (car rs1) 0 1) (if (car rs2) 0 1))
@@ -547,7 +658,7 @@
         (print (cat "[PASS] speech Silero VAD E2E: 1000 steps + reset repeatability, biased/unbiased LSTM, failed-step state preservation"
                     (cat (if (null gap) ", 0 hot allocs" "") (cat " (sig=" (cat vsig ")")))))
         nil)
-      (cons (fx+ fails sk-alloc) (cons v100 vfnv))))
+      (cons (tc/add-results fails sk-alloc) (cons v100 vfnv))))
 
   ;; Emit explicit [SKIP] lines for every native/cross-target speech family when no host C compiler is installed.
   (def skip-all-native-speech () -> i64 !io
