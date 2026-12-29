@@ -66,32 +66,13 @@
       ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
       (t nil))))
 
-;; Extracts RT_CUDA_PLAN_RECSYS_PTX with a libc-only C program (RT_CUDA_PLAN_OPS_PTX_ONLY).
+;; Extracts RT_CUDA_PLAN_RECSYS_PTX via the pure-Alien extractor (zero embedded C).
 (def- extract-ptx! ((cc str) (dir str) (out str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
-         (pdir (sh/realpath dir))
-         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                          (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
-                                "--out-dir" pdir "--only" "plan-ops") ""))
-         (_ov (check (cat "emit plan-ops PTX overlay: " (at ov 2)) (fx= 0 (at ov 0))))
-         (src (sh/path-join pdir "ptx_extract.c"))
-         (bin (sh/path-join pdir "ptx_extract"))
-         (_w (sh/write-atomic src (cat "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n#include \"rt_common.h\"\n"
-                                       "#include <stdio.h>\n#include \"rt_cuda_plan_ops.h\"\n"
-                                       "int main(void) { fputs(RT_CUDA_PLAN_RECSYS_PTX, stdout); return 0; }\n")
-                              384))
-         (w2c (rb/emit-ptx-overlays-into "." pdir "common"))
-         (_w2c (check (cat "build common leaf: " (str (cdr w2c))) (eq (car w2c) 'ok)))
-         (w9c (rb/emit-ptx-overlays-into "." pdir "w9c"))
-         (_w9c (check (cat "build w9c leaf: " (str (cdr w9c))) (eq (car w9c) 'ok)))
-         (b (sh/exec-cmd (append (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                       (cat "-I" pdir) "-Iext/ml" src)
-                                 (append (cdr w2c) (append (cdr w9c) (list "-o" bin "-lm")))) ""))
-         (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
-         (r (sh/exec-cmd (list bin) ""))
-         (_r (check "run PTX extractor" (fx= 0 (at r 0))))
-         (_o (sh/write-atomic out (at r 1) 384)))
-    (at r 1)))
+         (r (sh/exec-cmd (list ar "--lib-dir" "lib" "--lib-dir" "tools/scripts/ptx"
+                               "tests/ml/w31_pure_drivers/plan_recsys_ptx.aln" cc dir out) ""))
+         (_r (check (cat "extract plan_recsys PTX: " (at r 2)) (fx= 0 (at r 0)))))
+    (read-file out)))
 
 ;; Runs ptxas -v for one target and checks every kernel reports 0 spill bytes. An optional target [SKIP]s only when this
 ;; ptxas does not know it ("is not defined for option 'gpu-name'"); any other ptxas failure fails the gate.

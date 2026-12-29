@@ -1,0 +1,23 @@
+;;; tests/ml/w31_pure_drivers/c_macro_val.aln -- Prints the integer value of a C header macro
+;;; via `cc -E -dM` and c_macros.aln (zero embedded C).
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers
+;;;          c_macro_val.aln <cc> <header> <macro-name>
+
+(import c_macros :as cm)
+(import sh :as sh)
+(import str :as s)
+
+;; Resolves macro-name from header using cc -E -dM and prints its decimal integer value.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv)))
+         (_argc (if (fx= (length av) 3) t (error "usage: c_macro_val.aln <cc> <header> <macro-name>")))
+         (cc (nth 0 av))
+         (hdr (nth 1 av))
+         (name (nth 2 av))
+         (pp (sh/exec-cmd (list cc "-E" "-dM" "-include" hdr "-x" "c" "/dev/null") ""))
+         (_ok (if (fx= (at pp 0) 0) t (error (cat "c_macro_val preprocess failed: " (at pp 2)))))
+         (macros (cm/read-macros (s/split-lines (at pp 1)) (map)))
+         (val (cm/macro-int macros (lambda ((_n str)) -> (? int) nil) name)))
+    (if (null val)
+      (error (cat "c_macro_val: macro " name " in <" hdr "> did not evaluate to an integer"))
+      (progn (print (str val)) 0))))
