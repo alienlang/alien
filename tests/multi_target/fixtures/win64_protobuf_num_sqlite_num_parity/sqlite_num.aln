@@ -1,0 +1,75 @@
+(import store.sqlite_num :as num)
+(import store.sqlite_record :as r)
+(import str :as s)
+
+;; Distinguish numerify's integer and real results without decimal rendering.
+(def- number-tag ((value r/SqliteValue)) -> str
+  (match value
+    ((r/SqlInt n) (cat "int:" (str n)))
+    ((r/SqlReal x) (cat "real:" (str (f64->bits x))))
+    (_ "unexpected-type")))
+
+;; Record both scanner result codes, exact integer output and binary64 bits.
+(def- parse-row ((label str) (text str)) -> i64 !io
+  (bind ((x f64) (frc i64)) (num/atof text)
+    (bind ((n int) (irc i64)) (num/atoi64 text)
+      (print (cat label "=" (str frc) ":" (str (f64->bits x)) ":" (str irc) ":" (str n) ":"
+             (number-tag (num/numerify-text text))))
+      0)))
+
+;; Show the formatted result independently of numeric-prefix scanning.
+(def- format-rows ((xs (list f64)) (i i64)) -> i64 !io
+  (if (null xs) 0
+    (progn (print (cat "format-" (str i) "=" (num/fmt15 (car xs))))
+           (format-rows (cdr xs) (fx+ i 1)))))
+
+;; Keep the scanner's neighboring limits in the same input context.
+(def- parse-rows () -> i64 !io
+  (parse-row "empty" "")
+  (parse-row "whitespace" " \t\n\r")
+  (parse-row "no-digits" "abc")
+  (parse-row "sign-only" "+")
+  (parse-row "dot-only" ".")
+  (parse-row "plain" "37")
+  (parse-row "spaces-and-sign" " \t+0037\r\n")
+  (parse-row "negative-zero" "-0")
+  (parse-row "integer-junk" "37x")
+  (parse-row "fraction" "-37.625")
+  (parse-row "leading-dot" "-.625")
+  (parse-row "trailing-dot" "37.")
+  (parse-row "fraction-junk" "-37.625x")
+  (parse-row "exponent" "37e+2")
+  (parse-row "capital-exponent" "37E-2")
+  (parse-row "fraction-exp" "37.625e-2")
+  (parse-row "exponent-junk" "37e+2x")
+  (parse-row "bare-exp" "37e")
+  (parse-row "bare-fraction-exp" "37.625e+")
+  (parse-row "min-under" "-9223372036854775809")
+  (parse-row "min-exact" "-9223372036854775808")
+  (parse-row "min-over" "-9223372036854775807")
+  (parse-row "max-under" "9223372036854775806")
+  (parse-row "max-exact" "9223372036854775807")
+  (parse-row "max-over" "9223372036854775808")
+  (parse-row "max-over-two" "9223372036854775809")
+  (parse-row "long-digits" (cat "19" (s/repeat "0" 40) "7"))
+  (parse-row "leading-zero-run" (cat "-" (s/repeat "0" 52) "3087"))
+  (parse-row "exponent-zero-run" (cat "-2.5e-" (s/repeat "0" 44) "2"))
+  (parse-row "underflow" "-2.5e-100000")
+  (parse-row "overflow" "2.5e100000")
+  (parse-row "real-int-under" "-2251799813685249.0")
+  (parse-row "real-int-min" "-2251799813685248.0")
+  (parse-row "real-int-min-inside" "-2251799813685247.0")
+  (parse-row "real-int-max-inside" "2251799813685247.0")
+  (parse-row "real-int-max" "2251799813685248.0")
+  (parse-row "real-int-over" "2251799813685249.0"))
+
+;; Probe exponent switch points after rounding, plus zero, infinity and fractions.
+(def xa-cli-main () -> i64 !io
+  (parse-rows)
+  (format-rows
+    (list 0.0 -0.0 1.0 -17.5 0.375 0.000001 0.00001 0.0001 0.001 0.01
+          1e12 1e13 1e14 1e15 1e16 -1e-5 -1e-4 -1e14 -1e15
+          9.999999999999996e-5 9.999999999999996 1.125e-42 -1.234567812345678e158
+          (f64/ 1.0 0.0) (f64/ -1.0 0.0)) 0)
+  (print "complete")
+  0)
