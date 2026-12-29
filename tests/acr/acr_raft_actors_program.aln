@@ -342,6 +342,7 @@
     (ck/check "a leader stays when its store refuses writes for another reason" (eq (role-after (list "the log is full" "store timeout")) 'leader))
     (ck/check "a leader without a log leaves its office" (eq (role-after (list closed)) 'follower))
     (ck/check "also when the store says something else after that" (eq (role-after (list closed "store timeout" "an entry is too long")) 'follower))
+    (ck/check "also when the store says the same again" (eq (role-after (list closed closed)) 'follower))
     (ck/check "also when it has said something else before" (eq (role-after (list "store timeout" closed)) 'follower))))
 
 ;; Entry point: k schedules of len0 steps on n replicas, which reach at least the totals least, and the single cases.
