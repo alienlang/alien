@@ -1,0 +1,208 @@
+(import socks5_checked :as s5)
+(import parity_buffers :as b)
+(import str :as s)
+
+;; Build a raw byte buffer from a list of byte values with prefix/suffix canaries.
+(def- pack-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+  (if (null xs) out
+    (pack-loop (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+;; Return "#?!" + payload + "z9" as a raw byte vector.
+(def- wrap ((xs (list i64))) -> !u8-vec
+  (let ((n (len xs)))
+    (pack-loop (u8-vec-make (fx+ n 5) 0) (append (list 35 63 33) (append xs (list 122 57))) 0)))
+
+;; Validate any packet kind over a nonzero slice and emit rc, error offset, and meta slots.
+(def- val-row ((name str) (xs (list i64)) (kind i64) (flags i64) (cap i64)) -> any !io
+  (let* ((n (len xs))
+         (src (wrap xs))
+         (meta (s5/socks5-validate-into src 3 (fx+ 3 n) kind flags cap (i64-vec-make 15 88)))
+         (err (s5/socks5-error-offset src 3 (fx+ 3 n) kind flags cap)))
+    (print (cat name "=" (b/meta-image meta) ":" (str (s5/socks5-meta-rc meta)) ":" (str err)))))
+
+;; Check greeting-specific validate and has-method? on the same nonzero slice.
+(def- greet-row ((name str) (xs (list i64)) (flags i64) (cap i64) (probe i64)) -> any !io
+  (let* ((n (len xs))
+         (src (wrap xs))
+         (rc (s5/socks5-greeting-validate src 3 (fx+ 3 n) flags cap))
+         (has (s5/socks5-greeting-has-method? src 3 (fx+ 3 n) probe))
+         (err (s5/socks5-error-offset src 3 (fx+ 3 n) 1 flags cap)))
+    (print (cat name "=" (str rc) ":" (b/flag has) ":" (str err)))))
+
+;; Check method-select and auth-reply validators.
+(def- two-row ((name str) (xs (list i64)) (kind i64) (flags i64) (cap i64)) -> any !io
+  (let* ((n (len xs))
+         (src (wrap xs))
+         (rc (if (fx= kind 2)
+               (s5/socks5-method-select-validate src 3 (fx+ 3 n) flags cap)
+               (s5/socks5-auth-reply-validate src 3 (fx+ 3 n) flags cap)))
+         (meta (s5/socks5-validate-into src 3 (fx+ 3 n) kind flags cap (i64-vec-make 15 88)))
+         (err (s5/socks5-error-offset src 3 (fx+ 3 n) kind flags cap)))
+    (print (cat name "=" (str rc) ":" (b/meta-image meta) ":" (str err)))))
+
+;; Check request and reply public validators alongside metadata and error offset.
+(def- relay-row ((name str) (xs (list i64)) (kind i64) (flags i64) (cap i64)) -> any !io
+  (let* ((n (len xs))
+         (src (wrap xs))
+         (rc (if (fx= kind 5)
+               (s5/socks5-request-validate src 3 (fx+ 3 n) flags cap)
+               (s5/socks5-reply-validate src 3 (fx+ 3 n) flags cap)))
+         (meta (s5/socks5-validate-into src 3 (fx+ 3 n) kind flags cap (i64-vec-make 15 88)))
+         (err (s5/socks5-error-offset src 3 (fx+ 3 n) kind flags cap)))
+    (print (cat name "=" (str rc) ":" (b/meta-image meta) ":" (str err)))))
+
+;; Check request/reply/udp validate and emitter check/into with sentinel bytes.
+(def- req-emit-row ((name str) (addr (list i64)) (atyp i64) (port i64) (cmd i64) (flags i64)
+                    (dlen i64) (wp i64)) -> any !io
+  (let* ((n (len addr))
+         (src (wrap addr))
+         (chk (s5/socks5-request-check src 3 (fx+ 3 n) atyp port cmd flags wp dlen))
+         (dst (s5/socks5-request-into src 3 (fx+ 3 n) atyp port cmd flags (u8-vec-make dlen 195) wp dlen)))
+    (print (cat name "=" (str chk) ":" (b/byte-image dst)))))
+
+;; Check reply emitter check/into with sentinel bytes.
+(def- rep-emit-row ((name str) (addr (list i64)) (atyp i64) (port i64) (rep i64) (flags i64)
+                    (dlen i64) (wp i64)) -> any !io
+  (let* ((n (len addr))
+         (src (wrap addr))
+         (chk (s5/socks5-reply-check src 3 (fx+ 3 n) atyp port rep flags wp dlen))
+         (dst (s5/socks5-reply-into src 3 (fx+ 3 n) atyp port rep flags (u8-vec-make dlen 195) wp dlen)))
+    (print (cat name "=" (str chk) ":" (b/byte-image dst)))))
+
+;; Check greeting/select/auth-reply emitters.
+(def- greet-emit-row ((name str) (ms (list i64)) (flags i64) (dlen i64) (wp i64)) -> any !io
+  (let* ((n (len ms))
+         (src (wrap ms))
+         (chk (s5/socks5-greeting-check src 3 (fx+ 3 n) flags wp dlen))
+         (dst (s5/socks5-greeting-into src 3 (fx+ 3 n) flags (u8-vec-make dlen 195) wp dlen)))
+    (print (cat name "=" (str chk) ":" (b/byte-image dst)))))
+
+;; Check auth-req emitter.
+(def- auth-emit-row ((name str) (u (list i64)) (p (list i64)) (flags i64) (dlen i64) (wp i64)) -> any !io
+  (let* ((un (len u)) (pn (len p))
+         (usrc (wrap u)) (psrc (wrap p))
+         (chk (s5/socks5-auth-req-check usrc 3 (fx+ 3 un) psrc 3 (fx+ 3 pn) flags wp dlen))
+         (dst (s5/socks5-auth-req-into usrc 3 (fx+ 3 un) psrc 3 (fx+ 3 pn) flags (u8-vec-make dlen 195) wp dlen)))
+    (print (cat name "=" (str chk) ":" (b/byte-image dst)))))
+
+;; Check UDP emitter.
+(def- udp-emit-row ((name str) (addr (list i64)) (atyp i64) (port i64) (frag i64) (data (list i64))
+                    (flags i64) (dlen i64) (wp i64)) -> any !io
+  (let* ((an (len addr)) (dn (len data))
+         (asrc (wrap addr)) (dsrc (wrap data))
+         (chk (s5/socks5-udp-check asrc 3 (fx+ 3 an) atyp port frag dsrc 3 (fx+ 3 dn) flags wp dlen))
+         (dst (s5/socks5-udp-into asrc 3 (fx+ 3 an) atyp port frag dsrc 3 (fx+ 3 dn) flags (u8-vec-make dlen 195) wp dlen)))
+    (print (cat name "=" (str chk) ":" (b/byte-image dst)))))
+
+;; Repeat one byte value n times.
+(def- rep-byte ((v i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-byte v (fx- n 1) (cons v acc))))
+
+;; Build a SOCKS5 domain-name relay frame: [v, code, rsv, 3, dlen, ...domain, hi, lo].
+(def- domain-frame ((ver i64) (code i64) (rsv i64) (dom (list i64)) (port i64)) -> (list i64)
+  (append (list ver code rsv 3 (len dom)) (append dom (list (fx/ port 256) (fxmod port 256)))))
+
+;; Run socks5_checked parity rows across all seven packet kinds and emitters.
+(def xa-cli-main () -> i64 !io
+  (greet-row "greet-flags-m1" (list 5 1 0) -1 10 0)
+  (greet-row "greet-flags-0" (list 5 1 0) 0 10 0)
+  (greet-row "greet-flags-255" (list 5 1 0) 255 10 0)
+  (greet-row "greet-flags-256" (list 5 1 0) 256 10 0)
+  (greet-row "greet-empty" nil 0 10 0)
+  (greet-row "greet-ver-4" (list 4 1 0) 0 10 0)
+  (greet-row "greet-zero-n" (list 5 0) 0 10 0)
+  (greet-row "greet-trunc" (list 5 2 0) 0 10 0)
+  (greet-row "greet-trunc-dup" (list 5 5 7 7) 1 10 7)
+  (greet-row "greet-trail" (list 5 1 0 2) 0 10 0)
+  (greet-row "greet-cap-exact" (list 5 2 0 2) 0 4 2)
+  (greet-row "greet-cap-short" (list 5 2 0 2) 0 3 2)
+  (greet-row "greet-dup-g0" (list 5 3 0 51 0) 1 10 51)
+  (greet-row "greet-dup-g1" (list 5 3 52 103 52) 1 10 103)
+  (greet-row "greet-dup-g4" (list 5 3 208 255 255) 1 10 255)
+  (greet-row "greet-uniq-5groups" (list 5 10 0 51 52 103 104 155 156 207 208 255) 1 20 156)
+  (greet-row "greet-dup-allowed" (list 5 2 7 7) 0 10 7)
+  (greet-row "greet-has-miss" (list 5 2 0 2) 0 10 9)
+  (greet-row "greet-has-oob" (list 5 1 0) 0 10 256)
+  (two-row "select-ok-ff" (list 5 255) 2 0 10)
+  (two-row "select-bad-ver" (list 4 0) 2 0 10)
+  (two-row "select-trail" (list 5 0 1) 2 0 10)
+  (two-row "auth-rep-ok" (list 1 255) 4 0 10)
+  (two-row "auth-rep-bad-ver" (list 5 0) 4 0 10)
+  (val-row "auth-req-ok" (list 1 2 97 98 2 99 100) 3 0 20)
+  (val-row "auth-req-empty-u-off" (list 1 0 1 99) 3 0 20)
+  (val-row "auth-req-empty-u-on" (list 1 0 1 99) 3 2 20)
+  (val-row "auth-req-empty-p" (list 1 1 97 0) 3 2 20)
+  (val-row "auth-req-trunc-nul" (list 1 5 0 97) 3 8 20)
+  (val-row "auth-req-nul-off" (list 1 2 97 0 1 98) 3 0 20)
+  (val-row "auth-req-nul-on" (list 1 2 97 0 1 98) 3 8 20)
+  (val-row "auth-req-utf8-ok" (list 1 4 240 159 152 128 1 120) 3 4 20)
+  (val-row "auth-req-utf8-surrogate" (list 1 3 237 160 128 1 120) 3 4 20)
+  (val-row "auth-req-utf8-overlong" (list 1 2 192 175 1 120) 3 4 20)
+  (val-row "auth-req-utf8-high" (list 1 4 244 144 128 128 1 120) 3 4 20)
+  (val-row "auth-req-trail" (list 1 1 97 1 98 99) 3 0 20)
+  (relay-row "req-cmd-0" (list 5 0 0 1 127 0 0 1 0 80) 5 0 20)
+  (relay-row "req-cmd-1" (list 5 1 0 1 127 0 0 1 0 80) 5 0 20)
+  (relay-row "req-cmd-2" (list 5 2 0 1 127 0 0 1 1 187) 5 0 20)
+  (relay-row "req-cmd-3" (list 5 3 0 1 127 0 0 1 255 255) 5 0 20)
+  (relay-row "req-cmd-4" (list 5 4 0 1 127 0 0 1 0 80) 5 0 20)
+  (relay-row "req-port0-connect-off" (list 5 1 0 1 127 0 0 1 0 0) 5 0 20)
+  (relay-row "req-port0-connect-on" (list 5 1 0 1 127 0 0 1 0 0) 5 64 20)
+  (relay-row "req-port0-bind-on" (list 5 2 0 1 127 0 0 1 0 0) 5 64 20)
+  (relay-row "req-bad-rsv" (list 5 1 1 1 127 0 0 1 0 80) 5 0 20)
+  (relay-row "req-bad-atyp" (list 5 1 0 2 127 0 0 1 0 80) 5 0 20)
+  (relay-row "req-ipv6-ok" (list 5 1 0 4 32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 1 0 80) 5 0 30)
+  (relay-row "req-dom-zero" (list 5 1 0 3 0 0 80) 5 0 20)
+  (relay-row "req-dom-opaque" (domain-frame 5 1 0 (list 95 45 46) 80) 5 0 20)
+  (relay-row "req-dom-dns-ok" (domain-frame 5 1 0 (list 97 45 49 46 98 122) 443) 5 16 30)
+  (relay-row "req-dom-label-63" (domain-frame 5 1 0 (rep-byte 97 63 nil) 443) 5 16 80)
+  (relay-row "req-dom-label-64" (domain-frame 5 1 0 (rep-byte 97 64 nil) 443) 5 16 80)
+  (relay-row "req-dom-hyph-63" (domain-frame 5 1 0 (append (rep-byte 97 61 nil) (list 45 98)) 443) 5 16 80)
+  (relay-row "req-dom-hyph-64" (domain-frame 5 1 0 (append (rep-byte 97 62 nil) (list 45 98)) 443) 5 16 80)
+  (relay-row "req-dom-254" (domain-frame 5 1 0
+    (append (rep-byte 97 63 nil) (append (list 46)
+    (append (rep-byte 98 63 nil) (append (list 46)
+    (append (rep-byte 99 63 nil) (append (list 46) (rep-byte 100 62 nil))))))) 443) 5 16 270)
+  (relay-row "req-dom-255" (domain-frame 5 1 0
+    (append (rep-byte 97 63 nil) (append (list 46)
+    (append (rep-byte 98 63 nil) (append (list 46)
+    (append (rep-byte 99 63 nil) (append (list 46) (rep-byte 100 63 nil))))))) 443) 5 16 270)
+  (relay-row "req-dom-lead-hyphen" (domain-frame 5 1 0 (list 45 97) 80) 5 16 20)
+  (relay-row "req-dom-trail-hyphen" (domain-frame 5 1 0 (list 97 45) 80) 5 16 20)
+  (relay-row "req-dom-trail-dot" (domain-frame 5 1 0 (list 97 46) 80) 5 16 20)
+  (relay-row "req-dom-empty-label" (domain-frame 5 1 0 (list 97 46 46 98) 80) 5 16 20)
+  (relay-row "req-dom-underscore" (domain-frame 5 1 0 (list 97 95 98) 80) 5 16 20)
+  (relay-row "req-trail" (list 5 1 0 1 127 0 0 1 0 80 99) 5 0 20)
+  (relay-row "rep-code-0" (list 5 0 0 1 127 0 0 1 0 80) 6 0 20)
+  (relay-row "rep-code-8" (list 5 8 0 1 127 0 0 1 0 80) 6 0 20)
+  (relay-row "rep-code-9-off" (list 5 9 0 1 127 0 0 1 0 80) 6 0 20)
+  (relay-row "rep-code-9-on" (list 5 9 0 1 127 0 0 1 0 80) 6 32 20)
+  (relay-row "rep-code-255-on" (list 5 255 0 1 127 0 0 1 0 80) 6 32 20)
+  (val-row "udp-ok-frag0" (list 0 0 0 1 10 0 0 1 0 53 222 173 190 239) 7 0 30)
+  (val-row "udp-frag1-off" (list 0 0 1 1 10 0 0 1 0 53 1) 7 0 30)
+  (val-row "udp-frag1-on" (list 0 0 1 1 10 0 0 1 0 53 1) 7 128 30)
+  (val-row "udp-bad-rsv0" (list 1 0 0 1 10 0 0 1 0 53) 7 0 30)
+  (val-row "udp-bad-rsv1" (list 0 1 0 1 10 0 0 1 0 53) 7 0 30)
+  (greet-emit-row "emit-greet-exact" (list 0 2) 1 6 2)
+  (greet-emit-row "emit-greet-short" (list 0 2) 1 5 2)
+  (greet-emit-row "emit-greet-dup" (list 7 7) 1 8 2)
+  (auth-emit-row "emit-auth-exact" (list 97) (list 98 99) 0 8 2)
+  (auth-emit-row "emit-auth-short" (list 97) (list 98 99) 0 7 2)
+  (req-emit-row "emit-req-exact" (list 127 0 0 1) 1 443 1 64 12 2)
+  (req-emit-row "emit-req-short" (list 127 0 0 1) 1 443 1 64 11 2)
+  (req-emit-row "emit-req-cmd4" (list 127 0 0 1) 1 443 4 0 14 2)
+  (rep-emit-row "emit-rep-8" (list 127 0 0 1) 1 80 8 0 12 2)
+  (rep-emit-row "emit-rep-9-off" (list 127 0 0 1) 1 80 9 0 12 2)
+  (rep-emit-row "emit-rep-9-on" (list 127 0 0 1) 1 80 9 32 12 2)
+  (udp-emit-row "emit-udp-exact" (list 10 0 0 1) 1 53 0 (list 1 2 3) 0 15 2)
+  (udp-emit-row "emit-udp-short" (list 10 0 0 1) 1 53 0 (list 1 2 3) 0 14 2)
+  (let ((d0 (s5/socks5-method-select-into 2 (u8-vec-make 5 195) 2 5))
+        (d1 (s5/socks5-auth-reply-into 0 (u8-vec-make 5 195) 2 5)))
+    (print (cat "emit-two=" (str (s5/socks5-method-select-check 2 2 5)) ":"
+             (str (s5/socks5-method-select-check 256 2 5)) ":" (b/byte-image d0) ":"
+             (str (s5/socks5-auth-reply-check 0 2 5)) ":" (b/byte-image d1))))
+  (let ((m (s5/socks5-meta-new)))
+    (print (cat "meta-guards=" (b/flag (s5/socks5-meta-s61? m 0)) ":"
+             (b/flag (s5/socks5-meta-u64-lt? m 0 1)) ":"
+             (str (s5/socks5-meta-slot m 14)))))
+  (print "complete")
+  0)
