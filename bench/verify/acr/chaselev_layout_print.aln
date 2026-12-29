@@ -1,27 +1,36 @@
 ;;; bench/verify/acr/chaselev_layout_print.aln -- Print the runtime of ACR programs as the compiler lowers it.
 ;;; Not a program: check-chaselev-layout.aln appends it to build/xa_compiler_all.aln and compiles the pair.
 ;;; A routine can differ between targets, and between variants of a target, by its `(impl (TAG ...) ...)` forms. The tags are
-;;; set by the target, `--lib`, OpenTelemetry, `-Os` and, in a closed Linux program, by the features that it does not use. This
-;;; prints each text of a routine once, with the variants that have it:
+;;; set by the target, `--lib`, OpenTelemetry, `-Os` and by what a program uses. The last is not listed here: the functions with
+;;; which the compiler picks these tags are asked, for each name that a program can use and for all combinations. This prints
+;;; each text of a routine once, with the variants that have it:
 ;;;   ((LABEL...) (func ...))   LABEL is TARGET or TARGET+TAG+TAG with the tags that this routine mentions
-;;;   (variant TARGET TAG...) each variant that ships, with all of these tags that it has, also those that a routine does not mention
+;;;   (variant TARGET TAG...)   each variant that ships, with all of these tags that it has, also those that a routine does not mention
+;;;   (arm TAG)                 a tag of an impl form that no variant has
 ;;;   (asm TARGET N...)         the numbers from 62256 on in the handwritten assembly, the low half of the first offset looked for
-;;;   (ops (OP EFFECTS)...)     each operation that occurs, with the effects that the compiler ascribes to it
+;;;   (op OP EFFECTS)           each operation that occurs, with the effects that the compiler ascribes to it
 
-;; Tags that a program or its options decide, not the target.
-(def- xa-clp-optional ()
-  '("acr-lib" "otel" "aarch64-os" "acr-no-node" "acr-no-reactor" "acr-no-links" "acr-no-spawn-link" "acr-no-monitors" "acr-no-recv-stash"))
-;; Optional tags in the impl forms of x, as a set.
+;; Tags that a program or its options decide, in the order of the labels. A tag that some variants of a target have and others
+;; have not counts as well if it is missing here.
+(def- xa-clp-known ()
+  '("acr-lib" "otel" "aarch64-os" "acr-no-node" "acr-no-reactor" "acr-no-links" "acr-no-spawn-link" "acr-no-monitors" "acr-no-recv-stash" "acr-cleanup"))
+(def- xa-clp-set (xs m) (if (null xs) m (xa-clp-set (cdr xs) (put m (car xs) t))))
+(def- xa-clp-in (tags chain acc) (if (null tags) (reverse acc) (xa-clp-in (cdr tags) chain (if (member (car tags) chain) (cons (car tags) acc) acc))))
+;; Tags of the chains cs that not each of them has, and the known ones that occur.
+(def- xa-clp-union (cs m) (if (null cs) m (xa-clp-union (cdr cs) (xa-clp-set (car cs) m))))
+(def- xa-clp-in-all-p (tag cs) (cond ((null cs) t) ((member tag (car cs)) (xa-clp-in-all-p tag (cdr cs))) (t nil)))
+(def- xa-clp-vary (tags cs acc) (if (null tags) acc (xa-clp-vary (cdr tags) cs (if (or (member (car tags) (xa-clp-known)) (xa-clp-in-all-p (car tags) cs)) acc (cons (car tags) acc)))))
+(def- xa-clp-optional (cs) (let ((all (map-keys (xa-clp-union cs (map))))) (xa-append-fast (xa-clp-in (xa-clp-known) all nil) (xa-clp-vary all cs nil))))
+;; Tags in the impl forms of x, as a set.
 (def- xa-clp-tags (x acc)
   (cond ((not (pairp x)) acc) ((and (eq (car x) 'impl) (pairp (cdr x))) (xa-clp-arms (cdr x) acc)) (t (xa-clp-tags (cdr x) (xa-clp-tags (car x) acc)))))
 (def- xa-clp-arms (arms acc)
   (if (not (pairp arms)) acc
-    (let* ((a (car arms)) (k (if (and (pairp a) (symbolp (car a))) (str (car a)) "")))
-      (xa-clp-arms (cdr arms) (xa-clp-tags a (if (member k (xa-clp-optional)) (put acc k t) acc))))))
+    (let ((a (car arms))) (xa-clp-arms (cdr arms) (xa-clp-tags a (if (and (pairp a) (symbolp (car a))) (put acc (str (car a)) t) acc))))))
 ;; Label of target name for a routine that mentions the tags of set m, under the tags of chain.
 (def- xa-clp-label (tags m chain name) (if (null tags) name (xa-clp-label (cdr tags) m chain (if (and (has m (car tags)) (member (car tags) chain)) (cat name "+" (car tags)) name))))
 
-;; ---- Collected texts: #(text -> labels, texts in reverse, op -> effects, variants) ----
+;; ---- Collected texts: #(text -> labels, texts in reverse, op -> effects, variants, tags of impl forms, tags of chains) ----
 
 (def- xa-clp-ops (insts i n ops)
   (if (fx>= i n) ops
@@ -32,62 +41,113 @@
   (if (null fs) st
     (let* ((f (car fs)) (txt (xa-air-print-fn f)) (old (get (nth 0 st) txt)) (bs (xa-air-fn-blocks f)))
       (xa-clp-add (cdr fs) (cdr labels)
-        (list (put (nth 0 st) txt (cons (car labels) old)) (if (null old) (cons txt (nth 1 st)) (nth 1 st)) (if (null old) (xa-clp-fn-ops bs 0 (vec-len bs) (nth 2 st)) (nth 2 st)) (nth 3 st))))))
+        (list (put (nth 0 st) txt (cons (car labels) old)) (if (null old) (cons txt (nth 1 st)) (nth 1 st)) (if (null old) (xa-clp-fn-ops bs 0 (vec-len bs) (nth 2 st)) (nth 2 st)) (nth 3 st) (nth 4 st) (nth 5 st))))))
 
 ;; Routines of forms with a new label under chain: (forms labels seen).
-(def- xa-clp-new (forms name chain seen fs ls)
+(def- xa-clp-new (forms name tags chain seen fs ls)
   (if (null forms) (list (reverse fs) (reverse ls) seen)
-    (let* ((f (car (car forms))) (l (xa-clp-label (xa-clp-optional) (cdr (car forms)) chain name)) (key (cat (str (cadr f)) " " l)))
-      (if (has seen key) (xa-clp-new (cdr forms) name chain seen fs ls) (xa-clp-new (cdr forms) name chain (put seen key t) (cons f fs) (cons l ls))))))
+    (let* ((f (car (car forms))) (l (xa-clp-label tags (cdr (car forms)) chain name)) (key (cat (str (cadr f)) " " l)))
+      (if (has seen key) (xa-clp-new (cdr forms) name tags chain seen fs ls) (xa-clp-new (cdr forms) name tags chain (put seen key t) (cons f fs) (cons l ls))))))
 ;; Add the variant of target name with the tags of chain.
-(def- xa-clp-in (tags chain acc) (if (null tags) (reverse acc) (xa-clp-in (cdr tags) chain (if (member (car tags) chain) (cons (car tags) acc) acc))))
-(def- xa-clp-add-variant (name chain st)
-  (let ((v (cons name (xa-clp-in (xa-clp-optional) chain nil)))) (if (member v (nth 3 st)) st (list (nth 0 st) (nth 1 st) (nth 2 st) (cons v (nth 3 st))))))
-;; Lower forms, a list of (routine . tags), for each variant in tds of target name.
-(def- xa-clp-variants (forms tds sigs name seen st)
+(def- xa-clp-add-variant (name tags chain st)
+  (let ((v (cons name (xa-clp-in tags chain nil))))
+    (list (nth 0 st) (nth 1 st) (nth 2 st) (if (member v (nth 3 st)) (nth 3 st) (cons v (nth 3 st))) (nth 4 st) (xa-clp-set chain (nth 5 st)))))
+(def- xa-clp-add-arms (forms st) (if (null forms) st (xa-clp-add-arms (cdr forms) (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (xa-clp-set (map-keys (cdr (car forms))) (nth 4 st)) (nth 5 st)))))
+;; Lower the new texts of forms, a list of (routine . tags), for td: (state . seen).
+(def- xa-clp-lower (forms td tags sigs name seen st)
+  (let ((r (xa-clp-new forms name tags (xa-air-rt-target-chain td) seen nil nil)))
+    (cons (if (null (car r)) st (xa-clp-add (xa-air-rt-lower-routines (nth 0 r) td sigs) (nth 1 r) st)) (nth 2 r))))
+;; The same for each pair of tds: the target of the ACR routines acr and that of the base runtime.
+(def- xa-clp-each (acr base tds tags sigs name seen st)
   (if (null tds) st
-    (let* ((chain (xa-air-rt-target-chain (car tds))) (r (xa-clp-new forms name chain seen nil nil)) (st2 (xa-clp-add-variant name chain st)))
-      (xa-clp-variants forms (cdr tds) sigs name (nth 2 r) (if (null (car r)) st2 (xa-clp-add (xa-air-rt-lower-routines (nth 0 r) (car tds) sigs) (nth 1 r) st2))))))
+    (let* ((a (car (car tds))) (b (cdr (car tds))) (r1 (xa-clp-lower acr a tags sigs name seen st)) (r2 (xa-clp-lower base b tags sigs name (cdr r1) (car r1))))
+      (xa-clp-each acr base (cdr tds) tags sigs name (cdr r2)
+        (xa-clp-add-variant name tags (xa-append-fast (xa-air-rt-target-chain a) (xa-air-rt-target-chain b)) (car r2))))))
 (def- xa-clp-tagged (fs acc) (if (null fs) (reverse acc) (xa-clp-tagged (cdr fs) (if (eq (car (car fs)) 'routine) (cons (cons (car fs) (xa-clp-tags (car fs) (map))) acc) acc))))
+(def- xa-clp-chains (tds acc) (if (null tds) acc (xa-clp-chains (cdr tds) (cons (xa-append-fast (xa-air-rt-target-chain (car (car tds))) (xa-air-rt-target-chain (cdr (car tds)))) acc))))
+(def- xa-clp-variants (acr base tds sigs name st)
+  (let ((a (xa-clp-tagged acr nil)) (b (xa-clp-tagged base nil))) (xa-clp-each a b tds (xa-clp-optional (xa-clp-chains tds nil)) sigs name (map) (xa-clp-add-arms a (xa-clp-add-arms b st)))))
 ;; Add target name: the ACR routines and the base runtime of the prepared manifest pr.
 (def- xa-clp-target (name pr tds st)
   (let ((vr (car pr)) (stock (cdr pr)))
-    (if (not (xa-acr-ok-p vr)) (error (cdr vr))
-      (xa-clp-variants (xa-clp-tagged (xa-append-fast (nth 1 (cdr vr)) (nth 1 stock)) nil) tds (xa-acr-merge-map (nth 2 (cdr vr)) (nth 2 stock)) name (map) st))))
+    (if (not (xa-acr-ok-p vr)) (error (cdr vr)) (xa-clp-variants (nth 1 (cdr vr)) (nth 1 stock) tds (xa-acr-merge-map (nth 2 (cdr vr)) (nth 2 stock)) name st))))
+
+;; ---- What the compiler picks ----
+
+;; pick is a function of the compiler that gives the target for a list of names that a program uses. Its results for each single
+;; name of roots: a map from the chain, as text, to #(target names).
+(def- xa-clp-singles (roots pick m)
+  (if (null roots) m
+    (let* ((td (funcall pick (list (car roots)))) (k (format-sexp (xa-air-rt-target-chain td))) (o (get m k)))
+      (xa-clp-singles (cdr roots) pick (put m k (list td (cons (car roots) (if (null o) nil (cadr o)))))))))
+;; Combine each state in todo, a list of (target names), with one name of each group until nothing new comes.
+(def- xa-clp-close (todo gens pick found)
+  (if (null todo) found (let ((r (xa-clp-more (cadr (car todo)) gens pick found nil))) (xa-clp-close (xa-append-fast (cdr r) (cdr todo)) gens pick (car r)))))
+(def- xa-clp-more (names gens pick found new)
+  (if (null gens) (cons found new)
+    (let* ((ns (cons (car (cadr (car gens))) names)) (td (funcall pick ns)) (k (format-sexp (xa-air-rt-target-chain td))) (s (list td ns)))
+      (if (has found k) (xa-clp-more names (cdr gens) pick found new) (xa-clp-more names (cdr gens) pick (put found k s) (cons s new))))))
+;; In what chain c differs from c0. What a program uses only ever adds to this.
+(def- xa-clp-minus (xs ys acc) (if (null xs) acc (xa-clp-minus (cdr xs) ys (if (member (car xs) ys) acc (cons (car xs) acc)))))
+(def- xa-clp-differ (c c0) (xa-append-fast (xa-clp-minus c c0 nil) (xa-clp-minus c0 c nil)))
+(def- xa-clp-within (gens diff c0 acc)
+  (if (null gens) acc (xa-clp-within (cdr gens) diff c0 (if (null (xa-clp-minus (xa-clp-differ (xa-air-rt-target-chain (car (car gens))) c0) diff nil)) (xa-append-fast (cadr (car gens)) acc) acc))))
+;; Each state has to stay what it is with all names that need no more than it. Then any program has one of the states.
+(def- xa-clp-check (states gens c0 pick acc)
+  (if (null states) acc
+    (let* ((s (car states)) (c (xa-air-rt-target-chain (car s))))
+      (if (equal c (xa-air-rt-target-chain (funcall pick (xa-append-fast (cadr s) (xa-clp-within gens (xa-clp-differ c c0) c0 nil))))) (xa-clp-check (cdr states) gens c0 pick (cons (car s) acc))
+        (error (cat "the features of a program depend on each other in a way that this printer does not follow: " (format-sexp c)))))))
+(def- xa-clp-vals (ks m acc) (if (null ks) acc (xa-clp-vals (cdr ks) m (cons (get m (car ks)) acc))))
+(def- xa-clp-states (roots pick)
+  (let* ((none (funcall pick nil)) (c0 (xa-air-rt-target-chain none)) (single (xa-clp-singles roots pick (map))) (gens (xa-clp-vals (map-keys single) single nil))
+         (found (xa-clp-close (list (list none nil)) gens pick (put (map) (format-sexp c0) (list none nil)))))
+    (xa-clp-check (xa-clp-vals (map-keys found) found nil) gens c0 pick nil)))
+;; Names that a program can use: the labels of the runtime and the builtins as closures.
+(def- xa-clp-roots (pr)
+  (let ((ix (xa-air-rt-raw-build-maps-and-lbls (nth 1 (cdr (car pr))) (map) (map) (map) nil (map))))
+    (map-keys (xa-clp-set (map-keys (xa-acr-all-bclo-fn-lbls (map))) (xa-clp-set (map-keys (nth 3 (cdr pr))) (xa-clp-set (map-keys (nth 1 ix)) (map)))))))
 
 ;; ---- Variants ----
 
-;; Closed programs for ISA isa: every state of the features that xa-acr-feature-reach can end in. A node needs the reactor, and
-;; linked spawns need links.
-(def- xa-clp-closed (isa nodes acc)
-  (if (null nodes) acc
-    (let* ((n (car nodes)) (of (lambda (stash links slink mon) (xa-acr-feature-target isa (car n) (cadr n) stash links slink mon)))
-           (with (lambda (mon stash) (list (funcall of stash t t mon) (funcall of stash t nil mon) (funcall of stash nil nil mon)))))
-      (xa-clp-closed isa (cdr nodes)
-        (xa-append-fast acc (xa-append-fast (xa-append-fast (funcall with t 'tracked) (funcall with nil 'tracked)) (xa-append-fast (funcall with t 'none) (funcall with nil 'none))))))))
-;; Each target of tds without and with OpenTelemetry, and also with -Os.
-(def- xa-clp-options (tds size acc)
-  (if (null tds) (reverse acc)
-    (let* ((td (car tds)) (a (cons (xa-air-rt-target-with-otel td t) (cons td acc))))
-      (xa-clp-options (cdr tds) size (if size (cons (xa-air-rt-target-with-opts td t t) (cons (xa-air-rt-target-with-opts td nil t) a)) a)))))
-(def- xa-clp-closed-all (isa size) (xa-clp-options (xa-clp-closed isa '((t t) (nil t) (nil nil)) nil) size nil))
-
-;; Closed Linux programs.
+;; Pairs of targets for the closed programs whose ACR routines have the targets states: without and with OpenTelemetry. -Os
+;; concerns the base runtime only.
+(def- xa-clp-closed (states isa sizes acc)
+  (if (null states) acc
+    (xa-clp-closed (cdr states) isa sizes (xa-clp-closed-opts (car states) isa sizes acc))))
+(def- xa-clp-closed-opts (s isa sizes acc)
+  (if (null sizes) acc
+    (xa-clp-closed-opts s isa (cdr sizes)
+      (cons (cons s (xa-air-rt-target-with-opts isa nil (car sizes))) (cons (cons (xa-air-rt-target-with-otel s t) (xa-air-rt-target-with-opts isa t (car sizes))) acc)))))
+;; Closed Linux programs. asm-refs are the names that the handwritten assembly uses.
+(def- xa-clp-program (name isa pr asm-refs sizes more st)
+  (let* ((vv (cdr (car pr))) (labels (xa-acr-all-bclo-fn-lbls (map)))
+         (pick (lambda (names) (nth 3 (xa-acr-shake-opt-bundle (nth 1 vv) (nth 5 vv) asm-refs (cons "rt_acr_gc_run" names) labels isa)))))
+    (xa-clp-target name pr (xa-append-fast more (xa-clp-closed (xa-clp-states (xa-clp-roots pr) pick) isa sizes nil)) st)))
+;; The runtime for units that are linked later always has the parts for cleanups.
+(def- xa-clp-shared (otel) (let ((td (xa-air-rt-target-with-otel "x86-64" otel))) (cons (xa-acr-cleanup-target td '("rt_b_unwind_protect")) td)))
 (def- xa-clp-programs (st)
-  (let ((x (xa-air-rt-target-with-otel "x86-64" t)) (a (xa-air-rt-target-with-otel "aarch64" t)))
+  (let ((x (xa-acr-prepare-manifest-td (xa-acr-c-full-manifest) (xa-air-rt-target-with-otel "x86-64" t))) (asm (xa-acr-a64-full-asm-ir)))
     (->> st
-      (xa-clp-target "linux-x64" (xa-acr-prepare-manifest-td (xa-acr-c-full-manifest) x) (xa-clp-closed-all "x86-64" nil))
-      (xa-clp-target "linux-a64" (xa-acr-prepare-manifest-td (xa-acr-a64-manifest (xa-acr-a64-full-asm-ir)) a) (xa-clp-closed-all "aarch64" t)))))
+      (xa-clp-program "linux-x64" "x86-64" x (xa-acr-scan-x64-asm-refs (nth 4 (cdr (car x))) nil) '(nil) (list (xa-clp-shared nil) (xa-clp-shared t)))
+      (xa-clp-program "linux-a64" "aarch64" (xa-acr-prepare-manifest-td (xa-acr-a64-manifest asm) (xa-air-rt-target-with-otel "aarch64" t)) (xa-acr-scan-a64-asm-refs asm nil) '(nil t) nil))))
+;; Objects for the targets tds, a program or a library each: without and with OpenTelemetry, and for AArch64 also with -Os.
+(def- xa-clp-object-tds (tds roots acc)
+  (if (null tds) acc
+    (let* ((td (car tds)) (of (lambda (otel size) (let ((b (xa-air-rt-target-with-opts td otel size))) (xa-clp-pairs (xa-clp-states roots (lambda (names) (xa-acr-cleanup-target b names))) b nil)))))
+      (xa-clp-object-tds (cdr tds) roots (xa-append-fast (funcall of nil nil) (xa-append-fast (funcall of t nil) (xa-append-fast (funcall of nil t) (xa-append-fast (funcall of t t) acc))))))))
+(def- xa-clp-pairs (tds b acc) (if (null tds) acc (xa-clp-pairs (cdr tds) b (cons (cons (car tds) b) acc))))
+(def- xa-clp-objects-of (name pr tds st) (xa-clp-target name pr (xa-clp-object-tds tds (xa-clp-roots pr) nil) st))
 ;; AArch64 objects for triple, as programs, libraries or both.
 (def- xa-clp-object (name triple kinds st)
-  (let* ((td (xa-tgt-lookup triple)) (tds (xa-clp-options (mapcar-kinds kinds td) t nil)) (t1 (xa-air-rt-target-with-otel td t)))
-    (xa-clp-target name (xa-acr-prepare-manifest-td (xa-acr-a64-manifest-for (xa-acr-a64-full-asm-ir-for td) td) t1) tds st)))
-(def- mapcar-kinds (kinds td) (if (null kinds) nil (cons (xa-acr-lib-td td (car kinds)) (mapcar-kinds (cdr kinds) td))))
+  (let* ((td (xa-tgt-lookup triple)) (t1 (xa-air-rt-target-with-otel td t)))
+    (xa-clp-objects-of name (xa-acr-prepare-manifest-td (xa-acr-a64-manifest-for (xa-acr-a64-full-asm-ir-for td) td) t1) (xa-clp-kinds kinds td) st)))
+(def- xa-clp-kinds (kinds td) (if (null kinds) nil (cons (xa-acr-lib-td td (car kinds)) (xa-clp-kinds (cdr kinds) td))))
 ;; Objects. On x86-64, those for Linux use the Android target. So does an AArch64 library for Linux.
 (def- xa-clp-objects (st)
   (let ((x (xa-acr-x64-obj-td (xa-tgt-lookup "x86-64-linux") nil)) (xl (xa-acr-x64-obj-td (xa-tgt-lookup "x86-64-linux") t)))
     (->> st
-      (xa-clp-target "object-x64" (xa-acr-prepare-manifest-td (xa-acr-c-full-manifest-r15 t) (xa-air-rt-target-with-otel x t)) (xa-clp-options (list x xl) nil nil))
+      (xa-clp-objects-of "object-x64" (xa-acr-prepare-manifest-td (xa-acr-c-full-manifest-r15 t) (xa-air-rt-target-with-otel x t)) (list x xl))
       (xa-clp-object "object-a64" "aarch64-linux" '(nil))
       (xa-clp-object "android-a64" "aarch64-linux-android" '(nil t))
       (xa-clp-object "darwin-a64" "aarch64-apple-darwin" '(nil t))
@@ -98,8 +158,8 @@
   (let* ((td (xa-tgt-lookup "x86-64-pc-windows-msvc")) (pr (xa-acr-coff-prepare (xa-acr-win-full-manifest) (xa-acr-win-fiber-ir) td)) (v (car pr)) (stock (cadr pr))
          (sigs (xa-acr-win-alias-rets (nth 1 v) (xa-acr-merge-map (nth 2 v) (nth 2 stock)))))
     (->> st
-      (xa-clp-variants (xa-clp-tagged (nth 1 v) nil) (list td) sigs "windows" (map))
-      (xa-clp-variants (xa-clp-tagged (nth 1 stock) nil) (list td) (nth 2 stock) "windows" (map)))))
+      (xa-clp-variants (nth 1 v) nil (list (cons td td)) sigs "windows")
+      (xa-clp-variants nil (nth 1 stock) (list (cons td td)) (nth 2 stock) "windows"))))
 
 ;; ---- Output ----
 
@@ -111,10 +171,11 @@
 (def- xa-clp-print-fns (texts m) !io
   (if (null texts) 0 (progn (print (format-sexp (get m (car texts)))) (print (car texts)) (xa-clp-print-fns (cdr texts) m))))
 (def- xa-clp-print-variants (vs) !io (if (null vs) 0 (progn (print (format-sexp (cons 'variant (car vs)))) (xa-clp-print-variants (cdr vs)))))
+(def- xa-clp-print-arms (ks chains) !io (if (null ks) 0 (progn (if (has chains (car ks)) nil (print (format-sexp (list 'arm (car ks))))) (xa-clp-print-arms (cdr ks) chains))))
 (def- xa-clp-print-ops (ks m) !io (if (null ks) 0 (progn (print (format-sexp (list 'op (car ks) (get m (car ks))))) (xa-clp-print-ops (cdr ks) m))))
 
 (def xa-cli-main () (!io !fs !exec !actors !try)
-  (let ((st (xa-clp-windows (xa-clp-objects (xa-clp-programs (list (map) nil (map) nil))))) (win (xa-acr-win-full-manifest)))
+  (let ((st (xa-clp-windows (xa-clp-objects (xa-clp-programs (list (map) nil (map) nil (map) (map)))))) (win (xa-acr-win-full-manifest)))
     (progn
       (xa-clp-print-asm "linux-x64" (nth 4 (xa-acr-c-full-manifest)))
       (xa-clp-print-asm "object-x64" (nth 4 (xa-acr-c-full-manifest-r15 t)))
@@ -126,6 +187,7 @@
       (xa-clp-print-a64-asm "ios-sim-a64" "aarch64-apple-ios-sim")
       (xa-clp-print-asm "windows" (list (nth 4 win) (xa-acr-win-fiber-ir)))
       (xa-clp-print-variants (reverse (nth 3 st)))
+      (xa-clp-print-arms (map-keys (nth 4 st)) (nth 5 st))
       (xa-clp-print-ops (map-keys (nth 2 st)) (nth 2 st))
       (xa-clp-print-fns (reverse (nth 1 st)) (nth 0 st))
       0)))

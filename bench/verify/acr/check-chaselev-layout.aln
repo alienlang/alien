@@ -3,14 +3,17 @@
 ;;; lays out with the reviewed table chaselev_layout.txt.
 ;;;
 ;;; The check reads what the compiler makes of the runtime, not its source text: chaselev_layout_print.aln, compiled with the
-;;; compiler's own modules, prints every routine after macros and lowering, for each target and each variant that ships. For each
+;;; compiler's own modules, prints every routine after macros and lowering, for each target and each variant that ships. It gets the
+;;; variants from the functions with which the compiler picks them; the check knows the switches that there are (`all-targets`) and
+;;; wants all of their combinations and no other. A tag in an impl form of the runtime that no variant has is an error, too. For each
 ;;; address the check follows the values back to where the context comes from. A row of the table is
 ;;;   ROUTINE FIELD KIND BASE xCOUNT WHERE
 ;;; FIELD is the Lean offset (`ClSplit`, or `WinLedger+112`). KIND is load, load-acq, store, store-rel, an atomic operation, or
 ;;; `to F` for an address passed on; a width follows if it is not 64 bits. BASE is `tc` for the running thread's own context,
 ;;; `arg:w` for a parameter, `[arg:w+48]` for the word at w+48, `?` if unknown. `[&clMask]x8` after it is an index and its scale.
-;;; WHERE names the targets: `all`, `unix` (all but Windows), `linux`, `apple`, or single ones. In brackets are the variants, if
-;;; not every variant of the target has the row: `plain`, or what sets them apart, such as `lib`, `otel` or `no-node`.
+;;; WHERE names the targets: `all`, `unix` (all but Windows), `linux`, `apple`, or single ones. If not every variant of a target has the
+;;; row, brackets name the tags that set those apart that do, such as `lib`, `otel` or `no-node`, with `!` for a tag that they do not
+;;; have: `linux(!otel)` is every Linux variant without OpenTelemetry. Other tags do not matter for the row.
 ;;; COUNT counts origins: an address that can come from two places has two rows.
 ;;; A `calls` row gives the parameter that decides whose context the callee uses. Callees without parameters are listed too:
 ;;; nothing in the call tells whose context they use. Then come the locks: `holding A` if A is held on every way to the call,
@@ -31,19 +34,20 @@
 ;;; - a lock that a routine returns or finds in a table, one that the caller of a routine holds, and one that is taken on some
 ;;;   ways only and told by a result. `with no lock seen` is a question for the reader there, not a finding;
 ;;; - whether a lock is the right one: `with no lock seen` needs a way without any. A routine named _locked is taken to hold its
-;;;   lock, so its calls of other such routines have no row;
+;;;   lock: a call that it makes of another such routine that uses a context has a row, but the row never asks about the lock;
 ;;; - that a routine does not return, as one that ends the program. The check takes it that each call returns;
-;;; - a field reached from the result of a call, unless an argument of the call or the result itself lies in the window. A store at
+;;; - a field that a caller reaches from the result of a call, unless it is the first result and lies in the window itself. A store at
 ;;;   rt_acr_mag_slot(127520)+272, which is OldMag, has no row. Calls inside the callee are followed up to four deep;
-;;; - a field reached by an offset that a callee adds to an address from before the window: rt_acr_tc_ffi_release writes at
-;;;   +70064, so with tc+60368 it would write ClBot;
-;;; - a field reached with a variable index from an address before the window, as in tc+8*i, or by a loop that comes to the window
-;;;   after its fifth step only;
+;;; - what a callee reaches by an offset that it adds itself to the address that it gets. From before the window nothing shows:
+;;;   rt_acr_tc_ffi_release writes at +70064, so with tc+60368 it would write ClBot. For a field there is only the row `ClSplit to F`;
+;;; - a field reached with a variable index from an address before the window, as in tc+8*i, or by a loop after its fifth step,
+;;;   wherever it starts;
 ;;; - where a pointer comes from that is read with an index: its base is just `l.loadx`;
 ;;; - a field whose address the runtime stores in memory and loads again, or computes with other than + - * << >> & | ^;
 ;;; - most sizes of a context. Covered is only the plain number 131072 that rt_acr_ensure_sched and rt_acr_win_alloc_tc pass on. Not
-;;;   covered are rt_w2p_alloc_thread_tc, which makes the context of a worker on Unix, the emergency context that shares the mapping
-;;;   of the worker's stack on Linux, the context in an actor's slot of the slab, and an munmap of too few bytes anywhere else;
+;;;   covered are, for example, rt_w2p_alloc_thread_tc, which makes the context of a worker on Unix, the emergency context that shares
+;;;   the mapping of the worker's stack on Linux, the context in an actor's slot of the slab, the size that rt_acr_win_alloc_tc stores
+;;;   in its ledger, and an munmap of too few bytes elsewhere;
 ;;; - code that the compiler emits into user functions, and assembly beyond the literal numbers in it. AArch64 assembly builds an
 ;;;   address from small shifted numbers, which do not show;
 ;;; - the printer runs as an x86-64 program on every host. It prints all targets, but the check needs a host that can run it.
@@ -557,12 +561,13 @@
                                                                                                                   (if (null w) nil (kept-words (callee-words d 'frees effs (nth 2 w) vals) locks nil)))))
       (call-rows (cdr xs) l (fx+ i 1) f uses effs w
         (cond ((not reached) m)
-              ((pairp frees) (free-rows frees e locks m))
-              ((null g) m)
+              ((null g) (free-rows frees e locks m))
               ((eq op 'l.sym.addr) (if (null u) m (bump m (list 0 (cat "address of " (str g)) ""))))
-              ((pairp u) (bump m (list 0 (cat "calls " (str g)) (s/trim (cat (needed-args (car u) (drop 2 d) (cadr u) vals "") says)))))
-              ((and (locked-name-p g) (s/ends-with says "with no lock seen")) (bump m (list 0 (cat "calls " (str g)) (s/trim says))))
-              (t m))))))
+              ;; A call can have a row of its own and free a lock.
+              (t (free-rows frees e locks
+                   (cond ((pairp u) (bump m (list 0 (cat "calls " (str g)) (s/trim (cat (needed-args (car u) (drop 2 d) (cadr u) vals "") says)))))
+                         ((and (locked-name-p g) (s/ends-with says "with no lock seen")) (bump m (list 0 (cat "calls " (str g)) (s/trim says))))
+                         (t m)))))))))
 (def- kept-words (ws locks acc) (if (null ws) acc (kept-words (cdr ws) locks (if (has locks (car (car ws))) (cons (car ws) acc) acc))))
 ;; A free is a row only if the lock is not held on each way to it.
 (def- free-rows (ws e locks m)
@@ -601,48 +606,61 @@
 
 ;; ---- Targets and variants ----
 
-;; Targets that have to be printed, each with the variants that have to occur in some routine.
+;; Targets that have to be printed: (TARGET FIXED SWITCHES RULES). A variant has the tags FIXED and any choice of the SWITCHES that
+;; keeps the RULES: (A B) means that no variant has A without B. All of them have to be there, and no other. If the compiler
+;; gets a new switch, its variants come from the printer by themselves, and this list has to be told.
 (def- all-targets ()
-  (let ((closed '("acr-no-links" "acr-no-monitors" "acr-no-node" "acr-no-reactor" "acr-no-recv-stash" "acr-no-spawn-link" "otel")) (object '("acr-lib" "otel")))
-    (list (cons "linux-x64" closed) (cons "linux-a64" (cons "aarch64-os" closed)) (cons "object-x64" object) (cons "object-a64" '("aarch64-os" "otel")) (cons "android-a64" (cons "aarch64-os" object))
-          (cons "darwin-a64" (cons "aarch64-os" object)) (cons "ios-a64" (cons "aarch64-os" object)) (cons "ios-sim-a64" (cons "aarch64-os" object)) (list "windows"))))
+  (let ((rules '(("acr-no-reactor" "acr-no-node") ("acr-no-links" "acr-no-spawn-link")))
+        (closed '("otel" "acr-no-node" "acr-no-reactor" "acr-no-links" "acr-no-spawn-link" "acr-no-monitors" "acr-no-recv-stash" "acr-cleanup"))
+        (small '("otel" "aarch64-os" "acr-cleanup")) (lib '("acr-lib" "otel" "aarch64-os" "acr-cleanup")))
+    (list (list "linux-x64" nil closed rules) (list "linux-a64" nil (cons "aarch64-os" closed) rules) (list "object-x64" nil '("acr-lib" "otel" "acr-cleanup") nil) (list "object-a64" nil small nil)
+          (list "android-a64" nil lib nil) (list "darwin-a64" nil lib nil) (list "ios-a64" '("acr-lib") small nil) (list "ios-sim-a64" '("acr-lib") small nil) (list "windows" nil nil nil))))
+;; Tags of impl forms that no variant has, and why: other systems, a runtime that the command line refuses together with --acr, and
+;; a tag that the compiler only uses to find out what an object can reach.
+(def- other-arms () '("alienos" "freestanding" "wasm32" "x86-64-none" "shared-rt" "acr-open-stash"))
+;; All choices of the tags gs, and those of them that keep the rules.
+(def- choices (gs acc) (if (null gs) acc (choices (cdr gs) (append acc (with-tag acc (car gs) nil)))))
+(def- with-tag (cs g acc) (if (null cs) (reverse acc) (with-tag (cdr cs) g (cons (cons g (car cs)) acc))))
+(def- keeps-p (c rules) (cond ((null rules) t) ((and (member (car (car rules)) c) (not (member (cadr (car rules)) c))) nil) (t (keeps-p c (cdr rules)))))
+(def- variant-key (b tags) (s/join-nonempty (cons b (s/sort-strings tags)) "+"))
+(def- expected (cs b fixed rules m) (if (null cs) m (expected (cdr cs) b fixed rules (if (keeps-p (car cs) rules) (put m (variant-key b (append fixed (car cs))) t) m))))
+(def- all-expected (ts m) (if (null ts) m (let ((x (car ts))) (all-expected (cdr ts) (expected (choices (nth 2 x) '(nil)) (car x) (nth 1 x) (nth 3 x) m)))))
+(def- variant-keys (vs m) (if (null vs) m (variant-keys (cdr vs) (put m (variant-key (car (car vs)) (cdr (car vs))) t))))
 (def- target-names (ts acc) (if (null ts) (reverse acc) (target-names (cdr ts) (cons (car (car ts)) acc))))
 (def- base-of (l) (car (s/split-char l "+")))
 ;; Bases of labels, without repeats.
 (def- bases (ls m) (if (null ls) (map-keys m) (bases (cdr ls) (put m (base-of (car ls)) t))))
-;; Variant of a label in short: `plain`, or the tags without `acr-`.
-(def- variant (l) (let ((ts (cdr (s/split-char l "+")))) (if (null ts) "plain" (s/replace-all (s/replace-all (s/join-nonempty ts "+") "acr-" "") "aarch64-os" "Os"))))
 (def- in-words (bs)
   (let* ((names (target-names (all-targets) nil)) (apple '("darwin-a64" "ios-a64" "ios-sim-a64")) (linux '("linux-x64" "linux-a64")) (whole (lambda (g) (null (lacking g bs nil)))))
     (cond ((funcall whole names) "all") ((and (funcall whole (drop-str names "windows" nil)) (fx= (len bs) 8)) "unix")
           (t (let* ((a (if (funcall whole apple) (cons "apple" (lacking bs apple nil)) bs)) (l (if (funcall whole linux) (cons "linux" (lacking a linux nil)) a))) (s/join-nonempty (s/sort-strings l) ","))))))
 (def- drop-str (xs x acc) (if (null xs) (reverse acc) (drop-str (cdr xs) x (if (equal (car xs) x) acc (cons (car xs) acc)))))
 (def- of-base (ls b acc) (if (null ls) acc (of-base (cdr ls) b (if (equal (base-of (car ls)) b) (cons (car ls) acc) acc))))
-;; Tags in the labels ls, without repeats.
-(def- tags-of (ls m) (if (null ls) m (tags-of (cdr ls) (set-of (cdr (s/split-char (car ls) "+")) m))))
 ;; Variants of base b in the set m, as lists of tags. vs is the list of all variants, i counts them.
 (def- picked (vs i m b n acc)
   (if (null vs) (reverse acc) (picked (cdr vs) (fx+ i 1) m b n (if (and (equal (car (car vs)) b) (m-meets-p (m-bit i n) m)) (cons (cdr (car vs)) acc) acc))))
-(def- under (ts tags) (keep-in ts tags))
-(def- all-under (vs tags acc) (if (null vs) acc (all-under (cdr vs) tags (let ((u (under (car vs) tags))) (if (member u acc) acc (cons u acc))))))
-(def- apart-p (xs ys) (cond ((null xs) t) ((member (car xs) ys) nil) (t (apart-p (cdr xs) ys))))
-;; Tags that tell the variants mine from the others: those of own, and what else it takes.
-(def- fewer (ts tags own mine others)
-  (if (null ts) tags
-    (let ((less (del tags (car ts)))) (fewer (cdr ts) (if (and (not (has own (car ts))) (apart-p (all-under mine less nil) (all-under others less nil))) less tags) own mine others))))
+(def- all-under (vs tags seen acc) (if (null vs) acc (let ((u (keep-in (car vs) tags))) (if (has seen u) (all-under (cdr vs) tags seen acc) (all-under (cdr vs) tags (put seen u t) (cons u acc))))))
+(def- apart-p (xs seen) (cond ((null xs) t) ((has seen (car xs)) nil) (t (apart-p (cdr xs) seen))))
+(def- told-p (tags mine others) (apart-p (all-under mine tags (map) nil) (set-of (all-under others tags (map) nil) (map))))
+;; The least tags that tell the variants mine from the others: each tag of ts goes if it is not needed.
+(def- fewer (ts tags mine others) (if (null ts) tags (let ((less (del tags (car ts)))) (fewer (cdr ts) (if (told-p less mine others) less tags) mine others))))
 (def- all-tags (vs m) (if (null vs) m (all-tags (cdr vs) (set-of (car vs) m))))
-(def- telling (own mine others)
-  (if (apart-p (all-under mine own nil) (all-under others own nil)) own (let ((ts (all-tags mine (all-tags others own)))) (fewer (map-keys ts) ts own mine others))))
-(def- variant-texts (us acc) (if (null us) (s/join-nonempty (s/sort-strings acc) " ") (variant-texts (cdr us) (cons (variant (s/join-nonempty (cons "x" (car us)) "+")) acc))))
-;; Group the bases bs by their variants in the set m; "" stands for each variant in the set every. ls are the labels of the routine.
-(def- group-bases (bs m every ls vs g)
+;; Text of the set: each choice of these tags that is in it, with `!` before a tag that these variants do not have. All the tags are
+;; named each time, so the text tells the set.
+(def- short-tag (g) (s/replace-all (s/replace-all g "acr-" "") "aarch64-os" "Os"))
+(def- signs (tags has-it acc) (if (null tags) (s/join-nonempty (reverse acc) "+") (signs (cdr tags) has-it (cons (cat (if (member (car tags) has-it) "" "!") (short-tag (car tags))) acc))))
+(def- variant-texts (us tags acc) (if (null us) (s/join-nonempty (s/sort-strings acc) " ") (variant-texts (cdr us) tags (cons (signs tags (car us) nil) acc))))
+(def- set-text (mine others) (let ((tags (fewer (s/sort-strings (map-keys (all-tags mine (all-tags others (map))))) (all-tags mine (all-tags others (map))) mine others))) (variant-texts (all-under mine tags (map) nil) (s/sort-strings (map-keys tags)) nil)))
+;; Group the bases bs by their variants in the set m; "" stands for all variants of the base.
+(def- group-bases (bs m vs g)
   (if (null bs) g
-    (let* ((b (car bs)) (n (len vs)) (mine (picked vs 0 (m-and m every) b n nil)) (others (picked vs 0 (m-minus every m) b n nil)))
-      (group-bases (cdr bs) m every ls vs
-        (if (null mine) g (let ((k (if (null others) "" (variant-texts (all-under mine (telling (tags-of (of-base ls b nil) (map)) mine others) nil) nil)))) (put g k (cons b (get-or g k nil)))))))))
+    (let* ((b (car bs)) (n (len vs)) (all (base-set vs 0 n b (m-bit -1 n))) (mine (m-and m all)))
+      (group-bases (cdr bs) m vs
+        (if (m-none-p mine) g
+          (let ((k (if (equal mine all) "" (set-text (picked vs 0 mine b n nil) (picked vs 0 (m-minus all mine) b n nil))))) (put g k (cons b (get-or g k nil)))))))))
 (def- group-texts (ks m acc) (if (null ks) (s/join-nonempty (s/sort-strings acc) " ") (group-texts (cdr ks) m (cons (cat (in-words (get m (car ks))) (if (equal (car ks) "") "" (cat "(" (car ks) ")"))) acc))))
 (def- variant-bases (vs m) (if (null vs) (map-keys m) (variant-bases (cdr vs) (put m (car (car vs)) t))))
-(def- tell-where (m every ls vs) (let ((g (group-bases (variant-bases vs (map)) m every ls vs (map)))) (group-texts (map-keys g) g nil)))
+(def- tell-where (m vs) (let ((g (group-bases (variant-bases vs (map)) m vs (map)))) (group-texts (map-keys g) g nil)))
 
 ;; ---- Units: the printed routines with their variants ----
 
@@ -769,38 +787,43 @@
          (e2 (gather sus es (map)))
          (ch (changed (map-keys e2) effs e2 (changed (map-keys effs) effs e2 (map)))))
     (cond ((fx= (map-len ch) 0) effs) ((fx= n 0) (error "the locks of the runtime do not settle for this check")) (t (all-effects sus gs es ch e2 ids2 (fx- n 1))))))
-;; Second pass: calls of routines that use a context, calls of locked routines, and frees.
-(def- second-pass (sus gs lean uses params effs tab)
-  (if (null sus) tab
+;; Second pass: calls of routines that use a context, calls of locked routines, and frees. tabs is the table, and one with the
+;; counts of locks, which only goes in for a routine with other rows.
+(def- second-pass (sus gs lean uses params effs tabs)
+  (if (null sus) (add-counts (map-keys (car tabs)) (cdr tabs) (car tabs))
     (second-pass (cdr sus) (cdr gs) lean uses params effs
-      (cell-rows (refine-names (refine-names (list (nth 2 (car (car sus)))) (car gs) effs) (car gs) params) (cdr (car sus)) (car gs) lean uses params effs tab))))
-(def- cell-rows (cells f gs lean uses params effs0 tab)
-  (if (null cells) tab
+      (cell-rows (refine-names (refine-names (list (nth 2 (car (car sus)))) (car gs) effs) (car gs) params) (cdr (car sus)) (car gs) lean uses params effs tabs))))
+(def- cell-rows (cells f gs lean uses params effs0 tabs)
+  (if (null cells) tabs
     (let* ((ls (all-lines (at f 2) nil)) (effs (values-in gs effs0 (car cells) (map))) (w (lock-walk f effs (map))) (m0 (block-calls (at f 2) f (cons uses (values-in gs params (car cells) (map))) effs w (map)))
-           (m1 (if (or (null w) (and (fx= (map-len m0) 0) (not (has tab (at f 0))))) m0 (lock-counts ls f effs w m0)))
-           (m (if (has uses (cat "result of " (str (at f 0)))) (bump m1 (list 0 "returns" (results ls (at f 4) nil))) m1)) (ks (map-keys m)))
-      (cell-rows (cdr cells) f gs lean uses params effs0 (if (null ks) tab (merge-rows ks m (at f 0) (car cells) (car lean) tab))))))
-;; All labels of each routine, and all its variants.
+           (m (if (has uses (cat "result of " (str (at f 0)))) (bump m0 (list 0 "returns" (results ls (at f 4) nil))) m0)) (ks (map-keys m)) (cm (if (null w) (map) (lock-counts ls f effs w (map)))) (cs (map-keys cm)))
+      (cell-rows (cdr cells) f gs lean uses params effs0
+        (cons (if (null ks) (car tabs) (merge-rows ks m (at f 0) (car cells) (car lean) (car tabs))) (if (null cs) (cdr tabs) (merge-rows cs cm (at f 0) (car cells) (car lean) (cdr tabs))))))))
+;; Add the counts of locks for each routine that has a row, whatever its variant.
+(def- add-counts (gs counts tab) (if (null gs) tab (add-counts (cdr gs) counts (let ((c (get counts (car gs)))) (if (null c) tab (put tab (car gs) (merge-maps (map-keys c) c (get tab (car gs)))))))))
+(def- merge-maps (ks from to) (if (null ks) to (merge-maps (cdr ks) from (put to (car ks) (get from (car ks))))))
+;; All labels of each routine.
 (def- every-label (us m) (if (null us) m (let ((g (cadr (cadr (car us))))) (every-label (cdr us) (put m g (append (car (car us)) (get-or m g nil)))))))
-(def- every-set (us m) (if (null us) m (let* ((g (cadr (cadr (car us)))) (o (get m g))) (every-set (cdr us) (put m g (if (null o) (nth 2 (car us)) (m-or o (nth 2 (car us)))))))))
 ;; Numbers of the assembly that can be, or be the low half of, a window offset.
 (def- count-asm (ns m)
   (if (null ns) m (count-asm (cdr ns) (if (or (in-win-p (car ns)) (in-win-p (+ 65536 (car ns)))) (bump m (list 0 (str (car ns)) "")) m))))
 (def- add-asm (as fields bm tab) (if (null as) tab (let ((m (count-asm (cddr (car as)) (map)))) (add-asm (cdr as) fields bm (merge-rows (map-keys m) m "(assembly)" (get bm (cadr (car as))) fields tab)))))
 ;; Lines of the table, sorted.
-(def- count-texts (ns row cm tell acc) (if (null ns) acc (count-texts (cdr ns) row cm tell (cons (cat row " x" (car ns) " " (funcall tell (get cm (car ns)))) acc))))
-(def- row-texts (rows name m tell acc) (if (null rows) acc (row-texts (cdr rows) name m tell (count-texts (map-keys (get m (car rows))) (cat name " " (car rows)) (get m (car rows)) tell acc))))
-(def- table-texts (gs tab labels every all vs acc)
-  (if (null gs) (s/sort-strings acc)
-    (let ((g (car gs)))
-      (table-texts (cdr gs) tab labels every all vs (row-texts (map-keys (get tab g)) (str g) (get tab g) (lambda (m) (tell-where m (get-or every g all) (get-or labels g nil) vs)) acc)))))
-(def- sets-or (ks m acc) (if (null ks) acc (sets-or (cdr ks) m (m-or acc (get m (car ks))))))
+(def- count-texts (ns row cm sets acc) (if (null ns) acc (count-texts (cdr ns) row cm sets (cons (cat row " x" (car ns) " " (get sets (get cm (car ns)))) acc))))
+(def- row-texts (rows name m sets acc) (if (null rows) acc (row-texts (cdr rows) name m sets (count-texts (map-keys (get m (car rows))) (cat name " " (car rows)) (get m (car rows)) sets acc))))
+(def- table-texts (gs tab sets acc) (if (null gs) (s/sort-strings acc) (table-texts (cdr gs) tab sets (row-texts (map-keys (get tab (car gs))) (str (car gs)) (get tab (car gs)) sets acc))))
+;; Text of each set of variants in the table, as a map. Two sets must not have the same text.
+(def- count-sets (ns cm vs m) (if (null ns) m (count-sets (cdr ns) cm vs (let ((x (get cm (car ns)))) (if (has m x) m (put m x (tell-where x vs)))))))
+(def- row-sets (rows t1 vs m) (if (null rows) m (row-sets (cdr rows) t1 vs (count-sets (map-keys (get t1 (car rows))) (get t1 (car rows)) vs m))))
+(def- table-sets (gs tab vs m) (if (null gs) m (table-sets (cdr gs) tab vs (row-sets (map-keys (get tab (car gs))) (get tab (car gs)) vs m))))
+(def- same-texts (xs sets seen) (cond ((null xs) nil) ((has seen (get sets (car xs))) (get sets (car xs))) (t (same-texts (cdr xs) sets (put seen (get sets (car xs)) t)))))
+(def- told-apart (sets) (let ((x (same-texts (map-keys sets) sets (map)))) (if (null x) sets (error (cat "two sets of variants have the same text: " x)))))
 ;; Table of the printed routines ps, the assembly numbers as and the variants vs.
 (def- table-lines (ps as vs lean)
-  (let* ((labels (every-label ps (map))) (us (units ps labels vs)) (bm (base-sets (variant-bases vs (map)) vs (map)))
+  (let* ((us (units ps (every-label ps (map)) vs)) (bm (base-sets (variant-bases vs (map)) vs (map)))
          (s0 (solve-units us (cdr lean) nil)) (sus (solve-calls s0 (cdr lean) (all-makers s0 (cons (map) (map))))) (r (first-pass sus lean (add-asm as (car lean) bm (map)) (map)))
-         (gs (all-callees sus nil)) (effs (all-effects sus gs (nones sus nil) (map) (map) (map) 12)) (tab (second-pass sus gs lean (cdr r) (params-of sus (cdr r) (map)) effs (car r))))
-    (table-texts (map-keys tab) tab labels (every-set us (map)) (sets-or (map-keys bm) bm (m-bit -1 (len vs))) vs nil)))
+         (gs (all-callees sus nil)) (effs (all-effects sus gs (nones sus nil) (map) (map) (map) 12)) (tab (second-pass sus gs lean (cdr r) (params-of sus (cdr r) (map)) effs (cons (car r) (map)))))
+    (table-texts (map-keys tab) tab (told-apart (table-sets (map-keys tab) tab vs (map))) nil)))
 (def- lean-lines (ds acc) (if (null ds) (reverse acc) (lean-lines (cdr ds) (cons (cat "lean " (car (car ds)) " := " (cdr (car ds))) acc))))
 
 (def- lines-map (xs m) (if (null xs) m (lines-map (cdr xs) (put m (car xs) t))))
@@ -810,15 +833,16 @@
 
 ;; ---- What the printer wrote ----
 
-;; Split the printed forms into (routines assembly operations variants). A routine is (labels form).
-(def- printed (text) (split-forms (parse-lisp text) nil nil nil nil))
-(def- split-forms (xs us as ops vs)
-  (cond ((null xs) (list (reverse us) (reverse as) ops (reverse vs)))
-        ((eq (car (car xs)) 'asm) (split-forms (cdr xs) us (cons (car xs) as) ops vs))
-        ((eq (car (car xs)) 'op) (split-forms (cdr xs) us as (cons (car xs) ops) vs))
-        ((eq (car (car xs)) 'variant) (split-forms (cdr xs) us as ops (cons (cdr (car xs)) vs)))
+;; Split the printed forms into (routines assembly operations variants arms). A routine is (labels form).
+(def- printed (text) (split-forms (parse-lisp text) nil nil nil nil nil))
+(def- split-forms (xs us as ops vs arms)
+  (cond ((null xs) (list (reverse us) (reverse as) ops (reverse vs) arms))
+        ((eq (car (car xs)) 'arm) (split-forms (cdr xs) us as ops vs (cons (cadr (car xs)) arms)))
+        ((eq (car (car xs)) 'asm) (split-forms (cdr xs) us (cons (car xs) as) ops vs arms))
+        ((eq (car (car xs)) 'op) (split-forms (cdr xs) us as (cons (car xs) ops) vs arms))
+        ((eq (car (car xs)) 'variant) (split-forms (cdr xs) us as ops (cons (cdr (car xs)) vs) arms))
         ((or (null (cdr xs)) (not (eq (car (cadr xs)) 'func))) (error "the printer wrote a form that this check does not know"))
-        (t (split-forms (cddr xs) (cons (list (car xs) (cadr xs)) us) as ops vs))))
+        (t (split-forms (cddr xs) (cons (list (car xs) (cadr xs)) us) as ops vs arms))))
 (def- count-labels (us m) (if (null us) m (count-labels (cdr us) (count-each (car (car us)) m))))
 (def- count-each (ls m) (if (null ls) m (count-each (cdr ls) (bump m (car ls)))))
 ;; True if a label of target b has tag g.
@@ -830,16 +854,15 @@
     (let* ((b (car (car ts))) (n (get-or counts b 0)))
       (gaps (cdr ts) counts as
         (append (if (fx< n 1000) (list (cat "target " b " has only " (str n) " routines")) nil)
-          (append (if (has-asm-p as b) nil (list (cat "the assembly of " b " was not printed"))) (unseen (cdr (car ts)) (map-keys counts) b acc)))))))
+          (append (if (has-asm-p as b) nil (list (cat "the assembly of " b " was not printed"))) (unseen (append (nth 1 (car ts)) (nth 2 (car ts))) (map-keys counts) b acc)))))))
 (def- has-asm-p (as b) (cond ((null as) nil) ((equal (cadr (car as)) b) t) (t (has-asm-p (cdr as) b))))
 (def- strangers (ls names acc) (if (null ls) acc (strangers (cdr ls) names (if (member (base-of (car ls)) names) acc (cons (cat "unknown target " (car ls)) acc)))))
-;; Targets of ts for which the list of variants lacks one of the tags that have to occur.
-(def- unlisted (ts vs acc)
-  (if (null ts) acc (let ((m (all-tags (picked-of vs (car (car ts)) nil) (map))) (none (null (picked-of vs (car (car ts)) nil)))) (unlisted (cdr ts) vs (if (or none (pairp (lacking (cdr (car ts)) (map-keys m) nil))) (cons (cat "the list of variants of " (car (car ts)) " is not complete") acc) acc)))))
-(def- picked-of (vs b acc) (if (null vs) acc (picked-of (cdr vs) b (if (equal (car (car vs)) b) (cons (cdr (car vs)) acc) acc))))
+;; Variants that are missing or should not be there, and tags of the runtime that no variant has for no known reason.
+(def- variant-errors (vs) (let ((have (variant-keys vs (map))) (want (all-expected (all-targets) (map)))) (append (extra (map-keys want) have "missing variant " nil) (extra (map-keys have) want "unknown variant " nil))))
+(def- arm-errors (arms) (extra (lacking arms (other-arms) nil) (map) "the runtime has parts for a tag that no variant has: " nil))
 (def- op-errors (ops) (let ((u (unknown-ops ops nil))) (if (null u) nil (list (cat "operations that this check does not know: " (s/join-nonempty (s/sort-strings u) " "))))))
 (def- output-errors (p)
-  (let ((counts (count-labels (nth 0 p) (map)))) (append (op-errors (nth 2 p)) (append (unlisted (all-targets) (nth 3 p) nil) (append (gaps (all-targets) counts (nth 1 p) nil) (strangers (map-keys counts) (target-names (all-targets) nil) nil))))))
+  (let ((counts (count-labels (nth 0 p) (map)))) (append (op-errors (nth 2 p)) (append (append (variant-errors (nth 3 p)) (arm-errors (nth 4 p))) (append (gaps (all-targets) counts (nth 1 p) nil) (strangers (map-keys counts) (target-names (all-targets) nil) nil))))))
 
 ;; Compile the printer with the modules of the compiler, run it and read what it prints.
 (def- print-runtime () (!io !fs !exec !try)
@@ -903,6 +926,10 @@
  (block push () (= (r i64) (call (sym rt_push_locked) w act)) (call (sym rt_spin_unlock) w) (ret))
  (block skip () (= (h b1) (l.eq un (i 0))) (br h free done))
  (block free () (call (sym rt_spin_unlock) w) (ret)) (block done () (ret)))
+(\"windows\" \"linux-x64\") (func rt_finish ((w i64)) -> () (block entry ((w i64))
+  (= (a ptr) (l.i64.to.ptr w)) (= (tc i64) (l.load (type i64) a (i 48))) (= (p ptr) (l.i64.to.ptr tc)) (l.store (type i64) p (i 128000) (i 1)) (call (sym rt_spin_unlock) w) (ret)))
+(\"windows\" \"linux-x64\") (func rt_hand ((w i64) (act i64)) -> () (block entry ((w i64) (act i64))
+  (call (sym rt_spin_lock) w) (call (sym rt_finish) w) (ret)))
 (\"linux-x64\") (func rt_stop ((tc i64)) -> () (block entry ((tc i64)) (ret)))
 (\"linux-x64+acr-lib\") (func rt_stop ((tc i64)) -> () (block entry ((tc i64)) (= (p ptr) (l.i64.to.ptr tc)) (l.store (type i64) p (i 130176) (i 0)) (ret)))")
 ;; Rows that the samples have to give as they are.
@@ -913,6 +940,7 @@
     "rt_free NurMag+8 store [[tc+122896]+48] [*]x16 x1 linux-x64,windows"
     "rt_ring ClBuf store arg:tc [&clMask]x8 x1 linux-x64,windows"
     "rt_select calls rt_push_locked w=arg:w holding arg:w x1 linux-x64,windows"
+    "rt_hand calls rt_finish w=arg:w holding arg:w x1 linux-x64,windows"
     "rt_note takes arg:act+64 x1 linux-x64,windows"
     "rt_stop NurMag store arg:tc x1 linux-x64(lib)"))
 ;; A fault `(ROUTINE OLD NEW ROW)` edits a sample, or adds the routine NEW if OLD is empty. `ROUTINE LABEL` edits it in one variant only. ROW is a part of the difference that
@@ -952,7 +980,11 @@
     ("rt_spin_lock windows" "(i 0) (i 1)" "(i 0) (i 2)" "+ rt_select calls rt_push_locked w=arg:w with no lock seen x1 windows")
     ("rt_spin_unlock windows" "(l.store.rel (type i64) p (i 0) (i 0) (ord rel))" "" "+ rt_note frees arg:act+64 x1 linux-x64")
     ("rt_spin_lock linux-x64+otel" "(jump again)" "(ret)" "+ rt_select calls rt_push_locked w=arg:w with no lock seen x1 linux-x64(otel)")
-    ("rt_slot linux-x64+otel" "(l.add s off)" "(l.add s (i 8))" "+ rt_free NurMag+8 store [[tc+122896]+48] [*]x16 x1 linux-x64(plain) windows")
+    ("rt_slot linux-x64+otel" "(l.add s off)" "(l.add s (i 8))" "+ rt_free NurMag+8 store [[tc+122896]+48] [*]x16 x1 linux-x64(!otel) windows")
+    ("rt_push_locked" "(ret r)" "(call (sym rt_push_locked) act w) (ret r)" "+ rt_push_locked calls rt_push_locked w=arg:act x1 linux-x64,windows")
+    ;; A call that frees a lock: with another context, and without the lock.
+    ("rt_hand" "(sym rt_finish) w" "(sym rt_finish) act" "+ rt_hand calls rt_finish w=arg:act holding arg:w")
+    ("rt_hand" "(call (sym rt_spin_lock) w)" "" "+ rt_hand calls rt_finish w=arg:w x1")
     ("rt_ring" "(i 256)" "(i 512)" "+ rt_ring ClBot sub from 512")
     ("rt_ring" "(i 255)" "(i 511)" "+ rt_ring ClBuf store arg:tc [&511]x8")
     ("rt_ring" "(l.fence (ord sc))" "(l.fence (ord rel))" "+ rt_ring fence rel")
@@ -989,16 +1021,19 @@
 ;; Output of the printer that has to be refused: without a target, a variant or an assembly, with an unknown target or operation.
 (def- without-label (us l acc) (if (null us) (reverse acc) (without-label (cdr us) l (let ((ls (drop-like (car (car us)) l nil))) (if (null ls) acc (cons (cons ls (cdr (car us))) acc))))))
 (def- drop-like (ls l acc) (if (null ls) (reverse acc) (drop-like (cdr ls) l (if (s/starts-with (car ls) l) acc (cons (car ls) acc)))))
-(def- drop-variants (vs g acc) (if (null vs) (reverse acc) (drop-variants (cdr vs) g (if (and (equal (car (car vs)) "linux-x64") (member g (car vs))) acc (cons (car vs) acc)))))
+(def- drop-variant (vs k acc) (if (null vs) (reverse acc) (drop-variant (cdr vs) k (if (equal (variant-key (car (car vs)) (cdr (car vs))) k) acc (cons (car vs) acc)))))
 (def- output-faults (p)
-  (let ((us (nth 0 p)) (as (nth 1 p)) (ops (nth 2 p)) (vs (nth 3 p)))
-    (list (cons "the list of variants of linux-x64 is not complete" (list us as ops (cdr (drop-variants vs "otel" nil))))
-          (cons "target ios-a64 has only 0 routines" (list (without-label us "ios-a64" nil) as ops vs))
-          (cons "variant acr-lib of darwin-a64 was not printed" (list (without-label us "darwin-a64+acr-lib" nil) as ops vs))
-          (cons "the assembly of linux-x64 was not printed" (list us (cdr as) ops vs))
-          (cons "unknown target plan9" (list (cons (list '("plan9") (cadr (car us))) us) as ops vs))
-          (cons "operations that this check does not know: l.swap" (list us as (cons '(op "l.swap" 131) ops) vs))
-          (cons "operations that this check does not know: l.new" (list us as (cons '(op "l.new" nil) ops) vs)))))
+  (let ((us (nth 0 p)) (as (nth 1 p)) (ops (nth 2 p)) (vs (nth 3 p)) (arms (nth 4 p)))
+    (list (cons "missing variant linux-x64+acr-no-links+acr-no-monitors+acr-no-node+acr-no-reactor+acr-no-recv-stash+acr-no-spawn-link+otel"
+            (list us as ops (drop-variant vs "linux-x64+acr-no-links+acr-no-monitors+acr-no-node+acr-no-reactor+acr-no-recv-stash+acr-no-spawn-link+otel" nil) arms))
+          (cons "unknown variant windows+acr-new" (list us as ops (cons '("windows" "acr-new") vs) arms))
+          (cons "the runtime has parts for a tag that no variant has: acr-new" (list us as ops vs (cons "acr-new" arms)))
+          (cons "target ios-a64 has only 0 routines" (list (without-label us "ios-a64" nil) as ops vs arms))
+          (cons "variant acr-lib of darwin-a64 was not printed" (list (without-label us "darwin-a64+acr-lib" nil) as ops vs arms))
+          (cons "the assembly of linux-x64 was not printed" (list us (cdr as) ops vs arms))
+          (cons "unknown target plan9" (list (cons (list '("plan9") (cadr (car us))) us) as ops vs arms))
+          (cons "operations that this check does not know: l.swap" (list us as (cons '(op "l.swap" 131) ops) vs arms))
+          (cons "operations that this check does not know: l.new" (list us as (cons '(op "l.new" nil) ops) vs arms)))))
 (def- output-missed (fs acc) (if (null fs) acc (output-missed (cdr fs) (if (member (car (car fs)) (output-errors (cdr (car fs)))) acc (cons (cat "not noticed: " (car (car fs))) acc)))))
 ;; Samples for which the walk with merged states tells other locks than the exact one.
 (def- sorted-event (e) (list (s/sort-strings (car e)) (s/sort-strings (cadr e)) (nth 2 e)))
@@ -1012,9 +1047,12 @@
       (cells-differ (cdr cells) f gs effs0 (if (or (null a) (same-events-p (map-keys (nth 1 a)) (nth 1 a) (nth 1 b))) acc (cons (cat "the two walks differ on " (str (at f 0))) acc))))))
 (def- walk-errors (us vs lean)
   (let* ((sus (solve-units (units us (every-label us (map)) vs) (cdr lean) nil)) (gs (all-callees sus nil))) (walks-differ sus gs (all-effects sus gs (nones sus nil) (map) (map) (map) 12) nil)))
+;; Every set of the variants vs, as numbers from i down to 1, has a text of its own.
+(def- set-texts (i vs m) (if (fx<= i 0) m (set-texts (fx- i 1) vs (put m (tell-where (list i) vs) t))))
+(def- set-errors (vs) (let ((n (fx- (fxshl 1 (len vs)) 1))) (if (fx= (map-len (set-texts n vs (map))) n) nil (list "two sets of variants have the same text"))))
 (def- self-errors (p lean)
   (let* ((sp (printed (samples))) (vs (nth 3 sp)) (us (car sp)) (base (table-lines us nil vs lean)) (m (lines-map base (map))))
-    (append (walk-errors us vs lean) (append (extra (sample-rows) m "a sample does not give the row " nil) (append (missed (faults) us vs lean base nil) (output-missed (output-faults p) nil))))))
+    (append (append (set-errors vs) (walk-errors us vs lean)) (append (extra (sample-rows) m "a sample does not give the row " nil) (append (missed (faults) us vs lean base nil) (output-missed (output-faults p) nil))))))
 
 (def- print-lines (xs) !io (if (null xs) 0 (progn (print (car xs)) (print-lines (cdr xs)))))
 (def- fail (what xs) !io (progn (print (cat "[FAIL] chaselev-layout: " what)) (print-lines xs) 1))
