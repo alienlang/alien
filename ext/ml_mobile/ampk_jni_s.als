@@ -12,7 +12,7 @@
   (if (= op 0)
     (let ((off i64 0))
       (if (u<= arg 1) (return -1))
-      (while (and (>= off 0) (<= off 1008) (<= (+ off 16) (len slots)))
+      (while (u<= off 1008)
         (let ((g i64 (load-u32 slots (+ off 8))))
           (if (and (= (load-u64 slots off) 0) (= (load-u32 slots (+ off 12)) 0) (< g 16777215))
             (progn
@@ -25,7 +25,7 @@
   (let ((idx i64 (- (bit-and arg 127) 1)) (gen i64 (shr arg 7)))
     (if (or (u>= idx 64) (= gen 0) (> gen 16777215) (u> op 3)) (return 0))
     (let ((off i64 (shl idx 4)))
-      (if (and (>= off 0) (<= off 1008) (<= (+ off 16) (len slots)))
+      (if (u<= off 1008)
         (let ((model i64 (load-u64 slots off)) (busy i64 (load-u32 slots (+ off 12))))
           (if (or (= model 0) (!= gen (load-u32 slots (+ off 8))) (!= busy (if (= op 3) 1 0)))
             (return 1))
