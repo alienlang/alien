@@ -580,6 +580,26 @@
       (check (cat tag "-close") t (cdr closed))
       (check (cat tag "-release16-on-close") have (strlib/contains log (tape/event-line 'mtl-release-pipe '(22 316)))))))
 
+;; A scalar library builds no optional pipelines, and device loss there unwinds the whole open.
+;; An ordinary optional-pipeline compile failure keeps the scalar library, so only the lost case must fail.
+(def- test-metal-library-gaps ((file str)) -> i64 (!fs !fs-ro)
+  (let* ((d (tape/make-tape file "" 'scalar "")) (_reset (tape/reset-tape file))
+         (s (opened (m/mtl-open d 6 "metal"))) (log (read-file file))
+         (split (m/mtl-configure s nil 2))
+         (closed (m/mtl-close d (car split)))
+         (bad (tape/make-tape file "" 'sg-lost "")) (_reset2 (tape/reset-tape file))
+         (lost (m/mtl-open bad 6 "metal")) (lost-log (read-file file)))
+    (+ (check "m-scalar-last-pipeline" t
+         (strlib/ends-with log (tape/event-line 'mtl-compile '(22 15 "alien_copy_strided_f32"))))
+      (check "m-scalar-no-simdgroup" nil (c/session-sg s))
+      (check "m-scalar-simdgroup-refused" -1 (cdr (m/mtl-configure s t 0)))
+      (check "m-split-two" (cons 0 2) (cons (cdr split) (c/session-split (car split))))
+      (check "m-scalar-close" t (cdr closed))
+      (check "m-sg-device-lost" (cons -5 nil) lost)
+      (check "m-sg-lost-unwinds-dummy" t (strlib/contains lost-log (tape/event-line 'mtl-free '(22 100))))
+      (check "m-sg-lost-releases-device-last" t
+        (strlib/ends-with lost-log (tape/event-line 'mtl-release '(22)))))))
+
 ;; Inject recording or submit failure and, independently, failure of the abort itself.
 (def- test-abort ((file str) (fault sym) (metal bool) (primary i64) (prior i64)) -> i64 (!fs !fs-ro)
   (let* ((d (tape/make-tape file "custom.so" 'ok "")) (bad (tape/make-tape file "custom.so" fault ""))
@@ -763,7 +783,7 @@
       (test-sg-open file 'sg-disabled (cat sg16 sg17) t)
       (test-abort file 'vk-bind-abort nil -3 0) (test-abort file 'vk-submit-abort nil -4 -2)
       (test-abort file 'mtl-bind-abort t -3 0) (test-wide-vk file)
-      (test-vk-memory-edges file raw) (test-metal-special file raw)
+      (test-vk-memory-edges file raw) (test-metal-special file raw) (test-metal-library-gaps file)
       (test-weight-identification nil) (test-weight-identification t))))
 
 ;; Test only with isolated on-disk tape files. All modes print the same observed assertion count.
@@ -784,6 +804,7 @@
                              (check "m-default" 0 (m/mtl-ordinal "metal"))
                            (check "m-ordinal-leading-zero" 12 (m/mtl-ordinal "metal:0012"))
                            (check "m-ordinal-empty" -2 (m/mtl-ordinal "metal:"))
+                             (check "m-ordinal-max" 2147483647 (m/mtl-ordinal "metal:2147483647"))
                              (check "m-ordinal-overflow" -2 (m/mtl-ordinal "metal:2147483648")))))))))))
     (print (cat "[PASS] Metal Vulkan dispatch: " (str count) " checks"))
     0))
