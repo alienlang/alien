@@ -5,7 +5,7 @@
   (export
     silk-smmul silk-div32-varq-exact silk-inv32-varq-exact silk-nlsf2a-exact silk-nlsf2a-exact-fast
     wrap-s32-u64 tap-dot ltp-dot add-sat32 shl-sat32 round-shr lpc-analysis-into scale-smulww copy-self-i64
-    ltp-history set-ltp-q14 interp-nlsf)
+    ltp-history ltp-history-first whiten-past set-ltp-q14 interp-nlsf)
 
   (import audio_rt.opus_rc :as rc)
   (import common_util :as _cu)
@@ -274,6 +274,23 @@
          (fill-sltp-self ba s-idx win-b 0 (fx+ lag 2) inv-g)))
       ((not (fx= g-adj 65536)) (scale-smulww buf (fx- s-idx (fx+ lag 2)) 0 (fx+ lag 2) g-adj))
       (t buf)))
+
+  ;; The last `lag + 2` samples of the past output `out-buf[0..ltp-m)` whitened with `a`, after `ord` zeros.
+  (def whiten-past ((out-buf i64-vec) (a i64-vec) (ord i64) (ltp-m i64) (lag i64)) -> i64-vec
+    (let* ((st-ix (imax 0 (fx- (fx- (fx- ltp-m lag) ord) 2)))
+           (win-len (fx- ltp-m st-ix)))
+      (lpc-analysis-into (i64-vec-make win-len 0) out-buf st-ix a 0 win-len ord 0)))
+
+  ;; Fill `buf[s-idx - 1 - i] = silk_SMULWB(inv-g, white[n - 1 - i])` for `i` up to `cnt`.
+  (def- fill-sltp-from ((buf !i64-vec) (s-idx i64) (white i64-vec) (n i64) (i i64) (cnt i64) (inv-g i64)) -> !i64-vec
+    (if (fx>= i cnt)
+      buf
+      (let ((v (st/silk-smulwb inv-g (i64-vec-ref white (fx- (fx- n i) 1)))))
+        (fill-sltp-from (i64-vec-set buf (fx- (fx- s-idx i) 1) v) s-idx white n (fx+ i 1) cnt inv-g))))
+
+  ;; `ltp-history` of subframe 0 at gain `gk` from the `whiten-past` samples `white`, for `cnt = lag + 2` states.
+  (def ltp-history-first ((buf !i64-vec) (white i64-vec) (gk i64) (ltp-sc-q14 i64) (s-idx i64) (cnt i64)) -> !i64-vec
+    (fill-sltp-from buf s-idx white (i64-vec-len white) 0 cnt (fxshl (st/silk-smulwb (silk-inv32-varq-exact gk 47) ltp-sc-q14) 2)))
 
   ;; Unpack the 5 taps of LTP codebook entry `vq[vo..]` into Q14 `q14[bo..bo+4]`.
   (def set-ltp-q14 ((q14 !i64-vec) (bo i64) (vq i64-vec) (vo i64)) -> !i64-vec
