@@ -3,8 +3,6 @@
 #ifndef AMPK_KERNELS_H
 #define AMPK_KERNELS_H
 
-#include <stddef.h>
-#include <stdint.h>
 #include "ampk_numerics.h"
 
 /* Function types of the tier table. Native-width results match Alien-S usize and Wasm call_indirect signatures.

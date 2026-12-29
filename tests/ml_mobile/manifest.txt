@@ -5,6 +5,7 @@
 # The runner discovers .als files for fmt and size and validates the source-checks inventory.
 # The shared hygiene checker validates the execution mappings, where .als rows list execution suites only.
 # source-checks: bench/ml_mobile/apple_footprint_gate.als fmt,size
+# source-checks: bench/verify/ml_mobile/native_bounds_seed_s.als fmt,size
 # source-checks: tests/ml_mobile/harness/rt_math_simd.als fmt,size
 # source-checks: examples/ml_mobile/android/ampk_jni_s.als fmt,size
 # source-checks: examples/ml_mobile/ios/ampk_timing_host_s.als fmt,size
