@@ -1,4 +1,3 @@
-;;; tools/xao_linker/xa_xao_build_b.aln -- Contiguous companion shard split from tools/xao_linker/xa_xao_build.aln.
 ;; Parse an ASCII unsigned octal mode string (e.g. "700", "2700", "1777") into an integer, or -1 on invalid input.
 (def- xal-parse-octal-loop ((s str) (i i64) (n i64) (acc i64)) -> i64 (if (fx>= i n) acc (let ((c (at s i)))
       (if (and (fx>= c 48) (fx<= c 55)) (xal-parse-octal-loop s (fx+ i 1) n (fx+ (fxshl acc 3) (fx- c 48))) -1))))
@@ -629,7 +628,6 @@
        (bind (sums sig-cache1 has-std-parse) (xal-merge-all-summaries user-paths hit-map miss-map sig-cache0))
        (_sv (if (not (null misses)) (xal-save-sig-cache secret sig-cache-path sig-cache1) nil))
        (include-stdlib (not has-std-parse)) (scan-ns (fx- (sys-time-ns) t-scan0))
-       ;; 2. Collect _stdlib and XIF1 interface misses and compile them IN PARALLEL together!
        (t-comp0 (sys-time-ns)) (std-x2 (xal-path-join cache-dir (cat "_stdlib_" comp-key ".xao2")))
        (std-raw0 (if include-stdlib (xal-read-authentic secret std-x2) nil))
        (std-hit (if include-stdlib (not (null std-raw0)) t))
@@ -675,7 +673,6 @@
                 (cond ((vecp std-obj) (put m0 std-x2 std-obj))
                       (std-raw (put m0 std-x2 std-raw))
                       (t m0))))
-       ;; 3. Plan user objects (retaining authenticated hit bytes) & compile misses in parallel
        (bind (user-x2s comp-jobs uhits umisses raws-map) (xal-plan-all-objs user-paths eff-paths hashes sizes sums
            (vec compiler-bin comp-key cache-dir gmap umap2 cmap2 secret ictx (cons target tc-mode))
            raws0))
@@ -920,7 +917,6 @@
                 (xal-output-input-alias out-elf (cons compiler-label (cons manifest-path user-paths)))
                 (values nil nil)))
             (fail-if merr) (fail-if alias-err) (fail-when alias (cat "XAO output aliases a build input: " alias))
-            ;; 1. Content-hash every manifest file (retaining src-map in RAM up to 4 MiB!)
             (bind-ok (fstats src-map ferr) (xal-hash-all-sources-with-srcs user-paths nw))
             (n-user (xal-list-len user-paths)) (mkey (xal-manifest-key comp-key fstats))
             ;; Fast path: manifest-level content-verified plan cache hit!
@@ -936,9 +932,7 @@
                  compiler-bin comp-bytes comp-key compiler-label secret target is-a64
                  cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode comp-raw-sha)))))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Wave-T14: cross-unit constrained generic templates and template-instance COMDAT folding
-;;; ---------------------------------------------------------------------------
 ;;; A unit publishes `(__xa_tgen_meta "<name>" <pub> <def-form> (("<fn>" <ar> <umask> <cmask> <pub> <stub>) ...) ("<free>" ...))` for every
 ;;; template its public constrained generics reach (`xa-tgx-plan` in src/comp/traits/xa_comp_traits.aln). A unit that pulls the
 ;;; record gets the template's free references as candidate references (so its stdlib and sibling callees resolve as externs)
@@ -1204,9 +1198,7 @@
           (if (has umap nm) (del umap nm) umap) (xal-t18c-del-bor (if (has cmap nm) (del cmap nm) cmap) nm))
         (xal-sig-override-sigs (cdr names) smap ovr sovr gmap umap cmap)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Expanded target parity: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-pc-windows-msvc
-;;; ---------------------------------------------------------------------------
 
 ;; Encode an unsigned 32-bit big-endian integer as a 4-byte binary string for COFF `.lib` linker member `/`.
 (def- xal-coff-u32be ((v i64)) -> str (xal-bytes-of (list (fxand (fxshr v 24) 255) (fxand (fxshr v 16) 255)
@@ -1428,9 +1420,7 @@
                                          target plan-p)
                                     nil))))))))))))))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Whole-Program Cached Linux ELF64 `-g` (DWARF) Builder
-;;; ---------------------------------------------------------------------------
 
 ;; True when `tc-mode` carries the `-g` / `--debug-info` (`+dbg`) flag.
 (def xal-dbg-mode-p ((tc-mode str)) -> bool (fx>= (string-find tc-mode "+dbg" 0) 0))
@@ -1606,9 +1596,7 @@
                                "linux-dbg-elf" target)
                           nil)))))))))))))
 
-;;; ============================================================================
 ;;; Component C3 Driver: --link-xao-files, --stdlib-cache & --prebuild-stdlib
-;;; ============================================================================
 
 ;; Split comma-separated file list string `s` into non-empty path strings.
 (def- xal-sc-split-csv ((s str) (pos i64) (n i64) acc) -> xal-StrList (if (fx>= pos n) (reverse acc)

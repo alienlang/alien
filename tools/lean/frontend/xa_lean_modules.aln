@@ -166,9 +166,6 @@
 (def xal-check-i64vec-defuns-opts (defuns smap dmap vmap partial-vecs)
   (xal-check-i64vec-defuns-loop defuns smap dmap vmap (xal-collect-defun-ret-vlens defuns smap dmap (map)) partial-vecs))
 
-;; Entry point running the typed-vector soundness audit across all pure functions (strict mode).
-(def xal-check-i64vec-defuns (defuns smap dmap vmap)
-  (xal-check-i64vec-defuns-opts defuns smap dmap vmap nil))
 
 ;; Verify typed-vector safety across both sides of every parsed `law`, `bidi-law`, or `verify-theorem`.
 (def xal-check-i64vec-laws (laws vmap)
@@ -199,9 +196,6 @@
         (cons t nil)
         (xal-check-i64vec-top-other top-other vmap)))))
 
-;; Run typed-vector safety verification in strict mode.
-(def xal-check-i64vec-parsed (defuns laws top-other tenv)
-  (xal-check-i64vec-parsed-opts defuns laws top-other tenv nil))
 
 ;;; Wave-T11 exact `int` / numeric `num` fail-closed audit.
 ;;; An `int` is an exact arbitrary-precision integer, so it carries NO fix61 range: the unboxed Int companion
@@ -705,10 +699,6 @@
     (xal-let-ok ((rd (xal-in-check-defuns defuns env))
                  (rl (xal-in-check-laws laws env)))
       (xal-in-check-list top-other env "top-level"))))
-
-;;; ============================================================================
-;;; Section 6b: Pure Module & Import Validation + Flattener (Sprint 4 Parity)
-;;; ============================================================================
 
 ;; Checks whether a byte is an ASCII letter or underscore allowed to start a module path segment.
 (def xal-mod-seg-start-p (c)
@@ -2469,7 +2459,6 @@
         (let ((env0 (vec nil (at col 2) (at col 3) (at col 4) (map) (map) (at col 0) nil (at col 3))))
           (xal-mod-rw-top-list forms env0 nil nil))))))
 
-;;; ---- Wave-T18 Pillar C: `&` borrow parameter types
 ;;; A read-only borrow `(&vec T)` / `&strbuf` ... is a static qualifier the compiler checks and erases; for this tool it
 ;;; is exactly its base type (value semantics are unchanged), so every top-level and module `def` / `def-` parameter
 ;;; type is erased before the tool runs. A borrow type anywhere else stays and is rejected as an unknown type.

@@ -2,10 +2,6 @@
 ;;; first half of the VC generator (arithmetic, vector ops, stdlib helpers, patterns and matches).
 ;;; Concatenated after xa_verify_kernel.aln into build/xa_verify_all.aln (Makefile VERIFY_MODULES).
 
-;;; ============================================================================
-;;; Section 5: Symbolic VC Generator (Contracts, Safety, Termination & Laws)
-;;; ============================================================================
-
 ;; Symbolic State: (vec next-id terms tcache hyps-le hyps-teq hyps-tne vc-cnt cert-cnt evs check-mode)
 ;; `evs` logs the runtime checks (trap events) this path definitely executed; `check-mode` makes event sites
 ;; demand a justification from that log instead of extending it (used only by the --equiv-orig trap model).
@@ -209,7 +205,6 @@
         ((eq (car dr) 'dead) (xan-vc-prune-states (cdr sts) acc))
         (t (xan-vc-prune-states (cdr sts) (cons (cdr dr) acc)))))))
 
-;; ---- --equiv-orig trap-event model ----
 ;; Every runtime check the verifier does not prove away (an unvalidated value meeting a type guard, a re-checked
 ;; accessor, an ADT arity check, an opaque call) can trap on inputs that pass the entry guards. Normal evaluation logs
 ;; each such check as an event `(vec kind term-ids)`; in check mode (st slot 9 = t) an event must instead be justified

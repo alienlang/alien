@@ -1,5 +1,3 @@
-;;; tools/scripts/perf_guard/measure.aln -- Host probing, PMU/Cachegrind parsing, and 32-core dynamic actor pool
-;;;
 ;;; Provides host capability probes (perf 4-counter PMU, valgrind cachegrind, x86-64/AArch64 host-id,
 ;;; up-to-32 quiet physical CPU selection), multi-counter PMU and Cachegrind parsers, a dynamic per-CPU
 ;;; pinned actor work queue with zero wave barriers, solo unpinned execution, clean env -i isolation,
@@ -19,9 +17,7 @@
   (import sh :as sh)
   (import str :as s)
   (import bench :as bench)
-  ;; ===========================================================================
   ;; Pure Scanning, Sorting, and Result/GC Field Parsers
-  ;; ===========================================================================
   ;; True when x is a non-empty string.
   (def- nonempty-str-p ((x any)) -> bool (and (stringp x) (fx> (len x) 0)))
   ;; True when x is in integer list xs.
@@ -95,9 +91,7 @@
       ((fx>= (field-pos ln "PEAK_LIVE=" 0) 0) (gc-field ln "PEAK_LIVE"))
       ((or (equal ht "aarch64-linux") (equal ht "aarch64-apple-darwin")) (gc-field ln "TRUE_PEAK_LIVE"))
       (t -1)))
-  ;; ===========================================================================
   ;; Multi-Counter PMU and Cachegrind Parsing
-  ;; ===========================================================================
   ;; Prefix of ln before any '#' perf annotation comment so comment text cannot match event names.
   (def- before-hash ((ln str)) -> str (let ((p (string-find ln "#" 0))) (if (fx< p 0) ln (sub ln 0 p))))
   ;; True when a perf stat line carries a multiplexing percentage other than 100.00%.
@@ -144,9 +138,7 @@
   (def- parse-cg-lines ((ls (list str)) (ir i64) (d1m i64)) -> (vec any) (if (null ls) (vec ir d1m)
       (let* ((ts (drop-vg-prefix (s/split-ws (car ls)))) (v-ir (cg-metric-val ts "I" "refs:")) (v-d1 (cg-metric-val ts "D1" "misses:")))
         (parse-cg-lines (cdr ls) (if (fx>= v-ir 0) v-ir ir) (if (fx>= v-d1 0) v-d1 d1m)))))
-  ;; ===========================================================================
   ;; CPU List Parsing, Host Probing, and Extended host-id
-  ;; ===========================================================================
   ;; Parses a CPU list such as "2-4,7, 9" into a list of CPU numbers.
   (def parse-cpu-list ((t0 str)) -> (list i64) (cpu-list-parts (s/split-char (s/trim t0) 44) nil))
   ;; Accumulates individual CPUs and inclusive ranges for parse-cpu-list.
@@ -437,9 +429,7 @@
       (let* ((_w work) (tbin (if (sh/exec-p "/bin/true") "/bin/true" (or (sh/which "true") "/bin/true")))
              (r (sh/exec-env (c-locale nil) (list vg-bin "--tool=cachegrind" "--cache-sim=yes" "--cachegrind-out-file=/dev/null" tbin) ""))
              (cg (if (fx= (at r 0) 0) (parse-cachegrind (at r 2)) (vec -1 -1)))) (and (fx= (at r 0) 0) (fx> (at cg 0) 0) (fx>= (at cg 1) 0)))))
-  ;; ===========================================================================
   ;; Environment Isolation, Helpers, and Task File Paths
-  ;; ===========================================================================
   ;; Environment overrides disabling all compiler-side caches for reproducible cold compiles.
   (def cold-env () -> (list any) (list (cons "NO_CACHE" "1") (cons "ALIEN_NO_MACRO_CACHE" "1") (cons "ALIEN_NO_MOD_CACHE" "1") (cons "ALIEN_NO_DERIVED_CACHE" "1")
           (cons "ALIEN_SCRIPT_NO_CACHE" "1")))
@@ -499,9 +489,7 @@
   (def- time-shim () -> str "s=$(date +%s%N); case \"$s\" in ''|*[!0-9]*) s=$(perl -MTime::HiRes=time -e 'printf \"%d\", time()*1e9' 2>/dev/null); \"$@\"; r=$?; e=$(perl -MTime::HiRes=time -e 'printf \"%d\", time()*1e9' 2>/dev/null);; *) \"$@\"; r=$?; e=$(date +%s%N);; esac; case \"$s$e\" in ''|*[!0-9]*) ;; *) echo $((e - s)) > \"$0\";; esac; exit $r")
   ;; Shell chdir trampoline entering $1 safely before execing the wrapped command.
   (def- cd-shim () -> str "case \"$1\" in -) CDPATH= cd -- \"./-\";; *) CDPATH= cd -- \"$1\";; esac && shift && exec \"$@\"")
-  ;; ===========================================================================
   ;; 32-Core Dynamic Per-CPU Actor Work Queue, Solo Runner, and Cachegrind
-  ;; ===========================================================================
   ;; Extracts a compact primitive config map for worker actors so spawn avoids copying large catalog maps.
   (def- worker-cfg ((cfg any)) -> any (!fs-ro !exec !try)
     (let ((to-bin (if (nonempty-str-p (get cfg "timeout-bin")) (get cfg "timeout-bin") (sh/sys-which "timeout")))
@@ -855,9 +843,7 @@
                  (cg-cpus (if (pairp cpus) (take-n cpus 8 nil) nil)) (jobs0 (if (and (has cfg "jobs") (fixnump (get cfg "jobs"))) (get cfg "jobs") 8))
                  (cg-jobs (cond ((fx> jobs0 8) 8) ((fx< jobs0 1) 1) (t jobs0))) (cg-cfg (put (put cfg "cpus" cg-cpus) "jobs" cg-jobs))
                  (raw (run-dynamic-pool cg-cfg (cg-pool-tasks cfg vg-bin cg-tasks nil)))) (cg-parse-results (get cfg "work") cg-tasks raw (make-map)))))))
-  ;; ===========================================================================
   ;; Leaf C-ABI Result Absorption (v3, Bug A Fix)
-  ;; ===========================================================================
   ;; Folds Alien vs C leaf C-ABI results for repetition rep. Handles pa <= pc cleanly (insns = max(0, pa - pc)) while also recording alien_insns, add1_ps, mix_ps, ps_per_call, and full-PMU cycles/branches/branch_misses.
   (def absorb-leaf-v3 ((cfg any) (st any) (res any) (rep i64)) -> any (!fs-ro !try)
     (let* ((ia (cat "r:leafA:" (str rep))) (ic (cat "r:leafC:" (str rep))) (ra (get res ia)) (rc (get res ic))) (cond

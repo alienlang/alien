@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/pre_push/check-dir-density.aln -- Keeps every directory at 50 direct tracked files or fewer.
 ;;; A change fails when it leaves a directory over the larger of 50 and its count on the comparison commit.
 ;;; check_pre_push.aln runs this from the trusted ref, so a change is never judged by its own copy.
 ;;; Comparison commit and checked tree, per mode:

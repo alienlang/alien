@@ -1,9 +1,4 @@
-;;; xa_opt_pure.aln -- alien-opt shard 2: the pure (non-effectful) expression classifier, type-expression validation and impure-defun discovery.
 ;;; Concatenated after xa_opt_core.aln into build/xa_opt_all.aln (Makefile OPT_MODULES).
-
-;;; ============================================================================
-;;; Section 3: Pure (Non-Effectful) Expression Classifier (xao-pure-expr-p)
-;;; ============================================================================
 
 ;; Conservative pure (non-effectful) allowlist: ops with no side effects,
 ;; I/O, actor, JIT, or mutation. Totality / trap-freedom is tracked separately

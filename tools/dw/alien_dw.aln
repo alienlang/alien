@@ -1,4 +1,3 @@
-;;; tools/dw/alien_dw.aln -- Standalone Interactive & Batch AlienDW AlienQL (AQL) CLI / REPL
 ;;; Build: build/alien -O2 --lib-dir lib --file tools/dw/alien_dw.aln --out-elf build/alien-dw
 ;;; Usage:
 ;;;   alien-dw -e "(create-table s ((k i32) (v f64))) (insert s ((1 10.5) (2 20.5))) (query :from s :group (k) :select ((count *) (sum v)) :order ((asc k)))"

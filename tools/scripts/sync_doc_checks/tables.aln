@@ -1,5 +1,3 @@
-;;; tools/scripts/sync_doc_checks/tables.aln -- No-Table Policy and README-ICON-TABLE HTML/Markdown guards
-;;;
 ;;; Enforces the repo-wide No-Table Policy (disallowing Markdown pipe tables and
 ;;; HTML <table> tags outside fenced code blocks) and validates the narrow 2-column
 ;;; <!-- README-ICON-TABLE:START/END --> block permitted in README.md.

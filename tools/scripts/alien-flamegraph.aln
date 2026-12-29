@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/alien-flamegraph.aln -- Zero-dependency Alien profiler front end and SVG flamegraph generator
-;;;
 ;;; Thin imperative shell over the pure lib/devtools/prof.aln core (parsing, ranking, diffing, SVG rendering):
 ;;;   ./tools/scripts/alien-flamegraph.aln --in profile.txt --out flame.svg [--title TEXT]
 ;;;   ./tools/scripts/alien-flamegraph.aln --diff before.txt after.txt --out diff.svg

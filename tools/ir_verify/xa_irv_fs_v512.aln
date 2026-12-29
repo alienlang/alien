@@ -1,4 +1,3 @@
-;;; tools/ir_verify/xa_irv_fs_v512.aln -- Independent AVX-512 rules for Typed Alien-S MIR dumps in `alien-ir-verify`.
 ;;; Runs before the static-storage and Tier-B passes of an `x64-alien-s` dump. It checks the shape of the masked, VNNI and BF16
 ;;; EVEX instructions, that `k1` holds a mask of the right width where one is used, that no 256- or 512-bit value stays in a
 ;;; register across `vzeroupper` or a call, that the private CPU probe is exactly
@@ -229,7 +228,6 @@
          (xav-v5-word-err (cdr r1) fn (fx+ i 2)))
         (t (cat fn "@" (str i) ": CPU probe word used outside a cached feature check"))))))
 
-;;; ---- Feature guards ----
 ;;; The existing guard pass tracks one cached flag from its load through copies, spills and `test`/`cmp` to a branch.
 ;;; Pass 0 shows it every answer as the AVX-512 flag (VNNI and BF16 each imply it). A pass for feature bit 2 or 4 shows it
 ;;; only that feature's answer, and hides every other AVX instruction behind one with the same effect on spill slots, so a
@@ -301,8 +299,6 @@
     (cond ((not (null ea)) (cat "AVX or AVX-512 disallowed without a CPU guard: " ea))
           ((not (null eb)) (cat "AVX-512 VNNI disallowed without a CPU guard: " eb))
           ((not (null ec)) (cat "AVX-512 BF16 disallowed without a CPU guard: " ec)) (t ""))))
-
-;;; ---- Dump root ----
 
 ;; True when root element `x` is `(cpu-req ...)`.
 (def- xav-v5-req-elem-p ((x any)) -> bool (and (pairp x) (symbolp (car x)) (equal (str (car x)) "cpu-req")))
@@ -398,9 +394,7 @@
       (let ((r (xav-v5-fents fents (car rq) init (or (not (stringp target)) (fx>= (string-find target "linux" 0) 0)) nil)))
         (if (equal (cdr r) "") (cons (xav-v5-set4 core (car r)) "") (cons nil (cdr r)))))))
 
-;;; ============================================================================
 ;;; AArch64 FEAT_DotProd, FEAT_I8MM & Table-Driven NEON Instructions
-;;; ============================================================================
 ;;; Bit 8 is FEAT_DotProd and bit 16 FEAT_I8MM. This pass knows the encodings from the Arm ARM rather than from the compiler:
 ;;; it checks each `v-n2`, `v-n2a`, `v-n3`, `v-n3a` and `v-smmla-s4` operand, decodes the same instructions out of the staged
 ;;; object, and requires both sequences to be equal. It then proves that every dot product, matrix multiply and call of an
@@ -524,7 +518,6 @@
     ((v-n3a v-smmla-s4 v-sdot-s4 v-udot-s4) (list 'v-fmla 's4 (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (else (if (xav-nx-id-p ins) (list 'mrs-sysreg (nth 1 ins) 23072) ins))))
 
-;;; ---- Feature flow ----
 ;;; Forward must-analysis. State `#(bits regs flag)`: the features proven on every path to this point; for each register, 100 or
 ;;; 101 when it holds ISAR0 or ISAR1, a feature bit when it is nonzero exactly if the CPU has the feature, and 1000 more than
 ;;; that bit when it is also 0 or 1; and the feature that condition `ne` currently means, or 0. Register facts never cross
@@ -658,8 +651,6 @@
   (if (and (pairp form) (fx>= (xav-list-len form) 5) (equal (str (nth 1 form)) "a64-alien-s") (pairp (nth 4 form)))
     (let ((v (xav-nx-prelude form target rt-tbls obj))) (if (equal (at v 1) "") v (vec nil (cat "[a64-alien-s MIR] " (at v 1)) nil)))
     (xav-simd-prelude form target rt-tbls strict)))
-
-;;; ---- AIR-L operand types ----
 
 ;; `(result (operands...) imm-lo imm-hi)` of table operation `k` of `v.neon`, or nil; `imm-lo` is nil without an immediate.
 (def xav-nx-air-sig ((k any)) -> any

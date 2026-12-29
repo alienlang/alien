@@ -389,7 +389,6 @@
         (xae-mfl-wl (xae-mfl-macro-bodies specs nil) hmap (xae-mfl-rv-seed specs hmap ctors macs) (map) (map) nil))
       (cons (map) nil))))
 
-;;; ---- scope-aware template walker ----
 ;; Recognizes unary (unquote ...) and (unquote-splicing ...) holes inside a quasiquote template.
 (def xae-mtp-hole-p (x)
   (and (pairp x) (symbolp (car x)) (pairp (cdr x)) (null (cdr (cdr x)))

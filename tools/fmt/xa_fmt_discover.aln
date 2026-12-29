@@ -1,10 +1,7 @@
-
-;;; ============================================================================
 ;;; Section 5b: Deterministic Macro Discovery (--discover-macros)
 ;;;   Plotkin Anti-Unification (LGG) + Purity-Safe Param Collapsing
 ;;;   + Auto-Gensym Lifting + Tier-2 Foldability Certification + MDL Ranking
 ;;;   Higher-order mode adds scope-dependent holes and bounded subset search.
-;;; ============================================================================
 
 ;; Lexicographically compare two strings byte-by-byte for deterministic candidate tie-breaking.
 (def xaf-disc-str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64

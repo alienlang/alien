@@ -1,4 +1,3 @@
-;;; tools/scripts/pre_push/docs_layout.aln -- Where Markdown files may live under docs/ and how they are named.
 ;;; Guides sit directly in docs/ or in the topic folders docs/internals/, docs/os/ and docs/ml/. Design documents sit in
 ;;; docs/designs/<domain>/ and reports in docs/reports/. All of these names are lowercase kebab-case. Pure: no input or output.
 

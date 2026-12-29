@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/os_lean_extract.aln -- Direct Typed Alien-S -> Init-only Lean 4 extractor for the AlienOS Layer-0 kernel.
-;;;
 ;;; Reads tests/alien_s_os_selftest.aln, locates the quoted Typed Alien-S module returned by
 ;;; `xa-os-s-kernel-mod-src` plus the `probe` leaves of `xa-os-s-emit-hardening-probe`, and delegates
 ;;; struct layout + leaf shallow-embedding emission to `scripts.os_lean_extract_core`.

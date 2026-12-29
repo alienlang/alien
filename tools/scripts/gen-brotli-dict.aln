@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/gen-brotli-dict.aln -- Generate or drift-check RFC 7932 Brotli static dictionary and transforms
-;;;
 ;;; Usage:
 ;;;   ./tools/scripts/gen-brotli-dict.aln --from <dictionary.bin> [--out-dir lib/compressors_mods] [--check]
 ;;;   ./tools/scripts/gen-brotli-dict.aln --check [--out-dir lib/compressors_mods]

@@ -1,7 +1,4 @@
-
-;;; ============================================================================
 ;;; 10. Built-in Self-Test (--self-test: XAO1 + XAO2 + ELF64 + rc==42 + Sig Scan)
-;;; ============================================================================
 
 ;; Self-test helper appending an x86-64 RIP-relative instruction prefix, 4-byte placeholder, and TEXT_REL32 record.
 (def xal-emit-rip ((code-rev xal-StrList) (rels-rev (list xal-IntStrPair)) (cur-len i64) (pfx-bytes str) (sym str))
@@ -29,19 +26,13 @@
       ;; obj2_get_exit_code: 6 bounds/exports checks -> returns 10 + 2 + 30 = 42!
       (xal-binds
           (((c6 r6 l6) (xal-emit-rip c5 r3 fn-off (xal-bytes-of '(72 141 53)) "obj2_glob_bounds"))
-           ;; 1. [rsi+0] == [rsi+8] else 91
            ((c7 l7) (xal-emit-raw c6 l6 (xal-bytes-of '(72 139 6 72 59 70 8 116 6 184 91 0 0 0 195))))
-           ;; 2. [rsi+8] <= &xg_const_val < [rsi+16] else 92
            ((c8 r8 l8) (xal-emit-rip c7 r6 l7 (xal-bytes-of '(72 141 21)) "xg_const_val"))
            ((c9 l9) (xal-emit-raw c8 l8 (xal-bytes-of '(72 59 86 8 115 6 184 92 0 0 0 195 72 59 86 16 114 6 184 92 0 0 0 195))))
-           ;; 3. [rsi+16] == [rsi+24] else 93
            ((c10 l10) (xal-emit-raw c9 l9 (xal-bytes-of '(72 139 70 16 72 59 70 24 116 6 184 93 0 0 0 195))))
-           ;; 4. [rsi+24] <= &xm_mut_accum < [rsi+32] else 94
            ((c11 r11 l11) (xal-emit-rip c10 r8 l10 (xal-bytes-of '(72 141 13)) "xm_mut_accum"))
            ((c12 l12) (xal-emit-raw c11 l11 (xal-bytes-of '(72 59 78 24 115 6 184 94 0 0 0 195 72 59 78 32 114 6 184 94 0 0 0 195))))
-           ;; 5. [rsi+32] == [rsi+40] else 95
            ((c13 l13) (xal-emit-raw c12 l12 (xal-bytes-of '(72 139 70 32 72 59 70 40 116 6 184 95 0 0 0 195))))
-           ;; 6. xa_exports_table[0].name_cstr == &obj2_name_cstr else 99
            ((c14 r14 l14) (xal-emit-rip c13 r11 l13 (xal-bytes-of '(76 139 5)) "obj2_exports_ref"))
            ((c15 l15) (xal-emit-raw c14 l14 (xal-bytes-of '(77 139 0))))
            ((c16 r16 l16) (xal-emit-rip c15 r14 l15 (xal-bytes-of '(76 141 13)) "obj2_name_cstr"))
@@ -1262,12 +1253,6 @@
                                      "PATH=/usr/bin:/bin; td=${TMPDIR:-/tmp}; case \"$td\" in /*) ;; *) td=/tmp;; esac; d=$(mktemp -d -- \"${td%/}/${1}.XXXXXX\") && chmod -- u=rwx,go=,a-st \"$d\" && printf %s \"$d\""
                                      "_" pfx) "")))
 
-;; Create a mode-0700 private temporary directory under caller-chosen absolute `base` (passed as argv, never interpolated),
-;; so a caller that already vetted `base` cannot be redirected by `TMPDIR`.
-(def xal-mktemp-dir-in ((pfx str) (base str)) !exec
-  (xal-mktemp-result (sys-exec (list "/bin/sh" "-c"
-                                     "PATH=/usr/bin:/bin; td=$2; case \"$td\" in /*) ;; *) exit 1;; esac; d=$(mktemp -d -- \"${td%/}/${1}.XXXXXX\") && chmod -- u=rwx,go=,a-st \"$d\" && printf %s \"$d\""
-                                     "_" pfx base) "")))
 
 ;; Recursively remove a temporary directory created during builds or self-tests.
 (def xal-rm-temp-dir (dir) !exec

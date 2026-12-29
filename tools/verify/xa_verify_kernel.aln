@@ -2,10 +2,6 @@
 ;;; zero-trust proof kernel (xan-k-*) and the untrusted certifying solver.
 ;;; Concatenated after xa_verify_audit.aln into build/xa_verify_all.aln (Makefile VERIFY_MODULES).
 
-;;; ============================================================================
-;;; Section 3: Exact Linear Forms, Polynomials & Independent Zero-Trust Kernel
-;;; ============================================================================
-;;;
 ;;; TRUSTED COMPUTING BASE (xan-k-*):
 ;;;   Every proof emitted by the untrusted solver MUST pass xan-k-check-refutation
 ;;;   (or xan-k-check-poly-law). All coefficients use exact arbitrary-precision
@@ -950,10 +946,6 @@
                 (xan-k-check-teq hyps-le hyps-teq terms epf t1 t2 (fx+ depth 1)))))
         (t nil)))))
 
-;;; ============================================================================
-;;; Section 4: Untrusted Certifying Solver (CC + CG/FM + McCormick + B&B + Poly)
-;;; ============================================================================
-;;;
 ;;; Every certificate produced by xan-s-refute is ALWAYS independently checked
 ;;; by xan-k-check-refutation in xan-prove-vc before acceptance.
 

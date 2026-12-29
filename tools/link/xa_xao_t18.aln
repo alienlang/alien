@@ -1,7 +1,3 @@
-;;; xa_xao_t18.aln -- Wave-T18 linker support
-
-;;; ---- Pillar C: borrow masks
-;;;
 ;;; A unit with `&` borrow parameters publishes `UNIQ_BORROW <fn> <mask>` (bit i: parameter i < 60 is a read-only
 ;;; borrow) and records `UNIQ_BORROW_CHECKED <fn> <mask>` for every extern whose borrow slots its callers relied on.
 ;;; Binary objects carry both as two extra sections in the `XAO8` wire format (slots 25 and 26 of the decoded
@@ -274,9 +270,6 @@
     (xal-st-xif-build comp "cross-unit &borrow escape"
       (list "(def keep ((v (&vec i64))) -> (vec i64) v)" "(def main () -> i64 (len (keep (vec 1))))")
       "Borrow error: borrowed parameter v of keep cannot be returned" t)))
-
-
-;;; ---- Pillar B: t18 marker, trait2/impl2 effect slots
 
 ;; True for the exact XIF1 feature markers accepted by the linker: t15, t18, t21, and otel.
 (def xal-t18-feat-marker-p ((m str)) -> bool
@@ -611,8 +604,6 @@
 (def xal-t18-dyn-push-types (x rem)
   (let ((spec (nth 1 x)))
     (if (pairp spec) (xal-t18-dyn-push-items (cdr spec) rem) rem)))
-
-;;; ---- Pillar B self-tests
 
 ;; Positive and negative checks for Wave-T18 Pillar B feature markers, 9-element trait2, and 7-element impl2 records.
 (def xal-t18-st-meta () -> (? str)

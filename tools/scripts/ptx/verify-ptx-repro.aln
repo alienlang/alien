@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/ptx/verify-ptx-repro.aln -- Verify (or regenerate with --write) Alien-ML CUDA-source-backed PTX
-;;;
 ;;; Run without arguments to verify the 0 remaining generator-backed headers under ext/ml/ (all retired).
 ;;; Use --write HEADER_STEM to regenerate one header after changing its device source,
 ;;; --only HEADER_STEM to check one generator, or --check-pins-only to verify any
@@ -11,9 +9,7 @@
 (import sh :as sh)
 (import ptx_common :as pc)
 
-;; ===========================================================================
 ;; Constants: Generator Table & PTX_ONLY SHA-256 Pins
-;; ===========================================================================
 
 ;; Returns the CUDA runtime header shim used when compiling generic CUDA C blocks with nvcc.
 (def- cuda-shim () -> str
@@ -49,9 +45,7 @@
 (def- nvrtc13-p ((stem str)) -> bool
   (equal stem "rt_cuda_moe"))
 
-;; ===========================================================================
 ;; NVRTC & NVCC Tooling
-;; ===========================================================================
 
 ;; Returns the C11 dlopen/dlsym runner source for probing and invoking libnvrtc.
 (def- nvrtc-runner-c-source () -> str
@@ -260,9 +254,7 @@
               (error (cat bn ": " (s/trim (at ex 2))))
               (read-file (sh/path-join td "out.ptx")))))))))
 
-;; ===========================================================================
 ;; Source Parsing, .version Pinning & Recompilation Recipes
-;; ===========================================================================
 
 ;; Returns t iff byte b is an ASCII word character (A-Z, a-z, 0-9, '_').
 (def- word-p ((b i64)) -> bool
@@ -404,9 +396,7 @@
            (pinned (pin-ptx-version-lines (s/split-char (cdr it) 10) ptx-ver nil nil)))
       (pin-images-version (cdr images) ptx-ver (cons (cons (car it) pinned) acc)))))
 
-;; ===========================================================================
 ;; Jagged Table Verification, --write Rewriter & Token Comparison
-;; ===========================================================================
 
 ;; Collects all `RT_JAG_PTX_G<digits>` identifiers inside text in order.
 (def- extract-jag-group-syms ((text str) (pos i64) (n i64) (acc (list str))) -> (list str)
@@ -512,9 +502,7 @@
 (def- alist->map ((xs (list (pair str str))) (acc (map str str))) -> (map str str)
   (if (null xs) acc (alist->map (cdr xs) (put acc (car (car xs)) (cdr (car xs))))))
 
-;; ===========================================================================
 ;; Verification Modes (--check-pins-only, --only/--write, default)
-;; ===========================================================================
 
 ;; Verifies one PTX_ONLY entry against its pinned SHA-256 digest and prints [PASS]/[FAIL].
 (def- verify-one-pin ((repo str) (pin (tuple str str str))) -> bool (!io !fs-ro !exec)

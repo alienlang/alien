@@ -1,4 +1,3 @@
-;;; tools/tv/alien_tv_driver.aln -- Trusted Translation Validation (`--verify-compile`) Driver
 ;;; Exact v19 Section 2.1 CLI allowlist, exit codes (0 pass, 1 verify reject, 2 CLI/collision reject, 3 infra/timeout),
 ;;; executable-realpath-only root, umask-safe cleanup, symlink-safe exclusive `--tv-emit-cert` full bundle
 ;;; written pre-publish, exact-buffer atomic commit, unconditional Lean 4.36.0 certification.
@@ -125,9 +124,7 @@
        (if (equal obj-man-txt "") t (write-file-excl (sh/path-join cert-dir "tv_obj_manifest.sexp") obj-man-txt))
        (write-file-excl (sh/path-join cert-dir "tv_report.sexp") report-txt)))
 
-;; ============================================================================
 ;; O(N) Pinned TCB Closure Audit
-;; ============================================================================
 
 ;; Strict proper-list check (rejects dotted / improper lists, Panel C R8-M2!).
 (def- proper-list-p ((xs any)) -> bool
@@ -329,9 +326,7 @@
           ((not (null extra)) (progn (print-err (cat "ERROR: TCB closure has unpinned extra files: " (string-join extra ", "))) 1))
           (t (progn (print (cat "[TCB CLOSURE OK] exact pinned set of " (str (length files)) " files (incl. run_verify.aln + sibling modules), 0 unpinned, 0 src/ imports")) 0)))))))
 
-;; ============================================================================
 ;; Strict Section 2.1 Positive CLI Allowlist Parser
-;; ============================================================================
 
 (def- norm-tv-arch ((t-raw str)) -> str
   (cond ((or (equal t-raw "") (equal t-raw "x86-64-linux") (equal t-raw "x86_64-linux")) "x86-64")

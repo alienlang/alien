@@ -1,4 +1,3 @@
-
 ;; Execute a compiled binary with `ALIEN_GC_STATS=1 ALIEN_PROFILE_JSON=1` and parse `GC_COLLECTIONS=` and `ALLOC_BYTES=`.
 (def xat-run-env-stats (bin args label) !exec
   (let* ((cmd (append (list "/bin/sh" "-c"
@@ -792,10 +791,8 @@
                           "$f64-cross-call+p15rf-GC64K+SRA(cons/vec/struct/data+L2R)+BCE(let-shad/interproc/refinement/wrap)+DCE/CSE/LICM-soundness+O2-precheck+AVX2(f32/i32/u8-vec+tcp-pvec) "
                           "-O1==-O2==GC64K(" (str gc-a) "," (str gc-b) "," (str gc-c) "," (str gc-d) ") OK")))))))))))
 
-;;; ============================================================================
 ;;; Section 14f: Phase 17 -- Explicit Uniqueness !, Scoped (with-arena ...),
 ;;;              Pure-by-Default/!caps/!dyn & Selective (recv-match ...)
-;;; ============================================================================
 
 ;; Return the Phase 17A explicit uniqueness (`!`) fixture exercising all 7 `!` container types and an in-place FBIP benchmark.
 (def xat-p16a-pos-src ()
@@ -1970,10 +1967,8 @@
                "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+"
                "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK")))))
 
-;;; ============================================================================
 ;;; Section 14g: Phase 18 -- Generic data/struct, Inline Refinements,
 ;;;              Deep match & First-Class (module ...) / (import ...)
-;;; ============================================================================
 
 ;; Return the Phase 18A generics fixture testing parameterized `(Option a)`, `(Result ok err)`, `(Box a)`, and nested generic `match`.
 (def xat-p17a-src ()

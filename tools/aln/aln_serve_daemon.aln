@@ -1,11 +1,8 @@
-;;; tools/aln/aln_serve_daemon.aln -- Loopback HTTP/1.1 model server with bounded dynamic micro-batching.
-;;;
 ;;; Endpoints:
 ;;;   GET  /health            engine liveness, device and the registered models (503 once the engine is gone)
 ;;;   GET  /metrics           Prometheus text (?format=json for JSON): global and per-model counters
 ;;;   POST /predict/<model>   {"inputs": [[f, ...], ...]} or {"inputs": [f, ...]} -> {"outputs": [[...], ...]}
 ;;;   POST /reload/<model>    atomically reloads the model from the path registered at startup (empty body)
-;;;
 ;;; Architecture: this ACR green-actor front (lib/acr_http.aln) validates requests and queues them in one
 ;;; batcher actor per model. A batcher sends a batch to the engine actor when the engine is idle and either the
 ;;; queue holds --max-batch-rows rows or its oldest request has waited --max-batch-delay-ms; it never merges more
@@ -14,7 +11,6 @@
 ;;; on cpu or cuda) over a sequence-numbered line protocol, because --acr programs cannot link extern-c; a watchdog
 ;;; actor stops an engine call that outlives --engine-timeout-ms. The engine executable and model paths are fixed
 ;;; at startup; requests can only name a registered model.
-;;;
 ;;; Build and run (see tools/aln/README.md):
 ;;;   build/alien --acr -O2 --lib-dir lib --file tools/aln/aln_serve_daemon.aln --bin build/aln/aln_serve_daemon
 ;;;   LD_LIBRARY_PATH=ext/ml/build build/aln/aln_serve_daemon --model demo=model.json --port 8080
@@ -28,9 +24,7 @@
 (import sh :as sh)
 (import ml.recsys_serve_core :as rs)
 
-;; ---------------------------------------------------------------------------
 ;; Configuration and shared records
-;; ---------------------------------------------------------------------------
 
 ;; Validated server configuration.
 (struct ServeCfg
@@ -93,9 +87,7 @@
 ;; Largest finite f32 magnitude; inputs beyond it would overflow when narrowed to f32.
 (def- f32-max () -> f64 3.4028234663852886e38)
 
-;; ---------------------------------------------------------------------------
 ;; Pure helpers
-;; ---------------------------------------------------------------------------
 
 ;; Returns t when v is neither NaN nor infinite.
 (def- finite-p ((v f64)) -> bool
@@ -195,9 +187,7 @@
 (def- take-n ((xs (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
   (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
-;; ---------------------------------------------------------------------------
 ;; Stats actor: telemetry and per-model counters
-;; ---------------------------------------------------------------------------
 
 ;; Returns per-model counters with delta added to the named counter of model.
 (def- bump ((per (map str (map str i64))) (model str) (key str) (delta i64)) -> (map str (map str i64))
@@ -259,9 +249,7 @@
      (progn (send from (list 'aln-serve-snap nonce st)) (stats-loop st)))
     (ev (stats-loop (stats-apply st ev)))))
 
-;; ---------------------------------------------------------------------------
 ;; Engine actor: owns the engine child process and serializes its protocol
-;; ---------------------------------------------------------------------------
 
 ;; Engine actor state: child handle and pid, liveness, the next protocol sequence number and its peers.
 (struct EngineSt
@@ -479,9 +467,7 @@
     ((:after (if (enginest-up es) 1000 3600000))
      (engine-loop (if (enginest-up es) (es-next (engine-ping es)) es)))))
 
-;; ---------------------------------------------------------------------------
 ;; Batcher actor: bounded dynamic micro-batching per model
-;; ---------------------------------------------------------------------------
 
 ;; Drops queue entries whose request deadline has passed (their clients already got 504), keeping order.
 (def- drop-expired ((fifo (list any)) (now i64) (timeout-ns i64) (acc (list any))) -> (list any)
@@ -564,9 +550,7 @@
           ((list 'done) (batcher-loop bc rq qrows nil oldest))
           ((:after wait-ms) (batcher-loop bc rq qrows busy oldest)))))))
 
-;; ---------------------------------------------------------------------------
 ;; HTTP handlers
-;; ---------------------------------------------------------------------------
 
 ;; Discards replies left in this connection actor's mailbox by requests that already timed out.
 (def- drain-stale () -> bool !actors
@@ -724,9 +708,7 @@
       ((s/starts-with path "/reload/") (route-model ctx method (sub path 8 (len path)) body t))
       (t (json-resp 404 (err-body "not found"))))))
 
-;; ---------------------------------------------------------------------------
 ;; Startup
-;; ---------------------------------------------------------------------------
 
 ;; Declarative server CLI options.
 (def- serve-specs () -> (list any)
@@ -1025,9 +1007,7 @@
            (progn (print-err (cat "aln_serve_daemon: " (str (cdr c)))) 2)
            (run-server (cdr c))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Client subcommand (dependency-free smoke and scripting client)
-;; ---------------------------------------------------------------------------
 
 ;; Declarative client CLI options.
 (def- client-specs () -> (list any)

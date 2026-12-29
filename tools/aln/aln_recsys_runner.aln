@@ -8,9 +8,7 @@
 (import sh :as sh)
 (import str :as s)
 
-;; ---------------------------------------------------------------------------
 ;; Pure data types and numeric helpers
-;; ---------------------------------------------------------------------------
 
 ;; Optional upper/lower numeric gates applied to each sweep point's telemetry.
 (struct Thresholds
@@ -136,9 +134,7 @@
   (or (null ks)
       (and (json-depth-ok? (get m (car ks)) left) (json-map-depth-ok? m (cdr ks) left))))
 
-;; ---------------------------------------------------------------------------
 ;; Pure CLI specification and configuration validation
-;; ---------------------------------------------------------------------------
 
 ;; Declarative CLI option specification shared by cli/parse-args and usage text.
 (def- cli-specs () -> (list any)
@@ -414,9 +410,7 @@
                 (cdr r-cload) ckpt-save timeout-s
                 (cdr r-th) (cdr r-out) (if (get opts "json") t nil))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Pure --self-test-cpu parser and evaluator
-;; ---------------------------------------------------------------------------
 
 ;; Scans engine --self-test-cpu output lines for [PASS] and [FAIL] entries.
 (def- scan-cpu-lines ((lines (list str)) (pass-n i64) (fail-n i64) (errs (list str)))
@@ -449,9 +443,7 @@
          (passed (and (fx= rc 0) (fx= fail-n 0) (fx> pass-n 0) (null e2))))
     (make-cputestresult t passed rc pass-n fail-n e2)))
 
-;; ---------------------------------------------------------------------------
 ;; Pure engine argv builder and telemetry validator
-;; ---------------------------------------------------------------------------
 
 ;; Builds exact public ext/ml/alien_recsys_e2e.c CLI arguments for one sweep point.
 (def- build-engine-argv ((engine str) (cfg RunnerCfg) (sc SweepCase) (out-path str)) -> (list str)
@@ -612,9 +604,7 @@
         (check-floor (car r-qps) (thresholds-min-qps th) "qps_global")
         reverse))))
 
-;; ---------------------------------------------------------------------------
 ;; Pure structured JSON report and human summary builders
-;; ---------------------------------------------------------------------------
 
 ;; Converts an optional f64 into a JSON-encodable scalar or JSON null sentinel.
 (def- opt-json-f64 ((v (? f64))) -> any
@@ -763,9 +753,7 @@
     (reverse acc)
     (format-case-lines (cdr rs) (cons (format-case-line (car rs)) acc))))
 
-;; ---------------------------------------------------------------------------
 ;; Imperative shell: preflight, engine execution, and atomic output
-;; ---------------------------------------------------------------------------
 
 ;; Guarded sh/file-p that fails closed on ELOOP/EACCES instead of trapping.
 (def- try-file-p ((p str)) -> bool (!fs-ro !try)

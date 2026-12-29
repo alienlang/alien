@@ -1,4 +1,3 @@
-;;; tools/scripts/perf_guard/formats.aln -- Binary format validators, section extractors,
 ;;; ELF symbol-table reader, codec tree-shaking audit, file-cap invariants, and disassembly checks.
 (module perf_guard.formats
   (export out-path file-sha256 magic-bytes count-lines alien-src-ext-p rt-tmpl-shard-p generated-src-p le le64
@@ -8,9 +7,7 @@
           split-nul find-dir-arg try-lstat lstat-reg-p lstat-dir-p)
   (import sh :as sh)
   (import str :as s)
-  ;; ===========================================================================
   ;; Path, digest, magic, and text utilities
-  ;; ===========================================================================
   ;; Resolves compile output path extension by artifact kind and target triple.
   (def out-path ((work str) (id str) (kind str) (target str)) -> str (cat work "/" id (cond ((equal kind "elf") ".elf") ((s/starts-with target "wasm32") ".wasm")
            ((s/contains target "windows") ".obj") (t ".o"))))
@@ -40,18 +37,14 @@
   ;; Counts non-overlapping or overlapping occurrences of needle in t0 at or after i.
   (def- count-sub ((t0 str) (needle str) (i i64) (acc i64)) -> i64 (let ((p (string-find t0 needle i)))
       (if (fx< p 0) acc (count-sub t0 needle (fx+ p 1) (fx+ acc 1)))))
-  ;; ===========================================================================
   ;; Little-endian integer decoding
-  ;; ===========================================================================
   ;; Decodes an unsigned little-endian integer of n bytes (n <= 7) at offset i.
   (def le ((b str) (i i64) (n i64)) -> i64 (if (fx<= n 0) 0 (fx+ (at b i) (fx* 256 (le b (fx+ i 1) (fx- n 1))))))
   ;; Decodes a little-endian u64 at offset i, returning -1 if its upper 16 bits are non-zero.
   (def le64 ((b str) (i i64)) -> i64 (if (or (not (fx= (at b (fx+ i 6)) 0)) (not (fx= (at b (fx+ i 7)) 0))) -1 (le b i 6)))
   ;; Computes ceil(n / 4096) dirty pages, or 0 when n <= 0.
   (def- dirty-pages ((n i64)) -> i64 (if (fx<= n 0) 0 (fx/ (fx+ n 4095) 4096)))
-  ;; ===========================================================================
   ;; ELF64 validation, breakdowns, and symbol-table reader
-  ;; ===========================================================================
   ;; True when b starts with a valid 64-byte little-endian ELF64 header.
   (def- elf64-le-p ((b str)) -> bool (and (fx>= (len b) 64) (fx= (at b 0) 127) (fx= (at b 1) 69) (fx= (at b 2) 76) (fx= (at b 3) 70)
          (fx= (at b 4) 2) (fx= (at b 5) 1)))
@@ -156,9 +149,7 @@
       (let* ((shoff (le64 b 40)) (shent (le b 58 2)) (shnum (le b 60 2)))
         (if (or (fx< shoff 64) (fx< shent 64) (fx= shnum 0) (fx> (fx+ shoff (fx* shent shnum)) (len b))) nil
           (elf-symtab-scan b shoff shent shnum 0 defined-only nil)))))
-  ;; ===========================================================================
   ;; Mach-O64 validation and section breakdown
-  ;; ===========================================================================
   ;; Walks nsects section_64 entries of an LC_SEGMENT_64, rejecting header-overlapping __TEXT,__text.
   (def- macho-sects-loop ((b str) (so i64) (rem i64) (hdr-end i64) (tx i64) (co i64) (da i64) (dc i64)) -> any
     (if (fx<= rem 0) (vec tx co da dc) (let* ((sz (le64 b (fx+ so 40))) (foff (le b (fx+ so 48) 4)) (stype (fxand (le b (fx+ so 64) 4) 255))
@@ -184,9 +175,7 @@
   (def macho-valid-p ((b str)) -> bool (not (null (macho-parse b))))
   ;; Returns #(text const_bytes data data_const) for a valid Mach-O64 file, or nil.
   (def macho-breakdown ((b str)) -> any (macho-parse b))
-  ;; ===========================================================================
   ;; COFF/PE64 validation and section breakdown
-  ;; ===========================================================================
   ;; Returns COFF header byte offset (0 for raw COFF, e_lfanew+4 for PE64) or -1 if not x86-64 COFF/PE64.
   (def- coff-header-off ((b str)) -> i64 (let ((n (len b))) (cond ((and (fx>= n 20) (fx= (le b 0 2) 34404)) 0)
         ((and (fx>= n 64) (fx= (at b 0) 77) (fx= (at b 1) 90)) (let ((pe (le b 60 4)))
@@ -209,9 +198,7 @@
   (def coff-valid-p ((b str)) -> bool (not (null (coff-parse b))))
   ;; Returns #(text rdata data pdata xdata bss) for a valid COFF/PE64 file, or nil.
   (def coff-breakdown ((b str)) -> any (coff-parse b))
-  ;; ===========================================================================
   ;; Wasm32 validation and section breakdown
-  ;; ===========================================================================
   ;; Decodes an unsigned LEB128 u32 (at most 5 bytes) at i as (value . next-offset), or nil.
   (def- leb-u32 ((b str) (i i64) (acc i64) (mult i64) (k i64)) -> any (if (or (fx>= i (len b)) (fx>= k 5)) nil
       (let* ((x (at b i)) (v (fx+ acc (fx* (fxand x 127) mult)))) (if (fx< x 128) (cons v (fx+ i 1)) (leb-u32 b (fx+ i 1) v (fx* mult 128) (fx+ k 1))))))
@@ -260,9 +247,7 @@
                       (if (fx= id 11) (fx+ data n) data) (if (fx= id 0) (fx+ cust n) cust)))))
   ;; Returns #(code_bytes data_bytes custom_bytes) for a valid Wasm32 module, or nil.
   (def wasm-breakdown ((b str)) -> any (if (wasm-valid-p b) (wasm-bk-loop b 8 0 0 0) nil))
-  ;; ===========================================================================
   ;; AMBC and target-dispatched output validation
-  ;; ===========================================================================
   ;; Validates an emit output (AlienPic AArch64 AOT object, Wasm32 module, Swift/Kotlin source, or AMBC v1 bytecode).
   (def emit-valid-p ((id str) (b str)) -> bool (cond ((equal id "app_alienpic_aot") (and (rel-valid-p b) (fx= (le b 18 2) 183)))
       ((equal id "app_alienpic_wasm") (wasm-valid-p b)) ((equal id "app_alienpic_swift") (and (fx>= (len b) 1024) (s/starts-with b "// G") (s/contains b "struct ")))
@@ -275,9 +260,7 @@
             (fx= (le b 4 4) (if (s/starts-with target "aarch64") 16777228 16777223)))) ((s/contains target "windows") (coff-valid-p b))
       ((not (and (fx>= (len b) 20) (fx= (le b 18 2) (if (s/starts-with target "aarch64") 183 62)))) nil) ((elf-rel-p b) (rel-valid-p b))
       ((pairp (elf-segments b)) (fx> (seg-sum (elf-segments b) 1 0 0) 0)) (t nil)))
-  ;; ===========================================================================
   ;; Single-codec tree-shaking symbol leak audit
-  ;; ===========================================================================
   ;; Positive-control expected exported C symbol for each isolated single-codec object.
   (def- codec-expected-export ((codec str)) -> str (cond ((equal codec "webp") "pg_webp_dec") ((equal codec "jpeg") "pg_jpeg_dec") ((equal codec "png") "pg_png_dec")
       ((equal codec "gif") "pg_gif_dec") ((equal codec "yuv") "pg_yuv_conv") (t "")))
@@ -335,9 +318,7 @@
                (t (let ((leaks (collect-leak-syms syms pfxs nil))) (shake-leaks-loop (cdr pairs) (fx+ cnt (len leaks)) (prepend-leak-msgs codec leaks acc)))))))))))
   ;; Audits isolated single-codec ELF objects for cross-codec symbol leaks; returns #(leak_count leak_details_list).
   (def check-codec-shake-leaks ((codec-paths (list any))) -> (vec any) (!fs-ro !try) (shake-leaks-loop codec-paths 0 nil))
-  ;; ===========================================================================
   ;; Source, lib, tools file-cap invariants and runtime template shard sizing
-  ;; ===========================================================================
   ;; Splits NUL-delimited find -print0 output into a list of non-empty paths.
   (def split-nul ((out str) (i i64) (acc (list str))) -> (list str) (if (fx>= i (len out)) (reverse acc) (let ((p (bytes-find-byte out i 0))) (if (fx< p 0)
           (reverse (if (fx< i (len out)) (cons (sub out i (len out)) acc) acc)) (split-nul out (fx+ p 1) (if (fx> p i) (cons (sub out i p) acc) acc))))))
@@ -593,9 +574,7 @@
            (e0 (if (at tr 0) nil (list (cat "tools/ scan failed: " (at tr 2))))) (e1 (if (at lr 0) e0 (cons (cat "size.lib.loc: " (at lr 2)) e0)))
            (errs (if (at sr 0) e1 (cons (cat "size.src.loc: " (at sr 2)) e1)))) (vec (at ss 0) (at ss 1) (at ss 2) (at ls 0) (at ls 1) (at ts 1) notes errs
            (at ts 0) (if (at lr 0) (at lr 1) nil))))
-  ;; ===========================================================================
   ;; x86-64 disassembly hygiene check
-  ;; ===========================================================================
   ;; Disassembles each x86-64 ELF executable segment from e_entry; returns #(ok_bool bad_count err_msg).
   (def- disasm-loop ((objdump-bin str) (paths (list str)) (acc i64)) -> (vec any) (!io !fs-ro !exec !try)
     (if (null paths) (vec t acc "") (let* ((path (car paths)) (b (read-file-or-empty path)) (rg (exec-range (elf-segments b) (elf-entry b))))

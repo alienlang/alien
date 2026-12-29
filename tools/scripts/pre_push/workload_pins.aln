@@ -1,5 +1,3 @@
-;;; tools/scripts/pre_push/workload_pins.aln -- Frozen Perf-Guard workloads: refuses a change that leaves such a file and its pin apart.
-;;;
 ;;; bench/perf_guard/budgets.json pins the SHA-256 of each frozen workload. When a file does not have its pin, check_perf_guard fails
 ;;; on main. So a commit, a push and a pull request are refused here when they would leave it like that.
 ;;; - A pull request is judged by its merge into the base. When Git can not make that merge, a warning says so and the pull request's

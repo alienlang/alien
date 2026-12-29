@@ -1,9 +1,7 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/pre_push/check-os-d2.aln -- Rejects stale rows in the OS flash-journal D2 manifest.
 ;;; check_pre_push.aln runs this from the trusted ref for staged commits and for pushed ranges,
 ;;; so a change is never judged by its own copy. The check reads only Git objects: the index for
 ;;; --staged and the head tree for a range, never the working tree.
-;;;
 ;;; The D2 manifest pins the transitive inputs of the strict flash gate in
 ;;; tests/run_alienfs_hw_storage_test.aln. Editing one pinned input without regenerating the
 ;;; manifest, its outer pin in that runner and the normative design hash used to pass the hooks
@@ -13,12 +11,10 @@
 ;;; missing, malformed or non-regular piece. A change that touches none of them pays for no
 ;;; hashing, and a repository with no manifest on either side passes, while deleting a
 ;;; manifest that the base had fails.
-;;;
 ;;; The candidate manifest never chooses its own rows. The check reads the entry modules and
 ;;; the extra files from build-d2-manifest-json in the candidate runner, follows the imports
 ;;; through the candidate tree, and requires exactly those rows and those counts. Reading the
 ;;; lists from the candidate lets one commit change the runner and its manifest together.
-;;;
 ;;; Usage: tools/scripts/pre_push/check-os-d2.aln --staged | [--pr] --base REV --head REV
 ;;;                                               | --verify-tree REV | --self-test
 ;;; --pr judges the merge of --base and --head, so a branch from before a file was pinned can't

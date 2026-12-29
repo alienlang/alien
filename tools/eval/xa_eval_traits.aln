@@ -1,6 +1,4 @@
-;;; ============================================================================
 ;;; 7b. Wave-T9C Traits, Impls, Trait-Method Dispatch & Constrained Generics
-;;; ============================================================================
 
 ;; Registry key of a declared trait record inside the struct/type metadata map.
 (def xae-trait-key ((nm str)) -> sym (sym (cat "__trait:" nm)))
@@ -2039,7 +2037,6 @@
       (xae-raise (cat "Trait error: method " low " of trait " tr " collides with the definition of " low
                       " in this unit")))))
 
-;;; ---- shared __xat_ naming contract and the monomorphizer's static audits ----
 ;;; The compiler lowers traits by monomorphization (src/comp/traits/xa_comp_traits.aln): an impl method becomes the global
 ;;; `__xat_impl_<trait>_<type>_<method>` and each instance of a constrained generic becomes `<fn>__xat_<type>...`,
 ;;; every trait, type and method component lowercased and z-encoded (`[a-y0-9]` kept, `z` doubled, any other byte

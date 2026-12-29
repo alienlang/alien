@@ -1,11 +1,8 @@
-;;; xa_fmt_fold.aln -- alien-fmt shard 2: Tier 1 & Tier 2 macro folding and node transformation.
 ;;; Concatenated after xa_fmt_core.aln into build/xa_fmt_all.aln (Makefile FMT_MODULES).
 
-;;; ============================================================================
 ;;; Section 4b: Opt-in Deterministic Macro Folding (--fold-macros)
 ;;;   Tier 1: lib/macros.aln (when, unless, when-let, if-let)
 ;;;   Tier 2: General Pure Quasiquote Template Macro Anti-Unification
-;;; ============================================================================
 
 ;; Exact match with lib/macros.aln valid-binder-p on lowercased symbol name.
 (def xaf-valid-macro-binder-p (low)

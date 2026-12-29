@@ -1,8 +1,6 @@
-;;; tools/crypto/mldsa65_leaf.aln -- Freestanding Typed Alien-S FIPS 204 ML-DSA-65 verification leaf (`cap_mldsa65_verify`).
 ;;; Implements the AlienOS Capstone V2.1 Section 2.5 C-PQ1 ABI (`cap_mldsa65_verify`) in pure integer-GPR
 ;;; Typed Alien-S (zero heap, zero GC, zero SSE/AVX, zero red-zone, zero constant pool, zero external calls),
 ;;; passing `build/alien-ir-verify --strict-unpriv` on both x86-64 and AArch64.
-;;;
 ;;; Pinned ABI (Section 2.5):
 ;;;   int64_t cap_mldsa65_verify(const uint8_t *pk, uint64_t pk_len,
 ;;;                              const uint8_t *msg_and_sig, uint64_t total_len,
@@ -12,7 +10,6 @@
 ;;;   - Normatively pinned FIPS 204 pure context: ctx = "AOSTS1" (0x00 || 0x06 || "AOSTS1")
 ;;;   - scratch_len >= 16384 (caller supplies static u8 cap_pq_scratch[65536]; zeroed on return for 0/1)
 ;;;   - Returns: 0 valid, 1 invalid signature or malformed length, 2 insufficient scratch (untouched)
-;;;
 ;;; Scratch layout (12,288 B peak used inside CAP_MLDSA65_SCRATCH_MIN = 16,384 B):
 ;;;   [0..200)       Keccak-f[1600] state st[25 x u64]
 ;;;   [200..240)     Keccak theta parity C[5 x u64]
@@ -30,7 +27,6 @@
 ;;;   [8960..9984)   poly_tmp[256 x i32] (streamed A[i][j] via RejNTTPoly, then NTT(t1[i] << 13))
 ;;;   [9984..10752)  w1_packed[6 * 128 = 768 B] (4-bit packed UseHint(h[i], w'_i))
 ;;;   [10752..12288) h_bits[6 * 256 = 1536 B] (decoded canonical hint bits)
-;;;
 ;;; Self-contained emitter: depends only on `build/xa_compiler_all.aln` (zero examples/ or bench/ imports).
 
 ;; Part 1a: Scratch zeroization and algebraic table initialization (RC[24], pi[24], rho[24], zetas[256]).
@@ -635,14 +631,6 @@
   (if (null routines) (reverse acc)
     (xa-mldsa65-names (cdr routines) (cons (car (xa-air-rt-parse-routine-hdr (car routines))) acc))))
 
-;; Exact ordered list of the 20 emitted ML-DSA-65 leaf symbols.
-(def xa-mldsa65-leaf-names ()
-  (list "mldsa65_zero_scratch" "mldsa65_init_tables" "mldsa65_keccak_f1600" "mldsa65_shake_init"
-        "mldsa65_shake_absorb_byte" "mldsa65_shake_absorb_slice" "mldsa65_shake_absorb_scratch"
-        "mldsa65_shake_finalize" "mldsa65_ntt" "mldsa65_invntt" "mldsa65_poly_mac"
-        "mldsa65_rej_ntt_poly" "mldsa65_sample_in_ball" "mldsa65_unpack_z_check"
-        "mldsa65_unpack_hints" "mldsa65_unpack_t1_row" "mldsa65_row_use_hint"
-        "mldsa65_compute_mu" "mldsa65_verify_inner" "cap_mldsa65_verify"))
 
 ;; Generated C header declaring the pinned Section 2.5 C-PQ1 ABI and buffer size constants.
 (def xa-mldsa65-c-header ()

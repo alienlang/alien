@@ -1,13 +1,8 @@
-;;; xa_lean_linear_lengths.aln -- Wave-T21 Pillar C linear length arithmetic and vector builtins for alien-lean.
 ;;; Parses and normalizes linear length expressions in vector signatures, emits anchored linear
 ;;; requires/ensures facts (failing closed with C10 on unmodelled float-lane anchors or self-anchor
 ;;; divisibility), supplies the Lean 4 prelude definitions and 0-sorry length lemmas for aVecAppend,
 ;;; aVecPush, aVecSub, aVecTake, aVecDrop and aVecTail, and lowers them through proof-carrying
 ;;; checked operations discharged by Lean omega.
-
-;;; ============================================================================
-;;; Section 1: Linear length grammar, canonical form, budgets and diagnostics
-;;; ============================================================================
 
 ;; Surface parse node cap per linear length expression (Wave-T21 Section 4.2).
 (def xal-t21c-max-nodes () -> i64 32)
@@ -256,10 +251,6 @@
     (t
      (let ((p (xal-t12-vec-type-parts rawret)))
        (and (not (null p)) (xal-t21c-lin-shape-p (cdr p)))))))
-
-;;; ============================================================================
-;;; Section 2: Anchoring and implicit linear facts in xal-t12-pass
-;;; ============================================================================
 
 ;; True when canonical form c0 + sum(ci * vi) is syntactically non-negative.
 (def- xal-t21c-nonneg-syn-p ((lin any)) -> bool
@@ -540,10 +531,6 @@
               (cons t (cons (xal-append-fast (cdr ar) (xal-append-fast preqs (car rres)))
                             (cdr rres))))))))))
 
-;;; ============================================================================
-;;; Section 3: Lean 4 Prelude (aVecAppend, aVecPush, aVecSub + 0-sorry lemmas)
-;;; ============================================================================
-
 ;; Emit AVal definitions for vec-append, vec-push, vec-sub, vec-take, vec-drop and vec-tail.
 (def- xal-emit-prelude-t21c-aval () -> str
   (bytes-concat (list
@@ -717,10 +704,6 @@
       (xal-str-contains-p s "aVecTakeChecked")
       (xal-str-contains-p s "aVecDropChecked")
       (xal-str-contains-p s "aVecTailChecked")))
-
-;;; ============================================================================
-;;; Section 4: Typed / contract lowering, audit and exact-length propagation
-;;; ============================================================================
 
 ;; True when op is one of the six Wave-T21 Pillar C vector builtins.
 (def xal-t21c-vecx-op-p ((op any)) -> bool

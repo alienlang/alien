@@ -1,4 +1,3 @@
-;;; tools/scripts/history/bench_history_mc.aln -- x86-64 bench/multicore/results.json suite for bench_history.aln.
 ;;; Extracts deterministic scaling, ratchet-floor pass, raw/floor-lowered ratchet counts, WIP,
 ;;; and noise summaries into suites_summary.jsonl (suite: "multicore") and enforces noise
 ;;; (max_med_min <= 1.08), ratchet-floor and workload gates, floor-lowering transitions,

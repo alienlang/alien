@@ -1,5 +1,3 @@
-;;; tools/scripts/ml_guard/ptx_scan.aln -- C11/C++17/CUDA/PTX embedded-PTX preprocessor and literal scanner.
-;;;
 ;;; Pure, zero-I/O scanner imported by tools/scripts/check-ml-rt-size.aln.
 
 (module ml_guard.ptx_scan

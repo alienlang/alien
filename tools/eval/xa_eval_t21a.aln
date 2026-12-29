@@ -1,11 +1,8 @@
-;;; xa_eval_t21a.aln -- Wave-T21 Pillar A (zero-cost nominal newtypes) support for alien-eval.
 ;;; Desugars `(newtype Hdr Base [field])` (plus `macros/newtype` and `<alias>/newtype`) into
 ;;; unforgeable carriers before module expansion, enforces Section 2.10 diagnostics 1-9 and 16-17,
 ;;; erases newtype runtime representations, and evaluates helpers as guarded identities.
 
-;;; ============================================================================
 ;;; T21A.1 Unforgeable carrier tag and predicates
-;;; ============================================================================
 
 ;; Unforgeable marker function tagging the base type of a desugared newtype carrier `(struct Hdr (field (<tag> Base)))`.
 (def xae-t21a-ntbase-tag () nil)
@@ -48,9 +45,7 @@
       (put (put smap (sym (cat "__nt_base:" nm)) (vec tps base field))
            '__nt_names (cons nm prev)))))
 
-;;; ============================================================================
 ;;; T21A.2 Byte-identical validation matching legacy lib/macros.aln (messages 1-8, 17)
-;;; ============================================================================
 
 ;; Rejects non-symbols, booleans, keywords, `!`-prefixed names, reader forms, and internal prefixes.
 (def- xae-t21a-valid-sym-p (s) -> bool
@@ -199,9 +194,7 @@
            (_nl (if (null tps) t (xae-t21a-chk-no-len-param base (xae-tparam-set tps (map))))))
       (list 'struct hdr (list field (list xae-t21a-ntbase-tag base))))))
 
-;;; ============================================================================
 ;;; T21A.3 Scope-aware desugar pass (top level, modules, macros aliases, message 9)
-;;; ============================================================================
 
 ;; True when `hd` names `newtype`, `macros/newtype`, or `<alias>/newtype` for an active `macros` alias in `maliases`.
 (def- xae-t21a-newtype-head-p (hd maliases) -> bool
@@ -330,9 +323,7 @@
         (xae-t21a-strip-macros-imports out nil)
         out))))
 
-;;; ============================================================================
 ;;; T21A.4 Cycle detection (message 16), representation erasure, and runtime helpers
-;;; ============================================================================
 
 ;; Extract the base target newtype name of `ty` (unwrapping refinements, `!`, and type aliases), or nil if non-newtype.
 (def- xae-t21a-base-target (ty tpset smap (depth i64))
@@ -699,9 +690,7 @@
                  g4))))
     (values sname g5)))
 
-;;; ============================================================================
 ;;; T21A.5 Generated helper collisions (twin of the compiler's xa-nt-chk-helper-redefs)
-;;; ============================================================================
 
 ;; Generated helper names of newtype `nm` in the finalized prescan `smap`: `make-<n>`, `<n>-p` (not for an affine
 ;; newtype), `<n>-<field>` and `<n>-with-<field>`, exactly the globals `xae-t21a-eval-newtype` binds.
@@ -883,9 +872,7 @@
 (def- xae-t21a-str-in-p ((s str) xs) -> bool
   (and (pairp xs) (or (equal (car xs) s) (xae-t21a-str-in-p s (cdr xs)))))
 
-;;; ============================================================================
 ;;; T21A.6 Static trait resolution for newtype receivers
-;;; ============================================================================
 ;;; A newtype is erased to its base at run time, so run-time trait dispatch (which keys on the value) would select
 ;;; the base type's impl. The compiler resolves every trait call statically from the receiver's static type (Pass B,
 ;;; `xa-tr-rw-method`), so a newtype keeps its own impl. Before evaluation this pass rewrites each single-parameter

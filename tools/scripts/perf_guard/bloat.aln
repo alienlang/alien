@@ -1,4 +1,3 @@
-;;; tools/scripts/perf_guard/bloat.aln -- Repo-wide component anti-bloat scanners for Perf-Guard v3.
 ;;; Measures downward-only LOC/byte budgets across lib/ subsystems, tools/, tests/, ext/* components,
 ;;; and the ext/ml/alien_ml_rt.c single-TU local #include footprint without invoking Python or gcc.
 (module perf_guard.bloat
@@ -10,9 +9,7 @@
   (import non_aln_scope :as nas)
   (import perf_guard.catalog :as pgc)
   (import perf_guard.formats :as pgf)
-  ;; ===========================================================================
   ;; lib/ subsystem classifier (O(N) single pass over already-scanned lib_recs)
-  ;; ===========================================================================
   ;; Maps a relative path under lib/ (e.g. "ml/foo.aln", "ml/foo.als", "os_net.aln") to its subsystem metric id, or "".
   ;; A topic folder is not part of a module name, so "secret_mods/crypto_p256.aln" counts as "crypto_p256.aln".
   (def classify-lib-subsys ((path str)) -> str (let ((rel (mp/flat-path path))) (cond ((s/starts-with rel "ml/") "size.lib_ml.loc")
@@ -29,9 +26,7 @@
              (k (classify-lib-subsys rel))) (sum-lib-subsys-loop (cdr recs) (if (equal k "") acc (put acc k (fx+ (or (get acc k) 0) (at r 1))))))))
   ;; Computes per-subsystem LOC totals across all 12 lib/ subsystems from check-file-caps lib_recs.
   (def sum-lib-subsystems ((recs (list any))) -> any (sum-lib-subsys-loop recs (zero-count-map (pgc/lib-subsystem-ids) (map))))
-  ;; ===========================================================================
   ;; Fail-closed lstat & source directory scanning (prunes build/.git/__pycache__)
-  ;; ===========================================================================
   ;; True when any path component in p exceeds NAME_MAX (255).
   (def- path-too-long-loop ((p str) (i i64) (n i64)) -> bool (if (fx>= i n) nil
       (let* ((sl (bytes-find-byte-in p i n 47)) (e (if (fx< sl 0) n sl))) (cond ((fx> (fx- e i) 255) t) ((fx< sl 0) nil) (t (path-too-long-loop p (fx+ sl 1) n))))))
@@ -213,9 +208,7 @@
           (if (not (at fr 0)) (vec nil -1 (at fr 2) "")
             (let ((sr (scan-examples-non-aln-paths (at fr 1) (fx+ (len sub-dir) 1) (make-map) 0)))
               (if (at sr 0) (vec t (at sr 1) "" scope) (vec nil -1 (at sr 2) ""))))))))
-  ;; ===========================================================================
   ;; Streaming O(N) ISO C11 Phase 1+2+3 `#include "..."` extractor
-  ;; ===========================================================================
   ;; Advances index i past repeated leading "./" prefixes in O(N), then slices once.
   (def- strip-dot-slash-idx ((p str) (i i64) (n i64)) -> i64
     (if (and (fx<= (fx+ i 2) n) (fx= (at p i) 46) (fx= (at p (fx+ i 1)) 47)) (strip-dot-slash-idx p (fx+ i 2) n) i))
@@ -333,9 +326,7 @@
                   (handle-pp-include txt (parse-pp-include txt (fx+ k 1) n) n acc) (scan-non-bol txt j n acc)))) (t (scan-non-bol txt j n acc))))))))
   ;; Extracts all local `#include "..."` targets from ISO C11 source txt in strictly O(N) time (Phases 1, 2, and 3). Returns #(ok_bool includes_list err_msg); fails closed on computed (`#include MACRO`) or unterminated `#include`.
   (def collect-includes ((txt str)) -> (vec any) (let ((p1 (c11-phase1 txt))) (scan-bol p1 0 (len p1) nil)))
-  ;; ===========================================================================
   ;; ext/ml/alien_ml_rt.c transitive local #include TU byte scanner (O(N), fail-closed)
-  ;; ===========================================================================
   ;; Explicit allowlist of external CUDA SDK headers and Pure-Alien build-time PTX/shader overlay headers (emitted into ext/ml/build/ by ext/ml/kernels/emit_ml_ptx.aln) referenced via quoted `#include` in ext/ml/.
   (def- allowed-ext-include-p ((norm str)) -> bool (or (equal norm "crt/host_defines.h") (equal norm "rt_cuda_gemm_sym_ptx.h") (equal norm "rt_cublaslt_fp8_ptx.h")
         (equal norm "rt_cuda_swish_ln_ptx.h") (equal norm "rt_cuda_jagged_bmm_attn_ptx.h") (equal norm "rt_cuda_sm90a_wgmma_ptx.h") (equal norm "rt_nccl_p2p_ptx.h")
@@ -420,9 +411,7 @@
             (vec nil -1 (cat "size.ext_ml.tu_bytes: directory missing, unreadable, or symlink: " ml-dir))
             (let ((tc (verify-ml-tree-clean ml-dir))) (if (not (at tc 0)) (vec nil -1 (cat "size.ext_ml.tu_bytes: " (at tc 1)))
                 (tu-dfs (list (cat ml-dir "/alien_ml_rt.c")) ml-dir (map) 0))))))))
-  ;; ===========================================================================
   ;; Unified repo-wide component bloat collector
-  ;; ===========================================================================
   ;; Records non-negative metric id -> val into map m when ok and val >= 0 (for burn-down rails that approach 0).
   (def- record-nonneg-stat ((ok bool) (id str) (val i64) (err str) (m any) (errs (list str))) -> (vec any) (cond ((and ok (fx>= val 0)) (vec (put m id val) errs))
       ((not ok) (vec m (cons (cat id ": " err) errs))) (t (vec m (cons (cat id ": negative metric value") errs)))))

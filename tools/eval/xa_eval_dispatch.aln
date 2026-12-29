@@ -1,6 +1,4 @@
-;;; ============================================================================
 ;;; 9. Builtin Dispatch & Global Environment Construction (115 Builtins)
-;;; ============================================================================
 
 ;; Finish pure dispatch with scalar floats, persistent vectors, aliases, and foreign-operation diagnostics.
 (def- xae-dispatch-pure-tail (bname arg-vals genv)
@@ -679,9 +677,7 @@
 (def xae-make-env-ct () -> vec
   (xae-genv-with-ctr (xae-make-env-ex nil) t))
 
-;;; ============================================================================
 ;;; 10. High-Level Run / Call / Try API
-;;; ============================================================================
 
 ;; Strips a single trailing newline from a caught host runtime error string for clean CLI reporting.
 (def xae-strip-trailing-nl ((s str)) -> str

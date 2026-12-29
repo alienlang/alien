@@ -1,5 +1,3 @@
-;;; tools/scripts/perf_guard_tradeoff.aln -- Rational Non-Pareto Tradeoff policy, metric-ID classifier, and trailer gate.
-;;;
 ;;; Pure, zero-I/O shared module imported by both tools/scripts/check_pre_push.aln and
 ;;; tools/scripts/perf_guard/tradeoff_score.aln (single source of truth for docs/TRADEOFF-FRAMEWORK.md v1).
 (module perf_guard_tradeoff
@@ -23,9 +21,7 @@
           parse-perf-policy-changes parse-maint-approvals parse-budget-reconciles)
   (import str :as s)
   (import sjson :as js)
-  ;; ===========================================================================
   ;; Pure IEEE-754 log/exp/formatting/parsing primitives (tail-recursive, O(1) stack)
-  ;; ===========================================================================
   ;; True when x is a finite f64 (neither NaN nor +/-infinity).
   (def f64-ok-p ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
   ;; True when finite f64 x >= y.
@@ -184,9 +180,7 @@
         (t (cons t (cat (sub (car parents) 0 12) "," (sub (car (cdr parents)) 0 12) ":" (sub tree-sha 0 12)))))))
   ;; Prepends all elements of list xs onto acc in order.
   (def- prepend-all ((xs (list str)) (pfx str) (acc (list str))) -> (list str) (if (null xs) acc (prepend-all (cdr xs) pfx (cons (cat pfx (car xs)) acc))))
-  ;; ===========================================================================
   ;; Policy loader, validator, and complete protected-base tamper diff
-  ;; ===========================================================================
   ;; True when JSON value `v` is a finite integer or floating-point number (never a string/bool/null).
   (def- num-val-p ((v any)) -> bool (or (numberp v) (and (f64p v) (f64-ok-p v))))
   ;; Converts a validated numeric JSON value `v` to f64.
@@ -405,9 +399,7 @@
   ;; True when a parsed `Perf-Policy-Change:` spec `(vec dir old new)` matches a `diff-tradeoff-policies` entry `(vec dir field old new)`.
   (def policy-change-matches-p ((spec any) (de any)) -> bool (and (vecp spec) (vecp de) (equal (at spec 0) (at de 0))
          (val-str-match-p (at de 2) (at spec 1)) (val-str-match-p (at de 3) (at spec 2))))
-  ;; ===========================================================================
   ;; Exhaustive metric-ID Rule 1..6 Semantic Classifier
-  ;; ===========================================================================
   ;; True when string s ends with any suffix in sfxs.
   (def- ends-any-p ((t0 str) (sfxs (list str))) -> bool (cond ((null sfxs) nil) ((s/ends-with t0 (car sfxs)) t) (t (ends-any-p t0 (cdr sfxs)))))
   ;; Extracts the middle component `<w>` from `<pfx>.<w>.<sfx>` (returns "" if malformed).
@@ -486,9 +478,7 @@
       ((and (s/starts-with m "size.") (ends-any-p m (sec-suffixes)) (not (equal (metric-rule pol m) "rule5")))
        (let* ((w (metric-mid m "size.")) (pb (cat "size." w ".bytes")) (pt (cat "size." w ".text")))
          (cond ((equal (metric-rule pol pb) "rule5") pb) ((equal (metric-rule pol pt) "rule5") pt) (t "")))) (t "")))
-  ;; ===========================================================================
   ;; Profile, scope, debt-bank, and rival_roster accessors (O(1))
-  ;; ===========================================================================
   ;; Returns base hurdle H_B(profile) (< 0 means rejected in that profile).
   (def profile-hurdle ((pol any) (prof str) (bkt str)) -> f64
     (js/jget-f64 (js/jget-map (js/jget-map (js/jget-map pol "profiles" (make-map)) prof (make-map)) "hurdles" (make-map)) bkt -1.0))
@@ -517,9 +507,7 @@
   (def rival-margin-for-host ((e any) (host str)) -> f64 (if (or (not (mapp e)) (not (has e "pinned_margin_pct"))) -1.0 (let ((pm (get e "pinned_margin_pct")))
         (if (mapp pm) (cond ((and (fx> (len host) 0) (has pm host)) (js/jget-f64 pm host -1.0)) ((has pm "default") (js/jget-f64 pm "default" -1.0)) (t -1.0))
           (js/jget-f64 e "pinned_margin_pct" -1.0)))))
-  ;; ===========================================================================
   ;; Fail-closed Tradeoff: & auxiliary trailer parser and rounding-interval validator
-  ;; ===========================================================================
   ;; Allowed lowercase keys in a `Tradeoff:` trailer.
   (def- allowed-tradeoff-keys () -> (list str) (list "profile" "gain" "cost" "roi" "scope" "dmult" "debt" "subject" "bonus" "band" "tier" "base_tier"))
   ;; Parses `k=v` segments of a `Tradeoff:` trailer into `(vec ok field-map err-msg)`.
@@ -1063,10 +1051,8 @@
                  (raw-log-mod-loop (cdr (cdr recs)) (put seen p t)))))))))
   ;; True when per-commit raw log records contain any in-range modification, repeated path touch, or malformed record.
   (def raw-log-has-modify-p ((recs (list str))) -> bool (raw-log-mod-loop recs (make-map)))
-  ;; ===========================================================================
   ;; Unified Review Policy: 4-family allowlist {Gemini:1, Claude:2, OpenAI:4, Muse:8}
   ;; and fail-closed Tiered 3 / 2 / 1 path classifier (single source of truth)
-  ;; ===========================================================================
   ;; Distribution entrypoints and packaging metadata stay Tier 3, text-only, and symlink-free.
   (def release-path-p ((p str)) -> bool
     (let ((lo (lower-ascii p)))

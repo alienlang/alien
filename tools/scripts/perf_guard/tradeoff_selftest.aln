@@ -1,5 +1,3 @@
-;;; tools/scripts/perf_guard/tradeoff_selftest.aln -- Wave 2 Tradeoff Framework self-tests.
-;;;
 ;;; Verifies 100% metric-ID coverage & catalog parity, canonical Tier A + companion bypass, waiver-only Gate 2
 ;;; rejection & round-trip, 0->1 .loc transitions, monotonicity, Step 1/2/3 routing, and fail-closed trailer parsing.
 (module perf_guard.tradeoff_selftest

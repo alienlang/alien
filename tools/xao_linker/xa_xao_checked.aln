@@ -1,11 +1,6 @@
-;;; tools/xao_linker/xa_xao_checked.aln -- Pure checked XAOA (124-byte / 28-section) wire validator.
 ;;; Top-level typed pure defs extracted mechanically by `alien-lean` into
 ;;; `bench/verify/xaoa_checked_proof.lean` (`-- @alien-proof: extracted`, Init-only Lean 4.36.0),
 ;;; plus `O(R log S)` production adapters invoked directly by `xa_xao_objects.aln` / `xa_xao_shake.aln`.
-
-;; ============================================================================
-;; 1. Bounded Little-Endian Wire Primitives (Lean-Extracted Pure Core)
-;; ============================================================================
 
 ;; Overflow-free bounded slice check: `0 <= pos <= n` and `0 <= k <= n - pos`.
 (def xaoa-chk-span-ok ((n i64) (pos i64) (k i64)) -> bool
@@ -42,10 +37,6 @@
 ;; True iff section byte length `v` is within `[0, 256 MiB]`.
 (def xaoa-chk-sec-len-ok-p ((v i64)) -> bool
   (and (>= v 0) (<= v 268435456)))
-
-;; ============================================================================
-;; 2. XAOA 124-Byte / 28-Section Header Validator
-;; ============================================================================
 
 ;; True iff `hdr` has at least 124 bytes and starts with ASCII magic `"XAOA"`.
 (def xaoa-chk-magic-p ((hdr u8-vec)) -> bool
@@ -103,10 +94,6 @@
               (or (> ute l-text) (and is-a64 (not (= (mod ute 4) 0)))))
          -6)
         (t 0)))))
-
-;; ============================================================================
-;; 3. Section 25 (`fspan`), Section 26 (`dspan`), and Section 27 (`xis_use`)
-;; ============================================================================
 
 ;; True iff `off` is a multiple of power-of-two `aln` in `1..64` (literal divisors keep the Lean extraction total).
 (def xaoa-chk-aligned-p ((off i64) (aln i64)) -> bool
@@ -271,10 +258,6 @@
   (let ((n (u8-vec-len buf)))
     (xaoa-chk-xis-use-step buf 0 n n)))
 
-;; ============================================================================
-;; 4. Section 28 (`xrel2`) Patch-Site, Kind & Strict Half-Open Intra-Atom Checks
-;; ============================================================================
-
 ;; Patched byte width for XREL2 `patch_kind` (`0,1,3,4 -> 4`; `2,5 -> 8`; else `-1`).
 (def xaoa-chk-patch-site-size ((pkind i64)) -> i64
   (cond
@@ -346,10 +329,6 @@
      (if (and (= addend 0) (or (= pkind 1) (= pkind 2) (= pkind 5))) 0 -48))
     ((and (> atom-len 0) (>= addend 0) (< addend atom-len)) 0)
     (t -49)))
-
-;; ============================================================================
-;; 5. Production Linker Adapter (O(R log S) Binary-Search Atom Lookup)
-;; ============================================================================
 
 ;; Copy `str` slice `[start, end)` into a `u8-vec` via `u8-vec-copy-str` for zero-loop C-speed handoff.
 (def xal-xaoa-slice-to-u8v ((s str) (start i64) (end i64)) -> u8-vec

@@ -1,4 +1,3 @@
-;;; tools/ir_verify/xa_irv_fpre_t2.aln -- T2 Reachable-Block Explicit AIR-L Callee Collector
 ;;; Prunes only provably dead AIR-L `br` edges (constant/reflexive/i32-proven tautologies) while preserving
 ;;; every reachable block (including `""`-named blocks, string/symbol targets, and handler `(blk ...)` edges)
 ;;; and canonical call/tailcall parsing via `xav-air-parse-inst` + `xav-air-callee-name`.
@@ -400,13 +399,7 @@
           (bind (wf rem) (xav-amir-ipra-lfp-wl wl0 iw0 rev w1 bud)
             (values wf (if (fx< rem 0) (fx+ bud 1) (fx- bud rem)))))))))
 
-;; O(V + E) worklist solver for x86-64 verifier IPRA with an explicit edge-visit budget `steps`.
-(def xav-amir-ipra-solve-wl-budget ((edges0 list) (w0 xai-str-int-map) (steps i64)) -> xai-str-int-map
-  (bind (wf _ev) (xav-amir-ipra-solve-wl-counted edges0 w0 steps) wf))
 
-;; O(V + E) worklist solver for x86-64 verifier IPRA GFP eligibility pruning + LFP write-mask propagation.
-(def xav-amir-ipra-solve-wl ((edges0 list) (w0 xai-str-int-map)) -> xai-str-int-map
-  (xav-amir-ipra-solve-wl-budget edges0 w0 -1))
 
 ;; Persistent AVL tree of 256-byte (32-slot) deep-`'clob` chunk bitmasks `#(chunk-id mask32 height left right)`.
 ;; Guarantees O(log M) insert/delete (where M <= C/32 for dense deep slots) and tail-recursive O(log M) range-hit
@@ -459,9 +452,6 @@
            (let ((nm (fxor m bits)))
              (values (if (fx= nm m) nd (vec k nm (at nd 2) l r)) s1))))))))
 
-;; Set 32-bit mask `bits` (non-zero) in chunk `ck`, preserving pointer identity (`eq`) when already set.
-(def xav-rs-cavl-or (nd (ck i64) (bits i64)) -> vec
-  (bind (res _s) (xav-rs-cavl-or-s nd ck bits 0) res))
 
 ;; Remove and return the minimum-key node `(values min-k min-m rest-tree)` of non-null AVL tree `nd`.
 (def- xav-rs-cavl-pop-min ((nd vec)) -> (values i64 i64 any)
@@ -553,9 +543,6 @@
                  (let ((nm (fxor ma mb)))
                    (values (if (and (fx= nm ma) (eq nl la) (eq nr ra)) ta (xav-rs-cavl-join ka nm nl nr)) s4)))))))))))
 
-;; Union two deep-`'clob` chunk AVL trees in O(d log(M/d + 1)), preserving `eq` on `ta` when unchanged.
-(def xav-rs-cavl-union (ta tb)
-  (bind (res _s) (xav-rs-cavl-union-s ta tb 0) res))
 
 ;; Tail-recursive O(log M) range-hit query: true iff any set bit in `nd` intersects chunks `[clo, chi]` masked by `wlo`/`whi`.
 (def xav-rs-cavl-hit-p (nd (clo i64) (chi i64) (wlo i64) (whi i64)) -> bool
@@ -904,9 +891,6 @@
     ((or (null ova) (null ovb)) (values nil 1))
     (t (xav-rs-oavl-eq-s (car ova) (car ovb) 0))))
 
-(def xav-rs-ov-eq-p ((ova xai-rslots-ov) (ovb xai-rslots-ov)) -> bool
-  (bind (ok _s) (xav-rs-ov-eq-s ova ovb) ok))
-
 (def xav-rs-ov-drop-fx ((ov xai-rslots-ov)) -> xai-rslots-ov
   (if (null ov)
     nil
@@ -1181,9 +1165,7 @@
             (and ok
                  (xav-amir-cs-push-body-ok-p imap pe n rregs (fx+ (xav-list-len rregs) 1) l2b ek nil))))))))
 
-;;; ============================================================================
 ;;; Tier-2 Width-Typed FP Value Tokens, 32-bit VFP Decoder, & Exact DAG Interner
-;;; ============================================================================
 
 ;; Decode ARM64 8-bit VFP `fmov d, #imm` immediate `imm8` into its exact 64-bit IEEE-754 decimal bit string.
 (def xav-t2-a64-fmov-imm8-str ((imm8 i64)) -> str
@@ -1640,9 +1622,6 @@
      (bind (ok seen1 rem1) (xav-t2-a64-eq-wl (list (cons tok exp-tok)) (at pool 1) (at pool 7) (at pool 8))
        (values ok (xav-t2-pool-set-eq pool (if ok seen1 (at pool 7)) rem1))))))
 
-;; Boolean wrapper over `xav-t2-tok-match-arch-p-pool`.
-(def xav-t2-tok-match-arch-p ((arch str) tok (exp-tok str) (pool vec)) -> bool
-  (bind (ok _p1) (xav-t2-tok-match-arch-p-pool arch tok exp-tok pool) ok))
 
 ;; Bounded diagnostic expansion of interned token `tok` (`depth <= 12`, `rem <= 256` bytes), returning `(values str rem)`.
 (def- xav-t2-render-step (tok (i2e map) (depth i64) (rem i64)) -> (values str i64)
@@ -1898,9 +1877,7 @@
          (values t (put tmap dk (cat "inst:" (str idx))) pool))))
     (t (values nil tmap pool))))
 
-;;; ============================================================================
 ;;; R2 Unit Tests: CT Transfers (x64 416 + A64 fcsel-s/d) & Tier-2 Typing/DAG
-;;; ============================================================================
 
 ;; Construct a minimal CT check context map for direct transfer unit tests.
 (def- xav-r2-ct-ctx ((nm str)) -> xai-cfg-map

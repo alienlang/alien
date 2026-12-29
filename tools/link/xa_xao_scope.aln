@@ -1,4 +1,3 @@
-;;; tools/link/xa_xao_scope.aln -- alien-link module-scope scanning for cross-unit trait-method capture.
 ;;; Split out of tools/xa_xao_linker.aln (Wave R0 size ratchet): the call-head scanner that mirrors the compiler's
 ;;; `xa-mod-uses-loop`, and the names a module body declares, generated struct and ADT helpers included, which
 ;;; `xal-scope-owner-map` turns into cross-unit owners. Concatenated ahead of the linker by the Makefile

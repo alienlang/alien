@@ -369,7 +369,6 @@
         (cat f ": " (at vr 1))
         (xat-phase0-regress-lint-loop rdir (cdr files))))))
 
-;;; ---- Phase 0 size ratchet lint & compiler module-list parity (docs/REFACTORING-PLAN.md sections 2 and 3.1) ----
 ;;; The scanner and the rules are in lib/devtools/size_lint.aln, which the pre-push gate uses too. Here are the search for the
 ;;; files, their reading and the self-checks.
 
@@ -507,9 +506,6 @@
               (bind (fs errs) (xat-sl-walk root (list "tools" "lib") layout sfs serrs)
                 (values (if (null errs) (xat-sort-strs fs) fs) errs))))))))))
 
-;; Discover every policy-scoped hand-written `.aln` file (src/**, tools/** and lib/** at any depth), sorted.
-(def xat-sl-discover (root) (!fs-ro !exec !try)
-  (bind (fs _errs) (xat-sl-discover-checked root) fs))
 
 ;; Read each repo-relative regular file into `(cons t pairs)` or `(cons nil err-msg)` without blocking on FIFOs.
 (def- xat-sl-read-all (root rels acc) (!fs-ro !try)
@@ -1846,10 +1842,8 @@
                                                  (str sl-ms) " ms)"))
                            nil)))))))))))))))))))
 
-;;; ============================================================================
 ;;; Section 4: Phase 1 -- Direct IR Opcodes (0..75), GAS & Direct ELF64 Encoders,
 ;;;            objdump, ldd, Full Parity, 1M TCO, BigInt & 64KB Cheney GC
-;;; ============================================================================
 
 ;; Build the serialized IR/data/BSS program exercising x86-64 IR opcodes 0..75 (RIP-rel, SIB, rep-movsq, popcnt, lock atomics, pause).
 (def xat-ir-test-args-str ()

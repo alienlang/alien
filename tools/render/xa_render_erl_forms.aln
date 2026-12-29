@@ -1,5 +1,3 @@
-;;; xa_render_erl_forms.aln -- Erlang declarations, runtime helpers and program assembly
-
 ;; Render termination `(decreases ...)` measures as indented `% decreases:` comments inside Erlang function bodies.
 (def xar-erl-render-decreases (decs env stbl acc)
   (if (null decs)
@@ -609,8 +607,6 @@
             (t
              (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc type-acc fn-acc (cons f top-acc)))))))))
 
-;; ---- Minimal al_* Erlang runtime helpers (emitted ONLY when referenced) ----
-
 ;; Scan rendered Erlang code for referenced `al_*` helpers and close transitive helper dependencies (`al_assert` -> `al_truthy`, `al_f64` -> `al_int`).
 (def xar-erl-helpers-used (body)
   (let* ((u0 (xar-list-to-set (xar-helpers-used-loop (xar-erl-helper-names) body nil)))
@@ -795,10 +791,6 @@
                "al_vecp(_) -> false.\n\n")
     ("al_futurep" "al_futurep({al_future, _}) -> true;\n"
                   "al_futurep(_) -> false.\n\n")))
-
-;; ---- Erlang program entrypoints ----
-
-;; ---- Wave-T9C traits & impls (Erlang) ----
 
 ;; Render the parameter types of a trait method header for an Erlang callback comment.
 (def xar-erl-trait-ptys (params env stbl tpset (acc xar-StrList)) -> str
@@ -1134,4 +1126,3 @@
                                     (out (xar-go-fix-utf8 (cat banner mod-hdr rec-str type-str fn-str helper-str))))
                                (vec out df st ef (xar-count-lines out)))))))))))))))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))
-

@@ -1,17 +1,9 @@
-;;; xa_render_kotlin.aln -- Kotlin backend (--lang kotlin / kt)
-;;;
 ;;; Kotlin keywords, type predicates, and Kotlin-specific builtins/lambdas on top of the shared
 ;;; Swift/Kotlin core in xa_render_swift.aln.
-
-;;; ============================================================================
-;;; Section 8g: Kotlin Renderer (--lang kotlin / kt)
-;;; ============================================================================
 
 ;; Return 4-space indentation for a Kotlin nesting level, fast-pathing depths 0..6.
 (def xar-kt-indent ((lvl i64)) -> str
   (xar-indent lvl))
-
-;; ---- Kotlin Keywords, Identifier Mangling & Scope Wrappers ----
 
 ;; Return the set of Kotlin hard reserved keywords, backtick-escaped when used as identifiers.
 (def xar-kt-kw-map () -> map
@@ -33,10 +25,6 @@
 ;; Create a fresh Kotlin lexical scope environment backed by the symbol table's mangling map.
 (def xar-kt-env-empty (stbl)
   (vec (map) (map) (xar-kt-stbl-kw stbl) nil (map) (map)))
-
-;; ---- Kotlin Type, Literal & Expression Wrappers ----
-
-;; ---- Kotlin Static String / Numeric Expression Predicates ----
 
 ;; Check whether a rendered Kotlin type spelling represents a `String` (including refined or nullable strings).
 (def xar-kt-is-string-ty-p ((ty str)) -> bool
@@ -125,8 +113,6 @@
           (and (xar-kt-num-expr-p (cadr args) env stbl) (xar-kt-num-expr-p (car (cddr args)) env stbl)))
          (t nil))))
     (t nil)))
-
-;; ---- Kotlin-Specific Expression Builders ----
 
 ;; Pair alternating key/value expressions into Kotlin `k to v` map entries.
 (def- xar-kt-map-pairs (vals acc)

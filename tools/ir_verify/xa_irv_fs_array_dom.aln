@@ -2,7 +2,6 @@
 ;;; provable bounds, conditions, and joins. The rules are written down in
 ;;; docs/designs/compiler/alien-s-struct-array-verifier-domain.md; the transfer functions are in
 ;;; tools/ir_verify/xa_irv_fs_array_step.aln.
-;;;
 ;;; Form:   `(k (sym . coef) ...)` with terms sorted by symbol and nonzero coefficients, or nil when unknown.
 ;;; Value:  `#(0 form taint why)` a number (taint 0 clean, 1 external result, 2 maybe a tracked pointer), or
 ;;;         `#(1 object form)` a pointer. Object: `#(kind id name size len-sym mut)` with kind 1 struct, 2 slice,
@@ -15,8 +14,6 @@
 ;;;         analysis failed. 2048, 4096, and 8192: unknown stack bytes, untracked memory, or an FP/SIMD register may hold
 ;;;         a stack address as a plain number. Such a number has taint 0 and the reason `frame-ret`.
 ;;; Pure, xad- namespace.
-
-;;; ---- Forms ----
 
 (def xad-min () -> any -9223372036854775808)
 (def xad-max () -> any 9223372036854775807)
@@ -57,8 +54,6 @@
 ;; Ceiling of `a / b` for `b > 0`.
 (def- xad-cdiv (a b) -> any (- 0 (/ (- 0 a) b)))
 
-;;; ---- Values ----
-
 (def xad-num (f (tn i64) (why str)) -> vec (vec 0 f tn why))
 (def xad-clean (f) -> vec (vec 0 f 0 ""))
 (def xad-k (k) -> vec (xad-clean (xad-wrap (xad-fk k))))
@@ -89,8 +84,6 @@
 (def- xad-with-form (v f) -> vec (if (xad-ptr-p v) (vec 1 (at v 1) f) (vec 0 f (at v 2) (at v 3))))
 (def xad-imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
-;;; ---- State ----
-
 (def xad-mk ((st vec) (i i64) v) -> vec
   (vec (if (fx= i 0) v (at st 0)) (if (fx= i 1) v (at st 1)) (if (fx= i 2) v (at st 2)) (if (fx= i 3) v (at st 3))
        (if (fx= i 4) v (at st 4)) (if (fx= i 5) v (at st 5)) (if (fx= i 6) v (at st 6)) (if (fx= i 7) v (at st 7))))
@@ -103,8 +96,6 @@
 (def xad-dead-p ((st vec)) -> bool (xad-flag-p st 4))
 (def xad-fact ((st vec) (k str)) -> vec (if (has (at st 6) k) st (xad-mk st 6 (put (at st 6) k t))))
 (def xad-fact-p ((st vec) (k str)) -> bool (has (at st 6) k))
-
-;;; ---- Bounds and Proofs ----
 
 (def- xad-ilb ((bn map) ts acc) -> any
   (if (null ts)
@@ -154,7 +145,6 @@
 ;;; `memo` maps `(depth . terms)`, and `memo-1` the terms at depth 1, to the best bound of those terms. A constant moves a bound
 ;;; without changing the search, so forms that differ only in it share an entry. `searches` counts the bounds that were not in
 ;;; a memo.
-;;;
 ;;; `others` has an entry for every pair of symbols in a relation, so a long relation, such as a comparison of the sum of 512
 ;;; bytes, costs more to index than the index saves. When a relation has more than `xad-long` terms, `memo` is nil, `index` only
 ;;; tells which symbols have a relation, and `xad-lb` does all searches. It also does those of a longer form.
@@ -269,8 +259,6 @@
 (def xad-exact-p ((st vec) f) -> bool
   (and (pairp f) (>= (xad-lb st f (xad-min) 2) (xad-min)) (<= (xad-ub st f (xad-max) 2) (xad-max))))
 
-;;; ---- Adding Facts ----
-
 (def- xad-gcd (a b) -> any (if (= b 0) a (xad-gcd b (mod a b))))
 (def- xad-terms-gcd (ts g) -> any (if (or (null ts) (= g 1)) g (xad-terms-gcd (cdr ts) (xad-gcd (xad-abs (cdr (car ts))) g))))
 (def- xad-terms-div (ts g acc) -> any
@@ -361,8 +349,6 @@
       (cond ((> ql qh) (xad-kill st))
             ((= ql qh) (xad-assume (xad-assume st (xad-f+ g (xad-fk lo) -1)) (xad-f+ (xad-fk hi) g -1)))
             (t st)))))
-
-;;; ---- Symbols ----
 
 ;; Symbol for a value defined at instruction `i` in register `k` (`64 + k`: a value read by a comparison).
 (def xad-id ((i i64) (k i64)) -> i64 (fx+ 4096 (fx+ (fx* i 256) k)))
@@ -517,8 +503,6 @@
 (def xad-size ((o vec)) -> any
   (cond ((not (null (at o 4))) (xad-fs (at o 4))) ((and (numberp (at o 3)) (> (at o 3) 0)) (xad-fk (at o 3))) (t nil)))
 (def- xad-inside-p ((st vec) v) -> bool (and (xad-prove st (xad-form v)) (xad-prove st (xad-gap (xad-size (at v 1)) (xad-form v) 0))))
-
-;;; ---- Joins ----
 
 (def- xad-key ((j i64) k (slot bool)) -> i64 (fx+ (xad-phi0 j) (if slot (fx+ 8388608 k) k)))
 (def- xad-subst-ts (ts (al map) acc) -> any

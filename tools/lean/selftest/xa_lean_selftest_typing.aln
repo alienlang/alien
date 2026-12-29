@@ -1,4 +1,3 @@
-
 ;; Find the negative to which a diagnostic belongs; return nil for spurious or unlocated errors.
 (def- xal-st-error-span ((line i64) (spans (list (pair i64 i64)))) -> (? i64)
   (cond
@@ -1936,34 +1935,28 @@
            (if pass
              (cat (str cnt) "/" (str cnt) " live Lean 4.36.0 bypasses compile cleanly (rc=0, 0 warnings) and are rejected by scanner")
              (cat "rc=" (str rc) " warn_ok=" (if no-warn "t" "nil") " err=" err " out=" out))))))))
-;;; ----------------------------------------------------------------------------
 ;;; Wave-T11 suite: exact `int`, numeric `num`, module-scoped traits and traits v2
-;;; ----------------------------------------------------------------------------
 
 ;; Positive Wave-T11 source for live Lean 4.36.0: exact `int` extracts to an unbounded Lean `Int` with no
 ;; fix61 guard anywhere, `i64 <: int` widening keeps the fix61 bounds, `num` is carried without arithmetic,
 ;; and module-scoped traits, supertraits and default methods monomorphize into concrete proved impls.
 (def- xal-st-t11-pos-src ()
   (cat
-    ;; 1. Exact int: unbounded arithmetic, no fix61 obligation, exact bigint results
     "(def i-add ((x int) (y int)) -> int (ensures (= result (+ x y))) (+ x y))\n"
     "(def i-big ((x int)) -> int (ensures (= result (* x 4611686018427387904))) (* x 4611686018427387904))\n"
     "(def i-cmp ((x int) (y int)) -> i64 (ensures (and (>= result -1) (<= result 1)))\n"
     "  (cond ((< x y) -1) ((> x y) 1) (t 0)))\n"
     "(def i-div ((x int) (y int)) -> int (requires (> y 0)) (/ x y))\n"
     "(def i-let ((x int)) -> int (ensures (= result (+ x 2))) (let (((y int) (+ x 1))) (+ y 1)))\n"
-    ;; 2. i64 <: int widening keeps the fix61 range facts; int -> i64 narrowing keeps its own guard
     "(def widen-i64 ((x i64)) -> int\n"
     "  (ensures (and (>= result -1152921504606846976) (<= result 1152921504606846975)))\n"
     "  x)\n"
     "(def widen-call ((x i64) (y i64)) -> int (ensures (= result (+ x y))) (i-add x y))\n"
     "(def widen-let ((x i64)) -> int (ensures (= result (+ x 1))) (let (((y int) x)) (+ y 1)))\n"
-    ;; 3. num is bound, passed, stored and tested, never computed with
     "(def num-bind ((n num)) -> bool (numberp n))\n"
     "(def num-pass ((n num)) -> num n)\n"
     "(def num-from-i64 ((x i64)) -> num x)\n"
     "(def num-from-int ((x int)) -> num x)\n"
-    ;; 4. Exact int in struct fields and data variants
     "(struct IBox (tag str) (n int))\n"
     "(def ibox-get ((b IBox)) -> int (IBox-n b))\n"
     "(data INum (Small (v i64)) (Large (v int)))\n"
@@ -2001,7 +1994,6 @@
     "(def top-ne ((x str)) -> i64 (ensures (<= result 1)) (a11/ne11 x \"q\"))\n"
     "(def top-super ((x i64)) -> i64 (ensures (<= result 1)) (use-super11 x 7))\n"
     "(def top-rank ((x i64)) -> i64 (ensures (>= result 0)) (a11/rank11 x))\n"
-    ;; 6. Parameterized impls, monomorphized on demand from the types the program uses
     "(trait (Ord4 a) (cmp4 ((x a) (y a)) -> i64 (ensures (and (>= result -1) (<= result 1)))))\n"
     "(impl (Ord4 i64) (def cmp4 ((x i64) (y i64)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))\n"
     "(impl (Ord4 str) (def cmp4 ((x str) (y str)) -> i64 (if (equal x y) 0 1)))\n"

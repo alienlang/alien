@@ -1,5 +1,3 @@
-;;; xa_render_selftest_t21.aln -- Wave-T21 Pillar B: idiomatic `&T` borrow view self-tests
-
 ;; Fixture exercising every Section 3.5 borrow parameter type across all 10 targets.
 (def- xar-t21b-all-types-src () -> str
   (cat

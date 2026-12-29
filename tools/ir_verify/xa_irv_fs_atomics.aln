@@ -2,9 +2,7 @@
 ;;; (u8/u16) atomics, x86-64 MIR opcodes 440..446, AArch64 ordered LL/SC (`ldxr`/`stxr`) and LSE
 ;;; (`cas`/`ldadd`/`swp`/`ldset`/`ldclr`), Wasm32 `0xFE` atomics (`--allow-wasm-atomics`), and `--tsan-atomics`.
 
-;;; ============================================================================
 ;;; 1. x86-64 Native 8/16/32-bit LOCK Atomic Opcodes (440..446)
-;;; ============================================================================
 
 ;; True when x86-64 MIR opcode `op` is any LOCK RMW instruction (`72..74`, `146..147`, `440..446`).
 (def xav-x64-rmw-p ((op i64)) -> bool
@@ -28,9 +26,7 @@
   (let ((op (car ins)))
     (cond ((xav-x64-rmw-cas-p op) 0) ((and (xav-x64-rmw-reg-p op) (fx< (xav-x64-rmw-width op) 4)) (nth 3 ins)) (t -1))))
 
-;;; ============================================================================
 ;;; 2. AArch64 Ordered LL/SC (`ldxr`/`stxr`) & LSE (`cas*`/`ldadd*`/`swp*`/`ldset*`/`ldclr*`)
-;;; ============================================================================
 
 ;; Exclusive loads have identical register and provenance effects regardless of acquire ordering.
 (def xav-a64-exclusive-load-p (op) -> bool
@@ -73,9 +69,7 @@
     (let ((s (str op)))
       (case (char-code-at s (fx- (len s) 1)) (98 1) (104 2) (119 4) (else 8)))))
 
-;;; ============================================================================
 ;;; 3. Standard C11 `--tsan-atomics` Hook Allowlist & Static-Audit Metadata
-;;; ============================================================================
 
 ;; True when `nm` is one of the 25 standard C11 TSan atomic ABI hook symbols.
 (def xav-tsan-sym-p ((nm any)) -> bool
@@ -129,9 +123,7 @@
       (if (fx= (xav-tsan-hook-arity nm) 5) 4 2)
       0)))
 
-;;; ============================================================================
 ;;; 4. Wasm32 `0xFE` Atomic Sub-Opcode Tables (`--allow-wasm-atomics`)
-;;; ============================================================================
 
 ;; Natural log2 alignment (`0/1/2/3`) for allowed Wasm32 `0xFE` memory sub-opcodes, or `-1` if unsupported.
 (def xwf-fe-align ((sub i64)) -> i64

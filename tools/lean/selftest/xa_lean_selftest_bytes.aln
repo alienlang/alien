@@ -1,5 +1,3 @@
-;;; xa_lean_selftest_bytes.aln -- Live Lean 4 self-test for exact `fxmulhi` and the byte-exact string model
-;;;
 ;;; Extracts a program over `fxmulhi`, the word loads, `byte` / `sub` with negative indices and the `strbuf`
 ;;; builders, then kernel-checks the extracted values: the runtime word formula of `rt_b_fxmulhi`
 ;;; (src/air/rt/xa_air_rt_core.aln), BigInt and out-of-range rejection, invalid UTF-8 round trips, BigInt offsets,

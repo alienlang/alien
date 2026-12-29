@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/check-pure-aln-gpu.aln -- Phase 1 Pure-Alien GPU enforcement lint gate.
-;;;
 ;;; Implements Section 5.2 of docs/ALIEN-PURE-ALN-GPU-DESIGN.md:
 ;;;   1. [PURE-GPU-NO-PTX-DUMP]       Freezes all remaining production PTX payloads in ext/ml/ against
 ;;;      [PURE-GPU-SMUGGLE-BIN]       tools/scripts/ptx_retirement_manifest.sexp (0 new PTX files, +0 B
@@ -19,13 +17,11 @@
 ;;;   5. [PURE-GPU-NO-PY-GEN]         Caps .py files under ext/ml/ and tools/.
 ;;;   6. [PURE-GPU-DRV-CAP]           Enforces public C-ABI header LOC caps (rt_ffi_api.h <= 850,
 ;;;                                   rt_dlpack.h <= 160, rt_dw_stream.h <= 160).
-;;;
 ;;; Static-lexer scope boundary:
 ;;;   This gate is a linear O(N) static source scanner. Dynamic evasion techniques such as C
 ;;;   preprocessor macro token-pasting/splitting and runtime .aln (cat ...) string assembly are
 ;;;   outside static source scanning and are caught by CI PTX/binary-size budgets and runtime
 ;;;   verification.
-;;;
 ;;; Usage:
 ;;;   tools/scripts/check-pure-aln-gpu.aln [--root DIR] [--manifest PATH]
 ;;;     [--base-manifest PATH] [--base-ref REF] [--allow-missing-base-manifest]
@@ -35,9 +31,7 @@
 (import sh :as sh)
 (import str :as s)
 
-;; ===========================================================================
 ;; Path, stat, and fail-closed I/O helpers (O(N), zero silent fallbacks)
-;; ===========================================================================
 
 ;; True when sys-lstat tuple denotes a regular file (S_IFREG).
 (def- reg-stat-p ((st any)) -> bool
@@ -170,9 +164,7 @@
          (let ((p (sh/dirname dir)))
            (if (or (equal p dir) (equal p "")) nil (find-root p))))))))
 
-;; ===========================================================================
 ;; Binary magic and encoded-smuggling detectors (O(N))
-;; ===========================================================================
 
 ;; True when offset i (pointing at 0x7f) begins \x7fELF or \x7fAPTXZ1\n.
 (def- magic-7f-at-p ((s str) (i i64) (n i64)) -> bool
@@ -332,12 +324,10 @@
       (let ((d (dense-enc-bytes-loop lit 0 n 0 0)))
         (if (fx> d 0) d (spaced-hex-bytes-loop lit 0 n 0))))))
 
-;; ===========================================================================
 ;; C/C++ lexical literal, char/int array run, and PTX scanner (O(N))
 ;; Handles C/C++ comments, line splices inside strings/literals/tokens,
 ;; adjacent string concatenation, C++ raw strings, escape decoding, and
 ;; char-literal / width-weighted 64-bit integer array runs.
-;; ===========================================================================
 
 ;; True when ASCII byte is a decimal digit [0-9].
 (def- digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
@@ -961,9 +951,7 @@
     (vec (or (at a 0) (at b 0)) (max-fx (at a 1) (at b 1)) (max-fx (at a 2) (at b 2))
          (max-fx (at a 3) (at b 3)) (max-fx (at a 4) (at b 4)) (or (at a 5) (at b 5)))))
 
-;; ===========================================================================
 ;; Alien One-Reader (try-parse-lisp) AST anti-smuggling & PTX scanner (O(N))
-;; ===========================================================================
 
 ;; Strips an optional leading `#!` shebang line before passing Alien source to try-parse-lisp.
 (def- strip-shebang ((raw str)) -> str
@@ -1156,9 +1144,7 @@
       (cons 'ok (walk-aln-ast (at pr 1) bi-cfg 0 0 0 0 nil 0))
       (cons 'err (cat "[PURE-GPU-PARSE] " rel ": " (str (at pr 1)))))))
 
-;; ===========================================================================
 ;; Strict overflow-safe S-expression manifest parser & base-ledger comparator
-;; ===========================================================================
 
 ;; Skips ASCII whitespace starting at i in s.
 (def- skip-ws ((s str) (i i64) (n i64)) -> i64
@@ -1449,9 +1435,7 @@
                                        "' does not exist or does not contain tools/scripts/ptx_retirement_manifest.sexp "
                                        "(pass --allow-missing-base-manifest only for initial bootstrap)")))))))))))))))
 
-;; ===========================================================================
 ;; O(N) recursive directory walker (no sorting during --check, fail-closed)
-;; ===========================================================================
 
 ;; True when a directory basename should be skipped during source tree walks.
 (def- skip-dir-name-p ((nm str)) -> bool
@@ -1520,9 +1504,7 @@
           (cons nil (list (cdr rd)))
           (walk-tree-entries ap sub-rel (cdr rd) nil nil))))))
 
-;; ===========================================================================
 ;; Rule checkers
-;; ===========================================================================
 
 ;; True when ext/ml/ file is one of the excluded non-production test/selftest C files.
 (def- excluded-nonprod-c-p ((rel str)) -> bool
@@ -1747,9 +1729,7 @@
 (def- print-lines ((ls (list str))) -> nil !io
   (if (null ls) nil (progn (print (car ls)) (print-lines (cdr ls)))))
 
-;; ===========================================================================
 ;; Deterministic --emit-manifest generator
-;; ===========================================================================
 
 ;; Classifies a production PTX file path + source into its Phase 1/2 provenance class and wave.
 (def- classify-ptx-file ((rel str) (src str)) -> (pair str str)
@@ -1833,9 +1813,7 @@
                 (if (not (null (at cr 6))) (progn (print "") (print-lines (at cr 6))) nil)
                 0))))))))
 
-;; ===========================================================================
 ;; CLI argument parser and audit runner
-;; ===========================================================================
 
 ;; True when option name takes a value argument.
 (def- value-opt-p ((a str)) -> bool

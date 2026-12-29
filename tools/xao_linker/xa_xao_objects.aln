@@ -1,9 +1,6 @@
-;;; xa_xao_linker.aln -- Pure Native Alien Incremental .xao2 Object Cache & Parallel Zero-GCC ELF64 Linker
 ;;; 100% pure-by-default v2 (zero defvar, zero setq, zero while, zero !dyn), 100% tail-recursive, multicore spawn actors.
 
-;;; ============================================================================
 ;;; 0. Type Aliases
-;;; ============================================================================
 
 (type xal-StrList (list str))
 (type xal-IntList (list i64))
@@ -80,9 +77,7 @@
          `(if ,(nth 1 b) (,@on-err ,(nth 2 b)) (xal-let-chain ,on-err ,rest ,@body)))
         (t `(let (,b) (xal-let-chain ,on-err ,rest ,@body)))))))
 
-;;; ============================================================================
 ;;; 1. Basic List, Numeric, Byte, Padding & Path Helpers
-;;; ============================================================================
 
 ;; Return the smaller of two fixnum integers.
 (def xal-min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
@@ -523,14 +518,12 @@
 (def xal-atomic-write ((data str) (path str) (mode i64) (tag str)) -> bool (!io !fs)
   (xal-atomic-write-ts data path mode tag (str (sys-time-ns))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Authenticated cache: every cached artifact the linker trusts on load carries
 ;;; an HMAC-SHA256 tag (sidecar "<file>.mac") keyed by a per-user secret that
 ;;; lives OUTSIDE the cache directory. The tag covers the file basename (which
 ;;; embeds the non-secret coherence key) and the exact bytes, so content swaps,
 ;;; renames and copies from another user's cache all fail verification and are
 ;;; treated as cache misses (recompiled from trusted source).
-;;; ---------------------------------------------------------------------------
 ;; Construct the domain-separated HMAC-SHA256 input binding an artifact's basename and exact bytes.
 (def xal-mac-msg ((path str) (data str)) -> str
   (let ((base (xal-path-basename path)))
@@ -794,9 +787,7 @@
          (progn (sys-unlink tmp) nil))))
     (t (xal-publish-from-staging blocks path (at stage-info 1)))))
 
-;;; ============================================================================
 ;;; 2. Content Identity: full SHA-256 (64 hex chars), length-prefixed multi-part keys
-;;; ============================================================================
 
 ;; Map a 4-bit nibble (0..15) to its lowercase hexadecimal digit string.
 (def xal-hex-ch ((n i64)) -> str
@@ -856,9 +847,7 @@
 (def xal-sha256-multi-hex ((xs xal-StrList)) -> str
   (xal-sha256-hex (xal-frame-parts-loop xs nil)))
 
-;;; ============================================================================
 ;;; 3. Hex Codec & Fast Inline Integer Parser
-;;; ============================================================================
 
 ;; Decode one ASCII hex digit byte to 0..15, or -1 if invalid.
 (def xal-hex-nib ((c i64)) -> i64
@@ -981,9 +970,7 @@
     (values 0 nil)
     (xal-parse-u60-digits s start end 0)))
 
-;;; ============================================================================
 ;;; 4. XaoObject Packed Binary Representation + XAO1 & XAO2 (v7) Codecs
-;;; ============================================================================
 ;;; XaoObject vector layout (27 slots):
 ;;;  0: obj-id          (string)
 ;;;  1: init-sym        (nil or string)
@@ -2252,9 +2239,7 @@
                (vec obj err)))))
     (values (at r 0) (at r 1))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Apple Silicon Mach-O (`aarch64-apple-darwin`) Incremental Object & BSD Archive Cache
-;;; ---------------------------------------------------------------------------
 
 ;; Check whether raw bytes start with a valid 64-bit ARM64 Mach-O MH_OBJECT header (0xFEEDFACF, CPU_TYPE_ARM64).
 (def xal-macho-arm64-valid-p ((bs str)) -> bool

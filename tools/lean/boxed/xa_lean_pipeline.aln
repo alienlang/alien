@@ -511,9 +511,6 @@
          (_in (xal-check-intnum-parsed defuns laws top-other tenv)))
       (xal-topo-sort-tdecls tdecls))))
 
-;; Strict pre-emission validation wrapper enforcing static typed-vector bounds everywhere.
-(def xal-translate-validate (tdecls defuns laws top-other tenv)
-  (xal-translate-validate-opts tdecls defuns laws top-other tenv nil))
 
 ;; PROOF-2: a function with `requires` carries a proof obligation at every call site, which only the
 ;; typed extraction generates (_h_req).  An untyped function (extracted to the AVal model) that calls
@@ -840,9 +837,6 @@
 (def xal-translate-program (forms0 mod-name)
   (xal-translate-program-opts forms0 mod-name nil))
 
-;;; ============================================================================
-;;; Section 6c: Wave-T9C Traits, Impls & Constrained Generic Monomorphization
-;;; ============================================================================
 ;;; Traits have no runtime representation, so `(trait ...)`, `(impl ...)` and constrained generic defs are
 ;;; lowered into ordinary concrete defuns BEFORE module flattening and declaration collection: the Lean
 ;;; translator then only ever sees monomorphic code, every trait contract becomes a real theorem over a

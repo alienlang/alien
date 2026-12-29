@@ -1,6 +1,3 @@
-;;; ============================================================================
-;;; Section 13c.2: what the leaf audit takes on trust (reviewed leaves, input range gates, the environment pointer slot)
-;;; ============================================================================
 ;;; Data flow cannot show two facts that `xa_irv_ct_leaf.aln` relies on: that the one secret-dependent branch of an AEAD open
 ;;; leaf tests the authentication tag, and that the word a hardware probe loads at a fixed address is the public environment
 ;;; pointer. This file pins the first to reviewed code by hash and ties the second to `_start` and a scan of the code. Nor can
@@ -8,9 +5,7 @@
 ;;; bounds that say so. All three checks follow the trust model stated there: they catch mistakes of our own compiler, not a
 ;;; hostile binary. A pin says which machine code was read. It says nothing about timing.
 
-;;; ---------------------------------------------------------------------------
 ;;; Reviewed leaves
-;;; ---------------------------------------------------------------------------
 
 ;; SHA-256 of every reviewed build of a pinned leaf. Its accept/reject branch is allowed in these exact instructions alone;
 ;; every other leaf check still runs on it. What shows that the branch tests the tag is review, plus tests that run the leaf
@@ -113,9 +108,7 @@
         (list (cat "+0x" (xcl-hex (xcl-max 0 (fx- o lo))) ": relocation inside a leaf that is pinned by hash (the linker would change reviewed code)"))
         (xcl-pin-rela-loop rs (fx+ i 1) lo hi arch)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Input range gates
-;;; ---------------------------------------------------------------------------
 
 ;; Leaves that may branch on whether a secret input lane is out of range: for each, the b of every gate -2^b <= x < 2^b in
 ;; code order. Nil for any other leaf. The branch is acceptable only because it goes one way for every secret of the library.
@@ -247,9 +240,7 @@
 (def- xcl-jne-p ((h str)) -> bool
   (or (and (fx= (len h) 4) (equal (sub h 0 2) "75")) (and (fx= (len h) 12) (equal (sub h 0 4) "0f85"))))
 
-;;; ---------------------------------------------------------------------------
 ;;; The environment pointer slot
-;;; ---------------------------------------------------------------------------
 
 ;; Address of the runtime slot holding the process environment pointer in an AArch64 executable s, nil when `_start` does
 ;; not name one, or a message when other code may write it. No data symbol names the slot, so it is taken from `_start`
@@ -423,9 +414,7 @@
       ((and (not (null c)) (not (fx= g 402653184)) (at f 2) (fx< (fx+ c (at f 0)) (fx+ slot 8)) (fx> (fx+ (fx+ c (at f 0)) (at f 1)) slot)) nil)
       (t (put (put r (at f 3) nil) (at f 4) nil)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Self-tests
-;;; ---------------------------------------------------------------------------
 
 ;; True when policy pol of leaf nm lets it branch on no verdict, or only as a reviewed build or a range gate. The pin must have
 ;; hashes, the tag must name nm and be listed, and both count for kinds 0 to 3 only, where `xcl-audit-ex` applies them.

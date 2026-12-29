@@ -1,9 +1,4 @@
-;;; xa_render_t21.aln -- Wave-T21 Pillar C linear length arithmetic and six-family checked vector builtins.
 ;;; Concatenated after xa_render_t18b.aln into build/xa_render_all.aln (Makefile RENDER_MODULES).
-
-;;; ============================================================================
-;;; Section 1: Compound Linear Length Expressions (Wave-T21 Pillar C)
-;;; ============================================================================
 
 ;; Recognize an exact non-negative surface length integer literal in 0..1048576.
 (def- xar-t21-len-lit-p (x) -> bool
@@ -118,10 +113,6 @@
      (xar-t21-len-ident-loop s 0 (len s) kw nil))
     ((fx= (len s) 0) s)
     (t (xar-pascal-ident s kw))))
-
-;;; ============================================================================
-;;; Section 2: Six-Family Vector Builtin Inference & Fail-Closed Lowering
-;;; ============================================================================
 
 ;; Recognize the six Pillar C vector builtins and return their fixed arity, or -1 for any other head.
 (def- xar-t21-vecop-arity ((hn str)) -> i64
@@ -505,10 +496,6 @@
     (let ((idx (xar-t21-build-idx forms "" (map))))
       (xar-t21-walk-forms forms idx "" lang nil))))
 
-;;; ============================================================================
-;;; Section 3: Per-Target Call Emitters for `__xar_t21_vecop`
-;;; ============================================================================
-
 ;; Map `(op, fam)` to the checked Python or Erlang helper function name.
 (def- xar-t21-snake-helper ((op str) (fam str) (is-erl bool)) -> str
   (cond
@@ -633,10 +620,6 @@
          (fam (cadr args))
          (vals (xar-sw-render-expr-list (cddr args) env stbl nil)))
     (cat (xar-t21-camel-helper op fam "kotlin") "(" (string-join vals ", ") ")")))
-
-;;; ============================================================================
-;;; Section 4: Checked, Family-Preserving Prelude Helpers
-;;; ============================================================================
 
 ;; Test whether `body` calls helper `name(` so preludes emit only referenced helpers.
 (def- xar-t21-uses-p ((body str) (name str)) -> bool

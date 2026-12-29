@@ -1,5 +1,3 @@
-;;; tools/scripts/bench_docs/common.aln -- Shared pure math, formatting, and JSON accessors for update-bench-docs
-
 (module bench_docs.common
   (export font-sans arm-color text-primary text-secondary text-muted border-color grid-color
           panel-bg card-bg badge-bg badge-border badge-text u-mdot u-ndash u-mdash u-neq
@@ -27,9 +25,7 @@
   (import str :as s)
   (import sjson :as j)
 
-  ;; ===========================================================================
   ;; Palette, Typography & Unicode Constants
-  ;; ===========================================================================
 
   ;; Returns the system sans-serif CSS font stack shared by all SVG charts.
   (def font-sans ()
@@ -99,9 +95,7 @@
   (def u-neq ()
     (bytes-concat (list (bytes-byte 226) (bytes-byte 137) (bytes-byte 160))))
 
-  ;; ===========================================================================
   ;; UTF-8 Codepoint Length & XML Escaping
-  ;; ===========================================================================
 
   ;; Tail-recursively counts UTF-8 lead bytes (non-continuation bytes) in str[i..n).
   (def- utf8-char-len-loop (txt i n acc)
@@ -143,9 +137,7 @@
     (let ((sval (if (stringp txt) txt (str txt))))
       (xesc-loop sval 0 (len sval) 0 nil)))
 
-  ;; ===========================================================================
   ;; Exact Pure f64 Math & IEEE-754 Round-Half-to-Even Formatting
-  ;; ===========================================================================
 
   ;; Tests whether x is a finite f64 value (neither NaN nor +/-infinity).
   (def f64-finite-p (x)
@@ -423,9 +415,7 @@
         (s/fmt-commas rv)
         (fmt-f64-dec val 1 t))))
 
-  ;; ===========================================================================
   ;; List, Sort, Validation & Value Formatting Helpers
-  ;; ===========================================================================
 
   ;; Tail-recursively maps fn over a list in O(1) stack.
   (def- lmap-loop (fn xs acc)
@@ -680,9 +670,7 @@
                      (t (cat "n/a / " sb " ms")))))
           (if bold (cat "**" txt "**") txt)))))
 
-  ;; ===========================================================================
   ;; Pure String Scanners & JSON Metric Accessors
-  ;; ===========================================================================
 
   ;; Tests whether ASCII byte b is [A-Za-z_].
   (def- alpha-under-p (b)
@@ -1064,9 +1052,7 @@
   (def contains-whole-word (txt word)
     (contains-whole-word-loop txt word (len word) (len txt) 0))
 
-  ;; ===========================================================================
   ;; Short Decimal Formatting Aliases & Line Accumulator Helper
-  ;; ===========================================================================
 
   ;; Formats f64 with 0 decimals and no commas (matching Python f"{x:.0f}").
   (def fmt0 (x)
@@ -1094,9 +1080,7 @@
       acc
       (push-lines (cdr xs) (cons (car xs) acc))))
 
-  ;; ===========================================================================
   ;; Concurrency Benchmark JSON Accessors & Metric Formatters
-  ;; ===========================================================================
 
   ;; Returns the trimmed string v when it passes meta-safe-p, or default for non-strings, blanks, and unsafe text.
   (def conc-safe-str (v default)
@@ -1238,9 +1222,7 @@
     (and (pos-f64-p v) (pos-f64-p best)
          (f64-le (f64-abs (f64- v best)) (f64-max 1.0e-9 (f64* best 1.0e-9)))))
 
-  ;; ===========================================================================
   ;; Alien-ML Benchmark JSON Accessors & Metric Formatters
-  ;; ===========================================================================
 
   ;; Reads a trimmed safe (meta-safe-p) metadata string from ml.meta, or returns default.
   (def get-ml-meta-str (ml key default)

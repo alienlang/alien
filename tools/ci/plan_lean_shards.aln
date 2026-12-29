@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/ci/plan_lean_shards.aln -- Longest-processing-time plan for the shards of `.github/workflows/lean-verify.yml`.
 ;;; Usage: build/alien-run --lib-dir lib tools/ci/plan_lean_shards.aln [--table] --shards N TARGET...
 ;;;        build/alien-run --lib-dir lib tools/ci/plan_lean_shards.aln --self-test
 ;;; Prints one `SHARD TARGET K N SUITE` line per work item: shard SHARD runs slice K of N of TARGET (0 1 is the whole target),
@@ -224,8 +223,6 @@
                (table (print-table (car plan) (cdr plan) 0))
                (t (print (string-join (with-suites (car plan) (owed-suites)) "\n")) 0)))))))
 
-;; ---- Makefile rules ----
-
 ;; One rule of a target: the text of its header, and its recipe lines, each with the lines that a backslash joins to it.
 (struct Rule (head str) (steps (list str)))
 
@@ -280,8 +277,6 @@
   (if (null rules) nil
     (let* ((head (Rule-head (car rules))) (n (len (up-to head (list 58) 0))))
       (append (s/split-ws (s/replace-all (s/replace-all (sub head n (len head)) ":" " ") "|" " ")) (prereqs (cdr rules))))))
-
-;; ---- Recipe checks ----
 
 ;; The byte behind the parenthesis that closes the one at depth 0, from byte i on, or the end of text.
 (def- behind-paren ((text str) (i i64) (depth i64)) -> i64
@@ -415,8 +410,6 @@
 
 ;; What is wrong with them.
 (def- bad-recipes-text () -> str "the recipe runs another suite or slice than planned, or can end before it: ")
-
-;; ---- Self-test ----
 
 ;; Count one failed check.
 (def- chk ((label str) (ok bool)) -> i64 !io

@@ -1,6 +1,3 @@
-;;; ============================================================================
-;;; Section 13b: Level B Constant-Time Taint Verifier (post-RA AArch64 MIR)
-;;; ============================================================================
 ;;; Reuses the Section 13 machine state (vec regs flags slots loc), region store, stack-slot model, fixpoint and
 ;;; interprocedural driver; only the per-instruction transfer functions are AArch64 specific. Register keys: 0..30
 ;;; are x0..x30, 31 is sp (operand 31 reads as xzr wherever the encoding selects the zero register), 32..63 are
@@ -72,9 +69,7 @@
     ((not (fx= (xct-ko r) 0)) (list "zf" 0))
     (t nil)))
 
-;;; ---------------------------------------------------------------------------
 ;;; Immediates: logical bitmasks and wide moves
-;;; ---------------------------------------------------------------------------
 
 ;; Element size of a logical immediate (N, imms): 64 when N = 1, else 32/16/8/4/2 from the leading ones of imms.
 (def xca-bm-esize ((n i64) (imms i64)) -> i64
@@ -192,9 +187,7 @@
          (xct-fx neg) (null (xct-nn neg))
          (xct-s sec) (null (xct-fx sec)) (null (xct-nn sec)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Integer data processing
-;;; ---------------------------------------------------------------------------
 
 ;; Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant. A
 ;; shifted stack address loses its offset, so its region set becomes unattributed (xct-mem-rs).
@@ -481,9 +474,7 @@
               (st0 (if mint (xcb-set-vn st s v vn) st)))
          (values c (xcb-set-vn st0 d v vn) 0 nil))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Compares, tests and conditional selects
-;;; ---------------------------------------------------------------------------
 
 ;; Validate AArch64 cmp/cmn/tst/ccmp operand registers and encodable immediate ranges; returns nil or diagnostic suffix.
 (def xca-cmp-op-err (op (ins list)) -> (? str)
@@ -595,9 +586,7 @@
                   (t (let ((j (xct-join a b))) (xct-with-s j (or (xct-s j) fs)))))))
         (values c (xca-wz st d r (xcb-fresh idx)) 0 nil)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Memory: loads, stores, pairs and the thread control block
-;;; ---------------------------------------------------------------------------
 
 ;; Access shape of a single-register load/store mnemonic: (list width signed-p vector-p) or nil.
 (def xca-mem-shape (op) -> any
@@ -809,9 +798,7 @@
              (bind (c1 st1) (xcb-glob-store c st lbl3 (xca-rz st r1))
                (values c1 (xca-wz st1 (nth 2 ins) (xct-ptr-av (cat "g:" (str lbl3)) "obj") nil) 0 nil)))))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Floating point and Advanced SIMD
-;;; ---------------------------------------------------------------------------
 
 ;; Floating-point scalar/vector mnemonics (variable latency on subnormals and division: a sink on secrets).
 (def xca-float-op-p (op) -> bool
@@ -965,9 +952,7 @@
            ((fx< d 0) (values c1 (xcb-set-flags st (xct-s r0) nil) 0 nil))
            (t (values c1 (xca-wz st d r (xcb-fresh idx)) 0 nil))))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Calls and control transfers
-;;; ---------------------------------------------------------------------------
 
 ;; Argument registers of the AArch64 runtime helper ABI (x0..x7).
 (def xca-arg-avs (st) -> list
@@ -1171,9 +1156,7 @@
               (values (xav-list-fold (lambda ((acc xai-cfg-map) (j i64)) -> xai-cfg-map (xcb-propagate acc j st)) c js) st 3 nil))))))
       (t (values (xct-viol c (cat (xcb-where c idx) ": malformed branch")) st 3 nil)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Dispatcher and entry state
-;;; ---------------------------------------------------------------------------
 
 ;; Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed, and so
 ;; does any write that changes x28: the runtime reaches its thread control block through x28 (compiled code never
@@ -1282,9 +1265,7 @@
 (def xca-entry-pub-loop ((k i64) (m xct-amap)) -> xct-amap
   (if (fx>= k 64) m (xca-entry-pub-loop (fx+ k 1) (put m k (xct-pub)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Shared `l.alloca` lifetime, single-pass O(D+R) retirement & O(log A) lookup
-;;; ---------------------------------------------------------------------------
 
 ;; Flow-sensitive released `l.alloca` ID set (`map` `id -> t`, always containing sentinel `"-"`) from `regs` or `st`.
 (def xcb-al-rel-regs ((regs xct-amap)) -> xct-amap (xct-rs (get-or regs "alrel" (xcb-sbfree0))))
@@ -1435,9 +1416,6 @@
                (or (at uk 2) rp)
                (or (at uk 3) rsp)))))))
 
-;; Default indirect-store `ukill` step (`raw-ok = t`).
-(def xcb-ukill-step ((c xai-cfg-map) uk (ids xai-str-list) s)
-  (xcb-ukill-step-ex c uk ids s t))
 
 ;; O(1) lattice join of two path-sensitive `ukill` states (height <= 5).
 (def xcb-ukill-join (a b)
@@ -2337,18 +2315,7 @@
                (let* ((c1 (xct-rounds c0 name avs 0)) (viols (reverse (get c1 "viol"))))
                  (values (null viols) (if (null viols) (xct-range-notes c1) (car viols)) viols name))))))))))
 
-;; Level A entry point with explicit `rt-mode` (opt-in privileged runtime checking): check function want0 (`str` or
-;; `(exact . str)`) of AIR-L module lmod; returns `(values ok-p message violations resolved-name)`.
-(def xct-check-air-opts (lmod want0 (idxs list) (ovr xct-amap) (declass list) (rt-mode bool))
-  (bind (ok fns names err) (xct-index-funcs (if (pairp lmod) (cdr lmod) nil) (map) nil)
-    (if (null ok)
-      (values nil err nil nil)
-      (xct-check-air-pre fns names (xct-build-air-idx names) (xct-precompute-rec-fns fns rt-mode) (xcb-index-data-map lmod) want0 idxs ovr declass rt-mode))))
 
-;; Level A entry point: check function want0 (`str` or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.
-;; Returns (values ok-p message violations resolved-name).
-(def xct-check-air (lmod want0 (idxs list) (ovr xct-amap) (declass list))
-  (xct-check-air-opts lmod want0 idxs ovr declass nil))
 
 ;; Run every spec against one dump file (`rt-mode` permits privileged runtime AIR/MIR); returns `(pair passed failed)`.
 (def xcb-run-dump-opts ((path str) (specs list) (tag str) (level str) (declass list) (rt-tbls list) (rt-mode bool) (hand bool)) (!io !fs-ro !try)
@@ -2589,9 +2556,7 @@
     (list "a64-ct-adcs-pub-flags-secret-ops" "xfn_ct_adcs2" "secret"
       '((lbl "xfn_ct_adcs2") (adds-r 4 1 1) (adcs 5 0 31) (bcond "eq" ".L1") (lbl ".L1") (ret)))))
 
-;;; ============================================================================
 ;;; ISR Prologue Frame-Depth & Non-Aliasing SP-Relative Access Helpers
-;;; ============================================================================
 
 ;; Return exact frame depth `8 + sub-n` below `rbp` when `imap[0..save-idx)` matches the exact uncounted ISR prologue:
 ;; entry label(s) `(0 lbl)`, `push rbp`, `mov rbp, rsp`, `push tag`, `sub rsp, frame` covering `[rbp + slot]`, and
@@ -2680,8 +2645,6 @@
             (not (fx= (xav-i2 ins) 29)) (not (fx= (xav-i2 ins) 31)) (fixnump (xav-i4 ins)))
        (let ((d (fx* 8 (xav-i4 ins)))) (and (fx>= d 0) (fx<= (fx+ d 16) lim))))
       (t nil))))
-
-;;; ============================================================================
 
 ;; Count raw Alien-S parameter reps `(ngpr, nfp)` (`i64`, plus `f32`/`f64` when `allow-fp` is true);
 ;; returns `(-1, -1)` on any disallowed rep, `ngpr > 16`, or `nfp > 8`.

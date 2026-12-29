@@ -1,5 +1,3 @@
-;;; tools/scripts/oss_hygiene/ip.aln -- Proprietary token, local path, and corporate host checks.
-;;;
 ;;; The old check hashed only whole alphanumeric tokens. That shape could never see an address or a
 ;;; hostname, because the at-sign and the dots split one such string into several ordinary words, and
 ;;; the words are too generic to bar on their own. This module therefore also reads dotted labels as
@@ -7,16 +5,13 @@
 ;;; a trailing dot, a port, a path, and surrounding punctuation all keep the same last two labels.
 ;;; A lookalike does not: a hyphen joins a label to its neighbour, and a longer final label or a
 ;;; different owner after the barred pair makes a different host.
-;;;
 ;;; Parent, legacy, mail, and internal infrastructure domains are barred wherever they appear.
 ;;; Public product hosts are barred only as the domain of an address, since web compatibility
 ;;; fixtures legitimately need those hosts in ordinary URLs while nobody needs an address at one.
 ;;; URL userinfo counts as an address here, because an at-sign opens the host either way.
 ;;; Numbered internal machine labels are barred too, with or without a domain after them.
-;;;
 ;;; The git adapter at the end is shared by the hygiene checker and the pre-push gate. Both hand
 ;;; it raw records, and it judges every destination path plus the whole blob behind that path.
-;;;
 ;;; Nothing barred is spelled out here. Each entry is the 32-bit FNV-1a hash of its lowercased
 ;;; spelling (seed 2166136261, prime 16777619), and the selftest builds its fixtures from byte
 ;;; codes. To add an entry, hash the lowercased last two labels, add the hash below, and add the

@@ -2,10 +2,6 @@
 ;;; with spanning-forest proof explanation.
 ;;; Concatenated after xa_opt_laws_verify.aln into build/xa_opt_all.aln (Makefile OPT_MODULES).
 
-;;; ============================================================================
-;;; Section 6: Pvec & Flat-Array E-Graph Equality Saturation Engine
-;;; ============================================================================
-;;;
 ;;; E-Graph state vector (vec 9):
 ;;;   0: next-id (i64)
 ;;;   1: uf-par  ((pvec i64) nid -> parent-nid, self for roots)
@@ -16,7 +12,6 @@
 ;;;   6: red-pv  ((pvec bool) nid -> t if reduced, else nil)
 ;;;   7: op-nids (HAMT op-sym -> list of canonical nids)
 ;;;   8: uf-rank ((pvec i64) root-nid -> lowest-ID root height)
-;;;
 ;;; E-node shape:
 ;;;   (leaf . val)
 ;;;   (app op-sym (c1 c2 ...))
@@ -41,8 +36,6 @@
 (def- xao-eg-red-pv ((eg vec)) -> (pvec bool) (at eg 6))
 ;; Return the operator-indexed HAMT mapping op symbols to canonical node IDs for fast e-matching.
 (def xao-eg-opnids ((eg vec)) -> xao-opnids-map (at eg 7))
-;; Return the internal union-find rank persistent vector from an e-graph.
-(def- xao-eg-rank-pv ((eg vec)) -> (pvec i64) (at eg 8))
 
 ;; Materialize a HAMT raw node table from `raw-pv` on demand for external callers.
 (def- xao-pv-to-raw-map ((pv (pvec vec)) (i i64) (n i64) (acc (!map i64 vec))) -> xao-raw-table
@@ -396,29 +389,6 @@
       (vec (at eg 0) npar (at eg 2) (at eg 3) (at eg 4)
            (cons edge (at eg 5)) (at eg 6) (at eg 7) nrk))))
 
-;; Merge congruent nodes with path compression unless already in the same class.
-(def xao-union ((u i64) (v i64) edge (eg vec)) -> vec
-  (let* ((par0 (at eg 1))
-         (n (pvec-len par0))
-         (r1 (xao-uf-find-pv u par0 n))
-         (r2 (xao-uf-find-pv v par0 n)))
-    (if (fx= r1 r2)
-      eg
-      (let* ((m1 (if (fx> u v) u v))
-             (m2 (if (fx> r1 r2) r1 r2))
-             (mx (if (fx> m1 m2) m1 m2))
-             (par (xao-uf-ensure-par par0 mx))
-             (rk (xao-uf-ensure-rank (at eg 8) mx))
-             (k1 (pvec-ref rk r1))
-             (k2 (pvec-ref rk r2))
-             (nr (if (fx< r1 r2) r1 r2))
-             (ch (if (fx= nr r1) r2 r1))
-             (par1 (pvec-set par ch nr))
-             (par2 (xao-uf-compress-pv u nr par1))
-             (par3 (xao-uf-compress-pv v nr par2))
-             (nrk (if (fx= k1 k2) (pvec-set rk nr (fx+ k1 1)) rk)))
-        (vec (at eg 0) par3 (at eg 2) (at eg 3) (at eg 4)
-             (cons edge (at eg 5)) (at eg 6) (at eg 7) nrk)))))
 
 ;; Copy persistent `i64` vector `pv` into a mutable flat `!i64-vec` of length `n`.
 (def- xao-pv-to-i64v ((pv (pvec i64)) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
@@ -1192,10 +1162,6 @@
                (values iter eg2)
                (let ((eg3 (xao-rebuild eg2)))
                  (xao-sat-loop-ctx eg3 root-nid law-idx (fx+ iter 1) max-iters node-cap impure-fns shadow int-vars rctx tctx))))))))))
-
-;;; ============================================================================
-;;; Section 7: Bellman-Ford Extraction & Spanning-Forest Proof Explanation
-;;; ============================================================================
 
 ;; Cost model (scaled x10 so directional reduced tie-break +1 never alters real costs):
 ;;   leaf/constants: 10 (1)

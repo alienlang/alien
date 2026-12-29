@@ -4,9 +4,7 @@
 ;;; Feature A2 (associated types, bindings, projections, equality constraints), and Feature B (typed
 ;;; structural record maps, canonical runtime guards, record-alias refinements, and static record audits).
 
-;;; ============================================================================
 ;;; T15.0 Shared predicates, hardening, and :where header parsing
-;;; ============================================================================
 
 ;; True when `s` is a keyword symbol name (`:foo`, length >= 2).
 (def xae-t15-kw-sym-p ((s str)) -> bool
@@ -112,9 +110,7 @@
     (reverse acc)
     (xae-t15-parse-where-loop (cdr ps) nstr (cons (xae-t15-parse-where-one (car ps) nstr) acc))))
 
-;;; ============================================================================
 ;;; T15.1 Structural Record Types: parsing, validation, expansion, guards
-;;; ============================================================================
 
 ;; Lexicographic byte comparison `a < b` on strings.
 (def- xae-t15-str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
@@ -455,9 +451,7 @@
            (if (null fps) nil (list (list 'if (list '__xae_b_null to) t (xae-t12-conj fps))))))
         (t nil)))))
 
-;;; ============================================================================
 ;;; T15.2 Module flattening helpers for Wave-T15 forms
-;;; ============================================================================
 
 ;; Registers a module trait's associated type names in `typmap` (with the trait's arity) so module type rewriting
 ;; qualifies both bare `Elem` and `(Elem c)` projections to `m/Elem` inside and outside the module.
@@ -535,9 +529,7 @@
             c)
           acc)))))
 
-;;; ============================================================================
 ;;; T15.3 Feature A1 & A2: Multi-Parameter Traits, Associated Types, Coherence
-;;; ============================================================================
 
 ;; True when a trait record has >= 2 type parameters (multi-parameter trait).
 (def xae-t15-mp-trait-p (trec) -> bool
@@ -969,9 +961,7 @@
                      (g2 (xae-trait-register-methods ms tname g1)))
                 (values (sym tname) g2)))))))))
 
-;;; ============================================================================
 ;;; T15.4 Multi-parameter & associated-type impl evaluation, overlap, dispatch
-;;; ============================================================================
 
 ;; Canonical tuple key string for an N-ary concrete impl target tuple (`(i64 str)` -> `"(i64 str)"`).
 (def xae-t15-tuple-key (tys) -> str
@@ -1426,9 +1416,7 @@
         (xae-t15-rt-find-best (cdr entries) tps vmap smap (car entries) sc)
         (xae-t15-rt-find-best (cdr entries) tps vmap smap best best-sc)))))
 
-;;; ============================================================================
 ;;; T15.5 Static Checks: :where validation, Header Ambiguity, Record Audit, Stamping
-;;; ============================================================================
 
 ;; Rejects any constrained generic header variable that appears only in `:where` or inside projection arguments.
 (def xae-t15-chk-def-hdr-and-body ((fname str) tps cns wcons params has-ret rawret body smap) -> bool
@@ -1606,9 +1594,7 @@
         (xae-t15-scan-assoc-binds (cdr items) (put acc (string-downcase (str (cadr it))) (nth 2 it)))
         (xae-t15-scan-assoc-binds (cdr items) acc)))))
 
-;;; ============================================================================
 ;;; T15.6 Static Record Audit (literal inference, operations, unguarded casts)
-;;; ============================================================================
 
 ;; Audits top-level forms for Feature B structural record typing rules (R-list and Section 4.8 diagnostics).
 (def- xae-t15-rec-audit-forms (forms ctx) -> bool
@@ -2236,9 +2222,7 @@
                     rmap)))
       (xae-t15-rec-audit-call-args (cdr args) (if (pairp ptys) (cdr ptys) nil) env smap tpset ctx rmap2))))
 
-;;; ============================================================================
 ;;; T15.7 Return-Only Multi-Parameter Trait Resolution & Call-Site Stamping
-;;; ============================================================================
 
 ;; Walks top-level forms stamping resolved multi-parameter / return-only trait calls with their `__xae_b_impl:` helper.
 (def- xae-t15-stamp-forms (forms ctx acc)

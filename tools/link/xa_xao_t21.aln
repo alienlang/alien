@@ -3,8 +3,6 @@
 ;;; Concatenated into `build/xa_xao_linker_all.aln` right after `tools/link/xa_xao_t18.aln` by `XAO_LINKER_MODULES`,
 ;;; with zero compiler (`src/xa_*.aln`) includes; linear length grammar and budgets mirror `src/comp/types/xa_comp_vecn_lin.aln`.
 
-;;; ---- Pillar C: mirrored linear length grammar, budgets and canonicalizer --------------------
-
 ;; Recognizes parameterized `vec` heads (bare, `!` unique, `&` borrowed) whose 3-element form carries a length slot.
 (def xal-t21-vec-head-p ((hs str)) -> bool
   (or (equal hs "vec") (equal hs "!vec") (equal hs "&vec")))
@@ -175,8 +173,6 @@
            (xal-t21-coeffs-in-bound-p (nth 1 w) 1048576)
            (or signed (not (null (nth 1 w))) (>= (car w) 0))))))
 
-;;; ---- Pillar C: stub vector grammar and record C9 validation --------------------------------
-
 ;; True when `x` is a length-indexed vector type `(vec T L)` / `(!vec T L)` / `(&vec T L)` or packed `(f64-vec L)` etc.
 (def xal-t21-vec-form-p (x) -> bool
   (if (and (pairp x) (xal-xif-proper-list-p x) (symbolp (car x)) (not (null (car x))))
@@ -217,8 +213,6 @@
        (if (and (xal-t21-vec-form-p fty) (pairp (xal-t21-vec-len-of fty)))
          nil
          (xal-t21-rec-fields-ok-p (cdr items)))))))
-
-;;; ---- Pillar C: per-producer t21 marker detection and caching -------------------------------
 
 ;; Canonical XIF1 feature marker string for Wave-T21.
 (def xal-t21-marker-str () -> str
@@ -435,8 +429,6 @@
 ;;; The per-producer status cache (`ictx` slot 6), the producer check and the `(xif-unit <idx> <t21-p>)` grouped
 ;;; serializer are shared with Pillar A in `tools/link/xa_xao_t21a.aln`, which folds the Pillar C marker scans
 ;;; above into each producer's Wave-T21 status.
-
-;;; ---- Pillar C: self-tests -------------------------------------------------------------------
 
 ;; Verifies linear-length grammar, budgets, canonical bounds, record C9 rejection, and `t21` marker validation.
 (def xal-t21-st-grammar () -> (? str)

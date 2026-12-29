@@ -1,5 +1,3 @@
-;;; tools/xa_surface.aln -- Standalone bidirectional CLI for Alien Surface Syntax (.alh <-> .aln)
-
 (import str :as s)
 (import sh :as sh)
 (import fs_safe :as fs)

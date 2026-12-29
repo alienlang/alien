@@ -1,4 +1,3 @@
-;;; tools/ir_verify/xa_irv_a64_frame_b.aln -- Contiguous companion shard split from tools/ir_verify/xa_irv_a64_frame.aln.
 ;; Post-step hook of the AArch64 step (xav-a64-step-inst) on its post-state `nst`: a dead scratch spill
 ;; (xav-a64-dead-spill-p) marks its stack word (eslots bit 4), a call-clobbered-dead own-stack spill marks
 ;; its stack word (eslots bit 8), and handler/call MV delivery facts advance (xav-a64-hdlv-post). A call leaves x16/x17
@@ -209,8 +208,6 @@
                  (values (xav-a64-st-set-bit st-t 31 512)
                    (if (fx= (fxand (at st 31) 256) 0) st-f (xav-a64-st-set-bit st-f 20 16))))
                 (t (values st-t st-f)))))))))))
-
-;;; ---- Inter-procedural static-label (`sa-m` / `fsa-m`) return & pass-through summary ----
 
 ;; Return the GPR return-lane mask (`x0..x7`) of function `nm` (`255` for MV publishers, `rmv-m[nm]` for raw-mv, else 1).
 (def- xav-a64-sa-fn-ret-m ((nm str) (mv-sets vec) (rmv-m xai-str-int-map)) -> i64
@@ -1549,9 +1546,6 @@
                                         nil sums))))
                     (vec sums clo-gen icalls fpfns-out clo-stin clo-astin t5p ro-set has-tco xlens clo-cs ret-ubs clo-rno clo-oc param-ubs clo-aoc clo-agen rat sclo-m (and (not ext-clo) (fx= (fxand fwd-m 8) 0)))))))))))))
 
-;;; ============================================================================
-;;; Section 9d: AArch64 GC-Root Value-Kind R1-R4 MIR Verifier (P9-2)
-;;; ============================================================================
 ;;; CFG-worklist abstract interpretation mirroring x86-64 xa_irv_mir*.aln over
 ;;; AArch64 GPRs x0..x30, counted GC-root slots [x29-8*(N+1)..x29-16], frame
 ;;; header [x29-8], and callee-saved root registers x19..x22:

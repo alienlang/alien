@@ -1,12 +1,6 @@
-;;; xa_render_t18b.aln -- Wave-T18B effect-polymorphic traits and object-safe `dyn` existentials
-;;;
 ;;; Erases trait/impl/constraint effect parameters across all 9 non-compact targets while preserving
 ;;; syntax verbatim in compact mode, validates object safety and associated-type bindings for `(dyn ...)`
 ;;; and `(pack-dyn ...)`, and lowers `dyn` types, packs, and method calls per Design Section 10.2.
-
-;;; ============================================================================
-;;; Section 1: Effect Classification, Dyn Spec Parsing & Shared Shape Helpers
-;;; ============================================================================
 
 ;; Return true when a lowercased name (without leading `!`) is an FBIP unique container base type.
 (def xar-t18b-fbip-base-p ((nm str)) -> bool
@@ -217,10 +211,6 @@
       ((and (not (null tmod)) (not (null (xar-trait-form-of (cat tmod "/" low) stbl))))
        (cat tmod "/" low))
       (t low))))
-
-;;; ============================================================================
-;;; Section 2: Pre-Pass -- Effect Erasure & Object-Safety Validation
-;;; ============================================================================
 
 ;; Fast AST scan returning true when `forms` contains any T18B trait effect, impl effect, `:where` effect,
 ;; `(dyn ...)`, or `(pack-dyn ...)` construct.
@@ -608,10 +598,6 @@
            (dset (xar-t18b-collect-dyn-traits forms "" lang tmap (map))))
       (xar-t18b-erase-forms forms "" lang tmap dset nil))))
 
-;;; ============================================================================
-;;; Section 3: Dyn Expression Lowering (`pack-dyn` and `dyn` Method Calls)
-;;; ============================================================================
-
 ;; Fast scan returning true when `forms` contains any `(dyn ...)` type or `(pack-dyn ...)` expression.
 (def- xar-t18b-has-dyn-p (todo) -> bool
   (if (not (pairp todo))
@@ -970,10 +956,6 @@
     (let ((idx (xar-t18b-dyn-index forms "" (map))))
       (xar-t18b-dyn-walk-forms forms idx "" lang nil))))
 
-;;; ============================================================================
-;;; Section 4: Shared `(dyn ...)` Type Rendering Across All 9 Non-Compact Targets
-;;; ============================================================================
-
 ;; Render a `(dyn <spec>)` existential type in `lang` per Design Section 10.2.
 (def xar-t18b-render-dyn-type (ty (lang str) kw env stbl tpset) -> str
   (bind (ok tsym _effs assocs err) (xar-t18b-parse-dyn-spec (cadr ty))
@@ -1030,10 +1012,6 @@
       (let* ((at (get bmap (string-downcase (str a))))
              (rt (xar-render-type-in (if (null at) 'any at) "rust" kw env (xar-stbl-with-tpset stbl tpset))))
         (cat (xar-pascal-ident (str a) kw) " = " rt)))))
-
-;;; ============================================================================
-;;; Section 5: Python / JavaScript / TypeScript / Rust Dyn & Trait Lowering
-;;; ============================================================================
 
 ;; Render a TypeScript receiver-bound `export interface <Trait>Dyn` companion for a dyn-used trait.
 (def xar-t18b-ts-dyn-iface (f env stbl) -> str
@@ -1361,10 +1339,6 @@
          (cat (xar-wrap-recv recv) "." mnm "(" (string-join vals ", ") ")")))
       (t (cat (xar-wrap-recv recv) "." mnm "(" (string-join vals0 ", ") ")")))))
 
-;;; ============================================================================
-;;; Section 6: Go Dyn & Trait Lowering
-;;; ============================================================================
-
 ;; Return true when `ty` is a non-generic local struct defined in this Go package (can hold Go receiver methods directly).
 (def- xar-t18b-go-local-struct-p (ty env stbl) -> bool
   (if (or (null stbl) (not (symbolp ty)))
@@ -1645,10 +1619,6 @@
 (def- xar-t18b-pack-ret-ty (e)
   (if (and (pairp e) (eq (car e) '__xar_t18b_dyn_pack) (pairp (cdr e))) (nth 3 (cadr e)) nil))
 
-;;; ============================================================================
-;;; Section 7: Erlang Dyn Lowering
-;;; ============================================================================
-
 ;; Canonical Erlang atom tag identifying `(tkey, concrete-ty)` inside `{dyn, Tag, Recv}` (e.g. `source_mem`).
 (def- xar-t18b-erl-dyn-tag ((tkey str) ty env stbl kw) -> str
   (xar-erl-flat-fn-name (cat (xar-key-base tkey) "-" (xar-ty-expr-label ty)) nil kw stbl))
@@ -1724,10 +1694,6 @@
          (dname (xar-t18b-erl-dyn-fn tkey mraw kw stbl)))
     (bind (avals u1) (xar-erl-expr-list (cdr args) env stbl nil)
       (values (cat dname "(" (string-join avals ", ") ")") u1))))
-
-;;; ============================================================================
-;;; Section 8: C++20 Dyn Lowering (`SourceDyn`, `SourceDynModel`, `make_source_dyn`)
-;;; ============================================================================
 
 ;; Build the C++20 `make_<trait>_dyn` factory function name for trait `traw` in `env`/`stbl`.
 (def- xar-t18b-cpp-make-dyn-name ((traw str) env stbl kw) -> str
@@ -1853,10 +1819,6 @@
       (if (and (not (null t0)) (xar-all-p (cdr args) (lambda (a) (equal (xar-t18b-pack-ret-ty a) t0))))
         (xar-t18b-render-dyn-type t0 "cpp" (xar-env-kw env) env stbl nil)
         nil))))
-
-;;; ============================================================================
-;;; Section 9: Swift & Kotlin Dyn & Trait Lowering
-;;; ============================================================================
 
 ;; Render a dyn-used Swift `protocol` or Kotlin `interface` with receiver-less methods.
 (def- xar-t18b-sk-dyn-trait (f (lvl i64) env stbl (kt bool)) -> str

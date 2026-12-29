@@ -1,4 +1,3 @@
-;;; xa_lean_alien_s_emit_b.aln -- Pure Typed Alien-S statement, loop, and module Lean 4 emitter
 ;;; Pure --caps none module (< 1,000 LOC, every def <= 150 LOC).
 
 ;; Removes binding names declared by `let`/`let*`/`let-mv` from `scope` when scanning shadowed inner bodies.

@@ -1,6 +1,5 @@
 ;;; xa_eval_ext.aln -- 100% Pure Native Lisp Self-Hosted Reference Interpreter
 ;;; for the Complete Pass-5/6 English32 Lisp Dialect (replaces xa_vm_ext.py).
-;;;
 ;;; Supports:
 ;;;   - Full S-expression reader with #(...) immutable vectors, dotted pairs, 'quote,
 ;;;     string escapes, ; comments, case-insensitive symbols, Fixnum + BigInt
@@ -16,7 +15,6 @@
 ;;;     distributed TCP messaging (node-listen/node-connect/make-pid)
 ;;;   - Standalone CLI (xa-cli-main): --self-test (all 18 suites),
 ;;;     --eval-file <path> --call <fn> [--args <sexp>] [--raw] [--check-contracts]
-;;;
 ;;; Parity policy: the AOT-compiled runtime is the specification.  The evaluator
 ;;; agrees with it on values and on *which inputs raise errors* (message text may
 ;;; differ): runtime type guards on typed def params/returns and struct/data
@@ -25,9 +23,7 @@
 ;;; interning for eq, contracts only under --check-contracts, and a bounded
 ;;; evaluator recursion depth (clean LispError instead of a native stack fault).
 
-;;; ============================================================================
 ;;; 0. Core Type Aliases
-;;; ============================================================================
 
 ;; List of strings (escaped chunks, formatted lines, exports, CLI argv, suite names).
 (type xae-str-list (list str))
@@ -54,9 +50,7 @@
 ;; Polymorphic predicate function type used by higher-order list helpers.
 (type (xae-pred a) (fn (a) bool))
 
-;;; ============================================================================
 ;;; 1. Unforgeable Sentinels, Error/Return Unwinding & Fixnum Helpers
-;;; ============================================================================
 
 ;; Unforgeable marker tagging normal return values inside catch-return envelopes.
 (def xae-ok-sentinel () nil)
@@ -95,9 +89,6 @@
 (def xae-make-ext-map ((base map) nans (nvc i64) ridx) -> vec
   (vec xae-nan-map-tag base nans nvc ridx))
 
-;; Wraps a base host map and a non-empty list of (key . val) entries whose keys contain IEEE NaN.
-(def xae-make-nan-map ((base map) nans) -> vec
-  (xae-make-ext-map base nans 0 nil))
 
 ;; Recognizes wrapped extended maps (NaN keys/values or raw-struct keys) without matching user-forged vectors.
 (def xae-nan-map-p (v) -> bool
@@ -183,9 +174,7 @@
 (defmacro xae-depth-limit-m (d genv)
   `(and (fx>= ,d 2500) (or (fx>= ,d 12000) (at ,genv 4))))
 
-;;; ============================================================================
 ;;; 2. Interpreted Callables & Pure Threaded Lexical/Global Environments
-;;; ============================================================================
 
 ;; Interpreted closures and builtins are represented as native 0-arg pure closures
 ;; returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
@@ -451,9 +440,7 @@
       (put g1 16 1)
       g1)))
 
-;;; ============================================================================
 ;;; 3. Validation & List Utilities
-;;; ============================================================================
 
 ;; Tests whether every element of a proper list satisfies a predicate (tail-recursive).
 (def (xae-list-all-p a) ((pred (xae-pred a)) (xs (list a))) -> bool
@@ -664,9 +651,7 @@
        (xae-raise (cat who " expects symbol, got " (xae-format-sexp (car xs))))))
     (t (xae-raise (cat who " expects proper list of symbols")))))
 
-;;; ============================================================================
 ;;; 4. Iterative S-Expression Formatter & 88-Column Pretty Printer
-;;; ============================================================================
 
 ;; Maps escapable ASCII control/quote/backslash byte codes to their Lisp string-literal escapes.
 (def xae-esc-char ((cc i64) (ch str)) -> str
@@ -871,9 +856,7 @@
     ((null forms) "")
     (t (xae-format-program-loop forms nil))))
 
-;;; ============================================================================
 ;;; 5. Extended S-Expression Reader (Supports #(...) Immutable Vectors)
-;;; ============================================================================
 
 ;; Pushes vector elements onto a worklist stack for the O(1)-stack interning scan.
 (def- xae-intern-push-vec-raw ((v vec) (i i64) stk)
@@ -982,9 +965,7 @@
           (bind (res _m) (xae-intern-ast forms (map))
             res))))))
 
-;;; ============================================================================
 ;;; 6. Pure Immutability Enforcement, Pid Helpers & Multicore Actor Bridge
-;;; ============================================================================
 
 ;; Looks up key k by pointer identity (eq) in an association list, returning the matching pair or nil.
 (def xae-assq (k (xs (list any)))

@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/ci/run_gates.aln -- Run independent CI gates at the same time and report every one of them by name
 ;;; Each argument is one gate, `name@SECS: command`, so the workflow text stays the only list of them. Names are lowercase
 ;;; letters, digits and dashes. SECS is the time limit of that gate.
 ;;; Each command runs under `bash -eo pipefail -c` with a TMPDIR of its own, and what it leaves running is killed. The runner prints a line when a

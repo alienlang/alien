@@ -1,10 +1,7 @@
-;;; xa_render_t21a.aln -- Wave-T21 Pillar A (zero-cost nominal newtypes) rendering for all 9 targets + compact.
 ;;; Implements Section 8.2: declarations, `make-<n>` / `<n>-<field>` / `<n>-with-<field>` / `<n>-p` calls,
 ;;; base-gated Rust derives, Go non-generic conversions + generic `u.Val` structs, and Kotlin `@JvmInline value class`.
 
-;;; ============================================================================
 ;;; T21A.1 Prescan, Base Unwrapping, and Scoped Helper Resolution
-;;; ============================================================================
 
 ;; True when `f` is a well-formed `(newtype Hdr Base [field])` declaration.
 (def xar-t21a-newtype-form-p (f) -> bool
@@ -143,9 +140,7 @@
                    (h2 (if (null tm) nil (xar-t21a-lookup-helper-key (cat tm "/" low) stbl))))
               (if (not (null h2)) h2 (xar-t21a-lookup-helper-key low stbl)))))))))
 
-;;; ============================================================================
 ;;; T21A.2 Base Classification (Rust Derives, Swift Conformance, Predicates, Phantoms)
-;;; ============================================================================
 
 ;; Classify a clean newtype base type into `'int`, `'bool`, `'float`, `'str`, `'fn`, `'tparam`, or `'heap`.
 (def- xar-t21a-base-kind (base tpset stbl (depth i64)) -> sym
@@ -217,9 +212,7 @@
       (bind (bclean _aff) (xar-t21a-unwrap-base (at nt-rec 2) stbl mod-ctx)
         (not (null (xar-t21a-phantom-tvars vtps vtps bclean nil)))))))
 
-;;; ============================================================================
 ;;; T21A.3 Declaration Emitters (Py, JS, TS, Rust, Go, C++20, Swift, Kotlin, Erlang)
-;;; ============================================================================
 
 ;; Render `(newtype Hdr Base [field])` in Python, JavaScript, TypeScript, or Rust.
 (def xar-t21a-render-pjtr-decl (form env stbl lang) -> str
@@ -343,9 +336,7 @@
                (pfx (if (and (not (null spos)) (has spos pos-key)) "-opaque " "%% -opaque ")))
           (cat ann doc pfx tatom "(" (string-join tvars ", ") ") :: " rhs ".\n\n"))))))
 
-;;; ============================================================================
 ;;; T21A.4 Helper Call Emitters (`make-<n>`, `<n>-<field>`, `<n>-with-<field>`, `<n>-p`)
-;;; ============================================================================
 
 ;; Render a base representation predicate check in Python/JS/TS for `(<n>-p v)`.
 (def- xar-t21a-pjtr-pred ((v str) base-clean tpset stbl (lang str)) -> str

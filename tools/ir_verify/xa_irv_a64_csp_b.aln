@@ -1,5 +1,3 @@
-;;; tools/ir_verify/xa_irv_a64_csp_b.aln -- Contiguous companion shard split from tools/ir_verify/xa_irv_a64_csp.aln.
-
 ;; Leader flags of v[i, n): index 0, every label and every instruction after a branch, return or trap.
 (def- xav-a64-csp-leaders ((v vec) (i i64) (n i64) (prev-br bool) (acc list)) -> list
   (if (fx>= i n)
@@ -374,8 +372,6 @@
           (let ((l0 (at v (at (at cfg 0) i)))) (and (eq (car l0) 'lbl) (stringp (xav-i1 l0)) (has (at cfg 5) (xav-i1 l0))))) i)
     (t (xav-a64-csp-first-null ins (fx+ i 1) nb v cfg))))
 
-;;; ---- The check pass: stores, clobbered reads, roots and availability ----
-
 ;; Slot of a register location name ("x3" -> 3, "d5" -> 37), or -1.
 (def- xav-a64-csp-loc-slot ((s str)) -> i64
   (let ((rg (xav-a64-csp-reg s)))
@@ -643,8 +639,6 @@
         ((not (null err2)) err2)
         (t (xav-a64-csp-check-run v (fx+ j 1) e st2 cx ax bstart k s))))))
 
-;;; ---- Cold-safepoint sites: machine save plans ----
-
 ;; Straight-line x29 span vectors of `v`: `(vec stores loads)` with `stores[j] = (lo . hi)` and `loads[j] = (lo . w)`
 ;; for frame accesses through x29 or an adjacent x29-derived address register (xav-a64-csp-xb-step, reset at labels).
 (def- xav-a64-csp-spans ((v vec) (j i64) (n i64) (xb any) (kb any) (sa list) (la list)) -> vec
@@ -778,8 +772,6 @@
 ;; Indices [s, e) as a list.
 (def- xav-a64-csp-range ((s i64) (e i64) (acc list)) -> list
   (if (fx>= s e) (reverse acc) (xav-a64-csp-range (fx+ s 1) e (cons s acc))))
-
-;;; ---- Site rules ----
 
 ;; True when the entry lists `a` and `b` hold the same members.
 (def- xav-a64-csp-set-eq-p ((a list) (b list)) -> bool
@@ -930,8 +922,6 @@
                         (cat "@" (str (car m)) ": eligible cold safepoint call (" (str bid) " " (str idx) ") has no site record")
                         nil))))
         nil bound)))
-
-;;; ---- Def anchors and the site watches ----
 
 ;; Map `value name -> (bid idx pos)` of every instruction destination of `af`.
 (def- xav-a64-csp-def-sites ((af vec)) -> map
@@ -1271,8 +1261,6 @@
     best
     (let ((h (get-or hm (xav-a64-csp-pk bid i) nil)))
       (xav-a64-csp-blk-last-end hm bid (fx- i 1) (if (and (pairp h) (fx< (nth 0 h) (nth 1 h)) (fx> (nth 1 h) best)) (nth 1 h) best)))))
-
-;;; ---- Entry point ----
 
 ;; `(vec af ranges)` of the imap section `im` under prepared module `prep`: the bound AIR function (nil for an AIR-free
 ;; dump or an `a64-aead-hw` leaf) and the range entries, or a diagnostic string.
@@ -2618,8 +2606,6 @@
            (values t "OK")
            (let ((err (xav-a64-csp-check-ev prep fent ev iv)))
              (if (null err) (values t "OK") (values nil (cat (str (nth 0 fent)) ": [A-CSP] " err))))))))))
-
-;;; ---- Tier-2 loop-carried unique-call and 2-way phi helpers (shared with xa_irv_a64_tier2) ----
 
 ;; Lexicographical `<` on two strings for canonical 2-way Tier-2 phi tokens.
 (def- xav-t2-phi-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool

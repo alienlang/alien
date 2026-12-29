@@ -1,15 +1,10 @@
-;;; ============================================================================
-;;; Section 13z: Borrowed Raw-Buffer Specs, Runtime --ct-rt Alloca Tracking & ZC Crypto CT Summaries
-;;; ============================================================================
 ;;; Extends Level A (AIR-L) and Level B (post-RA x86-64 / AArch64 MIR) constant-time taint verification
 ;;; for borrowed raw buffers (`p` secret / `P` public raw pointer, `c[...]` raw C-ABI struct layout),
 ;;; opt-in privileged runtime auditing (`--ct-rt`), sound `l.alloca` stack-subregion isolation, x86-64
 ;;; `rep movsb`/`rep movsq`/`lock xchg`, and exact fail-closed summaries for the 8 `--ct-leaf`-audited
 ;;; hardware crypto leaves and 38 `rt_ffi_zc_*` `!ffi` builtins.
 
-;;; ---------------------------------------------------------------------------
 ;;; Raw C-ABI struct (`c[...]`) entry parameter construction
-;;; ---------------------------------------------------------------------------
 
 ;; Build a field-tracked raw C-ABI struct/array region at byte offsets 0, 8, 16, ... (untagged pointer, po = 0).
 ;; Undeclared offsets read as secret fail-closed (`ms = t, cs = t`). Returns `(values c ptr-av)`.
@@ -37,13 +32,8 @@
     ((equal f "B") (xct-entry-av c "rawbuf-p" id nil))
     (t (values c (xct-top)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Level A: `l.alloca`, `v.load` / `v.store`, and `--ct-rt` `call.ext.raw`
-;;; ---------------------------------------------------------------------------
 
-;; True when an override map entry is an explicit borrowed-span declaration `('span kind cap)` or `('fspan kind sz)`.
-(def xct-span-entry-p (v) -> bool
-  (and (pairp v) (or (eq (car v) 'span) (eq (car v) 'fspan))))
 
 ;; Parse `<p|P>=<cap-idx>` or `<p|P>@<min-bytes>` at offset `i` of spec string `s` for pointer index `acc`:
 ;; returns `(cons ('span kind cap) next)`, `(cons ('fspan kind sz) next)`, or `'bad`.
@@ -952,7 +942,7 @@
                   (t (xct-same-p va (get b k))))))
          t a))))
 
-;; Exact structural equality of two Level B machine states (matching `xcb-ser` semantics with zero allocation).
+;; Exact structural equality of two Level B machine states (with zero allocation).
 (def xcb-st-eq-p (a b) -> bool
   (cond
     ((eq a b) t)
@@ -1805,9 +1795,7 @@
       (t (bind (c2 r _h) (xct-rt-ext-probe-apply c name avs where)
            (xct-def-dsts c2 dsts r))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Exact fail-closed CT summaries for HW crypto leaves and `rt_ffi_zc_*` builtins
-;;; ---------------------------------------------------------------------------
 
 ;; True when `v` is a non-stack pointer whose every region in `rs` is attributed (not nil, not `"unk"`, not `"tcb"`).
 (def- xct-zc-attr-ptr-p (v) -> bool
@@ -2571,9 +2559,7 @@
   (bind (c1 ex) (xcb-rt-load-extra-rev c st i k where nil)
     (values c1 (xav-append-fast acc ex))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Level B: `--ct-rt` `l.alloca` stack-subregion partition & x86-64 string/fence ops
-;;; ---------------------------------------------------------------------------
 
 ;; Scan AIR-L function form `f` for all `(l.alloca (i N))` sizes (16-byte aligned), in block/instruction order.
 (def- xcb-scan-alloca-blks (bs acc) -> list

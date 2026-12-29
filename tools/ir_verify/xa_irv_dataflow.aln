@@ -1,7 +1,3 @@
-;;; ============================================================================
-;;; Section 5: Analyses 2, 3, 4a/4b & 5 -- Unified CFG Fixed-Point Verifier
-;;; ============================================================================
-
 ;; Abstract state packed as a 9-element list for speed and clean functional updates:
 ;;   0: rsp-delta   (int <= 0, multiple of 8)
 ;;   1: nslots      (int >= 0, from prologue push-i)
@@ -2323,8 +2319,6 @@
                            ((equal cc "ge") (if (fx> imm 7) t-blk f-blk))
                            (t -1))))
             (if (fx< nn-blk 0) (values -1 -1) (values nn-blk r))))))))
-
-;;; ---- Bounded Read-Only Literal (`xstr_*` / `xba_dfk_*`) & Closure Marker Helpers (AArch64) ----
 
 ;; True when `consts`/`sp-off` value `c` is a static- or heap-closure exact sink marker `[-281474976712023, -281474976711000]`.
 (def xav-a64-sclo-mark-p ((c i64)) -> bool

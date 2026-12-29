@@ -1,9 +1,6 @@
-;;; tools/ir_verify/xa_irv_a64_csp.aln -- AArch64 cold-safepoint evidence checks (W13-A shard).
-;;;
 ;;; Every entry of an `xa-air-a64-mir-dump-v2` dump carries `(ev 1 (csp-v1 N PEND (imap ...) (def ...) (use) (calls ...)
 ;;; (site ...) ...) [(tier2-v1 ...)])` (producer: xa-be-a64-csp-bind-ev, src/be/a64/xa_be_a64_isel_b.aln). The evidence is a
 ;;; claim, never proof: every record is checked against the entry's machine vector and the dump's AIR-L function.
-;;;
 ;;;   - Frame (A-CSP-4): `N` and `PEND` are re-derived from the counted prologue regions. Prologue footprint stores are
 ;;;     8-byte X stores of nil or root registers (or nil Q vectors); after the prologue no store touches the count header,
 ;;;     and a footprint store is an aligned X store of nil or of an AIR `val` token. Every store through an address
@@ -27,12 +24,9 @@
 ;;;     GC slot scrubbed with nil.
 ;;;   - Scratch (A-CSP-6): no caller-saved register (`x8..x18`, `x30`, `d16..d31`, and the ABI result registers a site
 ;;;     call does not return) is read after a call before being redefined, and `x16`/`x17` never live across a label.
-;;;
 ;;; A dump without AIR-L (Typed Alien-S Layer-0 modules) carries an empty `(imap)`: its sites and every machine rule are
 ;;; checked, the AIR binding rules need the AIR-L the dump does not carry. The A-CSP-0 imap and A-CSP-1 call checks live
 ;;; in the companion shard tools/ir_verify/xa_irv_a64_csp_bind.aln.
-
-;;; ---- Evidence parsing ----
 
 ;; Symbol or string name of evidence head `x` ("" for anything else).
 (def- xav-a64-csp-head ((x any)) -> str
@@ -144,8 +138,6 @@
 ;; `xs` without its first `k` elements.
 (def- xav-a64-csp-drop ((xs any) (k i64)) -> any
   (if (or (fx<= k 0) (not (pairp xs))) xs (xav-a64-csp-drop (cdr xs) (fx- k 1))))
-
-;;; ---- Machine helpers ----
 
 ;; True for an instruction that ends a straight-line run: a label, branch, call, return or trap.
 (def- xav-a64-csp-cut-p ((ins list)) -> bool
@@ -324,8 +316,6 @@
       ((eq adj 'unk) 'unk)
       (t (cons (fx+ adj (car (cdr sp))) (fx+ adj (cdr (cdr sp))))))))
 
-;;; ---- A-CSP-4: prologue regions and the counted frame ----
-
 ;; True when vector register `r` holds a nil vector at `j`: its last write in v(p, j] is `v-dup-gpr d2` of a GPR holding 7.
 (def- xav-a64-csp-vnil-p ((v vec) (p i64) (j i64) (r any)) -> bool
   (cond
@@ -486,8 +476,6 @@
 ;; a root register `x19..x22` inside it.
 (def- xav-a64-csp-pro-word-ok-p ((v vec) (p i64) (i i64) (nn i64) (r any) (w i64)) -> bool
   (or (not (xav-a64-csp-in-fp-p w nn)) (xav-a64-csp-root-or-nil-p v p i r)))
-
-;;; ---- Module preparation: AIR-L index, nogc table, no-heap-regs set ----
 
 ;; Runtime routines the compiler lowers as non-safepoint `call.rt` (the verifier's copy of xa-be-a64-rt-nogc-p, its word
 ;; builtins and the portable FFI helpers).
@@ -931,8 +919,6 @@
 (def xav-a64-csp-legacy-p ((rt-tbls list)) -> bool
   (xav-list-fold (lambda ((acc bool) x) -> bool (or acc (eq x 'legacy-dump))) nil rt-tbls))
 
-;;; ---- The bound AIR-L function ----
-
 ;; Raw `(attrs ...)` clause list of a raw block form (its 4th element when it is an attrs form), else nil.
 (def- xav-a64-csp-battrs ((bf any)) -> any
   (let ((b0 (xav-a64-csp-drop bf 3)))
@@ -1194,7 +1180,6 @@
          (at (at (at af 10) bid) 7)
          (fx= (xav-a64-csp-air-sp prep pi) 1))))
 
-;;; ---- Value-token abstract interpretation over the machine CFG ----
 ;;; A state is a 67-slot vector: GPR tokens 0..30, the sp token 31, FP tokens 32..63, the frame word map 64 (x29 offset
 ;;; -> token), the token of frame words absent from the map 65, and exact machine-computed GPR constant map 66 (GPR
 ;;; 0..30 -> 64-bit constant, preserved across AIR def-anchors and intersected on joins). Tokens: `(v . NAME)` the AIR value whose checked def
@@ -2995,5 +2980,3 @@
       ((equal cc "le") (if (or z (not nv)) 1 0))
       ((or (equal cc "al") (equal cc "nv")) 1)
       (t -1))))
-
-;;; ---- Machine CFG and the token fixpoint ----

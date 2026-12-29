@@ -812,9 +812,6 @@
                        "renderer-stbl" stbl) "imports" (xar-mod-ctx-empty nil)))
            (checked (xar-t15-check-erasure (map-keys rg) st (map))))
       (if checked (xar-t15-walk-forms forms st nil) forms))))
-;;; ============================================================================
-;;; Section 1: Shared Native T15 Metadata & Substitution Helpers
-;;; ============================================================================
 ;; Collect `(= proj rhs)` equality constraints from a `:where` list into a `projection-param -> rhs` map.
 (def xar-t15-nat-eq-map (cs acc)
   (cond ((not (pairp cs)) acc)
@@ -884,9 +881,6 @@
            (fx> (len (str (cadr x))) 1) (fx= (at (str (cadr x)) 0) 58))
     (cadr x)
     nil))
-;;; ============================================================================
-;;; Section 2: Go Wave-T15 Traits, Generics, Witnesses, Assocs & Records
-;;; ============================================================================
 ;; Render a T15 trait method name in exported Go PascalCase (`convert` -> `Convert`, `seq-head` -> `SeqHead`).
 (def xar-t15-go-method-name ((mraw str) kw) -> str (xar-go-field-name mraw kw))
 ;; Convert an underscore-separated witness stem (`Convert_i64_str`) into lowerCamelCase Go identifier (`convertI64Str`).
@@ -1267,9 +1261,6 @@
       (if (and (stringp lt) (string-eq-at lt 0 "struct{ Head ")) (cat vnm (if (equal hn "car") ".Head" ".Tail"))
         nil))
     nil))
-;;; ============================================================================
-;;; Section 3: Erlang Wave-T15 Traits, Generics, Witnesses, Assocs & Records
-;;; ============================================================================
 ;; Build a collision-free injective Erlang function name `<mangled-method>_<tuple-labels>` for a T15 impl method.
 (def xar-t15-erl-impl-fn-raw (method patterns kw stbl) -> str
   (xar-t11-fresh (cat (xar-erl-atom-ident (str method) kw) "_"
@@ -1420,9 +1411,6 @@
 (def- xar-t15-erl-any-field-uses-p (tp fs) -> bool
   (cond ((not (pairp fs)) nil) ((xar-erl-tvar-used-p tp (xar-t15-record-field-type (car fs))) t)
     (t (xar-t15-erl-any-field-uses-p tp (cdr fs)))))
-;;; ============================================================================
-;;; Section 4: C++20 Wave-T15 Traits, Generics, Witnesses, Assocs & Records
-;;; ============================================================================
 ;; Render a Wave-T15 trait in C++20 as a primary class template declaration `template <typename ...> struct Trait;`.
 (def xar-t15-cpp-render-trait (f env stbl) -> str
   (bind (traw _tyvar) (xar-trait-hdr f)
@@ -1625,7 +1613,6 @@
           (if (xar-all-p resolved (lambda (x) (and (stringp x) (fx> (len x) 0))))
             (cat "<" (string-join resolved ", ") ">")
             nil))))))
-;; ---- Shared Swift/Kotlin Wave-T15 Helpers ----
 ;; Locate the last `.` byte in a qualified target type name, or `-1` when unqualified.
 (def- xar-t15-sk-last-dot ((s str) (i i64) (n i64) (best i64)) -> i64
   (if (fx>= i n) best (xar-t15-sk-last-dot s (fx+ i 1) n (if (fx= (at s i) 46) i best))))
@@ -1737,7 +1724,6 @@
                (bs (string-join (xar-map-list (cdr c) (lambda (b) (str b))) " & ")))
           (xar-t15-sk-req-parts (cdr cs) tpset (cons (cat tv ": " bs) acc)))
         (xar-t15-sk-req-parts (cdr cs) tpset acc)))))
-;; ---- Swift & Kotlin Shared Wave-T15 Support ----
 ;; Render a typed Swift or Kotlin record field read (`as!`/`as` or `as?`), or `nil`.
 (def- xar-t15-sk-record-get (m-expr k-expr env stbl (kt bool))
   (let ((fld (xar-t15-sk-record-field-for m-expr k-expr env stbl)))
@@ -1981,7 +1967,6 @@
            (uargs (xar-sw-render-expr-list (cddr args) env stbl nil))
            (fname (xar-sw-env-lookup (str fn) env stbl)))
       (xar-fmt-delim (cat fname "(") ")" (xar-append-fast wargs uargs) "    " nil 96))))
-;; ---- Kotlin Wave-T15 Support ----
 ;; Check whether an expression is a Kotlin `Int`-returning length call needing `.toLong()` in `Long` return position.
 (def xar-t15-kt-len-call-p (expr) -> bool
   (and (pairp expr) (symbolp (car expr)) (fx= (xar-proper-list-len (cdr expr)) 1)
@@ -2116,8 +2101,6 @@
            (uargs (xar-sw-render-expr-list (cddr args) env stbl nil))
            (fname (xar-sw-env-lookup (str fn) env stbl)))
       (xar-fmt-delim (cat fname "(") ")" (xar-append-fast wargs uargs) "    " nil 96))))
-;;; Section 1: Witness Naming, Supertraits and Impl Parameter Helpers
-;;; ============================================================================
 ;; Extract the lowercase identifier stem of one impl pattern position (constructor head or type).
 (def- xar-t15-pjtr-pat-label (ty) -> str (xar-label-ident (string-downcase (str (if (pairp ty) (car ty) ty)))))
 ;; Build a target-cased witness name (`Convert_i64_str`, `Convert_pair_str`, `Seq_list`) preserving
@@ -2188,9 +2171,6 @@
                (fnm (xar-impl-fn-name-for (cat base "-" mlow) cm cm lang kw))
                (safe (xar-t11-fresh fnm stbl)))
           (if (equal safe fnm) fnm (xar-impl-fn-name-for (cat base "-xat-" mlow) cm cm lang kw)))))))
-;;; ============================================================================
-;;; Section 2: T15 Trait and Impl Declaration Rendering (Py / JS / TS / Rust)
-;;; ============================================================================
 ;; Build the scoped `tpset` and rendered parameter/associated-type lists for a T15 trait body.
 (def- xar-t15-pjtr-trait-scope (raw-tps assocs (lang str) kw)
   (let* ((is-rs (equal lang "rust")) (tp-lows (xar-map-list raw-tps (lambda (s) (string-downcase (str s)))))
@@ -2357,9 +2337,6 @@
                " for " self-ty " {\n" aitems (xar-trim-trailing-blank mitems) "}\n\n")))
           (t (cat "// " note " (trait " tname " not declared in this unit)\n"
              (xar-render-impl-bodies renamed env stbl "rust" nil))))))))
-;;; ============================================================================
-;;; Section 3: `:where` Generic Declarations (Dictionaries, Synth Params, Rust `where`)
-;;; ============================================================================
 ;; Split raw `:where` constraints into trait constraints `(Trait T...)` and equality constraints
 ;; `(= (Assoc T...) Target)`.
 (def- xar-t15-pjtr-split-where-cs (cs tr-acc eq-acc)
@@ -2466,9 +2443,6 @@
                     (if (null synths) w-docs (cons (cat "@template " (string-join synths ", ")) w-docs))
                     ""
                     stbl2)))))))
-;;; ============================================================================
-;;; Section 4: Witness Call (`__xar_t15_call`) & Generic Dictionary (`__xar_t15_generic`)
-;;; ============================================================================
 ;; Render a witness expression for Python, JS, or TS from a 6/7-slot T15 call metadata list.
 (def xar-t15-pjtr-witness-expr (meta env stbl (lang str)) -> str
   (let ((trait (nth 0 meta)) (patterns (nth 1 meta)) (impl-types (nth 3 meta)) (dict (nth 4 meta)))
@@ -2514,9 +2488,6 @@
          (wstrs (xar-map-list infos (lambda (m) (xar-t15-pjtr-witness-expr m env stbl lang))))
          (astrs (xar-render-expr-list cargs env stbl lang nil)))
     (xar-fmt-delim (cat fn-str "(") ")" (xar-append-fast wstrs astrs) (xar-lang-unit lang) nil 100)))
-;;; ============================================================================
-;;; Section 5: TypeScript Typed Record Accessors & Nullable Presence Semantics
-;;; ============================================================================
 ;; Resolve a record type or alias to `(sorted-fields open-p row unique)` expanding aliases up to depth 8.
 (def- xar-t15-pjtr-rec-info (ty env stbl)
   (let ((rt (if (and stbl (symbolp ty)) (xar-expand-ty-alias ty env stbl 8) ty)))
@@ -2829,9 +2800,6 @@
     (if (null specs)
       ""
       (bytes-concat (xar-map-list (reverse specs) xar-t15-pjtr-fmt-ts-accessor)))))
-;;; ============================================================================
-;;; Section 6: Target Preludes (TS `AlRecord`, Python `TypeVar`/`Annotated`/`Any`, Map Helpers)
-;;; ============================================================================
 ;; Scan `body` for `Protocol[...]` clauses and collect the distinct TypeVar names they reference.
 (def- xar-t15-pjtr-py-proto-tvars-loop ((body str) (pos i64) acc)
   (let ((i (string-find body "Protocol[" pos)))

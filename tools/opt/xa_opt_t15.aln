@@ -1,11 +1,8 @@
-;;; xa_opt_t15.aln -- Wave-T15 type-feature support for alien-opt.
 ;;; Wave-T15 (docs/WAVE-T15-DESIGN.md): record types, :where headers, associated types, taint and the literal-get law.
 ;;; Every new surface form is either understood conservatively (a declared `int`/`num` anywhere a record field or an
 ;;; associated type can reach taints the binder) or makes the optimizer keep the whole program verbatim.
 
-;;; ============================================================================
 ;;; Names: reserved spellings and the shared parameterized-impl rule
-;;; ============================================================================
 
 ;; Wave-T15 reserves every declared name that starts with a space: Alien `|...|` symbols can begin with one, and the
 ;; checker's record encoding uses space-led names, so no user declaration may ever spell one.
@@ -125,9 +122,7 @@
        (xao-t18b-trait-params-ok-p (cdr (cadr f)) (map) nil)
        (xao-t15-trait-body-ok-p (cddr f))))
 
-;;; ============================================================================
 ;;; Generic headers: `:where` constraint tails
-;;; ============================================================================
 
 ;; Header entries before `:where` (the type, constrained and effect parameters).
 (def xao-t15-hdr-pre ((xs (list any))) -> (list any)
@@ -199,9 +194,7 @@
     (and (pairp (xao-t15-hdr-pre xs))
          (xao-t15-constraints-ok-p (xao-t15-hdr-where xs) 0))))
 
-;;; ============================================================================
 ;;; Record types: validation step and int/num taint
-;;; ============================================================================
 
 ;; Most record types one annotation may nest before it is rejected (design 4.1).
 (def xao-t15-max-rec-depth () 16)
@@ -350,9 +343,7 @@
     ((xao-t15-taint-scan (cons ty (xao-t15-subst-vals subst)) aliases (map) (xao-t15-taint-budget)) 'num)
     (t nil)))
 
-;;; ============================================================================
 ;;; Associated type registration
-;;; ============================================================================
 
 ;; Register the associated type names of one trait body (bare and module-qualified) in an alias map.
 (def- xao-t15-reg-assoc-members (ms (mpfx str) aliases)
@@ -380,9 +371,7 @@
             (xao-t15-reg-assoc (cddr f) (string-downcase (str (cadr f))) aliases)))
          (t (xao-t15-reg-assoc (cdr forms) mpfx aliases)))))))
 
-;;; ============================================================================
 ;;; Whole-program guard
-;;; ============================================================================
 
 ;; A declaration head whose name is space-led (struct, data, type, defstruct).
 (def- xao-t15-space-decl-p (f) -> bool
@@ -405,9 +394,7 @@
          ((and (eq (car f) 'module) (pairp (cdr f)) (xao-proper-list-p f) (xao-t15-unsafe-forms-p (cddr f))) t)
          (t (xao-t15-unsafe-forms-p (cdr forms))))))))
 
-;;; ============================================================================
 ;;; Literal-get law: (get (map 'k1 v1 ... 'kn vn) 'ki) -> vi
-;;; ============================================================================
 
 ;; Builtin names the law relies on; any lexical or top-level shadowing of one disables the law at that point.
 (def xao-t15-litget-names () '(get map-get map make-map map-put put quote))

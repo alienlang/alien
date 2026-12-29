@@ -1,4 +1,3 @@
-
 ;; Emit GAS assembly for the direct IR opcode test, assemble/link with `as`/`ld`, run it, and check `ldd`/`objdump`.
 (def xat-run-ir-gas (comp args-s s-p o-p gas-bin) (!io !fs !exec)
   (xat-bind-ok (ok1 out1 err1)
@@ -160,10 +159,8 @@
               (values oute "")
               (xat-phase1-finish t0 eval-bin par-lp oute))))))))
 
-;;; ============================================================================
 ;;; Section 5: Phase 2 -- Stage-2 == Stage-3 RAW == Stage-3 HEX Fixed Point +
 ;;;            en_lisp_bijection 0-Paren Exact Round-Trip Certification
-;;; ============================================================================
 
 ;; Phase 2: self-compile the compiler in RAW and HEX modes to certify exact Stage-2 == Stage-3 fixed point and optional bijection round-trip.
 (def xat-run-phase2 (cfg td) (!io !fs-ro !fs-rw !exec)
@@ -218,10 +215,8 @@
                                       " B, exact byte-for-byte!), ldd=static, " (xat-objdump-note) ", "
                                       "bijection=" bt))))))))))))))))
 
-;;; ============================================================================
 ;;; Section 6: Phase 3 -- Real Workloads (self_hosted_v2 on composer.en,
 ;;;            cipher_lang on H2 Stroop-RPN + W^X --jit-aln)
-;;; ============================================================================
 
 ;; Unescape a JSON string literal (`\n`, `\t`, `\r`, `\"`, `\\`) up to its closing quote.
 (def xat-json-unesc-loop (s idx n acc)
@@ -337,11 +332,9 @@
                                                   "cipher_lang(H2) AOT==JIT (760/1350), "
                                                   "W^X JIT parity(64KB GC)==EXACT")))))))))))))))))))))))
 
-;;; ============================================================================
 ;;; Section 7: Phase 4 -- Pass-3 Features (130-Arg Call, 2-Gen Write-Barrier,
 ;;;            >6MB Direct-Tenured, 30k Weak-Sym Sweep, Real Backtraces AOT+JIT,
 ;;;            Multi-File --aln-manifest & Wire-Compatible --repl-* Daemon)
-;;; ============================================================================
 
 ;; Return the Phase 4 codegen workload testing 130-arg calls, 61-bit fixnum overflow, shadowed inlining, and 65-byte qword string equality.
 (def xat-p3-codegen-src ()
@@ -688,10 +681,8 @@
           (cat "Pass-3 130-arg+61b overflow+qword eq, 2-Gen WB+>6MB tenured+30k weak-sym, "
                "real backtraces AOT+JIT+fatal, --aln-manifest & --repl-*, stack-overflow LispError, runtime flag validation, non-regular read-file/mmap-file, UTF-8-safe --trace OK")))))
 
-;;; ============================================================================
 ;;; Section 8: Phase 5 -- Pass-5 Pure-by-Default Dialect, Legacy Rejects,
 ;;;            Shake/Profile/Daemon/Live-JIT, Multicore Actors + 2-Proc TCP JIT
-;;; ============================================================================
 
 ;; Return the Phase 5 pure-by-default dialect fixture exercising vectors, `values`/`mv-let`, `fx*`, `case`, HAMT maps, and byte ops.
 (def xat-p5-dialect-src (bytes-out)
@@ -1035,14 +1026,12 @@
                 (or (xat-compile-elf comp "xa-compile-air-m4b-elf-packed" n2-lp n2-bp "Phase5 n2")
                     (xat-tcp-pair-run comp n1-lp n2-bp "(dist-ok #<pid:1.1> (tcp 2000000000000000000000000000000 t 2 4 t 0 4194304))" "Phase5"))))))))))
 
-;;; ----------------------------------------------------------------------------
 ;;; Security regression (network audit): the TCP actor transport must bind
 ;;; 127.0.0.1 by default (0.0.0.0 only via ALIEN_NODE_BIND), refuse to start
 ;;; without a 16..256 byte ALIEN_NODE_COOKIE, and deliver NOTHING from peers
 ;;; that skip or fail the cookie handshake (raw frame / wrong cookie / wrong
 ;;; cookie length); idle unauthenticated sockets are dropped by the 5 s
 ;;; handshake timeout; the right cookie still delivers.
-;;; ----------------------------------------------------------------------------
 ;; Convert a 0..15 nibble to an uppercase hex digit for `/proc/net/tcp` port matching.
 (def xat-sec-net-hexd (n)
   (substring "0123456789ABCDEF" n (fx+ n 1)))
@@ -1270,12 +1259,10 @@
             (xat-first-err (list (xat-sec-net-neg bp eval-bin lp) (xat-sec-net-pos bp eval-bin lp) (xat-sec-net-hs comp bp td)
                                  (xat-sec-kat-run comp eval-bin td))))))))
 
-;;; ----------------------------------------------------------------------------
 ;;; Security regression: SHA-256 / HMAC-SHA256 known-answer tests (the runtime IR
 ;;; behind the TCP handshake, exposed as builtins sha256 / hmac-sha256) and the
 ;;; mutual challenge-response handshake (the cookie never crosses the wire; a
 ;;; captured handshake cannot be replayed; both sides authenticate).
-;;; ----------------------------------------------------------------------------
 ;; Return the FIPS 180-4 SHA-256 and RFC 4231 HMAC-SHA256 known-answer, reference-parity, type-error, and sandbox fuel fixture.
 (def xat-sec-kat-src ()
   (string-join
@@ -1666,10 +1653,6 @@
                "actors+5k ring+1MiB zero-copy eq=(t t t), 2-proc TCP remote JIT OK, "
                "TCP transport loopback + mutual HMAC-SHA256 handshake (no cookie on the wire, replay/fake-peer rejected) + SHA-256/HMAC KATs OK")))))
 
-;;; ============================================================================
-;;; Section 9: Phase 6 -- Pass-6 Zero-Python Toolchain Integration
-;;; ============================================================================
-
 ;; Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-wall-seconds`, `sys-exec`, `bytes-u32/u64-at`).
 (def xat-verify-os-builtins (td) (!io !fs !exec)
   (let* ((av (sys-argv))
@@ -1935,11 +1918,9 @@
               (or (xat-verify-linker-xmod (get cfg "linker") comp td)
                   (xat-pass t0 "Phase 6" (cat "10/10 Pass-6 OS/binary builtins OK, " s-ev ", " s-lk "+xmod, " s-cl)))))))))
 
-;;; ============================================================================
 ;;; Section 10: Phase 7 -- Wave 1-3 Alien v2 Capabilities (pure-by-default + objdump=0 bad)
 ;;;            (SSE2 Scanners, Zero-Copy Slices + GC, 32-way HAMT, IEEE-754 f64,
 ;;;             defstruct + match, Persistent 32-way pvec, Pool pmap, 8-Actor sys-exec)
-;;; ============================================================================
 
 ;; First half of the Phase 7 fixture string list: structs, repeat helpers, SSE2 scanners, slice+GC and HAMT.
 (def- xat-p7-v2-src-a ()
@@ -2157,11 +2138,9 @@
                              "HAMT(eq-noop/merge), f64+vec, defstruct+match(100k TCO), "
                              "pvec(1500), pmap(pool+nested), 8-actor sys-exec OK")))))))))))
 
-;;; ============================================================================
 ;;; Section 11: Phase 8 -- -O1 vs -O2 Differential Verification (pure-by-default + objdump)
 ;;;            (Leaf TCO, Escape Slices, FBIP Spine Reuse, mv-let/values,
 ;;;             Tail Dead Regs + Param Ordering, Cons Batching, Peel Inlining)
-;;; ============================================================================
 
 ;; Return the Phase 8 -O2 differential fixture exercising leaf TCO, escape slices, FBIP spine reuse, `mv-let`, 6-arg TCO, cons batching, and peel inlining.
 (def xat-p8-o2-src ()
@@ -2324,10 +2303,8 @@
                                                   "leaf-TCO, escape-slice, FBIP(5000+nil-guard), mv3, tco6, cons2, peel-inline, " s-cli))
                             nil)))))))))))))
 
-;;; ============================================================================
 ;;; Section 12: Phase 9 -- Gradual Types, Type-Directed Codegen, Unboxed SSE2 f64,
 ;;;             Synergistic -O2 Parity & Compile-Time Type-Error Rejection
-;;; ============================================================================
 
 ;; Return the Phase 9 gradual-typing fixture exercising typed structs, unboxed f64 ops, polymorphic `len`/`at`/`put`/`str`/`sym`/`int`, and dynamic ops.
 (def xat-p9-types-src ()

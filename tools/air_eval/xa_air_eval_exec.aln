@@ -2128,10 +2128,6 @@
 
       (else (xaire-trap "user" (cat "unknown simd op " op))))))
 
-;;; ============================================================================
-;;; Section 6b: Dense Register-File Pre-Compiler & In-Place !vec Helpers
-;;; ============================================================================
-
 ;; Allocates a fresh mutable register-file `!vec` (for `nregs <= 48`) with slot 0 = nil, slot 1 = slot-map, slots 2..n-1 = unbound.
 (def xaire-new-regs-mut ((nregs i64) (smap xaae-str-map)) -> (!vec any)
   (let (((v (!vec any)) (vec-make nregs xaire-missing-operand)))

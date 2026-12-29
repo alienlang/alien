@@ -1,4 +1,3 @@
-;;; tools/tv/tv_snap_conv.aln -- Structural AIR/MIR/Wasm Snapshot Converter & Unconditional Lean 4.36.0 Cert Emitter
 ;;; Zero substring scanning on AIR/MIR; zero `.allocFresh 0` fallbacks; zero implication-only theorems;
 ;;; zero `.timeout => true` shortcuts! Discharges `checkStage1Mod = true`, `checkStage2Mod = true`, and
 ;;; `checkWasmMod = true` UNCONDITIONALLY inside Lean 4.36.0 via `by decide +kernel`: the kernel evaluates each closed
@@ -86,9 +85,7 @@
       (if (and (eq (at r 0) 'ok) (pairp (at r 1)) (pairp (car (at r 1))) (eq (car (car (at r 1))) 'air-module))
         (car (at r 1)) nil)))
 
-  ;; ============================================================================
   ;; Structural Direct-Only Gate & Witness Sanitizer
-  ;; ============================================================================
 
   (def- put-all-set ((xs (list str)) (m (map str bool))) -> (map str bool)
     (if (null xs) m (put-all-set (cdr xs) (put m (car xs) t))))
@@ -193,9 +190,7 @@
              (cons t (car (at r 1)))
              (cons nil "malformed tv-wit-v1 witness S-expression"))))))
 
-  ;; ============================================================================
   ;; Common Formatting & Map Helpers (Strictly Tail-Recursive!)
-  ;; ============================================================================
 
   (def- fmt-i64-lean ((v any)) -> str
     (cond
@@ -235,9 +230,7 @@
           ((and (pairp x) (eq (car x) 'i) (pairp (cdr x)) (numberp (nth 1 x))) (cons t (nth 1 x)))
           (t nil)))
 
-  ;; ============================================================================
   ;; FAITHFUL AIR-H / AIR-L -> Lean `AirMod` Converter (Zero Fallbacks!)
-  ;; ============================================================================
 
   (def- mod-funcs-loop ((xs any) (acc (list any))) -> (list any)
     (if (not (pairp xs)) (reverse acc)
@@ -764,13 +757,7 @@
   (def- conv-air-mod-fns-lean ((mod-sx any) (saddr (map str i64))) -> any
     (conv-air-fns-loop (mod-funcs-loop (cdr (cdr mod-sx)) nil) saddr nil))
 
-  (def- conv-air-mod-lean ((mod-sx any) (saddr (map str i64))) -> any
-    (let ((r (conv-air-mod-fns-lean mod-sx saddr)))
-      (if (not (car r)) r (cons t (cat "{ funcs := [" (string-join (cdr r) ", ") "] }")))))
-
-  ;; ============================================================================
   ;; Stage 1 Witness Synthesizer (O(F + E) map-backed `inlineFns` auto-detection!)
-  ;; ============================================================================
 
   ;; Collect distinct callees in O(|insts|) using `(list . (map str bool))` pair (zero quadratic scans!).
   (def- collect-calls-blk ((items any) (acc (list str)) (seen (map str bool))) -> any
@@ -920,9 +907,7 @@
     (let ((fwits (build-s2-fn-wits lfns nil)))
       (if (null fwits) "{}" (cat "{ fnWits := [" (string-join fwits ", ") "] }"))))
 
-  ;; ============================================================================
   ;; FAITHFUL MULTI-BLOCK x86-64 & AArch64 MIR -> Lean `MirMod` Converter!
-  ;; ============================================================================
 
   (def- x64-arg-regs ((n i64)) -> (list i64) (take-n n (list 7 6 2 1 8 9)))
   (def- a64-arg-regs ((n i64)) -> (list i64) (take-n n (list 0 1 2 3 4 5 6 7)))
@@ -2221,9 +2206,7 @@
                                     tc-s ", blks := [" (string-join (cdr br) ", ") "] }")))
                     (conv-mir-fns-loop (cdr fns) flm lbl2fn ar-m mir-m arch (cons item acc)))))))))))
 
-  ;; ============================================================================
   ;; UNCONDITIONAL Native `TvCert.lean` Emitter (ZERO Implications, ZERO .timeout!)
-  ;; ============================================================================
 
   ;; Align `lmod` function list order to `hmod` order (handles parallel `pmap` bucket reordering for >=64 fns).
   ;; FAILS CLOSED on duplicate function names in either `hmod-sx` or `lmod-sx`! Returns `(t . aligned)` or `(nil . err)`.
@@ -2348,9 +2331,7 @@
                  "#print axioms tv_obj_ok\n"
                  "#print axioms tv_cert_main\n"))))))))
 
-  ;; ============================================================================
   ;; UNCONDITIONAL Wasm32 `TvCert.lean` Emitter (Exact `checkWasmMod = true`!)
-  ;; ============================================================================
 
   (def- wm-int ((wm-sx any) (k any) (dflt i64)) -> i64
     (let ((c (assoc-cl k (cdr wm-sx)))) (if (and (pairp c) (numberp (nth 1 c))) (nth 1 c) dflt)))

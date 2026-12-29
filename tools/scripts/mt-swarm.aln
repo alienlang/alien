@@ -1,6 +1,5 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/mt-swarm.aln
-;;; Section 8: Persistent Multi-Target Perf & Debugging Swarm Coordinator.
 ;;; Commands: start [--interval <sec>] [--analyst] | status | report | stop | run-once [--analyst] | selftest
 ;;; State root: $MT_SWARM_STATE, else $XDG_RUNTIME_DIR/alien-mt-swarm, else ${TMPDIR:-/tmp}/alien-mt-swarm-<uid>.
 ;;; The root must be a real directory (no symlink) owned by the caller with mode 0700, or every command aborts.
@@ -687,9 +686,7 @@
       nil)
     0))
 
-;; ---------------------------------------------------------------------------
 ;; selftest: regression checks for the R3 review findings (run in a private temp root, leaves nothing running).
-;; ---------------------------------------------------------------------------
 
 ;; Print one [PASS]/[FAIL] line and return 1 on failure, 0 on pass.
 (def st-check ((name str) (ok bool)) -> i64 !io

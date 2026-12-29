@@ -1,7 +1,4 @@
-;;; ============================================================================
 ;;; Alien IR Verifier -- Constant-Time Leaf Auditing for C-ABI Crypto Shims
-;;; ============================================================================
-;;;
 ;;; Extends `--ct-leaf` to the C-ABI entry shims (`alien_*`, `xa_lf_fast/slow_alien_*`),
 ;;; AArch64 TC save/restore and outlined trampoline helpers for `--lib-tc=gs/r15` and
 ;;; `--target aarch64-linux`. Policy kinds: 4 entry (TC-free guard, fallthrough only to
@@ -9,7 +6,6 @@
 ;;; (TC-switching trampoline with TCB/CATCH_REC/GLOBAL provenance and full ET_REL
 ;;; SHT_RELA validation), 7 TC helper (15 slots, x16/x17/flags only), 8 tramp helper
 ;;; (confined entry, exact save/restore/cleanup).
-;;; ============================================================================
 
 ;; Table of all 38 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
 (def xcl-shim-ops ()
@@ -460,9 +456,6 @@
      (let ((row (xcl-shim-op-lookup name smap)))
        (if (null row) nil (vec 4 0 row))))))
 
-;; Resolve shim policy (vec pk 0 op-row) for a C-ABI shim or AArch64 TC/outlined trampoline helper, or nil.
-(def xcl-shim-policy ((arch str) (name str))
-  (xcl-shim-policy-with arch name nil))
 
 ;; List of all C-ABI shim symbol names (plus AArch64 TC and outlined trampoline helpers) for default `--ct-leaf` discovery.
 (def xcl-shim-known-names ((arch str))
@@ -1777,8 +1770,6 @@
         acc))
     (map) syms))
 
-;; Backwards-compatible wrapper over `xcl-addr-sym-map-sec` without section filtering.
-(def xcl-addr-sym-map (syms) (xcl-addr-sym-map-sec syms -1))
 
 ;; True when `[va, va + 8)` lies completely inside a non-executable `PT_LOAD` segment carrying `req-pf` (`PF_W=2` or
 ;; `PF_R=4`, `!PF_X`) and its 4 KiB loader page span overlaps no `PT_LOAD` segment lacking `req-pf` or carrying `PF_X`.
@@ -2727,9 +2718,7 @@
                 (gk (at mr 2)) (m (at mr 4)))
            (xcl-ins n 21 (list gk 80) (cons gk (xcl-mregs m)) (xcl-memw m 8 0) -1 "lock xadd")))))))
 
-;;; ============================================================================
 ;;; Typed Alien-S Wave B3 (--allow-fp-simd) Runtime Table & x86-64 FP/SIMD + ISR Audits
-;;; ============================================================================
 
 ;; Return true when `rt-tbls` carries the freestanding `*-none` target marker.
 (def xav-rt-fs-target-p ((rt-tbls any)) -> bool

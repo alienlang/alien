@@ -1,12 +1,9 @@
-;;; xa_verify_t15.aln -- Wave-T15 type-feature support for alien-verify.
 ;;; Wave-T15 (docs/WAVE-T15-DESIGN.md): multi-parameter traits, associated types and typed structural record maps.
 ;;; Records are modelled by a sound struct encoding (one synthesized struct per canonical closed record shape, an
 ;;; explicit presence flag per optional key) and Wave-T15 traits by a monomorphizing desugar into plain defs, so
 ;;; the existing kernel verifies every instance; anything outside the modelled subset fails closed.
 
-;;; ============================================================================
 ;;; Shared helpers
-;;; ============================================================================
 
 ;; Case-folded name test, the reader's symbol identity.
 (def- xan-t15-is (x (name str)) -> bool
@@ -56,9 +53,7 @@
      (car stk))
     (t (xan-t15-find-sym (cdr stk) needle))))
 
-;;; ============================================================================
 ;;; Feature B: structural records -> struct encoding
-;;; ============================================================================
 
 ;; Recognize a `(record ...)` / `(!record ...)` type form.
 (def xan-t15-rec-form-p (x) -> bool
@@ -410,9 +405,7 @@
         (let ((r (xan-t15-emit-shape (str ty) rc done acc))) (xan-t15-emit-deps (cdr fs) rc (car r) (cdr r)))
         (xan-t15-emit-deps (cdr fs) rc done acc)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Record operation rewriting (kinds: a struct name string for a validated record value, else nil)
-;;; ---------------------------------------------------------------------------
 
 ;; Struct name a (rewritten) type denotes when it is exactly a record, following record aliases.
 (def xan-t15-ty-rec (ty rc)
@@ -1017,9 +1010,7 @@
            (h (cond ((null fb) ha) ((null fa) hb) ((at fb 1) t) (t (list 'if (list 'or hb ha) t nil)))))
       (xan-t15-merge-args (cdr fs) ri rj (if (at (car fs) 1) (cons v acc) (cons h (cons v acc)))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Definitions, refinement contracts and the record pass driver
-;;; ---------------------------------------------------------------------------
 
 ;; Contract clauses binding a refined record field at a boundary (design 4.7): for each refined field of `subj`'s
 ;; record, its predicates over the field read, guarded by the presence flag for an optional key.
@@ -1246,9 +1237,7 @@
                      (cons nil (at wr 1))
                      (cons t (xan-append-fast (xan-t15-struct-decls rc) (at wr 1))))))))))))))
 
-;;; ============================================================================
 ;;; Wave-T15 pass driver
-;;; ============================================================================
 
 ;; First space-led symbol anywhere in a declaration header (names, type parameters, impl targets, assoc names).
 (def- xan-t15-space-in (stk)
@@ -1310,9 +1299,7 @@
       (t (xan-let-ok ((tf (xan-t15-traits forms)))
            (xan-t15-records tf))))))
 
-;;; ============================================================================
 ;;; Feature A: multi-parameter traits and associated types -> monomorphic defs
-;;; ============================================================================
 
 ;; Canonical key of a type expression (the reader already case-folds symbols).
 (def- xan-t15-tkey (ty) -> str (format-sexp ty))
@@ -1488,9 +1475,7 @@
 (def- xan-t15-reg-assocs (ks (tn str) amap)
   (if (null ks) amap (xan-t15-reg-assocs (cdr ks) tn (put amap (car ks) tn))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Types: substitution, matching and projection normalization
-;;; ---------------------------------------------------------------------------
 
 ;; Substitute type variables (a string-keyed map to types) in a type.
 (def xan-t15-tsubst (ty bm)
@@ -1583,9 +1568,7 @@
 (def- xan-t15-find-inst-loop (is (k str))
   (cond ((null is) nil) ((equal (xan-t15-tkey (at (car is) 1)) k) (car is)) (t (xan-t15-find-inst-loop (cdr is) k))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Impls: concrete tuples, parameterized patterns, bindings and coherence
-;;; ---------------------------------------------------------------------------
 
 ;; Split impl members into `(vec defs bindings)` (method name -> def form, associated type -> bound type).
 (def- xan-t15-impl-members (ms defs binds (tn str))
@@ -1912,9 +1895,7 @@
          (cons nil (cat "Type error: associated type " a " = " (xan-t15-tkey (cdr n)) " does not meet its bounds")))
         (t (xan-t15-chk-inst-binds (cdr as) tr inst gt))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Constrained generics: `:where` headers, closed-world instances, equality constraints
-;;; ---------------------------------------------------------------------------
 
 ;; Split a generic header tail at `:where` into `(cons pre post)`; `post` is `'none` without `:where`.
 (def- xan-t15-split-where (xs acc)
@@ -2141,9 +2122,7 @@
 (def- xan-t15-sol-member ((k str) sols cvars) -> bool
   (cond ((null sols) nil) ((equal (xan-t15-sol-key (car sols) cvars) k) t) (t (xan-t15-sol-member k (cdr sols) cvars))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Call resolution and rewriting
-;;; ---------------------------------------------------------------------------
 
 ;; Lowered name of a method at an instance (design 2.7 naming contract; components are z-encoded type keys).
 (def xan-t15-impl-name ((tn str) tuple (m str))
@@ -2507,9 +2486,7 @@
       (if (null (at r 0)) r
         (xan-t15-wok (xan-append-fast (list (car d) (cadr d) (nth 2 d)) (xan-append-fast (car sp) (at r 1))) nil)))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Trait pass driver: collection, instance universe, emission rounds
-;;; ---------------------------------------------------------------------------
 
 ;; Normalize every annotation of a def; an unresolvable projection becomes a marker the caller rejects.
 (def- xan-t15-norm-def (d gt)

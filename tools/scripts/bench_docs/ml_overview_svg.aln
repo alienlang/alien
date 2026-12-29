@@ -1,4 +1,3 @@
-;;; tools/scripts/bench_docs/ml_overview_svg.aln -- README Alien-ML overview charts for update-bench-docs
 ;;; Builds 4 Light/Dark cards of geometric-mean speedups. Every number is computed from checked-in bench/ml
 ;;; JSON. Missing keys, scorecards that disagree with their own cells, and text that would overflow all raise.
 ;;; Wording that depends on a result (faster, slower, near tie, parity counts) is chosen from the data.
@@ -10,9 +9,7 @@
   (import bench_docs.common)
   (import bench_docs.resp_svg :as bresp)
 
-  ;; ===========================================================================
   ;; Source JSON Inventory & Fail-Closed Accessors
-  ;; ===========================================================================
 
   ;; Lists every source document as #(key repo-relative-path).
   (def ml-overview-sources ()
@@ -119,9 +116,7 @@
       ((null (jget-raw m (car keys))) (first-key m (cdr keys)))
       (t (car keys))))
 
-  ;; ===========================================================================
   ;; Ratio Statistics & Formatting
-  ;; ===========================================================================
 
   ;; Adds every number in xs to acc.
   (def- sum-f64 (xs acc) (if (null xs) acc (sum-f64 (cdr xs) (f64+ acc (car xs)))))
@@ -192,9 +187,7 @@
   ;; Formats "wins/total" for ratios rs.
   (def- fmt-wins (rs) (cat (str (count-wins rs)) "/" (str (length rs))))
 
-  ;; ===========================================================================
   ;; Per-Suite Ratios (rival time / Alien time, or Alien rate / rival rate)
-  ;; ===========================================================================
 
   ;; A100 forward passes: speedups over one framework across every cell it ran, checked against the scorecard. The
   ;; collector calls a cell a tie within 3%.
@@ -653,9 +646,7 @@
       (lambda (wl) (vs-fastest (lmap (lambda (sfx) (asr-ratio doc wl sfx)) '("torch_compile" "CT2" "HF_eager"))))
       (asr-workloads)))
 
-  ;; ===========================================================================
   ;; Card Model: #(caption rows scale) Sections, Notes & Badge
-  ;; ===========================================================================
 
   ;; Returns ratios rs after checking that they cover exactly n cells. The counts are pinned here because most sources
   ;; store no total of their own, so a dropped measurement would otherwise just move the average.
@@ -858,9 +849,7 @@
                    (badge (lmap (lambda (b) (fit b 13.5 t 346.0)) (with-goal (at card 6) sections notes))))
               (bresp/resp-emit-badge-lines t badge (car tail) (cdr tail))))))))
 
-  ;; ===========================================================================
   ;; The Four Cards
-  ;; ===========================================================================
 
   ;; Chart 1: single-GPU, live-serving and CPU inference against other open-source engines.
   (def- card-inference (d)

@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/run-mt-ci.aln -- Parallel Multi-Target CI test runner
 ;;; Discovers every executable `*_test.aln` or `*_test.als` (first line mentions `alien-run`) at any depth under `--dir`
 ;;; (default `tests/multi_target`), schedules known long-pole suites first to avoid tail stalls, executes them in parallel via `sh/run-parallel`, verifies 1-to-1 job/result identity, and
 ;;; prints clean `::group::` diagnostics.

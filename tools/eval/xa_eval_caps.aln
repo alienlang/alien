@@ -1,4 +1,3 @@
-;;; xa_eval_caps.aln -- Runtime capability context of the reference evaluator (alien-eval).
 ;;; Effects are erased at run time, so a value laundered past the static checks (a `(Router !io)` reaching a `!pure`
 ;;; parameter, an effectful callback reaching a pure function) would otherwise run its effect from a pure function.
 ;;; The evaluator therefore tracks, per running user function, the capabilities it may use (genv slot 18): calling a
@@ -10,9 +9,7 @@
 ;;; effects there are the `!dyn` function's, which must still declare them). A program the compiler accepts never performs an effect its running function does not declare
 ;;; except across such a boundary, so the check refuses no program the compiler accepts.
 
-;;; ============================================================================
 ;;; Capability masks (the compiler's `xa-cap-one-mask` encoding)
-;;; ============================================================================
 
 ;; Every capability, outside any `!dyn` region (`2047 & ~256 = 1791`): top-level, `--call`, actors and jit units.
 (def xae-caps-all () -> i64 1791)
@@ -344,9 +341,7 @@
            (nl (xae-caps-param-names (list b) locals)))
       (xae-caps-push-letstar-inits (cdr bnds) nl nrem))))
 
-;;; ============================================================================
 ;;; Builtin capability table (mirrors the compiler's `xa-op-required-cap`)
-;;; ============================================================================
 
 ;; Capability a builtin requires, mirroring `xa-op-required-cap` in src/comp/traits/xa_comp_traits_prepass.aln (keep in sync), or
 ;; nil for a pure builtin.
@@ -418,9 +413,7 @@
                           ", which the running function does not declare (functions are pure by default; an effect"
                           " reached through a first-class value is charged to the function that runs it)")))))))
 
-;;; ============================================================================
 ;;; Static check: effects a definition's own body performs (mirrors the compiler's per-function capability check)
-;;; ============================================================================
 
 ;; Display of a capability clause as the compiler prints it (`!dyn`, `(!actors !try)`).
 (def xae-t12c-clause-disp (spec) -> str

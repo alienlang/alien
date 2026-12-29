@@ -1,12 +1,4 @@
-;;; xa_render_swift.aln -- Swift backend (--lang swift)
-;;;
 ;;; Swift identifier mangling, gradual type rendering, literals, and expressions.
-
-;;; ============================================================================
-;;; Section 8f: Swift Renderer (--lang swift)
-;;; ============================================================================
-
-;; ---- Indentation, Swift String Escaping & UTF-8 Hygiene ----
 
 ;; Return 4-space indentation for a Swift nesting level, fast-pathing depths 0..6.
 (def xar-sw-indent ((lvl i64)) -> str
@@ -173,8 +165,6 @@
         (has (xar-sk-collect-muts scope-forms (map)) (str sym))
         (and (has m (str sym))
              (has (xar-sk-collect-muts scope-forms (map)) (str sym)))))))
-
-;; ---- Swift Keywords, Identifier Mangling & Scope Helpers ----
 
 ;; Return the set of Swift reserved keywords escaped with backticks when used as identifiers.
 (def xar-sw-kw-map () -> map
@@ -409,8 +399,6 @@
               (cat (xar-sw-mod-ns tmod kw) "." (xar-sw-sanitize-ident mem kw)))
             (xar-sw-sanitize-ident raw kw)))))))
 
-;; ---- Swift Gradual Type Translation ----
-
 ;; Map a packed Alien primitive vector head name to its Swift `[Elem]` or Kotlin `*Array` type.
 (def- xar-sk-prim-vec-type ((hn str) (kt bool)) -> str
   (cond
@@ -594,8 +582,6 @@
 ;; Translate an Alien type expression into Swift/Kotlin without active generic type parameters.
 (def xar-sw-render-type (ty kw env stbl) -> str
   (xar-sw-render-type-tp ty kw env stbl nil))
-
-;; ---- Swift/Kotlin Literals, Quotes, Conditions, Operators & Expressions ----
 
 ;; Render a Swift or Kotlin 64-bit integer literal, preserving out-of-range BigInts cleanly.
 (def xar-sk-int-lit (q (kt bool)) -> str

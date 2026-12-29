@@ -1,9 +1,4 @@
-;;; xa_air_eval_selftest.aln -- alien-air-eval shard 5: the built-in --self-test suite and its report.
 ;;; Concatenated after xa_air_eval_builtins.aln into build/xa_air_eval_all.aln (Makefile AIR_EVAL_MODULES).
-
-;;; ============================================================================
-;;; Section 7: Built-in Self-Test Suite (--self-test)
-;;; ============================================================================
 
 ;; Formats a terminal interpreter outcome (`done`, `trap`, or `fact-fail`) into its canonical CLI/test output line.
 (def xaire-res-ok-str ((res xaae-any-list)) -> str
@@ -53,7 +48,6 @@
 
 ;; Runs self-test cases `1.airh_sum_list` to `6.hfx_wrap_shift64` (6 checks), prepending each result to `acc`.
 (def- xaire-tests-01 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
-  ;; 1. AIR-H sum-list (AIR.md §3.1)
   (let* ((m1 "(air-module m1
                 (func sum-list ((xs val) (acc val)) -> (val)
                   (block entry ((xs val) (acc val))
@@ -78,7 +72,6 @@
                     (ret r))))")
          (acc (xaire-st-check "1.airh_sum_list" m1 "xa_main" nil 100000 t 'done "100" acc))
 
-         ;; 2. AIR-H factorial + BigInt promotion
          (m2 "(air-module m2
                 (func fact ((n val) (acc val)) -> (val)
                   (block entry ((n val) (acc val))
@@ -99,7 +92,6 @@
                     (ret r))))")
          (acc (xaire-st-check "2.airh_fact25_bigint" m2 "xa_main" nil 100000 t 'done "15511210043330985984000000" acc))
 
-         ;; 3. O(1) Mutual tail recursion (50,000 steps!)
          (m3 "(air-module m3
                 (func ping ((n val) (acc val)) -> (val)
                   (block entry ((n val) (acc val))
@@ -130,7 +122,6 @@
                     (tailcall ping n z))))")
          (acc (xaire-st-check "3.mutual_tco_50000" m3 "xa_main" nil 2000000 nil 'done "50000" acc))
 
-         ;; 4. h.div BigInt promotion (-2^60 / -1 -> 2^60) vs h.fx.div 61-bit wrap (-2^60 / -1 -> -2^60)
          (m4 "(air-module m4
                 (func xa_main () -> (val val)
                   (block entry ()
@@ -142,7 +133,6 @@
          (acc (xaire-st-check "4.hdiv_vs_hfxdiv" m4 "xa_main" nil 10000 nil 'done
                 "(values 1152921504606846976 -1152921504606846976)" acc))
 
-         ;; 5. h.div div0 trap
          (m5 "(air-module m5
                 (func xa_main () -> (val)
                   (block entry ()
@@ -150,7 +140,6 @@
                     (= r (h.div a b)) (ret r))))")
          (acc (xaire-st-check "5.hdiv_div0_trap" m5 "xa_main" nil 1000 nil 'trap "div0" acc))
 
-         ;; 6. h.fx bitwise & shift mod 64 + 61-bit wrap
          (m6 "(air-module m6
                 (func xa_main () -> (val)
                   (block entry ()
@@ -167,7 +156,6 @@
 
 ;; Runs self-test cases `7.hvec_ops_neg_reuse` to `12.arena_evac_ok` (6 checks), prepending each result to `acc`.
 (def- xaire-tests-02 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
-  ;; 7. h.vec.* (new, len, ref negative index, set.reuse) + h.vec.ref bounds trap
   (let* ((m7 "(air-module m7
                 (func xa_main () -> (val)
                   (block entry ()
@@ -194,7 +182,6 @@
                      (ret r))))")
          (acc (xaire-st-check "8.hvec_bounds_trap" m7b "xa_main" nil 1000 nil 'trap "bounds" acc))
 
-         ;; 9. h.map.*, h.str.*, h.clo.new + call.clo
          (m9 "(air-module m9
                 (func add-k ((k val) (x val)) -> (val)
                   (block entry ((k val) (x val))
@@ -229,7 +216,6 @@
                      (ret s))))")
          (acc (xaire-st-check "10.hmap_put_get" m9b "xa_main" (list (map)) 1000 nil 'done "42" acc))
 
-         ;; 11. Dynamic cross-function h.catch-ret + MV forwarding + h.arena unwind
          (m11 "(air-module m11
                  (func thrower ((x val) (y val)) -> (val)
                    (block entry ((x val) (y val))
@@ -254,7 +240,6 @@
                      (ret v0 v1 s))))")
          (acc (xaire-st-check "11.catch_ret_mv_unwind" m11 "xa_main" nil 1000 nil 'done "(values 10 20 30)" acc))
 
-         ;; 12. h.arena.enter / exit evacuation + arena-use-after-free trap
          (m12 "(air-module m12
                  (func xa_main () -> (val)
                    (block entry ()
@@ -283,7 +268,6 @@
                       (ret boom))))")
          (acc (xaire-st-check "13.arena_uaf_trap" m12b "xa_main" nil 1000 nil 'trap "arena-use-after-free" acc))
 
-         ;; 14. Parallel block-parameter swap + h.fuel exhaustion
          (m14 "(air-module m14
                  (func xa_main () -> (val val)
                    (block entry ()
@@ -299,7 +283,6 @@
                     (block loop () (h.fuel) (jump loop))))")
          (acc (xaire-st-check "15.fuel_trap" m14b "xa_main" nil 200 nil 'trap "fuel" acc))
 
-         ;; 16. AIR-L tag-folded memory: l.alloc + l.store + l.tag + l.load (+7 / +15 / -1 / -5)
          (m16 "(air-module m16
                  (func xa_main () -> (i64 i64 i64)
                    (block entry ()
@@ -313,7 +296,6 @@
                      (ret c0 c1 hdr))))")
          (acc (xaire-st-check "16.airl_tag_folded_mem" m16 "xa_main" nil 1000 nil 'done "(values 111 222 2056)" acc))
 
-         ;; 17. AIR-L l.add.ovf / l.mul.ovf / l.add.c / l.sub.c
          (m17 "(air-module m17
                  (func xa_main () -> (i64 b1 i64 b1 i64 b1)
                    (block entry ()
@@ -324,7 +306,6 @@
          (acc (xaire-st-check "17.airl_ovf_carry" m17 "xa_main" nil 1000 nil 'done
                 "(values -9223372036854775808 t 0 t -1 t)" acc))
 
-         ;; 18. Signed i64 division and fix-word decoding, including tag bits and both signed endpoints.
          (m18 "(air-module m18
                  (func xa_main () -> (i64 i64 val val val val)
                    (block entry ()
@@ -345,7 +326,6 @@
                       (ret q))))")
          (acc (xaire-st-check "19.airl_sdiv_div0" m18b "xa_main" nil 1000 nil 'trap "div0" acc))
 
-         ;; 20. AIR-L bit ops: l.clz 0 == 64, l.ctz 0 == 64, l.rotr32, l.popcnt, l.bswap
          (m20 "(air-module m20
                  (func xa_main () -> (i64 i64 i64 i64)
                    (block entry ()
@@ -357,7 +337,6 @@
          (acc (xaire-st-check "20.airl_clz_ctz_rotr32" m20 "xa_main" nil 1000 nil 'done
                 "(values 64 64 2147483648 8)" acc))
 
-         ;; 21. AIR-L floats: INT64_MIN sentinel on NaN & 1e30, exact l.fma, l.bitcast
          (m21 "(air-module m21
                  (func xa_main () -> (i64 i64 i64)
                    (block entry ()
@@ -375,7 +354,6 @@
 
 ;; Runs self-test cases `22.airl_atomics` to `31.catch_ret_nonroot_mv_pad` (10 checks), prepending each result to `acc`.
 (def- xaire-tests-04 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
-  ;; 22. AIR-L atomics (l.cas, l.xadd) + misaligned trap
   (let* ((m22 "(air-module m22
                  (func xa_main () -> (i64 b1 i64 i64)
                    (block entry ()
@@ -419,7 +397,6 @@
                       (ret r))))")
          (acc (xaire-st-check "23.airl_atomic_misaligned" m22b "xa_main" nil 1000 nil 'trap "bounds" acc))
 
-         ;; 24. AIR-L SIMD: v.broadcast, v.fma, v.reduce
          (m24 "(air-module m24
                  (func xa_main () -> (i64)
                    (block entry ()
@@ -432,7 +409,6 @@
                      (ret res))))")
          (acc (xaire-st-check "24.airl_simd_vfma_reduce" m24 "xa_main" nil 1000 nil 'done "30" acc))
 
-         ;; 25. --check-facts passes on valid facts and catches violated facts
          (m25 "(air-module m25
                  (func xa_main ((xs val (kind pair)) (n val (fix (range 1 10) nonzero))) -> (val)
                    (block entry ((xs val (kind pair)) (n val (fix (range 1 10) nonzero)))
@@ -470,7 +446,6 @@
                      (ret n))))")
          (acc (xaire-st-check "29.check_facts_len_of" m26 "xa_main" nil 1000 t 'done "3" acc))
 
-         ;; 30. h.case + h.struct.new/get + h.f64.box/unbox + h.rev.reuse
          (m30 "(air-module m30
                  (func xa_main () -> (i64 val)
                    (block entry ()
@@ -497,7 +472,6 @@
                    (block b_def () (= r9 (h.const 0)) (ret (i 0) r9))))")
          (acc (xaire-st-check "30.hcase_struct_f64_rev" m30 "xa_main" nil 1000 nil 'done "(values 42 42)" acc))
 
-         ;; 31. Audit #1: non-root h.catch-ret target-fn + dynamic MV padding/truncation
          (m31 "(air-module m31
                  (func thrower ((x val)) -> (val)
                    (block entry ((x val))
@@ -536,7 +510,6 @@
                       (ret k v0))))")
          (acc (xaire-st-check "31b.catch_ret_extra_trunc" m31b "xa_main" nil 1000 nil 'done "(values 99 1)" acc))
 
-         ;; 32. Audit #2, #3, #15: f64 FMA diff>120 + neg sticky, f32 subnormal 2^-127, direct f32 FMA & reduce
          (m32 "(air-module m32
                  (func xa_main () -> (i64 i64 i64 i64)
                    (block entry ()
@@ -563,7 +536,6 @@
          (acc (xaire-st-check "32.fma_sticky_f32subnorm_directf32" m32 "xa_main" nil 1000 nil 'done
                 "(values 4608308318706860034 4194304 1065353217 1073741826)" acc))
 
-         ;; 33. Audit #4: Float SIMD v.cmpeq + v.movemask on f64 and f32
          (m33 "(air-module m33
                  (func xa_main () -> (i64 i64 i64)
                    (block entry ()
@@ -672,7 +644,6 @@
                       (ret r))))")
          (acc (xaire-st-check "33g.vreduce_bad_mty_trap" m33g "xa_main" nil 1000 nil 'trap "type" acc))
 
-         ;; 34. Audit #5: --fuel enforcement in h.fuel, l.alloc.fill, l.memcpy, l.memset
          (m34a "(air-module m34a (func xa_main () -> (val) (block entry () (h.fuel -1) (= r (h.const 0)) (ret r))))")
          (acc (xaire-st-check "34a.hfuel_neg_bounds" m34a "xa_main" nil 100 nil 'trap "bounds" acc))
 
@@ -685,7 +656,6 @@
          (m34d "(air-module m34d (func xa_main () -> (val) (block entry () (= (p ptr) (l.alloc (i 16) (i 8))) (l.memcpy p p (i 1000)) (= r (h.const 1)) (ret r))))")
          (acc (xaire-st-check "34d.memcpy_fuel" m34d "xa_main" nil 50 nil 'trap "fuel" acc))
 
-         ;; 35. Audit #6 & #13: Nested dead arena deref in h.equal, h.rev.reuse, h.map.get & closure identity
          (m35a "(air-module m35a
                   (func xa_main () -> (val)
                     (block entry ()
@@ -725,7 +695,6 @@
                       (ret same diff))))")
          (acc (xaire-st-check "35c.closure_hequal_eq" m35c "xa_main" nil 1000 nil 'done "(values t nil)" acc))
 
-         ;; 36. Audit #7: All 6 --check-facts soundness holes
          (m36a "(air-module m36a (func xa_main () -> (i64) (block entry () (= (x i64) (l.add (i 1) (i 2))) (= r (h.refine x (tag 1))) (ret r))))")
          (acc (xaire-st-check "36a.facts_raw_not_tag1" m36a "xa_main" nil 1000 t 'fact-fail "" acc))
 
@@ -767,14 +736,12 @@
                       (ret s ov))))")
          (acc (xaire-st-check "36f.facts_dst0_only_ovf" m36f "xa_main" nil 1000 t 'done "(values 11 nil)" acc))
 
-         ;; 37. Audit #8: Safe parse/div0/arity/type errors (no host LispError crash)
          (acc (xaire-st-check "37a.parse_dangling_quote" "(air-module m '" "xa_main" nil 100 nil 'trap "parse" acc))
          (acc (xaire-st-check "37b.parse_bad_float" "(air-module m (func xa_main () -> (f64) (block entry () (ret (f \"not_a_float\")))))" "xa_main" nil 100 nil 'trap "parse" acc))
 
          (m37c "(air-module m37c (func xa_main () -> (i32) (block entry () (= (r i32) (l.sdiv (i 7) (i 4294967296))) (ret r))))")
          (acc (xaire-st-check "37c.sdiv_i32_wrap_div0" m37c "xa_main" nil 1000 nil 'trap "div0" acc))
 
-         ;; 38. Audit #9: l.cas width-masked i32, l.memcpy wval preservation, t tag 3 (19)
          (m38 "(air-module m38
                  (func xa_main () -> (i32 b1 val i64 val)
                    (block entry ()
@@ -793,7 +760,6 @@
                      (ret old ok copied tw tv))))")
          (acc (xaire-st-check "38.cas_memcpy_wval_t_tag3" m38 "xa_main" nil 1000 nil 'done "(values 5 t \"ok\" 19 t)" acc))
 
-         ;; 39. Audit #10: h.arena.exit evacuates l.tag href, traps interior ptr & arena BigInt escape
          (m39a "(air-module m39a
                   (func xa_main () -> (val)
                     (block entry ()
@@ -832,7 +798,6 @@
                       (ret boom))))")
          (acc (xaire-st-check "39c.arena_bigint_uaf" m39c "xa_main" nil 1000 nil 'trap "arena-use-after-free" acc))
 
-         ;; 40. Audit #11, #12, #16: h.case keys, h.num.eq, h.fx.*, h.is fix, rt_b_put, bitcast ptr, tailcall catch reject, fmt
          (m40 "(air-module m40
                  (data dstr string \"frozen\")
                  (func xa_main ((m val)) -> (val b1 b1 b1 val b1 b1 val)
@@ -877,7 +842,6 @@
                     (block h () (= r2 (h.const 2)) (ret r2))))")
          (acc (xaire-st-check "40b.tailcall_inside_catch_trap" m40b "xa_main" nil 1000 nil 'trap "user" acc))
 
-         ;; 41. Milestone 2 Neon fixes: h.car/h.cdr nil, l.val.bits non-aliasing, host l.load, kind list/number, call.rt hooks
          (m41 "(air-module m41
                  (func vec ((x val)) -> (val) (block entry ((x val)) (= r (h.add x x)) (ret r)))
                  (func xa_main () -> (val val b1 b1 b1 b1 val val i64 i64 val val b1 val)
@@ -920,7 +884,6 @@
                       (ret r))))")
          (acc (xaire-st-check "41b.hcar_int_trap" m41b "xa_main" nil 1000 nil 'trap "type" acc))
 
-         ;; 42. l.clo.self + closure capture load at +36 + 8*idx
          (m42 "(air-module m42
                  (func add_caps ((x val)) -> (val)
                    (block entry ((x val))
@@ -940,7 +903,6 @@
                      (ret r))))")
          (acc (xaire-st-check "42.l_clo_self" m42 "xa_main" nil 1000 nil 'done "42" acc))
 
-         ;; 43. M4a privileged AIR-L ops + new TC slots
          (m43 "(air-module m43
                  (attrs privileged)
                  (data d_bytes bytes \"abc\")
@@ -1012,7 +974,6 @@
                      (= (s i64) (l.add w0 w2))
                      (ret s))))")
          (acc (xaire-st-check "46.data_raw_bytes" m46 "xa_main" nil 1000 nil 'done "40" acc))
-         ;; 47. M4b l.alloca + l.store / l.load + l.icache.flush
          (m47 "(air-module m47
                  (attrs privileged)
                  (func xa_main () -> (i64 i64 i64 i64 b1)
@@ -1031,7 +992,6 @@
                      (l.icache.flush addr (i 32))
                      (ret z0 z1 v0 v1 aligned))))")
          (acc (xaire-st-check "47.m4b_alloca_icache" m47 "xa_main" nil 1000 nil 'done "(values 0 0 12345 67890 t)" acc))
-         ;; 48. i64 word loads from string data (the inline `equal` against a short string literal)
          (m48 "(air-module m48
                  (data s1 string \"abcdefghij\")
                  (func xa_main () -> (i64 i64 b1)
@@ -1070,7 +1030,6 @@
                       (= r (call.rt (sym rt_b_write_stdout) x))
                       (ret r))))")
          (acc (xaire-st-check "48c.rt_write_stdout_type_trap" m48c "xa_main" nil 1000 nil 'trap "type" acc))
-         ;; 49. N-26: rt_b_string_ref + try-parse-lisp string/list/conversion helpers + error paths
          (m49a "(air-module m49a
                   (func xa_main () -> (val val val val val val val val val val val)
                     (block entry ()
@@ -1129,7 +1088,6 @@
                       (= r (call.rt (sym rt_b_string_ref) s big))
                       (ret r))))")
          (acc (xaire-st-check "49e.rt_string_ref_bigint_idx" m49e "xa_main" nil 1000 nil 'trap "type" acc))
-         ;; 50. N-26: rt_b_map_has (present, nil-valued key, absent, raw/sym_raw, first-class, non-map trap)
          (m50a "(air-module m50a
                   (func xa_main () -> (val val val val val val val)
                     (block entry ()
@@ -1160,7 +1118,6 @@
                       (= r (call.rt (sym rt_b_map_has) x k))
                       (ret r))))")
          (acc (xaire-st-check "50b.rt_map_has_type_trap" m50b "xa_main" nil 1000 nil 'trap "type" acc))
-         ;; 51. N-26: rt_b_xa_try (ok, div0, user error, OOB, wrong arity, non-fn, nested, catch barrier, arena, state, fuel)
          (m51a "(air-module m51a
                   (func th_ok () -> (val) (block entry () (= a (h.const 1)) (= b (h.const 2)) (= s (h.add a b)) (ret s)))
                   (func th_div0 () -> (val) (block entry () (= a (h.const 1)) (= z (h.const 0)) (= q (h.div a z)) (ret q)))
@@ -1269,7 +1226,6 @@
                       (= r (call.rt (sym rt_b_xa_try) cs))
                       (ret r))))")
          (acc (xaire-st-check "51d.rt_xa_try_fuel_propagates" m51d "xa_main" nil 200 nil 'trap "fuel" acc))
-         ;; 52. symbol name pointer load (`l.load val sym 5`), length, fixed/indexed byte loads, and `t`
          (m52 "(air-module m52
                  (func xa_main () -> (i64 i64 i64 i64 i64)
                    (block entry ()
@@ -1370,7 +1326,6 @@
 
 ;; Runs self-test cases `53a.rt_map_len_href` to `56.rt_str_nested_clo_and_raw_structs` (8 checks), prepending each result to `acc`.
 (def- xaire-tests-13 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
-  ;; 53. rt_b_map_len on a virtual heap kind-168 map (including low header flag bits) and dead arena UAF
   (let* ((m53 "(air-module m53
                   (func heap_count () -> (val)
                     (block entry ()
@@ -1388,7 +1343,6 @@
                       (= (out val) (h.arena.exit nil))
                       (= (n val) (call.rt (sym rt_b_map_len) m))
                       (ret n))))")
-         ;; 54. Direct AIR-text (kind |nil|) guards in h.is and h.check
          (m54 "(air-module m54
                   (func check_ok () -> (b1 b1 b1 val)
                     (block entry ()
@@ -1405,7 +1359,6 @@
                       (= v42 (h.const 42))
                       (= bad (h.check (kind |nil|) v42))
                       (ret bad))))")
-         ;; 55. rt_b_f64_to_str on flagged kind-216 f64 href, dead arena UAF preservation, and tag-6 BigInt hrefs
          (m55 "(air-module m55
                   (func f64_href_flagged () -> (val)
                     (block entry ()
@@ -1445,7 +1398,6 @@
                       (= (v3 val) (l.tag p3 (i 6)))
                       (= (s3 val) (call.rt (sym rt_b_f64_to_str) v3))
                       (ret s1 s2 s3))))")
-         ;; 56. rt_b_str and rt_b_format_sexp on nested closures and kind-120/152 raw struct hrefs
          (m56 "(air-module m56
                   (func id ((x val)) -> (val) (block entry ((x val)) (ret x)))
                   (func xa_main () -> (val val val val)
@@ -1487,7 +1439,6 @@
 
 ;; Runs self-test cases `57a.deep_reify_clo_200_500` to `57d.deep_reify_dead_arena_200` (4 checks), prepending each result to `acc`.
 (def- xaire-tests-14 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
-  ;; 57. N3R3-M1: iterative reification at depths 200 and 500 (closures, data, dotted pairs, top-level return, UAF)
   (let* ((m57 "(air-module m57
                   (func id1 ((x val)) -> (val) (block entry ((x val)) (ret x)))
                   (func id2 ((x val)) -> (val) (block entry ((x val)) (ret x)))
@@ -1585,7 +1536,6 @@
 
 ;; Runs self-test cases `58a.map_168_2000_str_and_len` to `59b.slice_partial_nested_backing` (5 checks), prepending each result to `acc`.
 (def- xaire-tests-15 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
-  ;; 58. N3R3-L1: AIR-L kind-168 maps with >1024 entries (2000 and 1000000), nested/dotted/format-program, and UAF
   (let* ((m58 "(air-module m58
                   (func big_maps () -> (val val val val)
                     (block entry ()
@@ -1624,7 +1574,6 @@
                       (= (out val) (h.arena.exit nil))
                       (= s (call.rt (sym rt_b_str) m1))
                       (ret s))))")
-         ;; 59. N3R3-H1: clean composition of xaire-rt-sequence, xaire-call-packed-rt, and xaire-call-byte-op
          (m59 "(air-module m59
                   (func xa_main () -> (val val val val val val val val)
                     (block entry ()
@@ -1686,7 +1635,6 @@
 
 ;; Runs self-test cases `60a.future_force_futurep` to `61c.href_len_of_fact_check` (5 checks), prepending each result to `acc`.
 (def- xaire-tests-16 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
-  ;; 60. Wave-T7 rt_b_future / rt_b_futurep / rt_b_force + h.check (kind future) + arena escape
   (let* ((m60 "(air-module m60
                   (func thunk_add () -> (val)
                     (block entry ()
@@ -1713,7 +1661,6 @@
                       (= x (h.const 7))
                       (= v (call.rt (sym rt_b_force) x))
                       (ret v))))")
-         ;; 61. R17: same-address raw-f64-struct NaN equal, vec-set/put on raw-f64/raw-i64 hrefs, and (len-of) on hrefs
          (m61 "(air-module m61
                   (func raw_nan_eq () -> (val val val)
                     (block entry ()

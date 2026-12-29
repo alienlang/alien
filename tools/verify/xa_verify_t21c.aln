@@ -1,12 +1,7 @@
-;;; xa_verify_t21c.aln -- Wave-T21 Pillar C linear length arithmetic and vector builtins for alien-verify.
 ;;; Parses and normalizes linear length expressions in vector types, emits anchored linear preconditions
 ;;; and return obligations (failing closed with C10 on unmodelled float-lane anchors or self-anchor
 ;;; divisibility), and evaluates vec-append, vec-push, vec-sub, vec-take, vec-drop and vec-tail with
 ;;; definedness obligations discharged before any length law is applied.
-
-;;; ============================================================================
-;;; Section 1: Linear length grammar, canonical form, budgets and diagnostics
-;;; ============================================================================
 
 ;; Surface parse node cap per linear length expression (Wave-T21 Section 4.2).
 (def xan-t21c-max-nodes () 32)
@@ -255,10 +250,6 @@
        (xan-t21c-sig-has-compound-p (cdr types) ret-ty)))
     (t (xan-t21c-lin-shape-p (xan-t12-tylen-index ret-ty)))))
 
-;;; ============================================================================
-;;; Section 2: Anchoring and implicit linear facts for signatures
-;;; ============================================================================
-
 ;; True when canonical form c0 + sum(ci * vi) is syntactically non-negative (c0 >= 0 and all ci >= 0).
 (def- xan-t21c-nonneg-syn-p (lin)
   (and (>= (car lin) 0) (xan-t21c-coeffs-nonneg-p (cdr lin))))
@@ -477,10 +468,6 @@
                        (rres (xan-t21c-emit-ret-facts ret-ty tp-set (car ar) ctx)))
             (cons t (cons (xan-append-fast (cdr ar) (xan-append-fast preqs (car rres)))
                           (cdr rres)))))))))
-
-;;; ============================================================================
-;;; Section 3: Six vector builtins with definedness obligations before length laws
-;;; ============================================================================
 
 ;; True when op is one of the six Wave-T21 Pillar C vector builtins.
 (def xan-t21c-vecx-op-p (op)

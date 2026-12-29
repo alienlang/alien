@@ -516,9 +516,6 @@
     ((= (to-lower-byte (byte s a1)) (to-lower-byte (byte s a2)))
      (html5-slice-eq-ci-at s (+ a1 1) b1 (+ a2 1)))
     (t nil)))
-;; Helper `html5-slice-eq-ci?`.
-(def html5-slice-eq-ci? (s a1 b1 a2 b2)
-  (and (= (- b1 a1) (- b2 a2)) (html5-slice-eq-ci-at s a1 b1 a2)))
 ;; True if ASCII slice `s[i..b)` contains any uppercase byte (scope-indexed HTML5 helpers).
 (def html5-has-upper-at? (s i b)
   (if (>= i b)

@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/check_ci_perf.aln -- CI budgets: job counts and time limits of the workflows, and times of finished runs.
 ;;; Usage (build/alien-run --lib-dir lib tools/scripts/check_ci_perf.aln ...):
 ;;;   [--allow-unbudgeted]
 ;;;       Compares the workflow files with bench/perf_guard/budgets.json. Needs only alien-run, no network and no git.

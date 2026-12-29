@@ -1,7 +1,4 @@
-
-;;; ============================================================================
 ;;; 11. CLI Argument Parsing & Exported Entry Point (xa-cli-main)
-;;; ============================================================================
 
 ;;; Options vec (17 slots):
 ;;; 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir

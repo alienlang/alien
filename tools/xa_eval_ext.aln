@@ -1,6 +1,4 @@
-;;; ============================================================================
 ;;; 12. Standalone CLI Entry Point (xa-cli-main)
-;;; ============================================================================
 
 ;; Format a user-facing CLI flag name for an alien-eval mode symbol.
 (def- xae-mode-flag (m) -> str

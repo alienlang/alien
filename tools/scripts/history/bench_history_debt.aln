@@ -1,4 +1,3 @@
-;;; tools/scripts/history/bench_history_debt.aln -- Shared 5-bucket hysteretic Debt-Bank (schema: 1).
 ;;; Pure-Alien module implementing Layer 4 Debt-Bank accounting from docs/TRADEOFF-FRAMEWORK.md:
 ;;; per-metric workload_sha scoping, 4-tuple cohort keys (host_profile, stage2_rss_mode,
 ;;; pc_lib_os_rss_solo, host_toolchain_sha), schema: 2 live_run/transitions/cohort_bridge/
@@ -16,9 +15,7 @@
   (import sjson :as j)
   (import ml.math_pure :as math)
 
-  ;; ===========================================================================
   ;; Strict-typed local aliases
-  ;; ===========================================================================
 
   ;; One rebase event in an immutable structural-sharing chain #(rid metric log-ratio).
   (type RebaseEv (tuple str str f64))
@@ -46,9 +43,7 @@
     (tuple (? str) (map str CohortState) (map str CohortState) (map str bool) str str (? (map str v)) (? str)
            (map str CohortState) str (? (map str v))))
 
-  ;; ===========================================================================
   ;; Pure string, sorting, JSON, and IEEE-754 math helpers
-  ;; ===========================================================================
 
   ;; Coerces a JSON-compatible value into the map's polymorphic value type.
   (def- (jnode input output) ((value input)) -> output
@@ -227,9 +222,7 @@
                  (fstr (if (fx< frac 10) (cat "0" (str frac)) (str frac))))
             (cat (if (and neg (fx> c 0)) "-" "") (str whole) "." fstr))))))
 
-  ;; ===========================================================================
   ;; Cohort workload_sha computation (Pure-Alien SHA-256, zero subprocesses)
-  ;; ===========================================================================
 
   ;; Maps a 4-bit nibble (0..15) to its lowercase ASCII hex byte code.
   (def- hex-nib ((n i64)) -> i64
@@ -403,9 +396,7 @@
            (fb (compute-workload-sha budgets-doc)))
       (metric-wsha-map-loop wmap mids fb (map))))
 
-  ;; ===========================================================================
   ;; Frozen v1 5-Bucket Metric Classification (docs/TRADEOFF-FRAMEWORK.md)
-  ;; ===========================================================================
 
   ;; True iff compile stem belongs to Rule 3 fast-dev -O0/-O1 compile red lines (23 IDs).
   (def- rule3-fast-dev-stem-p ((stem str)) -> bool
@@ -485,9 +476,7 @@
       ((equal b "gc_alloc") 4)
       (t -1)))
 
-  ;; ===========================================================================
   ;; Schema & field validation for perf_guard records and v2 reports (fail-closed)
-  ;; ===========================================================================
 
   ;; True iff s is a valid stage2_rss_mode string ("" | "solo" | "3-core" | "solo-confirm").
   (def- valid-stage2-mode-p ((s str)) -> bool
@@ -759,9 +748,7 @@
            "parent_shas in --perf-guard-json disagrees with git HEAD parents")
           (t nil)))))
 
-  ;; ===========================================================================
   ;; Overflow-safe log-ratio math (ln(cur) - ln(eff_best))
-  ;; ===========================================================================
 
   ;; Computes max(0.0, ln(cur / best)) without overflow on extreme ratios (e.g. 1e-200 -> 1e200)
   ;; and without large-log subtraction cancellation on normal ratios (e.g. 1080000 / 1000000 == 1.08).
@@ -790,9 +777,7 @@
       (let ((u (f64/ (f64* 100.0 ld) log-cap)))
         (if (f64-finite-p u) u 1.0e300))))
 
-  ;; ===========================================================================
   ;; Strict fail-closed extraction of Debt-Bank items from a ledger record (O(M))
-  ;; ===========================================================================
 
   ;; Validates and appends one (canon-id, bucket, raw-val) item onto acc, returning (err-or-nil . list).
   (def- (check-add-item v) ((cid str) (b str) (raw v) (acc (list MetricItem)))
@@ -903,9 +888,7 @@
                 (cons (car r3) nil)
                 (extract-mem-items mm (map-keys mm) s2-ok (car (cdr r3)) (cdr (cdr r3))))))))))
 
-  ;; ===========================================================================
   ;; Cohort keys, per-metric workload_sha, transitions, snapshots, and hysteresis
-  ;; ===========================================================================
 
   ;; Normalizes a raw host string into its canonical host_profile tag (shared by recorder and Debt-Bank cohort keys).
   (def norm-host-tag ((raw str)) -> str
@@ -2184,9 +2167,7 @@
                                 (at step 7) (at step 8) (at step 9) (at step 10))
                step)))))))
 
-  ;; ===========================================================================
   ;; Schema: 1 JSON encoding & human-readable formatting
-  ;; ===========================================================================
 
   ;; Encodes one evaluated BucketEval into the canonical schema: 1 per-bucket JSON object map.
   (def- (encode-bucket-map v) ((ev BucketEval) (log-cap f64)) -> (map str v)
@@ -2467,9 +2448,7 @@
                                 (tput "applied_rebase_ids" rbv))))
                    (cons 'ok (jnode snap)))))))))))
 
-  ;; ===========================================================================
   ;; Full-DAG nearest-recorded-ancestor frontier & ancestor deduplication
-  ;; ===========================================================================
 
   ;; Splits one space-delimited git rev-list --parents line into non-empty commit SHA tokens.
   (def- split-ws-tokens-loop ((s str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
@@ -2558,9 +2537,7 @@
                  (strict-anc (mark-anc-bfs-loop seeds nil adj (map))))
             (filter-non-anc-loop found strict-anc nil))))))
 
-  ;; ===========================================================================
   ;; Human-readable Debt-Bank status summary lines
-  ;; ===========================================================================
 
   ;; Reads finite f64 at key from map m, defaulting to fallback.
   (def- (jget-f64 v) ((m v) (key str) (fallback f64)) -> f64
@@ -2619,9 +2596,7 @@
             (format-one-bucket "peak_rss" bm)
             (format-one-bucket "gc_alloc" bm))))
 
-  ;; ===========================================================================
   ;; Perf-Guard deterministic vs volatile regression classification helpers
-  ;; ===========================================================================
 
   ;; True iff Perf-Guard size key k is a zero-allowance Rule 2a non-.aln freeze metric (any positive growth > 0 flags P1).
   (def- pg-zero-allowance-key-p ((k str)) -> bool

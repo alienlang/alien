@@ -1,12 +1,4 @@
-;;; xa_render_go.aln -- Go backend (--lang go / golang)
-;;;
 ;;; Go types, expressions and patterns, plus dispatch macros shared with Erlang and C++20.
-
-;;; ============================================================================
-;;; Section 8c: Go Renderer (--lang go / golang)
-;;; ============================================================================
-
-;; ---- Shared Go / Erlang / C++20 Dispatch & Prelude Macros ----
 
 ;; Builtin dispatch `cond` shared by the Go, Erlang and C++20 shards: a row `(helper arity name...)` becomes
 ;; `((and <hn names> <n arity>) (call-fn pre suf call-args...))`, any other clause passes through unchanged.
@@ -83,8 +75,6 @@
          (walk (lambda (self es acc)
                  (if (null es) (reverse acc) (self self (cdr es) (cons (entry (car es)) acc))))))
     (cons 'cat (walk walk entries nil))))
-
-;; ---- Indentation, Go String Escaping & UTF-8 Hygiene ----
 
 ;; Flush the pending unescaped run `s[seg..i)` onto the reversed escape-loop accumulator (shared by Go, Erlang and C++20).
 (def- xar-cge-flush (s seg i acc)
@@ -170,8 +160,6 @@
 ;; Replace NUL and invalid UTF-8 bytes in rendered Go output with `?` so `gofmt` accepts comments and annotations.
 (def xar-go-fix-utf8 (s)
   (xar-go-fix-utf8-loop s 0 (len s) 0 nil))
-
-;; ---- Go Keywords, Helper Registry & Injective Identifier Mangling ----
 
 ;; Return the set of Go reserved keywords that mangled identifiers must avoid colliding with.
 (def xar-go-kw-map () -> map
@@ -368,8 +356,6 @@
   (def xar-L-stbl-kw (stbl)
     (let ((k (if (null stbl) nil (get stbl (xar-L-pick "__kw_go" "__kw_cpp")))))
       (if (null k) (xar-L-kw-map) k))))
-
-;; ---- Module Prefixing, Sole-Module Package Name & Env ----
 
 ;; Detect when a file consists of a single top-level `(module ...)` form so its name can drive the Go `package` clause.
 (def xar-go-detect-sole-mod (forms)
@@ -618,8 +604,6 @@
          (rm (xar-go-seed-def-names forms (xar-env-rmap env) kw cm stbl)))
     (vec rm u1 kw cm (xar-env-aliases env) (xar-env-unqual env))))
 
-;; ---- Go Gradual Type Translation ----
-
 (xar-cge-m-twin
   ;; Translate a list of Alien type expressions into Go/C++20 type strings while respecting generic type parameters in scope.
   (def xar-L-render-type-list (tys kw env stbl tpset acc)
@@ -826,8 +810,6 @@
       ((not (pairp body)) 0)
       ((not (pairp (cdr body))) (xar-L-expr-values-arity (car body)))
       (t (xar-L-body-values-arity (cdr body))))))
-
-;; ---- Go Literals, Quotes, Quasiquote, Conditions & Expressions ----
 
 ;; Render an integer literal for Go, wrapping values outside signed 64-bit range in `alBigInt("...")`.
 (def xar-go-int-lit (q)
@@ -1488,8 +1470,6 @@
            (xar-fmt-delim (cat fn "(") ")" vals "\t" t 96)))))
     (t "nil")))
 
-;; ---- Go Pattern Matching (match / recv-match) ----
-
 (xar-cge-m-twin
   ;; Compile an `(or p1 p2 ...)` match pattern into a parenthesized Go/C++20 `||` disjunction of sub-pattern predicates.
   (def xar-L-pat-or (pats scrut env stbl acc)
@@ -1988,8 +1968,6 @@
                            (bytes-concat (reverse (cons (cat pad "}\n") (cons bstr (cons bnd-s (cons hdr acc))))))
                            (xar-go-render-match-clauses scrut rem mode lvl env stbl nil is-adt multi-ret
                              (cons bstr (cons bnd-s (cons hdr acc))))))))))))))))))
-
-;; ---- Go Statements (let, let*, par-let, mv-let, if, cond, case, match, recv-match) ----
 
 ;; True when S is a simple call expression safe as a bare void Go statement (no leading parens/ops).
 (def xar-go-call-stmt-p (s)

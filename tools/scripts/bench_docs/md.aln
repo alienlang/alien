@@ -1,5 +1,3 @@
-;;; tools/scripts/bench_docs/md.aln -- Markdown table and summary builders for update-bench-docs
-
 (module bench_docs.md
   (export build-highlights-speed build-highlights-tokens build-highlights-conc build-headline-table
           build-steady-summary build-steady-table build-verif-table build-token-table
@@ -9,9 +7,7 @@
   (import sjson :as j)
   (import bench_docs.common)
 
-  ;; ===========================================================================
   ;; Private JSON Binding Macros
-  ;; ===========================================================================
 
   ;; Binds multiple non-negative integer fields from JSON map m via (valid-nonneg-int (jget-raw m key)).
   (defmacro let-jints (m specs &rest body)
@@ -38,9 +34,7 @@
          (let ,(funcall go go `ml# specs nil)
            ,@body))))
 
-  ;; ===========================================================================
   ;; Markdown Builders (1-4): Highlights, Headline Table, Steady Summary
-  ;; ===========================================================================
 
   ;; Computes finite positive ratio num/den strictly below 1e9, or nil if invalid or overflowing.
   (def- safe-ratio (num den)
@@ -569,9 +563,7 @@
         (cat "Runtime summary for the " corpus-phrase " is unavailable.")
         (string-join bullets "\n"))))
 
-  ;; ===========================================================================
   ;; Markdown Builders (5-8): Steady, Verif, Token, and Code Lists
-  ;; ===========================================================================
 
   ;; Wraps text in Markdown bold markers when flag is true and text is not "n/a".
   (def- md-bold-if (txt flag)
@@ -1180,9 +1172,7 @@
            (rows (emit-code-table-rows arm-specs results py-ldd node-ldd nil)))
       (string-join rows "\n")))
 
-  ;; ===========================================================================
   ;; Markdown Builders (9-10): 6-Language ACR Concurrency Table & Summary
-  ;; ===========================================================================
 
   ;; Formats a latency table cell "<metric> (<wall> ms)", bolding the metric when it leads the row.
   (def- conc-lat-cell (conc wkey lkey fkey dec best)
@@ -1244,14 +1234,6 @@
           (if (null parts)
             rps-fmt
             (cat rps-fmt " (" (string-join parts ", ") ")"))))))
-
-  ;; Formats a compact speedup ratio for prose: integer "85x" once 2-decimal rounding reaches 10.00, else "2.47x".
-  (def- conc-fmt-speedup (num den)
-    (let ((r (safe-ratio num den)))
-      (cond
-        ((null r) "n/a")
-        ((f64-ge (round-even-f64 r 2) 10.0) (cat (fmt0 r) "x"))
-        (t (cat (fmt2 r) "x")))))
 
   ;; Highest positive req/s of workload wkey across the six languages.
   (def- conc-http-best (conc wkey)
@@ -1721,9 +1703,7 @@
                         " [Benchmarks](bench/acr/conc_bench/README.md)):**")))
       (string-join (cons parent body-lines) "\n")))
 
-  ;; ===========================================================================
   ;; Markdown Builders (11-12): Alien-ML Benchmark Tables & Summary
-  ;; ===========================================================================
 
   ;; Formats an ML peak_bytes integer as "0 B", binary KiB, binary MiB, or "n/a" for Markdown tables.
   (def- ml-table-mem (bytes)

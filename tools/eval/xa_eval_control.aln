@@ -1,6 +1,4 @@
-;;; ============================================================================
 ;;; 7. Core Evaluator (Full TCO, MultiVal Tail Propagation, Pure Special Forms)
-;;; ============================================================================
 
 ;; Skip the actor-state lookup below both non-tail stack limits.
 (def xae-depth-limit-p ((d i64) (genv vec)) -> bool

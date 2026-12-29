@@ -2275,9 +2275,7 @@
                         (xae-tparam-set tparams (map)))))
            (values nil (xae-genv-with-structs genv smap1))))))))
 
-;;; ============================================================================
 ;;; Wave-T15 Raw Surface Type Inference, Projection Substitution & Guard Helpers
-;;; ============================================================================
 
 ;; Substitutes type variables in `submap` and reduces concrete associated-type projections `(Assoc T ...)`.
 (def xae-t15-subst-and-proj (texpr submap ctx (depth i64))

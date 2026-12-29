@@ -1,9 +1,4 @@
-;;; xa_opt_guard.aln -- alien-opt shard 9: CLI argument parsing and the macro-call / import guard.
 ;;; Concatenated after xa_opt_selftest_b.aln into build/xa_opt_all.aln (Makefile OPT_MODULES).
-
-;;; ============================================================================
-;;; Section 10: CLI Argument Parsing & Exported Entrypoint (xa-cli-main)
-;;; ============================================================================
 
 ;; Print CLI usage and option descriptions for alien-opt.
 (def xao-print-help () !io
@@ -118,7 +113,6 @@
         (t
          (cons nil (cat "unknown argument: " a)))))))
 
-;;; ============================================================================
 ;;; Macro-call and import guard: alien-opt runs on pre-expansion source, so
 ;;; macro arguments are unevaluated syntax and external imports can shadow any
 ;;; built-in (via module exports or bundled top-level definitions). When any
@@ -127,7 +121,6 @@
 ;;; anything, alien-opt fails closed (rewritten=0, verified=0, no Lean proof).
 ;;; Otherwise any def calling a known macro is kept verbatim: a placeholder is
 ;;; optimized in its place and the original is restored by position.
-;;; ============================================================================
 
 ;; Record a macro name in unqualified, module-qualified, and alias-qualified forms for the macro-call guard.
 (def xao-mg-add-macro ((name sym) mname alias (m xao-sym-set)) -> xao-sym-set

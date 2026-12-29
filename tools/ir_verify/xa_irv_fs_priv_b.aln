@@ -1,13 +1,10 @@
-;;; tools/ir_verify/xa_irv_fs_priv_b.aln -- Contiguous companion shard split from tools/ir_verify/xa_irv_fs_priv.aln:
 ;;; Ring-3 iretq/sysretq verifier (with rbp & implicit-push sp-off & rep-movs soundness), cross-function invariants,
 ;;; AArch64 EL1 12-sysreg + SMP TLBI/DAIF/WFE checks, authenticated multi-segment 1/2/3-PT_LOAD --verify-elf-mir
 ;;; binding, self-tests, and relocated AArch64/fxret helpers.
 ;;; Concatenated right after tools/ir_verify/xa_irv_fs_priv.aln in Makefile IR_VERIFY_MODULES.
 ;;; Pure v2 Alien dialect (zero defvar/setq/while).
 
-;;; ============================================================================
 ;;; 2c. Ring-3 Transition Verifier & Cross-Function Privileged Pre-Prep
-;;; ============================================================================
 
 ;; Truncate list `xs` to at most `k` elements.
 (def- xav-s3-take ((xs list) (k i64) (acc list)) -> list
@@ -558,8 +555,6 @@
     (let ((v (get (at rt-tbls 32) lbl))) (if (fixnump v) v 65535))
     0))
 
-(def xav-rt-fpu-xfer-callee-p ((rt-tbls any) lbl) -> bool (fx> (xav-rt-fpu-xfer-stale-mask rt-tbls lbl) 0))
-
 (def xav-fpm-clear-isr-addr ((fpm xai-fp-map) (d i64)) -> xai-fp-map
   (let* ((km (fxand (fxxor (xav-bitm d) 65535) 65535))
          (k36 (fxand (get-or fpm 36 0) km))
@@ -567,9 +562,7 @@
          (f1 (if (fx= k36 0) (del fpm 36) (put fpm 36 k36))))
     (if (fx= k37 0) (del f1 37) (put f1 37 k37))))
 
-;;; ============================================================================
 ;;; 3. AArch64 EL1 System Register & Local/SMP TLBI/DAIF/WFE Verification
-;;; ============================================================================
 
 (def xav-a64-rt-el1-ok-p ((rt-tbls any)) -> bool
   (and (xav-rt-strict-unpriv-p rt-tbls) (xav-rt-allow-priv-isa-p rt-tbls)
@@ -691,9 +684,7 @@
             (t "")))
          (else (cat fn-name "@" (str idx) ": unknown privileged AArch64 opcode: " (str op)))))))))
 
-;;; ============================================================================
 ;;; 4. Authenticated Multi-Segment 1/2/3-PT_LOAD --verify-elf-mir Binding
-;;; ============================================================================
 
 (def- xav-s3-u64-loop ((s str) (off i64) (i i64) (n i64) mul acc)
   (if (fx>= i n) acc
@@ -1253,9 +1244,7 @@
                                             (if (not (equal serr "")) serr
                                               (xav-fs-elf-bind-reenc elf form0 comp td rt-tbls is-x64 req-arch segs rx entry fn-m obj-m dm man)))))))))))))))))))))))))
 
-;;; ============================================================================
 ;;; 5. Privileged ISA, hw-isr, fpu-xfer, Ring-3, and AArch64 EL1 Self-Tests
-;;; ============================================================================
 
 (def- xav-s3-hw-isr-dump ((mode sym) (insts list)) -> list
   (list 'xa-air-mir-dump "x64-alien-s" nil nil
@@ -2034,6 +2023,25 @@
       ((not m437) "priv-isa mem-info mismatch for op 437")
       (t nil))))
 
+;; Regression for the dropped `--arch` check (9d8c34e15): `--verify-elf-mir` must refuse a mismatched `--arch`
+;; in both directions with the exact message, and pass both matching directions. Pins the writer/checker pair;
+;; the `arch-suite` CLI test in `als_s3_1b_interop_test.aln` pins the `xav-run-elf-mir-mode` wiring instead.
+(def- xav-s3-selftest-cli-arch () -> (? str)
+  (let* ((rt-x64-wrong (xav-rt-with-cli-arch nil "aarch64"))
+         (rt-a64-wrong (xav-rt-with-cli-arch nil "x86-64"))
+         (rt-x64-ok (xav-rt-with-cli-arch nil "x86-64"))
+         (rt-a64-ok (xav-rt-with-cli-arch nil "aarch64"))
+         (e1 (xav-s3-check-target-agree t nil nil rt-x64-wrong))
+         (e2 (xav-s3-check-target-agree nil nil nil rt-a64-wrong))
+         (e3 (xav-s3-check-target-agree t nil nil rt-x64-ok))
+         (e4 (xav-s3-check-target-agree nil nil nil rt-a64-ok)))
+    (cond
+      ((not (equal e1 "CLI --arch aarch64 disagrees with MIR/ELF architecture x86-64")) (cat "cli-arch x86-64 neg mismatch: " e1))
+      ((not (equal e2 "CLI --arch x86-64 disagrees with MIR/ELF architecture aarch64")) (cat "cli-arch aarch64 neg mismatch: " e2))
+      ((not (equal e3 "")) (cat "cli-arch x86-64 pos unexpectedly refused: " e3))
+      ((not (equal e4 "")) (cat "cli-arch aarch64 pos unexpectedly refused: " e4))
+      (t nil))))
+
 ;; Run all freestanding privileged ISA, hw-isr, fpu-xfer, Ring-3, and AArch64 SMP EL1 verifier self-tests.
 (def xav-fs-s3-priv-selftests () -> (? str)
   (let* ((rt-b (xav-make-rt-tables-opts t))
@@ -2071,7 +2079,8 @@
                     (mrs-sysreg 0 17040) (mrs-sysreg 0 17152)
                     (tlbi-vmalle1) (tlbi-vmalle1is) (tlbi-vae1 0) (tlbi-vae1is 0)
                     (msr-daifset 15) (msr-daifclr 0) (wfe) (movz 0 7 0) (ret))))
-    (or (xav-s3-selftest-r5-r3-pwn)
+    (or (xav-s3-selftest-cli-arch)
+        (xav-s3-selftest-r5-r3-pwn)
         (xav-s3-run-cases
           (append
             (list
@@ -2103,9 +2112,7 @@
                       (append (xav-s3-selftest-r6 rt-bp)
                         (append (xav-s3-selftest-r7 rt-bp) (xav-s3-selftest-r8 rt-bp)))))))))))))
 
-;;; ============================================================================
 ;;; 6. Relocated AArch64 Catch-Record & x86-64 fxret Helpers (LOC Cap Headroom)
-;;; ============================================================================
 
 ;; Bytes read by a single or paired load, including both lanes; zero for unknown opcodes.
 (def xav-a64-load-width (op) -> i64
@@ -2250,9 +2257,7 @@
      (cat fn-name "@" (str idx) ": " (xav-a64-exit-ptr-err st what ret-m allow-ext)))
     (t ""))))
 
-;;; ============================================================================
 ;;; 6. Wave S3-8d Verifier Obligations D1 & D2 (Cached FPU Profile, x64/A64 FP-Env, A64 FPSIMD)
-;;; ============================================================================
 
 ;; Fetch `(cons probe-fn prof-fx-set)` attached to `rt-tbls` by `xav-sd-verify-form`, or nil.
 (def xav-rt-s38d-prof ((rt-tbls any)) -> any
@@ -2474,8 +2479,6 @@
                   (if (not (equal (car cr) ""))
                     (cons (car cr) nil)
                     (cons "" (cons pfn (cdr cr))))))))))))))
-
-;; ---- Obligation D2 (AArch64): `a64-fpsimd-save!/restore!` and `fp-env-enter!/leave!` over the symbolic engine ----
 
 (def- xav-s38d-a64-has-fpcr-p ((xs any)) -> bool
   (cond

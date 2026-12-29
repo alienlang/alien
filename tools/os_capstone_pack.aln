@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/os_capstone_pack.aln -- AlienOS Capstone Wave 1+2 Policy Certificate Validator, Signer & Disk Packer
-;;;
 ;;; Consumes unmodified peer AlienOS decision kernels and wire codecs to validate all six CAPSTONE-KVM-V1
 ;;; policy certificates (AOSP1, AOSBS1, AOSN1, AOSD1, AOSH1, AOSI1), run SIG-HYBRID-1 (Ed25519 + ML-DSA-65)
 ;;; offline signing and verification, emit capstone_policy_tables.h, pack 8 MiB Wave-1 and Wave-2
@@ -32,10 +30,6 @@
 (import os.fs_core :as fcore)
 (import crypto :as crypto)
 (import crypto_mldsa :as mldsa)
-
-;; ---------------------------------------------------------------------------
-;; 1. Profile Constants & Binary Helpers
-;; ---------------------------------------------------------------------------
 
 ;; Trust epoch pinned by CAPSTONE-KVM-V1.
 (def- cap-trust-epoch () -> i64 1)
@@ -155,10 +149,6 @@
     (if (not (fx= (len cs) 28))
       (res/Err (cat "expected 28 error codes, got " (str (len cs))))
       (check-error-codes-loop cs))))
-
-;; ---------------------------------------------------------------------------
-;; 2. Certified Policy Builders & Unmodified Peer Validators
-;; ---------------------------------------------------------------------------
 
 ;; Authoritative principal trust map (dom_id -> untrusted) matching Section 2.2.
 (def- cap-domain-untrusted ((include-ai bool) (include-probe bool)) -> (map i64 bool)
@@ -466,10 +456,6 @@
                                        (res/ok-val r-i-mc) (res/ok-val r-i-w2)
                                        (res/ok-val r-i-neg) (res/ok-val r-i-a64))))))))))
 
-;; ---------------------------------------------------------------------------
-;; 3. Deterministic SIG-HYBRID-1 Keys, Signing & Offline Verification
-;; ---------------------------------------------------------------------------
-
 ;; One deterministic hybrid test-anchor keypair (Ed25519 + ML-DSA-65).
 (struct HybridAnchor
   (role i64) (ed-seed str) (ed-pk str) (ml-xi str) (ml-pk str) (key-id str))
@@ -554,10 +540,6 @@
           ((not (equal (sys/os-err-code (res/err-err bad-cnt)) "ERR_SIG"))
            (res/Err (cat "NEG-1(e) expected ERR_SIG, got " (res/err-err bad-cnt))))
           (t (res/Ok t)))))))
-
-;; ---------------------------------------------------------------------------
-;; 4. Region-3 AlienFS Volume Builder & Mount Verifier
-;; ---------------------------------------------------------------------------
 
 ;; Generate a deterministic 24x18 P6 PPM image (1,309 B <= 1,384 B) for sunset.ppm.
 (def- build-sunset-ppm-rows ((y i64) (x i64) (sb !strbuf)) -> str
@@ -690,10 +672,6 @@
                     (l3 (collect-space-lines 3 (fwire/os-fs-sort-i64 (map-keys (fwire/spacestate-entries sp3)))
                                              (fwire/spacestate-entries sp3) nil)))
                (res/Ok (append l1 (append l2 l3)))))))))))
-
-;; ---------------------------------------------------------------------------
-;; 5. SysBundle, AOSU1, AOSSLOT1, AOSC & Variant Packing
-;; ---------------------------------------------------------------------------
 
 ;; Build a canonical AppManifest and SysBundle wire bytes for one certified Ring-3 ELF64 domain.
 (def- build-sysbundle ((app-id str) (disp str) (elf str) (sinks-cap i64) (ipcs (list bc/IpcRequest))
@@ -1337,10 +1315,6 @@
                                        " bundles=" (str (car (res/ok-val r-bs)))
                                        " label=" (bc/releasemanifest-version-label u1)))))))))))))))))
 
-;; ---------------------------------------------------------------------------
-;; 6. C Header Emitter (--emit-policy-header)
-;; ---------------------------------------------------------------------------
-
 ;; Role kind for a Capstone service domain: 1 = TCB_SERVICE, 2 = APP, 3 = HW_DRIVER.
 (def- svc-role-kind ((dom-id i64)) -> i64
   (cond
@@ -1571,8 +1545,6 @@
          "static const struct cap_fs_sealed_row CAP_FS_SEALED[] = {\n" (render-fs-sealed-rows sealed "") "};\n"
          "#define CAP_FS_SEALED_LEN " (str (len sealed)) "u\n\n")))
 
-;; ---- Binary filesystem policy (--emit-fs-policy) ----
-
 ;; Little-endian integer of `n` bytes.
 (def- le-bytes ((v i64) (n i64) (acc str)) -> str
   (if (fx<= n 0) acc (le-bytes (fxshr v 8) (fx- n 1) (cat acc (bytes-byte (fxand v 255))))))
@@ -1767,10 +1739,6 @@
       ((fx< (string-find hdr (render-trust-rows trust-ids trust "") 0) 0)
        (res/Err "policy header CAP_DOMAIN_UNTRUSTED rows mismatch"))
       (t (res/Ok t)))))
-
-;; ---------------------------------------------------------------------------
-;; 7. Self-Test Runner & CLI Entrypoint
-;; ---------------------------------------------------------------------------
 
 ;; Verify Wave-3 5-service, negative-probe 6-service, and NEG-6C cls=2 disk packing round-trips.
 (def- test-w3-pack-roundtrips ((d CapDigests) (anc CapAnchors) (elf str)) -> (res/Result bool str)

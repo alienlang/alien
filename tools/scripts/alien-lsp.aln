@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/alien-lsp.aln -- Zero-dependency Alien language server (LSP 3.17, JSON-RPC 2.0 over stdio)
-;;;
 ;;; Thin imperative shell over the pure lib/devtools/lsp.aln core (framing, JSON-RPC, indexing and every request):
 ;;;   ./tools/scripts/alien-lsp.aln --oneshot-index FILE   index one file (plus compiler diagnostics) as JSON
 ;;;   ./tools/scripts/alien-lsp.aln --replay FILE          answer framed messages read from FILE on stdout
@@ -658,9 +656,7 @@
   --self-test              run the built-in pure, compiler, formatter and live stdio checks
 Environment: ALIEN_BIN, ALIEN_FMT (tool paths), ALIEN_LSP_REPO (repository with lib/ and docs/)")
 
-;; ---------------------------------------------------------------------------
 ;; Self-test
-;; ---------------------------------------------------------------------------
 
 ;; Records one check result as (pass . fail) and prints its line.
 (def- check ((tally (pair i64 i64)) (ok bool) (label str) (detail str)) -> (pair i64 i64) !io

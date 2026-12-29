@@ -39,7 +39,6 @@
 (def- xav-sdo-any-pfx-p ((s str) (ps xai-str-list)) -> bool
   (cond ((null ps) nil) ((xav-str-starts-with-p s (car ps)) t) (t (xav-sdo-any-pfx-p s (cdr ps)))))
 
-;;; ---- ELF64 ----
 ;;; A decoded section is `#(name type flags off size link info align entsize)`; a symbol `#(name info other shndx value size)`.
 
 ;; Decode `n` raw ELF64 section headers starting at `shoff`.
@@ -105,8 +104,6 @@
           (cons (vec (xav-sdo-cstr-lim s (fx+ stro no) (fx+ stro strsz)) (at s (fx+ p 4)) (at s (fx+ p 5))
                      (xav-sdo-le s (fx+ p 6) 2) (xav-sdo-le s (fx+ p 8) 8) (xav-sdo-le s (fx+ p 16) 8))
                 acc))))))
-
-;;; ---- Reserved names ----
 
 ;; True when object symbol `s` lies in a namespace of the runtime, the compiler or C, which no leaf may define or import.
 (def xav-sdo-reserved-p ((s str)) -> bool
@@ -369,7 +366,6 @@
 (def- xav-sdo-meta-eo-sm ((eol list) (m map)) -> map
   (if (null eol) m (xav-sdo-meta-eo-sm (cdr eol) (put m (at (car eol) 1) t))))
 
-;;; ---- Leaf Addresses ----
 ;;; On AArch64 `(leaf-addr f)` is an `adrp` + `add` pair, so its relocations alone decide which code runs. They must name the start of `f`:
 ;;; the function symbol of `f` with addend 0, or in ELF also the code section symbol with the offset of `f` as the addend. Each pair is
 ;;; bound to its MIR instruction in the same ordered sequence as the static references, under the label `leaf:f`. x86-64 encodes the
@@ -743,7 +739,6 @@
                  (let ((ce (xav-sdo-counts (map-keys rows) cnt (at r 0) (if x64 1 2))))
                    (if (not (equal ce "")) ce (xav-sdo-seq-ok seq (xav-sdo-order-sites (at r 2)) 0)))))))))))
 
-;;; ---- ARM64 Mach-O64 ----
 ;;; A decoded section is `#(sectname segname addr size offset align reloff nreloc flags)`.
 
 ;; Decode `n` Mach-O section_64 headers starting at `p`, validating file/reloc bounds and `align <= 12`.
@@ -1065,8 +1060,6 @@
 (def xav-sd-pow2-pub ((k i64)) -> any (xav-sdo-pow2 k 1))
 ;; Multiply `acc` by two `k` times.
 (def- xav-sdo-pow2 ((k i64) acc) -> any (if (fx<= k 0) acc (xav-sdo-pow2 (fx- k 1) (* acc 2))))
-
-;;; ---- Pure-MIR A-CSP provenance transfer, O(N) snapshot & exact `l.loadx`/guard binding ----
 
 ;; Key-value intersection of two maps `a` and `b` using structural `equal`.
 (def xav-a64-csp-mir-map-eq-join ((a map) (b map)) -> map
@@ -1511,9 +1504,7 @@
             (if (xav-a64-csp-fv-cand-ok-p v cfg smap own lbl-blk dr-ancs af c) (put m2 (nth 0 c) 'tag0) m2))
           m0 cands))))))
 
-;;; ============================================================================
 ;;; Typed Alien-S Cross-Module `extern-leaf` Helpers (Allowlist, x86-64 XMM Liveness, Stack & AArch64 .rodata)
-;;; ============================================================================
 
 ;; Unpack `--allow-extern-leaf` entry value `v` into GPR count (`-1..16`), FP-return flag, and FP arg count (`-1..8`).
 (def xav-ext-val-ngpr ((v i64)) -> i64 (fx- (fxand v 255) 1))
@@ -2940,9 +2931,5 @@
         (lf (xav-t2-a64-rmv-raw-into-lf mir-fns lmod (xav-a64-gc-add-fixvecs mir-fns lmod rp))))
     (xav-a64-gc-verify-mod-loop mir-fns cfgm strict-noalloc ln lf ap cf)))
 
-;; Verify R1-R4 GC-root value-kind invariants across all AArch64 MIR functions in `mir-fns`.
-(def xav-a64-gc-r14-verify-mod ((mir-fns list) lmod (cfgm map) (strict-noalloc xai-str-set)) -> (values bool str)
-  (bind (ap rp cf) (xav-a64-gc-mir-fix-mod mir-fns lmod cfgm strict-noalloc)
-    (xav-a64-gc-r14-verify-mod-fix mir-fns lmod cfgm strict-noalloc ap rp cf)))
 
 ;; (`xav-a64-st-drop-slot-from-ld` and Wave B3 FP/SIMD + ISR audits live in `tools/ir_verify/xa_irv_wasm_fs_br.aln`.)

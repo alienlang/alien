@@ -1,5 +1,3 @@
-;;; xa_render_cpp_prelude.aln -- Selective C++20 runtime prelude, includes and program assembly
-;;;
 ;;; The C++20 output is a readable view, not a second backend. These differences from native Alien remain for string
 ;;; builders and `unwind-protect`:
 ;;; - An untyped value passed where a builder operation needs an integer goes through `AlVal`'s `int64_t` conversion:
@@ -1469,4 +1467,3 @@
                              (cat banner incs full)))))
                (vec out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out)))))))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))
-

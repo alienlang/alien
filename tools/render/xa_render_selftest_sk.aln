@@ -1,5 +1,3 @@
-;;; xa_render_selftest_sk.aln -- Built-in self-tests for Swift (--lang swift) and Kotlin (--lang kotlin/kt)
-
 ;; Skip a double-quoted string literal in Swift/Kotlin source, handling backslash escapes.
 (def- xar-st-sk-skip-str ((s str) (i i64) (n i64)) -> i64
   (cond

@@ -1,7 +1,4 @@
-
-;; ---------------------------------------------------------------------------
 ;; Exported Standalone Entrypoint (xa-cli-main)
-;; ---------------------------------------------------------------------------
 
 ;; Exported standalone alien-run entrypoint: parse options, resolve toolchain, and dispatch run or self-test.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

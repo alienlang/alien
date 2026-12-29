@@ -1,18 +1,12 @@
-;;; tools/ir_verify/xa_irv_validators.aln -- Native Pure-Alien H2 Translation Validators
 ;;;   1. `--check-alloc`: Standalone Relocation-Aware Rideau-Leroy Register Allocation Validator
 ;;;      (3-tier register classification, global P1 `.derived` provenance + backward liveness,
 ;;;       universal `.tcSlot` write boundary, Kildall synthesizer + fail-closed verifier).
 ;;;   2. `--check-reshape`: Same-IR Origin-Map + Stuttering-Rank CFG Reshaping Validator
 ;;;      (shared `dataEnv`, typed callable interfaces, pure hash-consed `SymDag` vs ordered
 ;;;       stateful `occProj(k, j)`, unified non-vacuous `.stay`/`.step` edge judgment).
-;;;
 ;;; Strictly pure-by-default (`ZERO defvar, ZERO setq, ZERO while`, every fn <= 150 LOC).
 ;;; Clean-room architecture inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0) and Rideau & Leroy (CC 2010).
-
-;;; ============================================================================
-;;; Section A: Shared S-Expression, List, Set & Map Helpers (`xav-v-*`)
-;;; ============================================================================
 
 ;; Return `(ok . msg)` failure pair.
 (def- xav-v-fail ((msg str)) -> (pair bool str) (cons nil msg))
@@ -87,10 +81,6 @@
               (if (and (pairp forms) (null (cdr forms)))
                 (cons t (car forms))
                 (cons nil (cat "expected exactly 1 top-level form in " path))))))))))
-
-;;; ============================================================================
-;;; Section B: H2-A Standalone Rideau-Leroy Register Allocation Validator
-;;; ============================================================================
 
 ;; Fixed kernel TargetAbiGc constants for x86-64 and AArch64 (Section 3.1.2).
 (def- xav-alloc-abi ((arch sym))
@@ -2084,12 +2074,6 @@
 (def xav-check-alloc-pair-file-arch ((path str) req-arch) -> (pair bool str) (!fs-ro !try)
   (let ((rd (xav-v-read-sexp path)))
     (if (null (car rd)) (xav-v-fail (str (cdr rd))) (xav-check-alloc-pair-form-arch (cdr rd) req-arch))))
-(def xav-check-alloc-pair-file ((path str)) -> (pair bool str) (!fs-ro !try)
-  (xav-check-alloc-pair-file-arch path nil))
-
-;;; ============================================================================
-;;; Section C: H2-B Same-IR Origin-Map + Stuttering-Rank CFG Validator
-;;; ============================================================================
 
 ;; Hash-cons pure expression key into SymDag `#(key->id id->key next-id const-map)`, maintaining `const-map` incrementally in O(1)!
 (def- xav-rsh-intern (dag key)

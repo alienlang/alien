@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100/H100/B300 ML/RecSys/Tabular/GBDT SVGs.
-;;;
 ;;; Emits up to 88 responsive Light/Dark panel SVGs under docs/assets/bench/ml/ (ml-recsys-* in ml/recsys/,
 ;;; ml-tabular-* in ml/tabular/, and the rest directly in ml/; write mode creates those dirs on fresh --root runs):
 ;;;   - ml-recsys-{1..4} (8, 386x416) from bench/ml/results/results_a100_recsys.json

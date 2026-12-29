@@ -34,7 +34,6 @@
 (type xrt-res-map (map i64 xrt-job-res))
 ;; Immutable runner configuration map.
 (type xrt-cfg (map str any))
-;;; ---- Section 1: Low-Level I/O, Output, Path & Environment Helpers ----
 ;; Convert a dynamic sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
 (def xrt-as-cmd-res ((r (vec any))) -> xrt-cmd-res
   (vec (at r 0) (at r 1) (at r 2)))
@@ -247,10 +246,6 @@
          "env-jobs" env-jobs
          "has-omp-env" has-omp-env)))
 
-;;; ============================================================================
-;;; Section 2: CLI Option Parsing & Strict Jobs Validation
-;;; ============================================================================
-
 ;; Declare CLI option specs parsed by cli (keeping jobs as string for strict 1..9999 validation).
 (def xrt-cli-specs ()
   (list (list "jobs" 'str "-j" nil "Max parallel jobs (1..9999; default auto 1..8)")
@@ -332,9 +327,6 @@
       ((> n 8) 8)
       (t n))))
 
-;; Auto-detect default parallel job count honoring process CPU affinity (falling back to sh/nproc), clamped to 1..8.
-(def xrt-detect-jobs () (!fs-ro !exec !try)
-  (xrt-detect-jobs-with nil))
 
 ;; Clamp a parallel worker count to the 1..16 range accepted by Alien tool --jobs flags.
 (def xrt-cap16 (n)
@@ -353,10 +345,6 @@
 ;; Recognize a supported subcommand before probing the toolchain.
 (def xrt-valid-cmd-p (cmd)
   (pairp (member cmd (list "deps" "test" "quick" "web" "surface" "examples" "verify" "all" "fuzz" "list-jobs" "summary-selftest"))))
-
-;;; ============================================================================
-;;; Section 3: Dependency Preflight (`deps`)
-;;; ============================================================================
 
 ;; System-path optional tools probed strictly via sh/sys-which.
 (def xrt-sys-tools ()
@@ -433,10 +421,6 @@
                           (string-join missing " ")
                           " (not optional tools; nothing was verified)"))
           1)))))
-
-;;; ============================================================================
-;;; Section 4: Runner State, Step Accounting & Honest Summary
-;;; ============================================================================
 
 ;; Construct a fresh immutable runner state #(fails-rev skipped-rev skiplines-rev capture-p captured-rev).
 (def xrt-new-state ((capture-p bool)) -> xrt-state
@@ -581,10 +565,6 @@
       (t
        (let ((st3 (xrt-emit-line st2 "all steps passed (0 checks skipped)")))
          (cons 0 st3))))))
-
-;;; ============================================================================
-;;; Section 5: Pure Alien Helper Checks (dup_defs, stage0_map, stage0_vm, atomicity)
-;;; ============================================================================
 
 ;; Whitelist of intentionally allowed duplicate top-level definitions (currently empty).
 (def xrt-dup-defs-allow () nil)
@@ -1086,10 +1066,6 @@
             (if rm-ok r (vec (if (fx= (at r 0) 0) 1 (at r 0)) (at r 1) (cat (at r 2) rm-err))))
           (vec 1 "" (cat "assemble-atomicity: " (str (at tr 1)) "\n" rm-err)))))))
 
-;;; ============================================================================
-;;; Section 6: Dual-Path Script Resolution & Example / Verification Helpers
-;;; ============================================================================
-
 ;; Import roots of a test in a tests/multi_target/ or tests/compiler/ subfolder, whose shared helpers stay in the parent,
 ;; and of the test hygiene gate, which imports the ACR fixture registry.
 (def- xrt-test-lib-dirs ((aln-rel str)) -> xrt-str-list
@@ -1256,10 +1232,6 @@
                (vec 1 (xrt-combine-output (at r2 1) (at r3 1)) "TCP actor exchange returned an unexpected result"))
               (t (vec 0 (xrt-combine-output (at r1 1) (at r2 1))
                       (xrt-combine-output (at r1 2) (at r2 2)))))))))))
-
-;;; ============================================================================
-;;; Section 7: Unified Job Dispatch & Native OS-Thread Parallel Wave Runner
-;;; ============================================================================
 
 ;; Construct a tagged job spec vector #(kind label log-save payload).
 (def xrt-mk-job ((kind sym) (label str) (log-save str) payload) -> xrt-job
@@ -1557,10 +1529,6 @@
             (results (sh/run-parallel mj specs)))
        (xrt-record-sh-results st jobs results)))
     (t (xrt-run-wave-actors st max-jobs jobs))))
-
-;;; ============================================================================
-;;; Section 8: Suite Construction & Command Runners (test, examples, verify, all, fuzz)
-;;; ============================================================================
 
 ;; Tail-recursively prepend elements of `xs` onto `acc` in reverse order.
 (def- xrt-rev-onto (xs acc) (if (null xs) acc (xrt-rev-onto (cdr xs) (cons (car xs) acc))))
@@ -2506,10 +2474,6 @@
              (st (xrt-run-serial-step (xrt-new-state nil) job)))
         (car (xrt-summary st))))))
 
-;;; ============================================================================
-;;; Section 9: Self-Test Suite (`summary-selftest`)
-;;; ============================================================================
-
 ;; Scan lines to test whether any line equals exact-str.
 (def xrt-has-exact-line-p (lines exact-str)
   (cond
@@ -2904,9 +2868,6 @@
               0)
             1))))))
 
-;;; ============================================================================
-;;; Section 10: Exported Standalone Entrypoint (`xa-cli-main`)
-;;; ============================================================================
 ;; Standalone entrypoint supporting both build/alien-run invocation and native ELF64 compilation.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((argv (sys-argv))

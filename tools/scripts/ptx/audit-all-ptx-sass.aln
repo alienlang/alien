@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/ptx/audit-all-ptx-sass.aln -- PTX/SASS register, spill, occupancy, and hazard auditor for Alien-ML
-;;;
 ;;; Discovers every built-in PTX module across ext/ml/ (both static C arrays and
 ;;; dynamically generated paged-attention / quantized KV decode variants), assembles
 ;;; each with ptxas -arch=sm_80 -v and -arch=sm_90 -v (or higher declared .target),
@@ -14,9 +12,7 @@
 (import fs_safe :as fs-safe)
 (import ptx_common :as pc)
 
-;; ===========================================================================
 ;; Character & Token Helpers
-;; ===========================================================================
 
 ;; Returns t iff byte b is ASCII whitespace (space, HTAB, LF, VT, FF, CR).
 (def- ws-p ((b i64)) -> bool
@@ -98,9 +94,7 @@
 (def- list->vec ((xs (list any))) -> (vec any)
   (fill-vec-loop (vec-make (length xs) nil) xs 0))
 
-;; ===========================================================================
 ;; Tool Discovery
-;; ===========================================================================
 
 ;; Returns t iff path is an existing executable regular file.
 (def- exe-file-p ((p (? str))) -> bool !fs-ro
@@ -127,9 +121,7 @@
                         "/usr/local/cuda-13.0/bin/ptxas")))
       (cons 'ok (probe-ptxas-list cands)))))
 
-;; ===========================================================================
 ;; Module Discovery & Decode-Variant Inventory Check
-;; ===========================================================================
 
 ;; Counts discovered modules whose header equals hdr and whose id starts with prefix pfx.
 (def- count-mod-prefix ((mods (list (tuple str str str))) (hdr str) (pfx str) (acc i64)) -> i64
@@ -297,9 +289,7 @@
          (gen-mods (discover-generated-ptx-overlays ext-ml-dir cc-bin)))
     (append static-mods gen-mods)))
 
-;; ===========================================================================
 ;; PTX Entry Splitting & Target Detection
-;; ===========================================================================
 
 ;; Walks backwards from pos skipping horizontal whitespace [ \t]* and returns the start index.
 (def- back-hws ((text str) (pos i64)) -> i64
@@ -406,9 +396,7 @@
          (high (if (fx>= major 90) (cat "sm_" (str major) suf) "sm_90")))
     (cons low high)))
 
-;; ===========================================================================
 ;; A100 SM 8.0 Occupancy & Static Hazard Scanner
-;; ===========================================================================
 
 ;; Rounds 100.0 * k / 64.0 to 2 decimal places using exact banker's rounding (matching Python round(x, 2)).
 (def- occ-pct-from-warps ((warps i64)) -> f64
@@ -633,9 +621,7 @@
          "u32_addr_samples" (list->vec (take-n hits 3 nil))
          "hazards" h2)))
 
-;; ===========================================================================
 ;; ptxas -v Output Parser
-;; ===========================================================================
 
 ;; Creates a zero-initialized per-kernel ptxas resource statistics map.
 (def- empty-kstats () -> (map str i64)
@@ -819,9 +805,7 @@
               (map "ok" nil "returncode" 0 "error" dev-err "kernels" kernels)
               (map "ok" t "returncode" 0 "error" "" "kernels" kernels))))))))
 
-;; ===========================================================================
 ;; Parallel Assembly & Row Building
-;; ===========================================================================
 
 ;; Stages all module PTX files into td and builds two ptxas job specs (low & high arch) per module.
 (def- stage-ptxas-jobs ((ptxas-bin str) (mods (list (tuple str str str))) (td str) (idx i64) (acc (list any)))
@@ -939,9 +923,7 @@
              (res-map (index-ptxas-results raw-res (make-map))))
         (collect-audit-rows mods res-map 0 nil nil)))))
 
-;; ===========================================================================
 ;; Summary, Printing & Report Generation
-;; ===========================================================================
 
 ;; Returns t iff any flag string in fs starts with prefix.
 (def- any-flag-prefix-p ((fs (list str)) (pfx str)) -> bool
@@ -1176,9 +1158,7 @@
                  t)))
     (if (and ok-j ok-m) 0 1)))
 
-;; ===========================================================================
 ;; Discover-Only Mode & CLI Entrypoint
-;; ===========================================================================
 
 ;; Runs static-only discovery and hazard scanning without ptxas (for --discover-only).
 (def- run-discover-only-loop ((mods (list (tuple str str str))) (nk i64) (nu32 i64) (nsc i64))

@@ -1,4 +1,3 @@
-;;; xa_lean_alien_s_emit.aln -- Pure Typed Alien-S -> Lean 4 expression emitter, MutState & call-leaf writeback
 ;;; Pure --caps none module (< 1,000 LOC, every def <= 150 LOC).
 
 ;; Converts a validated Alien-S leaf, struct, or field name into its readable Lean 4 definition identifier.
@@ -62,9 +61,6 @@
     nil
     (xal-as-ident-used-loop nm (len nm) src (len src) 0 nil)))
 
-;; Returns `nm` if used in `body`, else `"_"` so `lean -DwarningAsError=true` emits zero unused-variable warnings.
-(def xal-as-blank-unused ((nm str) (body str)) -> str
-  (if (xal-as-ident-used-p nm body) nm "_"))
 
 ;; Tail-recursively formats a right-nested Lean type tuple into `sb` in O(M) time (UTF-8 `x` = bytes 195 151).
 (def- xal-as-tuple-type-sb ((tys (list str)) (opens i64) (sb !strbuf)) -> str

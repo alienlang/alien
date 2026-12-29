@@ -1,10 +1,7 @@
 #!/usr/bin/env alien-run
-;;; tools/aln/aln_scorecard_report.aln -- Generic OSS benchmark scorecard report generator
-;;;
 ;;; Normalizes one or more JSON benchmark input files into a unified Markdown scorecard and
 ;;; normalized JSON report with latency, QPS, baseline speedup, HBM bandwidth, parity metrics,
 ;;; and fail-closed per-row gates.
-;;;
 ;;; Usage:
 ;;;   aln_scorecard_report [--in=FILE ...] [FILE ...]
 ;;;                        [--out-md=FILE] [--out-json=FILE]
@@ -13,12 +10,10 @@
 ;;;                        [--max-p95-ms=F64] [--max-p99-ms=F64]
 ;;;                        [--min-qps=F64] [--min-hbm-pct=F64] [--min-hbm-gbs=F64]
 ;;;                        [--quiet] [--help]
-;;;
 ;;; Native POSIX Exit Codes (via top-level xa-cli-main):
 ;;;   0 -- Valid input(s), outputs written, overall_status == "PASS" (or --help).
 ;;;   1 -- Valid input(s), outputs written, overall_status == "FAIL" (gate failure).
 ;;;   2 -- Invalid CLI args, unreadable input, malformed JSON/schema, write failure, or internal error.
-;;;
 ;;; Input JSON Schema (schema_version: 1, strictly generic OSS):
 ;;;   Each input file may be one of three top-level shapes:
 ;;;     1. Suite object:
@@ -29,7 +24,6 @@
 ;;;            "gates": { ... }, "rows": [ ... ] }   ("cells" accepted if "rows" absent)
 ;;;     2. Single-row object: { "id": "...", "p50_ms": ..., ... }
 ;;;     3. Array of row objects: [ { "id": "...", ... }, ... ]
-;;;
 ;;;   Per-row fields:
 ;;;     - Identity: id (or name, required non-empty str), optional group, dtype, batch_size, status
 ;;;     - Latency (normalized to ms): p50_ms | latency_ms | median_ms (or *_us / 1000),
@@ -50,7 +44,6 @@
 ;;;       max_abs_err, max_rel_err, min_cosine, min_speedup, max_p50_ms, max_p95_ms,
 ;;;       max_p99_ms, min_qps, min_hbm_pct, min_hbm_gbs, max_errors (int, default 0),
 ;;;       tie_pct (f64, default 3.0; 0.0 classifies exact 1.0x as tie).
-;;;
 ;;; Normalized Output JSON Schema (--out-json, schema_version: 1):
 ;;;   { "schema_version": 1, "tool": "aln_scorecard_report", "suite": ..., "title": ...,
 ;;;     "baseline_name": ..., "candidate_name": ..., "overall_status": "PASS"|"FAIL",
@@ -71,9 +64,7 @@
 (import sjson :as j)
 (import str :as s)
 
-;; ---------------------------------------------------------------------------
 ;; Section 1: Data structures
-;; ---------------------------------------------------------------------------
 
 ;; Gate thresholds merged from defaults, file gates, CLI overrides, and row gates.
 (struct GateCfg
@@ -186,9 +177,7 @@
   (quiet bool)
   (cli-gates (map str any)))
 
-;; ---------------------------------------------------------------------------
 ;; Section 2: Pure numeric, collection, and fail-closed JSON extractors
-;; ---------------------------------------------------------------------------
 
 ;; Tests whether an f64 value is finite (neither NaN nor +/-inf).
 (def- f64-finite-p ((x f64)) -> bool
@@ -370,9 +359,7 @@
     ((eq (car r) 'bad) (vec nil (cons (str (cdr r)) reasons)))
     (t (vec nil reasons))))
 
-;; ---------------------------------------------------------------------------
 ;; Section 3: Gate configuration defaults, parsing, and merging
-;; ---------------------------------------------------------------------------
 
 ;; Returns fail-closed default gate configuration (parity required, zero errors, 3% tie band).
 (def- default-gates () -> GateCfg
@@ -468,9 +455,7 @@
                             (at me 0) tie-val)))
     (vec cfg (reverse (at tp 1)))))
 
-;; ---------------------------------------------------------------------------
 ;; Section 4: Per-row normalization (latency, QPS, speedup, HBM, parity)
-;; ---------------------------------------------------------------------------
 
 ;; Normalizes row latency fields (ms or us, flat or under latency object) and enforces p50 <= p95 <= p99.
 (def- norm-latency ((row (map str any)) (lat-obj any) (reasons (list str))) -> (tuple LatencyNorm (list str))
@@ -672,9 +657,7 @@
          (r1 (add-reason (at t5 1) cos-bad "invalid_cosine_range")))
     (vec (make-paritynorm (at t1 0) (at t2 0) (at t3 0) (if cos-bad nil cosv) (at t5 0)) r1)))
 
-;; ---------------------------------------------------------------------------
 ;; Section 5: Fail-closed per-row gate evaluation
-;; ---------------------------------------------------------------------------
 
 ;; Checks a ceiling gate (val must be present and <= limit) when limit is active.
 (def- check-ceil ((val (? f64)) (lim (? f64)) (name str) (reasons (list str))) -> (list str)
@@ -810,9 +793,7 @@
     (let* ((res (process-one-row (car raws) idx file-gates hw-peak seen)))
       (process-rows-loop (cdr raws) (fx+ idx 1) file-gates hw-peak (at res 1) (cons (at res 0) acc)))))
 
-;; ---------------------------------------------------------------------------
 ;; Section 6: Input file ingestion, multi-file merge, and summary aggregation
-;; ---------------------------------------------------------------------------
 
 ;; Extracts the positive HBM peak bandwidth (GB/s) from a hardware object, or returns an error.
 (def- extract-hw-peak ((hw (map str any))) -> (pair sym any)
@@ -1016,9 +997,7 @@
                       (fx= (summaryreport-failed-rows summary) 0))))
         (cons 'ok (make-scorecardreport m1 inputs ok summary rows))))))
 
-;; ---------------------------------------------------------------------------
 ;; Section 7: Normalized JSON serialization
-;; ---------------------------------------------------------------------------
 
 ;; Encodes one evaluated RowReport into a JSON-ready map.
 (def- row->jmap ((r RowReport)) -> (map str any)
@@ -1101,9 +1080,7 @@
                     "rows" (list->jvec (rows->jmaps (scorecardreport-rows rep) nil)))))
     (cat (j/encode-pretty root) "\n")))
 
-;; ---------------------------------------------------------------------------
 ;; Section 8: Strictly ASCII Markdown scorecard rendering
-;; ---------------------------------------------------------------------------
 
 ;; True for ASCII bytes that open Markdown links, code spans, raw HTML, or table cells (backslash, backtick, angle
 ;; brackets, square brackets, pipe), which untrusted text must escape outside code spans.
@@ -1275,9 +1252,7 @@
                          (list "" "*QPS marked with `*` was derived from batch_size and primary latency.*")))))
     (cat (string-join (append hdr row-lines tail) "\n") "\n")))
 
-;; ---------------------------------------------------------------------------
 ;; Section 9: CLI specification, I/O shell, and native entrypoint
-;; ---------------------------------------------------------------------------
 
 ;; Declares all supported CLI flags for lib/cli parsing and usage formatting.
 (def- cli-specs () -> (list any)

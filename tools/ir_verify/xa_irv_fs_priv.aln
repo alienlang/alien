@@ -9,9 +9,7 @@
 
 (import elf_checked :as elfc)
 
-;;; ============================================================================
 ;;; 1. x86-64 Privileged Opcodes 421..439 & Factored MIR-Step Helpers
-;;; ============================================================================
 
 ;; True when x86-64 MIR opcode `op` is a privileged opcode (`421..439`).
 (def xav-amir-p3-priv-op-p ((op i64)) -> bool (and (fx>= op 421) (fx<= op 439)))
@@ -320,9 +318,7 @@
          (fxand cd1a (fxxor (fxshl hit 21) -1))
          cd1a)))))
 
-;;; ============================================================================
 ;;; 2. x86-64 hw-isr & fpu-state-transfer Verification
-;;; ============================================================================
 
 ;; Strip `"xfn:"` prefix from canonical MIR function name `fn-name` to recover raw label stem.
 (def- xav-s3-raw-fn-stem ((fn-name str)) -> str
@@ -1084,9 +1080,7 @@
             (bind (err nwl s1) (xav-hw-frame-cfg-loop ivec fprev n lmap fn-name rw-lim fn-map (put (map) 0 st0) (list 0) (cdr fwl) seen)
               (if (not (null err)) err (xav-hw-frame-wl nwl fn-map s1)))))))))
 
-;;; ============================================================================
 ;;; 2b. (attrs fpu-state-transfer) Authenticated Hardware-Guard & Source-Pattern Verifier
-;;; ============================================================================
 
 ;; Audit an `(attrs fpu-state-transfer)` (`'fpu-xfer`) leaf: strictly call-free, zero FP/SIMD, zero `rep movs/stos`,
 ;; zero Ring-3 `426`/`427`, zero indirect `59`/`60`, and zero external `5`/`6`/`7`/`8` tail jumps.
@@ -1154,13 +1148,9 @@
     ((equal cc "s") "ns") ((equal cc "ns") "s")
     (t "")))
 
-;;; ============================================================================
 ;;; 2c. Symbolic Engine for FPU State Transfer & FP-Environment Obligations (D1 Provenance, D2)
-;;; ============================================================================
-;;;
 ;;; One forward dataflow over symbolic values serves every x86-64 and AArch64 transfer check. Facts belong to values, not
 ;;; to registers, so a copy, a spill or a later register write can neither lose a fact nor leave a stale one behind.
-;;;
 ;;; Values: an integer; `(id . off)` = value `id` plus a constant; `(and v . mask)`; `(and2 v . w)`; `(not . v)`;
 ;;; `(shl . v)` and `(shr . v)` by 32; `(or . vs)`; nil = unknown and possibly a frame address.
 ;;; Ids: `"aK"` incoming ABI word K (word K+1 is the byte length when word K is a slice base); `"eR"` incoming register R;
@@ -1291,7 +1281,6 @@
 (def- xav-sy-sum (v (k i64)) -> any
   (let ((s (xav-sy-plus v k))) (if (and (null s) (or (fixnump v) (xav-sy-p v))) 'x s)))
 
-;; ---- Constructors: a composite value, or 'x when the result has no symbolic form ----
 (def- xav-sy-lit-p (v) -> bool (or (xav-sy-p v) (and (pairp v) (eq (car v) 'not))))
 (def- xav-sy-and (a b) -> any
   (cond ((and (fixnump a) (fixnump b)) (fxand a b)) ((fixnump a) (xav-sy-and b a))
@@ -1314,7 +1303,6 @@
   (let* ((vw (xav-sy-view st ctx a)) (ub (at vw 4)))
     (cond ((null a) 'x) ((and (fixnump ub) (fx<= ub 4294967295)) a) ((pairp (at vw 17)) (xav-sy-lo st ctx (at vw 17))) ((fixnump a) (fxand a 4294967295)) (t (xav-sy-and a 4294967295)))))
 
-;; ---- State updates ----
 (def- xav-sy-map-drop ((ks list) (m map) f (acc map)) -> map
   (if (null ks) acc (xav-sy-map-drop (cdr ks) m f (if (funcall f (car ks) (get m (car ks))) acc (put acc (car ks) (get m (car ks)))))))
 (def- xav-sy-drop ((m map) f) -> map (if (fx= (map-len m) 0) m (xav-sy-map-drop (map-keys m) m f (map))))
@@ -1379,7 +1367,6 @@
   (cond ((or (fx= m 0) (fx> r 31)) t) ((and (not (fx= (fxand m 1) 0)) (not (xav-sy-nf st (xav-sy-reg st r)))) nil)
         (t (xav-sy-nf-mask st (fxshr m 1) (fx+ r 1)))))
 
-;; ---- Memory ----
 (def- xav-sy-esc-ov-p (es (k i64) (w i64)) -> bool
   (cond ((not (pairp es)) nil) ((and (fx< k (cdr (car es))) (fx< (car (car es)) (fx+ k w))) t) (t (xav-sy-esc-ov-p (cdr es) k w))))
 (def- xav-sy-far () -> i64 1099511627776)
@@ -1495,7 +1482,6 @@
     (let ((e (get-or (at st 1) (fx+ so j) nil)) (nx (get-or (at st 1) (fx+ so (fx+ j 8)) nil)))
       (xav-sy-call-stk (if (and (pairp e) (xav-sy-p (car e)) (equal (car (car e)) "F")) (xav-sy-escape st (car e) (if (pairp nx) (car nx) nil)) st) so (fx+ j 8)))))
 
-;; ---- Branch refinement ----
 (def- xav-sy-xcr-ok-p ((st vec) x) -> bool (or (xav-sy-is x "X0") (and (xav-sy-is x "W1") (xav-sy-mem-p 0 (at (xav-sy-rec st "W1") 1)))))
 (def- xav-sy-mxm-ok-p ((st vec) x) -> bool (or (xav-sy-is x "MX") (and (xav-sy-is x "W4") (xav-sy-mem-p 0 (at (xav-sy-rec st "W4") 1)))))
 ;; Record memory fact `tag` for the word that value `id` was loaded from, when that memory is unchanged since.
@@ -1631,7 +1617,6 @@
 (def- xav-sy-fl (k a b) -> any (if (or (null a) (null b) (eq a 'x) (eq b 'x)) nil (cons k (cons a b))))
 (def- xav-sy-cmp (a b) -> any (xav-sy-fl 'cmp a b))
 
-;; ---- Control-flow joins ----
 ;; Values that differ at label J merge into `"jJ.L"`, one per distinct pair of incoming values, so registers that agree on
 ;; every path still agree. Ids of the previous visit are renamed first: a loop must not equate two iterations.
 (def- xav-sy-ren (v (pfx str)) -> any
@@ -1799,7 +1784,6 @@
              (xav-sy-mj-lds (at (cdr tr) 1) (at (cdr tr) 1) a b (xav-sy-drop (at a 11) (lambda (k e) (or (xav-str-starts-with-p k pfx) (not (equal (get-or (at b 11) k nil) e))))))
              (map-merge (at a 12) (at b 12)) (xav-sy-inter (at a 13) (at b 13) nil))))))
 
-;; ---- x86-64 transfer rules ----
 ;; Known contents of the word at `v + k`: `z` = eight zero bytes, `xs` = no bit outside XCR0, `mx` = an MXCSR the CPU accepts.
 (def- xav-sy-word-p ((st vec) (ctx vec) v (k i64) tag) -> bool
   (let* ((mf (xav-sy-mf-at st v)) (e (if (equal (car v) "F") (get-or (at st 1) (fx+ (cdr v) k) nil) nil)) (sv (if (pairp e) (car e) nil))
@@ -1983,7 +1967,6 @@
              (let ((s2 (xav-sy-fresh-mask s1 ctx i wm 0 (if ld (and (xav-sy-nf st (xav-sy-reg st lb)) (or (not lsib) (xav-sy-nf st (xav-sy-reg st lix)))) (xav-sy-nf-mask st rm 0)))))
                (if (or (xav-fpx-keep-flags-p op) (xav-s3-flag-pres-op-p op)) s2 (vec-set s2 3 nil))))))))))
 
-;; ---- Driver ----
 ;; Walk from label index `i` until control leaves the straight line; `(values err outs steps)` with `outs` the reached
 ;; `(label-index . state)` edges.
 (def- xav-sy-walk ((ctx vec) (i0 i64) (i i64) (st vec) (outs list) (steps i64)) -> (values (? str) list i64)
@@ -2124,9 +2107,7 @@
 (def- xav-fpu-xfer-precond-scan ((fent list) (xs list) (fn-name str) (rows map)) -> (? str)
   (xav-fpu-xfer-precond-scan-ex fent xs fn-name 's36 rows (map)))
 
-;;; ============================================================================
 ;;; 6. Helpers for Obligation D1 (48-bit CFG Profile-Pointer Masks)
-;;; ============================================================================
 
 ;; 48-bit packed D1 profile-pointer bitmasks: bits 0..15=mask, 16..31=size, 32..47=mxcsr.
 (def xav-s38d-pm-any ((pm i64)) -> i64

@@ -1,6 +1,3 @@
-;;; ============================================================================
-;;; Section 8: AIR-H / AIR-L CFG, SSA Dominance & Rule P1 GC-Root Verifier
-;;; ============================================================================
 ;; Normalize symbol/string identifier to lowercase string (nil for non-ident)
 (def xav-air-id (x)
   (cond
@@ -919,7 +916,6 @@
 (def xav-air-count-ptr-vals ((val-ty xai-str-str-map)) -> i64
   (map-fold (lambda ((acc i64) _k v) -> i64 (if (equal v "ptr") (fx+ acc 1) acc)) 0 val-ty))
 
-;;; ---- AIR type discipline behind Rule P1 ----
 ;;; The P1 dataflow trusts every SSA value's declared type, so this independent pass mirrors the per-op typing of
 ;;; src/air/xa_air.aln (xa-air-v-check-inst-typing, xa-air-v-check-tc-op, xa-air-v-check-term-struct) for unprivileged
 ;;; modules, the only kind alien-ir-verify accepts (as xa-air-verify-str), and adds the provenance rules that keep a
@@ -1730,7 +1726,6 @@
                     (equal ty (xav-air-opnd-ty (xav-air-nth-opnd args 2) val-ty)))
              nil "v.sdot requires matching i8x16 or i16x8 operands"))))))
 
-
 ;; True when canonical AIR type string `ty` is a 32-byte integer vector (`i8x32`, `i16x16`, `i32x8`, `i64x4`).
 (def- xav-air-ivec32-p (ty) -> bool
   (and (stringp ty) (or (equal ty "vec:i8:32") (equal ty "vec:i16:16") (equal ty "vec:i32:8") (equal ty "vec:i64:4"))))
@@ -1990,7 +1985,7 @@
     (t (xav-air-ptr-opnds-err op args (cdr xs) val-ty (fx+ i 1)))))
 
 ;; Ops that may define a raw ptr destination: l.addr, l.alloc and l.alloc.fill (the privileged producers never
-;; verify) and a select or refine of ptrs (each typed above). No call may: xav-air-fn-sig-err bars ptr results.
+;; verify) and a select or refine of ptrs (each typed above). No call may: xav-air-fn-sig-err-opts bars ptr results.
 (def xav-air-ptr-dst-ok-p ((op str) (ffi-i2p-p bool) (priv-p bool)) -> bool
   (or (equal op "l.addr") (equal op "l.alloc") (equal op "l.alloc.fill") (equal op "l.select") (equal op "h.refine") ffi-i2p-p
       (and priv-p (or (equal op "l.alloca") (equal op "l.i64.to.ptr") (equal op "l.ptr.add")))))
@@ -2378,10 +2373,6 @@
     ((and (not priv-p) (equal (car tys) "ptr")) (cat what " cannot be a raw ptr (Rule P1 tracks ptrs within one function only)"))
     (t (xav-air-sig-tys-err-opts (cdr tys) what priv-p))))
 
-;; Error for the first type of `tys` that is invalid or a raw `ptr` (a function boundary is no place for a derived
-;; pointer: closure and runtime calls are untyped), naming the signature part `what`.
-(def xav-air-sig-tys-err ((tys xai-str-list) (what str)) -> (? str)
-  (xav-air-sig-tys-err-opts tys what nil))
 
 ;; Error for the first block whose parameter list holds an invalid AIR type, or nil.
 (def xav-air-blk-params-valid-err ((blks list) (fn-name str)) -> (? str)
@@ -2401,10 +2392,6 @@
                  nil))))
     (if (null e) nil (cat fn-name ": " e))))
 
-;; Signature checks of one function: valid, ptr-free parameter and result types, and a var-results attribute only on
-;; the eight-val result signature the multiple-value protocol pads (xa-air-v-verify-fn-opts).
-(def xav-air-fn-sig-err ((fn-name str) (ptys xai-str-list) (frets xai-str-list) (vr-p bool)) -> (? str)
-  (xav-air-fn-sig-err-opts fn-name ptys frets vr-p nil))
 
 ;; Collect each module function's `(param-types . result-types)` signature, rejecting duplicate function names.
 (def xav-air-collect-sigs ((fns list) (m (map str any))) -> (values bool (map str any) (? str))
@@ -2634,10 +2621,6 @@
         (values t m2 nil)
         (xav-air-eff-fixpt fns m2 (fx- iters 1))))))
 
-;; Verify a parsed (air-module ...) S-expression. Like xa-air-verify-str, only unprivileged modules verify: a module
-;; declaring the `privileged` attribute could otherwise use raw pointer ops the type discipline never admits.
-(def xav-air-verify-mod (mod-form)
-  (xav-air-verify-mod-opts mod-form nil))
 
 ;; Verify a parsed (air-module ...) S-expression; `allow-empty` accepts zero functions and `allow-priv` (strictly
 ;; opt-in for `--ct-rt` runtime audits) admits privileged runtime modules while enforcing all CFG/SSA/typing checks.
@@ -2682,8 +2665,6 @@
 ;; macro-only source whose dump has no MIR either, so nothing is left unverified) instead of rejecting it.
 (def xav-air-verify-mod-opts (mod-form (allow-empty bool))
   (xav-air-verify-mod-ex mod-form allow-empty nil))
-
-;;; ---- AArch64 Static-Address Shared Thread-Context Ownership Check ----
 
 ;; True when TC `[lo, hi)` overlaps shared (`200`, `216`, `232..263`, `512..8703`) or pointer (`0..7`, `208`, `224`, `8704..61439`) slots.
 (def xav-a64-sa-tc-shared-ov-p ((lo i64) (hi i64)) -> bool

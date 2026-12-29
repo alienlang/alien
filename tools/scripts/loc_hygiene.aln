@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/loc_hygiene.aln -- Non-blocking advisory LOC-hygiene telemetry.
 ;;; Usage: loc_hygiene.aln [--summary [--root DIR] | --advisory-diff [--base REV --head REV | --staged] [--root DIR] | --self-test]
 (import sh :as sh)
 (import str :as s)

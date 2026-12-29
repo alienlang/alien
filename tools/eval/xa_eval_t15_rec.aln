@@ -4,9 +4,7 @@
 ;;; (`src/comp/types/xa_comp_types_bipoly.aln` list projections, struct accessor return types) so both tools agree on which
 ;;; values may flow into row-polymorphic record parameters and typed record binders.
 
-;;; ============================================================================
 ;;; T15R.1 Struct accessor registration
-;;; ============================================================================
 
 ;; Lowercase type parameter names of a struct header `(Name a !e ...)`, or nil for a plain `Name` header.
 (def- xae-t15r-hdr-tps (hdr acc)
@@ -43,9 +41,7 @@
           (put smap (sym (cat "__t15_acc:" nstr "-" (string-downcase (str (car fs))))) (vec nstr tps (cadr fs)))
           smap)))))
 
-;;; ============================================================================
 ;;; T15R.2 Raw surface types of projections
-;;; ============================================================================
 
 ;; True for builtin heads whose result type is a projection of a typed container argument.
 (def xae-t15r-proj-head-p ((h str)) -> bool
@@ -257,9 +253,7 @@
     (let ((dt (xae-t15-infer-raw-ty (xae-t15r-last args) env ctx)))
       (if (or (null dt) (equal (xae-t15-ty-norm-str dt) (xae-t15-ty-norm-str rt))) rt nil))))
 
-;;; ============================================================================
 ;;; T15R.3 Static record audit types of projections
-;;; ============================================================================
 
 ;; True when the static audit types call head `h` by projection: it names the builtin or accessor itself.
 (def xae-t15r-static-hook-p ((h str) env ctx) -> bool
@@ -294,9 +288,7 @@
     ((and dflt-nil (xae-t15r-getor-p h)) (vec 'opt (at st 2)))
     (t (at st 2))))
 
-;;; ============================================================================
 ;;; T15R.4 Structural record impl targets (compiler wording)
-;;; ============================================================================
 
 ;; Expands type aliases at the head of `ty` without validating it (unknown names stay as written), letting the impl
 ;; variables in `ivs` shadow aliases of the same name; depth-bounded so a cyclic alias cannot loop.
@@ -335,9 +327,7 @@
      (xae-raise "Impl error: a structural record type cannot be an impl target; wrap it in a struct"))
     (t (xae-t15r-chk-rec-loop (cdr tys) ivs smap))))
 
-;;; ============================================================================
 ;;; T15R.5 Impl variables in method signatures and rigid return checks
-;;; ============================================================================
 
 ;; Returns the audit context extended with slot 5, the variable set of the parameterized impl whose `(a (b Trait) ...)`
 ;; list is `tpdecls`, so its method signatures read those variables as type variables, shadowing same-named aliases.
@@ -432,9 +422,7 @@
 (def- xae-t15r-last (xs)
   (if (pairp (cdr xs)) (xae-t15r-last (cdr xs)) (car xs)))
 
-;;; ============================================================================
 ;;; T15R.6 Associated type name collisions (compiler wording)
-;;; ============================================================================
 
 ;; Checks a new associated type name against the Section 3.2 namespace in the compiler's order and wording
 ;; (`xa-trat-chk-name`): builtin type, trait type parameter, declared type or alias, another trait's method or
@@ -470,9 +458,7 @@
 (def xae-t15r-tgt-disp (targets) -> str
   (string-downcase (xae-format-sexp (if (and (pairp targets) (null (cdr targets))) (car targets) targets))))
 
-;;; ============================================================================
 ;;; T15R.7 Record subtyping diagnostics in compiler order
-;;; ============================================================================
 
 ;; Rejects the first expected required key that the actual record only has as optional.
 (def xae-t15r-chk-optreq (ks a-fm e-fm) -> bool
@@ -492,9 +478,7 @@
     ((not a-cl) (xae-raise (cat "Type error: open record may hold key " (car ks) " at another type")))
     (t (xae-t15r-chk-missing (cdr ks) a-cl a-fm e-fm))))
 
-;;; ============================================================================
 ;;; T15R.8 Associated type bindings naming undeclared variables (compiler wording)
-;;; ============================================================================
 
 ;; Rejects an associated type binding that names a variable the impl cannot declare, with the compiler's wording and
 ;; walk order (`xa-trat-chk-bind-loop`): an effect variable such as `!e`, a row variable after `&open`, a symbolic
@@ -615,9 +599,7 @@
       (not (null (get smap (sym (cat "__typ_decl:" h))))) (not (null (get smap (sym (cat "__trait_at:" h)))))
       (not (null (xae-lookup-alias h smap)))))
 
-;;; ============================================================================
 ;;; T15R.9 Multi-parameter impl method signatures (compiler parity)
-;;; ============================================================================
 
 ;; Checks each method of a Wave-T15 impl against the trait signature instantiated at the impl's targets, as the
 ;; compiler's `xa-tr-chk-params` and return check do: the trait type is alias-expanded with the trait parameters

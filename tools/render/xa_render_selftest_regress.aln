@@ -1,5 +1,3 @@
-;;; xa_render_selftest_regress.aln -- Cross-target and C++20 renderer regressions
-
 ;; Wave 2 typing parity: explicit fn type params, type aliases (concrete/generic/module-scoped/phantom),
 ;; and checked `(fn () R)` / `(fn (A B) R)` across all 7 targets with live python3, node, gofmt, and erlc.
 (def xar-st-wave2-typing (td) (!io !fs !exec)

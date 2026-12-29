@@ -1,5 +1,3 @@
-;;; tools/scripts/perf_guard/ci_samples.aln -- Small fixed parts of the CI work, measured by Perf-Guard --full.
-;;;
 ;;; Every sample runs alone on four pinned cores, like a 4 vCPU runner, with all caches off. A sample whose tool is
 ;;; missing, or whose output reports a [SKIP], is skipped with the reason: it is no error, no pass and no number. The
 ;;; geometric mean needs all six samples, so a skipped one can not move it. A sample that fails is an error, because a
@@ -39,9 +37,7 @@
   (def print-skips ((sk (list (pair str str)))) -> i64 !io
     (if (null sk) 0 (progn (print (cat "[SKIP] " (car (car sk)) ": " (cdr (car sk)) "; its budget is left alone")) (print-skips (cdr sk)))))
 
-  ;; ===========================================================================
   ;; Tools and output
-  ;; ===========================================================================
   ;; Reason why the Lean at path bin with version text v is not the pinned one of lean-toolchain text pin, or "".
   (def missing-tool ((bin any) (v str) (pin str)) -> str
     (let* ((p (s/trim pin)) (i (s/index-of p ":v")) (want (if (fx< i 0) "" (sub p (fx+ i 2) (len p)))))
@@ -61,9 +57,7 @@
   ;; Sum of the natural logarithms of xs.
   (def- log-sum ((xs (list i64)) (acc f64)) -> f64 (if (null xs) acc (log-sum (cdr xs) (f64+ acc (pgt/f64-ln (f64 (car xs)))))))
 
-  ;; ===========================================================================
   ;; Measuring
-  ;; ===========================================================================
   ;; Joins CPU ids with commas.
   (def- commas ((xs (list any)) (n i64) (acc str)) -> str
     (if (or (null xs) (fx= n 0)) acc (commas (cdr xs) (fx- n 1) (cat acc (if (equal acc "") "" ",") (str (car xs))))))

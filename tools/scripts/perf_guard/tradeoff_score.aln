@@ -1,5 +1,3 @@
-;;; tools/scripts/perf_guard/tradeoff_score.aln -- Layer 1-5 --score-tradeoff evaluator, catalog parity, and serializer.
-;;;
 ;;; Implements docs/TRADEOFF-FRAMEWORK.md v1 evaluation over Perf-Guard baseline/head metric maps, budgets.json,
 ;;; Debt-Bank JSON (direct or bench_history debt_bank envelope), and protected-base tradeoff.json.
 (module perf_guard.tradeoff_score
@@ -10,9 +8,7 @@
   (import perf_guard.catalog :as pgc)
   (import perf_guard_verdict :as pgv)
   (import perf_guard_tradeoff :as pgt)
-  ;; ===========================================================================
   ;; Catalog-semantics & bidirectional 100%-coverage parity verifier
-  ;; ===========================================================================
   ;; Collects all profile metric IDs from `budgets.json` `profiles` vector into string set `acc`.
   (def- collect-prof-ids ((ps (list any)) (acc (map str bool))) -> (map str bool) (if (null ps) acc (let* ((pm (js/jget-map (car ps) "metrics" (make-map)))
              (nacc (map-fold (lambda ((a (map str bool)) (k str) (_v any)) -> (map str bool) (put a k t)) acc pm))) (collect-prof-ids (cdr ps) nacc))))
@@ -83,9 +79,7 @@
            (e3 (check-reverse-set "rule2a_abs_limits" (js/jget-map cl "rule2a_abs_limits" (make-map)) idset e2))
            (e4 (check-reverse-set "rule2b_exact" (get pol "_r2b_set") idset e3)) (e5 (check-reverse-set "rule3_fast_dev_compile" (get pol "_r3_set") idset e4))
            (e6 (check-rule2a-abs-parity pol budgets e5)) (e7 (check-semantic-table-bounds pol e6))) (vec (at r1 0) e7)))
-  ;; ===========================================================================
   ;; Profile gain aggregates & metric delta helpers (safe log-ratio, exact caps)
-  ;; ===========================================================================
   ;; Extracts numeric value from metric map `m` as finite f64 (`(cons ok val)`).
   (def- mget-f64 ((m any) (k str)) -> (pair bool f64) (if (not (and (mapp m) (has m k))) (cons nil 0.0)
       (let ((v (get m k))) (cond ((f64p v) (cons (pgt/f64-ok-p v) v)) ((numberp v) (let ((fv (f64 v))) (cons (pgt/f64-ok-p fv) fv))) (t (cons nil 0.0))))))
@@ -211,9 +205,7 @@
   ;; True when `verdict.aln` treats metric `k` as non-blocking WARN/INFO (wall_us, cycles, branch_misses, size.tests.loc, info.*, mt-par-rss).
   (def- non-blocking-cat-p ((k str)) -> bool (let ((c (pgv/metric-cat k))) (or (s/starts-with k "info.") (equal c "info") (equal c "wall") (equal c "cycles")
           (equal c "branch_misses") (pgv/advisory-p k) (pgv/mt-par-rss-p k))))
-  ;; ===========================================================================
   ;; Step 0, Step 1, Universal Final Gate Check, Step 2, and Step 3
-  ;; ===========================================================================
   ;; Checks that no non-info key in `before` is silently dropped from `after`.
   (def- step0-check-missing ((before any) (after any) (errs (list str))) -> (list str) (if (not (mapp before)) errs
       (map-fold (lambda ((cur (list str)) (k str) (_v any)) -> (list str) (if (or (s/starts-with k "info.") (has after k)) cur

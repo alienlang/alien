@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/build-android-aar.aln -- Build an Android .aar + JNI C bridge + Java/Kotlin bindings from an Alien source.
 ;;; Compiles an Alien library with export-c declarations for Android ABIs (arm64-v8a, x86_64), parses the generated C99 header,
 ;;; generates a warning-free JNI C99 bridge plus Java and Kotlin wrappers, links 16 KiB-aligned Bionic shared libraries with the
 ;;; Android NDK, and packages a standards-compliant .aar archive (plus an optional Gradle library module).
@@ -22,8 +21,6 @@
     (print-err "       [--gc-size <bytes>] [--acr] [--no-classes-jar] [--lib-dir <dir>]... [--alien <path>] [--ndk <dir>]")
     (print-err "       [--emit-gradle <dir>] [--emit-sources <dir>] [--dry-run | --plan-only] [--help]")
     2))
-
-;; ---- Input Validation Helpers ----
 
 ;; Return t when byte b is an ASCII letter [A-Za-z].
 (def- ascii-alpha-p ((b i64)) -> bool
@@ -121,8 +118,6 @@
     (let ((n (s/parse-uint raw)))
       (if (and (fixnump n) (fx>= n 26) (fx<= n 36)) n -1))))
 
-;; ---- CLI Argument Parsing ----
-
 ;; Android rejects even a single leading dash on a separated option value.
 (def- parse-args ((args (list str))) -> any
   (script/parse-packager-args args (map)
@@ -194,8 +189,6 @@
       ((and (not (null (get opts "ndk"))) (not (script/path-safe-p (get opts "ndk"))))
        "--ndk must be a safe path without '..' traversal")
       (t nil))))
-
-;; ---- C99 Header Parser ----
 
 ;; Strip C block comments (/* ... */) and line comments (// ...) from header source text.
 (def- strip-comments-loop ((src str) (i i64) (n i64) (mode i64) (acc (list str))) -> str
@@ -364,8 +357,6 @@
          (lines (filter-hdr-lines (s/split-lines clean) nil)))
     (parse-decls-loop lines pfx nil)))
 
-;; ---- Naming, JNI Mangling, and Collision Checks ----
-
 ;; Escape underscores as "_1" per the JNI native method name mangling specification.
 (def- jni-escape ((s str)) -> str
   (s/replace-all s "_" "_1"))
@@ -470,8 +461,6 @@
 (def- bind-methods ((decls (list any)) (pkg str) (cls str)) -> any
   (bind-methods-loop decls pkg cls (reserved-methods) (reserved-natives) (map) nil))
 
-;; ---- Type Mapping Helpers ----
-
 ;; Map a C99 type to its JNI C type spelling (const char * crosses as true UTF-8 jbyteArray).
 (def- c99-to-jni ((ty str)) -> str
   (cond
@@ -515,8 +504,6 @@
 ;; Map a C99 type to its private Kotlin external JNI parameter type spelling.
 (def- c99-to-kotlin-native ((ty str)) -> str
   (if (equal ty "const char *") "ByteArray?" (c99-to-kotlin ty)))
-
-;; ---- JNI C99 Bridge Codegen ----
 
 ;; Return t when any parameter in ps has C99 type "const char *".
 (def- has-cstr-param-p ((ps (list (pair str str)))) -> bool
@@ -718,8 +705,6 @@
        (gen-jni-lifecycle pkg cls pfx)
        (gen-jni-fns bs nil)))
 
-;; ---- Java & Kotlin Wrapper Codegen ----
-
 ;; Format a public Java parameter declaration list.
 (def- java-params ((ps (list (pair str str))) (acc (list str))) -> str
   (if (null ps)
@@ -897,8 +882,6 @@
        (gen-kotlin-methods bs nil)
        "    }\n}\n"))
 
-;; ---- Manifest, ProGuard & Gradle File Generators ----
-
 ;; Generate a valid AndroidManifest.xml with package and minSdkVersion for the .aar root.
 (def- gen-manifest ((pkg str) (api i64)) -> str
   (cat "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
@@ -972,8 +955,6 @@
        "import " pkg "." cls "\n\n"
        cls ".init()\n"
        "```\n"))
-
-;; ---- Toolchain Discovery & Execution ----
 
 ;; Locate the LLVM toolchain bin directory inside an Android NDK root, or nil.
 (def- ndk-bin-of ((root any)) -> (? str) !fs-ro
@@ -1095,8 +1076,6 @@
       (if (not (null err))
         err
         (build-all-abis alien ndk-bin opts (cdr abis) api lower work arm64-obj jni-c aar-stage)))))
-
-;; ---- Packaging & Optional Output Emitters ----
 
 ;; Return a valid 22-byte empty ZIP/JAR archive (End of Central Directory record).
 (def- empty-zip-bytes () -> str

@@ -1,8 +1,6 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/alien-prop.aln -- Property-based checks of Alien's lib stdlib with automatic shrinking
 ;;; Usage: tools/scripts/alien-prop.aln [--seed N] [--trials N] [--suite NAME]... [--prop NAME] [--trial N]
 ;;;          [--max-size N] [--shrink-budget N] [--json] [--list] [--self-test]
-;;;
 ;;; Thin imperative shell over devtools.prop: runs the built-in law suites for sjson, json, jsonl, str,
 ;;; path, the S-expression reader and printer, sorting, HAMT maps and pvecs. Every evaluation is trapped by
 ;;; devtools.prop_try, so a raising library call is reported, shrunk and replayable like a false law. The opt-in demo
@@ -18,9 +16,7 @@
 (import path :as path)
 (import cli :as cli)
 
-;; ---------------------------------------------------------------------------
 ;; Shared generators and reference models
-;; ---------------------------------------------------------------------------
 
 ;; Weighted choice among generators of different value types (devtools.prop/gen-frequency on a gradual list).
 (def- choose (cs)
@@ -247,9 +243,7 @@
     ((> (+ x (car ys)) 100) t)
     (t (pair-over-100 x (cdr ys)))))
 
-;; ---------------------------------------------------------------------------
 ;; Suites
-;; ---------------------------------------------------------------------------
 
 ;; Shorthand: a property whose check returns a Verdict.
 (def- law (name gen check)
@@ -669,9 +663,7 @@
 (def- default-suite-names ()
   (list "sjson" "json" "str" "sexp" "sort" "hamt" "pvec" "path"))
 
-;; ---------------------------------------------------------------------------
 ;; Running, reporting and self-test
-;; ---------------------------------------------------------------------------
 
 ;; Checks one property with every evaluation trapped; a generator that raises becomes a failure report as well.
 (def- run-case (pc cfg) !try

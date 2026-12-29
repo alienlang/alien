@@ -1,4 +1,3 @@
-;;; tools/ir_verify/xa_irv_fs_static.aln -- Typed Alien-S static-storage audit for `alien-ir-verify`.
 ;;; Validates the trailing `(sdata-table (label "section" size align (flags... (off N) (sym "name"))) ...)` element of
 ;;; x86-64 / AArch64 freestanding MIR dumps against `--strict-unpriv --allow-static-mut [--allow-tls]`, then runs a
 ;;; fail-closed forward CFG dataflow over every function. Registers and frame slots carry abstract values (untracked
@@ -50,7 +49,6 @@
 ;; True when `s` equals any string in `xs`.
 (def- xav-sd-any-eq ((s str) (xs xai-str-list)) -> bool (cond ((null xs) nil) ((equal s (car xs)) t) (t (xav-sd-any-eq s (cdr xs)))))
 
-;;; ---- sdata-table rows ----
 ;;; A verified row is `#(label sec size align flags off sym ew)`: `flags` is the flag set, `sym` the emitted object
 ;;; symbol, and `ew` the element width a slice length counts (8/4 for f64/f32 `static-data`, else 1).
 
@@ -275,9 +273,6 @@
 ;; Shift a symbolic bound by constant `k` (nil stays nil).
 (def- xav-sd-ub+ (ub k) -> any (if (null ub) nil (list (nth 0 ub) (nth 1 ub) (+ (nth 2 ub) k))))
 
-;; Integer `v` with a new interval (keeping its id when unchanged) and the given alignment and bound.
-(def- xav-sd-with (v lo hi (al i64) ub) -> any
-  (xav-sd-ivx lo hi (if (and (xav-sd-int-p v) (= lo (at v 1)) (= hi (at v 2))) (at v 3) nil) al ub))
 
 ;; Build an abstract state.
 (def- xav-sd-mk-st (regs slots cc dflt (flags i64) stk) -> vec (vec regs slots cc dflt flags stk))
@@ -448,8 +443,6 @@
          (xav-sd-set-raw st r (vec 0 (at v 1) (at v 2) id (at v 4) (at v 5) (at v 6))))
         (t st)))))
 
-;;; ---- Arithmetic ----
-
 ;; Combine the symbolic bounds of a sum `a + b` whose interval is `[lo, hi]`: opposite bounds on one id cancel into a
 ;; constant upper bound; otherwise one bound plus the other operand's maximum survives. Returns `(cons hi ub)`.
 (def- xav-sd-sum-ub (a b hi) -> (pair any any)
@@ -610,8 +603,6 @@
     ((xav-sd-tp-p v) (xav-sd-taint-if v))
     ((and (xav-sd-int-p v) (>= (at v 1) 0) (< (at v 2) (xav-sd-pow2 bits))) v)
     (t (xav-sd-ivx 0 (- (xav-sd-pow2 bits) 1) nil (xav-sd-almin (xav-sd-al v) (xav-sd-pow2 bits)) nil))))
-
-;;; ---- Branch refinement ----
 
 ;; Refine interval `v` under condition code `cc` (x86 spelling) against constant `k`; returns the refined value or the
 ;; symbol `dead` when the edge is infeasible. Static values and frame addresses are never refined.
@@ -874,7 +865,6 @@
           ((null st-f) vt)
           (t (xav-sd-join-v vt vf)))))
 
-;;; ---- Frame slots ----
 ;;; Frame memory is keyed by canonical offset from the entry stack pointer (x86-64 entry `rsp` points at the return
 ;;; address; AArch64 entry `sp` at the incoming stack arguments), so `rsp`/`rbp` and `sp`/`x29` accesses that alias the
 ;;; same bytes share one slot map. Only exact 8-byte stores create tracked slots; every store invalidates the tracked
@@ -988,8 +978,6 @@
     (let ((v (get (at st 1) c))) (if (xav-sd-c-arg-p v) (xav-sd-taint) v))
     (let ((r (xav-sd-join-res (xav-sd-fpeek (at st 1) c w) (if (has (at st 1) c) nil (xav-sd-residue (at st 3))))))
       (if (null r) ldv r))))
-
-;;; ---- Static and frame access checks ----
 
 ;; Error unless a static access of `w` bytes at `pv + ov*sc + disp` is provably inside its row: the interval (tightened
 ;; by symbolic bounds that cancel) must lie in `[0, size)`; atomics (`kind` 2) need offset and row alignment `>= w`;
@@ -1119,8 +1107,6 @@
     (let ((r (xav-sd-store-vals st vals ctx)))
       (if (null (car r)) r
         (cons (xav-sd-set-all (if (xav-sd-flag-p (car r) 1) (xav-sd-fclobber (car r) nil) (car r)) dsts ldv) "")))))
-
-;;; ---- x86-64 transfer function ----
 
 ;; Static row bound to label `lbl`, or nil.
 (def- xav-sd-row-of ((rows map) lbl) -> any (if (stringp lbl) (get-or rows lbl nil) nil))
@@ -1373,8 +1359,6 @@
                    ((or (equal op 430) (equal op 431)) (xav-sd-desc st (nth 1 ins) 0 10 ctx))
                    (t (xav-sd-generic st op rm wm xw ctx)))))
           (if (null (car r)) r (cons (if (xav-fpx-keep-flags-p op) (car r) (xav-sd-cc (car r) nil)) "")))))))
-
-;;; ---- AArch64 transfer function ----
 
 ;; AArch64 memory operand `#(kind base idx scale disp width)` (kind 0 load, 1 store, 2 atomic) with value registers
 ;; `vals`, as `(list mem vals dst-regs load-value)`, or nil when `ins` is not a modeled memory access (FP/SIMD forms
@@ -1659,7 +1643,6 @@
 (def- xav-sd-a64-r31 (rs) -> list
   (cond ((null rs) nil) ((and (fixnump (car rs)) (fx>= (car rs) 0) (fx< (car rs) 31)) (cons (car rs) (xav-sd-a64-r31 (cdr rs)))) (t (xav-sd-a64-r31 (cdr rs)))))
 
-;;; ---- CFG structure: blocks, reverse postorder, loop heads ----
 ;;; A block starts at instruction 0 or at a label; the interpreter walks a block through conditional branches (whose
 ;;; taken edges flow to their labels) until it reaches a label, a jump, or a terminator. Blocks are processed in reverse
 ;;; postorder passes over a dirty set (each block at most once per pass) and only loop heads (targets of retreating
@@ -2070,7 +2053,6 @@
          (r (xav-sd-fix g (xav-sd-w (put (map) 0 st0) (put (map) 0 1) (put (map) 0 t) memo nil 0 0))))
     (vec (at r 1) (at (at r 0) 4) (at (at r 0) 3) (at (at r 0) 5) (at (at r 0) 6))))
 
-;;; ---- Calls ----
 ;;; A callee summary is `#(live-in clobber flags stk isr-p)`: GPRs read before written (all registers, so a callee that
 ;;; reads a caller's callee-saved register sees it), caller-saved GPRs it may write (transitively), the flag bits of
 ;;; its returning paths (caller frame read 2 / written 4 / caller-frame pointer escaped 8), the highest incoming stack
@@ -2519,8 +2501,6 @@
       (if (null (car r)) r
         (cons (if (xav-sd-flag-p (car r) 1) (xav-sd-fclobber (car r) nil) (car r)) "")))))
 
-;;; ---- Summaries: liveness, clobbers, and must-clobbers ----
-
 ;; In-module callee of a direct call, unconditional tail jump, or non-local conditional tail branch, or nil.
 (def- xav-sd-mod-tgt ((ins list) (x64 bool) (fm map) (lm map)) -> any
   (let ((tg (xav-sd-call-tgt ins x64)))
@@ -2701,8 +2681,6 @@
 ;; Union of the live-in masks of successor indices `ss`.
 (def- xav-sd-live-out ((ss list) (lv map) (m i64)) -> i64 (if (null ss) m (xav-sd-live-out (cdr ss) lv (fxor m (fxand (get-or lv (car ss) 0) (fx- -1 m))))))
 
-;;; ---- Call graph: Kahn order and bottom-up summaries ----
-
 ;; True when `fe` is a well-formed MIR function entry `(name a b mode (insts...) ...)`.
 (def- xav-sd-fe-p (fe) -> bool
   (and (pairp fe) (xav-sd-plist-p fe) (fx>= (xav-list-len fe) 5) (xav-sd-plist-p (nth 4 fe)) (stringp (nth 0 fe))))
@@ -2770,8 +2748,6 @@
                               (fxand (xav-sd-must-clob insts x64 (put sums "\ncli-sigs" (vec (get-or rows "\ncli-sigs" nil) nm)) fm)
                                 (if (fx= (get-or (xav-fs-p3-raw-s-ret-cls-map (list fe) t) nm -1) 5) -2 -1))))
             (at a 2) ext-m))))))
-
-;;; ---- Label binding, ISR/TLS exclusivity, and Tier-B rewrite ----
 
 ;; "" when `ins` references no static label outside a lea-rip / adr-lbl of a declared row, else the reason.
 (def- xav-sd-bad-ref (ins (x64 bool) (rows map)) -> str

@@ -1,6 +1,4 @@
-;;; ============================================================================
 ;;; Wave-T12 self-test suite: features #4, #5 and #6 against the live Lean kernel.
-;;; ============================================================================
 ;;; Three batches, in the shape every other suite uses: one positive program whose
 ;;; theorems Lean 4.36.0 must accept with `0 sorry`, `0 sorryAx` and `0 warnings`;
 ;;; the programs that must FAIL CLOSED at extraction; and the deliberately false
@@ -338,9 +336,7 @@
                   " kernel_refuted=" (if kern-ok "t" "nil")
                   " err=" err " out=" out))))))))
 
-;;; ============================================================================
 ;;; Wave-T14 self-test suite: ADT `match` binders carry their field invariants.
-;;; ============================================================================
 
 ;; Shared declarations of the Wave-T14 programs: a refined alias, a closed symbol union, a refined
 ;; string alias, and a generic two-variant result type.

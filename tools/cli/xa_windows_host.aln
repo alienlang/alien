@@ -1,7 +1,6 @@
 ;;; tools/cli/xa_windows_host.aln -- Win32 services of the native Windows x64 tools
 ;;; tools/scripts/prepare_windows_host.aln appends this file to alien.exe, alien-run.exe and alien-fmt.exe. It covers what
 ;;; the stock Windows runtime has no builtin for: starting a child, listing a directory, file identity and replacement.
-;;;
 ;;; Paths are UTF-8 with `/` separators inside the tools and UTF-16 with `\` in every call and command line. Children are
 ;;; started by absolute path with one explicitly quoted command line, so neither a shell nor a search path takes part.
 ;;; Expected failures raise an error with the Windows error number; the driver prints it without a backtrace.

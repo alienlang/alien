@@ -1,12 +1,9 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/bisect_perf_guard.aln -- Clean git bisect driver and step runner for Alien Perf-Guard v3.0.
-;;;
 ;;; Usage:
 ;;;   ./build/alien-run --lib-dir lib tools/scripts/bisect_perf_guard.aln \
 ;;;       --good <rev> --bad <rev> --metric <id> --threshold <val> [--mode quick|full] [--only <substr>]
 ;;;   ./build/alien-run --lib-dir lib tools/scripts/bisect_perf_guard.aln \
 ;;;       --step --metric <id> --threshold <val> [--mode quick|full] [--only <substr>]
-;;;
 ;;; Exit codes in --step mode (git bisect run convention):
 ;;;   0   = good (metric <= threshold)
 ;;;   1   = bad  (metric > threshold)

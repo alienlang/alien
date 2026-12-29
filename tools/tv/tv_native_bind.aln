@@ -1,4 +1,3 @@
-;;; tools/tv/tv_native_bind.aln -- Hardened Native ELF64/GAS/Static-Data Binder & Tamper-Proof Lean 4.36.0 Runner
 ;;; Fail-closed 4-class static-data verifier (zero silent skips on missing labels, unresolved symbols,
 ;;; alignment padding, or unknown ops); exact branch-VA GAS-vs-ELF objdump verification;
 ;;; strict 0700 cache root + O_EXCL|O_NOFOLLOW 0600 pins + run_verify.aln TCB pin + full --tv-timeout.
@@ -573,9 +572,7 @@
               (cons (cat "bt_br " (insn-opnd x3)) (cat "bt_br " (insn-opnd y2)))
               nil))))))
 
-  ;; ============================================================================
   ;; Conservative Fail-Closed ELF CFG Liveness & Flag-Consumer Verifier (Seals CRITICAL-1!)
-  ;; ============================================================================
 
   ;; Build `va -> (list sym-name)` reverse map from grounded `rt`/`stub`/`user` items.
   (def- build-va2sym ((ks (list str)) (syms (map str i64)) (acc (map i64 (list str)))) -> (map i64 (list str))
@@ -1346,10 +1343,8 @@
                       (check-udata-sym-span k va got elf loads))))
             (if (not (car r)) r (check-udata-coverage (cdr ks) syms spans elf loads)))))))
 
-  ;; ============================================================================
   ;; Direct ELF64 Binding of `xa_exports_table`, `xclo_*` Closures, `xen_*` Names & `BTBL2`
   ;; (Kills Panel A R8-C1: prevents swapping/tampering xclo_* code-VA/arity/nenv/self or exports table!)
-  ;; ============================================================================
 
   (def- nb-sym-name ((x any)) -> str
     (cond ((stringp x) x) ((symbolp x) (symbol-to-string x)) (t (str x))))
@@ -1910,9 +1905,7 @@
             ((not (fx= (at r-irv 0) 0)) (cons 'reject (cat "alien-ir-verify --arch aarch64 --legacy-dump failed: " (at r-irv 2) (at r-irv 1))))
             (t (cons 'ok "AArch64 ELF64 EM_AARCH64 + alien-ir-verify --arch aarch64 --legacy-dump verified")))))))
 
-  ;; ============================================================================
   ;; Tamper-Proof Lean 4.36.0 Verification & Authenticated `.olean` Management
-  ;; ============================================================================
 
   ;; Fast fail-closed SHA-256 of large binaries/oleans via `sha256sum --`.
   (def- sha256-file ((p str)) -> str (!exec !try)

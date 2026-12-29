@@ -1,4 +1,3 @@
-;;; xa_render_selftest_t21a.aln -- Wave-T21 Pillar A (zero-cost nominal newtypes) renderer self-tests.
 ;;; Verifies Section 8.2 across all 9 target languages + compact verbatim, including Rust derives gated
 ;;; by base, Go non-generic conversions + generic `u.Val`, Kotlin `@JvmInline value class`, `->>` mirror,
 ;;; disappearance of broken `newtype(...)` calls, and live toolchain checks (`[SKIP]` when a tool is absent).

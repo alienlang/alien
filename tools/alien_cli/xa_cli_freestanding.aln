@@ -2,9 +2,7 @@
 ;;; and direct --lean --alien-s passthrough for build/alien.
 ;;; Pure-by-default v2 compliant: zero defvar/setq/while, 100% tail-recursive.
 
-;; ---------------------------------------------------------------------------
 ;; Repeatable Flag Helper & Freestanding Help Section
-;; ---------------------------------------------------------------------------
 
 ;; Map freestanding / Typed Alien-S / `--lean --alien-s` boolean CLI flags to their options map key, or nil.
 (def xac-fs-bool-flag-key ((a str)) -> any
@@ -124,9 +122,7 @@
     (print "  --lean-exe <path>         Path to lean executable forwarded as alien-lean --lean <path>")
     0))
 
-;; ---------------------------------------------------------------------------
 ;; Option Key Formatting & Positive Allowlist Validation
-;; ---------------------------------------------------------------------------
 
 ;; Map any internal CLI options key back to its user-facing flag spelling for fail-closed diagnostics.
 (def xac-fs-flag-name ((opts xac-Opts) (k str)) -> str
@@ -376,9 +372,7 @@
        "invalid --sym-prefix value (contains control characters)")
       (t nil))))
 
-;; ---------------------------------------------------------------------------
 ;; Output Path Validation & Pairwise Path-Alias Rejection
-;; ---------------------------------------------------------------------------
 
 ;; Extract the final filename component of a POSIX path.
 (def- xac-fs-basename ((path str)) -> str
@@ -508,9 +502,7 @@
       (let ((perr (xac-fs-check-paths-and-aliases opts (xac-fs-output-specs opts))))
         (if (not (null perr)) (cons "cli" perr) nil)))))
 
-;; ---------------------------------------------------------------------------
 ;; Sibling Atomic Staging, Compiler / Verifier Execution & Publication
-;; ---------------------------------------------------------------------------
 
 ;; Clean up every temporary staging directory in dirs.
 (def- xac-fs-rm-dirs ((dirs xac-StrList)) !exec
@@ -1760,9 +1752,7 @@
                                           (tmp-mir (if (null tmir) nil (cdr tmir))))
                                       (xac-fs-exec-staged opts compiler irv-bin snap-file src-bytes staged all-dirs tmp-mir t0))))))))))))))))))))
 
-;; ---------------------------------------------------------------------------
 ;; Direct --lean --alien-s Passthrough (Bypassing Hosted Bundling/Macros/Opt)
-;; ---------------------------------------------------------------------------
 
 ;; Positive allowlist of CLI option keys permitted for --lean --alien-s passthrough.
 (def xac-lean-alien-s-allowed-key-p ((k str)) -> bool

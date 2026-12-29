@@ -1,5 +1,3 @@
-;;; xa_air_eval.aln -- Pure-ALIEN Standalone Reference Interpreter for AIR-H and AIR-L
-;;;
 ;;; Strictly pure-by-default: ZERO defvar, ZERO setq, ZERO while, ZERO non-tail self-recursion.
 ;;; Disjoint xaire-* namespace + single exported entrypoint (def xa-cli-main () (!io !fs-ro) ...).
 ;;; Implements AIR v0.4 (§3-§6, §8, §12): AIR-H, AIR-L, O(1) tail-call frame replacement,
@@ -7,9 +5,7 @@
 ;;; exact 61-bit/64-bit integer arithmetic, IEEE-754 f64/f32/fma/INT64_MIN, atomics, SIMD,
 ;;; and --check-facts dynamic fact verification.
 
-;;; ============================================================================
 ;;; Type Aliases
-;;; ============================================================================
 
 ;; Homogeneous list of strings (formatted tokens, function order, CLI args).
 (type xaae-str-list (list str))
@@ -62,10 +58,6 @@
 
 ;; List of recorded self-test case outcomes.
 (type xaae-st-list (list xaae-st-result))
-
-;;; ============================================================================
-;;; Section 1: Macros, Constants, List/Map Helpers, 61-bit & 64-bit Arithmetic
-;;; ============================================================================
 
 ;; Recursively expands `xaire-ok*` bindings into nested `(bind (ok v ...) ...)` short-circuit guards.
 (def- xaire-expand-ok* (bnds body ogs idx)
@@ -452,10 +444,6 @@
 ;; Materializes a host vector's elements as a list for uniform traversal and formatting.
 (def (xaire-vec-to-list a) ((v (vec a))) -> (list a)
   (xaire-vec-to-list-loop v (fx- (vec-len v) 1) nil))
-
-;;; ============================================================================
-;;; Section 2: IEEE-754 f64/f32 Bits, INT64_MIN Sentinel, Exact Fused FMA
-;;; ============================================================================
 
 ;; Constant f64 value 2^64 used to accelerate large-exponent ldexp scaling.
 (def xaire-f64-two64 () -> f64 (f64* (f64 4294967296) (f64 4294967296)))
@@ -848,10 +836,6 @@
       ((equal pred "ord") ord)
       ((equal pred "uno") (not ord))
       (t (and ord (f64= a b))))))
-
-;;; ============================================================================
-;;; Section 3: Runtime Value Representation, Deref/Evacuate, Formatting & Facts
-;;; ============================================================================
 
 ;; Wraps a signed 64-bit wrapped integer as a tagged AIR-L raw i64 runtime value.
 (def xaire-mk-i64 (n) (list 'xaire-i64 (xaire-i64-wrap n)))

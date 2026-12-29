@@ -1,8 +1,5 @@
-;;; tools/ml/build_rt_daemon.aln -- Builds or reuses the alien-ml-rt daemon and prints its path
-;;;
 ;;; Serving binaries run this in a child process when no daemon is prebuilt, so they do not link
 ;;; ml.runtime_build and its compiler probing.
-;;;
 ;;; Run from repo root:
 ;;;   build/alien-run --lib-dir lib tools/ml/build_rt_daemon.aln
 

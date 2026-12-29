@@ -1697,8 +1697,6 @@
           (t (at (xat9-check-body body eret "return" (xat9-bind-types ps nil (map) esigs vars)
                    (vec esigs vars name) (vec (map) 0) 65536) 0)))))))
 
-;;; ---- Wave-T15 multi-parameter and associated-type generic body audit ----
-
 ;; True when every symbol in `xs` appears in trait parameter list `tps` (case-insensitive).
 (def- xat9-t15-in-tps-p ((s sym) (tps any)) -> bool
   (and (pairp tps)

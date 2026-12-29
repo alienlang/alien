@@ -1,4 +1,3 @@
-;;; xa_lean_alien_s_prelude.aln -- Complete versioned Init-only Lean 4.36.0 AlienSModel prelude generator
 ;;; Pure --caps none module (<= 1,000 LOC, every def <= 150 LOC).
 
 ;; Core machine-word, slice, outcome, loop-flow, and unified IoEnv type declarations for AlienSModel.

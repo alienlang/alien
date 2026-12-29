@@ -1,5 +1,3 @@
-;;; xa_opt_selftest_t21a.aln -- Wave-T21 Pillar A regression tests for alien-opt newtype parity.
-
 ;; Check that `newtype` is reserved for macros and rejected as a `->>` step head.
 (def- xao-st-t21a-reserved () -> bool !io
   (let* ((bad-th (xao-parse-program "(def f ((x i64)) -> i64 (->> x (newtype UserId)))"))

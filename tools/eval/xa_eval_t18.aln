@@ -2,9 +2,7 @@
 ;;; structural record patterns, type patterns, typed-match "Match failure" fallthrough,
 ;;; nil arms beside ADT variants, multi-ADT variant matches, and if-some/when-some/if-match/when-match.
 
-;;; ============================================================================
 ;;; T18.1 Shared record & type pattern predicates, parsers, and exact diagnostics
-;;; ============================================================================
 
 ;; Unique sentinel marking pending Phase 2 record defaults inside a Phase 1 lenv prefix.
 (def xae-t18-dflt-tag () nil)
@@ -135,9 +133,7 @@
     (cons (cadr pat) (nth 2 pat))
     (xae-raise (cat "Match error: type pattern expects (: pattern type), got " (xae-format-sexp pat)))))
 
-;;; ============================================================================
 ;;; T18.2 Type Pattern Testing (strict bool, aliases, records, structs, ADTs)
-;;; ============================================================================
 
 ;; Extracts the active generic type-parameter map from an evaluator lexical environment, or an empty map.
 (def xae-t18-lenv-tpset (lenv)
@@ -407,9 +403,7 @@
          (lambda (subt) (xae-t18-smv-type-valid-p subt tbl fntps))))
       (t (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty)))))))
 
-;;; ============================================================================
 ;;; T18.3 Runtime Pattern Matching (Phase 1 Structural & Phase 2 Defaults)
-;;; ============================================================================
 
 ;; Matches parsed record fields left-to-right in Phase 1 against host map `bv` (total key count `mlen`), deferring absent defaults into `lenv`.
 (def- xae-t18-match-rec-fields (fields bv (mlen i64) lenv genv (pcnt i64) (closed bool))
@@ -508,9 +502,7 @@
            (reg-lenv (xae-t18-prepend-reg (car sp) base-lenv)))
       (xae-t18-eval-dflts-d (cdr sp) base-lenv reg-lenv genv d))))
 
-;;; ============================================================================
 ;;; T18.4 Typed Match Detection & Runtime/Static Pattern Walkers
-;;; ============================================================================
 
 ;; Scans top-level pattern alternatives (flattening top-level `or`), tracking record/type arms, nil arms, and ADT owners.
 (def- xae-t18-scan-top-pats (stk dt-fn has-nil first-dt) -> bool
@@ -837,9 +829,7 @@
       (if (pairp (car cls)) (xae-t18-walk-pat-dflts (car (car cls)) walk-fn) t)
       (xae-t18-walk-cls-dflts (cdr cls) walk-fn))))
 
-;;; ============================================================================
 ;;; T18.5 Binding Forms: if-some, when-some, if-match, when-match
-;;; ============================================================================
 
 ;; Validates and parses one multi-binding entry `(x e)` or `((x T) e)` into `#(x raw-ty init)`.
 (def- xae-t18-parse-one-some-bnd (b (hn str))
@@ -955,9 +945,7 @@
                 (xae-eval-raw-d (at sp 2) alenv mg d)
                 (xae-eval-seq-d (at sp 2) alenv mg d)))))))))
 
-;;; ============================================================================
 ;;; T18.6 Prevalidation, Static-Audit, Type-Check, Module & Macro Walkers
-;;; ============================================================================
 
 ;; Validates `if-some`/`when-some` bindings and bodies in `xae-smv-walk`.
 (def xae-t18-smv-walk-some ((hn str) args ctx) -> bool
@@ -1342,9 +1330,7 @@
 (def xae-t18-smv-find-or-rec (cur ctx)
   (xae-t18-smv-find-or-rec-loop (car cur) (cdr cur) nil cur ctx))
 
-;;; ============================================================================
 ;;; T18.7 Static `(dyn Trait)` Opacity Helpers (called from `xa_eval_t18b.aln`)
-;;; ============================================================================
 
 ;; Finds the first dyn trait name inside `raw-ty`, looking through type aliases, `?`, `or`, and `u` (never into containers).
 (def xae-t18b-dyn-trait-in (raw-ty smap tpset (depth i64))

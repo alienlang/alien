@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/pre_push/pure-moves.aln -- Names the added .aln files that check_pre_push.aln need not format-check.
 ;;; A checked file qualifies when its bytes equal those of a .aln file deleted in the same change. One deleted file excuses
 ;;; at most one added file. Only the net difference from the comparison commit counts, so a file created and deleted inside
 ;;; the pushed range excuses nothing. Size, leak, symlink and every other check still see the moved file.

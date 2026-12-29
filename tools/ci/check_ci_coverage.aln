@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/ci/check_ci_coverage.aln -- Fail-closed CI test-target & domain-coverage gate CLI.
 ;;; Verifies:
 ;;;   1. .github/workflows/multi-target.yml and tools/ci/multi-target.yml are byte-identical.
 ;;;   2. Every `test-*:` target in Makefile is directly invoked via `make ... test-*` inside a `run:` block

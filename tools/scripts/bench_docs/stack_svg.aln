@@ -1,5 +1,3 @@
-;;; tools/scripts/bench_docs/stack_svg.aln -- Linear-scale SVG chart builders for AlienDB, AlienWeb, AlienDW, and A100 GPU ML
-
 (module bench_docs.stack_svg
   (export build-svg-db build-svg-web build-svg-dw build-svg-ml-a100
           emit-stack-panel db-collect-rows db-fmt-ms db-panel-badge
@@ -10,9 +8,7 @@
   (import bench_docs.common)
   (import bench_docs.svg :as bsvg)
 
-  ;; ===========================================================================
   ;; Shared Stack SVG Helpers
-  ;; ===========================================================================
 
   ;; Emits a standard left-aligned muted SVG footer line at y-str onto acc.
   (def- emit-stack-footer (y-str font-sz text acc)
@@ -130,9 +126,7 @@
          (let ((r (f64/ a b)))
            (or (not (f64-finite-p r)) (f64-ge r 1.0051)))))
 
-  ;; ===========================================================================
   ;; Chart 9: AlienDB vs. 6 Open-Source Databases (2x2 Grid, Linear Scale)
-  ;; ===========================================================================
 
   ;; Reads a positive millisecond result for engine ekey inside db.workloads.<wkey>.results, or nil.
   (def- get-db-ms (db wkey ekey)
@@ -315,9 +309,7 @@
                    r4 nil db-fmt-ms (db-panel-badge r4) acc6)))
       (bsvg/svg-finish (emit-stack-footer "684.0" "9.6" (db-footer-text db mdot-sep) acc7))))
 
-  ;; ===========================================================================
   ;; Chart 10: AlienWeb vs. C, Go & Node.js (2x2 Grid, Linear Scale)
-  ;; ===========================================================================
 
   ;; Reads a positive throughput rate_per_sec for arm inside web.workloads.<wkey>.results, or nil.
   (def- get-web-rate (web wkey arm)
@@ -483,9 +475,7 @@
                    r8 t (lambda (v) (web-fmt-rate v "req/s")) (web-panel-badge web "w8a_http_kv" "alien") acc6)))
       (bsvg/svg-finish (emit-stack-footer "544.0" "9.2" (web-footer-text web mdot-sep) acc7))))
 
-  ;; ===========================================================================
   ;; Chart 11: AlienDW vs. DuckDB, Polars, DataFusion & SQLite (2x2 Grid, Linear)
-  ;; ===========================================================================
 
   ;; Builds the optional footer note for AlienDW summarizing Q6 ASOF join and Q7 ALNDW1 mmap file scan speedups.
   (def- dw-footer-text (dw mdot-sep)
@@ -576,9 +566,7 @@
                    r5 nil db-fmt-ms (db-panel-badge r5) acc6)))
       (bsvg/svg-finish (emit-stack-footer "568.0" "9.3" (dw-footer-text dw " / ") acc7))))
 
-  ;; ===========================================================================
   ;; Chart 12: Alien-ML vs. PyTorch on NVIDIA A100-80GB (1x2 Paired Panels)
-  ;; ===========================================================================
 
   ;; Reads one paired (aln-ms . pt-ms) latency from head_to_head.<model>.<dtype>.<phase>.<cell>.
   (def- get-a100-pair (a100 model dtype phase cell al-key pt-key)

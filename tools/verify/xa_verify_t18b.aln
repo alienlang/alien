@@ -3,10 +3,6 @@
 ;;; fail-closed checks on impure trait instances and dyn/pack-dyn values, and pure monomorphization.
 ;;; Loaded after tools/verify/xa_verify_t15.aln in VERIFY_MODULES.
 
-;;; ============================================================================
-;;; Section 1: Effect tokens, normalization, subset/variance, and formatting
-;;; ============================================================================
-
 ;; True when symbol `x` is a concrete builtin capability token (`!io`, `!fs`, ..., `!ffi`).
 (def- xan-t18b-cap-tok-p (x) -> bool
   (and (symbolp x) (not (null x))
@@ -126,10 +122,6 @@
     ((pairp e) (let ((h (xan-t18b-first-evar (car e)))) (if (null h) (xan-t18b-first-evar (cdr e)) h)))
     (t nil)))
 
-;;; ============================================================================
-;;; Section 2: Presence check, dyn/pack-dyn scanning, and reserved namespace
-;;; ============================================================================
-
 ;; True when any symbol in `xs` starts with `!` or is a `(!e ...)` list.
 (def- xan-t18b-hdr-has-bang-p (xs) -> bool
   (cond
@@ -242,10 +234,6 @@
           (pairp (cdr (car stk))))
      (xan-t18b-dyn-trait-of (cadr (car stk))))
     (t (xan-t18b-find-dyn-work (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) dts))))
-
-;;; ============================================================================
-;;; Section 3: Trait parsing, method effect validation, and variance computation
-;;; ============================================================================
 
 ;; Partition a trait header parameter list into `(cons type-param-syms eff-param-strs)` per Section 3.2 rule 1.
 (def- xan-t18b-split-trait-hdr (ps (tn str) tps eps (seen (map str bool)))
@@ -502,10 +490,6 @@
           (pairp (cdr (car forms))) (pairp (cadr (car forms))) (symbolp (car (cadr (car forms)))))
      (xan-let-ok ((st2 (xan-t18b-add-trait (car forms) st))) (xan-t18b-collect-traits (cdr forms) st2)))
     (t (xan-t18b-collect-traits (cdr forms) st))))
-
-;;; ============================================================================
-;;; Section 4: Shorthand check, impl parsing/coherence, and effect substitution
-;;; ============================================================================
 
 ;; Reject shorthand `(a Trait)` constraints when `Trait` is an effect-parameterized trait (Section 3.2 rule 10).
 (def- xan-t18b-chk-shorthand-list (ps etraits (ctx str))
@@ -829,10 +813,6 @@
      (cat "(" (xan-t18b-tuple-text (car p)) ") and (" (xan-t18b-tuple-text (car (car qs))) ")"))
     (t (xan-t18b-overlap-with p (cdr qs)))))
 
-;;; ============================================================================
-;;; Section 5: Instance lookup, parameterized impl instantiation, and generics
-;;; ============================================================================
-
 ;; Look up an instance of effect trait `tn` at exact concrete type tuple `tup`, or nil.
 (def xan-t18b-find-inst ((tn str) tup st)
   (xan-t18b-find-inst-loop (get-or (at st 2) tn nil) (format-sexp tup)))
@@ -1022,10 +1002,6 @@
 (def- xan-t18b-serve-loop (pis tup st)
   (cond ((null pis) nil)
         (t (let ((i (xan-t18b-pimpl-try (car pis) tup st))) (if (null i) (xan-t18b-serve-loop (cdr pis) tup st) i)))))
-
-;;; ============================================================================
-;;; Section 6: Constrained generics with effect traits and reachability
-;;; ============================================================================
 
 ;; Split generic header `(g ... [:where c ...])` into `#(name tvars geps cs)`.
 (def- xan-t18b-parse-gen-hdr (hdr)
@@ -1349,10 +1325,6 @@
              (cons nil (cat "Unmodelled dyn value: (dyn " hit ") in top-level"))
              (xan-t18b-chk-reach-dyn (cdr forms) reach dts))))
         (t (xan-t18b-chk-reach-dyn (cdr forms) reach dts))))))
-
-;;; ============================================================================
-;;; Section 7: Call resolution, monomorphization, scrubbing, and zero-instance gate
-;;; ============================================================================
 
 ;; Lowered name of an effect-trait method at concrete tuple `tup`.
 (def xan-t18b-impl-name ((tn str) tup (m str))

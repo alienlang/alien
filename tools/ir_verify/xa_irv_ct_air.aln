@@ -1,6 +1,3 @@
-;;; ============================================================================
-;;; Section 12: Level A Constant-Time Taint Verifier (target-independent AIR-L)
-;;; ============================================================================
 ;;; Abstract value (vec s kz ko hz fx rs so nn po ln): s = value may depend on a secret, kz/ko = bits 0..15 known
 ;;; zero/one, hz = bits 16..63 known zero, fx = value is in the signed 61-bit fixnum range, rs = set of abstract regions the
 ;;; value may point into (nil = not a pointer, "unk" = unattributed), so = stack offset (Level B only), nn = value
@@ -281,9 +278,7 @@
          (if (null (xct-zct v)) "" (cat "z" (str (xct-zct v))))
          (if (xct-f60 v) "m" ""))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Known-bits transfer functions (shared by both levels)
-;;; ---------------------------------------------------------------------------
 ;;; A result that is not an exact stack address takes its operands' region sets through xct-mem-rs, so a Level B
 ;;; frame address rewritten by any of them (xor with the heap pointer, not, a shift, a multiply, a zero extension)
 ;;; becomes unattributed, never a pointer into the other operand's regions alone.
@@ -518,9 +513,7 @@
     ((fx= (fxand (xct-kz c) 1) 1) 0)
     (t -1)))
 
-;;; ---------------------------------------------------------------------------
 ;;; Conservative region store and violations (shared by both levels; state lives in the context map)
-;;; ---------------------------------------------------------------------------
 
 ;; Record a violation when the context is in its checking pass (deduplicated, insertion ordered).
 (def xct-viol ((c xai-cfg-map) (msg str)) -> xai-cfg-map
@@ -909,9 +902,7 @@
 ;; Public tagged fixnum result with taint s (low 3 bits known zero).
 (def xct-fixnum-av (s) (xct-mk s 7 0 nil nil nil nil))
 
-;;; ---------------------------------------------------------------------------
 ;;; Audited runtime helper CT summaries (shared by both levels)
-;;; ---------------------------------------------------------------------------
 
 ;; Explicit M4b x86-64 JIT compatibility trap aliases (`rt_err_i64_r0..15` -> `rt_err_not_num`,
 ;; `src/xa_comp_mod_m4b.aln:671-678`), audited by exact name with zero prefix wildcards.
@@ -1704,9 +1695,7 @@
       ((xct-rt-zc-kind-p kind) (xct-rt-apply-zc c kind name args site where))
       (t (bind (c2 r) (xct-rt-write c kind name args site where) (values c2 r t))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Entry specification: secret parameter kinds and initial abstract arguments
-;;; ---------------------------------------------------------------------------
 
 ;; Parse "fn:i,j,..." into (values ok-p fn-name index-list kind-overrides err). Each index may carry a kind
 ;; suffix declaring the parameter's type precondition: s = string with secret bytes, v = i64-vec with secret
@@ -1925,9 +1914,7 @@
       (or acc (if (eq v 'exact) (equal fname k) (xct-name-match-p fname k))))
     nil (get c "declass")))
 
-;;; ---------------------------------------------------------------------------
 ;;; AIR-L function parsing
-;;; ---------------------------------------------------------------------------
 
 ;; Parse the instruction forms of a block body into (values ok insts term err), the last form being the terminator.
 (def xct-parse-body ((forms any) (acc list))
@@ -2018,13 +2005,8 @@
         ((null (cdr hits)) (values (car hits) nil))
         (t (values nil (cat "ambiguous function name " want ": " (str hits))))))))
 
-;; Resolve a requested function name against the ordered names (CLI mode, allows unique module-suffix match).
-(def xct-resolve-name ((names list) (want str))
-  (xct-resolve-name-ex names want nil))
 
-;;; ---------------------------------------------------------------------------
 ;;; Level A per-function fixpoint
-;;; ---------------------------------------------------------------------------
 
 ;; Abstract value of an operand in the current block: SSA names read the value map (nil = not yet computed).
 (def xct-opnd ((c xai-cfg-map) x)
@@ -2665,9 +2647,7 @@
                                                 c2 (get c2 "fld")) (list "unk") nil)
                       r))))))))
 
-;;; ---------------------------------------------------------------------------
 ;;; Level A terminators, block evaluation and fixpoint
-;;; ---------------------------------------------------------------------------
 
 ;; Bind block parameters of bname to the edge arguments and mark the block reached (skipped while an argument is
 ;; not yet computed). A branch fact about a target parameter (a loop header testing its own parameter) describes the
@@ -2930,9 +2910,6 @@
              (c4 (xct-pass (put c3 "check" t))))
         (values (xct-copy-keys c4 c0 (xct-frame-keys)) (get c4 "ret") (get c4 "ret-di") (get c4 "ret-diz") (get c4 "ret-uk"))))))
 
-;; Analyze parsed function pf for argument values avs to its fixpoint plus one checking pass: (values c ret).
-(def xct-run-fn ((c xai-cfg-map) pf (avs list))
-  (bind (c2 r _rdi _rdz _ruk) (xct-run-fn-di c pf avs (map) nil) (values c2 r)))
 
 ;; Parsed record of module function name (cached); an unparsable body yields its error string.
 (def xct-get-parsed ((c xai-cfg-map) (name str))

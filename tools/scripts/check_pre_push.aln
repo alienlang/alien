@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/check_pre_push.aln -- Fast, fail-closed Pure-Alien pre-commit & pre-push gate.
 ;;; Enforces standing repo rules mechanically before commit (`.githooks/pre-commit`, `--staged`) and before push
 ;;; (`make check-pre-push`, `.githooks/pre-push`, `tools/ci/pre-push-gate.yml`):
 ;;;   1. Zero committed binary blobs (*.a, *.o, *.so, *.so.*, *.dylib, *.dll, *.exe, and *.wasm outside docs/)
@@ -2664,42 +2663,33 @@
              (_c0 (g-run (list "commit" "-q" "-m" "init")))
              (c0-sha (s/trim (at (g-run (list "rev-parse" "HEAD")) 1)))
              (chk-st (lambda () -> i64 (at (sh/exec-in-dir td em-env (list run-abs "--lib-dir" lib-abs sc-abs "--staged" "--trusted-ref" "HEAD") "") 0)))
-             ;; 1. Genuine shrink -> PASS (rc=0)
              (_w1 (sh/write-atomic (cat td "/ext/touch/a.c") "int a = 1;\nint b = 2;\n" nil))
              (_a1 (g-run (list "add" "ext/touch/a.c"))) (rc-shr (chk-st))
-             ;; 2. Line-packed byte growth -> FAIL (rc!=0)
              (_w2 (sh/write-atomic (cat td "/ext/touch/a.c")
                     "int a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8,i=9,j=10,k=11,l=12,m=13,n=14,o=15,p=16,q=17,r=18,s=19,t=20;\nint z=999999999;\n" nil))
              (_a2 (g-run (list "add" "ext/touch/a.c"))) (rc-pk (chk-st))
-             ;; 3. Exact same-bucket git mv -> PASS (rc=0)
              (_r2 (g-run (list "reset" "--hard" "-q" "HEAD"))) (_m3b (sh/mkdir-p (cat td "/ext/touch/sub")))
              (_mv (g-run (list "mv" "ext/touch/a.c" "ext/touch/sub/a.c"))) (rc-mv (chk-st))
-             ;; 4. Staged 100644 non-executable src/poly.ALN with #!/usr/bin/env -Spython3 -> FAIL (rc!=0)
              (_r3 (g-run (list "reset" "--hard" "-q" "HEAD")))
              (_w4 (sh/write-atomic (cat td "/src/poly.ALN") "#!/usr/bin/env -Spython3\nprint(1)\n" nil))
              (_a4 (g-run (list "add" "src/poly.ALN"))) (rc-sh (chk-st))
-             ;; 5. Staged in-place conversion tests/bsd/chmod (#!/bin/sh 3 lines -> #!/usr/bin/env alien-run 7 lines) -> PASS (rc=0)
              (_r4 (g-run (list "reset" "--hard" "-q" "HEAD")))
              (_w5 (sh/write-atomic (cat td "/tests/bsd/chmod") "#!/usr/bin/env alien-run\n(def a 1)\n(def b 2)\n(def c 3)\n(def d 4)\n(def e 5)\n(def f 6)\n" nil))
              (_a5 (g-run (list "add" "tests/bsd/chmod"))) (rc-cv (chk-st))
-             ;; 6. Staged 160000 gitlink + .gitmodules `ignore = all` + repo `diff.ignoreSubmodules = all` -> FAIL (rc!=0)
              (_r5 (g-run (list "reset" "--hard" "-q" "HEAD"))) (_igm (g-run (list "config" "diff.ignoreSubmodules" "all")))
              (_wgm (sh/write-atomic (cat td "/.gitmodules") "[submodule \"ext/sub\"]\n\tpath = ext/sub\n\turl = https://example.invalid/x.git\n\tignore = all\n" nil))
              (_agm (g-run (list "add" ".gitmodules"))) (_agl (g-run (list "update-index" "--add" "--cacheinfo" (cat "160000," c0-sha ",ext/sub"))))
              (rc-gl (chk-st)) (_ugm (g-run (list "config" "--unset" "diff.ignoreSubmodules")))
-             ;; 7. Intermediate-commit add-then-delete 120000 symlink in outgoing range -> FAIL (rc!=0)
              (_r6 (g-run (list "reset" "--hard" "-q" "HEAD")))
              (_ln (sh/exec-cmd (list "ln" "-s" "a.c" (cat td "/ext/touch/sneaky")) ""))
              (_as1 (g-run (list "add" "ext/touch/sneaky"))) (_cs1 (g-run (list "commit" "-q" "-m" "add symlink")))
              (_rm1 (g-run (list "rm" "-q" "ext/touch/sneaky"))) (_cs2 (g-run (list "commit" "-q" "-m" "del symlink")))
              (rc-sym (at (sh/exec-in-dir td em-env (list run-abs "--lib-dir" lib-abs sc-abs "--base" c0-sha "--head" "HEAD" "--trusted-ref" c0-sha "--skip-review-trailer") "") 0))
-             ;; 8. Staged 100755 `#!/bin/sh` `tests/abi/stub.c` in a shrinking `tests/abi/` bucket -> FAIL (rc!=0)
              (_r7 (g-run (list "reset" "--hard" "-q" c0-sha))) (_rm-old (g-run (list "rm" "-q" "tests/abi/old.c")))
              (_m8 (sh/mkdir-p (cat td "/tests/abi")))
              (_w8 (sh/write-atomic (cat td "/tests/abi/stub.c") "#!/bin/sh\necho smuggled\n" nil))
              (_ch8 (sh/exec-cmd (list "chmod" "+x" (cat td "/tests/abi/stub.c")) ""))
              (_a8 (g-run (list "add" "tests/abi/stub.c"))) (rc-st8 (chk-st))
-             ;; 9. Default noreply guard rejects non-noreply %ce with canonical %ae in BOTH --staged and --base/--head (redacted!)
              (_r8 (g-run (list "reset" "--hard" "-q" c0-sha)))
              (_w9 (sh/write-atomic (cat td "/ext/touch/a.c") "int a = 1;\n" nil)) (_a9 (g-run (list "add" "ext/touch/a.c")))
              (bad-ce-env (append em-env (list (cons "GIT_COMMITTER_EMAIL" "dev@sibling-corp.example"))))
@@ -2755,14 +2745,11 @@
                                                   (cons "ALIEN_TRUSTED_RUN" run-abs) (cons "ALIEN_TRUSTED_FMT" (cat tbin "/alien-fmt")))))
            (run-gate (lambda ((env any) (args (list str))) -> (vec any)
                        (sh/exec-in-dir td env (append (list run-abs "--lib-dir" lib-abs sc-abs) args) "")))
-           ;; 1. Pre-bootstrap direct-main push with 0 .lean changes -> PASS
            (c1 (st-edit td "notes.txt" "v2\n" "notes: bootstrap\n\nReviewed-By: gemini-4-neon, muse (0C/0H/0M)"))
            (r-boot-ok (run-gate env-orig (list "--base" c0 "--head" c1 "--trusted-ref" c0 "--require-ff")))
-           ;; 2. Pre-bootstrap .LEAN addition -> FAIL directly in provenance-gate
            (c1b (st-edit td "Sneaky.LEAN" "theorem x : 1 = 1 := rfl\n" "bad pre-bootstrap LEAN"))
            (r-boot-bad (run-gate env-orig (list "--base" c0 "--head" c1b "--trusted-ref" c0 "--skip-review-trailer")))
            (_r1 (st-git td (list "reset" "--hard" "-q" c1)))
-           ;; 3. Materialize post-bootstrap trusted base c2 with bench/verify/*.aln, Makefile, synced CI ymls, & proof_value.lock
            (_cp (sh/exec-cmd (list "/bin/sh" "-c"
                                    (cat "mkdir -p \"$2/.github/workflows\" \"$2/tools/ci\" && "
                                         "cp \"$1/bench/verify/\"*.aln \"$2/bench/verify/\" && "
@@ -2783,13 +2770,10 @@
            (_lk2 (sh/write-atomic (cat td "/bench/verify/proof_value.lock")
                    "lean-toolchain contract:domain @surface 582a63f8f9c5128067b688778c1051cf1464c3ca9d57b9325025c051c29b774a\n" nil))
            (c2 (st-snap td "bootstrap proof gate"))
-           ;; 4. Post-bootstrap direct origin/main push (ALIEN_PUSH_REMOTE=origin --require-ff) -> PASS
            (c3 (st-edit td "notes.txt" "v3\n" "notes: post-bootstrap\n\nReviewed-By: gemini-4-neon, muse (0C/0H/0M)"))
            (r-post-ok (run-gate env-orig (list "--base" c2 "--head" c3 "--trusted-ref" c2 "--require-ff")))
-           ;; 5. Trusted-base mismatch (--base c3 != --trusted-ref c2 with --require-ff) -> FAIL specifically on base mismatch
            (c3b (st-edit td "notes.txt" "v3b\n" "notes: second post-bootstrap\n\nReviewed-By: gemini-4-neon, muse (0C/0H/0M)"))
            (r-mismatch (run-gate env-orig (list "--base" c3 "--head" c3b "--trusted-ref" c2 "--require-ff")))
-           ;; 6. Staged mode: clean edit -> PASS; uncoupled .lean -> FAIL specifically in provenance-gate
            (_w4 (sh/write-atomic (cat td "/notes.txt") "v4\n" nil)) (_a4 (st-git td (list "add" "notes.txt")))
            (r-stg-ok (run-gate env-orig (list "--staged" "--trusted-ref" c2)))
            (_w4b (sh/write-atomic (cat td "/NewDebt.LEAN") "theorem bad : 1 = 1 := rfl\n" nil)) (_a4b (st-git td (list "add" "NewDebt.LEAN")))

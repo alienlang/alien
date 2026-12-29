@@ -1,4 +1,3 @@
-;;; tools/scripts/pre_push/git_changes.aln -- Git reads shared by the pre-push helper checks in this folder.
 ;;; Helpers run from the trusted archive that check_pre_push.aln makes, so they may import only lib/ and this folder.
 
 (module git_changes

@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/pre_push/gate-pool-test.aln -- Self-test of gate_pool.aln with failing, hanging and killed jobs, callers and guards.
 ;;; The live cases start this program again as `--toy KIND`, which runs a few small jobs under a guard. Each case has a random
 ;;; mark in its environment. In the end no process may carry a mark, and no scratch directory may be left.
 ;;; Usage: tools/scripts/pre_push/gate-pool-test.aln
@@ -10,8 +9,6 @@
 ;; Count one check and print it when it failed.
 (def- check ((ok bool) (label str) (detail str) (fails i64)) -> i64 !io
   (if ok fails (progn (print (cat "[FAIL] gate-pool: " label (if (equal detail "") "" (cat "\n" detail)))) (fx+ fails 1))))
-
-;; ---- Results of a group ----
 
 ;; Cases of `gp/judge`: #(label given-cases exit-code why lines problems).
 (def- judge-cases () -> (list any)
@@ -33,8 +30,6 @@
   (if (null cs) fails
     (let* ((c (car cs)) (got (gp/judge (at c 1) (gp/make-end (at c 2) (at c 3) (at c 4) 1))))
       (check-judge (cdr cs) (check (equal got (at c 5)) (at c 0) (string-join got "\n") fails)))))
-
-;; ---- Process numbers ----
 
 ;; Write the two files of a process in a made-up /proc: number, name, state, parent, session, start time and SigIgn mask.
 (def- put-proc ((proc str) (pid i64) (name str) (state str) (ppid i64) (session i64) (start i64) (ign str)) -> bool !fs
@@ -66,8 +61,6 @@
 (def- check-numbers ((fails i64)) -> i64 !io
   (let ((r (gp/split-found (list (proc-of 5 100) (proc-of 6 100) (proc-of 7 100)) (list (proc-of 5 100) (proc-of 6 200)))))
     (check (and (equal (car r) (list 5)) (equal (cdr r) (list 6 7))) "only a process that still is the marked one is killed, and the others go on" (str r) fails)))
-
-;; ---- Toy runs ----
 
 ;; Jobs of a toy run. `$READY` is a file by which a job says that it and its children run.
 (def- toy-jobs ((kind str)) -> (list any)

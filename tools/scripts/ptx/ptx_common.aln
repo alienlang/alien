@@ -1,14 +1,10 @@
-;;; tools/scripts/ptx/ptx_common.aln -- Shared C preprocessing, PTX array extraction, tokenizer, and SHA-256 helpers
-
 (module ptx_common
   (export find-cc ascii-lower sha256-hex unescape-c-string
           strip-includes own-lines preprocess extract-arrays normalize-ptx)
   (import str :as s)
   (import sh :as sh)
 
-  ;; -------------------------------------------------------------------------
   ;; Character classification & string helpers
-  ;; -------------------------------------------------------------------------
 
   ;; Returns t iff byte b is ASCII whitespace (space, HTAB, LF, VT, FF, CR).
   (def- ws-byte-p ((b i64)) -> bool
@@ -81,9 +77,7 @@
     (let ((g (sh/which "gcc")))
       (if (not (null g)) g (sh/which "cc"))))
 
-  ;; -------------------------------------------------------------------------
   ;; C string literal unescaping
-  ;; -------------------------------------------------------------------------
 
   ;; Maps a single-character C escape suffix byte to its unescaped byte value, or -1 if special.
   (def- simple-c-escape ((b i64)) -> i64
@@ -145,9 +139,7 @@
     (let ((n (len text)))
       (if (fx= n 0) "" (unescape-loop text 0 n (strbuf-new n)))))
 
-  ;; -------------------------------------------------------------------------
   ;; C include stripping & preprocessing
-  ;; -------------------------------------------------------------------------
 
   ;; Parses a preprocessor #include directive on line, returning (cons 'local name), (cons 'sys ""), or nil.
   (def- parse-include-line ((line str)) -> (? (pair sym str))
@@ -286,9 +278,7 @@
             (at res2 1)
             (error (cat path ": " (s/trim (at res2 2)))))))))
 
-  ;; -------------------------------------------------------------------------
   ;; String-initialized C byte array extraction
-  ;; -------------------------------------------------------------------------
 
   ;; Scans from the '[' of a C array declarator to its matching ']' on the same line, or returns -1.
   (def- scan-bracket-close ((text str) (i i64) (n i64)) -> i64
@@ -380,9 +370,7 @@
   (def extract-arrays ((source str)) -> (list (pair str str))
     (extract-arrays-loop source 0 (len source) nil))
 
-  ;; -------------------------------------------------------------------------
   ;; PTX instruction/directive tokenizer
-  ;; -------------------------------------------------------------------------
 
   ;; Scans a bare PTX token (no whitespace, double quote, or slash) starting at i.
   (def- scan-bare-ptx-tok ((ptx str) (i i64) (n i64)) -> i64

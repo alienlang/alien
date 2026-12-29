@@ -1,9 +1,6 @@
-;;; tools/ml/alien_serve.aln -- Standalone Pure-Alien Production OpenAI-Compatible HTTP/SSE Server CLI
-;;;
 ;;; Serves real HuggingFace Llama-3.1 checkpoints over HTTP/1.1 + Server-Sent Events (zero Python)
 ;;; with continuous batching, chunked prefill, refcounted radix KV prefix cache, W4A16 CUDA Graphs,
 ;;; GPU-native JSON-schema constrained decoding, and Prometheus /metrics.
-;;;
 ;;; Build:
 ;;;   build/alien --acr -O2 --lib-dir lib --file tools/ml/alien_serve.aln --out-elf build/alien-serve
 ;;; Run:

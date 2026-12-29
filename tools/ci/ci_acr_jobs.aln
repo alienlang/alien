@@ -1,4 +1,3 @@
-;;; tools/ci/ci_acr_jobs.aln -- The jobs of multi-target.yml that run the ACR suites, pinned by the SHA-256 of their text.
 ;;; tools/ci/check_ci_coverage.aln runs this beside ci_coverage.aln, on both copies of the workflow. A pinned job cannot lose a
 ;;; shard, a step or a check unseen, so the pins cover the matrix, --shard and --jobs together. `required-recipes` in
 ;;; ci_required.aln pins the two recipes in the Makefile. An `if:` on the step of ci-summary that checks the results, and a

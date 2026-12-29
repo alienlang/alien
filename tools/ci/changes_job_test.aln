@@ -1,5 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/ci/changes_job_test.aln -- Offline tests of the `changes` job of multi-target.yml, which chooses docs-fast or full CI
 ;;; Usage: build/alien-run --lib-dir lib tools/ci/changes_job_test.aln [WORKFLOW]
 ;;; Runs the job's own script in shallow clones of a small repository. Needs bash and git.
 

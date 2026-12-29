@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/alienkey.aln -- Standalone Headless / Developer CLI for AlienKey (`AOSVLT1` A/B Store).
-;;;
 ;;; Hardened against 3-provider adversarial red-team (Opus+Neon+Sol):
 ;;;   - Safe shebang (`#!/usr/bin/env alien-run`, zero relative CWD hijack).
 ;;;   - Zero secrets in CLI argv (reads `ALIENKEY_PASS`, `ALIENKEY_SECRET`, `ALIENKEY_RK1` from env).
@@ -34,7 +32,6 @@
 ;;;   - Fail-closed `ERR_EXIST` on `init`/`restore` where an anchor or slot exists (requires explicit `--force`,
 ;;;     which removes the old slots before it reports success).
 ;;;   - Fail-closed backup collection using real vault UUID (`0600` file, `RK1` emitted on `stderr`).
-;;;
 ;;; Commands:
 ;;;   init <dir> [--test-kdf] [--force]
 ;;;   add <dir> <label> <user> <url> [--cat site|app|os]

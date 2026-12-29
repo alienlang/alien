@@ -1,6 +1,4 @@
-;;; ============================================================================
 ;;; 8. Multicore Spawn Worker Pools (Parallel Scan & Parallel Compile)
-;;; ============================================================================
 
 ;; Send one initial job to each spawned actor worker and return remaining queued jobs plus active count.
 (def (xal-dispatch-init a) ((pids (list pid)) (jobs (list a)) (pending i64)) !actors
@@ -767,9 +765,7 @@
           (values nil err)
           (xal-load-xao2-seq-map key (cdr paths) (if verified-raws (cdr verified-raws) nil) raws-map (cons obj acc)))))))
 
-;;; ============================================================================
 ;;; 9. Incremental Multi-File Build Pipeline + Manifest Fast-Path Plan Cache (_plan_v2.bin)
-;;; ============================================================================
 
 ;;; Manifest-level content-verified plan key: hashes comp-key + every (path, src-hash16)
 ;; Return the default x86-64 binary plan cache filename (_plan_v2.bin).
@@ -1122,9 +1118,7 @@
     (let ((key (car keys)))
       (xal-map-to-alist (cdr keys) mp (cons (cons key (get mp key)) acc)))))
 
-;;; ============================================================================
 ;;; Cross-module interface (struct/data metas + typed/unique signatures)
-;;; ============================================================================
 ;;; The compiler itself derives each module's interface (`xa-xao-iface`, run once
 ;;; per distinct source+compiler and cached as an authenticated xif_<key>.xif
 ;;; file). Line protocol: "XIF1" / "T trig..." / "M <meta>" / "S <name> <ar> <stub>".

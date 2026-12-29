@@ -1,6 +1,4 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/sync-doc-links.aln -- Pure-Alien documentation link verifier & synchronizer
-;;;
 ;;; Verifies and synchronizes local file links, Markdown #anchor links, and
 ;;; source-code deep links (path#L<line> and path#L<start>-L<end>) across Alien
 ;;; documentation without Python or external shell dependencies.
@@ -13,9 +11,7 @@
 (import sync_doc_checks.hygiene :as hyg)
 (import sync_doc_checks.extra :as sde)
 
-;; ===========================================================================
 ;; Type Aliases
-;; ===========================================================================
 
 ;; Ordered list of strings for lines, paths, and diagnostic messages.
 (type StrList (list str))
@@ -62,9 +58,7 @@
 ;; Relocation table pairing symbol-move map with per-file contiguous line-range entries.
 (type MoveMap (pair (map str str) (map str (list MoveRange))))
 
-;; ===========================================================================
 ;; Pure Core: ASCII, String & Character Helpers
-;; ===========================================================================
 
 ;; Tests whether an ASCII byte is space, tab, LF, VT, FF, or CR.
 (def- ws-byte-p ((b i64)) -> bool
@@ -173,9 +167,7 @@
   (let ((lf (bytes-find-byte raw 0 10)))
     (if (and (fx> lf 0) (fx= (byte raw (fx- lf 1)) 13)) "\r\n" "\n")))
 
-;; ===========================================================================
 ;; Pure Core: Fenced Code Blocks & BENCH Marker Detection
-;; ===========================================================================
 
 ;; Detects a CommonMark opening/closing fence (0..3 leading spaces followed by 3+ backticks or tildes).
 (def- fence-marker ((line str))
@@ -213,9 +205,7 @@
 (def- step-bench ((line str) (in-bench bool)) -> (vec bool)
   (hyg/sdh-step-bench-line line in-bench))
 
-;; ===========================================================================
 ;; Pure Core: Markdown Inline Link Scanner
-;; ===========================================================================
 
 ;; Returns the last byte index of ch in s at or before i, or -1 if absent.
 (def- last-byte-pos ((s str) (i i64) (ch i64)) -> i64
@@ -515,9 +505,7 @@
                        (vec 'err (cat "invalid line range (end < start): #" frag)))
                       (t (vec 'ok (cdr r1) (cdr r2))))))))))))))
 
-;; ===========================================================================
 ;; Pure Core: GFM Heading Slugging & HTML Anchor Indexing
-;; ===========================================================================
 
 ;; Strips HTML tags (<...>) outside inline code spans in O(N) so backticked generics like `Option<T>` stay intact.
 (def- strip-html-tags-loop ((txt str) (i i64) (n i64) (no-bt (map i64 bool)) (acc StrList)) -> str
@@ -848,9 +836,7 @@
 (def- index-md-anchors ((content str)) -> SlugSet
   (index-md-anchors-buf content 0 (len content) nil (map) (map)))
 
-;; ===========================================================================
 ;; Pure Core: Comment & String-Aware Source Line Strippers
-;; ===========================================================================
 
 ;; Finds the closing '|' of a bar-quoted Alien symbol starting at i, skipping \| escapes.
 (def- scan-bar-sym-end ((raw str) (i i64) (n i64)) -> i64
@@ -962,9 +948,7 @@
          (lean-strip-loop raw (scan-quoted-end raw (fx+ i 1) n 34) n 0 seg acc))
         (t (lean-strip-loop raw (fx+ i 1) n 0 seg acc))))))
 
-;; ===========================================================================
 ;; Pure Core: Source File Symbol Indexing
-;; ===========================================================================
 
 ;; Records a 1-based line number under key in the symbol index, skipping empty keys and duplicate lines.
 (def- idx-add ((idx SymIndex) (key str) (ln i64)) -> SymIndex
@@ -1616,9 +1600,7 @@
       (let ((init-state (if (eq kind 'lean) 0 nil)))
         (index-source-loop (s/split-lines content) 1 kind init-state (map))))))
 
-;; ===========================================================================
 ;; Pure Core: Symbol Normalization, Alias Table & Candidate Selection
-;; ===========================================================================
 
 ;; Returns the builtin-to-runtime alias map for operators and 1-token defaults.
 (def- builtin-alias-map () -> AliasMap
@@ -1716,9 +1698,7 @@
     old-ln
     (let ((c0 (car cands))) (nearest-line-loop (cdr cands) old-ln c0 (abs-diff c0 old-ln)))))
 
-;; ===========================================================================
 ;; Pure Core: Line Rewriting & Path Resolution
-;; ===========================================================================
 
 ;; Rebuilds a single line by applying ascending non-overlapping #(start end replacement) edits.
 (def- apply-edits-loop ((line str) (pos i64) (n i64) (edits EditList) (acc StrList)) -> str
@@ -1913,9 +1893,7 @@
              (rem (drop-common-segs dparts tparts)))
         (string-join (prepend-dotdots (car rem) (cdr rem)) "/")))))
 
-;; ===========================================================================
 ;; Imperative Shell: Repo Discovery, Caching & Safe Atomic I/O
-;; ===========================================================================
 
 ;; Checks whether dir looks like the Alien repository root (contains README.md and docs/).
 (def- repo-root-p ((dir str)) -> bool !fs-ro

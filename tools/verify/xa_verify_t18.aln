@@ -1,12 +1,9 @@
-;;; xa_verify_t18.aln -- Wave-T18D verification support for alien-verify.
 ;;; Part 1: container-element refinements for (vec P), (list P), (pvec P), (map K P) modelled as universal element
 ;;; facts assumed at callee entry, proved at call sites/returns/writes, and yielded on element reads.
 ;;; Part 2: open-record (&open) helpers preserving unknown extra keys soundly, fixing optional refined fields on
 ;;; closed/open records, plain-alias refinement chains in record fields, and closed/open-to-open width coercion.
 
-;;; ============================================================================
 ;;; Part 1: Container-element refinement syntax, expansion and kinding
-;;; ============================================================================
 
 ;; True when `ty` is a top-level refined-element container: (list P), (pvec P), (vec P [N]), (!vec P [N]),
 ;; (map K P), or (!map K P) where P is a bare refined alias and K mentions no refined alias.
@@ -82,9 +79,7 @@
           (xan-kind-compat-p (xan-t12-ref-k-base (cddr actual)) (cddr expected))))
     (t nil)))
 
-;;; ============================================================================
 ;;; Part 1b: Element refinement proofs, assumptions and container discharge
-;;; ============================================================================
 
 ;; True when a validated value kind `vk` can satisfy refinement base kind `base-k` (including exint -> int with fix61).
 (def- xan-t18-elem-base-ok-p (vk base-k)
@@ -268,9 +263,7 @@
       (cons t (cons st rk))
       (xan-t18-check-container-arg rid eff-rk eff-ret st genv (cat "return of " nm)))))
 
-;;; ============================================================================
 ;;; Part 1c: Symbolic evaluators for refined-element container operations
-;;; ============================================================================
 
 ;; Record an `utd-arg` fact when an unvalidated element is stored into a container so DAG walking never launders it.
 (def- xan-t18-mark-utd-elem (st eid ek)
@@ -984,9 +977,7 @@
          (xan-t18-eval-del-brs hd ar nil))))
     (t (cons nil (cat "Unsupported or unmodeled op in verified contract/body: (" (str hd) " ...)")))))
 
-;;; ============================================================================
 ;;; Part 2: Open-record (&open) and record-refinement soundness helpers
-;;; ============================================================================
 
 ;; Follow a chain of plain type aliases to see whether a symbol resolves to a refinement shape `(Base b pred...)`.
 (def xan-t18-rec-follow-refine (ty aliases (depth i64))
