@@ -198,131 +198,151 @@
         (run-ok args "eject after releasing the lock")
         (need (sh/dir-p target) "unlocked eject did not publish target"))))
 
+  ;; Prepare isolated asset, symlink, and FIFO fixture trees under `d` for parallel eject security checks.
+  (def- setup-eject-fixtures ((d str)) -> bool (!io !fs !exec)
+    (let* ((assets (cat d "/assets"))
+           (assets-sym (cat d "/assets_sym"))
+           (assets-fifo (cat d "/assets_fifo")))
+      (sh/mkdir-p assets)
+      (sh/mkdir-p assets-sym)
+      (sh/mkdir-p assets-fifo)
+      (write-file (cat assets "/sample.txt") "asset-ok\n")
+      (write-file (cat assets-sym "/sample.txt") "asset-ok\n")
+      (write-file (cat assets-fifo "/sample.txt") "asset-ok\n")
+      (write-file (cat d "/victim.txt") "SAFE-ORIG")
+      (run-ok (list "ln" "-s" (cat d "/victim.txt") (cat d "/Out.swift")) "ln -s Out.swift")
+      (run-ok (list "ln" "-s" "/etc/hosts" (cat assets-sym "/evil_link")) "ln -s")
+      (run-ok (list "mkfifo" (cat assets-fifo "/evil_fifo")) "mkfifo")
+      (run-ok (list "ln" "-s" assets (cat d "/AssetsSym")) "ln -s AssetsSym")
+      t))
+
+  ;; Verify Swift initial publish, default no-replace refusal, --force swap, and TargetSym symlink refusal on `out-sw`.
+  (def- check-swift-swap-seq ((d str) (out-sw str) (sw-scr str)) -> bool (!io !fs-ro !exec)
+    (need (sh/file-p (cat out-sw "/Package.swift")) "missing Swift Package.swift")
+    (need (sh/file-p (cat out-sw "/project.yml")) "missing Swift project.yml")
+    (need (equal (read-file (cat out-sw "/Sources/FlexDemo/Resources/assets/sample.txt")) "asset-ok\n")
+          "asset copy failed")
+    (need-cmd-fail (eject-argv sw-scr (list "--out" out-sw "--app-name" "FlexDemo" "--mode" "eject"))
+                   "default eject overwrote existing dir")
+    (run-ok (eject-argv sw-scr (list "--out" out-sw "--app-name" "FlexDemo" "--mode" "eject" "--force"))
+            "emit_swift --force")
+    (run-ok (list "ln" "-s" out-sw (cat d "/TargetSym")) "ln -s TargetSym")
+    (need-cmd-fail (eject-argv sw-scr (list "--out" (cat d "/TargetSym") "--app-name" "FlexDemo" "--mode" "eject" "--force"))
+                   "--force eject did not reject symlink target"))
+
   ;; Verify atomic eject, determinism, no-replace default, --force swap, and symlink/FIFO asset defense.
-  (def check-eject-security ((work-dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (def check-eject-security ((work-dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((d (cat work-dir "/eject_sec"))
            (assets (cat d "/assets"))
            (out-sw (cat d "/SwiftProj"))
            (out-kt (cat d "/KotlinProj"))
+           (eject-bin (cat d "/eject_fs_test"))
            (sw-scr "examples/touch/emit_swift.aln")
            (kt-scr "examples/touch/emit_kotlin.aln")
-           (_ (run-ok (list "mkdir" "-p" assets) "mkdir eject_sec"))
-           (_ (write-file (cat assets "/sample.txt") "asset-ok\n"))
-           ;; 1. Swift eject initial publish
-           (_ (run-ok (eject-argv sw-scr (list "--out" out-sw "--app-name" "FlexDemo" "--mode" "eject" "--assets-dir" assets))
-                      "emit_swift eject"))
-           (_ (need (sh/file-p (cat out-sw "/Package.swift")) "missing Swift Package.swift"))
-           (_ (need (sh/file-p (cat out-sw "/project.yml")) "missing Swift project.yml"))
-           (_ (need (equal (read-file (cat out-sw "/Sources/FlexDemo/Resources/assets/sample.txt")) "asset-ok\n")
-                    "asset copy failed"))
-           ;; 2. Default no-replace refusal
-           (_ (need-cmd-fail (eject-argv sw-scr (list "--out" out-sw "--app-name" "FlexDemo" "--mode" "eject"))
-                             "default eject overwrote existing dir"))
-           ;; 3. --force atomic swap
-           (_ (run-ok (eject-argv sw-scr (list "--out" out-sw "--app-name" "FlexDemo" "--mode" "eject" "--force"))
-                      "emit_swift --force"))
-           ;; 3b. --force MUST refuse symlink target dir, and single-file .swift MUST refuse symlink target file
-           (_ (run-ok (list "ln" "-s" out-sw (cat d "/TargetSym")) "ln -s TargetSym"))
-           (_ (need-cmd-fail (eject-argv sw-scr (list "--out" (cat d "/TargetSym") "--app-name" "FlexDemo" "--mode" "eject" "--force"))
-                             "--force eject did not reject symlink target"))
-           (_ (write-file (cat d "/victim.txt") "SAFE-ORIG"))
-           (_ (run-ok (list "ln" "-s" (cat d "/victim.txt") (cat d "/Out.swift")) "ln -s Out.swift"))
-           (_ (need-cmd-fail (eject-argv sw-scr (list "--out" (cat d "/Out.swift") "--app-name" "FlexDemo" "--force"))
-                             "single-file emit_swift followed symlink target"))
-           (_ (need (equal (read-file (cat d "/victim.txt")) "SAFE-ORIG") "symlink victim was modified"))
-           ;; 4. Kotlin eject + symlink/FIFO rejection
-           (_ (run-ok (eject-argv kt-scr (list "--out" out-kt "--app-name" "FlexDemo" "--package" "com.example.flexdemo"
-                                               "--mode" "eject" "--assets-dir" assets))
-                      "emit_kotlin eject"))
-           (_ (need (sh/file-p (cat out-kt "/app/build.gradle.kts")) "missing Kotlin app/build.gradle.kts"))
-           (_ (run-ok (list "ln" "-s" "/etc/hosts" (cat assets "/evil_link")) "ln -s"))
-           (_ (need-cmd-fail (eject-argv kt-scr (list "--out" (cat d "/BadSym") "--app-name" "FlexDemo"
-                                                      "--package" "com.example.flexdemo" "--mode" "eject" "--assets-dir" assets))
-                             "symlink in --assets-dir was not rejected"))
-           (_ (run-ok (list "rm" "-f" (cat assets "/evil_link")) "rm evil_link"))
-           (_ (run-ok (list "mkfifo" (cat assets "/evil_fifo")) "mkfifo"))
-           (_ (need-cmd-fail (eject-argv kt-scr (list "--out" (cat d "/BadFifo") "--app-name" "FlexDemo"
-                                                      "--package" "com.example.flexdemo" "--mode" "eject" "--assets-dir" assets))
-                             "FIFO in --assets-dir was not rejected"))
-           ;; 5. An active .eject.lock must block a competing publisher.
-           (_ (check-eject-lock d sw-scr))
-           ;; 6. Sol M9: atomic openat(O_NOFOLLOW) rejects symlink --assets-dir leaf (both bare and trailing-slash!)
-           (_ (run-ok (list "rm" "-f" (cat assets "/evil_fifo")) "rm evil_fifo"))
-           (_ (run-ok (list "ln" "-s" assets (cat d "/AssetsSym")) "ln -s AssetsSym"))
-           (_ (need-cmd-fail (eject-argv sw-scr (list "--out" (cat d "/BadAssetsSym") "--app-name" "FlexDemo"
-                                                      "--mode" "eject" "--assets-dir" (cat d "/AssetsSym")))
-                             "symlink --assets-dir root was not rejected"))
-           (_ (need-cmd-fail (eject-argv sw-scr (list "--out" (cat d "/BadAssetsSym2") "--app-name" "FlexDemo"
-                                                      "--mode" "eject" "--assets-dir" (cat d "/AssetsSym/")))
-                             "trailing-slash symlink --assets-dir root was not rejected"))
-           (_ (need-cmd-fail (eject-argv sw-scr (list "--out" (cat d "/BadAssetsSym3") "--app-name" "FlexDemo"
-                                                      "--mode" "eject" "--assets-dir" (cat d "/AssetsSym/.")))
-                             "symlink/. --assets-dir root was not rejected"))
-           ;; R22: bare copy-assets . succeeds atomically via open-dir-leaf-nofollow while symlink/. stays rejected
-           (_ (run-ok (list "build/alien" "--lib-dir" "lib" "-O2" "--file"
-                            "examples/touch/native_eject_fs.aln" "--bin" (cat d "/eject_fs_test"))
-                      "compile native_eject_fs.aln"))
-           (_ (run-ok (list "sh" "-c" "cd \"$1\" && \"$2\" copy-assets . \"$3\""
-                            "_" assets (cat d "/eject_fs_test") (cat d "/DotCopy"))
-                      "native_eject_fs copy-assets ."))
-           (_ (need (equal (read-file (cat d "/DotCopy/sample.txt")) "asset-ok\n") "dot asset copy failed"))
-           (_ (check-eject-fs-hardening d (cat d "/eject_fs_test")))
-           ;; 7. Sol L1: touch_cli.aln + emit_swift/emit_kotlin accept profile aliases (ui, wave3-v1, 2)
-           (_ (run-ok (list "build/alien-run" "--lib-dir" "lib" "examples/touch/touch_cli.aln" "build"
-                            "bench/touch/workloads/w1_flex500.aln" "--target" "swiftui" "--out" (cat d "/CliSwAlias")
-                            "--app-name" "CliSw" "--profile" "ui" "--mode" "codegen")
-                      "touch_cli swiftui --profile ui alias"))
-           (_ (run-ok (list "build/alien-run" "--lib-dir" "lib" "examples/touch/touch_cli.aln" "build"
-                            "bench/touch/workloads/w1_flex500.aln" "--target" "compose" "--out" (cat d "/CliKtAlias")
-                            "--app-name" "CliKt" "--package" "com.example.clikt" "--profile" "wave3-v1" "--mode" "codegen")
-                      "touch_cli compose --profile wave3-v1 alias"))
-           (_ (run-ok (eject-argv sw-scr (list "--out" (cat d "/EmitSwNum") "--app-name" "EmitSw" "--profile" "2" "--mode" "codegen"))
-                      "emit_swift --profile 2 alias")))
+           (_ (setup-eject-fixtures d))
+           ;; Wave 1 compiles/warms each distinct CLI script once in parallel on disjoint targets.
+           (rm1 (run-pool-map (parity-pool-jobs)
+                  (list (sub-job "emit_swift eject"
+                          (eject-argv sw-scr (list "--out" out-sw "--app-name" "FlexDemo" "--mode" "eject" "--assets-dir" assets)))
+                        (sub-job "emit_kotlin eject"
+                          (eject-argv kt-scr (list "--out" out-kt "--app-name" "FlexDemo" "--package" "com.example.flexdemo"
+                                                   "--mode" "eject" "--assets-dir" assets)))
+                        (sub-job "compile native_eject_fs.aln"
+                          (list "build/alien" "--lib-dir" "lib" "-O2" "--file" "examples/touch/native_eject_fs.aln" "--bin" eject-bin))
+                        (sub-job "touch_cli swiftui --profile ui alias"
+                          (list "build/alien-run" "--lib-dir" "lib" "examples/touch/touch_cli.aln" "build"
+                                "bench/touch/workloads/w1_flex500.aln" "--target" "swiftui" "--out" (cat d "/CliSwAlias")
+                                "--app-name" "CliSw" "--profile" "ui" "--mode" "codegen")))))
+           (_ (require-job-ok rm1 "emit_swift eject"))
+           (_ (check-swift-swap-seq d out-sw sw-scr))
+           ;; Wave 2 runs all remaining independent negative/alias/dot-copy checks across warm cached scripts.
+           (rm2 (run-pool-map (parity-pool-jobs)
+                  (list (sub-job "out_swift_sym"
+                          (eject-argv sw-scr (list "--out" (cat d "/Out.swift") "--app-name" "FlexDemo" "--force")))
+                        (sub-job "bad_kt_sym"
+                          (eject-argv kt-scr (list "--out" (cat d "/BadSym") "--app-name" "FlexDemo"
+                                                   "--package" "com.example.flexdemo" "--mode" "eject" "--assets-dir" (cat d "/assets_sym"))))
+                        (sub-job "bad_kt_fifo"
+                          (eject-argv kt-scr (list "--out" (cat d "/BadFifo") "--app-name" "FlexDemo"
+                                                   "--package" "com.example.flexdemo" "--mode" "eject" "--assets-dir" (cat d "/assets_fifo"))))
+                        (sub-job "bad_assets_sym1"
+                          (eject-argv sw-scr (list "--out" (cat d "/BadAssetsSym") "--app-name" "FlexDemo"
+                                                   "--mode" "eject" "--assets-dir" (cat d "/AssetsSym"))))
+                        (sub-job "bad_assets_sym2"
+                          (eject-argv sw-scr (list "--out" (cat d "/BadAssetsSym2") "--app-name" "FlexDemo"
+                                                   "--mode" "eject" "--assets-dir" (cat d "/AssetsSym/"))))
+                        (sub-job "bad_assets_sym3"
+                          (eject-argv sw-scr (list "--out" (cat d "/BadAssetsSym3") "--app-name" "FlexDemo"
+                                                   "--mode" "eject" "--assets-dir" (cat d "/AssetsSym/."))))
+                        (sub-job "touch_cli compose --profile wave3-v1 alias"
+                          (list "build/alien-run" "--lib-dir" "lib" "examples/touch/touch_cli.aln" "build"
+                                "bench/touch/workloads/w1_flex500.aln" "--target" "compose" "--out" (cat d "/CliKtAlias")
+                                "--app-name" "CliKt" "--package" "com.example.clikt" "--profile" "wave3-v1" "--mode" "codegen"))
+                        (sub-job "emit_swift --profile 2 alias"
+                          (eject-argv sw-scr (list "--out" (cat d "/EmitSwNum") "--app-name" "EmitSw" "--profile" "2" "--mode" "codegen")))))))
+      (require-job-fail rm2 "out_swift_sym" "single-file emit_swift followed symlink target")
+      (need (equal (read-file (cat d "/victim.txt")) "SAFE-ORIG") "symlink victim was modified")
+      (require-job-ok rm1 "emit_kotlin eject")
+      (need (sh/file-p (cat out-kt "/app/build.gradle.kts")) "missing Kotlin app/build.gradle.kts")
+      (require-job-fail rm2 "bad_kt_sym" "symlink in --assets-dir was not rejected")
+      (require-job-fail rm2 "bad_kt_fifo" "FIFO in --assets-dir was not rejected")
+      (check-eject-lock d sw-scr)
+      (require-job-fail rm2 "bad_assets_sym1" "symlink --assets-dir root was not rejected")
+      (require-job-fail rm2 "bad_assets_sym2" "trailing-slash symlink --assets-dir root was not rejected")
+      (require-job-fail rm2 "bad_assets_sym3" "symlink/. --assets-dir root was not rejected")
+      (require-job-ok rm1 "compile native_eject_fs.aln")
+      (run-ok (list "sh" "-c" "cd \"$1\" && \"$2\" copy-assets . \"$3\"" "_" assets eject-bin (cat d "/DotCopy"))
+              "native_eject_fs copy-assets .")
+      (need (equal (read-file (cat d "/DotCopy/sample.txt")) "asset-ok\n") "dot asset copy failed")
+      (check-eject-fs-hardening d eject-bin)
+      (require-job-ok rm1 "touch_cli swiftui --profile ui alias")
+      (require-job-ok rm2 "touch_cli compose --profile wave3-v1 alias")
+      (require-job-ok rm2 "emit_swift --profile 2 alias")
       (print "[PASS] atomic eject, no-replace, --force swap, lock contention, symlink/FIFO/TOCTOU asset defense, and CLI profile aliases")
       0))
 
   ;; Verify native_eject_fs rejects FIFO/dir publish-file, symlink/FIFO staged publish, and self/nested copy-assets.
-  (def- check-eject-fs-hardening ((d str) (eject-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (def- check-eject-fs-hardening ((d str) (eject-bin str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((hd (cat d "/hardening"))
            (_ (run-ok (list "mkdir" "-p" (cat hd "/pf_fifo") (cat hd "/pf_dir/sdir")
                             (cat hd "/pub_sym/sdir") (cat hd "/pub_fifo/sdir")
-                            (cat hd "/cp_self/src") (cat hd "/cp_nest/src"))
+                            (cat hd "/cp_self/src") (cat hd "/cp_nest/src")
+                            (cat hd "/cp_deep/src/l1/l2/l3"))
                       "mkdir hardening dirs"))
            (_ (run-ok (list "mkfifo" (cat hd "/pf_fifo/sfifo")) "mkfifo pf_fifo"))
-           (r-pf-fifo (sh/exec-cmd (list "timeout" "3" eject-bin "publish-file"
-                                         (cat hd "/pf_fifo/sfifo") (cat hd "/pf_fifo/tgt")) ""))
-           (_ (need (and (not (= (at r-pf-fifo 0) 0)) (not (= (at r-pf-fifo 0) 124)))
-                    "publish-file must reject FIFO immediately without deadlocking"))
-           (r-pf-dir (sh/exec-cmd (list eject-bin "publish-file"
-                                        (cat hd "/pf_dir/sdir") (cat hd "/pf_dir/tgt")) ""))
-           (_ (need (and (not (= (at r-pf-dir 0) 0)) (not (sh/dir-p (cat hd "/pf_dir/tgt"))))
-                    "publish-file must reject directory staged_file"))
            (_ (run-ok (list "ln" "-s" "/etc/passwd" (cat hd "/pub_sym/sdir/evil")) "ln -s pub_sym"))
-           (r-pub-sym (sh/exec-cmd (list eject-bin "publish"
-                                         (cat hd "/pub_sym/sdir") (cat hd "/pub_sym/tgt")) ""))
-           (_ (need (and (not (= (at r-pub-sym 0) 0)) (not (sh/dir-p (cat hd "/pub_sym/tgt"))))
-                    "publish must reject symlink inside staged_dir"))
            (_ (run-ok (list "mkfifo" (cat hd "/pub_fifo/sdir/evil_fifo")) "mkfifo pub_fifo"))
-           (r-pub-fifo (sh/exec-cmd (list "timeout" "3" eject-bin "publish"
-                                          (cat hd "/pub_fifo/sdir") (cat hd "/pub_fifo/tgt")) ""))
-           (_ (need (and (not (= (at r-pub-fifo 0) 0)) (not (= (at r-pub-fifo 0) 124))
-                         (not (sh/dir-p (cat hd "/pub_fifo/tgt"))))
-                    "publish must reject FIFO inside staged_dir without deadlocking"))
            (_ (write-file (cat hd "/cp_self/src/a.txt") "x\n"))
-           (_ (need-cmd-fail (list eject-bin "copy-assets" (cat hd "/cp_self/src") (cat hd "/cp_self/src"))
-                             "copy-assets must reject src == dst"))
            (_ (write-file (cat hd "/cp_nest/src/a.txt") "x\n"))
-           (_ (need-cmd-fail (list eject-bin "copy-assets" (cat hd "/cp_nest/src") (cat hd "/cp_nest/src/sub"))
-                             "copy-assets must reject dst inside src"))
-           (_ (check-subs! (read-file "examples/touch/native_eject_fs_core.aln")
-                (:both "native_eject_fs_core.aln must use dirfd syscalls with zero /proc/self/fd fallbacks"
-                  ("(fd-fstatat " "(fd-renameat2 " "(fd-readdir " "(fd-mkdirat " "(fd-fsync ")
-                  ("/proc/self/fd"))))
-           ;; Deep nested copy-assets goes through fd-mkdirat + fd-readdir at every level
-           (_ (run-ok (list "mkdir" "-p" (cat hd "/cp_deep/src/l1/l2/l3")) "mkdir cp_deep"))
            (_ (write-file (cat hd "/cp_deep/src/l1/l2/l3/leaf.txt") "deep\n"))
-           (_ (run-ok (list eject-bin "copy-assets" (cat hd "/cp_deep/src") (cat hd "/cp_deep/dst"))
-                      "copy-assets deep nested tree"))
-           (_ (need (equal (read-file (cat hd "/cp_deep/dst/l1/l2/l3/leaf.txt")) "deep\n")
-                    "deep nested copy-assets content mismatch")))
+           (rm (run-pool-map (parity-pool-jobs)
+                 (list (timed-job "pf_fifo" 3 (list eject-bin "publish-file" (cat hd "/pf_fifo/sfifo") (cat hd "/pf_fifo/tgt")))
+                       (sub-job "pf_dir" (list eject-bin "publish-file" (cat hd "/pf_dir/sdir") (cat hd "/pf_dir/tgt")))
+                       (sub-job "pub_sym" (list eject-bin "publish" (cat hd "/pub_sym/sdir") (cat hd "/pub_sym/tgt")))
+                       (timed-job "pub_fifo" 3 (list eject-bin "publish" (cat hd "/pub_fifo/sdir") (cat hd "/pub_fifo/tgt")))
+                       (sub-job "cp_self" (list eject-bin "copy-assets" (cat hd "/cp_self/src") (cat hd "/cp_self/src")))
+                       (sub-job "cp_nest" (list eject-bin "copy-assets" (cat hd "/cp_nest/src") (cat hd "/cp_nest/src/sub")))
+                       (sub-job "copy-assets deep nested tree"
+                         (list eject-bin "copy-assets" (cat hd "/cp_deep/src") (cat hd "/cp_deep/dst"))))))
+           (rc-pf-fifo (at (get rm "pf_fifo") 1))
+           (rc-pf-dir (at (get rm "pf_dir") 1))
+           (rc-pub-sym (at (get rm "pub_sym") 1))
+           (rc-pub-fifo (at (get rm "pub_fifo") 1)))
+      (need (and (not (= rc-pf-fifo 0)) (not (= rc-pf-fifo 124)))
+            "publish-file must reject FIFO immediately without deadlocking")
+      (need (and (not (= rc-pf-dir 0)) (not (sh/dir-p (cat hd "/pf_dir/tgt"))))
+            "publish-file must reject directory staged_file")
+      (need (and (not (= rc-pub-sym 0)) (not (sh/dir-p (cat hd "/pub_sym/tgt"))))
+            "publish must reject symlink inside staged_dir")
+      (need (and (not (= rc-pub-fifo 0)) (not (= rc-pub-fifo 124)) (not (sh/dir-p (cat hd "/pub_fifo/tgt"))))
+            "publish must reject FIFO inside staged_dir without deadlocking")
+      (require-job-fail rm "cp_self" "copy-assets must reject src == dst")
+      (require-job-fail rm "cp_nest" "copy-assets must reject dst inside src")
+      (check-subs! (read-file "examples/touch/native_eject_fs_core.aln")
+        (:both "native_eject_fs_core.aln must use dirfd syscalls with zero /proc/self/fd fallbacks"
+          ("(fd-fstatat " "(fd-renameat2 " "(fd-readdir " "(fd-mkdirat " "(fd-fsync ")
+          ("/proc/self/fd")))
+      (require-job-ok rm "copy-assets deep nested tree")
+      (need (equal (read-file (cat hd "/cp_deep/dst/l1/l2/l3/leaf.txt")) "deep\n")
+            "deep nested copy-assets content mismatch")
       0)))
