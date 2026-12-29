@@ -868,13 +868,14 @@
   ;; Modes 7/8/9 report used.len=4 on PCM_INFO (QEMU 8.2.2 compat / error / short); mode 10 reports 20.
   ;; Counts served PCM_INFO commands (cmd == 256) in ctrl[16].
   (def- mock-vsnd-loop ((mmio int) (dma int) (ctrl int) (s0 i64) (s2 i64)) -> i64 !ffi
-    (if (not (fx= (a/rd32 ctrl 0) 0)) (fx+ s0 s2)
-      (let* ((a0 (a/rd16 dma 258))
-             (a2 (a/rd16 dma 1282))
-             (mode (a/rd32 ctrl 8)))
+    (if (not (fx= (ffi-atomic-load-acq-u32 ctrl 0) 0)) (fx+ s0 s2)
+      (let ((a0 (a/rd16 dma 258)) (a2 (a/rd16 dma 1282)))
         (cond
           ((not (fx= a0 s0))
+           ;; The driver publishes the request and mode before advancing avail.idx.
+           (ffi-atomic-fence!)
            (let* ((cmd (a/rd32 dma 2048))
+                  (mode (a/rd32 ctrl 8))
                   (rlen (cond
                           ((not (fx= cmd 256)) 4)
                           ((or (fx= mode 7) (fx= mode 8) (fx= mode 9)) 4)
@@ -888,26 +889,36 @@
              (a/wr32 dma uoff 0)
              (a/wr32 dma (fx+ uoff 4) rlen)
              (a/wr32 mmio 96 1)
+             ;; Publish the payload and used entry before advancing used.idx.
+             (ffi-atomic-fence!)
              (ffi-write-u16 dma 514 ns0)
              (mock-vsnd-loop mmio dma ctrl ns0 s2)))
           ((not (fx= a2 s2))
+           (ffi-atomic-fence!)
            (let* ((uoff (fx+ 1540 (fx* (fxand s2 7) 8)))
                   (ns2 (fxand (fx+ s2 1) 65535))
-                  (st-code (if (fx= mode 6) 32771 32768)))
+                  (st-code (if (fx= (a/rd32 ctrl 8) 6) 32771 32768)))
              (a/wr32 dma 5136 st-code)
              (a/wr32 dma 5140 0)
              (a/wr32 dma uoff 0)
              (a/wr32 dma (fx+ uoff 4) 8)
              (a/wr32 mmio 96 1)
+             (ffi-atomic-fence!)
              (ffi-write-u16 dma 1538 ns2)
              (mock-vsnd-loop mmio dma ctrl s0 ns2)))
           (t (mock-vsnd-loop mmio dma ctrl s0 s2))))))
 
-  ;; Actor entry point for mock VirtIO-Sound worker thread.
+  ;; Signal readiness before accepting requests, then report the count at shutdown.
   (def- mock-vsnd-actor ((parent (pid i64)) (mmio int) (dma int) (ctrl int)) -> i64 (!ffi !actors)
+    (send parent -1)
     (let ((n (mock-vsnd-loop mmio dma ctrl 0 0)))
       (send parent n)
       n))
+
+  ;; Actor startup is not part of the production device's bounded poll budget.
+  (def- start-mock-vsnd ((mmio int) (dma int) (ctrl int)) -> bool (!ffi !actors)
+    (spawn mock-vsnd-actor (list (self) mmio dma ctrl))
+    (if (= (recv) -1) t (error "expected sound mock readiness")))
 
   ;; Tail-recursive spin helper before clearing mmio[112] (Status) to 0.
   (def- spin-clear-mmio ((mmio int) (rem i64)) -> i64 !ffi
@@ -1206,11 +1217,15 @@
                              (= (a/media-dev-ready mmio 512) 0))
                       "22e4: sound configures controlq(0)+eventq(1)+txq(2) & posts 8 eventq bufs before DRIVER_OK"))
            ;; Live mock Sound actor exercising production vsnd_run_pcm: happy + 5 PCM_INFO negs + TX non-OK
-           (_ (spawn mock-vsnd-actor (list (self) mmio dma ctrl)))
-           (n (a/chk! n (and (= (a/vsnd-run-pcm mmio 512 dma 8192 dpa st 16) 0)
-                             (= (a/rd16 st 0) 6) (= (a/rd16 st 2) 6)
-                             (= (a/rd16 st 8) 1) (= (a/rd16 st 10) 1))
-                      "22e4: production vsnd_run_pcm succeeds end-to-end (controlq=6, txq=1)"))
+           (_ (start-mock-vsnd mmio dma ctrl))
+           (pcm-rc (a/vsnd-run-pcm mmio 512 dma 8192 dpa st 16))
+           (pcm-ok (and (= pcm-rc 0) (= (a/rd16 st 0) 6) (= (a/rd16 st 2) 6)
+                        (= (a/rd16 st 8) 1) (= (a/rd16 st 10) 1)))
+           (n (a/chk! n pcm-ok
+                      (if pcm-ok ""
+                        (cat "22e4: production vsnd_run_pcm succeeds end-to-end (controlq=6, txq=1), rc="
+                             (str pcm-rc) " control avail/used=" (str (a/rd16 dma 258)) "/" (str (a/rd16 dma 514))
+                             " tx avail/used=" (str (a/rd16 dma 1282)) "/" (str (a/rd16 dma 1538))))))
            (_ (a/wr32 ctrl 8 1))
            (n (a/chk! n (= (a/vsnd-run-pcm mmio 512 dma 8192 dpa st 16) -25)
                       "22e4: PCM_INFO rejects bad direction (INPUT -> -25)"))
@@ -1231,7 +1246,7 @@
                              (= (a/rd32 dma 5136) 32771)
                              (= (a/rd16 st 8) 2) (= (a/rd16 st 10) 2))
                       "22e4: production vsnd_tx_frame rejects non-OK TX status 0x8003 (-24) & commits state"))
-           (_ (a/wr32 ctrl 0 1))
+           (_ (ffi-atomic-store-rel-u32! ctrl 0 1))
            (_ (recv))
            ;; media_probe_all: rejects short 64B out_counts / short out_evt; K0 no-op; 2 Inputs get live state + idle poll
            (_ (ffi-memset mwin 0 16384)) (_ (ffi-memset rdma 170 262144))
@@ -1369,10 +1384,10 @@
            ;; Mode 7 (streams=1, used.len=4 S_OK, valid caps, QEMU VendorID): media_probe_all rejects!
            (_ (a/wr32 pctrl 8 7))
            (_ (spawn qready-clear-actor (list (self) smmio pctrl)))
-           (_ (spawn mock-vsnd-actor (list (self) smmio sdma pctrl)))
+           (_ (start-mock-vsnd smmio sdma pctrl))
            (rc7 (probe-vsnd-until-pcm-info mwin rdma fb cnts pevt pctrl 50000))
            (pcm7 (a/rd32 pctrl 16))
-           (_ (a/wr32 pctrl 0 1)) (_ (recv)) (_ (recv))
+           (_ (ffi-atomic-store-rel-u32! pctrl 0 1)) (_ (recv)) (_ (recv))
            (n (a/chk! n0 (and (= rc7 0) (= pcm7 1) (= (a/rd64 cnts 16) 0)
                               (= (a/rd64 cnts 40) 1) (= (ffi-read-u8 cnts 204) 1))
                       (cat "22e6b: live media_probe_all rejects streams=1 4B S_OK PCM_INFO on QEMU VendorID (rc7="
@@ -1381,10 +1396,10 @@
            (_ (ffi-memset rdma 0 262144)) (_ (ffi-memset pctrl 0 64))
            (_ (a/wr32 pctrl 8 0))
            (_ (spawn qready-clear-actor (list (self) smmio pctrl)))
-           (_ (spawn mock-vsnd-actor (list (self) smmio sdma pctrl)))
+           (_ (start-mock-vsnd smmio sdma pctrl))
            (rc0 (probe-vsnd-until-pcm-info mwin rdma fb cnts pevt pctrl 50000))
            (pcm0 (a/rd32 pctrl 16))
-           (_ (a/wr32 pctrl 0 1)) (_ (recv)) (_ (recv))
+           (_ (ffi-atomic-store-rel-u32! pctrl 0 1)) (_ (recv)) (_ (recv))
            (n (a/chk! n (and (= rc0 1) (= pcm0 1) (= (a/rd64 cnts 16) 1)
                              (= (a/rd64 cnts 40) 1) (= (ffi-read-u8 cnts 204) 0))
                       (cat "22e6b: live media_probe_all accepts streams=1 36B PCM_INFO on QEMU VendorID (rc0="
@@ -1412,7 +1427,7 @@
                               (= (ffi-read-u8 st 12) 1) (= (a/rd32 mmio 112) 0))
                       "22e6b: failed vsnd_init_and_tx clears opt-in bit and leaves clean state[12]=1"))
            (_ (ffi-memset dma 0 8192)) (_ (ffi-memset st 0 16)) (_ (ffi-memset ctrl 0 64))
-           (_ (spawn mock-vsnd-actor (list (self) mmio dma ctrl)))
+           (_ (start-mock-vsnd mmio dma ctrl))
            ;; Default (state[12]=0): 36 passes, 4/20 with S_OK fail (-29), 4B NOT_SUPP -> -20 non-poisoned
            (n (a/chk! n (and (= (a/vsnd-run-pcm mmio 512 dma 8192 dpa st 16) 0)
                              (= (ffi-read-u8 st 12) 0))
@@ -1447,7 +1462,7 @@
            (n (a/chk! n (and (= (a/vsnd-run-pcm mmio 512 dma 8192 dpa st 16) -29)
                              (= (ffi-read-u8 st 12) 2))
                       "22e6b: opt-in state[12]=2 + non-QEMU VendorID rejects used.len=4 S_OK (-29)"))
-           (_ (a/wr32 ctrl 0 1)) (_ (recv))
+           (_ (ffi-atomic-store-rel-u32! ctrl 0 1)) (_ (recv))
            ;; Failed init (arg error or streams==0) with opt-in bit set leaves clean state[12]==1 (bit 1 cleared)
            (_ (ffi-write-u8 st 12 2))
            (n (a/chk! n (and (= (a/vsnd-init-and-tx mmio 512 dma 8192 0 st 16) -1)
