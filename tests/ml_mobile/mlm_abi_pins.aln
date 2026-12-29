@@ -421,6 +421,39 @@
                         "const ampk_prefix_info *, void *, size_t, ampk_diag *)"))
           (FnTypes (list "ampk_view_tail") "int64_t (*)(const uint8_t *, int64_t, int64_t, int64_t)")))
 
+  ;; Exact types of the WebAssembly and WASI entry points the JavaScript loader binds by name, and of the
+  ;; step functions that the kernel-unit and speech runtimes declare as extern-c. The JavaScript stubs pass the
+  ;; declared widths and the Alien extern-c word widths, so a narrowed or dropped const in a declaration would
+  ;; otherwise link cleanly and fail only where a trial happened to notice.
+  (def- api-rows () -> (list Row)
+    (list (FnTypes (list "ampk_wasm_open_begin")
+                   "int (*)(const uint8_t *, uint32_t, uint64_t, const ampk_open_opts *, ampk_wasm_reads *, uint32_t *, ampk_err *)")
+          (FnTypes (list "ampk_wasm_open_finish") "int (*)(uint32_t, uint64_t, ampk_model **, ampk_err *)")
+          (FnTypes (list "ampk_wasm_open_write") "int (*)(uint32_t, uint32_t, uint32_t, uint32_t, ampk_err *)")
+          (FnTypes (list "ampk_wasm_open_abort") "void (*)(uint32_t)")
+          (FnTypes (list "ampk_wasm_stage") "uint8_t *(*)(void)")
+          (FnTypes (list "ampk_wasm_image_ingress") "uint8_t *(*)(uint32_t *)")
+          (FnTypes (list "ampk_wasm_initial_extent") "uint64_t (*)(void)")
+          (FnTypes (list "ampk_wasm_retained_bytes") "uint64_t (*)(void)")
+          (FnTypes (list "ampk_wasm_ctl_buf") "uint8_t *(*)(uint32_t *)")
+          (FnTypes (list "ampk_wasm_budget_prefix")
+                   "int (*)(const uint8_t *, uint32_t, uint64_t, const ampk_open_opts *, ampk_budget_info *, ampk_err *)")
+          (FnTypes (list "ampk_wasi_open_fd") "int (*)(int32_t, const ampk_open_opts *, ampk_model **, ampk_err *)")
+          (FnTypes (list "ampk_wasi_load_image_rgb8") "int (*)(int32_t, ampk_model *, int32_t *, int32_t *, ampk_err *)")
+          (FnTypes (list "ampk_exec_step") "int (*)(ampk_model *, uint32_t, uint32_t, int)")
+          (FnTypes (list "ampk_exec_logit_rules") "int (*)(ampk_model *, uint32_t)")
+          (FnTypes (list "ampk_run_par") "int (*)(const ampk_model *, uint32_t, ampk_par_task_fn, void *, int)")
+          ;; Exact types of the floating-point-environment bracket and the shared reader and error helpers that
+          ;; ampk_run.c and ampk_wasm.c call by name. Only ampk_fenv_call is defined once in ampk_fenv.c; the
+          ;; fenv leaves define ampk_fenv_enter, ampk_fenv_leave and ampk_fenv_read, and the reader and error
+          ;; helpers are static inline in ampk_rt_internal.h. A changed word width would otherwise link cleanly.
+          (FnTypes (list "ampk_fenv_call") "int (*)(int (*)(void *), void *)")
+          (FnTypes (list "ampk_fenv_read") "void (*)(uint64_t *, uint64_t *)")
+          (FnTypes (list "ampk_read_once") "int (*)(const ampk_reader *, uint64_t, uint8_t *, size_t, size_t *)")
+          (FnTypes (list "ampk_set_err") "int (*)(ampk_err *, int, const char *)")
+          (FnTypes (list "ampk_le32") "uint32_t (*)(const uint8_t *)")
+          (FnTypes (list "ampk_meta32") "uint32_t (*)(const ampk_prefix_info *, uint32_t)")))
+
   ;; The same for the Metal functions of ampk_run.c, and for others that ampk_metal_host_s.als calls.
   (def- metal-rows () -> (list Row)
     (list (FnTypes (list "ampk_metal_prefix_eligible")
@@ -619,7 +652,7 @@
         (let* ((c (equal (probe-lang p) "c"))
                (words (append (format-consts) (runtime-consts) (if c (append (file-consts) (if (fx= w 8) (metal-consts) nil)) nil)))
                (consts (const-rows (s/split-ws (string-join words " "))
-                         (append (if (equal (probe-target p) "host") (posix-rows) nil) (wire-rows) (type-rows) (open-rows) (leaf-rows) (adapter-rows)
+                         (append (if (equal (probe-target p) "host") (posix-rows) nil) (wire-rows) (type-rows) (open-rows) (leaf-rows) (api-rows) (adapter-rows)
                                  (fn-rows (probe-lang p)) (bound-rows) (if wasm (wasm-rows) nil)
                                  (if c (cons (MaxAlign "ampk_xxh64_state" 8) (append (file-rows (probe-target p)) (if wasm nil (metal-rows)))) nil) status)))
                (common (struct-rows (append (if c (append (attn-structs) (bridge-structs w) (file-structs)) nil) (fixed-structs))
