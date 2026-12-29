@@ -10,6 +10,10 @@
 (def- need ((ok bool) (msg str)) -> bool
   (if ok t (error (cat "test_os_comms_store FAIL: " msg))))
 
+;; Read a result payload back into gradual typing. Each API yields one union member and every
+;; use below checks the ok flag first, so the accessors guard exactly the same values as before.
+(def- res-val ((r cs/CommsResult)) -> any (cs/commsresult-val r))
+
 ;; Test NANP/handle canonicalization, contacts CRUD, duplicate blocking, favorite, and search.
 (def- test-handles-and-contacts () -> i64
   (let* ((_ (need (equal (cs/comms-canonicalize-handle "+1 (555) 234-2001") "+15552342001")
@@ -44,10 +48,10 @@
          ;; Toggle favorite, edit, search, and delete
          (s2 (cs/commsresult-store (cs/comms-contact-toggle-favorite s1 caps 1 1020)))
          (g1 (cs/comms-contact-get s2 caps 1))
-         (_ (need (and (cs/commsresult-ok g1) (cs/contact-favorite (cs/commsresult-val g1)))
+         (_ (need (and (cs/commsresult-ok g1) (cs/contact-favorite (res-val g1)))
                   "favorite toggled"))
          (srch (cs/comms-contacts-search s2 caps "alice"))
-         (_ (need (and (cs/commsresult-ok srch) (= (len (cs/commsresult-val srch)) 1))
+         (_ (need (and (cs/commsresult-ok srch) (= (len (res-val srch)) 1))
                   "contact search finds Alice"))
          (rdel (cs/comms-contact-delete s2 caps 1 1030))
          (_ (need (and (cs/commsresult-ok rdel)
@@ -78,7 +82,7 @@
          ;; Authenticated reader decrypts body on demand
          (gt (cs/comms-thread-get s2 caps 1))
          (_ (need (and (cs/commsresult-ok gt)
-                       (equal (cs/message-body (at (cs/messagethread-messages (cs/commsresult-val gt)) 0))
+                       (equal (cs/message-body (at (cs/messagethread-messages (res-val gt)) 0))
                               "Hello Alice"))
                   "thread-get decrypts message on demand"))
          ;; Delivery FSM: QUEUED(0) -> SENT(1) -> DELIVERED(2); invalid jump or wrong caps rejected
@@ -103,7 +107,7 @@
          (s-lck2 (cs/commsresult-store rlck))
          (prv (cs/comms-redact-preview-checked s-lck2 t caps))
          (_ (need (and (cs/commsresult-ok prv)
-                       (cs/redactedpreview-locked (cs/commsresult-val prv)))
+                       (cs/redactedpreview-locked (res-val prv)))
                   "redacted preview reports locked"))
          ;; Consent-open fence blocks mutations with ERR-CONSENT-OPEN and redacts visible canon
          (s-con (cs/comms-sync-policy s-lck2 nil t))
@@ -120,9 +124,24 @@
                        (= (cs/commsstore-key-epoch (cs/commsresult-store rrot)) 2))
                   "rotate-key advances key-epoch to 2"))
          (s-rot (cs/commsresult-store rrot))
+         (base-nonce (cs/commsstore-next-nonce s-unl))
+         (rot-threads (cs/commsstore-threads s-rot))
+         (rot-th0 (at rot-threads 0))
+         (rot-th1 (at rot-threads 1))
+         (rot-n00 (cs/message-nonce (at (cs/messagethread-messages rot-th0) 0)))
+         (rot-n01 (cs/message-nonce (at (cs/messagethread-messages rot-th0) 1)))
+         (rot-n10 (cs/message-nonce (at (cs/messagethread-messages rot-th1) 0)))
+         (_ (need (and (= (len rot-threads) 2)
+                       (= (len (cs/messagethread-messages rot-th0)) 2)
+                       (= (len (cs/messagethread-messages rot-th1)) 1)
+                       (fx>= rot-n00 base-nonce)
+                       (fx> rot-n01 rot-n00)
+                       (fx> rot-n10 rot-n01)
+                       (fx= (cs/commsstore-next-nonce s-rot) (fx+ rot-n10 1)))
+                  "rotation reassigns distinct monotonic nonces across 2 non-empty threads"))
          (gt2 (cs/comms-thread-get s-rot caps 2))
          (_ (need (and (cs/commsresult-ok gt2)
-                       (equal (cs/message-body (at (cs/messagethread-messages (cs/commsresult-val gt2)) 0))
+                       (equal (cs/message-body (at (cs/messagethread-messages (res-val gt2)) 0))
                               "Secret while locked"))
                   "locked-received message survives key rotation"))
          ;; Visible and replay SHA-256 + 56-bit hashes deterministic
@@ -134,7 +153,7 @@
                        (equal vsh (cs/comms-store-visible-sha256 s-rot caps))
                        (equal rsh (cs/comms-store-replay-sha256 s-rot)))
                   "visible & replay hashes deterministic")))
-    14))
+    15))
 
 ;; Assert all plaintext readers, unread counts, and interactive mutators return expected error code.
 (def- assert-fenced-state ((st cs/CommsStore) (caps i64) (exp-err i64) (label str)) -> bool
@@ -190,18 +209,22 @@
                        (cs/commsresult-ok (cs/comms-contacts-list s-nn caps))
                        (cs/commsresult-ok (cs/comms-contacts-search s-nn caps "alice"))
                        (cs/commsresult-ok p-nn)
-                       (not (cs/redactedpreview-locked (cs/commsresult-val p-nn)))
-                       (equal (cs/redactedpreview-banner-subtitle (cs/commsresult-val p-nn)) "Queued msg")
+                       (not (cs/redactedpreview-locked (res-val p-nn)))
+                       (equal (cs/redactedpreview-banner-subtitle (res-val p-nn)) "Queued msg")
                        (not (equal (cs/comms-store-visible-canon s-nn caps) "COMMS-STORE-CONSENT-V4|U|1|FENCED\n")))
                   "(nil, nil) allows readers, preview, unread, and full visible canon"))
+         (rp-nn (cs/comms-redact-preview s-nn nil caps))
+         (_ (need (and (not (cs/redactedpreview-locked rp-nn))
+                       (equal (cs/redactedpreview-banner-subtitle rp-nn) "Queued msg"))
+                  "unlocked preview returns visible content"))
          ;; State 2: (locked=t, consent-open=nil) -- ERR-LOCKED on all readers/mutators; redacted lock preview
          (s-tn (cs/comms-sync-policy s3 t nil))
          (_ (assert-fenced-state s-tn caps (cs/ERR-LOCKED) "(t, nil)"))
          (p-tn (cs/comms-redact-preview-checked s-tn nil caps))
          (_ (need (and (cs/commsresult-ok p-tn)
-                       (cs/redactedpreview-locked (cs/commsresult-val p-tn))
-                       (equal (cs/redactedpreview-banner-title (cs/commsresult-val p-tn)) "MESSAGES LOCKED")
-                       (= (cs/redactedpreview-unread-messages (cs/commsresult-val p-tn)) 1))
+                       (cs/redactedpreview-locked (res-val p-tn))
+                       (equal (cs/redactedpreview-banner-title (res-val p-tn)) "MESSAGES LOCKED")
+                       (= (cs/redactedpreview-unread-messages (res-val p-tn)) 1))
                   "(t, nil) preview redacts plaintext while reporting locked unread count"))
          (_ (need (equal (cs/comms-store-visible-canon s-tn caps)
                          "COMMS-STORE-LOCKED-V4|L|0|1|1\n")
@@ -230,12 +253,12 @@
          (_ (need (equal (cs/comms-store-visible-canon s-tt caps)
                          "COMMS-STORE-CONSENT-V4|L|1|FENCED\n")
                   "(t, t) visible canon consent-fenced with precedence over locked")))
-    16))
+    17))
 
 ;; Contact ids of a successful search, joined with commas in result order.
 (def- search-ids ((st cs/CommsStore) (q str)) -> str
   (let ((r (cs/comms-contacts-search st (cs/CAP-ALL) q)))
-    (if (cs/commsresult-ok r) (join-ids (cs/commsresult-val r) 0 "") (cat "err" (str (cs/commsresult-err-code r))))))
+    (if (cs/commsresult-ok r) (join-ids (res-val r) 0 "") (cat "err" (str (cs/commsresult-err-code r))))))
 
 ;; Join contact ids i.. with commas.
 (def- join-ids ((v (vec cs/Contact)) (i i64) (acc str)) -> str

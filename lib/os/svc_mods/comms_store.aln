@@ -39,7 +39,7 @@
     commsstore-store-salt commsstore-key-epoch commsstore-key-valid
     CommsResult make-commsresult commsresult-p
     commsresult-ok commsresult-err-code commsresult-err-msg
-    commsresult-store commsresult-val
+    commsresult-store commsresult-val CommsResultVal
     RedactedPreview make-redactedpreview redactedpreview-p
     redactedpreview-locked redactedpreview-unread-threads
     redactedpreview-unread-messages redactedpreview-banner-title
@@ -118,7 +118,9 @@
     (last-timestamp-ms i64) (last-contact-ts-ms i64) (last-inbound-ts-ms i64)
     (last-outbound-ts-ms i64) (audit-seq i64) (locked bool) (consent-open bool)
     (root-key str) (store-salt str) (key-epoch i64) (key-valid bool))
-  (struct CommsResult (ok bool) (err-code i64) (err-msg str) (store CommsStore) (val any))
+  ;; Every payload a result value carries: ids and counts, flags, key ids, contacts, threads, previews, or nil on error.
+  (type CommsResultVal (or nil bool i64 str Contact MessageThread RedactedPreview (vec Contact) (vec MessageThread)))
+  (struct CommsResult (ok bool) (err-code i64) (err-msg str) (store CommsStore) (val CommsResultVal))
   (struct RedactedPreview
     (locked bool) (unread-threads i64) (unread-messages i64) (banner-title str) (banner-subtitle str))
 
@@ -138,7 +140,7 @@
   (def delivery-state-short ((state i64)) -> str
     (cond ((fx= state 0) "Q") ((fx= state 1) "S")
           ((fx= state 2) "D") ((fx= state 3) "F") (t "?")))
-  (def- ok-res ((st CommsStore) (v any)) -> CommsResult (make-CommsResult t 0 "" st v))
+  (def- ok-res ((st CommsStore) (v CommsResultVal)) -> CommsResult (make-CommsResult t 0 "" st v))
   (def- err-res ((st CommsStore) (code i64) (msg str)) -> CommsResult (make-CommsResult nil code msg st nil))
   (def- store-fenced? ((st CommsStore)) -> bool (or (commsstore-consent-open st) (commsstore-locked st)))
   (def- fence-err-res ((st CommsStore) (domain str)) -> CommsResult
@@ -456,8 +458,8 @@
 
   ;; Re-encrypt all threads under a rotated root key and incremented key epoch.
   (def- rekey-msgs-loop ((msgs (vec Message)) (i i64) (old-rk str) (old-ep i64) (rk1 str) (salt str)
-                         (tid i64) (peer str) (ep1 i64) (nonce i64) (acc (vec Message))) -> (list any)
-    (if (fx>= i (len msgs)) (list acc nonce)
+                         (tid i64) (peer str) (ep1 i64) (nonce i64) (acc (vec Message))) -> (tuple (vec Message) i64)
+    (if (fx>= i (len msgs)) (vec acc nonce)
       (let* ((m (at msgs i))
              (plain (open-ciphertext-hex old-rk salt tid (message-id m) (message-nonce m)
                                          old-ep (message-ciphertext m)))
@@ -466,9 +468,10 @@
                                (message-read m) (message-timestamp-ms m))))
         (rekey-msgs-loop msgs (fx+ i 1) old-rk old-ep rk1 salt tid peer ep1 (fx+ nonce 1)
                          (vec-push acc m1)))))
+  ;; Return the rotated threads with the next unused nonce.
   (def- rekey-threads-loop ((ts (vec MessageThread)) (i i64) (old-rk str) (rk1 str) (salt str)
-                            (ep1 i64) (nonce i64) (acc (vec MessageThread))) -> (list any)
-    (if (fx>= i (len ts)) (list acc nonce)
+                            (ep1 i64) (nonce i64) (acc (vec MessageThread))) -> (tuple (vec MessageThread) i64)
+    (if (fx>= i (len ts)) (vec acc nonce)
       (let* ((th (at ts i)) (tid (messagethread-id th)) (peer (messagethread-peer-handle th))
              (pair (rekey-msgs-loop (messagethread-messages th) 0 old-rk (messagethread-key-epoch th)
                                     rk1 salt tid peer ep1 nonce (vec)))
@@ -919,9 +922,12 @@
   (def comms-redact-preview ((st CommsStore) (locked bool) (caps i64)) -> RedactedPreview
     (let* ((eff-locked (or locked (commsstore-locked st)))
            (res (comms-redact-preview-checked st locked caps))
-           (ec (commsresult-err-code res)))
+           (ec (commsresult-err-code res))
+           (v (commsresult-val res)))
       (cond
-        ((commsresult-ok res) (commsresult-val res))
+        ;; Share the existing fail-closed error arms below (no second banner construction):
+        ;; an unexpected ok payload falls through to INTEGRITY ERROR with zero counts.
+        ((and (commsresult-ok res) (redactedpreview-p v)) v)
         ((fx= ec (ERR-CAP-DENIED))
          (if eff-locked (make-RedactedPreview t 0 0 "MESSAGES LOCKED" "CONTENT HIDDEN")
            (make-RedactedPreview nil 0 0 "MESSAGES RESTRICTED" "CAP-SMS-READ REQUIRED")))
