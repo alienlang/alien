@@ -778,8 +778,14 @@
   (pairp (member id (list "abi" "kernels" "mobile" "runtime" "w7_kernels" "builds" "speech" "format" "plan" "vision"))))
 
 ;; The job spec of one suite: a child script through build/alien-run, or this binary with --suite. Each runs in its own
-;; session, so a time limit or a signal to this runner also stops the workers that the suite started.
-(def- suite-spec ((id str) (tier str) (scratch str) (jobs i64) (guard (list str))) -> (vec any) (!io !fs !fs-ro)
+;; session, so a time limit or a signal to this runner also stops the workers that the suite started. Every suite
+;; shares one per-run content-addressed module cache under the run scratch for repeated standard Alien module
+;; builds (not --verify-ir/--alien-s finished objects, which rebuild every time); the keys cover file contents,
+;; flags, target and toolchain, so a planted fault still rebuilds and fails closed. An explicit MLM_LEG_JOBS
+;; always wins for the leg-pool checks (including 1 for a serial walk; empty and invalid values behave
+;; exactly as at base); otherwise legs default to the outer job budget capped by both the visible
+;; CPU count and 8 and floored at 1, so a small host never runs more legs than base would take.
+(def- suite-spec ((id str) (tier str) (scratch str) (jobs i64) (outer i64) (guard (list str))) -> (vec any) (!io !fs !fs-ro !exec)
   (let* ((dir (sh/path-join scratch id))
          (_ (sh/mkdir-p dir))
          (script (suite-script id))
@@ -787,18 +793,31 @@
                  (list (car (sys-argv)) "--suite" id tier "--jobs" (str jobs) dir)
                  (let ((prefix (list "build/alien-run" "--lib-dir" "lib" script tier)))
                    (append prefix (if (or (takes-jobs id) (equal id "metal_emu"))
-                                    (list "--jobs" (str jobs) dir) (list dir)))))))
+                                    (list "--jobs" (str jobs) dir) (list dir))))))
+         (user-legs (sh/getenv "MLM_LEG_JOBS"))
+         (nc (sh/nproc))
+         (cap (if (fx< outer nc) outer nc))
+         (legs
+           (if (null user-legs)
+             (str
+               (cond
+                 ((fx< cap 1) 1)
+                 ((fx> cap 8) 8)
+                 (t cap)))
+             user-legs)))
     (vec id (sup/wrap guard (cat dir ".tmp.XXXXXX") argv)
-         (if (member id (list "tokenizer" "bench_protocol" "builds" "metal_emu" "speech" "vision"))
-           (list (cons "MLM_TEST_JOBS" (str jobs))) nil) nil 1800)))
+         (append (if (member id (list "tokenizer" "bench_protocol" "builds" "metal_emu" "speech" "vision"))
+                   (list (cons "MLM_TEST_JOBS" (str jobs))) nil)
+                 (list (cons "ALIEN_MOD_CACHE" (sh/path-join scratch "modcache"))
+                       (cons "MLM_LEG_JOBS" legs))) nil 1800)))
 
 ;; The job specs of every suite, in submission order. The first suite that takes --jobs also gets the extra workers.
-(def- suite-specs ((ids (list str)) (tier str) (scratch str) (jobs i64) (extra i64) (guard (list str)))
-    -> (list (vec any)) (!io !fs !fs-ro)
+(def- suite-specs ((ids (list str)) (tier str) (scratch str) (jobs i64) (extra i64) (guard (list str)) (outer i64))
+    -> (list (vec any)) (!io !fs !fs-ro !exec)
   (if (null ids) nil
     (let ((more (if (takes-jobs (car ids)) extra 0)))
-      (cons (suite-spec (car ids) tier scratch (fx+ jobs more) guard)
-            (suite-specs (cdr ids) tier scratch jobs (fx- extra more) guard)))))
+      (cons (suite-spec (car ids) tier scratch (fx+ jobs more) outer guard)
+            (suite-specs (cdr ids) tier scratch jobs (fx- extra more) guard outer)))))
 
 ;; Descending suite times from four-worker fast and full profiles. The registry defines which suites run.
 (def- suite-priority ((tier str)) -> (list str)
@@ -878,7 +897,7 @@
       (let* ((n (len scheduled))
              (lanes (if (fx< jobs n) jobs n))
              (share (fx/ jobs lanes))
-             (results (sh/run-parallel lanes (suite-specs scheduled tier scratch share (fx- jobs (fx* share lanes)) guard))))
+             (results (sh/run-parallel lanes (suite-specs scheduled tier scratch share (fx- jobs (fx* share lanes)) guard jobs))))
         (if (fx<= jobs 1) results (results-in-order ids (index-results results (map))))))))
 
 ;; Print each line of text and add every distinct [SKIP] line to seen.
