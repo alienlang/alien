@@ -1,0 +1,153 @@
+;;; tests/audio_rt/duplex_shim_mods/duplex_header_checks.aln -- C11 header layout, prototype, pthread_t, and macro checks for duplex shims.
+
+(module duplex_shim_mods.duplex_header_checks
+  (export duplex-headers check-headers)
+
+  (import audio_rt_host_helpers :only (check-clang-layouts check-clang-prototypes shim-common-layout-pins))
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Headers preincluded into an empty C or C++ translation unit by Clang.
+  (def duplex-headers () -> (list str)
+    (list "-include" "native/adsp_fifo.h" "-include" "apple/adsp_coreaudio_duplex.h"
+          "-include" "android/adsp_aaudio_duplex.h"))
+
+  ;; Sizes and field offsets used by the Alien driver and bridge.
+  (def- layout-pins () -> (list (list any))
+    '(
+      ("adsp_shim_stats" ("sizeof" "96") ("callbacks_admitted" "0") ("callbacks_rejected_held" "24")
+        ("frames_rendered" "72") ("min_callback_frames" "88") ("max_callback_frames" "92"))
+      ("adsp_ca_duplex_stats" ("sizeof" "48") ("ts_discontinuities" "24") ("capture_pull_errors" "0")
+        ("far_end_underflows" "8") ("valid_frames" "32") ("invalid_frames" "40"))
+      ("adsp_ca_duplex_ctx" ("sizeof" "320") ("gate" "0"))
+      ("adsp_aa_duplex_account" ("sizeof" "112") ("handoff_frames" "0") ("kernel_attempted_frames" "8")
+        ("kernel_ok_frames" "16") ("speaker_frames" "24") ("zero_filled_frames" "32")
+        ("repeated_frames" "40") ("dropped_frames" "48") ("discarded_resync_frames" "56")
+        ("resync_events" "64") ("xrun_delta_sum" "72") ("far_end_underflows" "80") ("send_drops" "88")
+        ("capture_read_errors" "104"))
+      ("adsp_aa_duplex_ctx" ("sizeof" "400") ("teardown_req" "12") ("gate" "0") ("gate.word" "0")
+        ("h_max" "16"))
+      ("adsp_aa_duplex_manager" ("sizeof" "336") ("ops.user" "0") ("ops.stop_and_close_stream" "24")
+        ("prod_gate" "64") ("active_ctx" "280") ("active_ctx_owned" "288") ("active_in_stream" "296")
+        ("active_out_stream" "304") ("failed_fatal" "328"))
+      ("adsp_aa_input_ops" ("sizeof" "32") ("user" "0") ("read_nonblocking" "8") ("get_xrun_count" "16")
+        ("get_frames_read" "24"))
+    ))
+
+  ;; Signatures from the same emitted header used to build the Typed Alien-S mock object.
+  (def- leaf-signature-pins () -> (list (list str))
+    '(
+      ("atcb_u32_0" "int64_t (void)")
+      ("atcb_u32_1" "int64_t (void)")
+      ("atcb_u32_2" "int64_t (void)")
+      ("atcb_u32_3" "int64_t (void)")
+      ("atcb_u32_64" "int64_t (void)")
+      ("atcb_u32_128" "int64_t (void)")
+      ("atcb_u32_16400" "int64_t (void)")
+      ("atcb_hash_spy" "int64_t (void)")
+      ("atcb_mock_aa_xrun" "int64_t (const uint32_t *, int64_t)")
+      ("atcb_mock_aa_fr" "int64_t (const uint64_t *, int64_t)")
+      ("atcb_mock_pair_close" "int64_t (uint32_t *, int64_t)")
+      ("atcb_ok4" "int64_t (int64_t, int64_t, int64_t, int64_t)")
+      ("atcb_bs" "int64_t (int64_t, int64_t, int64_t, int64_t)")
+      ("atcb_pi" "int64_t (int64_t, int64_t, int64_t, int64_t)")
+      ("atcb_ok1" "int64_t (int64_t)")
+      ("atcb_ok3" "int64_t (int64_t, int64_t, double)")
+      ("atcb_rp" "int64_t (int64_t, int64_t, int64_t)")
+      ("atcb_pos_zero" "int64_t (int64_t, uint32_t *)")
+      ("atcb_zero_16400" "int64_t (uint64_t *, int64_t)")
+      ("atcb_spy_proc" "int64_t (uint32_t *, const float *, const float *, const float *, float *, float *, int64_t)")
+      ("atcb_mock_aa_read" "int64_t (uint32_t *, uint64_t *, int64_t, float *, int64_t)")))
+
+  ;; Find the beginning of a named record in the complete Clang layout dump.
+  (def- record-lines ((ls (list str)) (name str)) -> (list str)
+    (cond ((null ls) nil)
+          ((s/ends-with (car ls) (cat "| struct adsp_" name)) (cdr ls))
+          (t (record-lines (cdr ls) name))))
+
+  ;; Locate a named line in the Clang IR/AST output.
+  (def- line-containing ((ls (list str)) (needle str)) -> str
+    (cond ((null ls) "")
+          ((s/contains (car ls) needle) (car ls))
+          (t (line-containing (cdr ls) needle))))
+
+  ;; Follow a Clang debug typedef's base type to the sized entry.
+  (def- debug-type-size64-p ((ls (list str)) (ty str) (remaining i64)) -> bool
+    (let ((parts (s/split-str ty "baseType: ")))
+      (cond
+        ((s/contains ty "size: 64,") t)
+        ((s/contains ty "size: 64)") t)
+        ((or (null (cdr parts)) (fx= remaining 0) (s/contains ty "size: ")) nil)
+        (t (let ((ref (car (s/split-char (car (s/split-char (cadr parts) ",")) ")"))))
+             (debug-type-size64-p ls (line-containing ls (cat ref " = !DI")) (fx- remaining 1)))))))
+
+  ;; Check sizeof(pthread_t) through Clang's debug type, whose size is measured in bits.
+  (def- pthread-64-p ((ir str)) -> bool
+    (let ((ls (s/split-lines ir)))
+      (debug-type-size64-p ls (line-containing ls "DW_TAG_typedef, name: \"pthread_t\"") 8)))
+
+  ;; The concrete W9 entry prototypes must agree with the corresponding C vtable fields.
+  (def- w9-prototype-pins ((rows (list str))) -> (list (list str))
+    (if (null rows)
+      nil
+      (let ((parts (s/split-str (car rows) "|   ")))
+        (if (null (cdr parts))
+          nil
+          (let* ((field (cadr parts))
+                 (name (car (reverse (s/split-ws field))))
+                 (ty (s/replace-all (sub field 0 (fx- (fx- (len field) (len name)) 1)) "(*)" "")))
+            (cons (list (cat "adsp_w9_aec_16k_" name) ty) (w9-prototype-pins (cdr rows))))))))
+
+  ;; Derive the macro's expected token-pasted slot order from the pinned record.
+  (def- w9-vtable-macro ((pins (list (list str)))) -> str
+    (if (null pins)
+      ""
+      (let ((name (car (car pins))))
+        (cat "p##_" (sub name (len "adsp_w9_aec_16k_") (len name))
+             (if (null (cdr pins)) "" (cat ", " (w9-vtable-macro (cdr pins))))))))
+
+  ;; Pin the C vtable initializer, the enabled RT scope hooks, and the gate bits
+  ;; and callback results the driver checks empty callbacks and teardown against.
+  (def- check-header-macros ((dump str) (pins (list (list str)))) -> bool !io
+    (let ((ls (s/split-lines dump)))
+      (if (and (equal (line-containing ls "#define ADSP_KERNEL_VTABLE(")
+                      (cat "#define ADSP_KERNEL_VTABLE(p) { " (w9-vtable-macro pins) " }"))
+               (equal (line-containing ls "#define ADSP_RT_SCOPE_ENTER(")
+                      "#define ADSP_RT_SCOPE_ENTER() adsp_rt_enter_callback()")
+               (equal (line-containing ls "#define ADSP_RT_SCOPE_LEAVE(")
+                      "#define ADSP_RT_SCOPE_LEAVE() adsp_rt_leave_callback()")
+               (equal (line-containing ls "#define ADSP_GATE_B ") "#define ADSP_GATE_B (1u << 0)")
+               (equal (line-containing ls "#define ADSP_GATE_C ") "#define ADSP_GATE_C (1u << 1)")
+               (equal (line-containing ls "#define ADSP_GATE_GAP ") "#define ADSP_GATE_GAP (1u << 2)")
+               (equal (line-containing ls "#define ADSP_AA_CONTINUE ") "#define ADSP_AA_CONTINUE 0")
+               (equal (line-containing ls "#define ADSP_AA_STOP ") "#define ADSP_AA_STOP 1"))
+        t
+        (progn (print-err "[FAIL] ADSP vtable, RT scope, gate or callback-result macro drift") nil))))
+
+  ;; Parse the real C11 headers for matching sizes, offsets and callback prototypes.
+  (def check-headers ((clang str) (root str) (tmp str) (w9-source str)) -> bool (!io !exec)
+    (let* ((cc (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-D_GNU_SOURCE"
+                    (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)))
+           (ast (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter"))
+           (r (sh/exec-cmd (append cc (append (duplex-headers)
+                 (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only" "-x" "c" "/dev/null"))) ""))
+           (a (sh/exec-cmd (append cc (append ast (list "-Xclang" "atcb_" "-include" "audio_test_cb_s.h"
+                 "-fsyntax-only" "-x" "c" "/dev/null"))) ""))
+           (p (sh/exec-cmd (append cc (list "-include" "pthread.h" "-g" "-fno-eliminate-unused-debug-types"
+                 "-S" "-emit-llvm" "-x" "c" "/dev/null" "-o" "-")) ""))
+           (w (sh/exec-cmd (append cc (append ast (list "-Xclang" "adsp_w9_aec_16k_" "-fsyntax-only"
+                                                        "-x" "c" "-"))) w9-source))
+           (m (sh/exec-cmd (append cc (list "-DADSP_USE_RT_INTERPOSE" "-include" "android/adsp_aaudio_duplex.h"
+                 "-dM" "-E" "-x" "c" "/dev/null")) "")))
+      (cond
+        ((not (and (fx= (at r 0) 0) (fx= (at a 0) 0) (fx= (at p 0) 0) (fx= (at w 0) 0) (fx= (at m 0) 0)))
+         (progn (print-err (cat "[FAIL] duplex C header inspection:\n" (at r 2) (at a 2) (at p 2) (at w 2) (at m 2))) nil))
+        ((not (pthread-64-p (at p 1)))
+         (progn (print-err "[FAIL] sizeof(pthread_t) must be 8") nil))
+        (t (let* ((layouts (s/split-lines (at r 1)))
+                  (w9-pins (w9-prototype-pins (record-lines layouts "kernel_vtable"))))
+             (and (check-clang-layouts layouts (append (layout-pins) (shim-common-layout-pins)))
+                  (check-clang-prototypes (s/split-lines (at a 1)) (leaf-signature-pins))
+                  (check-clang-prototypes (s/split-lines (at w 1)) w9-pins)
+                  (check-header-macros (at m 1) w9-pins)))))))
+)

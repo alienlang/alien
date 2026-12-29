@@ -1,0 +1,123 @@
+;;; tests/audio_rt/check_test_mods/check_test_rules.aln -- role, step-kind, limit, and scope checks for audio_rt.check.
+
+(module check_test_mods.check_test_rules
+  (export t-roles t-kinds t-limits t-scope)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.check :as ck)
+  (import check_test_mods.check_test_ir :only (kern nv fr1 f32 one x ld nlet))
+
+  ;; Group 7: delay lines only through their primitives, i16 stores and lanes saturated, scalar shifts and
+  ;; integer comparisons, lane-shaped mask selects, declared input ports, and bounded port counts.
+  (def t-roles () -> bool
+    (let* ((i4 (ir/XSplat (ir/TI32x4) (ir/XInt (ir/TI32) 1)))
+           (m4 (ir/XFCmp (ir/FLt) (ir/TF32x4) (ir/XSplat (ir/TF32x4) (x)) (ir/XSplat (ir/TF32x4) (one)))))
+      (and (fx= (fr1 (list (ir/SDelayWrite "line" (x)) (ir/SOut 0 (ld "line" 0)))) 1)
+           (fx= (fr1 (list (ir/SDelayWrite "line" (x)) (ir/SStore (f32) "line" (ir/IConst 0) (x)) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SStore (ir/TI32) "s16" (ir/IConst 0) (ir/XInt (ir/TI32) 32768)) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SStore (ir/TI32) "s16" (ir/IConst 0) (ir/XInt (ir/TI32) -32768)) (ir/SOut 0 (x)))) 0)
+           (fx= (fr1 (list (ir/SStore (ir/TI32) "s16" (ir/IConst 0) (ir/XIUn (ir/ISat16) (ir/TI32) (ir/XInt (ir/TI32) 99999)))
+                           (ir/SOut 0 (x)))) 0)
+           (fx= (fr1 (list (ir/SLet "h" (ir/TI16x8) (ir/XSplat (ir/TI16x8) (ir/XInt (ir/TI32) 70000))) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SLet "s" (ir/TI32x4) (ir/XIBin (ir/IShl) (ir/TI32x4) i4 i4)) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SLet "s" (ir/TMask4) (ir/XICmp (ir/ILtS) (ir/TI32x4) i4 i4)) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SLet "s" (ir/TI32x4) (ir/XIBin (ir/IAddW) (ir/TI32x4) i4 i4)) (ir/SOut 0 (x)))) 0)
+           (fx= (fr1 (list (ir/SLet "m" (ir/TMask4) (ir/XSelect (ir/TMask4) m4 m4 m4)) (ir/SOut 0 (x)))) 0)
+           (fx= (fr1 (list (ir/SLet "m" (ir/TMask4) (ir/XSelect (ir/TMask4) (ir/XFCmp (ir/FLt) (f32) (x) (one)) m4 m4)) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SOut 0 (ir/XIn 1)))) 1)
+           (fx= (fr1 (list (ir/SDelayWrite "zline" (x)) (ir/SOut 0 (x)))) 1)
+           (fx= (nv (ir/SKBlock 4) 0 (list (ir/SStore (f32) "st" (ir/IConst 0) (ir/XBlockIn 1 (ir/IConst 0))))) 1)
+           (fx= (len (ck/kernel-check-violations (kern t (list (ir/make-step "n" (ir/SKFrame) 1 1152921504606846975 nil))))) 1))))
+
+  ;; Group 5: step kinds: inputs, outputs, delay lines, and block buffers only where they exist; every output
+  ;; written on every path; scalar mask conditions; loop counters only through index expressions.
+  (def t-kinds () -> bool
+    (let ((c (ir/XFCmp (ir/FLt) (f32) (x) (one))))
+      (and (fx= (nv (ir/SKFrame) 2 (list (ir/SOut 0 (x)))) 1)
+           (fx= (nv (ir/SKFrame) 1 (list (ir/SIf c (list (ir/SOut 0 (x))) (list (ir/SOut 0 (one)))))) 0)
+           (fx= (nv (ir/SKFrame) 1 (list (ir/SIf c (list (ir/SOut 0 (x))) nil))) 1)
+           (fx= (nv (ir/SKFrame) 1 (list (ir/SFor "i" 2 (list (ir/SOut 0 (x)))))) 0)
+           (fx= (nv (ir/SKFrame) 1 (list (ir/SOut 1 (x)) (ir/SOut 0 (x)))) 1)
+           (fx= (nv (ir/SKBlock 4) 0 (list (ir/SStore (f32) "st" (ir/IConst 0) (ir/XBlockIn 0 (ir/IConst 3))))) 0)
+           (fx= (nv (ir/SKBlock 4) 0 (list (ir/SStore (f32) "st" (ir/IConst 0) (x)))) 1)
+           (fx= (nv (ir/SKBlock 4) 1 (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IConst 0))))) 2)
+           (fx= (nv (ir/SKControl 8) 0 (list (ir/SDelayWrite "line" (one)))) 1)
+           (fx= (fr1 (list (ir/SDelayWrite "line" (x)) (ir/SOut 0 (ir/XDelayRead "line" (ir/XInt (ir/TI32) 3))))) 0)
+           (fx= (fr1 (list (ir/SDelayWrite "odd" (x)) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SDelayWrite "mst" (x)) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SIf (ir/XFCmp (ir/FLt) (ir/TF32x4) (ir/XSplat (ir/TF32x4) (x)) (ir/XSplat (ir/TF32x4) (x)))
+                                   (list (ir/SOut 0 (x))) (list (ir/SOut 0 (x)))))) 1)
+           (fx= (fr1 (list (ir/SFor "i" 2 (list (ir/SLet "y" (ir/TI32) (ir/XVar "i")))) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SFor "i" 2 (list (ir/SLet "y" (ir/TI32) (ir/XIdx (ir/IVar "i"))))) (ir/SOut 0 (x)))) 0)
+           (fx= (fr1 (list (ir/SFor "i" 2 (list (ir/SSet "i" (ir/XInt (ir/TI32) 0)))) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SLet "y" (f32) (x)) (ir/SLet "y" (f32) (x)) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SSet "z" (x)) (ir/SOut 0 (x)))) 1)
+           (fx= (nv (ir/SKEvent) 0 (list (ir/SStore (f32) "st" (ir/IConst 0) (x)))) 1))))
+
+  ;; Group 8: constants, lanes, operand types, and ports just outside their limits are refused, and the nearest valid
+  ;; form passes.
+  (def t-limits () -> bool
+    (let* ((i32 (ir/TI32)) (i64t (ir/TI64)) (v4 (ir/TF32x4)) (h8 (ir/TI16x8))
+           (i1 (ir/XInt i32 1))
+           (l1 (ir/XInt i64t 1))
+           (i4 (ir/XSplat (ir/TI32x4) i1))
+           (h (ir/XSplat h8 i1))
+           (m4 (ir/XFCmp (ir/FLt) v4 (ir/XSplat v4 (x)) (ir/XSplat v4 (one))))
+           (ports (lambda ((n i64)) -> i64
+                    (len (ck/kernel-check-violations (kern t (list (ir/make-step "n" (ir/SKFrame) n 1 (list (ir/SOut 0 (one)))))))))))
+      (and (fx= (nlet (f32) (ir/XF32 0)) 0) (fx= (nlet (f32) (ir/XF32 4294967295)) 0) (fx= (nlet (f32) (ir/XF32 -1)) 1)
+           (fx= (nlet i32 (ir/XInt i32 2147483647)) 0)
+           (fx= (nlet i32 (ir/XInt i32 -2147483648)) 0)
+           (fx= (nlet i32 (ir/XInt i32 -2147483649)) 1)
+           (fx= (nlet i64t (ir/XInt i64t 9223372036854775807)) 0)
+           (fx= (nlet i64t (ir/XInt i64t 9223372036854775808)) 1)
+           (fx= (nlet i64t (ir/XInt i64t -9223372036854775809)) 1)
+           (fx= (fr1 (list (ir/SStore i32 "s16" (ir/IConst 0) (ir/XInt i32 32767)) (ir/SOut 0 (x)))) 0)
+           (fx= (fr1 (list (ir/SStore i32 "s16" (ir/IConst 0) (ir/XInt i32 -32769)) (ir/SOut 0 (x)))) 1)
+           (fx= (nlet v4 (ir/XInsert v4 4 (ir/XSplat v4 (x)) (one))) 1)
+           (fx= (nlet v4 (ir/XInsert v4 -1 (ir/XSplat v4 (x)) (one))) 1)
+           (fx= (nlet h8 (ir/XInsert h8 0 h (ir/XInt i32 40000))) 1)
+           (fx= (nlet h8 (ir/XInsert h8 0 h (ir/XIUn (ir/ISat16) i32 (ir/XInt i32 40000)))) 0)
+           (fx= (nlet (ir/TMask) (ir/XHadd (ir/TMask4) m4)) 1)
+           (fx= (nlet i64t (ir/XIBin (ir/IAddSatS) i64t l1 l1)) 1)
+           (fx= (nlet (ir/TI32x4) (ir/XIBin (ir/IAddSatS) (ir/TI32x4) i4 i4)) 0)
+           (fx= (nlet (ir/TI32x4) (ir/XIUn (ir/IClz) (ir/TI32x4) i4)) 1)
+           (fx= (nlet i64t (ir/XIUn (ir/IClz) i64t l1)) 0)
+           (fx= (nlet i32 (ir/XCvt (ir/CvtFI32) (f32) i32 (x))) 0)
+           (fx= (nlet i64t (ir/XCvt (ir/CvtFI32) (f32) i64t (x))) 1)
+           ;; An integer-to-float bit cast keeps its width.
+           (fx= (nlet (f32) (ir/XCvt (ir/BitsIF) i32 (f32) i1)) 0)
+           (fx= (nlet (f32) (ir/XCvt (ir/BitsIF) i64t (f32) l1)) 1)
+           (fx= (nlet (f32) (ir/XGuard (f32) (x) (one))) 0)
+           (fx= (nlet i32 (ir/XGuard i32 i1 i1)) 1)
+           (fx= (nlet (f32) (ir/XIn -1)) 1)
+           (fx= (fr1 (list (ir/SOut -1 (x)) (ir/SOut 0 (x)))) 1)
+           (fx= (funcall ports -1) 1) (fx= (funcall ports 0) 0) (fx= (funcall ports 4096) 0) (fx= (funcall ports 4097) 1))))
+
+  ;; Group 9: assignments and early-exit tests are typed, loop counters are fresh and bounded, and delay reads, block
+  ;; reads, and delay lines stay in the steps and regions that have them, across every step of the kernel.
+  (def t-scope () -> bool
+    (let* ((i32 (ir/TI32))
+           (i1 (ir/XInt i32 1))
+           (rd (ir/XDelayRead "line" i1))
+           (w (ir/SDelayWrite "line" (x)))
+           (step (lambda ((b (list ir/Stmt))) -> ir/Step (ir/make-step "n" (ir/SKFrame) 1 0 b))))
+      (and (fx= (fr1 (list (ir/SLet "g" (f32) (x)) (ir/SSet "g" (one)) (ir/SOut 0 (x)))) 0)
+           (fx= (fr1 (list (ir/SLet "g" (f32) (x)) (ir/SSet "g" i1) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SLoopExit "i" 4 (x) nil) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SFor "i" 2147483647 nil) (ir/SOut 0 (x)))) 0)
+           (fx= (fr1 (list (ir/SFor "i" 2147483648 nil) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SLoopExit "i" 2147483648 (ir/XFCmp (ir/FLt) (f32) (x) (one)) nil) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SLet "i" i32 i1) (ir/SFor "i" 2 nil) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SFor "i" 2 (list (ir/SFor "i" 2 nil))) (ir/SOut 0 (x)))) 1)
+           (fx= (fr1 (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IConst 0))))) 1)
+           (fx= (nv (ir/SKControl 8) 0 (list (ir/SLet "d" (f32) rd))) 1)
+           (fx= (fr1 (list (ir/SDelayWrite "s16" (x)) (ir/SOut 0 (x)))) 1)
+           ;; The second step makes "st" a delay line, so the first step may not load it directly.
+           (fx= (len (ck/kernel-check-violations (kern t (list (funcall step (list w (ir/SLet "a" (f32) (ld "st" 0))))
+                                                               (funcall step nil)))))
+                0)
+           (fx= (len (ck/kernel-check-violations (kern t (list (funcall step (list w (ir/SLet "a" (f32) (ld "st" 0))))
+                                                               (funcall step (list (ir/SDelayWrite "st" (x))))))))
+                1))))
+)

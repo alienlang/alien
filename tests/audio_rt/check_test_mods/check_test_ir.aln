@@ -1,0 +1,60 @@
+;;; tests/audio_rt/check_test_mods/check_test_ir.aln -- shared IR fixtures and assertion helpers for audio_rt.check tests.
+
+(module check_test_mods.check_test_ir
+  (export kern nv nvu fr1 f32 one x ld nlet req)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.check :as ck)
+
+  ;; A kernel (fused when fused is true) with node n's state, delay line, and scratch, node m's state, and shared
+  ;; regions of every other kind.
+  (def kern ((fused bool) (steps (list ir/Step))) -> ir/Kernel
+    (ir/make-kernel "t" 256 1 1 (list 48000) 6 16 4 fused 1000000
+                    (list (ir/make-region "st" (ir/EF32) 8 16 (ir/KState) "n")
+                          (ir/make-region "line" (ir/EF32) 16 16 (ir/KState) "n")
+                          (ir/make-region "odd" (ir/EF32) 12 16 (ir/KState) "n")
+                          (ir/make-region "sc" (ir/EF32) 4 16 (ir/KScratch) "n")
+                          (ir/make-region "s16" (ir/EI16) 4 16 (ir/KState) "n")
+                          (ir/make-region "zline" (ir/EF32) 0 16 (ir/KState) "n")
+                          (ir/make-region "mst" (ir/EF32) 8 16 (ir/KState) "m")
+                          (ir/make-region "msc" (ir/EF32) 4 16 (ir/KScratch) "m")
+                          (ir/make-region "gain" (ir/EF32) 2 4 (ir/KParam) "")
+                          (ir/make-region "bk" (ir/EF32) 5 16 (ir/KBank) "")
+                          (ir/make-region "tab" (ir/EF32) 8 16 (ir/KTable) "")
+                          (ir/make-region "win" (ir/EF32) 8 16 (ir/KConst) "")
+                          (ir/make-region "stg" (ir/EF32) 5 16 (ir/KStage) "")
+                          (ir/make-region "io0" (ir/EF32) 256 16 (ir/KIo) "")
+                          (ir/make-region "ev" (ir/EI64) 48 16 (ir/KEventStage) "")
+                          (ir/make-region "ring" (ir/EI64) 192 16 (ir/KRing) "")
+                          (ir/make-region "stats" (ir/EI32) 4 16 (ir/KStats) ""))
+                    steps))
+
+  ;; The number of check violations of one step of node n, kind k, outs output ports, and body b.
+  (def nv ((k ir/StepKind) (outs i64) (b (list ir/Stmt))) -> i64
+    (len (ck/kernel-check-violations (kern t (list (ir/make-step "n" k 1 outs b))))))
+
+  ;; Like nv, in the unfused profile.
+  (def nvu ((b (list ir/Stmt))) -> i64
+    (len (ck/kernel-check-violations (kern nil (list (ir/make-step "n" (ir/SKFrame) 1 0 b))))))
+
+  ;; A frame step with one output and body b.
+  (def fr1 ((b (list ir/Stmt))) -> i64 (nv (ir/SKFrame) 1 b))
+
+  ;; The f32 type.
+  (def f32 () -> ir/Ty (ir/TF32))
+
+  ;; The f32 constant 1.0.
+  (def one () -> ir/Expr (ir/XF32 1065353216))
+
+  ;; Frame input port 0.
+  (def x () -> ir/Expr (ir/XIn 0))
+
+  ;; An f32 load from region r at constant index i.
+  (def ld ((r str) (i i64)) -> ir/Expr (ir/XLoad (ir/TF32) r (ir/IConst i)))
+
+  ;; The violations of a frame step that binds e to a local of type ty and passes its input through.
+  (def nlet ((ty ir/Ty) (e ir/Expr)) -> i64 (fr1 (list (ir/SLet "v" ty e) (ir/SOut 0 (x)))))
+
+  (def req ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "[FAIL] check_test: " msg))))
+)
