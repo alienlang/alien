@@ -1,11 +1,13 @@
 ;;; tests/audio_rt/x64_oracle_test_mods/expr.aln -- expr checks for x64_oracle_test.aln.
 
 (module x64_oracle_test_mods.expr
-  (export gen-sig f32b f64c i32c i64c kf pack4 lut-lanes r1c-indices lut-eighths output-wires iadd add-f32 mul-f32 as-i32 as-f32 load-f32 i32-bin store-op32 safe-bits x64-m5-regress-stmts m64-x64-regress-stmts ir-splats)
+  (export gen-sig f32b f64c i32c i64c kf pack4 lut-lanes r1c-indices lut-eighths output-wires iadd add-f32 mul-f32 as-i32 as-f32 load-f32 i32-bin store-op32 safe-bits x64-m5-regress-stmts m64-x64-regress-stmts ir-splats program-with-params)
   (import audio_rt.ir :as ir)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt_lower_helpers :only (must-lower))
   (import compiler.oracle_helpers :as oh)
 
   ;; Deterministic rational signal matching `xv-fill-sig-at` in the Alien driver.
@@ -157,6 +159,13 @@
               (add-f32 (load-f32 "m4_cp" (ir/IConst 5)) (load-f32 "m4_cp" (ir/IConst 7)))
               (add-f32 (load-f32 "m4_cp" (ir/IConst 10)) (ir/XVar "ex_acc")))
             (ir/XHadd f32x4 (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "xc_a") (ir/XVar "xc_b"))))))))
+
+  ;; Lower g with other parameter ranges, so that values fixed in a driver fall outside them and are clamped.
+  (def program-with-params ((g gr/Graph) (ps (list gr/GParam))) -> sc/Program
+    (must-lower
+      (gr/make-graph (gr/graph-name g) (gr/graph-max-frames g) (gr/graph-chans-in g) (gr/graph-chans-out g) (gr/graph-rates g)
+                     (gr/graph-ring-log2 g) (gr/graph-budget-e g) (gr/graph-group-g g) (gr/graph-fused g) (gr/graph-ceiling g)
+                     ps (gr/graph-banks g) (gr/graph-nodes g) (gr/graph-outputs g))))
 
   ;; Hold each vector splat live in its own register across the widened block.
   (def ir-splats ((bits (list i64)) (i i64)) -> (list ir/Stmt)

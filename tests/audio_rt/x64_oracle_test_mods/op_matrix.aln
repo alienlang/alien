@@ -1,0 +1,321 @@
+;;; tests/audio_rt/x64_oracle_test_mods/op_matrix.aln -- Every IR operation at every type it takes, for a64_oracle_test.aln and x64_oracle_test.aln.
+;;; The operands are rows of constant tables, so no emitter can fold them away. Each result goes into the 64-bit local "mx" by
+;;; t = mx ^ word, u = t ^ (t >> 32), mx = u * -7046029254386353131, which is one to one in mx and in word and spreads any single-bit difference:
+;;; the shift brings bit 63 down to bit 31, so a sign flip appears in the top bit and in bit 31, and the odd multiply avalanches those
+;;; high bits down so equal flips in pairs and exchanged words do not cancel and word order matters. FCanon results are folded by raw bits
+;;; (no second FCanon), so a no-op FCanon cannot hide behind the digest.
+
+(module x64_oracle_test_mods.op_matrix
+  (export matrix-regions matrix-consts matrix-stmts fold-i32 fold-f32 fold-f64 fold-lanes)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import compiler.oracle_helpers :as oh)
+  (import x64_oracle_test_mods.expr :only (f32b f64c i32c i64c))
+
+  ;; ---- Operand rows: eight per table, the left operands and then the right ones ----
+
+  ;; Trips of the matrix loop.
+  (def- rows () -> i64 8)
+
+  ;; i32: saturation at both ends, MIN / -1, division by zero, signs that signed and unsigned orders disagree on, and equal operands.
+  (def- i32-rows () -> (list int)
+    '(2147483647 -2147483648 17 -42 100 -1 5 7
+      -2147483648 2147483647 -17 65536 -1 -100 5 65537
+      -17 1 -1 0 5 -1 2 0
+      42 -7 1000000 -1000000 0 3 -1000000 -1000000
+      7 9 -9 2147483647 7 9 -9 1
+      305419896 -1985229329 252645135 -252645136 -1985229329 305419896 33 -252645136
+      -3 -70000 12345 -1 1 70000 -12345 2147483647
+      3 1 -65536 40000 -4 -2147483648 65535 40000))
+
+  ;; i64: unsigned values that need the sticky bit when they round to f32 or f64, and shift counts of 64 and more.
+  (def- i64-rows () -> (list int)
+    '(-9223371487098961919 1 -9223372036854774783 63 9223372036854775807 65 -9223372036854775808 -1
+      4611686293305294849 33 -1 -1 1311768467463790320 -81985529216486896 5 4294967296))
+
+  ;; i16: both ends of the range next to values that wrap or saturate.
+  (def- i16-rows () -> (list int)
+    '(-32768 32767 0 -1 100 -100 32000 -32000 -1 1 -32768 32767 -100 100 1000 -1000
+      1 2 3 4 5 6 7 8 32767 -32768 -3 -4 16384 -16384 255 -256
+      -32768 -32768 -32768 -32768 -32768 -32768 -32768 -32768 -32768 32767 -1 1 0 2 -2 3
+      12345 -12345 21845 -21846 181 -182 23170 -23171 3 -3 -21846 21845 181 182 2 -2
+      32767 32767 32767 32767 32767 32767 32767 32767 1 -1 2 -2 32767 -32768 3 0
+      0 0 1 1 -1 -1 256 256 0 1 0 1 0 -1 256 -256
+      -5 77 -9 1234 -4321 9 17 -33 5 -77 9 -1234 4321 -9 -17 33
+      4096 8192 -4096 -8192 15 -15 3 30000 8 4 8 4 -4369 4369 10923 30000))
+
+  ;; f32 bits: NaN on each side (one with a nonzero payload, so FCanon must normalize it), zeros of both signs in both orders, equal values, infinities, and magnitudes on both sides of 2^-100.
+  (def- f32-rows () -> (list i64)
+    '(2143289345 2147483648 1069547520 2139095040 1065353216 0 3222274048 1077936128
+      1065353216 2143289344 226492416 218103808 2143289344 1065353216 1065353216 2147483648
+      2147483648 1 2374000640 4286578688 0 2147483648 1077936128 2139095040
+      0 1056964608 226492415 2147483649 2147483648 1056964608 226492416 1
+      1077936128 3221225472 1036831949 1287568416 1077936128 1073741824 3184315597 1325400065
+      4286578688 1065353217 3212836864 1078530011 1073741824 1069547520 3212836864 3226013659
+      1069547520 2139095039 1117782016 1 3222274048 2139095039 1050253722 8388608
+      3206125978 1325400064 3473932288 1174405121 1050253722 3472883712 1065353216 1090519041))
+
+  ;; f64: the same cases, with one quiet NaN whose payload is nonzero (so FCanon must normalize it) and fractions that use the low word.
+  (def- f64-rows () -> (list f64)
+    (list 1.1 (fe/f64-of-bits-u 9221120237041090561) 2.5 1.0 1.5 -2.25 (nan64) -2.25 (neg-zero) 3.3 0.0 3.3 (inf64) 1.0e-40 -1.0 1.0e-20
+          2147483647.75 -2147483648.75 -7.7 0.1 0.0 (f64- 0.0 (inf64)) (neg-zero) 7.0 (nan64) 1.0e-31 1.0 1.0e-30 -0.3 1.0e300 0.7 1.0e10))
+
+  ;; Positive infinity.
+  (def- inf64 () -> f64 (fe/f32-of-bits 2139095040))
+
+  ;; The canonical quiet NaN.
+  (def- nan64 () -> f64 (fe/f32-of-bits 2143289344))
+
+  ;; Negative zero.
+  (def- neg-zero () -> f64 (fe/f32-of-bits 2147483648))
+
+  ;; The operand tables, which the kernel that runs the matrix declares, plus scratch for the FCanon vectors so their raw bits can be checked without a second FCanon.
+  (def matrix-regions () -> (list ir/Region)
+    (append (oh/regions16 (ir/KConst) "" (list (vec "mx_i" (ir/EI32) 64) (vec "mx_q" (ir/EI64) 16) (vec "mx_h" (ir/EI16) 128)
+                                       (vec "mx_f" (ir/EF32) 64) (vec "mx_d" (ir/EF64) 32)))
+            (oh/regions16 (ir/KScratch) "n0" (list (vec "mx_fv" (ir/EF32) 32) (vec "mx_dv" (ir/EF64) 16)))))
+
+  ;; Their contents.
+  (def matrix-consts () -> (list sc/ConstInit)
+    (let ((ints (lambda ((nm str) (xs (list int))) -> sc/ConstInit (sc/make-constinit nm (oh/list-map (lambda ((x int)) -> ev/Val (ev/VI x)) xs)))))
+      (list (funcall ints "mx_i" (i32-rows)) (funcall ints "mx_q" (i64-rows)) (funcall ints "mx_h" (i16-rows))
+            (sc/make-constinit "mx_f" (oh/list-map (lambda ((b i64)) -> ev/Val (ev/VF (fe/f32-of-bits b))) (f32-rows)))
+            (sc/make-constinit "mx_d" (oh/list-map (lambda ((x f64)) -> ev/Val (ev/VF x)) (f64-rows))))))
+
+  ;; ---- Folding results ----
+
+  ;; mx = (t ^ (t >> 32)) * -7046029254386353131 where t = mx ^ w on 64 bits. The shift-xor brings bit 63 down to bit 31, so a top-bit (sign) difference in w appears in both the top bit and bit 31, and the odd multiply avalanches those high bits down so even numbers of sign flips cannot cancel in pairs and swapping any two words changes the digest.
+  (def- fold-i64 ((w ir/Expr)) -> ir/Stmt
+    (let* ((i64 (ir/TI64))
+           (tmp (ir/XIBin (ir/IXor) i64 (ir/XVar "mx") w))
+           (mix (ir/XIBin (ir/IXor) i64 tmp (ir/XIBin (ir/IShrU) i64 tmp (i64c 32))))
+           (mul (ir/XIBin (ir/IMulW) i64 mix (i64c -7046029254386353131))))
+      (ir/SSet "mx" mul)))
+
+  ;; Fold an i32 result, sign-extended.
+  (def fold-i32 ((e ir/Expr)) -> ir/Stmt (fold-i64 (ir/XIBin (ir/IMul64S) (ir/TI32) e (i32c 1))))
+
+  ;; Fold the canonical bits of an f32 result.
+  (def fold-f32 ((e ir/Expr)) -> ir/Stmt (fold-i32 (ir/XCvt (ir/BitsFI) (ir/TF32) (ir/TI32) (ir/XFUn (ir/FCanon) (ir/TF32) e))))
+
+  ;; Fold the canonical bits of an f64 result.
+  (def fold-f64 ((e ir/Expr)) -> ir/Stmt (fold-i64 (ir/XCvt (ir/BitsFI) (ir/TF64) (ir/TI64) (ir/XFUn (ir/FCanon) (ir/TF64) e))))
+
+  ;; Fold the raw bits of a scalar f32 FCanon result, with no second FCanon. Vector FCanon lanes
+  ;; are covered by the drivers' raw reads of every mx_fv/mx_dv lane (x64 whole regions, A64 OPS_ST), not here.
+  (def- fold-f32-raw ((e ir/Expr)) -> ir/Stmt (fold-i32 (ir/XCvt (ir/BitsFI) (ir/TF32) (ir/TI32) e)))
+
+  ;; Fold the raw bits of an f64 FCanon result, with no second FCanon.
+  (def- fold-f64-raw ((e ir/Expr)) -> ir/Stmt (fold-i64 (ir/XCvt (ir/BitsFI) (ir/TF64) (ir/TI64) e)))
+
+  ;; True when e is an FCanon operation. FCanon results are folded by raw bits below.
+  (def- canon-p ((e ir/Expr)) -> bool (match e ((ir/XFUn (ir/FCanon) _ _) t) (_ nil)))
+
+  ;; Fold a mask as 1 or 0.
+  (def- fold-mask ((m ir/Expr)) -> ir/Stmt (fold-i32 (ir/XSelect (ir/TI32) m (i32c 1) (i32c 0))))
+
+  ;; Fold a scalar of any type. FCanon results use raw bits so a second FCanon cannot repair them.
+  (def- fold-scalar ((ty ir/Ty) (e ir/Expr)) -> ir/Stmt
+    (cond ((canon-p e) (match ty ((ir/TF32) (fold-f32-raw e)) ((ir/TF64) (fold-f64-raw e)) (_ (fold-i32 e))))
+          (t (match ty ((ir/TF32) (fold-f32 e)) ((ir/TF64) (fold-f64 e)) ((ir/TI64) (fold-i64 e)) ((ir/TMask) (fold-mask e)) (_ (fold-i32 e))))))
+
+  ;; Fold lanes i and up of the vector local nm.
+  (def fold-lanes ((ty ir/Ty) (nm str) (i i64)) -> (list ir/Stmt)
+    (if (fx= i (ir/ty-lanes ty)) nil
+      (cons (fold-scalar (ir/ty-scalar ty) (ir/XExtract ty i (ir/XVar nm))) (fold-lanes ty nm (fx+ i 1)))))
+
+  ;; Fold each expression of one type. A vector is bound to its own local first, named after tag and its place in the list. Vector FCanon vectors are also stored raw by vector-stmts below, so a no-op vector FCanon shows there without a second FCanon.
+  (def- fold-all ((ty ir/Ty) (tag str) (i i64) (es (list ir/Expr))) -> (list ir/Stmt)
+    (cond ((null es) nil)
+          ((ir/ty-vector-p ty)
+           (let ((nm (cat "mx." tag (str i))))
+             (cons (ir/SLet nm ty (car es)) (append (fold-lanes ty nm 0) (fold-all ty tag (fx+ i 1) (cdr es))))))
+          (t (cons (fold-scalar ty (car es)) (fold-all ty tag i (cdr es))))))
+
+  ;; ---- Operations by type ----
+
+  ;; Apply every binary operation in ops to a and b.
+  (def- ibins ((ty ir/Ty) (ops (list ir/IBin)) (a ir/Expr) (b ir/Expr)) -> (list ir/Expr)
+    (oh/list-map (lambda ((op ir/IBin)) -> ir/Expr (ir/XIBin op ty a b)) ops))
+
+  ;; The operations that every integer type has.
+  (def- wrap-ops () -> (list ir/IBin) (list (ir/IAddW) (ir/ISubW) (ir/IMulW) (ir/IAnd) (ir/IOr) (ir/IXor)))
+
+  ;; Shifts, which exist on scalars only.
+  (def- shift-ops () -> (list ir/IBin) (list (ir/IShl) (ir/IShrU) (ir/IShrS)))
+
+  ;; Saturating operations, which i64 lacks.
+  (def- sat-ops () -> (list ir/IBin) (list (ir/IAddSatS) (ir/ISubSatS)))
+
+  ;; Both a register mask and a compare fused into its select, for each integer order.
+  (def- icmps ((ty ir/Ty) (tag str) (a ir/Expr) (b ir/Expr) (ops (list ir/ICmp)) (i i64)) -> (list ir/Stmt)
+    (if (null ops) nil
+      (let ((nm (cat "mx." tag (str i))) (cmp (ir/XICmp (car ops) ty a b)))
+        (cons (ir/SLet nm (ir/TMask) cmp)
+          (cons (fold-scalar ty (ir/XSelect ty (ir/XVar nm) b a))
+            (cons (fold-scalar ty (ir/XSelect ty cmp a b))
+              (cons (ir/SIf cmp (list (fold-i32 (i32c 3))) (list (fold-i32 (i32c 5))))
+                (icmps ty tag a b (cdr ops) (fx+ i 1)))))))))
+
+  ;; Scalar integer operations of one width, with shift counts and addends as registers and as immediates.
+  (def- int-stmts ((ty ir/Ty) (tag str) (a ir/Expr) (b ir/Expr)) -> (list ir/Stmt)
+    (let ((k (lambda ((v int)) -> ir/Expr (ir/XInt ty v))))
+      (append
+        (fold-all ty tag 0
+          (append (ibins ty (append (wrap-ops) (shift-ops)) a b)
+            (append (ibins ty (cons (ir/ISubW) (shift-ops)) a (funcall k 3))
+              (list (ir/XIBin (ir/ISubW) ty b a) (ir/XIBin (ir/ISubW) ty (funcall k 4095) a) (ir/XIBin (ir/IShl) ty (funcall k 3) b) (ir/XIBin (ir/IAddW) ty (funcall k 4095) a) (ir/XIBin (ir/IAnd) ty a (funcall k 255))
+                    (ir/XIBin (ir/IAnd) ty (funcall k 7) b) (ir/XIUn (ir/INot) ty a) (ir/XIUn (ir/IClz) ty a) (ir/XIUn (ir/IClz) ty b)))))
+        (icmps ty tag a b (list (ir/ILtS) (ir/ILtU) (ir/ILeS) (ir/ILeU) (ir/IEqI)) 0))))
+
+  ;; Clamps, masks and multiples of an arbitrary i32 as index expressions, whose instructions differ from the arithmetic ones.
+  (def- index-stmts () -> (list ir/Stmt)
+    (let ((c (ir/IClamp -9 10 (ir/IVar "ia"))) (m (ir/IMask 5 (ir/IVar "ib"))))
+      (append (list (fold-i32 (ir/XIdx c)) (fold-i32 (ir/XIdx m)) (fold-i32 (ir/XIdx (ir/IAdd c m)))
+                    (fold-i32 (ir/XIdx (ir/IAdd m (ir/IMulc -3 c)))) (fold-i32 (ir/XIdx (ir/IAdd (ir/IMulc -1 m) c))))
+              (oh/list-map (lambda ((k i64)) -> ir/Stmt (fold-i32 (ir/XIdx (ir/IMulc k c)))) '(0 1 -1 -2 2 3 5 7 8 9)))))
+
+  ;; Unary float operations, and guards that reset to b and to zero.
+  (def- float-unary ((ty ir/Ty) (a ir/Expr) (b ir/Expr) (zero ir/Expr)) -> (list ir/Expr)
+    (append (oh/list-map (lambda ((op ir/FUn)) -> ir/Expr (ir/XFUn op ty a)) (list (ir/FNeg) (ir/FAbs) (ir/FSqrt) (ir/FCanon) (ir/FFlush)))
+            (list (ir/XGuard ty a b) (ir/XGuard ty a zero) (ir/XFUn (ir/FFlush) ty (ir/XGuard ty a zero))
+                  (ir/XFUn (ir/FFlush) ty (ir/XGuard ty (ir/XFBin (ir/FSub) ty a b) zero)))))
+
+  ;; Binary float operations, products with the constants 2 and 3, and the clamp forms that drop a NaN.
+  (def- float-binary ((ty ir/Ty) (a ir/Expr) (b ir/Expr) (k (fn (f64) ir/Expr))) -> (list ir/Expr)
+    (let ((denan (lambda ((r ir/Expr)) -> ir/Expr (ir/XSelect ty (ir/XFCmp (ir/FEq) ty a a) a r))))
+      (append (oh/list-map (lambda ((op ir/FBin)) -> ir/Expr (ir/XFBin op ty a b))
+                           (list (ir/FAdd) (ir/FSub) (ir/FMul) (ir/FDiv) (ir/FPmin) (ir/FPmax)))
+              (list (ir/XFBin (ir/FMul) ty (funcall k 2.0) a) (ir/XFBin (ir/FMul) ty b (funcall k 3.0)) (funcall denan b) (funcall denan (funcall k 0.0))
+                    (ir/XFBin (ir/FPmax) ty (funcall denan (funcall k 0.0)) (funcall k 0.0))
+                    (ir/XFBin (ir/FPmin) ty (funcall denan (funcall k 0.0)) (funcall k 0.0))))))
+
+  ;; Selects on each float order, fused with the compare, through a mask local, and with zero as either arm. Scalar compares
+  ;; also decide a branch.
+  (def- fcmps ((ty ir/Ty) (mty ir/Ty) (tag str) (a ir/Expr) (b ir/Expr) (zero ir/Expr) (ops (list ir/FCmp)) (i i64)) -> (list ir/Stmt)
+    (if (null ops) nil
+      (let* ((nm (cat "mx." tag "m" (str i))) (cmp (ir/XFCmp (car ops) ty a b)))
+        (append (cons (ir/SLet nm mty cmp)
+                  (append (fold-all ty (cat tag "s" (str i) "_") 0 (list (ir/XSelect ty (ir/XVar nm) b a) (ir/XSelect ty cmp a b) (ir/XSelect ty cmp zero b) (ir/XSelect ty cmp a zero)))
+                    (if (ir/ty-vector-p ty) (fold-lanes mty nm 0)
+                      (list (fold-mask (ir/XVar nm)) (ir/SIf cmp (list (fold-i32 (i32c 3))) (list (fold-i32 (i32c 5))))))))
+                (fcmps ty mty tag a b zero (cdr ops) (fx+ i 1))))))
+
+  ;; Overwrite one operand with the result, for the forms where the target register is also a source.
+  (def- in-place ((ty ir/Ty) (tag str) (i i64) (a ir/Expr) (b ir/Expr) (fs (list (fn (ir/Expr ir/Expr) ir/Expr)))) -> (list ir/Stmt)
+    (if (null fs) nil
+      (let* ((x (cat "mx." tag "x" (str i))) (y (cat "mx." tag "y" (str i)))
+             (done (lambda ((nm str)) -> (list ir/Stmt) (if (ir/ty-vector-p ty) (fold-lanes ty nm 0) (list (fold-scalar ty (ir/XVar nm)))))))
+        (append (cons (ir/SLet x ty a) (cons (ir/SSet x (funcall (car fs) (ir/XVar x) b)) (funcall done x)))
+          (append (cons (ir/SLet y ty b) (cons (ir/SSet y (funcall (car fs) a (ir/XVar y))) (funcall done y)))
+                  (in-place ty tag (fx+ i 1) a b (cdr fs)))))))
+
+  ;; The operations whose result depends on operand order.
+  (def- ordered-ops ((ty ir/Ty)) -> (list (fn (ir/Expr ir/Expr) ir/Expr))
+    (list (lambda ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FSub) ty a b))
+          (lambda ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FPmin) ty a b))
+          (lambda ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FPmax) ty a b))
+          (lambda ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XGuard ty a b))
+          (lambda ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XSelect ty (ir/XFCmp (ir/FLt) ty b a) a b))))
+
+  ;; Fused products with a negated factor on neither side, on one, and on both, and with the target as each operand.
+  (def- fma-stmts ((ty ir/Ty) (tag str) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> (list ir/Stmt)
+    (let ((neg (lambda ((x ir/Expr)) -> ir/Expr (ir/XFUn (ir/FNeg) ty x))))
+      (append (fold-all ty tag 0 (list (ir/XFma ty a b c) (ir/XFma ty (funcall neg a) b c) (ir/XFma ty a (funcall neg b) c) (ir/XFma ty (funcall neg a) (funcall neg b) c)))
+              (in-place ty tag 0 a b (list (lambda ((x ir/Expr) (y ir/Expr)) -> ir/Expr (ir/XFma ty x y c))
+                                           (lambda ((x ir/Expr) (y ir/Expr)) -> ir/Expr (ir/XFma ty x c y))
+                                           (lambda ((x ir/Expr) (y ir/Expr)) -> ir/Expr (ir/XFma ty (funcall neg x) y c)))))))
+
+  ;; All float operations of one type.
+  (def- float-stmts ((ty ir/Ty) (mty ir/Ty) (tag str) (a ir/Expr) (b ir/Expr) (k (fn (f64) ir/Expr))) -> (list ir/Stmt)
+    (append (fold-all ty tag 0 (append (float-unary ty a b (funcall k 0.0)) (float-binary ty a b k)))
+      (append (fcmps ty mty tag a b (funcall k 0.0) (list (ir/FLt) (ir/FLe) (ir/FEq)) 0) (in-place ty tag 0 a b (ordered-ops ty)))))
+
+  ;; Insert v into each lane from i up, of a vector whose other lanes keep a.
+  (def- inserts ((ty ir/Ty) (a ir/Expr) (v ir/Expr) (i i64)) -> (list ir/Expr)
+    (if (fx= i (ir/ty-lanes ty)) nil (cons (ir/XInsert ty i a v) (inserts ty a v (fx+ i 1)))))
+
+  ;; Splat, each insert, and the horizontal sum of a vector type.
+  (def- lane-stmts ((ty ir/Ty) (tag str) (a ir/Expr) (v ir/Expr)) -> (list ir/Stmt)
+    (append (fold-all ty tag 0 (cons (ir/XSplat ty v) (inserts ty a v 0)))
+            (if (ir/ty-mask-p ty) nil (list (fold-scalar (ir/ty-scalar ty) (ir/XHadd ty a))))))
+
+  ;; Vector integer operations, with bitwise not.
+  (def- ivec-stmts ((ty ir/Ty) (tag str) (a ir/Expr) (b ir/Expr)) -> (list ir/Stmt)
+    (fold-all ty tag 0 (append (ibins ty (append (wrap-ops) (sat-ops)) a b) (list (ir/XIUn (ir/INot) ty a)))))
+
+  ;; Masks built from other masks: and, or, not, a plain copy, and the general select.
+  (def- mask-stmts () -> (list ir/Stmt)
+    (let* ((m (ir/XVar "ltm")) (n (ir/XVar "eqm")) (ty (ir/TMask))
+           (yes (ir/XICmp (ir/IEqI) (ir/TI32) (i32c 1) (i32c 1))) (no (ir/XICmp (ir/IEqI) (ir/TI32) (i32c 0) (i32c 1))))
+      (list (ir/SLet "ltm" ty (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar "ia") (ir/XVar "ib")))
+            (ir/SLet "eqm" ty (ir/XICmp (ir/ILeU) (ir/TI32) (ir/XVar "ia") (ir/XVar "ib")))
+            (fold-mask (ir/XSelect ty m n no)) (fold-mask (ir/XSelect ty m yes n)) (fold-mask (ir/XSelect ty m no yes))
+            (fold-mask (ir/XSelect ty m yes no)) (fold-mask (ir/XSelect ty n m n)))))
+
+  ;; Every conversion, each folded by the bits of its result.
+  (def- convert-stmts () -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (f64 (ir/TF64)) (i32 (ir/TI32)) (i64 (ir/TI64)) (ia (ir/XVar "ia")) (qa (ir/XVar "qa")) (fa (ir/XVar "fa")) (da (ir/XVar "da")))
+      (append
+        (oh/list-map (lambda ((op ir/Cvt)) -> ir/Stmt (fold-f32 (ir/XCvt op i32 f32 ia))) (list (ir/CvtS) (ir/CvtU) (ir/BitsIF)))
+        (append
+          (oh/list-map (lambda ((op ir/Cvt)) -> ir/Stmt (fold-f64 (ir/XCvt op i64 f64 qa))) (list (ir/CvtS) (ir/CvtU) (ir/BitsIF)))
+          (list (fold-f64 (ir/XCvt (ir/CvtS) i32 f64 ia)) (fold-f64 (ir/XCvt (ir/CvtU) i32 f64 ia))
+                (fold-f32 (ir/XCvt (ir/CvtS) i64 f32 qa)) (fold-f32 (ir/XCvt (ir/CvtU) i64 f32 qa))
+                (fold-f64 (ir/XCvt (ir/CvtF32F64) f32 f64 fa)) (fold-f32 (ir/XCvt (ir/CvtF64F32) f64 f32 da))
+                (fold-i32 (ir/XCvt (ir/CvtFI32) f32 i32 fa)) (fold-i32 (ir/XCvt (ir/CvtFI32) f64 i32 da)))))))
+
+  ;; Bind the left and right operands of one type from row "mr", each n elements wide.
+  (def- operands ((ty ir/Ty) (rn str) (tag str) (n i64)) -> (list ir/Stmt)
+    (let ((at (lambda ((c i64)) -> ir/Expr (ir/XLoad ty rn (ir/IAdd (ir/IMulc (fx* 2 n) (ir/IVar "mr")) (ir/IConst c))))))
+      (list (ir/SLet (cat tag "a") ty (funcall at 0)) (ir/SLet (cat tag "b") ty (funcall at n)))))
+
+  ;; The scalar half of the matrix.
+  (def- scalar-stmts () -> (list ir/Stmt)
+    (let ((i32 (ir/TI32)) (f32 (ir/TF32)) (ia (ir/XVar "ia")) (ib (ir/XVar "ib")) (fa (ir/XVar "fa")) (fb (ir/XVar "fb"))
+          (kf (lambda ((v f64)) -> ir/Expr (f32b (fe/f32-bits v)))) (kd (lambda ((v f64)) -> ir/Expr (f64c v))))
+      (append (int-stmts i32 "i" ia ib)
+        (append (fold-all i32 "" 0 (cons (ir/XIUn (ir/ISat16) i32 ia) (ibins i32 (append (sat-ops) (list (ir/IDivS) (ir/IRemS) (ir/IMulhiS) (ir/IMulhiU))) ia ib)))
+          (append (fold-all (ir/TI64) "" 0 (ibins i32 (list (ir/IMul64S) (ir/IMul64U)) ia ib))
+            (append (int-stmts (ir/TI64) "q" (ir/XVar "qa") (ir/XVar "qb"))
+              (append (index-stmts)
+                (append (mask-stmts)
+                  (append (convert-stmts)
+                    (append (float-stmts f32 (ir/TMask) "f" fa fb kf)
+                      (append (fma-stmts f32 "ff" fa fb (funcall kf 0.75))
+                        (float-stmts (ir/TF64) (ir/TMask) "d" (ir/XVar "da") (ir/XVar "db") kd))))))))))))
+
+  ;; The vector half of the matrix.
+  (def- vector-stmts () -> (list ir/Stmt)
+    (let* ((v4 (ir/TF32x4)) (v2 (ir/TF64x2)) (w4 (ir/TI32x4)) (h8 (ir/TI16x8))
+           (va (ir/XVar "va")) (vb (ir/XVar "vb")) (ua (ir/XVar "ua")) (wa (ir/XVar "wa")) (ha (ir/XVar "ha"))
+           (k4 (lambda ((v f64)) -> ir/Expr (ir/XSplat v4 (f32b (fe/f32-bits v))))) (k2 (lambda ((v f64)) -> ir/Expr (ir/XSplat v2 (f64c v)))))
+      (append (list (ir/SStore v4 "mx_fv" (ir/IMulc 4 (ir/IVar "mr")) (ir/XFUn (ir/FCanon) v4 va))
+                    (ir/SStore v2 "mx_dv" (ir/IMulc 2 (ir/IVar "mr")) (ir/XFUn (ir/FCanon) v2 ua)))
+        (append (float-stmts v4 (ir/TMask4) "v" va vb k4)
+        (append (fma-stmts v4 "vf" va vb (funcall k4 0.75))
+          (append (lane-stmts v4 "vl" va (ir/XVar "fb"))
+            (append (float-stmts v2 (ir/TMask2) "u" ua (ir/XVar "ub") k2)
+              (append (lane-stmts v2 "ul" ua (ir/XVar "db"))
+                (append (ivec-stmts w4 "w" wa (ir/XVar "wb"))
+                  (append (lane-stmts w4 "wl" wa (ir/XVar "ib"))
+                    (append (ivec-stmts h8 "h" ha (ir/XVar "hb"))
+                      (append (lane-stmts h8 "hl" ha (ir/XIUn (ir/ISat16) (ir/TI32) (ir/XVar "ia")))
+                        (append (lane-stmts (ir/TMask4) "ml" (ir/XVar "mx.vm0") (ir/XVar "ltm"))
+                          (append (lane-stmts (ir/TMask2) "nl" (ir/XVar "mx.um0") (ir/XVar "ltm"))
+                            (append (lane-stmts (ir/TMask8) "ol" (ir/XSplat (ir/TMask8) (ir/XVar "eqm")) (ir/XVar "ltm"))
+                              (list (ir/SLet "hs" h8 (ir/XSelect h8 (ir/XVar "mx.ol3") ha (ir/XVar "hb")))
+                                    (ir/SLet "ws" w4 (ir/XSelect w4 (ir/XVar "mx.ml2") wa (ir/XVar "wb")))))))))))))))))))
+
+  ;; Run every row, starting mx from seed. The caller stores the local "mx" where its driver can see it.
+  (def matrix-stmts ((seed ir/Expr)) -> (list ir/Stmt)
+    (list (ir/SLet "mx" (ir/TI64) seed)
+          (ir/SFor "mr" (rows)
+            (append
+              (append (operands (ir/TI32) "mx_i" "i" 4) (append (operands (ir/TI64) "mx_q" "q" 1)
+                (append (operands (ir/TF32) "mx_f" "f" 4) (append (operands (ir/TF64) "mx_d" "d" 2)
+                  (append (operands (ir/TF32x4) "mx_f" "v" 4) (append (operands (ir/TF64x2) "mx_d" "u" 2)
+                    (append (operands (ir/TI32x4) "mx_i" "w" 4) (operands (ir/TI16x8) "mx_h" "h" 8))))))))
+              (append (scalar-stmts) (append (vector-stmts) (append (fold-lanes (ir/TI16x8) "hs" 0) (fold-lanes (ir/TI32x4) "ws" 0)))))))))

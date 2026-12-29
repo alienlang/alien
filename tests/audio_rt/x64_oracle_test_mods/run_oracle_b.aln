@@ -7,6 +7,7 @@
   (import str :as s)
   (import audio_rt.ir :as ir)
   (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
   (import audio_rt.kernels_w1 :as kw1)
   (import audio_rt.kernels_w2 :as kw2)
   (import audio_rt.kernels_w4 :as kw4)
@@ -26,6 +27,7 @@
   (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
   (import audio_rt_host_helpers :only (repo-root))
   (import audio_rt_oracle_programs :only (r1-sound-program xf-safe-program))
+  (import x64_oracle_test_mods.expr :only (program-with-params))
   (import x64_oracle_test_mods.programs_r1 :only (x64-m1-program x64-r1b-program))
   (import x64_oracle_test_mods.r1_steps_b :only (check-r2-unit-tests elf-has-vinsertf128-p x64-r1b-sec-program x64-r1c-program))
   (import x64_oracle_test_mods.driver :only (write-x64-obj x64-bif-program x64-ops-program))
@@ -124,7 +126,9 @@
         ((not (check-gnu-as dir)) 1)
         (t
          (let* ((p-bq (kw1/w1-biquad8 t))
-                (p-sv (kw1/w2-svf16 t))
+                ;; The driver sets cutoff_g to 0.25, above this range.
+                (p-sv (program-with-params (kw1/w2-svf16-graph t)
+                        (list (gr/make-gparam 0 "cutoff_g" 0.005 0.1875 0.15 0.0) (gr/make-gparam 1 "damp_k" 0.1 4.0 1.4142135 0.0))))
                 (p-sy (kw2/w3-synth64 t))
                 (p-fv (kw4/w5-freeverb t))
                 (p-cl (kw2/w6-comp-lim t))

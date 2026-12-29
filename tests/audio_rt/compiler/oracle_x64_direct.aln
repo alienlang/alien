@@ -210,5 +210,7 @@
     (print-words "REG_o64" 3 (+ sops (ox-off 2)) 8 4)
     (let (((sb !strbuf) (push-regions! (strbuf-push-str! (strbuf-new 90) "REG_d") sops
                           '((3 3 1) (3 4 1) (3 5 1) (3 6 1) (1 7 1) (1 8 1)))))
-      (print (strbuf-to-str sb))
-      0)))
+      (print (strbuf-to-str sb)))
+    (print-mono "REG_mx_fv" (+ sops (ox-off 13)) 32)
+    (print-words "REG_mx_dv" 3 (+ sops (ox-off 14)) 8 16)
+    0))

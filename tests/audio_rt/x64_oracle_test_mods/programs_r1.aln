@@ -4,8 +4,32 @@
   (export x64-m1-program x64-r1b-program)
   (import audio_rt.ir :as ir)
   (import audio_rt.eval :as ev)
+  (import audio_rt.fft_common :as fc)
   (import audio_rt.sched :as sc)
   (import x64_oracle_test_mods.expr :only (add-f32 as-f32 as-i32 f32b i32c ir-splats kf load-f32 lut-eighths lut-lanes m64-x64-regress-stmts pack4))
+
+  ;; Four lag pairs of a sliding dot product over 64 samples, then a dot loop and a matrix product that round twice, with a
+  ;; separate multiply and add. The input ramps have no equal neighbours, so a swapped accumulator changes "s4_sum".
+  (def- slide4-stmts () -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+           (at (lambda ((rn str) (k i64) (v str) (c i64)) -> ir/Expr (ir/XLoad v4 rn (ir/IAdd (ir/IMulc k (ir/IVar v)) (ir/IConst c)))))
+           (zero (lambda ((nm str)) -> ir/Stmt (ir/SLet nm v4 (ir/XSplat v4 (f32b 0)))))
+           (add2 (lambda ((acc str) (x ir/Expr) (y ir/Expr)) -> ir/Stmt (ir/SSet acc (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FMul) v4 x y) (ir/XVar acc)))))
+           (total (lambda ((acc str)) -> ir/Stmt (ir/SSet "s4_sum" (add-f32 (ir/XVar "s4_sum") (ir/XHadd v4 (ir/XVar acc))))))
+           (ramp (lambda ((rn str) (n i64) (step f64) (from f64)) -> ir/Stmt
+                   (ir/SFor "si" n (list (ir/SStore f32 rn (ir/IVar "si")
+                     (add-f32 (ir/XFBin (ir/FMul) f32 (as-f32 (ir/XIdx (ir/IVar "si"))) (kf step)) (kf from))))))))
+      (list (funcall ramp "s4_x" 64 0.03125 -0.75) (funcall ramp "s4_y" 96 -0.015625 1.25)
+            (ir/SFor "si" 32 (list (ir/SStore f32 "s4_o" (ir/IVar "si") (f32b 0))))
+            (ir/SFor "sub" 4 (fc/build-slide4-body t "s4_x" "s4_y" "s4_o" (ir/IMulc 2 (ir/IVar "sub")) "sj" 4))
+            (ir/SLet "s4_sum" f32 (f32b 0))
+            (ir/SFor "si" 32 (list (ir/SSet "s4_sum" (add-f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "s4_sum") (kf 0.875)) (load-f32 "s4_o" (ir/IVar "si"))))))
+            (funcall zero "s4_d") (funcall zero "s4_g") (funcall zero "s4_h")
+            (ir/SFor "dk" 16 (list (funcall add2 "s4_d" (funcall at "s4_x" 4 "dk" 0) (funcall at "s4_y" 4 "dk" 4))))
+            (ir/SFor "gk" 12 (list (ir/SLet "gv" v4 (ir/XSplat v4 (load-f32 "s4_x" (ir/IVar "gk"))))
+                                   (funcall add2 "s4_g" (ir/XVar "gv") (funcall at "s4_y" 8 "gk" 0))
+                                   (funcall add2 "s4_h" (ir/XVar "gv") (funcall at "s4_y" 8 "gk" 4))))
+            (funcall total "s4_d") (funcall total "s4_g") (ir/SSet "s4_sum" (ir/XFBin (ir/FMul) f32 (ir/XVar "s4_sum") (kf 0.75))) (funcall total "s4_h"))))
 
   ;; Exercise signed clamps, widened YMM spills and M6-4 codegen in the same kernel.
   (def x64-m1-program () -> sc/Program
@@ -14,7 +38,12 @@
                        (ir/make-region "y_in" (ir/EF32) 32 16 (ir/KState) "n0")
                        (ir/make-region "y_out" (ir/EF32) 16 16 (ir/KState) "n0")
                        (ir/make-region "m4_buf" (ir/EF32) 16 16 (ir/KScratch) "n0")
-                       (ir/make-region "m4_cp" (ir/EF32) 11 16 (ir/KScratch) "n0")))
+                       (ir/make-region "m4_cp" (ir/EF32) 11 16 (ir/KScratch) "n0")
+                       (ir/make-region "s4_x" (ir/EF32) 64 16 (ir/KScratch) "n0")
+                       (ir/make-region "s4_y" (ir/EF32) 96 16 (ir/KScratch) "n0")
+                       (ir/make-region "s4_o" (ir/EF32) 32 16 (ir/KScratch) "n0")
+                       (ir/make-region "m1_dl" (ir/EF32) 2 16 (ir/KState) "n0")
+                       (ir/make-region "m1_two" (ir/EI32) 1 16 (ir/KConst) "")))
            (lv (lambda ((k i64)) -> ir/Expr
                  (ir/XLoad f32x4 "y_in" (ir/IAdd (ir/IMulc 4 (ir/IVar "i")) (ir/IConst k)))))
            (mk-pair (lambda ((k0 i64) (k1 i64) (k2 i64) (k3 i64)) -> ir/Expr
@@ -45,8 +74,9 @@
                                  (ir/XFBin (ir/FAdd) f32x4
                                    (funcall pair-sum "p0" "p1" "p2" "p3")
                                    (funcall pair-sum "p4" "p5" "p6" "p7")))))))))
+           ;; The sliding block comes first, because its fast path needs every XMM register free.
            (b-fr (append
-                   (list (ir/SStore i32 "m1_st" (ir/IConst 0) (i32c 101))
+                   (append (slide4-stmts) (list (ir/SStore i32 "m1_st" (ir/IConst 0) (i32c 101))
                          (ir/SStore i32 "m1_st" (ir/IConst 4) (i32c 505))
                          (ir/SLet "d" i32 (i32c -4))
                          (ir/SLet "a" i32 (ir/XLoad i32 "m1_st" (ir/IAdd (ir/IClamp -4 10 (ir/IVar "d")) (ir/IConst 4))))
@@ -57,17 +87,24 @@
                                                (ir/XHadd f32x4 (ir/XLoad f32x4 "y_out" (ir/IConst 4))))
                                              (ir/XFBin (ir/FAdd) f32
                                                (ir/XHadd f32x4 (ir/XLoad f32x4 "y_out" (ir/IConst 8)))
-                                               (ir/XHadd f32x4 (ir/XLoad f32x4 "y_out" (ir/IConst 12)))))))
+                                               (ir/XHadd f32x4 (ir/XLoad f32x4 "y_out" (ir/IConst 12))))))))
                    (append
                      (m64-x64-regress-stmts)
-                     (list (ir/SOut 0 (as-f32 (ir/XVar "a")))
+                     ;; Before the frame's write, a delay of the full capacity reads the oldest sample, which is still 0 on the second
+                     ;; frame. One delay is a constant and the other a local. A delay of 0 reads the newest sample instead, which is 96 then.
+                     (list (ir/SLet "dl_k" i32 (ir/XLoad i32 "m1_two" (ir/IConst 0)))
+                           (ir/SLet "dl_old" f32 (add-f32 (ir/XDelayRead "m1_dl" (ir/XVar "dl_k")) (ir/XFBin (ir/FMul) f32 (kf 4.0) (ir/XDelayRead "m1_dl" (ir/XInt i32 2)))))
+                           (ir/SLet "dl_new" f32 (ir/XDelayRead "m1_dl" (ir/XInt i32 0)))
+                           (ir/SDelayWrite "m1_dl" (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (kf 96.0) (kf 0.0))))
+                           (ir/SOut 0 (add-f32 (add-f32 (as-f32 (ir/XVar "a")) (ir/XVar "s4_sum")) (add-f32 (ir/XVar "dl_old") (ir/XVar "dl_new"))))
                            (ir/SOut 1 (ir/XFBin (ir/FAdd) f32
                                         (add-f32 (as-f32 (ir/XVar "b")) (ir/XVar "ys"))
                                         (ir/XVar "m4_sum")))))))
            (st0 (ir/make-step "n0" (ir/SKFrame) 0 2 b-fr))
            (st1 (ir/make-step "n0" (ir/SKBlock 1) 0 0 b-blk))
-           (k (ir/make-kernel "adsp_x64_m1" 16 0 2 (list 48000) 4 4 4 t 16384 regs (list st0 st1))))
-      (sc/program-build k 0 nil nil nil nil (list nil nil) (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+           (k (ir/make-kernel "adsp_x64_m1" 16 0 2 (list 48000) 4 4 4 t 131072 regs (list st0 st1))))
+      (sc/program-build k 0 nil nil nil (list (sc/make-delayspec "m1_dl" "n0")) (list nil nil) (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil
+                        (list (sc/make-constinit "m1_two" (list (ev/VI 2)))) nil)))
 
   ;; Cover YMM widening, denan folding, FMA memory operands and bounded conversion.
   (def x64-r1b-program () -> sc/Program

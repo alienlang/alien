@@ -93,6 +93,8 @@
                     (let ((line (fmt-region-hex p-ops (car r-ops) name 1)) (from (fx+ 5 (len name))))
                       (sub line from (len line))))
                     (ops-observations)) " "))
+                (fmt-region-hex p-ops (car r-ops) "mx_fv" 32)
+                (fmt-region-hex p-ops (car r-ops) "mx_dv" 16)
                 (fmt-f32-line "GM_WRAP" (take-n (nth 0 (cdr r-gm)) 16 nil))))))
 
   ;; Cross-check `x64_enc` bytes against GNU `as` (`[SKIP]` if `as` absent).

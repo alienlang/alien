@@ -10,6 +10,8 @@
 (import audio_rt_test_helpers :only (hex32 hex64 take-n u32-at))
 (import bridges.a64_neon_entry :as entry)
 (import compiler.check_helpers :only (fields=))
+(import x64_oracle_test_mods.expr :only (program-with-params))
+(import x64_oracle_test_mods.op_matrix :only (fold-f32 fold-i32 fold-lanes matrix-consts matrix-regions matrix-stmts))
 (import compiler.oracle_helpers :as oh)
 (import sh :as sh)
 (import str :as s)
@@ -115,10 +117,11 @@
   (let* ((f32 (ir/TF32)) (f64 (ir/TF64)) (i32 (ir/TI32)) (i64 (ir/TI64))
          (f32x4 (ir/TF32x4)) (f64x2 (ir/TF64x2)) (i32x4 (ir/TI32x4)) (i16x8 (ir/TI16x8))
          (regs (append (oh/regions16 (ir/KState) "n0" (list (vec "st_f32" (ir/EF32) 4) (vec "st_f64" (ir/EF64) 2) (vec "st_i32" (ir/EI32) 4)
-                                 (vec "st_i64" (ir/EI64) 2) (vec "st_i16" (ir/EI16) 8) (vec "st_i16_s" (ir/EI16) 4)))
-                       (oh/regions16 (ir/KConst) "" (list (vec "ct_f32" (ir/EF32) 4) (vec "ct_i32" (ir/EI32) 4) (vec "ct_i16" (ir/EI16) 8)))))
+                                 (vec "st_i64" (ir/EI64) 1) (vec "st_i16" (ir/EI16) 8) (vec "st_i16_s" (ir/EI16) 4)))
+                       (append (oh/regions16 (ir/KConst) "" (list (vec "ct_f32" (ir/EF32) 4) (vec "ct_i32" (ir/EI32) 4) (vec "ct_i16" (ir/EI16) 8)))
+                               (matrix-regions))))
          ;; FMA midpoint test: `a = 1 + 2^-23` (0x3F800001), `b = 1.5` (0x3FC00000), `c = -2^-149` (0x80000001)
-         (body (list
+         (body (append (list
                  (ir/SLet "x" f32 (ir/XIn 0))
                  (ir/SLet "xg" f32 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XVar "x") (ir/XF32 0))))
                  (ir/SLet "fm" f32 (ir/XFma f32 (ir/XF32 1065353217) (ir/XF32 1069547520) (ir/XF32 2147483649)))
@@ -151,7 +154,6 @@
                  (ir/SLet "m64" i64 (ir/XIBin (ir/IAddW) i64
                                       (ir/XIBin (ir/IMul64S) i32 (ir/XInt i32 -70000) (ir/XInt i32 70000))
                                       (ir/XIBin (ir/IMul64U) i32 (ir/XInt i32 -1) (ir/XInt i32 3))))
-                 (ir/SStore i64 "st_i64" (ir/IConst 0) (ir/XVar "m64"))
                  ;; i32x4 + i16x8 wrapping sub, signed sat sub, TMask8 insert/select, signed-widening XHadd, EI16 load/store
                  (ir/SLet "vi4" i32x4 (ir/XIBin (ir/IAddSatS) i32x4 (ir/XLoad i32x4 "ct_i32" (ir/IConst 0))
                                                 (ir/XSplat i32x4 (ir/XVar "k0"))))
@@ -177,14 +179,28 @@
                    (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc")
                                           (ir/XFBin (ir/FMul) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "e16")) (ir/XF32 (fe/f32-bits 0.0001))))))
                    nil)
-                 (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "big_f")))))
-         (k (ir/make-kernel "adsp_ops_f" 16 1 1 (list 48000) 4 8 4 t 65536 regs
+                 ;; "big_f" is about 2^62 and would round "acc" away, so it reaches the driver through "mx" instead.
+                 (ir/SOut 0 (ir/XVar "acc")))
+                 ;; The operand matrix starts from "m64" and takes in the locals and lanes that no printed word holds.
+                 (append (matrix-stmts (ir/XVar "m64"))
+                   (append (list (fold-f32 (ir/XVar "big_f")) (fold-i32 (ir/XVar "big_b")) (fold-i32 (ir/XVar "cz")) (fold-i32 (ir/XVar "h16")))
+                     (append (fold-lanes f32x4 "v4_s" 1)
+                       (append (fold-lanes f64x2 "v2" 1)
+                         (append (fold-lanes i32x4 "vi4" 0)
+                           (append (fold-lanes i16x8 "v16" 0) (list (ir/SStore i64 "st_i64" (ir/IConst 0) (ir/XVar "mx")))))))))))
+         (k (ir/make-kernel "adsp_ops_f" 16 1 1 (list 48000) 4 8 4 t 8388608 regs
               (list (ir/make-step "n0" (ir/SKFrame) 1 1 body))))
-         (cs (list (sc/make-constinit "ct_f32" (list (ev/VF 0.25) (ev/VF -0.5) (ev/VF 1.25) (ev/VF -0.75)))
+         (cs (append (matrix-consts) (list (sc/make-constinit "ct_f32" (list (ev/VF 0.25) (ev/VF -0.5) (ev/VF 1.25) (ev/VF -0.75)))
                    (sc/make-constinit "ct_i32" (list (ev/VI 2147483640) (ev/VI -2147483640) (ev/VI 17) (ev/VI -42)))
                    (sc/make-constinit "ct_i16" (list (ev/VI -32768) (ev/VI 32767) (ev/VI 0) (ev/VI -1)
-                                                     (ev/VI 100) (ev/VI -100) (ev/VI 32000) (ev/VI -32000))))))
+                                                     (ev/VI 100) (ev/VI -100) (ev/VI 32000) (ev/VI -32000)))))))
     (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil cs nil)))
+
+;; `adsp_w1_gain_mix` with narrower ranges. The driver's events set gain_a to 1.5 and gain_b to 0.25, so one is cut to
+;; the upper bound and the other is raised to the lower one.
+(def- gain-mix-program () -> sc/Program
+  (program-with-params (kw1/w1-gain-mix-graph t)
+                       (list (gr/make-gparam 0 "gain_a" 0.0 1.25 1.0 0.0) (gr/make-gparam 1 "gain_b" 0.3125 2.0 0.5 0.0))))
 
 ;; `adsp_xf_fb`: crossfaded biquad inside delayed feedback cycle (`fused`).
 (def- xf-fb-program () -> sc/Program
@@ -217,14 +233,16 @@
 (def- core-chain-program () -> sc/Program
   (let* ((f32 (ir/TF32)) (i0 (ir/IConst 0))
          (regs (list (ir/make-region "tb" (ir/EF32) 10 16 (ir/KTable) "")
+                     (ir/make-region "tk" (ir/EF32) 6 16 (ir/KTable) "")
                      (ir/make-region "st_blk" (ir/EF32) 1 16 (ir/KState) "blk")
                      (ir/make-region "st_ctl" (ir/EF32) 1 16 (ir/KState) "ctl")
                      (ir/make-region "p_acc" (ir/EF32) 1 16 (ir/KParam) "")))
          (st-fr (ir/make-step "fr" (ir/SKFrame) 1 1
                   (list (ir/SLet "x" f32 (ir/XIn 0))
-                        (ir/SLet "t0" f32 (fld "tb" (ir/IConst 8))) ;; reads mirror slot 8 (copy of slot 0)!
+                        (ir/SLet "t0" f32 (f+ (fld "tb" (ir/IConst 8)) (f* (fk 0.375) (fld "tb" (ir/IConst 9))))) ;; reads mirror slots 8 and 9 (copies of slots 0 and 1)!
+                        (ir/SLet "t1" f32 (f+ (fld "tk" (ir/IConst 4)) (f* (fk 0.375) (fld "tk" (ir/IConst 5))))) ;; the same in "tk", which only init writes
                         (ir/SLet "b0" f32 (fld "p_acc" i0))
-                        (ir/SOut 0 (f+ (f* (fv "x") (fv "t0")) (fv "b0"))))))
+                        (ir/SOut 0 (f+ (f* (fv "x") (f+ (fv "t0") (fv "t1"))) (fv "b0"))))))
          (st-ct (ir/make-step "ctl" (ir/SKControl 8) 0 0
                   (list (ir/SLet "c" f32 (f+ (fld "st_ctl" i0) (fk 0.125)))
                         (ir/SStore f32 "st_ctl" i0 (fsafe (fv "c"))))))
@@ -234,7 +252,8 @@
                         (ir/SStore f32 "st_blk" i0 (fsafe (fv "s"))))))
          (k (ir/make-kernel "adsp_core_chain" 32 1 1 (list 48000) 4 8 4 t 32768 regs (list st-fr st-ct st-bl)))
          (ps (list (sc/make-paramspec 0 "bias" "p_acc" 0 -2.0 2.0 0.1 t 0.0)))
-         (ts (list (sc/make-tablespec 0 "tb" "tb" 8 2 (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)))))
+         (ts (list (sc/make-tablespec 0 "tb" "tb" 8 2 (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0))
+                   (sc/make-tablespec 1 "tk" "tk" 4 2 (list 0.75 -1.5 0.25 2.0)))))
     (sc/program-build k 0 ps ts nil nil (list (list (sc/WireIn 0)) nil (list (sc/WireOut 0 0)))
                       (list (sc/WireOut 0 0)) nil nil nil)))
 
@@ -282,6 +301,7 @@
                    (ir/SLet "m3" f32 (fld "ct8" (ir/IMask 3 (ir/IVar "ix"))))
                    (ir/SLet "dr_cap" f32 (funcall rd 8))
                    (ir/SLet "dr_ov" f32 (funcall rd 13))
+                   (ir/SLet "dr_lo" f32 (funcall rd 0)) ;; before the write, the smallest delay is 1
                    (ir/SLet "b0" f32 (fld "ba" (ir/IConst 0)))
                    (ir/SLet "b1" f32 (fld "ba" (ir/IConst 1)))
                    (ir/SDelayWrite "dl" (fsafe (f+ (fv "x") (fv "b1"))))
@@ -290,7 +310,7 @@
                    (ir/SLet "deep" f32 (deep-add-expr 36 (fv "x")))
                    (ir/SStore i32 "st_odd" (ir/IConst 2) (ir/XInt i32 7))
                    (ir/SLet "s1" f32 (f+ (f+ (fv "m0") (fv "m2")) (f+ (fv "m3") (fv "b0"))))
-                   (ir/SLet "s2" f32 (f+ (f+ (fv "dr_cap") (fv "dr_ov")) (f+ (fv "dr_0") (fv "dr_neg")))))
+                   (ir/SLet "s2" f32 (f+ (f+ (f+ (fv "dr_cap") (fv "dr_ov")) (f* (fk 0.75) (fv "dr_lo"))) (f+ (fv "dr_0") (fv "dr_neg")))))
                  (xcorr4x4-regress-stmts)
                  (list (ir/SOut 0 (f+ (f+ (fv "s1") (fv "s2")) (f+ (fv "deep") (fv "xc_sum")))))))
          (k (ir/make-kernel "adsp_edge_f" 16 1 1 (list 48000) 4 8 4 t 32768 regs
@@ -371,6 +391,24 @@
 (def- slab-w32 ((sl ev/Slab) (rn str) (idx i64)) -> i64
   (match (slab-val sl rn idx) ((ev/VF x) (fe/f32-bits (fe/canon32 x))) ((ev/VI n) (fxand (oh/to-fx n) 4294967295)) (_ 0)))
 
+;; Raw `f32` bits of `mx_fv` lane `i` (no canon: the reader compares stored bits).
+(def- mfv ((sl ev/Slab) (i i64)) -> i64
+  (match (slab-val sl "mx_fv" i) ((ev/VF x) (fe/f32-bits x)) (_ 0)))
+
+;; Raw `f64` bits of `mx_dv` lane `i`.
+(def- mdv ((sl ev/Slab) (i i64)) -> int
+  (match (slab-val sl "mx_dv" i) ((ev/VF x) (fe/f64-bits-u x)) (_ 0)))
+
+;; `" h.."` raw hex of `mx_fv` lanes `i` and up.
+(def- fv-tail ((sl ev/Slab) (i i64)) -> str
+  (if (fx>= i 32) "" (cat " " (hex32 (mfv sl i)) (fv-tail sl (fx+ i 1)))))
+
+;; `" h.."` raw hex of `mx_dv` lanes `i` and up, skipping lane 1 (already printed).
+(def- dv-tail ((sl ev/Slab) (i i64)) -> str
+  (cond ((fx>= i 16) "")
+        ((fx= i 1) (dv-tail sl (fx+ i 1)))
+        (t (cat " " (hex64 (mdv sl i)) (dv-tail sl (fx+ i 1))))))
+
 ;; Run all 12 scenarios through `audio_rt.sched` (`fused`) and return expected stdout lines.
 (def- compute-expected ((p-gm sc/Program) (p-bq sc/Program) (p-sv sc/Program) (p-dl sc/Program)
                         (p-op sc/Program) (p-w3 sc/Program) (p-w6 sc/Program) (p-xf sc/Program)
@@ -403,7 +441,8 @@
          (oi64-0 (match (slab-val op-sl "st_i64" 0) ((ev/VI n) (mod n 18446744073709551616)) (_ 0)))
          (oi16 (fxor (fxand (slab-w32 op-sl "st_i16_s" 0) 65535) (fxshl (fxand (slab-w32 op-sl "st_i16_s" 1) 65535) 16)))
          (op-st-line (cat "OPS_ST " (hex32 (slab-w32 op-sl "st_f32" 0)) " " (hex64 of64) " " (hex32 (slab-w32 op-sl "st_i32" 0)) " "
-                          (hex32 (slab-w32 op-sl "st_i32" 3)) " " (hex64 oi64-0) " " (hex32 oi16)))
+                          (hex32 (slab-w32 op-sl "st_i32" 3)) " " (hex64 oi64-0) " " (hex32 oi16) " " (hex32 (mfv op-sl 0)) " " (hex64 (mdv op-sl 1))
+                          (fv-tail op-sl 1) (dv-tail op-sl 0)))
          ;; 6. W3 synth64
          (w3r (sc/sched-process p-w3 (boot p-w3) nil 32))
          ;; 7. W6 comp_lim (with FLT_MAX & +Inf fault injection)
@@ -502,6 +541,11 @@
         (funcall zero "g_a0") (funcall zero "g_a1") (funcall zero "g_b0") (funcall zero "g_b1")
         (funcall dots "gy")
         (funcall dots "gx")
+        ;; Dot loops of one accumulator: fused, and rounded twice with a separate multiply and add.
+        (funcall zero "g_f") (funcall zero "g_u")
+        (ir/SFor "uk" 16 (list (mla4 "g_f" (ir/XLoad v4 "gx" (funcall at 4 "uk" 4)) "gz" (funcall at 4 "uk" 8))))
+        (ir/SFor "uk" 16 (list (ir/SSet "g_u" (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "gx" (funcall at 4 "uk" 8))
+                                                                          (ir/XLoad v4 "gz" (funcall at 4 "uk" 4))) (ir/XVar "g_u")))))
         (ir/SFor "xj" 16
           (list (ir/SLet "x0" v4 (ir/XLoad v4 "gx" (funcall at 8 "xj" 0)))
                 (ir/SLet "x1" v4 (ir/XLoad v4 "gx" (funcall at 8 "xj" 4)))
@@ -509,7 +553,8 @@
                 (mla4 "g_a1" (ir/XVar "x0") "gz" (funcall at 8 "xj" 0))
                 (mla4 "g_b0" (ir/XVar "x1") "gy" (funcall at 8 "xj" 4))
                 (mla4 "g_b1" (ir/XVar "x1") "gz" (funcall at 8 "xj" 4))))
-        (ir/SLet "g_sum" v4 (ir/XFBin (ir/FAdd) v4 (funcall sum4 "g_d0" "g_d1" "g_d2" "g_d3") (funcall sum4 "g_a0" "g_a1" "g_b0" "g_b1")))
+        (ir/SLet "g_sum" v4 (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FAdd) v4 (funcall sum4 "g_d0" "g_d1" "g_d2" "g_d3") (funcall sum4 "g_a0" "g_a1" "g_b0" "g_b1"))
+                                    (ir/XFBin (ir/FAdd) v4 (ir/XVar "g_f") (ir/XVar "g_u"))))
         (ir/SLet "g_s" f32 (f+ (f+ (funcall lane 0) (funcall lane 1)) (f+ (funcall lane 2) (funcall lane 3)))))
       (fv "g_s"))))
 
@@ -648,7 +693,7 @@
       ((null qemu)
        (progn (print "[SKIP] a64_oracle_test: qemu-aarch64 not found") 0))
       (t
-       (let* ((p-gm (must-lower (kw1/w1-gain-mix-graph t)))
+       (let* ((p-gm (gain-mix-program))
               (p-bq (kw1/w1-biquad8 t))
               (p-sv (kw1/w2-svf16 t))
               (p-dl (must-lower (kw1/w1-delay-graph t)))
@@ -674,7 +719,8 @@
                             (oh/region-offset p-bq (sc/program-stats p-bq))
                             (oh/region-offset p-bq (sc/bankspec-stage (car (sc/program-banks p-bq)))))
                       (oh/region-offsets p-cc (list "p_acc" "st_blk" "st_ctl" (sc/program-sched p-cc)))
-                      (oh/region-offsets p-ed (list "bs" (sc/program-sched p-ed)))))
+                      (oh/region-offsets p-ed (list "bs" (sc/program-sched p-ed)))
+                      (oh/region-offsets p-op '("mx_fv" "mx_dv"))))
               (blob (sh/path-join tdir "a64_neon_offs.bin"))
               (_ho (write-file blob (oh/pack-offsets offs)))
               (objs (emit-all-a64 tdir (list p-gm p-bq p-sv p-dl p-op p-w3 p-w6 p-xf p-pp p-cc p-lh p-ed
