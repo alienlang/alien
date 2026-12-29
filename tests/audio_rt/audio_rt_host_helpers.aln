@@ -4,7 +4,7 @@
 
 (module audio_rt_host_helpers
   (export repo-root find-root-at find-qemu find-qemu-with-cross-gcc find-tool host-alien-target expose-i64-inlines
-          compile-driver-object compile-sanitizer-main probe-sanitizer
+          compile-driver-object ca-duplex-leaf ca-duplex-flags compile-sanitizer-main probe-sanitizer
           check-clang-layouts check-clang-prototypes shim-common-layout-pins clang-header-type
           tok-at first-defined-dynsym compile-aa-duplex-leaf fmt-f32-line c-callee-args)
 
@@ -98,6 +98,18 @@
             (progn (print-err (cat "[FAIL] compile " obj ":\n" (at r 1) (at r 2))) nil))))))
 
   ;; Build a pure Alien entry that returns zero without depending on the suite objects.
+
+  ;; The CoreAudio duplex leaf, and the options every compile of it needs: its imports from the shared shim leaves,
+  ;; each with its word counts, and the FP opt-in for the sample time it passes to one of them.
+  (def ca-duplex-leaf () -> str "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.als")
+  (def ca-duplex-flags () -> (list str)
+    (list "--allow-fp-simd" "--allow-extern-leaf"
+          (s/join-nonempty
+            (list "adsp_s_sh_duplex_cfg_ok:5:gpr:0" "adsp_s_sh_fifo_ok:6:gpr:0" "adsp_s_sh_ca_dup_ctx_init:8:gpr:0"
+                  "adsp_s_sh_ca_bufs_check:6:gpr:0" "adsp_s_sh_ca_dup_cb_gate:4:gpr:0" "adsp_s_sh_ca_ts_step:5:gpr:1"
+                  "adsp_s_sh_val_fill:3:gpr:0" "adsp_s_sh_zero_u32:3:gpr:0" "adsp_s_sh_dup_far_finish:7:gpr:0"
+                  "adsp_s_sh_ca_dup_chunk_ptrs:7:gpr:0" "adsp_s_sh_ca_dup_send_acct:4:gpr:0" "adsp_s_sh_interleave:4:gpr:0") ",")))
+
   (def compile-sanitizer-main ((root str) (target str) (obj str)) -> (? str) (!io !exec)
     (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--strict-types" "--verify-ir" "--caps" "none"
                               "--target" target "--file" "/dev/stdin" "--out-obj" obj)

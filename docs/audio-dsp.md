@@ -282,7 +282,7 @@ build/alien --alien-s --hidden -O2 --verify-ir --target <target> \
 build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_native_core_leaf_s.aln \
   --out-obj <out>/adsp_native_core_leaf_s.o --emit-header <out>/adsp_native_core_leaf_s.h
-# Include --emit-leaf-sigs when linking the Android duplex leaf with the shared shim leaf.
+# Include --emit-leaf-sigs when linking the Android or CoreAudio duplex leaf with the shared shim leaf.
 build/alien --alien-s --hidden --allow-fp-simd --emit-leaf-sigs -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_shim_leaf_s.aln \
   --out-obj <out>/adsp_shim_leaf_s.o --emit-header <out>/adsp_shim_leaf_s.h
@@ -353,9 +353,13 @@ header and object in the same output directory as the shared leaves.
 ```bash
 out=build/coreaudio-duplex
 mkdir -p "$out"
-build/alien --alien-s --hidden -O2 --verify-ir \
-  --target aarch64-apple-darwin --minos 14.0 \
-  --file ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln \
+ca_externs=adsp_s_sh_duplex_cfg_ok:5:gpr:0,adsp_s_sh_fifo_ok:6:gpr:0,adsp_s_sh_ca_dup_ctx_init:8:gpr:0
+ca_externs=$ca_externs,adsp_s_sh_ca_bufs_check:6:gpr:0,adsp_s_sh_ca_dup_cb_gate:4:gpr:0,adsp_s_sh_ca_ts_step:5:gpr:1
+ca_externs=$ca_externs,adsp_s_sh_val_fill:3:gpr:0,adsp_s_sh_zero_u32:3:gpr:0,adsp_s_sh_dup_far_finish:7:gpr:0
+ca_externs=$ca_externs,adsp_s_sh_ca_dup_chunk_ptrs:7:gpr:0,adsp_s_sh_ca_dup_send_acct:4:gpr:0,adsp_s_sh_interleave:4:gpr:0
+build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir \
+  --target aarch64-apple-darwin --minos 14.0 --allow-extern-leaf "$ca_externs" \
+  --file ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.als \
   --out-obj "$out/adsp_coreaudio_duplex_leaf_s.o" \
   --emit-header "$out/adsp_coreaudio_duplex_leaf_s.h"
 ```
@@ -443,7 +447,10 @@ before (roughly 28% slower). These timings are development measurements.
   full-duplex capture and render engine (`adsp_coreaudio_duplex.{h,c}`) that pulls element 1 capture on the
   render clock, checks `mSampleTime` continuity, and drives the capture-validity bus into `W9`.
   Build the duplex shim with the generated `adsp_coreaudio_duplex_leaf_s.h` on its include path and link
-  `adsp_coreaudio_duplex_leaf_s.o` alongside the shared leaves.
+  `adsp_coreaudio_duplex_leaf_s.o` alongside the shared leaves, with `--emit-leaf-sigs` on the shim leaf.
+  [`adsp_coreaudio_duplex_leaf_s.als`](../ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.als) owns setup checks,
+  admission, silencing and bus assembly. C keeps allocation, gate entry and exit, both FIFOs, and the capture
+  and kernel calls.
 
   Compile [`adsp_coreaudio_host_leaf_s.aln`](../ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln)
   for the matching Apple target. This command builds the macOS arm64 leaf.

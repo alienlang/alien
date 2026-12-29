@@ -14,7 +14,7 @@
 ;;; W9 kernel that the Alien C11 emitter generates, never a hand-written test string.
 ;;; Compiles, links and runs that don't depend on each other share one bounded pool per stage. The W9 kernel includes no
 ;;; project header, so its slow sanitizer compiles start with the first stage, and both uninstrumented modes link one object.
-(import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target
+(import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target ca-duplex-leaf ca-duplex-flags
            compile-aa-duplex-leaf compile-sanitizer-main probe-sanitizer
            check-clang-layouts check-clang-prototypes shim-common-layout-pins))
 (import bridges.leaf_suite_helpers :only (compile-gate-inlines))
@@ -301,8 +301,7 @@
   (let* ((lib (list "--lib-dir" (sh/path-join root "lib") "--strict-types"))
          (atomics (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln"))
          (atomic-flags (list "--alien-s" "--hidden" "--allow-static-mut"))
-         (core "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
-         (ca "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"))
+         (core "ext/audio_rt/native/adsp_native_core_leaf_s.aln"))
     (list
       (alien-job root tmp target driver-src "duplex_shim_driver.o"
                  (append lib (list "--lib-dir" (sh/path-join root "tests/audio_rt") "--caps" "ffi,io")))
@@ -310,8 +309,8 @@
                  (append lib (list "--lib" "--lib-prefix" "dpb_" "--caps" "ffi")))
       (leaf-job root tmp target "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s" (list "--allow-fp-simd" "--emit-leaf-sigs"))
       (leaf-job root tmp target "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
-      (leaf-job root tmp target ca "adsp_coreaudio_duplex_leaf_s" nil)
-      (leaf-job root tmp target ca "adsp_coreaudio_duplex_leaf_s_tsan" (list "--tsan-atomics"))
+      (leaf-job root tmp target (ca-duplex-leaf) "adsp_coreaudio_duplex_leaf_s" (ca-duplex-flags))
+      (leaf-job root tmp target (ca-duplex-leaf) "adsp_coreaudio_duplex_leaf_s_tsan" (cons "--tsan-atomics" (ca-duplex-flags)))
       (leaf-job root tmp target core "adsp_native_core_leaf_s" (list "--allow-fp-simd"))
       (leaf-job root tmp target core "adsp_native_core_leaf_s_tsan" (list "--allow-fp-simd" "--tsan-atomics"))
       (leaf-job root tmp target "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s" (list "--allow-fp-simd"))
