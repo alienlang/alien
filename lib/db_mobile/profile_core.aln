@@ -9,10 +9,11 @@
 
 ;; Step callback using the guarded decoded entry point with wasm32 total-cap enforcement
 ;; (preserves the quarantined local OP-WRITE shortcut while omitting the heavy zero-Mv bypass decoders on wasm32).
+;; wasm-adm-exec already checks the wire length and minimum remaining decode budget.
 (def- core-step-cb ((st core/CoreState) (raw str)) -> (pair core/CoreState (pair str bool))
   (let* ((out (if (core/core-quarantined-write-p st raw)
                 (ss/core-fail-code (ss/core-state-clear-step-meta st) (sc/STATUS-CORRUPT))
-                (let ((bud (pr/admq-wasm-budget (len raw) (pr/ADMP-WASM-TOTAL-CAP))))
+                (let ((bud (fx- (pr/ADMP-WASM-TOTAL-CAP) (len raw))))
                   (match (pr/admq-decode raw bud)
                     ((res/Err pe) (ss/core-fail-code st (sc/status-from-proto pe)))
                     ((res/Ok msg) (core/core-step-msg st msg)))))))
