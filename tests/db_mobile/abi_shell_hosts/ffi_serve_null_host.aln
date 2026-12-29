@@ -1,0 +1,43 @@
+;;; tests/db_mobile/abi_shell_hosts/ffi_serve_null_host.aln -- Pure-Alien host for null-context
+;;; serve-loop calls. Every exported host callback bumps a touched counter and returns a safe zero,
+;;; which matters because a loop that lost its null-context guard would ask this host for scratch,
+;;; see the null scratch, and still answer -2. The counter is what tells those two paths apart.
+
+(extern-c lib-init "srvnull_alien_lib_init" () -> i32)
+(extern-c lib-shutdown "srvnull_alien_lib_shutdown" () -> i32)
+(extern-c lib-detach "srvnull_alien_lib_thread_detach" () -> i32)
+(extern-c null-core "srvnull_core" () -> i64)
+(extern-c null-vec "srvnull_vec" () -> i64)
+
+;; Host callbacks invoked so far. The entry point zeroes this before either loop runs.
+(def- touched () -> i64 !ffi (ffi-state-get))
+;; Record one host callback and return zero, which is a refusal or null pointer for every callback.
+(def- bump () -> i64 !ffi (ffi-state-set (fx+ (touched) 1)) 0)
+
+;; The serve loop's command source, which null-context calls must not reach.
+(def host-wait-cmd ((c int) (out int)) -> int !ffi (bump))
+(export-c "adm_host_wait_cmd" host-wait-cmd ((c c-ptr) (out c-ptr)) -> i32)
+;; The current command's buffer, which null-context calls must not reach.
+(def host-cmd-ptr ((c int)) -> int !ffi (bump))
+(export-c "adm_host_cmd_ptr" host-cmd-ptr ((c c-ptr)) -> c-ptr)
+;; The serve loop's scratch, the first callback a loop without its null-context guard would make.
+(def host-cmd-scratch ((c int)) -> int !ffi (bump))
+(export-c "adm_host_cmd_scratch" host-cmd-scratch ((c c-ptr)) -> c-ptr)
+;; The reply sink, which null-context calls must not reach.
+(def host-post-reply ((c int) (rc int)) -> int !ffi (bump))
+(export-c "adm_host_post_reply" host-post-reply ((c c-ptr) (rc i64)) -> i32)
+
+;; Entry: both loops must answer -2 with the touched count still at zero after each call.
+(def main () -> i64 (!io !ffi)
+  (ffi-state-set 0)
+  (if (not (fx= (lib-init) 0))
+    (progn (print-err "srvnull init fail") 1)
+    (let* ((core (null-core)) (core-touched (touched))
+           (vec-rc (null-vec)) (vec-touched (touched))
+           (detached (lib-detach)) (shut (lib-shutdown)))
+      (print (cat "core=" (str core) " touched=" (str core-touched)
+                  " vec=" (str vec-rc) " touched=" (str vec-touched)))
+      (if (and (fx= core -2) (fx= core-touched 0) (fx= vec-rc -2) (fx= vec-touched 0)
+               (fx= detached 0) (fx= shut 0))
+        0
+        1))))

@@ -1,0 +1,24 @@
+;;; tests/db_mobile/abi_shell_hosts/ffi_serve_null_lib.aln -- Serve-loop fixture, built as a library
+;;; with its own prefix. Each entry passes a null context, so a correct loop answers SPAN (-2) before
+;;; it calls any host function from ffi_serve_null_host.aln.
+
+(import result :as res)
+(import db_mobile.ffi_serve_native :as fsrv)
+
+;; Run the core serve loop with a null context and callbacks it must never reach.
+(def serve-null-core () -> i64 !ffi
+  (fsrv/native-adm-serve-loop 0 (lambda () 7)
+                              (lambda ((p i64) (rq str)) (cons p (cons "x" nil)))))
+(export-c "srvnull_core" serve-null-core () -> i64 :on-error -99)
+;; Run the vector serve loop with a null context and callbacks it must never reach.
+(def serve-null-vec () -> i64 !ffi
+  (fsrv/native-adm-serve-loop-vec 0 (lambda () 7)
+                                  (lambda ((p i64) (rq str)) (cons p (cons "x" nil)))
+                                  (lambda ((p i64) (inc i64)) (res/Ok p))
+                                  (lambda ((p i64) (inc i64) (imp str)) t)
+                                  (lambda ((p i64) (a i64) (b i64) (c i64) (d i64)
+                                           (e str) (f ext-bytes) (g bool)) (cons p (cons "x" nil)))
+                                  (lambda ((p i64) (x i64)) (cons p (cons "x" nil)))
+                                  (lambda ((p i64) (x i64)) (cons p (cons "x" nil)))
+                                  (lambda ((p i64) (x i64)) (cons nil (res/Err -1)))))
+(export-c "srvnull_vec" serve-null-vec () -> i64 :on-error -99)

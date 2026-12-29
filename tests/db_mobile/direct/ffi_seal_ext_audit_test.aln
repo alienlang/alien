@@ -1,0 +1,276 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/direct/ffi_seal_ext_audit_test.aln -- Paired boundaries for the db_mobile FFI
+;;; and seal-key modules (ffi_ext_native, ffi_serve_native, seal_ffi, seal_key_native, seal_key_wasm).
+;;; Each numeric bound gets both sides, because a reject-only check stays green when a floor rises
+;;; or a ceiling falls. Where the at-limit input cannot succeed outright, the check pins the exact
+;;; downstream code that only the passed bound can reach: a 256-byte name reaches the token RANGE,
+;;; while 64 manifest salts and a 64-byte segment name reach BAD-INNER for a deliberately invalid
+;;; inner manifest or segment. The duplicate 47-byte and 64-byte sites in the mapped reopen and
+;;; segment open get pairs here too, since a fault can move either copy on its own. The Win64 profile
+;;; fixtures already probe a 257-byte attach name, so that rejection isn't new here; its accept side and this runner's native coverage are.
+;;; This is a shebang script suite, and the wasm32 pass doesn't run script suites. The wasm key
+;;; backend therefore appears here only as imported logic on the native host.
+;;; The serve-loop checks compile the checked-in Pure-Alien host and library in abi_shell_hosts/ and
+;;; use cc as the linker alone. Every host callback bumps a counter, so a null context must answer
+;;; -2 with the host untouched, not merely answer -2.
+
+(import sh :as sh)
+(import str :as s)
+(import db_mobile.seal :as sl)
+(import db_mobile.ffi_lib :as flib)
+(import db_mobile.ffi_ext_native :as fext)
+(import db_mobile.seal_ffi :as sf)
+(import db_mobile.seal_key_native :as skn)
+(import db_mobile.seal_key_wasm :as skw)
+
+;; Fail-closed check: it aborts the script with a message when ok is false.
+(def- chk ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "ffi_seal_ext_audit_test FAIL: " msg))))
+
+;; Exact result check, naming both codes so a mutated bound says which side moved.
+(def- chk-eq ((got i64) (want i64) (msg str)) -> bool
+  (chk (fx= got want) (cat msg " (got " (str got) ", want " (str want) ")")))
+
+;; Checkout root above dir, or nil.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "tests/db_mobile/direct/ffi_seal_ext_audit_test.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Deterministic byte range loop.
+(def- seq-loop ((start i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (seq-loop start (fx+ i 1) n (strbuf-push-byte! sb (fxand (fx+ start i) 255)))))
+
+;; n deterministic bytes starting at start.
+(def- seq-bytes ((start i64) (n i64)) -> str
+  (seq-loop start 0 n (strbuf-new n)))
+
+;; Copy raw into foreign memory at ptr.
+(def- write-raw ((ptr int) (raw str) (i i64)) -> int !ffi
+  (if (fx>= i (len raw)) ptr (progn (ffi-write-u8 ptr i (byte raw i)) (write-raw ptr raw (fx+ i 1)))))
+
+;; A fresh foreign buffer holding raw.
+(def- buf-of ((raw str)) -> int !ffi
+  (write-raw (ffi-alloc-buf (if (fx> (len raw) 0) (len raw) 8)) raw 0))
+
+;; Open a native R1 handle, refusing to continue on a non-positive token.
+(def- open-handle () -> i64 !ffi
+  (let ((h (flib/r1-adm-open 7)))
+    (chk (fx> h 0) "r1 handle open must return a positive token") h))
+
+;; Open a native R1 keyring with both keys, refusing a non-positive token.
+(def- open-r1 ((be sl/SealBackend)) -> i64 !ffi
+  (let ((h (sf/r1-seal-keyring-open be (buf-of (seq-bytes 16 32)) 32
+                                    (buf-of (seq-bytes 50 32)) 32 42
+                                    (buf-of (seq-bytes 90 32)) 32)))
+    (chk (fx> h 0) "seal keyring open must return a positive token") h))
+
+;; A 21-byte dummy ADMR response. Only its length matters to the commit paths.
+(def- dummy21 () -> str (seq-bytes 1 21))
+
+;; Owner check that accepts every vector import.
+(def- owner-any ((p i64) (inc i64) (imp str)) -> bool t)
+
+;; Heap reopen that answers a 21-byte receipt and keeps the payload.
+(def- reopen-dummy ((p i64) (sid i64) (tid i64) (mb i64) (fl i64) (imp str) (eb ext-bytes) (m bool)) -> (pair i64 (pair str bool))
+  (cons p (cons (dummy21) nil)))
+
+;; Vector op that answers a 21-byte receipt and keeps the payload.
+(def- op-dummy ((p i64) (sid i64)) -> (pair i64 (pair str bool))
+  (cons p (cons (dummy21) nil)))
+
+;; Attachment that the name and token preflight must settle before anyone calls it.
+(def- attach-dummy ((p i64) (n str) (eb ext-bytes) (m bool)) -> (pair i64 (pair str bool))
+  (cons p (cons (dummy21) nil)))
+
+;; The shortest metadata the decoder accepts: four words, flags, and the bare 11-byte import prefix.
+(def- meta47 () -> str
+  (cat (bytes-u64 7) (bytes-u64 1) (bytes-u64 1) (bytes-u64 4096) (bytes-u32 0) "vec-import-"))
+
+;; Token check the mapped reopen's span and token preflight must settle before anyone calls it.
+(def- verify-any ((tok i64) (inc i64) (ptr int) (n i64)) -> bool !ffi t)
+
+;; One heap reopen on h with the given metadata and raw length.
+(def- heap-rc ((h i64) (meta str) (raw-len i64)) -> i64 !ffi
+  (fext/r1-adm-vec-reopen-heap h (buf-of meta) (len meta) (buf-of (seq-bytes 9 raw-len)) raw-len
+                               (ffi-alloc-buf 1024) 512 owner-any reopen-dummy))
+
+;; Cap 511 is RANGE (-4); cap 512 commits the dummy receipt on the same handle.
+(def- g-cap-floor () -> bool !ffi
+  (let* ((h (open-handle)) (dst (ffi-alloc-buf 1024))
+         (bad (fext/r1-adm-vec-op h 1 dst 511 op-dummy))
+         (good (fext/r1-adm-vec-op h 1 dst 512 op-dummy))
+         (_c (flib/r1-adm-close h)))
+    (chk-eq bad -4 "vec-op with cap 511 must answer RANGE")
+    (chk-eq good 21 "vec-op with cap 512 must commit its 21-byte receipt")))
+
+;; A 257-byte name is SPAN (-2); 256 bytes pass the span and reach the zero-token RANGE (-4) instead.
+(def- g-name-ceil () -> bool !ffi
+  (let* ((h (open-handle)) (dst (ffi-alloc-buf 1024))
+         (bad (fext/r1-adm-attach-ext h (buf-of (seq-bytes 3 257)) 257 0 dst 1024 attach-dummy))
+         (good (fext/r1-adm-attach-ext h (buf-of (seq-bytes 3 256)) 256 0 dst 1024 attach-dummy))
+         (_c (flib/r1-adm-close h)))
+    (chk-eq bad -2 "attach with a 257-byte name must answer SPAN")
+    (chk-eq good -4 "attach with a 256-byte name must reach the zero-token RANGE")))
+
+;; Metadata of 46 bytes is SPAN (-2), even as a prefix of the valid form; the valid 47 bytes succeed.
+(def- g-meta-floor () -> bool !ffi
+  (let* ((h (open-handle))
+         (bad (heap-rc h (sub (meta47) 0 46) 84))
+         (good (heap-rc h (meta47) 84))
+         (_c (flib/r1-adm-close h)))
+    (chk-eq bad -2 "heap reopen with 46-byte meta must answer SPAN")
+    (chk-eq good 21 "heap reopen with valid 47-byte meta must commit its receipt")))
+
+;; The mapped reopen carries its own copy of the floor: 46 bytes are SPAN (-2), while 47 bytes
+;; pass and reach the zero-token RANGE (-4).
+(def- g-ext-meta-floor () -> bool !ffi
+  (let* ((h (open-handle)) (dst (ffi-alloc-buf 1024))
+         (bad (fext/r1-adm-vec-reopen-ext h (buf-of (sub (meta47) 0 46)) 46 0 dst 512 owner-any verify-any reopen-dummy))
+         (good (fext/r1-adm-vec-reopen-ext h (buf-of (meta47)) 47 0 dst 512 owner-any verify-any reopen-dummy))
+         (_c (flib/r1-adm-close h)))
+    (chk-eq bad -2 "mapped reopen with 46-byte meta must answer SPAN")
+    (chk-eq good -4 "mapped reopen with 47-byte meta must reach the zero-token RANGE")))
+
+;; Valid 47-byte metadata leaves the raw floor as the only gate: 83 bytes fail and 84 succeed.
+(def- g-raw-floor () -> bool !ffi
+  (let* ((h (open-handle))
+         (bad (heap-rc h (meta47) 83))
+         (good (heap-rc h (meta47) 84))
+         (_c (flib/r1-adm-close h)))
+    (chk-eq bad -2 "heap reopen with 83-byte raw must answer SPAN")
+    (chk-eq good 21 "heap reopen with 84-byte raw must commit its receipt")))
+
+;; Repeat text n times.
+(def- rep-cat ((text str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-cat text (fx- n 1) (cat acc text))))
+
+;; One manifest seal on h with n salts and a full-size inner manifest that won't decode.
+(def- manifest-rc ((h i64) (n i64)) -> i64 !ffi
+  (let* ((one (cat (bytes-u64 1) (seq-bytes 21 24)))
+         (req (cat (seq-bytes 31 24) (bytes-u32 n) (rep-cat one n "") (seq-bytes 41 65536))))
+    (sf/r1-seal-manifest-seal h (buf-of req) (len req) (ffi-alloc-buf 1024) 1024)))
+
+;; 65 salts are SPAN (-102); 64 salts pass and reach BAD-INNER (-106) for the undecodable manifest.
+(def- g-manifest-salts () -> bool !ffi
+  (let* ((h (open-r1 (skn/seal-backend-native)))
+         (bad (manifest-rc h 65)) (good (manifest-rc h 64))
+         (_c (sf/r1-seal-keyring-close h)))
+    (chk-eq bad -102 "manifest seal with 65 salts must answer SPAN")
+    (chk-eq good -106 "manifest seal with 64 salts must reach BAD-INNER")))
+
+;; One segment seal on h with a name of flen bytes and a body that isn't ADMS.
+(def- segment-rc ((h i64) (flen i64)) -> i64 !ffi
+  (let ((req (cat (seq-bytes 51 24) (bytes-u32 0) (bytes-u32 flen) (seq-bytes 61 flen) (seq-bytes 71 100))))
+    (sf/r1-seal-segment-seal h 0 (buf-of req) (len req) (ffi-alloc-buf 1024) 1024)))
+
+;; A 65-byte name is SPAN (-102); 64 bytes pass and reach BAD-INNER (-106) for the non-ADMS body.
+(def- g-seg-fname () -> bool !ffi
+  (let* ((h (open-r1 (skn/seal-backend-native)))
+         (bad (segment-rc h 65)) (good (segment-rc h 64))
+         (_c (sf/r1-seal-keyring-close h)))
+    (chk-eq bad -102 "segment seal with a 65-byte name must answer SPAN")
+    (chk-eq good -106 "segment seal with a 64-byte name must reach BAD-INNER")))
+
+;; One segment open on h, in kind 1, with a name of flen bytes.
+(def- segment-open-rc ((h i64) (flen i64)) -> i64 !ffi
+  (let ((req (cat (bytes-u32 flen) (seq-bytes 61 flen) (seq-bytes 71 100))))
+    (sf/r1-seal-segment-open h 1 (buf-of req) (len req) (ffi-alloc-buf 1024) 1024)))
+
+;; Segment open carries its own copy of the name ceiling: 65 bytes are SPAN (-102), while 64
+;; bytes in a valid kind pass and reach SealBadHeader (-14) for the over-long inner name.
+(def- g-seg-open-fname () -> bool !ffi
+  (let* ((h (open-r1 (skn/seal-backend-native)))
+         (bad (segment-open-rc h 65)) (good (segment-open-rc h 64))
+         (_c (sf/r1-seal-keyring-close h)))
+    (chk-eq bad -102 "segment open with a 65-byte name must answer SPAN")
+    (chk-eq good -14 "segment open with a 64-byte name must reach SealBadHeader")))
+
+;; An empty log header reaches the inner length check, so it answers SealBadLength (-9), not SPAN.
+(def- g-log-hdr-empty () -> bool !ffi
+  (let* ((h (open-r1 (skn/seal-backend-native)))
+         (rc (sf/r1-seal-log-header-open h (ffi-alloc-buf 8) 0 (ffi-alloc-buf 256) 256))
+         (_c (sf/r1-seal-keyring-close h)))
+    (chk-eq rc -9 "empty log-header open must answer SealBadLength")))
+
+;; An empty sync envelope in the valid request direction (1) likewise answers SealBadLength (-9).
+;; Direction 0 would stop at SealBadHeader instead, which wouldn't prove the empty span was admitted.
+(def- g-sync-empty () -> bool !ffi
+  (let* ((h (open-r1 (skn/seal-backend-native)))
+         (rc (sf/r1-seal-sync-open h 1 (ffi-alloc-buf 8) 0 (ffi-alloc-buf 256) 256))
+         (_c (sf/r1-seal-keyring-close h)))
+    (chk-eq rc -9 "empty sync open must answer SealBadLength")))
+
+;; Wiping an empty native key answers nil, since there was nothing to wipe.
+(def- g-native-wipe-empty () -> bool
+  (chk (not ((sl/sealbackend-wipe! (skn/seal-backend-native)) (sl/seal-key-empty)))
+       "wiping an empty native key must answer nil"))
+
+;; Wiping an empty wasm key answers nil for the same reason.
+(def- g-wasm-wipe-empty () -> bool
+  (chk (not ((sl/sealbackend-wipe! (skw/seal-backend-wasm)) (sl/seal-key-empty)))
+       "wiping an empty wasm key must answer nil"))
+
+;; Run argv under a time limit when one is available; stdout on success, a named failure otherwise.
+(def- run-ok ((argv (list str)) (label str)) -> str (!fs-ro !exec)
+  (let ((r (if (null (sh/find-timeout)) (sh/exec-cmd argv "") (sh/exec-timeout 120 nil argv ""))))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat "ffi_seal_ext_audit_test FAIL: " label " exited " (str (at r 0)) ": " (at r 1) (at r 2))))))
+
+;; Compile the checked-in host and library with Alien, link them with cc alone, and require both
+;; null-context loops to report -2 with zero host callbacks after each call.
+(def- serve-probe ((root str) (cc str) (wd str)) -> bool (!fs-ro !exec)
+  (let* ((alien (sh/path-join root "build/alien")) (lib-dir (sh/path-join root "lib"))
+         (lib-o (sh/path-join wd "ffi_serve_null_lib.o"))
+         (host-o (sh/path-join wd "ffi_serve_null_host.o"))
+         (exe (sh/path-join wd "ffi_serve_null")))
+    (run-ok (list alien "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
+                  "--lib" "--lib-prefix" "srvnull_" "--lib-dir" lib-dir
+                  "--file" (sh/path-join root "tests/db_mobile/abi_shell_hosts/ffi_serve_null_lib.aln")
+                  "--out-obj" lib-o)
+            "serve-loop library compile")
+    (run-ok (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" lib-dir
+                  "--file" (sh/path-join root "tests/db_mobile/abi_shell_hosts/ffi_serve_null_host.aln")
+                  "--out-obj" host-o)
+            "serve-loop host compile")
+    (run-ok (list cc host-o lib-o "-pthread" "-lm" "-o" exe) "serve-loop link")
+    (chk (equal (s/trim (run-ok (list exe) "serve-loop probe")) "core=-2 touched=0 vec=-2 touched=0")
+         "null core and vec contexts must answer SPAN without touching the host")))
+
+;; The link-only groups, or one skip line when the linker, compiler, or host architecture is absent.
+;; The temporary directory comes from sh/with-temp-dir, so a failure inside it can't leak the directory.
+(def- g-serve-null () -> bool (!io !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+         (cc (sh/sys-which "cc"))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((null root) (error "ffi_seal_ext_audit_test FAIL: could not locate the Alien checkout root"))
+      ((null cc) (print "[SKIP] ffi_seal_ext_audit serve-loop: cc not found") nil)
+      ((not (sh/file-p (sh/path-join root "build/alien")))
+       (print "[SKIP] ffi_seal_ext_audit serve-loop: build/alien not found") nil)
+      ((not (equal arch "x86_64"))
+       (print "[SKIP] ffi_seal_ext_audit serve-loop: x86_64 host unavailable") nil)
+      (t (sh/with-temp-dir "ffi-seal-ext-audit" (lambda ((wd str)) (serve-probe root cc wd)))))))
+
+(g-cap-floor)
+(g-name-ceil)
+(g-meta-floor)
+(g-ext-meta-floor)
+(g-raw-floor)
+(g-manifest-salts)
+(g-seg-fname)
+(g-seg-open-fname)
+(g-log-hdr-empty)
+(g-sync-empty)
+(g-native-wipe-empty)
+(g-wasm-wipe-empty)
+(let ((served (g-serve-null)))
+  (print (if served
+           "PASS ffi_seal_ext_audit_test: 14 FFI and seal-key boundary groups hold"
+           "PASS ffi_seal_ext_audit_test: 12 non-linker groups hold; the serve-loop groups were skipped")))
+(print 0)
+0
