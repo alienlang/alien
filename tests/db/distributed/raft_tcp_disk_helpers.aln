@@ -199,13 +199,19 @@
        (let ((row (cdr pr)))
          (cons (car pr) (if (null row) "" (match (at (dbt/dbrow-vals row) 1) ((dbt/DbText x) x) (_ "?"))))))))
 
-  ;; Write rows i..n with tx; the first keep of them are different rows, the others write row 1 again.
-  (def- seed-rows ((d stor/DiskDb) (i i64) (n i64) (keep i64) (tx str)) -> stor/DiskDb (!fs !try)
+  ;; Write seed rows i..n, once per original WAL entry. All entries past keep write the same immutable row 1.
+  (def- seed-rows ((d stor/DiskDb) (i i64) (n i64) (keep i64) (tx str) (first dbt/DbRow)) -> stor/DiskDb (!fs !try)
     (if (fx> i n) d
-      (match (dbt/dec-dbrow (row-bytes (if (fx<= i keep) i 1) tx))
-        ((res/Err _) (error "row"))
-        ((res/Ok pr) (match (stor/disk-db-put-row-fast d 1 (cdr pr))
-                       ((stor/DiskTxnOk d1 _) (seed-rows d1 (fx+ i 1) n keep tx)) ((stor/DiskTxnErr _ e) (error (dbt/db-err-msg e))))))))
+      (let ((row (if (and (fx> i 1) (fx<= i keep)) (seed-row i tx) first)))
+        (match (stor/disk-db-put-row-fast d 1 row)
+          ((stor/DiskTxnOk d1 _) (seed-rows d1 (fx+ i 1) n keep tx first))
+          ((stor/DiskTxnErr _ e) (error (dbt/db-err-msg e)))))))
+
+  ;; Round-trip through the fixture encoder as before; don't rebuild or copy MiB of identical text on each repeat.
+  (def- seed-row ((k i64) (tx str)) -> dbt/DbRow
+    (match (dbt/dec-dbrow (row-bytes k tx))
+      ((res/Err _) (error "row"))
+      ((res/Ok pr) (cdr pr))))
 
   ;; A row database for node 0 whose WAL is longer than its log will get: n rows with tx, keep of them different.
   (def long-wal ((c Ctx) (n i64) (keep i64) (tx str)) -> bool (!io !fs !fs-ro !try)
@@ -216,7 +222,7 @@
            (d1 (ok (stor/disk-db-exec-txn-checked d
                      (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
                        (match (st/db-txn-create-table tx (rtcp/raft-tcp-default-schema)) ((res/Ok x) (res/Ok (cons x t))) ((res/Err e) (res/Err e))))))))
-      (stor/disk-db-close (seed-rows d1 1 n keep tx))))
+      (stor/disk-db-close (if (fx<= n 0) d1 (seed-rows d1 1 n keep tx (seed-row 1 tx))))))
 
   ;; Encode a number.
   (def- i61 ((n i64)) -> str (match (dbt/enc-i61 n) ((res/Ok b) b) ((res/Err _) (error "i61"))))
