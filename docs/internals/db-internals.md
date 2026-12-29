@@ -8,7 +8,7 @@ This appendix covers the module inventory, Lean 4 and ChaosDisk verification, an
 
 ## 2. Module Map
 
-The main AlienDB library under `lib/db/` has **64 modules** (50 at the top level, 14 in `embed_mods/` and `acr_mods/` topic folders) and two distributed helpers, [`protocol_guard`](../../lib/db/dist_mods/protocol_guard.aln) and [`shard_move`](../../lib/db/dist_mods/shard_move.aln) (`42,079 LOC` in total; the largest files are `acr_dist_alnr_node.aln` at `1,996 LOC` and `vector.aln` at `1,858 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
+The main AlienDB library under `lib/db/` has **64 modules** (50 at the top level, 14 in `embed_mods/` and `acr_mods/` topic folders) and two distributed helpers, [`protocol_guard`](../../lib/db/dist_mods/protocol_guard.aln) and [`shard_move`](../../lib/db/dist_mods/shard_move.aln) (`42,137 LOC` in total; the largest files are `acr_dist_alnr_node.aln` at `2,000 LOC` and `vector.aln` at `1,858 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
 
 - **Strict build and format gate:** targets all 64 modules with `--strict-types -O2` and `alien-fmt --check`. The distributed helpers are built as imported dependencies:
   - ACR modules build with `--acr` (with `acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, and `acr_dist_stream` built as `--acr` ELFs for `!exec`).
