@@ -15,6 +15,7 @@
 ;;;   - Binary min/max and unary activations canonicalize NaNs without comparing them as floats.
 ;;;   - Elementwise dispatch is width-independent. Vector tails use k-masked loads/stores (mmask16 in i64).
 ;;;   - Scalar f32 parameters are broadcast via f32->bits + v512-set1-i32 + v512-cast-i512->f32.
+;;;   - The scalar tanh takes a series below 1e-4, where 1 - exp(-2|x|) would cancel in f64; the vector form does not cancel.
 ;;;   - FE_UNDERFLOW is not suppressed. Vector sigmoid flushes the subnormal tail below about -87.7 to zero.
 
 ;; ---- Shared validation and bit/mask helpers ----
@@ -530,10 +531,12 @@
            (if (= (call-leaf v512-f32-isnan vx) 1)
              (set! r (call-leaf v512-scalar-qnan))
              (let* ((ax f64 (f32->f64 (bits->f32 (bit-and (f32->bits vx) 0x7fffffff))))
-                    (e f64 (call-leaf v512-scalar-exp-neg (f64* -2.0 ax)))
-                    (m f64 (f64/ (f64- 1.0 e) (f64+ 1.0 e)))
                     (sgn i64 (bit-and (f32->bits vx) 0x80000000)))
-               (set! r (bits->f32 (bit-or (f32->bits (f64->f32 m)) sgn)))))))
+               (if (= (f64-lt ax 1.0e-4) 1)
+                 (set! r (bits->f32 (bit-or (f32->bits (f64->f32 (f64- ax (f64/ (f64* ax (f64* ax ax)) 3.0)))) sgn)))
+                 (let* ((e f64 (call-leaf v512-scalar-exp-neg (f64* -2.0 ax)))
+                        (m f64 (f64/ (f64- 1.0 e) (f64+ 1.0 e))))
+                   (set! r (bits->f32 (bit-or (f32->bits (f64->f32 m)) sgn)))))))))
         (put-f32! dst i r))
       (set! i (+ i 1)))
     (return 0)))

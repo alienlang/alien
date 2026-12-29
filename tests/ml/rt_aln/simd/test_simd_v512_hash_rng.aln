@@ -807,6 +807,14 @@
         (uni-check! o 257 c "wrap uniform" 0)))
     (drop! (list ob))))
 
+;; 2^32 buckets is the largest count allowed: every bucket still fits in a u32, on the wide block and in the tail.
+(def- max-buckets! ((a Api)) -> i64 (!ffi !dyn)
+  (let* ((n 19) (fb (buf (fx* n 8) nil)) (ob (buf (fx* n 4) nil)) (f (buf-p fb)) (o (buf-p ob)))
+    (feats! f 0 n 77)
+    (run! a (MU) (mu-args o f n 4294967296) 0.0 0.0 "murmur accepts exactly 2^32 buckets")
+    (mu-check! o f n 4294967296 "murmur 2^32 buckets")
+    (drop! (list fb ob))))
+
 ;; ---- Suite ----
 
 ;; Run f under one fenv rounding mode and restore the caller mode after, even
@@ -889,6 +897,7 @@
 (def- check-all! ((a Api)) -> i64 (!io !ffi !try !dyn)
   (lap-checks! a)
   (times (k 4) (arg-checks! a k) (overlap-checks! a k))
+  (max-buckets! a)
   (canary! a)
   (kat! a)
   (wrap! a)

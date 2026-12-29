@@ -355,6 +355,13 @@
       (must! (= (invoke api 11 (vec (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c)) 0) (nth 4 c))
         (cat "overlap classification " (str c))))))
 
+;; An empty range shares no byte with a range around it, and needs no valid address in either position.
+(def- empty-ranges! ((api (vec i64))) -> i64 !ffi
+  (for-cases '((104 0 100 8) (100 8 104 0) (0 0 100 8) (100 8 0 0) (0 0 0 0))
+    (lambda ((c (list int))) -> i64
+      (must! (= (invoke api 11 (vec (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c)) 0) 0)
+        (cat "empty range overlaps nothing " (str c))))))
+
 ;; Strides, tapped inputs and output shapes have independent bounds.
 (def- invalid-shapes! ((api (vec i64)) (mode i64) (a (vec int)) (op i64) (dst i64) (src i64)) -> i64 !ffi
   (let ((top 1073741824))
@@ -607,6 +614,7 @@
          (off (if (equal (sh/getenv "ALIEN_NO_SIMD") "1") 1 0)))
     (with-api so (lambda ((api (vec i64))) -> i64
       (overlap! api)
+      (empty-ranges! api)
       (for-cases (list off (fx- 1 off)) (lambda ((disable i64)) -> i64
         (let ((mode (mode! api disable)))
           (validation! api pg mode)

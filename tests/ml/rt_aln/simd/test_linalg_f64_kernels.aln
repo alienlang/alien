@@ -927,6 +927,13 @@
       (mgs-case! api pg 3 n 1)
       0)))
 
+;; With no columns the row count sizes no matrix, so only its own 2^30 cap can refuse one row more. The vector
+;; spans are synthetic: an empty call never reads them.
+(def- row-cap! ((api (vec i64))) -> i64 !ffi
+  (let ((a 4096) (v 1099511627776) (w 8192) (cap 1073741824) (tau 1065353216))
+    (must! (= (invoke api 0 (vec a 0 cap 0 0 v cap w 0 tau)) 0) "empty reflector accepts 2^30 rows")
+    (must! (= (invoke api 0 (vec a 0 (fx+ cap 1) 0 0 v (fx+ cap 1) w 0 tau)) -1) "empty reflector rejects 2^30 + 1 rows")))
+
 ;; Loads one shared object and runs the full suite against it.
 (def- check! ((so str) (pg i64)) -> i64 (!ffi !try !dyn)
   (let ((lib (c-open so 2)))
@@ -937,6 +944,7 @@
                       (entry lib "aln_linalg_check_overlap"))))
         (validation! api pg)
         (sentinel-validation! api pg)
+        (row-cap! api)
         (matrix-alias! api)
         (overlap! api)
         (overlap-rows! api pg)

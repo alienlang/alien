@@ -61,11 +61,6 @@
                     (= (call-leaf overlaps pc cl ps sl) 1) (= (call-leaf overlaps ps sl pa al) 1)
                     (= (call-leaf overlaps ps sl pw wl) 1)) -1 0))))
 
-;; Mirror the v512 range-only API.
-(def v256_vnni_check_overlap ((a (ptr u8)) (al i64) (w (ptr u8)) (wl i64) (c (ptr u8)) (cl i64)
-                             (ws (ptr u8)) (sl i64)) -> i64
-  (return (call-leaf v256_vnni_q4_check_overlap a al w wl c cl ws sl)))
-
 ;; Validate declared spans before calculating any shape-dependent byte count.
 (def- buffers_ok ((a (ptr u8)) (al i64) (w (ptr u8)) (wl i64) (c (ptr u8)) (cl i64) (ws (ptr u8)) (sl i64)) -> i64
   (if (or (ptr-null? a) (ptr-null? w) (ptr-null? c) (ptr-null? ws) (< sl 32)) (return 0))
