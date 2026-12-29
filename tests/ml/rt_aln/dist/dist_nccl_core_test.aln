@@ -1054,6 +1054,14 @@
              (check-reply "failed capture on C1" seen-c1 1 0 2 (lambda (r) (cat "ERR_DIST_SCHEDULE_MISMATCH: collective schedule mismatch with rank " (str (fx- 1 r)) " (seq=5 vs 5, op=" (if (fx= r 0) "258 vs -1" "-1 vs 258") ", numel=0 vs 0)")))
              (check-reply "group is gone" seen-c1 2 0 2 "ERR_DIST_GROUP_ABORTED: process group 0 is aborted")))))
 
+;; Boundary rows for collective planning: a TCP row refuses with its exact code, and the reduction scratch
+;; boundary is the real factor-4 rule (halves widen to f32): 2^61 elements of 2 bytes refused, 2^61 - 1 accepted.
+(def- t-plan-boundaries () -> i64
+  (total (list
+    (same "tcp u32 refuses" (p/DnErr-code (p/coll-plan "w" (p/make-pf 0 1 1 6 3 0) 2 0 nil 1 nil nil)) "ERR_INVALID_ARG")
+    (same "scratch overflow factor four refused" (p/scratch-overflow 2305843009213693952 4 2 t) t)
+    (same "scratch under factor four accepted" (p/scratch-overflow 2305843009213693951 4 2 t) nil))))
+
 ;; The check without the one-call exchange. Rank 2 of 3 runs bad while the others run good. Every rank must name the first rank
 ;; that differs from it, start no data transfer and give up the group.
 (def- slow-case ((tag str) (over any) (good str) (bad str) (mine str) (yours str)) -> i64
@@ -1334,6 +1342,6 @@
 (def- run () (!io !try)
   (print (cat "DIST_NCCL_CORE_TEST_PASS "
               (str (total (list (t-planners) (t-tcp-allreduce) (t-tcp-moves) (t-tcp-splits) (t-tcp-int8) (t-tcp-faults) (t-nccl-reductions) (t-exchange) (t-nccl-moves) (t-p2p) (t-arena) (t-async) (t-multi)
-                                (t-hostred) (t-lanes) (t-refusals) (t-failures) (t-poison) (t-refused) (t-slow-check) (t-into) (t-midway) (t-late-failure) (t-hostred-abort) (t-close) (t-tags) (t-strict) (t-lifetime) (t-ordering) (t-exports) (t-cleanups) (t-exchange-rules))))
+                                (t-hostred) (t-lanes) (t-refusals) (t-failures) (t-poison) (t-refused) (t-slow-check) (t-into) (t-midway) (t-late-failure) (t-hostred-abort) (t-close) (t-tags) (t-strict) (t-lifetime) (t-ordering) (t-exports) (t-cleanups) (t-exchange-rules) (t-plan-boundaries))))
               " checks")))
 (run)
