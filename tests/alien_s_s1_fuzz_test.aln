@@ -1198,14 +1198,16 @@
       '((struct-layout S (a u32)) (def f ((s (slice u8))) -> i64 (field-put! S a s 0 1) (return 0)))
       "requires a (slice u8 mut)")
     (xa-s1f-reject "set-slice" '((def f ((s (slice u8)) (x i64)) -> i64 (set! s x) (return 0))) "cannot be assigned")
-    (xa-s1f-reject "natural-65544"
-      (list (xa-append-fast '(struct-layout S (h u8)) (xa-s1f-u64-fields 1 8192 nil))) "exceeds 65536")
-    (xa-s1f-reject "packed-65537"
-      (list (xa-append-fast '(struct-layout :packed S (h u8)) (xa-s1f-u64-fields 1 8192 nil))) "exceeds 65536")
+    (xa-s1f-reject "natural-over-16mib"
+      '((struct-layout S (h u8) (a (array u64 1048576)) (b (array u64 1048576)))) "exceeds 16777216")
+    (xa-s1f-reject "natural-plus-one"
+      '((struct-layout S (h u8) (b (array u8 16777216)))) "exceeds 16777216")
+    (xa-s1f-reject "packed-over-16mib"
+      '((struct-layout :packed S (h u8) (a (array u64 1048576)) (b (array u64 1048576)))) "exceeds 16777216")
     (xa-s1f-reject "unknown-field"
       '((struct-layout S (a u32)) (def f ((s (slice u8))) -> i64 (return (field-get S b s 0)))) "unknown field")
     (xa-s1f-reject "unknown-struct" '((def f ((s (slice u8))) -> i64 (return (sizeof Nope)))) "unknown struct-layout")
-    (xa-s1f-reject "unknown-field-type" '((struct-layout S (a bogusty))) "invalid struct-layout field type")
+    (xa-s1f-reject "unknown-field-type" '((struct-layout S (a bogusty))) "unknown struct-layout field type")
     (xa-s1f-reject "literal-2^63" '((def f () -> i64 (return 9223372036854775808))) "out of range")
     (xa-s1f-reject "break-outside" '((def f () -> i64 (break) (return 0))) "break outside while")
     (xa-s1f-reject "dup-let" '((def f () -> i64 (let ((a i64 1) (a i64 2)) (return a)))) "duplicate let binding")))
@@ -1222,6 +1224,8 @@
     (xa-s1f-accept "packed-65536"
       (list (xa-append-fast '(struct-layout :packed S) (xa-s1f-u64-fields 0 8192 nil))
             '(def f ((s (slice u8))) -> i64 (return (field-get S f8191 s 0)))))
+    (xa-s1f-accept "natural-exact-16mib"
+      '((struct-layout S (a (array u64 2097152)))))
     (xa-s1f-accept "diamond-dag"
       '((def d ((x i64)) -> i64 (return x)) (def b ((x i64)) -> i64 (return (call-leaf d x)))
         (def c ((x i64)) -> i64 (return (call-leaf d x)))

@@ -1169,6 +1169,17 @@
     (xa-s2m-assert (>= (string-find (str (at r 1)) want 0) 0)
       (cat tag ": expected '" want "', got: " (str (at r 1))))))
 
+;; Checks that isolated `forms` (no TLBI) fail the freestanding audit without --allow-priv-isa but pass with it.
+(def- xa-s2m-assert-audit-reject (tag forms want) !try
+  (let* ((rs (xa-air-rt-s-expand-mod forms))
+         (m (xa-air-rt-lower-mod "s2m" rs "aarch64"))
+         (r (xa-try (lambda () (xa-fs-audit-lmod-pub m "aarch64" (map "f" t) (map) (map) nil nil nil (vec nil nil nil) nil)))))
+    (xa-s2m-assert (not (eq (at r 0) 'ok)) (cat tag ": expected audit rejection without --allow-priv-isa"))
+    (xa-s2m-assert (>= (string-find (str (at r 1)) want 0) 0)
+      (cat tag ": expected '" want "', got: " (str (at r 1))))
+    (xa-fs-audit-lmod-pub m "aarch64" (map "f" t) (map) (map) t nil nil (vec nil nil nil) nil)
+    t))
+
 ;; True when x86-64 MIR instruction list `ir` contains opcode `op`.
 (def- xa-s2m-x64-has-op-p (ir op)
   (cond ((null ir) nil)
@@ -1181,10 +1192,13 @@
     '((def f ((r (slice u8))) -> i64 (mmio-put-u8! r 0 1) (return 0))) "requires a (slice u8 mut)")
   (xa-os-s-assert-reject "mmio-put-u16-ro"
     '((def f ((r (slice u8))) -> i64 (mmio-put-u16! r 0 1) (return 0))) "requires a (slice u8 mut)")
-  (xa-os-s-assert-reject "a64-mrs-disallowed-sctlr"
-    '((def f () -> i64 (return (a64-mrs SCTLR_EL1)))) "disallowed or unknown AArch64 sysreg")
-  (xa-os-s-assert-reject "a64-mrs-disallowed-ttbr0"
-    '((def f () -> i64 (return (a64-mrs TTBR0_EL1)))) "disallowed or unknown AArch64 sysreg")
+  ;; These privileged system registers are supported upstream; unknown and wrong-direction cases below still reject.
+  (xa-air-rt-s-expand-mod '((def f () -> i64 (return (a64-mrs SCTLR_EL1)))))
+  (xa-air-rt-s-expand-mod '((def f () -> i64 (return (a64-mrs TTBR0_EL1)))))
+  (xa-s2m-assert-audit-reject "a64-mrs-sctlr-needs-priv-isa"
+    '((def f () -> i64 (return (a64-mrs SCTLR_EL1)))) "--allow-priv-isa")
+  (xa-s2m-assert-audit-reject "a64-msr-ttbr0-needs-priv-isa"
+    '((def f ((v i64)) -> i64 (a64-msr! TTBR0_EL1 v) (return 0))) "--allow-priv-isa")
   (xa-os-s-assert-reject "a64-mrs-disallowed-foo"
     '((def f () -> i64 (return (a64-mrs FOO_EL1)))) "disallowed or unknown AArch64 sysreg")
   (xa-os-s-assert-reject "a64-mrs-write-only"
