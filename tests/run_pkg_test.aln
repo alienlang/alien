@@ -10554,9 +10554,9 @@
      "suite split mapping: suite-seconds gives audio_rt no time")
     ("'((\"audio_rt\" . 770)" "'((\"dw_hot\" . 1018) (\"audio_rt\" . 770)"
      "shards: suite-seconds names dw_hot, which `all` does not run as a section of its own")
-    ("nil)\n        ((fx= (shard-of (car xs) plan n) k)" "nil)\n        ((and (fx= (shard-of (car xs) plan n) k) (or (fx< n 9) (not (equal (car xs) \"semver\"))))"
+    ("-> i64\n  (let ((k (get-or plan x -1)))" "-> i64\n  (let ((k (if (and (fx> n 8) (equal x \"semver\")) 64 (get-or plan x -1))))"
      "shards: with 9 shards, none runs semver")
-    ("nil)\n        ((fx= (shard-of (car xs) plan n) k)" "nil)\n        ((or (fx= (shard-of (car xs) plan n) k) (and (fx> n 8) (equal (car xs) \"semver\")))"
+    ("nil)\n        ((fx= (cdr (car xs)) k)" "nil)\n        ((or (fx= (cdr (car xs)) k) (and (fx= k 8) (equal (car (car xs)) \"semver\")))"
      "shards: with 9 shards, semver runs more than once")))
 
 ;; Runs cmd, which starts a faulty copy of this file, with each argument list of modes. Requires exit 1 and the
@@ -10613,27 +10613,33 @@
 (def- into-map ((xs (list (pair str i64))) (m (map str i64))) -> (map str i64)
   (if (null xs) m (into-map (cdr xs) (put m (car (car xs)) (cdr (car xs))))))
 
-;; The sections of xs that belong to shard k of n, in order. A section without a time goes by the hash of its name, so a new
-;; one moves no other. The shard depends on the name and n alone, whatever else is selected, so every section has exactly one.
-(def- sections-of-shard ((xs (list str)) (plan (map str i64)) (k i64) (n i64)) -> (list str)
-  (cond ((null xs) nil)
-        ((fx= (shard-of (car xs) plan n) k) (cons (car xs) (sections-of-shard (cdr xs) plan k n)))
-        (t (sections-of-shard (cdr xs) plan k n))))
+;; Each section of xs with its shard of n. A section without a time goes by the hash of its name, so a new one moves no
+;; other. The shard depends on the name and n alone, whatever else is selected, so every section has exactly one.
+(def- shard-numbers ((xs (list str)) (plan (map str i64)) (n i64)) -> (list (pair str i64))
+  (if (null xs) nil (cons (cons (car xs) (shard-of (car xs) plan n)) (shard-numbers (cdr xs) plan n))))
 (def- shard-of ((x str) (plan (map str i64)) (n i64)) -> i64
   (let ((k (get-or plan x -1))) (if (fx< k 0) (fxmod (bytes-xxh32 x 0 (len x) 0) n) k)))
 
-;; What the shards k to n-1 run of xs, one after the other.
-(def- dealt ((xs (list str)) (plan (map str i64)) (k i64) (n i64)) -> (list str)
-  (if (fx>= k n) nil (append (sections-of-shard xs plan k n) (dealt xs plan (fx+ k 1) n))))
+;; The sections with the shard number k, in order.
+(def- numbered ((xs (list (pair str i64))) (k i64)) -> (list str)
+  (cond ((null xs) nil)
+        ((fx= (cdr (car xs)) k) (cons (car (car xs)) (numbered (cdr xs) k)))
+        (t (numbered (cdr xs) k))))
 
-;; The first of the shards k to n-1 that runs none of xs, or -1.
-(def- idle-shard ((xs (list str)) (plan (map str i64)) (k i64) (n i64)) -> i64
-  (cond ((fx>= k n) -1) ((null (sections-of-shard xs plan k n)) k) (t (idle-shard xs plan (fx+ k 1) n))))
+;; The sections of xs that belong to shard k of n, in order.
+(def- sections-of-shard ((xs (list str)) (plan (map str i64)) (k i64) (n i64)) -> (list str) (numbered (shard-numbers xs plan n) k))
 
-;; "" when the n shards together run every section of xs exactly once and none is idle, for each n from n up to 64.
+;; What the shards k to n-1 run, one list for each, and the first of these lists that is empty, or -1.
+(def- shard-lists ((xs (list (pair str i64))) (k i64) (n i64)) -> (list (list str))
+  (if (fx>= k n) nil (cons (numbered xs k) (shard-lists xs (fx+ k 1) n))))
+(def- first-idle ((parts (list (list str))) (k i64)) -> i64 (cond ((null parts) -1) ((null (car parts)) k) (t (first-idle (cdr parts) (fx+ k 1)))))
+(def- flat ((parts (list (list str)))) -> (list str) (if (null parts) nil (append (car parts) (flat (cdr parts)))))
+
+;; "" when the n shards together run every section of xs exactly once and none is idle, for each n from n up to 64. It takes
+;; the shard numbers once for each n: a hash of every name for every shard cost 256 million instructions at every start.
 (def- deal-problem ((xs (list str)) (want (map str bool)) (n i64)) -> str
   (if (fx> n 64) ""
-    (let* ((plan (shard-plan n)) (ys (dealt xs plan 0 n)) (idle (idle-shard xs plan 0 n)) (twice (first-repeat ys (map))) (lost (first-missing xs (add-names ys (map)))) (extra (first-missing ys want)))
+    (let* ((parts (shard-lists (shard-numbers xs (shard-plan n) n) 0 n)) (ys (flat parts)) (idle (first-idle parts 0)) (twice (first-repeat ys (map))) (lost (first-missing xs (add-names ys (map)))) (extra (first-missing ys want)))
       (cond ((fx> (len lost) 0) (cat "with " (str n) " shards, none runs " lost))
             ((fx> (len twice) 0) (cat "with " (str n) " shards, " twice " runs more than once"))
             ((fx> (len extra) 0) (cat "with " (str n) " shards, one runs " extra ", which isn't selected"))
