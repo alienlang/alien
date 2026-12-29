@@ -1,0 +1,88 @@
+;;; XML well-formedness scan: structure, scripts, comments, CDATA and declarations.
+;;; Every row prints both counts or the full error text, with distinct names and
+;;; one-rule neighbours, so field swaps and declaration confusion fail loudly.
+(import devtools.prof_xml :as x)
+(import show :as w)
+
+;; Root shape, text and attributes with distinct counts and names.
+(def- check-basic () -> nil !io
+  (progn
+    (w/check "x.root-single" (w/xml-show (x/xml-scan "<alpha/>")) "ok|1|0")
+    (w/check "x.root-nested" (w/xml-show (x/xml-scan "<alpha><beta/><gamma/></alpha>")) "ok|3|0")
+    (w/check "x.root-text" (w/xml-show (x/xml-scan "<alpha>hello-alpha<beta/></alpha>")) "ok|2|0")
+    (w/check "x.root-attr-two" (w/xml-show (x/xml-scan "<alpha data-one=\"1\" data-two=\"2\"/>")) "ok|1|0")
+    (w/check "x.root-attr-squote" (w/xml-show (x/xml-scan "<alpha data-three='single-alpha'/>")) "ok|1|0")
+    (w/check "x.text-entity-ok" (w/xml-show (x/xml-scan "<alpha>&amp; &lt; &#65;</alpha>")) "ok|1|0")
+    (w/check "x.text-entity-fail" (w/xml-show (x/xml-scan "<alpha>&bogus;</alpha>"))
+      "err|invalid entity reference at byte 7")
+    (w/check "x.text-cdata-seq" (w/xml-show (x/xml-scan "<alpha>]]></alpha>")) "err|']]>' in text at byte 7")
+    (w/check "x.text-cdata-ok" (w/xml-show (x/xml-scan "<alpha>]></alpha>")) "ok|1|0")))
+
+;; Script carriers: elements, handlers and URL attributes, each against a safe twin.
+(def- check-script () -> nil !io
+  (progn
+    (w/check "x.script-elem" (w/xml-show (x/xml-scan "<alpha><script/></alpha>")) "ok|2|1")
+    (w/check "x.script-elem-nested" (w/xml-show (x/xml-scan "<alpha><beta><script src=\"https://example.com/a.js\"/></beta></alpha>"))
+      "ok|3|1")
+    (w/check "x.script-attr-js" (w/xml-show (x/xml-scan "<alpha href=\"javascript:alert(1)\"/>")) "ok|1|1")
+    (w/check "x.script-attr-https" (w/xml-show (x/xml-scan "<alpha href=\"https://example.com/beta\"/>")) "ok|1|0")
+    (w/check "x.script-attr-onload" (w/xml-show (x/xml-scan "<alpha onload=\"goAlpha()\"/>")) "ok|1|1")
+    (w/check "x.script-attr-ondot" (w/xml-show (x/xml-scan "<alpha on.foo=\"x\"/>")) "ok|1|0")
+    (w/check "x.script-foreign" (w/xml-show (x/xml-scan "<alpha><foreignObject/></alpha>")) "ok|2|1")
+    (w/check "x.script-handler" (w/xml-show (x/xml-scan "<alpha><handler/></alpha>")) "ok|2|1")
+    (w/check "x.script-prefix" (w/xml-show (x/xml-scan "<alpha><svg:script/></alpha>")) "ok|2|1")))
+
+;; Comments, CDATA, processing instructions and forbidden declarations.
+(def- check-markup () -> nil !io
+  (progn
+    (w/check "x.comment-ok" (w/xml-show (x/xml-scan "<alpha><!-- comment-alpha --></alpha>")) "ok|1|0")
+    (w/check "x.comment-dd" (w/xml-show (x/xml-scan "<alpha><!-- comment--dash --></alpha>"))
+      "err|'--' inside a comment at byte 19")
+    (w/check "x.comment-unterm" (w/xml-show (x/xml-scan "<alpha><!-- unfinished")) "err|unterminated comment")
+    (w/check "x.cdata-ok" (w/xml-show (x/xml-scan "<alpha><![CDATA[hello-cdata]]></alpha>")) "ok|1|0")
+    (w/check "x.cdata-outside" (w/xml-show (x/xml-scan "<![CDATA[hello]]><alpha/>"))
+      "err|CDATA section outside the root element")
+    (w/check "x.cdata-unterm" (w/xml-show (x/xml-scan "<alpha><![CDATA[hello")) "err|unterminated CDATA section")
+    (w/check "x.pi-ok" (w/xml-show (x/xml-scan "<?xml version=\"1.0\" encoding=\"UTF-8\"?><alpha/>")) "ok|1|0")
+    (w/check "x.pi-custom" (w/xml-show (x/xml-scan "<?target-alpha some data?><alpha/>")) "ok|1|0")
+    (w/check "x.pi-upper" (w/xml-show (x/xml-scan "<?XML version=\"1.0\"?><alpha/>"))
+      "err|misplaced or reserved XML declaration at byte 0")
+    (w/check "x.pi-space" (w/xml-show (x/xml-scan "<?target ?><alpha/>")) "ok|1|0")
+    (w/check "x.pi-nospace" (w/xml-show (x/xml-scan "<?xml?><alpha/>"))
+      "err|misplaced or reserved XML declaration at byte 0")
+    (w/check "x.pi-unterm" (w/xml-show (x/xml-scan "<?target-alpha data <alpha/>"))
+      "err|unterminated processing instruction")
+    (w/check "x.doctype" (w/xml-show (x/xml-scan "<!DOCTYPE alpha><alpha/>"))
+      "err|DOCTYPE declarations are disallowed")
+    (w/check "x.entity-decl" (w/xml-show (x/xml-scan "<!ENTITY alpha \"x\"><alpha/>"))
+      "err|ENTITY declarations are disallowed")
+    (w/check "x.bang" (w/xml-show (x/xml-scan "<!bogus><alpha/>")) "err|invalid XML declaration at byte 0")))
+
+;; End tags, names and content outside the root with one-rule neighbours.
+(def- check-edges () -> nil !io
+  (progn
+    (w/check "x.mismatch" (w/xml-show (x/xml-scan "<alpha></beta>")) "err|mismatched end tag </beta> at byte 7")
+    (w/check "x.mismatch-ok" (w/xml-show (x/xml-scan "<alpha></alpha>")) "ok|1|0")
+    (w/check "x.malformed-end" (w/xml-show (x/xml-scan "<alpha><beta></beta junk></alpha>"))
+      "err|malformed end tag at byte 13")
+    (w/check "x.malformed-ok" (w/xml-show (x/xml-scan "<alpha><beta></beta></alpha>")) "ok|2|0")
+    (w/check "x.unterm-end" (w/xml-show (x/xml-scan "<alpha></alpha")) "err|unterminated end tag")
+    (w/check "x.invalid-elem" (w/xml-show (x/xml-scan "<1alpha/>")) "err|invalid element name at byte 0")
+    (w/check "x.invalid-ok" (w/xml-show (x/xml-scan "<alpha1/>")) "ok|1|0")
+    (w/check "x.text-outside" (w/xml-show (x/xml-scan "text-alpha<alpha/>"))
+      "err|text outside the root element at byte 0")
+    (w/check "x.text-outside-ok" (w/xml-show (x/xml-scan " <alpha/>")) "ok|1|0")
+    (w/check "x.after-root" (w/xml-show (x/xml-scan "<alpha/>trail-beta"))
+      "err|text outside the root element at byte 8")
+    (w/check "x.second-root" (w/xml-show (x/xml-scan "<alpha/><beta/>"))
+      "err|content after the root element at byte 8")
+    (w/check "x.after-ok" (w/xml-show (x/xml-scan "<alpha/> ")) "ok|1|0")
+    (w/check "x.unclosed" (w/xml-show (x/xml-scan "<alpha>")) "err|unclosed element <alpha>")
+    (w/check "x.empty" (w/xml-show (x/xml-scan "")) "err|no root element")
+    (w/check "x.ws-only" (w/xml-show (x/xml-scan "   ")) "err|no root element")
+    (w/check "x.ws-root" (w/xml-show (x/xml-scan " <alpha/> ")) "ok|1|0")
+    (w/check "x.err-at" (w/err-show (x/err-at "boom-alpha" 7)) "err|boom-alpha at byte 7")))
+
+;; Run every structural row on either host.
+(def xa-cli-main () -> i64 !io
+  (progn (check-basic) (check-script) (check-markup) (check-edges) (print "complete") 0))

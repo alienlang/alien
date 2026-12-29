@@ -221,6 +221,7 @@
     "win64_checked_snappy_sqlite_parity_test.aln"    "win64_arrow_meta_jsonschema_parity_test.aln"
     "win64_touch_am_core_leaf_parity_test.aln"
     "win64_media_core_leaf_s_parity_test.aln"
+    "win64_ci_coverage_prof_xml_parity_test.aln"
     "win64_subresource_glyph_atlas_parity_test.aln"
     "win64_aes_ct_hpke_parity_test.aln"
     "win64_dns_fast_parity_test.aln"
