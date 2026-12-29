@@ -1,5 +1,6 @@
 ;;; tests/audio_rt/compiler/wasm_test.aln -- pure tests of audio_rt.wasm_enc, audio_rt.wasm_layout, and
-;;; audio_rt.emit_wasm (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.2, 5.6, 5.7, 6.2, 6.5, and 7.3).
+;;; audio_rt.emit_wasm, with audio_rt.wasm_dec reading modules back (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.2,
+;;; 5.6, 5.7, 6.2, 6.5, and 7.3).
 ;;; Runs under --caps none --strict-types; prints 0 on pass.
 
 (import result :as res)
@@ -16,7 +17,7 @@
 (import audio_rt.emit_wasm :as ew)
 (import audio_rt_test_helpers :only (has any-has))
 (import audio_rt_lower_helpers :only (must-lower))
-(import compiler.check_helpers :only (bool-cases fields= must-ok has-all))
+(import compiler.check_helpers :only (bool-cases fields= must-ok has-all bytes-of))
 
 ;; Check exact byte sequence equality between string `s` and expected byte list `bs`.
 (def- bytes-eq ((s str) (bs (list i64)) (i i64)) -> bool
@@ -245,6 +246,102 @@
           (let ((fn (nth-func (wd/decmod-funcs dm) (find-export-fn (wd/decmod-exports dm) "process"))))
             (if (null fn) nil (has-usz-clamp-p (wd/decfunc-insns fn)))))))))
 
+;; Freeze a buffer of encoded instructions.
+(def- code-str ((sb !strbuf)) -> str (strbuf-to-str sb))
+
+;; Golden bytes of every load and store emitter, each with its own alignment and offset, in the unshared,
+;; atomic, and SIMD forms, then the block, branch, select, and truncation forms.
+(def- emitters-ok () -> bool
+  (and
+    (bytes-are (code-str (we/sb-i32-ld16u! (we/sb-i32-ld16s! (we/sb-i32-ld8u! (we/sb-f64-ld! (we/sb-f32-ld! (we/sb-i64-ld!
+                 (we/sb-i32-ld! (strbuf-new 64) 2 4) 3 8) 2 12) 3 16) 0 1) 1 2) 1 128))
+               (list 40 2 4 41 3 8 42 2 12 43 3 16 45 0 1 46 1 2 47 1 128 1))
+    (bytes-are (code-str (we/sb-i32-st16! (we/sb-i32-st8! (we/sb-f64-st! (we/sb-f32-st! (we/sb-i64-st!
+                 (we/sb-i32-st! (strbuf-new 64) 2 127) 3 8) 2 12) 3 16) 0 1) 1 2))
+               (list 54 2 127 55 3 8 56 2 12 57 3 16 58 0 1 59 1 2))
+    (bytes-are (code-str (we/sb-v128-st! (we/sb-v128-ld! (we/sb-i32-at-st! (we/sb-i32-at-ld! (strbuf-new 64) 4) 200) 4 0) 4 16))
+               (list 254 16 2 4 254 23 2 200 1 253 0 4 0 253 11 4 16))
+    (bytes-are (code-str (we/sb-trunc-sat-f64-s! (we/sb-trunc-sat-f32-s! (we/sb-select-t! (we/sb-select! (we/sb-br-if! (we/sb-br!
+                 (we/sb-if! (we/sb-loop! (we/sb-block! (strbuf-new 64) 64) 127) 123) 1) 128)) 123))))
+               (list 2 64 3 127 4 123 12 1 13 128 1 27 28 1 123 252 0 252 2))
+    (bytes-are (code-str (we/sb-ltee! (we/sb-lset! (we/sb-lget! (we/sb-simd-lane! (we/sb-simd! (strbuf-new 64) 228) 31 3) 127) 128) 5))
+               (list 253 228 1 253 31 3 32 127 33 128 1 34 5))))
+
+;; A module with one function of type `[] -> []` holding `locals` and `body`, and no other content.
+(def- one-func ((locals (list i64)) (body str)) -> str
+  (we/encode-module (list (we/make-wasmtype nil nil)) (list (we/make-wasmfunc 0 locals body)) 1 nil nil nil))
+
+;; True when a one-function module holding exactly `body` decodes to `want` and its trailing end.
+(def- decodes-to ((body (list i64)) (want (list wd/WInsn))) -> bool
+  (must-ok (wd/decode-module (one-func nil (bytes-of body)))
+    (lambda ((m wd/DecMod)) -> bool
+      (equal (wd/decfunc-insns (car (wd/decmod-funcs m))) (append want (list (wd/WiEnd)))))))
+
+;; True when the decoder refuses a function holding `body`.
+(def- body-refused ((body (list i64))) -> bool (res/err-p (wd/decode-module (one-func nil (bytes-of body)))))
+
+;; Instruction decoding at its edges: access widths, 32-bit and 64-bit constant limits, and memory operands that
+;; name a second memory, which engines read differently, or run past the body.
+(def- insn-edges-ok () -> bool
+  (and
+    (bool-cases decodes-to
+      ((list 65 128 128 128 128 120) (list (wd/WiI32Const -2147483648 2147483648)))
+      ((list 65 255 255 255 255 7) (list (wd/WiI32Const 2147483647 2147483647)))
+      ((list 65 127) (list (wd/WiI32Const -1 4294967295)))
+      ((list 66 128 128 128 128 120) (list (wd/WiI64Const -2147483648)))
+      ((list 66 128 128 128 128 8) (list (wd/WiI64Const 2147483648)))
+      ((list 67 0 0 192 127) (list (wd/WiF32Const 2143289344)))
+      ((list 68 1 0 0 0 0 0 240 63) (list (wd/WiF64Const 4607182418800017409)))
+      ((list 40 2 4 41 3 8 45 0 1 46 1 2) (list (wd/WiMemLoad 40 2 4 4) (wd/WiMemLoad 41 3 8 8) (wd/WiMemLoad 45 0 1 1) (wd/WiMemLoad 46 1 2 2)))
+      ((list 42 2 0 43 3 0 47 1 0) (list (wd/WiMemLoad 42 2 0 4) (wd/WiMemLoad 43 3 0 8) (wd/WiMemLoad 47 1 0 2)))
+      ((list 54 2 4 55 3 8 58 0 1 59 1 2) (list (wd/WiMemStore 54 2 4 4) (wd/WiMemStore 55 3 8 8) (wd/WiMemStore 58 0 1 1) (wd/WiMemStore 59 1 2 2)))
+      ((list 56 2 0 57 3 0) (list (wd/WiMemStore 56 2 0 4) (wd/WiMemStore 57 3 0 8)))
+      ((list 40 63 0) (list (wd/WiMemLoad 40 63 0 4)))
+      ((list 253 0 4 16 253 11 4 32) (list (wd/WiSimdLoad 4 16) (wd/WiSimdStore 4 32)))
+      ((list 253 21 0 253 34 1 253 35) (list (wd/WiSimdLane 21 0) (wd/WiSimdLane 34 1) (wd/WiSimdOp 35)))
+      ((list 253 255 1 253 128 2) (list (wd/WiSimdOp 255) (wd/WiUnknown 253)))
+      ((list 254 16 2 4 254 23 2 8) (list (wd/WiAtomicLoad 2 4) (wd/WiAtomicStore 2 8)))
+      ((list 252 7 252 8) (list (wd/WiTruncSat 7) (wd/WiUnknown 252))))
+    (bool-cases body-refused
+      ((list 40 64 0)) ((list 54 64 0)) ((list 253 0 64 0)) ((list 254 16 64 0)) ;; bit 6 selects a memory index
+      ((list 65 128 128 128 128 8)) ((list 40)) ((list 253 12 0 0)) ((list 4 112)))))
+
+;; The module header.
+(def- wasm-hdr () -> str (bytes-of (list 0 97 115 109 1 0 0 0)))
+
+;; Decode the header followed by `secs`.
+(def- secs-of ((secs str)) -> (res/Result wd/DecMod str) (wd/decode-module (cat (wasm-hdr) secs)))
+
+;; A section holding exactly these payload bytes.
+(def- sec ((id i64) (xs (list i64))) -> str (we/wasm-sec id (bytes-of xs)))
+
+;; Module structure: runs of locals, exports, and data come back unchanged, while repeated or reordered sections,
+;; bytes after the last entry, and unsupported memory flags are refused.
+(def- sections-ok () -> bool
+  (let ((lcs (list 127 127 125 123 123 123 127 124)) (ty (sec 1 (list 1 96 0 0))) (mem (sec 5 (list 1 1 2 2))))
+    (and
+      (bytes-are (one-func (list 127 127 125) "")
+                 (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 5 4 1 1 1 1 7 1 0 10 8 1 6 2 2 127 1 125 11))
+      (must-ok (wd/decode-module
+                 (we/encode-module (list (we/make-wasmtype (list 127 124) (list 125))) (list (we/make-wasmfunc 0 lcs "")) 200 t
+                                   (list (we/make-wasmexport "mem" 2 0) (we/make-wasmexport "f" 0 0))
+                                   (list (we/make-wasmdata 16 "ab") (we/make-wasmdata 2147483648 "c"))))
+        (lambda ((m wd/DecMod)) -> bool
+          (let ((mm (car (wd/decmod-mems m))) (d1 (nth 1 (wd/decmod-datas m))))
+            (and (equal (wd/decfunc-locals (car (wd/decmod-funcs m))) lcs)
+                 (equal (wd/decmod-types m) (list (we/make-wasmtype (list 127 124) (list 125))))
+                 (equal (wd/decmod-exports m) (list (we/make-wasmexport "mem" 2 0) (we/make-wasmexport "f" 0 0)))
+                 (fields= ((wd/decmem-flags mm) 3) ((wd/decmem-min mm) 200) ((wd/decmem-max mm) 200)
+                          ((we/wasmdata-offset d1) 2147483648))
+                 (equal (we/wasmdata-bytes d1) "c")))))
+      (bool-cases (lambda ((secs str)) -> bool (res/ok-p (secs-of secs)))
+        ("") ((cat ty mem)) ((sec 5 (list 1 0 1))) ((sec 5 (list 1 3 1 2))) ((cat (sec 0 (list 1 120)) (sec 0 (list 1 120)))))
+      (bool-cases (lambda ((secs str)) -> bool (res/err-p (secs-of secs)))
+        ((cat ty ty)) ((cat mem mem)) ((cat mem ty))                    ;; repeated, then out of order
+        ((sec 1 (list 1 96 0 0 0))) ((sec 5 (list 1 1 2 2 0))) ((sec 7 (list 0 0))) ((sec 11 (list 0 0)))
+        ((sec 5 (list 1 2 1 1))) ((sec 5 (list 1 4 1))) ((sec 14 nil)) ((sub ty 0 5))
+        ((sec 11 (list 1 1 65 0 11 0))) ((sec 11 (list 1 0 65 0 11 1)))))))
+
 ;; Copy a layout while replacing only its const, aux, slab-size, total, and page fields.
 (def- wml-with ((w wl/WasmMemLayout) (cbase i64) (cbytes i64) (aux i64) (sbytes i64) (tot i64) (pgs i64))
     -> wl/WasmMemLayout
@@ -269,7 +366,7 @@
          (wml-bad-cbase (wml-with w 17 16 aux sby tot pgs))
          (wml-bad-aux (wml-with w cb 64 cb sby tot pgs))
          (wml-neg-slab (wml-with w cb cby aux -16 tot pgs))
-         (ok (and (opcodes-ok)
+         (ok (and (opcodes-ok) (emitters-ok) (insn-edges-ok) (sections-ok)
                   ;; Canonical LEB128 checks, including UINT32_MAX and the -1 guard.
                   (bool-cases (lambda ((v i64) (bs (list i64))) -> bool (bytes-are (we/u32-leb v) bs))
                     (0 (list 0)) (127 (list 127)) (128 (list 128 1)) (624485 (list 229 142 38))
