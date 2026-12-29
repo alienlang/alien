@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch/alienpic/alienpic_store_test.aln -- The store of the AlienPic iOS app takes and refuses the same requests as the
 ;;; reference in examples/alienpic/mvc, merges writes of other devices, and has everything after a restart. The class is cut
-;;; out of AlienPicNativeViews.swift and runs on Linux without SwiftUI. run_alienpic_tests.aln runs this, and tests the same
+;;; out of AlienPicNativeViews.swift and runs on Linux or a Mac without SwiftUI. run_alienpic_tests.aln runs this, and tests the same
 ;;; on Android from the tap on; with --merges FILE this writes the merges for it. Run it with --lib-dir examples/alienpic/mvc.
 ;;; The iOS part needs swiftc 6 and timeout or gtimeout: a missing one is a [SKIP], or a failure when
 ;;; ALIEN_REQUIRE_HOST_COMPILERS is 1 or true, as in CI.
@@ -236,20 +236,42 @@ protocol ObservableObject: AnyObject {}
     (if (fx= (at r 0) 0) (progn (print (cat "[PASS] alienpic_store_test: " what)) 0)
       (progn (print-err (cat "[FAIL] alienpic_store_test: " what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) 1))))
 
-;; Build the store, run the requests, then in another home write in one process and read in the next.
+;; A Mac keeps UserDefaults with the user, whatever HOME says, and files them under the name of the program. This deletes those
+;; of the program exe, which may have written none, and the empty file that `defaults` leaves. Returns 0, or 1 after printing any
+;; other error.
+(def- forget ((exe str)) -> i64 (!io !fs-ro !exec)
+  (if (not (sh/exec-p "/usr/bin/defaults")) 0
+    (let* ((name (sh/basename exe)) (r (sh/exec-timeout 60 nil (list "/usr/bin/defaults" "delete" name) "")))
+      (if (or (fx= (at r 0) 0) (s/contains (at r 2) (cat "Domain (" name ") not found")))
+        (let* ((home (sh/getenv-or "HOME" "")) (file (cat home "/Library/Preferences/" name ".plist"))
+               (rm (if (equal home "") (vec 0 "" "") (sh/exec-cmd (list "rm" "-f" "--" file) ""))))
+          (if (fx= (at rm 0) 0) 0 (progn (print-err (cat "[FAIL] alienpic_store_test: " file " is not deleted: " (at rm 2))) 1)))
+        (progn (print-err (cat "[FAIL] alienpic_store_test: the preferences of " name " are not deleted (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) 1)))))
+
+;; A step that leaves no store behind, also when it fails.
+(def- alone ((wd str) (what str) (argv (list str))) -> i64 (!io !fs-ro !exec)
+  (let ((bad (step wd what argv))) (fx+ bad (forget (car argv)))))
+
+;; Write in one process and read in the next, then delete the store.
+(def- restart ((wd str) (exe str)) -> i64 (!io !fs-ro !exec)
+  (let ((bad (if (fx> (step wd "it merges writes of other devices and searches" (list exe "write")) 0) 1
+               (step wd "after a restart it has the same state and still knows which write is older" (list exe "read")))))
+    (fx+ bad (forget exe))))
+
+;; Build the store, run the requests, then in another home write in one process and read in the next. The program is named after
+;; the temp folder, so two runs at the same time have two stores on a Mac too.
 (def- run ((wd str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (sh/path-join wd "Store.swift")) (exe (sh/path-join wd "store")) (reqs (sh/path-join wd "writes.txt")) (one (sh/path-join wd "one"))
+  (let* ((src (sh/path-join wd "Store.swift")) (exe (sh/path-join wd (s/replace-all (sh/basename wd) "." "-"))) (reqs (sh/path-join wd "writes.txt")) (one (sh/path-join wd "one"))
          (two (sh/path-join wd "two")) (three (sh/path-join wd "three")) (mrg (sh/path-join wd "merges.txt")) (_t (sh/mkdir-p two)) (_h (sh/mkdir-p three)) (_m (write-merges mrg))
          (views (read-file "examples/alienpic/ios/AlienPicApp/AlienPicNativeViews.swift"))
          (_d (sh/mkdir-p one)) (_r (write-file reqs (w/bodies-text)))
          (_w (write-file src (cat (prelude) "\n" (cut views "@MainActor\nfinal class AlienPicLocalDbStore" "/// AlienPic's database status strip.") (driver)))))
     (if (or (fx> (step wd "the store compiles" (list swiftc "-swift-version" "6" "-parse-as-library" "-o" exe src)) 0)
-            (fx> (step one "it takes and refuses the same requests as the reference" (list exe "requests" reqs)) 0)
-            (fx> (step two "500 writes of this and other devices give what the reference has" (list exe "merges" mrg)) 0)
-            (fx> (step two "a store of an older version keeps its order of writes" (list exe "old")) 0)
-            (fx> (step three "an answer drawn late does not undo a tap, and a refused comment keeps its photo" (list exe "late")) 0)
-            (fx> (step wd "it merges writes of other devices and searches" (list exe "write")) 0)
-            (fx> (step wd "after a restart it has the same state and still knows which write is older" (list exe "read")) 0)) 1 0)))
+            (fx> (alone one "it takes and refuses the same requests as the reference" (list exe "requests" reqs)) 0)
+            (fx> (alone two "500 writes of this and other devices give what the reference has" (list exe "merges" mrg)) 0)
+            (fx> (alone two "a store of an older version keeps its order of writes" (list exe "old")) 0)
+            (fx> (alone three "an answer drawn late does not undo a tap, and a refused comment keeps its photo" (list exe "late")) 0)
+            (fx> (restart wd exe) 0)) 1 0)))
 
 ;; Send each request to the reference. A store of the web host also wants exactly three keys, as alienpic_db_wasm.aln does.
 (def- reference ((sess db/ApDbSession) (reqs (list str)) (take bool) (bad i64)) -> (pair db/ApDbSession i64) !io
