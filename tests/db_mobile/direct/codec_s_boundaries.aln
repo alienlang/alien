@@ -1,0 +1,103 @@
+;;; Exact wire and mountinfo boundaries for codec_s_test.aln, linked against the prefixed codec leaf.
+
+(extern-c alloc "malloc" ((n u64)) -> u64)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c cpu "nw_adm_codec_s_cpu" ((hw i64)) -> i64)
+(extern-c mount-class "nw_adm_hc_parse_mountinfo_class" ((p c-ptr) (n u64) (major u64) (minor u64)) -> u32)
+(extern-c decode "nw_adm_admf_decode" ((p c-ptr) (n u64) (ed c-ptr) (nm c-ptr) (out c-ptr)) -> i32)
+
+;; Repeat a fixture fragment without copying a growing prefix.
+(def- repeat-fragment ((s str) (n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) s)
+    (t (let* ((half (repeat-fragment s (fx/ n 2))) (pair (cat half half)))
+         (if (fx= (fxand n 1) 0) pair (cat pair s))))))
+
+;; A single byte, including NUL, for wire fields and test padding.
+(def- byte ((n i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) n)))
+
+;; Mountinfo results are term (1) or power (2) for device 8:1.
+(def- expect-mount ((p int) (label str) (s str) (want i64)) -> i64 !ffi
+  (ffi-write-bytes p (len s) s)
+  (let ((got (mount-class p (len s) 8 1)))
+    (if (= got want) 0 (error (cat "[FAIL] " label " expected " (str want) " got " (str got))))))
+
+;; The cutoff counts bytes before LF. Overlong lines fail closed if any space-delimited token names the device.
+(def- mount-lengths ((p int)) -> i64 !ffi
+  (let* ((head "1 2 8:1 / /mnt/")
+         (tail " rw - ext4 /dev/x rw")
+         (stem (cat head (repeat-fragment "p" (fx- 2047 (fx+ (len head) (len tail))))))
+         (good "1 2 8:1 / /mnt rw - ext4 /dev/x rw\n")
+         (foreign (cat "1 2 8:2 / /" (repeat-fragment "p" 2048) " rw - ext4 /dev/x rw")))
+    (expect-mount p "mount line 2047" (cat stem tail "\n") 2)
+    (expect-mount p "mount line 2048" (cat stem "p" tail "\n") 1)
+    (expect-mount p "long unrelated line" (cat foreign "\n" good) 2)
+    (expect-mount p "long line with target in final token" (cat good foreign " 8:1\n") 1)
+    (expect-mount p "long line with target in first token" (cat "8:1 " foreign "\n" good) 1)
+    (expect-mount p "long line with noncanonical target" (cat foreign " 8:01\n" good) 2)
+    (expect-mount p "long line with target substring" (cat foreign " v8:1\n" good) 2)
+    (expect-mount p "CRLF after a good mount" (cat good "1 2 8:2 / /mnt rw - ext4 /dev/x rw\r\n") 1)))
+
+;; Check option matches across the overlap between the two 8-byte words and at comma and colon boundaries.
+(def- mount-options ((p int)) -> i64 !ffi
+  (let ((fst "1 2 8:1 / /mnt ") (snd " - f2fs /dev/x "))
+    (expect-mount p "f2fs strict in superblock options" (cat fst "rw" snd ",fsync_mode=strict,\n") 2)
+    (expect-mount p "f2fs strict wrong byte 8" (cat fst "rw" snd "fsync_moxe=strict\n") 1)
+    (expect-mount p "f2fs checkpoint suffix after colon" (cat fst "fsync_mode=strict" snd "checkpoint=disable:10%\n") 1)
+    (expect-mount p "f2fs checkpoint empty suffix after colon" (cat fst "fsync_mode=strict" snd "checkpoint=disable:\n") 1)
+    (expect-mount p "f2fs checkpoint wrong byte 8" (cat fst "fsync_mode=strict" snd "checkpoimt=disable:10%\n") 2)
+    (expect-mount p "f2fs checkpoint with trailing letter" (cat fst "fsync_mode=strict" snd "checkpoint=disabled\n") 2)
+    (expect-mount p "f2fs fsync with colon" (cat fst "fsync_mode=strict:10%" snd "rw\n") 1)))
+
+;; ADMF wire image with a fresh checksum. Header words are small in these fixtures except for the version and known flag.
+(def- frame ((version str) (known str) (ed str) (nm str) (boot str)) -> str
+  (let* ((nl (len nm)) (bl (len boot))
+         (body (cat "ADMF" version known (byte (fxand nl 255)) (byte (fxshr nl 8))
+                    (byte (fxand bl 255)) (byte (fxshr bl 8)) ed nm boot))
+         (crc (bytes-crc32c body 0 (len body))))
+    (cat body (byte (fxand crc 255)) (byte (fxand (fxshr crc 8) 255))
+              (byte (fxand (fxshr crc 16) 255)) (byte (fxshr crc 24)))))
+
+;; Check the result and whole output image, including bytes that a decode must leave untouched.
+(def- expect-frame ((p int) (ed int) (nm int) (out int) (label str) (wire str)
+                   (want-rc i64) (want-out str)) -> i64 !ffi
+  (ffi-write-bytes p (len wire) wire)
+  (ffi-write-bytes out 388 (repeat-fragment "Z" 388))
+  (let ((got (decode p (len wire) ed nm out)))
+    (if (and (fx= got want-rc) (equal (ffi-read-str out 388) want-out))
+      0 (error (cat "[FAIL] " label " result " (str got) ", expected " (str want-rc) " and exact output bytes")))))
+
+;; The largest valid frame fills all three text fields. Bad frames below have valid checksums.
+(def- write-failed ((p int) (out int) (e int) (m int)) -> i64 !ffi
+  (let* ((ed "0123456789abcdef") (nm (repeat-fragment "+a" 120)) (boot (repeat-fragment "b" 128))
+         (z (byte 0)) (one (cat (byte 1) z z z)) (none (repeat-fragment "Z" 388))
+         (want (cat (byte 1) boot z ed z nm z)))
+    (ffi-write-bytes e 17 (cat ed z))
+    (ffi-write-bytes m 241 (cat nm z))
+    (expect-frame p e m out "ADMF exact maximum" (frame one one ed nm boot) 0 want)
+    (expect-frame p e m out "ADMF one past maximum" (frame one one ed nm (cat boot "b")) -2 none)
+    (expect-frame p e m out "ADMF version high byte" (frame (cat (byte 1) z z (byte 1)) one ed nm boot) -2 none)
+    (expect-frame p e m out "ADMF known high byte" (frame one (cat (byte 1) z z (byte 1)) ed nm boot) -2 none)
+    (ffi-write-bytes m 2 (cat "a" z))
+    (expect-frame p e m out "ADMF boot over limit within frame limit" (frame one one ed "a" (cat boot "b")) -2 none)
+    (expect-frame p e m out "ADMF embedded NUL in boot id" (frame one one ed "a" (cat "b" z "1")) -2 none)
+    (expect-frame p e m out "ADMF reserved mixed-case boot id" (frame one one ed "a" "UnKnOwN") -2 none)
+    (expect-frame p e m out "ADMF unsigned non-ASCII boot byte" (frame one one ed "a" (cat "b" (byte 255))) -2 none)))
+
+;; Run exact-boundary fixtures against the software CRC and, if available, the hardware CRC.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((p (alloc 4096)) (e (alloc 17)) (m (alloc 241)) (out (alloc 388)))
+    (if (or (= p 0) (= e 0) (= m 0) (= out 0)) (error "codec_s allocation failed") 0)
+    (mount-lengths p)
+    (mount-options p)
+    (cpu 0)
+    (write-failed p out e m)
+    (if (equal (nth 1 (sys-argv)) "1")
+      (progn (cpu 1) (write-failed p out e m)) 0)
+    (release out)
+    (release m)
+    (release e)
+    (release p)
+    (print "[PASS] codec_s boundaries")
+    0))

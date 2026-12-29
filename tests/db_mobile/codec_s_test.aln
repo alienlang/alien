@@ -5,6 +5,7 @@
 ;;; input and output, through the software and the CRC32C instruction paths. Also checks that the object of every mobile
 ;;; target passes the IR verifier and needs no symbol from outside, and runs the iOS build script with stand-in Apple
 ;;; tools to look at the object it really makes. The AArch64 code runs only on an AArch64 host.
+;;; direct/codec_s_boundaries.aln checks exact mountinfo and record boundaries against expected ABI results.
 
 (import elf :as elf)
 (import macho :as mo)
@@ -138,24 +139,33 @@
          (car dirs))
         (t (startup-dir (cdr dirs)))))
 
-;; Build the reference, the prefixed leaf and the driver for the host, link them and run the driver.
+;; Compile and link a host driver directly against the given codec objects and run it to completion.
+(def- run-driver ((root str) (wd str) (ld str) (crt str) (loader str) (tgt str)
+                  (driver str) (objs (list str)) (hw str) (tag str)) -> bool (!io !exec)
+  (let* ((exe (sh/path-join wd "codec_s_driver")) (drv (cat exe ".o")))
+    (and (ok "driver" (list (sh/path-join root "build/alien") "--target" tgt "--strict-types" "-O2" "--lib-dir"
+                            (sh/path-join root "lib") "--file" (sh/path-join root driver) "--out-obj" drv))
+         (ok "link" (append (list ld "-z" "noexecstack" "--dynamic-linker" loader "-L" crt "-o" exe
+                                  (sh/path-join crt "crt1.o") (sh/path-join crt "crti.o") drv)
+                            objs (list "-lm" "-lpthread" "-lc" (sh/path-join crt "crtn.o"))))
+         (let ((r (sh/exec-cmd (list exe hw) "")))
+           (if (and (fx= (at r 0) 0) (s/starts-with (at r 1) tag))
+             (progn (print (s/trim (at r 1))) t)
+             (progn (print-err (cat "[FAIL] codec_s driver " driver " rc=" (str (at r 0)) ":\n" (at r 1) (at r 2))) nil))))))
+
+;; Build the reference and the prefixed leaf, then run differential and exact-boundary tests.
 (def- run-diff ((root str) (wd str) (ld str) (crt str) (loader str) (tgt str)) -> bool (!io !fs-ro !exec)
-  (let* ((alien (sh/path-join root "build/alien")) (lib (sh/path-join root "lib")) (exe (sh/path-join wd "codec_s_driver"))
-         (ref (sh/path-join wd "ref.o")) (new (sh/path-join wd "new.o")) (drv (sh/path-join wd "drv.o"))
+  (let* ((alien (sh/path-join root "build/alien")) (lib (sh/path-join root "lib"))
+         (ref (sh/path-join wd "ref.o")) (new (sh/path-join wd "new.o"))
          (info (read-file "/proc/cpuinfo"))
          (hw (if (or (s/contains info "sse4_2") (s/contains info "crc32")) "1" "0")))
     (and (ok "reference" (list alien "--target" tgt "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_hc_"
                                "--lib-dir" lib "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln") "--out-obj" ref))
          (leaf root (list tgt) "-O2" (list "--sym-prefix" "nw_") new)
-         (ok "driver" (list alien "--target" tgt "--strict-types" "-O2" "--lib-dir" lib "--file"
-                            (sh/path-join root "tests/db_mobile/c_core/codec_s_driver.aln") "--out-obj" drv))
-         (ok "link" (list ld "-z" "noexecstack" "--dynamic-linker" loader "-L" crt "-o" exe
-                          (sh/path-join crt "crt1.o") (sh/path-join crt "crti.o") drv new ref
-                          "-lm" "-lpthread" "-lc" (sh/path-join crt "crtn.o")))
-         (let ((r (sh/exec-cmd (list exe hw) "")))
-           (if (and (fx= (at r 0) 0) (s/starts-with (at r 1) "[PASS] codec_s: "))
-             (progn (print (s/trim (at r 1))) t)
-             (progn (print-err (cat "[FAIL] codec_s driver rc=" (str (at r 0)) ":\n" (at r 1) (at r 2))) nil))))))
+         (run-driver root wd ld crt loader tgt "tests/db_mobile/c_core/codec_s_driver.aln"
+                     (list new ref) hw "[PASS] codec_s: ")
+         (run-driver root wd ld crt loader tgt "tests/db_mobile/direct/codec_s_boundaries.aln"
+                     (list new) hw "[PASS] codec_s boundaries"))))
 
 ;; Link the compiled Alien objects directly using the Linux host linker and startup objects.
 (def- check-host ((root str) (wd str) (arch str)) -> bool (!io !fs-ro !exec)
