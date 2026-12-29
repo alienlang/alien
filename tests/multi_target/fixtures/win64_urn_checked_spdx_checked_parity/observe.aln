@@ -1,0 +1,32 @@
+(module observe
+  (import str :as s)
+  (export bytes byte-image meta-image flag)
+
+  ;; Copy the raw bytes of a string into a fresh byte vector.
+  (def- copy-bytes ((out !u8-vec) (text str) (i i64)) -> !u8-vec
+    (if (fx>= i (len text)) out
+      (copy-bytes (u8-vec-set out i (byte text i)) text (fx+ i 1))))
+
+  ;; Preserve embedded NUL and high bytes in the slice input.
+  (def bytes ((text str)) -> !u8-vec
+    (copy-bytes (u8-vec-make (len text) 0) text 0))
+
+  ;; Push every byte of buf into a string buffer as lowercase hex.
+  (def- byte-image-loop ((buf &u8-vec) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (u8-vec-len buf)) (s/bytes-to-hex (strbuf-to-str out))
+      (byte-image-loop buf (fx+ i 1) (strbuf-push-byte! out (u8-vec-ref buf i)))))
+
+  ;; Serialize the full destination buffer, including front and back canaries.
+  (def byte-image ((buf &u8-vec)) -> str
+    (byte-image-loop buf 0 (strbuf-new (u8-vec-len buf))))
+
+  ;; Accumulate metadata slots in index order from back to front.
+  (def- meta-cells ((meta &i64-vec) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc (meta-cells meta (fx- i 1) (cons (str (i64-vec-ref meta i)) acc))))
+
+  ;; Serialize owned slots and any trailing caller extension slot.
+  (def meta-image ((meta &i64-vec)) -> str
+    (s/join-nonempty (meta-cells meta (fx- (i64-vec-len meta) 1) nil) ","))
+
+  ;; Encode booleans as a single stable ASCII digit.
+  (def flag ((ok bool)) -> str (if ok "1" "0")))
