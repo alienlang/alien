@@ -1,5 +1,5 @@
 ;;; Linux LP64 shared-library regressions. From the repo root, link this file with
-;;; build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --link-lib dl --link-lib pthread
+;;; build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --link-lib dl --link-lib pthread \
 ;;;   --link-lib m --link-exe <bin> --file tests/ml/rt_aln/ffi/p3_shared_abi_c7a_repl_test.aln
 ;;; and run <bin>. ALIEN_ML_C7A_MODE=o1 or gc64 selects the same mode for the companion DSO.
 ;;; The same source builds the DSO: its test exports drive landed components, not a stand-in

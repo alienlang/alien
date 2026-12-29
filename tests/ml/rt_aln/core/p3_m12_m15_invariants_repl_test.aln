@@ -382,13 +382,18 @@
       (t (group "m12 real builds against stale daemons" (check-daemons tmp))))))
 
 ;; ---------------------------------------------------------------------------
-;; m12: no rt_aln test names a daemon path unless it builds that daemon
+;; m12: no rt_aln test names a daemon path unless it calls build-daemon
 ;; ---------------------------------------------------------------------------
 
-;; File names of the daemon, its private C caches and its older spelling.
-(def- daemon-names () -> (list str) '("alien-ml-rt" "alien_ml_rt" "alien-ml-rt-native" "alien-ml-rt-asan"))
+;; File names of the daemon: the packed binary and its older spelling, the private C caches
+;; (native, ASan, M11-native and M18-bf16-native), the shared Pure-Alien output, and the -pure
+;; outputs of the M11/M18 private builds (lib/ml/runtime_build pure-build-daemon adds -pure).
+(def- daemon-names () -> (list str) '("alien-ml-rt" "alien_ml_rt" "alien-ml-rt-native" "alien-ml-rt-asan" "alien-ml-rt-pure" "alien-ml-rt-m11-native" "alien-ml-rt-m18-bf16-native" "alien-ml-rt-m11-native-pure" "alien-ml-rt-m18-bf16-native-pure"))
 
-;; Only these files may name a daemon path, and each must call the pure builder. New entries need the same review.
+;; Only these files may name a daemon path, and each must call build-daemon via
+;; builder.runtime_build_pure or ml.runtime_build, both of which verify their build cache. The
+;; call need not take the named path as its argument; this lint only requires that some verified
+;; build-daemon call is present. New entries need the same review.
 (def- builder-tests () -> (list str)
   '("tests/ml/rt_aln/builder/p3_libml_rt_switch_test.aln" "tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln" "tests/ml/rt_aln/core/p3_m12_m15_invariants_repl_test.aln"))
 
@@ -553,7 +558,8 @@
             ((vecp x) (names-daemon? (vec-items x 0 env rest) defs))
             (t (names-daemon? rest defs))))))
 
-;; Alias under which a file imports the pure builder, or nil.
+;; Alias under which a file imports builder.runtime_build_pure or ml.runtime_build, or nil.
+;; Both builders verify their build cache on build-daemon.
 (def- builder-alias ((forms (list any))) -> (? str)
   (cond ((null forms) nil)
         ((and (pairp (car forms))
@@ -586,7 +592,7 @@
           ((not (names-daemon? (scoped (at r 1) (map) nil) (definitions (at r 1) (map)))) nil)
           ((not (member rel (builder-tests))) "names a daemon path")
           (t (let ((alias (builder-alias (at r 1))))
-               (if (and alias (calls? (at r 1) (cat alias "/build-daemon"))) nil "never builds the daemon it names"))))))
+               (if (and alias (calls? (at r 1) (cat alias "/build-daemon"))) nil "never calls build-daemon"))))))
 
 ;; Alien files below a directory, without following symlinks.
 (def- sources ((root str) (todo (list str)) (acc (list str))) -> (list str) !fs-ro
@@ -619,6 +625,11 @@
     ("flag default" "(cli-flag-or argv \"--rt\" \"build/alien-ml-rt\")")
     ("private native cache" "(sh/exec-p \"ext/ml/build/alien-ml-rt-native\")")
     ("private ASan cache" "(sh/exec-p \"./ext/ml/build/alien-ml-rt-asan\")")
+    ("pure daemon" "(f \"ext/ml/build/alien-ml-rt-pure\")")
+    ("m11 native daemon" "(f \"ext/ml/build/alien-ml-rt-m11-native\")")
+    ("m18 bf16 native daemon" "(f \"ext/ml/build/alien-ml-rt-m18-bf16-native\")")
+    ("m11 native pure daemon" "(f \"ext/ml/build/alien-ml-rt-m11-native-pure\")")
+    ("m18 bf16 native pure daemon" "(f \"ext/ml/build/alien-ml-rt-m18-bf16-native-pure\")")
     ("packed daemon" "(rt/rt-start \"ext/ml/build/alien-ml-rt\" \"cpu\")")
     ("dot segment" "(f \"ext/ml/./build/alien-ml-rt\")")
     ("parent segment and double slash" "(f \"./ext/ml//tmp/../build/./alien-ml-rt\")")
@@ -689,18 +700,22 @@
     ("endless recursion" "(def- g ((a str)) -> str (cat (g a) (g a))) (g \"alien-ml\")")
     ("empty file" "")))
 
-;; Every entry of the closed list passes only when it really calls the pure builder, with or without a script line.
+;; Every entry of the closed list passes only when it really calls build-daemon via
+;; builder.runtime_build_pure or ml.runtime_build, both of which verify their build cache, with or without a script line.
+;; The call is not required to build the named path; a generic "." call also passes.
 (def- check-listed ((files (list str)) (file str)) -> i64
   (let ((named "(f \"ext/ml/build/alien-ml-rt\")") (imp "(import builder.runtime_build_pure :as b)")
-        (call "(b/build-daemon \".\" nil)") (no "never builds the daemon it names"))
+        (call "(b/build-daemon \".\" nil)") (no "never calls build-daemon"))
     (rows (list
-      (list (cat file " may name the daemon it builds")
+      (list (cat file " may name a daemon after calling build-daemon")
         (list (lint file (cat imp call named))
               (lint file (cat "(import ml.runtime_build :as b)" call named))
               (lint file (cat "#!/usr/bin/env alien-run\n" imp call named))) '(nil nil nil))
-      (list (cat file " must build it") (lint file (cat imp named)) no)
+      (list (cat file " must call build-daemon") (lint file (cat imp named)) no)
       (list (cat file " must use the real builder") (lint file (cat "(import fake :as b)" call named)) no)
-      (list (cat file " is scanned") (null (member file files)) nil)) 0)))
+      (list (cat file " is scanned") (null (member file files)) nil)
+      (list (cat file " may name a different daemon than it builds")
+        (lint file (cat imp call "(f \"ext/ml/build/alien-ml-rt-pure\")")) nil)) 0)))
 
 ;; Pins the detector on fixed text, on the closed list and on a scratch tree, then applies it to the real tests.
 (def- check-lint ((tmp str)) -> i64 (!fs !fs-ro)
@@ -1398,7 +1413,7 @@
          (n (fx+ n (group "m7 skipped steps" (check-skips))))
          (n (fx+ n (group "m7 master weights and 10-step training" (fx+ (fx+ (check-master 'bf16) (check-master 'f16))
                         (fx+ (check-training (mp/make-bf16-policy)) (check-training (mp/make-f16-policy))))))))
-    (same "checks without real builds" n 478)
+    (same "checks without real builds" n 486)
     (if (fx= (cdr built) 0) 0 (same "real build checks" (cdr built) 23))
     (print (cat "P3_M12_M15_INVARIANTS_PASSED " (str (fx+ n (cdr built))) " checks"))
     0))

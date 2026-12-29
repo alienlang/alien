@@ -8,8 +8,8 @@
 ;;; blocks with poisoned padding, and the BLAS zero-scalar rules with NaNs in the dead operand.
 ;;;
 ;;; Build and run from the repository root:
-;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln
-;;;     --file tests/ml/rt_aln/cpu/test_cpu_sparse_csr.aln --link-exe /tmp/test_cpu_sparse_csr
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/cpu/test_cpu_sparse_csr.aln --link-exe /tmp/test_cpu_sparse_csr \
 ;;;     --link-lib dl --link-lib pthread --link-lib m && /tmp/test_cpu_sparse_csr
 
 (import cpu.rt_iface :as rt)

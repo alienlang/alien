@@ -1,5 +1,5 @@
 ;;; Standalone executable for the CPU training verbs and frozen registry.
-;;; alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/cpu/test_cpu_optim_sched.aln
+;;; alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/cpu/test_cpu_optim_sched.aln \
 ;;;   --link-exe <test-bin> --link-lib dl --link-lib pthread --link-lib m
 
 (import cpu.optim_sched :as ops)
