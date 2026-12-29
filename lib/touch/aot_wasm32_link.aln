@@ -50,6 +50,7 @@
   ;; Instruction-stream peephole over one function's code bytes (span-coalesced):
   ;;   1. local.set $x; local.get $x -> local.tee $x (-2B/hit)
   ;;   2. call $err; br_if 0; end (inside `block`, never `loop`/`if`) -> end (-4B/hit)
+  ;;   3. i32.const 0; i32.eq -> i32.eqz (-2B/hit); i64.const 0; i64.eq -> i64.eqz (-2B/hit)
   (def- peephole-code ((s str) (i i64) (run0 i64) (cstart i64) (n i64)
                        (fn-err i64) (bstack (list i64)) (buf !strbuf)) -> str
     (if (>= i n)
@@ -80,6 +81,14 @@
                    (peephole-code s k k cstart n fn-err bstack (flush-span! buf s run0 i))
                    (peephole-code s j run0 cstart n fn-err bstack buf)))
                (peephole-code s j run0 cstart n fn-err bstack buf))))
+          ((and (= op (we/OP-I32-CONST)) (< (fx+ i 2) n)
+                (= (byte s (fx+ i 1)) 0) (= (byte s (fx+ i 2)) (we/OP-I32-EQ)))
+           (let (((b1 !strbuf) (strbuf-push-byte! (flush-span! buf s run0 i) (we/OP-I32-EQZ))))
+             (peephole-code s (fx+ i 3) (fx+ i 3) cstart n fn-err bstack b1)))
+          ((and (= op (we/OP-I64-CONST)) (< (fx+ i 2) n)
+                (= (byte s (fx+ i 1)) 0) (= (byte s (fx+ i 2)) (we/OP-I64-EQ)))
+           (let (((b1 !strbuf) (strbuf-push-byte! (flush-span! buf s run0 i) (we/OP-I64-EQZ))))
+             (peephole-code s (fx+ i 3) (fx+ i 3) cstart n fn-err bstack b1)))
           (t
            (let* ((j (next-op s op (fx+ i 1)))
                   (nb (cond
@@ -148,7 +157,7 @@
   (def- add-targets ((sites (list (pair i64 i64))) (todo (list i64))) -> (list i64)
     (if (null sites) todo (add-targets (cdr sites) (cons (cdr (car sites)) todo))))
 
-  ;; Assign deterministic dense function indices into a flat !i64-vec (-1 = dead).
+  ;; Assign deterministic dense function indices into ids (-1 = dead).
   (def- assign-ids ((i i64) (end i64) (next i64) (live u8-vec) (ids !i64-vec)) -> i64-vec
     (cond
       ((fx>= i end) ids)

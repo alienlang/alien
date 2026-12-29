@@ -573,7 +573,16 @@
          (_ (assert-view-err-checks "fx_dom_cmp_bit_div"
                                     "(let ((x (+ s 1))) (if (< x 10) (bit-and x 7) (/ x 8)))" 1))
          (_ (assert-view-err-checks "fx_shadow_str_keeps_chk"
-                                    "(let* ((x (+ s 1)) (x (int->str s))) (if (< x 10) 1 2))" 3)))
+                                    "(let* ((x (+ s 1)) (x (int->str s))) (if (< x 10) 1 2))" 3))
+         (p-eqz-in (cat (we/u32-leb 8) (bytes-byte 0)
+                        (bytes-byte (we/OP-I32-CONST)) (bytes-byte 0) (bytes-byte (we/OP-I32-EQ))
+                        (bytes-byte (we/OP-I64-CONST)) (bytes-byte 0) (bytes-byte (we/OP-I64-EQ))
+                        (bytes-byte (we/OP-END))))
+         (p-eqz-want (cat (we/u32-leb 4) (bytes-byte 0)
+                          (bytes-byte (we/OP-I32-EQZ)) (bytes-byte (we/OP-I64-EQZ))
+                          (bytes-byte (we/OP-END))))
+         (_ (assert-true (equal (wl/peephole-one p-eqz-in -1) p-eqz-want)
+                         "peephole folds i32.const 0; i32.eq -> i32.eqz and i64.const 0; i64.eq -> i64.eqz")))
     t))
 
 ;; Bounded LEB128 read inside [i, end), returning (value . next) or (-1 . -1) when truncated.
