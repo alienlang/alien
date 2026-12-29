@@ -7,7 +7,7 @@
   (import android_sdk.style :as jvm-style-fx)
   (import android_sdk.mutants :as mutants)
   (import android_sdk.jni_build :as jni)
-  (import android_sdk.java_source :only (exec-bind! exec-ok! j-code! emit-java let-ok! paths!))
+  (import android_sdk.java_source :only (exec-ok! j-code! emit-java let-ok! paths!))
   (export run-jvm-suite)
 
   ;; Run the shipped reuse test and enter the JNI, numeric and image probes.
@@ -536,8 +536,15 @@
             "        same(\"own again\", read(used), label + \", id, drawn\");" "      }" "  }" "}")))
       (if (and (fx>= a 0) (fx> d a) (fx> e d) (fx> z e)) 0 (error "applyIconWithFallback not found"))))
 
-  ;; Compile and run AndroidWave3ImageLoaderTest using existing stubs in tests/touch/wave3_loader_test.
-  (def- run-wave3-loader ((root str) (wd str) (javac str) (java str) (so str)) -> i64 (!io !fs !fs-ro !exec)
+  (type JvmJob (tuple str (list str) (? (list (pair str str))) (? str) (? i64)))
+  (type JvmResult (tuple str i64 str str i64))
+
+  ;; Index completed parallel JVM jobs by label for deterministic ordered verification.
+  (def- index-jvm-results ((rs (list JvmResult)) (acc (map str JvmResult))) -> (map str JvmResult)
+    (if (null rs) acc (index-jvm-results (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+
+  ;; Build javac spec for AndroidWave3ImageLoaderTest using existing stubs in tests/touch/wave3_loader_test.
+  (def- wave3-javac-job ((root str) (wd str) (javac str)) -> JvmJob (!fs !exec)
     (let* ((lcls (sh/path-join wd "loader-classes"))
            (_ (sh/mkdir-p lcls))
            (jcore (sh/path-join root "ext/touch/android/src/main/java/com/alien/touch"))
@@ -551,24 +558,17 @@
                              "AlienInsetsTracker.java" "AlienJniBridge.java" "AlienNavTransition.java" "AlienViewBackend.java" "AmProtocol.java")
                      (append (paths! jsdk "TextMeasureCache.java" "AndroidWave3ImageLoader.java")
                              (paths! w3 "com/alien/touch/sdk/AndroidWave3ImageLoaderTest.java"))))))
-      (exec-ok! (append (list javac "-Xlint:all" "-Werror" "-d" lcls) srcs) "javac Wave3Loader"
-        (exec-bind! r-lr
-          (list java "-Xcheck:jni" (cat "-Dalien.sdk.leaf.lib=" so)
-                (cat "-Djava.library.path=" (sh/dirname so))
-                "-cp" lcls "com.alien.touch.sdk.AndroidWave3ImageLoaderTest")
-          "Wave3Loader run"
-          (print (s/trim (at r-lr 1))) 0))))
+      (vec "w3:javac" (append (list javac "-Xlint:all" "-Werror" "-d" lcls) srcs) nil nil nil)))
 
-  ;; Compile-check AndroidViewTypes.HostActivity + its Counter and PulseFeed subclasses (viewport host) vs stubs.
-  (def- compile-activities ((root str) (wd str) (javac str) (stubs str) (cls str)) -> i64 (!io !fs !exec)
+  ;; Build javac spec for HostActivity + Counter and PulseFeed subclasses (viewport host) vs stubs.
+  (def- activities-javac-job ((root str) (wd str) (javac str) (stubs str) (cls str)) -> JvmJob (!fs !exec)
     (let* ((acls (sh/path-join wd "activity-classes"))
            (_ (sh/mkdir-p acls))
            (jsdk (sh/path-join root "ext/touch/android/sdk/java/com/alien/touch/sdk"))
            (srcp (cat stubs ":" (sh/path-join root "ext/touch/android/src/main/java")))
            (files (paths! jsdk "AndroidViewTypes.java" "AlienCounterActivity.java" "AlienPulseFeedActivity.java")))
-      (exec-ok! (append (list javac "-Xlint:all" "-Werror" "-cp" cls "-sourcepath" srcp "-d" acls) files)
-        "javac activities"
-        (print "[OK] test_android_sdk_jvm (javac -Xlint:all -Werror: Host + Counter + PulseFeed activities)") 0)))
+      (vec "act:javac" (append (list javac "-Xlint:all" "-Werror" "-cp" cls "-sourcepath" srcp "-d" acls) files)
+           nil nil nil)))
 
   ;; Emit Android framework stubs and the JVM runner, then compile the shipped SDK and tests.
   (def- compile-jvm-sdk ((root str) (javac str) (stubs str) (cls str)) -> i64 (!io !fs !exec)
@@ -600,15 +600,30 @@
           "javac SDK" 0))))
 
   ;; Require a successful run and exact footer, and reject JNI warnings even on exit zero.
-  (def- run-probe ((argv (list str)) (footer str)) -> i64 (!io !fs-ro !exec)
-    (let ((r (sh/exec-timeout 90 nil argv "")))
-      (if (and (= (at r 0) 0) (equal (at r 2) "") (not (s/contains (at r 1) "WARNING in native method"))
-               (or (equal footer "") (s/ends-with (at r 1) (cat footer "\n"))))
-        (progn (print (s/trim (at r 1))) 0)
-        (progn (print-err (cat "[FAIL] SDK JVM probe: " (str (at r 0)) "\n" (at r 1) (at r 2))) -1))))
+  (def- verify-probe ((r JvmResult) (footer str)) -> i64 !io
+    (if (and (= (at r 1) 0) (equal (at r 3) "") (not (s/contains (at r 2) "WARNING in native method"))
+             (or (equal footer "") (s/ends-with (at r 2) (cat footer "\n"))))
+      (progn (print (s/trim (at r 2))) 0)
+      (progn (print-err (cat "[FAIL] SDK JVM probe: " (str (at r 1)) "\n" (at r 2) (at r 3))) -1)))
+
+  ;; Verify Wave3Loader javac and JVM execution results in exact gate order.
+  (def- verify-wave3 ((jc JvmResult) (pm (map str JvmResult))) -> i64 !io
+    (if (not (= (at jc 1) 0))
+      (progn (print-err (cat "[FAIL] javac Wave3Loader:\n" (at jc 2) (at jc 3))) -1)
+      (let ((jr (get pm "b:wave3")))
+        (if (= (at jr 1) 0)
+          (progn (print (s/trim (at jr 2))) 0)
+          (progn (print-err (cat "[FAIL] Wave3Loader run:\n" (at jr 2) (at jr 3))) -1)))))
+
+  ;; Verify HostActivity + Counter and PulseFeed javac compile result.
+  (def- verify-activities ((ac JvmResult)) -> i64 !io
+    (if (= (at ac 1) 0)
+      (progn (print "[OK] test_android_sdk_jvm (javac -Xlint:all -Werror: Host + Counter + PulseFeed activities)") 0)
+      (progn (print-err (cat "[FAIL] javac activities:\n" (at ac 2) (at ac 3))) -1)))
 
   ;; The C11 bridge is gone. Run its former sanitizer workloads under the JVM checker and replay native/Java faults.
-  (def run-jvm-suite ((root str) (wd str) (jni-dir str) (javac str) (java str) (cc str) (replay bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (def run-jvm-suite ((root str) (wd str) (jni-dir str) (javac str) (java str) (cc str) (replay bool))
+    -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((so (sh/path-join wd "libalien_touch_jni.so"))
            (prod (sh/path-join wd "production/libalien_touch_jni.so"))
            (stubs (sh/path-join wd "stubs")) (cls (sh/path-join wd "classes"))
@@ -616,15 +631,47 @@
            (check (cons java (cons "-Xcheck:jni" (cons (cat "-Dalien.sdk.leaf.lib=" so) runner))))
            (link (jni/build-jni root wd jni-dir cc)))
       (if (null link) -1
-        (let-ok! ((_ (compile-jvm-sdk root javac stubs cls))
-                  (_ (run-probe check "[OK] test_android_sdk_jvm (live JVM -Xcheck:jni BackendReuseTest)"))
-                  (_ (run-probe (append check (list "style")) "STYLE 0"))
-                  (_ (run-probe (cons java (cons "-Dalien.sdk.bench=true" (cons (cat "-Dalien.sdk.leaf.lib=" so) runner))) ""))
-                  (_ (run-probe (list java "-Xcheck:jni" "-Djava.library.path=" "-cp" cls "com.alien.touch.sdk.SdkLeafExplicitLoadProbe" prod)
-                       "[OK] test_android_sdk_jvm (AlienJniBridge.loadLibraryPath)"))
-                  (_ (run-wave3-loader root wd javac java prod))
-                  (_ (compile-activities root wd javac stubs cls))
-                  (_ (if replay (mutants/check-draw-mutants root wd java javac cls so) 0))
-                  (_ (if replay (mutants/check-style-mutants root wd java javac cls so (jni/host-target) link) 0))
-                  (_ (if replay (jni/check-state-mutant root wd jni-dir java cls link) 0)))
-          0)))))
+        (let-ok! ((_ (compile-jvm-sdk root javac stubs cls)))
+          (let* ((w (jni/workers))
+                 (aux (index-jvm-results
+                        (sh/run-parallel w (list (wave3-javac-job root wd javac)
+                                                 (activities-javac-job root wd javac stubs cls)))
+                        (map)))
+                 (w3-jc (get aux "w3:javac"))
+                 (act-jc (get aux "act:javac"))
+                 (lcls (sh/path-join wd "loader-classes"))
+                 (bjobs (append
+                          (list (vec "b:main" check nil nil 90)
+                                (vec "b:style" (append check (list "style")) nil nil 90)
+                                (vec "b:bench" (cons java (cons "-Dalien.sdk.bench=true"
+                                                             (cons (cat "-Dalien.sdk.leaf.lib=" so) runner)))
+                                     nil nil 90)
+                                (vec "b:load" (list java "-Xcheck:jni" "-Djava.library.path=" "-cp" cls
+                                                    "com.alien.touch.sdk.SdkLeafExplicitLoadProbe" prod)
+                                     nil nil 90))
+                          (if (= (at w3-jc 1) 0)
+                            (list (vec "b:wave3"
+                                       (list java "-Xcheck:jni" (cat "-Dalien.sdk.leaf.lib=" prod)
+                                             (cat "-Djava.library.path=" (sh/dirname prod))
+                                             "-cp" lcls "com.alien.touch.sdk.AndroidWave3ImageLoaderTest")
+                                       nil nil 90))
+                            nil))))
+            (if (not replay)
+              (let ((pm (index-jvm-results (sh/run-parallel w bjobs) (map))))
+                (let-ok! ((_ (verify-probe (get pm "b:main") "[OK] test_android_sdk_jvm (live JVM -Xcheck:jni BackendReuseTest)"))
+                          (_ (verify-probe (get pm "b:style") "STYLE 0"))
+                          (_ (verify-probe (get pm "b:bench") ""))
+                          (_ (verify-probe (get pm "b:load") "[OK] test_android_sdk_jvm (AlienJniBridge.loadLibraryPath)"))
+                          (_ (verify-wave3 w3-jc pm))
+                          (_ (verify-activities act-jc)))
+                  0))
+              (let* ((rb (mutants/stage-replay root wd jni-dir java javac cls so (jni/host-target) link))
+                     (pm (index-jvm-results (sh/run-parallel w (append bjobs (at rb 0))) (map))))
+                (let-ok! ((_ (verify-probe (get pm "b:main") "[OK] test_android_sdk_jvm (live JVM -Xcheck:jni BackendReuseTest)"))
+                          (_ (verify-probe (get pm "b:style") "STYLE 0"))
+                          (_ (verify-probe (get pm "b:bench") ""))
+                          (_ (verify-probe (get pm "b:load") "[OK] test_android_sdk_jvm (AlienJniBridge.loadLibraryPath)"))
+                          (_ (verify-wave3 w3-jc pm))
+                          (_ (verify-activities act-jc))
+                          (_ (mutants/finish-replay rb pm)))
+                  0)))))))))

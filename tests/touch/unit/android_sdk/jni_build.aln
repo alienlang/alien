@@ -4,7 +4,27 @@
   (import str :as s)
   (import android_sdk.java_source :only (exec-ok!))
   (import android_sdk.object_audit :only (audit-jni-dso))
-  (export build-inputs build-jni binutils host-target check-state-mutant)
+  (export build-inputs build-jni binutils host-target workers stage-state-mutant verify-state-mutant check-state-mutant)
+
+  (type JniJob (tuple str (list str) (? (list (pair str str))) (? str) (? i64)))
+  (type JniResult (tuple str i64 str str i64))
+  (type StatePlan (tuple (? str) (list JniJob) (list JniJob) (list JniJob)))
+
+  ;; Bound parallel worker count to visible CPUs within sh/run-parallel's 1..16 pool cap.
+  (def workers () -> i64 (!fs-ro !exec)
+    (let ((n (sh/nproc))) (cond ((< n 1) 1) ((> n 16) 16) (t n))))
+
+  ;; Report the first failing parallel build job in manifest order, or return 0.
+  (def- check-jni-jobs ((rs (list JniResult))) -> i64 !io
+    (if (null rs) 0
+      (let ((r (car rs)))
+        (if (= (at r 1) 0)
+          (check-jni-jobs (cdr rs))
+          (progn (print-err (cat "[FAIL] " (at r 0) ":\n" (at r 2) (at r 3))) -1)))))
+
+  ;; Index completed parallel JNI results by job label.
+  (def- index-jni-results ((rs (list JniResult)) (acc (map str JniResult))) -> (map str JniResult)
+    (if (null rs) acc (index-jni-results (cdr rs) (put acc (at (car rs) 0) (car rs)))))
 
   ;; Both LLVM and GNU binutils can read the DSO's symbol and relocation tables.
   (def binutils ((name str)) -> (? str) (!fs-ro !exec)
@@ -21,17 +41,24 @@
           "--lib-dir" (cat root "/ext/touch/android") "--lib-dir" (cat root "/tests/touch/unit/android_sdk")
           "--file" unit "--out-obj" obj))
 
-  ;; Use the same three production objects as CMake, without generated C or headers.
-  (def build-inputs ((root str) (dir str)) -> i64 (!io !fs !exec)
+  ;; Use the same three production objects as CMake, compiled concurrently without generated C or headers.
+  (def build-inputs ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((target (host-target)) (android (cat root "/ext/touch/android"))
            (compile (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" target "-O2" "--verify-ir")))
       (sh/mkdir-p dir)
-      (exec-ok! (append compile (list "--allow-fp-simd" "--file" (cat android "/sdk/am_sdk_leaf_s.aln")
-                                      "--out-obj" (cat dir "/am_sdk_leaf_s.o"))) "SDK leaf"
-        (exec-ok! (append compile (list "--allow-static-mut" "--file" (cat android "/am_android_leaf_s.aln")
-                                        "--out-obj" (cat dir "/am_android_leaf_s.o"))) "Android host leaf"
-          (exec-ok! (bridge-cmd root target (cat android "/am_touch_jni_bridge.aln") (cat dir "/am_touch_jni_bridge.o"))
-            "Android JNI bridge" 0)))))
+      (check-jni-jobs
+        (sh/run-parallel (workers)
+          (list (vec "SDK leaf"
+                     (append compile (list "--allow-fp-simd" "--file" (cat android "/sdk/am_sdk_leaf_s.aln")
+                                           "--out-obj" (cat dir "/am_sdk_leaf_s.o")))
+                     nil nil nil)
+                (vec "Android host leaf"
+                     (append compile (list "--allow-static-mut" "--file" (cat android "/am_android_leaf_s.aln")
+                                           "--out-obj" (cat dir "/am_android_leaf_s.o")))
+                     nil nil nil)
+                (vec "Android JNI bridge"
+                     (bridge-cmd root target (cat android "/am_touch_jni_bridge.aln") (cat dir "/am_touch_jni_bridge.o"))
+                     nil nil nil))))))
 
   ;; Fault and instrumentation seams must match exactly once.
   (def- replace-once ((src str) (needle str) (replacement str)) -> str
@@ -68,9 +95,9 @@
                           "(import am_touch_jni_abi :as j)\n  (import am_touch_jni_test_hooks :as hooks)")
             "(s-scalar a0 a1 a2 (j/u32-bits a3))" "(hooks/scalar a0 a1 a2 (j/u32-bits a3))") names))))
 
-  ;; Link and audit the production DSO separately, so the explicit loader also exercises the unmodified bridge.
+  ;; Link and audit the production DSO separately, compiling instrumented objects concurrently.
   ;; Return the instrumented link prefix (without the SDK leaf) for the native style mutants.
-  (def build-jni ((root str) (wd str) (inputs str) (cc str)) -> (list str) (!io !fs !fs-ro !exec)
+  (def build-jni ((root str) (wd str) (inputs str) (cc str)) -> (list str) (!io !fs !fs-ro !exec !actors !try)
     (let* ((target (host-target)) (android (cat root "/ext/touch/android"))
            (sdk (cat inputs "/am_sdk_leaf_s.o")) (host (cat inputs "/am_android_leaf_s.o"))
            (unit (cat wd "/am_touch_jni_bridge.aln")) (bridge (cat wd "/jni_bridge.o")) (state (cat wd "/jni_probe_state.o"))
@@ -82,47 +109,98 @@
       (write-file map-path "{ global: Java_com_alien_touch_*; local: *; };\n")
       (write-file unit (read-file (cat android "/am_touch_jni_bridge.aln")))
       (write-file (cat wd "/am_touch_jni_sdk.aln") (instrument-sdk (read-file (cat android "/am_touch_jni_sdk.aln"))))
-      (let ((rc
-              (exec-ok! (append base (list (cat inputs "/am_touch_jni_bridge.o") sdk "-o" prod)) "production SDK JNI shared library"
-                (if (< (audit-jni-dso prod nm objdump) 0) -1
-                  (exec-ok! (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" target "-O2" "--verify-ir"
-                                  "--allow-static-mut" "--file" (cat root "/tests/touch/unit/android_sdk/jni_probe_state.aln")
-                                  "--out-obj" state) "SDK JNI counters"
-                    (exec-ok! (bridge-cmd root target unit bridge) "instrumented SDK JNI object"
-                      (exec-ok! (append link (list sdk "-o" so)) "instrumented SDK JNI shared library"
-                        (audit-jni-dso so nm objdump))))))))
+      (let* ((rs (index-jni-results
+                   (sh/run-parallel (workers)
+                     (list (vec "prod" (append base (list (cat inputs "/am_touch_jni_bridge.o") sdk "-o" prod)) nil nil nil)
+                           (vec "state" (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" target "-O2" "--verify-ir"
+                                              "--allow-static-mut" "--file" (cat root "/tests/touch/unit/android_sdk/jni_probe_state.aln")
+                                              "--out-obj" state) nil nil nil)
+                           (vec "bridge" (bridge-cmd root target unit bridge) nil nil nil)))
+                   (map)))
+             (rp (get rs "prod")) (rs-o (get rs "state")) (rb (get rs "bridge"))
+             (rc (cond ((not (= (at rp 1) 0))
+                        (print-err (cat "[FAIL] production SDK JNI shared library:\n" (at rp 2) (at rp 3))) -1)
+                       ((< (audit-jni-dso prod nm objdump) 0) -1)
+                       ((not (= (at rs-o 1) 0))
+                        (print-err (cat "[FAIL] SDK JNI counters:\n" (at rs-o 2) (at rs-o 3))) -1)
+                       ((not (= (at rb 1) 0))
+                        (print-err (cat "[FAIL] instrumented SDK JNI object:\n" (at rb 2) (at rb 3))) -1)
+                       (t (exec-ok! (append link (list sdk "-o" so)) "instrumented SDK JNI shared library"
+                            (audit-jni-dso so nm objdump))))))
         (if (< rc 0) nil link))))
-
-  ;; Swap exactly one bridge object and run a fresh JVM after a successful build and link.
-  (def- state-probe ((cmd (list str)) (link (list str)) (run (list str))) -> (tuple i64 str str) (!fs-ro !exec)
-    (let* ((built (sh/exec-cmd cmd "")) (linked (if (= (at built 0) 0) (sh/exec-cmd link "") built)))
-      (if (= (at linked 0) 0) (sh/exec-timeout 90 nil run "") linked)))
 
   ;; Keep the original link prefix apart from the one bridge object under test.
   (def- replace-link-object ((args (list str)) (old str) (new str)) -> (list str)
     (cond ((null args) nil) ((equal (car args) old) (cons new (cdr args)))
           (t (cons (car args) (replace-link-object (cdr args) old new)))))
 
-  ;; Make rejected gestures dirty private scratch, then prove the write-back fault is visible to Java.
-  (def check-state-mutant ((root str) (wd str) (inputs str) (java str) (cls str) (link (list str))) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((dir (cat wd "/state-guard")) (unit (cat dir "/am_touch_jni_bridge.aln")) (sdk (cat dir "/am_touch_jni_sdk.aln"))
-           (bridge (cat dir "/bridge.o")) (base (cat wd "/jni_bridge.o")) (so (cat dir "/libalien_touch_jni.so"))
-           (src (replace-once (read-file (cat wd "/am_touch_jni_sdk.aln")) "(s-gesture p n op a b c d e ob)"
-                  "(let ((r (s-gesture p n op a b c d e ob))) (if (and (< r 0) (= a 123456789)) (ffi-write-i64 p 0 0) nil) r)"))
-           (cmd (bridge-cmd root (host-target) unit bridge))
-           (link* (append (replace-link-object link base bridge)
+  ;; Emit one isolated state-guard bridge directory and return #(compile-job link-job probe-job).
+  (def- state-variant-jobs ((tag str) (root str) (dir str) (inputs str) (java str) (cls str)
+                            (target str) (base-bridge str) (link (list str)) (unit-src str) (sdk-src str))
+    -> (tuple JniJob JniJob JniJob) (!fs !exec)
+    (let* ((unit (cat dir "/am_touch_jni_bridge.aln")) (sdk (cat dir "/am_touch_jni_sdk.aln"))
+           (bridge (cat dir "/bridge.o")) (so (cat dir "/libalien_touch_jni.so"))
+           (cmd (bridge-cmd root target unit bridge))
+           (link* (append (replace-link-object link base-bridge bridge)
                           (list (cat inputs "/am_sdk_leaf_s.o") "-o" so)))
-           (run (list java "-Xcheck:jni" (cat "-Dalien.sdk.leaf.lib=" so) "-cp" cls "com.alien.touch.sdk.SdkLeafJvmRunner" "state-reject")))
+           (run (list java "-Xcheck:jni" (cat "-Dalien.sdk.leaf.lib=" so) "-cp" cls
+                      "com.alien.touch.sdk.SdkLeafJvmRunner" "state-reject")))
       (sh/mkdir-p dir)
-      (write-file unit (read-file (cat wd "/am_touch_jni_bridge.aln")))
-      (write-file sdk src)
-      (let ((clean (state-probe cmd link* run)))
-        (if (not (and (= (at clean 0) 0) (equal (at clean 1) "SDK_STATE_REJECT_OK\n") (equal (at clean 2) "")))
-          (progn (print-err (cat "[FAIL] SDK rejected gesture guard: " (at clean 1) (at clean 2))) -1)
-          (progn
-            (write-file sdk (replace-once src "((< r 0) (j/narrow-i32 r))" "((< r 0) (j/set-longs env st 0 count p) (j/narrow-i32 r))"))
-            (let ((r (state-probe cmd link* run)))
-              (if (and (= (at r 0) 1) (equal (at r 1) "")
-                       (s/starts-with (at r 2) "Exception in thread \"main\" java.lang.AssertionError: FAIL: rejected gesture published state\n"))
-                (progn (print "[OK] JNI bridge mutant killed: SDK stateOp write-back on rejection") 0)
-                (progn (print-err (cat "[FAIL] SDK stateOp mutant: " (at r 1) (at r 2))) -1)))))))))
+      (write-file unit unit-src)
+      (write-file sdk sdk-src)
+      (vec (vec (cat "state:" tag "-c") cmd nil nil nil)
+           (vec (cat "state:" tag "-l") link* nil nil nil)
+           (vec (cat "state:" tag "-p") run nil nil 90))))
+
+  ;; Stage isolated clean and mutated state-guard JNI bridge directories for parallel build, link and probe.
+  (def stage-state-mutant ((root str) (wd str) (inputs str) (java str) (cls str) (link (list str)))
+    -> StatePlan (!fs !fs-ro !exec)
+    (let* ((raw (read-file (cat wd "/am_touch_jni_sdk.aln")))
+           (s1 "(s-gesture p n op a b c d e ob)")
+           (s2 "((< r 0) (j/narrow-i32 r))"))
+      (if (not (= (len (s/split-str raw s1)) 2))
+        (vec (cat "[FAIL] SDK JNI probe seam drift: " s1) nil nil nil)
+        (let ((clean-src (s/replace-all raw s1
+                           "(let ((r (s-gesture p n op a b c d e ob))) (if (and (< r 0) (= a 123456789)) (ffi-write-i64 p 0 0) nil) r)")))
+          (if (not (= (len (s/split-str clean-src s2)) 2))
+            (vec (cat "[FAIL] SDK JNI probe seam drift: " s2) nil nil nil)
+            (let* ((mut-src (s/replace-all clean-src s2 "((< r 0) (j/set-longs env st 0 count p) (j/narrow-i32 r))"))
+                   (unit-src (read-file (cat wd "/am_touch_jni_bridge.aln")))
+                   (target (host-target)) (base-bridge (cat wd "/jni_bridge.o"))
+                   (cj (state-variant-jobs "clean" root (cat wd "/state-guard-clean") inputs java cls
+                         target base-bridge link unit-src clean-src))
+                   (mj (state-variant-jobs "mut" root (cat wd "/state-guard-mut") inputs java cls
+                         target base-bridge link unit-src mut-src)))
+              (vec nil (list (at cj 0) (at mj 0)) (list (at cj 1) (at mj 1)) (list (at cj 2) (at mj 2)))))))))
+
+  ;; Collapse compile, link, and JVM probe results into the first failing stage or final probe outcome.
+  (def- effective-state-res ((tag str) (cm (map str JniResult)) (lm (map str JniResult)) (pm (map str JniResult))) -> JniResult
+    (let ((cr (get cm (cat "state:" tag "-c"))))
+      (if (not (= (at cr 1) 0)) cr
+        (let ((lr (get lm (cat "state:" tag "-l"))))
+          (if (not (= (at lr 1) 0)) lr (get pm (cat "state:" tag "-p")))))))
+
+  ;; Verify clean rejection guard first, then require the write-back mutant to fail with the exact Java assertion.
+  (def verify-state-mutant ((plan StatePlan) (cm (map str JniResult)) (lm (map str JniResult)) (pm (map str JniResult))) -> i64 !io
+    (if (not (null (at plan 0)))
+      (progn (print-err (str (at plan 0))) -1)
+      (let ((clean (effective-state-res "clean" cm lm pm)))
+        (if (not (and (= (at clean 1) 0) (equal (at clean 2) "SDK_STATE_REJECT_OK\n") (equal (at clean 3) "")))
+          (progn (print-err (cat "[FAIL] SDK rejected gesture guard: " (at clean 2) (at clean 3))) -1)
+          (let ((r (effective-state-res "mut" cm lm pm)))
+            (if (and (= (at r 1) 1) (equal (at r 2) "")
+                     (s/starts-with (at r 3) "Exception in thread \"main\" java.lang.AssertionError: FAIL: rejected gesture published state\n"))
+              (progn (print "[OK] JNI bridge mutant killed: SDK stateOp write-back on rejection") 0)
+              (progn (print-err (cat "[FAIL] SDK stateOp mutant: " (at r 2) (at r 3))) -1)))))))
+
+  ;; Make rejected gestures dirty private scratch, then prove the write-back fault is visible to Java.
+  (def check-state-mutant ((root str) (wd str) (inputs str) (java str) (cls str) (link (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let ((plan (stage-state-mutant root wd inputs java cls link)))
+      (if (not (null (at plan 0)))
+        (verify-state-mutant plan (map) (map) (map))
+        (let* ((cm (index-jni-results (sh/run-parallel 2 (at plan 1)) (map)))
+               (c-ok (and (= (at (get cm "state:clean-c") 1) 0) (= (at (get cm "state:mut-c") 1) 0)))
+               (lm (if c-ok (index-jni-results (sh/run-parallel 2 (at plan 2)) (map)) (map)))
+               (l-ok (and c-ok (= (at (get lm "state:clean-l") 1) 0) (= (at (get lm "state:mut-l") 1) 0)))
+               (pm (if l-ok (index-jni-results (sh/run-parallel 2 (at plan 3)) (map)) (map))))
+          (verify-state-mutant plan cm lm pm))))))
