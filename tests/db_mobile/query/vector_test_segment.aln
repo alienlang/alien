@@ -93,7 +93,10 @@
            (one-segment-p raw) (code-is-p (vc/vec-seg-decode token-a) 6)
            (one-segment-p raw) (code-is-p (vc/vec-seg-decode token-b) 6)
            ;; A fresh CRC doesn't make a trailing body byte part of the counted segment.
-           (one-segment-p raw) (code-is-p (vc/vec-seg-decode trailing) 6))))
+           (one-segment-p raw) (code-is-p (vc/vec-seg-decode trailing) 6)
+           ;; Empty ADMV accepts dim 1 and rejects dim 0 even with a valid CRC.
+           (code-is-p (vc/vec-seg-decode (craft-admv-seg 1 1 nil)) 0)
+           (code-is-p (vc/vec-seg-decode (craft-admv-seg 1 0 nil)) 6))))
 
   ;; The eager ADMH decoder owns its layout checks. Five nodes leave level padding, and a
   ;; nonzero byte there must fail even though the valid control decodes all five rows.

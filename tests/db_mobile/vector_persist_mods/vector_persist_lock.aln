@@ -108,12 +108,37 @@
                (fx= (vs/admvheader-m-param h2) 2))
              (res/err-p (vc/vec-sidecar-from-shards (vc/MetricL2) 4 1048576 (list sh1 sh2) tm1))))))
 
+  ;; An f64 L2 row accepts exact 2^30 (1073741824.0) and rejects 2^30 + 1 (1073741825.0) in eager decode.
+  (def- rejects-f64-mag-p () -> bool
+    (check-ok ((ix (single-l2 1 1 1 (vec 1073741824.0 0.0 0.0 0.0) (vc/make-vectoken 0 0))))
+      (let* ((raw (vs/admv-encode-f64 ix))
+             (over (patch-u32-re-crc raw 80 4194304)))
+        (and (both-decode-p raw 0) (bad-snapshot-p over)))))
+
+  ;; Reject nonzero up_off[0] on a nonempty snapshot and upper-layer degree M+1 beside valid controls.
+  (def- rejects-upper-csr-bounds-p () -> bool
+    (let ((v2 (-> (strbuf-new 8) (strbuf-push-f32! 1.0) (strbuf-push-f32! 1.0) (strbuf-to-str)))
+          (v6 (-> (strbuf-new 24) (strbuf-push-f32! 1.0) (strbuf-push-f32! 1.0)
+                  (strbuf-push-f32! 1.0) (strbuf-push-f32! 1.0)
+                  (strbuf-push-f32! 1.0) (strbuf-push-f32! 1.0) (strbuf-to-str)))
+          (lv6 (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1)
+                    (bytes-byte 1) (bytes-byte 1) (bytes-byte 1))))
+      (and (both-decode-p (craft-admh 1 0 1 0 2 1 v2 (cat (bytes-byte 1) (bytes-byte 0))
+                                      (list 0 0 0 0 0)) 0)
+           (bad-snapshot-p (craft-admh 1 0 1 0 2 1 v2 (cat (bytes-byte 1) (bytes-byte 0))
+                                       (list 0 0 0 1 1 0)))
+           (both-decode-p (craft-admh 1 0 1 0 6 6 v6 lv6
+                                      (list 0 0 0 0 0 0 0 0 4 4 4 4 4 4 1 2 3 4)) 0)
+           (bad-snapshot-p (craft-admh 1 0 1 0 6 6 v6 lv6
+                                       (list 0 0 0 0 0 0 0 0 5 5 5 5 5 5 1 2 3 4 5))))))
+
   ;; Group 5: graph validation, cosine and L2 norms, delta encoding and shard round-trip.
   (def g5-adversarial-seal-regressions () -> bool
     (and (rejects-invalid-graphs-p) (rejects-oversized-graph-p)
          ;; Reject a lane pattern whose cosine norm exceeds the exact bound.
          (bad-snapshot-p (craft-admh 4096 1 0 0 1 0 (cos-bypass-f32-bytes 0 (strbuf-new 16384))
                                      (bytes-byte 0) (list 0 0 0)))
-         (rejects-bad-f64-lanes-p) (l2-norm-parity-p) (encode-keeps-live-delta-p) (small-shard-parity-p)))
+         (rejects-bad-f64-lanes-p) (rejects-f64-mag-p) (rejects-upper-csr-bounds-p)
+         (l2-norm-parity-p) (encode-keeps-live-delta-p) (small-shard-parity-p)))
 
 )
