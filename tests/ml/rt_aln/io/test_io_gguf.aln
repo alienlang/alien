@@ -420,6 +420,19 @@
       (expect-error (gg/open-verb st (list path)) "ERR_GGUF_FORMAT" (car case))
       (reject-files st path (cdr cases)))))
 
+;; Build a nested GGUF array value whose depth exceeds the parser limit.
+(def- deep-array ((depth i64) (acc str)) -> str
+  (if (fx= depth 0) acc (deep-array (fx- depth 1) (cat (bytes-u32 9) (bytes-u64 1) acc))))
+
+;; Depth 32 arrays are accepted while depth 33 is refused, pinning the exact parser limit.
+(def- array-depth-limit ((st rt/RtState) (path str)) -> i64 (!ffi !fs)
+  (let* ((meta (hdr 3 0 1)) (z (bytes-u64 0))
+         (good (cat meta (kv "x" 9 (deep-array 31 (cat (bytes-u32 7) z))))))
+    (bytes-write-file good path 384)
+    (let ((id (str (need (gg/open-verb st (list path)) "depth 31 accepted"))))
+      (need (gg/close-verb st (list id)) "close depth 31"))
+    0))
+
 ;; Probe short reads, invalid tags, overflow, collisions and bad spans.
 (def- malformed ((st rt/RtState) (path str)) -> i64 (!ffi !fs)
   (let* ((e0 (entry "x" 1 (bytes-u64 1) 0 0)) (two (hdr 3 2 0)) (one (hdr 3 1 0)) (meta (hdr 3 0 1))
@@ -431,6 +444,10 @@
             (cons "short metadata value" (cat meta (kv "x" 12 (bytes-u32 0))))
             (cons "short metadata array" (cat meta (kv "x" 9 (cat (bytes-u32 4) (bytes-u64 2) (bytes-u32 1)))))
             (cons "metadata item budget" (cat meta (kv "x" 9 (cat (bytes-u32 7) (bytes-u64 1048576)))))
+            (cons "metadata array depth" (cat meta (kv "x" 9 (deep-array 32 (cat (bytes-u32 7) z)))))
+            (cons "unknown array element type" (cat meta (kv "x" 9 (cat (bytes-u32 13) z))))
+            (cons "empty metadata key" (cat meta (kv "" 0 (bytes-byte 0))))
+            (cons "NUL metadata key" (cat meta (kv (cat "a" (bytes-byte 0) "b") 0 (bytes-byte 0))))
             (cons "overflowing tensor count" (cat "GGUF" (bytes-u32 3) (bytes-u64 18446744073709551615) z))
             (cons "oversized metadata string" (cat meta (kv "x" 8 (bytes-u64 18446744073709551615))))
             (cons "unknown metadata type" (cat meta (kv "x" 13 z)))
@@ -448,6 +465,7 @@
             (cons "overflowing offset" (file-data (cat one (entry "x" 1 (bytes-u64 1) 0 18446744073709551615)) data))
             (cons "invalid rank" (file-data (cat one (entry "x" 5 z 0 0)) data))
             (cons "overflowing dimensions" (file-data (cat one (entry "x" 2 (cat (bytes-u64 1152921504606846975) (bytes-u64 2)) 0 0)) data))
+            (cons "f64 byte-size overflow" (file-data (cat one (entry "x" 1 (bytes-u64 288230376151711745) 28 0)) data))
             (cons "partial quantized row" (file-data (cat one (entry "x" 2 (cat (bytes-u64 16) (bytes-u64 2)) 2 0)) data))
             (cons "unknown tensor dtype" (file-data (cat one (entry "x" 1 (bytes-u64 1) 99 0)) data))))))
 
@@ -654,6 +672,7 @@
     (typed-fixtures st path nil)
     (typed-fixtures st path t)
     (malformed st path)
+    (array-depth-limit st path)
     (test-size-limits st path)
     (read-boundaries st path)
     (save-boundaries st path)

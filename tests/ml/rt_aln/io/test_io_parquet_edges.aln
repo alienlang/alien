@@ -669,6 +669,41 @@
     (m5-specs (cdr hs) (fx+ i 1)
               (cons (cat "c" (cat (cat (str i) ":INT64:") (cat (str (car hs)) ":optional"))) acc))))
 
+;; Build a page header for the body with a correct CRC32.
+(def- page-crc ((kind i64) (detail i64) (header str) (body str) (uncomp i64)) -> str
+  (let ((crc (crc32-ieee-str 0 body 0 (len body))))
+    (cat (st-out (list (tf-i32 1 kind) (tf-i32 2 uncomp) (tf-i32 3 (len body))
+                       (tf-i32 4 (if (fx>= crc 2147483648) (fx- crc 4294967296) crc))
+                       (tf-st detail header)))
+         body)))
+
+;; Gap checks: dict CRC mismatch, row-sum mismatch, uncompressed size mismatch.
+(def- gap-checks ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/gap.parquet")) (v1 (tf-i32 1 1))
+         (dict-hdr (st-out (list (tf-i32 1 1) (tf-i32 2 0))))
+         (d-body (bytes-concat (list (bytes-byte 1) (pq/parquet-rle-encode (list 0) 1))))
+         (data-ok (page 0 5 (data-head 1 8) d-body (len d-body)))
+         (dict-crc (page-crc 2 7 dict-hdr (bytes32 (list 10) (list)) 4))
+         (bad-dict-crc (cat (sub dict-crc 0 (fx- (len dict-crc) 1)) "z"))
+         (short-rows (page 0 5 (data-head 2 0) (bytes32 (list 1 2) (list)) 8))
+         (bad-uncomp (page 0 5 (data-head 1 0) (bytes32 (list 1) (list)) 8)))
+    (progn
+      (put! path (file1 (cat bad-dict-crc data-ok) 0 (fx+ 4 (len dict-crc)) 4 1 1 0 v1 (list) (list)))
+      (let* ((r1 (open! st path))
+             (c1 (must-err (verb st "PARQUET_READ_COL" (list (str r1) "id")) "ERR_INVALID_ARG" "dict CRC mismatch")))
+        (must-ok (verb st "PARQUET_CLOSE" (list (str r1))) "gap c1 close")
+        (put! path (file1 short-rows 0 4 0 3 1 0 v1 (list) (list)))
+        (let* ((r2 (open! st path))
+               (c2 (must-err (verb st "PARQUET_READ_COL" (list (str r2) "id")) "ERR_INVALID_ARG" "row sum mismatch")))
+          (must-ok (verb st "PARQUET_CLOSE" (list (str r2))) "gap c2 close")
+          (put! path (file1 bad-uncomp 0 4 0 1 1 0 v1 (list) (list)))
+          (let* ((r3 (open! st path))
+                 (c3 (must-err (verb st "PARQUET_READ_COL" (list (str r3) "id")) "ERR_INVALID_ARG" "uncomp size mismatch")))
+            (must-ok (verb st "PARQUET_CLOSE" (list (str r3))) "gap c3 close")
+            (sys-unlink path)
+            (rt/rt-state-destroy! st)
+            (fx+ c1 (fx+ c2 c3))))))))
+
 (def main () -> i64 (!io !ffi !fs !try !dyn)
   (let* ((dir (temp-dir!))
          (n (sum-checks
@@ -684,7 +719,8 @@
                     (comma-named dir)
                     (m3-cuda dir)
                     (m4-unsupported dir)
-                    (m5-wide dir))
+                    (m5-wide dir)
+                    (gap-checks dir))
               0)))
     (progn
       (print (cat "[PASS] parquet edges (" (str n) " checks)"))
