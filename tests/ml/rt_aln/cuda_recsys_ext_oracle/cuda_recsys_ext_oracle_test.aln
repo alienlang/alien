@@ -1,0 +1,155 @@
+;;; Runner: alien-run
+;;; Independent C oracle parity audit for the CUDA RecSys extension.
+;;;
+;;; Rows marked [C] were produced by compiling and executing the real shipped
+;;; leaves and headers with a disposable -O2 C harness (not committed). The
+;;; harness linked ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln
+;;; and ext/ml/kernels/rt_common_leaves.aln objects built via
+;;; ext/ml/kernels/build_fs_leaf_obj.aln, plus the verbatim C parsers from
+;;; ext/ml/rt_common.h (rt_parse_f64_str) and ext/ml/rt_cuda_recsys.h
+;;; (rt_ext_parse_f32) and the colred geometry from ext/ml/rt_cuda_colred.h.
+;;; Rows marked [A] cite the Pure Alien mirror in
+;;; ext/ml/rt_aln/cuda_recsys_ext/ and the client contract.
+;;;
+;;; Fixed parity bugs are marked (fixed). The harness outputs are the oracle:
+;;; integer, float, verb arity, mode, smem and silu behavior below matches them.
+(import cuda_recsys_ext_ctx :as c)
+(import cuda_recsys_ext :as x)
+(import cuda_recsys_ext_kernels :as k)
+(import cuda_recsys_ext_host :as h)
+(import str :as s)
+
+(def check ((name str) (yes bool)) -> bool !io
+  (if yes (progn (print (cat "[OK] " name)) t) (progn (print (cat "[FAIL] " name)) (error name))))
+
+(def- wide () -> int 4611686018427387904)
+(def- adr ((hd int)) -> int (+ (wide) (* (mod hd 65536) 1099511627776)))
+(def- tensors ((rows list) (cuda bool)) -> list
+  (if (null rows)
+    nil
+    (let* ((r (car rows)) (hd (nth 0 r)) (n (nth 2 r)) (off (if (null (cdr (cdr (cdr r)))) 0 (nth 3 r))))
+      (cons (c/make-tensorslot hd (nth 1 r) n (* n (c/dtype-bytes (nth 1 r))) (list n) cuda (if cuda 0 (+ (adr hd) off)) (if cuda (+ (adr hd) off) 0)
+                             nil)
+            (tensors (cdr rows) cuda)))))
+(def- gpu ((major i64) (minor i64) (rows list)) -> c/RtState
+  (c/make-rtstate t major minor 132 nil nil 7 (tensors rows t) (map) nil nil nil nil (map) 1))
+(def- toks ((line str)) -> (list str) (s/split-ws line))
+(def- reply ((st c/RtState) (line str)) -> str
+  (let* ((ts (toks line)) (r (x/cuda-recsys-ext-try-dispatch st (car ts) (cdr ts))))
+    (if (c/rt-err-p r) (cat (c/rterr-code (cdr r)) " " (c/rterr-msg (cdr r))) (cdr r))))
+(def- code ((st c/RtState) (line str)) -> str
+  (let* ((ts (toks line)) (r (x/cuda-recsys-ext-try-dispatch st (car ts) (cdr ts)))) (if (c/rt-err-p r) (c/rterr-code (cdr r)) "ok")))
+(def- run ((st c/RtState) (line str)) -> list (let ((ts (toks line))) (x/cuda-recsys-ext-run st (car ts) (cdr ts))))
+(def- steps ((st c/RtState) (line str)) -> list (nth 2 (run st line)))
+(def- float! ((v any)) -> f64 (if (null v) (error "expected float") v))
+(def- hexbits ((v f64)) -> int (f64->bits v))
+(def- zeros92 () -> str "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+
+;; [C] Integer wire grammar from cmn_as_parse_u64 and cmn_as_parse_i64.
+;; [C] 92 zero digits parse to 0 in C (fixed: length cap removed).
+(def- test-int () -> bool !io
+  (and
+    (check "[C] u64 zero and max" (and (= (c/parse-u64 "0") 0) (= (c/parse-u64 "18446744073709551615") 18446744073709551615)))
+    (check "[C] u64 rejects overflow and sign" (and (null (c/parse-u64 "18446744073709551616")) (null (c/parse-u64 "+1")) (null (c/parse-u64 "-0")) (null (c/parse-u64 "")) (null (c/parse-u64 "0x10"))))
+    (check "[C] u64 long zeros accepted (fixed)" (= (c/parse-u64 (zeros92)) 0))
+    (check "[C] u64 long nines overflow fast (fixed)" (null (c/parse-u64 (s/repeat "9" 200000))))
+    (check "[C] u64 long zeros accepted fast" (= (c/parse-u64 (s/repeat "0" 200000)) 0))
+    (check "[C] u64 leading zeros accepted" (= (c/parse-u64 "0001") 1))
+    (check "[C] i64 max min and minus zero" (and (= (c/parse-i64 "9223372036854775807") 9223372036854775807) (= (c/parse-i64 "-9223372036854775808") -9223372036854775808) (= (c/parse-i64 "-0") 0)))
+    (check "[C] i64 rejects overflow and plus" (and (null (c/parse-i64 "9223372036854775808")) (null (c/parse-i64 "-9223372036854775809")) (null (c/parse-i64 "+1")) (null (c/parse-i64 "-"))))
+    (check "[C] i32 bounds" (and (= (c/parse-i32 "2147483647") 2147483647) (null (c/parse-i32 "2147483648")) (null (c/parse-i32 "-2147483649"))))))
+
+;; [C] Float grammar from strtod in rt_parse_f64_str and rt_ext_parse_f32.
+;; [C] Decimal and hex float values match harness bits.
+(def- test-float () -> bool !io
+  (and
+    (check "[C] decimal forms" (and (f64= (float! (c/parse-f64 "0.5")) 0.5) (f64= (float! (c/parse-f64 "+.50")) 0.5) (f64= (float! (c/parse-f64 "1.")) 1.0) (f64= (float! (c/parse-f64 ".5")) 0.5) (f64= (float! (c/parse-f64 "1e2")) 100.0)))
+    (check "[C] rejects trailing junk" (and (null (c/parse-f64 "1e")) (null (c/parse-f64 "1 ")) (null (c/parse-f64 "++1")) (null (c/parse-f64 "0x3fe000000000000g"))))
+    (check "[C] hex float" (and (f64= (float! (c/parse-f64 "0x1")) 1.0) (f64= (float! (c/parse-f64 "0x1.aP-4")) 0.1015625) (f64= (float! (c/parse-f64 "0x1p-1")) 0.5)))
+    (check "[C] hex float is not bits" (f64> (float! (c/parse-f64 "0x3fe0000000000000")) 1.0))
+    (check "[C] overflow is nil in finite parser" (null (c/parse-f64 "1e400")))
+    (check "[C] smallest subnormal" (f64= (float! (c/parse-f64 "0x1p-1074")) (bits->f64 1)))
+    (check "[C] underflow to zero" (f64= (float! (c/parse-f64 "1e-400")) 0.0))
+    (check "[C] strtod inf and nan parse" (and (not (null (c/parse-f64-strtod "inf"))) (not (null (c/parse-f64-strtod "nan")))))
+    (check "[C] strtod overflow is inf value" (f64> (float! (c/parse-f64-strtod "1e400")) 1.0))
+    (check "[C] finite parser rejects inf" (null (c/parse-f64 "inf")))))
+
+;; [C] Wire NaN sign and payload from strtod (fixed). Harness -nan bits are 18444492273895866368.
+(def- test-wire () -> bool !io
+  (and
+    (check "[C] wire hex bits 0.5" (f64= (float! (c/parse-wire-f64 "0x3fe0000000000000")) 0.5))
+    (check "[C] wire hex bits inf" (= (hexbits (float! (c/parse-wire-f64 "0x7ff0000000000000"))) 9218868437227405312))
+    (check "[C] nan keeps minus sign (fixed)" (= (hexbits (float! (c/parse-wire-f64 "-nan"))) 18444492273895866368))
+    (check "[C] nan payload accepted (fixed)" (= (hexbits (float! (c/parse-wire-f64 "nan(tag_1)"))) 9221120237041090560))
+    (check "[C] signed nan payload keeps sign (fixed)" (= (hexbits (float! (c/parse-wire-f64 "-nan(t9)"))) 18444492273895866368))
+    (check "[C] nan bad payload rejected" (null (c/parse-wire-f64 "nan(bad!)")))
+    (check "[C] inf spellings" (and (not (null (c/parse-wire-f64 "inf"))) (not (null (c/parse-wire-f64 "INF"))) (not (null (c/parse-wire-f64 "infinity")))))
+    (check "[C] minus inf bits" (= (hexbits (float! (c/parse-wire-f64 "-inf"))) 18442240474082181120))))
+
+;; [C] F32 finite bound and rounding. Midpoint is excluded as the harness pins.
+(def- test-f32 () -> bool !io
+  (and
+    (check "[C] f32 finite bound" (and (c/f32-finite-p 0.0) (c/f32-finite-p 3.4e38) (not (c/f32-finite-p 1e39)) (not (c/f32-finite-p (bits->f64 9218868437227405312))) (not (c/f32-finite-p (bits->f64 9221120237041090560)))))
+    (check "[C] f32 rounding 0.125" (= (hexbits (f32-round 0.125)) (hexbits 0.125)))
+    (check "[C] parse f32 rejects overflow" (null (c/parse-f32 "1e39")))
+    (check "[C] parse f32 keeps binary64 overflow as parse ok for validate" (not (null (c/parse-f64-strtod "1e39"))))))
+
+;; [C] Colred geometry from rt_colred_geom (fixed alen bound). [A] scratch and mode cite the Alien mirror.
+(def- test-colred () -> bool !io
+  (and
+    (check "[C] colred huge alen accepted (fixed)" (not (null (x/colred-geom 1 4611686018427387905 32))))
+    (check "[C] colred max alen accepted (fixed)" (not (null (x/colred-geom 1 9223372036854775807 32))))
+    (check "[C] colred rejects outer 65536" (null (x/colred-geom 65536 64 32)))
+    (check "[C] colred rejects huge inner" (null (x/colred-geom 1 64 68719476705)))
+    (check "[A] colred mode serial" (= (x/colred-mode 9) 1))
+    (check "[A] colred scratch zero single pass" (= (x/colred-scratch-bytes 1 64 32 0) 0))
+    (check "[A] hstu variant" (and (= (x/hstu-variant 32) 0) (= (x/hstu-variant 64) 1) (= (x/hstu-variant 65) 2) (= (x/hstu-variant 129) -1)))
+    (check "[A] fast mode default" (and (= (x/fast-mode "0") 0) (= (x/fast-mode "2") 2) (= (x/fast-mode "1") 1) (= (x/fast-mode "x") 1)))))
+
+;; [C] RV2 validate order: bad float token is parse, nonfinite value is invalid arg (fixed).
+(def- test-rv2 () -> bool !io
+  (let* ((st (gpu 9 0 '((1 8 65536) (2 8 65536) (3 8 65536) (4 8 65536) (5 0 65536) (6 2 65536) (7 0 65536))))
+         (b "BCE_FWD_BWD_BF16 1 2 3 4 1 "))
+    (and
+      (check "[C] rv2 inf is invalid arg (fixed)" (equal (code st (cat b "inf")) "ERR_INVALID_ARG"))
+      (check "[C] rv2 nan is invalid arg (fixed)" (equal (code st (cat b "nan")) "ERR_INVALID_ARG"))
+      (check "[C] rv2 overflow is invalid arg (fixed)" (equal (code st (cat b "1e400")) "ERR_INVALID_ARG"))
+      (check "[C] rv2 f32 overflow is invalid arg" (equal (code st (cat b "1e39")) "ERR_INVALID_ARG"))
+      (check "[C] rv2 malformed is parse" (equal (code st (cat b "1x")) "ERR_PARSE"))
+      (check "[C] rv2 negative weight is invalid arg" (equal (code st (cat b "-1")) "ERR_INVALID_ARG"))
+      (check "[A] rv2 no cuda is no cuda" (equal (code (c/rt-empty-state) "TBE_FWD_BF16 1 2 3 4 5 2 2 4 2 0 0") "ERR_NO_CUDA")))))
+
+;; [A] Poison, capture, stale and alias refusal precedence in the Alien mirror.
+(def- test-precedence () -> bool !io
+  (let* ((b '((1 8 65536) (2 8 65536) (3 8 65536) (4 8 65536) (5 0 65536) (6 2 65536) (7 0 65536) (8 4 64) (9 2 65536) (10 0 65536)))
+         (st (gpu 9 0 b))
+         (poison (c/rtstate-with-poisoned st t))
+         (cap (c/rtstate-with-capturing st t)))
+    (and
+      (check "[A] poison before arity and parse" (equal (code poison "BCE_FWD_BWD_BF16 x") "ERR_SESSION_POISONED"))
+      (check "[A] unknown before poison" (equal (code poison "NOPE 1 2") "ERR_UNKNOWN_VERB"))
+      (check "[A] rq cold capture needs prepare" (equal (code cap "RQ_MSE_GRAD_BF16 1 2 3 4 1") "ERR_INVALID_ARG"))
+      (check "[A] rq arity before slot" (equal (reply st "RQ_MSE_GRAD_BF16 1 2") "ERR_PARSE RQ_MSE_GRAD_BF16 expects 5 args"))
+      (check "[A] stale handle is invalid arg" (equal (code st "RQ_MSE_GRAD_BF16 1 2 99 4 1") "ERR_INVALID_ARG"))
+      (check "[A] quant no cuda is unsupported" (equal (code (c/rt-empty-state) "QUANT_WARMUP") "ERR_UNSUPPORTED"))
+      (check "[A] dyn stale handle" (equal (code st "DYN_EMB_STATS 1") "ERR_STALE_HANDLE"))
+      (check "[C] dyn empty nan is invalid arg (fixed)" (equal (code (c/rt-empty-state) "DYN_EMB_CREATE 2 2 f32 lru nan() 42") "ERR_INVALID_ARG")))))
+
+;; [A] Exact launch geometry and args for representative verbs.
+(def- test-launch () -> bool !io
+  (let* ((stra (gpu 9 0 '((1 8 65536) (2 8 65536) (3 8 65536) (4 8 65536) (5 0 65536) (6 9 65536) (7 0 65536) (8 4 65536) (9 2 65536) (10 0 65536))))
+         (rq (car (steps stra "RQ_BIAS_ACT_QUANT_S8 1 5 2 7 3 6 10 16 64 2")))
+         (stv (gpu 9 0 '((1 8 65536) (2 8 65536) (3 8 65536) (4 8 65536) (5 0 65536) (6 2 65536) (7 0 65536) (8 4 65536) (9 2 65536) (10 0 65536))))
+         (v2 (car (steps stv "DLRM_INTERACT_FWD_BF16 1 6 9 2 8 10 64 45"))))
+    (and
+      (check "[A] rq launch grid" (and (= (c/launchplan-gx rq) 16) (= (c/launchplan-gy rq) 1) (= (c/launchplan-bx rq) 256)))
+      (check "[A] rq launch fn" (equal (c/launchplan-fn-name rq) "rq_bias_act_quant_s8"))
+      (check "[A] v2 launch grid" (and (= (c/launchplan-gx v2) 8) (= (c/launchplan-bx v2) 256)))
+      (check "[A] smem ready zero" (= (c/launchplan-smem rq) 0))
+      (check "[A] grid limit refused" (equal (code-of (c/submit-step! stra (c/make-launchplan "recsys_quant" "rq_bias_act_bf16" 2147483648 1 1 256 1 1 0 nil))) "ERR_INVALID_ARG")))))
+
+(def- code-of ((r (pair sym any))) -> str (if (c/rt-err-p r) (c/rterr-code (cdr r)) "ok"))
+
+(def xa-cli-main () -> i64 !io
+  (if (and (test-int) (test-float) (test-wire) (test-f32) (test-colred) (test-rv2) (test-precedence) (test-launch))
+    (progn (print "[PASS] cuda_recsys_ext_oracle C parity") 0) 1))
