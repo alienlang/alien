@@ -6,7 +6,8 @@
 ;;; coordinator that stops after each step (with and without kill -9 of both
 ;;; shards), lost messages and a destination that is gone, late and repeated messages, other moves beside an open one, a destination without a
 ;;; majority and its failover, a freeze left by an older version, every record of
-;;; every table outside the moved interval on both sides (read from the data directories), and the records and rules of
+;;; every table outside the moved interval on both sides (read from the data directories), changes during the copy, what a
+;;; frozen source refuses, messages with one thing wrong, copies in many pages, the search index, and the records and rules of
 ;;; db.shard_move. Every shard is a process of this binary under one
 ;;; mktemp -d root, removed on exit.
 (import result :as res)
@@ -548,6 +549,110 @@
     (check "outside-stop cluster clean shutdown" (fx= (da/dist-alnr-shutdown (world-cl w)) 2))))
 
 ;; ---------------------------------------------------------------------------
+;; 4. Copy, Delta, Freeze and Guards
+;; ---------------------------------------------------------------------------
+
+;; Store document text under k at the shard at p, and read it: "" when it is absent, "?" without service.
+(def- doc-at ((p i64) (k i64) (text str)) -> i64 !io (st-of p 40 (cat (dn/dan-i61 k) (dn/dan-enc-f32s (f32-vec-from-list (list 1.0 2.0))) text)))
+(def- text-at ((p i64) (k i64)) -> str !io
+  (let* ((r (ask p 2 (cat (bytes-u32 3) (dn/dan-i61 k)))) (st (byte r 0)))
+    (cond ((fx= st 1) "") ((not (fx= st 0)) "?")
+          (t (match (dbt/dec-dbrow (sub r 1 (len r))) ((res/Ok x) (match (at (dbt/dbrow-vals (cdr x)) 2) ((dbt/DbText s) s) ((dbt/DbBytes s) s) (_ "?"))) ((res/Err _) "?"))))))
+;; The last five steps of move id, whose first two are done; false at the first step that doesn't answer 0.
+(def- rest-of ((src i64) (dst i64) (id i64)) -> bool !io
+  (let ((fz (ask src 53 (opened id (gid-of dst)))))
+    (and (fx= (byte fz 0) 0) (fx= (stage dst id (gid-of src) (page src id t)) 0) (fx= (st-of dst 54 (deciding id (dn/dan-rd-i61 fz 1) (dn/dan-rd-i61 fz 9))) 0) (fx= (st-of src 50 (named id)) 0) (fx= (st-of dst 74 (named id)) 0))))
+;; PREPARE or COMMIT_LA of a delta of 5 to k under transaction x at group g.
+(def- plus-5 ((x i64) (g i64) (k i64)) -> str (cat (dn/dan-i61 x) (dn/dan-i61 (dn/dan-prim-ref g 7)) (bytes-u32 1) (dn/dan-i61 k) (dn/dan-i61 -1) (dn/dan-i61 5)))
+
+;; Changes between copy and freeze: a new value, a deleted key, a changed document, a key and its document in both orders.
+(def- delta-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/dl") 1 1 1 0 nil 1048575))) (a (port-of cl 0 0)) (b (port-of cl 1 0)) (k2 (fx+ (K) 1)) (k3 (fx+ (K) 2)) (k4 (fx+ (K) 3))
+         (_f (check "rows and documents" (and (fx= (put-at a (K) 1) 0) (fx= (put-at a k2 2) 0) (fx= (put-at a k3 3) 0) (fx= (put-at a k4 4) 0) (fx= (doc-at a (K) "old") 0) (fx= (doc-at a k2 "old") 0) (fx= (doc-at a k3 "old") 0))))
+         (_s (steps a b 1001 2 -1)) (_c (check "changed while the copy is there" (and (fx= (put-at a (K) 10) 0) (fx= (st-of a 4 (rpc/alnr-del-body 1 k4)) 0) (fx= (doc-at a (K) "new") 0) (fx= (doc-at a k2 "new") 0) (fx= (put-at a k2 20) 0) (fx= (put-at a k3 30) 0) (fx= (doc-at a k3 "new") 0)))))
+    (and (check "the delta brings every change: values, the deletion, and documents whose key was written before or after them"
+           (and (rest-of a b 1001) (fx= (val (list a b) (K)) 10) (fx= (val (list a b) k2) 20) (fx= (val (list a b) k3) 30) (fx= (get-at b k4) 1) (equal (text-at b (K)) "new") (equal (text-at b k2) "new") (equal (text-at b k3) "new")))
+         (check "delta cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 2)))))
+
+;; A prepared key keeps its interval; a frozen one refuses every write and every read, by itself and in answers over all keys.
+(def- frozen-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/fz") 1 1 1 0 nil 1048575))) (a (port-of cl 0 0)) (b (port-of cl 1 0)) (ps (list a b)) (_f (check "a row, a document, a prepare" (and (fx= (put-at a (K) 10) 0) (fx= (put-at a (STAY) 1) 0) (fx= (doc-at a (K) "text") 0) (fx= (st-of a 32 (plus-5 71 0 (K))) 0))))
+         (_s (steps a b 1011 2 -1)) (_i (check "FREEZE waits for a prepare inside; its commit is acknowledged and moves along" (and (fx= (st-of a 53 (opened 1011 1)) 3) (fx= (st-of a 33 (cat (dn/dan-i61 71) (dn/dan-i61 7))) 0) (rest-of a b 1011) (fx= (val ps (K)) 15)))) (_b (must (match (split ps 1 0) ("ok" (res/Ok t)) (e (res/Err e)))))
+         (_z (steps a b 1012 4 -1)) (row (cat (bytes-u32 1) (dn/dan-i61 0) (dn/dan-i61 (dbt/DB-I61-MAX)) (bytes-u32 10))) (vq (dn/dan-enc-f32s (f32-vec-from-list (list 1.0 2.0)))))
+    (and (check "after the delta the source takes no PUT, DEL, document, PREPARE or COMMIT_LA inside, but outside it does"
+           (and (fx= (put-at a (K) 66) 7) (fx= (st-of a 4 (rpc/alnr-del-body 1 (K))) 7) (fx= (doc-at a (K) "late") 7) (fx= (st-of a 32 (plus-5 72 0 (K))) 7) (fx= (st-of a 37 (plus-5 73 0 (K))) 7) (fx= (put-at a (STAY) 2) 0)))
+         (check "and answers no GET inside, no RANGE, aggregate, vector or text search, scan or index"
+           (and (fx= (get-at a (K)) 7) (equal (text-at a (K)) "?") (fx= (st-of a 5 row) 7) (fx= (st-of a 6 (cat (bytes-u32 1) (bytes-u32 1) (dn/dan-i61 (dbt/DB-I61-MIN)))) 7) (fx= (st-of a 41 (cat (bytes-u32 5) vq)) 7)
+                (fx= (st-of a 42 (dn/dan-enc-strs (list "text"))) 7) (fx= (st-of a 43 "") 7) (fx= (st-of a 44 (cat (bytes-u32 5) vq (dn/dan-enc-strs (list "text")))) 7) (fx= (st-of a 65 "") 7) (fx= (st-of a 71 "") 7)))
+         (check "undone, it is all as before" (and (is3 (recover ps) 0 1 0) (fx= (val ps (K)) 15) (equal (text-at a (K)) "text") (fx= (get-at a (STAY)) 0) (equal (total ps) (cons 17 2))))
+         (check "a reservation at an empty destination does not stop answers over all shards" (and (steps a b 1013 1 -1) (equal (total ps) (cons 17 2)) (is3 (recover ps) 0 1 0)))
+         (check "frozen cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 2)))))
+
+;; Wrong messages for the open move, each with one thing wrong: role, lower end, upper end, order, a row outside.
+(def- guard-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/gu") 1 1 1 0 nil 1048575))) (a (port-of cl 0 0)) (b (port-of cl 1 0)) (ps (list a b)) (_f (put! ps (K) 10)) (_g (put! ps (STAY) 1)) (top (dbt/DB-I61-MAX)) (lo2 (fx+ (MID) 5)) (hi2 (fx- top 5))
+         (nm (lambda ((lo i64) (hi i64)) -> str (cat (dn/dan-i61 1021) (dn/dan-i61 lo) (dn/dan-i61 hi)))) (op (lambda ((lo i64) (hi i64) (g i64)) -> str (cat (dn/dan-i61 lo) (dn/dan-i61 hi) (dn/dan-i61 1021) (dn/dan-i61 g)))) (row (match (dbt/enc-dbrow 1 (dbt/make-dbrow 100 (vec (dbt/DbInt 100) (dbt/DbInt 999) (dbt/DbInt 1)))) ((res/Ok r) r) ((res/Err _) "")))
+         (_0 (check "an earlier move is undone and closed" (and (steps a b 1019 1 -1) (fx= (st-of b 55 (named 1019)) 0) (fx= (st-of b 74 (named 1019)) 0)))) (_1 (steps a b 1021 2 -1)) (_2 (check "closing the earlier one again leaves the open one" (and (fx= (st-of b 74 (named 1019)) 0) (fx= (role-at b) 2)))))
+    (and (check "no delta page before the freeze" (fx= (byte (page a 1021 t) 0) 3))
+         (check "an imported row outside the interval is refused with its page" (and (fx= (st-of b 52 (cat (opened 1021 0) (bytes-u32 1) (bytes-byte 1) (bytes-u32 (len row)) row)) 2) (fx= (da/danhealth-kv (some (da/dist-alnr-health b))) 1)))
+         (check "the open move at the destination: not as a source, not from another lower or to another upper end"
+           (and (fx= (st-of b 50 (named 1021)) 2) (fx= (st-of b 52 (cat (funcall op lo2 top 0) (bytes-u32 0))) 3) (fx= (st-of b 52 (cat (funcall op (MID) hi2 0) (bytes-u32 0))) 3) (fx= (st-of b 54 (cat (funcall nm lo2 top) (dn/dan-i61 1) (dn/dan-i61 10))) 2) (fx= (st-of b 54 (cat (funcall nm (MID) hi2) (dn/dan-i61 1) (dn/dan-i61 10))) 2)
+                (fx= (st-of b 55 (funcall nm lo2 top)) 2) (fx= (st-of b 55 (funcall nm (MID) hi2)) 2) (fx= (role-at b) 2)))
+         (check "nor at the source" (let ((fz (ask a 53 (opened 1021 1)))) (and (fx= (byte fz 0) 0) (fx= (st-of a 54 (deciding 1021 1 10)) 2) (fx= (st-of a 53 (funcall op lo2 top 1)) 3) (fx= (st-of a 50 (funcall nm lo2 top)) 2) (fx= (st-of a 50 (funcall nm (MID) hi2)) 2) (fx= (st-of a 74 (named 1021)) 2) (fx= (role-at a) 1) (fx= (get-at a (K)) 7))))
+         (check "a decision counts for its interval only" (and (rest-of a b 1021) (fx= (st-of b 54 (cat (funcall nm lo2 top) (span-1))) 2) (fx= (st-of b 55 (funcall nm (MID) hi2)) 2) (fx= (st-of a 50 (funcall nm lo2 top)) 2) (fx= (st-of b 74 (funcall nm lo2 top)) 2) (fx= (st-of b 54 (deciding 1021 -1 0)) 0) (fx= (val ps (K)) 10)))
+         (check "guard cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 2)))))
+;; Rows and sum of a confirmation.
+(def- span-1 () -> str (cat (dn/dan-i61 -1) (dn/dan-i61 0)))
+
+;; PUT of v under keys k .. k + n - 1 at port p.
+(def- puts-at ((p i64) (k i64) (n i64) (v i64)) -> bool !io (or (fx= n 0) (and (fx= (put-at p k v) 0) (puts-at p (fx+ k 1) (fx- n 1) v))))
+;; Pass frames; after the first page of a copy left the source, and before the coordinator has it, 300 keys from the start of the
+;; interval get the value 5 at the source.
+(def- busy-proxy ((l i64) (src i64) (fresh bool)) -> i64 !io
+  (let ((c (net/acr-tcp-accept-opt l 3000)))
+    (if (null c) (progn (net/acr-tcp-close l) 0)
+      (let ((d (net/acr-tcp-connect-opt "127.0.0.1" src 2000))) (if (null d) (progn (net/acr-tcp-close c) (net/acr-tcp-close l) 1) (let ((f (busy-relay c d src fresh))) (net/acr-tcp-close c) (net/acr-tcp-close d) (busy-proxy l src f)))))))
+(def- busy-relay ((c i64) (d i64) (src i64) (fresh bool)) -> bool !io
+  (let ((q (rpc/alnr-read-frame c 60000)))
+    (if (null q) fresh
+      (let* ((_w (net/acr-tcp-write-opt d q 5000)) (r (rpc/alnr-read-frame d 30000)) (hit (and fresh (fx= (byte q 8) 51)))) (if (null r) fresh (progn (if hit (puts-at src (MID) 300 5) t) (net/acr-tcp-write-opt c r 5000) (busy-relay c d src (and fresh (not hit)))))))))
+
+;; Copy and delta in pages of 4 KiB, with 300 writes to keys of the first pages after the first page was read.
+(def- pages-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/pp") 1 1 1 1 nil 1048575))) (a (port-of cl 0 0)) (b (port-of cl 1 0)) (_f (check "600 rows" (puts-at a (MID) 600 1))) (lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) (error "listen")
+      (let* ((_s (spawn (lambda ((l i64) (p i64)) -> i64 (busy-proxy l p t)) (list (car lp) a))) (s (da/dist-alnr-session (list (cdr lp) b) nil 86)) (r (da/dist-alnr-move-paged s 0 1 (MID) (dbt/DB-I61-MAX) 4096)) (_c (da/dist-alnr-close (car r))) (v (match (cdr r) ((res/Ok x) x) ((res/Err e) (progn (check (cat "a move in many pages with writes in between is done, not: " e) nil) (error e))))))
+        (and (check (cat "a move in " (str (at v 2)) " pages has the 300 values that changed after its first page") (and (fx>= (at v 2) 10) (fx= (at v 0) 600) (fx= (at v 1) 1800) (fx= (val (list a b) (MID)) 5) (fx= (val (list a b) (fx+ (MID) 299)) 5) (fx= (val (list a b) (fx+ (MID) 300)) 1) (equal (total (list a b)) (cons 1800 600))))
+             (check "pages cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 2)))))))
+
+;; A search builds the document index of the source before the move; afterwards the moved document is found once, at its new shard.
+(def- index-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/ix") 1 1 1 0 nil 1048575))) (a (port-of cl 0 0)) (b (port-of cl 1 0)) (ps (list a b)) (_f (check "two documents, found once each" (and (fx= (doc-at a (K) "moved word") 0) (fx= (doc-at a (STAY) "staying word") 0) (equal (found ps) (list (STAY) (K)))))) (e (split ps 0 1)))
+    (and (check "after the move each is still found once" (and (equal e "ok") (equal (found ps) (list (STAY) (K))) (fx= (doc-at b (K) "changed text") 0) (equal (found ps) (list (STAY)))))
+         (check "index cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 2)))))
+;; Keys of the documents with "word", ascending.
+(def- found ((ps (list i64))) -> (list i64) (!io !actors)
+  (let* ((s (da/dist-alnr-session ps nil 87)) (r (da/dist-alnr-fts-search s "word" 10)) (_ (da/dist-alnr-close (car r))) (h (cdr r))) (if (null h) nil (sorted (keys-of h) nil))))
+(def- keys-of ((h (list (pair i64 f64)))) -> (list i64) (if (null h) nil (cons (car (car h)) (keys-of (cdr h)))))
+(def- sorted ((xs (list i64)) (acc (list i64))) -> (list i64) (if (null xs) acc (sorted (cdr xs) (into (car xs) acc))))
+(def- into ((x i64) (xs (list i64))) -> (list i64) (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (into x (cdr xs)))))
+
+;; Two moves open at once, and a follower that was down during the commit and has it from a snapshot.
+(def- several-phase ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/se") 2 2 1 0 nil 1048575))) (p (lambda ((g i64)) -> i64 (port-of cl g 0))) (ps (da/dancluster-seeds cl)) (_f (and (put! ps (STAY) 1) (put! ps (K) 10)))
+         (iv0 (cat (dn/dan-i61 0) (dn/dan-i61 524287))) (o (lambda ((id i64) (g i64) (v str)) -> str (cat v (dn/dan-i61 id) (dn/dan-i61 g))))
+         (_1 (check "two moves are frozen at once" (and (fx= (st-of (funcall p 2) 52 (cat (funcall o 1031 0 iv0) (bytes-u32 0))) 0) (fx= (st-of (funcall p 0) 53 (funcall o 1031 2 iv0)) 0) (fx= (st-of (funcall p 3) 52 (cat (funcall o 1032 1 (iv)) (bytes-u32 0))) 0) (fx= (st-of (funcall p 1) 53 (funcall o 1032 3 (iv))) 0))))
+         (_2 (check "one recovery settles both" (and (is3 (recover ps) 0 2 0) (fx= (get-at (funcall p 0) (STAY)) 0) (fx= (get-at (funcall p 1) (K)) 0) (is3 (recover ps) 0 0 0)))) (_3 (check "two-moves cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 4)))
+         (dir (cat base "/of")) (c (must (da/dist-alnr-launch exe dir 2 0 1 0 nil 1048575))) (x (must-proc (da/dist-alnr-proc c 0 0))) (y (must-proc (da/dist-alnr-proc c 1 0))) (c0 (car (da/dist-alnr-kill9 (car (da/dist-alnr-kill9 c 0 0)) 1 0)))
+         (_4 (and (old-freeze (cat dir "/g0r0") 0 524287) (old-freeze (cat dir "/g1r0") (MID) (dbt/DB-I61-MAX)))) (c1 (must (da/dist-alnr-restart (must (da/dist-alnr-restart c0 x)) y))))
+    (and (check "two old freezes without a record are two" (is3 (recover (da/dancluster-seeds c1)) 0 0 2)) (check "two-freezes cluster clean shutdown" (fx= (da/dist-alnr-shutdown c1) 2)))))
+(def- snapshot-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/sn") 1 1 3 0 nil 1048575))) (a (port-of cl 0 0)) (d0 (port-of cl 1 0)) (r2 (must-proc (da/dist-alnr-proc cl 1 2))) (_a (put! (da/dancluster-seeds cl) (K) 10)) (c1 (car (da/dist-alnr-kill9 cl 1 2))) (_s (steps a d0 1041 5 -1))
+         (_w (check "a write at the destination after its commit" (fx= (put-at d0 (K) 77) 0))) (c2 (must (da/dist-alnr-rejoin c1 r2))) (_j (attached c2 1 2)) (_l (check "it stands where the primary does" (level (port-of c2 1 2) d0 500))) (c3 (car (must (da/dist-alnr-promote-to (car (da/dist-alnr-kill9 c2 1 0)) 1 2)))) (ps (da/dancluster-seeds c3)))
+    (and (check "a follower that has the commit from a snapshot only: recovery finishes the move, one shard serves" (and (is3 (recover ps) 1 0 0) (fx= (get-at a (K)) 6) (fx= (get-at (port-of c3 1 2) (K)) 0) (fx= (val ps (K)) 77)))
+         (check "snapshot cluster clean shutdown" (fx= (da/dist-alnr-shutdown c3) 5)))))
+
+;; ---------------------------------------------------------------------------
 ;; Suite Driver
 ;; ---------------------------------------------------------------------------
 
@@ -555,7 +660,7 @@
 (def- run-all ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
   (and (stop-phase exe base 1) (lost-phase exe base) (early-phase exe base) (late-phase exe base) (beside-phase exe base)
        (majority-phase exe base) (left-case exe base 3) (left-case exe base 5) (left-case exe base 6) (down-case exe base 0 3 nil) (down-case exe base 0 3 t) (down-case exe base 0 5 t) (down-case exe base 1 3 nil) (down-case exe base 1 5 nil)
-       (down-case exe base 1 5 t) (mute-phase exe base) (silent-phase exe base) (fresh-phase exe base) (legacy-phase exe base)
+       (down-case exe base 1 5 t) (mute-phase exe base) (silent-phase exe base) (fresh-phase exe base) (legacy-phase exe base) (delta-phase exe base) (frozen-phase exe base) (guard-phase exe base) (pages-phase exe base) (index-phase exe base) (several-phase exe base) (snapshot-phase exe base)
        (outside-phase exe base nil) (outside-phase exe base t) (outside-stop-phase exe base) (rules-phase)))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
