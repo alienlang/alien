@@ -10,28 +10,47 @@
     (let ((s (fxand (fx+ (fx* seed 1664525) 1013904223) 2147483647)))
       (fill (u8-vec-set out i (fx+ 1 (fxmod (fxshr s 8) 255))) (fx+ i 1) n s))))
 
-;; Compute every output address independently, with the original half-pixel rounding order.
-(def- oracle ((src u8-vec) (sw i64) (sh i64) (dw i64) (dh i64) (i i64) (out !u8-vec)) -> u8-vec
-  (if (fx>= i (fx* dw dh)) out
-    (let* ((x (fxmod i dw)) (y (fx/ i dw))
-           (sx (c/safe-floor-i64 (f64* (f64+ (f64 x) 0.5) (f64/ (f64 sw) (f64 dw))) 0 (fx- sw 1)))
-           (sy (c/safe-floor-i64 (f64* (f64+ (f64 y) 0.5) (f64/ (f64 sh) (f64 dh))) 0 (fx- sh 1))))
-      (oracle src sw sh dw dh (fx+ i 1) (u8-vec-set out i (u8-vec-ref src (fx+ (fx* sy sw) sx)))))))
+;; Use floor((index + 0.5) * (source / destination)) in binary64, as nearest resize does.
+;; The coordinates are nonnegative, so truncation is floor; no library LUT or rounding helper is needed.
+(def- coordinate ((i i64) (ratio f64)) -> i64
+  (f64->int (f64* (f64+ (f64 i) 0.5) ratio)))
 
-;; Check every byte, sequential and parallel, rather than only a digest or mutual parity.
+;; Compute each expected pixel directly, never copying a previously resized row.
+(def- oracle-row ((src u8-vec) (so i64) (ratio f64) (dw i64) (x i64) (di i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= x dw) out
+    (oracle-row src so ratio dw (fx+ x 1) (fx+ di 1)
+      (u8-vec-set out di (u8-vec-ref src (fx+ so (coordinate x ratio)))))))
+
+;; Traverse the entire result independently of strips. A one-column source makes each output row constant.
+(def- oracle ((src u8-vec) (sw i64) (dw i64) (dh i64) (rx f64) (ry f64) (y i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= y dh) out
+    (let* ((sy (coordinate y ry)) (di (fx* y dw))
+           ((row !u8-vec) (if (fx= sw 1) (u8-vec-fill out di dw (u8-vec-ref src sy))
+                            (oracle-row src (fx* sy sw) rx dw 0 di out))))
+      (oracle src sw dw dh rx ry (fx+ y 1) row))))
+
+;; Report the failing shape and dispatch mode so a single bad pixel is actionable.
+(def- check-result ((g c/GrayImg) (expected c/GrayImg) (source c/GrayImg) (par-p bool)) -> bool
+  (if (and (fx= (c/grayimg-w g) (c/grayimg-w expected)) (fx= (c/grayimg-h g) (c/grayimg-h expected))
+           (equal (c/grayimg-data g) (c/grayimg-data expected))) t
+    (error (cat "nearest " (if par-p "parallel" "serial") " mismatch at "
+             (str (c/grayimg-w source)) "x" (str (c/grayimg-h source)) " -> "
+             (str (c/grayimg-w expected)) "x" (str (c/grayimg-h expected))))))
+
+;; Check every byte in each mode against the oracle; agreement between the modes alone is insufficient.
 (def- check ((sw i64) (sh i64) (dw i64) (dh i64)) -> bool
   (let* ((src (fill (u8-vec-make (fx* sw sh) 0) 0 (fx* sw sh) (fx+ sw sh)))
          (g (c/make-grayimg sw sh src))
-         (expected (oracle src sw sh dw dh 0 (u8-vec-make (fx* dw dh) 0)))
-         (lim (c/vision-default-limits)))
+         (lim (c/vision-limits 32768 32768 16777216 256))
+         (expected (c/make-grayimg dw dh
+                     (oracle src sw dw dh (f64/ (f64 sw) (f64 dw)) (f64/ (f64 sh) (f64 dh))
+                       0 (u8-vec-make (fx* dw dh) 0)))))
     (match (vg/vision-resize-opts g dw dh 'nearest lim)
       ((r/Err e) (error e))
-      ((r/Ok a)
-       (match (vg/vision-resize-par-opts g dw dh 'nearest lim)
-         ((r/Err e) (error e))
-         ((r/Ok b)
-          (if (and (equal expected (c/grayimg-data a)) (equal expected (c/grayimg-data b))) t
-            (error "nearest repeat bytes differ from independent oracle"))))))))
+      ((r/Ok a) (check-result a expected g nil)))
+    (match (vg/vision-resize-par-opts g dw dh 'nearest lim)
+      ((r/Err e) (error e))
+      ((r/Ok b) (check-result b expected g t)))))
 
 ;; Walk threshold, rounding, thin-image, long-run and parallel split shapes.
 (def- checks ((shapes (list (tuple i64 i64 i64 i64)))) -> bool
@@ -46,10 +65,33 @@
          (good (c/make-grayimg 2 2 (u8-vec-make 4 173)))
          (lim (c/vision-default-limits)))
     (if (and (equal (vg/vision-resize bad 128 0 'nearest) (c/vision-check-gray bad lim))
-             (equal (vg/vision-resize good 128 0 'nearest) (c/vision-check-gray-dims 128 0 lim))) t
+             (equal (vg/vision-resize-par bad 128 0 'nearest) (c/vision-check-gray bad lim))
+             (equal (vg/vision-resize good 128 0 'nearest) (c/vision-check-gray-dims 128 0 lim))
+             (equal (vg/vision-resize-par good 128 0 'nearest) (c/vision-check-gray-dims 128 0 lim))) t
       (error "nearest resize validation order changed"))))
 
-;; One-channel nearest is the only new path; pin both eligibility boundaries and strip edges.
+;; Exercise both copies of the split decision, with repeats and without repeats.
+(def parallel-cases () -> str
+  ;; One short axis fails each split guard in turn. The exact boundaries pass, and odd heights
+  ;; exercise ragged strips. Source rows differ, and sh=3 makes many runs cross strip edges.
+  (checks (list (vec 17 3 1058 31) (vec 17 3 1023 32) (vec 17 3 1024 32) (vec 17 3 993 33)
+                (vec 17 3 8191 256) (vec 17 3 8192 256) (vec 17 3 8192 257)
+                (vec 17 31 1058 31) (vec 17 32 1023 32) (vec 17 32 1024 32) (vec 17 33 993 33)
+                (vec 17 256 8191 256) (vec 17 256 8192 256) (vec 17 257 8192 257)))
+  "VISION_GEOM_STRIPS_OK")
+
+;; A resize-only entry for clock-free call-count probes; check pixels separately above.
+;; Construct known-safe limits directly to leave room in the 25-function profile.
+(def dispatch-case ((sw i64) (sh i64) (dw i64) (dh i64) (par-p bool)) -> i64
+  (let* ((g (c/make-grayimg sw sh (u8-vec-make (fx* sw sh) 137)))
+         (lim (c/make-visionlimits 32768 32768 16777216 256))
+         (ans (if par-p (vg/vision-resize-par-opts g dw dh 'nearest lim)
+                       (vg/vision-resize-opts g dw dh 'nearest lim))))
+    (match ans
+      ((r/Err e) (error e))
+      ((r/Ok out) (u8-vec-len (c/grayimg-data out))))))
+
+;; Check pixel correctness around reuse eligibility and at the supported axis extremes.
 (def main () -> str
   (checks (list (vec 16 16 32 32) (vec 17 13 127 29) (vec 17 13 128 29)
                 (vec 17 13 129 29) (vec 19 17 193 37) (vec 19 17 193 18)
@@ -59,6 +101,11 @@
                 (vec 65 67 257 259) (vec 65 67 1025 515) (vec 65 67 2048 1025)
                 (vec 17 3 129 4097) (vec 17 4097 129 4099)
                 (vec 64 128 127 160) (vec 64 128 128 159) (vec 64 128 128 160)
-                (vec 64 128 128 161) (vec 64 128 129 160) (vec 32 4095 128 4096)))
+                (vec 64 128 128 161) (vec 64 128 129 160) (vec 32 4095 128 4096)
+                ;; Max width on copy and gather, plus a non-identity horizontal LUT.
+                (vec 32768 1 32768 2) (vec 17011 2 32767 3) (vec 32768 1 32768 1)
+                ;; Max height on either side of the reuse guard, including repeated strip seams.
+                ;; Multiple source columns keep late rows nonconstant and check horizontal gathers too.
+                (vec 17 26214 129 32768) (vec 17 26215 128 32768)))
   (errors)
   "VISION_GEOM_REPEAT_OK ALL_TESTS_PASSED")
