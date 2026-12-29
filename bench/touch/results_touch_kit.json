@@ -44,7 +44,7 @@
     "companion_core": {"files":["ext/touch_kit/web/touch_kit_web.mjs","ext/touch_kit/web/touch_kit.css"],"touch_kit_web_mjs_raw_bytes":28064,"touch_kit_web_mjs_gz9_bytes":9688,"touch_kit_css_raw_bytes":1256,"touch_kit_css_gz9_bytes":523,"raw_bytes":29320,"gz9_bytes":10211,"budget_raw_bytes":30720,"budget_gz9_bytes":10240,"static_scroll_import":false,"within_budget":true},
     "companion_scroll_opt_in": {"files":["ext/touch_kit/web/touch_kit_scroll.mjs"],"raw_bytes":12030,"gz9_bytes":3353,"budget_raw_bytes":12288,"budget_gz9_bytes":3584,"within_budget":true}
   },
-  "showcase_gif": {"path":"docs/assets/touch-kit-showcase.gif","width":640,"height":480,"frames":12,"bytes":247074,"max_bytes":512000,"live_executed":true},
+  "showcase_gif": {"path":"docs/assets/touch-kit-showcase.gif","width":640,"height":480,"frames":12,"bytes":247070,"max_bytes":512000,"live_executed":true},
   "lean_proofs": {"extracted_roots":18,"public_theorems":22,"total_theorems":101,"wcag_contrast_error_lt_4_proved":true,"sorry_count":0,"axiom_count":0},
   "mobile_safari_ios_simulator": {"status":"PASS","device":"iPhone 17 Pro (iOS 26.2 Simulator, 1206x2622 portrait)","verified":"All Wasm32 + ESM + bundled PNG card assets loaded 200 OK, clean Light theme virtual grid, buttons, circular avatars, and SVG bottom tab bar rendered with zero horizontal overflow or clipping."}
 }

@@ -131,7 +131,7 @@
 (def- ready ((s (ptr Host mut))) -> i64
   (if (= (field-get Host anim_next_gen s) 0) (e_anim_init (call-leaf physics s) 7192))
   (return (call-leaf physics s)))
-;; Starts the clock for a new animation. AM_ANIM_INVALID_HANDLE, as a word 65535, if there is none: the animation is taken back.
+;; Starts the clock for a new animation. The invalid handle, as a word 65535, if there is none: the animation is taken back.
 (def- run-handle ((s (ptr Host mut)) (h i64)) -> i64
   (let* ((c i64 (call-leaf host-hold s)) (rc i64 (call-leaf start-link s)))
     (if (!= rc 0) (progn (e_anim_cancel (call-leaf physics s) 7192 h) (call-leaf record-slot s h 3)))

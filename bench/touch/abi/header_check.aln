@@ -720,11 +720,8 @@
                            "16 | float radius" "20 | float opacity") "AmHeroRect" t)
                    (record-ok d (record-key "ext/touch/core/am_anim.h" "AmAnimOut") 12
                      (list "8 | int32_t value") "AmAnimOut" t)
-                   (enum-ok e "AM_SPRING_SNAPPY" 0 t) (enum-ok e "AM_ANIM_FMT_Q4" 0 t)
-                   (enum-ok e "AM_ANIM_PROP_TRANSLATE_Y_Q4" 25 t) (enum-ok e "AM_ANIM_PROP_SCROLL_Y_Q4" 31 t)
-                   (macros-ok m (list "#define AM_ANIM_MAX_SLOTS 64U" "#define AM_ANIM_DECEL_FAST 0.990"
-                     "#define AM_ANIM_DECEL_NORMAL 0.998" "#define AM_ANIM_HERO_POS_EPS 0.001"
-                     "#define AM_ANIM_HERO_VEL_EPS 0.001") t)
+                   (enum-ok e "AM_ANIM_FMT_Q4" 0 t)
+                   (macros-ok m (list "#define AM_ANIM_MAX_SLOTS 64U") t)
                    (fns-ok ast protos m t))))))))
 
   ;; Public entry points validate the exact caller driver; suites use inspect-* after resolving once.

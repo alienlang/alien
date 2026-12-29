@@ -146,7 +146,8 @@ Where the parts meet, each with a test in `joint_probe.aln` and a planted fault:
   starts below the bar and scrolls. It used to stay under the bar.
 - **Failures:** an exception from an effect handler answers `AM_ERR_DISPATCH_FAILED`, and a presentation that throws fails its turn. Both ended the
   process. A sheet that had to wait and then throws counts as swiped away. Without memory an operation answers `AM_ERR_OOM` with the tree unchanged, and init answers nil.
-- **Threads:** off the main thread a viewport answers `AM_ERR_THREAD`, and callbacks do nothing. A physics start gives `AM_ANIM_INVALID_HANDLE`
+- **Threads:** off the main thread a viewport answers `AM_ERR_THREAD`, and callbacks do nothing. A physics start gives an invalid handle
+  (slot 0xFFFF, generation 0, as a word 65535)
   there, and the other physics methods change nothing. The first answer to an effect counts.
 - **Tree:** invalid places, cycles, a child that has a parent or is the root, and a hosted view that contains its node are refused.
 - **Sharing:** the share sheet comes up on top of what the controller shows. If it does not come up, the effect fails at once with -31. It used

@@ -23,6 +23,38 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   Public header break: `ext/touch/ios/am_ios_reconciler.h` dropped the transitive `#include "../core/am_primitives.h"`.
   Callers naming `AmPrimSection` or `AmPrimPinned` must now `#include "../core/am_primitives.h"` directly.
   `am_ios_host_sticky_header` now takes `const void *` sections and `void *` output; typed function pointers must update.
+- **Touch `am_anim.h` keeps only what sibling hosts need:** the header still declares the six shared records
+  (`AmAnimEngine`, `AmAnimHandle`, `AmSpringConfig`, `AmDecayConfig`, `AmHeroRect`, `AmAnimOut`), the 20 entry
+  points, `AM_ANIM_MAX_SLOTS`, `AM_ANIM_INVALID_SLOT`, the default rest epsilons and the Q4/Q8 formats.
+  What each check covers, and what it does not see:
+  - `tests/touch/unit/test_touch_anim.aln` compares the return types and pointer parameter types of the 20 exported
+    functions against the first textual declaration in `ext/touch/core/am_anim.h` across all 8 targets at `-O2`/`-Os`;
+    it drops ALL non-pointer parameter types (not only integer width and signedness; pre-existing parser quirk at line 287)
+    and target-specific preprocessor branches (the only one today is the `__wasm32__` `AmAnimHandle` typedef, which this
+    text comparison does not expand per target).
+  - `tests/touch/touch_test_abi.c` (`_Static_assert` function/field-type checks) pins exact C function and struct field
+    types on compiled targets, EXCEPT the underlying scalar type of the Wasm `AmAnimHandle` typedef: on `__wasm32__`
+    only `sizeof(AmAnimHandle) == 8` is pinned independently, and both the header declarations and the checks spell the
+    type as `AmAnimHandle`, so changing `int64_t` to `double` still passes with size 8.
+  - `bench/touch/abi/header_check.aln` (`bench_abi.aln --fast`) pins record sizes, checked field offsets, and field types
+    (NOT record alignment) for the 6 retained records (`AmAnimEngine`, `AmAnimHandle`, `AmSpringConfig`, `AmDecayConfig`,
+    `AmHeroRect`, `AmAnimOut`) plus `AM_ANIM_FMT_Q4` and `AM_ANIM_MAX_SLOTS`.
+  - Retained float constants (`AM_ANIM_DEFAULT_POS_EPS`, `AM_ANIM_DEFAULT_VEL_EPS`) are NOT checked against
+    `ext/touch/core/am_anim_abi.als`.
+  Removed pins and their replacements:
+  - `AM_ANIM_DECEL_NORMAL` (0.998): pass 0.998 to `am_anim_s_decay_default`; the engine default stays 0.998.
+  - `AM_ANIM_DECEL_FAST` (0.990): dropped, not in `am_anim_abi.als`; pass 0.990 explicitly where needed.
+  - `AM_ANIM_RUBBER_COEFF` (0.55): pass 0.55 explicitly; `am_anim_s_decay_default` still seeds dim 400.0 and coeff 0.55.
+  - `AM_ANIM_HERO_POS_EPS` and `AM_ANIM_HERO_VEL_EPS` (0.001): hero eps defaults to 0.001 when zero; the
+    default rest epsilons 0.01 stay in the header.
+  - `AM_ANIM_INVALID_HANDLE`: use slot `AM_ANIM_INVALID_SLOT` (0xFFFF) with generation 0, as a word 65535; a failed
+    start returns 65535.
+  - `AmSpringPreset` (`AM_SPRING_SNAPPY/BOUNCY/GENTLE/STIFF` 0..3): pass preset numbers 0..3 to
+    `am_anim_s_spring_preset`; preset stiffness and damping live in the `PRESETS` table of `am_anim_abi.als`.
+  - `AmAnimPropKind` (5, 8, 23, 24, 25, 26, 30, 31, 32): pass raw `prop_kind` numbers. Shared IDs 5, 8, 23, 24, 25
+    and 26 match the same-valued `AM_PROP_*` entries of `am_protocol.h`, but animation-only 30 (scroll X), 31
+    (scroll Y) and 32 (hero progress) do NOT live there (`am_protocol.h` has `AM_PROP_INPUT_TYPE`, `AM_PROP_RETURN_KEY`
+    and `AM_PROP_FOCUSED` at those numbers).
 - The iOS leaf XCFramework now stages Typed Alien-S compiler declarations alongside its source-build C boundary.
   The staged core and iOS headers can be included together in either order. The public UIKit and reconciler headers are unchanged.
 - **Per-module compiler build:** Declare the AArch64 ACR object writers' `!try` effects so `compiler-fast` can compile them.

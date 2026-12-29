@@ -186,7 +186,8 @@ The UIKit host behind `AMUIKitViewController` is written in Typed Alien-S. Your 
 - **Hosted views:** a view that you hand out for two nodes belongs to the later one, and your destroy block runs once. A
   view that contains the node which should host it is refused.
 - **Threads:** off the main thread, `sendViewportRequestReset:` answers `AM_ERR_THREAD`, and touch, edit, scroll and keyboard callbacks
-  do nothing. There, `startSpringForNodeId:` and `startHeroForNodeId:` give `AM_ANIM_INVALID_HANDLE`, and the other three physics
+  do nothing. There, `startSpringForNodeId:` and `startHeroForNodeId:` give an invalid handle (slot 0xFFFF, generation 0,
+  as a word 65535), and the other three physics
   methods change nothing and answer 0. If two threads answer the same effect, the first call counts.
 - **Categories and swizzling:** the methods are there before the `+load` of your categories and subclasses. Code that swizzles
   `AMUIKitViewController` in the `+load` of another class sends it a message first, such as `[AMUIKitViewController class]`.

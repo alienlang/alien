@@ -539,7 +539,7 @@
   ;; Hold the checked config in locals, since a claim writes to the slot, which the caller's config may overlap.
   (let ((k f64 (load-f64 c0 0)) (c f64 (load-f64 c0 8)) (m f64 (load-f64 c0 16)) (pe f64 (load-f64 c0 24))
         (ve f64 (load-f64 c0 32))
-        ;; AM_ANIM_PROP_HERO_PROGRESS_Q8 is 32, and progress is always Q8.
+        ;; Animation-only property 32 (hero progress, always Q8; not in am_protocol.h).
         (h i64 (call-leaf claim eng node_id 32 1 3 progress vel target)))
     (if (= h 65535) (return h))
     (call-leaf keep eng h from 24)
