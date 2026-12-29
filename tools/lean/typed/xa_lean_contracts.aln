@@ -476,7 +476,9 @@
         (xal-contract-prop-and-list (cdr args) (xal-vt-add-nz-from-pred (car args) vt) tsigs tenv (cons p acc))))))
 
 ;; Emits contract `and` via nested dependent `if _h : ... then ... else False` when later clauses call typed functions.
-(def xal-contract-prop-and-dep (args0 vt tsigs tenv)
+(def xal-contract-prop-and-dep (args vt tsigs tenv)
+  (xal-contract-prop-and-dep-from args (xal-and-flats args vt tsigs tenv) vt tsigs tenv))
+(def- xal-contract-prop-and-dep-from (args0 flats vt tsigs tenv)
   (let ((args (xal-and-splice args0 vt)))
     (cond
       ((null args) "True")
@@ -486,10 +488,10 @@
          (if (null p1)
            nil
            (let* ((vt1 (xal-vt-add-nz-from-pred (car args) vt))
-                  (p2 (xal-contract-prop-and-dep (cdr args) vt1 tsigs tenv)))
+                  (p2 (xal-contract-prop-and-dep-from (cdr args) (cdr flats) vt1 tsigs tenv)))
              (cond
                ((null p2) nil)
-               ((xal-and-flat-first-p args vt tsigs tenv)
+               ((car flats)
                 (cat "(" p1 " ∧ " p2 ")"))
                (t (cat "(if _h : " p1 " then " p2 " else False)"))))))))))
 

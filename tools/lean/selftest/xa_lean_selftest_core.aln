@@ -2425,7 +2425,20 @@
          (size "(def c ((v u8-vec)) -> bool (and (> (u8-vec-len v) 1) (> (u8-vec-len (vec-tail v)) 0)))")
          (sized (after size "c"))
          (call (after "(def g ((x i64)) -> bool (> x 3)) (def e ((x i64)) -> bool (and (and (> x 0) (< x 9)) (g x)))" "e"))
-         (order-ok (and (dep-p call) (xal-str-contains-p call " && ") (fx> (len alone) 0) (not (dep-p alone)) (equal (after (cat needs " " linked) "b") alone) (dep-p nested) (xal-str-contains-p nested " && ")
+         ;; Each operand is decided on its own: w is needed two places further on, so its operand is an `if`; u is not, so its operand
+         ;; is joined flat, although both hold the same proof.
+         (pick (lambda (and-e) (after (cat "(def p ((v u8-vec) (w u8-vec) (u u8-vec)) -> bool " and-e ")") "p")))
+         (gives (lambda (x k) (cat "(> (u8-vec-len " x ") (+ (u8-vec-ref (vec-tail v) 0) " k ")) ")))
+         (needs-w (cat "(and (> (u8-vec-len v) 1) " (gives "w" "1") (gives "u" "1") "(> (u8-vec-len v) 0) (= (u8-vec-ref w 0) 0) (= (u8-vec-ref (vec-tail v) 0) 0))"))
+         (in-order-p (lambda (s a b c)
+                       (let* ((i (string-find s a 0)) (j (string-find s b 0)) (k (string-find s c 0)))
+                         (and (fx>= i 0) (fx> j i) (fx> k j) (fx< (string-find s c (fx+ k 1)) 0)))))
+         (pick-ok (and (in-order-p (pick needs-w) "(if _h : (aU8VecLenTyped __xal_var_w)" "((decide ((aU8VecLenTyped __xal_var_u)" " && ")
+                       (in-order-p (pick (cat "(requires " needs-w ") t")) "(if _h : (aU8VecLenTyped __xal_var_w)" "((aU8VecLenTyped __xal_var_u)" " ∧ ")
+                       ;; Two operands give the fact, so neither is needed.
+                       (in-order-p (pick (cat "(and (> (u8-vec-len v) 1) " (gives "w" "1") (gives "w" "2") "(= (u8-vec-ref w 0) 0) (= (u8-vec-ref (vec-tail v) 0) 0))"))
+                         "(if _h : (aU8VecLenTyped __xal_var_v)" "((decide ((aU8VecLenTyped __xal_var_w)" "((decide ((aU8VecLenTyped __xal_var_w) > ((aU8VecRefTyped (aVecTailChecked __xal_var_v) 0) + 2")))
+         (order-ok (and pick-ok (dep-p call) (xal-str-contains-p call " && ") (fx> (len alone) 0) (not (dep-p alone)) (equal (after (cat needs " " linked) "b") alone) (dep-p nested) (xal-str-contains-p nested " && ")
                         (fx> (len sized) 0) (not (dep-p sized)) (equal (after (cat needs " " size) "c") sized)))
          ;; A law and a top-level form are asked in both forms too.
          (lawf (cat "(def g ((x i64)) -> i64 x) (law l (i) (if (and (>= i 0) (< i 2) (= (u8-vec-ref (u8-vec-make 2 0) i) 0)) 1 1) 1)"))

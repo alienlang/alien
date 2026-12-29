@@ -1971,20 +1971,56 @@
   (or (xal-expr-has-tsigs-call-p (cdr args) tsigs)
       (and (not (null (get vt 22))) (xal-checked-op-p (cdr args)))))
 
-;; With the facts of operands, is the first one still joined flat? As a hypothesis, an operand that holds a proof keeps the
-;; tactics from rewriting what this proof is about. So it is one only when the operands after it need its facts.
-(def xal-and-flat-first-p (args vt tsigs tenv)
-  (and (not (null (get vt 22))) (xal-checked-op-p (list (car args))) (not (xal-expr-has-tsigs-call-p (cdr args) tsigs))
-       (car (xal-check-i64vec-reqs (cdr args) vt "" (xal-tenv-vmap tenv)))))
-
 ;; With the facts of operands, (and (and a b) c) is (and a b c), so that each operand is a hypothesis of its own.
 (def xal-and-splice (args vt)
   (if (and (not (null (get vt 22))) (pairp (car args)) (eq (car (car args)) 'and) (xal-proper-list-p (car args)))
     (xal-and-splice (xal-append-fast (cdr (car args)) (cdr args)) vt)
     args))
 
+;; With the facts of operands, which ones are still joined flat? As a hypothesis, an operand that holds a proof keeps the tactics
+;; from rewriting what this proof is about. So it is one only when the operands after it need its facts. The answers stand in the
+;; order of the spliced operands, and nil means that none is flat.
+(def xal-and-flats (args vt tsigs tenv)
+  (if (null (get vt 22)) nil (xal-and-flats-back (xal-and-walk args vt vt nil) nil t nil nil tsigs (xal-tenv-vmap tenv))))
+
+;; The spliced operands, last one first, each as #(operand facts few holds-proof). facts are those of all operands before it, and few
+;; those of the ones before it that hold no proof.
+(def- xal-and-walk (args0 vt few acc)
+  (let ((args (xal-and-splice args0 vt)))
+    (if (null args)
+      acc
+      (let* ((e (car args)) (proof (xal-checked-op-p (list e))))
+        (xal-and-walk (cdr args) (xal-vt-add-nz-from-pred e vt) (if proof few (xal-vt-add-nz-from-pred e few))
+          (cons (vec e vt few proof) acc))))))
+
+;; Goes from the last operand to the first. rest are those after the operand, each as #(operand facts admitted), where admitted says
+;; whether the bounds check admits it and all after it. few-ok says so of rest with the few facts alone: then no operand that holds a
+;; proof is needed, since a fact more never makes the check fail. call: does one of rest call a typed function?
+(def- xal-and-flats-back (rev rest few-ok call flats tsigs vmap)
+  (if (null rev)
+    flats
+    (let* ((x (car rev))
+           (e (at x 0))
+           (vt (at x 1))
+           (flat (and (at x 3) (not call) (or few-ok (xal-and-rest-ok-p rest vt vmap))))
+           (few-ok1 (and few-ok (car (xal-check-i64vec-expr e (at x 2) "" vmap))))
+           (ok (or few-ok1 (and (or (null rest) (at (car rest) 2)) (car (xal-check-i64vec-expr e vt "" vmap))))))
+      (xal-and-flats-back (cdr rev) (cons (vec e vt ok) rest) few-ok1 (or call (xal-expr-has-tsigs-call-p (list e) tsigs))
+        (cons flat flats) tsigs vmap))))
+
+;; Does the bounds check admit the operands rest with the facts vt, which lack those of the operand before them? As soon as vt is what
+;; the first of them has anyway, its answer is known. For an operand that adds no fact that is so at once.
+(def- xal-and-rest-ok-p (rest vt vmap)
+  (cond
+    ((null rest) t)
+    ((equal vt (at (car rest) 1)) (at (car rest) 2))
+    ((not (car (xal-check-i64vec-expr (at (car rest) 0) vt "" vmap))) nil)
+    (t (xal-and-rest-ok-p (cdr rest) (xal-vt-add-nz-from-pred (at (car rest) 0) vt) vmap))))
+
 ;; Emits short-circuiting `and` via nested dependent `if _h :` expressions so later clauses receive earlier refinements.
-(def xal-typed-and-dep (args0 vt tsigs tenv)
+(def xal-typed-and-dep (args vt tsigs tenv)
+  (xal-typed-and-dep-from args (xal-and-flats args vt tsigs tenv) vt tsigs tenv))
+(def- xal-typed-and-dep-from (args0 flats vt tsigs tenv)
   (let ((args (xal-and-splice args0 vt)))
     (cond
       ((null args) (cons 'bool "true"))
@@ -1994,12 +2030,12 @@
            r
            nil)))
       (t
-       (let* ((flat (xal-and-flat-first-p args vt tsigs tenv))
+       (let* ((flat (car flats))
               (r1 (xal-typed-expr (car args) vt tsigs tenv (not flat) 'bool)))
          (if (not (xal-boolish-p r1))
            nil
            (let* ((vt1 (xal-vt-add-nz-from-pred (car args) vt))
-                  (r2 (xal-typed-and-dep (cdr args) vt1 tsigs tenv)))
+                  (r2 (xal-typed-and-dep-from (cdr args) (cdr flats) vt1 tsigs tenv)))
              (cond
                ((null r2) nil)
                (flat
