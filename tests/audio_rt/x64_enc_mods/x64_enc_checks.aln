@@ -1,0 +1,60 @@
+;;; tests/audio_rt/x64_enc_mods/x64_enc_checks.aln -- shared check helpers for x64_enc_test.aln.
+
+(module x64_enc_mods.x64_enc_checks
+  (import result :as res)
+  (import audio_rt.x64_enc :as enc)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_elf :as oe)
+  (import compiler.check_helpers :only (bytes-of fields= must-ok))
+  (export check-insn check-rip-insn check-reject with-dec-one check-dec-ok check-mem exact-bytes)
+
+  ;; Decode `bs` in direct mode and run `f` only when the span holds exactly one instruction.
+  (def- with-one-insn ((bs str) (f (fn (dec/DecInsn) bool))) -> bool
+    (must-ok (dec/decode-span bs 0 (len bs) (dec/MODE-DIRECT))
+             (lambda ((insns (list dec/DecInsn))) -> bool
+               (and (fx= (len insns) 1) (funcall f (car insns))))))
+  ;; Finalize a single-instruction `X64Buf` and verify exact bytes + clean `MODE-DIRECT` decode.
+  (def check-insn ((b enc/X64Buf) (want (list i64)) (want-op i64)) -> bool
+    (let ((bs (car (enc/buf-finish b 0))))
+      (and (equal bs (bytes-of want))
+           (with-one-insn bs (lambda ((ins dec/DecInsn)) -> bool
+                               (fields= ((dec/decinsn-op ins) want-op) ((dec/decinsn-len ins) (len want))))))))
+  ;; Finalize a RIP-relative instruction and verify exact bytes, exact reloc offset/addend, and decode.
+  (def check-rip-insn ((b enc/X64Buf) (want (list i64)) (want-off i64) (want-addend i64) (want-sym str)) -> bool
+    (let* ((fin (enc/buf-finish b 0)) (bs (car fin)) (rels (cdr fin)))
+      (and (equal bs (bytes-of want))
+           ;; The length row comes first, so the short-circuiting table never touches `(car rels)` on a bad count.
+           (fields= ((len rels) 1) ((oe/objreloc-offset (car rels)) want-off)
+                    ((oe/objreloc-rtype (car rels)) (oe/R-X86-64-PC32))
+                    ((oe/objreloc-addend (car rels)) want-addend))
+           (equal (oe/objreloc-sym (car rels)) want-sym)
+           (with-one-insn bs (lambda ((ins dec/DecInsn)) -> bool
+                               (fields= ((dec/decinsn-mem-base ins) -2) ((dec/decinsn-disp-off ins) want-off)))))))
+  ;; Verify raw byte sequence `xs` is REJECTED by `decode-span` under `mode`.
+  (def check-reject ((xs (list i64)) (mode i64)) -> bool
+    (res/err-p (dec/decode-span (bytes-of xs) 0 (len xs) mode)))
+  ;; Decode one raw instruction with `decode-one` and run `f` on it, failing the check on Err.
+  (def with-dec-one ((xs (list i64)) (mode i64) (f (fn (dec/DecInsn) bool))) -> bool
+    (must-ok (dec/decode-one (bytes-of xs) 0 (len xs) mode) f))
+  ;; 6. VEX memory-operand encoder + decoder round-trip (`[rsp+d]`, `[r12+0]`, `[r13+0]`, `[rip+sym]`).
+  (def check-dec-ok ((b enc/X64Buf) (want-op i64) (want-w i64) (want-base i64) (want-disp i64)) -> bool
+    (let ((code (car (enc/buf-finish b 0))))
+      (must-ok (dec/decode-one code 0 (len code) (dec/MODE-DIRECT))
+               (lambda ((ins dec/DecInsn)) -> bool
+                 (and (fields= ((dec/decinsn-len ins) (len code)) ((dec/decinsn-op ins) want-op)
+                               ((dec/decinsn-width ins) want-w))
+                      (dec/decinsn-has-mem ins)
+                      (fields= ((dec/decinsn-mem-base ins) want-base)
+                               ((dec/decinsn-mem-disp ins) want-disp)))))))
+  ;; Verify the exact bytes of one memory instruction and the operand that the decoder reads from them.
+  (def check-mem ((b enc/X64Buf) (want (list i64)) (base i64) (idx i64) (scale i64) (disp i64)) -> bool
+    (let ((bs (car (enc/buf-finish b 0))))
+      (and (equal bs (bytes-of want))
+           (with-one-insn bs (lambda ((ins dec/DecInsn)) -> bool
+                               (fields= ((dec/decinsn-len ins) (len want)) ((dec/decinsn-mem-base ins) base)
+                                        ((dec/decinsn-mem-idx ins) idx) ((dec/decinsn-mem-scale ins) scale)
+                                        ((dec/decinsn-mem-disp ins) disp)))))))
+  ;; Compare the full instruction against Intel SDM Vol. 2 encodings, independently of the decoder.
+  (def exact-bytes ((insn enc/X64Buf) (want (list i64))) -> bool
+    (equal (car (enc/buf-finish insn 0)) (bytes-of want)))
+)

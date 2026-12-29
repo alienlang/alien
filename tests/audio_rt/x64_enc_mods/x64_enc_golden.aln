@@ -1,0 +1,92 @@
+;;; tests/audio_rt/x64_enc_mods/x64_enc_golden.aln -- GPR/VEX golden bytes and RIP relocs for x64_enc_test.aln.
+
+(module x64_enc_mods.x64_enc_golden
+  (import audio_rt.x64_enc :as enc)
+  (import audio_rt.x64_dec :as dec)
+  (import x64_enc_mods.x64_enc_checks :only (check-insn check-rip-insn))
+  (export t-gpr-golden t-vex-golden t-rip-relocs t-enc-vex-extra)
+
+  ;; 1. Golden bytes for `r12` SIB, `r13` disp8=0, `movabs`, `bsr`, `setcc`, `movzx`, `movsx`.
+  (def t-gpr-golden () -> bool
+    (and
+      ;; `mov eax, [r12]` -> 41 8b 04 24
+      (check-insn (enc/x-mov-rm (enc/buf-new) 0 (enc/RAX) (enc/R12) 0) (list 65 139 4 36) (dec/OP-MOV))
+      ;; `mov eax, [r12 + 16]` -> 41 8b 44 24 10
+      (check-insn (enc/x-mov-rm (enc/buf-new) 0 (enc/RAX) (enc/R12) 16) (list 65 139 68 36 16) (dec/OP-MOV))
+      ;; `mov eax, [r13]` -> 41 8b 45 00 (disp8=0!)
+      (check-insn (enc/x-mov-rm (enc/buf-new) 0 (enc/RAX) (enc/R13) 0) (list 65 139 69 0) (dec/OP-MOV))
+      ;; `mov rax, [r13 + 8]` -> 49 8b 45 08
+      (check-insn (enc/x-mov-rm (enc/buf-new) 1 (enc/RAX) (enc/R13) 8) (list 73 139 69 8) (dec/OP-MOV))
+      ;; `movabs rax, 0x1122334455667788` -> 48 b8 88 77 66 55 44 33 22 11
+      (check-insn (enc/x-movabs (enc/buf-new) (enc/RAX) 1432778632 287454020)
+                  (list 72 184 136 119 102 85 68 51 34 17) (dec/OP-MOVABS))
+      ;; `bsr rax, rcx` -> 48 0f bd c1
+      (check-insn (enc/x-bsr (enc/buf-new) 1 (enc/RAX) (enc/RCX)) (list 72 15 189 193) (dec/OP-BSR))
+      ;; `setl al` -> 0f 9c c0
+      (check-insn (enc/x-setcc (enc/buf-new) (enc/CC-L) (enc/RAX)) (list 15 156 192) (dec/OP-SETCC))
+      ;; `movzx rax, al` -> 48 0f b6 c0
+      (check-insn (enc/x-movzx-r64-r8 (enc/buf-new) (enc/RAX) (enc/RAX)) (list 72 15 182 192) (dec/OP-MOVZX))
+      ;; `movsx rax, ax` -> 48 0f bf c0
+      (check-insn (enc/x-movsx-r64-r16 (enc/buf-new) (enc/RAX) (enc/RAX)) (list 72 15 191 192) (dec/OP-MOVSX))))
+  ;; 2. Golden bytes for 2-byte VEX, `xmm8..15` 3-byte VEX, FMA3, AVX2 broadcasts/extracts/inserts, MXCSR, `vzeroupper`.
+  (def t-vex-golden () -> bool
+    (and
+      ;; `vaddps xmm8, xmm9, xmm10` -> c4 41 30 58 c2 (3-byte VEX!)
+      (check-insn (enc/x-vfp-rr (enc/buf-new) 0 88 8 9 10) (list 196 65 48 88 194) (dec/OP-VFP))
+      ;; `vaddps xmm0, xmm1, xmm2` -> c5 f0 58 c2 (compact 2-byte VEX!)
+      (check-insn (enc/x-vfp-rr (enc/buf-new) 0 88 0 1 2) (list 197 240 88 194) (dec/OP-VFP))
+      ;; `vfmadd231ps xmm4, xmm5, xmm6` -> c4 e2 51 b8 e6
+      (check-insn (enc/x-vfma-rr (enc/buf-new) 184 4 5 6) (list 196 226 81 184 230) (dec/OP-VFMA))
+      ;; `vfmadd231ss xmm11, xmm12, xmm13` -> c4 42 19 b9 dd
+      (check-insn (enc/x-vfma-rr (enc/buf-new) 185 11 12 13) (list 196 66 25 185 221) (dec/OP-VFMA))
+      ;; `vpblendvb xmm4, xmm5, xmm6, xmm7` -> c4 e3 51 4c e6 70
+      (check-insn (enc/x-vpblendvb-rr (enc/buf-new) 4 5 6 7) (list 196 227 81 76 230 112) (dec/OP-VBLEND))
+      ;; `vpsrad xmm4, xmm5, 31` -> c5 d9 72 e5 1f
+      (check-insn (enc/x-vpsrad-ri (enc/buf-new) 4 5 31) (list 197 217 114 229 31) (dec/OP-VINT))
+      ;; `vpextrw eax, xmm8, 5` -> c4 c1 79 c5 c0 05
+      (check-insn (enc/x-vpextrw (enc/buf-new) (enc/RAX) 8 5) (list 196 193 121 197 192 5) (dec/OP-VSHUF))
+      ;; `vpextrd eax, xmm9, 3` -> c4 63 79 16 c8 03
+      (check-insn (enc/x-vpextrd (enc/buf-new) (enc/RAX) 9 3) (list 196 99 121 22 200 3) (dec/OP-VSHUF))
+      ;; `vpextrq rax, xmm10, 1` -> c4 63 f9 16 d0 01
+      (check-insn (enc/x-vpextrq (enc/buf-new) (enc/RAX) 10 1) (list 196 99 249 22 208 1) (dec/OP-VSHUF))
+      ;; `vpinsrw xmm4, xmm5, eax, 6` -> c5 d1 c4 e0 06
+      (check-insn (enc/x-vpinsrw (enc/buf-new) 4 5 (enc/RAX) 6) (list 197 209 196 224 6) (dec/OP-VSHUF))
+      ;; `vpinsrd xmm4, xmm5, eax, 2` -> c4 e3 51 22 e0 02
+      (check-insn (enc/x-vpinsrd (enc/buf-new) 4 5 (enc/RAX) 2) (list 196 227 81 34 224 2) (dec/OP-VSHUF))
+      ;; `vpinsrq xmm4, xmm5, rax, 1` -> c4 e3 d1 22 e0 01
+      (check-insn (enc/x-vpinsrq (enc/buf-new) 4 5 (enc/RAX) 1) (list 196 227 209 34 224 1) (dec/OP-VSHUF))
+      ;; `vbroadcastss xmm4, xmm0` -> c4 e2 79 18 e0
+      (check-insn (enc/x-vbroadcastss (enc/buf-new) 4 0) (list 196 226 121 24 224) (dec/OP-VSHUF))
+      ;; `vpbroadcastd/q/w`
+      (check-insn (enc/x-vpbroadcastd (enc/buf-new) 4 2) (list 196 226 121 88 226) (dec/OP-VSHUF))
+      (check-insn (enc/x-vpbroadcastq (enc/buf-new) 4 2) (list 196 226 121 89 226) (dec/OP-VSHUF))
+      (check-insn (enc/x-vpbroadcastw (enc/buf-new) 4 2) (list 196 226 121 121 226) (dec/OP-VSHUF))
+      ;; `vpermilps xmm0, xmm4, 3` -> c4 e3 79 04 c4 03
+      (check-insn (enc/x-vpermilps (enc/buf-new) 0 4 3) (list 196 227 121 4 196 3) (dec/OP-VSHUF))
+      ;; `vinsertps xmm4, xmm5, xmm6, 0x20` -> c4 e3 51 21 e6 20
+      (check-insn (enc/x-vinsertps (enc/buf-new) 4 5 6 32) (list 196 227 81 33 230 32) (dec/OP-VSHUF))
+      ;; `vstmxcsr [rsp + 40]` -> c5 f8 ae 5c 24 28
+      (check-insn (enc/x-vstmxcsr-m (enc/buf-new) (enc/RSP) 40) (list 197 248 174 92 36 40) (dec/OP-VSTMXCSR))
+      ;; `vzeroupper` -> c5 f8 77
+      (check-insn (enc/x-vzeroupper (enc/buf-new)) (list 197 248 119) (dec/OP-VZEROUPPER))))
+  ;; 3. Golden bytes & exact `-4` / `-5` RIP-relative relocation addends (`vcmpps`, `vblendvps`, `vpmaddwd`, `vldmxcsr`).
+  (def t-rip-relocs () -> bool
+    (and
+      ;; `vcmpps xmm2, xmm4, [rip + Lc], 0` -> c5 d8 c2 15 00 00 00 00 00, reloc @ 4, addend -5!
+      (check-rip-insn (enc/x-vcmp-rip (enc/buf-new) 0 2 4 "Lc" 0) (list 197 216 194 21 0 0 0 0 0) 4 -5 "Lc")
+      ;; `vblendvps xmm4, xmm5, [rip + Lc], xmm2` -> c4 e3 51 4a 25 00 00 00 00 20, reloc @ 5, addend -5!
+      (check-rip-insn (enc/x-vblendv-rip (enc/buf-new) nil 4 5 "Lc" 2) (list 196 227 81 74 37 0 0 0 0 32) 5 -5 "Lc")
+      ;; `vpmaddwd xmm2, xmm4, [rip + Lc]` -> c5 d9 f5 15 00 00 00 00, reloc @ 4, addend -4!
+      (check-rip-insn (enc/x-vpmaddwd-rip (enc/buf-new) 2 4 "Lc") (list 197 217 245 21 0 0 0 0) 4 -4 "Lc")
+      ;; `vldmxcsr [rip + Lc]` -> c5 f8 ae 15 00 00 00 00, reloc @ 4, addend -4!
+      (check-rip-insn (enc/x-vldmxcsr-rip (enc/buf-new) "Lc") (list 197 248 174 21 0 0 0 0) 4 -4 "Lc")))
+  ;; Golden bytes for broadcast, unpack, shuffle and sqrt forms the core table leaves thin.
+  (def t-enc-vex-extra () -> bool
+    (and
+      (check-insn (enc/x-vmovddup (enc/buf-new) 13 14) (list 196 65 123 18 238) (dec/OP-VSHUF))
+      (check-insn (enc/x-vunpckhpd (enc/buf-new) 9 10 11) (list 196 65 41 21 203) (dec/OP-VSHUF))
+      (check-insn (enc/x-vshufpd (enc/buf-new) 12 13 14 2) (list 196 65 17 198 230 2) (dec/OP-VSHUF))
+      (check-insn (enc/x-vshufps256 (enc/buf-new) 9 10 11 177) (list 196 65 44 198 203 177) (dec/OP-VSHUF))
+      (check-insn (enc/x-vsqrt-rr (enc/buf-new) 1 10 0 13) (list 196 65 121 81 213) (dec/OP-VFP))
+      (check-insn (enc/x-vsqrt-rr (enc/buf-new) 3 10 12 13) (list 196 65 27 81 213) (dec/OP-VFP))))
+)

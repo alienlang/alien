@@ -1,0 +1,127 @@
+;;; tests/audio_rt/x64_enc_mods/x64_enc_operands.aln -- decoder operand records and VEX fields for x64_enc_test.aln.
+
+(module x64_enc_mods.x64_enc_operands
+  (import audio_rt.x64_enc :as enc)
+  (import audio_rt.x64_dec :as dec)
+  (import compiler.check_helpers :only (bool-cases fields=))
+  (import x64_enc_mods.x64_enc_checks :only (exact-bytes with-dec-one))
+  (export t-dec-gpr-operands t-dec-vex-operands t-dec-memory-direction t-vex128-fields t-vex256-fields)
+
+  ;; Decoder operand records for legacy and REX GPR forms assembled by GNU as.
+  (def t-dec-gpr-operands () -> bool
+    (let ((d (dec/MODE-DIRECT)))
+      (and
+        (with-dec-one (list 15 156 196) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-SETCC)) ((dec/decinsn-dst ins) 0)
+                     ((dec/decinsn-width ins) 1) ((dec/decinsn-cc ins) (enc/CC-L)))))
+        (with-dec-one (list 64 15 149 196) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-SETCC)) ((dec/decinsn-dst ins) 4)
+                     ((dec/decinsn-width ins) 1) ((dec/decinsn-cc ins) (enc/CC-NE)))))
+        (with-dec-one (list 77 15 79 211) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-CMOVCC)) ((dec/decinsn-dst ins) 10) ((dec/decinsn-src1 ins) 11)
+                     ((dec/decinsn-width ins) 8) ((dec/decinsn-cc ins) (enc/CC-G)))))
+        (with-dec-one (list 73 185 239 205 171 137 68 51 34 17) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-MOVABS)) ((dec/decinsn-dst ins) 9)
+                     ((dec/decinsn-width ins) 8) ((dec/decinsn-imm ins) 2309737967) ((dec/decinsn-imm-hi ins) 287454020))))
+        (bool-cases (lambda ((bs (list i64)) (width i64)) -> bool
+                      (with-dec-one bs d
+                        (lambda ((ins dec/DecInsn)) -> bool
+                          (fields= ((dec/decinsn-op ins) (dec/OP-CDQ)) ((dec/decinsn-width ins) width)))))
+          ((list 72 153) 8) ((list 153) 4))
+        (with-dec-one (list 77 107 211 143) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-IMUL)) ((dec/decinsn-dst ins) 10) ((dec/decinsn-src1 ins) 11)
+                     ((dec/decinsn-imm ins) -113))))
+        (with-dec-one (list 72 15 182 192) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-MOVZX)) ((dec/decinsn-dst ins) 0) ((dec/decinsn-src1 ins) 0)
+                     ((dec/decinsn-width ins) 1))))
+        (with-dec-one (list 77 15 175 211) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-IMUL)) ((dec/decinsn-dst ins) 10) ((dec/decinsn-src1 ins) 11)
+                     ((dec/decinsn-width ins) 8))))
+        (with-dec-one (list 77 15 189 211) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-BSR)) ((dec/decinsn-dst ins) 10) ((dec/decinsn-src1 ins) 11)
+                     ((dec/decinsn-width ins) 8))))
+        (with-dec-one (list 102 5 52 18) (dec/MODE-SSE2)
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-ALU)) ((dec/decinsn-dst ins) 0)
+                     ((dec/decinsn-width ins) 2) ((dec/decinsn-imm ins) 4660))))
+        (with-dec-one (list 78 139 12 165 128 254 255 255) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (and (dec/decinsn-has-mem ins) (not (dec/decinsn-mem-write ins))
+                 (fields= ((dec/decinsn-dst ins) 9) ((dec/decinsn-mem-base ins) -1) ((dec/decinsn-mem-idx ins) 12)
+                          ((dec/decinsn-mem-scale ins) 4) ((dec/decinsn-mem-disp ins) -384) ((dec/decinsn-disp-off ins) 4))))))))
+  ;; Decoder operand records for VEX forms, including the merge operand and extraction semantics.
+  (def t-dec-vex-operands () -> bool
+    (let ((d (dec/MODE-DIRECT)))
+      (and
+        (with-dec-one (list 196 65 20 194 223 29) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (and (dec/decinsn-is-vex ins) (dec/decinsn-is-fp ins) (not (dec/decinsn-has-mem ins))
+                 (fields= ((dec/decinsn-op ins) (dec/OP-VCMP)) ((dec/decinsn-width ins) 32) ((dec/decinsn-dst ins) 11)
+                          ((dec/decinsn-src1 ins) 13) ((dec/decinsn-src2 ins) 15) ((dec/decinsn-imm ins) 29)))))
+        (with-dec-one (list 196 67 125 25 241 1) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-VSHUF)) ((dec/decinsn-width ins) 16)
+                     ((dec/decinsn-dst ins) 9) ((dec/decinsn-imm ins) 1))))
+        (with-dec-one (list 196 193 33 114 230 27) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-VINT)) ((dec/decinsn-dst ins) 11)
+                     ((dec/decinsn-src2 ins) 14) ((dec/decinsn-imm ins) 27))))
+        (with-dec-one (list 196 67 249 22 243 1) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-VSHUF)) ((dec/decinsn-width ins) 8)
+                     ((dec/decinsn-dst ins) 11) ((dec/decinsn-imm ins) 1))))
+        (with-dec-one (list 196 65 121 46 236) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-VUCOMI)) ((dec/decinsn-width ins) 8)
+                     ((dec/decinsn-dst ins) 13) ((dec/decinsn-src2 ins) 12))))
+        (with-dec-one (list 196 65 17 198 230 2) d
+          (lambda ((ins dec/DecInsn)) -> bool
+            (fields= ((dec/decinsn-op ins) (dec/OP-VSHUF)) ((dec/decinsn-width ins) 16)
+                     ((dec/decinsn-dst ins) 12) ((dec/decinsn-src1 ins) 13) ((dec/decinsn-src2 ins) 14)
+                     ((dec/decinsn-imm ins) 2)))))))
+  ;; Memory-store direction for MXCSR transfers and a legacy SSE2 MOVQ store.
+  (def t-dec-memory-direction () -> bool
+    (let ((d (dec/MODE-DIRECT)) (s (dec/MODE-SSE2)))
+      (bool-cases (lambda ((bs (list i64)) (mode i64) (op i64) (write-p bool)) -> bool
+                    (with-dec-one bs mode
+                      (lambda ((ins dec/DecInsn)) -> bool
+                        (and (dec/decinsn-has-mem ins) (equal (dec/decinsn-mem-write ins) write-p)
+                             (fx= (dec/decinsn-op ins) op)))))
+        ((list 196 193 120 174 93 32) d (dec/OP-VSTMXCSR) t)
+        ((list 196 193 120 174 85 32) d (dec/OP-VLDMXCSR) nil)
+        ((list 65 15 174 92 36 16) s (dec/OP-STMXCSR) t)
+        ((list 65 15 174 84 36 16) s (dec/OP-LDMXCSR) nil)
+        ((list 102 69 15 214 76 36 16) s (dec/OP-SSE2-MOV) t))))
+  ;; VEX.128 high registers separate the inverted R/B extensions from vvvv.
+  ;; VINSERTPS also exercises X and a scale-4 SIB with a displacement just outside disp8.
+  (def t-vex128-fields () -> bool
+    (let ((b (enc/buf-new)))
+      (bool-cases exact-bytes
+        ((enc/x-vmovddup b 10 13) (list 196 65 123 18 213)) ;; vmovddup xmm10, xmm13
+        ((enc/x-vunpcklpd b 9 12 11) (list 196 65 25 20 203)) ;; vunpcklpd xmm9, xmm12, xmm11
+        ((enc/x-vunpckhpd b 9 12 11) (list 196 65 25 21 203)) ;; vunpckhpd xmm9, xmm12, xmm11
+        ((enc/x-vroundss-rr b 9 12 11 9) (list 196 67 25 10 203 9)) ;; vroundss xmm9, xmm12, xmm11, 9
+        ((enc/x-vinsertps-rsib b 10 13 12 9 4 128 17) (list 196 3 17 33 148 140 128 0 0 0 17))))) ;; xmm10, xmm13, [r12+r9*4+128], 17
+  ;; VEX.256 sets L even when an operand names an XMM register. VEX.pp selects truncation
+  ;; for opcode 5B, and VEX.vvvv is reserved for the two-operand conversion/broadcast forms.
+  (def t-vex256-fields () -> bool
+    (let ((b (enc/buf-new)))
+      (bool-cases exact-bytes
+        ((enc/x-vcvttps2dq256-rr b 10 13) (list 196 65 126 91 213)) ;; vcvttps2dq ymm10, ymm13
+        ((enc/x-vcvtdq2ps256-rr b 11 14) (list 196 65 124 91 222)) ;; vcvtdq2ps ymm11, ymm14
+        ((enc/x-vextractf128-rr b 11 14 1) (list 196 67 125 25 243 1)) ;; vextractf128 xmm11, ymm14, 1
+        ((enc/x-vinsertf128-rr b 10 13 11 1) (list 196 67 21 24 211 1)) ;; vinsertf128 ymm10, ymm13, xmm11, 1
+        ((enc/x-vperm2f128 b 10 13 11 49) (list 196 67 21 6 211 49)) ;; vperm2f128 ymm10, ymm13, ymm11, 0x31
+        ((enc/x-vpalignr256 b 10 13 11 7) (list 196 67 21 15 211 7)) ;; vpalignr ymm10, ymm13, ymm11, 7
+        ((enc/x-vblendps256 b 10 13 11 165) (list 196 67 21 12 211 165)) ;; vblendps ymm10, ymm13, ymm11, 0xA5
+        ((enc/x-vbroadcastss256 b 10 13) (list 196 66 125 24 213)) ;; vbroadcastss ymm10, xmm13
+        ((enc/x-vpermilps256 b 10 13 27) (list 196 67 125 4 213 27))))) ;; vpermilps ymm10, ymm13, 0x1B
+)
