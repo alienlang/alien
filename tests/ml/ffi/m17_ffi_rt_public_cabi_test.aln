@@ -10,17 +10,11 @@
 (import ml_ffi_pure_helpers :only (push-repeat!))
 (import ml_ffi_str_pure_helpers :only (has-ws?))
 
-;; C shim for DLManagedTensor->deleter invocation and O_NOFOLLOW/O_EXCL POSIX file helpers.
+;; C library functions. Sanitizer runs intercept memcpy, so all access to memory that a DLPack export owns goes through it.
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-unlink "unlink" ((p c-str)) -> i32)
-(extern-c c-ftruncate "rtp_ftruncate_file" ((p c-str) (len i64)) -> i32)
-(extern-c c-dlp-del "rtp_call_deleter" ((mt c-ptr)) -> void)
-(extern-c c-write-f32-file "rtp_write_f32_file" ((path c-str) (vals c-ptr) (n i32)) -> i32)
-(extern-c c-pread-f32-file "rtp_pread_f32_file" ((path c-str) (out c-ptr) (n i32)) -> i32)
-(extern-c c-copy-u32 "rtp_copy_u32" ((dst c-ptr) (src c-ptr) (n i64)) -> void)
-(extern-c c-load-u32 "rtp_load_u32" ((p c-ptr) (idx i64)) -> u32)
-(extern-c c-store-u32 "rtp_store_u32" ((p c-ptr) (idx i64) (v u32)) -> void)
+(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
 
 ;; Public libalien_ml_rt.so C-ABI entrypoints (ext/ml/rt_ffi_api.h).
 (extern-c ffi-abi-ver "alien_ml_ffi_abi_version" () -> u32)
@@ -69,6 +63,50 @@
   (let ((p (c-calloc n sz)))
     (check! (not (= p 0)) (cat "calloc " what))
     p))
+
+;; Flags of fd-open to write a new file, to read a file, and to write an existing one. None follows a symlink.
+(def- new-file () -> i64 (fxor (fxor 1 4) (fxor 8 64)))
+(def- read-only () -> i64 64)
+(def- old-file () -> i64 (fxor 1 64))
+
+;; Writes n f32 at v to a new file, reads the first n f32 of a file to out, or sets the length of a file; 0 or -1.
+(def- c-write-f32-file ((path str) (v int) (n i64)) -> i64 (!io !fs !ffi)
+  (let ((fd (if (or (= v 0) (fx<= n 0)) -1 (fd-open path (new-file) 384))))
+    (if (fx< fd 0) -1
+      (let* ((w (sys-fd-write-ptr fd v (fx* n 4))) (cl (fd-close fd))) (if (and (fx= w (fx* n 4)) (fx= cl 0)) 0 -1)))))
+(def- c-pread-f32-file ((path str) (out int) (n i64)) -> i64 (!io !fs !ffi)
+  (let ((fd (if (or (= out 0) (fx<= n 0)) -1 (fd-open path (read-only) 0))))
+    (if (fx< fd 0) -1
+      (let ((r (sys-fd-read-ptr fd out (fx* n 4)))) (fd-close fd) (if (fx= r (fx* n 4)) 0 -1)))))
+(def- c-truncate-file ((path str) (size i64)) -> i64 (!io !fs)
+  (let ((fd (if (fx< size 0) -1 (fd-open path (old-file) 0))))
+    (if (fx< fd 0) -1
+      (let* ((r (fd-ftruncate fd size)) (cl (fd-close fd))) (if (and (fx= r 0) (fx= cl 0)) 0 -1)))))
+
+;; Copies n 32-bit words.
+(def- c-copy-u32 ((dst int) (src int) (n i64)) -> bool !ffi
+  (if (or (= dst 0) (= src 0) (fx<= n 0)) nil (progn (c-memcpy dst src (fx* n 4)) t)))
+;; Copies the bytes at p, which is aligned for them, to a new cell of 8 bytes.
+(def- copy-out! ((p int) (bytes i64)) -> int (!io !ffi)
+  (check! (= (u64-and p (fx- bytes 1)) 0) "aligned word")
+  (let ((cell (alloc! 1 8 "cell"))) (c-memcpy cell p bytes) cell))
+;; Loads or stores the 32-bit word idx at p.
+(def- c-load-u32 ((p int) (idx i64)) -> i64 (!io !ffi)
+  (let* ((cell (copy-out! (+ p (fx* idx 4)) 4)) (v (ffi-read-u32 cell 0))) (c-free cell) v))
+(def- c-store-u32 ((p int) (idx i64) (v i64)) -> bool (!io !ffi)
+  (check! (= (u64-and p 3) 0) "aligned word")
+  (let ((cell (alloc! 1 8 "cell")))
+    (ffi-write-i32 cell 0 v)
+    (c-memcpy (+ p (fx* idx 4)) cell 4)
+    (c-free cell)
+    t))
+
+;; Calls the deleter of DLManagedTensor mt, a member at offset 56 that may be NULL.
+(def- c-dlp-del ((mt int)) -> bool (!io !ffi)
+  (if (= mt 0) nil
+    (let* ((cell (copy-out! (+ mt 56) 8)) (f (ffi-read-ptr cell 0)))
+      (c-free cell)
+      (if (= f 0) nil (progn (call-c-fn (c-fn (c-ptr) -> void) f mt) t)))))
 
 ;; Returns alien_ml_ffi_last_error() as an Alien string.
 (def- last-err () -> str !ffi
@@ -277,7 +315,7 @@
       (init-bmm-ab! abf bf16 av bv (fx+ i 1)))))
 
 ;; Creates a 16-float file at path and opens it via TBE_MMAP_OPEN (writable: 0 or 1).
-(def- map-fixture! ((st int) (path str) (writable i64) (ob int) (olen int)) -> int (!io !ffi)
+(def- map-fixture! ((st int) (path str) (writable i64) (ob int) (olen int)) -> int (!io !fs !ffi)
   (let ((w (alloc! 16 4 "map_fix")))
     (fill-f32-lin! w 0 16 1.0 0.0)
     (check! (fx= (c-write-f32-file path w 16) 0) (cat "write fixture " path))
@@ -285,7 +323,7 @@
     (rpc-op! st (cat "V1 14 TBE_MMAP_OPEN " path " f32 16 " (str writable)) ob 4096 olen)))
 
 ;; Exact port of st_mmap_truncated: verifies caught SIGBUS -> RT_FFI_E_RPC "ERR_IO ..." on all copy APIs.
-(def- test-mmap-truncated! ((st int) (tmp-dir str) (rnd i64) (ob int) (olen int)) -> bool (!io !ffi)
+(def- test-mmap-truncated! ((st int) (tmp-dir str) (rnd i64) (ob int) (olen int)) -> bool (!io !fs !ffi)
   (let* ((ro (cat tmp-dir "/trunc_ro_" (str rnd) ".bin"))
          (rw (cat tmp-dir "/trunc_rw_" (str rnd) ".bin"))
          (hro (map-fixture! st ro 0 ob olen))
@@ -298,7 +336,7 @@
                  (f64= (f32-bits->f64 (ffi-read-u32 y 60)) 15.0)
                  (fx= (ffi-write st hrw y 64) 0))
             "copies of intact mappings")
-    (check! (and (fx= (c-ftruncate ro 0) 0) (fx= (c-ftruncate rw 0) 0)) "truncate mapped files")
+    (check! (and (fx= (c-truncate-file ro 0) 0) (fx= (c-truncate-file rw 0) 0)) "truncate mapped files")
     (check! (and (fx= (ffi-download st hro y 64 (+ got-p 8)) -5) (s/starts-with (last-err) "ERR_IO "))
             "download of truncated mapping fails with ERR_IO")
     (check! (and (fx= (ffi-download-f32 st hro y 16 got-p) -5) (s/starts-with (last-err) "ERR_IO "))
@@ -319,7 +357,7 @@
     t))
 
 ;; Exercises protocol framing, typed upload/download, zero-copy views, DLPack export, and mmap RO/truncation.
-(def- test-session-basics! ((st int) (tmp-dir str) (rnd i64) (ob int) (olen int)) -> (pair int int) (!io !ffi)
+(def- test-session-basics! ((st int) (tmp-dir str) (rnd i64) (ob int) (olen int)) -> (pair int int) (!io !fs !ffi)
   (let* ((r-ping (rpc! st "V1 7 PING\n" ob 4096 olen))
          (r-shmi (rpc! st "V1 8 SHM_INIT" ob 4096 olen))
          (cr-cmd "V1 9 PING\r")
@@ -534,7 +572,7 @@
     t))
 
 ;; Runs all 3 sequential session rounds verifying monotonic non-reused session IDs and ERR_BUSY.
-(def- test-sessions! ((tmp-dir str) (rnd i64) (prev-sid int)) -> bool (!io !ffi)
+(def- test-sessions! ((tmp-dir str) (rnd i64) (prev-sid int)) -> bool (!io !fs !ffi)
   (if (fx>= rnd 3)
     t
     (let* ((st (ffi-create "cpu" (if (fx= rnd 1) 2 0)))
@@ -648,7 +686,7 @@
 (def- sum-f32 ((buf int) (i i64) (n i64) (acc f64)) -> f64 !ffi
   (if (fx>= i n) acc (sum-f32 buf (fx+ i 1) n (f64+ acc (f32-bits->f64 (ffi-read-u32 buf (fx* i 4)))))))
 
-;; Reads detached DLPack data[0..n) via ASan-instrumented rtp_copy_u32, adds delta in Pure Alien,
+;; Reads detached DLPack data[0..n) through memcpy, which ASan checks, adds delta in Pure Alien,
 ;; writes back to data[0..n), clears buf, reads back from data[0..n), and sums the readback.
 (def- dlp-add-and-sum! ((data int) (buf int) (n i64) (delta f64)) -> f64 !ffi
   (c-copy-u32 buf data n)
@@ -739,7 +777,7 @@
     t))
 
 ;; Exact port of st_dlpack_edges: deleter before FREE, duplicate export sharing pin, writable mmap export.
-(def- test-dlpack-edges! ((tmp-dir str)) -> bool (!io !ffi)
+(def- test-dlpack-edges! ((tmp-dir str)) -> bool (!io !fs !ffi)
   (let* ((st (ffi-create "cpu" 2))
          (x (alloc! 256 4 "de_x"))
          (sc (alloc! 8 8 "de_sc"))
@@ -1189,7 +1227,7 @@
   (rpc-op! st (cat "V1 7 PLAN_CREATE_INLINE " body) ob 4096 olen))
 
 ;; Runs the PLAN_RUN contract on one CPU session, ending with no live handle.
-(def- test-plan-run-contract! ((tmp-dir str)) -> bool (!io !ffi)
+(def- test-plan-run-contract! ((tmp-dir str)) -> bool (!io !fs !ffi)
   (let* ((st (ffi-create "cpu" 1)) (ob (alloc! 4096 1 "pr_ob")) (olen (alloc! 1 8 "pr_ol")) (a (alloc! 64 8 "pr_a"))
          (map (cat tmp-dir "/plan_ro.bin"))
          (_c (check! (and (not (= st 0)) (fx= (c-write-f32-file map a 4) 0)) "plan contract create"))
@@ -1220,7 +1258,7 @@
       (run-dlpack-modes! n (fx+ mode 1)))))
 
 ;; Entrypoint: requires 1 CLI argument (non-empty private, whitespace-free temp dir for mmap fixtures).
-(def xa-cli-main () -> i64 (!io !ffi)
+(def xa-cli-main () -> i64 (!io !fs !ffi)
   (let* ((av (sys-argv))
          (_has (check! (and (pairp av) (pairp (cdr av))) "private fixture dir argv required (no /tmp fallback)"))
          (tmp-dir (car (cdr av))))

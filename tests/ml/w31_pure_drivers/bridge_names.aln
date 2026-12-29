@@ -575,4 +575,8 @@
       ((equal nm "w7-session-x86") (append (list "sizeof(fenv_t)" "fenv_t.__mxcsr") (names-of "w7-session")))
       ((equal nm "w8f-session") (w8f-keys))
       ((equal nm "bd13") (append (bd13-keys) (paths (bd13-fields))))
+      ;; tests/ml/ffi/shared_callers/m14_r62_wpack_release_cabi_test.aln
+      ((equal nm "wpack")
+       (list "&rt_wpack_live" "&g_ffi_live" "sizeof(RtState)" "EINTR" "PROT_NONE" "MAP_PRIVATE" "MAP_ANONYMOUS" "MAP_NORESERVE"
+             "MAP_FIXED_NOREPLACE"))
       (t (error (cat "no bridge table is named " nm))))))

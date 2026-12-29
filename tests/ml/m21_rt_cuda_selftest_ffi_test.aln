@@ -16,7 +16,7 @@
 ;;; m21_hooks.als / m21_driver_hooks.aln hold the driver mimics, SIGBUS handlers and thread bodies, which only record raw
 ;;; observations or inject the faults a check arms. Every expected value and assertion is in the Pure-Alien suites. Before any of
 ;;; them, bridge_selftest.aln and bridge_access_selftest.aln check that these tools reject bad input.
-;;; Sanitizers instrument the runtime and the CUDA mock, which are C, but not the Alien suites, hooks and leaves.
+;;; Sanitizers instrument the runtime and ext/ml/mock_libcuda.c, which are C, but not the Alien suites, hooks, leaves and context shim.
 ;;; Environment: M21_CC / M21_CPPFLAGS / M21_CFLAGS / M21_LDFLAGS / M21_LDLIBS (compiler and flags; sanitizer runs pass their
 ;;; -fsanitize flags through M21_CFLAGS and M21_LDFLAGS; the CUDA mock is built with the same compiler and sanitizer flags),
 ;;; M21_VALGRIND=1 (x86_64: -mno-avx512f + valgrind with --errors-for-leak-kinds=definite,indirect,possible), M21_TIMEOUT_SEC
@@ -263,9 +263,9 @@
     (if (null sf) (list "-O2") (append (list "-O2" "-g" "-fno-omit-frame-pointer") sf))))
 
 ;; Builds the context-tracking CUDA mock with the suites' compiler (cc-cmd) and mock-cflags (compile and shared-object link).
-(def- build-mock! ((cc-cmd (list str)) (alien-run str) (eff-cf (list str)) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+(def- build-mock! ((cc-cmd (list str)) (alien str) (alien-run str) (eff-cf (list str)) (tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((sh-flag (if (darwin?) "-dynamiclib" "-shared"))
-         (r (cm/build-ctx-mock cc-cmd (mock-cflags eff-cf) sh-flag alien-run tmp)))
+         (r (cm/build-ctx-mock cc-cmd (mock-cflags eff-cf) sh-flag alien alien-run tmp)))
     (if (at r 0)
       t
       (progn (print-err (cat "[FAIL] build context-tracking CUDA mock:\n" (at r 2))) nil))))
@@ -288,10 +288,13 @@
 ;; Flags that make every private function callable from outside its translation unit, as if its address had been taken, and that
 ;; keep a variable only the suites write from being folded to its initial value. GCC does both at any optimization level. Clang
 ;; only keeps unused functions, so there the runtime is built at -O0, where it changes neither; an unknown compiler gets -O0 alone.
+;; Clang 21's amxavx512intrin.h, which the runtime doesn't use, calls a builtin without its target feature. Clang rejects that once
+;; it keeps unused functions, so the header's own guard leaves it out.
 (def- whitebox-flags ((cc-cmd (list str)) (extra (list str)) (family str)) -> (list str) !exec
   (cond ((s/starts-with family "gcc ")
          (list "-fno-toplevel-reorder" "-fkeep-static-functions" "-fkeep-inline-functions" "-fno-var-tracking" "-Wno-maybe-uninitialized"))
-        ((s/starts-with family "clang ") (ch/clang-emit-all-decls-flags cc-cmd extra))
+        ((s/starts-with family "clang ")
+         (let ((skip "-D__AMX_AVX512INTRIN_H")) (cons skip (ch/clang-emit-all-decls-flags cc-cmd (cons skip extra)))))
         (t (list "-O0"))))
 
 ;; Preprocessor view of the runtime: the flags shared by its compile and by the macro dump that the bridge evaluates.
@@ -415,7 +418,7 @@
          (mac (darwin?))
          (ovl (if mac (cons (cons "-DALIEN_ML_NO_GEN_MSL=1" (car ovl0)) (cdr ovl0)) ovl0))
          (metal (if (and mac ok-leaves) (metal-link! cc-cmd (car ovl0) tmp) nil))
-         (ok-mock (and ok-leaves (build-mock! cc-cmd alien-run eff-cf tmp)))
+         (ok-mock (and ok-leaves (build-mock! cc-cmd alien alien-run eff-cf tmp)))
          (leaves (append (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")) (append (cdr ovl) metal)))
          (hooks (if ok-mock (hook-link! alien tmp) nil))
          (tools-ok (and hooks (bridge-selftests! cc-cmd alien alien-run (car hooks) tmp)))

@@ -12,58 +12,47 @@
 (import ml_ffi_str_effect_helpers :only (x86-64-host?))
 (import ml_ffi_str_pure_helpers :only (has-ws?))
 
-;; Minimal C11 shim: ABI layout _Static_asserts, DLPack deleter trampoline, and O_NOFOLLOW/O_EXCL POSIX file I/O.
-(def- rt-public-shim-src () -> str
-  (string-join
-    (list
-      "#define _POSIX_C_SOURCE 200809L"
-      "#include <fcntl.h>"
-      "#include <stddef.h>"
-      "#include <stdint.h>"
-      "#include <string.h>"
-      "#include <unistd.h>"
-      "#include \"rt_ffi_api.h\""
-      "_Static_assert(sizeof(RtFfiTensorView) == 64 && offsetof(RtFfiTensorView, data) == 0 &&"
-      "               offsetof(RtFfiTensorView, handle) == 16 && offsetof(RtFfiTensorView, nbytes) == 32 &&"
-      "               offsetof(RtFfiTensorView, elem_bytes) == 44 && offsetof(RtFfiTensorView, device_type) == 48 &&"
-      "               offsetof(RtFfiTensorView, read_only) == 56, \"RtFfiTensorView ABI mismatch\");"
-      "_Static_assert(offsetof(RtDLManagedTensor, dl_tensor) == 0 &&"
-      "               offsetof(RtDLTensor, data) == 0 && offsetof(RtDLTensor, ndim) == 16 &&"
-      "               offsetof(RtDLTensor, dtype) == 20 && offsetof(RtDLTensor, shape) == 24,"
-      "               \"RtDLManagedTensor ABI mismatch\");"
-      "void rtp_call_deleter(RtDLManagedTensor *mt) { if (mt && mt->deleter) mt->deleter(mt); }"
-      "int32_t rtp_write_f32_file(const char *p, const float *v, int32_t n) {"
-      "  if (!p || !v || n <= 0 || (size_t)n > SIZE_MAX / 4u) return -1;"
-      "  int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);"
-      "  if (fd < 0) return -1;"
-      "  size_t nb = (size_t)n * 4u;"
-      "  ssize_t w = write(fd, v, nb);"
-      "  int cl = close(fd);"
-      "  return (w == (ssize_t)nb && cl == 0) ? 0 : -1;"
-      "}"
-      "int32_t rtp_pread_f32_file(const char *p, float *o, int32_t n) {"
-      "  if (!p || !o || n <= 0 || (size_t)n > SIZE_MAX / 4u) return -1;"
-      "  int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);"
-      "  if (fd < 0) return -1;"
-      "  size_t nb = (size_t)n * 4u;"
-      "  ssize_t r = pread(fd, o, nb, 0);"
-      "  (void)close(fd);"
-      "  return r == (ssize_t)nb ? 0 : -1;"
-      "}"
-      "int32_t rtp_ftruncate_file(const char *p, int64_t sz) {"
-      "  if (!p || sz < 0) return -1;"
-      "  int fd = open(p, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);"
-      "  if (fd < 0) return -1;"
-      "  int r = ftruncate(fd, (off_t)sz);"
-      "  int cl = close(fd);"
-      "  return (r == 0 && cl == 0) ? 0 : -1;"
-      "}"
-      "void rtp_copy_u32(uint32_t *dst, const uint32_t *src, int64_t n) {"
-      "  if (dst && src && n > 0 && (size_t)n <= SIZE_MAX / 4u) memcpy(dst, src, (size_t)n * 4u);"
-      "}"
-      "uint32_t rtp_load_u32(const uint32_t *p, int64_t idx) { return p[idx]; }"
-      "void rtp_store_u32(uint32_t *p, int64_t idx, uint32_t v) { p[idx] = v; }")
-    "\n"))
+;; Members of the public structs that the suite reads at fixed places, as (name offset width). A record has width 0.
+(def- abi-members () -> (list (list any))
+  (list (list "RtFfiTensorView.data" 0 8) (list "RtFfiTensorView.handle" 16 8) (list "RtFfiTensorView.nbytes" 32 8)
+        (list "RtFfiTensorView.elem_bytes" 44 4) (list "RtFfiTensorView.device_type" 48 4) (list "RtFfiTensorView.read_only" 56 4)
+        (list "RtDLManagedTensor.dl_tensor" 0 0) (list "RtDLManagedTensor.deleter" 56 8) (list "RtDLTensor.data" 0 8)
+        (list "RtDLTensor.ndim" 16 4) (list "RtDLTensor.dtype" 20 0) (list "RtDLTensor.dtype.code" 20 1)
+        (list "RtDLTensor.dtype.bits" 21 1) (list "RtDLTensor.shape" 24 8)))
+
+;; The first word of each row, and 16 * offset + width of each, as c_layout.aln prints a member.
+(def- names-of ((rows (list (list any)))) -> (list str) (if (null rows) nil (cons (str (nth 0 (car rows))) (names-of (cdr rows)))))
+(def- codes-of ((rows (list (list any)))) -> (list str)
+  (if (null rows) nil (cons (str (fx+ (fx* 16 (nth 1 (car rows))) (nth 2 (car rows)))) (codes-of (cdr rows)))))
+
+;; Checks the layouts that cc gives the structs of rt_ffi_api.h with the C flags of the suite.
+(def- check-abi! ((cc-cmd (list str)) (flags (list str)) (tmp str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((dir "tests/ml/w31_pure_drivers") (members (abi-members))
+         (arun (or (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run") "build/alien-run"))
+         (r (sh/exec-cmd (append (list arun "--lib-dir" "lib" "--lib-dir" dir (sh/path-join dir "c_layout.aln")
+                                       (sh/path-join tmp "rt_ffi_api.image") (string-join (cons "RtFfiTensorView" (names-of members)) ","))
+                                 cc-cmd flags (list "-std=c11" "-Iext/ml" "-x" "c" "ext/ml/rt_ffi_api.h"))
+                         ""))
+         (got (string-join (s/split-ws (at r 1)) " ")) (want (string-join (cons "1024" (codes-of members)) " ")))
+    (cond
+      ((not (fx= (at r 0) 0))
+       (print-err (cat "[FAIL] m17_ffi_rt_public_ffi_test: cannot read the C ABI: " (at r 1) (at r 2))) nil)
+      ((not (equal got want))
+       (print-err (cat "[FAIL] m17_ffi_rt_public_ffi_test: C ABI mismatch: RtFfiTensorView and " (string-join (names-of members) ", ")
+                       " are " got ", want " want))
+       nil)
+      (t t))))
+
+;; Compiles the test program and links it with libalien_ml_rt.so in libdir.
+(def- build-test! ((cc-cmd (list str)) (alien str) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (libdir str) (obj str) (bin str))
+    -> bool (!io !exec !try)
+  (let ((src "tests/ml/ffi/m17_ffi_rt_public_cabi_test.aln"))
+    (and (ch/run-step! (cat "compile " src)
+                       (list alien "--target" (ch/host-target) "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" obj))
+         (ch/run-step! (cat "link " bin)
+                       (append cc-cmd (if (null cf) (list "-O2") cf) ldf
+                               (list obj "-o" bin (cat "-L" libdir) "-lalien_ml_rt" (cat "-Wl,-rpath," libdir) "-pthread" "-ldl" "-lm")
+                               ldlibs)))))
 
 ;; Allocates a private whitespace-free fixture dir; if tmp contains whitespace, falls back to a private mktemp under /tmp.
 (def- make-fix-dir! ((tmp str)) -> (pair str bool) (!io !fs !exec)
@@ -162,20 +151,11 @@
                                                                                           (append w2f (list "-o" libso "-pthread" "-ldl" "-lm")))
                                                                                   ldlibs))))))))
                         (and ok-l2 (ch/run-step! "build libalien_ml_rt.so" cmd))))))
-                 (shim-c (sh/path-join tmp "rtp_shim.c"))
-                 (shim-o (sh/path-join tmp "rtp_shim.o"))
-                 (test-o (sh/path-join tmp "m17_ffi_rt_public_cabi_test.o"))
-                 (test-bin (sh/path-join tmp "m17_ffi_rt_public_cabi_test"))
-                 (_ws (write-file shim-c (rt-public-shim-src)))
-                 (ok-build (and ok-lib
-                                (ch/compile-and-link-cabi!
-                                  cc-cmd alien "lib" shim-c shim-o
-                                  "tests/ml/ffi/m17_ffi_rt_public_cabi_test.aln" test-o test-bin
-                                  cppf cf ldf ldlibs
-                                  (list "-Iext/ml") nil
-                                  (list (cat "-L" libdir) "-lalien_ml_rt" (cat "-Wl,-rpath," libdir)
-                                        "-pthread" "-ldl" "-lm")))))
-            (if (not ok-build) nil (run-test-bin! test-bin libdir tmp vg tmo))))))))
+                 (test-bin (sh/path-join tmp "m17_ffi_rt_public_cabi_test")))
+            (and ok-lib
+                 (check-abi! cc-cmd (append cppf cf) tmp)
+                 (build-test! cc-cmd alien cf ldf ldlibs libdir (cat test-bin ".o") test-bin)
+                 (run-test-bin! test-bin libdir tmp vg tmo))))))))
 
 ;; Entrypoint: runs the public libalien_ml_rt.so FFI regression suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
