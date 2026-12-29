@@ -10,43 +10,51 @@
   ;; Name of symbol `x` without its module prefix.
   (def- base-name (x) (let ((s (str x))) (sub s (base-at s (fx- (len s) 1)) (len s))))
 
-  ;; The pair of `changes` for accessor name `acc` (`<name>-<field>`), or nil.
-  (def- change-of (acc name changes)
-    (cond ((null changes) nil)
-          ((equal (cat name "-" (base-name (car (car changes)))) acc) (car changes))
-          (t (change-of acc name (cdr changes)))))
-
-  ;; Constructor arguments of `copy-with`: the new value of each changed field, else its accessor applied to `x`.
-  (def- field-args (name accs x changes)
-    (if (null accs)
-      nil
-      (let ((c (change-of (base-name (car accs)) name changes)))
-        (cons (if c (car (cdr c)) (list (car accs) x)) (field-args name (cdr accs) x changes)))))
-
-  ;; True when the unqualified accessor name `name` occurs in `accs`.
-  (def- has-accessor (name accs)
-    (cond ((null accs) nil)
-          ((equal name (base-name (car accs))) t)
-          (t (has-accessor name (cdr accs)))))
-
-  ;; Reject unknown and repeated fields before generating the constructor call.
-  (def- validate-changes (name accs changes)
+  ;; The pairs `(accessor name . new value)` of `changes`.
+  (def- change-keys (name changes)
     (if (null changes)
       nil
-      (let* ((field (base-name (car (car changes))))
-             (acc (cat name "-" field)))
+      (cons (cons (cat name "-" (base-name (car (car changes)))) (car (cdr (car changes)))) (change-keys name (cdr changes)))))
+
+  ;; The pair of `keys` for accessor name `acc`, or nil.
+  (def- key-of (acc keys)
+    (cond ((null keys) nil)
+          ((equal (car (car keys)) acc) (car keys))
+          (t (key-of acc (cdr keys)))))
+
+  ;; Constructor arguments of `copy-with`: the new value of each changed field, else its accessor in `accs` (named `names`) applied to `x`.
+  (def- field-args (accs names x keys)
+    (if (null accs)
+      nil
+      (let ((k (key-of (car names) keys)))
+        (cons (if k (cdr k) (list (car accs) x)) (field-args (cdr accs) (cdr names) x keys)))))
+
+  ;; Unqualified names of `accs`.
+  (def- base-names (accs)
+    (if (null accs) nil (cons (base-name (car accs)) (base-names (cdr accs)))))
+
+  ;; True when `x` is in `names`.
+  (def- has-name (x names)
+    (cond ((null names) nil) ((equal x (car names)) t) (t (has-name x (cdr names)))))
+
+  ;; Reject unknown and repeated fields before generating the constructor call.
+  (def- validate-changes (names keys changes)
+    (if (null changes)
+      nil
+      (let ((acc (car (car keys))))
         (cond
-          ((not (has-accessor acc accs)) (error (cat "copy-with: unknown field " field)))
-          ((change-of acc name (cdr changes)) (error (cat "copy-with: duplicate field " field)))
-          (t (validate-changes name accs (cdr changes)))))))
+          ((not (has-name acc names)) (error (cat "copy-with: unknown field " (base-name (car (car changes))))))
+          ((key-of acc (cdr keys)) (error (cat "copy-with: duplicate field " (base-name (car (car changes))))))
+          (t (validate-changes names (cdr keys) (cdr changes)))))))
 
   ;; Copy struct variable `x` through constructor `make` and all accessors `accs` in field order, replacing the fields in
   ;; the `(field value)` pairs `changes`. A module wraps this in one macro per struct.
   (defmacro copy-with (make accs x &rest changes)
     (let* ((m (base-name make))
-           (name (sub m 5 (len m))))
-      (validate-changes name accs changes)
-      (cons make (field-args name accs x changes))))
+           (names (base-names accs))
+           (keys (change-keys (sub m 5 (len m)) changes)))
+      (validate-changes names keys changes)
+      (cons make (field-args accs names x keys))))
 
   ;; Read `w` lowercase hex digits of `s` from `p` on.
   (def- hex-at ((s str) (p i64) (w i64) (acc i64)) -> i64
