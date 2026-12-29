@@ -3,16 +3,18 @@
 ;;;   narrow ranges in large tables never touch map-keys; otherwise precharges full map-keys + sort + probe;
 ;;;   overflow > max-rows fails QryWorkLimit; lo > hi returns QryBadArg as outside the plain db.aql subset), and
 ;;;   AccScan (enforces rc <= max-rows -> QryWorkLimit, precharges map-keys + O(n)/O(n log n) sort).
-;;; - Predicates: exact Kleene 3-valued NULL logic (1=true, 0=false, -1=unknown) matching db.aql, total cross-type
+;;; - Predicates: exact Kleene 3-valued NULL logic (2=true, 1=unknown, 0=false) matching db.aql, total cross-type
 ;;;   ordering, depth <= 8, In <= 1024, literal-validation work precharged BEFORE utf8-valid-p even on empty tables.
 ;;; - Heap: every visited resident, overlay or segment row charges its encoded size, never its declared maximum.
-;;; - Sorting & pagination: O(n log n) tail-recursive bottom-up merge sort (PK tie-break charged & applied;
+;;; - Sorting & pagination: O(n log n) merge sort with one new cell per row and level, O(n) for rows that arrive in
+;;;   order. A page of less than a quarter of the table selects its rows in O(n log k) (PK tie-break charged & applied;
 ;;;   desc=t with nulls-last=nil puts NULLs first as a documented extension beyond plain db.aql), bounded projection
 ;;;   (<= val/MAX-COLS with fixed + per-row work charged), PagePkCursor (empty or single PK-asc sort), & SnapId offset.
 ;;; - Aggregates: ungrouped & grouped (NULL group first, matching db.aql), capped at 64 ops with full runtime-sized
 ;;;   work/heap precharging (including 2*g-w group splits & 96 B/op result cells), checked i61 SUM/AVG ->
 ;;;   QryNumericRange, Neumaier compensated f64 SUM/AVG, and -0.0 -> +0.0 canonicalization.
-;;; Pure (--caps none --strict-types); zero generic (str x); tail-recursive on rows/lists (predicate recursion <= 8).
+;;; Pure (--caps none --strict-types); zero generic (str x); tail-recursive on rows/lists (predicate recursion <= 8,
+;;; sort recursion <= log2 rows).
 (module db_mobile.query
   (export QRY-MAX-PRED-DEPTH QRY-MAX-IN-ITEMS QRY-MAX-SORT-KEYS QRY-MAX-AGG-OPS QRY-MAX-PROJ-COLS
     QryErr QryBadArg QryNotFound QryBadPlan QryNumericRange QryWorkLimit QrySnapshotChanged QryBadPayload
@@ -41,13 +43,13 @@
   (import db_mobile.row_seg_view :as rsv)
   (import db_mobile.engine :as en)
 
-  ;; Short-circuit validation and aggregate evaluation without rebuilding errors at each call site.
-  (defmacro with-check (name expr body)
-    `(match ,expr ((res/Err e#) (qr-err e#)) ((res/Ok ,name) ,body)))
-
-  ;; Preserve the input cache on a query error before any verified reads.
-  (defmacro with-query (name vc expr body)
-    `(match ,expr ((res/Err e#) (qerr ,vc e#)) ((res/Ok ,name) ,body)))
+  ;; Bind ts to the table tid, or fail on a bad budget or a missing table before any query plan is
+  ;; checked.
+  (defmacro with-table (ts vc snap tid budget body)
+    `(if (not (budget-valid-p ,budget))
+       (qerr ,vc (QryBadArg))
+       (let ((,ts (get-or (en/dbsnap-tables ,snap) ,tid nil)))
+         (if (null ,ts) (qerr ,vc (QryNotFound)) ,body))))
 
   ;; Forward the access path's cache and corruption marker on failure.
   (defmacro with-query-result (name result body)
@@ -183,14 +185,22 @@
     (AggMin (col i64))
     (AggMax (col i64)))
 
-  ;; Ungrouped aggregate result.
-  (struct AggResult (values (list dbt/DbVal)) (work-charged i64) (heap-charged i64))
-
   ;; One group's key value and computed aggregate values.
   (struct GroupRow (key dbt/DbVal) (values (list dbt/DbVal)))
 
   ;; Grouped aggregate result (sorted by group key with NULL group first, matching db.aql).
   (struct GroupResult (groups (list GroupRow)) (work-charged i64) (heap-charged i64))
+
+  ;; Ungrouped aggregate result: one group of all rows, whose key means nothing. Both kinds share
+  ;; one struct and driver.
+  (type AggResult GroupResult)
+
+  ;; Values of an ungrouped result in the order of its operations.
+  (def aggresult-values ((r AggResult)) -> (list dbt/DbVal) (grouprow-values (car (groupresult-groups r))))
+
+  ;; Charged work and heap of an ungrouped result.
+  (def aggresult-work-charged ((r AggResult)) -> i64 (groupresult-work-charged r))
+  (def aggresult-heap-charged ((r AggResult)) -> i64 (groupresult-heap-charged r))
 
   ;; ---------------------------------------------------------------------------
   ;; Arithmetic, Width Estimation, Precharged Literal Validation & Plan Checks
@@ -208,128 +218,106 @@
   (def- (qok a b) ((r (vv/VblkResult a)) (v b)) -> (vv/VblkResult (res/Result b QryErr))
     (vv/make-vblkresult (vv/vblkresult-vcache r) (vv/vblkresult-dirty r) nil (res/Ok v)))
 
-  ;; Share the non-acyclic error builder across query plan checks.
-  (def- (qr-err a) ((e QryErr)) -> (res/Result a QryErr) (sl/dbm-err e ""))
+  ;; Absolute value of the f64 variable x.
+  (defmacro f64-abs (x) `(if (f64< ,x 0.0) (f64- 0.0 ,x) ,x))
 
-  ;; Absolute value of f64 x.
-  (def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Value of column col in the first row of rs.
+  (def- head-col ((rs (list dbt/DbRow)) (col i64)) -> dbt/DbVal (vec-ref (dbt/dbrow-vals (car rs)) col))
 
-  ;; Return the ColDef at 0-based index idx in cols (or nil if out of range, 100% tail-recursive).
-  (def- coldef-at ((cols (list dbt/ColDef)) (idx i64)) -> (? dbt/ColDef)
-    (cond
-      ((or (null cols) (fx< idx 0)) nil)
-      ((fx= idx 0) (car cols))
-      (t (coldef-at (cdr cols) (fx- idx 1)))))
+  ;; Error for the status of a plan check, the negated stable code. Checks return plain integers, so
+  ;; a valid plan allocates nothing.
+  (def- plan-err ((status i64)) -> QryErr
+    (cond ((fx= status -1) (QryBadArg)) ((fx= status -3) (QryBadPlan)) ((fx= status -5) (QryWorkLimit))
+          (t (QrySnapshotChanged))))
 
   ;; Only variable-width columns may declare a byte bound. Charge at least 16 B per value and
-  ;; reserve the row maximum for unbounded text and bytes.
-  (def- value-width ((col dbt/ColDef) (lim val/ColLimit)) -> i64
-    (let ((k (val/col-kind-of (dbt/coldef-type col))))
-      (if (null k) (val/MAX-ROW-BYTES)
-        (match k
-          ((val/ColInt) (QRY-MIN-COL-WIDTH))
-          ((val/ColReal) (QRY-MIN-COL-WIDTH))
-          ((val/ColBool) (QRY-MIN-COL-WIDTH))
-          (_ (let ((mb (val/collimit-max-bytes lim)))
-               (cond ((not (val/collimit-has-max-bytes lim)) (val/MAX-ROW-BYTES))
-                     ((fx> mb (QRY-MIN-COL-WIDTH)) mb)
-                     (t (QRY-MIN-COL-WIDTH)))))))))
-
-  ;; Callers validate the column index against the schema before looking up its width.
+  ;; reserve the row maximum for unbounded text and bytes. Callers validate idx against the schema
+  ;; first.
   (def- col-width ((mt val/MobileTable) (idx i64)) -> i64
-    (let ((lims (val/mobiletable-limits mt))
-          (col (coldef-at (dbt/tableschema-cols (val/mobiletable-schema mt)) idx)))
-      (if (or (null col) (fx< idx 0) (fx>= idx (vec-len lims)))
-        (val/MAX-ROW-BYTES) (value-width col (vec-ref lims idx)))))
+    (let* ((lim (vec-ref (val/mobiletable-limits mt) idx)) (mb (val/collimit-max-bytes lim)))
+      (cond ((fx< (col-kind (dbt/tableschema-cols (val/mobiletable-schema mt)) idx) 4) (QRY-MIN-COL-WIDTH))
+            ((not (val/collimit-has-max-bytes lim)) (val/MAX-ROW-BYTES))
+            ((fx> mb (QRY-MIN-COL-WIDTH)) mb)
+            (t (QRY-MIN-COL-WIDTH)))))
 
-  ;; Validate projected column indices and return their count. Cells are charged by actual size on output.
-  (def- check-proj ((cs (list i64)) (ncols i64) (cnt i64)) -> (res/Result i64 QryErr)
+  ;; Kind of the column at a valid index: 1 = integer, 2 = real, 3 = bool, 4 = text or bytes
+  ;; (tail-recursive).
+  (def- col-kind ((cols (list dbt/ColDef)) (idx i64)) -> i64
     (cond
-      ((null cs) (res/Ok cnt))
-      ((or (fx>= cnt (QRY-MAX-PROJ-COLS)) (not (column-index-p (car cs) ncols))) (qr-err (QryBadPlan)))
+      ((null cols) 4)
+      ((fx> idx 0) (col-kind (cdr cols) (fx- idx 1)))
+      (t (let ((k (val/col-kind-of (dbt/coldef-type (car cols)))))
+           (if (null k) 4 (match k ((val/ColInt) 1) ((val/ColReal) 2) ((val/ColBool) 3) (_ 4)))))))
+
+  ;; Validate projected column indices and return their count or a negative status. Cells are
+  ;; charged by actual size on output.
+  (def- check-proj ((cs (list i64)) (ncols i64) (cnt i64)) -> i64
+    (cond
+      ((null cs) cnt)
+      ((or (fx>= cnt (QRY-MAX-PROJ-COLS)) (not (column-index-p (car cs) ncols))) -3)
       (t (check-proj (cdr cs) ncols (fx+ cnt 1)))))
 
-  ;; O(1) literal validation work cost (charges string byte length BEFORE scanning with utf8-valid-p!).
-  (def- literal-work ((v dbt/DbVal)) -> i64
-    (match v ((dbt/DbText s) (fx+ 1 (len s))) (_ 1)))
+  ;; Validate a literal and add its work to acc, or return a negative status. Text charges its byte
+  ;; length BEFORE utf8-valid-p scans it. acc is at most max-w, so the subtraction can't overflow.
+  (def- check-literal ((v dbt/DbVal) (acc i64) (max-w i64)) -> i64
+    (let ((w (match v ((dbt/DbText s) (fx+ 1 (len s))) (_ 1))))
+      (cond
+        ((fx> w (fx- max-w acc)) -5)
+        ((match v ((dbt/DbReal r) (sl/dbm-f64-finite-p r)) ((dbt/DbText s) (sl/dbm-utf8-valid-p s)) (_ t))
+         (fx+ acc w))
+        (t -1))))
 
-  ;; Validate literal DbVal AFTER precharging its length against max-work (returns updated fixed-work accumulator).
-  (def- check-literal-budgeted ((v dbt/DbVal) (lit-acc i64) (max-w i64)) -> (res/Result i64 QryErr)
-    (let ((nxt (cd/add-u60 lit-acc (literal-work v))))
-      (if (or (fx< nxt 0) (fx> nxt max-w))
-        (qr-err (QryWorkLimit))
-        (match v
-          ((dbt/DbReal r) (literal-checked nxt (sl/dbm-f64-finite-p r)))
-          ((dbt/DbText s) (literal-checked nxt (sl/dbm-utf8-valid-p s)))
-          (_ (res/Ok nxt))))))
-
-  ;; Return the charge only for a supported real or text literal.
-  (def- literal-checked ((charge i64) (ok bool)) -> (res/Result i64 QryErr)
-    (if ok (res/Ok charge) (qr-err (QryBadArg))))
-
-  ;; True iff QryBudget has valid positive caps within DB-U60-MAX.
+  ;; True iff QryBudget has positive caps. Every i64 is at most DB-U60-MAX.
   (def- budget-valid-p ((b QryBudget)) -> bool
-    (and (fx> (qrybudget-max-work b) 0) (fx<= (qrybudget-max-work b) (dbt/DB-U60-MAX))
-         (fx> (qrybudget-max-heap b) 0) (fx<= (qrybudget-max-heap b) (dbt/DB-U60-MAX))
-         (fx> (qrybudget-max-rows b) 0) (fx<= (qrybudget-max-rows b) (dbt/DB-U60-MAX))))
+    (and (fx> (qrybudget-max-work b) 0) (fx> (qrybudget-max-heap b) 0) (fx> (qrybudget-max-rows b) 0)))
 
-  ;; Validate QPredIn list (1..1024 literals), precharging literal UTF-8 scan work BEFORE scanning (tail-rec).
-  ;; At most 1024 comparisons of 1 MiB each. Multiply once after validating all literals.
-  (def- check-in-list ((vs (list dbt/DbVal)) (w i64) (cnt i64) (lit-w i64) (max-w i64))
-      -> (res/Result (pair i64 i64) QryErr)
+  ;; Validate the literals of a QPredIn list, of which at most `left` may remain. acc is their work
+  ;; so far or a negative status (tail-rec).
+  (def- check-in-list ((vs (list dbt/DbVal)) (left i64) (acc i64) (max-w i64)) -> i64
     (cond
-      ((null vs) (if (fx= cnt 0) (qr-err (QryBadPlan)) (res/Ok (cons (fx* cnt w) lit-w))))
-      ((fx>= cnt (QRY-MAX-IN-ITEMS)) (qr-err (QryBadPlan)))
-      (t (with-check lw1 (check-literal-budgeted (car vs) lit-w max-w)
-           (check-in-list (cdr vs) w (fx+ cnt 1) lw1 max-w)))))
+      ((or (null vs) (fx< acc 0)) acc)
+      ((fx= left 0) -3)
+      (t (check-in-list (cdr vs) (fx- left 1) (check-literal (car vs) acc max-w) max-w))))
 
   ;; Whether a predicate or projection column index exists in this schema.
   (def- column-index-p ((i i64) (n i64)) -> bool (and (fx>= i 0) (fx< i n)))
 
-  ;; Validate predicate tree (depth <= 8, col bounds, budgeted literal validation) and return
-  ;; `(per-row-work . fixed-lit-work)`. Recursion depth is strictly capped at QRY-MAX-PRED-DEPTH = 8.
+  ;; Validate predicate tree (depth <= 8, col bounds, budgeted literal validation) and return its
+  ;; work per row and its fixed literal work, which is a negative status on error. Recursion depth
+  ;; is strictly capped at QRY-MAX-PRED-DEPTH = 8. An IN list charges at most 1024 comparisons of 1
+  ;; MiB each.
   (def- check-pred ((p QPred) (mt val/MobileTable) (ncols i64) (depth i64) (lit-w i64) (max-w i64))
-      -> (res/Result (pair i64 i64) QryErr)
+      -> (values i64 i64)
     (if (fx> depth (QRY-MAX-PRED-DEPTH))
-      (qr-err (QryBadPlan))
+      (values 0 -3)
       (match p
-        ((QPredTrue) (res/Ok (cons 1 lit-w)))
+        ((QPredTrue) (values 1 lit-w))
         ((or (QPredIsNull c) (QPredIsNotNull c))
-         (if (column-index-p c ncols) (res/Ok (cons (QRY-MIN-COL-WIDTH) lit-w)) (qr-err (QryBadPlan))))
+         (values (QRY-MIN-COL-WIDTH) (if (column-index-p c ncols) lit-w -3)))
         ((or (QPredEq c v) (QPredNe c v) (QPredLt c v) (QPredLe c v) (QPredGt c v) (QPredGe c v))
-         (check-cmp-pred c v mt ncols lit-w max-w))
+         (if (column-index-p c ncols) (values (col-width mt c) (check-literal v lit-w max-w)) (values 0 -3)))
         ((QPredIn c vs)
-         (if (not (column-index-p c ncols)) (qr-err (QryBadPlan)) (check-in-list vs (col-width mt c) 0 lit-w max-w)))
+         (if (or (null vs) (not (column-index-p c ncols))) (values 0 -3)
+           (values (fx* (len vs) (col-width mt c)) (check-in-list vs (QRY-MAX-IN-ITEMS) lit-w max-w))))
         ((QPredNot a) (check-children a nil mt ncols (fx+ depth 1) lit-w max-w))
         ((or (QPredAnd a b) (QPredOr a b)) (check-children a b mt ncols (fx+ depth 1) lit-w max-w)))))
 
   ;; Charge the node before descent. At depth eight, 256 leaves of at most 2^30 units fit easily in i61.
   (def- check-children ((a QPred) (b (? QPred)) (mt val/MobileTable) (ncols i64) (depth i64) (lit-w i64) (max-w i64))
-      -> (res/Result (pair i64 i64) QryErr)
-    (if (fx>= lit-w max-w) (qr-err (QryWorkLimit))
-      (with-check pa (check-pred a mt ncols depth (fx+ lit-w 1) max-w)
-        (if (null b) (res/Ok (cons (fx+ (car pa) 1) (cdr pa)))
-          (with-check pb (check-pred b mt ncols depth (fx+ (cdr pa) 0) max-w)
-            (res/Ok (cons (fx+ (car pa) (car pb)) (cdr pb))))))))
+      -> (values i64 i64)
+    (if (fx>= lit-w max-w) (values 0 -5)
+      (bind (wa la) (check-pred a mt ncols depth (fx+ lit-w 1) max-w)
+        (cond ((fx< la 0) (values 0 la))
+              ((null b) (values (fx+ wa 1) la))
+              (t (bind (wb lb) (check-pred b mt ncols depth la max-w) (values (fx+ wa wb) lb)))))))
 
-  ;; Validate one comparison leaf (precharging literal length BEFORE utf8-valid-p).
-  (def- check-cmp-pred ((c i64) (v dbt/DbVal) (mt val/MobileTable) (ncols i64) (lit-w i64) (max-w i64))
-      -> (res/Result (pair i64 i64) QryErr)
-    (if (not (column-index-p c ncols))
-      (qr-err (QryBadPlan))
-      (with-check lw1 (check-literal-budgeted v lit-w max-w)
-        (res/Ok (cons (col-width mt c) lw1)))))
-
-  ;; At most eight 1 MiB sort keys plus a 16 B PK tie-break fit well within i61.
-  (def- check-sorts ((sks (list SortKey)) (mt val/MobileTable) (ncols i64) (cnt i64) (acc i64))
-      -> (res/Result i64 QryErr)
+  ;; Work per comparison of two rows, or a negative status. At most eight 1 MiB sort keys plus a 16
+  ;; B PK tie-break fit well within i61.
+  (def- check-sorts ((sks (list SortKey)) (mt val/MobileTable) (ncols i64) (cnt i64) (acc i64)) -> i64
     (cond
-      ((null sks) (res/Ok (if (fx= cnt 0) 0 (fx+ acc (QRY-MIN-COL-WIDTH)))))
-      ((fx>= cnt (QRY-MAX-SORT-KEYS)) (qr-err (QryBadPlan)))
-      (t (let ((c (sortkey-col (car sks))))
-           (if (not (column-index-p c ncols))
-             (qr-err (QryBadPlan))
-             (check-sorts (cdr sks) mt ncols (fx+ cnt 1) (fx+ acc (col-width mt c))))))))
+      ((null sks) (if (fx= cnt 0) 0 (fx+ acc (QRY-MIN-COL-WIDTH))))
+      ((or (fx>= cnt (QRY-MAX-SORT-KEYS)) (not (column-index-p (sortkey-col (car sks)) ncols))) -3)
+      (t (check-sorts (cdr sks) mt ncols (fx+ cnt 1) (fx+ acc (col-width mt (sortkey-col (car sks))))))))
 
   ;; True iff sorts is empty OR a single explicit PK-ascending sort key (section 6.2 PK cursor rule).
   (def- sorts-pk-asc-p ((sorts (list SortKey)) (pk-idx i64)) -> bool
@@ -343,54 +331,53 @@
   ;; Total Value Ordering & Exact Kleene 3-Valued Predicate Evaluation (db.aql)
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff v is NULL or NaN (unknown in Kleene 3-valued logic, matching db.aql/unknown-p).
-  (def- unknown-val-p ((v dbt/DbVal)) -> bool
-    (match v ((dbt/DbNull) t) ((dbt/DbReal r) (not (f64= r r))) (_ nil)))
+  ;; True iff v is NULL.
+  (def- null-p ((v dbt/DbVal)) -> bool (match v ((dbt/DbNull) t) (_ nil)))
 
-  ;; Three-valued comparison matching db.aql/cmp3: 1=true, 0=false, -1=unknown (op: 0=Eq,1=Ne,2=Lt,3=Le,4=Gt,5=Ge).
-  (def- cmp3 ((x dbt/DbVal) (v dbt/DbVal) (op i64)) -> i64
-    (if (or (unknown-val-p x) (unknown-val-p v))
-      -1
-      (let ((c (dbt/dbval-compare x v)))
-        (if (cond ((fx= op 0) (fx= c 0)) ((fx= op 1) (not (fx= c 0))) ((fx= op 2) (fx< c 0))
-                  ((fx= op 3) (fx<= c 0)) ((fx= op 4) (fx> c 0)) (t (fx>= c 0)))
-          1 0))))
+  ;; Order of column c and v, or 9 if one of them is NULL. NULL is the only unknown, because rows
+  ;; and literals hold no NaN: writes, segment reads and plan checks all reject it.
+  (def- cell-cmp ((row dbt/DbRow) (c i64) (v dbt/DbVal)) -> i64
+    (match (vec-ref (dbt/dbrow-vals row) c)
+      ((dbt/DbNull) 9)
+      (x (match v ((dbt/DbNull) 9) (_ (dbt/dbval-compare x v))))))
 
-  ;; Three-valued IN matching db.aql/in3 (100% tail-recursive): 1 on match, -1 if unk, else 0.
-  (def- in3 ((x dbt/DbVal) (vs (list dbt/DbVal)) (unk bool)) -> i64
-    (if (null vs)
-      (if unk -1 0)
-      (let ((r (cmp3 x (car vs) 0)))
-        (if (fx= r 1) 1 (in3 x (cdr vs) (or unk (fx< r 0)))))))
+  ;; Three-valued result matching db.aql/cmp3 for the order r of a cell: 2=true, 0=false, 1=unknown,
+  ;; so AND is min, OR is max and NOT is 2 - x. It is hit if r is ord, and else its negation 2 -
+  ;; hit.
+  (def- cmp3 ((r i64) (ord i64) (hit i64)) -> i64
+    (cond ((fx= r ord) hit) ((fx= r 9) 1) (t (fxxor hit 2))))
 
-  ;; Kleene 3-valued AND matching db.aql/and3.
-  (def- and3 ((a i64) (b i64)) -> i64
-    (cond ((or (fx= a 0) (fx= b 0)) 0) ((and (fx= a 1) (fx= b 1)) 1) (t -1)))
+  ;; Three-valued IN of a non-NULL x matching db.aql/in3 (100% tail-recursive): 2 on a match, else 1
+  ;; once an item was NULL, else 0.
+  (def- in3 ((x dbt/DbVal) (vs (list dbt/DbVal)) (miss i64)) -> i64
+    (cond ((null vs) miss)
+          ((fx= (dbt/dbval-compare x (car vs)) 0) 2)
+          (t (in3 x (cdr vs) (if (null-p (car vs)) 1 miss)))))
 
-  ;; Kleene 3-valued OR matching db.aql/or3.
-  (def- or3 ((a i64) (b i64)) -> i64
-    (cond ((or (fx= a 1) (fx= b 1)) 1) ((and (fx= a 0) (fx= b 0)) 0) (t -1)))
+  ;; hit if column c of row is NULL, and else its negation.
+  (def- null3 ((row dbt/DbRow) (c i64) (hit i64)) -> i64
+    (if (null-p (vec-ref (dbt/dbrow-vals row) c)) hit (fxxor hit 2)))
 
-  ;; Kleene 3-valued NOT matching db.aql/AqlNot (NOT unknown = unknown!).
-  (def- not3 ((a i64)) -> i64 (if (fx< a 0) -1 (fx- 1 a)))
-
-  ;; Evaluate validated predicate p over row under Kleene 3VL (1=true, 0=false, -1=unknown; depth <= 8).
+  ;; Evaluate validated predicate p over row under Kleene 3VL with the values of cmp3 (depth <= 8).
   (def- eval-pred3 ((p QPred) (row dbt/DbRow)) -> i64
-    (let ((vs (dbt/dbrow-vals row)))
-      (match p
-        ((QPredTrue) 1)
-        ((QPredIsNull c) (match (vec-ref vs c) ((dbt/DbNull) 1) (_ 0)))
-        ((QPredIsNotNull c) (match (vec-ref vs c) ((dbt/DbNull) 0) (_ 1)))
-        ((QPredEq c v) (cmp3 (vec-ref vs c) v 0))
-        ((QPredNe c v) (cmp3 (vec-ref vs c) v 1))
-        ((QPredLt c v) (cmp3 (vec-ref vs c) v 2))
-        ((QPredLe c v) (cmp3 (vec-ref vs c) v 3))
-        ((QPredGt c v) (cmp3 (vec-ref vs c) v 4))
-        ((QPredGe c v) (cmp3 (vec-ref vs c) v 5))
-        ((QPredIn c ls) (in3 (vec-ref vs c) ls nil))
-        ((QPredAnd a b) (and3 (eval-pred3 a row) (eval-pred3 b row)))
-        ((QPredOr a b) (or3 (eval-pred3 a row) (eval-pred3 b row)))
-        ((QPredNot a) (not3 (eval-pred3 a row))))))
+    (match p
+      ((QPredTrue) 2)
+      ((QPredIsNull c) (null3 row c 2))
+      ((QPredIsNotNull c) (null3 row c 0))
+      ((QPredEq c v) (cmp3 (cell-cmp row c v) 0 2))
+      ((QPredNe c v) (cmp3 (cell-cmp row c v) 0 0))
+      ((QPredLt c v) (cmp3 (cell-cmp row c v) -1 2))
+      ((QPredLe c v) (cmp3 (cell-cmp row c v) 1 0))
+      ((QPredGt c v) (cmp3 (cell-cmp row c v) 1 2))
+      ((QPredGe c v) (cmp3 (cell-cmp row c v) -1 0))
+      ((QPredIn c ls) (let ((x (vec-ref (dbt/dbrow-vals row) c))) (if (null-p x) 1 (in3 x ls 0))))
+      ((QPredAnd a b)
+       (let ((x (eval-pred3 a row)))
+         (if (fx= x 0) 0 (let ((y (eval-pred3 b row))) (if (fx< y x) y x)))))
+      ((QPredOr a b)
+       (let ((x (eval-pred3 a row)))
+         (if (fx= x 2) 2 (let ((y (eval-pred3 b row))) (if (fx> y x) y x)))))
+      ((QPredNot a) (fx- 2 (eval-pred3 a row)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Precharged Access Path & Filter Execution (100% Tail-Recursive)
@@ -411,25 +398,42 @@
       ;; Both hi < 0 and lo <= hi < 0, so (hi - lo) cannot overflow i61!
       (t (let ((d (fx- hi lo))) (if (fx< d max-span) (fx+ d 1) -1)))))
 
-  ;; Filter candidate PKs through Kleene 3VL predicate p (keeping ONLY rows where eval-pred3 == 1, tail-rec).
-  (def- filter-pks-loop ((pks (list i64)) (rmap (map i64 dbt/DbRow)) (p QPred) (acc (list dbt/DbRow)))
-      -> (list dbt/DbRow)
+  ;; Filter candidate PKs through Kleene 3VL predicate p, keeping ONLY rows where eval-pred3 == 2 or
+  ;; all rows when p is nil (tail-rec).
+  (def- filter-pks-loop ((pks (list i64)) (rmap (map i64 dbt/DbRow)) (p (? QPred))
+                         (acc (list dbt/DbRow))) -> (list dbt/DbRow)
     (if (null pks)
       (reverse acc)
       (let ((r (get rmap (car pks))))
-        (filter-pks-loop (cdr pks) rmap p (if (fx= (eval-pred3 p r) 1) (cons r acc) acc)))))
+        (filter-pks-loop (cdr pks) rmap p
+                         (if (or (null p) (fx= (eval-pred3 p r) 2)) (cons r acc) acc)))))
 
-  ;; Filter already-decoded rows through Kleene 3VL predicate p (keeping ONLY rows where eval-pred3 == 1, tail-rec).
+  ;; Filter the rows from slot i of chunk ck on and of the chunks cids in the same way, in front of
+  ;; acc and so in descending PK order (tail-rec).
+  (def- filter-chunks-loop ((ck (? (vec (? dbt/DbRow)))) (i i64) (cids (list i64))
+                            (chunks (map i64 (vec (? dbt/DbRow)))) (p (? QPred))
+                            (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (cond
+      ((and (not (null ck)) (fx< i 64))
+       (let ((r (vec-ref ck i)))
+         (filter-chunks-loop ck (fx+ i 1) cids chunks p
+                             (if (and (not (null r)) (or (null p) (fx= (eval-pred3 p r) 2))) (cons r acc) acc))))
+      ((null cids) acc)
+      (t (filter-chunks-loop (get chunks (car cids)) 0 (cdr cids) chunks p acc))))
+
+  ;; Filter already-decoded rows through Kleene 3VL predicate p (keeping ONLY rows where eval-pred3
+  ;; == 2, tail-rec).
   (def- filter-rows-loop ((rs (list dbt/DbRow)) (p QPred) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
     (if (null rs)
       (reverse acc)
       (let ((r (car rs)))
-        (filter-rows-loop (cdr rs) p (if (fx= (eval-pred3 p r) 1) (cons r acc) acc)))))
+        (filter-rows-loop (cdr rs) p (if (fx= (eval-pred3 p r) 2) (cons r acc) acc)))))
 
-  ;; Charge every candidate's work and list storage before reading rows. Payloads are metered as they are visited.
-  ;; At most 2^31-1 rows x 65 aggregate cells of 1 MiB plus fixed charges fit in u60.
+  ;; Total work and heap of a plan, or a work of -1 above the budget. Charge every candidate's work
+  ;; and list storage before reading rows. Payloads are metered as they are visited. At most 2^31-1
+  ;; rows x 65 aggregate cells of 1 MiB plus fixed charges fit in u60.
   (def- chk-sbud ((keys-n i64) (est-n i64) (per-w i64) (sort-w i64) (extra-w-fixed i64)
-                   (per-h i64) (extra-h-fixed i64) (b QryBudget)) -> (? (pair i64 i64))
+                   (per-h i64) (extra-h-fixed i64) (b QryBudget)) -> (values i64 i64)
     (let* ((keys-w (fx* keys-n (fx* (ceil-log2 keys-n 2) (QRY-MIN-COL-WIDTH))))
            ;; 256 predicate leaves x 1024 comparisons plus 32 sort passes still fit before row multiplication.
            (row-w (fx+ per-w (fx* (ceil-log2 est-n 1) sort-w)))
@@ -438,26 +442,27 @@
            (keys-h (fx* keys-n 96))
            (rows-h (fx* est-n (fx+ (QRY-ROW-OVERHEAD-HEAP) per-h)))
            (tot-h (fx+ (fx+ keys-h rows-h) extra-h-fixed)))
-      (if (or (fx< tot-w 0) (fx> tot-w (qrybudget-max-work b)) (fx> tot-h (qrybudget-max-heap b)))
-        nil
-        (cons tot-w tot-h))))
+      (values (if (or (fx> tot-w (qrybudget-max-work b)) (fx> tot-h (qrybudget-max-heap b))) -1 tot-w) tot-h)))
 
   ;; Normalize bounds once. Only a point lookup bypasses sorting the overlay keys on segment reads.
   (def- access-bounds ((acc AccessPath)) -> (values i64 i64 bool bool)
     (match acc ((AccPk pk) (values pk pk t nil)) ((AccPkRange lo hi) (values lo hi nil nil))
                ((AccScan) (values (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) nil t))))
 
-  ;; Reversed bounds fail before budgeted predicate validation, so a small maxWork cannot mask QryBadArg.
-  (def- reversed-p ((acc AccessPath)) -> bool (match acc ((AccPkRange lo hi) (if (fx> lo hi) t nil)) (_ nil)))
-
-  ;; Share admission across all access paths, then charge each visited row's encoded size against the remaining heap.
-  (def- run-access-and-filter ((ts en/TableSnap) (acc AccessPath) (pred QPred) (pred-w i64) (sort-w i64)
-                               (per-h i64) (extra-w-fixed i64) (lim i64) (off i64) (after (? i64))
-                               (extra-h-fixed i64) (b QryBudget) (vc vv/VerifiedCache))
+  ;; Finish the plan checks, share admission across all access paths, then charge each visited row's
+  ;; encoded size against the remaining heap. A negative lim or sort-w is the status of an earlier
+  ;; or later check of the caller. Reversed bounds fail before the predicate, so a small maxWork
+  ;; cannot mask QryBadArg.
+  (def- run-access-and-filter ((ts en/TableSnap) (mt val/MobileTable) (acc AccessPath) (pred QPred)
+                               (per-w i64) (sort-w i64) (per-h i64) (fixed-w i64) (lim i64) (off i64)
+                               (after (? i64)) (extra-h-fixed i64) (b QryBudget) (vc vv/VerifiedCache))
       -> (vv/VblkResult (res/Result (pair (list dbt/DbRow) (pair i64 i64)) QryErr))
     (bind (start hi point scan) (access-bounds acc)
-      (let* ((rc (en/tablesnap-row-count ts)) (sv (en/tablesnap-seg-view ts))
-           (tid (dbt/tableschema-id (val/mobiletable-schema (en/tablesnap-table ts))))
+     (bind (leaf-w lit-w)
+           (check-pred pred mt (vec-len (val/mobiletable-col-ids mt)) 0 0 (qrybudget-max-work b))
+      (let* ((status (cond ((fx< lim 0) lim) ((fx> start hi) -1) ((fx< lit-w 0) lit-w) (t sort-w)))
+           (rc (en/tablesnap-row-count ts)) (sv (en/tablesnap-seg-view ts))
+           (tid (dbt/tableschema-id (val/mobiletable-schema mt)))
            (delta (en/tablesnap-delta-rows ts)) (chunks (en/tablesnap-delta-chunks ts))
            (tombs (en/tablesnap-tombstones ts)) (cap (qrybudget-max-rows b))
            ;; A narrow range bounds its own matches, even in a table with more than max-rows rows.
@@ -467,10 +472,10 @@
            ;; exhausted, pagination drops the last key without incrementing the largest signed PK.
            (fits (and (not scan) (fx<= most cap)))
            (lo (if (and fits (not (null after)) (fx>= after start)) (if (fx>= after hi) hi (fx+ after 1)) start))
-           (all (match pred ((QPredTrue) t) (_ nil)))
+           (filter (match pred ((QPredTrue) nil) (_ pred)))
            (full-n (if (fx> most cap) (fx+ cap 1) most))
            ;; The offset increases the visited prefix but never the number of output vectors.
-           (probe-n (if (and fits all (fx= sort-w 0) (fx> lim 0) (fx< off (fx- most lim)))
+           (probe-n (if (and fits (null filter) (fx= sort-w 0) (fx> lim 0) (fx< off (fx- most lim)))
                       (fx+ off (fx+ lim 1)) full-n))
            (span (narrow-span-or-neg lo hi (if sv probe-n full-n)))
            ;; Reserve only the rows a page can retain. A resident range also meters the absent keys it probes.
@@ -479,24 +484,33 @@
                      (fx> span 0)))
            ;; Every path that materializes the overlay sorts its keys, and a scan also sorts the segment's.
            (keys (cond (scan rc) ((or direct point) 0) (t (en/tablesnap-delta-count ts))))
+           (pred-w (fx+ leaf-w per-w))
            (row-w (if (or scan (and (null sv) (not direct))) pred-w (fx+ pred-w (QRY-MIN-COL-WIDTH))))
            ;; A scan pays for every physical row, overlay row and tombstone, even if none is live or fits max-rows.
            (td (if (and scan sv) (rsv/row-seg-find-table sv tid) nil))
            (phys (if (null td) 0 (rsv/rowsegtabledir-nrows td)))
-           (scan-n (if scan (fx+ (fx+ phys (en/tablesnap-delta-count ts)) (map-len tombs)) 0))
-           (chg (chk-sbud keys est-n row-w (if point 0 sort-w)
-                          (cd/add-u60 extra-w-fixed (fx* scan-n (QRY-MIN-COL-WIDTH))) per-h
-                          (if scan (fx+ extra-h-fixed (scan-heap ts td phys)) extra-h-fixed) b)))
-      (cond
-        ((or (null chg) (and scan (fx> rc cap))) (qerr vc (QryWorkLimit)))
-        (scan (let ((rm (en/tablesnap-rows-checked-vcache ts vc)))
+           (scan-n (if scan (fx+ (fx+ phys (en/tablesnap-delta-count ts)) (map-len tombs)) 0)))
+       (bind (work heap)
+             (chk-sbud keys est-n row-w (if point 0 sort-w)
+                       (cd/add-u60 (cd/add-u60 lit-w fixed-w) (fx* scan-n (QRY-MIN-COL-WIDTH))) per-h
+                       (if scan (fx+ extra-h-fixed (scan-heap ts td phys)) extra-h-fixed) b)
+        (cond
+        ((fx< status 0) (qerr vc (plan-err status)))
+        ((or (fx< work 0) (and scan (fx> rc cap))) (qerr vc (QryWorkLimit)))
+        ;; Without a segment a scan reads the overlay in place, because each chunk holds its rows in
+        ;; PK order.
+        (scan (let ((rm (if sv (en/tablesnap-rows-checked-vcache ts vc)
+                          (vv/make-vblkresult vc nil nil (res/Ok delta)))))
                 (match (vv/vblkresult-val rm)
                   ((res/Err _) (qfwd rm (QryBadPayload)))
                   ((res/Ok rmap)
-                   (qok rm (cons (filter-pks-loop (map-keys rmap) rmap pred nil) chg))))))
+                   (let ((sparse (filter-pks-loop (map-keys rmap) rmap filter nil))
+                         (dense (filter-chunks-loop nil 0 (if sv nil (map-keys chunks)) chunks filter nil)))
+                     (qok rm (cons (if (null dense) sparse (merge-rows (reverse sparse) dense nil 1 nil))
+                                   (cons work heap))))))))
         (t
-         (let* ((max-skips (fx/ (fx- (qrybudget-max-work b) (car chg)) (QRY-MIN-COL-WIDTH)))
-                (left (fx- (qrybudget-max-heap b) (cdr chg)))
+         (let* ((max-skips (fx/ (fx- (qrybudget-max-work b) work) (QRY-MIN-COL-WIDTH)))
+                (left (fx- (qrybudget-max-heap b) heap))
                 (rr (if direct
                       (vv/make-vblkresult vc nil nil
                         (res/Ok (rsv/delta-range-metered delta chunks lo span probe-n max-skips 0 left nil)))
@@ -506,10 +520,12 @@
              ((res/Err _) (qfwd rr (QryBadPayload)))
              ((res/Ok pr)
               (let ((rs (car pr)) (skips (car (cdr pr))) (rem (cdr (cdr pr))))
-                (if (or (fx< skips 0) (fx< rem 0) (fx> (len rs) cap)) (qfwd rr (QryWorkLimit))
-                  (qok rr (cons (if all rs (filter-rows-loop rs pred nil))
-                               (cons (fx+ (car chg) (fx* skips (QRY-MIN-COL-WIDTH)))
-                                     (fx- (qrybudget-max-heap b) rem))))))))))))))
+                ;; Only a range that can overflow max-rows has to count its rows.
+                (if (or (fx< skips 0) (fx< rem 0) (and (fx> most cap) (fx> (len rs) cap)))
+                  (qfwd rr (QryWorkLimit))
+                  (qok rr (cons (if (null filter) rs (filter-rows-loop rs filter nil))
+                               (cons (fx+ work (fx* skips (QRY-MIN-COL-WIDTH)))
+                                     (fx- (qrybudget-max-heap b) rem))))))))))))))))
 
   ;; Materialization precedes the overlay. Cover its rows and all physical spans, and top up the live-row reservation
   ;; when deletes leave fewer live rows than physical rows. Never charge the same row overhead twice.
@@ -520,63 +536,89 @@
              (if (fx> extra 0) (fx* extra (QRY-ROW-OVERHEAD-HEAP)) 0)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; O(n log n) Tail-Recursive Bottom-Up Merge Sort, Projection & Pagination
+  ;; O(n log n) Merge Sort, O(n log k) Page Selection, Projection & Pagination
   ;; ---------------------------------------------------------------------------
 
-  ;; Compare two rows according to sort keys sks, breaking ties deterministically by ascending PK (tail-rec).
+  ;; Compare two rows according to sort keys sks, breaking ties deterministically by ascending PK
+  ;; (tail-rec). NULL sorts below every value, so a pair with a NULL takes its direction from
+  ;; nulls-last, not desc.
   (def- cmp-rows-by-sorts ((a dbt/DbRow) (b dbt/DbRow) (sks (list SortKey))) -> i64
     (if (null sks)
       (let ((pa (dbt/dbrow-pk a)) (pb (dbt/dbrow-pk b)))
         (cond ((fx< pa pb) -1) ((fx> pa pb) 1) (t 0)))
-      (let* ((sk (car sks))
-             (va (vec-ref (dbt/dbrow-vals a) (sortkey-col sk)))
-             (vb (vec-ref (dbt/dbrow-vals b) (sortkey-col sk)))
-             (na (match va ((dbt/DbNull) t) (_ nil)))
-             (nb (match vb ((dbt/DbNull) t) (_ nil))))
+      (let* ((sk (car sks)) (col (sortkey-col sk)) (desc (sortkey-desc sk)) (last (sortkey-nulls-last sk))
+             (va (vec-ref (dbt/dbrow-vals a) col)) (vb (vec-ref (dbt/dbrow-vals b) col))
+             (c (dbt/dbval-compare va vb)))
         (cond
-          ((and na nb) (cmp-rows-by-sorts a b (cdr sks)))
-          (na (if (sortkey-nulls-last sk) 1 -1))
-          (nb (if (sortkey-nulls-last sk) -1 1))
-          (t (let* ((raw (dbt/dbval-compare va vb))
-                    (c (if (sortkey-desc sk) (fx- 0 raw) raw)))
-               (if (fx= c 0) (cmp-rows-by-sorts a b (cdr sks)) c)))))))
+          ((fx= c 0) (cmp-rows-by-sorts a b (cdr sks)))
+          ((if (or (eq desc last) (null-p va) (null-p vb)) last desc) (fx- 0 c))
+          (t c)))))
 
-  ;; Merge two sorted DbRow lists stably (100% tail-recursive).
-  (def- merge-rows ((a (list dbt/DbRow)) (b (list dbt/DbRow)) (sks (list SortKey)) (acc (list dbt/DbRow)))
-      -> (list dbt/DbRow)
+  ;; Merge two runs in direction -dir into one in direction dir in front of acc, so no merge has to
+  ;; reverse its output (100% tail-recursive).
+  (def- merge-rows ((a (list dbt/DbRow)) (b (list dbt/DbRow)) (sks (list SortKey)) (dir i64)
+                    (acc (list dbt/DbRow))) -> (list dbt/DbRow)
     (cond
-      ((null a) (sl/dbm-rev-append acc b))
-      ((null b) (sl/dbm-rev-append acc a))
-      ((fx<= (cmp-rows-by-sorts (car a) (car b) sks) 0) (merge-rows (cdr a) b sks (cons (car a) acc)))
-      (t (merge-rows a (cdr b) sks (cons (car b) acc)))))
+      ((null a) (sl/dbm-rev-append b acc))
+      ((null b) (sl/dbm-rev-append a acc))
+      ((fx> (fx* dir (cmp-rows-by-sorts (car a) (car b) sks)) 0)
+       (merge-rows (cdr a) b sks dir (cons (car a) acc)))
+      (t (merge-rows a (cdr b) sks dir (cons (car b) acc)))))
 
-  ;; Seed the merge with stable two-row runs, avoiding a singleton list and first merge for every row.
-  (def- to-runs ((rs (list dbt/DbRow)) (sks (list SortKey)) (acc (list (list dbt/DbRow)))) -> (list (list dbt/DbRow))
+  ;; Sort the first n >= 1 rows, ascending for dir 1 and descending for dir -1, and also return the
+  ;; other rows. Up to three rows are placed directly, and every level above allocates one cell per
+  ;; row. PKs are unique, so the order is total. The depth is log2 n.
+  (def- sort-n ((rs (list dbt/DbRow)) (n i64) (sks (list SortKey)) (dir i64))
+      -> (values (list dbt/DbRow) (list dbt/DbRow))
     (cond
-      ((null rs) (reverse acc))
-      ((null (cdr rs)) (reverse (cons rs acc)))
-      (t (let ((a (car rs)) (b (car (cdr rs))))
-           (to-runs (cdr (cdr rs)) sks
-                    (cons (if (fx<= (cmp-rows-by-sorts a b sks) 0) (list a b) (list b a)) acc))))))
+      ((fx= n 1) (values (list (car rs)) (cdr rs)))
+      ((fx> n 3)
+       (bind (a mid) (sort-n rs (fx- n (fxshr n 1)) sks (fx- 0 dir))
+         (bind (b end) (sort-n mid (fxshr n 1) sks (fx- 0 dir))
+           (values (merge-rows a b sks dir nil) end))))
+      (t (let* ((x (car rs)) (y (car (cdr rs))) (more (cdr (cdr rs)))
+                (swap (fx> (fx* dir (cmp-rows-by-sorts x y sks)) 0))
+                (lo (if swap y x)) (hi (if swap x y)))
+           (if (fx= n 2) (values (list lo hi) more)
+             (let ((z (car more)))
+               (values (cond ((fx< (fx* dir (cmp-rows-by-sorts z lo sks)) 0) (list z lo hi))
+                             ((fx< (fx* dir (cmp-rows-by-sorts z hi sks)) 0) (list lo z hi))
+                             (t (list lo hi z)))
+                       (cdr more))))))))
 
-  ;; Merge adjacent runs pairwise (100% tail-recursive).
-  (def- merge-pairs ((runs (list (list dbt/DbRow))) (sks (list SortKey)) (acc (list (list dbt/DbRow))))
-      -> (list (list dbt/DbRow))
+  ;; True iff every row of rs compares to the next one with result c.
+  (def- run-p ((rs (list dbt/DbRow)) (sks (list SortKey)) (c i64)) -> bool
+    (or (null (cdr rs))
+        (and (fx= (cmp-rows-by-sorts (car rs) (car (cdr rs)) sks) c) (run-p (cdr rs) sks c))))
+
+  ;; Sort rows by sks and PK, ascending for dir 1 and descending for dir -1, in O(n log n) time.
+  ;; Eight or more rows that already arrive in either order need no merge. With k > 0 only the first
+  ;; k rows have to be there.
+  (def- sort-rows ((rs (list dbt/DbRow)) (sks (list SortKey)) (dir i64) (k i64)) -> (list dbt/DbRow)
+    (let ((n (len rs)))
+      (if (fx< n 2) rs
+        (let ((c (if (fx< n 8) 0 (cmp-rows-by-sorts (car rs) (car (cdr rs)) sks))))
+          (cond
+            ((or (fx= c 0) (not (run-p (cdr rs) sks c)))
+             (if (fx> k 0) (top-rows rs k sks nil (fx* k 2) nil)
+               (bind (out _) (sort-n rs n sks dir) out)))
+            ((fx= c dir) (reverse rs))
+            (t rs))))))
+
+  ;; First k rows of rs in ascending order, followed by at most as many others. best holds
+  ;; candidates and room is how many more it takes before it is sorted and cut to the k best. From
+  ;; then on a row has to sort before the last of them, cut. In random order few rows do. The worst
+  ;; case is O(n log k).
+  (def- top-rows ((rs (list dbt/DbRow)) (k i64) (sks (list SortKey)) (best (list dbt/DbRow)) (room i64)
+                  (cut (? dbt/DbRow))) -> (list dbt/DbRow)
     (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (merge-pairs (cdr (cdr runs)) sks (cons (merge-rows (car runs) (car (cdr runs)) sks nil) acc)))))
-
-  ;; Repeatedly merge runs until <= 1 run remains (O(n log n), 100% tail-recursive).
-  (def- sort-runs ((runs (list (list dbt/DbRow))) (sks (list SortKey))) -> (list dbt/DbRow)
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (sort-runs (merge-pairs runs sks nil) sks))))
-
-  ;; Sort rows by sks in O(n log n) time (no-op when sks is empty since rows are already in PK order).
-  (def- sort-rows ((rs (list dbt/DbRow)) (sks (list SortKey))) -> (list dbt/DbRow)
-    (if (null sks) rs (sort-runs (to-runs rs sks nil) sks)))
+      ((null rs) (sort-rows best sks 1 0))
+      ((fx= room 0)
+       (let ((kept (page-start (sort-rows best sks -1 0) k nil)))
+         (top-rows rs k sks kept k (car kept))))
+      ((and (not (null cut)) (fx> (cmp-rows-by-sorts (car rs) cut sks) 0))
+       (top-rows (cdr rs) k sks best room cut))
+      (t (top-rows (cdr rs) k sks (cons (car rs) best) (fx- room 1) cut))))
 
   ;; Project one row's values vector according to column index list cs (100% tail-recursive).
   (def- proj-vals-loop ((src (vec dbt/DbVal)) (cs (list i64)) (i i64) (out (!vec dbt/DbVal))) -> (vec dbt/DbVal)
@@ -605,244 +647,197 @@
            (take-page (cdr rs) (fx- lim 1) cs n work (fx+ heap (if (fx> enc floor) enc floor)) max-h pk
                       (cons out acc))))))
 
-  ;; Validate and normalize the page once for both admission and output. Only PageAll accepts zero.
+  ;; Validate and normalize the page once for both admission and output. A negative limit is the
+  ;; status of a bad page. Only PageAll accepts zero.
   (def- page-bounds ((page PageSpec) (sorts (list SortKey)) (pk-idx i64) (sid SnapId))
-      -> (values i64 i64 (? i64) (list SortKey) (? QryErr))
+      -> (values i64 i64 (? i64) (list SortKey))
     (match page
-      ((PageAll n) (values n 0 nil sorts (if (fx< n 0) (QryBadArg) nil)))
+      ((PageAll n) (values (if (fx< n 0) -1 n) 0 nil sorts))
       ((PagePkCursor has-pk pk n)
-       (values n 0 (if has-pk pk nil) nil
-         (cond ((fx<= n 0) (QryBadArg)) ((not (sorts-pk-asc-p sorts pk-idx)) (QryBadPlan)) (t nil))))
+       (values (cond ((fx<= n 0) -1) ((sorts-pk-asc-p sorts pk-idx) n) (t -3)) 0 (if has-pk pk nil) nil))
       ((PageOffset exp off n)
-       (values n off nil sorts
-         (cond ((or (fx< off 0) (fx<= n 0)) (QryBadArg)) ((not (snapid-eq exp sid)) (QrySnapshotChanged)) (t nil))))))
+       (values (cond ((or (fx< off 0) (fx<= n 0)) -1) ((snapid-eq exp sid) n) (t -6)) off nil sorts))))
 
-  ;; Check the shared budget and fetch a table before validating any query plan.
-  (def- query-table ((snap en/DbSnap) (tid i64) (budget QryBudget)) -> (res/Result en/TableSnap QryErr)
-    (if (not (budget-valid-p budget))
-      (qr-err (QryBadArg))
-      (let ((ts (get-or (en/dbsnap-tables snap) tid nil)))
-        (if (null ts) (qr-err (QryNotFound)) (res/Ok ts)))))
-
-  ;; Private worker for qry-exec-vcache (closed-world non-acyclic worker preventing duplicate specialization).
-  (def- qry-exec-w ((snap en/DbSnap) (sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (sorts (list SortKey))
-                    (proj (list i64)) (page PageSpec) (budget QryBudget) (vc vv/VerifiedCache))
-      -> (vv/VblkResult (res/Result QryResult QryErr))
-    (if (fx< (len (en/dbsnap-schema-fp snap)) 0)
-      (qry-exec-w snap sid tid acc pred sorts proj page budget vc)
-      (with-query ts vc (query-table snap tid budget)
-        (let* ((mt (en/tablesnap-table ts)) (pk-idx (en/tablesnap-pk-idx ts))
-               (ncols (vec-len (val/mobiletable-col-ids mt))) (max-w (qrybudget-max-work budget)))
-           (bind (lim off after eff-sorts pg-err) (page-bounds page sorts pk-idx sid)
-             (if (or pg-err (reversed-p acc)) (qerr vc (if pg-err pg-err (QryBadArg)))
-               (with-query pr-pred vc (check-pred pred mt ncols 0 0 max-w)
-                 (with-query sort-w vc (check-sorts eff-sorts mt ncols 0 0)
-                   (with-query proj-cnt vc (check-proj proj ncols 0)
-                     (let* ((proj-row-w (fx* proj-cnt (QRY-MIN-COL-WIDTH)))
-                            (raf (run-access-and-filter ts acc pred (fx+ (car pr-pred) proj-row-w) sort-w 0
-                                   (cd/add-u60 (cdr pr-pred) proj-row-w) lim off after
-                                   (QRY-RESULT-WRAPPER-HEAP) budget vc)))
-                       (with-query-result af raf
-                         (let* ((rs (page-start (sort-rows (car af) eff-sorts) off after))
-                                (r (take-page rs (if (fx= lim 0) (qrybudget-max-rows budget) lim) proj proj-cnt
-                                     (car (cdr af)) (cdr (cdr af)) (qrybudget-max-heap budget) 0 nil)))
-                           (if (null r) (qfwd raf (QryWorkLimit))
-                             (qok raf r))))))))))))))
-
-  ;; Execute a budgeted single-table row query on snapshot snap with incarnation sid, threading VerifiedCache.
+  ;; Execute a budgeted single-table row query on snapshot snap with incarnation sid, threading
+  ;; VerifiedCache. The never-taken self call keeps one copy of this function.
   (def qry-exec-vcache ((snap en/DbSnap) (sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (sorts (list SortKey))
                         (proj (list i64)) (page PageSpec) (budget QryBudget) (vc vv/VerifiedCache))
       -> (vv/VblkResult (res/Result QryResult QryErr))
-    (qry-exec-w snap sid tid acc pred sorts proj page budget vc))
+    (if (fx< (len (en/dbsnap-schema-fp snap)) 0)
+      (qry-exec-vcache snap sid tid acc pred sorts proj page budget vc)
+      (with-table ts vc snap tid budget
+        (let* ((mt (en/tablesnap-table ts)) (ncols (vec-len (val/mobiletable-col-ids mt)))
+               (proj-cnt (check-proj proj ncols 0)) (proj-w (fx* proj-cnt (QRY-MIN-COL-WIDTH)))
+               (n (fx/ (en/tablesnap-row-count ts) 4)))
+          (bind (lim off after sks) (page-bounds page sorts (en/tablesnap-pk-idx ts) sid)
+            (let* (;; A page of less than a quarter of the table selects its rows instead of sorting all of them.
+                   (top (if (and (fx> lim 0) (fx< lim n) (fx< off (fx- n lim))) (fx+ (fx+ off lim) 1) 0))
+                   (sort-w (if (fx< proj-cnt 0) -3 (check-sorts sks mt ncols 0 0)))
+                   (raf (run-access-and-filter ts mt acc pred proj-w sort-w 0 proj-w lim off after
+                                               (QRY-RESULT-WRAPPER-HEAP) budget vc)))
+              (with-query-result af raf
+                (let ((r (take-page
+                           ;; Without sort keys the rows are already in PK order.
+                           (page-start (if (null sks) (car af) (sort-rows (car af) sks 1 top)) off after)
+                           (if (fx= lim 0) (qrybudget-max-rows budget) lim) proj proj-cnt
+                           (car (cdr af)) (cdr (cdr af)) (qrybudget-max-heap budget) 0 nil)))
+                  (if (null r) (qfwd raf (QryWorkLimit)) (qok raf r))))))))))
 
   ;; Execute a budgeted single-table row query on immutable snapshot snap (eager compatibility wrapper).
   (def qry-exec ((snap en/DbSnap) (sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (sorts (list SortKey))
                  (proj (list i64)) (page PageSpec) (budget QryBudget)) -> (res/Result QryResult QryErr)
-    (vv/vblkresult-val (qry-exec-w snap sid tid acc pred sorts proj page budget (vv/vv-cache-new 0))))
+    (vv/vblkresult-val (qry-exec-vcache snap sid tid acc pred sorts proj page budget (vv/vv-cache-new 0))))
 
   ;; ---------------------------------------------------------------------------
   ;; Budgeted Ungrouped & Grouped Aggregates (Exact db.aql Oracle Semantics)
   ;; ---------------------------------------------------------------------------
 
-  ;; Validate column index c against required kind (1=int, 2=numeric) for AggOp validation.
-  (def- check-agg-col-kind ((cols (list dbt/ColDef)) (c i64) (req i64)) -> bool
-    (let ((cd0 (coldef-at cols c)))
-      (if (null cd0)
-        nil
-        (let ((k (val/col-kind-of (dbt/coldef-type cd0))))
-          (if (null k)
-            nil
-            (match k
-              ((val/ColInt) t)
-              ((val/ColReal) (fx= req 2))
-              (_ nil)))))))
-
-  ;; Validate one AggOp against table schema and return `(work-per-row . out-heap)`.
-  (def- check-one-agg ((op AggOp) (mt val/MobileTable) (ncols i64)) -> (res/Result (pair i64 i64) QryErr)
-    (let ((cols (dbt/tableschema-cols (val/mobiletable-schema mt))))
-      (bind (c check width?)
-          (match op
-            ((AggCountStar) (values 0 0 nil))
-            ((AggCountCol c) (values c 3 nil))
-            ((AggSumInt c) (values c 1 nil))
-            ((or (AggSumReal c) (AggAvg c)) (values c 2 nil))
-            ((or (AggMin c) (AggMax c)) (values c 3 t)))
-        (if (cond ((fx= check 0) t)
-                  ((fx= check 3) (column-index-p c ncols))
-                  (t (check-agg-col-kind cols c check)))
-          (let ((w (if width? (col-width mt c) (QRY-MIN-COL-WIDTH))))
-            (res/Ok (cons w (if width? (fx+ w (QRY-AGG-CELL-HEAP)) (QRY-AGG-CELL-HEAP)))))
-          (qr-err (QryBadPlan))))))
-
-  ;; At most 64 cells, each <= 1 MiB + 96 bytes, plus the result wrapper.
+  ;; Validate the aggregate operations and return their work per row and result heap, or a negative
+  ;; work as the status. At most 64 cells, each <= 1 MiB + 96 bytes, plus the result wrapper. req is
+  ;; the required column kind: 0 = any, 1 = integer, 2 = numeric, 3 = any, with a result as wide as
+  ;; the column.
   (def- check-agg-ops ((ops (list AggOp)) (mt val/MobileTable) (ncols i64) (cnt i64) (w-acc i64) (h-acc i64))
-      -> (res/Result (pair i64 i64) QryErr)
+      -> (values i64 i64)
     (cond
-      ((null ops)
-       (if (fx= cnt 0) (qr-err (QryBadPlan)) (res/Ok (cons w-acc (fx+ h-acc (QRY-RESULT-WRAPPER-HEAP))))))
-      ((fx>= cnt (QRY-MAX-AGG-OPS)) (qr-err (QryBadPlan)))
-      (t (with-check pr (check-one-agg (car ops) mt ncols)
-           (check-agg-ops (cdr ops) mt ncols (fx+ cnt 1) (fx+ w-acc (car pr)) (fx+ h-acc (cdr pr)))))))
+      ((null ops) (values (if (fx= cnt 0) -3 w-acc) h-acc))
+      ((fx>= cnt (QRY-MAX-AGG-OPS)) (values -3 0))
+      (t (bind (c req)
+             (match (car ops)
+               ((AggCountStar) (values 0 0))
+               ((AggCountCol c) (values c 0))
+               ((AggSumInt c) (values c 1))
+               ((or (AggSumReal c) (AggAvg c)) (values c 2))
+               ((or (AggMin c) (AggMax c)) (values c 3)))
+           (let ((kind (if (or (fx= req 1) (fx= req 2))
+                         (col-kind (dbt/tableschema-cols (val/mobiletable-schema mt)) c) 0)))
+             (if (or (not (column-index-p c ncols)) (fx> kind req)) (values -3 0)
+               (let ((w (if (fx= req 3) (col-width mt c) (QRY-MIN-COL-WIDTH))))
+                 (check-agg-ops (cdr ops) mt ncols (fx+ cnt 1) (fx+ w-acc w)
+                                (fx+ h-acc (fx+ (if (fx= req 3) w 0) (QRY-AGG-CELL-HEAP)))))))))))
 
   ;; Count non-NULL values in column col (100% tail-recursive).
   (def- eval-count-col ((rs (list dbt/DbRow)) (col i64) (acc i64)) -> i64
     (if (null rs)
       acc
-      (eval-count-col (cdr rs) col (match (vec-ref (dbt/dbrow-vals (car rs)) col) ((dbt/DbNull) acc) (_ (fx+ acc 1))))))
+      (eval-count-col (cdr rs) col (if (null-p (head-col rs col)) acc (fx+ acc 1)))))
 
-  ;; Finalize SUM or AVG from the same accumulator, preserving integer-only SUM and SQL NULL.
-  (def- finish-numeric ((isum i64) (fsum f64) (fcomp f64) (real? bool) (cnt i64) (avg? bool))
-      -> (res/Result dbt/DbVal QryErr)
-    (cond
-      ((fx= cnt 0) (res/Ok (dbt/DbNull)))
-      ((and (not real?) (not avg?)) (res/Ok (dbt/DbInt isum)))
-      (t (let* ((int-total (f64 (fx+ isum 0)))
-                (sum (if real? (f64+ int-total (f64+ fsum fcomp)) int-total))
-                (out (if avg? (f64/ sum (f64 (fx+ cnt 0))) sum)))
-           (if (sl/dbm-f64-finite-p out) (res/Ok (dbt/DbReal (val/canonicalize-f64 out)))
-             (qr-err (QryNumericRange)))))))
-
-  ;; Accumulate numeric columns with checked i61 addition and Neumaier compensation for f64.
-  (def- eval-numeric ((rs (list dbt/DbRow)) (col i64) (isum i64) (fsum f64) (fcomp f64)
-                      (real? bool) (cnt i64) (avg? bool)) -> (res/Result dbt/DbVal QryErr)
+  ;; Sum or average of column col matching db.aql/aql-agg-sum, with checked i61 addition and
+  ;; Neumaier compensation for f64, or nil out of range. kind is 0 for a sum of integers so far, 1
+  ;; once the sum has a real term and 2 for an average. The plan check admits only numeric columns.
+  (def- eval-sum ((rs (list dbt/DbRow)) (col i64) (isum i64) (fsum f64) (fcomp f64) (kind i64) (cnt i64))
+      -> (? dbt/DbVal)
     (if (null rs)
-      (finish-numeric isum fsum fcomp real? cnt avg?)
-      (match (vec-ref (dbt/dbrow-vals (car rs)) col)
-        ((dbt/DbNull) (eval-numeric (cdr rs) col isum fsum fcomp real? cnt avg?))
+      (cond
+        ((fx= cnt 0) (dbt/DbNull))
+        ((fx= kind 0) (dbt/DbInt isum))
+        (t (let ((out (f64/ (f64+ (f64 (fx+ isum 0)) (f64+ fsum fcomp)) (f64 (if (fx= kind 2) cnt 1)))))
+             (if (sl/dbm-f64-finite-p out) (dbt/DbReal (val/canonicalize-f64 out)) nil))))
+      (match (head-col rs col)
+        ((dbt/DbNull) (eval-sum (cdr rs) col isum fsum fcomp kind cnt))
         ((dbt/DbInt n)
-         (if (if (fx>= n 0) (fx> isum (fx- (dbt/DB-I61-MAX) n)) (fx< isum (fx- (dbt/DB-I61-MIN) n)))
-           (qr-err (QryNumericRange))
-           (eval-numeric (cdr rs) col (fx+ isum n) fsum fcomp real? (fx+ cnt 1) avg?)))
+         (if (if (fx>= n 0) (fx> isum (fx- (dbt/DB-I61-MAX) n)) (fx< isum (fx- (dbt/DB-I61-MIN) n))) nil
+           (eval-sum (cdr rs) col (fx+ isum n) fsum fcomp kind (fx+ cnt 1))))
         ((dbt/DbReal r)
-         (let ((t1 (f64+ fsum r)))
-           (if (or (not (sl/dbm-f64-finite-p r)) (not (sl/dbm-f64-finite-p t1)))
-             (qr-err (QryNumericRange))
-             (let ((c1 (f64+ fcomp (if (not (f64< (f64-abs fsum) (f64-abs r)))
-                                     (f64+ (f64- fsum t1) r) (f64+ (f64- r t1) fsum)))))
-               (eval-numeric (cdr rs) col isum t1 c1 t (fx+ cnt 1) avg?)))))
-        (_ (qr-err (QryBadPlan))))))
+         ;; r is always an f64. The test tells the compiler, which then keeps the terms unboxed. A
+         ;; finite t1 implies a finite r, because fsum is finite.
+         (if (not (f64p r)) nil
+           (let ((t1 (f64+ fsum r)))
+             (if (not (f64= (f64- t1 t1) 0.0)) nil
+               (eval-sum (cdr rs) col isum t1
+                         (f64+ fcomp (if (f64< (f64-abs fsum) (f64-abs r)) (f64+ (f64- r t1) fsum)
+                                       (f64+ (f64- fsum t1) r)))
+                         (if (fx= kind 0) 1 kind) (fx+ cnt 1))))))
+        (_ nil))))
 
   ;; Normalize real values before returning a group key or a selected extremum.
   (def- canonical-value ((v dbt/DbVal)) -> dbt/DbVal
     (match v ((dbt/DbReal r) (dbt/DbReal (val/canonicalize-f64 r))) (_ v)))
 
-  ;; Min or Max over non-NULL values in column col in the shared DbVal order.
-  (def- eval-minmax ((rs (list dbt/DbRow)) (col i64) (is-max bool) (best (? dbt/DbVal))) -> dbt/DbVal
+  ;; Minimum (dir -1) or maximum (dir 1) of best and the non-NULL values in column col in the shared
+  ;; DbVal order. A NULL best is no value yet.
+  (def- eval-minmax ((rs (list dbt/DbRow)) (col i64) (dir i64) (best dbt/DbVal)) -> dbt/DbVal
     (if (null rs)
-      (if (null best) (dbt/DbNull) best)
-      (match (vec-ref (dbt/dbrow-vals (car rs)) col)
-        ((dbt/DbNull) (eval-minmax (cdr rs) col is-max best))
-        (v (let* ((cv (canonical-value v))
-                  (take? (or (null best) (let ((c (dbt/dbval-compare cv best))) (if is-max (fx> c 0) (fx< c 0))))))
-             (eval-minmax (cdr rs) col is-max (if take? cv best)))))))
+      (canonical-value best)
+      (let ((v (head-col rs col)))
+        (eval-minmax (cdr rs) col dir
+          (if (and (not (null-p v)) (or (null-p best) (fx> (fx* dir (dbt/dbval-compare v best)) 0)))
+            v best)))))
 
-  ;; Evaluate one AggOp over rows rs (matching db.aql oracle semantics).
-  (def- eval-one-agg ((op AggOp) (rs (list dbt/DbRow))) -> (res/Result dbt/DbVal QryErr)
+  ;; Evaluate one AggOp over rows rs (matching db.aql oracle semantics), or return nil out of range.
+  (def- eval-one-agg ((op AggOp) (rs (list dbt/DbRow))) -> (? dbt/DbVal)
     (match op
-      ((AggCountStar) (res/Ok (dbt/DbInt (len rs))))
-      ((AggCountCol c) (res/Ok (dbt/DbInt (eval-count-col rs c 0))))
-      ((or (AggSumInt c) (AggSumReal c)) (eval-numeric rs c 0 0.0 0.0 nil 0 nil))
-      ((AggAvg c) (eval-numeric rs c 0 0.0 0.0 nil 0 t))
-      ((AggMin c) (res/Ok (eval-minmax rs c nil nil)))
-      ((AggMax c) (res/Ok (eval-minmax rs c t nil)))))
+      ((AggCountStar) (dbt/DbInt (len rs)))
+      ((AggCountCol c) (dbt/DbInt (eval-count-col rs c 0)))
+      ((or (AggSumInt c) (AggSumReal c)) (eval-sum rs c 0 0.0 0.0 0 0))
+      ((AggAvg c) (eval-sum rs c 0 0.0 0.0 2 0))
+      ((AggMin c) (eval-minmax rs c -1 (dbt/DbNull)))
+      ((AggMax c) (eval-minmax rs c 1 (dbt/DbNull)))))
 
-  ;; Evaluate a list of AggOps over rows rs (100% tail-recursive).
-  (def- eval-aggs-loop ((ops (list AggOp)) (rs (list dbt/DbRow)) (acc (list dbt/DbVal)))
-      -> (res/Result (list dbt/DbVal) QryErr)
+  ;; Evaluate a nonempty list of AggOps over rows rs, or return nil out of range (100%
+  ;; tail-recursive).
+  (def- eval-aggs-loop ((ops (list AggOp)) (rs (list dbt/DbRow)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
     (if (null ops)
-      (res/Ok (reverse acc))
-      (with-check v (eval-one-agg (car ops) rs)
-        (eval-aggs-loop (cdr ops) rs (cons v acc)))))
+      (reverse acc)
+      (let ((v (eval-one-agg (car ops) rs)))
+        (if (null v) nil (eval-aggs-loop (cdr ops) rs (cons v acc))))))
 
-  ;; Shared preflight + access-and-filter driver for ungrouped (`has-g = nil`) and grouped (`has-g = t`) aggregates.
-  (def- run-agg-filter ((snap en/DbSnap) (tid i64) (acc AccessPath) (pred QPred) (has-g bool) (gcol i64)
-                        (ops (list AggOp)) (budget QryBudget) (vc vv/VerifiedCache))
-      -> (vv/VblkResult (res/Result (pair (list dbt/DbRow) (pair i64 i64)) QryErr))
+  ;; Evaluate aggregates for each contiguous group of rows rs, which are in descending order, so
+  ;; both the rows of the current group grp and the groups in acc end up ascending with one new cell
+  ;; each. Without rs, grp is the only group, even if it is empty. Return nil out of range.
+  (def- eval-groups-loop ((rs (list dbt/DbRow)) (gcol i64) (ops (list AggOp)) (grp (list dbt/DbRow))
+                          (acc (list GroupRow))) -> (list GroupRow)
+    (if (and (not (null rs))
+             (or (null grp) (fx= (dbt/dbval-compare (head-col rs gcol) (head-col grp gcol)) 0)))
+      (eval-groups-loop (cdr rs) gcol ops (cons (car rs) grp) acc)
+      (let ((vs (eval-aggs-loop ops grp nil)))
+        (if (null vs) nil
+          (let* ((key (if (null grp) (dbt/DbNull) (canonical-value (head-col grp gcol))))
+                 (out (cons (make-grouprow key vs) acc)))
+            (if (null rs) out (eval-groups-loop rs gcol ops nil out)))))))
+
+  ;; Execute aggregates, over all rows as one group for `has-g = nil` and else over the groups of
+  ;; column gcol. There are at most max-rows rows, and hence groups. The never-taken self call keeps
+  ;; one copy of this function.
+  (def- run-agg ((snap en/DbSnap) (tid i64) (acc AccessPath) (pred QPred) (has-g bool) (gcol i64)
+                 (ops (list AggOp)) (budget QryBudget) (vc vv/VerifiedCache))
+      -> (vv/VblkResult (res/Result GroupResult QryErr))
     (if (fx< (len (en/dbsnap-schema-fp snap)) 0)
-      (run-agg-filter snap tid acc pred has-g gcol ops budget vc)
-      (with-query ts vc (query-table snap tid budget)
-        (let* ((mt (en/tablesnap-table ts))
-               (ncols (vec-len (val/mobiletable-col-ids mt))) (max-w (qrybudget-max-work budget)))
-           (if (and has-g (not (column-index-p gcol ncols)))
-             (qerr vc (QryBadPlan))
-             (with-query op-c vc (check-agg-ops ops mt ncols 0 0 0)
-               (let* ((ops-w (car op-c)) (out-h (cdr op-c))
-                      (g-w (if has-g (col-width mt gcol) 0))
-                      ;; Up to 64 aggregates plus the group key. No page bound applies to aggregate inputs.
-                      (per-w (fx+ ops-w (fx* g-w 2)))
-                      (per-h (if has-g (fx+ (fx+ g-w (QRY-AGG-CELL-HEAP)) out-h) 0))
-                      (sort-w (if has-g (fx+ g-w (QRY-MIN-COL-WIDTH)) 0))
-                      (ops-fixed-w (fx* (len ops) (QRY-MIN-COL-WIDTH))))
-                 (with-query pr-pred vc (if (reversed-p acc) (qr-err (QryBadArg)) (check-pred pred mt ncols 0 0 max-w))
-                   (run-access-and-filter ts acc pred (fx+ (car pr-pred) per-w) sort-w per-h
-                                          (cd/add-u60 ops-fixed-w (cdr pr-pred)) 0 0 nil out-h budget vc)))))))))
+      (run-agg snap tid acc pred has-g gcol ops budget vc)
+      (with-table ts vc snap tid budget
+        (let* ((mt (en/tablesnap-table ts)) (ncols (vec-len (val/mobiletable-col-ids mt))))
+          (bind (ops-w out-h) (check-agg-ops ops mt ncols 0 0 (QRY-RESULT-WRAPPER-HEAP))
+            (let* ((bad (or (fx< ops-w 0) (not (column-index-p gcol ncols))))
+                   (g-w (if (and has-g (not bad)) (col-width mt gcol) 0))
+                   ;; Up to 64 aggregates plus the group key. No page bound applies to aggregate
+                   ;; inputs.
+                   (raf (run-access-and-filter ts mt acc pred (fx+ ops-w (fx* g-w 2))
+                          (if has-g (fx+ g-w (QRY-MIN-COL-WIDTH)) 0)
+                          (if has-g (fx+ (fx+ g-w (QRY-AGG-CELL-HEAP)) out-h) 0)
+                          (fx* (len ops) (QRY-MIN-COL-WIDTH)) (if bad -3 0) 0 nil out-h budget vc)))
+              (with-query-result af raf
+                (let* ((rs (car af)) (none (and has-g (null rs)))
+                       (grps (cond (none nil)
+                                   (has-g (let ((sks (list (make-sortkey gcol nil nil))))
+                                            (eval-groups-loop (sort-rows rs sks -1 0) gcol ops nil nil)))
+                                   (t (eval-groups-loop nil 0 ops rs nil)))))
+                  (if (and (null grps) (not none)) (qfwd raf (QryNumericRange))
+                    (qok raf (make-groupresult grps (car (cdr af)) (cdr (cdr af)))))))))))))
 
   ;; Execute ungrouped aggregates on snapshot snap threading VerifiedCache.
   (def qry-exec-agg-vcache ((snap en/DbSnap) (_sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (ops (list AggOp))
                             (budget QryBudget) (vc vv/VerifiedCache)) -> (vv/VblkResult (res/Result AggResult QryErr))
-    (let ((raf (run-agg-filter snap tid acc pred nil 0 ops budget vc)))
-      (with-query-result af raf
-        (match (eval-aggs-loop ops (car af) nil)
-          ((res/Err e) (qfwd raf e))
-          ((res/Ok vals) (qok raf (make-aggresult vals (car (cdr af)) (cdr (cdr af)))))))))
+    (run-agg snap tid acc pred nil 0 ops budget vc))
 
   ;; Execute ungrouped aggregates on snapshot snap (eager compatibility wrapper).
   (def qry-exec-agg ((snap en/DbSnap) (sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (ops (list AggOp))
                      (budget QryBudget)) -> (res/Result AggResult QryErr)
     (vv/vblkresult-val (qry-exec-agg-vcache snap sid tid acc pred ops budget (vv/vv-cache-new 0))))
 
-  ;; Split leading rows having identical group key at gcol from sorted rows (100% tail-recursive).
-  (def- take-same-group ((rs (list dbt/DbRow)) (gcol i64) (gkey dbt/DbVal) (acc (list dbt/DbRow)))
-      -> (pair (list dbt/DbRow) (list dbt/DbRow))
-    (if (null rs)
-      (cons (reverse acc) nil)
-      (let ((k (vec-ref (dbt/dbrow-vals (car rs)) gcol)))
-        (if (fx= (dbt/dbval-compare k gkey) 0)
-          (take-same-group (cdr rs) gcol gkey (cons (car rs) acc))
-          (cons (reverse acc) rs)))))
-
-  ;; Evaluate aggregates for each contiguous group in sorted rows rs (fails QryWorkLimit if > cap groups).
-  (def- eval-groups-loop ((rs (list dbt/DbRow)) (gcol i64) (ops (list AggOp)) (cap i64) (cnt i64)
-                          (acc (list GroupRow))) -> (res/Result (list GroupRow) QryErr)
-    (cond
-      ((null rs) (res/Ok (reverse acc)))
-      ((fx>= cnt cap) (qr-err (QryWorkLimit)))
-      (t (let* ((raw-k (vec-ref (dbt/dbrow-vals (car rs)) gcol))
-                (gk (canonical-value raw-k))
-                (sp (take-same-group rs gcol gk nil)))
-           (with-check vs (eval-aggs-loop ops (car sp) nil)
-             (eval-groups-loop (cdr sp) gcol ops cap (fx+ cnt 1) (cons (make-grouprow gk vs) acc)))))))
-
   ;; Execute single-column GROUP BY aggregates on snapshot snap threading VerifiedCache.
   (def qry-exec-group-vcache ((snap en/DbSnap) (_sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (gcol i64)
                               (ops (list AggOp)) (budget QryBudget) (vc vv/VerifiedCache))
       -> (vv/VblkResult (res/Result GroupResult QryErr))
-    (let ((raf (run-agg-filter snap tid acc pred t gcol ops budget vc)))
-      (with-query-result af raf
-        (let ((sk (list (make-sortkey gcol nil nil))))
-          (match (eval-groups-loop (sort-rows (car af) sk) gcol ops (qrybudget-max-rows budget) 0 nil)
-            ((res/Err e) (qfwd raf e))
-            ((res/Ok grps) (qok raf (make-groupresult grps (car (cdr af)) (cdr (cdr af))))))))))
+    (run-agg snap tid acc pred t gcol ops budget vc))
 
   ;; Execute single-column GROUP BY aggregates on snapshot snap (eager compatibility wrapper).
   (def qry-exec-group ((snap en/DbSnap) (sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (gcol i64)
