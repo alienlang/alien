@@ -644,21 +644,24 @@
     (t 'tbool)))
 
 ;; Translates operands of `and`/`or` in typed mode, requiring every operand to be `'bool` or `'tbool`.
-(def xal-typed-bool-operands (args vt tsigs tenv ks ss)
+;; With `and-p`, the facts of an operand hold for the operands after it.
+(def xal-typed-bool-operands (args vt tsigs tenv and-p ks ss)
   (if (null args)
     (cons t (vec (reverse ks) (reverse ss)))
     (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'bool)))
       (if (xal-boolish-p r)
-        (xal-typed-bool-operands (cdr args) vt tsigs tenv (cons (car r) ks) (cons (cdr r) ss))
+        (xal-typed-bool-operands (cdr args) (if and-p (xal-vt-add-nz-from-pred (car args) vt) vt) tsigs tenv and-p
+          (cons (car r) ks) (cons (cdr r) ss))
         (cons nil nil)))))
 
-;; Validates that every operand of a contract-level `and`/`or` is `'bool` or `'tbool`.
-(def xal-contract-bool-operands (args vt tsigs tenv ks)
+;; Validates that every operand of a contract-level `and`/`or` is `'bool` or `'tbool` (`and-p` as above).
+(def xal-contract-bool-operands (args vt tsigs tenv and-p ks)
   (if (null args)
     (cons t (reverse ks))
     (let ((r (xal-contract-term (car args) vt tsigs tenv 'bool)))
       (if (xal-boolish-p r)
-        (xal-contract-bool-operands (cdr args) vt tsigs tenv (cons (car r) ks))
+        (xal-contract-bool-operands (cdr args) (if and-p (xal-vt-add-nz-from-pred (car args) vt) vt) tsigs tenv and-p
+          (cons (car r) ks))
         (cons nil nil)))))
 
 ;; Seeds the typed companion's value tracker with parameter kinds (tainting `bool` -> `tbool`), marking a
@@ -1958,24 +1961,51 @@
               (let ((next (if (xal-proper-list-p e) (xal-rev-append e rem) rem)))
                 (xal-expr-has-tsigs-call-p next tsigs))))))))))
 
+;; Does an operand hold a checked vector op, whose Lean term (`a...Checked`) takes a proof?
+(def- xal-checked-op-p (args)
+  (xal-expr-has-tsigs-call-p args (put (put (put (put (put (put (map) 'vec-append t) 'vec-push t) 'vec-sub t) 'vec-take t) 'vec-drop t) 'vec-tail t)))
+
+;; Is an `and` written as nested `if`s? For a typed call after the first operand always. With the facts of operands (slot 22 of
+;; `vt`) also for a checked op there, because its proof needs these facts as hypotheses.
+(def xal-and-dep-p (args vt tsigs)
+  (or (xal-expr-has-tsigs-call-p (cdr args) tsigs)
+      (and (not (null (get vt 22))) (xal-checked-op-p (cdr args)))))
+
+;; With the facts of operands, is the first one still joined flat? As a hypothesis, an operand that holds a proof keeps the
+;; tactics from rewriting what this proof is about. So it is one only when the operands after it need its facts.
+(def xal-and-flat-first-p (args vt tsigs tenv)
+  (and (not (null (get vt 22))) (xal-checked-op-p (list (car args))) (not (xal-expr-has-tsigs-call-p (cdr args) tsigs))
+       (car (xal-check-i64vec-reqs (cdr args) vt "" (xal-tenv-vmap tenv)))))
+
+;; With the facts of operands, (and (and a b) c) is (and a b c), so that each operand is a hypothesis of its own.
+(def xal-and-splice (args vt)
+  (if (and (not (null (get vt 22))) (pairp (car args)) (eq (car (car args)) 'and) (xal-proper-list-p (car args)))
+    (xal-and-splice (xal-append-fast (cdr (car args)) (cdr args)) vt)
+    args))
+
 ;; Emits short-circuiting `and` via nested dependent `if _h :` expressions so later clauses receive earlier refinements.
-(def xal-typed-and-dep (args vt tsigs tenv)
-  (cond
-    ((null args) (cons 'bool "true"))
-    ((null (cdr args))
-     (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'bool)))
-       (if (xal-boolish-p r)
-         r
-         nil)))
-    (t
-     (let ((r1 (xal-typed-expr (car args) vt tsigs tenv t 'bool)))
-       (if (not (xal-boolish-p r1))
-         nil
-         (let* ((vt1 (xal-vt-add-nz-from-pred (car args) vt))
-                (r2 (xal-typed-and-dep (cdr args) vt1 tsigs tenv)))
-           (if (null r2)
-             nil
-             (cons (car r2) (cat "(if _h : " (cdr r1) " then " (cdr r2) " else false)")))))))))
+(def xal-typed-and-dep (args0 vt tsigs tenv)
+  (let ((args (xal-and-splice args0 vt)))
+    (cond
+      ((null args) (cons 'bool "true"))
+      ((null (cdr args))
+       (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'bool)))
+         (if (xal-boolish-p r)
+           r
+           nil)))
+      (t
+       (let* ((flat (xal-and-flat-first-p args vt tsigs tenv))
+              (r1 (xal-typed-expr (car args) vt tsigs tenv (not flat) 'bool)))
+         (if (not (xal-boolish-p r1))
+           nil
+           (let* ((vt1 (xal-vt-add-nz-from-pred (car args) vt))
+                  (r2 (xal-typed-and-dep (cdr args) vt1 tsigs tenv)))
+             (cond
+               ((null r2) nil)
+               (flat
+                (cons (car r2) (cat "(" (cdr r1) " && " (cdr r2) ")")))
+               (t
+                (cons (car r2) (cat "(if _h : " (cdr r1) " then " (cdr r2) " else false)")))))))))))
 
 ;; Emits short-circuiting `or` via nested dependent `if _h :` expressions, refining later clauses with negated tests.
 (def xal-typed-or-dep (args vt tsigs tenv)
@@ -2476,10 +2506,10 @@
           (if (xal-boolish-p r)
             r
             nil)))
-       ((xal-expr-has-tsigs-call-p (cdr args) tsigs)
+       ((xal-and-dep-p args vt tsigs)
         (xal-typed-and-dep args vt tsigs tenv))
        (t
-        (let ((ro (xal-typed-bool-operands args vt tsigs tenv nil nil)))
+        (let ((ro (xal-typed-bool-operands args vt tsigs tenv (not (null (get vt 22))) nil nil)))
           (if (null (car ro))
             nil
             (cons (xal-andor-kind 'and (at (cdr ro) 0))
@@ -2495,7 +2525,7 @@
        ((xal-expr-has-tsigs-call-p (cdr args) tsigs)
         (xal-typed-or-dep args vt tsigs tenv))
        (t
-        (let ((ro (xal-typed-bool-operands args vt tsigs tenv nil nil)))
+        (let ((ro (xal-typed-bool-operands args vt tsigs tenv nil nil nil)))
           (if (null (car ro))
             nil
             (cons (xal-andor-kind 'or (at (cdr ro) 0))

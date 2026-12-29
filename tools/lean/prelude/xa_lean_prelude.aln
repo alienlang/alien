@@ -2664,6 +2664,15 @@
     nil
     (vec (at tenv 0) (at tenv 1) (at tenv 2) (at tenv 3) (if (fx>= (len tenv) 5) (at tenv 4) nil) (xal-tenv-rmap tenv) guards)))
 
+;; True when `tenv` names function `nm` as one that the bounds check admits only with the facts of `and` operands (slot 7).
+(def xal-tenv-and-facts-p (tenv nm) (and (not (null tenv)) (fx>= (len tenv) 8) (has (at tenv 7) nm)))
+;; Returns a copy of `tenv` with the map `fns` of these functions.
+(def xal-tenv-with-and-facts (tenv fns)
+  (if (null tenv)
+    nil
+    (vec (at tenv 0) (at tenv 1) (at tenv 2) (at tenv 3) (if (fx>= (len tenv) 5) (at tenv 4) nil) (xal-tenv-rmap tenv)
+         (xal-tenv-guards tenv) fns)))
+
 ;; Emits a list of quoted S-expression elements as Lean `AVal` datum expressions.
 (def xal-emit-datum-list (xs acc)
   (if (null xs)

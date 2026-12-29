@@ -49,6 +49,10 @@
                   ((fx= (xal-proper-list-len expr) 4)
                    (xal-check-i64vec-expr (nth 3 expr) (xal-vt-add-nz-from-pred (list 'not cond-e) vt) fn-name vmap))
                   (t (cons t nil)))))))
+         ;; Slot 22 of `vt` asks for the facts of an `and` operand in the operands after it. They end with the `and`.
+         ((and (eq hd 'and) (not (null (get vt 22))) (xal-proper-list-p expr))
+          (xal-let-ok ((_facts (xal-check-i64vec-reqs (cdr expr) vt fn-name vmap)))
+            (cons t nil)))
          ((eq hd 'cond)
           (xal-check-i64vec-cond (cdr expr) vt fn-name vmap))
          ((and (or (eq hd 'match) (eq hd 'case)) (pairp (cdr expr)))
@@ -133,64 +137,87 @@
       (xal-collect-defun-ret-vlens defuns smap dmap (cdr res))
       (cdr res))))
 
-;; Runs the typed-vector soundness audit across every pure function's preconditions, body, postconditions, and measures.
-(def- xal-check-i64vec-defuns-loop (defuns smap dmap vmap fn-vlens partial-vecs)
+;; Runs the typed-vector soundness audit on the preconditions, body, postconditions, and measures of one pure function, with or
+;; without the facts of `and` operands.
+(def- xal-check-i64vec-defun (d smap dmap vmap fn-vlens partial-vecs and-facts)
+  (let ((body (at d 2)) (reqs (at d 6)) (ens (at d 7)) (decs (at d 8)))
+    (if (not (xal-has-vec-safe-op-loop (xal-rev-append reqs (xal-rev-append ens (xal-rev-append decs body)))))
+      (cons t nil)
+      (let* ((nm (str (at d 0)))
+             (fn-tparams (at d 12))
+             (smap1 (xal-map-del-syms smap fn-tparams))
+             (dmap1 (xal-map-del-syms dmap fn-tparams))
+             (ret-k (xal-type-kind (at d 4) smap1 dmap1))
+             (allow-big (and (pairp ret-k) (xaln-tag-p ret-k 'struct)))
+             (vt0a (xal-bind-i64-params-only (at d 1) (at d 3) (if and-facts (put (map) 22 t) (map)) smap1 dmap1 allow-big))
+             (vt0 (if (fx= (map-len fn-vlens) 0) vt0a (put vt0a 14 fn-vlens))))
+        (xal-let-ok ((vt (xal-check-i64vec-reqs reqs vt0 nm vmap))
+                     (_b (xal-check-i64vec-list body (if partial-vecs (put vt 20 t) vt) nm vmap))
+                     (_e (xal-check-i64vec-list ens vt nm vmap)))
+          (xal-check-i64vec-list decs vt nm vmap))))))
+
+;; Runs that audit on every pure function. `tenv` names the functions that get the facts of `and` operands.
+(def- xal-check-i64vec-defuns-loop (defuns tenv fn-vlens partial-vecs)
   (if (null defuns)
     (cons t nil)
-    (let* ((d (car defuns))
-           (body (at d 2))
-           (reqs (at d 6))
-           (ens (at d 7))
-           (decs (at d 8))
-           (stk (xal-rev-append reqs (xal-rev-append ens (xal-rev-append decs body)))))
-      (if (not (xal-has-vec-safe-op-loop stk))
-        (xal-check-i64vec-defuns-loop (cdr defuns) smap dmap vmap fn-vlens partial-vecs)
-        (let* ((nm (str (at d 0)))
-               (params (at d 1))
-               (ptypes (at d 3))
-               (ret-ty (at d 4))
-               (fn-tparams (at d 12))
-               (smap1 (xal-map-del-syms smap fn-tparams))
-               (dmap1 (xal-map-del-syms dmap fn-tparams))
-               (ret-k (xal-type-kind ret-ty smap1 dmap1))
-               (allow-big (and (pairp ret-k) (xaln-tag-p ret-k 'struct)))
-               (vt0a (xal-bind-i64-params-only params ptypes (map) smap1 dmap1 allow-big))
-               (vt0 (if (fx= (map-len fn-vlens) 0) vt0a (put vt0a 14 fn-vlens))))
-          (xal-let-ok ((vt (xal-check-i64vec-reqs reqs vt0 nm vmap))
-                       (rb (xal-check-i64vec-list body (if partial-vecs (put vt 20 t) vt) nm vmap))
-                       (re (xal-check-i64vec-list ens vt nm vmap))
-                       (rd (xal-check-i64vec-list decs vt nm vmap)))
-            (xal-check-i64vec-defuns-loop (cdr defuns) smap dmap vmap fn-vlens partial-vecs)))))))
+    (let ((d (car defuns)))
+      (xal-let-ok ((_d (xal-check-i64vec-defun d (xal-tenv-smap tenv) (xal-tenv-dmap tenv) (xal-tenv-vmap tenv) fn-vlens partial-vecs
+                         (xal-tenv-and-facts-p tenv (at d 0)))))
+        (xal-check-i64vec-defuns-loop (cdr defuns) tenv fn-vlens partial-vecs)))))
 
 ;; Entry point running the typed-vector soundness audit across all pure functions with verified return-length propagation.
-(def xal-check-i64vec-defuns-opts (defuns smap dmap vmap partial-vecs)
-  (xal-check-i64vec-defuns-loop defuns smap dmap vmap (xal-collect-defun-ret-vlens defuns smap dmap (map)) partial-vecs))
+(def- xal-check-i64vec-defuns-opts (defuns tenv partial-vecs)
+  (xal-check-i64vec-defuns-loop defuns tenv
+    (xal-collect-defun-ret-vlens defuns (xal-tenv-smap tenv) (xal-tenv-dmap tenv) (map)) partial-vecs))
 
+;; The functions that the audit refuses, but admits with the facts of `and` operands. The pipeline asks this once, before the
+;; audit. All others are extracted as if these facts did not exist, so they keep their Lean text.
+(def xal-and-facts-fns (defuns laws tenv partial-vecs)
+  (xal-and-facts-fns-loop defuns tenv
+    (xal-collect-defun-ret-vlens defuns (xal-tenv-smap tenv) (xal-tenv-dmap tenv) (map)) (and partial-vecs (null laws)) (map)))
+(def- xal-and-facts-fns-loop (defuns tenv fn-vlens partial-vecs acc)
+  (if (null defuns)
+    acc
+    (let* ((d (car defuns))
+           (ok-p (lambda (and-facts)
+                   (car (xal-check-i64vec-defun d (xal-tenv-smap tenv) (xal-tenv-dmap tenv) (xal-tenv-vmap tenv) fn-vlens partial-vecs and-facts)))))
+      (xal-and-facts-fns-loop (cdr defuns) tenv fn-vlens partial-vecs
+        (if (and (xal-defun-and-p d) (not (ok-p nil)) (ok-p t)) (put acc (at d 0) t) acc)))))
+
+;; Does a function have an `and` in its body or its contract?
+(def xal-defun-and-p (d)
+  (xal-expr-has-tsigs-call-p (list (at d 2) (at d 6) (at d 7) (at d 8)) (put (map) 'and t)))
+
+;; Audits an expression outside of a function: as it is, and if that is refused, with the facts of `and` operands.
+(def- xal-check-i64vec-form (expr fn-name vmap)
+  (let ((r (xal-check-i64vec-expr expr (map) fn-name vmap)))
+    (if (or (car r) (null (car (xal-check-i64vec-expr expr (put (map) 22 t) fn-name vmap))))
+      r
+      (cons t nil))))
 
 ;; Verify typed-vector safety across both sides of every parsed `law`, `bidi-law`, or `verify-theorem`.
 (def xal-check-i64vec-laws (laws vmap)
   (if (null laws)
     (cons t nil)
     (let ((f (car laws)))
-      (xal-let-ok ((r (xal-check-i64vec-list (list (nth 3 f) (nth 4 f)) (map) (cat "law " (str (cadr f))) vmap)))
+      (xal-let-ok ((_l (xal-check-i64vec-form (nth 3 f) (cat "law " (str (cadr f))) vmap))
+                   (_r (xal-check-i64vec-form (nth 4 f) (cat "law " (str (cadr f))) vmap)))
         (xal-check-i64vec-laws (cdr laws) vmap)))))
 
 ;; Verify typed-vector safety for non-declaration top-level expressions when a vector-safe op is present.
 (def xal-check-i64vec-top-other (top-other vmap)
   (if (null top-other)
     (cons t nil)
-    (xal-let-ok ((r (xal-check-i64vec-expr (car top-other) (map) "top-level" vmap)))
+    (xal-let-ok ((r (xal-check-i64vec-form (car top-other) "top-level" vmap)))
       (xal-check-i64vec-top-other (cdr top-other) vmap))))
 
 ;; Run typed-vector safety verification across pre-parsed defuns, laws, and top-level expressions.
 ;; When `partial-vecs` is true and `laws` is empty, static bounds checks are waived only for the 9
 ;; partial-correctness `i64`/`i32`/`u8` make/ref/set ops in defun bodies (`requires`/`ensures`/`decreases`, `vecx`, and all other ops remain audited).
 (def xal-check-i64vec-parsed-opts (defuns laws top-other tenv partial-vecs)
-  (let* ((smap (xal-tenv-smap tenv))
-         (dmap (xal-tenv-dmap tenv))
-         (vmap (xal-tenv-vmap tenv))
+  (let* ((vmap (xal-tenv-vmap tenv))
          (allow-p (and partial-vecs (null laws))))
-    (xal-let-ok ((rd (xal-check-i64vec-defuns-opts defuns smap dmap vmap allow-p))
+    (xal-let-ok ((rd (xal-check-i64vec-defuns-opts defuns tenv allow-p))
                  (rl (if (null laws) (cons t nil) (xal-check-i64vec-laws laws vmap))))
       (if (or (null top-other) (not (xal-has-vec-safe-op-loop top-other)))
         (cons t nil)

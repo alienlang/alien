@@ -450,7 +450,7 @@
           (let ((p (xal-contract-prop expr vt tsigs tenv))
                 (ko (if (eq hd 'not)
                       (cons t (list 'bool))
-                      (xal-contract-bool-operands args vt tsigs tenv nil))))
+                      (xal-contract-bool-operands args vt tsigs tenv (and (eq hd 'and) (not (null (get vt 22)))) nil))))
             (if (or (null p) (null (car ko)))
               nil
               (cons (if (eq hd 'not) 'bool (xal-andor-kind hd (cdr ko)))
@@ -476,19 +476,22 @@
         (xal-contract-prop-and-list (cdr args) (xal-vt-add-nz-from-pred (car args) vt) tsigs tenv (cons p acc))))))
 
 ;; Emits contract `and` via nested dependent `if _h : ... then ... else False` when later clauses call typed functions.
-(def xal-contract-prop-and-dep (args vt tsigs tenv)
-  (cond
-    ((null args) "True")
-    ((null (cdr args)) (xal-contract-prop (car args) vt tsigs tenv))
-    (t
-     (let ((p1 (xal-contract-prop (car args) vt tsigs tenv)))
-       (if (null p1)
-         nil
-         (let* ((vt1 (xal-vt-add-nz-from-pred (car args) vt))
-                (p2 (xal-contract-prop-and-dep (cdr args) vt1 tsigs tenv)))
-           (if (null p2)
-             nil
-             (cat "(if _h : " p1 " then " p2 " else False)"))))))))
+(def xal-contract-prop-and-dep (args0 vt tsigs tenv)
+  (let ((args (xal-and-splice args0 vt)))
+    (cond
+      ((null args) "True")
+      ((null (cdr args)) (xal-contract-prop (car args) vt tsigs tenv))
+      (t
+       (let ((p1 (xal-contract-prop (car args) vt tsigs tenv)))
+         (if (null p1)
+           nil
+           (let* ((vt1 (xal-vt-add-nz-from-pred (car args) vt))
+                  (p2 (xal-contract-prop-and-dep (cdr args) vt1 tsigs tenv)))
+             (cond
+               ((null p2) nil)
+               ((xal-and-flat-first-p args vt tsigs tenv)
+                (cat "(" p1 " ∧ " p2 ")"))
+               (t (cat "(if _h : " p1 " then " p2 " else False)"))))))))))
 
 ;; Emits contract `or` via nested dependent `if _h : ... then True else ...` so negated earlier clauses refine later calls.
 (def xal-contract-prop-or-dep (args vt tsigs tenv)
@@ -573,7 +576,7 @@
           (cond
             ((fx= len 0) "True")
             ((fx= len 1) (xal-contract-prop (car args) vt tsigs tenv))
-            ((xal-expr-has-tsigs-call-p (cdr args) tsigs)
+            ((xal-and-dep-p args vt tsigs)
              (xal-contract-prop-and-dep args vt tsigs tenv))
             (t
              (xal-let-ok-nil ((ps (xal-contract-prop-and-list args vt tsigs tenv nil)))
@@ -1005,8 +1008,19 @@
          (fx> e op) (fx= (at body (fx- op 1)) 32) (pairp (member (sub body op e) (list ">" ">=" "<" "<=" "=")))
          (fx> n (fx+ e 3)) (equal (sub body (fx- n 2) n) "))") (xal-number-text-p (sub body (fx+ e 1) (fx- n 2))))))
 
-;; Emits a native `<name>_typed` companion using pre-indexed `tcache = (fn-vlens . fn-fix61)` in O(1) per defun.
+;; Emits the typed companion of a function without the facts of `and` operands. Only when the extractor refuses the function in
+;; this form does it get them. So a function that needs no such facts has the same Lean text as if they did not exist.
 (def- xal-try-emit-typed-defun-c (d tsigs tcache tenv cg nf is-rec in-mutual)
+  (if (xal-tenv-and-facts-p tenv (at d 0))
+    (xal-emit-typed-defun-form d tsigs tcache tenv cg nf is-rec in-mutual t)
+    (let ((r (xal-emit-typed-defun-form d tsigs tcache tenv cg nf is-rec in-mutual nil)))
+      (if (or (at r 0) (not (xal-defun-and-p d)))
+        r
+        (xal-emit-typed-defun-form d tsigs tcache tenv cg nf is-rec in-mutual t)))))
+
+;; Emits a native `<name>_typed` companion using pre-indexed `tcache = (fn-vlens . fn-fix61)` in O(1) per defun, with or without
+;; the facts of `and` operands.
+(def- xal-emit-typed-defun-form (d tsigs tcache tenv cg nf is-rec in-mutual and-facts)
   (let* ((nm (at d 0))
          (lname (xal-lean-ident nm))
          (params (at d 1))
@@ -1048,7 +1062,7 @@
                      (ret-vlen (xal-packed-vec-type-len ret-ty))
                      (fn-vlens (if (null tcache) (map) (car tcache)))
                      (fn-fix61 (if (or (null tcache) (not (null allow-big))) (map) (cdr tcache)))
-                     (vt0a (xal-vt-mark-vlen-params vfacts (xal-typed-bind-vars params pkinds ptypes (map) allow-big)))
+                     (vt0a (xal-vt-mark-vlen-params vfacts (xal-typed-bind-vars params pkinds ptypes (if and-facts (put (map) 22 t) (map)) allow-big)))
                      (vt0b (if (fx= (len fn-vlens) 0) vt0a (put vt0a 14 fn-vlens)))
                      (vt0 (if (fx= (len fn-fix61) 0) vt0b (put vt0b 15 fn-fix61)))
                      (has-reqs (not (null reqs)))
