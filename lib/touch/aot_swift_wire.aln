@@ -3,11 +3,28 @@
 ;;; AlienTurnRunner, Layer A HeadlessSession, ATSC v1 runner, and ATOB v2 writer.
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 (module touch.aot_swift_wire
-  (export emit-swift-wire emit-swift-wire-for emit-swift-wire-min)
+  (export emit-swift-wire emit-swift-wire-for emit-swift-wire-min render-templates)
+  ;; Swift templates mark every app name position with a backtick, which the emitted Swift never uses.
+  ;; Append template s to sb from byte i on, writing nm in place of each backtick.
+  (def- push-template ((sb !strbuf) (s str) (i i64) (nm str)) -> !strbuf
+    (let ((j (bytes-find-byte s i 96)))
+      (if (fx< j 0) (strbuf-push-slice! sb s i (len s))
+        (push-template (strbuf-push-str! (strbuf-push-slice! sb s i j) nm) s (fx+ j 1) nm))))
+  ;; Append every template in order.
+  (def- push-templates ((sb !strbuf) (ts (list str)) (nm str)) -> !strbuf
+    (if (null ts) sb (push-templates (push-template sb (car ts) 0 nm) (cdr ts) nm)))
+  ;; Sum template bytes.
+  (def- templates-len ((ts (list str)) (acc i64)) -> i64
+    (if (null ts) acc (templates-len (cdr ts) (fx+ acc (len (car ts))))))
+  ;; Render templates ts for app name nm in one buffer, copying each byte once.
+  ;; It reserves one name per 64 bytes, more than any template needs, and strbuf-to-str gives back the rest.
+  (def render-templates ((nm str) (ts (list str))) -> str
+    (let ((n (templates-len ts 0)))
+      (strbuf-to-str (push-templates (strbuf-new (fx+ n (fx* (len nm) (fx+ (fxshr n 6) 1)))) ts nm))))
   ;; Emit pure Swift SHA-256, LE binary helpers, and ByteBuf writer.
-  (def- swift-wire-sha-buf ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  ;; This and every wire section below starts right after its `extension <App>Runtime` header.
+  (def- swift-wire-sha-buf () -> str
+    " {
   private static func rotr32(_ x: Swift.UInt32, _ n: Swift.UInt32) -> Swift.UInt32 {\n    (x >> n) | (x << (32 - n))\n  }\n
   private static let sha256RoundK: [Swift.UInt32] = [\n    1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
     3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
@@ -56,11 +73,10 @@ extension " app-name "Runtime {
     public func i64(_ v: Swift.Int64) throws { try u64(Swift.UInt64(bitPattern: v)) }
     public func put(_ slice: [Swift.UInt8]) throws {\n      try check(slice.count); bytes.append(contentsOf: slice)\n    }
     public func putSlice(_ b: [Swift.UInt8], _ o: Swift.Int, _ n: Swift.Int) throws {\n      try check(n); if n > 0 { bytes.append(contentsOf: b[o..<(o + n)]) }
-    }\n  }\n}\n"))
+    }\n  }\n}\n")
   ;; Emit iterative AMSD v1 parser/checker and AMST v1 encode/header/conforms/decode.
-  (def- swift-wire-amst ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-amst () -> str
+    " {
   public static func rdU16(_ b: [Swift.UInt8], _ o: Swift.Int) -> Swift.UInt16 { Swift.UInt16(b[o]) | (Swift.UInt16(b[o + 1]) << 8) }
   public struct SdParsed {
     public let desc: [Swift.UInt8]
@@ -91,11 +107,10 @@ extension " app-name "Runtime {
     var pos = toff + 1 + 2 + Swift.Int(rdU16(d, toff + 1))\n    let cc = Swift.Int(rdU16(d, pos)); pos += 2\n    if cid < 0 || cid >= cc { return nil }
     for c in 0..<cc {\n      let noff = pos\n      pos = pos + 2 + Swift.Int(rdU16(d, pos))\n      let fc = Swift.Int(rdU16(d, pos)); pos += 2\n      let foff = pos
       if c == cid { return (noff, fc, foff) }\n      for _ in 0..<fc {\n        guard let np = try? sdSkipTexpr(d, pos, sd.typeOffsets.count) else { return nil }
-        pos = np\n      }\n    }\n    return nil\n  }\n}\n"))
+        pos = np\n      }\n    }\n    return nil\n  }\n}\n")
   ;; Emit iterative AMST v1 schema conformance check (Schedule 1: w.nodes).
-  (def- swift-wire-conforms ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-conforms () -> str
+    " {
   public static func amStateConforms(_ ctx: ExecCtx, _ state: AlienVal, _ desc: [Swift.UInt8]) throws {\n    let sd = try sdParse(desc)\n    var nodes = 0
     var stack: [(AlienVal, Swift.Int, Swift.Int)] = [(state, sd.rootOff, 1)]\n    while let (v, tpos, depth) = stack.popLast() {
       if depth > amstMaxDepth { throw AlienTrap(AmStatus.errStateTooLarge) }\n      nodes += 1
@@ -121,11 +136,10 @@ extension " app-name "Runtime {
           if st.fields.count != fc { throw AlienTrap(AmStatus.errSchemaMismatch) }\n          var pos = foff0; var foffs: [Swift.Int] = []
           for _ in 0..<fc {\n            foffs.append(pos)\n            pos = try sdSkipTexpr(sd.desc, pos, sd.typeOffsets.count)\n          }
           var i = fc - 1\n          while i >= 0 { stack.append((st.fields[i], foffs[i], depth + 1)); i -= 1 }\n        }
-      default: throw AlienTrap(AmStatus.errSchemaMismatch)\n      }\n    }\n    try ctx.chargeWork(Swift.Int64(nodes))\n  }\n}\n"))
+      default: throw AlienTrap(AmStatus.errSchemaMismatch)\n      }\n    }\n    try ctx.chargeWork(Swift.Int64(nodes))\n  }\n}\n")
   ;; Emit iterative AMST v1 encode, header, decodeDirect, and decodeAmstVal.
-  (def- swift-wire-amst-codec ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-amst-codec () -> str
+    " {
   public struct AmstHeader {
     public let schemaHash: Swift.UInt64
     public let desc: [Swift.UInt8]
@@ -172,26 +186,24 @@ extension " app-name "Runtime {
             try out.putSlice(sd.desc, noff, 2 + cnLen); try out.u16(Swift.UInt16(fc))\n            var pos = foff0; var ftys: [Swift.Int] = []
             for _ in 0..<fc { ftys.append(pos); pos = try sdSkipTexpr(sd.desc, pos, sd.typeOffsets.count) }\n            var i = fc - 1
             while i >= 0 { stack.append(.val(st.fields[i], ftys[i], depth + 1)); i -= 1 }\n          }\n        default: throw AlienTrap(AmStatus.errSchemaMismatch)
-        }\n      }\n    }\n    try ctx.chargeWork(Swift.Int64(nodes))\n    return out.bytes\n  }\n}\n"))
+        }\n      }\n    }\n    try ctx.chargeWork(Swift.Int64(nodes))\n    return out.bytes\n  }\n}\n")
   ;; Emit iterative AMST v1 decodeDirect (schedule 2) and decodeAmstVal (schedule 3).
-  (def- swift-wire-amst-dec ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-amst-dec () -> str
+    " {
   fileprivate static func amstReadName(_ b: [Swift.UInt8], _ pos: inout Swift.Int) throws -> [Swift.UInt8] {
     if b.count - pos < 2 { throw AlienTrap(AmStatus.errInvalid) }\n    let nl = Swift.Int(rdU16(b, pos)); pos += 2
     if nl == 0 || nl > 255 || b.count - pos < nl { throw AlienTrap(AmStatus.errInvalid) }\n    let s = Swift.Array(b[pos..<(pos + nl)]); pos += nl
     if !utf8Valid(s) { throw AlienTrap(AmStatus.errInvalid) }\n    return s\n  }\n
   fileprivate static func descNameEq(_ d: [Swift.UInt8], _ off: Swift.Int, _ nm: [Swift.UInt8]) -> Swift.Bool {\n    let nl = Swift.Int(rdU16(d, off))
-    if nl != nm.count { return false }\n    for i in 0..<nl { if d[off + 2 + i] != nm[i] { return false } }\n    return true\n  }\n}\n"))
+    if nl != nm.count { return false }\n    for i in 0..<nl { if d[off + 2 + i] != nm[i] { return false } }\n    return true\n  }\n}\n")
   ;; Read one checked UTF-8 string body.
   (def- sw-read-utf8 () -> str
     "        let l = Swift.Int(rdU32(buf, pos)); pos += 4
         if buf.count - pos < l { throw AlienTrap(AmStatus.errInvalid) }\n        let sb = Swift.Array(buf[pos..<(pos + l)]); pos += l
         if !utf8Valid(sb) { throw AlienTrap(AmStatus.errUtf8) }\n")
   ;; Emit iterative AMST v1 direct typed decoder (Schedule 2: value allocations).
-  (def- swift-wire-amst-dec-direct ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-amst-dec-direct () -> (list str)
+    (list " {
   public static func amstDecodeDirect(_ ctx: ExecCtx, _ buf: [Swift.UInt8], _ desc: [Swift.UInt8]) throws -> AlienVal {\n    let hdr = try amstHeader(buf)
     if hdr.desc != desc { throw AlienTrap(AmStatus.errSchemaMismatch) }\n    let sd = try sdParse(desc)\n    var pos = hdr.valuesOff; var nodes = 0\n    enum Frame {
       case list(Swift.Int, Swift.Int, [AlienVal], Swift.Int)\n      case vec(Swift.Int, Swift.Int, [AlienVal], Swift.Int)
@@ -247,9 +259,8 @@ extension " app-name "Runtime {
         if fc > 255 { throw AlienTrap(AmStatus.errInvalid) }\n        if fc == 0 {\n          let ev = try mkVec(ctx, [])
 ")
   ;; Emit iterative AMST v1 generic AmstVal decoder (Schedule 3: wrapper allocations).
-  (def- swift-wire-amst-dec-generic ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-amst-dec-generic () -> (list str)
+    (list " {
   public static func amstDecodeAmstVal(_ ctx: ExecCtx, _ buf: [Swift.UInt8]) throws -> AlienVal {\n    let hdr = try amstHeader(buf)
     var pos = hdr.valuesOff; var nodes = 0\n    enum GFrame {\n      case list(Swift.Int, [AlienVal], Swift.Int)\n      case vec(Swift.Int, [AlienVal], Swift.Int)
       case strct(AlienVal, Swift.Int, [AlienVal], AlienVal?, Swift.Int)\n      case adt(AlienVal, AlienVal, Swift.Int, [AlienVal], Swift.Int)\n    }
@@ -289,9 +300,8 @@ extension " app-name "Runtime {
         case .adt(let tnm, let cnm, let fc, let vals, let d):\n          frames.append(.adt(tnm, cnm, fc, vals, d)); curVal = try readOne(d)\n        }\n      }
     }\n  }\n}\n"))
   ;; Emit AMEV v1 decoder, deep-link/image-URI validators, and 8 MiB pthread TurnRunner.
-  (def- swift-wire-amev-runner ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-amev-runner () -> str
+    " {
   public struct AmEvHdr: Swift.Sendable {
     public let flags: Swift.UInt16
     public let viewEpoch: Swift.UInt32
@@ -331,11 +341,10 @@ extension " app-name "Runtime {
     let pLen = n - slash\n    if pLen == 1 { return b[slash] == 47 }\n    if b[n - 1] == 47 { return false }\n    var pi = slash + 1\n    while pi < n {
       let st = pi\n      while pi < n && b[pi] != 47 { if !pathCh(b[pi]) { return false }; pi += 1 }\n      let sl = pi - st
       if sl == 0 || (sl == 1 && b[st] == 46) || (sl == 2 && b[st] == 46 && b[st + 1] == 46) { return false }\n      if pi < n { pi += 1 }\n    }\n    return true
-  }\n}\n"))
+  }\n}\n")
   ;; Emit AMEV v1 binary profile-gated event batch decoder.
-  (def- swift-wire-amev-dec ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-amev-dec () -> str
+    " {
   public static func amevDecodeProfile(_ prof: Swift.Int32, _ buf: [Swift.UInt8]) throws -> (AmEvHdr, [AmEvRec]) {
     if prof < 0 || prof > 2 || buf.count < 20 || buf.count > 1048576 { throw AlienTrap(AmStatus.errInvalid) }
     if rdU32(buf, 0) != 0x56454D41 || rdU16(buf, 4) != 1 { throw AlienTrap(AmStatus.errInvalid) }\n    let flags = rdU16(buf, 6)
@@ -382,11 +391,10 @@ extension " app-name "Runtime {
       default: break\n      }\n      recs.append(AmEvRec(kind: k, targetNodeId: tid, handlerId: hid, timestampMs: ts,
         arg0: a0, arg1: a1, arg1U: a1u, arg2: a2, arg3U: a3u, arg4U: a4u, auxSeq: aux, strBytes: sb))\n    }
     if pos != buf.count { throw AlienTrap(AmStatus.errInvalid) }\n    return (AmEvHdr(flags: flags, viewEpoch: ve, lastAppliedFrameSeq: fs, eventCount: cnt), recs)
-  }\n}\n"))
+  }\n}\n")
   ;; Emit persistent 8 MiB POSIX pthread AlienTurnRunner.
-  (def- swift-wire-turn-runner ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-turn-runner () -> str
+    " {
   public final class AlienTurnRunner: @unchecked Sendable {
     private final class TurnJob: @unchecked Sendable {\n      var work: (() -> Void)?\n      var mtx = pthread_mutex_t()\n      var cv = pthread_cond_t()
       var done = false\n      init(_ work: @escaping () -> Void) {\n        self.work = work\n        pthread_mutex_init(&mtx, nil); pthread_cond_init(&cv, nil)
@@ -417,19 +425,19 @@ extension " app-name "Runtime {
         pthread_cond_signal(&state.cvWork)\n        pthread_mutex_unlock(&state.mtx)\n        job.waitDone()\n      }\n      return try res!.get()\n    }
     deinit {\n      pthread_mutex_lock(&state.mtx); state.stopping = true; pthread_cond_signal(&state.cvWork); pthread_mutex_unlock(&state.mtx)
       #if canImport(Darwin)\n      if started, let t = thread { pthread_join(t, nil) }\n      #else\n      if started && thread != 0 { pthread_join(thread, nil) }
-      #endif\n    }\n  }\n}\n"))
+      #endif\n    }\n  }\n}\n")
   ;; Emit KernelHooks (unforgeable noop witness) plus WireTree/WireScreen snapshot types.
-  (def- swift-wire-hooks ((app-name str)) -> str
+  (def- swift-wire-hooks ((r str)) -> (list str)
     (let ((sig "profile: Swift.Int32, policyMask: Swift.UInt32, moduleCapMask: Swift.UInt32, schemaDesc: [Swift.UInt8], schemaHash: Swift.UInt64, strPool: [AlienBytes], hasMigrate: Swift.Bool, hasRenderRow: Swift.Bool, fnInit: @escaping @Sendable (ExecCtx) throws -> AlienVal, fnUpdate: @escaping @Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal, fnView: @escaping @Sendable (ExecCtx, AlienVal) throws -> AlienVal, fnMigrate: (@Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal)?, fnRenderRow: (@Sendable (ExecCtx, AlienVal, Swift.Int64, Swift.Int64) throws -> AlienVal)?")
           (nsig "profile: Swift.Int32, policyMask: Swift.UInt32, moduleCapMask: Swift.UInt32, schemaDesc: [Swift.UInt8], schemaHash: Swift.UInt64, strPool: [AlienBytes], hasRenderRow: Swift.Bool, fnInit: @escaping @Sendable (ExecCtx) throws -> AlienVal, fnView: @escaping @Sendable (ExecCtx, AlienVal) throws -> AlienVal, fnRenderRow: (@Sendable (ExecCtx, AlienVal, Swift.Int64, Swift.Int64) throws -> AlienVal)?"))
-      (cat "\nextension " app-name "Runtime {\n  public struct KernelHooks: Swift.Sendable {
+      (list " {\n  public struct KernelHooks: Swift.Sendable {
     public let profile: Swift.Int32; public let policyMask: Swift.UInt32; public let moduleCapMask: Swift.UInt32
     public let schemaDesc: [Swift.UInt8]; public let schemaHash: Swift.UInt64; public let strPool: [AlienBytes]
     public let hasMigrate: Swift.Bool; public let hasRenderRow: Swift.Bool; fileprivate let isDefaultUpdate: Swift.Bool
     public let fnInit: @Sendable (ExecCtx) throws -> AlienVal; public let fnUpdate: @Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal
     public let fnView: @Sendable (ExecCtx, AlienVal) throws -> AlienVal; public let fnMigrate: (@Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal)?
     public let fnRenderRow: (@Sendable (ExecCtx, AlienVal, Swift.Int64, Swift.Int64) throws -> AlienVal)?\n    public init(" sig ") { self.profile = profile; self.policyMask = policyMask; self.moduleCapMask = moduleCapMask; self.schemaDesc = schemaDesc; self.schemaHash = schemaHash; self.strPool = strPool; self.hasMigrate = hasMigrate; self.hasRenderRow = hasRenderRow; self.isDefaultUpdate = false; self.fnInit = fnInit; self.fnUpdate = fnUpdate; self.fnView = fnView; self.fnMigrate = fnMigrate; self.fnRenderRow = fnRenderRow }
-    fileprivate init(_noopWithNoCustomUpdate: Swift.Void, " nsig ") { self.profile = profile; self.policyMask = policyMask; self.moduleCapMask = moduleCapMask; self.schemaDesc = schemaDesc; self.schemaHash = schemaHash; self.strPool = strPool; self.hasMigrate = false; self.hasRenderRow = hasRenderRow; self.isDefaultUpdate = true; self.fnInit = fnInit; self.fnUpdate = { ctx, s, _ in try ctx.enterFn(); defer { ctx.leaveFn() }; return try " app-name "Runtime.mkPair(ctx, s, .nilVal) }; self.fnView = fnView; self.fnMigrate = nil; self.fnRenderRow = fnRenderRow }
+    fileprivate init(_noopWithNoCustomUpdate: Swift.Void, " nsig ") { self.profile = profile; self.policyMask = policyMask; self.moduleCapMask = moduleCapMask; self.schemaDesc = schemaDesc; self.schemaHash = schemaHash; self.strPool = strPool; self.hasMigrate = false; self.hasRenderRow = hasRenderRow; self.isDefaultUpdate = true; self.fnInit = fnInit; self.fnUpdate = { ctx, s, _ in try ctx.enterFn(); defer { ctx.leaveFn() }; return try " r ".mkPair(ctx, s, .nilVal) }; self.fnView = fnView; self.fnMigrate = nil; self.fnRenderRow = fnRenderRow }
   }\n  public final class WireTree: @unchecked Sendable {
     public let wireId: Swift.UInt32; public let vnode: AlienVNode; public let effKey: Swift.Int64
     public let lastHostRev: Swift.UInt32; public let scrollGen: Swift.UInt32; public let lastSampleSeq: Swift.UInt32
@@ -441,9 +449,8 @@ extension " app-name "Runtime {
     public let screenId: Swift.UInt32; public let presKind: Swift.UInt8; public let title: [Swift.UInt8]; public let root: WireTree
   }\n}\n")))
   ;; Emit Layer A persistent wire-ID engine, HeadlessSession, and ATOB v2 serializer.
-  (def- swift-wire-headless-atob ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-headless-atob () -> str
+    " {
   public struct StagedScroll: Swift.Sendable {
     public let scrollY: Swift.Int64; public let velocity: Swift.Int32
     public let sampleSeq: Swift.UInt32; public let originGen: Swift.UInt32\n  }
@@ -475,11 +482,10 @@ extension " app-name "Runtime {
   private static func matchIdentEq(_ o: WireTree, _ vn: AlienVNode, _ effKey: Swift.Int64) -> Swift.Bool {
     if o.vnode.kind != vn.kind || o.effKey != effKey { return false }\n    if vn.kind == 6 && o.vnode.fieldId != vn.fieldId { return false }
     if vn.kind == 9 && o.vnode.listId != vn.listId { return false }\n    if vn.kind == 12 && nativeKindOf(o.vnode) != nativeKindOf(vn) { return false }
-    return true\n  }\n}\n"))
+    return true\n  }\n}\n")
   ;; Emit exact C11 1D flex solver and cross-axis line helpers (am_layout.c parity).
-  (def- swift-wire-flex ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-flex () -> str
+    " {
   fileprivate final class LayNode {\n    let vn: AlienVNode; var kids: [LayNode]\n    var bw: Swift.Int32 = 0; var iw: Swift.Int32 = 0; var w: Swift.Int32 = 0
     var bh: Swift.Int32 = 0; var ih: Swift.Int32 = 0; var h: Swift.Int32 = 0\n    var wrapLine: Swift.Int = 0; var contentH: Swift.Int64 = 0
     init(_ vn: AlienVNode, _ kids: [LayNode]) { self.vn = vn; self.kids = kids }\n  }
@@ -504,11 +510,10 @@ extension " app-name "Runtime {
     if al == 3 { return Swift.min(Swift.max(inner, mn), mx) }\n    return Swift.min(Swift.max(Swift.min(intr, inner), mn), mx)\n  }\n
   fileprivate static func layCrossPos(_ ps: AmLayoutStyle, _ cs: AmLayoutStyle, _ inner: Swift.Int64, _ size: Swift.Int64) -> Swift.Int64 {
     let al = cs.alignSelf != 255 ? cs.alignSelf : ps.alignItems; let fd = inner - size\n    return al == 1 ? (fd >= 0 ? fd / 2 : (fd - 1) / 2) : (al == 2 ? fd : 0)
-  }\n}\n"))
+  }\n}\n")
   ;; Emit exact C11 flex justify position and wrapped line placement helpers.
-  (def- swift-wire-pos ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-pos () -> str
+    " {
   fileprivate static func layFlexPositions(_ sizes: [Swift.Int64], _ inner: Swift.Int64, _ gap: Swift.Int64, _ justify: Swift.UInt8) -> [Swift.Int64] {
     let n = sizes.count; var out = [Swift.Int64](repeating: 0, count: n); if n == 0 { return out }
     var used = gap * Swift.Int64(n - 1); for v in sizes { used += v }; let left = Swift.max(Swift.Int64(0), inner - used)
@@ -553,11 +558,10 @@ extension " app-name "Runtime {
     }\n    for i in un { sz[i] = Swift.min(Swift.max(base[i], mn[i]), mx[i]) }\n    if haveE {\n      var rem = inner - totalGaps; for i in 0..<n { rem -= sz[i] }
       while rem != 0 {\n        var prog = false\n        for i in 0..<n where rem != 0 && (fl[i] & 2) != 0 {
           if rem > 0 && sz[i] < mx[i] { sz[i] += 1; rem -= 1; prog = true }\n          else if rem < 0 && sz[i] > mn[i] { sz[i] -= 1; rem += 1; prog = true }
-        }\n        if !prog { break }\n      }\n    }\n    return try sz.map { try layCheckQ4($0) }\n  }\n}\n"))
+        }\n        if !prog { break }\n      }\n    }\n    return try sz.map { try layCheckQ4($0) }\n  }\n}\n")
   ;; Emit exact C11 Pass 1 width layout helpers (buildLayTree, layRound1Iw, layAssignW).
-  (def- swift-wire-layout ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-layout () -> str
+    " {
   fileprivate static func buildLayTree(_ vn: AlienVNode) -> LayNode {\n    var ks: [LayNode] = []
     if vn.kind != 9 { ks.reserveCapacity(vn.children.count); for ch in vn.children { if case .vnodeVal(let cv) = ch { ks.append(buildLayTree(cv)) } } }
     return LayNode(vn, ks)\n  }\n
@@ -584,11 +588,10 @@ extension " app-name "Runtime {
         let sub = try flexResolve1D(Array(base[lineStart..<cn]), Array(mn[lineStart..<cn]), Array(mx[lineStart..<cn]),
                                     Array(gr[lineStart..<cn]), Array(sh[lineStart..<cn]), Swift.Int64(inner), Swift.Int64(s.gapQ4))
         for k in 0..<sub.count { ws[lineStart + k] = sub[k] }\n        for i in 0..<cn { try layAssignW(nd.kids[i], ws[i]) }\n      }\n      return\n    }
-    for c in nd.kids { let cs = c.vn.style; try layAssignW(c, layCrossSize(s, cs, cs.wQ4, c.iw, inner, cs.minWQ4, cs.maxWQ4)) }\n  }\n}\n"))
+    for c in nd.kids { let cs = c.vn.style; try layAssignW(c, layCrossSize(s, cs, cs.wQ4, c.iw, inner, cs.minWQ4, cs.maxWQ4)) }\n  }\n}\n")
   ;; Emit exact C11 Pass 2 height layout helpers (layRound2Ih, layAssignH, layoutRoot, renumberWireTree).
-  (def- swift-wire-layout-b ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-layout-b () -> str
+    " {
   fileprivate static func layRound2Ih(_ nd: LayNode) throws {\n    let vn = nd.vn; let s = vn.style; var content: Swift.Int64 = 0
     let col = (vn.kind == 1 || vn.kind == 8)\n    let wh = (vn.kind == 2 && (s.layoutFlags & 3) != 0 && !nd.kids.isEmpty)
     var curLH: Swift.Int64 = 0; var prevL = 0\n    for i in 0..<nd.kids.count {\n      let c = nd.kids[i]; try layRound2Ih(c); let ch = Swift.Int64(c.ih)
@@ -644,11 +647,10 @@ extension " app-name "Runtime {
         for i in 0..<cn { let c = nd.kids[i]; let cs = c.vn.style; let l = cCol[i]; try layAssignH(c, hs[i], scaleQ4); try layCheckXY(Swift.Int64(s.padLeftQ4) + cx[l] + layCrossPos(s, cs, csz[l], Swift.Int64(c.w)), Swift.Int64(s.padTopQ4) + pos[i]) }
       }\n      return\n    }
     for c in nd.kids { let cs = c.vn.style; let chh = layCrossSize(s, cs, cs.hQ4, c.ih, ih, cs.minHQ4, cs.maxHQ4); try layAssignH(c, chh, scaleQ4); try layCheckXY(Swift.Int64(s.padLeftQ4) + layCrossPos(s, cs, iw, Swift.Int64(c.w)), Swift.Int64(s.padTopQ4) + layCrossPos(s, cs, Swift.Int64(ih), Swift.Int64(chh))) }
-  }\n}\n"))
+  }\n}\n")
   ;; Emit layoutRoot, collectOldLists, and renumberWireTree helpers.
-  (def- swift-wire-renumber ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-renumber () -> str
+    " {
   fileprivate static func layoutRoot(_ vn: AlienVNode, _ W: Swift.Int32, _ H: Swift.Int32, _ scaleQ4: Swift.Int32 = 16) throws -> LayNode {
     let nd = buildLayTree(vn); try layRound1Iw(nd); try layAssignW(nd, W); try layRound2Ih(nd); try layAssignH(nd, H, scaleQ4); return nd\n  }
   fileprivate static func collectOldLists(_ wt: WireTree, _ out: inout [Swift.UInt32: WireTree]) {
@@ -657,11 +659,10 @@ extension " app-name "Runtime {
     if nextId >= rolloverLimit { throw AlienTrap(AmStatus.errEpochExhausted) }
     let wid = nextId; nextId += 1; let newKids = try wt.children.map { try renumberWireTree($0, &nextId) }; let newRows = try wt.rowChildren.map { try renumberWireTree($0, &nextId) }
     return WireTree(wireId: wid, vnode: wt.vnode, effKey: wt.effKey, lastHostRev: 0, scrollGen: 0, lastSampleSeq: 0,
-                    scrollY: wt.scrollY, maxScroll: wt.maxScroll, jumpSeq: wt.jumpSeq, children: newKids, rowChildren: newRows)\n  }\n}\n"))
+                    scrollY: wt.scrollY, maxScroll: wt.maxScroll, jumpSeq: wt.jumpSeq, children: newKids, rowChildren: newRows)\n  }\n}\n")
   ;; Emit Layer A persistent wire-ID subtree reconciler and wire index builder.
-  (def- swift-wire-reconcile ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-reconcile () -> str
+    " {
   fileprivate struct PreparedList { let lw: LazyWinOut; let rows: [AlienVNode] }
   fileprivate static func collectArenaOrder(_ root: LayNode, _ out: inout [LayNode]) {\n    var slots: [LayNode] = [root]\n    func fill(_ node: LayNode) {
       let base = slots.count\n      for k in node.kids { slots.append(k) }\n      for i in 0..<node.kids.count { fill(slots[base + i]) }\n    }
@@ -731,14 +732,13 @@ extension " app-name "Runtime {
     return WireTree(wireId: wid, vnode: vn, effKey: effKey, lastHostRev: lhr, scrollGen: sgen, lastSampleSeq: sseq, scrollY: sy, maxScroll: smax, jumpSeq: sjump, children: kids, rowChildren: rowKids)
   }
   fileprivate static func indexWireTrees(_ wt: WireTree, _ map: inout [Swift.UInt32: WireTree]) {
-    map[wt.wireId] = wt; for c in wt.children { indexWireTrees(c, &map) }; for r in wt.rowChildren { indexWireTrees(r, &map) }\n  }\n}\n"))
+    map[wt.wireId] = wt; for c in wt.children { indexWireTrees(c, &map) }; for r in wt.rowChildren { indexWireTrees(r, &map) }\n  }\n}\n")
   ;; Emit shared ViewportState struct body used by both full and minimal wire slices.
   (def- swift-wire-vp-struct () -> str
     "  public struct ViewportState: Swift.Sendable {\n    public var measureEnvGen: Swift.UInt32 = 0\n    public var scale: Swift.Int32 = 16\n    public var w: Swift.Int32 = 0; public var h: Swift.Int32 = 0\n    public var safeTop: Swift.Int32 = 0; public var safeBot: Swift.Int32 = 0\n    public var safeLeft: Swift.Int32 = 0; public var safeRight: Swift.Int32 = 0\n    public var keyboardBot: Swift.Int32 = 0\n    public init() {}\n    public var hasNonzeroInsets: Swift.Bool { safeLeft != 0 || safeRight != 0 || keyboardBot != 0 }\n  }\n")
   ;; Emit Layer A HeadlessSession state, separate boot_init, viewport/insets admission, and runUpdate.
-  (def- swift-wire-session-step ((app-name str)) -> str
-    (let ((r (cat app-name "Runtime")))
-      (cat "\nextension " r " {\n" (swift-wire-vp-struct) "\n  public final class HeadlessSession: @unchecked Sendable {
+  (def- swift-wire-session-step ((r str)) -> (list str)
+    (list " {\n" (swift-wire-vp-struct) "\n  public final class HeadlessSession: @unchecked Sendable {
     public let hooks: KernelHooks
     fileprivate let runner = AlienTurnRunner()
     public var mounted = false
@@ -790,100 +790,95 @@ extension " app-name "Runtime {
                                _ batch: inout AmefBatchState) throws -> AlienVal {
       if !profileEventAdmitted(hooks.profile, Swift.UInt32(rec.kind)) { throw AlienTrap(AmStatus.errInvalid) }
       let pair = try hooks.fnUpdate(ctx, curSt, try makeEvVal(ctx, rec))\n      guard case .pairVal(let pr) = pair else { throw AlienTrap(AmStatus.errInvalid) }
-      try collectEffects(ctx, pr.cdr, &nEff, &pAsync, &batch)\n      try amStateConforms(ctx, pr.car, hooks.schemaDesc)\n      return pr.car\n    }\n  }\n}\n")))
+      try collectEffects(ctx, pr.cdr, &nEff, &pAsync, &batch)\n      try amStateConforms(ctx, pr.car, hooks.schemaDesc)\n      return pr.car\n    }\n  }\n}\n"))
   ;; Emit HeadlessSession processEvent and stepAmev event batch processor.
-  (def- swift-wire-session-step-b ((app-name str)) -> str
-    (let ((r (cat app-name "Runtime")))
-      (cat "
-extension " r ".HeadlessSession {
-    fileprivate func processEvent(_ ctx: " r ".ExecCtx, _ rec: " r ".AmEvRec, _ allowUi: Swift.Bool,
-                                  _ curSt: " r ".AlienVal, _ vpSt: inout " r ".ViewportState,
-                                  _ wireIdx: [Swift.UInt32: " r ".WireTree],
-                                  _ nEff: inout Swift.UInt32, _ pAsync: inout Swift.Set<" r ".PendingAsyncKey>,
-                                  _ batch: inout " r ".AmefBatchState,\n                                  _ stagedEdits: inout [Swift.UInt32: Swift.UInt32],
-                                  _ stagedScrolls: inout [Swift.UInt32: " r ".StagedScroll],
-                                  _ stagedSvs: inout [Swift.UInt32: Swift.Int64]) throws -> " r ".AlienVal {\n      switch rec.kind {\n      case 1: try admitViewport(&vpSt, rec); return curSt\n      case 13: throw " r ".AlienTrap(" r ".AmStatus.errInvalid)\n      case 14, 19:\n        if !mounted || !allowUi || rec.arg3U != codeEpoch { throw " r ".AlienTrap(" r ".AmStatus.errInvalid) }\n        return try runUpdate(ctx, rec, curSt, &nEff, &pAsync, &batch)\n      case 8, 9:\n        let k = " r ".PendingAsyncKey(completionKind: rec.kind, effectId: rec.arg1U)
+  (def- swift-wire-session-step-b () -> str
+    ".HeadlessSession {
+    fileprivate func processEvent(_ ctx: `.ExecCtx, _ rec: `.AmEvRec, _ allowUi: Swift.Bool,
+                                  _ curSt: `.AlienVal, _ vpSt: inout `.ViewportState,
+                                  _ wireIdx: [Swift.UInt32: `.WireTree],
+                                  _ nEff: inout Swift.UInt32, _ pAsync: inout Swift.Set<`.PendingAsyncKey>,
+                                  _ batch: inout `.AmefBatchState,\n                                  _ stagedEdits: inout [Swift.UInt32: Swift.UInt32],
+                                  _ stagedScrolls: inout [Swift.UInt32: `.StagedScroll],
+                                  _ stagedSvs: inout [Swift.UInt32: Swift.Int64]) throws -> `.AlienVal {\n      switch rec.kind {\n      case 1: try admitViewport(&vpSt, rec); return curSt\n      case 13: throw `.AlienTrap(`.AmStatus.errInvalid)\n      case 14, 19:\n        if !mounted || !allowUi || rec.arg3U != codeEpoch { throw `.AlienTrap(`.AmStatus.errInvalid) }\n        return try runUpdate(ctx, rec, curSt, &nEff, &pAsync, &batch)\n      case 8, 9:\n        let k = `.PendingAsyncKey(completionKind: rec.kind, effectId: rec.arg1U)
         if rec.arg3U != codeEpoch || !pendingAsync.contains(k) || pAsync.remove(k) == nil { return curSt }
         return try runUpdate(ctx, rec, curSt, &nEff, &pAsync, &batch)\n      default: break\n      }\n      if !allowUi || rec.arg3U != viewEpoch { return curSt }
       if rec.kind == 7 { return try runUpdate(ctx, rec, curSt, &nEff, &pAsync, &batch) }\n      if !mounted { return curSt }
       guard let wn = wireIdx[rec.targetNodeId] else { return curSt }
       let fire = wn.vnode.binds.contains { $0.evKind == rec.kind && $0.handlerId == rec.handlerId }\n      switch rec.kind {\n      case 4:
         if wn.vnode.kind != 6 || !fire { return curSt }\n        let rev = rec.arg1U; let prev = stagedEdits[wn.wireId] ?? wn.lastHostRev
-        if rev == 0 || rev >= " r ".rolloverLimit || (rev & 1) != 0 || rev <= prev { return curSt }
-        _ = try " r ".mkStr(ctx, rec.strBytes)\n        stagedEdits[wn.wireId] = rev\n        return try runUpdate(ctx, rec, curSt, &nEff, &pAsync, &batch)\n      case 6:
+        if rev == 0 || rev >= `.rolloverLimit || (rev & 1) != 0 || rev <= prev { return curSt }
+        _ = try `.mkStr(ctx, rec.strBytes)\n        stagedEdits[wn.wireId] = rev\n        return try runUpdate(ctx, rec, curSt, &nEff, &pAsync, &batch)\n      case 6:
         if wn.vnode.kind == 9 {\n          if rec.arg4U != wn.scrollGen { return curSt }
           let last = stagedScrolls[wn.vnode.listId]?.sampleSeq ?? wn.lastSampleSeq\n          if rec.auxSeq <= last { return curSt }
-          stagedScrolls[wn.vnode.listId] = " r ".StagedScroll(scrollY: rec.arg0, velocity: rec.arg2, sampleSeq: rec.auxSeq, originGen: rec.arg4U)
+          stagedScrolls[wn.vnode.listId] = `.StagedScroll(scrollY: rec.arg0, velocity: rec.arg2, sampleSeq: rec.auxSeq, originGen: rec.arg4U)
           return fire ? try runUpdate(ctx, rec, curSt, &nEff, &pAsync, &batch) : curSt\n        } else if wn.vnode.kind == 8 {
           stagedSvs[wn.wireId] = rec.arg0\n          return fire ? try runUpdate(ctx, rec, curSt, &nEff, &pAsync, &batch) : curSt\n        }\n        return curSt
       case 12: return ((wn.vnode.kind == 8 || wn.vnode.kind == 9) && fire) ? try runUpdate(ctx, rec, curSt, &nEff, &pAsync, &batch) : curSt
       case 18: return (wn.vnode.kind == 12 && fire) ? try runUpdate(ctx, rec, curSt, &nEff, &pAsync, &batch) : curSt
       default: return fire ? try runUpdate(ctx, rec, curSt, &nEff, &pAsync, &batch) : curSt\n      }\n    }\n
-    public func stepAmev(_ buf: [Swift.UInt8]) -> (Swift.Int32, [" r ".IssuedEffect]) {\n      if initError != 0 { return (initError, []) }\n      do {\n        return try runner.run {\n          let (hdr, recs) = try " r ".amevDecodeProfile(hooks.profile, buf)\n          let reqReset = (hdr.flags & 1) != 0; let quar = (hdr.flags & 2) != 0
+    public func stepAmev(_ buf: [Swift.UInt8]) -> (Swift.Int32, [`.IssuedEffect]) {\n      if initError != 0 { return (initError, []) }\n      do {\n        return try runner.run {\n          let (hdr, recs) = try `.amevDecodeProfile(hooks.profile, buf)\n          let reqReset = (hdr.flags & 1) != 0; let quar = (hdr.flags & 2) != 0
           let inSync = hdr.viewEpoch == viewEpoch && hdr.lastAppliedFrameSeq == frameSeq\n          var hasVp = false; var hasIns = false; var hasDl = false
           for rec in recs {\n            if rec.kind == 1 { hasVp = true }\n            else if rec.kind == 13 { hasIns = true }
             else if rec.kind == 14 || rec.kind == 19 { hasDl = true }\n          }
-          if hasDl && (hdr.eventCount != 1 || hdr.flags != 0 || !mounted || !inSync || recs[0].arg3U != codeEpoch) {\n            throw " r ".AlienTrap(" r ".AmStatus.errInvalid)\n          }\n          let pairReq = (hooks.profile == 1 && (!mounted || hasVp || hasIns)) || (hooks.profile == 2 && hasIns)
+          if hasDl && (hdr.eventCount != 1 || hdr.flags != 0 || !mounted || !inSync || recs[0].arg3U != codeEpoch) {\n            throw `.AlienTrap(`.AmStatus.errInvalid)\n          }\n          let pairReq = (hooks.profile == 1 && (!mounted || hasVp || hasIns)) || (hooks.profile == 2 && hasIns)
           if pairReq && (quar || hdr.eventCount != 2 || recs[0].kind != 1 || recs[1].kind != 13
-              || recs[0].auxSeq != recs[1].auxSeq || recs[0].timestampMs != recs[1].timestampMs) {\n            throw " r ".AlienTrap(" r ".AmStatus.errInvalid)\n          }\n          if quar {\n            if recs.count != 1 || (recs[0].kind != 8 && recs[0].kind != 9) || recs[0].arg3U != codeEpoch {
-              throw " r ".AlienTrap(" r ".AmStatus.errInvalid)\n            }\n            let key = " r ".PendingAsyncKey(completionKind: recs[0].kind, effectId: recs[0].arg1U)
-            if !pendingAsync.contains(key) { throw " r ".AlienTrap(" r ".AmStatus.errInvalid) }\n            pendingAsync.remove(key)\n            return (" r ".AmStatus.ok, [])\n          }\n          if reqReset && inSync && hdr.eventCount == 0 && mounted {\n            try recoveryReset(false, 0, 0)\n            return (" r ".AmStatus.ok, [])\n          }\n          if !inSync && mounted && !(reqReset && hasVp) {
-            if hasMismatch && lastMismatchEpoch == hdr.viewEpoch && lastMismatchSeq == hdr.lastAppliedFrameSeq {\n              return (" r ".AmStatus.ok, [])\n            }\n            try recoveryReset(true, hdr.viewEpoch, hdr.lastAppliedFrameSeq)\n            return (" r ".AmStatus.ok, [])\n          }\n          let ctx = makeCtx(); let allowUi = inSync || !mounted
-          var stagedVp = vp; var st = state; var pAsync = pendingAsync; var nEff = nextEffectId\n          var batch = " r ".AmefBatchState()\n          var stagedEdits: [Swift.UInt32: Swift.UInt32] = [:]\n          var stagedScrolls: [Swift.UInt32: " r ".StagedScroll] = [:]\n          var stagedSvs: [Swift.UInt32: Swift.Int64] = [:]\n          var wireIdx: [Swift.UInt32: " r ".WireTree] = [:]
-          if let mw = mainWire { " r ".indexWireTrees(mw, &wireIdx) }
-          for sc in screenWires { " r ".indexWireTrees(sc.root, &wireIdx) }\n          if pairReq {\n            try admitInsets(&stagedVp, recs[0], recs[1])
+              || recs[0].auxSeq != recs[1].auxSeq || recs[0].timestampMs != recs[1].timestampMs) {\n            throw `.AlienTrap(`.AmStatus.errInvalid)\n          }\n          if quar {\n            if recs.count != 1 || (recs[0].kind != 8 && recs[0].kind != 9) || recs[0].arg3U != codeEpoch {
+              throw `.AlienTrap(`.AmStatus.errInvalid)\n            }\n            let key = `.PendingAsyncKey(completionKind: recs[0].kind, effectId: recs[0].arg1U)
+            if !pendingAsync.contains(key) { throw `.AlienTrap(`.AmStatus.errInvalid) }\n            pendingAsync.remove(key)\n            return (`.AmStatus.ok, [])\n          }\n          if reqReset && inSync && hdr.eventCount == 0 && mounted {\n            try recoveryReset(false, 0, 0)\n            return (`.AmStatus.ok, [])\n          }\n          if !inSync && mounted && !(reqReset && hasVp) {
+            if hasMismatch && lastMismatchEpoch == hdr.viewEpoch && lastMismatchSeq == hdr.lastAppliedFrameSeq {\n              return (`.AmStatus.ok, [])\n            }\n            try recoveryReset(true, hdr.viewEpoch, hdr.lastAppliedFrameSeq)\n            return (`.AmStatus.ok, [])\n          }\n          let ctx = makeCtx(); let allowUi = inSync || !mounted
+          var stagedVp = vp; var st = state; var pAsync = pendingAsync; var nEff = nextEffectId\n          var batch = `.AmefBatchState()\n          var stagedEdits: [Swift.UInt32: Swift.UInt32] = [:]\n          var stagedScrolls: [Swift.UInt32: `.StagedScroll] = [:]\n          var stagedSvs: [Swift.UInt32: Swift.Int64] = [:]\n          var wireIdx: [Swift.UInt32: `.WireTree] = [:]
+          if let mw = mainWire { `.indexWireTrees(mw, &wireIdx) }
+          for sc in screenWires { `.indexWireTrees(sc.root, &wireIdx) }\n          if pairReq {\n            try admitInsets(&stagedVp, recs[0], recs[1])
             st = try runUpdate(ctx, recs[1], st, &nEff, &pAsync, &batch)\n          } else {\n            for rec in recs {
               st = try processEvent(ctx, rec, allowUi, st, &stagedVp, wireIdx, &nEff, &pAsync, &batch, &stagedEdits, &stagedScrolls, &stagedSvs)\n            }
-          }\n          let vt = try " r ".validateViewTree(ctx, try hooks.fnView(ctx, st), false, stagedVp.hasNonzeroInsets)\n          try self.treeValidator?(vt)
+          }\n          let vt = try `.validateViewTree(ctx, try hooks.fnView(ctx, st), false, stagedVp.hasNonzeroInsets)\n          try self.treeValidator?(vt)
           let fullReset = !mounted || reqReset\n          try commitTree(ctx, st, vt, stagedVp, nEff, pAsync, stagedEdits, stagedScrolls, stagedSvs, fullReset)
-          hasMismatch = false\n          return (" r ".AmStatus.ok, batch.effects)\n        }\n      } catch let tr as " r ".AlienTrap { return (tr.code, []) }
-      catch { return (" r ".AmStatus.errInvalid, []) }\n    }\n}\n")))
+          hasMismatch = false\n          return (`.AmStatus.ok, batch.effects)\n        }\n      } catch let tr as `.AlienTrap { return (tr.code, []) }
+      catch { return (`.AmStatus.errInvalid, []) }\n    }\n}\n")
   ;; Emit HeadlessSession migration, recovery reset, tree commit, AMST export, and row rendering.
-  (def- swift-wire-session-commit ((app-name str)) -> str
-    (let ((r (cat app-name "Runtime")))
-      (cat "
-extension " r ".HeadlessSession {
-    fileprivate func recoveryReset(_ isMismatch: Swift.Bool, _ mEpoch: Swift.UInt32, _ mSeq: Swift.UInt32) throws {\n      if nextViewEpoch >= " r ".rolloverLimit { throw " r ".AlienTrap(" r ".AmStatus.errEpochExhausted) }\n      var nid: Swift.UInt32 = 1\n      let newMain = try mainWire.map { try " r ".renumberWireTree($0, &nid) }
-      var newScreens: [" r ".WireScreen] = []\n      for sc in screenWires {\n        let nr = try " r ".renumberWireTree(sc.root, &nid)
-        newScreens.append(" r ".WireScreen(screenId: sc.screenId, presKind: sc.presKind, title: sc.title, root: nr))\n      }\n      mainWire = newMain; screenWires = newScreens; nextWireId = nid
+  (def- swift-wire-session-commit () -> str
+    ".HeadlessSession {
+    fileprivate func recoveryReset(_ isMismatch: Swift.Bool, _ mEpoch: Swift.UInt32, _ mSeq: Swift.UInt32) throws {\n      if nextViewEpoch >= `.rolloverLimit { throw `.AlienTrap(`.AmStatus.errEpochExhausted) }\n      var nid: Swift.UInt32 = 1\n      let newMain = try mainWire.map { try `.renumberWireTree($0, &nid) }
+      var newScreens: [`.WireScreen] = []\n      for sc in screenWires {\n        let nr = try `.renumberWireTree(sc.root, &nid)
+        newScreens.append(`.WireScreen(screenId: sc.screenId, presKind: sc.presKind, title: sc.title, root: nr))\n      }\n      mainWire = newMain; screenWires = newScreens; nextWireId = nid
       viewEpoch = nextViewEpoch; nextViewEpoch += 1; frameSeq = 1\n      hasMismatch = isMismatch; lastMismatchEpoch = mEpoch; lastMismatchSeq = mSeq\n    }\n
     public func migrateFromSnapshot(_ amst: [Swift.UInt8]) -> Swift.Int32 {\n      if initError != 0 { return initError }\n      do {
-        return try runner.run {\n          if codeEpoch >= " r ".rolloverLimit || nextViewEpoch >= " r ".rolloverLimit {
-            throw " r ".AlienTrap(" r ".AmStatus.errEpochExhausted)\n          }\n          if !mounted { throw " r ".AlienTrap(" r ".AmStatus.errInvalid) }
-          let hdr = try " r ".amstHeader(amst)\n          let ctx = makeCtx()\n          let st: " r ".AlienVal\n          if hdr.desc == hooks.schemaDesc {\n            st = try " r ".amstDecodeDirect(ctx, amst, hooks.schemaDesc)\n          } else if let mig = hooks.fnMigrate {\n            let av = try " r ".amstDecodeAmstVal(ctx, amst)
-            let hx = try " r ".mkStr(ctx, " r ".u64ToHexLower(hdr.schemaHash))\n            st = try mig(ctx, av, hx)\n          } else { throw " r ".AlienTrap(" r ".AmStatus.errSchemaMismatch) }
-          try " r ".amStateConforms(ctx, st, hooks.schemaDesc)
-          let vt = try " r ".validateViewTree(ctx, try hooks.fnView(ctx, st), false, vp.hasNonzeroInsets)\n          try self.treeValidator?(vt)
-          try commitTree(ctx, st, vt, vp, nextEffectId, [], [:], [:], [:], true) // effect ids run on\n          codeEpoch += 1; hasMismatch = false\n          return " r ".AmStatus.ok\n        }\n      } catch let tr as " r ".AlienTrap { return tr.code }
-      catch { return " r ".AmStatus.errInvalid }\n    }\n
-    fileprivate func commitTree(_ ctx: " r ".ExecCtx, _ st: " r ".AlienVal, _ vt: " r ".ValidatedViewTree,
-                                _ newVp: " r ".ViewportState,
-                                _ nEff: Swift.UInt32, _ pAsync: Swift.Set<" r ".PendingAsyncKey>,\n                                _ stagedEdits: [Swift.UInt32: Swift.UInt32],\n                                _ stagedScrolls: [Swift.UInt32: " r ".StagedScroll],\n                                _ stagedSvs: [Swift.UInt32: Swift.Int64],\n                                _ fullReset: Swift.Bool) throws {
-      if fullReset && nextViewEpoch >= " r ".rolloverLimit { throw " r ".AlienTrap(" r ".AmStatus.errEpochExhausted) }\n      var nid: Swift.UInt32 = fullReset ? 1 : nextWireId\n      var oldLists: [Swift.UInt32: " r ".WireTree] = [:]
-      if let mw = mainWire { " r ".collectOldLists(mw, &oldLists) }
-      for sc in screenWires { " r ".collectOldLists(sc.root, &oldLists) }
-      let oldMain: " r ".WireTree? = mainWire
-      let oldScreens: [" r ".WireScreen] = screenWires
-      let rr: ((Swift.UInt32, Swift.UInt32) throws -> " r ".AlienVNode)? = hooks.fnRenderRow.map { fn in\n        { lid, ridx in\n          let rv = try fn(ctx, st, Swift.Int64(lid), Swift.Int64(ridx))
-          guard case .vnodeVal(let vn) = rv else { throw " r ".AlienTrap(" r ".AmStatus.errInvalid) }
-          let rvt = try " r ".validateViewTree(ctx, rv, true, false)\n          try self.treeValidator?(rvt)\n          return vn\n        }\n      }\n      let mainRect = " r ".rootAvailRect(newVp, hooks.profile, 0)
-      let mainLay = try vt.mainRoot.map { try " r ".layoutRoot($0, mainRect.0, mainRect.1, newVp.scale) }
-      var screenLays: [" r ".LayNode] = []\n      screenLays.reserveCapacity(vt.screens.count)\n      for sc in vt.screens {\n        let scRect = " r ".rootAvailRect(newVp, hooks.profile, sc.presKind)
-        screenLays.append(try " r ".layoutRoot(sc.root, scRect.0, scRect.1, newVp.scale))\n      }\n      var allRoots: [" r ".LayNode] = []\n      if let ml = mainLay { allRoots.append(ml) }\n      allRoots.append(contentsOf: screenLays)\n      let prepLists = try " r ".prepareListsInArenaOrder(allRoots, newVp.scale, oldLists, stagedScrolls, hooks.hasRenderRow, rr)\n      let newMain = try mainLay.map {\n        try " r ".assignWireSubtree($0, oldMain, $0.vn.key, &nid, newVp.scale, fullReset, oldLists, stagedEdits, stagedScrolls, stagedSvs, prepLists)\n      }
-      var newScreens: [" r ".WireScreen] = []\n      for (idx, sc) in vt.screens.enumerated() {\n        let oldSc = oldScreens.first { $0.screenId == sc.screenId }\n        let sr = try " r ".assignWireSubtree(screenLays[idx], oldSc?.root, sc.root.key, &nid, newVp.scale, fullReset, oldLists, stagedEdits, stagedScrolls, stagedSvs, prepLists)
-        newScreens.append(" r ".WireScreen(screenId: sc.screenId, presKind: sc.presKind, title: sc.title, root: sr))\n      }
+        return try runner.run {\n          if codeEpoch >= `.rolloverLimit || nextViewEpoch >= `.rolloverLimit {
+            throw `.AlienTrap(`.AmStatus.errEpochExhausted)\n          }\n          if !mounted { throw `.AlienTrap(`.AmStatus.errInvalid) }
+          let hdr = try `.amstHeader(amst)\n          let ctx = makeCtx()\n          let st: `.AlienVal\n          if hdr.desc == hooks.schemaDesc {\n            st = try `.amstDecodeDirect(ctx, amst, hooks.schemaDesc)\n          } else if let mig = hooks.fnMigrate {\n            let av = try `.amstDecodeAmstVal(ctx, amst)
+            let hx = try `.mkStr(ctx, `.u64ToHexLower(hdr.schemaHash))\n            st = try mig(ctx, av, hx)\n          } else { throw `.AlienTrap(`.AmStatus.errSchemaMismatch) }
+          try `.amStateConforms(ctx, st, hooks.schemaDesc)
+          let vt = try `.validateViewTree(ctx, try hooks.fnView(ctx, st), false, vp.hasNonzeroInsets)\n          try self.treeValidator?(vt)
+          try commitTree(ctx, st, vt, vp, nextEffectId, [], [:], [:], [:], true) // effect ids run on\n          codeEpoch += 1; hasMismatch = false\n          return `.AmStatus.ok\n        }\n      } catch let tr as `.AlienTrap { return tr.code }
+      catch { return `.AmStatus.errInvalid }\n    }\n
+    fileprivate func commitTree(_ ctx: `.ExecCtx, _ st: `.AlienVal, _ vt: `.ValidatedViewTree,
+                                _ newVp: `.ViewportState,
+                                _ nEff: Swift.UInt32, _ pAsync: Swift.Set<`.PendingAsyncKey>,\n                                _ stagedEdits: [Swift.UInt32: Swift.UInt32],\n                                _ stagedScrolls: [Swift.UInt32: `.StagedScroll],\n                                _ stagedSvs: [Swift.UInt32: Swift.Int64],\n                                _ fullReset: Swift.Bool) throws {
+      if fullReset && nextViewEpoch >= `.rolloverLimit { throw `.AlienTrap(`.AmStatus.errEpochExhausted) }\n      var nid: Swift.UInt32 = fullReset ? 1 : nextWireId\n      var oldLists: [Swift.UInt32: `.WireTree] = [:]
+      if let mw = mainWire { `.collectOldLists(mw, &oldLists) }
+      for sc in screenWires { `.collectOldLists(sc.root, &oldLists) }
+      let oldMain: `.WireTree? = mainWire
+      let oldScreens: [`.WireScreen] = screenWires
+      let rr: ((Swift.UInt32, Swift.UInt32) throws -> `.AlienVNode)? = hooks.fnRenderRow.map { fn in\n        { lid, ridx in\n          let rv = try fn(ctx, st, Swift.Int64(lid), Swift.Int64(ridx))
+          guard case .vnodeVal(let vn) = rv else { throw `.AlienTrap(`.AmStatus.errInvalid) }
+          let rvt = try `.validateViewTree(ctx, rv, true, false)\n          try self.treeValidator?(rvt)\n          return vn\n        }\n      }\n      let mainRect = `.rootAvailRect(newVp, hooks.profile, 0)
+      let mainLay = try vt.mainRoot.map { try `.layoutRoot($0, mainRect.0, mainRect.1, newVp.scale) }
+      var screenLays: [`.LayNode] = []\n      screenLays.reserveCapacity(vt.screens.count)\n      for sc in vt.screens {\n        let scRect = `.rootAvailRect(newVp, hooks.profile, sc.presKind)
+        screenLays.append(try `.layoutRoot(sc.root, scRect.0, scRect.1, newVp.scale))\n      }\n      var allRoots: [`.LayNode] = []\n      if let ml = mainLay { allRoots.append(ml) }\n      allRoots.append(contentsOf: screenLays)\n      let prepLists = try `.prepareListsInArenaOrder(allRoots, newVp.scale, oldLists, stagedScrolls, hooks.hasRenderRow, rr)\n      let newMain = try mainLay.map {\n        try `.assignWireSubtree($0, oldMain, $0.vn.key, &nid, newVp.scale, fullReset, oldLists, stagedEdits, stagedScrolls, stagedSvs, prepLists)\n      }
+      var newScreens: [`.WireScreen] = []\n      for (idx, sc) in vt.screens.enumerated() {\n        let oldSc = oldScreens.first { $0.screenId == sc.screenId }\n        let sr = try `.assignWireSubtree(screenLays[idx], oldSc?.root, sc.root.key, &nid, newVp.scale, fullReset, oldLists, stagedEdits, stagedScrolls, stagedSvs, prepLists)
+        newScreens.append(`.WireScreen(screenId: sc.screenId, presKind: sc.presKind, title: sc.title, root: sr))\n      }
       state = st; mainWire = newMain; screenWires = newScreens; vp = newVp\n      nextWireId = nid; nextEffectId = nEff; pendingAsync = pAsync
       if fullReset { viewEpoch = nextViewEpoch; nextViewEpoch += 1; frameSeq = 1 }\n      else { frameSeq += 1 }\n      mounted = true\n    }\n
-    public func encodeCurrentAmst() -> [Swift.UInt8] {\n      guard mounted else { return [] }\n      return (try? runner.run { try " r ".amstEncode(makeCtx(), state, hooks.schemaDesc) }) ?? []\n    }\n
-    public func renderSampledRow(_ listId: Swift.UInt32, _ rowIdx: Swift.UInt32) -> (Swift.Int32, " r ".AlienVNode?) {
-      guard let fn = hooks.fnRenderRow else { return (" r ".AmStatus.errNoRowRenderer, nil) }\n      do {\n        return try runner.run {\n          let ctx = makeCtx()
-          let rv = try fn(ctx, state, Swift.Int64(listId), Swift.Int64(rowIdx))\n          guard case .vnodeVal(let vn) = rv else { throw " r ".AlienTrap(" r ".AmStatus.errInvalid) }
-          let rvt = try " r ".validateViewTree(ctx, rv, true, hasNonzeroInsets)\n          try self.treeValidator?(rvt)\n          return (" r ".AmStatus.ok, vn)\n        }\n      } catch let tr as " r ".AlienTrap { return (tr.code, nil) }
-      catch { return (" r ".AmStatus.errInvalid, nil) }\n    }\n}\n")))
+    public func encodeCurrentAmst() -> [Swift.UInt8] {\n      guard mounted else { return [] }\n      return (try? runner.run { try `.amstEncode(makeCtx(), state, hooks.schemaDesc) }) ?? []\n    }\n
+    public func renderSampledRow(_ listId: Swift.UInt32, _ rowIdx: Swift.UInt32) -> (Swift.Int32, `.AlienVNode?) {
+      guard let fn = hooks.fnRenderRow else { return (`.AmStatus.errNoRowRenderer, nil) }\n      do {\n        return try runner.run {\n          let ctx = makeCtx()
+          let rv = try fn(ctx, state, Swift.Int64(listId), Swift.Int64(rowIdx))\n          guard case .vnodeVal(let vn) = rv else { throw `.AlienTrap(`.AmStatus.errInvalid) }
+          let rvt = try `.validateViewTree(ctx, rv, true, hasNonzeroInsets)\n          try self.treeValidator?(rvt)\n          return (`.AmStatus.ok, vn)\n        }\n      } catch let tr as `.AlienTrap { return (tr.code, nil) }
+      catch { return (`.AmStatus.errInvalid, nil) }\n    }\n}\n")
   ;; Emit ATOB v2 recursive VNode serializer and ATSC v1 script runner.
-  (def- swift-wire-atob ((app-name str)) -> str
-    (cat "
-extension " app-name "Runtime {
+  (def- swift-wire-atob () -> str
+    " {
   public static func emitAtobVNode(_ out: ByteBuf, _ wt: WireTree?, _ vn: AlienVNode) throws {
     try out.u32(wt?.wireId ?? 0); try out.u8(vn.kind); try out.i64(vn.key)\n    let s = vn.style
     try out.i32(s.wQ4); try out.i32(s.hQ4); try out.i32(s.minWQ4); try out.i32(s.maxWQ4)
@@ -928,26 +923,29 @@ extension " app-name "Runtime {
             if rrc == AmStatus.ok, let vn = rvn { try payload.i32(AmStatus.ok); try payload.u8(1); try emitAtobVNode(payload, nil, vn) }
             else { try payload.i32(rrc); try payload.u8(0) }\n          }\n        }\n      } else { try payload.u8(0); try payload.u32(0); try payload.u32(0) }
     }\n    let out = ByteBuf(cap: 19 + payload.bytes.count)\n    try out.put([65, 84, 79, 66]); try out.u16(2); try out.u8(4)
-    try out.u32(Swift.UInt32(cmdCount)); try out.u64(Swift.UInt64(payload.bytes.count))\n    try out.put(payload.bytes)\n    return out.bytes\n  }\n}\n"))
-  ;; Emit ViewportState struct for minimal noop-update Swift 6 wire slice without altering emit-swift-wire-for.
-  (def- swift-wire-vp-min ((app-name str)) -> str
-    (cat "\nextension " app-name "Runtime {\n" (swift-wire-vp-struct) "}\n"))
+    try out.u32(Swift.UInt32(cmdCount)); try out.u64(Swift.UInt64(payload.bytes.count))\n    try out.put(payload.bytes)\n    return out.bytes\n  }\n}\n")
+  ;; Codec sections shared by both wire slices; h opens one `extension <App>Runtime`.
+  (def- wire-codec ((h str)) -> (list str)
+    (append (list h (swift-wire-sha-buf) h (swift-wire-amst) h (swift-wire-conforms) h (swift-wire-amst-codec)
+                  h (swift-wire-amst-dec) h) (swift-wire-amst-dec-direct)))
+  ;; Exact C11 layout solver sections shared by both wire slices.
+  (def- wire-layout ((h str)) -> (list str)
+    (list h (swift-wire-flex) h (swift-wire-pos) h (swift-wire-layout) h (swift-wire-layout-b) h (swift-wire-renumber)))
   ;; Emit minimal Swift 6 wire slice (AMST v1 codec, SdParsed, amStateConforms, KernelHooks, exact layoutRoot) for noop-update apps.
   (def emit-swift-wire-min ((app-name str)) -> str
-    (bytes-concat (list (swift-wire-sha-buf app-name) (swift-wire-amst app-name) (swift-wire-conforms app-name) (swift-wire-amst-codec app-name) (swift-wire-amst-dec app-name) (swift-wire-amst-dec-direct app-name) (swift-wire-hooks app-name) (swift-wire-vp-min app-name) (swift-wire-flex app-name) (swift-wire-pos app-name) (swift-wire-layout app-name) (swift-wire-layout-b app-name) (swift-wire-renumber app-name))))
+    (let* ((r (cat app-name "Runtime")) (h (cat "\nextension " r)))
+      (bytes-concat
+       (append (wire-codec h) (list h) (swift-wire-hooks r) (list h " {\n" (swift-wire-vp-struct) "}\n") (wire-layout h)))))
   ;; Emit Swift 6 wire, codec, turn runner, and optional ATOB/ATSC serializer.
   (def emit-swift-wire-for ((app-name str) (include-atob bool)) -> str
-    (bytes-concat
-     (list (swift-wire-sha-buf app-name) (swift-wire-amst app-name)
-           (swift-wire-conforms app-name) (swift-wire-amst-codec app-name)
-           (swift-wire-amst-dec app-name) (swift-wire-amst-dec-direct app-name)
-           (swift-wire-amst-dec-generic app-name) (swift-wire-amev-runner app-name)
-           (swift-wire-amev-dec app-name) (swift-wire-turn-runner app-name)
-           (swift-wire-hooks app-name) (swift-wire-headless-atob app-name) (swift-wire-flex app-name)
-           (swift-wire-pos app-name) (swift-wire-layout app-name)
-           (swift-wire-layout-b app-name) (swift-wire-renumber app-name)
-           (swift-wire-reconcile app-name) (swift-wire-session-step app-name)
-           (swift-wire-session-step-b app-name) (swift-wire-session-commit app-name)
-           (if include-atob (swift-wire-atob app-name) ""))))
+    (let* ((r (cat app-name "Runtime")) (h (cat "\nextension " r)))
+      (bytes-concat
+       (append (wire-codec h) (list h) (swift-wire-amst-dec-generic)
+               (list h (swift-wire-amev-runner) h (swift-wire-amev-dec) h (swift-wire-turn-runner) h)
+               (swift-wire-hooks r) (list h (swift-wire-headless-atob)) (wire-layout h)
+               (list h (swift-wire-reconcile) h) (swift-wire-session-step r)
+               (list h (render-templates r (list (swift-wire-session-step-b)))
+                     h (render-templates r (list (swift-wire-session-commit))))
+               (if include-atob (list h (swift-wire-atob)) nil)))))
   ;; Emit the complete Swift 6 wire, codec, turn runner, and ATOB engine.
   (def emit-swift-wire ((app-name str)) -> str (emit-swift-wire-for app-name t)))
