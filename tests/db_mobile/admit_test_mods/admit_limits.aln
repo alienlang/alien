@@ -1,0 +1,182 @@
+;;; Staging queue, normal-mode loss window, exact limits, and mutation gaps (groups 5, 10-16 of admit_test.aln).
+(module admit_test_mods.admit_limits
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.admit :as ad)
+  (import admit_test_mods.admit_kit :only (let-ok all-of err= ok= idle active frame stage))
+  (export g-stage-normal-misc g-ledger-frame-limit g-search-add-limit g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes g-exact-limits g-mutation-gaps)
+
+  ;; Group 5: staging queue, normal-mode loss window (exact < 1 MiB & < 256 txns, partial vs covering flush barrier,
+  ;; strict stage-published/stage-flushed bounds), row count, and search delta.
+  (def g-stage-normal-misc () -> bool
+    (let ((st0 (stage 0 0 0 0)) (st-mix (stage 2 200 4 1000)))
+      (let-ok ((big (ad/admit-stage-txn st0 3670016))
+               ;; Normal mode exact fast edge (255 txns, 1,048,575 B) vs refusal edges (256 txns OR 1,048,576 B):
+               (fast (ad/admit-normal-frame (stage 1 1000 255 1048575) 262144))
+               (at-b (ad/admit-normal-frame (stage 1 1000 10 1048576) 100))
+               (at-t (ad/admit-normal-frame (stage 1 1000 256 1000) 100))
+               ;; Barrier set -> sticky -> non-covering flush keeps barrier -> covering drain clears barrier:
+               (bar (ad/admit-normal-frame st0 262145))
+               (stk (ad/admit-normal-frame (ad/normaldecision-next-state bar) 100))
+               (pub1 (ad/stage-published (ad/normaldecision-next-state stk) 1 262145))
+               (part (ad/stage-flushed pub1 1 262145 nil)) (still (ad/admit-normal-frame part 100))
+               (pub2 (ad/stage-published (ad/normaldecision-next-state still) 2 200))
+               (clr (ad/stage-flushed pub2 2 200 t)) (d-res (ad/admit-normal-frame clr 100)))
+        (and (equal big (stage 1 3670016 0 0)) (equal (ad/normaldecision-next-state fast) (stage 2 263144 256 1310719))
+             (res/ok-p (ad/admit-stage-txn big 524288))
+             (err= (ad/admit-stage-txn big 524289) 1) (res/ok-p (ad/admit-stage-txn (stage 63 6300 0 0) 100))
+             (err= (ad/admit-stage-txn (stage 64 6400 0 0) 100) 1) (err= (ad/admit-stage-txn st0 3670017) 5)
+             (all-of (list fast d-res) (lambda (d) (not (ad/normaldecision-flush-before-publish d))))
+             (all-of (list at-b at-t bar stk still) (lambda (d) (ad/normaldecision-flush-before-publish d)))
+             (err= (ad/admit-normal-frame (stage 64 6400 64 6400) 100) 1)
+             (ad/stagestate-flush-barrier-pending part) (not (ad/stagestate-flush-barrier-pending clr))
+             (all-of (list (cons pub1 (cons 0 10)) (cons pub1 (cons 2 100)) (cons pub1 (cons 1 50))
+                           (cons st-mix (cons 1 201)))
+               (lambda (row) (err= (ad/stage-published (car row) (car (cdr row)) (cdr (cdr row))) 5)))
+             (err= (ad/stage-flushed pub1 1 262145 t) 5)
+             (all-of (list (cons pub1 (cons 0 10)) (cons pub1 (cons 2 262245)) (cons pub1 (cons 3 262245))
+                           (cons st-mix (cons 3 100)) (cons st-mix (cons 1 801)) (cons pub2 (cons 2 100))
+                           (cons (stage 1 100 2 200) (cons 1 50)))
+               (lambda (row) (err= (ad/stage-flushed (car row) (car (cdr row)) (cdr (cdr row)) nil) 5)))
+             (all-of (list (stage 1 100 1 150) (stage 10 1500000 0 0) (stage 0 100 0 100))
+               (lambda (st) (err= (ad/admit-normal-frame st 100) 5)))
+             (ok= (ad/admit-table-rows 2147483640 7) 2147483647) (err= (ad/admit-table-rows 2147483640 8) 4)
+             (err= (ad/admit-table-rows (dbt/DB-U60-MAX) 1) 4)
+             (ok= (ad/admit-search-delta 4096 4194304 10000 3670016 10000 3670016) 14096)
+             (all-of (list (vec 4096 4194304 10001 3670016 2) (vec 4096 4194304 10000 3670017 2) (vec 0 0 14097 100 4)
+                           (vec 0 0 10 7864321 4))
+               (lambda (row)
+                 (and (fx= (vec-len row) 5)
+                      (err= (ad/admit-search-delta (at row 0) (at row 1) (at row 2) (at row 3) 10000 3670016) (at row 4)))))))))
+
+  ;; Direct ledger staging accepts the largest frame and rejects one byte more.
+  (def g-ledger-frame-limit () -> bool
+    (let ((sl (ad/storage-ledger-empty 0)) (limit (ad/ADMIT-MAX-FRAME-BYTES)))
+      (and (res/ok-p (ad/ledger-stage-frame sl limit 0))
+           (err= (ad/ledger-stage-frame sl (fx+ limit 1) 0) 5))))
+
+  ;; On an empty search delta, the addition may use the entire byte allowance.
+  (def g-search-add-limit () -> bool
+    (let ((limit 4195328))
+      (and (ok= (ad/admit-search-delta 0 0 1 limit 1 1024) 1)
+           (err= (ad/admit-search-delta 0 0 1 (fx+ limit 1) 1 1024) 4))))
+
+  ;; A full search delta that overflows on addition still asks for maintenance.
+  (def g-search-byte-overflow () -> bool
+    (let* ((limit (dbt/DB-U60-MAX)) (batch (fx- limit 4194304)))
+      (and (ok= (ad/admit-search-delta 0 (fx- limit 1) 1 1 1 batch) 1)
+           (err= (ad/admit-search-delta 0 limit 1 1 1 batch) 2))))
+
+  ;; Checkpoint continuation requires at least one listed segment.
+  (def g-ledger-segment-min () -> bool
+    (and (ok= (ad/admit-continue-ckpt (active 0 0 1 0 1 1 1 0 0 0) 1) 0)
+         (err= (ad/admit-continue-ckpt (active 0 0 1 0 1 1 0 0 0 0) 1) 5)))
+
+  ;; Even with more unflushed transactions than staged ones, unflushed bytes must cover staged bytes.
+  (def g-normal-tail-bytes () -> bool
+    (and (ok= (ad/admit-normal-frame (stage 1 100 2 101) 10)
+              (ad/make-normaldecision nil (stage 2 110 3 111)))
+         (err= (ad/admit-normal-frame (stage 1 100 2 99) 10) 5)))
+
+  ;; Group 15: the largest frame of 3.5 MiB is admitted everywhere and one byte more nowhere. Negative
+  ;; sizes and counts are bad input (5): they never enter a ledger or pass for another error.
+  (def g-exact-limits () -> bool
+    (let* ((mx (dbt/DB-U60-MAX)) (rot (ad/ADMIT-ROTATION-OVERHEAD)) (free 100000000) (top 3670016)
+           (sl (ad/storage-ledger-empty 1000)) (left (fx- free (fx+ (fx+ top 1000) rot)))
+           (hl (ad/make-heapledger 1000 0 0 0 0 0 0 0)) (st0 (stage 0 0 0 0)))
+      (and
+        (ok= (ad/admit-frame-storage sl free top 1000) left)
+        (ok= (ad/admit-rebuild-migration hl sl free 1000 top 1000) left)
+        (res/ok-p (ad/ledger-stage-frame sl top 0)) (res/ok-p (ad/admit-stage-txn st0 top))
+        (res/ok-p (ad/admit-normal-frame st0 top))
+        ;; Bad input comes before the heap error (4) that a heap delta of 1001 bytes gives.
+        (err= (ad/admit-rebuild-migration hl sl free 1001 top 1000) 4)
+        (all-of (list (fx+ top 1) -1)
+          (lambda ((n i64)) -> bool
+            (and (err= (ad/admit-frame-storage sl free n 1000) 5)
+                 (err= (ad/admit-rebuild-migration hl sl free 1001 n 1000) 5)
+                 (err= (ad/ledger-stage-frame sl n 0) 5) (err= (ad/admit-stage-txn st0 n) 5)
+                 (err= (ad/admit-normal-frame st0 n) 5))))
+        (limit-ledgers-ok) (limit-sizes-ok sl) (limit-stage-ok st0)
+        ;; Batch and delta sizes: exactly the threshold plus a batch fits an empty delta, a counter
+        ;; that overflows asks for a flush, and a negative number isn't taken for too large a batch.
+        (all-of (list (vec 0 0 4096 4194304 0 0 0) (vec 0 0 4097 0 1 0 0) (vec 0 0 0 4194305 0 1 0)
+                      (vec mx 0 1 0 0 0 2) (vec 0 mx 0 1 0 0 2)
+                      (vec -1 0 0 0 0 0 5) (vec 0 -1 0 0 0 0 5) (vec 0 0 -1 0 0 0 5)
+                      (vec 0 0 0 -1 0 0 5) (vec 0 0 1 0 -1 0 5) (vec 0 0 0 1 0 -1 5))
+          (lambda (row)
+            (let ((r (ad/admit-search-delta (at row 0) (at row 1) (at row 2) (at row 3) (at row 4)
+                                            (at row 5))))
+              (if (fx= (at row 6) 0) (ok= r (at row 2)) (err= r (at row 6)))))))))
+
+  ;; A valid ledger lists 1 to 16 logs and 1 to 448 segments, and no field of it is negative.
+  (def- limit-ledgers-ok () -> bool
+    (all-of (list (vec 1 1 0 1) (vec 16 448 0 1) (vec 16 449 0 0) (vec 17 448 0 0) (vec 0 1 0 0)
+                  (vec 1 0 0 0) (vec 1 1 -1 0))
+      (lambda (row)
+        (let ((sl (ad/make-storageledger 0 0 0 0 nil 0 0 1000 36 (at row 0) (at row 1) 0 nil 0
+                                         (at row 2))))
+          (fx= (ad/storage-reserve sl 0)
+               (if (fx= (at row 3) 1) (fx+ 1000 (ad/ADMIT-ROTATION-OVERHEAD)) -1))))))
+
+  ;; Zero is a legal size for each transition of ledger sl, and -1 is refused as bad input.
+  (def- limit-sizes-ok ((sl ad/StorageLedger)) -> bool
+    (let-ok ((ck (ad/admit-start-ckpt sl 100000 0 1)))
+      (let ((both (lambda ((f (fn (i64) (res/Result ad/StorageLedger ad/AdmitErr)))) -> bool
+                    (and (res/ok-p (f 0)) (err= (f -1) 5)))))
+        (and (both (lambda ((n i64)) (ad/admit-start-ckpt sl 100000 n 1)))
+             (both (lambda ((n i64)) (ad/admit-start-ckpt sl 100000 0 (fx+ n 1))))
+             (both (lambda ((n i64)) (ad/ledger-stage-frame sl 0 n)))
+             (both (lambda ((n i64)) (ad/ledger-frame-appended sl n)))
+             (both (lambda ((n i64)) (ad/ledger-advance-durable-frontier sl n)))
+             (both (lambda ((n i64)) (ad/ledger-delete-obsolete sl n nil)))
+             (both (lambda ((n i64)) (ad/ledger-complete-ckpt ck 1 1 0 n 0)))
+             (both (lambda ((n i64)) (ad/ledger-complete-ckpt ck 1 1 0 0 n)))
+             (both (lambda ((n i64)) (ad/ledger-complete-ckpt-with-log ck 1 1 0 0 0 n)))
+             (fx= (ad/storage-reserve sl -1) -1) (err= (ad/admit-frame-storage sl 100000 0 -1) 5)
+             (ok= (ad/admit-open-mandatory-peak sl 100000 0 0) 29368)
+             (err= (ad/admit-open-mandatory-peak sl 100000 0 -1) 5)))))
+
+  ;; Every staged frame is also unflushed, and a queue without frames holds no bytes.
+  (def- limit-stage-ok ((st0 ad/StageState)) -> bool
+    (and (res/ok-p (ad/admit-normal-frame (stage 2 100 2 100) 1))
+         (err= (ad/admit-normal-frame (stage 2 100 1 100) 1) 5)
+         (err= (ad/admit-stage-txn (stage 0 0 0 100) 1) 5)
+         (err= (ad/admit-stage-txn (stage 0 100 1 100) 1) 5)
+         (res/ok-p (ad/stage-published st0 0 0)) (err= (ad/stage-published st0 -1 0) 5)))
+
+  ;; Group 16: mutation gaps. Each check pairs a control with a damaged edge; exact code or state.
+  (def g-mutation-gaps () -> bool
+    (let ((bad-unw (ad/make-storageledger 0 0 0 0 nil 1 0 100000 36 1 1 0 nil 0 0))
+          (bad-partial (ad/make-storageledger 0 0 0 0 nil 0 1 100000 36 1 1 0 nil 0 0))
+          (valid-idle (idle 0 100000 36 1 0 nil 0))
+          (hl-eq (ad/make-heapledger 1000000 1000000 0 0 0 0 0 0))
+          (hl-lt (ad/make-heapledger 1000000 999999 0 0 0 0 0 0))
+          (hl-gt (ad/make-heapledger 1000000 1000001 0 0 0 0 0 0))
+          (ready (active 0 0 0 0 500000 4 2 0 0 0))
+          (obs-ledger (idle 0 100000 36 1 200000 nil 0)))
+      (and (fx= (ad/available-space valid-idle 200000) 200000)
+           (fx= (ad/available-space bad-unw 200000) -1)
+           (fx= (ad/available-space bad-partial 200000) -1)
+           (fx= (ad/storage-deficit bad-unw 200000) -1)
+           (fx= (ad/storage-reserve bad-unw 100000) -1)
+           (err= (frame bad-unw 200000) 5)
+           (fx= (ad/heap-used hl-eq) 0) (ok= (ad/heap-admit-delta hl-eq 0 0) 0)
+           (ok= (ad/heap-admit-delta hl-lt 0 0) 1)
+           (fx= (ad/heap-used hl-gt) -1)
+           (err= (ad/ledger-complete-ckpt ready 0 1 0 0 0) 5)
+           (err= (ad/ledger-complete-ckpt ready 1 0 0 0 0) 5)
+           (match (ad/ledger-complete-ckpt ready 1 1 0 0 0)
+             ((res/Ok x) (and (fx= (ad/storageledger-listed-logs x) 1)
+                              (fx= (ad/storageledger-known-obsolete-bytes x) 0)))
+             ((res/Err _) nil))
+           (match (ad/ledger-delete-obsolete obs-ledger 100000 nil)
+             ((res/Ok x) (fx= (ad/storageledger-known-obsolete-bytes x) 100000))
+             ((res/Err _) nil))
+           (match (ad/ledger-delete-obsolete obs-ledger 200000 nil)
+             ((res/Ok x) (fx= (ad/storageledger-known-obsolete-bytes x) 0))
+             ((res/Err _) nil))
+           (match (ad/ledger-delete-obsolete obs-ledger 300000 nil)
+             ((res/Ok x) (and (fx= (ad/storageledger-known-obsolete-bytes x) 0)
+                              (fx= (ad/available-space x 200000) 200000)))
+             ((res/Err _) nil))))))

@@ -1,0 +1,216 @@
+;;; Wide-table sparse drain, row move, replay peak, migrate room, and format switch checks for admit_test.aln group 9.
+(module admit_test_mods.admit_sync_wide
+  (import result :as res)
+  (import macros :only (let-result))
+  (import db.types :as dbt)
+  (import db_mobile.admit :as ad)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.engine :as en)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.log :as lg)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_codec :as syc)
+  (import db_mobile.validate :as val)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_core :as core)
+  (import step_cases.fixtures :as fx)
+  (import step_cases.wire :as wire)
+  (import admit_test_mods.admit_sync_kit :only (persist-sync sync-cap-of heap-within-budget-p min-headroom-for rep-str drain-rows rows-of or-bad wide-table-mv wide-db))
+  (export check-sparse-drain check-move check-migrate-room check-replay-peak check-format-switch)
+
+  ;; A peer's push of row pk of table 1 with a register for column 2 only.
+  (def- sparse-push ((st core/CoreState) (pk i64) (ms i64)) -> str
+    (let* ((v (rg/make-regver (match (rg/hlc-pack (rg/make-hlc ms 0)) ((res/Ok h) h) ((res/Err _) 0)) 9))
+           (row (rg/make-cellrow pk (rg/make-livereg v (rg/LiveAlive))
+                                 (map 2 (rg/make-cellreg v (rg/CellValVal (dbt/DbText "peer"))))))
+           (rep (ss/corestate-staged-sync-rep st)))
+      (if (null rep) ""
+        (match (syc/admc-encode-req (sy/make-syncreq (sy/make-syncmsghdr 1 889 (sy/syncreplica-schema-fp rep) 5 1)
+                                                     (list (sy/ReqPush 1 (list (sy/SyncRowCell row))))))
+          ((res/Ok w) w) ((res/Err _) "")))))
+
+  ;; Take sparse pushes from key pk on until one is refused; returns (state . (rows . log)).
+  (def- fill-sparse ((st core/CoreState) (pk i64) (ms i64) (log str)) -> (pair core/CoreState (pair i64 str))
+    (let* ((r (fx/c-call st (wire/sync-step 0 "peer-a" (sparse-push st pk ms) ms 100)))
+           (lsn (fx/list-int (cdr r) 3)))
+      (if (or (not (fx= (pr/msg-code (cdr r)) 0)) (fx<= lsn 0)) (cons st (cons (fx- pk 1) log))
+        (fill-sparse (persist-sync (car r) lsn) (fx+ pk 1) (fx+ ms 1) (cat log (fx/list-bytes (cdr r) 4))))))
+
+  ;; Checkpoint st, rotate, and open the files again. With new-col, an engine session first adds that column to table 1.
+  (def- reopen-wide ((st core/CoreState) (gen str) (log1 str) (budget i64) (new-col i64)) -> (? core/CoreState)
+    (let* ((ck (fx/c-call st (wire/checkpoint 1))) (rown (fx/list-str (cdr ck) 0)) (regn (fx/list-str (cdr ck) 5))
+           (row (fx/list-bytes (cdr ck) 1)) (reg (fx/list-bytes (cdr ck) 6)) (gch (fx/ budget 12))
+           (pb (car (fx/c-call (car (fx/c-call (car ck) (wire/written))) (wire/publish 2))))
+           (rot (fx/c-call pb (wire/request (pr/OP-MAINTAIN)
+                  (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 2) (pr/MvBytes "saltW002"))))))
+           (log2 (fx/list-bytes (cdr rot) 1)) (man (fx/list-bytes (cdr rot) 4)))
+      (match (if (fx= new-col 0) (res/Ok "")
+               (let-result ((m (or-bad (sg/admn-decode (sub man 0 65536))))
+                            (rep (or-bad (rc/replay-log-chain m (map "log-1.adml" log1 "log-2.adml" log2) 100000)))
+                            (e0 (en/eng-open-for-recovery m rep gen gch (map 1 (len log1) 2 (len log2)) 0 1 2 nil))
+                            (e1 (en/eng-load-row-segment e0 row))
+                            (sr (en/eng-migrate-add-nullable-col e1 1 (dbt/make-coldef "added" 'i64 t "") new-col
+                                                                 (val/col-limit-none) 67108864)))
+                 (res/Ok (en/stageresult-frame-bytes sr))))
+        ((res/Err _) nil)
+        ((res/Ok mig)
+         (let* ((s1 (car (fx/c-call (fx/core-state) (wire/select-manifest man ""))))
+                (s2 (car (fx/c-call s1 (wire/request (pr/OP-OPEN-BEGIN)
+                      (pr/MvList (vec (pr/MvInt (if (fx= new-col 0) 1 2)) (pr/MvBool t) (pr/MvBool t) (pr/MvInt (sg/DUR-CLASS-TERM))
+                                      (pr/MvInt 67108864) (pr/MvInt gch) (pr/MvInt 44) (pr/MvInt 2) (pr/MvInt 2)))))))
+                (s3 (car (fx/c-call s2 (wire/inspect (list "manifest.0" "genesis.adms" rown regn "log-1.adml" "log-2.adml")))))
+                (s4 (car (fx/c-call s3 (wire/load 0 "genesis.adms" gen nil))))
+                (s5 (car (fx/c-call s4 (wire/load 0 rown row nil)))) (s6 (car (fx/c-call s5 (wire/load 0 regn reg nil))))
+                (s7 (car (fx/c-call s6 (wire/load 1 "log-1.adml" log1 nil))))
+                (s8 (car (fx/c-call s7 (wire/load 1 "log-2.adml" (cat log2 mig) t))))
+                (s9 (car (fx/c-call (car (fx/c-call s8 (wire/end-open 3 "saltW003"))) (wire/publish 4)))))
+           ;; A rebuilt table takes writes once a checkpoint covers the migration.
+           (if (fx= new-col 0) s9
+             (car (fx/c-call (car (fx/c-call (car (fx/c-call s9 (wire/checkpoint 2))) (wire/written))) (wire/publish 5)))))))))
+
+  ;; Register bytes that st's replica counts, or -1 without one.
+  (def- replica-bytes ((st core/CoreState)) -> i64
+    (let ((rep (ss/corestate-staged-sync-rep st))) (if (null rep) -1 (sy/sync-replica-est-bytes rep))))
+
+  ;; Rows with a register for just one of n columns, filled by a peer until refused, can all be deleted: live, again after
+  ;; refilling, after a reopen, and after a reopen that added a column. A local delete writes registers for every column.
+  (def check-sparse-drain ((n i64) (budget i64)) -> bool
+    (let* ((db (wide-db (vec (wide-table-mv 1 1 n 4096)) budget)) (gen (car (cdr db)))
+           (f (fill-sparse (car db) 1 3000 (cdr (cdr db)))) (full (car f)) (k (car (cdr f))) (log1 (cdr (cdr f)))
+           (dry (drain-rows full 1 1 k)) (f2 (fill-sparse dry 1 9000 ""))
+           (re (reopen-wide full gen log1 budget 0)) (mig (reopen-wide full gen log1 budget (fx+ n 1))))
+      (and (fx> k 1) (fx= (rows-of full 1) k) (heap-within-budget-p full) (fx= (rows-of dry 1) 0)
+           (fx> (car (cdr f2)) 0) (fx= (rows-of (drain-rows (car f2) 1 1 (car (cdr f2))) 1) 0)
+           (not (null re)) (fx= (rows-of re 1) k) (fx= (rows-of (drain-rows re 1 1 k) 1) 0)
+           (not (null mig)) (fx= (rows-of mig 1) k)
+           ;; The added column has no register in any row, and each row pays for the one a delete will write.
+           (fx= (replica-bytes mig) (fx+ (replica-bytes re) (fx* 118 k))) (fx= (rows-of (drain-rows mig 1 1 k) 1) 0))))
+
+  ;; Write of row pk with text val to table tid of n columns, the others null.
+  (def- wide-put ((tid i64) (pk i64) (n i64) (val str)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt 2) (pr/MvInt tid)
+                    (pr/MvList (vec (pr/MvInt pk) (pr/MvList (vec-set (vec-set (vec-make n (pr/MvNull)) 0 (pr/MvInt pk)) 1 (pr/MvStr val))))))))
+
+  ;; One write moves a row with b bytes of text from the local table to a synced one of n columns, which holds a row
+  ;; already if seeded. At the least room that admits the move, the moved row can still be deleted.
+  (def check-move ((n i64) (b i64) (seeded bool)) -> bool
+    (let* ((s0 (car (wide-db (vec (wide-table-mv 1 1 n 4096) (wide-table-mv 2 0 3 65536)) 16777216)))
+           (put (lambda ((st core/CoreState) (op pr/Mv)) -> core/CoreState
+                  (let ((w (fx/c-call st (wire/timed-write (vec op) 1000)))) (persist-sync (car w) (fx/list-int (cdr w) 0)))))
+           (s1 (put s0 (wide-put 2 1 3 (rep-str "b" b "")))) (st (if seeded (put s1 (wide-put 1 1 n "s")) s1))
+           (e (ss/corestate-eng st)) (move (vec (sc/i64-list-to-mv (list 4 2 1)) (wide-put 1 2 n "m"))))
+      (if (null e) nil
+        (let* ((cap (sync-cap-of e)) (h (min-headroom-for st e cap move 0 400000))
+               (w (fx/c-call (ss/core-state-with-eng st (en/eng-with-sync-bytes e (fx- cap h))) (wire/timed-write move 2000)))
+               (end (persist-sync (car w) (fx/list-int (cdr w) 0))))
+          (and (fx= (rows-of st 2) 1) (fx= (pr/msg-code (cdr w)) 0) (fx= (rows-of end 2) 0)
+               (fx= (rows-of (drain-rows end 1 2 2) 1) (if seeded 1 0)))))))
+
+  ;; Least room, in bytes from lo to hi, at which replaying payload over e fits without compacting its segment.
+  (def- replay-room ((e en/Engine) (cap i64) (payload str) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
+        (if (res/ok-p (en/eng-apply-replay-frame-opt (en/eng-with-sync-bytes e (fx- cap mid)) (lg/ADML-OP-WRITE) 2 payload t nil))
+          (replay-room e cap payload lo mid) (replay-room e cap payload (fx+ mid 1) hi)))))
+
+  ;; Free heap of e's budget beyond its charges.
+  (def- free-of ((e en/Engine)) -> i64 (fx- (sync-cap-of e) (ad/heapledger-sync-bytes (en/engine-heap-ledger e))))
+
+  ;; Add a column to table 1 of e with room bytes free, and publish it.
+  (def- migrate-at ((e en/Engine) (room i64)) -> (res/Result en/Engine en/EngErr)
+    (let-result ((sr (en/eng-migrate-add-nullable-col (en/eng-with-sync-bytes e (fx- (sync-cap-of e) room)) 1
+                                                      (dbt/make-coldef "added" 'i64 t "") 3 (val/col-limit-none) 67108864))
+                 (ea (en/eng-on-append-ok (en/stageresult-engine sr) (en/stageresult-lsn sr))))
+      (en/eng-on-flush-ok ea (en/stageresult-lsn sr))))
+
+  ;; Least room from lo to hi at which migrate-at succeeds.
+  (def- migrate-room ((e en/Engine) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
+        (if (res/ok-p (migrate-at e mid)) (migrate-room e lo mid) (migrate-room e (fx+ mid 1) hi)))))
+
+  ;; A migration admitted at the least room for it still leaves the room that deleting a row needs.
+  (def check-migrate-room () -> bool
+    (let* ((sc (dbt/make-tableschema 1 "cells" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "n" 'i64 t "")) nil 'cell))
+           (mt (val/make-mobiletable sc (vec 1 2) (vec (val/col-limit-none) (val/col-limit-none)) (val/SyncCell) nil 0))
+           (put (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 5))))))
+      (match (let-result ((cr (en/eng-create (list mt) 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 1048576 0 7 "saltW005"))
+                          (sr (en/eng-stage-write (en/createresult-engine cr) (list put) 4000000))
+                          (m (or-bad (sg/admn-decode (en/createresult-manifest-bytes cr))))
+                          (pay (or-bad (cd/admw-encode (list put)))))
+               (let ((log1 (cat (en/createresult-log1-header cr) (en/stageresult-frame-bytes sr))))
+                 (let-result ((rep (or-bad (rc/replay-log-chain m (map "log-1.adml" log1) 1000)))
+                              (e0 (en/eng-open-for-recovery m rep (en/createresult-genesis-bytes cr) 0 (map 1 (len log1)) 0 1 1 nil)))
+                   (en/eng-apply-replay-frame e0 (lg/ADML-OP-WRITE) 1 pay))))
+        ((res/Err _) nil)
+        ((res/Ok e)
+         (let ((room (migrate-room e 0 100000)))
+           (match (migrate-at e room)
+             ((res/Err _) nil)
+             ((res/Ok e1) (and (fx> room 0) (fx>= (free-of e1) (en/snap-del-room (en/engine-pub-snap e1) 1))))))))))
+
+  ;; Replaying the delete of a segment's 50,000-byte row needs room for that row, which the old snapshot still holds.
+  (def check-replay-peak () -> bool
+    (let* ((sc (dbt/make-tableschema 1 "blobs" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "body" 'str nil "")) nil 'local))
+           (mt (val/make-mobiletable sc (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes 60000)) (val/SyncLocal) nil 0))
+           (put (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText (rep-str "r" 50000 "")))))))
+      (match (let-result ((cr (en/eng-create (list mt) 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 1048576 0 7 "saltW004"))
+                          (sr (en/eng-stage-write (en/createresult-engine cr) (list put) 4000000))
+                          (ea (en/eng-on-append-ok (en/stageresult-engine sr) 1)) (ef (en/eng-on-flush-ok ea 1))
+                          (ck (en/eng-ckpt-start ef 1 4000000))
+                          (m (or-bad (sg/admn-decode (en/createresult-manifest-bytes cr))))
+                          (ro (en/eng-open-for-recovery m nil (en/createresult-genesis-bytes cr) 0 (map) 0 1 1 t))
+                          (e (en/eng-load-row-segment ro (en/ckptstartresult-seg-bytes ck)))
+                          (pay (or-bad (cd/admw-encode (list (cd/OpDel 1 1))))))
+               (res/Ok (replay-room e (sync-cap-of e) pay 0 400000)))
+        ((res/Err _) nil)
+        ((res/Ok room) (and (fx> room 50000) (fx< room 60000))))))
+
+  ;; Stage and publish ops on e.
+  (def- commit-ops ((e en/Engine) (ops (list cd/WriteOp))) -> (res/Result en/Engine en/EngErr)
+    (let-result ((sr (en/eng-stage-write e ops 1000000000))
+                 (ea (en/eng-on-append-ok (en/stageresult-engine sr) (en/stageresult-lsn sr))))
+      (en/eng-on-flush-ok ea (en/stageresult-lsn sr))))
+
+  ;; Inserts of keys pk..hi before ops.
+  (def- key-puts ((pk i64) (hi i64) (ops (list cd/WriteOp))) -> (list cd/WriteOp)
+    (if (fx> pk hi) ops
+      (key-puts pk (fx- hi 1) (cons (cd/OpPut 1 (dbt/make-dbrow hi (vec (dbt/DbInt hi)))) ops))))
+
+  ;; Insert keys from pk on in batches of n, halving a refused batch, until one more row is refused.
+  (def- fill-keys ((e en/Engine) (pk i64) (n i64)) -> en/Engine
+    (if (fx= n 0) e
+      (match (commit-ops e (key-puts pk (fx- (fx+ pk n) 1) nil))
+        ((res/Ok e1) (fill-keys e1 (fx+ pk n) n)) ((res/Err _) (fill-keys e pk (fx/ n 2))))))
+
+  ;; Delete keys pk..1 of e one at a time, with switch trying before each to change to format 2.
+  ;; Returns (format at the end . rows left when it changed), or (-1 . rows left) at a refused delete.
+  (def- drain-keys ((e en/Engine) (pk i64) (switch bool) (at i64)) -> (pair i64 i64)
+    (let* ((e1 (if switch (res/result-unwrap-or (en/eng-set-seg-format e 2 1000000000) e) e))
+           (at1 (if (fx= (en/engine-seg-format e1) (en/engine-seg-format e)) at pk)))
+      (if (fx= pk 0) (cons (en/engine-seg-format e1) at1)
+        (match (commit-ops e1 (list (cd/OpDel 1 pk)))
+          ((res/Ok e2) (drain-keys e2 (fx- pk 1) switch at1)) ((res/Err _) (cons -1 pk))))))
+
+  ;; A database of integer keys filled until refused has less room than a delete needs in checkpoint
+  ;; format 2, so the switch is refused and every row can be deleted in format 1. Once deletes have
+  ;; freed enough room, the switch is accepted and the rest can be deleted in format 2. The batch size
+  ;; decides how much room the filled database has left.
+  (def check-format-switch ((budget i64) (batch i64)) -> bool
+    (let* ((ids (list (dbt/make-coldef "id" 'i64 nil "")))
+           (sc (dbt/make-tableschema 1 "keys" 1 "id" ids nil 'local))
+           (mt (val/make-mobiletable sc (vec 1) (vec (val/col-limit-none)) (val/SyncLocal) nil 0)))
+      (match (en/eng-create (list mt) 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) budget 0 7 "saltW006")
+        ((res/Err _) nil)
+        ((res/Ok cr)
+         (let* ((e (fill-keys (en/createresult-engine cr) 1 batch))
+                (n (en/tablesnap-row-count (get (en/dbsnap-tables (en/engine-pub-snap e)) 1)))
+                (one (drain-keys e n nil 0)) (two (drain-keys e n t 0)))
+           (and (fx> n 10000)
+                (match (en/eng-set-seg-format e 2 1000000000)
+                  ((res/Err (en/EngAdmitCapacityExceeded)) t) (_ nil))
+                (equal one (cons 1 0)) (fx= (car two) 2) (fx> (cdr two) 0) (fx< (cdr two) n))))))))

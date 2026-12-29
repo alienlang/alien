@@ -1,0 +1,202 @@
+;;; Peer merge monotonicity, error precedence, and cold-cache preservation checks for admit_test.aln group 9.
+(module admit_test_mods.admit_sync_peer
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.engine :as en)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_core :as core)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.row_seg_view :as rsv)
+  (import step_cases.fixtures :as fx)
+  (import step_cases.wire :as wire)
+  (import admit_test_mods.admit_sync_kit :only (five-notes persist-sync sync-bytes-of sync-cap-of heap-within-budget-p rep-str put-big-rows big-create))
+  (export check-peer-merge-mono check-error-precedence check-cold-cache-preserve)
+
+  ;; Run one responder sync-step on st-b at headroom h against peer push wire.
+  (def- peer-step-at ((st-b core/CoreState) (eng-b en/Engine) (cap i64) (h i64) (wstr str) (pt i64))
+      -> (pair core/CoreState pr/Msg)
+    (let ((st-t (ss/core-state-with-eng st-b (en/eng-with-sync-bytes eng-b (fx- cap h)))))
+      (fx/c-call st-t (wire/sync-step 0 "peer-a" wstr pt 100))))
+
+  ;; Drive requester st-a and responder st-b until PassDone, persisting every staged merge frame.
+  (def- sync-to-done ((st-a core/CoreState) (st-b core/CoreState) (kind i64) (wstr str) (pt i64)
+                      (rem i64)) -> (pair bool (pair core/CoreState core/CoreState))
+    (cond
+      ((fx= kind 2) (cons t (cons st-a st-b)))
+      ((or (not (fx= kind 1)) (fx<= rem 0)) (cons nil (cons st-a st-b)))
+      (t (let* ((rb (fx/c-call st-b (wire/sync-step 0 "peer-a" wstr pt 100)))
+                (rwire (fx/list-bytes (cdr rb) 0))
+                (stb1 (persist-sync (car rb) (fx/list-int (cdr rb) 3))))
+           (if (or (not (fx= (pr/msg-code (cdr rb)) 0)) (equal rwire ""))
+             (cons nil (cons st-a stb1))
+             (let* ((ra (fx/c-call st-a (wire/sync-step 1 "peer-b" rwire pt 100)))
+                    (sta1 (persist-sync (car ra) (fx/list-int (cdr ra) 3))))
+               (if (not (fx= (pr/msg-code (cdr ra)) 0))
+                 (cons nil (cons sta1 stb1))
+                 (sync-to-done sta1 stb1 (fx/list-int (cdr ra) 0)
+                               (fx/list-bytes (cdr ra) 1) pt (fx- rem 1)))))))))
+
+  ;; Advance peer sync until st-b stages a merge frame (lsn > 0); return (ok . (wire . st-b)).
+  (def- find-peer-wire ((st-a core/CoreState) (st-b core/CoreState) (kind i64) (wstr str) (pt i64)
+                        (rem i64)) -> (pair bool (pair str core/CoreState))
+    (cond
+      ((or (not (fx= kind 1)) (fx<= rem 0)) (cons nil (cons "" st-b)))
+      (t (let* ((rb (fx/c-call st-b (wire/sync-step 0 "peer-a" wstr pt 100)))
+                (lsn (fx/list-int (cdr rb) 3)))
+           (if (and (fx= (pr/msg-code (cdr rb)) 0) (fx> lsn 0))
+             (cons t (cons wstr st-b))
+             (let* ((rwire (fx/list-bytes (cdr rb) 0))
+                    (ra (fx/c-call st-a (wire/sync-step 1 "peer-b" rwire pt 100)))
+                    (sta1 (persist-sync (car ra) (fx/list-int (cdr ra) 3))))
+               (if (or (not (fx= (pr/msg-code (cdr rb)) 0)) (not (fx= (pr/msg-code (cdr ra)) 0)))
+                 (cons nil (cons "" st-b))
+                 (find-peer-wire sta1 (car rb) (fx/list-int (cdr ra) 0)
+                                 (fx/list-bytes (cdr ra) 1) pt (fx- rem 1)))))))))
+
+  ;; Check one responder peer merge (td=nil) at headroom h: returns pre-publish sync-bytes delta,
+  ;; or -1 if the step failed or post-publish sync-bytes did not settle back to base.
+  (def- peer-pre-delta ((st-b core/CoreState) (eng-b en/Engine) (cap i64) (h i64) (wstr str)
+                        (pt i64) (want-lsn-p bool)) -> i64
+    (let* ((base (fx- cap h))
+           (r (peer-step-at st-b eng-b cap h wstr pt))
+           (lsn (fx/list-int (cdr r) 3))
+           (pre (fx- (sync-bytes-of (car r)) base))
+           (post (fx- (sync-bytes-of (persist-sync (car r) lsn)) base)))
+      (if (and (fx= (pr/msg-code (cdr r)) 0)
+               (equal (fx> lsn 0) want-lsn-p)
+               (fx= post 0)
+               (heap-within-budget-p (car r)))
+        pre
+        -1)))
+
+  ;; Verify responder peer-merge (td=nil) retains non-decreasing pre-publish charge across 0..40000,
+  ;; settles back to base on publish, and reaches full ret-b above its derived threshold.
+  (def check-peer-merge-mono ((st-a core/CoreState) (s200b str) (ret-b i64)) -> bool
+    (let* ((crb (fx/c-call (fx/core-state)
+                  (wire/create-notes 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 502 "saltM002" 20)))
+           (gpb (fx/c-call (car crb)
+                  (wire/request (pr/OP-SYNC-JOIN) (sc/i64-list-to-mv (list 889 67108864)))))
+           (stb0 (persist-sync (car gpb) (fx/list-int (cdr gpb) 1)))
+           (sp1 (fx/c-call st-a
+                  (wire/request (pr/OP-SYNC-PASS)
+                    (pr/MvList (vec (pr/MvStr "peer-b") (pr/MvInt 9001) (pr/MvInt 20))))))
+           (dn1 (sync-to-done (car sp1) stb0 (fx/list-int (cdr sp1) 0)
+                              (fx/list-bytes (cdr sp1) 1) 1500 20))
+           (sta1 (car (cdr dn1))) (stb1 (cdr (cdr dn1)))
+           (wa2 (fx/c-call sta1 (wire/timed-write (five-notes 2 1 s200b) 2000)))
+           (sta2 (persist-sync (car wa2) (fx/list-int (cdr wa2) 0)))
+           (sp2 (fx/c-call sta2
+                  (wire/request (pr/OP-SYNC-PASS)
+                    (pr/MvList (vec (pr/MvStr "peer-b") (pr/MvInt 9002) (pr/MvInt 20))))))
+           (pw (find-peer-wire (car sp2) stb1 (fx/list-int (cdr sp2) 0)
+                               (fx/list-bytes (cdr sp2) 1) 2500 20))
+           (wstr (car (cdr pw))) (stb-pw (cdr (cdr pw)))
+           (eng-b (ss/corestate-eng stb-pw)))
+      (if (or (not (car dn1)) (not (car pw)) (null eng-b))
+        nil
+        (let* ((cap-b (sync-cap-of eng-b))
+               (d0 (peer-pre-delta stb-pw eng-b cap-b 0 wstr 2500 nil))
+               (d1 (peer-pre-delta stb-pw eng-b cap-b 4000 wstr 2500 nil))
+               (d2 (peer-pre-delta stb-pw eng-b cap-b 6000 wstr 2500 t))
+               (d3 (peer-pre-delta stb-pw eng-b cap-b 8192 wstr 2500 t))
+               (d4 (peer-pre-delta stb-pw eng-b cap-b ret-b wstr 2500 t))
+               (d5 (peer-pre-delta stb-pw eng-b cap-b 40000 wstr 2500 t)))
+          (and (fx= d0 0) (fx= d1 0) (fx> d2 0) (fx<= d2 d3)
+               (fx<= d3 d4) (fx<= d4 d5) (fx= d5 ret-b))))))
+
+  ;; Build a batch-write request with negative free-bytes (triggers EngBadArg 101).
+  (def- write-neg-free ((rows (vec pr/Mv)) (pt i64)) -> wire/Request
+    (wire/request (pr/OP-WRITE) (pr/MvList (vec (pr/MvList rows) (pr/MvInt -1) (pr/MvInt pt)))))
+
+  ;; Stage n consecutive unpublished rewrites (no flush/publish) returning (count . state).
+  (def- stage-n-unflushed ((st core/CoreState) (n i64) (pt i64) (s1 str) (s2 str) (acc i64))
+      -> (pair i64 core/CoreState)
+    (if (fx<= n 0) (cons acc st)
+      (let* ((title (if (fx= (fxand n 1) 0) s1 s2))
+             (w (fx/c-call st (wire/timed-write (five-notes 2 1 title) pt))))
+        (if (not (fx= (pr/msg-code (cdr w)) 0))
+          (cons acc (car w))
+          (stage-n-unflushed (car w) (fx- n 1) (fx+ pt 1) s1 s2 (fx+ acc 1))))))
+
+  ;; Verify M2 error precedence at zero sync headroom: EngBadArg (101), EngInvalidState (106 on
+  ;; pending rotation), and EngAdmitPersistBacklog (108 at 64 staged writes) are not masked as 111.
+  (def check-error-precedence ((st1 core/CoreState) (eng1 en/Engine) (w-same (vec pr/Mv))
+                                (s200a str) (s200b str)) -> bool
+    (let* ((cap (sync-cap-of eng1))
+           (st-zero (ss/core-state-with-eng st1 (en/eng-with-sync-bytes eng1 cap)))
+           (r101 (fx/c-call st-zero (write-neg-free w-same 2000)))
+           ;; Trigger pending rotation so check-stage-preconds returns EngInvalidState (106).
+           (rot (fx/c-call st1 (wire/request (pr/OP-MAINTAIN)
+                  (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 2) (pr/MvBytes "saltR001"))))))
+           (erot (ss/corestate-eng (car rot)))
+           (r106 (if (null erot) -1
+                   (let ((st-rz (ss/core-state-with-eng (car rot)
+                                  (en/eng-with-sync-bytes erot (sync-cap-of erot)))))
+                     (pr/msg-code (cdr (fx/c-call st-rz (wire/timed-write w-same 2000)))))))
+           ;; Stage 64 unpublished writes, then attempt write 65 with zero headroom -> 108.
+           (s64 (stage-n-unflushed st1 64 2000 s200b s200a 0))
+           (es64 (ss/corestate-eng (cdr s64)))
+           (r108 (if (or (not (fx= (car s64) 64)) (null es64)) -1
+                   (let ((st-64z (ss/core-state-with-eng (cdr s64)
+                                   (en/eng-with-sync-bytes es64 (sync-cap-of es64)))))
+                     (pr/msg-code (cdr (fx/c-call st-64z (wire/timed-write w-same 3000))))))))
+      (and (fx= (pr/msg-code (cdr r101)) (sc/status-from-eng (en/EngBadArg)))
+           (fx= r106 (sc/status-from-eng (en/EngInvalidState)))
+           (fx= r108 (sc/status-from-eng (en/EngAdmitPersistBacklog))))))
+
+  ;; Verify a cold-cache synced rewrite (block 1 unverified) hitting EngAdmitCapacityExceeded
+  ;; preserves the newly verified block in r2extstate-verified-blocks.
+  (def check-cold-cache-preserve ((cap-err i64)) -> bool
+    (let* ((cr (fx/c-call (fx/core-state) (big-create)))
+           (fv2 (fx/c-call (car cr) (wire/maintain (list 30 2 67108864))))
+           (gp (fx/c-call (car fv2)
+                 (wire/request (pr/OP-SYNC-CREATE-GROUP) (sc/i64-list-to-mv (list 890 67108864)))))
+           (st0 (persist-sync (car gp) (fx/list-int (cdr gp) 1)))
+           (log0 (cat (fx/list-bytes (cdr cr) 1) (fx/list-bytes (cdr gp) 2)))
+           (bigA (rep-str "a" 4000 ""))
+           (bigB (rep-str "b" 4000 ""))
+           (pr1 (put-big-rows st0 1 20 bigA 1000 log0))
+           (st1 (car pr1)) (log1 (cdr pr1))
+           (ck (fx/c-call st1 (wire/checkpoint 1)))
+           (row-nm (fx/list-str (cdr ck) 0)) (row-b (fx/list-bytes (cdr ck) 1))
+           (reg-nm (fx/list-str (cdr ck) 5)) (reg-b (fx/list-bytes (cdr ck) 6))
+           (ckw (car (fx/c-call (car ck) (wire/written))))
+           (ckp (car (fx/c-call ckw (wire/publish 2))))
+           (rot (fx/c-call ckp (wire/request (pr/OP-MAINTAIN)
+                  (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 2) (pr/MvBytes "saltC010"))))))
+           (log2 (fx/list-bytes (cdr rot) 1)) (man (fx/list-bytes (cdr rot) 4))
+           (r0 (fx/core-state))
+           (r1 (car (fx/c-call r0 (wire/select-manifest man ""))))
+           (r2 (car (fx/c-call r1 (wire/request (pr/OP-OPEN-BEGIN)
+                 (pr/MvList (vec (pr/MvInt 1) (pr/MvBool t) (pr/MvBool t)
+                                 (pr/MvInt (sg/DUR-CLASS-TERM))
+                                 (pr/MvInt 67108864) (pr/MvInt 1048576) (pr/MvInt 42)
+                                 (pr/MvInt 2) (pr/MvInt 2)))))))
+           (r3 (car (fx/c-call r2
+                 (wire/inspect (list "manifest.0" "genesis.adms" row-nm reg-nm
+                                     "log-1.adml" "log-2.adml")))))
+           (r4 (car (fx/c-call r3 (wire/load 0 "genesis.adms" (fx/list-bytes (cdr cr) 0) nil))))
+           (r5 (car (fx/c-call r4 (wire/load 0 row-nm row-b nil))))
+           (r6 (car (fx/c-call r5 (wire/load 0 reg-nm reg-b nil))))
+           (r6b (car (fx/c-call r6 (wire/load 1 "log-1.adml" log1 nil))))
+           (r7 (car (fx/c-call r6b (wire/load 1 "log-2.adml" log2 t))))
+           (r8 (car (fx/c-call r7 (wire/end-open 3 "saltC011"))))
+           (st-r (car (fx/c-call r8 (wire/publish 4))))
+           (eng-c (ss/corestate-eng st-r)))
+      (if (null eng-c)
+        nil
+        (let* ((cap-c (sync-cap-of eng-c))
+               (ts (get-or (en/dbsnap-tables (en/engine-pub-snap eng-c)) 1 nil))
+               (vw (if (null ts) nil (en/tablesnap-seg-view ts))))
+          (if (null vw)
+            nil
+            (let* ((v0 (rsv/rowsegview-vv vw))
+                   (b1-pre (vv/vv-cache-block-verified-p v0
+                             (ss/r2extstate-verified-blocks (ss/corestate-r2 st-r)) 1))
+                   (st-t (ss/core-state-with-eng st-r
+                           (en/eng-with-sync-bytes eng-c (fx- cap-c 15000))))
+                   (wf (fx/c-call st-t (wire/timed-write (vec (wire/note-upsert 20 bigB 1)) 3000)))
+                   (b1-post (vv/vv-cache-block-verified-p v0
+                              (ss/r2extstate-verified-blocks (ss/corestate-r2 (car wf))) 1)))
+              (and (not b1-pre) (fx= (pr/msg-code (cdr wf)) cap-err) b1-post))))))))

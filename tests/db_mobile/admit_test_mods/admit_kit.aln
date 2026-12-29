@@ -1,0 +1,43 @@
+;;; Shared helpers and ledger/stage constructors for admit_test.aln.
+(module admit_test_mods.admit_kit
+  (import result :as res)
+  (import db_mobile.admit :as ad)
+  (export let-ok all-of err= ok= idle active frame stage)
+
+  ;; Validate each step's shape and bind its successful result, or return nil on Err.
+  (defmacro let-ok (steps body)
+    (if (not (pairp steps))
+      (error "let-ok: expected a nonempty proper list of steps")
+      (let ((row (car steps)) (rest (cdr steps)))
+        (if (not (and (pairp row) (symbolp (car row)) (pairp (cdr row)) (null (cddr row))))
+          (error "let-ok: expected a two-item (symbol expr) step")
+          `(match ,(nth 1 row) ((res/Ok ,(car row)) ,(if (null rest) body `(let-ok ,rest ,body))) (_ nil))))))
+
+  ;; True iff check passes for every row of a nonempty test table, in order.
+  (def (all-of a) ((rows (list a)) (check (fn (a) bool))) -> bool
+    (cond ((null rows) nil) ((not (check (car rows))) nil) ((null (cdr rows)) t) (t (all-of (cdr rows) check))))
+
+  ;; True iff a result failed with exactly the given positive error code.
+  (def (err= a) ((r (res/Result a ad/AdmitErr)) (code i64)) -> bool
+    (match r ((res/Ok _) nil) ((res/Err e) (and (fx> code 0) (fx= (ad/admit-err-code e) code)))))
+
+  ;; True iff a result succeeded with exactly the expected value.
+  (def (ok= a e) ((r (res/Result a e)) (want a)) -> bool (match r ((res/Ok x) (equal x want)) ((res/Err _) nil)))
+
+  ;; A ledger without a checkpoint attempt.
+  (def idle ((staged i64) (max-ckpt i64) (log-bytes i64) (logs i64) (obsolete i64) (more bool) (reclaim i64))
+      -> ad/StorageLedger
+    (ad/make-storageledger staged 0 0 0 nil 0 0 max-ckpt log-bytes logs 1 obsolete more reclaim 0))
+
+  ;; A ledger with an active checkpoint attempt.
+  (def active ((staged i64) (in-flight i64) (unwritten i64) (partial i64) (max-ckpt i64) (logs i64) (segs i64)
+                (obsolete i64) (reclaim i64) (replace i64)) -> ad/StorageLedger
+    (ad/make-storageledger staged 0 in-flight 0 t unwritten partial max-ckpt 36 logs segs obsolete nil reclaim replace))
+
+  ;; Admit a 10,000-byte frame that keeps the ledger's largest recoverable checkpoint.
+  (def frame ((sl ad/StorageLedger) (free i64)) -> (res/Result i64 ad/AdmitErr)
+    (ad/admit-frame-storage sl free 10000 (ad/storageledger-max-recoverable-ckpt sl)))
+
+  ;; A staging state with no pending flush barrier.
+  (def stage ((txns i64) (bytes i64) (unflushed-txns i64) (unflushed-bytes i64)) -> ad/StageState
+    (ad/make-stagestate txns bytes unflushed-txns unflushed-bytes nil)))

@@ -1,0 +1,192 @@
+;;; Storage reserve, rotation, checkpoint tracking, heap rebuild, error ordering, and overflow (groups 1-4, 6-8 of admit_test.aln).
+(module admit_test_mods.admit_ledger
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.admit :as ad)
+  (import admit_test_mods.admit_kit :only (let-ok all-of err= ok= idle active frame))
+  (export g-errors g-storage-ledger g-ckpt-rotate g-heap-rebuild g-stage-ledger-fields g-frame-error-order g-ledger-overflow)
+
+  ;; Group 3 reports a refused append, abandonment or deletion. Group 2 goes on from a fresh ledger to keep that number.
+  (def- or-fresh ((r (res/Result ad/StorageLedger ad/AdmitErr))) -> (res/Result ad/StorageLedger ad/AdmitErr)
+    (if (res/ok-p r) r (res/Ok (ad/storage-ledger-empty 1000000))))
+
+  ;; Group 1: independent error code table pinning all 5 AdmitErr codes and constant messages.
+  (def g-errors () -> bool
+    (all-of (list (cons (ad/AdmitPersistBacklog) (cons 1 "adma: persist-backlog"))
+                  (cons (ad/AdmitMaintenanceRequired) (cons 2 "adma: maintenance-required"))
+                  (cons (ad/AdmitStorageFull) (cons 3 "adma: storage-full"))
+                  (cons (ad/AdmitCapacityExceeded) (cons 4 "adma: capacity-exceeded"))
+                  (cons (ad/AdmitBadInput) (cons 5 "adma: invalid negative or out-of-range admission input")))
+      (lambda (row) (and (fx= (ad/admit-err-code (car row)) (car (cdr row)))
+                         (equal (ad/admit-err-msg (car row)) (cdr (cdr row)))))))
+
+  ;; Group 2: storage reserve, staged deduction, zero double-count and deficit accounting.
+  (def g-storage-ledger () -> bool
+    (let* ((sl0 (ad/storage-ledger-empty 1000000)) (rot (ad/ADMIT-ROTATION-OVERHEAD)) (need (fx+ 1010000 rot)))
+      (let-ok ((del (ad/ledger-stage-frame sl0 50000 200000)) (app (or-fresh (ad/ledger-frame-appended del 50000)))
+               (grow (ad/ledger-stage-frame app 10000 1200000)) (dur (ad/ledger-advance-durable-frontier del 200000))
+               (ck0 (ad/admit-start-ckpt sl0 2000000 500000 10)) (ck1 (ad/ledger-dispatch-ckpt-step ck0 200000))
+               (ck2 (ad/ledger-ckpt-step-done ck1 200000)))
+        ;; (a) Shrinking delete above durable frontier + staged-unappended deduction & release:
+        (and (fx= (ad/storageledger-staged-unappended del) 50000) (fx= (ad/storageledger-active-log-bytes del) 50036)
+             (fx= (ad/storageledger-staged-unappended app) 0) (fx= (ad/storageledger-max-recoverable-ckpt grow) 1200000)
+             (ok= (frame del (fx+ need 50000)) 0) (err= (frame del (fx+ need 49999)) 3) (ok= (frame app need) 0)
+             (fx= (ad/storage-reserve del 200000) (fx+ 1000000 rot))
+             (fx= (ad/storage-reserve dur 200000) (fx+ 200000 rot))
+             ;; (b) Dispatched checkpoint chunk moves from reserve to ckpt-in-flight with zero double-count:
+             (all-of (list (cons ck0 2000000) (cons ck1 2000000) (cons ck2 1800000))
+               (lambda (row) (ok= (frame (car row) (cdr row)) 420368)))
+             (fx= (ad/storageledger-ckpt-in-flight ck1) 200000) (fx= (ad/storageledger-ckpt-written-partial ck2) 200000)
+             (reclaim-ok need)))))
+
+  ;; Group 2, continued: a shortfall that an ordered reclamation sequence closes needs maintenance (2), else storage is
+  ;; full (3), at exact avail1/avail2 boundaries. need covers a frame, a 1,000,000-byte checkpoint and a rotation.
+  (def- reclaim-ok ((need i64)) -> bool
+    (let ((def-lt (idle 500000 100000 36 4 200000 nil 5000000)) (obs (idle 0 1000000 36 1 200000 nil 0))
+          (seq (idle 0 1100000 36 8 200000 nil 2500000)) (act (active 0 0 500000 0 600000 4 2 0 400000 300000))
+          (act-ab (active 0 0 500000 300000 600000 4 2 0 0 0)) (def-ab (active 1000000 0 600000 2000000 400000 4 1 0 0 0))
+          (abif (ad/make-storageledger 0 0 0 200000 nil 0 0 100000 36 4 1 0 nil 0 0)))
+      (and (fx= (ad/storage-deficit def-lt 200000) 300000)
+           (all-of
+             (list
+               ;; (c) Obsolete 200k < deficit 300k despite huge logs; obsolete 350k leaves avail1 50k < checkpoint 100k:
+               (cons def-lt (cons 200000 3)) (cons (idle 500000 100000 36 4 350000 nil 5000000) (cons 200000 3))
+               ;; (d) Known obsolete bytes alone vs has-more-obsolete:
+               (cons obs (cons (fx- need 200000) 2)) (cons obs (cons (fx- need 200001) 3))
+               (cons (idle 0 1000000 36 1 0 t 0) (cons 500000 2)) (cons (idle 0 1000000 36 1 0 nil 0) (cons 500000 3))
+               ;; (e) Inactive fresh checkpoint: net-negative & exact avail1 == max-rec boundary:
+               (cons (idle 0 1000000 36 8 0 nil 500000) (cons 1050000 3))
+               (cons seq (cons 900000 2)) (cons seq (cons 899999 3))
+               ;; (f) Continuable at exact avail1 == unwritten (500k): logs 400k < shortfall 679,632 <= logs + segs 700k:
+               (cons act (cons 500000 2)) (cons act (cons 499999 3))
+               ;; (g) Uncontinuable: unwritten 500k < shortfall 779,632 <= unwritten + partial 800k:
+               (cons act-ab (cons 400000 2)) (cons act-ab (cons 379631 3))
+               ;; (h) Deficit 900k + active checkpoint abandonment (partial 2M):
+               (cons def-ab (cons 100000 2))
+               ;; (i) Abandon -> delete partial -> fresh checkpoint (avail 100k + partial 1M == max-rec 1.1M):
+               (cons (active 0 0 1000000 1000000 1100000 8 1 0 4000000 0) (cons 100000 2))
+               (cons (active 0 0 1000000 999999 1100000 8 1 0 4000000 0) (cons 100000 3))
+               ;; (j) Continuable with insufficient obs0 + gross-drop MUST NOT fall through to abandon:
+               (cons (active 0 0 500000 0 600000 4 2 0 0 0) (cons 680000 3))
+               ;; (k) Deficit where avail1 = avail + obs0 - deficit < ckpt-unwritten <= avail + obs0:
+               (cons (active 300000 0 500000 0 600000 4 2 550000 2000000 0) (cons 200000 3))
+               ;; (l) Abandoned in-flight bytes are deducted in committed-bytes AND credited in obs0:
+               (cons abif (cons 379631 2))
+               ;; (m) Active ckpt-in-flight is credited upon abandonment (unwritten 500k + in-flight 300k >= 779,632):
+               (cons (active 0 300000 500000 0 600000 4 2 0 0 0) (cons 700000 2)))
+             (lambda (row) (err= (frame (car row) (car (cdr row))) (cdr (cdr row)))))
+           (ok= (frame abif 379632) 0) (err= (ad/admit-start-ckpt abif 299999 100000 1) 3)
+           (let-ok ((ab1 (or-fresh (ad/ledger-abandon-ckpt def-ab)))
+                    (ab2 (or-fresh (ad/ledger-delete-obsolete ab1 2000000 nil))))
+             (res/ok-p (frame ab2 2100000))))))
+
+  ;; Group 3: log rotation with staged frames, operating caps, active vs abandoned in-flight tracking, and ckpt cycle.
+  (def g-ckpt-rotate () -> bool
+    (let ((sl0 (ad/storage-ledger-empty 500000)) (sl-11 (idle 0 500000 8388608 11 0 nil 0))
+          (sl-12 (idle 0 500000 16777215 12 0 nil 0)) (near16 (idle 0 500000 15728640 12 0 nil 0)))
+      (let-ok (;; Rotation with 1 MiB staged behind fence from 11 -> 12 logs keeps staged bytes in active-log-bytes:
+               (staged (ad/ledger-stage-frame sl-11 1048576 500000)) (rot (ad/ledger-rotate staged 36 8388608))
+               (rot-app (ad/ledger-frame-appended rot 1048576)) (s1 (ad/admit-start-ckpt sl0 600000 500000 448))
+               (s2 (ad/ledger-dispatch-ckpt-step s1 300000)) (s3 (ad/ledger-ckpt-step-done s2 300000))
+               (s4 (ad/ledger-dispatch-ckpt-step s3 200000)) (s5 (ad/ledger-ckpt-step-done s4 200000))
+               (s6 (ad/ledger-complete-ckpt s5 12 448 400000 100000 250000))
+               (s7 (ad/ledger-delete-obsolete s6 400000 nil))
+               ;; Abandon while 200k is in-flight & 300k partial -> start NEW ckpt -> settle OLD 200k into obsolete:
+               (ab0 (ad/ledger-abandon-ckpt s4)) (ab-new (ad/admit-start-ckpt ab0 1000000 100000 2))
+               (ab-lat (ad/ledger-abandoned-step-done ab-new 200000)))
+        (and (ad/needs-rotation-p sl-11) (not (ad/needs-rotation-p sl0)) (not (ad/needs-rotation-p sl-12))
+             (all-of (list rot rot-app) (lambda (sl) (fx= (ad/storageledger-active-log-bytes sl) 1048612)))
+             (fx= (ad/storageledger-listed-logs rot) 12) (fx= (ad/storageledger-reclaimable-log-bytes rot) 8388608)
+             ;; After 1 MiB appends + 15 MiB - 36 B more, exact 16 MiB fits and +1 B refuses:
+             (res/ok-p (ad/admit-frame-storage near16 50000000 1048576 500000))
+             (err= (ad/admit-frame-storage near16 50000000 1048577 500000) 2) (err= (ad/ledger-rotate sl-12 36 0) 2)
+             (err= (ad/admit-frame-storage (idle 0 500000 36 13 0 nil 0) 10000000 100 500000) 2)
+             ;; 16 listed logs still ask for maintenance, 17 are no valid ledger.
+             (err= (ad/admit-frame-storage (idle 0 500000 36 16 0 nil 0) 10000000 100 500000) 2)
+             (err= (ad/admit-frame-storage (idle 0 500000 36 17 0 nil 0) 10000000 100 500000) 5)
+             ;; Pinned on purpose: no other check here fails when the size of a manifest slot changes.
+             (fx= (ad/ADMIT-MANIFEST-SLOT-BYTES) 65536)
+             (res/ok-p (ad/admit-frame-storage sl-12 10000000 1 500000))
+             (err= (ad/admit-frame-storage sl-12 10000000 2 500000) 2)
+             (err= (ad/admit-frame-storage sl0 100000000 3670017 500000) 5)
+             (res/ok-p (ad/admit-start-ckpt sl0 500000 500000 448)) (err= (ad/admit-start-ckpt sl0 499999 500000 448) 3)
+             (err= (ad/admit-start-ckpt sl0 999999 500000 449) 5) (err= (ad/admit-start-ckpt s1 999999 100 1) 5)
+             (ok= (ad/admit-continue-ckpt s1 600000) 100000) (ok= (ad/admit-continue-ckpt s1 500000) 0)
+             (err= (ad/admit-continue-ckpt s1 499999) 3)
+             (all-of (list (cons s4 (cons 1 1)) (cons s3 (cons 1 1)) (cons s5 (cons 13 1)) (cons s5 (cons 1 449)))
+               (lambda (row) (err= (ad/ledger-complete-ckpt (car row) (car (cdr row)) (cdr (cdr row)) 0 0 0) 5)))
+             (all-of (list (cons s6 400000) (cons s7 0) (cons ab0 300000) (cons ab-lat 500000))
+               (lambda (row) (fx= (ad/storageledger-known-obsolete-bytes (car row)) (cdr row))))
+             (not (ad/storageledger-ckpt-active s6)) (fx= (ad/storageledger-reclaimable-log-bytes s6) 100000)
+             (fx= (ad/storageledger-replaceable-seg-bytes s6) 250000) (not (ad/storageledger-ckpt-active ab0))
+             (fx= (ad/storageledger-abandoned-in-flight ab0) 200000) (ad/storageledger-ckpt-active ab-lat)
+             (fx= (ad/storageledger-abandoned-in-flight ab-lat) 0) (fx= (ad/storageledger-ckpt-written-partial ab-lat) 0)
+             (err= (ad/ledger-ckpt-step-done s2 300001) 5) (err= (ad/ledger-abandoned-step-done ab0 200001) 5)
+             (err= (ad/admit-frame-storage (ad/make-storageledger 0 0 10 0 nil 0 0 100 36 1 1 0 nil 0 0) 999999 10 100) 5)
+             (err= (ad/admit-frame-storage sl0 (dbt/DB-U60-MAX) 1000 (dbt/DB-U60-MAX)) 3)))))
+
+  ;; Group 4: heap admission, rebuild-migration pre-commit check, and open mandatory peak.
+  (def g-heap-rebuild () -> bool
+    (let* ((hl (ad/make-heapledger 10000000 2000000 5000000 500000 400000 100000 0 0))
+           (sl (ad/storage-ledger-empty 1000000))
+           (need (fx+ 65536 (fx+ 1000000 (ad/ADMIT-ROTATION-OVERHEAD)))))
+      (and (fx= (ad/heap-used hl) 6000000) (fx= (ad/heap-used (ad/make-heapledger 1000 2000 0 0 0 0 0 0)) -1)
+           (ok= (ad/heap-admit-delta hl 2000000 0) 0)
+           (all-of (list (vec 2000001 0 4) (vec 2500000 500000 2) (vec 2500001 500000 4) (vec 9000000 6000001 5)
+                         (vec (dbt/DB-U60-MAX) 0 4))
+             (lambda (row) (and (fx= (vec-len row) 3) (err= (ad/heap-admit-delta hl (at row 0) (at row 1)) (at row 2)))))
+           (res/ok-p (ad/admit-rebuild-migration hl sl 2000000 2000000 8192 1200000))
+           (err= (ad/admit-rebuild-migration hl sl 2000000 2000001 8192 1200000) 4)
+           (err= (ad/admit-rebuild-migration hl sl 1200000 1000000 8192 1200000) 3)
+           (ok= (ad/admit-open-mandatory-peak sl need 65536 1000000) 0)
+           (err= (ad/admit-open-mandatory-peak sl (fx- need 1) 65536 1000000) 3))))
+
+  ;; Compare all 15 fields, including unexported fields, to catch a dropped or misordered constructor argument.
+  (def g-stage-ledger-fields () -> bool
+    (let ((sl (ad/make-storageledger 101 102 103 104 t 106 107 108 4096 3 4 112 t 114 115)))
+      (match (ad/ledger-stage-frame sl 17 120)
+        ((res/Err _) nil)
+        ((res/Ok staged) (equal staged (ad/make-storageledger 118 102 103 104 t 106 107 120 4113 3 4 112 t 114 115))))))
+
+  ;; Pin overflow priority and the deficit/reclamation boundary independently of the normal ledger fixtures.
+  (def g-frame-error-order () -> bool
+    (let* ((mx (dbt/DB-U60-MAX))
+           (rot (ad/ADMIT-ROTATION-OVERHEAD))
+           (ckpt-fit (fx- mx rot))
+           (normal (ad/storage-ledger-empty ckpt-fit))
+           (cap (ad/make-storageledger 0 0 0 0 nil 0 0 0 36 13 1 0 nil 0 0))
+           (over (ad/make-storageledger mx 1 0 0 nil 0 0 0 36 13 1 0 t 0 0))
+           (deficit (ad/make-storageledger mx 0 0 0 nil 0 0 0 36 1 1 0 nil 0 0))
+           (more (ad/make-storageledger mx 0 0 0 nil 0 0 0 36 1 1 0 t 0 0))
+           (exact (ad/make-storageledger 30 6 1 3 t 0 10 0 36 1 1 0 nil 0 0)))
+      (and (err= (ad/admit-frame-storage over mx 0 0) 3)
+           (err= (ad/admit-frame-storage cap mx 0 mx) 3)
+           (err= (ad/admit-frame-storage cap mx 1 ckpt-fit) 2)
+           ;; On a normal ledger, the reserve fits exactly but one byte on top of it overflows.
+           (fx= (ad/storage-reserve normal ckpt-fit) mx)
+           (ok= (ad/admit-frame-storage normal mx 0 ckpt-fit) 0)
+           (err= (ad/admit-frame-storage normal mx 1 ckpt-fit) 3)
+           (err= (ad/admit-frame-storage deficit 0 0 0) 3)
+           (err= (ad/admit-frame-storage more 0 0 0) 2)
+           (ok= (ad/admit-frame-storage exact (fx+ rot 40) 0 0) 0)
+           (err= (ad/admit-frame-storage exact (fx+ rot 39) 0 0) 2)
+           (err= (ad/admit-frame-storage exact (fx+ rot 36) 0 0) 3))))
+
+  ;; Overflow while summing commitments, moving active bytes, or recording obsolete bytes fails closed.
+  (def g-ledger-overflow () -> bool
+    (let* ((mx (dbt/DB-U60-MAX))
+           (committed (ad/make-storageledger mx 1 0 0 nil 0 0 0 36 1 1 0 nil 0 0))
+           (dispatch (ad/make-storageledger 0 0 mx 0 t 1 0 0 36 1 1 0 nil 0 0))
+           (finish (ad/make-storageledger 0 0 1 0 t 0 mx 0 36 1 1 0 nil 0 0))
+           (obsolete (ad/make-storageledger 0 0 0 1 t 0 1 0 36 1 1 mx nil 0 0)))
+      (and (fx= (ad/available-space committed mx) -1)
+           (fx= (ad/storage-deficit committed mx) -1)
+           ;; With no free space the overflow must not pass for one spare byte, which 0 - (-1) would give.
+           (fx= (ad/available-space committed 0) -1)
+           (fx= (ad/storage-deficit committed 0) -1)
+           (err= (ad/admit-start-ckpt committed 0 1 1) 3)
+           (err= (ad/ledger-dispatch-ckpt-step dispatch 1) 3)
+           (err= (ad/ledger-ckpt-step-done finish 1) 3)
+           (err= (ad/ledger-abandoned-step-done obsolete 1) 3)
+           (err= (ad/ledger-abandon-ckpt obsolete) 3)
+           (err= (ad/ledger-abandon-ckpt (ad/make-storageledger 0 0 1 (dbt/DB-U60-MAX) t 0 0 0 36 1 1 0 nil 0 0)) 3)))))
