@@ -722,6 +722,16 @@ w act 1)))"))
      ,(xa-acr-cl-owner-depth-form 'w 'n_dq)
      (if (> (+ (+ (@la w 152) n_dq) (+ (if (!= (@la w 80) 0) 1 0) (if (!= (@la (+ tc 130304) 0) 0) 1 0))) 1) (set! wake_p 1))))
 
+;; Build the requeue of an actor whose wait (5 or 7) is already over at the commit, under w.lock.
+(def- xa-acr-rt-sched-worker-requeue-waited ()
+  `(progn
+     ;; The wait is over, so act is ready again: show and count everything else, as after a preemption.
+     (let ((cl_pb i64 (@l (+ tc 130432) 0)))
+       (if (> cl_pb (@l (+ tc 128000) 0)) (@sr (+ tc 128000) 0 cl_pb)))
+     (@s act 16 0) (@s act 128 0)
+     (call-void "rt_acr_runq_push_locked" w act)
+     ,(xa-acr-rt-sched-worker-requeue-wake)))
+
 ;; Build the YIELD_PARK / YIELD_PARK_RECV commit, TC/stack detachment, and Dekker lane recheck.
 (def- xa-acr-rt-sched-worker-park ()
   (xa-air-rt-tmpl-p
@@ -778,13 +788,7 @@ w act 1)))"))
                 (call-void "rt_spin_lock" w)
                 (if (!= (@l act 144) 0) (call-void "rt_acr_timer_remove_locked" w act))
                 (if (!= (@la act 216) 0)
-                  (progn
-                    ;; The wait is over, so act is ready again: show and count everything else, as after a preemption.
-                    (let ((cl_pb i64 (@l (+ tc 130432) 0)))
-                      (if (> cl_pb (@l (+ tc 128000) 0)) (@sr (+ tc 128000) 0 cl_pb)))
-                    (@s act 16 0) (@s act 128 0)
-                    (call-void "rt_acr_runq_push_locked" w act)
-                    ,(xa-acr-rt-sched-worker-requeue-wake))
+                  ,(xa-acr-rt-sched-worker-requeue-waited)
                   (progn (@s act 16 5) (@s act 120 (+ (@l act 120) 1)) (@s act 128 0))) (if (!= wake_p 0)
                   (progn (call-void "rt_spin_unlock" w) (call-void "rt_acr_wake_sleeping_peer" w))
                   (set! w_locked 1)))
@@ -793,17 +797,19 @@ w act 1)))"))
 
 ;; Build the YIELD_PARK_CLEANUP commit (7, rt_acr_cleanup_park): state 5 with a timer. rt_acr_wake_from_io, which
 ;; removes the timer, or the timer itself ends the wait, and both hold w.lock. Without memory for a timer it runs on.
+;; An actor that is ready at once may wait behind another one, and its bound runs on: wake a peer as kind 5 does.
 (def- xa-acr-rt-sched-worker-park-cleanup ()
-  '(progn
+  `(let ((wake_p i64 0))
      (call-void "rt_spin_lock" w)
      (if (!= (@l act 144) 0) (call-void "rt_acr_timer_remove_locked" w act))
      (@s act 16 5) (@s act 120 (+ (@l act 120) 1))
      (let ((ready i64 (if (!= (@la act 216) 0) 1 0)))
        (if (== ready 0)
          (if (== (call "rt_acr_park_timer_locked" w act (@l (+ atc 122936) 0)) 0) (set! ready 1)))
-       (if (!= ready 0)
-         (progn (@s act 16 0) (@s act 128 0) (call-void "rt_acr_runq_push_locked" w act))))
-     (set! w_locked 1)))
+       (if (!= ready 0) ,(xa-acr-rt-sched-worker-requeue-waited)))
+     (if (!= wake_p 0)
+       (progn (call-void "rt_spin_unlock" w) (call-void "rt_acr_wake_sleeping_peer" w))
+       (set! w_locked 1))))
 
 ;; Build the adaptive post-run spin of an idle worker (delegated to xa-acr-links-worker-spin).
 (def- xa-acr-rt-sched-worker-spin () (xa-acr-links-worker-spin))
