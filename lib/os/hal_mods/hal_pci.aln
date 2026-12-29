@@ -945,10 +945,9 @@
   ;; ---------------------------------------------------------------------------
   ;; Find function by packed BDF in funcs.
   (def- find-func-by-bdf ((funcs (vec PciFunc)) (bdf i64) (i i64)) -> (res/Option PciFunc)
-    (cond
-      ((fx>= i (len funcs)) (res/None))
-      ((fx= (func-bdf (at funcs i)) bdf) (res/Some (at funcs i)))
-      (t (find-func-by-bdf funcs bdf (fx+ i 1)))))
+    (if (fx>= i (len funcs)) (res/None)
+      (let ((f (at funcs i)))
+        (if (fx= (func-bdf f) bdf) (res/Some f) (find-func-by-bdf funcs bdf (fx+ i 1))))))
   ;; Collect all functions on segment seg with bus in [sec, sub].
   (def- collect-downstream ((funcs (vec PciFunc)) (seg i64) (sec i64) (sub i64) (i i64) (acc (list i64))) -> (list i64)
     (if (fx>= i (len funcs))
@@ -958,21 +957,24 @@
           (if (and (fx= (pcifunc-seg f) seg) (inr (pcifunc-bus f) sec sub))
             (cons (func-bdf f) acc)
             acc)))))
-  ;; Compute the physical reset domain (list of affected packed BDFs) for target-bdf and reset method.
-  (def pci-reset-domain ((funcs (vec PciFunc)) (target-bdf i64) (method i64)) -> (res/Result (list i64) str)
+  ;; Resolve target-bdf once and compute its physical reset domain for method.
+  (def- reset-target ((funcs (vec PciFunc)) (target-bdf i64) (method i64)) -> (res/Result (pair PciFunc (list i64)) str)
     (match (find-func-by-bdf funcs target-bdf 0)
       ((res/None) (res/Err "ERR_ARG"))
       ((res/Some f)
        (cond
          ((fx= method (PCI-RESET-FLR))
-          (if (pcicaps-flr-cap (pcifunc-caps f)) (res/Ok (list target-bdf)) (res/Err "ERR_NOSYS")))
+          (if (pcicaps-flr-cap (pcifunc-caps f)) (res/Ok (cons f (list target-bdf))) (res/Err "ERR_NOSYS")))
          ((fx= method (PCI-RESET-SBR))
           (if (and (fx= (pcifunc-hdr-type f) (PCI-HDR-TYPE-1))
                    (fx> (pcifunc-sec-bus f) 0) (fx>= (pcifunc-sub-bus f) (pcifunc-sec-bus f)))
-            (res/Ok (collect-downstream funcs (pcifunc-seg f) (pcifunc-sec-bus f) (pcifunc-sub-bus f) 0 nil))
+            (res/Ok (cons f (collect-downstream funcs (pcifunc-seg f) (pcifunc-sec-bus f) (pcifunc-sub-bus f) 0 nil)))
             (res/Err "ERR_ARG")))
-         ((fx= method (PCI-RESET-CLASS)) (res/Ok (list target-bdf)))
+         ((fx= method (PCI-RESET-CLASS)) (res/Ok (cons f (list target-bdf))))
          (t (res/Err "ERR_ARG"))))))
+  ;; Compute the physical reset domain (list of affected packed BDFs) for target-bdf and reset method.
+  (def pci-reset-domain ((funcs (vec PciFunc)) (target-bdf i64) (method i64)) -> (res/Result (list i64) str)
+    (match (reset-target funcs target-bdf method) ((res/Err e) (res/Err e)) ((res/Ok p) (res/Ok (cdr p)))))
   ;; True iff every function in domain-bdfs belongs to a group that is strictly GS-FENCED (and NOT
   ;; PH-ENABLING, GS-QUARANTINING, or GS-RUNNING).
   (def pci-reset-allowed-p ((reg hc/HalReg) (groups PciIsoGroups) (domain-bdfs (list i64))) -> bool
@@ -1193,36 +1195,34 @@
                                    (ht/Fence (ht/FENCE-FULL))
                                    (ht/MmioRd ew (fx+ fo (PCI-REG-CMD)) 2 28))))))
         (_ (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 0))))))
-  ;; Fill SBR state vector words[9..] with (bdf, gid, gen) triples for every downstream function in dom.
-  (def- sbr-fill-triples ((reg hc/HalReg) (groups PciIsoGroups) (dom (list i64)) (v (vec i64)) (idx i64)) -> (vec i64)
+  ;; Store three consecutive lanes into the fresh affine SBR state vector at idx.
+  (def- sbr-put3 ((v (!vec i64)) (idx i64) (a i64) (b i64) (c i64)) -> (!vec i64) (put (put (put v idx a) (fx+ idx 1) b) (fx+ idx 2) c))
+  ;; Fill the affine SBR state vector in place: words[9..] gets one (bdf, gid, gen) triple per downstream function.
+  (def- sbr-fill-triples ((reg hc/HalReg) (groups PciIsoGroups) (dom (list i64)) (v (!vec i64)) (idx i64)) -> (vec i64)
     (if (null dom) v
       (let* ((bdf (car dom)) (gid (get (pciisogroups-func-to-group groups) bdf))
              (g (hc/halgroup-gen (hc/hal-group reg gid))))
         (sbr-fill-triples reg groups (cdr dom)
-                          (put (put (put v idx bdf) (fx+ idx 1) gid) (fx+ idx 2) g) (fx+ idx 3)))))
+                          (sbr-put3 v idx bdf gid g) (fx+ idx 3)))))
   ;; Begin state for a pure Secondary Bus Reset transducer: enforces pci-reset-domain + pci-reset-allowed-p +
   ;; HalReg binding, derives ecam-win/bridge-off from PciEcamWindow, and stamps per-target (bdf, gid, gen) triples.
   (def pci-sbr-begin ((reg hc/HalReg) (groups PciIsoGroups) (funcs (vec PciFunc)) (bridge-bdf i64)
                       (win PciEcamWindow) (saved-bctl i64)) -> (res/Result ht/DrvState str)
-    (match (pci-reset-domain funcs bridge-bdf (PCI-RESET-SBR))
+    (match (reset-target funcs bridge-bdf (PCI-RESET-SBR))
       ((res/Err e) (res/Err e))
-      ((res/Ok dom)
-       (cond
-         ((not (pci-reset-allowed-p reg groups dom)) (res/Err "ERR_STATE"))
-         ((not (domain-bdfs-in-halreg-p reg groups dom)) (res/Err "ERR_RIGHTS"))
-         (t
-          (match (find-func-by-bdf funcs bridge-bdf 0)
-            ((res/None) (res/Err "ERR_ARG"))
-            ((res/Some bf)
-             (match (derive-fn-off win bf)
-               ((res/Err e) (res/Err e))
-               ((res/Ok boff)
+      ((res/Ok found)
+       (let ((bf (car found)) (dom (cdr found)))
+         (cond
+           ((not (pci-reset-allowed-p reg groups dom)) (res/Err "ERR_STATE"))
+           ((not (domain-bdfs-in-halreg-p reg groups dom)) (res/Err "ERR_RIGHTS"))
+           (t (match (derive-fn-off win bf)
+                ((res/Err e) (res/Err e))
+                ((res/Ok boff)
                 (let* ((cnt (length dom))
-                       (v0 (put (put (put (put (put (put (put (put (put (vec-make (fx+ 9 (fx* cnt 3)) 0)
-                               0 (pciecamwindow-win-idx win)) 1 boff) 2 (fxand saved-bctl 65535)) 3 bridge-bdf)
-                               4 (pcifunc-seg bf)) 5 (pcifunc-sec-bus bf)) 6 (pcifunc-sub-bus bf))
-                               7 (PCI-RESET-SBR)) 8 cnt)))
-                  (res/Ok (ht/make-drvstate 0 (sbr-fill-triples reg groups dom v0 9) ""))))))))))))
+                       ((v0 (!vec i64)) (sbr-put3 (sbr-put3 (sbr-put3 (vec-make (fx+ 9 (fx* cnt 3)) 0) 0
+                                          (pciecamwindow-win-idx win) boff (fxand saved-bctl 65535)) 3 bridge-bdf
+                                          (pcifunc-seg bf) (pcifunc-sec-bus bf)) 6 (pcifunc-sub-bus bf) (PCI-RESET-SBR) cnt)))
+                  (res/Ok (ht/make-drvstate 0 (sbr-fill-triples reg groups dom v0 9) "")))))))))))
   ;; Pure Secondary Bus Reset transducer with typed readback & delay verification: assert SBR -> verify tag 30
   ;; has SBR=1 -> delay 10 ms -> verify EvComplete -> deassert SBR -> verify tag 31 has SBR=0 -> delay 100 ms ->
   ;; verify EvComplete -> finish.
