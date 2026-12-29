@@ -72,7 +72,7 @@
               "proto_ids.aln"))
       ;; Hosted tools: the desktop host, the development server, project files, the web bundle and the package check.
       (cons "lib/touch/host_mods/"
-        (list "desktop_host.aln" "dev_server.aln" "devtools.aln" "native_project.aln" "offline_sync.aln" "web_bundle.aln"
+        (list "account.aln" "desktop_host.aln" "dev_server.aln" "devtools.aln" "native_project.aln" "offline_sync.aln" "web_bundle.aln"
               "web_bundle_lex.aln"))
       (cons "lib/touch/pack_mods/" (list "apk_check.aln"))
       ;; The reference engine on the values of the Alien runtime, which holds no address of the C heap.

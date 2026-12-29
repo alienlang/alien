@@ -307,6 +307,9 @@ Setting `AM_PROP_A11Y_ROLE` (`104`, or `dsl/p-a11y-role`) to a `chrome:*` token 
   - Deep-link & screen routing: `compile-touch-routes`, `match-touch-route-table`, `route-param-str`, `route-param-i64`, `build-route-path`.
 - **Offline-First Sync ([`lib/touch/host_mods/offline_sync.aln`](../lib/touch/host_mods/offline_sync.aln)):**
   - Backed by `AlienDB Mobile`: `offline-init-tables`, `offline-enqueue-op`, `offline-pending-ops`, `offline-mark-acked`, `offline-advance-cursor`, `offline-export-json`, and `offline-hydrate-json`.
+  - If the users of the app sign in, queue with `offline-enqueue-op-for` and send only what `offline-sendable-ops` returns, also when only one person uses the device: a restored server can give the same user id to another account.
+    `offline-pending-ops` returns only changes that were queued without an account. After a reload use `offline-save-place`, at a sign-out `offline-clear-owner`, and for changes of an unknown account `offline-held-ops`, `offline-claim-op` and
+    `offline-discard-op`. Owners are values of [`touch.account`](../lib/touch/host_mods/account.aln) ([rules](mvc.md#92-authenticated-multi-platform-live-sync-mvcsync--mvcsync_broker)).
 
 ### Build, Live Reload & Zero-Runtime Native Codegen Commands
 

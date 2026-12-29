@@ -13,6 +13,7 @@
   (import result :as res)
   (import macros :only (let-result))
   (import json :as json)
+  (import touch.account :as ac)
   (import db.types :as dbt)
   (import db.store :as st)
   (export
@@ -24,12 +25,21 @@
     offline-outbox-schema offline-cursor-schema offline-init-tables
     offline-make-op-id offline-enqueue-op offline-pending-ops offline-all-ops
     offline-mark-acked offline-get-cursor offline-put-cursor offline-advance-cursor
-    offline-export-json offline-hydrate-json)
+    offline-export-json offline-hydrate-json
+    TOUCH-TBL-OWNER offline-owner-schema offline-enqueue-op-for offline-sendable-ops offline-held-ops offline-others-count
+    offline-claim-op
+    offline-discard-op offline-remove-others offline-clear-owner offline-save-place OFFLINE-MAX-UNSENT OFFLINE-MAX-UNSENT-BYTES)
 
   ;; Stable table ID for queued operations, in replay order by client sequence.
   (def TOUCH-TBL-OUTBOX () -> i64 20)
   ;; Keep the singleton cursor separate from the operation log.
   (def TOUCH-TBL-CURSOR () -> i64 21)
+  ;; Which account made a queued operation, by client sequence. The first operation with an owner creates the table.
+  (def TOUCH-TBL-OWNER () -> i64 22)
+  ;; Unsent operations of one account and their bytes that offline-enqueue-op-for accepts, and four times as many of all together.
+  ;; offline-enqueue-op has no limit, as before.
+  (def OFFLINE-MAX-UNSENT () -> i64 256)
+  (def OFFLINE-MAX-UNSENT-BYTES () -> i64 262144)
 
   (struct OutboxOp
     (seq i64)
@@ -64,7 +74,12 @@
             (col "next-client-seq" 'i64))
       nil 'local))
 
-  ;; Create both offline tables and seed the singleton cursor row (pk=1) inside tx.
+  ;; owner is a text of the server that names one account and never another one. The user id of an operation isn't enough for that,
+  ;; since a restored server gives ids out again.
+  (def offline-owner-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (TOUCH-TBL-OWNER) "touch_owner" 1 "seq" (list (col "seq" 'i64) (col "owner" 'str)) nil 'local))
+
+  ;; Create the offline tables and seed the singleton cursor row (pk=1) inside tx.
   (def offline-init-tables ((tx st/DbTxn) (channel str) (initial-seq i64)) -> (res/Result st/DbTxn dbt/DbErr)
     (let-result ((t1 (st/db-txn-create-table tx (offline-outbox-schema))))
       (let-result ((t2 (st/db-txn-create-table t1 (offline-cursor-schema))))
@@ -129,11 +144,23 @@
   (def- valid-cursor-seqs? ((last i64) (next i64)) -> bool
     (and (>= last 0) (> next 0)))
 
-  ;; Keep locally written cursors within the same bounds the v1 reader requires.
+  ;; Keep locally written cursors within the same bounds the v1 reader requires. next-client-seq never goes back: the next
+  ;; operation would overwrite one that isn't sent yet, or get an op-id that the server knows already.
   (def offline-put-cursor ((tx st/DbTxn) (cur OfflineCursor)) -> (res/Result st/DbTxn dbt/DbErr)
-    (if (valid-cursor-seqs? (offlinecursor-last-seq cur) (offlinecursor-next-client-seq cur))
-      (st/db-txn-put tx (TOUCH-TBL-CURSOR) (cur->row cur))
-      (res/Err (dbt/DbErrConstraint "offline_sync: invalid cursor sequence"))))
+    (cond
+      ((not (valid-cursor-seqs? (offlinecursor-last-seq cur) (offlinecursor-next-client-seq cur)))
+       (res/Err (dbt/DbErrConstraint "offline_sync: invalid cursor sequence")))
+      ((< (offlinecursor-next-client-seq cur) (saved-next-seq tx))
+       (res/Err (dbt/DbErrConstraint "offline_sync: next-client-seq must not go back; use offline-save-place after a reload")))
+      (t (st/db-txn-put tx (TOUCH-TBL-CURSOR) (cur->row cur)))))
+
+  ;; The saved next-client-seq, 1 without a saved cursor.
+  (def- saved-next-seq ((tx st/DbTxn)) -> i64
+    (match (offline-get-cursor (st/dbtxn-staging-snap tx)) ((res/Some c) (offlinecursor-next-client-seq c)) ((res/None) 1)))
+
+  ;; Save the place after the rows of the channel were loaded again: no resync is needed any more, and the outbox isn't touched.
+  (def offline-save-place ((tx st/DbTxn) (channel str) (last-seq i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (offline-put-cursor tx (make-offlinecursor channel last-seq nil (saved-next-seq tx))))
 
   ;; An absent singleton row means the client has no saved resume point.
   (def offline-get-cursor ((snap st/DbSnap)) -> (res/Option OfflineCursor)
@@ -150,13 +177,18 @@
           (decode-ops (cdr rows) only-pending acc)
           (decode-ops (cdr rows) only-pending (cons o acc))))))
 
-  ;; Read the entire ordered outbox for export, deduplication and acknowledgment.
+  ;; Read the entire ordered outbox, of every account, for export, deduplication and acknowledgment. Never show it to the user.
   (def offline-all-ops ((snap st/DbSnap)) -> (list OutboxOp)
     (decode-ops (st/db-snap-all-rows snap (TOUCH-TBL-OUTBOX)) nil nil))
 
-  ;; Read every unacknowledged operation in replay order.
-  (def offline-pending-ops ((snap st/DbSnap)) -> (list OutboxOp)
-    (decode-ops (st/db-snap-all-rows snap (TOUCH-TBL-OUTBOX)) t nil))
+  ;; Read every unacknowledged operation in replay order that was queued without an account, for an app that names none. Those with an
+  ;; owner are left out, so that a call that was forgotten can't send them for another account: see offline-sendable-ops.
+  (def offline-pending-ops ((snap st/DbSnap)) -> (list OutboxOp) (unowned-loop snap (unsent-ops snap) nil))
+  (def- unsent-ops ((snap st/DbSnap)) -> (list OutboxOp) (decode-ops (st/db-snap-all-rows snap (TOUCH-TBL-OUTBOX)) t nil))
+  (def- unowned-loop ((snap st/DbSnap) (ops (list OutboxOp)) (acc (list OutboxOp))) -> (list OutboxOp)
+    (if (null ops) (reverse acc) (unowned-loop snap (cdr ops) (if (ac/owner-nobody-p (owner-of snap (outboxop-seq (car ops)))) (cons (car ops) acc) acc))))
+  (def- made-by-loop ((snap st/DbSnap) (ops (list OutboxOp)) (owner ac/Owner) (acc (list OutboxOp))) -> (list OutboxOp)
+    (if (null ops) (reverse acc) (made-by-loop snap (cdr ops) owner (if (ac/owner-same-p (owner-of snap (outboxop-seq (car ops))) owner) (cons (car ops) acc) acc))))
 
   ;; Resolve a server-visible idempotency key independently of its DB key.
   (def- find-op-by-id ((ops (list OutboxOp)) (op-id str)) -> (res/Option OutboxOp)
@@ -192,7 +224,136 @@
              (let-result ((t1 (st/db-txn-put tx (TOUCH-TBL-OUTBOX) (op->row op))))
                (let-result ((t2 (offline-put-cursor t1 cur1))) (res/Ok (cons t2 t))))))))))
 
-  ;; Mark an outbox entry synced atomically when the server acknowledges it.
+  ;; True when snap has our owner table. An app can have a table of its own under this number: that one says nothing about accounts.
+  (def- owner-table-p ((snap st/DbSnap)) -> bool
+    (match (st/db-table-by-id snap (TOUCH-TBL-OWNER))
+      ((res/Err _) nil)
+      ((res/Ok td)
+       (let* ((sc (st/tabledata-schema td)) (cs (dbt/tableschema-cols sc)))
+         (and (equal (dbt/tableschema-name sc) "touch_owner") (= (len cs) 2) (equal (dbt/coldef-name (car cs)) "seq") (eq (dbt/coldef-type (car cs)) 'i64)
+              (equal (dbt/coldef-name (car (cdr cs))) "owner") (eq (dbt/coldef-type (car (cdr cs))) 'str))))))
+
+  ;; The account that made the operation with this client sequence. This is where a stored owner is read.
+  (def- owner-of ((snap st/DbSnap) (seq i64)) -> ac/Owner
+    (if (not (owner-table-p snap)) (ac/owner-nobody)
+      (match (st/db-snap-get snap (TOUCH-TBL-OWNER) seq)
+        ((res/Err _) (ac/owner-nobody))
+        ((res/Ok r) (if (null r) (ac/owner-nobody) (ac/owner-read (val-str (at (dbt/dbrow-vals r) 1))))))))
+  (def- (bad-owner a) () -> (res/Result a dbt/DbErr) (res/Err (dbt/DbErrConstraint (cat "offline_sync: " (ac/OWNER-RULE)))))
+
+  ;; Record the owner of an operation, in a local database from before with a new table. A table of the app is never written to.
+  (def- put-owner ((tx st/DbTxn) (seq i64) (owner ac/Owner)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let ((snap (st/dbtxn-staging-snap tx)))
+      (cond
+        ((and (not (owner-table-p snap)) (res/ok-p (st/db-table-by-id snap (TOUCH-TBL-OWNER))))
+         (res/Err (dbt/DbErrConstraint "offline_sync: table 22 belongs to the app, and the accounts of unsent operations need it; give the app's table another number")))
+        (t
+         (let-result ((t1 (if (owner-table-p snap) (res/Ok tx) (st/db-txn-create-table tx (offline-owner-schema)))))
+           (st/db-txn-put t1 (TOUCH-TBL-OWNER) (dbt/make-dbrow seq (vec (dbt/DbInt seq) (dbt/DbText (ac/owner-stored owner))))))))))
+
+  ;; An error when owner may not have one more unsent operation of sz bytes: n and b are what the account may still have, all-n and all-b
+  ;; what all may have together.
+  (def- room ((snap st/DbSnap) (ops (list OutboxOp)) (owner ac/Owner) (n i64) (b i64) (all-n i64) (all-b i64)) -> (res/Result bool dbt/DbErr)
+    (cond
+      ((or (< n 0) (< b 0)) (res/Err (dbt/DbErrRange "offline_sync: too many unsent operations of this account")))
+      ((or (< all-n 0) (< all-b 0)) (res/Err (dbt/DbErrRange "offline_sync: full of unsent operations of other accounts")))
+      ((null ops) (res/Ok t))
+      (t
+       (let ((sz (op-bytes (outboxop-op-id (car ops)) (outboxop-body (car ops)))) (own (ac/owner-same-p (owner-of snap (outboxop-seq (car ops))) owner)))
+         (room snap (cdr ops) owner (if own (fx- n 1) n) (if own (fx- b sz) b) (fx- all-n 1) (fx- all-b sz))))))
+  (def- op-bytes ((op-id str) (body str)) -> i64 (fx+ (len op-id) (len body)))
+  (def- room-for ((snap st/DbSnap) (owner ac/Owner) (sz i64)) -> (res/Result bool dbt/DbErr)
+    (room snap (unsent-ops snap) owner (fx- (OFFLINE-MAX-UNSENT) 1) (fx- (OFFLINE-MAX-UNSENT-BYTES) sz) (fx- (fx* 4 (OFFLINE-MAX-UNSENT)) 1) (fx- (fx* 4 (OFFLINE-MAX-UNSENT-BYTES)) sz)))
+
+  ;; offline-enqueue-op for the account name, which is signed in or was the last one. name comes from the server's answer to the
+  ;; sign-in, never from what was typed. An op-id that is there already is a repeat only when the same account queued the same content.
+  ;; Otherwise it is an error, so that no change gets lost. Too many unsent operations are an error, too: nothing is dropped for a new one.
+  (def offline-enqueue-op-for ((tx st/DbTxn) (name str) (device-id str) (kind str) (target-id i64) (user-id i64) (value i64) (body str)
+                               (explicit-op-id str)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (let* ((owner (ac/owner-read name)) (snap (st/dbtxn-staging-snap tx)) (seq (saved-next-seq tx)) (oid (if (equal explicit-op-id "") (offline-make-op-id device-id seq kind target-id) explicit-op-id)))
+      (if (not (ac/owner-valid-p owner))
+        (bad-owner)
+        (match (find-op-by-id (offline-all-ops snap) oid)
+          ((res/Some o)
+           (if (and (ac/owner-same-p (owner-of snap (outboxop-seq o)) owner) (equal (outboxop-kind o) kind) (= (outboxop-target-id o) target-id) (= (outboxop-value o) value) (equal (outboxop-body o) body))
+             (res/Ok (cons tx nil))
+             (res/Err (dbt/DbErrConstraint "offline_sync: op-id is used by another operation"))))
+          ((res/None)
+           (let-result ((_ (room-for snap owner (op-bytes oid body))))
+             (let-result ((r (offline-enqueue-op tx device-id kind target-id user-id value body oid)))
+               (let-result ((t1 (put-owner (car r) seq owner))) (res/Ok (cons t1 t))))))))))
+
+  ;; The operations to send for the account name, in replay order and with its present user id. Call it only while the session is
+  ;; valid. What another account made, or nobody knows who, is never among them: see offline-held-ops. Here and in the calls below, a name
+  ;; that breaks the rule of touch.account is no sign-in.
+  (def offline-sendable-ops ((snap st/DbSnap) (name str) (user-id i64)) -> (list OutboxOp)
+    (with-user-loop (made-by-loop snap (unsent-ops snap) (ac/owner-read name) nil) user-id nil))
+  (def- with-user-loop ((ops (list OutboxOp)) (user-id i64) (acc (list OutboxOp))) -> (list OutboxOp)
+    (if (null ops) (reverse acc) (with-user-loop (cdr ops) user-id (cons (outboxop-with-user-id (car ops) user-id) acc))))
+
+  ;; The unsent operations whose account is unknown and that were made under the same user id. The app may show them to the account
+  ;; name, who then claims or discards them. The id isn't a proof, so ask first whether they are the user's own.
+  (def offline-held-ops ((snap st/DbSnap) (name str) (user-id i64)) -> (list OutboxOp)
+    (if (not (ac/owner-valid-p (ac/owner-read name))) nil (of-user-loop (offline-pending-ops snap) user-id nil)))
+  (def- of-user-loop ((ops (list OutboxOp)) (user-id i64) (acc (list OutboxOp))) -> (list OutboxOp)
+    (if (null ops) (reverse acc) (of-user-loop (cdr ops) user-id (if (= (outboxop-user-id (car ops)) user-id) (cons (car ops) acc) acc))))
+  ;; The number of unsent operations of others. The app should tell the account name that there are so many, and no more than that.
+  (def offline-others-count ((snap st/DbSnap) (name str) (user-id i64)) -> i64
+    (fx- (len (unsent-ops snap)) (fx+ (len (offline-sendable-ops snap name user-id)) (len (offline-held-ops snap name user-id)))))
+
+  ;; The unsent operation op-id, when the account owner may decide about it: it is the own one, or one of offline-held-ops.
+  (def- op-to-decide ((tx st/DbTxn) (op-id str) (owner ac/Owner) (user-id i64)) -> (res/Result OutboxOp dbt/DbErr)
+    (let ((snap (st/dbtxn-staging-snap tx)))
+      (match (find-op-by-id (unsent-ops snap) op-id)
+        ((res/None) (res/Err (dbt/DbErrNotFound "offline_sync: no such unsent operation")))
+        ((res/Some o)
+         (cond
+           ((not (ac/owner-valid-p owner)) (bad-owner))
+           ((may-decide? (owner-of snap (outboxop-seq o)) o owner user-id) (res/Ok o))
+           (t (res/Err (dbt/DbErrConstraint "offline_sync: the operation belongs to another account"))))))))
+
+  ;; The user says that an operation of an unknown account is his own. Refused when another account made it. It needs no room, since the
+  ;; operation is there already. So an account can have more than its cap by claiming; then it can queue nothing until it has less.
+  (def offline-claim-op ((tx st/DbTxn) (op-id str) (name str) (user-id i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let ((owner (ac/owner-read name)))
+      (let-result ((o (op-to-decide tx op-id owner user-id))) (put-owner tx (outboxop-seq o) owner))))
+
+  ;; Forget one unsent operation for good. Only the user decides that. Refused when another account made it.
+  (def offline-discard-op ((tx st/DbTxn) (op-id str) (name str) (user-id i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let-result ((o (op-to-decide tx op-id (ac/owner-read name) user-id))) (delete-op tx (outboxop-seq o))))
+
+  ;; Delete everything that offline-others-count counts, and return it with the account that made it. This frees the room for
+  ;; good, so only an operator decides it, who stores or sends it somewhere. Never show it to the account owner.
+  (def offline-remove-others ((tx st/DbTxn) (name str) (user-id i64)) -> (res/Result (pair st/DbTxn (list (pair ac/Owner OutboxOp))) dbt/DbErr)
+    (remove-loop tx (unsent-ops (st/dbtxn-staging-snap tx)) (ac/owner-read name) user-id nil))
+  (def- remove-loop ((tx st/DbTxn) (ops (list OutboxOp)) (owner ac/Owner) (user-id i64) (out (list (pair ac/Owner OutboxOp)))) -> (res/Result (pair st/DbTxn (list (pair ac/Owner OutboxOp))) dbt/DbErr)
+    (if (null ops) (res/Ok (cons tx (reverse out)))
+      (let* ((o (car ops)) (made-by (owner-of (st/dbtxn-staging-snap tx) (outboxop-seq o))))
+        (if (may-decide? made-by o owner user-id) (remove-loop tx (cdr ops) owner user-id out)
+          (let-result ((t1 (delete-op tx (outboxop-seq o)))) (remove-loop t1 (cdr ops) owner user-id (cons (cons made-by o) out)))))))
+
+  ;; The only rule by which the account owner may see and decide about an unsent operation: the account made it, or nobody knows who and
+  ;; it was made under the same user id.
+  (def- may-decide? ((made-by ac/Owner) (o OutboxOp) (owner ac/Owner) (user-id i64)) -> bool
+    (or (ac/owner-same-p made-by owner) (and (ac/owner-nobody-p made-by) (ac/owner-valid-p owner) (= (outboxop-user-id o) user-id))))
+
+  ;; Delete an operation and what is known about its owner. The client sequence isn't used again.
+  (def- delete-op ((tx st/DbTxn) (seq i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let-result ((t1 (st/db-txn-del tx (TOUCH-TBL-OUTBOX) seq)))
+      (if (ac/owner-nobody-p (owner-of (st/dbtxn-staging-snap t1) seq)) (res/Ok t1) (st/db-txn-del t1 (TOUCH-TBL-OWNER) seq))))
+
+  ;; An explicit sign-out or a revoked account: delete all operations of the account name. Don't call it when only the session has ended.
+  (def offline-clear-owner ((tx st/DbTxn) (name str)) -> (res/Result st/DbTxn dbt/DbErr)
+    (clear-loop tx (offline-all-ops (st/dbtxn-staging-snap tx)) (ac/owner-read name)))
+  (def- clear-loop ((tx st/DbTxn) (ops (list OutboxOp)) (owner ac/Owner)) -> (res/Result st/DbTxn dbt/DbErr)
+    (cond
+      ((null ops) (res/Ok tx))
+      ((ac/owner-same-p (owner-of (st/dbtxn-staging-snap tx) (outboxop-seq (car ops))) owner)
+       (let-result ((t1 (delete-op tx (outboxop-seq (car ops))))) (clear-loop t1 (cdr ops) owner)))
+      (t (clear-loop tx (cdr ops) owner))))
+
+  ;; Mark an outbox entry synced atomically when the server acknowledges it. It takes no owner: an op-id is there only once, and what the
+  ;; server has applied is applied, whoever is signed in when the answer comes.
   (def offline-mark-acked ((tx st/DbTxn) (op-id str)) -> (res/Result st/DbTxn dbt/DbErr)
     (match (find-op-by-id (offline-all-ops (st/dbtxn-staging-snap tx)) op-id)
       ((res/None) (res/Ok tx))
@@ -244,16 +405,28 @@
       (ops->json-loop (cdr ops) nil
                       (strbuf-push-str! (if first sb (strbuf-push-byte! sb 44)) (op->json (car ops))))))
 
-  ;; Serialize the complete cursor and outbox for a cold restart.
+  ;; Append [seq,"name"] for each operation with an owner. A broken one gets [seq,"hexadecimal digits","broken"], so that it can't be read as a name.
+  (def- owners->json ((snap st/DbSnap) (ops (list OutboxOp)) (first bool) (sb !strbuf)) -> str
+    (if (null ops)
+      (strbuf-to-str sb)
+      (let* ((seq (outboxop-seq (car ops))) (o (owner-of snap seq)))
+        (if (ac/owner-nobody-p o)
+          (owners->json snap (cdr ops) first sb)
+          (owners->json snap (cdr ops) nil
+                        (strbuf-push-str! (if first sb (strbuf-push-byte! sb 44)) (cat "[" (str seq) "," (if (ac/owner-broken-p o) (cat "\"" (ac/owner-hex o) "\",\"broken\"") (json/quote-str (ac/owner-text o))) "]")))))))
+
+  ;; Serialize the complete cursor and outbox for a cold restart. "owners" is there only when an owner is known; a reader from before
+  ;; ignores it.
   (def offline-export-json ((snap st/DbSnap)) -> str
     (let* ((cur (match (offline-get-cursor snap)
                   ((res/Some c) c)
                   ((res/None) (make-offlinecursor "" 0 nil 1))))
-           (ops (offline-all-ops snap)))
+           (ops (offline-all-ops snap)) (owners (owners->json snap ops t (strbuf-new 64))))
       (cat "{\"v\":1,\"channel\":" (json/quote-str (offlinecursor-channel cur))
            ",\"last_seq\":" (str (offlinecursor-last-seq cur))
            ",\"needs_resync\":" (if (offlinecursor-needs-resync cur) "true" "false")
            ",\"next_client_seq\":" (str (offlinecursor-next-client-seq cur))
+           (if (equal owners "") "" (cat ",\"owners\":[" owners "]"))
            ",\"outbox\":" (ops->json-loop ops t (strbuf-push-byte! (strbuf-new 256) 91)) "}")))
 
   ;; Read required v1 cursor members without defaulting missing or corrupt values.
@@ -277,7 +450,7 @@
              (target (at rv 3)) (user (at rv 4)) (value (at rv 5))
              (body (at rv 6)) (synced (at rv 7)))
         (if (and (fixnump seq) (fixnump target) (fixnump user) (fixnump value)
-                 (stringp oid) (stringp kind) (stringp body) (json/json-bool-p synced)
+                 (stringp oid) (> (len (erase oid)) 0) (stringp kind) (stringp body) (json/json-bool-p synced)
                  (> (erase seq) 0) (< (erase seq) next))
           (res/Ok (make-outboxop (erase seq) (erase oid) (erase kind) (erase target)
                                  (erase user) (erase value) (erase body)
@@ -306,7 +479,25 @@
         (res/Err (dbt/DbErrConstraint "offline_sync: outbox must be array"))
         (let-result ((cur (json->cursor obj)))
           (let-result ((t1 (hydrate-ops-loop tx (erase rows) 0 (offlinecursor-next-client-seq cur) (map) (map))))
-            (offline-put-cursor t1 cur))))))
+            (let-result ((t2 (if (has obj "owners") (hydrate-owners t1 (get obj "owners")) (res/Ok t1))))
+              (offline-put-cursor t2 cur)))))))
+
+  ;; Read the owners. An entry for an operation that isn't there, a second one for the same, or a malformed one rejects the whole snapshot. A
+  ;; name that breaks the rule doesn't: it is a broken owner. "" says that nobody knows the account.
+  (def- (hydrate-owners v) ((tx st/DbTxn) (rows v)) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (vecp rows) (owners-loop tx (erase rows) 0 (map)) (res/Err (dbt/DbErrConstraint "offline_sync: owners must be array"))))
+  (def- (owners-loop v) ((tx st/DbTxn) (rows (vec v)) (i i64) (seen (map i64 bool))) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (>= i (len rows))
+      (res/Ok tx)
+      (let ((row (at rows i)) (bad (res/Err (dbt/DbErrConstraint "offline_sync: malformed owner"))))
+        (if (not (and (vecp row) (or (= (len (erase row)) 2) (and (= (len (erase row)) 3) (equal (at (erase row) 2) "broken")))))
+          bad
+          (let ((seq (at (erase row) 0)) (text (at (erase row) 1)))
+            (if (not (and (fixnump seq) (stringp text) (not (has seen (erase seq)))
+                          (match (st/db-snap-get (st/dbtxn-staging-snap tx) (TOUCH-TBL-OUTBOX) (erase seq)) ((res/Ok r) (not (null r))) (_ nil))))
+              bad
+              (let ((owner (if (= (len (erase row)) 3) (ac/owner-read-broken (erase text)) (ac/owner-read (erase text)))))
+                (let-result ((t1 (if (ac/owner-nobody-p owner) (res/Ok tx) (put-owner tx (erase seq) owner)))) (owners-loop t1 rows (fx+ i 1) (put seen (erase seq) t))))))))))
 
   ;; Restore a v1 snapshot into freshly initialized local tables or return a typed error.
   (def offline-hydrate-json ((tx st/DbTxn) (raw str)) -> (res/Result st/DbTxn dbt/DbErr)

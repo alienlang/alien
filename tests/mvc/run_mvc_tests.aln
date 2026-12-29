@@ -308,7 +308,7 @@
 
 ;; A pure strict-typed native MVC suite; with gc64k its binary runs again under a 64 KiB GC nursery.
 (def- pure-suite ((env runner) (dir str) (name str) (opt str) (gc64k bool)) -> mvc-plan
-  (suite env dir (cat name opt) (list "--caps" "none" "--strict-types" opt "--file" (cat "tests/mvc/" name))
+  (suite env dir (cat (sh/basename name) opt) (list "--caps" "none" "--strict-types" opt "--file" (cat "tests/mvc/" name))
     (cons (cons (cat name " " opt) (list "--call" "main")) (if gc64k (list (gc-run (cat name " " opt))) nil))))
 
 ;; The main function under a 64 KiB GC nursery.
@@ -583,6 +583,7 @@
 (def- pure-names () -> (list (pair str bool))
   (list (cons "mvc_p1a_test.aln" nil) (cons "mvc_core_test.aln" nil) (cons "mvc_state_rules_test.aln" nil)
         (cons "sync_http_test.aln" t) (cons "mvc_guard_boundary_test.aln" nil) (cons "mvc_sync_cursor_boundary_test.aln" nil)
+        (cons "sync/mvc_sync_outbox_test.aln" t) (cons "sync/mvc_sync_outbox_prop_test.aln" t)
         (cons "mvc_w6_telemetry_pure_test.aln" nil) (cons "mvc_w6_transport_pure_test.aln" nil)
         (cons "mvc_w7_openapi_pure_test.aln" nil) (cons "mvc_w6_storage_pure_test.aln" nil)
         (cons "mvc_w6_mail_pure_test.aln" nil) (cons "mvc_w8_admin_pure_test.aln" t) (cons "mvc_domain_test.aln" nil)

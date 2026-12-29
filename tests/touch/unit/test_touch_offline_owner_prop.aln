@@ -1,0 +1,110 @@
+;;; tests/touch/unit/test_touch_offline_owner_prop.aln -- Random orders of all calls about unsent operations, beside a model that knows who made each one.
+;;; Each run starts from a random snapshot with operations of named, unknown and broken owners, up to the limits, and then does 40 random calls. After each one:
+;;; an operation is given out for, shown to or decided by nobody but the account that made it, or, when nobody knows who made it, one with the same user
+;;; id; nothing is lost; the numbers are those of the model. A claim is never refused for room. A failed check raises the run, the step and the call.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import touch.offline_sync :as off)
+(import touch.account :as ac)
+
+(def- (must a) ((r (res/Result a dbt/DbErr))) -> a (match r ((res/Ok v) v) ((res/Err e) (error (dbt/db-err-msg e)))))
+(def- next ((s i64)) -> i64 (fxmod (fx+ (fx* s 1103515245) 12345) 2147483648))
+(def- pick ((s i64) (n i64)) -> i64 (fxmod (fx/ s 1024) n))
+(def- fresh () -> st/DbTxn (must (off/offline-init-tables (st/db-txn-begin (st/db-empty-snap "offline-owner-00") 0 0) "feed" 100)))
+(def- snap ((x st/DbTxn)) -> st/DbSnap (st/dbtxn-staging-snap x))
+
+;; What the model knows of an unsent operation: its body, who made it ("" nobody, "!" a broken owner, else the name), and the user id of then.
+(struct Know (body str) (made-by str) (user i64))
+(struct World (x st/DbTxn) (ks (list Know)) (n i64))
+(def- find ((ks (list Know)) (body str)) -> (? Know) (cond ((null ks) nil) ((equal (know-body (car ks)) body) (car ks)) (t (find (cdr ks) body))))
+(def- known ((ks (list Know)) (body str)) -> Know (let ((k (find ks body))) (if (null k) (error "not in the model") k)))
+(def- drop ((ks (list Know)) (body str)) -> (list Know) (cond ((null ks) nil) ((equal (know-body (car ks)) body) (cdr ks)) (t (cons (car ks) (drop (cdr ks) body)))))
+
+;; Two accounts have the user id 7, as after a restore. The last three are no sign-in.
+(def- long-name () -> str (bytes-from-tvec (u8-vec-make 300 120) 0 300))
+(def- who ((i i64)) -> (pair str i64) (case i (0 (cons "ann#1" 7)) (1 (cons "bob#2" 8)) (2 (cons "eve#3" 7)) (3 (cons "ann#1" 9)) (4 (cons "" 7)) (5 (cons (long-name) 7)) (else (cons (bytes-byte 255) 7))))
+(def- valid ((name str)) -> bool (or (equal name "ann#1") (equal name "bob#2") (equal name "eve#3")))
+;; The model's own form of the rules.
+(def- own ((k Know) (name str)) -> bool (and (valid name) (equal (know-made-by k) name)))
+(def- unknown-of ((k Know) (name str) (user i64)) -> bool (and (valid name) (equal (know-made-by k) "") (fx= (know-user k) user)))
+(def- count ((ks (list Know)) (name str) (user i64) (kind i64) (n i64)) -> i64
+  (if (null ks) n (count (cdr ks) name user kind (if (case kind (0 (own (car ks) name)) (1 (unknown-of (car ks) name user)) (else (equal (know-made-by (car ks)) ""))) (fx+ n 1) n))))
+(def- all-are ((ks (list Know)) (ops (list off/OutboxOp)) (name str) (user i64) (kind i64)) -> bool
+  (or (null ops) (let ((k (find ks (off/outboxop-body (car ops))))) (and (not (null k)) (case kind (0 (own k name)) (1 (unknown-of k name user)) (else (equal (know-made-by k) ""))) (all-are ks (cdr ops) name user kind)))))
+(def- wrong-for ((w World) (i i64)) -> str
+  (if (fx= i 7) ""
+    (let* ((p (who i)) (name (car p)) (user (cdr p)) (s (snap (world-x w))) (ks (world-ks w)) (a (off/offline-sendable-ops s name user)) (b (off/offline-held-ops s name user)) (na (count ks name user 0 0)) (nb (count ks name user 1 0)))
+      (cond
+        ((not (all-are ks a name user 0)) "an operation is sent for somebody else") ((not (all-are ks b name user 1)) "an operation is shown to somebody else")
+        ((not (fx= (len a) na)) "an operation of the own ones isn't given out") ((not (fx= (len b) nb)) "an unknown operation isn't shown")
+        ((not (fx= (off/offline-others-count s name user) (fx- (len ks) (fx+ na nb)))) "others are counted wrong") (t (wrong-for w (fx+ i 1)))))))
+(def- unsent ((ops (list off/OutboxOp)) (n i64)) -> i64 (if (null ops) n (unsent (cdr ops) (if (off/outboxop-synced (car ops)) n (fx+ n 1)))))
+(def- wrong ((w World)) -> str
+  (let* ((s (snap (world-x w))) (ks (world-ks w)) (p (off/offline-pending-ops s)))
+    (cond ((not (fx= (unsent (off/offline-all-ops s) 0) (len ks))) "an operation is lost, or there is one too many") ((not (and (all-are ks p "" 0 2) (fx= (len p) (count ks "" 0 2 0)))) "offline-pending-ops gives an operation with an owner, or not all without one") (t (wrong-for w 0)))))
+
+;; Any unsent operation, whoever made it.
+(def- (nth-of a) ((xs (list a)) (i i64)) -> a (if (fx= i 0) (car xs) (nth-of (cdr xs) (fx- i 1))))
+(def- only-unsent ((ops (list off/OutboxOp))) -> (list off/OutboxOp)
+  (cond
+    ((null ops) nil)
+    ((off/outboxop-synced (car ops)) (only-unsent (cdr ops)))
+    (t (cons (car ops) (only-unsent (cdr ops))))))
+(def- some-op ((w World) (s i64)) -> (? off/OutboxOp) (let ((ops (only-unsent (off/offline-all-ops (snap (world-x w)))))) (if (null ops) nil (nth-of ops (pick s (len ops))))))
+(def- body-of ((n i64)) -> str (cat "b" (str n)))
+(def- queue ((w World) (s i64)) -> World
+  (let* ((p (who (pick s 7))) (n (fx+ (world-n w) 1)) (b (body-of n)))
+    (match (off/offline-enqueue-op-for (world-x w) (car p) "dev-1" "comment" 7 (cdr p) 0 b "")
+      ((res/Ok r) (if (or (not (valid (car p))) (fx>= (count (world-ks w) (car p) 0 0 0) 256) (fx>= (len (world-ks w)) 1024)) (error "queued against the rules") (make-world (car r) (cons (make-know b (car p) (cdr p)) (world-ks w)) n)))
+      ((res/Err _) (if (or (not (valid (car p))) (fx>= (count (world-ks w) (car p) 0 0 0) 256) (fx>= (len (world-ks w)) 1024)) w (error "refused though there is room"))))))
+(def- old-queue ((w World) (s i64)) -> World
+  (let* ((n (fx+ (world-n w) 1)) (b (body-of n)) (u (fx+ 7 (pick s 3)))) (make-world (car (must (off/offline-enqueue-op (world-x w) "dev-1" "comment" 7 u 0 b ""))) (cons (make-know b "" u) (world-ks w)) n)))
+(def- claim ((w World) (s i64)) -> World
+  (let ((o (some-op w s)) (p (who (pick (next s) 7))))
+    (if (null o) w
+      (let* ((k (known (world-ks w) (off/outboxop-body o))) (may (or (own k (car p)) (unknown-of k (car p) (cdr p)))))
+        (match (off/offline-claim-op (world-x w) (off/outboxop-op-id o) (car p) (cdr p))
+          ((res/Ok x) (if may (make-world x (cons (make-know (know-body k) (car p) (know-user k)) (drop (world-ks w) (know-body k))) (world-n w)) (error "claimed what isn't his")))
+          ((res/Err e) (if may (error (cat "a claim was refused: " (dbt/db-err-msg e))) w)))))))
+(def- discard ((w World) (s i64)) -> World
+  (let ((o (some-op w s)) (p (who (pick (next s) 7))))
+    (if (null o) w
+      (let* ((k (known (world-ks w) (off/outboxop-body o))) (may (or (own k (car p)) (unknown-of k (car p) (cdr p)))))
+        (match (off/offline-discard-op (world-x w) (off/outboxop-op-id o) (car p) (cdr p))
+          ((res/Ok x) (if may (make-world x (drop (world-ks w) (know-body k)) (world-n w)) (error "discarded what isn't his")))
+          ((res/Err e) (if may (error (cat "a discard was refused: " (dbt/db-err-msg e))) w)))))))
+(def- restart ((w World)) -> World (let* ((text (off/offline-export-json (snap (world-x w)))) (x (must (off/offline-hydrate-json (fresh) text)))) (if (equal (off/offline-export-json (snap x)) text) (world-with-x w x) (error "another text after a cold start"))))
+(def- ack ((w World) (s i64)) -> World (let ((o (some-op w s))) (if (null o) w (make-world (must (off/offline-mark-acked (world-x w) (off/outboxop-op-id o))) (drop (world-ks w) (off/outboxop-body o)) (world-n w)))))
+(def- keep ((ks (list Know)) (name str) (user i64) (operator bool)) -> (list Know)
+  (cond ((null ks) nil) ((if operator (or (own (car ks) name) (unknown-of (car ks) name user)) (not (own (car ks) name))) (cons (car ks) (keep (cdr ks) name user operator))) (t (keep (cdr ks) name user operator))))
+(def- sign-out ((w World) (s i64)) -> World (let ((p (who (pick s 7)))) (make-world (must (off/offline-clear-owner (world-x w) (car p))) (keep (world-ks w) (car p) (cdr p) nil) (world-n w))))
+(def- operator ((w World) (s i64)) -> World
+  (let* ((p (who (pick s 7))) (r (must (off/offline-remove-others (world-x w) (car p) (cdr p)))) (ks (keep (world-ks w) (car p) (cdr p) t))) (if (fx= (len (cdr r)) (fx- (len (world-ks w)) (len ks))) (make-world (car r) ks (world-n w)) (error "an operator gets another number"))))
+
+(def- call-of ((s i64)) -> i64 (let ((r (pick s 100))) (cond ((fx< r 28) 0) ((fx< r 40) 1) ((fx< r 66) 2) ((fx< r 76) 3) ((fx< r 90) 4) ((fx< r 96) 5) ((fx< r 98) 6) (t 7))))
+(def- call-name ((c i64)) -> str (case c (0 "enqueue-op-for") (1 "enqueue-op") (2 "claim") (3 "discard") (4 "export and hydrate") (5 "mark-acked") (6 "clear-owner") (else "remove-others")))
+(def- do ((w World) (c i64) (s i64)) -> World (case c (0 (queue w s)) (1 (old-queue w s)) (2 (claim w s)) (3 (discard w s)) (4 (restart w)) (5 (ack w s)) (6 (sign-out w s)) (else (operator w s))))
+(def- steps ((w World) (run i64) (i i64) (n i64) (s i64)) -> bool
+  (if (fx= i n) t
+    (let* ((c (call-of s)) (w2 (do w c (next s))) (e (wrong w2)))
+      (if (equal e "") (steps w2 run (fx+ i 1) n (next (next s))) (error (cat "offline_owner_prop: run " (str run) ", step " (str i) ", " (call-name c) ": " e))))))
+
+;; A random snapshot of n operations as a text, with all three kinds of owners, and two forms of broken ones.
+(def- maker ((s i64)) -> str (case (pick s 7) (0 "ann#1") (1 "bob#2") (2 "eve#3") (3 "!") (4 "ann#1") (else "")))
+(def- op-text ((n i64) (user i64)) -> str (cat "[" (str n) ",\"dev-1:" (str n) ":comment:7\",\"comment\",7," (str user) ",0,\"" (body-of n) "\",false]"))
+(def- texts ((i i64) (n i64) (s i64) (ops (list str)) (owners (list str)) (ks (list Know))) -> World
+  (if (fx> i n)
+    (make-world (must (off/offline-hydrate-json (fresh) (cat "{\"v\":1,\"channel\":\"feed\",\"last_seq\":100,\"needs_resync\":false,\"next_client_seq\":" (str (fx+ n 1)) ",\"owners\":[" (bytes-concat (reverse owners)) "],\"outbox\":[" (bytes-concat (reverse ops)) "]}"))) ks n)
+    (let* ((m (maker s)) (user (fx+ 7 (pick (next s) 2))) (o (cond ((equal m "") "") ((equal m "!") (if (fx= (pick (next (next s)) 2) 0) (cat "[" (str i) ",\"616e6e2331\",\"broken\"]") (cat "[" (str i) ",\"" (long-name) "\"]"))) (t (cat "[" (str i) ",\"" m "\"]")))))
+      (texts (fx+ i 1) n (next (next (next s))) (cons (op-text i user) (if (null ops) ops (cons "," ops))) (if (equal o "") owners (cons o (if (null owners) owners (cons "," owners)))) (cons (make-know (body-of i) m user) ks)))))
+;; 1024 operations of unknown accounts: the limit of all, as an app from before owners can have reached it.
+(def- full ((i i64) (x st/DbTxn) (ks (list Know))) -> World
+  (if (fx> i 1024) (make-world x ks 1024) (full (fx+ i 1) (car (must (off/offline-enqueue-op x "dev-1" "comment" 7 (fx+ 7 (fxmod i 2)) 0 (body-of i) ""))) (cons (make-know (body-of i) "" (fx+ 7 (fxmod i 2))) ks))))
+(def- runs ((i i64) (n i64) (s i64)) -> bool
+  (if (fx> i n) t
+    (let* ((w (texts 1 (pick s 30) (next s) nil nil nil)) (e (wrong w)))
+      (if (not (equal e "")) (error (cat "offline_owner_prop: run " (str i) ", start: " e)) (and (steps w i 0 40 (next s)) (runs (fx+ i 1) n (next (fx+ s i))))))))
+
+(def main () -> i64 (!io !try) (if (and (runs 1 400 20261229) (steps (full 1 (fresh) nil) 0 0 12 77)) (progn (print "PASS test_touch_offline_owner_prop") 0) 1))

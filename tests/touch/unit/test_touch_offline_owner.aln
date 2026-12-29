@@ -1,0 +1,159 @@
+;;; tests/touch/unit/test_touch_offline_owner.aln -- Whose changes touch.offline_sync gives out for sending, and that a reload keeps them.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import touch.offline_sync :as off)
+(import touch.account :as ac)
+
+(def- check ((ok bool) (label str)) -> i64 !try (if ok 1 (error (cat "offline_owner: " label))))
+(def- (must a) ((r (res/Result a dbt/DbErr))) -> a (match r ((res/Ok v) v) ((res/Err e) (error (dbt/db-err-msg e)))))
+(def- (why a) ((r (res/Result a dbt/DbErr))) -> str (match r ((res/Ok _) "") ((res/Err e) (dbt/db-err-msg e))))
+(def- has-text ((s str) (x str)) -> bool (fx>= (string-find s x 0) 0))
+(def- blank () -> st/DbTxn (st/db-txn-begin (st/db-empty-snap "offline-owner-00") 0 0))
+(def- fresh () -> st/DbTxn (must (off/offline-init-tables (blank) "feed" 100)))
+(def- snap ((x st/DbTxn)) -> st/DbSnap (st/dbtxn-staging-snap x))
+
+(def- add ((x st/DbTxn) (owner str) (user i64) (body str)) -> st/DbTxn (car (must (off/offline-enqueue-op-for x owner "dev-1" "comment" 7 user 0 body ""))))
+(def- old-add ((x st/DbTxn) (user i64) (body str)) -> st/DbTxn (car (must (off/offline-enqueue-op x "dev-1" "comment" 7 user 0 body ""))))
+;; "body/user" of each operation.
+(def- text ((ops (list off/OutboxOp)) (acc str)) -> str
+  (if (null ops) acc (text (cdr ops) (cat acc (if (equal acc "") "" " ") (off/outboxop-body (car ops)) "/" (str (off/outboxop-user-id (car ops)))))))
+(def- sends ((x st/DbTxn) (owner str) (user i64)) -> str (text (off/offline-sendable-ops (snap x) owner user) ""))
+;; What the app may show to the user, and the number of the others.
+(def- held ((x st/DbTxn) (owner str) (user i64)) -> str (cat (text (off/offline-held-ops (snap x) owner user) "") "+" (str (off/offline-others-count (snap x) owner user))))
+(def- op ((x st/DbTxn) (body str)) -> str (op-loop (off/offline-all-ops (snap x)) body))
+(def- op-loop ((ops (list off/OutboxOp)) (body str)) -> str (cond ((null ops) "none") ((equal (off/outboxop-body (car ops)) body) (off/outboxop-op-id (car ops))) (t (op-loop (cdr ops) body))))
+(def- place ((x st/DbTxn)) -> str
+  (match (off/offline-get-cursor (snap x)) ((res/Some c) (cat (off/offlinecursor-channel c) "/" (str (off/offlinecursor-last-seq c)) "/" (if (off/offlinecursor-needs-resync c) "resync" "live") "/" (str (off/offlinecursor-next-client-seq c)))) ((res/None) "none")))
+(def- load ((raw str)) -> (res/Result st/DbTxn dbt/DbErr) (off/offline-hydrate-json (fresh) raw))
+(def- swap ((s str) (a str) (b str)) -> str (let ((i (string-find s a 0))) (if (fx< i 0) (error (cat "not in the text: " a)) (cat (sub s 0 i) b (sub s (fx+ i (len a)) (len s))))))
+
+;; Ann is user 7, Bob is user 8.
+(def- both () -> st/DbTxn (add (add (add (fresh) "ann#1" 7 "a1") "ann#1" 7 "a2") "bob#2" 8 "b1"))
+
+(def- owners () -> i64 !try
+  (let ((x (both)))
+    (+ (check (equal (sends x "ann#1" 7) "a1/7 a2/7") "the owner gets the own changes, in order")
+       (check (equal (sends x "bob#2" 8) "b1/8") "another account gets nothing of the first")
+       (check (equal (held x "bob#2" 8) "+2") "another account is only told how many there are")
+       (check (equal (sends x "eve#3" 7) "") "another account with the same user id, as after a restore")
+       (check (equal (sends x "ann#1" 9) "a1/9 a2/9") "the same account with a new user id")
+       (check (and (equal (sends x "" 7) "") (equal (held x "" 7) "+3")) "nobody is signed in, or the server names no account")
+       (check (has-text (why (off/offline-claim-op x (op x "a1") "bob#2" 8)) "another account") "no claim on what another account made")
+       (check (and (has-text (why (off/offline-discard-op x (op x "a1") "bob#2" 8)) "another account") (has-text (why (off/offline-discard-op x (op x "a1") "bob#2" 7)) "another account")) "no discard of what another account made")
+       (check (equal (text (off/offline-pending-ops (snap (old-add x 8 "old"))) "") "old/8") "a forgotten offline-pending-ops sends nothing that has an owner")
+       (check (has-text (why (off/offline-enqueue-op-for x "" "dev-1" "like" 1 7 1 "" "")) "owner must not be empty") "no change without an owner")
+       (let ((y (must (off/offline-clear-owner x "ann#1"))))
+         (check (and (equal (held y "bob#2" 8) "+0") (equal (sends y "bob#2" 8) "b1/8") (equal (place y) "feed/100/live/4")) "an explicit sign-out deletes the own changes only"))
+       (let ((y (must (off/offline-discard-op x (op x "a1") "ann#1" 7)))) (check (and (equal (sends y "ann#1" 7) "a2/7") (equal (owner-rows y) 2) (has-text (why (off/offline-discard-op y (op x "a1") "ann#1" 7)) "no such unsent")) "the user discards one change, and nothing of it is left"))
+       (let ((y (must (off/offline-mark-acked x (op x "a1"))))) (check (and (equal (sends y "ann#1" 7) "a2/7") (has-text (why (off/offline-discard-op y (op x "a1") "ann#1" 7)) "no such unsent")) "an acknowledged change isn't sent again and can't be discarded")))))
+(def- owner-rows ((x st/DbTxn)) -> i64 (len (st/db-snap-all-rows (snap x) (off/TOUCH-TBL-OWNER))))
+
+;; An op-id that the app gives is a repeat only with the same account and content. Everything else is an error, never a lost change.
+(def- with-id ((x st/DbTxn) (owner str) (kind str) (target i64) (value i64) (body str)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr) (off/offline-enqueue-op-for x owner "dev-1" kind target 7 value body "op-1"))
+;; The app has a table of its own under number 22, even with the same columns. It says nothing about accounts, and nothing is written to it.
+(def- wrong-key-type ((x st/DbTxn)) -> bool
+  (match (st/db-txn-create-table x (dbt/make-tableschema 22 "touch_owner" 1 "seq" (list (dbt/make-coldef "seq" 'str nil "") (dbt/make-coldef "owner" 'str nil "")) nil 'local)) ((res/Ok y) (and (has-text (more y "ann#1" "c") "belongs to the app") (equal (held y "ann#1" 7) "old/7+0"))) ((res/Err _) nil)))
+(def- app-table () -> i64 !try
+  (let* ((sc (dbt/make-tableschema 22 "notes" 1 "seq" (list (dbt/make-coldef "seq" 'i64 nil "") (dbt/make-coldef "owner" 'str nil "")) nil 'local)) (x0 (old-add (fresh) 7 "old")) (x (must (st/db-txn-put (must (st/db-txn-create-table x0 sc)) 22 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "ann#1"))))))
+         (owned (off/offline-export-json (snap (both)))) (y0 (must (st/db-txn-create-table (fresh) sc))) (gone (must (off/offline-discard-op x (op x "old") "ann#1" 7)))
+         (ours (lambda ((cols (list dbt/ColDef)) (v dbt/DbVal)) -> bool (let ((y (must (st/db-txn-put (must (st/db-txn-create-table x0 (dbt/make-tableschema 22 "touch_owner" 1 (dbt/coldef-name (car cols)) cols nil 'local))) 22 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) v))))))
+                 (and (equal (sends y "ann#1" 7) "") (equal (held y "ann#1" 7) "old/7+0") (has-text (more y "ann#1" "c") "belongs to the app"))))))
+    (+ (check (and (equal (sends x "ann#1" 7) "") (equal (held x "ann#1" 7) "old/7+0") (equal (text (off/offline-pending-ops (snap x)) "") "old/7")) "a table of the app names no account")
+       (check (and (has-text (why (off/offline-enqueue-op-for x "bob#2" "dev-1" "like" 1 8 1 "" "")) "belongs to the app") (has-text (why (off/offline-claim-op x (op x "old") "ann#1" 7)) "belongs to the app") (has-text (why (off/offline-hydrate-json y0 owned)) "belongs to the app")) "a table of the app isn't used for accounts")
+       (check (and (= (len (st/db-snap-all-rows (snap gone) 22)) 1) (equal (text (off/offline-all-ops (snap gone)) "") "")) "a discard leaves the table of the app alone")
+       (check (and (funcall ours (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "owner" 'str nil "")) (dbt/DbText "ann#1")) (funcall ours (list (dbt/make-coldef "seq" 'i64 nil "") (dbt/make-coldef "name" 'str nil "")) (dbt/DbText "ann#1"))
+         (funcall ours (list (dbt/make-coldef "seq" 'i64 nil "") (dbt/make-coldef "owner" 'i64 nil "")) (dbt/DbInt 5)) (wrong-key-type x0)) "a table of the app with our name but other columns: the same")
+       (check (equal (text (off/offline-pending-ops (snap (old-add x 7 "more"))) "") "old/7 more/7") "an app that names no account can have the table"))))
+
+;; The caps: 256 operations and 256 KiB for each account, four times as many in all.
+(def- fill ((x st/DbTxn) (owner str) (user i64) (n i64)) -> st/DbTxn (if (= n 0) x (fill (add x owner user "b") owner user (- n 1))))
+(def- more ((x st/DbTxn) (owner str) (body str)) -> str (why (off/offline-enqueue-op-for x owner "dev-1" "comment" 7 7 0 body "")))
+(def- doubled ((s str) (n i64)) -> str (if (= n 0) s (doubled (cat s s) (- n 1))))
+(def- old-fill ((x st/DbTxn) (n i64)) -> st/DbTxn (if (= n 0) x (old-fill (old-add x 9 "b") (- n 1))))
+(def- caps () -> i64 !try
+  (let* ((a (fill (fresh) "ann#1" 7 256)) (one (must (off/offline-discard-op a (op a "b") "ann#1" 7))) (full (old-fill a 768)) (r (must (off/offline-remove-others full "bob#2" 8))) (id (len "dev-1:1:comment:7")) (k256 (doubled "x" 18)) (big (add (fresh) "ann#1" 7 (sub k256 0 (- 262143 id)))) (unk (old-add a 7 "old")) (kb (- 262144 id)) (four (add (add (add (add (fresh) "ann#1" 7 (sub k256 0 kb)) "bob#2" 7 (sub k256 0 kb)) "cid#3" 7 (sub k256 0 kb)) "dan#4" 7 (sub k256 0 (- kb 20)))))
+    (+ (check (and (has-text (more a "ann#1" "c") "too many unsent operations of this account") (equal (more a "bob#2" "c") "") (equal (more one "ann#1" "c") "")) "256 operations of one account, and room for another")
+       (check (and (has-text (more full "bob#2" "c") "full of unsent operations of other accounts") (= (off/offline-others-count (snap full) "bob#2" 8) 1024)) "four times as many in all")
+       (check (and (= (len (cdr r)) 1024) (equal (ac/owner-text (car (car (cdr r)))) "ann#1") (equal (more (car r) "bob#2" "c") "") (= (off/offline-others-count (snap (car r)) "bob#2" 8) 0) (= (owner-rows (car r)) 0)) "an operator takes them out, with the accounts, and there is room")
+       (check (and (has-text (more big "ann#1" "c") "too many unsent operations of this account") (has-text (why (off/offline-enqueue-op-for (fresh) "ann#1" "dev-1" "comment" 7 7 0 (sub k256 0 (- 262145 id)) "")) "too many unsent") (equal (more (fresh) "ann#1" (sub k256 0 (- 262144 id))) "")) "256 KiB of one account")
+       (check (and (has-text (more four "eve#5" "1234") "full of unsent operations of other accounts") (equal (more four "eve#5" "123") "")) "four times 256 KiB in all")
+       (check (let ((c (must (off/offline-claim-op unk (op unk "old") "ann#1" 7)))) (and (= (len (off/offline-sendable-ops (snap c) "ann#1" 7)) 257) (has-text (more c "ann#1" "c") "too many unsent operations of this account") (equal (more c "bob#2" "c") "") (= (len (off/offline-sendable-ops (snap (must (load (off/offline-export-json (snap c))))) "ann#1" 7)) 257))) "a claim needs no room in the account")
+       (check (let* ((all (old-fill (fresh) 1024)) (c (must (off/offline-claim-op all (op all "b") "ann#1" 9)))) (and (= (len (off/offline-sendable-ops (snap c) "ann#1" 9)) 1) (= (len (off/offline-held-ops (snap c) "ann#1" 9)) 1023) (has-text (more c "ann#1" "c") "full of unsent"))) "a claim needs no room among 1024 operations")
+       (check (let* ((b (sub k256 0 kb)) (all (old-add (old-add (old-add (old-add (fresh) 9 b) 9 b) 9 b) 9 b)) (c (must (off/offline-claim-op all (op all b) "ann#1" 9)))) (and (= (len (off/offline-sendable-ops (snap c) "ann#1" 9)) 1) (has-text (more c "bob#2" "") "full of unsent"))) "nor among four times 256 KiB")
+       (check (equal (sends (must (off/offline-claim-op a (op a "b") "ann#1" 7)) "ann#1" 7) (sends a "ann#1" 7)) "a claim of the own operation needs none")
+       (check (and (has-text (more (fresh) (sub k256 0 257) "c") "longer than 256") (equal (more (fresh) (sub k256 0 256) "c") "")) "the longest account name")
+       (check (= (len (off/offline-pending-ops (snap (old-fill (fresh) 300)))) 300) "without an account there is no cap, as before"))))
+
+;; What an operator takes out: not the own operations, and not those that the user can still claim.
+(def- operator () -> i64 !try
+  (let* ((x (old-add (old-add (both) 8 "mine") 9 "else")) (r (must (off/offline-remove-others x "bob#2" 8))) (out (cdr r)))
+    (+ (check (and (equal (held (car r) "bob#2" 8) "mine/8+0") (equal (sends (car r) "bob#2" 8) "b1/8")) "what the user made or can claim stays")
+       (check (and (= (len out) 3) (equal (ac/owner-text (car (car out))) "ann#1") (equal (off/outboxop-body (cdr (car out))) "a1") (ac/owner-nobody-p (car (car (cdr (cdr out))))) (equal (off/outboxop-body (cdr (car (cdr (cdr out))))) "else")) "the operator gets the others with their accounts")
+       (check (= (len (cdr (must (off/offline-remove-others x "" 8)))) 5) "without a sign-in everything counts as of others"))))
+
+;; Names by bytes: 1 to 256 of them and UTF-8. The JSON text would turn the byte 255 into the character of that number, another name.
+(def- raw ((b i64) (n i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))
+(def- names () -> i64 !try
+  (let* ((x (both)) (bad (raw 255 1)) (like (cat (raw 195 1) (raw 191 1))) (long (raw 97 257)) (o (op x "a1")) (text (off/offline-export-json (snap x))) (l (must (load (swap text "[3,\"bob#2\"]" (cat "[3,\"" long "\"]"))))) (l2 (must (load (off/offline-export-json (snap l)))))
+         (u (add x like 7 "u")) (again (must (load (off/offline-export-json (snap u)))))
+         (refused (lambda ((n str)) -> bool (and (has-text (more x n "c") "other than UTF-8") (has-text (why (off/offline-claim-op x o n 7)) "other than UTF-8") (has-text (why (off/offline-discard-op x o n 7)) "other than UTF-8") (equal (sends (old-add x 7 "old") n 7) "") (equal (held (old-add x 7 "old") n 7) "+4")
+                    (= (len (off/offline-all-ops (snap (must (off/offline-clear-owner x n))))) 3) (= (len (cdr (must (off/offline-remove-others x n 7)))) 3)))))
+    (+ (check (and (funcall refused bad) (funcall refused (raw 200 16)) (funcall refused (raw 255 200)) (funcall refused long) (funcall refused "")) "a name that breaks the rule: queuing is an error, and elsewhere it is none")
+       (check (and (equal (sends u like 7) "u/7") (equal (sends again like 7) "u/7") (equal (sends again bad 7) "") (equal (off/offline-export-json (snap again)) (off/offline-export-json (snap u)))) "a name of other characters is the same after a cold start")
+       (check (and (equal (sends l "ann#1" 7) "a1/7 a2/7") (equal (sends l long 8) "") (equal (held l "bob#2" 8) "+3") (equal (held l "eve#3" 8) "+3")) "a stored name that breaks the rule costs only its own operation, and nobody sees or sends that one")
+       (check (equal (off/offline-export-json (snap l2)) (off/offline-export-json (snap l))) "it is still there after the next start")
+       ;; The byte 255 in the table itself, as another version could have written it. JSON has no such byte, so the text says "broken".
+       (check (let* ((w (must (st/db-txn-put x 22 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText bad)))))) (t1 (off/offline-export-json (snap w))) (w2 (must (load t1))) (w3 (must (load (off/offline-export-json (snap w2))))) (fits (must (load (swap t1 "\"ff\"" "\"616e6e2331\"")))) (fits2 (must (load (off/offline-export-json (snap fits))))))
+                (and (has-text t1 "[1,\"ff\",\"broken\"]") (equal (off/offline-export-json (snap w3)) t1) (equal (sends w like 7) "") (equal (sends w2 like 7) "") (equal (sends w3 like 7) "") (equal (sends w3 bad 7) "") (equal (sends w3 "ann#1" 7) "a2/7") (equal (held w3 "bob#2" 8) "+2") (equal (sends fits "ann#1" 7) "a2/7") (equal (sends fits2 "ann#1" 7) "a2/7") (equal (held fits2 "ann#1" 7) "+2"))) "a broken owner is still broken after an export and an import, whatever its bytes are")
+       (check (and (= (len (cdr (must (off/offline-remove-others l long 8)))) 3) (= (len (off/offline-all-ops (snap (must (off/offline-clear-owner l long))))) 3)) "a sign-in or a sign-out with that very name is one without a name"))))
+
+(def- repeats () -> i64 !try
+  (let* ((x (car (must (with-id (fresh) "ann#1" "comment" 7 0 "a1")))) (same (must (with-id x "ann#1" "comment" 7 0 "a1"))) (used "used by another operation")
+         (old (car (must (off/offline-enqueue-op (fresh) "dev-1" "comment" 7 7 0 "a1" "op-1")))))
+    (+ (check (and (not (cdr same)) (equal (sends (car same) "ann#1" 7) "a1/7") (equal (place (car same)) "feed/100/live/2")) "a repeat is queued once")
+       (check (has-text (why (with-id x "bob#2" "comment" 7 0 "a1")) used) "the op-id of another account")
+       (check (has-text (why (with-id old "ann#1" "comment" 7 0 "a1")) used) "the op-id of an unknown account")
+       (check (and (has-text (why (with-id x "ann#1" "comment" 7 0 "a2")) used) (has-text (why (with-id x "ann#1" "like" 7 0 "a1")) used) (has-text (why (with-id x "ann#1" "comment" 8 0 "a1")) used) (has-text (why (with-id x "ann#1" "comment" 7 1 "a1")) used)) "the op-id of another change"))))
+
+;; Operations from before, and local tables from before.
+(def- unknown () -> i64 !try
+  (let* ((x (old-add (fresh) 7 "old")) (c (must (off/offline-claim-op x (op x "old") "ann#1" 7)))
+         (t1 (must (st/db-txn-create-table (blank) (off/offline-outbox-schema)))) (t2 (must (st/db-txn-create-table t1 (off/offline-cursor-schema)))) (before (old-add (must (off/offline-put-cursor t2 (off/make-offlinecursor "feed" 100 nil 1))) 7 "old")))
+    (+ (check (and (equal (sends x "ann#1" 7) "") (equal (held x "ann#1" 7) "old/7+0")) "an unknown owner: held, even for the same user id")
+       (check (and (equal (held x "bob#2" 8) "+1") (has-text (why (off/offline-claim-op x (op x "old") "bob#2" 8)) "another account") (has-text (why (off/offline-discard-op x (op x "old") "bob#2" 8)) "another account")) "an unknown owner: another user id neither sees nor decides")
+       (check (equal (text (off/offline-all-ops (snap (must (off/offline-discard-op x (op x "old") "ann#1" 7)))) "") "") "an unknown owner: discarded by the same user id")
+       (check (and (equal (off/TOUCH-TBL-OWNER) 22) (match (st/db-table-by-id (snap x) 22) ((res/Err _) t) (_ nil))) "an app that names no account gets no new table")
+       (check (and (equal (sends x "" 7) "") (equal (held x "" 7) "+1")) "neither the change nor the sign-in names an account: held")
+       (check (equal (text (off/offline-pending-ops (snap x)) "") "old/7") "offline-pending-ops is as before")
+       (check (equal (sends c "ann#1" 7) "old/7") "the user says that it is his: sent")
+       (check (equal (held (must (off/offline-clear-owner x "")) "ann#1" 7) "old/7+0") "a sign-out without an account deletes nothing")
+       (check (has-text (why (off/offline-claim-op x (op x "old") "" 7)) "owner must not be empty") "no claim without an account")
+       (check (and (equal (sends before "ann#1" 7) "") (equal (sends (add before "ann#1" 7 "new") "ann#1" 7) "new/7")) "local tables from before get the new one when it is needed"))))
+
+;; A reload saves the place and keeps the changes.
+(def- reload () -> i64 !try
+  (let* ((x (both)) (y (must (off/offline-save-place x "feed" 60))) (z (add y "ann#1" 7 "a3")))
+    (+ (check (equal (place y) "feed/60/live/4") "the place after a reload, also a lower one")
+       (check (equal (sends z "ann#1" 7) "a1/7 a2/7 a3/7") "no change is lost by the next one")
+       (check (has-text (why (off/offline-put-cursor x (off/make-offlinecursor "feed" 60 nil 1))) "must not go back") "a lower next-client-seq is refused")
+       (check (equal (why (off/offline-put-cursor x (off/make-offlinecursor "feed" 60 t 4))) "") "the same one is taken"))))
+
+;; The saved form. The first text is from the version before owners.
+(def- saved () -> i64 !try
+  (let* ((v1 "{\"v\":1,\"channel\":\"feed\",\"last_seq\":100,\"needs_resync\":false,\"next_client_seq\":2,\"outbox\":[[1,\"dev-1:1:comment:7\",\"comment\",7,1,0,\"one\",false]]}")
+         (old (must (load v1))) (raw (off/offline-export-json (snap (both)))) (y (must (load raw))))
+    (+ (check (and (equal (held old "ann#1" 1) "one/1+0") (equal (held old "ann#1" 7) "+1") (equal (place old) "feed/100/live/2")) "a saved state from before: held for the user to decide")
+       (check (equal (off/offline-export-json (snap old)) v1) "without owners the saved text is the same as before")
+       (check (and (equal (sends y "ann#1" 7) "a1/7 a2/7") (equal (held y "ann#1" 7) "+1") (equal (off/offline-export-json (snap y)) raw)) "owners survive a cold start")
+       (check (has-text raw "\"owners\":[[1,\"ann#1\"],[2,\"ann#1\"],[3,\"bob#2\"]]") "the form of the owners")
+       (check (and (has-text (why (load (swap raw "[2,\"ann#1\"]" "[1,\"\"]"))) "malformed owner") (has-text (why (load (swap raw "[1,\"ann#1\"],[2" "[1,\"\"],[1"))) "malformed owner") (has-text (why (load (swap raw "[3,\"bob#2\"]" "[3,\"62\",\"other\"]"))) "malformed owner")) "an owner twice, also when one is empty, and a third value that isn't known")
+       (check (has-text (why (load (swap v1 "dev-1:1:comment:7" ""))) "invalid outbox fields") "an operation without an op-id")
+       (check (has-text (why (load (swap raw "[3,\"bob#2\"]" "[9,\"bob#2\"]"))) "malformed owner") "an owner of no operation")
+       (check (has-text (why (load (swap raw "[3,\"bob#2\"]" "[2,\"bob#2\"]"))) "malformed owner") "two owners of one operation")
+       (check (let ((x (must (load (swap raw "[3,\"bob#2\"]" "[3,\"\"]"))))) (and (equal (sends x "ann#1" 7) "a1/7 a2/7") (equal (held x "bob#2" 8) "b1/8+2") (equal (sends x "bob#2" 8) ""))) "an empty owner: nobody knows the account of this one")
+       (check (has-text (why (load (swap raw "[3,\"bob#2\"]" "[3]"))) "malformed owner") "an owner without a name")
+       (check (has-text (why (load (swap raw "[[1,\"ann#1\"],[2,\"ann#1\"],[3,\"bob#2\"]]" "7"))) "owners must be array") "owners of another type"))))
+
+(def main () -> i64 (!io !try) (let ((n (+ (owners) (names) (repeats) (app-table) (caps) (operator) (unknown) (reload) (saved)))) (print (cat "PASS test_touch_offline_owner " (str n) " checks")) 0))

@@ -1,0 +1,316 @@
+;;; tests/mvc/sync/mvc_sync_outbox_test.aln -- The changes of an offline client: none is lost when a session ends, and none is sent for another account.
+;;; A failed check raises its name; main returns 42.
+;;; Run with: build/alien --strict-types --caps none -O2 --lib-dir lib --file tests/mvc/sync/mvc_sync_outbox_test.aln --run main
+
+(import result :as res)
+(import mvc.sync :as sy)
+(import touch.account :as ac)
+
+(def- chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
+(def- all-ok ((oks (list bool))) -> bool (or (null oks) (and (car oks) (all-ok (cdr oks)))))
+(def- (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+(def- (why a) ((r (res/Result a str))) -> str (match r ((res/Ok _) "") ((res/Err e) e)))
+(def- has-text ((s str) (x str)) -> bool (fx>= (string-find s x 0) 0))
+
+;; A change with this key by the user that ob belongs to. The key is also its content, unless there is another text.
+(def- add ((ob sy/SyncOutbox) (k str)) -> sy/SyncOutbox (must (try-add ob k)))
+(def- try-add ((ob sy/SyncOutbox) (k str)) -> (res/Result sy/SyncOutbox str) (try-text ob k k))
+(def- add-text ((ob sy/SyncOutbox) (k str) (text str)) -> sy/SyncOutbox (must (try-text ob k text)))
+(def- try-text ((ob sy/SyncOutbox) (k str) (text str)) -> (res/Result sy/SyncOutbox str)
+  (sy/sync-outbox-enqueue ob (sy/make-pendingmutation (sy/syncoutbox-principal-id ob) (sy/syncoutbox-session-gen ob) k (cat "h-" text) "note" 'put 3 1 (cat "{\"txt\":\"" text "\"}") 100)))
+
+;; "key/principal/session" of each change, so a change under the wrong account or session shows.
+(def- keys ((ms (list sy/PendingMutation)) (acc str)) -> str
+  (if (null ms) acc
+    (let ((m (car ms))) (keys (cdr ms) (cat acc (if (equal acc "") "" " ") (sy/pendingmutation-idem-key m) "/" (str (sy/pendingmutation-principal-id m)) "/" (str (sy/pendingmutation-session-gen m)))))))
+(def- sends ((ob sy/SyncOutbox)) -> str (keys (sy/syncoutbox-pending ob) ""))
+(def- holds ((hs (list sy/HeldMutation)) (acc str)) -> str
+  (if (null hs) acc
+    (let ((h (car hs))) (holds (cdr hs) (cat acc (if (equal acc "") "" " ") (ac/owner-text (sy/heldmutation-owner h)) ":" (str (sy/heldmutation-reason h)) ":" (sy/pendingmutation-payload-json (sy/heldmutation-mutation h)))))))
+(def- held ((ob sy/SyncOutbox)) -> str (holds (sy/syncoutbox-held ob) ""))
+;; What the app may show to the user, and the number of the others.
+(def- shown ((ob sy/SyncOutbox)) -> str (cat (holds (sy/sync-outbox-user-held ob) "") " +" (str (sy/sync-outbox-others-count ob))))
+;; The first held change with this text, whoever made it.
+(def- with-text ((hs (list sy/HeldMutation)) (text str)) -> sy/HeldMutation
+  (cond ((null hs) (error (cat "not held: " text))) ((has-text (sy/pendingmutation-payload-json (sy/heldmutation-mutation (car hs))) text) (car hs)) (t (with-text (cdr hs) text))))
+(def- claim ((ob sy/SyncOutbox) (text str)) -> (res/Result sy/SyncOutbox str) (sy/sync-outbox-claim ob (with-text (sy/syncoutbox-held ob) text)))
+(def- discard ((ob sy/SyncOutbox) (text str)) -> (res/Result sy/SyncOutbox str) (sy/sync-outbox-discard-held ob (with-text (sy/syncoutbox-held ob) text)))
+(def- reject ((ob sy/SyncOutbox) (k str)) -> sy/SyncOutbox (sy/sync-outbox-quarantine ob (sy/syncoutbox-session-gen ob) k 409 (cat "no " k)))
+
+;; What the app stores, and the outbox of the next start.
+(def- saved ((ob sy/SyncOutbox)) -> str (must (sy/sync-outbox-save ob)))
+(def- restart ((ob sy/SyncOutbox)) -> sy/SyncOutbox (loaded-with (saved ob) (zeros)))
+(def- zeros () -> str (bytes-from-tvec (u8-vec-make 8 0) 0 8))
+(def- loaded-with ((text str) (random str)) -> sy/SyncOutbox (must (sy/sync-outbox-load text random)))
+(def- find ((s str) (x str) (i i64)) -> i64 (let ((k (string-find s x i))) (if (fx< k 0) (error (cat "not in the text: " x)) k)))
+(def- swap ((s str) (a str) (b str)) -> str (let ((i (find s a 0))) (cat (sub s 0 i) b (sub s (fx+ i (len a)) (len s)))))
+;; The text of ob with the held changes of other in front of its own.
+(def- held-part ((s str)) -> str (let ((i (fx+ (find s "\"held\":[" 0) 8))) (sub s i (find s "],\"rejected\"" i))))
+(def- waiting-part ((s str)) -> str (let ((i (fx+ (find s "\"waiting\":[" 0) 11))) (sub s i (find s "],\"held\"" i))))
+(def- plus-held ((ob sy/SyncOutbox) (other sy/SyncOutbox)) -> str
+  (let ((h (held-part (saved other)))) (swap (saved ob) "\"held\":[" (cat "\"held\":[" h (if (equal (held-part (saved ob)) "") "" ",")))))
+(def- load-why ((text str)) -> str (why (sy/sync-outbox-load text (zeros))))
+
+(def- cur () -> sy/SyncCursor (must (sy/sync-cursor-init "feed" 1 100)))
+;; The session of the user has ended.
+(def- ended ((ob sy/SyncOutbox)) -> sy/SyncOutbox (car (sy/sync-client-suspend ob (cur) (sy/syncoutbox-session-gen ob))))
+;; Ann, user 7, made two changes.
+(def- ann () -> sy/SyncOutbox (add (add (must (sy/sync-outbox-set-owner (sy/sync-outbox-new 7 1) "ann#1")) "ann-0001") "ann-0002"))
+
+(def- same-user () -> bool
+  (let* ((e (ended (ann))) (e2 (add e "ann-0003")) (back (sy/sync-outbox-resume e2 7 "ann#1")) (moved (sy/sync-outbox-resume e 9 "ann#1")) (pr (sy/sync-client-suspend (ann) (cur) 1)) (stale (sy/sync-client-suspend (ann) (cur) 5)))
+    (all-ok (list
+      (chk "a session that has ended: nothing is sent" (equal (sends e) ""))
+      (chk "a session that has ended: the changes are still there" (equal (keys (sy/syncoutbox-waiting e) "") "ann-0001/7/1 ann-0002/7/1"))
+      (chk "a session that has ended: the cursor needs a new sign-in" (match (sy/synccursor-state (cdr pr)) ((sy/SyncRevoked) t) (_ nil)))
+      (chk "a session that has ended: old callbacks are fenced" (and (not (sy/sync-callback-valid-p e 1)) (equal (keys (sy/syncoutbox-waiting (sy/sync-outbox-ack e 1 "ann-0001")) "") "ann-0001/7/1 ann-0002/7/1")))
+      (chk "a late 401 of an old session changes nothing" (and (sy/syncoutbox-active (car stale)) (equal (sends (car stale)) "ann-0001/7/1 ann-0002/7/1")))
+      (chk "the same user signs in: all changes, in order" (equal (sends back) "ann-0001/7/3 ann-0002/7/3 ann-0003/7/3"))
+      (chk "the server can tell a change that it has applied already: the same key, hash, version and content"
+        (let ((m (car (sy/syncoutbox-pending back))))
+          (and (equal (sy/pendingmutation-idem-key m) "ann-0001") (equal (sy/pendingmutation-body-hash m) "h-ann-0001") (fx= (sy/pendingmutation-expected-ver m) 1)
+               (equal (sy/pendingmutation-payload-json m) "{\"txt\":\"ann-0001\"}"))))
+      (chk "the same account with a new user id" (equal (sends moved) "ann-0001/9/3 ann-0002/9/3"))
+      (chk "the queue works after that" (equal (sends (add (sy/sync-outbox-ack back 3 "ann-0001") "ann-0004")) "ann-0002/7/3 ann-0003/7/3 ann-0004/7/3"))))))
+
+;; The most dangerous mistake: what Ann made is sent as Bob.
+(def- other-user () -> bool
+  (let* ((text "ann#1:other-user:{\"txt\":\"ann-0001\"} ann#1:other-user:{\"txt\":\"ann-0002\"}")
+         (bob (sy/sync-outbox-resume (ended (ann)) 8 "bob#2")) (bob2 (add bob "bob-0001")) (reused (sy/sync-outbox-resume (ended (ann)) 7 "eve#3")) (direct (sy/sync-outbox-resume (ann) 8 "bob#2"))
+         (home (sy/sync-outbox-resume (ended bob2) 7 "ann#1")) (gone (sy/sync-outbox-purge bob2 0)))
+    (all-ok (list
+      (chk "another user signs in: nothing of the first is sent" (and (equal (sends bob) "") (equal (sends bob2) "bob-0001/8/3")))
+      (chk "another user signs in: the first one's changes are held with their content" (equal (held bob2) text))
+      (chk "another account with the SAME user id, as after a restore: nothing is sent" (and (equal (sends reused) "") (equal (held reused) text)))
+      (chk "another account with the SAME user id sees none of the named changes, and can neither claim nor discard them"
+        (and (equal (shown reused) " +2") (has-text (why (claim reused "ann-0001")) "another account") (has-text (why (discard reused "ann-0001")) "another account") (equal (held (car (sy/sync-outbox-remove-others reused))) "")))
+      (chk "another user without an end of the session in between: nothing is sent" (and (equal (sends direct) "") (equal (held direct) text)))
+      (chk "another user can't claim them" (has-text (why (claim bob2 "ann-0001")) "another account"))
+      (chk "another user can't discard them" (has-text (why (discard bob2 "ann-0001")) "another account"))
+      (chk "another user is only told how many there are" (and (equal (shown bob2) " +2") (equal (shown (reject bob2 "bob-0001")) "bob#2:rejected:{\"txt\":\"bob-0001\"} +2")))
+      (chk "the first user comes back: the changes are sent again, those of the other are held"
+        (and (equal (sends home) "ann-0001/7/5 ann-0002/7/5") (equal (held home) "bob#2:other-user:{\"txt\":\"bob-0001\"}")))
+      (chk "an explicit sign-out of the other keeps the first one's changes" (and (equal (sends gone) "") (equal (held gone) text)))))))
+
+;; Nobody knows who made the changes: an outbox from the time before owners, or a server that doesn't name the account.
+(def- long ((n i64)) -> str (sub (doubled "x" 9) 0 n))
+(def- unknown-user () -> bool
+  (let* ((old (add (sy/sync-outbox-new 7 1) "old-0001")) (r (sy/sync-outbox-resume (ended old) 7 "ann#1")) (none (sy/sync-outbox-resume (ended (ann)) 7 "")) (out (ended r)) (c (must (claim r "old-0001"))) (bob (sy/sync-outbox-resume (ended old) 8 "bob#2")))
+    (all-ok (list
+      (chk "an outbox without an owner works as before" (equal (sends old) "old-0001/7/1"))
+      (chk "an unknown owner: held, even for the same user id" (and (equal (sends r) "") (equal (held r) ":unknown-user:{\"txt\":\"old-0001\"}")))
+      (chk "a sign-in without an account name: held" (and (equal (sends none) "") (has-text (held none) "ann-0001")))
+      (chk "neither the outbox nor the sign-in names an account: held" (let ((x (sy/sync-outbox-resume (ended old) 7 ""))) (and (equal (sends x) "") (has-text (held x) "old-0001"))))
+      (chk "the user says that it is his: sent" (and (equal (sends c) "old-0001/7/3") (equal (held c) "")))
+      (chk "no claim while nobody is signed in" (has-text (why (claim out "old-0001")) "nobody is signed in"))
+      (chk "an unknown owner: shown to the same user id only" (and (equal (shown r) ":unknown-user:{\"txt\":\"old-0001\"} +0") (equal (shown bob) " +1") (equal (shown none) " +2") (equal (shown (sy/sync-outbox-resume (ended old) 7 "")) " +1")))
+      (chk "an unknown owner: another user id can neither claim nor discard" (and (has-text (why (claim bob "old-0001")) "another account") (has-text (why (discard bob "old-0001")) "another account")))
+      (chk "a sign-out without an account keeps what nobody claimed" (let* ((x (sy/sync-outbox-purge (sy/sync-outbox-resume (ended old) 7 "") 0)) (y (sy/sync-outbox-purge (sy/sync-outbox-purge r 0) 0))) (and (has-text (held x) "old-0001") (has-text (held y) "old-0001"))))
+      (chk "no claim without an account" (has-text (why (claim (sy/sync-outbox-resume (ended old) 7 "") "old-0001")) "nobody is signed in"))
+      (chk "a held change goes only when the user says so" (equal (held (must (discard r "old-0001"))) ""))
+      (chk "the owner can't be changed under queued changes" (and (has-text (why (sy/sync-outbox-set-owner old "ann#1")) "queued") (has-text (why (sy/sync-outbox-set-owner (ann) "bob#2")) "owner is set")))
+      (chk "the owner can't be empty" (has-text (why (sy/sync-outbox-set-owner (sy/sync-outbox-new 7 1) "")) "must not be empty"))
+      (chk "an owner that is too long or not UTF-8 is none" (and (has-text (why (sy/sync-outbox-set-owner (sy/sync-outbox-new 7 1) (long 257))) "longer than 256") (equal (why (sy/sync-outbox-set-owner (sy/sync-outbox-new 7 1) (long 256))) "") (has-text (why (sy/sync-outbox-set-owner (sy/sync-outbox-new 7 1) (bytes-byte 255))) "UTF-8")
+        (ac/owner-nobody-p (sy/syncoutbox-owner (sy/sync-outbox-resume (ann) 7 (long 257)))) (equal (sends (sy/sync-outbox-resume (ann) 7 (long 257))) "")))
+      (chk "with held changes, naming the owner is a sign-in" (has-text (why (sy/sync-outbox-set-owner (sy/sync-outbox-purge r 7) "ann#1")) "sync-outbox-resume"))
+      (chk "with rejections, naming the owner is a sign-in too" (has-text (why (sy/sync-outbox-set-owner (reject old "old-0001") "ann#1")) "sync-outbox-resume"))))))
+
+;; Changes with the same idem-key, by several accounts. Each call must hit the one that was chosen and no other.
+(def- same-key () -> bool
+  (let* ((unknown (add-text (sy/sync-outbox-new 7 1) "key-0001" "old")) (ann (reject (add-text (sy/sync-outbox-resume (ended unknown) 7 "ann#1") "key-0001" "hers") "key-0001"))
+         (both ":unknown-user:{\"txt\":\"old\"} ann#1:rejected:{\"txt\":\"hers\"}")
+         (a (add-text (must (sy/sync-outbox-set-owner (sy/sync-outbox-new 7 1) "ann#1")) "key-0001" "hers")) (bob (reject (add-text (sy/sync-outbox-resume (ended a) 8 "bob#2") "key-0001" "his") "key-0001"))
+         (again (reject (add-text ann "key-0001" "hers") "key-0001")) (one (car (reverse (sy/syncoutbox-held again)))) (left (must (sy/sync-outbox-discard-held again one))))
+    (all-ok (list
+      (chk "same key: she sees both" (equal (shown ann) (cat both " +0")))
+      (chk "same key: claiming hers sends hers" (let ((c (must (claim ann "hers")))) (and (has-text (sy/pendingmutation-payload-json (car (sy/syncoutbox-pending c))) "hers") (equal (held c) ":unknown-user:{\"txt\":\"old\"}"))))
+      (chk "same key: discarding the unknown one keeps hers" (equal (held (must (discard ann "old"))) "ann#1:rejected:{\"txt\":\"hers\"}"))
+      (chk "same key: he discards his and hers stays" (equal (held (must (discard bob "his"))) "ann#1:other-user:{\"txt\":\"hers\"}"))
+      (chk "same key: he claims his" (let ((c (must (claim bob "his")))) (and (has-text (sy/pendingmutation-payload-json (car (sy/syncoutbox-pending c))) "his") (equal (held c) "ann#1:other-user:{\"txt\":\"hers\"}"))))
+      (chk "two equal changes: only the chosen one goes" (and (fx= (len (sy/syncoutbox-held again)) 3) (equal (held left) both)))
+      (chk "a change that is gone can't be chosen again" (and (has-text (why (sy/sync-outbox-discard-held left one)) "no such held change") (has-text (why (sy/sync-outbox-claim left one)) "no such held change")))
+      (chk "an old choice never hits a newer change" (has-text (why (sy/sync-outbox-discard-held (reject (add-text left "key-0001" "hers") "key-0001") one)) "no such held change"))
+      (chk "ids go on after a sign-in" (let ((x (reject (add (sy/sync-outbox-resume (ended ann) 7 "ann#1") "key-0002") "key-0002"))) (all-different (ids (sy/syncoutbox-held x) nil))))
+      ;; The survivor of two equal changes is saved. The choice from before the restart meant the other one.
+      (chk "an old choice hits nothing after a restart" (let* ((h1 (with-text (sy/sync-outbox-user-held ann) "hers")) (x (sy/sync-outbox-resume (restart (must (sy/sync-outbox-discard-held again h1))) 7 "ann#1")) (y (sy/sync-outbox-resume (restart ann) 7 "ann#1")))
+        (and (has-text (why (sy/sync-outbox-discard-held x h1)) "no such held change") (has-text (why (sy/sync-outbox-claim x one)) "no such held change") (has-text (why (sy/sync-outbox-discard-held y h1)) "no such held change") (equal (shown y) (cat both " +0")))))
+      ;; Both changes come from a saved text, so only the numbers tell them apart.
+      (chk "an old choice hits nothing after a second restart" (let* ((x (sy/sync-outbox-resume (restart again) 7 "ann#1")) (hs (sy/sync-outbox-user-held x)) (h (car (cdr hs))) (y (sy/sync-outbox-resume (restart (must (sy/sync-outbox-discard-held x h))) 7 "ann#1")))
+        (and (fx= (len hs) 3) (has-text (why (sy/sync-outbox-discard-held y h)) "no such held change") (fx= (len (sy/sync-outbox-user-held y)) 2))))
+      ;; The app stops without saving and loads the same text again. The random bytes keep the numbers of the two loads apart.
+      (chk "an old choice hits nothing after a second load of the same text" (let* ((s (saved ann)) (x (sy/sync-outbox-resume (loaded-with s "aaaaaaaa") 7 "ann#1")) (y (sy/sync-outbox-resume (loaded-with s "bbbbbbbb") 7 "ann#1")) (x2 (reject (add x "key-0002") "key-0002")) (y2 (reject (add y "key-0002") "key-0002")))
+        (and (has-text (why (sy/sync-outbox-discard-held y (with-text (sy/sync-outbox-user-held x) "hers"))) "no such held change") (has-text (why (sy/sync-outbox-discard-held y2 (with-text (sy/sync-outbox-user-held x2) "key-0002"))) "no such held change"))))
+      (chk "no second change with a key that is queued" (has-text (why (claim (add-text ann "key-0001" "new") "hers")) "queued already"))
+      (chk "a sign-in keeps the second change with a queued key held"
+        (let* ((x (loaded-with (plus-held (add-text (must (sy/sync-outbox-set-owner (sy/sync-outbox-new 7 1) "ann#1")) "key-0001" "one") (sy/sync-outbox-resume a 8 "bob#2")) (zeros))) (y (sy/sync-outbox-resume x 7 "ann#1")))
+          (and (fx= (len (sy/syncoutbox-pending y)) 1) (has-text (sy/pendingmutation-payload-json (car (sy/syncoutbox-pending y))) "one") (equal (held y) "ann#1:other-user:{\"txt\":\"hers\"}"))))))))
+
+(def- ids ((hs (list sy/HeldMutation)) (acc (list i64))) -> (list i64) (if (null hs) acc (ids (cdr hs) (cons (sy/heldmutation-id (car hs)) acc))))
+(def- all-different ((xs (list i64))) -> bool (or (null xs) (and (null (member (car xs) (cdr xs))) (all-different (cdr xs)))))
+
+;; A saved outbox with one value that is wrong.
+(def- wrong ((a str) (b str)) -> str (load-why (swap (saved (sy/sync-outbox-resume (reject (ann) "ann-0001") 8 "bob#2")) a b)))
+(def- wrong-values () -> bool
+  (let* ((bad "reason and owner") (t (saved (reject (ann) "ann-0001"))) (unknown (saved (sy/sync-outbox-resume (add (sy/sync-outbox-new 7 1) "old-0001") 7 ""))) (gone "a value is missing or wrong"))
+    (all-ok (list
+      (chk "control: a saved text is read" (and (equal (load-why t) "") (equal (load-why unknown) "")))
+      (chk "stored changes: the checks of enqueue" (and (has-text (wrong "\"key\":\"ann-0001\"" "\"key\":\"x\"") "invalid idem-key") (has-text (wrong "\"model\":\"note\"" "\"model\":\"../BAD\"") "invalid model") (has-text (wrong "\"pk\":3" "\"pk\":-5") "invalid model or pk")
+        (has-text (wrong "\"pk\":3" "\"pk\":4503599627370496") "invalid model or pk") (has-text (wrong "\"op\":\"put\"" "\"op\":\"drop\"") "unknown op")))
+      (chk "stored changes: a reason that fits the owner" (and (has-text (wrong "\"reason\":\"rejected\"" "\"reason\":\"unknown-user\"") bad) (has-text (wrong "\"reason\":\"rejected\"" "\"reason\":\"bogus\"") bad) (has-text (wrong "\"owner\":\"ann#1\"" "\"owner\":\"\"") bad)
+        (has-text (load-why (swap unknown "unknown-user" "other-user")) bad)))
+      (chk "a text that isn't whole" (and (has-text (load-why "") "only a part") (has-text (load-why (sub t 0 (fx- (len t) 1))) "only a part") (has-text (load-why "[1]") "isn't a saved outbox") (has-text (load-why (swap t "\"waiting\"" "\"w\"")) "waiting changes are missing") (has-text (load-why (swap t "\"held\"" "\"w\"")) "held changes are missing")
+        (has-text (load-why (swap t "\"rejected\":[" "\"w\":[")) "rejections are missing") (has-text (load-why (swap t "\"away\"" "\"w\"")) "rejections are missing")))
+      (chk "a newer version" (has-text (load-why (swap t "\"v\":1" "\"v\":2")) "unknown version"))
+      (chk "values of the outbox" (and (has-text (load-why (swap t "\"user\":7" "\"user\":\"7\"")) gone) (has-text (load-why (swap t "\"next\":2" "\"next\":0")) gone) (has-text (load-why (swap t "\"max_count\":256" "\"max_count\":9999")) gone) (has-text (load-why (swap t "\"max_bytes\":262144" "\"max_bytes\":8192")) gone)))
+      (chk "a change without one of its values" (and (missing t "\"hash\"" 0) (missing t "\"ver\"" 0) (missing t "\"at\"" 0) (missing t "\"body\"" 0)))
+      (chk "a held change or a rejection without one of its values" (and (has-text (load-why (swap t "\"status\":409,\"detail\":\"no ann-0001\",\"user\"" "\"status\":409,\"user\"")) "held change isn't whole") (has-text (load-why (swap t "\"status\":409,\"detail\":\"no ann-0001\"}" "\"status\":409}")) "rejection isn't whole")))
+      (chk "a waiting change twice, or of another user" (let ((w (saved (ann)))) (and (has-text (load-why (swap w "ann-0002" "ann-0001")) "twice") (has-text (load-why (swap w "ann-0002" "x")) "invalid idem-key") (has-text (load-why (swap w "\"waiting\":[{\"user\":7" "\"waiting\":[{\"user\":8")) "another user"))))
+      (chk "what can't be saved is an error with its key" (and (has-text (why (sy/sync-outbox-save (add-text (ann) "key-0009" (bytes-byte 255)))) "key-0009")
+        (has-text (why (sy/sync-outbox-save (must (sy/sync-outbox-enqueue (ann) (sy/make-pendingmutation 7 1 "key-0008" "h" "note" 'bogus 3 1 "{}" 0))))) "key-0008")))))))
+(def- missing ((t str) (name str) (i i64)) -> bool (has-text (load-why (swap t name "\"w\"")) "a change isn't whole"))
+
+;; A restart in every state. The texts have everything in them that JSON has to escape.
+(def- restarts () -> bool
+  (let* ((o (reject (add (ann) "ann-0003") "ann-0001")) (late (add (ended o) "ann-0004")) (was (sy/sync-outbox-resume (ended (add (sy/sync-outbox-resume (ended o) 8 "bob#2") "bob-0001")) 9 "cid#3")) (loaded (restart o)) (home (sy/sync-outbox-resume (restart was) 7 "ann#1")) (h (car (sy/sync-outbox-user-held home)))
+         (odd (cat "\"q\" \\ \n\t" (bytes-byte 1) (bytes-byte 0) " " (bytes-byte 195) (bytes-byte 169) " {[,]}")) (big (sy/make-pendingmutation 7 1 "key-0007" odd "note" 'set-state 0 -1152921504606846976 (cat "{" odd "}") 1152921504606846975)) (odd-ob (must (sy/sync-outbox-enqueue (must (sy/sync-outbox-set-owner (sy/sync-outbox-new-os 7 1) odd)) big))) (odd2 (sy/sync-outbox-resume (restart odd-ob) 7 odd)) (m (car (sy/syncoutbox-pending odd2)))
+         (gone (sy/sync-outbox-quarantine odd-ob 1 "key-0007" 422 odd)))
+    (all-ok (list
+      (chk "a restart: nothing is sent before somebody has signed in" (and (equal (sends loaded) "") (not (sy/syncoutbox-active loaded)) (equal (keys (sy/syncoutbox-waiting loaded) "") "ann-0002/7/2 ann-0003/7/2") (has-text (why (claim loaded "ann-0001")) "nobody is signed in")))
+      (chk "a restart: callbacks from before are fenced" (not (sy/sync-callback-valid-p loaded (sy/syncoutbox-session-gen o))))
+      (chk "the same text loaded again: callbacks of the first load are fenced" (let* ((s (saved o)) (x (sy/sync-outbox-resume (loaded-with s "aaaaaaaa") 7 "ann#1")) (y (add (sy/sync-outbox-resume (loaded-with s "aaaabaaa") 8 "bob#2") "ann-0002")))
+        (and (not (sy/sync-callback-valid-p y (sy/syncoutbox-session-gen x))) (equal (names (sy/syncoutbox-pending (sy/sync-outbox-quarantine y (sy/syncoutbox-session-gen x) "ann-0002" 409 "late"))) "ann-0002 "))))
+      (chk "always the same bytes instead of random ones: the numbers still go on from the saved ones" (let* ((a (loaded-with (saved o) "12345678")) (b (loaded-with (saved a) "12345678"))) (fx> (sy/syncoutbox-session-gen b) (sy/syncoutbox-session-gen a))))
+      (chk "numbers that are near their end start again" (let ((x (loaded-with (swap (swap (saved o) "\"gen\":1" "\"gen\":1152921504606846975") "\"next\":2" "\"next\":1152921504606846975") "12345678"))) (and (fx> (sy/syncoutbox-session-gen x) 0) (fx< (sy/syncoutbox-session-gen x) 2199023255553) (fx> (sy/heldmutation-id (car (sy/syncoutbox-held x))) 0))))
+      (chk "numbers that start again stay away from the small ones, whatever the bytes are" (let ((x (loaded-with (swap (saved o) "\"gen\":1" "\"gen\":1152921504606846975") (zeros)))) (fx= (sy/syncoutbox-session-gen x) 1099511627776)))
+      (chk "each of the 8 random bytes counts" (each-byte (saved o) 0))
+      (chk "too few random bytes are an error" (has-text (why (sy/sync-outbox-load (saved o) "1234567")) "8 random bytes"))
+      (chk "a restart, then the same user" (let ((x (sy/sync-outbox-resume loaded 7 "ann#1"))) (and (equal (sends x) "ann-0002/7/3 ann-0003/7/3") (equal (held x) "ann#1:rejected:{\"txt\":\"ann-0001\"}") (equal (sy/heldmutation-detail (car (sy/syncoutbox-held x))) "no ann-0001") (fx= (sy/heldmutation-status (car (sy/syncoutbox-held x))) 409) (fx= (len (sy/syncoutbox-rejected x)) 1))))
+      (chk "a restart, then another user" (let ((x (sy/sync-outbox-resume loaded 8 "bob#2"))) (and (equal (sends x) "") (equal (shown x) " +3"))))
+      (chk "a restart after the end of a session, with a change from after it" (equal (sends (sy/sync-outbox-resume (restart late) 7 "ann#1")) "ann-0002/7/4 ann-0003/7/4 ann-0004/7/4"))
+      (chk "a restart after a restart" (equal (sends (sy/sync-outbox-resume (restart (restart (restart o))) 7 "ann#1")) "ann-0002/7/5 ann-0003/7/5"))
+      (chk "status and text of a rejection survive the sign-ins of others" (and (equal (sends home) "ann-0002/7/7 ann-0003/7/7") (fx= (sy/heldmutation-status h) 409) (equal (sy/heldmutation-detail h) "no ann-0001") (equal (shown home) "ann#1:rejected:{\"txt\":\"ann-0001\"} +1")))
+      (chk "every value of a change survives" (and (equal (sy/pendingmutation-body-hash m) odd) (equal (sy/pendingmutation-payload-json m) (cat "{" odd "}")) (eq (sy/pendingmutation-op m) 'set-state) (fx= (sy/pendingmutation-pk m) 0) (fx= (sy/pendingmutation-expected-ver m) -1152921504606846976) (fx= (sy/pendingmutation-created-at m) 1152921504606846975) (equal (sy/pendingmutation-model m) "note")))
+      (chk "the owner, the caps and the bytes survive" (and (equal (ac/owner-text (sy/syncoutbox-owner odd2)) odd) (fx= (sy/syncoutbox-max-count odd2) 16) (fx= (sy/syncoutbox-max-bytes odd2) 8192) (fx= (sy/syncoutbox-cur-bytes odd2) (sy/syncoutbox-cur-bytes odd-ob))))
+      (chk "the text of a rejection survives" (equal (sy/heldmutation-detail (car (sy/syncoutbox-held (restart gone)))) odd))
+      (chk "an empty outbox" (equal (sends (add (sy/sync-outbox-resume (restart (sy/sync-outbox-new 7 1)) 7 "ann#1") "ann-0001")) "ann-0001/7/3"))))))
+
+(def- each-byte ((text str) (i i64)) -> bool
+  (or (fx= i 8) (and (not (fx= (sy/syncoutbox-session-gen (loaded-with text (cat (sub (zeros) 0 i) (bytes-byte 1) (sub (zeros) (fx+ i 1) 8)))) (sy/syncoutbox-session-gen (loaded-with text (zeros))))) (each-byte text (fx+ i 1)))))
+
+;; A stored name that breaks the rule for names costs only its own changes: nobody who signs in has it.
+(def- bad-names () -> bool
+  (let* ((bob (sy/sync-outbox-resume (ended (ann)) 8 "bob#2")) (bob2 (reject (add bob "bob-0001") "bob-0001")) (text (saved bob2)) (as "\"owner\":\"ann#1\",\"reason\"") (x (loaded-with (swap text as (cat "\"owner\":\"" (long 300) "\",\"reason\"")) (zeros))) (own (loaded-with (swap (saved (ann)) "\"owner\":\"ann#1\"" (cat "\"owner\":\"" (long 300) "\"")) (zeros)))
+         (b (sy/sync-outbox-resume x 8 "bob#2")) (a (sy/sync-outbox-resume x 7 "ann#1")) (same (sy/sync-outbox-resume x 7 (long 300))) (o2 (sy/sync-outbox-resume own 7 "ann#1")) (o3 (sy/sync-outbox-resume own 7 (long 300)))
+         (both (loaded-with (swap (swap (saved (reject (ann) "ann-0001")) "\"owner\":\"ann#1\"" (cat "\"owner\":\"" (long 300) "\"")) as (cat "\"owner\":\"" (long 300) "\",\"reason\"")) (zeros))) (u (loaded-with (swap (saved (sy/sync-outbox-resume (ended (add (sy/sync-outbox-new 7 1) "old-0001")) 7 "ann#1")) "\"owner\":\"ann#1\"" (cat "\"owner\":\"" (long 257) "\"")) (zeros)))
+         (again (restart (restart (restart x)))) (fits (loaded-with (swap text as "\"broken\":\"616e6e2331\",\"reason\"") (zeros))))
+    (all-ok (list
+      (chk "a stored name that breaks the rule: the rest of the outbox is as before" (and (equal (shown b) "bob#2:rejected:{\"txt\":\"bob-0001\"} +2") (equal (sends (add b "bob-0002")) (cat "bob-0002/8/" (str (sy/syncoutbox-session-gen b))))))
+      (chk "its change is nobody's: not of the old name, nor of the same user id, nor of the same bad name" (and (equal (sends a) "ann-0002/7/5") (equal (shown a) " +2") (equal (sends same) "") (equal (shown same) " +3")))
+      (chk "the outbox and the held change have the same bad name: before a sign-in it is shown to nobody, and nobody can decide" (and (equal (shown both) " +1") (has-text (why (discard both "ann-0001")) "nobody is signed in") (has-text (why (claim both "ann-0001")) "nobody is signed in")))
+      (chk "the outbox has a bad name and holds a change of nobody: the same" (and (equal (shown u) " +1") (fx= (len (cdr (sy/sync-outbox-remove-others u))) 1)))
+      (chk "a bad name is still a bad one after three starts, with the same bytes" (let ((a3 (sy/sync-outbox-resume again 7 "ann#1"))) (and (equal (sends a3) (cat "ann-0002/7/" (str (sy/syncoutbox-session-gen a3)))) (equal (shown a3) " +2") (has-text (saved again) (cat "\"broken\":\"" (sub (doubled "78" 9) 0 600) "\"")))))
+      (chk "a broken owner whose bytes are a good name fits nobody either" (let ((a4 (sy/sync-outbox-resume fits 7 "ann#1"))) (and (equal (shown a4) " +2") (fx= (len (sy/syncoutbox-pending a4)) 1))))
+      (chk "a broken owner that isn't a text is an error" (has-text (load-why (swap text as "\"broken\":5,\"reason\"")) "isn't whole"))
+      (chk "it is still there after the next start, and an operator gets it" (and (fx= (len (sy/syncoutbox-held (restart b))) 3) (fx= (len (cdr (sy/sync-outbox-remove-others b))) 2)))
+      (chk "the owner of the outbox itself has such a name: its changes are held, not shown to the same user id" (and (equal (sends o2) "") (equal (shown o2) " +2") (equal (sends o3) "") (equal (shown o3) " +2")))))))
+
+;; Rejections of an outbox without an owner have no content and no name. They belong to a user id, and none disappears without a word.
+(def- rejs ((ob sy/SyncOutbox)) -> str (rejs-loop (sy/syncoutbox-rejected ob) ""))
+(def- rejs-loop ((rs (list sy/RejectedMutation)) (acc str)) -> str (if (null rs) acc (rejs-loop (cdr rs) (cat acc (if (equal acc "") "" " ") (sy/rejectedmutation-idem-key (car rs)) ":" (str (sy/rejectedmutation-status (car rs))) ":" (sy/rejectedmutation-reason (car rs))))))
+(def- many-rejected ((ob sy/SyncOutbox) (i i64)) -> sy/SyncOutbox (if (fx> i 40) ob (let ((k (cat "key-" (str (fx+ 1000 i))))) (many-rejected (reject (add ob k) k) (fx+ i 1)))))
+(def- reject-with ((ob sy/SyncOutbox) (k str) (reason str)) -> sy/SyncOutbox (sy/sync-outbox-quarantine (add ob k) (sy/syncoutbox-session-gen ob) k 409 reason))
+(def- after ((ob sy/SyncOutbox)) -> sy/SyncOutbox (sy/sync-outbox-resume (restart ob) 7 "ann#1"))
+(def- first-reason ((ob sy/SyncOutbox)) -> str (sy/rejectedmutation-reason (car (sy/syncoutbox-rejected ob))))
+;; Rejections of five user ids without a name, 40 each. An outbox keeps the newest 32 of each and 128 of others.
+(def- five-users ((ob sy/SyncOutbox) (id i64)) -> sy/SyncOutbox (if (fx> id 6) ob (five-users (many-rejected (sy/sync-outbox-resume ob id "") 1) (fx+ id 1))))
+(def- numbered ((gen i64)) -> bool
+  (let ((x (sy/sync-outbox-resume (loaded-with (saved (add (must (sy/sync-outbox-set-owner (sy/sync-outbox-new 7 gen) "ann#1")) "ann-0001")) (zeros)) 7 "ann#1"))) (and (fx> (sy/syncoutbox-session-gen x) 0) (fx= (len (sy/syncoutbox-pending x)) 1))))
+(def- all-saved-as ((ps (list (pair str str)))) -> bool (or (null ps) (and (equal (first-reason (after (reject-with (ann) "key-0001" (car (car ps))))) (cdr (car ps))) (all-saved-as (cdr ps)))))
+(def- limits () -> bool
+  (let* ((full (sy/sync-outbox-resume (five-users (many-rejected (sy/sync-outbox-new 1 1) 1) 2) 9 "bob#2")) (none (sy/sync-outbox-resume full 9 "")) (t (saved full)) (one "{\"user\":1,\"key\":\"key-0001\",\"status\":409,\"detail\":\"x\"}") (mine (saved (many-rejected (sy/sync-outbox-new 7 1) 1))) (min -1152921504606846976)
+         (low (sy/sync-outbox-resume (reject (add (sy/sync-outbox-new min 1) "old-0001") "old-0001") 8 "bob#2")) (e (cat (bytes-byte 195) (bytes-byte 169))) (cut (sub (cat "caf" e) 0 4)) (more "more rejections"))
+    (all-ok (list
+      (chk "128 rejections of others are kept, also over a restart and the sign-ins of others" (and (fx= (sy/sync-outbox-others-count full) 128) (fx= (sy/sync-outbox-others-count none) 128) (fx= (sy/sync-outbox-others-count (restart full)) 128) (fx= (sy/sync-outbox-others-count (sy/sync-outbox-resume (restart full) 10 "cid#3")) 128)))
+      (chk "a text with more is an error" (and (has-text (load-why (swap t "\"away\":[" (cat "\"away\":[" one ","))) more) (has-text (load-why (swap mine "\"rejected\":[" (cat "\"rejected\":[" (swap one "\"user\":1" "\"user\":7") ","))) more)))
+      (chk "a rejection of another user id among the own ones is an error" (has-text (load-why (swap (saved (reject (add (sy/sync-outbox-new 7 1) "old-0001") "old-0001")) "\"rejected\":[{\"user\":7" "\"rejected\":[{\"user\":6")) more))
+      (chk "the lowest user id is one like any other" (and (equal (shown low) " +1") (equal (shown (sy/sync-outbox-resume low 9 "")) " +1") (fx= (len (sy/syncoutbox-rejected (sy/sync-outbox-resume (restart (sy/sync-outbox-resume low 9 "")) min "ann#1"))) 1)))
+      (chk "a rejection among those of others that belongs to the named user of the outbox is an error" (has-text (load-why (swap (saved (ann)) "\"away\":[" (cat "\"away\":[" (swap one "\"user\":1" "\"user\":7")))) more))
+      (chk "a session number of the app that is 0 or negative is no reason to lose the outbox" (and (numbered 0) (numbered -5)))
+      (chk "only the start of a character at the very end is left out" (all-saved-as (list (cons (cat "no " (bytes-byte 255) "ok") "no ?ok") (cons (cat "a" e (bytes-byte 255) "b") "a???b") (cons (cat "a" (bytes-byte 195)) "a") (cons (cat "a" (bytes-byte 226) (bytes-byte 130)) "a") (cons (cat "a" (bytes-byte 226)) "a")
+        (cons (cat "a" (bytes-byte 240) (bytes-byte 159) (bytes-byte 152)) "a") (cons (cat "a" (bytes-byte 128)) "a?") (cons (cat "a" (bytes-byte 226) "b") "a?b") (cons (cat "a" (bytes-byte 195) (bytes-byte 195)) "a??") (cons (cat "a" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) "a???") (cons (bytes-byte 195) "") (cons (cat e (bytes-byte 226) (bytes-byte 130)) e))))
+      (chk "the text of a rejection that was cut in a character, or isn't UTF-8 at all: what is saved" (let ((x (reject-with (ann) "key-0001" cut)) (y (reject-with (ann) "key-0001" (cat (bytes-byte 255) "a" e "b" (bytes-byte 255) "cdef"))) (z (reject-with (ann) "key-0001" (cat "caf" e))))
+        (and (equal (first-reason x) cut) (equal (first-reason (after x)) "caf") (equal (sy/heldmutation-detail (car (sy/syncoutbox-held (restart x)))) "caf") (equal (first-reason (after y)) "?a??b?cdef") (equal (first-reason (after z)) (cat "caf" e)))))))))
+(def- away () -> bool
+  (let* ((q (reject (reject (add (add (sy/sync-outbox-new 7 1) "old-0001") "old-0002") "old-0001") "old-0002")) (both "old-0002:409:no old-0002 old-0001:409:no old-0001") (bob (sy/sync-outbox-resume (ended q) 8 "bob#2")) (none (sy/sync-outbox-resume (ended q) 7 "")) (o (reject (ann) "ann-0001")) (many (sy/sync-outbox-resume (many-rejected (sy/sync-outbox-new 7 1) 1) 8 "bob#2")))
+    (all-ok (list
+      (chk "rejections without an owner: shown to the same user id" (equal (rejs (sy/sync-outbox-resume (ended q) 7 "ann#1")) both))
+      (chk "rejections without an owner: another user id is told how many there are" (and (equal (rejs bob) "") (equal (shown bob) " +2")))
+      (chk "rejections without an owner: they come back" (let ((x (sy/sync-outbox-resume (ended bob) 7 "ann#1"))) (and (equal (rejs x) both) (equal (shown x) " +0"))))
+      (chk "a sign-in without a name sees neither rejections nor held changes" (and (equal (rejs none) "") (equal (shown none) " +2") (equal (rejs (sy/sync-outbox-resume (ended none) 7 "ann#1")) both)))
+      (chk "a restart keeps both kinds of rejections" (and (equal (rejs (sy/sync-outbox-resume (restart bob) 7 "ann#1")) both) (equal (shown (sy/sync-outbox-resume (restart q) 8 "bob#2")) " +2") (equal (rejs (sy/sync-outbox-resume (restart q) 7 "ann#1")) both)))
+      (chk "a sign-out keeps the rejections of others" (equal (shown (sy/sync-outbox-purge bob 0)) " +2"))
+      (chk "the list of a named account isn't shown to another" (and (equal (rejs (sy/sync-outbox-resume (ended o) 7 "ann#1")) "ann-0001:409:no ann-0001") (equal (rejs (sy/sync-outbox-resume (ended o) 7 "eve#3")) "")))
+      (chk "the newest 32 rejections are kept, as before" (and (fx= (sy/sync-outbox-others-count many) 32) (has-text (rejs (sy/sync-outbox-resume many 7 "ann#1")) "key-1040:409")))))))
+;; An operator takes out what the user can't decide about, and gets it with its content.
+(def- operator () -> bool
+  (let* ((old (sy/sync-outbox-resume (ended (reject (add (add (sy/sync-outbox-new 7 1) "old-0001") "old-0002") "old-0002")) 8 "bob#2")) (bob (add (reject (add old "bob-0001") "bob-0001") "bob-0002")) (r (sy/sync-outbox-remove-others bob)) (same (sy/sync-outbox-remove-others (sy/sync-outbox-resume (ended (add (sy/sync-outbox-new 7 1) "old-0001")) 7 "ann#1"))))
+    (all-ok (list
+      (chk "an operator gets the changes of others with their content" (equal (holds (cdr r) "") ":unknown-user:{\"txt\":\"old-0001\"}"))
+      (chk "the user keeps his own, and nothing of others is left" (and (equal (sends (car r)) "bob-0002/8/3") (equal (shown (car r)) "bob#2:rejected:{\"txt\":\"bob-0001\"} +0") (equal (held (car r)) "bob#2:rejected:{\"txt\":\"bob-0001\"}")))
+      (chk "what the user can still claim stays" (and (null (cdr same)) (equal (shown (car same)) ":unknown-user:{\"txt\":\"old-0001\"} +0")))))))
+
+;; Sign-out, revoked account and rejected changes; the caps; what the app stored.
+(def- fill ((ob sy/SyncOutbox) (i i64)) -> sy/SyncOutbox (if (fx> i 16) ob (fill (add ob (cat "key-" (str (fx+ 1000 i)))) (fx+ i 1))))
+;; Text of n bytes, as the budget counts them with a key of 8 bytes and the 10 of the JSON around it.
+(def- bytes-of ((n i64)) -> str (let ((b (sub (doubled "x" 13) 0 (fx- n 18)))) b))
+(def- doubled ((s str) (n i64)) -> str (if (fx= n 0) s (doubled (cat s s) (fx- n 1))))
+(def- os ((id i64) (owner str)) -> sy/SyncOutbox (must (sy/sync-outbox-set-owner (sy/sync-outbox-new-os id 1) owner)))
+(def- waiting-texts ((i i64) (n i64)) -> str
+  (let ((one (swap (waiting-part (saved (add (os 7 "ann#1") "key-0001"))) "key-0001" (cat "key-" (str (fx+ 1000 i)))))) (if (fx= i n) one (cat one "," (waiting-texts (fx+ i 1) n)))))
+(def- caps () -> bool
+  (let* ((full (fill (os 7 "ann#1") 1)) (bob (sy/sync-outbox-resume full 8 "bob#2")) (four (fill (sy/sync-outbox-resume (fill (sy/sync-outbox-resume (fill bob 1) 9 "cid#3") 1) 10 "dan#4") 1)) (eve (sy/sync-outbox-resume four 11 "eve#5"))
+         (all-rejected (reject-all full 1)) (loaded (restart bob)) (old (sy/sync-outbox-resume (ended (add (sy/sync-outbox-new-os 7 1) "old-0001")) 7 "ann#1"))
+         (big (add-text (os 7 "ann#1") "key-0001" (bytes-of 8192))) (half (reject (add-text (os 7 "ann#1") "key-0001" (bytes-of 8000)) "key-0001")) (h (car (sy/syncoutbox-held half)))
+         (b2 (add-text (sy/sync-outbox-resume big 8 "bob#2") "key-0002" (bytes-of 8192))) (b3 (add-text (sy/sync-outbox-resume b2 9 "cid#3") "key-0003" (bytes-of 8192))) (b4 (add-text (sy/sync-outbox-resume b3 10 "dan#4") "key-0004" (bytes-of 8100))) (b5 (sy/sync-outbox-resume b4 11 "eve#5")))
+    (all-ok (list
+      (chk "cap: another user has room of his own" (and (equal (sends (add bob "bob-0001")) "bob-0001/8/2") (fx= (len (sy/syncoutbox-held bob)) 16)))
+      (chk "cap: at most four times as many in all, and nothing is dropped" (and (has-text (why (try-add eve "eve-0001")) "full of unsent changes") (fx= (len (sy/syncoutbox-held eve)) 64)))
+      (chk "cap: the owner of some of them can still send" (fx= (len (sy/syncoutbox-pending (sy/sync-outbox-resume eve 7 "ann#1"))) 16))
+      (chk "cap: the own rejected changes count" (and (has-text (why (try-add all-rejected "ann-0001")) "count cap") (equal (sends (add (must (discard all-rejected "key-1005")) "ann-0001")) "ann-0001/7/1")))
+      (chk "cap: claiming a rejected change needs no room" (equal (sends (must (claim all-rejected "key-1005"))) "key-1005/7/1"))
+      (chk "cap: claiming needs no room, and an account over its cap can't queue until it has less" (let* ((x (must (claim (fill old 1) "old-0001"))) (y (sy/sync-outbox-resume (restart x) 7 "ann#1")) (g (sy/syncoutbox-session-gen y)))
+        (and (fx= (len (sy/syncoutbox-pending x)) 17) (has-text (why (try-add x "ann-0001")) "count cap") (fx= (len (sy/syncoutbox-pending y)) 17) (has-text (why (try-add (sy/sync-outbox-ack y g "key-1001") "ann-0001")) "count cap") (equal (why (try-add (sy/sync-outbox-ack (sy/sync-outbox-ack y g "key-1001") g "key-1002") "ann-0001")) ""))))
+      (chk "cap: claiming needs no bytes either, also when all of them are used" (let* ((u (sy/sync-outbox-resume (add-text (sy/sync-outbox-new-os 7 1) "key-0009" (bytes-of 8192)) 8 "bob#2")) (v (sy/sync-outbox-resume (add-text u "key-0002" (bytes-of 8192)) 9 "cid#3")) (z (add-text (sy/sync-outbox-resume (add-text v "key-0003" (bytes-of 8192)) 7 "ann#1") "key-0004" (bytes-of 8192))) (c (must (sy/sync-outbox-claim z (car (sy/sync-outbox-user-held z))))))
+        (and (fx= (sy/syncoutbox-cur-bytes c) 16384) (has-text (why (try-text c "key-0005" "x")) "byte cap") (equal (load-why (saved c)) ""))))
+      (chk "cap: exactly 8192 bytes" (and (fx= (sy/syncoutbox-cur-bytes big) 8192) (has-text (why (try-text (os 7 "ann#1") "key-0001" (bytes-of 8193))) "byte cap")))
+      (chk "cap: bytes of the own rejected changes" (and (fx= (sy/syncoutbox-cur-bytes half) 0) (has-text (why (try-text half "key-0002" (bytes-of 193))) "byte cap") (equal (why (try-text half "key-0002" (bytes-of 192))) "") (equal (why (try-text (must (sy/sync-outbox-discard-held half h)) "key-0002" (bytes-of 193))) "")))
+      (chk "cap: bytes in all" (and (has-text (why (try-text b5 "key-0005" (bytes-of 93))) "full of unsent changes") (equal (why (try-text b5 "key-0005" (bytes-of 92))) "")))
+      ;; A text with more than the caps allow, also for an account that isn't signed in: all of that would be queued at its next sign-in.
+      (chk "cap: a text with too many changes in all" (and (equal (load-why (saved eve)) "") (has-text (load-why (plus-held eve (sy/sync-outbox-resume (add (os 7 "fay#6") "key-0001") 8 "bob#2"))) "full of unsent changes")))
+      (chk "cap: a text with too many waiting changes in all" (has-text (load-why (swap (saved (sy/sync-outbox-resume four 10 "dan#4")) "\"waiting\":[" (cat "\"waiting\":[" (waiting-part (saved (add (os 10 "dan#4") "key-0001"))) ","))) "full of unsent changes"))
+      (chk "cap: a text with waiting changes only, one more than all may have" (let ((t (saved (os 7 "ann#1")))) (and (equal (load-why (swap t "\"waiting\":[" (cat "\"waiting\":[" (waiting-texts 1 64)))) "") (has-text (load-why (swap t "\"waiting\":[" (cat "\"waiting\":[" (waiting-texts 1 65)))) "full of unsent changes"))))
+      (chk "cap: a text with too many bytes in all" (and (has-text (load-why (plus-held b5 (sy/sync-outbox-resume (add-text (os 7 "fay#6") "key-0005" (bytes-of 93)) 8 "bob#2"))) "full of unsent changes") (equal (load-why (plus-held b5 (sy/sync-outbox-resume (add-text (os 7 "fay#6") "key-0005" (bytes-of 92)) 8 "bob#2"))) "")))
+      (chk "cap: an operator makes room" (equal (sends (add (car (sy/sync-outbox-remove-others eve)) "eve-0001")) "eve-0001/11/5"))
+      (chk "held changes that the app stored: loaded in order, and sent only for their owner"
+        (and (equal (held loaded) (held bob)) (equal (sends (sy/sync-outbox-resume loaded 8 "bob#2")) "") (equal (names (sy/syncoutbox-pending (sy/sync-outbox-resume loaded 7 "ann#1"))) (names (sy/syncoutbox-pending full)))))))))
+(def- names ((ms (list sy/PendingMutation))) -> str (if (null ms) "" (cat (sy/pendingmutation-idem-key (car ms)) " " (names (cdr ms)))))
+(def- reject-all ((ob sy/SyncOutbox) (i i64)) -> sy/SyncOutbox (if (fx> i 16) ob (reject-all (reject ob (cat "key-" (str (fx+ 1000 i)))) (fx+ i 1))))
+
+(def- rest-of-it () -> bool
+  (let* ((out (sy/sync-outbox-purge (ann) 0)) (late (sy/sync-outbox-purge (ended (ann)) 0)) (rev (car (sy/sync-client-revoke-atomic (ann) (cur) 1 0))) (q (reject (ann) "ann-0001")) (q0 (reject (add (sy/sync-outbox-new 7 1) "old-0001") "old-0001")))
+    (all-ok (list
+      (chk "an explicit sign-out empties the outbox, also after the end of the session" (and (equal (sends out) "") (equal (held out) "") (null (sy/syncoutbox-waiting late)) (equal (held late) "")))
+      (chk "a sign-out also deletes the own held changes" (equal (held (sy/sync-outbox-purge q 0)) ""))
+      (chk "a revoked account empties it" (and (equal (sends rev) "") (equal (held rev) "")))
+      (chk "a rejected change keeps its content" (and (equal (sends q) "ann-0002/7/1") (equal (held q) "ann#1:rejected:{\"txt\":\"ann-0001\"}") (fx= (len (sy/syncoutbox-rejected q)) 1)))
+      (chk "a rejected change isn't sent again by a sign-in" (equal (sends (sy/sync-outbox-resume (ended q) 7 "ann#1")) "ann-0002/7/3"))
+      (chk "a rejected change can be sent again by the user" (equal (sends (must (claim q "ann-0001"))) "ann-0002/7/1 ann-0001/7/1"))
+      (chk "while nobody is signed in, nothing is shown, claimed or discarded" (let ((e (ended q)) (l (restart q)) (u (ended q0)))
+        (and (equal (shown e) " +1") (equal (shown l) " +1") (has-text (why (discard e "ann-0001")) "nobody is signed in") (has-text (why (discard l "ann-0001")) "nobody is signed in") (has-text (why (claim e "ann-0001")) "nobody is signed in") (null (sy/syncoutbox-rejected e)) (null (sy/syncoutbox-rejected l)) (null (sy/syncoutbox-rejected u)) (equal (shown u) " +1")
+          (equal (shown (sy/sync-outbox-resume (ended e) 7 "ann#1")) "ann#1:rejected:{\"txt\":\"ann-0001\"} +0"))))
+      (chk "an operator can take out everything that is held then" (let ((r (sy/sync-outbox-remove-others (ended q))) (r2 (sy/sync-outbox-remove-others (ended q0)))) (and (fx= (len (cdr r)) 1) (equal (shown (car r)) " +0") (equal (keys (sy/syncoutbox-waiting (car r)) "") "ann-0002/7/1") (equal (shown (car r2)) " +0"))))
+      (chk "without an owner a rejection is as before" (and (equal (held q0) "") (fx= (len (sy/syncoutbox-rejected q0)) 1)))))))
+
+(def main () -> i64
+  (let* ((a (same-user)) (b (other-user)) (c (unknown-user)) (d (same-key)) (e (wrong-values)) (f (restarts)) (g (away)) (k (limits)) (l (bad-names)) (h (operator)) (i (caps)) (j (rest-of-it)))
+    (if (and a b c d e f g h i j k l) 42 1)))

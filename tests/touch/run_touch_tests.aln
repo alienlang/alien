@@ -805,6 +805,8 @@
       "tests/touch/unit/test_touch_mvc.aln"
       "tests/touch/unit/test_touch_mvc_sync.aln"
       "tests/touch/unit/test_touch_offline_sync.aln"
+      "tests/touch/unit/test_touch_offline_owner.aln"
+      "tests/touch/unit/test_touch_offline_owner_prop.aln"
       "tests/touch/unit/test_touch_anim.aln"
       "tests/touch/unit/test_ios_mock.aln"
       "tests/touch/tooling/test_touch_bench_charts.aln"
@@ -1844,6 +1846,8 @@
 (def- mvc-sync-and-charts-suite ((r48 str)) -> i64 (!io !fs-ro !exec)
   (let* ((a (alien-regress-checked r48 "AlienMVC mobile sync (touch.mvc)" "unit/test_touch_mvc_sync" "io,fs,fs-ro,actors,try" "42"))
          (b (alien-regress-checked r48 "AlienTouch offline sync (touch.offline_sync)" "unit/test_touch_offline_sync" "fs-ro,io,try" "0"))
+         (b2 (alien-regress-checked r48 "AlienTouch offline sync: owners and reloads" "unit/test_touch_offline_owner" "io,try" "0"))
+         (b3 (alien-regress-checked r48 "AlienTouch offline sync: owners in random orders" "unit/test_touch_offline_owner_prop" "io,try" "0"))
          (c (alien-regress-checked r48 "AlienTouch benchmark chart renderer" "tooling/test_touch_bench_charts" "fs,fs-ro,io,exec,actors,try" "0"))
          (d (alien-regress-checked r48 "AlienTouch Direct Wasm32 AOT emitter/stubs" "aot/test_aot_wasm32" "io" "0"))
          (e (alien-regress-checked r48 "App-only benchmark host first frame" "tooling/test_app_host_frame" "fs,fs-ro,io,exec,try" "0"))
@@ -1854,7 +1858,7 @@
               (run "Clean AOT first-frame host links"
                 (list "env" (cat "CLANG=" clang) "build/alien-run" "--no-cache" "--lib-dir" "lib"
                       "bench/touch/bench_clean_aot_compile.aln" "--self-check-linux-hosts")))))
-    (+ a b c d e f g)))
+    (+ a b b2 b3 c d e f g)))
 
 ;; Use one strict invocation for both regression and differential modes.
 (def- primitives-alien () -> (list str)
