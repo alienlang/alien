@@ -21,17 +21,19 @@
 
   (ir-builders)
 
-  ;; Freeverb left-channel comb delay lengths (`44100 Hz` canonical Freeverb/JUCE base, `48000 Hz` floor-scaled).
+  ;; Freeverb left-channel comb delay lengths (`44100 Hz` canonical Freeverb/JUCE base, `48000 Hz` floor-scaled:
+  ;; `1617 * 48000 / 44100 = 1760` exact).
   (def- comb-lens-l ((sr i64)) -> (list i64)
     (if (fx= sr 44100)
       (list 1116 1188 1277 1356 1422 1491 1557 1617)
-      (list 1214 1293 1389 1475 1547 1622 1694 1759)))
+      (list 1214 1293 1389 1475 1547 1622 1694 1760)))
 
-  ;; Freeverb right-channel comb delay lengths (`+23` spread at `44100 Hz`, `+25` at `48000 Hz`).
+  ;; Freeverb right-channel comb delay lengths (`+23` spread at `44100 Hz`, `+25` at `48000 Hz`:
+  ;; `(1617 + 23) * 48000 / 44100 = 1785.034... -> 1785`).
   (def- comb-lens-r ((sr i64)) -> (list i64)
     (if (fx= sr 44100)
       (list 1139 1211 1300 1379 1445 1514 1580 1640)
-      (list 1239 1318 1414 1500 1572 1647 1719 1784)))
+      (list 1239 1318 1414 1500 1572 1647 1719 1785)))
 
   ;; Freeverb left-channel allpass delay lengths (`44100 Hz` canonical base, `48000 Hz` floor-scaled).
   (def- ap-lens-l ((sr i64)) -> (list i64)
