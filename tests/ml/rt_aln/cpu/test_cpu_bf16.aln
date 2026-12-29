@@ -439,6 +439,8 @@
     (test-accumulator reg st)
     (packed-case reg st 13 33 17 (rt/DT-F32))
     (packed-case reg st 1 32 32 (rt/DT-BF16))
+    ;; Third-panel coverage: 65x65 crosses the 64-wide panel boundary at k=64.
+    (packed-case reg st 1 65 65 (rt/DT-F32))
     (packed-case reg st 3 35 0 (rt/DT-BF16))
     (test-packed-rounding reg st)
     (test-transpose reg st 32 7)
