@@ -8,7 +8,7 @@
     db-colseg->dw-stripe db-colseg->dw-stripe-opts db-snap->dw-table-fast db-cdc-events->dw-tx
     db-cdc-events->dw-tx-for-table HtapView make-htapview htapview-p htapview-table-id htapview-source-id
     htapview-incarnation htapview-base-snap-tx htapview-dw-table htapview-pending-cdc-rows htapview-pending-dels
-    htapview-last-tx-id htap-open htap-open-grid htap-apply-cdc-tx htap-compact htap-materialize-dw htap-query-sum-by-group
+    htapview-last-tx-id htap-open htap-open-grid stripes-ascend-p htap-apply-cdc-tx htap-compact htap-materialize-dw htap-query-sum-by-group
     htap-query-count-where HtapReply HtapAck HtapAggRes HtapCountRes HtapSnapRes HtapErr HtapCmd HtapPushCdc
     HtapQueryAgg HtapQueryCount HtapGetSnap HtapStop htap-actor-start htap-actor-push-cdc htap-actor-query-agg
     htap-actor-query-count htap-actor-get-snap htap-actor-stop)
@@ -313,6 +313,26 @@
       ((res/Ok td)
        (try-ok ((pr (dwb/dw-db-ingest-snap (dws/dw-sbbf-make-table) snap (dbt/tableschema-name (dbst/tabledata-schema td)))))
          (res/Ok (view-of snap table-id (car pr)))))))
+
+  ;; Are the keys [i..n) of d integers in strictly ascending order above prev, or above nothing when first is set?
+  (def- keys-ascend-p ((d i64-vec) (i i64) (n i64) (first bool) (prev i64)) -> bool
+    (or (fx>= i n)
+        (let ((k (i64-vec-ref d i))) (and (fixnump k) (or first (fx> k prev)) (keys-ascend-p d (fx+ i 1) n nil k)))))
+  ;; Primary key of the last row of chunk ch.
+  (def- last-pk ((ch dwc/DwChunk) (c i64)) -> i64
+    (match (chunk-col ch c) ((dwc/ChunkI64 d _) (i64-vec-ref d (fx- (dwc/dwchunk-rows ch) 1))) (_ 0)))
+  (def- chunks-ascend-p ((chs (pvec dwc/DwChunk)) (c i64) (i i64) (n i64) (first bool) (prev i64)) -> bool
+    (or (fx>= i n)
+        (let ((ch (pvec-ref chs i)))
+          (match (chunk-col ch c)
+            ((dwc/ChunkI64 d nil) (and (keys-ascend-p d 0 (dwc/dwchunk-rows ch) first prev) (chunks-ascend-p chs c (fx+ i 1) n nil (last-pk ch c))))
+            (_ nil)))))
+  ;; Is key column c of stripes [i..n) an integer, and are the rows in its order? A snapshot is in the order of its row keys, and the key column
+  ;; of a table can hold something else, such as a text.
+  (def stripes-ascend-p ((sts (pvec dwc/DwStripe)) (c i64) (i i64) (n i64) (first bool) (prev i64)) -> bool
+    (or (fx>= i n)
+        (let* ((chs (dwc/dwstripe-chunks (pvec-ref sts i))) (k (pvec-len chs)))
+          (and (fx> k 0) (chunks-ascend-p chs c 0 k first prev) (stripes-ascend-p sts c (fx+ i 1) n nil (last-pk (pvec-ref chs (fx- k 1)) c))))))
 
   ;; Append all elements of pvec src into pvec dst.
   (def- pvec-append-loop ((dst (pvec a)) (src (pvec a)) (i i64) (n i64)) -> (pvec a)
