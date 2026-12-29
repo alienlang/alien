@@ -1,0 +1,575 @@
+;;; Pure, zero-alloc, bounded linear O(n) strict INI / .env config text validator
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, ZERO imports, non-mutual DAG
+;;; scanners, Wasm32 `--wasm-no-tail-call` safe) with canonical unquoted section and
+;;; key-value wire emitters into affine `!u8-vec` buffers.
+;;;
+;;; Error codes (-1..-12, `ini-valid?` iff `rc >= 0`):
+;;; -1=bad args/bounds/caps/short meta (<10), -2=invalid UTF-8, -3=bare CR (CR not
+;;; followed by LF), -4=forbidden control character, -5=max-lines exceeded,
+;;; -6=max-sections exceeded, -7=max-entries exceeded, -8=malformed section header,
+;;; -9=malformed key-value line, -10=invalid quoted value or bad escape,
+;;; -11=max-key-len exceeded, -12=max-val-len exceeded.
+;;; Meta (10 slots, single reusable `!i64-vec`): [0]=rc (0 ok, <0 err),
+;;; [1]=error offset (absolute byte offset of the offending byte; `end` on ok;
+;;; -1 for -1), [2]=line count, [3]=section count, [4]=entry count,
+;;; [5]=comment line count, [6]=blank line count, [7]=span length `end-start`
+;;; on ok, [8]=max key length, [9]=max value length. On any error other slots
+;;; read -1 (fail closed).
+;;; Grammar (strict): optional UTF-8 BOM at `start` only; LF or CRLF line endings
+;;; (final line may lack a terminator; a trailing terminator does not add a line);
+;;; blank lines (spaces/tabs only); full-line comments (first non-ws `#` or `;`);
+;;; section headers `[name]` (ws-trimmed non-empty name; `[`, `]`, `=`, `#`, `;`, `"`
+;;; forbidden in names; only ws after `]`); entries `key = value` (ws-trimmed
+;;; non-empty key without internal ws and without `[`, `]`, `=`, `#`, `;`, `"`; value
+;;; takes double-quoted `"..."` form with `"` `\\` `n` `t` escapes only, or unquoted
+;;; form; colon `:` is never a separator (`:` inside keys and values is plain data);
+;;; duplicate section names and duplicate keys are allowed; entries before the first
+;;; section header are allowed; there are no inline comments -- text after an
+;;; unquoted value stays in the value, so `#`/`;` inside values (including after
+;;; the first value byte) are data; unquoted values may not contain `"`; only ws
+;;; after a quoted value (else -10)). Section names share the `max-key-len` budget.
+;;; Value length counts raw bytes of the trimmed span including quotes for quoted
+;;; values; key and section-name lengths count trimmed bytes. Line-count
+;;; budgets (-5/-6/-7) report the line start and are checked before the line
+;;; grammar; length budgets (-11/-12) are checked after the forbidden-byte
+;;; grammar, so grammar wins: `[a=b]` with `max-key-len` 0 reports -8, not
+;;; -11, at the `=`; `[ab]` with `max-key-len` 1 reports -11 at offset 2
+;;; (trimmed start plus `max-key-len`). Malformed offsets point at the
+;;; offending byte. Pre-scan runs as a single left-to-right
+;;; pass over the whole span: at each offset the UTF-8 step runs first at that
+;;; offset, then bare-CR (-3) and forbidden-control (-4) checks run at that same
+;;; offset, so the earliest offending byte decides the code (`00 FF` -> -4 at 0,
+;;; `0D FF` -> -3 at 0, `FF` at 0 with `00` at 1 -> -2 at 0); reported offsets are
+;;; absolute (correct when `start > 0`). Emitter contract (Result-free):
+;;; `ini-section-wire-size` takes section name length in `[0, 2^60-4]` and returns
+;;; `nlen + 3`, else -1; `ini-kv-wire-size` takes `klen`/`vlen` in `[0, 2^60-1]`
+;;; with `klen + vlen + 4 <= 2^60-1` and returns `klen + vlen + 4`, else -1;
+;;; callers MUST validate each span with `ini-section-name-valid?`,
+;;; `ini-key-valid?`, `ini-value-valid?` as applicable and check wire-size
+;;; capacity (`wire >= 0` and the `wp..wp+wire` span fits) before calling
+;;; `ini-emit-*-into`, otherwise `out` is returned unchanged; every `-into`
+;;; violation leaves `out` unchanged (dst untouched). Emitted lines are canonical
+;;; unquoted `key = value` form (keys beginning with the UTF-8 BOM `EF BB BF` are
+;;; rejected by `ini-key-valid?` and by the emitter, because the reader strips a
+;;; BOM at `start` and would misread the emitted key). Extraction succeeds;
+;;; the output does not yet pass the Lean kernel.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module ini_checked
+  (export ini-meta-new ini-meta-rc ini-validate-into ini-validate ini-valid?
+          ini-section-wire-size ini-kv-wire-size ini-emit-section-into ini-emit-kv-into
+          ini-section-name-valid? ini-key-valid? ini-value-valid?
+          ini-err-msg)
+
+  ;; ============================================================================
+  ;; 1. Bounds, Buffer Access & 10-Slot Metadata Helpers
+  ;; ============================================================================
+
+  ;; True iff `[pos .. end)` is a valid subrange of a buffer of length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; Overflow-free bounded span check: `0 <= pos <= blen` and `0 <= n <= blen - pos`.
+  (def- check-span ((blen i64) (pos i64) (n i64)) -> bool
+    (and (>= blen 0) (>= pos 0) (<= pos blen) (>= n 0) (<= n (- blen pos))))
+
+  ;; Safe byte read returning `0` when `i` is out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe byte write leaving `out` unchanged if `wp` or `b` is out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out wp b) out))
+
+  ;; Safe metadata slot read returning `-1` when `i` is out of bounds.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Safe metadata slot write leaving `m` unchanged when `i` is out of bounds.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; True iff byte `b` is a line-trim whitespace byte (space `32` or tab `9`).
+  (def- is-ws? ((b i64)) -> bool
+    (or (= b 32) (= b 9)))
+
+  ;; Allocate a fresh 10-slot metadata vector initialized to `-1`.
+  (def ini-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Return `0` when `meta` holds a valid result (`len >= 10` and `meta[0] >= 0`), else negative error code.
+  (def ini-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (let ((v (get-i64 meta 0))) (if (>= v 0) 0 v))))
+
+  ;; Clear slots `i..i+rem` of an undersized metadata vector to `-1`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond ((<= rem 0) meta) ((>= i (i64-vec-len meta)) meta)
+          (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  ;; Clear every slot of an undersized (`< 10`-slot) metadata vector to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta))) (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; Overwrite all 10 slots of `meta` (or clear every slot to `-1` when `len < 10`).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10) (clear-short-meta meta)
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+        5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+
+  ;; Record error code `err` at absolute offset `off` in `meta[0..1]` and clear slots `2..9` to `-1`.
+  (def- meta-fail-at ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
+    (meta-write meta err off -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; ============================================================================
+  ;; 2. Strict RFC 3629 UTF-8 (leaf stepper shared by validation and emitters)
+  ;; ============================================================================
+
+  ;; True when `buf[i]` is in-bounds of `buf[0..end)` and lies in `[lo, hi]`.
+  (def- utf8-cont? ((buf &u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (if (and (>= i 0) (< i end) (< i (u8-vec-len buf)))
+      (let ((b (u8-vec-ref buf i)))
+        (and (>= b lo) (<= b hi)))
+      nil))
+
+  ;; Return valid RFC 3629 UTF-8 codepoint byte width (`1..4`) at `buf[i..end)`, or `0` on invalid/truncated UTF-8.
+  (def- utf8-step ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (or (< i 0) (>= i end) (>= i (u8-vec-len buf)))
+      0
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((< b 128) 1)
+          ((< b 194) 0)
+          ((< b 224)
+           (if (and (<= (+ i 2) end) (utf8-cont? buf (+ i 1) end 128 191)) 2 0))
+          ((< b 240)
+           (if (and (<= (+ i 3) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 224) 160 128) (if (= b 237) 159 191))
+                    (utf8-cont? buf (+ i 2) end 128 191))
+             3
+             0))
+          ((< b 245)
+           (if (and (<= (+ i 4) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 240) 144 128) (if (= b 244) 143 191))
+                    (utf8-cont? buf (+ i 2) end 128 191)
+                    (utf8-cont? buf (+ i 3) end 128 191))
+             4
+             0))
+          (t 0)))))
+
+  ;; Tail-recursive RFC 3629 UTF-8 validator over `buf[i..end)` (boolean form for emitters).
+  (def- utf8-valid-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) t)
+      ((<= rem 0) nil)
+      (t
+       (let ((st (utf8-step buf i end)))
+         (if (and (> st 0) (<= st (- end i)))
+           (utf8-valid-loop buf (+ i st) end (- rem 1))
+           nil)))))
+
+  ;; True when `buf[pos..end)` is well-formed strict RFC 3629 UTF-8 (zero allocations).
+  (def- utf8-valid-span? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf)))
+      nil
+      (utf8-valid-loop buf pos end (- end pos))))
+
+  ;; ============================================================================
+  ;; 3. Pre-scan: UTF-8 (offset -2) then CR (-3) / control (-4), absolute offsets
+  ;; ============================================================================
+
+  ;; Scan `buf[i..end)` for malformed UTF-8, bare CR, and forbidden controls; records
+  ;; `meta[0]`/`meta[1]` and resets the 10 slots to zero counters on success.
+  (def- prescan-loop ((buf &u8-vec) (i i64) (end i64) (rem i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (meta-write meta 0 end 0 0 0 0 0 0 0 0))
+      ((<= rem 0) (meta-fail-at meta -1 -1))
+      (t
+       (let ((st (utf8-step buf i end)))
+         (cond
+           ((or (<= st 0) (> st (- end i))) (meta-fail-at meta -2 i))
+           ((= st 1)
+            (let ((b (get-u8 buf i)))
+              (cond
+                ((= b 13)
+                 (cond
+                   ((or (>= (+ i 1) end) (not (= (get-u8 buf (+ i 1)) 10))) (meta-fail-at meta -3 i))
+                   (t (prescan-loop buf (+ i 2) end (- rem 1) meta))))
+                ((or (<= b 8) (= b 11) (= b 12) (and (>= b 14) (<= b 31)) (= b 127))
+                 (meta-fail-at meta -4 i))
+                (t (prescan-loop buf (+ i 1) end (- rem 1) meta)))))
+           (t (prescan-loop buf (+ i st) end (- rem 1) meta)))))))
+
+  ;; ============================================================================
+  ;; 4. Line Splitting + Section-Header and Key-Value Grammar Parsers
+  ;; ============================================================================
+
+  ;; Index of first `needle` byte in `buf[i..e)`, or `e` when absent (fuel is `e - i`).
+  (def- find-byte-loop ((buf &u8-vec) (i i64) (e i64) (rem i64) (needle i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i e) e)
+      ((<= rem 0) e)
+      ((= (get-u8 buf i) needle) i)
+      (t (find-byte-loop buf (+ i 1) e (- rem 1) needle))))
+
+  ;; True iff byte `b` is forbidden for `kind` (`0` section name, `1` key, `2` quote byte).
+  (def- forbidden-byte? ((b i64) (kind i64)) -> bool
+    (cond
+      ((= kind 0) (or (= b 91) (= b 93) (= b 61) (= b 35) (= b 59) (= b 34)))
+      ((= kind 1) (or (= b 32) (= b 9) (= b 91) (= b 93) (= b 61) (= b 35) (= b 59) (= b 34)))
+      (t (= b 34))))
+
+  ;; First forbidden offset in `buf[i..e)` for `kind`, or `-1` when none (fuel is `e - i`).
+  (def- find-forbidden-loop ((buf &u8-vec) (i i64) (e i64) (rem i64) (kind i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i e) -1)
+      ((<= rem 0) -1)
+      ((forbidden-byte? (get-u8 buf i) kind) i)
+      (t (find-forbidden-loop buf (+ i 1) e (- rem 1) kind))))
+
+  ;; Index of first non-ws byte in `buf[i..e)`, or `e` when all ws (fuel is `e - i`).
+  (def- skip-ws-loop ((buf &u8-vec) (i i64) (e i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i e) e)
+      ((<= rem 0) e)
+      ((not (is-ws? (get-u8 buf i))) i)
+      (t (skip-ws-loop buf (+ i 1) e (- rem 1)))))
+
+  ;; One past the last non-ws byte in `buf[s..e)` (trimmed end), or `s` when all ws (fuel is `e - s`).
+  (def- rtrim-loop ((buf &u8-vec) (s i64) (e i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= e s) s)
+      ((<= rem 0) s)
+      ((not (is-ws? (get-u8 buf (- e 1)))) e)
+      (t (rtrim-loop buf s (- e 1) (- rem 1)))))
+
+  ;; True iff byte `b` (the byte after `\`) ends a valid quoted-value escape.
+  (def- escape-letter-ok? ((b i64)) -> bool
+    (or (= b 34) (= b 92) (= b 110) (= b 116)))
+
+  ;; Fold key/value lengths `klen`/`vlen` into `meta[8]`/`meta[9]` maxima.
+  (def- finish-entry ((meta !i64-vec) (klen i64) (vlen i64)) -> !i64-vec
+    (let ((mk (get-i64 meta 8)) (mv (get-i64 meta 9)))
+      (put-i64 (put-i64 meta 8 (if (> klen mk) klen mk)) 9 (if (> vlen mv) vlen mv))))
+
+  ;; Close a quoted value after finding its closing quote at `q`, checking trailing bytes and length.
+  (def- quoted-close ((buf &u8-vec) (q i64) (ve i64) (opening i64) (max-val-len i64)
+                      (klen i64) (meta !i64-vec)) -> !i64-vec
+    (let ((tre (skip-ws-loop buf (+ q 1) ve (- ve (+ q 1)))))
+      (cond
+        ((< tre ve) (meta-fail-at meta -10 tre))
+        ((> (- ve opening) max-val-len) (meta-fail-at meta -12 (+ opening max-val-len)))
+        (t (finish-entry meta klen (- ve opening))))))
+
+  ;; Scan quoted interior `buf[i..ve)` validating escapes; `opening` is the opening-quote offset.
+  (def- scan-quoted-loop ((buf &u8-vec) (i i64) (ve i64) (opening i64) (max-val-len i64)
+                          (klen i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i ve) (meta-fail-at meta -10 opening))
+      ((<= rem 0) (meta-fail-at meta -10 opening))
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 92)
+            (cond
+              ((>= (+ i 1) ve) (meta-fail-at meta -10 i))
+              ((not (escape-letter-ok? (get-u8 buf (+ i 1)))) (meta-fail-at meta -10 (+ i 1)))
+              (t (scan-quoted-loop buf (+ i 2) ve opening max-val-len klen meta (- rem 2)))))
+           ((= b 34) (quoted-close buf i ve opening max-val-len klen meta))
+           (t (scan-quoted-loop buf (+ i 1) ve opening max-val-len klen meta (- rem 1))))))))
+
+  ;; Validate a quoted value spanning `buf[opening..ve)` (opening quote at `opening`).
+  (def- parse-quoted-entry ((buf &u8-vec) (opening i64) (ve i64) (max-val-len i64)
+                            (klen i64) (meta !i64-vec)) -> !i64-vec
+    (scan-quoted-loop buf (+ opening 1) ve opening max-val-len klen meta (- ve (+ opening 1))))
+
+  ;; Validate a section header with `[` at `p` inside line content `[p..cend)`.
+  (def- parse-section ((buf &u8-vec) (p i64) (cend i64) (max-key-len i64) (meta !i64-vec)) -> !i64-vec
+    (let ((q (find-byte-loop buf (+ p 1) cend (- cend (+ p 1)) 93)))
+      (cond
+        ((>= q cend) (meta-fail-at meta -8 p))
+        (t
+         (let* ((ns (skip-ws-loop buf (+ p 1) q (- q (+ p 1))))
+                (ne (rtrim-loop buf (+ p 1) q (- q (+ p 1)))))
+           (cond
+             ((>= ns ne) (meta-fail-at meta -8 q))
+             (t
+              (let ((bad (find-forbidden-loop buf ns ne (- ne ns) 0)))
+                (cond
+                  ((>= bad 0) (meta-fail-at meta -8 bad))
+                  (t
+                   (let ((tre (skip-ws-loop buf (+ q 1) cend (- cend (+ q 1)))))
+                     (cond
+                       ((< tre cend) (meta-fail-at meta -8 tre))
+                       ((> (- ne ns) max-key-len) (meta-fail-at meta -11 (+ ns max-key-len)))
+                       (t (let ((ov (get-i64 meta 9))) (finish-entry meta (- ne ns) ov)))))))))))))))
+
+  ;; Validate a key-value entry whose trimmed key starts at `p` inside line content `[p..cend)`.
+  (def- parse-entry ((buf &u8-vec) (p i64) (cend i64) (max-key-len i64) (max-val-len i64)
+                     (meta !i64-vec)) -> !i64-vec
+    (let ((eq (find-byte-loop buf p cend (- cend p) 61)))
+      (cond
+        ((>= eq cend) (meta-fail-at meta -9 cend))
+        (t
+         (let ((ke (rtrim-loop buf p eq (- eq p))))
+           (cond
+             ((>= p ke) (meta-fail-at meta -9 eq))
+             (t
+              (let ((bad (find-forbidden-loop buf p ke (- ke p) 1)))
+                (cond
+                  ((>= bad 0) (meta-fail-at meta -9 bad))
+                  ((> (- ke p) max-key-len) (meta-fail-at meta -11 (+ p max-key-len)))
+                  (t
+                   (let* ((vs (skip-ws-loop buf (+ eq 1) cend (- cend (+ eq 1))))
+                          (ve (rtrim-loop buf (+ eq 1) cend (- cend (+ eq 1)))))
+                     (cond
+                       ((>= vs ve) (finish-entry meta (- ke p) 0))
+                       ((= (get-u8 buf vs) 34)
+                        (parse-quoted-entry buf vs ve max-val-len (- ke p) meta))
+                       (t
+                        (let ((qf (find-forbidden-loop buf vs ve (- ve vs) 2)))
+                          (cond
+                            ((>= qf 0) (meta-fail-at meta -10 qf))
+                            ((> (- ve vs) max-val-len) (meta-fail-at meta -12 (+ vs max-val-len)))
+                            (t (finish-entry meta (- ke p) (- ve vs))))))))))))))))))
+
+  ;; ============================================================================
+  ;; 5. Line Loop + Public Validators
+  ;; ============================================================================
+
+  ;; Validate lines from `ls` to `end`, threading line/section/entry/comment/blank counters in `meta`.
+  (def- lines-loop ((buf &u8-vec) (start i64) (end i64) (ls i64)
+                    (max-lines i64) (max-sections i64) (max-entries i64)
+                    (max-key-len i64) (max-val-len i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((< (if (< 0 (i64-vec-len meta)) (i64-vec-ref meta 0) -1) 0) meta)
+      ((>= ls end) (put-i64 meta 7 (- end start)))
+      ((<= rem 0) (meta-fail-at meta -1 -1))
+      (t
+       (let* ((nlines (if (< 2 (i64-vec-len meta)) (i64-vec-ref meta 2) -1))
+              (nblank (if (< 6 (i64-vec-len meta)) (i64-vec-ref meta 6) -1))
+              (ncomm (if (< 5 (i64-vec-len meta)) (i64-vec-ref meta 5) -1))
+              (nsec (if (< 3 (i64-vec-len meta)) (i64-vec-ref meta 3) -1))
+              (nent (if (< 4 (i64-vec-len meta)) (i64-vec-ref meta 4) -1))
+              (le (find-byte-loop buf ls end (- end ls) 10))
+              (cend (if (and (< le end) (> le ls) (= (get-u8 buf (- le 1)) 13)) (- le 1) le))
+              (cs (if (and (= ls start) (>= (- end start) 3)
+                           (= (get-u8 buf start) 239)
+                           (= (get-u8 buf (+ start 1)) 187)
+                           (= (get-u8 buf (+ start 2)) 191)) (+ start 3) ls))
+              (p (skip-ws-loop buf cs cend (- cend cs))))
+         (cond
+           ((>= nlines max-lines) (meta-fail-at meta -5 ls))
+           (t
+            (let* (((meta1 !i64-vec) (put-i64 meta 2 (+ nlines 1))))
+              (cond
+                ((>= p cend)
+                 (lines-loop buf start end (+ le 1) max-lines max-sections max-entries
+                             max-key-len max-val-len
+                             (put-i64 meta1 6 (+ nblank 1)) (- rem 1)))
+                ((or (= (get-u8 buf p) 35) (= (get-u8 buf p) 59))
+                 (lines-loop buf start end (+ le 1) max-lines max-sections max-entries
+                             max-key-len max-val-len
+                             (put-i64 meta1 5 (+ ncomm 1)) (- rem 1)))
+                ((= (get-u8 buf p) 91)
+                 (if (>= nsec max-sections)
+                   (meta-fail-at meta1 -6 ls)
+                   (let (((m2 !i64-vec) (parse-section buf p cend max-key-len
+                                                        (put-i64 meta1 3 (+ nsec 1)))))
+                     (lines-loop buf start end (+ le 1) max-lines max-sections max-entries
+                                 max-key-len max-val-len m2 (- rem 1)))))
+                (t
+                 (if (>= nent max-entries)
+                   (meta-fail-at meta1 -7 ls)
+                   (let (((m2 !i64-vec) (parse-entry buf p cend max-key-len max-val-len
+                                                       (put-i64 meta1 4 (+ nent 1)))))
+                     (lines-loop buf start end (+ le 1) max-lines max-sections max-entries
+                                 max-key-len max-val-len m2 (- rem 1)))))))))))))
+  ;; Zero-alloc strict INI validator populating all 10 slots of `meta` for `buf[start..end)`.
+  (def ini-validate-into ((buf &u8-vec) (start i64) (end i64)
+                          (max-lines i64) (max-sections i64) (max-entries i64)
+                          (max-key-len i64) (max-val-len i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) start end))
+           (< max-lines 0) (< max-sections 0) (< max-entries 0)
+           (< max-key-len 0) (< max-val-len 0))
+       (meta-fail-at meta -1 -1))
+      (t
+       (let (((m0 !i64-vec) (prescan-loop buf start end (- end start) meta)))
+         (if (< (get-i64 m0 0) 0) m0
+           (lines-loop buf start end start max-lines max-sections max-entries
+                       max-key-len max-val-len m0 (- end start)))))))
+
+  ;; Convenience validator returning `0` on valid input or `-1..-12` on error.
+  (def ini-validate ((buf &u8-vec) (start i64) (end i64)
+                     (max-lines i64) (max-sections i64) (max-entries i64)
+                     (max-key-len i64) (max-val-len i64)) -> i64
+    (ini-meta-rc
+      (ini-validate-into buf start end max-lines max-sections max-entries
+                         max-key-len max-val-len (ini-meta-new))))
+
+  ;; Convenience boolean predicate returning true iff `ini-validate` returns `>= 0`.
+  (def ini-valid? ((buf &u8-vec) (start i64) (end i64)
+                   (max-lines i64) (max-sections i64) (max-entries i64)
+                   (max-key-len i64) (max-val-len i64)) -> bool
+    (>= (ini-validate buf start end max-lines max-sections max-entries max-key-len max-val-len) 0))
+
+  ;; ============================================================================
+  ;; 6. Canonical Wire-Size Helpers & Unquoted Emitters (`!u8-vec`)
+  ;; ============================================================================
+
+  ;; Exact emitted byte length of a section header `[" + name + "]" + "\n"`, for
+  ;; `nlen` in `[0, 2^60-4]`; `-1` outside that range (`nlen + 3 <= 2^60-1`).
+  (def ini-section-wire-size ((nlen i64)) -> i64
+    (if (or (< nlen 0) (> nlen 1152921504606846972)) -1 (+ nlen 3)))
+
+  ;; Exact emitted byte length of `key + " = " + value + "\n"`, for `klen`/`vlen`
+  ;; in `[0, 2^60-1]` with `klen + vlen + 4 <= 2^60-1`; `-1` otherwise.
+  (def ini-kv-wire-size ((klen i64) (vlen i64)) -> i64
+    (cond
+      ((or (< klen 0) (< vlen 0) (> klen 1152921504606846975)) -1)
+      ((> vlen (- (- 1152921504606846975 klen) 4)) -1)
+      (t (+ (+ klen vlen) 4))))
+
+  ;; True iff byte `b` is not round-trippable for `kind` (`0` section, `1` key, `2` value).
+  (def- emitter-bad? ((b i64) (kind i64)) -> bool
+    (cond
+      ((= kind 0) (or (= b 127) (and (< b 32) (not (= b 9))) (forbidden-byte? b 0)))
+      ((= kind 1) (or (= b 127) (< b 32) (forbidden-byte? b 1)))
+      (t (or (= b 127) (and (< b 32) (not (= b 9))) (= b 34)))))
+
+  ;; True iff every byte in `buf[i..e)` is round-trippable for `kind` (tail loop, fuel is `e - i`).
+  (def- emitter-safe-loop ((buf &u8-vec) (i i64) (e i64) (kind i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i e) t)
+      ((<= rem 0) nil)
+      ((emitter-bad? (get-u8 buf i) kind) nil)
+      (t (emitter-safe-loop buf (+ i 1) e kind (- rem 1)))))
+
+  ;; True iff the in-bounds span `src[sp..sp+n)` is round-trippable for `kind`.
+  (def- span-safe? ((src &u8-vec) (sp i64) (n i64) (kind i64)) -> bool
+    (if (not (check-span (u8-vec-len src) sp n))
+      nil
+      (emitter-safe-loop src sp (+ sp n) kind n)))
+
+  ;; Exported span pre-check for emitters: true iff section name `src[sp..sp+nlen)`
+  ;; is emittable (in-bounds, strict UTF-8, non-empty, no edge ws, no forbidden or
+  ;; control/DEL bytes). Callers MUST check this plus wire-size capacity before
+  ;; calling `ini-emit-section-into`, or `out` is returned unchanged.
+  (def ini-section-name-valid? ((src &u8-vec) (sp i64) (nlen i64)) -> bool
+    (cond
+      ((or (<= nlen 0) (not (check-span (u8-vec-len src) sp nlen))) nil)
+      ((not (utf8-valid-span? src sp (+ sp nlen))) nil)
+      ((or (is-ws? (get-u8 src sp)) (is-ws? (get-u8 src (+ sp (- nlen 1)))))
+       nil)
+      (t (span-safe? src sp nlen 0))))
+
+  ;; Exported span pre-check for emitters: true iff key `src[sp..sp+klen)` is
+  ;; emittable (in-bounds, strict UTF-8, non-empty, no ws/forbidden/control/DEL,
+  ;; and not starting with the UTF-8 BOM `EF BB BF`, which the reader strips at
+  ;; `start` and would misread). Callers MUST check this plus wire-size capacity
+  ;; before calling `ini-emit-kv-into`, or `out` is returned unchanged.
+  (def ini-key-valid? ((src &u8-vec) (sp i64) (klen i64)) -> bool
+    (cond
+      ((or (<= klen 0) (not (check-span (u8-vec-len src) sp klen))) nil)
+      ((and (>= klen 3) (= (get-u8 src sp) 239)
+            (= (get-u8 src (+ sp 1)) 187) (= (get-u8 src (+ sp 2)) 191)) nil)
+      ((not (utf8-valid-span? src sp (+ sp klen))) nil)
+      (t (span-safe? src sp klen 1))))
+
+  ;; Exported span pre-check for emitters: true iff unquoted value `src[sp..sp+vlen)`
+  ;; is emittable (in-bounds, strict UTF-8, no edge ws, no quote/control/DEL;
+  ;; empty is valid). Callers MUST check this plus wire-size capacity before
+  ;; calling `ini-emit-kv-into`, or `out` is returned unchanged.
+  (def ini-value-valid? ((src &u8-vec) (sp i64) (vlen i64)) -> bool
+    (cond
+      ((not (check-span (u8-vec-len src) sp vlen)) nil)
+      ((<= vlen 0) t)
+      ((not (utf8-valid-span? src sp (+ sp vlen))) nil)
+      ((or (is-ws? (get-u8 src sp)) (is-ws? (get-u8 src (+ sp (- vlen 1)))))
+       nil)
+      (t (span-safe? src sp vlen 2))))
+
+  ;; Copy `rem` bytes from `src[sp..sp+rem)` into affine `!u8-vec` `out[wp..wp+rem)`.
+  (def- copy-u8-span ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((and (>= sp 0) (< sp (u8-vec-len src)) (>= wp 0) (< wp (u8-vec-len out)))
+       (copy-u8-span (put-u8 out wp (u8-vec-ref src sp)) (+ wp 1) src (+ sp 1) (- rem 1)))
+      (t out)))
+
+  ;; Emit canonical section header `"[" + name + "]" + "\n"`; callers MUST first
+  ;; validate with `ini-section-name-valid?` and check wire-size capacity, else
+  ;; `out` is returned unchanged; leaves `out` untouched on any violation.
+  (def ini-emit-section-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (nlen i64)) -> !u8-vec
+    (let ((sz (ini-section-wire-size nlen)))
+      (cond
+        ((< sz 0) out)
+        ((not (check-span (u8-vec-len src) sp nlen)) out)
+        ((not (check-span (u8-vec-len out) wp sz)) out)
+        ((not (ini-section-name-valid? src sp nlen)) out)
+        (t
+         (let* (((o1 !u8-vec) (put-u8 out wp 91))
+                ((o2 !u8-vec) (copy-u8-span o1 (+ wp 1) src sp nlen))
+                ((o3 !u8-vec) (put-u8 o2 (+ wp (+ 1 nlen)) 93))
+                ((o4 !u8-vec) (put-u8 o3 (+ wp (+ 2 nlen)) 10)))
+           o4)))))
+
+  ;; Emit canonical `key + " = " + value + "\n"`; callers MUST first validate with
+  ;; `ini-key-valid?` and `ini-value-valid?` and check wire-size capacity, else
+  ;; `out` is returned unchanged; leaves `out` untouched on any violation.
+  (def ini-emit-kv-into ((out !u8-vec) (wp i64)
+                         (ksrc &u8-vec) (ksp i64) (klen i64)
+                         (vsrc &u8-vec) (vsp i64) (vlen i64)) -> !u8-vec
+    (let ((sz (ini-kv-wire-size klen vlen)))
+      (cond
+        ((< sz 0) out)
+        ((not (check-span (u8-vec-len ksrc) ksp klen)) out)
+        ((not (check-span (u8-vec-len vsrc) vsp vlen)) out)
+        ((not (check-span (u8-vec-len out) wp sz)) out)
+        ((not (ini-key-valid? ksrc ksp klen)) out)
+        ((not (ini-value-valid? vsrc vsp vlen)) out)
+        (t
+         (let* (((o1 !u8-vec) (copy-u8-span out wp ksrc ksp klen))
+                ((o2 !u8-vec) (put-u8 (put-u8 (put-u8 o1 (+ wp klen) 32)
+                                                 (+ wp (+ klen 1)) 61)
+                                         (+ wp (+ klen 2)) 32))
+                ((o3 !u8-vec) (copy-u8-span o2 (+ wp (+ klen 3)) vsrc vsp vlen))
+                ((o4 !u8-vec) (put-u8 o3 (+ wp (+ (+ klen 3) vlen)) 10)))
+           o4)))))
+
+  ;; Human-readable diagnostic string for deterministic error codes `0` and `-1..-12`.
+  (def ini-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok") (-1 "bad arguments, bounds, caps, or short meta")
+      (-2 "invalid UTF-8 in input") (-3 "bare carriage return (CR not followed by LF)")
+      (-4 "forbidden control character in input") (-5 "max-lines budget exceeded")
+      (-6 "max-sections budget exceeded") (-7 "max-entries budget exceeded")
+      (-8 "malformed section header") (-9 "malformed key-value line")
+      (-10 "invalid quoted value or bad escape") (-11 "max-key-len budget exceeded")
+      (-12 "max-val-len budget exceeded")
+      (else "unknown ini_checked error"))))
