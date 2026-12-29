@@ -1,0 +1,36 @@
+;;; tests/stdlib/growth/wasm_count_test.aln -- wasm_count.aln must refuse a cost function that measures nothing
+;;; Run it from the repository root. The argument of main is the compiler to test, such as build/alien.
+(import wasm :as w)
+(import wasm_count :as wc)
+
+;; What measure returns for a cost function, or the message it stops with.
+(def- got ((inst w/WasmInstance) (fn str) (n i64) (want i64) (most i64)) -> str !try (got-of inst fn (list n) want most))
+(def- got-of ((inst w/WasmInstance) (fn str) (args (list i64)) (want i64) (most i64)) -> str !try
+  (let ((r (xa-try (lambda () -> str (let ((c (wc/measure inst fn args want most))) (cat (str (car c)) " fuel " (str (cdr c)) " bytes"))))))
+    (if (eq (at r 0) 'ok) (str (at r 1)) (format-sexp (at r 1)))))
+
+;; True when the result has the text want, else a printed line.
+(def- expect ((label str) (got str) (want str)) -> bool !io
+  (if (fx>= (string-find got want 0) 0) t (progn (print (cat "FAIL " label ": got " got ", expected " want)) nil)))
+
+(def main ((alien str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((fns (list "good" "fills" "same" "turned" "fails-building" "fails" "big-input" "endless"))
+         (inst (wc/load! alien "tests/stdlib/growth" "count_cost"
+                 (cons (cons "fills-after-input" 3) (cons (cons "three-long-args" 4) (pairs fns)))))
+         (oks (list (expect "good" (got inst "good" 1000 1000 1000000) " fuel 0 bytes")
+                    (expect "wrong result" (got inst "good" 1000 7 1000000) "returned 1000, expected 7")
+                    (expect "more than most" (got inst "good" 1000 1000 100) "-1 fuel")
+                    (expect "bytes" (got inst "fills" 100000 100000 1000000) " fuel 800016 bytes")
+                    (expect "bytes after an input" (got-of inst "fills-after-input" (list 200000 100000) 100000 100000000) " fuel 800016 bytes")
+                    (expect "bytes after a small input" (got-of inst "fills-after-input" (list 10 100000) 100000 1000000) " fuel 800016 bytes")
+                    (expect "three arguments" (got-of inst "three-long-args" (list 12 34 56) 123457 1000000) " fuel 0 bytes")
+                    (expect "work without the call" (got inst "same" 1000 1000 1000000) "without it")
+                    (expect "branches turned round" (got inst "turned" 1000 0 1000000) "without it")
+                    (expect "error while building" (got inst "fails-building" 1 0 1000000) "building its input: LispError: no input")
+                    (expect "error in the call" (got inst "fails" 1 0 1000000) "LispError: no result")
+                    (expect "large input" (got inst "big-input" 10000 10001 1000) " fuel 0 bytes")
+                    (expect "fuel after a large input" (if (fx< (wc/count inst "big-input" (list 10000) 10001 1000) 1000) "small" "large") "small")
+                    (expect "endless call" (got inst "endless" 1 1 1000000) "-1 fuel"))))
+    (if (all-true oks) "WASM_COUNT_OK" "FAIL")))
+(def- pairs ((fns (list str))) -> (list (pair str i64)) (if (null fns) nil (cons (cons (car fns) 2) (pairs (cdr fns)))))
+(def- all-true ((xs (list bool))) -> bool (or (null xs) (and (car xs) (all-true (cdr xs)))))

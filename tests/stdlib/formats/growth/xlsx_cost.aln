@@ -1,0 +1,36 @@
+;;; tests/stdlib/formats/growth/xlsx_cost.aln -- Cost functions of doc.xlsx_formula for tests/stdlib/growth/growth_test.aln
+;;; xlsx_hostile_test.aln runs these formulas natively for 100,000 cells, all of which their first letter rules out.
+(module growth.xlsx_cost
+  (import doc.xlsx :as xlsx)
+  (import doc.xlsx_formula :as xf)
+  (import doc.xlsx_types :as xt)
+  (import doc.xlsx_write :as xw)
+  (import formats_test_helpers :as th)
+  (import result :as r)
+  (export late-qmark)
+
+  ;; Text cells in rows 1 to n of column A, before acc: "z" in the odd rows and "b" in the others. A lookup can rule out "b"
+  ;; by its first letter alone, but it has to match "z" against the pattern.
+  (def- short-cells ((n i64) (acc (list xt/XlsxCell))) -> (list xt/XlsxCell)
+    (if (fx<= n 0) acc (short-cells (fx- n 1) (cons (xw/xlsx-str-cell n 1 (if (fx= (fxand n 1) 1) "z" "b")) acc))))
+
+  ;; Formula number f over n cells with the pattern pat, and its value when only cell n matches, whose text is hit.
+  (def- formula ((f i64) (n i64) (pat str) (hit str)) -> (pair str xt/XlsxCellVal)
+    (let ((cells (cat "A1:A" (str n))))
+      (cond ((fx= f 0) (cons (cat "=MATCH(" pat ", " cells ", 0)") (xt/XNum (f64 n))))
+            ((fx= f 1) (cons (cat "=VLOOKUP(" pat ", " cells ", 1, FALSE)") (xt/XStr hit)))
+            ((fx= f 2) (cons (cat "=COUNTIF(" cells ", " pat ")") (xt/XNum 1.0)))
+            (t (cons (cat "=SUMIF(" cells ", " pat ", B1:B" (str n) ")") (xt/XNum 5.0))))))
+
+  ;; Look for a pattern of m + 2 bytes whose only '?' comes last among n cells, with formula f. Only the last cell matches, so
+  ;; the value proves that the search got there. The scan for that '?' is not charged to the visit budget, so it must not be
+  ;; repeated for each cell. 1 when the value is right.
+  (def late-qmark ((f i64) (n i64) (m i64) (run i64)) -> i64
+    (let* ((za (cat "z" (th/rep "a" m))) (hit (cat za "x"))
+           (cells (short-cells (fx- n 1) (list (xw/xlsx-str-cell n 1 hit) (xw/xlsx-num-cell n 2 5.0)))))
+      (match (xw/xlsx-make-workbook (list (xw/xlsx-make-sheet "S1" (apply vec cells) nil)))
+        ((r/Err _) -1)
+        ((r/Ok wb)
+         (let ((q (formula f n (cat "\"" za "?\"") hit)))
+           (if (fx= run 0) (len (car q))
+             (match (xf/xlsx-eval-formula wb "S1" (car q)) ((r/Ok v) (if (xlsx/xlsx-cell-val-equal? v (cdr q)) 1 -1)) ((r/Err _) -1)))))))))

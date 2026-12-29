@@ -1,0 +1,99 @@
+;;; tests/stdlib/growth/growth_test.aln -- Bounds how the work of a library call grows, instead of comparing two times
+;;; Each case compares the fuel and the allocated bytes of two calls (see wasm_count.aln). The cost functions of a suite are in
+;;; the folder growth beside the other tests of its library. The counts never vary, so they change only when the compiler or
+;;; the library does. Run it from the repository root. The arguments of main are the compiler to test, such as build/alien,
+;;; and a suite.
+(import wasm :as w)
+(import wasm_count :as wc)
+
+;; A cost function with its arguments, the result it must give, and the least fuel that any code can do it with: one
+;; instruction for 16 bytes of text, or for each batch or block. Less means that the work was skipped. It is 1 where the
+;; result proves the work.
+(struct Call (fn str) (args (list i64)) (want i64) (least i64))
+;; What the call `small` takes now, in fuel and bytes, and how many percent of that the call `large` may take. The limits lie
+;; about 10 percent above what the code needs. If `small` takes more than now, that is the base, but never less: faster code
+;; must not fail, not even when it is faster for one input only. After a large speedup, write down the new numbers, or the
+;; limits allow more than they should. Code that gets slower by the same factor at every size passes up to three times now.
+;; The limits of the native tests in milliseconds are there for that.
+(struct Case (label str) (small Call) (fuel i64) (bytes i64) (large Call) (fuel-max i64) (bytes-max i64))
+;; Cost functions of the module mod in dir, each with its number of arguments, and the cases.
+(struct Suite (name str) (dir str) (mod str) (fns (list (pair str i64))) (cases (list Case)))
+
+(def- call ((fn str) (want i64) (least i64) (args (list i64))) -> Call (make-call fn args want least))
+
+;; Ten times the rows, columns or bytes in a field. The large rows of parse-mixed are more of the work than the small ones. At
+;; 100,000 rows of parse-cr, 400 KB, the collector copies more of them, so ten times the rows take up to 13 times the fuel.
+(def- csv () -> Suite
+  (make-suite "csv" "tests/stdlib/formats" "growth.csv_cost"
+    (list (cons "parse" 4) (cons "parse-cr" 2) (cons "parse-mixed" 2) (cons "format" 4))
+    (list (make-case "parse, rows" (call "parse" 1000 1000 (list 1000 3 4)) 1674967 144216 (call "parse" 10000 10000 (list 10000 3 4)) 1100 1100)
+          (make-case "parse, columns" (call "parse" 100 943 (list 100 30 4)) 2257057 170568 (call "parse" 100 9381 (list 100 300 4)) 1100 1100)
+          (make-case "parse, field length" (call "parse" 1000 7750 (list 1000 3 40)) 5191320 312168 (call "parse" 1000 75250 (list 1000 3 400)) 430 500)
+          (make-case "parse, 1,000 to 10,000 rows ended by CR alone" (call "parse-cr" 1000 250 (list 1000)) 967382 64288 (call "parse-cr" 10000 2500 (list 10000)) 1100 1100)
+          (make-case "parse, 10,000 to 100,000 rows ended by CR alone"
+                     (call "parse-cr" 10000 2500 (list 10000)) 9623132 640288 (call "parse-cr" 100000 25000 (list 100000)) 1430 1100)
+          (make-case "parse, short and 1,000-byte rows ended by CR"
+                     (call "parse-mixed" 900 6450 (list 800)) 2331916 158568 (call "parse-mixed" 9000 64500 (list 8000)) 1300 1100)
+          (make-case "format, rows" (call "format" 16000 1000 (list 1000 3 4)) 1073568 44192 (call "format" 160000 10000 (list 10000 3 4)) 1100 1100)
+          (make-case "format, columns" (call "format" 15100 943 (list 100 30 4)) 842604 36384 (call "format" 150100 9381 (list 100 300 4)) 1070 1070)
+          (make-case "format, field length" (call "format" 124000 7750 (list 1000 3 40)) 2692315 274192 (call "format" 1204000 75250 (list 1000 3 400)) 560 1030))))
+
+;; A lookup of a pattern whose only '?' comes last and which only the last cell matches: 1,000 and 30,000 bytes of pattern for
+;; the same 20,000 cells, and four times the cells for the long one.
+(def- xlsx () -> Suite
+  (make-suite "xlsx" "tests/stdlib/formats" "growth.xlsx_cost" (list (cons "late-qmark" 4))
+    (append (late-qmark "MATCH" 0 19180897 3864 10659677 32864) (append (late-qmark "VLOOKUP" 1 19186205 4320 10664801 33320)
+      (append (late-qmark "COUNTIF" 2 22649197 3472 11525293 32472) (late-qmark "SUMIF" 3 22035719 3760 11376728 32760))))))
+(def- late-qmark ((name str) (f i64) (fuel1 i64) (bytes1 i64) (fuel2 i64) (bytes2 i64)) -> (list Case)
+  (let ((large (call "late-qmark" 1 1 (list f 20000 30000))))
+    (list (make-case (cat name ", pattern length") (call "late-qmark" 1 1 (list f 20000 1000)) fuel1 bytes1 large 143 1029)
+          (make-case (cat name ", cells") (call "late-qmark" 1 1 (list f 5000 30000)) fuel2 bytes2 large 270 110))))
+
+(def- suites () -> (list Suite) (list (csv) (xlsx)))
+
+(def- find ((name str) (xs (list Suite))) -> Suite
+  (cond ((null xs) (error (cat "no growth suite " name))) ((equal (suite-name (car xs)) name) (car xs)) (t (find name (cdr xs)))))
+
+;; Percentage of a in b, rounded up to one decimal.
+(def- percent ((a i64) (b i64)) -> str
+  (let ((p (fx/ (fx+ (fx* a 1000) (fx- b 1)) b))) (cat (str (fx/ p 10)) "." (str (fxmod p 10)))))
+(def- larger ((a i64) (b i64)) -> i64 (if (fx< a b) b a))
+
+;; Fuel and bytes of a call that may take at most `most` fuel, (-1 . -1) if it takes more. Calls that have been counted are in
+;; done, so two cases can share a long one.
+(def- cost ((inst w/WasmInstance) (c Call) (most i64) (done (map str (pair i64 i64)))) -> (pair i64 i64)
+  (let ((got (get-or done (key c) (cons -1 -1))))
+    (cond ((fx< (car got) 0) (wc/measure inst (call-fn c) (call-args c) (call-want c) most))
+          ((fx> (car got) most) (cons -1 -1))
+          (t got))))
+(def- key ((c Call)) -> str (cat (call-fn c) " " (str (call-args c))))
+
+;; What is wrong with an amount of a unit, of which max percent of the base are allowed, or "".
+(def- over ((unit str) (amount i64) (base i64) (max i64)) -> str
+  (if (fx<= (fx* amount 100) (fx* base max)) "" (cat (percent amount base) " percent of the " unit ", limit " (str max))))
+(def- skipped ((what str) (c Call) (fuel i64)) -> str
+  (if (fx>= fuel (call-least c)) "" (cat "the " what " call takes " (str fuel) " fuel, but no code can do it in under " (str (call-least c)))))
+(def- first-of ((xs (list str))) -> str (cond ((null xs) "") ((equal (car xs) "") (first-of (cdr xs))) (t (car xs))))
+
+;; Print a case and return true if it is good. The small call may take three times what it takes now, and the large one twice
+;; its limit, before their fuel ends, so a bad fault can't run for long.
+(def- good-case? ((c Case) (small (pair i64 i64)) (large (pair i64 i64)) (base i64)) -> bool !io
+  (let* ((space (larger (cdr small) (case-bytes c)))
+         (why (cond ((fx< (car small) 0) (cat "the small call takes over three times the fuel it took: " (str (case-fuel c))))
+                    ((fx< (car large) 0) (cat "over " (str (fx* 2 (case-fuel-max c))) " percent of the fuel, limit " (str (case-fuel-max c))))
+                    (t (first-of (list (skipped "small" (case-small c) (car small)) (skipped "large" (case-large c) (car large))
+                                       (over "fuel" (car large) base (case-fuel-max c)) (over "bytes" (cdr large) space (case-bytes-max c))))))))
+    (print (cat (if (equal why "") "[PASS] " "[FAIL] ") (case-label c) ": " why (if (equal why "") "" "; ") "fuel " (str (car small)) " -> " (str (car large))
+                ", bytes " (str (cdr small)) " -> " (str (cdr large))
+                (if (equal why "") (cat " (" (percent (car large) base) " and " (percent (cdr large) space) " percent)") "")))
+    (equal why "")))
+(def- run ((inst w/WasmInstance) (cs (list Case)) (done (map str (pair i64 i64))) (bad i64)) -> i64 !io
+  (if (null cs) bad
+    (let* ((c (car cs)) (small (cost inst (case-small c) (fx* 3 (case-fuel c)) done)) (base (larger (car small) (case-fuel c)))
+           (large (if (fx< (car small) 0) small (cost inst (case-large c) (fx/ (fx* base (case-fuel-max c)) 50) done))))
+      (run inst (cdr cs) (put (put done (key (case-small c)) small) (key (case-large c)) large)
+           (if (good-case? c small large base) bad (fx+ bad 1))))))
+
+(def main ((alien str) (name str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((s (find name (suites))) (bad (run (wc/load! alien (suite-dir s) (suite-mod s) (suite-fns s)) (suite-cases s) (map) 0)))
+    (if (fx= bad 0) (cat "GROWTH_OK " name) (cat "FAIL: " (str bad) " of the costs of " name " are outside their limits"))))
