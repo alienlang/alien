@@ -175,6 +175,28 @@
                   "timer & stopwatch reset")))
     6))
 
+;; An out-of-range monotonic sample must not expire a timer or poison the next tick.
+(def- test-oversize-monotonic () -> i64
+  (let* ((st (cal/timer-add (cal/engine-init 0 1000) "Tea" 60000))
+         (tid (cal/countdowntimer-id (at (cal/clockcalengine-timers st) 0)))
+         (running (cal/stopwatch-start (cal/timer-start st tid)))
+         (last-good (cal/engine-tick running 2000 3000))
+         (rejected (cal/engine-tick last-good 3000 (+ (cal/MAX-TS-MS) 1)))
+         (resumed (cal/engine-tick rejected 4000 5000))
+         (tm (at (cal/clockcalengine-timers resumed) 0)))
+    (need (and (= (cal/clockcalengine-rejected-regressions rejected) 1)
+               (= (cal/clockcalengine-last-mono-ms rejected) 3000)
+               (= (cal/clockcalengine-last-epoch-ms rejected) 2000)
+               (equal (cal/clockcalengine-timers rejected) (cal/clockcalengine-timers last-good))
+               (equal (cal/clockcalengine-stopwatch rejected) (cal/clockcalengine-stopwatch last-good)))
+          "oversize monotonic sample changes only the rejection count")
+    (need (and (= (cal/clockcalengine-last-mono-ms resumed) 5000)
+               (= (cal/clockcalengine-rejected-regressions resumed) 1)
+               (cal/countdowntimer-running tm) (= (cal/countdowntimer-remaining-ms tm) 56000)
+               (= (cal/stopwatchstate-elapsed-ms (cal/clockcalengine-stopwatch resumed)) 4000))
+          "timer and stopwatch resume from the last good monotonic sample")
+    2))
+
 ;; Test recurrence rules, O(E log E) merge sort, conflict sweeps, and deterministic hashing.
 (def- test-events-conflicts-and-hash () -> i64
   (let* ((ep0 (cal/datetime-to-epoch-ms 2026 4 1 8 0 0 0))
@@ -373,7 +395,7 @@
          (st (cal/make-ClockCalEngine t 0 0 0 0 max-i64 3 (vec alarm) (vec timer) sw (vec)))
          (regress (cal/engine-tick st 0 -1152921504606846976))
          (bad-epoch (cal/engine-tick st max-i64 1))
-         (due (cal/engine-tick st 60000 max-i64))
+         (due (cal/engine-tick st 60000 (cal/MAX-TS-MS)))
          (fired (at (cal/clockcalengine-alarms due) 0))
          (expired (at (cal/clockcalengine-timers due) 0)))
     (need (equal regress st) "saturated rejection count does not abort on a regressive tick")
@@ -381,7 +403,7 @@
                (= (cal/clockcalengine-rejected-regressions bad-epoch) max-i64)
                (= (cal/countdowntimer-remaining-ms (at (cal/clockcalengine-timers bad-epoch) 0)) 59999))
           "oversize wall clock is rejected while monotonic time advances")
-    (need (= (cal/clockcalengine-last-mono-ms due) (cal/MAX-TS-MS)) "oversize monotonic time is clamped")
+    (need (= (cal/clockcalengine-last-mono-ms due) (cal/MAX-TS-MS)) "largest valid monotonic time is accepted")
     (need (and (cal/alarm-ringing fired) (= (cal/alarm-fire-count fired) max-i64)) "alarm fire count saturates")
     (need (and (cal/countdowntimer-completed expired) (= (cal/countdowntimer-fire-count expired) max-i64))
           "timer fire count saturates")
@@ -468,7 +490,8 @@
          (cc (test-candidate-conflict))
          (cv (test-event-inputs))
          (cl (test-clock-counter-limits))
-         (tot (+ c1 c2 c3 c4 c5 cx cb ci cc cv cl)))
+         (cm (test-oversize-monotonic))
+         (tot (+ c1 c2 c3 c4 c5 cx cb ci cc cv cl cm)))
     (progn
       (print (cat "OS_CALENDAR_TESTS_PASSED checks=" (str tot)))
       (print "ALL_TESTS_PASSED")
