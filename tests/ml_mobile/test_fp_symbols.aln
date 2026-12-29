@@ -217,38 +217,106 @@
                       (globals nm p apple nil)
                       (check-relocs od p kind imports)
                       (check-hidden od p apple imports)
-                      (or (not wasm) (fx= (tc/wasm-mem-grow-count (read-file p)) 0)))))
+                      (or (not wasm) (fx= (tc/wasm-mem-grow-count (read-file p)) 0)
+                          (progn (print-err (cat "[FAIL] memory.grow in FP leaf: " p)) nil)))))
         (and ok (audit-fp-objs nm od (cdr objs) kind)))))
 
-  ;; A subprocess entry point for synthetic headers. ELF/Mach-O traverse the real object audit;
-  ;; Wasm isolates its header gate because the independent instruction decoder also checks magic.
-  ;; The test tool deliberately accepts all other checks, so removing arch-ok cannot hide behind llvm.
+  ;; A subprocess entry point that runs the real object audit on one synthetic object, with a test double for llvm-nm and
+  ;; llvm-objdump. The double accepts whatever a fixture does not override, so a dropped check cannot hide behind another.
   (def header-worker ((path str) (kind str) (tool str)) -> i64 (!io !fs-ro !exec)
-    (if (if (equal kind "wasm") (arch-ok path kind) (audit-fp-objs tool tool (list path) kind)) 0 1))
+    (if (audit-fp-objs tool tool (list path) kind) 0 1))
 
-  ;; Header fixtures vary exactly one field; good controls prove the synthetic tool and driver work.
+  ;; Smallest header that each kind accepts.
+  (def- good-header ((kind str)) -> str
+    (cond ((equal kind "elf-x64") "7f454c4602010000000000000000000001003e00")
+          ((equal kind "elf-a64") "7f454c460201000000000000000000000100b700")
+          ((equal kind "macho") "cffaedfe0c000001000000000100000000000000000000000000000000000000")
+          (t "0061736d01000000")))
+
+  ;; A fixture is #(name kind header diagnostic option text): the diagnostic that must refuse it, or "" for a control, and
+  ;; the text that the test double prints when it is called with that option. Each varies exactly one property.
+  (def- bad-header ((name str) (kind str) (hex str)) -> (vec any)
+    (vec name kind hex "architecture mismatch in FP leaf" "" ""))
+  (def- tool-case ((name str) (kind str) (diag str) (opt str) (text str)) -> (vec any)
+    (vec name kind (good-header kind) diag opt text))
+
+  ;; One relocation record in the format of llvm-objdump -r. An allowed twin of each refusal proves that format.
+  (def- reloc-case ((name str) (kind str) (ok bool) (ty str) (val str)) -> (vec any)
+    (tool-case name kind (if ok "" "disallowed relocation in FP leaf") "-r"
+               (cat "RELOCATION RECORDS FOR [.text]:\nOFFSET TYPE VALUE\n0000000000000010 " ty " " val "\n")))
+
+  ;; The scalar dispatch table of an x86-64 object with the given slots.
+  (def- table-text ((slots (list str)) (acc str)) -> str
+    (if (null slots) (cat "RELOCATION RECORDS FOR [.data.rel.ro]:\nOFFSET TYPE VALUE\n" acc)
+      (table-text (cdr slots) (cat acc "00000000000000" (car slots) " R_X86_64_64 "
+                                   (if (equal (car slots) "00") ".rodata" ".text+0x40") "\n"))))
+
+  ;; Pin ELF magic/class/data/type/machine, Mach-O magic/CPU/type, Wasm magic/version/memory.grow and table relocation type;
+  ;; x64/a64 .rodata type/target, Mach-O BRANCH26/PAGE21/PAGEOFF12 symbols, scalar slot count/order/type/target, hidden/UND/globals.
   (def- header-cases () -> (list (vec any))
-    (list (vec "good-x64" "elf-x64" "7f454c4602010000000000000000000001003e00" 0)
-          (vec "good-a64" "elf-a64" "7f454c460201000000000000000000000100b700" 0)
-          (vec "good-macho" "macho" "cffaedfe0c000001000000000100000000000000000000000000000000000000" 0)
-          (vec "good-wasm" "wasm" "0061736d01000000" 0)
-          (vec "x64-in-a64" "elf-a64" "7f454c4602010000000000000000000001003e00" 1)
-          (vec "a64-in-x64" "elf-x64" "7f454c460201000000000000000000000100b700" 1)
-          (vec "bad-elf-type" "elf-x64" "7f454c4602010000000000000000000002003e00" 1)
-          (vec "bad-macho-cpu" "macho" "cffaedfe07000001000000000100000000000000000000000000000000000000" 1)
-          (vec "bad-wasm-magic" "wasm" "0161736d01000000" 1)))
+    (list (tool-case "good-x64" "elf-x64" "" "" "") (tool-case "good-a64" "elf-a64" "" "" "")
+          (tool-case "good-macho" "macho" "" "" "") (tool-case "good-wasm" "wasm" "" "" "")
+          (bad-header "x64-in-a64" "elf-a64" (good-header "elf-x64"))
+          (bad-header "a64-in-x64" "elf-x64" (good-header "elf-a64"))
+          (bad-header "bad-elf-magic" "elf-x64" "00454c4602010000000000000000000001003e00")
+          (bad-header "elf32-class" "elf-x64" "7f454c4601010000000000000000000001003e00")
+          (bad-header "bad-elf-data" "elf-x64" "7f454c4602020000000000000000000001003e00")
+          (bad-header "bad-elf-type" "elf-x64" "7f454c4602010000000000000000000002003e00")
+          (bad-header "bad-macho-magic" "macho" "cefaedfe0c000001000000000100000000000000000000000000000000000000")
+          (bad-header "bad-macho-cpu" "macho" "cffaedfe07000001000000000100000000000000000000000000000000000000")
+          (bad-header "linked-macho" "macho" "cffaedfe0c000001000000000200000000000000000000000000000000000000")
+          (bad-header "bad-wasm-magic" "wasm" "0161736d01000000")
+          (bad-header "bad-wasm-version" "wasm" "0061736d02000000")
+          (bad-header "bad-wasm-version-byte1" "wasm" "0061736d01010000")
+          (bad-header "bad-wasm-version-byte2" "wasm" "0061736d01000100")
+          (bad-header "bad-wasm-version-byte3" "wasm" "0061736d01000001")
+          (vec "wasm-no-grow" "wasm" "0061736d010000000104016000000302010005030100010a0701050041001a0b" "" "" "")
+          (vec "wasm-grow" "wasm" "0061736d010000000104016000000302010005030100010a09010700410040001a0b"
+               "memory.grow in FP leaf" "" "")
+          (reloc-case "x64-reloc-rodata" "elf-x64" t "R_X86_64_PC32" ".rodata-0x4")
+          (reloc-case "x64-reloc-foreign" "elf-x64" nil "R_X86_64_PC32" "memcpy-0x4")
+          (reloc-case "x64-reloc-absolute" "elf-x64" nil "R_X86_64_64" ".rodata")
+          (reloc-case "a64-reloc-rodata" "elf-a64" t "R_AARCH64_ADD_ABS_LO12_NC" ".rodata")
+          (reloc-case "a64-reloc-foreign" "elf-a64" nil "R_AARCH64_ADD_ABS_LO12_NC" "memcpy")
+          (reloc-case "a64-reloc-absolute" "elf-a64" nil "R_AARCH64_ABS64" ".rodata")
+          (reloc-case "macho-call-own" "macho" t "ARM64_RELOC_BRANCH26" "_ampk_canary")
+          (reloc-case "macho-call-foreign" "macho" nil "ARM64_RELOC_BRANCH26" "_memcpy")
+          (reloc-case "macho-page-own" "macho" t "ARM64_RELOC_PAGE21" "l_xa_canary")
+          (reloc-case "macho-page-foreign" "macho" nil "ARM64_RELOC_PAGE21" "_memcpy")
+          (reloc-case "macho-pageoff-own" "macho" t "ARM64_RELOC_PAGEOFF12" "l_xa_canary")
+          (reloc-case "macho-pageoff-foreign" "macho" nil "ARM64_RELOC_PAGEOFF12" "_memcpy")
+          (reloc-case "wasm-reloc-memory" "wasm" t "R_WASM_MEMORY_ADDR_LEB" "ampk_canary")
+          (reloc-case "wasm-reloc-table" "wasm" nil "R_WASM_TABLE_INDEX_SLEB" "ampk_canary")
+          (tool-case "full-ampk_scalar_s" "elf-x64" "" "-r" (table-text (scalar-table-slots) ""))
+          (tool-case "short-ampk_scalar_s" "elf-x64" "disallowed relocation in FP leaf" "-r"
+                     (table-text (reverse (cdr (reverse (scalar-table-slots)))) ""))
+          (tool-case "swapped-ampk_scalar_s" "elf-x64" "disallowed relocation in FP leaf" "-r"
+                     (table-text (s/split-ws "00 10 08 18 28 30 38 40 48 50 60 68 70 78 80 88 90 a8") ""))
+          (tool-case "type-ampk_scalar_s" "elf-x64" "disallowed relocation in FP leaf" "-r"
+                     (s/replace-all (table-text (scalar-table-slots) "") "0000000000000008 R_X86_64_64"
+                                    "0000000000000008 R_X86_64_32"))
+          (tool-case "target-ampk_scalar_s" "elf-x64" "disallowed relocation in FP leaf" "-r"
+                     (s/replace-all (table-text (scalar-table-slots) "") "0000000000000008 R_X86_64_64 .text+0x40"
+                                    "0000000000000008 R_X86_64_64 memcpy"))
+          (tool-case "visible-global" "elf-x64" "non-hidden or non-ampk_ global in FP leaf" "-t"
+                     "0000000000000000 g F .text 00000001 ampk_canary\n")
+          (tool-case "undefined-symtab" "elf-x64" "non-hidden or non-ampk_ global in FP leaf" "-t"
+                     "0000000000000000 g F .text 00000001 .hidden ampk_canary\n0000000000000000 *UND* 00000000 memcpy\n")
+          (tool-case "undefined-nm" "elf-x64" "undefined symbols in FP leaf" "-uj" "memcpy\n")
+          (tool-case "foreign-global" "elf-x64" "external definitions" "-gj" "ampk_canary\nmemcpy\n")))
 
-  ;; Execute every fixture, requiring exact refusal status and the architecture diagnostic for negatives.
+  ;; Execute every fixture, requiring exact refusal status and its own diagnostic for negatives.
   ;; Expected child failures stay captured, never leaking [FAIL] into a successful parent suite's output.
   (def- header-cases-loop ((cases (list (vec any))) (dir str) (bin str) (tool str)) -> bool (!io !fs !fs-ro !exec)
     (if (null cases) t
-      (let* ((c (car cases)) (path (cat dir "/" (at c 0) ".o"))
+      (let* ((c (car cases)) (path (cat dir "/" (at c 0) ".o")) (good (equal (at c 3) ""))
              (_ (write-file path (s/hex-to-bytes (at c 2))))
+             (_ (if (equal (at c 4) "") nil (write-file (cat path (at c 4)) (at c 5))))
              (r (sh/exec-timeout 10 nil (list bin path (at c 1) tool) ""))
-             (ok (and (fx= (at r 0) (at c 3))
-                      (if (fx= (at c 3) 0) (equal (s/trim (at r 2)) "")
-                        (s/contains (at r 2) "architecture mismatch in FP leaf")))))
-        (if (not ok) (print-err (cat "[FAIL] FP header canary: " (at c 0) " rc=" (str (at r 0)) "\n" (at r 2))))
+             (ok (and (fx= (at r 0) (if good 0 1))
+                      (if good (equal (s/trim (at r 2)) "") (s/contains (at r 2) (at c 3))))))
+        (if (not ok) (print-err (cat "[FAIL] FP header canary: " (at c 0) " rc=" (str (at r 0)) ", want "
+                                     (if good "acceptance" (cat "refusal: " (at c 3))) "\n" (at r 2))))
         (and ok (header-cases-loop (cdr cases) dir bin tool)))))
 
   ;; Bare AArch64 defines only the fallback entry point and the two C tier tables.
@@ -312,21 +380,41 @@
                                    "global defined:\n" (at gsyms 1) "all defined:\n" (at syms 1) "undefined:\n" (at und 1)
                                    (at r 2) (at gsyms 2) (at syms 2) (at und 2))) 1))))))
 
-  ;; Use one compiled driver and a deliberately architecture-blind nm/objdump test double.
-  ;; Every fixture is regenerated under a private cleaned-up tree, independent of shipped objects.
+  ;; Fixtures without a diagnostic, which the audit must accept.
+  (def- control-count ((cases (list (vec any))) (n i64)) -> i64
+    (if (null cases) n (control-count (cdr cases) (if (equal (at (car cases) 3) "") (fx+ n 1) n))))
+
+  ;; One expected verdict of a link rule, which prints no diagnostic of its own.
+  (def- link-rule ((name str) (got bool) (want bool)) -> bool !io
+    (or (eq got want) (progn (print-err (cat "[FAIL] FP link canary: " name (if want " refused" " accepted"))) nil)))
+
+  ;; Deployment tags and whole-symbol matching of the Metal links, against the same test double.
+  (def- link-canaries ((dir str) (tool str)) -> bool (!io !fs !exec)
+    (let* ((objs (list (cat dir "/tagged.o"))) (roots (math-roots (list "exp")))
+           (_ (write-file (cat (car objs) "--macho") " platform macos\n    minos 14.0\n")))
+      (and (link-rule "matching deployment target" (tags tool objs "macos" "14.0") t)
+           (link-rule "other minimum version" (tags tool objs "macos" "15.0") nil)
+           (link-rule "other platform" (tags tool objs "ios" "14.0") nil)
+           (link-rule "exported math root" (present roots "\n_ampk_math_e10_exp_f32\n") t)
+           (link-rule "longer symbol for a math root" (present roots "\n_ampk_math_e10_exp_f32x4\n") nil))))
+
+  ;; Use one compiled driver and a deliberately blind nm/objdump test double. It prints the file named by the object and
+  ;; the option when there is one. Every fixture is regenerated under a private cleaned-up tree, independent of shipped objects.
   (def- header-canaries-in ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((driver (cat dir "/header-worker.aln")) (tool (cat dir "/header-tool"))
+    (let* ((driver (cat dir "/header-worker.aln")) (tool (cat dir "/header-tool")) (cases (header-cases))
            (_ (write-file driver (cat "(import test_fp_symbols :as fp)\n"
                   "(def xa-cli-main () -> i64 (!io !fs-ro !exec)\n"
                   "  (let ((a (cdr (sys-argv)))) (fp/header-worker (car a) (cadr a) (nth 2 a))))\n")))
-           (_ (write-file tool (cat "#!/bin/sh\ncase \"$*\" in *macho*) p=_ampk_;; *) p=ampk_;; esac\n"
+           (_ (write-file tool (cat "#!/bin/sh\nfor o; do :; done\nif [ -f \"$o$1\" ]; then cat \"$o$1\"; exit; fi\n"
+                  "case \"${o##*/}\" in *macho*) p=_ampk_;; *) p=ampk_;; esac\n"
                   "case \"$1\" in -uj|-r) exit 0;; -gj) printf '%scanary\\n' \"$p\";;"
                   " -t) printf '0000000000000000 g F .text 00000001 .hidden %scanary\\n' \"$p\";; *) exit 1;; esac\n")))
            (_ (sh/chmod "700" tool))
            (built (sh/exec-cmd (append (list "build/alien-run" "--build-only") (cdr (runner-argv driver))) ""))
-           (bin (s/trim (at built 1))))
-      (if (and (fx= (at built 0) 0) (not (equal bin "")) (header-cases-loop (header-cases) dir bin tool))
-        (progn (print "[PASS] FP header canaries: 4 valid controls, 5 malformed objects refused") (bare-cpu-symbol dir))
+           (bin (s/trim (at built 1))) (good (control-count cases 0)))
+      (if (and (fx= (at built 0) 0) (not (equal bin "")) (header-cases-loop cases dir bin tool) (link-canaries dir tool))
+        (progn (print (cat "[PASS] FP header canaries: " (str good) " valid controls, " (str (fx- (len cases) good))
+                           " malformed objects and 3 bad links refused")) (bare-cpu-symbol dir))
         (progn (print-err (cat "[FAIL] FP header canaries\n" (at built 2))) 1))))
 
   ;; Import-set and symbol-table canaries complement the relocation checks, including the zero-import default.

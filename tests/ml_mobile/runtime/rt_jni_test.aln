@@ -506,6 +506,69 @@
        (progn (fc/write-sampling p 0.0 1 1.0 -0.05 1.0 0) (fx= (sampling p 48) 1))
        (progn (fc/write-sampling p 0.0 1 1.0 0.0 10.001 0) (fx= (sampling p 48) 1))))
 
+;; One named check of a leaf's result. Prints both values when they differ.
+(def- canary ((name str) (got int) (want int)) -> bool !io
+  (or (= got want) (progn (fail (cat "jni_native canary: " name " got=" (str got) " want=" (str want))) nil)))
+
+;; Verdict of the sampling leaf on a valid record with the given temperature, top_p and min_p.
+(def- sampled ((p int) (temp f64) (top f64) (minp f64)) -> i64 !ffi
+  (progn (fc/write-sampling p temp 0 top minp 1.0 0) (sampling p 48)))
+
+;; Each argument just outside its range, alone, and the negative zeros. A sign bit alone must not refuse temperature or
+;; min_p, whose zero is valid, but does refuse top_p.
+(def- check-refusals ((p int)) -> bool (!ffi !io)
+  (let ((dst (ffi-ptr-add p 4096)))
+    (and (canary "top_p at one" (sampled p 0.0 1.0 0.0) 0)
+         (canary "top_p above one" (sampled p 0.0 1.0001 0.0) 1) (canary "negative top_p" (sampled p 0.0 -0.5 0.0) 1)
+         (canary "top_p -0.0" (sampled p 0.0 -0.0 0.0) 1) (canary "negative temperature" (sampled p -0.5 1.0 0.0) 1)
+         (canary "temperature -0.0" (sampled p -0.0 1.0 0.0) 0) (canary "min_p -0.0" (sampled p 0.0 1.0 -0.0) 0)
+         ;; An install refuses both sentinel addresses and a table of any other size, and leaves the table alone.
+         (progn (ffi-memset p 0 1088) (canary "install of address 1" (slot p 1024 1 0) -1))
+         (canary "install of address 0" (slot p 1024 0 0) -1) (canary "slot table of 1025 bytes" (slot p 1025 4096 0) 0)
+         (canary "refused install writes a slot" (ffi-read-ptr p 0) 0)
+         ;; A path that exactly fills its destination leaves no room for the terminator.
+         (progn (ffi-memset p 97 8192) (canary "path without room for its NUL" (path-copy p 8 dst 8 8 0 0 0) -2))
+         (canary "byte after a refused path" (ffi-read-u8 dst 8) 97) (canary "element width 2" (copy-size 8 1 4096 2) -2))))
+
+;; Slot table and error keys behind the hosted FFI. This program links them but not their Alien caller, so its keys are unused.
+(extern-c ffi-slot "ampk_ffi_e3_slot_op" ((slots c-ptr) (size i64) (arg c-ptr) (mode i64)) -> u64)
+(extern-c ffi-live-slot "ampk_ffi_slot_op" ((arg c-ptr) (mode i64)) -> u64)
+(extern-c ffi-release "ampk_ffi_slot_release" ((slot i64)) -> i64)
+(extern-c ffi-keys-state "ampk_ffi_error_keys_state" () -> i64)
+(extern-c ffi-key "ampk_ffi_error_key" ((which i64)) -> u64)
+(extern-c ffi-claim-keys "ampk_ffi_claim_error_keys" () -> i64)
+(extern-c ffi-publish-keys "ampk_ffi_publish_error_keys" ((keys c-ptr) (n u64) (ready i64)) -> i64)
+
+;; Allocate every slot from i on in the private and live tables. Handles start above the first generation, 128.
+(def- fill-ffi-slots ((p int) (i i64)) -> bool (!ffi !io)
+  (or (fx= i 64)
+      (and (canary (cat "FFI slot " (str i)) (ffi-slot p 1536 (fx+ 4096 i) 0) (fx+ 129 i))
+           (canary (cat "FFI live slot " (str i)) (ffi-live-slot (fx+ 4096 i) 0) (fx+ 129 i)) (fill-ffi-slots p (fx+ i 1)))))
+
+;; A null context, a slot that is only marked busy, a tagged context, a malformed handle, the last slot and a full table.
+;; Then the life of the error keys: a creator that fails gives up its claim, and two published keys stay distinct and cannot
+;; be claimed again.
+(def- check-ffi-state ((p int)) -> bool (!ffi !io)
+  (ffi-memset p 0 1536)
+  (and (canary "FFI null context" (ffi-slot p 1536 0 0) 0) (canary "FFI generation after a null context" (ffi-read-u32 p 8) 0)
+       (progn (ffi-write-i32 p 12 1) (canary "FFI busy slot skipped" (ffi-slot p 1536 (tagged-address) 0) 130))
+       (canary "FFI tagged context" (ffi-slot p 1536 130 1) (tagged-address))
+       (canary "FFI handle of generation 0" (ffi-slot p 1536 1 1) 1)
+       (progn (ffi-memset p 0 1536) (fill-ffi-slots p 0)) (canary "FFI full table" (ffi-slot p 1536 4096 0) 0)
+       (canary "FFI last handle" (ffi-slot p 1536 192 2) 4159)
+       (canary "FFI last slot acquired" (ffi-live-slot 192 1) 4159)
+       (canary "FFI last slot released" (ffi-release 63) 0)
+       (canary "FFI last slot reacquired" (ffi-live-slot 192 1) 4159)
+       (canary "FFI last slot released again" (ffi-release 63) 0)
+       (canary "FFI last live handle closed" (ffi-live-slot 192 2) 4159)
+       (progn (ffi-write-i64 p 0 1311768467463790320) (ffi-write-i64 p 8 81985529216486895) t)
+       (canary "error keys at start" (ffi-keys-state) 0) (canary "first claim" (ffi-claim-keys) 0)
+       (canary "claim while creating" (ffi-claim-keys) 1) (canary "publish of a failure" (ffi-publish-keys p 16 0) 0)
+       (canary "state after a failure" (ffi-keys-state) 0) (canary "claim after a failure" (ffi-claim-keys) 0)
+       (canary "publish of two keys" (ffi-publish-keys p 16 1) 0) (canary "state after publication" (ffi-keys-state) 2)
+       (canary "message key" (ffi-key 0) 1311768467463790320) (canary "metadata key" (ffi-key 1) 81985529216486895)
+       (canary "claim after publication" (ffi-claim-keys) 2)))
+
 ;; Option and verdict leaves of the Apple timing host.
 (extern-c host-arg "ampk_host_arg" ((cfg c-ptr) (size i64) (arg c-ptr) (n i64)) -> i64)
 (extern-c host-verdict "ampk_host_verdict"
@@ -594,10 +657,11 @@
 (def- check-native () -> bool (!ffi !io)
   (let* ((p (fc/xalloc 8192))
          (ok (and (not (= p 0)) (check-slots p) (fuzz-jni p 10000 72871)
-                  (check-buffers) (check-sampling p) (check-sampling-adversarial p) (check-strings p) (check-steps p) (check-host p))))
+                  (check-buffers) (check-sampling p) (check-sampling-adversarial p) (check-strings p) (check-steps p) (check-host p)
+                  (check-refusals p) (check-ffi-state p))))
     (fc/xfree p)
-    (if ok (print "[PASS] jni_native: 64 slots, busy/ABA/retirement, sampling and 10000 boundary cases")
-      (fail "jni_native slot, fuzz, buffer, sampling, text or call contract, or the Apple timing host's options or verdict"))
+    (if ok (print "[PASS] jni_native: 64 slots, busy/ABA/retirement, sampling, FFI state and 10000 boundary cases")
+      (fail "jni_native slot, fuzz, buffer, sampling, text, call or FFI state contract, or the Apple timing host's options or verdict"))
     ok))
 
 ;; ---- Whisper JNI checks ----
