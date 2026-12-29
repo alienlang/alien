@@ -1,0 +1,61 @@
+;;; Warm in-process full-API timings; no load-sensitive timing assertion.
+;;; Pin the process externally and report validator, size and emitter ns/byte.
+(import link_header_checked :as lh)
+
+;; Fill a repeated ordinary link or hostile short parameter before timing.
+(def- fill ((b !u8-vec) (s str) (i i64) (e i64)) -> !u8-vec
+  (if (fx>= i e) b
+    (fill (u8-vec-set b i (byte s (fxmod i (len s)))) s (fx+ i 1) e)))
+;; Pad only the last quoted title, keeping exact requested input byte lengths.
+(def- title ((b !u8-vec) (i i64) (e i64)) -> !u8-vec
+  (if (fx>= i e) b (title (u8-vec-set b i 120) (fx+ i 1) e)))
+;; Copy the final link prefix after the repeated ordinary entries.
+(def- copy-prefix ((b !u8-vec) (s str) (i i64) (p i64)) -> !u8-vec
+  (if (fx>= i (len s)) b
+    (copy-prefix (u8-vec-set b (fx+ p i) (byte s i)) s (fx+ i 1) p)))
+;; Inputs are either ordinary rel/title links or an 8/16 KB ;a=b parameter storm.
+(def- input ((n i64) (hostile bool)) -> !u8-vec
+  (if hostile
+    (u8-vec-set (u8-vec-set (fill (u8-vec-make n 0) "=b;a" 2 n) 0 60) 1 62)
+    (let* ((s "<https://example.org/articles/12345?page=2>; rel=\"next\"; title=\"Next article page\", ")
+           (prefix "<https://example.org/articles/12345?page=2>; rel=\"next\"; title=\"")
+           (links (fx+ 1 (fx/ (fx- n (len prefix)) (len s)))) (p (fx* (fx- links 1) (len s)))
+           ((b0 !u8-vec) (fill (u8-vec-make n 0) s 0 p))
+           ((b1 !u8-vec) (copy-prefix b0 prefix 0 p))
+           ((b2 !u8-vec) (title b1 (fx+ p (len prefix)) (fx- n 1))))
+      (u8-vec-set b2 (fx- n 1) 34))))
+;; Mode 0 validates into reusable meta; mode 1 sizes; mode 2 validates and emits.
+(def- scans ((b &u8-vec) (n i64) (size i64) (iters i64) (mode i64)
+             (m !i64-vec) (out !u8-vec)) -> i64
+  (if (fx<= iters 0) 0
+    (case mode
+      (0 (let (((next !i64-vec) (lh/link-validate-into b 0 n 0 n n n m)))
+           (if (and (fx= (lh/link-meta-rc next) 0) (fx= (lh/link-meta-get next 10) size))
+             (scans b n size (fx- iters 1) mode next out) (error "validator timing correctness"))))
+      (1 (if (fx= (lh/link-canonical-size b 0 n 0 n n n) size)
+           (scans b n size (fx- iters 1) mode m out) (error "size timing correctness")))
+      (else (let (((next !u8-vec) (lh/link-emit-canonical-into b 0 n 0 n n n size out 0)))
+              (if (fx= (u8-vec-ref next 0) 60)
+                (scans b n size (fx- iters 1) mode m next) (error "emitter timing correctness")))))))
+;; Time warmed API calls only, excluding construction and process startup.
+(def- measure ((n i64) (iters i64) (mode i64) (hostile bool)) -> str !io
+  (let* ((b (input n hostile)) (size (lh/link-canonical-size b 0 n 0 n n n))
+         ((m !i64-vec) (lh/link-meta-new)) ((out !u8-vec) (u8-vec-make size 0))
+         (warm (scans b n size 20 mode m out))
+         ((meta !i64-vec) (lh/link-meta-new)) ((dst !u8-vec) (u8-vec-make size 0))
+         (start (sys-time-ns)) (done (scans b n size iters mode meta dst))
+         (elapsed (fx- (sys-time-ns) start)))
+    (if (and (fx= warm 0) (fx= done 0))
+      (cat (case mode (0 "validator") (1 "size") (else "emitter"))
+        (if hostile " hostile" " ordinary") " bytes=" (str n) " iterations=" (str iters)
+        " ns/byte=" (str (f64/ (f64 elapsed) (f64 (fx* n iters)))))
+      (error "timing result"))))
+;; Report all three APIs at both short and long sizes, including hostile 8 KB.
+(def- modes ((mode i64)) -> i64 !io
+  (if (fx>= mode 3) 0
+    (progn (print (measure 133 20000 mode nil)) (print (measure 797 5000 mode nil))
+      (print (measure 83000 100 mode nil)) (print (measure 830000 10 mode nil))
+      (print (measure 8194 1000 mode t)) (print (measure 16386 500 mode t))
+      (modes (fx+ mode 1)))))
+;; Package tests check exact deterministic results, not wall-clock ceilings.
+(def main () -> str !io (progn (modes 0) "LINK_TIMING_OK"))

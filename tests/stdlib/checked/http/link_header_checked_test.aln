@@ -1,0 +1,504 @@
+;;; Link header boundary, iterator, canonical and zero-allocation caller suite.
+(import link_header_checked :as lh)
+
+;; Convert byte strings without decoding; enables obs-text and CTL tests.
+(def- fill ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i (len s)) out (fill s (fx+ i 1) (u8-vec-set out i (byte s i)))))
+;; Allocate the input before any allocation probe loop.
+(def- bytes ((s str)) -> !u8-vec (fill s 0 (u8-vec-make (len s) 0)))
+;; Loud assertions retain the input name in diagnostics.
+(def- ck ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat name " got=" (str got) " want=" (str want)))))
+;; Check raw spans using a string buffer only outside zero-GC paths.
+(def- text-loop ((b &u8-vec) (s i64) (e i64) (out !strbuf)) -> str
+  (if (fx>= s e) (strbuf-to-str out)
+    (text-loop b (fx+ s 1) e (strbuf-push-byte! out (u8-vec-ref b s)))))
+;; Test-only text conversion.
+(def- text ((b &u8-vec) (s i64) (e i64)) -> str
+  (text-loop b s e (strbuf-new (fx- e s))))
+;; Assert predicates without coercing booleans into integers.
+(def- yes ((name str) (v bool)) -> i64 (if v 0 (error name)))
+;; Generic canary scan for affine outputs.
+(def- all ((b &u8-vec) (i i64) (e i64) (v i64)) -> bool
+  (if (fx>= i e) t (and (fx= (u8-vec-ref b i) v) (all b (fx+ i 1) e v))))
+;; Metadata tails and short buffers must never change.
+(def- mall ((m &i64-vec) (i i64) (e i64) (v i64)) -> bool
+  (if (fx>= i e) t (and (fx= (i64-vec-ref m i) v) (mall m (fx+ i 1) e v))))
+;; Every failed field resets counters, unlike partial-prefix parsers.
+(def- failure ((m &i64-vec) (rc i64) (off i64)) -> bool
+  (and (fx= (lh/link-meta-rc m) rc) (fx= (lh/link-meta-get m 1) off)
+       (mall m 2 11 -1) (fx= (i64-vec-ref m 11) (fx- 0 rc))))
+;; Walk entries with the same total parameter budget; stop without probing a
+;; strict empty suffix after a successful final entry. No byte before s is read.
+(def- walk ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (out !i64-vec)) -> (values i64 i64)
+  (let* (((en !i64-vec) (lh/link-next-entry-into b s e f ml mp out))
+         (rc (i64-vec-ref en 6)) (next (i64-vec-ref en 5)))
+    (progn (if (fx>= rc 0) (yes "iterator next within span" (and (fx>= next s) (fx<= next e))))
+      (cond ((fx< rc 0) (values rc next)) ((or (fx= rc 1) (fx>= next e)) (values 0 -1))
+            (t (walk b next e f ml (fx- mp (i64-vec-ref en 4)) en))))))
+;; Verify every exact error behind both zero and non-NUL prefix/suffix sentinels.
+(def- err ((s str) (f i64) (ml i64) (lk i64) (mp i64) (rc i64) (off i64)) -> i64
+  (let* ((b (bytes s)) (p (bytes (cat "XYZ" s "ZZ")))
+         ((m !i64-vec) (lh/link-validate-into b 0 (len s) f ml lk mp (i64-vec-make 14 77)))
+         ((n !i64-vec) (lh/link-validate-into p 3 (fx+ 3 (len s)) f ml lk mp (i64-vec-make 14 88))))
+    (progn (yes s (failure m rc off))
+           (yes s (failure n rc (if (fx< off 0) off (fx+ off 3))))
+           (yes "error meta tail" (and (mall m 12 14 77) (mall n 12 14 88)))
+           (ck "size exact validator error" (lh/link-canonical-size b 0 (len s) f ml lk mp) rc)
+           (ck "check exact validator error" (lh/link-emit-canonical-check b 0 (len s) f ml lk mp 0 0 0) rc)
+           (yes "emitter failure canary" (all (lh/link-emit-canonical-into b 0 (len s) f ml lk mp 0 (u8-vec-make 8 170) 0) 0 8 170))
+           (if (fx> lk 0)
+             (bind (wr wo) (walk b 0 (len s) f ml mp (i64-vec-make 7 0))
+               (progn (ck "walk exact error" wr rc) (ck "walk exact offset" wo off))) 0) 0)))
+;; Scalar convenience accepts only rc zero.
+(def- valid ((s str) (f i64)) -> i64
+  (let ((b (bytes s))) (lh/link-validate b 0 (len s) f 4096 100 100)))
+;; Inject arbitrary octets without relying on source-reader escape extensions.
+(def- valid-byte ((s str) (i i64) (v i64)) -> i64
+  (lh/link-validate (u8-vec-set (bytes s) i v) 0 (len s) 0 4096 100 100))
+;; Error precedence and all -1..-14 codes, at start=0 and start>0.
+(def- errors () -> i64
+  (progn
+    (err "<>" 16 4096 10 10 -1 -1)
+    (err "<>" -1 4096 10 10 -1 -1)
+    (err "<>" 0 -1 10 10 -1 -1)
+    (err "<>" 0 4096 10 -1 -1 -1)
+    (err " \t " 0 4096 10 10 -2 3)
+    (err "<>;*=x" 0 4096 10 10 -11 5)
+    (err "" 0 4096 10 10 -2 0)
+    (err ",<>" 0 4096 10 10 -2 0)
+    (err "<> , " 0 4096 10 10 -2 5)
+    (err "x" 0 4096 10 10 -3 0)
+    (err "<a b>" 0 4096 10 10 -4 2)
+    (err "<a\"b>" 0 4096 10 10 -4 2)
+    (err "<a{b}>" 0 4096 10 10 -4 2)
+    (err "<a}b>" 0 4096 10 10 -4 2)
+    (err "<a|b>" 0 4096 10 10 -4 2)
+    (err "<a\\b>" 0 4096 10 10 -4 2)
+    (err "<a^b>" 0 4096 10 10 -4 2)
+    (err "<a`b>" 0 4096 10 10 -4 2)
+    (err "<a>," 0 4096 10 10 -2 4)
+    (err "<a%G0>" 0 4096 10 10 -5 2)
+    (err "<a" 0 4096 10 10 -6 2)
+    (err "<> x" 0 4096 10 10 -7 3)
+    (err "<>; =a" 0 4096 10 10 -8 4)
+    (err "<>;a=" 0 4096 10 10 -9 5)
+    (err "<>;a" 0 4096 10 10 -9 4)
+    (err "<>;a=\"x" 0 4096 10 10 -10 7)
+    (err "<>;title*=ascii''a" 0 4096 10 10 -11 10)
+    (err "<>;a*=UTF-8" 0 4096 10 10 -11 11)
+    (err "<>" 4 4096 10 10 -12 2)
+    (err "<>;rel=a;REL=b" 8 4096 10 10 -13 9)
+    (err "<>" 0 1 10 10 -14 0)
+    (err "<>" 0 4096 0 10 -14 0)
+    (err "<>;a=b" 0 4096 10 0 -14 2)
+    (err "<>;a=b,<>;c=d" 0 4096 10 1 -14 9)
+    (err "<>;rel=a;REL=\"bad" 8 4096 10 10 -13 9)
+    (err "<%ZZ\n>" 0 4096 10 10 -5 1)
+    (err "<a b%ZZ>" 0 4096 10 10 -4 2)
+    (err "<>;title*=\"UTF-8''x\"" 0 4096 10 10 -11 10)
+    (err "<>;a=\"x\n\"" 0 4096 10 10 -10 7)
+    (err "<>;a=\"x\\\n\"" 0 4096 10 10 -10 7)
+    (err "<>;title*=UTF-8'en'%G0" 0 4096 10 10 -11 19)
+    (err "<>;title*=UTF-8'en'a*" 0 4096 10 10 -11 20)
+    0))
+;; All policy bits, character classes, case-insensitive singleton names.
+(def- grammar () -> i64
+  (progn
+    (ck "flag none" (lh/FLAG-NONE) 0) (ck "flag empty" (lh/FLAG-ALLOW-EMPTY-ELEMENTS) 1)
+    (ck "flag valueless" (lh/FLAG-ALLOW-VALUELESS-PARAM) 2) (ck "flag rel" (lh/FLAG-REQUIRE-REL) 4)
+    (ck "flag singleton" (lh/FLAG-REJECT-DUPLICATE-SINGLETONS) 8)
+    (ck "basic" (valid "<https://example.org/a%20b>; rel=\"next\"; title*=UTF-8''hello%20world" 0) 0)
+    (ck "empty ref" (valid "<>" 0) 0)
+    (ck "relative" (valid "<../a?x=y#z>" 0) 0)
+    (ck "empty allow" (valid " , , <> , , " 1) 0)
+    (ck "empty field" (valid " \t " 1) 0)
+    (ck "valueless" (valid "<>;a;rel" 6) 0)
+    (ck "valueless ext forbidden" (valid "<>;a*" 2) -11)
+    (ck "duplicates allowed" (valid "<>;rel=a;REL=b;title=x;TITLE=y" 0) 0)
+    (ck "media dup" (valid "<>;media=a;MEDIA=b" 8) -13)
+    (ck "title dup" (valid "<>;title=a;Title=b" 8) -13)
+    (ck "title* dup" (valid "<>;title*=UTF-8''x;TITLE*=UTF-8''y" 8) -13)
+    (ck "type dup" (valid "<>;type=a;TYPE=b" 8) -13)
+    (ck "singleton reset" (valid "<>;rel=a,<>;REL=b" 12) 0)
+    (ck "no rel later" (valid "<>;rel=a,<>;x=y" 4) -12)
+    (ck "charset case" (valid "<>;TITLE*=uTf-8'en-US'a%ff;X*=ISO-8859-1''" 0) 0)
+    (ck "quote escape" (valid "<>;a=\"a\\\"b\\\\c\t \"" 0) 0)
+    (ck "token alphabet" (valid "<>;!#$%&'*+-.^_`|~0129AZaz=!#$%&'*+-.^_`|~" 0) 0)
+    (ck "URI percent lowercase" (valid "<%2f%00%FF>" 0) 0)
+    (ck "URI encoded forbidden bytes" (valid "<%22%7B%7D%7C%5C%5E%60>" 0) 0)
+    (ck "bad pct trunc" (valid "<%2>" 0) -5)
+    (ck "bad uri ctl" (valid-byte "<x>" 1 0) -4)
+    (ck "bad uri del" (valid-byte "<x>" 1 127) -4)
+    (ck "bad uri obs" (valid-byte "<x>" 1 255) -4)
+    (ck "quoted obs" (valid-byte "<>;a=\"x\\x\"" 6 255) 0)
+    (ck "quote del" (valid-byte "<>;a=\"x\"" 6 127) -10)
+    (ck "quote pair del" (valid-byte "<>;a=\"\\x\"" 7 127) -10)
+    (ck "key obs" (valid-byte "<>;x=a" 3 255) -8)
+    (ck "val raw sep" (valid "<>;a=a/b" 0) -9)
+    (ck "quote tail" (valid "<>;a=\"x\"z" 0) -10)
+    (ck "language punct" (valid "<>;a*=UTF-8'en_US'a" 0) -11)
+    (ck "attr star" (valid "<>;a*=UTF-8''a*" 0) -11)
+    (ck "attr quote" (valid "<>;a*=UTF-8''a'b" 0) -11)
+    (ck "ext missing quotes" (valid "<>;a*=UTF-8'a" 0) -11)
+    (ck "ext attr alphabet" (valid "<>;a*=UTF-8''!#$&+-.^_`|~AZaz09" 0) 0)
+    (ck "named star is ext" (valid "<>;*=UTF-8''x" 0) 0)
+    (ck "other registered charset refused" (valid "<>;title*=windows-1252''x" 0) -11)
+    (ck "all flags" (valid ",<>;rel;title=x," 15) 0)
+    0))
+;; Reference alphabet lookup is a test-only linear scan of a fixed tiny string.
+(def- contains-octet? ((s str) (c i64) (i i64)) -> bool
+  (and (fx< i (len s)) (or (fx= c (byte s i)) (contains-octet? s c (fx+ i 1)))))
+;; Independent exhaustive octet classes: all 256 inputs fit, so check every URI,
+;; token, percent, qdtext and quoted-pair byte without masked earlier errors.
+(def- lexical-octets ((c i64)) -> i64
+  (if (fx>= c 256) 0
+    (let* ((token (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+                     (and (fx>= c 97) (fx<= c 122))
+                     (contains-octet? "!#$%&'*+-.^_`|~" c 0)))
+           (hex (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 70))
+                    (and (fx>= c 97) (fx<= c 102))))
+           (uri (and (fx>= c 33) (fx<= c 126)
+                     (not (contains-octet? "<>\"{}|\\^`%" c 0))))
+           (qd (or (fx= c 9) (fx= c 32) (and (fx>= c 33) (fx<= c 126)
+                     (not (or (fx= c 34) (fx= c 92)))) (fx>= c 128)))
+           (qp (or (fx= c 9) (fx= c 32) (and (fx>= c 33) (fx<= c 126)) (fx>= c 128))))
+      (progn
+        (ck "octet URI" (valid-byte "<x>" 1 c) (cond ((fx= c 62) -7) ((fx= c 37) -5) (uri 0) (t -4)))
+        (ck "octet key" (valid-byte "<>;x=a" 3 c) (cond ((fx= c 42) -11) (token 0) (t -8)))
+        (ck "octet value" (valid-byte "<>;a=x" 5 c) (cond ((fx= c 34) -10) (token 0) (t -9)))
+        (ck "octet percent" (valid-byte "<%00>" 2 c) (if hex 0 -5))
+        (ck "octet qdtext" (valid-byte "<>;a=\"x\"" 6 c) (if qd 0 -10))
+        (ck "octet quoted-pair" (valid-byte "<>;a=\"\\x\"" 7 c) (if qp 0 -10))
+        (lexical-octets (fx+ c 1))))))
+;; Compare all twelve slots against an independent reference fixture vector.
+(def- golden-meta ((s str) (f i64) (expected (vec i64)) (canon str)) -> i64
+  (let* ((b (bytes s)) ((m !i64-vec) (lh/link-validate-into b 0 (len s) f 4096 100 100 (lh/link-meta-new)))
+         (rc (at expected 0)) (size (len canon))
+         ((out !u8-vec) (lh/link-emit-canonical-into b 0 (len s) f 4096 100 100 size (u8-vec-make size 170) 0)))
+    (progn (golden-slots m expected 0)
+      (ck "golden emitter check" (lh/link-emit-canonical-check b 0 (len s) f 4096 100 100 size size 0)
+        (if (fx< rc 0) rc size))
+      (yes "golden canonical bytes" (equal (text out 0 size) canon)) 0)))
+;; Fixed-size comparison also tests successful err-off=-1 and reset err-kind.
+(def- golden-slots ((m &i64-vec) (v (vec i64)) (i i64)) -> i64
+  (if (fx>= i 12) 0 (progn (ck "golden metadata" (lh/link-meta-get m i) (at v i))
+    (golden-slots m v (fx+ i 1)))))
+;; Python RFC reference fixtures pin empty fields, duplicate rel counts,
+;; unknown key lengths, singleton masks, valueless parameters and empty quotes.
+(def- golden-fixtures () -> i64
+  (progn
+    (golden-meta "" 1 (vec 0 -1 0 0 0 0 0 -1 0 1 0 0) "")
+    (golden-meta " \t " 1 (vec 0 -1 0 0 0 0 0 -1 0 1 0 0) "")
+    (golden-meta ", ," 1 (vec 0 -1 0 0 0 0 0 -1 0 1 0 0) "")
+    (golden-meta "<>" 0 (vec 0 -1 1 0 0 0 0 1 0 0 2 0) "<>")
+    (golden-meta "<a>,<>" 0 (vec 0 -1 2 0 0 0 1 1 1 0 7 0) "<a>, <>")
+    (golden-meta "<a>;rel=a;REL=b" 0 (vec 0 -1 1 2 2 0 1 1 1 12 17 0) "<a>; rel=a; rel=b")
+    (golden-meta "<>;abc=x;abcd=y;abcde=z;abcdef=w" 8 (vec 0 -1 1 4 0 0 0 1 0 0 36 0)
+      "<>; abc=x; abcd=y; abcde=z; abcdef=w")
+    (golden-meta "<>;type=x;media=y;title=z;title*=UTF-8''x" 8 (vec 0 -1 1 4 0 1 0 1 0 8 45 0)
+      "<>; type=x; media=y; title=z; title*=UTF-8''x")
+    (golden-meta "<>;rel=n;media=x;title=y;title*=UTF-8''z;type=text" 8
+      (vec 0 -1 1 5 1 1 0 1 0 12 55 0) "<>; rel=n; media=x; title=y; title*=UTF-8''z; type=text")
+    (golden-meta "<>;a;rel;type" 2 (vec 0 -1 1 3 1 0 0 1 0 14 16 0) "<>; a; rel; type")
+    (golden-meta "<>;Z=x" 0 (vec 0 -1 1 1 0 0 0 1 0 0 7 0) "<>; z=x")
+    (golden-meta "<>;a=\"\"" 0 (vec 0 -1 1 1 0 0 0 1 0 0 8 0) "<>; a=\"\"")
+    (golden-meta "<>;a \"x\"" 2 (vec -8 5 -1 -1 -1 -1 -1 -1 -1 -1 -1 8) "")
+    (golden-meta "<>;a=,<>" 0 (vec -9 5 -1 -1 -1 -1 -1 -1 -1 -1 -1 9) "")
+    (golden-meta "<>;a=\"x\"x" 0 (vec -10 8 -1 -1 -1 -1 -1 -1 -1 -1 -1 10) "") 0))
+;; Metadata reset, forged rc, invalid bounds/config and extreme negative start.
+(def- metadata () -> i64
+  (let* ((b (bytes "XYZ<a>;rel=n;title*=UTF-8''x,<>ZZ"))
+         ((m0 !i64-vec) (lh/link-validate-into b 3 31 0 28 2 2 (i64-vec-make 15 99)))
+         (r (lh/link-meta-rc m0))
+         (stats (and (fx= (i64-vec-ref m0 2) 2) (fx= (i64-vec-ref m0 3) 2)
+                     (fx= (i64-vec-ref m0 4) 1) (fx= (i64-vec-ref m0 5) 1)
+                     (fx= (i64-vec-ref m0 6) 1) (fx= (i64-vec-ref m0 7) 4)
+                     (fx= (i64-vec-ref m0 8) 1) (fx= (i64-vec-ref m0 9) 12)
+                     (fx= (i64-vec-ref m0 10) 31)))
+         ((m1 !i64-vec) (lh/link-validate-into b -1152921504606846976 29 0 100 2 2 m0))
+         (bad (failure m1 -1 -1))
+         ((m2 !i64-vec) (lh/link-validate-into (bytes "<>") 0 2 0 2 1 0 m1)))
+    (progn
+      (ck "meta initial" r 0) (yes "meta initial counters" stats) (yes "meta bad reset" bad)
+      (ck "reset links" (i64-vec-ref m2 2) 1) (ck "reset params" (i64-vec-ref m2 3) 0)
+      (ck "reset rel" (i64-vec-ref m2 4) 0) (ck "reset ext" (i64-vec-ref m2 5) 0)
+      (ck "reset max uri" (i64-vec-ref m2 6) 0) (ck "reset first off" (i64-vec-ref m2 7) 1)
+      (ck "reset first len" (i64-vec-ref m2 8) 0) (ck "reset flags" (i64-vec-ref m2 9) 0)
+      (ck "reset size" (i64-vec-ref m2 10) 2) (ck "reset kind" (i64-vec-ref m2 11) 0)
+      (yes "tail" (mall m2 12 15 99))
+      (yes "short untouched" (mall (lh/link-validate-into b 0 2 0 2 1 1 (i64-vec-make 11 77)) 0 11 77))
+      (ck "short rc" (lh/link-meta-rc (i64-vec-make 11 0)) -1)
+      (ck "invalid rc positive" (lh/link-meta-rc (i64-vec-make 12 1)) -1)
+      (ck "invalid rc low" (lh/link-meta-rc (i64-vec-make 12 -15)) -1)
+      (ck "invalid rc wide" (lh/link-meta-rc (i64-vec-make 12 1152921504606846976)) -1)
+      (ck "invalid rc INT64_MAX" (lh/link-meta-rc (i64-vec-make 12 9223372036854775807)) -1)
+      (ck "invalid accessor INT64_MAX" (lh/link-meta-get (i64-vec-make 12 9223372036854775807) 0) -1)
+      (ck "getter negative fixnum edge" (lh/link-meta-get (i64-vec-make 12 -1152921504606846976) 0) -1152921504606846976)
+      (ck "getter below negative fixnum" (lh/link-meta-get (i64-vec-make 12 -1152921504606846977) 0) -1)
+      (ck "getter INT64_MIN" (lh/link-meta-get (i64-vec-make 12 -9223372036854775808) 0) -1)
+      (ck "getter positive fixnum edge" (lh/link-meta-get (i64-vec-make 12 1152921504606846975) 0) 1152921504606846975)
+      (ck "new meta size" (i64-vec-len (lh/link-meta-new)) 12)
+      (yes "new meta initial" (mall (lh/link-meta-new) 0 12 -1))
+      (ck "rc -14" (lh/link-meta-rc (i64-vec-make 12 -14)) -14)
+      (ck "bad slot" (lh/link-meta-get m2 -1) -1)
+      (ck "bad slot high" (lh/link-meta-get m2 12) -1)
+      (ck "end past len" (lh/link-validate b 0 100 0 100 2 2) -1)
+      (ck "end length plus one" (lh/link-validate (bytes "<a>") 0 4 0 100 2 2) -1)
+      (ck "reverse" (lh/link-validate b 5 3 0 100 2 2) -1)
+      (ck "negative limit" (lh/link-validate b 3 29 0 -1 2 2) -1)
+      (ck "max limit" (lh/link-validate (bytes "<>") 0 2 0 1152921504606846975 2 2) 0)
+      (ck "negative links" (lh/link-validate b 3 29 0 100 -1 2) -1)
+      (ck "negative params" (lh/link-validate b 3 29 0 100 2 -1) -1)
+      (ck "negative flags" (lh/link-validate b 3 29 -1 100 2 2) -1)
+      (yes "predicate" (lh/link-valid? (bytes "<>") 0 2 0 2 1 0)) 0)))
+;; Assert exact iterator spans and exhaustion, then malformed suffix behavior.
+(def- iterators () -> i64
+  (let* ((b (bytes "XYZ<a>; REL = \"next\"; x, <b>ZZ"))
+         ((en !i64-vec) (lh/link-next-entry-into b 3 28 2 25 2 (i64-vec-make 9 77)))
+         ((pa !i64-vec) (lh/link-next-param-into b (i64-vec-ref en 2) (i64-vec-ref en 3) 2 (i64-vec-make 10 88)))
+         (pn (i64-vec-ref pa 6))
+         (ps (and (fx= (i64-vec-ref pa 0) 8) (fx= (i64-vec-ref pa 1) 3)
+                  (fx= (i64-vec-ref pa 2) 15) (fx= (i64-vec-ref pa 3) 4)
+                  (fx= (i64-vec-ref pa 4) 1) (fx= (i64-vec-ref pa 5) 0)
+                  (fx= (i64-vec-ref pa 6) 20) (fx= (i64-vec-ref pa 7) 0)))
+         ((pb !i64-vec) (lh/link-next-param-into b pn (i64-vec-ref en 3) 2 pa)))
+    (progn
+      (yes "quoted parameter slots" ps)
+      (ck "entry rc" (i64-vec-ref en 6) 0) (ck "uri off" (i64-vec-ref en 0) 4)
+      (ck "uri len" (i64-vec-ref en 1) 1) (ck "params off" (i64-vec-ref en 2) 6)
+      (ck "params end" (i64-vec-ref en 3) 23) (ck "param count" (i64-vec-ref en 4) 2)
+      (ck "next entry" (i64-vec-ref en 5) 24) (yes "entry tail" (mall en 7 9 77))
+      (ck "bare key" (i64-vec-ref pb 0) 22) (ck "bare value" (i64-vec-ref pb 2) -1)
+      (ck "bare len" (i64-vec-ref pb 3) 0) (ck "bare quote" (i64-vec-ref pb 4) 0)
+      (ck "bare ext" (i64-vec-ref pb 5) 0) (ck "param rc" (i64-vec-ref pb 7) 0)
+      (yes "param tail" (mall pb 8 10 88))
+      (ck "param exhausted" (i64-vec-ref (lh/link-next-param-into b 23 23 2 pb) 7) 1)
+      (ck "entry exhausted" (i64-vec-ref (lh/link-next-entry-into b 28 28 0 25 2 en) 6) -2)
+      (ck "bad param bounds" (i64-vec-ref (lh/link-next-param-into b -1 22 0 (i64-vec-make 8 77)) 7) -1)
+      (ck "bad entry bounds" (i64-vec-ref (lh/link-next-entry-into b -1 22 0 30 2 (i64-vec-make 7 77)) 6) -1)
+      (yes "short entry" (mall (lh/link-next-entry-into b 3 27 0 24 2 (i64-vec-make 6 77)) 0 6 77))
+      (yes "short param" (mall (lh/link-next-param-into b 6 22 0 (i64-vec-make 7 77)) 0 7 77))
+      (ck "entry suffix unscanned" (i64-vec-ref (lh/link-next-entry-into (bytes "<>,bad") 0 6 0 6 2 (i64-vec-make 7 0)) 6) 0)
+      (let* ((trailing (bytes "<a>,"))
+             ((first !i64-vec) (lh/link-next-entry-into trailing 0 4 0 4 2 (i64-vec-make 7 77)))
+             (next (i64-vec-ref first 5))
+             (rc (i64-vec-ref first 6))
+             ((last !i64-vec) (lh/link-next-entry-into trailing next 4 0 4 2 first)))
+        (progn (ck "trailing first entry" rc -2) (ck "trailing comma next" next 4)
+          (ck "strict trailing iterator" (i64-vec-ref last 6) -2)
+          (ck "strict trailing offset" (i64-vec-ref last 5) 4)
+          (yes "strict trailing reset" (mall last 0 5 -1))))
+      (let (((strict !i64-vec) (lh/link-next-entry-into (bytes "<a>, ") 0 5 0 5 2 (i64-vec-make 9 77))))
+        (progn (ck "strict comma blanks rc" (i64-vec-ref strict 6) -2)
+          (ck "strict comma blanks offset" (i64-vec-ref strict 5) 5)
+          (yes "strict comma blanks reset" (mall strict 0 5 -1))
+          (yes "strict comma blanks tail" (mall strict 7 9 77))))
+      (let (((relaxed !i64-vec) (lh/link-next-entry-into (bytes "<a>, ") 4 5 1 5 2 (i64-vec-make 9 77))))
+        (progn (ck "relaxed blanks exhausted rc" (i64-vec-ref relaxed 6) 1)
+          (ck "relaxed blanks exhausted position" (i64-vec-ref relaxed 5) 5)
+          (yes "relaxed blanks exhausted reset" (mall relaxed 0 5 -1))
+          (yes "relaxed blanks exhausted tail" (mall relaxed 7 9 77))))
+      (let (((comma !i64-vec) (lh/link-next-param-into (bytes ",") 0 1 0 (i64-vec-make 10 77))))
+        (progn (ck "param comma refused" (i64-vec-ref comma 7) -7)
+          (ck "param comma error position" (i64-vec-ref comma 6) 0)
+          (yes "param comma reset" (mall comma 0 6 -1))
+          (yes "param comma tail" (mall comma 8 10 77))))
+      (ck "relaxed trailing iterator" (i64-vec-ref (lh/link-next-entry-into (bytes "<a>,") 4 4 1 4 2 (i64-vec-make 7 0)) 6) 1)
+      (ck "strict trailing whitespace" (i64-vec-ref (lh/link-next-entry-into (bytes "<a>, \t") 4 6 0 6 2 (i64-vec-make 7 0)) 6) -2)
+      (ck "no lookbehind comma" (i64-vec-ref (lh/link-next-entry-into (bytes "x,") 2 2 0 0 0 (i64-vec-make 7 0)) 6) -2)
+      (ck "no lookbehind other" (i64-vec-ref (lh/link-next-entry-into (bytes "xx") 2 2 0 0 0 (i64-vec-make 7 0)) 6) -2)
+      (ck "blank strict" (i64-vec-ref (lh/link-next-entry-into (bytes " \t") 0 2 0 2 0 (i64-vec-make 7 0)) 6) -2)
+      (ck "param delimiter" (i64-vec-ref (lh/link-next-param-into b 4 22 0 (i64-vec-make 8 0)) 7) -7)
+      (let (((failed !i64-vec) (lh/link-next-param-into b 4 22 0 (i64-vec-make 10 77))))
+        (progn (yes "param failure reset" (mall failed 0 6 -1))
+          (ck "param failure next" (i64-vec-ref failed 6) 4)
+          (yes "param failure tail" (mall failed 8 10 77))))
+      (let (((done !i64-vec) (lh/link-next-param-into b 23 23 0 (i64-vec-make 10 77))))
+        (progn (yes "param exhaustion reset" (mall done 0 6 -1))
+          (ck "param exhaustion next" (i64-vec-ref done 6) 23)
+          (yes "param exhaustion tail" (mall done 8 10 77))))
+      0)))
+;; A parameter span may exceed 65536 bytes; no undocumented length cap applies.
+(def- long-param () -> i64
+  (let* ((n 65537)
+         (b (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make n 98) 0 59) 1 97) 2 61))
+         ((pa !i64-vec) (lh/link-next-param-into b 0 n 0 (i64-vec-make 10 77))))
+    (progn (ck "long param rc" (i64-vec-ref pa 7) 0)
+      (ck "long param key start" (i64-vec-ref pa 0) 1)
+      (ck "long param key length" (i64-vec-ref pa 1) 1)
+      (ck "long param value start" (i64-vec-ref pa 2) 3)
+      (ck "long param value length" (i64-vec-ref pa 3) (fx- n 3))
+      (ck "long param next" (i64-vec-ref pa 6) n)
+      (yes "long param tail" (mall pa 8 10 77)) 0)))
+;; Exact-fit output, wp bounds/room-1, wrong size and invalid source all preserve canaries.
+(def- canonical () -> i64
+  (let* ((s " \t<a> ; REL = \"next\" ; title*=UTF-8''x , <>; X = y ") (b (bytes s))
+         (want "<a>; rel=\"next\"; title*=UTF-8''x, <>; x=y") (size (len want))
+         (actual (lh/link-canonical-size b 0 (len s) 0 4096 10 10))
+         ((out !u8-vec) (lh/link-emit-canonical-into b 0 (len s) 0 4096 10 10 size (u8-vec-make (fx+ size 6) 170) 3)))
+    (progn
+      (ck "size" actual size) (yes "canonical exact" (equal (text out 3 (fx+ 3 size)) want))
+      (yes "prefix" (all out 0 3 170)) (yes "suffix" (all out (fx+ 3 size) (fx+ 6 size) 170))
+      (ck "fit" (lh/link-emit-canonical-check b 0 (len s) 0 4096 10 10 size (fx+ size 3) 3) size)
+      (ck "negative wp" (lh/link-emit-canonical-check b 0 (len s) 0 4096 10 10 size size -1) -1)
+      (ck "wp past" (lh/link-emit-canonical-check b 0 (len s) 0 4096 10 10 size size (fx+ size 1)) -1)
+      (ck "room-1" (lh/link-emit-canonical-check b 0 (len s) 0 4096 10 10 size (fx- size 1) 0) -14)
+      (ck "grammar before room" (lh/link-emit-canonical-check (bytes "bad") 0 3 0 3 1 1 4 3 0) -3)
+      (ck "grammar before negative size" (lh/link-emit-canonical-check (bytes "bad") 0 3 0 3 1 1 -1 8 0) -3)
+      (yes "invalid negative size unchanged"
+        (all (lh/link-emit-canonical-into (bytes "bad") 0 3 0 3 1 1 -1 (u8-vec-make 8 170) 0) 0 8 170))
+      (let* ((escaped "<>;a=\"\\\\\"; REL=x") (want-escaped "<>; a=\"\\\\\"; rel=x")
+             (eb (bytes escaped)) (es (len want-escaped))
+             ((eo !u8-vec) (lh/link-emit-canonical-into eb 0 (len escaped) 0 100 1 2 es (u8-vec-make (fx+ es 6) 170) 3)))
+        (progn (ck "escaped backslash size" (lh/link-canonical-size eb 0 (len escaped) 0 100 1 2) es)
+          (yes "escaped backslash canonical bytes" (equal (text eo 3 (fx+ es 3)) want-escaped))
+          (yes "escaped backslash prefix" (all eo 0 3 170))
+          (yes "escaped backslash suffix" (all eo (fx+ es 3) (fx+ es 6) 170))))
+      (let* ((large-source (bytes "<a>;REL=b"))
+             (exact (lh/link-canonical-size large-source 0 9 0 100 1 1))
+             (claimed (fx+ exact 4)) (dlen (fx+ claimed 6)))
+        (progn (ck "oversized claim refused" (lh/link-emit-canonical-check large-source 0 9 0 100 1 1 claimed dlen 3) -14)
+          (yes "oversized claim whole destination unchanged"
+            (all (lh/link-emit-canonical-into large-source 0 9 0 100 1 1 claimed (u8-vec-make dlen 170) 3) 0 dlen 170))))
+      (yes "room unchanged" (all (lh/link-emit-canonical-into b 0 (len s) 0 4096 10 10 size (u8-vec-make size 170) 1) 0 size 170))
+      (yes "wrong size unchanged" (all (lh/link-emit-canonical-into b 0 (len s) 0 4096 10 10 (fx- size 1) (u8-vec-make size 170) 0) 0 size 170))
+      (yes "invalid unchanged" (all (lh/link-emit-canonical-into (bytes "bad") 0 3 0 3 1 1 3 (u8-vec-make 3 170) 0) 0 3 170))
+      (yes "negative unchanged" (all (lh/link-emit-canonical-into b 0 (len s) 0 4096 10 10 size (u8-vec-make size 170) -1) 0 size 170))
+      (yes "wp past unchanged" (all (lh/link-emit-canonical-into b 0 (len s) 0 4096 10 10 size (u8-vec-make size 170) (fx+ size 1)) 0 size 170))
+      (ck "roundtrip" (lh/link-validate out 3 (fx+ 3 size) 0 size 10 10) 0)
+      (ck "empty canonical" (lh/link-canonical-size (bytes ", ,") 0 3 1 3 0 0) 0)
+      0)))
+;; Exercise every non-allocating API in the same fixed-workspace probe.
+(def- spin ((n i64) (b &u8-vec) (m !i64-vec) (en !i64-vec) (pa !i64-vec) (out !u8-vec)
+            (wide &i64-vec) (foreign &i64-vec)) -> i64
+  (if (fx<= n 0) 0
+    (let* (((m0 !i64-vec) (lh/link-validate-into b 0 18 0 18 1 1 m))
+           (r (lh/link-meta-rc m0)) (sz (lh/link-canonical-size b 0 18 0 18 1 1))
+           (ch (lh/link-emit-canonical-check b 0 18 0 18 1 1 sz 19 0))
+           ((en0 !i64-vec) (lh/link-next-entry-into b 0 18 0 18 1 en))
+           ((pa0 !i64-vec) (lh/link-next-param-into b 3 18 0 pa))
+           ((o0 !u8-vec) (lh/link-emit-canonical-into b 0 18 0 18 1 1 sz out 0))
+           ((m1 !i64-vec) (lh/link-validate-into b -1152921504606846976 18 0 18 1 1 m0)))
+      (if (and (fx= r 0) (fx= ch sz) (fx= (lh/link-meta-rc m1) -1)
+               (fx= (lh/link-meta-get m1 11) 1) (fx= (i64-vec-ref en0 6) 0) (fx= (i64-vec-ref pa0 7) 0)
+               (fx= (lh/link-meta-rc wide) -1) (fx= (lh/link-meta-get wide (fxmod n 12)) -1)
+               (fx= (lh/link-meta-rc foreign) -1) (fx= (lh/link-meta-get foreign (fxmod n 12)) -1))
+        (spin (fx- n 1) b m1 en0 pa0 o0 wide foreign) (error "gc probe correctness")))))
+;; The full API probe retains size/check/into calls: exactly three 12-slot
+;; scratch vectors per iteration. Validator/iterator/accessor-only probe is zero.
+(def gc-probe ((n i64)) -> i64
+  (spin n (bytes "<a>;rel=\"nex here\"") (i64-vec-make 14 77) (i64-vec-make 9 77)
+    (i64-vec-make 10 77) (u8-vec-make 19 170)
+    (i64-vec-make 12 1152921504606846976) (i64-vec-make 12 9223372036854775807)))
+;; Isolate all zero-allocation APIs, including raw full-width foreign metadata.
+(def- core-spin ((n i64) (b &u8-vec) (m !i64-vec) (en !i64-vec) (pa !i64-vec)
+                 (wide &i64-vec) (foreign &i64-vec)) -> i64
+  (if (fx<= n 0) 0
+    (let* (((m0 !i64-vec) (lh/link-validate-into b 0 18 0 18 1 1 m))
+           ((e0 !i64-vec) (lh/link-next-entry-into b 0 18 0 18 1 en))
+           ((p0 !i64-vec) (lh/link-next-param-into b 3 18 0 pa)))
+      (if (and (fx= (lh/link-meta-rc m0) 0) (fx= (lh/link-meta-get m0 10) 19)
+               (fx= (lh/link-meta-rc wide) -1) (fx= (lh/link-meta-get wide (fxmod n 12)) -1)
+               (fx= (lh/link-meta-rc foreign) -1) (fx= (lh/link-meta-get foreign (fxmod n 12)) -1)
+               (not (u64< (i64-vec-ref wide (fxmod n 12)) 1152921504606846976))
+               (not (u64< (i64-vec-ref foreign (fxmod n 12)) 1152921504606846976))
+               (u64< (i64-vec-ref m0 10) 1152921504606846976)
+               (fx= (i64-vec-ref e0 6) 0) (fx= (i64-vec-ref p0 7) 0))
+        (core-spin (fx- n 1) b m0 e0 p0 wide foreign) (error "core allocation probe correctness")))))
+;; Identical setup for the exact zero-byte steady-state allocation delta.
+(def core-gc-probe ((n i64)) -> i64
+  (core-spin n (bytes "<a>;rel=\"nex here\"") (lh/link-meta-new)
+    (i64-vec-make 7 0) (i64-vec-make 8 0)
+    (i64-vec-make 12 1152921504606846976) (i64-vec-make 12 9223372036854775807)))
+;; Build <a>, repeated exactly n times without host strings or deep recursion.
+(def- links-fill ((i i64) (n i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i n) out
+    (links-fill (fx+ i 1) n (u8-vec-set out i (case (fxmod i 4) (0 60) (1 97) (2 62) (else 44))))))
+;; Runs in the compact/no-tail-call package main, including Node's 200 KiB stack.
+(def stress-5000 () -> i64
+  (let* ((b (links-fill 0 20000 (u8-vec-make 20000 0)))
+         ((m !i64-vec) (lh/link-validate-into b 0 20000 1 20000 5000 0 (lh/link-meta-new)))
+         ((out !u8-vec) (lh/link-emit-canonical-into b 0 20000 1 20000 5000 0 24998 (u8-vec-make 24998 0) 0)))
+    (progn (ck "stress rc" (lh/link-meta-rc m) 0) (ck "stress links" (lh/link-meta-get m 2) 5000)
+      (ck "stress size" (lh/link-canonical-size b 0 20000 1 20000 5000 0) 24998)
+      (ck "stress emitter last" (u8-vec-ref out 24997) 62) 0)))
+;; Fill exactly k short parameters, so input/output work has a known linear ratio.
+(def- params-fill ((i i64) (e i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i e) out
+    (params-fill (fx+ i 1) e (u8-vec-set out i
+      (case (fxmod (fx- i 2) 4) (0 59) (1 97) (2 61) (else 98))))))
+;; Check every normalized byte, not just a timing bound or the last output byte.
+(def- params-output? ((b &u8-vec) (i i64) (e i64)) -> bool
+  (if (fx>= i e) t
+    (and (fx= (u8-vec-ref b i) (case (fxmod (fx- i 2) 5) (0 59) (1 32) (2 97) (3 61) (else 98)))
+         (params-output? b (fx+ i 1) e))))
+;; Doubling parameter work doubles exact byte/count deltas; compare the complete
+;; emitted result against an independent byte pattern at 8 KB and 16 KB.
+(def- param-scaling ((k i64)) -> i64
+  (let* ((n (fx+ 2 (fx* k 4))) (size (fx+ 2 (fx* k 5)))
+         (b (params-fill 2 n (u8-vec-set (u8-vec-set (u8-vec-make n 0) 0 60) 1 62)))
+         ((m !i64-vec) (lh/link-validate-into b 0 n 0 n 1 k (lh/link-meta-new)))
+         ((out !u8-vec) (lh/link-emit-canonical-into b 0 n 0 n 1 k size (u8-vec-make size 170) 0)))
+    (progn (ck "param scale rc" (lh/link-meta-rc m) 0)
+      (ck "param scale count" (lh/link-meta-get m 3) k)
+      (ck "param scale meta size" (lh/link-meta-get m 10) size)
+      (ck "param scale scalar size" (lh/link-canonical-size b 0 n 0 n 1 k) size)
+      (ck "param scale prefix <" (u8-vec-ref out 0) 60) (ck "param scale prefix >" (u8-vec-ref out 1) 62)
+      (yes "param scale exact output" (params-output? out 2 size)) 0)))
+;; Deterministic large-input early-refusal check: the same error/offset as a tiny
+;; field, regardless of one MiB of hostile suffix. No flaky wall-clock threshold.
+(def- scaling () -> i64
+  (let ((b (u8-vec-make 1048576 59)))
+    (progn (ck "one MiB validator early refusal" (lh/link-validate b 0 1048576 0 1 1 1) -14)
+      (ck "one MiB size early refusal" (lh/link-canonical-size b 0 1048576 0 1 1 1) -14)
+      (ck "tiny early refusal" (lh/link-canonical-size (bytes "<>") 0 2 0 1 1 1) -14)
+      (ck "one MiB emitter early refusal" (lh/link-emit-canonical-check b 0 1048576 0 1 1 1 0 0 0) -14) 0)))
+;; Eight RFC fixtures exercise every lexical context in the differential corpus.
+(def- fixture ((i i64)) -> str
+  (case i
+    (0 "<>;rel=next") (1 "<a%20b>;title=\"a\\\"b\"")
+    (2 "<>;title*=UTF-8'en'a%20b") (3 "<>;a;REL=next")
+    (4 "<a>, <b>;rel=prev") (5 ",<>;type=text;TYPE=html,")
+    (6 "<>;x*=ISO-8859-1''a%ff") (else "<>;media=\"x y\";title=z")))
+;; Bounded rolling digest of complete metadata and canonical bytes, not just rc.
+(def- mix ((h i64) (v i64)) -> i64
+  (fxand (fx+ (fx* h 33) (fx+ v 19)) 536870911))
+;; Fold all twelve metadata slots, including reset values and absolute offsets.
+(def- digest-meta ((m &i64-vec) (i i64) (h i64)) -> i64
+  (if (fx>= i 12) h (digest-meta m (fx+ i 1) (mix h (i64-vec-ref m i)))))
+;; Canonical byte digest detects accidental key/value or delimiter changes.
+(def- digest-bytes ((b &u8-vec) (i i64) (e i64) (h i64)) -> i64
+  (if (fx>= i e) h (digest-bytes b (fx+ i 1) e (mix h (u8-vec-ref b i)))))
+;; Deterministic corpus: 100k octet cases, all flags, limits and non-NUL sentinels.
+(def- trials ((i i64) (tix i64) (oct i64) (pos i64) (h i64) (m !i64-vec)) -> i64
+  (if (fx>= i 100000) h
+    (let* ((s (fixture tix)) (n (len s))
+           ((raw !u8-vec) (bytes (cat "XYZ" s "ZZ")))
+           ((b !u8-vec) (if (fx< pos n) (u8-vec-set raw (fx+ 3 pos) oct) raw))
+           (f (fxand oct 15)) (ml (if (fx= (fxand oct 31) 0) (fx- n 1) 4096))
+           (lk (if (fx= (fxand oct 63) 1) 0 5)) (mp (if (fx= (fxand oct 31) 2) 0 10))
+           ((m0 !i64-vec) (lh/link-validate-into b 3 (fx+ 3 n) f ml lk mp m))
+           (h0 (digest-meta m0 0 h)) (rc (lh/link-meta-rc m0))
+           (walk-check (if (fx> lk 0)
+             (bind (wr wo) (walk b 3 (fx+ 3 n) f ml mp (i64-vec-make 7 0))
+               (progn (ck "corpus iterator error" wr rc) (ck "corpus iterator offset" wo (lh/link-meta-get m0 1)))) 0))
+           (size-check (ck "corpus canonical-size exact"
+             (lh/link-canonical-size b 3 (fx+ 3 n) f ml lk mp)
+             (if (fx< rc 0) rc (lh/link-meta-get m0 10))))
+           (sz (if (fx= rc 0) (i64-vec-ref m0 10) 0))
+           ((out !u8-vec) (lh/link-emit-canonical-into b 3 (fx+ 3 n) f ml lk mp sz (u8-vec-make sz 170) 0))
+           (h1 (if (fx= rc 0) (digest-bytes out 0 sz h0) h0))
+           (nt (if (fx= tix 7) 0 (fx+ tix 1)))
+           (no (if (fx= tix 7) (if (fx= oct 255) 0 (fx+ oct 1)) oct))
+           (np (if (and (fx= tix 7) (fx= oct 255)) (fx+ pos 1) pos)))
+      (trials (fx+ i 1) nt no np h1 m0))))
+;; Golden digest is independently calculated by the Python RFC reference oracle.
+(def oracle-trials () -> str
+  (progn (ck "Python RFC corpus digest" (trials 0 0 0 0 0 (lh/link-meta-new)) 494566811)
+    "LINK_ORACLE_100000_OK"))
+;; Full-API real caller; keeping gc-probe exported retains the entire zero-GC API.
+(def main () -> str
+  (progn (errors) (grammar) (lexical-octets 0) (golden-fixtures) (metadata) (iterators) (long-param) (canonical) (scaling) (param-scaling 2048) (param-scaling 4096) (stress-5000)
+    (ck "core gc probe" (core-gc-probe 2) 0) (ck "gc probe" (gc-probe 2) 0)
+    "LINK_HEADER_CHECKED_OK ALL_TESTS_PASSED"))

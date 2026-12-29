@@ -1,0 +1,29 @@
+;;; Real loadable full-API caller for x86-64, AArch64 and compact Wasm32 sizes.
+(import link_header_checked :as lh)
+
+;; Keep every exported API reachable through dynamic caller-owned arguments.
+(def full-api ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (lk i64) (mp i64)
+               (m !i64-vec) (en !i64-vec) (pa !i64-vec) (dst !u8-vec) (wp i64)) -> i64
+  (let* ((size (lh/link-canonical-size b s e f ml lk mp))
+         (check (lh/link-emit-canonical-check b s e f ml lk mp size (u8-vec-len dst) wp))
+         ((m0 !i64-vec) (lh/link-validate-into b s e f ml lk mp m))
+         ((en0 !i64-vec) (lh/link-next-entry-into b s e f ml mp en))
+         ((pa0 !i64-vec) (lh/link-next-param-into b (i64-vec-ref en0 2) (i64-vec-ref en0 3) f pa))
+         ((out !u8-vec) (lh/link-emit-canonical-into b s e f ml lk mp size dst wp))
+         (rc (lh/link-meta-rc m0)) (v (lh/link-validate b s e f ml lk mp))
+         (ok (lh/link-valid? b s e f ml lk mp)))
+    (if (and (fx= rc 0) (fx= v 0) ok (fx= check size) (fx= (i64-vec-ref en0 6) 0)
+             (fx= (i64-vec-ref pa0 7) 0) (fx= (u8-vec-ref out wp) 60)
+             (fx= (lh/link-meta-get m0 2) 1)
+             (fx= (lh/FLAG-NONE) 0) (fx= (lh/FLAG-ALLOW-EMPTY-ELEMENTS) 1)
+             (fx= (lh/FLAG-ALLOW-VALUELESS-PARAM) 2) (fx= (lh/FLAG-REQUIRE-REL) 4)
+             (fx= (lh/FLAG-REJECT-DUPLICATE-SINGLETONS) 8)) size -1)))
+;; Construct a tiny fixture before calling the same dynamic full-API entry.
+(def- fill ((b !u8-vec) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) b (fill (u8-vec-set b i (byte s i)) s (fx+ i 1))))
+;; Runtime main proves the measured artifact is a real caller, not a dead module.
+(def main () -> str
+  (let* ((s "<a>;rel=next") (b (fill (u8-vec-make (len s) 0) s 0))
+         (r (full-api b 0 (len s) 0 32 1 1 (lh/link-meta-new)
+              (i64-vec-make 7 0) (i64-vec-make 8 0) (u8-vec-make 32 170) 0)))
+    (if (fx= r 13) "LINK_FULL_API_OK" (error "full API caller failed"))))
