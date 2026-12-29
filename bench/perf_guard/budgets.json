@@ -80,12 +80,17 @@
     "bench/perf_guard/codecs/yuv_only.aln": "3add09ae966af0a76c4e4b8f25e70930bcf5d0ec8c5545a24fc6397e7d0e43c1",
     "bench/perf_guard/copy_kern.aln": "33589d770222e1b24420240dc617c2c18586103c726741c72c0602c8ac4fe517",
     "bench/perf_guard/domain.aln": "c8c68280815e3128898ffc510d5e11a59fd164f2bbfe67c1629da2865a6db307",
+    "bench/perf_guard/host_io.als": "13cd720deef57a0ecdbb8be56229981260d587940d09f39513aeaa963cd54b59",
     "bench/perf_guard/hot.aln": "33863ed3c1418da94ade24067c92a0da9884488008940fd262adf8d8216a252e",
-    "bench/perf_guard/leaf_call.aln": "ac51a27b441fc9a7cc0db39295a45248737a7eee5a29710d217d08f29ff159c7",
+    "bench/perf_guard/leaf_call.aln": "8976ed9d639039a251c9d58283d8e15ff0b09b21cc0b1b0324e35d3f54313deb",
     "bench/perf_guard/leaf_call.c": "7632b116c83d311c87f5482456b3cb73da49f57adca62869449bc8bb9a2a0731",
+    "bench/perf_guard/leaf_call_host.als": "a95d574147f987bbd050a1480ac98b1e8801aebec4a939dc94af81eccc5eab77",
+    "bench/perf_guard/lib_rss_host.als": "deb3fa19f571330d5aa59a3d45e10f235cd995b3eb7f5b9189d0b6a2ce6bdc40",
     "bench/perf_guard/lib_rss_host.c": "d6dcdbf83fdd0a6a77a5bdcb54973603f3a2eb3d1bc113a7e4808b34ff7e9adc",
     "bench/perf_guard/lib_rss_mod.aln": "fb6ed4bb1e2cc10a799b1e5ba1bec86d35aebb9fbc5da4a5470fd0e148fbd750",
+    "bench/perf_guard/lib_trim_host.als": "caea41c01fee549b3cd9fa4efb1e7dfbe4047b1e10cd8f211c36bd1a45923173",
     "bench/perf_guard/lib_trim_mod.aln": "aa586d1cfe2e0fd400d0eb9b4a8ba47ac47cb30ce7831004568e84830fd58a29",
+    "bench/perf_guard/maxrss.als": "a0ada861299f4376eb9aa4d6521ffce0aeabba7b1a4a1e0f377a666fee8072c9",
     "bench/perf_guard/maxrss.c": "28f5ac8a5116c8fd72d5454c992941afdf603ef9f7affbcacbb5e2463e03d99a",
     "bench/perf_guard/mem_rss.aln": "e4d8fd00192a2a64de1f768ab1e65be14d0ce8ca65204d9f92ab3f2f1bf1a783",
     "bench/perf_guard/mini_alien.aln": "b8fba4a763be1a076eed80991fc985e4f55691f343db9c94ca3769765626f52c",
@@ -117,7 +122,7 @@
     "tests/touch/unit/test_ambp_stream.aln": "28fda7caab97dfad7d5ce85175bd29cb876fc69a10d7232c487bd9327fb409e2",
     "tests/touch/unit/test_desktop_host.aln": "773848ef79767188fe60f5ddd67d65616fea72fd34ee188dd1f0f820a8bafef3",
     "tests/touch/unit/test_touch_layout_v2.aln": "15e30b68710b8b1d9ee74d42071e8ab46e22c32b12f0416a8528b12c21e0e50d",
-    "tools/scripts/perf_guard/catalog.aln": "01a405af437e0a50ba6cb337cad5f9663e6c327e16c494b1e95c222a05392d2d"
+    "tools/scripts/perf_guard/catalog.aln": "49dbc8a4b005e443ba7a96274be4a707dc09f08459e108ddc164df769569adc4"
   },
   "debts": [],
   "raises": [

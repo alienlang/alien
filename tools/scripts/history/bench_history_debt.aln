@@ -302,6 +302,11 @@
            (t rest))))
       (t mid)))
 
+  ;; Sources of the trim host and of the full RSS host: the Alien drivers, or the C host in budgets files older than them.
+  (def- trim-host-files () -> (list str)
+    (list "bench/perf_guard/lib_rss_host.c" "bench/perf_guard/host_io.als" "bench/perf_guard/lib_trim_host.als"))
+  (def- rss-host-files () -> (list str) (cons "bench/perf_guard/lib_rss_host.als" (trim-host-files)))
+
   ;; Maps a metric's workload stem to its own pinned workload fixture file path(s) (never catalog.aln).
   (def- stem-workload-files ((stem str)) -> (list str)
     (cond
@@ -320,7 +325,7 @@
       ((equal stem "awfy_towers") (list "bench/perf_guard/awfy/Towers.aln"))
       ((starts-with? stem "symbolic_lisp") (list "bench/symbolic_lisp/symbolic_lisp.aln"))
       ((starts-with? stem "pc_lib_os_rss")
-       (list "bench/perf_guard/lib_rss_host.c" "tests/multi_target/fixtures/leaf_cabi/pc.aln"))
+       (cons "tests/multi_target/fixtures/leaf_cabi/pc.aln" (rss-host-files)))
       ((starts-with? stem "pc_lib") (list "tests/multi_target/fixtures/leaf_cabi/pc.aln"))
       ((starts-with? stem "leaf_cabi") (list "bench/leaf_cabi/kernels.aln"))
       ((equal stem "actors") (list "bench/perf_guard/actors.aln"))
@@ -329,12 +334,12 @@
       ((equal stem "dom_scicomp") (list "bench/perf_guard/scicomp.aln"))
       ((or (equal stem "domain") (starts-with? stem "dom_")) (list "bench/perf_guard/domain.aln"))
       ((or (equal stem "hot") (starts-with? stem "hot_")) (list "bench/perf_guard/hot.aln"))
-      ((equal stem "leaf_call") (list "bench/perf_guard/leaf_call.aln" "bench/perf_guard/leaf_call.c"))
-      ((equal stem "rss_lib_trim") (list "bench/perf_guard/lib_rss_host.c" "bench/perf_guard/lib_trim_mod.aln"))
-      ((equal stem "rss_jpeg_12mp") (list "bench/perf_guard/lib_rss_host.c" "bench/perf_guard/lib_rss_mod.aln"))
+      ((equal stem "leaf_call") (list "bench/perf_guard/leaf_call.aln" "bench/perf_guard/leaf_call.c" "bench/perf_guard/leaf_call_host.als" "bench/perf_guard/host_io.als"))
+      ((equal stem "rss_lib_trim") (cons "bench/perf_guard/lib_trim_mod.aln" (trim-host-files)))
+      ((equal stem "rss_jpeg_12mp") (cons "bench/perf_guard/lib_rss_mod.aln" (rss-host-files)))
       ((starts-with? stem "rss_") (list "bench/perf_guard/mem_rss.aln"))
-      ((starts-with? stem "lib_rss") (list "bench/perf_guard/lib_rss_host.c" "bench/perf_guard/lib_rss_mod.aln"))
-      ((starts-with? stem "lib_trim") (list "bench/perf_guard/lib_rss_host.c" "bench/perf_guard/lib_trim_mod.aln"))
+      ((starts-with? stem "lib_rss") (cons "bench/perf_guard/lib_rss_mod.aln" (rss-host-files)))
+      ((starts-with? stem "lib_trim") (cons "bench/perf_guard/lib_trim_mod.aln" (trim-host-files)))
       ((starts-with? stem "mem_rss") (list "bench/perf_guard/mem_rss.aln"))
       ((starts-with? stem "scicomp") (list "bench/perf_guard/scicomp.aln"))
       ((starts-with? stem "hello_") (list "examples/hello_pure.aln"))
@@ -352,6 +357,19 @@
       (let ((p (car paths)))
         (filter-present-wfiles wmap (cdr paths) (if (stringp (get wmap p)) (cons p acc) acc)))))
 
+  ;; True when a path in ps ends with suf.
+  (def- any-ends-with? ((ps (list str)) (suf str)) -> bool
+    (and (pairp ps) (or (ends-with? (car ps) suf) (any-ends-with? (cdr ps) suf))))
+
+  ;; Paths of ps that do not end with suf.
+  (def- drop-ends-with ((ps (list str)) (suf str)) -> (list str)
+    (cond ((null ps) nil) ((ends-with? (car ps) suf) (drop-ends-with (cdr ps) suf)) (t (cons (car ps) (drop-ends-with (cdr ps) suf)))))
+
+  ;; Drops the C host from a workload's pinned files ps when they include an Alien driver. Nothing builds that C any more,
+  ;; so deleting its pin must not change the hash.
+  (def- drop-unused-c ((ps (list str))) -> (list str)
+    (if (any-ends-with? ps ".als") (drop-ends-with ps ".c") ps))
+
   ;; Computes per-metric workload_sha for one canonical metric ID from budgets.json workloads map.
   (def- (metric-wsha-one v) ((wmap (map str v)) (mid str) (fallback str)) -> str
     (let ((b (classify-debt-bucket mid))
@@ -360,7 +378,7 @@
         ((or (equal b "compiler_size") (equal stem "stage2_self")) "self")
         (t
          (let* ((cand (stem-workload-files stem))
-                (found (filter-present-wfiles wmap cand nil)))
+                (found (drop-unused-c (filter-present-wfiles wmap cand nil))))
            (cond
              ((pairp found)
               (let* ((sorted (sort-strs found))

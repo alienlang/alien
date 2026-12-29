@@ -10,7 +10,8 @@
           paired-delta-f64 paired-sum-sq-diff-f64 weighted-mean-f64
           balanced-order-cycle balanced-rounds balanced-order
           fmt-f64-1 fmt-f64-2 ratio-str exceeds-limit-p
-          time-cmd-reps run-ab-bench build-wait4-timer wait4-timer-name)
+          time-cmd-reps run-ab-bench build-wait4-timer wait4-timer-name
+          build-als-host build-maxrss)
 
   ;; Positive bounded repetition count for timed command and A/B benchmark loops.
   (type PosRuns (i64 r (and (>= r 1) (<= r 1152921504606846975))))
@@ -695,4 +696,77 @@
                                  (cat "-Wl,-z,noexecstack,--defsym,main=" (cdr entry))
                                  "-o" out obj)
                            "wait4 timer link")
-            out))))))
+            out)))))
+
+  ;; Typed Alien-S Host Drivers
+
+  ;; Target triple of this machine for a hosted Typed Alien-S object, or nil where no driver can be built.
+  (def- host-target () -> (? str) !exec
+    (let ((r (sys-exec (list "uname" "-sm") "")))
+      (cond
+        ((not (fx= (norm-rc (car r)) 0)) nil)
+        ((equal (s/trim (cadr r)) "Linux x86_64") "x86-64-linux")
+        ((equal (s/trim (cadr r)) "Linux aarch64") "aarch64-linux")
+        ((equal (s/trim (cadr r)) "Darwin arm64") "aarch64-apple-darwin")
+        (t nil))))
+
+  ;; "companion=entry" for the link-time signature companion that object bytes o ask for with each import in allow. A name
+  ;; ends in 16 hex digits after the symbol's own.
+  (def- leaf-sigs ((o str) (allow StrList) (entry str) (acc StrList)) -> StrList
+    (if (null allow)
+      acc
+      (let* ((sym (car (s/split-char (car allow) ":"))) (key (cat "xa_leafsig_" sym "_")) (a (string-find o key 0)))
+        (leaf-sigs o (cdr allow) entry
+          (if (fx< a 0) acc (cons (cat (sub o a (fx+ a (fx+ (len key) 16))) "=" entry) acc))))))
+
+  ;; Linker flags that define each "new=existing" pair, in the spelling of the target's linker.
+  (def- define-flags ((mach-p bool) (pairs StrList) (acc StrList)) -> StrList
+    (if (null pairs)
+      (reverse acc)
+      (let* ((p (car pairs)) (e (string-find p "=" 0)) (new (sub p 0 e)) (old (sub p (fx+ e 1) (len p))))
+        (define-flags mach-p (cdr pairs)
+          (cons (if mach-p (cat "-Wl,-alias,_" old ",_" new) (cat "-Wl,--defsym=" new "=" old)) acc)))))
+
+  ;; The first of the driver's source files that directory dir lacks, or nil.
+  (def- missing-part ((dir str) (parts StrList)) -> (? str) !fs
+    (cond
+      ((null parts) nil)
+      ((null (sys-stat (path-join dir (car parts)))) (path-join dir (car parts)))
+      (t (missing-part dir (cdr parts)))))
+
+  ;; Concatenates the driver's source files from directory dir.
+  (def- read-parts ((dir str) (parts StrList) (acc StrList)) -> str !fs
+    (if (null parts)
+      (bytes-concat (reverse acc))
+      (read-parts dir (cdr parts) (cons (read-file (path-join dir (car parts))) acc))))
+
+  ;; Builds a Typed Alien-S driver of the Alien checkout at root into out and returns "", or the reason it failed. The
+  ;; sources are the bench/perf_guard files named by parts, compiled as one module for this machine with --verify-ir.
+  ;; allow is the --allow-extern-leaf list, so the C and library symbols that the driver may call are the caller's choice.
+  ;; cc (a command and its flags) links the object with objs and supplies the C startup: entry becomes main, and
+  ;; each "new=existing" pair of renames defines a name that a leaf may import for one, such as alien_lib_init, that it may
+  ;; not. C and --lib objects carry no signature companions, so the link points those at entry too; nothing calls them. The
+  ;; module and its object stay beside the binary, as out.als and out.o.
+  (def build-als-host ((root str) (cc StrList) (out str) (entry str) (parts StrList) (allow str) (renames StrList) (objs StrList)) -> str
+    (!fs !exec)
+    (let* ((target (host-target)) (src (cat out ".als")) (obj (cat out ".o")) (dir (path-join root "bench/perf_guard")) (gone (missing-part dir parts)))
+      (cond
+        ((null target) "no Typed Alien-S target for this host")
+        ((stringp gone) (cat "missing source: " gone))
+        (t
+         (let* ((_w (write-file src (read-parts dir parts nil)))
+                (c (sys-exec (list (path-join root "build/alien") "--alien-s" "--target" target "-O2" "--verify-ir" "--allow-static-mut"
+                                   "--allow-extern-leaf" allow "--file" src "--out-obj" obj) "")))
+           (if (not (fx= (norm-rc (car c)) 0))
+             (cat "compile failed: " (nth 2 c) (cadr c))
+             (let* ((mach-p (equal target "aarch64-apple-darwin"))
+                    (sigs (leaf-sigs (read-file obj) (s/split-char allow ",") entry nil))
+                    (defs (define-flags mach-p (cons (cat "main=" entry) (append renames sigs)) nil))
+                    (l (sys-exec (append cc (append defs (append (if mach-p nil (list "-Wl,-z,noexecstack"))
+                                                                 (cons "-o" (cons out (cons obj (append objs (list "-lm" "-pthread")))))))) "")))
+               (if (fx= (norm-rc (car l)) 0) "" (cat "link failed: " (nth 2 l) (cadr l))))))))))
+
+  ;; Builds the peak-RSS wrapper bench/perf_guard/maxrss.als into out: "", or the reason it failed.
+  (def build-maxrss ((root str) (cc StrList) (out str)) -> str (!fs !exec)
+    (build-als-host root cc out "maxrss_main" (list "host_io.als" "maxrss.als")
+      "write:3:gpr:0:b2,malloc:1,free:1:void,fork:0,execvp:2:void,wait4:4,creat:2,close:1" nil nil)))

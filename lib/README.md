@@ -1335,7 +1335,7 @@ Additional opt-in modules support executable Alien scripts (`#!/usr/bin/env alie
 - **`bench`:**
   - **File:** [`bench.aln`](algorithms_mods/bench.aln)
   - **Capabilities (max):** `pure` + `!io !fs !exec`
-  - **Role:** Pure i64/f64 statistics, exact fixed-decimal formatting & ratio gates, `time-cmd-reps`, interleaved A/B `run-ab-bench`, and `build-wait4-timer` for the shared Linux benchmark timer
+  - **Role:** Pure i64/f64 statistics, exact fixed-decimal formatting & ratio gates, `time-cmd-reps`, interleaved A/B `run-ab-bench`, `build-wait4-timer` for the shared Linux benchmark timer, and `build-als-host` / `build-maxrss` for the perf-guard host drivers
 - **`best_within`:**
   - **File:** [`best_within.aln`](algorithms_mods/best_within.aln)
   - **Capabilities (max):** `!io` (plus the effects of the check)

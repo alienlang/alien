@@ -80,10 +80,10 @@ Top-level keys (unknown keys rejected in v3):
 
 ## 5. Runtime Memory, RSS, and Copy-Volume Guards
 
-- **Real Runtime RSS (`bench/perf_guard/mem_rss.aln` + `bench/perf_guard/lib_rss_mod.aln` + `bench/perf_guard/lib_rss_host.c`):**
+- **Real Runtime RSS (`bench/perf_guard/mem_rss.aln` + `bench/perf_guard/lib_rss_mod.aln` + `bench/perf_guard/lib_{trim,rss}_host.als`):**
   - Reads Linux `/proc/self/status` (`VmHWM:`, `VmRSS:`) and `/proc/self/smaps_rollup` (`Rss:`, `Private_Dirty:`) directly inside the measured process, avoiding Linux 6.16 `ru_maxrss` per-CPU counter rounding.
   - Scenario 1 (`rss_arena_stream`): 64 MiB streaming loop in 1 MiB `with-arena` chunks, reporting `peak_hwm_kb` and `steady_rss_kb` (catches `39 -> 141 MB` arena balloons).
-  - Scenario 2 (`rss_jpeg_12mp`): real 12MP (`4000x3000`) JPEG decode + resize through a persistent `--lib` C host, reporting `peak_hwm_kb`, `mid_rss_kb`, and `idle_rss_kb` (catches `+118 MB` mid-call LOS and post-call retention leaks).
+  - Scenario 2 (`rss_jpeg_12mp`): real 12MP (`4000x3000`) JPEG decode + resize through a persistent `--lib` host process, reporting `peak_hwm_kb`, `mid_rss_kb`, and `idle_rss_kb` (catches `+118 MB` mid-call LOS and post-call retention leaks).
   - Scenario 3 (`rss_lib_trim`): `--lib` C-FFI 48 MiB transient + cross-thread `rt_slab_pool` exit trim, reporting `peak_hwm_kb` and `post_exit_rss_kb`.
   - Scenario 4 (`rss_acr_churn`): multi-worker ACR actor-churn steady-state `VmRSS` (`steady_rss_kb` and `peak_hwm_kb`).
   - Existing `mem.*.peak_live_bytes` (from `ALIEN_GC_STATS` `TC+168`) stays actively budgeted at `+5%` in Wave 1 so existing memory regression gates never loosen (the counter reflects last-GC survivor bytes without LOS). A separate Wave 2 `src/` topic branch (`perfguard/true-peak-gc-stats`) upgrades `PEAK_LIVE` to a true monotonic high-water mark and adds `PEAK_LOS` and `ARENA_PEAK` telemetry in `src/air/rt/xa_air_rt_w1_sys_gc_b.aln`.
