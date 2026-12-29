@@ -93,9 +93,18 @@
            (str (ir/region-count r)) ":" (str (ir/region-align r)) ":" (ir/region-owner r) "@"
            (if (placed-const-p p) "c" "s") (str (placed-offset p)) "\n")))
 
-  ;; The description lines of the placed regions.
+  ;; Append region lines once, avoiding repeated copies of the growing description.
+  (def- describe-lines! ((ps (list Placed)) (sb !strbuf)) -> !strbuf
+    (if (null ps) sb
+      (describe-lines! (cdr ps) (strbuf-push-str! sb (describe-one (car ps))))))
+
+  ;; Keep tiny descriptions direct; build longer descriptions in linear time.
   (def- describe-all ((ps (list Placed)) (acc str)) -> str
-    (if (null ps) acc (describe-all (cdr ps) (cat acc (describe-one (car ps))))))
+    (cond ((null ps) acc)
+          ((null (cdr ps)) (cat acc (describe-one (car ps))))
+          ((null (cddr ps)) (cat acc (describe-one (car ps)) (describe-one (cadr ps))))
+          ((null (cdr (cddr ps))) (cat acc (describe-one (car ps)) (describe-one (cadr ps)) (describe-one (car (cddr ps)))))
+          (t (strbuf-to-str (describe-lines! ps (strbuf-push-str! (strbuf-new 256) acc))))))
 
   ;; The canonical text the layout hash covers: the format, every header offset, the sizes and alignments, and every region. Region names and owners are C identifiers (or an empty owner), so the separators are unambiguous.
   (def layout-description ((ps (list Placed)) (slab-bytes i64) (slab-align i64) (const-bytes i64) (const-align i64))

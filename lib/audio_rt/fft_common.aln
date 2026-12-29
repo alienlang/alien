@@ -75,10 +75,10 @@
 
   ;; Exact binary-tree horizontal sum of 4 lanes of `TF32x4` variable `vn`.
   (def hsum4 ((vn str)) -> ir/Expr
-    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)))
+    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (v (ir/XVar vn)))
       (ir/XFBin (ir/FAdd) f32
-                (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 0 (ir/XVar vn)) (ir/XExtract v4 1 (ir/XVar vn)))
-                (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 2 (ir/XVar vn)) (ir/XExtract v4 3 (ir/XVar vn))))))
+                (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 0 v) (ir/XExtract v4 1 v))
+                (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 2 v) (ir/XExtract v4 3 v)))))
 
   ;; Convert f64 list into `ev/Val` f32 list (tail-recursive with accumulator `acc`).
   (def vf-list ((xs (list f64)) (acc (list ev/Val))) -> (list ev/Val)
