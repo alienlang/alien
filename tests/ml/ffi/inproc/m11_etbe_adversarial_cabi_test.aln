@@ -5,6 +5,8 @@
 (import ml_ffi_effect_helpers :only (fails write-i32-list!))
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-fopen "fopen" ((p c-str) (mode c-str)) -> c-ptr)
 (extern-c c-fread "fread" ((ptr c-ptr) (sz u64) (nmemb u64) (fp c-ptr)) -> u64)
@@ -12,8 +14,6 @@
 (extern-c c-fseek "fseek" ((fp c-ptr) (off i64) (whence i32)) -> i32)
 (extern-c c-ftell "ftell" ((fp c-ptr)) -> i64)
 (extern-c c-fclose "fclose" ((fp c-ptr)) -> i32)
-(extern-c etbe-run-threads "etbe_run_cmd_threads"
-  ((c0 c-ptr) (cmds0 c-ptr) (c1 c-ptr) (cmds1 c-ptr) (iters i32)) -> i32)
 
 (extern-c ffi-gpu-create "alien_ml_ffi_gpu_create" ((be c-str) (dev i32) (thr i32)) -> c-ptr)
 (extern-c ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
@@ -84,12 +84,6 @@
 ;; Bounds-checked fwrite from ESlice[0..n).
 (def- eslice-fwrite! ((s ESlice) (n i64) (fp int)) -> bool !ffi
   (and (fx>= n 0) (fx<= n (eslice-bytes s)) (or (fx= n 0) (fx= (c-fwrite (eslice-ptr s) 1 n fp) n))))
-
-;; Copies Alien string s into a freshly allocated NUL-terminated C string buffer.
-(def- cstr-dup! ((s str)) -> int !ffi
-  (let* ((n (len s)) (p (alloc! (fx+ n 1) 1)))
-    (if (fx> n 0) (ffi-write-bytes p n s) nil)
-    p))
 
 ;; Portable 64-bit payload checksum matching ext/ml/rt_cuda_elastic_tbe.h (0x9e3779b185ebca87 word mix + FNV tail).
 (def- etbe-hash64-loop ((h int) (s ESlice) (i i64) (n i64)) -> (pair bool int) !ffi
@@ -260,19 +254,27 @@
   (free-hs! ctx fp (list (fix-tw f) (fix-acc f) (fix-ro f) (fix-ix f) (fix-bo f)
                          (fix-out f) (fix-dout f) (fix-drows f) (fix-dcnt f) (fix-dense f)) "free fixture"))
 
+;; ETBE_FWD on fixture f.
+(def- fwd-line ((f Fix)) -> str
+  (cat "ETBE_FWD " (str (fix-tw f)) " " (str (fix-ro f)) " " (str (fix-ix f)) " " (str (fix-bo f)) " 0 " (str (fix-out f)) " 4 1 64 1 0 0"))
+
+;; ETBE_BWD_UPDATE on fixture f.
+(def- bwd-line ((f Fix)) -> str
+  (cat "ETBE_BWD_UPDATE " (str (fix-tw f)) " " (str (fix-acc f)) " " (str (fix-ro f)) " " (str (fix-ix f)) " " (str (fix-bo f))
+       " 0 " (str (fix-dout f)) " " (str (fix-drows f)) " " (str (fix-dcnt f)) " 4 1 64 1 0 0 0 0.05 0.001 0.0001"))
+
+;; ETBE_DELTA_CKPT_SNAP of fixture f to path.
+(def- snap-line ((f Fix) (path str) (max-dirty i64) (d i64)) -> str
+  (cat "ETBE_DELTA_CKPT_SNAP " path " 1 0 1 0 " (str (fix-tw f)) " " (str (fix-acc f)) " " (str (fix-drows f)) " " (str (fix-dcnt f))
+       " " (str max-dirty) " " (str d) " 1 " (str (fix-dense f))))
+
 ;; Runs ETBE_FWD + ETBE_BWD_UPDATE on fixture f.
 (def- run-fwd-bwd! ((ctx int) (f Fix)) -> bool !ffi
-  (and (car (cmd! ctx (cat "ETBE_FWD " (str (fix-tw f)) " " (str (fix-ro f)) " " (str (fix-ix f))
-                           " " (str (fix-bo f)) " 0 " (str (fix-out f)) " 4 1 64 1 0 0")))
-       (car (cmd! ctx (cat "ETBE_BWD_UPDATE " (str (fix-tw f)) " " (str (fix-acc f)) " " (str (fix-ro f))
-                           " " (str (fix-ix f)) " " (str (fix-bo f)) " 0 " (str (fix-dout f)) " "
-                           (str (fix-drows f)) " " (str (fix-dcnt f)) " 4 1 64 1 0 0 0 0.05 0.001 0.0001")))))
+  (and (car (cmd! ctx (fwd-line f))) (car (cmd! ctx (bwd-line f)))))
 
 ;; Runs ETBE_DELTA_CKPT_SNAP on fixture f.
 (def- snap! ((ctx int) (f Fix) (path str) (max-dirty i64) (d i64)) -> bool !ffi
-  (car (cmd! ctx (cat "ETBE_DELTA_CKPT_SNAP " path " 1 0 1 0 " (str (fix-tw f)) " " (str (fix-acc f))
-                      " " (str (fix-drows f)) " " (str (fix-dcnt f)) " " (str max-dirty) " " (str d)
-                      " 1 " (str (fix-dense f))))))
+  (car (cmd! ctx (snap-line f path max-dirty d))))
 
 ;; Runs residual LayerNorm fwd + bwd coverage for one (dtype, D) pair.
 (def- cov-ln-one! ((ctx int) (fp int) (dt str) (d i64)) -> bool (!io !ffi)
@@ -437,30 +439,55 @@
           (print (cat "[ETBE-MULTICTX] " (if (fx> fc 0) "FAIL" "PASS") " (" (str fc) " failures)"))
           (if (fx> fc 0) 1 0))))))
 
-;; Builds the 4 C-string command array [fwd, bwd, snap, wait] for one TSan worker in Pure Alien.
-(def- build-tsan-cmds! ((f Fix) (path str)) -> int !ffi
-  (let* ((arr (alloc! 4 8))
-         (c0 (cstr-dup! (cat "ETBE_FWD " (str (fix-tw f)) " " (str (fix-ro f)) " " (str (fix-ix f))
-                             " " (str (fix-bo f)) " 0 " (str (fix-out f)) " 4 1 64 1 0 0")))
-         (c1 (cstr-dup! (cat "ETBE_BWD_UPDATE " (str (fix-tw f)) " " (str (fix-acc f)) " " (str (fix-ro f))
-                             " " (str (fix-ix f)) " " (str (fix-bo f)) " 0 " (str (fix-dout f)) " "
-                             (str (fix-drows f)) " " (str (fix-dcnt f)) " 4 1 64 1 0 0 0 0.05 0.001 0.0001")))
-         (c2 (cstr-dup! (cat "ETBE_DELTA_CKPT_SNAP " path " 1 0 1 0 " (str (fix-tw f)) " " (str (fix-acc f))
-                             " " (str (fix-drows f)) " " (str (fix-dcnt f)) " 37 64 1 " (str (fix-dense f)))))
-         (c3 (cstr-dup! "ETBE_DELTA_CKPT_WAIT")))
-    (ffi-write-u64 arr 0 c0) (ffi-write-u64 arr 8 c1)
-    (ffi-write-u64 arr 16 c2) (ffi-write-u64 arr 24 c3)
-    arr))
+;; Runs cmd, whose text is n bytes long, with a reply buffer of 256 bytes that starts out filled with byte fill. True for a reply that
+;; starts with "OK 1", ends with a NUL right after the reported length and has no other NUL.
+(def- stress-cmd-ok? ((ctx int) (cmd int) (n i64) (fill i64)) -> bool !ffi
+  (let ((reply (c-malloc 256)))
+    (if (= reply 0) (error "m11_etbe_adversarial_cabi: malloc failed") (c-memset reply fill 256))
+    (let* ((got (ffi-exec-cmd ctx cmd n reply 256))
+           (text (if (and (fx> got 0) (fx< got 256) (fx= (ffi-read-u8 reply got) 0)) (ffi-read-str reply got) "")))
+      (c-free reply)
+      (and (s/starts-with text "OK 1") (fx< (string-find text (bytes-byte 0) 0) 0)))))
 
-;; Releases a 4-element C-string command array built by build-tsan-cmds!.
-(def- free-tsan-cmds! ((arr int)) -> bool !ffi
-  (c-free (ffi-read-u64 arr 0)) (c-free (ffi-read-u64 arr 8))
-  (c-free (ffi-read-u64 arr 16)) (c-free (ffi-read-u64 arr 24))
-  (c-free arr)
-  t)
+;; Number of failed commands among cmds, which are (address . length) pairs.
+(def- stress-errs ((ctx int) (cmds (list (pair int i64))) (fill i64)) -> i64 !ffi
+  (if (null cmds) 0
+    (let ((ok (stress-cmd-ok? ctx (car (car cmds)) (cdr (car cmds)) fill)))
+      (fx+ (if ok 0 1) (stress-errs ctx (cdr cmds) fill)))))
+
+;; Rounds [i, n) of one worker: round every time, and wait after every third one. Returns the number of failed commands.
+(def- stress-rounds ((ctx int) (round (list (pair int i64))) (wait (list (pair int i64))) (i i64) (n i64) (errs i64)) -> i64 !ffi
+  (if (fx>= i n) errs
+    (let* ((fill (if (fx= (fxand i 1) 0) 165 218)) ; bytes a5 and da
+           (e (fx+ errs (stress-errs ctx round fill))))
+      (stress-rounds ctx round wait (fx+ i 1) n (if (fx= (fxmod i 3) 2) (fx+ e (stress-errs ctx wait fill)) e)))))
+
+;; Copies each of lines to C memory, as (address . length).
+(def- c-lines! ((lines (list str))) -> (list (pair int i64)) !ffi
+  (if (null lines) nil
+    (let* ((n (len (car lines))) (p (alloc! (fx+ n 1) 1)))
+      (ffi-write-bytes p n (car lines))
+      (cons (cons p n) (c-lines! (cdr lines))))))
+
+;; Frees the copies that c-lines! made.
+(def- free-c-lines! ((cmds (list (pair int i64)))) -> bool !ffi
+  (if (null cmds) t (progn (c-free (car (car cmds))) (free-c-lines! (cdr cmds)))))
+
+;; Body of a stress thread: n rounds of forward, backward and snapshot on fixture f of ctx. Sends the number of failed commands.
+(def- stress-worker ((parent any) (ctx int) (f Fix) (path str) (n i64)) -> any (!io !ffi !actors)
+  (let* ((round (c-lines! (list (fwd-line f) (bwd-line f) (snap-line f path 37 64))))
+         (wait (c-lines! (list "ETBE_DELTA_CKPT_WAIT")))
+         (errs (stress-rounds ctx round wait 0 n 0)))
+    (free-c-lines! round) (free-c-lines! wait)
+    (send parent errs)))
+
+;; Number of failed commands that the next stress thread to finish sends. No message within five minutes is an error.
+(def- stress-result! () -> i64 !actors
+  (let ((m (recv-timeout 300000)))
+    (if (null m) (error "m11_etbe_adversarial_cabi: a stress thread did not finish in 300 s") (cdr m))))
 
 ;; Mode 3: --tsan <tmpdir>.
-(def- run-tsan! ((fp int) (tmp str)) -> i64 (!io !ffi)
+(def- run-tsan! ((fp int) (tmp str)) -> i64 (!io !ffi !actors)
   (let ((c0 (ffi-gpu-create "cuda" 0 2)) (c1 (ffi-gpu-create "cuda" 0 2)))
     (if (or (= c0 0) (= c1 0))
       (progn
@@ -470,9 +497,8 @@
         0)
       (let* ((f0 (make-fix! c0 fp)) (f1 (make-fix! c1 fp))
              (p0 (cat tmp "/tsan_0.etbd")) (p1 (cat tmp "/tsan_1.etbd"))
-             (a0 (build-tsan-cmds! f0 p0)) (a1 (build-tsan-cmds! f1 p1))
-             (errs (etbe-run-threads c0 a0 c1 a1 12)))
-        (free-tsan-cmds! a0) (free-tsan-cmds! a1)
+             (_0 (spawn stress-worker (list (self) c0 f0 p0 12))) (_1 (spawn stress-worker (list (self) c1 f1 p1 12)))
+             (e0 (stress-result!)) (errs (fx+ e0 (stress-result!))))
         (chk! fp (fx= errs 0) "tsan workers had 0 errors")
         (chk! fp (snap! c0 f0 p0 37 64) "final SNAP 0")
         (chk! fp (snap! c1 f1 p1 37 64) "final SNAP 1")
@@ -484,7 +510,7 @@
           (if (fx> fc 0) 1 0))))))
 
 ;; CLI dispatch: --hostile|--multictx|--tsan <tmpdir>.
-(def xa-cli-main () -> i64 (!io !ffi)
+(def xa-cli-main () -> i64 (!io !ffi !actors)
   (let* ((av (sys-argv))
          (a1 (if (and (pairp av) (pairp (cdr av))) (car (cdr av)) ""))
          (a2 (if (and (pairp av) (pairp (cdr av)) (pairp (cdr (cdr av)))) (car (cdr (cdr av))) "")))

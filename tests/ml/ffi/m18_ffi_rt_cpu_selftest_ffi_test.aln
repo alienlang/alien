@@ -12,72 +12,28 @@
 (import ml_ffi_str_effect_helpers :only (x86-64-host?))
 (import ml_ffi_str_pure_helpers :only (has-ws?))
 
-;; Minimal C11 shim: ABI _Static_asserts, O_NOFOLLOW/O_EXCL POSIX file I/O, mallopt hint, chdir, and procfs read.
-(def- rt-cpu-st-shim-src () -> str
-  (string-join
-    (list
-      "#define _POSIX_C_SOURCE 200809L"
-      "#include <errno.h>"
-      "#include <fcntl.h>"
-      "#include <stddef.h>"
-      "#include <stdint.h>"
-      "#include <unistd.h>"
-      "#if defined(__linux__)"
-      "#include <malloc.h>"
-      "#endif"
-      "#include \"rt_ffi_api.h\""
-      "_Static_assert(RT_FFI_ABI_VERSION == 1u && RT_FFI_OK == 0 && RT_FFI_E_CLOSED == -3 &&"
-      "               RT_FFI_E_OVERFLOW == -4 && RT_FFI_E_UNSUPPORTED == -9,"
-      "               \"RtFfi status constant ABI mismatch\");"
-      "static int32_t rtcs_write_all(int fd, const uint8_t *p, size_t n) {"
-      "  size_t off = 0;"
-      "  while (off < n) {"
-      "    ssize_t w = write(fd, p + off, n - off);"
-      "    if (w < 0) { if (errno == EINTR) continue; return -1; }"
-      "    if (w == 0) return -1;"
-      "    off += (size_t)w;"
-      "  }"
-      "  return 0;"
-      "}"
-      "int32_t rtcs_chdir(const char *dir) { return (dir && chdir(dir) == 0) ? 0 : -1; }"
-      "void rtcs_set_mmap_threshold(int32_t bytes) {"
-      "#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && defined(M_MMAP_THRESHOLD)"
-      "  (void)mallopt(M_MMAP_THRESHOLD, (int)bytes);"
-      "#else"
-      "  (void)bytes;"
-      "#endif"
-      "}"
-      "int32_t rtcs_create_bytes_file(const char *p, const uint8_t *buf, int64_t n) {"
-      "  if (!p || !buf || n < 0) return -1;"
-      "  int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);"
-      "  if (fd < 0) return -1;"
-      "  int32_t wr = rtcs_write_all(fd, buf, (size_t)n);"
-      "  int cl = close(fd);"
-      "  return (wr == 0 && cl == 0) ? 0 : -1;"
-      "}"
-      "int32_t rtcs_write_existing_file(const char *p, const uint8_t *buf, int64_t n) {"
-      "  if (!p || !buf || n < 0) return -1;"
-      "  int fd = open(p, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);"
-      "  if (fd < 0) return -1;"
-      "  int32_t wr = rtcs_write_all(fd, buf, (size_t)n);"
-      "  int cl = close(fd);"
-      "  return (wr == 0 && cl == 0) ? 0 : -1;"
-      "}"
-      "int64_t rtcs_read_proc_status(uint8_t *out, int64_t cap) {"
-      "  if (!out || cap <= 0) return -1;"
-      "  int fd = open(\"/proc/self/status\", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);"
-      "  if (fd < 0) return 0;"
-      "  size_t off = 0;"
-      "  while (off < (size_t)cap) {"
-      "    ssize_t r = read(fd, out + off, (size_t)cap - off);"
-      "    if (r < 0) { if (errno == EINTR) continue; (void)close(fd); return -1; }"
-      "    if (r == 0) break;"
-      "    off += (size_t)r;"
-      "  }"
-      "  (void)close(fd);"
-      "  return (int64_t)off;"
-      "}")
-    "\n"))
+;; Command line that runs one build step of pure_build.aln.
+(def- pure-build ((args (list str))) -> (list str) (!fs-ro !exec !try)
+  (let ((run (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run")))
+    (cons (if (null run) (error "alien-run not found") (str run))
+          (append (list "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/ffi/pure_build.aln") args))))
+
+;; The values of rt_ffi_api.h that the suite source writes as numbers.
+(def- header-facts () -> (list str)
+  (list "RT_FFI_ABI_VERSION=1" "RT_FFI_OK=0" "RT_FFI_E_CLOSED=-3" "RT_FFI_E_OVERFLOW=-4" "RT_FFI_E_UNSUPPORTED=-9"))
+
+;; Checks the public header with the suite's compiler and flags, compiles the suite, and links it against libso into test-bin.
+(def- build-suite-bin! ((cc-cmd (list str)) (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (libso str) (test-bin str))
+    -> bool (!io !fs-ro !exec !try)
+  (let ((eff-cf (if (null cf) (list "-O2") cf)) (test-o (cat test-bin ".o")))
+    (and (ch/run-step! "check rt_ffi_api.h"
+                       (pure-build (append (list "header" "rt_ffi_api.h") (header-facts) (list "--") cc-cmd cppf eff-cf
+                                           (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Iext/ml"))))
+         (ch/run-step! "compile m18_ffi_rt_cpu_selftest_cabi_test.aln"
+                       (pure-build (list "object" "tests/ml/ffi/m18_ffi_rt_cpu_selftest_cabi_test.aln" test-o)))
+         (ch/run-step! (cat "link " test-bin)
+                       (append cc-cmd eff-cf ldf
+                               (list test-o "-o" test-bin libso (cat "-Wl,-rpath," (sh/dirname libso)) "-pthread" "-ldl" "-lm") ldlibs)))))
 
 ;; Allocates a private whitespace-free fixture dir; if tmp contains whitespace, falls back to a private mktemp under /tmp.
 (def- make-fix-dir! ((tmp str)) -> (pair str bool) (!io !fs !exec)
@@ -192,19 +148,8 @@
                                                                                                   w2f (list "-o" libso "-pthread" "-ldl" "-lm"))
                                                                                           ldlibs)))))))))
                         (and ok-l2 (ch/run-step! "build libalien_ml_rt.so" cmd))))))
-                 (shim-c (sh/path-join tmp "rtcs_shim.c"))
-                 (shim-o (sh/path-join tmp "rtcs_shim.o"))
-                 (test-o (sh/path-join tmp "m18_ffi_rt_cpu_selftest_cabi_test.o"))
                  (test-bin (sh/path-join tmp "m18_ffi_rt_cpu_selftest_cabi_test"))
-                 (_ws (write-file shim-c (rt-cpu-st-shim-src)))
-                 (ok-build (and ok-lib
-                                (ch/compile-and-link-cabi!
-                                  cc-cmd alien "lib" shim-c shim-o
-                                  "tests/ml/ffi/m18_ffi_rt_cpu_selftest_cabi_test.aln" test-o test-bin
-                                  cppf cf ldf ldlibs
-                                  (list "-Iext/ml") nil
-                                  (list libso (cat "-Wl,-rpath," libdir)
-                                        "-pthread" "-ldl" "-lm")))))
+                 (ok-build (and ok-lib (build-suite-bin! cc-cmd cppf cf ldf ldlibs libso test-bin))))
             (if (not ok-build) nil (run-test-bin! test-bin libdir tmp vg tmo))))))))
 
 ;; Entrypoint: runs the Pure-Alien CPU public-API selftest suite against libalien_ml_rt.so.

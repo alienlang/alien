@@ -1,0 +1,66 @@
+#!/usr/bin/env alien-run
+;;; Build steps for suites that compile no C source of their own. A suite runs this script as a separate process, because
+;;; c_macros.aln is outside the suite's own module path.
+;;;
+;;;   pure_build.aln object SOURCE OBJECT [FLAG...]
+;;;       compiles an Alien source to an object for the host, with the machine code verified
+;;;   pure_build.aln header HEADER [NAME=VALUE...] -- CC [FLAG...]
+;;;       checks that HEADER compiles on its own with CC and FLAG, and that each macro NAME is the integer VALUE there
+
+(import c_macros :as cm)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+(def- must-run! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; The compiler's name for the host. An unknown host is an error.
+(def- host-target () -> str !exec
+  (let ((host (s/trim (must-run! "uname" (list "uname" "-sm")))))
+    (cond
+      ((equal host "Linux x86_64") "x86-64-linux")
+      ((equal host "Linux aarch64") "aarch64-linux")
+      ((equal host "Darwin arm64") "aarch64-apple-darwin")
+      (t (error (cat "no Alien target for " host))))))
+
+;; Compiles src to obj with the compiler flags given.
+(def- build-object! ((src str) (obj str) (flags (list str))) -> str (!fs-ro !exec !try)
+  (let ((alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien")))
+    (must-run! (cat "compile " src)
+      (append (list (if (null alien) (error "alien not found") (str alien)) "--target" (host-target) "-O2" "--verify-ir" "--lib-dir" "lib")
+              flags (list "--file" src "--out-obj" obj)))))
+
+;; Requires that every "NAME=VALUE" of facts holds among the macros ms.
+(def- check-macros! ((ms (map str str)) (header str) (facts (list str))) -> bool
+  (if (null facts) t
+    (let* ((eq-at (s/index-of (car facts) "=")) (nm (sub (car facts) 0 eq-at))
+           (want (s/parse-int-strict (sub (car facts) (fx+ eq-at 1) (len (car facts)))))
+           (got (cm/macro-int ms (lambda ((_n str)) -> (? int) nil) nm)))
+      (if (or (null want) (null got) (not (= got want)))
+        (error (cat header ": " (car facts) " expected, but " nm " is " (if (null got) "no integer macro" (str got))))
+        (check-macros! ms header (cdr facts))))))
+
+;; Compiles header alone with the compiler command cc, then checks facts.
+(def- check-header! ((header str) (facts (list str)) (cc (list str))) -> bool !exec
+  (let ((from (append cc (list "-include" header "-x" "c" "/dev/null"))))
+    (must-run! (cat "compile " header) (append from (list "-fsyntax-only")))
+    (check-macros! (cm/read-macros (s/split-lines (must-run! (cat "list the macros of " header) (append from (list "-E" "-dM")))) (map))
+                   header facts)))
+
+;; The words of xs before and after "--".
+(def- split-dashes ((xs (list str)) (acc (list str))) -> (pair (list str) (list str))
+  (cond ((null xs) (error "pure_build: no --"))
+        ((equal (car xs) "--") (cons (reverse acc) (cdr xs)))
+        (t (split-dashes (cdr xs) (cons (car xs) acc)))))
+
+;; Either form of the command line.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((av (cdr (sys-argv))))
+    (cond
+      ((and (fx>= (length av) 3) (equal (car av) "object")) (build-object! (nth 1 av) (nth 2 av) (cdr (cdr (cdr av)))) 0)
+      ((and (fx>= (length av) 4) (equal (car av) "header"))
+       (let ((parts (split-dashes (cdr (cdr av)) nil))) (check-header! (nth 1 av) (car parts) (cdr parts)) 0))
+      (t (print-err "usage: pure_build.aln object SOURCE OBJECT [FLAG...] | header HEADER [NAME=VALUE...] -- CC [FLAG...]") 2))))

@@ -48,38 +48,58 @@
 (def- check ((label str) (ok bool)) -> bool !io
   (if ok t (error (cat "M10: " label))))
 
-;; Builds a tiny C extractor that prints the RT_CUDA_PLAN_OPS_PTX string literal.
-;; The RT_CUDA_PLAN_OPS_PTX_ONLY guard skips the CUDA launch wrappers (which need
-;; daemon-side helpers like rt_alloc_slot) so the extractor links against libc only.
-(def- ptx-extractor-src () -> str
-  (cat "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n"
-       "#include \"rt_common.h\"\n"
-       "#include <stdio.h>\n"
-       "#include \"rt_cuda_plan_ops.h\"\n"
-       "int main(void) { fputs(RT_CUDA_PLAN_OPS_PTX, stdout); return 0; }\n"))
+;; Path of alien-run.
+(def- alien-run-path () -> str (!fs-ro !exec)
+  (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
 
-;; Extracts and writes the embedded PTX to out-path; returns true on success.
+;; Text of the C string literals in src from position i up to the semicolon that ends their declaration. The overlay emitter
+;; writes three escapes, and any other one is an error.
+(def- literal-text ((src str) (i i64) (quoted bool) (sb !strbuf)) -> str
+  (let ((c (if (fx< i (len src)) (byte src i) (error "M10: C declaration without an end"))))
+    (cond
+      ((fx= c 34) (literal-text src (fx+ i 1) (not quoted) sb))
+      ((not quoted) (if (fx= c 59) (strbuf-to-str sb) (literal-text src (fx+ i 1) nil sb)))
+      ((fx= c 92)
+       (let ((e (byte src (fx+ i 1))))
+         (cond ((fx= e 110) (literal-text src (fx+ i 2) t (strbuf-push-byte! sb 10)))
+               ((or (fx= e 34) (fx= e 92)) (literal-text src (fx+ i 2) t (strbuf-push-byte! sb e)))
+               (t (error (cat "M10: unexpected escape \\" (sub src (fx+ i 1) (fx+ i 2)) " in a C string"))))))
+      (t (literal-text src (fx+ i 1) t (strbuf-push-byte! sb c))))))
+
+;; Value of the C array nm, which src has to define exactly once.
+(def- c-string-array ((src str) (nm str)) -> str
+  (let* ((decl (cat "static const char " nm "[]")) (i (string-find src decl 0)) (from (fx+ i (len decl))))
+    (cond ((fx< i 0) (error (cat "M10: no definition of " nm)))
+          ((fx>= (string-find src decl from) 0) (error (cat "M10: two definitions of " nm)))
+          (t (literal-text src from nil (strbuf-new 262144))))))
+
+;; The preprocessor flags among flags, which can also name leaf objects.
+(def- cpp-flags ((flags (list str))) -> (list str)
+  (cond ((null flags) nil)
+        ((or (s/starts-with (car flags) "-D") (s/starts-with (car flags) "-I")) (cons (car flags) (cpp-flags (cdr flags))))
+        (t (cpp-flags (cdr flags)))))
+
+;; Writes the RT_CUDA_PLAN_OPS_PTX that the C runtime embeds, as cc sees it, to out-path. RT_CUDA_PLAN_OPS_PTX_ONLY leaves out the
+;; launch wrappers, which need the daemon.
 (def- extract-ptx! ((cc str) (tmpdir str) (out-path str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
-         (pdir (sh/realpath tmpdir))
+  (let* ((pdir (sh/realpath tmpdir))
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                          (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
+                          (list (alien-run-path) "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                 "--out-dir" pdir "--only" "plan-ops") ""))
          (_ov (check (cat "emit plan-ops PTX overlay: " (at ov 2)) (fx= 0 (at ov 0))))
-         (src (sh/path-join pdir "ptx_extract.c"))
-         (bin (sh/path-join pdir "ptx_extract"))
-         (_ws (sh/write-atomic src (ptx-extractor-src) 384))
          (w2c (rb/emit-ptx-overlays-into "." pdir "common"))
          (_w2 (check (cat "build common leaf: " (str (cdr w2c))) (eq (car w2c) 'ok)))
          (w9c (rb/emit-ptx-overlays-into "." pdir "w9c"))
          (_w9 (check (cat "build w9c leaf: " (str (cdr w9c))) (eq (car w9c) 'ok)))
-         (build (sh/exec-cmd (append (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                           (cat "-I" pdir) "-Iext/ml" src)
-                                     (append (cdr w2c) (append (cdr w9c) (list "-o" bin "-lm")))) ""))
-         (_bb (check (cat "compile PTX extractor: " (at build 2)) (fx= 0 (at build 0))))
-         (run (sh/exec-cmd (list bin) ""))
-         (_rb (check (cat "run PTX extractor: rc=" (str (at run 0))) (fx= 0 (at run 0))))
-         (_ww (sh/write-atomic out-path (at run 1) 384)))
+         (argv (append (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX" "-DRT_CUDA_PLAN_OPS_PTX_ONLY=1"
+                             (cat "-I" pdir) "-Iext/ml")
+                       (cpp-flags (cdr w2c)) (cpp-flags (cdr w9c))
+                       (list "-include" "rt_common.h" "-include" "rt_cuda_plan_ops.h" "-x" "c" "/dev/null")))
+         (syn (sh/exec-cmd (append argv (list "-fsyntax-only")) ""))
+         (_syn (check (cat "compile rt_cuda_plan_ops.h: " (at syn 2)) (fx= 0 (at syn 0))))
+         (pre (sh/exec-cmd (append argv (list "-E" "-P")) ""))
+         (_pre (check (cat "preprocess rt_cuda_plan_ops.h: " (at pre 2)) (fx= 0 (at pre 0)))))
+    (sh/write-atomic out-path (c-string-array (at pre 1) "RT_CUDA_PLAN_OPS_PTX") 384)
     t))
 
 ;; Runs ptxas for one gpu-name and returns (ok . stdout-plus-stderr) or (err . msg).
@@ -121,7 +141,7 @@
       (let ((_m (print "[SKIP] ptxas 0-spill cert: ptxas not found (set ALIEN_ML_PTXAS or PTXAS_BIN)"))) t)
       (let* ((ptxas (if (stringp ptxas-opt) ptxas-opt "ptxas"))
              (cc-opt (sh/which "cc"))
-             (_cc (check "cc needed for PTX extractor" (and (not (null cc-opt)) (stringp cc-opt))))
+             (_cc (check "cc needed to read the embedded PTX" (and (not (null cc-opt)) (stringp cc-opt))))
              (cc (if (stringp cc-opt) cc-opt "cc"))
              (ptx (sh/path-join tmpdir "plan_ops.ptx"))
              (_ex (extract-ptx! cc tmpdir ptx))
@@ -197,31 +217,28 @@
     (check (cat "build mock_libcuda.so: " (at r 2)) (fx= 0 (at r 0)))
     so))
 
-;; Builds a zero-shell C launcher binary that sets ALIEN_ML_ALLOW_MOCK,
-;; ALIEN_ML_CUDA_LIB=mock-so and the given cgraph setting, then execs rt-bin.
-(def- build-mock-launcher! ((tmpdir str) (rt-bin str) (mock-so str) (cgraph-val str) (name str))
-  -> str (!fs !fs-ro !exec !try)
+;; Builds mock_cuda_launcher.aln under tmpdir unless it is there. Returns the program.
+(def- launcher-program! ((tmpdir str)) -> str (!fs !fs-ro !exec !try)
   (let* ((cc-opt (sh/which "cc"))
          (cc (if (stringp cc-opt) cc-opt "cc"))
-         (c-path (sh/path-join tmpdir (cat name ".c")))
-         (bin-path (sh/path-join tmpdir name))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
-                   "#include <stdlib.h>\n"
-                   "#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n"
-                   "    (void)argc;\n"
-                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" mock-so "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_PLAN_CGRAPH\", \"" cgraph-val "\", 1);\n"
-                   "    argv[0] = \"" rt-bin "\";\n"
-                   "    execv(\"" rt-bin "\", argv);\n"
-                   "    return 127;\n"
-                   "}\n"))
-         (_wr (sh/write-atomic c-path src 384))
-         (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                               "-o" bin-path c-path) "")))
-    (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
-    bin-path))
+         (bin (sh/path-join tmpdir "mock_cuda_launcher"))
+         (obj (cat bin ".o")))
+    (if (sh/exec-p bin) nil
+      (let* ((c (sh/exec-cmd (list (alien-run-path) "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/ffi/pure_build.aln"
+                                   "object" "tests/ml/gpu/plan/mock_cuda_launcher.aln" obj) ""))
+             (_c (check (cat "compile mock_cuda_launcher.aln: " (at c 2)) (fx= 0 (at c 0))))
+             (l (sh/exec-cmd (list cc obj "-o" bin "-pthread" "-lm") "")))
+        (check (cat "link mock_cuda_launcher: " (at l 2)) (fx= 0 (at l 0)))))
+    bin))
+
+;; Makes the launcher tmpdir/name, which runs rt-bin on the mock driver mock-so with ALIEN_ML_PLAN_CGRAPH=cgraph-val.
+(def- build-mock-launcher! ((tmpdir str) (rt-bin str) (mock-so str) (cgraph-val str) (name str))
+  -> str (!fs !fs-ro !exec !try)
+  (let* ((path (sh/path-join tmpdir name))
+         (l (sh/exec-cmd (list "ln" "-s" (launcher-program! tmpdir) path) "")))
+    (check (cat "make " name ": " (at l 2)) (fx= 0 (at l 0)))
+    (sh/write-atomic (cat path ".conf") (string-join (list rt-bin mock-so cgraph-val) "\n") 384)
+    path))
 
 ;; Builds a 1-op EmbeddingBag plan with 3 inputs (table/values/offsets) + 1 output.
 (def- emb-plan-lines ((v i64) (b i64) (d i64)) -> (list str)
