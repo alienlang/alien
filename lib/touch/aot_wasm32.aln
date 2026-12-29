@@ -462,9 +462,9 @@
 
   ;; Trap AM_ERR_INVALID unless the i64 on the stack has a zero tag, branching to $exit.
   (def- sb-chk-fx! ((s0 !strbuf) (depth i64)) -> !strbuf
-    (let* (((s1 !strbuf) (strbuf-push-byte! (we/sb-s64! (strbuf-push-byte! s0 (we/OP-I64-CONST)) 7) (we/OP-I64-AND)))
-           ((s2 !strbuf) (strbuf-push-byte! (we/sb-s64! (strbuf-push-byte! s1 (we/OP-I64-CONST)) 0) (we/OP-I64-NE)))
-           ((s3 !strbuf) (we/sb-op-s32! (we/sb-op-u32! s2 (we/OP-IF) 64) (we/OP-I32-CONST) (p/AM-ERR-INVALID)))
+    (let* (((s1 !strbuf) (we/sb-op-s32! (strbuf-push-byte! s0 (we/OP-I32-WRAP-I64)) (we/OP-I32-CONST) 7))
+           ((s2 !strbuf) (we/sb-op-u32! (strbuf-push-byte! s1 (we/OP-I32-AND)) (we/OP-IF) 64))
+           ((s3 !strbuf) (we/sb-op-s32! s2 (we/OP-I32-CONST) (p/AM-ERR-INVALID)))
            ((s4 !strbuf) (we/sb-op-u32! (we/sb-op-u32! s3 (we/OP-CALL) (FN-LOCAL-TRAP)) (we/OP-BR) (fx+ depth 1))))
       (strbuf-push-byte! s4 (we/OP-END))))
 
@@ -773,13 +773,12 @@
 
   ;; Emit an unboxed i32 tag-predicate check (0/1) against an AmVal i64 on the stack.
   (def- emit-tag-pred-i32 ((st WFnSt) (op str)) -> WFnSt
-    (if (equal op "nilp")
-      (emit-b1 (emit-i64 st 1) (we/OP-I64-EQ))
-      (let* ((tag (cond ((equal op "intp") 0) ((equal op "strp") 2)
-                        ((equal op "vecp") 3) ((equal op "structp") 4)
-                        (t 6)))
-             (s1 (emit-b1 (emit-i64 st 7) (we/OP-I64-AND))))
-        (emit-b1 (emit-i64 s1 tag) (we/OP-I64-EQ)))))
+    (cond
+      ((equal op "nilp") (emit-b1 (emit-i64 st 1) (we/OP-I64-EQ)))
+      ((equal op "intp") (emit-b1 (emit-b1 (emit-i64 st 7) (we/OP-I64-AND)) (we/OP-I64-EQZ)))
+      (t (let* ((tag (cond ((equal op "strp") 2) ((equal op "vecp") 3) ((equal op "structp") 4) (t 6)))
+                (s1 (emit-b1 (emit-i64 st 7) (we/OP-I64-AND))))
+           (emit-b1 (emit-i64 s1 tag) (we/OP-I64-EQ))))))
 
   ;; True when integer k fits in signed 32-bit Wasm i32.const.
   (def- fits-i32? ((k i64)) -> bool
@@ -974,6 +973,8 @@
       ((16)
        (let ((s3 (emit-bool-box (emit-op-u (emit-op-s st (we/OP-I32-CONST) a) (we/OP-CALL) (FN-LOCAL-STR-EQ-CSTR)))))
          (res/Ok (emit-err-maybe s3 in-tail))))
+      ((18)
+       (res/Ok (emit-err-maybe (emit-op-u (emit-b1 st (we/OP-SELECT)) (we/OP-CALL) (FN-LOCAL-CONST-STR)) in-tail)))
       (else
        (let ((s1 (if (> b 0) (emit-i64 st b) st)))
          (res/Ok (emit-b1 s1 a))))))
@@ -999,7 +1000,20 @@
            ((res/Some loc) (res/Ok (cons (emit-op-u st (we/OP-LOCAL-GET) loc) rest)))))
         ((fe/MELet bs body) (res/Ok (cons st (cons (WtLet bs body env in-tail) rest))))
         ((fe/MEIf c t-e e-e)
-         (res/Ok (cons st (cons (WtCond c env) (cons (WtIfC t-e e-e (env-after-expr c env) in-tail) rest)))))
+         (cond
+           ((and (wo/pure-select-arm? t-e) (wo/pure-select-arm? e-e))
+            (res/Ok (cons st (cons (WtExpr t-e env nil)
+                                   (cons (WtExpr e-e env nil)
+                                         (cons (WtCond c env)
+                                               (cons (WtTailOp 17 (we/OP-SELECT) 0 "" nil) rest)))))))
+           ((and (match t-e ((fe/MEStr _) t) (_ nil)) (match e-e ((fe/MEStr _) t) (_ nil)))
+            (let* ((st1 (match t-e ((fe/MEStr s1) (wpool-intern-cstr (wfnst-pool st) s1)) (_ (cons (wfnst-pool st) (cons 0 0)))))
+                   (st2 (match e-e ((fe/MEStr s2) (wpool-intern-cstr (car st1) s2)) (_ (cons (car st1) (cons 0 0)))))
+                   (sa (emit-op-s (with-pool st (car st2)) (we/OP-I32-CONST) (car (cdr st1))))
+                   (sb (emit-op-s sa (we/OP-I32-CONST) (car (cdr st2)))))
+              (res/Ok (cons sb (cons (WtCond c env) (cons (WtTailOp 18 0 0 "" in-tail) rest))))))
+           (t
+            (res/Ok (cons st (cons (WtCond c env) (cons (WtIfC t-e e-e (env-after-expr c env) in-tail) rest)))))))
         ((fe/MECase sc arms def-e) (res/Ok (cons st (cons (WtExpr sc env nil) (cons (WtCaseSc arms def-e env in-tail) rest)))))
         ((fe/MEMatch sc arms) (res/Ok (cons st (cons (WtExpr sc env nil) (cons (WtMatchSc arms env in-tail) rest)))))
         ((fe/MEAnd es) (res/Ok (cons st (cons (WtAnd es env in-tail) rest))))

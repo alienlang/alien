@@ -147,8 +147,8 @@
     (let* (((s0 !strbuf) (opu! (opu! (strbuf-new 256) (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-SET) 10))
            ((s1 !strbuf) (emit-if-ret-i32! (op! (opu! (op! (op! (opi64! (opu! s0 (we/OP-LOCAL-GET) 0) 7) (we/OP-I64-AND))
                                                            (we/OP-I32-WRAP-I64)) (we/OP-LOCAL-GET) 1) (we/OP-I32-NE)) 0))
-           ((s2 !strbuf) (emit-if-ret-i32! (op! (opi64! (op! (opi64! (opu! s1 (we/OP-LOCAL-GET) 0) 32) (we/OP-I64-SHR-U)) 0)
-                                                (we/OP-I64-NE)) 0))
+           ((s2 !strbuf) (emit-if-ret-i32! (op! (op! (opi64! (opu! s1 (we/OP-LOCAL-GET) 0) 32) (we/OP-I64-SHR-U))
+                                                (we/OP-I32-WRAP-I64)) 0))
            ((s3 !strbuf) (emit-if-ret-i32! (op! (opu! (op! (ops! (op! (opu! s2 (we/OP-LOCAL-GET) 0) (we/OP-I32-WRAP-I64))
                                                                  (we/OP-I32-CONST) -8) (we/OP-I32-AND)) (we/OP-LOCAL-TEE) 2)
                                                 (we/OP-I32-EQZ)) 0))
@@ -260,7 +260,8 @@
 
   ;; Emit fixnum check on 1 local returning __w_trap(-1) on failure.
   (def- emit-ret-chk-fx1! ((sb !strbuf) (fn-trap i64) (la i64)) -> !strbuf
-    (emit-if-ret-trap! (op! (opi64! (op! (opi64! (opu! sb (we/OP-LOCAL-GET) la) 7) (we/OP-I64-AND)) 0) (we/OP-I64-NE)) fn-trap -1))
+    (emit-if-ret-trap! (op! (ops! (op! (opu! sb (we/OP-LOCAL-GET) la) (we/OP-I32-WRAP-I64))
+                                  (we/OP-I32-CONST) 7) (we/OP-I32-AND)) fn-trap -1))
 
   ;; Thin delegator __w_vec_get(v:i64, idx_val:i64) -> i64 -> env.am_rt_vec_get.
   (def build-local-vec-get-fn ((_obj i64) (fn-vec-get i64) (fn-trap i64)) -> str
@@ -390,17 +391,20 @@
   ;; Shared 2-operand fixnum guard (a:i64, b:i64) -> i32 (0=ok, 1=trapped AM_ERR_INVALID).
   (def build-local-chk-fx2-fn ((fn-trap i64)) -> str
     (let* (((s0 !strbuf) (emit-if-trap-ret1!
-                           (op! (opi64! (op! (opi64! (op! (opu! (opu! (strbuf-new 48) (we/OP-LOCAL-GET) 0)
-                                                                (we/OP-LOCAL-GET) 1) (we/OP-I64-OR)) 7)
-                                             (we/OP-I64-AND)) 0) (we/OP-I64-NE)) fn-trap -1)))
+                           (op! (ops! (op! (op! (opu! (opu! (strbuf-new 48) (we/OP-LOCAL-GET) 0)
+                                                      (we/OP-LOCAL-GET) 1) (we/OP-I64-OR))
+                                           (we/OP-I32-WRAP-I64))
+                                      (we/OP-I32-CONST) 7)
+                                (we/OP-I32-AND)) fn-trap -1)))
       (wrap-fn (bytes-byte 0) (strbuf-to-str (op! (ops! s0 (we/OP-I32-CONST) 0) (we/OP-END))))))
 
   ;; Emit fixnum check on 2 locals (a, b) returning AM_NIL on failure (via shared __w_chk_fx2 when fn-chk2 >= 0).
   (def- emit-ret-chk-fx2! ((sb !strbuf) (fn-trap i64) (fn-chk2 i64) (la i64) (lb i64)) -> !strbuf
     (if (fx>= fn-chk2 0)
       (emit-if-ret-i64! (opu! (opu! (opu! sb (we/OP-LOCAL-GET) la) (we/OP-LOCAL-GET) lb) (we/OP-CALL) fn-chk2) 1)
-      (emit-if-ret-trap! (op! (opi64! (op! (opi64! (op! (opu! (opu! sb (we/OP-LOCAL-GET) la) (we/OP-LOCAL-GET) lb) (we/OP-I64-OR)) 7)
-                                           (we/OP-I64-AND)) 0) (we/OP-I64-NE)) fn-trap -1)))
+      (emit-if-ret-trap! (op! (ops! (op! (op! (opu! (opu! sb (we/OP-LOCAL-GET) la) (we/OP-LOCAL-GET) lb) (we/OP-I64-OR))
+                                         (we/OP-I32-WRAP-I64))
+                                    (we/OP-I32-CONST) 7) (we/OP-I32-AND)) fn-trap -1)))
 
   ;; Emit sign-extension round-trip range check on local lr with shift `sh` (2 for tagged i59, 5 for unboxed i59).
   (def- emit-chk-sext! ((sb !strbuf) (lr i64) (sh i64)) -> !strbuf
@@ -484,7 +488,8 @@
   (def- build-arith-clamp ((fn-trap i64)) -> str
     (let* (((c0 !strbuf) (op! (opu! (op! (opu! (opu! (strbuf-new 128) (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1)
                                          (we/OP-I64-OR)) (we/OP-LOCAL-GET) 2) (we/OP-I64-OR)))
-           ((c1 !strbuf) (emit-if-ret-trap! (op! (opi64! (op! (opi64! c0 7) (we/OP-I64-AND)) 0) (we/OP-I64-NE)) fn-trap -1))
+           ((c1 !strbuf) (emit-if-ret-trap! (op! (ops! (op! c0 (we/OP-I32-WRAP-I64)) (we/OP-I32-CONST) 7)
+                                                 (we/OP-I32-AND)) fn-trap -1))
            ((c2 !strbuf) (emit-if-ret-trap! (op! (opu! (opu! c1 (we/OP-LOCAL-GET) 1) (we/OP-LOCAL-GET) 2) (we/OP-I64-GT-S)) fn-trap -1))
            ((c3 !strbuf) (opu! (op! (op! (opu! (opu! (opu! (opu! c2 (we/OP-LOCAL-GET) 1) (we/OP-LOCAL-GET) 0)
                                                      (we/OP-LOCAL-GET) 0) (we/OP-LOCAL-GET) 1) (we/OP-I64-LT-S))

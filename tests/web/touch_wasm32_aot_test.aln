@@ -304,8 +304,9 @@
                (cons "(strp sr)" "128") (cons "(not (structp sr))" "256")
                (cons "(intp in)" "512") (cons "(not (nilp in))" "1024")
                (cons "(nilp nl)" "2048") (cons "(not (structp nl))" "4096")
-               (cons "(and (= (structp st) t) (= (structp vc) false) (= (vecp vc) t))" "8192"))) ")")
-        2 2 "r=16383")
+               (cons "(and (= (structp st) t) (= (structp vc) false) (= (vecp vc) t))" "8192")
+               (cons "(not (intp st))" "16384"))) ")")
+        2 2 "r=32767")
       (make-AdvCase "d219_bool_val_expr_depth" "0" "7" bool-defs
         (bit-label (list
           (cons (cat "(if " d1b " t false)") "1")
@@ -369,7 +370,14 @@
                (cons "(not (= (cons 1 2) (cons 1 3)))" "16")
                (cons "(= (/ y 8) -3)" "32") (cons "(= (% y 8) -5)" "64")
                (cons "(= (bit-and x 7) 1)" "128"))) ")")
-        2 2 "r=255"))))
+        2 2 "r=255")
+      (make-AdvCase "select_atoms_and_cstrs" "1" "0" ""
+        (cat "(let ((s1 (if (= a 1) \"yesA\" \"noA\")) "
+             "      (s2 (if (= b 1) \"yesB\" \"noB\")) "
+             "      (n1 (if (= a 1) 10 20)) "
+             "      (n2 (if (= b 1) 100 200))) "
+             "(str-cat (str-cat \"r=\" s1) (str-cat \"/\" (str-cat s2 (int->str (+ n1 n2))))))")
+        2 2 "r=yesA/noB210"))))
 
 ;; Build Layout v2 dynamic pack-layout-flags fixture source.
 (def- lv2-src ((next-bad str)) -> str

@@ -3,7 +3,7 @@
 (module touch.aot_wasm32_opt
   (import touch.fe :as fe)
   (import touch.proto_ids :as p)
-  (export fold-expr immediate-expr?
+  (export fold-expr immediate-expr? pure-select-arm?
           TAG-ANY TAG-IMM TAG-FX
           ModTags make-modtags modtags-f-ret modtags-p-off modtags-p-tags
           reachable-mir-fns infer-mod-tags expr-tag-fast note-fx-vars)
@@ -815,4 +815,13 @@
            (solved (propagate-wl wl0 adj v-mut))
            (fr (slice-iv-ro solved 3 nf))
            (pt (slice-iv-ro solved pbase0 np-tot)))
-      (make-modtags fr po pt))))
+      (make-modtags fr po pt)))
+
+  ;; True iff e is a pure zero-work, non-trapping scalar/variable safe for eager Wasm `select`.
+  (def pure-select-arm? ((e fe/MirExpr)) -> bool
+    (match e
+      ((fe/MENil) t)
+      ((fe/MEBool _) t)
+      ((fe/MEInt v) (p/am-i-mob-in-range v))
+      ((fe/MEVar _) t)
+      (_ nil))))
