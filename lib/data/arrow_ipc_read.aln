@@ -955,12 +955,12 @@
         ((fx>= q end) end)
         (t (skip-lanes s (fx- end 8) end c32 h32)))))
 
-  ;; Scans the w-byte indices at p .. end, entry i first; an entry not below lim is an error unless it is null. A
-  ;; negative index reads as unsigned and so exceeds lim.
+  ;; Scans the w-byte indices at p .. end, entry i first; the layout already checked the width and complete
+  ;; buffer extent. An entry not below lim is an error unless it is null; negative indices read as unsigned.
   (def- indices-loop ((s str) (p i64) (end i64) (w i64) (lim i64) (v m/Buf) (nn bool) (i i64)) -> bool
     (cond
       ((fx>= p end) t)
-      ((or (let ((x (index-at s p w nil)))
+      ((or (let ((x (case w ((1) (byte s p)) ((2) (bytes-u16-at s p)) ((4) (bytes-u32-at s p)) (else (m/u60-at s p)))))
              (and (fx>= x 0) (fx< x lim)))
            (and (not nn) (not (bit-set? v i))))
        (indices-loop s (fx+ p w) end w lim v nn (fx+ i 1)))
