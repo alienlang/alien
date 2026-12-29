@@ -437,7 +437,8 @@
         (bs/check-start node-bin root browser dist (cat v "alienpic_web.mjs")
           (list (cat v "alien_touch_web.mjs") (cat v "alien_touch_core.wasm") (cat v "alienpic.aot.wasm"))
           ">Refresh</button>" "AlienPic page start")
-        (bs/check-one-layout node-bin root browser dist)))))
+        (bs/check-one-layout node-bin root browser dist)
+        (bs/check-waiting node-bin root browser dist v)))))
 
 ;; Run a build tool of the checkout and expect success.
 (def- build-with ((root str) (args (list str))) -> bool !exec
