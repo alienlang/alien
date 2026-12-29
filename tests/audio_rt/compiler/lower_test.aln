@@ -577,7 +577,33 @@
        (says (one "vb3" 0 0 nil (pars 4 nil) nil (gr/NVoiceBank 4 0 0 0 0 0 0 0 0 (list 0.0 0.5)) nil nil)
              "init_phases must have")))
 
+;; Asymmetric, edge, and fallback checks: a swapped fractional split, a swapped smoother weight, a
+;; fractional delay below 1 that clamps to a 1-sample delay, and a NaN pan that falls back to center.
+(def- check-edges-profile ((fus bool)) -> bool
+  (let* ((p-pan (must-lower (one "t_pan2" 1 2 fus (list (par 0 "pan" -1.0 1.0 0.0 0.0)) nil
+                           (gr/NPan 0) (list (gr/GIn 0)) (list (pt 0 0) (pt 0 1)))))
+         (st-pan (poke (start p-pan 48000) "g_params" 0 (list (f64/ 0.0 0.0))))
+         (r-pan-nan (mono p-pan st-pan (list 1.0) 1))
+         (pv (par 0 "v" 0.0 2.0 1.0 0.0))
+         (p-sm25 (must-lower (smooth-graph "t_sm25" fus pv 0.25)))
+         (sm25-o (run1 p-sm25 (start p-sm25 48000) nil 4))
+         (p-df (must-lower (mono-graph "t_df2" fus
+                           (list (par 0 "d" 0.0 10.0 7.5 0.0) (par 1 "fb" -0.9 0.9 0.0 1.0)) (gr/NDelayFrac 1 8 0 1))))
+         (st-df (start p-df 48000))
+         (imp9 (impulse 9 1.0))
+         (df-225 (delay-output p-df st-df 2.25 imp9))
+         (df-05 (delay-output p-df st-df 0.5 imp9)))
+    (and (near (first-sample r-pan-nan 0) 0.70710678 1.0e-5)
+         (near (first-sample r-pan-nan 1) 0.70710678 1.0e-5)
+         (lists-near sm25-o (list 0.25 0.4375 0.578125 0.68359375) 1.0e-6)
+         (at-is df-225 2 0.75 1.0e-6)
+         (at-is df-225 3 0.25 1.0e-6)
+         (at-is df-05 1 1.0 1.0e-6))))
+
+;; Group 11: asymmetric edges in both profiles.
+(def- t-nodes-edges () -> bool (and (check-edges-profile t) (check-edges-profile nil)))
+
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64
   (first-fail (list (t-graph-validation) (t-core-nodes) (t-biquad-dsp-parity) (t-cert-emit) (t-graph-limits)
-                    (t-node-limits) (t-graph-order) (t-lowered-state) (t-bank-edges) (t-node-param-ids)) 1))
+                    (t-node-limits) (t-graph-order) (t-lowered-state) (t-bank-edges) (t-node-param-ids) (t-nodes-edges)) 1))

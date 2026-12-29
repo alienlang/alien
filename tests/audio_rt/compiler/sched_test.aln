@@ -5,6 +5,7 @@
 (import audio_rt.f32_exact :as fe)
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
+(import audio_rt.work :as wk)
 (import audio_rt.gain_kernel :as gk)
 (import audio_rt_test_helpers :only (first-fail any-has rep-f take-n))
 (import dsp.sample_helpers :only (drop-n))
@@ -826,9 +827,65 @@
          (funcall single cu 16 3)
          (not (funcall single cu 16 4)))))
 
+;; Group 16: ABI and stats constants are pinned to their literal wire values, not just to each other.
+(def- t-const-walls () -> bool
+  (and (fx= (sc/ABI-VERSION) 1)
+       (fx= (sc/ADSP-OK) 0)
+       (fx= (sc/ADSP-ERR-SLAB) -1)
+       (fx= (sc/ADSP-ERR-ARG) -2)
+       (fx= (sc/ADSP-ERR-FULL) -3)
+       (fx= (sc/ADSP-ERR-MALFORMED) -4)
+       (fx= (sc/ADSP-ERR-UNSTABLE) -5)
+       (fx= (sc/EV-FLAG-SINGLE) 0)
+       (fx= (sc/EV-FLAG-HEAD) 1)
+       (fx= (sc/EV-FLAG-MEMBER) 2)
+       (fx= (sc/EV-PARAM) 1)
+       (fx= (sc/EV-PARAM-GROUP) 2)
+       (fx= (sc/EV-BANK) 3)
+       (fx= (sc/EV-BANK-COEF) 4)
+       (fx= (sc/EV-CUSTOM-BASE) 16)
+       (fx= (sc/STAT-REJECTED-CALLS) 0)
+       (fx= (sc/STAT-MALFORMED-EVENTS) 1)
+       (fx= (sc/STAT-LATE-EVENTS) 2)
+       (fx= (sc/STAT-REJECTED-BANKS) 3)
+       (fx= (sc/STAT-DROPPED-EVENTS) 4)
+       (fx= (sc/STAT-COUNT) 5)))
+
+;; Group 17: program-derived template costs are exact for a fused gain-mix frame program and a
+;; bare block step; both shapes have no delays, block ports, control steps, banks, or cross-fades,
+;; so off-by-one faults in those terms are not caught here.
+(def- t-template-exact () -> bool
+  (let* ((tm-gain (sc/sched-template-costs (gk/gain-mix-program "gm_f" t)))
+         (tm-bare (sc/sched-template-costs (bare-step "pd" 4 nil 0 10000 (ir/SKBlock 4) nil nil))))
+    (and (= (wk/template-a-seg tm-gain) 28)
+         (= (wk/template-k-seg tm-gain) 32)
+         (= (wk/template-ev tm-gain) 80)
+         (= (wk/template-fixed tm-gain) 152)
+         (= (wk/template-a-seg tm-bare) 17)
+         (= (wk/template-k-seg tm-bare) 36)
+         (= (wk/template-ev tm-bare) 56)
+         (= (wk/template-fixed tm-bare) 128))))
+
+;; Group 18: clamp rounds to f32 and maps NaN to the default, and zero bounds and unit margin are rejected.
+(def- t-clamp-bank-edges () -> bool
+  (let* ((ps (sc/make-paramspec 0 "g" "pr" 0 -10.0 10.0 0.5 t 0.0))
+         (ps64 (sc/make-paramspec 0 "g" "pr" 0 -10.0 10.0 0.5 nil 0.0))
+         (b-ok (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 5 5 t 10.0 0.5 nil nil nil nil 0 0))
+         (b-mag0 (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 5 5 t 0.0 0.5 nil nil nil nil 0 0))
+         (b-mg1 (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 5 5 t 10.0 1.0 nil nil nil nil 0 0))
+         (z5 (list 0.0 0.0 0.0 0.0 0.0)))
+    (and (f64= (sc/clamp-param ps 0.1) (fe/f32-round 0.1))
+         (f64= (sc/clamp-param ps64 0.1) 0.1)
+         (same32 (sc/clamp-param ps (f64/ 0.0 0.0)) 0.5)
+         (same32 (sc/clamp-param ps -99.0) -10.0)
+         (same32 (sc/clamp-param ps 99.0) 10.0)
+         (sc/validate-bank-f32 b-ok z5)
+         (not (sc/validate-bank-f32 b-mag0 z5))
+         (not (sc/validate-bank-f32 b-mg1 z5)))))
+
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64
   (first-fail (list (t-validation) (t-entries) (t-ring-and-drain) (t-split-invariance) (t-regressions)
                     (t-guard-bypasses) (t-guard-bypasses-2) (t-bank-wrap-guard) (t-declarations)
                     (t-header-limits) (t-storage) (t-two-trips) (t-guard-edges) (t-runtime-limits)
-                    (t-bank-table-custom)) 1))
+                    (t-bank-table-custom) (t-const-walls) (t-template-exact) (t-clamp-bank-edges)) 1))
