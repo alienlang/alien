@@ -1,11 +1,14 @@
 ;;; tests/audio_rt/dsp/opus_parity_test.aln -- Live parity, conformance, interop, security fuzzer, and 0-ULP
 (import sh :as sh)
+(import str :as s)
+(import result :as res)
 (import ml.math_pure :as mp)
 (import audio_rt.sched :as sc)
 (import audio_rt.opus_dsp_kernels :as dspk)
-(import audio_rt_ref_helpers :only (start channel))
+(import audio_rt.opus_ogg :as ogg)
+(import audio_rt_ref_helpers :only (start start-ok run-block channel f64v))
 (import audio_rt_test_helpers :only (rep-f))
-(import dsp.sample_helpers :only (sample-list lists-near))
+(import dsp.sample_helpers :only (sample-list lists-near vector-dot))
 (import bridges.leaf_suite_helpers :only (map-l fold-l range-l))
 (import dsp.driver_helpers :only (compile-driver))
 (import dsp.opus_parity_test_support :only (run-suite-1-rc))
@@ -70,6 +73,38 @@
   (if (and (resampler-profile t) (resampler-profile nil)) 0
     (progn (print "[FAIL] SILK resampler impulse and history") 1)))
 
+;; Compare each output lag with its scalar dot product and advance the output list once.
+(def- xcorr-lags ((ys (list f64)) (x f64-vec) (y f64-vec) (lag i64)) -> bool !io
+  (cond
+    ((fx= lag 128) t)
+    ((and (not (null ys)) (f64= (car ys) (vector-dot x 0 y lag 0 128 0.0)))
+     (xcorr-lags (cdr ys) x y (fx+ lag 1)))
+    (t (print-err (cat "[FAIL] Opus cross-correlation lag " (str lag))) nil)))
+
+;; Small integer samples keep every product and partial sum exact in binary32.
+(def- check-xcorr ((fused bool)) -> bool !io
+  (let* ((p (dspk/adsp-opus-pitch-xcorr fused))
+         (x (sample-list 0 256 (lambda ((i i64)) -> f64 (f64 (fx- (fxmod (fx+ (fx* 5 i) 1) 17) 8)))))
+         (y (sample-list 0 256 (lambda ((i i64)) -> f64
+               (f64 (fx- (fxmod (fx+ (fx* i (fx+ i 3)) 5) 257) 128)))))
+         (a (run-block p (start-ok p 48000) (list x y) 256))
+         (zero (rep-f 256 0.0 nil))
+         (b (run-block p (sc/schedout-state a) (list zero zero) 256)))
+    (xcorr-lags (channel b 0) (f64v x) (f64v y) 0)))
+
+;; RFC 7845 stores signed Q8 gain as a little-endian 16-bit field at offset 16.
+(def- check-opus-head-write () -> bool
+  (match (ogg/ogg-build-opus-head 1 312 48000 -257)
+    ((res/Ok pkt) (and (fx= (len pkt) 19) (fx= (byte pkt 16) 255) (fx= (byte pkt 17) 254)))
+    (_ nil)))
+
+;; Parse a literal family-0 header independently of the writer.
+(def- check-opus-head-read () -> bool
+  (let ((pkt (cat "OpusHead" (s/hex-to-bytes "0101380180bb0000fffe00"))))
+    (match (ogg/ogg-parse-opus-head pkt)
+      ((res/Ok h) (fx= (ogg/opushead-output-gain h) -257))
+      (_ nil))))
+
 ;; Run suites 4 through 6, plus the three comparator suites when a libopus build is staged (`have-ref`).
 (def- run-opus-parity ((have-ref bool) (opus-build str) (vec-dir str) (work str))
     -> i64 (!io !fs !fs-ro !exec !try)
@@ -86,10 +121,9 @@
                 " s4_fuzz20k=" (str f4) " s5_0ulp=" (str f5) " s6_silk=" (str f6) ") ==="))
     (if (fx= tot 0) 0 1)))
 
-;; Suite entrypoint for `opus_parity_test.aln` (for `alien --run main` and `run_audio_rt_tests.aln`).
 ;; Resolves libopus 1.5.2 and RFC 8251 vectors from `ALIEN_OPUS_SRC` / `ALIEN_OPUS_BUILD` / `ALIEN_OPUS_VECTORS`
 ;; or `ALIEN_OPUS_STAGE_DIR` (falling back to `$TMPDIR/adsp_opus_p3_a5ea` and `/tmp/adsp_opus_p3_a5ea`).
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def- run-staged-parity () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((tmp-stage (sh/path-join (env-or "TMPDIR" "/tmp") "adsp_opus_p3_a5ea"))
          (default-stage (if (sh/dir-p tmp-stage) tmp-stage "/tmp/adsp_opus_p3_a5ea"))
          (stage (env-or "ALIEN_OPUS_STAGE_DIR" default-stage))
@@ -101,3 +135,11 @@
       (print "[SKIP] opus_parity_test suites 1-3: staged libopus 1.5.2 not found (set ALIEN_OPUS_STAGE_DIR or ALIEN_OPUS_SRC/BUILD/VECTORS, or run bench/audio_rt/fetch_opus.aln)"))
     (sh/with-temp-dir "adsp_opus_parity"
       (lambda ((work str)) -> i64 (run-opus-parity have-ref opus-build vec-dir work)))))
+
+;; Run the scheduler and byte-level references before starting the host parity suites.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (cond
+    ((not (and (check-xcorr t) (check-xcorr nil))) 1)
+    ((not (check-opus-head-write)) (print-err "[FAIL] OpusHead gain bytes at offsets 16 and 17") 1)
+    ((not (check-opus-head-read)) (print-err "[FAIL] OpusHead signed gain from literal bytes") 1)
+    (t (run-staged-parity))))
