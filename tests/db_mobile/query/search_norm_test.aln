@@ -22,6 +22,8 @@
                         ((equal kind ':integer) `(fx= (,op ,@(reverse (cdr rev))) ,(car rev)))
                         ((equal kind ':bits)
                          `(f64-bits-eq-p (,op ,@(reverse (cddr rev))) ,(cadr rev) ,(car rev)))
+                        ((equal kind ':raw-bits)
+                         `(f64-bits-eq-p (res/Ok (,op ,@(reverse (cddr rev)))) ,(cadr rev) ,(car rev)))
                         ((equal kind ':bad-arg) `(fx= (err-code (,op ,@row)) 2))
                         (t (error "cases: unknown check")))))
           (if (null (cdr rows)) check `(and ,check (cases ,kind ,op ,arity ,@(cdr rows)))))))))
@@ -161,6 +163,16 @@
          (query-shape-p (cat "foo" (iu/utf8-cp 879)) 1 nil "foo")
          (query-shape-p "" 0 t nil))))
 
+;; Check short ASCII tokens and trailing separators, including fallback for a UTF-8 token.
+(def- short-queries-p () -> bool
+  (and (cases :pass query-shape-p 4
+         ("A" 1 nil "a") ("iP" 1 nil "ip") ("Ab" 1 nil "ab") ("a" 1 nil "a")
+         (" " 0 t nil) (" iP " 1 t "ip") ("iP ab" 2 nil "ip") ("a  B " 2 t "a")
+         ("ABCDEFGH" 1 nil "abcdefgh") ("ABCDEFGHI" 1 nil "abcdefghi")
+         ((cat (iu/utf8-cp 233) " A") 2 nil "e"))
+       (tokenize-exact-p "iP ab" (list (cons "ip" 2) (cons "ab" 2)))
+       (tokenize-exact-p "a  B " (list (cons "a" 1) (cons "b" 1)))))
+
 ;; RFC 3629 rejects malformed lead, continuation, range and EOF-truncated byte sequences.
 (def- malformed-utf8-p () -> bool
   (and (all-cases-p
@@ -177,8 +189,18 @@
        (fx= (err-code (sn/tokenize-text (bytes-byte 128))) 1)
        (fx= (err-code (sn/count-folded-cps (raw-bytes (list 237 160 128)))) 1)))
 
+;; Reject every lead above F4, including F9 80 80 80, which would alias valid F1 without the lead bound.
+(def- invalid-leads-p ((lead i64)) -> bool
+  (or (fx> lead 255)
+      (let* ((s (raw-bytes (list lead 128 128 128)))
+             (text (err-code (sn/tokenize-text s)))
+             (query (err-code (sn/tokenize-query s)))
+             (count (err-code (sn/count-folded-cps s))))
+        (and (fx= text 1) (fx= query 1) (fx= count 1) (invalid-leads-p (fx+ lead 1))))))
+
 ;; Group 1: run the fold table, then the valid and malformed UTF-8 fixtures.
-(def- g-fold-tokenize () -> bool (and (g-fold-table) (valid-tokenization-p) (malformed-utf8-p)))
+(def- g-fold-tokenize () -> bool
+  (and (g-fold-table) (valid-tokenization-p) (short-queries-p) (malformed-utf8-p)))
 
 ;; Group 2: exhaustive 0..255 bijection, bucket transitions, saturation and negative clamp.
 (def- g-norm-codec () -> bool
@@ -242,10 +264,31 @@
            (1.0 1.0 1 5 0.0) (1.0 1.0 1 5 nan-val)
            (1.0 1.0 1 5 inf-val)))))
 
+;; The raw IDF helper returns exact positive zero for invalid integer counts and preserves valid IDF bits.
+(def- raw-idf-p () -> bool
+  (cases :raw-bits sn/bm25-idf-or-0 4
+    (100 10 2038846508 1073880102)
+    (2147483647 2147483647 4293918720 1039138815)
+    (-1 0 0 0) (0 0 0 0) (2147483648 1 0 0) (10 -1 0 0) (10 11 0 0)))
+
+;; The raw score canonicalizes negative zero and returns positive zero on invalid inputs or overflow.
+(def- raw-score-p () -> bool
+  (let ((nan-val (f64/ 0.0 0.0)) (inf-val (f64/ 1.0 0.0)) (neg-zero (f64* -1.0 0.0)))
+    (cases :raw-bits sn/bm25-score-or-0 7
+      (1.0 1.0 1 10 10.0 0 1072693248)
+      (1000.0 1.0e308 1 10 10.0 0 0) (1.0 1.0 1 10 5.0e-324 0 0)
+      (neg-zero 1.0 1 10 10.0 0 0) (1.0 neg-zero 1 10 10.0 0 0)
+      (nan-val 1.0 1 10 10.0 0 0) (1.0 nan-val 1 10 10.0 0 0) (1.0 1.0 1 10 nan-val 0 0)
+      (1.0 inf-val 1 10 10.0 0 0) (1.0 1.0 0 0 0.0 0 0)
+      (1000.1 1.0 1 10 10.0 0 0) (1.0 1.0 -1 10 10.0 0 0) (1.0 1.0 1 16777216 10.0 0 0))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g-fold-tokenize)) 1)
     ((not (g-norm-codec)) 2)
     ((not (g-bm25)) 3)
+    ((not (invalid-leads-p 245)) 4)
+    ((not (raw-score-p)) 5)
+    ((not (raw-idf-p)) 6)
     (t 0)))

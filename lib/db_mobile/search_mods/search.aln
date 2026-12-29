@@ -133,11 +133,15 @@
   (def searchseg-mapped ((sg SearchSeg)) -> (? sa/SearchSegAttached)
     (match sg ((SegMapped mb) (mappedsegbox-att mb)) (_ nil)))
 
+  ;; Placeholders for a doc and a posting with `nf` fields.
+  (def- no-doc ((nf i64)) -> DocEntry (make-docentry 0 nil 0 (vec-make nf 0) 0))
+  (def- no-posting ((nf i64)) -> Posting (make-posting 0 0 (vec-make nf 0)))
+
   ;; Convert a ViewDoc from SearchSegView into a DocEntry.
   (def- mseg-doc-at ((v sa/SearchSegView) (ord i64)) -> DocEntry
     (let ((vd (sa/search-seg-view-doc-raw v ord)))
       (if (null vd)
-        (make-docentry 0 nil 0 (vec-make (sa/searchsegview-nfields v) 0) 0)
+        (no-doc (sa/searchsegview-nfields v))
         (make-docentry (sa/viewdoc-pk vd) (sa/viewdoc-has-rank vd) (sa/viewdoc-rank-val vd)
                        (sa/viewdoc-norm-bytes vd) (sa/viewdoc-decoded-sum vd)))))
 
@@ -169,9 +173,6 @@
       ((SegMat m) (vec-len (searchsegmat-docs m)))
       ((SegCompact bx) (sv/compactseg-nd (compactsegbox-cs bx)))
       ((SegMapped mb) (sa/searchsegview-doc-count (sa/searchsegattached-view (mappedsegbox-att mb))))))
-
-  ;; Internal alias for O(1) total document count.
-  (def- seg-doc-count ((sg SearchSeg)) -> i64 (searchseg-doc-count sg))
 
   ;; O(1) (`SegMat`) / O(log N) (`SegCompact`/`SegMapped`) PK -> ordinal lookup without materializing `pk-to-ord`.
   (def- seg-find-pk-ord ((sg SearchSeg) (pk i64)) -> i64
@@ -222,10 +223,9 @@
     (match sg
       ((SegMat m) (searchsegmat-docs m))
       ((SegCompact bx)
-       (let* ((cs (compactsegbox-cs bx)) (nd (sv/compactseg-nd cs))
-              (d (make-docentry 0 nil 0 (vec-make (sv/compactseg-nf cs) 0) 0)))
-         (cseg-mat-docs-loop cs 0 nd (vec-make nd d))))
-      ((SegMapped _) (vec-make 0 (make-docentry 0 nil 0 (vec-make 0 0) 0)))))
+       (let* ((cs (compactsegbox-cs bx)) (nd (sv/compactseg-nd cs)))
+         (cseg-mat-docs-loop cs 0 nd (vec-make nd (no-doc (sv/compactseg-nf cs))))))
+      ((SegMapped _) (vec))))
   ;; Per-doc terms accessor for `SearchSeg`.
   (def searchseg-doc-terms ((sg SearchSeg)) -> (vec (list str))
     (let ((m (seg-mat sg)) (cs (searchseg-compact sg)))
@@ -244,9 +244,9 @@
       ((SegMat m) (searchsegmat-postings m))
       ((SegCompact bx)
        (let* ((cs (compactsegbox-cs bx)) (nt (sv/compactseg-nt cs))
-              (dp (make-posting 0 0 (vec-make (sv/compactseg-nf cs) 0))))
-         (cseg-mat-pvecs-loop cs 0 nt dp (vec-make nt (vec-make 0 dp)))))
-      ((SegMapped _) (vec-make 0 (vec-make 0 (make-posting 0 0 (vec-make 0 0)))))))
+              (dp (no-posting (sv/compactseg-nf cs))))
+         (cseg-mat-pvecs-loop cs 0 nt dp (vec-make nt (vec)))))
+      ((SegMapped _) (vec))))
   ;; 1/2-cp prefix postings map accessor for `SearchSeg`.
   (def searchseg-pref12-postings ((sg SearchSeg)) -> (map str (list i64))
     (let ((m (seg-mat sg)) (cs (searchseg-compact sg)))
@@ -308,37 +308,25 @@
            (fields-valid-loop fs 0 nf (map))
            (or (not (staticrankspec-has-col rk)) (fx>= (staticrankspec-col-idx rk) 0)))))
 
+  ;; Order of two fixnums: -1, 0 or +1.
+  (def- cmp-i64 ((a i64) (b i64)) -> i64 (cond ((fx< a b) -1) ((fx> a b) 1) (t 0)))
+
   ;; Compare two DocEntries by static rank (section 7.4), then PK ascending (-1, 0, +1).
   (def- cmp-doc-static-rank ((a DocEntry) (b DocEntry) (rk StaticRankSpec)) -> i64
     (let ((c (if (staticrankspec-has-col rk)
-               (let ((ha (docentry-has-rank a)) (hb (docentry-has-rank b)))
+               (let ((ra (docentry-rank-val a)) (rb (docentry-rank-val b)))
                  (cond
-                   ((and (not ha) (not hb)) 0)
-                   ((not ha) 1)
-                   ((not hb) -1)
-                   (t (let ((ra (docentry-rank-val a)) (rb (docentry-rank-val b)))
-                        (cond
-                          ((fx= ra rb) 0)
-                          ((staticrankspec-desc rk) (if (fx> ra rb) -1 1))
-                          (t (if (fx< ra rb) -1 1)))))))
+                   ((not (docentry-has-rank a)) (if (docentry-has-rank b) 1 0))
+                   ((not (docentry-has-rank b)) -1)
+                   ((fx= ra rb) 0)
+                   ((staticrankspec-desc rk) (if (fx> ra rb) -1 1))
+                   (t (if (fx< ra rb) -1 1))))
                ;; Default static rank: sum of decoded search-field lengths ascending (shorter docs first).
-               (let ((sa (docentry-decoded-sum a)) (sb (docentry-decoded-sum b)))
-                 (cond ((fx< sa sb) -1) ((fx> sa sb) 1) (t 0))))))
-      (if (not (fx= c 0))
-        c
-        (let ((pa (docentry-pk a)) (pb (docentry-pk b)))
-          (cond ((fx< pa pb) -1) ((fx> pa pb) 1) (t 0))))))
+               (cmp-i64 (docentry-decoded-sum a) (docentry-decoded-sum b)))))
+      (if (not (fx= c 0)) c (cmp-i64 (docentry-pk a) (docentry-pk b)))))
 
   ;; Scored candidate pairing DocEntry and computed BM25 score for exact tie-break sorting.
   (struct ScoredDoc (doc DocEntry) (score f64))
-  ;; Compare two ScoredDocs: score DESC, then static rank, then PK ASC (-1, 0, +1; section 7.3).
-  (def- cmp-scored-doc ((a ScoredDoc) (b ScoredDoc) (rk StaticRankSpec)) -> i64
-    (let ((sa (scoreddoc-score a)) (sb (scoreddoc-score b)))
-      (cond ((f64> sa sb) -1) ((f64< sa sb) 1) (t (cmp-doc-static-rank (scoreddoc-doc a) (scoreddoc-doc b) rk)))))
-
-  ;; Select top k ScoredDocs in exact section 7.3 order (O(1)-reject worst-first top-k for k <= 64, else merge sort).
-  (def- topk-scored-docs ((xs (list ScoredDoc)) (rk StaticRankSpec) (k i64)) -> (list ScoredDoc)
-    (su/select-topk-by xs (lambda ((a ScoredDoc) (b ScoredDoc)) -> i64 (cmp-scored-doc a b rk)) k))
 
   ;; ---------------------------------------------------------------------------
   ;; Index Creation, Tokenization, Put, Delete, Delta Flush & Segment Merge
@@ -393,7 +381,8 @@
                             (dvec (vec DocEntry)) (nd i64) (rk StaticRankSpec) (seen i64)) -> (values bool i64)
     (cond
       ((null p) (values t seen))
-      ((or (fx< (len p) 1) (fx> (len p) 8) (not (has pm p)) (not (has tm p)))
+      ;; A prefix missing from either map has no top ordinals, or fewer postings, and fails below.
+      ((or (fx< (len p) 1) (fx> (len p) 8))
        (values nil seen))
       (t
        (let ((pords (get pm p)) (tords (get tm p)))
@@ -429,8 +418,8 @@
       (let* ((tm-s (vec-ref tvec ti))
              (p1 (su/prefix-cps tm-s 1))
              (p2 (su/prefix-cps tm-s 2))
-             (p1-chg (not (and (not (null cp1)) (not (null p1)) (fx= (su/str-cmp cp1 p1) 0))))
-             (p2-chg (not (and (not (null cp2)) (not (null p2)) (fx= (su/str-cmp cp2 p2) 0)))))
+             (p1-chg (not (equal cp1 p1)))
+             (p2-chg (not (equal cp2 p2))))
         (bind (ok1 seen1) (if p1-chg (flush-pref12-check cp1 s1 pm tm dvec nd rk seen) (values t seen))
           (if (not ok1)
             nil
@@ -537,43 +526,38 @@
                           (seen-sids (map i64 bool)) (seen-pks (map i64 bool)) (live-n i64) (sums (vec i64))) -> (values bool i64 (vec i64))
     (if (null segs)
       (values t live-n sums)
-      (let* ((sg (car segs))
-             (sid (searchseg-seg-id sg)))
-        (match sg
-          ((SegMapped mb)
-            (let* ((att (mappedsegbox-att mb))
-                   (v (sa/searchsegattached-view att)))
-              (cond
-                ((or (not (su/int-in-range-p sid 1 (fx- next-seg-id 1))) (has seen-sids sid)
-                     (not (fx= (sa/searchsegview-nfields v) nf))
-                     (not (eq (sa/searchsegview-rank-has-col v) (staticrankspec-has-col rk)))
-                     (and (staticrankspec-has-col rk)
-                          (not (eq (sa/searchsegview-rank-desc v) (staticrankspec-desc rk)))))
-                 (values nil live-n sums))
-                ((and (null (cdr segs)) (fx= live-n 0))
-                 (sa/mseg-reopen-stats-single att nf))
-                (t
-                 (bind (ok seen-pks1 live-n1 sums1) (sa/mseg-reopen-stats att nf seen-pks live-n sums)
-                   (if (not ok)
-                     (values nil live-n sums)
-                     (reopen-segs-loop (cdr segs) nf rk next-seg-id (put seen-sids sid t)
-                                       seen-pks1 live-n1 sums1)))))))
-          (_
-           (let* ((dvec (searchseg-docs sg)) (dtvec (searchseg-doc-terms sg)) (p2o (searchseg-pk-to-ord sg))
-                  (tvec (searchseg-terms sg)) (pvec (searchseg-postings sg)) (del-m (searchseg-deleted sg))
-                  (adj-m (searchseg-term-del-adj sg)) (nd (vec-len dvec)) (nt (vec-len tvec)))
-             (if (or (not (su/int-in-range-p sid 1 (fx- next-seg-id 1)))
-                     (has seen-sids sid) (fx< nd 1) (not (fx= (vec-len dtvec) nd))
-                     (not (fx= (len p2o) nd)) (not (fx= nt (vec-len pvec)))
-                     (not (su/del-keys-ok-p (map-keys del-m) nd))
-                     (not (reopen-terms-ok tvec pvec dtvec 0 nt nd nf (fx- (fxshl 1 nf) 1) del-m adj-m nil "" 0 (map))))
-               (values nil live-n sums)
-               (bind (ok seen-pks1 live-n1 sums1)
-                     (reopen-seg-docs-loop dvec p2o del-m 0 nd nf (staticrankspec-has-col rk) nil 0 seen-pks live-n sums)
-                 (if (or (not ok) (not (search-seg-pref12-ok-p sg rk)))
-                   (values nil live-n sums)
-                   (reopen-segs-loop (cdr segs) nf rk next-seg-id (put seen-sids sid t)
-                                     seen-pks1 live-n1 sums1))))))))))
+      (let* ((sg (car segs)) (sid (searchseg-seg-id sg)) (has-rk (staticrankspec-has-col rk)))
+        (bind (ok seen-pks1 live-n1 sums1)
+              (if (or (not (su/int-in-range-p sid 1 (fx- next-seg-id 1))) (has seen-sids sid))
+                (values nil seen-pks live-n sums)
+                (match sg
+                  ((SegMapped mb)
+                   (let* ((att (mappedsegbox-att mb)) (v (sa/searchsegattached-view att)))
+                     (cond
+                       ((or (not (fx= (sa/searchsegview-nfields v) nf))
+                            (not (eq (sa/searchsegview-rank-has-col v) has-rk))
+                            (and has-rk (not (eq (sa/searchsegview-rank-desc v) (staticrankspec-desc rk)))))
+                        (values nil seen-pks live-n sums))
+                       ((and (null (cdr segs)) (fx= live-n 0))
+                        (bind (ok n1 s1) (sa/mseg-reopen-stats-single att nf) (values ok seen-pks n1 s1)))
+                       (t (sa/mseg-reopen-stats att nf seen-pks live-n sums)))))
+                  (_
+                   (let* ((dvec (searchseg-docs sg)) (dtvec (searchseg-doc-terms sg))
+                          (p2o (searchseg-pk-to-ord sg)) (tvec (searchseg-terms sg))
+                          (pvec (searchseg-postings sg)) (del-m (searchseg-deleted sg))
+                          (nd (vec-len dvec)) (nt (vec-len tvec)))
+                     (if (or (fx< nd 1) (not (fx= (vec-len dtvec) nd))
+                             (not (fx= (len p2o) nd)) (not (fx= nt (vec-len pvec)))
+                             (not (su/del-keys-ok-p (map-keys del-m) nd))
+                             (not (reopen-terms-ok tvec pvec dtvec 0 nt nd nf (fx- (fxshl 1 nf) 1) del-m
+                                                   (searchseg-term-del-adj sg) nil "" 0 (map))))
+                       (values nil seen-pks live-n sums)
+                       (bind (ok pks1 n1 s1)
+                             (reopen-seg-docs-loop dvec p2o del-m 0 nd nf has-rk nil 0 seen-pks live-n sums)
+                         (values (and ok (search-seg-pref12-ok-p sg rk)) pks1 n1 s1)))))))
+          (if (or (not ok) (null (cdr segs)))
+            (values ok live-n1 sums1)
+            (reopen-segs-loop (cdr segs) nf rk next-seg-id (put seen-sids sid t) seen-pks1 live-n1 sums1))))))
 
   ;; Reopen a SearchIndex from persisted SearchSegs with full fail-closed structural & counter validation (section 7.5).
   (def search-index-from-segs ((sd SearchDef) (available bool) (index-gen i64) (next-seg-id i64)
@@ -611,26 +595,19 @@
   ;; True iff idx is currently available for search queries.
   (def search-index-available-p ((idx SearchIndex)) -> bool (searchindex-available idx))
 
-  ;; True iff segs contains at least one persisted SegMapped segment (tail-rec).
-  (def- segs-have-mapped-p ((segs (list SearchSeg))) -> bool
-    (if (null segs)
-      nil
-      (match (car segs) ((SegMapped _) t) (_ (segs-have-mapped-p (cdr segs))))))
-
-  ;; True iff any SearchSeg in segs is unpersisted (not SegMapped) or has unpersisted overlay deletes (tail-rec).
-  (def- segs-have-unpersisted-p ((segs (list SearchSeg))) -> bool
-    (if (null segs)
-      nil
+  ;; True iff `segs` has a persisted SegMapped segment, or `mapped`, and one that is unpersisted
+  ;; (not SegMapped) or has unpersisted overlay deletes, or `dirty` (tail-rec).
+  (def- segs-unpersisted-p ((segs (list SearchSeg)) (mapped bool) (dirty bool)) -> bool
+    (if (or (null segs) (and mapped dirty))
+      (and mapped dirty)
       (match (car segs)
-        ((SegMapped mb)
-         (if (fx> (len (mappedsegbox-del mb)) 0) t (segs-have-unpersisted-p (cdr segs))))
-        (_ t))))
+        ((SegMapped mb) (segs-unpersisted-p (cdr segs) t (or dirty (fx> (len (mappedsegbox-del mb)) 0))))
+        (_ (segs-unpersisted-p (cdr segs) mapped t)))))
 
   ;; True iff idx has persisted SegMapped segments AND unpersisted delta docs or dirty overlay deletes.
   (def search-index-has-unpersisted-p ((idx SearchIndex)) -> bool
     (and (searchindex-available idx)
-         (segs-have-mapped-p (searchindex-segs idx))
-         (or (fx> (search-index-delta-docs idx) 0) (segs-have-unpersisted-p (searchindex-segs idx)))))
+         (segs-unpersisted-p (searchindex-segs idx) nil (fx> (search-index-delta-docs idx) 0))))
 
   ;; True iff delta has reached or exceeded the fixed 4,096-doc / 4 MiB flush threshold.
   (def search-index-needs-flush-p ((idx SearchIndex)) -> bool
@@ -645,104 +622,103 @@
                       (searchindex-next-dpos idx) (searchindex-live-n idx) (searchindex-field-len-sums idx)
                       (searchindex-segs idx) (searchindex-delta idx) (searchindex-mark idx)))
 
-  ;; Tokenize all search fields 0..nf-1 of row; returns (values ok? err norm-vec decoded-sum term-tfs raw-bytes).
+  ;; Value of column `ci` of row, null if there is no such column.
+  (def- row-val ((row (vec dbt/DbVal)) (ci i64)) -> dbt/DbVal
+    (if (and (fx>= ci 0) (fx< ci (vec-len row))) (vec-ref row ci) (dbt/DbNull)))
+
+  ;; Tokenize all search fields 0..nf-1 of row; returns (values err norm-vec decoded-sum term-tfs raw-bytes),
+  ;; err nil if ok.
   (def- tokenize-row-fields ((row (vec dbt/DbVal)) (fs (vec FieldSpec)) (i i64) (nf i64)
                              (norms (vec i64)) (dsum i64) (tm (map str (vec i64))) (rbytes i64))
-      -> (values bool SearchErr (vec i64) i64 (map str (vec i64)) i64)
+      -> (values (? SearchErr) (vec i64) i64 (map str (vec i64)) i64)
     (if (fx>= i nf)
-      (values t (SearchBadArg) norms dsum tm rbytes)
-      (let* ((ci (fieldspec-col-idx (vec-ref fs i)))
-             (v (if (and (fx>= ci 0) (fx< ci (vec-len row))) (vec-ref row ci) (dbt/DbNull))))
-        (match v
-          ((dbt/DbNull)
-           (tokenize-row-fields row fs (fx+ i 1) nf (vec-set norms i 0) dsum tm rbytes))
-          ((dbt/DbText s)
-           (match (sn/tokenize-text s)
-             ((res/Err _) (values nil (SearchBadUtf8) norms dsum tm rbytes))
-             ((res/Ok toks)
-              (let* ((flen (len toks))
-                     (nb (sn/norm-encode flen))
-                     (dec (sn/norm-decode nb))
-                     (tm1 (su/fold-field-tokens toks i nf tm)))
-                (tokenize-row-fields row fs (fx+ i 1) nf (vec-set norms i nb) (fx+ dsum dec) tm1
-                                     (fx+ rbytes (len s)))))))
-          (_ (values nil (SearchBadArg) norms dsum tm rbytes))))))
+      (values nil norms dsum tm rbytes)
+      (match (row-val row (fieldspec-col-idx (vec-ref fs i)))
+        ;; `norms` starts out with zeros.
+        ((dbt/DbNull) (tokenize-row-fields row fs (fx+ i 1) nf norms dsum tm rbytes))
+        ((dbt/DbText s)
+         (match (sn/tokenize-text s)
+           ((res/Err _) (values (SearchBadUtf8) norms dsum tm rbytes))
+           ((res/Ok toks)
+            (let ((nb (sn/norm-encode (len toks))))
+              (tokenize-row-fields row fs (fx+ i 1) nf (vec-set norms i nb) (fx+ dsum (sn/norm-decode nb))
+                                   (su/fold-field-tokens toks i nf tm) (fx+ rbytes (len s)))))))
+        (_ (values (SearchBadArg) norms dsum tm rbytes)))))
 
   ;; Extract static rank (values ok? has-rank rank-val) from row per StaticRankSpec.
   (def- extract-static-rank ((row (vec dbt/DbVal)) (rk StaticRankSpec)) -> (values bool bool i64)
-    (if (not (staticrankspec-has-col rk))
-      (values t nil 0)
-      (let ((ci (staticrankspec-col-idx rk)))
-        (if (or (fx< ci 0) (fx>= ci (vec-len row)))
-          (values t nil 0)
-          (match (vec-ref row ci)
-            ((dbt/DbNull) (values t nil 0))
-            ((dbt/DbInt n) (values t t n))
-            (_ (values nil nil 0)))))))
+    (match (row-val row (if (staticrankspec-has-col rk) (staticrankspec-col-idx rk) -1))
+      ((dbt/DbNull) (values t nil 0))
+      ((dbt/DbInt n) (values t t n))
+      (_ (values nil nil 0))))
 
   ;; Prepend rev in reverse onto tail for SearchSeg lists (100% tail-recursive).
   (def- rev-app-segs ((rev (list SearchSeg)) (tail (list SearchSeg))) -> (list SearchSeg)
     (if (null rev) tail (rev-app-segs (cdr rev) (cons (car rev) tail))))
 
-  ;; Delete live incarnation of pk from segments list if present; returns (values found? deleted-doc updated-segs).
+  ;; Delete live incarnation of pk from `sg`; returns `(values deleted-doc updated-seg)`, the doc is
+  ;; nil if there is none.
+  (def- seg-delete ((sg SearchSeg) (pk i64)) -> (values (? DocEntry) SearchSeg)
+    (match sg
+      ((SegCompact bx)
+       (let* ((cs (compactsegbox-cs bx)) (ord (sv/cseg-find-pk cs pk)))
+         (if (or (fx< ord 0) (has (sv/compactseg-deleted cs) ord))
+           (values nil sg)
+           (values (cseg-doc-at cs ord) (SegCompact (make-compactsegbox (sv/cseg-with-delete cs ord)))))))
+      ((SegMapped mb)
+       (let* ((att (mappedsegbox-att mb)) (v (sa/searchsegattached-view att))
+              (gone (mappedsegbox-del mb)) (ord (sa/search-seg-view-find-pk v pk)))
+         (if (or (fx< ord 0) (sa/mseg-is-deleted-p att gone ord))
+           (values nil sg)
+           (let ((pr (sa/mseg-with-delete att gone (mappedsegbox-adj mb) ord)))
+             (values (mseg-doc-at v ord) (SegMapped (make-mappedsegbox att (car pr) (cdr pr))))))))
+      ((SegMat m)
+       (let ((ord (get (searchsegmat-pk-to-ord m) pk)))
+         (if (or (null ord) (has (searchsegmat-deleted m) ord))
+           (values nil sg)
+           (values (vec-ref (searchsegmat-docs m) ord)
+                   (make-searchseg
+                     (searchsegmat-seg-id m) (searchsegmat-docs m) (searchsegmat-doc-terms m)
+                     (searchsegmat-pk-to-ord m) (searchsegmat-terms m) (searchsegmat-postings m)
+                     (searchsegmat-pref12-postings m) (searchsegmat-pref12-top200 m)
+                     (put (searchsegmat-deleted m) ord t)
+                     (su/seg-bump-del-adj (searchsegmat-term-del-adj m)
+                                          (vec-ref (searchsegmat-doc-terms m) ord)))))))))
+
+  ;; Delete live incarnation of pk from segments list; returns `(values deleted-doc updated-segs)`,
+  ;; nil if there is none.
   (def- delete-from-segs ((segs (list SearchSeg)) (pk i64) (acc (list SearchSeg)))
-      -> (values bool (? DocEntry) (list SearchSeg))
+      -> (values (? DocEntry) (list SearchSeg))
     (if (null segs)
-      (values nil nil (reverse acc))
-      (let ((sg (car segs)))
-        (match sg
-          ((SegCompact bx)
-           (let* ((cs (compactsegbox-cs bx)) (ord (sv/cseg-find-pk cs pk)))
-             (if (and (fx>= ord 0) (not (has (sv/compactseg-deleted cs) ord)))
-               (values t (cseg-doc-at cs ord)
-                       (rev-app-segs acc (cons (SegCompact (make-compactsegbox (sv/cseg-with-delete cs ord))) (cdr segs))))
-               (delete-from-segs (cdr segs) pk (cons sg acc)))))
-          ((SegMapped mb)
-           (let* ((att (mappedsegbox-att mb)) (v (sa/searchsegattached-view att))
-                  (ord (sa/search-seg-view-find-pk v pk)))
-             (if (and (fx>= ord 0) (not (sa/mseg-is-deleted-p att (mappedsegbox-del mb) ord)))
-               (let ((pr (sa/mseg-with-delete att (mappedsegbox-del mb) (mappedsegbox-adj mb) ord)))
-                 (values t (mseg-doc-at v ord)
-                         (rev-app-segs acc (cons (SegMapped (make-mappedsegbox att (car pr) (cdr pr))) (cdr segs)))))
-               (delete-from-segs (cdr segs) pk (cons sg acc)))))
-          ((SegMat m)
-           (let ((p2o (searchsegmat-pk-to-ord m)))
-             (if (and (has p2o pk) (not (has (searchsegmat-deleted m) (get p2o pk))))
-               (let* ((ord (get p2o pk))
-                      (de (vec-ref (searchsegmat-docs m) ord))
-                      (dts (vec-ref (searchsegmat-doc-terms m) ord))
-                      (sg1 (make-searchseg (searchsegmat-seg-id m) (searchsegmat-docs m) (searchsegmat-doc-terms m) p2o
-                                           (searchsegmat-terms m) (searchsegmat-postings m) (searchsegmat-pref12-postings m)
-                                           (searchsegmat-pref12-top200 m) (put (searchsegmat-deleted m) ord t)
-                                           (su/seg-bump-del-adj (searchsegmat-term-del-adj m) dts))))
-                 (values t de (rev-app-segs acc (cons sg1 (cdr segs)))))
-               (delete-from-segs (cdr segs) pk (cons sg acc)))))))))
+      (values nil nil)
+      (bind (de sg1) (seg-delete (car segs) pk)
+        (if (null de)
+          (delete-from-segs (cdr segs) pk (cons sg1 acc))
+          (values de (rev-app-segs acc (cons sg1 (cdr segs))))))))
+
+  ;; idx after one doc with `norms` was added (`sign` 1) or deleted (-1), under the next mut-seq.
+  (def- with-doc ((idx SearchIndex) (sign i64) (norms (vec i64)) (next-dpos i64) (segs (list SearchSeg))
+                  (delta SearchDelta) (mark (? MergeMark))) -> SearchIndex
+    (let ((sums (searchindex-field-len-sums idx)))
+      (make-searchindex (searchindex-def idx) (searchindex-available idx) (searchindex-index-gen idx)
+                        (fx+ (searchindex-mut-seq idx) 1) (searchindex-next-seg-id idx) next-dpos
+                        (fx+ (searchindex-live-n idx) sign)
+                        (su/update-len-sums sums norms 0 (vec-len sums) sign) segs delta mark)))
 
   ;; Delete live incarnation of pk (if any) from idx, updating live-n, field-len-sums, delta/seg delete map & mut-seq.
   (def search-delete ((idx SearchIndex) (pk i64)) -> SearchIndex
-    (let* ((nf (vec-len (searchdef-fields (searchindex-def idx))))
-           (d (searchindex-delta idx))
-           (p2p (searchdelta-pk-to-pos d)))
-      (if (has p2p pk)
-        (let* ((pos (get p2p pk))
-               (dd (get (searchdelta-docs d) pos))
-               (de (deltadoc-doc dd))
-               (ipr (su/delta-inv-remove (searchdelta-inv d) (searchdelta-pref12 d) (deltadoc-terms dd) pos))
-               (d1 (make-searchdelta (del (searchdelta-docs d) pos) (del p2p pk) (car ipr) (cdr ipr)
-                                     (fx- (searchdelta-doc-count d) 1)
-                                     (fx- (searchdelta-approx-bytes d) (deltadoc-raw-bytes dd))))
-               (sums1 (su/update-len-sums (searchindex-field-len-sums idx) (docentry-norm-bytes de) 0 nf -1)))
-          (make-searchindex (searchindex-def idx) (searchindex-available idx) (searchindex-index-gen idx)
-                            (fx+ (searchindex-mut-seq idx) 1) (searchindex-next-seg-id idx)
-                            (searchindex-next-dpos idx) (fx- (searchindex-live-n idx) 1) sums1
-                            (searchindex-segs idx) d1 (searchindex-mark idx)))
-        (bind (found de segs1) (delete-from-segs (searchindex-segs idx) pk nil)
-          (if (or (not found) (null de))
-            idx
-            (let ((sums1 (su/update-len-sums (searchindex-field-len-sums idx) (docentry-norm-bytes de) 0 nf -1)))
-              (make-searchindex (searchindex-def idx) (searchindex-available idx) (searchindex-index-gen idx)
-                                (fx+ (searchindex-mut-seq idx) 1) (searchindex-next-seg-id idx)
-                                (searchindex-next-dpos idx) (fx- (searchindex-live-n idx) 1) sums1 segs1 d nil)))))))
+    (let* ((d (searchindex-delta idx)) (segs (searchindex-segs idx)) (dpos (searchindex-next-dpos idx))
+           (p2p (searchdelta-pk-to-pos d)) (pos (get p2p pk)))
+      (if (null pos)
+        (bind (de segs1) (delete-from-segs segs pk nil)
+          (if (null de) idx (with-doc idx -1 (docentry-norm-bytes de) dpos segs1 d nil)))
+        (let* ((dd (get (searchdelta-docs d) pos))
+               (ipr (su/delta-inv-remove (searchdelta-inv d) (searchdelta-pref12 d) (deltadoc-terms dd) pos)))
+          (with-doc idx -1 (docentry-norm-bytes (deltadoc-doc dd)) dpos segs
+                    (make-searchdelta (del (searchdelta-docs d) pos) (del p2p pk) (car ipr) (cdr ipr)
+                                      (fx- (searchdelta-doc-count d) 1)
+                                      (fx- (searchdelta-approx-bytes d) (deltadoc-raw-bytes dd)))
+                    (searchindex-mark idx))))))
 
   ;; Insert or replace document pk with row values vector `row` into idx (enforces delta limit when check-limit=t).
   (def search-put ((idx SearchIndex) (pk i64) (row (vec dbt/DbVal)) (check-limit bool))
@@ -753,9 +729,8 @@
       (bind (rk-ok has-rk rk-val) (extract-static-rank row (searchdef-rank sd))
         (if (not rk-ok)
           (res/Err (SearchBadArg))
-          (bind (tok-ok tok-err norms dsum tm rbytes)
-                (tokenize-row-fields row fs 0 nf (vec-make nf 0) 0 (map) 0)
-            (if (not tok-ok)
+          (bind (tok-err norms dsum tm rbytes) (tokenize-row-fields row fs 0 nf (vec-make nf 0) 0 (map) 0)
+            (if (not (null tok-err))
               (res/Err tok-err)
               ;; Remove any prior incarnation of pk FIRST (update = delete + insert, section 7.5):
               (let* ((idx0 (search-delete idx pk))
@@ -765,18 +740,14 @@
                 (if (and check-limit (or (fx> nd (SEARCH-DELTA-MAX-DOCS)) (fx> nb (SEARCH-DELTA-MAX-BYTES))))
                   (res/Err (SearchDeltaLimit))
                   (let* ((pos (searchindex-next-dpos idx0))
-                         (de (make-docentry pk has-rk rk-val norms dsum))
                          (ts (map-keys tm))
-                         (dd (make-deltadoc pos de tm ts rbytes))
-                         (ipr (su/delta-inv-add (searchdelta-inv d0) (searchdelta-pref12 d0) ts pos))
-                         (d1 (make-searchdelta (put (searchdelta-docs d0) pos dd)
-                                               (put (searchdelta-pk-to-pos d0) pk pos) (car ipr) (cdr ipr) nd nb))
-                         (sums1 (su/update-len-sums (searchindex-field-len-sums idx0) norms 0 nf 1)))
-                    (res/Ok (make-searchindex sd (searchindex-available idx0) (searchindex-index-gen idx0)
-                                              (fx+ (searchindex-mut-seq idx0) 1)
-                                              (searchindex-next-seg-id idx0) (fx+ pos 1)
-                                              (fx+ (searchindex-live-n idx0) 1) sums1
-                                              (searchindex-segs idx0) d1 (searchindex-mark idx0))))))))))))
+                         (dd (make-deltadoc pos (make-docentry pk has-rk rk-val norms dsum) tm ts rbytes))
+                         (ipr (su/delta-inv-add (searchdelta-inv d0) (searchdelta-pref12 d0) ts pos)))
+                    (res/Ok (with-doc idx0 1 norms (fx+ pos 1) (searchindex-segs idx0)
+                                      (make-searchdelta
+                                        (put (searchdelta-docs d0) pos dd) (put (searchdelta-pk-to-pos d0) pk pos)
+                                        (car ipr) (cdr ipr) nd nb)
+                                      (searchindex-mark idx0))))))))))))
 
   ;; Pack field column indices into `i32-vec` for `cseg-build-from-rows` (100% tail-recursive).
   (def- fields-to-col-idxs ((fs (vec FieldSpec)) (i i64) (nf i64) (out !i32-vec)) -> i32-vec
@@ -823,12 +794,6 @@
 
   ;; Materialized live document record used during segment construction/merge.
   (struct BuildDoc (doc DocEntry) (term-tfs (map str (vec i64))) (terms (list str)))
-  ;; Sort BuildDocs by ascending PK (O(n log n)).
-  (def- sort-build-docs ((xs (list BuildDoc))) -> (list BuildDoc)
-    (su/merge-sort-by xs (lambda ((a BuildDoc) (b BuildDoc)) -> i64
-                           (let ((pa (docentry-pk (builddoc-doc a))) (pb (docentry-pk (builddoc-doc b))))
-                             (cond ((fx< pa pb) -1) ((fx> pa pb) 1) (t 0))))))
-
   ;; Prepend the postings of one doc to the lists of its terms (100% tail-recursive).
   (def- build-doc-terms-loop ((ts (list str)) (ttfs (map str (vec i64))) (ord i64) (nf i64) (tmap (!map str (list Posting))))
       -> (!map str (list Posting))
@@ -900,22 +865,20 @@
   ;; Ordinals [0..i] in order, in front of `acc` (100% tail-recursive).
   (def- ords-upto ((i i64) (acc (list i64))) -> (list i64) (if (fx< i 0) acc (ords-upto (fx- i 1) (cons i acc))))
 
-  ;; Sort ordinals by the static rank of their docs, then by PK (O(n log n)).
-  (def- sort-ords ((ords (list i64)) (dvec (vec DocEntry)) (rk StaticRankSpec)) -> (list i64)
-    (su/merge-sort-by ords (lambda ((a i64) (b i64)) -> i64 (cmp-doc-static-rank (vec-ref dvec a) (vec-ref dvec b) rk))))
-
   ;; Ordinal of each doc of `dvec` by PK (100% tail-recursive).
   (def- pk-ords ((dvec (vec DocEntry)) (i i64) (out (!map i64 i64))) -> (map i64 i64)
     (if (fx>= i (vec-len dvec)) out (pk-ords dvec (fx+ i 1) (put out (docentry-pk (vec-ref dvec i)) i))))
 
   ;; Build a complete immutable SearchSeg from non-empty BuildDoc list in O(N log N + sum(df)) via single-pass top-200!
   (def- build-search-seg ((seg-id i64) (bds-raw (list BuildDoc)) (sd SearchDef)) -> SearchSeg
-    (let* ((bds (sort-build-docs bds-raw))
+    (let* ((bds (su/merge-sort-by
+                  bds-raw
+                  (lambda ((a BuildDoc) (b BuildDoc)) -> i64
+                    (cmp-i64 (docentry-pk (builddoc-doc a)) (docentry-pk (builddoc-doc b))))))
            (nd (len bds))
-           (nf (vec-len (searchdef-fields sd)))
-           (dummy-de (make-docentry 0 nil 0 (vec-make nf 0) 0))
-           (dummy-p (make-posting 0 0 (vec-make nf 0)))
-           (dvec (fill-doc-vec bds 0 (vec-make nd dummy-de)))
+           (nf (vec-len (searchdef-fields sd))) (rk (searchdef-rank sd))
+           (dummy-p (no-posting nf))
+           (dvec (fill-doc-vec bds 0 (vec-make nd (no-doc nf))))
            (dtvec (fill-dt-vec bds 0 (vec-make nd nil)))
            (tmap (build-postings-map bds 0 nf (map)))
            (sorted-ts (map-keys tmap))
@@ -923,10 +886,15 @@
            (pfs (fill-prefs dtvec 0 (vec-make nd nil)))
            (ords (ords-upto (fx- nd 1) nil))
            (p-rev (prefs-map ords pfs nd (map)))
-           (t-rev (prefs-map (sort-ords ords dvec (searchdef-rank sd)) pfs (SEARCH-TOP-SHORT-CAP) (map))))
+           ;; Ordinals by the static rank of their docs, then by PK.
+           (ranked (su/merge-sort-by
+                     ords
+                     (lambda ((a i64) (b i64)) -> i64
+                       (cmp-doc-static-rank (vec-ref dvec a) (vec-ref dvec b) rk))))
+           (t-rev (prefs-map ranked pfs (SEARCH-TOP-SHORT-CAP) (map))))
       (make-searchseg seg-id dvec dtvec (pk-ords dvec 0 (map))
                       (su/fill-terms-vec sorted-ts 0 (vec-make nt ""))
-                      (fill-postings-vec sorted-ts 0 tmap (vec-make nt (vec-make 0 dummy-p)) dummy-p)
+                      (fill-postings-vec sorted-ts 0 tmap (vec-make nt (vec)) dummy-p)
                       (finish-prefs (map-keys p-rev) p-rev (map)) (finish-prefs (map-keys t-rev) t-rev (map)) (map) (map))))
 
   ;; Collect BuildDocs from delta docs map (100% tail-recursive).
@@ -954,17 +922,19 @@
                       (fx+ (searchindex-mut-seq idx) step) next-sid (searchindex-next-dpos idx) (searchindex-live-n idx)
                       (searchindex-field-len-sums idx) segs delta mark))
 
+  ;; Add the TFs of term `tm` to those of doc `ord`.
+  (def- add-ord-tfs ((ord-tfs (map i64 (map str (vec i64)))) (ord i64) (tm str) (tfs (vec i64)))
+      -> (map i64 (map str (vec i64)))
+    (let ((om (get ord-tfs ord))) (put ord-tfs ord (put (if (null om) (map) om) tm tfs))))
+
   ;; Walk one term's `(vec Posting)` collecting live TF maps per ordinal into `ord-tfs` (100% tail-recursive).
   (def- collect-seg-pvec-tfs ((pv (vec Posting)) (i i64) (n i64) (tm str) (del-m (map i64 bool))
                               (ord-tfs (map i64 (map str (vec i64))))) -> (map i64 (map str (vec i64)))
     (if (fx>= i n)
       ord-tfs
       (let* ((p (vec-ref pv i)) (ord (posting-ord p)))
-        (if (has del-m ord)
-          (collect-seg-pvec-tfs pv (fx+ i 1) n tm del-m ord-tfs)
-          (let* ((om0 (get ord-tfs ord))
-                 (om1 (put (if (null om0) (map) om0) tm (posting-tfs p))))
-            (collect-seg-pvec-tfs pv (fx+ i 1) n tm del-m (put ord-tfs ord om1)))))))
+        (collect-seg-pvec-tfs pv (fx+ i 1) n tm del-m
+                              (if (has del-m ord) ord-tfs (add-ord-tfs ord-tfs ord tm (posting-tfs p)))))))
 
   ;; Collect per-ordinal term TFs from a `CompactSeg` posting slice `[i..hi)` without materialization (tail-rec).
   (def- collect-cseg-slice-tfs ((cs sv/CompactSeg) (pords i32-vec) (i i64) (hi i64) (tm str)
@@ -973,11 +943,10 @@
     (if (fx>= i hi)
       ord-tfs
       (let ((ord (i32-vec-ref pords i)))
-        (if (has del-m ord)
-          (collect-cseg-slice-tfs cs pords (fx+ i 1) hi tm del-m ord-tfs)
-          (let* ((om0 (get ord-tfs ord))
-                 (om1 (put (if (null om0) (map) om0) tm (sv/cseg-posting-tfs-at cs i))))
-            (collect-cseg-slice-tfs cs pords (fx+ i 1) hi tm del-m (put ord-tfs ord om1)))))))
+        (collect-cseg-slice-tfs cs pords (fx+ i 1) hi tm del-m
+                                (if (has del-m ord)
+                                  ord-tfs
+                                  (add-ord-tfs ord-tfs ord tm (sv/cseg-posting-tfs-at cs i)))))))
 
   ;; Collect per-ordinal term TF maps across all terms of segment `sg` in O(total_postings) (tail-rec).
   (def- collect-seg-all-tfs ((sg SearchSeg) (ti i64) (nt i64) (ord-tfs (map i64 (map str (vec i64)))))
@@ -1002,15 +971,14 @@
   ;; Convert live (non-deleted) ordinals of segment `sg` into BuildDocs in O(nd) (100% tail-recursive).
   (def- seg-to-build-docs-loop ((sg SearchSeg) (ord i64) (nd i64) (ord-tfs (map i64 (map str (vec i64))))
                                 (acc (list BuildDoc))) -> (list BuildDoc)
-    (cond
-      ((fx>= ord nd) acc)
-      ((seg-ord-deleted-p sg ord)
-       (seg-to-build-docs-loop sg (fx+ ord 1) nd ord-tfs acc))
-      (t
-       (let* ((de (seg-doc-at sg ord))
-              (tm (if (has ord-tfs ord) (get ord-tfs ord) (map))))
-         (seg-to-build-docs-loop sg (fx+ ord 1) nd ord-tfs
-                                 (cons (make-builddoc de tm (map-keys tm)) acc))))))
+    (if (fx>= ord nd)
+      acc
+      (seg-to-build-docs-loop
+        sg (fx+ ord 1) nd ord-tfs
+        (if (seg-ord-deleted-p sg ord)
+          acc
+          (let* ((om (get ord-tfs ord)) (tm (if (null om) (map) om)))
+            (cons (make-builddoc (seg-doc-at sg ord) tm (map-keys tm)) acc))))))
 
   ;; Collect live BuildDocs across all segments in segs (100% tail-recursive).
   (def- segs-to-build-docs ((segs (list SearchSeg)) (acc (list BuildDoc))) -> (list BuildDoc)
@@ -1020,7 +988,7 @@
              (otfs (match sg
                      ((SegMapped mb) (sa/mseg-collect-all-tfs (mappedsegbox-att mb) (mappedsegbox-del mb) (map)))
                      (_ (collect-seg-all-tfs sg 0 (vec-len (searchseg-terms sg)) (map)))))
-             (acc1 (seg-to-build-docs-loop sg 0 (seg-doc-count sg) otfs acc)))
+             (acc1 (seg-to-build-docs-loop sg 0 (searchseg-doc-count sg) otfs acc)))
         (segs-to-build-docs (cdr segs) acc1))))
 
   ;; Count live (non-deleted) docs in segment `sg` (O(1) on `SegCompact` and `SegMapped`).
@@ -1073,9 +1041,7 @@
            (segs-term-df (cdr segs) tm (fx+ acc (sa/mseg-term-live-df (mappedsegbox-att mb) (mappedsegbox-adj mb) tm))))
           (_
            (let ((ti (su/find-exact-term (searchseg-terms sg) tm)))
-             (if (fx< ti 0)
-               (segs-term-df (cdr segs) tm acc)
-               (segs-term-df (cdr segs) tm (fx+ acc (mem-term-df sg ti))))))))))
+             (segs-term-df (cdr segs) tm (if (fx< ti 0) acc (fx+ acc (mem-term-df sg ti))))))))))
 
   ;; Live document frequency n_t of exact term `tm` across segments + delta.
   (def- live-term-df ((idx SearchIndex) (tm str)) -> i64
@@ -1091,27 +1057,26 @@
           (score-term-fields tfs norms fs avglens idf (fx+ f 1) nf acc)
           (let* ((w (fieldspec-weight (vec-ref fs f)))
                  (dl (sn/norm-decode (vec-ref norms f)))
-                 (avg (vec-ref avglens f))
-                 (sc (match (sn/bm25-field-score w idf tf dl avg) ((res/Ok v) v) ((res/Err _) 0.0))))
+                 (sc (sn/bm25-score-or-0 w idf tf dl (vec-ref avglens f))))
             (score-term-fields tfs norms fs avglens idf (fx+ f 1) nf (f64+ acc sc)))))))
 
   ;; Collect live PKs from `(vec Posting)` `pv` of segment `sg` into set map `acc` (100% tail-recursive).
-  (def- add-pvec-pks ((pv (vec Posting)) (i i64) (n i64) (m SearchSegMat) (acc (map i64 bool))) -> (map i64 bool)
+  (def- add-pvec-pks ((pv (vec Posting)) (i i64) (n i64) (gone (map i64 bool)) (docs (vec DocEntry))
+                      (acc (map i64 bool))) -> (map i64 bool)
     (if (fx>= i n)
       acc
       (let ((ord (posting-ord (vec-ref pv i))))
-        (if (has (searchsegmat-deleted m) ord)
-          (add-pvec-pks pv (fx+ i 1) n m acc)
-          (add-pvec-pks pv (fx+ i 1) n m (put acc (docentry-pk (vec-ref (searchsegmat-docs m) ord)) t))))))
+        (add-pvec-pks pv (fx+ i 1) n gone docs
+                      (if (has gone ord) acc (put acc (docentry-pk (vec-ref docs ord)) t))))))
 
   ;; Collect live PKs from segment ordinal list `ords` (used by pref12-postings; 100% tail-recursive).
-  (def- add-seg-ords-pks ((ords (list i64)) (m SearchSegMat) (acc (map i64 bool))) -> (map i64 bool)
+  (def- add-seg-ords-pks ((ords (list i64)) (gone (map i64 bool)) (docs (vec DocEntry))
+                          (acc (map i64 bool))) -> (map i64 bool)
     (if (null ords)
       acc
       (let ((ord (car ords)))
-        (if (has (searchsegmat-deleted m) ord)
-          (add-seg-ords-pks (cdr ords) m acc)
-          (add-seg-ords-pks (cdr ords) m (put acc (docentry-pk (vec-ref (searchsegmat-docs m) ord)) t))))))
+        (add-seg-ords-pks (cdr ords) gone docs
+                          (if (has gone ord) acc (put acc (docentry-pk (vec-ref docs ord)) t))))))
 
   ;; Collect live PKs from delta inverted list `poss` into set map `acc` (100% tail-recursive).
   (def- add-delta-pks ((poss (list i64)) (d SearchDelta) (acc (map i64 bool))) -> (map i64 bool)
@@ -1129,7 +1094,9 @@
        (if (fx>= ti hi)
          acc
          (let ((pv (vec-ref (searchsegmat-postings m) ti)))
-           (add-seg-range-pks sg (fx+ ti 1) hi (add-pvec-pks pv 0 (vec-len pv) m acc)))))))
+           (add-seg-range-pks
+             sg (fx+ ti 1) hi
+             (add-pvec-pks pv 0 (vec-len pv) (searchsegmat-deleted m) (searchsegmat-docs m) acc)))))))
 
   ;; Term range `[lo, hi)` of prefix `pref` in `sg`, searched within its earlier range in `prev-sr` if there is one.
   (def- seg-pref-range ((sg SearchSeg) (pref str) (prev-sr (list (pair i64 (pair i64 i64))))) -> (pair i64 i64)
@@ -1170,14 +1137,14 @@
                               acc
                               (sv/cseg-add-slice-pks (sv/compactseg-p12-post-ords cs) (i32-vec-ref po pi) (i32-vec-ref po (fx+ pi 1))
                                                      (sv/compactseg-doc-pks cs) (sv/compactseg-deleted cs) acc))))
-                         ((SegMat m) (add-seg-ords-pks (get (searchsegmat-pref12-postings m) pref) m acc))))))
+                         ((SegMat m)
+                          (add-seg-ords-pks (get (searchsegmat-pref12-postings m) pref)
+                                            (searchsegmat-deleted m) (searchsegmat-docs m) acc))))))
 
   ;; Look up candidate delta terms for prefix `pref` using O(1) pref12 bucket (never calls map-keys on full delta!).
   (def- delta-bucket-for-prefix ((d SearchDelta) (pref str)) -> (list str)
-    (let* ((p2 (su/prefix-cps pref 2))
-           (key (if (null p2) (su/prefix-cps pref 1) p2))
-           (pm (searchdelta-pref12 d)))
-      (if (or (null key) (not (has pm key))) nil (get pm key))))
+    (let* ((p2 (su/prefix-cps pref 2)) (key (if (null p2) (su/prefix-cps pref 1) p2)))
+      (if (null key) nil (get (searchdelta-pref12 d) key))))
 
   ;; Collect live PKs for already-filtered delta term list `ts` (100% tail-recursive).
   (def- delta-terms-pks ((d SearchDelta) (ts (list str)) (acc (map i64 bool))) -> (map i64 bool)
@@ -1305,8 +1272,7 @@
         (stream-hits v pos (fx+ pos n) df -1 es 0 whole nil))))
 
   ;; IDF of a term in `df` of the live docs (0.0 if out of range).
-  (def- df-idf ((idx SearchIndex) (df i64)) -> f64
-    (match (sn/bm25-idf (searchindex-live-n idx) df) ((res/Ok v) v) ((res/Err _) 0.0)))
+  (def- df-idf ((idx SearchIndex) (df i64)) -> f64 (sn/bm25-idf-or-0 (searchindex-live-n idx) df))
 
   ;; Raise the value of every hit in `best` to its score, or to 1.0 without `env` (100% tail-recursive).
   (def- raise-hits ((best !f64-vec) (hs Hits) (env (? ScoreEnv)) (idf f64)) -> !f64-vec
@@ -1603,15 +1569,18 @@
     (if (fx>= i n) acc (add-f64s (f64-vec-set acc i (f64+ (f64-vec-ref acc i) (f64-vec-ref xs i))) xs (fx+ i 1) n)))
 
   ;; Sum the token scores of every candidate in exact query token order (section 7.3); a 1- or 2-cp prefix only filters and
-  ;; scores 0.0 (section 7.4; 100% tail-recursive).
-  (def- score-toks ((env ScoreEnv) (cs (list CandSrc)) (qts (list su/QTok)) (ic (? (map str f64))) (acc !f64-vec)) -> f64-vec
+  ;; scores 0.0 (section 7.4). The scores of the first scoring token are raised in `acc` itself, while it is `zero`
+  ;; (100% tail-recursive).
+  (def- score-toks ((env ScoreEnv) (cs (list CandSrc)) (qts (list su/QTok)) (ic (? (map str f64)))
+                    (acc !f64-vec) (zero bool)) -> f64-vec
     (if (null qts)
       acc
       (let ((qt (car qts)) (n (vec-len (car (cdr env)))))
-        (score-toks env cs (cdr qts) ic
-                    (if (and (su/qtok-is-prefix qt) (fx< (su/qtok-cp-len qt) 3))
-                      acc
-                      (add-f64s acc (add-srcs (f64-vec-make n 0.0) ic env nil cs qt) 0 n))))))
+        (cond
+          ((and (su/qtok-is-prefix qt) (fx< (su/qtok-cp-len qt) 3)) (score-toks env cs (cdr qts) ic acc zero))
+          (zero (score-toks env cs (cdr qts) ic (add-srcs acc ic env nil cs qt) nil))
+          (t (score-toks env cs (cdr qts) ic
+                         (add-f64s acc (add-srcs (f64-vec-make n 0.0) ic env nil cs qt) 0 n) nil))))))
 
   ;; Fill `entries` with the DocEntry of every located candidate from candidate j on (100% tail-recursive).
   (def- fill-des ((cs (list CandSrc)) (j i64) (entries (!vec DocEntry))) -> (vec DocEntry)
@@ -1634,18 +1603,32 @@
   (def- score-cands ((idx SearchIndex) (c Cands) (qts (list su/QTok))) -> (list ScoredDoc)
     (let* ((cs (located idx c)) (n (len (car c))) (sums (searchindex-field-len-sums idx)) (nf (vec-len sums))
            (avglens (su/build-avglens sums (searchindex-live-n idx) 0 nf (vec-make nf 0.0)))
-           (entries (fill-des cs 0 (vec-make n (make-docentry 0 nil 0 (vec-make 0 0) 0)))))
+           (entries (fill-des cs 0 (vec-make n (no-doc 0)))))
       (zip-scored entries (score-toks (cons idx (cons entries avglens)) cs qts
-                                  (if (or (fx= n 1) (sole-seg-p idx)) nil (map)) (f64-vec-make n 0.0))
+                                  (if (or (fx= n 1) (sole-seg-p idx)) nil (map)) (f64-vec-make n 0.0) t)
                   0 n nil)))
 
-  ;; Take top k ScoredDocs and convert to SearchHit list (100% tail-recursive).
-  (def- take-hits ((sds (list ScoredDoc)) (k i64) (acc (list SearchHit))) -> (list SearchHit)
-    (if (or (null sds) (fx<= k 0))
+  ;; Convert ScoredDocs to SearchHit list (100% tail-recursive).
+  (def- sds-to-hits ((sds (list ScoredDoc)) (acc (list SearchHit))) -> (list SearchHit)
+    (if (null sds)
       (reverse acc)
       (let ((sd (car sds)))
-        (take-hits (cdr sds) (fx- k 1)
-                   (cons (make-searchhit (docentry-pk (scoreddoc-doc sd)) (scoreddoc-score sd)) acc)))))
+        (sds-to-hits (cdr sds) (cons (make-searchhit (docentry-pk (scoreddoc-doc sd)) (scoreddoc-score sd)) acc)))))
+
+  ;; Hits of the top k ScoredDocs in exact section 7.3 order: score DESC, then static rank, then PK ASC
+  ;; (O(1)-reject worst-first top-k for k <= 64, else merge sort).
+  (def- top-hits ((idx SearchIndex) (sds (list ScoredDoc)) (k i64)) -> (list SearchHit)
+    (let ((rk (searchdef-rank (searchindex-def idx))))
+      (sds-to-hits
+        (su/select-topk-by
+          sds
+          (lambda ((a ScoredDoc) (b ScoredDoc)) -> i64
+            (let ((sa (scoreddoc-score a)) (sb (scoreddoc-score b)))
+              (cond ((f64> sa sb) -1)
+                    ((f64< sa sb) 1)
+                    (t (cmp-doc-static-rank (scoreddoc-doc a) (scoreddoc-doc b) rk)))))
+          k)
+        nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; Single Short-Prefix (1/2-cp) Top-200 Static-Rank Fast Path (section 7.6)
@@ -1666,10 +1649,10 @@
       -> (pair (list ScoredDoc) i64)
     (if (or (null ords) (fx>= cnt k))
       (cons acc cnt)
-      (let ((ord (car ords)))
-        (if (seg-ord-deleted-p sg ord)
-          (seg-live-ords-to-sds sg (cdr ords) k acc cnt)
-          (seg-live-ords-to-sds sg (cdr ords) k (cons (make-scoreddoc (seg-doc-at sg ord) 0.0) acc) (fx+ cnt 1))))))
+      (let* ((ord (car ords)) (gone (seg-ord-deleted-p sg ord)))
+        (seg-live-ords-to-sds sg (cdr ords) k
+                              (if gone acc (cons (make-scoreddoc (seg-doc-at sg ord) 0.0) acc))
+                              (if gone cnt (fx+ cnt 1))))))
 
   ;; Collect top-k short-prefix matches across segments using pref12-top200 with automatic fallback to pref12-postings
   ;; whenever deletes deplete a segment's top-200 list below k while additional matches remain (section 7.6, tail-rec).
@@ -1710,11 +1693,10 @@
   (def- short-prefix-delta ((d SearchDelta) (pks (list i64)) (acc (list ScoredDoc))) -> (list ScoredDoc)
     (if (null pks)
       acc
-      (let ((p2p (searchdelta-pk-to-pos d)) (pk (car pks)))
-        (if (has p2p pk)
-          (let ((de (deltadoc-doc (get (searchdelta-docs d) (get p2p pk)))))
-            (short-prefix-delta d (cdr pks) (cons (make-scoreddoc de 0.0) acc)))
-          (short-prefix-delta d (cdr pks) acc)))))
+      (let ((pos (get (searchdelta-pk-to-pos d) (car pks))))
+        (short-prefix-delta
+          d (cdr pks)
+          (if (null pos) acc (cons (make-scoreddoc (deltadoc-doc (get (searchdelta-docs d) pos)) 0.0) acc))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Keystroke Prefix Cache Validation, 64 KiB Byte Accounting & Query Entry Points
@@ -1746,12 +1728,23 @@
   (def- fields-to-fws ((fs (vec FieldSpec)) (i i64) (nf i64) (out !f64-vec)) -> f64-vec
     (if (fx>= i nf) out (fields-to-fws fs (fx+ i 1) nf (f64-vec-set out i (fieldspec-weight (vec-ref fs i))))))
 
+  ;; Cache entry for the prefix `lpref` behind the tokens `init-ts`, or nil if it would take more than 64 KiB.
+  (def- cache-of ((idx SearchIndex) (snap-id i64) (k i64) (all-prefix bool) (has-base bool) (init-ts (list str))
+                  (lpref str) (bpks (list i64)) (base-n i64) (sr (list (pair i64 (pair i64 i64)))) (dt (list str)))
+      -> (? SearchCache)
+    (if (fx> (su/cache-est-bytes init-ts lpref base-n sr dt) (SEARCH-CACHE-MAX-BYTES))
+      nil
+      (let ((sd (searchindex-def idx)))
+        (make-searchcache (searchdef-tid sd) (searchdef-def-version sd) snap-id (searchindex-index-gen idx)
+                          (searchindex-mut-seq idx) k all-prefix has-base init-ts lpref bpks base-n sr dt))))
+
   ;; Compact single-seg BM25 fast path for single >=3-cp prefix or 2-token `"word1 >=3cp"` queries.
   (def- query-compact-cacheable ((idx SearchIndex) (cs sv/CompactSeg) (init-qts (list su/QTok))
                                  (init-ts (list str)) (lpref str) (prev-sr (list (pair i64 (pair i64 i64))))
-                                 (k i64) (sd SearchDef) (rk StaticRankSpec) (nf i64) (snap-id i64)
-                                 (all-prefix bool) (use-c bool)) -> SearchQueryResult
-    (let* ((init (su/lookup-seg-range prev-sr (sv/compactseg-seg-id cs) (sv/compactseg-nt cs))) (live-n (searchindex-live-n idx))
+                                 (k i64) (snap-id i64) (all-prefix bool) (use-c bool)) -> SearchQueryResult
+    (let* ((sd (searchindex-def idx)) (rk (searchdef-rank sd)) (nf (vec-len (searchdef-fields sd)))
+           (init (su/lookup-seg-range prev-sr (sv/compactseg-seg-id cs) (sv/compactseg-nt cs)))
+           (live-n (searchindex-live-n idx))
            (fws (fields-to-fws (searchdef-fields sd) 0 nf (f64-vec-make nf 0.0)))
            (avgs (su/sums-to-avgs (searchindex-field-len-sums idx) live-n 0 nf (f64-vec-make nf 0.0)))
            (has-rk (staticrankspec-has-col rk)) (desc (staticrankspec-desc rk))
@@ -1764,22 +1757,18 @@
            (sr1 (list (cons (sv/compactseg-seg-id cs) (car (cdr pr))))))
       (make-searchqueryresult
         (pairs-to-hits (car pr) nil)
-        (if (and (fx<= (cdr (cdr pr)) 2500)
-                 (fx<= (su/cache-est-bytes init-ts lpref 0 sr1 nil) (SEARCH-CACHE-MAX-BYTES)))
-          (make-searchcache (searchdef-tid sd) (searchdef-def-version sd) snap-id
-                            (searchindex-index-gen idx) (searchindex-mut-seq idx) k
-                            all-prefix nil init-ts lpref nil 0 sr1 nil)
-          nil)
+        (if (fx<= (cdr (cdr pr)) 2500) (cache-of idx snap-id k all-prefix nil init-ts lpref nil 0 sr1 nil) nil)
         use-c)))
 
   ;; Compact single-seg BM25 fast path for non-cacheable exact single-token or 2-token `"word1 p12"` queries.
   (def- query-compact-noncache ((idx SearchIndex) (cs sv/CompactSeg) (qts (list su/QTok)) (last-qt su/QTok)
-                                (k i64) (sd SearchDef) (rk StaticRankSpec) (nf i64)) -> (? SearchQueryResult)
+                                (k i64)) -> (? SearchQueryResult)
     (let ((one (null (cdr qts))) (w1 (su/qtok-text (car qts))) (live-n (searchindex-live-n idx)))
       (if (or (su/qtok-is-prefix (car qts))
               (not (or one (and (null (cdr (cdr qts))) (su/qtok-is-prefix last-qt) (fx< (su/qtok-cp-len last-qt) 3)))))
         nil
-        (let* ((fws (fields-to-fws (searchdef-fields sd) 0 nf (f64-vec-make nf 0.0)))
+        (let* ((sd (searchindex-def idx)) (rk (searchdef-rank sd)) (nf (vec-len (searchdef-fields sd)))
+               (fws (fields-to-fws (searchdef-fields sd) 0 nf (f64-vec-make nf 0.0)))
                (avgs (su/sums-to-avgs (searchindex-field-len-sums idx) live-n 0 nf (f64-vec-make nf 0.0)))
                (has-rk (staticrankspec-has-col rk)) (desc (staticrankspec-desc rk))
                (ps (if one
@@ -1789,106 +1778,111 @@
 
   ;; Top k hits of the candidates `c`.
   (def- rank-cands ((idx SearchIndex) (c Cands) (qts (list su/QTok)) (k i64)) -> (list SearchHit)
-    (if (null (car c)) nil (take-hits (topk-scored-docs (score-cands idx c qts) (searchdef-rank (searchindex-def idx)) k) k nil)))
+    (if (null (car c)) nil (top-hits idx (score-cands idx c qts) k)))
+
+  ;; Check the arguments of a query and split it into tokens, none if nothing can match; returns
+  ;; `(values err tokens)`.
+  (def- parse-query ((idx SearchIndex) (q str) (k i64) (all-prefix bool)) -> (values (? SearchErr) (list su/QTok))
+    (cond
+      ((not (searchindex-available idx)) (values (SearchIndexUnavailable) nil))
+      ((or (fx< k 1) (fx> k (SEARCH-MAX-K))) (values (SearchBadArg) nil))
+      (t
+       (match (sn/tokenize-query q)
+         ((res/Err _) (values (SearchBadUtf8) nil))
+         ((res/Ok tq)
+          (values nil (if (fx= (searchindex-live-n idx) 0)
+                        nil
+                        (su/build-qtoks (sn/tokenizedquery-tokens tq)
+                                        (sn/tokenizedquery-ends-with-sep tq) all-prefix nil))))))))
+
+  ;; The only one of `segs` if it is compact and the delta `d` is empty, else nil.
+  (def- sole-compact ((segs (list SearchSeg)) (d SearchDelta)) -> (? sv/CompactSeg)
+    (if (and (fx= (searchdelta-doc-count d) 0) (not (null segs)) (null (cdr segs)))
+      (searchseg-compact (car segs))
+      nil))
 
   ;; Execute an instant search query returning top-k hits (exact BM25 + static rank + PK asc) and optional cache.
   (def search-query ((idx SearchIndex) (q str) (o SearchOpts) (c (? SearchCache)))
       -> (res/Result SearchQueryResult SearchErr)
-    (let ((k (searchopts-k o)) (all-prefix (searchopts-all-prefix o)) (snap-id (searchopts-snap-id o)))
-      (cond
-        ((not (searchindex-available idx)) (res/Err (SearchIndexUnavailable)))
-        ((or (fx< k 1) (fx> k (SEARCH-MAX-K))) (res/Err (SearchBadArg)))
-        (t
-         (match (sn/tokenize-query q)
-           ((res/Err _) (res/Err (SearchBadUtf8)))
-           ((res/Ok tq)
-            (let ((raw-toks (sn/tokenizedquery-tokens tq)))
-              (if (or (null raw-toks) (fx= (searchindex-live-n idx) 0))
-                (res/Ok (make-searchqueryresult nil nil nil))
-                (let* ((qts (su/build-qtoks raw-toks (sn/tokenizedquery-ends-with-sep tq) all-prefix nil))
-                       (sd (searchindex-def idx)) (rk (searchdef-rank sd)) (nf (vec-len (searchdef-fields sd)))
-                       (segs (searchindex-segs idx)) (d (searchindex-delta idx))
-                       (one-cs (if (and (fx= (searchdelta-doc-count d) 0) (not (null segs)) (null (cdr segs)))
-                                 (searchseg-compact (car segs))
-                                 nil)))
-                  (if (and (null (cdr qts)) (su/qtok-is-prefix (car qts))
-                           (fx< (su/qtok-cp-len (car qts)) 3) (fx<= k (SEARCH-TOP-SHORT-CAP)))
-                    (let* ((pref (su/qtok-text (car qts))) (sr (if (null one-cs) (cons nil nil) (sv/cseg-srank-p12 one-cs pref k))))
-                      (res/Ok (make-searchqueryresult
-                                (if (cdr sr)
-                                  (pairs-to-hits (car sr) nil)
-                                  (let ((dpks (map-keys (delta-prefix-pks d pref (map)))))
-                                    (take-hits (topk-scored-docs (short-prefix-delta d dpks (short-prefix-segs segs pref k nil)) rk k)
-                                               k nil)))
-                                nil nil)))
-                    (bind (init-qts init-ts last-qt) (su/split-last-qtok qts nil nil)
-                      (if (not (and (su/qtok-is-prefix last-qt) (fx>= (su/qtok-cp-len last-qt) 3)))
-                        (let ((fast-r (if (not (null one-cs))
-                                        (query-compact-noncache idx one-cs qts last-qt k sd rk nf)
-                                        nil)))
-                          (if (not (null fast-r))
-                            (res/Ok fast-r)
-                            (res/Ok (make-searchqueryresult (rank-cands idx (eval-candidates-rarest idx qts) qts k) nil nil))))
-                        (let* ((use-c (cache-reusable-p c idx snap-id k all-prefix init-ts last-qt))
-                               (prev-sr (if (and use-c (not (null c))) (searchcache-seg-ranges c) nil))
-                               (lpref (su/qtok-text last-qt)))
-                          (if (and (not (null one-cs))
-                                   (or (null init-qts)
-                                       (and (null (cdr init-qts)) (not (su/qtok-is-prefix (car init-qts))))))
-                            (res/Ok (query-compact-cacheable idx one-cs init-qts init-ts lpref prev-sr k sd rk nf
-                                                             snap-id all-prefix use-c))
-                            (let* ((base-r
-                                     (cond
-                                       ((and use-c (not (null c)))
-                                        (cons (searchcache-has-base-pks c) (searchcache-base-pks c)))
-                                       ((null init-qts) (cons nil nil))
-                                       (t (cons t (car (eval-candidates-rarest idx init-qts))))))
-                                   ;; Narrow delta terms ONLY from cached delta-terms on hit, else O(1) pref12 bucket!
-                                   (src-dt (if (and use-c (not (null c)))
-                                             (searchcache-delta-terms c)
-                                             (delta-bucket-for-prefix d lpref)))
-                                   (next-dt (su/filter-prefix-terms src-dt lpref nil))
-                                   (next-sr (compute-seg-prefix-ranges segs lpref prev-sr nil))
-                                   (bpks (cdr base-r)) (base-n (if (and use-c (not (null c))) (searchcache-base-n c) (len bpks)))
-                                   (left (less-postings d next-dt segs next-sr (fx* 2 base-n)))
-                                   ;; Stop if there are no candidates, or the last token has no postings. If it has at most two
-                                   ;; per candidate, collect its docs, otherwise filter the candidates.
-                                   (cands (cond
-                                            ((or (and (car base-r) (null bpks)) (fx= left (fx* 2 base-n)))
-                                             (cons nil nil))
-                                            ((and (car base-r) (fx< left 0)) (filter-last idx bpks d next-dt last-qt))
-                                            (t
-                                             (let ((m (delta-terms-pks d next-dt (segs-prefix-pks segs lpref next-sr (map)))))
-                                               (cons (if (car base-r) (keep-in bpks m nil) (map-keys m)) nil)))))
-                                      (hits (rank-cands idx cands qts k))
-                                      (est-cb (su/cache-est-bytes init-ts lpref base-n next-sr next-dt))
-                                      (can-cache (fx<= est-cb (SEARCH-CACHE-MAX-BYTES)))
-                                      (nc (if can-cache
-                                            (make-searchcache (searchdef-tid sd) (searchdef-def-version sd) snap-id
-                                                              (searchindex-index-gen idx) (searchindex-mut-seq idx) k
-                                                              all-prefix (car base-r) init-ts lpref
-                                                              bpks base-n next-sr next-dt)
-                                            nil)))
-                                 (res/Ok (make-searchqueryresult hits nc use-c)))))))))))))))))
+    (let ((k (searchopts-k o)) (all-prefix (searchopts-all-prefix o)))
+      (bind (err qts) (parse-query idx q k all-prefix)
+        (cond
+          ((not (null err)) (res/Err err))
+          ((null qts) (res/Ok (make-searchqueryresult nil nil nil)))
+          (t (res/Ok (query-toks idx qts k all-prefix (searchopts-snap-id o) c)))))))
+
+  ;; `search-query` for the tokens `qts`.
+  (def- query-toks ((idx SearchIndex) (qts (list su/QTok)) (k i64) (all-prefix bool) (snap-id i64)
+                    (c (? SearchCache))) -> SearchQueryResult
+    (let* ((segs (searchindex-segs idx)) (d (searchindex-delta idx)) (one-cs (sole-compact segs d)))
+      (if (and (null (cdr qts)) (su/qtok-is-prefix (car qts))
+               (fx< (su/qtok-cp-len (car qts)) 3) (fx<= k (SEARCH-TOP-SHORT-CAP)))
+        (let* ((pref (su/qtok-text (car qts)))
+               (sr (if (null one-cs) (cons nil nil) (sv/cseg-srank-p12 one-cs pref k))))
+          (make-searchqueryresult
+            (if (cdr sr)
+              (pairs-to-hits (car sr) nil)
+              (let ((dpks (map-keys (delta-prefix-pks d pref (map)))))
+                (top-hits idx (short-prefix-delta d dpks (short-prefix-segs segs pref k nil)) k)))
+            nil nil))
+        (bind (init-qts init-ts last-qt) (su/split-last-qtok qts nil nil)
+          (if (not (and (su/qtok-is-prefix last-qt) (fx>= (su/qtok-cp-len last-qt) 3)))
+            (let ((fast-r (if (null one-cs) nil (query-compact-noncache idx one-cs qts last-qt k))))
+              (if (null fast-r)
+                (make-searchqueryresult (rank-cands idx (eval-candidates-rarest idx qts) qts k) nil nil)
+                fast-r))
+            (let* ((hit (if (cache-reusable-p c idx snap-id k all-prefix init-ts last-qt) c nil))
+                   (prev-sr (if (null hit) nil (searchcache-seg-ranges hit)))
+                   (lpref (su/qtok-text last-qt)))
+              (if (and (not (null one-cs))
+                       (or (null init-qts) (and (null (cdr init-qts)) (not (su/qtok-is-prefix (car init-qts))))))
+                (query-compact-cacheable idx one-cs init-qts init-ts lpref prev-sr k snap-id all-prefix
+                                         (not (null hit)))
+                (bind (has-base bpks)
+                      (cond
+                        ((not (null hit)) (values (searchcache-has-base-pks hit) (searchcache-base-pks hit)))
+                        ((null init-qts) (values nil nil))
+                        (t (values t (car (eval-candidates-rarest idx init-qts)))))
+                  ;; Narrow delta terms ONLY from cached delta-terms on hit, else O(1) pref12 bucket!
+                  (let* ((next-dt (su/filter-prefix-terms
+                                    (if (null hit) (delta-bucket-for-prefix d lpref) (searchcache-delta-terms hit))
+                                    lpref nil))
+                         (next-sr (compute-seg-prefix-ranges segs lpref prev-sr nil))
+                         (base-n (if (null hit) (len bpks) (searchcache-base-n hit)))
+                         (left (less-postings d next-dt segs next-sr (fx* 2 base-n)))
+                         ;; Stop if there are no candidates, or the last token has no postings. If it has at most two
+                         ;; per candidate, collect its docs, otherwise filter the candidates.
+                         (cands (cond
+                                  ((or (and has-base (null bpks)) (fx= left (fx* 2 base-n))) (cons nil nil))
+                                  ((and has-base (fx< left 0)) (filter-last idx bpks d next-dt last-qt))
+                                  (t
+                                   (let ((m (delta-terms-pks d next-dt (segs-prefix-pks segs lpref next-sr (map)))))
+                                     (cons (if has-base (keep-in bpks m nil) (map-keys m)) nil))))))
+                    (make-searchqueryresult
+                      (rank-cands idx cands qts k)
+                      (cache-of idx snap-id k all-prefix has-base init-ts lpref bpks base-n next-sr next-dt)
+                      (not (null hit))))))))))))
 
   ;; Collect at most k live ascending PKs from an ascending-ord list in segment sg (O(k) early exit!).
-  (def- take-k-live-ords ((ords (list i64)) (m SearchSegMat) (k i64) (acc (list i64))) -> (list i64)
+  (def- take-k-live-ords ((ords (list i64)) (gone (map i64 bool)) (docs (vec DocEntry)) (k i64) (acc (list i64)))
+      -> (list i64)
     (cond
       ((or (null ords) (fx<= k 0)) (reverse acc))
-      ((has (searchsegmat-deleted m) (car ords)) (take-k-live-ords (cdr ords) m k acc))
-      (t (take-k-live-ords (cdr ords) m (fx- k 1) (cons (docentry-pk (vec-ref (searchsegmat-docs m) (car ords))) acc)))))
+      ((has gone (car ords)) (take-k-live-ords (cdr ords) gone docs k acc))
+      (t (take-k-live-ords (cdr ords) gone docs (fx- k 1) (cons (docentry-pk (vec-ref docs (car ords))) acc)))))
 
   ;; Collect at most k live ascending PKs from an ascending-ord Posting vector in segment sg (O(k) early exit!).
-  (def- take-k-live-pvec ((pv (vec Posting)) (i i64) (n i64) (m SearchSegMat) (k i64) (acc (list i64))) -> (list i64)
+  (def- take-k-live-pvec ((pv (vec Posting)) (i i64) (n i64) (gone (map i64 bool)) (docs (vec DocEntry)) (k i64)
+                          (acc (list i64))) -> (list i64)
     (cond
       ((or (fx>= i n) (fx<= k 0)) (reverse acc))
       (t (let ((ord (posting-ord (vec-ref pv i))))
-           (if (has (searchsegmat-deleted m) ord)
-             (take-k-live-pvec pv (fx+ i 1) n m k acc)
-             (take-k-live-pvec pv (fx+ i 1) n m (fx- k 1) (cons (docentry-pk (vec-ref (searchsegmat-docs m) ord)) acc)))))))
+           (if (has gone ord)
+             (take-k-live-pvec pv (fx+ i 1) n gone docs k acc)
+             (take-k-live-pvec pv (fx+ i 1) n gone docs (fx- k 1) (cons (docentry-pk (vec-ref docs ord)) acc)))))))
 
   ;; Walk ascending-ord Posting vector pv stopping immediately once ord >= ceiling (when cnt == k)!
-  (def- take-k-pvec-bounded ((pv (vec Posting)) (i i64) (n i64) (m SearchSegMat) (k i64)
+  (def- take-k-pvec-bounded ((pv (vec Posting)) (i i64) (n i64) (gone (map i64 bool)) (k i64)
                              (best (list i64)) (cnt i64)) -> (pair (list i64) i64)
     (if (fx>= i n)
       (cons best cnt)
@@ -1896,11 +1890,10 @@
         (cond
           ((and (fx>= cnt k) (not (null best)) (fx>= ord (car best)))
            (cons best cnt))
-          ((has (searchsegmat-deleted m) ord)
-           (take-k-pvec-bounded pv (fx+ i 1) n m k best cnt))
+          ((has gone ord) (take-k-pvec-bounded pv (fx+ i 1) n gone k best cnt))
           (t
            (let ((pr (su/insert-bounded-ord best cnt k ord)))
-             (take-k-pvec-bounded pv (fx+ i 1) n m k (car pr) (cdr pr))))))))
+             (take-k-pvec-bounded pv (fx+ i 1) n gone k (car pr) (cdr pr))))))))
 
   ;; Bounded-ceiling range scan over [ti..hi): skips entire term posting lists in O(1) when first ord >= ceiling!
   (def- seg-take-k-range-bounded ((m SearchSegMat) (ti i64) (hi i64) (k i64)
@@ -1911,7 +1904,7 @@
         (if (or (fx= n 0)
                 (and (fx>= cnt k) (not (null best)) (fx>= (posting-ord (vec-ref pv 0)) (car best))))
           (seg-take-k-range-bounded m (fx+ ti 1) hi k best cnt)
-          (let ((pr (take-k-pvec-bounded pv 0 n m k best cnt)))
+          (let ((pr (take-k-pvec-bounded pv 0 n (searchsegmat-deleted m) k best cnt)))
             (seg-take-k-range-bounded m (fx+ ti 1) hi k (car pr) (cdr pr)))))))
 
   ;; Convert descending top-k ord list into ascending PK list in one pass (tail-recursive).
@@ -1934,60 +1927,51 @@
                      ((fx< cps 3) (sa/mseg-take-k-pref12 att del tm k))
                      (t (sa/mseg-take-k-prefix att del tm k)))))
             ((SegMat m)
-             (let ((ts (searchsegmat-terms m)))
+             (let ((ts (searchsegmat-terms m)) (gone (searchsegmat-deleted m)) (docs (searchsegmat-docs m)))
                (cond
                  ((not ip)
                   (let ((ti (su/find-exact-term ts tm)))
                     (if (fx< ti 0)
                       nil
-                      (let ((pv (vec-ref (searchsegmat-postings m) ti))) (take-k-live-pvec pv 0 (vec-len pv) m k nil)))))
-                 ((fx< cps 3) (take-k-live-ords (get (searchsegmat-pref12-postings m) tm) m k nil))
+                      (let ((pv (vec-ref (searchsegmat-postings m) ti)))
+                        (take-k-live-pvec pv 0 (vec-len pv) gone docs k nil)))))
+                 ((fx< cps 3) (take-k-live-ords (get (searchsegmat-pref12-postings m) tm) gone docs k nil))
                  (t
                   (let ((r (su/find-prefix-range ts tm 0 (vec-len ts))))
-                    (desc-ords-to-asc-pks (seg-take-k-range-bounded m (car r) (cdr r) k nil 0) (searchsegmat-docs m) nil)))))))
+                    (desc-ords-to-asc-pks (seg-take-k-range-bounded m (car r) (cdr r) k nil 0) docs nil)))))))
           acc))))
 
   ;; Unranked matches (section 7.4): returns the first k matching primary keys in ascending order, no scoring.
   ;; Uses O(k) early-terminating ascending-ord scans + CompactSeg fast paths.
   (def search-matches ((idx SearchIndex) (q str) (k i64) (all-prefix bool)) -> (res/Result (list i64) SearchErr)
-    (cond
-      ((not (searchindex-available idx)) (res/Err (SearchIndexUnavailable)))
-      ((or (fx< k 1) (fx> k (SEARCH-MAX-K))) (res/Err (SearchBadArg)))
-      (t
-       (match (sn/tokenize-query q)
-         ((res/Err _) (res/Err (SearchBadUtf8)))
-         ((res/Ok tq)
-          (let ((raw-toks (sn/tokenizedquery-tokens tq)))
-            (if (or (null raw-toks) (fx= (searchindex-live-n idx) 0))
-              (res/Ok nil)
-              (let* ((qts (su/build-qtoks raw-toks (sn/tokenizedquery-ends-with-sep tq) all-prefix nil))
-                     (segs (searchindex-segs idx))
-                     (d (searchindex-delta idx))
-                     (no-delta (fx= (searchdelta-doc-count d) 0))
-                     (one-cs (if (and no-delta (not (null segs)) (null (cdr segs)))
-                               (searchseg-compact (car segs))
-                               nil)))
-                (if (null (cdr qts))
-                  (let* ((qt (car qts)) (txt (su/qtok-text qt)) (ip (su/qtok-is-prefix qt)) (cl (su/qtok-cp-len qt)))
-                    (if (not (null one-cs))
-                      (res/Ok (sv/cseg-matches-single one-cs txt cl ip k))
-                      (let* ((spks (segs-take-k segs txt cl ip k nil))
-                             (dpks (cond
-                                     (no-delta nil)
-                                     ((not ip)
-                                      (map-keys (add-delta-pks (get (searchdelta-inv d) txt) d (map))))
-                                     (t (map-keys (delta-prefix-pks d txt (map)))))))
-                        (res/Ok (if (and no-delta (not (null segs)) (null (cdr segs)))
-                                  (su/take-i64 spks k nil)
-                                  (su/take-i64 (su/dedup-i64 (su/sort-i64 (append spks dpks)) nil 0 nil) k nil))))))
-                  (let ((picked (pick-rarest-exact idx qts 0 -1 0)))
-                    (if (and (not (null one-cs)) (fx>= picked 0))
-                      (let* ((sp (su/extract-qtok-at qts 0 picked nil))
-                             (w1 (su/qtok-text (car sp)))
-                             (rem (cdr sp)))
-                        (if (and (not (null rem)) (null (cdr rem)) (su/qtok-is-prefix (car rem)))
-                          (res/Ok (sv/cseg-matches-two-tok one-cs w1 (su/qtok-text (car rem))
-                                                           (su/qtok-cp-len (car rem)) k))
-                          (res/Ok (sv/cseg-matches-multi one-cs w1 rem k))))
-                      ;; The candidates are the keys of a map: ascending, each once.
-                      (res/Ok (su/take-i64 (car (seed-cands idx qts picked)) k nil))))))))))))))
+    (bind (err qts) (parse-query idx q k all-prefix)
+      (cond
+        ((not (null err)) (res/Err err))
+        ((null qts) (res/Ok nil))
+        (t (res/Ok (match-toks idx qts k))))))
+
+  ;; `search-matches` for the tokens `qts`.
+  (def- match-toks ((idx SearchIndex) (qts (list su/QTok)) (k i64)) -> (list i64)
+    (let* ((segs (searchindex-segs idx)) (d (searchindex-delta idx)) (one-cs (sole-compact segs d)))
+      (if (null (cdr qts))
+        (let* ((qt (car qts)) (txt (su/qtok-text qt)) (ip (su/qtok-is-prefix qt)) (cl (su/qtok-cp-len qt)))
+          (if (not (null one-cs))
+            (sv/cseg-matches-single one-cs txt cl ip k)
+            (let ((spks (segs-take-k segs txt cl ip k nil)) (no-delta (fx= (searchdelta-doc-count d) 0)))
+              (su/take-i64
+                (if (and no-delta (not (null segs)) (null (cdr segs)))
+                  spks
+                  (let ((dpks (cond
+                                (no-delta nil)
+                                (ip (map-keys (delta-prefix-pks d txt (map))))
+                                (t (map-keys (add-delta-pks (get (searchdelta-inv d) txt) d (map)))))))
+                    (su/dedup-i64 (su/sort-i64 (append spks dpks)) nil 0 nil)))
+                k nil))))
+        (let ((picked (pick-rarest-exact idx qts 0 -1 0)))
+          (if (and (not (null one-cs)) (fx>= picked 0))
+            (let* ((sp (su/extract-qtok-at qts 0 picked nil)) (w1 (su/qtok-text (car sp))) (more (cdr sp)))
+              (if (and (null (cdr more)) (su/qtok-is-prefix (car more)))
+                (sv/cseg-matches-two-tok one-cs w1 (su/qtok-text (car more)) (su/qtok-cp-len (car more)) k)
+                (sv/cseg-matches-multi one-cs w1 more k)))
+            ;; The candidates are the keys of a map: ascending, each once.
+            (su/take-i64 (car (seed-cands idx qts picked)) k nil)))))))
