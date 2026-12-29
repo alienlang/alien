@@ -41,7 +41,6 @@
 (def jn (xs)
   (string-join (jn-strs xs nil) " "))
 
-
 ;; Little-endian i32 bytes of a list.
 (def i32-bytes (xs acc)
   (if (null xs) (bytes-concat (reverse acc)) (i32-bytes (cdr xs) (cons (bytes-u32 (fxand (car xs) 4294967295)) acc))))
@@ -793,11 +792,40 @@
                (eq (car (l3/l3-parse-config-json "{\"num_hidden_layers\":1000000000,\"hidden_size\":128,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"intermediate_size\":256,\"vocab_size\":100}")) 'err)
                (eq (car (l3/l3-parse-config-json "{\"num_hidden_layers\":1,\"hidden_size\":128,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"intermediate_size\":256,\"vocab_size\":100,\"rms_norm_eps\":0.0}")) 'err))))
 
+;; Resolves a daemon binary path to one absolute path used by both CPU and CUDA starts.
+(def- resolve-rtbin! ((raw str)) -> str !fs-ro
+  (cond
+    ((fx< (string-find raw "/" 0) 0)
+     (error (cat "FAILED [resolve rtbin]: ALIEN_ML_RT_BIN must be a path containing '/': " raw)))
+    ((fx= (byte raw 0) 47) raw)
+    (t
+     (let ((d (sh/cwd)))
+       (if (and (stringp d) (fx> (len d) 0) (fx= (byte d 0) 47))
+         (cat d "/" raw)
+         (error (cat "FAILED [resolve rtbin]: cannot determine cwd for: " raw)))))))
+
+;; True when rt-start failed because the daemon itself reported no usable CUDA driver or device.
+(def- cuda-unavail-p ((msg str)) -> bool
+  (or (s/starts-with msg "ERR_NO_CUDA UNAVAILABLE:")
+      (s/starts-with msg "ERR_CUDA_INIT_FAIL:")))
+
+;; Writes a temporary wrapper that pins FP32 BF16 split-K reduction so BF16 prefill (M=100) stays
+;; within 2e-2 of m11_llama3_ref_pt.py (which computes its reference matmuls in FP32).
+(def- cuda-launcher! ((dir str) (bin str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir "cuda-fp32red")))
+    (if (not (sh/write-atomic path
+                              (cat "#!/bin/sh\nexport ALIEN_ML_GEMM_FP32_REDUCTION=1\nexec '"
+                                   (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n")
+                              448))
+      (error (cat "FAILED [write cuda launcher]: " path))
+      path)))
+
 ;; Runs CPU and CUDA serving checks using an explicit or source-keyed daemon.
 (def- run-tests! ((dir str) (require-gpu bool)) (!io !fs !fs-ro !net !exec !try)
   (check-config-hostile!)
   (let* ((override (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
-         (rtbin (if (equal override "") (must "build daemon" (rt/rt-build-daemon "." nil)) override)))
+         (raw-rtbin (if (equal override "") (must "build daemon" (rt/rt-build-daemon "." nil)) override))
+         (rtbin (resolve-rtbin! raw-rtbin)))
     ;; A (CPU daemon): parser and host loads work without CUDA.
     (let* ((cpu (must "start cpu" (rt/rt-start rtbin "cpu")))
            (p (cat dir "/sample.safetensors")))
@@ -806,12 +834,15 @@
       (check-mmap-isolation! cpu dir p)
       (check-malformed! cpu dir)
       (rt/rt-stop cpu))
-    (let ((g (rt/rt-start rtbin "cuda")))
+    (let ((g (rt/rt-start (cuda-launcher! dir rtbin) "cuda")))
       (if (eq (car g) 'err)
-        (if require-gpu (error (cat "FAILED: --require-gpu but CUDA daemon failed: " (str (cdr g))))
-            (print "[SKIP] m11 CUDA sections: no CUDA device"))
+        (let ((msg (str (cdr g))))
+          (if (and (not require-gpu) (cuda-unavail-p msg))
+            (print (cat "[SKIP] m11 CUDA sections: " msg))
+            (error (cat "FAILED: CUDA daemon start failed: " msg))))
         (let ((sess (cdr g)))
           (must "fast ipc" (rt/rt-enable-fast-ipc! sess))
+          (must "set deterministic" (rt/rt-set-deterministic sess t))
           (must "prepare" (x! sess "L3_PREPARE"))
           (check-roundtrip! sess "cuda daemon" (cat dir "/sample.safetensors"))
           (check-truncation! sess dir)
