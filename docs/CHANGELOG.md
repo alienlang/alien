@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **ML test drivers in Alien:** The ALDW stream, Hopper Batch 2 and embedding cache suites build their mock CUDA
+  drivers, C ABI shims, host ABI callers and white-box probes from Alien and Typed Alien-S sources instead of C text. The
+  stream suite also checks that a stream ends with a CUDA error when a batch can't be acquired.
 - Added `lib/checked_mods/flatbuffers_checked.aln`, a pure, allocation-free FlatBuffers validator and emitter. It checks
   roots, vtables, fields, vectors and strings, and walks nested tables described by a small schema under depth and work
   limits, so deep chains and shared subtrees cannot run away. The suite compares it with `data.flatbuffers` on truncated

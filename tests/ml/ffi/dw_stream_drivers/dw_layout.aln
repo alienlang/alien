@@ -1,0 +1,203 @@
+;;; tests/ml/ffi/dw_stream_drivers/dw_layout.aln -- Offsets of the members of struct rt_dw_stream that whitebox_driver.aln uses.
+;;;
+;;; rt_dw_stream.c keeps the struct private, so the offsets come from the debug information of an object compiled from it.
+;;; read-offsets understands readelf, llvm-dwarfdump, Apple's dwarfdump and libdwarf's dwarfdump, and looks only at the
+;;; definitions at file level. Without any of those tools, computed-offsets lays the fields out by the rules of the C ABI.
+
+(module dw_stream_drivers.dw_layout
+  (import sh :as sh)
+  (import str :as s)
+  (export read-offsets computed-offsets)
+
+  ;; One entry of the debug information. Numbers that an entry lacks are -1.
+  (struct Die (depth i64) (id i64) (tag str) (name str) (size i64) (at-off i64) (type-id i64))
+
+  ;; The members to look up: the driver functions, handles and buffers of cu, the ready events, and the stream's own state.
+  (def- wanted () -> (list str)
+    (list "cu.lib" "cu.ctx" "cu.slabs" "cu.stage" "cu.copy" "cu.module" "cu.input_done" "cu.cuCtxGetCurrent"
+          "cu.cuEventRecord" "cu.cuStreamSynchronize" "cu.cuMemFree" "cu.cuMemFreeHost" "cu.cuStreamDestroy"
+          "cu.cuModuleUnload" "cu.cuEventDestroy" "output[0].ready" "output[1].ready" "mutex" "change" "host_ring"
+          "finished" "final_status"))
+
+  ;; ---- Debug information ----
+
+  ;; Value of the digit c in bases up to 16, or -1.
+  (def- digit ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+          ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+          ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+          (t -1)))
+
+  ;; Continues the number v with the digits of x from position i on.
+  (def- digits ((x str) (i i64) (base i64) (v i64)) -> i64
+    (let ((d (if (fx< i (len x)) (digit (byte x i)) -1)))
+      (if (and (fx>= d 0) (fx< d base)) (digits x (fx+ i 1) base (fx+ (fx* v base) d)) v)))
+
+  ;; First position from i on that holds a decimal digit, or -1.
+  (def- digit-from ((x str) (i i64)) -> i64
+    (cond ((fx>= i (len x)) -1) ((and (fx>= (byte x i) 48) (fx<= (byte x i) 57)) i) (t (digit-from x (fx+ i 1)))))
+
+  ;; The first number in x: hexadecimal after 0x, otherwise decimal. -1 when there is none.
+  (def- number ((x str)) -> i64
+    (let ((i (digit-from x 0)))
+      (cond ((fx< i 0) -1) ((s/starts-with (sub x i (len x)) "0x") (digits x (fx+ i 2) 16 0)) (t (digits x i 10 0)))))
+
+  ;; The hexadecimal number in x, with or without 0x.
+  (def- hex ((x str)) -> i64 (digits x (if (s/starts-with x "0x") 2 0) 16 0))
+
+  ;; How many spaces x starts with.
+  (def- indent ((x str) (i i64)) -> i64 (if (and (fx< i (len x)) (fx= (byte x i) 32)) (indent x (fx+ i 1)) i))
+
+  ;; The word that starts at position i of x: letters and underscores.
+  (def- word-at ((x str) (i i64) (j i64)) -> str
+    (let ((c (if (fx< j (len x)) (byte x j) 0)))
+      (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)) (word-at x i (fx+ j 1)) (sub x i j))))
+
+  ;; A new entry from the line x, whose tag starts at position k. readelf writes <depth><id>: before it, libdwarf writes
+  ;; < depth><0xid>, and LLVM writes 0xid: with two spaces for each level of depth.
+  (def- die-of ((x str) (k i64)) -> Die
+    (let* ((line (s/trim x)) (tag (word-at x k k)) (sep (string-find line "><" 0)))
+      (if (and (s/starts-with line "<") (fx> sep 0))
+        (make-die (number (sub line 0 sep)) (hex (sub line (fx+ sep 2) (string-find line ">" (fx+ sep 2)))) tag "" -1 -1 -1)
+        (let ((colon (string-find line ":" 0)))
+          (make-die (fxshr (fx- (indent (sub line (fx+ colon 1) (len line)) 0) 1) 1) (hex (sub line 0 colon)) tag "" -1 -1 -1)))))
+
+  ;; The attribute value v without decoration. LLVM puts it in parentheses, with a string in quotes. readelf puts a colon
+  ;; and the form or string offset, in parentheses of their own, in front.
+  (def- plain-value ((v str)) -> str
+    (let* ((x (s/trim v)) (n (len x)) (close (string-find x ")" 0)))
+      (cond
+        ((s/starts-with x ":") (plain-value (sub x 1 n)))
+        ((s/starts-with x "(\"") (sub x 2 (string-find x "\"" 2)))
+        ((s/starts-with x "(0x") (sub x 1 n))
+        ((and (s/starts-with x "(") (fx> close 0)) (plain-value (sub x (fx+ close 1) n)))
+        (t x))))
+
+  ;; Entry d with the attribute on line x, whose name starts at position k.
+  (def- with-attribute ((d Die) (x str) (k i64)) -> Die
+    (let* ((attr (word-at x k k)) (v (plain-value (sub x (fx+ k (len attr)) (len x)))))
+      (make-die (die-depth d) (die-id d) (die-tag d)
+                (if (equal attr "DW_AT_name") v (die-name d))
+                (if (equal attr "DW_AT_byte_size") (number v) (die-size d))
+                (if (equal attr "DW_AT_data_member_location") (number v) (die-at-off d))
+                (if (equal attr "DW_AT_type") (number v) (die-type-id d)))))
+
+  ;; Entries of the dump lines xs in order, given the entry d that is open and the finished ones in acc.
+  (def- dies ((xs (list str)) (d (? Die)) (acc (list Die))) -> (list Die)
+    (if (null xs)
+      (reverse (if (null d) acc (cons d acc)))
+      (let* ((x (car xs)) (tag (string-find x "DW_TAG_" 0)) (attr (string-find x "DW_AT_" 0)))
+        (cond
+          ((and (fx>= tag 0) (fx< attr 0)) (dies (cdr xs) (die-of x tag) (if (null d) acc (cons d acc))))
+          ((and (fx>= attr 0) (not (null d))) (dies (cdr xs) (with-attribute d x attr) acc))
+          (t (dies (cdr xs) d acc))))))
+
+  ;; The file-level structure called name that has a size, and the entries after it. nil when there is none.
+  (def- named-struct ((ds (list Die)) (name str)) -> (list Die)
+    (cond
+      ((null ds) nil)
+      ((and (fx= (die-depth (car ds)) 1) (equal (die-tag (car ds)) "DW_TAG_structure_type") (equal (die-name (car ds)) name)
+            (fx> (die-size (car ds)) 0)) ds)
+      (t (named-struct (cdr ds) name))))
+
+  ;; The file-level structure that type id names through typedefs and arrays, and the entries after it.
+  (def- struct-of-type ((all (list Die)) (ds (list Die)) (id i64)) -> (list Die)
+    (cond
+      ((null ds) nil)
+      ((not (and (fx= (die-id (car ds)) id) (fx= (die-depth (car ds)) 1))) (struct-of-type all (cdr ds) id))
+      ((equal (die-tag (car ds)) "DW_TAG_structure_type") ds)
+      ((fx< (die-type-id (car ds)) 0) nil)
+      (t (struct-of-type all all (die-type-id (car ds))))))
+
+  ;; Member name of the structure whose entries ds are, without its first one. nil when it has none.
+  (def- member-of ((ds (list Die)) (name str)) -> (? Die)
+    (cond
+      ((or (null ds) (fx<= (die-depth (car ds)) 1)) nil)
+      ((and (fx= (die-depth (car ds)) 2) (equal (die-tag (car ds)) "DW_TAG_member") (equal (die-name (car ds)) name)) (car ds))
+      (t (member-of (cdr ds) name))))
+
+  ;; Offset of path in the structure whose entries st are, or -1. A path is member, member.member or member[index].member.
+  (def- path-offset ((all (list Die)) (st (list Die)) (path str)) -> i64
+    (let* ((dot (string-find path "." 0))
+           (head (if (fx< dot 0) path (sub path 0 dot)))
+           (open (string-find head "[" 0))
+           (m (if (null st) nil (member-of (cdr st) (if (fx< open 0) head (sub head 0 open))))))
+      (cond
+        ((null m) -1)
+        ((fx< dot 0) (die-at-off m))
+        (t
+         (let* ((inner (struct-of-type all all (die-type-id m)))
+                (rest (path-offset all inner (sub path (fx+ dot 1) (len path))))
+                (index (if (fx< open 0) 0 (number (sub head open (len head))))))
+           (if (fx< rest 0) -1 (fx+ (fx+ (die-at-off m) rest) (fx* index (die-size (car inner))))))))))
+
+  ;; path=offset for each of paths. nil when one is missing.
+  (def- offsets-in ((all (list Die)) (st (list Die)) (paths (list str)) (acc (list str))) -> (list str)
+    (if (null paths)
+      (reverse acc)
+      (let ((off (path-offset all st (car paths))))
+        (if (fx< off 0) nil (offsets-in all st (cdr paths) (cons (cat (car paths) "=" (str off)) acc))))))
+
+  ;; Offsets from the text of a debug information dump, or nil.
+  (def- offsets-from-dump ((text str)) -> (list str)
+    (let ((all (dies (s/split-lines text) nil nil)))
+      (offsets-in all (named-struct all "rt_dw_stream") (wanted) nil)))
+
+  ;; Tries each of tools on object file obj. Returns the tool that found every member and the offsets, or nil.
+  (def- try-tools ((tools (list (list str))) (obj str)) -> (? (pair str (list str))) !exec
+    (if (null tools)
+      nil
+      (let ((tool (sh/which (car (car tools)))))
+        (if (not (stringp tool))
+          (try-tools (cdr tools) obj)
+          (let* ((r (sh/exec-cmd (cons tool (append (cdr (car tools)) (list obj))) ""))
+                 (found (if (fx= (at r 0) 0) (offsets-from-dump (at r 1)) nil)))
+            (if (null found) (try-tools (cdr tools) obj) (cons (car (car tools)) found)))))))
+
+  ;; The wanted offsets in object file obj, as <member>=<offset>, with the name of the tool that read them. nil when no tool
+  ;; is installed that can.
+  (def read-offsets ((obj str)) -> (? (pair str (list str))) !exec
+    (try-tools (list (list "readelf" "-W" "--debug-dump=info") (list "llvm-dwarfdump" "--debug-info") (list "dwarfdump")) obj))
+
+  ;; ---- C ABI rules ----
+
+  ;; x rounded up to a multiple of 8.
+  (def- round8 ((x i64)) -> i64 (fx* (fx/ (fx+ x 7) 8) 8))
+
+  ;; Fields of DwCuda, all of 8 bytes: the driver functions of DW_CUDA_SYMBOLS, then the handles.
+  (def- cuda-fields () -> (list str)
+    (list "cuInit" "cuCtxGetCurrent" "cuCtxGetDevice" "cuDeviceGetAttribute" "cuCtxPushCurrent" "cuCtxPopCurrent"
+          "cuMemHostAlloc" "cuMemFreeHost" "cuMemAlloc" "cuMemFree" "cuMemcpyHtoD" "cuMemcpyHtoDAsync" "cuModuleLoadDataEx"
+          "cuModuleUnload" "cuModuleGetFunction" "cuStreamCreate" "cuStreamDestroy" "cuStreamSynchronize" "cuStreamWaitEvent"
+          "cuEventCreate" "cuEventDestroy" "cuEventRecord" "cuEventSynchronize" "cuLaunchKernel" "lib" "ctx" "module" "fn[0]"
+          "fn[1]" "fn[2]" "copy" "input_done" "slabs" "stage" "options"))
+
+  ;; Maps cu.<field> to its offset for each of fields, 8 bytes apart from off on.
+  (def- cuda-offsets ((fields (list str)) (off i64) (acc (map str i64))) -> (map str i64)
+    (if (null fields) acc (cuda-offsets (cdr fields) (fx+ off 8) (put acc (cat "cu." (car fields)) off))))
+
+  ;; path=offset for each of paths, from the map at-of.
+  (def- listed ((at-of (map str i64)) (paths (list str))) -> (list str)
+    (if (null paths) nil (cons (cat (car paths) "=" (str (get at-of (car paths)))) (listed at-of (cdr paths)))))
+
+  ;; The wanted offsets on Alien target `target`, laid out from the field sizes in rt_dw_stream.c. After cu come the source
+  ;; (32 bytes), the configuration (96), three host slots (24 each), two outputs (312 each, ready at 280), the plan (240),
+  ;; five pointers of which host_ring is the fourth, two pipe ends, the mutex, the condition, two threads and four
+  ;; counters, then two statuses and seven flags of which finished is the sixth. Only the pthread types vary by platform.
+  (def computed-offsets ((target str)) -> (list str)
+    (let* ((mutex-size (cond ((s/contains target "darwin") 64) ((s/starts-with target "aarch64") 48) (t 40)))
+           (outputs (fx+ (fx* 8 (length (cuda-fields))) (fx+ 32 (fx+ 96 72))))
+           (pointers (fx+ outputs (fx+ 624 240)))
+           (mutex (fx+ pointers 48))
+           (change (round8 (fx+ mutex mutex-size)))
+           (statuses (fx+ change (fx+ 48 (fx+ 16 32)))))
+      (listed
+        (put (put (put (put (put (put (put (cuda-offsets (cuda-fields) 0 (map))
+             "output[0].ready" (fx+ outputs 280))
+             "output[1].ready" (fx+ outputs 592))
+             "host_ring" (fx+ pointers 24))
+             "mutex" mutex)
+             "change" change)
+             "final_status" (fx+ statuses 4))
+             "finished" (fx+ statuses 13))
+        (wanted)))))

@@ -1,0 +1,230 @@
+;;; tests/ml/ffi/dw_stream_drivers/abi_shim.aln -- The dw_shim_* functions that m15_dw_stream_cabi_test.aln imports.
+;;;
+;;; m15_dw_stream_ffi_test.aln links this Alien library and custom_source.als as libdw_abi_shim. They give the calls of
+;;; rt_dw_stream.h that pass a struct by value, and C calls whose error number matters, a plain interface. The dw_shim_cuda_*
+;;; functions open the CUDA driver directly, for the streams that consume GPU batches.
+
+(import dw_native :only (block zeroed release! macos? symbol needed create-stream! open-file! open-fd! open-mem! start-stream!
+                         acquire! release-slab! destroy-stream!))
+
+(extern-c c-fcntl "fcntl" ((fd i32) (cmd i32)) -> i32)
+(extern-c c-yield "sched_yield" () -> i32)
+(extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c c-clock-gettime "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
+(extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+;; ---- Runtime functions ----
+
+;; rt_dw_dense_ref on the floats with bits x, m and i.
+(def- dense-ref ((x i64) (m i64) (i i64)) -> i64 !ffi
+  (let ((p (block 12)))
+    (ffi-write-i32 p 0 x)
+    (ffi-write-i32 p 4 m)
+    (ffi-write-i32 p 8 i)
+    (let ((r (call-c-fn (c-fn (f32 f32 f32) -> u16) (needed "rt_dw_dense_ref")
+                        (ffi-read-f32 p 0) (ffi-read-f32 p 4) (ffi-read-f32 p 8))))
+      (release! (list p))
+      r)))
+(export-c "dw_shim_dense_ref" dense-ref ((x u32) (m u32) (i u32)) -> i32 :on-error -1)
+
+;; rt_dw_hash_ref.
+(def- hash-ref ((id int) (seed int) (rows int)) -> int !ffi
+  (call-c-fn (c-fn (u64 u64 u64) -> u64) (needed "rt_dw_hash_ref") id seed rows))
+(export-c "dw_shim_hash_ref" hash-ref ((id u64) (seed u64) (rows u64)) -> u64)
+
+;; rt_dw_uhm_ref.
+(def- uhm-ref ((out int) (max-len int) (ids int) (n int)) -> i64 !ffi
+  (progn (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> void) (needed "rt_dw_uhm_ref") out max-len ids n) 0))
+(export-c "dw_shim_uhm_ref" uhm-ref ((out c-ptr) (max-len u64) (ids c-ptr) (n u64)) -> i32)
+
+;; Stream and source functions. A trap in this library returns 99, which no status code uses.
+(export-c "dw_shim_start" start-stream! ((st c-ptr)) -> i32 :on-error 99)
+(export-c "dw_shim_acquire" acquire! ((st c-ptr) (stream u64) (out c-ptr)) -> i32 :on-error 99)
+(export-c "dw_shim_release" release-slab! ((st c-ptr) (slab c-ptr)) -> i32 :on-error 99)
+(export-c "dw_shim_destroy" destroy-stream! ((st c-ptr)) -> i32 :on-error 99)
+(export-c "dw_shim_open_file" open-file! ((path c-ptr) (out c-ptr)) -> i32 :on-error 99)
+(export-c "dw_shim_open_fd" open-fd! ((fd i32) (out c-ptr)) -> i32 :on-error 99)
+(export-c "dw_shim_open_mem" open-mem! ((buf c-ptr) (n u64) (out c-ptr)) -> i32 :on-error 99)
+(export-c "dw_shim_stream_create" create-stream! ((out c-ptr) (src c-ptr) (cfg c-ptr)) -> i32 :on-error 99)
+
+;; Closes a source that no stream owns.
+(def- close-source ((src int)) -> i64 !ffi
+  (let ((f (if (= src 0) 0 (ffi-read-ptr src 16))))
+    (if (= f 0) nil (call-c-fn (c-fn (c-ptr) -> void) f (ffi-read-ptr src 24)))
+    0))
+(export-c "dw_shim_close_src" close-source ((src c-ptr)) -> i32)
+
+;; ---- C library ----
+
+;; 1 if fd is nonblocking, 0 if not, -1 on an error. F_GETFL is 3, and O_NONBLOCK is 4 on macOS and 2048 on Linux.
+(def- fd-nonblock ((fd i64)) -> i64 !ffi
+  (let ((flags (c-fcntl fd 3)))
+    (cond ((fx< flags 0) -1) ((fx= (fxand flags (if (macos?) 4 2048)) 0) 0) (t 1))))
+(export-c "dw_shim_fd_nonblock" fd-nonblock ((fd i32)) -> i32 :on-error 99)
+
+;; Gives the processor to another thread.
+(def- yield () -> i64 !ffi (c-yield))
+(export-c "dw_shim_yield" yield () -> i32 :on-error 99)
+
+;; Address of this thread's errno.
+(def- errno-cell () -> int !ffi
+  (call-c-fn (c-fn () -> c-ptr) (symbol (if (macos?) "__error" "__errno_location"))))
+
+;; Writes n bytes at p to fd in pieces of at most frag bytes, retrying after a signal (EINTR, 4). Returns 0, or -1.
+(def- write-from ((fd i64) (p int) (n i64) (frag i64) (errno int)) -> i64 !ffi
+  (if (fx= n 0)
+    0
+    (let ((done (c-write fd p (if (fx< n frag) n frag))))
+      (cond
+        ((fx> done 0) (write-from fd (ffi-ptr-add p done) (fx- n done) frag errno))
+        ((and (fx< done 0) (fx= (ffi-read-i32 errno 0) 4)) (write-from fd p n frag errno))
+        (t -1)))))
+
+;; A size as a small integer.
+(def- small ((n int)) -> i64 (if (fixnump n) n (error "abi_shim: size out of range")))
+
+;; write-from with this thread's errno.
+(def- write-all ((fd i64) (p int) (n int) (frag int)) -> i64 !ffi
+  (write-from fd p (small n) (small frag) (errno-cell)))
+(export-c "dw_shim_write_all" write-all ((fd i32) (p c-ptr) (n u64) (frag u64)) -> i32 :on-error 99)
+
+;; Seconds on the monotonic clock, which is clock 6 on macOS and 1 on Linux.
+(def- now-sec () -> f64 !ffi
+  (let ((ts (block 16)))
+    (if (fx= (c-clock-gettime (if (macos?) 6 1) ts) 0) nil (error "abi_shim: clock_gettime failed"))
+    (let ((v (f64+ (f64 (ffi-read-i64-fx ts 0)) (f64* (f64 (ffi-read-i64-fx ts 8)) 1.0e-9))))
+      (release! (list ts))
+      v)))
+(export-c "dw_shim_now_sec" now-sec () -> f64)
+
+;; ---- CUDA driver ----
+
+;; A session is a table of words: the driver library, the device, two streams, then the entry points below in order.
+(def- cuda-names () -> (list str)
+  (list "cuInit" "cuDeviceGetCount" "cuDeviceGet" "cuDeviceGetAttribute" "cuDevicePrimaryCtxRetain"
+        "cuDevicePrimaryCtxRelease_v2" "cuCtxSetCurrent" "cuStreamCreate" "cuStreamSynchronize" "cuStreamDestroy_v2"
+        "cuMemHostAlloc" "cuMemFreeHost" "cuMemcpyDtoHAsync_v2"))
+
+;; Entry point i of session h.
+(def- entry ((h int) (i i64)) -> int !ffi (ffi-read-ptr h (fx+ 32 (fx* i 8))))
+
+;; Stores msg and its terminator in the size bytes at why.
+(def- explain! ((why int) (size int) (msg str)) -> i64 !ffi
+  (let ((n (if (< (len msg) size) (len msg) (fx- (small size) 1))))
+    (if (or (= why 0) (fx< n 0)) nil (progn (ffi-write-bytes why n (sub msg 0 n)) (ffi-write-u8 why n 0)))
+    0))
+
+;; Frees the session table and closes its library. Returns rc.
+(def- abandon! ((h int) (rc i64)) -> i64 !ffi
+  (let ((closed (c-dlclose (ffi-read-ptr h 0)))) (release! (list h)) (if (fx= closed 0) rc -1)))
+
+;; Looks up the entry points names from index i on. Returns the first name that is missing, or "".
+(def- load-names! ((h int) (names (list str)) (i i64)) -> str !ffi
+  (if (null names)
+    ""
+    (let ((f (c-dlsym (ffi-read-ptr h 0) (car names))))
+      (if (= f 0) (car names) (progn (ffi-write-ptr h (fx+ 32 (fx* i 8)) f) (load-names! h (cdr names) (fx+ i 1)))))))
+
+;; First device from ordinal i on whose compute capability is 8.0 or later. -1 when there is none, -2 on an error.
+(def- find-device ((h int) (cell int) (i i64) (n i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n) -1)
+    ((not (fx= (call-c-fn (c-fn (c-ptr i32) -> i32) (entry h 2) cell i) 0))
+     -2)
+    (t
+     (let ((dev (ffi-read-i32 cell 0)))
+       (cond
+         ((not (fx= (call-c-fn (c-fn (c-ptr i32 i32) -> i32) (entry h 3) cell 75 dev) 0)) -2)
+         ((fx>= (ffi-read-i32 cell 0) 8) dev)
+         (t (find-device h cell (fx+ i 1) n)))))))
+
+;; The device to use, as find-device returns it. A driver that doesn't initialize has none.
+(def- pick-device ((h int)) -> i64 !ffi
+  (let* ((cell (zeroed 4))
+         (up (and (fx= (call-c-fn (c-fn (u32) -> i32) (entry h 0) 0) 0)
+                  (fx= (call-c-fn (c-fn (c-ptr) -> i32) (entry h 1) cell) 0)))
+         (dev (if up (find-device h cell 0 (ffi-read-i32 cell 0)) -1)))
+    (release! (list cell))
+    dev))
+
+;; Makes context ctx current. Returns the CUresult.
+(def- set-context ((h int) (ctx int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (entry h 6) ctx))
+
+;; Creates stream k, which doesn't block the host. Returns the CUresult.
+(def- create-queue ((h int) (k i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u32) -> i32) (entry h 7) (ffi-ptr-add h (fx+ 16 (fx* k 8))) 1))
+
+;; Destroys stream k. Returns the CUresult.
+(def- destroy-queue ((h int) (k i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr) -> i32) (entry h 9) (ffi-read-ptr h (fx+ 16 (fx* k 8)))))
+
+;; Drops the primary context of the session's device. Returns the CUresult.
+(def- drop-context ((h int)) -> i64 !ffi (call-c-fn (c-fn (i32) -> i32) (entry h 5) (ffi-read-i32 h 8)))
+
+;; Retains the primary context of the session's device, makes it current and creates both streams. Returns 1, or -1.
+(def- open-queues! ((h int)) -> i64 !ffi
+  (let* ((cell (zeroed 8))
+         (rc (call-c-fn (c-fn (c-ptr i32) -> i32) (entry h 4) cell (ffi-read-i32 h 8)))
+         (ctx (ffi-read-ptr cell 0)))
+    (release! (list cell))
+    (cond
+      ((not (fx= rc 0)) -1)
+      ((and (fx= (set-context h ctx) 0) (fx= (create-queue h 0) 0) (fx= (create-queue h 1) 0)) 1)
+      (t
+       (if (= (ffi-read-ptr h 16) 0) nil (destroy-queue h 0))
+       (set-context h 0)
+       (drop-context h)
+       -1))))
+
+;; Opens a session on the first device that qualifies. Returns 1 and stores the session at out and its streams at s0 and
+;; s1. Returns 0 and a reason at why when there is no driver or no device, and -1 on an error.
+(def- cuda-init ((out int) (s0 int) (s1 int) (why int) (why-size int)) -> i64 !ffi
+  (let ((lib (c-dlopen "libcuda.so.1" 2)))
+    (if (= lib 0)
+      (explain! why why-size "libcuda.so.1 not found")
+      (let ((h (zeroed (fx+ 32 (fx* 8 (length (cuda-names)))))))
+        (ffi-write-ptr h 0 lib)
+        (let ((missing (load-names! h (cuda-names) 0)))
+          (if (fx> (len missing) 0)
+            (progn (explain! why why-size (cat missing " not found")) (abandon! h 0))
+            (let ((dev (pick-device h)))
+              (cond
+                ((fx= dev -2) (abandon! h -1))
+                ((fx= dev -1) (explain! why why-size "no sm_80+ device available") (abandon! h 0))
+                (t
+                 (ffi-write-i32 h 8 dev)
+                 (if (fx= (open-queues! h) 1)
+                   (progn
+                     (ffi-write-ptr out 0 h)
+                     (ffi-write-ptr s0 0 (ffi-read-ptr h 16))
+                     (ffi-write-ptr s1 0 (ffi-read-ptr h 24))
+                     1)
+                   (abandon! h -1)))))))))))
+(export-c "dw_shim_cuda_init" cuda-init ((out c-ptr) (s0 c-ptr) (s1 c-ptr) (why c-ptr) (why-size u64)) -> i32 :on-error -1)
+
+;; cuMemHostAlloc without flags.
+(def- cuda-host-alloc ((h int) (out int) (n int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u64 u32) -> i32) (entry h 10) out n 0))
+(export-c "dw_shim_cuda_host_alloc" cuda-host-alloc ((h c-ptr) (out c-ptr) (n u64)) -> i32 :on-error -1)
+
+;; cuMemFreeHost.
+(def- cuda-host-free ((h int) (p int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (entry h 11) p))
+(export-c "dw_shim_cuda_host_free" cuda-host-free ((h c-ptr) (p c-ptr)) -> i32 :on-error -1)
+
+;; cuMemcpyDtoHAsync_v2.
+(def- cuda-dtoh-async ((h int) (dst int) (src int) (n int) (stream int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 c-ptr) -> i32) (entry h 12) dst src n stream))
+(export-c "dw_shim_cuda_dtoh_async" cuda-dtoh-async ((h c-ptr) (dst c-ptr) (src u64) (n u64) (stream u64)) -> i32 :on-error -1)
+
+;; Drains and destroys stream k. Whether both calls worked.
+(def- close-queue! ((h int) (k i64)) -> bool !ffi
+  (let* ((synced (call-c-fn (c-fn (c-ptr) -> i32) (entry h 8) (ffi-read-ptr h (fx+ 16 (fx* k 8)))))
+         (gone (destroy-queue h k)))
+    (and (fx= synced 0) (fx= gone 0))))
+
+;; Closes the session. Returns 0, or -1 when any driver call failed.
+(def- cuda-fini ((h int)) -> i64 !ffi
+  (let* ((q0 (close-queue! h 0)) (q1 (close-queue! h 1)) (ctx (set-context h 0)) (dev (drop-context h)))
+    (abandon! h (if (and q0 q1 (fx= ctx 0) (fx= dev 0)) 0 -1))))
+(export-c "dw_shim_cuda_fini" cuda-fini ((h c-ptr)) -> i32 :on-error -1)

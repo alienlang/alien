@@ -1,0 +1,375 @@
+;;; tests/ml/gpu/hopper/batch2_drivers/host_abi_driver.aln -- Host ABI test of libalien_h100_batch2.so without a GPU.
+;;;
+;;; m31_hopper_batch2_pure_aln_test.aln links this program with the library, fake_libcuda.als as libcuda.so.1, and the
+;;; thread bodies in host_threads.als. It calls all 13 exports and checks launches, contexts, caches, guards and error
+;;; paths against the fake driver's records. A failed step prints its number and ends the program with it as the status
+;;; (modulo 256). Device addresses are made up, and nothing dereferences them.
+
+;; ---- Library under test ----
+
+(extern-c moe-ws "alien_h100_moe_workspace_bytes" ((n i32) (e i32) (k i32)) -> u64)
+(extern-c moe-gate "alien_h100_moe_gate_dispatch_bf16"
+  ((logits c-ptr) (n i32) (e i32) (k i32) (tidx c-ptr) (tw c-ptr) (cnt c-ptr) (offs c-ptr) (smap c-ptr) (aux c-ptr)
+   (ws c-ptr) (ws-bytes u64) (st c-ptr)) -> i32)
+(extern-c moe-permute "alien_h100_moe_permute_bf16"
+  ((x c-ptr) (smap c-ptr) (w c-ptr) (xp c-ptr) (wp c-ptr) (n i32) (d i32) (k i32) (st c-ptr)) -> i32)
+(extern-c moe-combine "alien_h100_moe_combine_bf16"
+  ((yp c-ptr) (smap c-ptr) (w c-ptr) (y c-ptr) (n i32) (d i32) (k i32) (st c-ptr)) -> i32)
+(extern-c varlen-fa "alien_h100_embed_varlen_fa_bf16"
+  ((q c-ptr) (k c-ptr) (v c-ptr) (cu c-ptr) (o c-ptr) (b i32) (hq i32) (hkv i32) (d i32) (tot i32) (msl i32)
+   (qs i64) (ks i64) (vs i64) (scale f32) (causal i32) (st c-ptr)) -> i32)
+(extern-c pool "alien_h100_embed_pool_l2norm_bf16"
+  ((h c-ptr) (cu c-ptr) (y c-ptr) (b i32) (d i32) (tot i32) (mode i32) (eps f32) (st c-ptr)) -> i32)
+(extern-c w4-gemv "alien_h100_w4a16_gemv_bf16"
+  ((x c-ptr) (wq c-ptr) (sc c-ptr) (y c-ptr) (m i32) (n i32) (k i32) (st c-ptr)) -> i32)
+(extern-c w4-dequant "alien_h100_w4a16_dequant_bf16"
+  ((wq c-ptr) (sc c-ptr) (out c-ptr) (n i32) (k i32) (st c-ptr)) -> i32)
+(extern-c w8-gemv "alien_h100_w8a16_gemv_bf16"
+  ((x c-ptr) (wq c-ptr) (sc c-ptr) (y c-ptr) (m i32) (n i32) (k i32) (st c-ptr)) -> i32)
+(extern-c w8-dequant "alien_h100_w8a16_dequant_bf16"
+  ((wq c-ptr) (sc c-ptr) (out c-ptr) (n i32) (k i32) (st c-ptr)) -> i32)
+(extern-c qkv-rope "alien_h100_qkv_rope_d64_bf16"
+  ((qkv c-ptr) (cs c-ptr) (sn c-ptr) (pos c-ptr) (q c-ptr) (k c-ptr) (v c-ptr) (n i32) (hq i32) (hkv i32) (maxp i32)
+   (st c-ptr)) -> i32)
+(extern-c rmsnorm "alien_h100_rmsnorm_bf16" ((x c-ptr) (w c-ptr) (y c-ptr) (m i32) (d i32) (eps f32) (st c-ptr)) -> i32)
+(extern-c add-rmsnorm "alien_h100_add_rmsnorm_bf16"
+  ((x c-ptr) (r c-ptr) (w c-ptr) (y c-ptr) (m i32) (d i32) (eps f32) (st c-ptr)) -> i32)
+
+;; ---- Fake driver, thread bodies and C library ----
+
+(extern-c set-ctx "fake_cu_set_ctx" ((cid u64)) -> i64)
+(extern-c set-aba "fake_cu_set_aba" ((on i32) (cid u64)) -> i64)
+(extern-c configure "fake_cu_cfg" ((maj i32) (min i32) (dver i32) (jfail i32) (afail i32) (lrc i32) (fail-at i32)) -> i64)
+(extern-c faults "fake_cu_faults" ((dver-rc i32) (sctx-rc i32) (cid-fail-at i32)) -> i64)
+(extern-c sctx-fail-at "fake_cu_sctx_fail_at" ((at i32)) -> i64)
+(extern-c kfail "fake_cu_kfail" ((on i32)) -> i64)
+(extern-c arm-notinit "fake_cu_arm_notinit" () -> i64)
+(extern-c pop-fail-at "fake_cu_pop_fail_at" ((at i32)) -> i64)
+(extern-c load-gate "fake_cu_load_gate" ((on i32)) -> i64)
+(extern-c wait-load-entered "fake_cu_wait_load_entered" () -> i64)
+(extern-c load-release "fake_cu_load_release" () -> i64)
+(extern-c reset-drv-waits "fake_cu_reset_drv_waits" () -> i64)
+(extern-c drv-wait-mask "fake_cu_drv_wait_mask" () -> u32)
+(extern-c reset-stats "fake_cu_reset_stats" () -> i64)
+(extern-c stat "fake_cu_stat" ((k i32)) -> i32)
+(extern-c cur-depth "fake_cu_cur_depth" () -> i32)
+(extern-c cur-ctx "fake_cu_cur_ctx_addr" () -> u64)
+(extern-c last-dptr "fake_cu_last_dptr" () -> u64)
+(extern-c last-fn-ptr "fake_cu_last_fn" () -> c-ptr)
+(extern-c last-arg "fake_cu_last_arg" ((k i32)) -> i64)
+(extern-c cold-worker "host_cold_worker" () -> c-ptr)
+(extern-c cancelled-call "host_cancelled_call" () -> c-ptr)
+(extern-c no-ctx-worker "host_no_ctx_worker" () -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (out c-ptr)) -> i32)
+(extern-c c-cancel "pthread_cancel" ((th u64)) -> i32)
+(extern-c c-yield "sched_yield" () -> i32)
+(extern-c c-exit "exit" ((status i32)) -> void)
+
+;; Counters of the fake driver, by their index.
+(defmacro loads () '(stat 0))
+(defmacro unloads () '(stat 1))
+(defmacro launches () '(stat 2))
+(defmacro allocs () '(stat 3))
+(defmacro frees () '(stat 4))
+(defmacro primary-retains () '(stat 6))
+(defmacro pushes () '(stat 7))
+(defmacro pops () '(stat 8))
+(defmacro wrong-ctx () '(stat 9))
+(defmacro dead-uses () '(stat 10))
+(defmacro inits () '(stat 11))
+(defmacro attr-queries () '(stat 12))
+
+;; Streams of contexts 11 and 12.
+(defmacro stream-a () 21845)
+
+;; Ends the program with status n unless ok.
+(def- step ((n i64) (ok bool)) -> bool (!io !ffi)
+  (if ok t (progn (print-err (cat "FAIL step " (str n))) (c-exit (fxand n 255)) nil)))
+
+;; Name of the last kernel launched.
+(def- last-fn () -> str !ffi (or (ffi-read-cstr (last-fn-ptr) 64) ""))
+
+;; Parameter k of the last launch as a C int.
+(def- last-int ((k i64)) -> i64 !ffi
+  (let ((v (mod (last-arg k) 4294967296))) (if (>= v 2147483648) (- v 4294967296) v)))
+
+;; Configures a healthy sm_90 device and driver 12.8, whose at-th launch fails unless at is 0.
+(def- healthy! ((at i64)) -> bool !ffi (progn (configure 9 0 12080 0 0 0 at) t))
+
+;; An RMSNorm of 8 rows of 256 on stream st.
+(def- rms ((st int)) -> i64 !ffi (rmsnorm 65536 131072 196608 8 256 0.000001 st))
+
+;; A pooling of 600 sequences on stream st. More than 512 need a validation pass with a temporary allocation.
+(def- pool-600 ((st int)) -> i64 !ffi (pool 16777216 33554432 50331648 600 128 1200 1 0.000001 st))
+
+;; Whether every context pushed was popped, and the stack holds only the context at ctx.
+(def- restored? ((ctx int)) -> bool !ffi
+  (and (= (cur-ctx) ctx) (fx= (cur-depth) 1) (fx= (pushes) (pops))))
+
+;; Whether one temporary allocation was made and freed on the right context and stream.
+(def- one-alloc-freed? () -> bool !ffi (and (fx= (allocs) 1) (fx= (frees) 1) (fx= (wrong-ctx) 0)))
+
+;; ---- Threads ----
+
+;; Starts fn on arg in a new thread whose handle goes to cell th.
+(def- start? ((th int) (fn int) (arg i64)) -> bool !ffi (fx= (c-create th 0 fn arg) 0))
+
+;; Joins the thread in cell th. Whether it returned 0: a cancelled thread returns -1.
+(def- joined-ok? ((th int)) -> bool !ffi
+  (let* ((out (c-malloc 8))
+         (_seed (ffi-write-i64 out 0 -2))
+         (rc (c-join (ffi-read-u64 th 0) out))
+         (r (ffi-read-i64 out 0)))
+    (c-free out)
+    (and (fx= rc 0) (= r 0))))
+
+;; Runs fn on arg in a thread of its own. Whether it returned 0.
+(def- thread-ok? ((fn int) (arg i64)) -> bool !ffi
+  (let* ((th (c-malloc 8)) (ok (and (start? th fn arg) (joined-ok? th)))) (c-free th) ok))
+
+;; Yields until threads 1 and 2 wait in the library.
+(def- await-waiters! () -> bool !ffi
+  (if (fx= (fxand (drv-wait-mask) 6) 6) t (progn (c-yield) (await-waiters!))))
+
+;; ---- Steps ----
+
+;; 1 to 7: unsupported drivers and devices, a stream without a context, and a failure in the middle of a call. ws is the
+;; workspace size of a gate call.
+(def- check-rejections! ((ws int)) -> bool (!io !ffi)
+  (step 1 (and (> ws 0) (= (moe-ws 4096 257 2) 0)))
+  (set-ctx 10) (configure 9 0 12040 0 0 0 0) (reset-stats)
+  (step 2 (and (fx= (rms 0) -2) (fx= (loads) 0)))
+  (healthy! 0) (faults 100 0 0)
+  (step 3 (and (fx= (rms 0) -2) (fx= (loads) 0)))
+  (configure 8 0 12080 0 0 0 0)
+  (step 4 (fx= (rms 0) -2))
+  (set-ctx 20) (healthy! 0) (faults 0 400 0) (reset-stats)
+  (step 5 (and (fx= (rms (stream-a)) -2) (fx= (launches) 0)))
+  (set-ctx 15) (healthy! 0) (faults 0 0 2) (reset-stats)
+  (step 6 (fx= (rms (stream-a)) -10))
+  (step 7 (and (fx= (cur-depth) 1) (fx= (pushes) (pops)))))
+
+;; 8 to 12: a PTX compile failure, calls without a current context, and two context IDs that differ only in bit 63.
+(def- check-contexts! () -> bool (!io !ffi)
+  (set-ctx 16) (configure 9 0 12080 1 0 0 0) (reset-stats)
+  (step 8 (and (fx= (rms 0) -10) (fx= (loads) 0)))
+  (healthy! 0) (reset-stats)
+  (step 9 (thread-ok? (no-ctx-worker) 0))
+  (step 10 (and (fx= (loads) 1) (fx= (primary-retains) 1) (fx= (pushes) (pops)) (fx= (wrong-ctx) 0) (fx= (dead-uses) 0)))
+  (reset-stats) (set-ctx 17)
+  (step 11 (fx= (rms 0) 0))
+  (set-ctx 9223372036854775825)
+  (step 12 (and (fx= (rms 0) 0) (fx= (attr-queries) 2) (fx= (loads) 0))))
+
+;; 13 to 20 and 2001: null, misaligned, overlapping and wrapping buffers, a small workspace, and bad shapes and strides.
+;; ws is the exact workspace size of the gate call.
+(def- check-guards! ((ws int)) -> bool (!io !ffi)
+  (set-ctx 15)
+  (step 13 (fx= (rmsnorm 0 131072 196608 8 256 0.000001 0) -1))
+  (step 14 (fx= (rmsnorm 65538 131072 196608 8 256 0.000001 0) -3))
+  (step 15 (fx= (rmsnorm 65536 524288 65552 8 256 0.000001 0) -3))
+  (step 16 (fx= (rmsnorm 18446744073709551600 131072 196608 8 256 0.000001 0) -3))
+  (step 17 (fx= (moe-gate 16777216 4096 8 2 33554432 50331648 67108864 83886080 100663296 117440512 134217728 (- ws 1) 0) -1))
+  (step 18
+    (fx= (moe-gate 16777216 4096 8 2 33554432 50331648 67108864 83886080 100663296 117440512 18446744073709551608 ws 0) -3))
+  (step 19 (fx= (w4-gemv 1048576 2097152 3145728 4194304 1 128 120 0) -1))
+  (step 20 (fx= (varlen-fa 1048576 2097152 3145728 4194304 5242880 4 8 8 64 256 64 10 0 0 0.1 1 0) -1))
+  (step 2001 (fx= (varlen-fa 1048576 2097152 3145728 4194304 5242880 1 1 1 64 256 2147483521 0 0 0 0.1 1 0) -1)))
+
+;; 21, 22, 220 and 221: thread 0 loads a module while threads 1 and 2 wait for it, and cancelling 0 and 2 meanwhile
+;; changes nothing.
+(def- check-cold-load! () -> bool (!io !ffi)
+  (let ((t0 (c-malloc 8)) (t1 (c-malloc 8)) (t2 (c-malloc 8)) (fn (cold-worker)))
+    (reset-stats) (load-gate 1) (reset-drv-waits)
+    (step 21 (start? t0 fn 0))
+    (wait-load-entered)
+    (step 22 (and (start? t1 fn 1) (start? t2 fn 2)))
+    (await-waiters!)
+    (step 220 (and (fx= (c-cancel (ffi-read-u64 t0 0)) 0) (fx= (c-cancel (ffi-read-u64 t2 0)) 0)))
+    (load-release)
+    (let* ((ok0 (joined-ok? t0)) (ok1 (joined-ok? t1)) (ok2 (joined-ok? t2)))
+      (step 221 (and ok0 ok1 ok2 (fx= (loads) 1) (fx= (unloads) 0) (fx= (launches) 3))))
+    (load-gate 0)
+    (c-free t0) (c-free t1) (c-free t2)
+    t))
+
+;; 222 to 226: error paths that log to stderr with a cancellation pending.
+(def- check-cancelled-errors! () -> bool (!io !ffi)
+  (configure 9 0 12080 1 0 0 0) (reset-stats)
+  (step 222 (thread-ok? (cancelled-call) 0))
+  (healthy! 0) (kfail 1) (reset-stats)
+  (step 223 (and (thread-ok? (cancelled-call) 1) (one-alloc-freed?)))
+  (kfail 0) (configure 9 0 12040 0 0 0 0) (reset-stats)
+  (step 224 (thread-ok? (cancelled-call) 2))
+  (healthy! 0) (pop-fail-at 3) (reset-stats)
+  (step 225 (and (thread-ok? (cancelled-call) 3) (one-alloc-freed?)))
+  (healthy! 0) (pop-fail-at 6) (reset-stats)
+  (step 226 (and (thread-ok? (cancelled-call) 4) (one-alloc-freed?)))
+  (pop-fail-at 0) (healthy! 0))
+
+;; 23 to 28: the MoE exports, with one- and two-level offset scans. ws is the workspace size of the first gate call.
+(def- check-moe! ((ws int)) -> bool (!io !ffi)
+  (set-ctx 15) (reset-stats)
+  (step 23
+    (fx= (moe-gate 16777216 4096 8 2 33554432 50331648 67108864 83886080 100663296 117440512 134217728 ws (stream-a)) 0))
+  (step 24 (and (fx= (launches) 7) (equal (last-fn) "k_h100_moe_aux_loss_finalize") (fx= (last-int 4) 8)))
+  (let ((ws2 (moe-ws 40000 8 2)))
+    (reset-stats)
+    (step 25
+      (fx= (moe-gate 268435456 40000 8 2 536870912 805306368 1073741824 1342177280 1610612736 0 2147483648 ws2 (stream-a)) 0)))
+  (step 26 (and (fx= (launches) 7) (equal (last-fn) "k_h100_moe_scatter_slots")))
+  (step 27 (and (fx= (moe-permute 16777216 33554432 50331648 67108864 83886080 16 128 2 (stream-a)) 0) (fx= (last-int 6) 128)))
+  (step 28 (and (fx= (moe-combine 16777216 33554432 50331648 67108864 16 128 2 (stream-a)) 0) (fx= (last-int 5) 128))))
+
+;; 29 to 37 and 371: the other exports, with strides past 2^31 and typed parameters.
+(def- check-exports! () -> bool (!io !ffi)
+  (reset-stats)
+  (step 29
+    (fx= (varlen-fa 16777216 17179869184 34359738368 51539607552 55834574848 600 8 4 128 2 128 3000000000 3000001024 3000002048
+                    0.0883 1 (stream-a)) 0))
+  (step 30
+    (and (fx= (launches) 2) (fx= (allocs) 1) (fx= (frees) 1)
+         (= (last-arg 11) 3000000000) (= (last-arg 12) 3000001024) (= (last-arg 13) 3000002048)))
+  (reset-stats)
+  (step 31
+    (and (fx= (pool-600 (stream-a)) 0) (fx= (launches) 2) (fx= (allocs) 1) (fx= (frees) 1)
+         (= (last-arg 2) (last-dptr)) (fx= (last-int 5) 128)))
+  (step 32
+    (and (fx= (w4-gemv 545729282048 545997717504 546266152960 546534588416 1 4096 4096 (stream-a)) 0)
+         (fx= (last-int 5) 4096) (fx= (last-int 6) 4096)))
+  (step 33 (and (fx= (w4-dequant 16777216 33554432 50331648 64 256 (stream-a)) 0) (fx= (last-int 3) 64)))
+  (step 34
+    (and (fx= (w8-gemv 545729282048 545997717504 546266152960 546534588416 16 4096 4096 (stream-a)) 0) (fx= (last-int 4) 16)))
+  (step 35 (and (fx= (w8-dequant 16777216 33554432 50331648 64 256 (stream-a)) 0) (fx= (last-int 4) 256)))
+  (step 36
+    (and (fx= (qkv-rope 16777216 33554432 50331648 67108864 83886080 100663296 117440512 16 8 4 128 (stream-a)) 0)
+         (fx= (last-int 10) 128)))
+  (step 37
+    (and (fx= (add-rmsnorm 65536 131072 196608 65536 4 128 0.000001 (stream-a)) 0)
+         (equal (last-fn) "k_h100_rmsnorm_bf16_w_add1")))
+  (step 371
+    (and (fx= (add-rmsnorm 65536 131072 196608 65536 4 2048 0.000001 (stream-a)) 0)
+         (equal (last-fn) "k_h100_rmsnorm_bf16_add1"))))
+
+;; Runs an RMSNorm on each context ID from c up to end. n is the step number.
+(def- rms-on-each! ((n i64) (c i64) (end i64)) -> bool (!io !ffi)
+  (if (fx>= c end) t (progn (set-ctx c) (step n (fx= (rms 0) 0)) (rms-on-each! n (fx+ c 1) end))))
+
+;; Step 40, `times` times over context IDs 600 to 608.
+(def- rms-rounds! ((times i64)) -> bool (!io !ffi)
+  (if (fx= times 0) t (progn (rms-on-each! 40 600 609) (rms-rounds! (fx- times 1)))))
+
+;; 42 to 45 on context IDs c to 235: one kernel of each module.
+(def- modules-on-each! ((c i64)) -> bool (!io !ffi)
+  (if (fx>= c 236)
+    t
+    (progn
+      (set-ctx c)
+      (step 42 (fx= (moe-permute 1048576 2097152 3145728 4194304 0 8 64 2 0) 0))
+      (step 43 (fx= (pool 1048576 2097152 3145728 4 64 8 1 0.000001 0) 0))
+      (step 44 (fx= (w4-dequant 1048576 2097152 3145728 16 128 0) 0))
+      (step 45 (fx= (w8-dequant 1048576 2097152 3145728 16 128 0) 0))
+      (modules-on-each! (fx+ c 1)))))
+
+;; Whether no library was loaded or unloaded.
+(def- no-reloads? () -> bool !ffi (and (fx= (loads) 0) (fx= (unloads) 0)))
+
+;; Whether no context or object was misused.
+(def- no-misuse? () -> bool !ffi (and (fx= (wrong-ctx) 0) (fx= (dead-uses) 0)))
+
+;; 38 to 46: one library serves every context, and a reused context address with a new ID is queried again.
+(def- check-library-reuse! () -> bool (!io !ffi)
+  (set-aba 1 5000) (reset-stats)
+  (step 38 (fx= (rms 0) 0))
+  (set-aba 1 5001)
+  (step 39 (and (fx= (rms 0) 0) (fx= (attr-queries) 2) (fx= (loads) 0)))
+  (set-aba 0 0) (reset-stats)
+  (rms-rounds! 100)
+  (step 41 (and (no-reloads?) (fx= (launches) 900) (no-misuse?)))
+  (reset-stats)
+  (modules-on-each! 200)
+  (step 46 (and (no-reloads?) (no-misuse?))))
+
+;; 47 to 50: a failed validation pass frees its allocation and restores the caller's context.
+(def- check-rollback! () -> bool (!io !ffi)
+  (set-ctx 300)
+  (let ((ctx (cur-ctx)))
+    (configure 9 0 12080 0 1 0 0) (reset-stats)
+    (step 47 (and (fx= (pool-600 0) -10) (fx= (allocs) 0) (fx= (frees) 0) (restored? ctx)))
+    (healthy! 1) (reset-stats)
+    (step 48 (and (fx= (pool-600 0) -10) (one-alloc-freed?) (restored? ctx)))
+    (healthy! 2) (reset-stats)
+    (step 49 (and (fx= (pool-600 0) -10) (one-alloc-freed?) (restored? ctx)))
+    (healthy! 0) (faults 0 0 4) (reset-stats)
+    (step 50
+      (and (fx= (pool-600 0) -10) (fx= (allocs) 1) (fx= (launches) 1) (fx= (frees) 1) (fx= (wrong-ctx) 0) (restored? ctx)))))
+
+;; 51 to 58: launch error 709 drops the cached device check and 400 doesn't, the two legacy streams work, and only an
+;; uninitialized driver is initialized.
+(def- check-device-cache! () -> bool (!io !ffi)
+  (set-ctx 302) (healthy! 0) (reset-stats)
+  (step 51 (and (fx= (rms 0) 0) (fx= (attr-queries) 1)))
+  (configure 9 0 12080 0 0 400 0) (reset-stats)
+  (step 52 (fx= (rms 0) -10))
+  (healthy! 0)
+  (step 53 (and (fx= (rms 0) 0) (fx= (attr-queries) 0) (fx= (loads) 0)))
+  (configure 9 0 12080 0 0 709 0)
+  (step 54 (fx= (rms 0) -10))
+  (healthy! 0) (reset-stats)
+  (step 55 (and (fx= (rms 0) 0) (fx= (attr-queries) 1) (fx= (loads) 0)))
+  (step 56 (and (fx= (rms 1) 0) (fx= (rms 2) 0)))
+  (set-ctx 303) (reset-stats)
+  (step 57
+    (and (fx= (rms 0) -2) (fx= (launches) 0) (fx= (primary-retains) 0) (fx= (inits) 0) (fx= (cur-depth) 1)))
+  (set-ctx 304) (arm-notinit) (reset-stats)
+  (step 58 (and (fx= (rms 0) 0) (fx= (inits) 1) (fx= (launches) 1))))
+
+;; 59: the free reuses the allocation's context. A sixth stream query or a fifth context ID query would fail here.
+(def- check-pinned-free! () -> bool (!io !ffi)
+  (set-ctx 305)
+  (let ((ctx (cur-ctx)))
+    (healthy! 0) (faults 0 0 5) (sctx-fail-at 6) (reset-stats)
+    (step 59
+      (and (fx= (pool-600 (stream-a)) 0) (one-alloc-freed?) (fx= (cur-depth) 1) (= (cur-ctx) ctx) (fx= (pushes) (pops))))))
+
+;; Pools on context 306 with the at-th context pop failing. Whether the call returns rc.
+(def- pool-with-bad-pop? ((at i64) (rc i64)) -> bool !ffi
+  (set-ctx 306) (healthy! 0) (pop-fail-at at) (reset-stats)
+  (fx= (pool-600 (stream-a)) rc))
+
+;; 60 to 64: a failed pop is reported by each of the five calls that pop.
+(def- check-failed-pops! () -> bool (!io !ffi)
+  (step 60 (and (pool-with-bad-pop? 1 -2) (fx= (launches) 0)))
+  (step 61 (and (pool-with-bad-pop? 2 -10) (fx= (allocs) 0)))
+  (step 62 (and (pool-with-bad-pop? 3 -10) (one-alloc-freed?) (fx= (cur-depth) 1) (= (cur-ctx) 70432)))
+  (step 63 (and (pool-with-bad-pop? 4 -10) (one-alloc-freed?)))
+  (step 64 (and (pool-with-bad-pop? 6 -10) (one-alloc-freed?)))
+  (pop-fail-at 0) (set-ctx 306)
+  t)
+
+;; 65 and 66: 2048 context IDs in turn without a reload.
+(def- check-many-contexts! () -> bool (!io !ffi)
+  (healthy! 0) (reset-stats)
+  (rms-on-each! 65 1000 3048)
+  (step 66 (and (no-reloads?) (fx= (launches) 2048) (no-misuse?))))
+
+;; Program entry.
+(def main () -> i64 (!io !ffi)
+  (let ((ws (moe-ws 4096 8 2)))
+    (check-rejections! ws)
+    (check-contexts!)
+    (check-guards! ws)
+    (check-cold-load!)
+    (check-cancelled-errors!)
+    (check-moe! ws)
+    (check-exports!)
+    (check-library-reuse!)
+    (check-rollback!)
+    (check-device-cache!)
+    (check-pinned-free!)
+    (check-failed-pops!)
+    (check-many-contexts!)
+    0))

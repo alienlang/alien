@@ -750,216 +750,30 @@
   t)
 
 ;; ---------------------------------------------------------------------------
-;; Gate 2a: Live GPU 3 C11 Driver (Exact-Size Allocs, Parity, 719 Traps, Sanitizer)
+;; Gate 2a: Live GPU 3 Pure-Alien Driver (Exact-Size Allocs, Parity, 719 Traps, Sanitizer)
 ;; ---------------------------------------------------------------------------
 
-;; C11 driver part 1: CUDA Driver API loader, fp16/bf16 converters, exact-size alloc helpers.
-(def- c-driver-p1 () -> str
-  (cat
-    "#define _GNU_SOURCE\n"
-    "#include <dlfcn.h>\n#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-    "#include <stdlib.h>\n#include <string.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
-    "typedef int CUresult; typedef int CUdevice; typedef void *CUcontext; typedef void *CUmodule;\n"
-    "typedef void *CUfunction; typedef void *CUstream; typedef uint64_t CUdeviceptr;\n"
-    "static CUresult (*p_cuInit)(unsigned);\n"
-    "static CUresult (*p_cuDeviceGetCount)(int*);\n"
-    "static CUresult (*p_cuDeviceGet)(CUdevice*, int);\n"
-    "static CUresult (*p_cuCtxCreate)(CUcontext*, unsigned, CUdevice);\n"
-    "static CUresult (*p_cuCtxDestroy)(CUcontext);\n"
-    "static CUresult (*p_cuModuleLoadDataEx)(CUmodule*, const void*, unsigned, void*, void**);\n"
-    "static CUresult (*p_cuModuleUnload)(CUmodule);\n"
-    "static CUresult (*p_cuModuleGetFunction)(CUfunction*, CUmodule, const char*);\n"
-    "static CUresult (*p_cuMemAlloc)(CUdeviceptr*, size_t);\n"
-    "static CUresult (*p_cuMemFree)(CUdeviceptr);\n"
-    "static CUresult (*p_cuMemcpyHtoD)(CUdeviceptr, const void*, size_t);\n"
-    "static CUresult (*p_cuMemcpyDtoH)(void*, CUdeviceptr, size_t);\n"
-    "static CUresult (*p_cuLaunchKernel)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,CUstream,void**,void**);\n"
-    "static CUresult (*p_cuCtxSynchronize)(void);\n"
-    "static int load_cuda(void) {\n"
-    "  void *h = dlopen(\"libcuda.so.1\", RTLD_NOW);\n"
-    "  if (!h) h = dlopen(\"libcuda.so\", RTLD_NOW);\n"
-    "  if (!h) return 0;\n"
-    "#define SYM(v, n) v = dlsym(h, n); if (!v) return 0;\n"
-    "  SYM(p_cuInit,\"cuInit\"); SYM(p_cuDeviceGetCount,\"cuDeviceGetCount\");\n"
-    "  SYM(p_cuDeviceGet,\"cuDeviceGet\"); SYM(p_cuCtxCreate,\"cuCtxCreate_v2\");\n"
-    "  SYM(p_cuCtxDestroy,\"cuCtxDestroy_v2\"); SYM(p_cuModuleLoadDataEx,\"cuModuleLoadDataEx\");\n"
-    "  SYM(p_cuModuleUnload,\"cuModuleUnload\"); SYM(p_cuModuleGetFunction,\"cuModuleGetFunction\");\n"
-    "  SYM(p_cuMemAlloc,\"cuMemAlloc_v2\"); SYM(p_cuMemFree,\"cuMemFree_v2\");\n"
-    "  SYM(p_cuMemcpyHtoD,\"cuMemcpyHtoD_v2\"); SYM(p_cuMemcpyDtoH,\"cuMemcpyDtoH_v2\");\n"
-    "  SYM(p_cuLaunchKernel,\"cuLaunchKernel\"); SYM(p_cuCtxSynchronize,\"cuCtxSynchronize\");\n"
-    "  return 1;\n}\n"
-    "static char *slurp(const char *p) {\n"
-    "  FILE *f = fopen(p, \"rb\"); if (!f) { fprintf(stderr, \"open %s\\n\", p); exit(2); }\n"
-    "  fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);\n"
-    "  char *b = (char*)malloc((size_t)n + 1); if (fread(b, 1, (size_t)n, f) != (size_t)n) exit(2);\n"
-    "  b[n] = 0; fclose(f); return b;\n}\n"
-    "static void load_k(const char *dir, const char *nm, CUmodule *m, CUfunction *fn) {\n"
-    "  char path[512]; snprintf(path, sizeof(path), \"%s/%s.ptx\", dir, nm);\n"
-    "  char *ptx = slurp(path);\n"
-    "  CUresult r = p_cuModuleLoadDataEx(m, ptx, 0, NULL, NULL); free(ptx);\n"
-    "  if (r != 0) { fprintf(stderr, \"load %s err=%d\\n\", nm, r); exit(3); }\n"
-    "  if (p_cuModuleGetFunction(fn, *m, nm) != 0) { fprintf(stderr, \"fn %s\\n\", nm); exit(3); }\n}\n"))
+;; Source of the GPU driver. Its header comment lists its arguments and exit codes.
+(def- gpu-driver-src () -> str "tests/ml/recsys_perf/embedding_tables/emb_cache_driver/gpu_driver.aln")
 
-;; C11 driver part 2: scatter/gather parity across f32/bf16/f16, odd D, and +2B/+4B misaligned pointers.
-(def- c-driver-p2 () -> str
-  (cat
-    "static int test_scatter_gather_dt(const char *dir, const char *dt, size_t esz, uint32_t D, size_t misalign) {\n"
-    "  uint32_t cslots = 32, M = 11;\n"
-    "  char snm[64], gnm[64];\n"
-    "  snprintf(snm, sizeof(snm), \"alien_emb_cache_scatter_%s\", dt);\n"
-    "  snprintf(gnm, sizeof(gnm), \"alien_emb_cache_gather_%s\", dt);\n"
-    "  CUmodule ms, mg; CUfunction fs, fg;\n"
-    "  load_k(dir, snm, &ms, &fs); load_k(dir, gnm, &mg, &fg);\n"
-    "  uint32_t slots[11] = {31, 0, 17, 5, 29, 3, 22, 11, 8, 19, 14};\n"
-    "  size_t src_bytes = (size_t)M * D * esz, cache_bytes = (size_t)cslots * D * esz;\n"
-    "  uint8_t *h_src = (uint8_t*)malloc(src_bytes), *h_dst = (uint8_t*)calloc(1, src_bytes);\n"
-    "  for (size_t i = 0; i < src_bytes; ++i) h_src[i] = (uint8_t)((i * 37u + 13u) & 255u);\n"
-    "  CUdeviceptr d_src_base, d_cache_base, d_dst_base, d_slots;\n"
-    "  p_cuMemAlloc(&d_src_base, src_bytes + misalign);\n"
-    "  p_cuMemAlloc(&d_cache_base, cache_bytes + misalign);\n"
-    "  p_cuMemAlloc(&d_dst_base, src_bytes + misalign);\n"
-    "  p_cuMemAlloc(&d_slots, (size_t)M * 4u);\n"
-    "  CUdeviceptr d_src = d_src_base + misalign, d_cache = d_cache_base + misalign, d_dst = d_dst_base + misalign;\n"
-    "  p_cuMemcpyHtoD(d_src, h_src, src_bytes); p_cuMemcpyHtoD(d_slots, slots, (size_t)M * 4u);\n"
-    "  uint64_t slen = (uint64_t)M * D, klen = (uint64_t)M, clen = (uint64_t)cslots * D;\n"
-    "  void *sa[] = {&d_src,&slen,&d_slots,&klen,&d_cache,&clen,&M,&cslots,&D};\n"
-    "  if (p_cuLaunchKernel(fs, M, 1, 1, 256, 1, 1, 0, NULL, sa, NULL) != 0 || p_cuCtxSynchronize() != 0) return 1;\n"
-    "  void *ga[] = {&d_cache,&clen,&d_slots,&klen,&d_dst,&slen,&M,&cslots,&D};\n"
-    "  if (p_cuLaunchKernel(fg, M, 1, 1, 256, 1, 1, 0, NULL, ga, NULL) != 0 || p_cuCtxSynchronize() != 0) return 2;\n"
-    "  p_cuMemcpyDtoH(h_dst, d_dst, src_bytes);\n"
-    "  int bad = (memcmp(h_src, h_dst, src_bytes) != 0);\n"
-    "  p_cuMemFree(d_src_base); p_cuMemFree(d_cache_base); p_cuMemFree(d_dst_base); p_cuMemFree(d_slots);\n"
-    "  p_cuModuleUnload(ms); p_cuModuleUnload(mg); free(h_src); free(h_dst);\n"
-    "  return bad;\n}\n"))
+;; Alien target of this host by `uname -sm`, or "" when the driver has none.
+(def- driver-target () -> str (!exec !try)
+  (let ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond ((equal host "Linux x86_64") "x86-64-linux")
+          ((equal host "Linux aarch64") "aarch64-linux")
+          ((equal host "Darwin x86_64") "x86-64-apple-darwin")
+          ((equal host "Darwin arm64") "aarch64-apple-darwin")
+          (t ""))))
 
-;; C11 driver part 3: multi-step cached HBM training + TBE fwd + Adagrad + eviction FP64 parity.
-(def- c-driver-p3 () -> str
-  (cat
-    "static int test_adagrad_e2e_parity(const char *dir, uint32_t D, size_t misalign) {\n"
-    "  uint32_t cslots = 16, M = 6;\n"
-    "  CUmodule ma, ms, mg; CUfunction fa, fs, fg;\n"
-    "  load_k(dir, \"alien_emb_cache_adagrad_update_f32\", &ma, &fa);\n"
-    "  load_k(dir, \"alien_emb_cache_scatter_f32\", &ms, &fs);\n"
-    "  load_k(dir, \"alien_emb_cache_gather_f32\", &mg, &fg);\n"
-    "  uint32_t slots[6] = {15, 2, 9, 0, 11, 7};\n"
-    "  size_t cbytes = (size_t)cslots * D * 4u, mbytes = (size_t)M * D * 4u;\n"
-    "  float *h_w = (float*)calloc(cslots * D, 4u), *h_st = (float*)calloc(cslots * D, 4u);\n"
-    "  float *h_g = (float*)malloc(mbytes), *h_out_w = (float*)malloc(mbytes), *h_out_st = (float*)malloc(mbytes);\n"
-    "  uint32_t *h_dirty = (uint32_t*)calloc(cslots, 4u);\n"
-    "  for (uint32_t r = 0; r < cslots; ++r) for (uint32_t c = 0; c < D; ++c) {\n"
-    "    h_w[r * D + c] = 0.25f * sinf((float)(r * 31 + c + 1));\n"
-    "    h_st[r * D + c] = 0.01f * (float)((r + c) % 5);\n  }\n"
-    "  for (uint32_t r = 0; r < M; ++r) for (uint32_t c = 0; c < D; ++c)\n"
-    "    h_g[r * D + c] = 0.1f * cosf((float)(r * 17 + c + 3));\n"
-    "  CUdeviceptr dw_b, dst_b, dg_b, dsl, ddir, dow, dost;\n"
-    "  p_cuMemAlloc(&dw_b, cbytes + misalign); p_cuMemAlloc(&dst_b, cbytes + misalign);\n"
-    "  p_cuMemAlloc(&dg_b, mbytes + misalign); p_cuMemAlloc(&dsl, (size_t)M * 4u);\n"
-    "  p_cuMemAlloc(&ddir, (size_t)cslots * 4u); p_cuMemAlloc(&dow, mbytes); p_cuMemAlloc(&dost, mbytes);\n"
-    "  CUdeviceptr dw = dw_b + misalign, dst = dst_b + misalign, dg = dg_b + misalign;\n"
-    "  p_cuMemcpyHtoD(dw, h_w, cbytes); p_cuMemcpyHtoD(dst, h_st, cbytes);\n"
-    "  p_cuMemcpyHtoD(dg, h_g, mbytes); p_cuMemcpyHtoD(dsl, slots, (size_t)M * 4u);\n"
-    "  p_cuMemcpyHtoD(ddir, h_dirty, (size_t)cslots * 4u);\n"
-    "  uint64_t mlen = (uint64_t)M, glen = (uint64_t)M * D, clen = (uint64_t)cslots * D, dlen = (uint64_t)cslots;\n"
-    "  uint32_t lr_bits = 0x3c23d70au, eps_bits = 0x322bcc77u;\n"
-    "  void *aa[] = {&dsl,&mlen,&dg,&glen,&dw,&clen,&dst,&clen,&ddir,&dlen,&M,&cslots,&D,&lr_bits,&eps_bits};\n"
-    "  if (p_cuLaunchKernel(fa, M, 1, 1, 256, 1, 1, 0, NULL, aa, NULL) != 0 || p_cuCtxSynchronize() != 0) return 1;\n"
-    "  void *gw[] = {&dw,&clen,&dsl,&mlen,&dow,&glen,&M,&cslots,&D};\n"
-    "  void *gs[] = {&dst,&clen,&dsl,&mlen,&dost,&glen,&M,&cslots,&D};\n"
-    "  if (p_cuLaunchKernel(fg, M, 1, 1, 256, 1, 1, 0, NULL, gw, NULL) != 0) return 2;\n"
-    "  if (p_cuLaunchKernel(fg, M, 1, 1, 256, 1, 1, 0, NULL, gs, NULL) != 0 || p_cuCtxSynchronize() != 0) return 3;\n"
-    "  p_cuMemcpyDtoH(h_out_w, dow, mbytes); p_cuMemcpyDtoH(h_out_st, dost, mbytes);\n"
-    "  p_cuMemcpyDtoH(h_dirty, ddir, (size_t)cslots * 4u);\n"
-    "  double max_err = 0.0; int dirty_bad = 0;\n"
-    "  float lr = 0.01f, eps = 1e-8f;\n"
-    "  for (uint32_t r = 0; r < M; ++r) {\n"
-    "    uint32_t sl = slots[r]; if (h_dirty[sl] != 1u) dirty_bad = 1;\n"
-    "    for (uint32_t c = 0; c < D; ++c) {\n"
-    "      double g = h_g[r*D+c], m0 = h_st[sl*D+c], w0 = h_w[sl*D+c];\n"
-    "      double m1 = m0 + g * g, w1 = w0 - ((double)lr) * (g / (sqrt(m1) + (double)eps));\n"
-    "      double ew = fabs((double)h_out_w[r*D+c] - w1), em = fabs((double)h_out_st[r*D+c] - m1);\n"
-    "      if (ew > max_err) max_err = ew; if (em > max_err) max_err = em;\n    }\n  }\n"
-    "  p_cuMemFree(dw_b); p_cuMemFree(dst_b); p_cuMemFree(dg_b); p_cuMemFree(dsl);\n"
-    "  p_cuMemFree(ddir); p_cuMemFree(dow); p_cuMemFree(dost);\n"
-    "  p_cuModuleUnload(ma); p_cuModuleUnload(ms); p_cuModuleUnload(mg);\n"
-    "  free(h_w); free(h_st); free(h_g); free(h_out_w); free(h_out_st); free(h_dirty);\n"
-    "  return (dirty_bad || max_err > 1e-6) ? 4 : 0;\n}\n"))
-
-;; C11 driver part 4: fresh-process 719 trap matrix + main entrypoint.
-(def- c-driver-p4 () -> str
-  (cat
-    "static int exec_trap_mode(const char *dir, int mode) {\n"
-    "  CUdevice dev; CUcontext ctx;\n"
-    "  if (!load_cuda() || p_cuInit(0) != 0 || p_cuDeviceGet(&dev, 0) != 0 || p_cuCtxCreate(&ctx, 0, dev) != 0) return 90;\n"
-    "  CUmodule m; CUfunction fn;\n"
-    "  const char *knm = (mode >= 12) ? \"alien_emb_cache_adagrad_update_f32\" : (mode >= 9 ? \"alien_emb_cache_gather_f16\" : \"alien_emb_cache_scatter_f32\");\n"
-    "  load_k(dir, knm, &m, &fn);\n"
-    "  uint32_t M = 2, cs = 4, D = 8, gx = 2, bx = 256, slots[2] = {0, 3};\n"
-    "  uint64_t slen = 16, klen = 2, clen = 32, dlen = 4;\n"
-    "  uint32_t lr_b = 0x3c23d70au, eps_b = 0x322bcc77u;\n"
-    "  CUdeviceptr d0, d1, d2, d3, d4;\n"
-    "  p_cuMemAlloc(&d0, 256); p_cuMemAlloc(&d1, 256); p_cuMemAlloc(&d2, 256); p_cuMemAlloc(&d3, 256); p_cuMemAlloc(&d4, 256);\n"
-    "  if (mode == 1) slots[1] = 4;\n"
-    "  p_cuMemcpyHtoD(d1, slots, 8);\n"
-    "  if (mode == 2) D = 0;\n"
-    "  if (mode == 3) D = 65537;\n"
-    "  if (mode == 4) D = 0xffffffffu;\n"
-    "  if (mode == 5) M = 16777217u;\n"
-    "  if (mode == 6) clen = 31;\n"
-    "  if (mode == 7) gx = 3;\n"
-    "  if (mode == 8) bx = 128;\n"
-    "  if (mode == 10) d0 += 1;\n"
-    "  if (mode == 11) { slots[0] = 99; p_cuMemcpyHtoD(d1, slots, 8); }\n"
-    "  if (mode == 13) lr_b = 0xbf800000u;\n"
-    "  if (mode == 14) eps_b = 0x00000000u;\n"
-    "  if (mode == 15) dlen = 3;\n"
-    "  if (mode == 16) lr_b = 0x7f800000u;\n"
-    "  if (mode == 17) eps_b = 0x7f800000u;\n"
-    "  if (mode == 18) d0 = 0;\n"
-    "  if (mode == 19) d4 = 0;\n"
-    "  if (mode == 20) { M = 5; gx = 5; slen = 40; klen = 5; }\n"
-    "  CUresult r;\n"
-    "  if (mode >= 12) {\n"
-    "    void *a[] = {&d1,&klen,&d0,&slen,&d2,&clen,&d3,&clen,&d4,&dlen,&M,&cs,&D,&lr_b,&eps_b};\n"
-    "    r = p_cuLaunchKernel(fn, gx, 1, 1, bx, 1, 1, 0, NULL, a, NULL);\n"
-    "  } else {\n"
-    "    void *a[] = {&d0,&slen,&d1,&klen,&d2,&clen,&M,&cs,&D};\n"
-    "    if (mode >= 9) { a[0]=&d2; a[1]=&clen; a[4]=&d0; a[5]=&slen; }\n"
-    "    r = p_cuLaunchKernel(fn, gx, 1, 1, bx, 1, 1, 0, NULL, a, NULL);\n"
-    "  }\n"
-    "  if (r == 0) r = p_cuCtxSynchronize();\n"
-    "  return r == 0 ? 0 : (r == 719 ? 19 : 50);\n}\n"
-    "static int run_trap_child(const char *self, const char *dir, int mode) {\n"
-    "  pid_t pid = fork();\n"
-    "  if (pid == 0) {\n"
-    "    char mbuf[16]; snprintf(mbuf, sizeof(mbuf), \"%d\", mode);\n"
-    "    execl(self, self, dir, \"--trap\", mbuf, (char*)NULL); _exit(91);\n  }\n"
-    "  int st = 0; waitpid(pid, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : 99;\n}\n"
-    "int main(int argc, char **argv) {\n"
-    "  const char *dir = argv[1];\n"
-    "  if (argc > 3 && strcmp(argv[2], \"--trap\") == 0) return exec_trap_mode(dir, atoi(argv[3]));\n"
-    "  int san = (argc > 2 && strcmp(argv[2], \"--sanitize\") == 0);\n"
-    "  if (!load_cuda()) { printf(\"[SKIP] gpu_cr19_emb_cache: libcuda not found\\n\"); return 77; }\n"
-    "  int cnt = 0; if (p_cuInit(0) != 0 || p_cuDeviceGetCount(&cnt) != 0 || cnt <= 0) {\n"
-    "    printf(\"[SKIP] gpu_cr19_emb_cache: no CUDA GPU\\n\"); return 77; }\n"
-    "  CUdevice dev; CUcontext ctx; p_cuDeviceGet(&dev, 0); p_cuCtxCreate(&ctx, 0, dev);\n"
-    "  uint32_t dims[6] = {1, 13, 37, 64, 128, 130};\n"
-    "  for (int i = 0; i < 6; ++i) {\n"
-    "    if (test_scatter_gather_dt(dir, \"f32\", 4, dims[i], 0) != 0) return 10;\n"
-    "    if (test_scatter_gather_dt(dir, \"f32\", 4, dims[i], 4) != 0) return 11;\n"
-    "    if (test_scatter_gather_dt(dir, \"bf16\", 2, dims[i], 0) != 0) return 12;\n"
-    "    if (test_scatter_gather_dt(dir, \"bf16\", 2, dims[i], 2) != 0) return 13;\n"
-    "    if (test_scatter_gather_dt(dir, \"f16\", 2, dims[i], 0) != 0) return 14;\n"
-    "    if (test_scatter_gather_dt(dir, \"f16\", 2, dims[i], 2) != 0) return 15;\n"
-    "    if (test_adagrad_e2e_parity(dir, dims[i], 0) != 0) return 16;\n"
-    "    if (test_adagrad_e2e_parity(dir, dims[i], 4) != 0) return 17;\n  }\n"
-    "  p_cuCtxDestroy(ctx);\n"
-    "  if (!san) {\n"
-    "    int ok_modes[3] = {0, 9, 12};\n"
-    "    for (int i = 0; i < 3; ++i) if (run_trap_child(argv[0], dir, ok_modes[i]) != 0) return 20 + i;\n"
-    "    int trap_modes[18] = {1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20};\n"
-    "    for (int i = 0; i < 18; ++i) if (run_trap_child(argv[0], dir, trap_modes[i]) != 19) return 30 + i;\n"
-    "    printf(\"[OK] gpu_cr19_emb_cache_parity_traps (f32/bf16/f16 scatter+gather+adagrad x 6 dims x aligned/+2B/+4B + 18x 719 traps + 3x OK)\\n\");\n  }\n"
-    "  return 0;\n}\n"))
+;; Compiles the GPU driver for target and links it with cc as dir/cr19_emb_cache_drv. Returns that path.
+(def- build-gpu-driver! ((cc str) (target str) (dir str)) -> str (!exec !try)
+  (let* ((bpath (cat dir "/cr19_emb_cache_drv")) (obj (cat bpath ".o"))
+         (ra (sh/exec-cmd (list "build/alien" "--target" target "-O2" "--lib-dir" "lib" "--file" (gpu-driver-src)
+                                "--out-obj" obj) ""))
+         (_a (check (cat "compile gpu_driver.aln: " (at ra 1) (at ra 2)) (fx= (at ra 0) 0)))
+         (rl (sh/exec-cmd (list cc "-O2" obj "-o" bpath "-ldl" "-lm") "")))
+    (check (cat "link gpu_driver: " (at rl 2)) (fx= (at rl 0) 0))
+    bpath))
 
 ;; Writes all PTX kernel files into dir.
 (def- write-klist! ((dir str) (ks (list ec/EmbCacheKSpec))) -> bool (!fs !try)
@@ -971,33 +785,34 @@
 ;; Compiles and executes the live GPU 3 parity/traps driver + optional compute-sanitizer.
 (def- gate-gpu-driver! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((cc (mh/find-cc))
+         (target (driver-target))
+         (why (cond ((equal cc "") "no C compiler found to link the driver")
+                    ((equal target "") "no Alien target for this host")
+                    (t "")))
          (cs (mh/find-cuda-tool "compute-sanitizer")))
-    (if (equal cc "")
-      (if (mh/cuda-required-p) (error "m13_cr19_emb_cache_test: no C compiler found")
-        (progn (print "[SKIP] gpu_cr19_emb_cache: C compiler not found") nil))
+    (if (not (equal why ""))
+      (if (mh/cuda-required-p) (error (cat "m13_cr19_emb_cache_test: " why))
+        (progn (print (cat "[SKIP] gpu_cr19_emb_cache: " why)) nil))
       (let* ((_wk (write-klist! dir (ec/emb-cache-all-kernels-for "sm_80")))
-             (cpath (cat dir "/cr19_emb_cache_drv.c"))
-             (bpath (cat dir "/cr19_emb_cache_drv"))
-             (_wc (write-file cpath (cat (c-driver-p1) "\n" (c-driver-p2) "\n" (c-driver-p3) "\n" (c-driver-p4) "\n"))))
-        (let ((rc (sh/exec-cmd (list cc "-std=c11" "-O2" cpath "-o" bpath "-ldl" "-lm") "")))
-          (check (cat "cc driver: " (at rc 2)) (fx= (at rc 0) 0)))
-        (let* ((rr (sh/exec-cmd (list bpath dir) "")) (code (at rr 0)))
-          (print (at rr 1))
-          (cond
-            ((fx= code 77)
-             (if (mh/cuda-required-p) (error "m13_cr19_emb_cache_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU available")
-               nil))
-            (t
-             (check (cat "driver parity+traps (exit=" (str code) "): " (at rr 2)) (fx= code 0))
-             (cond
-               ((not (sanitize-enabled-p))
-                (print "[SKIP] cr19_emb_cache_sanitizer: set ALIEN_CR19_SANITIZE=1 to run compute-sanitizer"))
-               ((equal cs "")
-                (print "[SKIP] cr19_emb_cache_sanitizer: compute-sanitizer not found"))
-               (t
-                (mh/run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck" "synccheck"))
-                (print "[OK] cr19_emb_cache_sanitizer (memcheck=0, racecheck --detect-level info=0, initcheck=0, synccheck=0)")))
-             t)))))))
+             (bpath (build-gpu-driver! cc target dir))
+             (rr (sh/exec-cmd (list bpath dir) ""))
+             (code (at rr 0)))
+        (print (at rr 1))
+        (cond
+          ((fx= code 77)
+           (if (mh/cuda-required-p) (error "m13_cr19_emb_cache_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU available")
+             nil))
+          (t
+           (check (cat "driver parity+traps (exit=" (str code) "): " (at rr 2)) (fx= code 0))
+           (cond
+             ((not (sanitize-enabled-p))
+              (print "[SKIP] cr19_emb_cache_sanitizer: set ALIEN_CR19_SANITIZE=1 to run compute-sanitizer"))
+             ((equal cs "")
+              (print "[SKIP] cr19_emb_cache_sanitizer: compute-sanitizer not found"))
+             (t
+              (mh/run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck" "synccheck"))
+              (print "[OK] cr19_emb_cache_sanitizer (memcheck=0, racecheck --detect-level info=0, initcheck=0, synccheck=0)")))
+           t))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2b: Daemon PLAN_CREATE A/B/A CUDA-Graph Replay & active_handles == 0
