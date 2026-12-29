@@ -82,12 +82,13 @@
                             (113 (exact-gate f)) (:status (check-headers f)) (122 (check-copy f 0)))))
       (release-fixture f 0) rc)))
 
-;; Every target runs the same checks in the same order from one seed.
+;; Pin the wire header query before running any fixtures that assume its size.
 (def- reconcile-run () -> i64 !ffi
-  (let ((rng (alloc 4)))
-    (ffi-write-i32 rng 0 3389482314)
-    (let ((rc (check-ambs rng)))
-      (release rng) rc)))
+  (if (not (fx= (gate-storage 0 0 0 3) 28)) 129
+    (let ((rng (alloc 4)))
+      (ffi-write-i32 rng 0 3389482314)
+      (let ((rc (check-ambs rng)))
+        (release rng) rc))))
 
 (export-c "run" reconcile-run () -> i32)
 

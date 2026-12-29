@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Touch's Android JNI bridge asks Typed Alien-S for AMBS gate storage and the chunk header size. The reconcile suite
+  compares the remaining C audit records field for field against the leaf on 64-bit targets and Wasm32.
+
 - The iOS leaf XCFramework now stages Typed Alien-S compiler declarations alongside its source-build C boundary.
   The staged core and iOS headers can be included together in either order. The public UIKit and reconciler headers are unchanged.
 - **Per-module compiler build:** Declare the AArch64 ACR object writers' `!try` effects so `compiler-fast` can compile them.

@@ -22,17 +22,19 @@
             (vec h "uint32_t match; " "uint16_t match; " "AmTNode.match is not node.link")
             (vec c "order, list, listed, at" "list, order, listed, at" "AmRec.order is not rec.order")
             (vec c "listed, at, end, sink;" "listed, at, end, sink, more;" "AmRec")
-            (vec ambs "uint8_t  aborted;\n    uint8_t  full_reset;" "uint8_t  full_reset;\n    uint8_t  aborted;"
+            (vec ambs "dst_cap, dst_used, view_epoch" "view_epoch, dst_used, dst_cap"
+                 "AmAmbpStreamReader.dst_cap is not ambsreader.dst_cap")
+            (vec ambs "aborted, full_reset" "full_reset, aborted"
                  "AmAmbpStreamReader.full_reset is not ambsreader.full_reset")
-            (vec ambs "applied_epoch;\n    uint32_t           applied_seq;"
-                 "applied_seq;\n    uint32_t           applied_epoch;"
+            (vec ambs "applied_epoch, applied_seq" "applied_seq, applied_epoch"
                  "AmAmbsHostGate.applied_epoch is not ambsgate.applied_epoch"))))
 
   ;; Exercise field offsets, signedness, and field count independently, including unused LP64 tail padding.
   (def stream-layout-faults () -> (list (tuple str str str))
-    (list (vec "(aborted u8) (full_reset u8)" "(full_reset u8) (aborted u8)" "AmAmbpStreamReader.aborted")
-          (vec "(applied_seq u32)" "(applied_seq i32)" "AmAmbsHostGate.applied_seq")
-          (vec "(full_reset u8))" "(full_reset u8) (extra u8))" "AMBS leaf field lacks a pin")))
+    (list (vec "(aborted u8) (full_reset u8)" "(full_reset u8) (aborted u8)"
+               "AmAmbpStreamReader.aborted is not ambsreader.aborted")
+          (vec "(applied_seq u32)" "(applied_seq i32)" "AmAmbsHostGate.applied_seq is not ambsgate.applied_seq")
+          (vec "(full_reset u8))" "(full_reset u8) (extra u8))" "AmAmbpStreamReader")))
 
   ;; Each malformed AMBP input violates just one check; exact exit codes identify the missing guard.
   (def ambs-header-mutants () -> (list (tuple i64 str str))
@@ -443,7 +445,7 @@
   ;; Header, admission, reader and abort rules of the stream's admit-chunk leaf.
   (def ambs-feed-mutants () -> (list (tuple i64 str str))
     (list (mu 50 "(if (slice-null? s) (return -1))" "(if (slice-null? s) (return 0))")
-          (mu 51 "(>= (len c) 28)" "(>= (len c) 29)")
+          (mu 51 "(>= (len c) (sizeof AmbsChunkHeader))" "(>= (len c) 29)")
           (mu 51 "0x000253424d410000" "0x000253424d400000")
           (mu 51 "0x000253424d410000" "0x000353424d410000")
           (mu 51 "(shl head 16)" "(shl (shr head 1) 17)")
@@ -459,8 +461,8 @@
           (mu 52 "(if (= idx 0) 1 0))" "0)")
           (mu 88 "(<= (load-u32 c 20) 65536)" "(<= (load-u32 c 20) 65537)")
           (mu 52 "(<= (load-u32 c 20) 65536)" "(< (load-u32 c 20) 65536)")
-          (mu 66 "(= (load-u32 c 24) (- (len c) 28))" "(<= (load-u32 c 24) (- (len c) 28))")
-          (mu 67 "(= (load-u32 c 24) (- (len c) 28))" "(>= (load-u32 c 24) (- (len c) 28))")
+          (mu 66 "(= (load-u32 c 24) (- (len c) (sizeof AmbsChunkHeader)))" "(<= (load-u32 c 24) (- (len c) (sizeof AmbsChunkHeader)))")
+          (mu 67 "(= (load-u32 c 24) (- (len c) (sizeof AmbsChunkHeader)))" "(>= (load-u32 c 24) (- (len c) (sizeof AmbsChunkHeader)))")
           (mu 87 "(if (u> order 1) (return -29))" "(if (u> order 2) (return -29))")
           (mu 85 "(if (u> order 1) (return -29))" "(if (> order 1) (return -29))")
           (mu 86 "(if (u> order 1) (return -29))" "(if (!= order 0) (return -29))")

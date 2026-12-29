@@ -13,14 +13,15 @@
 (import sh :as sh)
 (import str :as s)
 (import reconcile_cases.support :only (run))
-(import reconcile_cases.checks :only (suite))
+(import reconcile_cases.checks :only (suite abi-only))
 (import reconcile_cases.mutants :only (fixtures mutants faults))
 
-;; The only accepted argument is `--strict`.
-(def- strict-arg ((args (list str))) -> bool
-  (cond ((null args) nil)
-        ((and (equal (car args) "--strict") (null (cdr args))) t)
-        (t (error "usage: test_reconcile_leaf_s.aln [--strict]"))))
+;; A targeted ABI run uses the same gate as the full suite and needs no runtime for the chosen target.
+(def- abi-target ((args (list str))) -> str
+  (cond ((null args) "")
+        ((and (= (len args) 1) (equal (car args) "--strict")) "")
+        ((and (= (len args) 2) (equal (car args) "--abi-only") (not (equal (nth 1 args) ""))) (nth 1 args))
+        (t (error "usage: test_reconcile_leaf_s.aln [--strict | --abi-only TARGET]"))))
 
 ;; Native Alien-S target for this host OS and architecture, or "" when there is none.
 (def- host-target ((os str) (arch str)) -> str
@@ -31,7 +32,8 @@
 
 ;; Optional checks may skip; `--strict` turns any skip into a failure.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
-  (let* ((strict (strict-arg (cdr (sys-argv))))
+  (let* ((args (cdr (sys-argv)))
+         (abi (abi-target args))
          (cc (ch/cc-command))
          (san-override (ch/compiler-command "ALIEN_ML_SAN_CC" nil))
          (san-cc (or san-override (ch/ubsan-cc-command)))
@@ -41,13 +43,19 @@
                    san-override
                    (ch/compiler-command "" (list "clang"))))
          (target (host-target (s/trim (run (list "uname" "-s") 0)) (s/trim (run (list "uname" "-m") 0)))))
-    (fixtures)
-    (let ((skips (sh/with-temp-dir "touch-reconcile-leaf"
-                   (lambda (dir) -> i64
-                     (let ((o2 (suite cc san-cc clang "-O2" (cat dir "/o2") target))
-                           (os (suite cc san-cc clang "-Os" (cat dir "/os") target)))
-                       (+ o2 os (faults clang (cat dir "/o2")) (mutants cc clang target (cat dir "/o2"))))))))
-      (cond
-        ((= skips 0) (progn (print "[PASS] test_reconcile_leaf_s: PASSED") 0))
-        (strict (error (cat "--strict: " (str skips) " optional checks skipped")))
-        (t (progn (print (cat "[PASS] test_reconcile_leaf_s: PASSED-WITH-SKIPS (" (str skips) ")")) 0))))))
+    (sh/with-temp-dir "touch-reconcile-leaf"
+      (lambda (dir) -> i64
+        (if (not (equal abi "")) (abi-only clang dir abi)
+          (full-suite cc san-cc clang dir target (not (null args))))))))
+
+;; Optional checks may skip, but a certification run must exercise every one.
+(def- full-suite ((cc (list str)) (san-cc (list str)) (clang (list str)) (dir str) (target str) (strict bool))
+  -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (fixtures)
+  (let* ((o2 (cat dir "/o2")) (os (cat dir "/os"))
+         (skips (+ (suite cc san-cc clang "-O2" o2 target) (suite cc san-cc clang "-Os" os target)
+                   (faults clang o2) (mutants cc clang target o2))))
+    (cond
+      ((= skips 0) (progn (print "[PASS] test_reconcile_leaf_s: PASSED") 0))
+      (strict (error (cat "--strict: " (str skips) " optional checks skipped")))
+      (t (progn (print (cat "[PASS] test_reconcile_leaf_s: PASSED-WITH-SKIPS (" (str skips) ")")) 0)))))

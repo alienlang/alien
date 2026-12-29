@@ -69,13 +69,27 @@
       (and (copy-row r p wire -1 n) (copy-row r p wire 0 n) (copy-row r p wire 1 n)
            (copy-row r p wire 48 n) (check-copy f (fx+ n 1))))))
 
+;; Opaque native hosts attach only buffer fields, preserving watermarks and reader state on both pointer widths.
+(def- opaque-storage ((f i64) (a i64)) -> bool !ffi
+  (let ((b (buf f (f-gate-b))) (dst (buf f (f-body-a))))
+    (and (fx= (gate-storage 0 0 0 0) (gate-size))
+         (fx= (gate-storage 0 0 0 1) 0) (fx= (gate-storage 0 0 0 2) 0)
+         (progn (scrub a (gate-size) 165) (copy-bytes b a 0 (gate-size)) (gate-storage a dst 17 1)
+                (put-address b (rd-dst) dst) (put-address b (gate-dst) dst)
+                (ffi-write-i32 b (rd-dst_cap) 17) (ffi-write-i32 b (gate-dst_cap) 17)
+                (and (same-bytes a b (gate-size))
+                     (progn (gate-storage a 0 1 1) (same-bytes a b (gate-size)))
+                     (progn (gate-storage a dst 19 4) (same-bytes a b (gate-size)))
+                     (fx= (gate-storage a 0 0 2) (ffi-read-u32 a (rd-dst_used))))))))
+
 ;; Nulls and optional out-parameters, including a valid call with no output slots.
 (def- initial-gate ((f i64) (a i64) (wire i64)) -> bool !ffi
   (and (fx= (gate-init 0 (buf f (f-body-a)) 1) -1) (fx= (gate-init a 0 1) -1) (new-gate f 64)
        (progn (gate-abort 0) (whole f 0 0 0 0 0 0)
               (and (fx= (gate-feed 0 wire 48 0 0 0 0) -1) (fx= (gate-admit 0 (fx+ wire 28) 20 0 0) -1)
                    (fx= (gate-commit-stream 0 1 1) -1) (fx= (gate-commit-direct 0 1 1) -1)
-                   (fx= (gate-admit a wire 20 0 0) -1) (fx= (gate-admit a (fx+ wire 28) 20 0 0) 0) (same-gate f)))))
+                   (fx= (gate-admit a wire 20 0 0) -1) (fx= (gate-admit a (fx+ wire 28) 20 0 0) 0) (same-gate f)
+                   (opaque-storage f a) (new-gate f 64)))))
 
 ;; Aliased outputs retain the id because the bridge stores patch length before epoch and seq.
 (def- aliases ((f i64) (epoch-alias bool)) -> bool !ffi

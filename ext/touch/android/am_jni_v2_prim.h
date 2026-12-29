@@ -58,15 +58,14 @@ JNI_FN(nativeAnimTick)(JNIEnv *env, jclass c, jlong h, jint dt, jintArray out_r)
 }
 JNI_FN(nativeSheetAnchor)(JNIEnv *e, jclass c, jint d, jint vp, jint kb, jint pk, jint tp) { (void)e; (void)c; return (jint)am_prim_sheet_anchor(d, vp, kb, pk, tp); }
 
-static AmAmbsHostGate *jni_ensure_ambs_gate(uint32_t idx, bool need_buf) {
+static uint8_t *jni_ensure_ambs_gate(uint32_t idx, bool need_buf) {
   if (!g_slots[idx].ambs_gate) {
-    AmAmbsHostGate *g = (AmAmbsHostGate *)calloc(1U, sizeof(AmAmbsHostGate)); if (!g) return NULL;
+    uint8_t *g = (uint8_t *)calloc(1U, am_ambs_gate_storage(NULL, NULL, 0U, AM_AMBS_STORAGE_SIZE)); if (!g) return NULL;
     am_ambs_gate_init(g, NULL, 0U); g_slots[idx].ambs_gate = g;
   }
   if (need_buf && !g_slots[idx].ambs_buf) {
     uint8_t *b = (uint8_t *)calloc(1U, 65536U); if (!b) return NULL;
-    g_slots[idx].ambs_buf = b; g_slots[idx].ambs_gate->dst = g_slots[idx].ambs_gate->reader.dst = b;
-    g_slots[idx].ambs_gate->dst_cap = g_slots[idx].ambs_gate->reader.dst_cap = 65536U;
+    g_slots[idx].ambs_buf = b; am_ambs_gate_storage(g_slots[idx].ambs_gate, b, 65536U, AM_AMBS_STORAGE_ATTACH);
   }
   return g_slots[idx].ambs_gate;
 }
@@ -76,7 +75,7 @@ JNI_FN(nativeAmbsAdmitDirect)(JNIEnv *env, jclass c, jlong h, jbyteArray ambp, j
   if (len < (jsize)AM_AMBP_HDR_SIZE) { slot_release(idx); return (jint)AM_ERR_INVALID; }
   (*env)->GetByteArrayRegion(env, ambp, 0, (jsize)AM_AMBP_HDR_SIZE, hb);
   if (jni_pending(env)) { slot_release(idx); return (jint)AM_ERR_INVALID; }
-  AmAmbsHostGate *g = jni_ensure_ambs_gate(idx, false); uint32_t ep = 0U, sq = 0U;
+  uint8_t *g = jni_ensure_ambs_gate(idx, false); uint32_t ep = 0U, sq = 0U;
   rc = g ? am_ambs_gate_admit_direct(g, (const uint8_t *)hb, (size_t)len, &ep, &sq) : AM_ERR_OOM;
   if (rc == AM_OK && oes && !jni_write_long_pair(env, oes, ep, sq)) rc = AM_ERR_INVALID;
   slot_release(idx); return (jint)rc;
@@ -84,7 +83,7 @@ JNI_FN(nativeAmbsAdmitDirect)(JNIEnv *env, jclass c, jlong h, jbyteArray ambp, j
 static jint jni_ambs_commit_common(jlong h, jlong ep, jlong sq, bool is_ambs) {
   if (!am_jni_s_check_args(2, ep, sq, 0, 0)) return (jint)AM_ERR_INVALID;
   int rc, idx = claim_index(h); if (idx < 0) return idx;
-  AmAmbsHostGate *g = is_ambs ? g_slots[idx].ambs_gate : jni_ensure_ambs_gate(idx, false);
+  uint8_t *g = is_ambs ? g_slots[idx].ambs_gate : jni_ensure_ambs_gate(idx, false);
   rc = is_ambs ? (g ? am_ambs_gate_commit_ambs(g, (uint32_t)ep, (uint32_t)sq) : AM_ERR_INVALID)
                : (g ? am_ambs_gate_commit_direct(g, (uint32_t)ep, (uint32_t)sq) : AM_ERR_OOM);
   slot_release(idx); return (jint)rc;
@@ -94,9 +93,10 @@ JNI_FN(nativeAmbsCommitCompleted)(JNIEnv *e, jclass c, jlong h, jlong ep, jlong 
 JNI_FN(nativeAmbsFeedChunk)(JNIEnv *env, jclass c, jlong h, jbyteArray ch, jlongArray oes) {
   (void)c; int rc, idx = claim_index(h); if (idx < 0) return idx;
   uint8_t *tmp = NULL; size_t len = 0U;
-  rc = copy_in_bytes_slice(env, ch, 0, AM_COPY_CHUNK, 65536U + AM_AMBS_HDR_SIZE, NULL, 0U, &tmp, &len);
+  uint32_t max = 65536U + (uint32_t)am_ambs_gate_storage(NULL, NULL, 0U, AM_AMBS_CHUNK_HEADER_SIZE);
+  rc = copy_in_bytes_slice(env, ch, 0, AM_COPY_CHUNK, max, NULL, 0U, &tmp, &len);
   if (rc == AM_OK) {
-    AmAmbsHostGate *g = jni_ensure_ambs_gate(idx, true); const uint8_t *bp = NULL; uint32_t bl = 0U, ep = 0U, sq = 0U;
+    uint8_t *g = jni_ensure_ambs_gate(idx, true); const uint8_t *bp = NULL; uint32_t bl = 0U, ep = 0U, sq = 0U;
     rc = g ? am_ambs_gate_feed_chunk(g, tmp, (uint32_t)len, &bp, &bl, &ep, &sq) : AM_ERR_OOM;
     if (rc == AM_OK && oes && !jni_write_long_pair(env, oes, ep, sq)) rc = AM_ERR_INVALID;
   }
@@ -104,9 +104,9 @@ JNI_FN(nativeAmbsFeedChunk)(JNIEnv *env, jclass c, jlong h, jbyteArray ch, jlong
 }
 JNI_FN_T(jbyteArray, nativeAmbsTakeCompleted)(JNIEnv *env, jclass c, jlong h) {
   (void)c; int idx = claim_index(h); if (idx < 0) return NULL;
-  AmAmbsHostGate *g = g_slots[idx].ambs_gate;
-  jbyteArray out = g && am_ambs_reader_is_complete(&g->reader)
-      ? copy_out_bytes(env, g->dst, g->reader.dst_used, 65536U, NULL, NULL) : NULL;
+  uint8_t *g = g_slots[idx].ambs_gate;
+  jbyteArray out = g && am_ambs_reader_is_complete(g)
+      ? copy_out_bytes(env, g_slots[idx].ambs_buf, am_ambs_gate_storage(g, NULL, 0U, AM_AMBS_STORAGE_USED), 65536U, NULL, NULL) : NULL;
   slot_release(idx); return out;
 }
 JNI_FN_T(void, nativeAmbsAbortInflight)(JNIEnv *e, jclass c, jlong h) {

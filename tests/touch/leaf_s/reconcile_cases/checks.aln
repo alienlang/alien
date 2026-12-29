@@ -7,9 +7,9 @@
   (import valgrind_support :as vgs)
   (import str :as s)
   (import leaf_obj_audit :as oa)
-  (import reconcile_cases.support :only (source stream-source run flags records stream-pins codec gc-flag stream skip linker))
+  (import reconcile_cases.support :only (source stream-source run flags triple records stream-records codec gc-flag stream skip linker))
   (import reconcile_cases.abi :only (layouts drift fixture-abi))
-  (export suite)
+  (export suite abi-only)
 
   ;; Compile the leaf, the recorded cases and replay.als with the files in `more` as one module without C. The verifier
   ;; can't bound the offsets into the static slab, but checks the production objects in `audit`. Returns the object.
@@ -25,9 +25,26 @@
   ;; The layouts of all records for a target, once every field of the runtime agrees with that of the leaf.
   (def- target-abi ((clang (list str)) (dir str) (tgt str)) -> (map str (tuple i64 str)) (!exec !fs-ro)
     (let* ((h (cat dir "/am_reconcile_leaf_s_" tgt ".h")) (stream-h (cat dir "/am_ambp_stream_" tgt ".h"))
-           (abi (layouts (run (records clang tgt "ext/touch/core" h stream-h) 0)))
+           (core "ext/touch/core")
+           (abi (layouts (cat (run (records clang tgt core h) 0) "\n" (run (stream-records clang tgt core stream-h) 0))))
            (bad (drift abi (cat (read-file h) (read-file stream-h)) tgt)))
       (if (null bad) abi (error (cat "reconcile records on " tgt ": " (s/join-nonempty bad ", "))))))
+
+  ;; Rebuild the same headers used by the full suite for a single-target ABI diagnosis.
+  (def abi-only ((clang (list str)) (dir str) (tgt str)) -> i64 (!io !exec !fs-ro)
+    (if (null clang) (error "reconcile --abi-only requires clang"))
+    (triple tgt)
+    (emit-abi dir tgt (source) "am_reconcile_leaf_s")
+    (emit-abi dir tgt (stream-source) "am_ambp_stream")
+    (target-abi clang dir tgt)
+    (print (cat "[PASS] reconcile records on " tgt ": every field of 5 C and Alien-S records"))
+    0)
+
+  ;; Object and header flags match the main -O2 audit.
+  (def- emit-abi ((dir str) (tgt str) (src str) (name str)) -> str !exec
+    (let ((stem (cat dir "/" name "_" tgt)))
+      (run (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir" "--emit-struct-defs"
+                 "--emit-header" (cat stem ".h") "--file" src "--out-obj" (cat stem ".o")) 0)))
 
   ;; Append the fixture files in order.
   (def- fixture-parts ((parts (list str))) -> str !fs-ro
@@ -100,7 +117,7 @@
            (ambs (audit-object dir opt (stream-source) "am_ambp_stream" "am_ambs_"
                               (list "am_ambs_reader_init" "am_ambs_reader_feed" "am_ambs_reader_is_complete"
                                     "am_ambs_gate_init" "am_ambs_gate_admit_direct" "am_ambs_gate_commit_direct"
-                                    "am_ambs_gate_abort_inflight" "am_ambs_gate_feed_chunk" "am_ambs_gate_commit_ambs")))
+                                    "am_ambs_gate_abort_inflight" "am_ambs_gate_feed_chunk" "am_ambs_gate_commit_ambs" "am_ambs_gate_storage")))
            (specs (oa/target-specs)))
       (if (not (same-headers dir (cdr specs) (header dir (at (car specs) 0))))
         (error (cat "reconcile prototype drift: " opt)))
@@ -110,10 +127,9 @@
   (def- same-records ((clang (list str)) (opt str) (dir str) (specs (list (tuple str (list str) i64 i64)))) -> i64
         (!io !exec !fs-ro)
     (if (null specs)
-      (progn (print (cat "[PASS] reconcile " opt " records: every field of 5, including AM_LAYOUT_PINS for stream, 8/8 targets")) 0)
-      (let ((tgt (at (car specs) 0)))
-        (run (stream-pins clang tgt (cat dir "/am_ambp_stream_" tgt ".h")) 0)
-        (target-abi clang dir tgt)
+      (progn (print (cat "[PASS] reconcile " opt " records: every field of 5 C and Alien-S records, 8/8 targets")) 0)
+      (progn
+        (target-abi clang dir (at (car specs) 0))
         (same-records clang opt dir (cdr specs)))))
 
   ;; A real shared link must retain every private kernel without a relocation or an exported symbol.

@@ -2,7 +2,7 @@
 ;;; of every field of both sides, and the constants that the AMBS fixtures use. Nothing here compiles C test code.
 (module reconcile_cases.abi
   (import str :as s)
-  (export layouts drift fixture-abi)
+  (export layouts drift stream-drift fixture-abi)
 
   ;; Layout offsets and sizes must be nonnegative decimal integers.
   (def- decimal ((text str)) -> i64
@@ -45,7 +45,9 @@
   ;; Read the output of -fdump-record-layouts: the offset and type of each field at "record.field", the size and
   ;; alignment of a record at "record", and the number of its fields at "record#". Nested lines inside pinned records
   ;; fail closed so anonymous structs/unions cannot slip past the field count.
-  (def layouts ((text str)) -> (map str (tuple i64 str)) (layout-lines (s/split-lines text) "" 0 nil nil (map)))
+  (def layouts ((text str)) -> (map str (tuple i64 str))
+    (layout-lines (s/split-lines text) "" 0 nil nil (map)))
+  ;; Parse one record block at a time, retaining duplicate and nested-field checks.
   (def- layout-lines ((lines (list str)) (record str) (count i64) (seen (list str)) (dup bool)
                       (out (map str (tuple i64 str)))) -> (map str (tuple i64 str))
     (if (null lines)
@@ -77,7 +79,7 @@
   (def- look ((abi (map str (tuple i64 str))) (key str)) -> (tuple i64 str) (get-or abi key (vec -1 "")))
 
   ;; A pin names a field of the runtime, the leaf's field that holds it, the byte offset in that one, and the types of
-  ;; both. No types stand for any type that is the same on both sides, and "held" for a pointer or record of equal size.
+  ;; both. Empty types stand for any type that is the same on both sides.
   (def- ones ((names (list str)) (more (list (tuple str str i64 str str)))) -> (list (tuple str str i64 str str))
     (if (null names) more (cons (vec (car names) (nth 1 names) 0 "" "") (ones (cdr (cdr names)) more))))
   (def- each ((names (list str)) (c str) (leaf str) (more (list (tuple str str i64 str str))))
@@ -105,26 +107,23 @@
     (each (list "base" "old" "fresh" "mem" "mem_end" "patch" "cap" "scrolls" "scrolls_end" "views" "views_end" "edits"
                 "edits_end" "staged" "ui" "work" "epoch" "next_epoch" "seq" "full" "ops" "inverse" "table" "mask"
                 "matched" "moved" "scrolling" "order" "list" "listed" "at" "end" "sink") "uint32_t" "uint8_t" nil))
-  (def- typed-each ((names (list str)) (c str) (leaf str) (more (list (tuple str str i64 str str))))
-    -> (list (tuple str str i64 str str))
-    (if (null names) more (cons (vec (car names) (car names) 0 c leaf) (typed-each (cdr names) c leaf more))))
   (def- reader-fields () -> (list str)
     (list "dst_cap" "dst_used" "view_epoch" "frame_seq" "total_ops" "expected_idx" "total_chunks" "started" "complete"
           "aborted" "full_reset"))
   (def- reader-pins () -> (list (tuple str str i64 str str))
-    (cons (vec "dst" "dst" 0 "held" "")
-          (typed-each (list "dst_cap" "dst_used" "view_epoch" "frame_seq" "total_ops") "uint32_t" "uint32_t"
-            (typed-each (list "expected_idx" "total_chunks") "uint16_t" "uint16_t"
-              (typed-each (list "started" "complete" "aborted" "full_reset") "uint8_t" "uint8_t" nil)))))
+    (cons (vec "dst" "dst" 0 "uint8_t *" "void *")
+          (each (list "dst_cap" "dst_used" "view_epoch" "frame_seq" "total_ops") "uint32_t" "uint32_t"
+            (each (list "expected_idx" "total_chunks") "uint16_t" "uint16_t"
+              (each (list "started" "complete" "aborted" "full_reset") "uint8_t" "uint8_t" nil)))))
   (def- gate-fields () -> (list str)
     (list "dst_cap" "applied_epoch" "applied_seq" "inflight_epoch" "inflight_seq" "has_applied" "has_inflight"
           "chunk0_full_reset"))
   (def- gate-pins () -> (list (tuple str str i64 str str))
-    (cons (vec "reader" "reader" 0 "held" "")
-          (cons (vec "dst" "dst" 0 "held" "")
-                (typed-each (list "dst_cap" "applied_epoch" "applied_seq" "inflight_epoch" "inflight_seq")
+    (cons (vec "reader" "reader" 0 "struct AmAmbpStreamReader" "struct ambsreader")
+          (cons (vec "dst" "dst" 0 "uint8_t *" "void *")
+                (each (list "dst_cap" "applied_epoch" "applied_seq" "inflight_epoch" "inflight_seq")
                   "uint32_t" "uint32_t"
-                  (typed-each (list "has_applied" "has_inflight" "chunk0_full_reset") "uint8_t" "uint8_t"
+                  (each (list "has_applied" "has_inflight" "chunk0_full_reset") "uint8_t" "uint8_t"
                     (list (vec "_pad" "pad" 0 "uint8_t" "uint8_t")))))))
 
   ;; Byte width of one C field type from Clang's layout dump, or -1 if unknown.
@@ -172,10 +171,6 @@
     (if (null lines) n
       (count-macro-lines (cdr lines) prefix (if (s/starts-with (car lines) prefix) (+ n 1) n))))
 
-  ;; True if two types have the same size as pointers, or as records that Clang printed.
-  (def- held? ((abi (map str (tuple i64 str))) (a str) (b str)) -> bool
-    (if (or (s/ends-with a "*") (s/ends-with b "*")) (and (s/ends-with a "*") (s/ends-with b "*"))
-      (let ((n (at (look abi (type-name a)) 0))) (and (> n 0) (= n (at (look abi (type-name b)) 0))))))
   (def- type-name ((type str)) -> str (sub type (+ (s/last-index-of type " ") 1) (len type)))
 
   ;; Compare the fields in `pins`, then both records as a whole: size, alignment, exact field counts, contiguous byte
@@ -192,7 +187,6 @@
           ((< (at l 0) 0) (cons (cat "no layout of " held) more))
           ((and (= (at c 0) (+ (* scale (at l 0)) (at p 2)))
                 (cond ((equal (at p 3) "") (equal (at c 1) (at l 1)))
-                      ((equal (at p 3) "held") (held? abi (at c 1) (at l 1)))
                       (t (and (equal (at c 1) (at p 3)) (equal (at l 1) (at p 4)))))
                 (s/contains header (cat "\n#define " leaf "_OFF_" (at p 1) " " (str (at l 0)) "\n"))) more)
           (t (cons (cat name " is not " held) more))))))
@@ -216,14 +210,17 @@
   ;; What differs between the runtime and the leaf on `target`, whose emitted header is `header`: nothing in a sound
   ;; build. Every pinned byte, field count, alignment and macro count must match exactly.
   (def drift ((abi (map str (tuple i64 str))) (header str) (target str)) -> (list str)
-    (let* ((ptr (if (equal target "wasm32-none") 4 8))
-           (rd-sz (if (= ptr 4) 32 40)) (rd-cov (+ ptr 28))
-           (gt-sz (if (= ptr 4) 60 72)) (gt-cov (+ rd-sz (+ ptr 24))))
+    (let ((ptr (if (equal target "wasm32-none") 4 8)))
       (append (record-drift abi header "AmTreeHdr" "tree" 1 (tree-pins) ptr 64 4 64)
               (record-drift abi header "AmTNode" "node" 1 (node-pins) ptr 144 8 144)
               (record-drift abi header "AmRec" "rec" 4 (rec-pins) ptr 132 4 132)
-              (record-drift abi header "AmAmbpStreamReader" "ambsreader" 1 (reader-pins) ptr rd-sz ptr rd-cov)
-              (record-drift abi header "AmAmbsHostGate" "ambsgate" 1 (gate-pins) ptr gt-sz ptr gt-cov))))
+              (stream-drift abi header target))))
+
+  ;; Compare every stream field, size, alignment and field count directly with the production C header.
+  (def stream-drift ((abi (map str (tuple i64 str))) (header str) (target str)) -> (list str)
+    (let* ((ptr (if (equal target "wasm32-none") 4 8)) (rd-sz (+ (* ptr 2) 24)) (gt-sz (+ (* ptr 3) 48)))
+      (append (record-drift abi header "AmAmbpStreamReader" "ambsreader" 1 (reader-pins) ptr rd-sz ptr (+ ptr 28))
+              (record-drift abi header "AmAmbsHostGate" "ambsgate" 1 (gate-pins) ptr gt-sz ptr (+ rd-sz ptr 24)))))
 
   ;; Reject missing fields rather than falling back to an assumed offset.
   (def- offset ((abi (map str (tuple i64 str))) (key str)) -> i64
@@ -235,10 +232,11 @@
       (cat "(def- " prefix (car fields) " () -> i64 " (str (offset abi (cat record "." (car fields)))) ")\n"
            (record-defs abi record prefix (cdr fields)))))
 
-  ;; The start of an AMBS fixture for a target: the imports whose types depend on size_t, and the layouts in C.
+  ;; The start of an AMBS fixture for a target: pointer-width imports and the validated C record layouts.
   (def fixture-abi ((abi (map str (tuple i64 str))) (target str)) -> str
     (let ((size-t (if (equal target "wasm32-none") "u32" "u64")))
-      (cat "(extern-c parse-patch \"am_ambp_parse_header\" ((b c-ptr) (n " size-t
+      (cat "(extern-c gate-storage \"am_ambs_gate_storage\" ((g c-ptr) (dst c-ptr) (cap u32) (op u32)) -> " size-t ")\n"
+           "(extern-c parse-patch \"am_ambp_parse_header\" ((b c-ptr) (n " size-t
            ") (flags c-ptr) (e c-ptr) (s c-ptr) (ops c-ptr)) -> i32)\n"
            "(extern-c gate-admit \"am_ambs_gate_admit_direct\" ((g c-ptr) (b c-ptr) (n " size-t
            ") (e c-ptr) (s c-ptr)) -> i32)\n"
