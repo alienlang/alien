@@ -67,9 +67,9 @@
         (if (= (at r 0) 0) (first-failing (cdr cmds)) (vec (car cmds) (cat (at r 1) (at r 2)))))))
 
   ;; Compile the pins of `hdr-dir/am_runtime.h` against one emitted header. Returns the exit code, or -1 for a failure
-  ;; that is no static assertion.
+  ;; that is no static assertion. At -O1, as in build_wasm.aln: -O2 gives the same verdicts and takes 20 s with clang 18.
   (def- pins-in ((hdr-dir str) (cc str) (triple str) (hdr str) (fields i64)) -> i64 !exec
-    (let ((r (sh/exec-cmd (list cc (cat "--target=" triple) "-ffreestanding" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+    (let ((r (sh/exec-cmd (list cc (cat "--target=" triple) "-ffreestanding" "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
                                 "-Wno-unused-function" "-DAM_VM_PINS" (cat "-DAM_VM_FIELDS=" (str fields))
                                 (cat "-I" hdr-dir) "-include" hdr "-S" "-o" "/dev/null" "-x" "c"
                                 (sh/path-join hdr-dir "am_runtime.h")) "")))

@@ -725,10 +725,12 @@
     (command (append flags (list "-fsyntax-only" "-DAM_LAYOUT_PINS" (cat "-DAM_LAYOUT_FIELDS=" (str fields)) "-include" hdr
                                  "-x" "c" (cat core "/am_layout_v2.h"))))))
 
-;; Compare each field of the runtime leaf's structs, and the constants the VM leaves repeat, with the C of this build.
+;; Compare each field of the runtime leaf's structs, and the constants the VM leaves repeat, with the C of this build. A
+;; mismatch is a call that the optimizer could not remove. -O1 removes all of them; -O2 does so too, but clang 18 then spends
+;; 20 s on the unrolled loops.
 (def- check-vm-pins ((flags (list str)) (core str) (tmp str)) -> str (!exec !fs-ro)
   (let* ((hdr (cat tmp "/am_rt_leaf_s.h")) (fields (- (len (s/split-str (read-file hdr) "_OFF_")) 1)))
-    (command (append flags (list "-fno-lto" "-O2" "-Wno-unused-function" "-DAM_VM_PINS" (cat "-DAM_VM_FIELDS=" (str fields))
+    (command (append flags (list "-fno-lto" "-O1" "-Wno-unused-function" "-DAM_VM_PINS" (cat "-DAM_VM_FIELDS=" (str fields))
                                  "-include" hdr "-S" "-o" "/dev/null" "-x" "c" (cat core "/am_runtime.h"))))))
 
 ;; Both engines use the bridge policy and the separate Wasm linear-memory leaf.
