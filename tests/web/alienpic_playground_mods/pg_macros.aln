@@ -1,0 +1,182 @@
+;;; tests/web/alienpic_playground_mods/pg_macros.aln -- pure-Alien E2E scenario groups for tests/web/alienpic_playground_e2e_test.aln.
+
+(module alienpic_playground_mods.pg_macros
+  (import alienpic_playground_mods.pg_kit_json :only (chk jeq-i jeq-s jfalse jge-i jgt-i jhas-s jle-i jlt-i jmap-at jnull-p jpfx-s jrej-at jtrue jvall-i jvge jvhas jvlen rejected-ci str-has-p))
+  (export blist chk-json chk-json* chk-substrs jmap js-lines)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 0. Hygienic Fail-Closed Macros & Compile-Time Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Prepend reversed rev-xs onto tail in O(len(rev-xs)).
+  (def- m-rev-onto (rev-xs tail)
+    (if (null rev-xs) tail (m-rev-onto (cdr rev-xs) (cons (car rev-xs) tail))))
+
+
+  ;; Fold flat key/value pairs into left-nested (put ...) calls; fail closed on odd arity.
+  (def- m-jmap-build (kvs acc)
+    (cond
+      ((null kvs) acc)
+      ((null (cdr kvs)) (error "jmap: expected even number of key/value arguments"))
+      (t (m-jmap-build (cdr (cdr kvs)) (list 'put acc (car kvs) (car (cdr kvs)))))))
+
+
+  ;; Build a (map str any) from non-empty even key/value pairs.
+  (defmacro jmap (&rest kvs)
+    (if (null kvs) (error "jmap: expected at least one key/value pair") (m-jmap-build kvs '(map))))
+
+
+  ;; Fold non-empty list fragments right-associated into (append ...) calls in O(N).
+  (def- m-blist (parts)
+    (if (null (cdr parts)) (car parts) (list 'append (car parts) (m-blist (cdr parts)))))
+
+
+  ;; Concatenate one or more byte/item lists cleanly without deep nested append boilerplate.
+  (defmacro blist (&rest parts)
+    (if (null parts) (error "blist: expected at least one list part") (m-blist parts)))
+
+
+  ;; Join a list of string literals into one string in O(total bytes) via !strbuf.
+  (def- m-join-strs (xs sb)
+    (if (null xs) (strbuf-to-str sb) (m-join-strs (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+
+  ;; Coalesce adjacent string literals in xs (adding "\n" after each part) into single constants in O(N).
+  (def- m-coalesce-lines (xs srun acc)
+    (cond
+      ((null xs)
+       (reverse (if (null srun) acc (cons (m-join-strs (reverse srun) (strbuf-new 256)) acc))))
+      ((stringp (car xs))
+       (m-coalesce-lines (cdr xs) (cons "\n" (cons (car xs) srun)) acc))
+      (t
+       (let ((acc1 (if (null srun) acc (cons (m-join-strs (reverse srun) (strbuf-new 256)) acc))))
+         (m-coalesce-lines (cdr xs) (list "\n") (cons (car xs) acc1))))))
+
+
+  ;; Join plain JS lines with "\n" at compile time, coalescing static lines into one literal.
+  (defmacro js-lines (&rest parts)
+    (if (null parts)
+      (error "js-lines: expected at least one JS line")
+      (let ((merged (m-coalesce-lines parts nil nil)))
+        (if (null (cdr merged)) (car merged) (cons 'cat merged)))))
+
+
+  ;; Wrap a non-empty predicate list into a single boolean form.
+  (def- m-and-wrap (preds)
+    (cond ((null preds) (error "chk-json: empty predicate list")) ((null (cdr preds)) (car preds)) (t (cons 'and preds))))
+
+
+  ;; Expand unary key predicates (fn-sym cur k) for non-empty key list in O(N).
+  (def- m-jkeys (cur fn-sym keys acc)
+    (if (null keys) (reverse acc) (m-jkeys cur fn-sym (cdr keys) (cons (list fn-sym cur (car keys)) acc))))
+
+
+  ;; Expand binary (k val) predicates (fn-sym cur k val) in O(N); fail closed on odd arity.
+  (def- m-jpairs (cur fn-sym args acc)
+    (cond
+      ((null args) (reverse acc))
+      ((null (cdr args)) (error "chk-json: expected even key/value pairs"))
+      (t (m-jpairs cur fn-sym (cdr (cdr args)) (cons (list fn-sym cur (car args) (car (cdr args))) acc)))))
+
+
+  ;; Map chk-json unary/binary tag symbol to its local helper symbol (or nil if special/unknown).
+  (def- m-json-pair-fn (tag)
+    (cond
+      ((eq tag ':eq-i) 'jeq-i) ((eq tag ':ge-i) 'jge-i) ((eq tag ':gt-i) 'jgt-i)
+      ((eq tag ':le-i) 'jle-i) ((eq tag ':lt-i) 'jlt-i) ((eq tag ':eq-s) 'jeq-s)
+      ((eq tag ':has-s) 'jhas-s) ((eq tag ':pfx-s) 'jpfx-s) ((eq tag ':rej) 'jrej-at)
+      ((eq tag ':vlen) 'jvlen) ((eq tag ':vge) 'jvge) ((eq tag ':vall-i) 'jvall-i)
+      (t nil)))
+
+
+  ;; Compile one chk-json clause into a list of boolean forms using caller-supplied gensyms.
+  (def- m-json-clause (cur sub-s tmp-s cl)
+    (if (or (not (pairp cl)) (null (cdr cl)))
+      (error "chk-json: each clause must be a non-empty (tag arg ...) list")
+      (let* ((tag (car cl))
+             (args (cdr cl))
+             (pfn (m-json-pair-fn tag)))
+        (cond
+          ((not (null pfn)) (m-jpairs cur pfn args nil))
+          ((eq tag ':t) (m-jkeys cur 'jtrue args nil))
+          ((eq tag ':f) (m-jkeys cur 'jfalse args nil))
+          ((eq tag ':null) (m-jkeys cur 'jnull-p args nil))
+          ((eq tag ':vhas)
+           (if (null (cdr args))
+             (error "chk-json: :vhas requires key and at least one expected string")
+             (list (list 'jvhas cur (car args) (cons 'list (cdr args))))))
+          ((eq tag ':rej-any)
+           (if (not (fx= (len args) 3))
+             (error "chk-json: :rej-any requires exactly 3 arguments (key sub1 sub2)")
+             (list (list 'let (list (list tmp-s (list 'jmap-at cur (car args))))
+                         (list 'or (list 'rejected-ci tmp-s (car (cdr args)))
+                               (list 'rejected-ci tmp-s (car (cdr (cdr args)))))))))
+          ((eq tag ':sub)
+           (if (null (cdr args))
+             (error "chk-json: :sub requires a key and at least one inner clause")
+             (list (list 'let (list (list sub-s (list 'jmap-at cur (car args))))
+                         (m-and-wrap (m-json-clauses sub-s sub-s tmp-s (cdr args) nil))))))
+          ((eq tag ':expr) args)
+          (t (error (cat "chk-json: unknown clause tag: " (str tag))))))))
+
+
+  ;; Compile all clauses of chk-json in O(N).
+  (def- m-json-clauses (cur sub-s tmp-s clauses acc)
+    (if (null clauses)
+      (reverse acc)
+      (m-json-clauses cur sub-s tmp-s (cdr clauses)
+        (m-rev-onto (m-json-clause cur sub-s tmp-s (car clauses)) acc))))
+
+
+  ;; Assert declarative typed clauses against JSON map obj (evaluated once), failing closed on bad tags/arity.
+  (defmacro chk-json (obj msg &rest clauses)
+    (if (null clauses)
+      (error "chk-json: expected at least one assertion clause")
+      (let ((o `o#) (s `s#) (m `m#))
+        `(let ((,o ,obj))
+           (chk ,(m-and-wrap (m-json-clauses o s m clauses nil)) ,msg)))))
+
+
+  ;; Build one (chk ...) form for a (msg clause ...) row in chk-json* using caller gensyms.
+  (def- m-json-star-rows (o s m rows acc)
+    (if (null rows)
+      (reverse acc)
+      (let ((row (car rows)))
+        (if (or (not (pairp row)) (null (cdr row)))
+          (error "chk-json*: each row must be (msg clause ...)")
+          (m-json-star-rows o s m (cdr rows)
+            (cons (list 'chk (m-and-wrap (m-json-clauses o s m (cdr row) nil)) (car row)) acc))))))
+
+
+  ;; Assert multiple (msg clause ...) tables against a single JSON map obj (evaluated once).
+  (defmacro chk-json* (obj &rest rows)
+    (if (null rows)
+      (error "chk-json*: expected at least one (msg clause ...) row")
+      (let ((o `o#) (s `s#) (m `m#))
+        `(let ((,o ,obj)) ,@(m-json-star-rows o s m rows nil) t))))
+
+
+  ;; Build one substring assertion form for chk-substrs using caller-supplied gensym s-sym.
+  (def- m-substr-row (s-sym row)
+    (if (or (not (pairp row)) (not (fx= (len row) 3)))
+      (error "chk-substrs: each row must be (:has needle msg) or (:no needle msg)")
+      (let ((tag (car row)) (needle (car (cdr row))) (msg (car (cdr (cdr row)))))
+        (cond
+          ((eq tag ':has) (list 'chk (list 'str-has-p s-sym needle) msg))
+          ((eq tag ':no) (list 'chk (list 'not (list 'str-has-p s-sym needle)) msg))
+          (t (error (cat "chk-substrs: unknown tag: " (str tag))))))))
+
+
+  ;; Compile all rows of chk-substrs in O(N).
+  (def- m-substr-rows (s-sym rows acc)
+    (if (null rows) (reverse acc) (m-substr-rows s-sym (cdr rows) (cons (m-substr-row s-sym (car rows)) acc))))
+
+
+  ;; Assert a non-empty table of (:has needle msg) / (:no needle msg) checks on string text (evaluated once).
+  (defmacro chk-substrs (text &rest rows)
+    (if (null rows)
+      (error "chk-substrs: expected at least one substring row")
+      (let ((s `s#))
+        `(let ((,s ,text)) ,@(m-substr-rows s rows nil) t))))
+)

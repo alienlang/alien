@@ -1,0 +1,186 @@
+;;; tests/web/slice_w_wasm_mods/sw_profile_lifecycle.aln -- Slice W Wasm ABI checks for tests/web/slice_w_wasm_test.aln.
+
+(module slice_w_wasm_mods.sw_profile_lifecycle
+  (import sjson :as j)
+  (import str :as s)
+  (import slice_w_wasm_mods.sw_counter_cmds :only (c-call c-stage chk-empty-out illegal-specs run-shim spec-cmds verify-rejects))
+  (import slice_w_wasm_mods.sw_kit :only (BAD-U32 EFFECTS IDLE INVALID OOM STACK UNINIT bytes-of chk-eq-i chk-eq-s chk-rej chk-tier-bufs chk-until-patch hex-to-bytes le16 le32 make-amev rd16 rd32))
+  (export exercise-lifecycle-depth-effects exercise-profile-events)
+
+
+  ;; Exercise profile event admission (DEEP_LINK, PINCH, malformed PINCH) for profile 0/1/2.
+  (def exercise-profile-events ((node-bin str) (wasm-path str) (counter str) (profile i64)) -> bool !exec
+    (let* ((ev-vp (make-amev 1 0 0 0 1 0 0 0 0 ""))
+           (ev-vp-in
+            (let* ((r1 (sub ev-vp 20 64))
+                   (r2 (cat (bytes-of (list 13 0)) (cat (le16 0) (cat (s/repeat (bytes-byte 0) 36) (le32 1))))))
+              (cat "AMEV" (cat (le16 1) (cat (le16 0) (cat (le32 0) (cat (le32 0) (cat (le32 2) (cat r1 r2)))))))))
+           (boot-ev (if (fx= profile 1) ev-vp-in ev-vp))
+           (r0 (run-shim node-bin
+                 (list (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                       (c-call "init" (vec profile 0 0) nil)
+                       (c-stage 0 counter)
+                       (c-call "load_bytecode" (vec (len counter)) nil)
+                       (c-stage 1 boot-ev)
+                       (c-call "step" (vec (len boot-ev)) nil)
+                       (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}")
+                       (c-call "commit" (vec "$TOK") nil)
+                       "{\"op\":\"state\"}")))
+           (st0 (at r0 8))
+           (ve (j/jget-int st0 "ve" 0))
+           (ce (j/jget-int st0 "ce" 0))
+           (fs (j/jget-int st0 "fs" 0))
+           (ev-dl (make-amev 14 ve fs 0 1 0 0 0 ce "/photo/0"))
+           (ev-pi (make-amev 15 ve fs 1 1 1 1 16 ve ""))
+           (ev-bad (make-amev 15 ve fs 1 1 1 1 15 ve ""))
+           (r1 (run-shim node-bin
+                 (list (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                       (c-call "init" (vec profile 0 0) nil)
+                       (c-stage 0 counter)
+                       (c-call "load_bytecode" (vec (len counter)) nil)
+                       (c-stage 1 boot-ev)
+                       (c-call "step" (vec (len boot-ev)) nil)
+                       (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}")
+                       (c-call "commit" (vec "$TOK") nil)
+                       (c-stage 1 ev-dl) (c-call "step" (vec (len ev-dl)) nil)
+                       (if (not (fx= profile 0)) (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}") "{\"op\":\"state\"}")
+                       (if (not (fx= profile 0)) (c-call "abort" (vec "$TOK" 2) nil) "{\"op\":\"state\"}")
+                       (c-stage 1 ev-pi) (c-call "step" (vec (len ev-pi)) nil)
+                       (if (fx= profile 2) (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}") "{\"op\":\"state\"}")
+                       (if (fx= profile 2) (c-call "abort" (vec "$TOK" 2) nil) "{\"op\":\"state\"}")
+                       (c-stage 1 ev-bad) (c-call "step" (vec (len ev-bad)) nil)
+                       "{\"op\":\"state\"}"))))
+      (if (fx= profile 0)
+        (chk-eq-i (j/jget-int (at r1 9) "rc" 0) (INVALID) "LEGACY rejects DEEP_LINK")
+        (progn
+          (chk-until-patch (at r1 10) "DEEP_LINK patch")
+          (chk-eq-i (j/jget-int (at r1 11) "rc" -1) 0 "WAVE3/UI admits DEEP_LINK")))
+      (if (fx= profile 2)
+        (let ((pb (chk-until-patch (at r1 14) "PINCH patch")))
+          (chk-eq-i (rd16 pb 6) 1 "PINCH REQUEST_RESET=1")
+          (chk-eq-i (j/jget-int (at r1 15) "rc" -1) 0 "UI admits PINCH"))
+        (chk-eq-i (j/jget-int (at r1 13) "rc" 0) (INVALID) "non-UI rejects PINCH"))
+      (chk-eq-i (j/jget-int (at r1 17) "rc" 0) (INVALID) "malformed PINCH scale=15 rejected")
+      (chk-eq-i (j/jget-int (at r1 18) "fs" -1) fs "frame_seq unchanged")))
+
+
+  ;; Verify one tier's memory lifecycle (highWater, non-overlapping bufs, destroy->UNINIT+gen++, re-init keeps highWater).
+  (def- chk-tier-lifecycle ((res (vec any)) (base i64) (want-pages i64) (want-bc i64) (label str)) -> bool
+    (let* ((st-i (at res (fx+ base 2)))
+           (st-d (at res (fx+ base 5)))
+           (st-r (at res (fx+ base 7))))
+      (chk-eq-i (j/jget-int st-i "mem" 0) (fx* want-pages 65536) (cat label " highWater"))
+      (chk-tier-bufs st-i want-bc label)
+      (chk-eq-i (j/jget-int (at res (fx+ base 3)) "rc" -1) 0 (cat label " buf_cap(bad) == 0"))
+      (chk-eq-i (j/jget-int st-d "gen" 0) (fx+ (j/jget-int st-i "gen" 0) 1) (cat label " destroy bumps gen"))
+      (chk-eq-i (j/jget-int st-d "ts" -1) (UNINIT) (cat label " destroy -> UNINIT"))
+      (chk-eq-i (j/jget-int st-r "mem" 0) (fx* want-pages 65536) (cat label " re-init keeps highWater"))))
+
+
+  ;; Build tier lifecycle command block (8 commands per tier).
+  (def- tier-cmds ((wasm-path str) (tier i64)) -> (list str)
+    (list (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+          (c-call "init" (vec 0 0 tier) nil) "{\"op\":\"state\"}"
+          (c-call "buf_cap" (vec (BAD-U32)) nil) (c-call "destroy" (vec) nil) "{\"op\":\"state\"}"
+          (c-call "init" (vec 0 0 tier) nil) "{\"op\":\"state\"}"))
+
+
+  ;; Exercise memory lifecycle across tiers 0/1/2 + OOM limited memory + effects + depth 256/257/vm257 + poison.
+  (def exercise-lifecycle-depth-effects ((node-bin str) (wasm-path str) (lim-path str)
+                                          (eff-bc str) (edge str) (tree257 str) (vm257 str) (dev bool)) -> bool !exec
+    (let* ((ev-vp (make-amev 1 0 0 0 1 0 0 0 0 ""))
+           (ev-pop (make-amev 7 1 1 0 1 0 0 0 1 ""))
+           (ev-empty (make-amev 0 1 1 0 1 0 0 0 0 ""))
+           (b (BAD-U32))
+           (ill-u (illegal-specs (UNINIT) dev))
+           (cmds
+            (append (tier-cmds wasm-path 0)
+              (append (tier-cmds wasm-path 1)
+                (append (tier-cmds wasm-path 2)
+                  (append
+                    (list (cat "{\"op\":\"inst\",\"path\":" (j/encode lim-path) "}")
+                          "{\"op\":\"state\"}"
+                          (c-call "init" (vec 0 0 2) nil)
+                          "{\"op\":\"state\"}"
+                          (c-call "init" (vec 0 0 2) t)
+                          (c-call "init" (vec 99 0 0) t))
+                    (append (spec-cmds ill-u nil)
+                      (list
+                        ;; Effects
+                        (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                        (c-call "init" (vec 0 2 1) nil) (c-stage 0 eff-bc) (c-call "load_bytecode" (vec (len eff-bc)) nil)
+                        (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil) "{\"op\":\"until_patch\",\"status\":2,\"prof\":0}"
+                        (c-call "commit" (vec "$TOK") nil)
+                        (c-stage 1 ev-pop) (c-call "step" (vec (len ev-pop)) nil) "{\"op\":\"until_patch\",\"status\":2,\"prof\":0}"
+                        (c-call "commit" (vec "$TOK") nil)
+                        (c-call "read_effects" (vec) nil) "{\"op\":\"state\"}"
+                        (c-call "step" (vec b) t) (c-call "emit_recovery_reset" (vec) t)
+                        (if dev (c-call "hot_reload" (vec 0 0) t) (c-call "step" (vec b) t))
+                        (c-call "ack_effects" (vec) nil) (c-call "read_effects" (vec) nil) "{\"op\":\"state\"}"
+                        ;; Depth 256 OK + diff turn
+                        (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                        (c-call "init" (vec 0 0 2) nil) (c-stage 0 edge) (c-call "load_bytecode" (vec (len edge)) nil)
+                        (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil) "{\"op\":\"until_patch\",\"status\":2,\"prof\":0}"
+                        (c-call "commit" (vec "$TOK") nil)
+                        (c-stage 1 ev-empty) (c-call "step" (vec (len ev-empty)) nil) "{\"op\":\"until_patch\",\"status\":2,\"prof\":0}"
+                        (c-call "commit" (vec "$TOK") nil)
+                        ;; Tree depth 257 INVALID
+                        (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                        (c-call "init" (vec 0 0 2) nil) (c-stage 0 tree257) (c-call "load_bytecode" (vec (len tree257)) nil)
+                        (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil) "{\"op\":\"state\"}"
+                        ;; VM depth 257 STACK
+                        (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                        (c-call "init" (vec 0 0 2) nil) (c-stage 0 vm257) (c-call "load_bytecode" (vec (len vm257)) nil)
+                        (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil) "{\"op\":\"state\"}"
+                        ;; Poison boundary
+                        "{\"op\":\"poison\"}")))))))
+           (res (run-shim node-bin cmds))
+           (p0 (if dev 23 22)) (p1 (if dev 59 57)) (p2 (if dev 116 110)))
+      (chk-tier-lifecycle res 0 p0 32768 "tier0")
+      (chk-tier-lifecycle res 8 p1 131072 "tier1")
+      (chk-tier-lifecycle res 16 p2 262144 "tier2")
+      (chk-eq-i (j/jget-int (at res 26) "rc" 0) (OOM) "limited memory init -> OOM")
+      (let ((st-pre (at res 25)) (st-oom (at res 27)))
+        (chk-eq-i (j/jget-int st-oom "mem" 0) (j/jget-int st-pre "mem" -1) "OOM did not grow memory")
+        (chk-eq-i (j/jget-int st-oom "ts" -1) (UNINIT) "OOM stays UNINIT")
+        (chk-eq-i (j/jget-int st-oom "gen" -1) (j/jget-int st-pre "gen" -2) "OOM keeps instance_gen")
+        (chk-empty-out (j/jget-map st-oom "out" (map)) (OOM) "OOM recorded in out"))
+      (chk-rej (at res 28) (OOM) "post-OOM init(tier2) -> OOM")
+      (chk-rej (at res 29) (INVALID) "post-OOM init(bad prof) -> INVALID")
+      (let* ((ie (verify-rejects ill-u res 30 "OOM UNINIT"))
+             (ef-st (at res (fx+ ie 13)))
+             (ef-o (j/jget-map ef-st "out" (map)))
+             (ef-bytes (hex-to-bytes (j/jget-str ef-o "borrowed" "")))
+             (dp-patch (chk-until-patch (at res (fx+ ie 26)) "depth-256"))
+             (t257-rc (j/jget-int (at res (fx+ ie 37)) "rc" 0))
+             (t257-st (at res (fx+ ie 38)))
+             (v257-rc (j/jget-int (at res (fx+ ie 44)) "rc" 0))
+             (v257-st (at res (fx+ ie 45)))
+             (pois (j/jget-vec (at res (fx+ ie 46)) "res" (vec))))
+        (chk-until-patch (at res (fx+ ie 6)) "effects vp")
+        (chk-until-patch (at res (fx+ ie 10)) "effects pop")
+        (chk-eq-i (j/jget-int ef-o "flags" 0) 4 "AMEF flags=4")
+        (chk-eq-i (j/jget-int ef-o "meta0" -1) (j/jget-int ef-st "ce" -2) "AMEF meta0 == code_epoch")
+        (chk-eq-s (sub ef-bytes 0 4) "AMEF" "AMEF magic")
+        (chk-rej (at res (fx+ ie 14)) (EFFECTS) "step blocked by unacked effects")
+        (chk-rej (at res (fx+ ie 15)) (EFFECTS) "recovery blocked by unacked effects")
+        (chk-rej (at res (fx+ ie 16)) (EFFECTS) "hot_reload/step blocked by unacked effects")
+        (chk-empty-out (j/jget-map (at res (fx+ ie 19)) "out" (map)) 0 "effects cleared after ack")
+        (chk-until-patch (at res (fx+ ie 30)) "depth-256 diff")
+        (chk-eq-i (rd32 dp-patch 16) 769 "depth-256 op count == 769")
+        (chk-eq-i (len dp-patch) (fx+ 20 (fx+ (fx* 256 27) (fx+ (fx* 255 13) 7))) "depth-256 exact patch len")
+        (chk-eq-i t257-rc (INVALID) "tree-257 -> INVALID")
+        (chk-empty-out (j/jget-map t257-st "out" (map)) (INVALID) "tree-257 out empty")
+        (chk-eq-i (j/jget-int t257-st "ts" -1) (IDLE) "tree-257 ts IDLE")
+        (chk-eq-i (j/jget-int t257-st "fs" -1) 0 "tree-257 frame_seq 0")
+        (chk-eq-i v257-rc (STACK) "vm-257 -> STACK")
+        (chk-empty-out (j/jget-map v257-st "out" (map)) (STACK) "vm-257 out empty")
+        (chk-eq-i (j/jget-int v257-st "ts" -1) (IDLE) "vm-257 ts IDLE")
+        (chk-eq-i (j/jget-int v257-st "fs" -1) 0 "vm-257 frame_seq 0")
+        (chk-eq-s (j/jget-str (at pois 0) "caught" "") "RuntimeError" "poison catches RuntimeError")
+        (chk-eq-s (j/jget-str (at pois 0) "after" "") "FAULTED" "poison blocks destroy")
+        (chk-eq-i (j/jget-int (at pois 0) "calls" 0) 1 "poison calls=1")
+        (chk-eq-s (j/jget-str (at pois 1) "caught" "") "RangeError" "poison catches RangeError")
+        (chk-eq-s (j/jget-str (at pois 1) "after" "") "FAULTED" "poison blocks destroy 2")
+        t)))
+)

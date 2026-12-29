@@ -1,0 +1,108 @@
+;;; tests/web/alienpic_playground_mods/pg_fuzz.aln -- pure-Alien E2E scenario groups for tests/web/alienpic_playground_e2e_test.aln.
+
+(module alienpic_playground_mods.pg_fuzz
+  (import sjson :as j)
+  (import alienpic_playground_mods.pg_kit_json :only (to-jvec))
+  (import alienpic_playground_mods.pg_kit_wasm :only (repeat-str))
+  (import alienpic_playground_mods.pg_macros :only (jmap))
+  (export gen-alnm-fuzz-loop gen-db-fuzz-loop gen-nested-ctes gen-wh-fuzz-loop join-range)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Deterministic xorshift32 500-Case PRNG Fuzz Generators (Pure Alien)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Advance 32-bit xorshift32 state matching JS unsigned 32-bit arithmetic.
+  (def- xorshift32 ((s i64)) -> i64
+    (let* ((s1 (fxand (fxxor s (fxshl s 13)) 4294967295)) (s2 (fxand (fxxor s1 (fxshr s1 17)) 4294967295)))
+      (fxand (fxxor s2 (fxshl s2 5)) 4294967295)))
+
+
+  ;; Pick one element from vector xs using next PRNG step; returns (new-seed . elem).
+  (def- prng-pick ((seed i64) (xs (vec str))) -> (pair i64 str)
+    (let ((ns (xorshift32 seed))) (cons ns (at xs (fxmod ns (len xs))))))
+
+
+  ;; Build space-joined string of rem random picks from atoms; returns (new-seed . str).
+  (def- prng-join-atoms ((seed i64) (atoms (vec str)) (rem i64) (first bool) (sb !strbuf)) -> (pair i64 str)
+    (if (fx<= rem 0) (cons seed (strbuf-to-str sb))
+      (let ((pk (prng-pick seed atoms)))
+        (prng-join-atoms (car pk) atoms (fx- rem 1) nil
+          (if first (strbuf-push-str! sb (cdr pk)) (strbuf-push-str! (strbuf-push-byte! sb 32) (cdr pk)))))))
+
+
+  ;; Generate one DB AQL fuzz query for index i; returns (new-seed . query).
+  (def- gen-db-fuzz-one ((seed i64) (i i64) (atoms (vec str))) -> (pair i64 str)
+    (let ((mode (fxmod i 5)))
+      (cond
+        ((fx= mode 0) (let ((s1 (xorshift32 seed))) (prng-join-atoms s1 atoms (fx+ 1 (fxmod s1 14)) t (strbuf-new 64))))
+        ((fx= mode 1)
+         (let* ((s1 (xorshift32 seed)) (s2 (xorshift32 s1)))
+           (cons s2 (cat (repeat-str "(" (fx+ 1 (fxmod s1 32))) "query :from posts" (repeat-str ")" (fxmod s2 20))))))
+        ((fx= mode 2)
+         (let* ((p1 (prng-pick seed (vec "posts" "users" "bogus_tbl" "123")))
+                (p2 (prng-pick (car p1) (vec "=" ">" "<" "badop")))
+                (p3 (prng-pick (car p2) (vec "likes" "id" "caption")))
+                (p4 (prng-pick (car p3) (vec "0" "\"x\"" "-999")))
+                (p5 (prng-pick (car p4) (vec "id" "(count *)" "badcol")))
+                (p6 (prng-pick (car p5) (vec "0" "1" "999999" "-5" "abc"))))
+           (cons (car p6) (cat "(query :from " (cdr p1) " :where (" (cdr p2) " " (cdr p3) " " (cdr p4)
+                               ") :select (" (cdr p5) ") :limit " (cdr p6) ")"))))
+        ((fx= mode 3)
+         (let ((s1 (xorshift32 seed)))
+           (cons s1 (cat "SELECT * FROM posts WHERE id = " (str (fxmod s1 100)) "; DROP TABLE users; --"))))
+        (t (let ((s1 (xorshift32 seed)))
+             (cons s1 (cat "(query :from posts :select (id) :limit 3) " (repeat-str "x" (fxmod s1 64)))))))))
+
+
+  ;; Generate space-joined formatted strings over inclusive integer range [from..to] in O(N).
+  (def join-range ((from i64) (to i64) (k i64) (fmt (fn (i64) str)) (sb !strbuf)) -> str
+    (if (fx> k to) (strbuf-to-str sb)
+      (join-range from to (fx+ k 1) fmt
+        (if (fx= k from) (strbuf-push-str! sb (fmt k)) (strbuf-push-str! (strbuf-push-byte! sb 32) (fmt k))))))
+
+
+  ;; Generate nested `(with ((name ...)) (query :from name :select (user_id)))` chain for names.
+  (def gen-nested-ctes ((names (list str))) -> str
+    (let ((nm (car names)))
+      (if (null (cdr names))
+        (cat "(with ((" nm " (query :from users_dim :select (user_id) :limit 1))) (query :from " nm " :select (user_id)))")
+        (cat "(with ((" nm " " (gen-nested-ctes (cdr names)) ")) (query :from " nm " :select (user_id)))"))))
+
+
+  ;; Generate n DB AQL fuzz queries; returns (new-seed . list-of-queries).
+  (def gen-db-fuzz-loop ((seed i64) (i i64) (n i64) (atoms (vec str)) (acc (list str))) -> (pair i64 (list str))
+    (if (fx>= i n) (cons seed (reverse acc))
+      (let ((r (gen-db-fuzz-one seed i atoms))) (gen-db-fuzz-loop (car r) (fx+ i 1) n atoms (cons (cdr r) acc)))))
+
+
+  ;; Generate n WH AQL fuzz queries (adversarial guards plus PRNG queries); returns (new-seed . list).
+  (def gen-wh-fuzz-loop ((seed i64) (i i64) (n i64) (adv (vec str)) (atoms (vec str)) (acc (list str))) -> (pair i64 (list str))
+    (cond
+      ((fx>= i n) (cons seed (reverse acc)))
+      ((fx< i (len adv)) (gen-wh-fuzz-loop seed (fx+ i 1) n adv atoms (cons (at adv i) acc)))
+      (t (let* ((s1 (xorshift32 seed)) (r (prng-join-atoms s1 atoms (fx+ 1 (fxmod s1 16)) t (strbuf-new 64))))
+           (gen-wh-fuzz-loop (car r) (fx+ i 1) n adv atoms (cons (cdr r) acc))))))
+
+
+  ;; Generate rem random byte integers for ALNM1 junk fuzzing; returns (new-seed . list-of-ints).
+  (def- gen-junk-bytes ((seed i64) (rem i64) (acc (list i64))) -> (pair i64 (list i64))
+    (if (fx<= rem 0) (cons seed (reverse acc))
+      (let ((s1 (xorshift32 seed))) (gen-junk-bytes s1 (fx- rem 1) (cons (fxand s1 255) acc)))))
+
+
+  ;; Generate n ALNM1 mutation descriptor maps for ML and LLM pack fuzzing; returns (new-seed . list-of-maps).
+  (def gen-alnm-fuzz-loop ((seed i64) (i i64) (n i64) (acc (list any))) -> (pair i64 (list any))
+    (if (fx>= i n) (cons seed (reverse acc))
+      (let ((jb (j/json-bool (fx= (fxmod i 2) 1))) (kind (fxmod i 5)))
+        (cond
+          ((fx= kind 0) (let ((s1 (xorshift32 seed)))
+                          (gen-alnm-fuzz-loop s1 (fx+ i 1) n (cons (jmap "isLlm" jb "kind" 0 "p1" s1) acc))))
+          ((fx= kind 1) (let* ((s1 (xorshift32 seed)) (s2 (xorshift32 s1)))
+                          (gen-alnm-fuzz-loop s2 (fx+ i 1) n
+                            (cons (jmap "isLlm" jb "kind" 1 "p1" s1 "p2" (fx+ 1 (fxmod s2 255))) acc))))
+          ((fx= kind 2) (let* ((s1 (xorshift32 seed)) (junk (gen-junk-bytes s1 (fxmod s1 96) nil)))
+                          (gen-alnm-fuzz-loop (car junk) (fx+ i 1) n
+                            (cons (jmap "isLlm" jb "kind" 2 "junk" (to-jvec (cdr junk))) acc))))
+          (t (gen-alnm-fuzz-loop seed (fx+ i 1) n (cons (jmap "isLlm" jb "kind" kind) acc)))))))
+)

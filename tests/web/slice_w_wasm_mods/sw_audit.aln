@@ -1,0 +1,148 @@
+;;; tests/web/slice_w_wasm_mods/sw_audit.aln -- Slice W Wasm ABI checks for tests/web/slice_w_wasm_test.aln.
+
+(module slice_w_wasm_mods.sw_audit
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import slice_w_wasm_mods.sw_counter_cmds :only (run-shim))
+  (import slice_w_wasm_mods.sw_kit :only (bytes-of chk sh-quote))
+  (import slice_w_wasm_mods.sw_wasm_tools :only (debug-function-id enc-uleb export-entry find-section replace-body replace-section self-call))
+  (export aot-core-row aot-map check-audit-rejections check-mixed-columns expect-build-rejection expect-mapped-rejection mapped-build)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Audit rejections, bundled toolchain preference, and LP64 C11 parity
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify one mutated Wasm binary validates in V8 yet fails build_wasm.aln audit with problem substring.
+  (def- expect-audit-rejection ((node-bin str) (tmp str) (bytes str) (problem str)) -> bool (!fs !fs-ro !exec)
+    (expect-build-rejection node-bin tmp "--release" bytes problem))
+
+
+  ;; A wasm-ld map with rows in the Out, In and Symbol columns the real linker writes.
+  (def aot-map ((rows str)) -> str (cat "    Addr      Off     Size Out     In      Symbol\n" rows))
+
+  ;; The positive-control symbol row, exactly as wasm-ld lays it out.
+  (def aot-core-row () -> str "       -     3113      1a8                 am_core_s_vp_admit\n")
+
+
+  ;; The same for one build mode, with the linker map a core without a gesture leaf leaves.
+  (def expect-build-rejection ((node-bin str) (tmp str) (mode str) (bytes str) (problem str)) -> bool (!fs !fs-ro !exec)
+    (expect-mapped-rejection node-bin tmp mode bytes (aot-map (aot-core-row)) problem))
+
+
+  ;; One build mode whose fake linker leaves `map` beside the module; returns the build result.
+  (def mapped-build ((node-bin str) (tmp str) (mode str) (bytes str) (map str) (problem str)) -> any (!fs !fs-ro !exec)
+    (let* ((inp (cat tmp "/rejected.wasm"))
+           (fake-ld (cat tmp "/test-linker"))
+           (dest (cat tmp "/reject-output")))
+      (write-file inp bytes)
+      (let ((v (at (run-shim node-bin (list (cat "{\"op\":\"validate\",\"path\":" (j/encode inp) "}"))) 0)))
+        (chk (j/jget-bool v "ok" nil) (cat "mutated wasm must validate before audit rejection: " problem)))
+      (write-file (cat tmp "/test-linker.map") map)
+      (write-file fake-ld
+        (cat "#!/bin/sh\nout=\"\" map=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n"
+             "  case \"$1\" in -o) out=\"$2\"; shift 2;; --Map=*) map=${1#--Map=}; shift;; *) shift;; esac\ndone\ncp "
+             (sh-quote inp) " \"$out\"\n[ -n \"$map\" ] && cp " (sh-quote (cat tmp "/test-linker.map")) " \"$map\"\nexit 0\n"))
+      (sh/chmod 448 fake-ld)
+      (sh/rm-rf dest)
+      (sh/exec-env (list (cons "ALIEN_WASM_LD" fake-ld))
+        (list "build/alien-run" "--lib-dir" "lib" "ext/touch/web/build_wasm.aln" mode "--out-dir" dest) "")))
+
+
+  ;; A mapped build that must be refused for `problem`, without publishing anything.
+  (def expect-mapped-rejection ((node-bin str) (tmp str) (mode str) (bytes str) (map str) (problem str)) -> bool (!fs !fs-ro !exec)
+    (let ((rr (mapped-build node-bin tmp mode bytes map problem)))
+      (chk (not (fx= (at rr 0) 0)) (cat "audit must reject: " problem))
+      (chk (s/contains (at rr 2) problem) (cat "audit stderr missing '" problem "': " (at rr 2)))
+      (chk (not (sh/exists-p (cat tmp "/reject-output"))) "reject-output must not exist")))
+
+
+  ;; The build script without its CLI, and a program that audits the release module against two synthetic witnesses:
+  ;; am_wasm_instance_gen in columns 0 and 1, and am_wasm_out_ptr in the columns selected by `expr`.
+  (def- two-witnesses ((src str) (expr str)) -> str
+    (cat (s/replace-all src "(proofs (linked-witnesses))" "(proofs (two-rows wasm))")
+         ";; The digest of the linked function `want`. The module imports no function, so indexes start at 0.\n"
+         "(def- digest-of ((code str) (p i64) (id i64) (want str) (names (map i64 str))) -> str\n"
+         "  (let* ((item (sized code p)) (b (at item 0)) (locals (leb b 0)) (entry (skip-locals b (at locals 1) (at locals 0))))\n"
+         "    (if (equal (get-or names id \"\") want) (s/bytes-to-hex (sha256 (witness-bytes b entry 0 names nil)))\n"
+         "      (digest-of code (at item 1) (+ id 1) want names))))\n"
+         "(def- two-rows ((b str)) -> (map str (list str))\n"
+         "  (let* ((parts (sections b 8 (map))) (names (name-map (get-or parts 0 \"\") 0)) (code (get-or parts 10 \"\"))\n"
+         "         (p (at (leb code 0) 1))\n"
+         "         (g (digest-of code p 0 \"am_wasm_instance_gen\" names))\n"
+         "         (d (digest-of code p 0 \"am_wasm_out_ptr\" names)))\n"
+         "    (put (put (map) \"am_wasm_instance_gen\" (list g g \"\" \"\"))\n"
+         "         \"am_wasm_out_ptr\" " expr ")))\n"
+         "(def xa-cli-main () -> i64 (!io !fs-ro) (audit (read-file (cadr (sys-argv))) nil) 0)\n"))
+
+  ;; Two digests that each match some Clang column pass only when one column has both. Audit the release module again, first
+  ;; with am_wasm_out_ptr's digest in column 0 (agreeing with am_wasm_instance_gen), then only in column 2 (disagreeing).
+  (def check-mixed-columns ((tmp str) (bytes str)) -> bool (!fs !fs-ro !exec)
+    (let* ((later (if (fx> (debug-function-id bytes "am_wasm_out_ptr") (debug-function-id bytes "am_wasm_instance_gen"))
+                    "am_wasm_out_ptr" "am_wasm_instance_gen"))
+           (text (read-file "ext/touch/web/build_wasm.aln"))
+           (main (string-find text "(def xa-cli-main " 0))
+           (src (sub text 0 main))
+           (script (cat tmp "/mixed-columns.aln"))
+           (cmd (list "build/alien-run" "--lib-dir" "lib" script (cat tmp "/alien_touch_vm.wasm")))
+           (problem (cat "changed linked recursion witness: " later)))
+      (chk (and (fx> main 0) (s/contains src "(proofs (linked-witnesses))")) "build_wasm entry point and proofs")
+      (write-file script (two-witnesses src "(list d \"\" \"\" \"\")"))
+      (let ((ok (sh/exec-cmd cmd "")))
+        (chk (fx= (at ok 0) 0) (cat "audit must accept two witnesses in one Clang column: " (at ok 2))))
+      (write-file script (two-witnesses src "(list \"\" \"\" d \"\")"))
+      (let ((rr (sh/exec-cmd cmd "")))
+        (chk (not (fx= (at rr 0) 0)) "audit must reject mixed Clang witness columns")
+        (chk (s/contains (at rr 2) problem) (cat "mixed-column audit stderr missing '" problem "': " (at rr 2))))))
+
+  ;; Check the mixed-toolchain witness set and mutated release Wasm binaries.
+  (def- check-audit-rejections ((node-bin str) (tmp str) (bytes str)) -> bool (!fs !fs-ro !exec)
+    (let* ((out-id (at (export-entry bytes "am_wasm_out_ptr") 0))
+           (gen-id (at (export-entry bytes "am_wasm_instance_gen") 0))
+           (cycle (replace-body (replace-body bytes out-id (self-call gen-id 0)) gen-id (self-call out-id 0)))
+           (leak (bytes-of (list 1 1 127 35 0 65 16 107 34 0 36 0 65 1 11)))
+           (early (cat (sub leak 0 (fx- (len leak) 1)) (bytes-of (list 12 0 32 0 65 16 106 36 0 65 1 11))))
+           (early-ret (bytes-of (list 1 1 127 35 0 65 16 107 34 0 36 0 65 1 15 11)))
+           (fall-th (bytes-of (list 1 1 127 35 0 65 16 107 34 0 36 0 2 64 32 0 65 16 106 36 0 11 65 1 11)))
+           (step-id (at (export-entry bytes "am_wasm_step") 0))
+           (ce (export-entry bytes "am_wasm_commit"))
+           (es (find-section bytes 7))
+           (wrong-sig (cat (sub bytes (at es 1) (at ce 1)) (cat (enc-uleb step-id) (sub bytes (at ce 2) (at es 2))))))
+      (check-mixed-columns tmp bytes)
+      (check-narrow-restore node-bin tmp bytes)
+      (expect-audit-rejection node-bin tmp (replace-body bytes out-id (self-call out-id 0)) "unaudited recursive edge: am_wasm_out_ptr")
+      (expect-audit-rejection node-bin tmp (s/replace-all bytes "sha-block" "sha-blocx") "missing hot function: (\"sha-block\")")
+      (expect-audit-rejection node-bin tmp cycle "call cycle at am_wasm_")
+      (expect-audit-rejection node-bin tmp (replace-body bytes out-id leak) "missing stack restore")
+      (expect-audit-rejection node-bin tmp (replace-body bytes out-id early) "stack restore bypassed by early exit")
+      (expect-audit-rejection node-bin tmp (replace-body bytes out-id early-ret) "stack restore bypassed by early exit")
+      (expect-audit-rejection node-bin tmp (replace-body bytes out-id fall-th) "control or side effect after stack restore")
+      (expect-audit-rejection node-bin tmp (replace-section bytes 7 wrong-sig) "wrong export signature: am_wasm_commit")))
+
+  ;; Every valid restored tail must pass validation and publish a module.
+  (def- narrow-restores ((node-bin str) (tmp str) (bytes str) (id i64) (frame str) (tails (list str))) -> bool (!fs !fs-ro !exec)
+    (if (null tails) t
+      (let ((r (mapped-build node-bin tmp "--release" (replace-body bytes id (cat frame (car tails)))
+                            (aot-map (aot-core-row)) "narrow return or terminal trap")))
+        (chk (= (at r 0) 0) (cat "narrow return/trap audit refused: " (at r 2)))
+        (chk (sh/file-p (cat tmp "/reject-output/alien_touch_vm.wasm")) "accepted audit must publish")
+        (narrow-restores node-bin tmp bytes id frame (cdr tails)))))
+
+  ;; Exact narrow integer results and terminal traps are valid after restore, but no new side effect is.
+  (def- check-narrow-restore ((node-bin str) (tmp str) (bytes str)) -> bool (!fs !fs-ro !exec)
+    (let* ((id (at (export-entry bytes "am_wasm_out_ptr") 0))
+           (frame (bytes-of (list 1 1 127 35 0 65 16 107 34 0 36 0 32 0 65 16 106 36 0)))
+           (ends (list (bytes-of (list 66 1 167 15 11))
+                       (bytes-of (list 65 1 172 167 15 11))
+                       (bytes-of (list 65 1 173 167 15 11))
+                       (bytes-of (list 0 11)))))
+      (narrow-restores node-bin tmp bytes id frame ends)
+      (expect-audit-rejection node-bin tmp
+        (replace-body bytes id (cat frame (bytes-of (list 65 0 65 1 54 2 0 65 1 11))))
+        "control or side effect after stack restore")
+      (expect-audit-rejection node-bin tmp
+        (replace-body bytes id (cat frame (bytes-of (list 0 65 1 11)))) "code after return/branch")
+      t))
+
+)

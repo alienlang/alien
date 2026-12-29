@@ -1,0 +1,153 @@
+;;; tests/web/slice_w_wasm_mods/sw_sticky_rows.aln -- Slice W Wasm ABI checks for tests/web/slice_w_wasm_test.aln.
+
+(module slice_w_wasm_mods.sw_sticky_rows
+  (import sjson :as j)
+  (import str :as s)
+  (import slice_w_wasm_mods.sw_counter_cmds :only (c-call c-stage chk-empty-out run-shim))
+  (import slice_w_wasm_mods.sw_kit :only (BAD-U32 chk-eq-i chk-eq-s chk-rej make-ambp make-ambs-chunk make-amev make-identity-amdp))
+  (export gate-rows region-rows run-table sticky-rows tape-rows)
+
+
+  ;; Run (cmd . want) pairs: "" checks nothing, "rc:N" wants status N, "rej:N" wants it with an untouched snapshot,
+  ;; "out:N" wants an empty record with status N, and any other string is a sticky-header result `status:id:offset`.
+  (def run-table ((node-bin str) (label str) (rows (list (pair str str)))) -> (vec any) !exec
+    (let ((res (run-shim node-bin (row-cmds rows nil))))
+      (check-table rows res 0 label)
+      res))
+
+
+  ;; The commands of `run-table` rows.
+  (def- row-cmds ((rows (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null rows) (reverse acc) (row-cmds (cdr rows) (cons (car (car rows)) acc))))
+
+
+  ;; Check each row of `run-table` against its result.
+  (def- check-table ((rows (list (pair str str))) (res (vec any)) (i i64) (label str)) -> bool
+    (if (null rows) t
+      (let* ((want (cdr (car rows))) (r (at res i)) (what (cat label " row " (str i))))
+        (cond
+          ((equal want "") t)
+          ((s/starts-with want "rej:") (chk-rej r (int (sub want 4 (len want))) what))
+          ((s/starts-with want "rc:") (chk-eq-i (j/jget-int r "rc" -999) (int (sub want 3 (len want))) what))
+          ((s/starts-with want "out:") (chk-empty-out (j/jget-map r "out" (map)) (int (sub want 4 (len want))) what))
+          (t (chk-eq-s (cat (str (j/jget-int r "status" -999)) ":" (j/jget-str r "id" "") ":" (j/jget-str r "yOffsetQ4" ""))
+                       want what)))
+        (check-table (cdr rows) res (fx+ i 1) label))))
+
+
+  ;; JSON objects of (vec id top height) sections.
+  (def- sections-json ((hs (list (vec i64))) (acc (list str))) -> str
+    (if (null hs) (string-join (reverse acc) ",")
+      (let ((h (car hs)))
+        (sections-json (cdr hs) (cons (cat "{\"id\":" (str (at h 0)) ",\"top\":" (j/encode (cat (str (at h 1)) "n"))
+                                           ",\"height\":" (str (at h 2)) "}") acc)))))
+
+
+  ;; A sticky-header query over (vec id top height) sections at scroll position y.
+  (def- c-sticky ((y i64) (hs (list (vec i64)))) -> str
+    (cat "{\"op\":\"vl\",\"fn\":\"sticky\",\"y\":" (j/encode (cat (str y) "n")) ",\"hs\":[" (sections-json hs nil) "]}"))
+
+
+  ;; Sticky headers at every bound of the scroll, top, height and count checks, and with a next header past the first.
+  (def sticky-rows () -> (list (pair str str))
+    (let ((lim 70368744177664))
+      (list
+        (cons (c-sticky (fx- 0 lim) (list (vec 7 (fx- 0 lim) 5))) "1:7n:0n")
+        (cons (c-sticky lim (list (vec 7 lim 1000000000))) "1:7n:0n")
+        (cons (c-sticky (fx- -1 lim) (list (vec 7 0 5))) "-1::")
+        (cons (c-sticky (fx+ lim 1) (list (vec 7 0 5))) "-1::")
+        (cons (c-sticky 0 (list (vec 7 (fx+ lim 1) 5))) "-1::")
+        (cons (c-sticky 0 (list (vec 7 (fx- -1 lim) 5))) "-1::")
+        (cons (c-sticky 0 (list (vec 7 0 -1))) "-1::")
+        (cons (c-sticky 0 (list (vec 7 0 1000000001))) "-1::")
+        (cons (c-sticky 0 nil) "0::")
+        (cons (c-sticky 50 (list (vec 7 100 5))) "0::")
+        (cons (c-sticky 50 (list (vec 4294967299 0 80) (vec 8 100 80) (vec 9 200 80))) "1:4294967299n:-30n")
+        (cons (c-stage 1 (s/repeat (bytes-byte 0) 6168)) "")
+        (cons (c-call "prim_sticky_header" (vec 256 "0n") nil) "rc:1")
+        (cons (c-call "prim_sticky_header" (vec 257 "0n") nil) "rc:-1")
+        (cons (c-call "prim_sticky_header" (vec (BAD-U32) "0n") nil) "rc:-1"))))
+
+
+  ;; Rejections against an empty output record, so that a gate which lets a bad call reach the core is seen to write it.
+  (def gate-rows ((wasm-path str) (counter str) (dev bool)) -> (list (pair str str))
+    (let* ((n (len counter)) (big (BAD-U32)) (state "{\"op\":\"state\"}")
+           (ev-vp (make-amev 1 0 0 0 1 0 0 0 0 "")) (ambs (make-ambs-chunk 1 9 9 0 1 (make-ambp 1 9 9)))
+           (turn (list (cons (c-stage 1 ev-vp) "") (cons (c-call "step" (vec (len ev-vp)) nil) "rc:1"))))
+      (append
+        (list (cons (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}") "")
+              (cons (c-call "init" (vec 0 0 0) nil) "rc:0")
+              (cons (c-stage 0 counter) "") (cons (c-call "load_bytecode" (vec n) nil) "rc:0") (cons state "out:0")
+              (cons (c-call "emit_recovery_reset" (vec) t) "rej:-1")
+              (cons (c-call "step" (vec "$CAP1_1") t) "rej:-1")
+              (cons (c-stage 1 ambs) "")
+              (cons (c-call "ambs_admit_direct" (vec "$CAP1_1") t) "rej:-1")
+              (cons (c-call "ambs_feed" (vec 0) t) "rej:-1")
+              (cons (c-call "ambs_feed" (vec "$CAP1_1") t) "rej:-1")
+              (cons (c-call "ambs_feed" (vec (len ambs)) nil) "rc:0")
+              (cons (c-call "anim_start_spring" (vec 1 23 1 0 0 100 300 26) nil) "rc:65536")
+              (cons (c-call "anim_cancel" (vec 0) nil) "rc:0") (cons (c-call "anim_cancel" (vec 65536) nil) "rc:1"))
+        (append
+          turn
+          (append
+            (list (cons (c-stage 2 (cat "AMMR" (s/repeat (bytes-byte 0) 20))) "")
+                  (cons (c-call "provide_measures" (vec "$TOK_FLIP" 24) t) "rej:-1")
+                  (cons "{\"op\":\"measure_reply\",\"save\":true}" "")
+                  (cons (c-call "provide_measures" (vec "$TOK" 24) nil) "rc:-1") (cons state "out:-1")
+                  (cons (c-call "abort" (vec "$TOK" 1) nil) "rc:0") (cons state "out:0"))
+            (if (not dev) nil
+              (list (cons (c-stage 1 (cat counter (make-identity-amdp counter nil))) "")
+                    (cons (c-call "apply_delta" (vec 0 84) t) "rej:-1")
+                    (cons (c-call "apply_delta" (vec n 0) t) "rej:-1")
+                    (cons (c-call "apply_delta" (vec 1 big) t) "rej:-1")
+                    (cons (c-call "apply_delta" (vec "$CAP1_1" 1) t) "rej:-1")
+                    (cons (c-call "tape_replay_reload" (vec n 0) t) "rej:-1"))))))))
+
+
+  ;; Dev tape without a checkpoint: starting it over unacknowledged effects fails and leaves nothing to replay. A turn that
+  ;; was aborted is not recorded by the commit of a later recovery turn, nor is a turn that commits after a failed start
+  ;; or after the tape stops.
+  (def tape-rows ((wasm-path str) (eff-bc str)) -> (list (pair str str))
+    (let ((n (len eff-bc)) (vp (make-amev 1 0 0 0 1 0 0 0 0 "")) (pop (make-amev 7 1 1 0 1 0 0 0 1 ""))
+          (vp2 (make-amev 1 1 2 0 1 0 0 0 0 "")))
+      (list (cons (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}") "")
+            (cons (c-call "init" (vec 0 2 1) nil) "rc:0")
+            (cons (c-stage 0 eff-bc) "") (cons (c-call "load_bytecode" (vec n) nil) "rc:0")
+            (cons (c-stage 1 vp) "") (cons (c-call "step" (vec (len vp)) nil) "rc:2")
+            (cons (c-call "commit" (vec "$TOK") nil) "rc:0")
+            (cons (c-stage 1 pop) "") (cons (c-call "step" (vec (len pop)) nil) "rc:2")
+            (cons (c-call "commit" (vec "$TOK") nil) "rc:0")
+            (cons (c-call "tape_start" (vec) nil) "rc:-17") (cons (c-call "tape_replay_reload" (vec n 0) t) "rej:-17")
+            (cons (c-call "ack_effects" (vec) nil) "rc:0")
+            (cons "{\"op\":\"state\"}" "out:0")
+            (cons (c-call "tape_replay_reload" (vec n 0) t) "rej:-1")
+            (cons (c-stage 1 vp2) "") (cons (c-call "step" (vec (len vp2)) nil) "rc:2")
+            (cons (c-call "commit" (vec "$TOK") nil) "rc:0") (cons (c-call "tape_count" (vec) nil) "rc:0")
+            (cons (c-call "tape_start" (vec) nil) "rc:0")
+            (cons (c-call "tape_replay_reload" (vec "$CAP0_1" 0) t) "rej:-1")
+            (cons (c-stage 1 vp2) "") (cons (c-call "step" (vec (len vp2)) nil) "rc:2")
+            (cons (c-call "abort" (vec "$TOK" 1) nil) "rc:0")
+            (cons (c-call "emit_recovery_reset" (vec) nil) "rc:2") (cons (c-call "commit" (vec "$TOK") nil) "rc:0")
+            (cons (c-call "tape_count" (vec) nil) "rc:0")
+            (cons (c-stage 1 vp2) "") (cons (c-call "step" (vec (len vp2)) nil) "rc:2")
+            (cons (c-call "tape_stop" (vec) nil) "rc:0") (cons (c-call "commit" (vec "$TOK") nil) "rc:0")
+            (cons (c-call "tape_count" (vec) nil) "rc:0"))))
+
+
+  ;; Page-capped modules: a failed init leaves only its status, a failed region reports OOM, and a region kept from a
+  ;; smaller tier survives a failed growth of a larger one but is never handed out inside its slab.
+  (def region-rows ((p30 str) (p-large str) (ambs str)) -> (list (pair str str))
+    (let ((inst (lambda ((p str)) -> (pair str str) (cons (cat "{\"op\":\"inst\",\"path\":" (j/encode p) "}") "")))
+          (init (lambda ((tier i64)) -> str (c-call "init" (vec 0 0 tier) nil)))
+          (vl (c-call "varlist_init" (vec 10 1600) nil)) (state "{\"op\":\"state\"}"))
+      (list
+        (funcall inst p30) (cons (funcall init 2) "rc:-7") (cons state "out:-7")
+        (cons (funcall init 0) "rc:0") (cons state "out:0")
+        (funcall inst p-large)
+        (cons (funcall init 0) "rc:0") (cons vl "rc:0") (cons (c-call "destroy" (vec) nil) "")
+        (cons (funcall init 2) "rc:0") (cons vl "rc:-7")
+        (cons (c-stage 1 ambs) "") (cons (c-call "ambs_feed" (vec (len ambs)) nil) "rc:-7")
+        (cons state "out:-7")
+        (cons (c-call "destroy" (vec) nil) "")
+        (cons (funcall init 0) "rc:0") (cons vl "rc:0"))))
+)

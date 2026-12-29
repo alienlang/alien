@@ -1,0 +1,189 @@
+;;; tests/web/slice_w_wasm_mods/sw_tape_animation.aln -- Slice W Wasm ABI checks for tests/web/slice_w_wasm_test.aln.
+
+(module slice_w_wasm_mods.sw_tape_animation
+  (import sjson :as j)
+  (import str :as s)
+  (import slice_w_wasm_mods.sw_counter_cmds :only (c-call c-stage run-shim))
+  (import slice_w_wasm_mods.sw_kit :only (IDLE INVALID chk chk-eq-i chk-eq-s make-ambp make-ambs-chunk make-amev make-identity-amdp))
+  (import slice_w_wasm_mods.sw_physics :only (verify-phys-ambs-vl))
+  (export exercise-anim-ambs-varlist exercise-tape)
+
+
+  ;; Exercise dev-only AmDevTape (record, abort unrecorded, replay +2 -> Count: 6, trap rollback -> Count: 8, stop, live, AMDP).
+  (def exercise-tape ((node-bin str) (wasm-path str) (counter str) (dbl str) (trap-bc str)) -> bool !exec
+    (let* ((ev-vp (make-amev 1 0 0 0 1 0 0 0 0 ""))
+           (r0 (run-shim node-bin
+                 (list (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                       (c-call "init" (vec 0 0 0) nil) "{\"op\":\"state\"}"
+                       (c-call "tape_count" (vec) nil)
+                       (c-stage 0 counter) (c-call "load_bytecode" (vec (len counter)) nil)
+                       (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil)
+                       "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}"
+                       (c-call "commit" (vec "$TOK") nil)
+                       "{\"op\":\"state\"}")))
+           (tap-id (j/jget-int (at r0 8) "tapId" 0))
+           (ve0 (j/jget-int (at r0 10) "ve" 0))
+           (fs0 (j/jget-int (at r0 10) "fs" 0))
+           (_ (chk (fx> tap-id 0) "counter tap binding found"))
+           (mk-tap (lambda ((ve i64) (fs i64)) (make-amev 2 ve fs 0 1 tap-id 1 0 ve "")))
+           (t1 (funcall mk-tap ve0 fs0))
+           (t2 (funcall mk-tap ve0 (fx+ fs0 1)))
+           (t3 (funcall mk-tap ve0 (fx+ fs0 2)))
+           (t4 (funcall mk-tap ve0 (fx+ fs0 3)))
+           (t5 (funcall mk-tap ve0 (fx+ fs0 4)))
+           (t6 (funcall mk-tap ve0 (fx+ fs0 5)))
+           (id-ok (make-identity-amdp counter nil))
+           (id-bad (make-identity-amdp counter t))
+           (both-ok (cat counter id-ok))
+           (both-bad (cat counter id-bad))
+           (cmds
+            (list
+              (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+              (c-call "init" (vec 0 0 0) nil) "{\"op\":\"state\"}"
+              (c-call "tape_count" (vec) nil)
+              (c-stage 0 counter) (c-call "load_bytecode" (vec (len counter)) nil)
+              (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil)
+              "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+              (c-stage 0 dbl) (c-call "tape_replay_reload" (vec (len dbl) 3) nil)
+              (c-call "tape_start" (vec) nil) "{\"op\":\"state\"}"
+              (c-stage 1 t1) (c-call "step" (vec (len t1)) nil) "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+              (c-stage 1 t2) (c-call "step" (vec (len t2)) nil) "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+              (c-stage 1 t3) (c-call "step" (vec (len t3)) nil) "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+              (c-stage 1 t4) (c-call "step" (vec (len t4)) nil) "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "abort" (vec "$TOK" 1) nil)
+              (c-call "tape_count" (vec) nil) "{\"op\":\"state\"}"
+              (c-stage 0 dbl) (c-call "tape_replay_reload" (vec (len dbl) 3) nil)
+              "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+              "{\"op\":\"state\"}" (c-call "tape_count" (vec) nil)
+              (c-stage 0 trap-bc) (c-call "tape_replay_reload" (vec (len trap-bc) 3) nil) "{\"op\":\"state\"}"
+              (c-stage 1 t5) (c-call "step" (vec (len t5)) nil) "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+              (c-call "tape_count" (vec) nil) (c-call "tape_stop" (vec) nil)
+              (c-stage 1 t6) (c-call "step" (vec (len t6)) nil) "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+              (c-call "tape_count" (vec) nil)
+              (c-stage 0 counter) (c-call "hot_reload_live" (vec (len counter) 0 3) nil)
+              "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil) "{\"op\":\"state\"}"
+              (c-call "apply_delta" (vec 0 (len id-ok)) nil)
+              (c-stage 1 both-ok) (c-call "apply_delta" (vec (len counter) (len id-ok)) nil) "{\"op\":\"state\"}"
+              (c-stage 1 both-bad) (c-call "apply_delta" (vec (len counter) (len id-bad)) nil)
+              (c-call "apply_delta_unverified" (vec (len counter) (len id-bad)) nil)
+              (c-call "hot_reload_live" (vec (len counter) 0 3) nil) "{\"op\":\"state\"}"
+              (c-call "destroy" (vec) nil) (c-call "init" (vec 0 0 0) nil) (c-call "tape_count" (vec) nil) (c-call "destroy" (vec) nil)))
+           (r (run-shim node-bin cmds)))
+      (chk-eq-i (j/jget-int (at r 3) "rc" -1) 0 "initial tape_count == 0")
+      (chk-eq-i (j/jget-int (at r 11) "rc" 0) (INVALID) "replay before tape_start -> INVALID")
+      (chk (fx> (j/jget-int (at r 13) "mem" 0) (j/jget-int (at r 2) "mem" 0)) "tape_start grows pages")
+      (chk-eq-i (j/jget-int (at r 30) "rc" -1) 3 "3 committed taps only")
+      (chk-eq-s (str (at (j/jget-vec (at r 34) "labels" (vec)) 0)) "Count: 6" "replayed 3x +2 -> Count: 6")
+      (chk-eq-i (j/jget-int (at r 36) "ce" 0) (fx+ (j/jget-int (at r 31) "ce" 0) 1) "replay bumps code_epoch")
+      (chk-eq-i (j/jget-int (at r 37) "rc" -1) 3 "replay does not re-record")
+      (chk-eq-i (j/jget-int (at r 39) "rc" 0) -3 "trap replay -> -3")
+      (chk-eq-i (j/jget-int (j/jget-map (at r 40) "out" (map)) "meta1" 0) 1 "turn 1 trapped")
+      (chk-eq-i (j/jget-int (at r 40) "ts" -1) (IDLE) "rolled back to IDLE")
+      (chk-eq-s (str (at (j/jget-vec (at r 43) "labels" (vec)) 0)) "Count: 8" "rolled back to +2 code -> Count: 8")
+      (chk-eq-i (j/jget-int (at r 45) "rc" -1) 4 "tape_count == 4")
+      (chk-eq-i (j/jget-int (at r 51) "rc" -1) 4 "stopped tape records nothing")
+      (chk-eq-i (j/jget-int (at r 56) "ce" 0) (fx+ (j/jget-int (at r 31) "ce" 0) 2) "hot_reload_live bumps code_epoch")
+      (chk-eq-i (j/jget-int (at r 57) "rc" 0) (INVALID) "apply_delta(0) -> INVALID")
+      (chk-eq-i (j/jget-int (at r 59) "rc" -1) 0 "identity AMDP succeeds")
+      (chk-eq-s (j/jget-str (j/jget-map (at r 60) "out" (map)) "borrowed" "") (s/bytes-to-hex counter) "identity AMDP rebuilds base")
+      (chk-eq-i (j/jget-int (at r 62) "rc" 0) -22 "standalone apply rejects wrong target digest")
+      (chk-eq-i (j/jget-int (at r 63) "rc" -1) 0 "dev rebuild defers target verification")
+      (chk-eq-i (j/jget-int (at r 64) "rc" 0) -22 "dev load rejects wrong target digest")
+      (chk-eq-i (j/jget-int (at r 65) "ce" 0) (j/jget-int (at r 56) "ce" -1) "rejection preserves code epoch")
+      (chk-eq-i (j/jget-int (at r 68) "rc" -1) 0 "destroy drops tape")
+      t))
+
+
+  ;; Exercise Wave 12A 120 Hz physics, Wave 13B AMBS v2 chunk + gated direct transport, and Wave 14C VarList + gesture reducers.
+  (def exercise-anim-ambs-varlist ((node-bin str) (wasm-path str)) -> bool !exec
+    (let* ((bp12 (make-ambp 0 7 12))
+           (bp14 (make-ambp 0 7 14))
+           (bp82 (make-ambp 0 8 2))
+           (hex-p (lambda ((b str)) (j/encode (s/bytes-to-hex b)))))
+      (->>
+        (list
+          (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+          (c-call "init" (vec 2 0 0) nil)
+          ;; 1. Physics: retarget + settle + neg/NaN dtUs + cancel isolation
+          "{\"op\":\"phys_new\",\"useRaf\":false}"
+          "{\"op\":\"phys_start\",\"tag\":\"s0\",\"node\":7,\"prop\":23,\"unit\":1,\"cur\":1,\"vel\":0,\"tgt\":2.4,\"stiff\":300,\"damp\":26}"
+          "{\"op\":\"phys_act\",\"act\":\"retarget\",\"tag\":\"s0\",\"tgt\":2}"
+          "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":240,\"untilIdle\":true}"
+          "{\"op\":\"phys_start\",\"tag\":\"A\",\"node\":9,\"prop\":23,\"unit\":1,\"cur\":0,\"vel\":0,\"tgt\":1,\"stiff\":300,\"damp\":26}"
+          "{\"op\":\"phys_start\",\"tag\":\"B\",\"node\":9,\"prop\":23,\"unit\":1,\"cur\":0,\"vel\":0,\"tgt\":2,\"stiff\":300,\"damp\":26}"
+          "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":-1,\"n\":1}"
+          "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":\"NaN\",\"n\":1}"
+          "{\"op\":\"phys_act\",\"act\":\"cancel\",\"tag\":\"A\"}"
+          "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":240,\"untilIdle\":true}"
+          ;; R1-P1
+          "{\"op\":\"phys_new\",\"useRaf\":false}"
+          "{\"op\":\"phys_start\",\"tag\":\"A\",\"node\":1,\"prop\":23,\"unit\":1,\"cur\":0,\"vel\":0,\"tgt\":100,\"stiff\":5,\"damp\":1,\"hooks\":[{\"on\":\"first\",\"kind\":\"start\",\"tag\":\"C\",\"node\":3,\"prop\":23,\"cur\":10,\"tgt\":20,\"stiff\":300,\"damp\":26}]}"
+          "{\"op\":\"phys_start\",\"tag\":\"B\",\"node\":2,\"prop\":23,\"unit\":1,\"cur\":7,\"vel\":0,\"tgt\":7,\"stiff\":300,\"damp\":26}"
+          "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":1}"
+          "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":240}"
+          "{\"op\":\"phys_act\",\"act\":\"cancel\",\"tag\":\"A\"}"
+          "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":0,\"n\":0}"
+          ;; R1-P2
+          "{\"op\":\"phys_new\",\"useRaf\":false}"
+          "{\"op\":\"phys_start\",\"tag\":\"B\",\"node\":2,\"prop\":23,\"unit\":1,\"cur\":5,\"vel\":0,\"tgt\":5,\"stiff\":300,\"damp\":26,\"hooks\":[{\"on\":\"done\",\"kind\":\"start\",\"tag\":\"C1\",\"node\":4,\"prop\":23,\"cur\":0,\"tgt\":30,\"stiff\":300,\"damp\":26},{\"on\":\"done\",\"kind\":\"start\",\"tag\":\"C2\",\"node\":5,\"prop\":23,\"cur\":0,\"tgt\":40,\"stiff\":300,\"damp\":26}]}"
+          "{\"op\":\"phys_start\",\"tag\":\"B2\",\"node\":6,\"prop\":23,\"unit\":1,\"cur\":9,\"vel\":0,\"tgt\":9,\"stiff\":300,\"damp\":26}"
+          "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":1}"
+          "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":240,\"untilIdle\":true}"
+          ;; R1-P4
+          "{\"op\":\"phys_new\",\"useRaf\":false}"
+          "{\"op\":\"phys_start\",\"tag\":\"A\",\"node\":1,\"prop\":23,\"unit\":1,\"cur\":0,\"vel\":0,\"tgt\":50,\"stiff\":300,\"damp\":26,\"hooks\":[{\"on\":\"first\",\"kind\":\"cancel\",\"ref\":\"B\"},{\"on\":\"first\",\"kind\":\"start\",\"tag\":\"D\",\"node\":4,\"prop\":23,\"cur\":1000,\"tgt\":1000,\"stiff\":300,\"damp\":26}]}"
+          "{\"op\":\"phys_start\",\"tag\":\"B\",\"node\":2,\"prop\":23,\"unit\":1,\"cur\":0,\"vel\":0,\"tgt\":30,\"stiff\":300,\"damp\":26}"
+          "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":1}"
+          "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":240,\"untilIdle\":true}"
+          ;; R2 chained + nested rAF
+          "{\"op\":\"phys_new\",\"useRaf\":true}"
+          "{\"op\":\"phys_act\",\"act\":\"chain\"}"
+          ;; 2. AMBS v2 13 checks
+          "{\"op\":\"ambs_new\",\"mode\":\"std\"}"
+          (cat "{\"op\":\"ambs\",\"kind\":\"direct\",\"hex\":" (funcall hex-p (make-ambp 1 7 10)) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"direct\",\"hex\":" (funcall hex-p (make-ambp 1 7 5)) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 2 7 12 0 2 (sub bp12 0 10))) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"direct\",\"hex\":" (funcall hex-p (make-ambp 0 7 11)) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 0 7 12 1 2 (sub bp12 10 20))) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 2 7 14 0 2 (sub bp14 0 10))) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"direct\",\"hex\":" (funcall hex-p (make-ambp 0 7 15)) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 0 7 14 1 2 (sub bp14 10 20))) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 0 7 17 0 1 (make-ambp 0 7 16))) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"failNext\":true,\"hex\":" (funcall hex-p (make-ambs-chunk 0 7 18 0 1 (make-ambp 0 7 18))) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 1 8 0 0 1 (make-ambp 1 8 0))) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"direct\",\"hex\":" (funcall hex-p (make-ambp 0 7 18)) "}")
+          (c-call "ambs_commit_direct" (vec 1 0) nil)
+          (c-call "ambs_commit" (vec 1 0) nil)
+          (c-call "ambs_commit" (vec 9 0) nil)
+          (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 2 8 2 0 2 (sub bp82 0 10))) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 0 7 18 1 2 (sub bp82 10 20))) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 0 8 2 1 2 (sub bp82 10 20))) "}")
+          (cat "{\"op\":\"ambs_new\",\"mode\":\"reenter\",\"reBp\":" (funcall hex-p (make-ambp 0 8 4)) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"direct\",\"hex\":" (funcall hex-p (make-ambp 0 8 3)) "}")
+          (cat "{\"op\":\"ambs_new\",\"mode\":\"cross\",\"reBp\":" (funcall hex-p (make-ambp 0 8 6)) "}")
+          (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 0 8 5 0 1 (make-ambp 0 8 5))) "}")
+          ;; 3. VarList + stickyHeader + gesture reducers + out-of-range guards
+          "{\"op\":\"vl\",\"fresh\":true,\"fn\":\"sticky\",\"hs\":[{\"id\":10,\"top\":1000,\"height\":400},{\"id\":20,\"top\":2000,\"height\":400},{\"id\":21,\"top\":2000,\"height\":400}],\"y\":2100}"
+          "{\"op\":\"vl\",\"fn\":\"sticky\",\"hs\":[{\"id\":10,\"top\":1000,\"height\":400},{\"id\":20,\"top\":2000,\"height\":400}],\"y\":1800}"
+          "{\"op\":\"vl\",\"fn\":\"sticky\",\"hs\":[{\"id\":1,\"top\":500,\"height\":100},{\"id\":2,\"top\":400,\"height\":100}],\"y\":450}"
+          "{\"op\":\"vl\",\"fn\":\"init\",\"cnt\":0,\"defH\":1600}"
+          "{\"op\":\"vl\",\"fn\":\"init\",\"cnt\":4097,\"defH\":1600}"
+          "{\"op\":\"vl\",\"fn\":\"init\",\"cnt\":1000,\"defH\":1600}"
+          "{\"op\":\"vl\",\"fn\":\"setH\",\"idx\":2,\"h\":2400,\"anchor\":5,\"scroll\":8000,\"vp\":4800}"
+          "{\"op\":\"vl\",\"fn\":\"win\",\"scroll\":8800,\"vp\":4800,\"over\":1}"
+          "{\"op\":\"vl\",\"fn\":\"init\",\"cnt\":300,\"defH\":16}"
+          "{\"op\":\"vl\",\"fn\":\"win\",\"scroll\":0,\"vp\":4800,\"over\":2}"
+          "{\"op\":\"vl\",\"fn\":\"pull\",\"st\":\"0n\",\"ev\":0,\"dy\":2048}"
+          "{\"op\":\"vl\",\"fn\":\"swipe\",\"st\":\"0n\",\"ev\":0,\"dx\":220,\"w\":400,\"thr\":100}"
+          "{\"op\":\"vl\",\"fn\":\"sheet\",\"st\":\"0n\",\"ev\":5,\"dy\":0,\"vy\":0,\"vh\":1000,\"d0\":0,\"d1\":200,\"d2\":100,\"allow\":false}"
+          "{\"op\":\"vl\",\"fn\":\"init\",\"cnt\":4294967297,\"defH\":1600}"
+          "{\"op\":\"vl\",\"fn\":\"init\",\"cnt\":-1,\"defH\":1600}"
+          "{\"op\":\"vl\",\"fn\":\"win\",\"scroll\":0,\"vp\":4800,\"over\":-1}"
+          "{\"op\":\"vl\",\"fn\":\"win\",\"scroll\":\"18446744073709551716n\",\"vp\":4800,\"over\":1}"
+          "{\"op\":\"vl\",\"fn\":\"setH\",\"idx\":4294967296,\"h\":2400,\"anchor\":0,\"scroll\":0,\"vp\":4800}"
+          "{\"op\":\"vl\",\"fn\":\"sticky\",\"hs\":[{\"id\":1,\"top\":\"18446744073709551716n\",\"height\":100}],\"y\":200}"
+          (c-call "destroy" (vec) nil) (c-call "init" (vec 2 4294967295 0) nil)
+          "{\"op\":\"vl\",\"fn\":\"init\",\"cnt\":50,\"defH\":1600}"
+          (c-call "destroy" (vec) nil))
+        (run-shim node-bin)
+        verify-phys-ambs-vl)))
+)

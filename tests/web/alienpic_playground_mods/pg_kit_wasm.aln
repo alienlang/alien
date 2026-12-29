@@ -1,0 +1,172 @@
+;;; tests/web/alienpic_playground_mods/pg_kit_wasm.aln -- pure-Alien E2E scenario groups for tests/web/alienpic_playground_e2e_test.aln.
+
+(module alienpic_playground_mods.pg_kit_wasm
+  (import base64 :as b64)
+  (import alienpic_playground_mods.pg_kit_json :only (chk))
+  (import alienpic_playground_mods.pg_macros :only (blist))
+  (export build-synthetic-os-wasm-b64 check-wasm-file read-u32-le repeat-str rewrite-alnm-meta-b64 wrap-nested)
+
+
+  ;; Repeat string s n times into !strbuf sb in O(n * len(s)).
+  (def- repeat-str-loop ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (repeat-str-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+
+  ;; Repeat string s n times.
+  (def repeat-str ((s str) (n i64)) -> str (repeat-str-loop s n (strbuf-new (fx* n (len s)))))
+
+
+  ;; Build nested expression wrapping inner n times with open and close strings.
+  (def wrap-nested ((open str) (inner str) (close str) (n i64)) -> str (cat (repeat-str open n) inner (repeat-str close n)))
+
+
+  ;; Encode integer byte list bs into !strbuf sb as raw bytes.
+  (def- push-bytes ((sb !strbuf) (bs (list i64))) -> !strbuf
+    (if (null bs) sb (push-bytes (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+
+  ;; Encode unsigned LEB128 integer v into a byte list.
+  (def- uleb-loop ((v i64) (acc (list i64))) -> (list i64)
+    (let ((b (fxand v 127)) (nv (fxshr v 7)))
+      (if (fx= nv 0) (reverse (cons b acc)) (uleb-loop nv (cons (fxor b 128) acc)))))
+
+
+  ;; Encode signed LEB128 integer v into a byte list.
+  (def- sleb-loop ((v i64) (acc (list i64))) -> (list i64)
+    (let* ((b (fxand v 127)) (nv (fxshr v 7))
+           (done (or (and (fx= nv 0) (fx= (fxand b 64) 0)) (and (fx= nv -1) (not (fx= (fxand b 64) 0))))))
+      (if done (reverse (cons b acc)) (sleb-loop nv (cons (fxor b 128) acc)))))
+
+
+  ;; Convert string s[i..n) into a list of byte integers.
+  (def- str-to-blist ((s str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (str-to-blist s (fx+ i 1) n (cons (byte s i) acc))))
+
+
+  ;; Encode Wasm length-prefixed UTF-8 string bytes.
+  (def- wasm-str ((s str)) -> (list i64) (append (uleb-loop (len s) nil) (str-to-blist s 0 (len s) nil)))
+
+
+  ;; Wrap Wasm section id + ULEB length + body bytes.
+  (def- wasm-sec ((id i64) (body (list i64))) -> (list i64) (append (cons id (uleb-loop (len body) nil)) body))
+
+
+  ;; Wrap Wasm function body with ULEB length and trailing 0x0b end opcode.
+  (def- wasm-fn-body ((locals (list i64)) (instrs (list i64))) -> (list i64)
+    (let ((b (blist locals instrs (list 11)))) (append (uleb-loop (len b) nil) b)))
+
+
+  ;; Build synthetic Wasm32 OS kernel (persistent-trap=t or one-shot trap on boot_id=1 & inl>=220) as base64.
+  (def build-synthetic-os-wasm-b64 ((persistent-trap bool)) -> str
+    (let* ((boot-j (cat "{\"ok\":true,\"principals\":{\"init\":{\"dom\":\"init\",\"gen\":1,\"tok\":\"t1\"},"
+                        "\"shell\":{\"dom\":\"shell\",\"gen\":1,\"tok\":\"t2\"}}}"))
+           (read-j (cat "{\"ok\":true,\"output\":{\"obj\":\"o_sysinfo\",\"valid\":true,\"rights\":33,"
+                        "\"rows\":[],\"items\":[],\"next_cursor\":\"\",\"truncated\":false,\"tick\":1,"
+                        "\"framed_ro\":true},\"effects\":[]}"))
+           (bl (len boot-j)) (rl (len read-j))
+           (type-sec (wasm-sec 1 (list 5 96 1 127 1 127 96 2 127 127 0 96 6 126 126 127 126 127 126 1 126
+                                       96 2 127 126 1 126 96 3 126 127 126 1 126)))
+           (glob-sec (wasm-sec 6 (blist (list 3 127 1 65) (sleb-loop 4096 nil) (list 11 127 1 65 0 11 127 1 65 0 11))))
+           (exp-sec (wasm-sec 7 (blist (list 6) (wasm-str "memory") (list 2 0) (wasm-str "alien_wasm_alloc") (list 0 0)
+                                       (wasm-str "alien_wasm_free") (list 0 1) (wasm-str "os_k_boot") (list 0 2)
+                                       (wasm-str "os_k_exec") (list 0 3) (wasm-str "os_k_read") (list 0 4))))
+           (b-alloc (wasm-fn-body (list 1 1 127) (list 35 0 33 1 32 1 32 0 106 65 16 106 36 0 32 1)))
+           (b-boot (wasm-fn-body (list 1 1 127)
+                     (blist (list 32 0 167 36 1 65 0 36 2 65 0 33 6 2 64 3 64 32 6 65) (sleb-loop bl nil)
+                            (list 79 13 1 32 4 32 6 106 32 6 65 32 106 45 0 0 58 0 0 32 6 65 1 106 33 6 12 0 11 11 66)
+                            (sleb-loop bl nil))))
+           (b-exec (wasm-fn-body (list 0)
+                     (if persistent-trap (list 0)
+                       (blist (list 35 1 65 1 70 32 1 167 65) (sleb-loop 220 nil) (list 78 113 4 64 0 11 66 0)))))
+           (b-read (wasm-fn-body (list 1 1 127)
+                     (blist (list 65 0 33 3 2 64 3 64 32 3 65) (sleb-loop rl nil)
+                            (list 79 13 1 32 1 32 3 106 32 3 65) (sleb-loop 256 nil)
+                            (list 106 45 0 0 58 0 0 32 3 65 1 106 33 3 12 0 11 11 66) (sleb-loop rl nil))))
+           (code-sec (wasm-sec 10 (blist (list 5) b-alloc (wasm-fn-body (list 0) nil) b-boot b-exec b-read)))
+           (data-sec (wasm-sec 11 (blist (list 2 0 65 32 11) (uleb-loop bl nil) (str-to-blist boot-j 0 bl nil)
+                                         (list 0 65) (sleb-loop 256 nil) (list 11)
+                                         (uleb-loop rl nil) (str-to-blist read-j 0 rl nil))))
+           (all (blist (list 0 97 115 109 1 0 0 0) type-sec (wasm-sec 3 (list 5 0 1 2 3 4))
+                       (wasm-sec 5 (list 1 0 16)) glob-sec exp-sec code-sec data-sec)))
+      (b64/base64-encode (strbuf-to-str (push-bytes (strbuf-new (len all)) all)))))
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pure-Alien CRC32C, ALNM1 Tampering & Binary Wasm32 Parser
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read little-endian unsigned 32-bit integer from raw byte string s at offset off.
+  (def read-u32-le ((s str) (off i64)) -> i64
+    (fxor (byte s off) (fxor (fxshl (byte s (fx+ off 1)) 8)
+                             (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24)))))
+
+
+  ;; Encode unsigned 32-bit integer v as 4 little-endian bytes.
+  (def- u32-le-str ((v i64)) -> str
+    (strbuf-to-str (push-bytes (strbuf-new 4)
+                     (list (fxand v 255) (fxand (fxshr v 8) 255) (fxand (fxshr v 16) 255) (fxand (fxshr v 24) 255)))))
+
+
+  ;; Compute k bit steps of reflected CRC32C (poly 0x82f63b78) on state c.
+  (def- crc32c-bits ((c i64) (k i64)) -> i64
+    (if (fx<= k 0) c
+      (crc32c-bits (if (not (fx= (fxand c 1) 0)) (fxxor 2197175160 (fxshr c 1)) (fxshr c 1)) (fx- k 1))))
+
+
+  ;; Compute Castagnoli CRC32C over bytes s[i..end).
+  (def- crc32c-loop ((s str) (i i64) (end i64) (crc i64)) -> i64
+    (if (fx>= i end) (fxand (fxxor crc 4294967295) 4294967295)
+      (crc32c-loop s (fx+ i 1) end (crc32c-bits (fxxor crc (byte s i)) 8))))
+
+
+  ;; Rewrite ALNM1 metadata JSON string with valid recomputed header (0..40) and payload (44..end-4) CRC32Cs.
+  (def rewrite-alnm-meta-b64 ((orig str) (new-meta str)) -> str
+    (let* ((mlen (read-u32-le orig 20))
+           (hdr40 (cat (sub orig 0 20) (u32-le-str (len new-meta)) (sub orig 24 40)))
+           (hdr-crc (crc32c-loop hdr40 0 40 4294967295))
+           (payload (cat new-meta (sub orig (fx+ 44 mlen) (fx- (len orig) 4))))
+           (body-crc (crc32c-loop payload 0 (len payload) 4294967295)))
+      (b64/base64-encode (cat hdr40 (u32-le-str hdr-crc) payload (u32-le-str body-crc)))))
+
+
+  ;; Read unsigned LEB128 from raw binary string b starting at p; returns (val . next-p).
+  (def- read-uleb ((b str) (p i64) (sh i64) (acc i64)) -> (pair i64 i64)
+    (chk (and (fx< p (len b)) (fx< sh 63)) "truncated or overflow ULEB128 in Wasm binary")
+    (let* ((x (byte b p))
+           (v (fx+ acc (fxshl (fxand x 127) sh))))
+      (if (fx= (fxand x 128) 0) (cons v (fx+ p 1)) (read-uleb b (fx+ p 1) (fx+ sh 7) v))))
+
+
+  ;; Parse Wasm export section entries into a map of export-name -> t.
+  (def- parse-wasm-exports ((b str) (p i64) (rem i64) (m (map str bool))) -> (map str bool)
+    (if (fx<= rem 0) m
+      (let* ((nl (read-uleb b p 0 0)) (nlen (car nl)) (ns (cdr nl))
+             (idx (read-uleb b (fx+ ns (fx+ nlen 1)) 0 0)))
+        (parse-wasm-exports b (cdr idx) (fx- rem 1) (put m (sub b ns (fx+ ns nlen)) t)))))
+
+
+  ;; Walk Wasm32 binary sections from offset p to exact EOF; returns #(custom-cnt import-cnt exports-map).
+  (def- walk-wasm-secs ((b str) (p i64) (n i64) (ccnt i64) (icnt i64) (exps (map str bool))) -> (vec any)
+    (if (fx>= p n)
+      (progn (chk (fx= p n) "Wasm section walker must terminate at exact EOF") (vec ccnt icnt exps))
+      (let* ((id (byte b p)) (sz (read-uleb b (fx+ p 1) 0 0))
+             (body (cdr sz)) (next (fx+ body (car sz)))
+             (_ (chk (fx<= next n) "Wasm section exceeds EOF")))
+        (walk-wasm-secs b next n
+          (if (fx= id 0) (fx+ ccnt 1) ccnt)
+          (if (fx= id 2) (car (read-uleb b body 0 0)) icnt)
+          (if (fx= id 7) (let ((ec (read-uleb b body 0 0))) (parse-wasm-exports b (cdr ec) (car ec) exps)) exps)))))
+
+
+  ;; Inspect a Wasm32 file: verify magic+version, exact EOF, 0 custom sections, 0 imports; return (size . export-map).
+  (def check-wasm-file ((path str) (label str)) -> (pair i64 (map str bool)) !fs-ro
+    (let* ((b (read-file path))
+           (_ (chk (and (fx>= (len b) 8)
+                        (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)
+                        (fx= (byte b 4) 1) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0))
+                   (cat label " invalid Wasm32 header")))
+           (res (walk-wasm-secs b 8 (len b) 0 0 (map))))
+      (chk (fx= (int (at res 0)) 0) (cat label " must have 0 custom sections (id === 0)"))
+      (chk (fx= (int (at res 1)) 0) (cat label " must have 0 host imports"))
+      (cons (len b) (at res 2))))
+)

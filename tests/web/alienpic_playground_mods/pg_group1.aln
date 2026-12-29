@@ -1,0 +1,153 @@
+;;; tests/web/alienpic_playground_mods/pg_group1.aln -- pure-Alien E2E scenario groups for tests/web/alienpic_playground_e2e_test.aln.
+
+(module alienpic_playground_mods.pg_group1
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import alienpic_playground_mods.pg_kit_json :only (chk contains-any decode-json jeq-i jmap-at jstr-at str-has-p))
+  (import alienpic_playground_mods.pg_kit_wasm :only (check-wasm-file))
+  (import alienpic_playground_mods.pg_macros :only (blist chk-substrs))
+  (export verify-group1-and-static)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Group 1 & Static Hygiene Checks (100% Pure Alien)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify every relative file in rels exists under dist.
+  (def- check-files-exist ((dist str) (rels (list str)) (label str)) -> bool !fs-ro
+    (if (null rels) t
+      (progn (chk (sh/file-p (sh/path-join dist (car rels))) (cat label ": missing " (car rels)))
+             (check-files-exist dist (cdr rels) label))))
+
+
+  ;; Verify no .html/.mjs/.js file in dist references deleted split am_web_*.mjs modules or DOM HTML sinks.
+  (def- check-dist-hygiene ((dist str) (entries (list str))) -> bool !fs-ro
+    (if (null entries) t
+      (let ((name (car entries)))
+        (if (or (s/ends-with name ".html") (s/ends-with name ".mjs") (s/ends-with name ".js"))
+          (let ((body (read-file (sh/path-join dist name))))
+            (chk (not (contains-any body
+                        (list "am_web_protocol.mjs" "am_web_codec.mjs" "am_web_measure.mjs"
+                              "am_web_native.mjs" "am_web_gestures.mjs" "am_web_reconciler.mjs" "am_web_host.mjs")))
+                 (cat "shipped file " name " references deleted split module"))
+            (if (and (s/starts-with name "playground_") (s/ends-with name ".mjs"))
+              (chk (not (contains-any body (list ".innerHTML" ".outerHTML" ".insertAdjacentHTML")))
+                   (cat name " must never use DOM HTML sink APIs"))
+              t))
+          t)
+        (check-dist-hygiene dist (cdr entries)))))
+
+
+  ;; True when every symbol name in names is present (want=t) or absent (want=nil) in map exps.
+  (def- check-exports-all ((exps (map str bool)) (names (list str)) (want bool)) -> bool
+    (cond ((null names) t) ((eq (has exps (car names)) want) (check-exports-all exps (cdr names) want)) (t nil)))
+
+
+  ;; Apply optional per-module size cap and required/forbidden export table rules.
+  (def- check-wasm-rules ((f str) (sz i64) (exps (map str bool)) (rules (list any))) -> bool
+    (if (null rules) t
+      (let ((rule (car rules)))
+        (if (equal f (str (at rule 0)))
+          (let ((req (at rule 3)) (forb (at rule 4)))
+            (chk (fx< sz (int (at rule 1))) (cat f " must stay sub-" (str (at rule 2)) " raw (got " (str sz) " B)"))
+            (chk (check-exports-all exps req t) (cat f " must export " (string-join req ", ")))
+            (if (not (null forb)) (chk (check-exports-all exps forb nil) (str (at rule 5))) t))
+          (check-wasm-rules f sz exps (cdr rules))))))
+
+
+  ;; Verify all 9 Wasm binaries have 0 imports and 0 custom sections plus module-specific size/export rules.
+  (def- check-all-wasms ((dist str) (files (list str)) (rules (list any))) -> bool !fs-ro
+    (if (null files) t
+      (let* ((f (car files)) (res (check-wasm-file (sh/path-join dist f) f)))
+        (check-wasm-rules f (car res) (cdr res) rules)
+        (check-all-wasms dist (cdr files) rules))))
+
+
+  ;; Verify every pack in manifest.json exists, matches exact byte length, and matches exact SHA-256.
+  (def- check-pack-manifest ((dist str) (packs (map str any)) (keys (list str))) -> bool !fs-ro
+    (if (null keys) t
+      (let* ((k (car keys)) (ent (jmap-at packs k))
+             (_ (chk (has packs k) (cat "manifest missing pack " k)))
+             (file (jstr-at ent "file"))
+             (full (sh/path-join (sh/path-join dist "packs") file))
+             (_ (chk (sh/file-p full) (cat "missing pack file " file)))
+             (raw (read-file full)))
+        (chk (fx= (len raw) (j/jget-int ent "bytes" -1)) (cat "pack " k " byte length mismatch"))
+        (chk (equal (s/bytes-to-hex (sha256 raw)) (jstr-at ent "sha256")) (cat "pack " k " SHA-256 mismatch"))
+        (check-pack-manifest dist packs (cdr keys)))))
+
+
+  ;; Verify zero sealed pack files leaked into dist/packs/.
+  (def- check-no-sealed-packs ((entries (list str))) -> bool
+    (cond ((null entries) t)
+          ((s/contains (car entries) "sealed") (chk nil "Offline sealed test pack must NEVER ship in dist/packs/"))
+          (t (check-no-sealed-packs (cdr entries)))))
+
+
+  ;; Expand brand icon stem names into light and dark SVG filenames.
+  (def- expand-brand-svgs ((stems (list str)) (acc (list str))) -> (list str)
+    (if (null stems) (reverse acc)
+      (let ((st (car stems)))
+        (expand-brand-svgs (cdr stems) (cons (cat "alien-" st "-icon-dark.svg") (cons (cat "alien-" st "-icon.svg") acc))))))
+
+
+  ;; Run Group 1 static bundle, CSP, Wasm, pack SHA-256, brand SVG, and theme CSS checks in Pure Alien.
+  (def verify-group1-and-static ((dist str) (root str)) -> (map str any) (!io !fs-ro)
+    (let* ((shared-mjs (list "playground_engine.mjs" "playground_editor.mjs" "playground_app.mjs"
+                             "playground_os_host.mjs" "playground_os_ui.mjs"))
+           (core-wasms (list "alien_touch_vm_dev.wasm" "alien_touch_compiler.wasm" "alienpic_backend.wasm"
+                             "alien_os.wasm" "playground_core.wasm" "alien_h_surface.wasm"))
+           (req-files (blist (list "index.html" "playground.css" "playground_wasm_rt.mjs" "playground_core_bridge.mjs"
+                                   "playground_share.mjs" "playground_live_host.mjs")
+                             shared-mjs core-wasms
+                             (list "alienpic_live.ambc" "alienpic_live.aln" "backend_default.aln"
+                                   "alien_touch_web.mjs" "am_web_dev_client.mjs" "assets/photo_0.jpg" "assets/photo_23.jpg")))
+           (wasm-rules
+             (list (vec "alien_os.wasm" 500000 "500 KB" (list "os_k_boot" "os_k_exec" "os_k_read")
+                        (list "os_step_json" "os_boot_json")
+                        "alien_os.wasm must NEVER export caller-forged os_step_json / os_boot_json")
+                   (vec "alien_h_surface.wasm" 600000 "600 KB"
+                        (list "alien_h_to_aln" "alien_h_to_aln_with_map" "alien_h_from_aln" "alien_h_map_errors") nil "")
+                   (vec "playground_core.wasm" 400000 "400 KB"
+                        (list "pg_core_call" "pg_build_multipart" "pg_b64u_encode" "pg_b64u_decode") nil "")))
+           (brand-svgs (append (list "alien-lockup-dark.svg" "alien-lockup-light.svg")
+                               (expand-brand-svgs (list "web" "db" "warehouse" "ml" "touch" "os") nil)))
+           (_ (check-files-exist dist req-files "Group 1"))
+           (_ (chk (not (sh/file-p (sh/path-join dist "am_web_host.mjs")))
+                   "split am_web_host.mjs must not leak into consolidated playground bundle"))
+           (_ (check-dist-hygiene dist (sys-readdir dist)))
+           (_ (chk-substrs (read-file (sh/path-join dist "index.html"))
+                (:has "'wasm-unsafe-eval'" "Profile B CSP must include 'wasm-unsafe-eval'")
+                (:has "require-trusted-types-for 'script'" "Profile B CSP must enforce Trusted Types")
+                (:has "trusted-types alien-pg-worker alien-pg-ssr" "Profile B CSP must pin Trusted Types policy names")
+                (:no "'unsafe-eval'" "CSP must never include 'unsafe-eval'")
+                (:no "style=" "index.html must not contain inline styles")
+                (:has "worker-src 'self'" "CSP must include worker-src 'self'")
+                (:has "id=\"pg-share-btn\"" "index.html must expose zero-server Share button")
+                (:has "aria-live=\"polite\"" "index.html status bar must expose aria-live=polite")
+                (:has "id=\"pg-syntax-toggle\"" "index.html must host the S-expr / Alien-H editor syntax toggle")))
+           (_ (check-all-wasms dist
+                (append core-wasms (list "alienpic_warehouse.wasm" "alienpic_ml.wasm" "alienpic_llm.wasm"))
+                wasm-rules))
+           (man (decode-json (read-file (sh/path-join dist "packs/manifest.json")) "packs/manifest.json must parse as valid JSON"))
+           (_ (chk (jeq-i man "version" 2) "manifest version must be 2"))
+           (packs (jmap-at man "packs"))
+           (_ (check-pack-manifest dist packs
+                (list "users_dim_200" "account_events_500" "engagement_events_1500"
+                      "account_events_10k" "engagement_events_40k" "recsys_pretrained" "alienpic_agent_llm_q8")))
+           (_ (check-no-sealed-packs (sys-readdir (sh/path-join dist "packs"))))
+           (_ (chk (sh/file-p (sh/path-join root "tests/web/alienpic_data/alienpic_ml_sealed_test.alndw"))
+                   "Offline sealed test pack must exist in tests/web/alienpic_data/"))
+           (_ (check-files-exist (sh/path-join dist "assets/brand") brand-svgs "Group 13 brand SVGs"))
+           (_ (check-files-exist dist
+                (append (list "playground_packs.mjs" "playground_wh_worker.mjs" "playground_ml_worker.mjs"
+                              "playground_llm_worker.mjs" "playground_wh_client.mjs") shared-mjs)
+                "Group 13 worker/host JS files"))
+           (css (read-file (sh/path-join dist "playground.css")))
+           (_ (chk (and (s/contains css "html[data-theme=\"dark\"]") (s/contains css "html[data-theme=\"light\"]"))
+                   "Both Cosmic Dark and Crisp Light themes must exist"))
+           (_ (chk (and (s/contains css "#2DD4BF") (s/contains css "#0D9488")) "Official Alien teal tokens must be present")))
+      (print "[PASS] 1. Static bundle completeness, Profile B + Trusted Types CSP, 0-import & 0-custom-section Wasm & zero-innerHTML hygiene")
+      packs))
+)

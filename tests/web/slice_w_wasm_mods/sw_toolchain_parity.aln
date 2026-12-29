@@ -1,0 +1,150 @@
+;;; tests/web/slice_w_wasm_mods/sw_toolchain_parity.aln -- Slice W Wasm ABI checks for tests/web/slice_w_wasm_test.aln.
+
+(module slice_w_wasm_mods.sw_toolchain_parity
+  (import touch.layout_build :as layout-build)
+  (import sh :as sh)
+  (import str :as s)
+  (import slice_w_wasm_mods.sw_kit :only (chk chk-eq-i chk-eq-s))
+  (export check-bundled-toolchain native-parity)
+
+
+  ;; True when any search dir in clang --print-search-dirs contains an executable wasm-ld.
+  (def- has-bundled-wasm-ld ((ccs (list str))) -> bool (!fs-ro !exec)
+    (if (null ccs)
+      nil
+      (let ((rr (sh/exec-cmd (list (car ccs) "--print-search-dirs") "")))
+        (if (and (fx= (at rr 0) 0) (bundled-in-lines (s/split-lines (at rr 1))))
+          t
+          (has-bundled-wasm-ld (cdr ccs))))))
+
+
+  ;; Check programs: =<dirs> line from clang --print-search-dirs for bundled wasm-ld.
+  (def- bundled-in-lines ((lns (list str))) -> bool !fs-ro
+    (if (null lns)
+      nil
+      (let ((ln (s/trim (car lns))))
+        (if (s/starts-with ln "programs: =")
+          (any-dir-has-wasm-ld (s/split-char (sub ln 11 (len ln)) ":"))
+          (bundled-in-lines (cdr lns))))))
+
+
+  ;; True when any directory in dirs contains executable wasm-ld.
+  (def- any-dir-has-wasm-ld ((dirs (list str))) -> bool !fs-ro
+    (cond
+      ((null dirs) nil)
+      ((and (fx> (len (car dirs)) 0) (sh/exec-p (cat (car dirs) "/wasm-ld"))) t)
+      (t (any-dir-has-wasm-ld (cdr dirs)))))
+
+
+  ;; Verify an unrelated PATH wasm-ld does not hijack bundled toolchain selection.
+  (def check-bundled-toolchain ((tmp str)) -> bool (!fs !fs-ro !exec)
+    (if (not (has-bundled-wasm-ld (list "clang" "clang.par")))
+      t
+      (let* ((pdir (cat tmp "/path-bin"))
+             (pld (cat pdir "/wasm-ld"))
+             (dest (cat tmp "/tc-out"))
+             (cur-path (sh/getenv-or "PATH" "")))
+        (sh/mkdir-p pdir)
+        (write-file pld "#!/bin/sh\necho \"HIJACKED_PATH_WASMLD\" >&2\nexit 99\n")
+        (sh/chmod 448 pld)
+        (let* ((rr (sh/exec-env (list (cons "PATH" (cat pdir ":" cur-path)))
+                     (list "build/alien-run" "--lib-dir" "lib" "ext/touch/web/build_wasm.aln" "--release" "--out-dir" dest) ""))
+               (comb (cat (at rr 1) "\n" (at rr 2))))
+          (chk (not (s/contains comb "HIJACKED_PATH_WASMLD")) (cat "PATH wasm-ld hijacked toolchain: " comb))
+          (chk-eq-i (at rr 0) 0 (cat "bundled toolchain build failed: " comb))
+          (chk (sh/file-p (cat dest "/alien_touch_vm.wasm")) "alien_touch_vm.wasm produced")))))
+
+
+  ;; Compile & run LP64 C11 counter parity oracle if a C compiler is installed, comparing AMBP bytes byte-for-byte.
+  (def native-parity ((tmp str) (first-release str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((cc (sh/getenv-or "CC" "cc"))
+           (cc-bin (if (s/starts-with cc "/") (if (sh/exec-p cc) cc nil) (sh/which cc))))
+      (if (null cc-bin)
+        (progn (print "[SKIP] LP64 AMBP parity: C compiler not found") t)
+        (let* ((src (cat tmp "/native-counter.c"))
+               (exe (cat tmp "/native-counter"))
+               (_ (write-file src
+                    (cat "#include <stdio.h>\n#include <stdlib.h>\n#include \"am_runtime.h\"\n"
+                         "int main(int argc, char **argv) {\n"
+                         "  static uint8_t bc[32768], ev[64], mr[AM_AMMR_HDR_SIZE + 12U * AM_MAX_MEASURE_BATCH];\n"
+                         "  if (argc != 2 || sizeof(void *) != 8) return 2;\n"
+                         "  FILE *f = fopen(argv[1], \"rb\"); if (!f) return 3;\n"
+                         "  size_t n = fread(bc, 1, sizeof bc, f);\n"
+                         "  if (ferror(f) || !feof(f) || fclose(f)) return 4;\n"
+                         "  size_t slab_size = am_app_required_bytes_for(&AM_SLAB_WIDGET);\n"
+                         "  void *slab = aligned_alloc(16, slab_size); if (!slab) return 5;\n"
+                         "  AmApp *app = am_app_init_with_config(0, slab, slab_size, &AM_SLAB_WIDGET);\n"
+                         "  if (!app || am_app_load_bytecode(app, bc, n)) return 6;\n"
+                         "  am_amev_write_header(ev, sizeof ev, 0, 0, 0, 1);\n"
+                         "  ev[20] = AM_EV_VIEWPORT; am_wr_u64(ev + 36, 16); am_wr_u32(ev + 44, 5000); am_wr_i32(ev + 48, 10000); am_wr_u32(ev + 60, 1);\n"
+                         "  AmPatchEnvelope patch; AmMeasureEnvelope measure;\n"
+                         "  int rc = am_app_step(app, ev, sizeof ev, &patch, &measure);\n"
+                         "  for (int i = 0; rc == AM_STATUS_MEASURE_PENDING && i < 32; ++i) {\n"
+                         "    const uint8_t *q = measure.ammq_bytes; uint32_t count = am_rd_u32(q + 20);\n"
+                         "    if (count > AM_MAX_MEASURE_BATCH) return 7;\n"
+                         "    am_ammr_write_header(mr, sizeof mr, measure.round, measure.pending_token, measure.measure_env_gen, count);\n"
+                         "    size_t pos = 24;\n"
+                         "    for (uint32_t j = 0; j < count; ++j) {\n"
+                         "      uint8_t *row = mr + 24 + 12 * j; uint16_t len = am_rd_u16(q + pos + 18);\n"
+                         "      int w = am_rd_i32(q + pos + 12); if (w < 1) w = 1;\n"
+                         "      int nat = 160 * len; int lines = nat ? (nat + w - 1) / w : 1;\n"
+                         "      am_wr_u32(row, am_rd_u32(q + pos)); am_wr_i32(row + 4, nat < w ? nat : w); am_wr_i32(row + 8, 320 * lines);\n"
+                         "      pos += 20 + len;\n"
+                         "    }\n"
+                         "    if (pos != measure.ammq_len) return 8;\n"
+                         "    rc = am_app_provide_measures(app, measure.pending_token, mr, 24 + 12 * count, &patch, &measure);\n"
+                         "  }\n"
+                         "  if (rc != AM_STATUS_PATCH_PENDING) return 9;\n"
+                         "  size_t wr = fwrite(patch.patch_bytes, 1, patch.patch_len, stdout);\n"
+                         "  uint32_t exp = patch.patch_len; am_app_destroy(app); free(slab);\n"
+                         "  return wr == exp ? 0 : 10;\n}\n")))
+               (core-o (cat tmp "/am_core_leaf_s.o"))
+               (aot-o (cat tmp "/am_core_aot_leaf_s.o"))
+               (lay-o (cat tmp "/am_layout_leaf_s.o"))
+               (vm-o (cat tmp "/am_vm_leaf_s.o"))
+               (htgt (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+                           (m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+                       (cond
+                         ((and (equal os "Darwin") (or (equal m "arm64") (equal m "aarch64"))) "aarch64-apple-darwin")
+                         ((or (equal m "aarch64") (equal m "arm64")) "aarch64-linux")
+                         (t "x86-64-linux"))))
+               (r-lf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                                        "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o) ""))
+               (_ (chk-eq-i (at r-lf 0) 0 (cat "am_core_leaf_s compile failed: " (at r-lf 2))))
+               (r-af (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                                        "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) ""))
+               (_ (chk-eq-i (at r-af 0) 0 (cat "am_core_aot_leaf_s compile failed: " (at r-af 2))))
+               (rec-o (cat tmp "/am_reconcile_leaf_s.o"))
+               (rec (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                                       "--file" "ext/touch/core/am_reconcile_leaf_s.als" "--out-obj" rec-o) ""))
+               (_ (chk-eq-i (at rec 0) 0 (cat "reconcile leaf: " (at rec 2))))
+               (r-yf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2"
+                                        "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.als" "--out-obj" lay-o)
+                                          ""))
+               (_ (chk-eq-i (at r-yf 0) 0 (cat "am_layout_leaf_s compile failed: " (at r-yf 2))))
+               (r-vf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                                        "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vm-o) ""))
+               (_ (chk-eq-i (at r-vf 0) 0 (cat "am_vm_leaf_s compile failed: " (at r-vf 2))))
+               (codec-o (cat tmp "/am_codec_leaf_s.o"))
+               (rt-o (cat tmp "/am_rt_leaf_s.o"))
+               (runtime-o (cat tmp "/am_runtime_leaf_s.o"))
+               (r-cf (sh/exec-cmd (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-Os" "--verify-ir"
+                                        "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)) ""))
+               (_ (chk-eq-i (at r-cf 0) 0 (cat "am_codec_leaf_s compile failed: " (at r-cf 2))))
+               (r-rf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-Os" "--verify-ir"
+                                        "--file" "ext/touch/core/am_rt_leaf_s.als" "--out-obj" rt-o) ""))
+               (_ (chk-eq-i (at r-rf 0) 0 (cat "am_rt_leaf_s compile failed: " (at r-rf 2))))
+               (r-tf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                                        "--file" "ext/touch/core/am_runtime_leaf_s.als" "--out-obj" runtime-o) ""))
+               (_ (chk-eq-i (at r-tf 0) 0 (cat "am_runtime_leaf_s compile failed: " (at r-tf 2))))
+               (r-cc (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                        "-DALIEN_TOUCH_RELEASE" "-DAM_NO_HOST_ALLOC" "-I" "ext/touch/core" src
+                                        "ext/touch/core/am_runtime.c"
+                                        core-o aot-o lay-o rec-o codec-o rt-o runtime-o vm-o "-o" exe) ""))
+               (_ (chk-eq-i (at r-cc 0) 0 (cat "native-counter compile failed: " (at r-cc 2))))
+               (r-ex (sh/exec-cmd (list exe (cat tmp "/counter.ambc")) "")))
+          (chk-eq-i (at r-ex 0) 0 (cat "native-counter failed: " (at r-ex 2)))
+          (chk-eq-s (s/bytes-to-hex first-release) (s/bytes-to-hex (at r-ex 1)) "LP64 counter AMBP parity")
+          (print "PASS byte-for-byte LP64 counter AMBP parity")
+          t))))
+)

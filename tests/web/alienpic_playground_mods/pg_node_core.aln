@@ -1,0 +1,123 @@
+;;; tests/web/alienpic_playground_mods/pg_node_core.aln -- pure-Alien E2E scenario groups for tests/web/alienpic_playground_e2e_test.aln.
+
+(module alienpic_playground_mods.pg_node_core
+  (import sh :as sh)
+  (import str :as s)
+  (import alienpic_playground_mods.pg_kit_json :only (chk))
+  (import alienpic_playground_mods.pg_macros :only (js-lines))
+  (export js-base-prelude resolve-js-bin run-node-batch run-node-script verify-pg-core-native verify-pg-core-wasm-regressions)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 10. Node.js Bridge / Wave 6B / Alien-H Toggle Regressions & Main Entrypoint
+  ;; ---------------------------------------------------------------------------
+
+  ;; Locate and validate JS/Wasm runtime from NODE_BIN or system PATH (absolute executable path required).
+  (def resolve-js-bin () -> str (!fs-ro !exec)
+    (let* ((env-bin (sh/getenv "NODE_BIN"))
+           (bin (if (and (not (null env-bin)) (fx> (len env-bin) 0)) env-bin (sh/which "node"))))
+      (cond
+        ((null bin) (error "alienpic_playground_e2e_test: node not found (set NODE_BIN)"))
+        ((not (and (s/starts-with bin "/") (sh/file-p bin) (sh/exec-p bin)))
+         (error (cat "alienpic_playground_e2e_test: NODE_BIN must name an executable at an absolute path: " bin)))
+        (t bin))))
+
+
+  ;; Run one ESM Node.js verification script against dist and require its final OK marker.
+  (def run-node-script ((js-bin str) (dist str) (script str) (marker str) (label str)) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd (list js-bin "--input-type=module" "-e" script dist) "")))
+      (chk (and (fx= (at r 0) 0) (s/contains (at r 1) marker))
+           (cat label " failed at " marker " (rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2) ")"))))
+
+
+  ;; Run a list of (script . marker) Node.js regression checks sequentially against dist.
+  (def run-node-batch ((js-bin str) (dist str) (items (list (pair str str))) (label str)) -> bool (!io !exec)
+    (if (null items) t
+      (progn (run-node-script js-bin dist (car (car items)) (cdr (car items)) label)
+             (run-node-batch js-bin dist (cdr items) label))))
+
+
+  ;; Run Pure-Alien native (--caps none -O2) self-test for all 7 playground_core.wasm modules.
+  (def verify-pg-core-native ((root str)) -> bool (!io !fs-ro !exec)
+    (let* ((alien-bin (sh/path-join root "build/alien"))
+           (sf (sh/path-join root "examples/alienpic/playground/pg_core_selftest.aln"))
+           (r (sh/exec-cmd (list alien-bin "--lib-dir" (sh/path-join root "lib")
+                                 "--caps" "none" "-O2" "--file" sf "--run" "main") ""))
+           (lines (s/split-lines (s/trim (at r 1))))
+           (last-line (if (null lines) "" (car (reverse lines)))))
+      (chk (and (fx= (at r 0) 0) (equal last-line "42"))
+           (cat "pg_core_selftest.aln failed (rc=" (str (at r 0)) " out=" last-line " err=" (at r 2) ")"))))
+
+
+  ;; Shared ESM Node.js import header, assertion aliases, and Playground engine/file helpers.
+  (def js-base-prelude () -> str
+    (js-lines
+      "import assert from 'node:assert/strict';"
+      "import fs from 'node:fs';"
+      "import { pathToFileURL } from 'node:url';"
+      "const { equal: eq, notEqual: neq, ok, deepEqual: deq, match, throws, rejects } = assert;"
+      "const d = process.argv[1];"
+      "const imp = (f) => import(pathToFileURL(d + '/' + f).href);"
+      "const rdB = (f) => fs.readFileSync(d + '/' + f);"
+      "const br = await imp('playground_core_bridge.mjs'), eng = await imp('playground_engine.mjs');"
+      "const mkEng = (opts = {}) => eng.createPlaygroundEngine({ compilerWasmBytes: rdB('alien_touch_compiler.wasm'), backendWasmBytes: rdB('alienpic_backend.wasm'), ...opts });"))
+
+
+  ;; Run live Wasm32 + JS bridge regressions against dist/playground_core.wasm (H1-H4, M1-M4).
+  (def verify-pg-core-wasm-regressions ((js-bin str) (dist str)) -> bool (!io !fs-ro !exec)
+    (run-node-script js-bin dist
+      (cat (js-base-prelude)
+        (js-lines
+          "const sh = await imp('playground_share.mjs');"
+          "const big = new Uint8Array(1000050);"
+          "for (let i = 0; i < big.length; i++) big[i] = (i * 31) & 255;"
+          "const dec = br.pgB64uDecode(br.pgB64uEncode(big), 1000050);"
+          "eq(dec.length, 1000050);"
+          "eq(dec[0], big[0]); eq(dec[1000049], big[1000049]);"
+          "throws(() => br.pgB64uDecode('AQ', -1), /Invalid maxBytes/);"
+          "throws(() => br.pgB64uDecode('!!!', 64), /base64url/i);"
+          "const ro = br.pgCoreCall('is_readonly_aql', { op: 'share_parse_hash', aql: '(tables)' });"
+          "eq(ro.ok, true); eq(ro.value, true);"
+          "eq(eng.validateAgentToolCall({ tool: 'like_post', post_id: '5' }).ok, true);"
+          "for (const status of [undefined, Symbol('x'), () => {}, null, 123]) eq(eng.validateAgentToolCall({ tool: 'like_post', post_id: 5 }, { status }).ok, false);"
+          "let stReads = 0;"
+          "eq(eng.validateAgentToolCall({ tool: 'like_post', post_id: 5 }, { get status() { return ++stReads === 1 ? 'truncated' : undefined; } }).ok, false);"
+          "eq(stReads, 1);"
+          "const vBad = br.pgCoreCall('verify_confirm', { mode: 'like',"
+          "  rec: { action: 'like_post', actingExplorer: '@e', llmGenId: 1, osBootId: 1, aiGen: 2, dbTx: 1, dbIncarnation: 1, backendRev: 1, normalizedArgs: { post_id: 5 } },"
+          "  live: { postId: 5, actingExplorer: '@e', llmGenId: 1, osBootId: 1, dbTx: 1, dbIncarnation: 1, backendRev: 1 } });"
+          "eq(vBad.ok, false);"
+          "const posts = Array.from({ length: 3000 }, (_, i) => ({ id: i + 1, ord: i }));"
+          "const scores = Array.from({ length: 3000 }, (_, i) => ({ id: i + 1, score_pm: (i * 17) % 50 }));"
+          "const rk = br.pgCoreCall('app_rank_posts', { posts, scores }, 262144);"
+          "eq(rk.ok, true); eq(rk.posts.length, 3000);"
+          "for (let i = 0; i < 2999; i++) {"
+          "  const s0 = rk.scoreMap[String(rk.posts[i].id)], s1 = rk.scoreMap[String(rk.posts[i + 1].id)];"
+          "  ok(s0 > s1 || (s0 === s1 && rk.posts[i].ord < rk.posts[i + 1].ord));"
+          "}"
+          "const roEng = await mkEng({ framedReadOnly: true });"
+          "const roUp = await roEng.request({ method: 'POST', path: '/api/posts', bodyBytes: new Uint8Array(2 * 1024 * 1024) });"
+          "eq(roUp.status, 403); eq(roUp.route, 'framed_readonly_lockout');"
+          "roEng.close();"
+          "const origCS = globalThis.CompressionStream;"
+          "try {"
+          "  globalThis.CompressionStream = class { constructor() { throw new TypeError('no deflate-raw'); } };"
+          "  const h1 = await sh.encodeShareHash({ tab: 'ui', ui: '(def x 1)' });"
+          "  ok(h1.startsWith('#pg1='));"
+          "  eq((await sh.decodeShareHash(h1)).ui, '(def x 1)');"
+          "} finally { globalThis.CompressionStream = origCS; }"
+          "const encB = (s) => '#pg1=' + br.pgB64uEncode(new TextEncoder().encode(s));"
+          "eq((await sh.decodeShareHash(encB('{\"v\":1,\"ui\":\"a\\\\ud800b\"}'))).ui, 'a\\uFFFDb');"
+          "await rejects(() => sh.decodeShareHash(encB('{\"__proto__\":{\"polluted\":1},\"v\":1,\"tab\":\"ui\"}')), /Unknown share key.*__proto__/);"
+          "await rejects(() => sh.encodeShareHash(JSON.parse('{\"__proto__\":{\"polluted\":1},\"tab\":\"ui\"}')), /Unknown share key.*__proto__/);"
+          "const tokSur = br.pgCoreCall('tokenize', { text: '(def x \"\\ud800\")' });"
+          "eq(tokSur.ok, true); ok(tokSur.tokens.length > 0);"
+          "const chkBom = () => { const t = br.pgCoreCall('tokenize', { text: '\\uFEFFabc' }); eq(t.ok, true); eq(t.tokens.map(x => x[1]).join(''), '\\uFEFFabc'); };"
+          "chkBom();"
+          "const origWF = String.prototype.toWellFormed;"
+          "try { String.prototype.toWellFormed = undefined; chkBom(); } finally { String.prototype.toWellFormed = origWF; }"
+          "const mpSur = br.pgBuildMultipart({ world: 'Europa', caption: 'cap \\ud800 ok', seeds: ['s1'], fallback: 'fb' }, new Uint8Array([1, 2, 3]));"
+          "ok(mpSur.contentType.includes('boundary=')); ok(mpSur.bodyBytes.length > 10);"
+          "console.log('PG_CORE_WASM_REGRESS_OK');"))
+      "PG_CORE_WASM_REGRESS_OK" "playground_core.wasm bridge regressions"))
+)
