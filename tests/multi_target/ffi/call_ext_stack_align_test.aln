@@ -1,0 +1,214 @@
+;;; tests/multi_target/ffi/call_ext_stack_align_test.aln -- Spilled stack buffers as outgoing C stack arguments
+;;; Stage-0 compliant. Appended to build/xa_compiler_all.aln by compiler_concat_test.aln and run via `--call cesa-run-all`.
+;;;
+;;; An over-aligned `l.alloca` is addressed from the stack pointer, a standard one from the frame pointer. When the register allocator spills that address, a
+;;; `call.ext.raw` that passes it on the stack computes it again after the stack pointer has moved down for the arguments, and so
+;;; does an AArch64 one that passes it in a register beside other stack arguments. A sub-64-bit atomic and the AArch64
+;;; instruction-cache flush do the same after they have pushed the registers they borrow.
+;;; Each case compiles one AIR-L caller for one calling convention, links it with a callee written in machine IR into an
+;;; ELF, and runs it: x86-64 SysV and Win64 natively, AArch64 AAPCS64 and Apple variadic under qemu-aarch64 when present.
+
+;; Fail with `name` unless `ok`.
+(def- cesa-assert (name ok) (if ok t (error (cat "call_ext_stack_align: " name))))
+
+;; Join `n` strings `(f i)`.
+(def- cesa-each (f i n acc) (if (fx>= i n) acc (cesa-each f (fx+ i 1) n (cat acc (funcall f i)))))
+
+;; AIR-L caller: two buffers of alignment `al`, passed to `host` between `lead` and `trail`, once before and once after a loop.
+;; `host` adds one to the first word of the first buffer and returns `p[0] + 2 q[0]`. The loop carries twelve values across a
+;; call of `tick`, which returns its argument, so the allocator spills the two addresses.
+(def- cesa-src (al nfixed lead trail)
+  (cesa-src-with al (lambda (r) (cat "(= (" r " i64) (call.ext.raw (sym host) (i " (str nfixed) ") " lead "p q" trail "))\n"))))
+
+;; The caller with an instruction-cache flush of both buffers. It leaves them as they are. The flush takes the addresses as integers,
+;; which live across the loop as well.
+(def- cesa-flush-src (al)
+  (cesa-src-with al (lambda (r)
+    (cat (if (equal r "r0") "(= (pi i64) (l.ptr.to.i64 p)) (= (qi i64) (l.ptr.to.i64 q))\n" "")
+         "(l.icache.flush pi (i 32)) (l.icache.flush qi (i 32)) (= (" r " i64) (l.add n (i 0)))\n"))))
+
+;; The same function with `(call r)` as the use of `p` and `q` that defines `r` before and after the loop.
+(def- cesa-src-with (al call)
+  (let ((v (lambda (k j) (cat k (str j)))))
+    (cat "(air-module cesa (attrs privileged) (func f ((n i64)) -> (i64) (attrs noguard (effects read write trap div sync) (caps))\n(block entry ((n i64))\n"
+         "(= (p ptr) (l.alloca (i 32)) (attr align " (str al) ") (attr remat 1)) (= (q ptr) (l.alloca (i 32)) (attr align " (str al) ") (attr remat 1))\n"
+         "(= (n7 i64) (l.mul n (i 7))) (l.store (type i64) p (i 0) n) (l.store (type i64) q (i 0) n7)\n" (funcall call "r0")
+         (cesa-each (lambda (j) (cat "(= (" (funcall v "a" j) " i64) (l.mul n (i " (str (fx+ 11 (fx* j 2))) ")))\n")) 0 12 "")
+         "(jump (hdr (i 0)" (cesa-each (lambda (j) (cat " " (funcall v "a" j))) 0 12 "") ")))\n"
+         "(block hdr ((i i64)" (cesa-each (lambda (j) (cat " (" (funcall v "c" j) " i64)")) 0 12 "") ") (attrs loop-header) (= (cc b1) (l.lt i (i 3))) (br cc body done))\n"
+         "(block body () (= (tk i64) (call.ext.raw (sym tick) (i 0) i))\n"
+         (cesa-each (lambda (j) (cat "(= (" (funcall v "d" j) " i64) (l.xor " (funcall v "c" j) " " (if (fx= j 0) "tk" (funcall v "c" (fx- j 1))) "))\n")) 0 12 "")
+         "(= (i2 i64) (l.add i (i 1))) (jump (hdr i2" (cesa-each (lambda (j) (cat " " (funcall v "d" j))) 0 12 "") ")))\n(block done ()\n" (funcall call "r1")
+         "(= (s0 i64) (l.load (type i64) p (i 0))) (= (s1 i64) (l.load (type i64) q (i 0))) (= (s2 i64) (l.add s0 s1)) (= (s3 i64) (l.add r0 r1)) (= (z0 i64) (l.add s2 s3))\n"
+         (cesa-each (lambda (j) (cat "(= (" (funcall v "z" (fx+ j 1)) " i64) (l.add " (funcall v "z" j) " " (funcall v "c" j) "))\n")) 0 12 "")
+         "(ret z12))))")))
+
+;; The caller with a sub-64-bit atomic of type `ty` on each buffer. `b1` swaps in false and true, `f32` the bits 20 and 30; `cas-p` does the
+;; same as a compare that succeeds before the loop and fails after it on every value that has changed.
+(def- cesa-atomic-src (al ty cas-p)
+  (let* ((b1-p (equal ty "b1"))
+         (val (lambda (nm old) (if b1-p (cat "(= (" nm " b1) (l.lt n (i " (if old "100" "1") ")))\n") (cat "(= (" nm "i i32) (l.trunc (type i32) " old ")) (= (" nm " f32) (l.bitcast (type f32) " nm "i))\n"))))
+         (one (lambda (r b new old)
+                (cat (if cas-p (cat "(= ((" r b " " ty ") (" r b "k b1)) (l.cas (type " ty ") " b " (i 0) " r old " " r new ") (ord sc))\n")
+                       (cat "(= (" r b " " ty ") (l.xchg (type " ty ") " b " (i 0) " r new ") (ord sc))\n"))
+                     (if b1-p (cat "(= (" r b "x i64) (l.zext i64 " r b "))\n") (cat "(= (" r b "w i32) (l.bitcast (type i32) " r b ")) (= (" r b "x i64) (l.zext i64 " r b "w))\n"))))))
+    (cesa-src-with al (lambda (r)
+      (cat (funcall val (cat r "np") (if b1-p nil "(i 20)")) (funcall val (cat r "nq") (if b1-p t "(i 30)")) (funcall val (cat r "op") (if b1-p t "(i 9)")) (funcall val (cat r "oq") (if b1-p t "(i 63)"))
+           (funcall one r "p" "np" "op") (funcall one r "q" "nq" "oq") "(= (" r " i64) (l.add " r "px " r "qx))\n")))))
+
+;; Result of the caller for `n`, where `uses` is the sum of `r0`, `r1` and the final words of both buffers.
+(def- cesa-want (n uses)
+  (cesa-want-sum (cesa-want-round (cesa-want-round (cesa-want-round (cesa-want-init n 11 nil) 0 nil) 1 nil) 2 nil) uses))
+(def- cesa-want-host (n) (fx+ (fx+ (fx+ n 2) (fx* n 7)) (fx+ (fx+ n (fx* n 14)) (fx+ (fx+ n 1) (fx* n 14)))))
+(def- cesa-want-init (n j acc) (if (fx< j 0) acc (cesa-want-init n (fx- j 1) (cons (fx* n (fx+ 11 (fx* j 2))) acc))))
+(def- cesa-want-round (vs prev acc) (if (null vs) (reverse acc) (cesa-want-round (cdr vs) (car vs) (cons (fxxor (car vs) prev) acc))))
+(def- cesa-want-sum (vs acc) (if (null vs) acc (cesa-want-sum (cdr vs) (fx+ acc (car vs)))))
+
+;; Module context for target `tgt`.
+(def- cesa-cmod (tgt)
+  (let ((m (xa-cmod-new))) (xa-cmod-set-cflags m (xa-cflags-with-mt (xa-cmod-cflags m) (xa-mt-opts-mk (xa-tgt-lookup tgt) nil nil "" 0 0)))))
+
+;; Machine IR of the caller on `tgt`.
+(def- cesa-caller (tgt a64-p src)
+  (let* ((pr (xa-air-parse-str src)) (_p (cesa-assert (cat "parse: " (str (cdr pr))) (car pr)))
+         (vr (xa-air-verify-mod-opts (cdr pr) t)) (_v (cesa-assert (cat "verify: " (str (nth 1 vr))) (car vr)))
+         (fn (car (xa-air-mod-funcs (cdr pr))))
+         (cr (if a64-p (xa-be-a64-compile-fn-with-tgt fn (map) (map) (cesa-cmod tgt) nil t (xa-air-ra-target-a64))
+               (let ((td (xa-tgt-lookup tgt)))
+                   (xa-be-x64-compile-fn-with-facts-td fn (map) (map) (cesa-cmod tgt) nil t (xa-air-ra-target-for-x64-td td) nil nil 'local nil td)))))
+    (cesa-assert (cat tgt " compile: " (if (xa-air-err-p cr) (str (cdr cr)) "")) (not (xa-air-err-p cr)))
+    (nth 0 (cdr cr))))
+
+;; Displacements from the lowered stack pointer at which buffer addresses are computed again, in order: the shape this test exists for.
+(def- cesa-remats (ir a64-p low acc)
+  (if (null ir) (reverse acc)
+    (let* ((x (car ir)) (op (car x))
+           (dn (if a64-p (and (equal op 'sub-i) (equal (nth 1 x) 31) low) (and (equal op 12) (equal (nth 1 x) 4) low)))
+           (st (cond (a64-p (equal op 'bl)) (t (equal op 9))))
+           (hit (and (equal low 2) (if a64-p (and (or (equal op 'add-i) (equal op 'sub-i)) (or (equal (nth 1 x) 16) (equal (nth 1 x) 6) (equal (nth 1 x) 7))) (and (equal op 14) (equal (nth 1 x) 11))))))
+      (cesa-remats (cdr ir) a64-p (cond (dn 2) (st 1) ((null low) 1) (t low)) (if hit (cons (list (nth 2 x) (if (equal op 'sub-i) (fx- 0 (nth 3 x)) (nth 3 x))) acc) acc)))))
+
+;; Displacements from `rsp` at which a sub-64-bit atomic computes a buffer address, and the bytes it has pushed by then, as
+;; `(pushed displacement)`. `pushed` starts at -8 for the frame pointer.
+(def- cesa-atomic-remats (ir pushed acc)
+  (if (null ir) (reverse acc)
+    (let* ((x (car ir)) (op (car x)))
+      (cesa-atomic-remats (cdr ir) (cond ((equal op 18) (fx+ pushed 8)) ((equal op 19) (fx- pushed 8)) (t pushed))
+        (if (and (equal op 14) (equal (nth 2 x) 4) (fx> pushed 0)) (cons (list pushed (nth 3 x)) acc) acc)))))
+
+;; `(base displacement)` of each buffer address that an AArch64 instruction-cache flush computes, in order: the first address formed
+;; from `sp` or `x29` after the flush has pushed 32 bytes (`in-p`).
+(def- cesa-flush-remats (ir in-p acc)
+  (if (null ir) (reverse acc)
+    (let* ((x (car ir)) (op (car x)) (hit (and in-p (or (equal op 'add-i) (equal op 'sub-i)) (or (equal (nth 2 x) 31) (equal (nth 2 x) 29)))))
+      (cesa-flush-remats (cdr ir) (cond (hit nil) ((equal x '(stp-off 11 12 31 2)) t) (t in-p))
+        (if hit (cons (list (nth 2 x) (if (equal op 'sub-i) (fx- 0 (nth 3 x)) (nth 3 x))) acc) acc)))))
+
+;; `tick` of either machine. Win64 passes its first argument in `rcx`.
+(def- cesa-tick (a64-p win-p) (if a64-p '((lbl "tick") (ret)) (list '(0 "tick") (list 1 0 (if win-p 1 7)) '(21))))
+
+;; x86-64 `host`: arguments at `[rsp + off]` and `[rsp + off + 8]`. A misaligned address returns 1.
+(def- cesa-x64-host (off al)
+  (list (list 0 "host") (list 2 10 4 off) (list 2 11 4 (fx+ off 8)) '(1 0 10) (list 31 0 (fx- al 1)) '(28 0 0) '(5 "ne" "bad") '(1 0 11) (list 31 0 (fx- al 1)) '(28 0 0) '(5 "ne" "bad")
+        '(2 0 10 0) '(2 11 11 0) '(1 8 0) '(11 8 1) '(3 10 0 8) '(23 0 11) '(23 0 11) '(21) '(0 "bad") '(4 0 1) '(21)))
+
+;; AArch64 `host`: arguments at `[sp]` and `[sp + 8]`, or in `x6` and `x7` when `reg-p`.
+(def- cesa-a64-host (al reg-p)
+  (let ((ones (cond ((fx= al 64) 5) ((fx= al 32) 4) (t 3))))
+    (list '(lbl "host") (if reg-p '(mov-rr 9 6) '(ldr-x 9 31 0)) (if reg-p '(mov-rr 10 7) '(ldr-x 10 31 8)) (list 'and-bm 11 9 0 ones) '(cbnz 11 "bad") (list 'and-bm 11 10 0 ones) '(cbnz 11 "bad")
+          '(ldr-x 0 9 0) '(ldr-x 10 10 0) '(add-i 8 0 1) '(str-x 8 9 0) '(add-r 0 0 10) '(add-r 0 0 10) '(ret) '(lbl "bad") '(movz 0 1 0) '(ret))))
+
+;; Entry point: run the caller on a stack lowered by `drop` bytes and exit 0 when it returns `want`. Alien passes `n` in `rdi` on
+;; every x86-64 target; only calls to C follow the C convention.
+(def- cesa-start (a64-p n want drop)
+  (if a64-p
+    (list '(lbl "_start") (list 'sub-i 31 31 drop) (list 'movz 0 n 0) '(bl "xfn_f") (list 'movz 1 (fxand want 65535) 0) (list 'movk 1 (fxshr want 16) 1)
+          '(cmp-r 0 1) '(movz 0 0 0) '(bcond "eq" "ok") '(movz 0 1 0) '(lbl "ok") '(movz 8 93 0) '(svc 0))
+    (list '(0 "_start") (list 12 4 drop) (list 4 7 n) '(9 "xfn_f") (list 4 11 want) '(22 0 11) '(4 7 0) '(5 "e" "ok") '(4 7 1) '(0 "ok") '(4 0 60) '(53))))
+
+;; Last four elements of `xs`, or all of them.
+(def- cesa-last4 (xs) (if (fx> (xa-list-len xs) 4) (cesa-last4 (cdr xs)) xs))
+
+;; Require the exact addresses of both buffers in both calls, so that a wrong adjustment fails without running the code. The frame starts
+;; at the aligned stack pointer `sp` with the first buffer, `low` bytes above where the call has moved it; the second buffer
+;; follows after `al` bytes. Buffers of alignment 16 are addressed from the frame pointer `bp`, which does not move.
+(def- cesa-check-remats (nm sp bp low al got)
+  (let ((want (list (list sp low) (list sp (fx+ low al)) (list sp low) (list sp (fx+ low al)))))
+    (cesa-assert (cat nm ": buffer addresses " (format-sexp got) ", expected " (if (fx> al 16) (format-sexp want) "two frame-pointer pairs, 32 bytes apart"))
+      (if (fx> al 16) (equal got want)
+        (and (fx= (xa-list-len got) 4) (equal (nth 0 got) (nth 2 got)) (equal (nth 1 got) (nth 3 got)) (equal (car (nth 0 got)) bp) (equal (car (nth 1 got)) bp)
+             (fx= (fx- (nth 1 (nth 1 got)) (nth 1 (nth 0 got))) 32))))))
+
+;; The same for the four atomics of `cesa-atomic-src`: each has pushed 32 or 40 bytes, by which both displacements grow.
+(def- cesa-check-atomic-remats (nm al got)
+  (cesa-assert (cat nm ": (pushed displacement) pairs " (format-sexp got) " do not address both buffers twice")
+    (if (fx> al 16) (and (fx= (xa-list-len got) 4) (equal (nth 0 got) (nth 2 got)) (equal (nth 1 got) (nth 3 got))
+                         (cesa-atomic-remat-p (nth 0 got) 0) (cesa-atomic-remat-p (nth 1 got) al))
+      (null got))))
+(def- cesa-atomic-remat-p (pd off) (and (or (fx= (car pd) 32) (fx= (car pd) 40)) (fx= (nth 1 pd) (fx+ (car pd) off))))
+
+;; Build and run one x86-64 atomic case `(type cas-p uses)` for buffers of alignment `al`.
+(def- cesa-run-atomics (dir al cs) (!io !fs-rw !exec)
+  (if (null cs) t
+    (let* ((ty (nth 0 (car cs))) (cas-p (nth 1 (car cs))) (nm (cat "x86-64 " ty (if cas-p " compare-and-swap" " exchange") " align " (str al)))
+           (f-ir (cesa-caller "x86-64-linux" nil (cesa-atomic-src al ty cas-p))))
+      (cesa-check-atomic-remats nm al (cesa-atomic-remats f-ir -8 nil))
+      (cesa-run-drops dir nil nm nil (append f-ir (cesa-tick nil nil)) (nth 2 (car cs)) '(16 32 48 64))
+      (print (cat "[PASS] " nm))
+      (cesa-run-atomics dir al (cdr cs)))))
+;; `b1`: old values true, true, then false, true; final words 0 and 1. `f32`: 9, 63, then 20, 30; final words 20 and 30.
+(def- cesa-atomic-cases () '(("b1" nil 4) ("b1" t 4) ("f32" nil 172) ("f32" t 172)))
+
+;; Build and run one case at four stack positions: `(name target a64-p win-p align nfixed lead stack-offset trail)`. With a `trail` the
+;; buffers go in `x6` and `x7`.
+(def- cesa-run-case (dir qemu c) (!io !fs-rw !exec)
+  (let* ((tgt (nth 1 c)) (a64-p (nth 2 c)) (win-p (nth 3 c)) (al (nth 4 c)) (nm (cat (nth 0 c) " align " (str al)))
+         (f-ir (cesa-caller tgt a64-p (cesa-src al (nth 5 c) (nth 6 c) (nth 8 c)))))
+    (cesa-check-remats nm (if a64-p 31 4) (if a64-p 29 5) (if win-p 48 16) al (cesa-last4 (cesa-remats f-ir a64-p nil nil)))
+    (if (and a64-p (null qemu)) (print (cat "[SKIP] " nm ": qemu-aarch64 not found"))
+      (progn (cesa-run-drops dir qemu nm a64-p (append f-ir (append (cesa-tick a64-p win-p) (if a64-p (cesa-a64-host al (fx> (len (nth 8 c)) 0)) (cesa-x64-host (nth 7 c) al)))) (cesa-want-host 9) '(16 32 48 64))
+             (print (cat "[PASS] " nm))))))
+
+;; Build and run the instruction-cache flush for buffers of alignment `al`. Both calls return `n`, and the buffers keep `n` and `7n`.
+(def- cesa-run-flush (dir qemu al) (!io !fs-rw !exec)
+  (let* ((nm (cat "AArch64 instruction-cache flush align " (str al))) (f-ir (cesa-caller "aarch64-linux" t (cesa-flush-src al))))
+    (cesa-check-remats nm 31 29 32 al (cesa-flush-remats f-ir nil nil))
+    (if (null qemu) (print (cat "[SKIP] " nm ": qemu-aarch64 not found"))
+      (progn (cesa-run-drops dir qemu nm t (append f-ir (cesa-tick t nil)) 90 '(16 32 48 64)) (print (cat "[PASS] " nm))))))
+
+(def- cesa-run-drops (dir qemu nm a64-p body uses drops) (!io !fs-rw !exec)
+  (if (null drops) t
+    (let* ((n 9) (code (append (cesa-start a64-p n (cesa-want n uses) (car drops)) body)) (exe (cat dir "/case"))
+           (elf (if a64-p (xa-chunks-to-bytes (cdr (xa-be-a64-emit-elf code nil 0))) (xa-chunks-to-bytes (cdr (xa-emit-elf-packed code nil 0)))))
+           (_w (xa-obj-write-file exe elf)) (_c (sys-exec (list "chmod" "755" exe) ""))
+           (r (sys-exec (if a64-p (list qemu exe) (list exe)) "")))
+      (cesa-assert (cat nm ", stack lowered by " (str (car drops)) ": exit " (str (at r 0)) " " (str (at r 2))) (equal (at r 0) 0))
+      (cesa-run-drops dir qemu nm a64-p body uses (cdr drops)))))
+
+(def- cesa-run-cases (dir qemu cs) (!io !fs-rw !exec) (if (null cs) t (progn (cesa-run-case dir qemu (car cs)) (cesa-run-cases dir qemu (cdr cs)))))
+
+;; First existing executable in `ps`, or nil.
+(def- cesa-find-qemu () (!exec)
+  (let ((r (sys-exec '("sh" "-c" "command -v qemu-aarch64 || command -v qemu-aarch64-static") ""))) (if (equal (at r 0) 0) (sub (at r 1) 0 (string-find (at r 1) "\n" 0)) nil)))
+
+;; The four calling conventions with buffers of alignment `al`; `lead` fills every register argument, except where `x6` and `x7` stay
+;; free for the buffers and `trail` goes on the stack.
+(def- cesa-cases-at (al)
+  (list (list "x86-64 SysV" "x86-64-linux" nil nil al 0 "(i 1) (i 2) (i 3) (i 4) (i 5) (i 6) " 8 "")
+        (list "x86-64 Win64" "x86-64-pc-windows-msvc" nil t al 0 "(i 1) (i 2) (i 3) (i 4) " 40 "")
+        (list "AArch64 AAPCS64" "aarch64-linux" t nil al 0 "(i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) " 0 "")
+        (list "AArch64 Apple variadic" "aarch64-apple-darwin" t nil al 1 "(i 1) " 0 "")
+        (list "AArch64 AAPCS64 register argument" "aarch64-linux" t nil al 0 "(i 1) (i 2) (i 3) (i 4) (i 5) (i 6) " 0 " (i 9) (i 10)")
+        (list "AArch64 Apple register argument" "aarch64-apple-darwin" t nil al 0 "(i 1) (i 2) (i 3) (i 4) (i 5) (i 6) " 0 " (i 9) (i 10)")))
+
+;; Print each result, remove the scratch directory on every path, and return 0.
+(def cesa-run-all () (!io !fs-rw !exec !try)
+  (let ((dir (cat "/tmp/cesa_" (str (sys-time-ns)))))
+    (sys-mkdir dir)
+    (let ((r (xa-try (lambda ()
+               (progn
+                 (cesa-run-cases dir (cesa-find-qemu) (append (cesa-cases-at 16) (append (cesa-cases-at 32) (cesa-cases-at 64))))
+                 (cesa-run-flush dir (cesa-find-qemu) 16) (cesa-run-flush dir (cesa-find-qemu) 32) (cesa-run-flush dir (cesa-find-qemu) 64)
+                 (cesa-run-atomics dir 16 (cesa-atomic-cases)) (cesa-run-atomics dir 32 (cesa-atomic-cases)) (cesa-run-atomics dir 64 (cesa-atomic-cases)))))))
+      (sys-exec (list "rm" "-rf" dir) "")
+      (if (eq (at r 0) 'ok) (progn (print "CALL_EXT_STACK_ALIGN_OK") 0) (error (at r 1))))))

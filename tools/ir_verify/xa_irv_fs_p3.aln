@@ -1160,29 +1160,6 @@
                (xav-fs-p3-rm-clr-mask fpm wm 0 16)
                (xav-fs-p3-rm-clr-mask ubm wm 0 16)))))))))
 
-;; Evaluate AArch64 condition code `cc` against 4-bit NZCV flags (`N=8, Z=4, C=2, V=1`): 1=true, 0=false, -1=unknown.
-(def- xav-fs-p3-a64-cc-holds ((cc str) (nzcv i64)) -> i64
-  (let* ((n (fxand (fxshr nzcv 3) 1))
-         (z (fxand (fxshr nzcv 2) 1))
-         (c (fxand (fxshr nzcv 1) 1))
-         (v (fxand nzcv 1)))
-    (cond
-      ((equal cc "eq") (if (fx= z 1) 1 0))
-      ((equal cc "ne") (if (fx= z 0) 1 0))
-      ((or (equal cc "cs") (equal cc "hs")) (if (fx= c 1) 1 0))
-      ((or (equal cc "cc") (equal cc "lo")) (if (fx= c 0) 1 0))
-      ((equal cc "mi") (if (fx= n 1) 1 0))
-      ((equal cc "pl") (if (fx= n 0) 1 0))
-      ((equal cc "vs") (if (fx= v 1) 1 0))
-      ((equal cc "vc") (if (fx= v 0) 1 0))
-      ((equal cc "hi") (if (and (fx= c 1) (fx= z 0)) 1 0))
-      ((equal cc "ls") (if (or (fx= c 0) (fx= z 1)) 1 0))
-      ((equal cc "ge") (if (fx= n v) 1 0))
-      ((equal cc "lt") (if (not (fx= n v)) 1 0))
-      ((equal cc "gt") (if (and (fx= z 0) (fx= n v)) 1 0))
-      ((equal cc "le") (if (or (fx= z 1) (not (fx= n v))) 1 0))
-      (t -1))))
-
 ;; Propagate verified depth comparison flags through `(ccmp-i rn imm nzcv cond)`:
 ;; if incoming `fl` proves unsigned `depth <= bound` whenever `cond` holds, then when `depth > bound` (`cond` false)
 ;; `ccmp-i` deterministically sets NZCV = `nzcv`, yielding `(list 'ccmp-depth bound ek-opt nzcv)`.
@@ -1198,7 +1175,7 @@
          ((and (equal cs "eq") (fx>= k 0) (fx<= k 63))
           (list 'ccmp-depth (if (fx= k 0) 1 k) k nzcv))
          (t nil))))
-    ((and (pairp fl) (eq (car fl) 'ccmp-depth) (fx= (xav-fs-p3-a64-cc-holds cs (nth 3 fl)) 0))
+    ((and (pairp fl) (eq (car fl) 'ccmp-depth) (fx= (xav-a64-nzcv-cc-eval cs (nth 3 fl)) 0))
      (list 'ccmp-depth (nth 1 fl) (nth 2 fl) nzcv))
     (t nil)))
 
@@ -1386,7 +1363,7 @@
             (eq (get-or rm (nth 1 ins) nil) 'depth))
        (list g ek (min-g g 1) 0))
       ((and (not (equal arch "x64")) (pairp fl) (eq (car fl) 'ccmp-depth))
-       (let* ((h (xav-fs-p3-a64-cc-holds cc (nth 3 fl)))
+       (let* ((h (xav-a64-nzcv-cc-eval cc (nth 3 fl)))
               (ng (min-g g (nth 1 fl)))
               (nek (if (null (nth 2 fl)) ek (nth 2 fl))))
          (cond
@@ -2517,14 +2494,14 @@
               (xav-s-vec-or (at a 2) (at b 2) 0 (vec-len (at a 2))) (fxor (at a 3) (at b 3))
               (xav-p3-css-union (at a 4) (at b 4)))))))
 
-;; Set `t0[r] = val` (replace!) for all set bits `r` in `n`-bit AArch64 register mask `m`.
-(def xav-a64-s-put-mask ((t0 vec) (m i64) (val i64) (r i64) (n i64)) -> vec
+;; Set `t0[r] = val` (replace!) for all set bits `r` in `n`-bit register mask `m`.
+(def xav-s-put-mask ((t0 vec) (m i64) (val i64) (r i64) (n i64)) -> vec
   (cond
     ((or (fx= m 0) (fx>= r n)) t0)
-    ((fx= (fxand m 1) 0) (xav-a64-s-put-mask t0 (fxshr m 1) val (fx+ r 1) n))
-    (t (xav-a64-s-put-mask (put t0 r val) (fxshr m 1) val (fx+ r 1) n))))
+    ((fx= (fxand m 1) 0) (xav-s-put-mask t0 (fxshr m 1) val (fx+ r 1) n))
+    (t (xav-s-put-mask (put t0 r val) (fxshr m 1) val (fx+ r 1) n))))
 
-;; Union (`fxor`) `val` into `t0[r]` for all set bits `r` in `n`-bit AArch64 register mask `m`.
+;; Union (`fxor`) `val` into `t0[r]` for all set bits `r` in `n`-bit register mask `m`.
 (def xav-a64-s-or-put-mask ((t0 vec) (m i64) (val i64) (r i64) (n i64)) -> vec
   (cond
     ((or (fx= m 0) (fx= val 0) (fx>= r n)) t0)
@@ -2538,19 +2515,24 @@
     ((stp-d-off stp-q-off) (fxor (xav-a64-vbit (xav-i1 ins)) (xav-a64-vbit (xav-i2 ins))))
     (else 0)))
 
-;; Bitwise OR of `t0[r]` for all set bits `r` in `n`-bit AArch64 register mask `m`.
-(def xav-a64-s-or-mask ((t0 vec) (m i64) (r i64) (acc i64) (n i64)) -> i64
+;; Bitwise OR of `t0[r]` for all set bits `r` in `n`-bit register mask `m`.
+(def xav-s-or-mask ((t0 vec) (m i64) (r i64) (acc i64) (n i64)) -> i64
   (cond
     ((or (fx= m 0) (fx>= r n)) acc)
-    ((fx= (fxand m 1) 0) (xav-a64-s-or-mask t0 (fxshr m 1) (fx+ r 1) acc n))
-    (t (xav-a64-s-or-mask t0 (fxshr m 1) (fx+ r 1) (fxor acc (at t0 r)) n))))
+    ((fx= (fxand m 1) 0) (xav-s-or-mask t0 (fxshr m 1) (fx+ r 1) acc n))
+    (t (xav-s-or-mask t0 (fxshr m 1) (fx+ r 1) (fxor acc (at t0 r)) n))))
 
 ;; Collapse all entries of outgoing-stack taint map `ostk` into conservative key `-1` (used when SP shifts after stores).
-(def xav-s-ostk-collapse (ostk) -> map
-  (if (or (not (mapp ostk)) (fx= (map-len ostk) 0))
+(def- xav-s-ostk-collapse-m (m) -> map
+  (if (or (not (mapp m)) (fx= (map-len m) 0))
     (map)
-    (let ((all (map-fold (lambda ((acc i64) _k (v i64)) -> i64 (fxor acc v)) 0 ostk)))
+    (let ((all (map-fold (lambda ((acc i64) _k (v i64)) -> i64 (fxor acc v)) 0 m)))
       (if (fx= all 0) (map) (put (map) -1 all)))))
+
+(def xav-s-ostk-collapse (ostk) -> any
+  (if (vecp ostk)
+    (vec (xav-s-ostk-collapse-m (at ostk 0)) nil (map))
+    (xav-s-ostk-collapse-m ostk)))
 
 ;; Write taint `vt` across bounded outgoing-stack 8-byte lanes `[i..i1]` overlapping byte span `[lo, hi)` (`0..9`).
 (def- xav-s-ostk-put-lanes ((ostk map) (i i64) (i1 i64) (lo i64) (hi i64) (vt i64)) -> map
@@ -2588,12 +2570,267 @@
     (xav-s-ostk-mask-loop ostk (fx+ k 1) lim (fxshr sm 1)
       (if (fx= (fxand sm 1) 0) acc (fxor acc (get-or ostk k 0))))))
 
-;; O(1) outgoing-stack query for lanes `[0, min(mc, 10))` selected by bitmask `sm` (plus conservative `-1`).
+;; O(1) outgoing-stack query for lanes `[0, mc)` selected by bitmask `sm` (plus conservative `-1`). An opaque callee may read any number of
+;; stack words, so `mc < 0` (unknown count) and `mc > 10` return every stored word: all lanes `0..9`, `-1`, and the above-window `-2`.
 (def xav-s-ostk-mask-window (ostk (sm i64) (mc i64)) -> i64
-  (if (or (not (mapp ostk)) (fx= (map-len ostk) 0) (fx<= mc 0) (fx= sm 0))
-    0
-    (xav-s-ostk-mask-loop ostk 0 (if (fx> mc 10) 10 mc) sm (get-or ostk -1 0))))
+  (let ((m (if (vecp ostk) (at ostk 0) ostk))
+        (sm1 (if (fx= sm 255) 1023 sm)))
+    (cond
+      ((or (not (mapp m)) (fx= (map-len m) 0) (fx= mc 0) (fx= sm1 0)) 0)
+      ((or (fx< mc 0) (fx> mc 10)) (map-fold (lambda ((acc i64) _k (v i64)) -> i64 (fxor acc v)) 0 m))
+      (t (xav-s-ostk-mask-loop m 0 mc sm1 (get-or m -1 0))))))
 
-;; O(1) outgoing-stack query for all lanes `[0, min(mc, 10))` (plus conservative key `-1`).
+;; Escape mask `e` with the stack-buffer-only bits folded in from bit `sh` (`10` on x86-64, `29` on AArch64): an entry arg that reaches an opaque
+;; callee, or a stack word of a callee whose stack-parameter accesses no `pw`/`pr` summary bounds, may never be a stack buffer.
+(def xav-s-esc-any ((e i64) (sh i64)) -> i64 (fxor e (fxand (fxshr e sh) 255)))
+
+;; Entry args of local callee `tgt` (AArch64 `x0..x7` bits) that its summary `e` hands to an opaque callee or a callee's stack words. They count as
+;; live even where argument liveness, which ignores an indirect call's unknown arity, says otherwise. An exhausted summary counts as all.
+(def xav-a64-s-opaque-regs (tgt (sm any)) -> i64
+  (let ((e (if (and (stringp tgt) (vecp sm)) (get-or (at sm (if (fx> (vec-len sm) 12) 10 0)) tgt 0) 0)))
+    (if (fx= (fxand e 268435455) 268435455) 255 (fxand (fxshr e 29) 255))))
+
+;; x86-64 GPR mask counterpart of `xav-a64-s-opaque-regs` (`ss` slot 12, SysV args `rdi, rsi, rdx, rcx, r8, r9`).
+(def xav-amir-s-opaque-regs (tgt (ss any)) -> i64
+  (let* ((e (if (and (stringp tgt) (vecp ss) (fx> (vec-len ss) 12)) (get-or (at ss 12) tgt 0) 0))
+         (b (if (fx= (fxand e 767) 767) 63 (fxand (fxshr e 10) 63))))
+    (fxor (fxor (if (fx= (fxand b 1) 0) 0 128) (fxor (if (fx= (fxand b 2) 0) 0 64) (if (fx= (fxand b 4) 0) 0 4)))
+          (fxor (if (fx= (fxand b 8) 0) 0 2) (fxor (if (fx= (fxand b 16) 0) 0 256) (if (fx= (fxand b 32) 0) 0 512))))))
+
+;; O(1) outgoing-stack query for all lanes `[0, mc)` (plus conservative key `-1`; every stored word when `mc < 0` or `mc > 10`).
 (def xav-s-ostk-window (ostk (mc i64)) -> i64
   (xav-s-ostk-mask-window ostk 1023 mc))
+
+;;; ---- x86-64 own-frame slot facts: write spans, anchored slots and shifted spill slots ----
+
+;; Own-frame byte range `[lo, hi)` that x86-64 `ins` may overwrite: `lo == hi` for none, `[-2^40, 2^40)` for an unknown offset.
+;; Slot facts exist only for exact `rbp` slots, so an `rbp` store ends the ones under its own bytes, and a store through any
+;; other frame pointer ends every one within the unknown realignment padding as well.
+(def xav-x64-s-store-span ((ins list) (op i64) (rsp i64) (framed bool) (fpm xai-fp-map)) -> (values i64 i64)
+  (if (or (fx= op 18) (fx= op 20)) (xav-x64-s3-al-inval-span fpm 4 (fx- rsp 8) rsp)
+    (bind (mk b dp w) (xav-amir-mem-info ins)
+      (if (not (or (fx= mk 3) (fx= mk 4) (fx= mk 5) (fx= mk 7))) (values 0 0)
+        (let ((be (xav-fp-base-ea b rsp framed fpm))
+              (ie (if (fx= mk 7) (xav-fp-base-ea (xav-i2 ins) rsp framed fpm) nil)))
+          (cond
+            ((and (null be) (null ie)) (values 0 0))
+            ((and (not (fx= mk 7)) (fixnump be) (fixnump dp) (fixnump w) (fx> w 0))
+             (let ((lo (fx+ be dp)))
+               (if (fx= (xav-x64-s3-al-kind fpm b) 1) (values lo (fx+ lo w))
+                 (xav-x64-s3-al-inval-span fpm b lo (fx+ lo w)))))
+            (t (values -1099511627776 1099511627776))))))))
+
+;; Entry-relative address of `[b + dp]` when facts about that slot may be kept or used: a known offset from `rbp` (or from any
+;; frame pointer while the frame is not realigned). An `rsp` offset of a realigned frame names an unknown slot, so it gives nil.
+(def xav-x64-s-fact-ea ((b i64) dp (rsp i64) (framed bool) (fpm xai-fp-map)) -> any
+  (let ((be (xav-fp-base-ea b rsp framed fpm)))
+    (if (and (fixnump be) (fixnump dp) (fx<= (xav-x64-s3-al-kind fpm b) 1)) (fx+ be dp) nil)))
+
+;; The same address when it is an aligned 8-byte own-frame slot, else 0.
+(def xav-x64-s-fact-slot ((b i64) dp (rsp i64) (framed bool) (fpm xai-fp-map)) -> i64
+  (let ((ea (xav-x64-s-fact-ea b dp rsp framed fpm)))
+    (if (and (fixnump ea) (fx< ea 0) (fx= (fxand ea 7) 0)) ea 0)))
+
+(def- xav-s-slot-del-loop ((m any) (k i64) (hi i64)) -> any
+  (if (fx>= k hi) m (xav-s-slot-del-loop (if (has m k) (del m k) m) (fx+ k 8) hi)))
+
+;; Drop every aligned slot key of `m` whose 8 bytes overlap `[lo, hi)`. The cost follows the width of a bounded range, not `m`.
+(def xav-s-slot-del-range ((m any) (lo i64) (hi i64)) -> any
+  (cond ((or (not (mapp m)) (fx>= lo hi) (fx= (map-len m) 0)) m)
+        ((fx<= (fx- hi lo) 1024) (xav-s-slot-del-loop m (fxand lo -8) (if (fx< hi 0) hi 0)))
+        (t (map-fold (lambda (ac (k i64) _v) -> any (if (and (fx< k 0) (fx< k hi) (fx> (fx+ k 8) lo)) (del ac k) ac)) m m))))
+
+;;; ---- "Is this value known non-negative?": one rule for x86-64 and AArch64 ----
+;;; Each target looks its facts up in its own state and asks these two functions. A check of `v + k` never proves that `v` is
+;;; non-negative (`-1 + 5` passes it), and an offset copy of `v` is non-negative only when `v` is and the offset fits.
+
+;; True when a value has a sign fact (`nn`) or an exclusive unsigned upper bound `ub` (0 = none). A lower bound alone is not
+;; enough: `-1` passes every unsigned one.
+(def xav-s-known-nn-p ((nn bool) (ub i64)) -> bool (or nn (fx> ub 0)))
+
+;; True when `v + k` is known signed non-negative: `v` is (`nn`), a negative `k` is covered by the lower bound `lb` of `v`, and a
+;; positive one by `room`, the most that may be added to `v` without signed overflow.
+(def xav-s-offset-nn-p ((nn bool) (lb i64) (room i64) (k i64)) -> bool
+  (and nn (if (fx< k 0) (fx>= lb (fx- 0 k)) (fx<= k room))))
+
+;; True when x86-64 register `r` is known signed non-negative.
+(def xav-x64-s-nn-p ((fpm xai-fp-map) (r i64)) -> bool
+  (and (fx>= r 0) (fx< r 16)
+       (xav-s-known-nn-p (not (fx= (fxand (fxor (get-or fpm 49 0) (fxshr (get-or fpm 81 0) 32)) (xav-bitm r)) 0)) (xav-s-ub-get fpm r))))
+
+;; True when x86-64 `r + k` is known signed non-negative (`um`: registers with a `ubnds` bound). `fpm[49]` also holds a signed
+;; upper check of `r`, which leaves room for 1, and `r > 0`.
+(def xav-x64-s-offset-nn-p ((fpm xai-fp-map) (um i64) (r i64) (k i64)) -> bool
+  (and (fx>= r 0) (fx< r 16)
+       (let* ((p (get-or fpm 49 0)) (bit (xav-bitm r)) (gt (not (fx= (fxand (fxshr p 32) bit) 0))) (b-um (not (fx= (fxand um bit) 0)))
+              (lbm (get-or fpm 61 nil)) (lb (if (mapp lbm) (get-or lbm r 0) 0)) (ub (xav-s-ub-get fpm r))
+              (room (cond ((or b-um (not (fx= (fxand (fxshr (get-or fpm 81 0) 32) bit) 0)) (and (fx> ub 0) (fx< ub 1099511627776))
+                               (fx>= (xav-s3-shb-get (get-or fpm 70 0) r) 1)) 1073741824)
+                          ((not (fx= (fxand (fxshr p 16) bit) 0)) 1)
+                          (t 0))))
+         (xav-s-offset-nn-p (or b-um (xav-x64-s-nn-p fpm r)) (if (and gt (fx< lb 1)) 1 lb) room k))))
+
+;; Shifted spill slots (`fpm[79]`): `ea -> v` for a slot holding `src << k` (`v` as in `fpm[74]`), plus two sets of slots per
+;; source register: `src` = not yet given the source's shift-safe bound, `16 + src` = given bound `sh` (key 0). A slot counts only
+;; while a set of its source names it, so overwriting a source drops two keys, not every slot.
+(def- xav-x64-s-shslot-live-p ((m any) (ea i64) (v i64)) -> bool
+  (let* ((src (fxand v 15)) (a (get-or m src nil)) (c (get-or m (fx+ 16 src) nil)))
+    (or (and (mapp a) (has a ea)) (and (mapp c) (has c ea)))))
+
+;; Tracked value of own-frame slot `ea`, or -1.
+(def- xav-x64-s-shslot-get ((m any) (ea i64)) -> i64
+  (if (or (not (mapp m)) (not (fx< ea 0)) (not (has m ea))) -1
+    (let ((v (get m ea))) (if (xav-x64-s-shslot-live-p m ea v) v -1))))
+
+(def- xav-x64-s-shslot-put ((m any) (ea i64) (v i64)) -> any
+  (let* ((m0 (if (mapp m) m (map))) (src (fxand v 15)) (a (get-or m0 src nil)))
+    (put (put m0 ea v) src (put (if (mapp a) a (map)) ea 1))))
+
+;; Forget the slots of every source register in `wm`.
+(def- xav-x64-s-shslot-kill ((m any) (wm i64) (r i64)) -> any
+  (cond ((or (not (mapp m)) (fx= wm 0) (fx>= r 16)) m)
+        ((fx= (fxand wm 1) 0) (xav-x64-s-shslot-kill m (fxshr wm 1) (fx+ r 1)))
+        (t (let ((m1 (if (has m r) (del m r) m)))
+             (xav-x64-s-shslot-kill (if (has m1 (fx+ 16 r)) (del m1 (fx+ 16 r)) m1) (fxshr wm 1) (fx+ r 1))))))
+
+;; Keep the slots that both `m1` and `m2` track with one value, none of them bounded yet; nil when there are none.
+(def- xav-x64-s-shslot-merge ((m1 any) (m2 any)) -> any
+  (cond ((or (not (mapp m1)) (not (mapp m2))) nil) ((eq m1 m2) m1)
+        (t (let ((m (map-fold (lambda (ac (ea i64) v) -> any
+                                (if (or (fx>= ea 0) (not (equal v (xav-x64-s-shslot-get m2 ea))) (not (xav-x64-s-shslot-live-p m1 ea v))) ac
+                                  (xav-x64-s-shslot-put ac ea v))) (map) m1)))
+             (if (fx= (map-len m) 0) nil m)))))
+
+;; Store the shifted spill slots of a CFG join into `f`.
+(def xav-x64-s-shslot-join ((f xai-fp-map) (fpm1 xai-fp-map) (fpm2 xai-fp-map)) -> xai-fp-map
+  (let ((m (xav-x64-s-shslot-merge (get-or fpm1 79 nil) (get-or fpm2 79 nil))) (cur (get-or f 79 nil)))
+    (cond ((null m) (if (has f 79) (del f 79) f)) ((or (eq m cur) (equal m cur)) f) (t (put f 79 m)))))
+
+;; Drop the shifted copies in registers `wc` or of a source in `wc` across a call; one that may write the frame ends every slot.
+(def xav-x64-s-shsrc-call ((f xai-fp-map) (wc i64) (fp-arg bool)) -> xai-fp-map
+  (let* ((sm (get-or f 74 nil)) (sl (if fp-arg nil (xav-x64-s-shslot-kill (get-or f 79 nil) wc 0)))
+         (s1 (if (mapp sm) (xav-x64-s-shreg-kill sm wc) nil))
+         (f1 (cond ((or (null s1) (fx= (map-len s1) 0)) (if (has f 74) (del f 74) f)) (t (put f 74 s1)))))
+    (cond ((or (not (mapp sl)) (fx= (map-len sl) 0)) (if (has f1 79) (del f1 79) f1)) (t (put f1 79 sl)))))
+
+(def- xav-x64-s-shreg-kill ((sm xai-int-int-map) (wm i64)) -> xai-int-int-map
+  (map-fold (lambda ((ac xai-int-int-map) (k i64) (v i64)) -> xai-int-int-map
+              (if (and (fx= (fxand wm (xav-bitm k)) 0) (fx= (fxand wm (xav-bitm (fxand v 15))) 0)) ac (del ac k))) sm sm))
+
+;; Give slot `ea`, which holds `v`, the shift-safe bound that `sh` on its source implies. A copy plus a constant loses one bit.
+(def- xav-x64-s-shslot-mark ((ac xai-fp-map) (ea i64) (v i64) (sh i64)) -> xai-fp-map
+  (let* ((sk (fxand (fxshr v 4) 7)) (nsh (fx- sh (if (fx= sk 0) 1 sk))))
+    (if (or (not (fx= (fxand v 384) 0)) (fx< nsh 1)) ac
+      (let* ((sf0 (get-or ac 53 nil)) (gen (if (mapp sf0) (get-or sf0 1000002 0) 0)) (raw (if (mapp sf0) (get-or sf0 ea 0) 0))
+             (v0 (if (and (not (fx= raw 0)) (fx= (fxshr raw 10) gen)) (fxand raw 1023) (fxand raw 516))) (old-sh (fxand (fxshr v0 6) 3)))
+        (if (fx<= nsh old-sh) ac
+          (put ac 53 (put (if (mapp sf0) sf0 (map)) ea (fxor (fxor (fxand v0 831) (fxshl nsh 6)) (fxshl gen 10)))))))))
+
+;; Mark the slots of set `set` that still hold a shifted copy of `r`.
+(def- xav-x64-s-shslot-walk ((ef xai-fp-map) (m any) (set any) (r i64) (sh i64)) -> xai-fp-map
+  (if (not (mapp set)) ef
+    (map-fold (lambda ((ac xai-fp-map) (ea i64) _v) -> xai-fp-map
+                (let ((v (if (and (fx< ea 0) (has m ea)) (get m ea) -1)))
+                  (if (or (fx< v 0) (not (fx= (fxand v 15) r))) ac (xav-x64-s-shslot-mark ac ea v sh)))) ef set)))
+
+;; Propagate x86-64 `sh` from `r` to every `d = r << k` in a register (`fpm[74]`) or a spill slot (`fpm[79]`). `r` still holds
+;; the value any earlier bound was proved for, so each slot is visited once per bound increase.
+(def xav-x64-s3-shsrc-prop ((ef xai-fp-map) (r i64) (sh i64)) -> xai-fp-map
+  (let* ((sm (get-or ef 74 nil)) (m (get-or ef 79 nil))
+         (e1 (if (not (mapp sm)) ef
+               (map-fold (lambda ((ac xai-fp-map) (k i64) (v i64)) -> xai-fp-map
+                           (let* ((sk (fxand (fxshr v 4) 7)) (nsh (fx- sh sk)))
+                             (if (or (not (fx= (fxand v 384) 0)) (not (fx= (fxand v 15) r)) (fx< nsh 1)) ac
+                               (let* ((w0 (get-or ac 70 0))
+                                      (ac1 (if (and (fx> sk 0) (fx> nsh (xav-s3-shb-get w0 k))) (put ac 70 (xav-s3-shb-set w0 k nsh)) ac)))
+                                 (put ac1 49 (fxor (get-or ac1 49 0) (xav-bitm k))))))) ef sm))))
+    (if (not (mapp m)) e1
+      (let* ((new (get-or m r nil)) (old (get-or m (fx+ 16 r) nil)) (ap (if (mapp old) (get-or old 0 0) 0)) (s2 (if (fx> sh ap) sh ap)))
+        (if (and (not (mapp new)) (or (not (mapp old)) (fx= s2 ap))) e1
+          (let* ((e2 (xav-x64-s-shslot-walk (if (fx> s2 ap) (xav-x64-s-shslot-walk e1 m old r s2) e1) m new r s2))
+                 (o1 (put (if (mapp old) old (map)) 0 s2))
+                 (o2 (if (mapp new) (map-fold (lambda (ac (ea i64) _v) -> any (put ac ea 1)) o1 new) o1)))
+            (put e2 79 (put (if (has m r) (del m r) m) (fx+ 16 r) o2))))))))
+
+;; Value recorded for a register that x86-64 `ins` sets to a shifted or offset copy of another (`fpm[74]`): `src | (k << 4)`, plus
+;; 256 for `src - 1` and 512 for `src + 1`; -1 for none.
+(def- xav-x64-s-shsrc-val ((ins list) (op i64) (d i64) (s any) (rsp i64) (framed bool) (fpm xai-fp-map) (sm0 any) (sl1 any)) -> i64
+  (let ((s-ok (and (fixnump s) (fx>= s 0) (fx< s 16))) (k (if (fx>= (xav-list-len ins) 4) (xav-i3 ins) nil)))
+    (cond
+      ((or (fx< d 0) (fx>= d 16)) -1)
+      ;; a copy of `d - 1` onto `d` itself has no source left to name
+      ((fx= op 1) (if (and s-ok (mapp sm0) (has sm0 s) (not (fx= (fxand (get sm0 s) 15) d)) (not (fx= (fxand (get sm0 s) 256) 0))) (get sm0 s) -1))
+      ((fx= op 34)
+       (let* ((eq0 (get-or fpm 82 nil))
+              (al (if (and (fixnump s) (fx>= s 1) (fx<= s 2) (mapp eq0) (has eq0 d)) (fxand (get eq0 d) (fxxor (xav-bitm d) 65535)) 0)))
+         (if (fx= al 0) -1 (fxor (xav-first-bit-loop al 0) (fxshl s 4)))))
+      ((fx= op 2)
+       (let ((v (if (fixnump s) (xav-x64-s-shslot-get sl1 (xav-x64-s-fact-slot s k rsp framed fpm)) -1)))
+         (if (or (fx< v 0) (fx= (fxand v 15) d)) -1 v)))
+      ((or (not s-ok) (fx= d s)) -1)
+      ((and (fx= op 14) (equal k -1)) (fxor s 256))
+      ((and (fx= op 14) (fixnump k) (fx> k 0) (fx<= k 65536)
+            (not (fx= (fxand (fxor (get-or fpm 49 0) (fxshr (get-or fpm 81 0) 32)) (xav-bitm s)) 0)))
+       (if (fx= k 1) (fxor s 512) s))
+      ((and (fx= op 148) (equal s k) (equal (xav-i4 ins) 0) (or (fx< (xav-list-len ins) 6) (equal (xav-i5 ins) 0))) (fxor s 16))
+      (t -1))))
+
+;; Advance the shifted copies in registers (`fpm[74]`) and spill slots (`fpm[79]`) across x86-64 `ins`.
+(def xav-x64-s3-step-shsrc ((ins list) (op i64) (rsp i64) (framed bool) (fpm xai-fp-map) (f xai-fp-map) (wmask i64)) -> xai-fp-map
+  (let* ((sm0 (get-or fpm 74 nil)) (sl0 (get-or fpm 79 nil)) (wm (fxand wmask 65535))
+         (sm1 (if (or (not (mapp sm0)) (fx= wm 0)) sm0 (xav-x64-s-shreg-kill sm0 wm)))
+         (sl1 (xav-x64-s-shslot-kill sl0 wm 0))
+         (d (if (and (pairp (cdr ins)) (fixnump (xav-i1 ins))) (xav-i1 ins) -1)) (s (if (pairp (cdr (cdr ins))) (xav-i2 ins) nil))
+         (v (xav-x64-s-shsrc-val ins op d s rsp framed fpm sm0 sl1))
+         (sm2 (if (fx< v 0) sm1 (put (if (mapp sm1) sm1 (map)) d v)))
+         (sl2 (bind (lo hi) (xav-x64-s-store-span ins op rsp framed fpm)
+                (cond ((fx>= lo hi) sl1)
+                      ((fx> (fx- hi lo) 1024) nil)
+                      (t (let ((m1 (xav-s-slot-del-range sl1 lo hi)) (ea (if (fx= op 3) (xav-x64-s-fact-slot d s rsp framed fpm) 0)))
+                           (if (and (fx< ea 0) (mapp sm0) (has sm0 (xav-i3 ins))) (xav-x64-s-shslot-put m1 ea (get sm0 (xav-i3 ins))) m1))))))
+         (f1 (cond ((or (not (mapp sm2)) (fx= (map-len sm2) 0)) (if (has f 74) (del f 74) f)) ((eq sm2 (get-or f 74 nil)) f) (t (put f 74 sm2)))))
+    (cond ((or (not (mapp sl2)) (fx= (map-len sl2) 0)) (if (has f1 79) (del f1 79) f1)) ((eq sl2 (get-or f1 79 nil)) f1) (t (put f1 79 sl2)))))
+
+;;; ---- AArch64 abstract-state `consts` (`st[13]`) key map ----
+
+;; Every inclusive key range that AArch64 `consts` uses, as `(name lo hi)`. One map holds all of these facts, so two ranges
+;; that touched would let one fact be read as another. A new fact takes a free range and a row here; the self-test checks that
+;; the rows are pairwise disjoint and that each per-slot key function stays inside its own row for a full 64 KiB frame.
+(def xav-a64-consts-bands () -> list
+  '((reg-const 0 30) (discriminant 100 107) (object-base 900 903)
+    (ro-spill 3000 4000) (flag-bound 5000 5030) (bound-spill 6000 7000) (otel 9000 9002)
+    (alloca-span 15000 15027) (rel-present 15030 15030) (present 15031 15031)
+    (raw-masks 15032 15039) (rel-index 15040 15067) (rel-address 15080 15107) (arith-source 15120 15147)
+    (or-source 15150 15177) (fp-high-lane 15179 15179) (derived-spill 15180 15187) (raw-flags 15188 15199) (reg-slot 15200 15227) (copy-class 15230 15257)
+    (incoming-slot 15260 15291) (last-shift 15300 15300) (shifted-bound 15301 15303) (c-call-floor 15304 15304)
+    (lower-bound 24000 24027) (length-bound 24098 24098) (length-diff-mask 24099 24099) (length-diff 24100 24127)
+    (upper-mask 24199 24199) (upper-bound 24200 24227) (dynamic-alloca 29900 29927) (dynamic-mask 29930 29930) (stray-buffer 29940 29947)
+    (realign 29990 29994) (shift-source-mask 30100 30100) (shift-source 30101 30128)
+    (slot-flags 100000 108192) (slot-lower 120000 128192) (slot-length-diff 139999 148192) (slot-upper 160000 168192)
+    (stack-pointer-spill 179999 188192) (label-word 199999 208192)))
+
+;; Key `base + (-ea)/8` of the 8-byte aligned own-frame slot at `ea` in `[-65536, 0)`, or -1.
+(def xav-a64-ea-key ((base i64) (ea i64)) -> i64
+  (if (and (fx< ea 0) (fx>= ea -65536) (fx= (fxand ea 7) 0)) (fx+ base (fxshr (fx- 0 ea) 3)) -1))
+
+;; Own-frame AArch64 slot key of the exclusive unsigned upper bound (value `u | (gen << 41)`).
+(def xav-a64-s-ub-key ((ea i64)) -> i64 (xav-a64-ea-key 160000 ea))
+
+;; Own-frame AArch64 slot key of a spilled `len - k` (`spv`).
+(def xav-a64-s-spv-key ((ea i64)) -> i64 (xav-a64-ea-key 140000 ea))
+
+;; Update tracked exact 48-bit `x0` constant `x0k` (`-281474976710657` = unknown) across `movz`/`movk` on `x0`.
+(def xav-a64-sa-step-x0k ((op sym) (ins list) (x0k i64)) -> i64
+  (cond
+    ((not (equal (xav-i1 ins) 0)) x0k)
+    ((and (eq op 'movz) (fx<= (xav-i3 ins) 2)) (fxshl (xav-i2 ins) (fx* (xav-i3 ins) 16)))
+    ((and (eq op 'movk) (xav-a64-k48-p x0k) (fx<= (xav-i3 ins) 2))
+     (let* ((hw (xav-i3 ins))
+            (lo (fxand x0k 281474976710655))
+            (nlo (fxor (fxand lo (fxxor (fxshl 65535 (fx* hw 16)) 281474976710655)) (fxshl (xav-i2 ins) (fx* hw 16)))))
+       (if (fx< x0k 0) (fx- nlo 281474976710656) nlo)))
+    (t -281474976710657)))
+
+;; MOV SP, X29 is the zero-immediate ADD alias. Both discard the dynamic alignment pad.
+(def xav-a64-restore-sp-p ((ins list)) -> bool
+  (or (equal ins '(mov-rr 31 29)) (equal ins '(add-i 31 29 0))))

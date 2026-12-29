@@ -110,7 +110,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   futures, pool chunk entries) is selected at link time from the live units' relocations, failing closed if
   the final live set needs a family the selection did not see.
 - **`make tools`:** Builds all 18 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-tv`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`, `alien-surface`.
-- **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 278 modules in `COMPILER_MODULES` (`258` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
+- **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 280 modules in `COMPILER_MODULES` (`260` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
 - **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite
   ([`tests/u64/oracle_check_test.aln`](../tests/u64/oracle_check_test.aln) and
@@ -2290,7 +2290,7 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
     or `extern-leaf` is active; regular freestanding objects without it pay +0 bytes and +0 companion symbols;
     definers built without it produce an undefined `xa_leafsig_*` error; pass `-Wl,-z,defs` when linking ELF
     `-shared` DSOs).
-  - **`--ir-verify-bin <path>`:** Override path to `alien-ir-verify` invoked by `--verify-ir` (`--target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-crc32] [--allow-syscall] [--allow-static-mut] [--allow-tls] [--tls-model local-exec] [--android-api N] [--tsan-atomics] [--obj-file <staged.o>] [--allow-extern-leaf <sym:ngpr:gpr|fp:nfp,...>]` over the staged MIR dump on native targets; on `wasm32-none`, `--target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o> --wasm-kind obj [--allow-fp-simd] [--allow-static-mut] [--allow-wasm-grow] [--allow-wasm-atomics] [--wasm-trap-import <sym>]` over the staged object, see [Freestanding Wasm32 verification](#freestanding-wasm32-verification)) prior to atomic output publication; with `--out-obj` on native targets the staged object is checked against the verified MIR before it is published.
+  - **`--ir-verify-bin <path>`:** Override path to `alien-ir-verify` invoked by `--verify-ir` (`--target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-crc32] [--allow-syscall] [--allow-static-mut] [--allow-tls] [--tls-model local-exec] [--android-api N] [--tsan-atomics] [--obj-file <staged.o>] [--allow-extern-leaf <sym:ngpr:gpr|fp:nfp,...>] [--allow-extern-c [--extern-c-scalar <c_sym>]... [--extern-c-fp <sym>]... [--extern-c-fp-args <sym[@k]=mask[:nstack[:nreg]][:i|:n][:v]|@fn=m:r:nstack>]...]` over the staged MIR dump on native targets (`--extern-c-scalar` for `void`/`i64`/`u64`/`i32`/`u32` `extern-c` returns, `--extern-c-fp` for `f32`/`f64` `extern-c`/`extern-leaf` returns, and `--extern-c-fp-args` for order-independent 8-bit FP arg register masks, `:i`/`:n` return-kind tags, FP return bits, and exact outgoing stack-argument word counts derived from the source snapshot); on `wasm32-none`, `--target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o> --wasm-kind obj [--allow-fp-simd] [--allow-static-mut] [--allow-wasm-grow] [--allow-wasm-atomics] [--wasm-trap-import <sym>]` over the staged object, see [Freestanding Wasm32 verification](#freestanding-wasm32-verification)) prior to atomic output publication; with `--out-obj` on native targets the staged object is checked against the verified MIR before it is published.
 - **Direct Lean 4 extraction passthrough (`build/alien --lean --alien-s`):**
   - Accepts `--out <path>` only (rejecting `--lean-out`, `--render-out`, `--opt`, `--no-typecheck`, `--strict-types`, and hosted `--target` triples). Passing `--target x86-64-none` or `--target aarch64-none` automatically forwards `--isa-oracle x86-64` or `--isa-oracle aarch64` (rejecting conflicting pairs).
   - **`--source <file[:d1,d2,...]>`:** Repeatable multi-source input (mutually exclusive with `--file` and `--quoted-def`).
@@ -2957,7 +2957,20 @@ All 18 native tools are written in pure-by-default Alien, compile to zero-libc s
     fail-closed on freestanding / Alien-S dumps when omitted, and still rejecting `.rodata` pools, crypto
     ops, AVX-512 and AVX2/FMA/F16C ops that are not dominated by a taken test of their probed CPU flag word or inside a leaf
     listed in `(cpu-req ...)` or `(cpu-pre ...)`, returns, calls and jumps out of a leaf with dirty upper YMM halves, 256-bit reads of an upper
-    half that `vzeroupper` destroyed, `gs:`, `x18`, and `x28`); `--allow-bounded-recursion` and `--max-stack-bytes <B>` (valid
+    half that `vzeroupper` destroyed, `gs:`, `x18`, and `x28`); `--extern-c-scalar <c_sym[,c_sym...]>` (repeatable, valid only with
+    `--allow-extern-c`) trusts the scalar return type that the dump declares for these `extern-c` symbols, whose
+    results otherwise count as any pointer that the call was given; `--extern-c-fp <sym[,sym...]>` (repeatable, valid only with
+    `--allow-extern-c`) corroborates `f32`/`f64` FP-returning `extern-c` / `extern-leaf` symbols so `xmm0`/`v0`
+    counts as defined on return; `--extern-c-fp-args <entry[,entry...]>` (repeatable, valid only with
+    `--allow-extern-c` on native targets) independently corroborates order-independent 8-bit `xmm0..xmm7`/`v0..v7`
+    FP argument register masks, FP return bits, and exact outgoing stack-argument word counts (`0..64`):
+    `sym[@k]=mask[:nstack[:nreg]][:i|:n][:v]` for `extern-c` (`nreg` counts its argument GPRs, `:i` marks an integer or pointer result, `:n` marks a function without a result, omitting both leaves the return kind unknown, `:v` marks a `:variadic` prototype, `@k` its `k`-th extra declaration; without `nreg` or `nstack`, every argument register or outgoing stack word may be an argument, also for the static-storage audit) and `@fn=m:r:nstack` for indirect `call-fn-ptr` callbacks (`r` is 0 for a pointer or any integer result, 1 for an FP one, 2 for none and 3 for an integer that is no pointer; a `+`-separated
+    list declares several signatures, and every call must satisfy their fail-closed merge: all FP argument registers and stack
+    words that any of them reads, an FP result only if all have one, and a scalar result only if all have one.
+    `(ext-cb-sig (IDX SIG) ...)` evidence in the dump claims one declared signature per call. It can only make a check stricter,
+    since nothing in the dump proves which callback a call reaches; omitted entries fail closed to `255`, non-FP return, and
+    unknown stack args);
+    `--allow-bounded-recursion` and `--max-stack-bytes <B>` (valid
     only with `--strict-unpriv`) independently verify cyclic SCC unsigned depth-guard dominance, `depth + 1`
     recursive edges, literal-`0` single-entry calls, and CFG-aware `(N + 2)` whole-entry stack budgets on x86-64
     and AArch64 MIR dumps. AArch64 MIR dumps use the versioned `xa-air-a64-mir-dump-v2` root with per-function

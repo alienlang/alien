@@ -1,0 +1,786 @@
+;;; tests/ir_verify/xa_irv_tests_fs_ffi.aln -- What a call leaves in `rax`/`x0`: calls to C, callbacks, local wrappers and tail branches.
+;;; Rows `(name arch dump rt-tbls want-ok message)` for `xav-extc-run-cases`. Each message names the fact that must survive the call, so a row
+;;; does not pass when the dump is refused for another reason.
+
+;; Evidence that gives a leaf the declared result type `ret` ("i64", "f64"), or none for "".
+(def- xav-r0-sig ((ret str)) -> list
+  (if (equal ret "") nil (list (list 'tier2-v1 (list 'sig '(params) (list 'rets ret) 'legacy) '(layout) 0 0 '(entry-copy 0 0) '(calls)))))
+
+;; x86-64 dump entry `n` of result type `ret` with 56 frame bytes: `body` between the canonical prologue and `end`.
+(def- xav-r0-xf ((n str) (ret str) (body list) (end list)) -> list
+  (list n 0 64 t (append (list (list 0 n) '(18 5) '(1 5 4) '(20 0) '(12 4 56)) (append body (append '((1 4 5) (19 5)) end))) nil
+        (append '(ev 1) (xav-r0-sig ret))))
+
+;; AArch64 counterpart. `calls` lists the call targets in order (nil for a callback).
+(def- xav-r0-af ((n str) (ret str) (body list) (end list) (calls list)) -> list
+  (let* ((insts (append (list (list 'lbl n) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 48))
+                  (append body (append '((mov-rr 31 29) (ldp-post 29 30 31 2)) end)))))
+    (list n 0 64 t insts nil
+          (append (list 'ev 1 (list 'csp-v1 0 -1 '(imap) '(def) '(use) (cons 'calls (xav-r0-call-rows insts 0 calls)))) (xav-r0-sig ret)))))
+
+;; Call evidence rows of `insts` from index `i` on.
+(def- xav-r0-call-rows ((insts list) (i i64) (calls list)) -> list
+  (cond ((or (null insts) (null calls)) nil)
+        ((case (car (car insts)) ((bl blr) t) (else nil))
+         (cons (list i (if (null (car calls)) '(icall) (list 'call (car calls))) 1) (xav-r0-call-rows (cdr insts) (fx+ i 1) (cdr calls))))
+        (t (xav-r0-call-rows (cdr insts) (fx+ i 1) calls))))
+
+;; `rt-tbls` with the `--extern-c-fp-args` value `fpa` and `--extern-c-scalar`/`--extern-c-fp` for the names in `sc` and `fp`.
+(def- xav-r0-rt ((fpa str) (sc list) (fp list)) -> list
+  (let ((set (lambda ((ns list)) -> map (xav-list-fold (lambda ((m map) (s str)) -> map (put m s t)) (map) ns)))
+        (rt (xav-rt-with-allow-fp-simd (xav-rt-with-allow-extern-c (xav-make-rt-tables-opts t)))))
+    (xav-rt-with-extc-fp-args (xav-rt-with-extc-fps (xav-rt-with-extc-scalars rt (funcall set sc)) (funcall set fp)) (cdr (xav-parse-extc-fp-args fpa nil)))))
+
+;; The C functions and callbacks without an integer result that every row group tries: `(name symbol dump-flag fp-args fp-names)`. A nil symbol is a callback.
+(def- xav-r0-no-result () -> list
+  '(("void" "c" 1 "c=0:0:0:n" nil) ("fp" "c" 2 "c=0:0:0" ("c")) ("unknown" "c" 1 "c=0:0:0" nil) ("cb-void" nil 1 "@f=0:2:0,@w=0:2:0" nil)
+    ("cb-fp" nil 1 "@f=0:1:0,@w=0:1:0" nil) ("cb-unknown" nil 1 "@f=0,@w=0" nil)))
+
+;; x86-64 / AArch64 dump over `fns` that declares `c` with argument registers `gm` and result flag `srt`.
+(def- xav-r0-dump ((x64 bool) (fns list) (gm i64) (srt i64)) -> list
+  (append (if x64 (xav-raw-x64 fns t) (xav-raw-a64 fns)) (list (list 'extern-c (list "c" gm 0 srt)))))
+
+;; Load a checked callback into the call register before `pre` clears the other argument registers and `set` sets register 0.
+(def- xav-r0-x64-call ((sym any) (set list)) -> list
+  (if (stringp sym) (append set (list (list 9 sym)))
+    (append '((28 7 7) (5 "e" "rt_prim_oob") (1 10 7)) (append (xav-zero-args t -1) (append set '((59 10)))))))
+(def- xav-r0-a64-call ((sym any) (set list)) -> list
+  (if (stringp sym) (append set (list (list 'bl sym)))
+    (append '((cbz 0 "rt_prim_oob") (mov-rr 9 0)) (append (xav-zero-args nil -1) (append set '((blr 9)))))))
+
+;; A stack buffer, `.rodata` or leaf address, or a constant sits in register 0 while a callee without an integer result runs.
+(def- xav-r0-direct-rows ((k list)) -> list
+  (let* ((nm (nth 0 k)) (sym (nth 1 k)) (srt (nth 2 k)) (rt (xav-r0-rt (nth 3 k) nil (nth 4 k)))
+         (x (lambda ((what str) (ret str) (set list) (post list) (ok bool) (msg str)) -> list
+              (list (cat "x64-r0-" nm "-" what) "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" ret (append (xav-r0-x64-call sym set) post) '((21)))) 0 srt) rt ok msg)))
+         (a (lambda ((what str) (ret str) (set list) (post list) (ok bool) (msg str)) -> list
+              (list (cat "a64-r0-" nm "-" what) "a64" (xav-r0-dump nil (list (xav-r0-af "f" ret (append (xav-r0-a64-call sym set) post) '((ret)) (list sym))) 0 srt) rt ok msg)))
+         (xs '((4 1 7) (3 0 0 1) (4 0 0))) (as '((movz 1 7 0) (str-x 1 0 0) (movz 0 0 0))) (ro-x "store through a read-only .rodata address")
+         (sa-a "forbidden store through static code/data label address x0") (fp-r (or (equal nm "fp") (equal nm "cb-fp"))))
+    (append
+      ;; A leaf without a signature returns in the FP register when an FP result is there on every path.
+      (list (funcall x "constant" "i64" '((4 0 0)) nil nil "call-clobbered register passed in rax to <return>")
+            (funcall x "constant-unsigned" "" '((4 0 0)) nil fp-r (if fp-r "" "call-clobbered register passed in rax to <return>"))
+            (funcall x "fp-leaf" "f64" '((4 0 0)) '((168 0 0)) t "")
+            (funcall x "overwritten" "i64" '((4 0 0)) '((4 0 0)) t "")
+            (funcall x "rodata-store" "i64" '((15 0 "xbx_dr_0")) xs nil ro-x)
+            (funcall x "code-store" "i64" '((15 0 "xfn:f")) xs nil "store through a rip-relative label address")
+            (funcall a "constant" "i64" '((movz 0 0 0)) nil nil "ret returns a call-clobbered dead register in x0")
+            (funcall a "constant-unsigned" "" '((movz 0 0 0)) nil fp-r (if fp-r "" "ret returns a call-clobbered dead register in x0"))
+            (funcall a "fp-leaf" "f64" '((movz 0 0 0)) '((fmov-dx 0 31)) t "")
+            (funcall a "overwritten" "i64" '((movz 0 0 0)) '((movz 0 0 0)) t ""))
+      (append
+        (list (funcall x "stack" "i64" '((142 5 -48 0) (14 0 5 -48)) nil nil "frame pointer passed in rax to <return>"))
+        ;; A callback reads every argument register, so on AArch64 `x0` can hold neither a label nor `.rodata` for one.
+        (append
+          (list (funcall a "stack" "i64" '((stur-x 31 29 -48) (sub-i 0 29 48)) nil nil "ret returns a frame/stack/TC pointer in x0"))
+          (if (null sym) nil
+            (list (funcall a "rodata-store" "i64" '((adr-lbl 0 "xbx_dr_0")) as nil sa-a) (funcall a "code-store" "i64" '((adr-lbl 0 "f")) as nil sa-a))))))))
+
+;; `f` reaches such a callee through the local wrapper `w`, by a call or a tail branch. Without a declared result type `w` is valid, as it also
+;; sets the FP result register. With an `i64` signature it is not, whatever branches to it. With an `f64` one, an `i64` leaf can't branch to it.
+(def- xav-r0-wrapper-rows ((k list)) -> list
+  (let* ((nm (nth 0 k)) (sym (nth 1 k)) (srt (nth 2 k)) (rt (xav-r0-rt (nth 3 k) nil (nth 4 k))) (fpx "frame pointer passed in rax to <return>")
+         (fpr "ret returns a frame/stack/TC pointer in x0") (fpa "ret returns a frame/stack/TC pointer in x0 through the tail branch to w")
+         (xw (lambda ((ret str)) -> list (xav-r0-xf "xfn:w" ret (append (xav-r0-x64-call sym nil) '((168 0 0))) '((21)))))
+         (aw (lambda ((ret str)) -> list (xav-r0-af "w" ret (append (xav-r0-a64-call sym nil) '((fmov-dx 0 31))) '((ret)) (list sym))))
+         (x (lambda ((what str) (ret str) (body list) (end list) (ok bool) (msg str)) -> list
+              (list (cat "x64-r0-" nm "-wrap-" what) "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" "i64" body end) (funcall xw ret)) 0 srt) rt ok msg)))
+         (xu (lambda ((what str) (body list) (end list)) -> list
+               (list (cat "x64-r0-" nm "-wrap-" what) "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" "" body end) (funcall xw "")) 0 srt) rt nil fpx)))
+         (a (lambda ((what str) (ret str) (body list) (end list) (calls list) (ok bool) (msg str)) -> list
+              (list (cat "a64-r0-" nm "-wrap-" what) "a64" (xav-r0-dump nil (list (xav-r0-af "f" "i64" body end calls) (funcall aw ret)) 0 srt) rt ok msg)))
+         (au (lambda ((what str) (body list) (end list)) -> list
+               (list (cat "a64-r0-" nm "-wrap-" what) "a64" (xav-r0-dump nil (list (xav-r0-af "f" "" body end nil) (funcall aw "")) 0 srt) rt nil fpa)))
+         (xb '((142 5 -48 0) (14 0 5 -48))) (ab '((stur-x 31 29 -48) (sub-i 0 29 48)))
+         (dead-x "xfn:w@9: call-clobbered register passed in rax to <return>") (dead-a "w@8: ret returns a call-clobbered dead register in x0"))
+    (append
+      ;; `f` has torn its frame down.
+      (list (funcall xu "jmp-stack" xb '((7 "xfn:w"))) (funcall xu "jcc-stack" xb '((28 6 6) (5 "e" "xfn:w") (4 0 0) (21))))
+      (if (null sym) nil
+        ;; A callback wrapper calls its first argument, so `f` may not hand it a stack address or a number in `x0`.
+        (list
+          (funcall au "b-stack" ab '((b "w"))) (funcall au "cbnz-stack" ab '((cbnz 1 "w") (movz 0 0 0) (ret)))
+          (funcall x "jmp-stack-signed" "i64" xb '((7 "xfn:w")) nil dead-x) (funcall a "b-stack-signed" "i64" ab '((b "w")) nil nil fpa)
+          (funcall x "jmp-constant-signed" "i64" '((4 0 0)) '((7 "xfn:w")) nil dead-x) (funcall a "b-constant-signed" "i64" '((movz 0 0 0)) '((b "w")) nil nil dead-a)
+          (funcall x "jmp-constant-fp" "f64" '((4 0 0)) '((7 "xfn:w")) nil "tail jmp return-class mismatch to xfn:w")
+          (funcall a "b-constant-fp" "f64" '((movz 0 0 0)) '((b "w")) nil nil "tail branch to w, which leaves no result in x0")
+          (funcall a "b-stack-fp" "f64" ab '((b "w")) nil nil fpa)
+          (funcall x "stack" "" (append xb '((9 "xfn:w"))) '((21)) nil fpx) (funcall x "stack-fp" "f64" (append xb '((9 "xfn:w"))) '((21)) nil fpx)
+          (funcall a "stack" "" (append ab '((bl "w"))) '((ret)) '("w") nil fpr) (funcall a "stack-fp" "f64" (append ab '((bl "w"))) '((ret)) '("w") nil fpr)
+          (funcall x "constant" "" '((4 0 0) (9 "xfn:w")) '((21)) nil "xfn:f@9: call-clobbered register passed in rax to <return>")
+          (funcall x "constant-fp" "f64" '((4 0 0) (9 "xfn:w")) '((21)) nil "xfn:f@9: call-clobbered register passed in rax to <return>")
+          (funcall a "constant" "" '((movz 0 0 0) (bl "w")) '((ret)) '("w") nil "f@8: ret returns a call-clobbered dead register in x0")
+          (funcall a "constant-fp" "f64" '((movz 0 0 0) (bl "w")) '((ret)) '("w") nil "f@8: ret returns a call-clobbered dead register in x0")
+          (funcall x "rodata-store" "" '((15 0 "xbx_dr_0") (9 "xfn:w") (4 1 7) (3 0 0 1) (4 0 0)) '((21)) nil "store through a read-only .rodata address")
+          (funcall a "rodata-store" "" '((adr-lbl 0 "xbx_dr_0") (bl "w") (movz 1 7 0) (str-x 1 0 0) (movz 0 0 0)) '((ret)) '("w") nil
+            "forbidden store through static code/data label address x0")
+          (funcall a "rodata-store-fp" "f64" '((adr-lbl 0 "xbx_dr_0") (bl "w") (movz 1 7 0) (str-x 1 0 0) (movz 0 0 0)) '((ret)) '("w") nil
+            "forbidden store through static code/data label address x0")
+          (funcall a "rodata-stale-fp" "f64" '((adr-lbl 0 "xbx_dr_0") (bl "w") (movz 0 0 0)) '((ret)) '("w") t "")
+          (funcall x "overwritten" "" '((4 0 0) (9 "xfn:w") (4 0 0)) '((21)) t "") (funcall a "overwritten" "" '((movz 0 0 0) (bl "w") (movz 0 0 0)) '((ret)) '("w") t ""))))))
+
+;; An integer result may be any argument, unless the command line says that it is no pointer. `gm`: argument registers of `c`.
+(def- xav-r0-argument-rows () -> list
+  (let* ((x (lambda ((nm str) (gm i64) (srt i64) (fpa str) (sc list) (body list) (ok bool) (msg str)) -> list
+              (list (cat "x64-r0-arg-" nm) "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" "i64" body '((21)))) gm srt) (xav-r0-rt fpa sc nil) ok msg)))
+         (a (lambda ((nm str) (gm i64) (srt i64) (fpa str) (sc list) (body list) (calls list) (ok bool) (msg str)) -> list
+              (list (cat "a64-r0-arg-" nm) "a64" (xav-r0-dump nil (list (xav-r0-af "f" "i64" body '((ret)) calls)) gm srt) (xav-r0-rt fpa sc nil) ok msg)))
+         (xb '((142 5 -48 0) (14 7 5 -48) (9 "c"))) (ab '((stur-x 31 29 -48) (sub-i 0 29 48) (bl "c"))) (c '("c"))
+         (xb2 '((142 5 -48 0) (14 6 5 -48) (9 "c"))) (ab2 '((stur-x 31 29 -48) (sub-i 1 29 48) (bl "c")))
+         (xcb (append '((28 7 7) (5 "e" "rt_prim_oob") (1 10 7)) (append (xav-zero-args t -1) '((142 5 -48 0) (14 7 5 -48) (59 10)))))
+         (acb (append '((cbz 0 "rt_prim_oob") (mov-rr 9 0)) (append (xav-zero-args nil -1) '((stur-x 31 29 -48) (sub-i 0 29 48) (blr 9)))))
+         (xst '((142 5 -48 0) (14 0 5 -48) (3 4 0 0) (4 7 0) (4 6 0) (4 2 0) (4 1 0) (4 8 0) (4 9 0) (9 "c")))
+         (ast (append (xav-zero-args nil -1) '((stur-x 31 29 -16) (sub-i 0 29 16) (str-x 0 31 0) (movz 0 0 0) (bl "c"))))
+         (fpx "frame pointer passed in rax to <return>") (fpa "ret returns a frame/stack/TC pointer in x0"))
+    (list
+      (funcall x "stack" 128 0 "c=0:0:1:i" nil xb nil fpx) (funcall a "stack" 1 0 "c=0:0:1:i" nil ab c nil fpa)
+      (funcall x "stack-flag-untrusted" 128 1 "c=0:0:1:i" nil xb nil fpx) (funcall a "stack-flag-untrusted" 1 1 "c=0:0:1:i" nil ab c nil fpa)
+      (funcall x "stack-scalar" 128 1 "c=0:0:1:i" c xb t "") (funcall a "stack-scalar" 1 1 "c=0:0:1:i" c ab c t "")
+      (funcall x "stack-second" 192 0 "c=0:0:2:i" nil xb2 nil fpx) (funcall a "stack-second" 3 0 "c=0:0:2:i" nil ab2 c nil fpa)
+      (funcall x "stack-unread" 128 0 "c=0:0:1:i" nil xb2 t "") (funcall a "stack-unread" 1 0 "c=0:0:1:i" nil ab2 c t "")
+      ;; Without a declared count every argument register is one, whatever the dump says.
+      (funcall x "stack-uncounted" 128 0 "c=0:i" nil xb2 nil fpx) (funcall a "stack-uncounted" 1 0 "c=0:i" nil ab2 c nil fpa)
+      (funcall x "stack-word" 966 0 "c=0:1:6:i" nil xst nil fpx) (funcall a "stack-word" 255 0 "c=0:1:8:i" nil ast c nil fpa)
+      (funcall x "stack-word-scalar" 966 1 "c=0:1:6:i" c xst t "") (funcall a "stack-word-scalar" 255 1 "c=0:1:8:i" c ast c t "")
+      (funcall x "rodata-store" 128 0 "c=0:0:1:i" nil '((15 7 "xbx_dr_0") (9 "c") (4 1 7) (3 0 0 1) (4 0 0)) nil "store through a read-only .rodata address")
+      (funcall a "rodata-store" 1 0 "c=0:0:1:i" nil '((adr-lbl 0 "xbx_dr_0") (bl "c") (movz 1 7 0) (str-x 1 0 0) (movz 0 0 0)) c nil
+        "forbidden store through static code/data label address x0")
+      (funcall x "rodata-load" 128 0 "c=0:0:1:i" nil '((15 7 "xbx_dr_0") (9 "c") (2 0 0 0)) t "")
+      (funcall a "rodata-load" 1 0 "c=0:0:1:i" nil '((adr-lbl 0 "xbx_dr_0") (bl "c") (ldr-x 0 0 0)) c t "")
+      ;; The result is no address where a test proves it zero, and still may be one on the other edge.
+      (funcall x "null-edge" 128 0 "c=0:0:1:i" nil (append xb '((28 0 0) (5 "e" 1) (4 0 1) (0 1))) t "")
+      (funcall a "null-edge" 1 0 "c=0:0:1:i" nil (append ab '((cbz 0 1) (movz 0 1 0) (lbl 1))) c t "")
+      (funcall a "null-edge-cmp" 1 0 "c=0:0:1:i" nil (append ab '((cmp-i 0 0) (bcond "eq" 1) (movz 0 1 0) (lbl 1))) c t "")
+      (funcall x "other-edge" 128 0 "c=0:0:1:i" nil (append xb '((28 0 0) (5 "ne" 1) (4 0 1) (0 1))) nil fpx)
+      (funcall a "other-edge" 1 0 "c=0:0:1:i" nil (append ab '((cbnz 0 1) (movz 0 1 0) (lbl 1))) c nil fpa)
+      (funcall x "cb-stack" 0 0 "@f=0:0:0" nil xcb nil fpx) (funcall a "cb-stack" 0 0 "@f=0:0:0" nil acb '(nil) nil fpa)
+      (funcall x "cb-stack-scalar" 0 0 "@f=0:3:0" nil xcb t "") (funcall a "cb-stack-scalar" 0 0 "@f=0:3:0" nil acb '(nil) t "")
+      ;; Beside a void callback of the same shape, only the dump could tell the two calls apart: a result stays usable, and so does no address.
+      (funcall x "cb-mixed-stack" 0 0 "@f=0:3:0+0:2:0" nil (append (xav-r0-x64-call nil '((142 5 -48 0) (14 0 5 -48))) nil) nil fpx)
+      (funcall x "cb-mixed-result" 0 0 "@f=0:3:0+0:2:0" nil (xav-r0-x64-call nil '((4 0 0))) t ""))))
+
+;; A wrapper of a C function that takes no argument can't return one, so a stale buffer address in `x0` is overwritten. `f`'s own `extern-leaf` with an
+;; FP result leaves `x0` alone, as on x86-64.
+(def- xav-r0-leaf-rows () -> list
+  (let* ((rt (xav-r0-rt "c=0:0:0:i,c_fill=0:0:1:n" nil nil)) (rt-x (xav-fwd-rt-el (xav-r0-rt "c=0:0:0:i" nil nil) "el:0:fp:0"))
+         (a (lambda ((nm str) (ret str) (body list) (calls list) (rtx list) (ok bool) (msg str)) -> list
+              (list (cat "a64-r0-ext-" nm) "a64" (xav-r0-dump nil (list (xav-r0-af "f" ret body '((ret)) calls)) 0 0) rtx ok msg)))
+         (x (lambda ((nm str) (ret str) (body list) (rtx list) (ok bool) (msg str)) -> list
+              (list (cat "x64-r0-ext-" nm) "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" ret body '((21)))) 0 0) rtx ok msg)))
+         (fill (lambda ((x64 bool)) -> list
+                 (append
+                   (if x64
+                     (xav-raw-x64 (list (xav-r0-xf "xfn:w" "" '((9 "c")) '((21)))
+                                        (xav-r0-xf "xfn:f" "" '((142 5 -48 0) (14 0 5 -48) (1 7 0) (9 "c_fill") (9 "xfn:w")) '((21)))) t)
+                     (xav-raw-a64 (list (xav-r0-af "w" "" '((bl "c")) '((ret)) '("c"))
+                                        (xav-r0-af "f" "" '((stur-x 31 29 -48) (sub-i 0 29 48) (bl "c_fill") (bl "w")) '((ret)) '("c_fill" "w")))))
+                   (list (list 'extern-c '("c" 0 0 0) (list "c_fill" (if x64 128 1) 0 1)))))))
+    (list
+      (list "a64-r0-no-arg-wrapper" "a64" (funcall fill nil) rt t "") (list "x64-r0-no-arg-wrapper" "x64" (funcall fill t) rt t "")
+      (funcall a "fp-constant" "i64" '((movz 0 0 0) (bl "el")) '("el") rt-x nil "ret returns a call-clobbered dead register in x0")
+      (funcall x "fp-constant" "i64" '((4 0 0) (9 "el")) rt-x nil "call-clobbered register passed in rax to <return>")
+      (funcall a "fp-rodata-store" "i64" '((adr-lbl 0 "xbx_dr_0") (bl "el") (movz 1 7 0) (str-x 1 0 0) (movz 0 0 0)) '("el") rt-x nil
+        "forbidden store through static code/data label address x0")
+      (funcall x "fp-rodata-store" "i64" '((15 0 "xbx_dr_0") (9 "el") (4 1 7) (3 0 0 1) (4 0 0)) rt-x nil "store through a read-only .rodata address")
+      (funcall a "fp-stack" "i64" '((stur-x 31 29 -48) (sub-i 0 29 48) (bl "el")) '("el") rt-x nil "ret returns a frame/stack/TC pointer in x0")
+      (funcall a "fp-overwritten" "i64" '((movz 0 0 0) (bl "el") (movz 0 0 0)) '("el") rt-x t ""))))
+
+;;; ---- `(ext-cb-sig (IDX SIG) ...)` claims of a dump against the callback signatures of the command line ----
+
+;; Dump entry `fe` whose evidence claims the signatures `sigs` for its callback calls, in order.
+(def- xav-cl-entry ((fe list) (sigs list)) -> list
+  (let ((rows (xav-cl-rows (nth 4 fe) 0 sigs)))
+    (if (null rows) fe (list (nth 0 fe) (nth 1 fe) (nth 2 fe) (nth 3 fe) (nth 4 fe) (nth 5 fe) (append (nth 6 fe) (list (cons 'ext-cb-sig rows)))))))
+(def- xav-cl-rows ((insts list) (i i64) (sigs list)) -> list
+  (cond ((or (null insts) (null sigs)) nil)
+        ((or (equal (car (car insts)) 59) (eq (car (car insts)) 'blr)) (cons (list i (car sigs)) (xav-cl-rows (cdr insts) (fx+ i 1) (cdr sigs))))
+        (t (xav-cl-rows (cdr insts) (fx+ i 1) sigs))))
+
+;; Rows `NAME`, `NAME-swapped` and `NAME-unclaimed` for each ISA: leaf `f` with result type `ret` and body `xb`/`ab` makes `n` callback
+;; calls. The command line declares `d1` and `d2`, in both orders, and the dump claims `sigs` for the calls. With and without the claim the
+;; leaf is refused for the same reason (`xm`/`am`), or verified in every case when `xm` is "".
+(def- xav-cl-group ((nm str) (ret str) (d1 str) (d2 str) (sigs list) (xb list) (xm str) (ab list) (am str)) -> list
+  (let* ((icalls (xav-list-fold (lambda ((a list) i) -> list (if (eq (car i) 'blr) (cons nil a) a)) nil ab))
+         (row (lambda ((x64 bool) (sfx str) (spec str) (cl list)) -> list
+                (let ((fe (if x64 (xav-r0-xf "xfn:f" ret xb '((21))) (xav-r0-af "f" ret ab '((ret)) icalls))) (m (if x64 xm am)))
+                  (list (cat (if x64 "x64" "a64") "-cb-claim-" nm sfx) (if x64 "x64" "a64") (xav-r0-dump x64 (list (xav-cl-entry fe cl)) 0 0)
+                    (xav-r0-rt spec nil nil) (equal m "") m))))
+         (s12 (cat "@f=" d1 "+" d2)) (s21 (cat "@f=" d2 "+" d1)))
+    (list (funcall row t "" s12 sigs) (funcall row t "-swapped" s21 sigs) (funcall row t "-unclaimed" s12 nil)
+          (funcall row nil "" s12 sigs) (funcall row nil "-swapped" s21 sigs) (funcall row nil "-unclaimed" s12 nil))))
+
+;; Each fact that a callback signature gives: no pointer result, an FP result, unread FP argument registers and unread stack words. A claim
+;; of the signature that gives it proves nothing while the command line also declares one that does not.
+(def- xav-cb-claim-rows () -> list
+  (let* ((xc (lambda ((set list)) -> list (xav-r0-x64-call nil set))) (ac (lambda ((set list)) -> list (xav-r0-a64-call nil set)))
+         (xbuf '((142 5 -48 0) (14 7 5 -48))) (abuf '((stur-x 31 29 -48) (sub-i 0 29 48)))
+         ;; `f` calls the callback again from its frame slot.
+         (x2 (lambda ((set list)) -> list
+               (append '((3 5 -16 7)) (append (funcall xc '((168 0 0)))
+                 (append '((2 10 5 -16) (28 10 10) (5 "e" "rt_prim_oob")) (append (xav-zero-args t -1) (append set '((59 10) (4 0 0)))))))))
+         (a2 (lambda ((set list)) -> list
+               (append '((stur-x 0 29 -16)) (append (funcall ac '((fmov-dx 0 31)))
+                 (append '((ldur-x 9 29 -16) (cbz 9 "rt_prim_oob")) (append (xav-zero-args nil -1) (append set '((blr 9) (movz 0 0 0)))))))))
+         ;; A stack address in the first outgoing stack word.
+         (xw (append (funcall xc '((142 5 -48 0) (14 0 5 -48) (3 4 0 0) (4 0 0))) '((4 0 0))))
+         (aw (append (funcall ac '((stur-x 31 29 -16) (sub-i 0 29 16) (str-x 0 31 0) (movz 0 0 0))) '((movz 0 0 0))))
+         (fpx "frame pointer passed in rax to <return>") (fpa "ret returns a frame/stack/TC pointer in x0")
+         (xx "xmm0") (av "v0") (wm "outgoing stack argument slot of the call to a callback"))
+    (xav-list-fold (lambda ((acc list) g) -> list (append acc g)) nil
+      (list
+        (xav-cl-group "scalar-result" "i64" "0:3:0" "1:0:0" '(512) (funcall xc xbuf) fpx (funcall ac abuf) fpa)
+        (xav-cl-group "scalar-result-ok" "i64" "0:3:0" "1:3:0" '(512) (append '((168 0 0)) (funcall xc xbuf)) "" (append '((fmov-dx 0 31)) (funcall ac abuf)) "")
+        (xav-cl-group "result-of-void" "i64" "0:3:0" "1:2:0" '(512) (funcall xc '((142 5 -48 0) (14 0 5 -48))) fpx (funcall ac abuf) fpa)
+        (xav-cl-group "fp-result" "f64" "0:1:0" "1:3:0" '(768) (funcall xc nil) xx (funcall ac nil) av)
+        (xav-cl-group "fp-result-ok" "f64" "0:1:0" "1:1:0" '(768) (funcall xc nil) "" (funcall ac nil) "")
+        (xav-cl-group "fp-argument" "i64" "0:3:0" "1:3:0" '(513 512) (funcall x2 nil) xx (funcall a2 nil) av)
+        (xav-cl-group "fp-argument-ok" "i64" "0:3:0" "1:3:0" '(513 512) (funcall x2 '((168 0 0))) "" (funcall a2 '((fmov-dx 0 31))) "")
+        (xav-cl-group "stack-word" "i64" "0:3:0" "0:3:1" '(512) xw wm aw wm)
+        (xav-cl-group "stack-word-ok" "i64" "0:3:0" "1:3:0" '(512) xw "" aw "")))))
+
+;; Every pair of declared signatures and every claim that the verifier accepts for them: no query may answer more favourably with the claim
+;; than without it. Returns nil or the first difference.
+(def- xav-cb-claim-sweep () -> (? str)
+  (let* ((ds (xav-list-fold (lambda ((a list) (m i64)) -> list
+                              (xav-list-fold (lambda ((b list) (r i64)) -> list
+                                               (xav-list-fold (lambda ((c list) (n i64)) -> list (cons (vec m r n) c)) b '(0 1 7)))
+                                a '(0 1 2 3)))
+               nil '(0 1 3 255)))
+         (txt (lambda ((d vec)) -> str (cat (str (at d 0)) ":" (str (at d 1)) ":" (str (at d 2)))))
+         (sig (lambda ((d vec) (r i64)) -> i64 (fxor (at d 0) (fxor (fxshl r 8) (fxor 512 (fxshl (at d 2) 10))))))
+         (insts '((lbl "f") (blr 9) (ret))) (rt0 (xav-rt-with-allow-extern-c (xav-make-rt-tables-opts t))))
+    (xav-list-fold
+      (lambda ((e (? str)) (a vec)) -> (? str)
+        (xav-list-fold
+          (lambda ((e1 (? str)) (b vec)) -> (? str)
+            (if (stringp e1) e1
+              (let* ((spec (cat "@f=" (funcall txt a) "+" (funcall txt b))) (rt (xav-rt-with-extc-fp-args rt0 (cdr (xav-parse-extc-fp-args spec nil))))
+                     (cs (if (fx= (at a 1) 1) (list (funcall sig a 1) (funcall sig a 0)) (list (funcall sig a 0)))))
+                (xav-list-fold
+                  (lambda ((e2 (? str)) (c i64)) -> (? str)
+                    (if (stringp e2) e2
+                      (bind (err rc) (xav-rt-with-cb-sigs (list (list "f" 0 0 t insts nil (list 'ev 1 (list 'ext-cb-sig (list 1 c))))) nil rt)
+                        (if (stringp err) (cat spec " refuses its own signature: " err)
+                          (xav-cb-claim-diff spec (xav-rt-extc-fp-args rc))))))
+                  nil cs))))
+          e ds))
+      nil ds)))
+
+;; Compare every query for the claimed call 1 of `f` with the answer for the whole function.
+(def- xav-cb-claim-diff ((spec str) m) -> (? str)
+  (let* ((sub-p (lambda ((a i64) (b i64)) -> bool (fx= (fxand a b) a))) (w (xav-extc-cb-out-words m "f" 1)) (wf (xav-extc-cb-out-words m "f" -1))
+         (g (xav-extc-cli-sig (vec m) nil "f" 1 t)) (gf (xav-extc-cli-sig (vec m) nil "f" -1 t)))
+    (cond
+      ((not (funcall sub-p (xav-extc-cb-fp-mask m "f" -1) (xav-extc-cb-fp-mask m "f" 1))) (cat spec ": claim hides an FP argument"))
+      ((and (xav-extc-cb-fp-ret-p m "f" 1) (not (xav-extc-cb-fp-ret-p m "f" -1))) (cat spec ": claim proves an FP result"))
+      ((not (funcall sub-p (xav-extc-cb-r0 m "f" -1) (xav-extc-cb-r0 m "f" 1))) (cat spec ": claim drops an effect on register 0"))
+      ((or (and (fx< wf 0) (fx>= w 0)) (and (fx>= w 0) (fx< w wf))) (cat spec ": claim hides a stack argument"))
+      ((not (equal (xav-extc-cb-out-bytes m "f" 1) (if (fx< w 0) -1 (fx* 8 w)))) (cat spec ": stack bytes disagree with stack words"))
+      ((null g) nil)
+      ((or (null gf) (fx< (at g 1) (at gf 1)) (and (at gf 2) (not (at g 2))) (and (at gf 3) (not (at g 3)))) (cat spec ": claim weakens the static audit"))
+      (t nil))))
+
+;;; ---- Which callback a call reaches, by the parameter that holds it ----
+
+;; Leaf `f` takes a void callback first and one with an integer result second, and gives both the same stack buffer. Rows of one case: `xb`/`ab`
+;; is the code between a prologue that checks both and saves them in `r14`/`rbx` or `x19`/`x20`, and the epilogue. `spec` follows the two
+;; signatures of `f` in `--extern-c-fp-args`.
+(def- xav-cp-row ((x64 bool) (nm str) (spec str) (body list) (msg str)) -> list
+  (let ((rt (xav-r0-rt (cat "@f=0:2:0+0:3:0" spec) nil nil)) (n (xav-own-calls body)))
+    (list (cat (if x64 "x64" "a64") "-cb-param-" nm) (if x64 "x64" "a64")
+      (if x64
+        (xav-raw-x64 (list (xav-r0-xf "xfn:f" "i64" (append '((3 5 -16 3) (3 5 -24 14) (28 7 7) (5 "e" "rt_prim_oob") (28 6 6) (5 "e" "rt_prim_oob") (1 14 7) (1 3 6) (142 4 0 0))
+                                                      (append body '((2 3 5 -16) (2 14 5 -24)))) '((21)))) t)
+        (xav-raw-a64 (list (xav-r0-af "f" "i64" (append '((stur-x 31 29 -8) (stp-off 20 19 29 -3) (cbz 0 "rt_prim_oob") (cbz 1 "rt_prim_oob") (mov-rr 19 0) (mov-rr 20 1) (stp-off 31 31 31 0))
+                                                  (append body '((ldp-off 20 19 29 -3)))) '((ret)) n))))
+      rt (equal msg "") msg)))
+;; Checked call of the callback in `r` with the buffer at the stack pointer, or on x86-64 with `buf` in place of the copy of `rsp`.
+(def- xav-cp-x64 ((r i64) (buf list)) -> list
+  (append (list (list 28 r r) '(5 "e" "rt_prim_oob")) (append buf (append (list (list 1 10 r)) (append '((4 6 1) (4 2 0) (4 1 0) (4 8 0) (4 9 0)) '((59 10)))))))
+(def- xav-cp-a64 ((r i64)) -> list
+  (append (list (list 'cbz r "rt_prim_oob") '(add-i 0 31 0) (list 'mov-rr 9 r))
+    '((movz 1 1 0) (movz 2 0 0) (movz 3 0 0) (movz 4 0 0) (movz 5 0 0) (movz 6 0 0) (movz 7 0 0) (blr 9))))
+
+;; The integer result is usable only where the code proves that its callback is the second parameter, and the command line says that this one
+;; has an integer result. Without that, or after the void one, register 0 may still hold the buffer's address.
+(def- xav-cb-param-rows () -> list
+  (let* ((p ",@f#0=0:2:0,@f#1=0:3:0") (pb (cat p ",@f#b=16")) (sp '((1 7 4))) (xv (xav-cp-x64 14 sp)) (xi (xav-cp-x64 3 sp)) (av (xav-cp-a64 19)) (ai (xav-cp-a64 20))
+         (fx "frame pointer passed in rax to <return>") (dx "call-clobbered register passed in rax to <return>") (fa "ret returns a frame/stack/TC pointer in x0")
+         (x (lambda ((nm str) (spec str) (b list) (m str)) -> list (xav-cp-row t nm spec b m)))
+         (a (lambda ((nm str) (spec str) (b list) (m str)) -> list (xav-cp-row nil nm spec b m)))
+         ;; Both callbacks in frame words, reloaded after the first call. `buf` sets the first one's buffer, and `mid` runs between the calls.
+         (sv '((3 5 -32 7) (3 5 -40 6))) (ld (lambda ((d i64) (buf list)) -> list (cons (list 2 11 5 d) (xav-cp-x64 11 buf))))
+         (w (lambda ((nm str) (spec str) (buf list) (mid list) (m str)) -> list
+              (xav-cp-row t (cat "word-" nm) spec (append sv (append (funcall ld -32 buf) (append mid (funcall ld -40 sp)))) m))))
+    (list
+      (funcall x "integer" p (append xv xi) "") (funcall a "integer" p (append av ai) "")
+      (funcall x "undeclared" "" (append xv xi) fx) (funcall a "undeclared" "" (append av ai) fa)
+      (funcall x "only-other" ",@f#0=0:2:0" (append xv xi) fx) (funcall a "only-other" ",@f#0=0:2:0" (append av ai) fa)
+      (funcall x "void-last" p (append xi xv) dx) (funcall a "void-last" p (append ai av) fa)
+      (funcall x "exchanged" ",@f#1=0:2:0,@f#0=0:3:0" (append xv xi) dx) (funcall a "exchanged" ",@f#1=0:2:0,@f#0=0:3:0" (append av ai) fa)
+      (funcall x "declared-twice" (cat p ",@xfn:f#1=0:2:0") (append xv xi) fx) (funcall a "declared-twice" (cat p ",@f#1=0:2:0") (append av ai) fa)
+      (funcall x "pointer-result" ",@f=0:0:0,@f#0=0:2:0,@f#1=0:0:0" (append xv xi) fx) (funcall a "pointer-result" ",@f=0:0:0,@f#0=0:2:0,@f#1=0:0:0" (append av ai) fa)
+      (funcall x "either" p (append xv (append '((28 6 6) (76 "e" 3 14)) xi)) fx) (funcall a "either" p (append av (append '((cmp-i 1 0) (csel 20 20 19 "eq")) ai)) fa)
+      ;; A parameter or a callback from memory: no signature is known for the second.
+      (funcall x "or-loaded" p (append xv (append '((2 11 14 8) (28 6 6) (76 "e" 3 11)) xi)) fx) (funcall a "or-loaded" p (append av (append '((ldr-x 9 19 8) (cmp-i 1 0) (csel 20 20 9 "eq")) ai)) fa)
+      (funcall x "changed-in-loop" p (append xv (append '((0 1)) (append xi '((1 3 14) (28 0 0) (5 "e" 1))))) fx)
+      (funcall a "changed-in-loop" p (append av (append '((lbl 1)) (append ai '((mov-rr 20 19) (cbz 0 1))))) fa)
+      (funcall a "word-in-buffer" p (append '((stur-x 20 31 0)) (append av (append '((ldur-x 20 31 0)) ai))) fa)
+      ;; A frame word is found through the stack pointer as well, wherever a push or a pop has moved it.
+      (funcall x "word-after-push" p (append '((20 0) (20 0) (3 5 -80 6) (3 4 0 7) (2 11 5 -80)) (xav-cp-x64 11 sp)) dx)
+      (funcall x "word-after-push-kept" p (append '((20 0) (20 0) (3 4 8 7) (3 5 -80 6) (2 11 4 0)) (xav-cp-x64 11 sp)) "")
+      (funcall x "word-after-pop" p (append '((20 0) (20 0) (19 1) (19 1) (3 5 -64 6) (3 4 0 7) (2 11 5 -64)) (xav-cp-x64 11 sp)) dx)
+      (funcall a "word-after-stp-pre" p (append '((stp-pre 31 31 31 -2) (stur-x 20 29 -64) (str-x 19 31 0) (ldur-x 9 29 -64)) (xav-cp-a64 9)) fa)
+      (funcall a "word-after-stp-pre-registers" p (append '((movz 10 0 0) (movz 11 0 0) (stp-pre 10 11 31 -2) (stur-x 20 29 -64) (str-x 19 31 0) (ldur-x 9 29 -64)) (xav-cp-a64 9)) fa)
+      (funcall a "word-after-stp-pre-kept" p (append '((stp-pre 31 31 31 -2) (str-x 19 31 8) (stur-x 20 29 -64) (ldr-x 9 31 0)) (xav-cp-a64 9)) "")
+      (funcall a "word-of-stp-pre" p (append '((stp-pre 19 20 31 -2) (ldr-x 9 31 8)) (xav-cp-a64 9)) "")
+      (funcall a "word-of-stp-pre-void" p (append '((stp-pre 19 20 31 -2) (ldr-x 9 31 0)) (xav-cp-a64 9)) fa)
+      (funcall a "word-after-ldp-post" p (append '((stur-x 20 29 -32) (ldp-post 10 11 31 2) (str-x 19 31 0) (ldur-x 9 29 -32)) (xav-cp-a64 9)) fa)
+      ;; The word may be overwritten through an address of it that was itself in the frame.
+      (funcall x "word-stored-through-reload" p (append '((3 5 -32 6) (14 0 5 -32) (3 5 -40 0) (2 1 5 -40) (3 1 0 7) (4 0 0) (4 1 0) (2 11 5 -32)) (xav-cp-x64 11 sp)) fx)
+      (funcall a "word-stored-through-reload" p (append '((stur-x 20 29 -32) (sub-i 10 29 32) (stur-x 10 29 -40) (ldur-x 11 29 -40) (str-x 19 11 0) (movz 10 0 0) (movz 11 0 0) (ldur-x 9 29 -32)) (xav-cp-a64 9)) fa)
+      ;; A frame word outlives a call only out of reach of every stack object, whose size the command line bounds.
+      (funcall w "kept" pb sp nil "") (funcall w "no-size" p sp nil fx) (funcall w "larger-object" (cat p ",@f#b=25") sp nil fx) (funcall w "size-at-limit" (cat p ",@f#b=24") sp nil "")
+      (funcall w "other-buffer" pb '((14 7 4 16) (142 4 16 0)) nil fx) (funcall w "moved-buffer" pb '((1 7 4) (11 7 16) (142 4 16 0)) nil fx)
+      (funcall w "store-beside" pb sp '((1 0 4) (4 1 7) (3 0 8 1) (4 0 0)) "")
+      (funcall w "store-over" pb sp '((1 0 4) (2 1 5 -32) (3 0 24 1) (4 0 0)) fx)
+      (funcall w "indexed-store" pb sp '((1 0 4) (2 1 5 -32) (4 2 7) (10 1 16) (5 "ae" "rt_prim_oob") (41 0 1 2) (4 0 0)) "")
+      (funcall w "masked-store" pb sp '((1 0 4) (2 1 5 -32) (4 2 7) (31 1 7) (41 0 1 2) (4 0 0)) "")
+      (funcall x "word-in-buffer" pb (append '((3 4 0 3)) (append xv (append '((2 3 4 0)) xi))) fx))))
+
+;; What the callback dataflow knows after one instruction, from a frame of 64 bytes with the parameter mask 2 in the word at its bottom: the
+;; stack pointer (-999999: unknown), whether the frame pointer is still a base, and the word (-1: forgotten). Returns nil or the first difference.
+(def- xav-cp-step-err () -> (? str)
+  (let* ((un -999999) (none (map)) (regs (lambda ((n i64)) -> vec (apply vec (append (xav-cp-zeros n) '(0)))))
+         (chk (lambda ((e (? str)) (x64 bool) (r list)) -> (? str)
+                (if (stringp e) e
+                  (let ((ins (nth 0 r)) (st (vec (funcall regs (if x64 16 28)) (put (map) -64 2) (if x64 50 2) -64 t)))
+                    (bind (s1 _a _b _c _k _l) (if x64 (xav-s-cbr-step-x64 ins 0 st none none none none none "") (xav-s-cbr-step-a64 ins 0 st none none none none none ""))
+                      (let ((got (list (at s1 3) (at s1 4) (get-or (at s1 1) -64 -1)))) (if (equal got (cdr r)) nil (cat "callback dataflow after " (format-sexp ins) ": " (format-sexp got)))))))))
+         (run (lambda ((e (? str)) (x64 bool) (rs list)) -> (? str) (xav-list-fold (lambda ((a (? str)) (r list)) -> (? str) (funcall chk a x64 r)) e rs))))
+    ;; Register 1 holds a frame address.
+    (funcall run
+      (funcall run nil t
+        (list (list '(18 0) -72 t 2) (list '(20 0) -72 t 2) '((425) -72 t 2) (list '(19 0) -56 t -1) (list '(19 4) un t -1) (list '(19 5) -56 nil -1) (list '(11 4 16) -48 t 2) (list '(12 4 16) -80 t 2)
+              (list '(1 4 5) -8 t 2) (list '(1 4 0) un t 2) (list '(1 5 0) -64 nil 2) (list '(1 5 4) -64 nil 2) (list '(31 4 -64) un t 2) (list '(14 4 5 -64) un t 2) (list '(23 4 0) un t 2)
+              (list '(76 "e" 4 0) un t 2) (list '(76 "e" 5 0) -64 nil 2) (list '(2 4 0 0) un t 2) (list '(2 5 0 0) -64 nil 2) (list '(11 5 8) -64 nil 2) (list '(135 4 0 0) un t 2)
+              (list '(3 4 0 0) -64 t 0) (list '(3 4 16 0) -64 t 2) (list '(3 1 0 0) -64 t -1) (list '(3 0 0 0) -64 t 2) (list '(73 4 0 0) -64 t -1) (list '(243) -64 t -1) (list '(53) -64 t -1)))
+      nil
+      (list (list '(stp-pre 29 30 31 -2) -80 t 2) (list '(stp-pre 3 4 31 -2) -80 t 2) (list '(stp-pre 3 4 31 -1) -72 t 0) (list '(ldp-post 29 30 31 2) -48 nil 2) (list '(ldp-post 3 4 31 2) -48 t 2)
+            (list '(ldp-post 3 29 31 2) -48 nil 2) (list '(sub-i 31 31 16) -80 t 2) (list '(add-i 31 31 16) -48 t 2) (list '(add-i12 31 31 1) 4032 t 2) (list '(sub-i 31 29 64) un t 2)
+            (list '(mov-rr 31 29) -16 t 2) (list '(mov-rr 31 3) un t 2) (list '(mov-rr 29 3) -64 nil 2) (list '(mov-rr 29 31) -64 nil 2) (list '(add-i 29 29 16) -64 nil 2)
+            (list '(and-bm 31 3 58 57) un t 2) (list '(orr-bm 31 3 58 57) un t 2) (list '(add-ext 31 31 3) un t 2) (list '(adr-lbl-add 31 "x") un t 2)
+            (list '(stp-d-pre 3 4 31 -2) un t 2) (list '(stp-q-pre 3 4 31 -1) un t 2) (list '(ldp-d-post 3 4 31 2) un t 2) (list '(str-pre 3 31 -16) un t 2) (list '(str-post 3 31 16) un t 2) (list '(ldr-post 3 31 16) un t 2)
+            (list '(ldr-x 29 3 0) -64 nil 2) (list '(ldp-off 29 30 3 0) -64 nil 2) (list '(ldr-w 3 31 0) -64 t 2) (list '(str-w 3 31 0) -64 t -1) (list '(str-w 3 31 16) -64 t 2)
+            (list '(add-r 31 3 4) -64 t 2) (list '(madd 3 4 5 31) -64 t 2) (list '(orr-r 3 31 4) -64 t 2) (list '(add-i 3 31 16) -64 t 2) (list '(subs-i 31 31 8) -64 t 2) (list '(cset 3 "eq") -64 t 2) (list '(str-x 3 31 0) -64 t 0) (list '(str-x 3 1 0) -64 t -1) (list '(str-x 3 4 0) -64 t 2) (list '(svc 0) -64 t -1)))))
+(def- xav-cp-zeros ((n i64)) -> list (if (fx<= n 0) nil (cons 0 (xav-cp-zeros (fx- n 1)))))
+
+;; What the same dataflow knows after a call, with the masks 2 and 4 in the two lowest frame words: those that the callee owns are forgotten,
+;; and register 11 (x86-64) or 9 still counts as a frame address. Register 0 does so after a call of a leaf of the dump only. Rows `(ins rsp argument-is-frame-address word0 word1)`.
+(def- xav-cp-call-err () -> (? str)
+  (let* ((fpa (cdr (xav-parse-extc-fp-args "c0=0:0:6:i,c1=0:1:6:i,c2=0:2:6:i,cu=0:i,__tsan_atomic64_load=0:1:6:i,@f=0:3:1,@g=0:3:0" nil))) (un -999999) (none (map))
+         (el (cdr (xav-parse-allow-extern-leaf "el:9:gpr:0,eu" nil)))
+         (chk (lambda ((e (? str)) (x64 bool) (r list)) -> (? str)
+                (if (stringp e) e
+                  (let* ((ins (nth 0 r)) (sp (nth 1 r)) (keep (if x64 2048 512)) (im (put (map) "loc" '((21)))) (fnm (if (pairp (cdr (cdr (cdr (cdr (cdr r)))))) (nth 5 r) "f"))
+                         (st (vec (apply vec (append (xav-cp-zeros (if x64 16 28)) '(0))) (put (put (map) -64 2) -56 4) (fxor keep (fxor (if x64 49 0) (cond ((not (nth 2 r)) 0) (x64 2) (t 1)))) sp t))
+                         (r0 (and (equal (nth 1 ins) "loc") (or x64 (nth 2 r))))
+                         (ecb (put (map) "\nc-args" (vec fpa el (put (map) "loc" t) (if x64 6 8)))))
+                    (bind (s1 _a _b _c _k _l) (if x64 (xav-s-cbr-step-x64 ins 0 st none im none none ecb fnm) (xav-s-cbr-step-a64 ins 0 st none im none none ecb fnm))
+                      (let ((got (list (get-or (at s1 1) -64 -1) (get-or (at s1 1) -56 -1) (fx= (fxand (at s1 2) keep) 0) (fx= (fxand (at s1 2) 1) 0))))
+                        (if (equal got (list (nth 3 r) (nth 4 r) nil (not r0))) nil (cat "callback dataflow after call " (format-sexp r) ": " (format-sexp got)))))))))
+         (rows (lambda ((x64 bool)) -> list
+                 (let ((c (lambda ((n str)) -> list (list (if x64 9 'bl) n))) (ind (if x64 '(59 10) '(blr 9))))
+                   (append
+                     (list (list (funcall c "c0") -64 nil 2 4) (list (funcall c "c1") -64 nil -1 4) (list (funcall c "c2") -64 nil -1 -1) (list (funcall c "c1") -56 nil -1 -1)
+                           (list (funcall c "cu") -64 nil -1 -1) (list (funcall c "undeclared") -64 nil -1 -1) (list (funcall c "c1") un nil -1 -1) (list (funcall c "c0") un nil 2 4)
+                           ;; A hook takes registers only, unless the command line declares its symbol as a C function with stack arguments.
+                           (list (funcall c "__tsan_atomic64_store") -64 nil 2 4) (list (funcall c "__tsan_atomic64_load") -64 nil -1 4)
+                           (list (funcall c "loc") -64 nil 2 4) (list (funcall c "loc") un nil 2 4) (list (funcall c "loc") -64 t -1 -1) (list (funcall c "c0") -64 t -1 -1))
+                     (list (list ind -64 nil -1 4 "f") (list ind -64 nil 2 4 "g") (list ind -64 nil -1 -1 "undeclared") (list ind -64 t -1 -1 "g")
+                           (list (funcall c "el") -64 nil -1 (if x64 -1 4)) (list (funcall c "eu") -64 nil -1 -1)))))))
+    (xav-list-fold (lambda ((a (? str)) (r list)) -> (? str) (funcall chk a nil r)) (xav-list-fold (lambda ((a (? str)) (r list)) -> (? str) (funcall chk a t r)) nil (funcall rows t)) (funcall rows nil))))
+
+;; Origin of the callback that the last call reaches: `f` stores its second parameter in a frame word after a call, and then its first one
+;; through register 0, which had the address of that word before the call. A leaf `n` of the dump may leave it there, so the origin is unknown.
+(def- xav-cp-origin-err () -> (? str)
+  (let* ((xs (apply vec '((0 "f") (18 5) (1 5 4) (12 4 56) (1 14 7) (1 3 6) (14 0 5 -40) (9 "n") (3 5 -40 3) (3 0 0 14) (2 10 5 -40) (59 10) (75))))
+         (as (apply vec '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (mov-rr 19 0) (mov-rr 20 1) (sub-i 0 29 40) (bl "n") (stur-x 20 29 -40) (str-x 19 0 0) (ldur-x 9 29 -40) (blr 9) (brk 0))))
+         (org (lambda ((x64 bool) (im map)) -> i64 (get-or (xav-s-cb-targets (if x64 xs as) x64 (map) "f" im) 11 -1))) (n (put (map) "n" t))
+         (got (list (funcall org t n) (funcall org t (map)) (funcall org nil n) (funcall org nil (map)))))
+    (if (equal got '(128 2 512 2)) nil (cat "callback origin after a call that keeps register 0: " (format-sexp got)))))
+
+;;; ---- Stack words that a callee owns ----
+;;; A C function may overwrite the words that carry its stack arguments (gcc and clang both do), so the leaf may not use what it stored there.
+
+;; `is` with the instructions `c` in place of each `call`, and the targets of its AArch64 calls (nil for a callback).
+(def- xav-own-code ((is any) (c list)) -> list (cond ((null is) nil) ((pairp (car is)) (cons (car is) (xav-own-code (cdr is) c))) (t (append c (xav-own-code (cdr is) c)))))
+(def- xav-own-calls ((is any)) -> list
+  (cond ((null is) nil) ((eq (car (car is)) 'blr) (cons nil (xav-own-calls (cdr is)))) ((eq (car (car is)) 'bl) (cons (nth 1 (car is)) (xav-own-calls (cdr is)))) (t (xav-own-calls (cdr is)))))
+
+;; Rows of one case on both ISAs: `f` zeroes its lowest four frame words and runs `xb`/`ab`. In these, `call` stands for a call of `c` with
+;; every argument register zero, and `n`/`m` are the `--extern-c-fp-args`. `xpre`/`apre` are leaves that `f` calls.
+(def- xav-own-row ((nm str) (n str) (m str) (xpre list) (xb list) (xm str) (apre list) (ab list) (am str)) -> list
+  (let* ((xs (append '((4 0 0) (3 4 0 0) (3 4 8 0) (3 4 16 0) (3 4 24 0)) (xav-own-code xb (append (xav-zero-args t -1) '((9 "c"))))))
+         (as (append '((stp-off 31 31 31 0) (stp-off 31 31 31 2)) (xav-own-code ab (append (xav-zero-args nil -1) '((bl "c"))))))
+         (cs (xav-own-calls as)))
+    (list (list (cat "x64-own-" nm) "x64" (xav-r0-dump t (append xpre (list (xav-r0-xf "xfn:f" "i64" xs '((21))))) 966 0) (xav-r0-rt n nil nil) (equal xm "") xm)
+          (list (cat "a64-own-" nm) "a64" (xav-r0-dump nil (append apre (list (xav-r0-af "f" "i64" as '((ret)) cs))) 255 0) (xav-r0-rt m nil nil) (equal am "") am))))
+
+(def- xav-own-rows () -> list
+  (let* ((xr "read of stack bytes this frame has not written") (ar "read of unwritten stack bytes") (hd "reach the saved frame pointer or return address")
+         (one (lambda ((nm str) (k i64) (xb list) (xm str) (ab list) (am str)) -> list
+                (xav-own-row nm (cat "c=0:" (str k) ":6:i,@f=0:3:0") (cat "c=0:" (str k) ":8:i,@f=0:3:0") nil xb xm nil ab am)))
+         (rd (lambda ((nm str) (k i64) (d i64) (ok bool)) -> list
+               (funcall one nm k (list 'call (list 2 0 4 d)) (if ok "" xr) (list 'call (list 'ldr-x 0 31 d)) (if ok "" ar))))
+         ;; A callback in the word at `d`, called after the call. Two leaves: `h` returns it, and `f` calls it.
+         (xi '((28 10 10) (5 "e" "rt_prim_oob") (4 7 0) (4 6 0) (4 2 0) (4 1 0) (4 8 0) (4 9 0) (59 10) (4 0 0)))
+         (ai (append '((cbz 9 "rt_prim_oob")) (append (xav-zero-args nil -1) '((blr 9) (movz 0 0 0)))))
+         (cb (lambda ((nm str) (k i64) (d i64) (xm str) (am str)) -> list
+               (funcall one nm k (append (list '(28 7 7) '(5 "e" "rt_prim_oob") (list 3 4 d 7) 'call (list 2 10 4 d)) xi) xm
+                 (append (list '(cbz 0 "rt_prim_oob") (list 'str-x 0 31 d) 'call (list 'ldr-x 9 31 d)) ai) am)))
+         (two (lambda ((nm str) (d i64) (xm str) (am str)) -> list
+                (xav-own-row nm "c=0:1:6:i,@f=0:3:0" "c=0:1:8:i,@f=0:3:0"
+                  (list (xav-r0-xf "xfn:h" "i64" (append (list (list 3 4 d 7)) (append (xav-zero-args t -1) (list '(9 "c") (list 2 0 4 d)))) '((21))))
+                  (append '((28 7 7) (5 "e" "rt_prim_oob") (9 "xfn:h") (1 10 0)) xi) xm
+                  (list (xav-r0-af "h" "i64" (append (list (list 'str-x 0 31 d)) (append (xav-zero-args nil -1) (list '(bl "c") (list 'ldr-x 0 31 d)))) '((ret)) '("c")))
+                  (append '((cbz 0 "rt_prim_oob") (bl "h") (mov-rr 9 0)) ai) am)))
+         ;; The callback itself takes a stack word.
+         (ind (lambda ((nm str) (k i64) (d i64) (xm str) (am str)) -> list
+                (let ((sg (cat "@f=0:3:" (str k))))
+                  (xav-own-row nm sg sg nil (append '((28 7 7) (5 "e" "rt_prim_oob") (1 10 7)) (append (xav-zero-args t -1) (list '(59 10) (list 2 0 4 d)))) xm
+                    nil (append '((cbz 0 "rt_prim_oob") (mov-rr 9 0)) (append (xav-zero-args nil -1) (list '(blr 9) (list 'ldr-x 0 31 d)))) am))))
+         ;; A saved register in the word: C may change what the caller gets back.
+         (sav (lambda ((nm str) (d i64) (xm str) (am str)) -> list
+                (funcall one nm 1 (list (list 3 5 (fx- d 64) 3) '(4 3 5) 'call (list 2 3 5 (fx- d 64)) '(4 0 0)) xm
+                  (list (list 'str-x 19 31 d) '(movz 19 5 0) 'call (list 'ldr-x 19 31 d) '(movz 0 0 0)) am)))
+         (al (lambda ((nm str) (xb list) (xm str) (ab list) (am str)) -> list
+               (let ((c1 (xav-zero-args t -1)) (c2 (xav-zero-args nil -1)))
+                 (list (list (cat "x64-own-" nm) "x64" (xav-r0-dump t (list (list "xfn:f" 0 128 t (append '((0 "xfn:f") (18 5) (1 5 4) (20 0) (12 4 120) (31 4 -32) (4 0 0) (3 4 0 0) (3 4 8 0) (3 5 -16 0)) (append c1 (append '((9 "c")) (append xb '((1 4 5) (19 5) (21)))))) nil '(ev 1))) 966 0) (xav-r0-rt "c=0:1:6:i" nil nil) (equal xm "") xm)
+                       (list (cat "a64-own-" nm) "a64" (xav-r0-dump nil (list (xav-r0-af "f" "i64" (append '((sub-i 31 31 80) (stur-x 31 29 -16) (stp-off 31 31 31 0)) (append c2 (append '((bl "c")) (append ab '((add-i 31 31 80)))))) '((ret)) '("c"))) 255 0) (xav-r0-rt "c=0:1:8:i" nil nil) (equal am "") am))))))
+    (xav-list-fold (lambda ((acc list) g) -> list (append acc g)) nil
+      (list
+        (funcall cb "callback" 1 0 "without valid non-constant callback provenance" ar) (funcall cb "callback-beside" 1 8 "" "")
+        (funcall cb "callback-second-word" 2 8 "without valid non-constant callback provenance" ar) (funcall cb "callback-third-word" 3 16 "without valid non-constant callback provenance" ar)
+        (funcall cb "callback-beside-two" 2 16 "" "") (funcall cb "callback-no-stack-argument" 0 0 "" "")
+        (funcall two "callback-returned" 0 xr ar) (funcall two "callback-returned-beside" 8 "" "")
+        (funcall rd "word" 1 0 nil) (funcall rd "word-beside" 1 8 t) (funcall rd "word-second" 2 8 nil) (funcall rd "word-beside-two" 2 16 t) (funcall one "word-upper-half" 1 '(call (2 0 4 4)) xr '(call (ldr-w 0 31 4)) ar)
+        (xav-own-row "word-no-count" "c=0:i" "c=0:i" nil '(call (2 0 4 24)) xr nil '(call (ldr-x 0 31 24)) ar)
+        (funcall one "word-stored-again" 1 '(call (4 0 0) (3 4 0 0) (2 0 4 0)) "" '(call (str-x 31 31 0) (ldr-x 0 31 0)) "")
+        (funcall one "word-half-stored-again" 1 '(call (4 0 0) (136 4 0 0) (2 0 4 0)) xr '(call (str-w 31 31 0) (ldr-x 0 31 0)) ar)
+        (funcall one "word-one-path" 1 '((28 7 7) (5 "e" 1) call (0 1) (2 0 4 0)) xr '((cbz 0 1) call (lbl 1) (ldr-x 0 31 0)) ar)
+        (funcall one "word-pop" 1 '(call (19 0) (18 0)) xr '(call (ldp-post 0 1 31 2) (sub-i 31 31 16)) ar)
+        (funcall one "word-moved-stack-pointer" 1 '(call (12 4 16) (4 0 0) (3 4 0 0) (3 4 8 0) (2 0 4 16)) xr '(call (sub-i 31 31 16) (stp-off 31 31 31 0) (ldr-x 0 31 16)) ar)
+        (funcall one "word-fp-load" 1 '(call (95 1 4 0) (4 0 0)) xr '(call (ldr-d 1 31 0) (movz 0 0 0)) ar)
+        (xav-own-row "word-read-by-leaf" "c=0:1:6:i" "c=0:1:8:i" (list '("xfn:r" 0 0 t ((0 "xfn:r") (2 0 7 0) (21)) nil (ev 1))) '(call (1 7 4) (9 "xfn:r")) "uninitialized bytes read by xfn:r"
+          (list '("r" 0 0 t ((lbl "r") (ldr-x 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls))))) '(call (sub-i 0 29 48) (bl "r")) "pointer passed in x0 to r")
+        (xav-own-row "word-beside-read-by-leaf" "c=0:1:6:i" "c=0:1:8:i" (list '("xfn:r" 0 0 t ((0 "xfn:r") (2 0 7 0) (21)) nil (ev 1))) '(call (14 7 4 8) (9 "xfn:r") (4 0 0)) ""
+          (list '("r" 0 0 t ((lbl "r") (ldr-x 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls))))) '(call (sub-i 0 29 40) (bl "r") (movz 0 0 0)) "")
+        (funcall ind "callback-word" 1 0 xr ar) (funcall ind "callback-word-beside" 1 8 "" "")
+        (funcall sav "saved-register" 0 xr ar) (funcall sav "saved-register-beside" 8 "" "")
+        (funcall one "saved-fp-register" 1 '((95 1 4 8) call (4 0 0)) "" '((str-d 8 31 0) (fmov-dx 8 31) call (ldr-d 8 31 0) (movz 0 0 0)) ar)
+        (xav-own-row "area-fits" "c=0:7:6:i" "c=0:5:8:i" nil '(call (4 0 0)) "" nil '(call (movz 0 0 0)) "") (xav-own-row "area-over-frame-record" "c=0:8:6:i" "c=0:6:8:i" nil '(call (4 0 0)) hd nil '(call (movz 0 0 0)) hd)
+        (funcall ind "callback-area-over-frame-record" 8 24 hd hd)
+        ;; After a realignment the word may be one that the frame pointer names too.
+        (funcall al "realigned-word" '((2 0 4 0)) xr '((ldr-x 0 31 0)) ar) (funcall al "realigned-word-beside" '((2 0 4 8)) "" '((ldr-x 0 31 8)) "")
+        (funcall al "realigned-frame-pointer-word" '((2 0 5 -16)) "" '((ldur-x 0 29 -16)) "")))))
+
+;; `f` puts the address of the callback's frame word into a caller-saved register, which the local leaf `n` leaves alone, and stores the void
+;; callback through it after the call. Only x86-64 lets a leaf use such a register again.
+(def- xav-own-alias-rows () -> list
+  (let* ((p ",@f#0=0:2:0,@f#1=0:3:0")
+         (x (lambda ((nm str) (b list) (m str)) -> list
+              (xav-own-add-leaf (xav-cp-row t (cat "own-" nm) p (append '((14 11 5 -40) (9 "xfn:n") (3 5 -40 3)) (append b (append '((2 11 5 -40)) (xav-cp-x64 11 '((1 7 4)))))) m) (list "xfn:n" 0 0 t '((0 "xfn:n") (4 0 0) (21)) nil (append '(ev 1) (xav-r0-sig "i64"))))))
+         (a (lambda ((nm str) (r i64) (b list) (m str)) -> list
+              (xav-own-add-leaf (xav-cp-row nil (cat "own-" nm) p (append (list (list 'sub-i r 29 40) '(bl "n") '(stur-x 20 29 -40)) (append b (append '((ldur-x 9 29 -40)) (xav-cp-a64 9)))) m)
+                (list "n" 0 0 t '((lbl "n") (movz 0 0 0) (ret)) nil (append '(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls))) (xav-r0-sig "i64")))))))
+    (list
+      (funcall x "address-across-leaf" '((3 11 0 14)) "frame pointer passed in rax to <return>") (funcall x "address-across-leaf-unused" nil "")
+      (funcall x "address-across-leaf-copied" '((1 1 11) (3 1 0 14)) "frame pointer passed in rax to <return>")
+      (funcall a "address-across-leaf" 9 '((str-x 19 9 0)) "forbidden store through call-clobbered dead register x9") (funcall a "address-across-leaf-unused" 9 nil "")
+      (funcall a "address-across-leaf-in-x0" 0 '((str-x 19 0 0)) "x0")
+      ;; `g` calls its ninth argument, and `f` leaves the word that C had for it.
+      (list "a64-own-word-for-leaf" "a64"
+        (xav-r0-dump nil
+          (list '("g" 0 32 t ((lbl "g") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (ldr-x 9 29 16) (cbz 9 "rt_prim_oob") (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (movz 4 0 0) (movz 5 0 0) (movz 6 0 0) (movz 7 0 0)
+                              (blr 9) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
+                  (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (14 (icall) 1))) (air-fn "g") (tier2-v1 (sig (params i64 i64 i64 i64 i64 i64 i64 i64 i64) (rets i64) (fs-stack))
+                    (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4) (5 i64 gpr 5) (6 i64 gpr 6) (7 i64 gpr 7) (8 i64 tier2 0)) 1 0 (entry-copy 4 5 (0 "cb" 4 9)) (calls))))
+                (xav-r0-af "f" "i64" (append '((stp-off 0 31 31 0)) (append (xav-zero-args nil -1) (append '((bl "c")) (append (xav-zero-args nil -1) '((bl "g")))))) '((ret)) '("c" "g"))) 255 0)
+        (xav-r0-rt "c=0:1:8:i,@g=0:3:0" nil nil) nil "forbidden passing non-callback stack arg #8"))))
+;; `row` with the leaf `fe` in its dump.
+(def- xav-own-add-leaf ((row list) (fe list)) -> list
+  (let ((d (nth 2 row)))
+    (list (nth 0 row) (nth 1 row) (append (list (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) (cons fe (nth 4 d))) (cdr (cdr (cdr (cdr (cdr d)))))) (nth 3 row) (nth 4 row) (nth 5 row))))
+
+;; An `@fn#k=` entry needs an `@fn=` one that declares its signature, in any order and under either spelling of `fn`.
+(def- xav-cp-params-err () -> (? str)
+  (xav-list-fold (lambda ((e (? str)) (r list)) -> (? str)
+                   (if (stringp e) e
+                     (let* ((p (xav-parse-extc-fp-args (nth 0 r) nil)) (g (if (car p) (xav-extc-cb-params-err (cdr p)) "no parse")))
+                       (if (equal g (nth 1 r)) nil (cat "signatures " (nth 0 r) ": " g)))))
+    nil
+    '(("@f=0:2:0+0:3:0,@f#0=0:2:0,@f#1=0:3:0" "") ("@f#1=0:3:0,@f=0:3:0" "") ("@f=0:3:0,@xfn:f#1=0:3:0" "") ("@f=0:3:0" "") ("c=0:0:1:i" "") ("@f=0:3:0,@f=0:2:0,@f#1=0:2:0" "")
+      ("@f#1=0:3:0" "--extern-c-fp-args @f#1 needs an entry @f= as well") ("@g=0:3:0,@f#7=0:3:0" "--extern-c-fp-args @f#7 needs an entry @f= as well")
+      ("@xfn:f=0:3:0,@f#1=0:3:0" "--extern-c-fp-args @f#1 needs an entry @f= as well") ("@f=0:2:0,@f#0=0:3:0" "--extern-c-fp-args @f#0 contradicts @f=")
+      ("@f=0:0:0,@f#0=0:3:0" "--extern-c-fp-args @f#0 contradicts @f=") ("@f=0:3:0,@f#0=0:3:1" "--extern-c-fp-args @f#0 contradicts @f=")
+      ("@f=0:3:0,@f#0=0:3:0+0:2:0" "--extern-c-fp-args @f#0 contradicts @f=") ("@f=0:3:0,@f#0=0:3:0,@f#0=0:2:0" "--extern-c-fp-args @f#0 contradicts @f="))))
+
+;; `@fn#k` names an argument register 0 to 7 of a function, and `@fn#b` a size from 1 to 65536. No number has a leading zero.
+(def- xav-cp-parse-err () -> (? str)
+  (xav-list-fold (lambda ((e (? str)) (s str)) -> (? str) (if (or (stringp e) (not (car (xav-parse-extc-fp-args s nil)))) e (cat "accepted " s))) nil
+    '("@f#8=0:3:0" "@f#=0:3:0" "@f#x=0:3:0" "@#1=0:3:0" "@f#1#2=0:3:0" "f#1=0:3:0" "@f#b=0" "@f#b=65537" "@f#b=-1" "@f#b=8x" "@f#b=1:2" "@f#b=100000"
+      "@f#00=0:3:0" "@f#01=0:3:0" "@f#b=0008" "@f#b=08" "@f=00:3:0" "@f=0:3:01" "c=0:00:1:i" "c=0:0:01:i")))
+
+;;; ---- Addresses in outgoing stack words, facts across a call that may write register 0, and calls that read no register ----
+
+;; Rows of one stack-word case on both ISAs: `set` leaves an address in `rdi`/`x1`, the first outgoing word takes it, every argument
+;; register is zeroed, and `post` uses the result. `n`/`m` are the `--extern-c-fp-args` of `c` on x86-64 and AArch64.
+(def- xav-sw-rows ((nm str) (n str) (m str) (xset list) (xpost list) (xm str) (aset list) (apost list) (am str)) -> list
+  (let ((c '("c")))
+    (list
+      (list (cat "x64-" nm) "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" "i64" (append xset (append (xav-zero-args t -1) (append '((9 "c")) xpost))) '((21)))) 966 0) (xav-r0-rt n nil nil) (equal xm "") xm)
+      (list (cat "a64-" nm) "a64" (xav-r0-dump nil (list (xav-r0-af "f" "i64" (append aset (append (xav-zero-args nil -1) (append '((bl "c")) apost))) '((ret)) c)) 255 0) (xav-r0-rt m nil nil) (equal am "") am))))
+
+;; A leaf or `.rodata` address that C got in a stack word may come back in register 0, whether the command line counts the stack words, the
+;; argument registers, or neither.
+(def- xav-sw-flow-rows () -> list
+  (let* ((xs '((4 1 7) (3 0 0 1) (4 0 0))) (as '((movz 1 7 0) (str-x 1 0 0) (movz 0 0 0)))
+         (code "store through a rip-relative label address") (ro "store through a read-only .rodata address") (sa "forbidden store through static code/data label address x0")
+         (xw (lambda ((l str)) -> list (list (list 15 7 l) '(3 4 0 7)))) (aw (lambda ((l str)) -> list (list (list 'adr-lbl 1 l) '(str-x 1 31 0))))
+         (xj (lambda ((l str)) -> list (append '((142 4 0 0) (28 7 7) (5 "e" 1)) (append (funcall xw l) '((0 1))))))
+         (aj (lambda ((l str)) -> list (append '((str-x 31 31 0) (cbz 0 1)) (append (funcall aw l) '((lbl 1))))))
+         (each (lambda ((acc list) f) -> list
+                 (let ((n (nth 1 f)) (m (nth 2 f)) (s (nth 0 f)))
+                   (append acc
+                     (append (xav-sw-rows (cat "h2-stack-leaf-store-" s) n m (funcall xw "xfn:f") xs code (funcall aw "f") as sa)
+                       (append (xav-sw-rows (cat "h2-stack-rodata-store-" s) n m (funcall xw "xbx_dr_0") xs ro (funcall aw "xbx_dr_0") as sa)
+                         (append (xav-sw-rows (cat "h2-stack-leaf-one-path-" s) n m (funcall xj "xfn:f") xs code (funcall aj "f") as sa)
+                           (xav-sw-rows (cat "m1-stack-rodata-load-" s) n m (funcall xw "xbx_dr_0") '((2 0 0 0)) "" (funcall aw "xbx_dr_0") '((ldr-x 0 0 0)) ""))))))))
+         (al '((add-i 9 31 0) (and-bm 31 9 59 58))) (x1 "c=0:1:6:i") (a1 "c=0:1:8:i"))
+    (append (xav-list-fold each nil '(("counted" "c=0:1:6:i" "c=0:1:8:i") ("no-register-count" "c=0:1:i" "c=0:1:i") ("no-count" "c=0:i" "c=0:i")))
+      (xav-list-fold (lambda ((acc list) g) -> list (append acc g)) nil
+        (list
+          (xav-sw-rows "h2-stack-leaf-store-realigned" x1 a1 (cons '(31 4 -32) (funcall xw "xfn:f")) xs code (append al (funcall aw "f")) as sa)
+          (xav-sw-rows "h2-stack-rodata-store-realigned" x1 a1 (cons '(31 4 -32) (funcall xw "xbx_dr_0")) xs ro (append al (funcall aw "xbx_dr_0")) as sa)
+          (xav-sw-rows "m1-stack-rodata-load-realigned" x1 a1 (cons '(31 4 -32) (funcall xw "xbx_dr_0")) '((2 0 0 0)) "" (append al (funcall aw "xbx_dr_0")) '((ldr-x 0 0 0)) "")
+          ;; One word of each sort: the result may be either.
+          (xav-sw-rows "h2-stack-two-sorts" "c=0:2:6:i" "c=0:2:8:i" (append (funcall xw "xbx_dr_0") '((15 6 "xfn:f") (3 4 8 6))) xs ro
+            (append (funcall aw "xbx_dr_0") '((adr-lbl 2 "f") (str-x 2 31 8))) as sa)
+          (xav-sw-rows "h2-stack-two-sorts-return" "c=0:2:6:i" "c=0:2:8:i" (append (funcall xw "xbx_dr_0") '((15 6 "xfn:f") (3 4 8 6))) '((2 0 0 0)) "load through a rip-relative label address"
+            (append (funcall aw "xbx_dr_0") '((adr-lbl 2 "f") (str-x 2 31 8))) nil "ret returns a static code/label address in x0")
+          ;; C reads neither a word past the declared ones nor one that was overwritten.
+          (xav-sw-rows "h2-stack-leaf-unread" "c=0:0:6:i" "c=0:0:8:i" (funcall xw "xfn:f") xs "" (funcall aw "f") as "")
+          (xav-sw-rows "h2-stack-leaf-overwritten" x1 a1 (append (funcall xw "xfn:f") '((142 4 0 5))) xs "" (append (funcall aw "f") '((str-x 31 31 0))) as "")))
+      ;; A callback may return its stack word too.
+      (list
+        (list "x64-h2-callback-stack-leaf-store" "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" "i64" (append (xav-r0-x64-call nil '((15 0 "xfn:f") (3 4 0 0) (4 0 0))) xs) '((21)))) 0 0) (xav-r0-rt "@f=0:0:1" nil nil) nil code)
+        (list "a64-h2-callback-stack-leaf-store" "a64" (xav-r0-dump nil (list (xav-r0-af "f" "i64" (append (xav-r0-a64-call nil '((adr-lbl 0 "f") (str-x 0 31 0) (movz 0 0 0))) as) '((ret)) '(nil))) 0 0) (xav-r0-rt "@f=0:0:1" nil nil) nil sa)
+        (list "a64-h2-callback-stack-rodata-store" "a64" (xav-r0-dump nil (list (xav-r0-af "f" "i64" (append (xav-r0-a64-call nil '((adr-lbl 0 "xbx_dr_0") (str-x 0 31 0) (movz 0 0 0))) as) '((ret)) '(nil))) 0 0) (xav-r0-rt "@f=0:0:1" nil nil) nil sa)
+        ;; The leaf reads its own stack word back: it is a leaf address again.
+        (list "x64-h2-leaf-reload-store" "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" "i64" (append (funcall xw "xfn:f") (append '((2 0 4 0)) xs)) '((21)))) 0 0) (xav-r0-rt "c=0:0:0:i" nil nil) nil code)
+        (list "x64-h2-leaf-reload-overwritten" "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" "i64" (append (funcall xw "xfn:f") (append '((142 4 0 5) (2 0 4 0)) xs)) '((21)))) 0 0) (xav-r0-rt "c=0:0:0:i" nil nil) t "")
+        (list "x64-h2-leaf-exchange-store" "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" "i64" (append (funcall xw "xfn:f") (append '((4 0 0) (73 4 0 0)) xs)) '((21)))) 0 0) (xav-r0-rt "c=0:0:0:i" nil nil) nil code)
+        (list "x64-h2-leaf-compare-exchange-store" "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" "i64" (append (funcall xw "xfn:f") (append '((4 0 0) (74 4 0 0)) xs)) '((21)))) 0 0) (xav-r0-rt "c=0:0:0:i" nil nil) nil code)
+        (list "x64-h2-leaf-pop-store" "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" "i64" (append (funcall xw "xfn:f") (append '((19 0) (12 4 8)) xs)) '((21)))) 0 0) (xav-r0-rt "c=0:0:0:i" nil nil) nil code)
+        (list "x64-h2-leaf-vector-copy" "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" "i64" (append (funcall xw "xfn:f") (append '((95 1 4 0) (96 4 16 1) (2 0 4 16)) xs)) '((21)))) 0 0) (xav-r0-rt "c=0:0:0:i" nil nil) nil "label address escapes into an XMM register")
+        (list "x64-h2-buffer-exchange-store" "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" "i64" (append '((142 5 -48 0) (14 7 5 -48) (3 4 0 7) (4 0 0) (73 4 0 0)) xs) '((21)))) 0 0) (xav-r0-rt "c=0:0:0:i" nil nil) nil "store through frame-derived address")
+        (list "x64-h2-buffer-pop-store" "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" "i64" (append '((142 5 -48 0) (14 7 5 -48) (3 4 0 7) (19 0) (12 4 8)) xs) '((21)))) 0 0) (xav-r0-rt "c=0:0:0:i" nil nil) nil "store through frame-derived address")
+        (list "a64-h2-leaf-reload-store" "a64" (xav-r0-dump nil (list (xav-r0-af "f" "i64" (append (funcall aw "f") (append '((ldr-x 0 31 0)) as)) '((ret)) nil)) 0 0) (xav-r0-rt "c=0:0:0:i" nil nil) nil sa)))))
+
+;; With one callback that returns an integer and one that returns nothing, register 0 may be old or new after the call. No proof about its old
+;; value holds then: a checked callback, an exact buffer offset, or a register that was equal to it. Its label and `.rodata` marks stay.
+(def- xav-may-write-rows () -> list
+  (let* ((rt (xav-r0-rt "@f=0:3:0+0:2:0" nil nil)) (rt1 (xav-r0-rt "@f=0:3:0" nil nil)) (prov "without valid non-constant callback provenance")
+         (xs '((4 1 7) (3 0 0 1) (4 0 0))) (as '((movz 1 7 0) (str-x 1 0 0) (movz 0 0 0)))
+         (x (lambda ((nm str) (r list) (body list) (ok bool) (msg str)) -> list
+              (list (cat "x64-" nm) "x64" (xav-r0-dump t (list (xav-r0-xf "xfn:f" "i64" body '((21)))) 0 1) r ok msg)))
+         (a (lambda ((nm str) (r list) (body list) (calls list) (ok bool) (msg str)) -> list
+              (list (cat "a64-" nm) "a64" (xav-r0-dump nil (list (xav-r0-af "f" "i64" body '((ret)) calls)) 0 1) r ok msg)))
+         (z (xav-zero-args t -1)) (z0 (xav-zero-args nil 0)) (xc (lambda ((s list)) -> list (xav-r0-x64-call nil s))) (ac (lambda ((s list)) -> list (xav-r0-a64-call nil s)))
+         (zt (lambda ((l str)) -> list
+               (append (list '(3 5 -16 3) '(28 7 7) '(5 "e" "rt_prim_oob") '(1 10 7) (list 15 3 l) '(1 0 3)) (append z '((59 10) (28 0 0) (5 "ne" 1) (4 1 7) (3 3 0 1) (0 1) (2 3 5 -16) (4 0 0)))))))
+    (list
+      (funcall x "h3-callback-tag" rt (append '((28 7 7) (5 "e" "rt_prim_oob") (1 10 7) (1 0 7)) (append z (append '((59 10) (1 10 0)) (append z '((59 10) (4 0 0)))))) nil prov)
+      (funcall a "h3-callback-tag" rt (append '((cbz 0 "rt_prim_oob") (mov-rr 9 0)) (append z0 (append '((blr 9) (mov-rr 9 0)) (append z0 '((movz 0 0 0) (blr 9) (movz 0 0 0)))))) '(nil nil) nil prov)
+      (funcall x "h3-buffer-offset" rt (append (funcall xc '((142 5 -48 0) (14 0 5 -48))) xs) nil "store through frame-derived address")
+      (funcall a "h3-buffer-offset" rt (append (funcall ac '((stur-x 31 29 -48) (sub-i 0 29 48))) as) '(nil) nil "store through unknown-offset frame/TC pointer x0")
+      ;; A null test of `rax` says nothing about `rbx`, which held the same address before the call.
+      (funcall x "h3-equal-register" rt (funcall zt "xbx_dr_0") nil "store through a read-only .rodata address")
+      (funcall x "h3-equal-register-leaf" rt (funcall zt "xfn:f") nil "store through a rip-relative label address")
+      ;; Controls: the marks of a stale label stay, and a callback that surely writes the register leaves none.
+      (funcall x "l1-r0-keep-rodata" rt (append (funcall xc '((15 0 "xbx_dr_0"))) xs) nil "store through a read-only .rodata address")
+      (funcall x "l1-r0-keep-leaf" rt (append (funcall xc '((15 0 "xfn:f"))) xs) nil "store through a rip-relative label address")
+      (funcall x "l1-r0-written-rodata" rt1 (append (funcall xc '((15 0 "xbx_dr_0"))) xs) t "")
+      (funcall a "l1-r0-keep-rodata" rt (append (funcall ac '((adr-lbl 0 "xbx_dr_0"))) as) '(nil) nil "forbidden store through static code/data label address x0")
+      (funcall a "l1-r0-keep-leaf" rt (append (funcall ac '((adr-lbl 0 "f"))) as) '(nil) nil "forbidden store through static code/data label address x0")
+      (funcall a "l1-r0-written-rodata" rt1 (append (funcall ac '((adr-lbl 0 "xbx_dr_0"))) as) '(nil) t ""))))
+
+;; A C function that takes no argument reads no register, so the pointer that an earlier call returned may stay in `x0`. One that takes an
+;; argument may not get it, and neither may one whose registers the command line does not count.
+(def- xav-no-arg-rows () -> list
+  (let* ((xd (lambda ((nm str) (gm i64) (fpa str) (set list) (ok bool) (msg str)) -> list
+               (list (cat "x64-" nm) "x64" (append (xav-raw-x64 (list (xav-r0-xf "xfn:f" "i64" (append '((142 5 -48 0) (14 7 5 -48) (9 "c_id")) (append set '((9 "c")))) '((21)))) t) (list (list 'extern-c '("c_id" 128 0 0) (list "c" gm 0 0))))
+                 (xav-r0-rt fpa nil nil) ok msg)))
+         (ad (lambda ((nm str) (gm i64) (fpa str) (set list) (ok bool) (msg str)) -> list
+               (list (cat "a64-" nm) "a64" (append (xav-raw-a64 (list (xav-r0-af "f" "i64" (append '((stur-x 31 29 -48) (sub-i 0 29 48) (bl "c_id")) (append set '((bl "c")))) '((ret)) '("c_id" "c")))) (list (list 'extern-c '("c_id" 1 0 0) (list "c" gm 0 0))))
+                 (xav-r0-rt fpa nil nil) ok msg))))
+    (list
+      (funcall xd "m3-no-argument" 0 "c_id=0:0:1:i,c=0:0:0:i" nil t "") (funcall ad "m3-no-argument" 0 "c_id=0:0:1:i,c=0:0:0:i" nil t "")
+      (funcall ad "m3-one-argument" 1 "c_id=0:0:1:i,c=0:0:1:i" nil nil "pointer passed in x0") (funcall xd "m3-one-argument" 128 "c_id=0:0:1:i,c=0:0:1:i" '((1 7 0)) nil "pointer passed in rdi")
+      (funcall ad "m3-no-count" 0 "c_id=0:0:1:i,c=0:i" nil nil "pointer passed in x0")
+      ;; Only what a call left is ignored: a register that still holds the frame pointer is refused whatever C reads.
+      (funcall ad "m3-frame-pointer" 0 "c_id=0:0:1:i,c=0:0:0:i" '((mov-rr 3 29)) nil "x3"))))
+
+;; Static-storage audit rows `(name dump sdf message signatures)`: a buffer `b` of 16 bytes goes to C in a register or a stack word.
+(def xav-sd-cases-stack-words () -> list
+  (let* ((ok (xav-sd-ok)) (b (xav-sd-rb)) (row "unknown row or offset") (in "provably inside [0, ") (esc "stack frame whose address escapes")
+         (x (lambda ((s str) (rs str)) -> str
+              (xav-sd-q (cat "(xa-air-mir-dump 'x64-alien-s' nil nil (" (xav-sd-xm-fns (list (list "f" "t" (cat "(18 5) (1 5 4) (12 4 80) " s " (4 0 0) (163 7 7) (1 4 5) (19 5) (21)"))) "") ") (extern-c ('c' 966)) (sdata-table " rs "))"))))
+         (a (lambda ((s str) (rs str)) -> str
+              (xav-sd-q (cat "(xa-air-a64-mir-dump-v2 'a64-alien-s' nil nil (" (xav-sd-am-fns (list (list "f" "t" (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 96) " s " (movz 0 0 0) (movz 1 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)"))) "")
+                          ") (extern-c ('c' 255)) (sdata-table " rs "))"))))
+         (xw "(15 7 'xsd_b') (3 4 0 7) (163 7 7) ") (aw "(adr-lbl 0 'xsd_b') (str-x 0 31 0) (movz 0 0 0) ") (xc "(9 'c')") (ac "(bl 'c')")
+         (xr " (4 2 99) (3 0 4096 2)") (ar " (movz 2 99 0) (str-x 2 0 512)") (xk "(4 0 3) (3 4 0 0) (163 0 0)") (xs " (2 1 4 0) (4 2 1) (15 0 'xsd_b') (41 0 1 2)") (ak "(movz 0 3 0) (str-x 0 31 0) (movz 0 0 0)") (as " (ldr-x 1 31 0) (movz 2 1 0) (adr-lbl 0 'xsd_b') (str-rb 2 0 1 0)")
+         (xal "(31 4 -32) ") (aal "(add-i 9 31 0) (and-bm 31 9 59 58) (movz 9 0 0) ")
+         (two (lambda ((nm str) (xb str) (ab str) (rs str) (why str) (n str) (m str)) -> list
+                (list (list (cat "sd-x64-" nm) (funcall x xb rs) ok why n) (list (cat "sd-a64-" nm) (funcall a ab rs) ok why m))))
+         (reg (lambda ((nm str) (n str)) -> list
+                (funcall two (cat "h4-result-" nm) (cat "(4 0 0) (15 7 'xsd_b') (9 'c') (4 7 0)" xr) (cat "(adr-lbl 0 'xsd_b') (bl 'c')" ar) b row n n))))
+    (xav-list-fold (lambda ((acc list) g) -> list (append acc g)) nil
+      (list
+        ;; The result may be the buffer (also the revert check for the taint of `xav-sd-call-extc`), however short the option is.
+        (funcall reg "no-count" "c=0:i") (funcall reg "no-register-count" "c=0:0:i") (funcall reg "counted" "c=0:0:1:i") (funcall reg "no-signature" "")
+        (funcall two "h4-second-argument-no-count" (cat "(4 7 0) (15 6 'xsd_b') (9 'c')" xr) (cat "(movz 0 0 0) (adr-lbl 1 'xsd_b') (bl 'c')" ar) b row "c=0:i" "c=0:i")
+        (funcall two "h4-second-argument-no-register-count" (cat "(4 7 0) (15 6 'xsd_b') (9 'c')" xr) (cat "(movz 0 0 0) (adr-lbl 1 'xsd_b') (bl 'c')" ar) b row "c=0:0:i" "c=0:0:i")
+        (funcall two "h4-second-argument-counted" (cat "(4 7 0) (15 6 'xsd_b') (9 'c')" xr) (cat "(movz 0 0 0) (adr-lbl 1 'xsd_b') (bl 'c')" ar) b row "c=0:0:2:i" "c=0:0:2:i")
+        (funcall two "l1-result-stack-word" (cat xw xc xr) (cat aw ac ar) b row "c=0:1:6:i" "c=0:1:8:i")
+        (funcall two "l1-result-stack-word-no-count" (cat xw xc xr) (cat aw ac ar) b row "c=0:i" "c=0:i")
+        (funcall two "h4-integer-result-pos" "(4 0 0) (9 'c')" ac b "" "c=0:i" "c=0:i")
+        ;; A static buffer as a stack argument.
+        (funcall two "m2-stack-word" (cat xw xc) (cat aw ac) b "" "c=0:1:6:i" "c=0:1:8:i")
+        (funcall two "m2-stack-word-no-count" (cat xw xc) (cat aw ac) b "" "c=0:i" "c=0:i")
+        (funcall two "m2-stack-word-realigned" (cat xal xw xc) (cat aal aw ac) b "" "c=0:1:6:i" "c=0:1:8:i")
+        (funcall two "m2-stack-word-twice" (cat xw xc xw xc) (cat aw ac aw ac) b "" "c=0:1:6:i" "c=0:1:8:i")
+        (funcall two "m2-stack-word-beside-frame-buffer" (cat xw "(14 7 5 -16) " xc) (cat aw "(sub-i 0 29 16) " ac) b "" "c=0:1:6:i" "c=0:1:8:i")
+        (funcall two "m2-stack-word-after-frame-buffer" (cat "(14 7 5 -16) (9 'c') " xw xc) (cat "(sub-i 0 29 16) (bl 'c') " aw ac) b "" "c=0:1:6:i" "c=0:1:8:i")
+        (funcall two "m2-stack-word-after-frame-buffer-realigned" (cat xal "(14 7 4 32) (9 'c') " xw xc) (cat aal "(add-i 0 31 32) (bl 'c') " aw ac) b "" "c=0:1:6:i" "c=0:1:8:i")
+        ;; The word of an earlier call may lie above the arguments of the next one, which gives C a frame buffer. A reload of it stays tainted.
+        (funcall two "m2-stack-word-old-word-above" (cat xw xc " (12 4 16) (14 7 5 -16) (9 'c') (11 4 16)") (cat aw ac " (sub-i 31 31 16) (sub-i 0 29 16) (bl 'c') (add-i 31 31 16)") b "" "c=0:1:6:i" "c=0:1:8:i")
+        (funcall two "m2-stack-word-old-word-reload" (cat xw xc " (12 4 16) (14 7 5 -16) (9 'c') (11 4 16) (2 0 4 0)" xr) (cat aw ac " (sub-i 31 31 16) (sub-i 0 29 16) (bl 'c') (add-i 31 31 16) (ldr-x 0 31 0)" ar) b row "c=0:1:6:i" "c=0:1:8:i")
+        ;; Other external code owns its argument words too: an index that was stored in one is not known after the call.
+        (funcall two "own-callback-word" (cat xk " (59 10)" xs) (cat ak " (blr 9)" as) b in "@f=0:3:1" "@f=0:3:1") (funcall two "own-callback-word-no-count" (cat xk " (59 10)" xs) (cat ak " (blr 9)" as) b in "" "")
+        (funcall two "own-callback-word-beside" (cat xk " (59 10)" xs) (cat ak " (blr 9)" as) b "" "@f=0:3:0" "@f=0:3:0")
+        (funcall two "own-c-word" (cat xk " (9 'c')" xs) (cat ak " (bl 'c')" as) b in "c=0:1:6:i" "c=0:1:8:i") (funcall two "own-c-word-beside" (cat xk " (9 'c')" xs) (cat ak " (bl 'c')" as) b "" "c=0:0:6:i" "c=0:0:8:i")
+        ;; It has the same limits as in a register.
+        (funcall two "m2-stack-word-far" (cat "(15 7 'xsd_b') (14 7 7 9999) (3 4 0 7) " xc) (cat "(adr-lbl 0 'xsd_b') (movz 9 9999 0) (add-r 0 0 9) (str-x 0 31 0) (movz 0 0 0) " ac) b in "c=0:1:6:i" "c=0:1:8:i")
+        (funcall two "m2-stack-word-far-no-count" (cat "(15 7 'xsd_b') (14 7 7 9999) (3 4 0 7) (163 7 7) " xc) (cat "(adr-lbl 0 'xsd_b') (movz 9 9999 0) (add-r 0 0 9) (str-x 0 31 0) (movz 0 0 0) " ac) b in "c=0:i" "c=0:i")
+        (funcall two "m2-stack-word-atomic" (cat "(15 7 'xsd_a') (3 4 0 7) (163 7 7) " xc) (cat "(adr-lbl 0 'xsd_a') (str-x 0 31 0) (movz 0 0 0) " ac) (xav-sd-ra) "atomic" "c=0:1:6:i" "c=0:1:8:i")
+        (funcall two "m2-stack-word-partly-overwritten" (cat xw "(136 4 4 7) " xc) (cat aw "(str-w 1 31 4) " ac) b row "c=0:1:6:i" "c=0:1:8:i")
+        ;; The word may still hold the address after the call.
+        (funcall two "m2-stack-word-reload" (cat xw xc " (2 0 4 0)" xr) (cat aw ac " (ldr-x 0 31 0)" ar) b row "c=0:1:6:i" "c=0:1:8:i")
+        (funcall two "m2-stack-word-reload-frame-offset" (cat xal xw xc " (2 0 5 -96)" xr) (cat aal aw ac " (ldur-x 0 29 -112)" ar) b row "c=0:1:6:i" "c=0:1:8:i")
+        ;; C may also write a stack word that carried a number, but no other word.
+        (funcall two "m2-stack-number-overwritten" "(142 4 0 3) (9 'c') (2 1 4 0) (15 7 'xsd_b') (40 0 7 1)" "(movz 1 3 0) (str-x 1 31 0) (bl 'c') (ldr-x 1 31 0) (adr-lbl 0 'xsd_b') (ldr-rb 0 0 1 0)" b in "c=0:1:6:i" "c=0:1:8:i")
+        (funcall two "m2-stack-number-kept" "(142 4 8 3) (9 'c') (2 1 4 8) (15 7 'xsd_b') (40 0 7 1)" "(movz 1 3 0) (str-x 1 31 8) (bl 'c') (ldr-x 1 31 8) (adr-lbl 0 'xsd_b') (ldr-rb 0 0 1 0)" b "" "c=0:1:6:i" "c=0:1:8:i")
+        ;; Another word of a frame that C can reach may not hold one.
+        (funcall two "m2-spill-beside-frame-buffer" (cat xw "(15 6 'xsd_b') (3 4 8 6) (163 6 6) (14 7 5 -16) " xc) (cat aw "(adr-lbl 1 'xsd_b') (str-x 1 31 8) (movz 1 0 0) (sub-i 0 29 16) " ac) b esc "c=0:1:6:i" "c=0:1:8:i")
+        (funcall two "m2-spill-after-frame-buffer" (cat "(14 7 5 -16) (9 'c') (15 6 'xsd_b') (3 4 8 6) (163 6 6) (163 7 7) " xc) (cat "(sub-i 0 29 16) (bl 'c') (adr-lbl 1 'xsd_b') (str-x 1 31 8) (movz 1 0 0) (movz 0 0 0) " ac) b esc "c=0:1:6:i" "c=0:1:8:i")))))
+
+;; Static-storage audit rows for a frame that is over-aligned, or that C got an address of. `c1` takes a pointer, `c0` nothing, and both have an
+;; integer result, as `cn` with one stack word has. `b` is a buffer and `r` a read-only constant.
+(def xav-sd-cases-frame-reach () -> list
+  (let* ((ok (xav-sd-ok)) (rs (cat (xav-sd-rb) " ('xsd_r' '.rodata' 16 16 (ro data (off 0) (sym 'r')))"))
+         (esc "stack frame whose address escapes") (ret "static-derived pointer escapes through caller-saved register 0 at return") (wr "write to read-only static xsd_r") (row "unknown row or offset")
+         (xc "(xa-air-mir-dump 'x64-alien-s' nil nil (") (ac "(xa-air-a64-mir-dump-v2 'a64-alien-s' nil nil (")
+         (xf (lambda ((n str) (b str)) -> list (list n "t" (cat "(18 5) (1 5 4) (20 0) (12 4 56) " b " (1 4 5) (19 5) (21)"))))
+         (af (lambda ((n str) (b str)) -> list (list n "t" (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) " b " (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)"))))
+         (two (lambda ((nm str) (xw str) (xb str) (aw str) (ab str) (why str)) -> list
+                (list (list (cat "sd-x64-reach-" nm) (xav-sd-q (cat xc (xav-sd-xm-fns (append (if (equal xw "") nil (list (funcall xf "w" xw))) (list (funcall xf "f" xb))) "")
+                                                                 ") (extern-c ('c1' 128) ('c0' 0) ('cn' 966)) (sdata-table " rs "))")) ok why "c1=0:0:1:i,c0=0:0:0:i,cn=0:1:6:i")
+                      (list (cat "sd-a64-reach-" nm) (xav-sd-q (cat ac (xav-sd-am-fns (append (if (equal aw "") nil (list (funcall af "w" aw))) (list (funcall af "f" ab))) "")
+                                                                 ") (extern-c ('c1' 1) ('c0' 0) ('cn' 255)) (sdata-table " rs "))")) ok why "c1=0:0:1:i,c0=0:0:0:i,cn=0:1:8:i"))))
+         (one (lambda ((nm str) (xb str) (ab str) (why str)) -> list (funcall two nm "" xb "" ab why)))
+         (x1 "(1 7 4) (9 'c1') ") (a1 "(add-i 0 31 0) (bl 'c1') ") (xs "(15 0 'xsd_r') (3 4 0 0) (4 0 0) ") (as "(adr-lbl 10 'xsd_r') (str-x 10 31 0) (movz 10 0 0) ")
+         (xu "(11 4 16) ") (au "(add-i 31 31 16) ") (x0 "(9 'c0') ") (a0 "(bl 'c0') ") (xn "(9 'cn') ") (an "(bl 'cn') ") (xe "(4 0 0)") (ae "(movz 0 0 0)")
+         ;; An over-aligned frame, and a static address in the word that a store through the frame pointer may share with the stack argument.
+         (xa (lambda ((l str) (d str) (al str)) -> str (cat "(31 4 " al ") (15 10 '" l "') (3 5 " d " 10) (4 10 0) (4 7 0) (9 'cn') ")))
+         (aa (lambda ((l str) (d str) (al str)) -> str (cat "(add-i 9 31 0) (and-bm 31 9 " al ") (movz 9 0 0) (adr-lbl 0 '" l "') (stur-x 0 29 " d ") (movz 0 0 0) (bl 'cn') "))))
+    (xav-list-fold (lambda ((acc list) g) -> list (append acc g)) nil
+      (list
+        (funcall one "realigned-64" (funcall xa "xsd_b" "-64" "-64") (funcall aa "xsd_b" "-64" "58 57") ret)
+        (funcall one "realigned-32" (funcall xa "xsd_b" "-64" "-32") (funcall aa "xsd_b" "-64" "59 58") ret)
+        (funcall one "realigned-write" (cat (funcall xa "xsd_r" "-64" "-64") "(4 1 42) (3 0 0 1) " xe) (cat (funcall aa "xsd_r" "-64" "58 57") "(movz 1 42 0) (stur-b 1 0 0) " ae) wr)
+        (funcall one "realigned-lowest-place" (funcall xa "xsd_b" "-120" "-64") (funcall aa "xsd_b" "-120" "58 57") ret)
+        (funcall one "realigned-above" (funcall xa "xsd_b" "-56" "-64") (funcall aa "xsd_b" "-56" "58 57") "")
+        (funcall one "realigned-escaped" (cat "(31 4 -64) " x1 "(15 0 'xsd_b') (3 5 -64 0) (4 0 0) " x0) (cat "(add-i 9 31 0) (and-bm 31 9 58 57) (movz 9 0 0) " a1 "(adr-lbl 10 'xsd_b') (stur-x 10 29 -64) (movz 10 0 0) " a0) esc)
+        ;; Raising the stack pointer writes nothing, and the call only what it pushes.
+        (funcall one "below-sp" (cat x1 xs xu x0) (cat a1 as au a0) esc)
+        (funcall one "below-sp-write" (cat x1 xs xu x0 "(4 1 42) (3 0 0 1) " xe) (cat a1 as au a0 "(movz 1 42 0) (stur-b 1 0 0) " ae) esc)
+        (funcall one "at-sp" (cat x1 xs x0) (cat a1 as a0) esc)
+        (funcall one "stored-below-sp" (cat x1 xu "(15 0 'xsd_r') (3 5 -64 0) (4 0 0) " x0) (cat a1 au "(adr-lbl 10 'xsd_r') (stur-x 10 29 -64) (movz 10 0 0) " a0) esc)
+        (funcall one "partly-overwritten" (cat x1 xs "(136 4 4 1) " xu x0) (cat a1 as "(str-w 31 31 4) " au a0) esc)
+        (funcall one "one-path" (cat "(28 6 6) (5 'e' 1) " x1 "(0 1) " xs xu x0) (cat "(cbz 1 1) " a1 "(lbl 1) " as au a0) esc)
+        (funcall two "below-sp-leaf-calls-c" x0 (cat x1 xs xu "(9 'xfn:w') ") a0 (cat a1 as au "(bl 'w') ") esc)
+        (funcall two "leaf-gave-address" "(9 'c1') " (cat "(1 7 4) (9 'xfn:w') " xs xu x0) "(bl 'c1') " (cat "(add-i 0 31 0) (bl 'w') " as au a0) esc)
+        (funcall one "overwritten" (cat x1 xs "(3 4 0 0) " xu x0) (cat a1 as "(str-x 31 31 0) " au a0) "")
+        (funcall one "not-escaped" (cat xs xu x0) (cat as au a0) "")
+        ;; C got an object above the word, so it can't reach it.
+        (funcall one "below-object" (cat xu x1 "(12 4 16) " xs xu x0) (cat au a1 "(sub-i 31 31 16) " as au a0) "")
+        (funcall one "below-object-twice" (cat xu x1 "(12 4 16) " xs xu x1) (cat au a1 "(sub-i 31 31 16) " as au a1) "")
+        ;; An address in a stack argument reaches as far down as one in a register, also when it was stored before the stack pointer moved up.
+        (funcall one "stack-argument" (cat xs "(1 1 4) (3 4 16 1) (4 1 0) " xu xn xe) (cat as "(add-i 9 31 0) (str-x 9 31 16) (movz 9 0 0) " au an ae) esc)
+        (funcall one "stack-argument-above" (cat xs "(14 1 4 24) (3 4 16 1) (4 1 0) " xu xn xe) (cat as "(add-i 9 31 24) (str-x 9 31 16) (movz 9 0 0) " au an ae) "")
+        (funcall one "stack-argument-unknown" (cat xs "(14 1 4 24) (28 6 6) (5 'e' 1) (1 1 4) (0 1) (3 4 16 1) (4 1 0) " xu xn xe)
+          (cat as "(add-i 9 31 24) (cbz 1 1) (add-i 9 31 0) (lbl 1) (str-x 9 31 16) (movz 9 0 0) " au an ae) esc)
+        (funcall one "stack-argument-unread" (cat xs "(1 1 4) (3 4 16 1) (4 1 0) " xu x0 xe) (cat as "(add-i 9 31 0) (str-x 9 31 16) (movz 9 0 0) " au a0 ae) "")
+        (funcall one "stack-argument-realigned" (cat "(31 4 -64) " xs "(1 1 4) (3 4 16 1) (4 1 0) " xu xn xe)
+          (cat "(add-i 9 31 0) (and-bm 31 9 58 57) " as "(add-i 9 31 0) (str-x 9 31 16) (movz 9 0 0) " au an ae) esc)
+        ;; So does one in a pointer table that C got, or in a register of unknown offset, or one that left through a callee-saved register.
+        (funcall one "table-entry" (cat xs "(1 1 4) (3 4 24 1) (14 1 4 24) (3 4 32 1) (4 1 0) (14 7 4 32) " xu "(9 'c1') " xe)
+          (cat as "(add-i 9 31 0) (str-x 9 31 24) (add-i 9 31 24) (str-x 9 31 32) (movz 9 0 0) (add-i 0 31 32) " au "(bl 'c1') " ae) esc)
+        (funcall one "table-entry-chain" (cat xs "(1 1 4) (3 4 8 1) (14 1 4 8) (3 4 24 1) (4 1 0) (14 7 4 24) " xu "(9 'c1') " xe)
+          (cat as "(add-i 9 31 0) (str-x 9 31 8) (add-i 9 31 8) (str-x 9 31 24) (movz 9 0 0) (add-i 0 31 24) " au "(bl 'c1') " ae) esc)
+        (funcall one "register-unknown" (cat xs "(14 7 4 24) (28 6 6) (5 'e' 1) (1 7 4) (0 1) " xu "(9 'c1') " xe) (cat as "(add-i 0 31 24) (cbz 1 1) (add-i 0 31 0) (lbl 1) " au "(bl 'c1') " ae) esc)
+        (funcall one "callee-saved-stored" (cat "(1 3 4) " xs xu "(3 6 0 3) (4 3 0) " x0 xe) (cat "(add-i 19 31 0) " as au "(str-x 19 1 0) (movz 19 0 0) " a0 ae) esc)
+        ;; The registers with the addresses that a leaf gave to C are overwritten when it returns.
+        (funcall two "leaf-gave-lower-address" (cat xn "(4 7 0) (4 6 0) ") (cat "(1 6 4) " xu "(1 7 4) (9 'xfn:w') (12 4 16) " xs xu x0 xe) (cat an "(movz 0 0 0) (movz 1 0 0) ") (cat "(add-i 1 31 0) " au "(add-i 0 31 0) (bl 'w') (sub-i 31 31 16) " as au a0 ae) esc)
+        ;; A push and a pop in an over-aligned frame are a store and a load of a known word, but another word may share it.
+        (funcall one "realigned-push-address" (cat "(31 4 -64) " xs "(1 1 4) (20 0) (18 1) (4 1 0) " xn xe) (cat "(add-i 9 31 0) (and-bm 31 9 58 57) " as "(add-i 9 31 0) (stp-pre 9 31 31 -2) (movz 9 0 0) " an ae) esc)
+        (funcall one "realigned-push-shared-word" (cat "(31 4 -64) (15 1 'xsd_b') (3 5 -72 1) (1 1 4) (18 1) (4 1 0) " xe)
+          (cat "(add-i 9 31 0) (and-bm 31 9 58 57) (adr-lbl 1 'xsd_b') (stur-x 1 29 -80) (movz 1 0 0) (add-i 9 31 0) (stp-pre 9 31 31 -2) (movz 9 0 0) " ae) esc)
+        (funcall one "realigned-push-static" (cat "(31 4 -64) (15 1 'xsd_b') (20 0) (18 1) (4 1 0) " xn xe) (cat "(add-i 9 31 0) (and-bm 31 9 58 57) (adr-lbl 9 'xsd_b') (stp-pre 9 31 31 -2) (movz 9 0 0) " an ae) "")
+        (funcall one "realigned-pop" (cat "(31 4 -64) (15 1 'xsd_b') (3 4 16 1) (4 1 5) (3 4 0 1) (19 1) (12 4 8) (15 0 'xsd_b') (41 0 1 1) " xe)
+          (cat "(add-i 9 31 0) (and-bm 31 9 58 57) (adr-lbl 1 'xsd_b') (str-x 1 31 16) (movz 1 5 0) (str-x 1 31 0) (ldp-post 1 2 31 2) (adr-lbl 0 'xsd_b') (str-rb 1 0 1 0) " ae) "")
+        (funcall one "realigned-pop-shared-word" (cat "(31 4 -64) (15 1 'xsd_b') (3 4 0 1) (4 1 0) (14 4 5 -64) (19 0) (4 1 42) (3 0 0 1) " xe)
+          (cat "(add-i 9 31 0) (and-bm 31 9 58 57) (adr-lbl 1 'xsd_b') (str-x 1 31 0) (movz 1 0 0) (sub-i 31 29 64) (ldp-post 0 1 31 2) (str-x 31 0 0) " ae) row)
+        ;; A word that passed a static address to C may stay in reach of C, also over a merge and into a leaf that calls C.
+        (funcall two "argument-then-leaf" x0 (cat x1 "(15 0 'xsd_b') (3 4 0 0) (4 0 0) (9 'cn') " xu "(9 'xfn:w') " xe) a0
+          (cat a1 "(adr-lbl 10 'xsd_b') (str-x 10 31 0) (movz 10 0 0) (bl 'cn') " au "(bl 'w') " ae) "")
+        (funcall two "argument-then-leaf-twice" x0 (cat x1 "(15 0 'xsd_b') (3 4 0 0) (4 0 0) (9 'cn') (9 'xfn:w') (15 0 'xsd_b') (3 4 0 0) (4 0 0) (9 'cn') (9 'xfn:w') " xe) a0
+          (cat a1 "(adr-lbl 10 'xsd_b') (str-x 10 31 0) (movz 10 0 0) (bl 'cn') (bl 'w') (adr-lbl 10 'xsd_b') (str-x 10 31 0) (movz 10 0 0) (bl 'cn') (bl 'w') " ae) "")
+        (funcall two "argument-on-one-path" x0 (cat x1 "(28 6 6) (5 'e' 1) (15 0 'xsd_b') (3 4 0 0) (4 0 0) (9 'cn') (0 1) (9 'xfn:w') " xe) a0
+          (cat a1 "(cbz 1 1) (adr-lbl 10 'xsd_b') (str-x 10 31 0) (movz 10 0 0) (bl 'cn') (lbl 1) (bl 'w') " ae) "")
+        (funcall two "argument-realigned-then-leaf" x0 (cat "(31 4 -64) " x1 "(12 4 16) (15 0 'xsd_b') (3 4 0 0) (4 0 0) (9 'cn') " xu "(9 'xfn:w') " xe) a0
+          (cat "(add-i 9 31 0) (and-bm 31 9 58 57) (movz 9 0 0) " a1 "(sub-i 31 31 16) (adr-lbl 10 'xsd_b') (str-x 10 31 0) (movz 10 0 0) (bl 'cn') " au "(bl 'w') " ae) "")
+        ;; Its reload is a static address again, which may not be stored in a frame that C can reach.
+        (funcall one "argument-reloaded" (cat x1 "(15 0 'xsd_b') (3 4 0 0) (4 0 0) (9 'cn') (2 1 4 0) (3 4 8 1) (4 1 0) " x0) (cat a1 "(adr-lbl 10 'xsd_b') (str-x 10 31 0) (movz 10 0 0) (bl 'cn') (ldr-x 1 31 0) (str-x 1 31 8) (movz 1 0 0) " a0) esc)
+        (funcall one "argument-reloaded-then-escaped" (cat "(15 0 'xsd_b') (3 4 0 0) (4 0 0) (9 'cn') (2 1 4 0) (3 4 8 1) (4 1 0) " x1 xe) (cat "(adr-lbl 10 'xsd_b') (str-x 10 31 0) (movz 10 0 0) (bl 'cn') (ldr-x 1 31 0) (str-x 1 31 8) (movz 1 0 0) " a1 ae) esc)
+        (funcall one "argument-changed" (cat x1 "(15 0 'xsd_b') (3 4 0 0) (4 0 0) (9 'cn') (4 1 8) (72 4 0 1) (4 1 0) " x0) (cat a1 "(adr-lbl 10 'xsd_b') (str-x 10 31 0) (movz 10 0 0) (bl 'cn') (add-i 11 31 0) (movz 1 8 0) (ldadd-x 1 1 11) (movz 1 0 0) (movz 11 0 0) " a0) esc)
+        ;; A leaf's own buffer is no way into its caller's frame, whose words hold a static address here.
+        (funcall two "leaf-buffer" (cat "(14 7 5 -32) (9 'c1') " xe) (cat "(15 0 'xsd_b') (3 5 -24 0) (4 0 0) (9 'xfn:w') " xe) (cat "(sub-i 0 29 32) (bl 'c1') " ae)
+          (cat "(adr-lbl 10 'xsd_b') (stur-x 10 29 -24) (movz 10 0 0) (bl 'w') " ae) "")
+        (funcall two "leaf-buffer-and-caller-address" (cat "(9 'c1') " xe) (cat "(15 0 'xsd_b') (3 5 -24 0) (4 0 0) (14 7 5 -24) (9 'xfn:w') " xe) (cat "(bl 'c1') " ae)
+          (cat "(adr-lbl 10 'xsd_b') (stur-x 10 29 -24) (movz 10 0 0) (sub-i 0 29 24) (bl 'w') " ae) "in context call to")
+        ;; A register that the called leaf hands to no C function is not passed, but a leaf that reads it still gets the address.
+        (funcall two "register-left" x0 (cat "(15 7 'xsd_b') (9 'c1') (9 'xfn:w') (4 7 0) " xe) a0 (cat "(adr-lbl 0 'xsd_b') (bl 'c1') (bl 'w') " ae) "")
+        (funcall two "register-read" "(9 'c1') " (cat "(15 7 'xsd_b') (9 'c1') (9 'xfn:w') (4 7 0) " xe) "(bl 'c1') " (cat "(adr-lbl 0 'xsd_b') (bl 'c1') (bl 'w') " ae) row)))))
+
+;; Every row of this file for `xav-extc-run-cases`.
+(def xav-extc-r0-rows () -> list
+  (let ((e (or (xav-cb-claim-sweep) (xav-cp-parse-err) (xav-cp-params-err) (xav-cp-step-err) (xav-cp-call-err) (xav-cp-origin-err))))
+    (if (stringp e) (list (list (cat "cb-claim-sweep " e) "x64" nil (xav-make-rt-tables-opts t) t ""))
+      (append (append (append (xav-cb-claim-rows) (xav-cb-param-rows)) (append (xav-own-rows) (xav-own-alias-rows))) (append (xav-sw-flow-rows) (append (xav-may-write-rows) (append (xav-no-arg-rows) (append (xav-r0-argument-rows)
+        (append (xav-r0-leaf-rows)
+          (xav-list-fold (lambda ((acc list) k) -> list (append (xav-r0-direct-rows k) (append (xav-r0-wrapper-rows k) acc))) nil (xav-r0-no-result)))))))))))

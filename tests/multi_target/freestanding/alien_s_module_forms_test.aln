@@ -1,0 +1,341 @@
+#!/usr/bin/env alien-run
+;;; Pairs of Typed Alien-S module forms (static storage, external objects, pointer tables, C calls, callbacks, over-aligned stack
+;;; buffers, `c-ptr` leaves) in one module: each pair in one leaf and in two leaves, compiled with `--verify-ir`, linked and run on x86-64
+;;; and QEMU AArch64. The callback leaf is never the first leaf of its module, so an address off by the leaf's offset runs other code.
+;;; Then the code relocations of leaf addresses, forged objects that `alien-ir-verify` must reject, and the C signatures it trusts only
+;;; from the command line, and all kinds of imports in one Wasm module. Both sides of every C call are Typed Alien-S, so no C compiler is needed.
+
+(import sh :as sh)
+(import str :as s)
+
+(def- mf-tool ((var str) (path str)) -> str (!fs-ro !exec) (let ((v (sh/getenv var))) (if (and (stringp v) (sh/file-p v)) v path)))
+(def- mf-alien () -> str (!fs-ro !exec) (mf-tool "ALIEN_BIN" "build/alien"))
+(def- mf-irv () -> str (!fs-ro !exec) (mf-tool "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
+(def- mf-pass ((label str)) -> bool !io (progn (print (cat "[PASS] " label)) t))
+
+;; Skips fail when the caller asked for none.
+(def- mf-skip ((why str)) -> bool (!io !fs-ro !exec)
+  (if (equal (sh/getenv "ALIEN_NO_SKIP") "1") (error (cat "[FAIL] skipped: " why)) (progn (print (cat "[SKIP] " why)) t)))
+
+(def- mf-opts () -> (list str) '("-O1" "-O2" "-Os"))
+(def- mf-flags ((tgt str)) -> (list str)
+  (append '("--trap-mode" "inline" "--allow-extern-c" "--allow-static-mut" "--allow-fp-simd") (if (equal tgt "wasm32-none") nil '("--allow-extern-object" "g_obj:64:8:mut:linker"))))
+
+;; Compile `src` in `dir` for `tgt`.
+(def- mf-compile ((dir str) (nm str) (src str) (tgt str) (opt str) (extra (list str))) (!fs !fs-ro !exec)
+  (write-file (cat dir "/" nm ".aln") src)
+  (sys-exec (append (list (mf-alien) "--alien-s" "--file" (cat dir "/" nm ".aln") "--target" tgt opt "--out-obj" (cat dir "/" nm ".o")) (append (mf-flags tgt) extra)) ""))
+(def- mf-msg (r) -> str (cat "rc=" (str (at r 0)) ": " (at r 1) (at r 2)))
+;; Require that `r` succeeded, or failed with `needle` in its output.
+(def- mf-expect ((label str) r needle) -> bool !io
+  (if (if (null needle) (fx= (at r 0) 0) (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) needle)))
+    (mf-pass label) (error (cat "[FAIL] " label (if (null needle) "" (cat " (expected " needle ")")) " " (mf-msg r)))))
+
+(def- mf-map ((f any) (xs list)) -> list (if (null xs) nil (cons (funcall f (car xs)) (mf-map f (cdr xs)))))
+(def- mf-keep ((p any) (xs list)) -> list (cond ((null xs) nil) ((funcall p (car xs)) (cons (car xs) (mf-keep p (cdr xs)))) (t (mf-keep p (cdr xs)))))
+;; Every pair of an element of `xs` and one of `ys`.
+(def- mf-cross ((xs list) (ys list)) -> list (if (null xs) nil (append (mf-map (lambda (y) -> pair (cons (car xs) y)) ys) (mf-cross (cdr xs) ys))))
+;; `mf-expect` for `src` with each `(target . opt)` of `tos`.
+(def- mf-compile-all ((dir str) (label str) (src str) (tos list) (extra (list str)) needle) -> bool (!io !fs !fs-ro !exec)
+  (if (null tos) t
+    (let ((tg (car (car tos))) (o (cdr (car tos))))
+      (mf-expect (cat label " " tg " " o) (mf-compile dir "m" src tg o (if (equal tg "wasm32-none") nil extra)) needle)
+      (mf-compile-all dir label src (cdr tos) extra needle))))
+
+;;; ---- Forms ----
+;;; A form is `(name declarations leaves statements open-parens expression value)`. `open-parens` counts the scopes that `statements` leave
+;;; open, and `value` is what `expression` must give for the input `i`.
+
+(def- mf-leaves () -> str
+  (cat "(def- pad ((x i64)) -> i64 (return (* x 7)))\n(def- lf ((x i64)) -> i64 (return (+ x 11)))\n(def- lf2 ((x i64) (y i64)) -> i64 (return (* x y)))\n"))
+(def- mf-forms () -> list
+  '(("static-buf" "(static-buf sb 64)" "" "(put! sb (bit-and i 63) 9)" 0 "(at sb (bit-and i 63))" "9")
+    ("static-word" "(static-i64 si 5)" "" "(static-set! si (+ i 3))" 0 "(static-get si)" "(+ i 3)")
+    ("extern-object" "(extern-object g_obj u64 :count 8 mut :linker)" "" "(put-u64! g_obj 16 (+ i 1))" 0 "(+ (load-u64 g_obj 16) (load-u64 g_obj 8))" "(+ i 1002)")
+    ("const-ptr-table" "(const-ptr-table pt (null 3))" "" "" 0 "(table-ref pt 1)" "3")
+    ("leaf-ptr-table" "(const-ptr-table pt2 ((leaf-addr lf) 4))" "" "" 0 "(table-ref pt2 1)" "4")
+    ("align-32" "" "" "(alloca-fixed p (array u64 4) :align 32 (ptr-put-u64! p (bit-and i 3) i)" 1 "(ptr-load-u64 p (bit-and i 3))" "i")
+    ("align-64" "" "" "(alloca-fixed p6 (array u64 9) :align 64 (ptr-put-u64! p6 (bit-and i 7) 6)" 1 "(ptr-load-u64 p6 (bit-and i 7))" "6")
+    ("align-32-c" "(extern-c hp ((p (ptr u64 mut))) -> i64 \"hp\")" "" "(alloca-fixed p3 (array u64 4) :align 32 (ptr-put-u64! p3 1 i)" 1 "(+ (hp p3) (ptr-load-u64 p3 1))" "(+ i 1)")
+    ("extern-c" "(extern-c h1 ((a i64)) -> i64 \"h1\")" "" "" 0 "(h1 i)" "(+ (* i 3) 1)")
+    ("extern-c-stack" "(extern-c h9 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (k i64) (l i64)) -> i64 \"h9\")" "" "" 0 "(h9 i 1 2 3 4 5 6 7 8 9)" "(+ i 285)")
+    ("extern-c-fp" "(extern-c hf ((a f64) (b i64)) -> f64 \"hf\")" "" "" 0 "(f64->i64 (hf 2.5 i))" "(+ i 5)")
+    ("extern-c-buf" "(extern-c hb ((s (slice u8)) (p (ptr u64 mut))) -> i64 \"hb\")" "" "(local-buf lb 16) (put! lb 3 7) (alloca-fixed q (array u64 2) (ptr-put-u64! q 1 i)" 1 "(hb lb q)" "(+ i 23)")
+    ("callback" "" "(def app ((g (c-fn ((x i64)) -> i64)) (i i64)) -> i64 (return (call-fn-ptr g i)))" "" 0 "(call-leaf app (leaf-addr lf) i)" "(+ i 11)")
+    ("callback-2" "" "(def app2 ((g (c-fn ((x i64) (y i64)) -> i64)) (i i64)) -> i64 (return (call-fn-ptr g i 5)))" "" 0 "(call-leaf app2 (leaf-addr lf2) i)" "(* i 5)")
+    ("callback-c" "(extern-c hcb ((g (c-fn ((x i64)) -> i64)) (i i64)) -> i64 \"hcb\")" "" "" 0 "(hcb (leaf-addr lf) i)" "(+ i 111)")
+    ("local-buf" "" "" "(local-buf b 32) (put! b (bit-and i 31) 5)" 0 "(at b (bit-and i 31))" "5")
+    ("slot" "(extern-c hs ((p (ptr i64 mut))) -> i64 \"hs\")" "" "(let ((v i64 i))" 1 "(+ (hs (slot-addr v)) v)" "(+ (* i 2) 2)")
+    ("borrowed" "(static-buf sq 24)" "(def- bs ((s (slice u8) :borrowed) (k i64)) -> i64 (return (+ (len s) (at s (bit-and k 7)))))" "(put! sq (bit-and i 7) 2)" 0 "(call-leaf bs sq i)" "26")
+    ("nine-words" "" "(def- mn ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (k i64)) -> i64 (return (+ (+ (+ a b) (+ c d)) (+ (+ e f) (+ (+ g h) k)))))" "" 0 "(call-leaf mn i 1 2 3 4 5 6 7 8)" "(+ i 36)")
+    ("c-ptr" "" "(def- cp ((p c-ptr) (k i64)) -> c-ptr (return (+ p k)))" "" 0 "(call-leaf cp i 8)" "(+ i 8)")
+    ("i32-leaf" "" "(def wa ((x i32) (y u32)) -> i32 (return (- x y)))" "" 0 "(call-leaf wa i 3)" "(- i 3)")
+    ("i32-hidden" "" "(def- hid ((n i64)) -> i32 (let ((x i32 5)) (let* ((x i64 (+ n 4294967296)) (p (stack-ptr i64 mut) (slot-addr x))) (return x))))" "" 0 "(call-leaf hid i)" "i")
+    ("i32-c" "(extern-c h32 ((a i32)) -> i32 \"h32\")\n(extern-c h0 () -> i64 \"h0\")" "(def wc ((x i32) (y u32)) -> i32 (let ((z i64 (h0))) (return (+ (+ (h32 x) y) z))))" "" 0 "(call-leaf wc i 4)" "(+ i 11)")
+    ("callback-void" "(static-i64 sv 0)" "(def vb ((v i32)) -> void (static-set! sv v))\n(def va ((g (c-fn ((v i32)) -> void)) (v i32) (u u32)) -> u32 (call-fn-ptr g v) (return u))" ""
+     0 "(+ (call-leaf va (leaf-addr vb) i 9) (static-get sv))" "(+ i 9)")))
+
+(def- mf-open ((fs list)) -> i64 (if (null fs) 0 (fx+ (nth 4 (car fs)) (mf-open (cdr fs)))))
+(def- mf-close ((n i64)) -> str (if (fx<= n 0) "" (cat ")" (mf-close (fx- n 1)))))
+(def- mf-leaf ((nm str) (fs list) (e str)) -> str
+  (let* ((g (lambda ((k i64)) -> str (string-join (mf-map (lambda (f) -> str (str (nth k f))) fs) " "))) (n (mf-open fs)))
+    (cat "(def " nm " ((i i64)) -> i64 " (funcall g 3) " (return " e ")" (mf-close n) ")\n")))
+;; Module with forms `a` and `b` in one leaf, or in the leaves `fa` and `fb`. `want` gives the value that `f` must return.
+(def- mf-module (a b (same bool)) -> str
+  (cat (nth 1 a) "\n" (nth 1 b) "\n" (mf-leaves) (nth 2 a) "\n" (nth 2 b) "\n"
+    (if same (mf-leaf "f" (list a b) (cat "(+ " (nth 5 a) " " (nth 5 b) ")"))
+      (cat (mf-leaf "fa" (list a) (nth 5 a)) (mf-leaf "fb" (list b) (nth 5 b)) "(def f ((i i64)) -> i64 (return (+ (call-leaf fa i) (call-leaf fb i))))\n"))
+    "(def want ((i i64)) -> i64 (return (+ " (nth 6 a) " " (nth 6 b) ")))\n"))
+
+;;; ---- Live Runs ----
+
+;; C side of the forms, and the entry: the exit status is the number of the first input whose result is wrong, or 0.
+(def- mf-host () -> str
+  (cat "(static-buf g_obj u64 :count 8 :mut :export)\n(def h1 ((a i64)) -> i64 (return (+ (* a 3) 1)))\n"
+       "(def h0 () -> i64 (return 2))\n(def h32 ((a i32)) -> i32 (return (+ a 5)))\n"
+       "(def h9 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (k i64) (l i64)) -> i64\n"
+       "  (return (+ a (+ (+ (+ b (* c 2)) (+ (* d 3) (* e 4))) (+ (+ (* f 5) (* g 6)) (+ (+ (* h 7) (* k 8)) (* l 9)))))))\n"
+       "(def hf ((a f64) (b i64)) -> f64 (return (f64+ (f64* a 2.0) (i64->f64 b))))\n"
+       "(def hb ((s (slice u8)) (p (ptr u64 mut))) -> i64 (return (+ (+ (at s 3) (len s)) (ptr-load-u64 p 1))))\n"
+       "(def hcb ((g (c-fn ((x i64)) -> i64)) (i i64)) -> i64 (return (+ (call-fn-ptr g i) 100)))\n"
+       "(def hp ((p (ptr u64 mut))) -> i64 (if (!= (bit-and (ptr-addr p) 31) 0) (return -1000000)) (ptr-put-u64! p 1 (+ (ptr-load-u64 p 1) 1)) (return (ptr-load-u64 p 0)))\n"
+       "(def hs ((p (ptr i64 mut))) -> i64 (let ((v i64 (ptr-load-i64 p 0))) (ptr-put-i64! p 0 (+ v 2)) (return v)))\n"
+       "(extern-c f ((i i64)) -> i64 \"f\")\n(extern-c want ((i i64)) -> i64 \"want\")\n(const-table inputs (array i64 7) (0 1 5 31 62 1000 -9))\n"
+       "(def mf_entry () -> i64 (let ((k i64 0)) (while (< k 7) (let ((x i64 (table-ref inputs k))) (put-u64! g_obj 8 1001)\n"
+       "  (if (!= (f x) (want x)) (return (linux-syscall @x (+ k 1))))) (set! k (+ k 1))) (return (linux-syscall @x 0))))\n"))
+
+;; A target to run on: `#(target host-target exit-syscall linker command)`.
+(def- mf-runs () -> list (!io !fs-ro !exec)
+  (let* ((lld (sh/which "ld.lld")) (qemu (sh/find-qemu-aarch64)) (m (sys-exec '("uname" "-m") "")) (host (if (fx= (at m 0) 0) (s/trim (at m 1)) "")))
+    (if (not (stringp lld)) (progn (mf-skip "ld.lld not found; live runs") nil)
+      (append (if (equal host "x86_64") (list (vec "x86-64-none" "x86-64-linux" 60 lld nil)) (progn (mf-skip "x86-64 host; live x86-64 runs") nil))
+              (cond ((equal host "aarch64") (list (vec "aarch64-none" "aarch64-linux" 93 lld nil))) ((stringp qemu) (list (vec "aarch64-none" "aarch64-linux" 93 lld (list qemu))))
+                    (t (progn (mf-skip "qemu-aarch64 not found; live AArch64 runs") nil)))))))
+(def- mf-build-host ((dir str) run) -> bool (!io !fs !fs-ro !exec)
+  (mf-expect (cat "host object " (at run 1))
+    (mf-compile dir (cat "host-" (at run 0)) (s/replace-all (mf-host) "@x" (str (at run 2))) (at run 1) "-O2" '("--allow-syscall")) nil))
+;; Compile `src` with `--verify-ir`, link it with the host object of `run` and execute it.
+(def- mf-live ((dir str) (label str) (src str) run (opt str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((c (mf-compile dir "m" src (at run 0) opt '("--verify-ir"))) (exe (cat dir "/m.exe"))
+         (l (if (fx= (at c 0) 0) (sys-exec (list (at run 3) "-e" "mf_entry" "-o" exe (cat dir "/m.o") (cat dir "/host-" (at run 0) ".o")) "") c))
+         (r (if (fx= (at l 0) 0) (sys-exec (append (at run 4) (list exe)) "") l)))
+    (if (fx= (at r 0) 0) t (error (cat "[FAIL] " label " " (at run 0) " " opt " " (mf-msg r) "\n" src)))))
+;; The same for each `(run . opt)` of `ros`.
+(def- mf-live-all ((dir str) (label str) (src str) (ros list)) -> bool (!io !fs !fs-ro !exec)
+  (if (null ros) t (progn (mf-live dir label src (car (car ros)) (cdr (car ros))) (mf-live-all dir label src (cdr ros)))))
+
+;; Report `label` as passed, or as skipped when nothing can run here (`mf-runs` says why).
+(def- mf-live-pass ((ros list) (label str)) -> bool !io (if (null ros) (progn (print (cat "[SKIP] " label ": no target to run on")) t) (mf-pass label)))
+
+(def- mf-callback-p (f) -> bool (s/starts-with (nth 0 f) "callback"))
+;; Run form `a` with every form of `bs`, in one leaf and in two. Callbacks run at every optimization level.
+(def- mf-pair-loop ((dir str) (runs list) a (bs list) (n i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null bs) n
+    (let* ((b (car bs)) (ros (mf-cross runs (if (mf-callback-p b) (mf-opts) '("-O2")))) (label (cat (nth 0 a) " + " (nth 0 b))))
+      (mf-live-all dir (cat label " in one leaf") (mf-module a b t) ros)
+      (mf-live-all dir (cat label " in two leaves") (mf-module a b nil) ros)
+      (mf-pair-loop dir runs a (cdr bs) (fx+ n (fx* 2 (len ros)))))))
+(def- mf-pairs ((dir str) (runs list) (as list) (fs list)) -> bool (!io !fs !fs-ro !exec)
+  (if (null as) t
+    (let* ((a (car as)) (bs (mf-keep (lambda (f) -> bool (not (equal (nth 0 f) (nth 0 a)))) fs)))
+      (mf-live-pass runs (cat (nth 0 a) " with each other form" (if (null runs) "" (cat ": " (str (mf-pair-loop dir runs a bs 0)) " programs"))))
+      (mf-pairs dir runs (cdr as) fs))))
+
+;;; ---- Leaf Addresses in Objects ----
+
+(def- mf-le ((b str) (off i64) (n i64)) -> i64 (if (fx<= n 0) 0 (fx+ (at b off) (fx* 256 (mf-le b (fx+ off 1) (fx- n 1))))))
+(def- mf-poke ((b str) (off i64) (new str)) -> str (cat (sub b 0 off) new (sub b (fx+ off (len new)) (len b))))
+(def- mf-b8 ((v i64)) -> str (cat (bytes-u32 v) (bytes-u32 0)))
+;; File offset of the first section header of ELF object `b` with type `ty`, and that section as `(offset . size)`.
+(def- mf-shdr ((b str) (ty i64) (i i64)) -> i64 (let ((h (fx+ (mf-le b 40 6) (fx* 64 i)))) (if (fx= (mf-le b (fx+ h 4) 4) ty) h (mf-shdr b ty (fx+ i 1)))))
+(def- mf-sec ((b str) (ty i64) (i i64)) -> pair (let ((h (mf-shdr b ty i))) (cons (mf-le b (fx+ h 24) 6) (mf-le b (fx+ h 32) 6))))
+;; `b` with one more code relocation, `r`, at the start or the end of the table.
+(def- mf-add-rela ((b str) (r str) (first bool)) -> str
+  (let* ((h (mf-shdr b 4 0)) (s (mf-sec b 4 0)) (t0 (sub b (car s) (fx+ (car s) (cdr s)))))
+    (cat (mf-poke b (fx+ h 24) (cat (mf-b8 (len b)) (mf-b8 (fx+ (cdr s) 24)))) (if first (cat r t0) (cat t0 r)))))
+;; Index in the symbol table of `b` of the function symbol at code offset `val`.
+(def- mf-func-at ((b str) (val i64) (i i64)) -> i64
+  (let ((p (fx+ (car (mf-sec b 2 0)) (fx* 24 i)))) (if (and (fx= (fxand (at b (fx+ p 4)) 15) 2) (fx= (mf-le b (fx+ p 8) 6) val)) i (mf-func-at b val (fx+ i 1)))))
+;; Offsets of the `n` relocations of type `rt` whose symbol is a function, from `p` on.
+(def- mf-leaf-relas ((b str) (rt i64) (p i64) (n i64)) -> list
+  (if (fx<= n 0) nil
+    (let* ((y (fx+ (car (mf-sec b 2 0)) (fx* 24 (mf-le b (fx+ p 12) 4)))) (r (mf-leaf-relas b rt (fx+ p 24) (fx- n 1))))
+      (if (and (fx= (mf-le b (fx+ p 8) 4) rt) (fx= (fxand (at b (fx+ y 4)) 15) 2)) (cons p r) r))))
+(def- mf-relas ((b str) (rt i64)) -> list (let ((r (mf-sec b 4 0))) (mf-leaf-relas b rt (car r) (/ (cdr r) 24))))
+
+(def- mf-cb-module ((decl str) (use str)) -> str
+  (cat decl "\n" (mf-leaves) "(def apply ((g (c-fn ((x i64)) -> i64)) (i i64)) -> i64 (return (call-fn-ptr g i)))\n"
+       "(def fa ((i i64)) -> i64 (return (+ " use " (+ (call-leaf pad i) (call-leaf apply (leaf-addr lf) i)))))\n"))
+(def- mf-verify ((dir str) (obj str) (tgt str) (args (list str))) (!fs-ro !exec)
+  (sys-exec (append (list (mf-irv) "--target" tgt "--air-file" (cat dir "/m.mir") "--strict-unpriv" "--allow-static-mut" "--allow-fp-simd" "--allow-extern-c" "--obj-file" obj
+                      "--allow-extern-object" "g_obj:64:8:mut:linker") args) ""))
+(def- mf-forge-loop ((dir str) (tgt str) (rows list)) -> bool (!io !fs !fs-ro !exec)
+  (if (null rows) t
+    (let ((r (car rows)))
+      (write-file (cat dir "/forged.o") (nth 1 r))
+      (mf-expect (cat "forged object " (if (null (nth 2 r)) "accepted: " "rejected: ") (nth 0 r)) (mf-verify dir (cat dir "/forged.o") tgt '("--extern-c-fp-args" "@apply=0:0:0")) (nth 2 r))
+      (mf-forge-loop dir tgt (cdr rows)))))
+;; Objects made from `b`, whose relocations at `h` and `l` form the address of the leaf with symbol `lf`: `(label object needle)`.
+(def- mf-forged-rows ((nm str) (b str) (h i64) (l i64) (pad i64) (lf i64)) -> list
+  (let ((both (lambda ((off i64) (v str)) -> str (mf-poke (mf-poke b (fx+ h off) v) (fx+ l off) v))) (not-leaf "does not form the address of a leaf") (other "MIR expects leaf:lf")
+        (y (fx+ (car (mf-sec b 2 0)) 8)) (start "is not at its start") (twice "more than one relocation applies") (none "R_AARCH64_NONE relocation")
+        (rela (lambda ((off i64) (ty i64) (sym i64)) -> str (cat (mf-b8 off) (bytes-u32 ty) (bytes-u32 sym) (mf-b8 0)))) (o (mf-le b h 6)))
+    (list
+      (list (cat nm ", leaf symbol 4 bytes into its leaf") (mf-poke b (fx+ y (fx* 24 lf)) (mf-b8 36)) start)
+      (list (cat nm ", first leaf symbol 4 bytes into its leaf") (mf-poke b (fx+ y (fx* 24 pad)) (mf-b8 4)) start)
+      (list (cat nm ", leaf symbol in the leaf before") (mf-poke b (fx+ y (fx* 24 lf)) (mf-b8 24)) start)
+      (list (cat nm ", empty relocation at the leaf address") (mf-add-rela b (funcall rela o 0 0) nil) none)
+      (list (cat nm ", call relocation after the leaf address") (mf-add-rela b (funcall rela o 283 pad) nil) twice)
+      (list (cat nm ", call relocation before the leaf address") (mf-add-rela b (funcall rela o 283 pad) t) "is not a CALL26/JUMP26 branch")
+      (list (cat nm ", call relocation on the low half") (mf-add-rela b (funcall rela (mf-le b l 6) 283 pad) nil) twice)
+      (list (cat nm ", empty relocation against a leaf") (mf-add-rela b (funcall rela o 0 pad) nil) none)
+      (list (cat nm ", call relocation across the leaf address") (mf-add-rela b (funcall rela (fx+ o 2) 283 pad) nil) twice)
+      (list (cat nm ", leaf offset as addend") (funcall both 16 (mf-b8 32)) not-leaf)
+      (list (cat nm ", addend 4 in one half") (mf-poke b (fx+ l 16) (mf-b8 4)) not-leaf)
+      (list (cat nm ", other leaf") (funcall both 12 (bytes-u32 pad)) other)
+      (list (cat nm ", other leaf in one half") (mf-poke b (fx+ l 12) (bytes-u32 pad)) "lacks a matching LO relocation")
+      (list (cat nm ", section symbol without offset") (funcall both 12 (bytes-u32 1)) other)
+      (list (cat nm ", section symbol inside a leaf") (funcall both 12 (cat (bytes-u32 1) (mf-b8 36))) not-leaf)
+      (list (cat nm ", leaf symbols swapped") (mf-poke (mf-poke b (fx+ y (fx* 24 pad)) (mf-b8 32)) (fx+ y (fx* 24 lf)) (mf-b8 0)) start))))
+(def- mf-names-p ((b str) (p i64) (lf i64)) -> bool (and (fx= (mf-le b (fx+ p 12) 4) lf) (fx= (mf-le b (fx+ p 16) 6) 0)))
+;; Both relocations of the address of `lf` name its own symbol with addend 0, and no other target passes the verifier.
+(def- mf-leaf-reloc ((dir str) (nm str) (decl str) (use str)) -> bool (!io !fs !fs-ro !exec)
+  (mf-expect (cat "callback after another leaf with " nm) (mf-compile dir "m" (mf-cb-module decl use) "aarch64-none" "-O2" (list "--verify-ir" "--emit-mir" (cat dir "/m.mir"))) nil)
+  (let* ((b (read-file (cat dir "/m.o"))) (hi (mf-relas b 275)) (lo (mf-relas b 277)) (lf (mf-func-at b 32 0)))
+    (if (and (fx= (len hi) 1) (fx= (len lo) 1) (mf-names-p b (car hi) lf) (mf-names-p b (car lo) lf)) (mf-pass (cat "leaf address relocations with " nm))
+      (error (cat "[FAIL] leaf address relocations with " nm)))
+    (mf-forge-loop dir "aarch64-none" (mf-forged-rows nm b (car hi) (car lo) (mf-func-at b 0 0) lf))))
+;; The same checks of leaf starts and extra relocations in a Mach-O object: its first section is the code, and its symbol table comes second.
+(def- mf-macho-sym-at ((b str) (st i64) (val i64) (i i64)) -> i64
+  (let ((p (fx+ (mf-le b (fx+ st 8) 4) (fx* 16 i)))) (if (and (fx= (at b (fx+ p 5)) 1) (fx= (mf-le b (fx+ p 8) 6) val)) i (mf-macho-sym-at b st val (fx+ i 1)))))
+(def- mf-symtab-cmd ((b str) (p i64)) -> i64 (if (fx= (mf-le b p 4) 2) p (mf-symtab-cmd b (fx+ p (mf-le b (fx+ p 4) 4)))))
+;; Address of the first page relocation in the `n` entries from `p` on whose symbol has index `lf`.
+(def- mf-macho-page ((b str) (p i64) (n i64) (lf i64)) -> i64
+  (cond ((fx<= n 0) (error "[FAIL] no Mach-O leaf address")) ((and (fx= (mf-le b (fx+ p 4) 3) lf) (fx= (fxshr (at b (fx+ p 7)) 4) 3)) (mf-le b p 4)) (t (mf-macho-page b (fx+ p 8) (fx- n 1) lf))))
+(def- mf-macho ((dir str) (decl str) (use str)) -> bool (!io !fs !fs-ro !exec)
+  (mf-expect "callback after another leaf, Mach-O" (mf-compile dir "m" (mf-cb-module decl use) "aarch64-apple-none" "-O2" (list "--verify-ir" "--emit-mir" (cat dir "/m.mir"))) nil)
+  (let* ((b (read-file (cat dir "/m.o"))) (st (mf-symtab-cmd b 32)) (ro (mf-le b 160 4)) (n (mf-le b 164 4)) (lf (mf-macho-sym-at b st 32 0)) (pad (mf-macho-sym-at b st 0 0)) (o (mf-macho-page b ro n lf))
+         (val (lambda ((i i64)) -> i64 (fx+ (mf-le b (fx+ st 8) 4) (fx+ 8 (fx* 16 i))))) (t0 (sub b ro (fx+ ro (fx* 8 n)))) (twice "more than one relocation applies") (no-bl "is not at a BL or B with a zero field")
+         ;; A `BRANCH26` relocation at `off` against `pad`.
+         (br (lambda ((off i64)) -> str (cat (bytes-u32 off) (sub (bytes-u32 pad) 0 3) (sub (bytes-u32 45) 0 1)))) (add (lambda ((t1 str)) -> str (cat (mf-poke b 160 (cat (bytes-u32 (len b)) (bytes-u32 (fx+ n 1)))) t1))))
+    (mf-forge-loop dir "aarch64-apple-none"
+      (list (list "Mach-O, unchanged" b nil)
+            (list "Mach-O, leaf symbol 4 bytes into its leaf" (mf-poke b (funcall val lf) (mf-b8 36)) "is not at its start")
+            (list "Mach-O, first leaf symbol 4 bytes into its leaf" (mf-poke b (funcall val pad) (mf-b8 4)) "is not at its start")
+            (list "Mach-O, call relocation elsewhere" (funcall add (cat t0 (funcall br 8))) no-bl)
+            (list "Mach-O, call relocation after the leaf address" (funcall add (cat t0 (funcall br o))) twice)
+            (list "Mach-O, call relocation before the leaf address" (funcall add (cat (funcall br o) t0)) no-bl)
+            (list "Mach-O, call relocation on the low half" (funcall add (cat t0 (funcall br (fx+ o 4)))) twice)))))
+(def- mf-leaf-addrs ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((sb "(static-buf sb 64)") (ub "(at sb (bit-and i 63))") (px '("--verify-ir" "--sym-prefix" "px_"))
+        (tos (mf-cross '("aarch64-apple-none" "aarch64-apple-darwin" "x86-64-none" "aarch64-none") (mf-opts))))
+    (mf-leaf-reloc dir "static-buf" sb ub)
+    (mf-leaf-reloc dir "extern-object" "(extern-object g_obj u64 :count 8 mut :linker)" "(load-u64 g_obj 8)")
+    (mf-leaf-reloc dir "const-ptr-table" "(const-ptr-table pt (null 3))" "(table-ref pt 1)")
+    (mf-macho dir sb ub)
+    (mf-compile-all dir "callback after another leaf with static-buf" (mf-cb-module sb ub) tos px nil)
+    (mf-compile-all dir "callback after another leaf" (mf-cb-module "" "i") tos px nil)))
+
+;;; ---- C Signatures ----
+
+;; A register that C does not read may hold a table address. The verifier learns the argument count from the command line alone.
+(def- mf-sig-loop ((dir str) (tgt str) (rows list)) -> bool (!io !fs !fs-ro !exec)
+  (if (null rows) t
+    (let ((r (car rows)))
+      (mf-expect (cat tgt ": " (nth 0 r)) (mf-verify dir (cat dir "/m.o") tgt (list "--extern-c-scalar" "h" "--extern-c-fp-args" (nth 1 r))) (nth 2 r))
+      (mf-sig-loop dir tgt (cdr rows)))))
+(def- mf-signatures ((dir str) (tgt str)) -> bool (!io !fs !fs-ro !exec)
+  (mf-compile-all dir "extern-c call beside a pointer table" "(const-ptr-table pt (null 3))\n(extern-c h ((a i64)) -> i64 \"h\")\n(def f ((i i64)) -> i64 (return (+ (h i) (table-ref pt 1))))\n"
+    (mf-cross (list tgt) (mf-opts)) (list "--verify-ir" "--emit-mir" (cat dir "/m.mir")) nil)
+  (mf-sig-loop dir tgt
+    (list '("one argument register" "h=0:0:1:i" nil) (list "six argument registers" "h=0:0:6" (if (equal tgt "x86-64-none") "disagrees with --extern-c-fp-args" "passed to")) '("no register count" "h=0:0" "passed to")
+          '("no signature" "g=0:0:1" "passed to") '("malformed register count" "h=0:0:9" "invalid --extern-c-fp-args") '("leading zero" "h=0:0:01" "invalid --extern-c-fp-args")
+          '("callback parameter of an undeclared leaf" "h=0:0:1:i,@f#0=0:3:0" "@f#0 needs an entry @f= as well")
+          '("callback parameter that its leaf does not declare" "h=0:0:1:i,@f#0=0:3:0,@f=0:2:0" "@f#0 contradicts @f=")))
+  ;; The register mask that the dump declares for `h` must be the one of its command-line signature.
+  (let* ((mir (cat dir "/m.mir")) (d (read-file mir)) (m (if (equal tgt "x86-64-none") "128" "1")) (forged (s/replace-all d (cat "(\"h\" " m) "(\"h\" 0")))
+    (if (equal d forged) (error "[FAIL] no register mask of h in the dump") nil)
+    (write-file mir forged)
+    (mf-sig-loop dir tgt (list '("forged register mask" "h=0:0:1" "disagrees with --extern-c-fp-args")))))
+
+;;; ---- `c-ptr` ----
+
+(def- mf-cptr-rows () -> list
+  '(("integer result" nil "(def f ((x i64)) -> c-ptr (return (+ x 8)))")
+    ("zero result" nil "(def f ((p c-ptr)) -> c-ptr (return 0))")
+    ("read-only pointer result" nil "(def f ((p (ptr u64))) -> c-ptr (return p))")
+    ("pointer result" nil "(def f ((p (ptr u64 mut))) -> c-ptr (return p))")
+    ("address result" nil "(def f ((p (ptr u64))) -> c-ptr (return (ptr-addr p)))")
+    ("arithmetic on a parameter" nil "(def f ((p c-ptr) (n i64)) -> i64 (return (bit-and (+ p n) -16)))")
+    ("integer argument" nil "(def- g ((p c-ptr) (n i64)) -> i64 (return (+ p n)))\n(def f ((x i64)) -> i64 (return (call-leaf g x (call-leaf g 0 5))))")
+    ("same address twice" nil "(def- g ((p c-ptr) (q c-ptr)) -> i64 (return (- p q)))\n(def f ((p c-ptr)) -> i64 (return (call-leaf g p p)))")
+    ("mixed branches" nil "(def f ((p c-ptr) (n i64)) -> c-ptr (return (if (= n 0) p (+ p n))))")
+    ("local" nil "(def- g ((x i64)) -> c-ptr (return x))\n(def f ((x i64)) -> i64 (let ((p c-ptr (call-leaf g x))) (if (= p -1) (return 0)) (set! p (+ p 8)) (return p)))")
+    ("result beside a static" nil "(static-i64 w 0)\n(def f ((x i64)) -> c-ptr (static-set! w x) (return x))")
+    ("pointer result beside a static" nil "(static-i64 w 0)\n(def f ((p (ptr u64 mut))) -> (ptr u64 mut) (static-set! w 1) (return p))")
+    ("stack buffer result" "cannot escape" "(def f () -> c-ptr (alloca-fixed p (array u64 2) (return p)))")
+    ("borrowed result" "cannot return :borrowed pointer" "(def f ((p (ptr u64) :borrowed)) -> c-ptr (return p))")
+    ("float result" "type mismatch" "(def f ((x f64)) -> c-ptr (return x))")
+    ("other pointer arithmetic" "a pointer isn't a scalar" "(def f ((p (ptr u64))) -> i64 (return (+ p 8)))")
+    ("integer for another pointer" "type mismatch" "(def- g ((p (ptr u64))) -> i64 (return (ptr-load-u64 p 0)))\n(def f ((x i64)) -> i64 (return (call-leaf g x)))")))
+(def- mf-cptr-loop ((dir str) (rows list)) -> bool (!io !fs !fs-ro !exec)
+  (if (null rows) t
+    (let ((r (car rows)))
+      (mf-compile-all dir (cat "c-ptr " (nth 0 r)) (nth 2 r) (mf-cross '("x86-64-none" "aarch64-none" "aarch64-apple-none" "wasm32-none") '("-O2")) '("--verify-ir") (nth 1 r))
+      (mf-cptr-loop dir (cdr rows)))))
+
+;;; ---- Indexed Buffers in Over-Aligned Frames ----
+
+;; After a call the leaf addresses its lowest buffer from the stack pointer, with the index in a register.
+(def- mf-indexed () -> list
+  (list (cat "(extern-c hp ((p (ptr u64 mut))) -> i64 \"hp\")\n(def f ((i i64)) -> i64 (local-buf b 128) (alloca-fixed p (array u64 8) :align 32 (put! b (bit-and i 127) 9) (ptr-put-u64! p (bit-and i 7) 4)\n"
+             "  (let ((t0 i64 (hp p))) (if (= (bit-and i 7) 1) (ptr-put-u64! p 1 4)) (return (+ (at b (bit-and i 127)) (ptr-load-u64 p (bit-and i 7)))))))\n(def want ((i i64)) -> i64 (return 13))\n")
+        (cat "(extern-c hp ((p (ptr u64 mut))) -> i64 \"hp\")\n(def f ((i i64)) -> i64 (let ((s i64 0)) (alloca-fixed p (array u64 4) :align 64 (progn (local-buf b 32) (local-buf c 8)\n"
+             "  (put! b (bit-and i 31) 3) (put! c (bit-and i 7) 2) (hp p) (set! s (+ s (at b (bit-and i 31)))) (hp p) (set! s (+ s (at c (bit-and i 7)))) (hp p) (return (+ s (ptr-load-u64 p 1)))))))\n"
+             "(def want ((i i64)) -> i64 (return 8))\n")))
+
+(def- mf-indexed-loop ((dir str) (srcs (list str)) (ros list)) -> bool (!io !fs !fs-ro !exec)
+  (if (null srcs) (mf-live-pass ros "indexed buffers in over-aligned frames") (progn (mf-live-all dir "indexed buffer" (car srcs) ros) (mf-indexed-loop dir (cdr srcs) ros))))
+(def- mf-build-hosts ((dir str) (runs list)) -> bool (!io !fs !fs-ro !exec) (if (null runs) t (progn (mf-build-host dir (car runs)) (mf-build-hosts dir (cdr runs)))))
+;;; ---- Imports of a Wasm Module ----
+
+;; Host imports of named modules, C functions, the function table and the stack pointer share the import and symbol index spaces.
+(def- mf-wasm-src () -> str
+  (cat "(extern-leaf now ((x i32)) -> i32 :module \"host\")\n(extern-leaf log \"put\" ((x i32) (y i64)) -> void :module \"a.b\")\n(extern-leaf unused () -> i64 :module \"host\")\n"
+       "(extern-c cf ((p (ptr u8 mut)) (y i64)) -> i32 \"c_f\")\n(extern-c cv ((x i32)) -> void \"c_v\")\n(def cb ((x i32)) -> i32 (return (+ x 1)))\n"
+       "(def f ((g (c-fn ((x i32)) -> i32)) (x i32)) -> i32 (local-buf b 32) (put! b 2 7) (call-leaf log x 5) (cv x)\n"
+       "  (let ((r i64 (+ (call-leaf now x) (cf b 7)))) (return (+ (+ r (at b 2)) (call-fn-ptr g x)))))\n(def run ((x i32)) -> i32 (return (call-leaf f (leaf-addr cb) x)))\n"))
+(def- mf-wasm-js () -> str
+  (cat "const fs=require('fs');const log=[];let m;const w=(b,p)=>{new Uint8Array(m.exports.memory.buffer)[p+2]+=1;return Number(b)};\n"
+       "const imp={host:{now:x=>x*2},'a.b':{put:(x,y)=>{log.push('put',x,Number(y))}},env:{c_f:(p,y)=>w(y,p),c_v:x=>{log.push('cv',x)},oob:()=>{throw 1}}};\n"
+       "m=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),imp);console.log(m.exports.run(-9)+' '+log.join(' '));\n"))
+(def- mf-wasm-imports ((dir str) (opts (list str))) -> bool (!io !fs !fs-ro !exec)
+  (if (null opts) t
+    (let* ((o (car opts)) (ex '("--verify-ir" "--allow-wasm-import" "host.now:i32->i32,a.b.put:i32,i64->")) (wld (sh/which "wasm-ld")) (node (sh/which "node")) (exe (cat dir "/m.wasm")))
+      (mf-expect (cat "host imports, C functions and a callback in one Wasm module " o) (mf-compile dir "m" (mf-wasm-src) "wasm32-none" o ex) nil)
+      (if (not (and (stringp wld) (stringp node))) (mf-skip "wasm-ld or node not found; live Wasm imports")
+        (let ((l (sys-exec (list wld "--no-entry" "--export=run" "--allow-undefined" "-o" exe (cat dir "/m.o")) "")))
+          (write-file (cat dir "/m.js") (mf-wasm-js))
+          (let ((r (if (fx= (at l 0) 0) (sys-exec (list node (cat dir "/m.js") exe) "") l)))
+            ;; run(-9) = now(-9) + c_f(b, 7) + b[2] + cb(-9), where C has added 1 to b[2].
+            (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "-11 put -9 5 cv -9")) (mf-pass (cat "live Wasm imports " o)) (error (cat "[FAIL] live Wasm imports " o " " (mf-msg r)))))))
+      (mf-wasm-imports dir (cdr opts)))))
+
+;; Forms that change how the module or its frames are laid out: each is paired with every other form.
+(def- mf-layout-p (f) -> bool
+  (or (s/starts-with (nth 0 f) "static-") (s/starts-with (nth 0 f) "align-") (equal (nth 0 f) "extern-object") (equal (nth 0 f) "const-ptr-table")))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-s-module-forms"
+    (lambda ((dir str))
+      (let ((runs (mf-runs)) (fs (mf-forms)))
+        (mf-leaf-addrs dir)
+        (mf-signatures dir "x86-64-none")
+        (mf-signatures dir "aarch64-none")
+        (mf-cptr-loop dir (mf-cptr-rows))
+        (mf-wasm-imports dir (mf-opts))
+        (mf-build-hosts dir runs)
+        (mf-indexed-loop dir (mf-indexed) (mf-cross runs (mf-opts)))
+        (mf-pairs dir runs (mf-keep mf-layout-p fs) fs)
+        (print (if (null runs) "alien_s_module_forms_test CHECKS PASSED, live runs SKIPPED" "ALL alien_s_module_forms_test CHECKS PASSED"))
+        0))))

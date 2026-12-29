@@ -150,11 +150,11 @@
 ;;;   5 ptr-tables-list 6 ext-objs-list 7 slice-params-map 8 mir-cnt8-map 9 mir-seq8-list
 ;;;   10 fn-kind-map (`leaf`/`isr`) 11 `--sym-prefix` of the staged object's leaf symbols
 
-;; Strip optional trailing `(s3-8a-meta ...)` from dump root `form`, returning `(cons core-form raw-meta-list-or-nil)`.
+;; Strip optional trailing `(s3-8a-meta ...)`, and a `(raw-pointer-ops)` note after it, from dump root `form`, returning `(cons core-form raw-meta-list-or-nil)`.
 (def xav-arr-split-meta ((form any)) -> (pair any any)
   (if (not (and (pairp form) (xav-arr-plist-p form)))
     (cons form nil)
-    (let ((rv (reverse form)))
+    (let ((rv (reverse (xav-dump-strip-ptr-ops form))))
       (if (and (pairp (car rv)) (symbolp (car (car rv))) (equal (str (car (car rv))) "s3-8a-meta"))
         (cons (reverse (cdr rv)) (if (null (cdr (car rv))) (list 'empty) (cdr (car rv))))
         (cons form nil)))))
@@ -636,14 +636,14 @@
              (if (not (equal (at res 1) "")) (cons (at res 1) (car r)) (xav-arr-verify-fns (cdr order) fm m hdrs (car r) (put lbls fn (xas-leaks-label-p res))))))))))
 (def- xav-arr-fent-map ((fents list) (m map)) -> map (if (null fents) m (xav-arr-fent-map (cdr fents) (put m (str (nth 0 (car fents))) (car fents)))))
 ;; Verify the functions `fents` with headers `hdrs`; returns the first error and the memo, which names every analyzed function.
-(def xav-arr-verify-mod ((fents list) (x64 bool) (meta vec) (sd-rows map) (ext-m any) (hdrs map)) -> (pair str map)
+(def xav-arr-verify-mod ((fents list) (x64 bool) (meta vec) (sd-rows map) (ext-m any) (hdrs map) (xs any)) -> (pair str map)
   (let ((fm (xav-arr-fent-map fents (map))) (o (xav-sd-call-order-pub fents x64)))
-    (xav-arr-verify-fns (if (null o) (map-keys fm) o) fm (xas-module fents x64 meta sd-rows ext-m hdrs) hdrs (map) (map))))
+    (xav-arr-verify-fns (if (null o) (map-keys fm) o) fm (xas-module fents x64 meta sd-rows ext-m hdrs xs) hdrs (map) (map))))
 ;; Verify all functions of the dump; returns the `xav-arr-check-fents` vector with the first error in slot 3.
-(def- xav-arr-verify-fents ((fents list) (x64 bool) (meta vec) (sd-rows map) (ext-m any)) -> vec
+(def- xav-arr-verify-fents ((fents list) (x64 bool) (meta vec) (sd-rows map) (ext-m any) (xs any)) -> vec
   (let ((c (xav-arr-check-fents fents x64 meta (map) (map) (map) nil nil)))
     (if (or (not (equal (at c 3) "")) (not (xav-arr-any-8a-p fents x64 meta))) c
-      (vec (at c 0) (at c 1) (at c 2) (car (xav-arr-verify-mod fents x64 meta sd-rows ext-m (at c 5))) (at c 4) (at c 5)))))
+      (vec (at c 0) (at c 1) (at c 2) (car (xav-arr-verify-mod fents x64 meta sd-rows ext-m (at c 5) xs)) (at c 4) (at c 5)))))
 
 ;;; ============================================================================
 ;;; 4. Staged ELF64 Object Audit (A4 Payload + Relocs & A5 `.rela.text` + `xa_dsig_*`)
@@ -989,8 +989,8 @@
     (t (xav-arr-any-8a-p (cdr fents) x64 meta))))
 
 ;; Audit optional `(s3-8a-meta ...)` + MIR functions (including per-function `(s3-8a-pp ...)` header consistency).
-;; Returns `(vec new-core-form meta-or-nil err-str)`.
-(def xav-arr-audit-mir ((core any) (raw-meta any) (x64 bool) (sdf vec) (ext-m any) (sd-rows map)) -> vec
+;; `xs` holds the `extern-c` and callback signatures of the command line. Returns `(vec new-core-form meta-or-nil err-str)`.
+(def xav-arr-audit-mir ((core any) (raw-meta any) (x64 bool) (sdf vec) (ext-m any) (sd-rows map) (xs any)) -> vec
   (let* ((strict-p (at sdf 0)) (fs-p (at sdf 4))
          (allow-eo (if (fx> (vec-len sdf) 8) (at sdf 8) nil)))
     (cond
@@ -998,7 +998,7 @@
        (vec nil nil "s3-8a-meta requires --strict-unpriv"))
       ((null raw-meta)
        (let* ((empty-m (vec (map) (map) (map) (map) (map) nil nil (map) (map) nil))
-              (fr (xav-arr-verify-fents (nth 4 core) x64 empty-m sd-rows ext-m)))
+              (fr (xav-arr-verify-fents (nth 4 core) x64 empty-m sd-rows ext-m xs)))
          (if (not (equal (at fr 3) "")) (vec nil nil (at fr 3)) (vec core nil ""))))
       (t
        (let ((pm (xav-arr-parse-meta-loop raw-meta fs-p (if (mapp allow-eo) allow-eo (map)) ext-m
@@ -1006,7 +1006,7 @@
          (if (null (car pm))
            (vec nil nil (cdr pm))
            (let* ((meta0 (car pm))
-                  (fr (xav-arr-verify-fents (nth 4 core) x64 meta0 sd-rows ext-m)))
+                  (fr (xav-arr-verify-fents (nth 4 core) x64 meta0 sd-rows ext-m xs)))
              (if (not (equal (at fr 3) ""))
                (vec nil nil (at fr 3))
                (let ((meta1 (vec (at meta0 0) (at meta0 1) (at meta0 2) (at meta0 3) (at meta0 4)

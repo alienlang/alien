@@ -195,6 +195,7 @@
     (let* ((op (car ins)) (pm (fxand s 65535)) (need (xav-amir-fpx-need ins)) (tg (xav-y-tgt ins)))
       (cond
         ((fx= op 0) s)
+        ((fx= op 59) (let ((e (xav-y-leave-err s nil "calls a callback"))) (if (null e) (xav-y-all-hi) e)))
         ((not (null tg))
          (if (and (not (fx= op 9)) (has l2i (xav-lbl-key tg))) s
            (let ((e (xav-y-leave-err s (xav-trap-label-p tg) (if (fx= op 9) "calls baseline code" "jumps out of the leaf"))))
@@ -226,14 +227,15 @@
           (if (fx= new old) (cons m wl) (cons (put m i new) (cons i wl))))))))
 
 ;; Worklist of the forward may-analysis over `iv[0..n)`; returns `(states . err)`, where `states` has a key for every
-;; reachable instruction. These dumps have no indirect jumps, so the direct branches are the whole control flow.
+;; reachable instruction. An indirect jump fails and a callback (op 59) returns here, so the direct branches are the whole
+;; control flow.
 (def- xav-y-flow ((iv vec) (n i64) (l2i map) (fn str) (m map) (wl list)) -> (pair map (? str))
   (if (null wl) (cons m nil)
     (let* ((i (car wl)) (ins (at iv i)) (op (car ins))
            (r (xav-y-step ins (get m i) l2i (xav-y-pin-p iv i))))
       (cond
         ((stringp r) (cons m (cat fn "@" (str i) ": " r)))
-        ((or (fx= op 59) (fx= op 60)) (cons m (cat fn "@" (str i) ": indirect control flow in a leaf with 256-bit SIMD")))
+        ((fx= op 60) (cons m (cat fn "@" (str i) ": indirect control flow in a leaf with 256-bit SIMD")))
         (t
         (let* ((tgt (if (fx= op 9) nil (xav-y-tgt ins)))
                (ti (if (null tgt) -1 (get-or l2i (xav-lbl-key tgt) -1)))

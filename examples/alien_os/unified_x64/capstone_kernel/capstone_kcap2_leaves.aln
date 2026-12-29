@@ -975,7 +975,7 @@
        (let* ((so i64 65544) (n1 i64 (load-u64 aosu1 (+ so 24)))
               (fs0 i64 (load-u64 aosu1 (+ so 32))) (rem1 i64 (load-u64 aosu1 (+ so 40)))
               (flen i64 (load-u64 aosu1 (+ so 56))) (spref i64 0) (i i64 0))
-         (if (or (< fs0 0) (> (+ 12 fs0) 512) (> (+ fs0 rem1) 65540)) (return -1))
+         (if (or (< fs0 0) (> fs0 500) (> rem1 65540) (> (+ fs0 rem1) 65540)) (return -1))
          (while (< i fs0) (put! aosu1 i (at sec0 (+ 12 i))) (set! i (+ i 1)))
          (if (> rem1 0)
            (progn

@@ -110,9 +110,16 @@
 ;; Maximum unsigned value for width 1/2/4, or -1 for u64.
 (def xa-fs-at-vmax (w) (cond ((fx= w 1) 255) ((fx= w 2) 65535) ((fx= w 4) 4294967295) (t -1)))
 
+;; `env` for an atomic on `nm`: a `:borrowed` parameter has no known extent, so its atomics are checked like those of any
+;; pointer parameter.
+(def xa-fs-at-ptr-env (nm env)
+  (let ((b (xa-air-rt-s-binding nm env)))
+    (if (and (pairp b) (eq (car b) 'stack-ptr) (< (nth 5 b) 0)) (xa-sb-put (xa-air-rt-s-name nm) (cons 'ptr (cdr b)) env) env)))
+
 ;; Expand a Typed Alien-S `(atomic-load|store|cas|xchg|xadd|fetch-or|fetch-and ... [:order])` form.
-(def xa-fs-at-expand-form (x env fs stmt-p)
-  (let* ((op (car x)) (info (xa-fs-at-info op)) (n (xa-list-len x))
+(def xa-fs-at-expand-form (x env0 fs stmt-p)
+  (let* ((env (xa-fs-at-ptr-env (nth 1 x) env0))
+         (op (car x)) (info (xa-fs-at-info op)) (n (xa-list-len x))
          (w (nth 0 info)) (kind (nth 1 info)) (is-ld (nth 2 info)) (ba (nth 4 info))
          (_ar (if (or (fx= n ba) (fx= n (fx+ ba 1))) t
                 (error (cat "Alien-S: wrong operand count for " (symbol-to-string op)))))
@@ -129,7 +136,7 @@
              (_ew (xa-air-rt-s-ptr-check-elem pb (xa-fs-at-ptr-elem w) op))
              (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
              (ptag (list w ord tsan-p))
-             (bargs (list ptag (nth 1 pb) (nth 3 pb) idx)))
+             (bargs (list ptag (xa-air-rt-s-ptr-base-ast pb) (nth 3 pb) idx)))
         (cond
           (is-ld (cons 'xa-s-ptr-atomic-load bargs))
           ((eq kind 'store) (cons 'xa-s-ptr-atomic-store (append bargs (list (xa-air-rt-s-expr (nth 3 x) 'i64 env fs)))))
@@ -429,16 +436,16 @@
   (let ((a0 (cons al (cons subop (cons 254 acc)))))
     (if (pairp mspec) (cons mspec a0) (xa-obj-wasm-uleb mspec a0))))
 
-;; Build `target_features` payload (`+mutable-globals`, `+sign-ext`, optional `+simd128`, optional `+relaxed-simd`, optional `+multivalue`, optional `+bulk-memory` + `+atomics`).
-(def xa-fs-wasm-tf-rev (has-simd has-mv has-atomics)
-  (let* ((cnt (fx+ 2 (fx+ (cond ((eq has-simd 'relaxed) 2) (has-simd 1) (t 0)) (fx+ (if has-mv 1 0) (if has-atomics 2 0)))))
+;; Build `target_features` payload (`+mutable-globals`, `+sign-ext`, optional `+simd128`, optional `+relaxed-simd`, optional `+multivalue`,
+;; optional `+bulk-memory` + `+atomics`, optional `+reference-types`).
+(def xa-fs-wasm-tf-rev (has-simd has-mv has-atomics has-tbl)
+  (let* ((cnt (fx+ (if has-tbl 3 2) (fx+ (cond ((eq has-simd 'relaxed) 2) (has-simd 1) (t 0)) (fx+ (if has-mv 1 0) (if has-atomics 2 0)))))
          (r0 (xa-fs-wasm-name-pub "sign-ext" (cons 43 (xa-fs-wasm-name-pub "mutable-globals" (cons 43 (xa-obj-wasm-uleb cnt nil))))))
          (r1s (if has-simd (xa-fs-wasm-name-pub "simd128" (cons 43 r0)) r0))
          (r1 (if (eq has-simd 'relaxed) (xa-fs-wasm-name-pub "relaxed-simd" (cons 43 r1s)) r1s))
-         (r2 (if has-mv (xa-fs-wasm-name-pub "multivalue" (cons 43 r1)) r1)))
-    (if has-atomics
-      (xa-fs-wasm-name-pub "atomics" (cons 43 (xa-fs-wasm-name-pub "bulk-memory" (cons 43 r2))))
-      r2)))
+         (r2 (if has-mv (xa-fs-wasm-name-pub "multivalue" (cons 43 r1)) r1))
+         (r3 (if has-atomics (xa-fs-wasm-name-pub "atomics" (cons 43 (xa-fs-wasm-name-pub "bulk-memory" (cons 43 r2)))) r2)))
+    (if has-tbl (xa-fs-wasm-name-pub "reference-types" (cons 43 r3)) r3)))
 
 ;; Emit a freestanding Wasm32 atomic load (`l.load.acq` / `l.load.sc`), non-shared or `0xFE` under `--allow-wasm-atomics`.
 (def xa-fs-wasm-emit-aload (args d0 dt fx acc)
@@ -556,17 +563,6 @@
 (def xa-fs-tsan-collect-exts (prepped is-x64 tsan-p)
   (if (not tsan-p) nil (xa-fs-tsan-collect-loop prepped is-x64 (map) nil)))
 
-;; Collect deduplicated `__tsan_atomic*` symbol names referenced by `r4s` (optionally with `pfx`, e.g. `"_"` for Mach-O).
-(def- xa-fs-r4-tsan-loop (r4s pfx seen acc)
-  (if (null r4s) (reverse acc)
-    (let ((sym (nth 2 (car r4s))))
-      (if (and (stringp sym) (xa-fs-tsan-sym-p sym) (not (has seen sym)))
-        (xa-fs-r4-tsan-loop (cdr r4s) pfx (put seen sym t) (cons (cat pfx sym) acc))
-        (xa-fs-r4-tsan-loop (cdr r4s) pfx seen acc)))))
-
-;; Raw `__tsan_atomic*` symbol names referenced in `r4s`.
-(def xa-fs-macho-r4-tsan-syms (r4s seen acc) (xa-fs-r4-tsan-loop r4s "" seen acc))
-
 ;; Insert every string in `xs` into HAMT set `m`.
 (def- xa-fs-str-set (xs m) (if (null xs) m (xa-fs-str-set (cdr xs) (put m (car xs) t))))
 ;; True when every string in `xs` is present in HAMT set `m`.
@@ -601,7 +597,7 @@
         "__tsan_atomic64_load" "__tsan_atomic64_store" "__tsan_atomic64_fetch_add" "__tsan_atomic64_fetch_or" "__tsan_atomic64_fetch_and" "__tsan_atomic64_exchange" "__tsan_atomic64_compare_exchange_val"
         "__tsan_atomic_thread_fence") m)))
 
-;; Tag `ro-pack`'s offset map with `"__xa_tsan_on"` when `tsan-p` is true so `xa-fs-encode-authoritative-ro` emits relocs.
+;; Tag `ro-pack`'s offset map with `"__xa_tsan_on"` when `tsan-p` is true so `xa-fs-encode-authoritative-ext` emits relocs.
 (def xa-fs-tsan-mark-ro-pack (ro-pack tsan-p)
   (if (not tsan-p) ro-pack
     (cons (nth 0 ro-pack) (cons (nth 1 ro-pack) (cons (put (nth 2 ro-pack) "__xa_tsan_on" t) (cdr (cdr (cdr ro-pack))))))))
@@ -648,6 +644,61 @@
 ;;; 3. S3-8a Struct-Array Accessors, Field Slices, Struct-Ptr Fields & Link Ranges
 ;;; ============================================================================
 
+;; Value type of struct field descriptor `fld` (`xa-fs-p3-field-val-ty`).
+(def xa-fs-p3-fld-vty (fld) (if (fx>= (xa-list-len fld) 7) (nth 6 fld) (xa-fs-p3-field-val-ty (nth 2 fld))))
+;; True when value type `fty` is an address word: a typed pointer or a callback.
+(def xa-fs-p3-addr-fty-p (fty) (or (eq fty 'c-fn) (and (pairp fty) (or (eq (car fty) 'ptr) (eq (car fty) 'c-fn)))))
+;; Sign-extend the `w`-byte zero-extended value of `raw`.
+(def xa-fs-p3-sext-w (w raw) (let ((sh (fx- 64 (fx* w 8)))) (list 'sar (list 'shl raw sh) sh)))
+
+;; True when pointer element `el` names a struct.
+(def xa-fs-p3-struct-elem-p (el) (and (symbolp el) (not (null el)) (not (xa-air-rt-in-list-p el '(u8 i8 u16 i16 u32 i32 u64 i64 usize isize f32 f64 void c-ptr)))))
+;; `(cons elem-sym mut-p)` of pointer parameter type `ty`, or nil. `:borrowed` (`bor-p`) needs a pointer or a slice (`si`).
+(def xa-fs-p3-param-ptr-info (ty bor-p si)
+  (let ((pi (cond ((equal ty '(ptr c-ptr)) (cons 'c-ptr nil))
+                  ((equal ty '(ptr c-ptr mut)) (cons 'c-ptr t))
+                  (t (xa-air-rt-s-ptr-ty-info-ex ty)))))
+    (if (and bor-p (null pi) (null si))
+      (error (cat "Alien-S: :borrowed modifier is only valid on slice, (ptr T [mut]) or c-ptr parameters, got " (format-sexp ty)))
+      pi)))
+;; True when typed pointer `aty` is a `:borrowed` parameter of this leaf, and not a stack address.
+(def xa-fs-p3-bor-param-ty-p (aty)
+  (and (xa-fs-p3-sptr-ty-p aty) (< (xa-fs-p3-sptr-bsz aty) 0) (fx>= (xa-list-len aty) 5) (stringp (nth 4 aty)) (string-eq-at (nth 4 aty) 0 "bp:")))
+;; True when symbol `x` names a `:borrowed` parameter.
+(def- xa-fs-p3-bor-sym-p (x env)
+  (let ((bm (xa-sb-get-val "xa-s-bor-params" env)))
+    (and (mapp bm) (symbolp x) (not (null x)) (not (eq x t)) (has bm (symbol-to-string x)))))
+;; True when `:borrowed` pointer parameter `a` of type `aty` may be lent to the plain pointer parameter `k` of a local leaf.
+;; `xa-fs-s3-check-isr-args` has shown that the callee gives it to nobody who could keep it. An `extern-leaf` (`ext-p`) might.
+(def xa-fs-p3-lend-bor-param-p (a aty k env ext-p)
+  (cond
+    ((not (and (xa-fs-p3-bor-param-ty-p aty) (xa-fs-p3-bor-sym-p a env))) nil)
+    (ext-p (error "Alien-S: :borrowed pointer may be passed to extern-leaf only through a :borrowed parameter"))
+    ((not (eq (nth 1 aty) (nth 1 k))) (error "Alien-S: call-leaf pointer element type mismatch"))
+    ((and (nth 2 k) (not (nth 2 aty))) (error "Alien-S: requires a (ptr ... mut) value (cannot pass read-only pointer to mut)"))
+    (t t)))
+;; True when `ty` is the type of a `c-ptr` value, which is also an integer: any `i64` converts to `c-ptr` and back. Every other pointer
+;; type needs `ptr-addr` or `ptr-cast`.
+(def xa-fs-p3-cptr-ty-p (ty) (and (xa-air-rt-s-ptr-ast-p ty) (eq (nth 1 ty) 'void) (eq (nth 2 ty) t)))
+;; True when a value of type `aty` passed for local parameter kind `k` is a plain address: a `c-ptr` parameter takes any integer.
+(def xa-fs-p3-addr-arg-p (aty k) (and (xa-fs-p3-cptr-ty-p k) (or (eq aty 'i64) (xa-fs-p3-cptr-ty-p aty))))
+;; Reject `(return p)` of a `:borrowed` parameter; nil otherwise.
+(def xa-fs-p3-ret-bor-err (e env) (if (xa-fs-p3-bor-sym-p e env) (error "Alien-S: cannot return :borrowed pointer parameter") nil))
+
+;; Binding `('ptr ptr mut base elem)` of pointer parameter `x`, `:borrowed` or not, or an error for any other name.
+(def xa-fs-s3-param-ptr (x env)
+  (let ((b (xa-air-rt-s-binding x env)))
+    (cond
+      ((and (xa-air-rt-s-ptr-b-p b) (not (null (nth 1 b)))) b)
+      ((and (pairp b) (eq (car b) 'stack-ptr) (not (null (nth 1 b))) (equal (nth 5 b) -1)) (cons 'ptr (cdr b)))
+      (t (error "Alien-S: expected a (ptr ...) parameter")))))
+;; True when `x` names a parameter `(ptr sname [mut])`.
+(def xa-fs-s3-struct-param-p (x sname env)
+  (if (or (not (symbolp x)) (null x) (eq x t)) nil
+    (let* ((e (xa-sb-get (symbol-to-string x) env)) (b (if (null e) nil (cdr e))))
+      (and (pairp b) (or (eq (car b) 'ptr) (and (eq (car b) 'stack-ptr) (equal (nth 5 b) -1)))
+           (not (null (nth 1 b))) (eq (nth 4 b) sname)))))
+
 ;; True when struct field type `fty` is a scalar/pointer/`c-fn` accessible via `field-get`/`field-put!` (not FP/array/struct).
 (def xa-fs-s3-scalar-field-ok-p (fty)
   (or (xa-air-rt-in-list-p fty '(u8 i8 u16 i16 u32 i32 u64 i64 usize isize c-ptr))
@@ -692,7 +743,7 @@
 
 ;; Check struct pointer binding `pb` matches struct `sname` (and mutability when `need-mut`).
 (def- xa-fs-s3-check-struct-ptr (p-expr sname env need-mut op-nm)
-  (let* ((pb (xa-air-rt-s-ptr p-expr env))
+  (let* ((pb (xa-fs-s3-param-ptr p-expr env))
          (_hw (xa-air-rt-s-forbid-hw-frame p-expr env op-nm))
          (_m (if (or (not need-mut) (nth 2 pb)) t
                (error (cat "Alien-S: " (cat op-nm " requires a mutable (ptr " (cat (xa-air-rt-s-name sname) " mut) parameter"))))))
@@ -702,51 +753,21 @@
       (error (cat "Alien-S: " (cat op-nm (cat " requires (ptr " (cat (xa-air-rt-s-name sname)
                   (cat "), got (ptr " (cat (symbol-to-string actual) ")"))))))))))
 
-;; Expand `(field-get S f p)` on a `(ptr S [mut])` parameter.
-(def xa-fs-s3-expand-ptr-field-get (x env fs)
-  (let* ((fld (xa-air-rt-s-lookup-field (nth 1 x) (nth 2 x) env))
-         (off (nth 0 fld)) (w (nth 1 fld))
-         (fty (if (fx>= (xa-list-len fld) 3) (nth 2 fld) nil))
-         (_ok (cond
-                ((or (eq fty 'f32) (eq fty 'f64))
-                 (error (cat "Alien-S: field-get does not support floating-point field directly (use load-f32/load-f64 with offsetof): " (format-sexp fty))))
-                ((and (pairp fty) (eq (car fty) 'array))
-                 (error "Alien-S: field-get cannot access array field directly (use field-at or field-slice)"))
-                ((and (not (null fty)) (not (xa-fs-s3-scalar-field-ok-p fty)))
-                 (error (cat "Alien-S: field-get cannot access nested struct field directly (use offsetof + sub-field access): " (format-sexp fty))))
-                (t t)))
-         (pb (xa-fs-s3-check-struct-ptr (nth 3 x) (nth 1 x) env nil "field-get"))
-         (raw (list 'xa-s-fat-load (list 'ptr-f off w) (nth 1 pb) (nth 3 pb)))
-         (sn (xa-fs-s3-signed-narrow-p fty w))
-         (sh (if sn (fx- 64 (fx* w 8)) 0)))
-    (cons 'i64 (if sn (list 'sar (list 'shl raw sh) sh) raw))))
-
-;; Expand `(field-put! S f p val)` on a `(ptr S mut)` parameter.
-(def xa-fs-s3-expand-ptr-field-put (x env fs brk)
-  (let* ((fld (xa-air-rt-s-lookup-field (nth 1 x) (nth 2 x) env))
-         (off (nth 0 fld)) (w (nth 1 fld))
-         (fty (if (fx>= (xa-list-len fld) 3) (nth 2 fld) nil))
-         (_ok (cond
-                ((or (eq fty 'f32) (eq fty 'f64))
-                 (error (cat "Alien-S: field-put! does not support floating-point field directly (use put-f32!/put-f64! with offsetof): " (format-sexp fty))))
-                ((and (pairp fty) (eq (car fty) 'array))
-                 (error "Alien-S: field-put! cannot access array field directly (use field-at-put! or field-slice)"))
-                ((and (not (null fty)) (not (xa-fs-s3-scalar-field-ok-p fty)))
-                 (error (cat "Alien-S: field-put! cannot access nested struct field directly (use offsetof + sub-field access): " (format-sexp fty))))
-                (t t)))
-         (pb (xa-fs-s3-check-struct-ptr (nth 3 x) (nth 1 x) env t "field-put!"))
-         (val (xa-air-rt-s-expr (nth 4 x) 'i64 env fs))
-         (fs1 (xa-air-rt-s-after-read-pub (nth 4 x) env fs fs))
-         (sn (xa-fs-s3-signed-narrow-p fty w))
-         (stmt
-           (if sn
-             (let* ((bias (cond ((fx= w 1) 128) ((fx= w 2) 32768) (t 2147483648)))
-                    (mask (cond ((fx= w 1) 255) ((fx= w 2) 65535) (t 4294967295))))
-               (list 'let (list (list 'xa-s-fpv 'i64 val))
-                 (list 'if (list 'u> (list '+ 'xa-s-fpv bias) mask) '(trap bounds))
-                 (list 'xa-s-fat-put (list 'ptr-f off w) (nth 1 pb) (nth 3 pb) (list 'and 'xa-s-fpv mask))))
-             (list 'xa-s-fat-put (list 'ptr-f off w) (nth 1 pb) (nth 3 pb) val))))
-    (list stmt fs1 nil brk)))
+;; Expand `(field-put! S f p val)` on parameter `p`, a `(ptr S mut)`, for a field of `w` bytes at `off`. A signed narrow field (`sn`)
+;; traps on a value outside its range.
+(def xa-fs-s3-expand-param-field-put (p off w sn val-src env fs brk)
+  (let* ((_hw (xa-air-rt-s-forbid-hw-frame p env "field-put!")) (pb (xa-fs-s3-param-ptr p env))
+         (_m (if (nth 2 pb) t (error "Alien-S: field-put! requires a (ptr ... mut) target")))
+         (val (xa-air-rt-s-expr val-src 'i64 env fs))
+         (fs1 (xa-air-rt-s-after-read-pub val-src env fs fs))
+         (bias (cond ((fx= w 1) 128) ((fx= w 2) 32768) (t 2147483648)))
+         (mask (cond ((fx= w 1) 255) ((fx= w 2) 65535) (t 4294967295))))
+    (list (if sn
+            (list 'let (list (list 'xa-s-fpv 'i64 val))
+              (list 'if (list 'u> (list '+ 'xa-s-fpv bias) mask) '(trap bounds))
+              (list 'xa-s-fat-put (list 'ptr-f off w) (nth 1 pb) (nth 3 pb) (list 'and 'xa-s-fpv mask)))
+            (list 'xa-s-fat-put (list 'ptr-f off w) (nth 1 pb) (nth 3 pb) val))
+      fs1 nil brk)))
 
 ;; True when resolved slice `sl` lies in a `local-buf`.
 (def- xa-fs-s3-lbuf-slice-p (sl) (and (fx>= (xa-list-len sl) 9) (stringp (nth 5 sl)) (string-eq-at (nth 5 sl) 0 "xa-s-lb:")))
@@ -861,7 +882,7 @@
       (let* ((pnm (xa-air-rt-s-name (nth 4 f)))
              (pb (xa-fs-s3-check-struct-ptr (nth 4 f) (nth 2 f) env nil "field-slice"))
              (bm (xa-sb-get-val "xa-s-bor-params" env))
-             (root (cat (if (and (mapp bm) (has bm pnm)) "bor:" "ptr:") pnm))
+             (root (cat (if (and (mapp bm) (has bm pnm)) "bp:" "p:") pnm))
              (pbase (nth 3 pb))
              (sub-b (list psym lsym (nth 2 pb) bsym ety root))
              (fs1 (xa-cl3 lnm z cnt (xa-cl3 z lnm (- 0 cnt) fs)))
@@ -999,28 +1020,6 @@
       (xa-air-rt-emit0 "l.store" (list (xa-air-top mty) (car (car ad)) (cdr (car ad)) val) (cdr ad))
       (let ((tv (xa-air-rt-emit1 "cv_" mty "l.trunc" (list (xa-air-top mty) val) (cdr ad))))
         (xa-air-rt-emit0 "l.store" (list (xa-air-top mty) (car (car ad)) (cdr (car ad)) (car (car tv))) (cdr tv))))))
-
-;; Expand 5-element slice `(field-get S f src off)` with S3-8a field-type checks and sign extension.
-(def xa-fs-s3-expand-slice-field-get (x env fs)
-  (let* ((fld (xa-air-rt-s-lookup-field (nth 1 x) (nth 2 x) env))
-         (off (nth 0 fld)) (w (nth 1 fld))
-         (fty (if (fx>= (xa-list-len fld) 3) (nth 2 fld) nil))
-         (_ok (cond
-                ((or (eq fty 'f32) (eq fty 'f64))
-                 (error (cat "Alien-S: field-get does not support floating-point field directly (use load-f32/load-f64 with offsetof): " (format-sexp fty))))
-                ((and (pairp fty) (eq (car fty) 'array))
-                 (error "Alien-S: field-get cannot access array field directly (use field-at or field-slice)"))
-                ((and (not (null fty)) (not (xa-fs-s3-scalar-field-ok-p fty)))
-                 (error (cat "Alien-S: field-get cannot access nested struct field directly (use offsetof + sub-field access): " (format-sexp fty))))
-                (t t)))
-         (sl (xa-air-rt-s-slice (nth 3 x) env))
-         (idx (xa-air-rt-s-expr (nth 4 x) 'i64 env fs))
-         (mode (xa-air-rt-s-check-mode (nth 4 x) sl (+ off w) env fs))
-         (raw (if (eq mode 'none) (xa-air-rt-s-emit-elided-load w off sl (nth 4 x) idx env fs)
-                (list 'xa-s-load-w w off mode (car sl) (nth 1 sl) idx)))
-         (signed-narrow (and (or (eq fty 'i8) (eq fty 'i16) (eq fty 'i32) (eq fty 'isize)) (fx< w 8)))
-         (sh (if signed-narrow (fx- 64 (fx* w 8)) 0)))
-    (cons 'i64 (if signed-narrow (list 'sar (list 'shl raw sh) sh) raw))))
 
 ;; Expand `(link-addr name)` -> `u64` address bits of an allowlisted external/linker object symbol.
 (def xa-fs-s3-expand-link-addr (x env fs)

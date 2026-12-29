@@ -1443,7 +1443,7 @@
 ;; Unified minimal stub header + concise state/clob-map builders for R9 & R10 direct `xa_irv_fs_p3.aln` unit tests.
 (def- s35-p3-unit-hdr () -> str
   (lines
-    "(type xai-str-int-map map) (type xai-int-int-map map) (type xai-amir-st vec) (type xai-str-list list)"
+    "(type xai-str-int-map map) (type xai-int-int-map map) (type xai-fp-map map) (type xai-amir-st vec) (type xai-str-list list)"
     "(def xav-list-len (xs) (len xs)) (def xav-bit (n) (fxshl 1 n)) (def xav-lbl-key (k) (str k))"
     "(def xav-list-fold (f acc xs) (if (null xs) acc (xav-list-fold f (funcall f acc (car xs)) (cdr xs))))"
     "(def xav-i1 (ins) (nth 1 ins)) (def xav-i2 (ins) (nth 2 ins)) (def xav-i3 (ins) (nth 3 ins))"

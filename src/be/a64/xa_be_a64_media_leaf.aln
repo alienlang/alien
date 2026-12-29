@@ -2436,3 +2436,178 @@
           (list (xa-be-a64-mst-rw-prepped (cdr pa) str-d str-r mst-lbl nil)
                 (xa-be-a64-mst-rw-prepped (cdr pb) str-d str-r mst-lbl nil)
                 (xa-be-a64-mst-helper-ir mst-lbl)))))))
+
+;;; ============================================================================
+;;; Typed Alien-S Phase 3 AArch64 Backend Helpers
+;;; ============================================================================
+
+;; Return the dynamic stack alignment requirement (`32` or `64`) recorded in `fr`'s alloca map, or `0` if standard 16B.
+(def- xa-be-a64-p3-alloca-align (fr)
+  (let* ((am (xa-be-a64-fr-alloca-map fr))
+         (al (if (mapp am) (get am 'align) nil)))
+    (if (and (numberp al) (fx> al 16)) al 0)))
+
+;; Emit AArch64 prologue dynamic stack realignment `add x9, sp, #0; and sp, x9, #-A` when `fr` requires >16B alignment.
+;; Encodes `-32` as `N=1, immr=59, imms=58` and `-64` as `N=1, immr=58, imms=57`.
+(def xa-be-a64-p3-emit-realign (fr st)
+  (let ((al (xa-be-a64-p3-alloca-align fr)))
+    (cond
+      ((fx= al 32)
+       (->> st (xa-be-a64-e4 'add-i 9 31 0) (xa-be-a64-e5 'and-bm 31 9 59 58)))
+      ((fx= al 64)
+       (->> st (xa-be-a64-e4 'add-i 9 31 0) (xa-be-a64-e5 'and-bm 31 9 58 57)))
+      (t st))))
+
+;; View of frame `fr` for code that runs while `sp` sits `n` bytes below its body value (pushes, outgoing stack arguments). Every
+;; operand load between such a move and its undo must use this view, or a spilled over-aligned address comes out `n` too low.
+(def xa-be-a64-p3-fr-lowered (fr n)
+  (if (fx= (xa-be-a64-p3-alloca-align fr) 0) fr (vec-set fr 23 (put (xa-be-a64-fr-alloca-map fr) 'sp-low n))))
+
+;; Offset of the `l.alloca` area of `fr` from the register that addresses it: the realigned `sp` (above any outgoing
+;; stack arguments) when over-aligned, else the unmoved `x29`.
+(def xa-be-a64-p3-remat-base (fr)
+  (let ((al (xa-be-a64-p3-alloca-align fr)) (t2o (if (fx> (vec-len fr) 26) (vec-ref fr 26) 0)))
+    (cond ((fx= al 0) (xa-be-a64-fr-alloca-base fr)) ((fx> t2o 0) (xa-air-ra-align-up t2o al)) (t 0))))
+
+;; Offset of a rematerialized alloca location `tag` in `fr`: `off`, plus for an `sp`-relative one the bytes
+;; `xa-be-a64-p3-fr-lowered` says `sp` was lowered by.
+(def xa-be-a64-p3-low-off (tag off fr)
+  (let ((low (if (and (eq tag 'alloca-sp) (mapp (xa-be-a64-fr-alloca-map fr))) (get (xa-be-a64-fr-alloca-map fr) 'sp-low) nil)))
+    (if (numberp low) (fx+ off low) off)))
+
+;; Resolved location `xloc` as seen by code that runs under the lowered frame view `fr`.
+(def xa-be-a64-p3-low-xloc (xloc fr)
+  (if (eq (car xloc) 'alloca-sp) (cons 'alloca-sp (xa-be-a64-p3-low-off 'alloca-sp (cdr xloc) fr)) xloc))
+
+;; `r-d = sp + off` (`add-i`, since `mov-rr` would read register 31 as zero).
+(def xa-be-a64-p3-sp-addr (r-d off st)
+  (if (fx= off 0) (xa-be-a64-e4 'add-i r-d 31 0 st) (xa-be-a64-emit-add-off r-d 31 off 17 st)))
+
+;; Materialize an `l.alloca` address on AArch64: uses `add r-d, sp, #eff-off` when dynamically realigned (>16B),
+;; keeping aligned slot base anchored to aligned `sp` separately from unaligned `x29`.
+(def xa-be-a64-p3-emit-alloca (d0-xloc aoff fr st)
+  (let* ((dg (xa-be-x64-op-gpr-id d0-xloc)) (r-d (if (fx>= dg 0) dg 16)) (off (fx+ (xa-be-a64-p3-remat-base fr) aoff)))
+    (xa-be-a64-store-gpr d0-xloc r-d
+      (if (fx= (xa-be-a64-p3-alloca-align fr) 0) (xa-be-a64-emit-add-off r-d 29 off 17 st) (xa-be-a64-p3-sp-addr r-d off st)))))
+
+;; Build descending 4 KiB AArch64 probes strictly within `[x29 - fixed-tot, x29)` plus final `[sp]` touch.
+(def- xa-be-a64-p3-probe-insts (cur fixed-tot first acc)
+  (if (fx> cur fixed-tot)
+    (reverse (cons '(stur-x 31 31 0) acc))
+    (let ((sub-ins (if first '(sub-i12 16 29 1) '(sub-i12 16 16 1))))
+      (xa-be-a64-p3-probe-insts (fx+ cur 4096) fixed-tot nil (cons '(stur-x 31 16 0) (cons sub-ins acc))))))
+
+;; Insert 4 KiB stack-clash probes on AArch64 frames where `fixed-tot + align-pad > 4096` (charging exact `A - 16`).
+(def xa-be-a64-p3-probe-scan (xs phase fixed-tot pad acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((and (fx= phase 0) (eq op 'lbl)) (xa-be-a64-p3-probe-scan r1 0 0 0 (cons ins acc)))
+        ((and (fx= phase 0) (equal ins '(stp-pre 29 30 31 -2))) (xa-be-a64-p3-probe-scan r1 1 0 0 (cons ins acc)))
+        ((and (fx= phase 1) (equal ins '(mov-rr 29 31))) (xa-be-a64-p3-probe-scan r1 2 0 0 (cons ins acc)))
+        ((and (fx= phase 2) (eq op 'sub-i12) (fx= (nth 1 ins) 31) (fx= (nth 2 ins) 31))
+         (xa-be-a64-p3-probe-scan r1 2 (fx+ fixed-tot (fxshl (nth 3 ins) 12)) pad (cons ins acc)))
+        ((and (fx= phase 2) (eq op 'sub-i) (fx= (nth 1 ins) 31) (fx= (nth 2 ins) 31))
+         (xa-be-a64-p3-probe-scan r1 2 (fx+ fixed-tot (nth 3 ins)) pad (cons ins acc)))
+        ((and (fx= phase 2) (equal ins '(add-i 9 31 0)) (pairp r1)
+              (or (equal (car r1) '(and-bm 31 9 59 58)) (equal (car r1) '(and-bm 31 9 58 57))))
+         (let ((p (if (equal (car r1) '(and-bm 31 9 59 58)) 16 48)))
+           (xa-be-a64-p3-probe-scan (cdr r1) 2 fixed-tot (if (fx> p pad) p pad) (cons (car r1) (cons ins acc)))))
+        ((and (fx= phase 2) (or (and (or (eq op 'stp-off) (eq op 'stp-d-off)) (fx= (nth 3 ins) 29))
+                                (and (or (eq op 'stur-x) (eq op 'stur-d)) (fx= (nth 2 ins) 29))))
+         (xa-be-a64-p3-probe-scan r1 2 fixed-tot pad (cons ins acc)))
+        ((and (fx= phase 2) (fx> (fx+ fixed-tot pad) 4096))
+         (xa-append-fast (reverse acc) (xa-append-fast (xa-be-a64-p3-probe-insts 4096 fixed-tot t nil) xs)))
+        (t (xa-append-fast (reverse acc) xs))))))
+
+;; Collect bitmask of AAPCS64 GPR argument registers `x0..x7` used by `cls-list`.
+(def- xa-be-a64-p3-used-cb-gpr-mask (cls-list mask)
+  (if (null cls-list)
+    mask
+    (let ((e (car cls-list)))
+      (xa-be-a64-p3-used-cb-gpr-mask (cdr cls-list)
+        (if (equal (nth 1 e) "gpr") (fxor mask (fxshl 1 (nth 2 e))) mask)))))
+
+;; Zero every unused AAPCS64 GPR argument register among `x0..x7` before indirect `blr x9` (`call-fn-ptr`) so callers
+;; cannot leak stale scratch/stack-buffer pointers into unused callback registers (keeping `x9` intact).
+(def- xa-be-a64-p3-zero-unused-cb-gprs-loop (k used st)
+  (if (fx>= k 8)
+    st
+    (let ((st1 (if (fx= (fxand used (fxshl 1 k)) 0) (xa-be-a64-e4 'movz k 0 0 st) st)))
+      (xa-be-a64-p3-zero-unused-cb-gprs-loop (fx+ k 1) used st1))))
+
+;; True when indirect `call-fn-ptr` passes an FP argument in `v0`/`d0` (`cls == "fpr"`, `slot == 0`).
+(def- xa-be-a64-p3-cb-uses-v0-p (cls-list)
+  (cond
+    ((null cls-list) nil)
+    ((and (equal (nth 1 (car cls-list)) "fpr") (fx= (nth 2 (car cls-list)) 0)) t)
+    (t (xa-be-a64-p3-cb-uses-v0-p (cdr cls-list)))))
+
+;; True when `dsts` expects an `f32`/`f64` return value in `d0`/`s0`.
+(def- xa-be-a64-p3-dsts-fp-ret-p (dsts)
+  (and (pairp dsts) (let ((ty (xa-air-v-param-type (car dsts)))) (or (equal ty "f64") (equal ty "f32")))))
+
+;; Zero every unused AAPCS64 GPR argument register among `x0..x7` before indirect `blr x9`, and zero `d0`
+;; (`fmov d0, xzr`) before an FP-returning callback when `v0` is not an FP argument.
+(def xa-be-a64-p3-zero-unused-cb-gprs (cls-list dsts st)
+  (let ((st1 (xa-be-a64-p3-zero-unused-cb-gprs-loop 0 (xa-be-a64-p3-used-cb-gpr-mask cls-list 0) st)))
+    (if (and (xa-be-a64-p3-dsts-fp-ret-p dsts) (not (xa-be-a64-p3-cb-uses-v0-p cls-list)))
+      (xa-be-a64-e3 'fmov-dx 0 31 st1)
+      st1)))
+
+;; Partition register-classified C-ABI arguments into parcopy register pairs and immediate loads in O(arity).
+(def- xa-be-a64-ext-reg-pairs-loop (cls-list cargs vmap loc-map reg-pairs imm-regs)
+  (cond
+    ((and (null cls-list) (null cargs)) (cons (reverse reg-pairs) (reverse imm-regs)))
+    ((or (null cls-list) (null cargs))
+     (error "a64 call.ext reg-arg helper list length mismatch"))
+    (t
+     (let* ((e (car cls-list)) (cls (nth 1 e)) (slot (nth 2 e)) (op (car cargs)))
+       (cond
+         ((or (equal cls "gpr") (equal cls "fpr"))
+          (let* ((tag (xa-air-v-op-tag op))
+                 (dst-reg (if (equal cls "fpr")
+                            (nth slot '("d0" "d1" "d2" "d3" "d4" "d5" "d6" "d7"))
+                            (nth slot '("x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7")))))
+            (if (eq tag 'var)
+              (let ((loc0 (xa-be-a64-ra-loc loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op)))))
+                (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) (cdr cargs) vmap loc-map
+                  (cons (cons dst-reg loc0) reg-pairs) imm-regs))
+              (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) (cdr cargs) vmap loc-map
+                reg-pairs (cons (cons dst-reg op) imm-regs)))))
+         (t (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) (cdr cargs) vmap loc-map reg-pairs imm-regs)))))))
+
+;; Return a frame descriptor copy with `has-simd` cleared so scalar C-ABI FP copies emit `fmov-dd` instead of 128-bit `v-mov`.
+(def xa-be-a64-fr-scalar-fp (fr)
+  (if (xa-be-a64-fr-has-simd fr) (vec-set fr 18 nil) fr))
+
+;; Load register-classified C-ABI arguments into `x0..x7` / `d0..d7` (plus optional `extra-pairs`, e.g. `x9`) via parcopy.
+(def xa-be-a64-emit-ext-reg-args (cls-list cargs extra-pairs loc-map vmap fr data-map st)
+  (let* ((pr (xa-be-a64-ext-reg-pairs-loop cls-list cargs vmap loc-map nil nil))
+         (reg-pairs (xa-append-fast (car pr) extra-pairs))
+         (imm-regs (cdr pr))
+         (sfr (xa-be-a64-fr-scalar-fp fr))
+         (movs (xa-be-a64-resolve-parcopy-fast reg-pairs)))
+    (if (and (pairp movs) (eq (car movs) 'err))
+      (error (cat "A64 call.ext parcopy error: " (nth 1 movs)))
+      (->> st
+        (xa-be-a64-emit-parcopy-movs movs sfr)
+        (xa-be-a64-load-imm-call-args imm-regs loc-map vmap sfr data-map)))))
+
+;; Run the post-RA optimizer: callee-save elision, spill forwarding, and block scheduling.
+(def xa-be-a64-p3-post-ra-opt (xs)
+  (if (or (null xs) (null (cdr xs)) (null (cddr xs))) xs
+    (let* ((meta (xa-be-a64-p3-scan-meta xs t nil nil nil 0 0)) (noesc (nth 0 meta)) (has-sp (nth 1 meta))
+           (sp-fsz (if has-sp (xa-be-a64-p3-fixed-sp-frame-sz xs) 0)) (ngc (car (xa-be-a64-csp-ev-frame (xa-air-list-to-vec xs))))
+           (xs1 (xa-be-a64-p3-elide-unused-cs xs (if (fx> ngc 0) (fx* -8 (fx+ ngc 1)) -8) noesc sp-fsz has-sp))
+           (r1 (if (or (not noesc) (and has-sp (fx<= sp-fsz 0))) nil (xa-be-a64-p3-fwd-loop xs1 sp-fsz (nth 3 meta) nil (map) nil nil))))
+      (xa-be-a64-p3-sched-walk (if (null r1) xs1 r1) noesc sp-fsz (cons 67043327 (if (nth 2 meta) (fxor 65280 (nth 4 meta)) 0)) nil nil nil 0 nil nil))))
+
+;; Move any AIR operand (vreg or constant) into any resolved AArch64 destination.
+(def xa-be-a64-move-op-to-xloc (dst-xloc op loc-map vmap fr box-int-p data-map st)
+  (cond
+    ((eq (xa-air-v-op-tag op) 'var)
+     (xa-be-a64-mov-xloc dst-xloc (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr) fr st))
+    ((eq (car dst-xloc) 'fpr) (xa-be-a64-load-op-fpr op (cdr dst-xloc) loc-map vmap fr data-map st))
+    (t (xa-be-a64-store-const-xloc dst-xloc op box-int-p data-map st))))

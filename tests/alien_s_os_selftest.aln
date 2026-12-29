@@ -1715,6 +1715,8 @@
   (xa-air-rt-s-expand-mod '((struct-layout S (a f64) (b f32)) (def f () -> i64 (return (sizeof S)))))
   (xa-os-s-assert-reject "bad-field-ty"
     '((struct-layout S (a str))) "unknown struct-layout field type")
+  (xa-os-s-assert-reject "bad-field-ty-string"
+    '((struct-layout S (a string))) "unknown struct-layout field type")
   (xa-os-s-assert-reject "invalid-field-ty"
     '((struct-layout S (a 42))) "invalid struct-layout field type")
   (xa-os-s-assert-reject "eager-if-literal-range"

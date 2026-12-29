@@ -1205,7 +1205,7 @@
     (xa-s1f-reject "unknown-field"
       '((struct-layout S (a u32)) (def f ((s (slice u8))) -> i64 (return (field-get S b s 0)))) "unknown field")
     (xa-s1f-reject "unknown-struct" '((def f ((s (slice u8))) -> i64 (return (sizeof Nope)))) "unknown struct-layout")
-    (xa-s1f-reject "unknown-field-type" '((struct-layout S (a bogusty))) "unknown struct-layout field type")
+    (xa-s1f-reject "unknown-field-type" '((struct-layout S (a bogusty))) "invalid struct-layout field type")
     (xa-s1f-reject "literal-2^63" '((def f () -> i64 (return 9223372036854775808))) "out of range")
     (xa-s1f-reject "break-outside" '((def f () -> i64 (break) (return 0))) "break outside while")
     (xa-s1f-reject "dup-let" '((def f () -> i64 (let ((a i64 1) (a i64 2)) (return a)))) "duplicate let binding")))

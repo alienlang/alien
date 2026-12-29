@@ -1,0 +1,252 @@
+;;; src/comp/fs/xa_fs_s3_cabi.aln -- 32-bit C parameters, results and arguments of Typed Alien-S leaves: extension on entry and
+;;; before `ret`, checked `call-leaf` arguments, stack words that two Apple arm64 arguments share, and the `(abi-table ...)` that
+;;; `alien-ir-verify` audits, and the text of `--emit-header`. Stage-0 compliant, xa-fs-p3- namespace.
+
+;; True when `ty` is a 32-bit C integer. No native C ABI defines the upper half of its register or stack slot.
+(def xa-fs-p3-w32-ty-p (ty) (or (eq ty 'i32) (eq ty 'u32)))
+
+;; True when a leaf parameter of type `ty` must be extended on entry. Wasm32 passes a real `i32`, which its prologue extends.
+(def xa-fs-p3-w32-param-p (ty env)
+  (and (xa-fs-p3-w32-ty-p ty) (not (xa-fs-p3-opt-wasm-p (xa-sb-get-val "xa-s-opt-size" env)))))
+
+;; Bounds facts of the extended `i32`/`u32` parameters in `ps`, so an unsigned index needs no sign check.
+(def xa-fs-p3-w32-param-facts (ps fs)
+  (if (null ps) fs
+    (let ((nm (symbol-to-string (car (car ps)))) (ty (nth 1 (car ps))) (z (xa-air-rt-s-zero)))
+      (xa-fs-p3-w32-param-facts (cdr ps)
+        (cond
+          ((eq ty 'u32) (xa-air-rt-s-fact-add (xa-air-rt-s-fact-add fs z nm 0) nm z 4294967295))
+          ((eq ty 'i32) (xa-air-rt-s-fact-add (xa-air-rt-s-fact-add fs z nm 2147483648) nm z 2147483647))
+          (t fs))))))
+
+;; Expand `call-leaf` argument `a` for a parameter of 32-bit type `k`. A literal outside the type is a compile error, and
+;; any other out-of-range value traps on every target (the Wasm32 backend emits that check itself).
+(def xa-fs-p3-narrow-arg (a k env fs)
+  (let ((e (xa-air-rt-s-expr a 'i64 env fs)) (lv (xa-air-rt-s-lit-val a)))
+    (cond
+      ((or (xa-fs-p3-w32-canon-p a k env) (and (null lv) (xa-fs-p3-opt-wasm-p (xa-sb-get-val "xa-s-opt-size" env)))) e)
+      ((not (null lv)) (error (cat "Alien-S: call-leaf argument " (cat (str (cdr lv)) (cat " is out of range for " (symbol-to-string k))))))
+      (t (list 'xa-s-narrow-arg (symbol-to-string k) e)))))
+
+;; Lower `(xa-s-narrow-arg TY v)`: trap `bounds` unless 64-bit `v` is representable in 32-bit type `TY`.
+(def xa-fs-p3-lower-narrow-arg (tys v st)
+  (if (equal tys "u32")
+    (cons (cons v "i64") (xa-air-rt-s-guarded (list (list "l.ugt" v (xa-air-iop 4294967295))) st))
+    (let* ((a (xa-air-rt-emit1 "na_" "i64" "l.shl" (list v (xa-air-iop 32)) st))
+           (b (xa-air-rt-emit1 "na_" "i64" "l.sar" (list (car (car a)) (xa-air-iop 32)) (cdr a))))
+      (cons (cons v "i64") (xa-air-rt-s-guarded (list (list "l.ne" (car (car b)) v)) (cdr b))))))
+
+;; Extend the 32-bit result of a native `extern-leaf` call: only its low half is defined by the C ABI. A leaf of this
+;; module already returns the extended value, and Wasm32 extends every `i32` result.
+(def xa-fs-p3-norm-ext-ret (ret-ty ext-p env call)
+  (if (and ext-p (xa-fs-p3-w32-param-p ret-ty env)) (xa-fs-p3-norm-scalar-expr ret-ty call nil) call))
+
+;; Close expanded leaf body `r` = `(stmts facts exits brk)`: control may reach the end of a `void` leaf, which returns there.
+(def xa-fs-p3-close-void (ret-ty r)
+  (if (and (eq ret-ty 'void) (not (nth 2 r))) (xa-append-fast (nth 0 r) '((ret))) (nth 0 r)))
+
+;;; Apple arm64 packs stack arguments at their natural alignment, so two `i32`/`u32` arguments after the 8 integer registers
+;;; share one 8-byte slot, while ELF AArch64, SysV and Win64 give each its own slot. An `f32` or `f64` argument travels in a
+;;; register and takes no stack space, so the integer stack arguments alone decide the layout, even with an FP argument between
+;;; the two. Leaf entry and `call-leaf` both model such a pair as one 64-bit word, so the backend and `alien-ir-verify` still
+;;; see plain 8-byte slots. Every packer and counter below reads `xa-fs-p3-apple-halves`, the one place that knows the rule.
+
+;; True when lexical `env` compiles for Mach-O64 (Apple arm64).
+(def- xa-fs-p3-apple-env-p (env)
+  (let ((sctx (xa-sb-get-val "xa-s-sctx" env))) (and (vecp sctx) (eq (vec-ref sctx 5) 'macho))))
+;; Kinds of parameter metadata entries `ps` = `((name kind ...) ...)`.
+(def- xa-fs-p3-meta-kinds (ps acc) (if (null ps) (reverse acc) (xa-fs-p3-meta-kinds (cdr ps) (cons (nth 1 (car ps)) acc))))
+;; True when the next integer argument of `ks` is a 32-bit one.
+(def- xa-fs-p3-next-w32-p (ks)
+  (cond ((null ks) nil) ((xa-fs-p3-fp-ty-p (car ks)) (xa-fs-p3-next-w32-p (cdr ks))) (t (xa-fs-p3-w32-ty-p (car ks)))))
+;; For each parameter kind of `ks`, `lo` or `hi` when it is the first or second half of a shared Apple stack word, else nil.
+;; `ng` counts the integer words so far, and `open` says that the last one still waits for its second half.
+(def- xa-fs-p3-apple-halves (ks ng open acc)
+  (if (null ks) (reverse acc)
+    (let ((k (car ks)))
+      (cond
+        ((xa-fs-p3-fp-ty-p k) (xa-fs-p3-apple-halves (cdr ks) ng open (cons nil acc)))
+        (open (xa-fs-p3-apple-halves (cdr ks) ng nil (cons 'hi acc)))
+        ((or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice)))
+         (xa-fs-p3-apple-halves (cdr ks) (fx+ ng 2) nil (cons nil acc)))
+        ((and (fx>= ng 8) (xa-fs-p3-w32-ty-p k) (xa-fs-p3-next-w32-p (cdr ks)))
+         (xa-fs-p3-apple-halves (cdr ks) (fx+ ng 1) t (cons 'lo acc)))
+        (t (xa-fs-p3-apple-halves (cdr ks) (fx+ ng 1) nil (cons nil acc)))))))
+
+;; Kinds of leaf ABI words `ws` = `((name type) ...)`: the raw word of a 32-bit parameter counts as `u32`.
+(def- xa-fs-p3-word-kinds (ws acc)
+  (if (null ws) (reverse acc)
+    (let ((s (symbol-to-string (car (car ws)))))
+      (xa-fs-p3-word-kinds (cdr ws) (cons (if (and (fx> (len s) 9) (string-eq-at s 0 "xa-s-arg-")) 'u32 (nth 1 (car ws))) acc)))))
+;; Drop every `hi` word of leaf ABI words `ws` (halves `hs`), and bind it to the upper half of the `lo` word before it.
+;; Returns `(cons words second-half-binds)`.
+(def- xa-fs-p3-apple-pack-words (ws hs lo acc bs)
+  (cond
+    ((null ws) (cons (reverse acc) (reverse bs)))
+    ((eq (car hs) 'hi) (xa-fs-p3-apple-pack-words (cdr ws) (cdr hs) nil acc (xa-cl3 (car (car ws)) 'i64 (list 'shr lo 32) bs)))
+    (t (xa-fs-p3-apple-pack-words (cdr ws) (cdr hs) (if (eq (car hs) 'lo) (car (car ws)) lo) (cons (car ws) acc) bs))))
+;; Finish parsed leaf parameters `p` = `(env abi-words entry-binds)` for the target: `(list env words binds pack-binds)`.
+(def xa-fs-p3-finish-params (p sctx)
+  (if (not (and (vecp sctx) (eq (vec-ref sctx 5) 'macho))) (list (nth 0 p) (nth 1 p) (nth 2 p) nil)
+    (let ((r (xa-fs-p3-apple-pack-words (nth 1 p) (xa-fs-p3-apple-halves (xa-fs-p3-word-kinds (nth 1 p) nil) 0 nil nil) nil nil nil)))
+      (list (nth 0 p) (car r) (nth 2 p) (cdr r)))))
+;; Wrap leaf statements `ss` in the parallel entry binds of finished parameters `p`, after any split of packed words.
+(def xa-fs-p3-wrap-params (p ss)
+  (let ((s1 (if (null (nth 2 p)) ss (list (cons 'let (cons (nth 2 p) ss))))))
+    (if (null (nth 3 p)) s1 (list (cons 'let (cons (nth 3 p) s1))))))
+
+;; Mark the halves of shared Apple stack words among the expanded `call-leaf` argument words `es` of parameter kinds `ks`.
+;; Nothing is joined yet, so every argument is still evaluated in source order.
+(def xa-fs-p3-pack-args (ks es env)
+  (if (xa-fs-p3-apple-env-p env) (xa-fs-p3-apple-mark-args ks (xa-fs-p3-apple-halves ks 0 nil nil) es nil) es))
+;; Tail-recursive body of `xa-fs-p3-pack-args`.
+(def- xa-fs-p3-apple-mark-args (ks hs es acc)
+  (if (null ks) (reverse acc)
+    (let ((k (car ks)))
+      (cond
+        ((not (null (car hs))) (xa-fs-p3-apple-mark-args (cdr ks) (cdr hs) (cdr es) (cons (list 'xa-s-half-arg (car hs) (car es)) acc)))
+        ((or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice)))
+         (xa-fs-p3-apple-mark-args (cdr ks) (cdr hs) (cdr (cdr es)) (cons (cadr es) (cons (car es) acc))))
+        (t (xa-fs-p3-apple-mark-args (cdr ks) (cdr hs) (cdr es) (cons (car es) acc)))))))
+;; Join the marked halves of evaluated call operands `vals` = `((op . type) ...)`, once all of them have been evaluated: each
+;; `hi` operand moves into the upper half of the `lo` operand before it. Returns `(cons vals state)`.
+(def xa-fs-p3-join-halves (vals st) (if (xa-fs-p3-has-half-p vals) (xa-fs-p3-join-halves-loop vals nil st) (cons vals st)))
+;; True when `vals` has a marked operand.
+(def- xa-fs-p3-has-half-p (vals) (cond ((null vals) nil) ((equal (cdr (car vals)) "lo") t) (t (xa-fs-p3-has-half-p (cdr vals)))))
+;; Operand after `lo` in `vals` that is its second half.
+(def- xa-fs-p3-find-hi (vals) (cond ((null vals) (error "internal compiler error: half of a packed stack argument is missing")) ((equal (cdr (car vals)) "hi") (car (car vals))) (t (xa-fs-p3-find-hi (cdr vals)))))
+;; Tail-recursive body of `xa-fs-p3-join-halves`.
+(def- xa-fs-p3-join-halves-loop (vals acc st)
+  (cond
+    ((null vals) (cons (reverse acc) st))
+    ((equal (cdr (car vals)) "hi") (xa-fs-p3-join-halves-loop (cdr vals) acc st))
+    ((equal (cdr (car vals)) "lo")
+     (let* ((a (xa-air-rt-emit1 "pk_" "i64" "l.and" (list (car (car vals)) (xa-air-iop 4294967295)) st))
+            (b (xa-air-rt-emit1 "pk_" "i64" "l.shl" (list (xa-fs-p3-find-hi (cdr vals)) (xa-air-iop 32)) (cdr a)))
+            (c (xa-air-rt-emit1 "pk_" "i64" "l.or" (list (car (car a)) (car (car b))) (cdr b))))
+       (xa-fs-p3-join-halves-loop (cdr vals) (cons (cons (car (car c)) "i64") acc) (cdr c))))
+    (t (xa-fs-p3-join-halves-loop (cdr vals) (cons (car vals) acc) st))))
+
+;; Leaf records `ls` for the MIR dump: on Apple arm64 (`apple`) each parameter pair that shares one stack word keeps only its
+;; first entry, so that the position of a later `(ptr S)`, slice or `:borrowed` parameter counts words as the dump does.
+(def xa-fs-p3-pack-leaves (ls apple) (if apple (xa-fs-p3-pack-leaves-loop ls nil) ls))
+;; Tail-recursive body of `xa-fs-p3-pack-leaves`.
+(def- xa-fs-p3-pack-leaves-loop (ls acc)
+  (if (null ls) (reverse acc)
+    (let* ((lf (car ls)) (ps (nth 2 lf)))
+      (xa-fs-p3-pack-leaves-loop (cdr ls)
+        (cons (cons (nth 0 lf) (cons (nth 1 lf) (cons (xa-fs-p3-drop-hi ps (xa-fs-p3-apple-halves (xa-fs-p3-meta-kinds ps nil) 0 nil nil) nil) (cdr (cdr (cdr lf)))))) acc)))))
+;; `ps` without the entries whose half in `hs` is `hi`.
+(def- xa-fs-p3-drop-hi (ps hs acc)
+  (if (null ps) (reverse acc) (xa-fs-p3-drop-hi (cdr ps) (cdr hs) (if (eq (car hs) 'hi) acc (cons (car ps) acc)))))
+
+;; One letter per integer ABI word of parameter metadata `ps` for the `(abi-table ...)`: `w` for a word whose upper half C
+;; leaves undefined, `x` for a full word (a packed Apple pair fills its word).
+(def- xa-fs-p3-abi-words (ps apple)
+  (let ((ks (xa-fs-p3-meta-kinds ps nil))) (xa-fs-p3-abi-words-loop ks (if apple (xa-fs-p3-apple-halves ks 0 nil nil) nil) nil)))
+;; Tail-recursive body of `xa-fs-p3-abi-words` over kinds `ks` with halves `hs` (nil off Apple).
+(def- xa-fs-p3-abi-words-loop (ks hs acc)
+  (if (null ks) (bytes-concat (reverse acc))
+    (let ((k (car ks)) (h (if (null hs) nil (car hs))))
+      (xa-fs-p3-abi-words-loop (cdr ks) (if (null hs) nil (cdr hs))
+        (cond
+          ((or (eq h 'hi) (xa-fs-p3-fp-ty-p k)) acc)
+          ((or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice))) (cons "xx" acc))
+          ((and (null h) (xa-fs-p3-w32-ty-p k)) (cons "w" acc))
+          (t (cons "x" acc)))))))
+;; `(abi-table ...)` row of a function named `nm` with word letters `ws` (nil for an `extern-leaf`) and return type `rt`.
+(def- xa-fs-p3-abi-row (nm ws rt)
+  (bytes-concat (list "\n (" (xa-ir-sexp-esc nm) " " (if (null ws) "nil" (xa-ir-sexp-esc ws)) " " (cond ((eq rt 'i32) "\"i32\")") ((eq rt 'u32) "\"u32\")") (t "nil)")))))
+;; Rows of the module's `leaves`, whose MIR names start with `pfx`. On x86-64 (`is-x64`) the hidden result address of a C
+;; aggregate return is the first integer word; AArch64 passes it in `x8`, outside the parameter words.
+(def- xa-fs-p3-abi-leaf-rows (leaves is-x64 apple acc)
+  (if (null leaves) acc
+    (let ((lf (car leaves)))
+      (xa-fs-p3-abi-leaf-rows (cdr leaves) is-x64 apple
+        (cons (xa-fs-p3-abi-row (if is-x64 (cat "xfn:" (nth 0 lf)) (nth 0 lf))
+                (cat (if (and is-x64 (xa-fs-p3-sret-ty-p (nth 6 lf))) "x" "") (xa-fs-p3-abi-words (nth 2 lf) apple)) (nth 6 lf))
+          acc)))))
+;; Rows of the external leaves with a 32-bit result, before `acc`.
+(def- xa-fs-p3-abi-ext-rows (exts acc)
+  (if (null exts) acc
+    (xa-fs-p3-abi-ext-rows (cdr exts) (if (xa-fs-p3-w32-ty-p (nth 4 (car exts))) (cons (xa-fs-p3-abi-row (nth 1 (car exts)) nil (nth 4 (car exts))) acc) acc))))
+;; True when a leaf in `ls` has a 32-bit parameter or result (slot `ri` holds the return type).
+(def- xa-fs-p3-any-w32-p (ls ri)
+  (cond ((null ls) nil) ((or (xa-fs-p3-w32-ty-p (nth ri (car ls))) (xa-fs-p3-any-w32-param-p (nth 2 (car ls)))) t) (t (xa-fs-p3-any-w32-p (cdr ls) ri))))
+;; True when parameter metadata `ps` has a 32-bit entry.
+(def- xa-fs-p3-any-w32-param-p (ps) (cond ((null ps) nil) ((xa-fs-p3-w32-ty-p (nth 1 (car ps))) t) (t (xa-fs-p3-any-w32-param-p (cdr ps)))))
+;; True when the module uses a 32-bit C type, so its dump needs an `(abi-table ...)` and the result lanes of every leaf.
+(def xa-fs-p3-abi-table-p (leaves exts) (or (xa-fs-p3-any-w32-p leaves 6) (xa-fs-p3-any-w32-p exts 4)))
+;; Append `(abi-table ...)` to MIR dump `mir` for `alien-ir-verify` when the module uses a 32-bit C type.
+(def xa-fs-p3-abi-mir (mir leaves exts is-x64 apple)
+  (if (not (xa-fs-p3-abi-table-p leaves exts)) mir
+    (xa-fs-s3-mir-append mir (cat "(abi-table" (cat (bytes-concat (reverse (xa-fs-p3-abi-leaf-rows leaves is-x64 apple (xa-fs-p3-abi-ext-rows exts nil)))) ")")))))
+
+;; Build `--emit-header` text supporting optional `--emit-struct-defs` language-guarded C99/C11/C++20 struct definitions.
+(def xa-fs-p3-build-header (hdr-path structs leaves hidden-p size-t-p emit-sdefs-p a64-p)
+  (let* ((pub (xa-fs-pub-leaves-pub leaves))
+         (guard (xa-fs-check-c-ident-pub (xa-fs-header-guard-pub hdr-path) "header guard"))
+         (sr0 (xa-fs-hdr-structs-pub structs (put (map) (xa-fs-upcase-pub guard) t)))
+         (macro-m0 (car sr0))
+         (macro-lines (reverse (cdr sr0)))
+         (sdef-r (if (and emit-sdefs-p (pairp structs))
+                   (xa-fs-p3-hdr-struct-defs structs macro-m0 nil)
+                   (cons macro-m0 nil)))
+         (macro-m (car sdef-r))
+         (has-align-p (and emit-sdefs-p (xa-fs-p3-structs-have-align-p structs)))
+         (sdef-undef (if has-align-p
+                       "#undef ALIEN_S_STATIC_ASSERT\n#undef ALIEN_S_ALIGNAS\n#undef ALIEN_S_ALIGNOF\n\n"
+                       "#undef ALIEN_S_STATIC_ASSERT\n\n"))
+         (sdef-lines (if (and emit-sdefs-p (pairp structs))
+                       (cons (xa-fs-p3-hdr-sa-prelude-ex has-align-p)
+                             (xa-append-fast (reverse (cdr sdef-r)) (list sdef-undef)))
+                       nil))
+         (fwd-lines (if (and emit-sdefs-p (pairp structs)) nil (xa-fs-hdr-fwd-decls-pub pub (map) nil)))
+         (all-fn-m (xa-fs-hdr-fn-set-pub pub macro-m))
+         (vis-push (if hidden-p
+                     (list "#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility push(hidden)\n#endif\n\n")
+                     nil))
+         (vis-pop (if hidden-p
+                    "\n#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility pop\n#endif\n\n"
+                    "\n"))
+         (proto-lines (xa-fs-p3-hdr-protos pub macro-m all-fn-m macro-m size-t-p a64-p nil)))
+    (bytes-concat
+      (xa-append-fast
+        (list "#ifndef " guard "\n#define " guard "\n\n#include <stdint.h>\n#include <stddef.h>\n"
+              (if (xa-fs-p3-hdr-needs-bool-p pub) "#include <stdbool.h>\n" "") "\n"
+              (xa-fs-slice-szt-hdr-assert pub size-t-p)
+              "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
+              (xa-fs-ptr-hdr-note pub) (xa-fs-slice-szt-hdr-note pub size-t-p))
+        (xa-append-fast macro-lines
+          (xa-append-fast sdef-lines
+            (xa-append-fast fwd-lines
+              (xa-append-fast vis-push
+                (xa-append-fast proto-lines
+                  (list vis-pop "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " guard " */\n"))))))))))
+
+;; Whether a C aggregate header needs C99's bool definition.
+(def- xa-fs-p3-sret-bool-p (fields)
+  (and (pairp fields) (or (equal (nth 1 (car fields)) "bool") (xa-fs-p3-sret-bool-p (cdr fields)))))
+;; Check whether a public aggregate result needs the C99 bool definition.
+(def xa-fs-p3-hdr-needs-bool-p (leaves)
+  (and (pairp leaves)
+       (let ((ty (nth 6 (car leaves))))
+         (or (and (xa-fs-p3-sret-ty-p ty)
+                  (xa-fs-p3-sret-bool-p (nth 2 (xa-ffi-parse-c-struct-type ty (nth 1 (car leaves))))))
+             (xa-fs-p3-hdr-needs-bool-p (cdr leaves))))))
+
+;; Declare the public result type once and reject incompatible redefinitions.
+(def xa-fs-p3-hdr-sret (spec emit all-fn-m glob-m)
+  (let* ((ty (xa-ffi-parse-c-struct-type spec emit))
+         (name (or (nth 1 ty) (cat emit "_ret_t")))
+         (key (xa-fs-upcase-pub name))
+         (fields (nth 2 ty))
+         (shape (xa-ffi-cs-skey fields nil))
+         (old (get glob-m key))
+         (tag (cons name shape)))
+    (cond
+      ((or (has all-fn-m key) (and (has glob-m key) (not (equal old tag))))
+       (error (cat "freestanding --emit-header: return typedef collision: " name)))
+      ((equal old tag) (list (cat name " ") "" glob-m))
+      (t (list (cat name " ") (bytes-concat (list "typedef struct " name " {\n" (xa-ffi-cs-c99-fields fields nil) "} " name ";\n"))
+               (put glob-m key tag))))))

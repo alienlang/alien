@@ -6758,11 +6758,20 @@
           (let* ((s2 (fx+ e1 1)) (e2 (rv-scan-digits tail s2 n)))
             (if (and (fx> e2 s2) (equal (sub tail s1 e1) (sub tail s2 e2))) e2 -1)))))))
 
-;; Return t iff tail is exactly `; fs-array N/N bound-searches=M; fs-array-fuzz modules=N accepted=A unsound=0 false-facts=0`,
-;; the live struct-array verdict the verifier joins after its audit suites. N is positive with no leading zero and
-;; at most 18 digits with numerator == denominator as in rv-ir-frac-end, and M is positive with no leading zero and
-;; at most 18 digits so it stays an ordinary fixnum. The fuzz tail must follow at once and be non-empty, so a line
-;; that drops or swaps either clause, or that reports a failure, can't parse as a pass.
+;; Return t iff tail is the non-empty struct-array fuzz summary followed by exactly `; extern-c=N/N`, the C FFI cases
+;; the verifier joins last. N keeps the discipline of rv-ir-frac-end and must end the line. The first `; extern-c=` is
+;; the one checked, and the fuzz summary can't hold it, so a missing, repeated or moved clause can't parse as a pass.
+(def rv-ir-fuzz-extc-tail-ok-p (tail)
+  (let ((x (string-find tail "; extern-c=" 0)))
+    (and (fx> x 0)
+         (fx= (rv-ir-frac-end tail x "; extern-c=") (len tail))
+         (rv-ir-fs-fuzz-tail-ok-p (sub tail 0 x)))))
+
+;; Return t iff tail is exactly `; fs-array N/N bound-searches=M; fs-array-fuzz modules=N accepted=A unsound=0 false-facts=0;
+;; extern-c=N/N` on one line, the live struct-array and C FFI verdicts the verifier joins after its audit suites. N is
+;; positive with no leading zero and at most 18 digits with numerator == denominator as in rv-ir-frac-end, and M is
+;; positive with no leading zero and at most 18 digits so it stays an ordinary fixnum. The fuzz and extern-c clauses must
+;; follow at once, so a line that drops or swaps any clause, or that reports a failure, can't parse as a pass.
 (def rv-ir-fs-array-tail-ok-p (tail)
   (let* ((f (rv-ir-frac-end tail 0 "; fs-array "))
          (n (len tail)))
@@ -6774,8 +6783,7 @@
           (let ((e (rv-scan-digits tail b n)))
             (and (fx> e b) (fx<= (fx- e b) 18) (not (fx= (byte tail b) 48))
                  (fx< e n)
-                 (let ((rem (sub tail e n)))
-                   (and (fx> (len rem) 0) (rv-ir-fs-fuzz-tail-ok-p rem))))))))))
+                 (rv-ir-fuzz-extc-tail-ok-p (sub tail e n)))))))))
 
 ;; Suites with a varying count that a passing line has after the fixed ones, in the order of xav-sd-selftest.
 (def- rv-ir-audit-suites () -> (list str)
@@ -6790,8 +6798,8 @@
 ;; and stops at the first failure, so a passing line either has none of them or has all that are named here, each once,
 ;; whole and in that order. A suite that the verifier gains has to be named here, or it could disappear again unnoticed.
 ;; Three suites print a fixed count and stay literal here. A line carrying the suites must then carry the live struct-array
-;; verdict above, because the verifier joins fs-array and the fuzz summary in the same step and never stops after the
-;; suites. The older shapes stay valid: the static-audit count alone, or that count with the fuzz summary and no suites.
+;; and extern-c verdicts above, because the verifier joins them and the fuzz summary in the same step and never stops after
+;; the suites. The older shapes stay valid: the static-audit count alone, or that count with the fuzz summary and no suites.
 (def rv-ir-audit-rest-ok-p (tail)
   (if (not (s/starts-with tail ", "))
     (rv-ir-fs-fuzz-tail-ok-p tail)
@@ -6804,7 +6812,7 @@
       (and (fx>= f 0) (fx< f (len tail)) (rv-ir-fs-array-tail-ok-p (sub tail f (len tail)))))))
 
 ;; Return t iff tail is empty or exact `; static-audit N/N` with positive N (no leading zero, numerator == denominator),
-;; optionally followed by the audit suites, the live fs-array verdict and the fuzz summary above.
+;; optionally followed by the audit suites, the live fs-array verdict, the fuzz summary and the extern-c count above.
 (def rv-ir-static-audit-tail-ok-p (tail)
   (let ((n (len tail)))
     (cond
@@ -6823,7 +6831,8 @@
 
 ;; Strictly validate the optional `; validators PASS: <item> + <item> ...` suffix on an IR-VERIFY PASS line.
 ;; The live verifier may append `; M wasm-fs cases` (positive M), optionally followed by `; static-audit N/N`
-;; (positive N), its audit suites, the live fs-array verdict and the fuzz summary. No other trailing clauses are accepted.
+;; (positive N), its audit suites, the live fs-array verdict, the fuzz summary and `; extern-c=N/N`. No other trailing
+;; clauses are accepted.
 (def rv-ir-validators-suffix-ok-p (sfx)
   (if (not (s/starts-with sfx "; validators PASS: "))
     nil
@@ -7619,19 +7628,44 @@
                                   (null (rv-parse-ir-verify-line (cat fuzz-head "modules=999999999999999999 accepted=1234567890123456789 unsound=0 false-facts=0")))
                                   (null (rv-parse-ir-verify-line (cat fuzz-head "modules=2000 accepted=411"))))
                           "malformed or contradictory fs-array-fuzz suffix accepted"))
-         (suites ", Mach-O symbol cases 3/3, ELF address relocation cases 21/21, COFF address relocation cases 15/15, Mach-O address relocation cases 18/18, indirect result register cases 2/2, native result validation cases 4/4, v512 85/85, v256 32/32, 32-bit C values 488/488, reserved name cases 167/167, relocation site cases 28/28, whole dump cases 10/10, privileged and ELF dump cases 13/13")
+         (suites ", Mach-O symbol cases 3/3, ELF address relocation cases 21/21, COFF address relocation cases 15/15, Mach-O address relocation cases 18/18, indirect result register cases 2/2, native result validation cases 4/4, v512 85/85, v256 36/36, 32-bit C values 505/505, reserved name cases 167/167, relocation site cases 28/28, whole dump cases 10/10, privileged and ELF dump cases 13/13")
          (audit-head (cat wasm-head "339 wasm-fs cases; static-audit 464/464"))
          (fuzz-tail "; fs-array-fuzz modules=2000 accepted=411 unsound=0 false-facts=0")
-         (array-tail "; fs-array 58/58 bound-searches=1067; fs-array-fuzz modules=2000 accepted=411 unsound=0 false-facts=0")
+         (extc-tail "; extern-c=311/311")
+         (array-only "; fs-array 58/58 bound-searches=1067")
+         (array-tail (cat array-only fuzz-tail extc-tail))
          (ok (rv-st-check ok (not (null (rv-parse-ir-verify-line (cat audit-head suites array-tail))))
-                          "live static-audit suites + fs-array + fs-array-fuzz summary must parse"))
+                          "live static-audit suites + fs-array + fs-array-fuzz + extern-c summary must parse"))
+         (ok (rv-st-check ok (not (null (rv-parse-ir-verify-line
+                                          (cat audit-head suites array-only fuzz-tail "; extern-c=999999999999999999/999999999999999999"))))
+                          "18-digit extern-c counts must parse"))
+         (ok (rv-st-check ok (and (null (rv-parse-ir-verify-line (cat audit-head suites array-only fuzz-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only fuzz-tail "; extern-c=310/311")))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only fuzz-tail "; extern-c=311/310")))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only fuzz-tail "; extern-c=0/0")))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only fuzz-tail "; extern-c=0311/0311")))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only fuzz-tail "; extern-c=1234567890123456789/1234567890123456789")))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only fuzz-tail "; extern-c=311")))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only fuzz-tail "; extern-c=311/")))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only fuzz-tail "; extern-c=/311")))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only fuzz-tail "; extern-c 311/311")))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only fuzz-tail ", extern-c=311/311")))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only fuzz-tail extc-tail extc-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only fuzz-tail extc-tail " FAIL")))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only extc-tail fuzz-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites extc-tail array-only fuzz-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only extc-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites extc-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head fuzz-tail extc-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head extc-tail))))
+                          "malformed, missing or misplaced extern-c clause accepted"))
          (ok (rv-st-check ok (and (null (rv-parse-ir-verify-line (cat audit-head suites ", new shape cases 5/5" array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head suites ", whole dump cases 10/10" array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", whole dump cases 10/10" ", whole dump cases 10/10, whole dump cases 10/10") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head ", new shape cases 5/5" suites array-tail))))
                           "suite that is not named here, or a second time, accepted"))
          (ok (rv-st-check ok (and (null (rv-parse-ir-verify-line (cat audit-head suites)))
-                                  (null (rv-parse-ir-verify-line (cat audit-head suites fuzz-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites fuzz-tail extc-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", Mach-O symbol cases 3/3" "") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", ELF address relocation cases 21/21" "") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", COFF address relocation cases 15/15" "") array-tail)))
@@ -7639,23 +7673,37 @@
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", indirect result register cases 2/2" "") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", native result validation cases 4/4" "") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", v512 85/85" "") array-tail)))
-                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", v256 32/32" "") array-tail)))
-                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", 32-bit C values 488/488" "") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", v256 36/36" "") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", 32-bit C values 505/505" "") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", reserved name cases 167/167" "") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", relocation site cases 28/28" "") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", whole dump cases 10/10" "") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", privileged and ELF dump cases 13/13" "") array-tail)))
-                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "v512 85/85, v256 32/32" "v256 32/32, v512 85/85") array-tail)))
-                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "488/488" "487/488") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "v512 85/85, v256 36/36" "v256 36/36, v512 85/85") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "505/505" "504/505") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", ELF address relocation cases 21/21, COFF address relocation cases 15/15" ", COFF address relocation cases 15/15, ELF address relocation cases 21/21") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "21/21" "20/21") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "3/3" "3/4") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "2/2" "1/2") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "v512 85/85" "v512 0/0") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "v512 85/85" "v512 1234567890123456789/1234567890123456789") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "v256 36/36" "v256 35/36") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "v256 36/36" "v256 0/0") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "32-bit C values 505/505" "32-bit C values 504/505") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "32-bit C values 505/505" "32-bit C values 0/0") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "reserved name cases 167/167" "reserved name cases 166/167") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "reserved name cases 167/167" "reserved name cases 0/0") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "relocation site cases 28/28" "relocation site cases 27/28") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "relocation site cases 28/28" "relocation site cases 0/0") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "whole dump cases 10/10" "whole dump cases 9/10") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "whole dump cases 10/10" "whole dump cases 0/0") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "privileged and ELF dump cases 13/13" "privileged and ELF dump cases 12/13") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "privileged and ELF dump cases 13/13" "privileged and ELF dump cases 0/0") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "reserved name cases 167/167, relocation site cases 28/28" "relocation site cases 28/28, reserved name cases 167/167") array-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites ", v256 36/36, 32-bit C values 505/505" ", 32-bit C values 505/505, v256 36/36") array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head suites ", FAIL")))
-                                  (null (rv-parse-ir-verify-line (cat audit-head suites "; fs-array 58/58 bound-searches=1067")))
-                                  (null (rv-parse-ir-verify-line (cat audit-head suites "; fs-array 58/58; fs-array-fuzz modules=2000 accepted=411 unsound=0 false-facts=0")))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only extc-tail)))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites "; fs-array 58/58" fuzz-tail extc-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head suites (s/replace-all array-tail "bound-searches=1067" "bound-searches1067"))))
                                   (null (rv-parse-ir-verify-line (cat audit-head suites (s/replace-all array-tail "58/58" "57/58"))))
                                   (null (rv-parse-ir-verify-line (cat audit-head suites (s/replace-all array-tail "58/58" "0/0"))))
@@ -7664,11 +7712,11 @@
                                   (null (rv-parse-ir-verify-line (cat audit-head suites (s/replace-all array-tail "bound-searches=1067" "bound-searches=1234567890123456789"))))
                                   (null (rv-parse-ir-verify-line (cat audit-head suites (s/replace-all array-tail "bound-searches=1067" "bound-searches=0"))))
                                   (null (rv-parse-ir-verify-line (cat audit-head suites (s/replace-all array-tail "bound-searches=1067" "bound-searches=01067"))))
-                                  (null (rv-parse-ir-verify-line (cat audit-head suites "; fs-array-fuzz modules=2000 accepted=411 unsound=0 false-facts=0; fs-array 58/58 bound-searches=1067")))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites fuzz-tail array-only extc-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head suites array-tail "; FAIL")))
-                                  (null (rv-parse-ir-verify-line (cat audit-head suites "; fs-array 58/58 bound-searches=1067; fs-array-fuzz modules=2000 accepted=411 unsound=1 false-facts=0")))
-                                  (null (rv-parse-ir-verify-line (cat audit-head suites "; fs-array 58/58 bound-searches=1067; fs-array-fuzz modules=2000 accepted=411 unsound=0 false-facts=1")))
-                                  (null (rv-parse-ir-verify-line (cat audit-head suites "; fs-array 58/58 bound-searches=1067; fs-array 58/58 bound-searches=1067; fs-array-fuzz modules=2000 accepted=411 unsound=0 false-facts=0")))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites (s/replace-all array-tail "unsound=0" "unsound=1"))))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites (s/replace-all array-tail "false-facts=0" "false-facts=1"))))
+                                  (null (rv-parse-ir-verify-line (cat audit-head suites array-only array-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head suites array-tail fuzz-tail)))
                                   (null (rv-parse-ir-verify-line (cat audit-head suites (s/replace-all array-tail "bound-searches=1067" "bound-searches=")))))
                           "malformed or contradictory static-audit suites/fs-array accepted"))

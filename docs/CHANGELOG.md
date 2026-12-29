@@ -6,6 +6,21 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Typed Alien-S freestanding leaves gain over-aligned stack buffers, slot addresses, borrowed pointers and pointer tables, C functions
+  and callbacks (`--allow-extern-c`) on x86-64, AArch64 and Wasm32, all covered by `--verify-ir`
+  ([rules](alien-s.md)). A new suite runs each pair of module forms in one program on x86-64 and QEMU AArch64.
+  - `--verify-ir` follows addresses that go to C in stack arguments: constants and static buffers are accepted there, and a result
+    that may be a constant or a leaf address is not written through. A static address stays tracked when the stack pointer moves up,
+    and in an over-aligned frame through both ways to address a word. A leaf may use the integer result of one callback parameter next
+    to a `void` one. A module may reach its static storage through up to 65,536 calling contexts.
+  - When a leaf calls another leaf, `--verify-ir` takes the result for an address in a stack buffer only if the callee can return it.
+    On x86-64 it also keeps checking accesses through a register that the callee does not write, which it used to forget.
+  - `--verify-ir` counts an address in a stack argument or a pointer table like one in a register when it decides which frame words C can
+    reach. The proof of which callback a call reaches follows every move of the AArch64 stack pointer and gives up on a frame word that
+    may be overwritten through a reloaded address. `alien-ir-verify` refuses an `@fn#k=` signature that `@fn=` does not list.
+  - A C function may overwrite the words that carried its stack arguments, so `--verify-ir` forgets them at the call and refuses to read
+    one back, also as a saved register. They may not reach the saved frame pointer or the return address. A frame address in a register
+    that a called leaf leaves alone still counts as one after the call.
 - The AlienDB guide says that `db.storage` can't take a checkpoint of more than 64 MiB, which can be 15 MiB of text in
   small rows, and that such a database doesn't open again after a crash in the middle of a WAL write. It shows how to
   read the complete transactions from it. The database design points to the known problems of change streams and

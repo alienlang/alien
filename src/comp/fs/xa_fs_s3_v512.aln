@@ -746,7 +746,8 @@
 ;; upper lanes. Returns `(cons insts-rev dirty)`.
 (def- xa-v5-aud-insts (iv j n have dirty valtbl cm fn-nm acc)
   (if (fx>= j n) (cons acc dirty)
-    (let* ((ins (vec-ref iv j)) (need (xa-v5-need ins valtbl cm)) (_n (xa-v5-chk-need need have fn-nm ins)) (call-p (equal (str (xa-air-inst-op ins)) "call.rt")))
+    (let* ((ins (vec-ref iv j)) (need (xa-v5-need ins valtbl cm)) (_n (xa-v5-chk-need need have fn-nm ins)) (op (str (xa-air-inst-op ins)))
+           (call-p (or (equal op "call.rt") (equal op "call.ext.raw"))))
       (xa-v5-aud-insts iv (fx+ j 1) n have (cond (call-p nil) ((fx> need 0) t) (t dirty)) valtbl cm fn-nm
         (cons ins (if (and call-p dirty) (cons (xa-air-mk-i0 "v.zeroupper" nil) acc) acc))))))
 

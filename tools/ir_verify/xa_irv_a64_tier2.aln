@@ -173,7 +173,7 @@
         (if (and (pairp it) (equal (xav-air-id (car it)) "func") (pairp (cdr it))) (cons it acc) acc)))))
 
 ;; Build map `air-fn-name -> (func ...)` from list of AIR-L functions `afns`.
-(def- xav-t2-air-fn-map (afns acc)
+(def xav-t2-air-fn-map (afns acc)
   (if (not (pairp afns))
     acc
     (let ((it (car afns)))
@@ -196,7 +196,7 @@
 
 ;; Bind one MIR entry `fe` to its AIR-L function from `lmod` (using `(air-fn NAME)`, exact name, or positional `pos-afn`).
 ;; Returns `(values ok msg afn)`.
-(def- xav-t2-bind-one-air-fn ((fe list) (fn-name str) afn-map pos-afn (has-lmod bool))
+(def xav-t2-bind-one-air-fn ((fe list) (fn-name str) afn-map pos-afn (has-lmod bool))
   (if (not has-lmod)
     (values t "OK" nil)
     (let* ((ev (if (fx= (xav-list-len fe) 7) (nth 6 fe) nil))
@@ -240,7 +240,7 @@
       (xav-t2-param-reps (cdr ps) (cons (if (and (pairp p) (pairp (cdr p))) (nth 1 p) "val") acc)))))
 
 ;; Derive the ABI convention list from AIR-L function attributes.
-(def- xav-t2-air-conv (attrs)
+(def xav-t2-air-conv (attrs)
   (let* ((c0 (if (xav-t2-conv-has-p attrs "raw-mv") (list "raw-mv") nil))
          (c1 (if (xav-t2-conv-has-p attrs "raw-f64-v2") (cons "raw-f64-v2" c0) c0))
          (c2 (if (xav-t2-conv-has-p attrs "fs-stack") (cons "fs-stack" c1) c1)))
@@ -766,7 +766,7 @@
             (if (and seen-bp (fixnump pro-sp) (not in-pro))
               (xav-t2-prove-frame-sp arch imap (fx+ i 1) n pro-sp (fx+ cur-sp (nth 3 ins)) nil t)
               nil))
-           ((and (equal ins '(mov-rr 31 29)) (fx< (fx+ i 1) n)
+           ((and (xav-a64-restore-sp-p ins) (fx< (fx+ i 1) n)
                  (equal (vec-ref imap (fx+ i 1)) '(ldp-post 29 30 31 2)))
             (xav-t2-prove-frame-sp arch imap (fx+ i 2) n pro-sp pro-sp nil seen-bp))
            ((and seen-bp (or (and (or (eq op 'sub-i) (eq op 'add-i) (eq op 'sub-r) (eq op 'add-r) (eq op 'mov-rr))
@@ -1765,7 +1765,7 @@
 (def- xav-t2-step-tok-a64-plain (op ins (idx i64) rmap tmap (pool vec))
   (cond
     ((equal ins '(mov-rr 29 31)) (put (put tmap "sp" "fp:0") "g:29" "fp:0"))
-    ((equal ins '(mov-rr 31 29)) (put tmap "sp" "fp:0"))
+    ((xav-a64-restore-sp-p ins) (put tmap "sp" "fp:0"))
     ((and (eq op 'v-movi0) (fx>= (xav-list-len ins) 2) (fixnump (nth 1 ins)))
      (put tmap (cat "f:" (str (nth 1 ins))) "imm:0"))
     ((and (eq op 'movz) (fx>= (xav-list-len ins) 4) (fixnump (nth 1 ins)) (fixnump (nth 2 ins)) (fixnump (nth 3 ins)))
@@ -2248,7 +2248,7 @@
            (xav-t2-check-calls-loop arch fn-name recs air-calls imap n out-bytes pset snaps pool (map) (map))
            (if (not ok)
              (values nil msg)
-             (xav-t2-check-no-stray-out-stores arch fn-name imap 0 n out-bytes used))))))))
+             (xav-t2-check-no-stray-out-stores arch fn-name imap 0 n out-bytes used nil nil))))))))
 
 ;; Tail loop checking each `(calls ...)` record in `recs` paired with its derived AIR-L call spec `acs`.
 (def- xav-t2-check-calls-loop ((arch str) (fn-name str) recs acs imap (n i64) (out-bytes i64) pset snaps (pool vec) uc us)
@@ -2260,28 +2260,29 @@
           (xav-t2-check-calls-loop arch fn-name (cdr recs) (if (pairp acs) (cdr acs) nil) imap n out-bytes pset snaps pool1 uc1 us1))))))
 
 ;; Reject any `[sp + disp]` overlapping `[0, out-bytes)` store at base `sp` depth not covered by `used` (ignoring
-;; AArch64 temporary `(sub-i 31 31 16) (str-x 16 31 0)` scratch spills).
-(def xav-t2-check-no-stray-out-stores ((arch str) (fn-name str) imap (i i64) (n i64) (out-bytes i64) used)
+;; AArch64 temporary `(sub-i 31 31 16) (str-x 16 31 0)` scratch spills). With instruction depths `sp-at` and Tier-2 call depths `bases`, the area is exact.
+(def xav-t2-check-no-stray-out-stores ((arch str) (fn-name str) imap (i i64) (n i64) (out-bytes i64) used bases sp-at)
   (cond
     ((or (fx<= out-bytes 0) (fx>= i n)) (values t "OK"))
-    ((has used i) (xav-t2-check-no-stray-out-stores arch fn-name imap (fx+ i 1) n out-bytes used))
+    ((has used i) (xav-t2-check-no-stray-out-stores arch fn-name imap (fx+ i 1) n out-bytes used bases sp-at))
     (t
-     (let* ((ins (vec-ref imap i))
-            (prev (if (fx> i 0) (vec-ref imap (fx- i 1)) nil))
+     (let* ((ins (vec-ref imap i)) (sp (if (null sp-at) 1 (at sp-at i))) (prev (if (fx> i 0) (vec-ref imap (fx- i 1)) nil))
+            (hit-p (lambda ((lo i64) (hi i64)) -> bool
+                     (if (or (null bases) (fx> sp 0)) (and (fx< lo out-bytes) (fx> hi 0)) (xav-t2-out-area-hit-p lo hi sp bases out-bytes))))
             (a64-tmp-spill (and (equal arch "a64") (equal ins '(str-x 16 31 0)) (equal prev '(sub-i 31 31 16))))
             (hit
               (cond
                 ((or a64-tmp-spill (not (pairp ins))) nil)
                 ((equal arch "a64")
                  (bind (is-st base lo hi) (xav-t2-a64-store-span ins)
-                   (and is-st (fx= base 31) (fx< lo out-bytes) (fx> hi 0))))
+                   (and is-st (fx= base 31) (funcall hit-p lo hi))))
                 (t
                  (bind (mk base disp w) (xav-amir-mem-info ins)
                    (and (or (fx= mk 3) (fx= mk 4) (fx= mk 5)) (fx= base 4)
-                        (fx< disp out-bytes) (fx> (fx+ disp w) 0)))))))
+                        (funcall hit-p disp (fx+ disp w))))))))
        (if hit
          (values nil (cat fn-name "@" (str i) ": stray store into Tier-2 outgoing stack area"))
-         (xav-t2-check-no-stray-out-stores arch fn-name imap (fx+ i 1) n out-bytes used))))))
+         (xav-t2-check-no-stray-out-stores arch fn-name imap (fx+ i 1) n out-bytes used bases sp-at))))))
 
 ;; True when `imap` contains at least one call instruction (`bl`/`blr` on a64, op `9`/`59` on x64).
 (def- xav-t2-has-any-call-p ((arch str) imap (i i64) (n i64)) -> bool
@@ -2967,7 +2968,3 @@
               (xav-list-fold (lambda ((m pair) nm) -> pair (cons (put (car m) nm "i64") (del (cdr m) nm))) acc nms)
               acc)))
         (cons tys gcs) (at cx 0)))))
-
-;; True when some instruction of `v[i, n)` transfers to a raw-word store.
-(def- xav-a64-csp-raw-word-calls-p ((v vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) nil) ((null (xav-a64-csp-raw-word-tgt v i (at v i))) (xav-a64-csp-raw-word-calls-p v (fx+ i 1) n)) (t t)))

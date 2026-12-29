@@ -8,6 +8,7 @@
 ;;;   4. One binary, two paths: `ALIEN_NO_AVX2=1` takes the scalar path through `(cpu-has-avx2-fma)`.
 ;;;   5. Vectors carried around loops as block parameters (swapped, rotated), functions that keep more 256-bit, 128-bit,
 ;;;      f32 and f64 values live than there are registers, and the startup probe beside bounded recursion or under a `v512` leaf.
+;;;      Values live across C calls and callbacks, which destroy every vector register.
 ;;;   6. Fail-closed compiler errors, and MIR mutations (guard, flag word, its address, vzeroupper on a live vector, calls and
 ;;;      conditional jumps, op 276 spelling) the verifier must reject.
 ;;;   7. Contract leaves that `-Os` inlines into a loop: exact lanes at -O1, -O2 and -Os, and unguarded calls refused at each.
@@ -418,6 +419,34 @@
     "  const float g = m_dot(a, b, 128, &w), t = m_two(a, b, 128); const int has2 = t == r || t == r + q, bad = g != r || (off && (has2 || w == 2)) || !(has2 || t == -1.0f || t == q - 1.0f);\n"
     "  printf(\"path=%s bad=%d width=%d\\n\", has2 ? \"avx2\" : \"scalar\", bad, (int)w); return bad; }\n"))
 
+;; `f_c` keeps vectors live across a C call that also gets a stack buffer. `f_cb` keeps 18 live across each callback of a
+;; loop, and `f_loc` gives it a local leaf.
+(def- ffi-als () -> str
+  (cat "(extern-c h_c ((p (ptr u64 mut)) (k i64)) -> i64 \"h_c\")\n(def t_init ((off i64)) -> i64 (cpu-features-init! off) (return 0))\n"
+    "(def- cb ((x i64)) -> i64 (return (+ x 11)))\n"
+    "(def f_c ((a (ptr f32 mut)) (n i64)) -> i64\n  (if (cpu-has-avx2-fma) (alloca-fixed q (array u64 4) (ptr-put-u64! q 0 5)\n"
+    "    (let* ((v f32x8 (v256-loadu-f32 a 0)) (w f32x8 (v256-add-f32 v v)) (r i64 (h_c q n)))\n"
+    "      (v256-storeu-f32 a 0 (v256-mul-f32 v w)) (return (+ r (ptr-load-u64 q 0))))))\n  (return -1))\n"
+    "(def f_cb ((g (c-fn ((x i64)) -> i64)) (a (ptr f32 mut)) (n i64)) -> i64\n  (if (cpu-has-avx2-fma) (let* ((r i64 0) (i i64 0) "
+    (cat-n 18 (lambda ((i i64)) -> str (cat "(v" (str i) " f32x8 (v256-mul-f32 (v256-loadu-f32 a 0) (v256-set1-f32 " (str i) ".0))) "))) ")\n    (while (< i n) "
+    (cat-n 18 (lambda ((i i64)) -> str (cat "(set! v" (str i) " (v256-add-f32 v" (str i) " v" (str (if (fx= i 17) 0 (fx+ i 1))) ")) ")))
+    "(set! r (+ r (call-fn-ptr g i))) (set! i (+ i 1)))\n    (let ((s f32x8 (v256-setzero-f32))) " (cat-n 18 (lambda ((i i64)) -> str (cat "(set! s (v256-add-f32 s v" (str i) ")) ")))
+    "(v256-storeu-f32 a 0 s)) (return r)))\n  (return -1))\n"
+    "(def f_loc ((a (ptr f32 mut)) (n i64)) -> i64 (return (call-leaf f_cb (leaf-addr cb) a n)))\n"))
+
+;; C driver for `ffi-als`: both C functions fill every YMM register with ones.
+(def- ffi-c () -> str
+  (cat (c-prelude) "\n#include \"ffi.h\"\nstatic int bad;\nstatic void clob(void) { __asm__ volatile("
+    (cat-n 16 (lambda ((i i64)) -> str (let ((r (str i))) (cat "\"vpcmpeqd %%ymm" r ", %%ymm" r ", %%ymm" r "\\n\"\n")))) "\"vzeroupper\" : : : \"xmm0\""
+    (cat-n 15 (lambda ((i i64)) -> str (cat ", \"xmm" (str (fx+ i 1)) "\""))) "); }\n"
+    "int64_t h_c(uint64_t *p, int64_t k) { clob(); p[0] += (uint64_t)k; return k * 2; }\n"
+    "static int64_t h_cb(int64_t x) { clob(); return x + 3; }\n"
+    "int main(void) { const int off = getenv(\"ALIEN_NO_AVX2\") != NULL; float a[8], v[18], m = 0; t_init(off); L(8, a[i] = (float)(i + 1))\n"
+    "  const int64_t r = f_c(a, 7); const int has = r != -1; L(8, bad += a[i] != (float)(has ? 2 * (i + 1) * (i + 1) : i + 1)) bad += has && r != 26;\n"
+    "  L(18, v[i] = (float)i) for (int j = 0; j < 4; j++) L(18, v[i] += v[(i + 1) % 18]) L(18, m += v[i])\n"
+    "  for (int k = 0; k < 2; k++) { L(8, a[i] = (float)(i + 1)) const int64_t q = k ? f_loc(a, 4) : f_cb(h_cb, a, 4); bad += q != (has ? (k ? 50 : 18) : -1); L(8, bad += a[i] != (has ? m : 1.0f) * (float)(i + 1)) }\n"
+    "  printf(\"path=%s bad=%d\\n\", has ? \"avx2\" : \"scalar\", bad); return bad != 0; }\n"))
+
 ;; Modules `(name . source)` in which a `v512` leaf and an AVX2 probe or its flag write end up in one leaf if `-Os` inlines the
 ;; private leaf that has only one caller: the helper into a `v512` leaf, or a `v512` leaf into one that probes. The last one picks
 ;; between a BF16 `v512` leaf and a `v256` leaf.
@@ -445,7 +474,7 @@
 (def- build-run ((alien str) (irv str) (cc str) (d str) (name str) (opt str)) -> bool (!io !fs !exec)
   (let* ((base (cat d "/" name opt)) (lbl (cat name " " opt)))
     (run-ok (cat lbl ": compile + verify-ir")
-      (list alien "--target" "x86-64-linux" opt "--allow-fp-simd" "--allow-bounded-recursion" "--file" (cat d "/" name ".als") "--out-obj" (cat base ".o")
+      (list alien "--target" "x86-64-linux" opt "--allow-fp-simd" (if (equal name "ffi") "--allow-extern-c" "--allow-bounded-recursion") "--file" (cat d "/" name ".als") "--out-obj" (cat base ".o")
             "--emit-header" (cat d "/" name ".h") "--emit-mir" (cat base ".mir") "--verify-ir" "--ir-verify-bin" irv))
     (if (equal cc "") nil
       (progn
@@ -765,13 +794,16 @@
         (write-file (cat d "/ret.c") (ret-c))
         (write-file (cat d "/mix.als") (mix-als))
         (write-file (cat d "/mix.c") (mix-c))
+        (write-file (cat d "/ffi.als") (ffi-als))
+        (write-file (cat d "/ffi.c") (ffi-c))
         (if (equal cc "") (print "[SKIP] live execution: cc, gcc or clang not found") nil)
         (let* ((r1 (build-run alien irv cc d "ops" "-O1")) (r2 (build-run alien irv cc d "ops" "-O2")) (r3 (build-run alien irv cc d "ops" "-Os"))
                (k1 (build-run alien irv cc d "kern" "-O1")) (k2 (build-run alien irv cc d "kern" "-O2")) (k3 (build-run alien irv cc d "kern" "-Os"))
                (p1 (build-run alien irv cc d "press" "-O1")) (p2 (build-run alien irv cc d "press" "-O2")) (p3 (build-run alien irv cc d "press" "-Os"))
                (t1 (build-run alien irv cc d "ret" "-O1")) (t2 (build-run alien irv cc d "ret" "-O2")) (t3 (build-run alien irv cc d "ret" "-Os"))
-               (m1 (build-run alien irv cc d "mix" "-O1")) (m2 (build-run alien irv cc d "mix" "-O2")) (m3 (build-run alien irv cc d "mix" "-Os")))
-          (if (and (not (equal cc "")) (not (and r1 r2 r3 k1 k2 k3 p1 p2 p3 t1 t2 t3 m1 m2 m3))) (print "[SKIP] AVX2 path: this CPU lacks AVX2, FMA or F16C") nil))
+               (m1 (build-run alien irv cc d "mix" "-O1")) (m2 (build-run alien irv cc d "mix" "-O2")) (m3 (build-run alien irv cc d "mix" "-Os"))
+               (f1 (build-run alien irv cc d "ffi" "-O1")) (f2 (build-run alien irv cc d "ffi" "-O2")) (f3 (build-run alien irv cc d "ffi" "-Os")))
+          (if (and (not (equal cc "")) (not (and r1 r2 r3 k1 k2 k3 p1 p2 p3 t1 t2 t3 m1 m2 m3 f1 f2 f3))) (print "[SKIP] AVX2 path: this CPU lacks AVX2, FMA or F16C") nil))
         (check-vzu d)
         (write-file (cat d "/loop.c") (loop-c))
         (run-inlined alien irv cc d "-O1") (run-inlined alien irv cc d "-O2") (run-inlined alien irv cc d "-Os")

@@ -5,8 +5,8 @@
 ;;; section plus the relocatable `linking` v2, `reloc.CODE`/`reloc.DATA`, and `target_features` custom sections.
 ;;; Policy authority is the CLI alone (`--strict-unpriv` plus explicit opt-ins): module metadata never widens what is
 ;;; accepted. This is a structural and policy decoder: operand-stack typing is left to the engine's own validator, and
-;;; an arity-exact abstract operand-stack pass only binds each merged relocated `i32.const` address (and every constant
-;;; base) to the memory accesses consuming it.
+;;; an arity-exact abstract operand-stack pass only binds each merged `i32.const` address provenance to the memory
+;;; accesses consuming it.
 
 (import wasm_checked :as wc)
 
@@ -315,7 +315,7 @@
   (cond
     ((equal a "--verify-wasm-fs") (list t r2 (put cfg "wasm-fs" v)))
     ((equal a "--allow-extern-c")
-     (let ((m (xwf-parse-extc v))) (if (stringp m) (list nil nil m) (list t r2 (put cfg "allow-extern-c" m)))))
+     (let ((m (xwf-parse-extc v))) (if (stringp m) (list nil nil m) (list t r2 (put cfg "wasm-allow-extern-c" m)))))
     ((equal a "--allow-wasm-import")
      (let ((m (xwf-wimp-loop (xwf-merge-segs-arrow (xwf-split v 44 0 0 nil) nil) (if (has cfg "allow-wasm-import") (get cfg "allow-wasm-import") (map)))))
        (if (stringp m) (list nil nil m) (list t r2 (put cfg "allow-wasm-import" m)))))
@@ -344,9 +344,12 @@
         (tv (get cfg "target-val")))
     (cond
       ((and (null wfs) (or (get cfg "allow-wasm-grow") (get cfg "allow-wasm-atomics")
-                           (has cfg "allow-extern-c") (has cfg "allow-wasm-import") (get cfg "wasm-relaxed-simd")
+                           (has cfg "wasm-allow-extern-c") (has cfg "allow-wasm-import") (get cfg "wasm-relaxed-simd")
                            (has cfg "max-recursion-depth") (has cfg "wasm-trap-import") (has cfg "wasm-kind")))
        "Wasm32 policy flags (--allow-wasm-grow, --allow-wasm-atomics, --allow-extern-c, --allow-wasm-import, --wasm-feature, --max-recursion-depth, --wasm-trap-import, --wasm-kind) require --verify-wasm-fs (--allow-static-mut, --allow-bounded-recursion, --max-stack-bytes are shared with MIR audits)")
+      ((and (get cfg "allow-extern-c") (has cfg "wasm-allow-extern-c")) "duplicate --allow-extern-c flag")
+      ((and (not (null wfs)) (get cfg "allow-extern-c") (not (has cfg "wasm-allow-extern-c")))
+       "--verify-wasm-fs requires valued --allow-extern-c <none|sym:params->results,...> (boolean --allow-extern-c is native-only)")
       ((has cfg "max-recursion-depth") "--max-recursion-depth is unsupported and fails closed")
       ((and (or (get cfg "wasm-target") wfs (get cfg "wasm-fs-self-test"))
             (or (get cfg "allow-priv-isa") (get cfg "allow-crc32")))
@@ -384,7 +387,7 @@
       (xwf-mput "smut" (not (null (get cfg "allow-static-mut"))))
       (xwf-mput "grow" (not (null (get cfg "allow-wasm-grow"))))
       (xwf-mput "atomics" (not (null (get cfg "allow-wasm-atomics"))))
-      (xwf-mput "extc" (get cfg "allow-extern-c"))
+      (xwf-mput "extc" (get cfg "wasm-allow-extern-c"))
       (xwf-mput "wimp" (get cfg "allow-wasm-import"))
       (xwf-mput "relaxed" (not (null (get cfg "wasm-relaxed-simd"))))
       (xwf-mput "br" br-p)
@@ -1978,12 +1981,13 @@
   (if (or (null a) (fx= (map-len a) 0)) t
     (map-fold (lambda (ok k v) (and ok (xwf-pp-sub-p v (if (null b) nil (get b k))))) t a)))
 
-;; Join two access-extent records `(vec width offset wr)`, keeping the worst `width + offset` and any write.
+;; Join two access-extent records `(vec width offset wr)`, keeping the worst `width + offset` and any write. `wr` is nil for a read, t for
+;; a write, or `ext` for an address passed to code outside the module, which may write through it. A real write wins.
 (def- xwf-ac-join ((o any) (ac vec)) -> vec
   (if (not (vecp o))
     ac
     (let ((w (if (fx>= (fx+ (at o 0) (at o 1)) (fx+ (at ac 0) (at ac 1))) o ac)))
-      (vec (at w 0) (at w 1) (or (at ac 2) (at o 2))))))
+      (vec (at w 0) (at w 1) (if (eq (at ac 2) 'ext) (or (at o 2) 'ext) (or (at ac 2) (at o 2)))))))
 
 ;; True when access-extent record `a` is subsumed by `b`.
 (def- xwf-ac-sub-p ((a vec) (b any)) -> bool
@@ -2078,10 +2082,10 @@
 ;; Bind the provenance `pv` of an address operand into `(cons ms bs)`: relocatable sites fold into `fd`, parameter
 ;; indices fold into `pac` (preserving exact `(width, offset, wr)` for unmodified params in `epset`, and into `pmem`
 ;; when feeding a 5-byte padded memarg site), and known constant/relocatable memarg bases merge into `kb`. `wr-mode`
-;; is -1 to infer from `r`, 0 to force a read, or 1 to force a write.
+;; is -1 to infer from `r`, 0 to force a read, or 1 for an argument of code outside the module (`ext`).
 (def- xwf-bind-addr ((r vec) (ar i64) (pv vec) (wr-mode i64) (m any) (ms vec) (bs vec)) -> (pair vec vec)
   (let* ((bulk-p (or (fx= (at r 0) 65544) (fx= (at r 0) 65546) (fx= (at r 0) 65547)))
-         (wr (cond ((fx= wr-mode 1) t) ((fx= wr-mode 0) nil) (bulk-p t) (t (xwf-mem-write-p (at r 0)))))
+         (wr (cond ((fx= wr-mode 1) 'ext) ((fx= wr-mode 0) nil) (bulk-p t) (t (xwf-mem-write-p (at r 0)))))
          (ac-dr (vec 0 0 wr))
          (ac-ex (if (or bulk-p (fx>= wr-mode 0)) ac-dr (vec (at r 1) (at r 2) wr)))
          (fd2 (xwf-bind-sites (at pv 0) (at pv 6) ac-ex ac-dr (at ms 0)))
@@ -2636,14 +2640,17 @@
     (t ad)))
 
 ;; Bounds and write policy of a relocated memory access against data symbol `sy`: a defined symbol needs
-;; `0 <= addend` and `addend + offset + width <= size`, and no store or bulk write may target a `.rodata.*` symbol
+;; `0 <= addend` and `addend + offset + width <= size`, and no store, bulk write or C argument may target a `.rodata.*` symbol
 ;; (`offset` is the memarg offset for a relocated `i32.const` base, or the constant base `K` for a relocated memarg).
-(def- xwf-check-access ((sy vec) (ad i64) (off i64) (nb i64) (wr bool) (m any) (pol any)) -> i64
+(def- xwf-check-access ((sy vec) (ad i64) (off i64) (nb i64) (wr any) (m any) (pol any)) -> i64
   (cond
     ((not (fx= (fxand (at sy 1) 16) 0)) (xwf-die (cat "memory access through undefined data symbol " (at sy 2) " is forbidden")))
     ((fx> (fx+ (xwf-check-addend sy ad pol) (fx+ off nb)) (at sy 6))
      (xwf-die (cat "relocated " (str nb) "-byte access at addend " (str ad) " + offset " (str off) " overruns data symbol "
                    (at sy 2) " (size " (str (at sy 6)) ")")))
+    ((and (eq wr 'ext) (xwf-rodata-sym-p sy m))
+     (xwf-die (cat "address of read-only data symbol " (at sy 2) " (a const-cstr, const-bytes or const-table) passed to a C function or callback, which could write through it: "
+                   "Wasm has no read-only memory, so pass a copy in a stack buffer or a static-buf")))
     ((and wr (xwf-rodata-sym-p sy m))
      (xwf-die (cat "store or bulk write through a relocated address of read-only data symbol " (at sy 2))))
     (t ad)))

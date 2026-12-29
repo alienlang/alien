@@ -2808,7 +2808,18 @@
     ((and (eq (xa-air-v-op-tag (car args)) 'var) (has fpm (str (xa-air-v-op-arg1 (car args))))) t)
     (t (xa-be-remat-arg-fp-p (cdr args) fpm))))
 
-;; Propagate zero-offset `l.alloca` bindings (`am`), frame-derived pointers (`fpm`), bounded unsigned index defs
+;; Buffer offset of `op args` when it copies a name of `am` or, in a Typed Alien-S leaf, moves one by a constant; else nil.
+(def- xa-be-remat-step-off (op args am)
+  (let* ((a (if (pairp args) (car args) nil)) (b (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
+         (o (if (and (pairp a) (eq (xa-air-v-op-tag a) 'var)) (get am (str (xa-air-v-op-arg1 a))) nil))
+         (k (if (and (pairp b) (eq (xa-air-v-op-tag b) 'imm-i)) (xa-air-v-op-arg1 b) nil)))
+    (cond ((null o) nil)
+          ((null b) (if (or (equal op "l.ptr.to.i64") (equal op "l.i64.to.ptr") (equal op "l.copy")) o nil))
+          ((not (and (has am 's3-remat) (xa-air-s3-fixnum-p k) (fx>= k 0) (fx<= k 65536))) nil)
+          ((or (equal op "l.add") (equal op "l.ptr.add")) (fx+ o k))
+          (t nil))))
+
+;; Propagate `l.alloca` bindings with their offsets (`am`), frame-derived pointers (`fpm`), bounded unsigned index defs
 ;; (`ubm`: `l.and`/`l.urem`/`l.lshr`/`l.zext`), and call-argument frame-pointer GPRs (`cfgprs`) in one block in O(I).
 (def- xa-be-remat-alias-insts (insts i n valtbl am fpm ubm cfgprs)
   (if (fx>= i n)
@@ -2818,12 +2829,8 @@
            (dsts (xa-air-inst-dsts ins))
            (args (xa-air-inst-args ins))
            (one-d (and (pairp dsts) (null (cdr dsts))))
-           (am1
-             (if (and one-d (or (equal op "l.ptr.to.i64") (equal op "l.i64.to.ptr") (equal op "l.copy"))
-                      (pairp args) (null (cdr args)) (eq (xa-air-v-op-tag (car args)) 'var))
-               (let ((sn (str (xa-air-v-op-arg1 (car args)))))
-                 (if (has am sn) (put am (str (xa-air-v-dst-name (car dsts))) (get am sn)) am))
-               am))
+           (off (if one-d (xa-be-remat-step-off op args am) nil))
+           (am1 (if (null off) am (put am (str (xa-air-v-dst-name (car dsts))) off)))
            (fpm1
              (if (and one-d
                       (or (equal op "l.ptr.to.i64") (equal op "l.i64.to.ptr") (equal op "l.copy")
@@ -2885,33 +2892,37 @@
           gs)))
     '(11) fp-vids))
 
-;; Rebuild vector `v` in ONE single O(V) pass replacing every index present in `repl` with `(cons 'alloca off)`
-;; (when `pair-p`) or `(list 'alloca off)` (otherwise); avoids O(A * V) repeated persistent `vec-set` copies.
-(def- xa-be-remat-patch-vec (v i repl pair-p acc)
+;; Rebuild vector `v` in ONE single O(V) pass replacing every index present in `repl` with `(cons tag off)`
+;; (when `pair-p`) or `(list tag off)` (otherwise); avoids O(A * V) repeated persistent `vec-set` copies.
+(def- xa-be-remat-patch-vec (v i repl tag pair-p acc)
   (if (fx< i 0)
     (xa-air-list-to-vec acc)
     (let ((off (get repl i)))
       (xa-be-remat-patch-vec v
         (fx- i 1)
         repl
+        tag
         pair-p
         (cons
           (cond
             ((null off) (vec-ref v i))
-            (pair-p (cons 'alloca off))
-            (t (list 'alloca off)))
+            (pair-p (cons tag off))
+            (t (list tag off)))
           acc)))))
 
 ;; Shared x86-64/AArch64 linear-time (`O(I + A log A + V + E)`) spilled `l.alloca` + `l.ptr.to.i64`/`l.i64.to.ptr`/`l.copy`
-;; alias rematerialization: converts spilled `(raw-slot k)` frame pointers (and every pointer to a demoted vector's slot, so
+;; and constant-offset alias rematerialization: converts spilled `(raw-slot k)` frame pointers (and every pointer to a demoted vector's slot, so
 ;; those never use up the GPRs that temp saves may touch) into `(alloca eff-off)` and records live
 ;; frame-derived GPRs in `fr[22]['xa-al-gprs]` (even when zero allocas spilled) so temp saves never spill frame addresses.
+;; In an over-aligned frame the location is `(alloca-sp off)`: `a-base` and `off` count from the realigned `sp`/`rsp`.
 (def xa-be-remat-spilled-allocas (ra-res fr air-l-fn mfn vmap target a-base a-map use-lv-p)
-  (let ((lm (xa-air-ra-res-loc-map ra-res))
-        (lv (xa-air-ra-res-loc-vec ra-res))
-        (fnm (vec-ref mfn 1)))
+  (let* ((lm (xa-air-ra-res-loc-map ra-res))
+         (lv (xa-air-ra-res-loc-vec ra-res))
+         (fnm (vec-ref mfn 1))
+         (al-p (and (mapp a-map) (has a-map 'align)))
+         (tag (if al-p 'alloca-sp 'alloca)))
     (if (or (null a-map) (fx= (map-len a-map) 0)
-            (and (stringp fnm) (fx>= (len fnm) 3) (string-eq-at fnm 0 "rt_")))
+            (and (not al-p) (stringp fnm) (fx>= (len fnm) 3) (string-eq-at fnm 0 "rt_")))
       (vec ra-res (if use-lv-p (or lv lm) lm) fr)
       (let* ((ord (xa-air-ra-res-order ra-res))
              (mblks (xa-air-ra-mfn-blks mfn))
@@ -2932,8 +2943,8 @@
                         (if (or (xa-air-ra-raw-slot-p loc) (and (stringp loc) (xa-s3-v256-slot-name-p dn)))
                           (let* ((off (fx+ a-base aoff))
                                  (r1 (put (at acc 0) vid off))
-                                 (l1 (put (at acc 1) vid (list 'alloca off)))
-                                 (x1 (if xm-map-p (put (at acc 2) dn (cons 'alloca off)) (at acc 2))))
+                                 (l1 (put (at acc 1) vid (list tag off)))
+                                 (x1 (if xm-map-p (put (at acc 2) dn (cons tag off)) (at acc 2))))
                             (vec r1 l1 x1))
                           acc)))
                     (vec (map) lm xm0) am))
@@ -2954,8 +2965,8 @@
              (fr-ag (if (eq am3 a-map) fr (vec-set fr 22 am3))))
         (if (fx= (map-len repl) 0)
           (vec ra-res (if use-lv-p (or lv lm) lm) fr-ag)
-          (let* ((lv1 (if (vecp lv) (xa-be-remat-patch-vec lv (fx- (vec-len lv) 1) repl nil nil) lv))
-                 (xm1 (if (vecp xm0) (xa-be-remat-patch-vec xm0 (fx- (vec-len xm0) 1) repl t nil) (at st0 2)))
+          (let* ((lv1 (if (vecp lv) (xa-be-remat-patch-vec lv (fx- (vec-len lv) 1) repl tag nil nil) lv))
+                 (xm1 (if (vecp xm0) (xa-be-remat-patch-vec xm0 (fx- (vec-len xm0) 1) repl tag t nil) (at st0 2)))
                  (pcs1 (xa-air-ra-retarget-parcopies ra-res mfn lm1 repl target))
                  (ra1 (vec-set (vec-set (vec-set ra-res 3 lm1) 4 lv1) 13 pcs1))
                  (fr1 (vec-set fr-ag 25 xm1)))

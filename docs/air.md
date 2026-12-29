@@ -345,7 +345,7 @@ Calls and control (H and L share these):
 - **`call.rt R args`:** runtime ABI call (§7.4)
 - **`call.ext (sym S) (i N) args`:** privileged external C-ABI call (`N` = fixed arg count for variadics, `0` = non-variadic; only runtime code passes `N > 0`, as `extern-c` declares fixed signatures); raw scalar operands/return only (never `val`), `may-safepoint`, flushes `hp`/`hl`, chains FP-segment, clobbers caller-saved + root regs (C re-entry below)
 - **`call.ext.ind (str SIG) (i 0) p args`:** the same call through the raw C function pointer `p` (`call-c-fn`), with the fixed signature `SIG` (`"t0,t1->ret"`)
-- **`call.ext.raw (sym S) (i N) args`:** privileged host-ABI raw C call (`nogc`); emits a plain C call without touching TC, `gs:`/`x28`, `hp`/`hl`, or FP-segment (used inside `--lib` lifecycle routines running on host TLS); its callee cannot re-enter Alien, so it needs no root saves
+- **`call.ext.raw (sym S) (i N) args`:** privileged host-ABI raw C call (`nogc`); emits a plain C call without touching TC, `gs:`/`x28`, `hp`/`hl`, or FP-segment (used inside `--lib` lifecycle routines running on host TLS); its callee cannot re-enter Alien, so it needs no root saves. Typed Alien-S `extern-c` and `call-fn-ptr` calls whose declared return type is `(c-fn ...)` carry the `ext-cb-ret` attribute; the backends mark those call sites and freestanding `--emit-mir` dumps record their instruction indices as `(ext-cb-ret IDX ...)` evidence, which `alien-ir-verify --strict-unpriv --allow-extern-c` validates before granting the returned value callback provenance. When one function calls callbacks with different signatures, the dump also records `(ext-cb-sig (IDX SIG) ...)`, which may name only signatures declared by `--extern-c-fp-args`
 - **`tailcall` `tailcall.u` `tailcall.clo` `tailcall.rt`:** guaranteed, terminators
 - **`h.mv.call`:** dynamic-arity values
 - **`h.catch.enter` `h.catch.exit` `h.catch-ret`:** [`catch-return`](language-guide.md#conditionals-branching--non-local-return-catch-return) region (§5.6)
@@ -716,7 +716,7 @@ The register allocator and frame builder implement R1-R4; the front end never th
   path, load through a SIB or unknown-offset frame address, or load its caller's frame above the return
   address outside its verified Tier-2 incoming stack-argument window (R4). The only exception is an
   8-byte load of a high integer lane that runs past the end of a staged 16-byte vector
-  ([`xa-be-x64-emit-v-extract-mem`](../src/be/x64/xa_be_x64_isel_b.aln#L2495) loads the 8-byte half that holds the
+  ([`xa-be-x64-emit-v-extract-mem`](../src/be/x64/xa_be_x64_isel_b.aln#L2502) loads the 8-byte half that holds the
   lane, so it does not need it): its next instruction must be a `shl` that discards every such byte,
   and an ALU instruction must rewrite the flags (whose `CF`, and the
   `OF` a multi-bit shift leaves undefined, may hold such a bit) before anything reads them or control leaves
@@ -896,7 +896,7 @@ Instruction selection runs **before** register allocation and produces target MI
   is callee-saved, falling back to `fp-tmp` when a cycle has a slot-to-slot copy), with FP slot-to-slot moves
   through `r11`. The frame descriptor names that scratch in slot 28, and separately holds the number of FP
   argument registers (8, or 6 on hosted Win64) in slot 29 and the XMM temporary list in slot 30
-  ([`xa-be-x64-fr-with-scratch`](../src/be/x64/xa_be_x64.aln#L1228));
+  ([`xa-be-x64-fr-with-scratch`](../src/be/x64/xa_be_x64.aln#L1231));
   SIMD cycles keep their 16-, 32-, and 64-byte frame temps (`simd-tmp`, `ymm-tmp`, `zmm-tmp`) and any x86-64
   in-memory FP/SIMD cycle breaks at an FP/SIMD register destination (`xa-air-ra-parcopy-find-reg-pair`) so a
   full-width reload never reads unwritten stack bytes. A GPR value never passes through an XMM register, so

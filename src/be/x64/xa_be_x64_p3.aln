@@ -2265,3 +2265,86 @@
 (def xa-be-x64-p3-drop-orphans (ir fr)
   (if (or (xa-be-x64-fr-frameless-p fr) (fx<= (xa-be-x64-fr-tot-bytes fr) 128)) ir
     (let ((r (xa-be-x64-p3-orphans-rw ir (xa-be-x64-collect-ref-lbls ir (map)) nil nil nil))) (if (null r) ir r))))
+
+;;; ============================================================================
+;;; Typed Alien-S Phase 3 x86-64 Backend Helpers
+;;; ============================================================================
+;;; Sibling module of src/xa_be_x64*.aln for over-aligned stack frames (32/64B),
+;;; A - 16 stack-clash probing, aligned alloca addressing, and leaf-addr emission.
+
+;; Return the dynamic stack alignment requirement (`32` or `64`) recorded in `fr`'s alloca map, or `0` if standard 16B.
+(def- xa-be-x64-p3-alloca-align (fr)
+  (let* ((am (xa-be-x64-fr-alloca-map fr))
+         (al (if (mapp am) (get am 'align) nil)))
+    (if (and (numberp al) (fx> al 16)) al 0)))
+
+;; Emit x86-64 prologue dynamic stack realignment `(31 4 -A)` (`and rsp, -A`) when `fr` requires >16B alignment.
+(def xa-be-x64-p3-emit-realign (fr st)
+  (let ((al (xa-be-x64-p3-alloca-align fr)))
+    (if (fx> al 16)
+      (xa-be-x64-emit (list 31 4 (fx- 0 al)) st)
+      st)))
+
+;; View of frame `fr` for code that runs while `rsp` sits `n` bytes below its body value (pushes, outgoing stack arguments). Every
+;; operand load between such a move and its undo must use this view, or a spilled over-aligned address comes out `n` too low.
+(def xa-be-x64-p3-fr-lowered (fr n)
+  (if (fx= (xa-be-x64-p3-alloca-align fr) 0) fr (vec-set fr 22 (put (xa-be-x64-fr-alloca-map fr) 'sp-low n))))
+
+;; Offset of the `l.alloca` area of `fr` from the register that addresses it: the realigned `rsp` (above any outgoing stack
+;; arguments) when over-aligned, else the unmoved `rbp`.
+(def xa-be-x64-p3-remat-base (fr)
+  (let ((al (xa-be-x64-p3-alloca-align fr)) (t2o (if (fx> (vec-len fr) 27) (vec-ref fr 27) 0)))
+    (cond ((fx= al 0) (xa-be-x64-fr-alloca-base fr)) ((fx> t2o 0) (xa-air-ra-align-up t2o al)) (t 0))))
+
+;; Resolved location `xloc` as seen by code that runs under frame view `fr`: an `rsp`-relative buffer address also counts the bytes
+;; `xa-be-x64-p3-fr-lowered` says `rsp` was lowered by.
+(def xa-be-x64-p3-low-xloc (xloc fr)
+  (let ((low (if (eq (car xloc) 'alloca-sp) (get (xa-be-x64-fr-alloca-map fr) 'sp-low) nil)))
+    (if (numberp low) (cons 'alloca-sp (fx+ (cdr xloc) low)) xloc)))
+
+;; `r-d = rsp + off`.
+(def xa-be-x64-p3-sp-addr (r-d off st)
+  (xa-be-x64-emit (if (fx= off 0) (list 1 r-d 4) (list 14 r-d 4 off)) st))
+
+;; Materialize an `l.alloca` address on x86-64: uses `lea r-d, [rsp + off]` when dynamically realigned (>16B),
+;; keeping aligned slot base anchored to aligned `rsp` separately from unaligned `rbp`.
+(def xa-be-x64-p3-emit-alloca (d0-xloc aoff fr st)
+  (let* ((dg (xa-be-x64-op-gpr-id d0-xloc)) (r-d (if (fx>= dg 0) dg 11)) (off (fx+ (xa-be-x64-p3-remat-base fr) aoff)))
+    (xa-be-x64-store-gpr d0-xloc r-d
+      (if (fx= (xa-be-x64-p3-alloca-align fr) 0) (xa-be-x64-load-alloca-gpr r-d off st) (xa-be-x64-p3-sp-addr r-d off st)))))
+
+;; Build descending 4 KiB x86-64 probes strictly within `[rbp - fixed-tot, rbp)` plus final `[rsp]` touch.
+(def- xa-be-x64-p3-probe-insts (off fixed-tot acc)
+  (if (fx< off (fx- 0 fixed-tot))
+    (reverse (cons '(142 4 0 0) acc))
+    (xa-be-x64-p3-probe-insts (fx- off 4096) fixed-tot (cons (list 142 5 off 0) acc))))
+
+;; Insert 4 KiB stack-clash probes on x86-64 frames where `fixed-tot + align-pad > 4096` (charging exact `A - 16`).
+(def xa-be-x64-p3-probe-scan (xs phase fixed-tot pad acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((and (fx= phase 0) (fx= op 0)) (xa-be-x64-p3-probe-scan r1 0 0 0 (cons ins acc)))
+        ((and (fx= phase 0) (equal ins '(18 5))) (xa-be-x64-p3-probe-scan r1 1 0 0 (cons ins acc)))
+        ((and (fx= phase 1) (equal ins '(1 5 4))) (xa-be-x64-p3-probe-scan r1 2 0 0 (cons ins acc)))
+        ((and (fx= phase 2) (or (fx= op 20) (fx= op 18)))
+         (xa-be-x64-p3-probe-scan r1 2 (fx+ fixed-tot 8) pad (cons ins acc)))
+        ((and (fx= phase 2) (fx= op 12) (fx= (nth 1 ins) 4) (numberp (nth 2 ins)))
+         (xa-be-x64-p3-probe-scan r1 2 (fx+ fixed-tot (nth 2 ins)) pad (cons ins acc)))
+        ((and (fx= phase 2) (fx= op 31) (fx= (nth 1 ins) 4)
+              (or (equal (nth 2 ins) -32) (equal (nth 2 ins) -64)))
+         (let ((p (fx- (fx- 0 (nth 2 ins)) 16)))
+           (xa-be-x64-p3-probe-scan r1 2 fixed-tot (if (fx> p pad) p pad) (cons ins acc))))
+        ((and (fx= phase 2) (fx= op 3) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0))
+         (xa-be-x64-p3-probe-scan r1 2 fixed-tot pad (cons ins acc)))
+        ((and (fx= phase 2) (fx> (fx+ fixed-tot pad) 4096))
+         (xa-append-fast (reverse acc) (xa-append-fast (xa-be-x64-p3-probe-insts -4096 fixed-tot nil) xs)))
+        (t (xa-append-fast (reverse acc) xs))))))
+
+;; Rematerialize any RA-spilled cached `l.cpu.has` flag directly at its uses so stack-slot spills never lose `alien-ir-verify` guard proofs.
+(def xa-be-x64-sink-spilled-cpuhas-fn (fn vmap loc-map)
+  (let* ((blks (xa-air-fn-blocks fn))
+         (nb (if (vecp blks) (vec-len blks) 0))
+         (sp-m (if (fx= nb 0) nil (xa-be-x64-sch-scan-blks blks 0 nb vmap loc-map nil))))
+    (if (null sp-m) nil (xa-air-opt-rebuild-fn fn (xa-be-x64-sch-rw-blks blks 0 nb sp-m (xa-air-fn-valtbl fn) 0 nil)))))

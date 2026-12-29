@@ -3,6 +3,15 @@
 ;;; ELF64 section-name and `Elf64_Rela` helpers factored out of src/obj/xa_obj_elf.aln.
 ;;; Pure Stage-0 Alien dialect (zero defvar/setq/while).
 
+;; Exact byte size of 128-bit VEX (`0F` map, W=0, L=0) reg-reg op: 4 B (`C5`) when `rm < 8`, else 5 B (`C4`).
+(def xa-vex128-rr-size (rm) (if (fx< rm 8) 4 5))
+;; Emit 128-bit VEX (`0F` map, W=0, L=0) reg-reg op `opc` with `pp`, `dst`, `vvvv`, `rm`.
+(def xa-enc-vex128-rr (pp opc dst vvvv rm acc)
+  (let ((b2 (xa-vex-b2-pp 0 vvvv 0 pp)) (mrm (xa-modrm 3 (xa-reg-lo dst) (xa-reg-lo rm))))
+    (if (fx< rm 8)
+      (cons (xa-pk4 197 (fxor (fxshl (fx- 1 (xa-reg-hi dst)) 7) b2) opc mrm) acc)
+      (cons (xa-pk5 196 (xa-vex-b1 (xa-reg-hi dst) 1 1) b2 opc mrm) acc))))
+
 ;; Validate control-register number for `mov-rcr` (`cr` in `{0,2,3,4}`) or `mov-crr` (`cr` in `{0,3,4}`).
 (def- xa-p3-chk-cr ((cr i64) (wr-p bool)) -> i64
   (cond

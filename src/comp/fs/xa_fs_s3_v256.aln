@@ -584,8 +584,10 @@
 ;; Destinations as `(var name)` operands.
 (def- xa-y-dst-vars (ds acc) (if (null ds) acc (xa-y-dst-vars (cdr ds) (cons (xa-air-vop (xa-air-v-dst-name (car ds))) acc))))
 
-;; Callee name of a direct leaf call, or nil.
-(def- xa-y-callee (ins) (if (equal (str (xa-air-inst-op ins)) "call.rt") (xa-air-v-callee-name (xa-air-inst-args ins)) nil))
+;; Callee name of a direct leaf call, "" for a C call or a callback (which destroy every YMM register too), or nil.
+(def- xa-y-callee (ins)
+  (let ((op (str (xa-air-inst-op ins))))
+    (cond ((equal op "call.rt") (xa-air-v-callee-name (xa-air-inst-args ins))) ((equal op "call.ext.raw") "") (t nil))))
 
 ;; Reject AVX2 work reachable without a taken `(cpu-has-avx2-fma)` branch (`un` = the unproven block set).
 (def- xa-y-check-guards (bs b i un wm lm pre nm)

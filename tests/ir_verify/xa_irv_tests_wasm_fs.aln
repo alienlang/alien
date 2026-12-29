@@ -243,6 +243,13 @@
                (xwt-feats-base) (append (list 5) (append (xwt-uleb (xwt-len si)) si)) 2
                (list (list 0 65 0 11 8 1 2 3 4 5 6 7 8)) nil dc)))
 
+;; Object with data symbol 4 `ro` in segment `seg` that also imports C function `env.puts : (i32)->(i32)` (function 0, symbol 3).
+(def- xwt-obj-data-puts ((leaf list) (seg str)) -> str
+  (let ((si (append (list 1) (append (xwt-name seg) (list 0 0)))))
+    (xwt-obj-d leaf (xwt-framed-items) (list (vec "env" "puts" 0 (list 1))) (list (list 0 16 0) (append (list 1 2) (append (xwt-name "ro") (list 0 0 8)))) 0
+               (xwt-feats-base) (append (list 5) (append (xwt-uleb (xwt-len si)) si)) 2
+               (list (list 0 65 0 11 8 1 2 3 4 5 6 7 8)) nil nil)))
+
 ;; `.rodata.ro` object declaring DataCount, so bulk-memory data-segment opcodes in `leaf` decode and reach the policy gate.
 (def- xwt-obj-dcount ((leaf list)) -> str
   (xwt-obj-data-x leaf 2 ".rodata.ro" 0 t))
@@ -693,7 +700,7 @@
            "not dominated by verified unsigned depth guard"))))
 
 (def xwt-cases () -> list
-  (xwt-flat (list (xwt-cases-obj) (xwt-cases-sym) (xwt-cases-host-sym) (xwt-cases-decode) (xwt-cases-frame) (xwt-cases-data) (xwt-cases-stack)
+  (xwt-flat (list (xwt-cases-obj) (xwt-cases-sym) (xwt-cases-host-sym) (xwt-cases-decode) (xwt-cases-frame) (xwt-cases-data) (xwt-cases-c-arg) (xwt-cases-stack)
                   (xwt-cases-merge) (xwt-cases-merge-b) (xwt-cases-wide) (xwt-cases-wide-neg) (xwt-cases-reach) (xwt-cases-gates) (xwt-cases-trap-budget)
                   (xwt-cases-def-trap) (xwt-cases-def-trap-neg) (xwt-cases-bulk) (xwt-cases-r4) (xwt-cases-r5)
                   (xwt-cases-r6-h1) (xwt-cases-r6-h2) (xwt-cases-fe-cmpxchg) (xwt-cases-linked) (xwt-cases-limits) (xwt-cases-names)
@@ -965,6 +972,19 @@
     (vec "obj WASM_SEG_FLAG_STRINGS segment" (xwt-obj-data-sf (xwt-leaf-items) 2 ".rodata.ro" 1) nil
          "data segment .rodata.ro has WASM_SEGMENT_INFO flags 0x1 (must be 0)")
     (vec "obj WASM_SEGMENT_INFO retain flag" (xwt-obj-data-sf (xwt-leaf-items) 2 ".rodata.ro" 4) nil "(must be 0)")))
+
+;; A `.rodata` address that goes to C is refused with its own reason, which a real store beside it outranks. A `.data` address may go.
+(def- xwt-cases-c-arg () -> list
+  (let ((fl (list "--allow-extern-c" "puts:i32->i32")) (ro ".rodata.ro") (why "read-only data symbol ro (a const-cstr, const-bytes or const-table) passed to a C function or callback")
+        (st (list 65 0 54 2 0)) (arg (list 65 (vec 4 0 4))) (call (list 16 (vec 0 0 3) 26)) (end (list 66 7 11)))
+    (list
+      (vec "obj rodata address passed to C" (xwt-obj-data-puts (append arg (append call end)) ro) fl why)
+      (vec "obj derived rodata address passed to C" (xwt-obj-data-puts (append arg (append (list 32 0 106) (append call end))) ro) fl why)
+      (vec "obj rodata address stored through, then passed to C"
+           (xwt-obj-data-puts (append arg (append (list 34 0) (append st (append (list 32 0) (append call end))))) ro) fl "store or bulk write through a relocated address")
+      (vec "obj rodata address passed to C, then stored through"
+           (xwt-obj-data-puts (append arg (append (list 34 0) (append call (append (list 32 0) (append st end))))) ro) fl "store or bulk write through a relocated address")
+      (vec "obj .data address passed to C" (xwt-obj-data-puts (append arg (append call end)) ".data.ro") (append fl (list "--allow-static-mut")) nil))))
 
 ;; Stack-tracked `.rodata` cases: the abstract operand-stack pass binds a relocated `i32.const` base to the exact
 ;; access that pops it as its address (through computed values, `nop`, `local.tee`, and blocks), and a relocated

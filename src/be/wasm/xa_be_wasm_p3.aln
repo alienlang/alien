@@ -12,7 +12,7 @@
   (cond
     ((or (eq ty 'i64) (eq ty 'u64)) 126)
     ((or (eq ty 'i32) (eq ty 'u32) (eq ty 'usize) (eq ty 'isize) (eq ty 'c-ptr)) 127)
-    ((and (pairp ty) (eq (car ty) 'ptr)) 127)
+    ((and (pairp ty) (or (eq (car ty) 'ptr) (eq (car ty) 'c-fn))) 127)
     ((and allow-fp (eq ty 'f32)) 125)
     ((and allow-fp (eq ty 'f64)) 124)
     (t (error (cat "freestanding wasm32-none: unsupported scalar type " (cat (str ty) (cat " in " fn-nm)))))))
@@ -65,6 +65,8 @@
   (cond
     ((and (or (fx= op 16) (fx= op 35) (fx= op 36) (fx= op 65)) (pairp (car xs)))
      (cons (cdr xs) (cons (car xs) acc)))
+    ;; `call_indirect` carries a type and a table relocation.
+    ((and (fx= op 17) (pairp (car xs))) (cons (cddr xs) (cons (cadr xs) (cons (car xs) acc))))
     ((and (fx>= op 40) (fx<= op 62) (pairp (cadr xs)))
      (cons (cddr xs) (cons (cadr xs) (cons (car xs) acc))))
     ((fx= op 253) (xa-fs-wasm-diet-copy-simd xs acc))
@@ -77,11 +79,9 @@
       (if (fx>= (car r) depth) nil
         (xa-fs-wasm-diet-table (cdr r) (fx- n 1) depth (xa-obj-wasm-uleb (car r) acc))))))
 
-;; Restore the committed linear stack frame above any pending Wasm results.
+;; Restore the committed linear stack frame above any pending Wasm results. An over-aligned frame restores the saved stack pointer.
 (def xa-fs-wasm-restore-sp (fx acc)
-  (if (not (get fx "commit-sp")) acc
-    (->> acc (xa-fs-wasm-lget-pub (get fx "sp")) (xa-obj-wasm-i32-const (get fx "fsz"))
-      (xa-obj-wasm-op 106) (xa-obj-wasm-op 36) (cons '(r-sp)))))
+  (if (get fx "commit-sp") (xa-be-wasm-p3-restore-sp fx acc) acc))
 
 ;; Check that sign-extending the low 32 bits recovers the original argument
 ;; before narrowing a Wasm32 signed call-leaf argument.
@@ -222,7 +222,7 @@
         (xa-fs-wasm-scan-toks (cdr toks) (fx+ blen 1) has-tr has-sp has-spr chks)))))
 
 ;; Scan all compiled function bodies for total trap/sp/sp-root/simd/chk usage and per-body lengths.
-(def xa-fs-wasm-scan-bodies (bodies has-tr has-sp has-spr has-simd chks lens-rev)
+(def- xa-fs-wasm-scan-bodies (bodies has-tr has-sp has-spr has-simd chks lens-rev)
   (if (null bodies)
     (list has-tr has-sp (reverse lens-rev) has-simd has-spr chks)
     (let* ((b (car bodies)) (r (xa-fs-wasm-scan-toks (nth 1 b) 0 has-tr has-sp has-spr 0)))
@@ -255,10 +255,7 @@
       (xa-obj-wasm-i32-const 0)
       (xa-obj-wasm-op 36) (cons '(r-sp-root))
       (xa-obj-wasm-else)
-      (xa-fs-wasm-lget-pub (get fx "sp"))
-      (xa-obj-wasm-i32-const (get fx "fsz"))
-      (xa-obj-wasm-op 106)
-      (xa-obj-wasm-op 36) (cons '(r-sp))
+      (xa-be-wasm-p3-restore-sp fx)
       (xa-obj-wasm-end))))
 
 ;; Encode compressed local declaration header (reversed byte list).

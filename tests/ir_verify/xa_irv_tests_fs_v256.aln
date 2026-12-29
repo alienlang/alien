@@ -7,7 +7,8 @@
     (cat (sub s 0 (string-find s " (sdata-table" 0)) " (cpu-pre \"xfn:f\"))")))
 
 ;; Upper halves and the frame. A value of at most 16 bytes may go through a slot at its own width, or be copied whole, after its
-;; upper half is gone; a 256-bit store of it fails wherever it goes, also when the same block reloads the register. The rows named
+;; upper half is gone; a 256-bit store of it fails wherever it goes, also when the same block reloads the register. A callback
+;; needs clean upper halves and destroys all of them, and an indirect jump fails. The rows named
 ;; after a file have the body of that forged dump: each reads the half back in a way of its own.
 (def- xav-yt-cases-frame () -> list
   (let* ((up "reads an upper YMM half that vzeroupper") (sv "(107 4 32 0) (106 0 4 32) ") (b64 "(10 6 64) (5 'ae' 'rt_prim_oob') ")
@@ -19,6 +20,10 @@
       (funcall ok "y-frame-narrow-cycle-ok" "(105) (127 1 7 0) (151 5 -112 0 1) (164 0 1) (81 1 5 -112 1) (128 6 0 0)")
       (funcall ok "y-frame-copy-ok" "(105) (164 3 0) (164 0 3) (151 6 0 0 1)")
       (funcall ok "y-frame-redefined-ok" "(105) (127 0 7 0) (107 4 32 0) (106 1 4 32) (128 6 0 1)")
+      (funcall ok "y-callback-ok" "(107 4 32 0) (105) (59 1) (106 1 4 32) (128 6 0 1)")
+      (list "y-callback-dirty" (xav-yt-f "(59 1)") "calls a callback with dirty upper YMM halves")
+      (list "y-callback-live" (xav-yt-f "(105) (59 1) (128 6 0 0)") up)
+      (list "y-callback-jump" (xav-yt-f "(105) (60 1)") "indirect control flow in a leaf with 256-bit SIMD")
       (funcall bad "atk_v5_launder.mir" "(107 4 0 0) (106 1 0 0) (123 1 1 1) (128 0 32 1)")
       (funcall bad "atk_v5_rsp_shift.mir" "(107 4 32 0) (12 4 32) (106 1 4 64) (11 4 32) (123 1 1 1) (128 0 32 1)")
       (funcall bad "xcall_atk.mir" (cat "(1 1 0) " sv "(105) (1 7 1) (1 2 6) (4 6 64) (9 'xfn:h')"))
