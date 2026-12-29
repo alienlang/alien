@@ -5,7 +5,13 @@
 ;;; ASan+UBSan and runtime-free trapping UBSan (plus Valgrind on Stage-0 and ml_mobile FFI harnesses if installed).
 ;;; Usage (from the repo root): ./tests/tooling/run_sanitizers_test.aln [--strict] [--jobs N]
 ;;; A missing sanitizer tier prints [SKIP]; --strict requires working ASan+UBSan and Valgrind toolchains.
+;;; The job budget is split between the compile/link/run chain and the self-contained kernels/MSL Memcheck
+;;; suites, which build in their own directories, and fixture emission joins the compile pool. Dispatch runs
+;;; the longest known jobs first, while the report keeps the original check order.
 ;;; The large ext/ml/alien_ml_rt.c harnesses run separately under tests/ml/run_ml_tests.aln.
+;;; The self-contained kernels/MSL Memcheck suites run in a session shim that needs setsid and pkill, but
+;;; only when Valgrind is found; macOS has no native setsid. A miss exits 127 before any job starts,
+;;; which tools/xa_run_tests.aln logs and exits 1 itself. Without Valgrind, neither tool is consulted.
 
 (import touch.layout_build :as layout-build)
 (import sh :as sh)
@@ -342,37 +348,48 @@
         (sh/path-join wd "adm_store_posix_leaf_s.o")
         (sh/path-join wd "adm_core_s.o")))
 
-;; Write the container, plan, runtime, tokenizer, speech and vision fixtures into
-;; wd/mlm-{format,plan,runtime,tok,speech,vision};
-;; returns 0, or non-zero after [FAIL] lines when any emission fails.
-(def- mlm-format-emit ((wd str)) -> i64 (!io !exec)
-  (let* ((r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_format.aln" "--emit" (cat wd
-      "/mlm-format")) ""))
-         (ok1 (and (fx= (at r1 0) 0) (s/contains (at r1 1) "[PASS] format fixtures written")))
-         (r2 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_plan.aln" "--emit" (cat wd
-             "/mlm-plan")) ""))
-         (ok2 (and (fx= (at r2 0) 0) (s/contains (at r2 1) "[PASS] plan fixtures written")))
-         (r3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_runtime.aln" "--emit" (cat wd
-             "/mlm-runtime")) ""))
-         (ok3 (and (fx= (at r3 0) 0) (s/contains (at r3 1) "[PASS] runtime fixtures written")))
-         (r4 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_tokenizer.aln" "--emit" (cat
-             wd "/mlm-tok")) ""))
-         (ok4 (and (fx= (at r4 0) 0) (s/contains (at r4 1) "[PASS] tokenizer fixtures written")))
-         (r5 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_speech.aln" "--emit" (cat wd
-             "/mlm-speech")) ""))
-         (ok5 (and (fx= (at r5 0) 0) (s/contains (at r5 1) "[PASS] speech fixtures written")))
-         (r6 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_vision.aln" "--emit" (cat wd
-             "/mlm-vision")) ""))
-         (ok6 (and (fx= (at r6 0) 0) (s/contains (at r6 1) "[PASS] vision fixtures written"))))
-    (fx+ (if ok1 0 (progn (print (cat "[FAIL] ml_mobile format fixtures: " (cat (at r1 1) (at r1 2)))) 1))
-         (fx+ (if ok2 0 (progn (print (cat "[FAIL] ml_mobile plan fixtures: " (cat (at r2 1) (at r2 2)))) 1))
-              (fx+ (if ok3 0 (progn (print (cat "[FAIL] ml_mobile runtime fixtures: " (cat (at r3 1) (at r3 2)))) 1))
-                   (fx+ (if ok4 0 (progn (print (cat "[FAIL] ml_mobile tokenizer fixtures: " (cat (at r4 1) (at r4 2))))
-                       1))
-                        (fx+ (if ok5 0 (progn (print (cat "[FAIL] ml_mobile speech fixtures: " (cat (at r5 1) (at r5
-                            2)))) 1))
-                             (if ok6 0 (progn (print (cat "[FAIL] ml_mobile vision fixtures: " (cat (at r6 1) (at r6
-                                 2)))) 1)))))))))
+;; One fixture emission job: suite script writing only into wd/<subdir>, requiring want on stdout.
+(def- mlm-emit-check ((wd str) (label str) (script str) (subdir str) (want str)) -> Check
+  (make-check (vec label (list "build/alien-run" "--lib-dir" "lib" script "--emit" (cat wd subdir)) nil nil 300) want))
+
+;; Fixture jobs for the container, plan, runtime, tokenizer, speech and vision fixtures, each in its own
+;; wd/mlm-{format,plan,runtime,tok,speech,vision} directory. They read no build product, so they join the
+;; compile pool instead of running one after another between the link and run phases.
+(def- mlm-emit-checks ((wd str)) -> (list Check)
+  (list (mlm-emit-check wd "ml_mobile format fixtures" "tests/ml_mobile/test_format.aln" "/mlm-format"
+                      "[PASS] format fixtures written")
+        (mlm-emit-check wd "ml_mobile plan fixtures" "tests/ml_mobile/test_plan.aln" "/mlm-plan"
+                      "[PASS] plan fixtures written")
+        (mlm-emit-check wd "ml_mobile runtime fixtures" "tests/ml_mobile/test_runtime.aln" "/mlm-runtime"
+                      "[PASS] runtime fixtures written")
+        (mlm-emit-check wd "ml_mobile tokenizer fixtures" "tests/ml_mobile/test_tokenizer.aln" "/mlm-tok"
+                      "[PASS] tokenizer fixtures written")
+        (mlm-emit-check wd "ml_mobile speech fixtures" "tests/ml_mobile/test_speech.aln" "/mlm-speech"
+                      "[PASS] speech fixtures written")
+        (mlm-emit-check wd "ml_mobile vision fixtures" "tests/ml_mobile/test_vision.aln" "/mlm-vision"
+                      "[PASS] vision fixtures written")))
+
+;; Label for a finished job: rc 124 reports exit 124 and rc 137 reports signal 9; no cause is claimed.
+(def- rc-timeout-label ((rc i64)) -> str
+  (cond ((fx= rc 124) ", exit 124")
+        ((fx= rc 137) ", signal 9")
+        (t "")))
+
+;; Count fixture jobs that exited nonzero or never printed their written marker, printing a [FAIL] line for
+;; each (rc 124 reports exit 124 and rc 137 reports signal 9). A successful
+;; emission prints nothing here, exactly as the serial version did.
+(def- report-emits ((res (list any)) (checks (list Check)) (bad i64)) -> i64 !io
+  (if (null checks)
+    bad
+    (let* ((r (car res))
+           (ok (and (fx= (at r 1) 0) (s/contains (at r 2) (check-want (car checks))))))
+      (report-emits (cdr res) (cdr checks)
+                    (if ok
+                      bad
+                      (progn (print (cat "[FAIL] " (at (check-spec (car checks)) 0) " (rc=" (str (at r 1))
+                                     (rc-timeout-label (at r 1)) "): "
+                                     (at r 2) (at r 3)))
+                             (fx+ bad 1)))))))
 
 ;; One 120 s sanitized run check "<tier> ml_mobile <what>" of argv on tier t0, requiring want on stdout.
 (def- mlm-check ((t0 Tier) (what str) (argv (list str)) (want str)) -> Check
@@ -712,39 +729,111 @@
              0)
       1)))
 
-;; Valgrind Memcheck of the migrated native Alien harnesses on valid and malformed inputs: rt_format_harness and
-;; rt_tok_harness (UBSan-trap binaries built above), plus rt_kernels_harness and rt_msl_cpu_emu built -O1 -g by their
-;; owning suites' --valgrind tier in fresh per-invocation directories.
+;; Valgrind Memcheck of the migrated rt_format_harness and rt_tok_harness on valid and malformed inputs.
+;; These use the UBSan-trap binaries and fixtures, so they stay in the run phase of the main chain.
 (def- valgrind-migrated-checks ((wd str) (trap (? Tier)) (vg (? str))) -> (list Check) (!io !fs-ro !exec)
-  (if (null vg)
-    nil
-    (append
-      (if (null trap)
-        nil
-        (let ((fh (art wd trap "ampk_format_harness")) (th (art wd trap "ampk_tok_harness")))
-          (list (vg-check vg "ml_mobile rt_format_harness (format fixtures)" 600 "[PASS] format harness"
-                          (list fh (cat wd "/mlm-format/format_fixtures.bin") (cat wd
-                              "/mlm-format/format_expected.txt")))
-                (vg-check vg "ml_mobile rt_format_harness (plan fixtures)" 600 "[PASS] format harness"
-                          (list fh (cat wd "/mlm-plan/plan_fixtures.bin") (cat wd "/mlm-plan/plan_expected.txt")))
-                (vg-check vg "ml_mobile rt_format_harness (malformed fixture)" 300
-                    "rc=2:[FAIL] truncated fixture record"
-                          (list fh (cat wd "/mlm-format/malformed_fixtures.bin")))
-                (vg-check vg "ml_mobile rt_tok_harness (tokenizer cases)" 600 "[PASS] tok_harness"
-                          (list th (cat wd "/mlm-tok/tok_cases.bin")))
-                (vg-check vg "ml_mobile rt_tok_harness (malformed cases)" 300 "rc=2:[FAIL] tok_harness truncated model"
-                          (list th (cat wd "/mlm-tok/malformed_cases.bin"))))))
-      (list (make-check (vec "Valgrind ml_mobile rt_kernels_harness (valid + malformed KHV1)"
-                             (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_kernels_bitexact.aln"
-                                 "--valgrind" vg
-                                   (cat wd "/vg-kernels"))
+  (cond
+    ((null vg) nil)
+    ((null trap) nil)
+    (t
+     (let ((fh (art wd trap "ampk_format_harness")) (th (art wd trap "ampk_tok_harness")))
+       (list (vg-check vg "ml_mobile rt_format_harness (format fixtures)" 600 "[PASS] format harness"
+                       (list fh (cat wd "/mlm-format/format_fixtures.bin") (cat wd
+                           "/mlm-format/format_expected.txt")))
+             (vg-check vg "ml_mobile rt_format_harness (plan fixtures)" 600 "[PASS] format harness"
+                       (list fh (cat wd "/mlm-plan/plan_fixtures.bin") (cat wd "/mlm-plan/plan_expected.txt")))
+             (vg-check vg "ml_mobile rt_format_harness (malformed fixture)" 300
+                 "rc=2:[FAIL] truncated fixture record"
+                       (list fh (cat wd "/mlm-format/malformed_fixtures.bin")))
+             (vg-check vg "ml_mobile rt_tok_harness (tokenizer cases)" 600 "[PASS] tok_harness"
+                       (list th (cat wd "/mlm-tok/tok_cases.bin")))
+             (vg-check vg "ml_mobile rt_tok_harness (malformed cases)" 300 "rc=2:[FAIL] tok_harness truncated model"
+                       (list th (cat wd "/mlm-tok/malformed_cases.bin"))))))))
+
+;; Inner MSL Memcheck workers, charged to the side share: the MSL outer check holds one side-pool
+;; slot, so with n side checks it gets sidew minus the other side slots still running (sidew - 1
+;; for the kernels check when both run, sidew alone when only MSL runs), capped at 8; test_metal_emu
+;; then caps further at nproc. With the main chain on total minus sidew, main plus kernels plus MSL
+;; inner workers never exceed the caller budget at any instant.
+(def- msl-inner-jobs ((sidew i64) (n i64)) -> i64
+  (let ((raw (cond
+               ((fx<= sidew 1) 1)
+               ((fx= n 1) sidew)
+               (t (fx- sidew 1)))))
+    (if (fx> raw 8) 8 raw)))
+
+;; Trap shim argv wrapping inner: child starts empty and the TERM/INT/HUP/EXIT traps are installed
+;; before the child process is spawned, which minimizes the startup window in which an early signal
+;; could arrive while child is still empty.
+;; The child runs in a new session via setsid, and the traps kill the child's whole session with
+;; pkill -s. Killing the session closes stdout/stderr, so a grandchild holding the output pipes can
+;; never block the pool past its deadline. Both side suites use this shim, so no valgrind survives
+;; an outer timeout or an early inner death. pkill is required (see session-shim-paths): GNU
+;; timeout moves into its own process group inside the session, so signaling only the leader's
+;; group would miss nested Valgrind children. The setsid and pkill executables are passed
+;; positionally (never interpolated into shell text), so a path containing spaces works cleanly.
+;; pkill exit 0 or 1 is silent (nothing matched is the normal case, since the EXIT trap always
+;; runs and an empty child needs no kill); exit >= 2 prints the actual code and the numeric child
+;; pid to stderr and forces shim exit 125, so the check fails even when the workload itself passed.
+;; A pkill failure also falls back to a direct group kill (kill -KILL -- -$child; setsid makes
+;; child the group leader) plus a per-PID session sweep via ps -o pid= -s "$child" (a grandchild
+;; behind timeout in another process group of the same session would miss the group kill), so
+;; the shim exits 125 at once and leaves no session process alive holding the output pipes open.
+;; Cleanup ignores TERM/INT/HUP and disarms its EXIT trap from its
+;; first line, so a second signal during the 1 second grace cannot skip the KILL that must always
+;; follow the TERM; it still runs once via the cleaned guard. On a signal the shim exits 125 when
+;; pkill failed and 143 otherwise, and waits for the child only when the kill went through so a
+;; TERM-ignoring child cannot hang the shim forever when pkill is broken.
+(def- session-shim-argv ((inner (list str)) (setsid-bin str) (pkill-bin str)) -> (list str)
+  (append (list "/bin/sh" "-c"
+                (cat "setsid_bin=$1; pkill_bin=$2; shift 2; child=\"\"; cleaned=0; pkill_failed=0; "
+                     "kill_session() { trap '' TERM INT HUP; trap - EXIT; " "if [ \"$cleaned\" -eq 0 ]; then cleaned=1; if [ -z \"$child\" ]; then return; fi; "
+                     "\"$pkill_bin\" -TERM -s \"$child\" 2>/dev/null; pk_rc=$?; " "if [ \"$pk_rc\" -ge 2 ]; then echo \"pkill failed (rc=$pk_rc) child=$child\" >&2; pkill_failed=1; "
+                     "elif [ \"$pk_rc\" -eq 0 ]; then \"$pkill_bin\" -0 -s \"$child\" 2>/dev/null; pb_rc=$?; " "if [ \"$pb_rc\" -eq 0 ]; then sleep 1; \"$pkill_bin\" -KILL -s \"$child\" 2>/dev/null; kl_rc=$?; "
+                     "if [ \"$kl_rc\" -ge 2 ]; then echo \"pkill failed (rc=$kl_rc) child=$child\" >&2; pkill_failed=1; fi; " "elif [ \"$pb_rc\" -ge 2 ]; then echo \"pkill failed (rc=$pb_rc) child=$child\" >&2; pkill_failed=1; fi; fi; fi; if [ \"$pkill_failed\" -ne 0 ]; then kill -KILL -- \"-$child\" 2>/dev/null || true; for _p in $(ps -o pid= -s \"$child\" 2>/dev/null); do kill -KILL \"$_p\" 2>/dev/null || true; done; fi; }; "
+                     "trap 'kill_session; if [ -n \"$child\" ] && [ \"$pkill_failed\" -eq 0 ]; then wait \"$child\" 2>/dev/null; fi; if [ \"$pkill_failed\" -ne 0 ]; then exit 125; fi; exit 143' TERM INT HUP; "
+                     "trap 'kill_session' EXIT; \"$setsid_bin\" \"$@\" & child=$!; wait \"$child\"; rc=$?; kill_session; " "if [ \"$pkill_failed\" -ne 0 ]; then exit 125; fi; exit $rc")
+                "san-session-shim" setsid-bin pkill-bin) inner))
+
+;; Resolved setsid/pkill paths for the shim, or nil when either is missing. setsid is required so
+;; the suite runs in its own session that the shim can kill as a whole; pkill is also required so
+;; the shim can signal every process group in the session, including nested timeout groups, and
+;; skipping that check would leave Valgrind children behind when pkill is hidden. A miss on either
+;; tool fails closed before dispatch. The caller passes them positionally, so a path containing
+;; spaces works cleanly; they never enter shell text.
+(def- session-shim-paths () -> (? (list str)) (!fs-ro !exec)
+  (let ((setsid-bin (sh/which "setsid")) (pkill-bin (sh/which "pkill")))
+    (if (or (null setsid-bin) (null pkill-bin)) nil (list setsid-bin pkill-bin))))
+
+;; The kernels and MSL Memcheck suites. Their owning suites build them -O1 -g in fresh per-invocation
+;; directories under wd/vg-kernels and wd/vg-msl, and they read no artifact or fixture from the main
+;; chain. That independence is what lets them start at once instead of waiting at the end of the run
+;; queue, where the MSL suite alone used to set the length of the whole run phase. The MSL suite gets
+;; --jobs inner (plus SANITIZER_JOBS for defense), where inner is its exact reserved share of the
+;; caller budget from msl-inner-jobs, so main plus kernels plus MSL inner never exceed the budget.
+;; Inner 600 s Memcheck jobs are strictly bounded by the outer 1200 s limit, and the session shim
+;; kills the whole session on TERM, INT, HUP and EXIT, so no inner valgrind survives an outer timeout
+;; or an early inner death. A missing shim prerequisite exits 127 before any job starts in xa-cli-main.
+(def- valgrind-self-checks ((wd str) (vg (? str)) (shim-paths (? (list str))) (inner i64)) -> (list Check) (!io !fs-ro !exec)
+  (cond ((null vg) nil)
+        ;; Fail closed: xa-cli-main exits 127 before dispatch when Valgrind is present but a shim
+        ;; tool is missing, so nil shim-paths with non-nil vg should not happen. Return one
+        ;; deliberately failing check (never nil) so a missing shim can never read as a silent PASS.
+        ((null shim-paths)
+         (list (make-check (vec "Valgrind ml_mobile session shim missing (setsid/pkill)" (list "/bin/sh" "-c" "echo 'run_sanitizers_test: missing required tool: setsid/pkill' >&2; exit 127") nil nil 1) "")))
+        (t (list (make-check (vec "Valgrind ml_mobile rt_kernels_harness (valid + malformed KHV1)"
+                             (session-shim-argv (list "build/alien-run" "--lib-dir" "lib"
+                                                      "tests/ml_mobile/test_kernels_bitexact.aln"
+                                                      "--valgrind" vg (cat wd "/vg-kernels"))
+                                                (car shim-paths) (cadr shim-paths))
                              nil nil 1200)
                         "[PASS] valgrind kernels harness: valid vectors and malformed KHV1 canaries memcheck-clean")
             (make-check (vec "Valgrind ml_mobile rt_msl_cpu_emu (smoke + malformed argument)"
-                             (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_metal_emu.aln" "--valgrind"
-                                 vg
-                                   (cat wd "/vg-msl"))
-                             (list (cons "SANITIZER_JOBS" (str (san-jobs (cdr (sys-argv)))))) nil 1200)
+                             (session-shim-argv (list "build/alien-run" "--lib-dir" "lib"
+                                                      "tests/ml_mobile/test_metal_emu.aln" "--valgrind"
+                                                      vg (cat wd "/vg-msl") "--jobs" (str inner))
+                                                (car shim-paths) (cadr shim-paths))
+                             (list (cons "SANITIZER_JOBS" (str inner))) nil 1200)
                         "[PASS] valgrind msl_cpu_emu: smoke run and malformed-argument rejection memcheck-clean")))))
 
 ;; Valgrind leak + memcheck of one Stage-0 evaluation with the trapping-UBSan binary (ASan binaries cannot run under
@@ -843,7 +932,7 @@
 
 ;; Report one parallel result as [PASS]/[FAIL], requiring rc 0 and the expected stdout line; true on pass. A want
 ;; of the form "rc=2:TEXT" instead requires a clean malformed-input rejection: exit 2 (Valgrind errors exit 99) and
-;; TEXT on stderr.
+;; TEXT on stderr. rc 124 reports exit 124 and rc 137 reports signal 9; timeout values carry the 2 s kill grace (timeout -k 2).
 (def- report-one ((r any) (want str)) -> bool !io
   (let* ((out (at r 2))
          (ok (if (s/starts-with want "rc=2:")
@@ -856,7 +945,9 @@
     (if ok
       (print (cat "[PASS] " (at r 0) " (" (str (at r 4)) " ms)"))
       (let ((ls (s/split-lines (cat out "\n" (at r 3)))))
-        (print (cat "[FAIL] " (at r 0) " (rc=" (str (at r 1)) (if (fx> (len want) 0) (cat ", want: " want) "") ")"))
+        (print (cat "[FAIL] " (at r 0) " (rc=" (str (at r 1))
+                   (rc-timeout-label (at r 1))
+                   (if (fx> (len want) 0) (cat ", want: " want) "") ")"))
         (print-tail ls (fx- (length ls) 12))))
     ok))
 
@@ -870,19 +961,141 @@
 (def- no-wants ((xs (list any)) (acc (list str))) -> (list str)
   (if (null xs) acc (no-wants (cdr xs) (cons "" acc))))
 
-;; Run a job list on up to 16 parallel workers and report it by exit status; returns the failure count.
-(def- run-phase ((specs (list any))) -> i64 (!io !fs-ro !exec !actors !try)
-  (report (sh/run-parallel (san-jobs (cdr (sys-argv))) specs) (no-wants specs nil) 0))
+;; Dispatch rank of a job, longest known work first. A sanitized Stage-0 build takes an order of magnitude
+;; longer than any other compile, and the longest Memcheck runs outlast every sanitized run, so queueing
+;; either behind many short jobs leaves workers idle at the end of its phase.
+(def- job-rank ((label str)) -> i64
+  (cond ((s/contains label "stage0_vm build") 0)
+        ((s/starts-with label "Valgrind ") 1)
+        (t 2)))
 
-;; Bound both compilation and execution on shared hosts via --jobs or SANITIZER_JOBS without increasing the default.
-(def- san-jobs ((args (list str))) -> i64 !exec
+;; Pair each check with its original position, which is the order the report must keep.
+(def- indexed-checks ((cs (list Check)) (i i64) (acc (list any))) -> (list any)
+  (if (null cs) (reverse acc) (indexed-checks (cdr cs) (fx+ i 1) (cons (cons i (car cs)) acc))))
+
+;; The indexed checks of one dispatch rank, in their original order.
+(def- items-of-rank ((items (list any)) (rank i64)) -> (list any)
+  (cond ((null items) nil)
+        ((fx= (job-rank (at (check-spec (cdr (car items))) 0)) rank)
+         (cons (car items) (items-of-rank (cdr items) rank)))
+        (t (items-of-rank (cdr items) rank))))
+
+;; Job specs of indexed checks, in dispatch order.
+(def- item-specs ((items (list any))) -> (list any)
+  (if (null items) nil (cons (check-spec (cdr (car items))) (item-specs (cdr items)))))
+
+;; Record each dispatch result under its check's original position.
+(def- put-results ((m any) (items (list any)) (res (list any))) -> any
+  (if (null items) m (put-results (put m (car (car items)) (car res)) (cdr items) (cdr res))))
+
+;; Results for positions i..n-1, so reporting never depends on which job happened to finish first.
+(def- ordered-results ((m any) (i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx= i n) (reverse acc) (ordered-results m (fx+ i 1) n (cons (get m i) acc))))
+
+;; Bounded timeout parse shared by the pool gate: the raw string must be 1-18
+;; digits (so the result is always an i64, never a BigInt that would trap fx*), leading zeros are
+;; stripped, and the value must fit in 6 digits (1-999999 s). Unlike the --jobs parser, a huge
+;; timeout is rejected (nil) instead of clamped, so a 20-digit zero-padded or otherwise oversized
+;; timeout fails closed before dispatch rather than running effectively unbounded. Every pool, main
+;; and side, validates with this one gate before sh/run-parallel.
+(def- bounded-timeout-secs ((t any)) -> (? i64)
+  (let* ((s (str t))
+         (n (len s)))
+    (cond
+      ((or (fx= n 0) (fx> n 18)) nil)
+      ((not (all-digits-s s 0 n)) nil)
+      (t (let ((k (first-nonzero s 0 n)))
+           (cond
+             ((fx= k n) nil)
+             ((fx> (fx- n k) 6) nil)
+             (t (s/parse-pos-int (sub s k n)))))))))
+
+;; True when t is a finite positive timeout; every parallel job must carry one so no worker runs unbounded.
+(def- timeout-ok? ((t any)) -> bool
+  (not (null (bounded-timeout-secs t))))
+
+;; The single finite-timeout gate for every parallel pool, main and side, so no worker runs unbounded.
+(def- validate-specs-timeouts ((specs (list any))) -> bool
+  (if (null specs) t (and (timeout-ok? (at (car specs) 4)) (validate-specs-timeouts (cdr specs)))))
+
+;; One synthetic failure per spec, so a job without a finite timeout can never run unbounded.
+(def- timeout-failures ((specs (list any))) -> (list any)
+  (if (null specs)
+    nil
+    (cons (vec (at (car specs) 0) 127 "" "run_sanitizers_test: job has no finite timeout" 0)
+          (timeout-failures (cdr specs)))))
+
+;; Run checks on jobs bounded workers, longest known jobs first, and return the results in the original
+;; check order. The pool itself fails closed on a crashed worker, a timeout or a killed child, and any job
+;; without a finite positive timeout fails closed without running.
+(def- run-ranked ((jobs i64) (checks (list Check))) -> (list any) (!io !fs-ro !exec !actors !try)
+  (let* ((items (indexed-checks checks 0 nil))
+         (dispatch (append (items-of-rank items 0) (append (items-of-rank items 1) (items-of-rank items 2))))
+         (specs (item-specs dispatch))
+         (res (if (validate-specs-timeouts specs) (sh/run-parallel jobs specs) (timeout-failures specs))))
+    (ordered-results (put-results (make-map) dispatch res) 0 (length checks) nil)))
+
+;; Wrap plain job specs as checks that only require a clean exit.
+(def- specs-checks ((specs (list any))) -> (list Check)
+  (if (null specs) nil (cons (make-check (car specs) "") (specs-checks (cdr specs)))))
+
+;; The first n entries of xs.
+(def- first-n ((xs (list any)) (n i64)) -> (list any)
+  (if (or (null xs) (fx= n 0)) nil (cons (car xs) (first-n (cdr xs) (fx- n 1)))))
+
+;; The entries of xs after the first n.
+(def- rest-n ((xs (list any)) (n i64)) -> (list any)
+  (if (or (null xs) (fx= n 0)) xs (rest-n (cdr xs) (fx- n 1))))
+
+;; Run a job list on jobs parallel workers and report it by exit status; returns the failure count.
+(def- run-phase ((jobs i64) (specs (list any))) -> i64 (!io !fs-ro !exec !actors !try)
+  (report (run-ranked jobs (specs-checks specs)) (no-wants specs nil) 0))
+
+;; True when every byte of s is an ASCII digit.
+(def- all-digits-s ((s str) (i i64) (n i64)) -> bool
+  (or (fx>= i n) (and (let ((c (byte s i)))
+                        (and (fx>= c 48) (fx<= c 57)))
+                      (all-digits-s s (fx+ i 1) n))))
+
+;; Index of the first non-zero byte, or n when s is all zeros.
+(def- first-nonzero ((s str) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) n)
+        ((fx= (byte s i) 48) (first-nonzero s (fx+ i 1) n))
+        (t i)))
+
+;; Parse a --jobs/SANITIZER_JOBS value clamped to cap: nil when invalid or zero, so " 4", "1.5", "-1", "abc"
+;; and "0" fail closed; leading zeros are stripped first, so "000...05" parses as 5; a longer positive
+;; clamps to cap without BigInt overflow, so 20-digit inputs clamp instead of raising Expected integer.
+(def- parse-bounded-jobs ((s str) (cap i64)) -> (? i64)
+  (let ((n (len s)))
+    (cond ((fx= n 0) nil)
+          ((not (all-digits-s s 0 n)) nil)
+          (t (let ((k (first-nonzero s 0 n)))
+               (cond ((fx= k n) nil)
+                     ((fx> (fx- n k) 2) cap)
+                     (t (let ((v (s/parse-pos-int (sub s k n))))
+                          (cond ((null v) nil) ((fx> v cap) cap) (t v))))))))))
+
+;; Validated job budget, or nil when the caller set an invalid one. A set SANITIZER_JOBS must be a positive
+;; integer ("" counts as unset, and a positive value above 16 clamps to 16); --jobs wins over the environment.
+(def- san-jobs-check ((args (list str))) -> (? i64) !exec
   (cond
     ((null args)
-     (let ((n (s/parse-pos-int (sh/getenv-or "SANITIZER_JOBS" "16"))))
-       (if (or (null n) (fx> n 16)) 16 n)))
-    ((not (equal (car args) "--jobs")) (san-jobs (cdr args)))
-    (t (let ((n (if (null (cdr args)) nil (s/parse-pos-int (cadr args)))))
-         (cond ((null n) (error "--jobs needs a positive integer")) ((fx> n 16) 16) (t n))))))
+     (let ((v (sh/getenv "SANITIZER_JOBS")))
+       (cond ((or (null v) (equal v "")) 16)
+             (t (parse-bounded-jobs v 16)))))
+    ((not (equal (car args) "--jobs")) (san-jobs-check (cdr args)))
+    (t (let ((v (if (null (cdr args)) nil (cadr args))))
+         (cond ((null v) nil) (t (parse-bounded-jobs v 16)))))))
+
+;; Bound both compilation and execution on shared hosts via --jobs or SANITIZER_JOBS without increasing the default.
+;; A set-but-invalid value fails closed instead of silently widening or narrowing the pool. The inner
+;; test_metal_emu Memcheck pool gets an explicit --jobs (its exact side share from msl-inner-jobs)
+;; from valgrind-self-checks, so main plus kernels plus MSL inner never exceed the caller budget and
+;; --jobs 1 really runs 1 inner worker.
+(def- san-jobs ((args (list str))) -> i64 !exec
+  (let ((n (san-jobs-check args)))
+    (if (null n) (error "--jobs/SANITIZER_JOBS needs a positive integer") n)))
 
 ;; Link each runtime harness with the core, WT, and FP/SIMD leaves shared across sanitizer tiers,
 ;; mlm_<stem>.o and the tier's FP-environment, DotProd and I8MM objects.
@@ -983,9 +1196,102 @@
 (def- check-wants ((cs (list Check)) (acc (list str))) -> (list str)
   (if (null cs) (reverse acc) (check-wants (cdr cs) (cons (check-want (car cs)) acc))))
 
-;; Build every available tier, then run all checks in parallel; returns the failure count.
-(def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((cbad (run-phase (cons (at-arena-spec wd)
+;; Workers reserved for the self-contained Memcheck suites, taken from the same budget as the main
+;; chain rather than added to it. Totals 4-7 reserve 2; totals 8-16 reserve half (capped at 8), so
+;; the main chain keeps the other half and main_active plus kernels_active plus metal_inner_active
+;; never exceed total at any instant. Budgets below 4 run the side suites inline sequentially after the
+;; chain with one side worker while the Metal inner pool gets the full total (for example --jobs 2 gives Metal 2 workers), so --jobs 1 and --jobs 2 never regress vs base.
+(def- side-workers ((total i64) (n i64)) -> i64
+  (cond
+    ((or (fx= n 0) (fx< total 4)) 0)
+    ((fx= n 1) 1)
+    ((fx< total 8) 2)
+    ((fx> (fx/ total 2) 8) 8)
+    (t (fx/ total 2))))
+
+;; Run the self-contained suites on their reserved workers and send the whole outcome back, errors included.
+;; Specs are validated for finite timeouts before dispatch, exactly like the main pool.
+(def- side-worker ((parent any) (jobs i64) (specs (list any))) -> bool (!io !fs-ro !exec !actors !try)
+  (let ((r (if (validate-specs-timeouts specs)
+               (xa-try (lambda () (sh/run-parallel jobs specs)))
+               (vec 'ok (timeout-failures specs)))))
+    (send parent (vec 'san-side-done r))
+    t))
+
+;; Start the self-contained suites under a monitor, or nil when the budget gives them no worker.
+(def- start-side ((jobs i64) (checks (list Check))) -> any (!io !fs-ro !exec !actors !try)
+  (if (fx= jobs 0)
+    nil
+    (let* ((me (self))
+           (specs (check-specs checks nil))
+           (pid (spawn (lambda () (side-worker me jobs specs)) nil))
+           (_m (monitor pid)))
+      pid)))
+
+;; One synthetic failure per check, so a dead or silent side worker can never read as an absent check.
+(def- failed-results ((checks (list Check)) (why str)) -> (list any)
+  (if (null checks)
+    nil
+    (cons (vec (at (check-spec (car checks)) 0) 1 "" why 0) (failed-results (cdr checks) why))))
+
+;; Bounded wait for the side actor: the sequential side-pool deadline (sum of job timeouts) plus a
+;; two-minute margin, so a live pool always finishes inside it while a silent actor cannot block
+;; the suite past its own deadline.
+(def- side-deadline-ms ((checks (list Check)) (acc i64)) -> i64
+  (if (null checks)
+    (fx+ acc 120000)
+    (let ((t (bounded-timeout-secs (at (check-spec (car checks)) 4))))
+      (side-deadline-ms (cdr checks) (fx+ acc (if (null t) 1200000 (fx* t 1000)))))))
+
+;; Job IDs of a check list, in order.
+(def- check-ids ((cs (list Check)) (acc (list str))) -> (list str)
+  (if (null cs) (reverse acc) (check-ids (cdr cs) (cons (at (check-spec (car cs)) 0) acc))))
+
+;; Job IDs of a result list, in order.
+(def- result-ids ((rs (list any)) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc) (result-ids (cdr rs) (cons (at (car rs) 0) acc))))
+
+;; True when the results carry every expected check ID exactly once, so a duplicated ID that omits
+;; another check fails even when the result count is right. Sorted comparison is a multiset check.
+(def- side-ids-exact? ((res (list any)) (checks (list Check))) -> bool
+  (equal (s/sort-strings (result-ids res nil)) (s/sort-strings (check-ids checks nil))))
+
+;; Results of the self-contained suites: run them here when they had no worker, otherwise take the
+;; monitored worker's outcome within a bounded wait. Death, an error, a timeout, the wrong number
+;; of results, or any missing or duplicated check ID fails every suite it owned.
+(def- side-results ((pid any) (checks (list Check))) -> (list any) (!io !fs-ro !exec !actors !try)
+  (if (null pid)
+    (run-ranked 1 checks)
+    (let* ((ms (side-deadline-ms checks 0))
+           (msg (recv-match ((vec 'san-side-done r) (vec 'done r))
+                            ((list 'down p reason) :when (equal p pid) (vec 'down reason))
+                            ((:after ms) (vec 'timeout ms)))))
+      (cond
+        ((eq (at msg 0) 'timeout)
+         (failed-results checks (cat "self-contained Memcheck worker timed out after "
+                                     (str (at msg 1)) " ms")))
+        ((not (eq (at msg 0) 'done))
+         (failed-results checks (cat "self-contained Memcheck worker died: " (str (at msg 1)))))
+        ((not (eq (at (at msg 1) 0) 'ok))
+         (failed-results checks (cat "self-contained Memcheck worker failed: " (str (at (at msg 1) 1)))))
+        ((not (fx= (length (at (at msg 1) 1)) (length checks)))
+         (failed-results checks (cat "self-contained Memcheck worker returned "
+                                     (str (length (at (at msg 1) 1))) " results for "
+                                     (str (length checks)) " checks")))
+        ((not (side-ids-exact? (at (at msg 1) 1) checks))
+         (failed-results checks
+           (cat "self-contained Memcheck worker returned wrong check IDs: expected "
+                (string-join (s/sort-strings (check-ids checks nil)) " ")
+                ", got "
+                (string-join (s/sort-strings (result-ids (at (at msg 1) 1) nil)) " "))))
+        (t (at (at msg 1) 1))))))
+
+;; Build every available tier and write the fixtures in one pool, then link and run the checks that need
+;; those products. A compile or link failure still skips the checks that depend on it, while the fixture
+;; failures already observed stay counted.
+(def- run-main-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str)) (jobs i64)) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (let* ((compiles (cons (at-arena-spec wd)
                                (cons (at-whitebox-spec wd)
                                (cons (dbm-host-codec-spec wd)
                                (cons (dbm-alien-s-spec wd "adm_core_leaf_s" "lib/db_mobile/adm_core_leaf_s.aln")
@@ -1058,18 +1364,39 @@
                                        (list (touch-str-pool-emit-spec wd))
                                (cons (touch-str-pool-aln-spec wd)
                                (touch-aln-specs wd (touch-harnesses)
-                                     (tier-jobs wd tiers 'compile nil)))))))))))))))))))))))))
-    (if (fx> cbad 0)
-      cbad
-      (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))
-        (if (fx> lbad 0)
-          lbad
-          (let* ((fbad (fx+ (mlm-format-emit wd) (mlm-malformed-emit wd)))
-                 (checks (drop-format-checks (append (tier-jobs wd tiers 'run nil)
-                                  (append (valgrind-checks wd trap vg) (valgrind-migrated-checks wd trap vg)))
-                                             (fx> fbad 0))))
-            (fx+ fbad (report (sh/run-parallel (san-jobs (cdr (sys-argv))) (check-specs checks nil))
-                              (check-wants checks nil) 0))))))))
+                                     (tier-jobs wd tiers 'compile nil)))))))))))))))))))))))
+         (emits (mlm-emit-checks wd))
+         (cres (run-ranked jobs (append (specs-checks compiles) emits)))
+         (cbad (report (first-n cres (length compiles)) (no-wants compiles nil) 0))
+         (fbad (fx+ (report-emits (rest-n cres (length compiles)) emits 0) (mlm-malformed-emit wd))))
+  (if (fx> cbad 0)
+    (fx+ cbad fbad)
+    (let ((lbad (run-phase jobs (tier-jobs wd tiers 'link nil))))
+      (if (fx> lbad 0)
+        (fx+ lbad fbad)
+        (let ((checks (drop-format-checks (append (tier-jobs wd tiers 'run nil)
+                                (append (valgrind-checks wd trap vg) (valgrind-migrated-checks wd trap vg)))
+                                           (fx> fbad 0))))
+          (fx+ fbad (report (run-ranked jobs checks) (check-wants checks nil) 0))))))))
+
+;; Start the kernels and MSL Memcheck suites before the main chain builds a single spec, because nothing
+;; they read comes from that chain, then report them last so the output keeps its original order. The two
+;; pools share the one --jobs budget, so the number of outer workers on a shared host does not grow: the
+;; main chain gets total minus sidew, the side pool gets sidew, and the MSL inner pool gets sidew minus
+;; the kernels slot when both side suites run, so main_active plus kernels_active plus
+;; metal_inner_active never exceeds total. Budgets below 4 give no side worker and run the suites inline
+;; after the main chain with the full total (for example --jobs 2 gives Metal 2 workers), so the inline
+;; peak stays at total. Independent suites also still report when the main chain fails to compile, which
+;; gives more signal rather than less.
+(def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str)) (shim-paths (? (list str)))) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (let* ((total (san-jobs (cdr (sys-argv))))
+         (n-side (if (null vg) 0 2))
+         (sidew (side-workers total n-side))
+         (side (valgrind-self-checks wd vg shim-paths (if (fx= sidew 0) total (msl-inner-jobs sidew n-side))))
+         (pid (start-side sidew side))
+         (bad (run-main-tiers wd tiers trap vg (fx- total sidew))))
+    (fx+ bad (report (side-results pid side) (check-wants side nil) 0))))
 
 ;; The checks without the container fixture replays when their fixtures could not be written (that failure is
 ;; already counted).
@@ -1132,37 +1459,44 @@
 ;; Gate entry point: preflight compilers, probe tiers, run inside a private temp dir, and print the verdict.
 (def xa-cli-main () (!io !fs !fs-ro !exec !actors !try)
   (let* ((strict (not (null (member "--strict" (cdr (sys-argv))))))
-         (t0 (sys-time-ns)))
-    (if (not (sh/file-p "tools/bootstrap/stage0_vm.c"))
-      (progn (print "[FAIL] run_sanitizers_test: run from the repo root (tools/bootstrap/stage0_vm.c not found)") 1)
-      (let* ((_h (print "--- preflight (cc/clang/gcc; optional valgrind) ---"))
-             (ccs (strings-of (list (sh/which "cc") (sh/which "clang") (sh/which "gcc")) nil))
-             (_c (print-ccs ccs))
-             (_n (if (null ccs) (print "  (no cc/clang/gcc on PATH; probing env overrides)") nil))
-             (asan (probe-tier "ASan+UBSan" "asan" (asan-flags)))
-             (trap (probe-tier "UBSan-trap" "trap" (trap-flags)))
-             (vg (sh/which "valgrind"))
-             (vg-run (and (not (null vg)) (not (null trap))))
-             (_v (cond
-                   ((null vg) (print
-                       (cat "[SKIP] Valgrind leak & memory checks (stage0_vm, ml_mobile"
-                            " rt_speech_e2e/rt_vision_e2e/rt_runtime_alien/rt_runtime_state/rt_kernel"
-                            "_unit/rt_format_harness/rt_tok_harness/rt_kernels_harness/rt_msl_cpu_emu"
-                            "): valgrind not found")))
-                   ((null trap) (print
-                       (cat "[SKIP] Valgrind leak & memory checks (stage0_vm, ml_mobile"
-                            " rt_speech_e2e/rt_vision_e2e/rt_runtime_alien/rt_runtime_state/rt_kernel"
-                            "_unit/rt_format_harness/rt_tok_harness): UBSan-trap tier unavailable")))
-                   (t (print (cat "  valgrind: " vg)))))
-             (tiers (tiers-of (list asan trap) nil))
-             (dp-unknown (mlm-dotprod-unknown))
-             (_d (if dp-unknown (print "[SKIP] ml_mobile fenv_test dotprod: the host DotProd probe is unavailable")
-                 nil))
-             (layouts (if (null tiers) (cons 0 0) (mlm-layout-check)))
-             (nskip (fx+ (fx+ (fx+ (cdr layouts) (if (null asan) 1 0)) (if dp-unknown 1 0)) (fx+ (if (null trap) 1 0) (if vg-run 0 1))))
-             (bad (if (or (null tiers) (fx> (car layouts) 0))
-                    (car layouts)
-                    (sh/with-temp-dir "alien-san" (lambda ((wd str)) -> i64 (run-tiers wd tiers trap vg)))))
-             (ms (fx/ (- (sys-time-ns) t0) 1000000)))
-        (print (cat "SUMMARY: fail=" (str bad) " SKIP=" (str nskip) (if strict " (strict)" "") " in " (str ms) " ms"))
-        (verdict bad (and strict (or (null asan) (null tiers) (not vg-run))) nskip)))))
+         (t0 (sys-time-ns))
+         (shim-paths (session-shim-paths)))
+    (cond
+      ((null (san-jobs-check (cdr (sys-argv))))
+       (progn (print "[FAIL] run_sanitizers_test: --jobs/SANITIZER_JOBS needs a positive integer") 2))
+      ((not (sh/file-p "tools/bootstrap/stage0_vm.c"))
+       (progn (print "[FAIL] run_sanitizers_test: run from the repo root (tools/bootstrap/stage0_vm.c not found)") 1))
+      ((and (not (null (sh/which "valgrind"))) (null shim-paths))
+       (progn (print-err (cat "run_sanitizers_test: missing required tool: " (if (null (sh/which "setsid")) "setsid" "pkill"))) 127))
+      (t
+       (let* ((_h (print "--- preflight (cc/clang/gcc; optional valgrind) ---"))
+            (ccs (strings-of (list (sh/which "cc") (sh/which "clang") (sh/which "gcc")) nil))
+            (_c (print-ccs ccs))
+            (_n (if (null ccs) (print "  (no cc/clang/gcc on PATH; probing env overrides)") nil))
+            (asan (probe-tier "ASan+UBSan" "asan" (asan-flags)))
+            (trap (probe-tier "UBSan-trap" "trap" (trap-flags)))
+            (vg (sh/which "valgrind"))
+            (vg-run (and (not (null vg)) (not (null trap))))
+            (_v (cond
+                  ((null vg) (print
+                      (cat "[SKIP] Valgrind leak & memory checks (stage0_vm, ml_mobile"
+                           " rt_speech_e2e/rt_vision_e2e/rt_runtime_alien/rt_runtime_state/rt_kernel"
+                           "_unit/rt_format_harness/rt_tok_harness/rt_kernels_harness/rt_msl_cpu_emu"
+                           "): valgrind not found")))
+                  ((null trap) (print
+                      (cat "[SKIP] Valgrind leak & memory checks (stage0_vm, ml_mobile"
+                           " rt_speech_e2e/rt_vision_e2e/rt_runtime_alien/rt_runtime_state/rt_kernel"
+                           "_unit/rt_format_harness/rt_tok_harness): UBSan-trap tier unavailable")))
+                  (t (print (cat "  valgrind: " vg)))))
+            (tiers (tiers-of (list asan trap) nil))
+            (dp-unknown (mlm-dotprod-unknown))
+            (_d (if dp-unknown (print "[SKIP] ml_mobile fenv_test dotprod: the host DotProd probe is unavailable")
+                nil))
+            (layouts (if (null tiers) (cons 0 0) (mlm-layout-check)))
+            (nskip (fx+ (fx+ (fx+ (cdr layouts) (if (null asan) 1 0)) (if dp-unknown 1 0)) (fx+ (if (null trap) 1 0) (if vg-run 0 1))))
+            (bad (if (or (null tiers) (fx> (car layouts) 0))
+                   (car layouts)
+                   (sh/with-temp-dir "alien-san" (lambda ((wd str)) -> i64 (run-tiers wd tiers trap vg shim-paths)))))
+            (ms (fx/ (- (sys-time-ns) t0) 1000000)))
+       (print (cat "SUMMARY: fail=" (str bad) " SKIP=" (str nskip) (if strict " (strict)" "") " in " (str ms) " ms"))
+       (verdict bad (and strict (or (null asan) (null tiers) (not vg-run))) nskip))))))
