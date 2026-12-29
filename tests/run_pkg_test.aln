@@ -120,7 +120,7 @@
 ;;;   http1    http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, the tiny-chunk, 500k-trailer format and over-long header name heap bounds (tests/stdlib/net/http1_mem_test.aln), and http1_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
 ;;;   csv      csv pure RFC 4180 CSV/TSV parser, canonical writer, formula sanitizer, and columnar table suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
 ;;;   template text.template pure auto-escaping Mustache/Handlebars template compiler and renderer (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and bomb timing checks.
-;;;   glob     text.glob pure anti-ReDoS glob and .gitignore pathspec engine (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and ReDoS/DoS timing checks.
+;;;   glob     text.glob pure anti-ReDoS glob and .gitignore pathspec engine (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, ReDoS/DoS timing checks and a heap gate.
 ;;;   cbor     cbor pure RFC 8949 deterministic CBOR and RFC 8742 sequences, AArch64 -O2, 100k round trips, and resource caps.
 ;;;   xml      xml pure XML 1.0 parser, canonical serializer, namespace resolver, and path queries (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 100k-element scale check.
 ;;;   cidr     cidr pure IPv4/IPv6 and persistent routing suite, AArch64 -O2 under qemu-aarch64, and a native LPM scale check.
@@ -7480,7 +7480,11 @@
       (ra run-modes "glob --strict-types --caps none" "tests/stdlib/text/glob_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "glob" "tests/stdlib/text/glob_test.aln")
       (ra run-modes "glob_redos --strict-types --caps io" "tests/stdlib/text/glob_redos_test.aln" ("--strict-types" "--caps" "io") "GLOB_REDOS_OK"
-        (o1 o2))))
+        (o1 o2))
+      (r run-marker-check "glob_redos build -O2 for the heap gate"
+        (alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" "tests/stdlib/text/glob_redos_test.aln" "--bin" (tmp "glob_redos_o2")) nil nil)
+      (r run-line-check "glob 16 MB of star rules under ALIEN_MAX_HEAP=39845888 (-O2)"
+        ((tmp "glob_redos_o2") "--call" "main-heap") ((pair "ALIEN_MAX_HEAP" "39845888")) "\"GLOB_HEAP_OK\"")))
     ;; Section cbor: strict zero-capability parity, AArch64 and Wasm32 conformance, and native scale and resource checks.
     (sec "cbor" '((rat run-pdf-compiles ("data.cbor"))
       (ra run-modes "cbor --strict-types --caps none" "tests/stdlib/codec/cbor_test.aln" strict "ALL_TESTS_PASSED" all)

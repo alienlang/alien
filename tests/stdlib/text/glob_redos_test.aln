@@ -1,6 +1,6 @@
 ;;; tests/stdlib/text/glob_redos_test.aln -- Wall-clock anti-ReDoS timing guard for lib/text/glob.aln
 ;;; Run with --strict-types --caps io. Verifies 100-star adversarial globs on 10,000-byte paths
-;;; finish in < 5 ms, multi-globstar NFAs stay strictly linear, and brace bombs fail in < 5 ms.
+;;; finish in < 5 ms, multi-globstar matches stay strictly linear, and brace bombs fail in < 5 ms.
 
 (import text.glob :as g)
 (import result :as r)
@@ -70,6 +70,28 @@
     (strbuf-to-str sb)
     (build-distinct-gi (fx+ i 1) n (strbuf-push-str! sb (cat "**/x" (str i) "/[b]\n")))))
 
+;; Spells i as k letters a and b, so that rules differ without any byte that the path lacks.
+(def- ab-name ((i i64) (k i64) (sb !strbuf)) -> str
+  (if (fx= k 0) (strbuf-to-str sb) (ab-name (fxshr i 1) (fx- k 1) (strbuf-push-byte! sb (fx+ 97 (fxand i 1))))))
+
+;; Builds n distinct rules pre<name>post.
+(def- build-named-gi ((pre str) (post str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (build-named-gi pre post (fx+ i 1) n (strbuf-push-str! sb (cat pre (ab-name i 14 (strbuf-new 16)) post "\n")))))
+
+;; Returns true if the glob matches s in any of k tries, so short matches can be timed.
+(def- any-match ((gl g/Glob) (s str) (k i64)) -> bool
+  (and (fx> k 0) (or (g/glob-matches? gl s) (any-match gl s (fx- k 1)))))
+
+;; Parses 4,000 rules pre, 4,000 stars, a name and "1" (16 MB of text) and matches the first one.
+(def- heavy-rules-ok? ((pre str)) -> bool
+  (g/gitignore-ignored? (must-parse-gi (build-named-gi (cat pre (rep "*" 4000)) "1" 0 4000 (strbuf-new 16100000))) "aaaaaaaaaaaaaa1" nil))
+
+;; Memory guard, run by the glob section as `--call main-heap` with ALIEN_MAX_HEAP=39845888 (38 MiB). Rules must keep
+;; their few tokens only, not one slot per pattern byte (64 MB), and at most one more copy of their text as a key.
+(def main-heap () -> str
+  (if (and (heavy-rules-ok? "") (heavy-rules-ok? "/")) "GLOB_HEAP_OK" "GLOB_HEAP_FAIL"))
+
 ;; Runs all anti-ReDoS, 1000-rule DoS, and brace-bomb timing guards and returns GLOB_REDOS_OK on pass.
 (def main () -> str !io
   (let* ((opts (g/make-globopts 16384 16384 10000 256 nil t))
@@ -102,6 +124,22 @@
          (gi-1k-dup (must-parse-gi (rep "**/[b]\n" 1000)))
          (gi-1k-dist (must-parse-gi (build-distinct-gi 0 1000 (strbuf-new 16384))))
          (as10k-a (cat as10k "a"))
+         (g-blocks (must-compile "**/a*a*b/**/a*c/**/z*" huge-opts))
+         (seg-4k (cat (rep "aaaaaaa/" 511) "b/c/z")) (seg-16k (cat (rep "aaaaaaa/" 2047) "b/c/z")) (seg-64k (cat (rep "aaaaaaa/" 8191) "b/c/z"))
+         (gi-levels (match (g/gitignore-parse-opts "/a/**/a/a*b\n**/a/a/a/[!a]\n" huge-opts) ((r/Ok gi) gi) ((r/Err e) (error e))))
+         (lev-4k (cat (rep "a/" 2046) "abc")) (lev-16k (cat (rep "a/" 8190) "abc")) (lev-64k (cat (rep "a/" 32766) "abc"))
+         (many-opts (g/make-globopts 65536 65536 100000 256 nil t))
+         (gi-many (lambda ((txt str)) -> g/GitIgnore (match (g/gitignore-parse-opts txt many-opts) ((r/Ok gi) gi) ((r/Err e) (error e)))))
+         (gi-cls (funcall gi-many (build-named-gi "[zy]" "*" 0 10000 (strbuf-new 300000))))
+         (gi-fold (funcall gi-many (build-named-gi "[Z]" "*" 0 10000 (strbuf-new 300000))))
+         (gi-one (funcall gi-many (build-named-gi "*aaaaaaaaaaaaaaaaaaaa[Z]" "*" 0 10000 (strbuf-new 500000))))
+         (gi-head (funcall gi-many (build-named-gi (cat "/b/**/" (rep "a" 4000)) "a" 0 2000 (strbuf-new 8100000))))
+         (zpath (cat (rep "z/a/b/" 666) "z")) (seg-z (cat (rep "a" 62) "bz")) (abpath (cat (rep "a/b/" 999) "b/a"))
+         (endpath (cat "b/b" (rep "a" 4014))) (fullpath (cat "b/" (rep "a" 4015)))
+         (alone? (lambda ((p str)) -> bool (g/matched-p (g/gitignore-explain-direct gi-head p nil))))
+         (headpath (cat (rep "a/b/" 2000) "a")) (tailpath (cat "b/a/" (rep "a" 4100) "b"))
+         (g-range (must-compile "**/d/**/*a[Z]*a" huge-opts)) (gap (cat (rep "x" 64) "a"))
+         (rng-4k (cat "Z/d/" (rep gap 62))) (rng-16k (cat "Z/d/" (rep gap 251))) (rng-64k (cat "Z/d/" (rep gap 1007)))
          (results
            (list
              (timed "100 stars a*..*b on 10k 'a' (< 5 ms)" (lambda () -> bool (g/glob-matches? g1 a10k)) nil 5000)
@@ -121,6 +159,28 @@
                (lambda () -> bool (g/glob-matches? g-cls2 cls2-4k))
                (lambda () -> bool (g/glob-matches? g-cls2 cls2-16k))
                (lambda () -> bool (g/glob-matches? g-cls2 cls2-64k)))
+             (linear "blocks **/a*a*b/**/a*c/**/z*"
+               (lambda () -> bool (g/glob-matches? g-blocks seg-4k))
+               (lambda () -> bool (g/glob-matches? g-blocks seg-16k))
+               (lambda () -> bool (g/glob-matches? g-blocks seg-64k)))
+             (linear "gitignore ** rules on every parent"
+               (lambda () -> bool (g/gitignore-ignored? gi-levels lev-4k nil))
+               (lambda () -> bool (g/gitignore-ignored? gi-levels lev-16k nil))
+               (lambda () -> bool (g/gitignore-ignored? gi-levels lev-64k nil)))
+             (timed "10000 absent class rules, 2000 segments (< 20 ms)" (lambda () -> bool (g/gitignore-ignored? gi-cls abpath nil)) nil 20000)
+             (timed "10000 [Z] rules, 1999 segments with z (< 20 ms)" (lambda () -> bool (g/gitignore-ignored? gi-fold zpath nil)) nil 20000)
+             (timed "10000 *a..[Z]* rules, one segment (< 10 ms)" (lambda () -> bool (g/gitignore-ignored? gi-one seg-z nil)) nil 10000)
+             (timed "10000 *a..[Z]* rules, path alone (< 10 ms)" (lambda () -> bool (g/matched-p (g/gitignore-explain-direct gi-one seg-z nil))) nil 10000)
+             (timed "2000 /b/**/<4 KB> rules on a/b/a (< 4 ms)" (lambda () -> bool (g/gitignore-ignored? gi-head "a/b/a" nil)) nil 4000)
+             (timed "2000 /b/**/<4 KB> rules on 4000 segments a/b/ (< 4 ms)" (lambda () -> bool (g/gitignore-ignored? gi-head headpath nil)) nil 4000)
+             (timed "2000 /b/**/<4 KB> rules, last byte differs (< 4 ms)" (lambda () -> bool (g/gitignore-ignored? gi-head tailpath nil)) nil 4000)
+             (timed "2000 /b/**/<4 KB> rules, 4 KB name, path alone (< 2 ms)" (lambda () -> bool (funcall alone? endpath)) nil 2000)
+             (timed "2000 /b/**/<4 KB> rules, 4 KB name, with parents (< 3 ms)" (lambda () -> bool (g/gitignore-ignored? gi-head endpath nil)) nil 3000)
+             (timed "2000 /b/**/<4 KB> rules, path alone one byte too long (< 8 ms)" (lambda () -> bool (funcall alone? (cat fullpath "a"))) nil 8000)
+             (linear "50 x **/d/**/*a[Z]*a, slash scan range"
+               (lambda () -> bool (any-match g-range rng-4k 50))
+               (lambda () -> bool (any-match g-range rng-16k 50))
+               (lambda () -> bool (any-match g-range rng-64k 50)))
              (timed "brace bomb 2^20 rejected (< 5 ms)" (lambda () -> bool (r/err-p (g/glob-compile p-bomb-20))) t 5000)
              (timed "brace depth-64 bomb rejected (< 5 ms)" (lambda () -> bool (r/err-p (g/glob-compile p-depth-bomb))) t 5000)
              (timed "brace 256 x 60KB byte bomb rejected (< 5 ms)" (lambda () -> bool (r/err-p (g/glob-compile-opts p-byte-bomb huge-opts))) t 5000))))

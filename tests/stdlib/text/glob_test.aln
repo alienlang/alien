@@ -625,7 +625,7 @@
     (t (cat (car xs) "\n" (join-fails (cdr xs))))))
 
 ;; Tests the leading '**/' segment-start matcher (a middle of '**/' then '*', fixed tokens with single-segment stars,
-;; or fixed tokens before a final '**'), including spans with more than eight '/' that still take the NFA.
+;; or fixed tokens before a final '**'), including spans with many '/' before the matching segment.
 (def- test-globstar-segment-starts ((fails (list str))) -> (list str)
   (let ((deep (cat (th/rep "d/" 12) "test_x.py")))
     (->> fails
@@ -641,8 +641,8 @@
       (ck-glob "gs fixed prefix needs a segment start" "**/node_modules/**" "a/xnode_modules/x" nil)
       (ck-glob "gs slash inside the rest" "**/.github/workflows/*.yml" "r/.github/workflows/ci.yml" t)
       (ck-glob "gs slash inside the rest rejects a deeper file" "**/.github/workflows/*.yml" ".github/workflows/a/ci.yml" nil)
-      (ck-glob "gs many slashes still match through the NFA" "**/test_*.py" deep t)
-      (ck-glob "gs many slashes still reject through the NFA" "**/test_*.py" (cat (th/rep "d/" 12) "xtest_x.py") nil)
+      (ck-glob "gs many slashes still match" "**/test_*.py" deep t)
+      (ck-glob "gs many slashes still reject" "**/test_*.py" (cat (th/rep "d/" 12) "xtest_x.py") nil)
       (ck-glob-opts "gs case-insensitive segment start" "**/TEST_*.PY" "a/test_x.py"
                     (g/make-globopts 4096 4096 256 64 t t) t))))
 
@@ -938,7 +938,7 @@
     (6 (make-globmodeltoken "[!a]" 4 "a")) (7 (make-globmodeltoken "[]a]" 3 "]a"))
     (t (let ((utf (th/fixture-bytes (list 195 169)))) (make-globmodeltoken (cat "[" utf "]") 3 utf)))))
 
-;; Naive bounded backtracking is deliberately independent of the production restart and NFA paths.
+;; Naive bounded backtracking is deliberately independent of the production restart and block paths.
 (def- model-match ((ts (list GlobModelToken)) (s str) (i i64)) -> bool
   (if (null ts) (fx= i (len s))
     (let* ((tok (car ts)) (k (globmodeltoken-kind tok)))
@@ -1007,6 +1007,305 @@
       (ck-glob "multibyte class is a byte set" cls utf nil)
       (ck-glob "two byte classes consume the scalar" (cat cls cls) utf t))))
 
+;; Components of the '**' model: whole-segment pieces, two bytes and the final '**'. Kind 6 is '**/', kind 5 any text.
+(def- block-part ((i i64)) -> (list GlobModelToken)
+  (let ((slash (make-globmodeltoken "/" 0 "/")) (star (make-globmodeltoken "*" 2 "")))
+    (case i
+      (0 (list (make-globmodeltoken "**/" 6 ""))) (1 (list (make-globmodeltoken "a" 0 "a") slash)) (2 (list star slash))
+      (3 (list star (make-globmodeltoken "b" 0 "b") slash)) (4 (list (make-globmodeltoken "a" 0 "a")))
+      (5 (list star)) (t (list (make-globmodeltoken "**" 5 ""))))))
+
+;; Tries the rest of a pattern after every slash at or after i.
+(def- block-after-slash ((ts (list GlobModelToken)) (s str) (i i64)) -> bool
+  (and (fx< i (len s))
+       (or (and (fx= (byte s i) 47) (block-match ts s (fx+ i 1))) (block-after-slash ts s (fx+ i 1)))))
+
+;; Extends the naive matcher with '**/': nothing, or any text up to and including a slash.
+(def- block-match ((ts (list GlobModelToken)) (s str) (i i64)) -> bool
+  (if (null ts) (fx= i (len s))
+    (let ((k (globmodeltoken-kind (car ts))))
+      (case k
+        (6 (or (block-match (cdr ts) s i) (block-after-slash (cdr ts) s i)))
+        (5 t)
+        (2 (or (block-match (cdr ts) s i)
+               (and (fx< i (len s)) (not (fx= (byte s i) 47)) (block-match ts s (fx+ i 1)))))
+        (t (and (fx< i (len s)) (fx= (byte s i) (byte (globmodeltoken-set (car ts)) 0))
+                (block-match (cdr ts) s (fx+ i 1))))))))
+
+;; Decodes i as base-7 components, or returns nil when '**' would not be a whole path component.
+(def- block-tokens ((i i64) (left i64) (prev i64) (acc (list GlobModelToken))) -> (list GlobModelToken)
+  (if (fx= left 0) acc
+    (let ((c (fxmod i 7)))
+      (if (or (and (or (fx= c 0) (fx= c 6)) (fx>= prev 4)) (and (fx= prev 5) (or (fx= c 2) (fx= c 3) (fx= c 5))) (fx= prev 6)) nil
+        (block-tokens (fx/ i 7) (fx- left 1) c (append acc (block-part c)))))))
+
+;; Concatenates the pattern text of model tokens.
+(def- block-text ((ts (list GlobModelToken)) (acc str)) -> str
+  (if (null ts) acc (block-text (cdr ts) (cat acc (globmodeltoken-pat (car ts))))))
+
+;; Lists every path of up to left more segments drawn from three names.
+(def- block-paths ((pre str) (left i64) (acc (list str))) -> (list str)
+  (if (fx= left 0) acc
+    (->> acc
+      (block-paths-from (cat pre "a") left) (block-paths-from (cat pre "b") left) (block-paths-from (cat pre "ab") left))))
+(def- block-paths-from ((path str) (left i64) (acc (list str))) -> (list str)
+  (block-paths (cat path "/") (fx- left 1) (cons path acc)))
+
+;; Compares one compiled pattern with the naive matcher on every path.
+(def- block-paths-ok? ((gl g/Glob) (ts (list GlobModelToken)) (paths (list str))) -> bool
+  (or (null paths)
+      (and (eq (g/glob-matches? gl (car paths)) (block-match ts (car paths) 0)) (block-paths-ok? gl ts (cdr paths)))))
+
+;; Numbers a rule by line, or returns 0 for no match, so results compare as integers.
+(def- match-line ((m g/IgnoreMatch)) -> i64
+  (match m ((g/Matched ln _p neg?) (if neg? (fx- 0 ln) ln)) ((g/NoMatch) 0)))
+
+;; Tests one rule on a path alone with the naive matcher. A trailing slash asks for a directory, and a pattern without
+;; another slash is matched with the last segment only.
+(def- model-rule? ((ts (list GlobModelToken)) (dir-only? bool) (path str) (is-dir? bool)) -> bool
+  (and (not (null ts))
+       (let* ((r (reverse ts)) (k (globmodeltoken-kind (car r)))
+              (slash? (and (not dir-only?) (or (fx= k 6) (equal (globmodeltoken-pat (car r)) "/"))))
+              (body (cond ((not slash?) ts)
+                          ((fx= k 6) (reverse (cons (make-globmodeltoken "**" 5 "") (cdr r))))
+                          (t (reverse (cdr r)))))
+              (base (last-start path 0 0)))
+         (and (or is-dir? (not (or dir-only? slash?)))
+              (block-match body (if (fx< (bytes-find-byte (block-text body "") 0 47) 0) (sub path base (len path)) path) 0)))))
+
+;; Returns the start of the last segment of path.
+(def- last-start ((path str) (i i64) (start i64)) -> i64
+  (let ((q (bytes-find-byte path i 47))) (if (fx< q 0) start (last-start path (fx+ q 1) (fx+ q 1)))))
+
+;; Evaluates the rules "a", "!b" and "c/" on a path alone: the last one that matches wins.
+(def- model-line ((a (list GlobModelToken)) (b (list GlobModelToken)) (c (list GlobModelToken)) (path str) (is-dir? bool)) -> i64
+  (cond ((model-rule? c t path is-dir?) 3) ((model-rule? b nil path is-dir?) -2) ((model-rule? a nil path is-dir?) 1) (t 0)))
+
+;; The first ignored parent wins, else the path's own rule.
+(def- parents-line ((a (list GlobModelToken)) (b (list GlobModelToken)) (c (list GlobModelToken)) (path str) (from i64) (is-dir? bool)) -> i64
+  (let ((q (bytes-find-byte path from 47)))
+    (if (fx< q 0) (model-line a b c path is-dir?)
+      (let ((ln (model-line a b c (sub path 0 q) t)))
+        (if (fx> ln 0) ln (parents-line a b c path (fx+ q 1) is-dir?))))))
+
+;; Compares both evaluations with the model for files and directories.
+(def- parents-ok? ((gi g/GitIgnore) (a (list GlobModelToken)) (b (list GlobModelToken)) (c (list GlobModelToken)) (paths (list str))) -> bool
+  (or (null paths)
+      (let ((p (car paths)))
+        (and (fx= (match-line (g/gitignore-explain gi p nil)) (parents-line a b c p 0 nil))
+             (fx= (match-line (g/gitignore-explain gi (cat p "/") nil)) (parents-line a b c p 0 t))
+             (fx= (match-line (g/gitignore-explain-direct gi p nil)) (model-line a b c p nil))
+             (fx= (match-line (g/gitignore-explain-direct gi p t)) (model-line a b c p t))
+             (parents-ok? gi a b c (cdr paths))))))
+
+;; Checks every sequence of three components against the naive matcher, and three-rule .gitignore files built from
+;; them against the same matcher and the parent definition. '**/' alone is skipped: it means "a path that ends in a slash".
+(def- block-patterns ((i i64) (n i64) (paths (list str)) (fails (list str))) -> (list str)
+  (if (fx= i n) fails
+    (let* ((left (if (fx< i 343) 3 4)) (ts (block-tokens i left 0 nil)) (pat (block-text ts "")))
+      (block-patterns (fx+ i 1) n paths
+        (if (or (null ts) (null (cdr ts))) fails
+          (let* ((t2 (block-tokens (fxmod (fx* i 5) 343) 3 0 nil)) (p2 (block-text t2 ""))
+                 (t3 (block-tokens (fxmod (fx* i 11) 343) 3 0 nil)) (p3 (block-text t3 ""))
+                 (gi (gi-of (cat pat "\n!" p2 "\n" p3 "/\n"))))
+            (->> fails
+              (ck (cat "naive globstar parity: " pat)
+                (match (g/glob-compile pat) ((r/Ok gl) (block-paths-ok? gl ts paths)) ((r/Err _e) nil)))
+              (ck (cat "parent rule parity: " pat " !" p2 " " p3 "/") (parents-ok? gi ts t2 t3 paths)))))))))
+
+;; Checks '**' blocks, their order and the escaped slash after '**' that the enumeration leaves out.
+(def- test-globstar-blocks ((fails (list str))) -> (list str)
+  (->> fails
+    (block-patterns 0 1200 (block-paths "" 4 nil))
+    (ck-glob "blocks: the first block may retry at a later segment" "**/a/b/**/c*" "a/a/b/x/c1" t)
+    (ck-glob "blocks: the last block may not overlap the one before" "**/a/**/a/b*" "a/b" nil)
+    (ck-glob "blocks: the last block starts after the one before" "**/a/**/a/b*" "a/a/b" t)
+    (ck-glob "blocks: the suffix is not part of a block" "**/a/**/*/b/x" "a/b/x" nil)
+    (ck-glob "blocks: a block may not reach into the suffix" "**/a/**/*/a/c" "yyy/a/a/c" nil)
+    (ck-glob "blocks: the last block may not start before the end of the others" "**/a/**/a/b*" "a/bbb" nil)
+    (ck-glob "blocks: too few segments for the last block" "**/*/*/*x*/b" "ax/b" nil)
+    (ck-glob "blocks: escaped slash after ** needs a slash" "a*/**\\/b*/c?" "a1/b/c1" nil)
+    (ck-glob "blocks: escaped slash after ** takes one directory" "a*/**\\/b*/c?" "a1/x/b/c1" t)
+    (ck-glob "blocks: escaped slash after ** takes more directories" "a*/**\\/b*/c?" "a1/x/y/b/c1" t)
+    (ck-glob "blocks: escaped slash inside the leading blocks" "**\\/a?/**/b*" "x/a1/y/b" t)
+    (ck-glob "blocks: escaped slash inside the leading blocks rejects" "**\\/a?/**/b*" "a1/y/b" nil)
+    (ck-glob "blocks: a star ends with its segment, also before an escaped slash after **" "*ab/**\\/*" "ab/x/a" t)
+    (ck-glob "blocks: an empty segment is a start too" "**/a/**/b*" "x//a/b1" t)
+    (ck-glob-opts "blocks: case folding" "**/AB*/**/c?/*D*" "x/Ab1/y/Cz/1d2" (g/make-globopts 64 64 8 8 t t) t)
+    (ck-glob-opts "final star crosses slashes without literal separators" "a*b*" "a/xb/y" (g/make-globopts 64 64 8 8 nil nil) t)))
+
+;; Literal text of every byte value must pass the .gitignore signature test in the middle and at both ends of a rule.
+(def- ck-sig-bytes ((b i64) (fails (list str))) -> (list str)
+  (if (fx> b 255) fails
+    (ck-sig-bytes (fx+ b 1)
+      (if (or (fx= b 47) (fx= b 10)) fails
+        (let* ((c (bytes-byte b)) (e (cat "\\" c)) (long (th/rep "dd/" 70)) (opts (g/make-globopts 64 256 64 8 nil t))
+               (hit? (lambda ((rule str) (path str)) -> bool
+                       (match (g/gitignore-parse-opts (cat rule "\n") opts)
+                         ((r/Ok gi) (g/gitignore-ignored? gi path nil)) ((r/Err _e) nil)))))
+          (ck (cat "signature byte " (str b))
+            (and (funcall hit? (cat e "m") (cat c "m")) (funcall hit? (cat e "?") (cat c "m"))
+                 (funcall hit? (cat "m" e "m") (cat "m" c "m")) (funcall hit? (cat "?" e "m") (cat "d/m" c "m"))
+                 (funcall hit? (cat "?" e "*m") (cat "m" c "m")) (funcall hit? (cat "/m" e "*") (cat "m" c "/x"))
+                 ;; Past 181 bytes the exact byte set decides, for required literals and for the first class.
+                 (funcall hit? (cat e "m*") (cat long c "m")) (funcall hit? (cat "m" e "*" e "m") (cat long "m" c c "m"))
+                 (funcall hit? (cat "[" e "]m*") (cat long c "m")) (funcall hit? (cat "?[" e "x]*") (cat long "m" c)))
+            fails))))))
+
+;; Rules that share every signature bit with the path but lack a required byte must miss, and must not hide the rule
+;; before them. n sweeps the path length where the exact byte set starts, extra the number of failing candidates.
+(def- ck-exact-set ((n i64) (extra i64) (fails (list str))) -> (list str)
+  (if (fx> n 200) fails
+    (let* ((path (cat "zq/a/" (th/rep "x" n) "/zq")) (lbl (cat (str n) "/" (str extra)))
+           (line (lambda ((rules str) (path str) (fold? bool)) -> i64
+                   (match (g/gitignore-parse-opts rules (g/make-globopts 64 256 100 8 fold? t))
+                     ((r/Ok gi) (match-line (g/gitignore-explain gi path nil))) ((r/Err _e) -99))))
+           (many (build-misses 0 (fx+ extra 1) "")))
+      (ck-exact-set (if (fx= n 40) 170 (fx+ n 3)) extra
+        (->> fails
+          (ck (cat "exact set: class miss " lbl) (fx= (funcall line many path nil) 0))
+          (ck (cat "exact set: literal miss " lbl) (fx= (funcall line "Zq\nzQ\nz*Q\n" path nil) 0))
+          (ck (cat "exact set: earlier rule still wins " lbl) (fx= (funcall line (cat "z?\n" many) path nil) 1))
+          (ck (cat "exact set: second class is not required " lbl) (fx= (funcall line "[z][Qq]\n" path nil) 1))
+          (ck (cat "exact set: folded class " lbl) (fx= (funcall line "[Y-Z]Q\n" path t) 1))
+          (ck (cat "exact set: folded path " lbl) (fx= (funcall line "xq*\n" (cat "A/" (th/rep "Z" n) "/XQ") t) 1))
+          (ck (cat "exact set: folded literal " lbl) (fx= (funcall line "ZQ*\n" path t) 1))
+          (ck (cat "exact set: direct " lbl)
+            (match (g/gitignore-parse-opts (cat "z?\n" many) (g/make-globopts 64 256 100 8 nil t))
+              ((r/Ok gi) (fx= (match-line (g/gitignore-explain-direct gi path nil)) 1)) ((r/Err _e) nil))))))))
+
+;; Builds n distinct rules whose signatures fit a path with z and q but which need a capital Z.
+(def- build-misses ((i i64) (n i64) (acc str)) -> str
+  (if (fx= i n) acc (build-misses (fx+ i 1) n (cat acc "[Z]" (th/rep "q" (fx+ i 1)) "*\n"))))
+
+;; A rule at the first, middle or last of n segments, around the size of the inline level buffer.
+(def- ck-depths ((n i64) (fails (list str))) -> (list str)
+  (if (fx> n 40) fails
+    (let* ((gi (gi-of "*.o\ntop/\n/d/**/mid/\nend/\n")) (d (th/rep "d/" n)) (lbl (str n)))
+      (ck-depths (fx+ n 1)
+        (->> fails
+          (ck-gi-match (cat "depth file " lbl) gi (cat d "x.o") nil 1 "*.o" nil)
+          (ck-gi-match (cat "depth first " lbl) gi (cat "top/" d "x") nil 2 "top/" nil)
+          (ck-gi-match (cat "depth middle " lbl) gi (cat d "mid/x") nil 3 "/d/**/mid/" nil)
+          (ck-gi-match (cat "depth trailing slash " lbl) gi (cat d "end/") nil 4 "end/" nil)
+          (ck-gi-none (cat "depth plain file is no directory " lbl) gi (cat d "end") nil)
+          (ck (cat "depth direct trailing slash " lbl)
+            (fx= (match-line (g/gitignore-explain-direct gi (cat d "end/") nil)) 4))
+          (ck (cat "depth direct ignores an anchored parent " lbl)
+            (fx= (match-line (g/gitignore-explain-direct (gi-of "/d\n") (cat d "x") nil)) 0))
+          (ck (cat "depth direct ignores parents " lbl)
+            (fx= (match-line (g/gitignore-explain-direct gi (cat "top/" d "x") nil)) 0)))))))
+
+;; A slash in the last or first byte of what '*' covers, for lengths around the 64-byte switch of the slash scan.
+(def- ck-star-ranges ((n i64) (fails (list str))) -> (list str)
+  (if (fx> n 100) fails
+    (let ((x (th/rep "x" n)))
+      (ck-star-ranges (fx+ n 1)
+        (->> fails
+          (ck-glob (cat "star range " (str n)) "a*b" (cat "a" x "b") t)
+          (ck-glob (cat "slash after range " (str n)) "a*b/*" (cat "a" x "b/") t)
+          (ck-glob (cat "slash at range end " (str n)) "a*b" (cat "a" x "/b") nil)
+          (ck-glob (cat "slash at range start " (str n)) "a*b" (cat "a/" x "b") nil))))))
+
+;; Requires an error for one lone brace at every position of n bytes.
+(def- lone-brace-errs? ((brace str) (i i64) (n i64)) -> bool
+  (or (fx= i n)
+      (and (r/err-p (g/glob-compile (cat (th/rep "x" i) brace (th/rep "x" (fx- (fx- n i) 1))))) (lone-brace-errs? brace (fx+ i 1) n))))
+
+;; Braces are found at every position of patterns of every short length, balanced or not.
+(def- ck-brace-lengths ((n i64) (fails (list str))) -> (list str)
+  (if (fx> n 20) fails
+    (let ((x (th/rep "x" n)) (lbl (str n)))
+      (ck-brace-lengths (fx+ n 1)
+        (->> fails
+          (ck-glob (cat "brace after prefix " lbl) (cat x "{a,b}") (cat x "b") t)
+          (ck-glob (cat "brace before suffix " lbl) (cat "{a,b}" x) (cat "b" x) t)
+          (ck-err (cat "last byte '}' " lbl) (g/glob-compile (cat x "}")) "unmatched '}'")
+          (ck (cat "lone '{' in every place " lbl) (lone-brace-errs? "{" 0 n))
+          (ck (cat "lone '}' in every place " lbl) (lone-brace-errs? "}" 0 n)))))))
+
+;; Puts every name into every anchor and directory form a rule can have.
+(def- pair-rules ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc (pair-rules (cdr names) (pair-forms (car names) (list "" "/" "//" "**/" "/**/") acc))))
+(def- pair-forms ((name str) (pres (list str)) (acc (list str))) -> (list str)
+  (if (null pres) acc
+    (let ((rule (cat (car pres) name))) (pair-forms name (cdr pres) (cons rule (cons (cat rule "/") acc))))))
+
+;; Lists the line that decides each path alone, as a file and as a directory.
+(def- lines-alone ((gi g/GitIgnore) (paths (list str)) (acc (list i64))) -> (list i64)
+  (if (null paths) acc
+    (let ((p (car paths)))
+      (lines-alone gi (cdr paths) (cons (match-line (g/gitignore-explain-direct gi p nil))
+                                        (cons (match-line (g/gitignore-explain-direct gi p t)) acc))))))
+
+;; Tests that a file of two rules answers with the second where that matches in a file of its own, else with the first.
+(def- pair-ok? ((both (list i64)) (a (list i64)) (b (list i64))) -> bool
+  (or (null both)
+      (and (fx= (car both) (if (fx= (car b) 0) (car a) (fx* (car b) 2))) (pair-ok? (cdr both) (cdr a) (cdr b)))))
+
+;; Checks rule a with lines ha before each rule of bs, plain and negated.
+(def- ck-pairs-of ((a str) (ha (list i64)) (bs (list str)) (paths (list str)) (fails (list str))) -> (list str)
+  (if (null bs) fails
+    (let* ((b (car bs)) (ok? (lambda ((b str)) -> bool
+                               (pair-ok? (lines-alone (gi-of (cat a "\n" b "\n")) paths nil) ha (lines-alone (gi-of b) paths nil)))))
+      (ck-pairs-of a ha (cdr bs) paths
+        (if (and (funcall ok? b) (funcall ok? (cat "!" b))) fails (cons (cat "two rules taken for one: " a " and " b) fails))))))
+
+;; Checks every ordered pair of rules. No two different rules may count as doubles, whatever their text looks like.
+(def- ck-rule-pairs ((as (list str)) (bs (list str)) (paths (list str)) (fails (list str))) -> (list str)
+  (if (null as) fails
+    (ck-rule-pairs (cdr as) bs paths (ck-pairs-of (car as) (lines-alone (gi-of (car as)) paths nil) bs paths fails))))
+
+;; Checks literal detection, rule deduplication and rule sets without rules.
+(def- test-gitignore-scan ((fails (list str))) -> (list str)
+  (let* ((fold (g/make-globopts 64 64 64 8 t t)) (none (gi-of "# nothing\n"))
+        (line (lambda ((rules str) (path str) (dir? bool)) -> i64 (match-line (g/gitignore-explain (gi-of rules) path dir?))))
+        ;; Letters that could also stand for a flag in a key.
+        (names (list "X" "RX" "DX" "DRX" "AX" "BRX" "X/RX" "R/X")) (forms (pair-rules names nil)))
+    (->> fails
+      (ck-rule-pairs forms forms (append names (list "q/X" "q/RX" "q/DRX")))
+      (ck-sig-bytes 1) (ck-depths 1) (ck-brace-lengths 0) (ck-exact-set 1 0) (ck-exact-set 1 40) (ck-star-ranges 0)
+      (ck-glob "a slash right behind a star ends it" "a*b*" "a/xxxxxxxxxxxxxxab" nil)
+      (ck "path alone, more than 64 rules: the byte set holds the last byte"
+        (fx= (match-line (g/gitignore-explain-direct (gi-of (cat "a*Q\n" (build-misses 0 70 ""))) "a/a1Q" nil)) 1))
+      (ck "slash scans of 64 bytes and more end with their range"
+        (match (g/glob-compile "**/d/**/*a[Z]*a/*")
+          ((r/Ok gl) (and (g/glob-matches? gl (cat "d/" (th/rep "x" 70) "aZ" (th/rep "x" 70) "a/x"))
+                          (not (g/glob-matches? gl (cat "d/" (th/rep "x" 70) "/aZ/" (th/rep "x" 70) "a/x"))))) ((r/Err _e) nil)))
+      (ck "anchored ** rule: head, length and last byte, then the blocks"
+        (and (fx= (funcall line "/b/**/ab\n" "a/b/ab" nil) 0) (fx= (funcall line "/b/**/abc\n" "b/c" nil) 0)
+             (fx= (funcall line "/b/**/a/**/b\n" "b/b/a/x/b/c" nil) 1) (fx= (funcall line "/b/**/a/**/b\n" "b/b/x/b" nil) 0)
+             (fx= (funcall line "/*/**/a/b\n" "xxxxxxb/a/b" nil) 1) (fx= (funcall line "/[bc]/**/a/b\n" "c/x/a/b/q" nil) 1) (fx= (funcall line "/b/**/a/b\n" "b/a/x/b" nil) 0)))
+      (ck "slack in a compiled pattern is not matched"
+        (and (fx= (funcall line "a****************1\n" "a1" nil) 1) (fx= (funcall line "[a-c]**[!x]\n" "bzz" nil) 1)
+             (fx= (funcall line "/a/**/[abc]**/**/*1\n" "a/b/c/d1" nil) 1)))
+      (ck-glob-opts "folded literal A" "A" "a" fold t) (ck-glob-opts "folded literal Z" "xZ" "XZ" fold t)
+      (ck "folded literal of several words, direct dispatch"
+        (match (g/glob-compile-opts "Readme.md" fold) ((r/Ok gl) (g/glob-matches? gl "README.MD")) ((r/Err _e) nil)))
+      (ck-glob-opts "literal @ is not folded" "@" "`" fold nil)
+      (ck-err "lone [ is not literal text" (g/glob-compile "a[") "unclosed character class")
+      (ck-err "lone backslash is not literal text" (g/glob-compile "a\\") "trailing backslash")
+      (ck "folded rule bytes share signature bits"
+        (match (g/gitignore-parse-opts "aBzZ*[q]yA\n" fold)
+          ((r/Ok gi) (and (g/gitignore-ignored? gi "d/AbZz.qYa" nil) (g/gitignore-ignored? gi "abzzqya/x" nil))) ((r/Err _e) nil)))
+      (ck "same pattern, directory flag differs" (fx= (funcall line "foo\n!foo/\n" "foo" nil) 1))
+      (ck "same pattern, anchor differs" (fx= (funcall line "foo\n!/foo\n" "a/foo" nil) 1))
+      (ck "same directory pattern, anchor differs" (fx= (funcall line "foo/\n!/foo/\n" "a/foo" t) 1))
+      (ck "directory rule and anchored rule differ" (fx= (funcall line "foo/\n!/foo\n" "a/foo" t) 1))
+      (ck "exact duplicate keeps the last rule" (fx= (funcall line "foo\n!foo\nfoo\n" "foo" nil) 3))
+      (ck "third duplicate after another flag pair" (fx= (funcall line "/foo\nfoo\n/foo\n!foo\n" "foo" nil) -4))
+      (ck "negated anchored rule keeps its own text" (fx= (funcall line "*\n!/foo\n" "foo" nil) -2))
+      (ck "class tokens are no required bytes" (fx= (funcall line "[xy]a[xy]\n" "yax" nil) 1))
+      (ck "wildcards at both ends are no required bytes" (fx= (funcall line "?a*\n" "bac" nil) 1))
+      (ck "a later rule wins over an earlier candidate" (fx= (funcall line "a\nzz\n!a\nqq\n" "a" nil) -3))
+      (ck-gi-none "no rules, no match" none "a/..b/c" nil)
+      (ck-gi-none "no rules, normalized path" none "a/../b" nil)
+      (ck-err "no rules still reject a root escape" (g/gitignore-ignored-checked none "a/../../b" nil) "escapes")
+      (ck "trailing slash of a path with empty segments names a directory" (fx= (funcall line "end/\n" "a//end/" nil) 1))
+      (ck "same path without it is a file" (fx= (funcall line "end/\n" "a//end" nil) 0))
+      (ck-gi-none "only slashes" (gi-of "*\n") "//" nil)
+      (ck-gi-none "a path that normalizes to the root" (gi-of "*\n") "a/.." nil))))
+
 ;; Runs all pure glob and .gitignore test suites and returns ALL_TESTS_PASSED or raises on failure.
 (def main () -> str
   (let ((fails (->> nil
@@ -1025,7 +1324,9 @@
                  (test-class-masks)
                  (test-packed-fastpaths)
                  (test-literal-prefilters)
-                 (test-naive-glob-parity))))
+                 (test-naive-glob-parity)
+                 (test-globstar-blocks)
+                 (test-gitignore-scan))))
     (if (null fails)
       "ALL_TESTS_PASSED"
       (error (cat "glob_test failed:\n" (join-fails (reverse fails)))))))
