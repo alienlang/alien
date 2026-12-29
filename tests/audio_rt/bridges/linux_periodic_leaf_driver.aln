@@ -22,6 +22,7 @@
 (extern-c c-publish "adsp_s_periodic_publish_pushes" ((out c-ptr) (counts c-ptr)) -> i64)
 (extern-c c-clear "adsp_s_periodic_clear_outputs" ((outputs c-ptr) (bytes i64) (frames i64)) -> i64)
 (extern-c c-finish "adsp_s_periodic_finish" ((out c-ptr) (sum c-ptr) (audio c-ptr) (pos-ok i64) (pos i64)) -> i64)
+(extern-c c-hash "adsp_s_periodic_hash" ((h c-ptr) (buf c-ptr) (n i64) (peak c-ptr)) -> i64)
 
 (defmacro ns-per-second () 1000000000)
 (defmacro u32-max () 4294967295)
@@ -30,6 +31,9 @@
 (defmacro fuzz-cases () 2048)
 (defmacro sample-bytes () 48)
 (defmacro max-samples () 129)
+(defmacro fnv-prime () 1099511628211)
+(defmacro fnv-modulus () 18446744073709551616)
+(defmacro fnv-seed () 14695981039346656037)
 
 ;; Read a rank from a nonempty sorted list.
 (def- list-at ((xs (list int)) (i i64)) -> int
@@ -147,6 +151,7 @@
 (def- check-stats ((n i64) (seed int) (samples int) (clocks int) (execs int) (sum int) (scratch int)) -> i64 !ffi
   (let ((want (fill-samples samples clocks n 0 seed nil 0 0 0 0))
         (bytes (* n (sample-bytes))))
+    (ffi-memset sum 165 64)
     (expect (= (c-stats samples bytes n execs sum scratch) 0) "stats status")
     (check-summary sum want 0)
     (expect (= (c-stats samples (- bytes 1) n execs sum scratch) -1) "short stats slice")))
@@ -155,6 +160,152 @@
 (def- put32 ((p int) (off i64) (v int)) -> i64 !ffi
   (ffi-write-i32 p off (if (>= v 2147483648) (- v 4294967296) v))
   0)
+
+;; Exact FNV-1a state after folding the low byte `b` into 64-bit `h`, with arbitrary precision.
+(def- fnv-byte ((h int) (b i64)) -> int
+  (let* ((lo (mod h 256))
+         (x (if (fixnump lo) (fxxor lo (fxand b 255)) 0)))
+    (mod (* (+ (- h lo) x) (fnv-prime)) (fnv-modulus))))
+
+;; Fold the four little-endian bytes of one f32 word into `h`.
+(def- fnv-word ((h int) (w i64)) -> int
+  (fnv-byte (fnv-byte (fnv-byte (fnv-byte h (fxand w 255)) (fxand (fxshr w 8) 255))
+                      (fxand (fxshr w 16) 255))
+            (fxand (fxshr w 24) 255)))
+
+;; Reference `output_fnv1a` after `n` words at `buf` from seed `h`, never calling the leaf.
+(def- ref-hash-words ((buf int) (i i64) (n i64) (h int)) -> int !ffi
+  (if (= i n) h (ref-hash-words buf (+ i 1) n (fnv-word h (ffi-read-u32 buf (* i 4))))))
+
+;; True when `w` is a NaN by IEEE-754 exponent and mantissa, not by the leaf's magnitude cut.
+(def- nan-bits-p ((w i64)) -> bool
+  (and (fx= (fxand w 2139095040) 2139095040) (not (fx= (fxand w 8388607) 0))))
+
+;; Reference peak after one word: the last NaN word wins, a carried NaN sticks, a carried
+;; negative finite magnitude yields to the next finite word, else the larger magnitude stands.
+(def- ref-peak-step ((w i64) (pk i64)) -> i64
+  (let* ((ab (fxand w 2147483647)) (pk-ab (fxand pk 2147483647)))
+    (cond
+      ((nan-bits-p w) w)
+      ((nan-bits-p pk) pk)
+      ((and (not (fx= (fxand pk 2147483648) 0)) (not (fx= pk-ab 0))) ab)
+      ((> ab pk-ab) ab)
+      (t pk))))
+
+;; Reference `peak_bits` after `n` words at `buf` from the carried peak `pk`.
+(def- ref-peak-words ((buf int) (i i64) (n i64) (pk i64)) -> i64 !ffi
+  (if (= i n) pk (ref-peak-words buf (+ i 1) n (ref-peak-step (ffi-read-u32 buf (* i 4)) pk))))
+
+;; Write the first `n` slots of `words` at `buf`.
+(def- fill-hash-words ((buf int) (i i64) (n i64) (words (vec i64))) -> i64 !ffi
+  (if (= i n) 0 (progn (put32 buf (* i 4) (at words i)) (fill-hash-words buf (+ i 1) n words))))
+
+;; Hash and peak-track one block of `n` words from the carried state, requiring exact state words.
+(def- check-hash-block ((buf int) (hp int) (pp int) (words (vec i64)) (n i64) (seed int) (pk0 i64)) -> i64 !ffi
+  (fill-hash-words buf 0 n words)
+  (put32 buf (* n 4) 3735928559)
+  (ffi-write-u64 hp 0 seed)
+  (put32 pp 0 pk0)
+  (expect (= (c-hash hp buf n pp) 0) "hash status")
+  (expect (= (ffi-read-u64 hp 0) (ref-hash-words buf 0 n seed)) "output hash")
+  (expect (= (ffi-read-u32 pp 0) (ref-peak-words buf 0 n pk0)) "peak bits"))
+
+;; Fill `n` words at `buf` from the seeded stream, with magnitude edges every third word.
+(def- hash-fill ((buf int) (j i64) (n i64) (seed int)) -> int !ffi
+  (if (= j n)
+    seed
+    (let* ((x (next-seed seed))
+           (w (cond ((= (mod j 8) 3) 2143289344)
+                    ((= (mod j 8) 4) 3212836864)
+                    ((= (mod j 8) 5) 2147483648)
+                    ((= (mod j 8) 6) 4286578688)
+                    ((= (mod j 8) 0) 2139095039)
+                    (t (mod x 4294967296)))))
+      (put32 buf (* j 4) w)
+      (hash-fill buf (+ j 1) n x))))
+
+;; Seeded blocks over uniform bits, edges and carried states, each checked byte for byte.
+(def- hash-fuzz ((buf int) (hp int) (pp int) (i i64) (seed int)) -> i64 !ffi
+  (if (= i 256)
+    0
+    (let* ((x (next-seed seed))
+           (n (+ 1 (mod x 16)))
+           (s2 (hash-fill buf 0 n x))
+           (_ (put32 buf (* n 4) 3735928559))
+           (h0 (mod (next-seed s2) (fnv-modulus)))
+           (pk0 (mod (next-seed (next-seed s2)) 4294967296)))
+      (ffi-write-u64 hp 0 h0)
+      (put32 pp 0 pk0)
+      (expect (= (c-hash hp buf n pp) 0) "hash status")
+      (expect (= (ffi-read-u64 hp 0) (ref-hash-words buf 0 n h0)) "output hash")
+      (expect (= (ffi-read-u32 pp 0) (ref-peak-words buf 0 n pk0)) "peak bits")
+      (hash-fuzz buf hp pp (+ i 1) s2))))
+
+;; Two hashes in sequence match one hash over the whole block, with the hash and peak carried between them.
+(def- check-hash-chain ((buf int) (hp int) (pp int)) -> i64 !ffi
+  (fill-hash-words buf 0 4 (vec 1065353216 2143289344 1073741824 1048576000))
+  (put32 buf 16 3735928559)
+  (ffi-write-u64 hp 0 (fnv-seed))
+  (put32 pp 0 0)
+  (expect (= (c-hash hp buf 2 pp) 0) "hash status")
+  (expect (= (ffi-read-u64 hp 0) (ref-hash-words buf 0 2 (fnv-seed))) "output hash")
+  (expect (= (c-hash hp (ffi-ptr-add buf 8) 2 pp) 0) "hash status")
+  (expect (= (ffi-read-u64 hp 0) (ref-hash-words buf 0 4 (fnv-seed))) "output hash")
+  (expect (= (ffi-read-u32 pp 0) (ref-peak-words buf 0 4 0)) "peak bits"))
+
+;; Null or empty hash inputs change no state and return -1.
+(def- check-hash-nulls ((buf int) (hp int) (pp int)) -> i64 !ffi
+  (put32 buf 0 1065353216)
+  (ffi-write-u64 hp 0 (fnv-seed))
+  (put32 pp 0 1065353216)
+  (expect (and (= (c-hash (ffi-null-ptr) buf 1 pp) -1) (= (c-hash hp (ffi-null-ptr) 1 pp) -1)
+               (= (c-hash hp buf 1 (ffi-null-ptr)) -1) (= (c-hash hp buf 0 pp) -1)
+               (= (c-hash hp buf -1 pp) -1)
+               (= (ffi-read-u64 hp 0) (fnv-seed)) (= (ffi-read-u32 pp 0) 1065353216))
+          "hash guards"))
+
+;; The pinned vector anchors the bytewise oracle to a value computed outside this driver.
+(def- check-hash-pinned ((buf int) (hp int) (pp int)) -> i64 !ffi
+  (fill-hash-words buf 0 3 (vec 2147483648 1048576000 3208642560))
+  (ffi-write-u64 hp 0 (fnv-seed))
+  (put32 pp 0 0)
+  (expect (= (c-hash hp buf 3 pp) 0) "hash status")
+  (expect (= (ffi-read-u64 hp 0) 11769147475545551010) "output hash")
+  (expect (= (ffi-read-u64 hp 0) (ref-hash-words buf 0 3 (fnv-seed))) "output hash")
+  (expect (= (ffi-read-u32 pp 0) 1061158912) "peak bits"))
+
+;; Edge words, distinct seeds and carried peaks over the hash and peak leaves.
+(def- check-hash-edges ((buf int) (hp int) (pp int)) -> i64 !ffi
+  (call-cases check-hash-block (buf hp pp)
+    ((vec 1065353216 2143289344 1073741824) 3 (fnv-seed) 0)
+    ((vec 2139095040 1065353216) 2 (fnv-seed) 0)
+    ((vec 4286578688) 1 (fnv-seed) 0)
+    ((vec 2139095039 2139095040) 2 (fnv-seed) 0)
+    ((vec 2139095040 2143289344) 2 (fnv-seed) 0)
+    ((vec 2143289344 2139095040) 2 (fnv-seed) 0)
+    ((vec 2143289344 4290772992) 2 (fnv-seed) 0)
+    ((vec 1) 1 (fnv-seed) 0)
+    ((vec 2147483648) 1 (fnv-seed) 0)
+    ((vec 3212836864 1065353216) 2 (fnv-seed) 0)
+    ((vec 3208642560 1048576000) 2 (fnv-seed) 0)
+    ((vec 1065353216) 1 (fnv-seed) 2143289344)
+    ((vec 1048576000) 1 (fnv-seed) 3212836864)
+    ((vec 0) 1 (fnv-seed) 2147483648)
+    ((vec 1048576000) 1 (fnv-seed) 2147483648)
+    ((vec 1065353216) 1 (fnv-seed) 2139095040)
+    ((vec 1065353216) 1 1 0)
+    ((vec 1065353216 1073741824) 2 0 0)
+    ((vec 1065353216 1073741824) 2 (u64-max) 0)))
+
+;; The hash, its chained state and its null guards, in one workspace region of `buf`.
+(def- check-hash ((buf int)) -> i64 !ffi
+  (let ((hp (ffi-ptr-add buf 256)) (pp (ffi-ptr-add buf 264)))
+    (check-hash-pinned buf hp pp)
+    (check-hash-edges buf hp pp)
+    (check-hash-chain buf hp pp)
+    (check-hash-nulls buf hp pp)
+    (hash-fuzz buf hp pp 0 9)
+    0))
 
 ;; One release, computed from schedule words alone: a carry lands exactly when the
 ;; wrapped remainder reaches the denominator, and the wake time splits the old release.
@@ -357,13 +508,17 @@
     (check-publish buf)
     (check-clear buf)
     (check-finish buf)
+    (check-hash buf)
     (c-free buf)
     0))
 
 ;; Fixed boundaries put equality, unsigned wrap and invalid sizes on known inputs.
 (def- boundaries ((samples int) (clocks int) (execs int) (sum int) (scratch int)) -> i64 !ffi
-  (expect (assert-cases c-cfg (-2 0 1 1) (-2 1 0 1) (-2 1 1 0) (0 48000 128 1)) "config dimensions")
-  (expect (assert-cases c-frames (0 128 128) (-3 (u32-max) 128)) "frame limit")
+  (expect (assert-cases c-cfg (-2 0 1 1) (-2 1 0 1) (-2 1 1 0) (0 48000 128 1) (0 (u64-max) 1 1)) "config dimensions")
+  (expect (assert-cases c-frames (0 128 128) (-3 (u32-max) 128)
+                       (-3 9223372036854775808 128) (0 (u64-max) (u64-max))
+                       (-3 (u64-max) 9223372036854775807) (0 9223372036854775807 9223372036854775807))
+          "frame limit")
   (expect (assert-cases c-align (8 1 1) (8 1 8) (16 1 16) (0 1 0) (0 0 8) (0 1 12)) "slab alignment")
   (expect (= (c-align 1 9223372036854775808) -9223372036854775808) "slab alignment high bit")
   (expect (assert-cases c-status (-25 -25 0 1 1) (-15 0 0 1 1) (-16 0 1 1 1) (-17 0 1 0 1) (0 0 1 0 0)) "status precedence")
@@ -371,17 +526,28 @@
   (call-cases check-time ()
     (0 clocks) (999999999 clocks) (1000000000 clocks) ((u64-max) clocks))
   (expect (= (c-timespec 1 clocks 15) -1) "short timespec slice")
+  (expect (= (c-timespec 1 (ffi-null-ptr) 16) -1) "timespec status")
   (call-cases check-offset ()
-    (0 1 0 0 clocks) (0 1 1 (u64-max) clocks) (1 1 2 (u64-max) clocks))
+    (0 1 0 0 clocks) (0 1 1 (u64-max) clocks) (1 1 2 (u64-max) clocks)
+    (48000 480 0 100 clocks) (48000 480 4294967295 4294967296 clocks)
+    (1 4096 0 4294967296 clocks) (1 4096 0 4503599 clocks) (1 4096 0 4503600 clocks))
+  (expect (= (c-offset 48000 64 0 1 (ffi-null-ptr)) -1) "offset rejection")
   (call-cases check-schedule ()
-    (3 1 0 5 0 clocks) ((u32-max) 1 0 9 0 clocks)
+    (3 1 0 5 0 clocks) ((u32-max) 1 0 9 0 clocks) (0 1 1 4 0 clocks)
     (1 1 1 4 (- (u64-max) 6) clocks) (1 1 1 4 (- (u64-max) 5) clocks)
     (1 (u32-max) 0 (u32-max) 0 clocks))
+  (expect (= (c-base 48000 64 8 0 100 (ffi-null-ptr)) -21) "schedule overflow")
+  (expect (= (c-step (ffi-null-ptr)) 0) "null step")
   (expect (= (c-record samples 47 clocks 64 0 0 0) -1) "short sample slice")
   (expect (= (c-record samples 48 clocks 63 0 0 0) -1) "short clock slice")
+  (expect (= (c-record (ffi-null-ptr) 48 clocks 64 0 0 0) -1) "record status")
+  (expect (= (c-record samples 48 (ffi-null-ptr) 64 0 0 0) -1) "record status")
   (expect (= (c-stats samples 48 -1 execs sum scratch) -1) "negative count")
   (expect (= (c-stats samples 48 (+ (u32-max) 1) execs sum scratch) -1) "oversized count")
   (expect (= (c-stats (ffi-null-ptr) 48 1 execs sum scratch) -1) "null sample slice")
+  (expect (= (c-stats samples 48 1 execs (ffi-null-ptr) scratch) -1) "stats status")
+  (expect (= (c-stats samples 48 1 (ffi-null-ptr) sum scratch) -1) "stats status")
+  (expect (= (c-stats samples 48 1 execs sum (ffi-null-ptr)) -1) "stats status")
   (call-cases check-stats ()
     (0 1 samples clocks execs sum scratch) (2 1 samples clocks execs sum scratch) (100 1 samples clocks execs sum scratch)))
 
