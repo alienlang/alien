@@ -32,6 +32,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as cabi)
+(import mt_fs_helpers :only (no-skip-strict-mode-p))
 
 (def- ag-check ((label str) (ok bool)) -> bool !io
   (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
@@ -55,6 +57,78 @@
   (if (null names) ""
     (let ((w (sh/which (car names))))
       (if (and (stringp w) (sh/safe-exe-p w)) w (ag-find-which (cdr names))))))
+
+;; Skip gate for a missing tool: fail closed (non-zero) under --no-skip,
+;; ALIEN_NO_SKIP=1 or CI=1, else print [SKIP] and return 1 skip.
+(def- ag-skip ((label str) (tool str)) -> i64 (!io !exec)
+  (if (no-skip-strict-mode-p)
+    (error (cat "[FAIL] " label " may not be skipped (--no-skip, ALIEN_NO_SKIP or CI): " tool " not found"))
+    (progn (print (cat "[SKIP] " label ": " tool " not found")) 1)))
+
+;; True when argv runs (`argv --version` exits 0): distinguishes a broken
+;; compiler (/bin/false) from a merely wasm-incapable one (host gcc).
+(def- ag-version-ok-p ((argv (list str))) -> bool (!fs-ro !exec)
+  (fx= (at (sys-exec (append argv (list "--version")) "") 0) 0))
+
+;; True when `argv --version` names Clang (never by path substring).
+(def- ag-clang-p ((argv (list str))) -> bool (!fs-ro !exec)
+  (let ((r (sys-exec (append argv (list "--version")) "")))
+    (and (fx= (at r 0) 0) (s/contains (string-downcase (cat (at r 1) (at r 2))) "clang"))))
+
+;; True when argv compiles a trivial freestanding wasm32 C11 file.
+(def- ag-probe-wasm-cc ((argv (list str)) (dir str)) -> bool (!fs !exec)
+  (let ((cf (cat dir "/probe_ag_cc.c")) (of (cat dir "/probe_ag_cc.o")))
+    (write-file cf "#include <stdint.h>\nint64_t f(int64_t x){return x;}\n")
+    (fx= (at (sys-exec (append argv (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-O2"
+                                            "-c" cf "-o" of)) "") 0) 0)))
+
+;; Default wasm32 clang when neither WASM_CC nor CC is set: nil when absent.
+(def- ag-default-clang ((dir str)) -> any (!io !fs !exec !try)
+  (let ((argv (cabi/compiler-command "WASM_CC" (list "clang" "cc"))))
+    (if (or (null argv) (not (ag-probe-wasm-cc argv dir))) nil argv)))
+
+;; Resolve the wasm32 C compiler argv actually passed to every C step (never
+;; hardcoded): explicit WASM_CC fails closed on any problem; explicit CC is
+;; tried first (broken fails closed via --version) with fallback to the
+;; default clang when it is merely wasm-incapable (keeps CC="gcc -pipe"
+;; green); unset CC with no clang on PATH returns nil (caller skips cleanly
+;; normally, fails under strict mode). Clang is detected via --version.
+(def- ag-resolve-wasm-cc ((dir str)) -> any (!io !fs !exec !try)
+  (let ((wenv (sh/getenv "WASM_CC"))
+        (cenv (sh/getenv "CC")))
+    (cond
+      ((stringp wenv)
+       (match (cabi/split-shell-words wenv)
+         ((cabi/WordsErr msg) (error (cat "invalid WASM_CC: " msg)))
+         ((cabi/WordsOk ws)
+           (if (or (null ws) (fx= (len (car ws)) 0))
+             (error "invalid WASM_CC: empty compiler command")
+             (let ((exe (cabi/resolve-exe-path (car ws))))
+               (if (null exe)
+                 (error (cat "WASM_CC executable not found: " (car ws)))
+                 (let ((argv (cons exe (cdr ws))))
+                   (cond
+                     ((not (ag-version-ok-p argv))
+                      (error (cat "WASM_CC cannot run --version (broken compiler): " (car ws))))
+                     ((not (ag-probe-wasm-cc argv dir))
+                      (error (cat "WASM_CC cannot compile wasm32 (need clang): " (car ws))))
+                     (t argv)))))))))
+      ((stringp cenv)
+       (match (cabi/split-shell-words cenv)
+         ((cabi/WordsErr msg) (error (cat "invalid CC: " msg)))
+         ((cabi/WordsOk ws)
+           (if (or (null ws) (fx= (len (car ws)) 0))
+             (error "invalid CC: empty compiler command")
+             (let ((exe (cabi/resolve-exe-path (car ws))))
+               (if (null exe)
+                 (error (cat "CC executable not found: " (car ws)))
+                 (let ((argv (cons exe (cdr ws))))
+                   (cond
+                     ((not (ag-version-ok-p argv))
+                      (error (cat "CC cannot run --version (broken compiler): " (car ws))))
+                     ((ag-probe-wasm-cc argv dir) argv)
+                     (t (ag-default-clang dir))))))))))
+      (t (ag-default-clang dir)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Minimal Wasm32 Bytecode Auditor (ULEB128, sections, opcodes, SIMD memargs)
@@ -882,14 +956,14 @@
     (let ((out (ag-ok (cat "2: Node live soundness & negative traps (" opt ")") (list node js ww))))
       (ag-check (cat "2: soundness marker (" opt ")") (s/contains out "SOUNDNESS_OK")))))
 
-(def- ag-run-ext-suite ((alien str) (irv str) (cc str) (wld str) (node str) (dir str)) -> bool (!io !fs !exec)
+(def- ag-run-ext-suite ((alien str) (irv str) (cc (list str)) (wld str) (node str) (dir str)) -> bool (!io !fs !exec)
   (let ((src (cat dir "/ext_commit.aln")) (csrc (cat dir "/ext_trap.c"))
         (co (cat dir "/ext_trap.o")) (js (cat dir "/run_ext.js")))
     (write-file src (ag-ext-commit-src))
     (write-file csrc (ag-c-ext-trap-src))
     (write-file js (ag-node-ext-js))
-    (ag-ok "3: clang external trap C harness"
-      (list cc "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-O2" "-c" csrc "-o" co))
+    (ag-ok "3: wasm32 external trap C harness compile (resolved CC argv)"
+      (append cc (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-O2" "-c" csrc "-o" co)))
     (ag-run-ext-mode alien irv wld node dir src co js "-O1" "o1")
     (ag-run-ext-mode alien irv wld node dir src co js "-Os" "os")
     (ag-run-ext-mode alien irv wld node dir src co js "-O2" "o2")))
@@ -910,22 +984,65 @@
     (let ((out (ag-ok (cat "3: Node ext-trap + commit-sp SP restoration (" opt ")") (list node js ww))))
       (ag-check (cat "3: ext-trap SP marker (" opt ")") (s/contains out "EXT_COMMIT_SP_OK")))))
 
-(def xa-cli-main () -> i64 (!io !fs !exec)
+;; Library-level planted-fault proof: rebuild the real ML SUT with a live
+;; semantic fault (`dot_f32_4x` tail subtracts instead of adding), confirm the
+;; Node differential run FAILS against the independent JS reference, revert
+;; cleanly, and confirm it PASSES again.
+(def- ag-fault-proof ((alien str) (irv str) (wld str) (node str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((src (cat dir "/ml_fault.aln")) (js (cat dir "/run_ml.js"))
+         (oo (cat dir "/ml_fault.o")) (ww (cat dir "/ml_fault.wasm"))
+         (good (ag-ml-bench-src))
+         (bad (s/replace-all good
+                "(set! tail (f32+ tail (f32* (load-f32 x i) (load-f32 y i))))"
+                "(set! tail (f32- tail (f32* (load-f32 x i) (load-f32 y i))))"))
+         (exps (list "--export=dot_f32_4x" "--export=axpy_f32_4x" "--export=rmsnorm_f32_4x"
+                      "--export=softmax_max_scale_4x" "--export=matmul_f32_4r" "--export=q8_block_sum_u8")))
+    (if (equal good bad) (error "[FAIL] fault proof: SUT pattern not found") t)
+    (write-file js (ag-node-ml-js))
+    (write-file src bad)
+    (ag-ok "5: compile faulty ML SUT (-O2)"
+      (list alien "--alien-s" "--target" "wasm32-none" "--allow-fp-simd" "-O2" "--file" src "--out-obj" oo))
+    (ag-ok "5: link faulty ML .wasm"
+      (append (list wld "--no-entry" "--gc-sections") (append exps (list oo "-o" ww))))
+    (let ((r (sys-exec (list node js ww ww) "")))
+      (if (and (fx= (at r 0) 0) (s/contains (cat (at r 1) (at r 2)) "ML_PARITY_OK"))
+        (error (cat "[FAIL] fault proof: faulty ML SUT still reports ML_PARITY_OK\n" (at r 1)))
+        (ag-check "5: planted SUT fault (dot tail subtracts) fails Node parity" t)))
+    (write-file src good)
+    (ag-ok "5: rebuild reverted ML SUT (-O2)"
+      (list alien "--alien-s" "--target" "wasm32-none" "--allow-fp-simd" "-O2" "--file" src "--out-obj" oo))
+    (ag-ok "5: relink reverted ML .wasm"
+      (append (list wld "--no-entry" "--gc-sections") (append exps (list oo "-o" ww))))
+    (let ((r2 (sys-exec (list node js ww ww) "")))
+      (ag-check "5: reverted ML SUT passes Node parity"
+        (and (fx= (at r2 0) 0) (s/contains (cat (at r2 1) (at r2 2)) "ML_PARITY_OK"))))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien (ag-bin "ALIEN" "build/alien"))
-         (irv (ag-bin "IRV" "build/alien-ir-verify"))
-         (wld (ag-find-tool "WASM_LD" (list "wasm-ld" "wasm-ld-20" "wasm-ld-19" "wasm-ld-18")))
-         (cc (ag-find-tool "WASM_CC" (list "clang")))
-         (node (ag-find-tool "NODE" (list "node")))
-         (dir (sh/mktemp-dir "alien-s-wasm-addr-guard")))
-    (if (or (fx= (len wld) 0) (fx= (len node) 0))
-      (progn (print "[SKIP] wasm-ld or node not available") (sh/rm-rf dir) 0)
-      (progn
-        (ag-run-ml-suite alien irv wld node dir)
-        (ag-run-sound-suite alien irv wld node dir)
-        (if (fx> (len cc) 0)
-          (ag-run-ext-suite alien irv cc wld node dir)
-          (print "[SKIP] clang not available for external C trap harness"))
-        (ag-run-framed-suite alien irv wld node dir)
-        (sh/rm-rf dir)
-        (print "=== alien_s_wasm32_addr_guard_test: ALL PASS ===")
-        0))))
+         (irv (ag-bin "IRV" "build/alien-ir-verify")))
+    (sh/with-temp-dir "alien-s-wasm-addr-guard"
+      (lambda ((d str)) -> i64
+        (let ((wld (ag-find-tool "WASM_LD" (list "wasm-ld" "wasm-ld-20" "wasm-ld-19" "wasm-ld-18")))
+              (node (ag-find-tool "NODE" (list "node"))))
+          (if (or (fx= (len wld) 0) (fx= (len node) 0))
+            (let ((miss (cat (if (fx= (len wld) 0) "wasm-ld" "")
+                              (if (and (fx= (len wld) 0) (fx= (len node) 0)) ", " "")
+                              (if (fx= (len node) 0) "node" ""))))
+              (if (no-skip-strict-mode-p)
+                (error (cat "[FAIL] live wasm32 run may not be skipped (--no-skip, ALIEN_NO_SKIP or CI), not found: " miss))
+                (progn
+                  (print (cat "[SKIP] live wasm32 ML/sound/ext-trap/framed run (4 skips), not found: " miss))
+                  (print "=== alien_s_wasm32_addr_guard_test: PASS WITH 4 SKIPS ===")
+                  0)))
+            (let ((cc (ag-resolve-wasm-cc d)))
+              (ag-run-ml-suite alien irv wld node d)
+              (ag-run-sound-suite alien irv wld node d)
+              (let ((s-ext (if (null cc)
+                             (ag-skip "external C trap harness suite" "wasm32 clang (WASM_CC/CC/clang)")
+                             (progn (ag-run-ext-suite alien irv cc wld node d) 0))))
+                (ag-run-framed-suite alien irv wld node d)
+                (ag-fault-proof alien irv wld node d)
+                (print (if (fx= s-ext 0)
+                         "=== alien_s_wasm32_addr_guard_test: ALL PASS (0 skips) ==="
+                         "=== alien_s_wasm32_addr_guard_test: PASS WITH 1 SKIP (external C trap harness) ==="))
+                0))))))))

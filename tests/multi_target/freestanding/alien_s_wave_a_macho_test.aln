@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+#!/usr/bin/env -S alien-run --lib-dir lib
 ;;; tests/multi_target/freestanding/alien_s_wave_a_macho_test.aln
 ;;; P0 Wave A (0c + 0d) comprehensive regression suite:
 ;;;   1. (0d) AArch64 GPR audit fix for cmp-i/cmn-i/ccmp-i/tst-bm immediate operands (`(= x 28)`,
@@ -16,8 +16,10 @@
 (import sh :as sh)
 (import str :as s)
 (import json :as json)
-(import mt_test_helpers :only (a64-bl a64-emit a64-movk a64-movz cstr elf-find-sec enc-u16 env-file-or
-                               find-qemu-usr-local rd-u16 rd-u32 rd-u64 words-to-bytes zero-bytes))
+(import ml.cabi_harness :as cabi)
+(import mt_fs_helpers :only (a64-bl a64-emit a64-movk a64-movz build-lib-host cstr elf-find-sec enc-u16 env-file-or
+                               find-qemu-usr-local lib-host-fill0 lib-host-link
+                               no-skip-strict-mode-p rd-u16 rd-u32 rd-u64 words-to-bytes zero-bytes))
 
 ;; Print PASS or abort immediately with a diagnostic message.
 (def- wa-check ((label str) (ok bool)) -> bool !io
@@ -31,6 +33,28 @@
     (if (fx= (at r 0) 0)
       (progn (wa-check label t) (cat (at r 1) (at r 2)))
       (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; Resolved host C compiler argv via lib/ml/cabi_harness (`cc-command`): honors
+;; CC (with shell-word splitting, so CC="gcc -pipe" works), falls back to
+;; cc/gcc/clang on PATH, returns nil when CC is unset and no compiler exists,
+;; and errors when CC is malformed. CC=/bin/false resolves to (/bin/false),
+;; so the first C step fails non-zero instead of skipping.
+(def- wa-probe-host-cc ((argv (list str))) -> bool (!fs-ro !exec)
+  (fx= (at (sys-exec (append argv (list "-x" "c" "-" "-o" "/dev/null")) "int main(void){return 0;}\n") 0) 0))
+
+(def- wa-cc () -> (list str) (!fs-ro !exec !try)
+  (let ((argv (cabi/cc-command)))
+    ;; An explicitly configured CC fails closed at use; a default-resolved
+    ;; compiler that cannot even compile stdin (e.g. empty PATH) counts as
+    ;; absent so C-dependent checks skip cleanly (strict mode still fails).
+    (if (or (null argv) (stringp (sh/getenv "CC")) (wa-probe-host-cc argv)) argv nil)))
+
+;; Skip gate for a missing tool: fail closed (non-zero) under --no-skip,
+;; ALIEN_NO_SKIP=1 or CI=1, else print [SKIP] and return 1 skip.
+(def- wa-skip ((label str) (tool str)) -> i64 (!io !exec)
+  (if (no-skip-strict-mode-p)
+    (error (cat "[FAIL] " label " may not be skipped (--no-skip, ALIEN_NO_SKIP or CI): " tool " not found"))
+    (progn (print (cat "[SKIP] " label ": " tool " not found")) 1)))
 
 ;; Run command expecting non-zero exit code and required substring `sub` in output.
 (def- wa-fail ((label str) (need str) (argv (list str))) -> bool (!io !exec)
@@ -368,7 +392,7 @@
     "(export-c \"c_outer\" outer_fn ((a i64) (b i64)) -> i64)\n"))
 
 ;; Run Suite 1: `0d` immediate-28/18 compilation, direct negative MIR audit unit checks, and live `qemu-aarch64` exec.
-(def- run-suite-0d ((alien str) (comp str) (irv str) (qemu (? str)) (d str)) -> bool (!io !fs !exec)
+(def- run-suite-0d ((alien str) (comp str) (irv str) (qemu (? str)) (d str)) -> i64 (!io !fs !exec)
   (let* ((f0 (cat d "/s0d.aln"))
          (b0 (cat d "/s0d.bin"))
          (sm0 (cat d "/s0d.json")))
@@ -402,7 +426,7 @@
       (list comp "--call" "xa-fs-audit-mir-ex" "--args"
             "((((lbl \"f\") (bogus-op 0 1) (ret))) ((\"f\" \"f\" nil 0 nil)) \"aarch64\" () nil nil nil t)"))
     (if (null qemu)
-      (progn (print "[SKIP] 0d live qemu-aarch64 cmp_imm28: qemu-aarch64 not found") t)
+      (wa-skip "0d live qemu-aarch64 cmp_imm28" "qemu-aarch64")
       (let* ((jp (json/parse (read-file sm0)))
              (off (get (at (get (cdr jp) "leaves") 0) "offset"))
              (st (cons nil 0))
@@ -422,17 +446,17 @@
              (elf (cat d "/s0d_a64.elf")))
         (write-a64-elf elf (reverse (car st)) (read-file b0) "")
         (wa-ok "0d live qemu-aarch64 cmp_imm28 (28->100, 18->200, 10->38, 30->30)" (list qemu elf))
-        t))))
+        0))))
 
 ;; Run Suite 2: Wave A.1 native ARM64 Mach-O64 `.o` targets, `--minos`, `--emit-header`, trap modes, and negatives.
-(def- run-suite-macho ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+(def- run-suite-macho ((alien str) (irv str) (d str)) -> i64 (!io !fs !exec !try)
   (let* ((fm (cat d "/macho_mod.aln"))
          (syms (list "_zero_leaf" "_cmp28" "_sum_hdr" "_rw_ptr"))
          (o-none (cat d "/m_none.o")) (h-none (cat d "/m_none.h"))
          (o-dar (cat d "/m_darwin.o")) (h-dar (cat d "/m_darwin.h"))
          (o-ios (cat d "/m_ios.o")) (o-sim (cat d "/m_iossim.o"))
          (o-ext (cat d "/m_ios_ext.o")) (o-sym (cat d "/m_ios_sym.o"))
-         (gcc (sh/which "gcc")))
+         (cc (wa-cc)))
     (write-file fm (src-macho))
     (wa-ok "A.1: --target aarch64-apple-none --out-obj --emit-header --verify-ir"
       (list alien "--target" "aarch64-apple-none" "-O2" "--file" fm "--out-obj" o-none
@@ -464,20 +488,22 @@
         (and (s/contains htxt "#define applehdr_SIZEOF 16")
              (s/contains htxt "int64_t rw_ptr(uint8_t *p, const uint64_t *q, int64_t i);")
              (s/contains htxt "int64_t sum_hdr(const uint8_t *buf_base, int64_t buf_len, uint8_t *out_base, int64_t out_len);"))))
-    (if (stringp gcc)
-      (wa-ok "A.1 --emit-header parses cleanly under gcc -std=c99 -Wall -Wextra -fsyntax-only"
-        (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" h-dar))
-      (print "[SKIP] A.1 header syntax check: gcc not found"))
-    ;; Negative CLI checks
-    (wa-fail "A.1 neg: --out-elf rejected on aarch64-apple-none" "--out-elf"
-      (list alien "--target" "aarch64-apple-none" "--file" fm "--out-elf" (cat d "/bad.elf")))
-    (wa-fail "A.1 neg: --section rejected on Mach-O target" "ELF64"
-      (list alien "--target" "aarch64-apple-none" "--file" fm "--out-obj" (cat d "/bad_sec.o") "--section" ".text.x"))
-    (wa-fail "A.1 neg: --minos rejected on aarch64-none" "Apple"
-      (list alien "--target" "aarch64-none" "--minos" "17.0" "--file" fm "--out-obj" (cat d "/bad_m.o")))
-    (wa-fail "A.1 neg: --allow-priv-isa rejected on hosted --alien-s darwin" "*-none"
-      (list alien "--alien-s" "--target" "aarch64-apple-darwin" "--allow-priv-isa" "--file" fm "--out-obj" (cat d "/bad_p.o")))
-    t))
+    (let ((sk (if (null cc)
+                (wa-skip "A.1 --emit-header syntax check" "C compiler (CC/cc/gcc/clang)")
+                (progn
+                  (wa-ok "A.1 --emit-header parses cleanly under $CC -std=c99 -Wall -Wextra -fsyntax-only"
+                    (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" h-dar)))
+                  0))))
+      ;; Negative CLI checks
+      (wa-fail "A.1 neg: --out-elf rejected on aarch64-apple-none" "--out-elf"
+        (list alien "--target" "aarch64-apple-none" "--file" fm "--out-elf" (cat d "/bad.elf")))
+      (wa-fail "A.1 neg: --section rejected on Mach-O target" "ELF64"
+        (list alien "--target" "aarch64-apple-none" "--file" fm "--out-obj" (cat d "/bad_sec.o") "--section" ".text.x"))
+      (wa-fail "A.1 neg: --minos rejected on aarch64-none" "Apple"
+        (list alien "--target" "aarch64-none" "--minos" "17.0" "--file" fm "--out-obj" (cat d "/bad_m.o")))
+      (wa-fail "A.1 neg: --allow-priv-isa rejected on hosted --alien-s darwin" "*-none"
+        (list alien "--alien-s" "--target" "aarch64-apple-darwin" "--allow-priv-isa" "--file" fm "--out-obj" (cat d "/bad_p.o")))
+      sk)))
 
 ;; Find leaf offset by name in a parsed symmap JSON map.
 (def- symmap-off ((sm (map str any)) (want str)) -> i64
@@ -489,7 +515,7 @@
     (t (symmap-off-loop lv (fx+ i 1) n want))))
 
 ;; Run Suite 3: Wave A.2 `aarch64-linux-android` slice/ptr support + live `qemu-aarch64` execution & NULL-trap parity.
-(def- run-suite-android-ptr ((alien str) (irv str) (qemu (? str)) (d str)) -> bool (!io !fs !exec)
+(def- run-suite-android-ptr ((alien str) (irv str) (qemu (? str)) (d str)) -> i64 (!io !fs !exec)
   (let* ((fa (cat d "/android_ptr.aln"))
          (oa (cat d "/android_ptr.o")) (ha (cat d "/android_ptr.h"))
          (ol (cat d "/linux_ptr.o"))
@@ -526,7 +552,7 @@
       (list alien "--target" "aarch64-none" "-O2" "--file" fa "--out-bin" ba "--emit-symmap" sma
             "--verify-ir" "--ir-verify-bin" irv))
     (if (null qemu)
-      (progn (print "[SKIP] A.2 live qemu-aarch64 slice+ptr execution: qemu-aarch64 not found") t)
+      (wa-skip "A.2 live qemu-aarch64 slice+ptr execution" "qemu-aarch64")
       (let* ((sm (cdr (json/parse (read-file sma))))
              (off-rw (symmap-off sm "rw_all"))
              (off-cn (symmap-off sm "check_null"))
@@ -565,14 +591,109 @@
           (list qemu elf-ok))
         (let ((tr (sys-exec (list "/bin/sh" "-c" "ulimit -c 0; \"$1\" \"$2\"" "_" qemu elf-trap) "")))
           (wa-check "A.2 live qemu-aarch64 NULL (ptr u8) deref fails closed via trap" (not (fx= (at tr 0) 0))))
-        t))))
+        0))))
+
+;; Live x86-64 execution of the A.3 SUT through the Pure-Alien canary-guarded
+;; host: links the real freestanding `a3_x64.o` (`--lib --freestanding`, built
+;; by run-suite-a3) into the SUT shared object -- never a hosted substitute --,
+;; builds hosts_d/wa_a3_host.aln (`--lib --lib-prefix h_`, `--verify-ir`),
+;; links both with the independent assembly guard (leaf_cabi/cs_x64.S via
+;; `lh_call`), and runs the linked host under both probe fills.
+;; 0 assertions in C.
+(def- wa-a3-host-live ((cc (list str)) (d str) (ox str)) -> bool (!io !fs !exec)
+  (let* ((sut-so (cat d "/liba3.so"))
+         (host-o (cat d "/wa_a3_host.o")) (exe (cat d "/wa_a3_host")))
+    (wa-ok "A.3 host: link freestanding a3_x64.o into SUT shared object"
+      (append cc (list "-shared" ox "-o" sut-so)))
+    (if (build-lib-host "x86-64-linux" "x86-64-linux" "freestanding/hosts_d/wa_a3_host.aln" host-o)
+      t
+      (error "[FAIL] A.3 host: Pure-Alien host build failed"))
+    (wa-ok "A.3 host: link with independent assembly canary guard"
+      (lib-host-link cc "x86-64-linux" host-o (list "-ldl") exe))
+    (let* ((r1 (sys-exec (list exe sut-so) "")) (r2 (sys-exec (lib-host-fill0 (list exe sut-so)) "")))
+      (wa-check "A.3 host live exec + overflow/recovery parity, junk fill (c_outer(10,5)==70, ovf->err, c_outer(4,3)==16)"
+        (and (fx= (at r1 0) 0) (s/contains (at r1 1) "WA_A3_HOST:PASS")))
+      (wa-check "A.3 host live exec + overflow/recovery parity, zero fill"
+        (and (fx= (at r2 0) 0) (s/contains (at r2 1) "WA_A3_HOST:PASS"))))))
+
+;; Library-level planted-fault proof for A.3: break ONLY the freestanding
+;; `a3_x64.o` (`c_outer` drops its second sum), relink it into the SUT shared
+;; object, confirm the guarded host run FAILS, revert cleanly, and confirm it
+;; PASSES again.
+(def- wa-a3-fault-proof ((comp str) (cc (list str)) (d str) (sut str) (ox str)) -> bool (!io !fs !exec)
+  (let* ((orig (read-file sut))
+         (bad (s/replace-all orig "(fx+ x1 x2)" "x1"))
+         (sut-so (cat d "/liba3fault.so"))
+         (exe (cat d "/wa_a3_host")))
+    (if (equal orig bad) (error "[FAIL] A.3 fault proof: SUT pattern not found") t)
+    (write-file sut bad)
+    (wa-ok "A.3 fault proof: rebuild faulty freestanding a3_x64.o"
+      (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-linux" "--lib" "--freestanding"
+            "--file" sut "--out-obj" ox))
+    (wa-ok "A.3 fault proof: relink faulty a3_x64.o" (append cc (list "-shared" ox "-o" sut-so)))
+    (let ((r (sys-exec (list exe sut-so) "")))
+      (if (fx= (at r 0) 0)
+        (error (cat "[FAIL] A.3 fault proof: faulty a3_x64.o passed host parity\n" (at r 1)))
+        (wa-check "A.3 fault proof: planted a3_x64.o fault (c_outer drops x2) fails host parity" t)))
+    (write-file sut orig)
+    (wa-ok "A.3 fault proof: rebuild reverted freestanding a3_x64.o"
+      (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-linux" "--lib" "--freestanding"
+            "--file" sut "--out-obj" ox))
+    (wa-ok "A.3 fault proof: relink reverted a3_x64.o" (append cc (list "-shared" ox "-o" sut-so)))
+    (let ((r2 (sys-exec (list exe sut-so) "")))
+      (wa-check "A.3 fault proof: reverted a3_x64.o passes host parity"
+        (and (fx= (at r2 0) 0) (s/contains (at r2 1) "WA_A3_HOST:PASS"))))))
+
+;; Canary-guard proof for A.3: a hostile `c_outer` that returns every
+;; expected value yet clobbers callee-saved `%rbx` MUST still fail the
+;; guarded host run (the guard stops the host with `ud2`). Assembled from an
+;; Alien string by the host cc (the same mechanism as the `w64_call` thunk
+;; probe); 0 assertions in C. A clobber-free control twin with identical
+;; canned values runs first and must PASS.
+(def- wa-a3-lib-asm ((clobber-p bool)) -> str
+  (cat ".text\n"
+       ".globl alien_lib_init\n.type alien_lib_init,@function\nalien_lib_init: xorl %eax,%eax; ret\n"
+       ".globl alien_lib_shutdown\n.type alien_lib_shutdown,@function\nalien_lib_shutdown: xorl %eax,%eax; ret\n"
+       ".bss\n.lcomm wa_clobber_err,8\n"
+       ".text\n"
+       ".globl alien_last_error\n.type alien_last_error,@function\nalien_last_error: movq wa_clobber_err(%rip),%rax; ret\n"
+       ".globl c_outer\n.type c_outer,@function\nc_outer:\n"
+       (if clobber-p " movq $0xDEADBEEFDEADBEEF,%rbx\n" "/* no clobber: control twin */\n")
+       " cmpq $10,%rdi; jne 1f; cmpq $5,%rsi; jne 1f\n"
+       " movq $0,wa_clobber_err(%rip); movq $70,%rax; ret\n"
+       "1: cmpq $4,%rdi; jne 2f; cmpq $3,%rsi; jne 2f\n"
+       " movq $0,wa_clobber_err(%rip); movq $16,%rax; ret\n"
+       "2: movq $1,wa_clobber_err(%rip); xorl %eax,%eax; ret\n"))
+
+(def- wa-a3-guard-proof ((cc (list str)) (d str)) -> bool (!io !fs !exec)
+  (let* ((src (cat d "/a3_clobber.S")) (obj (cat d "/a3_clobber.o")) (so (cat d "/liba3clobber.so"))
+         (csrc (cat d "/a3_clean.S")) (cobj (cat d "/a3_clean.o")) (cso (cat d "/liba3clean.so"))
+         (exe (cat d "/wa_a3_host")))
+    ;; Control twin first: identical canned values WITHOUT the clobber must
+    ;; PASS, proving the harness is sound and any clobber-run failure is the
+    ;; guard (not a broken probe).
+    (write-file csrc (wa-a3-lib-asm nil))
+    (wa-ok "A.3 guard proof: assemble control (no clobber) c_outer" (append cc (list "-c" csrc "-o" cobj)))
+    (wa-ok "A.3 guard proof: link control SUT" (append cc (list "-shared" cobj "-o" cso)))
+    (let ((rc (sys-exec (list exe cso) "")))
+      (wa-check "A.3 guard proof: control c_outer (no clobber) passes the canary guard"
+        (and (fx= (at rc 0) 0) (s/contains (at rc 1) "WA_A3_HOST:PASS"))))
+    (write-file src (wa-a3-lib-asm t))
+    (wa-ok "A.3 guard proof: assemble clobbering c_outer" (append cc (list "-c" src "-o" obj)))
+    (wa-ok "A.3 guard proof: link clobbering SUT" (append cc (list "-shared" obj "-o" so)))
+    (let ((r (sys-exec (list exe so) "")))
+      (if (fx= (at r 0) 0)
+        (error (cat "[FAIL] A.3 guard proof: c_outer clobbering %rbx passed the canary guard\n" (at r 1)))
+        (wa-check "A.3 guard proof: c_outer clobbering callee-saved %rbx fails the canary guard" t)))))
 
 ;; Run Suite 4: Wave A.3 `--lib --freestanding` `(trap (sym i64) param)` fallback across x86-64, AArch64, Android, iOS + live exec.
-(def- run-suite-a3 ((comp str) (qemu (? str)) (d str)) -> bool (!io !fs !exec)
+(def- run-suite-a3 ((comp str) (qemu (? str)) (d str)) -> i64 (!io !fs !exec !try)
   (let* ((f3 (cat d "/a3_trap.aln"))
-         (ox (cat d "/a3_x64.o")) (oa (cat d "/a3_a64.o"))
-         (oan (cat d "/a3_android.o")) (oios (cat d "/a3_ios.o"))
-         (gcc (sh/which "gcc")))
+         (ox (cat d "/a3_x64.o"))
+         (oa (cat d "/a3_a64.o"))
+         (oan (cat d "/a3_android.o"))
+         (oios (cat d "/a3_ios.o"))
+         (cc (wa-cc)))
     (write-file f3 (src-a3))
     (wa-ok "A.3: x86-64-linux --lib --freestanding recursive helper with (trap (sym i64) param)"
       (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-linux" "--lib" "--freestanding"
@@ -598,64 +719,58 @@
         (wa-fail "A.3 neg: reachable bool->i64 trap still rejected even under --no-typecheck" "zero-GC pure-scalar"
           (list comp "--call" "xa-compile-air-obj-cli" "--" "--no-typecheck" "--target" "x86-64-linux" "--lib" "--freestanding"
                 "--file" fb2 "--out-obj" (cat d "/bad2.o"))))
-      ;; Live x86-64 execution + overflow/recovery parity
-      (if (stringp gcc)
-        (let ((drv (cat d "/a3_drv.c")) (exe (cat d "/a3_drv")))
-          (write-file drv
-            (cat "#include <stdint.h>\n"
-                 "extern int64_t alien_lib_init(void);\n"
-                 "extern int64_t alien_lib_shutdown(void);\n"
-                 "extern const char *alien_last_error(void);\n"
-                 "extern int64_t c_outer(int64_t a, int64_t b);\n"
-                 "int main(void) {\n"
-                 "  if (alien_lib_init() != 0) return 1;\n"
-                 "  if (c_outer(10, 5) != 70) return 2;\n"
-                 "  if (c_outer(0, 0) != 0) return 3;\n"
-                 "  if (c_outer(1LL << 61, 1) != 0 || !alien_last_error()) return 4;\n"
-                 "  if (c_outer(4, 3) != 16 || alien_last_error() != 0) return 5;\n"
-                 "  if (alien_lib_shutdown() != 0) return 6;\n"
-                 "  return 0;\n"
-                 "}\n"))
-          (wa-ok "A.3 live x86-64 link" (list gcc "-O2" drv ox "-o" exe))
-          (wa-ok "A.3 live x86-64 exec + overflow/recovery parity" (list exe)))
-        (print "[SKIP] A.3 live x86-64 exec: gcc not found"))
-      ;; Live qemu-aarch64 execution + overflow/recovery parity via pure-Alien AArch64 ELF relocator
-      (if (null qemu)
-        (print "[SKIP] A.3 live qemu-aarch64 exec: qemu-aarch64 not found")
-        (let* ((obj (at info-a64 0)) (shoff (at info-a64 1)) (shnum (at info-a64 2))
-               (sho (at info-a64 3)) (she (at info-a64 4)) (tcode0 (at info-a64 5)) (dm (at info-a64 6))
-               (di (elf-find-sec obj shoff shnum sho she 0 ".data" 0))
-               (ri (elf-find-sec obj shoff shnum sho she 0 ".rela.text" 0))
-               (dh (fx+ shoff (fx* di 64))) (doff (rd-u64 obj (fx+ dh 24))) (dsz (rd-u64 obj (fx+ dh 32)))
-               (rh (fx+ shoff (fx* ri 64))) (roff (rd-u64 obj (fx+ rh 24))) (rsz (rd-u64 obj (fx+ rh 32)))
-               (db (sub obj doff (fx+ doff dsz)))
-               (tcode (apply-a64-data-relas obj roff (fx+ roff rsz) 4202496 5242880 tcode0))
-               (st (cons nil 0))
-               (st (a64-emit-bl-off st (get dm "alien_lib_init")))
-               (st (a64-emit st (a64-assert-eq 0 1)))
-               (st (a64-emit st (append (a64-load-imm 0 10) (a64-load-imm 1 5))))
-               (st (a64-emit-bl-off st (get dm "c_outer")))
-               (st (a64-emit st (a64-assert-eq 70 2)))
-               ;; Overflow arg: 1 << 61 (MOVZ x0, #0x2000, LSL #48) -> returns 0 and alien_last_error() != NULL
-               (st (a64-emit st (append (list (a64-movz 0 8192 3)) (a64-load-imm 1 1))))
-               (st (a64-emit-bl-off st (get dm "c_outer")))
-               (st (a64-emit st (a64-assert-eq 0 3)))
-               (st (a64-emit-bl-off st (get dm "alien_last_error")))
-               (st (a64-emit st (a64-assert-nz 4)))
-               ;; Valid call clears error: c_outer(4, 3) == 16 and alien_last_error() == NULL
-               (st (a64-emit st (append (a64-load-imm 0 4) (a64-load-imm 1 3))))
-               (st (a64-emit-bl-off st (get dm "c_outer")))
-               (st (a64-emit st (a64-assert-eq 16 5)))
-               (st (a64-emit-bl-off st (get dm "alien_last_error")))
-               (st (a64-emit st (a64-assert-eq 0 6)))
-               (st (a64-emit-bl-off st (get dm "alien_lib_shutdown")))
-               (st (a64-emit st (a64-assert-eq 0 7)))
-               (st (a64-emit st (list (a64-movz 0 0 0) (a64-movz 8 94 0) 3556769793)))
-               (elf (cat d "/a3_a64_live.elf")))
-          (write-a64-elf elf (reverse (car st)) tcode db)
-          (wa-ok "A.3 live qemu-aarch64 exec + overflow/recovery parity (c_outer(10,5)==70, ovf->err, c_outer(4,3)==16)"
-            (list qemu elf))))
-      t)))
+      ;; Live x86-64 execution + overflow/recovery parity via the Pure-Alien
+      ;; canary-guarded host (replaces a3_drv.c: same 6 assertions, now in
+      ;; Alien, every call wrapped by the independent assembly guard). The
+      ;; freestanding `ox` object itself is linked and executed -- never a
+      ;; hosted substitute -- followed by the a3_x64.o-only fault proof and
+      ;; the callee-saved-clobber guard proof.
+      (let* ((sk-cc (if (null cc)
+                      (wa-skip "A.3 live x86-64 exec (Pure-Alien host)" "C compiler (CC/cc/gcc/clang)")
+                      (progn
+                        (wa-a3-host-live cc d ox)
+                        (wa-a3-fault-proof comp cc d f3 ox)
+                        (wa-a3-guard-proof cc d)
+                        0)))
+             ;; Live qemu-aarch64 execution + overflow/recovery parity via pure-Alien AArch64 ELF relocator
+             (sk-qemu (if (null qemu)
+                        (wa-skip "A.3 live qemu-aarch64 exec" "qemu-aarch64")
+                        (progn
+       (let* ((obj (at info-a64 0)) (shoff (at info-a64 1)) (shnum (at info-a64 2))
+              (sho (at info-a64 3)) (she (at info-a64 4)) (tcode0 (at info-a64 5)) (dm (at info-a64 6))
+              (di (elf-find-sec obj shoff shnum sho she 0 ".data" 0))
+              (ri (elf-find-sec obj shoff shnum sho she 0 ".rela.text" 0))
+              (dh (fx+ shoff (fx* di 64))) (doff (rd-u64 obj (fx+ dh 24))) (dsz (rd-u64 obj (fx+ dh 32)))
+              (rh (fx+ shoff (fx* ri 64))) (roff (rd-u64 obj (fx+ rh 24))) (rsz (rd-u64 obj (fx+ rh 32)))
+              (db (sub obj doff (fx+ doff dsz)))
+              (tcode (apply-a64-data-relas obj roff (fx+ roff rsz) 4202496 5242880 tcode0))
+              (st (cons nil 0))
+              (st (a64-emit-bl-off st (get dm "alien_lib_init")))
+              (st (a64-emit st (a64-assert-eq 0 1)))
+              (st (a64-emit st (append (a64-load-imm 0 10) (a64-load-imm 1 5))))
+              (st (a64-emit-bl-off st (get dm "c_outer")))
+              (st (a64-emit st (a64-assert-eq 70 2)))
+              ;; Overflow arg: 1 << 61 (MOVZ x0, #0x2000, LSL #48) -> returns 0 and alien_last_error() != NULL
+              (st (a64-emit st (append (list (a64-movz 0 8192 3)) (a64-load-imm 1 1))))
+              (st (a64-emit-bl-off st (get dm "c_outer")))
+              (st (a64-emit st (a64-assert-eq 0 3)))
+              (st (a64-emit-bl-off st (get dm "alien_last_error")))
+              (st (a64-emit st (a64-assert-nz 4)))
+              ;; Valid call clears error: c_outer(4, 3) == 16 and alien_last_error() == NULL
+              (st (a64-emit st (append (a64-load-imm 0 4) (a64-load-imm 1 3))))
+              (st (a64-emit-bl-off st (get dm "c_outer")))
+              (st (a64-emit st (a64-assert-eq 16 5)))
+              (st (a64-emit-bl-off st (get dm "alien_last_error")))
+              (st (a64-emit st (a64-assert-eq 0 6)))
+              (st (a64-emit-bl-off st (get dm "alien_lib_shutdown")))
+              (st (a64-emit st (a64-assert-eq 0 7)))
+              (st (a64-emit st (list (a64-movz 0 0 0) (a64-movz 8 94 0) 3556769793)))
+              (elf (cat d "/a3_a64_live.elf")))
+         (write-a64-elf elf (reverse (car st)) tcode db)
+         (wa-ok "A.3 live qemu-aarch64 exec + overflow/recovery parity (c_outer(10,5)==70, ovf->err, c_outer(4,3)==16)"
+           (list qemu elf))
+         0)))))
+        (fx+ sk-cc sk-qemu)))))
 
 ;; Compute lowercase hex SHA-256 of raw binary string `bytes` via system `sha256sum`.
 (def- sha256-of-bytes ((d str) (tag str) (bytes str)) -> str (!fs !exec)
@@ -719,8 +834,8 @@
     t))
 
 ;; Strict `(ptr T)` width/diagnostic checks, element-indexed live x86-64 + qemu-aarch64 exec, and x86-64-linux-android IR verify.
-(def- run-suite-ptr-strict-elem ((alien str) (irv str) (qemu (? str)) (d str)) -> bool (!io !fs !exec)
-  (let* ((gcc (sh/which "gcc"))
+(def- run-suite-ptr-strict-elem ((alien str) (irv str) (qemu (? str)) (d str)) -> i64 (!io !fs !exec !try)
+  (let* ((cc (wa-cc))
          (fe (cat d "/ptr_elem.aln"))
          (ox (cat d "/ptr_elem_x64.o")) (hx (cat d "/ptr_elem_x64.h"))
          (oa (cat d "/ptr_elem_and_x64.o"))
@@ -759,28 +874,40 @@
       (list alien "--target" "x86-64-none" "-O2" "--file" fe "--out-obj" ox "--emit-header" hx "--verify-ir" "--ir-verify-bin" irv))
     (wa-check "A.2 elem: --emit-header documents element-indexed & null-checked pointer semantics"
       (let ((ht (read-file hx))) (and (s/contains ht "null-checked") (s/contains ht "element-indexed"))))
-    (if (stringp gcc)
-      (let ((drv (cat d "/ptr_elem_drv.c")) (exe (cat d "/ptr_elem_drv")))
-        (write-file drv
-          (cat "#include <stdint.h>\n#include <sys/wait.h>\n#include <unistd.h>\n#include \"" hx "\"\n"
-               "int main(void) {\n"
-               "  uint16_t a16[4] = {0x0011, 0x1234, 0x5678, 0x9abc};\n"
-               "  if (ld16(a16, 1) != 0x1234) return 1;\n"
-               "  if (ld16_c1(a16) != 0x1234) return 2;\n"
-               "  if (st16(a16, 2, 0xbeef) != 0xbeef || a16[2] != 0xbeef) return 3;\n"
-               "  pid_t p = fork();\n"
-               "  if (p == 0) { (void)ld16(a16, -1); _exit(0); }\n"
-               "  int st = 0; waitpid(p, &st, 0);\n"
-               "  if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return 4;\n"
-               "  return 0;\n}\n"))
-        (wa-ok "A.2 elem x86-64 link" (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" "-O2" drv ox "-o" exe))
-        (wa-ok "A.2 elem x86-64 live exec: ld16(a16,1)==0x1234, st16(a16,2,0xbeef), neg idx traps" (list exe)))
-      (print "[SKIP] A.2 elem x86-64 live exec: gcc not found"))
+    (let ((sk1 (if (null cc)
+                 (wa-skip "A.2 elem x86-64 live exec" "C compiler (CC/cc/gcc/clang)")
+                 (let ((drv (cat d "/ptr_elem_drv.c")) (exe (cat d "/ptr_elem_drv")))
+                   ;; Thin print-only C interop forwarder: 0 assertions in C.
+                   ;; Every value and the child-trap status are printed; all
+                   ;; assertions run here in Alien.
+                   (write-file drv
+                     (cat "#include <stdint.h>\n#include <stdio.h>\n#include <sys/wait.h>\n#include <unistd.h>\n#include \"" hx "\"\n"
+                          "int main(void) {\n"
+                          "  uint16_t a16[4] = {0x0011, 0x1234, 0x5678, 0x9abc};\n"
+                          "  printf(\"ld16=%lld\\n\", (long long)ld16(a16, 1));\n"
+                          "  printf(\"c1=%lld\\n\", (long long)ld16_c1(a16));\n"
+                          "  { long long r = (long long)st16(a16, 2, 0xbeef); unsigned m = (unsigned)a16[2];\n"
+                          "  printf(\"st=%lld mem=%u\\n\", r, m); }\n"
+                          "  pid_t p = fork();\n"
+                          "  if (p == 0) { (void)ld16(a16, -1); printf(\"child=exit\\n\"); _exit(0); }\n"
+                          "  int st = 0; waitpid(p, &st, 0);\n"
+                          "  printf(\"trap=%d\\n\", (int)(WIFSIGNALED(st)));\n"
+                          "  return 0;\n}\n"))
+                   (wa-ok "A.2 elem x86-64 link" (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" "-O2" drv ox "-o" exe)))
+                   (let ((out (wa-ok "A.2 elem x86-64 live exec" (list exe))))
+                     ;; Exact whole-line equality, once, in order: `46600`
+                     ;; for `4660`, a duplicated line, or a truncated line
+                     ;; (including a stray `child=exit`) all change the split
+                     ;; list and fail.
+                     (wa-check "A.2 elem x86-64 live exec: ld16(a16,1)==0x1234, st16(a16,2,0xbeef), neg idx traps"
+                       (equal (s/split-lines out) (list "ld16=4660" "c1=4660" "st=48879 mem=48879" "trap=1"))))
+                   0))))
     ;; Live qemu-aarch64 element-indexed execution proving ld16(a16, 1) == 0x1234 & neg idx traps
     (wa-ok "A.2 elem: aarch64-none --out-bin --emit-symmap --verify-ir"
       (list alien "--target" "aarch64-none" "-O2" "--file" fe "--out-bin" ba "--emit-symmap" sma "--verify-ir" "--ir-verify-bin" irv))
-    (if (null qemu)
-      (print "[SKIP] A.2 elem qemu-aarch64 live exec: qemu-aarch64 not found")
+    (let ((sk2 (if (null qemu)
+        (wa-skip "A.2 elem qemu-aarch64 live exec" "qemu-aarch64")
+        (progn
       (let* ((sm (cdr (json/parse (read-file sma))))
              (o-ld (symmap-off sm "ld16")) (o-c1 (symmap-off sm "ld16_c1")) (o-st (symmap-off sm "st16"))
              (a16-bytes (bytes-concat (list (enc-u16 17) (enc-u16 4660) (enc-u16 22136) (enc-u16 39612))))
@@ -805,8 +932,9 @@
         (write-a64-elf elf-ng (reverse (car st2)) (read-file ba) a16-bytes)
         (wa-ok "A.2 elem qemu-aarch64 live exec: ld16(a16,1)==0x1234, ld16_c1==0x1234, st16(a16,2,0xbeef)" (list qemu elf-ok))
         (let ((tr (sys-exec (list "/bin/sh" "-c" "ulimit -c 0; \"$1\" \"$2\"" "_" qemu elf-ng) "")))
-          (wa-check "A.2 elem qemu-aarch64 negative element index traps fail-closed" (not (fx= (at tr 0) 0))))))
-    t))
+          (wa-check "A.2 elem qemu-aarch64 negative element index traps fail-closed" (not (fx= (at tr 0) 0))))
+        0)))))
+      (fx+ sk1 sk2)))))
 
 ;; Direct MIR fixnum-mask soundness unit tests for x86-64 (`cqo`, `mul`/`imul`/`div`/`idiv`, unknown op) and AArch64 (`x16` prologue).
 (def- run-suite-a3-soundness ((comp str)) -> bool (!io !exec)
@@ -931,13 +1059,17 @@
         (qemu (find-qemu-usr-local)))
     (sh/with-temp-dir "alien-s-wave-a"
       (lambda ((d str)) -> i64
-        (run-suite-0d alien comp irv qemu d)
-        (run-suite-macho alien irv d)
-        (run-suite-macho-align-symmap alien irv d)
-        (run-suite-apple-ver-parity alien comp irv d)
-        (run-suite-android-ptr alien irv qemu d)
-        (run-suite-ptr-strict-elem alien irv qemu d)
-        (run-suite-a3 comp qemu d)
-        (run-suite-a3-soundness comp)
-        (print "[PASS] ALL Wave A (0c + 0d) Typed Alien-S Mach-O/Android/Ptr/Trap-Cloner/GPR-Audit tests passed!")
-        0))))
+        (let ((s0 (run-suite-0d alien comp irv qemu d))
+              (s1 (run-suite-macho alien irv d)))
+          (run-suite-macho-align-symmap alien irv d)
+          (run-suite-apple-ver-parity alien comp irv d)
+          (let ((s4 (run-suite-android-ptr alien irv qemu d))
+                (s5 (run-suite-ptr-strict-elem alien irv qemu d))
+                (s6 (run-suite-a3 comp qemu d)))
+            (run-suite-a3-soundness comp)
+            (let ((sk (fx+ s0 (fx+ s1 (fx+ s4 (fx+ s5 s6))))))
+              (print (if (fx= sk 0)
+                       "[PASS] ALL Wave A (0c + 0d) Typed Alien-S Mach-O/Android/Ptr/Trap-Cloner/GPR-Audit tests passed! (0 skips)"
+                       (cat "[PASS] ALL Wave A (0c + 0d) Typed Alien-S Mach-O/Android/Ptr/Trap-Cloner/GPR-Audit tests passed with "
+                            (str sk) " skips (missing optional tools; --no-skip/ALIEN_NO_SKIP/CI fail closed)")))
+              0)))))))

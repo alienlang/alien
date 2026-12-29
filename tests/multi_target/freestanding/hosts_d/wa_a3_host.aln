@@ -1,0 +1,51 @@
+;;; tests/multi_target/freestanding/hosts_d/wa_a3_host.aln
+;;; Pure-Alien x86-64 host for alien_s_wave_a_macho_test A.3 (replaces a3_drv.c).
+;;;
+;;; Usage: wa_a3_host <liba3.so>
+;;; dlopens the `--lib` SUT shared object, resolves `c_outer`,
+;;; `alien_lib_init`, `alien_last_error`, `alien_lib_shutdown` via dlsym, and
+;;; calls each through the independent x86-64 assembly canary guard
+;;; (`lh_call`/`lh_call_i` in tests/multi_target/fixtures/leaf_cabi/cs_x64.S),
+;;; which seeds rbx, rbp, r12-r15 plus SP/MXCSR, calls the target, then flags
+;;; `cs_bad` (surfaced via `u/open-calls`) when any callee-saved register or
+;;; SP comes back changed. All assertions live here in Alien (0 assertions in
+;;; C); the C toolchain only assembles/links via the resolved `cc-command`.
+;;;
+;;; Build (done by the suite, x86-64-linux only):
+;;;   alien --lib --target x86-64-linux ... --file <sut.aln> --out-obj <sut.o>
+;;;   <cc> -shared <sut.o> -o <liba3.so>
+;;;   alien --lib --lib-prefix h_ --lib-dir tests/multi_target/fixtures
+;;;     --target x86-64-linux --file hosts_d/wa_a3_host.aln --out-obj <host.o>
+;;;   <cc> <host.o> <cs_x64.S> -ldl -o <wa_a3_host>   (h_main becomes main)
+;;; Prints WA_A3_HOST_OK lines; exits 0 only on full parity.
+
+(import lib_host_util :as u)
+
+(def- check ((path str)) -> bool (!io !ffi !fs-ro)
+  (let ((h (u/open-lib "WA_A3" path)))
+    (if (= h 0)
+      nil
+      (let* ((f-init (u/sym h "alien_lib_init"))
+             (f-outer (u/sym h "c_outer"))
+             (f-err (u/sym h "alien_last_error"))
+             (f-down (u/sym h "alien_lib_shutdown"))
+             (i (u/life f-init))
+             (r1 (u/call f-outer 10 5 0))
+             (r2 (u/call f-outer 0 0 0))
+             (r3 (u/call f-outer 2305843009213693952 1 0))
+             (e1 (u/call1 f-err 0))
+             (r5 (u/call f-outer 4 3 0))
+             (e2 (u/call1 f-err 0))
+             (s (u/life f-down))
+             (c (u/close-lib h)))
+        (print (cat "WA_A3_HOST: init=" (str i) " c_outer(10,5)=" (str r1)
+                    " c_outer(0,0)=" (str r2) " ovf=" (str r3) " err1=" (str e1)
+                    " c_outer(4,3)=" (str r5) " err2=" (str e2)
+                    " down=" (str s) " close=" (str c)))
+        (and (fx= i 0) (= r1 70) (= r2 0) (= r3 0) (not (= e1 0))
+             (= r5 16) (= e2 0) (fx= s 0) (fx= c 0))))))
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/run "WA_A3_HOST" (check (u/arg argc argv 1 ""))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

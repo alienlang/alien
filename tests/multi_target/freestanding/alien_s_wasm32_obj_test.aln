@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+#!/usr/bin/env -S alien-run --lib-dir lib
 ;;; tests/multi_target/freestanding/alien_s_wasm32_obj_test.aln
 ;;; End-to-end verification of freestanding Typed Alien-S `wasm32-none` LLVM relocatable `.o` emission:
 ;;;   1. Binary LLVM Wasm32 `.o` audit (linking v2, WASM_SYMBOL_TABLE, WASM_SEGMENT_INFO, reloc.CODE with
@@ -23,7 +23,8 @@
 (import str :as s)
 (import json :as json)
 (import testkit :as tk)
-(import mt_test_helpers :only (env-file-or find-in-safe-dirs missing-wasm-tools no-skip-strict-mode-p))
+(import ml.cabi_harness :as cabi)
+(import mt_fs_helpers :only (env-file-or find-in-safe-dirs missing-wasm-tools no-skip-strict-mode-p))
 
 ;; Print PASS or abort immediately with a diagnostic message.
 (def- w32-check ((label str) (ok bool)) -> bool !io
@@ -45,25 +46,48 @@
        (error (cat "[FAIL] " label ": expected '" need "' in output, got:\n" out)))
       (t (w32-check label t)))))
 
-;; Probe whether clang binary `cc` can compile freestanding C11 with `<stdint.h>` for `wasm32-unknown-unknown`.
-(def- w32-clang-works-p ((cc str) (dir str)) -> bool (!fs !exec)
-  (if (or (fx= (len cc) 0) (not (sh/exec-p cc)))
-    nil
-    (let ((cf (cat dir "/probe_w32.c")) (of (cat dir "/probe_w32.o")))
-      (write-file cf "#include <stdint.h>\nint64_t f(int64_t x){return x;}\n")
-      (let ((r (sys-exec (list cc "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-O2" "-c" cf "-o" of) "")))
-        (fx= (at r 0) 0)))))
+;;; W32 zero-C chain helpers (flat, fmt-stable): version-gated explicit
+;;; WASM_CC/CC resolution with default-clang fallback for merely
+;;; wasm-incapable CC (keeps CC="gcc -pipe" green); broken compilers
+;;; (/bin/false) fail closed via --version; unset+absent returns nil.
+(def- w32-version-ok-p ((argv (list str))) -> bool (!fs-ro !exec)
+  (fx= (at (sys-exec (append argv (list "--version")) "") 0) 0))
 
-;; Locate a working wasm32-capable clang (`$WASM_CC`, `/usr/bin/clang`, `PATH` `clang`), or `""` if absent.
-(def- w32-find-clang ((dir str)) -> str (!fs !exec)
-  (let ((env (sh/getenv "WASM_CC")) (w (sh/which "clang")))
+(def- w32-probe-cc ((argv (list str)) (dir str)) -> bool (!fs !exec)
+  (let ((cf (cat dir "/probe_w32.c")) (of (cat dir "/probe_w32.o")))
+    (write-file cf "#include <stdint.h>\nint64_t f(int64_t x){return x;}\n")
+    (fx= (at (sys-exec (append argv (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-O2"
+                                          "-c" cf "-o" of)) "") 0) 0)))
+
+(def- w32-default-clang ((dir str)) -> any (!io !fs !exec !try)
+  (let ((argv (cabi/compiler-command "WASM_CC" (list "clang" "cc"))))
+    (if (or (null argv) (not (w32-probe-cc argv dir))) nil argv)))
+
+(def- w32-explicit-cc ((raw str) (dir str) (tag str) (strict-probe bool)) -> any (!io !fs !exec !try)
+  (match (cabi/split-shell-words raw)
+    ((cabi/WordsErr msg) (error (cat "invalid " tag ": " msg)))
+    ((cabi/WordsOk ws)
+      (if (or (null ws) (fx= (len (car ws)) 0))
+        (error (cat "invalid " tag ": empty compiler command"))
+        (let ((exe (cabi/resolve-exe-path (car ws))))
+          (if (null exe)
+            (error (cat tag " executable not found: " (car ws)))
+            (let ((argv (cons exe (cdr ws))))
+              (cond
+                ((not (w32-version-ok-p argv))
+                 (error (cat tag " cannot run --version (broken compiler): " (car ws))))
+                ((w32-probe-cc argv dir) argv)
+                (strict-probe
+                 (error (cat tag " cannot compile wasm32 (need clang): " (car ws))))
+                (t (w32-default-clang dir))))))))))
+
+(def- w32-resolve-clang ((dir str)) -> any (!io !fs !exec !try)
+  (let ((wenv (sh/getenv "WASM_CC"))
+        (cenv (sh/getenv "CC")))
     (cond
-      ((and (stringp env) (w32-clang-works-p env dir)) env)
-      ((w32-clang-works-p "/usr/bin/clang" dir) "/usr/bin/clang")
-      ((and (stringp w) (w32-clang-works-p w dir)) w)
-      (t ""))))
-
-;; Scan backward past trailing slashes in `d`, preserving `"/"`.
+      ((stringp wenv) (w32-explicit-cc wenv dir "WASM_CC" t))
+      ((stringp cenv) (w32-explicit-cc cenv dir "CC" nil))
+      (t (w32-default-clang dir)))))
 (def- w32-trim-slash-end ((d str) (n i64)) -> i64
   (if (and (fx> n 1) (fx= (byte d (fx- n 1)) 47))
     (w32-trim-slash-end d (fx- n 1))
@@ -573,12 +597,12 @@
     (audit-full-obj (cat "wasm32-none " opt) obj nil)))
 
 ;; Live clang + wasm-ld + Node execution against the compiled `.o` at optimization level `opt`.
-(def- run-opt-live ((cc str) (ld (list str)) (nd str) (dir str) (opt str) (cal-c str) (js-f str)) -> bool (!io !fs !exec)
+(def- run-opt-live ((cc (list str)) (ld (list str)) (nd str) (dir str) (opt str) (cal-c str) (js-f str)) -> bool (!io !fs !exec)
   (let* ((d (cat dir "/opt_" (sub opt 1 (len opt))))
          (obj (cat d "/mod.o")) (co (cat d "/caller.o")) (wasm (cat d "/app.wasm")))
     (w32-ok (cat "clang C11 -Wall -Wextra -Werror against --emit-header (" opt ")")
-      (list cc "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
-            "-O2" (cat "-I" d) "-c" cal-c "-o" co))
+      (append cc (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
+            "-O2" (cat "-I" d) "-c" cal-c "-o" co)))
     (w32-ok (cat "wasm-ld --no-entry --gc-sections link (" opt ")")
       (append ld (list "--no-entry" "--gc-sections"
                        "--export=run_core" "--export=get_out" "--export=run_stack_ro"
@@ -634,7 +658,7 @@
     (w32-check "3d: header contains prefixed p1_pop_leaf" (s/contains (read-file hdr-q) "int64_t p1_pop_leaf("))))
 
 ;; Live clang + wasm-ld + Node checks for Suite 3 (--hidden, custom trap handler, popcnt).
-(def- test-hidden-and-traps-live ((cc str) (ld (list str)) (nd str) (dir str)) -> bool (!io !fs !exec)
+(def- test-hidden-and-traps-live ((cc (list str)) (ld (list str)) (nd str) (dir str)) -> bool (!io !fs !exec)
   (let* ((d (cat dir "/s3"))
          (obj-h (cat d "/hid.o")) (cal-h (cat d "/cal_h.c")) (co-h (cat d "/cal_h.o")) (wasm-h (cat d "/hid.wasm"))
          (obj-t (cat d "/trap.o")) (cal-t (cat d "/cal_t.c")) (co-t (cat d "/cal_t.o")) (wasm-t (cat d "/trap.wasm"))
@@ -645,8 +669,8 @@
                           "  uint8_t b[4] = {10, 20, 30, 40};\n"
                           "  return k_slice_at(b, 4, x);\n}\n")))
     (w32-ok "3b: clang --hidden header C11 -Wall -Wextra -Werror"
-      (list cc "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
-            "-O2" (cat "-I" d) "-c" cal-h "-o" co-h))
+      (append cc (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
+            "-O2" (cat "-I" d) "-c" cal-h "-o" co-h)))
     (w32-ok "3b: wasm-ld --gc-sections --export-dynamic with --hidden Alien-S .o"
       (append ld (list "--no-entry" "--gc-sections" "--export-dynamic" co-h obj-h "-o" wasm-h)))
     (let ((js-h (cat d "/chk_hid.js")))
@@ -668,8 +692,8 @@
                           "int64_t get_hits(void) { return g_hits; }\n"
                           "int64_t trigger_oob(void) { uint8_t b[2]={1,2}; return k_slice_at(b, 2, 5); }\n")))
     (w32-ok "3c: clang custom trap C caller"
-      (list cc "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
-            "-O2" (cat "-I" d) "-c" cal-t "-o" co-t))
+      (append cc (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
+            "-O2" (cat "-I" d) "-c" cal-t "-o" co-t)))
     (w32-ok "3c: wasm-ld links custom trap handler cleanly"
       (append ld (list "--no-entry" "--gc-sections" "--export=trigger_oob" "--export=get_hits" co-t obj-t "-o" wasm-t)))
     (let ((js-t (cat d "/chk_trap.js")))
@@ -798,7 +822,7 @@
     "  __builtin_trap();\n"
     "}\n"
     "int64_t get_hits(void) { return g_hits; }\n"
-    "int32_t get_canary_addr(void) { return (int32_t)(uintptr_t)&g_canary[0]; }\n"
+    "uint64_t get_canary_u64(void) { return (uint64_t)(uintptr_t)&g_canary[0]; }\n"
     "int64_t check_canary(void) { uint64_t s = 0; for (int i = 0; i < 16; i++) s += g_canary[i]; return (int64_t)s; }\n"
     "int64_t call_leaf_trap(int64_t i) { return leaf_buf_trap(in8, 8, i); }\n"
     "int64_t call_leaf_phys_oob(int32_t mem_bytes) { return leaf_buf_trap((const uint8_t *)(uintptr_t)(uint32_t)(mem_bytes - 4), 64, 10); }\n"
@@ -836,7 +860,7 @@
     "const e = new WebAssembly.Instance(mod).exports;\n"
     "const sp = e.__stack_pointer;\n"
     "const sp0 = sp.value;\n"
-    "const canAddr = e.get_canary_addr() >>> 0;\n"
+    "const canAddr = Number(e.get_canary_u64());\n"
     "const sp0u = sp0 >>> 0;\n"
     "if (layout === 'stack-first' && !(sp0u <= canAddr)) { console.error('not stack-first:', sp0u, canAddr); process.exit(1); }\n"
     "if (layout === 'stack-last' && !(sp0u > canAddr)) { console.error('not stack-last:', sp0u, canAddr); process.exit(1); }\n"
@@ -920,7 +944,7 @@
     "if (e.check_canary() !== expCan || sp.value !== sp0) { console.error('final check fail'); process.exit(1); }\n"
     "console.log('TRAP_SP_LIT_OK layout=' + layout + ' sp=' + sp0u + ' can=' + canAddr + ' hits=' + e.get_hits());\n")))
 
-(def- test-trap-sp-and-literal-off ((alien str) (cc str) (ld (list str)) (nd str) (dir str)) -> bool (!io !fs !exec)
+(def- test-trap-sp-and-literal-off ((alien str) (cc (list str)) (ld (list str)) (nd str) (dir str)) -> bool (!io !fs !exec)
   (let* ((d (cat dir "/s5")) (src (cat d "/sp.aln")) (cf (cat d "/sp.c")) (jsf (cat d "/sp.js"))
          (has-nsf (w32-ld-has-no-stack-first-p ld)))
     (sh/mkdir-p d)
@@ -931,12 +955,12 @@
     (test-trap-sp-opt alien cc ld has-nsf nd d "-O2" src cf jsf)
     (test-trap-sp-opt alien cc ld has-nsf nd d "-Os" src cf jsf)))
 
-(def- test-trap-sp-opt ((alien str) (cc str) (ld (list str)) (has-nsf bool) (nd str) (d str) (opt str) (src str) (cf str) (jsf str)) -> bool (!io !fs !exec)
+(def- test-trap-sp-opt ((alien str) (cc (list str)) (ld (list str)) (has-nsf bool) (nd str) (d str) (opt str) (src str) (cf str) (jsf str)) -> bool (!io !fs !exec)
   (let* ((tag (sub opt 1 (len opt)))
          (obj (cat d "/sp_" tag ".o")) (hdr (cat d "/sp.h")) (co (cat d "/c_" tag ".o"))
          (w-sf (cat d "/sf_" tag ".wasm")) (w-sl (cat d "/sl_" tag ".wasm"))
          (exps (list "--no-entry" "--gc-sections" "--export=__stack_pointer"
-                     "--export=get_hits" "--export=get_canary_addr" "--export=check_canary"
+                     "--export=get_hits" "--export=get_canary_u64" "--export=check_canary"
                      "--export=call_leaf_trap" "--export=call_leaf_phys_oob" "--export=call_leaf_ok"
                      "--export=call_nonleaf_trap" "--export=call_leaf_big" "--export=call_nonleaf_big"
                      "--export=call_lit_slice" "--export=call_dyn_slice" "--export=call_lit_ptr"
@@ -952,8 +976,8 @@
       (list alien "--alien-s" "--target" "wasm32-none" "--lib" "--freestanding" opt
             "--trap-mode" "sym:custom_bounds" "--file" src "--out-obj" obj "--emit-header" hdr))
     (w32-ok (cat "5: clang trap-sp C harness (" opt ")")
-      (list cc "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
-            "-O2" (cat "-I" d) "-c" cf "-o" co))
+      (append cc (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
+            "-O2" (cat "-I" d) "-c" cf "-o" co)))
     (w32-ok (cat "5: link explicit --stack-first (" opt ")")
       (append ld (append (cons "--stack-first" exps) (list co obj "-o" w-sf))))
     (w32-check (cat "5: Node --stack-first traps/div-wrap/chain3/phys-oob/straddle (" opt ")")
@@ -1229,7 +1253,7 @@
       (and (equal (read-file obj) (read-file obj2)) (fx= (count-wasm-op (read-file obj) 14) 0)))))
 
 ;; Link and run Suite 7 under Node for `opt` and trap mode `tm` (`inline` or `sym`).
-(def- test-s7-live-one ((alien str) (cc str) (ld (list str)) (nd str) (d str) (opt str) (tm str)) -> bool (!io !fs !exec)
+(def- test-s7-live-one ((alien str) (cc (list str)) (ld (list str)) (nd str) (d str) (opt str) (tm str)) -> bool (!io !fs !exec)
   (let* ((tag (cat (sub opt 1 (len opt)) "_" tm)) (obj (cat d "/l7_" tag ".o")) (co (cat d "/c7_" tag ".o"))
          (wasm (cat d "/s7_" tag ".wasm")) (hdr (cat d "/s7.h")))
     (w32-ok (cat "7: compile Suite 7 live object " opt " " tm)
@@ -1237,8 +1261,8 @@
                     "--out-obj" obj "--emit-header" hdr)
               (if (equal tm "sym") (list "--trap-mode" "sym:s7_trap") nil)))
     (w32-ok (cat "7: clang Suite 7 C harness " opt " " tm)
-      (list cc "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-            (cat "-I" d) "-c" (cat d "/s7c.c") "-o" co))
+      (append cc (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+            (cat "-I" d) "-c" (cat d "/s7c.c") "-o" co)))
     (w32-ok (cat "7: link Suite 7 with a 4 GiB maximum memory " opt " " tm)
       (append ld (list "--no-entry" "--max-memory=4294967296" "--export=t_sum4g" "--export=t_sum4" "--export=t_ext"
                        "--export=t_cmpu" "--export=t_alias" "--export=t_alias2" "--export=t_dom" "--export=t_domok"
@@ -1249,7 +1273,7 @@
 ;; Live Suite 7 at -O1/-O2/-Os (inline) plus -O2/-Os `sym:s7_trap` (hook counted once per trap), then the
 ;; R2 soundness regressions (engine-fault order, negative indexed offsets, composite guard key collisions)
 ;; and the AIR-L irreducible-CFG / stackified `l.rotr32` / negative `l.loadx` / `l.sdiv` fixtures.
-(def- test-s7-live ((alien str) (cc str) (ld (list str)) (nd str) (dir str)) -> bool (!io !fs !exec)
+(def- test-s7-live ((alien str) (cc (list str)) (ld (list str)) (nd str) (dir str)) -> bool (!io !fs !exec)
   (let ((d (cat dir "/s7")))
     (write-file (cat d "/s7c.c") (s7-c-src))
     (write-file (cat d "/s7v.js") (s7-js))
@@ -1394,7 +1418,7 @@
     "console.log('S7_R2_OK mode=' + mode + ' hits=' + e.r2_hits());\n")))
 
 ;; Compile, link, and run R2 soundness regressions across -O1/-O2/-Os (inline and sym).
-(def- test-s7-r2-soundness ((alien str) (cc str) (ld (list str)) (nd str) (d str)) -> bool (!io !fs !exec)
+(def- test-s7-r2-soundness ((alien str) (cc (list str)) (ld (list str)) (nd str) (d str)) -> bool (!io !fs !exec)
   (let ((src (cat d "/s7r2.aln")) (csrc (cat d "/s7r2c.c")) (js (cat d "/s7r2.js")))
     (write-file src (s7-r2-alien-src))
     (write-file csrc (s7-r2-c-src))
@@ -1405,7 +1429,7 @@
     (test-s7-r2-one alien cc ld nd d src csrc js "-O2" "sym")
     (test-s7-r2-one alien cc ld nd d src csrc js "-Os" "sym")))
 
-(def- test-s7-r2-one ((alien str) (cc str) (ld (list str)) (nd str) (d str) (src str) (csrc str) (js str) (opt str) (tm str)) -> bool (!io !fs !exec)
+(def- test-s7-r2-one ((alien str) (cc (list str)) (ld (list str)) (nd str) (d str) (src str) (csrc str) (js str) (opt str) (tm str)) -> bool (!io !fs !exec)
   (let* ((tag (cat (sub opt 1 (len opt)) "_" tm)) (obj (cat d "/r2_" tag ".o")) (co (cat d "/r2c_" tag ".o"))
          (wasm (cat d "/r2_" tag ".wasm")) (hdr (cat d "/s7r2.h")))
     (w32-ok (cat "7r2: compile R2 regressions " opt " " tm)
@@ -1413,8 +1437,8 @@
                     "--out-obj" obj "--emit-header" hdr)
               (if (equal tm "sym") (list "--trap-mode" "sym:r2_trap") nil)))
     (w32-ok (cat "7r2: clang R2 C harness " opt " " tm)
-      (list cc "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-            (cat "-I" d) "-c" csrc "-o" co))
+      (append cc (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+            (cat "-I" d) "-c" csrc "-o" co)))
     (w32-ok (cat "7r2: link R2 regressions " opt " " tm)
       (append ld (list "--no-entry" "--max-memory=4294967296" "--export=t_h1_leaf" "--export=t_h1_sp"
                        "--export=t_neg_ld64" "--export=t_neg_ld8" "--export=t_neg_st64" "--export=t_neg_sc8"
@@ -1662,6 +1686,44 @@
       (w32-fail "4r: reject --header-size-t on wasm32-none" "--header-size-t is not supported on wasm32-none"
         (list alien "--target" "wasm32-none" "--file" src-f "--out-obj" o "--emit-header" h-szt "--header-size-t")))))
 
+;; Library-level planted-fault proof: rebuild the real SUT with a live semantic
+;; fault (`k_udiv` computes `urem`), confirm the Node run FAILS the live
+;; marker, revert cleanly, and confirm it PASSES again.
+(def- w32-fault-proof ((alien str) (cc (list str)) (ld (list str)) (nd str) (dir str) (src-f str) (js-f str)) -> bool (!io !fs !exec)
+  (let* ((fd (cat dir "/fault")) (fsrc (cat fd "/mod.aln")) (fo (cat fd "/mod.o")) (fw (cat fd "/app.wasm"))
+         (good (read-file src-f))
+         (bad (s/replace-all good
+                "(def k_udiv ((a i64) (b i64)) -> i64 (return (udiv a b)))"
+                "(def k_udiv ((a i64) (b i64)) -> i64 (return (urem a b)))"))
+         (co (cat dir "/opt_O2/caller.o"))
+         (exps (list "--export=run_core" "--export=get_out" "--export=run_stack_ro"
+                     "--export=run_stack_stress" "--export=run_wipe" "--export=run_ptr_struct"
+                     "--export=run_srem" "--export=run_udiv" "--export=run_sar"
+                     "--export=run_cmps" "--export=run_tbl" "--export=run_crc8"
+                     "--export=run_crc16" "--export=run_crc32" "--export=run_crc64"
+                     "--export=run_wide10" "--export=run_oob" "--export=run_null_ptr"
+                     "--export=run_ptr_neg" "--export=run_slice_neg"
+                     "--export=run_div0" "--export=run_intmin" "--export=run_wrap32")))
+    (if (equal good bad) (error "[FAIL] fault proof: SUT pattern not found") t)
+    (sh/mkdir-p fd)
+    (write-file fsrc bad)
+    (w32-ok "7: compile faulty SUT (-O2)"
+      (list alien "--target" "wasm32-none" "-O2" "--file" fsrc "--out-obj" fo))
+    (w32-ok "7: link faulty .wasm"
+      (append ld (append (list "--no-entry" "--gc-sections") (append exps (list co fo "-o" fw)))))
+    (let ((r (sys-exec (list nd js-f fw) "")))
+      (if (and (fx= (at r 0) 0) (s/contains (cat (at r 1) (at r 2)) "NODE_LIVE_OK"))
+        (error (cat "[FAIL] fault proof: faulty SUT still reports NODE_LIVE_OK\n" (at r 1)))
+        (w32-check "7: planted SUT fault (k_udiv->urem) fails Node live check" t)))
+    (write-file fsrc good)
+    (w32-ok "7: rebuild reverted SUT (-O2)"
+      (list alien "--target" "wasm32-none" "-O2" "--file" fsrc "--out-obj" fo))
+    (w32-ok "7: relink reverted .wasm"
+      (append ld (append (list "--no-entry" "--gc-sections") (append exps (list co fo "-o" fw)))))
+    (let ((r2 (sys-exec (list nd js-f fw) "")))
+      (w32-check "7: reverted SUT passes Node live check"
+        (and (fx= (at r2 0) 0) (s/contains (cat (at r2 1) (at r2 2)) "NODE_LIVE_OK"))))))
+
 ;; Suite entrypoint: run every wasm32-none relocatable object and header check; return the exit code.
 (def main () -> i64 (!io !fs !exec !try)
   (let* ((alien (env-file-or "ALIEN_BIN" "build/alien"))
@@ -1682,10 +1744,10 @@
                          (test-scale-and-local-cap-compile alien dir)
                          (test-s7-compile alien dir)
                          (test-negatives alien dir src-f)
-                         (let* ((cc (w32-find-clang dir))
+                         (let* ((cc (w32-resolve-clang dir))
                                 (ld (w32-find-ld))
                                 (nd (w32-find-node))
-                                (miss (missing-wasm-tools cc ld nd)))
+                                (miss (missing-wasm-tools (if (null cc) "" "wasm32-clang") ld nd)))
                            (if (fx> (len miss) 0)
                              (if (no-skip-strict-mode-p)
                                (error (cat "[FAIL] missing required optional host tool(s) under strict mode: " miss))
@@ -1700,6 +1762,7 @@
                                (test-trap-sp-and-literal-off alien cc ld nd dir)
                                (test-scale-and-local-cap-live ld nd dir)
                                (test-s7-live alien cc ld nd dir)
+                               (w32-fault-proof alien cc ld nd dir src-f js-f)
                                'ok))))))))
     (sh/rm-rf dir)
     (cond
