@@ -1,0 +1,84 @@
+;;; tests/audio_rt/duplex_shim_mods/duplex_driver_src.aln -- M1 regression form injection for the duplex shim driver.
+
+(module duplex_shim_mods.duplex_driver_src
+  (export write-driver-source)
+
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Add the M1 regression to the native driver so it uses the same vtable, FFI and host matrix.
+  (def- kernel-call-check-forms () -> (list any)
+    '((extern-c m1-context "ab_ctx_get" () -> c-ptr)
+      (extern-c m1-set-context "ab_ctx_set" ((p c-ptr)) -> i64)
+
+      ;; Each no-argument vtable callback records its own invocation.
+      (def- m1-count ((slot i64) (value i64)) -> i64 !ffi
+        (let ((counts (m1-context)))
+          (ffi-write-i32 counts slot (fx+ (ffi-read-u32 counts slot) 1))
+          value))
+      (def- m1-abi () -> i64 !ffi (m1-count 0 1))
+      (def- m1-in () -> i64 !ffi (m1-count 4 3))
+      (def- m1-out () -> i64 !ffi (m1-count 8 2))
+
+      ;; Missing FIFO must precede kernel validation, and each alias must follow the channel queries.
+      (def- m1-fifo-case ((vt int) (slab int) (aa int) (ops int) (cf int) (ff int) (sf int)
+                          (counts int) (want i64)) -> i64 (!io !ffi)
+        (ffi-memset counts 0 12)
+        (let* ((nilp (ffi-null-ptr))
+               (rc (c-aa-dup-init aa vt slab 48000 64 1 1 1 1 nilp ops 64 0 0 cf ff sf nilp nilp))
+               (abi (ffi-read-u32 counts 0))
+               (ins (ffi-read-u32 counts 4))
+               (outs (ffi-read-u32 counts 8)))
+          (if (fx= rc 0) (c-aa-destroy aa))
+          (chk (and (not (fx= rc 0)) (fx= abi want) (fx= ins want) (fx= outs want))
+               (cat "AAudio FIFO rejection, expected each kernel call " (str want)
+                    ", got ABI " (str abi) ", inputs " (str ins) ", outputs " (str outs)))))
+
+      ;; Use the valid channel-packing vtable and check all three pairwise aliases.
+      (def- test-duplex-kernel-calls () -> i64 (!io !ffi)
+        (let* ((vt (c-calloc 1 144)) (slab (zalloc128 128))
+               (aa (zalloc128 (b-sizeof 5))) (ops (c-calloc 1 32))
+               (cf (zalloc128 (b-sizeof 0))) (ff (zalloc128 (b-sizeof 0))) (sf (zalloc128 (b-sizeof 0)))
+               (cb (c-calloc 64 4)) (fb (c-calloc 64 4)) (sb (c-calloc 64 4))
+               (counts (c-calloc 3 4))
+               (ready (and (not (= vt 0)) (not (= slab 0)) (not (= aa 0)) (not (= ops 0)) (not (= counts 0))
+                           (fx= (c-fifo-init cf cb 64 1) 0) (fx= (c-fifo-init ff fb 64 1) 0)
+                           (fx= (c-fifo-init sf sb 64 1) 0)))
+               (fails (if ready
+                        (progn
+                          (b-pack-vt vt 3)
+                          (ffi-write-ptr vt 0 (ffi-callback m1-abi () -> u32))
+                          (ffi-write-ptr vt 40 (ffi-callback m1-in () -> u32))
+                          (ffi-write-ptr vt 48 (ffi-callback m1-out () -> u32))
+                          (ffi-write-ptr ops 8 (b-pack-fn 0))
+                          (m1-set-context counts)
+                          (fx+ (fx+ (m1-fifo-case vt slab aa ops cf (ffi-null-ptr) sf counts 0)
+                                    (m1-fifo-case vt slab aa ops cf cf sf counts 1))
+                               (fx+ (m1-fifo-case vt slab aa ops cf ff cf counts 1)
+                                    (m1-fifo-case vt slab aa ops cf ff ff counts 1))))
+                        (chk nil "AAudio FIFO kernel-call fixture setup"))))
+          (m1-set-context (ffi-null-ptr))
+          (c-free counts) (c-free sb) (c-free fb) (c-free cb)
+          (c-free sf) (c-free ff) (c-free cf) (c-free ops) (c-free aa) (c-free slab) (c-free vt)
+          (if (fx= fails 0)
+            (progn (print "[PASS] test_duplex_kernel_calls (missing FIFO and three aliases)") 0)
+            1)))
+
+      ;; Keep the original driver's certification suites in every host run.
+      (def main () -> i64 (!io !ffi)
+        (let* ((m1 (test-duplex-kernel-calls))
+               (suite (duplex-driver-main)))
+          (if (and (fx= m1 0) (fx= suite 0)) 0 1)))))
+
+  ;; Write a copy of the driver with the original main renamed and the M1 Alien forms appended. Returns its path.
+  (def write-driver-source ((root str) (tmp str)) -> (? str) (!io !fs !fs-ro)
+    (let* ((driver (read-file (sh/path-join root "tests/audio_rt/duplex_shim_driver.aln")))
+           (body (s/replace-all driver "(def main ()" "(def duplex-driver-main ()"))
+           (forms (format-sexp (kernel-call-check-forms)))
+           (src (sh/path-join tmp "duplex_shim_driver.aln")))
+      (if (equal body driver)
+        (progn (print-err "[FAIL] duplex driver main not found") nil)
+        (progn
+          (write-file src (cat body "\n" (sub forms 1 (fx- (len forms) 1)) "\n"))
+          src))))
+)

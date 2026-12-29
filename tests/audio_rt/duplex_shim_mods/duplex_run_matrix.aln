@@ -1,0 +1,53 @@
+;;; tests/audio_rt/duplex_shim_mods/duplex_run_matrix.aln -- orchestration for the duplex shim build, header, host matrix, and probe checks.
+
+(module duplex_shim_mods.duplex_run_matrix
+  (export run-suite)
+
+  (import audio_rt_host_helpers :only (find-tool compile-aa-duplex-leaf compile-sanitizer-main))
+  (import audio_rt_pool_helpers :only (pool-by-label all-passed))
+  (import duplex_shim_mods.duplex_driver_src :only (write-driver-source))
+  (import duplex_shim_mods.duplex_header_checks :only (check-headers))
+  (import duplex_shim_mods.duplex_build_jobs :only (Mode mode instrumented-modes available-sanitizers w9-job w9-jobs alien-jobs build-interposer link-jobs run-jobs check-runs))
+  (import duplex_shim_mods.duplex_probes :only (probe-ndk check-callback-relocs check-cxx17-headers))
+  (import sh :as sh)
+
+  ;; Execute every host leg, even if a prior native run failed.
+  (def- run-host-matrix ((clang str) (root str) (tmp str) (ip-ok bool) (instrumented (list Mode))) -> i64 (!io !fs-ro !exec !actors !try)
+    (let* ((so (sh/path-join tmp "libadsp_rt_interpose.so"))
+           (vg (sh/which "valgrind"))
+           (modes (append (if ip-ok (list (mode "rt_interpose" clang (list "-DADSP_USE_RT_INTERPOSE" so (cat "-Wl,-rpath," tmp)))) nil)
+                          (if (null vg) nil (list (mode "valgrind" clang nil)))
+                          instrumented))
+           (linked (pool-by-label "duplex_shim_test link" (link-jobs clang root tmp modes) nil))
+           (done (pool-by-label "duplex_shim_test run" (run-jobs tmp so vg linked modes) nil)))
+      (if (null vg) (print "[SKIP] duplex_shim_test (valgrind): valgrind not found"))
+      (fx+ (if ip-ok 0 1) (check-runs linked done modes))))
+
+  ;; The compiler for ASan and TSan: ALIEN_SANITIZER_CC when it names one, else Clang.
+  (def- sanitizer-cc ((clang str)) -> str (!fs-ro !exec)
+    (let ((san-env (or (sh/getenv "ALIEN_SANITIZER_CC") "")))
+      (or (cond ((equal san-env "") nil) ((sh/file-p san-env) san-env) (t (find-tool san-env))) clang)))
+
+  ;; Build the objects all modes share together with the W9 kernel of each mode, then run the host matrix and the checks
+  ;; that read those objects. Returns the number of failures.
+  (def run-suite ((clang str) (root str) (tmp str) (tgt str) (w9-source str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((driver-src (write-driver-source root tmp))
+           (san-main (compile-sanitizer-main root tgt (sh/path-join tmp "san_probe_main.o")))
+           (san-cc (sanitizer-cc clang))
+           (san (if (null san-main) nil (available-sanitizers san-cc tmp (list "asan_ubsan" "tsan"))))
+           (instrumented (instrumented-modes clang san-cc san))
+           (_ (write-file (sh/path-join tmp "adsp_w9_aec.c") w9-source))
+           (aa-leaf (compile-aa-duplex-leaf root tmp tgt
+                      (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als") "adsp_aaudio_duplex_leaf_s"))
+           ;; The sanitizer compiles of W9 take longest, so they go first.
+           (jobs (append (w9-jobs root tmp instrumented)
+                         (alien-jobs root tmp tgt (or driver-src "/dev/null"))
+                         (list (w9-job root tmp "plain" clang nil))))
+           (built (all-passed (pool-by-label "duplex_shim_test compile" jobs nil) jobs))
+           (r-host (if (or (null driver-src) (null san-main) (null aa-leaf) (not built) (not (check-headers clang root tmp w9-source))) 1
+                     (run-host-matrix clang root tmp (build-interposer clang root tmp (sh/path-join tmp "libadsp_rt_interpose.so")) instrumented)))
+           (r-ndk (probe-ndk root tmp))
+           (r-cxx (check-cxx17-headers root))
+           (r-relocs (if (or (null aa-leaf) (not built)) 1 (check-callback-relocs clang root tmp))))
+      (fx+ (fx+ r-host r-ndk) (fx+ r-cxx r-relocs))))
+)
