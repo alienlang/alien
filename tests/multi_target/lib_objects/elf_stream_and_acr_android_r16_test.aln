@@ -115,6 +115,11 @@
     "         (a-trels (list (xa-obj-mk-treloc 0 'a64-call26 'ext \"ext_a\" 0 4) (xa-obj-mk-treloc 4 'a64-adrp 'data \"d0\" 0 8)))\n"
     "         (a-locs (list (xa-obj-mk-sym \"d0\" 'data 0 8 'obj) (xa-obj-mk-sym \"f0\" 'text 0 16 'func)))\n"
     "         (e-a64 (xa-obj-elf-emit (xa-obj-mk-bundle \"aarch64\" \"linux\" \"elf64\" t \"\" 0 0 '(0 0 0 148 0 0 0 144 192 3 95 214 192 3 95 214) '(1 2 3 4 5 6 7 8) 16 a-trels nil a-locs (list (xa-obj-mk-sym \"f0\" 'text 0 16 'func)) (list \"ext_a\"))))\n"
+    ;; adrp x0, g0; add x0, x0, :lo12:g0; ret; ret, where g0 is the second ret and only a global symbol. The writer finds it
+    ;; in the index of the global .text symbols and makes `adr x0, #12; nop` of the pair.
+    "         (g-trels (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"g0\" 0 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"g0\" 0 8)))\n"
+    "         (e-glob (xa-obj-elf-emit (xa-obj-mk-bundle \"aarch64\" \"linux\" \"elf64\" t \"\" 0 0 '(0 0 0 144 0 0 0 145 192 3 95 214 192 3 95 214) '(1 2 3 4 5 6 7 8) 16 g-trels nil (list (xa-obj-mk-sym \"d0\" 'data 0 8 'obj)) (list (xa-obj-mk-sym \"g0\" 'text 12 4 'func)) nil)))\n"
+    "         (g-code (cat (bytes-u32 268435552) (bytes-u32 3573751839) (bytes-u32 3596551104) (bytes-u32 3596551104)))\n"
     "         (m0 (put (put (map) \"keep\" 11) \"k\" 42))\n"
     "         ((mc !map) (xa-air-rt-clone-umap m0))\n"
     "         (m1 (put (put mc \"k\" 77) \"k2\" 99)))\n"
@@ -126,6 +131,7 @@
     "      ((not (equal e-list e-vec)) (error \"r16: list vs vec payload ELF mismatch\"))\n"
     "      ((not (fx= (byte e-list 18) 62)) (error \"r16: bad x64 e_machine\"))\n"
     "      ((not (fx= (byte e-a64 18) 183)) (error \"r16: bad a64 e_machine\"))\n"
+    "      ((fx< (string-find e-glob g-code 0) 0) (error \"r16: a64 pair did not reach the global-only symbol\"))\n"
     "      (t \"R16_ELF_STREAM_UNIT_OK\"))))\n"
     "(def r16-dup-str (s k)\n"
     "  (if (fx<= k 0) s (r16-dup-str (cat s s) (fx- k 1))))\n"
@@ -182,6 +188,24 @@
     "         (elf (xa-obj-elf-emit b)))\n"
     "    (xa-obj-write-file path elf)\n"
     "    (len elf)))\n"))
+
+;; The forms (def name ...) and (def- name ...) among the top-level forms of a source file.
+(def- defs-named (forms (name str))
+  (cond ((null forms) nil)
+        ((and (pairp (car forms)) (member (car (car forms)) '(def def-)) (pairp (cdr (car forms))) (symbolp (cadr (car forms)))
+              (equal (symbol-to-string (cadr (car forms))) name))
+         (cons (car forms) (defs-named (cdr forms) name)))
+        (t (defs-named (cdr forms) name))))
+
+;; The text of the one definition of name in the source src. For a helper that the ELF writer takes from a file whose other
+;; definitions need the whole compiler. The source is parsed, so its layout doesn't matter.
+(def- def-text ((src str) (name str)) -> str
+  (let ((defs (defs-named (parse-lisp src) name)))
+    (cond ((null defs) (error (cat "no definition of " name)))
+          ((pairp (cdr defs)) (error (cat "more than one definition of " name)))
+          (t (let ((text (format-sexp (car defs))))
+               (if (equal (parse-lisp text) (list (car defs))) text
+                 (error (cat "the definition of " name " does not survive printing"))))))))
 
 ;; Check 1: streaming ELF64 unit checks (native + stage0_vm) and fixed-size 40 MiB / 60k+ sym+reloc synthetic stress
 ;; on BOTH x86-64 and AArch64, validated with readelf -h -S -s -r.
@@ -250,7 +274,8 @@
                 "(def xa-set-has (k tbl) (and (stringp k) (fx> (len k) 0) (fx< (string-find k \" \" 0) 0) (fx>= (string-find tbl (cat \" \" k \" \") 0) 0)))\n"))
          (base-src (cat dws-stubs (read-file "src/ir/xa_ir_asm.aln") "\n" (read-file "src/ir/xa_ir_asm_enc.aln") "\n"
                         (read-file "src/ir/xa_ir_asm_enc_p3.aln") "\n"
-                        (read-file "src/obj/xa_obj_elf.aln")))
+                        (read-file "src/obj/xa_obj_elf.aln") "\n"
+                        (def-text (read-file "src/obj/xa_obj_fs_static.aln") "xa-obj-elf-add-glob-text-locs")))
          (_w (write-file unit-src
                (cat base-src "\n" (elf-unit-script-body)
                     "\n(def main () !io (print (r16-check-elf-stream)) 0)\n"
