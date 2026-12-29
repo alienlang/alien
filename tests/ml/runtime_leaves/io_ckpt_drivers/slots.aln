@@ -1,0 +1,25 @@
+;;; The session's table of tensors as the leaves of io_ckpt_drivers/ see it: 32,768 slots of 224 bytes, whose layout the
+;;; headers pin with static assertions.
+
+(module io_ckpt_drivers.slots
+  (import w18_pure_drivers.driver_kit :as k)
+  (export new-table fill-slot! handle)
+
+  ;; A table without tensors.
+  (def new-table () -> int !ffi (k/zbuf 7340032))
+
+  ;; Puts a CUDA tensor of n elements in bytes bytes at device address p into slot i, with its number as generation.
+  (def fill-slot! ((slots int) (i i64) (dtype i64) (n i64) (bytes i64) (p int)) -> int !ffi
+    (let ((s (+ slots (fx* 224 i))))
+      (ffi-memset s 0 224)
+      (ffi-write-u8 s 0 1)
+      (k/w! s 1 i)
+      (ffi-write-i32 s 20 dtype)
+      (k/w! s 3 n)
+      (k/w! s 4 bytes)
+      (ffi-write-u8 s 48 1)
+      (k/w! s 13 p)
+      s))
+
+  ;; Handle of the tensor in slot i.
+  (def handle ((i i64)) -> i64 (fx+ (fx* 32768 i) i)))

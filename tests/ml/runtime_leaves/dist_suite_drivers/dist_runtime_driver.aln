@@ -1,0 +1,281 @@
+;;; Drives static functions of ext/ml/rt_dist*.h in the real runtime, against a fake CUDA and NCCL whose functions are
+;;; Alien callbacks: exchanges of records that fail before or after their launch, all-reduces that must fall back to
+;;; NCCL, words of any length, and tensors that a transfer refuses in order. No CUDA library is involved.
+;;; C types: RtState RtDistGroup RtHrChan RtHrRec RtDmaRec RtDmaCapRec RtDmaChan RtCudaStreamsState
+;;; C fields: RtState is_cuda cu.loaded cu.stream cu.cuStreamSynchronize cu.cuMemcpyHtoDAsync_v2 cu.cuMemcpyDtoHAsync_v2
+;;; C fields: RtState cu.cuStreamCreate cu.dev cu.cuDeviceGetCount cu.cuDeviceGet poisoned streams_state has_user_streams
+;;; C fields: RtState slots[0]
+;;; C fields: RtSlot in_use is_cuda dtype numel nbytes dev_ptr gen
+;;; C fields: RtNcclApi loaded ncclAllGather ncclAllReduce ncclCommAbort
+;;; C fields: RtNcclP2pApi tried ncclCommAbort cuStreamQuery
+;;; C fields: g_osg gstage gscratch
+;;; C fields: RtDistGroup active is_nccl pg_id rank world_size nccl_comm send_fd recv_fd owner aborted
+;;; C fields: RtHrChan scratch stage
+;;; C fields: RtDmaChan state cp_state gen st W rank cp_kv_stride cp_dkv_stride cp_kv_gen[0] cp_dkv_job_gen
+;;; C fields: RtDmaCapRec gpu_uuid_lo gpu_uuid_hi
+;;; C constants: DT_F32 DT_BF16 RT_DMA_READY RT_OS_REC ncclBfloat16 ncclUint8 ncclSum ncclAvg
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+(import cuda_graph_drivers.runtime_calls :as rc)
+(import dist_suite_drivers.fake_handles :as h)
+(import dist_suite_drivers.leaf_kit :as l)
+
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c make-handle "c_rt_make_handle" ((slot i32) (gen u64)) -> u64)
+(extern-c launch-wait "c_rt_nccl_launch_wait_ms" () -> i64)
+(extern-c os-allgather "c_rt_os_allgather"
+  ((st c-ptr) (pg c-ptr) (rec c-ptr) (code c-ptr) (msg c-ptr) (n u64)) -> bool)
+(extern-c hr-allgather "c_rt_hr_allgather"
+  ((st c-ptr) (pg c-ptr) (chan c-ptr) (rec c-ptr) (code c-ptr) (msg c-ptr) (n u64)) -> bool)
+(extern-c dma-allgather "c_rt_dma_allgather_rec"
+  ((st c-ptr) (pg c-ptr) (scratch u64) (stage c-ptr) (rec c-ptr) (what c-str) (code c-ptr) (msg c-ptr) (n u64)) -> bool)
+(extern-c all-reduce "c_rt_dma_ar_async"
+  ((st c-ptr) (pg i32) (in u64) (to u64) (op c-str) (slice bool) (off i64) (n i64) (wait i32) (done i32) (code c-ptr)
+   (msg c-ptr) (mn u64)) -> bool)
+(extern-c cp-transfer "c_rt_dma_cp_xfer"
+  ((st c-ptr) (op i32) (pg i32) (a0 i32) (a1 i32) (wait i32) (done i32) (n i32) (handles c-ptr) (verb c-str)
+   (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+(extern-c scan-p2p "c_rt_dma_cap_scan_p2p"
+  ((st c-ptr) (all c-ptr) (world i32) (rank i32) (force bool) (uuid c-ptr) (p2p c-ptr)) -> i64)
+(extern-c os-dispatch "c_rt_os_try_dispatch"
+  ((st c-ptr) (verb c-str) (words c-ptr) (n i32) (reply c-ptr) (rn u64) (code c-ptr) (msg c-ptr) (mn u64)) -> i32)
+
+;; Kinds of handles: streams and communicators.
+(def- stream () -> i64 0)
+(def- comm () -> i64 1)
+
+;; Tallies 1 to 4 count synchronized streams, aborted communicators, gathers and reductions. When 5, 6 or 13 is not 0,
+;; copies to or from the device or waits for a stream fail. 7 to 11 are the arguments of the last reduction, and 12 is the
+;; staging block.
+(def- count! ((i i64)) -> int !ffi (k/tally! i (+ 1 (k/tally i))))
+(def- scratch () -> int (l/tagged 16384))
+(def- stage-bytes () -> i64 4096)
+;; What an operation answers: CUDA_ERROR_ILLEGAL_ADDRESS when it must fail.
+(def- answer ((flag i64)) -> i64 !ffi (if (= (k/tally flag) 0) 0 700))
+
+;; Checks n bytes between the host address p in the staging block and the device address d in the scratch space.
+(def- copy-args! ((p int) (d int) (n int) (s int)) -> int !ffi
+  (h/use! "stream of a copy" (stream) s)
+  (k/hook-chk! "staged bytes" (and (>= p (k/address 12)) (> n 0) (<= (+ p n) (+ (k/address 12) (stage-bytes)))))
+  (k/hook-chk! "device bytes" (and (h/tagged? d) (>= d (scratch)) (<= (+ d n) (+ (scratch) (stage-bytes)))))
+  n)
+(def- on-upload ((d int) (p int) (n int) (s int)) -> i64 !ffi (copy-args! p d n s) (answer 5))
+(def- on-download ((p int) (d int) (n int) (s int)) -> i64 !ffi (copy-args! p d n s) (answer 6))
+(def- on-sync ((s int)) -> i64 !ffi (h/use! "synchronized stream" (stream) s) (count! 1) (answer 13))
+(def- on-query ((s int)) -> i64 !ffi (h/use! "queried stream" (stream) s) 0)
+(def- on-create ((out int) (_flags int)) -> i64 !ffi (k/w! out 0 (h/make! (stream))) 0)
+(def- on-abort ((cm int)) -> i64 !ffi (h/drop! "aborted communicator" (comm) cm) (count! 2) 0)
+(def- on-gather ((from int) (to int) (n int) (dtype int) (cm int) (s int)) -> i64 !ffi
+  (h/use! "gathering communicator" (comm) cm)
+  (h/use! "stream of a gather" (stream) s)
+  (k/hook-chk! "gathered bytes" (and (= from (scratch)) (= to (+ from n)) (= dtype (c/const "ncclUint8"))))
+  (count! 3)
+  0)
+(def- on-reduce ((from int) (to int) (n int) (dtype int) (op int) (cm int) (s int)) -> i64 !ffi
+  (h/use! "reducing communicator" (comm) cm)
+  (h/use! "stream of a reduction" (stream) s)
+  (k/hook-chk! "reduced buffers" (and (h/tagged? from) (h/tagged? to)))
+  (k/tally! 7 (- from (l/tagged 0)))
+  (k/tally! 8 (- to (l/tagged 0)))
+  (k/tally! 9 n)
+  (k/tally! 10 dtype)
+  (k/tally! 11 op)
+  (count! 4)
+  0)
+
+;; A host with 128 devices, of which 3 and 127 have a direct link to device 0.
+(def- on-device-count ((n int)) -> i64 !ffi (ffi-write-i32 n 0 128) 0)
+(def- on-device ((d int) (i int)) -> i64 !ffi
+  (k/hook-chk! "device number" (and (>= i 0) (< i 128)))
+  (ffi-write-i32 d 0 i)
+  0)
+(def- on-uuid ((id int) (d int)) -> i64 !ffi
+  (k/w! id 0 (cond ((= d 127) 4720) ((= d 3) 12288) (t (+ d 1))))
+  (k/w! id 1 (cond ((= d 127) 4721) ((= d 3) 12289) (t 85)))
+  0)
+(def- on-link ((yes int) (attr int) (from int) (to int)) -> i64 !ffi
+  (k/hook-chk! "native atomics of a peer" (and (= attr 3) (= from 0) (> to 0)))
+  (ffi-write-i32 yes 0 (if (or (= to 127) (= to 3)) 1 0))
+  0)
+
+;; Puts the fake functions into the session and the libraries.
+(def- install! ((st int)) -> int !ffi
+  (let ((abort (ffi-callback on-abort ((cm c-ptr)) -> i32)))
+    (c/fields! st "RtState" ("is_cuda" 1) ("cu.loaded" 1) ("cu.stream" (h/make! (stream)))
+      ("cu.cuStreamSynchronize" (ffi-callback on-sync ((s c-ptr)) -> i32))
+      ("cu.cuMemcpyHtoDAsync_v2" (ffi-callback on-upload ((d u64) (p c-ptr) (n u64) (s c-ptr)) -> i32))
+      ("cu.cuMemcpyDtoHAsync_v2" (ffi-callback on-download ((p c-ptr) (d u64) (n u64) (s c-ptr)) -> i32))
+      ("cu.cuStreamCreate" (ffi-callback on-create ((out c-ptr) (flags u32)) -> i32))
+      ("cu.cuDeviceGetCount" (ffi-callback on-device-count ((n c-ptr)) -> i32))
+      ("cu.cuDeviceGet" (ffi-callback on-device ((d c-ptr) (i i32)) -> i32)))
+    (c/fields! (c/global "g_nccl") "RtNcclApi" ("loaded" 1) ("ncclCommAbort" abort)
+      ("ncclAllGather" (ffi-callback on-gather
+                                     ((from c-ptr) (to c-ptr) (n u64) (dtype i32) (cm c-ptr) (s c-ptr)) -> i32))
+      ("ncclAllReduce" (ffi-callback on-reduce
+                                     ((from c-ptr) (to c-ptr) (n u64) (dtype i32) (op i32) (cm c-ptr) (s c-ptr)) -> i32)))
+    (c/fields! (c/global "g_nccl_p2p") "RtNcclP2pApi" ("tried" 1) ("ncclCommAbort" abort))))
+
+;; Group 0 of world ranks, cleared, with a new communicator.
+(def- group! ((world i64) (rank i64) (owner int)) -> int !ffi
+  (let ((g (c/global "g_dist_groups")))
+    (ffi-memset g 0 (c/size "RtDistGroup"))
+    (c/fields! g "RtDistGroup" ("active" 1) ("is_nccl" 1) ("rank" rank) ("world_size" world)
+      ("nccl_comm" (h/make! (comm))) ("send_fd" -1) ("recv_fd" -1) ("owner" owner))))
+
+;; Whether an exchange may ask the stream if it is idle.
+(def- queries! ((yes bool)) -> int !ffi
+  (c/put! (c/global "g_nccl_p2p") "RtNcclP2pApi.cuStreamQuery"
+          (if yes (ffi-callback on-query ((s c-ptr)) -> i32) 0)))
+
+;; What a failed exchange of records leaves behind: the code, and whether the session is poisoned. The communicator is
+;; always aborted, and nothing may wait for the stream without a limit.
+(def- failed-exchange! ((st int) (what str) (r (list any)) (code str) (poisoned i64)) -> bool !ffi
+  (let ((g (c/global "g_dist_groups")))
+    (x/same! (cat what ": result and code") (list (nth 0 r) (nth 2 r)) (list nil code))
+    (x/same! (cat what ": message") (equal (nth 3 r) "untouched") nil)
+    (x/same! (cat what ": synchronized, aborted, poisoned")
+             (list (k/tally 1) (k/tally 2) (c/get st "RtState.poisoned") (c/get g "RtDistGroup.aborted")
+                   (c/get g "RtDistGroup.nccl_comm"))
+             (list 0 1 poisoned 1 0))))
+
+;; One exchange of kind on a new group, where uploads (5) or downloads (6) fail.
+(def- exchange! ((st int) (kind sym) (owner int) (fails i64) (code str) (poisoned i64)) -> bool !ffi
+  (let ((g (group! 2 0 owner)) (stage (k/address 12)))
+    (c/put! st "RtState.poisoned" 0)
+    (k/each (i '(1 2 5 6 13)) (k/tally! i (if (or (fx= i fails) (fx= i 13)) 1 0)))
+    (failed-exchange! st (cat (str kind) " exchange")
+      (l/with-reply 8
+        (lambda ((_reply int) (ec int) (msg int)) -> any
+          (case kind
+            ((one-shot) (os-allgather st g (k/zbuf (c/const "RT_OS_REC")) ec msg 256))
+            ((host)
+             (hr-allgather st g (c/fields! (c/new "RtHrChan") "RtHrChan" ("scratch" (scratch)) ("stage" stage))
+                           (c/new "RtHrRec") ec msg 256))
+            ((dma) (dma-allgather st g (scratch) stage (c/new "RtDmaRec") "DMA" ec msg 256))
+            (else (dma-allgather st g (scratch) stage (c/new "RtDmaCapRec") "DMA cap" ec msg 256)))))
+      code poisoned)
+    (k/tally! fails 0)
+    (k/tally! 13 0)
+    t))
+
+;; A gather of records whose download fails without a way to ask the stream proves nothing about the launch before it,
+;; so the session is lost.
+(def- check-lost-exchange ((st int)) -> bool !ffi
+  (c/fields! (c/global "g_osg") "g_osg" ("gstage" (k/address 12)) ("gscratch" (scratch)))
+  (exchange! st 'one-shot 0 6 "ERR_SESSION_POISONED" 1))
+
+;; The session survives when the stream says that it is idle, and before a launch nobody has to ask it.
+(def- check-exchanges ((st int)) -> bool !ffi
+  (k/tally! 3 0)
+  (queries! t)
+  (exchange! st 'host st 6 "ERR_DIST_NCCL" 0)
+  (exchange! st 'dma st 6 "ERR_DIST_NCCL" 0)
+  (exchange! st 'capture st 6 "ERR_DIST_NCCL" 0)
+  (queries! nil)
+  (exchange! st 'capture st 5 "ERR_DIST_NCCL" 0)
+  (exchange! st 'one-shot st 5 "ERR_CUDA" 0)
+  (x/want! ((k/tally 3) 3)))
+
+;; A tensor of n elements in n2 bytes at device address p in slot i, and its handle.
+(def- tensor! ((st int) (i i64) (dtype str) (n i64) (n2 i64) (p int)) -> int !ffi
+  (c/fields! (c/elem st "RtState.slots" i) "RtSlot" ("in_use" 1) ("is_cuda" 1) ("dtype" (c/const dtype)) ("numel" n)
+    ("nbytes" n2) ("dev_ptr" p) ("gen" 1))
+  (make-handle i 1))
+
+;; Sixteen ranks are too many for shared memory, so a slice and a whole buffer go to NCCL on a stream of their own.
+(def- check-fallback ((st int)) -> bool !ffi
+  (let ((from (tensor! st 1 "DT_BF16" 262144 524288 (l/tagged 65536)))
+        (to (tensor! st 2 "DT_BF16" 262144 524288 (l/tagged 2097152)))
+        (last (lambda () -> any (list (k/tally 7) (k/tally 8) (k/tally 9) (k/tally 10) (k/tally 11)))))
+    (c/put! st "RtState.poisoned" 0)
+    (group! 16 3 st)
+    (k/w! (c/thread-local "g_rt_reg_owner") 0 st)
+    (k/tally! 4 0)
+    (x/want! ((l/with-reply 8 (lambda ((_r int) (code int) (msg int)) -> any
+                                (all-reduce st 0 from to "sum" t 64 131072 0 0 code msg 256)))
+              '(t "untouched" "untouched" "untouched"))
+             ((k/tally 4) 1) ((last) (list 65664 2097280 131072 (c/const "ncclBfloat16") (c/const "ncclSum")))
+             ((l/with-reply 8 (lambda ((_r int) (code int) (msg int)) -> any
+                                (all-reduce st 0 from to "mean" nil 0 0 0 0 code msg 256)))
+              '(t "untouched" "untouched" "untouched"))
+             ((k/tally 4) 2) ((last) (list 65536 2097152 262144 (c/const "ncclBfloat16") (c/const "ncclAvg"))))))
+
+;; The wait before a launch, from the environment, as strtoll reads it.
+(def- check-launch-wait () -> bool !ffi
+  (let ((nm "ALIEN_ML_NCCL_LAUNCH_WAIT_MS"))
+    (k/each (row (list (list "-0" 0) (list "9223372036854775808" (k/imax)) (list "-5" 60000)))
+      (x/want! ((c-setenv nm (str (nth 0 row)) 1) 0))
+      (x/same! (cat "wait of " (str (nth 0 row))) (launch-wait) (nth 1 row)))
+    (x/want! ((c-unsetenv nm) 0))))
+
+;; Words of a line keep all their bytes: 299 digits still are the number 3, and 70,000 bytes are refused, but only for
+;; verbs that this dispatcher knows.
+(def- check-words ((st int)) -> bool !ffi
+  (let ((ask (lambda ((verb str) (group str)) -> any
+               (l/with-reply 256
+                 (lambda ((reply int) (code int) (msg int)) -> any
+                   (os-dispatch st verb (rc/argv (list "id" "0" "DIST_ONESHOT" group "0")) 5 reply 256 code msg 256)))))
+        (big (cat (s/repeat "1" 69990) "garbage")))
+    (x/want! ((ask "DIST_ONESHOT" (cat (s/repeat "0" 298) "3"))
+              '(-1 "untouched" "ERR_INVALID_ARG" "invalid or inactive pg_id 3"))
+             ((ask "DIST_ONESHOT" big)
+              '(-1 "untouched" "ERR_PARSE" "DIST_ONESHOT expects pg bytes|-1 [auto|host|p2p|multimem]"))
+             ((ask "DIST_OTHER_UNKNOWN" big) '(0 "untouched" "untouched" "untouched")))))
+
+;; Transfers of two tensors: one that is too big for its slot is reported before a stale one behind it.
+(def- check-transfer-order ((st int)) -> bool !ffi
+  (let* ((big (tensor! st 3 "DT_F32" 512 2048 (l/tagged 196608))) (small (tensor! st 4 "DT_F32" 128 512 (l/tagged 262144)))
+         (chan (c/global "g_dma")) (ready (c/const "RT_DMA_READY"))
+         (send (lambda ((op i64) (a1 i64) (first int)) -> any
+                 (let ((r (l/with-reply 8 (lambda ((_r int) (code int) (msg int)) -> any
+                                            (cp-transfer st op 0 0 a1 0 0 2 (k/i64s (list first 3735928559)) "CP" code msg
+                                                         256)))))
+                   (list (nth 0 r) (nth 2 r) (nth 3 r)))))
+         (too-big '(nil "ERR_INVALID_ARG" "CP: bad tensor slot 0")))
+    (group! 2 0 st)
+    (k/take-back! (c/get st "RtState.streams_state"))
+    (c/fields! st "RtState" ("streams_state" (c/new "RtCudaStreamsState")) ("has_user_streams" 1))
+    (ffi-memset chan 0 (c/size "RtDmaChan"))
+    (c/fields! chan "RtDmaChan" ("state" ready) ("cp_state" ready) ("gen" (l/u (c/global "g_dist_close_gen") 0)) ("st" st)
+      ("W" 2) ("cp_kv_stride" 1024) ("cp_dkv_stride" 1024) ("cp_dkv_job_gen" 1))
+    (k/w! (c/elem chan "RtDmaChan.cp_kv_gen" 0) 0 1)
+    (x/want! ((send 0 0 big) too-big) ((send 1 1 big) too-big) ((send 4 0 big) too-big))
+    (c/put! chan "RtDmaChan.rank" 1)
+    (x/want! ((send 3 1 big) too-big))
+    (c/put! chan "RtDmaChan.rank" 0)
+    (x/want! ((send 0 0 small) '(nil "ERR_STALE_HANDLE" "CP: bad tensor slot 1")))
+    (c/put! st "RtState.streams_state" 0)
+    (ffi-memset chan 0 (c/size "RtDmaChan"))
+    t))
+
+;; Peers among 128 devices, whose identities reach the leaf in two batches.
+(def- check-device-scan ((st int)) -> bool !ffi
+  (let ((all (k/zbuf (fx* 3 (c/size "RtDmaCapRec")))) (uuid (ffi-callback on-uuid ((id c-ptr) (d i32)) -> i32))
+        (link (ffi-callback on-link ((yes c-ptr) (attr i32) (from i32) (to i32)) -> i32)))
+    (c/fields! (c/item all "RtDmaCapRec" 1) "RtDmaCapRec" ("gpu_uuid_lo" 4720) ("gpu_uuid_hi" 4721))
+    (c/fields! (c/item all "RtDmaCapRec" 2) "RtDmaCapRec" ("gpu_uuid_lo" 12288) ("gpu_uuid_hi" 12289))
+    (x/want! ((scan-p2p st all 2 0 nil uuid link) 2) ((scan-p2p st all 2 0 t uuid link) (+ 2 (l/up 1 32)))
+             ((scan-p2p st all 3 0 nil uuid link) 6))))
+
+;; One session for all checks.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (k/scope
+    (c/load-facts! (nth 1 (sys-argv)))
+    (let ((st (c/new "RtState")) (stage (k/zbuf (stage-bytes))))
+      (k/tally! 12 stage)
+      (install! st)
+      (check-lost-exchange st)
+      (check-fallback st)
+      (check-launch-wait)
+      (check-words st)
+      (check-exchanges st)
+      (check-transfer-order st)
+      (check-device-scan st)))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS dist_runtime_driver")
+  0)

@@ -1,11 +1,11 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; Standalone CPU BF16 C-ABI differentials. Run from the repository root:
 ;;; build/alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/host_leaves/m18_rt_cpu_bf16_fs_test.aln
-;;; Exercise both the standalone object and the portable production wrappers.
+;;; Exercise both the standalone object and the portable production wrappers. The checks are pure Alien: see
+;;; tests/ml/runtime_leaves/cpu_bf16_drivers/bf16_cases.aln.
 
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
-(import valgrind_support :as vgs)
 (import str :as s)
 (import ml_ffi_test_helpers :only (all-entries-seen? check! find-tool))
 (import ml_ffi_str_pure_helpers :only (collect-elf-globals))
@@ -74,322 +74,48 @@
     (audit! obj fmt)
     obj))
 
-;; C sees the external ABI only. Round by comparing the discarded half against
-;; the midpoint rather than reproducing the implementation's integer bias.
-(def- abi-source () -> str
-  (string-join
-    (list
-      "#define _GNU_SOURCE"
-      "#undef NDEBUG"
-      "#include <sys/mman.h>"
-      "#include <unistd.h>"
-      "#include <assert.h>"
-      "#include <fenv.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#ifdef CHECK_WRAPPERS"
-      "#include \"rt_common.h\""
-      "#include \"rt_cpu_bf16.h\""
-      "#endif"
-      "typedef int64_t I;"
-      "typedef uint16_t H;"
-      "extern I bf16ffi_as_convert(const uint8_t *,I,uint8_t *,I,I,I,I);"
-      "extern I bf16ffi_as_transpose(const H *,H *,I,I);"
-      "extern I bf16ffi_as_pack(const uint8_t *,I,uint8_t *,I,I,I,I,I);"
-      "#define bf16ffi_as_convert(s,d,...) bf16ffi_as_convert((const uint8_t *)(s),sizeof src,(uint8_t *)(d),sizeof want-4*G,__VA_ARGS__)"
-      "#define bf16ffi_as_pack(s,d,...) bf16ffi_as_pack((const uint8_t *)(s),sizeof src,(uint8_t *)(d),sizeof want-4*G,__VA_ARGS__)"
-      "extern I bf16ffi_as_qk(const H *,const H *,float *,I,I,I,I,I,uint8_t *,I);"
-      "extern I bf16ffi_as_wv(const H *,const H *,float *,I,I,I,I,I,I,float *,I);"
-      "_Alignas(16) static uint8_t scratch[2080]; static uint8_t *buf=scratch+16;"
-      "static I qlen=2048, vlen=2048;"
-      "#define bf16ffi_as_qk(...) bf16ffi_as_qk(__VA_ARGS__,buf,qlen)"
-      "#define bf16ffi_as_wv(...) bf16ffi_as_wv(__VA_ARGS__,(float *)buf,vlen)"
-      "extern I bf16ffi_as_span(I,I,I);"
-      "#define COUNT(a) (int)(sizeof(a)/sizeof((a)[0]))"
-      "enum { G=9, CAP=32*268, SIZE=CAP+2*G };"
-      "static H got[SIZE], want[SIZE], a[CAP], b[CAP];"
-      "static float src[CAP], out[SIZE], ref[SIZE];"
-      "static void compare(const char *op, const void *x, const void *y, size_t bytes, int m, int n, I d) {"
-      "  if (!memcmp(x,y,bytes)) return;"
-      "  const unsigned char *p=x, *q=y;"
-      "  size_t i=0; while (i<bytes && p[i]==q[i]) ++i;"
-      "  fprintf(stderr, \"%s (%d,%d,%lld) byte %zu: got %02x expected %02x\\n\",op,m,n,(long long)d,i,p[i],q[i]);"
-      "  abort();"
-      "}"
-      "static H round_bits(uint32_t u) {"
-      "  H hi=u>>16, lo=(H)u;"
-      "  if ((u&0x7f800000)==0x7f800000 && (u&0x007fffff)) return hi|0x40;"
-      "  return hi+(lo>0x8000 || (lo==0x8000 && (hi&1)));"
-      "}"
-      "static H narrow(const float *x) { uint32_t u; memcpy(&u,x,4); return round_bits(u); }"
-      "static float widen(H h) { uint32_t u=(uint32_t)h<<16; float f; memcpy(&f,&u,4); return f; }"
-      "static void reset(void) { memset(got,0xa5,sizeof got); memcpy(want,got,sizeof got); }"
-      "static void conversions(void) {"
-      "  const H low[]={0,1,0x7fff,0x8000,0x8001,0xffff};"
-      "  for (int l=0;l<COUNT(low);l++) for (unsigned base=0;base<65536;base+=1024) {"
-      "    reset();"
-      "    for (unsigned i=0;i<1024;i++) {"
-      "      uint32_t u=((base+i)<<16)|low[l]; memcpy(src+i,&u,4); want[G+i]=round_bits(u);"
-      "    }"
-      "    assert(bf16ffi_as_convert(src,got+G,1,1024,1024)==0);"
-      "    compare(\"round\",got,want,sizeof got,base,low[l],0);"
-      "  }"
-      "}"
-      "static void layouts(void) {"
-      "  for (int i=0;i<CAP;i++) { uint32_t u=0x9e3779b9u*i; memcpy(src+i,&u,4); a[i]=(H)(i*7919+1); }"
-      "  for (int m=0;m<=32;m++) for (int n=0;n<=32;n++) {"
-      "    reset();"
-      "    for (int j=0;j<n;j++) for (int r=0;r<32;r++) want[G+j*32+r]=r<m?a[r*32+j]:0;"
-      "    assert(bf16ffi_as_transpose(a,got+G,m,n)==0);"
-      "    compare(\"transpose\",got,want,sizeof got,m,n,0);"
-      "#ifdef CHECK_WRAPPERS"
-      "    memset(got,0xa5,sizeof got); rt_hstu_transpose_bf16_tile32(a,got+G,m,n);"
-      "    compare(\"transpose wrapper\",got,want,sizeof got,m,n,0);"
-      "#endif"
-      "    for (int pitch=32;pitch<=37;pitch+=5) {"
-      "      reset();"
-      "      for (int i=0;i<m*pitch;i++) want[G+i]=i%pitch<n?narrow(src+i):0;"
-      "      assert(bf16ffi_as_convert(src,got+G,m,n,pitch)==0);"
-      "      compare(\"convert\",got,want,sizeof got,m,n,pitch);"
-      "#ifdef CHECK_WRAPPERS"
-      "      if (pitch==32) { memset(got,0xa5,sizeof got); rt_hstu_f32_to_bf16_tile32(src,got+G,m,n);"
-      "        compare(\"convert wrapper\",got,want,sizeof got,m,n,pitch); }"
-      "#endif"
-      "    }"
-      "  }"
-      "  const int ks[]={1,2,3,15,16,17,31,32,33};"
-      "  for (int n=1;n<=65;n++) for (int z=0;z<COUNT(ks);z++) {"
-      "    int k=ks[z], np=(n+31)/32, panel=64*((k+1)/2);"
-      "    for (int p=0;p<=np;p++) for (int end=p;end<=np;end++) {"
-      "      reset();"
-      "      /* Decode each destination lane independently, including dead rows and odd K. */"
-      "      for (int i=p*panel;i<end*panel;i++) {"
-      "        int row=i/panel*32+i%64/2, col=i%panel/64*2+i%2;"
-      "        want[G+i]=row<n && col<k?narrow(src+row*k+col):0;"
-      "      }"
-      "      assert(bf16ffi_as_pack(src,got+G,n,k,p,end)==0);"
-      "      compare(\"pack\",got,want,sizeof got,n,k,10*p+end);"
-      "#ifdef CHECK_WRAPPERS"
-      "      if (!p && end==np) { memset(got,0xa5,sizeof got); RtWpbPackJob job={src,got+G,n,k,np*panel*2};"
-      "        for (int tid=0;tid<3;tid++) rt_wpb_pack_task(&job,tid,3);"
-      "        compare(\"pack wrapper\",got,want,sizeof got,n,k,0); }"
-      "#endif"
-      "    }"
-      "  }"
-      "}") "\n"))
+;; Command that builds and runs a driver next to run_driver.aln, or compiles an Alien-S file for the host.
+(def- driver-argv ((args (list str))) -> (list str) (!fs-ro !exec)
+  (append (list (find-tool "alien-run") "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves"
+                "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/runtime_leaves/cuda_graph_drivers/run_driver.aln") args))
 
-;; Match scalar f32 rounding at each multiply and add, not a double-precision dot.
-;; Compare whole buffers to include prefix, unused rows, padding, and suffix guards.
-(def- attention-source () -> str
-  (string-join
-    (list
-      "static void seed(void) {"
-      "  for (int i=0;i<SIZE;i++) out[i]=(float)(2*(i%29)-27)*0.03125f;"
-      "  memcpy(ref,out,sizeof out);"
-      "}"
-      "static void qk(int m,int n,int d,int st,I diag) {"
-      "  seed();"
-      "  for (int r=0;r<m;r++) for (int j=0;j<32;j++) {"
-      "    float sum=0;"
-      "    if (j<n && (__int128)diag+r>j)"
-      "      for (int k=0;k<d;k++) sum+=widen(a[r*st+k])*widen(b[j*st+k]);"
-      "    ref[G+r*32+j]=sum;"
-      "  }"
-      "  assert(bf16ffi_as_qk(a,b,out+G,st,m,n,d,diag)==0);"
-      "  compare(\"qk\",out,ref,sizeof out,m,n,diag);"
-      "#ifdef CHECK_WRAPPERS"
-      "  memset(out+G,0x55,m*32*sizeof(float)); rt_hstu_qk_tile_causal_bf16(a,b,st,m,n,diag,d,out+G);"
-      "  compare(\"qk wrapper\",out,ref,sizeof out,m,n,diag);"
-      "#endif"
-      "}"
-      "static void wv(int m,int n,int d,int vs,int os,int zero) {"
-      "  seed();"
-      "  for (int r=0;r<m;r++) for (int k=0;k<d;k++) {"
-      "    float *y=ref+G+r*os+k, sum=zero?0.0f:*y;"
-      "    for (int j=0;j<n;j++) sum+=widen(a[r*32+j])*widen(b[j*vs+k]);"
-      "    *y=sum;"
-      "  }"
-      "  assert(bf16ffi_as_wv(a,b,out+G,vs,os,m,n,d,zero)==0);"
-      "  compare(zero?\"wv-init\":\"wv-add\",out,ref,sizeof out,m,n,d);"
-      "#ifdef CHECK_WRAPPERS"
-      "  for (int i=0;i<SIZE;i++) out[i]=(float)(2*(i%29)-27)*0.03125f;"
-      "  rt_hstu_wv_tile_accum_bf16(a,b,out+G,vs,os,m,n,d,zero);"
-      "  compare(\"wv wrapper\",out,ref,sizeof out,m,n,d);"
-      "#endif"
-      "}"
-      "static void attention(void) {"
-      "  /* Mixed signs and exponents make reassociated or widened sums observable. */"
-      "  for (unsigned i=0;i<CAP;i++) {"
-      "    uint32_t x=(i+1)*2654435761u, y=(i+5)*2246822519u;"
-      "    a[i]=(H)(0x3800|((x>>16)&0x87ff)); b[i]=(H)(0x3800|((y>>16)&0x87ff));"
-      "  }"
-      "  const int ds[]={0,1,2,3,7,8,15,16,17,31,32,33,63,64,65};"
-      "  for (int m=0;m<=32;m++) for (int n=0;n<=32;n++) {"
-      "    int d=ds[(m*7+n)%COUNT(ds)];"
-      "    qk(m,n,d,d+3,n-m/2); qk(m,n,d,d,INT64_MAX);"
-      "    wv(m,n,d,d+1,d+4,0); wv(m,n,d,d+3,d,1);"
-      "  }"
-      "  const int strips[]={127,128,129,132,256,260};"
-      "  for (int mode=0;mode<3;mode++) {"
-      "    buf=mode==2?NULL:scratch+16; qlen=2048-(mode==1); vlen=2048-(mode==1);"
-      "    for (int i=0;i<COUNT(strips);i++) {"
-      "      int d=strips[i]; memset(scratch,0xa5,sizeof scratch);"
-      "      qk(32,32,d,d+3,32);"
-      "      for (int h=0;h<2080;h++) if (mode || h<16 || h>=2064) assert(scratch[h]==0xa5);"
-      "      memset(scratch,0xa5,sizeof scratch);"
-      "      for (int z=0;z<2;z++) wv(32,32,d,d+1,d+4,z);"
-      "      for (int h=0;h<2080;h++) if (mode || h<16 || h>=2064) assert(scratch[h]==0xa5);"
-      "    }"
-      "  }"
-      "  buf=scratch+16;"
-      "  for (int diag=-32;diag<=33;diag++) qk(32,32,5,7,diag);"
-      "  qk(32,32,7,2,INT64_MIN); qk(7,13,33,0,5); qk(7,13,33,3,9);"
-      "  wv(9,13,17,0,0,1); wv(9,13,17,4,3,0);"
-      "  /* Arithmetic on a masked signaling NaN would raise invalid even if later zeroed. */"
-      "  b[0]=0x3f80; b[1]=0x7f81; a[0]=0x4000;"
-      "  assert(feclearexcept(FE_ALL_EXCEPT)==0);"
-      "  qk(1,2,1,1,1);"
-      "  assert(!fetestexcept(FE_INVALID));"
-      "  b[0]=0x7f80; qk(1,1,1,1,1); wv(1,1,1,1,1,1);"
-      "  b[0]=0x7fc1; qk(1,1,1,1,1); wv(1,1,1,1,1,0);"
-      "}") "\n"))
+;; Builds a driver of cpu_bf16_drivers/ and runs every case of bf16_cases.aln, alone or under Memcheck.
+(def- drive! ((tmp str) (name str) (tag str) (mode str) (cc (list str)) (rest (list str))) -> bool (!io !fs-ro !exec)
+  (let ((args (append (list tmp (cat "cpu_bf16_drivers/" name) tag mode (string-join cc "\n")) rest)))
+    (check! (cat name " " tag) (equal (checked (driver-argv args)) (cat "PASS " name)))))
 
-;; Widen before multiplying. Check the exact last representable span and its
-;; successor as well as overflow at the element, byte and strided offset levels.
-(def- guards-source () -> str
-  (string-join
-    (list
-      "static void spans(void) {"
-      "  const I v[]={INT64_MIN,-1,0,1,2,3,31,32,33,INT64_MAX/4,INT64_MAX/2-1,INT64_MAX/2,INT64_MAX/2+1,INT64_MAX};"
-      "  for (int i=0;i<COUNT(v);i++) for (int j=0;j<COUNT(v);j++) for (int k=0;k<COUNT(v);k++) {"
-      "    I st=v[i], rows=v[j], d=v[k], expected=-1;"
-      "    if (rows>0 && d>0 && (rows==1 || st>=0)) {"
-      "      __int128 bytes=2*((__int128)(rows-1)*st+d);"
-      "      if (bytes<=INT64_MAX) expected=(I)bytes;"
-      "    }"
-      "    assert(bf16ffi_as_span(st,rows,d)==expected);"
-      "  }"
-      "}"
-      "static void guards(void) {"
-      "  reset(); seed();"
-      "  H *h=got+G; float *f=out+G;"
-      "  assert(bf16ffi_as_convert(NULL,h,1,1,1)==-1);"
-      "  assert(bf16ffi_as_convert(src,NULL,1,1,1)==-1);"
-      "  assert(bf16ffi_as_convert(src,h,1,2,1)==-1);"
-      "  assert(bf16ffi_as_convert(src,h,1,0,0)==-1);"
-      "  assert(bf16ffi_as_convert(src,h,-1,1,1)==-1);"
-      "  assert(bf16ffi_as_convert(src,h,1,-1,1)==-1);"
-      "  assert(bf16ffi_as_convert(src,h,INT64_MAX/4+1,1,1)==-1);"
-      "  assert(bf16ffi_as_pack(NULL,h,1,1,0,1)==-1);"
-      "  assert(bf16ffi_as_pack(src,NULL,1,1,0,1)==-1);"
-      "  assert(bf16ffi_as_pack(src,h,0,1,0,0)==-1);"
-      "  assert(bf16ffi_as_pack(src,h,1,0,0,1)==-1);"
-      "  assert(bf16ffi_as_pack(src,h,1,1,-1,1)==-1);"
-      "  assert(bf16ffi_as_pack(src,h,1,1,1,0)==-1);"
-      "  assert(bf16ffi_as_pack(src,h,32,1,0,2)==-1);"
-      "  assert(bf16ffi_as_pack(src,h,INT64_MAX,1,0,1)==-1);"
-      "  assert(bf16ffi_as_pack(src,h,1,INT64_MAX/64+1,0,1)==-1);"
-      "  assert(bf16ffi_as_transpose(NULL,h,1,1)==-1);"
-      "  assert(bf16ffi_as_transpose(a,NULL,1,1)==-1);"
-      "  const I bad[]={-1,33,INT64_MIN,INT64_MAX};"
-      "  for (int i=0;i<COUNT(bad);i++) for (int axis=0;axis<2;axis++) {"
-      "    I m=axis?bad[i]:1, n=axis?1:bad[i];"
-      "    assert(bf16ffi_as_transpose(a,h,m,n)==-1);"
-      "    assert(bf16ffi_as_qk(a,b,f,1,m,n,1,1)==-1);"
-      "    assert(bf16ffi_as_wv(a,b,f,1,1,m,n,1,1)==-1);"
-      "  }"
-      "  for (int i=0;i<3;i++) {"
-      "    assert(bf16ffi_as_qk(i==0?NULL:a,i==1?NULL:b,i==2?NULL:f,1,1,1,1,1)==-1);"
-      "    assert(bf16ffi_as_wv(i==0?NULL:a,i==1?NULL:b,i==2?NULL:f,1,1,1,1,1,1)==-1);"
-      "  }"
-      "  assert(bf16ffi_as_qk(a,b,f,1,1,1,-1,1)==-1);"
-      "  assert(bf16ffi_as_wv(a,b,f,1,1,1,1,-1,1)==-1);"
-      "  const I strides[]={-1,INT64_MAX};"
-      "  for (int i=0;i<COUNT(strides);i++) {"
-      "    I st=strides[i];"
-      "    assert(bf16ffi_as_qk(a,b,f,st,2,1,1,1)==-1);"
-      "    assert(bf16ffi_as_qk(a,b,f,st,1,2,1,2)==-1);"
-      "    assert(bf16ffi_as_wv(a,b,f,st,1,1,2,1,1)==-1);"
-      "    assert(bf16ffi_as_wv(a,b,f,1,st,2,1,1,1)==-1);"
-      "  }"
-      "  assert(bf16ffi_as_wv(a,b,f,1,INT64_MAX/4,2,1,1,1)==-1);"
-      "  compare(\"invalid bf16 write\",got,want,sizeof got,0,0,0);"
-      "  compare(\"invalid f32 write\",out,ref,sizeof out,0,0,0);"
-      "}"
-      "/* End each read-only source at a guard page to catch even one extra lane. */"
-      "static void tails(void) {"
-      "  long pg=sysconf(_SC_PAGESIZE); assert(pg>=4096);"
-      "  char *mem=mmap(NULL,6*pg,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);"
-      "  assert(mem!=MAP_FAILED);"
-      "  for (int i=0;i<6;i+=2) assert(mprotect(mem+i*pg,pg,PROT_READ|PROT_WRITE)==0);"
-      "  float *x=(float *)(mem+pg-3*sizeof(float));"
-      "  H *u=(H *)(mem+3*pg-33*sizeof(H)), *v=(H *)(mem+5*pg-3*sizeof(H));"
-      "  for (int i=0;i<3;i++) { x[i]=(float)(i+1); v[i]=0x4000; }"
-      "  for (int i=0;i<33;i++) u[i]=0x3f80;"
-      "  for (int i=0;i<6;i+=2) assert(mprotect(mem+i*pg,pg,PROT_READ)==0);"
-      "  const uint8_t *sx=(const uint8_t *)x; uint8_t *dx=(uint8_t *)(got+G);"
-      "  assert((bf16ffi_as_convert)(sx,11,dx,64,1,3,32)==-1);"
-      "  assert((bf16ffi_as_convert)(sx,12,dx,63,1,3,32)==-1);"
-      "  assert((bf16ffi_as_convert)(sx,12,dx,64,1,3,32)==0 && got[G+2]==0x4040 && got[G+3]==0);"
-      "  assert((bf16ffi_as_pack)(sx,11,dx,256,1,3,0,1)==-1);"
-      "  assert((bf16ffi_as_pack)(sx,12,dx,255,1,3,0,1)==-1);"
-      "  assert((bf16ffi_as_pack)(sx,12,dx,256,1,3,0,1)==0 && got[G+64]==0x4040 && got[G+65]==0);"
-      "  assert(bf16ffi_as_transpose(u,got+G,2,1)==0 && got[G+1]==0x3f80);"
-      "  assert(bf16ffi_as_qk(u,v,out+G,3,1,1,3,1)==0 && out[G]==6);"
-      "  assert(bf16ffi_as_wv(u,v,out+G,3,5,2,1,3,1)==0 && out[G+7]==2);"
-      "  /* Overlap input rows so the final SIMD strip ends at the guard. */"
-      "  H *p=(H *)(mem+3*pg)-260-31;"
-      "  assert(bf16ffi_as_qk(p,p,out+G,1,32,32,260,32)==0);"
-      "  assert(bf16ffi_as_wv(p,p,out+G,1,260,8,32,260,1)==0);"
-      "  assert(munmap(mem,6*pg)==0);"
-      "}"
-      "int main(void) {"
-      "  spans(); guards(); tails(); conversions(); layouts(); attention();"
-      "  puts(\"BF16_ABI_OK\"); return 0;"
-      "}") "\n"))
-
-;; Build the real batch selector and link the live header without any prebuilt runtime.
-(def- wrappers! ((tmp str) (cc (list str)) (src str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((dir (sh/path-join tmp "batch")) (_mk (sh/mkdir-p dir))
-         (obj (sh/path-join dir "rt_cpu_bf16_leaves.o")) (bin (sh/path-join tmp "wrappers"))
-         (out (checked (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                             "--batch-w2" "w9a" "--out-dir" dir "--alien" (find-tool "alien")
-                             "--compiler" (find-tool "alien-compiler") "--verifier" (find-tool "alien-ir-verify")))))
+;; Links the live header with the leaves of the real batch selector, without any prebuilt runtime. UBSan instruments the
+;; functions of the header, and Memcheck also sees what the leaves do for them.
+(def- wrappers! ((tmp str) (cc (list str)) (ub-cc (list str)) (reference str) (vg bool)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join tmp "batch")) (_mk (sh/mkdir-p dir)) (obj (sh/path-join dir "rt_cpu_bf16_leaves.o"))
+         (batch (lambda ((name str)) -> str
+                  (checked (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                 "--batch-w2" name "--out-dir" dir "--alien" (find-tool "alien")
+                                 "--compiler" (find-tool "alien-compiler") "--verifier" (find-tool "alien-ir-verify")))))
+         (out (batch "w9a"))
+         ;; The AArch64 narrow loop calls the shared single-value conversion ABI.
+         (_common (batch "common"))
+         (flags (list "-std=c11" "-O2" "-ffp-contract=off" "-Iext/ml" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                      "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-Wno-unused-function" "-Werror" "-include" "rt_common.h"
+                      "-include" "rt_cpu_bf16.h"))
+         (link (list "--link" reference obj (sh/path-join dir "rt_cpu_bf16_ffi_leaves.o")
+                     (sh/path-join dir "rt_common_leaves.o"))))
     (check! "missing CPU BF16 batch flag" (s/contains out "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES"))
-    ;; The AArch64 narrow loop calls the shared single-value conversion ABI.
-    (checked (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                   "--batch-w2" "common" "--out-dir" dir "--alien" (find-tool "alien")
-                   "--compiler" (find-tool "alien-compiler") "--verifier" (find-tool "alien-ir-verify")))
     (check! "batch FP mode" (s/ends-with (s/trim (read-file (cat obj ".sha256"))) ":fp-simd"))
-    (checked (append (append cc (list "-std=c11" "-O2" "-ffp-contract=off" "-Iext/ml" "-DCHECK_WRAPPERS"
-                           "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-ffunction-sections"
-                           "-fdata-sections" "-Wno-unused-function" "-Werror" "-o" bin src obj
-                           (sh/path-join dir "rt_cpu_bf16_ffi_leaves.o") (sh/path-join dir "rt_common_leaves.o")
-                           "-lm" "-pthread"))
-                     (if (equal (checked (list "uname" "-s")) "Darwin") (list "-Wl,-dead_strip") (list "-Wl,--gc-sections"))))
-    (check! "production wrappers" (equal (checked (list bin)) "BF16_ABI_OK"))))
+    (drive! tmp "bf16_wrappers_driver" "native" "run" cc (append flags link))
+    (drive! tmp "bf16_wrappers_driver" "ubsan" "run" ub-cc (append flags (ch/ubsan-trap-flags) link))
+    (if vg (drive! tmp "bf16_wrappers_driver" "memcheck" "memcheck" cc (append flags link)) t)))
 
-;; Instrument the caller separately. Memcheck also sees accesses by the native object.
+;; Runs the cases on the standalone object, then on the batch and the functions of the header.
 (def- differential! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((cc (ch/cc-command))
-         (ub-cc (ch/ubsan-cc-command))
-         (vg (sh/which "valgrind"))
-         (src (sh/path-join tmp "oracle.c")) (bin (sh/path-join tmp "oracle"))
-         (san (sh/path-join tmp "oracle-san"))
-         (flags (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-ffp-contract=off" src obj "-lm")))
-    (check! "C compiler required for the BF16 ABI differential" (pairp cc))
-    (check! "cannot write oracle" (write-file src (cat (abi-source) "\n" (attention-source) "\n" (guards-source) "\n")))
-    (checked (append (append cc (list "-fstack-protector-all" "-D_FORTIFY_SOURCE=2" "-o" bin)) flags))
-    (check! "native ABI marker" (equal (checked (list bin)) "BF16_ABI_OK"))
-    (wrappers! tmp cc src)
-    (checked (append ub-cc (ch/ubsan-trap-flags) (list "-o" san) flags))
-    (check! "UBSan ABI marker" (equal (checked (list san)) "BF16_ABI_OK"))
-    (if (stringp vg)
-      (check! "Memcheck ABI marker" (equal (checked (vgs/valgrind-argv (str vg) tmp
-                                                      (list "--error-exitcode=99" "--leak-check=full" bin))) "BF16_ABI_OK"))
-      (print "[SKIP] Memcheck: valgrind not found"))
+  (let* ((cc (ch/cc-command)) (vg (stringp (sh/which "valgrind"))) (reference (sh/path-join tmp "bf16_reference.o"))
+         (link (list "--link" obj reference)))
+    (check! "C compiler required to link the BF16 drivers" (pairp cc))
+    (checked (driver-argv (list "object" "tests/ml/runtime_leaves/cpu_bf16_drivers/bf16_reference.als" reference
+                                "--allow-fp-simd")))
+    (drive! tmp "bf16_leaves_driver" "native" "run" cc link)
+    (wrappers! tmp cc (ch/ubsan-cc-command) reference vg)
+    (if vg (drive! tmp "bf16_leaves_driver" "memcheck" "memcheck" cc link) (print "[SKIP] Memcheck: valgrind not found"))
     t))
 
 ;; Cross-compile the supported objects but only link and execute the host ABI.

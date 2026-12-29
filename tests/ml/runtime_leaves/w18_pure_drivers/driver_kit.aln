@@ -5,7 +5,7 @@
 ;;; an error under Valgrind too. zbuf gives zeros, for inputs only.
 
 (module w18_pure_drivers.driver_kit
-  (export chk! checks hook-chk! tally tally! size claiming given take-back! buf zbuf dirty i64s u32s i32s f32s f64s
+  (export chk! checks hook-chk! tally tally! address size claiming given take-back! buf zbuf dirty i64s u32s i32s f32s f64s
           bytes-of cstr scope live-blocks drop-to each each-of times count-up listing size-of low32 low8
           signed32 w w! f64! f32! wfx w32 w32! i32-at same-words? same-bytes? filled? fill-byte! copy!
           cstr-at imin imax u64max two31 two32 seed64! next64 next-i64 below64 fill64! seed32! next32
@@ -16,8 +16,8 @@
   (extern-c c-free "free" ((p c-ptr)) -> void)
   (extern-c c-write "write" ((fd i32) (s c-str) (n u64)) -> i64)
   (extern-c c-exit "_exit" ((status i32)) -> void)
-  (extern-c k-tally "kit_tally" ((i i64) (n i64)) -> i64)
-  (extern-c k-tally-set "kit_tally_set" ((i i64) (v i64)) -> i64)
+  (extern-c k-tally "kit_tally" ((i i64) (n i64)) -> u64)
+  (extern-c k-tally-set "kit_tally_set" ((i i64) (v u64)) -> i64)
   (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
   (extern-c k-checks "kit_checks" ((n i64)) -> i64)
   (extern-c k-seed64 "kit_seed64" ((v u64)) -> i64)
@@ -43,11 +43,15 @@
     (k-checks 1)
     (if ok t (progn (c-write 2 (cat "driver check failed in a callback: " msg "\n") (fx+ (len msg) 36)) (c-exit 97) nil)))
 
-  ;; Tally i, a number that callbacks from C can reach too.
-  (def tally ((i i64)) -> int !ffi (k-tally i 0))
+  ;; Tally i, a number with a sign that callbacks from C can reach too.
+  (def tally ((i i64)) -> int !ffi
+    (let ((v (k-tally i 0))) (if (< v 9223372036854775808) v (- v 18446744073709551616))))
 
-  ;; Sets tally i to v and returns v.
-  (def tally! ((i i64) (v int)) -> int !ffi (progn (k-tally-set i v) v))
+  ;; Tally i without a sign, for an address, which may have a tag in its top byte.
+  (def address ((i i64)) -> int !ffi (k-tally i 0))
+
+  ;; Sets tally i to v, a number with a sign or an address, and returns v.
+  (def tally! ((i i64) (v int)) -> int !ffi (progn (k-tally-set i (if (< v 0) (+ v 18446744073709551616) v)) v))
 
   ;; How many checks have run.
   (def checks () -> i64 !ffi (k-checks 0))

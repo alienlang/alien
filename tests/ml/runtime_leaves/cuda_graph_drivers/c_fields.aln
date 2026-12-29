@@ -5,7 +5,7 @@
 (module cuda_graph_drivers.c_fields
   (import str :as s)
   (import w18_pure_drivers.driver_kit :as k)
-  (export load-facts! const wide-const size new item addr elem get put! fields! put-all! global)
+  (export load-facts! const wide-const size new item addr elem get put! fields! put-all! global thread-local)
 
   (extern-c c-strstr "strstr" ((text c-ptr) (what c-str)) -> c-ptr)
   (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
@@ -17,7 +17,7 @@
 
   ;; Number i, 1 or 2, on the line of the fact nm.
   (def- number ((nm str) (i i64)) -> int !ffi
-    (let ((p (c-strstr (k/tally 63) (cat "\n" nm " "))))
+    (let ((p (c-strstr (k/address 63) (cat "\n" nm " "))))
       (if (= p 0) (error (cat "c_fields: no fact " nm))
         (s/parse-int-strict (nth i (s/split-ws (ffi-read-str (+ p 1) (- (c-strstr (+ p 1) "\n") p 1))))))))
   (def- fact ((nm str) (i i64)) -> i64 !ffi
@@ -76,4 +76,7 @@
   (def global ((nm str)) -> int !ffi
     (let* ((self (c-dlopen 0 2)) (p (if (= self 0) 0 (c-dlsym self (cat "c_" nm)))))
       (k/chk! (cat "the program exports c_" nm) (and (not (= p 0)) (fx= (c-dlclose self) 0)))
-      p)))
+      p))
+
+  ;; Address of the calling thread's copy of the thread-local variable nm, which the program exports in the same way.
+  (def thread-local ((nm str)) -> int !ffi (global nm)))

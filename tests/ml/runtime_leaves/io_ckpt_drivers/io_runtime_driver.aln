@@ -1,0 +1,181 @@
+;;; Drives static functions of the bulk transfer, transformer and expert headers in the real runtime, against the fake
+;;; CUDA of deferred_cuda.aln: whole files, batches for tensors on both sides, a batch copy that falls back and then
+;;; fails, and verbs whose handles are checked before their numbers.
+;;; C types: RtState RtSlot RtDistGroup RtBulkBatch RtBulkEntry
+;;; C fields: RtState is_cuda is_inproc cu.loaded cu.stream cu.cuMemcpyHtoDAsync_v2 cu.cuMemcpyHtoD_v2 poisoned slots[0]
+;;; C fields: RtState cu.cuMemcpyDtoHAsync_v2 cu.cuEventCreate cu.cuEventDestroy_v2 cu.cuEventRecord cu.xform_mod
+;;; C fields: RtState cu.cuEventSynchronize cu.cuStreamSynchronize cu.cuMemsetD32Async streams_state
+;;; C fields: RtSlot in_use is_cuda dtype numel nbytes dev_ptr host_ptr gen
+;;; C fields: RtBulkStage probed alloc release copy_batch ptr
+;;; C fields: RtBulkBatch entries[0] count size
+;;; C fields: RtBulkEntry slot dev_ptr handle numel off bytes dt flags
+;;; C fields: RtNcclP2pApi tried p2p_ok ncclCommAbort
+;;; C fields: RtDistGroup active is_nccl world_size nccl_comm aborted
+;;; C constants: DT_F32 DT_I32 RT_BULK_INLINE
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+(import cuda_graph_drivers.runtime_calls :as rc)
+(import dist_suite_drivers.fake_handles :as h)
+(import dist_suite_drivers.leaf_kit :as l)
+(import io_ckpt_drivers.deferred_cuda :as cu)
+
+(extern-c c-tmpfile "tmpfile" () -> c-ptr)
+(extern-c c-fileno "fileno" ((f c-ptr)) -> i32)
+(extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
+(extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c write-all "c_rt_write_file_all" ((fd i32) (p c-ptr) (n u64)) -> bool)
+(extern-c read-exact "c_rt_read_fd_exact" ((fd i32) (p c-ptr) (n u64)) -> bool)
+(extern-c upload-file "c_rt_cuda_upload_from_fd" ((st c-ptr) (d u64) (n u64) (fd i32) (err c-ptr)) -> bool)
+(extern-c download-file "c_rt_cuda_download_to_fd" ((st c-ptr) (d u64) (n u64) (fd i32)) -> bool)
+(extern-c bulk-copy "c_rt_bulk_copy"
+  ((st c-ptr) (batch c-ptr) (buf c-ptr) (upload bool) (pinned bool) (into bool)) -> c-ptr)
+(extern-c moe-dispatch "c_rt_cuda_moe_try_dispatch"
+  ((st c-ptr) (verb c-str) (words c-ptr) (n i32) (reply c-ptr) (rn u64) (code c-ptr) (msg c-ptr) (mn u64)) -> i32)
+(extern-c xf-dispatch "c_rt_cuda_xform_try_dispatch"
+  ((st c-ptr) (verb c-str) (words c-ptr) (n i32) (reply c-ptr) (rn u64) (code c-ptr) (msg c-ptr) (mn u64)) -> i32)
+
+(def- mib32 () -> i64 33554432)
+
+;; A host address that has the tag of device addresses already keeps it once, and keeps every bit in a tally.
+(def- check-tags () -> bool !ffi
+  (let ((p (l/tagged 65536)))
+    (x/want! ((cu/device 65536) p) ((cu/device p) p) ((k/tally! 12 p) p) ((k/address 12) p))))
+
+;; An upload of 32 MiB goes through one pinned block of that size. A download of 64 MiB and 4 bytes needs two halves and
+;; a last wait for the 4 bytes, without which the file gets poison.
+(def- check-files ((st int)) -> bool !ffi
+  (k/scope
+    (let* ((n (mib32)) (more (fx+ (fx* 2 n) 4)) (dev (k/zbuf more)) (data (k/zbuf n)) (back (k/dirty more 90))
+           (in (c-tmpfile)) (out (c-tmpfile)) (err (k/zbuf 1)))
+      (k/chk! "two temporary files" (and (not (= in 0)) (not (= out 0))))
+      (k/times (page 0 8192) (ffi-write-u8 data (fx* 4096 page) (fxxor (fxand page 255) 90)))
+      (ffi-write-u8 data (fx- n 1) 60)
+      (x/want! ((write-all (c-fileno in) data n) t) ((c-lseek (c-fileno in) 0 0) 0)
+               ((upload-file st (cu/device dev) n (c-fileno in) err) t) ((ffi-read-u8 err 0) 0)
+               ((>= (cu/pinned-bytes) n) t) ((k/same-bytes? dev data n) t))
+      (ffi-write-u8 dev (fx- more 4) 222)
+      (ffi-write-u8 dev (fx- more 3) 173)
+      (ffi-write-u8 dev (fx- more 2) 190)
+      (ffi-write-u8 dev (fx- more 1) 239)
+      (x/want! ((download-file st (cu/device dev) more (c-fileno out)) t) ((c-lseek (c-fileno out) 0 1) more)
+               ((c-lseek (c-fileno out) 0 0) 0) ((read-exact (c-fileno out) back more) t) ((k/same-bytes? back dev more) t)
+               ((c-fclose in) 0) ((c-fclose out) 0)))))
+
+;; Makes slot i of the session a tensor of 16 bytes, on the device or, with a host address, in host memory. Returns it.
+(def- tensor! ((st int) (i i64) (device int) (host int)) -> int !ffi
+  (let ((s (c/elem st "RtState.slots" i)))
+    (ffi-memset s 0 (c/size "RtSlot"))
+    (c/fields! s "RtSlot" ("is_cuda" (if (= device 0) 0 1)) ("dev_ptr" device) ("host_ptr" host) ("nbytes" 16))))
+
+;; Entry i of a batch: 16 bytes for the tensor in slot, at the offset 16 i of the message.
+(def- entry! ((batch int) (i i64) (slot int)) -> int !ffi
+  (let ((d (c/get slot "RtSlot.dev_ptr")))
+    (c/fields! (c/elem batch "RtBulkBatch.entries" i) "RtBulkEntry" ("slot" slot) ("dev_ptr" d) ("handle" (fx+ i 1))
+      ("numel" 4) ("off" (fx* 16 i)) ("bytes" 16) ("dt" (c/const "DT_F32")) ("flags" (if (= d 0) 0 1)))))
+
+;; A batch of two entries for the tensors a and b in a message of n bytes.
+(def- batch-of ((a int) (b int) (n i64)) -> int !ffi
+  (let ((batch (c/fields! (c/new "RtBulkBatch") "RtBulkBatch" ("count" 2) ("size" n))))
+    (entry! batch 0 a)
+    (entry! batch 1 b)
+    batch))
+
+;; Uploads a batch from the pinned block. Gives "" or the message of the error.
+(def- upload! ((st int) (batch int) (into bool)) -> str !ffi
+  (let ((err (bulk-copy st batch (cu/pinned) t t into))) (if (= err 0) "" (k/cstr-at err 128))))
+
+;; A tensor in host memory and one on the device in the same batch: one copy on the stream, and one wait.
+(def- check-mixed-batch ((st int)) -> bool !ffi
+  (let* ((near (k/zbuf 16)) (far (k/zbuf 16))
+         (batch (batch-of (tensor! st 2 0 near) (tensor! st 3 (cu/device far) 0) 32))
+         (async (cu/uploads)) (direct (cu/direct-uploads)) (waits (cu/waits)))
+    (ffi-memset (cu/pinned) 66 32)
+    (x/want! ((upload! st batch nil) "") ((- (cu/uploads) async) 1) ((- (cu/direct-uploads) direct) 0)
+             ((- (cu/waits) waits) 1) ((k/filled? near 66 0 16) t) ((k/filled? far 66 0 16) t))))
+
+;; A batch copy that the driver refuses becomes one copy per tensor. When the second fails, both run again, and the
+;; session survives. When the retry fails too, the first tensor may be half new, so the session is lost.
+(def- check-batch-fallback ((st int)) -> bool !ffi
+  (let* ((one (k/zbuf 16)) (two (k/zbuf 16)) (area (c/global "rt_bulk_stage"))
+         (batch (batch-of (tensor! st 4 (cu/device one) 0) (tensor! st 5 (cu/device two) 0)
+                          (fx+ (c/const "RT_BULK_INLINE") 64)))
+         (async (cu/uploads)))
+    (ffi-memset (cu/pinned) 91 16)
+    (ffi-memset (+ (cu/pinned) 16) 108 16)
+    (cu/install-batch!)
+    (cu/fail-uploads! (+ async 2) 0)
+    (x/want! ((upload! st batch t) "") ((c/get st "RtState.poisoned") 0) ((c/get area "RtBulkStage.copy_batch") 0)
+             ((cu/batches) 1) ((- (cu/uploads) async) 4) ((k/filled? one 91 0 16) t) ((k/filled? two 108 0 16) t))
+    (ffi-memset one 0 16)
+    (ffi-memset two 0 16)
+    (cu/install-batch!)
+    (cu/fail-uploads! (+ async 6) (+ async 7))
+    (x/want! ((upload! st batch t) "ERR_SESSION_POISONED bulk copy failed") ((c/get st "RtState.poisoned") 1)
+             ((k/filled? one 91 0 16) t) ((k/filled? two 0 0 16) t))
+    (cu/fail-uploads! 0 0)
+    (c/put! st "RtState.poisoned" 0)
+    t))
+
+;; Result, reply, code and message of the words behind "V1 1", sent to the experts or to the transformer.
+(def- ask ((st int) (moe bool) (words (list str))) -> (list any) !ffi
+  (let ((argv (rc/argv (append '("V1" "1") words))) (n (fx+ 2 (len words))) (verb (car words)))
+    (l/with-reply 64
+      (lambda ((reply int) (code int) (msg int)) -> any
+        (if moe (moe-dispatch st verb argv n reply 64 code msg 256) (xf-dispatch st verb argv n reply 64 code msg 256))))))
+
+;; An expert request with a bad end still tells its peers, although its first numbers have 33 digits.
+(def- check-experts ((st int)) -> bool !ffi
+  (let* ((group (c/item (c/global "g_dist_groups") "RtDistGroup" 1)) (waits (cu/waits)) (zeros (s/repeat "0" 32))
+         (nm "ALIEN_ML_DIST_REJECT_TOGETHER"))
+    (x/want! ((c-setenv nm "0" 1) 0))
+    (ffi-memset group 0 (c/size "RtDistGroup"))
+    (c/fields! group "RtDistGroup" ("active" 1) ("is_nccl" 1) ("world_size" 4)
+      ("nccl_comm" (h/make! (cu/comm))))
+    (let ((r (ask st t (list "MOE_EP_FORWARD" (cat zeros "1") (cat zeros "7") "bad"))))
+      (x/want! ((list (nth 0 r) (nth 2 r)) '(-1 "ERR_PARSE")) ((equal (nth 3 r) "untouched") nil)))
+    (x/want! ((cu/aborts) 1) ((c/get group "RtDistGroup.aborted") 1) ((c/get group "RtDistGroup.nccl_comm") 0)
+             ((- (cu/waits) waits) 1) ((c-unsetenv nm) 0))
+    (ffi-memset group 0 (c/size "RtDistGroup"))
+    t))
+
+;; A stale handle is reported before a number that is none, whatever the length of the number. A good handle with a
+;; number of 1,600 digits works.
+(def- check-verbs ((st int)) -> bool !ffi
+  (let ((long (cat (s/repeat "0" 1599) "7")) (no "999999") (pos (k/zbuf 4)))
+    (k/each (words (list (list "XFORM_CAST" no no "not_num") (list "XFORM_CAST" no "bogus_tok" "4")
+                         (list "XFORM_ZERO" no "not_num") (list "XFORM_POS_SET" no "not_num")
+                         (list "XFORM_POS_ADVANCE" no "not_num")
+                         (list "XFORM_RMSNORM_FWD" no no no "0" "not_num" "16" "0.01")
+                         (list "XFORM_GRAD_SUMSQ" no "not_num" no) (list "XFORM_CAST" no no long)
+                         (list "XFORM_POS_SET" no long) (list "XFORM_RMSNORM_FWD" no no no "0" long "16" "0.01")
+                         (list "XFORM_GRAD_SUMSQ" no long no)))
+      (let ((r (ask st nil words)))
+        (x/same! (cat "refusal of " (str (car words))) (list (nth 0 r) (nth 2 r)) '(-1 "ERR_INVALID_ARG"))
+        (k/chk! "a message" (not (equal (nth 3 r) "untouched")))))
+    (c/put! st "RtState.cu.xform_mod" (l/tagged 65536))
+    (c/fields! (tensor! st 1 (cu/device pos) 0) "RtSlot" ("in_use" 1) ("gen" 1) ("dtype" (c/const "DT_I32")) ("numel" 1)
+      ("nbytes" 4))
+    (x/want! ((nth 0 (ask st nil (list "XFORM_POS_SET" "32769" long))) 1) ((ffi-read-u32 pos 0) 7))))
+
+;; One session for all checks.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (k/scope
+    (c/load-facts! (nth 1 (sys-argv)))
+    (let ((st (c/new "RtState")))
+      (cu/install! st)
+      (check-tags)
+      (check-files st)
+      (check-mixed-batch st)
+      (check-batch-fallback st)
+      (check-experts st)
+      (check-verbs st)
+      (cu/release-pinned!)))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS io_runtime_driver")
+  0)

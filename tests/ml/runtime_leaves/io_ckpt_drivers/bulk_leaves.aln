@@ -1,0 +1,64 @@
+;;; Oracles for the 6 leaves of rt_w8e_io_ckpt_leaves_b.aln behind ext/ml/rt_bulk_io.h: named upload buffers, batches of
+;;; tensors in one message, and their answers.
+
+(module io_ckpt_drivers.bulk_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import dist_suite_drivers.leaf_kit :as l)
+  (import io_ckpt_drivers.slots :as t)
+  (export check check-lengths probe fuzz)
+
+  (extern-c buffer-op "w8e_bio_ulbuf_op"
+    ((buffers c-ptr) (bn i64) (io c-ptr) (io-n i64) (name c-ptr) (nn i64)) -> i64)
+  (extern-c bulk-parse "w8e_bio_parse_args"
+    ((text c-ptr) (tn i64) (spans c-ptr) (sn i64) (io c-ptr) (io-n i64)) -> i64)
+  (extern-c bulk-resolve "w8e_bio_resolve_slots"
+    ((slots c-ptr) (sn i64) (handles c-ptr) (hn i64) (out c-ptr) (on i64) (io c-ptr) (io-n i64)) -> i64)
+  (extern-c format "w8e_bio_fmt_misc" ((op i64) (a i64) (b i64) (c i64) (d i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c direct-plan "w8e_bio_cg_direct_plan"
+    ((in c-ptr) (in-n i64) (n i64) (meta c-ptr) (mn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c state-op "w8e_bio_state_op"
+    ((slots c-ptr) (sn i64) (handles c-ptr) (hn i64) (io c-ptr) (io-n i64)) -> i64)
+
+  ;; Every leaf but the last at the values that count.
+  (def check ((slots int)) -> bool !ffi
+    (let* ((buffers (k/zbuf 3328)) (name (l/out 40)) (args (l/line '("128" "7" "@42"))) (spans (l/line-spans args))
+           (io (k/i64s '(0 2 3 0 0 0 0 0))) (meta (l/out 56)) (pair (l/out 48)))
+      (x/want! ((l/on buffer-op (& buffers) (& (k/i64s '(0 42 0 0))) (& name)) 0) ((l/message! name) "bulk-ulbuf-42.bin"))
+      (l/set-words! buffers '(0 4096 5 42 12 1))
+      (x/want! ((l/on buffer-op (& buffers) (& (k/i64s '(1 42 99 0))) (& name)) 0)
+               ((l/on bulk-parse (& (l/line-text args)) (& spans) (& io)) 0) ((l/ws io '(3 4 6)) '(128 7 42))
+               ((l/on bulk-parse (& (l/line-text args)) spans 16 (& io)) -1)
+               ((l/on bulk-resolve (& slots) (& (k/i64s (list (t/handle 1)))) (& meta) (& (k/i64s '(1 1 5242880)))) 1))
+      (l/text! "pair of numbers" pair 48 (l/on format 0 123 456 0 0 (& pair)) "123 456")
+      (x/want! ((l/on direct-plan (& (k/i64s '(36864 64 16 0))) 1 (& meta) (& (l/out 56))) 1))))
+
+  ;; Operations 4 and 5 need more than three words, and operation 6 takes one word for each of up to four results.
+  (def check-lengths ((slots int)) -> bool !ffi
+    (k/each (op '(4 5))
+      (x/same! (cat "short operation " (str op))
+               (l/on bulk-resolve (& slots) (& (k/zbuf 64)) (& (k/zbuf 4128)) (& (k/i64s (list op 1 slots)))) -1))
+    (k/times (n 1 5)
+      (let ((io (k/buf (fx* 8 (fx+ 3 n)))) (queue (k/zbuf 64)))
+        (l/set-words! io (list 0 6 1 n 2 10))
+        (k/times (i 0 n) (k/w! io (fx+ 3 i) (t/handle (fx+ 1 (fxmod i 3)))))
+        (x/want! ((l/on state-op (& slots) (& queue) (& io)) n) ((l/u queue 0) (t/handle 1)) ((l/ws io '(1 2)) '(10 11))))))
+
+  ;; One call of each leaf on the blocks a, b and c, whose first words select operation sel.
+  (def probe ((slots int) (sel i64) (a int) (b int) (c int)) -> any !ffi
+    (l/on buffer-op (& a) (& b) (& c))
+    (l/on bulk-parse (& a) (& b) (& c))
+    (l/on bulk-resolve (& slots) (& a) (& b) (& c))
+    (l/on format (fxand sel 3) 1 2 3 4 (& a))
+    (l/on direct-plan (& a) 1 (& b) (& c))
+    (l/on state-op (& slots) (& b) (& c)))
+
+  ;; One call of each leaf with random blocks and numbers. sn is what they hear about the length of slots.
+  (def fuzz ((slots int) (sn int) (a int) (b int) (c int) (v1 int) (v2 int) (v3 int)) -> any !ffi
+    (let ((few (fx- (fxand (k/low32 v1) 7) 1)))
+      (l/on buffer-op (& a) (& b) (& c))
+      (l/on bulk-parse (& a) (& b) (& c))
+      (l/on bulk-resolve slots sn (& a) (& b) (& c))
+      (l/on format few v2 v3 (k/size a) (k/size b) (& a))
+      (l/on direct-plan (& a) few (& b) (& c))
+      (l/on state-op (& a) (& b) (& c)))))

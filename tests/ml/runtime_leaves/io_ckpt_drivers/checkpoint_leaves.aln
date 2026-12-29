@@ -1,0 +1,91 @@
+;;; Oracles for the 8 leaves of rt_w8e_io_ckpt_leaves_a.aln behind ext/ml/rt_cuda_async_ckpt.h: what a checkpoint may
+;;; stage and broadcast, deadlines, optimizer states, and the texts of the answers.
+
+(module io_ckpt_drivers.checkpoint_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import dist_suite_drivers.leaf_kit :as l)
+  (import io_ckpt_drivers.slots :as t)
+  (export check probe fuzz)
+
+  (extern-c ckpt-parse "w8e_ckpt_parse_verb_args"
+    ((text c-ptr) (tn i64) (spans c-ptr) (sn i64) (io c-ptr) (io-n i64)) -> i64)
+  (extern-c bcast-sum "w8e_ckpt_bcast_sum_slots"
+    ((slots c-ptr) (sn i64) (handles c-ptr) (hn i64) (n i64) (gen i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c stage-descs "w8e_ckpt_stage_descs"
+    ((in c-ptr) (in-n i64) (out c-ptr) (on i64) (n i64) (op i64)) -> i64)
+  (extern-c snapshot "w8e_ckpt_snap_validate"
+    ((slots c-ptr) (sn i64) (items c-ptr) (in-n i64) (gen i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c io-plan "w8e_ckpt_io_plan"
+    ((slots c-ptr) (sn i64) (op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c reset-optim "w8e_ckpt_reset_optim_img" ((image c-ptr) (in-n i64) (regs c-ptr) (rn i64)) -> i64)
+  (extern-c stage-prep "w8e_ckpt_stage_prep"
+    ((slots c-ptr) (sn i64) (name c-ptr) (nn i64) (in c-ptr) (in-n i64) (req c-ptr) (rn i64)) -> i64)
+  (extern-c reply "w8e_ckpt_fmt_reply" ((in c-ptr) (in-n i64) (out c-ptr) (on i64)) -> i64)
+
+  ;; Commands with a handle, which keeps a tag in its top byte.
+  (def- check-commands () -> bool !ffi
+    (k/each (handle (list 32769 (l/tagged 65536)))
+      (let ((args (l/line (list "V1" "2" "CKPT_ASYNC_ADD" "1" "w" (str handle) "16" "0")))
+            (cmd (l/set-words! (k/zbuf 256) '(0 9 1 8))))
+        (x/want! ((l/on ckpt-parse (& (l/line-text args)) (& (l/line-spans args)) (& cmd)) 0) ((l/u cmd 3) 1)
+                 ((l/u cmd 17) handle)))))
+
+  ;; Plans that read tensors: sums, items, writes and requests, whose names count before their handles. Tensor 2 is
+  ;; 131,072 bytes behind the device address base.
+  (def- check-plans ((slots int) (base int)) -> bool !ffi
+    (let* ((h1 (t/handle 1)) (h2 (t/handle 2)) (sums (l/out 64)) (sizes (l/out 16)) (write (l/out 40)) (deadline (l/out 40))
+           (item (l/set-words! (k/zbuf 136) (list 0 h1 14 64))) (req (k/zbuf 152)))
+      (x/want! ((l/on bcast-sum (& slots) (& (k/i64s (list h1 h2))) 2 77 (& sums)) 0) ((l/u sums 0) 128)
+               ((l/on stage-descs (& (k/buf 0)) (& sizes) 0 0) 0) ((l/ws sizes '(0 1)) '(256 34816))
+               ((l/on snapshot (& slots) (& item) 80 (& (l/out 32))) 1)
+               ((l/on io-plan (& slots) 4 h2 88 0 0 0 0 (& write)) 2) ((l/u write 0) 8) ((l/u write 4) (+ base 131072))
+               ((l/on io-plan (& slots) 2 10 999000000 5 0 0 0 (& deadline)) 0) ((l/ws deadline '(0 1)) '(11 4000000))
+               ((l/on io-plan (& slots) 2 (k/imax) 500000000 2000 0 0 0 (& deadline)) -1)
+               ((l/on stage-prep (& slots) (& (l/bytes "w")) (& (k/i64s (list h1 0 0 16 0 90))) (& req)) 0)
+               ((ffi-read-u8 req 88) 119)
+               ((l/on stage-prep (& slots) (& (k/buf 0)) (& (k/i64s '(0 0 0 0 0 1))) (& (k/zbuf 152))) -2))))
+
+  ;; Registers of optimizer states, where number 3 belongs to the first tensor, and images of them.
+  (def- check-optimizer () -> bool !ffi
+    (let ((image (k/dirty 256 85)) (regs (l/set-words! (k/zbuf 2560) (list 15 (t/handle 1) 16 9))))
+      (ffi-write-u8 regs 152 1)
+      (x/want! ((l/on reset-optim (& (k/i64s (list (t/handle 1)))) (& regs)) 3) ((ffi-read-u8 regs 152) 0)
+               ((l/on reset-optim (& image) (+ regs 120) 40) 1) ((ffi-read-u8 image 0) 0))))
+
+  ;; An answer, and the length of one that has no room.
+  (def- check-replies () -> bool !ffi
+    (let ((io (k/i64s '(2 4096 0 0 0 0 0))) (o (l/out 128)))
+      (l/text! "answer to a check" o 128 (l/on reply (& io) (& o)) "verified 4096")
+      (l/set-words! io '(0 4 1 2 2 100))
+      (x/want! ((l/on reply (& io) (& (k/buf 0))) 420))))
+
+  ;; Every leaf at the values that count.
+  (def check ((slots int) (base int)) -> bool !ffi
+    (check-commands)
+    (check-plans slots base)
+    (check-optimizer)
+    (check-replies))
+
+  ;; One call of each leaf on the blocks a, b and c, whose first words select operation sel.
+  (def probe ((slots int) (sel i64) (a int) (b int) (c int)) -> any !ffi
+    (l/on ckpt-parse (& a) (& b) (& c))
+    (l/on bcast-sum (& slots) (& a) (fxand sel 3) 1 (& b))
+    (l/on stage-descs (& a) (& b) 1 (fx- sel 2))
+    (l/on snapshot (& slots) (& a) 1 (& b))
+    (l/on io-plan (& slots) (fxmod sel 5) 1 1 1 1 1 1 (& b))
+    (l/on reset-optim (& a) (& b))
+    (l/on stage-prep (& slots) (& a) (& b) (& c))
+    (l/on reply (& a) (& b)))
+
+  ;; One call of each leaf with random blocks and numbers. sn is what they hear about the length of slots.
+  (def fuzz ((slots int) (sn int) (a int) (b int) (c int) (v1 int) (v2 int) (v3 int)) -> any !ffi
+    (let ((few (fx- (fxand (k/low32 v1) 7) 1)))
+      (l/on ckpt-parse (& a) (& b) (& c))
+      (l/on bcast-sum slots sn (& a) (fx- (fxand (k/low32 v1) 15) 1) v2 (& b))
+      (l/on stage-descs (& a) (& b) few (fx- (fxand (k/low32 v2) 7) 3))
+      (l/on snapshot slots sn (& a) v2 (& b))
+      (l/on io-plan slots sn few v2 v3 (k/size a) (k/size b) (k/size c) v1 (& b))
+      (l/on reset-optim (& a) (& b))
+      (l/on stage-prep slots sn (& (l/ran (fxand (k/low32 (k/size a)) 63))) (& b) (& c))
+      (l/on reply (& a) (& b)))))

@@ -1,0 +1,64 @@
+;;; Exact oracles for all 37 leaves behind the SafeTensors, bulk transfer, checkpoint, transformer and expert headers
+;;; through their C ABI, then every operation on blocks of 0 to 64 bytes, and 48,000 rounds of random blocks. Every block
+;;; has exactly the bytes that a leaf is told, so Memcheck sees one byte too many.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import dist_suite_drivers.leaf_kit :as l)
+(import io_ckpt_drivers.slots :as t)
+(import io_ckpt_drivers.safetensor_leaves :as st)
+(import io_ckpt_drivers.checkpoint_leaves :as ckpt)
+(import io_ckpt_drivers.bulk_leaves :as bulk)
+(import io_ckpt_drivers.kernel_leaves :as kern)
+
+;; All oracles on three tensors whose device addresses start at base.
+(def- check-all ((slots int) (base int)) -> bool !ffi
+  (t/fill-slot! slots 1 0 16 64 (+ base 65536))
+  (t/fill-slot! slots 2 8 32 64 (+ base 131072))
+  (t/fill-slot! slots 3 2 4 16 (+ base 196608))
+  (k/scope
+    (st/check slots base)
+    (ckpt/check slots base)
+    (bulk/check slots)
+    (kern/check slots base)))
+
+;; A block of n bytes that starts with the number sel, as far as it has room.
+(def- selecting ((n i64) (sel i64)) -> int !ffi
+  (let ((p (k/zbuf n))) (if (fx> n 0) (ffi-write-u8 p 0 sel) nil) p))
+
+;; Operations 0 to 6 of every leaf on blocks of n bytes.
+(def- probe-length ((slots int) (n i64)) -> bool !ffi
+  (k/times (sel 0 7)
+    (k/scope
+      (let ((a (selecting n sel)) (b (selecting n sel)) (c (selecting n sel)))
+        (st/probe slots sel a b c)
+        (ckpt/probe slots sel a b c)
+        (bulk/probe slots sel a b c)
+        (kern/probe slots sel a b c)))))
+
+;; A block of random bytes that claims one of twelve lengths, one of them negative.
+(def- any-block () -> int !ffi (k/claiming (nth (k/below64 12) '(-1 0 1 7 8 24 32 64 128 544 1096 4096))))
+
+;; One call of every leaf with random blocks. Every other round lies about the length of the table.
+(def- hostile-round ((slots int) (n i64)) -> any !ffi
+  (k/scope
+    (let* ((a (any-block)) (b (any-block)) (c (any-block)) (v1 (k/next-i64)) (v2 (k/next-i64)) (v3 (k/next-i64))
+           (sn (if (fx= (fxand n 1) 1) (k/size slots) (k/size a))))
+      (st/fuzz slots sn a b c v1 v2 v3)
+      (ckpt/fuzz slots sn a b c v1 v2 v3)
+      (bulk/fuzz slots sn a b c v1 v2 v3)
+      (kern/fuzz slots sn a b c v1 v2))))
+
+;; Runs the oracles with plain and with tagged device addresses, then the probes and the random rounds.
+(def main () -> i64 (!io !ffi)
+  (k/scope
+    (let ((slots (t/new-table)))
+      (check-all slots 0)
+      (check-all slots (l/tagged 0))
+      (k/scope (st/check-lengths) (bulk/check-lengths slots))
+      (k/each (n '(0 1 7 8 15 16 23 24 31 32 40 41 48 63 64)) (probe-length slots n))
+      (k/seed64! 11400714819323198485)
+      (k/times (i 0 48000) (hostile-round slots i))))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS io_leaves_driver")
+  0)

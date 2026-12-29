@@ -1,0 +1,118 @@
+;;; Oracles for the 14 leaves of rt_w8c_dist_leaves_b.aln, which start process groups and plan the collectives of
+;;; ext/ml/rt_dist.h: names, ports, addresses, requests, roles, and how long a launch may wait.
+
+(module dist_suite_drivers.group_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import dist_suite_drivers.leaf_kit :as l)
+  (export check fuzz fuzz-shaped)
+
+  (extern-c shm-name "w8c_dist_fmt_shm_name"
+    ((out c-ptr) (on i64) (prefix c-ptr) (pn i64) (ids i64) (gen i64) (nonce i64)) -> i64)
+  (extern-c init-group "w8c_dist_init_group"
+    ((in c-ptr) (in-n i64) (backend c-ptr) (bn i64) (token c-ptr) (tn i64) (pg c-ptr) (gn i64)) -> i64)
+  (extern-c boot-seen "w8c_dist_boot_seen_mark"
+    ((hello i64) (world i64) (seen c-ptr) (sn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c cap-codec "w8c_dist_boot_cap_codec" ((decode i64) (v i64)) -> i64)
+  (extern-c ring-plan "w8c_dist_ring_wire_plan"
+    ((shape i64) (ports c-ptr) (pn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c unspecified "w8c_dist_addr_is_unspec" ((v6 i64) (addr c-ptr) (n i64)) -> i64)
+  (extern-c listen-plan "w8c_dist_listen_plan" ((host c-ptr) (n i64) (port i64)) -> i64)
+  (extern-c connect-plan "w8c_dist_connect_plan"
+    ((host c-ptr) (n i64) (now i64) (deadline i64) (tries i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c coll-plan "w8c_dist_coll_plan" ((req c-ptr) (rn i64) (bytes i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c bcast-role "w8c_dist_bcast_role" ((rank i64) (root i64) (world i64)) -> i64)
+  (extern-c relay-step "w8c_dist_a2av_relay_step" ((shape i64) (bytes i64) (header i64) (most i64)) -> i64)
+  (extern-c a2av-ops "w8c_dist_a2av_nccl_ops"
+    ((world i64) (size i64) (counts c-ptr) (cn i64) (offs c-ptr) (fn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c all-finite "w8c_dist_f32_all_finite" ((p c-ptr) (pn i64) (n i64)) -> i64)
+  (extern-c launch-wait "w8c_dist_parse_launch_wait" ((text c-ptr) (n i64) (default i64)) -> i64)
+
+  ;; Names of mappings, new groups and the handshake of their ranks. NCCL without CUDA is an error.
+  (def- check-start () -> bool !ffi
+    (let* ((name (l/out 64)) (in (k/i64s '(2 1 4 0 0 0 0 0))) (pg (l/out 1600)) (seen (k/zbuf 32)) (o (l/out 16))
+           (ports (k/i32s '(1001 1002 1003 1004))) (ring (l/out 32)) (hello (+ 2 (l/up 5555 16)))
+           (n (l/on shm-name (& name) (& (l/bytes "/alien-os-")) (+ 1234 (l/up 3 32)) 7 9)))
+      (l/text! "name of a mapping" name 64 n "/alien-os-1234-3-7-9")
+      (x/want! ((l/on init-group (& in) (& (l/bytes "tcp")) (& (l/bytes "tok")) (& pg)) 0) ((ffi-read-u8 pg 2) 0)
+               ((ffi-read-i32 pg 16) 5000) ((ffi-read-i32 pg 148) -1))
+      (l/text! "token of a group" (+ pg 20) 128 3 "tok")
+      (x/want! ((l/on init-group (& in) (& (l/bytes "nccl")) (& (l/bytes "tok")) (& pg)) -2))
+      (ffi-write-u8 seen 0 1)
+      (x/want! ((l/on boot-seen hello 4 (& seen) (& o)) 1) ((l/ws o '(0 1)) '(2 5555))
+               ((l/on boot-seen hello 4 (& seen) (& o)) 0) ((cap-codec 1 (cap-codec 0 3)) 3) ((cap-codec 1 1) -1)
+               ((l/on ring-plan (+ 3 (l/up 4 16) (l/up 1 32)) (& ports) (& ring)) 0) ((l/ws ring '(0 1 2)) '(0 2 1001)))))
+
+  ;; Addresses to listen on and to connect to.
+  (def- check-addresses () -> bool !ffi
+    (let ((v6 (k/zbuf 16)) (o (l/out 16)) (any (l/bytes "*")) (local (l/bytes "127.0.0.1")))
+      (ffi-write-u16 v6 10 65535)
+      (x/want! ((l/on unspecified 0 (& (k/zbuf 4))) 1) ((l/on unspecified 1 (& v6)) 1) ((l/on listen-plan (& any) 0) 0)
+               ((l/on listen-plan (& local) 0) 3)
+               ((l/on connect-plan (& any) 0 1000 0 (& (l/out 16))) 0)
+               ((l/on connect-plan (& local) 0 1000 1 (& o)) 1) ((l/ws o '(0 1)) '(500 25)))))
+
+  ;; A request for a collective of four ranks: word i is v for each pair i v of vs, and all others are fine.
+  (def- request ((vs (list int))) -> int !ffi (l/set-words! (k/i64s '(1 0 7 4 1 0 0 16 0 1 0 0 0 0)) vs))
+
+  ;; Plans of a collective. Types outside the enumeration must not become a trap.
+  (def- check-requests () -> bool !ffi
+    (let ((plan (l/out 80)) (ops (l/out 256)) (shape (+ 1 (l/up 4 32))))
+      (x/want! ((l/on coll-plan (& (request nil)) 16 (& plan)) 0) ((l/ws plan '(0 1 2)) '(4 4 16)))
+      (k/each (dtype (list -1 (k/imin) (k/two32)))
+        (x/same! (cat "type " (str dtype)) (l/on coll-plan (& (request (list 5 1 6 dtype))) 16 (& plan)) -2))
+      (x/want! ((l/on coll-plan (& (request '(5 2 6 0 10 1 13 0))) 16 (& plan)) -2)
+               ((bcast-role 1 1 4) 1) ((bcast-role 2 1 4) 2) ((bcast-role 0 1 4) 3)
+               ((relay-step shape 96 32 1024) 0) ((relay-step shape 16 32 1024) -1)
+               ((l/on a2av-ops 4 4 (& (k/i64s '(2 0 3 0 0 4 0 1))) (& (k/i64s '(0 2 2 5 0 0 4 4))) (& ops)) 4))))
+
+  ;; What the text says about how many milliseconds a launch may wait, where 60000 is the default.
+  (def- wait-of ((text str)) -> int !ffi (l/on launch-wait (& (l/bytes text)) 60000))
+
+  ;; NaNs among floats, and numbers as strtoll reads them.
+  (def- check-numbers () -> bool !ffi
+    (let ((p (k/f32s '(1.0 -2.5 0.0))))
+      (x/want! ((l/on all-finite (& p) 3) 1))
+      (k/w32! p 1 2143289345)
+      (x/want! ((l/on all-finite (& p) 3) 0) ((wait-of " 12345") 12345) ((wait-of "-5") 60000) ((wait-of "-0") 0)
+               ((wait-of " -000") 0) ((wait-of "9223372036854775808") (k/imax)) ((wait-of "9223372036854775808x") 60000))))
+
+  ;; Every leaf at the values that count.
+  (def check () -> bool !ffi
+    (check-start)
+    (check-addresses)
+    (check-requests)
+    (check-numbers))
+
+  ;; One call of each leaf with random bytes, random numbers and lengths that lie.
+  (def fuzz ((a int) (b int) (c int) (d int)) -> any !ffi
+    (let ((bit (fxand (k/low32 a) 1)))
+      (l/on shm-name (& (l/hostile 80)) (& (l/hostile 32)) a b c)
+      (l/on init-group (& (l/hostile 128)) (& (l/hostile 16)) (& (l/hostile 160)) (& (l/hostile 1700)))
+      (l/on boot-seen a b (& (l/hostile 64)) (& (l/hostile 32)))
+      (cap-codec bit b)
+      (l/on ring-plan a (& (l/hostile 1024)) (& (l/hostile 64)))
+      (l/on unspecified bit (& (l/hostile 32)))
+      (l/on listen-plan (& (l/hostile 64)) a)
+      (l/on connect-plan (& (l/hostile 64)) a b c (& (l/hostile 32)))
+      (l/on coll-plan (& (l/hostile 160)) a (& (l/hostile 128)))
+      (bcast-role a b c)
+      (relay-step a b c d)
+      (l/on a2av-ops a b (& (l/hostile 2048)) (& (l/hostile 2048)) (& (l/hostile 2048)))
+      (l/on all-finite (& (l/hostile 256)) a)
+      (l/on launch-wait (& (l/hostile 40)) a)))
+
+  ;; Round n with blocks of the right sizes and random contents. There are w ranks, and this one is rk.
+  (def fuzz-shaped ((n i64) (w i64) (rk i64)) -> any !ffi
+    (let ((odd (fxand n 1)) (pg (fxand n 15)))
+      (l/on shm-name (& (l/out 64)) (& (l/bytes "/alien-")) (k/next-i64) (k/next-i64) (k/next-i64))
+      (l/on init-group (& (k/i64s (list pg rk w (fx- n 100) odd (fxand (fxshr n 1) 1) 0 0)))
+            (& (l/bytes (if (fx= odd 1) "nccl" "tcp"))) (& (l/bytes "tok")) (& (l/out 1600)))
+      (l/on boot-seen (+ (fx+ 1 (fxmod n (fx- w 1))) (l/up 5000 16)) w (& (l/ran 32)) (& (l/out 16)))
+      (l/on ring-plan (+ rk (l/up w 16) (l/up pg 32)) (& (l/ran (fx* 4 w))) (& (l/out 32)))
+      (l/on coll-plan
+            (& (k/i64s (list (fx+ 1 (fxmod n 5)) pg n w rk (fxmod n 3) (k/signed32 (k/next64)) 16 odd (fxmod n 3) odd 0 16 pg)))
+            16 (& (l/out 80)))
+      (relay-step (+ rk (l/up w 32)) (fx+ 64 (fx* 8 w)) (fx* 8 w) 4096)
+      (l/on all-finite (& (l/ran 256)) 64)
+      (l/on launch-wait (& (l/ran 32)) 60000))))

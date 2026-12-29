@@ -1,0 +1,156 @@
+;;; Oracles for the 18 leaves of rt_w8c_dist_leaves_c.aln: channels of one-shot collectives (ext/ml/rt_dist_oneshot.h),
+;;; collectives inside CUDA graphs (rt_dist_graph.h) and all-reduces through host memory (rt_dist_hostred.h). A channel is
+;;; a record of 496 bytes, a graph one of 256, and a host channel one of 440.
+
+(module dist_suite_drivers.graph_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import dist_suite_drivers.leaf_kit :as l)
+  (export check fuzz fuzz-shaped)
+
+  (extern-c os-parse "w8c_os_parse_verb"
+    ((verb c-ptr) (vn i64) (text c-ptr) (tn i64) (spans c-ptr) (sn i64) (n i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c os-detach "w8c_os_chan_detach_transport" ((chan c-ptr) (cn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c os-has-any "w8c_os_chan_has_any" ((chan c-ptr) (cn i64)) -> i64)
+  (extern-c os-caps "w8c_os_resolve_caps" ((symbols i64) (env i64)) -> i64)
+  (extern-c os-init "w8c_os_setup_init_chan" ((chan c-ptr) (cn i64) (gen i64) (shape i64) (bytes i64)) -> i64)
+  (extern-c os-verdict "w8c_os_setup_verdict" ((t i64) (mine i64) (all i64)) -> i64)
+  (extern-c os-info "w8c_os_pg_info_pack" ((chan c-ptr) (cn i64) (gen i64) (bytes i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c dg-parse "w8c_dg_parse_verb"
+    ((verb c-ptr) (vn i64) (text c-ptr) (tn i64) (spans c-ptr) (sn i64) (n i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c dg-commit "w8c_dg_commit_state"
+    ((graph c-ptr) (gn i64) (rec c-ptr) (rn i64) (in c-ptr) (in-n i64)) -> i64)
+  (extern-c dg-live "w8c_dg_check_used_live" ((graph c-ptr) (gn i64) (gens c-ptr) (n i64) (live i64)) -> i64)
+  (extern-c dg-wait-init "w8c_dg_wait_init"
+    ((steps c-ptr) (sn i64) (pairs c-ptr) (pn i64) (used i64) (timeouts c-ptr) (tn i64) (async i64)) -> i64)
+  (extern-c dg-async "w8c_dg_wait_async_step" ((steps c-ptr) (sn i64) (masks i64) (ms i64)) -> i64)
+  (extern-c dg-diagnose "w8c_dg_wait_diag_plan" ((in c-ptr) (in-n i64) (used i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c dg-abort "w8c_dg_abort_stuck_collect" ((graph c-ptr) (gn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c hr-init "w8c_hr_setup_init"
+    ((chan c-ptr) (cn i64) (shape i64) (gen i64) (bytes i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c hr-ready "w8c_hr_setup_commit_ready" ((chan c-ptr) (cn i64)) -> i64)
+  (extern-c hr-plan "w8c_hr_allreduce_plan" ((in c-ptr) (in-n i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c hr-parse "w8c_hr_parse_verb"
+    ((verb c-ptr) (vn i64) (text c-ptr) (tn i64) (spans c-ptr) (sn i64) (n i64) (out c-ptr) (on i64)) -> i64)
+
+  ;; Verbs of the three parsers, where n counts the words with the three that a line starts with. Their spans have room
+  ;; bytes, or as many as they need.
+  (def- check-verbs ((room i64)) -> bool !ffi
+    (let ((os (l/line-in '("3" "65536" "host") room)) (dg (l/line-in '("2" "1") room)) (hr (l/line-in '("2" "65536") room))
+          (cmd (l/out 48)) (graph (l/bytes "DIST_GRAPH_ENABLE")) (host (l/bytes "DIST_HOSTRED")))
+      (x/want! ((l/on os-parse (& (l/bytes "DIST_ONESHOT")) (& (l/line-text os)) (& (l/line-spans os)) 6 (& cmd)) 3)
+               ((l/ws cmd '(1 4)) '(3 1))
+               ((l/on dg-parse (& graph) (& (l/line-text dg)) (& (l/line-spans dg)) 5 (& cmd)) 3) ((l/ws cmd '(1 2)) '(2 1))
+               ((l/on hr-parse (& host) (& (l/line-text hr)) (& (l/line-spans hr)) 5 (& cmd)) 1) ((l/i cmd 1) 2)
+               ((l/on hr-parse (& host) (& (l/line-text hr)) (& (l/line-spans hr)) 4 (& cmd)) -1))))
+
+  ;; A one-shot channel from its start to the loss of its transport, whose handle keeps every bit.
+  (def- check-channels () -> bool !ffi
+    (let ((chan (k/zbuf 496)) (info (l/out 48)))
+      (x/want! ((l/on os-init (& chan) 9 (+ 4 (l/up 1 16)) 4096) 0) ((l/on os-has-any (& chan)) 0))
+      (k/each (handle (list 3735928559 (l/tagged 65536)))
+        (let ((taken (l/out 496)))
+          (k/w! chan 25 handle)
+          (x/want! ((l/on os-has-any (& chan)) 1) ((l/on os-detach (& chan) (& taken)) 1) ((l/u chan 25) 0)
+                   ((l/u taken 25) handle) ((l/on os-has-any (& chan)) 0))))
+      (k/w32! chan 0 1)
+      (k/w32! chan 4 2)
+      (x/want! ((os-caps 8388607 7) 263) ((os-caps 3 7) -1) ((os-caps 7 7) 4) ((os-verdict 4 1 1) 0) ((os-verdict 4 0 0) 1)
+               ((os-verdict 1 1 0) 5) ((l/on os-info (& chan) 9 4096 (& info)) 0) ((l/ws info '(0 2)) '(1 2)))))
+
+  ;; An empty graph record, which belongs to no group.
+  (def- new-graph () -> int !ffi
+    (let ((p (k/zbuf 256))) (ffi-write-i32 p 0 -1) (ffi-write-i32 p 192 -1) p))
+
+  ;; Commits one collective. Hashes of its shape are often negative as int32_t, and must not trap.
+  (def- check-commits ((graph int)) -> bool !ffi
+    (let ((most (l/up 1 62)))
+      (x/want! ((l/on dg-commit (& graph) (& (l/out 48)) (& (k/i64s (list 3 1 10 64 0 0 0 0 0 42 1 most)))) 131)
+               ((ffi-read-i32 graph 0) 3) ((ffi-read-u8 graph 228) 1) ((l/i graph 30) most)))
+    (k/times (h 0 64)
+      (k/scope
+        (let* ((raw (fxxor 2147483648 (k/low32 (fx* h 2654435761))))
+               (hash (k/signed32 (fx+ (fx* 4 raw) (fxand h 3)))) (rec (l/out 48)) (pg (fxand h 15)))
+          (x/want! ((l/on dg-commit (& (new-graph)) (& rec) (& (k/i64s (list pg 8 h 1024 -1 hash -2 -3 0 99 0 0)))) pg)
+                   ((ffi-read-i32 rec 28) hash))))))
+
+  ;; Waits of a graph on the groups it uses, and what is left when they get stuck.
+  (def- check-waits ((graph int)) -> bool !ffi
+    (let ((gens (k/zbuf 128)) (steps (l/out 128)) (pairs (l/out 384)) (timeouts (k/zbuf 128)) (o (l/out 40)) (both 40)
+          (masks (+ 4 (l/up 4 16))))
+      (k/w! gens 3 42)
+      (k/w! gens 5 99)
+      (ffi-write-i32 graph 56 (fxor (ffi-read-i32 graph 56) 32))
+      (k/w! graph 13 99)
+      (k/w! timeouts 2 4000000000)
+      (x/want! ((l/on dg-live (& graph) (& gens) (+ both (l/up both 32))) -1) ((l/on dg-live (& graph) (& gens) 8) 261)
+               ((l/on dg-wait-init (& steps) (& pairs) 4 (& timeouts) 1) 9000) ((l/i steps 0) -1) ((l/i pairs 6) -1)
+               ((l/on dg-async (& steps) masks 1000) -1) ((l/on dg-async (& steps) masks 2000) 2)
+               ((l/on dg-diagnose (& (k/i64s '(2 -1 0 1 0 1 3 3 0 5000 5000 6000))) both (& o)) 0)
+               ((l/ws o '(0 1 3 4)) '(0 0 6000 1)) ((l/on dg-abort (& graph) (& (l/out 288))) 3) ((ffi-read-i32 graph 0) -1))))
+
+  ;; A channel of an all-reduce through host memory.
+  (def- check-host-channels () -> bool !ffi
+    (let ((chan (k/zbuf 440)) (sizes (l/out 16)) (plan (l/out 56))
+          (in (k/i64s (list 1 11 11 1 5000 1000000 2097152 (+ 524288 (l/up 1 32))))))
+      (x/want! ((l/on hr-init (& chan) (+ 4 (l/up 1 16)) 11 8388608 (& sizes)) 0) ((l/ws sizes '(0 1)) '(1280 2560))
+               ((l/on hr-ready (& chan)) 0) ((ffi-read-u32 chan 0) 1) ((l/u chan 20) (k/u64max))
+               ((l/on hr-plan (& in) (& plan)) 2) ((l/ws plan '(1 3 5)) '(81 4 2)))))
+
+  ;; Every leaf at the values that count.
+  (def check () -> bool !ffi
+    (let ((graph (new-graph)))
+      (check-verbs 0)
+      (check-verbs 32)
+      (check-channels)
+      (check-commits graph)
+      (check-waits graph)
+      (check-host-channels)))
+
+  ;; One call of each leaf with random bytes, random numbers and lengths that lie.
+  (def fuzz ((a int) (b int) (c int)) -> any !ffi
+    (l/on os-parse (& (l/hostile 32)) (& (l/hostile 128)) (& (l/hostile 64)) a (& (l/hostile 64)))
+    (l/on os-detach (& (l/hostile 600)) (& (l/hostile 600)))
+    (l/on os-has-any (& (l/hostile 600)))
+    (os-caps a b)
+    (l/on os-init (& (l/hostile 600)) a b c)
+    (os-verdict a b c)
+    (l/on os-info (& (l/hostile 600)) a b (& (l/hostile 64)))
+    (l/on dg-parse (& (l/hostile 32)) (& (l/hostile 128)) (& (l/hostile 64)) a (& (l/hostile 64)))
+    (l/on dg-commit (& (l/hostile 320)) (& (l/hostile 64)) (& (l/hostile 128)))
+    (l/on dg-live (& (l/hostile 320)) (& (l/hostile 200)) a)
+    (l/on dg-wait-init (& (l/hostile 200)) (& (l/hostile 500)) a (& (l/hostile 200)) b)
+    (l/on dg-async (& (l/hostile 200)) a b)
+    (l/on dg-diagnose (& (l/hostile 128)) a (& (l/hostile 64)))
+    (l/on dg-abort (& (l/hostile 320)) (& (l/hostile 400)))
+    (l/on hr-init (& (l/hostile 500)) a b c (& (l/hostile 32)))
+    (l/on hr-ready (& (l/hostile 500)))
+    (l/on hr-plan (& (l/hostile 96)) (& (l/hostile 80)))
+    (l/on hr-parse (& (l/hostile 32)) (& (l/hostile 128)) (& (l/hostile 64)) a (& (l/hostile 64))))
+
+  ;; The parsers in round n, each with one of its verbs and random spans.
+  (def- fuzz-verbs ((n i64)) -> any !ffi
+    (let ((os (nth (fxmod n 3) '("DIST_TS_CAP" "DIST_TWOSHOT" "DIST_ONESHOT")))
+          (dg (nth (fxmod n 3) '("DIST_GRAPH_DRAIN" "DIST_GRAPH_MARKS" "DIST_GRAPH_ENABLE"))))
+      (l/on os-parse (& (l/bytes os)) (& (l/ran 128)) (& (l/ran 64)) (fx+ 3 (fxmod n 5)) (& (l/out 48)))
+      (l/on dg-parse (& (l/bytes dg)) (& (l/ran 128)) (& (l/ran 64)) (fx+ 3 (fxmod n 4)) (& (l/out 48)))
+      (l/on hr-parse (& (l/bytes "DIST_HOSTRED")) (& (l/ran 128)) (& (l/ran 64)) (fx+ 4 (fxmod n 3)) (& (l/out 48)))))
+
+  ;; Round n with blocks of the right sizes and random contents. There are w ranks, and this one is rk.
+  (def fuzz-shaped ((n i64) (w i64) (rk i64)) -> any !ffi
+    (let ((pg (fxand n 15)) (odd (fxand n 1)) (shape (+ w (l/up rk 16))) (chan (l/ran 496)) (graph (new-graph))
+          (host (l/out 440)) (words (k/listing (lambda ((_i i64)) -> any (k/next-i64)) 9)))
+      (fuzz-verbs n)
+      (l/on os-init (& (l/out 496)) n shape 4096)
+      (l/on os-has-any (& chan))
+      (l/on os-detach (& chan) (& (l/out 496)))
+      (l/on os-info (& chan) n 4096 (& (l/out 48)))
+      (l/on dg-commit (& graph) (& (l/out 48)) (& (k/i64s (cons pg (append words (list odd (k/next-i64)))))))
+      (l/on dg-live (& graph) (& (l/ran 128)) (k/next-i64))
+      (l/on dg-wait-init (& (l/out 128)) (& (l/out 384)) (fxshl 1 pg) (& (l/ran 128)) odd)
+      (l/on dg-async (& (l/ran 128)) (k/next-i64) (fx* n 500))
+      (l/on dg-diagnose (& (l/ran 96)) (k/next-i64) (& (l/out 40)))
+      (l/on dg-abort (& graph) (& (l/out 288)))
+      (l/on hr-init (& host) shape n 4194304 (& (l/out 16)))
+      (l/on hr-ready (& host))
+      (l/on hr-plan (& (k/i64s (list (fxmod n 3) n n odd 5000 1000000 2097152 (+ 524288 (l/up odd 32))))) (& (l/out 56))))))
