@@ -941,6 +941,13 @@
   (cat "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib --lib-dir bench/browser/render_quality $o --strict-types --file tests/browser/render/test_browser_w11a_render_bench.aln --bin "
        tmp "/tw11a && " (run-bin-zero (cat tmp "/tw11a") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'W11A_RENDER_BENCH_OK' || exit 1; done"))
 
+;; Run the pure js_web_apis suite at -O2 and -O1 with contracts, plus its strict pure module check.
+(def- js-web-apis-cmd ((d str)) -> str
+  (cat "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types "
+       "--file tests/browser/js/test_js_web_apis.aln --bin " d "/tjwa && "
+       "out=$(" d "/tjwa) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qxF 'ALL_TESTS_PASSED' || exit 1; done && "
+       "./build/alien --check-only --caps none --strict-types --lib-dir lib --file lib/browser/js_mods/js_web_apis.aln >/dev/null"))
+
 ;; The AML and CSS script suite, whose cold script compile is the slow part.
 (def- w10p-cmd ((tmp str)) -> str
   (cat "out=$(./build/alien-run --lib-dir lib tests/browser/w10p/test_browser_w10p_aml_css.aln) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'W10P_AML_CSS_OK'"))
@@ -1013,7 +1020,8 @@
            (bin-cmd d "--lib-dir lib -O1 --check-contracts " "tests/browser/test_browser_touch_bridge.aln" "ttb_c" "--call main" "ALL_TESTS_PASSED"))))
     (job-in tmp 8 "g04-render-math" (lambda ((d str)) -> str
       (bin-cmd d "--lib-dir lib -O2 --strict-types " "tests/browser/test_browser_render_math.aln" "trm" "--call main" "")))
-    (job-timed tmp 6 "g04-w12a-full" (lambda ((d str)) -> str (w10-full-cmd d)))))
+    (job-timed tmp 6 "g04-w12a-full" (lambda ((d str)) -> str (w10-full-cmd d)))
+    (job-in tmp 3 "g04-js-web-apis" (lambda ((d str)) -> str (js-web-apis-cmd d)))))
 
 ;; The Wasm32 bundles more than one gate reads, each built once in the first phase. The image decoder used to be
 ;; built again, byte for byte, inside gate 23, and the demo race used to compile the shell bundle for itself part
