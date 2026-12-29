@@ -14,7 +14,7 @@
 (import bridges.c_header_layout :as dwarf)
 (import bridges.core_header_pins :as pins)
 (import audio_rt_host_helpers :only (c-callee-args check-clang-prototypes first-defined-dynsym))
-(import bridges.leaf_suite_helpers :only (count-text each fold-l map-l plant!))
+(import bridges.leaf_suite_helpers :only (alien-s-cmd count-text each fold-l interposer-flags interposer-lib-cmd map-l plant!))
 (import audio_rt_pool_helpers :only (SubJob SubRes Out out-of job job-in pool-run pool-check))
 
 ;; Fail immediately with a diagnostic message.
@@ -471,41 +471,40 @@
       (print "[OK] linux_rt_test: 13 arena leaf faults rejected, one per leaf")
       0)))
 
-;; Check that `cc` builds the interposer only with both leaf headers and both objects, whatever the old mode macros say.
-;; Force-including the public header first must work too, also when fortified: that header can't pull libc in before the
-;; C file undefines _FORTIFY_SOURCE.
-(def- check-interpose-needs-leaves ((root str) (cc str) (tdir str) (obj str)) -> i64 (!io !fs-ro !exec !actors !try)
+;; Check that `cc` links the interposer only with all three Alien-S objects. Force-including the public header first must
+;; work too, also when fortified: that header can't pull libc in before the C file undefines _FORTIFY_SOURCE.
+(def- check-interpose-needs-leaves ((root str) (cc str) (tdir str) (arena str)) -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((src (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c"))
          (pre (list "-include" (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.h")))
          (dispatch (sh/path-join tdir "adsp_rt_interpose_leaf_s.o"))
-         (inc (list (cat "-I" tdir)))
+         (main (sh/path-join tdir "adsp_rt_interpose_s.o"))
          (build (lambda ((id str) (flags (list str)) (objs (list str))) -> SubJob
                   (job id (append (ip-interpose-c-flags cc) (list "-Wl,-z,defs" "-shared") flags (cons src objs)
                                   (list "-ldl" "-pthread" "-o" (sh/path-join tdir (cat "ip_needs_leaves_" id ".so")))) nil)))
-         (rs (pool-run (list (build "no_header" (list "-DADSP_INTERPOSE_USE_S=0" "-DADSP_INTERPOSE_STANDALONE=1") nil)
-                             (build "no_objects" (cons "-DADSP_INTERPOSE_STANDALONE=1" inc) nil)
-                             (build "no_dispatch" inc (list obj))
-                             (build "plain" (append pre inc) (list obj dispatch))
-                             (build "fortified" (cons "-D_FORTIFY_SOURCE=2" (append pre inc)) (list obj dispatch)))))
-         (no-header (out-of (nth 0 rs))) (no-objects (out-of (nth 1 rs))) (no-dispatch (out-of (nth 2 rs)))
+         (rs (pool-run (list (build "no_interposer" nil (list arena dispatch))
+                             (build "no_arena" nil (list main dispatch))
+                             (build "no_dispatch" nil (list main arena))
+                             (build "plain" pre (list main arena dispatch))
+                             (build "fortified" (cons "-D_FORTIFY_SOURCE=2" pre) (list main arena dispatch)))))
+         (needs (lambda ((k i64) (name str) (sym str)) -> i64
+                  (let ((r (out-of (nth k rs))))
+                    (assert-true (and (not (fx= (at r 0) 0))
+                                      (or (s/contains (at r 2) (cat "undefined reference to `" sym "'"))
+                                          (s/contains (at r 2) (cat "undefined symbol: " sym))))
+                                 (cat cc ": omitting " name " must fail on " sym ":\n" (at r 2))))))
          (plain (out-of (nth 3 rs))) (fortified (out-of (nth 4 rs))))
-    (assert-true (and (not (fx= (at no-header 0) 0)) (s/contains (at no-header 2) "adsp_interpose_s.h"))
-                 (cat cc ": the interposer compiled without the generated leaf header"))
-    (assert-true (and (not (fx= (at no-objects 0) 0)) (s/contains (at no-objects 2) "adsp_s_ip_"))
-                 (cat cc ": the interposer linked without the leaf objects"))
-    (assert-true (and (not (fx= (at no-dispatch 0) 0))
-                      (or (s/contains (at no-dispatch 2) "undefined reference to `adsp_rt_ip_alloc_route'")
-                          (s/contains (at no-dispatch 2) "undefined symbol: adsp_rt_ip_alloc_route")))
-                 (cat cc ": omitting adsp_rt_interpose_leaf_s.o must fail on adsp_rt_ip_alloc_route:\n" (at no-dispatch 2)))
+    (needs 0 "adsp_rt_interpose_s.o" "adsp_ip_start")
+    (needs 1 "adsp_interpose_s.o" "adsp_s_ip_boot_in_range")
+    (needs 2 "adsp_rt_interpose_leaf_s.o" "adsp_rt_ip_alloc_route")
     (assert-true (fx= (at plain 0) 0) (cat cc ": interposer with its header force-included failed:\n" (at plain 2)))
     (assert-true (fx= (at fortified 0) 0) (cat cc ": fortified interposer with its header force-included failed:\n" (at fortified 2)))
-    (print (cat "[OK] linux_rt_test: interposer needs both leaf objects under " (sh/basename cc)))
+    (print (cat "[OK] linux_rt_test: interposer needs all three Alien-S objects under " (sh/basename cc)))
     0))
 
 ;; Compile and strictly audit `ext/audio_rt/native/adsp_interpose_s.aln` (host + AArch64, generated header
 ;; 13/13, optional-tool ELF/disasm audits with honest `[SKIP]`, and the unit oracle over the leaves and their planted
-;; faults), and compile the dispatch leaves in `ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln` beside it, since the
-;; interposer links both objects.
+;; faults), and compile the dispatch leaves in `ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln` and the interposer itself
+;; beside it, since the library links all three objects.
 (def- compile-and-audit-interpose-s ((root str) (clang str) (tdir str) (obj str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((tgt (host-alien-target))
          (_ (assert-true (not (equal tgt "")) "linux_rt_test requires Linux x86_64 or aarch64 host"))
@@ -520,11 +519,15 @@
                                 "--target" tgt "--file" (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln")
                                 "--out-obj" (sh/path-join tdir "adsp_rt_interpose_leaf_s.o")
                                 "--emit-header" (sh/path-join tdir "adsp_rt_interpose_leaf_s.h")) ""))
+         (r4 (sh/exec-cmd (alien-s-cmd root (cons "-O2" (cons "--verify-ir" (interposer-flags))) tgt
+                                       (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose_s.als")
+                                       (sh/path-join tdir "adsp_rt_interpose_s.o") nil) ""))
          (want (interpose-s-syms)))
     (progn
       (assert-true (fx= (at r1 0) 0) (cat "compile adsp_interpose_s.aln failed:\n" (at r1 1) (at r1 2)))
       (assert-true (fx= (at r2 0) 0) (cat "compile adsp_interpose_s.aln (aarch64) failed:\n" (at r2 1) (at r2 2)))
       (assert-true (fx= (at r3 0) 0) (cat "compile adsp_rt_interpose_leaf_s.aln failed:\n" (at r3 1) (at r3 2)))
+      (assert-true (fx= (at r4 0) 0) (cat "compile adsp_rt_interpose_s.als failed:\n" (at r4 1) (at r4 2)))
       (let* ((gen-txt (read-file gen-h))
              (miss-h (ip-check-hdr (s/split-lines gen-txt) gen-txt want 0)))
         (assert-true (equal miss-h "") miss-h))
@@ -1431,10 +1434,8 @@
       ;; 3. Build every Pure-Alien driver object, then compile & audit Typed Alien-S interposer leaves and build libadsp_rt_interpose.so with FORTIFY enabled.
       (compile-drivers root tdir)
       (compile-and-audit-interpose-s root clang tdir ip-obj)
-      (let ((r-so (sh/exec-cmd (list clang "-O2" "-D_FORTIFY_SOURCE=2"
-                                     "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" (cat "-I" tdir)
-                                     (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
-                                     ip-obj (sh/path-join tdir "adsp_rt_interpose_leaf_s.o") "-ldl" "-pthread" "-o" so-path)
+      (let ((r-so (sh/exec-cmd (interposer-lib-cmd clang (list "-D_FORTIFY_SOURCE=2")
+                                                   (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c") tdir so-path)
                                "")))
         (assert-true (fx= (at r-so 0) 0) (cat "compile interposer failed:\n" (at r-so 1) (at r-so 2))))
 

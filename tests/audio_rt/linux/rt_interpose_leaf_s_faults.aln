@@ -3,8 +3,8 @@
   (export check-preload run-mutants)
   (import sh :as sh)
   (import audio_rt_pool_helpers :only (SubJob Out job pool-check))
-  (import bridges.leaf_suite_helpers :only (plant! kill-count c-cmd each))
-  (import linux.rt_interpose_leaf_s_core :only (assert-true check-run compile-leaf-cmd oracle-link-cmd preload-link-cmd))
+  (import bridges.leaf_suite_helpers :only (plant! kill-count c-cmd each alien-s-cmd in-dir interposer-flags))
+  (import linux.rt_interpose_leaf_s_core :only (assert-true check-run compile-leaf-cmd oracle-link-cmd))
 
   ;; One-site mutants as (label anchor replacement want-exit), each still valid enough to pass --verify-ir.
   (def- mutants () -> (list (vec str))
@@ -50,64 +50,98 @@
                        (cat "mutant " (at row 0) " must fail with rc=" (at row 3) ", got rc=" (str (at rr 0))))) rows)
       (len rows)))
 
-  ;; Mutate C call sites only. Each row names its probe and exact exit status.
+  ;; Faults in what the interposer passes on and keeps, one library per row: the label, the file it is planted in ("als" for the
+  ;; Alien-S module, "c" for the C file), the anchor, its replacement, the probe that has to notice and its exact exit status.
   (def- wrapper-faults () -> (list (vec str))
     (list
-      (vec "plt-recursion" "(int64_t)pl, fread_unlocked_fallback(p, sz, n, s))"
-           "(int64_t)pl, (fread_unlocked)(p, sz, n, s))" "read" "41")
-      (vec "checked-count" "(int64_t)n, (int64_t)sz, (int64_t)pl, fread_unlocked_fallback"
-           "1, (int64_t)sz, (int64_t)pl, fread_unlocked_fallback" "bounds" "42")
-      (vec "unlocked-arguments" "rt == IP_ALT ? real_fread(p, sz, n, s)"
-           "rt == IP_ALT ? real_fread(p, n, sz, s)" "read" "43")
-      (vec "array-overflow" "adsp_rt_ip_reallocarray_route(adsp_s_ip_mul_ovf((int64_t)nmemb, (int64_t)sz),"
-           "adsp_rt_ip_reallocarray_route(adsp_s_ip_mul_ovf((int64_t)nmemb, 1)," "routes" "45")
-      (vec "array-size" "rt == IP_ALT ? real_realloc(ptr, total)"
-           "rt == IP_ALT ? real_realloc(ptr, nmemb)" "routes" "46")
-      (vec "clock-errno" "adsp_rt_ip_clock_nanosleep_result(r, errno, ENOSYS)"
-           "adsp_rt_ip_clock_nanosleep_result(r, ENOSYS, errno)" "routes" "47")))
+      (vec "checked-count" "c" "n, sz, cap, fread_unlocked, (b, sz, n, s))" "1, sz, cap, fread_unlocked, (b, sz, n, s))" "bounds" "42")
+      (vec "unlocked-arguments" "c" "cap, fread_unlocked, (b, sz, n, s))" "cap, fread_unlocked, (b, n, sz, s))" "read" "43")
+      ;; A fallback that calls the public function instead of the leaf binds to a caller's shim through the PLT.
+      (vec "forward-plt" "c"
+           "IP_CHK(size_t, __fread_unlocked_chk, (void *b, size_t cap, size_t sz, size_t n, FILE *s), (b, cap, sz, n, s),\n       n, sz, cap, fread_unlocked, (b, sz, n, s))"
+           "size_t __fread_unlocked_chk(void *b, size_t cap, size_t sz, size_t n, FILE *s) { (void)cap; return (fread_unlocked)(b, sz, n, s); }"
+           "read" "41")
+      (vec "array-overflow" "als" "(array_route (mul_ovf count size)" "(array_route (mul_ovf count 1)" "routes" "45")
+      (vec "array-size" "als" "(call-fn-ptr (field-get Real realloc r) p total)" "(call-fn-ptr (field-get Real realloc r) p count)"
+           "routes" "46")
+      (vec "clock-errno" "als" "(clock_result rc (ptr-load-i32 (ptr-cast (call-leaf errno_at) (ptr i32)) 0) 38)"
+           "(clock_result rc 38 (ptr-load-i32 (ptr-cast (call-leaf errno_at) (ptr i32)) 0))" "routes" "47")
+      ;; The arena: calloc that leaves old bytes, and realloc that moves a block without them.
+      (vec "boot-zero" "als" "(call-leaf boot_alloc (* count size) 1)" "(call-leaf boot_alloc (* count size) 0)" "boot" "48")
+      (vec "boot-copy" "als" "(copy_u8 moved p (copy_len n " "(copy_u8 moved p (copy_len 0 " "boot" "49")
+      ;; An open without its mode, and reads and writes at the start of the file instead of their offset.
+      (vec "open-mode" "c" "mode = va_arg(ap, mode_t);" "(void)va_arg(ap, mode_t);" "files" "50")
+      (vec "pread-offset" "c" "IP_CALL(ssize_t, pread, (int fd, void *b, size_t n, off_t o), (fd, b, n, o))"
+           "IP_CALL(ssize_t, pread, (int fd, void *b, size_t n, off_t o), (fd, b, n, 0 * o))" "files" "51")
+      (vec "pread64-offset" "c" "IP_CALL(ssize_t, pread64, (int fd, void *b, size_t n, off64_t o), (fd, b, n, o))"
+           "IP_CALL(ssize_t, pread64, (int fd, void *b, size_t n, off64_t o), (fd, b, n, 0 * o))" "files" "52")
+      (vec "pread-chk-offset" "c" "IP_CHK(ssize_t, __pread_chk, (int fd, void *b, size_t n, off_t o, size_t cap), (fd, b, n, o, cap)"
+           "IP_CHK(ssize_t, __pread_chk, (int fd, void *b, size_t n, off_t o, size_t cap), (fd, b, n, 0 * o, cap)" "files" "53")
+      (vec "pread64-chk-offset" "c" "IP_CHK(ssize_t, __pread64_chk, (int fd, void *b, size_t n, off64_t o, size_t cap), (fd, b, n, o, cap)"
+           "IP_CHK(ssize_t, __pread64_chk, (int fd, void *b, size_t n, off64_t o, size_t cap), (fd, b, n, 0 * o, cap)" "files" "54")
+      (vec "pwrite-offset" "c" "IP_CALL(ssize_t, pwrite, (int fd, const void *b, size_t n, off_t o), (fd, b, n, o))"
+           "IP_CALL(ssize_t, pwrite, (int fd, const void *b, size_t n, off_t o), (fd, b, n, 0 * o))" "files" "55")
+      (vec "pwrite64-offset" "c" "IP_CALL(ssize_t, pwrite64, (int fd, const void *b, size_t n, off64_t o), (fd, b, n, o))"
+           "IP_CALL(ssize_t, pwrite64, (int fd, const void *b, size_t n, off64_t o), (fd, b, n, 0 * o))" "files" "56")
+      ;; Callback scopes that don't nest: one that enters once at most, and one that leaves them all.
+      (vec "enter-once" "als" "(depth_step (field-get Tls depth mine) 1)" "1" "nested" "57")
+      (vec "leave-all" "als" "(depth_step (field-get Tls depth mine) -1)" "0" "nested" "57")))
 
-  ;; Build the preload library with both leaf objects and the wrapped lookup.
-  (def- build-preload ((base (list str)) (tdir str) (tag str) (src str)) -> str !exec
-    (let* ((so (sh/path-join tdir (cat tag ".so")))
-           (r (sh/exec-cmd (preload-link-cmd base src tdir so) "")))
-      (progn
-        (check-run r (cat "build preload " tag))
-        so)))
+  ;; Command that links a preload library from the C file `src`, the interposer object `obj` and the leaf objects in `tdir`,
+  ;; with the wrapped lookup. It keeps exported calls in the PLT.
+  (def- preload-cmd ((cc str) (tdir str) (src str) (obj str) (so str)) -> (list str)
+    (c-cmd cc (append (list "-O2" "-fPIC" "-fsemantic-interposition" "-shared" "-D_FORTIFY_SOURCE=2" "-Wl,-z,defs"
+                            "-Wl,--wrap=dlsym" "-Wl,--defsym,__wrap_dlsym=ip_probe_lookup" src obj)
+                      (in-dir tdir (list "adsp_interpose_s.o" "adsp_rt_interpose_leaf_s.o" "lookup.o"))
+                      (list "-ldl" "-pthread" "-o" so))))
 
   ;; Apply the preload only inside the test process, with a time limit even on mutated code.
   (def- check-wrapper ((bin str) (so str) (probe str) (no-unlocked bool) (rc str) (stdout str)) -> i64 (!fs-ro !exec)
-    (let* ((env (list (cons "LD_PRELOAD" so) (cons "ADSP_TEST_PROBE" probe) (cons "ADSP_TEST_NO_UNLOCKED" (if no-unlocked "1" nil))))
+    (let* ((env (list (cons "LD_PRELOAD" so) (cons "ADSP_TEST_PROBE" probe) (cons "ADSP_TEST_FILE" (cat so ".file"))
+                      (cons "ADSP_TEST_NO_UNLOCKED" (if no-unlocked "1" nil))))
            (r (sh/exec-timeout 5 env (list bin) "")))
       (assert-true (and (equal (str (at r 0)) rc) (equal (at r 1) stdout))
                    (cat so " " probe " expected exit " rc " and stdout " stdout
                         ", got exit " (str (at r 0)) ":\n" (at r 1) (at r 2)))))
 
-  ;; Run one fault per library build, so a compile failure or another crash cannot count as a kill.
-  (def- run-wrapper-faults ((base (list str)) (tdir str) (bin str) (body str)) -> i64 (!fs !fs-ro !exec !io !actors !try)
-    (let ((rows (wrapper-faults))
-          (stem (lambda ((row (vec str))) -> str (sh/path-join tdir (cat "wrapper_" (at row 0))))))
+  ;; Run one fault per library build, so a compile failure or another crash cannot count as a kill. `body` is the text of the
+  ;; Alien-S module, and `obj` its unchanged object for faults in the C file.
+  (def- run-wrapper-faults ((root str) (cc str) (tdir str) (target str) (src str) (obj str) (bin str) (body str)) -> i64
+      (!fs !fs-ro !exec !io !actors !try)
+    (let* ((rows (wrapper-faults)) (c-body (read-file src))
+           (stem (lambda ((row (vec str))) -> str (sh/path-join tdir (cat "wrapper_" (at row 0)))))
+           (in-c (lambda ((row (vec str))) -> bool (equal (at row 1) "c"))))
       (each (lambda ((row (vec str))) -> bool
-              (progn (write-file (cat (stem row) ".c")
+              (progn (write-file (cat (stem row) "." (at row 1))
                         (plant! (cat "[FAIL] rt_interpose_leaf_s_test: wrapper_" (at row 0) " anchor must match once")
-                                body (at row 1) (at row 2))) t)) rows)
+                                (if (in-c row) c-body body) (at row 2) (at row 3))) t)) rows)
       (pool-check
         (lambda ((row (vec str))) -> SubJob
-          (job (at row 0) (preload-link-cmd base (cat (stem row) ".c") tdir (cat (stem row) ".so")) nil))
+          (job (at row 0) (alien-s-cmd root (cons "-O2" (cons "--verify-ir" (interposer-flags))) target
+                                      (cat (stem row) ".als") (cat (stem row) ".o") nil) nil))
+        (lambda ((row (vec str)) (r Out)) -> i64 (check-run r (cat "compile wrapper_" (at row 0))))
+        (keep-l (lambda ((row (vec str))) -> bool (not (in-c row))) rows))
+      (pool-check
+        (lambda ((row (vec str))) -> SubJob
+          (job (at row 0) (if (in-c row) (preload-cmd cc tdir (cat (stem row) ".c") obj (cat (stem row) ".so"))
+                                         (preload-cmd cc tdir src (cat (stem row) ".o") (cat (stem row) ".so"))) nil))
         (lambda ((row (vec str)) (r Out)) -> i64 (check-run r (cat "build preload wrapper_" (at row 0)))) rows)
       (kill-count (lambda ((row (vec str))) -> bool
-                    (progn (check-wrapper bin (cat (stem row) ".so") (at row 3) t (at row 4) "") t)) rows)))
+                    (progn (check-wrapper bin (cat (stem row) ".so") (at row 4) t (at row 5) "") t)) rows)))
 
-  ;; Build the preload library and replay its probes against each fault, keeping exported calls in the PLT.
-  (def check-preload ((cc str) (tdir str) (src str) (leaf-args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (let* ((bin (sh/path-join tdir "wrapper_probe"))
-           (base (append (c-cmd cc (list "-O2" "-fPIC"
-                               "-fsemantic-interposition" "-shared"
-                               "-D_FORTIFY_SOURCE=2" "-Wl,-z,defs" "-Wl,--wrap=dlsym" "-Wl,--defsym,__wrap_dlsym=ip_probe_lookup" (cat "-I" (sh/dirname src))))
-                         leaf-args))
-           (so (build-preload base tdir "preload" src)))
+  ;; The rows that `f` accepts, in order.
+  (def- keep-l ((f (fn ((vec str)) bool)) (rows (list (vec str)))) -> (list (vec str))
+    (cond ((null rows) nil) ((f (car rows)) (cons (car rows) (keep-l f (cdr rows)))) (t (keep-l f (cdr rows)))))
+
+  ;; Build the preload library from the C file `src` and the interposer object `obj`, run every probe on it, and replay the
+  ;; probes against each fault in `src` and in the interposer source `als`. Returns how many faults were noticed.
+  (def check-preload ((root str) (cc str) (tdir str) (target str) (src str) (als str) (obj str)) -> i64
+      (!io !fs !fs-ro !exec !actors !try)
+    (let ((bin (sh/path-join tdir "wrapper_probe")) (so (sh/path-join tdir "preload.so")))
       (progn
+        (check-run (sh/exec-cmd (preload-cmd cc tdir src obj so) "") "build preload")
         (check-wrapper bin so "read" nil "0" "OK read=4\n")
         (check-wrapper bin so "read" t "0" "OK read=4\n")
-        (check-wrapper bin so "bounds" t "0" "")
-        (check-wrapper bin so "routes" t "0" "")
-        (run-wrapper-faults base tdir bin (read-file src))))))
+        (each (lambda ((probe str)) -> bool (progn (check-wrapper bin so probe t "0" "") t))
+              (list "bounds" "routes" "boot" "files" "nested"))
+        (run-wrapper-faults root cc tdir target src obj bin (read-file als))))))

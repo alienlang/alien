@@ -17,7 +17,7 @@
 (import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target ca-duplex-leaf ca-duplex-flags
            compile-aa-duplex-leaf compile-sanitizer-main probe-sanitizer
            check-clang-layouts check-clang-prototypes shim-common-layout-pins))
-(import bridges.leaf_suite_helpers :only (compile-gate-inlines))
+(import bridges.leaf_suite_helpers :only (compile-gate-inlines interposer-flags interposer-lib-cmd))
 (import audio_rt_pool_helpers :only (Job Done pool-by-label result-of passed all-passed))
 (import result :as res)
 (import sh :as sh)
@@ -316,16 +316,13 @@
       (leaf-job root tmp target "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s" (list "--allow-fp-simd"))
       (leaf-job root tmp target "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s" nil)
       (leaf-job root tmp target "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s" nil)
+      (alien-job root tmp target (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose_s.als") "adsp_rt_interpose_s.o" (interposer-flags))
       (alien-job root tmp target atomics "audio_bridge_atomic.o" atomic-flags)
       (alien-job root tmp target atomics "audio_bridge_atomic_tsan.o" (append atomic-flags (list "--tsan-atomics"))))))
 
-;; Link the RT interposer from its C source and leaves, or report why it can't be built.
+;; Link the RT interposer from its C source and Alien-S objects, or report why it can't be built.
 (def- build-interposer ((clang str) (root str) (tmp str) (so str)) -> bool (!io !exec)
-  (let ((r (sh/exec-cmd (list clang "-std=c11" "-O2" "-shared" "-fPIC"
-                              (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)
-                              (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
-                              (sh/path-join tmp "adsp_interpose_s.o") (sh/path-join tmp "adsp_rt_interpose_leaf_s.o")
-                              "-ldl" "-pthread" "-o" so) "")))
+  (let ((r (sh/exec-cmd (interposer-lib-cmd clang (list "-std=c11") (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c") tmp so) "")))
     (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] build duplex RT interposer:\n" (at r 2))) nil))))
 
 ;; Link the Alien driver and bridge with the real sanitizer-instrumented C adapters and Alien-S leaves in every mode.

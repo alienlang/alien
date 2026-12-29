@@ -29,6 +29,13 @@
 (extern-c c-copy-input "memcpy" ((buf c-ptr) (data c-str) (n u64)) -> c-ptr)
 (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
 (extern-c c-signal "signal" ((num i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-umask "umask" ((mask u32)) -> u32)
+(extern-c c-unlink "unlink" ((path c-ptr)) -> i32)
+(extern-c c-statx "statx" ((dir i32) (path c-str) (flags i32) (mask u32) (out c-ptr)) -> i32)
+(extern-c c-close-fd "close" ((fd i32)) -> i32)
+(extern-c c-write "write" ((fd i32) (data c-str) (n u64)) -> i64)
+(extern-c c-pread-chk "__pread_chk" ((fd i32) (buf c-ptr) (n u64) (off i64) (cap u64)) -> i64)
+(extern-c c-pread64-chk "__pread64_chk" ((fd i32) (buf c-ptr) (n u64) (off i64) (cap u64)) -> i64)
 
 ;; A passing comparison counts once. A mismatch exits with the code assigned to the leaf.
 (def- check-leaf ((code i64) (got int) (want int)) -> i64 !ffi
@@ -217,6 +224,62 @@
                 (c-free p)
                 (if (= (c-clock 1 0 bad null-ptr) 22) 0 47))))))))) ; CLOCK_MONOTONIC, EINVAL
 
+;; Open a new file with mode 0640 through the libc function `name`, where the two "at" forms also take a directory, and return the
+;; descriptor, or -1 when statx reports another mode. The flags are O_RDWR|O_CREAT|O_EXCL.
+(def- create-mode ((name str) (path int) (out int)) -> i64 !ffi
+  (c-unlink path)
+  (let* ((f (c-dlsym (ffi-null-ptr) name))
+         (fd (if (member name (list "openat" "openat64"))
+               (call-c-fn (c-fn (i32 c-ptr i32 u32) -> i32) f -100 path 194 416)
+               (call-c-fn (c-fn (c-ptr i32 u32) -> i32) f path 194 416))))
+    (if (and (fx>= fd 0) (= (c-statx fd "" 4096 2 out) 0) (= (fxand (ffi-read-u16 out 28) 4095) 416)) fd -1))) ; AT_EMPTY_PATH
+
+;; Whether each open in `names` creates its file with the mode it was given.
+(def- modes-kept ((path int) (out int) (names (list str))) -> bool !ffi
+  (or (null names)
+      (let ((fd (create-mode (car names) path out)))
+        (and (fx>= fd 0) (= (c-close-fd fd) 0) (modes-kept path out (cdr names))))))
+
+;; Whether `n` bytes read into `buf` are exactly `text`.
+(def- got ((n int) (buf int) (text str)) -> bool !ffi (and (= n (len text)) (equal (ffi-read-str buf (len text)) text)))
+
+;; Read and write in the middle of a file that holds "abcdefgh". Returns 0, or the code of the first call that lost its offset.
+(def- check-offsets ((fd i64) (buf int)) -> i64 !ffi
+  (let ((io (lambda ((name str) (n i64) (off i64)) -> int
+              (call-c-fn (c-fn (i32 c-ptr u64 i64) -> i64) (c-dlsym (ffi-null-ptr) name) fd buf n off))))
+    (cond ((not (= (c-write fd "abcdefgh" 8) 8)) 66)
+          ((not (got (io "pread" 2 5) buf "fg")) 51)
+          ((not (got (io "pread64" 2 3) buf "de")) 52)
+          ((not (got (c-pread-chk fd buf 2 1 8) buf "bc")) 53)
+          ((not (got (c-pread64-chk fd buf 2 6 8) buf "gh")) 54)
+          ((not (and (= (io "pwrite" 2 1) 2) (got (io "pread" 4 0) buf "aghd"))) 55)
+          ((not (and (= (io "pwrite64" 2 4) 2) (got (io "pread" 4 3) buf "dagg"))) 56)
+          (t 0))))
+
+;; Create files at ADSP_TEST_FILE through each open, then use the last one's offsets.
+(def- probe-files () -> i64 !ffi
+  (let ((path (c-getenv "ADSP_TEST_FILE")) (out (c-calloc 1 256)))
+    (if (or (= path 0) (= out 0))
+      60
+      (progn
+        (c-umask 0)
+        (if (not (modes-kept path out (list "open" "open64" "openat" "openat64")))
+          (progn (c-unlink path) 50)
+          (let* ((fd (create-mode "open" path out)) (rc (check-offsets fd out)))
+            (c-close-fd fd) (c-unlink path)
+            rc))))))
+
+;; A callback scope inside another: leaving the inner one must not end the outer one, and leaving too often must not count.
+(def- probe-nested () -> i64 !ffi
+  (let* ((en (c-dlsym (ffi-null-ptr) "adsp_rt_enter_callback"))
+         (lv (c-dlsym (ffi-null-ptr) "adsp_rt_leave_callback"))
+         (in (c-dlsym (ffi-null-ptr) "adsp_rt_in_callback"))
+         (step (lambda ((f int)) -> i64 (progn (call-c-fn (c-fn () -> void) f) (call-c-fn (c-fn () -> i32) in)))))
+    (if (or (= en 0) (= lv 0) (= in 0))
+      60
+      (let* ((a (step en)) (b (step en)) (c (step lv)) (d (step lv)) (e (step lv)) (f (step en)) (g (step lv)))
+        (if (equal (list a b c d e f g) (list 1 1 1 0 0 1 0)) 0 57)))))
+
 ;; Run differential checks unless the preload harness selected one of the wrapper probes.
 (def main () -> i64 (!ffi !io)
   (let ((probe (c-getenv "ADSP_TEST_PROBE")))
@@ -228,6 +291,9 @@
         ("read" (probe-read nil))
         ("bounds" (probe-read t))
         ("routes" (probe-routes))
+        ("files" (probe-files))
+        ("nested" (probe-nested))
+        ("boot" 0) ; the lookup adapter has run its checks by now
         (else 65)))))
 
 ;;; dlsym adapter link unit
@@ -235,10 +301,35 @@
 (extern-c c-real-dlsym "__real_dlsym" ((h c-ptr) (name c-ptr)) -> c-ptr)
 (extern-c c-strcmp "strcmp" ((name c-ptr) (wanted c-str)) -> i32)
 (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-exit "_Exit" ((rc i32)) -> void)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-realloc "realloc" ((p c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memset "memset" ((buf c-ptr) (value i32) (size u64)) -> c-ptr)
+
+;; Whether `n` bytes at `p` equal `v`.
+(def- filled? ((p int) (n i64) (v i64)) -> bool !ffi
+  (or (fx= n 0) (and (fx= (ffi-read-u8 p (fx- n 1)) v) (filled? p (fx- n 1) v))))
+
+;; Allocate while the interposer resolves its symbols, so that the arena serves each call. The arena starts out as zeros and
+;; is never reused, so the bytes after the first block are filled before calloc and realloc take them. Exits on a mismatch.
+(def- check-boot () -> i64 !ffi
+  (let* ((a (c-malloc 16)) (_ (c-memset (ffi-ptr-add a 16) 165 160)) (z (c-calloc 4 8)))
+    (cond ((not (= z (ffi-ptr-add a 32))) (progn (c-exit 64) 0)) ; not the next arena block
+          ((not (filled? z 32 0)) (progn (c-exit 48) 0))
+          (t (c-memset z 90 32)
+             (let ((r (c-realloc z 64)))
+               (if (and (= r (ffi-ptr-add z 48)) (filled? r 32 90)) 0 (progn (c-exit 49) 0)))))))
+
+;; Whether this lookup is the first one of the "boot" probe.
+(def- boot-probe? ((name int)) -> bool !ffi
+  (let ((probe (c-getenv "ADSP_TEST_PROBE")))
+    (and (not (= probe 0)) (= (c-strcmp probe "boot") 0) (= (c-strcmp name "malloc") 0))))
 
 ;; Hide only named optional entries. Keep this entry in the preload DSO so RTLD_NEXT
 ;; in the real dlsym starts from the interposer, even during its first initialization.
 (def- mask-lookup ((h int) (name int)) -> int !ffi
+  (if (boot-probe? name) (check-boot) 0)
   (if (or (= (c-strcmp name "__fread_unlocked_chk") 0)
           (= (c-strcmp name "reallocarray") 0)
           (= (c-strcmp name "clock_nanosleep") 0)

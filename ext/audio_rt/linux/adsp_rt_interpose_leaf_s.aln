@@ -4,13 +4,13 @@
 ;;; `../native/adsp_interpose_s.aln`, so this module holds only the precedence that used to sit
 ;;; inside the C wrappers: which allocator serves a call while symbols are still resolving, when a
 ;;; fortified entry point must abort instead of forwarding, and which member of a fallback chain
-;;; wins. C keeps the parts that can't move, namely the intercepted signatures themselves, the
-;;; `dlsym(RTLD_NEXT)` table, the initial-exec TLS words and the varargs it has to consume.
+;;; wins. `adsp_rt_interpose_s.als` calls these leaves, from the functions it replaces and when it picks what a
+;;; function of `adsp_rt_interpose.c` calls.
 ;;; Compiled with `--alien-s --hidden -O2 --verify-ir --emit-header adsp_rt_interpose_leaf_s.h`;
 ;;; `--verify-ir` runs the independent `--strict-unpriv` IR verifier, which isn't a compiler flag.
 ;;;
-;;; The route bindings match the IP_* enum in `adsp_rt_interpose.c`. Flags read as booleans,
-;;; so any nonzero value counts as set. Each leaf decides from its arguments alone.
+;;; The route bindings match the numbers that `adsp_rt_interpose_s.als` lists beside its imports. Flags
+;;; read as booleans, so any nonzero value counts as set. Each leaf decides from its arguments alone.
 
 ;; Route a plain allocation: the bootstrap arena serves it while this thread is resolving symbols
 ;; or when the real symbol never resolved, because calling through a null or half-published table
@@ -68,21 +68,21 @@
 
 ;; Pick a fallback chain's winner, for the fortified stdio forms that can degrade to the plain
 ;; symbol and for `fread_unlocked`. The wrapper still owns what "no symbol" returns, because that
-;; differs between a count, `EOF` and -1, and only the C signature knows which one its callers expect.
+;; differs between a count, `EOF` and -1, and only the caller knows which one its signature needs.
 (def adsp_rt_ip_chain_route ((has_primary i64) (has_secondary i64)) -> i64
   (let ((real i64 0) (no_symbol i64 2) (alt i64 5))
     (if (!= has_primary 0) (return real))
     (return (if (!= has_secondary 0) alt no_symbol))))
 
 ;; Return 1 iff `mremap` flags carry the fixed-address bit the caller passed in, which is the only
-;; case that consumes a varargs address. The mask comes from C because `MREMAP_FIXED` is a libc
+;; case that consumes a varargs address. The mask is an argument because `MREMAP_FIXED` is a libc
 ;; header value, and a zero mask therefore never claims an argument that isn't there.
 (def adsp_rt_ip_mremap_fixed ((flags i64) (fixed_mask i64)) -> i64
   (return (if (!= (bit-and flags fixed_mask) 0) 1 0)))
 
 ;; Map the raw `clock_nanosleep` syscall fallback onto that function's return contract, which
 ;; reports an error number directly instead of returning -1. A failure that somehow left `errno`
-;; clear still has to report something, so it falls back to the `ENOSYS` value C passed in.
+;; clear still has to report something, so it falls back to the `ENOSYS` value the caller passed in.
 (def adsp_rt_ip_clock_nanosleep_result ((rc i64) (err i64) (enosys i64)) -> i64
   (if (= rc 0) (return 0))
   (return (if (!= err 0) err enosys)))

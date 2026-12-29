@@ -3,6 +3,7 @@
   (import audio_rt_host_helpers :only (aa-core-leaf-flags ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags find-tool compile-aa-duplex-leaf))
   (import sh :as sh)
   (import audio_rt_pool_helpers :only (Job all-passed pool-by-label))
+  (import bridges.leaf_suite_helpers :only (interposer-flags interposer-lib-cmd))
   (import native.native_shim_test_support :only (fail run-out))
   (import native.native_shim_test_build :only (Modes inline-jobs promote-inlines))
   (import native.native_shim_test_units :only (audit-cb-s-obj))
@@ -58,6 +59,7 @@
           (leaf "ext/audio_rt/android/adsp_aaudio_core_leaf_s.als" "adsp_aaudio_core_leaf_s" (aa-core-leaf-flags))
           (leaf "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s" nil)
           (leaf "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s" nil)
+          (alien-job root tmp target "ext/audio_rt/linux/adsp_rt_interpose_s.als" "adsp_rt_interpose_s.o" (interposer-flags))
           (leaf "ext/audio_rt/android/adsp_oboe_host_leaf_s.aln" "adsp_oboe_host_leaf_s" nil)
           (leaf "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln" "adsp_coreaudio_host_leaf_s" (list fp))
           (leaf "ext/audio_rt/android/adsp_aaudio_host_leaf_s.aln" "adsp_aaudio_host_leaf_s" nil)
@@ -66,10 +68,8 @@
 
   ;; Build the LD_PRELOAD interposer at `so`, or report why it couldn't be built.
   (def- build-interposer ((clang str) (root str) (tmp str) (so str)) -> bool (!io !exec)
-    (not (null (run-out (list clang "-shared" "-fPIC" "-O2" "-Wall" "-Wextra" (cat "-I" tmp)
-                              (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
-                              (sh/path-join tmp "adsp_interpose_s.o") (sh/path-join tmp "adsp_rt_interpose_leaf_s.o")
-                              "-ldl" "-pthread" "-o" so) "interposer compile"))))
+    (not (null (run-out (interposer-lib-cmd clang nil (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c") tmp so)
+                            "interposer compile"))))
 
   ;; Compile every object of the suite in `tmp` and check the headers behind them. False when a step failed.
   (def build-objects ((clang str) (root str) (tmp str) (target str) (so str) (rows Modes) (cxx bool) (glibc bool))

@@ -1148,11 +1148,13 @@ Each shim header holds C copies of the Alien-S leaves its C file calls on `_WIN3
 S3-8a covers everything else these files need, so POSIX builds can switch first. The C must stay until Windows objects
 exist.
 
-**Stays C, 2 files and `360` lines:**
+**Stays C, 2 files and `179` lines:**
 
-- `linux/adsp_rt_interpose.c` (337) and `linux/adsp_rt_interpose.h` (23). The interposer must define variadic
-  functions such as `open` and `printf`, and it uses initial-exec thread-local storage in a shared library.
-  Its leaves have no C copies: every build links both Typed Alien-S objects.
+- `linux/adsp_rt_interpose.c` (156) and `linux/adsp_rt_interpose.h` (23). `linux/adsp_rt_interpose_s.als` is the
+  interposer now. Alien-S leaves have no unwind tables, so the C file must define every function that can be a
+  cancellation point, or a canceled thread would skip its destructors. It must also define variadic functions such as
+  `printf` and glibc's names with a leading underscore, and it holds a constructor and initial-exec thread-local storage
+  in a shared library.
 
 **S3-8e deletes none of these files,** because none of them converts `i16` samples.
 

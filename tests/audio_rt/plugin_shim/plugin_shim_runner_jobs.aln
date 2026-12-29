@@ -6,6 +6,7 @@
   (import str :as s)
   (import plugin_shim.header_checks :as headers)
   (import audio_rt_pool_helpers :only (Job))
+  (import bridges.leaf_suite_helpers :only (interposer-flags interposer-lib-cmd))
 
   ;; Functions and leaves the driver calls through the ABI probe.
   (def probed-symbols () -> (list str)
@@ -28,7 +29,7 @@
                        flags)))
 
   ;; Everything that builds from checked-in sources alone: the driver and the plugin FP leaf driver, the Pure-Alien bridge
-  ;; library, the RT interposer's two leaves, the bytes-and-views leaves of the AUv3 callback bridge, the leaves behind the
+  ;; library, the RT interposer and its two leaf modules, the bytes-and-views leaves of the AUv3 callback bridge, the leaves behind the
   ;; WASAPI shim (all with the headers their C includes) and the bridge's Typed Alien-S atomics.
   (def source-jobs ((root str) (tmp str) (target str)) -> (list Job)
     (let* ((libs (list "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt") "--strict-types"))
@@ -41,6 +42,7 @@
                    (list "--alien-s" "--hidden" "--emit-header" (sh/path-join tmp "adsp_interpose_s.h")))
         (alien-job "compile interposer dispatch leaf" root tmp target "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s.o"
                    (list "--alien-s" "--hidden" "--emit-header" (sh/path-join tmp "adsp_rt_interpose_leaf_s.h")))
+        (alien-job "compile interposer" root tmp target "ext/audio_rt/linux/adsp_rt_interpose_s.als" "adsp_rt_interpose_s.o" (interposer-flags))
         (alien-job "compile plugin_fp_leaf_driver" root tmp target "tests/audio_rt/bridges/plugin_fp_leaf_driver.aln" "plg_fp_leaf.o" driver)
         (alien-job "compile AUv3 render leaf" root tmp target "ext/audio_rt/apple/adsp_auv3_render_leaf_s.aln" "adsp_auv3_render_leaf_s.o"
                    (list "--alien-s" "--hidden" "--allow-fp-simd" "--emit-struct-defs"
@@ -50,12 +52,10 @@
         (alien-job "compile bridge atomics" root tmp target "tests/audio_rt/bridges/audio_bridge_atomic_s.aln" "audio_bridge_atomic.o"
                    (list "--alien-s" "--hidden" "--allow-static-mut")))))
 
-  ;; Link the RT interposer from its C source and leaves, or report why it can't be built.
+  ;; Link the RT interposer from its C source and Alien-S objects, or report why it can't be built.
   (def build-interposer ((clang str) (root str) (tmp str)) -> bool (!io !exec)
-    (let ((r (sh/exec-cmd (list clang "-shared" "-fPIC" "-O2" "-Wall" "-Wextra" (cat "-I" tmp)
-                                (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
-                                (sh/path-join tmp "adsp_interpose_s.o") (sh/path-join tmp "adsp_rt_interpose_leaf_s.o")
-                                "-ldl" "-pthread" "-o" (sh/path-join tmp "libadsp_rt_interpose.so")) "")))
+    (let ((r (sh/exec-cmd (interposer-lib-cmd clang nil (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c") tmp
+                                                  (sh/path-join tmp "libadsp_rt_interpose.so")) "")))
       (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] interposer compile:\n" (at r 2))) nil))))
 
   ;; The compile-time part of a mode's flags. The header object is only compiled, so linker inputs don't apply.

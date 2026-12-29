@@ -3,7 +3,7 @@
 (module bridges.leaf_suite_helpers
   (export each all-p map-l fold-l first-p count-p kill-count count-text plant-once plant!
           first-missing host-target minos cmd-ok cmd-must alien-s-cmd verify-obj-cmd driver-cmd unwrap
-          need! bad in-dir first-tool c-cmd range-l host-alien-target compile-gate-inlines)
+          need! bad in-dir first-tool c-cmd range-l host-alien-target compile-gate-inlines interposer-flags interposer-lib-cmd)
   (import sh :as sh)
   (import str :as s)
   (import result :as res)
@@ -86,6 +86,18 @@
   (def alien-s-cmd ((root str) (flags (list str)) (tgt str) (src str) (obj str) (tail (list str))) -> (list str)
     (append (list (sh/path-join root "build/alien") "--alien-s") flags
             (list "--target" tgt "--file" src "--out-obj" obj) tail))
+
+  ;; Compile flags of the Linux interposer module: its storage, its libc calls and the constants it reads from its C file.
+  (def interposer-flags () -> (list str)
+    (list "--hidden" "--allow-static-mut" "--allow-extern-c"
+          "--allow-extern-object" "adsp_ip_host:52:4:linker"))
+
+  ;; Link the interposer library `so` from its C file `src` and its three objects in `dir`. A canceled thread unwinds through
+  ;; the C file's frames, so every build asks for their unwind tables.
+  (def interposer-lib-cmd ((cc str) (flags (list str)) (src str) (dir str) (so str)) -> (list str)
+    (append (list cc "-O2" "-fasynchronous-unwind-tables" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror") flags
+            (cons src (in-dir dir (list "adsp_interpose_s.o" "adsp_rt_interpose_leaf_s.o" "adsp_rt_interpose_s.o")))
+            (list "-ldl" "-pthread" "-o" so)))
 
   ;; Independent strict verifier over the MIR and object a leaf compile emitted.
   (def verify-obj-cmd ((root str) (flags (list str)) (tgt str) (mir str) (obj str) (tail (list str))) -> (list str)

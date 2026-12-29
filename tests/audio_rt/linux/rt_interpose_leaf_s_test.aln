@@ -1,7 +1,8 @@
 ;;; tests/audio_rt/linux/rt_interpose_leaf_s_test.aln -- differential parity and mutation kills for the
 ;;; interposer dispatch leaves. The suite verifies the leaves for the host and AArch64, audits hidden and
 ;;; undefined symbols where binutils exists, runs an Alien oracle against the leaf object, and catches
-;;; leaf mutants plus C wrapper faults in the preload library.
+;;; leaf mutants plus wrapper faults in the preload library. It also checks which symbols the interposer looks up and exports, and
+;;; that canceling a thread inside an intercepted call runs its C++ destructors.
 
 (import sh :as sh)
 (import bridges.leaf_suite_helpers :only (host-target))
