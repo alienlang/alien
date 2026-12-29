@@ -55,10 +55,14 @@
 (def- want ((base str) (prep str) (m str)) -> bool (!io !fs !actors !try !exec)
   (let ((got (after base prep))) (check (cat prep ": " got "instead of " m) (equal got m))))
 
+;; All files of a new node follow the umask, 0644 without it, whichever is made first.
+(def- new-node ((base str) (umask str) (m str)) -> bool (!io !fs !actors !try !exec)
+  (let* ((_r (sh/rm-rf base)) (_m (sh/mkdir-p base))
+         (r (sys-exec (list "/bin/sh" "-c" "umask $1; exec \"$2\" -- --new \"$3\" 2>&1" "sh" umask (sys-readlink "/proc/self/exe") base) "")) (got (modes (cat base "/node-0"))))
+    (check (cat "a new node, umask " umask ": " (nth 1 r) got) (and (fx= (car r) 0) (equal got (cat "wal " m " meta " m " "))))))
 (def- test-rights ((base str)) -> bool (!io !fs !actors !try !exec)
   (progn
-    (let* ((_m (sh/mkdir-p base)) (st (open-store base)) (_c (close-store st)) (d (cat base "/node-0")) (f (shell "touch fresh; stat -c %a fresh" d)) (m (sub f 0 3)))
-      (check (cat "a new node: " (modes d)) (equal (modes d) (cat "wal " m " meta " m " "))))
+    (new-node base "0000" "644") (new-node base "0002" "644") (new-node base "0022" "644") (new-node base "0027" "640") (new-node base "0077" "600")
     (want base "chmod 600 *.bin" (all-of "600")) (want base "chmod 644 *.bin" (all-of "644")) (want base "chmod 640 *.bin" (all-of "600"))
     (want base "chmod 664 *.bin" (all-of "644")) (want base "chmod g+s . && chmod 640 *.bin" (all-of "640"))
     (want base "chmod 644 *.bin && chmod 600 wal.bin" "snap 600 wal 600 meta 644 ")
@@ -66,11 +70,14 @@
     (want base "chmod 600 *.bin && rm wal.bin" (all-of "600"))
     (want base "chmod 644 *.bin && rm wal.bin && ln -s nothing snap.bin" "snap 600 wal 644 meta 644 ")
     (want base "chmod 644 *.bin && rm wal.bin && ln -s nothing wal.bin" "snap 644 wal 600 meta 644 ") (want base "rm *.bin" (all-of "600"))))
-;; The first start has no term yet, so a missing log is no damage: the new one is as private as meta.bin.
+;; The first start has no term yet, so a missing log is no damage: the new one is as private as meta.bin, and the
+;; other way round. A node with one file isn't new.
 (def- test-missing-log ((base str)) -> bool (!io !fs !actors !try !exec)
   (let* ((_r (sh/rm-rf base)) (_m (sh/mkdir-p base)) (d (cat base "/node-0")) (_1 (close-store (open-store base)))
          (_c (shell "chmod 600 meta.bin; rm wal.bin" d)) (_2 (close-store (open-store base))))
-    (check (cat "a log that is missing at a start: " (modes d)) (equal (modes d) "wal 600 meta 600 "))))
+    (progn (check (cat "a log that is missing at a start: " (modes d)) (equal (modes d) "wal 600 meta 600 "))
+      (shell "rm meta.bin" d) (close-store (open-store base))
+      (check (cat "metadata that is missing at a start: " (modes d)) (equal (modes d) "wal 600 meta 600 ")))))
 ;; A second name of another file, and a link to it, at the temporary names.
 (def- test-links ((base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
   (let* ((m (after base "echo precious > ../other; ln ../other wal.bin.tmp; ln -s ../other snap.bin.tmp; ln ../other meta.bin.tmp; chmod 600 *.bin"))
@@ -100,7 +107,7 @@
                             "sh" umask (sys-readlink "/proc/self/exe") base) "")))
     (check (cat "umask " umask ", fchmod fails: rc=" (str (car r)) " " (nth 1 r) " then " (modes d) (texts base))
       (and (not (fx= (car r) 0)) (fx>= (string-find (nth 1 r) "FAIL: snapshot: " 0) 0) (equal (modes d) "wal 600 meta 600 ")
-           (equal (texts base) "0:one,two")))))
+           (equal (shell "ls -A | grep -c tmp" d) "0\n") (equal (texts base) "0:one,two")))))
 ;; Only the log is missing at the first start again, and the new one can't be opened: no start, and it doesn't stay.
 (def- test-log-shut ((base str)) -> bool (!io !fs !actors !try !exec)
   (let* ((_r (sh/rm-rf base)) (_m (sh/mkdir-p base)) (d (cat base "/node-0")) (_1 (close-store (open-store base)))
@@ -115,14 +122,13 @@
     (check (cat "a new node with umask 0777: rc=" (str (car r)) " " (nth 1 r) (modes (cat base "/node-0")))
       (and (not (fx= (car r) 0)) (equal (modes (cat base "/node-0")) "")))))
 (def- run () -> i64 (!io !fs !fs-ro !actors !try !exec)
-  (let ((args (cli-args)))
+  (let* ((args (cli-args)) (what (if (null args) "" (car args))) (base (if (null args) "" (nth 1 args))))
     (cond
-      ((and (not (null args)) (equal (car args) "--child"))
-       (progn (history (nth 1 args) "true") 0))
-      ((and (not (null args)) (equal (car args) "--snap"))
-       (let ((st (open-store (nth 1 args)))) (progn (snap st 2) (close-store st) 0)))
+      ((equal what "--child") (progn (history base "true") 0))
+      ((equal what "--new") (progn (close-store (open-store base)) 0))
+      ((equal what "--snap") (let ((st (open-store base))) (progn (snap st 2) (close-store st) 0)))
       (t
-       (let ((_ (sh/with-temp-dir "raft_store_rights"
+      (let ((_ (sh/with-temp-dir "raft_store_rights"
                   (lambda ((root str)) -> bool
                     (progn (test-rights (cat root "/a")) (test-missing-log (cat root "/b")) (test-links (cat root "/c")) (test-one-open (cat root "/d"))
                       (test-made-shut (cat root "/f"))

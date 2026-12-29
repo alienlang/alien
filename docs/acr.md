@@ -56,11 +56,11 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
       - When a node can't say any more what is in its `wal.bin`, after a disk error for example, it says so, writes nothing more
         and doesn't lead: another server takes over. A cluster of one server can still be read. Stop the cluster and start it
         again when the disk is well.
-      - The files of a new node follow the umask. When a node writes a file new, as at a snapshot, it keeps the rights of the
-        old one, so files with mode `0600` stay private. The group of a file can't be seen, so it gets no more rights than
-        everybody has, unless the directory of the node is setgid (`chmod g+s`). To protect a node altogether, protect the data
-        directory (`chmod 700`). A new file that its owner can't open, because of the umask and a failed `fchmod`, replaces
-        none: the snapshot is refused, and the old files stay.
+      - The files of a new node follow the umask (`0644` without one). When a node writes a file new, as at a snapshot,
+        it keeps the rights of the old one, so files with mode `0600` stay private. The group of a file can't be seen,
+        so it gets no more rights than everybody has, unless the directory of the node is setgid (`chmod g+s`). To
+        protect a node altogether, protect the data directory (`chmod 700`). A new file that its owner can't open,
+        because of the umask and a failed `fchmod`, replaces none: the snapshot is refused, and the old files stay.
       - A node takes a snapshot by itself after 256 entries or 64 MiB of them. That shortens `wal.bin`, and holds up writes for
         a moment: 0.2 to 0.7 s with 60 MiB of data on a busy disk. A start reads a log of any length, in pieces, and says so
         when it takes more than 10 seconds.

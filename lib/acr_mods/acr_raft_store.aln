@@ -422,17 +422,18 @@
         (let ((m (fxor (fxand (at s 3) 511) 384)))
           (if (and (vecp d) (not (fx= (fxand (at d 3) 1024) 0))) m (fxand m (fxor 455 (fxshl (fxand m 7) 3))))))))
 
-  ;; The rights of a new file name in dir: those of the file that it replaces. One that replaces none gets those of the
-  ;; first that is there of wal.bin, which holds the same keys and values as snap.bin, meta.bin and snap.bin. A link to
-  ;; nothing isn't there. When there is none at all, a new node (fresh) follows the umask, -1, and what a running one
-  ;; writes is private.
-  (def- mode-for ((dir str) (names (list str)) (fresh bool)) -> i64 !fs
-    (if (null names) (if fresh -1 384)
-      (let ((p (cat dir "/" (car names))))
-        (if (equal (fd-fstatat -100 p 0) -2) (mode-for dir (cdr names) fresh) (mode-like dir p)))))
-  (def- mode-of ((dir str) (name str) (fresh bool)) -> i64 !fs
+  ;; The rights of a new file name in dir: those of the file that it replaces. One that replaces none follows the umask
+  ;; (-1) in a new node, which open-node says (new). Otherwise it gets those of the first that is there of wal.bin, which
+  ;; holds the same keys and values as snap.bin, meta.bin and snap.bin, and is private when there is none. A link to
+  ;; nothing isn't there.
+  (def- mode-of ((dir str) (name str) (new bool)) -> i64 !fs
     (let ((p (cat dir "/" name)))
-      (if (equal (fd-fstatat -100 p 1) -2) (mode-for dir (list "wal.bin" "meta.bin" "snap.bin") fresh) (mode-like dir p))))
+      (cond (new -1) ((no-name-p p) (mode-for dir (list "wal.bin" "meta.bin" "snap.bin"))) (t (mode-like dir p)))))
+  (def- mode-for ((dir str) (names (list str))) -> i64 !fs
+    (if (null names) 384
+      (let ((p (cat dir "/" (car names)))) (if (equal (fd-fstatat -100 p 0) -2) (mode-for dir (cdr names)) (mode-like dir p)))))
+  ;; True when nothing has the name path, no link either.
+  (def- no-name-p ((path str)) -> bool !fs (equal (fd-fstatat -100 path 1) -2))
 
   ;; A new file at path, open for reading and appending, or -errno. What has this name is removed first, and nothing that
   ;; appears there since is opened: so nothing is written through a link, or into a file with a second name. mode as
@@ -447,11 +448,11 @@
   (def- opens-p ((path str)) -> bool !fs (let ((fd (fd-open path 2 0))) (and (fx>= fd 0) (fx= (fd-close fd) 0))))
 
   ;; Atomically write data to the file name in dir via temp file -> append -> fdatasync -> rename -> fsync-dir, and return
-  ;; the descriptor that made it, which is at its end.
-  (def- write-kept ((dir str) (name str) (data str) (fresh bool)) -> (Result i64 str) (!fs !try)
+  ;; the descriptor that made it, which is at its end. After an error the temporary file is gone.
+  (def- write-kept ((dir str) (name str) (data str) (new bool)) -> (Result i64 str) (!fs !try)
     (let* ((path (cat dir "/" name))
            (tmp (cat path ".tmp"))
-           (fd (open-new tmp (mode-of dir name fresh))))
+           (fd (open-new tmp (mode-of dir name new))))
       (if (fx< fd 0)
         (Err (cat "open failed: " tmp))
         (let ((why
@@ -463,10 +464,10 @@
                    (let ((rn (xa-try (lambda () -> bool (sys-rename tmp path)))))
                      (cond ((not (and (vecp rn) (eq (at rn 0) 'ok) (at rn 1))) (cat "rename failed: " tmp " -> " path))
                            ((fx>= (fd-fsync-dir dir) 0) "") (t (cat "fsync-dir failed: " dir))))))))
-          (if (equal why "") (Ok fd) (let ((_ (fd-close fd))) (Err why)))))))
+          (if (equal why "") (Ok fd) (let ((_ (fd-close fd)) (_u (fd-unlinkat -100 tmp 0))) (Err why)))))))
   ;; The same for a file that nobody writes to afterwards.
-  (def- write-atomic ((dir str) (name str) (data str) (fresh bool)) -> (Result bool str) (!fs !try)
-    (match (write-kept dir name data fresh) ((Ok fd) (let ((_ (fd-close fd))) (Ok t))) ((Err e) (Err e))))
+  (def- write-atomic ((dir str) (name str) (data str) (new bool)) -> (Result bool str) (!fs !try)
+    (match (write-kept dir name data new) ((Ok fd) (let ((_ (fd-close fd))) (Ok t))) ((Err e) (Err e))))
 
   ;; Read remaining bytes [off, sz) from already-open regular fd in <=64 MiB chunks into !strbuf (256 MiB cap, zero path reopen/TOCTOU, short-read/EOF safe!).
   (def- pread-chunks-fd ((fd i64) (off i64) (sz i64) (sb !strbuf)) -> str (!fs)
@@ -1032,9 +1033,9 @@
   (def- lock-key ((node-id i64)) -> i64 (fx- -1 node-id))
 
   ;; Open wal.bin in append mode at a start, writing the 8-byte header when creating a new/empty file.
-  (def- open-wal-append ((dir str) (fresh bool)) -> i64 !fs
+  (def- open-wal-append ((dir str) (new bool)) -> i64 !fs
     (let* ((p (cat dir "/wal.bin")) (old (fd-open p 98 0))
-           (fd (if (fx= old -2) (open-new p (mode-of dir "wal.bin" fresh)) old)))
+           (fd (if (fx= old -2) (open-new p (mode-of dir "wal.bin" new)) old)))
       (cond
         ((fx< fd 0) -1)
         ((and (fx= old -2) (not (opens-p p))) (progn (fd-close fd) (fd-unlinkat -100 p 0) -1))
@@ -1081,18 +1082,19 @@
     (match (recover-dir-with-crc ndir default-voters t (WINDOW-BYTES))
       ((Err e) (Err e))
       ((Ok pr)
-       ;; A new node has no file at all yet.
-       (let* ((rec (at pr 0)) (mpath (cat ndir "/meta.bin")) (fresh (fx= (mode-of ndir "meta.bin" t) -1)))
+       ;; A new node has no file at all yet. Nothing else counts as one: all of its files follow the umask.
+       (let* ((rec (at pr 0)) (mpath (cat ndir "/meta.bin"))
+              (new (and (no-name-p mpath) (no-name-p (cat ndir "/wal.bin")) (no-name-p (cat ndir "/snap.bin")))))
          (match (match (read-optional-file mpath)
                   ((Err e) (Err e))
                   ((Ok nil)
                    (write-atomic ndir "meta.bin"
                      (encode-meta-file (raftrecovered-term rec) (raftrecovered-voted-for rec)
-                       (raftrecovered-voters rec) (raftrecovered-snap-voters rec)) fresh))
+                       (raftrecovered-voters rec) (raftrecovered-snap-voters rec)) new))
                   ((Ok _) (Ok t)))
            ((Err e) (Err e))
            ((Ok _)
-            (let ((fd (open-wal-append ndir fresh)))
+            (let ((fd (open-wal-append ndir new)))
               (if (fx< fd 0) (Err (cat "failed to open wal.bin in " ndir)) (Ok (vec rec (at pr 1) fd (at pr 2)))))))))))
 
   ;; Say after 10 s, and then every minute, that a node is still reading its files. Any message ends this actor.
