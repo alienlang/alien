@@ -884,28 +884,39 @@
                                     (and (equal dty "f32") (equal s-ty "i32")) (and (equal dty "i32") (equal s-ty "f32")))))
               (ndef (if pair-ok (put def-m d0 (list 'bc-from s-ty src-op)) def-m)))
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m ndef subst ext1 tmp-id acc-keep nchg-keep))))))
-;; Folds or lowers unsigned division and remainder by supported positive constants.
-(def- xa-air-opt-l-sr-unsigned-divrem ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m
-                                       def-m subst ext1 tmp-id acc chg acc-keep nchg-keep d0 dsts opstr args facts
-                                       isrc attrs fit61-m alloc-m fstore1)
+;; Shared signed/unsigned division and remainder strength reduction (`sgn` selects `sdiv`/`srem` divisor and
+;; fold semantics): identical positive-constant folding, `d = 1` identities, Wasm32 native-op fallback, and software
+;; `sr` emission. The `l.umulh` arm stays unsigned-only, so both wrappers below observe exactly the behavior of the
+;; pre-merged twins on every reachable op (`l.umulh` routes only to the unsigned wrapper).
+(def- xa-air-opt-l-sr-divrem ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m
+                              def-m subst ext1 tmp-id acc chg acc-keep nchg-keep d0 dsts opstr args facts
+                              isrc attrs fit61-m alloc-m fstore1 (sgn bool))
   (let* ((a0 (nth 0 args))
          (a1 (nth 1 args))
          (ca (xa-air-opt-l-op-const-i64 a0 ci64-m))
          (cb (xa-air-opt-l-op-const-i64 a1 ci64-m))
-         (d (if (null cb) nil (cdr cb)))
-         (d-ok (and (not (null d)) (numberp d) (not (f64p d)) (> d 0) (< d 18446744073709551616)))
-         (is-rem (equal opstr "l.urem")))
+         (d
+           (cond
+             ((null cb) nil)
+             (sgn (xa-air-opt-i64-wrap (cdr cb)))
+             (t (cdr cb))))
+         (d-ok (and (not (null d)) (numberp d) (not (f64p d)) (> d 0) (< d (if sgn 9223372036854775808 18446744073709551616))))
+         (is-rem (equal opstr (if sgn "l.srem" "l.urem"))))
     (cond
-      ((equal opstr "l.umulh")
+      ((and (not sgn) (equal opstr "l.umulh"))
        (xa-word-l-sr-umulh-step insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
          acc chg acc-keep nchg-keep d0 dsts a0 a1 ca cb facts isrc attrs fit61-m alloc-m fstore1))
       ((not d-ok)
        (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc-keep nchg-keep))
-      ((and (not (null ca)) (numberp (cdr ca)) (not (f64p (cdr ca))) (>= (xa-air-opt-u64-wrap (cdr ca)) 0)
-            (< (xa-air-opt-u64-wrap (cdr ca)) 18446744073709551616))
-       (let* ((ua (xa-air-opt-u64-wrap (cdr ca)))
-              (urv (if is-rem (mod ua d) (/ ua d)))
-              (rv (xa-air-opt-i64-wrap urv))
+      ((if sgn
+         (and (not (null ca)) (numberp (cdr ca)) (not (f64p (cdr ca))))
+         (and (not (null ca)) (numberp (cdr ca)) (not (f64p (cdr ca))) (>= (xa-air-opt-u64-wrap (cdr ca)) 0)
+              (< (xa-air-opt-u64-wrap (cdr ca)) 18446744073709551616)))
+       (let* ((rv (if sgn
+                    (let ((sa (xa-air-opt-i64-wrap (cdr ca))))
+                      (if is-rem (xa-air-opt-trunc-srem sa d) (xa-air-opt-trunc-sdiv sa d)))
+                    (let ((ua (xa-air-opt-u64-wrap (cdr ca))))
+                      (xa-air-opt-i64-wrap (if is-rem (mod ua d) (/ ua d))))))
               (nins (xa-air-mk-inst dsts "l.add" (list (xa-air-iop rv) (xa-air-iop 0)) facts isrc attrs))
               (nsubst (put subst d0 (xa-air-iop rv)))
               (nci64 (put ci64-m d0 rv))
@@ -927,7 +938,7 @@
            (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks
              (nth 1 cr) (nth 2 cr) cb1-m not-b1-m (nth 3 cr) (nth 0 cr) (xa-air-opt-l-sr-ext-sub ext1 (nth 4 cr) alloc-m fstore1 d0 (nth 0 cr)) tmp-id
              (xa-air-opt-l-sr-acc insts i nins acc chg t) t))))
-      ;; On Wasm32, non-power-of-two udiv/urem is a single native 1-byte opcode (~8 cycles) vs software rt_wasm_umulh.
+      ;; On Wasm32, non-power-of-two div/rem is a single native 1-byte opcode (~8 cycles) vs software rt_wasm_mulh.
       ((and (get tag0-m "?tgt-wasm") (fx< (xa-air-opt-u64-pow2-exp d) 1))
        (let ((hz (xa-air-opt-tags-has-p attrs "nz")))
          (if (and hz (eq (xa-air-v-op-tag a1) 'imm-i) (= (xa-air-v-op-arg1 a1) d))
@@ -936,57 +947,22 @@
              (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))))
       (t
        (let* ((acc0 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)))
-              (sr (xa-air-opt-l-emit-udivrem-sr is-rem dsts a0 d facts isrc attrs valtbl tmp-id acc0)))
+              (sr (if sgn
+                      (xa-air-opt-l-emit-sdivrem-sr is-rem dsts a0 d facts isrc attrs valtbl tmp-id acc0)
+                      (xa-air-opt-l-emit-udivrem-sr is-rem dsts a0 d facts isrc attrs valtbl tmp-id acc0))))
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 (cdr sr) (car sr) t))))))
-;; Folds or lowers signed division and remainder by supported positive constants.
+;; Unsigned division/remainder/high-half entry: delegates to the shared reducer with `sgn` clear.
+(def- xa-air-opt-l-sr-unsigned-divrem ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m
+                                       def-m subst ext1 tmp-id acc chg acc-keep nchg-keep d0 dsts opstr args facts
+                                       isrc attrs fit61-m alloc-m fstore1)
+  (xa-air-opt-l-sr-divrem insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc chg
+    acc-keep nchg-keep d0 dsts opstr args facts isrc attrs fit61-m alloc-m fstore1 nil))
+;; Signed division/remainder entry: delegates to the shared reducer with `sgn` set.
 (def- xa-air-opt-l-sr-signed-divrem ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m
                                      subst ext1 tmp-id acc chg acc-keep nchg-keep d0 dsts opstr args facts isrc
                                      attrs fit61-m alloc-m fstore1)
-  (let* ((a0 (nth 0 args))
-         (a1 (nth 1 args))
-         (ca (xa-air-opt-l-op-const-i64 a0 ci64-m))
-         (cb (xa-air-opt-l-op-const-i64 a1 ci64-m))
-         (d (if (null cb) nil (xa-air-opt-i64-wrap (cdr cb))))
-         (d-ok (and (not (null d)) (numberp d) (not (f64p d)) (> d 0) (< d 9223372036854775808)))
-         (is-rem (equal opstr "l.srem")))
-    (cond
-      ((not d-ok)
-       (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc-keep nchg-keep))
-      ((and (not (null ca)) (numberp (cdr ca)) (not (f64p (cdr ca))))
-       (let* ((sa (xa-air-opt-i64-wrap (cdr ca)))
-              (rv (if is-rem (xa-air-opt-trunc-srem sa d) (xa-air-opt-trunc-sdiv sa d)))
-              (nins (xa-air-mk-inst dsts "l.add" (list (xa-air-iop rv) (xa-air-iop 0)) facts isrc attrs))
-              (nsubst (put subst d0 (xa-air-iop rv)))
-              (nci64 (put ci64-m d0 rv))
-              (ntag0 (if (= (mod rv 8) 0) (put tag0-m d0 t) tag0-m))
-              (nfit (if (xa-air-l-fixnum-fits rv) (put fit61-m d0 t) fit61-m)))
-         (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks ntag0 nci64 cb1-m not-b1-m def-m nsubst (xa-air-opt-l-sr-ext-sub ext1 nfit alloc-m fstore1 d0 nsubst) tmp-id
-           (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
-      ((= d 1)
-       (if is-rem
-         (let* ((nins (xa-air-mk-inst dsts "l.add" (list (xa-air-iop 0) (xa-air-iop 0)) facts isrc attrs))
-                (nsubst (put subst d0 (xa-air-iop 0)))
-                (nci64 (put ci64-m d0 0))
-                (ntag0 (put tag0-m d0 t))
-                (nfit (put fit61-m d0 t)))
-           (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks ntag0 nci64 cb1-m not-b1-m def-m nsubst (xa-air-opt-l-sr-ext-sub ext1 nfit alloc-m fstore1 d0 nsubst) tmp-id
-             (xa-air-opt-l-sr-acc insts i nins acc chg t) t))
-         (let* ((nins (xa-air-mk-inst dsts "l.add" (list a0 (xa-air-iop 0)) facts isrc attrs))
-                (cr (xa-air-opt-l-copy-to-op d0 a0 "i64" valtbl tag0-m ci64-m def-m fit61-m subst)))
-           (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks
-             (nth 1 cr) (nth 2 cr) cb1-m not-b1-m (nth 3 cr) (nth 0 cr) (xa-air-opt-l-sr-ext-sub ext1 (nth 4 cr) alloc-m fstore1 d0 (nth 0 cr)) tmp-id
-             (xa-air-opt-l-sr-acc insts i nins acc chg t) t))))
-      ;; On Wasm32, non-power-of-two sdiv/srem is a single native 1-byte opcode (~8 cycles) vs software rt_wasm_mulh.
-      ((and (get tag0-m "?tgt-wasm") (fx< (xa-air-opt-u64-pow2-exp d) 1))
-       (let ((hz (xa-air-opt-tags-has-p attrs "nz")))
-         (if (and hz (eq (xa-air-v-op-tag a1) 'imm-i) (= (xa-air-v-op-arg1 a1) d))
-           (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc-keep nchg-keep)
-           (let ((nins (xa-air-mk-inst dsts opstr (list a0 (xa-air-iop d)) facts isrc (if hz attrs (xa-air-opt-attrs-set attrs "nz" t)))))
-             (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))))
-      (t
-       (let* ((acc0 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)))
-              (sr (xa-air-opt-l-emit-sdivrem-sr is-rem dsts a0 d facts isrc attrs valtbl tmp-id acc0)))
-         (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 (cdr sr) (car sr) t))))))
+  (xa-air-opt-l-sr-divrem insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc chg
+    acc-keep nchg-keep d0 dsts opstr args facts isrc attrs fit61-m alloc-m fstore1 t))
 ;; Tracks tag0, defining operations, and fit61 on binops left unchanged.
 (def- xa-air-opt-l-sr-binop-facts ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m
                                    subst ext1 tmp-id acc-keep nchg-keep d0 opstr fit61-m alloc-m fstore1 a0 a1 ca cb)

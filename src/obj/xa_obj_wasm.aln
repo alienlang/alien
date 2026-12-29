@@ -1522,31 +1522,36 @@
 ;; Materialize sorted surviving functions in their final index order, renumbering calls and locals.
 (def xa-obj-wasm-pp-hot-keep (es remap acc)
   (xa-obj-wasm-pp-hot-keep-l es (xa-obj-wasm-pp-map->iv remap 1 32767) acc))
-;; Compare two `(neg-cnt . (old-idx . fn-rec))` entries deterministically by `(neg-cnt, old-idx)` ascending.
-(def- xa-obj-wasm-pp-hot-lt (a b)
-  (or (fx< (car a) (car b)) (and (fx= (car a) (car b)) (fx< (car (cdr a)) (car (cdr b))))))
-;; Merge two sorted hot-entry lists preserving `(neg-cnt, old-idx)` order.
-(def- xa-obj-wasm-pp-hot-merge (a b acc)
+;; Shared bottom-up merge sort over singleton runs for the cold object-emission sorts: one merge/pass/fold trio
+;; selected by key kind `m` (0 hot `(neg-cnt, old-idx)`, 1 `(text, id)`, 2 byte-lexicographic strings) instead of one
+;; trio per key type. Each mode calls its comparator directly with take-`a`-on-true / take-`b`-otherwise merge
+;; (not stable on ties) and `xa-obj-wasm-bs`
+;; base cases, exactly as the pre-factored trios did.
+(def- xa-obj-wasm-merge-m (a b acc (m i64))
   (cond
     ((null a) (xa-obj-wasm-bs b acc))
     ((null b) (xa-obj-wasm-bs a acc))
-    ((xa-obj-wasm-pp-hot-lt (car a) (car b)) (xa-obj-wasm-pp-hot-merge (cdr a) b (cons (car a) acc)))
-    (t (xa-obj-wasm-pp-hot-merge a (cdr b) (cons (car b) acc)))))
-;; Merge adjacent sorted run pairs in one tail-recursive pass.
-(def- xa-obj-wasm-pp-hot-pass (runs acc)
+    ((cond ((fx= m 0) (xa-obj-wasm-pp-hot-lt (car a) (car b)))
+           ((fx= m 1) (xa-be-wasm-ide-lt (car a) (car b)))
+           (t (xa-be-wasm-str-lt (car a) (car b) 0 (len (car a)) (len (car b)))))
+     (xa-obj-wasm-merge-m (cdr a) b (cons (car a) acc) m))
+    (t (xa-obj-wasm-merge-m a (cdr b) (cons (car b) acc) m))))
+(def- xa-obj-wasm-pass-m (runs acc (m i64))
   (cond
     ((null runs) acc)
     ((null (cdr runs)) (cons (car runs) acc))
-    (t (xa-obj-wasm-pp-hot-pass (cdr (cdr runs))
-         (cons (reverse (xa-obj-wasm-pp-hot-merge (car runs) (car (cdr runs)) nil)) acc)))))
-;; Repeatedly merge sorted runs until one sorted list remains (100% tail-recursive, Stage-0 safe).
-(def- xa-obj-wasm-pp-hot-fold (runs)
+    (t (xa-obj-wasm-pass-m (cdr (cdr runs))
+         (cons (reverse (xa-obj-wasm-merge-m (car runs) (car (cdr runs)) nil m)) acc) m))))
+(def- xa-obj-wasm-fold-m (runs (m i64))
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
-    (t (xa-obj-wasm-pp-hot-fold (xa-obj-wasm-pp-hot-pass runs nil)))))
+    (t (xa-obj-wasm-fold-m (xa-obj-wasm-pass-m runs nil m) m))))
+;; Compare two `(neg-cnt . (old-idx . fn-rec))` entries deterministically by `(neg-cnt, old-idx)` ascending.
+(def- xa-obj-wasm-pp-hot-lt (a b)
+  (or (fx< (car a) (car b)) (and (fx= (car a) (car b)) (fx< (car (cdr a)) (car (cdr b))))))
 ;; Deterministic tail-recursive merge sort of `(neg-cnt . (old-idx . fn-rec))` by `(neg-cnt, old-idx)` ascending.
-(def- xa-obj-wasm-pp-sort-hot (es) (xa-obj-wasm-pp-hot-fold (xa-obj-elf-singletons es nil)))
+(def- xa-obj-wasm-pp-sort-hot (es) (xa-obj-wasm-fold-m (xa-obj-elf-singletons es nil) 0))
 ;; Project minimum hot Pettis-Hansen index `k` across ICF aliases onto each canonical representative in `O(N)` (`--wasm-compact`).
 (def- xa-obj-wasm-pgo-icf-hot (icf-m r0-end r1-end nms-vec pgo)
   (map-fold
@@ -2282,48 +2287,12 @@
 (def- xa-be-wasm-ide-lt (a b)
   (let ((sa (cdr a)) (sb (cdr b)))
     (if (equal sa sb) (fx< (car a) (car b)) (xa-be-wasm-str-lt sa sb 0 (len sa) (len sb)))))
-;; Merge two canonically sorted `(id . text)` lists.
-(def- xa-be-wasm-ide-merge (a b acc)
-  (cond
-    ((null a) (xa-obj-wasm-bs b acc))
-    ((null b) (xa-obj-wasm-bs a acc))
-    ((xa-be-wasm-ide-lt (car a) (car b)) (xa-be-wasm-ide-merge (cdr a) b (cons (car a) acc)))
-    (t (xa-be-wasm-ide-merge a (cdr b) (cons (car b) acc)))))
-;; Pairwise merge pass over sorted `(id . text)` runs.
-(def- xa-be-wasm-ide-pass (runs acc)
-  (cond
-    ((null runs) acc)
-    ((null (cdr runs)) (cons (car runs) acc))
-    (t (xa-be-wasm-ide-pass (cdr (cdr runs)) (cons (reverse (xa-be-wasm-ide-merge (car runs) (car (cdr runs)) nil)) acc)))))
-;; Bottom-up merge-sort of `(id . text)` entries by canonical `(text, id)` order in O(N log N).
-(def- xa-be-wasm-ide-fold (runs)
-  (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (xa-be-wasm-ide-fold (xa-be-wasm-ide-pass runs nil)))))
-;; Seed singleton runs for canonical sorting.
-(def- xa-be-wasm-ide-runs (xs acc)
-  (if (null xs) acc (xa-be-wasm-ide-runs (cdr xs) (cons (list (car xs)) acc))))
 ;; Sort `(id . text)` static data entries canonically by `(text, id)` ascending.
 (def xa-be-wasm-sort-id-ents (xs)
-  (if (or (null xs) (null (cdr xs))) xs (xa-be-wasm-ide-fold (xa-be-wasm-ide-runs xs nil))))
-;; Merge two lexicographically sorted string lists.
-(def- xa-be-wasm-str-merge (a b acc)
-  (cond
-    ((null a) (xa-obj-wasm-bs b acc))
-    ((null b) (xa-obj-wasm-bs a acc))
-    ((xa-be-wasm-str-lt (car a) (car b) 0 (len (car a)) (len (car b)))
-     (xa-be-wasm-str-merge (cdr a) b (cons (car a) acc)))
-    (t (xa-be-wasm-str-merge a (cdr b) (cons (car b) acc)))))
-;; Pairwise merge pass over sorted string runs.
-(def- xa-be-wasm-str-pass (runs acc)
-  (cond
-    ((null runs) acc)
-    ((null (cdr runs)) (cons (car runs) acc))
-    (t (xa-be-wasm-str-pass (cdr (cdr runs)) (cons (reverse (xa-be-wasm-str-merge (car runs) (car (cdr runs)) nil)) acc)))))
-;; Bottom-up merge-sort of strings in canonical byte-lexicographic order in O(N log N).
-(def- xa-be-wasm-str-fold (runs)
-  (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (xa-be-wasm-str-fold (xa-be-wasm-str-pass runs nil)))))
+  (if (or (null xs) (null (cdr xs))) xs (xa-obj-wasm-fold-m (xa-obj-elf-singletons xs nil) 1)))
 ;; Sort string list `xs` canonically in byte-lexicographic order.
 (def xa-be-wasm-sort-strs (xs)
-  (if (or (null xs) (null (cdr xs))) xs (xa-be-wasm-str-fold (xa-be-wasm-ide-runs xs nil))))
+  (if (or (null xs) (null (cdr xs))) xs (xa-obj-wasm-fold-m (xa-obj-elf-singletons xs nil) 2)))
 ;; Collect direct successor block indices of a `br` or `switch` terminator into map `m`.
 (def- xa-be-wasm-sink-succs (args bi m)
   (if (null args) m
