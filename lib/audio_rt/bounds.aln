@@ -50,13 +50,13 @@
   ;; The variable named n in env, or nil.
   (def- lookup ((env (list VarInfo)) (n str)) -> (? VarInfo)
     (cond ((null env) nil)
-          ((equal (varinfo-name (car env)) n) (car env))
+          ((ir/name-equal-p (varinfo-name (car env)) n) (car env))
           (t (lookup (cdr env) n))))
 
   ;; The (index . VarInfo) of the first n in env, or nil (index keys the affine terms).
   (def- lookup-id ((env (list VarInfo)) (n str) (idx i64)) -> (? (pair i64 VarInfo))
     (cond ((null env) nil)
-          ((equal (varinfo-name (car env)) n) (cons idx (car env)))
+          ((ir/name-equal-p (varinfo-name (car env)) n) (cons idx (car env)))
           (t (lookup-id (cdr env) n (fx+ idx 1)))))
 
   ;; True when trips is a valid trip count: 1 to 2^31 - 1.
@@ -157,8 +157,50 @@
   ;; The narrowed fixnum of an exact integer known to be a 32-bit value.
   (def- small ((x int)) -> i64 (if (fixnump x) x 0))
 
+  ;; Check the range at this node before passing it to the enclosing arithmetic.
+  (def- range32 ((lo i64) (hi i64)) -> (? Range)
+    (if (and (fx>= lo (INT32-MIN)) (fx<= hi (INT32-MAX))) (make-range lo hi) nil))
+
+  ;; Exact range for a single variable or modular expression with constant offsets and scales.
+  ;; Fall back to the affine checker for correlated sums and for its ordered diagnostics.
+  (def- simple-range ((env (list VarInfo)) (e ir/IExpr)) -> (? Range)
+    (match e
+      ((ir/IConst c) (range32 c c))
+      ((ir/IVar v)
+       (if-some (hit (lookup env v))
+         (let ((trips (varinfo-trips hit)))
+           (if (and (not (varinfo-data-p hit)) (trips-ok-p trips)) (make-range 0 (fx- trips 1)) nil))
+         nil))
+      ((ir/IAdd (ir/IConst c) a) (offset-range env c a))
+      ((ir/IAdd a (ir/IConst c)) (offset-range env c a))
+      ((ir/IMulc c a)
+       ;; A 29-bit signed scale times a signed 32-bit endpoint fits a fixnum.
+       (if (and (fx>= c -268435456) (fx< c 268435456))
+         (if-some (r (simple-range env a))
+           (let ((lo (fx* c (range-lo r))) (hi (fx* c (range-hi r))))
+             (if (fx< c 0) (range32 hi lo) (range32 lo hi)))
+           nil)
+         nil))
+      ((ir/IMask k _)
+       (if (and (fx>= k 0) (fx<= k 30) (equal (modular-error env e) ""))
+         (make-range 0 (fx- (fxshl 1 k) 1)) nil))
+      ((ir/IClamp lo hi _) (if (equal (modular-error env e) "") (make-range lo hi) nil))
+      (_ nil)))
+
+  ;; Add a checked signed 32-bit constant to each endpoint of a simple range.
+  (def- offset-range ((env (list VarInfo)) (c i64) (a ir/IExpr)) -> (? Range)
+    (if (in32-p c)
+      (if-some (r (simple-range env a))
+        (range32 (fx+ c (range-lo r)) (fx+ c (range-hi r)))
+        nil)
+      nil))
+
   ;; The range of an index expression (exact when each modular node occurs once), or why it is outside the grammar or the 32-bit range at some node.
   (def iexpr-range ((env (list VarInfo)) (e ir/IExpr)) -> (res/Result Range str)
+    (if-some (r (simple-range env e)) (res/Ok r) (affine-range env e)))
+
+  ;; Compute the range or the first failing node in the full affine grammar.
+  (def- affine-range ((env (list VarInfo)) (e ir/IExpr)) -> (res/Result Range str)
     (match (affine env e 0)
       ((res/Err m) (res/Err m))
       ((res/Ok r) (let ((f (affr-aff r)))
@@ -195,8 +237,12 @@
   ;; The violations of one access of type ty (its lane count is the width) at index idx into the region named rname, in context ctx.
   (def access-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (ty ir/Ty) (rname str) (idx ir/IExpr))
       -> (list str)
-    (let ((r (ir/kernel-find-region k rname))
-          (w (ir/ty-lanes ty)))
+    (region-access-violations (ir/kernel-find-region k rname) env ctx ty rname idx))
+
+  ;; Check the access against the first declaration of its region, or report an unknown name.
+  (def- region-access-violations ((r (? ir/Region)) (env (list VarInfo)) (ctx str) (ty ir/Ty) (rname str) (idx ir/IExpr))
+      -> (list str)
+    (let ((w (ir/ty-lanes ty)))
       (if (null r)
         (list (cat ctx ": unknown region '" rname "'"))
         (let ((count (ir/region-count r))
@@ -208,18 +254,31 @@
             ((fx> w count) (list (cat ctx ": a " (str w) "-lane access to " (str count) "-element region '" rname "'")))
             ((not (equal se ""))
              (list (cat ctx ": vector access to '" rname "': " se)))
-            (t (match (iexpr-range env idx)
-                 ((res/Err m) (list (cat ctx ": index into '" rname "': " m)))
-                 ((res/Ok rg)
-                  (cond
-                    ((fx< (range-lo rg) 0)
-                     (list (cat ctx ": index into '" rname "' can be " (str (range-lo rg)) ", below 0")))
-                    ((fx> (fx+ (range-hi rg) w) count)
-                     (list (cat ctx ": index into '" rname "' can reach " (str (range-hi rg)) " with " (str w)
-                                " lanes, past its " (str count) " elements")))
-                    ((fx> (fx* (fx+ (range-hi rg) w) eb) (BYTE-LIMIT))
-                     (list (cat ctx ": access to '" rname "' touches a byte at offset 2^27 or above")))
-                    (t nil))))))))))
+            (t (access-index-violations env idx ctx rname w count eb)))))))
+
+  ;; Check the index range against the region's element and byte limits.
+  (def- access-range-violations ((ctx str) (rn str) (w i64) (count i64) (eb i64) (lo i64) (hi i64)) -> (list str)
+    (cond
+      ((fx< lo 0) (list (cat ctx ": index into '" rn "' can be " (str lo) ", below 0")))
+      ((fx> (fx+ hi w) count)
+       (list (cat ctx ": index into '" rn "' can reach " (str hi) " with " (str w) " lanes, past its " (str count) " elements")))
+      ((fx> (fx* (fx+ hi w) eb) (BYTE-LIMIT))
+       (list (cat ctx ": access to '" rn "' touches a byte at offset 2^27 or above")))
+      (t nil)))
+
+  ;; Keep common constant accesses allocation-free and use the affine diagnostic for complex or invalid indexes.
+  (def- access-index-violations ((env (list VarInfo)) (idx ir/IExpr) (ctx str) (rn str) (w i64) (count i64) (eb i64))
+      -> (list str)
+    (match idx
+      ((ir/IConst c)
+       (if (in32-p c) (access-range-violations ctx rn w count eb c c)
+         (list (cat ctx ": index into '" rn "': constant " (str c) " is not a 32-bit value"))))
+      (_
+       (if-some (rg (simple-range env idx))
+         (access-range-violations ctx rn w count eb (range-lo rg) (range-hi rg))
+         (match (affine-range env idx)
+           ((res/Err m) (list (cat ctx ": index into '" rn "': " m)))
+           ((res/Ok rg) (access-range-violations ctx rn w count eb (range-lo rg) (range-hi rg))))))))
 
   ;; True when an index expression contains a mask node.
   (def- has-mask-p ((e ir/IExpr)) -> bool
@@ -250,14 +309,14 @@
       (_ (cons 0 -1))))
 
   ;; Prepend the violations of the accesses in an expression, most recent first.
-  (def- expr-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (e ir/Expr) (acc (list str)))
+  (def- expr-violations ((regions ir/RegionIndex) (env (list VarInfo)) (ctx str) (blk i64) (e ir/Expr) (acc (list str)))
       -> (list str)
     (match e
-      ((ir/XLoad ty rn idx) (push-rev-strs (access-violations k env ctx ty rn idx) acc))
+      ((ir/XLoad ty rn idx) (push-rev-strs (region-access-violations (ir/region-index-find regions rn) env ctx ty rn idx) acc))
       ((ir/XIdx idx)
        (match (iexpr-range env idx) ((res/Err m) (cons (cat ctx ": index value: " m) acc)) ((res/Ok _) acc)))
       ((ir/XBlockIn _ j) (push-rev-strs (block-in-violations env ctx blk j) acc))
-      (_ (ir/fold-sub (x acc) e (expr-violations k env ctx blk x acc)))))
+      (_ (ir/fold-sub (x acc) e (expr-violations regions env ctx blk x acc)))))
 
   ;; The violations of a block-buffer read at index j: only in block steps (blk > 0 is the block size), with j inside [0, blk).
   (def- block-in-violations ((env (list VarInfo)) (ctx str) (blk i64) (j ir/IExpr)) -> (list str)
@@ -274,57 +333,57 @@
     (if (null xs) acc (push-rev-strs (cdr xs) (cons (car xs) acc))))
 
   ;; Prepend the violations of a statement list, most recent first (O(1) Wasm32 stack over flat bodies).
-  (def- stmts-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (ss (list ir/Stmt)) (acc (list str)))
+  (def- stmts-violations ((regions ir/RegionIndex) (env (list VarInfo)) (ctx str) (blk i64) (ss (list ir/Stmt)) (acc (list str)))
       -> (list str)
     (if (null ss)
       acc
       (match (car ss)
         ((ir/SLet n ty e)
-         (let ((a1 (expr-violations k env ctx blk e acc)))
-           (stmts-violations k (if (equal ty (ir/TI32)) (cons (make-varinfo n 0 t) env) env) ctx blk (cdr ss)
+         (let ((a1 (expr-violations regions env ctx blk e acc)))
+           (stmts-violations regions (if (equal ty (ir/TI32)) (cons (make-varinfo n 0 t) env) env) ctx blk (cdr ss)
                              (if (null (lookup env n)) a1 (cons (cat ctx ": '" n "' is declared twice") a1)))))
-        (s (stmts-violations k env ctx blk (cdr ss) (stmt-violations k env ctx blk s acc))))))
+        (s (stmts-violations regions env ctx blk (cdr ss) (stmt-violations regions env ctx blk s acc))))))
 
   ;; Prepend the violations of a loop of trips iterations over counter v.
-  (def- loop-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (v str) (trips i64)
+  (def- loop-violations ((regions ir/RegionIndex) (env (list VarInfo)) (ctx str) (blk i64) (v str) (trips i64)
                          (body (list ir/Stmt)) (acc (list str))) -> (list str)
     (cond ((fx< trips 1) (cons (cat ctx ": loop '" v "' has " (str trips) " iterations") acc))
           ((not (null (lookup env v))) (cons (cat ctx ": loop counter '" v "' shadows a variable") acc))
           ((fx> trips (INT32-MAX)) (cons (cat ctx ": loop '" v "' has more than 2^31 - 1 iterations") acc))
-          (t (stmts-violations k (cons (make-varinfo v trips nil) env) ctx blk body acc))))
+          (t (stmts-violations regions (cons (make-varinfo v trips nil) env) ctx blk body acc))))
 
   ;; Prepend the violations of a statement other than a declaration.
-  (def- stmt-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (s ir/Stmt) (acc (list str)))
+  (def- stmt-violations ((regions ir/RegionIndex) (env (list VarInfo)) (ctx str) (blk i64) (s ir/Stmt) (acc (list str)))
       -> (list str)
     (match s
       ((ir/SSet n e)
        (let ((vi (lookup env n)))
-         (expr-violations k env ctx blk e
+         (expr-violations regions env ctx blk e
            (if (or (null vi) (varinfo-data-p vi)) acc
              (cons (cat ctx ": loop counter '" n "' is assigned") acc)))))
       ((ir/SStore ty rn idx v)
-       (expr-violations k env ctx blk v (push-rev-strs (access-violations k env ctx ty rn idx) acc)))
-      ((ir/SFor v trips body) (loop-violations k env ctx blk v trips body acc))
+       (expr-violations regions env ctx blk v (push-rev-strs (region-access-violations (ir/region-index-find regions rn) env ctx ty rn idx) acc)))
+      ((ir/SFor v trips body) (loop-violations regions env ctx blk v trips body acc))
       ((ir/SLoopExit v m ex body)
-       (loop-violations k env ctx blk v m body
+       (loop-violations regions env ctx blk v m body
          (if (and (trips-ok-p m) (null (lookup env v)))
-           (expr-violations k (cons (make-varinfo v m nil) env) ctx blk ex acc) acc)))
-      (_ (ir/fold-stmt s acc e (expr-violations k env ctx blk e acc) b (stmts-violations k env ctx blk b acc)))))
+           (expr-violations regions (cons (make-varinfo v m nil) env) ctx blk ex acc) acc)))
+      (_ (ir/fold-stmt s acc e (expr-violations regions env ctx blk e acc) b (stmts-violations regions env ctx blk b acc)))))
 
   ;; The block size of a block step, or 0 for the other kinds.
   (def- step-block ((st ir/Step)) -> i64 (match (ir/step-kind st) ((ir/SKBlock b) b) (_ 0)))
 
   ;; The violations of one step's accesses.
-  (def step-violations ((k ir/Kernel) (st ir/Step)) -> (list str) (reverse (steps-violations k (list st) nil)))
+  (def step-violations ((k ir/Kernel) (st ir/Step)) -> (list str) (reverse (steps-violations (ir/kernel-region-index k) (list st) nil)))
 
   ;; The violations of every step of a kernel, in order.
-  (def kernel-bounds-violations ((k ir/Kernel)) -> (list str) (reverse (steps-violations k (ir/kernel-steps k) nil)))
+  (def kernel-bounds-violations ((k ir/Kernel)) -> (list str) (reverse (steps-violations (ir/kernel-region-index k) (ir/kernel-steps k) nil)))
 
   ;; Prepend the violations of steps, most recent first.
-  (def- steps-violations ((k ir/Kernel) (sts (list ir/Step)) (acc (list str))) -> (list str)
+  (def- steps-violations ((regions ir/RegionIndex) (sts (list ir/Step)) (acc (list str))) -> (list str)
     (if (null sts) acc
       (let* ((st (car sts)) (ctx (cat (ir/step-node st) " (" (ir/stepkind-name (ir/step-kind st)) " step)")))
-        (steps-violations k (cdr sts) (stmts-violations k nil ctx (step-block st) (ir/step-body st) acc)))))
+        (steps-violations regions (cdr sts) (stmts-violations regions nil ctx (step-block st) (ir/step-body st) acc)))))
 
   ;; One IR memory-access site `(enclosing loop bounds, actual IExpr, lanes, region count, elem bytes)` for Lean certificate emission (fail-closed; Lean replays AllInRange and exactEval directly on `idx`).
   (struct AccessSite (loops (list (pair str i64))) (idx ir/IExpr) (w i64) (count i64) (elem-bytes i64))
