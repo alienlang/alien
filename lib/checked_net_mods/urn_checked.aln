@@ -1,0 +1,321 @@
+;;; Pure RFC 8141 Sections 2 and 3.1 strict URN wire codec, zero imports.
+;;; --caps none --strict-types --fail-on-opt-fallback. O(n) time, O(1) stack.
+;;; All bounded arithmetic is fixnum arithmetic. Reusable -into, equivalence,
+;;; size, preflight and emission allocate 0 B; urn-meta-new, urn-validate and
+;;; urn-valid? allocate a metadata vector (convenience APIs, not zero-GC).
+;;;
+;;; assigned-name = "urn" ":" NID ":" NSS; NID is 2..32 ASCII LDH bytes,
+;;; with alphanumeric edges. NSS = pchar *(pchar / "/").
+;;; namestring = assigned-name [rq-components] ["#" f-component].
+;;; rq-components = ["?+" r-component] ["?=" q-component]; both components
+;;; start with pchar, then allow pchar / "/" / "?". The first ?= in r ends r.
+;;; After q starts, ?+ and ?= are DATA, not new component markers. Likewise
+;;; ?+ within an existing r is data. A fragment allows zero pchar / "/" / "?".
+;;; This validates syntax only, not NID registration or namespace semantics.
+;;;
+;;; Flags (0..31): 1 ALLOW_RQ_COMPONENTS, 2 ALLOW_FRAGMENT,
+;;; 4 FORBID_PERCENT_ENC, 8 REQUIRE_LOWER_SCHEME_NID, 16 FORBID_PCT_00.
+;;; Meta slots 0..11: nid-start, nid-len, nss-start, nss-len, r-start or -1,
+;;; r-len, q-start or -1, q-len, f-start or -1, f-len, rc, absolute error offset.
+;;; rc = 0 on success (offset = end). Refusal resets all component slots to
+;;; 0/-1; slots >=12 are never touched. Short vectors (<12) are untouched.
+;;; Errors: -1 bounds/config, -2 max-len (before scanning), -3 scheme,
+;;; -4 NID, -5 empty NSS or leading slash, -6 illegal byte, -7 bad %XX,
+;;; -8 forbidden percent encoding, -9 disabled rq, -10 empty/bad-first rq,
+;;; -11 disabled fragment, -12 insufficient destination room (emitter only).
+;;; Syntax offsets identify the offending byte, missing bytes identify end;
+;;; bad bounds/config and length-budget errors identify start. Bad %XX points
+;;; at '%', including truncation and forbidden %00. No decoding is performed.
+;;; Canonicalization lowercases scheme/NID and uppercases NSS percent hex;
+;;; preserve=true copies r/q/f byte-for-byte, false emits assigned-name only.
+;;; Equivalence validates both slices, folds NID and percent hex in NSS only,
+;;; ignores r/q/f, and never equates encoded bytes with their decoded spelling.
+(module urn_checked
+  (export FLAG_ALLOW_RQ_COMPONENTS FLAG_ALLOW_FRAGMENT FLAG_FORBID_PERCENT_ENC
+          FLAG_REQUIRE_LOWER_SCHEME_NID FLAG_FORBID_PCT_00
+          urn-meta-new urn-meta-rc urn-validate-into urn-validate urn-valid?
+          urn-equivalent? urn-canonical-size urn-emit-check urn-emit-canonical-into)
+
+  ;; Public policy bits, combined with fxor.
+  (def FLAG_ALLOW_RQ_COMPONENTS () -> i64 1)
+  ;; Permit an optional, possibly empty fragment.
+  (def FLAG_ALLOW_FRAGMENT () -> i64 2)
+  ;; Refuse every percent escape, even a well-formed one.
+  (def FLAG_FORBID_PERCENT_ENC () -> i64 4)
+  ;; Require literal lowercase scheme and NID letters.
+  (def FLAG_REQUIRE_LOWER_SCHEME_NID () -> i64 8)
+  ;; Refuse the encoded NUL octet without decoding other escapes.
+  (def FLAG_FORBID_PCT_00 () -> i64 16)
+
+  ;; Test one known flag without division or allocation.
+  (def- flag? ((flags i64) (bit i64)) -> bool
+    (not (fx= (fxand flags bit) 0)))
+
+  ;; ASCII case folding is deliberately independent of locale.
+  (def- lower ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Uppercase only ASCII hexadecimal letters, not arbitrary NSS letters.
+  (def- upper-hex ((b i64)) -> i64
+    (if (and (fx>= b 97) (fx<= b 102)) (fx- b 32) b))
+
+  ;; RFC 3986 ASCII alphanumeric class shared by NID and pchar.
+  (def- alnum? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= (lower b) 97) (fx<= (lower b) 122))))
+
+  ;; Percent triplets accept either hex case but no non-ASCII digits.
+  (def- hex? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= (lower b) 97) (fx<= (lower b) 102))))
+
+  ;; Plain pchar excludes percent, which has a separate checked triplet path.
+  (def- pchar? ((b i64)) -> bool
+    (or (alnum? b) (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)
+        (fx= b 33) (fx= b 36) (fx= b 38) (fx= b 39) (fx= b 40)
+        (fx= b 41) (fx= b 42) (fx= b 43) (fx= b 44) (fx= b 59)
+        (fx= b 61) (fx= b 58) (fx= b 64)))
+
+  ;; A single grammar supplies both codes and absolute offsets, avoiding mirrors.
+  (def- fail ((code i64) (pos i64) (offset? bool)) -> i64
+    (if offset? pos code))
+
+  ;; Guard caller bounds before subtraction, including extreme fixnum arguments.
+  (def- args? ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64)) -> bool
+    (and (fixnump start) (fixnump end) (fixnump max-len) (fixnump flags)
+         (fx>= start 0) (fx<= end (u8-vec-len buf)) (fx<= start end)
+         (fx>= max-len 0) (fx>= flags 0) (fx<= flags 31)))
+
+  ;; Scan body phases NSS/r/q/f. Only direct tail recursion crosses bytes.
+  (def- body ((buf &u8-vec) (i i64) (end i64) (phase i64) (first? bool)
+              (flags i64) (offset? bool)) -> i64
+    (requires (and (fx>= i 0) (fx<= i end)))
+    (decreases (fx- end i))
+    (cond
+      ((fx= i end)
+       (cond
+         ((and first? (fx< phase 3))
+          (fail (if (fx= phase 0) -5 -10) i offset?))
+         (offset? end)
+         (t 0)))
+      (t
+       (let ((b (u8-vec-ref buf i)))
+         (cond
+           ((fx= b 35)
+            (cond
+              ((fx= phase 3) (fail -6 i offset?))
+              ((and first? (fx< phase 3)) (fail (if (fx= phase 0) -5 -10) i offset?))
+              ((not (flag? flags 2)) (fail -11 i offset?))
+              (t (body buf (fx+ i 1) end 3 t flags offset?))))
+           ((and (fx= b 63) (fx< phase 2))
+            (cond
+              (first? (fail (if (fx= phase 0) -5 -10) i offset?))
+              ((and (fx< (fx- end i) 2) (fx= phase 0)) (fail -6 i offset?))
+              (t
+               (let ((next (if (fx>= (fx- end i) 2) (u8-vec-ref buf (fx+ i 1)) 0)))
+                 (cond
+                   ((or (fx= next 61) (and (fx= phase 0) (fx= next 43)))
+                    (if (not (flag? flags 1))
+                      (fail -9 i offset?)
+                      (body buf (fx+ i 2) end (if (fx= next 43) 1 2) t flags offset?)))
+                   ((fx= phase 0) (fail -6 i offset?))
+                   (t (body buf (fx+ i 1) end phase nil flags offset?)))))))
+           ((fx= b 37)
+            (cond
+              ((or (fx< (fx- end i) 3)
+                   (not (hex? (u8-vec-ref buf (fx+ i 1))))
+                   (not (hex? (u8-vec-ref buf (fx+ i 2)))))
+               (fail -7 i offset?))
+              ((or (flag? flags 4)
+                   (and (flag? flags 16) (fx= (u8-vec-ref buf (fx+ i 1)) 48)
+                        (fx= (u8-vec-ref buf (fx+ i 2)) 48)))
+               (fail -8 i offset?))
+              (t (body buf (fx+ i 3) end phase nil flags offset?))))
+           ((pchar? b) (body buf (fx+ i 1) end phase nil flags offset?))
+           ((or (fx= b 47) (and (fx>= phase 1) (fx= b 63)))
+            (if (and first? (fx< phase 3))
+              (fail (if (fx= phase 0) -5 -10) i offset?)
+              (body buf (fx+ i 1) end phase nil flags offset?)))
+           (t (fail -6 i offset?)))))))
+
+  ;; Locate NID colon or first offending byte; first/last edges are checked outside.
+  (def- nid-stop ((buf &u8-vec) (i i64) (end i64) (left i64) (lower? bool)) -> i64
+    (requires (fx>= left 0))
+    (decreases left)
+    (if (fx= i end)
+      i
+      (let ((b (u8-vec-ref buf i)))
+        (if (or (fx= b 58) (fx= left 0) (not (or (alnum? b) (fx= b 45)))
+                (and lower? (not (fx= b (lower b)))))
+          i
+          (nid-stop buf (fx+ i 1) end (fx- left 1) lower?)))))
+
+  ;; Enforce 2..32 LDH bytes and alphanumeric edges before entering NSS.
+  (def- nid ((buf &u8-vec) (start i64) (end i64) (flags i64) (offset? bool)) -> i64
+    (if (or (fx= start end) (not (alnum? (u8-vec-ref buf start))))
+      (fail -4 start offset?)
+      (let* ((i (nid-stop buf start end 32 (flag? flags 8))) (n (fx- i start)))
+        (cond
+          ((fx= i end) (fail -4 i offset?))
+          ((not (fx= (u8-vec-ref buf i) 58)) (fail -4 i offset?))
+          ((fx< n 2) (fail -4 i offset?))
+          ((not (alnum? (u8-vec-ref buf (fx- i 1)))) (fail -4 (fx- i 1) offset?))
+          (t (body buf (fx+ i 1) end 0 t flags offset?))))))
+
+  ;; Scheme check is slice-bounded, so surrounding bytes cannot complete it.
+  (def- scheme ((buf &u8-vec) (start i64) (i i64) (end i64) (flags i64) (offset? bool)) -> i64
+    (cond
+      ((fx= i 4) (nid buf (fx+ start 4) end flags offset?))
+      ((fx= (fx+ start i) end) (fail -3 end offset?))
+      (t
+       (let* ((b (u8-vec-ref buf (fx+ start i)))
+              (expected (case i (0 117) (1 114) (2 110) (else 58))))
+         (if (and (fx= (lower b) expected) (or (not (flag? flags 8)) (fx= b expected)))
+           (scheme buf start (fx+ i 1) end flags offset?)
+           (fail -3 (fx+ start i) offset?))))))
+
+  ;; Scalar zero-GC validator used by every public checked operation.
+  (def- scan ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64) (offset? bool)) -> i64
+    (cond
+      ((not (args? buf start end max-len flags)) (fail -1 start offset?))
+      ((fx> (fx- end start) max-len) (fail -2 start offset?))
+      (t (scheme buf start 0 end flags offset?))))
+
+  ;; Find the first syntax delimiter in a validated span (percent triplets contain none).
+  (def- stop ((buf &u8-vec) (i i64) (end i64) (kind i64)) -> i64
+    (if (fx= i end)
+      end
+      (let ((b (u8-vec-ref buf i)))
+        (if (or (and (fx= kind 0) (fx= b 58))
+                (and (fx= kind 1) (or (fx= b 63) (fx= b 35)))
+                (and (fx= kind 2)
+                     (or (fx= b 35) (and (fx= b 63) (fx>= (fx- end i) 2)
+                                        (fx= (u8-vec-ref buf (fx+ i 1)) 61))))
+                (and (fx= kind 3) (fx= b 35)))
+          i
+          (stop buf (fx+ i 1) end kind)))))
+
+  ;; Allocate reusable metadata. This constructor is intentionally not zero-GC.
+  (def urn-meta-new () -> !i64-vec
+    (i64-vec-make 12 0))
+
+  ;; Fail closed on short vectors or an untrusted non-fixnum status slot.
+  (def urn-meta-rc ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 12)
+      -1
+      (let ((rc (i64-vec-ref meta 10))) (if (fixnump rc) rc -1))))
+
+  ;; Reset precisely the owned twelve slots, leaving caller extension slots intact.
+  (def- reset ((meta !i64-vec) (i i64)) -> !i64-vec
+    (requires (and (fx>= i 0) (fx<= i 12)))
+    (decreases (fx- 12 i))
+    (if (fx= i 12)
+      meta
+      (reset (i64-vec-set meta i (if (or (fx= i 4) (fx= i 6) (fx= i 8)) -1 0)) (fx+ i 1))))
+
+  ;; Record one present component using absolute start and byte length.
+  (def- span ((meta !i64-vec) (slot i64) (start i64) (end i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set meta slot start) (fx+ slot 1) (fx- end start)))
+
+  ;; Slice already-validated rq/f, respecting the q grammar's literal question marks.
+  (def- tails ((buf &u8-vec) (i i64) (end i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((fx= i end) meta)
+      ((fx= (u8-vec-ref buf i) 35) (span meta 8 (fx+ i 1) end))
+      (t
+       (let* ((r? (fx= (u8-vec-ref buf (fx+ i 1)) 43))
+              (s (fx+ i 2)) (e (stop buf s end (if r? 2 3))))
+         (tails buf e end (span meta (if r? 4 6) s e))))))
+
+  ;; Validate and fully replace the twelve owned slots; errors never retain stale spans.
+  (def urn-validate-into ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                         (flags i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 12)
+      meta
+      (let* ((rc (scan buf start end max-len flags nil))
+             ((m !i64-vec) (reset meta 0)))
+        (if (fx< rc 0)
+          (i64-vec-set (i64-vec-set m 10 rc) 11 (scan buf start end max-len flags t))
+          (let* ((ns (fx+ start 4)) (ne (stop buf ns end 0))
+                 (ss (fx+ ne 1)) (se (stop buf ss end 1))
+                 ((m1 !i64-vec) (span (span m 0 ns ne) 2 ss se))
+                 ((m2 !i64-vec) (tails buf se end m1)))
+            (i64-vec-set m2 11 end))))))
+
+  ;; Convenience status wrapper allocates a metadata vector; use -into for reuse.
+  (def urn-validate ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64)) -> i64
+    (urn-meta-rc (urn-validate-into buf start end max-len flags (urn-meta-new))))
+
+  ;; Convenience predicate also allocates; success is exactly rc=0, not an endpoint.
+  (def urn-valid? ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64)) -> bool
+    (fx= (urn-validate buf start end max-len flags) 0))
+
+  ;; Compare NSS except percent hex; pct=-1 folds every byte for NID comparison.
+  (def- same-nss ((a &u8-vec) (ai i64) (b &u8-vec) (bi i64) (n i64) (pct i64)) -> bool
+    (requires (fx>= n 0))
+    (decreases n)
+    (if (fx= n 0)
+      t
+      (let ((x (u8-vec-ref a ai)) (y (u8-vec-ref b bi)))
+        (and (fx= (if (not (fx= pct 0)) (lower x) x) (if (not (fx= pct 0)) (lower y) y))
+             (same-nss a (fx+ ai 1) b (fx+ bi 1) (fx- n 1)
+                       (cond ((fx< pct 0) -1) ((fx> pct 0) (fx- pct 1))
+                             ((fx= x 37) 2) (t 0)))))))
+
+  ;; RFC 8141 Sec 3.1 equivalence after validating both slices with caller policy.
+  (def urn-equivalent? ((a &u8-vec) (as i64) (ae i64) (b &u8-vec) (bs i64) (be i64)
+                        (max-len i64) (flags i64)) -> bool
+    (and (fx= (scan a as ae max-len flags nil) 0) (fx= (scan b bs be max-len flags nil) 0)
+         (let* ((an (fx+ as 4)) (bn (fx+ bs 4))
+                (ac (stop a an ae 0)) (bc (stop b bn be 0))
+                (ax (fx+ ac 1)) (bx (fx+ bc 1))
+                (az (stop a ax ae 1)) (bz (stop b bx be 1)))
+           (and (fx= (fx- ac an) (fx- bc bn)) (fx= (fx- az ax) (fx- bz bx))
+                (same-nss a an b bn (fx- ac an) -1) (same-nss a ax b bx (fx- az ax) 0)))))
+
+  ;; Exact validated output size; canonicalization never expands wire bytes.
+  (def urn-canonical-size ((src &u8-vec) (sp i64) (end i64) (max-len i64)
+                           (flags i64) (preserve bool)) -> i64
+    (let ((rc (scan src sp end max-len flags nil)))
+      (if (fx< rc 0)
+        rc
+        (fx- (if preserve end (stop src (fx+ (stop src (fx+ sp 4) end 0) 1) end 1)) sp))))
+
+  ;; Check destination bounds FIRST, then syntax, then exact-fit room, without writes.
+  (def urn-emit-check ((dst-len i64) (wp i64) (src &u8-vec) (sp i64) (end i64)
+                       (max-len i64) (flags i64) (preserve bool)) -> i64
+    (if (or (not (fixnump dst-len)) (not (fixnump wp))
+            (fx< dst-len 0) (fx< wp 0) (fx> wp dst-len))
+      -1
+      (let ((n (urn-canonical-size src sp end max-len flags preserve)))
+        (cond ((fx< n 0) n) ((fx> n (fx- dst-len wp)) -12) (t n)))))
+
+  ;; Copy canonical assigned-name and optionally byte-preserved suffix in one tail loop.
+  (def- emit ((dst !u8-vec) (wp i64) (src &u8-vec) (i i64) (end i64)
+              (colon i64) (nss-end i64) (pct i64)) -> !u8-vec
+    (if (fx= i end)
+      dst
+      (let* ((b (u8-vec-ref src i))
+             (v (cond ((fx< i colon) (lower b))
+                      ((and (fx< i nss-end) (fx> pct 0)) (upper-hex b)) (t b))))
+        (emit (u8-vec-set dst wp v)
+          (fx+ wp 1)
+          src
+          (fx+ i 1)
+          end
+          colon
+          nss-end
+          (cond
+            ((fx> pct 0) (fx- pct 1))
+            ((fx= b 37) 2)
+            (t 0))))))
+
+  ;; Transactional affine emitter: ANY error returns the entire destination unchanged.
+  (def urn-emit-canonical-into ((dst !u8-vec) (wp i64) (src &u8-vec) (sp i64) (end i64)
+                               (max-len i64) (flags i64) (preserve bool)) -> !u8-vec
+    (let ((n (urn-emit-check (u8-vec-len dst) wp src sp end max-len flags preserve)))
+      (if (fx< n 0)
+        dst
+        (let* ((colon (stop src (fx+ sp 4) end 0))
+               (se (stop src (fx+ colon 1) end 1)))
+          (emit dst wp src sp (fx+ sp n) colon se 0))))))
