@@ -1,0 +1,139 @@
+;;; w7_cache_ratelimit_mods/rate_table.aln -- Table isolation, tenant caps, migration and sharding.
+
+(module w7_cache_ratelimit_mods.rate_table
+  (export test-rate-table-isolation-and-caps test-rate-migration-domination-and-min-shards)
+  (import result :as res)
+  (import web.ratelimit_core :as rlc)
+  (import web_unit_helpers :only (chk))
+  (import w7_cache_ratelimit_mods.common :only (test-salt))
+
+  ;; Spray n hostile network keys against table t0 at timestamp now.
+  (def- spray-net-loop ((t0 rlc/RateTable) (i i64) (n i64) (now i64)) -> rlc/RateTable
+    (if (fx>= i n)
+      t0
+      (let* ((a (fxmod (fx/ i 256) 256))
+             (b (fxmod i 256))
+             (k (match (rlc/rate-key-make (rlc/KeyNetwork) "" (cat "n4:10.0." (str a) "." (str b) "/32") "api")
+                  ((res/Ok x) x) ((res/Err _) (error "spray-key")))))
+        (spray-net-loop (cdr (rlc/rate-table-check t0 k now)) (fx+ i 1) n now))))
+
+  ;; Verify spray preserves live honest key, Round 2 tenant-cap counterexample, overflow isolation, and shard shares.
+  (def test-rate-table-isolation-and-caps () -> bool
+    (let* ((tcfg (rlc/make-ratetablecfg 50 2 8 16 (test-salt)))
+           (p-api (rlc/make-ratepolicy "api" 1 10000 1 1 8))
+           (p-fast (rlc/make-ratepolicy "fast" 10 1000 5 1 8))
+           (ps (match (rlc/rate-policies-validate (list p-api p-fast) tcfg) ((res/Ok s) s) ((res/Err e) (error e))))
+           (t0 (rlc/rate-table-new ps))
+           ;; 1. Live honest key never evicted by 400 hostile network keys
+           (k-hon (match (rlc/rate-key-make (rlc/KeyNetwork) "" "n4:198.51.100.1/32" "api") ((res/Ok x) x) (_ (error "kh"))))
+           (r-h1 (rlc/rate-table-check t0 k-hon 1000000000))
+           (t-sprayed (spray-net-loop (cdr r-h1) 0 400 1000000100))
+           ;; Honest key's TAT is 11_000_000_000 > 1_000_000_200 -> MUST still be denied (never reset!)
+           (r-h2 (rlc/rate-table-check t-sprayed k-hon 1000000200))
+           ;; Fast policy is completely isolated and admits immediately!
+           (k-fast (match (rlc/rate-key-make (rlc/KeyNetwork) "" "n4:198.51.100.1/32" "fast") ((res/Ok x) x) (_ (error "kf"))))
+           (r-fast (rlc/rate-table-check (cdr r-h2) k-fast 1000000200))
+           ;; 2. Round 2 per-tenant cap counterexample:
+           ;; Principal partition cap = 4, tenant cap = 2.
+           ;; Insert 1 idle key of tenant B, then 2 live keys of tenant A (A is at cap 2!).
+           ;; Now insert a 3rd key of tenant A at a later time where B is idle: reclaiming B opens a partition slot,
+           ;; but A is STILL at cap 2 so A's 3rd key MUST overflow (tenant count stays 2)!
+           (kb1 (match (rlc/rate-key-make (rlc/KeyPrincipal) "tenB" "r:b1" "api") ((res/Ok x) x) (_ (error "kb1"))))
+           (ka1 (match (rlc/rate-key-make (rlc/KeyPrincipal) "tenA" "r:a1" "api") ((res/Ok x) x) (_ (error "ka1"))))
+           (ka2 (match (rlc/rate-key-make (rlc/KeyPrincipal) "tenA" "r:a2" "api") ((res/Ok x) x) (_ (error "ka2"))))
+           (ka3 (match (rlc/rate-key-make (rlc/KeyPrincipal) "tenA" "r:a3" "api") ((res/Ok x) x) (_ (error "ka3"))))
+           (ta0 (cdr (rlc/rate-table-check t0 kb1 1000000000)))
+           ;; Advance past kb1's TAT (11s) so kb1 is idle when A inserts
+           (ta1 (cdr (rlc/rate-table-check ta0 ka1 20000000000)))
+           (ta2 (cdr (rlc/rate-table-check ta1 ka2 20000000000)))
+           (ra3 (rlc/rate-table-check ta2 ka3 20000000100))
+           ;; 3. Invalid clock leaves hw-now unchanged
+           (hw-before (rlc/rate-table-hw-now (cdr ra3)))
+           (r-badclk (rlc/rate-table-check (cdr ra3) ka1 -5))
+           (hw-after (rlc/rate-table-hw-now (cdr r-badclk)))
+           ;; 4. Shard share validation: max-keys=1 with shards=4 rejected; max-keys-per-tenant=2 with shards=4 rejected
+           (sh-bad-ten (rlc/rate-table-new-sharded ps 4))
+           (sh-ok-2 (rlc/rate-table-new-sharded ps 2))
+           (p-tiny (rlc/make-ratepolicy "tiny" 10 1000 10 1 1))
+           (ps-tiny (match (rlc/rate-policies-validate (list p-tiny) (rlc/make-ratetablecfg 10 16 8 16 (test-salt)))
+                      ((res/Ok s) s) ((res/Err e) (error e))))
+           (sh-bad-mk (rlc/rate-table-new-sharded ps-tiny 4)))
+      (and (chk "spray-honest-allowed1" (match (car r-h1) ((rlc/RateDecided d _) (rlc/gcradecision-allowed d)) (_ nil)))
+           (chk "spray-honest-not-reset" (match (car r-h2) ((rlc/RateDecided d _) (not (rlc/gcradecision-allowed d))) (_ nil)))
+           (chk "spray-part-bounded" (fx<= (rlc/rate-table-part-size t-sprayed "api" nil) 4))
+           (chk "policy-isolated-fast" (match (car r-fast) ((rlc/RateDecided d _) (rlc/gcradecision-allowed d)) (_ nil)))
+           (chk "r2-tenant-cap-overflowed" (match (car ra3) ((rlc/RateDecided _ ovf) ovf) (_ nil)))
+           (chk "r2-tenant-a-still-2" (fx= (rlc/rate-table-tenant-count (cdr ra3) "api" "tenA") 2))
+           (chk "bad-clock-invalid" (match (car r-badclk) ((rlc/RateInvalid _) t) (_ nil)))
+           (chk "bad-clock-hw-unchanged" (fx= hw-before hw-after))
+           (chk "shard-reject-tenant-cap" (res/err-p sh-bad-ten))
+           (chk "shard-ok-2" (res/ok-p sh-ok-2))
+           (chk "shard-reject-tiny-mk" (res/err-p sh-bad-mk)))))
+
+  ;; Verify migration-keeps-debt, effective-TAT domination, and max-keys = 2*shards with principal-pct = 10.
+  (def test-rate-migration-domination-and-min-shards () -> bool
+    (let* (;; 1. Migration from overflow keeps debt:
+           ;; burst=2, 1 req/10s => T=10s, tau=20s; max-keys=2, principal-pct=50 => 1 network slot, 1 overflow bucket.
+           (tcfg1 (rlc/make-ratetablecfg 50 10 8 1 (test-salt)))
+           (p-mig (rlc/make-ratepolicy "mig" 1 10000 2 1 2))
+           (ps1 (match (rlc/rate-policies-validate (list p-mig) tcfg1) ((res/Ok s) s) ((res/Err e) (error e))))
+           (t0 (rlc/rate-table-new ps1))
+           (k1 (match (rlc/rate-key-make (rlc/KeyNetwork) "" "n4:10.1.0.1/32" "mig") ((res/Ok x) x) (_ (error "k1"))))
+           (k2 (match (rlc/rate-key-make (rlc/KeyNetwork) "" "n4:10.1.0.2/32" "mig") ((res/Ok x) x) (_ (error "k2"))))
+           ;; k1 takes the 1 resident slot at t=1s (tat = 11s)
+           (t1 (cdr (rlc/rate-table-check t0 k1 1000000000)))
+           ;; k2 arrives at t=2s: k1 is live, so k2 overflows into bucket 0 (bucket_tat = 12s)
+           (r-k2-ov (rlc/rate-table-check t1 k2 2000000000))
+           ;; At t=11.5s: k1 is idle (11s <= 11.5s), while bucket 0 STILL has tat=12s (0.5s debt!).
+           ;; k2 reclaims k1 and migrates to resident with new_tat = 12s + 10s = 22s (remaining = 0, debt preserved!).
+           (r-k2-mig (rlc/rate-table-check (cdr r-k2-ov) k2 11500000000))
+           ;; Immediately checking k2 again at t=11.5s MUST be DENIED (22s + 10s - 11.5s = 20.5s > tau=20s)!
+           ;; A bug dropping overflow debt would have set new_tat=21.5s and allowed a 2nd request!
+           (r-k2-deny (rlc/rate-table-check (cdr r-k2-mig) k2 11500000000))
+           ;; 2. Effective-TAT domination vector: bucket raw TAT=0, reference TAT=10, now=11 => eff(0,11) == eff(10,11) == 11
+           (p-dom (rlc/make-ratepolicy "dom" 1 1000 2 1 4))
+           (ps-dom (match (rlc/rate-policies-validate (list p-dom) (rlc/make-ratetablecfg 50 10 8 4 (test-salt)))
+                     ((res/Ok s) s) ((res/Err e) (error e))))
+           (pid-dom (match (rlc/rate-policy-id ps-dom "dom") ((res/Ok id) id) ((res/Err _) (error "pd"))))
+           (gp-dom (rlc/rate-policy-params ps-dom pid-dom))
+           (dom-ok (if (null gp-dom)
+                     nil
+                     (let ((d-bkt (rlc/gcra-decide gp-dom 0 11 1))
+                           (d-ref (rlc/gcra-decide gp-dom 10 11 1)))
+                       (and (match d-bkt ((rlc/GcraDecided a)
+                              (match d-ref ((rlc/GcraDecided b)
+                                (and (eq (rlc/gcradecision-allowed a) (rlc/gcradecision-allowed b))
+                                     (fx= (rlc/gcradecision-new-tat a) (rlc/gcradecision-new-tat b))
+                                     (fx= (rlc/gcradecision-remaining a) (rlc/gcradecision-remaining b))))
+                                (_ nil))) (_ nil))))))
+           ;; 3. max-keys = 2 * shards with principal-pct = 10 gives 1 slot per partition on every shard!
+           (tcfg-min (rlc/make-ratetablecfg 10 4 8 4 (test-salt)))
+           (p-min (rlc/make-ratepolicy "minp" 1 10000 1 1 8))
+           (ps-min (match (rlc/rate-policies-validate (list p-min) tcfg-min) ((res/Ok s) s) ((res/Err e) (error e))))
+           (sh-min (rlc/rate-table-new-sharded ps-min 4))
+           (tab-min (match sh-min ((res/Ok x) x) ((res/Err e) (error e))))
+           (kp1 (match (rlc/rate-key-make (rlc/KeyPrincipal) "t1" "r:u1" "minp") ((res/Ok x) x) (_ (error "kp1"))))
+           (kp2 (match (rlc/rate-key-make (rlc/KeyPrincipal) "t2" "r:u2" "minp") ((res/Ok x) x) (_ (error "kp2"))))
+           (kn1 (match (rlc/rate-key-make (rlc/KeyNetwork) "" "n4:10.9.0.1/32" "minp") ((res/Ok x) x) (_ (error "kn1"))))
+           (kn2 (match (rlc/rate-key-make (rlc/KeyNetwork) "" "n4:10.9.0.2/32" "minp") ((res/Ok x) x) (_ (error "kn2"))))
+           (rp1 (rlc/rate-table-check tab-min kp1 1000000000))
+           (rp2 (rlc/rate-table-check (cdr rp1) kp2 1000000100))
+           (rn1 (rlc/rate-table-check (cdr rp2) kn1 1000000200))
+           (rn2 (rlc/rate-table-check (cdr rn1) kn2 1000000300)))
+      (and (chk "mig-k2-overflowed" (match (car r-k2-ov) ((rlc/RateDecided d ov) (and (rlc/gcradecision-allowed d) ov)) (_ nil)))
+           (chk "mig-k2-migrated-debt-rem0"
+                (match (car r-k2-mig)
+                  ((rlc/RateDecided d ov) (and (rlc/gcradecision-allowed d) (not ov)
+                                               (fx= (rlc/gcradecision-remaining d) 0)
+                                               (fx= (rlc/gcradecision-new-tat d) 22000000000)))
+                  (_ nil)))
+           (chk "mig-k2-debt-enforced-deny"
+                (match (car r-k2-deny) ((rlc/RateDecided d _) (not (rlc/gcradecision-allowed d))) (_ nil)))
+           (chk "eff-tat-domination-0-vs-10-at-11" dom-ok)
+           (chk "min-shards-p1-resident" (match (car rp1) ((rlc/RateDecided _ ov) (not ov)) (_ nil)))
+           (chk "min-shards-p2-overflow" (match (car rp2) ((rlc/RateDecided _ ov) ov) (_ nil)))
+           (chk "min-shards-n1-resident" (match (car rn1) ((rlc/RateDecided _ ov) (not ov)) (_ nil)))
+           (chk "min-shards-n2-overflow" (match (car rn2) ((rlc/RateDecided _ ov) ov) (_ nil)))
+           (chk "min-shards-caps-1-and-1" (and (fx= (rlc/rate-table-part-size (cdr rn2) "minp" t) 1)
+                                               (fx= (rlc/rate-table-part-size (cdr rn2) "minp" nil) 1))))))
+)

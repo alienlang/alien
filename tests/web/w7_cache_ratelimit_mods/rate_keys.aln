@@ -1,0 +1,88 @@
+;;; w7_cache_ratelimit_mods/rate_keys.aln -- Rate key derivation, headers and responses.
+
+(module w7_cache_ratelimit_mods.rate_keys
+  (export test-rate-key-derivation test-rate-headers)
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.ratelimit_core :as rlc)
+  (import web_unit_helpers :only (chk))
+  (import w7_cache_ratelimit_mods.common :only (repeat-byte test-salt))
+
+  ;; Verify port stripping, empty-peer rejection even with client-trusted=t, and domain-separated raw vs hashed ids.
+  (def test-rate-key-derivation () -> bool
+    (let* ((tcfg (rlc/make-ratetablecfg 50 100 8 16 (test-salt)))
+           (ps (match (rlc/rate-policies-validate (list (rlc/make-ratepolicy "api" 10 1000 10 1 100)) tcfg)
+                 ((res/Ok s) s) ((res/Err e) (error e))))
+           (pid (match (rlc/rate-policy-id ps "api") ((res/Ok x) x) ((res/Err _) (error "pid"))))
+           (kplan (match (rlc/rate-key-cfg-validate (rlc/rate-key-cfg-default))
+                    ((res/Ok p) p) ((res/Err e) (error e))))
+           ;; Empty peer + client-trusted=t MUST yield KeyAnonymous!
+           (k-empty-peer (rlc/rate-key-derive kplan (rlc/make-ratesubject "" "" nil "" "203.0.113.5" t) pid))
+           ;; Valid peer + client-trusted=t uses client-ip; IPv4-mapped IPv6 unwraps to n4
+           (k-trusted (rlc/rate-key-derive kplan (rlc/make-ratesubject "" "" nil "10.0.0.1:44321" "[::ffff:192.0.2.7]:9999" t) pid))
+           ;; Unbracketed IPv6:port is malformed and fails closed
+           (bad-unbracketed (rlc/rate-peer-strip-port "::ffff:192.0.2.7:9999"))
+           ;; IPv6 /64 aggregation
+           (k-v6 (rlc/rate-key-derive kplan (rlc/make-ratesubject "" "" nil "[2001:db8:1:2:abcd::9]:54321" "" nil) pid))
+           ;; Domain separation: 256 B raw vs 257 B hashed (64 hex)
+           (p256 (repeat-byte 256 97 nil))
+           (p257 (repeat-byte 257 97 nil))
+           (k-raw (rlc/rate-key-derive kplan (rlc/make-ratesubject "t1" p256 t "1.2.3.4:10" "" nil) pid))
+           (k-hash (rlc/rate-key-derive kplan (rlc/make-ratesubject "t1" p257 t "1.2.3.4:10" "" nil) pid))
+           ;; Tenant > 128 B fails with RateErrTenant
+           (k-bad-ten (rlc/rate-key-derive kplan (rlc/make-ratesubject (repeat-byte 129 120 nil) "u" t "1.2.3.4" "" nil) pid))
+           ;; rate-key-make canonical checks
+           (mk-bad-net (rlc/rate-key-make (rlc/KeyNetwork) "" "n4:192.0.2.5/24" "api"))
+           (mk-ok-net (rlc/rate-key-make (rlc/KeyNetwork) "" "n4:192.0.2.0/24" "api"))
+           (mk-bad-anon (rlc/rate-key-make (rlc/KeyAnonymous) "" "a:extra" "api"))
+           (h56 (rlc/rate-hmac-u56 (test-salt) "sample-key")))
+      (and (chk "strip-v4-port" (equal (rlc/rate-peer-strip-port "1.2.3.4:5678") "1.2.3.4"))
+           (chk "strip-v6-bracket-port" (equal (rlc/rate-peer-strip-port "[::1]:5678") "::1"))
+           (chk "strip-v6-bracket" (equal (rlc/rate-peer-strip-port "[::1]") "::1"))
+           (chk "strip-v6-bare" (equal (rlc/rate-peer-strip-port "::1") "::1"))
+           (chk "strip-bad-port0" (null (rlc/rate-peer-strip-port "1.2.3.4:0")))
+           (chk "strip-bad-lead0" (null (rlc/rate-peer-strip-port "1.2.3.4:080")))
+           (chk "strip-bad-empty" (null (rlc/rate-peer-strip-port "")))
+           (chk "strip-bad-unbracketed-v6-port" (null bad-unbracketed))
+           (chk "strip-one-colon" (and (null (rlc/rate-peer-strip-port ":80")) (null (rlc/rate-peer-strip-port "1.2.3.4:"))
+             (null (rlc/rate-peer-strip-port "1.2.3:80")) (null (rlc/rate-peer-strip-port "1.2.3.4:65536")) (equal (rlc/rate-peer-strip-port "1.2.3.4:65535") "1.2.3.4")))
+           (chk "strip-bracket-malformed" (and (null (rlc/rate-peer-strip-port "[1.2.3.4]:80")) (null (rlc/rate-peer-strip-port "[::1]x"))
+             (null (rlc/rate-peer-strip-port "[::1]:")) (null (rlc/rate-peer-strip-port "[]:80")) (null (rlc/rate-peer-strip-port "[::1"))))
+           (chk "trusted-client-needs-valid-client"
+                (match (rlc/rate-key-derive kplan (rlc/make-ratesubject "" "" nil "10.0.0.1:1" "bogus" t) pid)
+                  ((res/Ok k) (equal (rlc/ratekey-id k) "a:")) (_ nil)))
+           (chk "key-encoding-framed" (equal (rlc/rate-key-encode (match k-trusted ((res/Ok k) k) ((res/Err _) (error "k"))))
+             "1:n0:15:n4:192.0.2.7/323:api"))
+           (chk "refusal-headers" (and
+             (equal (wt/webresp-headers (rlc/rate-limit-429 (rlc/make-gcradecision nil 0 10 0 7 0)))
+               (list (cons "ratelimit-reset" "7") (cons "ratelimit-remaining" "0") (cons "ratelimit-limit" "10") (cons "cache-control" "no-store")
+                 (cons "retry-after" "1") (cons "content-type" "text/plain; charset=utf-8")))
+             (equal (wt/webresp-headers (rlc/rate-limit-503))
+               (list (cons "cache-control" "no-store") (cons "retry-after" "1") (cons "content-type" "text/plain; charset=utf-8")))))
+           (chk "empty-peer-ignores-trusted"
+                (match k-empty-peer ((res/Ok k) (match (rlc/ratekey-cls k) ((rlc/KeyAnonymous) t) (_ nil))) (_ nil)))
+           (chk "mapped-v6-unwrapped"
+                (match k-trusted ((res/Ok k) (equal (rlc/ratekey-id k) "n4:192.0.2.7/32")) (_ nil)))
+           (chk "v6-64-masked"
+                (match k-v6 ((res/Ok k) (equal (rlc/ratekey-id k) "n6:2001:db8:1:2::/64")) (_ nil)))
+           (chk "raw-principal-256"
+                (match k-raw ((res/Ok k) (and (fx= (len (rlc/ratekey-id k)) 258) (string-eq-at (rlc/ratekey-id k) 0 "r:"))) (_ nil)))
+           (chk "hashed-principal-257"
+                (match k-hash ((res/Ok k) (and (fx= (len (rlc/ratekey-id k)) 66) (string-eq-at (rlc/ratekey-id k) 0 "h:"))) (_ nil)))
+           (chk "make tenant 128 and 129" (and (res/ok-p (rlc/rate-key-make (rlc/KeyAnonymous) (repeat-byte 128 120 nil) "a:" "api")) (res/err-p (rlc/rate-key-make (rlc/KeyAnonymous) (repeat-byte 129 120 nil) "a:" "api"))))
+           (chk "tenant-129-err" (match k-bad-ten ((res/Err (rlc/RateErrTenant)) t) (_ nil)))
+           (chk "make-non-canonical-net-err" (match mk-bad-net ((res/Err (rlc/RateErrId)) t) (_ nil)))
+           (chk "make-canonical-net-ok" (res/ok-p mk-ok-net))
+           (chk "make-bad-anon-err" (match mk-bad-anon ((res/Err (rlc/RateErrId)) t) (_ nil)))
+           (chk "hmac-u56-nonneg" (and (fx>= h56 0) (fx< h56 72057594037927936))))))
+
+  ;; Verify standard RateLimit headers, 429 response, and 503 response.
+  (def test-rate-headers () -> bool
+    (let* ((d (rlc/make-gcradecision nil 100 10 0 5 3))
+           (hs (rlc/rate-limit-headers d))
+           (r429 (rlc/rate-limit-429 d))
+           (r503 (rlc/rate-limit-503)))
+      (and (chk "rl-hdrs-count" (fx= (len hs) 3))
+           (chk "rl-429-status" (fx= (wt/webresp-status r429) 429))
+           (chk "rl-503-status" (fx= (wt/webresp-status r503) 503)))))
+)

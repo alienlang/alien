@@ -1,0 +1,135 @@
+;;; upload_mods/fuzz.aln -- Sanitizer fuzz, linear cursor and chunking fuzz.
+
+(module upload_mods.fuzz
+  (export test-w4-sanitize-fuzz test-linear-cursor-multipart)
+  (import result :as res)
+  (import web.upload :as up)
+  (import web_unit_helpers :only (chk repeat-into))
+  (import upload_mods.common :only (stream-parse-step))
+
+  ;; Deterministic 31-bit LCG step for the sanitizer and chunking fuzzers.
+  (def- lcg ((x i64)) -> i64
+    (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+  ;; Build an n-byte adversarial string from seed x over a byte alphabet rich in '.', '/', '\\', NUL, CR, LF and spaces.
+  (def- fuzz-name ((x i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (let* ((x1 (lcg x))
+             (r (fxand (fxshr x1 8) 31))
+             (b (case r (0 46) (1 46) (2 46) (3 47) (4 92) (5 0) (6 13) (7 10) (8 32) (9 45) (10 58) (11 1)
+                  (12 127) (13 226) (14 128) (15 174) (else (fx+ 97 r)))))
+        (fuzz-name x1 (fx- n 1) (strbuf-push-byte! sb b)))))
+
+  ;; True iff s holds no '/', '\\', NUL, C0/DEL byte or ".." and does not start with '.', '-' or ' '.
+  (def- safe-fn-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n)
+       (or (fx= n 0) (not (or (fx= (byte s 0) 46) (fx= (byte s 0) 45) (fx= (byte s 0) 32)))))
+      ((let ((b (byte s i))) (or (fx= b 47) (fx= b 92) (fx<= b 31) (fx= b 127))) nil)
+      ((and (fx= (byte s i) 46) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 46)) nil)
+      (t (safe-fn-p s (fx+ i 1) n))))
+
+  ;; Sanitize k fuzzed names (lengths 0..63, max-len 1..40) and require every output to be safe and bounded.
+  (def- fuzz-sanitize-loop ((x i64) (k i64)) -> bool
+    (if (fx<= k 0)
+      t
+      (let* ((x1 (lcg x))
+             (nm (fuzz-name x1 (fxand x1 63) (strbuf-new 64)))
+             (mx (fx+ 1 (fxand (fxshr x1 6) 31)))
+             (out (up/upload-sanitize-filename nm mx)))
+        (if (and (safe-fn-p out 0 (len out)) (fx<= (len out) mx))
+          (fuzz-sanitize-loop x1 (fx- k 1))
+          (chk (cat "fuzz-sanitize seed " (str x1)) nil)))))
+
+  ;; Feed body in LCG-sized chunks (1..16 bytes) to a fresh stream under cfg.
+  (def- feed-random ((st up/MultipartStream) (body str) (pos i64) (x i64)) -> (res/Result up/MultipartStream up/MultipartErr)
+    (if (fx>= pos (len body))
+      (res/Ok st)
+      (let* ((x1 (lcg x))
+             (end (let ((e (fx+ pos (fx+ 1 (fxand x1 15))))) (if (fx> e (len body)) (len body) e))))
+        (match (up/multipart-stream-feed st (sub body pos end))
+          ((res/Err e) (res/Err e))
+          ((res/Ok st1) (feed-random st1 body end x1))))))
+
+  ;; Status of streaming body (boundary B) under cfg with LCG chunking from seed x: 0 on success, else the error status.
+  (def- random-chunk-status ((cfg up/MultipartCfg) (body str) (x i64)) -> i64
+    (match (up/multipart-stream-new cfg "B")
+      ((res/Err e) (up/multiparterr-status e))
+      ((res/Ok st0)
+       (match (feed-random st0 body 0 x)
+         ((res/Err e) (up/multiparterr-status e))
+         ((res/Ok st1) (match (up/multipart-stream-finish st1) ((res/Ok _) 0) ((res/Err e) (up/multiparterr-status e))))))))
+
+  ;; For k seeds, a body of exactly max-total bytes parses and one byte over is a 413 regardless of chunking.
+  (def- fuzz-total-loop ((body str) (x i64) (k i64)) -> bool
+    (if (fx<= k 0)
+      t
+      (let* ((x1 (lcg x))
+             (n (len body))
+             (ok-cfg (up/make-multipartcfg 8 1024 n 1024 nil))
+             (tight-cfg (up/make-multipartcfg 8 1024 (fx- n 1) 1024 nil)))
+        (and (chk "fuzz-total-exact-ok" (fx= (random-chunk-status ok-cfg body x1) 0))
+             (chk "fuzz-total-over-413" (fx= (random-chunk-status tight-cfg body x1) 413))
+             (fuzz-total-loop body x1 (fx- k 1))))))
+
+  ;; 9. Wave-4: sanitizer dot-collapse across stripped bytes plus deterministic sanitizer and chunking fuzz.
+  (def test-w4-sanitize-fuzz () -> bool
+    (let ((body (cat "--B  \r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n0123456789\r\n"
+                     "--B\r\nContent-Disposition: form-data; name=\"b\"; filename=\"x.txt\"\r\n\r\nabc\r\n--B--\r\n")))
+      (and
+        (chk "w4-fn-dot-nul-dot" (equal (up/upload-sanitize-filename (cat "a." (bytes-byte 0) ".b") 128) "a.b"))
+        (chk "w4-fn-dot-cr-dot" (equal (up/upload-sanitize-filename "a.\r.b" 128) "a.b"))
+        (chk "w4-fn-dot-colon-dot" (equal (up/upload-sanitize-filename "a.:.b" 128) "a.b"))
+        (chk "w4-fn-dot-bidi-dot"
+          (equal (up/upload-sanitize-filename (cat "a." (bytes-byte 226) (bytes-byte 128) (bytes-byte 174) ".b") 128) "a.b"))
+        (chk "w4-fn-nul-dotdot-slash" (equal (up/upload-sanitize-filename (cat "." (bytes-byte 0) "./x") 128) "x"))
+        (chk "w4-fn-sanitize-fuzz-2000" (fuzz-sanitize-loop 20261205 2000))
+        (chk "w4-total-bound-chunk-fuzz" (fuzz-total-loop body 777 64))
+        (chk "w4-i61-max-header-preamble-split"
+          (let* ((mx 1152921504606846975)
+                 (cfg (up/make-multipartcfg 8 1024 mx mx nil)))
+            (match (up/multipart-stream-new cfg "b")
+              ((res/Err _) nil)
+              ((res/Ok st0)
+               (match (up/multipart-stream-feed st0 "P")
+                 ((res/Err _) nil)
+                 ((res/Ok st1)
+                  (match (up/multipart-stream-feed st1 "\r\n--b\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nval\r\n--b--\r\n")
+                    ((res/Err _) nil)
+                    ((res/Ok st2)
+                     (match (up/multipart-stream-finish st2)
+                       ((res/Err _) nil)
+                       ((res/Ok ps) (and (fx= (len ps) 1) (equal (up/multipartpart-data (car ps)) "val")))))))))))))))
+
+  ;; Return the last MultipartPart in a non-empty list.
+  (def- last-part ((ps (list up/MultipartPart))) -> up/MultipartPart
+    (if (null (cdr ps)) (car ps) (last-part (cdr ps))))
+
+  ;; 10. O(N) cursor regression: 1000 tiny parts before a 1 MiB tail must parse linearly with exact content & streaming parity.
+  (def test-linear-cursor-multipart () -> bool
+    (let* ((cfg (up/make-multipartcfg 1100 2097152 2097152 8192 nil))
+           (tiny "--b0\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nx\r\n")
+           (big-hdr "--b0\r\nContent-Disposition: form-data; name=\"tail\"\r\n\r\n")
+           (big-data (repeat-into "Z" 1048576 (strbuf-new 1048576)))
+           (body (cat (repeat-into tiny 1000 (strbuf-new 60000)) big-hdr big-data "\r\n--b0--\r\n"))
+           (r-one (up/multipart-parse cfg "b0" body))
+           (r-split (stream-parse-step cfg "b0" body 65536)))
+      (and
+        (chk "linear-cursor-1000-parts-plus-1mib-oneshot"
+          (match r-one
+            ((res/Ok ps)
+             (let ((lp (last-part ps)))
+               (and (fx= (len ps) 1001)
+                    (equal (up/multipartpart-name (car ps)) "k")
+                    (equal (up/multipartpart-data (car ps)) "x")
+                    (equal (up/multipartpart-name lp) "tail")
+                    (fx= (len (up/multipartpart-data lp)) 1048576))))
+            (_ nil)))
+        (chk "linear-cursor-1000-parts-plus-1mib-chunked-parity"
+          (match r-split
+            ((res/Ok ps)
+             (and (fx= (len ps) 1001)
+                  (fx= (len (up/multipartpart-data (last-part ps))) 1048576)))
+            (_ nil))))))
+)

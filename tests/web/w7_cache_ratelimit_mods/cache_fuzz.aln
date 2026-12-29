@@ -1,0 +1,173 @@
+;;; w7_cache_ratelimit_mods/cache_fuzz.aln -- Invariant fuzz, Phi fallback, scan resistance and byte bounds.
+
+(module w7_cache_ratelimit_mods.cache_fuzz
+  (export test-cache-fuzz test-cache-phi-fallback-scan-busy test-cache-bytes-and-queues)
+  (import web.cache_core :as cc)
+  (import web_unit_helpers :only (chk require-ok))
+  (import w7_cache_ratelimit_mods.common :only (repeat-byte))
+
+  ;; Verify all CacheCore invariants over a deterministic pseudo-random stress trace.
+  (def- cache-fuzz-loop ((c cc/CacheCore) (cfg cc/CacheCfg) (seed i64) (step i64) (limit i64)) -> bool
+    (if (fx>= step limit)
+      t
+      (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+             (op (fxmod s1 6))
+             (ki (fxmod (fxshr s1 4) 40))
+             (ns (if (fx= (fxmod (fxshr s1 10) 2) 0) "n0" "n1"))
+             (k (cc/make-cachekey "ten" ns (cat "k" (str ki))))
+             (now (fx+ 1000000 (fx* step 500000)))
+             (c1 (cond
+                   ((fx< op 3) (cdr (cc/cache-put c k (repeat-byte (fx+ 10 (fxmod s1 120)) 120 nil) 5000 now)))
+                   ((fx= op 3) (cdr (cc/cache-get c k now)))
+                   ((fx= op 4) (cc/cache-del c k))
+                   (t (if (fx= (fxmod step 50) 0) (cc/cache-purge-ns c "ten" ns) (cc/cache-sweep c now 8)))))
+             (st (cc/cache-stats c1))
+             (gres (cc/cache-ghost-reserve (cc/cachecfg-max-bytes cfg)))
+             (sum-bytes (fx+ (fx+ (cc/cachestats-live-bytes st) (cc/cachestats-ghost-bytes st))
+                             (fx+ (cc/cachestats-stale-bytes st) (cc/cachestats-ns-bytes st))))
+             (ok (and (fx<= (cc/cachestats-entries st) (cc/cachecfg-max-entries cfg))
+                      (fx<= (cc/cachestats-retained-bytes st) (cc/cachecfg-max-bytes cfg))
+                      (fx<= (cc/cachestats-ghost-entries st) (cc/cachecfg-ghost-entries cfg))
+                      (fx<= (cc/cachestats-ghost-bytes st) gres)
+                      (fx= (cc/cachestats-retained-bytes st) sum-bytes))))
+        (if ok (cache-fuzz-loop c1 cfg s1 (fx+ step 1) limit) nil))))
+
+  ;; Run >= 10,000-op CacheCore invariant traces across normal and ghost-disabled configs.
+  (def test-cache-fuzz () -> bool
+    (let* ((cfg1 (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 16 4096 256 64 10 8 1000 60000 128))))
+           (cfg2 (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 12 4096 256 64 25 0 1000 60000 32)))))
+      (and (chk "cache-fuzz-10000" (cache-fuzz-loop (cc/cache-new cfg1) cfg1 42 0 10000))
+           (chk "cache-fuzz-g0-2000" (cache-fuzz-loop (cc/cache-new cfg2) cfg2 99 0 2000)))))
+
+  ;; Insert n one-hit scan keys into c starting at i.
+  (def- put-scan-loop ((c cc/CacheCore) (i i64) (n i64) (now i64)) -> cc/CacheCore
+    (if (fx>= i n)
+      c
+      (let ((k (cc/make-cachekey "t" "scan" (cat "s" (str i)))))
+        (put-scan-loop (cdr (cc/cache-put c k "scan-payload-1234567890" 60000 (fx+ now i))) (fx+ i 1) n now))))
+
+  ;; Verify replace into M with freq=3 raises Phi by <= 5, queue fallback, scan resistance, and CachePutBusy invariants.
+  (def test-cache-phi-fallback-scan-busy () -> bool
+    (let* (;; 1. Replace into M with freq=3 raises Phi by at most 5
+           (cfg-m (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 4 16384 256 64 25 4 1000 60000 64))))
+           (km (cc/make-cachekey "t" "m" "hot"))
+           (c0 (cdr (cc/cache-put (cc/cache-new cfg-m) km "v0" 60000 100)))
+           ;; Hit km once so freq=1 in S, then fill S to promote km into M
+           (c1 (cdr (cc/cache-get c0 km 101)))
+           (c2 (cdr (cc/cache-put c1 (cc/make-cachekey "t" "m" "d1") "v" 60000 102)))
+           (c3 (cdr (cc/cache-put c2 (cc/make-cachekey "t" "m" "d2") "v" 60000 103)))
+           (c4 (cdr (cc/cache-put c3 (cc/make-cachekey "t" "m" "d3") "v" 60000 104)))
+           (c5 (cdr (cc/cache-put c4 (cc/make-cachekey "t" "m" "d4") "v" 60000 105)))
+           ;; Now km is promoted to M; hit km 3 times so freq=3 in M
+           (c6 (cdr (cc/cache-get (cdr (cc/cache-get (cdr (cc/cache-get c5 km 106)) km 107)) km 108)))
+           (phi-pre (cc/cache-potential c6))
+           (rep-m (cc/cache-put c6 km "v0-replaced" 60000 109))
+           (phi-post (cc/cache-potential (cdr rep-m)))
+           (hit-m (cc/cache-get (cdr rep-m) km 110))
+           ;; 2. Queue fallback when preferred queue is empty (S full, M empty, small-pct=50; and M populated, S empty)
+           (cfg-fb (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 2 8192 256 64 50 2 1000 60000 64))))
+           (fb0 (cdr (cc/cache-put (cc/cache-new cfg-fb) (cc/make-cachekey "t" "fb" "a") "va" 60000 100)))
+           (fb1 (cdr (cc/cache-put fb0 (cc/make-cachekey "t" "fb" "b") "vb" 60000 101)))
+           ;; Both in S (M empty): inserting c must fall back/evict from S and succeed
+           (fb2 (cc/cache-put fb1 (cc/make-cachekey "t" "fb" "c") "vc" 60000 102))
+           ;; Hit b and c so they promote to M leaving S empty, then insert d -> must fall back to M!
+           (fb3 (cdr (cc/cache-get (cdr (cc/cache-get (cdr fb2) (cc/make-cachekey "t" "fb" "b") 103))
+                                   (cc/make-cachekey "t" "fb" "c") 104)))
+           (fb4 (cc/cache-put fb3 (cc/make-cachekey "t" "fb" "d") "vd" 60000 105))
+           ;; 3. Scan resistance: 4 hot keys promoted to M survive 200 one-hit scan keys in a 16-entry cache!
+           (cfg-sc (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 16 32768 256 64 25 16 1000 60000 64))))
+           (h0 (cc/make-cachekey "t" "hot" "h0"))
+           (h1 (cc/make-cachekey "t" "hot" "h1"))
+           (h2 (cc/make-cachekey "t" "hot" "h2"))
+           (h3 (cc/make-cachekey "t" "hot" "h3"))
+           (sc0 (cdr (cc/cache-put (cdr (cc/cache-put (cdr (cc/cache-put (cdr (cc/cache-put (cc/cache-new cfg-sc)
+                  h0 "H0" 60000 10)) h1 "H1" 60000 11)) h2 "H2" 60000 12)) h3 "H3" 60000 13)))
+           ;; Warm all 4 hot keys so freq=3 before scan
+           (sc1 (cdr (cc/cache-get (cdr (cc/cache-get (cdr (cc/cache-get (cdr (cc/cache-get sc0 h0 14)) h1 15)) h2 16)) h3 17)))
+           (sc2 (cdr (cc/cache-get (cdr (cc/cache-get (cdr (cc/cache-get (cdr (cc/cache-get sc1 h0 18)) h1 19)) h2 20)) h3 21)))
+           (sc-after (put-scan-loop sc2 0 200 100))
+           (sh0 (car (cc/cache-get sc-after h0 400)))
+           (sh1 (car (cc/cache-get sc-after h1 401)))
+           (sh2 (car (cc/cache-get sc-after h2 402)))
+           (sh3 (car (cc/cache-get sc-after h3 403)))
+           ;; 4. CachePutBusy invariants: evict-budget=1, max-entries=2, both entries in S with freq=1
+           (cfg-bz (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 2 8192 256 64 50 2 1000 60000 1))))
+           (ka (cc/make-cachekey "t" "bz" "a"))
+           (kb (cc/make-cachekey "t" "bz" "b"))
+           (kc (cc/make-cachekey "t" "bz" "c"))
+           (bz0 (cdr (cc/cache-put (cdr (cc/cache-put (cc/cache-new cfg-bz) ka "va" 60000 10)) kb "vb" 60000 11)))
+           (bz1 (cdr (cc/cache-get (cdr (cc/cache-get bz0 ka 12)) kb 13)))
+           (bz-res (cc/cache-put bz1 kc "vc" 60000 14))
+           (bz-st (cc/cache-stats (cdr bz-res)))
+           (bz-sum (fx+ (fx+ (cc/cachestats-live-bytes bz-st) (cc/cachestats-ghost-bytes bz-st))
+                        (fx+ (cc/cachestats-stale-bytes bz-st) (cc/cachestats-ns-bytes bz-st))))
+           (bz-kc-miss (car (cc/cache-get (cdr bz-res) kc 15)))
+           (bz-ka-hit (car (cc/cache-get (cdr bz-res) ka 16))))
+      (and (chk "m-replace-ok" (match (car rep-m) ((cc/CachePutOk) t) (_ nil)))
+           (chk "m-replace-phi-delta-le-5" (fx<= (fx- phi-post phi-pre) 5))
+           (chk "m-replace-hit" (match (car hit-m) ((cc/CacheHit v) (equal v "v0-replaced")) (_ nil)))
+           (chk "fb-evict-s-ok" (match (car fb2) ((cc/CachePutOk) t) (_ nil)))
+           (chk "fb-evict-m-ok" (match (car fb4) ((cc/CachePutOk) t) (_ nil)))
+           (chk "scan-resist-h0" (match sh0 ((cc/CacheHit v) (equal v "H0")) (_ nil)))
+           (chk "scan-resist-h1" (match sh1 ((cc/CacheHit v) (equal v "H1")) (_ nil)))
+           (chk "scan-resist-h2" (match sh2 ((cc/CacheHit v) (equal v "H2")) (_ nil)))
+           (chk "scan-resist-h3" (match sh3 ((cc/CacheHit v) (equal v "H3")) (_ nil)))
+           (chk "put-busy-returned" (match (car bz-res) ((cc/CachePutBusy) t) (_ nil)))
+           (chk "put-busy-entries-bounded" (fx<= (cc/cachestats-entries bz-st) 2))
+           (chk "put-busy-bytes-bounded" (fx<= (cc/cachestats-retained-bytes bz-st) 8192))
+           (chk "put-busy-accounting-exact" (fx= (cc/cachestats-retained-bytes bz-st) bz-sum))
+           (chk "put-busy-new-key-absent" (match bz-kc-miss ((cc/CacheMiss) t) (_ nil)))
+           (chk "put-busy-old-key-kept" (match bz-ka-hit ((cc/CacheHit v) (equal v "va")) (_ nil))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. ratelimit_core: Exact GCRA, Overflow Edges, Keys, Spray & Tenant Caps
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bytes, not just entry count, force eviction, namespace records are charged, a remembered
+  ;; name returns to the main queue, and one main step spends exactly one use.
+  (def test-cache-bytes-and-queues () -> bool
+    (let* ((cfg (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 10 4096 2400 64 10 2 1000 60000 64))))
+           (ka (cc/make-cachekey "t" "n" "a")) (kb (cc/make-cachekey "t" "n" "b"))
+           (kc (cc/make-cachekey "t" "m" "c"))
+           (big (cdr (cc/cache-put (cdr (cc/cache-put (cc/cache-new cfg) ka (repeat-byte 2000 97 nil) 60000 100))
+                       kb (repeat-byte 2000 98 nil) 60000 101)))
+           (ns (cdr (cc/cache-put (cdr (cc/cache-put (cc/cache-new cfg) ka (repeat-byte 1930 97 nil) 60000 100))
+                      kc (repeat-byte 1930 99 nil) 60000 101)))
+           (cfg1 (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 2 4096 512 64 10 2 1000 60000 64))))
+           (g1 (cdr (cc/cache-put (cc/cache-new cfg1) ka "a" 60000 100)))
+           (g2 (cdr (cc/cache-put (cdr (cc/cache-put g1 kb "b" 60000 101)) kc "c" 60000 102)))
+           (g3 (cdr (cc/cache-put g2 ka "a2" 60000 103)))
+           (cfg2 (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 2 8192 256 64 50 2 1000 60000 1))))
+           (m0 (cdr (cc/cache-put (cdr (cc/cache-put (cc/cache-new cfg2) ka "va" 60000 10)) kb "vb" 60000 11)))
+           (m1 (cdr (cc/cache-get (cdr (cc/cache-get m0 ka 12)) kb 13)))
+           (m2 (cdr (cc/cache-put m1 kc "vc" 60000 14)))
+           (m3 (cdr (cc/cache-get (cdr (cc/cache-get (cdr (cc/cache-get m2 ka 15)) ka 16)) ka 17)))
+           (busy (cc/cache-put m3 kc "vc" 60000 18)))
+      (and (chk "bytes force eviction" (and (fx= (cc/cachestats-entries (cc/cache-stats big)) 1)
+                                             (fx<= (cc/cachestats-retained-bytes (cc/cache-stats big)) 4096)
+                                             (match (car (cc/cache-get big ka 102)) ((cc/CacheMiss) t) (_ nil))))
+           (chk "namespace record is charged" (fx= (cc/cachestats-entries (cc/cache-stats ns)) 1))
+           (chk "remembered name returns to main" (and (fx= (cc/cachestats-small-bytes (cc/cache-stats g3)) 74)
+                                                        (match (car (cc/cache-get g3 ka 104)) ((cc/CacheHit v) (equal v "a2")) (_ nil))))
+           (chk "exact retained bytes at the bounds"
+                (let ((run (lambda ((n i64) (v i64)) -> i64
+                             (let* ((c (require-ok (cc/cache-cfg-validate (cc/make-cachecfg n 4096 2048 64 10 1 1000 60000 8))))
+                                    (a (cdr (cc/cache-put (cc/cache-new c) ka (repeat-byte v 120 nil) 1000 100)))
+                                    (b (cc/cache-put a kb (repeat-byte v 120 nil) 1000 101)) (st (cc/cache-stats (cdr b))))
+                               (if (match (car b) ((cc/CachePutOk) t) (_ nil))
+                                 (fx+ (fx* (cc/cachestats-entries st) 100000) (cc/cachestats-retained-bytes st)) 0)))))
+                  (and (fx= (run 1 32) 100216) (fx= (run 4 2000) 102184) (fx= (run 4 32) 200264))))
+           (chk "fixed vectors: 65 bytes over a limit of 64, no time to live, a negative clock, an expired entry"
+                (let* ((c (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 8 4096 64 64 10 4 1000 60000 16)))) (kk (cc/make-cachekey "t" "n" "k"))
+                       (put (lambda ((v i64) (ttl i64) (now i64)) -> (pair cc/CachePutRes cc/CacheCore)
+                              (cc/cache-put (cc/cache-new c) kk (repeat-byte v 120 nil) ttl now))))
+                  (and (match (car (put 65 1000 100)) ((cc/CachePutTooLarge) t) (_ nil)) (match (car (put 32 0 100)) ((cc/CachePutBadTtl) t) (_ nil))
+                       (match (car (put 32 1000 -1)) ((cc/CachePutBadClock) t) (_ nil))
+                       ;; Put at 100 ns for 1 ms: there until the last nanosecond before the deadline, and not at it or after it.
+                       (let* ((r (put 32 1 100)) (at (lambda ((now i64)) -> cc/CacheGetRes (car (cc/cache-get (cdr r) kk now)))))
+                         (and (match (car r) ((cc/CachePutOk) t) (_ nil))
+                              (match (at 1000099) ((cc/CacheHit v) (equal v (repeat-byte 32 120 nil))) (_ nil))
+                              (match (at 1000100) ((cc/CacheMiss) t) (_ nil)) (match (at 2000000) ((cc/CacheMiss) t) (_ nil)))))))
+           (chk "one step drops potential by one" (and (match (car busy) ((cc/CachePutBusy) t) (_ nil))
+                                                        (fx= (cc/cache-potential (cdr busy)) (fx- (cc/cache-potential m3) 1)))))))
+)

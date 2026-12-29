@@ -1,0 +1,109 @@
+;;; upload_mods/filename.aln -- Filename sanitization and Windows device names.
+
+(module upload_mods.filename
+  (export test-sanitize-filename test-win-device-filenames)
+  (import result :as res)
+  (import web.upload :as up)
+  (import web_unit_helpers :only (chk repeat-into))
+
+  ;; 2. Filename sanitization tests.
+  (def test-sanitize-filename () -> bool
+    (let* ((bidi-rlo (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)))
+           (utf8-chk (cat (bytes-byte 226) (bytes-byte 156) (bytes-byte 147))))
+      (and
+        (chk "fn-unix-traversal" (equal (up/upload-sanitize-filename "../../etc/passwd" 128) "passwd"))
+        (chk "fn-win-traversal" (equal (up/upload-sanitize-filename "C:\\Windows\\System32\\cmd.exe" 128) "cmd.exe"))
+        (chk "fn-leading-dots" (equal (up/upload-sanitize-filename "...hidden.txt" 128) "hidden.txt"))
+        (chk "fn-leading-dash" (equal (up/upload-sanitize-filename "--evil-flag.txt" 128) "evil-flag.txt"))
+        (chk "fn-strip-colon" (equal (up/upload-sanitize-filename "C:evil.txt:stream" 128) "Cevil.txtstream"))
+        (chk "fn-collapse-dotdot" (equal (up/upload-sanitize-filename "a..b...c.png" 128) "a.b.c.png"))
+        (chk "fn-strip-nul-ctrl" (equal (up/upload-sanitize-filename (cat "pic" (bytes-byte 0) "\r\n1.jpg") 128) "pic1.jpg"))
+        (chk "fn-strip-bidi" (equal (up/upload-sanitize-filename (cat "a" bidi-rlo "txt.exe") 128) "atxt.exe"))
+        (chk "fn-max-len" (equal (up/upload-sanitize-filename "abcdefghij.txt" 6) "abcdef"))
+        (chk "fn-max-len-strip-trailing-dot" (equal (up/upload-sanitize-filename "abcd. x" 5) "abcd"))
+        (chk "fn-max-len-utf8-safe" (equal (up/upload-sanitize-filename (cat "ab" utf8-chk "z") 4) "ab"))
+        (chk "fn-only-dots" (equal (up/upload-sanitize-filename "../../..." 128) ""))
+        (chk "fn-empty" (equal (up/upload-sanitize-filename "" 128) "")))))
+
+  ;; Every COM and LPT digit from d through '9' gets the device prefix, bare and with an extension.
+  (def- win-com-lpt-loop ((d i64)) -> bool
+    (if (fx> d 57)
+      t
+      (let ((digit (bytes-byte d)))
+        (and (equal (up/upload-sanitize-filename (cat "CoM" digit) 128) (cat "_CoM" digit))
+             (equal (up/upload-sanitize-filename (cat "lpt" digit ".txt") 128) (cat "_lpt" digit ".txt"))
+             (win-com-lpt-loop (fx+ d 1))))))
+
+  ;; 2b. Windows reserved device names: the sanitizer prefixes '_' the way mime-safe-filename does, after stripping
+  ;; and truncation, because either step can create a device name the raw input did not quite hold.
+  (def test-win-device-filenames () -> bool
+    (let* ((sup1 (cat (bytes-byte 194) (bytes-byte 185)))
+           (sup2 (cat (bytes-byte 194) (bytes-byte 178)))
+           (sup3 (cat (bytes-byte 194) (bytes-byte 179)))
+           (sup4 (cat (bytes-byte 226) (bytes-byte 129) (bytes-byte 180)))
+           (e-acute (cat (bytes-byte 195) (bytes-byte 169))))
+      (and
+        (chk "fn-win-bare" (and (equal (up/upload-sanitize-filename "CON" 128) "_CON")
+                                (equal (up/upload-sanitize-filename "prn" 128) "_prn")
+                                (equal (up/upload-sanitize-filename "AUX" 128) "_AUX")
+                                (equal (up/upload-sanitize-filename "Nul" 128) "_Nul")))
+        (chk "fn-win-com-lpt-0-9" (win-com-lpt-loop 48))
+        (chk "fn-win-extensions" (and (equal (up/upload-sanitize-filename "nul.txt" 128) "_nul.txt")
+                                      (equal (up/upload-sanitize-filename "con.png" 128) "_con.png")
+                                      (equal (up/upload-sanitize-filename "COM1.tar.gz" 128) "_COM1.tar.gz")
+                                      (equal (up/upload-sanitize-filename "PrN.Log" 128) "_PrN.Log")))
+        (chk "fn-win-console-streams" (and (equal (up/upload-sanitize-filename "conin$.log" 128) "_conin$.log")
+                                           (equal (up/upload-sanitize-filename "CONOUT$" 128) "_CONOUT$")
+                                           (equal (up/upload-sanitize-filename "Clock$.txt" 128) "_Clock$.txt")))
+        (chk "fn-win-superscripts" (and (equal (up/upload-sanitize-filename (cat "com" sup1) 128) (cat "_com" sup1))
+                                        (equal (up/upload-sanitize-filename (cat "COM" sup2 ".txt") 128) (cat "_COM" sup2 ".txt"))
+                                        (equal (up/upload-sanitize-filename (cat "lpt" sup3) 128) (cat "_lpt" sup3))
+                                        (equal (up/upload-sanitize-filename (cat "LPT" sup1 " .x") 128) (cat "_LPT" sup1 " .x"))))
+        (chk "fn-win-trailing-dots-spaces"
+          (and (equal (up/upload-sanitize-filename "CON." 128) "_CON")
+               (equal (up/upload-sanitize-filename "CON   " 128) "_CON")
+               (equal (up/upload-sanitize-filename "CON. . ." 128) "_CON")
+               (equal (up/upload-sanitize-filename "nul.txt. . " 128) "_nul.txt")
+               (equal (up/upload-sanitize-filename "x.txt. . ." 128) "x.txt")
+               (equal (up/upload-sanitize-filename "file   " 128) "file")
+               (equal (up/upload-sanitize-filename "file.   " 128) "file")))
+        (chk "fn-win-spaces-before-dot" (and (equal (up/upload-sanitize-filename "Con .txt" 128) "_Con .txt")
+                                             (equal (up/upload-sanitize-filename "COM1     .tar.gz" 128) "_COM1     .tar.gz")))
+        (chk "fn-win-created-by-stripping"
+          (and (equal (up/upload-sanitize-filename "-CON" 128) "_CON")
+               (equal (up/upload-sanitize-filename "...CON.txt" 128) "_CON.txt")
+               (equal (up/upload-sanitize-filename "C:ON.txt" 128) "_CON.txt")
+               (equal (up/upload-sanitize-filename (cat "C" (bytes-byte 0) "ON") 128) "_CON")
+               (equal (up/upload-sanitize-filename "a/b/CON.txt" 128) "_CON.txt")
+               (equal (up/upload-sanitize-filename "C:\\uploads\\nul" 128) "_nul")))
+        (chk "fn-win-created-by-truncation"
+          (and (equal (up/upload-sanitize-filename (cat "CON" (repeat-into " " 300 (strbuf-new 300)) "x") 128) "_CON")
+               (equal (up/upload-sanitize-filename (cat "nul" (repeat-into " " 260 (strbuf-new 260)) ".txt") 128) "_nul")
+               (equal (up/upload-sanitize-filename (cat "CON." e-acute) 5) "_CON")))
+        (chk "fn-win-prefix-refits-max-len"
+          (and (equal (up/upload-sanitize-filename "CON" 3) "_CO")
+               (equal (up/upload-sanitize-filename "COM1" 4) "_COM")
+               (equal (up/upload-sanitize-filename "CON.x" 5) "_CON")
+               (equal (up/upload-sanitize-filename (cat "COM" sup1) 5) "_COM")
+               (let ((r (up/upload-sanitize-filename (cat "CON." (repeat-into "a" 251 (strbuf-new 251))) 128)))
+                 (and (fx= (len r) 128) (string-eq-at r 0 "_CON.a")))))
+        (chk "fn-win-near-misses-unchanged"
+          (and (equal (up/upload-sanitize-filename "COM10" 128) "COM10")
+               (equal (up/upload-sanitize-filename "LPT10.txt" 128) "LPT10.txt")
+               (equal (up/upload-sanitize-filename "console.log" 128) "console.log")
+               (equal (up/upload-sanitize-filename "null.txt" 128) "null.txt")
+               (equal (up/upload-sanitize-filename "aux1" 128) "aux1")
+               (equal (up/upload-sanitize-filename "com.txt" 128) "com.txt")
+               (equal (up/upload-sanitize-filename "com .txt" 128) "com .txt")
+               (equal (up/upload-sanitize-filename "CON_.txt" 128) "CON_.txt")
+               (equal (up/upload-sanitize-filename "CON-.txt" 128) "CON-.txt")
+               (equal (up/upload-sanitize-filename "conin.log" 128) "conin.log")
+               (equal (up/upload-sanitize-filename (cat "COM" sup4) 128) (cat "COM" sup4))))
+        (chk "fn-win-idempotent" (and (equal (up/upload-sanitize-filename "_CON" 128) "_CON")
+                                      (equal (up/upload-sanitize-filename (up/upload-sanitize-filename "nul.txt" 128) 128) "_nul.txt")))
+        (chk "fn-win-multipart-filename"
+          (match (up/multipart-parse (up/multipart-default-cfg) "B"
+                   "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"nul.txt\"\r\n\r\nx\r\n--B--\r\n")
+            ((res/Ok ps) (and (fx= (len ps) 1) (equal (up/multipartpart-filename (car ps)) "_nul.txt")))
+            (_ nil))))))
+)

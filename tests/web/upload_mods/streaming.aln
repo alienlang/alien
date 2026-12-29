@@ -1,0 +1,96 @@
+;;; upload_mods/streaming.aln -- One-shot versus chunked streaming parity and admission limits.
+
+(module upload_mods.streaming
+  (export test-streaming-parity test-limits-and-errors)
+  (import result :as res)
+  (import web.upload :as up)
+  (import web_unit_helpers :only (chk))
+  (import upload_mods.common :only (multipart-status-p stream-parse-step part-eq-p parse-400))
+
+  ;; Require exactly the same two parts from a split parse.
+  (def- two-parts-p ((r (res/Result (list up/MultipartPart) up/MultipartErr))
+                     (p0 up/MultipartPart) (p1 up/MultipartPart)) -> bool
+    (match r
+      ((res/Ok ps) (and (fx= (len ps) 2) (part-eq-p p0 (car ps)) (part-eq-p p1 (car (cdr ps)))))
+      (_ nil)))
+
+  ;; 3. One-shot and split-chunk (1B, 3B, 7B) streaming parity tests.
+  (def test-streaming-parity () -> bool
+    (let* ((bnd "BOUND42")
+           (cfg (up/multipart-default-cfg))
+           (body (cat "--BOUND42\r\n"
+                      "Content-Disposition: form-data; name=\"title\"\r\n\r\n"
+                      "hello\r\n--BOUND4\r\nworld"
+                      "\r\n--BOUND42\r\n"
+                      "Content-Disposition: form-data; name=\"avatar\"; filename=\"../../dir/..my_pic.png\"\r\n"
+                      "Content-Type: image/png\r\n\r\n"
+                      (cat (bytes-byte 137) "PNG" (bytes-byte 0) "\r\nDATA")
+                      "\r\n--BOUND42--\r\n"))
+           (r-oneshot (up/multipart-parse cfg bnd body))
+           (r-1b (stream-parse-step cfg bnd body 1))
+           (r-3b (stream-parse-step cfg bnd body 3))
+           (r-7b (stream-parse-step cfg bnd body 7))
+           (r-empty (up/multipart-parse cfg bnd "--BOUND42--")))
+      (match r-oneshot
+        ((res/Err e) (chk (cat "oneshot-ok: " (up/multiparterr-msg e)) nil))
+        ((res/Ok ps)
+         (let ((p0 (car ps))
+               (p1 (car (cdr ps))))
+           (and
+             (chk "part-count-2" (fx= (len ps) 2))
+             (chk "p0-name" (equal (up/multipartpart-name p0) "title"))
+             (chk "p0-filename-empty" (equal (up/multipartpart-filename p0) ""))
+             (chk "p0-ct" (equal (up/multipartpart-content-type p0) "text/plain"))
+             (chk "p0-data-with-partial-bnd" (equal (up/multipartpart-data p0) "hello\r\n--BOUND4\r\nworld"))
+             (chk "p1-name" (equal (up/multipartpart-name p1) "avatar"))
+             (chk "p1-sanitized-fn" (equal (up/multipartpart-filename p1) "my_pic.png"))
+             (chk "p1-ct" (equal (up/multipartpart-content-type p1) "image/png"))
+             (chk "p1-binary-data" (equal (up/multipartpart-data p1) (cat (bytes-byte 137) "PNG" (bytes-byte 0) "\r\nDATA")))
+             (chk "stream-1b-exact-parity" (two-parts-p r-1b p0 p1))
+             (chk "stream-3b-exact-parity" (two-parts-p r-3b p0 p1))
+             (chk "stream-7b-exact-parity" (two-parts-p r-7b p0 p1))
+             (chk "empty-multipart-ok"
+               (match r-empty ((res/Ok pe) (null pe)) (_ nil)))))))))
+
+  ;; 4. Fail-closed admission limits (413) and malformed/disallowed-type (400) tests.
+  (def test-limits-and-errors () -> bool
+    (let* ((bnd "B")
+           (two-parts (cat "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n12345\r\n"
+                           "--B\r\nContent-Disposition: form-data; name=\"b\"\r\nContent-Type: text/html\r\n\r\n67890\r\n--B--"))
+           (cfg-max-parts (up/make-multipartcfg 1 1024 4096 1024 nil))
+           (cfg-max-part (up/make-multipartcfg 8 4 4096 1024 nil))
+           (cfg-max-total (up/make-multipartcfg 8 1024 32 1024 nil))
+           (cfg-max-hdr (up/make-multipartcfg 8 1024 4096 16 nil))
+           (cfg-allow-png (up/make-multipartcfg 8 1024 4096 1024 (list "text/plain" "image/png")))
+           (truncated "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello")
+           (dup-disp "--B\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nhi\r\n--B--")
+           (dup-ct "--B\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Type: text/plain\r\nContent-Type: image/png\r\n\r\nhi\r\n--B--")
+           (dup-name "--B\r\nContent-Disposition: form-data; name=\"a\"; name=\"b\"\r\n\r\nhi\r\n--B--")
+           (dup-fn "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"; filename=\"b.txt\"\r\n\r\nhi\r\n--B--")
+           (bad-hdr "--B\r\nContent-Disposition: form-data; name=\"a\"\r\nBad Header: x\r\n\r\nhi\r\n--B--")
+           (dot-fn "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"..\"\r\n\r\ndata\r\n--B--"))
+      (and
+        (chk "reject-max-parts-413" (multipart-status-p (up/multipart-parse cfg-max-parts bnd two-parts) 413))
+        (chk "reject-max-part-bytes-413" (multipart-status-p (up/multipart-parse cfg-max-part bnd two-parts) 413))
+        (chk "reject-max-total-bytes-413" (multipart-status-p (up/multipart-parse cfg-max-total bnd two-parts) 413))
+        (chk "reject-max-header-bytes-413" (multipart-status-p (up/multipart-parse cfg-max-hdr bnd two-parts) 413))
+        (chk "reject-disallowed-ct-400-no-echo"
+          (match (up/multipart-parse cfg-allow-png bnd two-parts)
+            ((res/Err e)
+             (and (fx= (up/multiparterr-status e) 400)
+                  (fx< (string-find (up/multiparterr-msg e) "text/html" 0) 0)))
+            (_ nil)))
+        (chk "reject-truncated-400" (parse-400 bnd truncated))
+        (chk "reject-dup-disposition-400" (parse-400 bnd dup-disp))
+        (chk "reject-dup-ct-400" (parse-400 bnd dup-ct))
+        (chk "reject-dup-name-400" (parse-400 bnd dup-name))
+        (chk "reject-dup-filename-400" (parse-400 bnd dup-fn))
+        (chk "reject-invalid-part-hdr-name-400" (parse-400 bnd bad-hdr))
+        (chk "empty-sanitized-filename-stays-file"
+          (match (up/multipart-parse (up/multipart-default-cfg) bnd dot-fn)
+            ((res/Ok ps)
+             (and (fx= (len ps) 1)
+                  (equal (up/multipartpart-filename (car ps)) "unnamed")
+                  (equal (up/multipartpart-content-type (car ps)) "application/octet-stream")))
+            (_ nil))))))
+)

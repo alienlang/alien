@@ -83,7 +83,7 @@ Or run individual suites from the repository root. Pure suites build under `--ca
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --lib-dir tests/web --file tests/web/pure/auth_test.aln --run main`
 - **[`upload_test`](../../tests/web/pure/upload_test.aln)**
   - **Covers:** Boundary grammar, limits, content-type allowlist, filename sanitization, 1-byte chunk splits, quoted `;` in parameter values, malformed-parameter smuggling
-  - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/upload_test.aln --run main`
+  - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --lib-dir tests/web --file tests/web/pure/upload_test.aln --run main`
 - **[`upload_mem_test`](../../tests/web/pure/upload_mem_test.aln)**
   - **Covers:** Peak RSS of a 4 MiB part streamed in 1-byte feeds (under 96 MiB growth)
   - **Command:** `./build/alien --strict-types --caps fs-ro --lib-dir lib --file tests/web/pure/upload_mem_test.aln --run main`

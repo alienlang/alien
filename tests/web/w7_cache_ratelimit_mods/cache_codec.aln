@@ -1,0 +1,57 @@
+;;; w7_cache_ratelimit_mods/cache_codec.aln -- Cache key framing codec and config validation.
+
+(module w7_cache_ratelimit_mods.cache_codec
+  (export test-cache-key-codec test-cache-cfg-validate)
+  (import result :as res)
+  (import web.cache_core :as cc)
+  (import web_unit_helpers :only (chk))
+
+  ;; Verify exact injective cache-key-encode / cache-key-decode round trips and malformed rejections.
+  (def test-cache-key-codec () -> bool
+    (let* ((k0 (cc/make-cachekey "" "" ""))
+           (e0 (cc/cache-key-encode k0))
+           (d0 (cc/cache-key-decode e0))
+           (k1 (cc/make-cachekey "t:1" (cat "ns" (bytes-byte 0) "x") "10:fake:key"))
+           (e1 (cc/cache-key-encode k1))
+           (d1 (cc/cache-key-decode e1))
+           (ka (cc/make-cachekey "ab" "" "c"))
+           (kb (cc/make-cachekey "a" "b" "c")))
+      (and (chk "ck-empty-enc" (equal e0 "0:0:0:"))
+           (chk "ck-empty-dec" (and (not (null d0)) (equal d0 k0)))
+           (chk "ck-bin-roundtrip" (and (not (null d1)) (equal d1 k1)))
+           (chk "ck-injective" (not (equal (cc/cache-key-encode ka) (cc/cache-key-encode kb))))
+           (chk "ck-bad-lead-zero-00" (null (cc/cache-key-decode "00:0:0:")))
+           (chk "ck-bad-lead-zero-01" (null (cc/cache-key-decode "01:a0:0:")))
+           (chk "ck-bad-trailing" (null (cc/cache-key-decode "0:0:0:x")))
+           (chk "ck-bad-truncated" (null (cc/cache-key-decode "5:abc0:0:")))
+           (chk "ck-bad-missing-comp" (null (cc/cache-key-decode "1:a1:b")))
+           (chk "ck-digit-widths"
+             (equal (cc/cache-key-decode "9:abcdefghi10:abcdefghij0:")
+               (cc/make-cachekey "abcdefghi" "abcdefghij" "")))
+           (chk "ck-bad-no-digits" (and (null (cc/cache-key-decode ":0:0:")) (null (cc/cache-key-decode "0::0:"))
+                                        (null (cc/cache-key-decode "0:0::"))))
+           (chk "ck-bad-huge-decimal" (null (cc/cache-key-decode "99999999999999999999999:0:0:")))
+           (chk "ck-bad-final-width" (null (cc/cache-key-decode "0:0:10:abcdefghi")))
+           (chk "ck-bad-empty" (null (cc/cache-key-decode "")))
+           (chk "ck-bad-neg" (null (cc/cache-key-decode "-1:0:0:"))))))
+
+  ;; Verify CacheCfg validation boundaries including maximal entry + namespace record vs ghost reserve.
+  (def test-cache-cfg-validate () -> bool
+    (let* ((ok-def (cc/cache-cfg-validate (cc/cache-cfg-default)))
+           ;; max-bytes=4096 -> ghost-reserve=512 -> avail=3584.
+           ;; max-need = 2*512 + 2500 + 64 + 48 = 3636 > 3584 -> rejected.
+           (bad-fit (cc/cache-cfg-validate (cc/make-cachecfg 10 4096 2500 512 10 5 1000 60000 100)))
+           ;; max-need = 2*512 + 2400 + 64 + 48 = 3536 <= 3584 -> accepted.
+           (ok-fit (cc/cache-cfg-validate (cc/make-cachecfg 10 4096 2400 512 10 5 1000 60000 100)))
+           (bad-me (cc/cache-cfg-validate (cc/make-cachecfg 0 8192 100 64 10 0 1000 60000 100)))
+           (bad-sp (cc/cache-cfg-validate (cc/make-cachecfg 10 8192 100 64 51 5 1000 60000 100)))
+           (bad-ge (cc/cache-cfg-validate (cc/make-cachecfg 10 8192 100 64 10 11 1000 60000 100)))
+           (bad-ttl (cc/cache-cfg-validate (cc/make-cachecfg 10 8192 100 64 10 5 0 60000 100))))
+      (and (chk "ccfg-default-ok" (res/ok-p ok-def))
+           (chk "ccfg-max-need-reject" (res/err-p bad-fit))
+           (chk "ccfg-max-need-ok" (res/ok-p ok-fit))
+           (chk "ccfg-zero-entries-reject" (res/err-p bad-me))
+           (chk "ccfg-small-pct-reject" (res/err-p bad-sp))
+           (chk "ccfg-ghost-gt-entries-reject" (res/err-p bad-ge))
+           (chk "ccfg-zero-ttl-reject" (res/err-p bad-ttl)))))
+)
