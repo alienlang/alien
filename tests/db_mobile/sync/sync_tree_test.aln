@@ -140,6 +140,10 @@
          (bad-key "high half -1" 16 (mk -1 0)) (bad-key "high half 2^31" 8 (mk 2147483648 0))
          (bad-key "low half -1" 16 (mk 0 -1)) (bad-key "low half 2^30" 16 (mk 0 1073741824))
          (bad-key "both halves -1" 16 (mk -1 -1)) (bad-key "both halves 1 too large" 16 (mk 2147483648 1073741824))
+         (f/chk "valid maximum key" (ft/prefix-valid-p (ft/make-prefix 16 (mk-max))))
+         (bad-key "negative high half and overflowing low half" 16 (mk -1 1073741824))
+         (f/want "root child count" 16 (ft/prefix-child-count root))
+         (f/want "negative depth child count" 0 (ft/prefix-child-count (ft/make-prefix -1 (mk0))))
          (f/chk "depth -1 holds nothing" (not (ft/prefix-contains-p (ft/make-prefix -1 (mk0)) k)))
          (f/chk "the root holds no invalid key" (not (ft/prefix-contains-p root (mk -1 0))))
          (f/want "canonical depth -1" 1 (code (ft/prefix-canonicalize -1 k)))
@@ -373,6 +377,8 @@
                 (corrupt-tree leaf (ft/FpLeaf p c (rg/rowdigest-zero) es) 1))
               (invariant-pair "leaf exact prefix" leaf
                 (corrupt-tree leaf (ft/FpLeaf (ft/make-prefix 15 (mk0)) c x es) 1))
+              (invariant-pair "leaf prefix with an unrelated key" leaf
+                (corrupt-tree leaf (ft/FpLeaf (ft/make-prefix 16 (mk 0 1)) c x es) 1))
               (invariant-pair "admission node count" leaf
                 (corrupt-tree leaf (ft/fptree-root leaf) 2))))
         (_ (error "FAIL: expected leaf control")))
@@ -385,21 +391,81 @@
                 (invariant-pair "inner XOR" inner
                   (corrupt-tree inner (ft/FpInner p c (rg/digest-xor x (rg/make-rowdigest 1 0)) ch)
                                 (ft/fptree-node-count inner)))
+                (invariant-pair "extra empty child slot" inner
+                  (corrupt-tree inner (ft/FpInner p c x (vec-push ch (ft/FpEmpty)))
+                                (ft/fptree-node-count inner)))
                 (invariant-pair "child digit slot" inner
                   (corrupt-tree inner (ft/FpInner p c x swapped) (ft/fptree-node-count inner))))))
         (_ (error "FAIL: expected inner control"))))))
 
-;; Negative page sizes are bad arguments; an inactive out-of-range cursor is ignored exactly.
+;; Duplicating the first key in the middle preserves both endpoints and the recomputed XOR.
+(def- duplicate-leaf-key () -> bool
+  (let ((tr (both-tree (change (none) (pks-at 0 0 2) 1))))
+    (match (ft/fptree-root tr)
+      ((ft/FpLeaf p c _ es)
+       (let* ((first (vec-ref es 0)) (last (vec-ref es 2))
+              (dup (ft/FpLeaf p c (ft/leafentry-digest last) (vec-set es 1 first))))
+         (invariant-pair "duplicate leaf key" tr (corrupt-tree tr dup 1))))
+      (_ (error "FAIL: expected three-entry leaf")))))
+
+;; A full leaf must split on insert. Wrapping the full leaf in a one-child parent is also invalid.
+(def- damaged-full-leaf ((tr ft/FpTree)) -> bool
+  (match (ft/fptree-root tr)
+    ((ft/FpLeaf p c x es)
+     (let* ((k (mk 0 64)) (pk (rg/unmix-pk k)) (dx (digest pk 1))
+            (big (ft/FpLeaf p (fx+ c 1) (rg/digest-xor x dx)
+                   (vec-push es (ft/make-leafentry k pk dx))))
+            (ch (vec-set (vec-make 16 (ft/FpEmpty)) 0 (ft/fptree-root tr)))
+            (parent (ft/FpInner (ft/make-prefix 12 (mk0)) c x ch)))
+       (and (invariant-pair "65 entries in one leaf" tr (corrupt-tree tr big 1))
+            (invariant-pair "one-child inner node" tr (corrupt-tree tr parent 2)))))
+    (_ (error "FAIL: expected full leaf"))))
+
+;; Two slots holding 33 rows must merge on deletion of one row.
+(def- damaged-merge-boundary ((b65 Both)) -> bool
+  (let* ((b33 (change b65 (pks-at 0 32 63) -1))
+         (b32 (change b33 (pks-at 0 31 31) -1))
+         (tr (both-tree b32)) (sum (ft/fpt-root-summary tr))
+         (left (both-tree (change (none) (pks-at 0 0 30) 1))))
+    (match (ft/fptree-root (both-tree b33))
+      ((ft/FpInner p _ _ ch)
+       (let ((unmerged (ft/FpInner p 32 (ft/fpsummary-xor sum)
+                         (vec-set ch 0 (ft/fptree-root left)))))
+         (invariant-pair "unmerged siblings at 32 rows" tr (corrupt-tree tr unmerged 3))))
+      (_ (error "FAIL: expected inner node above merge cap")))))
+
+;; Pair malformed shapes with real trees at both leaf and inner size boundaries.
+(def- damaged-tree-boundaries () -> bool
+  (let* ((b64 (change (none) (pks-at 0 0 63) 1))
+         (b65 (change b64 (pks-at 0 64 64) 1)))
+    (and (damaged-full-leaf (both-tree b64)) (damaged-merge-boundary b65))))
+
+;; Invalid prefixes take precedence over page errors, and inactive cursors are ignored.
 (def- cursor-arguments () -> bool
   (let* ((tr (two-key-tree (mk0) (mk0))) (q (ft/prefix-root)) (invalid (mk -1 0))
+         (unaligned (ft/make-prefix 0 (mk 0 1)))
          (want (list (ft/make-leafentry (mk0) (rg/unmix-pk (mk0)) (rg/make-rowdigest 33 44)))))
     (and (f/chk "positive page control" (equal (ft/fpt-range-after tr q nil (mk0) 1) (res/Ok want)))
          (f/want "negative page size" 2 (code (ft/fpt-range-after tr q nil (mk0) -1)))
+         (f/want "invalid prefix with positive limit" 1
+                 (code (ft/fpt-range-after tr unaligned nil (mk0) 1)))
+         (f/want "invalid prefix takes precedence over invalid limit" 1
+                 (code (ft/fpt-range-after tr unaligned nil (mk0) -1)))
          (f/chk "inactive invalid cursor returns the complete page"
                 (equal (ft/fpt-range-after tr q nil invalid 1) (res/Ok want)))
          (f/want "active invalid cursor" 2 (code (ft/fpt-range-after tr q t invalid 1))))))
 
+;; Starting before a prefix must skip earlier rows even when both rows live in the same leaf.
+(def- cursor-before-prefix () -> bool
+  (let* ((before (mk 0 1)) (inside (mk 0 2)) (tr (two-key-tree before inside))
+         (q (ft/make-prefix 16 inside))
+         (entry (ft/make-leafentry inside (rg/unmix-pk inside) (rg/make-rowdigest 33 44)))
+         (want (res/Ok (list entry))))
+    (and (f/chk "cursor just before prefix" (equal (ft/fpt-range-after tr q t before 1) want))
+         (f/chk "cursor before an excluded row" (equal (ft/fpt-range-after tr q t (mk0) 1) want)))))
+
 ;; Return 0 when all groups pass; a failed check stops the run before that.
 (def main () -> i64
-  (if (and (damaged-trees) (cursor-arguments) (g-split-runs) (g-prefixes) (g-split-merge)
-           (g-nested) (g-fast-path-regressions)) 0 1))
+  (if (and (damaged-trees) (duplicate-leaf-key) (damaged-tree-boundaries) (cursor-arguments)
+           (cursor-before-prefix) (g-split-runs) (g-prefixes) (g-split-merge) (g-nested)
+           (g-fast-path-regressions)) 0 1))
