@@ -291,7 +291,7 @@
                      "    check(sess.stepAmev(mkVp(sess.committedViewEpoch, sess.committedFrameSeq, 3L)).status == 0)\n"
                      "    check(sess.wireTree!!.mainRoot!!.children[3000].wireId == wNat1 && sess.wireTree!!.mainRoot!!.children[3001].wireId != wList0)\n"
                      "  }\n}\n")))
-           (_ (run-ok (append (list kotlinc "-include-runtime" "-d" (cat d "/lw.jar") (cat d "/kt/LinMain.kt")) kt-paths) "kotlinc hybrid linear wire"))
+           (_ (run-ok (append (kotlinc-argv kotlinc (list "-include-runtime" "-d" (cat d "/lw.jar") (cat d "/kt/LinMain.kt"))) kt-paths) "kotlinc hybrid linear wire"))
            (_ (run-ok (list java-bin "-jar" (cat d "/lw.jar")) "run kotlinc hybrid linear wire")))
       0))
 

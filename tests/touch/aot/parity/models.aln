@@ -41,7 +41,7 @@
                    (kt/aot-compile-kotlin-src (wide-struct-src)
                      (nc/make-kotlinemitopts "WideMod" "com.parity.widemod" nil nil 2 63))))
            (kt-wp (write-kt-files (cat d "/src") kt-w nil))
-           (_ (run-ok (append (list kotlinc "-d" (cat d "/wide.jar")) kt-wp) "kotlin wide struct compile"))
+           (_ (run-ok (append (kotlinc-argv kotlinc (list "-d" (cat d "/wide.jar"))) kt-wp) "kotlin wide struct compile"))
            (drv (cat "package com.parity.widemod\n"
                      "fun main() {\n"
                      "  val b = WideModModels.Widestate.Builder().set_rawFields(77L)\n"
@@ -81,8 +81,8 @@
            (k2 (kt/kotlin-ok-files (kt/aot-compile-kotlin-src src2 (nc/make-kotlinemitopts "HostAdt" "com.parity.host2" nil nil 2 63))))
            (p1 (write-kt-files (cat d "/s1") k1 nil))
            (p2 (write-kt-files (cat d "/s2") k2 nil))
-           (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/h1.jar")) p1) "compile hostile Builder/BooleanArray Kotlin"))
-           (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/h2.jar")) p2) "compile hostile WideAdt.Builder Kotlin"))
+           (_ (run-ok (append (kotlinc-argv kotlinc (list "-Werror" "-jvm-target" "21" "-d" (cat d "/h1.jar"))) p1) "compile hostile Builder/BooleanArray Kotlin"))
+           (_ (run-ok (append (kotlinc-argv kotlinc (list "-Werror" "-jvm-target" "21" "-d" (cat d "/h2.jar"))) p2) "compile hostile WideAdt.Builder Kotlin"))
            (drv (cat "package com.parity.host1\n"
                      "fun main() {\n"
                      "  val ctx = HostModRuntime.ExecCtx(2, 63L, HostModKernel.STR_POOL)\n"
@@ -159,9 +159,9 @@
            (kz (write-kt-files (cat d "/z") (kt/kotlin-ok-files (kt/aot-emit-kotlin m-zero (nc/make-kotlinemitopts "PzApp" "com.parity.pz" nil nil 2 63))) nil))
            (ka (write-kt-files (cat d "/a") (kt/kotlin-ok-files (kt/aot-emit-kotlin m-adt (nc/make-kotlinemitopts "PaApp" "com.parity.pa" nil nil 2 63))) nil))
            (kw (write-kt-files (cat d "/w") (kt/kotlin-ok-files (kt/aot-emit-kotlin m-wide (nc/make-kotlinemitopts "PwApp" "com.parity.pw" nil nil 2 63))) nil))
-           (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/pz.jar")) kz) "kotlinc zero-struct ---"))
-           (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/pa.jar")) ka) "kotlinc adt ---"))
-           (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/pw.jar")) kw) "kotlinc wide-struct ---"))
+           (_ (run-ok (append (kotlinc-argv kotlinc (list "-Werror" "-jvm-target" "21" "-d" (cat d "/pz.jar"))) kz) "kotlinc zero-struct ---"))
+           (_ (run-ok (append (kotlinc-argv kotlinc (list "-Werror" "-jvm-target" "21" "-d" (cat d "/pa.jar"))) ka) "kotlinc adt ---"))
+           (_ (run-ok (append (kotlinc-argv kotlinc (list "-Werror" "-jvm-target" "21" "-d" (cat d "/pw.jar"))) kw) "kotlinc wide-struct ---"))
            (_ (write-file (cat d "/PaDrv.kt")
                 (cat "package com.parity.pa\nfun main() {\n"
                      "  val ctx = PaAppRuntime.ExecCtx(2, 0L, PaAppKernel.STR_POOL)\n"
@@ -194,7 +194,7 @@
            (kmods (find-kt-content kfs "PkAppModels.kt"))
            (_ (need (> (str-find-idx kmods "@kotlin.Suppress(\"UNCHECKED_CAST\")" 0) 0) "wide getters must qualify @kotlin.Suppress"))
            (kp (write-kt-files d kfs nil))
-           (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/pk.jar")) kp) "kotlinc suppress/wrapper collision"))
+           (_ (run-ok (append (kotlinc-argv kotlinc (list "-Werror" "-jvm-target" "21" "-d" (cat d "/pk.jar"))) kp) "kotlinc suppress/wrapper collision"))
            (_ (write-file (cat d "/PkDrv.kt")
                 (cat "package com.parity.pk\nfun main() {\n"
                      "  val ctx = PkAppRuntime.ExecCtx(2, 0L, PkAppKernel.STR_POOL)\n"

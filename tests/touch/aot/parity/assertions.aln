@@ -7,8 +7,8 @@
   (import str :as s)
   (export need run-ok join-lines str-find-idx str-contains? check-sub-pairs check-all-subs check-sub-pfx
           check-const-pairs lines! check-subs! check-consts! write-files! need-cmd-fail
-          SubJob SubRes sub-job timed-job parity-pool-jobs parity-heavy-jobs chomp-lf
-          run-pool-map run-pool-ok require-job-ok require-job-fail)
+          SubJob SubRes sub-job timed-job job-limit parity-pool-jobs parity-heavy-jobs chomp-lf
+          run-pool-map run-pool-ok require-job-ok require-job-fail refused? rc-text)
 
   ;; Assert condition or abort with clear diagnostic.
   (def need ((ok bool) (msg str)) -> bool
@@ -200,9 +200,21 @@
       (list 'let (list (list b base))
         (cons 'progn (m-write-forms b specs nil)))))
 
-  ;; Assert that running argv exits with a non-zero status code.
-  (def need-cmd-fail ((argv (list str)) (msg str)) -> bool !exec
-    (need (not (= (at (sh/exec-cmd argv "") 0) 0)) msg))
+  ;; True when one of the lines has every string of `want`.
+  (def- line-with? ((lines (list str)) (want (list str))) -> bool
+    (and (not (null lines)) (or (has-all? (car lines) want) (line-with? (cdr lines) want))))
+  (def- has-all? ((line str) (want (list str))) -> bool
+    (or (null want) (and (s/contains line (car want)) (has-all? line (cdr want)))))
+
+  ;; True when a command refused what it had to refuse: it ended by itself with a failure, and one line of what it said on
+  ;; stderr has every string of `want`. The status alone could also be that of a crash, or of a start that failed.
+  (def refused? ((rc i64) (err str) (want (list str))) -> bool
+    (and (fx> rc 0) (fx< rc 124) (line-with? (s/split-lines err) want)))
+
+  ;; Assert that running argv is refused with a line that has `want`.
+  (def need-cmd-fail ((argv (list str)) (want (list str)) (msg str)) -> bool !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (need (refused? (at r 0) (at r 2) want) (cat msg " (rc=" (str (at r 0)) ")\n" (at r 2)))))
 
   ;; Environment override list for a pooled subprocess job.
   (type EnvPairs (list (pair str (? str))))
@@ -241,9 +253,13 @@
     (let ((j (parity-pool-jobs)))
       (if (fx> j 4) 4 j)))
 
-  ;; Build an untimed subprocess job in the current working directory.
+  ;; Seconds that a job of sub-job may take: several times what the slowest one needs, so that a process that hangs fails the
+  ;; suite by name instead of using up the time of the whole CI job.
+  (def job-limit () -> i64 1200)
+
+  ;; Build a subprocess job in the current working directory.
   (def sub-job ((id str) (argv (list str))) -> SubJob
-    (vec id argv nil nil nil))
+    (vec id argv nil nil (job-limit)))
 
   ;; Build a timed subprocess job with explicit timeout `secs` in the current working directory.
   (def timed-job ((id str) (secs i64) (argv (list str))) -> SubJob
@@ -255,6 +271,38 @@
       (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10))
         (sub s 0 (fx- n 1))
         s)))
+
+  ;; Runs a job as: timeout, seconds, argv, and ends with its status. At the limit its process group gets TERM, and KILL
+  ;; two seconds later, but only while the job itself is still there: `timeout` ends as soon as its own child has. So a
+  ;; process that ignores TERM can survive, and so can one that has left the group. The output goes to files, because the
+  ;; pool would wait until such a process closes the pipes. When the files can not be made, read or removed, the job fails.
+  (def- contained-sh () -> str
+    (cat "d=$(mktemp -d \"${TMPDIR:-/tmp}/parity-job.XXXXXX\") || exit 125\n"
+         "t=$1; s=$2; shift 2\n"
+         "\"$t\" -k 2 -- \"$s\" \"$@\" > \"$d/out\" 2> \"$d/err\" < /dev/null; rc=$?\n"
+         "cat \"$d/out\" || rc=125; cat \"$d/err\" >&2 || rc=125\n"
+         "rm -rf \"$d\" || rc=125; exit $rc\n"))
+
+  ;; Put each job into contained-sh with its own time limit. A bare command name is looked up as sh/run-parallel does it.
+  (def- contain ((jobs (list SubJob)) (tbin str) (acc (list SubJob))) -> (list SubJob) (!fs-ro !exec)
+    (if (null jobs)
+      (reverse acc)
+      (let* ((j (car jobs)) (argv (at j 1)) (a0 (car argv)) (bin (if (s/contains a0 "/") a0 (or (sh/which a0) a0))))
+        (contain (cdr jobs) tbin
+          (cons (vec (at j 0) (append (list "/bin/sh" "-c" (contained-sh) "_" tbin (str (at j 4)) bin) (cdr argv))
+                     (at j 2) (at j 3) nil)
+                acc)))))
+
+  ;; Run `jobs`, at most `width` at a time, each with its time limit.
+  (def- run-contained ((width i64) (jobs (list SubJob))) -> (list SubRes) (!io !fs-ro !exec !actors !try)
+    (let ((tbin (sh/find-timeout)))
+      (if (null tbin) (error "test_native_codegen_parity: timeout not found (refusing to run jobs without a time limit)")
+        (sh/run-parallel width (contain jobs tbin nil)))))
+
+  ;; Exit status of a pooled job for a message. 124 and 137 can come from the limit when its time is over.
+  (def rc-text ((r SubRes) (secs i64)) -> str
+    (let ((rc (at r 1)))
+      (cat (str rc) (if (and (or (= rc 124) (= rc 137)) (fx>= (at r 4) (fx* 1000 secs))) (cat ", its time of " (str secs) " s was over") ""))))
 
   ;; Check that sh/run-parallel returned one result per submitted job in exact submission order.
   (def- same-job-ids ((jobs (list SubJob)) (rs (list SubRes))) -> bool
@@ -277,7 +325,7 @@
   (def run-pool-map ((width i64) (jobs (list SubJob))) -> (map str SubRes) (!io !fs-ro !exec !actors !try)
     (if (null jobs)
       (map)
-      (let (((rs (list SubRes)) (sh/run-parallel width jobs)))
+      (let (((rs (list SubRes)) (run-contained width jobs)))
         (if (same-job-ids jobs rs)
           (index-pool-results rs (map))
           (error (cat "test_native_codegen_parity: pool result count/order mismatch for "
@@ -291,13 +339,14 @@
         (if (= (at r 1) 0)
           (at r 2)
           (error (cat "test_native_codegen_parity: " id " failed (rc="
-                      (str (at r 1)) ")\n" (at r 2) "\n" (at r 3)))))))
+                      (rc-text r (job-limit)) ")\n" (at r 2) "\n" (at r 3)))))))
 
-  ;; Require that pooled negative-test job `id` exited with a non-zero status code.
-  (def require-job-fail ((rm (map str SubRes)) (id str) (msg str)) -> bool
+  ;; Require that pooled negative-test job `id` was refused with a line that has `want`.
+  (def require-job-fail ((rm (map str SubRes)) (id str) (want (list str)) (msg str)) -> bool
     (if (not (has rm id))
       (error (cat "test_native_codegen_parity: missing pooled result for " id))
-      (need (not (= (at (get rm id) 1) 0)) msg)))
+      (let ((r (get rm id)))
+        (need (refused? (at r 1) (at r 3) want) (cat msg " (rc=" (str (at r 1)) ")\n" (at r 3))))))
 
   ;; Check every result in `rs` in submission order, raising run-ok's exact diagnostic on the first failure.
   (def- check-pool-list-ok ((rs (list SubRes))) -> bool
@@ -307,13 +356,13 @@
         (if (= (at r 1) 0)
           (check-pool-list-ok (cdr rs))
           (error (cat "test_native_codegen_parity: " (at r 0) " failed (rc="
-                      (str (at r 1)) ")\n" (at r 2) "\n" (at r 3)))))))
+                      (rc-text r (job-limit)) ")\n" (at r 2) "\n" (at r 3)))))))
 
   ;; Run `jobs` in a bounded pool of `parity-pool-jobs` workers and require every job to exit 0 in list order.
   (def run-pool-ok ((jobs (list SubJob))) -> bool (!io !fs-ro !exec !actors !try)
     (if (null jobs)
       t
-      (let (((rs (list SubRes)) (sh/run-parallel (parity-pool-jobs) jobs)))
+      (let (((rs (list SubRes)) (run-contained (parity-pool-jobs) jobs)))
         (if (same-job-ids jobs rs)
           (check-pool-list-ok rs)
           (error (cat "test_native_codegen_parity: pool result count/order mismatch for "

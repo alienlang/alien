@@ -5,6 +5,7 @@
 ;;; The checks live in parity/*.aln; this file holds the two app suites and the entry point.
 
 (import sh :as sh)
+(import str :as s)
 (import parity.assertions)
 (import parity.wire)
 (import parity.probes)
@@ -13,6 +14,9 @@
 (import parity.gates)
 (import parity.edge_apps)
 (import parity.kt_chunking)
+(import parity.ui_store)
+(import parity.wave2)
+(import parity.wave2_r12)
 (import parity.direct_native)
 (import parity.models)
 (import parity.row_reuse)
@@ -135,82 +139,125 @@
         (7 0 "edge_lazy_flex post-recovery jump")))
     0))
 
-;; Execute one named Swift/Kotlin stress unit inside its private scratch directory.
-(def- run-stress-unit ((id str) (d str) (swiftc str) (kotlinc str) (java-bin str) (jar-bin str))
-    -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (sh/mkdir-p d)
-  (cond
-    ((equal id "multi_unit") (check-multi-unit d swiftc kotlinc))
-    ((equal id "kt_wide") (check-kotlin-wide-struct d kotlinc java-bin))
-    ((equal id "hostile") (check-hostile-codegen-hardening d swiftc kotlinc java-bin))
-    ((equal id "audit_stress") (check-audit-stress d swiftc kotlinc java-bin))
-    ((equal id "ui_store") (check-ui-store-regressions d swiftc kotlinc java-bin jar-bin))
-    ((equal id "dead_runtime") (check-dead-runtime-shaking d swiftc kotlinc java-bin))
-    ((equal id "punct_models") (check-punct-model-codegen d swiftc kotlinc java-bin))
-    ((equal id "kt_collide") (check-kt-model-collision-codegen d swiftc kotlinc java-bin))
-    ((equal id "sw_lin_wire") (check-sw-linear-wire-reconcile d swiftc))
-    ((equal id "sw_noop_rows") (check-sw-noop-rows-boundary d swiftc))
-    ((equal id "kt_lin_wire") (check-kt-linear-wire-reconcile d kotlinc java-bin))
-    ((equal id "kt_noop_holder") (check-kt-noop-holder-lifecycle d kotlinc java-bin))
-    ((equal id "kt_full_holder") (check-kt-full-holder-lifecycle d kotlinc java-bin))
-    ((equal id "sw_vp_dedup") (check-sw-profile0-vp-dedup d swiftc))
-    ((equal id "mig_eff_ids") (check-migration-effect-ids d swiftc kotlinc java-bin))
-    (t (error (cat "test_native_codegen_parity: unknown stress unit " id)))))
+;; Report what has just ended, and when, on stderr: stdout holds only results. t0 is the start of the suite.
+(def- progress ((t0 i64) (what str)) -> i64 !io
+  (print-err (cat "[TIME] codegen parity " (str (/ (- (sys-time-ns) t0) 1000000000)) " s: " what))
+  0)
 
-;; Build pooled subprocess specs re-entering `self-bin` for each stress unit in `ids`.
+;; Last line of a stress unit that ran to its end.
+(def- unit-end ((id str)) -> str (cat "[unit " id " ended]"))
+
+;; A stress unit: its name and about how many seconds it takes.
+(type StressUnit (tuple str i64))
+
+;; Rows (name seconds check) as the elements of a list of units, and as the clauses of a cond over id.
+(def- m-unit-rows (rows) (if (null rows) nil (cons (list 'vec (nth 0 (car rows)) (nth 1 (car rows))) (m-unit-rows (cdr rows)))))
+(def- m-unit-clauses (rows)
+  (if (null rows)
+    (list (list 't (list 'error (list 'cat "test_native_codegen_parity: unknown stress unit " 'id))))
+    (cons (list (list 'equal 'id (nth 0 (car rows))) (nth 2 (car rows))) (m-unit-clauses (cdr rows)))))
+
+;; Define stress-units, the list of all units, and run-stress-unit, which runs one of them by name in its private scratch
+;; directory d, from the same rows, so that no unit can be in one and not in the other.
+(defmacro def-stress-units! (&rest rows)
+  (list 'progn
+    (append '(def- stress-units () -> (list StressUnit)) (list (cons 'list (m-unit-rows rows))))
+    (append '(def- run-stress-unit ((id str) (d str) (swiftc str) (kotlinc str) (java-bin str) (jar-bin str))
+               -> i64 (!io !fs !fs-ro !exec !actors !try)
+               (sh/mkdir-p d))
+            (list (cons 'cond (m-unit-clauses rows))))))
+
+;; All stress units in the order in which their results are printed. A result line that covers several units is printed by the
+;; last of them: huge_strings for the UI and store checks, wave3_direct for dead-runtime removal.
+(def-stress-units!
+  ("multi_unit" 34 (check-multi-unit d swiftc kotlinc))
+  ("kt_wide" 20 (check-kotlin-wide-struct d kotlinc java-bin))
+  ("hostile" 33 (check-hostile-codegen-hardening d swiftc kotlinc java-bin))
+  ("audit_stress" 99 (check-audit-stress d swiftc kotlinc java-bin))
+  ("ui_swift" 175 (check-swift-ui-store-regressions d swiftc))
+  ("ui_kotlin" 18 (check-kotlin-ui-store-regressions d kotlinc java-bin))
+  ("huge_exprs" 62 (check-kotlin-huge-exprs d kotlinc java-bin))
+  ("huge_pools" 50 (check-kotlin-huge-pools d kotlinc java-bin))
+  ("huge_strings" 87 (check-huge-strpool d swiftc kotlinc java-bin jar-bin))
+  ("shaken" 76 (check-dead-runtime-shaking d swiftc kotlinc java-bin))
+  ("shaken_full" 118 (check-shaken-alienpic-full d swiftc))
+  ("shaking_probes" 39 (check-shaking-soundness-probes d swiftc kotlinc java-bin))
+  ("wave2_m2" 22 (check-wave2-m2-probes d swiftc kotlinc java-bin))
+  ("wave2_r3" 35 (check-wave2-r3-probes d swiftc kotlinc java-bin))
+  ("wave2_r4" 32 (check-wave2-r4-probes d swiftc kotlinc java-bin))
+  ("wave2_r5" 17 (check-wave2-r5-probes d swiftc))
+  ("wave2_r6" 46 (check-wave2-r6-probes d swiftc))
+  ("wave2_r12" 65 (check-wave2-r12-r16-probes d swiftc kotlinc java-bin))
+  ("wave3_direct" 48 (check-wave3-direct-native d swiftc kotlinc java-bin))
+  ("punct_models" 42 (check-punct-model-codegen d swiftc kotlinc java-bin))
+  ("kt_collide" 23 (check-kt-model-collision-codegen d swiftc kotlinc java-bin))
+  ("sw_lin_wire" 60 (check-sw-linear-wire-reconcile d swiftc))
+  ("sw_noop_rows" 26 (check-sw-noop-rows-boundary d swiftc))
+  ("kt_lin_wire" 16 (check-kt-linear-wire-reconcile d kotlinc java-bin))
+  ("kt_noop_holder" 15 (check-kt-noop-holder-lifecycle d kotlinc java-bin))
+  ("kt_full_holder" 19 (check-kt-full-holder-lifecycle d kotlinc java-bin))
+  ("sw_vp_dedup" 25 (check-sw-profile0-vp-dedup d swiftc))
+  ("mig_eff_ids" 24 (check-migration-effect-ids d swiftc kotlinc java-bin)))
+
+;; True when a unit of us is called id.
+(def- unit-named? ((us (list StressUnit)) (id str)) -> bool
+  (and (not (null us)) (or (equal (at (car us) 0) id) (unit-named? (cdr us) id))))
+
+;; Put unit u into us, which is sorted by time, the longest first.
+(def- insert-unit ((u StressUnit) (us (list StressUnit))) -> (list StressUnit)
+  (if (or (null us) (fx> (at u 1) (at (car us) 1))) (cons u us) (cons (car us) (insert-unit u (cdr us)))))
+
+;; Sort units into the order in which they start. Two units of one name are an error, because the second result would be lost.
+(def- longest-first ((us (list StressUnit)) (acc (list StressUnit))) -> (list StressUnit)
+  (cond
+    ((null us) acc)
+    ((unit-named? acc (at (car us) 0)) (error (cat "test_native_codegen_parity: two stress units are called " (at (car us) 0))))
+    (t (longest-first (cdr us) (insert-unit (car us) acc)))))
+
+;; Build pooled subprocess specs re-entering `self-bin` for each stress unit in `us`.
 (def- build-stress-jobs ((self-bin str) (work-dir str) (swiftc str) (kotlinc str)
-                         (java-bin str) (jar-bin str) (ids (list str)) (acc (list SubJob))) -> (list SubJob)
-  (if (null ids)
+                         (java-bin str) (jar-bin str) (us (list StressUnit)) (acc (list SubJob))) -> (list SubJob)
+  (if (null us)
     (reverse acc)
-    (let ((id (car ids)))
-      (build-stress-jobs self-bin work-dir swiftc kotlinc java-bin jar-bin (cdr ids)
+    (let ((id (at (car us) 0)))
+      (build-stress-jobs self-bin work-dir swiftc kotlinc java-bin jar-bin (cdr us)
         (cons (sub-job id (list self-bin "--stress-unit" id (cat work-dir "/stress_" id)
                                 swiftc kotlinc java-bin jar-bin))
               acc)))))
 
-;; Replay stress unit outputs and enforce exit status 0 in exact manifest order.
-(def- report-stress-units ((rm (map str SubRes)) (order (list str))) -> i64 !io
-  (if (null order)
+;; Replay stress unit outputs in the order of `us`. Every unit must exit 0 and have printed its last line, once and on a line
+;; of its own: exit status 0 alone would also be that of a unit that stopped early and said nothing.
+(def- report-stress-units ((rm (map str SubRes)) (us (list StressUnit)) (t0 i64)) -> i64 !io
+  (if (null us)
     0
-    (let* ((id (car order))
+    (let* ((id (at (car us) 0))
            (_ (if (not (has rm id)) (error (cat "test_native_codegen_parity: missing stress unit " id)) nil))
            (r (get rm id))
            (rc (at r 1))
-           (out (at r 2))
+           (all (at r 2))
+           (tail (cat (unit-end id) "\n"))
+           (out (if (s/ends-with all tail) (sub all 0 (- (len all) (len tail))) all))
+           (done (and (< (len out) (len all)) (or (equal out "") (s/ends-with out "\n")) (not (s/contains out (unit-end id)))))
            (err (at r 3)))
+      (progress t0 (cat "unit " id " took " (str (at r 4)) " ms"))
       (if (> (len out) 0) (print (chomp-lf out)) nil)
-      (if (= rc 0)
-        (report-stress-units rm (cdr order))
-        (error (cat "test_native_codegen_parity: stress unit " id " failed (rc=" (str rc) ")\n" err))))))
+      (cond
+        ((not (= rc 0)) (error (cat "test_native_codegen_parity: stress unit " id " failed (rc=" (rc-text r (job-limit)) ")\n" err)))
+        ((not done) (error (cat "test_native_codegen_parity: stress unit " id " ended early (rc=0, last line missing, repeated or not on its own)\n" err)))
+        (t (report-stress-units rm (cdr us) t0))))))
 
-;; Run all 15 Swift/Kotlin stress units sequentially when re-entry binary is unavailable.
-(def- run-stress-units-seq ((work-dir str) (swiftc str) (kotlinc str) (java-bin str) (jar-bin str)
-                            (ids (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (if (null ids)
-    0
-    (let ((id (car ids)))
-      (run-stress-unit id (cat work-dir "/stress_" id) swiftc kotlinc java-bin jar-bin)
-      (run-stress-units-seq work-dir swiftc kotlinc java-bin jar-bin (cdr ids)))))
-
-;; Run all 15 Swift/Kotlin codegen stress units (heaviest-first across bounded pool, reported in manifest order).
-(def- run-stress-suite ((work-dir str) (swiftc str) (kotlinc str) (java-bin str) (jar-bin str))
+;; Run all Swift/Kotlin codegen stress units in a pool, the longest first, and report them in the order of stress-units.
+(def- run-stress-suite ((work-dir str) (swiftc str) (kotlinc str) (java-bin str) (jar-bin str) (t0 i64))
     -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((manifest (list "multi_unit" "kt_wide" "hostile" "audit_stress" "ui_store" "dead_runtime"
-                        "punct_models" "kt_collide" "sw_lin_wire" "sw_noop_rows" "kt_lin_wire"
-                        "kt_noop_holder" "kt_full_holder" "sw_vp_dedup" "mig_eff_ids"))
-        (sched (list "ui_store" "dead_runtime" "audit_stress" "hostile" "punct_models" "kt_collide"
-                     "kt_wide" "mig_eff_ids" "multi_unit" "sw_lin_wire" "kt_lin_wire"
-                     "kt_full_holder" "kt_noop_holder" "sw_noop_rows" "sw_vp_dedup"))
-        (self-bin (car (sys-argv))))
-    (if (sh/exec-p self-bin)
-      (report-stress-units
-        (run-pool-map (parity-heavy-jobs)
-          (build-stress-jobs self-bin work-dir swiftc kotlinc java-bin jar-bin sched nil))
-        manifest)
-      (run-stress-units-seq work-dir swiftc kotlinc java-bin jar-bin manifest))))
+  (let ((us (longest-first (stress-units) nil)) (self-bin (car (sys-argv))))
+    (check-mf-chain-memo) ; has a time budget, so it runs alone
+    (need (sh/exec-p self-bin) (cat "can not start the stress units, not a program: " self-bin))
+    (report-stress-units
+      (run-pool-map (parity-heavy-jobs) (build-stress-jobs self-bin work-dir swiftc kotlinc java-bin jar-bin us nil))
+      (stress-units) t0)))
 
 ;; Run extended 4/5-engine parity checks (sheet/wrap, lazy arena order, row fuel, sv jump, migration, overflow, stress).
-(def- run-parity-ext-suite ((ctx ParityCtx)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+(def- run-parity-ext-suite ((ctx ParityCtx) (t0 i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((work-dir (ParityCtx-work-dir ctx))
          (swiftc (ParityCtx-swiftc ctx))
          (kotlinc (ParityCtx-kotlinc ctx))
@@ -331,17 +378,21 @@
           (:status "edge_atsc_cap_unk"
             (0 0 "edge_atsc_cap_unk mount+65row")
             (1 -1 "edge_atsc_cap_unk unknown op=99")))))
+    (progress t0 "all apps compared")
     (if (or (equal swiftc "") (equal kotlinc "") (equal java-bin "") (equal jar-bin ""))
       (print "[SKIP] Swift/Kotlin codegen stress checks: swiftc/kotlinc/jdk21 not all available")
-      (run-stress-suite work-dir swiftc kotlinc java-bin jar-bin))
+      (run-stress-suite work-dir swiftc kotlinc java-bin jar-bin t0))
     0))
 
 ;; Main entrypoint: expects optional scratch directory argument (or internal --stress-unit re-entry).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (if (and (= (len args) 7) (equal (car args) "--stress-unit"))
-      (run-stress-unit (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args) (nth 6 args))
-      (let* ((raw-arg (if (null args) nil (car args)))
+      (let ((rc (run-stress-unit (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args) (nth 6 args))))
+        (print (unit-end (nth 1 args)))
+        rc)
+      (let* ((t0 (sys-time-ns))
+             (raw-arg (if (null args) nil (car args)))
              (resolved (sh/resolve-scratch-dir raw-arg "touch_native_parity_work")))
         (if (null resolved)
           (progn
@@ -355,6 +406,7 @@
                  (host-orc (build-host-oracles work-dir))
                  (oracle-ambc (car host-orc))
                  (host-aot-objs (cdr host-orc))
+                 (_ (progress t0 "shared objects built"))
                  (_ (check-constants oracle-ambc))
                  (_ (check-admission-gates))
                  ;; Reject v1, 2^61+3, 2^63+3, and corrupt turn_count via the REAL shared nc/extract-atob-v2 path!
@@ -367,6 +419,7 @@
                  (_ (check-bytecode-gate-selftest))
                  (_ (check-determinism))
                  (_ (check-eject-security work-dir))
+                 (_ (progress t0 "admission, determinism and eject checks done"))
                  (swiftc (find-swiftc))
                  (kotlinc (find-kotlinc))
                  (java-bin (find-jdk-tool "java"))
@@ -387,7 +440,8 @@
                                        (or java-bin "") (or jar-bin "") arm64-runner
                                        host-aot-objs arm64-aot-objs kt-std)))
               (run-parity-core-suite ctx)
-              (run-parity-ext-suite ctx)
+              (progress t0 "first twelve apps compared")
+              (run-parity-ext-suite ctx t0)
               (if own-dir (sh/rm-rf base-dir) nil)
               (print "[PASS] test_native_codegen_parity: ALL GATES PASSED")
               0)))))))

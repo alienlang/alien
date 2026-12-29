@@ -705,7 +705,7 @@
            (non-ui-paths (write-kt-non-ui (cat d "/src") kt-fs))
            (_ (write-file (cat d "/KtRegDrv.kt") (kt-ui-store-driver-code)))
            (src-paths (cons (cat d "/KtRegDrv.kt") (cons (cat d "/src/KtRegStateHolderShim.kt") non-ui-paths)))
-           (_ (run-ok (append (list kotlinc "-include-runtime" "-d" (cat d "/drv.jar")) src-paths)
+           (_ (run-ok (append (kotlinc-argv kotlinc (list "-include-runtime" "-d" (cat d "/drv.jar"))) src-paths)
                       "compile Kotlin R16 Runtime+StateHolder+Driver"))
            (out (run-ok (list java-bin "-cp" (cat d "/drv.jar") "com.parity.ktreg.KtRegDrvKt")
                         "run Kotlin R16 flex+StateHolder probe")))
