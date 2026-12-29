@@ -1,0 +1,49 @@
+;;; tests/audio_rt/plugin_shim_web_checks_mods/web_verdict.aln -- judges the finished runs: exit codes, markers and garbage collection inside the window.
+
+(module plugin_shim_web_checks_mods.web_verdict
+  (import str :as s)
+  (export check-web-r2)
+
+  ;; Check whether `--trace-gc` output contains ANY V8 GC line between `GC_SWAP_BEGIN` and `GC_SWAP_END`.
+  (def- gc-window-has-gc-p ((lines (list str)) (in-win bool)) -> bool
+    (cond
+      ((null lines) nil)
+      ((s/contains (car lines) "GC_SWAP_BEGIN") (gc-window-has-gc-p (cdr lines) t))
+      ((s/contains (car lines) "GC_SWAP_END") nil)
+      ((and in-win (or (s/contains (car lines) "Scavenge") (s/contains (car lines) "Mark-Compact")
+                       (s/contains (car lines) "Mark-Sweep") (s/contains (car lines) "MinorMS")
+                       (and (s/starts-with (car lines) "[") (s/contains (car lines) " ms:"))))
+       t)
+      (t (gc-window-has-gc-p (cdr lines) in-win))))
+
+  ;; Everything a run printed.
+  (def- run-text ((r (tuple i64 str str))) -> str (cat (at r 1) "\n" (at r 2)))
+
+  ;; True when a run exited with `rc`, printed `marker` and both window markers, and collected no garbage in the window.
+  (def- gc-free-p ((r (tuple i64 str str)) (rc i64) (marker str)) -> bool
+    (let ((out (run-text r)))
+      (and (fx= (at r 0) rc) (s/contains out marker) (s/contains out "GC_SWAP_BEGIN") (s/contains out "GC_SWAP_END")
+           (not (gc-window-has-gc-p (s/split-lines out) nil)))))
+
+  ;; Check the finished `web-r2-jobs`, whose exit code and output `run-of` looks up by label. Returns 0 when all are right.
+  (def check-web-r2 ((run-of (fn (str) (tuple i64 str str)))) -> i64 !io
+    (let* ((ru (run-of "web unit")) (rg (run-of "web gc")) (rb (run-of "web gc no inlining"))
+           (rf (run-of "web fresh gc")) (rfn (run-of "web fresh gc control")) (rn (run-of "web gc control"))
+           (fault (lambda ((ok bool) (what str) (r (tuple i64 str str))) -> str
+                    (if ok "" (cat "[FAIL] " what " (rc=" (str (at r 0)) "):\n" (run-text r) "\n"))))
+           (faults
+             (cat (funcall fault (and (fx= (at ru 0) 0) (s/contains (at ru 1) "WEB_R2_UNIT_OK")) "web_r2_unit" ru)
+                  (funcall fault (gc-free-p rg 0 "WEB_R2_GC_OK") "web_r2_gc: shared swap process() must finish without GC inside the window" rg)
+                  (funcall fault (gc-free-p rb 0 "WEB_R2_GC_OK") "shared swap process() allocates when helpers are not inlined" rb)
+                  (funcall fault (gc-free-p rf 0 "WEB_R2_FRESH_GC_OK") "fresh Wasm swap process() allocated under --no-turbo-inlining" rf)
+                  (funcall fault (gc-free-p rfn 1 "AssertionError [ERR_ASSERTION]: 190 fresh Wasm swaps grew new_space by 16 B (want 0 B)")
+                           "fresh Wasm swap gate missed the deliberate allocation" rfn)
+                  (funcall fault (and (fx= (at rn 0) 0) (gc-window-has-gc-p (s/split-lines (run-text rn)) nil))
+                           "web_r2_gc negative control failed to detect deliberate allocation" rn))))
+      (if (not (equal faults "")) (progn (print-err faults) 1)
+        (progn
+          (print (cat "[OK] plugin_shim_test (Web R2/R3: 10k FIFO, non-vacuous whole-batch reject, strict partial, "
+                      "O(B + U) banks, shared gain_mix swaps, position admission/f64/late-trap and CSP fallback, "
+                      "3,125 exact 64-frame raised-cosine + A/B-delay swaps + 190 fresh-Wasm 0-B swaps under "
+                      "--no-turbo-inlining, wrapped clocks/cursors, high tags, exact wire bytes, 0 GC + neg)"))
+          0)))))

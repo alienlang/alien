@@ -1,0 +1,18 @@
+;;; tests/audio_rt/plugin_shim_web_checks_mods/web_js_prelude.aln -- the shared head of every generated Node.js script.
+
+(module plugin_shim_web_checks_mods.web_js_prelude
+  (import sh :as sh)
+  (export web-prelude)
+
+
+  ;; Imports, the two production modules and the mock AudioWorklet base that every generated script starts with.
+  (def web-prelude ((root str)) -> str
+    (cat
+      "import assert from 'node:assert/strict';\n"
+      "import { readFileSync, writeSync } from 'node:fs';\n"
+      "import { pathToFileURL } from 'node:url';\n"
+      "import v8 from 'node:v8';\n"
+      "const procUrl = pathToFileURL(\"" (sh/path-join root "ext/audio_rt/web/adsp_processor.mjs") "\");\n"
+      "const ringMod = await import(new URL('adsp_ring.mjs', procUrl).href), procMod = await import(procUrl.href);\n"
+      "class MockBase { constructor() { this.sent = []; this.port = { onmessage: null, postMessage: (m) => this.sent.push(m) }; } }\n"
+      "const mkClass = (base) => procMod.createAdspProcessorClass(base, () => 48000, () => 0);\n")))

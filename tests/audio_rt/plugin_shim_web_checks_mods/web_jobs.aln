@@ -1,0 +1,40 @@
+;;; tests/audio_rt/plugin_shim_web_checks_mods/web_jobs.aln -- writes the generated scripts and the gain_mix bundle, and lists the labeled runs.
+
+(module plugin_shim_web_checks_mods.web_jobs
+  (import result :as res)
+  (import sh :as sh)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.manifest :as mf)
+  (import plugin_shim_web_checks_mods.web_fresh_gc_js :only (web-fresh-wasm-gc-source))
+  (import plugin_shim_web_checks_mods.web_shared_gc_js :only (web-r2-gc-source))
+  (import plugin_shim_web_checks_mods.web_unit_js :only (web-r2-unit-source))
+  (export web-r2-jobs)
+
+  ;; Write the Node.js R2/R3 regression suite and the zero-GC swap gates with their negative controls, and return the
+  ;; labeled command of each run. The shared gate runs with and without `--no-turbo-inlining`. The fresh gate runs with
+  ;; `--no-turbo-inlining` to catch boxing. Every gate compiles on the main thread, so no background compile can finish
+  ;; inside its window.
+  (def web-r2-jobs ((node str) (root str) (tmp str)) -> (list (pair str (list str))) (!fs !fs-ro)
+    (let* ((ujs (sh/path-join tmp "web_r2_unit.mjs"))
+           (gjs (sh/path-join tmp "web_r2_gc.mjs"))
+           (fjs (sh/path-join tmp "web_r2_fresh_gc.mjs"))
+           (model (read-file (sh/path-join root "bench/verify/audio_rt/AdspModel.lean.in")))
+           (bundle (match (mf/build-wasm-bundle (kw1/w1-gain-mix nil) model)
+                     ((res/Err msg) (error msg))
+                     ((res/Ok b) b)))
+           (wasm (sh/path-join tmp "gain_mix.shared.wasm"))
+           (manifest (sh/path-join tmp "gain_mix.manifest.json"))
+           (gc-node (list node "--trace-gc" "--expose-gc" "--no-concurrent-recompilation"
+                          "--min-semi-space-size=1" "--max-semi-space-size=1"))
+           (fresh-cmd (append gc-node (list "--no-turbo-inlining" fjs wasm manifest))))
+      (write-file ujs (web-r2-unit-source root))
+      (write-file gjs (web-r2-gc-source root))
+      (write-file fjs (web-fresh-wasm-gc-source root))
+      (write-file wasm (mf/wbundle-shared bundle))
+      (write-file manifest (mf/wbundle-manifest bundle))
+      (list (cons "web gc control" (append (list "env" "ADSP_SWAP_GC_NEG=1") gc-node (list gjs)))
+            (cons "web gc no inlining" (append gc-node (list "--no-turbo-inlining" gjs)))
+            (cons "web gc" (append gc-node (list gjs)))
+            (cons "web fresh gc" fresh-cmd)
+            (cons "web fresh gc control" (append fresh-cmd (list "alloc-control")))
+            (cons "web unit" (list node ujs wasm manifest))))))
