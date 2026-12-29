@@ -1417,14 +1417,15 @@
     (gate-set-eq-p (gate-declared text) (list "ampk_other" "ampk_extonly" "ampk_def" "ampk_newAPI"))))
 
 ;; Verify Apple gate roots match declarations and cover every public Apple entry point.
-(def- check-apple-gate-symbols ((cl str)) -> i64 (!io !exec)
+(def- check-apple-gate-symbols ((cl str)) -> i64 (!io !fs-ro !exec)
   (let* ((pub-text (gate-ast cl (list "-x" "c" "ext/ml_mobile/ampk.h")))
-         (metal-text (gate-ast cl (list "-x" "c" "ext/ml_mobile/include/ampk_metal.h")))
+         (stats "ampk_metal_open_stats_get") ; defined by a leaf alone
+         (leaf (if (s/contains (read-file "ext/ml_mobile/ampk_metal_meta_s.als") (cat "(def " stats " (")) (list stats) nil))
          (apple-text (gate-ast cl (list "-U__APPLE__" "-x" "c" "ext/ml_mobile/ampk_apple.m"))))
-    (if (or (null pub-text) (null metal-text) (null apple-text) (not (gate-ast-ok-p)))
+    (if (or (null pub-text) (null apple-text) (not (gate-ast-ok-p)))
       (progn (print-err "[FAIL] size_report apple gate symbols: couldn't compile the headers, or the AST self-check failed") 1)
       (let* ((pub (gate-declared pub-text))
-             (decl (append pub (gate-declared metal-text) (gate-declared apple-text)))
+             (decl (append pub leaf (gate-declared apple-text)))
              (full (apple-gate-symbols "full"))
              (missing (gate-missing full decl))
              (uncovered (gate-uncovered pub full))

@@ -96,7 +96,19 @@
   (rgb8_size u8)
   (rgb8_file u8)
   (rgb8_header u8)
-  (rgb8_payload u8))
+  (rgb8_payload u8)
+  ;; The structure errors in the order of ampk_wasm_s_section.
+  (tail_truncated u8)
+  (tail_count u8)
+  (tail_key u8)
+  (tail_whisper_key u8)
+  (tail_duplicate u8)
+  (tail_bounds u8)
+  (tail_utf8 u8)
+  (tail_ids u8)
+  (tail_id_range u8)
+  (tensors u8)
+  (plan u8))
 
 ;; Each message has a stable run-time address in the messages buffer.
 (const-bytes diagnostic-text "unknown metal_profile_policy
@@ -150,6 +162,17 @@ RGB8 payload size mismatch or exceeds ingress capacity
 invalid RGB8 image file
 short RGB8 header read
 truncated RGB8 payload read
+META variable tail truncated
+META variable tail count exceeds section
+unknown META tail key
+Whisper META tail key in a non-Whisper package
+duplicate META tail key
+META tail entry out of bounds
+invalid UTF-8 in META tail
+invalid token-id array in META tail
+META tail token id >= vocab
+TENSORS validation failed
+PLAN/MEMPLAN validation failed
 ")
 
 ;; Locate the diagnostic's line, then copy it once into its zero-terminated slot.
@@ -176,6 +199,10 @@ truncated RGB8 payload read
         (ptr-put-u32! e 0 code)
         (ptr-put-u32! e 1 (+ (static-addr messages) (shr v 4)))))
     (return code)))
+
+;; The verdict of structure error k: 1 to 9 are the results of ampk_view_tail, 10 is TENSORS and 11 PLAN or MEMPLAN.
+(def ampk_wasm_s_section ((k i64)) -> i64
+  (return (call-leaf fail 2 (+ (offsetof Diagnostic tail_truncated) (- k 1)))))
 
 ;; The control buffer has a stable address below the slab on every open, abort and close.
 (def ampk_wasm_ctl_buf ((cap (ptr u32 mut))) -> c-ptr

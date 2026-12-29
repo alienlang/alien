@@ -29,7 +29,7 @@
 (extern-c c-fenv-read "ampk_fenv_read" ((ctrl c-ptr) (stat c-ptr)) -> void)
 
 
-;; Worker stack touch floor (mirrors AMPK_STACK_TOUCH_BYTES in ext/ml_mobile/include/ampk_rt_internal.h, checked by test_runtime.aln).
+;; Worker stack touch floor (mirrors touch_stack in ext/ml_mobile/ampk_pool_s.als, checked by test_runtime.aln).
 (def- ampk-stack-touch-bytes () -> i64 16384)
 
 ;; Single lowercase hex digit for 0..15.
@@ -339,7 +339,7 @@
              -2
              (ev-prefill-loop m toks err sbuf t (fx+ done 8) eff-ctx (if (fx> cur peak) cur peak)))))))))
 
-;; --evidence mode: verify worker kernel stack depth < AMPK_STACK_TOUCH_BYTES and Linux RssAnon+VmSwap delta vs B.
+;; --evidence mode: verify worker kernel stack depth < ampk-stack-touch-bytes and Linux RssAnon+VmSwap delta vs B.
 (def- run-evidence ((pkg str)) -> i64 (!io !fs !ffi)
   (let* ((sbuf (fc/xalloc 512))
          (sc (fc/xalloc 32))

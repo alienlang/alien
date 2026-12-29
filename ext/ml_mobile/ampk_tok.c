@@ -1,6 +1,7 @@
 /* AMPK tokenizer C ABI: pointer fields and error text. Validation, vocabulary index, piece scan, special tokens and BPE
  * are the Typed Alien-S leaves of tok_native.o, which share ampk_tok_info as their context record. Cold (-Oz). */
 #include "ampk_rt_internal.h"
+enum { AMPK_ROLE_TOKENIZER_SCRATCH = 12, AMPK_TOKENIZER_SCRATCH_BYTES = 1572864 }; /* 24 bytes for each of up to 65536 input bytes */
 AMPK_INTERNAL int64_t /* A slice is a base and a length. */
     ampk_view_tokenize_args(uint64_t text, uint64_t size, int64_t flags, uint64_t out, int64_t cap, int64_t family, int64_t ranges, uint64_t address_max),
     ampk_tok_e9_validate(AMPK_RO /* META */, AMPK_RO /* section */, AMPK_RW /* rank bitmap */, AMPK_RW /* trie */, AMPK_RW /* context */),
@@ -8,6 +9,10 @@ AMPK_INTERNAL int64_t /* A slice is a base and a length. */
     ampk_tok_e9_build_vocab_idx(AMPK_RO /* section */, AMPK_RW /* context */, AMPK_RW /* index */, AMPK_RW /* stack */),
     ampk_tok_s_encode(AMPK_RO /* context */, AMPK_RO /* section */, AMPK_RO /* trie */, AMPK_RO /* index */, AMPK_RW /* scratch */, AMPK_RO /* text */, AMPK_RW /* out */, int64_t flags);
 
+static int ampk_set_listed_err(ampk_err *e, int code, const char *list, int64_t i) { /* message i of a NUL-separated list */
+    while (i-- > 0) while (*list++) {}
+    return ampk_set_err(e, code, list);
+}
 int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint64_t sec_size, uint8_t *rank_bmp, uint64_t rank_bmp_size,
                             uint8_t *trie_mem, uint64_t trie_size, ampk_tok_info *out, ampk_err *e) {
     static const char errors[] =
@@ -21,7 +26,7 @@ int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint
                                       (int64_t)rank_bmp_size, trie_mem, (int64_t)trie_size, out, sizeof *out);
     if (rc) return ampk_set_listed_err(e, AMPK_ERR_FORMAT, errors, rc - 1);
     out->sec = sec;
-    out->trie = out->trie_nodes ? (const ampk_trie_node *)(const void *)trie_mem : NULL;
+    out->trie = out->trie_nodes ? trie_mem : NULL;
     return AMPK_OK;
 }
 

@@ -5,6 +5,29 @@
  * --gc-sections and an explicit export list, not --export-all, to discard the adapter and both imports. */
 #include "ampk_rt_internal.h"
 #if defined(__wasm__)
+/* One synchronous transfer, shared with the leaf. */
+typedef struct {
+    uint64_t size, off, total;
+    size_t buf, got;
+    uint32_t n, gen, req, pos, kind, seq, state, pass, width, height;
+    size_t model, out_w, out_h;
+} ampk_wasm_io;
+typedef int64_t ampk_wasm_step_fn(uint8_t *, int64_t, uint8_t *, int64_t, const uint32_t *, uint32_t *, ptrdiff_t);
+AMPK_INTERNAL ampk_wasm_step_fn ampk_wasm_s_step, ampk_wasm_s_image_step;
+/* Unlike the retained extent, the initial extent depends only on the linker-defined heap base. */
+AMPK_INTERNAL uint64_t ampk_wasm_initial_extent(void) __attribute__((const));
+AMPK_INTERNAL int64_t ampk_wasm_s_prefix(size_t tier_ok, size_t validate_rc), ampk_wasm_s_section(int64_t k),
+    ampk_wasm_s_admit(size_t begin, const uint8_t *prefix, size_t n, uint64_t size, const uint32_t *opts, uint8_t *out, uint32_t *gen, uint32_t *err),
+    ampk_wasm_s_begin(int64_t planned, uint64_t size, const uint8_t *prefix, int64_t prefix_len, const uint32_t *opts, const uint8_t *prep, int64_t prep_len,
+        uint8_t *slab, int64_t slab_len, uint8_t *reads, int64_t reads_len, uint32_t *gen),
+    ampk_wasm_s_write(size_t gen, size_t request, size_t offset, size_t n, const uint8_t *stage, int64_t stage_len, uint8_t *slab, int64_t slab_len),
+    ampk_wasm_s_bulk(uint8_t *slab, int64_t slab_len), ampk_wasm_s_move(AMPK_RW, AMPK_RO), ampk_wasm_s_fill(AMPK_RW, size_t v), ampk_wasm_s_compare(AMPK_RO, AMPK_RO);
+AMPK_INTERNAL ptrdiff_t ampk_wasm_s_settle(size_t gen, ptrdiff_t rc), ampk_wasm_s_stat(size_t rc, const uint8_t *record, int64_t record_len, uint64_t *out);
+AMPK_INTERNAL int32_t ampk_wasm_s_end(ampk_err *err, int64_t verdict);
+int ampk_validate_tensors(const uint8_t *sec, uint64_t len, const ampk_prefix_info *pi, ampk_diag *diag);
+int ampk_validate_plan_full(const uint8_t *plan, uint64_t plan_len, const uint8_t *memplan, uint64_t memplan_len, const uint8_t *tensors, uint64_t tensors_len,
+    const ampk_prefix_info *pi, void *work, size_t work_bytes, ampk_diag *diag);
+AMPK_INTERNAL int64_t ampk_view_tail(const uint8_t *s_base, int64_t s_len, int64_t vocab, int64_t kind);
 AMPK_INTERNAL int64_t ampk_open_reads(const uint8_t *sec_base, int64_t sec_len, const uint8_t *lay_base,
     int64_t lay_len, uint8_t *out_base, int64_t out_len, uint8_t *dst_base, int64_t dst_len);
 typedef struct { ampk_prefix_info pi; ampk_layout lay; ampk_budget_info b; const ampk_tier *tier; } wasm_prep;
@@ -44,21 +67,37 @@ int ampk_wasm_open_begin(const uint8_t *prefix, uint32_t prefix_len, uint64_t fi
                          ampk_wasm_reads *out_reads, uint32_t *out_generation, ampk_err *e) {
     return admit(1, prefix, prefix_len, file_size, o, out_reads, out_generation, e);
 }
+/* Validate the loaded structure. The leaf holds the text of section error k: 1 to 9 are those of ampk_view_tail, 10 is TENSORS, 11 PLAN or MEMPLAN. */
+static int structure(ampk_model *m, ampk_err *e) {
+    enum { SEC_TENSORS = 2, SEC_TOKENIZER = 6 };
+    const ampk_section *sec = m->pi.sec; const int *at = m->pi.idx; const ampk_layout *l = &m->lay; uint8_t *r1 = SLAB + l->r1_off; ampk_diag d;
+    uint64_t end = sec[0].offset + sec[0].size, tail = end > AMPK_PREFIX_BYTES ? end - AMPK_PREFIX_BYTES : 0u, tensors = sec[at[SEC_TENSORS]].size;
+    const uint8_t *meta = m->meta_sec + AMPK_META_PREFIX_BYTES; uint32_t kind = ampk_meta32(&m->pi, AMPK_M_MODEL_KIND);
+    int64_t bad = tail ? ampk_view_tail(meta, (int64_t)tail, ampk_meta32(&m->pi, AMPK_M_VOCAB), kind) : 0;
+    if (!bad && ampk_validate_tensors(m->tensors_sec, tensors, &m->pi, &d)) bad = 10;
+    if (!bad && ampk_validate_plan_full(m->plan_sec, sec[at[AMPK_SEC_PLAN]].size, m->memplan_sec, sec[at[AMPK_SEC_MEMPLAN]].size, m->tensors_sec, tensors,
+                                        &m->pi, r1 + l->plan_work_off, (size_t)l->plan_work_size, &d)) bad = 11;
+    if (bad) return ampk_wasm_s_end(e, ampk_wasm_s_section(bad));
+    if (at[SEC_TOKENIZER] >= 0) {
+        int rc = ampk_validate_tokenizer(&m->pi, r1 + l->tok_off, sec[at[SEC_TOKENIZER]].size, r1 + l->rank_bmp_off, l->rank_bmp_size,
+                                         r1 + l->trie_off, l->trie_size, &m->tok, e);
+        if (rc) return rc;
+        ampk_tok_build_vocab_idx(&m->tok, r1 + l->vocab_idx_off, l->vocab_idx_size);
+        m->has_tok = 1u;
+    }
+    return kind == AMPK_KIND_WHISPER ? ampk_whisper_parse_meta(m, meta, tail, e) : AMPK_OK;
+}
 int ampk_wasm_open_write(uint32_t generation, uint32_t request, uint32_t offset, uint32_t len, ampk_err *e) {
     int64_t v = ampk_wasm_s_write(generation, request, offset, len, g_stage, sizeof(g_stage), SLAB_SPAN);
     if (v >= 0) return ampk_wasm_s_end(e, v);
     ampk_model *m = (ampk_model *)(void *)SLAB;
-    uint64_t meta_end = m->pi.sec[0].offset + m->pi.sec[0].size;
-    int rc = meta_end <= AMPK_PREFIX_BYTES ? AMPK_OK :
-        ampk_validate_meta_tail(m->meta_sec + AMPK_META_PREFIX_BYTES, meta_end - AMPK_PREFIX_BYTES,
-                                ampk_meta32(&m->pi, AMPK_M_VOCAB), ampk_meta32(&m->pi, AMPK_M_MODEL_KIND), e);
-    if (!rc) rc = ampk_validate_loaded_sections(m, SLAB + m->lay.r1_off, meta_end, e);
+    int rc = structure(m, e);
     if (!rc) rc = ampk_wasm_s_end(e, ampk_wasm_s_bulk(SLAB_SPAN));
     if (!rc) rc = ampk_init_roles(m, e);
     return ampk_wasm_s_settle(generation, rc);
 }
 /* Perform the effects of one synchronous budget, open or image load. The leaf chooses each from the last status. */
-int ampk_wasm_run(struct ampk_wasm_io *io, const ampk_reader *r, const ampk_open_opts *o, void *out, ampk_err *e,
+static int ampk_wasm_run(ampk_wasm_io *io, const ampk_reader *r, const ampk_open_opts *o, void *out, ampk_err *e,
     ampk_wasm_step_fn *step) {
     int rc = !r || !r->size ? 0 : r->read_at ? 1 : r->read_seq ? 2 : 0;
     for (int64_t op;;) switch (op = step(BYTES(io), SLAB_SPAN, (const uint32_t *)o, out, rc)) {

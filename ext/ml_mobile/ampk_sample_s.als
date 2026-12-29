@@ -332,12 +332,12 @@
             (call-leaf samp_sort_cands scratch id_off count)
             (return (call-leaf samp_select_tail scratch id_off count temp top_p min_p philox_pos seed))))))))
 
-;; The C boundary of include/ampk_rt_internal.h. Each input is a pointer followed by its length, so the slices need no
+;; The C boundary of ampk_run.c. Each input is a pointer followed by its length, so the slices need no
 ;; conversion. A null mask or history means none. The caller passes no logits as length zero.
 
 (struct-layout SampErr (code i32) (message c-ptr))
 
-;; Report rc in the caller's ampk_err. texts holds the four messages of AMPK_SAMPLE_TEXTS, separated by NULs.
+;; Report rc in the caller's ampk_err. texts holds the four messages of sample_texts there, separated by NULs.
 (def- samp_fail ((err (ptr u32 mut)) (texts (ptr u8)) (rc i64)) -> i64
   (let ((code i64 (if (= rc -5) 5 (if (= rc -9) 9 1))) (at i64 (shr (offsetof SampErr message) 2)))
     (if (ptr-null? err) (return code))

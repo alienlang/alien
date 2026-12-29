@@ -135,8 +135,8 @@
 ;; Worker startup, job dispatch, and teardown share the scheduling helpers above.
 (def xa-mlm-pool-entrypoints ()
   '(
-    ;; Fault in the worker's stack pages before publishing readiness. ampk_pool.c asserts that
-    ;; AMPK_STACK_TOUCH_BYTES equals this size.
+    ;; Fault in the worker's stack pages before publishing readiness. ampk_run.c asserts that the attention
+    ;; callback stays within this size.
     (def- touch_stack () -> i64
       (local-buf scratch 16384)
       ;; The buffer is zero-initialized. Keep its deepest byte live for stack preflight.

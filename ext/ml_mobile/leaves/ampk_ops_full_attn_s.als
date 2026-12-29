@@ -1,7 +1,8 @@
 ;;; ext/ml_mobile/leaves/ampk_ops_full_attn_s.als -- Bidirectional F32 attention for the Whisper and vision encoders, and
 ;;; the SigLIP attention pool (docs/designs/ml/alien-ml-mobile-design.md, Sections 5.5, 5.6, 9.3 and 9.4).
 ;;; Portable v128 without FMA, so every CPU tier and thread count produces the same bits. The speech, vision and full
-;;; profiles link this object, and text doesn't. The pool adapter in ampk_run.c is its only runtime caller.
+;;; profiles link this object, and text doesn't. The pool adapter in ampk_run.c is its only runtime caller. The PLAN views
+;;; that the encoder operators of ampk_run.c resolve follow at the end.
 
 ;; Four query rows share each pass over the keys and values. Packed queries and a tile's sums keep the four rows in
 ;; turn, 16 bytes each. A package's head_dim is 32, 64, 80, 96, 128 or 256, so the leaf takes multiples of 16 only, and
@@ -514,4 +515,56 @@
               (if (!= rc 0) (return rc)))
             (set! r (+ r 1))))
         (set! i (+ i 1))))
+    (return 0)))
+
+;; ---- PLAN views of the encoder operators ----
+
+;; Validation has bounded every view and record, so addresses are plain i64 values. Dereferencing zero traps.
+(def- enc_ptrs ((a i64)) -> (values (ptr u32) (ptr u64)) (return (values a a)))
+(def- enc_u32 ((a i64)) -> i64
+  (let-mv ((p (ptr u32)) (_q (ptr u64))) (call-leaf enc_ptrs a) (return (ptr-load-u32 p 0))))
+(def- enc_u64 ((a i64)) -> i64
+  (let-mv ((_p (ptr u32)) (q (ptr u64))) (call-leaf enc_ptrs a) (return (ptr-load-u64 q 0))))
+
+;; Address of view record vid (32 bytes, after the program table): target, row mode, u64 offset, stride, row bytes, rows.
+(def- enc_view ((plan i64) (vid i64)) -> i64
+  (return (+ (+ plan 16) (+ (shl (call-leaf enc_u32 plan) 4) (shl vid 5)))))
+
+;; Address of the MEMPLAN record behind buffer view v: its u64 offset is at byte 8 and its size at 16.
+(def- enc_buffer ((mem i64) (v i64)) -> i64 (return (+ (+ mem 16) (shl (call-leaf enc_u32 v) 5))))
+
+;; Address of the 64-byte record of operator k, which follows the views.
+(def ampk_enc_op ((plan (ptr u8)) (k i64)) -> c-ptr
+  (let ((p i64 (ptr-addr plan))) (return (+ (call-leaf enc_view p (call-leaf enc_u32 (+ p 8))) (shl k 6)))))
+
+;; Data address of tensor view vid. Only the inline layout takes row slices.
+(def ampk_enc_tensor ((tensors (ptr u8)) (plan (ptr u8)) (weights (ptr u8)) (vid i64)) -> c-ptr
+  (let* ((v i64 (call-leaf enc_view (ptr-addr plan) vid))
+         (e i64 (+ (+ (ptr-addr tensors) 16) (shl (bit-and (call-leaf enc_u32 v) 0x7fffffff) 6))))
+    (return (+ (+ (ptr-addr weights) (call-leaf enc_u64 (+ e 32)))
+               (if (< (call-leaf enc_u32 (+ e 4)) 65536) (call-leaf enc_u64 (+ v 8)) 0)))))
+
+;; Address of row r of buffer view vid in Region 2, and the bytes from its first row to the end of the buffer, at most
+;; 4 GiB.
+(def ampk_enc_row ((plan (ptr u8)) (mem (ptr u8)) (r2 (ptr u8)) (vid i64) (r i64)) -> c-ptr
+  (let* ((v i64 (call-leaf enc_view (ptr-addr plan) vid)) (b i64 (call-leaf enc_buffer (ptr-addr mem) v)))
+    (return (+ (+ (ptr-addr r2) (call-leaf enc_u64 (+ b 8)))
+               (+ (call-leaf enc_u64 (+ v 8)) (* r (call-leaf enc_u32 (+ v 16))))))))
+(def ampk_enc_room ((plan (ptr u8)) (mem (ptr u8)) (vid i64)) -> i64
+  (let* ((v i64 (call-leaf enc_view (ptr-addr plan) vid)) (b i64 (call-leaf enc_buffer (ptr-addr mem) v)))
+    (return (- (call-leaf enc_u64 (+ b 16)) (call-leaf enc_u64 (+ v 8))))))
+
+;; Byte stride of view vid, and its row count in an encoder program, where a view has one row or all of them.
+(def ampk_enc_stride ((plan (ptr u8)) (vid i64)) -> i64
+  (return (call-leaf enc_u32 (+ (call-leaf enc_view (ptr-addr plan) vid) 16))))
+(def ampk_enc_rows ((plan (ptr u8)) (vid i64)) -> i64
+  (let ((v i64 (call-leaf enc_view (ptr-addr plan) vid)))
+    (return (if (= (call-leaf enc_u32 (+ v 4)) 2) 1 (call-leaf enc_u32 (+ v 24))))))
+
+;; 0 when n binary32 values are finite, else 5.
+(def ampk_enc_finite ((x (ptr u32)) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (if (= (bit-and (ptr-load-u32 x i) 0x7f800000) 0x7f800000) (return 5))
+      (set! i (+ i 1)))
     (return 0)))

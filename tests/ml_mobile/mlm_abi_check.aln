@@ -96,10 +96,14 @@
         ((ap/probe-jni p) (cons (cat "-I" jni-dir) (tc/host-isa nil)))
         (t (tc/host-isa nil)))))
 
+  ;; The records that the shader shares with the Metal leaves, as C.
+  (def- shader-records () -> str !fs-ro
+    (ap/shader-records (read-file "lib/ml_mobile_mods/metal_gpu_preamble.aln")))
+
   ;; Compile one probe without output.
-  (def- compile-probe ((cc str) (flags (list str)) (p ap/Probe) (negate bool) (dir str)) -> (vec any) (!io !fs !exec)
+  (def- compile-probe ((cc str) (flags (list str)) (p ap/Probe) (negate bool) (dir str)) -> (vec any) (!io !fs !fs-ro !exec)
     (let ((src (cat dir "/abi_probe." (if (equal (ap/probe-lang p) "c++") "cpp" "c"))))
-      (write-file src (ap/probe-text p negate))
+      (write-file src (ap/probe-text p (shader-records) negate))
       (sh/exec-cmd (append (compiler-argv cc (ap/probe-target p)) (append flags (list "-O0" "-fsyntax-only" src))) "")))
 
   ;; How many diagnostics are errors that contain what.
@@ -325,8 +329,7 @@
   ;; Records of the text leaf that mirror a C type, as (record, C type, fields). A field is its own C path or NAME=PATH.
   ;; Arrays that stand for named C fields list every element. Those over an opaque part list the first and last one.
   (def- text-structs () -> (list (list str))
-    (list (list "ten" "ampk_ten_ref" "dt layout d0 rows q s")
-          (list "txtok" "ampk_tok_info"
+    (list (list "txtok" "ampk_tok_info"
                 (cat "sec size=sec_size words[0]=family words[1]=vocab words[2]=merges words[3]=ranges words[4]=blob_bytes "
                      "words[5]=specials words[6]=special_bytes offs[0]=tok_tab_off offs[1]=merge_off offs[2]=range_off "
                      "offs[3]=blob_off trie nodes[0]=trie_nodes nodes[1]=has_user_defined vocab=vocab_idx "
@@ -341,9 +344,9 @@
                      "kv_side=lay.kv_side_stride kv_layer=lay.kv_layer_stride lay_rest[0]=lay.plan_work_off "
                      "lay_rest[16]=lay.vis_ws_size tok meta_sec tensors=tensors_sec plan=plan_sec mem=memplan_sec "
                      "r2=r2_static r3=r3_kv r4=r4_scratch r0=r0_bounce roles[0]=role_ptr[0] roles[1]=role_ptr[1] "
-                     "roles[2]=role_ptr[2] roles[3]=role_ptr[3] logits=role_ptr[AMPK_ROLE_LOGITS_OUT] "
+                     "roles[2]=role_ptr[2] roles[3]=role_ptr[3] logits=role_ptr[4] "
                      "roles5[0]=role_ptr[5] roles5[1]=role_ptr[6] roles5[2]=role_ptr[7] "
-                     "encoder_kv=role_ptr[AMPK_ROLE_ENCODER_KV] roles9[0]=role_ptr[9] roles9[1]=role_ptr[10] "
+                     "encoder_kv=role_ptr[8] roles9[0]=role_ptr[9] roles9[1]=role_ptr[10] "
                      "roles9[2]=role_ptr[11] roles9[3]=role_ptr[12] roles9[4]=role_ptr[13] role_size[0] role_size[13] "
                      "tier pool par_run par_run_dyn record_sp step_first_op step_op_count"))))
 
@@ -391,9 +394,7 @@
   (def- tok-structs () -> (list (list str))
     (list (list "tokctx" "ampk_tok_info"
                 (cat "sec sec_size family vocab merges ranges blob_bytes specials special_bytes tok_tab_off merge_off "
-                     "range_off blob_off trie trie_nodes has_user_defined vocab_idx vocab_idx_len byte_tok"))
-          (list "toktrienode" "ampk_trie_node"
-                "first_child child_count token_id edge_byte tok_flags pad0=pad[0] pad1=pad[1]")))
+                     "range_off blob_off trie trie_nodes has_user_defined vocab_idx vocab_idx_len byte_tok"))))
 
   ;; The tokenizer unit against ampk_tok.c, for one target: every field and the size of its records, and the prototypes
   ;; that C declares. C passes each slice as a void pointer, so the emitted byte pointers are read as void ones.
@@ -407,15 +408,14 @@
             (progn (print-err (cat "[FAIL] " label ": " (at b 1) (at b 2))) 1)
             (let* ((header (read-file abi)) (flags (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) ""))
                    (src (cat (s/replace-all header "uint8_t *" "void *") "#include \"ext/ml_mobile/ampk_tok.c\"\n" (pin-macro)
-                             "_Static_assert(sizeof(tokctx) == sizeof(ampk_tok_info) && "
-                             "sizeof(toktrienode) == sizeof(ampk_trie_node), \"record size\");\n"
+                             "_Static_assert(sizeof(tokctx) == sizeof(ampk_tok_info) && sizeof(toktrienode) == 16, \"record size\");\n"
                              (text-record-pins (tok-structs))))
                    (r (sh/exec-cmd (cons cc (append flags (list "-I." "-x" "c" "-fsyntax-only" "-"))) src))
                    (miss (unpinned-any (tok-structs) (alien-offsets (s/split-lines header) nil))))
               (cond
                 ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] " label ": " (at r 2))) 1)
                 ((not (equal miss "")) (print-err (cat "[FAIL] " label ": no pin for " miss)) 1)
-                (t (print (cat "[PASS] " label ": every field of TokCtx and TokTrieNode and every prototype matches C")) 0))))))))
+                (t (print (cat "[PASS] " label ": every field of TokCtx, the size of TokTrieNode and every prototype match C")) 0))))))))
 
   ;; The records of the text leaf against the C headers, for one target. The leaf's header must also compile as C++20.
   (def- check-text-leaf ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
@@ -427,13 +427,9 @@
           (if (not (fx= (at b 0) 0))
             (progn (print-err (cat "[FAIL] " label ": " (at b 1) (at b 2))) 1)
             (let* ((flags (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) ""))
-                   ;; Only the records count here. The leaf spells some pointer parameters as byte pointers, so these prototypes
-                   ;; would clash with those of C under their own names.
-                   (src (cat "#define ampk_tx_view_ten leaf_view_ten\n#define ampk_gemm_f32_rows leaf_gemm\n"
-                             "#define ampk_tx_dot_f16 leaf_dot_f16\n"
-                             "#define ampk_decode_op_rec leaf_decode_op_rec\n"
-                             "#include \"" abi "\"\n#undef ampk_tx_view_ten\n#undef ampk_gemm_f32_rows\n"
-                             "#undef ampk_tx_dot_f16\n#undef ampk_decode_op_rec\n"
+                   ;; Only the records count here. The leaf spells some pointer parameters as byte pointers, so this prototype
+                   ;; would clash with that of ampk_math.h under its own name.
+                   (src (cat "#define ampk_tx_dot_f16 leaf_dot_f16\n#include \"" abi "\"\n#undef ampk_tx_dot_f16\n"
                              "#include \"ampk_rt_internal.h\"\n"
                              (pin-macro)
                              (text-record-pins (text-structs))))
@@ -445,7 +441,7 @@
                 ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] " label ": " (at r 2))) 1)
                 ((not (fx= (at x 0) 0)) (print-err (cat "[FAIL] " label " as C++20: " (at x 2))) 1)
                 ((not (equal miss "")) (print-err (cat "[FAIL] " label ": no pin for " miss)) 1)
-                (t (print (cat "[PASS] " label ": every field of Ten, TxTok and Model matches C (offset, size, pointer)")) 0))))))))
+                (t (print (cat "[PASS] " label ": every field of TxTok and Model matches C (offset, size, pointer)")) 0))))))))
 
   ;; Write the prototypes of each Alien-S module of the native open to a header in dir, up to the first error. Returns
   ;; the headers.
@@ -458,8 +454,8 @@
         (if (fx= (at r 0) 0) (cons (cat stem ".h") (write-prototypes (cdr names) dir))
           (progn (print-err (cat (at r 1) (at r 2))) nil)))))
 
-  ;; Compare the step functions of the native open with their pins. The C declarations of ampk_rt_internal.h cannot
-  ;; notice a changed Alien-S definition, so this reads the prototypes that the compiler derives from the sources.
+  ;; Compare the step functions of the native open with their pins. No C file
+  ;; calls them, so this reads the prototypes that the compiler derives from the sources.
   (def- check-open-steps ((dir str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
     (let ((label "abi pins native open steps"))
       (if (null cc) (tc/skip (cat label ": clang not found"))
@@ -499,7 +495,7 @@
                      "in0_stride in1_stride out_stride op flags n_rows pos dim0 dim1 dim2 dt layout kv_row_bytes f0_bits=f0"))
           (list "m3qualent" "ampk_metal_qual_entry"
                 (cat "msl_hash allowance=allowance_bytes profile fam=highest_apple_gpu_family p7=mtl_device_name "
-                     "idaz=ftz.input_daz tiny=ftz.tininess_rule cdaz=ftz.compare_daz dsgn=ftz.daz_sign fsgn=ftz.ftz_sign"))
+                     "idaz=ftz[0] tiny=ftz[1] cdaz=ftz[2] dsgn=ftz[3] fsgn=ftz[4]"))
           (list "metalmodel" "ampk_model"
                 (cat "weights_mode slab_base slab_size weights_base weights_size sec=pi.sec sec[2].size=pi.sec[2].size "
                      "idx[2]=pi.idx[2] idx[6]=pi.idx[6] meta=pi.meta lay.r0_off lay.gpu_off=lay.r0_gpu_off lay.r2_off "
@@ -521,7 +517,7 @@
     (if (null records)
       (list "CHECK(sizeof(metalhost) == 1288);\n" "CHECK(offsetof(hostwork, x) == sizeof(metalpacket) + 280);\n"
             "CHECK(sizeof(((hostwork *)0)->env) == sizeof(ampk_fenv_saved));\n" "CHECK(sizeof(((hostwork *)0)->hash) == sizeof(ampk_xxh64_state));\n"
-            "CHECK(sizeof(((hostwork *)0)->shader) == AMPK_METAL_MSL_LEN);\n"
+            "CHECK(sizeof(((hostwork *)0)->shader) == 19986);\n"
             "CHECK(offsetof(hostcall, grid) == 192 && sizeof(hostcall) == 272 && sizeof(hostcall) + sizeof(hostrun) == 576);\n"
             "CHECK(576 + sizeof(hostwork) <= 22272);\n")
       (let* ((r (car records)) (ty (car r)) (c (cadr r)))
@@ -540,7 +536,7 @@
                (rows (bridge-rows (bridge-structs)))
                (_ (write-file (cat stem ".als") (cat (string-join forms "\n") "\n(def metal_bridge_layouts () -> i64 (return 0))\n")))
                (_1 (write-file (cat stem ".c")
-                     (cat "#include \"ampk_rt_internal.h\"\n#include \"" stem ".h\"\n#ifndef WANT\n#define WANT\n#endif\n"
+                     (cat (shader-records) "#include \"ampk_run.c\"\n#include \"" stem ".h\"\n#ifndef WANT\n#define WANT\n#endif\n"
                           "#define CHECK(E) _Static_assert(WANT(E), #E)\n"
                           "#define SAME(S, F, T, C) CHECK(offsetof(S, F) == offsetof(T, C) && sizeof(((S *)0)->F) == sizeof(((T *)0)->C))\n"
                           (string-join rows ""))))

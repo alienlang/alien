@@ -89,12 +89,13 @@ _Static_assert(offsetof(pool_state, layout.config) == 0 && offsetof(pool_state, 
     offsetof(pool_state, layout.mask) == 5440, "pool cache lines");
 _Static_assert(offsetof(pool_state, layout.work.affinity.cpus) == 448 && offsetof(pool_state, layout.work.affinity.freqs) == 1472 &&
     offsetof(pool_state, layout.work.affinity.path) == 3520 && offsetof(pool_state, layout.work.affinity.text) == 3600, "affinity scratch ABI");
-_Static_assert(AMPK_OK == 0 && AMPK_ERR_ARG == 1 && AMPK_ERR_MEMORY == 3 && AMPK_MIN_WORKER_STACK == 65536, "pool status and stack ABI");
-_Static_assert(AMPK_STACK_TOUCH_BYTES == 16384, "touch_stack in ampk_pool_s.als clears this many bytes");
+_Static_assert(AMPK_OK == 0 && AMPK_ERR_ARG == 1 && AMPK_ERR_MEMORY == 3, "pool status ABI");
 #if defined(__linux__)
 _Static_assert(sizeof(cpu_set_t) == 128, "affinity mask ABI");
 #endif
 
+AMPK_INTERNAL int64_t ampk_open_parse_u64(AMPK_RO, int64_t, int64_t, AMPK_RW), ampk_pool_e3_fmt_sysfs(AMPK_RW, AMPK_RO, int64_t),
+    ampk_pool_e3_collect_cpus(AMPK_RO, AMPK_RW, int64_t, int64_t), ampk_pool_e3_select_big_tiers(AMPK_RO, AMPK_RO, AMPK_RW, int64_t);
 int64_t ampk_pool_init_s(void *, int64_t, int64_t, int64_t, int64_t, uint32_t *, void *, uintptr_t);
 int64_t ampk_pool_run_s(void *, int64_t, int64_t, ampk_par_task_fn, void *, int64_t, uintptr_t);
 int64_t ampk_pool_destroy_s(void *, int64_t, uintptr_t), ampk_pool_worker_s(void *, int64_t, int64_t, uintptr_t, ampk_fenv_saved *);
@@ -215,10 +216,6 @@ void ampk_pool_record_sp(void *p, uint32_t t, uintptr_t a) {
     extern int64_t ampk_pool_record_s(void *, int64_t, int64_t, int64_t);
     if (p) ampk_pool_record_s(p, sizeof(pool_state), t, a);
 }
-uint32_t ampk_pool_max_stack_used(const void *p) {
-    extern int64_t ampk_pool_stack_s(const void *, int64_t);
-    return p ? (uint32_t)ampk_pool_stack_s(p, sizeof(pool_state)) : 0;
-}
 #else
 size_t ampk_pool_struct_bytes(uint32_t n) { (void)n; return 0; }
 int ampk_pool_init(void *p, uint32_t n, size_t s, int d, uint32_t *u) { (void)p; (void)n; (void)s; (void)d; if (u) *u = 0; return AMPK_OK; }
@@ -226,5 +223,4 @@ int ampk_pool_run(void *p, uint32_t n, ampk_par_task_fn f, void *c) { (void)p; r
 int ampk_pool_run_dyn(void *p, uint32_t n, ampk_par_task_fn f, void *c) { return ampk_pool_run(p, n, f, c); }
 void ampk_pool_destroy(void *p) { (void)p; }
 void ampk_pool_record_sp(void *p, uint32_t t, uintptr_t a) { (void)p; (void)t; (void)a; }
-uint32_t ampk_pool_max_stack_used(const void *p) { (void)p; return 0; }
 #endif

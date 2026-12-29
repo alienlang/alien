@@ -24,16 +24,19 @@
   (extern-c x-logits "ampk_logits" ((m c-ptr) (out-v c-ptr)) -> c-ptr)
 
 
-  ;; Loader steps that ampk_open_host_s.als also makes. The two hx_ entries forward to static functions in ampk_rt_internal.h; they come from
-  ;; the "meta" probe of mlm_c_probes.aln.
+  ;; Loader steps that ampk_open_host_s.als also makes.
   (extern-c x-validate-prefix "ampk_validate_prefix"
             ((pkg c-ptr) (n u64) (wasm32 i32) (pi c-ptr) (diag c-ptr)) -> i32)
   (extern-c x-compute-layout "ampk_compute_layout"
             ((pi c-ptr) (opts c-ptr) (r0 u64) (stack u64) (lay c-ptr) (binfo c-ptr) (err c-ptr)) -> i32)
-  (extern-c x-meta-tail "hx_meta_tail"
-            ((tail c-ptr) (n u64) (vocab u32) (kind u32) (err c-ptr)) -> i32)
-  (extern-c x-loaded-sections "hx_loaded_sections"
-            ((m c-ptr) (r1 c-ptr) (meta-end u64) (err c-ptr)) -> i32)
+  (extern-c x-view-tail "ampk_view_tail" ((tail c-ptr) (n i64) (vocab i64) (kind i64)) -> i64)
+  (extern-c x-validate-tensors "ampk_validate_tensors" ((ts c-ptr) (n u64) (pi c-ptr) (diag c-ptr)) -> i32)
+  (extern-c x-validate-plan "ampk_validate_plan_full"
+            ((plan c-ptr) (pn u64) (mem c-ptr) (mn u64) (ts c-ptr) (tn u64) (pi c-ptr) (work c-ptr) (wn u64) (diag c-ptr)) -> i32)
+  (extern-c x-validate-tokenizer "ampk_validate_tokenizer"
+            ((pi c-ptr) (sec c-ptr) (n u64) (bmp c-ptr) (bn u64) (trie c-ptr) (tn u64) (out c-ptr) (err c-ptr)) -> i32)
+  (extern-c x-vocab-idx "ampk_tok_build_vocab_idx" ((tok c-ptr) (buf c-ptr) (n u64)) -> void)
+  (extern-c x-whisper-meta "ampk_whisper_parse_meta" ((m c-ptr) (tail c-ptr) (n u64) (err c-ptr)) -> i32)
   (extern-c x-init-roles "ampk_init_roles" ((m c-ptr) (err c-ptr)) -> i32)
 
   ;; The exported FP-environment entries. The saved pair is ampk_fenv_saved, whose offsets, widths and types
@@ -306,13 +309,28 @@
       (load-sec pkg pi 6 (region r1 lay 248))
       r1))
 
-  ;; Run the hosted loader's META tail, section and role validators on m; META is section 0 at m + 120.
+  ;; Bytes of section k.
+  (def- sec-size ((pi int) (k i64)) -> int !ffi (ffi-read-u64 (sec-of pi k) 16))
+
+  ;; Validate the tokenizer section, when there is one, into the model's context and index its vocabulary.
+  (def- tokenizer-valid-p ((m int) (r1 int) (pi int) (lay int) (err int)) -> bool !ffi
+    (let ((tok (ffi-ptr-add m 976)))
+      (or (= (sec-of pi 6) 0)
+          (and (fx= (x-validate-tokenizer pi (region r1 lay 248) (sec-size pi 6) (region r1 lay 168) (ffi-read-u64 lay 176)
+                                          (region r1 lay 184) (ffi-read-u64 lay 192) tok err) 0)
+               (progn (x-vocab-idx tok (region r1 lay 200) (ffi-read-u64 lay 208)) (ffi-write-i32 m 24 1) t)))))
+
+  ;; Run the hosted loader's META tail, section and role validators on m; META is section 0 at m + 120. An ampk_diag
+  ;; lies right before err.
   (def- model-valid-p ((m int) (r1 int) (err int)) -> bool !ffi
-    (let ((end (+ (ffi-read-u64 m 128) (ffi-read-u64 m 136))))
-      (and (or (<= end 1152)
-               (fx= (x-meta-tail (ffi-ptr-add (ffi-read-ptr m 2112) 512) (- end 1152)
-                                 (c-meta32 m 64) (c-meta32 m 0) err) 0))
-           (fx= (x-loaded-sections m r1 end err) 0)
+    (let* ((pi (ffi-ptr-add m 104)) (lay (ffi-ptr-add m 680)) (diag (ffi-ptr-add err -16)) (ts (ffi-read-ptr m 2120))
+           (tail (ffi-ptr-add (ffi-read-ptr m 2112) 512)) (n (- (+ (ffi-read-u64 m 128) (ffi-read-u64 m 136)) 1152)))
+      (and (or (<= n 0) (fx= (x-view-tail tail n (c-meta32 m 64) (c-meta32 m 0)) 0))
+           (fx= (x-validate-tensors ts (sec-size pi 2) pi diag) 0)
+           (fx= (x-validate-plan (ffi-read-ptr m 2128) (sec-size pi 4) (ffi-read-ptr m 2136) (sec-size pi 5) ts (sec-size pi 2) pi
+                                 (region r1 lay 152) (ffi-read-u64 lay 160) diag) 0)
+           (tokenizer-valid-p m r1 pi lay err)
+           (or (not (fx= (c-meta32 m 0) 2)) (fx= (x-whisper-meta m tail (if (> n 0) n 0) err) 0))
            (fx= (x-init-roles m err) 0))))
 
   ;; Open the n-byte package pkg using the zeroed 976-byte scratch sc: ampk_prefix_info @0, ampk_layout @576,

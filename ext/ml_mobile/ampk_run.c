@@ -1,6 +1,21 @@
 /* AMPK reader, kernel and FP environment bridge for the model state machines in runtime/ampk_run_s.als. */
 #include "ampk_rt_internal.h"
+#define AMPK_FILE_LIMIT ((uint64_t)1 << 40)
+/* META offsets, the vision model kind, the operators and the flag that the encoders name, and model roles. */
+enum { AMPK_M_ARCH = 4, AMPK_M_EMBED = 44, AMPK_M_HEADS = 52, AMPK_M_KV_HEADS = 56, AMPK_M_HEAD_DIM = 60, AMPK_M_P = 72, AMPK_M_T_SRC = 88,
+       AMPK_M_IMAGE_SIZE = 96, AMPK_M_EMBEDDING_OUT = 100, AMPK_M_PATCH_SIZE = 156, AMPK_KIND_VISION = 4, AMPK_OPF_BIAS = 4 };
+enum { AMPK_OP_LAYERNORM = 3, AMPK_OP_QUANT_A8 = 5, AMPK_OP_MATMUL = 6, AMPK_OP_ADD = 7, AMPK_OP_GELU = 11, AMPK_OP_POS_EMBED = 17, AMPK_OP_ATTN = 20,
+       AMPK_OP_IMAGE_NORM = 30, AMPK_OP_PATCH_EMBED = 31, AMPK_OP_CLS_PREPEND = 32, AMPK_OP_POOL = 33 };
+enum { AMPK_ROLE_TOKENS_IN = 1, AMPK_ROLE_RGB_IN = 3, AMPK_ROLE_LOGITS_OUT = 4, AMPK_ROLE_EMBEDDING_OUT = 5, AMPK_ROLE_TOKEN_HISTORY = 7,
+       AMPK_ROLE_ENCODER_KV = 8, AMPK_ROLE_SAMPLER_SCRATCH = 11, AMPK_ROLE_LOGIT_MASK = 13 };
+static inline uint64_t ampk_le64(const uint8_t *p) { return (uint64_t)ampk_le32(p) | ((uint64_t)ampk_le32(p + 4) << 32); }
 
+uint64_t ampk_per_thread_scratch(const ampk_prefix_info *pi);
+size_t ampk_plan_work_bytes(const ampk_prefix_info *pi);
+/* ampk_sample_s.als: logits, mask, history, scratch and sampling, then the texts that its samp_fail finds by offset. */
+size_t ampk_sample_core(AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RW, AMPK_RO, uint64_t philox_pos, int32_t *out_token, ampk_err *e, const char *texts);
+static const char sample_texts[] = "invalid sampling arguments\0sampler scratch too small\0non-finite logit in sampler\0all tokens masked";
+typedef struct { uint64_t v[4], total; uint32_t memsize; uint8_t mem[32]; } ampk_xxh64_state;
 AMPK_INTERNAL int64_t ampk_xxh64_e11_init(AMPK_RW), ampk_xxh64_e11_update(AMPK_RW, AMPK_RW, AMPK_RO), ampk_xxh64_e11_final(AMPK_RO);
 AMPK_INTERNAL int64_t ampk_open_layout(uint8_t *l_base, int64_t l_len, const uint8_t *s_base, int64_t s_len,
     const uint8_t *m_base, int64_t m_len, const uint8_t *o_base, int64_t o_len, uint8_t *b_base, int64_t b_len);
@@ -50,11 +65,11 @@ AMPK_NOINLINE int run_end(ampk_model *m, ampk_err *e, int64_t status, int rc) {
     const char *s = run_string(run_text, status & 255); return ampk_set_err(e, *s == '0' ? rc : *s - '0', s + 1);
 }
 #define run_fail(e, k) run_end(NULL, (e), (k), 0)
-void ampk_xxh64_init(ampk_xxh64_state *s) { ampk_xxh64_e11_init(s, sizeof(*s)); }
-void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len) {
+AMPK_INTERNAL void ampk_xxh64_init(ampk_xxh64_state *s) { ampk_xxh64_e11_init(s, sizeof(*s)); }
+AMPK_INTERNAL void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len) {
     if (len) ampk_xxh64_e11_update(s, sizeof(s->v), (uint8_t *)s + sizeof(s->v), 44, data, (int64_t)len);
 }
-uint64_t ampk_xxh64_final(const ampk_xxh64_state *s) { return (uint64_t)ampk_xxh64_e11_final(s, sizeof(*s)); }
+AMPK_INTERNAL uint64_t ampk_xxh64_final(const ampk_xxh64_state *s) { return (uint64_t)ampk_xxh64_e11_final(s, sizeof(*s)); }
 int ampk_read_exact(const ampk_reader *r, uint64_t off, uint8_t *dst, size_t n) {
     for (size_t done = 0u, got; done < n; done += got)
         if (ampk_read_once(r, off + done, dst + done, n - done, &got) || !got || got > n - done) return 0;
@@ -95,11 +110,23 @@ int ampk_init_roles(ampk_model *m, ampk_err *e) {
     return run_end(m, e, bad, 0);
 }
 #define AMPK_WEAK __attribute__((weak, noinline))
+#if defined(AMPK_SPEECH_STRONG) || defined(AMPK_VISION_STRONG)
 /* One GEMM or KV store: Tile of ampk_ops_speech_s.als and its pointers. test_abi_pins.aln compares the layouts. */
 typedef struct {
     uint64_t base[4]; uint32_t kind, rows, outs, dim; float floor; uint32_t pad;
     const float *w, *bias, *x[32]; float *y[32];
 } ampk_tile;
+/* ampk_ops_full_attn_s.als finds the record of PLAN operator k, the data of a tensor view and the rows of a buffer view. ampk_ops_text_s.als decodes
+ * the record and runs the F32 tiles of m rows xs into m rows ys. Then come the kernels that both encoders share. */
+AMPK_INTERNAL const void *ampk_enc_op(const uint8_t *plan, int64_t k), *ampk_enc_tensor(const uint8_t *tensors, const uint8_t *plan, const uint8_t *weights, int64_t vid);
+AMPK_INTERNAL void *ampk_enc_row(const uint8_t *plan, const uint8_t *mem, const uint8_t *r2, int64_t vid, int64_t r);
+AMPK_INTERNAL int64_t ampk_enc_stride(const uint8_t *plan, int64_t vid), ampk_enc_rows(const uint8_t *plan, int64_t vid);
+AMPK_INTERNAL size_t ampk_decode_op_rec(const uint8_t *o, ampk_op_rec *r);
+int64_t ampk_gemm_f32_rows(const float *w, const float *bias, const float *const *xs, float *const *ys, int64_t m, int64_t n, int64_t o, int64_t end);
+AMPK_INTERNAL int ampk_full_attn(const ampk_model *m, uint32_t v_q, const float *q_fixed, uint32_t v_k, uint32_t v_v, uint32_t v_out, uint32_t rows, float scale),
+    ampk_exec_encoder_common_op(const ampk_model *m, const ampk_op_rec *r);
+static void *view_row(const ampk_model *m, uint32_t vid, uint32_t r) { return ampk_enc_row(m->plan_sec, m->memplan_sec, m->r2_static, vid, r); }
+#endif
 #if !defined(AMPK_SPEECH_STRONG)
 AMPK_WEAK int ampk_whisper_parse_meta(ampk_model *m, const uint8_t *t, uint64_t l, ampk_err *e) { (void)m; (void)t; (void)l; return run_fail(e, RUN_NO_SPEECH); }
 AMPK_WEAK int64_t ampk_whisper_admit(ampk_model *m, const int32_t *t, int64_t n) { (void)m; (void)t; (void)n; return RUN_NO_SPEECH; }
@@ -159,7 +186,7 @@ static int speech_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
 }
 static int speech_program(const ampk_model *m, uint32_t first, uint32_t count, int vad) {
     const uint8_t *kv = m->role_ptr[AMPK_ROLE_ENCODER_KV];
-    speech_ctx c = {.m = m, .arena = (float *)(void *)m->r2_static, .an = (int64_t)(ampk_le64(m->memplan_sec + AMPK_MP_REGION) / 4u),
+    speech_ctx c = {.m = m, .arena = (float *)(void *)m->r2_static, .an = (int64_t)(ampk_le64(m->memplan_sec) / 4u),
                     .weights = (const float *)(const void *)m->weights_base, .wn = (int64_t)(m->weights_size / 4u)};
     c.op.kv = kv ? (int64_t)(kv - m->r2_static) : -1;
     c.op.kv_size = m->role_size[AMPK_ROLE_ENCODER_KV];
@@ -169,7 +196,7 @@ static int speech_program(const ampk_model *m, uint32_t first, uint32_t count, i
             int rc = (int)ampk_speech_next(&c.op, sizeof(c.op), m->pi.meta, m->plan_sec, m->memplan_sec, m->tensors_sec,
                                            c.arena, c.an, c.weights, c.wn, (int64_t)first + i, vad);
             if (rc == AMPK_OK && c.op.mode == 3u) {
-                ampk_op_rec r; ampk_decode_op_rec(ampk_plan_ops_base(m) + 64ull * (first + i), &r); rc = ampk_exec_encoder_common_op(m, &r);
+                ampk_op_rec r; ampk_decode_op_rec(ampk_enc_op(m->plan_sec, (int64_t)first + i), &r); rc = ampk_exec_encoder_common_op(m, &r);
             } else if (rc == AMPK_OK) rc = (c.op.mode == 2u) ? ampk_run_par(m, c.op.items, speech_worker, &c, 0) : speech_worker(&c, 0u, 0u, c.op.items);
             if (rc != AMPK_OK) return rc;
         } while (c.op.phase == 1u);
@@ -185,6 +212,8 @@ int ampk_exec_vad_step(void *model) { const ampk_model *m = (const ampk_model *)
 AMPK_INTERNAL int64_t ampk_vis_admit(int64_t ready, int64_t w, int64_t h, int64_t edge, int64_t stride, int64_t len, int64_t gap, int64_t cap),
     ampk_vis_resize(AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RO, AMPK_RW), ampk_vis_e10_patch_gather(AMPK_RO, AMPK_RW, int64_t s, int64_t ps, int64_t p0),
     ampk_vis_op(AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RW, AMPK_RW, int64_t sin, int64_t sout);
+AMPK_INTERNAL int64_t ampk_enc_room(const uint8_t *plan, const uint8_t *mem, int64_t vid), ampk_enc_finite(const float *x, int64_t n);
+static const float *view_ten(const ampk_model *m, uint32_t vid) { return ampk_enc_tensor(m->tensors_sec, m->plan_sec, m->weights_base, vid); }
 static int vis_tile_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     (void)tid; const ampk_tile *t = (const ampk_tile *)p; uint32_t o_end = end * 4u > t->outs ? t->outs : end * 4u;
     return (int)ampk_gemm_f32_rows(t->w, t->bias, t->x, t->y, t->rows, t->dim, begin * 4u, o_end);
@@ -196,40 +225,37 @@ AMPK_NOINLINE int vis_patch_embed(const ampk_model *m, const ampk_op_rec *r) {
     /* Open has already validated s and ps. Keep the scratch division total in internal callers too. */
     uint64_t cap = k ? (ws ? m->lay.vis_ws_size : m->lay.per_thread_scratch) / (4ull * k) : 0u;
     if (!cap) return AMPK_ERR_BACKEND;
-    ampk_tile t = {.w = ampk_view_ten_f32(m, r->v[1]), .bias = (r->fl & AMPK_OPF_BIAS) ? ampk_view_ten_f32(m, r->v[3]) : NULL,
+    ampk_tile t = {.w = view_ten(m, r->v[1]), .bias = (r->fl & AMPK_OPF_BIAS) ? view_ten(m, r->v[3]) : NULL,
                    .outs = ampk_meta32(&m->pi, AMPK_M_EMBED), .dim = k};
     for (uint32_t p = 0u, rows = cap > 32u ? 32u : (uint32_t)cap; p < n; p += rows) {
         t.rows = rows = n - p < rows ? n - p : rows;
         for (uint32_t j = 0u; j < rows; j++) {
-            float *x = buf + (size_t)j * k; t.x[j] = x; t.y[j] = ampk_view_f32_row(m, r->v[2], p + j);
-            if (!ampk_vis_e10_patch_gather(ampk_view_f32_row(m, r->v[0], 0u), 3 * (int64_t)s * s, x, k, s, ps, p + j)) return AMPK_ERR_BACKEND;
+            float *x = buf + (size_t)j * k; t.x[j] = x; t.y[j] = view_row(m, r->v[2], p + j);
+            if (!ampk_vis_e10_patch_gather(view_row(m, r->v[0], 0u), 3 * (int64_t)s * s, x, k, s, ps, p + j)) return AMPK_ERR_BACKEND;
         }
         int rc = ampk_run_par(m, (t.outs + 3u) / 4u, vis_tile_worker, &t, 0);
         if (rc != AMPK_OK) return rc;
     }
     return AMPK_OK;
 }
-/* Bytes from the first row of view v to the end of its buffer, at most 4 GiB in a validated region. */
-static int64_t vis_room(const ampk_model *m, const uint8_t *v) {
-    const uint8_t *b = m->memplan_sec + AMPK_MEMPLAN_HEADER + 32ull * ampk_le32(v + AMPK_V_TARGET);
-    return (int64_t)(ampk_le64(b + AMPK_B_SIZE) - ampk_le64(v + AMPK_V_OFFSET));
-}
-/* The leaf checks the rows it needs against that room. One dense output has at most 2^28 floats, the strided rows of CLS_PREPEND
- * more. IMAGE_NORM keeps its 1 KiB table at the start of R4: every vision model reserves at least one 12 KiB source row. */
+/* The leaf checks the rows it needs against the room from the first row to the end of the buffer. One dense output has at most 2^28
+ * floats, the strided rows of CLS_PREPEND more. IMAGE_NORM keeps its 1 KiB table at the start of R4: every vision model reserves at
+ * least one 12 KiB source row. */
 AMPK_NOINLINE int vis_leaf_op(const ampk_model *m, const uint8_t *o, const ampk_op_rec *r) {
     int cls = r->op == AMPK_OP_CLS_PREPEND; uint32_t vi = r->v[0], vo = r->v[1 + cls];
-    const uint8_t *in = ampk_view_buf_row(m, vi, 0u), *pi = ampk_plan_view(m, vi), *po = ampk_plan_view(m, vo);
-    int64_t outs = vis_room(m, po) / 4; if (!cls && outs > (1 << 28)) outs = 1 << 28;
-    return (int)ampk_vis_op(o, 64, m->pi.meta, AMPK_META_PREFIX_BYTES, in, vis_room(m, pi), in, r->i[0],
-        cls ? ampk_view_ten_f32(m, r->v[1]) : NULL, cls ? 4ll * ampk_meta32(&m->pi, AMPK_M_EMBED) : 0, ampk_view_f32_row(m, vo, 0u), outs,
-        m->r4_scratch, 256, ampk_le32(pi + AMPK_V_STRIDE), ampk_le32(po + AMPK_V_STRIDE));
+    const uint8_t *plan = m->plan_sec, *mem = m->memplan_sec; const void *in = view_row(m, vi, 0u);
+    int64_t outs = ampk_enc_room(plan, mem, vo) / 4; if (!cls && outs > (1 << 28)) outs = 1 << 28;
+    return (int)ampk_vis_op(o, 64, m->pi.meta, AMPK_META_PREFIX_BYTES, in, ampk_enc_room(plan, mem, vi), in, r->i[0],
+        cls ? view_ten(m, r->v[1]) : NULL, cls ? 4ll * ampk_meta32(&m->pi, AMPK_M_EMBED) : 0, view_row(m, vo, 0u), outs,
+        m->r4_scratch, 256, ampk_enc_stride(plan, vi), ampk_enc_stride(plan, vo));
 }
 int ampk_exec_image_encode(ampk_model *m) {
-    const uint8_t *o = ampk_plan_ops_base(m) + 64ull * m->image_first_op; int rc = AMPK_OK;
+    const uint8_t *o = ampk_enc_op(m->plan_sec, m->image_first_op); int rc = AMPK_OK;
     for (uint32_t i = 0u; i < m->image_op_count && rc == AMPK_OK; i++, o += 64) {
         ampk_op_rec r; ampk_decode_op_rec(o, &r);
         if (r.op == AMPK_OP_PATCH_EMBED) rc = vis_patch_embed(m, &r);
-        else if (r.op == AMPK_OP_POOL && r.i[0] == AMPK_POOL_PROBE) rc = ampk_full_attn(m, 0u, ampk_view_ten_f32(m, r.v[0]), r.v[1], r.v[2], r.v[3], 1u, r.f0);
+        /* POOL mode 2 attends a fixed query, the probe. */
+        else if (r.op == AMPK_OP_POOL && r.i[0] == 2u) rc = ampk_full_attn(m, 0u, view_ten(m, r.v[0]), r.v[1], r.v[2], r.v[3], 1u, r.f0);
         else rc = r.op >= AMPK_OP_IMAGE_NORM ? vis_leaf_op(m, o, &r) : ampk_exec_encoder_common_op(m, &r);
     }
     return rc;
@@ -241,14 +267,14 @@ static int vis_image_program(void *p) {
     uint8_t *ws = m->r4_scratch + m->lay.vis_ws_off; int64_t n = (int64_t)m->lay.vis_ws_size;
     int rc = -(int)ampk_vis_resize(st, sizeof(st), ws, n, ws, n, c->rgb, c->len, m->role_ptr[AMPK_ROLE_RGB_IN], 3 * (int64_t)s * s);
     if (rc == AMPK_OK) rc = ampk_exec_image_encode(m);
-    return rc != AMPK_OK ? rc : ampk_check_finite_f32((const float *)(const void *)m->role_ptr[AMPK_ROLE_EMBEDDING_OUT], ampk_meta32(&m->pi, AMPK_M_EMBEDDING_OUT));
+    return rc != AMPK_OK ? rc : (int)ampk_enc_finite((const float *)(const void *)m->role_ptr[AMPK_ROLE_EMBEDDING_OUT], ampk_meta32(&m->pi, AMPK_M_EMBEDDING_OUT));
 }
 int ampk_image_embed(ampk_model *m, const uint8_t *rgb, size_t len, int32_t w, int32_t h, int32_t stride, const float **oe, int32_t *od, ampk_err *e) {
     static const char errors[] = "model lacks vision IMAGE_ENCODE program\0invalid image size or null output\0image exceeds max_input\0"
         "null image or invalid row stride\0image buffer shorter than its extent\0image span outside the WebAssembly ingress buffer";
     if (!m) return run_fail(e, RUN_NULL);
     vis_image c = {m, rgb, (uint64_t)len > INT64_MAX ? INT64_MAX : (int64_t)len, (uint32_t)w, (uint32_t)h, (uint32_t)stride};
-    uint8_t *emb = m->role_ptr[AMPK_ROLE_EMBEDDING_OUT]; int64_t edge = AMPK_VIS_MAX_EDGE, gap = 0, cap = INT64_MAX;
+    uint8_t *emb = m->role_ptr[AMPK_ROLE_EMBEDDING_OUT]; int64_t edge = 4096, gap = 0, cap = INT64_MAX;
 #if defined(__wasm__)
     edge = m->wasm_max_input ? m->wasm_max_input : 2048u; cap = m->wasm_ingress_cap;
     gap = m->wasm_ingress_ptr ? (int64_t)(uintptr_t)rgb - (int64_t)(uintptr_t)m->wasm_ingress_ptr : -1;
@@ -265,10 +291,12 @@ int ampk_image_embed(ampk_model *m, const uint8_t *rgb, size_t l, int32_t w, int
 #endif
 #if defined(AMPK_SPEECH_STRONG) || defined(AMPK_VISION_STRONG)
 /* Pool adapter of the Typed Alien-S attention leaf. Only profiles with an encoder build it, so text doesn't carry it. */
+enum { AMPK_FA_STACK_BOUND = 12288 }; /* the most stack that the callback uses in any build, with its scratch and its leaf */
+AMPK_INTERNAL int64_t ampk_full_attn_rows(AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RW, AMPK_RO, AMPK_RW, AMPK_RW, int64_t begin, int64_t end, float scale);
 typedef struct { int64_t stride[4], rows, heads, kv_heads, head_dim, t_src; } fa_geom;
 typedef struct { const ampk_model *m; uint8_t *view[4]; int64_t len[4]; fa_geom g; float scale; } fa_ctx;
 _Static_assert(sizeof(fa_geom) == 72u, "ampk_ops_full_attn_s.als geometry layout");
-_Static_assert(AMPK_FA_STACK_BOUND + 2500u <= AMPK_STACK_TOUCH_BYTES, "attention stays on touched worker stack");
+_Static_assert(AMPK_FA_STACK_BOUND + 2500 <= 16384, "attention stays on the stack that touch_stack in ampk_pool_s.als maps");
 /* The stack-usage audit gives this callback its own frame ceiling. */
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -286,13 +314,13 @@ static AMPK_COLD_OP int fa_worker(void *p, uint32_t tid, uint32_t begin, uint32_
 #endif
 /* Attend `rows` query rows, or the fixed query q_fixed, over the T_src rows of the key and value views. */
 AMPK_INTERNAL AMPK_COLD_OP int ampk_full_attn(const ampk_model *m, uint32_t v_q, const float *q_fixed, uint32_t v_k, uint32_t v_v, uint32_t v_out, uint32_t rows, float scale) {
-    const uint32_t ids[4] = {v_q, v_k, v_v, v_out}; const uint8_t *meta = m->pi.meta;
-    fa_ctx c = {.m = m, .scale = scale, .g = {.rows = rows, .heads = ampk_le32(meta + AMPK_M_HEADS), .kv_heads = ampk_le32(meta + AMPK_M_KV_HEADS),
-        .head_dim = ampk_le32(meta + AMPK_M_HEAD_DIM), .t_src = ampk_le32(meta + AMPK_M_T_SRC)}};
+    const uint32_t ids[4] = {v_q, v_k, v_v, v_out}; const ampk_prefix_info *pi = &m->pi;
+    fa_ctx c = {.m = m, .scale = scale, .g = {.rows = rows, .heads = ampk_meta32(pi, AMPK_M_HEADS), .kv_heads = ampk_meta32(pi, AMPK_M_KV_HEADS),
+        .head_dim = ampk_meta32(pi, AMPK_M_HEAD_DIM), .t_src = ampk_meta32(pi, AMPK_M_T_SRC)}};
     for (uint32_t i = 0u; i < 4u; i++) {
         int kv = i == 1u || i == 2u, fixed = !i && q_fixed;
-        c.g.stride[i] = fixed ? 0 : ampk_le32(ampk_plan_view(m, ids[i]) + AMPK_V_STRIDE);
-        c.view[i] = fixed ? (uint8_t *)(uintptr_t)q_fixed : ampk_view_buf_row(m, ids[i], 0u);
+        c.g.stride[i] = fixed ? 0 : ampk_enc_stride(m->plan_sec, ids[i]);
+        c.view[i] = fixed ? (uint8_t *)(uintptr_t)q_fixed : view_row(m, ids[i], 0u);
         c.len[i] = ((kv ? c.g.t_src : c.g.rows) - 1) * c.g.stride[i] + 4 * (kv ? c.g.kv_heads : c.g.heads) * c.g.head_dim;
     }
     return ampk_run_par(m, ((rows + 3u) / 4u) * (uint32_t)c.g.kv_heads, fa_worker, &c, 0);
@@ -301,7 +329,7 @@ AMPK_INTERNAL AMPK_COLD_OP int ampk_full_attn(const ampk_model *m, uint32_t v_q,
 AMPK_INTERNAL AMPK_COLD_OP int ampk_exec_encoder_common_op(const ampk_model *m, const ampk_op_rec *r) {
     switch (r->op) {
         case AMPK_OP_LAYERNORM: case AMPK_OP_QUANT_A8: case AMPK_OP_MATMUL: case AMPK_OP_ADD: case AMPK_OP_GELU: case AMPK_OP_POS_EMBED:
-            return ampk_exec_ops(m, r, 0u, ampk_view_rows_static(m, r->v[r->op == AMPK_OP_MATMUL]), 1);
+            return ampk_exec_ops(m, r, 0u, (uint32_t)ampk_enc_rows(m->plan_sec, r->v[r->op == AMPK_OP_MATMUL]), 1);
         case AMPK_OP_ATTN:
             return (r->i[1] == 1u) ? ampk_full_attn(m, r->v[0], NULL, r->v[1], r->v[2], r->v[3], ampk_meta32(&m->pi, AMPK_M_T_SRC), r->f0) : AMPK_ERR_UNSUPPORTED;
         default: return AMPK_ERR_UNSUPPORTED;
@@ -337,7 +365,7 @@ static int sample_logits(ampk_model *m, const ampk_sampling *s, int32_t *out, am
 #endif
     return ampk_sample_core(m->role_ptr[AMPK_ROLE_LOGITS_OUT], m->role_ptr[AMPK_ROLE_LOGITS_OUT] ? vocab : 0, m->role_ptr[AMPK_ROLE_LOGIT_MASK], (vocab + 7ll) / 8,
                             m->role_ptr[AMPK_ROLE_TOKEN_HISTORY], 4ll * m->committed_pos, m->role_ptr[AMPK_ROLE_SAMPLER_SCRATCH], (int64_t)m->role_size[AMPK_ROLE_SAMPLER_SCRATCH],
-                            s, (int64_t)sizeof(*s), m->committed_pos, out, e, AMPK_SAMPLE_TEXTS);
+                            s, (int64_t)sizeof(*s), m->committed_pos, out, e, sample_texts);
 }
 AMPK_NOINLINE int run_sample(ampk_model *m, const ampk_sampling *s, int32_t *out, int decode, ampk_err *e) {
     int64_t bad = ampk_run_ready(MODEL(m), s && out, decode);
@@ -376,37 +404,53 @@ uint32_t ampk_metal_active_profile(const ampk_model *m) { return (uint32_t)ampk_
 
 #if !defined(__wasm__)
 _Static_assert(sizeof(void *) == 8u, "ampk_metal_meta_s.als reads LP64 records");
+/* Runtime shader qualification pins. The emulator checks the actual embedded bytes. */
+#define AMPK_METAL_MSL_XXH64 0xfe531c1c59f8b074ULL
+#define AMPK_MTL_COMPILE_TAG "safe-precise-nocontract"
+/* The rejection reasons and the injected command failures that C names. ampk_metal_s.als lists all reasons. */
+enum { AMPK_MTL_OK = 0, AMPK_MTL_REJ_FOOTPRINT = 27, AMPK_MTL_REJ_DEVICE_BIND = 30, AMPK_MTL_CMD_ERR_STEP = 1, AMPK_MTL_CMD_ERR_SAMPLE = 2 };
+/* A qualification row, whose FTZ rules and envelope only the leaves read, and what a test injects: a host identity, a row or table, a device. */
+typedef struct {
+    const char *device_model_prefix, *gpu_family, *os_build; uint64_t msl_hash; const char *compile_opts_tag; uint64_t allowance_bytes;
+    uint32_t profile, highest_apple_gpu_family; const char *mtl_device_name; uint8_t ftz[8]; uint64_t env[6];
+} ampk_metal_qual_entry;
+typedef struct {
+    int active; const char *device_model, *os_build; int is_ios_on_mac, has_override_entry, skip_msl_hash_check, has_live_device_mock;
+    uint32_t live_gpu_family; const char *live_device_name; ampk_metal_qual_entry override_entry; const ampk_metal_qual_entry *custom_table; size_t custom_table_count;
+} ampk_metal_test_env;
+typedef void (*ampk_metal_create_cb_fn)(void *ctx); typedef int (*ampk_metal_footprint_hook_fn)(void *ctx, uint64_t *out_bytes);
+AMPK_INTERNAL void ampk_metal_fill_stats(ampk_metal_open_stats *st, uint32_t active, uint32_t reason, uint32_t obj_created, uint64_t residual, const ampk_metal_qual_entry *qe);
 /* Section 8.4 Metal metadata boundary. ampk_metal_meta_s.als owns qualification, eligibility, stats and emulated commands.
  * C keeps the blocking open and hook mutexes, the test hooks, the host probe, and every call into a test callback. */
-#if __STDC_HOSTED__ == 1 && !defined(AMPK_FREESTANDING) && AMPK_HAS_HEADER(<pthread.h>)
+#if __STDC_HOSTED__ == 1 && !defined(AMPK_FREESTANDING) && __has_include(<pthread.h>)
 #include <pthread.h>
 static pthread_mutex_t g_mtl_open_mu = PTHREAD_MUTEX_INITIALIZER, g_mtl_hook_mu = PTHREAD_MUTEX_INITIALIZER;
-void ampk_metal_open_lock(void) { pthread_mutex_lock(&g_mtl_open_mu); } void ampk_metal_open_unlock(void) { pthread_mutex_unlock(&g_mtl_open_mu); }
+AMPK_INTERNAL void ampk_metal_open_lock(void) { pthread_mutex_lock(&g_mtl_open_mu); } AMPK_INTERNAL void ampk_metal_open_unlock(void) { pthread_mutex_unlock(&g_mtl_open_mu); }
 AMPK_NOINLINE void mtl_hlock(void) { pthread_mutex_lock(&g_mtl_hook_mu); } AMPK_NOINLINE void mtl_hunlock(void) { pthread_mutex_unlock(&g_mtl_hook_mu); }
 #define MTL_LOCKED(body) do { mtl_hlock(); body; mtl_hunlock(); } while (0)
 #else
-void ampk_metal_open_lock(void) {} void ampk_metal_open_unlock(void) {}
+AMPK_INTERNAL void ampk_metal_open_lock(void) {} AMPK_INTERNAL void ampk_metal_open_unlock(void) {}
 #define MTL_LOCKED(body) do { body; } while (0)
 #endif
 static ampk_metal_test_env g_test_env; static uint64_t g_test_max_buf = 0u; static uint32_t g_test_cmd_err_mask = 0u; static int g_test_cmd_err_oneshot = 0;
 static ampk_metal_create_cb_fn g_test_create_cb = NULL; static ampk_metal_footprint_hook_fn g_test_fp_hook = NULL; static void *g_test_create_ctx = NULL, *g_test_fp_ctx = NULL;
-#define MTL_SET1(fn, T, g) void fn(T v) { MTL_LOCKED(g = v); }
-#define MTL_SET2(fn, T1, g1, T2, g2) void fn(T1 a, T2 b) { MTL_LOCKED(g1 = a; g2 = b); }
-#define MTL_GET(fn, R, expr) R fn(void) { R r; MTL_LOCKED(r = (expr)); return r; }
-void ampk_metal_test_set_env_hook(const ampk_metal_test_env *e) { MTL_LOCKED(if (e && e->active) g_test_env = *e; else AMPK_MEMSET(&g_test_env, 0, sizeof(g_test_env))); }
+#define MTL_SET1(fn, T, g) AMPK_INTERNAL void fn(T v) { MTL_LOCKED(g = v); }
+#define MTL_SET2(fn, T1, g1, T2, g2) AMPK_INTERNAL void fn(T1 a, T2 b) { MTL_LOCKED(g1 = a; g2 = b); }
+#define MTL_GET(fn, R, expr) AMPK_INTERNAL R fn(void) { R r; MTL_LOCKED(r = (expr)); return r; }
+AMPK_INTERNAL void ampk_metal_test_set_env_hook(const ampk_metal_test_env *e) { MTL_LOCKED(if (e && e->active) g_test_env = *e; else AMPK_MEMSET(&g_test_env, 0, sizeof(g_test_env))); }
 MTL_SET1(ampk_metal_test_set_max_buf_hook, uint64_t, g_test_max_buf) MTL_SET2(ampk_metal_test_set_cmd_err_hook, uint32_t, g_test_cmd_err_mask, int, g_test_cmd_err_oneshot)
 MTL_SET2(ampk_metal_test_set_create_cb, ampk_metal_create_cb_fn, g_test_create_cb, void *, g_test_create_ctx) MTL_SET2(ampk_metal_test_set_footprint_hook, ampk_metal_footprint_hook_fn, g_test_fp_hook, void *, g_test_fp_ctx)
 MTL_GET(ampk_metal_test_get_max_buf_hook, uint64_t, g_test_max_buf) MTL_GET(ampk_metal_test_has_footprint_hook, int, g_test_fp_hook != NULL)
 MTL_GET(ampk_metal_test_skip_msl_hash, int, g_test_env.active ? g_test_env.skip_msl_hash_check : 0)
-int ampk_metal_test_consume_cmd_err(uint32_t target) { int hit; MTL_LOCKED(hit = (g_test_cmd_err_mask & target) != 0u; if (hit && g_test_cmd_err_oneshot) g_test_cmd_err_mask &= ~target); return hit; }
-void ampk_metal_test_notify_create(void) { ampk_metal_create_cb_fn cb; void *ctx; MTL_LOCKED(cb = g_test_create_cb; ctx = g_test_create_ctx); if (cb) cb(ctx); }
-int ampk_metal_test_measure_footprint(uint64_t *out_bytes) { ampk_metal_footprint_hook_fn fn; void *ctx; MTL_LOCKED(fn = g_test_fp_hook; ctx = g_test_fp_ctx); return (fn && out_bytes) ? fn(ctx, out_bytes) : 0; }
-int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name) { int hit; MTL_LOCKED(hit = g_test_env.active && g_test_env.has_live_device_mock; if (hit) { if (out_fam) *out_fam = g_test_env.live_gpu_family; if (out_name) *out_name = g_test_env.live_device_name; }); return hit; }
+AMPK_INTERNAL int ampk_metal_test_consume_cmd_err(uint32_t target) { int hit; MTL_LOCKED(hit = (g_test_cmd_err_mask & target) != 0u; if (hit && g_test_cmd_err_oneshot) g_test_cmd_err_mask &= ~target); return hit; }
+AMPK_INTERNAL void ampk_metal_test_notify_create(void) { ampk_metal_create_cb_fn cb; void *ctx; MTL_LOCKED(cb = g_test_create_cb; ctx = g_test_create_ctx); if (cb) cb(ctx); }
+AMPK_INTERNAL int ampk_metal_test_measure_footprint(uint64_t *out_bytes) { ampk_metal_footprint_hook_fn fn; void *ctx; MTL_LOCKED(fn = g_test_fp_hook; ctx = g_test_fp_ctx); return (fn && out_bytes) ? fn(ctx, out_bytes) : 0; }
+AMPK_INTERNAL int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name) { int hit; MTL_LOCKED(hit = g_test_env.active && g_test_env.has_live_device_mock; if (hit) { if (out_fam) *out_fam = g_test_env.live_gpu_family; if (out_name) *out_name = g_test_env.live_device_name; }); return hit; }
 #undef MTL_GET
 #undef MTL_SET2
 #undef MTL_SET1
 #if defined(__APPLE__)
-#if AMPK_HAS_HEADER(<TargetConditionals.h>)
+#if __has_include(<TargetConditionals.h>)
 #include <TargetConditionals.h>
 #endif
 #if (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
@@ -417,15 +461,15 @@ int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_nam
 int sysctlbyname(const char *, void *, size_t *, void *, size_t);
 static void mtl_probe_id(const char *key, char *out) { size_t len = 63u; out[sysctlbyname(key, out, &len, NULL, 0u) == 0 && len < 64u ? len : 0u] = 0; }
 #endif
-AMPK_INTERNAL int64_t ampk_mtl_plan_reason(const ampk_model *, const ampk_metal_envelope *, ampk_metal_plan_demand *), ampk_mtl_match(const char *, const char *, int64_t, int64_t),
+AMPK_INTERNAL int64_t ampk_mtl_e3_fp_over_limit(int64_t, int64_t, int64_t, int64_t), ampk_mtl_plan_reason(const ampk_model *, const void *env, void *demand), ampk_mtl_match(const char *, const char *, int64_t, int64_t),
     ampk_mtl_prefix_eligible(const ampk_prefix_info *, int64_t, int64_t, const ampk_budget_info *, const ampk_open_opts *, ampk_metal_qual_entry *, ampk_budget_info *, uint64_t, const char *, const ampk_metal_test_env *),
     ampk_mtl_init_check(const ampk_model *, const ampk_metal_qual_entry *, uint64_t, const char *, int64_t), ampk_mtl_init_limits(const ampk_model *, const ampk_metal_qual_entry *, uint64_t *, uint64_t), ampk_mtl_sample_argmax(const ampk_model *, void *, int32_t *);
 AMPK_INTERNAL void *ampk_mtl_begin_cmd(const ampk_model *); AMPK_INTERNAL void ampk_mtl_close(ampk_model *);
 /* No device is qualified yet: the built-in table has no rows. */
-const ampk_metal_qual_entry *ampk_metal_qual_table(size_t *count) { static ampk_metal_qual_entry table[1]; if (count) *count = 0u; return table; }
+AMPK_INTERNAL const ampk_metal_qual_entry *ampk_metal_qual_table(size_t *count) { static ampk_metal_qual_entry table[1]; if (count) *count = 0u; return table; }
 static int mtl_report(uint32_t *out, int64_t reason) { if (out) *out = (uint32_t)reason; return reason == AMPK_MTL_OK; }
-int ampk_metal_plan_eligible(const ampk_model *m, const ampk_metal_envelope *env, ampk_metal_plan_demand *dem, uint32_t *r) { return mtl_report(r, ampk_mtl_plan_reason(m, env, dem)); }
-int ampk_metal_prefix_eligible(const ampk_prefix_info *pi, uint32_t w, int ios, const ampk_budget_info *cpu, const ampk_open_opts *o, ampk_metal_qual_entry *qe, ampk_budget_info *b, uint32_t *r) {
+AMPK_INTERNAL int ampk_metal_plan_eligible(const ampk_model *m, const void *env, void *dem, uint32_t *r) { return mtl_report(r, ampk_mtl_plan_reason(m, env, dem)); }
+AMPK_INTERNAL int ampk_metal_prefix_eligible(const ampk_prefix_info *pi, uint32_t w, int ios, const ampk_budget_info *cpu, const ampk_open_opts *o, ampk_metal_qual_entry *qe, ampk_budget_info *b, uint32_t *r) {
     ampk_metal_test_env env; MTL_LOCKED(env = g_test_env);
 #if defined(__APPLE__)
     char dev[64], os[64];
@@ -438,7 +482,7 @@ int ampk_metal_prefix_eligible(const ampk_prefix_info *pi, uint32_t w, int ios, 
     return mtl_report(r, ampk_mtl_prefix_eligible(pi, w, ios, cpu, o, qe, b, AMPK_METAL_MSL_XXH64, AMPK_MTL_COMPILE_TAG, &env));
 }
 #if !defined(__APPLE__)
-int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *oc, ampk_err *e) {
+AMPK_INTERNAL int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *oc, ampk_err *e) {
     static const char errors[] = "invalid Metal init arguments\0invalid Metal qualification profile or binding\0plan outside Metal eligibility or envelope\0"
         "Metal MSL hash or compile options tag mismatch\0Metal init footprint query failed\0live Metal device family or name mismatch\0Metal init footprint allowance overflow\0"
         "weight span exceeds Metal maxBufferLength\0slab exceeds Metal maxBufferLength\0Metal init footprint exceeded allowance";
@@ -465,14 +509,14 @@ int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *oc, amp
     return ampk_set_err(e, code, run_string(errors, (uint32_t)(rc & 255) + 1u));
 }
 static void *mtl_begin_cmd(const ampk_model *m, uint32_t target) { void *ctrl = ampk_mtl_begin_cmd(m); return ctrl && !ampk_metal_test_consume_cmd_err(target) ? ctrl : NULL; }
-int ampk_metal_exec_step(ampk_model *m, uint32_t p, uint32_t n, int rt) { return mtl_begin_cmd(m, AMPK_MTL_CMD_ERR_STEP) ? ampk_exec_step(m, p, n, rt) : AMPK_ERR_BACKEND; }
-int ampk_metal_sample_argmax(ampk_model *m, int32_t *ot) { void *ctrl = ot ? mtl_begin_cmd(m, AMPK_MTL_CMD_ERR_SAMPLE) : NULL; return ctrl ? (int)ampk_mtl_sample_argmax(m, ctrl, ot) : AMPK_ERR_BACKEND; }
-void ampk_metal_close(ampk_model *m) { ampk_mtl_close(m); }
+AMPK_INTERNAL int ampk_metal_exec_step(ampk_model *m, uint32_t p, uint32_t n, int rt) { return mtl_begin_cmd(m, AMPK_MTL_CMD_ERR_STEP) ? ampk_exec_step(m, p, n, rt) : AMPK_ERR_BACKEND; }
+AMPK_INTERNAL int ampk_metal_sample_argmax(ampk_model *m, int32_t *ot) { void *ctrl = ot ? mtl_begin_cmd(m, AMPK_MTL_CMD_ERR_SAMPLE) : NULL; return ctrl ? (int)ampk_mtl_sample_argmax(m, ctrl, ot) : AMPK_ERR_BACKEND; }
+AMPK_INTERNAL void ampk_metal_close(ampk_model *m) { ampk_mtl_close(m); }
 #elif !defined(AMPK_METAL_APPLE_STRONG)
-__attribute__((weak)) int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *oc, ampk_err *e) { (void)m; (void)qe; if (oc) *oc = 0; return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "ampk_metal_host_s.o not linked"); }
-__attribute__((weak)) int ampk_metal_exec_step(ampk_model *m, uint32_t p, uint32_t n, int rt) { (void)m; (void)p; (void)n; (void)rt; return AMPK_ERR_BACKEND; }
-__attribute__((weak)) int ampk_metal_sample_argmax(ampk_model *m, int32_t *ot) { (void)m; (void)ot; return AMPK_ERR_BACKEND; }
-__attribute__((weak)) void ampk_metal_close(ampk_model *m) { ampk_mtl_close(m); }
+__attribute__((weak)) AMPK_INTERNAL int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *oc, ampk_err *e) { (void)m; (void)qe; if (oc) *oc = 0; return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "ampk_metal_host_s.o not linked"); }
+__attribute__((weak)) AMPK_INTERNAL int ampk_metal_exec_step(ampk_model *m, uint32_t p, uint32_t n, int rt) { (void)m; (void)p; (void)n; (void)rt; return AMPK_ERR_BACKEND; }
+__attribute__((weak)) AMPK_INTERNAL int ampk_metal_sample_argmax(ampk_model *m, int32_t *ot) { (void)m; (void)ot; return AMPK_ERR_BACKEND; }
+__attribute__((weak)) AMPK_INTERNAL void ampk_metal_close(ampk_model *m) { ampk_mtl_close(m); }
 #endif
 #undef MTL_LOCKED
 #endif

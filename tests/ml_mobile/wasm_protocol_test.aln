@@ -369,8 +369,16 @@
           (call h (vec "stage" 0 (Request-off q) (Request-n q)))
           (if poison (call h (vec "store" (Session-stage rt) 1)) nil)
           (send rt g (Request-id q) 0 (Request-n q) (if last 2 0))
-          (if last (chk (or bad poison) "META tail never staged")
+          (if last (progn (chk (or bad poison) "META tail never staged")
+                          (expect-err h (fx+ (Session-ctl rt) 64) 2 "META variable tail count exceeds section"))
             (reject-meta-structures rt g more (fx- left 1) (or bad poison)))))))
+
+  ;; The loader's error for each section whose first byte is flipped, in the order of the structural reads.
+  (def- section-errors ((rt Session) (qs (list Request))) -> (list str) !exec
+    (cond ((null qs) nil)
+          ((fx= (Request-kind (car qs)) 1)
+           (cons (str (invoke (Session-h rt) (vec "open" 0 (options) (Request-off (car qs))) 2)) (section-errors rt (cdr qs))))
+          (t (section-errors rt (cdr qs)))))
 
   ;; Incomplete reads must fail finish and invalidate the generation.
   (def- incomplete ((rt Session) (g i64)) -> bool !exec
@@ -414,6 +422,10 @@
         (call h (vec "fill" (Session-stage rt) 1 127))
         (send rt g4 (Request-id gap) 0 (Request-n gap) 2)
         (send rt g4 id 0 1 1))
+      (let ((texts (section-errors rt qs)))
+        (chk (equal texts (list "AMPK error 2: META variable tail count exceeds section" "AMPK error 2: tokenizer family mismatch"
+                                "AMPK error 2: TENSORS validation failed" "AMPK error 2: PLAN/MEMPLAN validation failed"
+                                "AMPK error 2: PLAN/MEMPLAN validation failed")) (cat "section errors " (str texts))))
       (let ((before (call h (vec "memoryBytes"))))
         (invoke h (vec "open" 0 (options) (Request-off q)) 2)
         (expect h (vec "memoryBytes") before))

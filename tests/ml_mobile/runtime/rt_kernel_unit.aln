@@ -31,7 +31,7 @@
                      (s int) (out int) (err int)) -> i64 (!ffi)
   (c-sample-abi logits v mask (fxshr (fx+ v 7) 3) hist (fx* 4 hl) scratch sc-sz s 48 pos out err (ffi-ptr-add err 16)))
 
-;; The order of AMPK_SAMPLE_TEXTS.
+;; The order of sample_texts in ampk_run.c.
 (def- sample-texts () -> str
   (string-join (list "invalid sampling arguments" "sampler scratch too small" "non-finite logit in sampler"
                      "all tokens masked" "") (bytes-byte 0)))
