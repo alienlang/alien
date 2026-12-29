@@ -413,7 +413,12 @@
           (extend-tables (cdr tids) target new-ver old
                          (put acc tid (make-synctable (synctable-mt b) (synctable-pk-idx b) (synctable-cell-rows a)
                                                       (synctable-row-rows a) (synctable-fp-tree a)
-                                                      (synctable-reg-cids b) (synctable-row-bytes a))))))))
+                                                      (synctable-reg-cids b)
+                                                      ;; No cell row has the added column.
+                                                      (if (fx= tid target)
+                                                        (fx+ (synctable-row-bytes a)
+                                                             (fx* 118 (map-len (synctable-cell-rows a))))
+                                                        (synctable-row-bytes a)))))))))
 
   ;; Move rep to the schema `tables` that a migration of table target to database version new-ver made, sharing all
   ;; registers and digest trees: a register of the older schema is valid under the new one, and the added column reads as
@@ -437,8 +442,8 @@
     (let ((mt (synctable-mt st)) (pki (synctable-pk-idx st))
           (crows (synctable-cell-rows st)) (rrows (synctable-row-rows st))
           (tree (synctable-fp-tree st)) (cids (synctable-reg-cids st))
-          (rb (fx+ (fx- (synctable-row-bytes st) (if (null old) 0 (row-heap-bytes old (row-est-bytes st old))))
-                   (row-heap-bytes r eb))))
+          (rb (fx+ (fx- (synctable-row-bytes st) (if (null old) 0 (sync-row-heap-bytes st old)))
+                   (row-heap-bytes st r eb))))
       (match r
         ((SyncRowCell cr)
          (let ((pk (rg/cellrow-pk cr)))
@@ -562,14 +567,19 @@
                    (or (null old) (not (fx= stamp (rg/regver-hlc (rg/cellreg-ver old)))) (not (equal old nr))))
             stamp best)))))
 
-  ;; Conservative native heap-byte charge for one SyncRow (accounts for CellReg/RegVer/DbVal/HAMT map entries
-  ;; even on wide 255-column boolean rows, row-granularity tuple vectors, and tombstones).
-  (def sync-row-heap-bytes ((r SyncRow)) -> i64 (row-heap-bytes r (sync-row-est-bytes r)))
+  ;; Conservative native heap-byte charge for row r of table st (registers, versions, values and map
+  ;; entries, tuple vectors and tombstones). A cell row also pays 118 B for each column without a
+  ;; register, which a peer or an added column can leave out. A delete writes erased registers of that
+  ;; size for all of them, so it never raises the charge.
+  (def sync-row-heap-bytes ((st SyncTable) (r SyncRow)) -> i64
+    (row-heap-bytes st r (row-est-bytes st r)))
 
   ;; sync-row-heap-bytes of r, whose sync-row-est-bytes is eb.
-  (def- row-heap-bytes ((r SyncRow) (eb i64)) -> i64
+  (def- row-heap-bytes ((st SyncTable) (r SyncRow) (eb i64)) -> i64
     (match r
-      ((SyncRowCell cr) (fx+ (fx+ eb 160) (fx* 96 (map-len (rg/cellrow-cols cr)))))
+      ((SyncRowCell cr)
+       (fx+ (fx+ eb 42) (fx- (fx* 118 (vec-len (val/mobiletable-col-ids (synctable-mt st))))
+                             (fx* 22 (map-len (rg/cellrow-cols cr))))))
       ((SyncRowGran rr)
        (fx+ (fx+ (if (fx> eb 160) eb 160) 64)
             (match (rg/rowgranrow-val rr) ((rg/RowRegAlive vs) (fx* (vec-len vs) 16)) ((rg/RowRegDeleted) 0))))))

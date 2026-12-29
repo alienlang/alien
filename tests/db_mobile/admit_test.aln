@@ -2,8 +2,26 @@
 ;;; staging admission. Prints 0, else the first failing group.
 
 (import result :as res)
+(import macros :only (let-result))
 (import db.types :as dbt)
 (import db_mobile.admit :as ad)
+(import db_mobile.proto :as pr)
+(import db_mobile.segment :as sg)
+(import db_mobile.engine :as en)
+(import db_mobile.codec :as cd)
+(import db_mobile.log :as lg)
+(import db_mobile.recover :as rc)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync :as sy)
+(import db_mobile.sync_codec :as syc)
+(import db_mobile.validate :as val)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_state :as ss)
+(import db_mobile.step_core :as core)
+(import db_mobile.verified_view :as vv)
+(import db_mobile.row_seg_view :as rsv)
+(import step_cases.fixtures :as fx)
+(import step_cases.wire :as wire)
 
 ;; Validate each step's shape and bind its successful result, or return nil on Err.
 (defmacro let-ok (steps body)
@@ -274,7 +292,806 @@
          (err= (ad/ledger-abandon-ckpt obsolete) 3)
          (err= (ad/ledger-abandon-ckpt (ad/make-storageledger 0 0 1 (dbt/DB-U60-MAX) t 0 0 0 36 1 1 0 nil 0 0)) 3))))
 
+;; Build five consecutive note writes with identical title text.
+(def- five-notes ((op i64) (pk i64) (title str)) -> (vec pr/Mv)
+  (let ((row (lambda ((off i64)) -> pr/Mv
+               (pr/MvList (vec (pr/MvInt op) (pr/MvInt 1)
+                               (wire/note-row-mv (fx+ pk off) title 1))))))
+    (vec (row 0) (row 1) (row 2) (row 3) (row 4))))
+
+;; Persist and flush any staged frame (lsn > 0) against CoreState.
+(def- persist-sync ((st core/CoreState) (lsn i64)) -> core/CoreState
+  (if (fx<= lsn 0) st (fx/flush fx/c-call st lsn)))
+
+;; Persist and flush LSNs lo..hi in ascending order against CoreState.
+(def- persist-range ((st core/CoreState) (lo i64) (hi i64)) -> core/CoreState
+  (if (fx> lo hi) st (persist-range (persist-sync st lo) (fx+ lo 1) hi)))
+
+;; Return HeapLedger.sync-bytes from CoreState, or -1 if uninitialized.
+(def- sync-bytes-of ((st core/CoreState)) -> i64
+  (let ((e (ss/corestate-eng st)))
+    (if (null e) -1 (ad/heapledger-sync-bytes (en/engine-heap-ledger e)))))
+
+;; Return usable non-sync sync-heap cap for eng: (budget - gc-headroom) - used-non-sync.
+(def- sync-cap-of ((eng en/Engine)) -> i64
+  (let* ((hl (en/engine-heap-ledger eng))
+         (non-sync (fx+ (fx+ (ad/heapledger-live-bytes hl) (ad/heapledger-retained-snap-bytes hl))
+                        (fx+ (ad/heapledger-shard-peak-bytes hl)
+                             (fx+ (ad/heapledger-query-transient-bytes hl)
+                                  (ad/heapledger-exchange-bytes hl))))))
+    (fx- (fx- (ad/heapledger-budget hl) (ad/heapledger-gc-headroom hl)) non-sync)))
+
+;; True iff CoreState's engine heap ledger fits within budget - gc-headroom.
+(def- heap-within-budget-p ((st core/CoreState)) -> bool
+  (let ((e (ss/corestate-eng st)))
+    (if (null e) nil
+      (let ((hl (en/engine-heap-ledger e)))
+        (fx<= (ad/heap-used hl) (fx- (ad/heapledger-budget hl) (ad/heapledger-gc-headroom hl)))))))
+
+;; Check one rewrite at headroom h: expects status want-code, and if accepted checks both
+;; pre-publish sync-bytes delta (proving retained-copy charge) and post-publish delta.
+(def- rewrite-at-ok ((st1 core/CoreState) (eng1 en/Engine) (cap i64) (h i64) (rows (vec pr/Mv))
+                     (want-code i64) (pre-delta i64) (pub-delta i64)) -> bool
+  (let* ((base-sb (fx- cap h))
+         (st-t (ss/core-state-with-eng st1 (en/eng-with-sync-bytes eng1 base-sb)))
+         (w (fx/c-call st-t (wire/timed-write rows 2000)))
+         (code (pr/msg-code (cdr w))))
+    (and (fx= code want-code)
+         (or (not (fx= want-code 0))
+             (and (fx= (sync-bytes-of (car w)) (fx+ base-sb pre-delta))
+                  (heap-within-budget-p (car w))
+                  (fx= (sync-bytes-of (persist-sync (car w) (fx/list-int (cdr w) 0)))
+                       (fx+ base-sb pub-delta)))))))
+
+;; Queue up to n consecutive unpublished rewrites; returns (count . (last-lsn . end-state)),
+;; failing immediately with count -1 if any accepted write omits ret-b or exceeds heap budget.
+(def- queue-rewrites ((st core/CoreState) (n i64) (pt i64) (s1 str) (s2 str) (ret-b i64)
+                      (acc i64) (last-lsn i64)) -> (pair i64 (pair i64 core/CoreState))
+  (if (fx<= n 0)
+    (cons acc (cons last-lsn st))
+    (let* ((prev-sb (sync-bytes-of st))
+           (title (if (fx= (fxand n 1) 0) s1 s2))
+           (w (fx/c-call st (wire/timed-write (five-notes 2 1 title) pt))))
+      (if (not (fx= (pr/msg-code (cdr w)) 0))
+        (cons acc (cons last-lsn st))
+        (let ((st1 (car w)) (lsn (fx/list-int (cdr w) 0)))
+          (if (and (fx= (sync-bytes-of st1) (fx+ prev-sb ret-b)) (heap-within-budget-p st1))
+            (queue-rewrites st1 (fx- n 1) (fx+ pt 1) s1 s2 ret-b (fx+ acc 1) lsn)
+            (cons -1 (cons last-lsn st1))))))))
+
+;; True iff dropped-pk list contains (1 . pk).
+(def- drop-has-p ((drops (list (pair i64 i64))) (pk i64)) -> bool
+  (cond ((null drops) nil)
+        ((and (fx= (car (car drops)) 1) (fx= (cdr (car drops)) pk)) t)
+        (t (drop-has-p (cdr drops) pk))))
+
+;; True iff dropped-pk list contains (1 . pk) for every pk in pks.
+(def- drops-have-p ((drops (list (pair i64 i64))) (pks (list i64))) -> bool
+  (cond ((null pks) t)
+        ((not (drop-has-p drops (car pks))) nil)
+        (t (drops-have-p drops (cdr pks)))))
+
+;; Run one responder sync-step on st-b at headroom h against peer push wire.
+(def- peer-step-at ((st-b core/CoreState) (eng-b en/Engine) (cap i64) (h i64) (wstr str) (pt i64))
+    -> (pair core/CoreState pr/Msg)
+  (let ((st-t (ss/core-state-with-eng st-b (en/eng-with-sync-bytes eng-b (fx- cap h)))))
+    (fx/c-call st-t (wire/sync-step 0 "peer-a" wstr pt 100))))
+
+;; Drive requester st-a and responder st-b until PassDone, persisting every staged merge frame.
+(def- sync-to-done ((st-a core/CoreState) (st-b core/CoreState) (kind i64) (wstr str) (pt i64)
+                    (rem i64)) -> (pair bool (pair core/CoreState core/CoreState))
+  (cond
+    ((fx= kind 2) (cons t (cons st-a st-b)))
+    ((or (not (fx= kind 1)) (fx<= rem 0)) (cons nil (cons st-a st-b)))
+    (t (let* ((rb (fx/c-call st-b (wire/sync-step 0 "peer-a" wstr pt 100)))
+              (rwire (fx/list-bytes (cdr rb) 0))
+              (stb1 (persist-sync (car rb) (fx/list-int (cdr rb) 3))))
+         (if (or (not (fx= (pr/msg-code (cdr rb)) 0)) (equal rwire ""))
+           (cons nil (cons st-a stb1))
+           (let* ((ra (fx/c-call st-a (wire/sync-step 1 "peer-b" rwire pt 100)))
+                  (sta1 (persist-sync (car ra) (fx/list-int (cdr ra) 3))))
+             (if (not (fx= (pr/msg-code (cdr ra)) 0))
+               (cons nil (cons sta1 stb1))
+               (sync-to-done sta1 stb1 (fx/list-int (cdr ra) 0)
+                             (fx/list-bytes (cdr ra) 1) pt (fx- rem 1)))))))))
+
+;; Advance peer sync until st-b stages a merge frame (lsn > 0); return (ok . (wire . st-b)).
+(def- find-peer-wire ((st-a core/CoreState) (st-b core/CoreState) (kind i64) (wstr str) (pt i64)
+                      (rem i64)) -> (pair bool (pair str core/CoreState))
+  (cond
+    ((or (not (fx= kind 1)) (fx<= rem 0)) (cons nil (cons "" st-b)))
+    (t (let* ((rb (fx/c-call st-b (wire/sync-step 0 "peer-a" wstr pt 100)))
+              (lsn (fx/list-int (cdr rb) 3)))
+         (if (and (fx= (pr/msg-code (cdr rb)) 0) (fx> lsn 0))
+           (cons t (cons wstr st-b))
+           (let* ((rwire (fx/list-bytes (cdr rb) 0))
+                  (ra (fx/c-call st-a (wire/sync-step 1 "peer-b" rwire pt 100)))
+                  (sta1 (persist-sync (car ra) (fx/list-int (cdr ra) 3))))
+             (if (or (not (fx= (pr/msg-code (cdr rb)) 0)) (not (fx= (pr/msg-code (cdr ra)) 0)))
+               (cons nil (cons "" st-b))
+               (find-peer-wire sta1 (car rb) (fx/list-int (cdr ra) 0)
+                               (fx/list-bytes (cdr ra) 1) pt (fx- rem 1)))))))))
+
+;; Check one responder peer merge (td=nil) at headroom h: returns pre-publish sync-bytes delta,
+;; or -1 if the step failed or post-publish sync-bytes did not settle back to base.
+(def- peer-pre-delta ((st-b core/CoreState) (eng-b en/Engine) (cap i64) (h i64) (wstr str)
+                      (pt i64) (want-lsn-p bool)) -> i64
+  (let* ((base (fx- cap h))
+         (r (peer-step-at st-b eng-b cap h wstr pt))
+         (lsn (fx/list-int (cdr r) 3))
+         (pre (fx- (sync-bytes-of (car r)) base))
+         (post (fx- (sync-bytes-of (persist-sync (car r) lsn)) base)))
+    (if (and (fx= (pr/msg-code (cdr r)) 0)
+             (equal (fx> lsn 0) want-lsn-p)
+             (fx= post 0)
+             (heap-within-budget-p (car r)))
+      pre
+      -1)))
+
+;; Binary search minimum headroom h in [lo, hi] where rows is accepted (status 0).
+(def- min-headroom-for ((st core/CoreState) (eng en/Engine) (cap i64) (rows (vec pr/Mv))
+                        (lo i64) (hi i64)) -> i64
+  (if (fx>= lo hi) lo
+    (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2)))
+           (st-t (ss/core-state-with-eng st (en/eng-with-sync-bytes eng (fx- cap mid))))
+           (code (pr/msg-code (cdr (fx/c-call st-t (wire/timed-write rows 2000))))))
+      (if (fx= code 0)
+        (min-headroom-for st eng cap rows lo mid)
+        (min-headroom-for st eng cap rows (fx+ mid 1) hi)))))
+
+;; Derive pre-publish sync-bytes delta of rows on st with abundant headroom.
+(def- pre-delta-of ((st core/CoreState) (rows (vec pr/Mv))) -> i64
+  (let* ((base (sync-bytes-of st))
+         (w (fx/c-call st (wire/timed-write rows 2000))))
+    (if (fx= (pr/msg-code (cdr w)) 0) (fx- (sync-bytes-of (car w)) base) -1)))
+
+;; Verify responder peer-merge (td=nil) retains non-decreasing pre-publish charge across 0..40000,
+;; settles back to base on publish, and reaches full ret-b above its derived threshold.
+(def- check-peer-merge-mono ((st-a core/CoreState) (s200b str) (ret-b i64)) -> bool
+  (let* ((crb (fx/c-call (fx/core-state)
+                (wire/create-notes 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 502 "saltM002" 20)))
+         (gpb (fx/c-call (car crb)
+                (wire/request (pr/OP-SYNC-JOIN) (sc/i64-list-to-mv (list 889 67108864)))))
+         (stb0 (persist-sync (car gpb) (fx/list-int (cdr gpb) 1)))
+         (sp1 (fx/c-call st-a
+                (wire/request (pr/OP-SYNC-PASS)
+                  (pr/MvList (vec (pr/MvStr "peer-b") (pr/MvInt 9001) (pr/MvInt 20))))))
+         (dn1 (sync-to-done (car sp1) stb0 (fx/list-int (cdr sp1) 0)
+                            (fx/list-bytes (cdr sp1) 1) 1500 20))
+         (sta1 (car (cdr dn1))) (stb1 (cdr (cdr dn1)))
+         (wa2 (fx/c-call sta1 (wire/timed-write (five-notes 2 1 s200b) 2000)))
+         (sta2 (persist-sync (car wa2) (fx/list-int (cdr wa2) 0)))
+         (sp2 (fx/c-call sta2
+                (wire/request (pr/OP-SYNC-PASS)
+                  (pr/MvList (vec (pr/MvStr "peer-b") (pr/MvInt 9002) (pr/MvInt 20))))))
+         (pw (find-peer-wire (car sp2) stb1 (fx/list-int (cdr sp2) 0)
+                             (fx/list-bytes (cdr sp2) 1) 2500 20))
+         (wstr (car (cdr pw))) (stb-pw (cdr (cdr pw)))
+         (eng-b (ss/corestate-eng stb-pw)))
+    (if (or (not (car dn1)) (not (car pw)) (null eng-b))
+      nil
+      (let* ((cap-b (sync-cap-of eng-b))
+             (d0 (peer-pre-delta stb-pw eng-b cap-b 0 wstr 2500 nil))
+             (d1 (peer-pre-delta stb-pw eng-b cap-b 4000 wstr 2500 nil))
+             (d2 (peer-pre-delta stb-pw eng-b cap-b 6000 wstr 2500 t))
+             (d3 (peer-pre-delta stb-pw eng-b cap-b 8192 wstr 2500 t))
+             (d4 (peer-pre-delta stb-pw eng-b cap-b ret-b wstr 2500 t))
+             (d5 (peer-pre-delta stb-pw eng-b cap-b 40000 wstr 2500 t)))
+        (and (fx= d0 0) (fx= d1 0) (fx> d2 0) (fx<= d2 d3)
+             (fx<= d3 d4) (fx<= d4 d5) (fx= d5 ret-b))))))
+
+;; Repeat string s n times.
+(def- rep-str ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-str s (fx- n 1) (cat acc s))))
+
+;; Insert n consecutive 4000-byte notes starting at pk, persisting each and concatenating log bytes.
+(def- put-big-rows ((st core/CoreState) (pk i64) (n i64) (val str) (pt i64) (log-acc str))
+    -> (pair core/CoreState str)
+  (if (fx<= n 0) (cons st log-acc)
+    (let* ((w (fx/c-call st (wire/timed-write (vec (wire/note-insert pk val 1)) pt)))
+           (st1 (persist-sync (car w) (fx/list-int (cdr w) 0))))
+      (put-big-rows st1 (fx+ pk 1) (fx- n 1) val (fx+ pt 1)
+                    (cat log-acc (fx/list-bytes (cdr w) 1))))))
+
+;; Build a column descriptor Mv for a synced table with max text length mb.
+(def- big-col-mv ((cid i64) (nm str) (tt i64) (nul bool) (mb i64)) -> pr/Mv
+  (pr/MvList (vec (pr/MvInt cid) (pr/MvStr nm) (pr/MvInt tt) (pr/MvBool nul)
+                  (pr/MvBool (fx> mb 0)) (pr/MvInt mb) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+
+;; Create a 1-table synced DB (gran: 1=cell, 2=row) with configurable heap budget and headroom (4096B titles).
+(def- big-create-budget ((gran i64) (budget i64) (gch i64) (salt str)) -> wire/Request
+  (let ((cols (vec (big-col-mv 1 "id" 0 nil 0) (big-col-mv 2 "title" 3 nil 4096)
+                   (big-col-mv 3 "score" 0 t 0))))
+    (wire/request (pr/OP-CREATE)
+      (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "notes") (pr/MvInt 1)
+                                                      (pr/MvStr "id") (pr/MvInt gran) (pr/MvInt 0)
+                                                      (pr/MvList cols)))))
+                      (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-TERM))
+                      (pr/MvInt budget) (pr/MvInt gch) (pr/MvInt 509)
+                      (pr/MvBytes salt) (pr/MvInt 41))))))
+
+;; Create a 1-table cell-synced DB allowing 4096-byte titles (for a 2-block ADMS v2 segment).
+(def- big-create () -> wire/Request (big-create-budget 1 16777216 1048576 "saltC009"))
+
+;; Insert 4000B rows until OP-WRITE refuses with cap-err, returning (state . count-inserted).
+(def- fill-until-full ((st core/CoreState) (pk i64) (val str) (pt i64) (cap-err i64))
+    -> (pair core/CoreState i64)
+  (let ((w (fx/c-call st (wire/timed-write (vec (wire/note-insert pk val 1)) pt))))
+    (if (not (fx= (pr/msg-code (cdr w)) 0))
+      (cons (if (fx= (pr/msg-code (cdr w)) cap-err) (car w) st) (fx- pk 1))
+      (fill-until-full (persist-sync (car w) (fx/list-int (cdr w) 0)) (fx+ pk 1) val (fx+ pt 1) cap-err))))
+
+;; Delete rows pk..n one by one, persisting each, returning number of deletes accepted.
+(def- del-all-rows ((st core/CoreState) (pk i64) (n i64) (pt i64) (ok-acc i64)) -> i64
+  (if (fx> pk n) ok-acc
+    (let ((w (fx/c-call st (wire/timed-write (vec (wire/note-delete pk)) pt))))
+      (if (not (fx= (pr/msg-code (cdr w)) 0))
+        ok-acc
+        (del-all-rows (persist-sync (car w) (fx/list-int (cdr w) 0)) (fx+ pk 1) n (fx+ pt 1) (fx+ ok-acc 1))))))
+
+;; Build a batch-write request with negative free-bytes (triggers EngBadArg 101).
+(def- write-neg-free ((rows (vec pr/Mv)) (pt i64)) -> wire/Request
+  (wire/request (pr/OP-WRITE) (pr/MvList (vec (pr/MvList rows) (pr/MvInt -1) (pr/MvInt pt)))))
+
+;; Stage n consecutive unpublished rewrites (no flush/publish) returning (count . state).
+(def- stage-n-unflushed ((st core/CoreState) (n i64) (pt i64) (s1 str) (s2 str) (acc i64))
+    -> (pair i64 core/CoreState)
+  (if (fx<= n 0) (cons acc st)
+    (let* ((title (if (fx= (fxand n 1) 0) s1 s2))
+           (w (fx/c-call st (wire/timed-write (five-notes 2 1 title) pt))))
+      (if (not (fx= (pr/msg-code (cdr w)) 0))
+        (cons acc (car w))
+        (stage-n-unflushed (car w) (fx- n 1) (fx+ pt 1) s1 s2 (fx+ acc 1))))))
+
+;; Fill a DB with tlen-byte rows until refused, then drain every row one-by-one without reopen.
+(def- check-fill-drain-one ((gran i64) (budget i64) (tlen i64) (cap-err i64)) -> bool
+  (let* ((gch (fx/ budget 12))
+         (val (rep-str "a" tlen ""))
+         (cf (fx/c-call (fx/core-state) (big-create-budget gran budget gch "saltF009")))
+         (gf (fx/c-call (car cf)
+               (wire/request (pr/OP-SYNC-CREATE-GROUP) (sc/i64-list-to-mv (list 892 67108864)))))
+         (stf0 (persist-sync (car gf) (fx/list-int (cdr gf) 1)))
+         (fr (fill-until-full stf0 1 val 1000 cap-err))
+         (stf1 (car fr)) (nf (cdr fr))
+         (d1 (fx/c-call stf1 (wire/timed-write (vec (wire/note-delete 1)) 5000)))
+         (dall (del-all-rows stf1 1 nf 5000 0)))
+    (and (fx>= nf 1)
+         (fx= (pr/msg-code (cdr d1)) 0)
+         (fx= dall nf))))
+
+;; Verify fill-until-refused -> drain-to-empty (no reopen) across gran in {1,2}, budget, and tlen list.
+(def- check-fill-drain-matrix ((gran i64) (budget i64) (tlens (list i64)) (cap-err i64)) -> bool
+  (if (null tlens) t
+    (and (check-fill-drain-one gran budget (car tlens) cap-err)
+         (check-fill-drain-matrix gran budget (cdr tlens) cap-err))))
+
+;; One table of the two-table database: gran 0 is local, 1 is cell-synced and 2 is row-synced.
+(def- two-table-mv ((tid i64) (nm str) (gran i64)) -> pr/Mv
+  (pr/MvList (vec (pr/MvInt tid) (pr/MvStr nm) (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt gran) (pr/MvInt 0)
+                  (pr/MvList (vec (big-col-mv 1 "id" 0 nil 0) (big-col-mv 2 "title" 3 nil 4096)
+                                  (big-col-mv 3 "score" 0 t 0))))))
+
+;; Write rows pk..hi of table tid one at a time, skipping refused ones; returns (state . number accepted).
+(def- put-rows ((st core/CoreState) (tid i64) (pk i64) (hi i64) (val str) (n i64)) -> (pair core/CoreState i64)
+  (if (fx> pk hi) (cons st n)
+    (let* ((op (pr/MvList (vec (pr/MvInt 2) (pr/MvInt tid) (wire/note-row-mv pk val 1))))
+           (w (fx/c-call st (wire/timed-write (vec op) 2000))) (ok (fx= (pr/msg-code (cdr w)) 0)))
+      (put-rows (if ok (persist-sync (car w) (fx/list-int (cdr w) 0)) st) tid (fx+ pk 1) hi val (if ok (fx+ n 1) n)))))
+
+;; Delete keys pk..hi of table tid one at a time, passing over keys that were never written.
+(def- drain-rows ((st core/CoreState) (tid i64) (pk i64) (hi i64)) -> core/CoreState
+  (if (fx> pk hi) st
+    (let ((w (fx/c-call st (wire/timed-write (vec (sc/i64-list-to-mv (list 4 tid pk))) 3000))))
+      (drain-rows (if (fx= (pr/msg-code (cdr w)) 0) (persist-sync (car w) (fx/list-int (cdr w) 0)) st)
+                  tid (fx+ pk 1) hi))))
+
+;; Published rows of table tid, or -1 without an engine.
+(def- rows-of ((st core/CoreState) (tid i64)) -> i64
+  (let ((e (ss/corestate-eng st)))
+    (if (null e) -1 (en/tablesnap-row-count (get (en/dbsnap-tables (en/engine-pub-snap e)) tid)))))
+
+;; A database in a sync group with table 1 of granularity gran and local table 2.
+(def- two-table-db ((gran i64) (budget i64)) -> core/CoreState
+  (let* ((cr (fx/c-call (fx/core-state)
+               (wire/request (pr/OP-CREATE)
+                 (pr/MvList (vec (pr/MvList (vec (two-table-mv 1 "notes" gran) (two-table-mv 2 "local" 0)))
+                                 (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-TERM))
+                                 (pr/MvInt budget) (pr/MvInt (fx/ budget 12)) (pr/MvInt 510)
+                                 (pr/MvBytes "saltF010") (pr/MvInt 43))))))
+         (gp (fx/c-call (car cr)
+               (wire/request (pr/OP-SYNC-CREATE-GROUP) (sc/i64-list-to-mv (list 893 67108864))))))
+    (persist-sync (car gp) (fx/list-int (cdr gp) 1))))
+
+;; Fill only the local table and empty it again, at n budgets step bytes apart. Its deletes need just a chunk copy, so
+;; some budgets leave less than that unless it is reserved.
+(def- check-fill-drain-local ((budget i64) (step i64) (n i64)) -> bool
+  (or (fx= n 0)
+      (let ((full (car (put-rows (two-table-db 2 budget) 2 1 640 "" 0))))
+        (and (fx> (rows-of full 2) 64) (fx< (rows-of full 2) 640) (fx= (rows-of (drain-rows full 2 1 640) 2) 0)
+             (check-fill-drain-local (fx+ budget step) step (fx- n 1))))))
+
+;; Fill a synced table, use up the remaining room by growing its rows in place and by filling a local table, then
+;; empty both tables. Neither kind of growth may take the room that a delete needs. Nil if either one never happened.
+(def- check-fill-drain-two ((gran i64) (budget i64) (cap-err i64)) -> bool
+  (let* ((fr (fill-until-full (two-table-db gran budget) 1 (rep-str "a" 20 "") 1000 cap-err))
+         (n (cdr fr)) (g (put-rows (drain-rows (car fr) 1 1 1) 1 2 n (rep-str "g" 60 "") 0))
+         (loc (put-rows (car g) 2 1 100 "" 0))
+         (end (drain-rows (drain-rows (car loc) 1 2 n) 2 1 100)))
+    (and (fx> n 1) (fx> (cdr g) 0) (fx= (rows-of (car loc) 1) (fx- n 1)) (fx> (rows-of (car loc) 2) 0)
+         (fx= (rows-of end 1) 0) (fx= (rows-of end 2) 0))))
+
+;; Verify that a full database can be emptied and that a reopened one isn't charged twice for its segment:
+;; (1) live 1-row 4000B DB with 6000B total headroom accepts both delete and shrink;
+;; (2) reopened 1-row 4000B DB, whose old and new snapshots share one segment, also accepts both at 6000B, refuses
+;;     1B below the derived threshold, and releases its charges on publish;
+;; (3) databases filled until refused drain row by row without a reopen, for cell and row tables, small and large
+;;     texts, two budgets, and with in-place growth and a local table using up the last room.
+(def- check-full-db-delete-shrink ((cap-err i64)) -> bool
+  (let* ((bigA (rep-str "a" 4000 ""))
+         (cr (fx/c-call (fx/core-state) (big-create-budget 1 16777216 1048576 "saltD001")))
+         (gp (fx/c-call (car cr)
+               (wire/request (pr/OP-SYNC-CREATE-GROUP) (sc/i64-list-to-mv (list 891 67108864)))))
+         (st0 (persist-sync (car gp) (fx/list-int (cdr gp) 1)))
+         (log0 (cat (fx/list-bytes (cdr cr) 1) (fx/list-bytes (cdr gp) 2)))
+         (pr1 (put-big-rows st0 1 1 bigA 1000 log0))
+         (st1 (car pr1)) (log1 (cdr pr1)) (e1 (ss/corestate-eng st1))
+         (ck (fx/c-call st1 (wire/checkpoint 1)))
+         (row-nm (fx/list-str (cdr ck) 0)) (row-b (fx/list-bytes (cdr ck) 1))
+         (reg-nm (fx/list-str (cdr ck) 5)) (reg-b (fx/list-bytes (cdr ck) 6))
+         (ckw (car (fx/c-call (car ck) (wire/written))))
+         (ckp (car (fx/c-call ckw (wire/publish 2))))
+         (rot (fx/c-call ckp (wire/request (pr/OP-MAINTAIN)
+                (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 2) (pr/MvBytes "saltD002"))))))
+         (log2 (fx/list-bytes (cdr rot) 1)) (man (fx/list-bytes (cdr rot) 4))
+         (r0 (fx/core-state))
+         (r1 (car (fx/c-call r0 (wire/select-manifest man ""))))
+         (r2 (car (fx/c-call r1 (wire/request (pr/OP-OPEN-BEGIN)
+               (pr/MvList (vec (pr/MvInt 1) (pr/MvBool t) (pr/MvBool t)
+                               (pr/MvInt (sg/DUR-CLASS-TERM))
+                               (pr/MvInt 67108864) (pr/MvInt 1048576) (pr/MvInt 44)
+                               (pr/MvInt 2) (pr/MvInt 2)))))))
+         (r3 (car (fx/c-call r2
+               (wire/inspect (list "manifest.0" "genesis.adms" row-nm reg-nm
+                                   "log-1.adml" "log-2.adml")))))
+         (r4 (car (fx/c-call r3 (wire/load 0 "genesis.adms" (fx/list-bytes (cdr cr) 0) nil))))
+         (r5 (car (fx/c-call r4 (wire/load 0 row-nm row-b nil))))
+         (r6 (car (fx/c-call r5 (wire/load 0 reg-nm reg-b nil))))
+         (r6b (car (fx/c-call r6 (wire/load 1 "log-1.adml" log1 nil))))
+         (r7 (car (fx/c-call r6b (wire/load 1 "log-2.adml" log2 t))))
+         (r8 (car (fx/c-call r7 (wire/end-open 3 "saltD003"))))
+         (st-r (car (fx/c-call r8 (wire/publish 4))))
+         (er (ss/corestate-eng st-r))
+         (tlens (list 0 1 10 20 4000)))
+    (if (or (null e1) (null er))
+      nil
+      (let* ((live-cap (sync-cap-of e1))
+             (st1-6k (ss/core-state-with-eng st1 (en/eng-with-sync-bytes e1 (fx- live-cap 6000))))
+             (lwd (fx/c-call st1-6k (wire/timed-write (vec (wire/note-delete 1)) 3000)))
+             (lws (fx/c-call st1-6k (wire/timed-write (vec (wire/note-upsert 1 "x" 1)) 3000)))
+             (cap-r (sync-cap-of er))
+             (sb-live (sync-bytes-of st-r))
+             (del-pre (pre-delta-of st-r (vec (wire/note-delete 1))))
+             (shr-pre (pre-delta-of st-r (vec (wire/note-upsert 1 "x" 1))))
+             (del-min (min-headroom-for st-r er cap-r (vec (wire/note-delete 1)) 0 20000))
+             (shr-min (min-headroom-for st-r er cap-r (vec (wire/note-upsert 1 "x" 1)) 0 20000))
+             (st-r-6k (ss/core-state-with-eng st-r (en/eng-with-sync-bytes er (fx- cap-r 6000))))
+             (rwd6 (fx/c-call st-r-6k (wire/timed-write (vec (wire/note-delete 1)) 3000)))
+             (rws6 (fx/c-call st-r-6k (wire/timed-write (vec (wire/note-upsert 1 "x" 1)) 3000)))
+             (base-d (fx- cap-r del-min))
+             (base-s (fx- cap-r shr-min))
+             (wd (fx/c-call (ss/core-state-with-eng st-r (en/eng-with-sync-bytes er base-d))
+                            (wire/timed-write (vec (wire/note-delete 1)) 3000)))
+             (ws (fx/c-call (ss/core-state-with-eng st-r (en/eng-with-sync-bytes er base-s))
+                            (wire/timed-write (vec (wire/note-upsert 1 "x" 1)) 3000)))
+             (wd-lo (fx/c-call (ss/core-state-with-eng st-r (en/eng-with-sync-bytes er (fx+ base-d 1)))
+                               (wire/timed-write (vec (wire/note-delete 1)) 3000)))
+             (ws-lo (fx/c-call (ss/core-state-with-eng st-r (en/eng-with-sync-bytes er (fx+ base-s 1)))
+                               (wire/timed-write (vec (wire/note-upsert 1 "x" 1)) 3000)))
+             (pd (persist-sync (car wd) (fx/list-int (cdr wd) 0)))
+             (ps (persist-sync (car ws) (fx/list-int (cdr ws) 0))))
+        (and (fx= (pr/msg-code (cdr lwd)) 0)
+             (fx= (pr/msg-code (cdr lws)) 0)
+             (fx> del-pre 0) (fx< del-pre sb-live) (fx< del-pre 6000)
+             (fx> shr-pre 0) (fx< shr-pre sb-live) (fx< shr-pre 6000)
+             (fx<= del-min 6000) (fx<= shr-min 6000)
+             (fx= (pr/msg-code (cdr rwd6)) 0)
+             (fx= (pr/msg-code (cdr rws6)) 0)
+             (fx= (pr/msg-code (cdr wd)) 0)
+             (fx= (pr/msg-code (cdr ws)) 0)
+             (fx= (pr/msg-code (cdr wd-lo)) cap-err)
+             (fx= (pr/msg-code (cdr ws-lo)) cap-err)
+             (fx< (sync-bytes-of pd) base-d)
+             (fx< (sync-bytes-of ps) base-s)
+             (check-fill-drain-matrix 1 200000 tlens cap-err)
+             (check-fill-drain-matrix 2 200000 tlens cap-err)
+             (check-fill-drain-matrix 1 2097152 tlens cap-err)
+             (check-fill-drain-matrix 2 2097152 tlens cap-err)
+             (check-fill-drain-two 1 200000 cap-err) (check-fill-drain-two 2 200000 cap-err)
+             (check-fill-drain-two 1 203111 cap-err) (check-fill-drain-two 2 203111 cap-err)
+             (check-fill-drain-local 200000 1777 8))))))
+
+;; An engine result for one with another error type.
+(def- (or-bad a e) ((r (res/Result a e))) -> (res/Result a en/EngErr)
+  (match r ((res/Ok x) (res/Ok x)) ((res/Err _) (res/Err (en/EngBadArg)))))
+
+;; Column descriptors 2..n of a wide table: a text column of at most mb bytes, then nullable integers.
+(def- wide-cols ((i i64) (n i64) (mb i64) (cols (!vec pr/Mv))) -> (vec pr/Mv)
+  (if (fx> i n) cols
+    (wide-cols (fx+ i 1) n mb
+               (vec-set cols (fx- i 1) (big-col-mv i (cat "c" (str i)) (if (fx= i 2) 3 0) t (if (fx= i 2) mb 0))))))
+
+;; Table tid with n columns, all nullable but the key; gran 0 is local and 1 is cell-synced.
+(def- wide-table-mv ((tid i64) (gran i64) (n i64) (mb i64)) -> pr/Mv
+  (pr/MvList (vec (pr/MvInt tid) (pr/MvStr (cat "t" (str tid))) (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt gran)
+                  (pr/MvInt 0) (pr/MvList (wide-cols 2 n mb (vec-make n (big-col-mv 1 "id" 0 nil 0)))))))
+
+;; Create message of a database in a sync group with these tables, and its files' bytes so far (genesis . log).
+(def- wide-db ((tables (vec pr/Mv)) (budget i64)) -> (pair core/CoreState (pair str str))
+  (let* ((cr (fx/c-call (fx/core-state)
+               (wire/request (pr/OP-CREATE)
+                 (pr/MvList (vec (pr/MvList tables) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL))
+                                 (pr/MvInt (sg/DUR-CLASS-TERM)) (pr/MvInt budget) (pr/MvInt (fx/ budget 12))
+                                 (pr/MvInt 777) (pr/MvBytes "saltW001") (pr/MvInt 42))))))
+         (gp (fx/c-call (car cr) (wire/request (pr/OP-SYNC-JOIN) (sc/i64-list-to-mv (list 889 67108864))))))
+    (cons (persist-sync (car gp) (fx/list-int (cdr gp) 1))
+          (cons (fx/list-bytes (cdr cr) 0) (cat (fx/list-bytes (cdr cr) 1) (fx/list-bytes (cdr gp) 2))))))
+
+;; A peer's push of row pk of table 1 with a register for column 2 only.
+(def- sparse-push ((st core/CoreState) (pk i64) (ms i64)) -> str
+  (let* ((v (rg/make-regver (match (rg/hlc-pack (rg/make-hlc ms 0)) ((res/Ok h) h) ((res/Err _) 0)) 9))
+         (row (rg/make-cellrow pk (rg/make-livereg v (rg/LiveAlive))
+                               (map 2 (rg/make-cellreg v (rg/CellValVal (dbt/DbText "peer"))))))
+         (rep (ss/corestate-staged-sync-rep st)))
+    (if (null rep) ""
+      (match (syc/admc-encode-req (sy/make-syncreq (sy/make-syncmsghdr 1 889 (sy/syncreplica-schema-fp rep) 5 1)
+                                                   (list (sy/ReqPush 1 (list (sy/SyncRowCell row))))))
+        ((res/Ok w) w) ((res/Err _) "")))))
+
+;; Take sparse pushes from key pk on until one is refused; returns (state . (rows . log)).
+(def- fill-sparse ((st core/CoreState) (pk i64) (ms i64) (log str)) -> (pair core/CoreState (pair i64 str))
+  (let* ((r (fx/c-call st (wire/sync-step 0 "peer-a" (sparse-push st pk ms) ms 100)))
+         (lsn (fx/list-int (cdr r) 3)))
+    (if (or (not (fx= (pr/msg-code (cdr r)) 0)) (fx<= lsn 0)) (cons st (cons (fx- pk 1) log))
+      (fill-sparse (persist-sync (car r) lsn) (fx+ pk 1) (fx+ ms 1) (cat log (fx/list-bytes (cdr r) 4))))))
+
+;; Checkpoint st, rotate, and open the files again. With new-col, an engine session first adds that column to table 1.
+(def- reopen-wide ((st core/CoreState) (gen str) (log1 str) (budget i64) (new-col i64)) -> (? core/CoreState)
+  (let* ((ck (fx/c-call st (wire/checkpoint 1))) (rown (fx/list-str (cdr ck) 0)) (regn (fx/list-str (cdr ck) 5))
+         (row (fx/list-bytes (cdr ck) 1)) (reg (fx/list-bytes (cdr ck) 6)) (gch (fx/ budget 12))
+         (pb (car (fx/c-call (car (fx/c-call (car ck) (wire/written))) (wire/publish 2))))
+         (rot (fx/c-call pb (wire/request (pr/OP-MAINTAIN)
+                (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 2) (pr/MvBytes "saltW002"))))))
+         (log2 (fx/list-bytes (cdr rot) 1)) (man (fx/list-bytes (cdr rot) 4)))
+    (match (if (fx= new-col 0) (res/Ok "")
+             (let-result ((m (or-bad (sg/admn-decode (sub man 0 65536))))
+                          (rep (or-bad (rc/replay-log-chain m (map "log-1.adml" log1 "log-2.adml" log2) 100000)))
+                          (e0 (en/eng-open-for-recovery m rep gen gch (map 1 (len log1) 2 (len log2)) 0 1 2 nil))
+                          (e1 (en/eng-load-row-segment e0 row))
+                          (sr (en/eng-migrate-add-nullable-col e1 1 (dbt/make-coldef "added" 'i64 t "") new-col
+                                                               (val/col-limit-none) 67108864)))
+               (res/Ok (en/stageresult-frame-bytes sr))))
+      ((res/Err _) nil)
+      ((res/Ok mig)
+       (let* ((s1 (car (fx/c-call (fx/core-state) (wire/select-manifest man ""))))
+              (s2 (car (fx/c-call s1 (wire/request (pr/OP-OPEN-BEGIN)
+                    (pr/MvList (vec (pr/MvInt (if (fx= new-col 0) 1 2)) (pr/MvBool t) (pr/MvBool t) (pr/MvInt (sg/DUR-CLASS-TERM))
+                                    (pr/MvInt 67108864) (pr/MvInt gch) (pr/MvInt 44) (pr/MvInt 2) (pr/MvInt 2)))))))
+              (s3 (car (fx/c-call s2 (wire/inspect (list "manifest.0" "genesis.adms" rown regn "log-1.adml" "log-2.adml")))))
+              (s4 (car (fx/c-call s3 (wire/load 0 "genesis.adms" gen nil))))
+              (s5 (car (fx/c-call s4 (wire/load 0 rown row nil)))) (s6 (car (fx/c-call s5 (wire/load 0 regn reg nil))))
+              (s7 (car (fx/c-call s6 (wire/load 1 "log-1.adml" log1 nil))))
+              (s8 (car (fx/c-call s7 (wire/load 1 "log-2.adml" (cat log2 mig) t))))
+              (s9 (car (fx/c-call (car (fx/c-call s8 (wire/end-open 3 "saltW003"))) (wire/publish 4)))))
+         ;; A rebuilt table takes writes once a checkpoint covers the migration.
+         (if (fx= new-col 0) s9
+           (car (fx/c-call (car (fx/c-call (car (fx/c-call s9 (wire/checkpoint 2))) (wire/written))) (wire/publish 5)))))))))
+
+;; Register bytes that st's replica counts, or -1 without one.
+(def- replica-bytes ((st core/CoreState)) -> i64
+  (let ((rep (ss/corestate-staged-sync-rep st))) (if (null rep) -1 (sy/sync-replica-est-bytes rep))))
+
+;; Rows with a register for just one of n columns, filled by a peer until refused, can all be deleted: live, again after
+;; refilling, after a reopen, and after a reopen that added a column. A local delete writes registers for every column.
+(def- check-sparse-drain ((n i64) (budget i64)) -> bool
+  (let* ((db (wide-db (vec (wide-table-mv 1 1 n 4096)) budget)) (gen (car (cdr db)))
+         (f (fill-sparse (car db) 1 3000 (cdr (cdr db)))) (full (car f)) (k (car (cdr f))) (log1 (cdr (cdr f)))
+         (dry (drain-rows full 1 1 k)) (f2 (fill-sparse dry 1 9000 ""))
+         (re (reopen-wide full gen log1 budget 0)) (mig (reopen-wide full gen log1 budget (fx+ n 1))))
+    (and (fx> k 1) (fx= (rows-of full 1) k) (heap-within-budget-p full) (fx= (rows-of dry 1) 0)
+         (fx> (car (cdr f2)) 0) (fx= (rows-of (drain-rows (car f2) 1 1 (car (cdr f2))) 1) 0)
+         (not (null re)) (fx= (rows-of re 1) k) (fx= (rows-of (drain-rows re 1 1 k) 1) 0)
+         (not (null mig)) (fx= (rows-of mig 1) k)
+         ;; The added column has no register in any row, and each row pays for the one a delete will write.
+         (fx= (replica-bytes mig) (fx+ (replica-bytes re) (fx* 118 k))) (fx= (rows-of (drain-rows mig 1 1 k) 1) 0))))
+
+;; Write of row pk with text val to table tid of n columns, the others null.
+(def- wide-put ((tid i64) (pk i64) (n i64) (val str)) -> pr/Mv
+  (pr/MvList (vec (pr/MvInt 2) (pr/MvInt tid)
+                  (pr/MvList (vec (pr/MvInt pk) (pr/MvList (vec-set (vec-set (vec-make n (pr/MvNull)) 0 (pr/MvInt pk)) 1 (pr/MvStr val))))))))
+
+;; One write moves a row with b bytes of text from the local table to a synced one of n columns, which holds a row
+;; already if seeded. At the least room that admits the move, the moved row can still be deleted.
+(def- check-move ((n i64) (b i64) (seeded bool)) -> bool
+  (let* ((s0 (car (wide-db (vec (wide-table-mv 1 1 n 4096) (wide-table-mv 2 0 3 65536)) 16777216)))
+         (put (lambda ((st core/CoreState) (op pr/Mv)) -> core/CoreState
+                (let ((w (fx/c-call st (wire/timed-write (vec op) 1000)))) (persist-sync (car w) (fx/list-int (cdr w) 0)))))
+         (s1 (put s0 (wide-put 2 1 3 (rep-str "b" b "")))) (st (if seeded (put s1 (wide-put 1 1 n "s")) s1))
+         (e (ss/corestate-eng st)) (move (vec (sc/i64-list-to-mv (list 4 2 1)) (wide-put 1 2 n "m"))))
+    (if (null e) nil
+      (let* ((cap (sync-cap-of e)) (h (min-headroom-for st e cap move 0 400000))
+             (w (fx/c-call (ss/core-state-with-eng st (en/eng-with-sync-bytes e (fx- cap h))) (wire/timed-write move 2000)))
+             (end (persist-sync (car w) (fx/list-int (cdr w) 0))))
+        (and (fx= (rows-of st 2) 1) (fx= (pr/msg-code (cdr w)) 0) (fx= (rows-of end 2) 0)
+             (fx= (rows-of (drain-rows end 1 2 2) 1) (if seeded 1 0)))))))
+
+;; Least room, in bytes from lo to hi, at which replaying payload over e fits without compacting its segment.
+(def- replay-room ((e en/Engine) (cap i64) (payload str) (lo i64) (hi i64)) -> i64
+  (if (fx>= lo hi) lo
+    (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
+      (if (res/ok-p (en/eng-apply-replay-frame-opt (en/eng-with-sync-bytes e (fx- cap mid)) (lg/ADML-OP-WRITE) 2 payload t nil))
+        (replay-room e cap payload lo mid) (replay-room e cap payload (fx+ mid 1) hi)))))
+
+;; Free heap of e's budget beyond its charges.
+(def- free-of ((e en/Engine)) -> i64 (fx- (sync-cap-of e) (ad/heapledger-sync-bytes (en/engine-heap-ledger e))))
+
+;; Add a column to table 1 of e with room bytes free, and publish it.
+(def- migrate-at ((e en/Engine) (room i64)) -> (res/Result en/Engine en/EngErr)
+  (let-result ((sr (en/eng-migrate-add-nullable-col (en/eng-with-sync-bytes e (fx- (sync-cap-of e) room)) 1
+                                                    (dbt/make-coldef "added" 'i64 t "") 3 (val/col-limit-none) 67108864))
+               (ea (en/eng-on-append-ok (en/stageresult-engine sr) (en/stageresult-lsn sr))))
+    (en/eng-on-flush-ok ea (en/stageresult-lsn sr))))
+
+;; Least room from lo to hi at which migrate-at succeeds.
+(def- migrate-room ((e en/Engine) (lo i64) (hi i64)) -> i64
+  (if (fx>= lo hi) lo
+    (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
+      (if (res/ok-p (migrate-at e mid)) (migrate-room e lo mid) (migrate-room e (fx+ mid 1) hi)))))
+
+;; A migration admitted at the least room for it still leaves the room that deleting a row needs.
+(def- check-migrate-room () -> bool
+  (let* ((sc (dbt/make-tableschema 1 "cells" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "n" 'i64 t "")) nil 'cell))
+         (mt (val/make-mobiletable sc (vec 1 2) (vec (val/col-limit-none) (val/col-limit-none)) (val/SyncCell) nil 0))
+         (put (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 5))))))
+    (match (let-result ((cr (en/eng-create (list mt) 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 1048576 0 7 "saltW005"))
+                        (sr (en/eng-stage-write (en/createresult-engine cr) (list put) 4000000))
+                        (m (or-bad (sg/admn-decode (en/createresult-manifest-bytes cr))))
+                        (pay (or-bad (cd/admw-encode (list put)))))
+             (let ((log1 (cat (en/createresult-log1-header cr) (en/stageresult-frame-bytes sr))))
+               (let-result ((rep (or-bad (rc/replay-log-chain m (map "log-1.adml" log1) 1000)))
+                            (e0 (en/eng-open-for-recovery m rep (en/createresult-genesis-bytes cr) 0 (map 1 (len log1)) 0 1 1 nil)))
+                 (en/eng-apply-replay-frame e0 (lg/ADML-OP-WRITE) 1 pay))))
+      ((res/Err _) nil)
+      ((res/Ok e)
+       (let ((room (migrate-room e 0 100000)))
+         (match (migrate-at e room)
+           ((res/Err _) nil)
+           ((res/Ok e1) (and (fx> room 0) (fx>= (free-of e1) (en/snap-del-room (en/engine-pub-snap e1) 1))))))))))
+
+;; Replaying the delete of a segment's 50,000-byte row needs room for that row, which the old snapshot still holds.
+(def- check-replay-peak () -> bool
+  (let* ((sc (dbt/make-tableschema 1 "blobs" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "body" 'str nil "")) nil 'local))
+         (mt (val/make-mobiletable sc (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes 60000)) (val/SyncLocal) nil 0))
+         (put (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText (rep-str "r" 50000 "")))))))
+    (match (let-result ((cr (en/eng-create (list mt) 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 1048576 0 7 "saltW004"))
+                        (sr (en/eng-stage-write (en/createresult-engine cr) (list put) 4000000))
+                        (ea (en/eng-on-append-ok (en/stageresult-engine sr) 1)) (ef (en/eng-on-flush-ok ea 1))
+                        (ck (en/eng-ckpt-start ef 1 4000000))
+                        (m (or-bad (sg/admn-decode (en/createresult-manifest-bytes cr))))
+                        (ro (en/eng-open-for-recovery m nil (en/createresult-genesis-bytes cr) 0 (map) 0 1 1 t))
+                        (e (en/eng-load-row-segment ro (en/ckptstartresult-seg-bytes ck)))
+                        (pay (or-bad (cd/admw-encode (list (cd/OpDel 1 1))))))
+             (res/Ok (replay-room e (sync-cap-of e) pay 0 400000)))
+      ((res/Err _) nil)
+      ((res/Ok room) (and (fx> room 50000) (fx< room 60000))))))
+
+;; Stage and publish ops on e.
+(def- commit-ops ((e en/Engine) (ops (list cd/WriteOp))) -> (res/Result en/Engine en/EngErr)
+  (let-result ((sr (en/eng-stage-write e ops 1000000000))
+               (ea (en/eng-on-append-ok (en/stageresult-engine sr) (en/stageresult-lsn sr))))
+    (en/eng-on-flush-ok ea (en/stageresult-lsn sr))))
+
+;; Inserts of keys pk..hi before ops.
+(def- key-puts ((pk i64) (hi i64) (ops (list cd/WriteOp))) -> (list cd/WriteOp)
+  (if (fx> pk hi) ops
+    (key-puts pk (fx- hi 1) (cons (cd/OpPut 1 (dbt/make-dbrow hi (vec (dbt/DbInt hi)))) ops))))
+
+;; Insert keys from pk on in batches of n, halving a refused batch, until one more row is refused.
+(def- fill-keys ((e en/Engine) (pk i64) (n i64)) -> en/Engine
+  (if (fx= n 0) e
+    (match (commit-ops e (key-puts pk (fx- (fx+ pk n) 1) nil))
+      ((res/Ok e1) (fill-keys e1 (fx+ pk n) n)) ((res/Err _) (fill-keys e pk (fx/ n 2))))))
+
+;; Delete keys pk..1 of e one at a time, with switch trying before each to change to format 2.
+;; Returns (format at the end . rows left when it changed), or (-1 . rows left) at a refused delete.
+(def- drain-keys ((e en/Engine) (pk i64) (switch bool) (at i64)) -> (pair i64 i64)
+  (let* ((e1 (if switch (res/result-unwrap-or (en/eng-set-seg-format e 2 1000000000) e) e))
+         (at1 (if (fx= (en/engine-seg-format e1) (en/engine-seg-format e)) at pk)))
+    (if (fx= pk 0) (cons (en/engine-seg-format e1) at1)
+      (match (commit-ops e1 (list (cd/OpDel 1 pk)))
+        ((res/Ok e2) (drain-keys e2 (fx- pk 1) switch at1)) ((res/Err _) (cons -1 pk))))))
+
+;; A database of integer keys filled until refused has less room than a delete needs in checkpoint
+;; format 2, so the switch is refused and every row can be deleted in format 1. Once deletes have
+;; freed enough room, the switch is accepted and the rest can be deleted in format 2. The batch size
+;; decides how much room the filled database has left.
+(def- check-format-switch ((budget i64) (batch i64)) -> bool
+  (let* ((ids (list (dbt/make-coldef "id" 'i64 nil "")))
+         (sc (dbt/make-tableschema 1 "keys" 1 "id" ids nil 'local))
+         (mt (val/make-mobiletable sc (vec 1) (vec (val/col-limit-none)) (val/SyncLocal) nil 0)))
+    (match (en/eng-create (list mt) 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) budget 0 7 "saltW006")
+      ((res/Err _) nil)
+      ((res/Ok cr)
+       (let* ((e (fill-keys (en/createresult-engine cr) 1 batch))
+              (n (en/tablesnap-row-count (get (en/dbsnap-tables (en/engine-pub-snap e)) 1)))
+              (one (drain-keys e n nil 0)) (two (drain-keys e n t 0)))
+         (and (fx> n 10000)
+              (match (en/eng-set-seg-format e 2 1000000000)
+                ((res/Err (en/EngAdmitCapacityExceeded)) t) (_ nil))
+              (equal one (cons 1 0)) (fx= (car two) 2) (fx> (cdr two) 0) (fx< (cdr two) n)))))))
+
+;; Verify M2 error precedence at zero sync headroom: EngBadArg (101), EngInvalidState (106 on
+;; pending rotation), and EngAdmitPersistBacklog (108 at 64 staged writes) are not masked as 111.
+(def- check-error-precedence ((st1 core/CoreState) (eng1 en/Engine) (w-same (vec pr/Mv))
+                              (s200a str) (s200b str)) -> bool
+  (let* ((cap (sync-cap-of eng1))
+         (st-zero (ss/core-state-with-eng st1 (en/eng-with-sync-bytes eng1 cap)))
+         (r101 (fx/c-call st-zero (write-neg-free w-same 2000)))
+         ;; Trigger pending rotation so check-stage-preconds returns EngInvalidState (106).
+         (rot (fx/c-call st1 (wire/request (pr/OP-MAINTAIN)
+                (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 2) (pr/MvBytes "saltR001"))))))
+         (erot (ss/corestate-eng (car rot)))
+         (r106 (if (null erot) -1
+                 (let ((st-rz (ss/core-state-with-eng (car rot)
+                                (en/eng-with-sync-bytes erot (sync-cap-of erot)))))
+                   (pr/msg-code (cdr (fx/c-call st-rz (wire/timed-write w-same 2000)))))))
+         ;; Stage 64 unpublished writes, then attempt write 65 with zero headroom -> 108.
+         (s64 (stage-n-unflushed st1 64 2000 s200b s200a 0))
+         (es64 (ss/corestate-eng (cdr s64)))
+         (r108 (if (or (not (fx= (car s64) 64)) (null es64)) -1
+                 (let ((st-64z (ss/core-state-with-eng (cdr s64)
+                                 (en/eng-with-sync-bytes es64 (sync-cap-of es64)))))
+                   (pr/msg-code (cdr (fx/c-call st-64z (wire/timed-write w-same 3000))))))))
+    (and (fx= (pr/msg-code (cdr r101)) (sc/status-from-eng (en/EngBadArg)))
+         (fx= r106 (sc/status-from-eng (en/EngInvalidState)))
+         (fx= r108 (sc/status-from-eng (en/EngAdmitPersistBacklog))))))
+
+;; Verify a cold-cache synced rewrite (block 1 unverified) hitting EngAdmitCapacityExceeded
+;; preserves the newly verified block in r2extstate-verified-blocks.
+(def- check-cold-cache-preserve ((cap-err i64)) -> bool
+  (let* ((cr (fx/c-call (fx/core-state) (big-create)))
+         (fv2 (fx/c-call (car cr) (wire/maintain (list 30 2 67108864))))
+         (gp (fx/c-call (car fv2)
+               (wire/request (pr/OP-SYNC-CREATE-GROUP) (sc/i64-list-to-mv (list 890 67108864)))))
+         (st0 (persist-sync (car gp) (fx/list-int (cdr gp) 1)))
+         (log0 (cat (fx/list-bytes (cdr cr) 1) (fx/list-bytes (cdr gp) 2)))
+         (bigA (rep-str "a" 4000 ""))
+         (bigB (rep-str "b" 4000 ""))
+         (pr1 (put-big-rows st0 1 20 bigA 1000 log0))
+         (st1 (car pr1)) (log1 (cdr pr1))
+         (ck (fx/c-call st1 (wire/checkpoint 1)))
+         (row-nm (fx/list-str (cdr ck) 0)) (row-b (fx/list-bytes (cdr ck) 1))
+         (reg-nm (fx/list-str (cdr ck) 5)) (reg-b (fx/list-bytes (cdr ck) 6))
+         (ckw (car (fx/c-call (car ck) (wire/written))))
+         (ckp (car (fx/c-call ckw (wire/publish 2))))
+         (rot (fx/c-call ckp (wire/request (pr/OP-MAINTAIN)
+                (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 2) (pr/MvBytes "saltC010"))))))
+         (log2 (fx/list-bytes (cdr rot) 1)) (man (fx/list-bytes (cdr rot) 4))
+         (r0 (fx/core-state))
+         (r1 (car (fx/c-call r0 (wire/select-manifest man ""))))
+         (r2 (car (fx/c-call r1 (wire/request (pr/OP-OPEN-BEGIN)
+               (pr/MvList (vec (pr/MvInt 1) (pr/MvBool t) (pr/MvBool t)
+                               (pr/MvInt (sg/DUR-CLASS-TERM))
+                               (pr/MvInt 67108864) (pr/MvInt 1048576) (pr/MvInt 42)
+                               (pr/MvInt 2) (pr/MvInt 2)))))))
+         (r3 (car (fx/c-call r2
+               (wire/inspect (list "manifest.0" "genesis.adms" row-nm reg-nm
+                                   "log-1.adml" "log-2.adml")))))
+         (r4 (car (fx/c-call r3 (wire/load 0 "genesis.adms" (fx/list-bytes (cdr cr) 0) nil))))
+         (r5 (car (fx/c-call r4 (wire/load 0 row-nm row-b nil))))
+         (r6 (car (fx/c-call r5 (wire/load 0 reg-nm reg-b nil))))
+         (r6b (car (fx/c-call r6 (wire/load 1 "log-1.adml" log1 nil))))
+         (r7 (car (fx/c-call r6b (wire/load 1 "log-2.adml" log2 t))))
+         (r8 (car (fx/c-call r7 (wire/end-open 3 "saltC011"))))
+         (st-r (car (fx/c-call r8 (wire/publish 4))))
+         (eng-c (ss/corestate-eng st-r)))
+    (if (null eng-c)
+      nil
+      (let* ((cap-c (sync-cap-of eng-c))
+             (ts (get-or (en/dbsnap-tables (en/engine-pub-snap eng-c)) 1 nil))
+             (vw (if (null ts) nil (en/tablesnap-seg-view ts))))
+        (if (null vw)
+          nil
+          (let* ((v0 (rsv/rowsegview-vv vw))
+                 (b1-pre (vv/vv-cache-block-verified-p v0
+                           (ss/r2extstate-verified-blocks (ss/corestate-r2 st-r)) 1))
+                 (st-t (ss/core-state-with-eng st-r
+                         (en/eng-with-sync-bytes eng-c (fx- cap-c 15000))))
+                 (wf (fx/c-call st-t (wire/timed-write (vec (wire/note-upsert 20 bigB 1)) 3000)))
+                 (b1-post (vv/vv-cache-block-verified-p v0
+                            (ss/r2extstate-verified-blocks (ss/corestate-r2 (car wf))) 1)))
+            (and (not b1-pre) (fx= (pr/msg-code (cdr wf)) cap-err) b1-post)))))))
+
+;; Group 8: regression for non-monotonic heap refusal on non-growing synced writes. Verifies:
+;; (a) exact pre-publish retained-copy charge (derived from fixture) and post-publish settlement;
+;; (b) monotonic derived threshold across same/shrink/grow (no hardcoded byte pins);
+;; (c) 6 queued unpublished rewrites stay within heap budget and scale monotonically with headroom;
+;; (d) local dropped-key collection (td=t), peer merge (td=nil), cold-cache preservation;
+;; (e) M1 full-DB/reopened delete & shrink and M2 error precedence (101/106/108) at zero headroom.
+(def- g-sync-heap-monotonic () -> bool
+  (let* ((cr (fx/c-call (fx/core-state)
+               (wire/create-notes 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 501 "saltM001" 19)))
+         (gp (fx/c-call (car cr)
+               (wire/request (pr/OP-SYNC-CREATE-GROUP) (sc/i64-list-to-mv (list 889 67108864)))))
+         (st0 (persist-sync (car gp) (fx/list-int (cdr gp) 1)))
+         (s50a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (s50b "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+         (s200a (cat (cat s50a s50a) (cat s50a s50a)))
+         (s200b (cat (cat s50b s50b) (cat s50b s50b)))
+         (s195 (sub s200b 0 195))
+         (w1 (fx/c-call st0 (wire/timed-write (five-notes 1 1 s200a) 1000)))
+         (st1 (persist-sync (car w1) (fx/list-int (cdr w1) 0)))
+         (eng1 (ss/corestate-eng st1))
+         (w-same (five-notes 2 1 s200b))
+         (w-shrink (five-notes 2 1 s195))
+         (w-grow (five-notes 1 6 s200a))
+         (ret-same (pre-delta-of st1 w-same))
+         (ret-shrink (pre-delta-of st1 w-shrink))
+         (ret-grow (pre-delta-of st1 w-grow))
+         (cap-err (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
+    (if (null eng1)
+      nil
+      (let* ((cap (sync-cap-of eng1))
+             (t-same (min-headroom-for st1 eng1 cap w-same 0 40000))
+             (t-shrink (min-headroom-for st1 eng1 cap w-shrink 0 40000))
+             (t-grow (min-headroom-for st1 eng1 cap w-grow 0 40000))
+             (q (lambda ((h i64)) -> i64
+                  (car (queue-rewrites (ss/core-state-with-eng st1
+                                         (en/eng-with-sync-bytes eng1 (fx- cap h)))
+                                       6 2000 s200b s200a ret-same 0 0))))
+             (base-q (fx- cap 120000))
+             (q6 (queue-rewrites (ss/core-state-with-eng st1 (en/eng-with-sync-bytes eng1 base-q))
+                                 6 2000 s200b s200a ret-same 0 0))
+             (st-q6 (cdr (cdr q6)))
+             (lsn-last (car (cdr q6)))
+             (p-first (persist-sync st-q6 (fx- lsn-last 5)))
+             (p-all (persist-range p-first (fx- lsn-last 4) lsn-last))
+             (wd (fx/c-call (ss/core-state-with-eng st1
+                              (en/eng-with-sync-bytes eng1 (fx- cap 32768)))
+                            (wire/timed-write w-same 2000)))
+             (pd (persist-sync (car wd) (fx/list-int (cdr wd) 0))))
+        (and (fx> ret-same 0) (fx> ret-shrink 0) (fx> ret-grow 0)
+             (fx< ret-shrink ret-same) (fx<= t-shrink t-same) (fx<= t-same t-grow)
+             (all-of (list 4827 8192 (fx- ret-same 1) ret-same (fx- t-same 1))
+               (lambda ((h i64)) -> bool (rewrite-at-ok st1 eng1 cap h w-same cap-err 0 0)))
+             (all-of (list t-same (fx+ t-same 1) 32768)
+               (lambda ((h i64)) -> bool (rewrite-at-ok st1 eng1 cap h w-same 0 ret-same 0)))
+             (all-of (list 4827 8192 ret-shrink (fx- t-shrink 1))
+               (lambda ((h i64)) -> bool (rewrite-at-ok st1 eng1 cap h w-shrink cap-err 0 0)))
+             (all-of (list t-shrink t-same 32768)
+               (lambda ((h i64)) -> bool (rewrite-at-ok st1 eng1 cap h w-shrink 0 ret-shrink -25)))
+             (all-of (list 4827 ret-same t-same (fx- t-grow 1))
+               (lambda ((h i64)) -> bool (rewrite-at-ok st1 eng1 cap h w-grow cap-err 0 0)))
+             (all-of (list t-grow 32768)
+               (lambda ((h i64)) -> bool
+                 (rewrite-at-ok st1 eng1 cap h w-grow 0 ret-grow 3840)))
+             (fx= (q (fx- t-same 1)) 0) (fx= (q 20000) 1) (fx= (q 40000) 2)
+             (fx= (q 80000) 4) (fx= (q 120000) 6)
+             (fx= (car q6) 6)
+             (fx= (sync-bytes-of st-q6) (fx+ base-q (fx* 6 ret-same)))
+             (fx= (sync-bytes-of p-first) (fx+ base-q (fx* 5 ret-same)))
+             (fx= (sync-bytes-of p-all) base-q)
+             (fx= (pr/msg-code (cdr wd)) 0)
+             (fx= (len (ss/corestate-last-dropped-pks pd)) 5)
+             (drops-have-p (ss/corestate-last-dropped-pks pd) (list 1 2 3 4 5))
+             (check-peer-merge-mono st1 s200b ret-same)
+             (check-cold-cache-preserve cap-err)
+             (check-full-db-delete-shrink cap-err)
+             (check-error-precedence st1 eng1 w-same s200a s200b)
+             (check-sparse-drain 8 229376) (check-sparse-drain 121 229376)
+             (check-move 203 17000 nil) (check-move 21 600 t) (check-replay-peak) (check-migrate-room)
+             (check-format-switch 6950428 424) (check-format-switch 6946428 500))))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-errors g-storage-ledger g-ckpt-rotate g-heap-rebuild g-stage-normal-misc
-                    g-frame-error-order g-stage-ledger-fields g-ledger-overflow) 1))
+                    g-frame-error-order g-stage-ledger-fields g-ledger-overflow g-sync-heap-monotonic) 1))

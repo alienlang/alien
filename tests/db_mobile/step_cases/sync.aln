@@ -219,32 +219,81 @@
               (fx+ (ad/heapledger-shard-peak-bytes hl)
                    (fx+ (ad/heapledger-query-transient-bytes hl) (ad/heapledger-exchange-bytes hl))))))
 
-  ;; Sync heap limits, with literal sizes so that a changed charge or limit can't move the expected value with it.
-  ;; Five new rows charge 15,290 bytes for their registers and the copies kept until publication, and the engine needs
-  ;; 2,503 more for the rows and its checkpoint reserve. So 17,793 bytes are exactly enough and 17,792 are refused. With
-  ;; 15,289 bytes the engine's part would fit, and the register charge alone refuses the write.
-  ;; Rewriting the five rows at the same size charges 12,445 bytes of copies when they fit the limit, which then leaves
-  ;; the engine nothing, and none when they don't. That switch happens at the exact byte of the register limit.
+  ;; Engine non-sync heap + checkpoint reserve needed by a staged write relative to `from`.
+  (def- stage-eng-need ((from core/CoreState) (res (pair core/CoreState pr/Msg))) -> i64
+    (let ((ef (ss/corestate-eng from)) (ea (ss/corestate-eng (car res))))
+      (if (or (null ef) (null ea)) -1
+        (let* ((hlf (en/engine-heap-ledger ef)) (hla (en/engine-heap-ledger ea))
+               (pay-b (len (fx/list-bytes (cdr res) 1)))
+               (ck-b (en/snap-ckpt-est-for-fmt (en/engine-staged-head-snap ea) (en/engine-seg-format ea)))
+               (pk (if (fx> ck-b pay-b) ck-b pay-b)))
+          (fx+ (fx+ (fx- (ad/heapledger-live-bytes hla) (ad/heapledger-live-bytes hlf))
+                    (fx- (ad/heapledger-retained-snap-bytes hla) (ad/heapledger-retained-snap-bytes hlf)))
+               pk)))))
+
+  ;; Heap charged in st, or -1 without an engine.
+  (def- state-heap-used ((st core/CoreState)) -> i64
+    (let ((e (ss/corestate-eng st))) (if (null e) -1 (ad/heap-used (en/engine-heap-ledger e)))))
+
+  ;; from with exactly left bytes of heap free for r's charges and the checkpoint reserve.
+  (def- with-left ((from core/CoreState) (left i64)) -> core/CoreState
+    (let ((e (ss/corestate-eng from)))
+      (if (null e) (error "sync-capacity: no engine")
+        (ss/core-state-with-eng from (en/eng-with-sync-bytes e (fx- (sync-cap (en/engine-heap-ledger e)) left))))))
+
+  ;; Smallest room in lo..hi at which r is accepted.
+  (def- least-room ((from core/CoreState) (r wire/Request) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
+        (if (fx= (pr/msg-code (cdr (fx/c-call (with-left from mid) r))) 0) (least-room from r lo mid)
+          (least-room from r (fx+ mid 1) hi)))))
+
+  ;; True iff rows pk..5 can be deleted one write at a time from st.
+  (def- drains-p ((st core/CoreState) (pk i64)) -> bool
+    (if (fx> pk 5) t
+      (let ((w (fx/c-call st (wire/timed-write (vec (wire/note-delete pk)) 3000))))
+        (and (fx= (pr/msg-code (cdr w)) 0) (drains-p (fx/flush fx/c-call (car w) (fx/list-int (cdr w) 0)) (fx+ pk 1))))))
+
+  ;; Sync heap limits derived from the fixture itself, so a shifted boundary, a missing copy charge or a double count
+  ;; fails without pinning layout constants. A rewrite needs exactly its own charges. A growing write must also leave
+  ;; room to delete one row, and at its smallest accepted room all five rows can still be deleted.
   (def test-sync-capacity-refusal () -> bool
     (let* ((cr (create-peer 402 "saltC002" 16)) (st (car (bind-peer cr (pr/OP-SYNC-CREATE-GROUP) 889))) (eng (ss/corestate-eng st))
            (req (wire/timed-write (five-notes 1 1 "a") 1000)) (free (fx/c-call st req))
            (st5 (fx/flush fx/c-call (car free) 2)) (rewrite (wire/timed-write (five-notes 2 1 "b") 2000))
+           (free-rw (fx/c-call st5 rewrite))
            (full (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
       (if (null eng) nil
-        (let ((at-left (lambda ((from core/CoreState) (r wire/Request) (left i64)) -> pr/Msg
-                         (let ((e (ss/corestate-eng from)))
-                           (if (null e) (error "sync-capacity: no engine")
-                             (cdr (fx/c-call (ss/core-state-with-eng from
-                                               (en/eng-with-sync-bytes e (fx- (sync-cap (en/engine-heap-ledger e)) left))) r)))))))
+        (let* ((grow-sync (fx- (state-sync-bytes (car free)) (state-sync-bytes st)))
+               (grow-eng (stage-eng-need st free))
+               (grow-need (fx+ grow-sync grow-eng))
+               (rw-sync (fx- (state-sync-bytes (car free-rw)) (state-sync-bytes st5)))
+               (rw-eng (stage-eng-need st5 free-rw))
+               (rw-need (fx+ rw-sync rw-eng))
+               (at-left (lambda ((from core/CoreState) (r wire/Request) (left i64)) -> pr/Msg
+                          (cdr (fx/c-call (with-left from left) r))))
+               (del-cost (fx- (state-heap-used (car (fx/c-call st5 (wire/timed-write (vec (wire/note-delete 1)) 2000))))
+                              (state-heap-used st5)))
+               (grow-room (least-room st req 0 (fx* 4 grow-need)))
+               (tight (fx/c-call (with-left st grow-room) req)))
           (and (fx/check-ok "growing synced write with room" (cdr free))
-               (fx/chk "five rows charge exactly 15290 sync bytes" (fx= (state-sync-bytes (car free)) 15290))
-               (fx/check-ok "growing synced write that exactly fits" (at-left st req 17793))
-               (fx/check-status "growing synced write one byte short" (at-left st req 17792) full)
-               (fx/check-status "growing synced write one register byte short" (at-left st req 15289) full)
-               (fx/check-status "rewrite whose copies exactly fill the limit" (at-left st5 rewrite 12445) full)
-               (fx/check-ok "rewrite whose copies are one byte over the limit" (at-left st5 rewrite 12444)))))))
+               (fx/check-ok "rewrite synced write with room" (cdr free-rw))
+               (fx/chk "growing write charges copy overhead" (fx> grow-sync (fx* 5 2048)))
+               (fx/chk "rewrite keeps copy overhead without insert charge"
+                       (and (fx> rw-sync (fx* 5 2048)) (fx= rw-sync (fx- grow-sync (fx* 5 128)))))
+               (fx/chk "engine reserves are positive" (and (fx> grow-eng 0) (fx> rw-eng 0)))
+               (fx/chk "deleting a row charges its copies" (fx> del-cost 2048))
+               (fx/chk "growing write leaves room for a delete, and little more"
+                       (and (fx>= grow-room (fx+ grow-need del-cost)) (fx< grow-room (fx+ grow-need (fx* 2 del-cost)))))
+               (fx/check-ok "growing synced write that exactly fits" (cdr tight))
+               (fx/check-status "growing synced write one byte short" (at-left st req (fx- grow-room 1)) full)
+               (fx/chk "full database can be emptied row by row" (drains-p (fx/flush fx/c-call (car tight) 2) 1))
+               (fx/check-status "growing synced write one register byte short" (at-left st req (fx- grow-sync 1)) full)
+               (fx/check-ok "rewrite that exactly fits" (at-left st5 rewrite rw-need))
+               (fx/check-status "rewrite one byte short" (at-left st5 rewrite (fx- rw-need 1)) full)
+               (fx/check-status "rewrite one register byte short" (at-left st5 rewrite (fx- rw-sync 1)) full))))))
 
-  ;; Group 15: Clamped non-growing synced writes preserve exact HeapLedger.sync-bytes on publish (zero ledger bypass).
+  ;; Group 15: Non-growing synced writes retain their full copy charge until publish (monotonic).
   (def test-sync-heap-clamp-accounting () -> bool
     (let* ((a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
            (b "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
@@ -253,18 +302,36 @@
            (p1 (commit p0 (wire/timed-write (five-notes 1 1 s200a) 1000))) (st1 (car p1)) (eng1 (ss/corestate-eng st1)))
       (if (null eng1) nil
         (let* ((cap (sync-cap (en/engine-heap-ledger eng1)))
-               ;; Leave 8 KiB headroom (> open-pk) while 5-row rewrite has ret-b > 11 KiB (> 8 KiB -> clamped!).
-               (base-sb (fx- cap 8192))
-               (st-tight (ss/core-state-with-eng st1 (en/eng-with-sync-bytes eng1 base-sb)))
-               (w2 (fx/c-call st-tight (wire/timed-write (five-notes 2 1 s200b) 2000)))
+               (base1 (state-sync-bytes st1))
+               (ret-same (fx- (state-sync-bytes (car (fx/c-call st1 (wire/timed-write (five-notes 2 1 s200b) 2000)))) base1))
+               (ret-shrink (fx- (state-sync-bytes (car (fx/c-call st1 (wire/timed-write (five-notes 2 1 s195) 2000)))) base1))
+               ;; 8 KiB headroom < ret-same: refused so retained copy is never dropped.
+               (st-low (ss/core-state-with-eng st1 (en/eng-with-sync-bytes eng1 (fx- cap 8192))))
+               (w-low (fx/c-call st-low (wire/timed-write (five-notes 2 1 s200b) 2000)))
+               ;; 20 KiB headroom fits both rewrites but not a growing 5-row insert.
+               (base-sb (fx- cap 20480))
+               (st-fit (ss/core-state-with-eng st1 (en/eng-with-sync-bytes eng1 base-sb)))
+               (w2 (fx/c-call st-fit (wire/timed-write (five-notes 2 1 s200b) 2000)))
+               (sb-pre-same (state-sync-bytes (car w2)))
                (p2 (persist-write w2 (cdr p1))) (sb-after-same (state-sync-bytes (car p2)))
-               ;; 5-row x -5B shrinking rewrite (live-d == -25, ret-b > 11 KiB): drops sync-bytes by exactly 25!
+               ;; 5-row x -5B shrinking rewrite (live-d == -25): drops sync-bytes by 25 on publish.
                (w3 (fx/c-call (car p2) (wire/timed-write (five-notes 2 1 s195) 3000)))
+               (sb-pre-shrink (state-sync-bytes (car w3)))
                (p3 (persist-write w3 (cdr p2))) (sb-after-shrink (state-sync-bytes (car p3)))
                (w4 (fx/c-call (car p3) (wire/timed-write (five-notes 1 6 s200a) 4000))))
-          (and (fx/check-ok "clamped 0-delta synced write succeeds" (cdr w2))
-               (fx/chk "clamped 0-delta synced write retains exact sync-bytes" (fx= sb-after-same base-sb))
-               (fx/check-ok "clamped -25B shrinking synced write succeeds" (cdr w3))
-               (fx/chk "clamped -25B shrinking synced write drops sync-bytes by exactly 25" (fx= sb-after-shrink (fx- base-sb 25)))
+          (and (fx/chk "derived ret-same exceeds copy floor and 8 KiB" (and (fx> ret-same (fx* 5 2048)) (fx> ret-same 8192)))
+               (fx/chk "derived ret-shrink matches -25B delta" (fx= ret-shrink (fx- ret-same 25)))
+               (fx/check-status "sub-ret-b synced write enforces EngAdmitCapacityExceeded"
+                                (cdr w-low) (sc/status-from-eng (en/EngAdmitCapacityExceeded)))
+               (fx/check-ok "0-delta synced write succeeds with full headroom" (cdr w2))
+               (fx/chk "0-delta synced write charges ret-b before publish"
+                       (fx= sb-pre-same (fx+ base-sb ret-same)))
+               (fx/chk "0-delta synced write retains exact sync-bytes after publish"
+                       (fx= sb-after-same base-sb))
+               (fx/check-ok "-25B shrinking synced write succeeds with full headroom" (cdr w3))
+               (fx/chk "-25B shrinking synced write charges ret-b before publish"
+                       (fx= sb-pre-shrink (fx+ base-sb ret-shrink)))
+               (fx/chk "-25B shrinking synced write drops sync-bytes by 25 after publish"
+                       (fx= sb-after-shrink (fx- base-sb 25)))
                (fx/check-status "subsequent growing synced write still enforces EngAdmitCapacityExceeded"
                                 (cdr w4) (sc/status-from-eng (en/EngAdmitCapacityExceeded)))))))))
