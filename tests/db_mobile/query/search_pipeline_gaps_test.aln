@@ -1,0 +1,349 @@
+;;; Surviving single-site faults across the search pipeline of AlienDB Mobile.
+;;; Each group pins faults that survive all covering search suites at -O2, pairing
+;;; every refusal with its exact valid control. Pure (--caps none --strict-types).
+;;; Nonzero result identifies the first failing group (1..9).
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.search_norm :as sn)
+(import db_mobile.search_util :as su)
+(import db_mobile.search :as sr)
+(import db_mobile.search_seg :as ss)
+(import db_mobile.hybrid_search :as h)
+
+;; Extract SearchErr code (0 when Ok).
+(def- (serr-code a) ((r (res/Result a sr/SearchErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (sr/search-err-code e))))
+
+;; Extract SearchSegErr code (0 when Ok).
+(def- (segr-code a) ((r (res/Result a ss/SearchSegErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (ss/search-seg-err-code e))))
+
+;; One-field SearchDef (column 1, weight w, no rank column).
+(def- sd1 ((w f64)) -> sr/SearchDef
+  (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 1 w)) (sr/make-staticrankspec nil 0 nil)))
+
+;; Row (pk, text).
+(def- row1 ((pk i64) (t str)) -> (vec dbt/DbVal)
+  (vec (dbt/DbInt pk) (dbt/DbText t)))
+
+;; Unwrap a Result that must succeed (fixture setup only).
+(def- (must-ok a) ((what str) (r (res/Result a sr/SearchErr))) -> a
+  (match r ((res/Ok x) x) ((res/Err _) (error what))))
+
+;; Put one doc into idx, failing the fixture on refusal.
+(def- put1 ((idx sr/SearchIndex) (pk i64) (t str)) -> sr/SearchIndex
+  (must-ok "put1" (sr/search-put idx pk (row1 pk t) nil)))
+
+;; Accumulate docs into idx in order.
+(def- (mk-idx-loop a) ((rows (list (pair i64 str))) (idx sr/SearchIndex)) -> sr/SearchIndex
+  (if (null rows) idx (mk-idx-loop (cdr rows) (put1 idx (car (car rows)) (cdr (car rows))))))
+
+;; Fresh index with docs (pk . text) in the given order.
+(def- (mk-idx a) ((rows (list (pair i64 str)))) -> sr/SearchIndex
+  (mk-idx-loop rows (must-ok "new" (sr/search-index-new (sd1 1.0)))))
+
+;; Group 1: search_norm leading-space ends-with-sep, tab separator twin, and exact error text.
+(def- g1 () -> bool
+  (let* ((lead (sn/tokenize-query " a"))
+         (ok-q (sn/tokenize-query "a"))
+         (tab (sn/tokenize-query "a\tb"))
+         (tab-sp (sn/tokenize-query "a b")))
+    (and ;; Leading space before a token does not set ends-with-sep.
+         (match lead
+           ((res/Ok q) (and (fx= (len (sn/tokenizedquery-tokens q)) 1)
+                            (equal (sn/searchtoken-text (car (sn/tokenizedquery-tokens q))) "a")
+                            (equal (sn/tokenizedquery-ends-with-sep q) nil)))
+           ((res/Err _) nil))
+         ;; Valid control without leading space.
+         (match ok-q
+           ((res/Ok q) (and (fx= (len (sn/tokenizedquery-tokens q)) 1)
+                            (equal (sn/searchtoken-text (car (sn/tokenizedquery-tokens q))) "a")
+                            (equal (sn/tokenizedquery-ends-with-sep q) nil)))
+           ((res/Err _) nil))
+         ;; Tab splits exactly like space: same-tokenizer twin, only the separator byte differs.
+         (match tab
+           ((res/Ok q)
+            (let ((toks (sn/tokenizedquery-tokens q)))
+              (and (fx= (len toks) 2)
+                   (equal (sn/searchtoken-text (car toks)) "a")
+                   (equal (sn/searchtoken-text (car (cdr toks))) "b")
+                   (equal (sn/tokenizedquery-ends-with-sep q) nil))))
+           ((res/Err _) nil))
+         (match tab-sp
+           ((res/Ok q)
+            (let ((toks (sn/tokenizedquery-tokens q)))
+              (and (fx= (len toks) 2)
+                   (equal (sn/searchtoken-text (car toks)) "a")
+                   (equal (sn/searchtoken-text (car (cdr toks))) "b")
+                   (equal (sn/tokenizedquery-ends-with-sep q) nil))))
+           ((res/Err _) nil))
+         ;; Exact NormErr messages.
+         (equal (sn/norm-err-msg (sn/NormBadUtf8)) "adms: invalid UTF-8 input")
+         (equal (sn/norm-err-msg (sn/NormBadArg)) "adms: invalid search scoring argument"))))
+
+;; Group 2: search_util byte-width, 5-byte varint seam, and remove-all list ops.
+;; Note: uvarint-hdr-len 16384, prefix-cps 0/-1, popcount32, take-i64 0, and utf8-cp-bytes 240
+;; are excluded because covering search suites already catch them.
+(def- g2 () -> bool
+  (and ;; Byte-length classifier seams at 128 and 224, each with its neighbor control.
+       ;; Valid lead bytes are 0x00..0x7F (1), 0xC2..0xDF (2), 0xE0..0xEF (3), 0xF0..0xF4 (4).
+       ;; Probe 127 (last 1-byte lead) then 128 (0x80 continuation, outside valid leads)
+       ;; to pin the internal <128 threshold (M12); 194/223 pin valid 2-byte leads,
+       ;; 224 (0xE0, first 3-byte lead) pins the <224 threshold (M13).
+       (fx= (su/utf8-cp-bytes 127) 1) (fx= (su/utf8-cp-bytes 128) 2)
+       (fx= (su/utf8-cp-bytes 194) 2) (fx= (su/utf8-cp-bytes 223) 2)
+       (fx= (su/utf8-cp-bytes 224) 3)
+       ;; 4-to-5-byte varint header length seam.
+       (fx= (su/uvarint-hdr-len 268435455) 4) (fx= (su/uvarint-hdr-len 268435456) 5)
+       ;; Remove every occurrence, not just the first.
+       (equal (su/rem-i64 (list 3 1 3 2 3) 3 nil) (list 1 2))
+       (equal (su/rem-i64 (list 1 2) 9 nil) (list 1 2))
+       (null (su/rem-i64 (list 3 3) 3 nil))
+       (equal (su/rem-str (list "b" "a" "b") "b" nil) (list "a"))
+       (equal (su/rem-str (list "a" "b") "a" nil) (list "b"))))
+
+;; Group 3: search_util range sums, cache accounting, finiteness, prefix/top200 maps, averages, k56, and cap growth.
+;; Note: lookup-seg-range default and read-uv padded-zero are excluded (already caught elsewhere).
+(def- g3 () -> bool
+  (let* ((inf-val (f64/ 1.0 0.0)) (ninf-val (f64/ -1.0 0.0)) (nan-val (f64/ 0.0 0.0))
+         (av0 (su/build-avglens (vec 10 20) 0 0 2 (vec-make 2 0.0)))
+         (av2 (su/build-avglens (vec 10 20) 2 0 2 (vec-make 2 0.0)))
+         (sv0 (su/sums-to-avgs (vec 10 20) 0 0 2 (f64-vec-make 2 0.0)))
+         (sv2 (su/sums-to-avgs (vec 10 20) 2 0 2 (f64-vec-make 2 0.0)))
+         (pm (map "a" (list 5)))
+         (added (su/add-pref-ord pm "a" 4))
+         (tmap (map "a" (list 2 1)))
+         (cmap (map "a" 2)))
+    (and ;; Inverted ranges count zero; initial accumulator preserved.
+         (fx= (su/sum-range-terms (list (cons 1 (cons 3 2))) 0) 0)
+         (fx= (su/sum-range-terms (list (cons 1 (cons 2 5))) 0) 3)
+         (fx= (su/sum-range-terms (list (cons 1 (cons 2 5)) (cons 2 (cons 0 0)) (cons 3 (cons 4 4))) 0) 3)
+         (fx= (su/sum-range-terms (list (cons 1 (cons 2 5)) (cons 2 (cons 3 6))) 0) 6)
+         (fx= (su/sum-range-terms nil 7) 7)
+         ;; Exact cache byte accounting base header.
+         (fx= (su/cache-est-bytes (list "ab") "c" 3 (list (cons 7 (cons 0 2))) (list "de")) 397)
+         (fx= (su/cache-est-bytes nil "" 0 nil nil) 152)
+         ;; Finiteness rejects both infinities and NaN, accepts finite extremes.
+         (not (su/f64-finite-p inf-val)) (not (su/f64-finite-p ninf-val))
+         (not (su/f64-finite-p nan-val))
+         (su/f64-finite-p 0.0) (su/f64-finite-p -3.5) (su/f64-finite-p 1.0e308)
+         ;; Pref ord insertion whole-map compares: nil adds nothing, new ord prepends, head dup is identity.
+         (equal (su/add-pref-ord pm nil 3) pm)
+         (not (has (su/add-pref-ord pm nil 3) ""))
+         (equal added (map "a" (list 4 5)))
+         (equal (su/add-pref-ord pm "a" 5) pm)
+         ;; Top200 insert whole-map compares: at-cap is identity, below-cap grows, head dup is identity.
+         (bind (gtm gcm) (su/add-top200-one tmap cmap "a" 3 2)
+           (bind (htm hcm) (su/add-top200-one tmap cmap "a" 3 3)
+             (bind (dtm dcm) (su/add-top200-one (map "a" (list 5)) (map "a" 1) "a" 5 10)
+               (and (equal gtm tmap) (equal gcm cmap)
+                    (equal htm (map "a" (list 3 2 1))) (equal hcm (map "a" 3))
+                    (equal dtm (map "a" (list 5))) (equal dcm (map "a" 1))))))
+         ;; Exact pref12 byte upper bound header stride.
+         (fx= (su/seg-pref12-bytes-upper (list "a") (map "a" (list 1 2)) (map "a" (list 3)) 0) 43)
+         (fx= (su/seg-pref12-bytes-upper nil (map) (map) 0) 0)
+         ;; Empty live set averages to zero on both paths.
+         (f64= (vec-ref av0 0) 0.0) (f64= (vec-ref av0 1) 0.0)
+         (f64= (vec-ref av2 0) 5.0) (f64= (vec-ref av2 1) 10.0)
+         (f64= (f64-vec-ref sv0 0) 0.0) (f64= (f64-vec-ref sv0 1) 0.0)
+         (f64= (f64-vec-ref sv2 0) 5.0) (f64= (f64-vec-ref sv2 1) 10.0)
+         ;; 9-byte ASCII run has no 56-bit key; short run packs "abc" exactly.
+         (bind (hend hk) (su/scan-tok-k56 "abcdefghi" 0 9)
+           (bind (send sk) (su/scan-tok-k56 "abc def" 0 7)
+             (and (fx= hend 9) (fx= hk 0) (fx= send 3) (fx= sk 6513249))))
+         ;; Capacity grows only past the end; nonzero fixtures prove the copy preserves values.
+         (fx= (i64-vec-len (su/ensure-i64-cap! (i64-vec-make 4 11) 3)) 4)
+         (fx= (i64-vec-ref (su/ensure-i64-cap! (i64-vec-make 4 11) 3) 0) 11)
+         (fx= (i64-vec-len (su/ensure-i64-cap! (i64-vec-make 4 23) 4)) 8)
+         (fx= (i64-vec-ref (su/ensure-i64-cap! (i64-vec-make 4 23) 4) 0) 23)
+         (fx= (i64-vec-ref (su/ensure-i64-cap! (i64-vec-make 4 23) 4) 4) 0)
+         (fx= (vec-len (su/ensure-tvec-cap! (vec-make 4 "aa") 3)) 4)
+         (equal (vec-ref (su/ensure-tvec-cap! (vec-make 4 "aa") 3) 0) "aa")
+         (fx= (vec-len (su/ensure-tvec-cap! (vec-make 4 "bb") 4)) 8)
+         (equal (vec-ref (su/ensure-tvec-cap! (vec-make 4 "bb") 4) 0) "bb")
+         (equal (vec-ref (su/ensure-tvec-cap! (vec-make 4 "bb") 4) 4) ""))))
+
+;; Group 4: search negative weight refusal and exact SearchErr messages.
+;; Note: duplicate field, weight > 1000.0, and SearchErr codes are excluded (already caught by search_test).
+(def- g4 () -> bool
+  (let ((neg-bad (sr/search-def-valid-p (sd1 -0.5)))
+        (zero-ok (sr/search-def-valid-p (sd1 0.0))))
+    (and ;; Negative weight refused beside valid zero weight.
+         (not neg-bad) zero-ok
+         ;; Exact error messages for all 5 SearchErr variants.
+         (equal (sr/search-err-msg (sr/SearchBadArg)) "admsrc: invalid search argument")
+         (equal (sr/search-err-msg (sr/SearchBadUtf8)) "admsrc: invalid UTF-8 input")
+         (equal (sr/search-err-msg (sr/SearchBadDef)) "admsrc: invalid search definition")
+         (equal (sr/search-err-msg (sr/SearchIndexUnavailable)) "admsrc: index-unavailable")
+         (equal (sr/search-err-msg (sr/SearchDeltaLimit)) "admsrc: maintenance-required (search delta limit)"))))
+
+;; Group 5: search-index-new initial gen and from-segs lower-bound gen check.
+;; Note: next-seg-id == 1 and max-id + 1 bounds are excluded (already caught elsewhere).
+(def- g5 () -> bool
+  (let* ((idx (must-ok "new" (sr/search-index-new (sd1 1.0))))
+         (sd (sd1 1.0)))
+    (and ;; Initial gen starts at 1.
+         (fx= (sr/search-index-gen idx) 1)
+         ;; from-segs accepts gen == 1 and refuses gen == 0.
+         (fx= (serr-code (sr/search-index-from-segs sd t 1 1 nil)) 0)
+         (fx= (serr-code (sr/search-index-from-segs sd t 0 1 nil)) 1))))
+
+;; Collect hit primary keys in order.
+(def- hit-pks ((hits (list sr/SearchHit))) -> (list i64)
+  (hit-pks-loop hits nil))
+
+;; Tail-recursive accumulator for hit primary keys.
+(def- hit-pks-loop ((hits (list sr/SearchHit)) (acc (list i64))) -> (list i64)
+  (if (null hits) (reverse acc) (hit-pks-loop (cdr hits) (cons (sr/searchhit-pk (car hits)) acc))))
+
+;; Short row flushes to has-rank nil + rank-val 0; full row twin flushes to t + 5.
+(def- rank-missing-ok-p ((missing sr/SearchIndex) (full sr/SearchIndex)) -> bool
+  (let* ((fm (sr/search-flush-delta missing))
+         (ff (sr/search-flush-delta full))
+         (dm (vec-ref (sr/searchseg-docs (car (sr/search-index-segs fm))) 0))
+         (df (vec-ref (sr/searchseg-docs (car (sr/search-index-segs ff))) 0)))
+    (and (equal (sr/docentry-has-rank dm) nil)
+         (fx= (sr/docentry-rank-val dm) 0)
+         (equal (sr/docentry-has-rank df) t)
+         (fx= (sr/docentry-rank-val df) 5))))
+
+;; Short row reads its missing field as NULL: gamma, phantomzz, missing and a
+;; all miss, while the full column-3 row twin hits gamma at pk 7. The absent
+;; column 3 also contributes zero field length, zero norms and zero flushed
+;; terms/postings (M59: row-val must return DbNull, never a sentinel text).
+(def- text-missing-ok-p ((missing sr/SearchIndex) (full sr/SearchIndex)) -> bool
+  (let* ((fm (sr/search-flush-delta missing)) (ff (sr/search-flush-delta full))
+         (segm (car (sr/search-index-segs fm))) (segf (car (sr/search-index-segs ff)))
+         (dm (vec-ref (sr/searchseg-docs segm) 0)) (df (vec-ref (sr/searchseg-docs segf) 0)))
+    (and ;; Zero field length in the delta and zero norms after flush; full twin is 1.
+         (fx= (vec-ref (sr/search-index-field-len-sums missing) 0) 0)
+         (fx= (vec-ref (sr/search-index-field-len-sums full) 0) 1)
+         (fx= (vec-ref (sr/docentry-norm-bytes dm) 0) 0)
+         (fx= (sr/docentry-decoded-sum dm) 0)
+         (fx= (vec-ref (sr/docentry-norm-bytes df) 0) 1)
+         (fx= (sr/docentry-decoded-sum df) 1)
+         ;; Zero flushed terms/postings/doc-terms/pref12 for the short row; full row has gamma.
+         (fx= (vec-len (sr/searchseg-terms segm)) 0)
+         (fx= (vec-len (sr/searchseg-postings segm)) 0)
+         (null (vec-ref (sr/searchseg-doc-terms segm) 0))
+         (equal (sr/searchseg-pref12-postings segm) (map))
+         (equal (sr/searchseg-terms segf) (vec "gamma"))
+         (fx= (vec-len (sr/searchseg-postings segf)) 1)
+         (equal (vec-ref (sr/searchseg-doc-terms segf) 0) (list "gamma"))
+         (has (sr/searchseg-pref12-postings segf) "g")
+         ;; Queries: every sentinel text misses on the short row and on the full row.
+         (match (sr/search-query missing "gamma" (sr/make-searchopts 10 nil 1) nil)
+           ((res/Ok r) (null (sr/searchqueryresult-hits r)))
+           ((res/Err _) nil))
+         (match (sr/search-query missing "phantomzz" (sr/make-searchopts 10 nil 1) nil)
+           ((res/Ok r) (null (sr/searchqueryresult-hits r)))
+           ((res/Err _) nil))
+         (match (sr/search-query missing "missing" (sr/make-searchopts 10 nil 1) nil)
+           ((res/Ok r) (null (sr/searchqueryresult-hits r)))
+           ((res/Err _) nil))
+         (match (sr/search-query missing "a" (sr/make-searchopts 10 nil 1) nil)
+           ((res/Ok r) (null (sr/searchqueryresult-hits r)))
+           ((res/Err _) nil))
+         (match (sr/search-query full "gamma" (sr/make-searchopts 10 nil 1) nil)
+           ((res/Ok r) (equal (hit-pks (sr/searchqueryresult-hits r)) (list 7)))
+           ((res/Err _) nil))
+         (match (sr/search-query full "phantomzz" (sr/make-searchopts 10 nil 1) nil)
+           ((res/Ok r) (null (sr/searchqueryresult-hits r)))
+           ((res/Err _) nil))
+         (match (sr/search-query full "missing" (sr/make-searchopts 10 nil 1) nil)
+           ((res/Ok r) (null (sr/searchqueryresult-hits r)))
+           ((res/Err _) nil)))))
+
+;; Group 6: search query error precedence (unavailable before bad-k) and short-row rank/field twins.
+(def- g6 () -> bool
+  (let* ((idx (mk-idx (list (cons 1 "alpha") (cons 2 "beta"))))
+         (unavail (sr/search-mark-unavailable idx))
+         (sd-rk (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 1 1.0))
+                 (sr/make-staticrankspec t 2 nil)))
+         (sd-col (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 3 1.0))
+                 (sr/make-staticrankspec nil 0 nil)))
+         (short-row (vec (dbt/DbInt 7) (dbt/DbText "gamma")))
+         (full-rk-row (vec (dbt/DbInt 8) (dbt/DbText "delta") (dbt/DbInt 5)))
+         (full-col-row (vec (dbt/DbInt 7) (dbt/DbText "x") (dbt/DbInt 0) (dbt/DbText "gamma")))
+         (i-rk-missing (must-ok "rk-missing"
+                         (sr/search-put (must-ok "new-rk-m" (sr/search-index-new sd-rk)) 7 short-row nil)))
+         (i-rk-full (must-ok "rk-full"
+                      (sr/search-put (must-ok "new-rk-f" (sr/search-index-new sd-rk)) 8 full-rk-row nil)))
+         (i-col-missing (must-ok "col-missing"
+                          (sr/search-put (must-ok "new-col-m" (sr/search-index-new sd-col)) 7 short-row nil)))
+         (i-col-full (must-ok "col-full"
+                       (sr/search-put (must-ok "new-col-f" (sr/search-index-new sd-col)) 7 full-col-row nil))))
+    (and ;; Unavailable refusal outranks bad-k refusal; live bad-k control returns code 1.
+         (fx= (serr-code (sr/search-query unavail "alpha" (sr/make-searchopts 0 nil 1) nil)) 4)
+         (fx= (serr-code (sr/search-query idx "alpha" (sr/make-searchopts 0 nil 1) nil)) 1)
+         (fx= (serr-code (sr/search-matches unavail "alpha" 0 nil)) 4)
+         (fx= (serr-code (sr/search-matches idx "alpha" 0 nil)) 1)
+         ;; Flushed short rows keep missing rank and missing field twins apart.
+         (rank-missing-ok-p i-rk-missing i-rk-full)
+         (text-missing-ok-p i-col-missing i-col-full))))
+
+;; Group 7: search_seg and search_del seg-id 0 refusal beside valid seg-id 1 control.
+;; Note: ADMF/ADMD header constants are excluded (already caught by covering suites).
+(def- g7 () -> bool
+  (let* ((de (sr/make-docentry 1 nil 0 (vec 1) 1))
+         (post (sr/make-posting 0 1 (vec 1)))
+         (seg0 (sr/make-searchseg 0 (vec de) (vec (list "ab")) (map 1 0) (vec "ab")
+                 (vec (vec post)) (map "a" (list 0) "ab" (list 0))
+                 (map "a" (list 0) "ab" (list 0)) (map) (map)))
+         (seg1 (sr/make-searchseg 1 (vec de) (vec (list "ab")) (map 1 0) (vec "ab")
+                 (vec (vec post)) (map "a" (list 0) "ab" (list 0))
+                 (map "a" (list 0) "ab" (list 0)) (map) (map))))
+    (and ;; seg-id 0 rejected and seg-id 1 accepted on both encoders.
+         (fx= (segr-code (ss/search-seg-encode (sd1 1.0) seg0)) 1)
+         (fx= (segr-code (ss/search-seg-encode (sd1 1.0) seg1)) 0)
+         (fx= (segr-code (ss/search-del-encode (sd1 1.0) seg0)) 11)
+         (fx= (segr-code (ss/search-del-encode (sd1 1.0) seg1)) 0))))
+
+;; Group 8: search_seg materialize seg-id mismatch refusal beside matching control.
+;; Note: 1-char deletion term, delta-carrying encode refusal, and list-bytes are excluded (already caught).
+(def- g8 () -> bool
+  (let* ((idx (mk-idx (list (cons 1 "ab") (cons 2 "ab"))))
+         (flushed (sr/search-flush-delta idx))
+         (seg (car (sr/search-index-segs flushed))))
+    (match (ss/search-seg-encode (sd1 1.0) seg)
+      ((res/Ok raw)
+       (match (ss/search-seg-open raw)
+         ((res/Ok v) (and (fx= (segr-code (ss/search-seg-materialize v (ss/search-seg-view-seg-id v) nil)) 0)
+                          (fx= (segr-code (ss/search-seg-materialize v (fx+ (ss/search-seg-view-seg-id v) 1) nil)) 1)))
+         ((res/Err _) nil)))
+      ((res/Err _) nil))))
+
+;; Check that a non-nil HybridPage matches expected display hits.
+(def- (page-hits-eq a) ((page (? (h/HybridPage a))) (want (list (h/HybridHit a)))) -> bool
+  (and (not (null page)) (equal (h/hybridpage-hits page) want)))
+
+;; Check that a non-nil HybridPage matches expected hydration hits.
+(def- (page-hyd-eq a) ((page (? (h/HybridPage a))) (want (list (h/HybridHit a)))) -> bool
+  (and (not (null page)) (equal (h/hybridpage-hydrate page) want)))
+
+;; Group 9: hybrid-merge stale ticket refusal even with empty remote rows.
+;; Note: cursor fencing and limit-0 hydration are excluded (already caught by hybrid_search_test).
+(def- g9 () -> bool
+  (let* ((q (h/make-hybridquery 7 "fir" "notes" 0))
+         (stale (h/make-hybridquery 8 "fir" "notes" 0))
+         (row (h/make-hybridhit "x" 1 nil))
+         (page (h/hybrid-merge q q nil nil 0)))
+    (and ;; Stale ticket refuses even with no remote rows and limit 0; current returns empty page.
+         (null (h/hybrid-merge q stale nil nil 0))
+         (null (h/hybrid-merge q stale nil (list row) 0))
+         (not (null page)) (page-hits-eq page nil) (page-hyd-eq page nil))))
+
+;; Return 0 when all groups pass, else 1-based failing group index.
+(def main () -> i64
+  (cond
+    ((not (g1)) 1)
+    ((not (g2)) 2)
+    ((not (g3)) 3)
+    ((not (g4)) 4)
+    ((not (g5)) 5)
+    ((not (g6)) 6)
+    ((not (g7)) 7)
+    ((not (g8)) 8)
+    ((not (g9)) 9)
+    (t 0)))
