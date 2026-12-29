@@ -3,6 +3,7 @@
 ;;; tests/audio_rt/compiler/c_header_layout_test.aln. CC selects the compiler. Without it, both GCC and Clang are checked.
 
 (import bridges.c_header_layout :as layout)
+(import compiler.c_header_layout_parse :as chl-p)
 (import audio_rt_host_helpers :as chl-host)
 (import sh :as chl-sh)
 (import str :as chl-str)
@@ -130,6 +131,35 @@
               "malformed integer C macro SIZE = 040u")
   (chl-reject (xa-try (lambda () (layout/macro-value (map "SIZE" "32uul") "SIZE")))
               "malformed integer C macro SIZE = 32uul"))
+
+;; Pin the integer accessor independently and require the missing-name diagnostic.
+(def- chl-test-accessors () -> bool !try
+  (chl-assert-equal "define-int zero" (layout/define-int (map "N" "0u") "N") 0)
+  (chl-assert-equal "define-int hex" (layout/define-int (map "N" "0x2aUL") "N") 42)
+  (chl-reject (xa-try (lambda () (layout/macro-value (map) "MISSING"))) "missing C macro MISSING")
+  (chl-assert-equal "protected compile argv"
+    (layout/compile-argv "cc" "-source.c" "@output.o" '("-std=c11" "-DVALUE=7"))
+    '("cc" "-std=c11" "-DVALUE=7" "-g" "-c" "./-source.c" "-o" "./@output.o"))
+  (chl-assert-equal "absolute compile argv"
+    (layout/compile-argv "cc" "/input.c" "/output.o" nil)
+    '("cc" "-g" "-c" "/input.c" "-o" "/output.o")))
+
+;; Real compilers cannot emit duplicate offsets or depth gaps; reject malformed readelf rows directly.
+(def- chl-test-die-errors () -> bool !try
+  (chl-reject (xa-try (lambda ()
+    (chl-p/chl-dies '("<0><a>: Abbrev Number: 1 (DW_TAG_compile_unit)"
+                     "<1><b>: Abbrev Number: 1 (DW_TAG_base_type)"
+                     "<1><b>: Abbrev Number: 1 (DW_TAG_base_type)"
+                     "<1><c>: Abbrev Number: 0") 0 (map) nil)))
+    "duplicate DWARF DIE offset: b")
+  (chl-reject (xa-try (lambda ()
+    (chl-p/chl-dies '("<0><a>: Abbrev Number: 1 (DW_TAG_compile_unit)"
+                     "<2><b>: Abbrev Number: 1 (DW_TAG_base_type)") 0 (map) nil)))
+    "invalid DWARF DIE depth:")
+  (let ((dies (map "a" (chl-p/make-chl-die "DW_TAG_compile_unit"
+                        (map "DW_AT_producer" "unknown C producer") nil))))
+    (chl-reject (xa-try (lambda () (chl-p/chl-producer '("a") dies "")))
+                "unrecognized DWARF compiler: unknown C producer")))
 
 ;; Reject incorrect pins on a real record and distinguish missing names from mismatches.
 (def- chl-check-wrong-audio-pins (ca) -> bool !try
@@ -358,6 +388,33 @@
     (chl-assert-equal "alignment of an aligned union"
                       (layout/type-alignment cc obj nil (cat "union __attribute__((aligned(64))) " body)) 64)))
 
+;; Pin explicit alignment and declaration assertions on a small compiled header, including both probe rows.
+(def- chl-check-declarations ((cc str) (dir str)) -> bool (!exec !fs !try)
+  (let* ((header (chl-sh/path-join dir "declarations.h"))
+         (_ (write-file header
+              (cat "enum choice { PICK_ZERO = 0, PICK_SEVEN = 7 };\n"
+                   "struct __attribute__((aligned(32))) aligned_record { int value; };\n"
+                   "struct aligned_record record; enum choice selected;\n"
+                   "int first(int); double second(float);\n"
+                   "int (*callback)(int);\n")))
+         (obj (chl-sh/path-join dir "declarations.o"))
+         (_ (layout/compile-object cc header obj '("-x" "c" "-fno-eliminate-unused-debug-types")))
+         (object (layout/read-layouts obj))
+         (probe (layout/probe-declarations cc (chl-sh/path-join dir "probe.o")
+                   (list "-include" header) '("first" "second"))))
+    (chl-assert-equal "explicit record alignment"
+                      (layout/struct-alignment (layout/record-layout object "aligned_record")) 32)
+    (layout/assert-struct-size object "aligned_record" 32)
+    (layout/assert-enumerator object "choice" "PICK_ZERO" 0)
+    (layout/assert-enumerator object "choice" "PICK_SEVEN" 7)
+    (chl-reject (xa-try (lambda () (layout/assert-enumerator object "choice" "PICK_SEVEN" 6)))
+                "value of PICK_SEVEN expected 6, got 7")
+    (layout/assert-variable-type object "callback" "int (*)(int)")
+    (chl-reject (xa-try (lambda () (layout/assert-variable-type object "callback" "void *")))
+                "type of callback expected void *, got int (*)(int)")
+    (layout/assert-variable-type probe "abi_probe_first" "int (*)(int)")
+    (layout/assert-variable-type probe "abi_probe_second" "double (*)(float)")))
+
 ;; Pin real audio records, including a nested callback and an array of inline structs.
 (def- chl-check-audio ((cc str) (root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (chl-generate-headers root dir
@@ -399,6 +456,7 @@
     (chl-check-scopes cc dir)
     (chl-check-ambiguous cc dir)
     (chl-check-alignment cc dir)
+    (chl-check-declarations cc dir)
     (print (cat "c_header_layout self-test (" producer "): ALL PASSED"))
     0))
 
@@ -413,7 +471,7 @@
     (if (null path) (progn (print (cat "[SKIP] c_header_layout (" name "): " name " not found")) nil) (list path))))
 
 ;; Run the assertions under each compiler, isolating all generated files.
-(def- chl-check-each ((compilers (list str)) (root str)) -> i64 (!io !exec !fs-ro !actors !try)
+(def- chl-check-each ((compilers (list str)) (root str)) -> i64 (!io !fs !exec !fs-ro !actors !try)
   (if (null compilers) 0
     (progn
       (chl-sh/with-temp-dir "c-header-layout"
@@ -421,18 +479,20 @@
       (chl-check-each (cdr compilers) root))))
 
 ;; Check the macro and signed-constant parsers once, then everything else per compiler.
-(def- chl-check-suite () -> i64 (!io !exec !fs-ro !actors !try)
+(def- chl-check-suite () -> i64 (!io !fs !exec !fs-ro !actors !try)
   (let ((compilers (chl-compilers)))
     (cond
       ((null compilers) (print "[SKIP] c_header_layout: no C compiler found") 0)
       ((null (chl-sh/which "readelf")) (print "[SKIP] c_header_layout: readelf not found") 0)
       (t
        (chl-test-macros)
+       (chl-test-accessors)
+       (chl-test-die-errors)
        (chl-test-signed-constants)
        (chl-check-each compilers (chl-host/repo-root))))))
 
 ;; Re-read the compiled fixture in a child process with a different message locale.
-(def xa-cli-main () -> i64 (!io !exec !fs-ro !actors !try)
+(def xa-cli-main () -> i64 (!io !fs !exec !fs-ro !actors !try)
   (let ((args (cdr (sys-argv))))
     (if (and (fx= (len args) 2) (equal (car args) "--locale-check"))
       (let ((aa (layout/read-layouts (cadr args))))
