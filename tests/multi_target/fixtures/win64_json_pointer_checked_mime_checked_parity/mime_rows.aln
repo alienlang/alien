@@ -1,0 +1,120 @@
+(import mime_checked :as mc)
+(import observe :as obs)
+
+;; Inspect both validation paths and the entire caller-owned metadata buffer.
+(def- mime ((tag str) (wire str) (cap-delta i64) (params i64) (value i64) (meta-size i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "\r\n")))
+         (sp (len lead)) (ep (fx+ sp (len wire))) (cap (fx+ (len wire) cap-delta))
+         ((meta !i64-vec) (i64-vec-make meta-size 709))
+         (check (mc/mime-validate-check src sp ep cap params value meta))
+         ((got !i64-vec) (mc/mime-validate-into src sp ep cap params value meta)))
+    (print (cat tag "=" (str check) ":" (str (mc/mime-meta-rc got)) (obs/slots got 0 "")))))
+
+;; Use a different parameter name at each position to avoid duplicate names.
+(def- many-params ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (many-params (fx+ i 1) n (strbuf-push-str! out (cat "; p" (str i) "=Z")))))
+
+;; Change one budget while preserving the wire and the other bounds.
+(def- limits () -> nil !io
+  (mime "bytes-extra" "T/x; a=CD; b=Q" 1 5 9 14)
+  (mime "bytes-exact" "T/x; a=CD; b=Q" 0 5 9 14)
+  (mime "bytes-over" "T/x; a=CD; b=Q" -1 5 9 14)
+  (mime "params-extra" "T/x; a=CD; b=Q" 4 3 9 14)
+  (mime "params-exact" "T/x; a=CD; b=Q" 4 2 9 14)
+  (mime "params-over" "T/x; a=CD; b=Q" 4 1 9 14)
+  (mime "params-zero" "T/x" 4 0 9 14)
+  (mime "params-negative" "T/x" 4 -1 9 14)
+  (mime "params-64" "T/x" 4 64 9 14)
+  (mime "params-65" "T/x" 4 65 9 14)
+  (mime "many-exact" (many-params 0 64 (strbuf-push-str! (strbuf-new 0) "T/x")) 3 64 7 14)
+  (mime "many-over" (many-params 0 64 (strbuf-push-str! (strbuf-new 0) "T/x")) 3 63 7 14)
+  (mime "value-exact" "T/x; a=CD; b=Q" 4 5 2 14)
+  (mime "value-over" "T/x; a=CD; b=Q" 4 5 1 14)
+  (mime "quote-extra" "T/x; a=\"abc\"" 4 5 4 14)
+  (mime "quote-exact" "T/x; a=\"abc\"" 4 5 3 14)
+  (mime "quote-over" "T/x; a=\"abc\"" 4 5 2 14)
+  (mime "quote-escape-exact" "T/x; a=\"a\\b\"" 4 5 3 14)
+  (mime "quote-escape-over" "T/x; a=\"a\\b\"" 4 5 2 14)
+  (mime "quote-pair-tail-exact" "T/x; a=\"a\\bC\"" 4 5 4 14)
+  (mime "quote-pair-tail-over" "T/x; a=\"a\\bC\"" 4 5 3 14)
+  (mime "empty-quote" "T/x; a=\"\"" 4 5 0 14)
+  (mime "type-exact" (cat (obs/repeat-text "A" 127 (strbuf-new 0)) "/z") 4 5 7 14)
+  (mime "type-over" (cat (obs/repeat-text "A" 128 (strbuf-new 0)) "/z") 4 5 7 14)
+  (mime "subtype-exact" (cat "z/" (obs/repeat-text "b" 127 (strbuf-new 0))) 4 5 7 14)
+  (mime "subtype-over" (cat "z/" (obs/repeat-text "b" 128 (strbuf-new 0))) 4 5 7 14)
+  (mime "name-exact" (cat "a/b; " (obs/repeat-text "C" 127 (strbuf-new 0)) "=q") 4 5 7 14)
+  (mime "name-over" (cat "a/b; " (obs/repeat-text "C" 128 (strbuf-new 0)) "=q") 4 5 7 14)
+  (mime "meta-exact" "a/b; z=Q" 4 5 7 12)
+  (mime "meta-short" "a/b; z=Q" 4 5 7 11))
+
+;; Distinguish grammar refusals and ensure quoted delimiters stay in their value.
+(def- grammar () -> nil !io
+  (mime "mixed-case" "Text/Html \t; ChArSeT=UtF-8; BOUNDARY=\"a;\\\"b\"" 3 5 18 14)
+  (mime "no-special-name" "Text/Html; CHARSEZ=UtF-8; BOUNDARZ=\"abc\"" 3 5 18 14)
+  (mime "unique-name" "a/b; Camel=\"x;y\"; CameLz=D" 3 5 18 14)
+  (mime "duplicate-name" "a/b; Camel=\"x;y\"; CameL=D" 3 5 18 14)
+  (mime "nonempty-type" "z/b" 3 5 18 14)
+  (mime "empty-type" "/b" 3 5 18 14)
+  (mime "missing-slash" "z?b" 3 5 18 14)
+  (mime "empty-subtype" "z/" 3 5 18 14)
+  (mime "separator" "z/b; a=Q" 3 5 18 14)
+  (mime "wrong-separator" "z/b, a=Q" 3 5 18 14)
+  (mime "missing-name" "z/b; =Q" 3 5 18 14)
+  (mime "wrong-equals" "z/b; a:Q" 3 5 18 14)
+  (mime "missing-value" "z/b; a=" 3 5 18 14)
+  (mime "quoted" "z/b; a=\"Q\"" 3 5 18 14)
+  (mime "unclosed-quote" "z/b; a=\"Q" 3 5 18 14)
+  (mime "tab-in-quote" "z/b; a=\"Q\t\"" 3 5 18 14)
+  (mime "control-in-quote" "z/b; a=\"Q\r\"" 3 5 18 14)
+  (mime "tab-after-escape" "z/b; a=\"Q\\\t\"" 3 5 18 14)
+  (mime "control-after-escape" "z/b; a=\"Q\\\r\"" 3 5 18 14)
+  (mime "escape-at-eof" "z/b; a=\"Q\\" 3 5 18 14)
+  (mime "outer-ows" "z/b " 3 5 18 14))
+
+;; Place a distinct value in the status slot to discriminate adjacent reads.
+(def- status ((tag str) (n i64)) -> nil !io
+  (let (((m !i64-vec) (i64-vec-set (i64-vec-make n 631) 9 733)))
+    (print (cat tag "=" (str (mc/mime-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Emit independent source spans separated by bytes that must stay out of the result.
+(def- emit-type ((tag str) (kind str) (subtype str)) -> nil !io
+  (let* ((lead "x?!") (between ";@") (src (obs/input (cat lead kind between subtype "q^")))
+         (ts (len lead)) (te (fx+ ts (len kind))) (ss (fx+ te (len between))) (se (fx+ ss (len subtype)))
+         (cap 25) (wp 4) ((buf !u8-vec) (u8-vec-make cap 165))
+         (size (mc/mime-type-wire-size src ts te ss se))
+         (next (mc/mime-emit-type-check src ts te ss se buf wp))
+         ((out !u8-vec) (mc/mime-emit-type-into src ts te ss se buf wp)))
+    (print (cat tag "=" (str size) ":" (str next) ":" (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Emit a decoded value and include the entire destination in the transcript.
+(def- emit-param ((tag str) (name str) (value str)) -> nil !io
+  (let* ((lead "x?!") (between ";@") (src (obs/input (cat lead name between value "q^")))
+         (ns (len lead)) (ne (fx+ ns (len name))) (vs (fx+ ne (len between))) (ve (fx+ vs (len value)))
+         (cap 32) (wp 5) ((buf !u8-vec) (u8-vec-make cap 165))
+         (size (mc/mime-param-wire-size src ns ne vs ve))
+         (next (mc/mime-emit-param-check src ns ne vs ve buf wp))
+         ((out !u8-vec) (mc/mime-emit-param-into src ns ne vs ve buf wp)))
+    (print (cat tag "=" (str size) ":" (str next) ":" (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Cover canonical casing, token versus quoted output and atomic wire refusals.
+(def- writers () -> nil !io
+  (status "status-short" 11)
+  (status "status-exact" 12)
+  (status "status-larger" 14)
+  (emit-type "emit-type-case" "AZx-9" "Jo+N")
+  (emit-type "emit-type-separator" "AZx/9" "Jo+N")
+  (emit-type "emit-type-empty" "AZx-9" "")
+  (emit-param "emit-token" "ChArSeT" "Us-AsCiI")
+  (emit-param "emit-quote" "BOUNDARY" "A;\"\\Z")
+  (emit-param "emit-empty" "X-Key" "")
+  (emit-param "emit-tab" "X-Key" "A\tZ")
+  (emit-param "emit-control" "X-Key" "A\nZ")
+  (emit-param "emit-bad-name" "X/Key" "A\tZ"))
+
+(def xa-cli-main () -> i64 !io
+  (limits)
+  (grammar)
+  (writers)
+  (print "complete")
+  0)
