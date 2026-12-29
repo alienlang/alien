@@ -1152,12 +1152,10 @@
          (_t18 (xa-tref-chk-items-t18 items nil nil))
          (ifm (xa-xif-pick-item-metas items nil)))
     (xa-xao-iface-core forms0 ifm (xa-xif-pick-dbase-pins items nil) (null ifm) nil)))
-;; Module-expands a module-using unit's body-stripped forms for its interface, after the whole-program frontend scan
-;; (`xa-fe-scan-forms-opts`) so a malformed form such as `(def f x -> i64 1)` inside a module gets the whole-program
-;; diagnostic instead of reaching (and crashing) the module rewriter, which trusts the shapes that scan enforces.
+;; Module-expands body-stripped forms after the interface entry's single macro-free frontend scan.
+;; The module rewriter can trust declaration shapes without rescanning function bodies.
 (def- xa-xif-expand-mod-forms (forms0 ifm partial)
-  (let ((_fe (xa-fe-scan-forms-opts forms0 nil)))
-    (xa-expand-modules-if-opt (xa-xif-strip-forms forms0 nil) ifm partial)))
+  (xa-expand-modules-if-opt (xa-xif-strip-forms forms0 nil) ifm partial))
 ;; Collects all lowercased symbol names appearing inside a raw type expression tree into an AVL set.
 (def- xa-xif-collect-type-syms (stk acc)
   (if (null stk)
@@ -1211,10 +1209,14 @@
 ;; and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 (def xa-xao-iface-core (forms0 ifm pins partial xme-p) (!jit !io !try)
   (let* ((tp0 (if xme-p (xa-mod-xao-xme-meta forms0) (list forms0 nil nil)))
-         (forms0b (xa-mod-xao-public (xa-nt-desugar-forms (nth 0 tp0)) ifm))
+         (rawforms (xa-nt-desugar-forms (nth 0 tp0)))
+         (has-mac (xa-umac-has-defmacro-p rawforms))
+         (has-mod (if has-mac nil (xa-mod-has-forms-p rawforms)))
+         ;; Visibility collection can reject undefined exports, so reserved-name diagnostics must precede it.
+         ;; Like the uncached path, raw macro arguments get no shape validation until expansion finishes.
+         (_chk (cond (has-mac (xa-check-no-internal-syms-only-opts rawforms nil)) (has-mod (xa-fe-scan-forms-opts rawforms nil))))
+         (forms0b (xa-mod-xao-public rawforms ifm))
          (_pgchk (xa-umac-chk-progn-defmacro-loop (xa-umac-tag-forms forms0b nil nil)))
-         (has-mac (xa-umac-has-defmacro-p forms0b))
-         (has-mod (if has-mac nil (xa-mod-has-forms-p forms0b)))
          (mforms0 (cond
                     (has-mac (xa-xif-expand-mac-forms forms0b ifm partial))
                     (has-mod (xa-xif-expand-mod-forms forms0b ifm partial))
