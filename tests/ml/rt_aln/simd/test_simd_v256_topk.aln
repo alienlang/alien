@@ -255,6 +255,7 @@
               (progn (must! (fx= (scan a mode o 1152921504606846975 q 1152921504606846975 b 1152921504606846975
                                       (car (car ss)) (cadr (car ss))) -1) "dimension cap before empty")
                      (dims (cdr ss)))))
+          (must! (fx= (scan a mode o 0 q 1073741824 b 0 0 1073741824) 0) "d at cap empty must pass")
           (must! (fx= (scan a mode q 4 q 17 b 68 4 17) -1) "query overlap")
           (must! (fx= (scan a mode (fx+ b 4) 4 q 17 b 68 4 17) -1) "database overlap")
           (modes (fx+ mode 1)))))
