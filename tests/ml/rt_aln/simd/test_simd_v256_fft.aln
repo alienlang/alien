@@ -1,0 +1,1599 @@
+;;; tests/ml/rt_aln/simd/test_simd_v256_fft.aln -- Accuracy, safety and speed of cpu/simd/simd_v256_fft.als
+;;;
+;;; Freestanding 8-lane AVX2+FMA3 twin of simd_v512_fft.als. The suite builds the Typed
+;;; Alien-S kernels at -O1 and -O2 with --verify-ir and links each object into two shared
+;;; library copies in temp dirs. One is probed with the original environment and the other
+;;; with ALIEN_NO_AVX2 set to a non-empty value (any non-empty value disables AVX2, including yes and 0; empty or unset leaves AVX2 on). Every arm is checked against a hardware probe that ignores the
+;;; environment and is taken from a freestanding x86-64-none target; ALIEN_V256_ZERO_PROBE=1
+;;; forces the probe to report no hardware (the [SKIP] path, with scalar checks running):
+;;;   - FFT forward, inverse and Parseval energy against an O(n^2) f64 DFT on powers of two,
+;;;     plus round trip ifft(fft(x)) for n = 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 4096
+;;;   - Per-lane 0..7 NaN, Inf, FLT_MAX and subnormal sweeps for AXPY, DOT and FFT
+;;;   - Live feenableexcept traps (SIGFPE) for FE_INVALID, FE_OVERFLOW and FE_UNDERFLOW
+;;;     (mask 29 with UNDERFLOW=16); the 1e-20 * 1e-20 DOT shape traps on the AVX2 path
+;;;     and completes flag-free on the f64 fallback, with prctl(PR_SET_DUMPABLE, 0) and
+;;;     RLIMIT_CORE=0 in every forked child; mask without inexact is 29, trap-mask is 29
+;;;   - Every invalid argument and every overlapping pair, including address wrap and spans
+;;;     ending exactly at 2^64; no rejected call writes
+;;;   - A strict numerical-only planted-fault sweep: every numerical fault must be caught
+;;;     and the one noop fault must survive the witness
+;;; Every guarded operand sits between two PROT_NONE pages and touches one of them; the
+;;; sweeps alternate sides so both the leading and the trailing guard are exercised.
+;;; Twiddles are f64 cos/sin rounded once to f32. The benchmark is strictly opt-in: it runs
+;;; ONLY when ALIEN_V256_FFT_BENCH=1 and times FFT and DOT on 1T and 8T threads.
+
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (bytes u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (bytes u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (bytes u64)) -> i32)
+(extern-c c-cos "cos" ((x f64)) -> f64)
+(extern-c c-sin "sin" ((x f64)) -> f64)
+(extern-c c-feclear "feclearexcept" ((flags i32)) -> i32)
+(extern-c c-fetest "fetestexcept" ((flags i32)) -> i32)
+(extern-c c-feenable "feenableexcept" ((mask i32)) -> i32)
+(extern-c c-fedisable "fedisableexcept" ((mask i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (rlim c-ptr)) -> i32)
+(extern-c c-prctl "prctl" ((opt i32) (arg i64)) -> i32)
+(extern-c c-clock "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
+(extern-c c-memfd "memfd_create" ((name c-str) (flags i32)) -> i32)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (count u64)) -> i64)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+
+;; Entry points of one loaded library and its asserted dispatch path.
+(struct Arm (name str) (lib i64) (fft i64) (axpy i64) (dot i64) (ger i64) (solve i64)
+            (overlap i64) (has i64) (axpys i64) (dots i64) (init i64) (wide bool))
+
+(struct Guard (base i64) (data i64) (bytes i64) (page i64))
+(struct Complex (re i64) (im i64))
+(struct Tables (c f64-vec) (s f64-vec))
+
+;; Stop immediately if a check fails, with the operation and shape when relevant.
+(def- must! ((ok bool) (why str)) -> i64
+  (if ok 0 (error (cat "test_simd_v256_fft: " why))))
+
+;; Visit a small integer range in order without materializing the indices.
+(def- (visit-range !e) ((f (fn (i64) i64 !e)) (i i64) (end i64)) -> i64 (!dyn !e)
+  (if (fx>= i end) 0 (progn (funcall f i) (visit-range f (fx+ i 1) end))))
+
+;; A loop over [start, end) for effectful test steps.
+(defmacro do-range (binding &rest body)
+  `(visit-range (lambda ((,(car binding) i64)) ,@body 0) ,(nth 1 binding) ,(nth 2 binding)))
+
+;; Visit a list of named test cases in order.
+(def- (visit-list a !e) ((f (fn (a) i64 !e)) (xs (list a))) -> i64 (!dyn !e)
+  (if (null xs) 0 (progn (funcall f (car xs)) (visit-list f (cdr xs)))))
+
+;; A loop over a fixed list of test cases.
+(defmacro dolist (binding &rest body)
+  `(visit-list (lambda (,(car binding)) ,@body 0) ,(nth 1 binding)))
+
+;; Read one element of an exact-size f32 buffer.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+
+;; Narrow x to the representation used by the ABI.
+(def- f32! ((p i64) (i i64) (x f64)) -> i64 !ffi
+  (ffi-write-f32 p (fx* i 4) x)
+  0)
+
+;; Absolute difference for finite data. NaNs (including inf - inf) must poison the maximum.
+(def- gap ((x f64) (y f64)) -> f64
+  (let ((d (f64- x y)))
+    (if (f64< d 0.0) (f64- 0.0 d) d)))
+
+;; Reduces a maximum without discarding a NaN in either argument.
+(def- worse ((a f64) (b f64)) -> f64
+  (cond ((not (and (f64= a a) (f64= b b))) (f64/ 1.0 0.0))
+        ((f64< a b) b)
+        (t a)))
+
+;; Compare every cell, including the tail. want supplies the independently computed value.
+(def- worst-gap ((p i64) (want (fn (i64) f64)) (i i64) (n i64) (e f64)) -> f64 (!ffi !dyn)
+  (if (fx>= i n) e
+    (worst-gap p want (fx+ i 1) n (worse e (gap (f32@ p i) (funcall want i))))))
+
+;; Round once to f32 for exact reference evaluation of scalar mul/add.
+(def- round32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+;; Path of the kernel source from the repository root.
+(def- src-path () -> str "ext/ml/rt_aln/cpu/simd/simd_v256_fft.als")
+
+;; Runs a build step under a 60-second timeout and stops with its output if it fails.
+(def- step! ((label str) (argv (list str))) -> i64 (!exec !fs-ro)
+  (let ((r (sh/exec-timeout 60 nil argv "")))
+    (must! (fx= (at r 0) 0) (cat label " failed: " (at r 1) (at r 2)))))
+
+;; Resolves one exported kernel.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((f (c-dlsym lib name)))
+    (must! (not (= f 0)) (cat "missing symbol " name))
+    f))
+
+;; 1 if the process environment has ALIEN_NO_AVX2 set to any non-empty value, else 0.
+;; Any non-empty value ("1", "yes", "0") disables AVX2, matching the host contract.
+(def- env-off () -> i64 (!exec !ffi)
+  (let ((v (sh/getenv "ALIEN_NO_AVX2")))
+    (if (and (stringp v) (not (equal v ""))) 1 0)))
+
+;; In-process Valgrind probe: sh/getenv spawns a child where Valgrind strips LD_PRELOAD,
+;; so read the parent environment directly via libc getenv (no fork) and scan the
+;; NUL-terminated value with plain byte loads. VALGRIND_LIB is set by the Valgrind
+;; launcher itself. ALIEN_V256_UNDER_VALGRIND stays an explicit manual override.
+(def- cstr-vgpreload-at ((p i64) (i i64)) -> bool !ffi
+  (and (fx= (ffi-read-u8 p i) 118)
+       (fx= (ffi-read-u8 p (fx+ i 1)) 103)
+       (fx= (ffi-read-u8 p (fx+ i 2)) 112)
+       (fx= (ffi-read-u8 p (fx+ i 3)) 114)
+       (fx= (ffi-read-u8 p (fx+ i 4)) 101)
+       (fx= (ffi-read-u8 p (fx+ i 5)) 108)
+       (fx= (ffi-read-u8 p (fx+ i 6)) 111)
+       (fx= (ffi-read-u8 p (fx+ i 7)) 97)
+       (fx= (ffi-read-u8 p (fx+ i 8)) 100)))
+
+;; True when the NUL-terminated C string at p holds vgpreload in its first 4096 bytes.
+(def- cstr-vgpreload ((p i64) (i i64)) -> bool !ffi
+  (let ((b (ffi-read-u8 p i)))
+    (cond ((fx= b 0) nil)
+          ((and (fx= b 118) (cstr-vgpreload-at p i)) t)
+          ((fx>= i 4096) nil)
+          (t (cstr-vgpreload p (fx+ i 1))))))
+
+;; A set (non-empty and not exactly "0") NUL-terminated C string value.
+(def- cstr-set ((p i64)) -> bool !ffi
+  (and (not (fx= (ffi-read-u8 p 0) 0))
+       (not (and (fx= (ffi-read-u8 p 0) 48) (fx= (ffi-read-u8 p 1) 0)))))
+
+;; True when running under Valgrind (LD_PRELOAD carries vgpreload): live FP traps and
+;; wild-pointer SIGSEGV checks are skipped since Valgrind does not deliver them.
+(def- under-valgrind? () -> bool (!ffi)
+  (let ((p (c-getenv "LD_PRELOAD")) (q (c-getenv "VALGRIND_LIB")) (r (c-getenv "ALIEN_V256_UNDER_VALGRIND")))
+    (or (and (not (= p 0)) (cstr-vgpreload p 0))
+        (and (not (= q 0)) (not (fx= (ffi-read-u8 q 0) 0)))
+        (and (not (= r 0)) (cstr-set r)))))
+
+;; Calls a library init with an explicit off value.
+(def- call-init ((f i64) (off i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64) -> i64) f off))
+
+;; Uses a freestanding target for the independent hardware probe so it cannot see ALIEN_NO_AVX2.
+;; ALIEN_V256_ZERO_PROBE=1 forces the probe to report no hardware (live M6 verification).
+(def- hardware-v256? ((alien str) (lk (list str)) (dir str)) -> bool (!exec !ffi !fs)
+  (let ((forced (sh/getenv "ALIEN_V256_ZERO_PROBE")))
+    (if (and (stringp forced) (not (equal forced "")) (not (equal forced "0"))) nil
+      (let ((src (cat dir "/probe.als")) (obj (cat dir "/probe.o")) (so (cat dir "/probe.so")))
+    (write-file src "(def probe_init ((off i64)) -> i64 (cpu-features-init! off) (return 0))\n(def probe () -> i64 (if (cpu-has-avx2-fma) (return 1)) (return 0))\n")
+    (step! "compile hardware probe" (list alien "--file" src "--target" "x86-64-none" "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
+    (step! "link hardware probe" (append lk (list "-shared" "-o" so obj)))
+    (let ((lib (c-dlopen so 2)))
+      (must! (not (= lib 0)) "cannot load the hardware probe")
+      (let ((got (call-init (entry lib "probe_init") 0))
+            (has (call-c-fn (c-fn () -> i64) (entry lib "probe"))))
+        (c-dlclose lib)
+        (must! (and (fx= got 0) (or (fx= has 0) (fx= has 1))) "invalid hardware probe result")
+        (fx= has 1)))))))
+
+;; Loads one shared library copy and asserts its cached dispatch choice; the byte copy in
+;; the temp dir gives it an independent CPU feature word for the temp-copy witness.
+(def- load-arm ((so str) (level str) (off bool) (old (? str)) (wide bool)) -> Arm (!io !exec !ffi)
+  (let* ((lib (c-dlopen so 2)) (var "ALIEN_NO_AVX2") (mode (if off "forced off" "original env"))
+         (label (cat level " " mode)))
+    (must! (not (= lib 0)) (cat "cannot load " so))
+    (must! (equal (sh/getenv var) old) (cat label ": original environment changed"))
+    (let ((probe (entry lib "v256_fft_has_avx2")) (init (entry lib "v256_fft_init")) (want (if wide 1 0)))
+      (call-init init (if off 1 (env-off)))
+      (let ((got (call-c-fn (c-fn () -> i64) probe)))
+        (must! (equal (sh/getenv var) old) (cat label ": ALIEN_NO_AVX2 was not restored"))
+        (must! (fx= got want) (cat label ": expected dispatch " (str want) ", got " (str got)))
+        (print (cat "[PASS] " label ": dispatch=" (if wide "AVX2+FMA" "fallback")))
+        (make-arm (cat (if wide "v256" "fallback") level) lib (entry lib "v256_fft_radix2_batched_f32")
+                  (entry lib "v256_axpy_f32") (entry lib "v256_dot_f32") (entry lib "v256_ger_f32")
+                  (entry lib "v256_cholesky_solve_f32") (entry lib "v256_fft_check_overlap")
+                  (entry lib "v256_fft_has_avx2") (entry lib "v256_axpy_batched_f32")
+                  (entry lib "v256_dot_batched_f32") init wide)))))
+
+;; Call the split-complex API; expose plain pointers for the invalid argument probes.
+(def- fft! ((a Arm) (r i64) (i i64) (c i64) (s i64) (n i64) (b i64) (inv i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 i64) -> i64) (arm-fft a) r i c s n b inv))
+
+;; AXPY takes one FP argument in the f32 ABI class.
+(def- axpy! ((a Arm) (x i64) (y i64) (n i64) (alpha f64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64 f32) -> i64) (arm-axpy a) x y n alpha))
+
+;; DOT reports status separately from its f64 result.
+(def- dot! ((a Arm) (x i64) (y i64) (n i64) (out i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64 c-ptr) -> i64) (arm-dot a) x y n out))
+
+;; Batched AXPY updates tightly packed rows using a shared alpha.
+(def- axpys! ((a Arm) (x i64) (y i64) (n i64) (b i64) (alpha f64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64 i64 f32) -> i64) (arm-axpys a) x y n b alpha))
+
+;; Batched DOT writes a separate output for every tightly packed row.
+(def- dots! ((a Arm) (x i64) (y i64) (n i64) (b i64) (out i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64 i64 c-ptr) -> i64) (arm-dots a) x y n b out))
+
+;; GER operates on a contiguous row-major matrix.
+(def- ger! ((a Arm) (out i64) (x i64) (y i64) (m i64) (n i64) (alpha f64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 i64 f32) -> i64) (arm-ger a) out x y m n alpha))
+
+;; Solve the symmetric system in place using the lower Cholesky factor.
+(def- solve! ((a Arm) (l i64) (b i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64) -> i64) (arm-solve a) l b n))
+
+;; Signed ABI words carry arbitrary unsigned address/length bit patterns unchanged.
+(def- overlap ((a Arm) (p int) (pl int) (q int) (ql int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (arm-overlap a) p pl q ql))
+
+;; Wrapping-pointer callers: heap addresses as u64 plus a wrapping u64 address.
+;; u64 is used instead of c-ptr so 2^64-4 is not rejected as a negative i64.
+(def- fft-wrap! ((a Arm) (r int) (i int) (c int) (s int) (n i64) (b i64) (inv i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64 i64 i64 i64) -> i64) (arm-fft a) r i c s n b inv))
+
+(def- axpy-wrap! ((a Arm) (x int) (y int) (n i64) (alpha f64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 i64 f32) -> i64) (arm-axpy a) x y n alpha))
+
+(def- dots-wrap! ((a Arm) (x int) (y int) (n i64) (b i64) (out int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 i64 i64 u64) -> i64) (arm-dots a) x y n b out))
+
+;; ---- Guarded memory (dual PROT_NONE ends) ----
+
+;; Map a body of bytes between two PROT_NONE pages. 30 is Linux _SC_PAGESIZE.
+;; MAP_FAILED is 18446744073709551615 (u64 -1 as i64); any of -1, MAP_FAILED or 0 fails.
+(def- guard! ((bytes i64)) -> Guard !ffi
+  (let* ((page (c-sysconf 30))
+         (_ (must! (fx> page 0) "sysconf(_SC_PAGESIZE)"))
+         (used (fx* page (fx/ (fx+ bytes (fx- page 1)) page)))
+         (length (fx+ used (fx* 2 page)))
+         (base (c-mmap 0 length 0 34 -1 0)))
+    (must! (not (or (= base -1) (= base 18446744073709551615) (= base 0))) "mmap")
+    (must! (fx= (c-mprotect (ffi-ptr-add base page) used 3) 0) "mprotect RW")
+    (make-guard base (ffi-ptr-add base page) used page)))
+
+;; Release a guard without leaking VM mappings on a successful run.
+(def- unguard! ((g Guard)) -> i64 !ffi
+  (must! (fx= 0 (c-munmap (guard-base g) (fx+ (guard-bytes g) (fx* 2 (guard-page g))))) "munmap"))
+
+;; End-touching placement: n bytes ending exactly at the trailing PROT_NONE page.
+(def- guard-tail ((g Guard) (n i64)) -> i64
+  (fx+ (guard-data g) (fx- (guard-bytes g) n)))
+
+;; Provide reproducible, non-symmetric dyadic inputs with distinct real and imaginary parts.
+(def- sample ((i i64) (seed i64)) -> f64
+  (let* ((x (fx+ i seed)) (h (fx* (fxxor x (fxshr x 5)) 73244475))
+         (b (fxand (fxxor h (fxshr h 13)) 511)))
+    (f64/ (f64 (fx- b 256)) 1024.0)))
+
+;; Fill memory with the same samples used by the independent reference.
+(def- fill! ((p i64) (n i64) (seed i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (f32! p i (sample i seed)) (fill! p n seed (fx+ i 1)))))
+
+;; Prepare the oracle's full-circle f64 table and round its first half for the kernel.
+(def- tables! ((p Complex) (n i64) (i i64) (c f64-vec) (s f64-vec)) -> Tables !ffi
+  (if (fx>= i n) (make-tables c s)
+    (let* ((theta (f64/ (f64* 6.283185307179586 (f64 i)) (f64 n)))
+           (cv (c-cos theta)) (sv (c-sin theta)))
+      (if (fx< i (fx/ n 2))
+        (progn (f32! (complex-re p) i cv) (f32! (complex-im p) i sv)) 0)
+      (tables! p n (fx+ i 1) (f64-vec-set c i cv) (f64-vec-set s i sv)))))
+
+;; Direct O(n^2) DFT: sum one component of one bin with full-circle f64 coefficients.
+;; Reuse the same samples for forward and independent inverse parity (not just round trip).
+(def- dft ((tab Tables) (mask i64) (base i64) (k i64) (sgn f64) (imag bool) (j i64) (sum f64)) -> f64
+  (if (fx> j mask) sum
+    (let* ((p (fxand (fx* j k) mask))
+           (c (f64-vec-ref (tables-c tab) p)) (s (f64* sgn (f64-vec-ref (tables-s tab) p)))
+           (r (sample (fx+ base j) 19)) (i (sample (fx+ base j) 307)))
+      (dft tab mask base k sgn imag (fx+ j 1)
+           (f64+ sum (if imag (f64+ (f64* i c) (f64* r s)) (f64- (f64* r c) (f64* i s))))))))
+
+;; f64 sum of squares of the first n f32 cells, for Parseval energy.
+(def- energy ((p i64) (n i64) (i i64) (sum f64)) -> f64 !ffi
+  (if (fx>= i n) sum
+    (let ((v (f32@ p i)))
+      (energy p n (fx+ i 1) (f64+ sum (f64* v v))))))
+
+;; Check each output cell against its own bin, not just against a norm or a checksum.
+(def- fft-gap ((p Complex) (tab Tables) (n i64) (b i64) (inv i64)) -> f64 (!ffi !dyn)
+  (let* ((sign (if (fx= inv 0) -1.0 1.0)) (scale (if (fx= inv 0) 1.0 (f64/ 1.0 (f64 n))))
+         (ref (lambda ((i i64) (imag bool)) -> f64
+                (let ((k (fxand i (fx- n 1))))
+                  (f64* scale (dft tab (fx- n 1) (fx- i k) k sign imag 0 0.0))))))
+    (worse (worst-gap (complex-re p) (lambda ((i i64)) -> f64 (funcall ref i nil)) 0 (fx* n b) 0.0)
+           (worst-gap (complex-im p) (lambda ((i i64)) -> f64 (funcall ref i t)) 0 (fx* n b) 0.0))))
+
+;; Exercise both FFT directions, Parseval energy and exact-size page ends in one shape.
+;; side 0 places buffers at the leading guard, side 1 at the trailing guard.
+(def- fft-case! ((a Arm) (n i64) (b i64) (side i64)) -> f64 (!ffi !dyn)
+  (let* ((total (fx* n b)) (bytes (fx* total 4)) (tw-bytes (if (fx= n 1) 4 (fx* n 2)))
+         (rg (guard! bytes)) (ig (guard! bytes)) (cg (guard! tw-bytes)) (sg (guard! tw-bytes))
+         (r (if (fx= side 0) (guard-data rg) (guard-tail rg bytes))) (i (if (fx= side 0) (guard-data ig) (guard-tail ig bytes)))
+         (c (if (fx= side 0) (guard-data cg) (guard-tail cg tw-bytes))) (s (if (fx= side 0) (guard-data sg) (guard-tail sg tw-bytes)))
+         (p (make-complex r i))
+         (tab (tables! (make-complex c s) n 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
+         (shape (cat "FFT n=" (str n) " batches=" (str b))))
+    (fill! r total 19 0) (fill! i total 307 0)
+    (let ((plain (f64+ (energy r total 0 0.0) (energy i total 0 0.0))))
+      (must! (fx= (fft! a r i c s n b 0) 0) (cat shape " forward status"))
+      (let ((forward (fft-gap p tab n b 0)))
+        (must! (f64< forward (if (fx>= n 4096) 1.0e-4 1.0e-5)) (cat shape " forward gap=" (str forward)))
+        (let ((spec (f64/ (f64+ (energy r total 0 0.0) (energy i total 0 0.0)) (f64 n))))
+          (must! (f64< (gap (if (f64= plain 0.0) 1.0 (f64/ spec plain)) 1.0) 1.0e-3)
+                 (cat shape " Parseval gap"))
+          (must! (fx= (fft! a r i c s n b 1) 0) (cat shape " round-trip status"))
+          (let ((roundtrip (worse (worst-gap r (lambda ((j i64)) -> f64 (sample j 19)) 0 total 0.0)
+                                  (worst-gap i (lambda ((j i64)) -> f64 (sample j 307)) 0 total 0.0))))
+            (must! (f64< roundtrip (if (fx>= n 4096) 1.0e-4 1.0e-5)) (cat shape " round-trip gap=" (str roundtrip)))
+            (fill! r total 19 0) (fill! i total 307 0)
+            (must! (fx= (fft! a r i c s n b 1) 0) (cat shape " inverse status"))
+            (let ((inverse (fft-gap p tab n b 1)))
+              (must! (f64< inverse (if (fx>= n 4096) 1.0e-4 1.0e-5)) (cat shape " inverse gap=" (str inverse)))
+              (unguard! rg) (unguard! ig) (unguard! cg) (unguard! sg)
+              (worse forward (worse roundtrip inverse)))))))))
+
+;; Use short final tiles across batches for n<8, and independently varied rows at larger n.
+(def- fft-sweep! ((a Arm) (sizes (list i64)) (side i64) (e f64)) -> f64 (!ffi !dyn)
+  (if (null sizes) e
+    (let ((n (car sizes)))
+      (fft-sweep! a (cdr sizes) (fxmod (fx+ side n) 2)
+                  (worse e (fft-case! a n (cond ((fx< n 8) 19) ((fx<= n 64) 3) (t 2)) (fxmod (fx+ side n) 2)))))))
+
+;; Check every AXPY output, and a dot in f64 including a contribution from the last lane.
+(def- vector-case! ((a Arm) (n i64) (side i64)) -> i64 (!ffi !dyn)
+  (let* ((bytes (fx* 4 n)) (xg (guard! bytes)) (yg (guard! bytes)) (dg (guard! 8))
+         (x (if (fx= side 0) (guard-data xg) (guard-tail xg bytes))) (y (guard-tail yg bytes)) (d (guard-tail dg 8))
+         (a0 -0.75) (label (cat "vector n=" (str n)))
+         (ref (lambda ((i i64)) -> f64 (round32 (f64+ (sample i 17) (round32 (f64* a0 (sample i 43))))))))
+    (fill! x n 43 0) (fill! y n 17 0)
+    (must! (fx= (axpy! a x y n a0) 0) (cat label " AXPY status"))
+    (must! (f64= (worst-gap y ref 0 n 0.0) 0.0) (cat label " AXPY result"))
+    (must! (fx= (dot! a x y n d) 0) (cat label " DOT status"))
+    (must! (f64= (ffi-read-f64 d 0) (dot-oracle x y n 0 0.0)) (cat label " DOT result"))
+    (must! (fx= (axpy! a x x n 1.0) 0) (cat label " exact alias status"))
+    (must! (f64= (worst-gap x (lambda ((i i64)) -> f64 (f64* 2.0 (sample i 43))) 0 n 0.0) 0.0)
+           (cat label " exact alias result"))
+    (unguard! xg) (unguard! yg) (unguard! dg)))
+
+;; Scalar f64 reference for a dot given the actual input buffers.
+(def- dot-oracle ((x i64) (y i64) (n i64) (i i64) (sum f64)) -> f64 !ffi
+  (if (fx>= i n) sum
+    (dot-oracle x y n (fx+ i 1) (f64+ sum (f64* (f32@ x i) (f32@ y i))))))
+
+;; Give each DOT row a different sum; the last row ends at a guard, as does the output.
+(def- batch-case! ((a Arm) (n i64)) -> i64 (!ffi !dyn)
+  (let* ((b 3) (total (fx* n b)) (bytes (fx* total 4))
+         (xg (guard! bytes)) (yg (guard! bytes)) (dg (guard! (fx* b 8)))
+         (x (guard-data xg)) (y (guard-tail yg bytes)) (d (guard-tail dg (fx* b 8)))
+         (ref (lambda ((i i64)) -> f64 (round32 (f64+ (sample i 13) (round32 (f64* 0.75 (sample i 61))))))))
+    (fill! x total 61 0) (fill! y total 13 0)
+    (must! (fx= (axpys! a x y n b 0.75) 0) "batched AXPY status")
+    (must! (f64= (worst-gap y ref 0 total 0.0) 0.0) "batched AXPY values")
+    (must! (fx= (dots! a x y n b d) 0) "batched DOT status")
+    (do-range (i 0 b)
+      (let ((off (fx* (fx* i n) 4)))
+        (must! (f64= (ffi-read-f64 d (fx* i 8))
+                     (dot-oracle (ffi-ptr-add x off) (ffi-ptr-add y off) n 0 0.0)) "batched DOT row")))
+    (must! (and (fx= (axpys! a x y 0 1073741824 1.0) 0) (fx= (axpys! a x y 0 1073741825 1.0) -1)
+                (fx= (axpys! a x 0 0 b 1.0) -1) (fx= (axpys! a x y -1 0 1.0) -1)
+                (fx= (dots! a x y n 0 d) 0) (fx= (dots! a x y n -1 d) -1)
+                (fx= (dots! a x y 0 1073741825 d) -1) (fx= (dots! a x y -1 0 d) -1)
+                (fx= (dots! a x y n b (ffi-ptr-add y (fx- bytes 4))) -1)
+                (fx= (dots! a x y 0 0 0) -1)) "batched argument validation")
+    (must! (fx= (dots! a x y 0 b d) 0) "empty DOT rows status")
+    (do-range (i 0 b) (must! (f64= (ffi-read-f64 d (fx* i 8)) 0.0) "empty DOT rows value"))
+    (unguard! xg) (unguard! yg) (unguard! dg)))
+
+;; Finite inputs can raise FE_INVALID after an intermediate overflow: GER with
+;; alpha = x = FLT_MAX and y = 0 forms Inf * 0 = NaN on both paths. Status stays 0
+;; and every cell is NaN, reached cleanly with no trap.
+(def- ger-invalid-finite! ((a Arm)) -> i64 (!ffi !dyn)
+  (let* ((m 2) (n 8) (cells (fx* m n)) (maxf (f32-bits->f64 2139095039))
+         (ag (guard! (fx* cells 4))) (xg (guard! (fx* m 4))) (yg (guard! (fx* n 4)))
+         (ap (guard-tail ag (fx* cells 4))) (x (guard-tail xg (fx* m 4))) (y (guard-tail yg (fx* n 4)))
+         (isnan (lambda ((v f64)) -> bool (not (f64= v v)))))
+    (do-range (i 0 cells) (f32! ap i 0.0))
+    (do-range (i 0 m) (f32! x i maxf))
+    (do-range (i 0 n) (f32! y i 0.0))
+    (must! (fx= (ger! a ap x y m n maxf) 0) "GER finite-overflow status")
+    (do-range (i 0 cells)
+      (must! (funcall isnan (f32@ ap i)) (cat "GER finite-overflow cell " (str i) " is not NaN")))
+    (unguard! ag) (unguard! xg) (unguard! yg)))
+
+;; Test a non-square rank-1 update ending at guard pages, including the tail in every row.
+(def- ger-case! ((a Arm) (n i64)) -> i64 (!ffi !dyn)
+  (let* ((m 5) (cells (fx* m n)) (ag (guard! (fx* cells 4))) (xg (guard! (fx* m 4))) (yg (guard! (fx* n 4)))
+         (ap (guard-tail ag (fx* cells 4))) (x (guard-tail xg (fx* m 4))) (y (guard-tail yg (fx* n 4))) (alpha -3.25)
+         (want (lambda ((i i64)) -> f64
+                 (let ((scale (round32 (f64* alpha (sample (fx/ i n) 43)))))
+                   (round32 (f64+ (sample i 29) (round32 (f64* scale (sample (fxmod i n) 61)))))))))
+    (fill! ap cells 29 0) (fill! x m 43 0) (fill! y n 61 0)
+    (must! (fx= (ger! a ap x y m n alpha) 0) "GER status")
+    (must! (f64= (worst-gap ap want 0 cells 0.0) 0.0) (cat "GER result n=" (str n)))
+    (unguard! ag) (unguard! xg) (unguard! yg)))
+
+;; Distinct diagonal values and nontrivial off-diagonal entries. Poison the unused triangle.
+(def- factor ((n i64) (i i64) (j i64)) -> f64
+  (cond ((fx< i j) (f64/ 0.0 0.0))
+        ((fx= i j) (f64+ 1.25 (f64/ (f64 (fxmod i 7)) 8.0)))
+        (t (f64/ (sample (fx+ (fx* i n) j) 57) 8.0))))
+
+;; Independent f64 multiplication by L or L^T, over only the contributing triangle.
+(def- chol-product ((n i64) (i i64) (x (fn (i64) f64)) (trans bool) (j i64) (end i64) (sum f64)) -> f64 !dyn
+  (if (fx>= j end) sum
+    (let ((v (if trans (factor n j i) (factor n i j))))
+      (chol-product n i x trans (fx+ j 1) end (f64+ sum (f64* v (funcall x j)))))))
+
+;; Form b = L*(L^T*x) from a known x; compare the recovered solution cell by cell.
+(def- solve-case! ((a Arm) (n i64)) -> i64 (!ffi !dyn)
+  (let* ((lg (guard! (fx* (fx* n n) 4))) (bg (guard! (fx* n 4))) (l (guard-tail lg (fx* (fx* n n) 4))) (b (guard-tail bg (fx* n 4)))
+         (x (lambda ((i i64)) -> f64 (sample i 5)))
+         (ltx (lambda ((i i64)) -> f64 (chol-product n i x t i n 0.0))))
+    (do-range (i 0 n)
+      (do-range (j 0 n) (f32! l (fx+ (fx* i n) j) (factor n i j)))
+      (f32! b i (chol-product n i ltx nil 0 (fx+ i 1) 0.0)))
+    (must! (fx= (solve! a l b n) 0) "Cholesky status")
+    (must! (f64< (worst-gap b x 0 n 0.0) 1.0e-6) (cat "Cholesky result n=" (str n)))
+    (unguard! lg) (unguard! bg)))
+
+;; Last-element overlap probes, each pair alone with at least two rows, all other
+;; operands completely disjoint and apart, touching only at the last element in both
+;; directions. FFT uses n=8 batches=2 (re/im 64 bytes, tables 16 bytes) with re/im
+;; against one row of cos/sin; DOT uses n=8 batches=2 (inputs 64 bytes, outputs 16
+;; bytes) with x/output and y/output; GER uses m=4 n=8 with x and y separately (never
+;; x overlapping a hiding y); AXPY uses n=8 single and n=8 batches=2 both directions;
+;; Cholesky uses n=4 with b in a separate guard with a positive 2.0 diagonal, so a
+;; shortened b span (4*n to 4) would return 0 and overwrite b instead of hiding behind
+;; a diagonal rejection. Shortening any overlap span (one row instead of all rows, or
+;; start addresses only) misses these and must fail. All calls must return -1 and
+;; write nothing.
+;; Cholesky last-element overlaps with a positive 2.0 diagonal on each matrix, so
+;; shortening b's span from 4*n to 4 returns 0 and overwrites b (caught by the must!
+;; and the no-write check) instead of hiding behind a diagonal rejection.
+(def- chol-overlap-last! ((a Arm)) -> i64 (!ffi !dyn)
+  (let* ((g (guard! 256)) (p (guard-data g)))
+    (fill! p 64 73 0)
+    (do-range (d 0 4) (f32! p (fx+ (fx* d 4) d) 2.0))
+    (must! (fx= (solve! a p (ffi-ptr-add p 60) 4) -1)
+           "Cholesky last-element overlap L=p b=p+60 must return -1")
+    (must! (f64= (worst-gap p (lambda ((i i64)) -> f64
+                               (if (or (fx= i 0) (fx= i 5) (fx= i 10) (fx= i 15)) 2.0 (sample i 73)))
+                             0 64 0.0) 0.0)
+           "rejected Cholesky overlap must not write")
+    (unguard! g))
+  (let* ((g (guard! 256)) (p (guard-data g)))
+    (fill! p 64 73 0)
+    (do-range (d 0 4) (f32! (ffi-ptr-add p 12) (fx+ (fx* d 4) d) 2.0))
+    (must! (fx= (solve! a (ffi-ptr-add p 12) p 4) -1)
+           "Cholesky last-element overlap L=p+12 b=p must return -1")
+    (must! (f64= (worst-gap p (lambda ((i i64)) -> f64
+                               (if (or (fx= i 3) (fx= i 8) (fx= i 13) (fx= i 18)) 2.0 (sample i 73)))
+                             0 64 0.0) 0.0)
+           "rejected Cholesky overlap must not write")
+    (unguard! g)
+    0))
+
+(def- overlap-last! ((a Arm)) -> i64 (!ffi !dyn)
+  (let* ((g (guard! 4096)) (p (guard-data g)))
+    (fill! p 1024 73 0)
+    (must! (and
+             (fx= (fft! a p (ffi-ptr-add p 60) (ffi-ptr-add p 512) (ffi-ptr-add p 1024) 8 2 0) -1)
+             (fx= (fft! a (ffi-ptr-add p 60) p (ffi-ptr-add p 512) (ffi-ptr-add p 1024) 8 2 0) -1)
+             (fx= (fft! a p (ffi-ptr-add p 512) (ffi-ptr-add p 60) (ffi-ptr-add p 1024) 8 2 0) -1)
+             (fx= (fft! a (ffi-ptr-add p 12) (ffi-ptr-add p 512) p (ffi-ptr-add p 1024) 8 2 0) -1)
+             (fx= (fft! a p (ffi-ptr-add p 512) (ffi-ptr-add p 1024) (ffi-ptr-add p 60) 8 2 0) -1)
+             (fx= (fft! a (ffi-ptr-add p 12) (ffi-ptr-add p 512) (ffi-ptr-add p 1024) p 8 2 0) -1)
+             (fx= (fft! a (ffi-ptr-add p 512) p (ffi-ptr-add p 60) (ffi-ptr-add p 1024) 8 2 0) -1)
+             (fx= (fft! a (ffi-ptr-add p 512) (ffi-ptr-add p 12) p (ffi-ptr-add p 1024) 8 2 0) -1)
+             (fx= (fft! a (ffi-ptr-add p 512) p (ffi-ptr-add p 1024) (ffi-ptr-add p 60) 8 2 0) -1)
+             (fx= (fft! a (ffi-ptr-add p 512) (ffi-ptr-add p 12) (ffi-ptr-add p 1024) p 8 2 0) -1))
+           "FFT last-element overlaps each pair alone both directions must return -1")
+    (must! (and
+             (fx= (dots! a p (ffi-ptr-add p 512) 8 2 (ffi-ptr-add p 60)) -1)
+             (fx= (dots! a (ffi-ptr-add p 12) (ffi-ptr-add p 512) 8 2 p) -1)
+             (fx= (dots! a (ffi-ptr-add p 512) p 8 2 (ffi-ptr-add p 60)) -1)
+             (fx= (dots! a (ffi-ptr-add p 512) (ffi-ptr-add p 12) 8 2 p) -1))
+           "batched DOT last-element overlaps x/output and y/output alone must return -1")
+    (must! (and
+             (fx= (ger! a p (ffi-ptr-add p 124) (ffi-ptr-add p 512) 4 8 1.0) -1)
+             (fx= (ger! a (ffi-ptr-add p 12) p (ffi-ptr-add p 512) 4 8 1.0) -1)
+             (fx= (ger! a p (ffi-ptr-add p 512) (ffi-ptr-add p 124) 4 8 1.0) -1)
+             (fx= (ger! a (ffi-ptr-add p 28) (ffi-ptr-add p 512) p 4 8 1.0) -1))
+           "GER last-element overlaps x and y separately must return -1")
+    (must! (and
+             (fx= (axpy! a p (ffi-ptr-add p 28) 8 1.0) -1)
+             (fx= (axpy! a (ffi-ptr-add p 28) p 8 1.0) -1)
+             (fx= (axpys! a p (ffi-ptr-add p 60) 8 2 1.0) -1)
+             (fx= (axpys! a (ffi-ptr-add p 60) p 8 2 1.0) -1))
+           "AXPY last-element overlaps both directions must return -1")
+    (must! (f64= (worst-gap p (lambda ((i i64)) -> f64 (sample i 73)) 0 1024 0.0) 0.0)
+           "rejected overlap calls must not write")
+    (chol-overlap-last! a)
+    (unguard! g)
+    0))
+
+;; Chunk-flush boundary: n = 2^24 + 32 ones exact on both paths; the [2^30 at 0,
+;; -2^30 at 2^24, 1 at 2^24+1] cancellation row dotted with ones is exactly 1.0 (f32
+;; reduction would give 0.0); and >2^29 ones via repeated-page mmap (one 2 MiB file of
+;; ones mapped 1025 times for each input, RAM tiny) is exactly n. Removing the flush
+;; or changing 2^24 to 2^30 fails the large test since f32 lanes saturate past 2^24.
+(def- dot-chunk! ((a Arm)) -> i64 (!io !exec !ffi !dyn)
+  (let* ((n (fx+ 16777216 32)) (bytes (fx* n 4))
+         (xg (guard! bytes)) (yg (guard! bytes)) (dg (guard! 8))
+         (x (guard-data xg)) (y (guard-data yg)) (d (guard-tail dg 8)))
+    (do-range (i 0 n) (f32! x i 1.0) (f32! y i 1.0))
+    (must! (fx= (dot! a x y n d) 0) "DOT chunk boundary status")
+    (must! (f64= (ffi-read-f64 d 0) (f64 n)) "DOT chunk boundary must be exact")
+    (unguard! xg) (unguard! yg) (unguard! dg))
+  (let* ((n 16777224) (bytes (fx* n 4))
+         (xg (guard! bytes)) (yg (guard! bytes)) (dg (guard! 8))
+         (x (guard-data xg)) (y (guard-data yg)) (d (guard-tail dg 8)))
+    (f32! x 0 1073741824.0)
+    (f32! x 16777216 -1073741824.0)
+    (f32! x 16777217 1.0)
+    (f32! y 0 1.0)
+    (f32! y 16777216 1.0)
+    (f32! y 16777217 1.0)
+    (must! (fx= (dot! a x y n d) 0) "DOT cancellation row status")
+    (must! (f64= (ffi-read-f64 d 0) 1.0) "DOT cancellation row must be 1.0 (not 0.0)")
+    (unguard! xg) (unguard! yg) (unguard! dg))
+  (dot-large-ones! a)
+  0)
+
+;; More than 2^29 ones with tiny RAM: one 2 MiB memfd file of ones mapped 1025 times
+;; contiguously for each input (1025 * 524288 = 537395200 terms, 2149580800 bytes).
+;; Each f32 lane would hold 2^24 + 16384 ones without chunking, saturating f32, so a
+;; missing flush or a 2^30 threshold fails while the 2^24 flush stays exact.
+(def- dot-large-ones-inner! ((a Arm)) -> i64 (!io !ffi !dyn)
+  (let* ((chunk 2097152) (chunks 1025) (per 524288)
+         (n (fx* chunks per)) (bytes (fx* n 4))
+         (fd (c-memfd "ones" 0)))
+    (if (fx< fd 0)
+      (progn (print (cat "[SKIP] DOT large ones: memfd_create failed (strict seccomp?): " (arm-name a))) 0)
+      (progn
+    (let ((tmp (c-mmap 0 chunk 3 34 -1 0)))
+      (must! (not (or (= tmp -1) (= tmp 18446744073709551615) (= tmp 0))) "mmap tmp ones")
+      (do-range (i 0 per) (f32! tmp i 1.0))
+      (must! (fx= (c-write fd tmp chunk) chunk) "write ones to memfd")
+      (c-munmap tmp chunk))
+    (let* ((xb (c-mmap 0 bytes 0 34 -1 0)) (yb (c-mmap 0 bytes 0 34 -1 0)))
+      (must! (not (or (= xb -1) (= xb 18446744073709551615) (= xb 0))) "reserve x for large DOT")
+      (must! (not (or (= yb -1) (= yb 18446744073709551615) (= yb 0))) "reserve y for large DOT")
+      (do-range (i 0 chunks)
+        (let* ((off (fx* i chunk))
+               (rx (c-mmap (ffi-ptr-add xb off) chunk 1 18 fd 0))
+               (ry (c-mmap (ffi-ptr-add yb off) chunk 1 18 fd 0)))
+          (must! (not (or (= rx -1) (= rx 18446744073709551615) (= rx 0))) "fixed map x chunk")
+          (must! (not (or (= ry -1) (= ry 18446744073709551615) (= ry 0))) "fixed map y chunk")))
+      (let* ((dg (guard! 8)) (d (guard-tail dg 8)))
+        (must! (fx= (dot! a xb yb n d) 0) "DOT large ones status")
+        (must! (f64= (ffi-read-f64 d 0) (f64 n)) "DOT large ones must be exact (>2^29)")
+        (unguard! dg))
+      (c-munmap xb bytes)
+      (c-munmap yb bytes))
+    (c-close fd)
+      0))))
+
+;; Large ones, skipped under Valgrind (2 GiB mappings are too slow under memcheck).
+(def- dot-large-ones! ((a Arm)) -> i64 (!io !exec !ffi !dyn)
+  (if (under-valgrind?)
+    (progn (print (cat "[SKIP] DOT large ones under Valgrind: " (arm-name a))) 0)
+    (dot-large-ones-inner! a)))
+
+;; Cholesky edges: n=94 recovers x, and a -0.0 diagonal (bits 0x80000000) is rejected
+;; with no write to b.
+(def- chol-edge! ((a Arm)) -> i64 (!ffi !dyn)
+  (solve-case! a 94)
+  (let* ((lg (guard! 16)) (bg (guard! 8)) (l (guard-tail lg 16)) (b (guard-tail bg 8)))
+    (do-range (i 0 4) (f32! l i 0.0))
+    (do-range (i 0 2) (f32! b i 0.0))
+    (f32! l 0 2.0) (f32! l 1 1.0) (f32! l 2 1.0) (f32! l 3 2.0)
+    (f32! b 0 3.0) (f32! b 1 4.0)
+    (ffi-write-i32 l 12 2147483648)
+    (must! (fx= (solve! a l b 2) -1) "Cholesky -0.0 diagonal must return -1")
+    (must! (and (f64= (f32@ b 0) 3.0) (f64= (f32@ b 1) 4.0)) "rejected solve must not write")
+    (unguard! lg) (unguard! bg)
+    0))
+
+;; Exercise unsigned address ordering, touching endpoints, empty and wrapped ranges.
+(def- check-ranges! ((a Arm)) -> i64 !ffi
+  (must! (and (fx= (overlap a 8 4 12 9) 0) (fx= (overlap a 12 9 8 4) 0)
+              (fx= (overlap a 8 5 12 9) 1) (fx= (overlap a 12 9 8 5) 1)
+              (fx= (overlap a 8 1 8 1) 1) (fx= (overlap a 9 0 8 5) 0)
+              (fx= (overlap a -8 8 -1 1) 1) (fx= (overlap a -1 1 1 4) 0)
+              (fx= (overlap a 9223372036854775804 8 -9223372036854775808 1) 1)
+              (fx= (overlap a -9223372036854775808 1 9223372036854775804 8) 1)
+              (fx= (overlap a 4 -1 8 0) -1) (fx= (overlap a -8 9 8 4) -1)
+              (fx= (overlap a 8 4 -1 2) -1))
+         "overlap/unsigned/wrap"))
+
+;; Check FFT validation, including invalid arguments for an empty batch count.
+(def- fft-invalid! ((a Arm) (p i64) (q i64) (r i64) (s i64) (over i64)) -> i64 !ffi
+  (must! (and (fx= (fft! a p q r s 4 0 0) 0)
+              (fx= (fft! a 0 q r s 4 0 0) -1) (fx= (fft! a p 0 r s 4 0 0) -1)
+              (fx= (fft! a p q 0 s 4 0 0) -1) (fx= (fft! a p q r 0 4 0 0) -1)
+              (fx= (fft! a p q r s 0 0 0) -1) (fx= (fft! a p q r s 3 0 0) -1)
+              (fx= (fft! a p q r s -1 0 0) -1) (fx= (fft! a p q r s over 0 0) -1)
+              (fx= (fft! a p q r s 2147483648 0 0) -1)
+              (fx= (fft! a p q r s 1 -1 0) -1) (fx= (fft! a p q r s 1 over 0) -1)
+              (fx= (fft! a p q r s 4 0 2) -1) (fx= (fft! a p q r s 4 0 -1) -1)
+              (fx= (fft! a p p r s 1 1 0) -1) (fx= (fft! a p (ffi-ptr-add p 4) r s 4 1 0) -1)
+              (fx= (fft! a p q (ffi-ptr-add p 12) s 4 1 0) -1)
+              (fx= (fft! a p q r p 4 1 0) -1) (fx= (fft! a p q q s 4 1 0) -1)
+              (fx= (fft! a p q r q 4 1 0) -1))
+         "FFT invalid/order/alias contracts"))
+
+;; Reject each invalid pointer and dimension even when a different dimension is zero.
+(def- linear-invalid! ((a Arm) (p i64) (q i64) (r i64) (out i64) (over i64)) -> i64 !ffi
+  (must! (and (fx= (axpy! a p q 0 1.0) 0) (fx= (axpy! a 0 q 0 1.0) -1) (fx= (axpy! a p 0 0 1.0) -1)
+              (fx= (axpy! a p q -1 1.0) -1) (fx= (axpy! a p q over 1.0) -1)
+              (fx= (axpy! a p (ffi-ptr-add p 4) 5 1.0) -1) (fx= (axpy! a (ffi-ptr-add p 4) p 5 1.0) -1)
+              (fx= (dot! a 0 q 0 out) -1) (fx= (dot! a p 0 0 out) -1) (fx= (dot! a p q 0 0) -1)
+              (fx= (dot! a p q -1 out) -1) (fx= (dot! a p q over out) -1)
+              (fx= (dot! a p q 5 p) -1) (fx= (dot! a p q 5 (ffi-ptr-add q 4)) -1)
+              (fx= (ger! a p q r 0 5 1.0) 0) (fx= (ger! a p q r 5 0 1.0) 0)
+              (fx= (ger! a 0 q r 0 0 1.0) -1) (fx= (ger! a p 0 r 0 0 1.0) -1) (fx= (ger! a p q 0 0 0 1.0) -1)
+              (fx= (ger! a p q r -1 0 1.0) -1) (fx= (ger! a p q r 0 -1 1.0) -1)
+              (fx= (ger! a p q r over 0 1.0) -1) (fx= (ger! a p q r 0 over 1.0) -1)
+              (fx= (ger! a p p r 2 5 1.0) -1) (fx= (ger! a p q (ffi-ptr-add p 36) 2 5 1.0) -1)
+              (fx= (solve! a p q 0) 0) (fx= (solve! a 0 q 0) -1) (fx= (solve! a p 0 0) -1)
+              (fx= (solve! a p q -1) -1) (fx= (solve! a p q over) -1) (fx= (solve! a p p 2) -1))
+         "linear invalid/order/alias contracts"))
+
+;; Assert rejected calls do not touch any buffer, including the DOT result word.
+(def- invalid! ((a Arm)) -> i64 (!ffi !dyn)
+  (let* ((g (guard! 144)) (p (guard-data g)) (q (ffi-ptr-add p 40)) (r (ffi-ptr-add p 80))
+         (s (ffi-ptr-add p 104)) (d (ffi-ptr-add p 136)) (over 1073741825))
+    (fill! p 36 73 0)
+    (fft-invalid! a p q r s over)
+    (linear-invalid! a p q r d over)
+    (must! (f64= (worst-gap p (lambda ((i i64)) -> f64 (sample i 73)) 0 36 0.0) 0.0) "rejection mutated a buffer")
+    (must! (and (fx= (dot! a p q 0 d) 0) (f64= (ffi-read-f64 d 0) 0.0)) "empty DOT must store zero")
+    (unguard! g)))
+
+;; Special values must reach the actual output, and NaN must not disappear from the gap check.
+(def- special! ((a Arm)) -> i64 (!ffi !dyn)
+  (let* ((g (guard! 304)) (p (guard-data g)) (q (ffi-ptr-add p 136))
+         (c (ffi-ptr-add p 272)) (s (ffi-ptr-add p 280)) (d (ffi-ptr-add p 296))
+         (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0))
+         (isnan (lambda ((v f64)) -> bool (not (f64= v v)))))
+    (do-range (i 0 34) (f32! p i 0.0) (f32! q i 1.0))
+    (f32! c 0 1.0) (f32! s 0 0.0)
+    (f32! p 0 inf)
+    (must! (and (fx= (fft! a p q c s 2 1 0) 0) (f64= (f32@ p 0) inf) (f64= (f32@ p 1) inf)) "FFT Inf")
+    (f32! p 1 nan)
+    (must! (and (fx= (fft! a p q c s 2 1 1) 0) (funcall isnan (f32@ p 0)) (funcall isnan (f32@ p 1))) "FFT NaN")
+    (f32! p 0 0.0) (f32! p 1 inf) (f32! p 32 inf) (f32! p 33 nan)
+    (f32! q 0 1.0) (f32! q 1 1.0)
+    (must! (and (fx= (axpy! a p q 34 1.0) 0) (f64= (f32@ q 32) inf) (funcall isnan (f32@ q 33))) "AXPY Inf/NaN")
+    (must! (and (fx= (dot! a p q 33 d) 0) (f64= (ffi-read-f64 d 0) inf)) "DOT Inf")
+    (must! (and (fx= (dot! a p q 34 d) 0) (funcall isnan (ffi-read-f64 d 0))) "DOT NaN")
+    (must! (and (fx= (ger! a q c p 1 34 1.0) 0) (f64= (f32@ q 32) inf) (funcall isnan (f32@ q 33))) "GER Inf/NaN")
+    (do-range (i 0 3) (f32! p i 0.0))
+    (do-range (j 0 3)
+      (f32! p j nan)
+      (must! (not (f64< (worst-gap p (lambda ((i i64)) -> f64 0.0) 0 3 0.0) 1.0e-5)) "actual NaN escaped gap")
+      (f32! p j 0.0)
+      (must! (not (f64< (worst-gap p (lambda ((i i64)) -> f64 (if (fx= i j) nan 0.0)) 0 3 0.0) 1.0e-5))
+             "oracle NaN escaped gap"))
+    (f32! p 0 1.0) (f32! p 2 0.25) (f32! q 0 2.0) (f32! q 1 3.0)
+    (dolist (bad (list 0.0 -1.0 nan inf))
+      (f32! p 3 bad)
+      (must! (and (fx= (solve! a p q 2) -1) (f64= (f32@ q 0) 2.0) (f64= (f32@ q 1) 3.0)) "bad Cholesky diagonal"))
+    (unguard! g)))
+
+;; Per-lane checks: lanes 0..7 of an 8-wide vector each carry NaN, Inf, FLT_MAX and
+;; subnormal values through AXPY and DOT without losing them to a neighbor lane.
+(def- lane-case! ((a Arm)) -> i64 (!ffi !dyn)
+  (let* ((g (guard! 288)) (x (guard-data g)) (y (ffi-ptr-add x 140)) (d (ffi-ptr-add y 140))
+         (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0))
+         (isnan (lambda ((v f64)) -> bool (not (f64= v v)))))
+    (do-range (j 0 8)
+      (do-range (i 0 8) (f32! x i 1.0) (f32! y i 1.0))
+      (f32! x j inf)
+      (must! (and (fx= (axpy! a x y 8 1.0) 0) (f64= (f32@ y j) inf)) (cat "AXPY Inf lane " (str j)))
+      (do-range (i 0 8) (f32! x i 1.0) (f32! y i 1.0))
+      (f32! x j nan) (f32! y j 1.0)
+      (must! (and (fx= (axpy! a x y 8 1.0) 0) (funcall isnan (f32@ y j))) (cat "AXPY NaN lane " (str j)))
+      (do-range (i 0 8) (f32! x i 1.0) (f32! y i 1.0))
+      (f32! x j 3.4028235e38)
+      (must! (and (fx= (dot! a x y 8 d) 0) (f64> (ffi-read-f64 d 0) 0.0)) (cat "DOT FLT_MAX lane " (str j)))
+      (do-range (i 0 32) (f32! x i 0.0) (f32! y i 1.0))
+      (f32! x j 1.0e-40)
+      (must! (and (fx= (dot! a x y 32 d) 0) (f64> (ffi-read-f64 d 0) 0.0)) (cat "DOT subnormal lane " (str j)))
+      (do-range (i 0 32) (f32! x i 1.0) (f32! y i 1.0))
+      (f32! x (fx+ 8 j) inf)
+      (must! (and (fx= (dot! a x y 32 d) 0) (f64= (ffi-read-f64 d 0) inf)) (cat "DOT Inf lane " (str (fx+ 8 j))))
+      (do-range (i 0 32) (f32! x i 1.0) (f32! y i 1.0))
+      (f32! x (fx+ 16 j) nan)
+      (must! (and (fx= (dot! a x y 32 d) 0) (funcall isnan (ffi-read-f64 d 0))) (cat "DOT NaN lane " (str (fx+ 16 j))))
+      (do-range (i 0 32) (f32! x i 0.0) (f32! y i 1.0))
+      (f32! x (fx+ 24 j) -1.0e-40)
+      (must! (and (fx= (dot! a x y 32 d) 0) (f64< (ffi-read-f64 d 0) 0.0)) (cat "DOT neg subnormal lane " (str (fx+ 24 j)))))
+    (unguard! g)))
+
+;; Short rows widen before multiplying. Probe overflow cancellation, underflow,
+;; and the low bits of a non-dyadic product rather than just checking mild inputs.
+(def- dot-precision! ((a Arm)) -> i64 (!ffi !dyn)
+  (let* ((g (guard! 272)) (x (guard-data g)) (y (ffi-ptr-add x 132)) (d (ffi-ptr-add y 132)))
+    (do-range (i 0 31) (f32! x i 0.0) (f32! y i 1.0))
+    (f32! x 0 1.0e30) (f32! y 0 1.0e30)
+    (f32! x 8 -1.0e30) (f32! y 8 1.0e30)
+    (f32! x 30 -1.0)
+    (must! (and (fx= (dot! a x y 31 d) 0) (f64= (ffi-read-f64 d 0) -1.0)) "DOT overflow cancellation")
+    (f32! x 0 1.0e-40) (f32! y 0 1.0e-40) (f32! x 8 0.0) (f32! x 30 0.0)
+    (must! (and (fx= (dot! a x y 31 d) 0) (f64> (ffi-read-f64 d 0) 0.0)
+                (f64= (ffi-read-f64 d 0) (dot-oracle x y 31 0 0.0))) "DOT product underflow")
+    (f32! x 0 1.0000001192092896) (f32! y 0 1.0000001192092896)
+    (must! (and (fx= (dot! a x y 31 d) 0) (f64= (ffi-read-f64 d 0) (dot-oracle x y 31 0 0.0))) "DOT product rounding")
+    (unguard! g)))
+
+;; Across dispatch and tail boundaries, verify cancellation, rounding, product and sum
+;; overflow protection, and a huge scalar tail. The x86 fenv mask is INVALID|DIVBYZERO|OVERFLOW.
+(def- dot-contract! ((a Arm) (n i64) (wide i64)) -> i64 (!ffi !dyn)
+  (let* ((b 6) (stride (fx* 4 n)) (bytes (fx* b stride)) (flags 13)
+         (xg (guard! bytes)) (yg (guard! bytes)) (dg (guard! (fx* b 8)))
+         (x (guard-data xg)) (y (guard-data yg)) (d (guard-tail dg (fx* b 8)))
+         (simd (and (fx= wide 1) (fx>= n 32))) (p 1.0000001192092896)
+         (p2 (f64* p p)) (big (f32-bits->f64 2139095039)) (big2 (f64* big big))
+         (want (f64-vec-make b 0.0)))
+    (do-range (i 0 (fx* n b)) (f32! y i 1.0))
+    (f32! x 0 1.0e20) (f32! x 1 1.0) (f32! x 8 -1.0e20)
+    (f32! x n p) (f32! y n p)
+    (f32! x (fx* 2 n) big) (f32! y (fx* 2 n) big)
+    (f32! x (fx+ (fx* 2 n) 8) (f64- 0.0 big)) (f32! y (fx+ (fx* 2 n) 8) big)
+    (f32! x (fx- (fx* 3 n) 1) -1.0)
+    (f32! x (fx- (fx* 4 n) 1) big) (f32! y (fx- (fx* 4 n) 1) big)
+    (do-range (i 0 n)
+      (f32! x (fx+ (fx* 4 n) i) (sample i 17))
+      (f32! y (fx+ (fx* 4 n) i) (sample i 43))
+      (f32! x (fx+ (fx* 5 n) i) 1.0e19)
+      (f32! y (fx+ (fx* 5 n) i) 1.0e19))
+    (let* ((want (f64-vec-set want 0 (if simd 1.0 0.0)))
+           (want (f64-vec-set want 1 (if simd (round32 p2) p2)))
+           (want (f64-vec-set want 2 -1.0))
+           (want (f64-vec-set want 3 big2))
+           (off4 (fx* 4 stride)) (off5 (fx* 5 stride))
+           (want (f64-vec-set want 4 (dot-oracle (ffi-ptr-add x off4) (ffi-ptr-add y off4) n 0 0.0)))
+           (want (f64-vec-set want 5 (dot-oracle (ffi-ptr-add x off5) (ffi-ptr-add y off5) n 0 0.0))))
+      (must! (fx= (c-feclear flags) 0) "clear DOT batch fenv")
+      (let* ((rc (dots! a x y n b d)) (fenv (c-fetest flags)))
+        (must! (and (fx= rc 0) (fx= fenv 0)) "batched DOT status and fenv"))
+      (do-range (i 0 b)
+        (must! (f64= (ffi-read-f64 d (fx* i 8)) (f64-vec-ref want i))
+               (cat "batched DOT contract n=" (str n) " row=" (str i))))
+      (do-range (i 0 b)
+        (let ((off (fx* i stride)))
+          (must! (fx= (c-feclear flags) 0) "clear DOT fenv")
+          (let* ((rc (dot! a (ffi-ptr-add x off) (ffi-ptr-add y off) n d)) (fenv (c-fetest flags)))
+            (must! (and (fx= rc 0) (fx= fenv 0)) "single DOT status and fenv"))
+          (must! (f64= (ffi-read-f64 d 0) (f64-vec-ref want i))
+                 (cat "single DOT contract n=" (str n) " row=" (str i))))))
+    (unguard! xg) (unguard! yg) (unguard! dg)))
+
+;; ---- Live FP traps (feenableexcept) ----
+
+;; FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW (1+4+8+16; inexact is 32).
+(def- trap-mask () -> i64 29)
+
+;; SIGFPE is signal 8 on x86-64 Linux. waitpid reports it in the low 7 status bits.
+(def- sigfpe () -> i64 8)
+
+;; Scratch for zeroed rlimit (RLIMIT_CORE = 0) in a forked trap child.
+(def- core-scratch! ((g Guard) (p i64)) -> i64 (!ffi !dyn)
+  (do-range (i 0 2) (ffi-write-i64 p (fx* i 8) 0))
+  0)
+
+;; One AXPY overflow shape, run under live traps in the current process.
+(def- axpy-overflow-trap-shape! ((a Arm) (g Guard)) -> i64 (!ffi !dyn)
+  (let* ((x (guard-data g)) (y (ffi-ptr-add x 40)) (d (ffi-ptr-add y 40)))
+    (ffi-write-i32 x 0 (f64->f32-bits 3.4028235e38))
+    (f32! x 1 0.0)
+    (do-range (i 0 8) (f32! y i 0.0))
+    (axpy! a x y 8 2.0)))
+
+;; One DOT invalid shape: Inf times 0 in f64 must raise FE_INVALID under traps.
+(def- dot-invalid-trap-shape! ((a Arm) (g Guard)) -> i64 (!ffi !dyn)
+  (let* ((x (guard-data g)) (y (ffi-ptr-add x 40)) (d (ffi-ptr-add y 40)))
+    (ffi-write-i32 x 0 (f64->f32-bits (f64/ 1.0 0.0)))
+    (ffi-write-i32 y 0 (f64->f32-bits 0.0))
+    (dot! a x y 1 d)))
+
+;; One DOT underflow shape: normal inputs with a product that underflows to a
+;; subnormal (1e-20 * 1e-20 = 1e-40). No subnormal input is involved, so the result
+;; is the exactly rounded subnormal regardless of input-flush settings.
+(def- dot-underflow-trap-shape! ((a Arm) (g Guard)) -> i64 (!ffi !dyn)
+  (let* ((x (guard-data g)) (y (ffi-ptr-add x 140)) (d (ffi-ptr-add y 140)))
+    (do-range (i 0 32) (f32! x i 0.0) (f32! y i 0.0))
+    (f32! x 0 1.0e-20) (f32! y 0 1.0e-20)
+    (dot! a x y 32 d)))
+
+;; One benign DOT shape: moderate values must not trap.
+(def- dot-benign-trap-shape! ((a Arm) (g Guard)) -> i64 (!ffi !dyn)
+  (let* ((x (guard-data g)) (y (ffi-ptr-add x 140)) (d (ffi-ptr-add y 140)))
+    (do-range (i 0 32) (f32! x i 1.0) (f32! y i 2.0))
+    (dot! a x y 32 d)))
+
+;; One FFT invalid shape: Inf through the butterfly must raise FE_INVALID under traps.
+(def- fft-invalid-trap-shape! ((a Arm) (g Guard)) -> i64 (!ffi !dyn)
+  (let* ((re (guard-data g)) (im (ffi-ptr-add re 16)) (co (ffi-ptr-add im 16)) (si (ffi-ptr-add co 16)))
+    (ffi-write-i32 re 4 (f64->f32-bits (f64/ 1.0 0.0)))
+    (f32! re 0 0.0)
+    (f32! im 1 0.0)
+    (f32! co 0 0.0)
+    (f32! si 0 0.0)
+    (fft! a re im co si 2 1 0)))
+
+;; Runs thunk-less trap child shapes directly in a fork. kind selects the shape inline so
+;; the child body stays small and prints nothing. Each child sets PR_SET_DUMPABLE=0 and
+;; RLIMIT_CORE=0 before enabling traps; want-sig 8 requires SIGFPE, want-sig 0 requires a
+;; clean exit through fedisableexcept. Fork and waitpid results are checked explicitly;
+;; any mismatch stops the suite instead of a silent pass.
+(def- trap-child! ((a Arm) (kind i64) (want-sig i64)) -> i64 (!io !ffi !dyn)
+  (let* ((g (guard! 288))
+         (scratch (guard! 16))
+         (sp (guard-data scratch))
+         (pid (c-fork)))
+    (cond
+      ((fx< pid 0) (progn (unguard! g) (unguard! scratch) (must! nil "fork failed for trap child") 0))
+      ((fx= pid 0)
+       (progn
+         (core-scratch! scratch sp)
+         (c-prctl 4 0)
+         (c-setrlimit 4 sp)
+         (c-feenable (trap-mask))
+         (cond
+           ((fx= kind 0) (axpy-overflow-trap-shape! a g))
+           ((fx= kind 1) (dot-invalid-trap-shape! a g))
+           ((fx= kind 2) (dot-underflow-trap-shape! a g))
+           ((fx= kind 3) (fft-invalid-trap-shape! a g))
+           (t (dot-benign-trap-shape! a g)))
+         (c-fedisable (trap-mask))
+         (c-exit 0)
+         0))
+      (t
+       (let* ((status (guard! 8))
+              (sp2 (guard-data status))
+              (got (c-waitpid pid sp2 0))
+              (st (ffi-read-i32 sp2 0)))
+         (must! (fx= got pid) "waitpid did not report the trap child")
+         (unguard! status)
+         (unguard! g)
+         (unguard! scratch)
+         (cond
+           ((fx= want-sig 0) (if (fx= st 0) 1 0))
+           ((fx= (fxand st 127) want-sig) 1)
+           (t 0)))))))
+
+;; Live trap contracts: benign DOT never traps; Inf*0, overflow and Inf FFT each trap
+;; with SIGFPE while traps are enabled. The underflow shape (normal inputs 1e-20 * 1e-20
+;; = 1e-40, an f32 subnormal result) traps with SIGFPE on the AVX2 f32 path (FE_UNDERFLOW
+;; is bit 16 in mask 29) and completes flag-free on the f64 scalar fallback, which never
+;; underflows f32. Status for the wide path is UNDER+INEXACT (48).
+(def- trap-cases-inner! ((a Arm) (wide i64)) -> i64 (!io !ffi !dyn)
+  (must! (fx= (trap-child! a 4 0) 1) "benign DOT must not trap under feenableexcept")
+  (must! (fx= (trap-child! a 0 (sigfpe)) 1) "AXPY overflow must trap under feenableexcept")
+  (must! (fx= (trap-child! a 1 (sigfpe)) 1) "DOT Inf*0 must trap under feenableexcept")
+  (must! (fx= (trap-child! a 3 (sigfpe)) 1) "FFT Inf must trap under feenableexcept")
+  (must! (fx= (trap-child! a 2 (if (fx= wide 1) (sigfpe) 0)) 1)
+         (if (fx= wide 1) "DOT underflow must trap under FE_UNDERFLOW mask 29 on AVX2"
+             "DOT underflow (f64) must not trap on fallback"))
+  (let ((rc (let* ((g (guard! 288)) (x (guard-data g)) (y (ffi-ptr-add x 140)) (d (ffi-ptr-add y 140)))
+              (do-range (i 0 32) (f32! x i 0.0) (f32! y i 0.0))
+              (f32! x 0 1.0e-20) (f32! y 0 1.0e-20)
+              (must! (fx= (c-feclear 255) 0) "clear underflow fenv")
+              (let ((rc2 (dot! a x y 32 d)) (flags (c-fetest 255)) (v (ffi-read-f64 d 0)))
+                (unguard! g)
+                (if (fx= wide 1)
+                  (must! (and (fx= rc2 0) (f64> v 0.0)
+                              (f64< (f64- v 1.0e-40) 1.0e-45) (f64< (f64- 1.0e-40 v) 1.0e-45)
+                              (fx= flags 48))
+                         (cat "DOT normal-input underflow must be the exact f32 subnormal with "
+                              "UNDER+INEXACT flags; flags=" (str flags) " v=" (str v)))
+                  (must! (and (fx= rc2 0) (f64> v 0.0)
+                              (f64< (f64- v 1.0e-40) 1.0e-45) (f64< (f64- 1.0e-40 v) 1.0e-45)
+                              (fx= flags 0))
+                         (cat "DOT normal-input underflow must be the f64 product, flag-free; flags="
+                              (str flags) " v=" (str v))))
+                0))))
+    0)
+  0)
+
+;; Live traps, skipped under Valgrind which does not deliver SIGFPE for FP exceptions.
+(def- trap-cases! ((a Arm) (wide i64)) -> i64 (!io !exec !ffi !dyn)
+  (if (under-valgrind?)
+    (progn (print (cat "[SKIP] live FP traps under Valgrind: " (arm-name a))) 0)
+    (trap-cases-inner! a wide)))
+
+;; Wrapping spans must return -1 before any access, checked first even when the work is
+;; otherwise empty. A 4-byte span at 2^64-4 ends exactly at 2^64 and does not wrap: it is
+;; accepted, then crashes on the wild pointer in a child with PR_SET_DUMPABLE=0 and
+;; RLIMIT_CORE=0 (SIGSEGV = 11). Returns 1 for a child killed by SIGSEGV, else 0.
+(def- wrap-check-inner! ((a Arm)) -> i64 (!io !ffi !dyn)
+  (let* ((g (guard! 96)) (p (guard-data g)))
+    (must! (fx= -1 (fft-wrap! a 18446744073709551612 (u64 p) (u64 p) (u64 p) 4 1 0))
+           (cat (arm-name a) " FFT with wrapping re must return -1"))
+    (must! (fx= -1 (axpy-wrap! a 18446744073709551612 (u64 p) 2 1.0))
+           (cat (arm-name a) " AXPY with wrapping x must return -1"))
+    (must! (fx= -1 (dots-wrap! a (u64 p) (u64 p) 1 1 18446744073709551612))
+           (cat (arm-name a) " DOT with wrapping out must return -1"))
+    (let ((pid (c-fork)))
+      (cond
+        ((fx< pid 0) (progn (unguard! g) (must! nil "fork failed for wrap check") 0))
+        ((fx= pid 0)
+         (let* ((scratch (guard! 16)) (sp (guard-data scratch)))
+           (core-scratch! scratch sp)
+           (c-prctl 4 0)
+           (c-setrlimit 4 sp)
+           (axpy-wrap! a 18446744073709551612 18446744073709551612 1 1.0)
+           (c-exit 0)
+           0))
+        (t
+         (let* ((status (guard! 8)) (sp2 (guard-data status))
+                (got (c-waitpid pid sp2 0)) (st (ffi-read-i32 sp2 0)))
+           (must! (fx= got pid) "waitpid did not report the wrap child")
+           (unguard! status) (unguard! g)
+           (must! (fx= (fxand st 127) 11)
+                  (cat (arm-name a) " AXPY ending exactly at 2^64 must be accepted and fault"))
+           1))))))
+
+;; Wrapping checks, with the wild-pointer SIGSEGV child skipped under Valgrind (the -1
+;; checks still run, only the faulting child is skipped).
+(def- wrap-check! ((a Arm)) -> i64 (!io !exec !ffi !dyn)
+  (if (under-valgrind?)
+    (let* ((g (guard! 96)) (p (guard-data g)))
+      (must! (fx= -1 (fft-wrap! a 18446744073709551612 (u64 p) (u64 p) (u64 p) 4 1 0))
+             (cat (arm-name a) " FFT with wrapping re must return -1"))
+      (must! (fx= -1 (axpy-wrap! a 18446744073709551612 (u64 p) 2 1.0))
+             (cat (arm-name a) " AXPY with wrapping x must return -1"))
+      (must! (fx= -1 (dots-wrap! a (u64 p) (u64 p) 1 1 18446744073709551612))
+             (cat (arm-name a) " DOT with wrapping out must return -1"))
+      (unguard! g)
+      (print (cat "[SKIP] wild-pointer SIGSEGV under Valgrind: " (arm-name a)))
+      1)
+    (wrap-check-inner! a)))
+
+;; ---- Temp-copy wide-path witness and planted faults ----
+
+;; One planted numerical fault: label, old text, new text, kind ("0" = caught required,
+;; "2" = noop must survive). The old text must occur verbatim in the kernel source.
+(type Fault (list str))
+
+;; Runs the value witness on one library: FFT round trip on n=32 and n=1, AXPY exact
+;; cells against the scalar mul/add reference, DOT f64 oracle including a huge product
+;; and cancellation rows, plus invalid and overlap probes. Returns 1 when all pass.
+;; One checked mmap for witness scratch; any of -1, MAP_FAILED or 0 fails the suite.
+(def- checked-mmap ((n i64)) -> i64 !ffi
+  (let ((p (c-mmap 0 n 3 34 -1 0)))
+    (must! (not (or (= p -1) (= p 18446744073709551615) (= p 0))) "witness mmap")
+    p))
+;; FFT + AXPY + DOT value checks for one library copy. The copy's dispatch was set by the
+;; caller; wide is its own has. Returns 1 when every check passes, else 0.
+(def- witness-fft! ((lib i64)) -> i64 (!ffi !dyn)
+  (let* ((fft (entry lib "v256_fft_radix2_batched_f32"))
+         (r (checked-mmap 8192)) (i (checked-mmap 8192))
+         (c (checked-mmap 8192)) (s (checked-mmap 8192))
+         (r0 (checked-mmap 8192)) (i0 (checked-mmap 8192)))
+    (fill! r 32 19 0) (fill! i 32 307 0)
+    (ffi-memcpy r0 r 128) (ffi-memcpy i0 i 128)
+    (do-range (k 0 16)
+      (let* ((th (f64/ (f64* 6.283185307179586 (f64 k)) 32.0)))
+        (f32! c k (c-cos th)) (f32! s k (c-sin th))))
+    (let* ((ok (and
+                 (fx= 0 (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 i64) -> i64) fft r i c s 1 1 0))
+                 (fx= 0 (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 i64) -> i64) fft r i c s 32 1 0))
+                 (fx= 0 (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 i64) -> i64) fft r i c s 32 1 1))
+                 (f64< (worst-gap r (lambda ((j i64)) -> f64 (f32@ r0 j)) 0 32 0.0) 1.0e-4)
+                 (f64< (worst-gap i (lambda ((j i64)) -> f64 (f32@ i0 j)) 0 32 0.0) 1.0e-4))))
+      (c-munmap r 8192) (c-munmap i 8192) (c-munmap c 8192) (c-munmap s 8192)
+      (c-munmap r0 8192) (c-munmap i0 8192)
+      (if ok 1 0))))
+;; AXPY exact cells, DOT f64 oracle, cancellation and huge product for one copy.
+(def- witness-lin! ((lib i64) (wide i64)) -> i64 (!ffi !dyn)
+  (let* ((axpy (entry lib "v256_axpy_f32"))
+         (dot (entry lib "v256_dot_f32"))
+         (x (checked-mmap 8192))
+         (y (checked-mmap 8192))
+         (d (checked-mmap 8192)))
+    (fill! x 34 43 0)
+    (fill! y 34 17 0)
+    (let* ((aok (and
+                   (fx= 0 (call-c-fn (c-fn (c-ptr c-ptr i64 f32) -> i64) axpy x y 34 -0.75))
+                   (f64= (worst-gap y (lambda ((j i64)) -> f64
+                                        (round32 (f64+ (sample j 17) (round32 (f64* -0.75 (sample j 43)))))) 0 34 0.0) 0.0)
+                   (fx= 0 (call-c-fn (c-fn (c-ptr c-ptr i64 c-ptr) -> i64) dot x y 33 d))
+                   (f64= (ffi-read-f64 d 0) (dot-oracle x y 33 0 0.0))))
+           (cancel (progn
+                     (do-range (k 0 33) (f32! x k 0.0) (f32! y k 1.0))
+                     (f32! x 0 1.0e20) (f32! x 1 1.0) (f32! x 8 -1.0e20)
+                     (and (fx= 0 (call-c-fn (c-fn (c-ptr c-ptr i64 c-ptr) -> i64) dot x y 32 d))
+                          (f64= (ffi-read-f64 d 0) (if (fx= wide 1) 1.0 0.0)))))
+           (huge (progn
+                   (do-range (k 0 33) (f32! x k 0.0) (f32! y k 0.0))
+                   (f32! x 0 1.0e30) (f32! y 0 1.0e30)
+                   (and (fx= 0 (call-c-fn (c-fn (c-ptr c-ptr i64 c-ptr) -> i64) dot x y 33 d))
+                        (f64> (ffi-read-f64 d 0) 0.0)
+                        (f64< (ffi-read-f64 d 0) 1.0e100)))))
+      (c-munmap x 8192)
+      (c-munmap y 8192)
+      (c-munmap d 8192)
+      (if (and aok cancel huge) 1 0))))
+;; Invalid and overlap probes for one copy.
+(def- witness-arg! ((lib i64)) -> i64 (!ffi !dyn)
+  (let* ((axpy (entry lib "v256_axpy_f32"))
+         (dot (entry lib "v256_dot_f32"))
+         (ger (entry lib "v256_ger_f32"))
+         (fft (entry lib "v256_fft_radix2_batched_f32"))
+         (ovl (entry lib "v256_fft_check_overlap"))
+         (x (checked-mmap 8192))
+         (y (checked-mmap 8192))
+         (a (checked-mmap 16384))
+         (d (checked-mmap 8192))
+         (ok (and
+               (fx= -1 (call-c-fn (c-fn (c-ptr c-ptr i64 f32) -> i64) axpy x (ffi-ptr-add x 4) 5 1.0))
+               (fx= -1 (call-c-fn (c-fn (c-ptr c-ptr i64 c-ptr) -> i64) dot x y 5 x))
+               (fx= -1 (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 i64 f32) -> i64) ger a a y 2 5 1.0))
+               (fx= -1 (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 i64) -> i64) fft x y a d 1073741825 1 0))
+               (fx= -1 (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 i64 f32) -> i64) ger a x y 2 1073741825 1.0))
+               (fx= 0 (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) ovl 8 4 12 4))
+               (fx= 0 (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) ovl 12 4 8 4))
+               (fx= 1 (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) ovl 8 5 12 9)))))
+    (c-munmap x 8192)
+    (c-munmap y 8192)
+    (c-munmap a 16384)
+    (c-munmap d 8192)
+    (if ok 1 0)))
+;; Cholesky witness: recover a known x from b = L*(L^T*x) for n=4, both dispatch paths.
+(def- witness-chol! ((lib i64)) -> i64 (!ffi !dyn)
+  (let* ((solve (entry lib "v256_cholesky_solve_f32"))
+         (n 4) (l (checked-mmap 8192)) (b (checked-mmap 8192))
+         (x (lambda ((i i64)) -> f64 (sample i 5)))
+         (ltx (lambda ((i i64)) -> f64 (chol-product n i x t i n 0.0))))
+    (do-range (i 0 n)
+      (do-range (j 0 n) (f32! l (fx+ (fx* i n) j) (factor n i j)))
+      (f32! b i (chol-product n i ltx nil 0 (fx+ i 1) 0.0)))
+    (let ((ok (and
+                 (fx= 0 (call-c-fn (c-fn (c-ptr c-ptr i64) -> i64) solve l b n))
+                 (f64< (worst-gap b x 0 n 0.0) 1.0e-6))))
+      (c-munmap l 8192) (c-munmap b 8192)
+      (if ok 1 0))))
+
+;; GER value witness: m=3 n=9 rank-1 update must match the round32 oracle exactly.
+;; n=9 exercises the vector row path on the wide copy and the scalar path on fallback.
+(def- witness-ger! ((lib i64)) -> i64 (!ffi !dyn)
+  (let* ((ger (entry lib "v256_ger_f32"))
+         (n 9) (m 3) (cells (fx* m n))
+         (a (checked-mmap 8192)) (x (checked-mmap 8192)) (y (checked-mmap 8192)))
+    (fill! a cells 29 0) (fill! x m 43 0) (fill! y n 61 0)
+    (let ((ok (and
+                (fx= 0 (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 i64 f32) -> i64) ger a x y m n -3.25))
+                (f64= (worst-gap a (lambda ((i i64)) -> f64
+                                      (round32 (f64+ (sample i 29)
+                                                     (round32 (f64* (round32 (f64* -3.25 (sample (fx/ i n) 43)))
+                                                                     (sample (fxmod i n) 61)))))) 0 cells 0.0) 0.0))))
+      (c-munmap a 8192) (c-munmap x 8192) (c-munmap y 8192)
+      (if ok 1 0))))
+(def- witness-arm! ((lib i64)) -> i64 (!ffi !dyn)
+  (let* ((wide (call-c-fn (c-fn () -> i64) (entry lib "v256_fft_has_avx2"))))
+    (if (and (or (fx= wide 0) (fx= wide 1))
+             (fx= (witness-fft! lib) 1)
+             (fx= (witness-lin! lib wide) 1)
+             (fx= (witness-chol! lib) 1)
+             (fx= (witness-ger! lib) 1)
+             (fx= (witness-arg! lib) 1))
+        1 0)))
+
+;; The temp-copy witness: both library copies (native AVX2 and forced fallback) must pass.
+(def- witness-passes! ((wide-lib i64) (base-lib i64)) -> i64 (!ffi !dyn)
+  (call-init (entry wide-lib "v256_fft_init") 0)
+  (call-init (entry base-lib "v256_fft_init") 1)
+  (if (and (fx= (witness-arm! wide-lib) 1) (fx= (witness-arm! base-lib) 1)) 1 0))
+
+;; Applies one fault to the kernel text, compiles and links two temp copies, and requires
+;; the witness outcome for its kind. A skipped fault is never counted as caught.
+(def- fault-one! ((alien str) (lk (list str)) (dir str) (src-str str) (fl Fault) (n i64)) -> i64 (!io !exec !ffi !fs !dyn)
+  (let* ((label (nth 0 fl))
+         (old (nth 1 fl))
+         (new (nth 2 fl))
+         (kind (if (equal (nth 3 fl) "2") 2 0))
+         (i (string-find src-str old 0))
+         (f (cat dir (cat "/fault" (str n))))
+         (mutated (cat (sub src-str 0 i) new (sub src-str (fx+ i (len old)) (len src-str))))
+         (so (cat f ".so"))
+         (so2 (cat f "-off.so"))
+         (obj (cat f ".o")))
+    (must! (fx>= i 0) (cat "fault target missing: " label))
+    (write-file (cat f ".als") mutated)
+    (let ((c (sh/exec-timeout 60 nil (list alien "--file" (cat f ".als") "--target" "x86-64-linux" "-O1" "--allow-fp-simd" "--verify-ir"
+                                 "--out-obj" obj) "")))
+      (must! (fx= (at c 0) 0) (cat "fault failed to compile (never counted as caught): " label " " (at c 1) (at c 2)))
+      (let ((l (sh/exec-timeout 60 nil (append lk (list "-shared" "-o" so obj)) "")))
+        (must! (fx= (at l 0) 0) (cat "fault failed to link (never counted as caught): " label))
+        (must! (fx= (at (sh/exec-timeout 60 nil (append lk (list "-shared" "-o" so2 obj)) "") 0) 0)
+               (cat "fault failed to link second copy: " label))
+        (let ((lib (c-dlopen so 2)) (lib2 (c-dlopen so2 2)))
+          (must! (not (fx= lib 0)) (cat "fault library did not load (never counted as caught): " label))
+          (must! (not (fx= lib2 0)) (cat "fault library did not load second copy (never counted): " label))
+          (let ((passes (progn (call-init (entry lib2 "v256_fft_init") 1) (witness-passes! lib lib2))))
+            (c-dlclose lib) (c-dlclose lib2)
+            (if (fx= kind 2)
+              (progn
+                (must! (fx= passes 1) (cat "noop fault failed the witness (must survive): " label))
+                (print (cat "[PASS] noop fault survived witness: " label))
+                0)
+              (progn
+                (must! (fx= passes 0) (cat "fault NOT caught: " label))
+                (print (cat "[PASS] fault caught by witness: " label))
+                1))))))))
+
+;; Runs every fault in fl starting at n, then returns the count of caught numerical faults.
+(def- faults-run! ((alien str) (lk (list str)) (dir str) (src-str str) (fl (list Fault)) (n i64) (caught i64))
+    -> i64 (!io !exec !ffi !fs !dyn)
+  (if (null fl) caught
+    (faults-run! alien lk dir src-str (cdr fl) (fx+ n 1)
+                 (fx+ caught (fault-one! alien lk dir src-str (car fl) n)))))
+
+;; The numerical faults: label, old text, new text, witness kind. The noop entry uses
+;; kind "2": it changes only a comment and must survive. Targets are verbatim kernel text.
+(def- faults () -> (list (list str))
+  (list
+    (list "FFT vector forward add becomes sub" "(v256-storeu-f32 re a (v256-add-f32 ar tr))" "(v256-storeu-f32 re a (v256-sub-f32 ar tr))" "0")
+    (list "FFT vector imag sub becomes add" "(v256-storeu-f32 im b (v256-sub-f32 ai ti))" "(v256-storeu-f32 im b (v256-add-f32 ai ti))" "0")
+    (list "FFT inverse scale uses one" "(v256-set1-f32 (f32/ 1.0 (i64->f32 n)))" "(v256-set1-f32 (f32/ 1.0 (i64->f32 1)))" "0")
+    (list "AXPY scalar add becomes sub" "(put-f32! y at (f32+ (f32* alpha (load-f32 x (+ xo i))) (load-f32 y at)))" "(put-f32! y at (f32- (f32* alpha (load-f32 x (+ xo i))) (load-f32 y at)))" "0")
+    (list "DOT per-lane flush drops chain" "(v256-storeu-f32 acc1 0 b)" "(v256-storeu-f32 acc1 0 a)" "0")
+    (list "DOT prefix always vector" "(call-leaf v256_dot_in_range x y row full)" "(call-leaf v256_dot_in_range x y row 0)" "0")
+    (list "FFT bit reverse swap frozen" "(put-f32! re a (load-f32 re b))" "(put-f32! re a (load-f32 re a))" "0")
+    (list "FFT forward twiddle sign" "(v256-set1-f32 sign)" "(v256-set1-f32 1.0)" "0")
+    (list "DOT threshold off by one" "(and (>= n 32) (cpu-has-avx2-fma))" "(and (>= n 33) (cpu-has-avx2-fma))" "0")
+    (list "Cholesky backward alpha not negated" "(call-leaf v256_axpy_vec l row b 0 i (f32-neg x))" "(call-leaf v256_axpy_vec l row b 0 i x)" "0")
+    (list "AXPY vector add becomes sub" "(v256-storeu-f32 y at (v256-add-f32" "(v256-storeu-f32 y at (v256-sub-f32" "0")
+    (list "FFT scalar forward add becomes sub" "(put-f32! re a (f32+ ar tr))" "(put-f32! re a (f32- ar tr))" "0")
+    (list "FFT scalar imag sub becomes add" "(put-f32! im b (f32- ai ti))" "(put-f32! im b (f32+ ai ti))" "0")
+    (list "FFT bit reverse carry broken" "(while (!= (bit-and j bit) 0)" "(while (!= (bit-and j 1) 0)" "0")
+    (list "Cholesky forward diag ignored" "(f64/ (f64- (f32->f64 (load-f32 b i)) sum) diag)" "(f64/ (f64- (f32->f64 (load-f32 b i)) sum) 1.0)" "0")
+    (list "DOT tail length doubled" "(- n full)" "(- n 0)" "0")
+    (list "overlap endpoint shifted" "(u< (- b a) an)" "(u<= (- b a) an)" "0")
+    (list "FFT inverse limit" "(u> inverse 1)" "(u> inverse 0)" "0")
+    (list "GER vector row alpha frozen" "(call-leaf v256_axpy_vec y 0 a (* i n) n (f32* alpha (load-f32 x i)))" "(call-leaf v256_axpy_vec y 0 a (* i n) n (f32* alpha (load-f32 x 0)))" "0")
+    (list "GER row alpha frozen" "(call-leaf v256_axpy_scalar y 0 a (* i n) n (f32* alpha (load-f32 x i)))" "(call-leaf v256_axpy_scalar y 0 a (* i n) n (f32* alpha (load-f32 x 0)))" "0")
+    (list "FFT size limit tightened to 16" "(= n 0) (u> n 1073741824) (u> batches 1073741824) (u> inverse 1)" "(= n 0) (u> n 16) (u> batches 1073741824) (u> inverse 1)" "0")
+    (list "AXPY size limit tightened to 32" "(if (u> n 1073741824) (return -1))" "(if (u> n 32) (return -1))" "0")
+    (list "DOT per-lane flush drops d chain" "(v256-storeu-f32 acc3 0 d)" "(v256-storeu-f32 acc3 0 c)" "0")
+    (list "noop comment only" ";; Reports 1 when the AVX2 path is armed" ";; Reports 1 when the AVX2 path is armed (mirrored 8-lane AVX2 ABI)" "2")))
+
+;; ---- Benchmark (opt-in, 1T and 8T) ----
+
+;; CLOCK_MONOTONIC_RAW on x86-64 Linux; use caller scratch for timespec.
+(def- clock-ns ((p i64)) -> i64 !ffi
+  (must! (fx= (c-clock 4 p) 0) "clock_gettime")
+  (fx+ (fx* (ffi-read-i64 p 0) 1000000000) (ffi-read-i64 p 8)))
+
+;; Maps n bytes of zeros for a benchmark operand.
+(def- big ((n i64)) -> i64 !ffi
+  (let ((p (c-mmap 0 n 3 34 -1 0))) (must! (not (or (= p -1) (= p 18446744073709551615) (= p 0))) "out of memory") p))
+
+;; Unmaps (address size) pairs of a flat list.
+(def- unmap-all! ((xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (c-munmap (car xs) (cadr xs)) (unmap-all! (cddr xs)))))
+
+;; One FFT or DOT call for share [lo, hi) of the benchmark work. Job layout:
+;; (kind f reps n re im co si x y total). FFT splits batches; DOT splits rows.
+;; For FFT, x/y hold pristine input; the slice is copied fresh before every call so
+;; repeated in-place FFTs never run on transformed or NaN data. For DOT, re is the f64
+;; output: one 8-byte result per row, so the share offset is lo*8 (not lo*n*4).
+(def- job-once! ((lo i64) (hi i64) (job int)) -> i64 (!ffi !dyn)
+  (let* ((w (lambda ((i i64)) -> i64 (ffi-read-i64-fx job (fx* i 8))))
+         (kind (w 0))
+         (f (w 1))
+         (n (w 3))
+         (b (fx- hi lo))
+         (re (fx+ (w 4) (if (fx= kind 0) (fx* lo (fx* n 4)) (fx* lo 8))))
+         (im (fx+ (w 5) (fx* lo (fx* n 4))))
+         (co (w 6))
+         (si (w 7))
+         (x (fx+ (w 8) (fx* lo (fx* n 4))))
+         (y (fx+ (w 9) (fx* lo (fx* n 4))))
+         (bytes (fx* b (fx* n 4))))
+    (cond
+      ((fx= kind 0)
+       (progn
+         (ffi-memcpy re x bytes) (ffi-memcpy im y bytes)
+         (if (fx= 0 (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 i64) -> i64) f re im co si n b 0)) 1 0)))
+      ((fx= 0 (call-c-fn (c-fn (c-ptr c-ptr i64 i64 c-ptr) -> i64) f x y n b re))
+       1)
+      (t 0))))
+;; Repeats one job call reps times. Returns 1 when every call succeeds.
+(def- job-rep! ((lo i64) (hi i64) (job int) (reps i64)) -> i64 (!ffi !dyn)
+  (cond
+    ((fx= reps 0) 1)
+    ((fx= 1 (job-once! lo hi job)) (job-rep! lo hi job (fx- reps 1)))
+    (t 0)))
+;; Thread entry: repeats the whole share reps times.
+(def- job-chunk ((lo i64) (hi i64) (job int)) -> i64 (!ffi !dyn)
+  (job-rep! lo hi job (ffi-read-i64-fx job 16)))
+;; Writes one job block: (kind f reps n re im co si x y total).
+(def- job! ((p i64) (kind i64) (f i64) (reps i64) (n i64) (re i64) (im i64) (co i64) (si i64) (x i64) (y i64) (total i64)) -> i64 !ffi
+  (progn
+    (ffi-write-i64 p 0 kind) (ffi-write-i64 p 8 f) (ffi-write-i64 p 16 reps) (ffi-write-i64 p 24 n)
+    (ffi-write-i64 p 32 re) (ffi-write-i64 p 40 im) (ffi-write-i64 p 48 co) (ffi-write-i64 p 56 si)
+    (ffi-write-i64 p 64 x) (ffi-write-i64 p 72 y) (ffi-write-i64 p 80 total)
+    p))
+
+;; Runs share [0, total) of the benchmark work on one thread or on the pool.
+(def- run-job! ((pool (? tp/CpuPool)) (job i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null pool)
+    (must! (fx= 1 (job-chunk 0 (ffi-read-i64-fx job 80) job)) "benchmark kernel failed")
+    (let ((r (tp/cpu-parallel-for-c! pool (ffi-read-i64-fx job 80) 1
+                                   (ffi-callback job-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) job)))
+      (must! (and (eq (car r) 'ok) (equal (cdr r) (tp/cpu-pool-threads pool))) "benchmark kernel failed on a thread"))))
+
+;; Times one call in nanoseconds.
+(def- time! ((pool (? tp/CpuPool)) (job i64)) -> i64 (!io !actors !ffi !try !dyn)
+  (let ((t0 (sys-time-ns)))
+    (run-job! pool job)
+    (fx- (sys-time-ns) t0)))
+
+;; Best time of each job over rounds [i, out). a goes first in even rounds and b in odd ones.
+(def- best2 ((pool (? tp/CpuPool)) (a i64) (b i64) (i i64) (out i64) (x i64) (y i64)) -> (pair i64 i64)
+    (!io !actors !ffi !try !dyn)
+  (if (fx= i out) (cons x y)
+    (let* ((odd (fx= (fxand i 1) 1)) (early (if odd (time! pool b) 0)) (p (time! pool a))
+           (q (if odd early (time! pool b))))
+      (best2 pool a b (fx+ i 1) out (if (fx< p x) p x) (if (fx< q y) q y)))))
+
+;; Prints 1T and 8T ns per call for the wide arm, timed against the fallback arm.
+;; NaN-fills outputs before each phase and checks every output after each phase,
+;; outside the timed loops, so 8T cannot reuse 1T results.
+(def- report! ((label str) (pool tp/CpuPool) (a i64) (b i64) (calls i64) (rounds i64)
+               (prep! (fn () i64 !ffi)) (check! (fn (str) i64 (!ffi !io !dyn))))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((huge 1152921504606846975)
+         (_p1 (funcall prep!))
+         (r (best2 nil a b 0 rounds huge huge))
+         (_c1 (funcall check! "1T"))
+         (_p2 (funcall prep!))
+         (q (best2 pool a b 0 rounds huge huge))
+         (_c2 (funcall check! "8T"))
+         (ns (lambda ((p i64)) -> str (str (f64/ (f64 p) (f64 calls))))))
+    (print (cat "[BENCH] " label ": 1T wide " (funcall ns (car r)) " ns/call, 8T wide " (funcall ns (car q))
+                " ns/call (fallback 1T " (funcall ns (cdr r)) ", 8T " (funcall ns (cdr q)) ")"))
+    (must! (and (fx< (car q) (cdr q)) (fx<= (car r) (cdr r))) (cat label ": wide path does not beat scalar"))
+    0))
+
+;; Fill n f32 cells with quiet NaN, so a skipped shard stays NaN and fails.
+(def- fill-nan32! ((p i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (f32! p i (f64/ 0.0 0.0)) (fill-nan32! p n (fx+ i 1)))))
+
+;; Fill n f64 cells with quiet NaN.
+(def- fill-nan64! ((p i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-f64 p (fx* i 8) (f64/ 0.0 0.0)) (fill-nan64! p n (fx+ i 1)))))
+
+;; FFT benchmark with n and batches. Output is checked nonzero before timing so a no-op
+;; FFT fails loudly. Fallback uses its own buffers so a no-op fallback cannot pass.
+;; Twiddles hold n/2 entries; only those are filled. Outputs are NaN-filled before the
+;; timed multi-rep run and every batch of both arms is verified after it against a fresh
+;; reference, so a callback skipping work when reps > 1 fails instead of reusing a
+;; previous correct row. Every batch is also verified after the 1T warmup against the
+;; fallback, and after the extra 1-rep runs with NaN-filled outputs.
+(def- bench-fft! ((wide Arm) (base Arm) (pool tp/CpuPool) (n i64) (batches i64) (rounds i64))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((bytes (fx* (fx* n batches) 4)) (tw (if (fx= n 1) 4 (fx* n 2)))
+         (re (big bytes)) (im (big bytes)) (co (big tw)) (si (big tw))
+         (re2 (big bytes)) (im2 (big bytes))
+         (re0 (big bytes)) (im0 (big bytes))
+         (rr (big bytes)) (ii (big bytes))
+         (ja (big 4096)) (jb (big 4096)))
+    (fill! re0 (fx* n batches) 19 0) (fill! im0 (fx* n batches) 307 0)
+    (do-range (k 0 (fx/ n 2))
+      (let* ((th (f64/ (f64* 6.283185307179586 (f64 k)) (f64 n))))
+        (f32! co k (c-cos th)) (f32! si k (c-sin th))))
+    (ffi-memcpy re re0 bytes) (ffi-memcpy im im0 bytes)
+    (ffi-memcpy re2 re0 bytes) (ffi-memcpy im2 im0 bytes)
+    (job! ja 0 (arm-fft wide) 20 n re im co si re0 im0 batches)
+    (job! jb 0 (arm-fft base) 20 n re2 im2 co si re0 im0 batches)
+    (run-job! nil ja)
+    (must! (not (fx= (ffi-read-i32 re 0) 0)) "fft bench output is zero (no-op FFT?)")
+    (must! (f64> (energy re (fx* n batches) 0 0.0) 0.0) "fft bench energy is zero (no-op FFT?)")
+    (must! (fx= (fft! base re2 im2 co si n batches 0) 0) "fft bench fallback status")
+    (must! (f64< (worse (worst-gap re (lambda ((i i64)) -> f64 (f32@ re2 i)) 0 (fx* n batches) 0.0)
+                          (worst-gap im (lambda ((i i64)) -> f64 (f32@ im2 i)) 0 (fx* n batches) 0.0)) 1.0e-3)
+           "fft bench 1T output differs from fallback on some batch")
+    (ffi-memcpy rr re0 bytes) (ffi-memcpy ii im0 bytes)
+    (must! (fx= (fft! base rr ii co si n batches 0) 0) "fft bench timed reference status")
+    (report! (cat "fft n=" (str n) " batches=" (str batches)) pool ja jb 20 rounds
+      (lambda () -> i64
+        (fill-nan32! re (fx* n batches) 0) (fill-nan32! im (fx* n batches) 0)
+        (fill-nan32! re2 (fx* n batches) 0) (fill-nan32! im2 (fx* n batches) 0))
+      (lambda ((phase str)) -> i64
+        (must! (f64< (worse (worst-gap re (lambda ((i i64)) -> f64 (f32@ rr i)) 0 (fx* n batches) 0.0)
+                            (worst-gap im (lambda ((i i64)) -> f64 (f32@ ii i)) 0 (fx* n batches) 0.0)) 1.0e-3)
+               (cat "fft bench timed " phase " wide output differs on some batch"))
+        (must! (f64< (worse (worst-gap re2 (lambda ((i i64)) -> f64 (f32@ rr i)) 0 (fx* n batches) 0.0)
+                            (worst-gap im2 (lambda ((i i64)) -> f64 (f32@ ii i)) 0 (fx* n batches) 0.0)) 1.0e-3)
+               (cat "fft bench timed " phase " scalar output differs on some batch"))
+        0))
+    (ffi-memcpy re2 re0 bytes) (ffi-memcpy im2 im0 bytes)
+    (must! (fx= (fft! base re2 im2 co si n batches 0) 0) "fft bench fallback status 8T")
+    (must! (f64< (worse (worst-gap re (lambda ((i i64)) -> f64 (f32@ re2 i)) 0 (fx* n batches) 0.0)
+                          (worst-gap im (lambda ((i i64)) -> f64 (f32@ im2 i)) 0 (fx* n batches) 0.0)) 1.0e-3)
+           "fft bench 8T output differs from fallback on some batch")
+    (ffi-memcpy rr re0 bytes) (ffi-memcpy ii im0 bytes)
+    (must! (fx= (fft! base rr ii co si n batches 0) 0) "fft bench reference status")
+    (ffi-write-i64 ja 16 1) (ffi-write-i64 jb 16 1)
+    (fill-nan32! re (fx* n batches) 0) (fill-nan32! im (fx* n batches) 0)
+    (run-job! nil ja)
+    (must! (f64< (worse (worst-gap re (lambda ((i i64)) -> f64 (f32@ rr i)) 0 (fx* n batches) 0.0)
+                          (worst-gap im (lambda ((i i64)) -> f64 (f32@ ii i)) 0 (fx* n batches) 0.0)) 1.0e-3)
+           "fft bench 1T wide NaN-filled output differs on some batch")
+    (fill-nan32! re (fx* n batches) 0) (fill-nan32! im (fx* n batches) 0)
+    (run-job! pool ja)
+    (must! (f64< (worse (worst-gap re (lambda ((i i64)) -> f64 (f32@ rr i)) 0 (fx* n batches) 0.0)
+                          (worst-gap im (lambda ((i i64)) -> f64 (f32@ ii i)) 0 (fx* n batches) 0.0)) 1.0e-3)
+           "fft bench 8T wide NaN-filled output differs on some batch")
+    (fill-nan32! re2 (fx* n batches) 0) (fill-nan32! im2 (fx* n batches) 0)
+    (run-job! nil jb)
+    (must! (f64< (worse (worst-gap re2 (lambda ((i i64)) -> f64 (f32@ rr i)) 0 (fx* n batches) 0.0)
+                          (worst-gap im2 (lambda ((i i64)) -> f64 (f32@ ii i)) 0 (fx* n batches) 0.0)) 1.0e-3)
+           "fft bench 1T scalar NaN-filled output differs on some batch")
+    (fill-nan32! re2 (fx* n batches) 0) (fill-nan32! im2 (fx* n batches) 0)
+    (run-job! pool jb)
+    (must! (f64< (worse (worst-gap re2 (lambda ((i i64)) -> f64 (f32@ rr i)) 0 (fx* n batches) 0.0)
+                          (worst-gap im2 (lambda ((i i64)) -> f64 (f32@ ii i)) 0 (fx* n batches) 0.0)) 1.0e-3)
+           "fft bench 8T scalar NaN-filled output differs on some batch")
+    (unmap-all! (list re bytes im bytes co tw si tw re2 bytes im2 bytes re0 bytes im0 bytes rr bytes ii bytes ja 4096 jb 4096))))
+
+;; DOT benchmark with n and batches rows. Outputs are NaN-filled before the timed
+;; multi-rep run and every row of both wide and scalar outputs is verified after it
+;; against the oracle, so a callback skipping work when reps > 1 fails instead of
+;; reusing a previous correct row. Every row of both arms is also verified after 1T
+;; and 8T with NaN-filled outputs, so a no-op callback on 7 of 8 shards fails
+;; immediately instead of reusing a previous correct row.
+(def- bench-dot! ((wide Arm) (base Arm) (pool tp/CpuPool) (n i64) (batches i64) (rounds i64))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((bytes (fx* (fx* n batches) 4))
+         (x (big bytes)) (y (big bytes)) (o (big (fx* batches 8))) (o2 (big (fx* batches 8)))
+         (ja (big 4096)) (jb (big 4096)))
+    (fill! x (fx* n batches) 17 0) (fill! y (fx* n batches) 43 0)
+    (job! ja 1 (arm-dots wide) 2000 n o 0 0 0 x y batches)
+    (job! jb 1 (arm-dots base) 2000 n o2 0 0 0 x y batches)
+    (run-job! nil ja)
+    (do-range (r 0 batches)
+      (must! (f64= (ffi-read-f64 o (fx* r 8))
+                   (dot-oracle (ffi-ptr-add x (fx* (fx* r n) 4)) (ffi-ptr-add y (fx* (fx* r n) 4)) n 0 0.0))
+             (cat "dot bench oracle differs on row " (str r))))
+    (report! (cat "dot n=" (str n) " rows=" (str batches)) pool ja jb 2000 rounds
+      (lambda () -> i64
+        (fill-nan64! o batches 0)
+        (fill-nan64! o2 batches 0))
+      (lambda ((phase str)) -> i64
+        (do-range (r 0 batches)
+          (must! (f64= (ffi-read-f64 o (fx* r 8))
+                       (dot-oracle (ffi-ptr-add x (fx* (fx* r n) 4)) (ffi-ptr-add y (fx* (fx* r n) 4)) n 0 0.0))
+                 (cat "dot bench timed " phase " wide oracle differs on row " (str r))))
+        (do-range (r 0 batches)
+          (must! (f64= (ffi-read-f64 o2 (fx* r 8))
+                       (dot-oracle (ffi-ptr-add x (fx* (fx* r n) 4)) (ffi-ptr-add y (fx* (fx* r n) 4)) n 0 0.0))
+                 (cat "dot bench timed " phase " scalar oracle differs on row " (str r))))
+        0))
+    (ffi-write-i64 ja 16 1) (ffi-write-i64 jb 16 1)
+    (fill-nan64! o batches 0)
+    (run-job! nil ja)
+    (do-range (r 0 batches)
+      (must! (f64= (ffi-read-f64 o (fx* r 8))
+                   (dot-oracle (ffi-ptr-add x (fx* (fx* r n) 4)) (ffi-ptr-add y (fx* (fx* r n) 4)) n 0 0.0))
+             (cat "dot bench 1T wide NaN-filled oracle differs on row " (str r))))
+    (fill-nan64! o batches 0)
+    (run-job! pool ja)
+    (do-range (r 0 batches)
+      (must! (f64= (ffi-read-f64 o (fx* r 8))
+                   (dot-oracle (ffi-ptr-add x (fx* (fx* r n) 4)) (ffi-ptr-add y (fx* (fx* r n) 4)) n 0 0.0))
+             (cat "dot bench 8T wide NaN-filled oracle differs on row " (str r))))
+    (fill-nan64! o2 batches 0)
+    (run-job! nil jb)
+    (do-range (r 0 batches)
+      (must! (f64= (ffi-read-f64 o2 (fx* r 8))
+                   (dot-oracle (ffi-ptr-add x (fx* (fx* r n) 4)) (ffi-ptr-add y (fx* (fx* r n) 4)) n 0 0.0))
+             (cat "dot bench 1T scalar NaN-filled oracle differs on row " (str r))))
+    (fill-nan64! o2 batches 0)
+    (run-job! pool jb)
+    (do-range (r 0 batches)
+      (must! (f64= (ffi-read-f64 o2 (fx* r 8))
+                   (dot-oracle (ffi-ptr-add x (fx* (fx* r n) 4)) (ffi-ptr-add y (fx* (fx* r n) 4)) n 0 0.0))
+             (cat "dot bench 8T scalar NaN-filled oracle differs on row " (str r))))
+    (unmap-all! (list x bytes y bytes o (fx* batches 8) o2 (fx* batches 8) ja 4096 jb 4096))))
+
+;; Test-only adapter for the AXPY wide-path witness, kept outside production source.
+(def- test-adapter-axpy () -> str
+  "
+(static-i64 test-axpy-bit 0 :atomic)
+(def test_axpy ((reset i64)) -> i64
+  (if (!= reset 0) (static-atomic-store! test-axpy-bit 0))
+  (return (static-atomic-load test-axpy-bit)))
+")
+
+;; Builds one witnessed library from shipped source with the AVX2 AXPY vector loop
+;; setting test-axpy-bit inside the loop (not at entry), so scalar fallback leaves it clear.
+(def- build-witnessed-axpy! ((alien str) (cc (list str)) (dir str) (so str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((src (read-file (src-path)))
+         (old "(v256-loadu-f32 y at))))")
+         (new "(v256-loadu-f32 y at)))\n        (static-atomic-store! test-axpy-bit 1))")
+         (s1 (s/replace-all src old new))
+         (f (cat dir "/witnessed_axpy.als")) (obj (cat so ".o")))
+    (must! (not (equal s1 src)) "witnessed AXPY marker target missing")
+    (write-file f (cat s1 (test-adapter-axpy)))
+    (step! "compile witnessed AXPY"
+           (list alien "--file" f "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--allow-static-mut"
+                 "--verify-ir" "--out-obj" obj))
+    (step! "link witnessed AXPY" (append cc (list "-shared" "-o" so obj)))
+    0))
+
+;; Deterministic AXPY wide-path witness: the witnessed AVX2 loop must set its bit on the
+;; native arm and leave it clear on scalar fallback. No timing, no coin toss.
+(def- axpy-proof! ((alien str) (lk (list str)) (dir str)) -> i64 (!io !exec !ffi !fs !fs-ro !dyn)
+  (let* ((so (cat dir "/witnessed_axpy.so")) (so2 (cat dir "/witnessed_axpy_off.so")))
+    (build-witnessed-axpy! alien lk dir so)
+    (step! "link witnessed AXPY second copy" (append lk (list "-shared" "-o" so2 (cat so ".o"))))
+    (let* ((lib (c-dlopen so 2)) (lib2 (c-dlopen so2 2)))
+      (must! (not (= lib 0)) "cannot load witnessed AXPY")
+      (must! (not (= lib2 0)) "cannot load witnessed AXPY second copy")
+      (call-init (entry lib "v256_fft_init") 0)
+      (call-init (entry lib2 "v256_fft_init") 1)
+      (let* ((has (call-c-fn (c-fn () -> i64) (entry lib "v256_fft_has_avx2")))
+             (has2 (call-c-fn (c-fn () -> i64) (entry lib2 "v256_fft_has_avx2"))))
+        (must! (and (fx= has 1) (fx= has2 0)) "witnessed AXPY dispatch must be wide then fallback"))
+      (let* ((axpy (entry lib "v256_axpy_f32")) (axpy2 (entry lib2 "v256_axpy_f32"))
+             (tst (entry lib "test_axpy")) (tst2 (entry lib2 "test_axpy"))
+             (n 16) (bytes 64)
+             (xg (guard! bytes)) (yg (guard! bytes)) (x (guard-data xg)) (y (guard-data yg)))
+        (fill! x n 43 0) (fill! y n 17 0)
+        (call-c-fn (c-fn (i64) -> i64) tst 1)
+        (call-c-fn (c-fn (i64) -> i64) tst2 1)
+        (must! (fx= (call-c-fn (c-fn (c-ptr c-ptr i64 f32) -> i64) axpy x y n -0.75) 0) "witnessed AXPY wide status")
+        (must! (fx= (call-c-fn (c-fn (i64) -> i64) tst 0) 1) "AVX2 AXPY vector loop did not run (bit clear on wide)")
+        (must! (f64= (worst-gap y (lambda ((i i64)) -> f64 (round32 (f64+ (sample i 17) (round32 (f64* -0.75 (sample i 43)))))) 0 n 0.0) 0.0) "witnessed AXPY wide values")
+        (fill! x n 43 0) (fill! y n 17 0)
+        (must! (fx= (call-c-fn (c-fn (c-ptr c-ptr i64 f32) -> i64) axpy2 x y n -0.75) 0) "witnessed AXPY fallback status")
+        (must! (fx= (call-c-fn (c-fn (i64) -> i64) tst2 0) 0) "scalar fallback must not set the AVX2 AXPY bit")
+        (must! (f64= (worst-gap y (lambda ((i i64)) -> f64 (round32 (f64+ (sample i 17) (round32 (f64* -0.75 (sample i 43)))))) 0 n 0.0) 0.0) "witnessed AXPY fallback values")
+        (unguard! xg) (unguard! yg)
+        (c-dlclose lib) (c-dlclose lib2)
+        (print "[PASS] AXPY deterministic witness: wide sets bit, fallback leaves it clear")
+        0))))
+
+;; Times both arms on one and eight threads.
+(def- bench! ((wide Arm) (base Arm)) -> i64 (!io !actors !ffi !try !dyn)
+  (let ((pool (tp/cpu-pool-create 8)))
+    (must! (fx= (tp/cpu-pool-threads pool) 8) "could not start eight threads")
+    (print (cat "[BENCH] " (arm-name wide) " vs " (arm-name base)))
+    (bench-fft! wide base pool 4096 64 5)
+    (bench-fft! wide base pool 16384 16 5)
+    (bench-dot! wide base pool 1024 512 5)
+    (must! (fx= (tp/cpu-pool-destroy! pool) 7) "the pool did not join its threads")))
+
+;; ---- Suite ----
+
+;; Prints a PASS line with the measured gap, or stops if it is above the limit.
+(def- pass! ((label str) (err f64) (limit f64)) -> i64 !io
+  (must! (or (f64= err limit) (f64< err limit)) (cat label ": gap " (str err) " is above " (str limit)))
+  (print (cat "[PASS] " label ": worst gap " (str err) " (limit " (str limit) ")"))
+  0)
+
+;; Runs every accuracy, special, invalid and trap check on one arm.
+;; sizes and lanes run on both paths; trap underflow is wide-only (f64 path never underflows f32).
+(def- check-arm! ((arm Arm)) -> i64 (!io !exec !ffi !dyn)
+  (let ((nm (arm-name arm)) (wide (call-c-fn (c-fn () -> i64) (arm-has arm))))
+    (check-ranges! arm)
+    (invalid! arm)
+    (special! arm)
+    (lane-case! arm)
+    (dot-precision! arm)
+    (dolist (n (list 16 31 32 33 63 64 65 79 80 95 96 111 112 127 128 129)) (dot-contract! arm n wide))
+    (print (cat "[PASS] DOT cancellation n=32: " (if (fx= wide 1) "1" "0") "; fetestexcept=0"))
+    (do-range (n 1 48) (vector-case! arm n (fxand n 1)))
+    (dolist (n (list 1 17 33)) (batch-case! arm n))
+    (dolist (n (list 1 15 16 17 31 32 33 65)) (ger-case! arm n))
+    (ger-invalid-finite! arm)
+    (print (cat "[PASS] " nm " GER finite-overflow NaN"))
+    (dolist (n (list 1 2 19 37)) (solve-case! arm n))
+    (overlap-last! arm)
+    (print (cat "[PASS] " nm " last-element overlaps rejected both directions"))
+    (dot-chunk! arm)
+    (print (cat "[PASS] " nm " DOT chunk boundary exact"))
+    (chol-edge! arm)
+    (print (cat "[PASS] " nm " Cholesky n=94 and -0.0 diagonal"))
+    (let ((e (fft-sweep! arm (list 1 2 4 8 16 32 64 128 256 512 1024 4096) 0 0.0)))
+      (print (cat "[PASS] " (if (fx= wide 1) "AVX2" "scalar") " parity; worst FFT absolute gap=" (str e))))
+    (trap-cases! arm wide)
+    (print (cat "[PASS] " nm " live feenableexcept trap contracts"))
+    (wrap-check! arm)
+    (print (cat "[PASS] " nm " wrapping spans return -1 before any access"))
+    0))
+
+;; Compiles the kernels at one level and links two temp library copies, one per path.
+(def- build! ((alien str) (lk (list str)) (dir str) (level str) (old (? str)) (wide bool) (scalar bool)) -> (list Arm)
+    (!io !exec !ffi)
+  (let* ((obj (cat dir "/v256" level ".o")) (so (cat dir "/v256" level ".so")) (so2 (cat dir "/v256" level "-off.so")))
+    (step! (cat "compile " level)
+           (list alien "--file" (src-path) "--target" "x86-64-linux" level "--allow-fp-simd" "--verify-ir" "--out-obj"
+                 obj))
+    (step! "link" (append lk (list "-shared" "-o" so obj)))
+    (step! "link" (append lk (list "-shared" "-o" so2 obj)))
+    (print (cat "[PASS] " level " object passes the IR verifier"))
+    (list (load-arm so level scalar old wide) (load-arm so2 level t old nil))))
+
+;; Unloads each library.
+(def- close-arms! ((xs (list Arm))) -> i64 !ffi
+  (if (null xs) 0 (progn (c-dlclose (arm-lib (car xs))) (close-arms! (cdr xs)))))
+
+;; Builds, checks, witnesses and times the kernels in a scratch directory. When the
+;; hardware probe reports no AVX2, the scalar suite still runs, the wide-path witness and
+;; faults are skipped, and the suite exits 0 with a column-1 [SKIP].
+(def- run-suite ((alien str) (lk (list str)) (dir str)) -> i64 (!io !exec !actors !ffi !fs !fs-ro !try !dyn)
+  (let* ((old (sh/getenv "ALIEN_NO_AVX2"))
+         (hw (hardware-v256? alien lk dir))
+         (off (env-off))
+         (wide (and hw (not (fx= off 1))))
+         (arms (append (build! alien lk dir "-O2" old wide (not hw)) (build! alien lk dir "-O1" old wide (not hw))))
+         (mode (sh/getenv "ALIEN_V256_FFT_BENCH")))
+    (cond
+      ((not hw)
+       (progn
+         (check-arm! (car arms))
+         (print "[SKIP] simd_v256_fft hardware paths: host lacks AVX2 + FMA")
+         (close-arms! arms)
+         (print "[PASS] simd_v256_fft scalar-only")
+         0))
+      ((fx= off 1)
+       (progn
+         (if (fx= (len arms) 4) 0 (error "expected four arms"))
+         (do-range (k 0 2)
+           (check-arm! (nth (fx* k 2) arms))
+           (check-arm! (nth (fx+ (fx* k 2) 1) arms)))
+         (print "[SKIP] wide-path witness under ALIEN_NO_AVX2=1: AVX2 disabled, no re-init")
+         (print "[SKIP] planted faults under ALIEN_NO_AVX2=1: wide path disabled")
+         (cond
+           ((equal mode "1") (print "[SKIP] benchmark under ALIEN_NO_AVX2=1: wide path disabled"))
+           (t (print "[PASS] benchmark off (ALIEN_V256_FFT_BENCH unset or 0)")))
+         (close-arms! arms)
+         (print "[PASS] simd_v256_fft")
+         0))
+      (t
+       (progn
+         (if (fx= (len arms) 4) 0 (error "expected four arms"))
+         (do-range (k 0 2)
+           (check-arm! (nth (fx* k 2) arms))
+           (check-arm! (nth (fx+ (fx* k 2) 1) arms)))
+         (let ((base (witness-passes! (arm-lib (car arms)) (arm-lib (cadr arms)))))
+           (must! (fx= base 1) "baseline witness failed on the unmodified kernel")
+           (print "[PASS] baseline temp-copy witness passes on the unmodified kernel"))
+         (axpy-proof! alien lk dir)
+         (let ((caught (faults-run! alien lk dir (read-file (src-path)) (faults) 0 0)))
+           (must! (fx= caught 23) (cat "only " (str caught) " of 23 numerical faults were caught (need 100%)"))
+           (print (cat "[PASS] " (str caught) " of 23 numerical faults caught; noop survived")))
+         (cond
+           ((equal mode "1") (bench! (car arms) (cadr arms)))
+           (t (print "[PASS] benchmark off (ALIEN_V256_FFT_BENCH unset or 0)")))
+         (close-arms! arms)
+         (print "[PASS] simd_v256_fft")
+         0)))))
+
+;; Entry point: runner links this file with --link-exe and calls main.
+(def main () -> i64 (!io !exec !actors !ffi !fs !fs-ro !try !dyn)
+  (let ((alien (or (sh/getenv "ALIEN") "build/alien")) (lk (ch/cc-command)))
+    (cond
+      ((not (equal (ch/host-target) "x86-64-linux")) (print "[SKIP-SUITE] simd_v256_fft: needs an x86-64 host") 0)
+      ((not (sh/exec-p alien)) (print "[SKIP-SUITE] simd_v256_fft: " alien " not found") 0)
+      ((null lk) (print "[SKIP-SUITE] simd_v256_fft: host linker not found") 0)
+      (t (sh/with-temp-dir "v256fft" (lambda ((dir str)) -> i64 (run-suite alien lk dir)))))))
