@@ -57,7 +57,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   the order of a map walk. They now keep their order in the source. The generated code was correct in every order.
 - **AlienDB guide:** The [known problems](db.md#known-problems-acknowledged-writes-can-be-lost) of the `ALNR` cluster now
   name the `async` tier: a power failure of one server and the outage of another can lose a write that a majority has
-  acknowledged. They also say that neither a replica nor a session notices a directory or a port of another cluster.
+  acknowledged. They also say that neither a replica nor a session notices a directory or a port of another cluster, and
+  that a replica doesn't notice a directory of another shard either. A group that just has its majority takes no writes
+  any more after an attempt to add a replica. The guide says how to get it back without removing the primary.
 - The AlienMVC guide warns about two problems of the live sync (`mvc.sync`, `mvc.sync_broker`, `mvc.sync_http`, `touch.offline_sync`). Unsent changes of a client can be lost when its session
   ends or after a full reload, and after a restore of the server a client can keep old rows and miss new ones without an error. The guide says what an app has to do in both cases.
 - The AlienMVC guide warns that an app with more than 64 MiB of rows gets no checkpoints any more and reports no error.
