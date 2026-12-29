@@ -8,6 +8,7 @@
 (import abi.header_check :as hdr)
 (import result :as res)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import touch.fe_sexpr :as sx)
 (import touch.proto_ids :as p)
 
@@ -644,19 +645,20 @@
              "resolve-clang-with fails closed when no clang exists"))))))
 
 ;; Run `argv` under Valgrind Memcheck with `0xb4` malloc poison and strict zero-leak enforcement.
-(def- babi-vg-check ((vg (? str)) (argv (list str)) (what str)) -> i64 (!io !exec)
+(def- babi-vg-check ((vg (? str)) (dir str) (argv (list str)) (what str)) -> i64 (!io !fs-ro !exec)
   (if (null vg)
     (progn (print (cat "  [SKIP] Valgrind 0xb4 " what ": valgrind not found")) 0)
     (babi-expect
       (babi-run-ok?
-        (append (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all"
-                      "--malloc-fill=0xb4" "--free-fill=0xde" "-q")
-                argv)
+        (vgs/valgrind-argv vg dir
+          (append (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all"
+                        "--malloc-fill=0xb4" "--free-fill=0xde" "-q")
+                  argv))
         (cat "Valgrind 0xb4 " what))
       (cat "Valgrind 0xb4 + 0 leaks: " what))))
 
 ;; Build and verify the pure-Alien 120 Hz animation driver linked without any C translation unit.
-(def- babi-test-anim-e2e ((cc str) (tgt str) (dir str) (vg (? str))) -> i64 (!io !fs !exec)
+(def- babi-test-anim-e2e ((cc str) (tgt str) (dir str) (vg (? str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((leaf (cat dir "/am_anim_abi.o"))
          (clk (cat dir "/anim_clock.o"))
          (drv (cat dir "/anim_bench.o"))
@@ -679,7 +681,7 @@
                              (babi-has-sub (at r 1) "1236952456470")
                              (babi-has-sub (at r 1) "4947809810322"))
              "bench-anim-120hz 2 3 runs end-to-end with Pure-Alien clock leaf")
-           (babi-vg-check vg (list bin "1" "2") "bench-anim-120hz"))))))
+           (babi-vg-check vg dir (list bin "1" "2") "bench-anim-120hz"))))))
 
 ;; Encode little-endian u32 for compact ATSC script construction.
 (def- babi-le32 ((v i64)) -> str
@@ -716,7 +718,7 @@
 
 ;; Build and verify app_first_frame and app_turns (AOT + VM fallback) end-to-end plus Valgrind 0xb4.
 (def- babi-test-app-e2e ((cc str) (tgt str) (dir str) (core-leaves (list str)) (w5-c str) (w5-ambc str) (vg (? str)))
-  -> i64 (!io !fs !exec)
+  -> i64 (!io !fs !fs-ro !exec)
   (let* ((slab-o (cat dir "/app_abi.o"))
          (no-aot (cat dir "/app_no_aot.o"))
          (ff-o (cat dir "/app_first_frame.o"))
@@ -758,12 +760,12 @@
            (babi-expect (and (fx= (at r-aot 0) 0) (fx= (at r-vm 0) 0)
                              (fx= (at r-vm-no-bc 0) 1) (fx= (at r-bad 0) 1))
              "app-turns AOT + VM-fallback pass good ATSC and reject missing AMBC / truncated ATSC")
-           (babi-vg-check vg (list ff-bin "--check") "app-first-frame")
-           (babi-vg-check vg (list turns-vm atsc w5-ambc) "app-turns-vm"))))))
+           (babi-vg-check vg dir (list ff-bin "--check") "app-first-frame")
+           (babi-vg-check vg dir (list turns-vm atsc w5-ambc) "app-turns-vm"))))))
 
 ;; Build and verify bench_engine (--end-to-end) and bench_reload_iter with Pure-Alien ABI leaves + Valgrind 0xb4.
 (def- babi-test-engine-e2e ((cc str) (tgt str) (dir str) (all-leaves (list str)) (w1-ambc str) (vg (? str)))
-  -> i64 (!io !fs !exec)
+  -> i64 (!io !fs !fs-ro !exec)
   (let* ((clk (cat dir "/eng_clock.o"))
          (no-aot (cat dir "/eng_no_aot.o"))
          (eng-leaf (cat dir "/engine_leaf_s.o"))
@@ -802,8 +804,8 @@
              "bench-engine w1 --end-to-end runs with Pure-Alien clock + no-aot leaves")
            (babi-expect (and (fx= (at r-rel 0) 0) (babi-has-sub (at r-rel 1) "trial_ns="))
              "bench-reload-iter w1 --trials 2 runs with Pure-Alien ABI leaves")
-           (babi-vg-check vg (list eng-bin "w1" w1-ambc "abi" "1" "1" "1" "vm" "--end-to-end") "bench-engine")
-           (babi-vg-check vg (list rel-bin w1-ambc "--trials" "1") "bench-reload-iter"))))))
+           (babi-vg-check vg dir (list eng-bin "w1" w1-ambc "abi" "1" "1" "1" "vm" "--end-to-end") "bench-engine")
+           (babi-vg-check vg dir (list rel-bin w1-ambc "--trials" "1") "bench-reload-iter"))))))
 
 ;; Take the first `n` elements of `xs` in order.
 (def- babi-take ((xs (list str)) (n i64) (acc (list str))) -> (list str)
@@ -819,7 +821,7 @@
          (tgt (babi-host-target))
          (cc (babi-find-cc))
          (vg (sh/which "valgrind")))
-    (if (and (not fast) (null vg)) (print "[SKIP] bench_abi Valgrind: valgrind not found") nil)
+    (if (null vg) (print "[SKIP] bench_abi Valgrind: valgrind not found") nil)
     (cond
       ((equal tgt "")
        (print "[SKIP] bench_abi live link checks: unsupported host target")

@@ -3,7 +3,7 @@
 ;;; (am_rt_slab.h of 2c9a2987), apart from the arena_id of the second code slot, which an AOT-only build no longer names.
 ;;; Every other expected value is spelled out.
 ;;;
-;;; s is a cleared slab of 262,144 bytes that pretends to start at address base: 4096, or one with its top bit set, as every
+;;; s is a cleared slab of 393,216 bytes that pretends to start at address base: 4096, or one with its top bit set, as every
 ;;; heap address has on Android 11 and later. An arena is named by the offset of its AmArena: `arena` maps an arena_id, and
 ;;; `code-arena` a code slot.
 
@@ -352,11 +352,40 @@
     (put-u64! slab (- n 8) 0x504)
     (return (if (= (call-leaf collect slab base (+ v 2) 0 0 out) -1) 0 1))))
 
-;; Run family k, 1 to 12: 0 when every value is right. 9 to 12 are 5 to 8 at an address that is negative in 64 bits. s has
-;; 262,144 bytes and is clear, cfg and limit 68, out 24, keys 2,000 and table 1,024.
+;; 13: a source arena with used = 65,536 bytes (above the u16 ceiling), evacuating live strings from offset 0 and from
+;; the top 16 bytes at offset 65,520. Narrowing the Wasm32 used load from load-u32 to load-u16 wraps 65,536 to 0.
+(def- large-used ((s (slice u8 mut)) (base i64) (cfg (ptr u32 mut)) (out (ptr i64 mut))) -> i64
+  (let* ((frame i64 (call-leaf arena 0)) (w i64 (call-leaf width)) (size i64 (if (= w 8) 197936 197600)) (v i64 0))
+    (slice-memset! s 0 0 (len s))
+    (call-leaf config cfg 4)
+    (ptr-put-u32! cfg 0 65536)
+    (if (> (call-leaf am_rt_s_slab_plan s base cfg size 0x100000) (len s)) (return 1))
+    (set! v (call-leaf object s base frame 2 0 5 0x6f6c6c6568 0))
+    (call-leaf word-put s (+ frame (* 2 w)) 65536)
+    (if (!= (call-leaf collect s base v 0 0 out) 0) (return 1))
+    (if (or (= (call-leaf has-header s base (ptr-load-i64 out 0) 2 2 16 5) 0)
+            (!= (call-leaf field s base (ptr-load-i64 out 0) 1) 0x6f6c6c6568)
+            (!= (call-leaf used s (call-leaf arena 2)) 16))
+      (return 1))
+    (slice-memset! s 0 0 (len s))
+    (if (> (call-leaf am_rt_s_slab_plan s base cfg size 0x100000) (len s)) (return 1))
+    (call-leaf word-put s (+ frame (* 2 w)) 65520)
+    (set! v (call-leaf object s base frame 2 0 5 0x646c726f77 0))
+    (if (!= (call-leaf used s frame) 65536) (return 1))
+    (if (!= (call-leaf collect s base v 0 0 out) 0) (return 1))
+    (if (or (= (call-leaf has-header s base (ptr-load-i64 out 0) 2 2 16 5) 0)
+            (!= (call-leaf field s base (ptr-load-i64 out 0) 1) 0x646c726f77)
+            (!= (call-leaf used s (call-leaf arena 2)) 16))
+      (return 1))
+    (return 0)))
+
+;; Run family k, 1 to 13: 0 when every value is right. 9 to 12 are 5 to 8 at an address that is negative in 64 bits.
+;; Family 13 covers a source arena with 65,536 used bytes. s has 393,216 bytes and is clear, cfg and limit 68, out 24,
+;; keys 2,000 and table 1,024.
 (def am_rt_t_slab ((k i64) (s (slice u8 mut)) (none (slice u8 mut)) (cfg (ptr u32 mut)) (limit (ptr u32 mut)) (out (ptr i64 mut))
                    (keys (slice u8 mut)) (table (slice u8 mut))) -> i64
   (let ((base i64 (cond ((<= k 8) 4096) ((= (call-leaf width) 8) 0xb400007a00000000) (t 0xb4000000))))
+    (if (= k 13) (return (call-leaf large-used s 4096 cfg out)))
     (if (> k 8) (set! k (- k 4)))
     (cond
       ((= k 1) (return (call-leaf configs cfg limit)))
