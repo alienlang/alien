@@ -3,6 +3,7 @@
 
 (module vector_test_metrics
   (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg_view :as vsv)
   (import vector_test_fixtures :only (with-ok code-is-p hits-bit-eq-p all-hits-live-and-exact-p hits-contains-pk-p
                                       put-initial insert-range range-vec sidecar canon4 range-sidecar del-vec-range
                                       mk-mod-filter filtered-hits-p))
@@ -39,6 +40,12 @@
                          (hs (vc/vec-search sh floor-q 1 64 nil nil)))
                  (and (fx= (len hs) 1) (all-hits-live-and-exact-p sh qv hs nil))))))))
 
+  ;; Multi-lane cosine unit norms include both interval ends. One lane allows no tolerance.
+  (def- cosine-unit-boundaries-p () -> bool
+    (and (vsv/cosine-unit-p 2 0.999999) (vsv/cosine-unit-p 2 1.000001)
+         (not (vsv/cosine-unit-p 2 0.9999989)) (not (vsv/cosine-unit-p 2 1.0000011))
+         (vsv/cosine-unit-p 1 1.0) (not (vsv/cosine-unit-p 1 0.999999))))
+
   ;; The L2 bitmap contains the deleted nearest PK, plus two other deleted rows.
   (def- filtered-l2-p () -> bool
     (with-ok ((vs1 (range-sidecar (vc/MetricL2) 60))
@@ -65,4 +72,5 @@
 
   ;; Group 3: Cross-metric filtered search, query-time cosine floor, and RRF ranking.
   (def g-filtered-hnsw-metrics-and-rrf () -> bool
-    (and (filtered-l2-p) (ip-filtered-p) (cosine-floor-p) (rrf-order-and-cap-p))))
+    (and (filtered-l2-p) (ip-filtered-p) (cosine-floor-p) (cosine-unit-boundaries-p)
+         (rrf-order-and-cap-p))))

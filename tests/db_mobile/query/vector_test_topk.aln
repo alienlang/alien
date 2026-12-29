@@ -7,7 +7,7 @@
   (import db.vector :as dv)
   (import db_mobile.vector_seg :as vseg)
   (import db_mobile.vector_seg_view :as vsv)
-  (import vector_test_fixtures :only (with-ok all-cases-p put-initial insert-range))
+  (import vector_test_fixtures :only (with-ok code-is-p all-cases-p put-initial insert-range))
   (import vector_test_oracle :only (shape-vec shape-pk put-shape exact-topk-p ann-live-p))
   (export exact-topk-status)
 
@@ -112,9 +112,24 @@
     (let ((q (vec-make 200 1000000.75)) (best (vec-make 200 -1.0)))
       (topk-margin-ok-p 1 (vc/MetricIP) q (vec-set best 0 -1.0000001192092896) best)))
 
+  ;; The snapshot index applies the sidecar's top-k limits. Its valid exact query pins PK order
+  ;; for the tied rows, which were built in reverse key order.
+  (def- admv-search-args-p () -> bool
+    (with-ok ((idx (vseg/admv-index-build 1 1 (vc/MetricL2) 2 4 16 (vec 20 10)
+                                          (vec-make 2 (vec 1.0 0.0))
+                                          (vec-make 2 (vc/make-vectoken 1 1)))))
+      (let ((q (vec 1.0 0.0)))
+        (and (code-is-p (vseg/admv-search idx q 2 0 t nil) 1)
+             (code-is-p (vseg/admv-search idx q 0 1 t nil) 1)
+             (with-ok ((hs (vseg/admv-search idx q 2 1 t nil)))
+               (and (fx= (len hs) 2) (fx= (vc/vechit-pk (car hs)) 10)
+                    (fx= (vc/vechit-pk (car (cdr hs))) 20)
+                    (f64= (vc/vechit-score (car hs)) 0.0)))))))
+
   ;; Group 9: Identify each margin regression separately, then compare exact and ANN ranking with the oracle.
   (def exact-topk-status () -> i64
     (cond
+      ((not (admv-search-args-p)) 94)
       ((not (topk-relative-margin-ok-p)) 91)
       ((not (topk-absolute-margin-ok-p)) 92)
       ((not (topk-query-norm-margin-ok-p)) 93)

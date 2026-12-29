@@ -127,9 +127,24 @@
         (with-ok ((sr (vc/vec-sidecar-from-entries (car dec) (cadr dec) 4300800 (cddr dec))))
           (and (fx= (vc/vec-sidecar-shard-count sr) 2) (fx= (vc/vec-sidecar-live-count sr) 64))))))
 
+  ;; Dim 4096 has an odd shard capacity of 63, so its promotion threshold rounds down
+  ;; to 31. Row 32 crosses it.
+  (def- odd-cap-promote-p () -> bool
+    (let ((lanes (vec-make 4096 0.25)))
+      (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 4096 8388608))
+                (s31 (insert-rows 1 31 s0
+                       (lambda ((s vc/VecSidecar) (i i64)) -> (res/Result vc/VecSidecar vc/VecErr)
+                         (with-arena (put-initial s i (vec-set lanes 0 (f64 i)))))))
+                (s32 (with-arena (put-initial s31 32 (vec-set lanes 0 32.0)))))
+        (and (fx= (vc/vec-shard-cap-for-dim 4096) 63)
+             (not (vc/vec-sidecar-needs-promote-p s31))
+             (fx= (vc/vec-sidecar-delta-count s31) 31)
+             (vc/vec-sidecar-needs-promote-p s32)
+             (fx= (vc/vec-sidecar-delta-count s32) 32)))))
+
   ;; Group 6: Keep the 16 MiB ballast and recovered sidecar live through repeated copying GC.
   (def g-max-dim-partial-promote () -> bool
-    (and (max-dim-partial-promote-p)
+    (and (odd-cap-promote-p) (max-dim-partial-promote-p)
          (let ((ballast (mk-small-ballast 4096 nil)))
            (and (all-cases-p (list (make-CapCase 31 2048 4194304 1777 nil)
                                    (make-CapCase 384 537 4192896 537 nil)
