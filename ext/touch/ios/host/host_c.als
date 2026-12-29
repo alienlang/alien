@@ -87,7 +87,7 @@
 
 ;; ---- The touch engine ----
 
-;; am_ios_reconciler.h, am_anim.h and am_primitives.h document each one. h is an AmIosHost, main thread only.
+;; am_ios_reconciler.h, am_anim.h and lib/touch/am_core_leaf_s.aln document these calls. h is main-thread only.
 ;; anim_spring and anim_hero take a config of five doubles by address, as arm64 passes that struct: stiffness, damping, mass,
 ;; settle distance, settle speed. A handle is slot | generation << 16.
 (extern-c e_app ((h i64)) -> i64 "am_ios_host_app")

@@ -1,6 +1,12 @@
 /* am_jni_v2_prim.h -- 120 Hz physics, AMBS streaming, AmVarList, sticky headers & gesture primitives JNI exports.
  * Internal implementation fragment included only by am_jni_bridge.c. */
 
+/* Native signatures of lib/touch/am_core_leaf_s.aln; Java event/dismiss slots are widened at the call. */
+int64_t am_prim_sheet_anchor(int64_t, int64_t, int64_t, int64_t, int64_t);
+int64_t am_prim_pull_step(int64_t, size_t, int64_t);
+int64_t am_prim_sheet_step(int64_t, size_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, size_t);
+int64_t am_prim_swipe_step(int64_t, size_t, int64_t, int64_t, int64_t);
+
 /* V2 needs only the validated index, never the app pointer. Share one checked acquisition across all primitives. */
 __attribute__((noinline)) static int claim_index(jlong handle) {
   int rc = slot_lifecycle_op(handle, AM_SLOT_OP_ACQUIRE);
@@ -160,10 +166,10 @@ JNI_FN(nativeStickyHeader)(JNIEnv *env, jclass c, jlongArray ids, jlongArray top
   int64_t hm[5] = {n, tn, hn, ol, sy};
   if (!am_jni_s_sticky_op(NULL, 0, NULL, NULL, NULL, hm)) return (jint)AM_ERR_INVALID;
   if (n == 0) return 0;
-  AmPrimSection sb[128], *secs = (n <= 128) ? sb : (AmPrimSection *)malloc((size_t)n * sizeof(AmPrimSection));
+  int64_t sb[128][3]; size_t sbytes = (size_t)n * sizeof(sb[0]);
+  void *secs = n <= 128 ? sb : malloc(sbytes);
   if (!secs) return (jint)AM_ERR_OOM;
   jlong ic[128], tc[128], hc[128]; int64_t cm[3] = {0, 0, -AM_VARLIST_COORD_MAX}; bool ok = true;
-  int64_t sbytes = (int64_t)n * (int64_t)sizeof(AmPrimSection);
   for (jsize b = 0; b < n && ok; b += 128) {
     jsize cnt = (n - b < 128) ? (n - b) : 128;
     ok = read_chunk(env, ids, b, cnt, ic) && read_chunk(env, tops, b, cnt, tc) && read_chunk(env, heights, b, cnt, hc);
@@ -181,6 +187,6 @@ JNI_FN(nativeStickyHeader)(JNIEnv *env, jclass c, jlongArray ids, jlongArray top
   return (jint)rc;
 }
 
-JNI_FN_T(jlong, nativePullStep)(JNIEnv *e, jclass c, jlong s, jint ev, jlong d) { (void)e; (void)c; return am_prim_pull_step(s, (AmPrimEvent)ev, d); }
-JNI_FN_T(jlong, nativeSheetStep)(JNIEnv *e, jclass c, jlong s, jint ev, jlong y, jlong v, jlong vp, jlong kb, jlong pk, jlong tp, jboolean dm) { (void)e; (void)c; return am_prim_sheet_step(s, (AmPrimEvent)ev, y, v, vp, kb, pk, tp, dm != 0); }
-JNI_FN_T(jlong, nativeSwipeStep)(JNIEnv *e, jclass c, jlong s, jint ev, jlong tr, jlong rw, jlong aw) { (void)e; (void)c; return am_prim_swipe_step(s, (AmPrimEvent)ev, tr, rw, aw); }
+JNI_FN_T(jlong, nativePullStep)(JNIEnv *e, jclass c, jlong s, jint ev, jlong d) { (void)e; (void)c; return am_prim_pull_step(s, (uint32_t)ev, d); }
+JNI_FN_T(jlong, nativeSheetStep)(JNIEnv *e, jclass c, jlong s, jint ev, jlong y, jlong v, jlong vp, jlong kb, jlong pk, jlong tp, jboolean dm) { (void)e; (void)c; return am_prim_sheet_step(s, (uint32_t)ev, y, v, vp, kb, pk, tp, dm != 0); }
+JNI_FN_T(jlong, nativeSwipeStep)(JNIEnv *e, jclass c, jlong s, jint ev, jlong tr, jlong rw, jlong aw) { (void)e; (void)c; return am_prim_swipe_step(s, (uint32_t)ev, tr, rw, aw); }

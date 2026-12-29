@@ -109,7 +109,6 @@ AM_JNI_LEAF_HIDDEN uint32_t am_ambs_reader_is_complete(const uint8_t *r);
 #include "am_aot_rt.h"
 #include "am_runtime.h"
 #include "am_anim.h"
-#include "am_primitives.h"
 #include "am_layout_v2.h"
 _Static_assert(AM_BP_SET_PROP_I32 == 8 && AM_BP_BIND_EVENT == 11 && AM_BP_SET_FRAME == 12 && AM_BP_LIST_WINDOW == 13 &&
     AM_BP_SCROLL_TO == 14 && AM_BP_SCROLL_RESTORE == 15 && AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9 &&
@@ -194,9 +193,7 @@ _Static_assert(sizeof(AmAnimHandle) == 4 && FIELD(AmAnimHandle, slot, 0, 2) && F
     sizeof(AmVarListWindow) == 40 && TYPED(AmVarListWindow, first_idx, 0, uint32_t) &&
     TYPED(AmVarListWindow, end_idx, 4, uint32_t) && FIELD(AmVarListWindow, window_origin_y_q4, 8, 8) &&
     FIELD(AmVarListWindow, content_h_q4, 16, 8) && FIELD(AmVarListWindow, max_scroll_q4, 24, 8) &&
-    FIELD(AmVarListWindow, clamped_scroll_q4, 32, 8) && sizeof(AmPrimSection) == 24 &&
-    TYPED(AmPrimSection, id, 0, int64_t) && TYPED(AmPrimSection, top, 8, int64_t) &&
-    TYPED(AmPrimSection, height, 16, int64_t), "Anim/VarList/Prim ABI drift");
+    FIELD(AmVarListWindow, clamped_scroll_q4, 32, 8), "Anim/VarList ABI drift");
 #undef FIELD
 #undef TYPED
 _Static_assert(AM_OK == 0 && AM_STATUS_MEASURE_PENDING == 1 && AM_STATUS_PATCH_PENDING == 2 &&

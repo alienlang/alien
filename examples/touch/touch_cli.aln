@@ -1688,8 +1688,18 @@
 (def- pack-core-headers () -> (list str)
   (list "ext/touch/core/am_anim.h" "ext/touch/core/am_aot_rt.h" "ext/touch/core/am_arena.h"
         "ext/touch/core/am_layout_v2.h" "ext/touch/core/am_mem.h"
-        "ext/touch/core/am_primitives.h" "ext/touch/core/am_protocol.h"
-        "ext/touch/core/am_runtime.h"))
+        "ext/touch/core/am_protocol.h" "ext/touch/core/am_runtime.h"))
+
+;; Discover additional core headers directly included by the UIKit facade, not needed by Android.
+(def- uikit-core-headers ((lines (list str)) (seen (list str))) -> (list str)
+  (if (null lines) seen
+    (let ((line (s/trim (car lines))) (prefix "#include \"../core/"))
+      (if (and (s/starts-with line prefix) (s/ends-with line ".h\""))
+        (let* ((name (sub line (len prefix) (- (len line) 1))) (path (cat "ext/touch/core/" name)))
+          (if (and (equal (sh/basename name) name) (not (member path seen)))
+            (uikit-core-headers (cdr lines) (cons path seen))
+            (uikit-core-headers (cdr lines) seen)))
+        (uikit-core-headers (cdr lines) seen)))))
 
 ;; Reject every unsafe output before compiling any of the requested leaves.
 (def- leaf-outputs-safe? ((out-dir str) (suffix str) (specs (list (tuple str str bool)))) -> bool !fs-ro
@@ -1798,10 +1808,10 @@
          (sw-dir (cat ios-dir "/Sources/AlienTouchSwiftUI"))
          (art-dir (cat ios-dir "/Artifacts"))
          (slug (lower-ascii-loop app-name 0 (len app-name) (strbuf-new 32)))
-         (core-files (append (pack-core-sources) (pack-core-headers)))
+         (uikit "ext/touch/ios/AMUIKitHost.h")
+         (core-files (append (pack-core-sources) (uikit-core-headers (s/split-lines (read-file uikit)) (pack-core-headers))))
          (ios-files (list "ext/touch/ios/AMUIKitHost.m" "ext/touch_kit/ios/AMTouchKitAdapter.h"
-                          "ext/touch/ios/am_ios_leaf_s.h" "ext/touch/ios/am_ios_reconciler.h"
-                          "ext/touch/ios/AMUIKitHost.h")))
+                          "ext/touch/ios/am_ios_leaf_s.h" "ext/touch/ios/am_ios_reconciler.h" uikit)))
     (if (not (and (safe-mkdir-under out-root "ios/Sources/AlienTouchCore/core")
                   (safe-mkdir-under out-root "ios/Sources/AlienTouchCore/ios")
                   (safe-mkdir-under out-root "ios/Sources/AlienTouchSwiftUI")

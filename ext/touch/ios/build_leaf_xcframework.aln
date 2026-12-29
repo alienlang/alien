@@ -8,7 +8,7 @@
 ;;; One archive serves every configuration. Its separate am_ios_host_dev.o and uikit_host_dev.o members are extracted only by
 ;;; debug API references. Do not use -all_load or -force_load on this shared archive in Release: that pulls in dev-only core imports.
 ;;; Its standalone staged header combines compiler-emitted prototypes with the source-build C boundary.
-;;; AlienTouchCoreLeafS also defines the C APIs of am_primitives.h (am_prim_*) and am_layout_v2.h (am_varlist_*).
+;;; AlienTouchCoreLeafS also exports the am_prim_* leaves and the am_layout_v2.h API (am_varlist_*).
 ;;; AlienTouchCoreLeafS bundles am_core_s_*, am_anim_s_*, am_layout_s_*, am_rec_s_*, the development reload (whose
 ;;; members a release app never pulls from the archive), am_ambs_* (stream admission), am_vm_* (bytecode VM), am_rt_*
 ;;; (value runtime) and the wire codec, whose names are those of am_runtime.h. Its emitted prototypes use plain pointers, so don't include this header next to

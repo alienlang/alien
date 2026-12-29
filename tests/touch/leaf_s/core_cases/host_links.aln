@@ -279,32 +279,39 @@
                                     (cons i acc) acc))))
               (t (word-sites-loop text name (+ i 1) n nil acc))))))
 
-  ;; Offsets of the whole identifier `name` in C text, from `pos` on.
-  (def- word-sites ((text str) (name str) (pos i64) (acc (list i64))) -> (list i64)
-    (word-sites-loop text name pos (len text) (= pos 0) acc))
+  ;; Required type spellings as reported by Clang, independent of the compatibility header and parameter names.
+  (def- primitive-types () -> (list (pair str str))
+    (list (cons "sticky_header" "ptrdiff_t (const int64_t *, size_t, int64_t, int64_t *)")
+          (cons "state_kind" "int64_t (int64_t)")
+          (cons "state_offset" "int64_t (int64_t)")
+          (cons "pull_step" "int64_t (int64_t, size_t, int64_t)")
+          (cons "sheet_anchor" "int64_t (int64_t, int64_t, int64_t, int64_t, int64_t)")
+          (cons "sheet_step" "int64_t (int64_t, size_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, size_t)")
+          (cons "swipe_step" "int64_t (int64_t, size_t, int64_t, int64_t, int64_t)")))
 
-  ;; Rename the one declaration of each am_prim_<stem> to emitted_<stem>. White space may stand on both
-  ;; sides of the name. A missing, repeated, macro-redefined or non-function name is an error.
-  (def- rename-decls ((text str) (stems (list str))) -> str
-    (if (null stems) text
-      (let* ((name (cat "am_prim_" (car stems))) (sites (word-sites text name 0 nil)))
-        (if (not (= (len sites) 1))
-          (error (cat "emitted header: want one " name ", found " (str (len sites)))))
-        (if (= (byte text (car sites)) 35)
-          (error (cat "emitted header: macro redefines " name)))
-        (let ((rest (sub text (+ (car sites) (len name)) (len text))))
-          (if (not (s/starts-with (s/trim-left rest) "("))
-            (error (cat "emitted header: " name " is not a function declaration")))
-          (rename-decls (cat (sub text 0 (car sites)) "emitted_" (car stems) rest) (cdr stems))))))
+  ;; Match the exact name/type of an external FunctionDecl. Clang 23 adds an external-linkage annotation.
+  (def- ast-function? ((lines (list str)) (suffix str)) -> bool
+    (cond ((null lines) nil)
+          ((and (s/starts-with (car lines) "FunctionDecl ")
+                (not (s/contains (car lines) " static"))
+                (or (s/ends-with (car lines) suffix)
+                    (s/ends-with (car lines) (cat suffix " external-linkage")))) t)
+          (t (ast-function? (cdr lines) suffix))))
 
-  ;; Four emitted declarations intentionally spell enum/bool/pointer slots differently. Rename only
-  ;; those names in the compiler's header, never the production declarations or the other signatures.
-  (def check-primitive-header ((flags (list str)) (root str) (hdr str)) -> str (!io !exec !fs-ro)
-    (let* ((renamed (rename-decls (read-file hdr) (list "sticky_header" "pull_step" "sheet_step" "swipe_step")))
-           (r (sh/exec-cmd (append flags (list "-include" (cat root "/ext/touch/core/am_primitives.h")
-                                              "-x" "c" "-")) renamed)))
-      (if (= (at r 0) 0) (at r 1)
-        (error (cat "primitive header mismatch: " (at r 2))))))
+  ;; Require one unshadowed source declaration per leaf, with the exact ABI the compiler emitted.
+  (def- check-primitive-types ((text str) (ast (list str)) (types (list (pair str str)))) -> bool
+    (if (null types) t
+      (let* ((row (car types)) (name (cat "am_prim_" (car row)))
+             (sites (word-sites-loop text name 0 (len text) t nil)))
+        (if (not (and (= (len sites) 1) (not (= (byte text (car sites)) 35))
+                      (ast-function? ast (cat " " name " '" (cdr row) "'"))))
+          (error (cat "primitive header mismatch: expected one declaration of " name " with type " (cdr row)))
+          (check-primitive-types text ast (cdr types))))))
+
+  ;; Read the compiler-emitted header as C, without translating or injecting any declarations.
+  (def check-primitive-header ((flags (list str)) (hdr str)) -> bool (!io !exec !fs-ro)
+    (let ((ast (need-run (append flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=am_prim_" "-x" "c" hdr)))))
+      (check-primitive-types (read-file hdr) (s/split-lines ast) (primitive-types))))
 
   ;; The two readers without the rest. They reach the cursor and the record as words, where C has size_t and AmBpOp, so
   ;; these two spellings change. Clang reads them behind the C header, so it compares the return type and every parameter.
