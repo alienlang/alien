@@ -142,5 +142,71 @@
          (rc/ecenc-error (rc/ec-enc-init -1))
          (rc/ecenc-error (rc/ec-enc-init 65537))
          (rc/ecdec-error (rc/ec-dec-shrink (rc/ec-dec-init-slice "abc" -1 1) 0)))))
-;; Entry point: 0 when every group passes.
-(def main () -> i64 (let ((icdf (table))) (first-fail (list (edges icdf) (carries icdf) (random 4000 1 icdf) (t-slice-bounds) (t-budget-refusals)) 1)))
+;; Patch a prefix and compare the finalized bytes with the literal binary interval prefix.
+(def- patched-prefix ((e rc/EcEnc) (prefix i64) (bits i64) (want int)) -> bool
+  (bind ((b str) (done rc/EcEnc)) (rc/ec-enc-done (rc/ec-enc-patch-initial-bits e prefix bits))
+    (and (not (rc/ecenc-error done)) (fx= (len b) 4) (= (number b 0 0) want))))
+;; Cover the prefix before normalization, in the pending carry byte and in the finalized front bytes.
+(def- t-patch-prefix () -> bool
+  (let* ((e (rc/ec-enc-init 4))
+         (hi4 (rc/ec-encode-bin e 10 11 4))
+         (hi8 (rc/ec-encode-bin e 173 174 8))
+         (hi16 (rc/ec-encode-bin hi8 83 84 8)))
+    (and (patched-prefix hi4 3 4 (* 48 (pow2 24)))
+         (patched-prefix hi8 3 4 (* 61 (pow2 24)))
+         (patched-prefix hi16 3 4 (+ (* 61 (pow2 24)) (* 83 (pow2 16))))
+         (patched-prefix hi8 201 8 (* 201 (pow2 24)))
+         (rc/ecenc-error (rc/ec-enc-patch-initial-bits e 1 1))
+         (rc/ecenc-error (rc/ec-enc-patch-initial-bits hi8 0 0))
+         (rc/ecenc-error (rc/ec-enc-patch-initial-bits hi8 0 9)))))
+;; Two 8-bit symbols finalize one front byte and 33 raw bits flush three tail bytes.
+(def- t-encoder-shrink () -> bool
+  (let* ((e0 (rc/ec-enc-init 16))
+         (e1 (rc/ec-encode-bin (rc/ec-encode-bin e0 173 174 8) 83 84 8))
+         (e (rc/ec-enc-bits (rc/ec-enc-bits e1 1193046 25) 171 8))
+         (exact (rc/ec-enc-shrink e 4))
+         (short (rc/ec-enc-shrink e 3))
+         (roomy (rc/ec-enc-shrink e 9)))
+    (and (not (rc/ecenc-error e)) (fx= (rc/ec-enc-range-bytes e) 1) (fx= (rc/ecenc-end-offs e) 3)
+         (not (rc/ecenc-error exact)) (fx= (rc/ecenc-storage exact) 4) (rc/ecenc-error short)
+         (bind ((b str) (done rc/EcEnc)) (rc/ec-enc-done roomy)
+           (and (not (rc/ecenc-error done)) (fx= (len b) 9)
+                (= (number b 0 0) (+ (* 44371 (pow2 56)) (+ (* 171 (pow2 25)) 1193046))))))))
+;; A four-byte input whose first 31 bits encode the complement of the initial decoder value.
+(def- input-for-value ((v i64)) -> str
+  (let* ((n (fx* 2 (fx- 2147483647 v)))
+         (b0 (strbuf-push-byte! (strbuf-new 4) (fxshr n 24)))
+         (b1 (strbuf-push-byte! b0 (fxmod (fxshr n 16) 256)))
+         (b2 (strbuf-push-byte! b1 (fxmod (fxshr n 8) 256))))
+    (strbuf-to-str (strbuf-push-byte! b2 (fxmod n 256)))))
+;; Binary inverse CDF splits the initial interval at p/256, with the boundary in symbol zero.
+(def- binary-case ((p i64) (v i64) (symbol i64)) -> bool
+  (let* ((b (input-for-value v)) (d (rc/ec-dec-init b))
+         (f (rc/ec-decf-icdf-bin2 b (rc/ec-decf-from-dec d 0) p))
+         (s (rc/ec-decf-to-dec b f)) (cut (fx* p 8388608)))
+    (and (not (rc/ecdec-error s)) (fx= (rc/ecdec-val d) v) (fx= (i64-vec-ref f 11) symbol)
+         (fx= (rc/ecdec-rng s) (if (fx= symbol 0) (fx- 2147483648 cut) cut))
+         (fx= (rc/ecdec-val s) (if (fx= symbol 0) (fx- v cut) v)))))
+;; Both sides of the tie, both degenerate distributions and invalid probabilities.
+(def- t-binary-icdf () -> bool
+  (let ((d (rc/ec-dec-init "")))
+    (and (binary-case 64 536870911 1) (binary-case 64 536870912 0) (binary-case 64 536870913 0)
+         (binary-case 0 2147483647 0) (binary-case 256 2147483647 1)
+         (rc/ecdec-error (rc/ec-decf-to-dec "" (rc/ec-decf-icdf-bin2 "" (rc/ec-decf-from-dec d 0) -1)))
+         (rc/ecdec-error (rc/ec-decf-to-dec "" (rc/ec-decf-icdf-bin2 "" (rc/ec-decf-from-dec d 0) 257))))))
+;; Consuming a binary half interval adds one bit. A skip changes only the budget, preserving the next symbol.
+(def- t-skip-budget () -> bool
+  (let* ((d (rc/ec-dec-init (input-for-value 536870912))) (s (rc/ec-dec-skip-to d 37)))
+    (bind ((bit i64) (next rc/EcDec)) (rc/ec-dec-bit-logp s 1)
+      (and (fx= (rc/ec-dec-tell d) 1) (fx= (rc/ec-dec-tell s) 37) (fx= (rc/ec-dec-tell-frac s) 296)
+           (fx= bit 1) (fx= (rc/ec-dec-tell next) 38) (fx= (rc/ecdec-val next) 536870912)
+           (not (rc/ecdec-error next))))))
+;; Entry point: run the focused boundary checks before the longer randomized campaign.
+(def main () -> i64
+  (let ((icdf (table)))
+    (cond
+      ((not (t-patch-prefix)) (error "[FAIL] range coder prefix replacement"))
+      ((not (t-encoder-shrink)) (error "[FAIL] range coder storage after shrink"))
+      ((not (t-binary-icdf)) (error "[FAIL] fast binary inverse CDF split"))
+      ((not (t-skip-budget)) (error "[FAIL] range decoder skip budget"))
+      (t (first-fail (list (edges icdf) (carries icdf) (random 4000 1 icdf) (t-slice-bounds) (t-budget-refusals)) 1)))))

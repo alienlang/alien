@@ -1,5 +1,6 @@
 ;;; tests/audio_rt/dsp/ns_test.aln -- Wave 4 Slice 3 pure unit & 3-backend audit suite for WebRTC NoiseSuppressor (W8).
 (import result :as res)
+(import ml.math_pure :as mp)
 (import audio_rt.ir :as ir)
 (import audio_rt.f32_exact :as fe)
 (import audio_rt.sched :as sc)
@@ -9,7 +10,7 @@
 (import audio_rt.nodes_ns_model :as nsm)
 (import audio_rt_test_helpers :only (first-fail rep-f))
 (import compiler.backend_helpers :only (check-backends))
-(import dsp.sample_helpers :only (sample-energy xorshift32 hostile-samples finite-p finite-in-range-p max-abs))
+(import dsp.sample_helpers :only (sample-energy xorshift32 hostile-samples finite-p finite-in-range-p max-abs sample-list))
 (import audio_rt_ref_helpers :only (start mono channel profile-cases repeat-block poke near-abs))
 ;; Deterministic noisy block of length `n` (`rng` state `s0`).
 (def- noise-blk ((i i64) (n i64) (s i64) (acc (list f64))) -> (pair (list f64) i64)
@@ -202,9 +203,100 @@
                              (list (ir/SStore (ir/TF32) "probe" (ir/IConst 0) (ir/XVar "y")))) nil))
          (ratio (f64/ (leaf-float sl "probe" 0) 7.52316384526264e-37)))
     (and (finite-p ratio) (near-abs ratio 1.0 1.0e-6))))
+;; Compare both wings with the analytic sine ramp, including the unity sample on the right.
+(def- window-wings ((sl ev/Slab) (i i64)) -> bool
+  (or (fx= i 96)
+      (let ((theta (f64/ 3.141592653589793 192.0)))
+        (and (near-abs (leaf-float sl "ns_win96" i) (mp/sin (f64* theta (f64 i))) 1.0e-7)
+             (near-abs (leaf-float sl "ns_win96r" i) (mp/sin (f64* theta (f64 (fx- 96 i)))) 1.0e-7)
+             (window-wings sl (fx+ i 1))))))
+;; Read the installed 16 kHz analysis/synthesis window from reset state.
+(def- t-ns-window () -> bool
+  (window-wings (sc/schedstate-slab (start (nns/w8-ns-program 16000 2 t) 16000)) 0))
+;; Values deliberately differ across SIMD lanes, including bins adjacent to a carry boundary.
+(def- prob ((i i64)) -> f64
+  (nth (fxmod i 8) (list 0.0 0.5 0.2 0.75 0.0 0.0 0.75 0.5)))
+;; Noise and signal move in opposite directions across some bins.
+(def- prev-noise ((i i64)) -> f64 (f64 (fx+ 4 (fxmod i 3))))
+;; Include spectral bins both below and above the noise estimate.
+(def- signal ((i i64)) -> f64 (if (fx= (fxmod i 3) 0) 2.0 12.0))
+;; Fill a 132-lane f32 region from the scalar fixture.
+(def- model-fixture ((rn str) (f (fn (i64) f64 !pure))) -> sc/ConstInit
+  (sc/make-constinit rn
+    (map-list (lambda ((x f64)) -> ev/Val (ev/VF (fe/f32-round x))) (sample-list 0 132 f))))
+;; Scalar post-filter: choose the smaller of two one-pole updates across a gamma transition.
+(def- post-noise-ok ((sl ev/Slab) (i i64) (old-gamma f64)) -> bool
+  (or (fx= i 132)
+      (let* ((p (prob i)) (sg (signal i)) (n (prev-noise i)) (g (if (f64> p 0.2) 0.99 0.9))
+             (delta (f64* (f64- 1.0 p) (f64- sg n)))
+             (a (f64+ n (f64* (f64- 1.0 old-gamma) delta)))
+             (b (f64+ n (f64* (f64- 1.0 g) delta)))
+             (conservative (if (f64< p 0.2) (f64+ 3.0 (f64* 0.05 (f64- sg 3.0))) 3.0)))
+        (and (near-abs (leaf-float sl "ns_noise" i) (if (f64< a b) a b) 3.0e-6)
+             (near-abs (leaf-float sl "ns_cnoise" i) conservative 3.0e-6)
+             (post-noise-ok sl (fx+ i 1) g)))))
+;; Scalar decision-directed SNR: current energy uses current noise, history uses previous noise.
+(def- snr-ok ((sl ev/Slab) (i i64)) -> bool
+  (or (fx= i 132)
+      (let* ((sg (signal i))
+             (post (if (f64> sg 7.0) (f64- (f64/ sg 7.0001) 1.0) 0.0))
+             (history (f64/ 1.5 (f64+ (prev-noise i) 0.0001)))
+             (prior (f64+ (f64* 0.98 history) (f64* 0.02 post))))
+        (and (near-abs (leaf-float sl "ns_post_snr" i) post 1.0e-6)
+             (near-abs (leaf-float sl "ns_prior_snr" i) prior 1.0e-6)
+             (snr-ok sl (fx+ i 1))))))
+;; Evaluate the SIMD leaves against scalar equations for every bin and both arithmetic paths.
+(def- t-ns-noise-model ((fused bool)) -> bool
+  (let* ((rs (map-list (lambda ((rn str)) -> ir/Region (ir/make-region rn (ir/EF32) 132 16 (ir/KState) "probe"))
+               (list "ns_sprob" "ns_sig" "ns_pnoise_prev" "ns_cnoise" "ns_noise" "ns_wfilt" "ns_prev_asig"
+                     "ns_post_snr" "ns_prior_snr")))
+         (cs (list (model-fixture "ns_sprob" prob) (model-fixture "ns_sig" signal)
+                   (model-fixture "ns_pnoise_prev" prev-noise)
+                   (model-fixture "ns_cnoise" (lambda ((_ i64)) -> f64 3.0))
+                   (model-fixture "ns_noise" (lambda ((_ i64)) -> f64 7.0))
+                   (model-fixture "ns_wfilt" (lambda ((_ i64)) -> f64 0.25))
+                   (model-fixture "ns_prev_asig" (lambda ((_ i64)) -> f64 6.0))))
+         (sl (leaf rs (append (nsm/emit-compute-snr fused) (nsm/emit-noise-post-update fused)) cs)))
+    (and (snr-ok sl 0) (post-noise-ok sl 0 0.9))))
+;; Use libm-independent f64 exponentiation as the reference for the emitted f32 polynomial.
+(def- pow2-cases ((fused bool) (ps (list f64))) -> bool
+  (or (null ps)
+      (let* ((p (car ps))
+             (clamped (cond ((f64< p -120.0) -120.0) ((f64> p 120.0) 120.0) (t p)))
+             (sl (leaf (list (ir/make-region "probe" (ir/EF32) 4 16 (ir/KState) "probe"))
+                   (append (nsm/emit-pow2-f32 fused "p" (ir/XF32 (fe/f32-bits p)) "y")
+                           (list (ir/SStore (ir/TF32) "probe" (ir/IConst 0) (ir/XVar "y")))) nil))
+             (ratio (f64/ (leaf-float sl "probe" 0) (mp/pow 2.0 clamped))))
+        (and (near-abs ratio 1.0 8.0e-7) (pow2-cases fused (cdr ps))))))
+;; Start adjustment after frame 200 and blend speech boost with noise attenuation.
+(def- scale-case ((n i64) (enabled i64) (gain f64) (want f64)) -> bool
+  (let* ((float-let (lambda ((name str) (x f64)) -> ir/Stmt (ir/SLet name (ir/TF32) (ir/XF32 (fe/f32-bits x)))))
+         (rs (list (ir/make-region "ns_sm" (ir/EF32) 8 16 (ir/KState) "probe")))
+         (head (list (ir/SLet "nfr" (ir/TI32) (ir/XInt (ir/TI32) n))
+                     (ir/SLet "use_adj" (ir/TI32) (ir/XInt (ir/TI32) enabled))
+                     (funcall float-let "en_bef" 15.0)
+                     (funcall float-let "en_aft" (f64* 16.0 (f64* gain gain)))
+                     (funcall float-let "min_g" 0.375)
+                     (ir/SStore (ir/TF32) "ns_sm" (ir/IConst 5) (ir/XF32 (fe/f32-bits 0.25)))))
+         (sl (leaf rs (append head (append (nsm/emit-overall-scale nil)
+                       (list (ir/SStore (ir/TF32) "ns_sm" (ir/IConst 0) (ir/XVar "g_adj"))))) nil)))
+    (near-abs (leaf-float sl "ns_sm" 0) want 1.0e-6)))
+;; Probe activation, the noise gain floor, speech boost and the unity product cap.
+(def- t-ns-overall-scale () -> bool
+  (and (scale-case 200 1 0.75 1.0)
+       (scale-case 201 0 0.75 1.0)
+       (scale-case 201 1 0.25 (f64+ 0.25 (f64* 0.75 (f64- 1.0 (f64* 0.3 0.125)))))
+       (scale-case 201 1 0.75 (f64+ 0.75 (f64* 0.25 (f64+ 1.0 (f64* 1.3 0.25)))))
+       (scale-case 201 1 0.875 (f64+ 0.75 (f64/ 0.25 0.875)))))
 ;; Main entry point.
 (def main () -> i64
-  (first-fail (list (t-ns-backends) (t-ns-functional) (t-ns-extreme-finite)
-                    (t-ns-leading-silence) (t-ns-bands-overflow-guard)
-                    (t-ns-tiny-underflow) (t-ns-dc-nyquist-overflow-recovery)
-                    (t-ns-levels 0) (t-ns-upper-boundary) (t-ns-qmf-endpoint) (t-ns-pow2-floor)) 1))
+  (let ((exponents (list -121.0 -119.75 -2.5 -0.125 0.0 0.125 0.5 0.875 9.25 119.5 121.0)))
+    (cond
+      ((not (t-ns-window)) (error "[FAIL] noise suppressor window wings"))
+      ((not (and (t-ns-noise-model nil) (t-ns-noise-model t))) (error "[FAIL] noise model scalar recurrence"))
+      ((not (and (pow2-cases nil exponents) (pow2-cases t exponents))) (error "[FAIL] noise suppressor power-of-two approximation"))
+      ((not (t-ns-overall-scale)) (error "[FAIL] noise suppressor overall scale"))
+      (t (first-fail (list (t-ns-backends) (t-ns-functional) (t-ns-extreme-finite)
+                          (t-ns-leading-silence) (t-ns-bands-overflow-guard)
+                          (t-ns-tiny-underflow) (t-ns-dc-nyquist-overflow-recovery)
+                          (t-ns-levels 0) (t-ns-upper-boundary) (t-ns-qmf-endpoint) (t-ns-pow2-floor)) 1)))))
