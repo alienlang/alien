@@ -130,12 +130,28 @@
   (let ((p (bytes-find-byte-in s pos (len s) 10)))
     (if (fx< p 0) count (map-lines s (fx+ p 1) (fx+ count 1)))))
 
-;; Let workers finish the recv switches after the last readiness message, then sample the parked process.
-(def- parked-maps () -> i64 (!actors !fs-ro)
+;; The low 60 bits of the lowercase hex number in s[pos, end), which are enough for the size of a mapping.
+(def- hex60 ((s str) (pos i64) (end i64) (acc i64)) -> i64
+  (if (fx>= pos end) acc
+    (let* ((c (byte s pos)) (d (if (fx< c 58) (fx- c 48) (fx- c 87))))
+      (hex60 s (fx+ pos 1) end (fx+ (fx* (fxand acc 72057594037927935) 16) d)))))
+
+;; Sum the sizes of the "start-end ..." records in KiB. VmSize in /proc/self/status won't do: qemu-user shows its own
+;; there, which grows by 64 MiB whenever one of its threads gets a malloc arena. It lists only our mappings in maps.
+(def- map-kib ((s str) (pos i64) (kib i64)) -> i64
+  (let ((p (bytes-find-byte-in s pos (len s) 10)))
+    (if (fx< p 0) kib
+      (let* ((dash (string-find s "-" pos))
+             (bytes (fx- (hex60 s (fx+ dash 1) (string-find s " " dash) 0) (hex60 s pos dash 0))))
+        (check (fx> bytes 0) "bad mapping record")
+        (map-kib s (fx+ p 1) (fx+ kib (fx/ bytes 1024)))))))
+
+;; Let workers finish the recv switches after the last readiness message, then read the parked process's mappings.
+(def- parked-maps () -> str (!actors !fs-ro)
   (check (null (recv-timeout 50)) "unexpected reply while parking")
-  (let ((count (map-lines (read-file "/proc/self/maps") 0 0)))
-    (check (fx> count 0) "VMA count unavailable")
-    count))
+  (let ((maps (read-file "/proc/self/maps")))
+    (check (fx> (map-lines maps 0 0) 0) "VMA count unavailable")
+    maps))
 
 ;; Churn >64 KiB, park, then allocate ~10.5 KiB (half to all of a 16 KiB nursery) before parking again.
 (def- steady-allocator ((parent (pid i64)) (text str)) -> bool !actors
@@ -159,13 +175,15 @@
          (msg (sub text 0 1536))
          (ps (steady-spawn me (cat text msg) n nil)))
     (check (fx= (sum-replies n 0) (fx* n (fx* 48 65))) "first park barrier")
-    (let* ((maps1 (parked-maps))
-           (size1 (proc-kib "\nVmSize:")))
+    (let* ((text1 (parked-maps))
+           (maps1 (map-lines text1 0 0))
+           (kib1 (map-kib text1 0 0)))
       (release ps)
       (check (fx= (sum-replies n 0) (fx* n (fx* 2 65))) "second park barrier")
-      (let* ((maps2 (parked-maps))
+      (let* ((text2 (parked-maps))
+             (maps2 (map-lines text2 0 0))
              (growth (fx- maps2 maps1))
-             (kib (fx- (proc-kib "\nVmSize:") size1))
+             (kib (fx- (map-kib text2 0 0) kib1))
              (report (cat "phase1=" (str maps1) " phase2=" (str maps2) " growth=" (str growth)
                          " mapped_kib_growth=" (str kib))))
         (check (fx<= growth 64) (cat "steady park VMA budget: " report))
