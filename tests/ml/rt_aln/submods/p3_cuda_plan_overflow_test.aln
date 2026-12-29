@@ -1,0 +1,120 @@
+;;; tests/ml/rt_aln/submods/p3_cuda_plan_overflow_test.aln -- Overflow boundaries of the Pure-Alien CUDA planners.
+;;;
+;;; Alien's plain int is exact, while i64 is a 61-bit fixnum whose fx arithmetic wraps without promoting.
+;;; These checks pin those boundaries: a pooled-lookup grid refuses negative sizes instead of
+;;; returning negative extents, external buffer registration refuses byte counts that escape the
+;;; 64-bit address space, and the PNG and GIF encoders compute capacity in exact int so wrapping
+;;; products return nil instead of trapping on a short input string.
+;;; Every boundary gets its accepted neighbour too, so a fix can't pass by refusing valid work.
+
+(import cuda_core_vision_plan :as p)
+(import cuda_runtime :as rt)
+(import str :as s)
+
+;; Stops the test on a wrong value and counts the check.
+(def- expect ((name str) (got any) (want any)) -> i64
+  (if (equal got want)
+    1
+    (error (cat "p3_cuda_plan_overflow_test FAIL: " name "\n  got  " (format-sexp got) "\n  want "
+                (format-sexp want)))))
+;; Bytes i..n of an encoded image, or a marker when the encoder refused it.
+(def- head ((x (? str)) (i i64) (n i64)) -> str (if x (sub x i n) "nil"))
+;; Sum of check counts.
+(def- total ((ns (list i64)) (acc i64)) -> i64 (if (null ns) acc (total (cdr ns) (fx+ acc (car ns)))))
+
+;; ---- pooled lookup grid ----
+
+;; The roundups themselves are exact, which is why a size near INT64_MAX already met the limit check
+;; as itself. A negative size was the leak: it sits below every limit, so the planner handed back a
+;; grid with a negative block or extent instead of the nil its callers read as "grid too large".
+(def- grid-checks () -> i64
+  (total
+    (list
+      (expect "ordinary bag grid" (p/bag-grid 8 33) '(64 2 1 4))
+      (expect "wide bag grid" (p/bag-grid 8 65) '(96 4 1 2))
+      (expect "no bags" (p/bag-grid 0 33) '(64 0 1 4))
+      (expect "no width" (p/bag-grid 8 0) '(32 1 0 8))
+      ;; Both grid axes at their hardware tops, and one element past each.
+      (expect "grid x at 2^31-1" (p/bag-grid 8589934588 33) '(64 2147483647 1 4))
+      (expect "grid x past 2^31-1" (p/bag-grid 8589934589 33) nil)
+      (expect "grid y at 65535" (p/bag-grid 8 16776960) '(256 8 65535 1))
+      (expect "grid y past 65535" (p/bag-grid 8 16776961) nil)
+      (expect "bags near INT64_MAX" (p/bag-grid 9223372036854775807 33) nil)
+      (expect "width near INT64_MAX" (p/bag-grid 8 9223372036854775807) nil)
+      (expect "negative bags" (p/bag-grid -8 33) nil)
+      (expect "negative width" (p/bag-grid 8 -33) nil)
+      (expect "both negative" (p/bag-grid -9223372036854775808 -33) nil))
+    0))
+
+;; ---- external buffer registration ----
+
+;; Handle a registration issued, with the buffer count and next token of the session it returned.
+(def- issued ((s rt/Session) (addr int) (count int) (dt int)) -> (list any)
+  (let ((r (rt/register-buffer s addr count dt "")))
+    (list (rt/buffer-handle (at r 1)) (length (rt/session-buffers (at r 0))) (rt/session-next (at r 0)))))
+
+;; allocate! bounded its byte count before registering, but the exported external registration
+;; checked only the dtype and the token. A count near INT64_MAX therefore minted a live handle for
+;; far more bytes than the address space holds, and a negative count minted one too.
+(def- register-checks () -> i64
+  (let* ((s (at (rt/new-session 0 17 7) 1))
+         (edge (rt/register-buffer s 18446744073709551608 1 1 ""))
+         (zero (rt/register-buffer s 4096 0 0 "")))
+    (total
+      (list
+        ;; A refusal is handle -1 and it leaves the session exactly as it found it.
+        (expect "count at INT64_MAX" (issued s 4096 9223372036854775807 1) '(-1 0 1))
+        (expect "bytes past 2^64" (issued s 4096 2305843009213693952 1) '(-1 0 1))
+        (expect "end past 2^64" (issued s 18446744073709551608 2 1) '(-1 0 1))
+        (expect "negative count" (issued s 4096 -1 0) '(-1 0 1))
+        (expect "null address" (issued s 0 1 0) '(-1 0 1))
+        (expect "address at 2^64" (issued s 18446744073709551616 1 0) '(-1 0 1))
+        ;; The neighbours that fit still register, one-past-the-end and empty views included.
+        (expect "one-past end at 2^64" (rt/buffer-bytes (at edge 1)) 8)
+        (expect "edge handle is live" (> (rt/buffer-handle (at edge 1)) 0) t)
+        (expect "edge passes buffers-code" (rt/buffers-code (list (at edge 1))) 0)
+        (expect "empty view" (> (rt/buffer-handle (at zero 1)) 0) t)
+        (expect "ordinary buffer" (issued s 9223372036854775808 2 0) '(4294967297 1 2)))
+      0)))
+
+;; ---- image encoders ----
+
+;; The capacity guard multiplies in exact int so overflowing products return nil instead of
+;; letting a short string reach the encoder body.
+(def- png-checks () -> i64
+  (total
+    (list
+      (expect "PNG product wraps negative" (p/png-rgb "abc" 1073741824 1073741824) nil)
+      (expect "PNG product wraps to zero" (p/png-rgb "abc" 576460752303423488 4) nil)
+      (expect "PNG product wraps positive" (p/png-rgb "abc" 768614336404564651 1) nil)
+      (expect "PNG width at i64 top" (p/png-rgb "abc" 1152921504606846975 2) nil)
+      (expect "PNG short image" (p/png-rgb "abc" 2 1) nil)
+      (expect "PNG 2x1 short by one byte" (p/png-rgb "12345" 2 1) nil)
+      (expect "PNG empty image" (p/png-rgb "" 0 1) nil)
+      (expect "PNG one pixel" (head (p/png-rgb (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3)) 1 1) 1 4) "PNG")
+      (expect "PNG exact bytes" (null (p/png-rgb (s/repeat "a" 12) 2 2)) nil))
+    0))
+
+;; The GIF guard multiplies frames, height, width and 3 in exact int, with sides <= 65535 so
+;; every wrap case actually exercises the capacity check rather than the 16-bit header limit.
+(def- gif-checks () -> i64
+  (total
+    (list
+      (expect "GIF product wraps negative" (p/gif-encode "abc" 549755813888 1024 1024 10) nil)
+      (expect "GIF product wraps to zero" (p/gif-encode "abc" 576460752303423488 2 2 10) nil)
+      (expect "GIF product wraps positive" (p/gif-encode "abc" 768614336404564651 1 1 10) nil)
+      (expect "GIF frames at i64 top" (p/gif-encode "abc" 1152921504606846975 2 1 10) nil)
+      (expect "GIF width past 16 bits" (p/gif-encode (s/repeat "a" 196608) 1 1 65536 10) nil)
+      (expect "GIF height past 16 bits" (p/gif-encode (s/repeat "a" 196608) 1 65536 1 10) nil)
+      (expect "GIF short frames" (p/gif-encode "abc" 2 1 1 10) nil)
+      (expect "GIF empty frames" (p/gif-encode "" 0 1 1 10) nil)
+      (expect "GIF one frame" (head (p/gif-encode (s/repeat "a" 12) 1 2 2 10) 0 6) "GIF89a")
+      (expect "GIF widest side" (head (p/gif-encode (s/repeat "a" 196605) 1 1 65535 10) 0 6) "GIF89a")
+      (expect "GIF tallest side" (head (p/gif-encode (s/repeat "a" 196605) 1 65535 1 10) 0 6) "GIF89a"))
+    0))
+
+;; Runs every boundary and reports the count.
+(def main () -> int !io
+  (let ((n (+ (grid-checks) (register-checks) (png-checks) (gif-checks))))
+    (print (cat "[PASS] p3_cuda_plan_overflow: " (str n) " checks\n"))
+    0))
