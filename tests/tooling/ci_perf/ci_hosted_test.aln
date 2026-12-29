@@ -1,0 +1,244 @@
+;;; tests/tooling/ci_perf/ci_hosted_test.aln -- Hosted CI times: planted bad runs, short windows, job set changes and baselines.
+(import sh :as sh)
+(import str :as s)
+(import perf_guard.catalog :as pgc)
+(import perf_guard.ci_hosted :as cih)
+(import perf_guard.report :as pgr)
+(import perf_guard_verdict :as pgv)
+
+;; Prepends label to fails when ok is false.
+(def- chk ((label str) (ok bool) (fails (list str))) -> (list str) (if ok fails (cons label fails)))
+
+;; Workflow with a short chain a, b(0..1), end and a long one a, macos-arm64, end.
+(def- yml () -> str
+  (cat "on:\n  push:\njobs:\n  a:\n    name: first\n    runs-on: ubuntu-24.04\n  docs-fast:\n    name: docs\n    runs-on: ubuntu-24.04\n    needs: [a]\n"
+       "  b:\n    name: b ${{ matrix.shard }}/2\n    runs-on: ubuntu-24.04\n    needs: a\n    strategy:\n      matrix:\n        shard: [0, 1]\n"
+       "  macos-arm64:\n    runs-on: macos-15\n    needs: [a]\n  end:\n    name: end\n    runs-on: ubuntu-24.04\n    needs:\n      - docs-fast\n      - b\n      - macos-arm64\n"))
+
+;; One job of the API with name n, result r, start minute m and length sec.
+(def- job ((n str) (r str) (m str) (e str)) -> str
+  (cat "{\"name\":\"" n "\",\"run_id\":@ID@,\"run_attempt\":1,\"conclusion\":\"" r "\",\"started_at\":\"2026-12-28T10:" m "Z\",\"completed_at\":\"2026-12-28T10:" e "Z\"}"))
+
+;; Jobs of a green run. Lengths: 60, 30, 90, mac seconds and 10.
+(def- jobs ((mac str)) -> str
+  (cat "{\"total_count\":6,\"jobs\":[" (job "first" "success" "00:00" "01:00") "," (job "docs" "skipped" "01:00" "00:59") "," (job "b 0/2" "success" "05:00" "05:30") ","
+       (job "b 1/2" "success" "05:00" "06:30") "," (job "macos-arm64" "success" "20:00" mac) "," (job "end" "success" "40:00" "40:10") "]}"))
+
+;; A finished run of multi-target on main.
+(def- run () -> str
+  (cat "{\"id\":@ID@,\"run_attempt\":1,\"head_sha\":\"0123456789012345678901234567890123456789\",\"path\":\".github/workflows/multi-target.yml\",\"event\":\"push\","
+       "\"head_branch\":\"main\",\"status\":\"completed\",\"conclusion\":\"success\",\"created_at\":\"2026-12-@DAY@T10:00:00Z\"}"))
+
+;; Text x with run id i, which is also its day.
+(def- fill ((x str) (i i64)) -> str (s/replace-all (s/replace-all x "@ID@" (str i)) "@DAY@" (str i)))
+
+;; Ledger line for run text r and job text j, or "ERR <message>".
+(def- line ((r str) (j str) (y str) (i i64)) -> str !try
+  (let ((x (xa-try (lambda () -> str (cih/ingest (fill r i) (list (fill j i)) y))))) (if (eq (at x 0) 'ok) (at x 1) (cat "ERR " (str (at x 1))))))
+
+;; Green line of run i with a macOS job that ends at mac.
+(def- green ((i i64) (mac str)) -> str !try (line (run) (jobs mac) (yml) i))
+
+;; True when replacing old by new in the run and jobs gives an unusable line whose reason holds w.
+(def- bad-p ((old str) (new str) (w str)) -> bool !try
+  (let* ((r (s/replace-all (run) old new)) (j (s/replace-all (jobs "25:00") old new)) (x (line r j (yml) 11)))
+    (and (not (and (equal r (run)) (equal j (jobs "25:00")))) (s/contains x "\"usable\":false") (s/contains x w) (s/ends-with x "\"jobs\":[]}"))))
+
+;; True when the replacement makes the input an error that names w.
+(def- err-p ((old str) (new str) (w str)) -> bool !try
+  (let ((x (line (s/replace-all (run) old new) (s/replace-all (jobs "25:00") old new) (yml) 11))) (and (s/starts-with x "ERR ") (s/contains x w))))
+
+;; Numbers of a green run and every reason that makes a run unusable.
+(def- test-usable ((f (list str))) -> (list str) !try
+  (let ((g (green 11 "25:00")))
+    (->> f
+      (chk (cat "green run: " g) (and (s/contains g "\"usable\":true") (s/contains g "\"critical_path_secs\":370") (s/contains g "\"total_runner_secs\":490")
+                                      (s/contains g "\"macos_arm64_secs\":300")))
+      (chk "matrix group decides the path" (s/contains (green 11 "20:05") "\"critical_path_secs\":160"))
+      (chk "failed job" (bad-p "b 1/2\",\"run_id\":@ID@,\"run_attempt\":1,\"conclusion\":\"success" "b 1/2\",\"run_id\":@ID@,\"run_attempt\":1,\"conclusion\":\"failure" "job failed: b 1/2"))
+      (chk "cancelled job" (bad-p "end\",\"run_id\":@ID@,\"run_attempt\":1,\"conclusion\":\"success" "end\",\"run_id\":@ID@,\"run_attempt\":1,\"conclusion\":\"cancelled" "job cancelled: end"))
+      (chk "timed out job" (bad-p "end\",\"run_id\":@ID@,\"run_attempt\":1,\"conclusion\":\"success" "end\",\"run_id\":@ID@,\"run_attempt\":1,\"conclusion\":\"timed_out" "job timed_out: end"))
+      (chk "skipped job" (bad-p "end\",\"run_id\":@ID@,\"run_attempt\":1,\"conclusion\":\"success" "end\",\"run_id\":@ID@,\"run_attempt\":1,\"conclusion\":\"skipped" "job skipped: end"))
+      (chk "docs-only push" (bad-p "\"skipped\"" "\"success\"" "job success: docs"))
+      (chk "run failed although its jobs passed" (bad-p "\"completed\",\"conclusion\":\"success\"" "\"completed\",\"conclusion\":\"failure\"" "run failure"))
+      (chk "second attempt" (bad-p "\"run_attempt\":1" "\"run_attempt\":2" "not the first attempt"))
+      (chk "other branch" (bad-p "\"main\"" "\"topic\"" "not on main"))
+      (chk "manual run" (bad-p "\"push\"" "\"workflow_dispatch\"" "event workflow_dispatch"))
+      (chk "job renamed" (bad-p "\"name\":\"end\"" "\"name\":\"fin\"" "job"))
+      (chk "job ends first" (bad-p "10:40:10" "10:39:59" "job ends before it starts: end")))))
+
+;; Missing and extra jobs, and input that is refused rather than recorded.
+(def- test-input ((f (list str))) -> (list str) !try
+  (let* ((ex (cat "," (job "extra" "success" "00:00" "00:01") "]}")) (j (jobs "25:00")) (end (cat "," (job "end" "success" "40:00" "40:10"))))
+    (->> f
+      (chk "missing job" (s/contains (line (run) (s/replace-all (s/replace-all j end "") ":6," ":5,") (yml) 11) "missing job: end"))
+      (chk "extra job" (s/contains (line (run) (s/replace-all (s/replace-all j "]}" ex) ":6," ":7,") (yml) 11) "unexpected job: extra"))
+      (chk "job list cut short" (s/contains (line (run) (s/replace-all j end "") (yml) 11) "incomplete: 5 of 6"))
+      (chk "still running" (err-p "\"completed\",\"conclusion\"" "\"in_progress\",\"conclusion\"" "not completed"))
+      (chk "job of another run" (s/contains (line (run) (s/replace-all j "\"run_id\":@ID@" "\"run_id\":7") (yml) 11) "another run"))
+      (chk "job of another attempt" (s/contains (line (run) (s/replace-all j "\"run_attempt\":1" "\"run_attempt\":2") (yml) 11) "another run or attempt"))
+      (chk "impossible times" (and (err-p "10:40:10Z" "10:60:10Z" "unreadable time") (err-p "10:40:10Z" "24:40:10Z" "unreadable time") (err-p "2026-12-28T10:40" "2026-13-28T10:40" "unreadable time")
+                                   (err-p "2026-12-28T10:40" "2026-11-31T10:40" "unreadable time") (err-p "2026-12-28T10:40" "2026-02-29T10:40" "unreadable time")
+                                   (err-p "2026-12-28T10:40" "2100-02-29T10:40" "unreadable time")))
+      (chk "bad time" (err-p "10:40:10Z" "10:40:10+01" "unreadable time")) (chk "other workflow" (err-p "multi-target.yml" "release.yml" "not a watched workflow"))
+      (chk "name used twice" (s/contains (line (run) (s/replace-all j "b 1/2" "b 0/2") (yml) 11) "used twice"))
+      (chk "cycle" (s/contains (line (run) j (s/replace-all (yml) "    name: first\n" "    name: first\n    needs: [end]\n") 11) "need each other"))
+      (chk "unknown need" (s/contains (line (run) j (s/replace-all (yml) "needs: a\n" "needs: z\n") 11) "unknown job in needs"))
+      (chk "computed name" (s/contains (line (run) j (s/replace-all (yml) "name: end" "name: ${{ inputs.x }}") 11) "unreadable job name"))
+      (chk "two pages" (s/contains (str (cih/ingest (fill (run) 11) (list (cat "[{\"total_count\":0,\"jobs\":[]}]") ) (yml))) "missing job"))
+      (chk "leap year" (and (fx= (cih/seconds "2028-02-29T00:00:01Z") 1835395201) (fx= (cih/seconds "1970-01-01T00:00:00Z") 0) (fx= (cih/seconds "2026-12-28T15:26:40Z") 1798471600))))))
+
+;; Ledger line for a green lean-verify run i started by event ev.
+(def- lean-line ((i i64) (ev str)) -> str !try
+  (let ((y "on:\n  schedule:\n    - cron: '1 * * * *'\njobs:\n  one:\n    runs-on: ubuntu-24.04\n  two:\n    runs-on: ubuntu-24.04\n    needs: one\n"))
+    (line (s/replace-all (s/replace-all (run) "multi-target.yml" "lean-verify.yml") "\"push\"" (cat "\"" ev "\""))
+          (cat "{\"total_count\":2,\"jobs\":[" (job "one" "success" "00:00" "01:00") "," (job "two" "success" "02:00" "02:30") "]}") y i)))
+
+;; Which events count for the Lean workflow, and its own critical path.
+(def- test-lean ((f (list str))) -> (list str) !try
+  (let ((l (ledger (list (lean-line 11 "schedule") (lean-line 12 "schedule") (lean-line 13 "workflow_dispatch") (lean-line 14 "schedule") (lean-line 15 "schedule")))))
+    (->> f
+      (chk "Lean value" (and (fx= (val l "ci.hosted.lean_critical_path_secs") 90) (fx= (map-len (cih/hosted-values l)) 1)))
+      (chk "Lean push" (s/contains (lean-line 16 "push") "\"reason\":\"event push\"")) (chk "scheduled multi-target" (bad-p "\"push\"" "\"schedule\"" "event schedule"))
+      (chk "Lean without macOS" (not (s/contains (lean-line 11 "schedule") "macos"))))))
+
+;; Ledger of the lines ls, or an error string.
+(def- ledger ((ls (list str))) -> any !try
+  (let ((r (xa-try (lambda () -> any (cih/read-ledger (s/join-nonempty ls "\n")))))) (if (eq (at r 0) 'ok) (at r 1) (cat "ERR " (str (at r 1))))))
+
+;; Five green runs whose macOS job took 5, 1, 4, 2 and 3 minutes.
+(def- five () -> (list str) !try (list (green 11 "25:00") (green 12 "21:00") (green 13 "24:00") (green 14 "22:00") (green 15 "23:00")))
+
+;; Value of metric id in ledger l, or -99 without one. A stored -1 must not look like a missing value.
+(def- val ((l any) (id str)) -> i64 (let ((m (cih/hosted-values l))) (if (has m id) (get m id) -99)))
+
+;; Median, window, job set and damaged ledgers.
+(def- test-values ((f (list str))) -> (list str) !try
+  (let* ((mac "ci.hosted.macos_arm64_secs")
+         (fv (five))
+         (l5 (ledger fv))
+         (l4 (ledger (cdr fv)))
+         (bad (line (run) (s/replace-all (jobs "20:01") "\"conclusion\":\"success\"" "\"conclusion\":\"failure\"") (yml) 16))
+         (y2 (s/replace-all (yml) "name: end" "name: end2"))
+         (g2 (line (run) (s/replace-all (jobs "20:01") "\"end\"" "\"end2\"") y2 17)))
+    (->> f
+      (chk "median of five" (and (fx= (val l5 mac) 180) (fx= (val l5 "ci.hosted.critical_path_secs") 250) (fx= (val l5 "ci.hosted.total_runner_mins") 7)))
+      (chk "Lean has its own runs" (fx= (val l5 "ci.hosted.lean_critical_path_secs") -99))
+      (chk "four runs give no value" (and (fx= (map-len (cih/hosted-values l4)) 0) (equal (cih/hosted-note l4 mac) "no value: 4 of 5 usable runs")))
+      (chk "a bad run does not count" (and (fx= (map-len (cih/hosted-values (ledger (cons bad (cdr fv))))) 0) (fx= (val (ledger (cons bad fv)) mac) 180)))
+      (chk "newest five, in any order" (fx= (val (ledger (cons (green 20 "20:01") fv)) mac) 120))
+      (chk "time decides, not the run id" (let ((old (s/replace-all (green 30 "20:01") "2026-12-30" "2026-12-01"))) (and (fx= (val (ledger (cons old fv)) mac) 180) (fx= (val (ledger (append fv (list old))) mac) 180))))
+      (chk "same second, larger run id is newer"
+        (let* ((mk (lambda ((i i64) (m str)) -> str (s/replace-all (green i m) (cat "2026-12-" (str i)) "2026-12-11")))
+               ;; Run 16 takes 1 s. It must push out run 11, not run 16 or 15, wherever it stands: 1, 60, 240, 120 and 270 s.
+               (five-same (list (mk 11 "25:00") (mk 12 "21:00") (mk 13 "24:00") (mk 14 "22:00") (mk 15 "24:30")))
+               (l (mk 16 "20:01")))
+          (and (fx= (val (ledger (cons l five-same)) mac) 120) (fx= (val (ledger (append five-same (list l))) mac) 120) (fx= (val (ledger five-same) mac) 240)
+               (fx= (val (ledger (append (list (mk 15 "24:30") l (mk 14 "22:00")) (list (mk 13 "24:00") (mk 12 "21:00") (mk 11 "25:00")))) mac) 120))))
+      (chk "changed job set starts again" (let ((l (ledger (cons g2 fv)))) (and (fx= (map-len (cih/hosted-values l)) 0) (equal (cih/hosted-note l mac) "no value: 1 of 5 usable runs"))))
+      (chk "an older run of another job set that arrives late" (fx= (val (ledger (append fv (list (s/replace-all g2 "2026-12-17" "2026-12-02")))) mac) 180))
+      (chk "a changed job set as the last line" (fx= (map-len (cih/hosted-values (ledger (append fv (list g2))))) 0))
+      (chk "run recorded twice" (s/contains (str (ledger (cons (car fv) fv))) "recorded twice"))
+      (chk "edited number" (s/contains (str (ledger (cons (s/replace-all (car fv) "\"macos_arm64_secs\":300" "\"macos_arm64_secs\":30") (cdr fv)))) "do not follow"))
+      (chk "edited path" (s/contains (str (ledger (list (s/replace-all (car fv) "\"critical_path_secs\":370" "\"critical_path_secs\":37")))) "do not follow"))
+      (chk "edited total" (s/contains (str (ledger (list (s/replace-all (car fv) "\"total_runner_secs\":490" "\"total_runner_secs\":49")))) "do not follow"))
+      (chk "bad run without a reason" (s/contains (str (ledger (list (s/replace-all bad "job failed: first" "")))) "needs a reason"))
+      (chk "edited job time" (s/contains (str (ledger (cons (s/replace-all (car fv) "\"secs\":300" "\"secs\":30") (cdr fv)))) "do not follow"))
+      (chk "edited job set" (s/contains (str (ledger (cons (s/replace-all (car fv) "\"os\":\"macos-15\"" "\"os\":\"macos-26\"") (cdr fv)))) "do not follow"))
+      (chk "bad run called usable" (s/contains (str (ledger (list (s/replace-all bad "\"usable\":false" "\"usable\":true")))) "ledger line 1"))
+      (chk "failed job in a usable line" (s/contains (str (ledger (list (s/replace-all (car fv) "\"result\":\"success\"" "\"result\":\"failure\"")))) "not usable"))
+      (chk "other schema" (s/contains (str (ledger (list (s/replace-all (car fv) "hosted.v1" "hosted.v2")))) "unknown schema"))
+      (chk "usable line with a reason" (s/contains (str (ledger (list (s/replace-all (car fv) "\"reason\":\"\"" "\"reason\":\"x\"")))) "do not follow"))
+      (chk "second attempt in the ledger" (s/contains (str (ledger (list (s/replace-all (car fv) "\"attempt\":1" "\"attempt\":2")))) "do not follow"))
+      (chk "renamed macOS job is no zero"
+           (let* ((sw (lambda ((x str)) -> str (s/replace-all x "macos-arm64" "mac"))) (mk (lambda ((i i64)) -> str (line (run) (sw (jobs "20:05")) (sw (yml)) i)))
+                  (l (ledger (list (mk 21) (mk 22) (mk 23) (mk 24) (mk 25)))))
+             (and (fx= (val l mac) -99) (not (eq (at (xa-try (lambda () -> str (cih/baseline-line l mac))) 0) 'ok)) (fx= (val l "ci.hosted.critical_path_secs") 160) (equal (cih/hosted-note l mac) "no value: the runs have no job macos-arm64"))))
+      (chk "a renamed macOS id starts a new set"
+           (let* ((free (lambda ((x str)) -> str (s/replace-all x "      - macos-arm64\n" ""))) (new (s/replace-all (free (yml)) "  macos-arm64:\n" "  mac:\n    name: macos-arm64\n"))
+                  (mk (lambda ((i i64) (y str)) -> str (line (run) (jobs "20:05") y i))) (l (ledger (list (mk 21 (free (yml))) (mk 22 (free (yml))) (mk 23 new) (mk 24 new) (mk 25 new)))))
+             (and (fx= (map-len (cih/hosted-values l)) 0) (s/contains (mk 21 new) "\"name\":\"macos-arm64\"") (not (s/contains (mk 21 new) "macos_arm64_secs")))))
+      (chk "a missing time can not be written as -1"
+           (let* ((sw (lambda ((x str)) -> str (s/replace-all x "macos-arm64" "mac"))) (x (line (run) (sw (jobs "20:05")) (sw (yml)) 21)))
+             (and (not (stringp (ledger (list x)))) (s/contains (str (ledger (list (s/replace-all x ",\"jobs\":" ",\"macos_arm64_secs\":-1,\"jobs\":")))) "do not follow"))))
+      (chk "malformed line" (s/contains (str (ledger (list (car fv) "{"))) "ledger line 2")))))
+
+;; Number of errors for hosted budgets sz with the ledger of lines ls.
+(def- errs-n ((ls (list str)) (sz any)) -> i64 !try (len (cih/baseline-errs (ledger ls) sz (cih/hosted-ids) nil)))
+
+;; Guard row of the macOS metric at value v with a budget of 180.
+(def- row ((v i64)) -> any
+  (pgv/make-row (map "sizes" (map "ci.hosted.macos_arm64_secs" 180)) nil "ci.hosted.macos_arm64_secs" (list v) (map "perf-ok" t "quiet-ok" t)))
+
+;; A hosted budget needs a recorded baseline with the same value, and its row warns but never fails.
+(def- test-baselines ((f (list str))) -> (list str) !try
+  (let* ((mac "ci.hosted.macos_arm64_secs") (fv (five)) (b (cih/baseline-line (ledger fv) mac)) (z (map mac 180)) (ids (cih/hosted-ids)) (lb (ledger (append fv (list b)))))
+    (->> f
+      (chk "backed budget" (fx= (errs-n (append fv (list b)) z) 0)) (chk "no hosted budget" (fx= (errs-n nil (make-map)) 0))
+      (chk "budget without a line" (fx= (errs-n fv z) 1)) (chk "budget with another value" (fx= (errs-n (append fv (list b)) (map mac 181)) 1))
+      (chk "invented value" (fx= (errs-n (append fv (list (s/replace-all b "\"value\":180" "\"value\":900"))) (map mac 900)) 1))
+      (chk "line for another metric" (fx= (errs-n (append fv (list (s/replace-all b mac "ci.hosted.critical_path_secs"))) z) 1))
+      (chk "line without its runs" (fx= (errs-n (append (cdr fv) (list b)) z) 1))
+      (chk "one run five times" (fx= (errs-n (append fv (list (s/replace-all b "[15,14,13,12,11]" "[15,15,15,15,15]"))) z) 1))
+      (chk "line for another job set" (fx= (errs-n (append fv (list (s/replace-all b (sub b (fx+ (string-find b "\"jobset\"" 0) 10) (fx+ (string-find b "\"jobset\"" 0) 74)) (s/repeat "a" 64)))) z) 1))
+      (chk "picked runs" (let* ((l (list (green 16 "20:01") (green 17 "20:01") (green 18 "20:01"))) (x (s/replace-all (s/replace-all b "[15,14,13,12,11]" "[18,15,13,12,11]") "\"value\":180" "\"value\":180")))
+                           (fx= (errs-n (append l (append fv (list x))) z) 1)))
+      (chk "an older run that arrives later changes nothing"
+           (let ((late (s/replace-all (green 30 "20:01") "2026-12-30" "2026-12-13"))) (fx= (errs-n (append fv (list b late)) z) 0)))
+      (chk "a baseline before its runs" (fx= (errs-n (cons b fv) z) 1))
+      (chk "an old window recorded late" (fx= (errs-n (append fv (list (green 20 "20:01") b)) z) 1))
+      (chk "six runs" (s/contains (str (ledger (list (s/replace-all b "[15,14" "[16,15,14")))) "malformed baseline"))
+      (chk "malformed baselines" (and (s/contains (str (ledger (list (s/replace-all b "[15,14,13,12,11]" "\"x\"")))) "ledger line 1") (s/contains (str (ledger (list (s/replace-all b mac "ci.hosted.x")))) "unknown metric")
+                                      (s/contains (str (ledger (list (s/replace-all b "\"value\":180" "\"value\":-1")))) "malformed baseline")))
+      (chk "still backed after newer runs" (fx= (len (cih/baseline-errs (ledger (append fv (list b (green 20 "20:01")))) z ids nil)) 0))
+      (chk "no baseline from four runs" (let ((r (xa-try (lambda () -> any (cih/baseline-line (ledger (cdr fv)) mac))))) (not (eq (at r 0) 'ok))))
+      (chk "value from the same ledger" (fx= (val lb mac) 180))
+      (chk "class" (and (equal (pgv/metric-cat mac) "ci_hosted") (not (pgv/host-metric-p mac)) (fx= (pgv/max-tol "ci_hosted") 1000) (not (member mac (pgc/expected-metrics (map)))) (member mac (pgc/all-size-ids))))
+      (chk "slow only warns" (and (equal (at (row 199) 5) "WARN") (equal (at (row 198) 5) "PASS") (equal (at (row 9999) 5) "WARN")))
+      (chk "no strict mode, baseline or ratchet rule applies"
+           (let* ((new (pgv/make-row (map) nil mac (list 5) (map))) (slow (row 999)) (prof (map "x" 1)) (bud (map "sizes" z "profiles" (vec (map "host" "h" "metrics" (make-map))))))
+             (and (pgv/advisory-p mac) (not (pgv/advisory-p "ci.workflow.linux_jobs")) (not (pgv/advisory-p "ci.geomean.insns"))
+                  (null (pgv/strict-check t t nil t t prof (list new slow) nil nil)) (null (pgv/check-baseline-coverage (map "x" 1) (list new slow) nil))
+                  (null (at (pgv/ratchet bud "h" (list (row 9)) 3 t) 1)) (null (at (pgv/ratchet (map "profiles" (vec)) "h" (list new) 3 t) 1)) (fx= (pgr/count-ratchetable (list (row 9)) 0) 0)
+                  (s/contains (pgr/row-line new nil) "--hosted-baseline"))))
+      (chk "no budget is new" (equal (at (pgv/make-row (map) nil mac (list 5) (map)) 5) "NEW")))))
+
+;; What the guard takes from a ledger file: a bad line warns with its number and leaves no value, and only a budget
+;; that a good ledger does not back is an error.
+(def- test-state ((tmp str) (f (list str))) -> (list str) (!fs-ro !fs !try)
+  (let* ((mac "ci.hosted.macos_arm64_secs") (z (map mac 180)) (fv (five)) (p (cat tmp "/state.jsonl")) (b (cih/baseline-line (ledger fv) mac))
+         (st (lambda ((ls (list str))) -> any (let ((_w (sh/write-atomic p (cat (s/join-nonempty ls "\n") "\n") nil))) (cih/hosted-state p z)))) (good (st (append fv (list b))))
+         (bad (st (append fv (list b "{\"x\"")))) (cut (st (list (car fv) (sub (car (cdr fv)) 0 200)))) (none (cih/hosted-state (cat tmp "/absent.jsonl") (make-map))) (dir (cih/hosted-state tmp z)) (inv (st fv)))
+    (->> f
+      (chk "good ledger" (and (equal (get (at good 0) mac) 180) (equal (at good 2) "") (null (at good 3)) (fx= (len (at good 1)) 1)))
+      (chk (cat "bad line: " (at bad 2)) (and (fx= (map-len (at bad 0)) 0) (s/contains (at bad 2) "ledger line 7") (s/contains (at bad 2) "no hosted metric has a value") (null (at bad 3)) (null (at bad 1))))
+      (chk (cat "cut line: " (at cut 2)) (and (fx= (map-len (at cut 0)) 0) (s/contains (at cut 2) "ledger line 2") (null (at cut 3))))
+      (chk "no ledger" (and (fx= (len (at none 1)) 4) (equal (at none 2) "") (null (at none 3)))) (chk "a directory" (and (s/contains (at dir 2) "not a regular file") (null (at dir 3))))
+      (chk "invented budget" (and (fx= (len (at inv 3)) 1) (equal (at inv 2) ""))))))
+
+;; Runs the command in the repository root as (status . output).
+(def- cli ((args (list str))) -> (pair i64 str) !exec
+  (let ((r (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "tools/scripts/check_ci_perf.aln") args) ""))) (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Exit status of the command on temporary ledgers.
+(def- test-cli ((tmp str) (f (list str))) -> (list str) (!fs-ro !fs !exec !try)
+  (let* ((l (cat tmp "/l.jsonl")) (e (cat tmp "/none.jsonl")) (_w (sh/write-atomic l (s/join-nonempty (five) "\n") nil))
+         (r0 (cli (list "--hosted" "--ledger" e))) (r1 (cli (list "--hosted" "--ledger" l))) (r2 (cli (list "--hosted" "--strict-hosted" "--ledger" l)))
+         (r3 (cli (list "--hosted-baseline" "ci.hosted.macos_arm64_secs" "--ledger" l))) (r4 (cli (list "--hosted-baseline" "ci.hosted.lean_critical_path_secs" "--ledger" l)))
+         (_x (sh/write-atomic l "{}\n" nil)) (r5 (cli (list "--hosted" "--ledger" l))) (r6 (cli (list "--hosted-baseline" "ci.hosted.macos_arm64_secs" "--ledger" l))))
+    (->> f
+      (chk (cat "empty ledger: " (cdr r0)) (and (fx= (car r0) 0) (s/contains (cdr r0) "0 of 5 usable runs") (not (s/contains (cdr r0) "PASS"))))
+      (chk (cat "value without budget: " (cdr r1)) (and (fx= (car r1) 0) (s/contains (cdr r1) "no baseline yet")))
+      (chk "strict" (fx= (car r2) 1)) (chk (cat "baseline: " (cdr r3)) (and (fx= (car r3) 0) (s/contains (cdr r3) "\"value\":180")))
+      (chk "baseline without runs" (fx= (car r4) 2)) (chk "a damaged ledger takes no new line" (and (fx= (car r6) 2) (equal (read-file l) "{}\n"))) (chk "damaged ledger" (fx= (car r5) 2))
+      (chk "options do not mix" (and (fx= (car (cli (list "--strict-hosted"))) 2) (fx= (car (cli (list "--hosted" "--allow-unbudgeted"))) 2) (fx= (car (cli (list "--ingest"))) 2))))))
+
+;; Joins failure labels.
+(def- join ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (join (cdr xs) (cat acc (if (equal acc "") "" "; ") (car xs)))))
+
+;; Runs every check from the repository root.
+(def main () -> str (!io !fs-ro !fs !exec !try)
+  (let ((fails (sh/with-temp-dir "alien_ci_hosted"
+                 (lambda ((tmp str)) -> (list str) (->> nil (test-usable) (test-input) (test-lean) (test-values) (test-baselines) (test-state tmp) (test-cli tmp))))))
+    (if (null fails) "CI_HOSTED_TESTS_PASSED" (error (cat "ci_hosted_test failed: " (join (reverse fails) ""))))))

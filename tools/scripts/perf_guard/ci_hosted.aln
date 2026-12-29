@@ -1,0 +1,344 @@
+;;; tools/scripts/perf_guard/ci_hosted.aln -- Hosted CI times for Perf-Guard, from finished GitHub Actions runs.
+;;;
+;;; Turns the GitHub API answers for one run into a ledger line, and takes the median of the newest five usable runs with
+;;; the same set of jobs. A run is usable only when it is a first attempt on main and every job that the workflow file
+;;; declares succeeded. Fewer than five usable runs give no value. These numbers warn, they never fail a change.
+(module perf_guard.ci_hosted
+  (export hosted-ids declared-jobs seconds run-source ingest read-ledger hosted-values baseline-errs baseline-line hosted-note hosted-state load-ledger ledger-path)
+  (import sh :as sh)
+  (import str :as s)
+  (import sjson :as js)
+  (import perf_guard.ci_perf :as cip)
+
+  ;; Metrics as #(id workflow record-field).
+  (def- specs () -> (list (vec str))
+    (list (vec "ci.hosted.critical_path_secs" "multi-target" "critical_path_secs")
+          (vec "ci.hosted.lean_critical_path_secs" "lean-verify" "critical_path_secs")
+          (vec "ci.hosted.macos_arm64_secs" "multi-target" "macos_arm64_secs")
+          (vec "ci.hosted.total_runner_mins" "multi-target" "total_runner_secs")))
+  ;; First elements of xs.
+  (def- firsts ((xs (list (vec str)))) -> (list str) (if (null xs) nil (cons (at (car xs) 0) (firsts (cdr xs)))))
+  ;; Every ci.hosted.* id, sorted.
+  (def hosted-ids () -> (list str) (firsts (specs)))
+  ;; Runs that one value needs.
+  (def- window () -> i64 5)
+
+  ;; ===========================================================================
+  ;; Declared jobs
+  ;; ===========================================================================
+  ;; Joins xs with sep.
+  (def- join ((xs (list str)) (sep str) (acc str)) -> str
+    (if (null xs) acc (join (cdr xs) sep (if (equal acc "") (car xs) (cat acc sep (car xs))))))
+  ;; Replaces matrix axis ax by value v in each name. A name part #(text tail) collects the values for a default name.
+  (def- expand1 ((ns (list (vec str))) (ax str) (vs0 (list str)) (vs (list str)) (acc (list (vec str)))) -> (list (vec str))
+    (cond ((null ns) acc) ((null vs) (expand1 (cdr ns) ax vs0 vs0 acc))
+          (t (let* ((n (car ns)) (v (car vs)))
+               (expand1 ns ax vs0 (cdr vs)
+                 (cons (vec (s/replace-all (at n 0) (cat "${{ matrix." ax " }}") v) (if (equal (at n 1) "") v (cat (at n 1) ", " v))) acc))))))
+  ;; Names of one job over the axes axs.
+  (def- expand ((ns (list (vec str))) (axs (list (pair str (list str))))) -> (list (vec str))
+    (if (null axs) ns (expand (expand1 ns (car (car axs)) (cdr (car axs)) (cdr (car axs)) nil) (cdr axs))))
+  ;; Final job names. GitHub adds the matrix values when the name does not use them.
+  (def- final-names ((ns (list (vec str))) (auto bool) (acc (list str))) -> (list str)
+    (if (null ns) acc
+      (let ((n (if (and auto (not (equal (at (car ns) 1) ""))) (cat (at (car ns) 0) " (" (at (car ns) 1) ")") (at (car ns) 0))))
+        (if (s/contains n "${{") (error (cat "unreadable job name " n)) (final-names (cdr ns) auto (cons n acc))))))
+  ;; Adds the jobs of raw rows rs, each as #(id name os needs).
+  (def- add-names ((r (vec any)) (ns (list str)) (acc (list (vec any)))) -> (list (vec any))
+    (if (null ns) acc (add-names r (cdr ns) (cons (vec (at r 0) (car ns) (at r 2) (at r 3)) acc))))
+  ;; Loop of declared-jobs.
+  (def- decl-loop ((rs (list (vec any))) (acc (list (vec any)))) -> (list (vec any))
+    (if (null rs) acc
+      (let* ((r (car rs)) (auto (not (s/contains (at r 1) "${{ matrix."))))
+        (decl-loop (cdr rs) (add-names r (final-names (expand (list (vec (at r 1) "")) (at r 4)) auto nil) acc)))))
+  ;; Every job that workflow text declares, matrix expanded, as #(id name os needs).
+  (def declared-jobs ((text str)) -> (list (vec any)) (decl-loop (cip/job-rows (cip/flatten text)) nil))
+
+  ;; ===========================================================================
+  ;; Times and the critical path
+  ;; ===========================================================================
+  ;; Number at digits i..j of x, or an error.
+  (def- num ((x str) (i i64) (j i64)) -> i64
+    (let ((d (sub x i j))) (if (s/digits-p d) (s/parse-uint d) (error (cat "unreadable time " x)))))
+  ;; Days of month mo in year y.
+  (def- month-days ((y i64) (mo i64)) -> i64
+    (cond ((fx= mo 2) (if (and (fx= (fxmod y 4) 0) (or (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0))) 29 28))
+          ((member mo (list 4 6 9 11)) 30) (t 31)))
+  ;; True when the date and time parts of x exist.
+  (def- real-time-p ((x str)) -> bool
+    (let ((mo (num x 5 7)) (d (num x 8 10)))
+      (and (fx>= mo 1) (fx<= mo 12) (fx>= d 1) (fx<= d (month-days (num x 0 4) mo)) (fx< (num x 11 13) 24) (fx< (num x 14 16) 60) (fx< (num x 17 19) 60))))
+  ;; Seconds since 1970 of a UTC time such as 2026-12-28T15:26:40Z.
+  (def seconds ((x str)) -> i64
+    (if (not (and (fx= (len x) 20) (equal (cat (sub x 4 5) (sub x 7 8) (sub x 10 11) (sub x 13 14) (sub x 16 17) (sub x 19 20)) "--T::Z") (real-time-p x)))
+      (error (cat "unreadable time " x))
+      (let* ((mo (num x 5 7)) (y (if (fx> mo 2) (num x 0 4) (fx- (num x 0 4) 1))) (m (if (fx> mo 2) (fx- mo 3) (fx+ mo 9)))
+             (days (fx+ (fx- (fx+ (fx* 365 y) (fx/ y 4)) (fx/ y 100)) (fx+ (fx/ y 400) (fx+ (fx/ (fx+ (fx* 153 m) 2) 5) (num x 8 10))))))
+        (fx+ (fx* 86400 (fx- days 719469)) (fx+ (fx* 3600 (num x 11 13)) (fx+ (fx* 60 (num x 14 16)) (num x 17 19)))))))
+  ;; Longest time per job id, and its needs, as id -> #(secs needs). Matrix entries run side by side.
+  (def- by-id ((js1 (list (vec any))) (m (map str (vec any)))) -> (map str (vec any))
+    (if (null js1) m
+      (let* ((j (car js1)) (old (get m (at j 0))) (v (at j 5)))
+        (by-id (cdr js1) (put m (at j 0) (vec (if (and old (fx> (at old 0) v)) (at old 0) v) (at j 3)))))))
+  ;; Latest finish among needs ns, or -1 while one of them is open. An unknown id is an error.
+  (def- ready-at ((ns (list str)) (m (map str (vec any))) (done (map str i64)) (acc i64)) -> i64
+    (cond ((null ns) acc) ((not (has m (car ns))) (error (cat "unknown job in needs: " (car ns)))) ((not (has done (car ns))) -1)
+          (t (let ((f (get done (car ns)))) (ready-at (cdr ns) m done (if (fx> f acc) f acc))))))
+  ;; One pass over ids ks: every job whose needs are finished gets its finish time.
+  (def- pass ((ks (list str)) (m (map str (vec any))) (done (map str i64))) -> (map str i64)
+    (if (null ks) done
+      (let* ((k (car ks)) (r (if (has done k) -1 (ready-at (at (get m k) 1) m done 0))))
+        (pass (cdr ks) m (if (fx< r 0) done (put done k (fx+ r (at (get m k) 0))))))))
+  ;; Repeats passes until every job is finished. A pass without progress means a cycle.
+  (def- passes ((ks (list str)) (m (map str (vec any))) (done (map str i64))) -> (map str i64)
+    (if (fx= (map-len done) (len ks)) done
+      (let ((d (pass ks m done))) (if (fx= (map-len d) (map-len done)) (error "jobs need each other") (passes ks m d)))))
+  ;; Longest chain of jobs along needs, in seconds of run time. Waiting for a runner is not in it.
+  (def- critical-path ((jobs (list (vec any)))) -> i64
+    (let ((m (by-id jobs (make-map)))) (map-fold (lambda ((a i64) (_k str) (v i64)) -> i64 (if (fx> v a) v a)) 0 (passes (map-keys m) m (make-map)))))
+  ;; Sum of all job times, or of those with job id `id`.
+  (def- sum-secs ((jobs (list (vec any))) (id str) (acc i64)) -> i64
+    (if (null jobs) acc
+      (sum-secs (cdr jobs) id (if (or (equal id "") (equal (at (car jobs) 0) id)) (fx+ acc (at (car jobs) 5)) acc))))
+  ;; Time of the job macos-arm64, or -1 when jobs has none, so a renamed job never reads as 0 seconds.
+  (def- mac-secs ((jobs (list (vec any))) (all (list (vec any)))) -> i64
+    (cond ((null jobs) -1) ((equal (at (car jobs) 0) "macos-arm64") (sum-secs all "macos-arm64" 0)) (t (mac-secs (cdr jobs) all))))
+  ;; Lines that identify each job: id, name, runner and needs. The id decides which job is macos-arm64.
+  (def- job-lines ((jobs (list (vec any))) (acc (list str))) -> (list str)
+    (if (null jobs) acc
+      (job-lines (cdr jobs) (cons (cat (at (car jobs) 0) "\t" (at (car jobs) 1) "\t" (at (car jobs) 2) "\t" (join (s/sort-strings (at (car jobs) 3)) "," "")) acc))))
+  ;; Digest of the set of jobs. Only runs with the same digest are compared.
+  (def- jobset ((jobs (list (vec any)))) -> str (s/bytes-to-hex (sha256 (join (s/sort-strings (job-lines jobs nil)) "\n" ""))))
+
+  ;; ===========================================================================
+  ;; Is a run usable?
+  ;; ===========================================================================
+  ;; Result that a job must have: docs-fast runs only for pushes that skip the rest.
+  (def- want-result ((id str)) -> str (if (equal id "docs-fast") "skipped" "success"))
+  ;; First job of ran with a bad result, as "job failed: name", or "". ids maps names to job ids.
+  (def- bad-result ((ran (list any)) (ids (map str str))) -> str
+    (if (null ran) ""
+      (let* ((j (car ran)) (n (js/jget-str j "name" "")) (r (js/jget-str j "conclusion" "")))
+        (if (equal r (want-result (js/jget-str ids n ""))) (bad-result (cdr ran) ids)
+          (cat "job " (cond ((equal r "failure") "failed") ((equal r "") "not finished") (t r)) ": " n)))))
+  ;; Pairs declared jobs with the jobs that ran, by name. Gives #(jobs error), where a job has its result and seconds too.
+  (def- pair-up ((decl (list (vec any))) (ran (map str any)) (acc (list (vec any)))) -> (vec any)
+    (if (null decl) (if (fx= (map-len ran) 0) (vec acc "") (vec nil (cat "unexpected job: " (car (s/sort-strings (map-keys ran))))))
+      (let* ((d (car decl)) (n (at d 1)))
+        (if (not (has ran n)) (vec nil (cat "missing job: " n))
+          (let* ((j (get ran n)) (skip (equal (want-result (at d 0)) "skipped"))
+                 (a (if skip 0 (seconds (js/jget-str j "started_at" "")))) (b (if skip 0 (seconds (js/jget-str j "completed_at" "")))))
+            (if (fx< b a) (vec nil (cat "job ends before it starts: " n))
+              (pair-up (cdr decl) (remove-key ran n) (cons (vec (at d 0) n (at d 2) (at d 3) (want-result (at d 0)) (fx- b a)) acc))))))))
+  ;; Map m without key k.
+  (def- remove-key ((m (map str any)) (k str)) -> (map str any)
+    (map-fold (lambda ((acc (map str any)) (x str) (v any)) -> (map str any) (if (equal x k) acc (put acc x v))) (make-map) m))
+  ;; Jobs that ran by name. A name used twice is an error.
+  (def- by-name ((ran (list any)) (m (map str any))) -> (map str any)
+    (if (null ran) m
+      (let ((n (js/jget-str (car ran) "name" "")))
+        (if (or (equal n "") (has m n)) (error (cat "job name missing or used twice: " n)) (by-name (cdr ran) (put m n (car ran)))))))
+  ;; Names of declared jobs with their ids.
+  (def- name-ids ((decl (list (vec any))) (m (map str str))) -> (map str str)
+    (if (null decl) m (name-ids (cdr decl) (put m (at (car decl) 1) (at (car decl) 0)))))
+  ;; Reason why the run itself is not usable, or "".
+  (def- run-reason ((run any) (wf str)) -> str
+    (let ((ev (js/jget-str run "event" "")))
+      (cond ((not (equal (js/jget-str run "head_branch" "") "main")) "not on main")
+            ((not (member ev (if (equal wf "multi-target") (list "push") (list "schedule" "workflow_dispatch")))) (cat "event " ev))
+            ((not (fx= (js/jget-int run "run_attempt" 0) 1)) "not the first attempt") (t ""))))
+  ;; Decides about a finished run. Gives #(reason jobs).
+  (def- judge ((run any) (wf str) (ran (list any)) (decl (list (vec any)))) -> (vec any)
+    (let* ((r0 (run-reason run wf)) (r1 (if (equal r0 "") (bad-result ran (name-ids decl (make-map))) r0)) (c (js/jget-str run "conclusion" ""))
+           (r2 (if (and (equal r1 "") (not (equal c "success"))) (cat "run " c) r1)))
+      (if (not (equal r2 "")) (vec r2 nil) (let ((p (pair-up decl (by-name ran (make-map)) nil))) (vec (at p 1) (at p 0))))))
+
+  ;; ===========================================================================
+  ;; Ledger lines
+  ;; ===========================================================================
+  ;; JSON string literal.
+  (def- q ((x str)) -> str (cat "\"" (js/json-escape x) "\""))
+  ;; Quoted elements of xs.
+  (def- qs ((xs (list str)) (acc (list str))) -> (list str) (if (null xs) (reverse acc) (qs (cdr xs) (cons (q (car xs)) acc))))
+  ;; Job objects of a ledger line.
+  (def- job-objs ((jobs (list (vec any))) (acc (list str))) -> (list str)
+    (if (null jobs) acc
+      (let ((j (car jobs)))
+        (job-objs (cdr jobs) (cons (cat "{\"id\":" (q (at j 0)) ",\"name\":" (q (at j 1)) ",\"os\":" (q (at j 2)) ",\"needs\":[" (join (qs (at j 3) nil) "," "")
+                                        "],\"result\":" (q (at j 4)) ",\"secs\":" (str (at j 5)) "}") acc)))))
+  ;; Elements of a JSON array.
+  (def- vlist ((v any) (i i64) (acc (list any))) -> (list any) (if (fx< i 0) acc (vlist v (fx- i 1) (cons (at v i) acc))))
+  ;; Array at key k of m as a list. A missing array is an error.
+  (def- jlist ((m any) (k str)) -> (list any)
+    (if (and (mapp m) (vecp (get m k))) (vlist (get m k) (fx- (len (get m k)) 1) nil) (error (cat "missing array " k))))
+  ;; Jobs of all pages ps, each one object or an array of objects. The pages must be complete.
+  (def- all-jobs ((ps (list any)) (total i64) (acc (list any))) -> (list any)
+    (cond ((null ps) (if (fx= total (len acc)) acc (error (cat "job list is incomplete: " (str (len acc)) " of " (str total)))))
+          ((vecp (car ps)) (all-jobs (append (vlist (car ps) (fx- (len (car ps)) 1) nil) (cdr ps)) total acc))
+          (t (let ((n (js/jget-int (car ps) "total_count" -1)))
+               (if (or (fx< n 0) (and (fx>= total 0) (not (fx= n total)))) (error "job pages disagree about total_count")
+                 (all-jobs (cdr ps) n (append (jlist (car ps) "jobs") acc)))))))
+  ;; Throws unless every job in ran belongs to run id and attempt n.
+  (def- check-owner ((ran (list any)) (id i64) (n i64)) -> bool
+    (cond ((null ran) t)
+          ((and (fx= (js/jget-int (car ran) "run_id" -1) id) (fx= (js/jget-int (car ran) "run_attempt" -1) n)) (check-owner (cdr ran) id n))
+          (t (error "a job belongs to another run or attempt"))))
+  ;; Decoded JSON text.
+  (def- decode ((x str) (what str)) -> any (let ((d (js/decode x))) (if (eq (car d) 'ok) (cdr d) (error (cat "malformed JSON in " what)))))
+  ;; Workflow name for the path of a run, such as .github/workflows/multi-target.yml@refs/heads/main.
+  (def- wf-of ((p str)) -> str
+    (cond ((or (equal p ".github/workflows/multi-target.yml") (s/starts-with p ".github/workflows/multi-target.yml@")) "multi-target")
+          ((or (equal p ".github/workflows/lean-verify.yml") (s/starts-with p ".github/workflows/lean-verify.yml@")) "lean-verify")
+          (t (error (cat "not a watched workflow: " p)))))
+  ;; Commit and workflow file path of a run, such as (sha . .github/workflows/multi-target.yml).
+  (def run-source ((run-text str)) -> (pair str str)
+    (let* ((run (decode run-text "the run")) (sha (js/jget-str run "head_sha" "")))
+      (if (and (fx= (len sha) 40) (hex-p sha 0)) (cons sha (cat ".github/workflows/" (wf-of (js/jget-str run "path" "")) ".yml")) (error "unreadable head_sha"))))
+  ;; True when x holds only lowercase hex digits from byte i.
+  (def- hex-p ((x str) (i i64)) -> bool
+    (or (fx>= i (len x)) (let ((b (byte x i))) (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) (hex-p x (fx+ i 1))))))
+  ;; Ledger line for a run: run-text and pages are GitHub API answers, and yml is the workflow file at the commit of the run.
+  (def ingest ((run-text str) (pages (list str)) (yml str)) -> str
+    (let* ((run (decode run-text "the run")) (id (js/jget-int run "id" -1)) (n (js/jget-int run "run_attempt" -1)) (sha (js/jget-str run "head_sha" ""))
+           (wf (wf-of (js/jget-str run "path" ""))) (at0 (js/jget-str run "created_at" "")) (_t (seconds at0))
+           (_s (if (and (fx> id 0) (fx> n 0) (equal (js/jget-str run "status" "") "completed")) nil (error "the run is not completed")))
+           (ran (all-jobs (decode-all pages nil) -1 nil)) (_o (check-owner ran id n))
+           (j (judge run wf ran (declared-jobs yml))) (jobs (at j 1)) (ok (equal (at j 0) "")))
+      (cat "{\"schema\":\"alien.ci.hosted.v1\",\"kind\":\"run\",\"workflow\":" (q wf) ",\"run_id\":" (str id) ",\"attempt\":" (str n)
+           ",\"event\":" (q (js/jget-str run "event" "")) ",\"branch\":" (q (js/jget-str run "head_branch" "")) ",\"head_sha\":" (q sha)
+           ",\"created_at\":" (q at0) ",\"usable\":" (if ok "true" "false") ",\"reason\":" (q (at j 0))
+           (if ok (cat ",\"jobset\":" (q (jobset jobs)) ",\"critical_path_secs\":" (str (critical-path jobs)) ",\"total_runner_secs\":" (str (sum-secs jobs "" 0))
+                       (let ((m (mac-secs jobs jobs))) (if (fx< m 0) "" (cat ",\"macos_arm64_secs\":" (str m))))) "")
+           ",\"jobs\":[" (join (job-objs jobs nil) "," "") "]}")))
+  ;; Decodes every page.
+  (def- decode-all ((ps (list str)) (acc (list any))) -> (list any)
+    (if (null ps) acc (decode-all (cdr ps) (cons (decode (car ps) "the jobs") acc))))
+
+  ;; ===========================================================================
+  ;; Reading the ledger
+  ;; ===========================================================================
+  ;; String elements of a JSON array.
+  (def- strs ((xs (list any)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc)) ((stringp (car xs)) (strs (cdr xs) (cons (car xs) acc))) (t (error "expected strings"))))
+  ;; Jobs of a usable ledger line. A result that the rules refuse is an error.
+  (def- line-jobs ((xs (list any)) (acc (list (vec any)))) -> (list (vec any))
+    (if (null xs) (reverse acc)
+      (let* ((x (car xs)) (id (js/jget-str x "id" "")) (sec (js/jget-int x "secs" -1)))
+        (if (and (not (equal id "")) (fx>= sec 0) (equal (js/jget-str x "result" "") (want-result id)))
+          (line-jobs (cdr xs) (cons (vec id (js/jget-str x "name" "") (js/jget-str x "os" "") (strs (jlist x "needs") nil) (want-result id) sec) acc))
+          (error (cat "job " id " is not usable"))))))
+  ;; Throws unless usable line m follows from its own jobs.
+  (def- check-usable ((m any)) -> bool
+    (let* ((wf (js/jget-str m "workflow" "")) (jobs (line-jobs (jlist m "jobs") nil)) (_t (seconds (js/jget-str m "created_at" ""))))
+      (if (and (equal (run-reason (map "event" (get m "event") "head_branch" (get m "branch") "run_attempt" (get m "attempt")) wf) "")
+               (pairp jobs) (equal (js/jget-str m "jobset" "") (jobset jobs)) (fx= (js/jget-int m "critical_path_secs" -1) (critical-path jobs))
+               (fx= (js/jget-int m "total_runner_secs" -1) (sum-secs jobs "" 0))
+               (let ((x (mac-secs jobs jobs))) (if (fx< x 0) (not (has m "macos_arm64_secs")) (fx= (js/jget-int m "macos_arm64_secs" -1) x))) (equal (js/jget-str m "reason" "?") "")) t
+        (error "numbers do not follow from the jobs"))))
+  ;; Whole numbers of a JSON array.
+  (def- nums ((xs (list any)) (acc (list i64))) -> (list i64)
+    (cond ((null xs) (reverse acc)) ((and (fixnump (car xs)) (fx> (car xs) 0)) (nums (cdr xs) (cons (car xs) acc))) (t (error "expected run ids"))))
+  ;; Throws unless baseline line m has a known metric, a value, a job set and as many runs as one value needs.
+  (def- check-baseline ((m any)) -> bool
+    (let ((_s (spec-of (js/jget-str m "metric" "") (specs))) (js1 (js/jget-str m "jobset" "")))
+      (if (and (fx>= (js/jget-int m "value" -1) 0) (fx= (len js1) 64) (hex-p js1 0) (fx= (len (nums (jlist m "runs") nil)) (window))) t (error "malformed baseline"))))
+  ;; True when run entry a = #(seconds run-id run) is newer than entry b.
+  (def- newer-p ((a (vec any)) (b (vec any))) -> bool (or (fx> (at a 0) (at b 0)) (and (fx= (at a 0) (at b 0)) (fx> (at a 1) (at b 1)))))
+  ;; Newest n entries of es, which is newest first, with entry e put in its place.
+  (def- insert ((e (vec any)) (es (list (vec any))) (n i64)) -> (list (vec any))
+    (cond ((fx<= n 0) nil) ((null es) (list e)) ((newer-p e (car es)) (cons e (take es (fx- n 1)))) (t (cons (car es) (insert e (cdr es) (fx- n 1))))))
+  ;; First n elements of es.
+  (def- take ((es (list (vec any))) (n i64)) -> (list (vec any)) (if (or (null es) (fx<= n 0)) nil (cons (car es) (take (cdr es) (fx- n 1)))))
+  ;; What is kept of a workflow, #(newest-entry newest-entries-by-job-set), after usable run m. A value only needs the newest
+  ;; five runs of a job set, so no line makes a later one slower.
+  (def- add-run ((w any) (m any)) -> any
+    (let* ((e (vec (seconds (js/jget-str m "created_at" "")) (js/jget-int m "run_id" 0) m)) (js1 (js/jget-str m "jobset" "")) (sets (if w (at w 1) (make-map))))
+      (vec (if (and w (newer-p (at w 0) e)) (at w 0) e) (put sets js1 (insert e (if (has sets js1) (get sets js1) nil) (window))))))
+  ;; Runs of entries es.
+  (def- entry-runs ((es (list (vec any)))) -> (list any) (if (null es) nil (cons (at (car es) 2) (entry-runs (cdr es)))))
+  ;; Newest runs, at most the window, with the job set of the newest one, for workflow wf in ledger l.
+  (def- newest-window ((l (vec any)) (wf str)) -> (list any)
+    (let ((w (get (at l 0) wf))) (if w (entry-runs (get (at w 1) (js/jget-str (at (at w 0) 2) "jobset" ""))) nil)))
+  ;; True when every run of rs has its id in ids.
+  (def- all-in-p ((rs (list any)) (ids (list i64))) -> bool (cond ((null rs) t) ((member (js/jget-int (car rs) "run_id" 0) ids) (all-in-p (cdr rs) ids)) (t nil)))
+  ;; Key of a baseline of metric id with value v.
+  (def- base-key ((id str) (v i64)) -> str (cat id " " (str v)))
+  ;; Baselines of ledger l after line m. Only a line whose runs are the newest five before it, and give its value, is taken.
+  ;; Runs that are added later never change that, also when they are older.
+  (def- add-baseline ((m any) (l (vec any))) -> (map str bool)
+    (let* ((_c (check-baseline m)) (id (js/jget-str m "metric" "")) (sp (spec-of id (specs))) (rs (newest-window l (at sp 1))) (v (js/jget-int m "value" -1)))
+      (if (and (fx= (len rs) (window)) (all-in-p rs (nums (jlist m "runs") nil)) (equal (js/jget-str m "jobset" "") (js/jget-str (car rs) "jobset" "?")) (fx= v (median rs sp nil)))
+        (put (at l 1) (base-key id v) t) (at l 1))))
+  ;; Adds decoded line m to l = #(workflows baselines run-ids).
+  (def- add-line ((m any) (l (vec any))) -> (vec any)
+    (let ((k (js/jget-str m "kind" "")) (id (js/jget-int m "run_id" -1)) (wf (js/jget-str m "workflow" "")))
+      (cond ((not (equal (js/jget-str m "schema" "") "alien.ci.hosted.v1")) (error "unknown schema"))
+            ((equal k "baseline") (put l 1 (add-baseline m l)))
+            ((not (and (equal k "run") (fx> id 0) (member wf (list "multi-target" "lean-verify")))) (error "unknown record"))
+            ((has (at l 2) id) (error (cat "run " (str id) " is recorded twice")))
+            ((js/jget-bool m "usable" nil) (let ((_c (check-usable m))) (put (put l 0 (put (at l 0) wf (add-run (get (at l 0) wf) m))) 2 (put (at l 2) id t))))
+            ((equal (js/jget-str m "reason" "") "") (error "an unusable run needs a reason"))
+            (t (put l 2 (put (at l 2) id t))))))
+  ;; Loop of read-ledger.
+  (def- ledger-loop ((ls (list str)) (n i64) (l (vec any))) -> (vec any) !try
+    (cond ((null ls) l) ((s/blank-p (car ls)) (ledger-loop (cdr ls) (fx+ n 1) l))
+          (t (let ((r (xa-try (lambda () -> any (add-line (decode (car ls) "the ledger") l)))))
+               (if (eq (at r 0) 'ok) (ledger-loop (cdr ls) (fx+ n 1) (at r 1)) (error (cat "ledger line " (str n) ": " (str (at r 1)))))))))
+  ;; Parses and checks ledger text into #(workflows baselines run-ids).
+  (def read-ledger ((text str)) -> (vec any) !try (ledger-loop (s/split-lines text) 1 (vec (make-map) (make-map) (make-map))))
+  ;; Ledger that belongs to the repository.
+  (def ledger-path () -> str "bench/history/ci_hosted.jsonl")
+  ;; Reads the ledger at path. A missing file is an empty ledger.
+  (def load-ledger ((path str)) -> (vec any) (!fs-ro !try)
+    (cond ((sh/file-p path) (read-ledger (read-file path))) ((sh/exists-p path) (error (cat path " is not a regular file"))) (t (read-ledger ""))))
+  ;; Number of run r for metric spec sp. Runner minutes are rounded up.
+  (def- number-of ((r any) (sp (vec str))) -> i64
+    (let ((v (js/jget-int r (at sp 2) -1))) (if (equal (at sp 0) "ci.hosted.total_runner_mins") (fx/ (fx+ v 59) 60) v)))
+  ;; Median of spec sp over runs rs. The window is odd, so it is one of the numbers.
+  (def- median ((rs (list any)) (sp (vec str)) (acc (list i64))) -> i64
+    (if (pairp rs) (median (cdr rs) sp (cons (number-of (car rs) sp) acc)) (nth (fx/ (len acc) 2) (s/sort-i64s acc))))
+  ;; Newest runs that count for spec sp.
+  (def- window-of ((l (vec any)) (sp (vec str))) -> (list any) (newest-window l (at sp 1)))
+  ;; Loop of hosted-values.
+  (def- value-loop ((l (vec any)) (sps (list (vec str))) (acc (map str i64))) -> (map str i64)
+    (if (null sps) acc
+      (let ((rs (window-of l (car sps))))
+        (value-loop l (cdr sps) (if (and (fx= (len rs) (window)) (has (car rs) (at (car sps) 2))) (put acc (at (car sps) 0) (median rs (car sps) nil)) acc)))))
+  ;; Value of every metric that has enough usable runs in ledger l. The others are absent.
+  (def hosted-values ((l (vec any))) -> (map str i64) (value-loop l (specs) (make-map)))
+  ;; Spec of metric id, or an error.
+  (def- spec-of ((id str) (sps (list (vec str)))) -> (vec str)
+    (cond ((null sps) (error (cat "unknown metric " id))) ((equal (at (car sps) 0) id) (car sps)) (t (spec-of id (cdr sps)))))
+  ;; Text such as "no value: 2 of 5 usable runs" for metric id.
+  (def hosted-note ((l (vec any)) (id str)) -> str
+    (let* ((sp (spec-of id (specs))) (rs (window-of l sp)))
+      (if (and (pairp rs) (not (has (car rs) (at sp 2)))) "no value: the runs have no job macos-arm64"
+        (cat "no value: " (str (len rs)) " of " (str (window)) " usable runs"))))
+
+  ;; ===========================================================================
+  ;; Baselines
+  ;; ===========================================================================
+  ;; Run ids of rs.
+  (def- ids-of ((rs (list any)) (acc (list str))) -> (list str)
+    (if (null rs) (reverse acc) (ids-of (cdr rs) (cons (str (js/jget-int (car rs) "run_id" 0)) acc))))
+  ;; Ledger line that records the present value of metric id with its runs.
+  (def baseline-line ((l (vec any)) (id str)) -> str
+    (let* ((sp (spec-of id (specs))) (rs (window-of l sp)))
+      (if (or (fx< (len rs) (window)) (not (has (car rs) (at sp 2)))) (error (cat id " has " (hosted-note l id)))
+        (cat "{\"schema\":\"alien.ci.hosted.v1\",\"kind\":\"baseline\",\"metric\":" (q id) ",\"value\":" (str (median rs sp nil))
+             ",\"jobset\":" (q (js/jget-str (car rs) "jobset" "")) ",\"runs\":[" (join (ids-of rs nil) "," "") "]}"))))
+  ;; Errors for hosted budgets in sizes that no baseline line of ledger l backs, so none can be invented.
+  (def baseline-errs ((l (vec any)) (sizes any) (ids (list str)) (acc (list str))) -> (list str)
+    (cond ((null ids) (reverse acc))
+          ((or (not (and (mapp sizes) (has sizes (car ids)))) (has (at l 1) (base-key (car ids) (js/jget-int sizes (car ids) -1)))) (baseline-errs l sizes (cdr ids) acc))
+          (t (baseline-errs l sizes (cdr ids) (cons (cat (car ids) ": no baseline line for the five newest usable runs before it backs this budget") acc)))))
+  ;; Notes for every metric in ids without a value in vs.
+  (def- missing-notes ((l (vec any)) (vs any) (ids (list str)) (acc (list str))) -> (list str)
+    (cond ((null ids) acc) ((has vs (car ids)) (missing-notes l vs (cdr ids) acc))
+          (t (missing-notes l vs (cdr ids) (cons (cat (car ids) ": " (hosted-note l (car ids))) acc)))))
+  ;; What the guard takes from the ledger at path for budgets sizes, as #(values notes warning errors). A ledger that can not
+  ;; be read gives a warning that names the line, and no value at all: without the bad line another set of runs would count.
+  (def hosted-state ((path str) (sizes any)) -> (vec any) (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> any (load-ledger path)))))
+      (if (not (eq (at r 0) 'ok)) (vec (make-map) nil (cat "ci.hosted.*: " (str (at r 1)) "; no hosted metric has a value") nil)
+        (let* ((l (at r 1)) (vs (hosted-values l))) (vec vs (missing-notes l vs (hosted-ids) nil) "" (baseline-errs l sizes (hosted-ids) nil)))))))

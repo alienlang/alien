@@ -8,7 +8,7 @@
           once-wall-p warn-only-wall-p app-row-p tier-on-p sel-mode only-p
           run-mode run-env run-base emit-out subst-args build-opt
           leaf-calls browser-web-ceiling src-file-cap lib-file-cap tools-file-cap
-          all-size-ids all-host-ids expected-metrics frozen-workloads abs-limit-defaults
+          all-size-ids all-host-ids ci-samples ci-sample-files expected-metrics frozen-workloads abs-limit-defaults
           compiler-size-key host-target-for-id foreign-compiler-size-p nothing-selected-for-p mc-row-on-p mc-inputs
           lib-subsystem-ids ext-component-ids repo-bloat-size-ids
           multi-worker-env-p mw-ok-p
@@ -308,7 +308,7 @@
 
   ;; Frozen guard workload and catalog files tracked by SHA-256 in budgets.json `workloads`.
   (def frozen-workloads () -> (list str)
-    (list "tools/scripts/perf_guard/catalog.aln"
+    (append (ci-sample-files (ci-samples)) (list "tools/scripts/perf_guard/catalog.aln"
           "examples/hello_pure.aln"
           "bench/perf_guard/mini_alien.aln"
           "bench/symbolic_lisp/symbolic_lisp.aln"
@@ -354,7 +354,7 @@
           "bench/multicore/bench_primitives.aln"
           "bench/multicore/bench_subsystems.aln"
           "bench/multicore/bench_acr_scale.aln"
-          "bench/multicore/mc_host.aln"))
+          "bench/multicore/mc_host.aln")))
 
   ;; Default exact maximum growth overrides for all 11 Rule 2a non-waivable ceilings:
   ;; 5 isolated single-codec targets (+4096 B), 3 ext/ml C/CUDA/header LOC caps (+1),
@@ -450,6 +450,67 @@
           (vec "parquet_par_read" "mc_parquet_par_read_t1" "mc_parquet_par_read_t4" "mc_parquet_par_read_t8" "bench/multicore/bench_subsystems.aln")
           (vec "db_multi_shard" "mc_db_multi_shard_t1" "mc_db_multi_shard_t4" "mc_db_multi_shard_t8" "bench/multicore/bench_subsystems.aln")
           (vec "acr_worker_throughput" "mc_acr_worker_throughput_t1" "mc_acr_worker_throughput_t4" "mc_acr_worker_throughput_t8" "bench/multicore/bench_acr_scale.aln")))
+
+  ;; Small fixed parts of the CI work for --full: #(stem commands pinned-files tool), where a command is #(success-marker
+  ;; argv) and tool is a program in /usr/bin or /bin without which the sample is skipped, or "". They run from the
+  ;; repository root with the commands of the Makefile targets and their runners. @WORK@ is a scratch directory and @LEAN@
+  ;; the pinned Lean on PATH. The runners and lib/ are not pinned, because their cost is what the samples watch.
+  (def ci-samples () -> (list any)
+    (let ((gif "tests/media/gif_bmp_hardening_test.aln") (ok "MEDIA_GIF_BMP_HARDENING_OK") (run (list "build/alien-run" "--no-cache" "--lib-dir" "lib")))
+      (list
+        ;; The gate phase-0 of core-and-mt.
+        (vec "ci.phase0_quick" (list (vec "PASS=1 PASS-WITH-SKIPS=0" (list "build/alien-test" "--only" "0" "--dir" "src"))) nil "")
+        ;; One section of the test-lib shards, without the AArch64 modes that need qemu.
+        (vec "ci.test_lib_sample" (list (vec "All library tests PASSED!" (append run (list "tests/run_pkg_test.aln" "--fast" "--jobs" "4" "elf_checked"))))
+             (list "tests/stdlib/codec/elf_checked_test.aln") "")
+        ;; One suite of test-media in its two fast modes.
+        (vec "ci.test_media_sample"
+             (list (vec "Built " (list "build/alien" "--lib-dir" "lib" "--strict-types" "-O2" "--file" gif "--bin" "@WORK@/media_o2"))
+                   (vec ok (list "@WORK@/media_o2" "--call" "main"))
+                   (vec "Built " (list "build/alien" "--lib-dir" "lib" "--strict-types" "-O2" "--gc-size" "65536" "--file" gif "--bin" "@WORK@/media_o2gc"))
+                   (vec ok (list "@WORK@/media_o2gc" "--call" "main")))
+             (ci-media-files) "")
+        ;; One section of the test-ml-cpu shards. The suite links with cc.
+        (vec "ci.test_ml_cpu_sample" (list (vec "All executed ML tests PASSED!" (append run (list "tests/ml/run_ml_tests.aln" "--fast" "--jobs" "4" "m68"))))
+             (list "tests/ml/cpu/m68_hstu_aliens_test.aln") "cc")
+        ;; Three unit suites of test-touch, without the parts that need an SDK.
+        (vec "ci.test_touch_sample"
+             (list (vec "[PASS] Touch layout_v2" (append run (list "--strict-types" "tests/touch/unit/test_touch_layout_v2.aln")))
+                   (vec "[PASS] Touch ambp_stream" (append run (list "--strict-types" "tests/touch/unit/test_ambp_stream.aln")))
+                   (vec "[PASS] test_desktop_host" (append run (list "tests/touch/unit/test_desktop_host.aln"))))
+             (ci-touch-files) "")
+        ;; The proof check of one file of verify-moe, without mutants.
+        (vec "ci.lean_verify_sample"
+             (list (vec "[OK] MoeWorkspaceProofs.lean:" (append run (list "bench/verify/run_verify.aln" "--lean" "@LEAN@"
+                                                                          "--verify-acr-file" "bench/verify/moe/MoeWorkspaceProofs.lean"))))
+             (list "bench/verify/moe/MoeWorkspaceProofs.lean") ""))))
+  ;; Files of the media sample.
+  (def- ci-media-files () -> (list str)
+    (list "tests/media/gif_bmp_hardening_test.aln"
+          "tests/media/gif_bmp_hardening_mods/bmp_cases.aln"
+          "tests/media/gif_bmp_hardening_mods/bmp_cases_geom.aln"
+          "tests/media/gif_bmp_hardening_mods/bmp_cases_malformed.aln"
+          "tests/media/gif_bmp_hardening_mods/bmp_cases_valid.aln"
+          "tests/media/gif_bmp_hardening_mods/fuzz_cases.aln"
+          "tests/media/gif_bmp_hardening_mods/gif_cases.aln"
+          "tests/media/gif_bmp_hardening_mods/gif_cases_geom.aln"
+          "tests/media/gif_bmp_hardening_mods/gif_cases_malformed.aln"
+          "tests/media/gif_bmp_hardening_mods/gif_cases_scan.aln"
+          "tests/media/gif_bmp_hardening_mods/gif_cases_valid.aln"
+          "tests/media/gif_bmp_hardening_mods/helpers.aln"))
+  ;; Files of the touch sample.
+  (def- ci-touch-files () -> (list str)
+    (list "tests/touch/unit/test_touch_layout_v2.aln"
+          "tests/touch/unit/test_ambp_stream.aln"
+          "tests/touch/unit/test_desktop_host.aln"
+          "tests/touch/unit/desktop_host_mods/caps_goldens.aln"
+          "tests/touch/unit/desktop_host_mods/dynamic.aln"
+          "tests/touch/unit/desktop_host_mods/hardening.aln"
+          "tests/touch/unit/desktop_host_mods/live.aln"
+          "tests/touch/unit/desktop_host_mods/pins.aln"
+          "tests/touch/unit/desktop_host_mods/support.aln"))
+  ;; Pinned files of the samples rs.
+  (def ci-sample-files ((rs (list any))) -> (list str) (if (null rs) nil (append (at (car rs) 2) (ci-sample-files (cdr rs)))))
 
   ;; Pinned files that decide what multicore row r measures, sorted by path: its worker, the golden checksums, core
   ;; selection and the runner.
@@ -679,6 +740,10 @@
   (def- any-mc-row-on-p ((rs (list any)) (only str)) -> bool
     (cond ((null rs) nil) ((mc-row-on-p (car rs) only) t) (t (any-mc-row-on-p (cdr rs) only))))
 
+  ;; True when --only matches any CI sample.
+  (def- any-ci-on-p ((rs (list any)) (only str)) -> bool
+    (cond ((null rs) nil) ((only-p only (at (car rs) 0)) t) (t (any-ci-on-p (cdr rs) only))))
+
   ;; True when --only selects zero workloads on host target ht after applying host-specific filtering (e.g. Darwin omits Linux /proc/self rss-runs and the multicore suite).
   (def nothing-selected-for-p ((mode str) (sm str) (heavy bool) (only str) (ht str)) -> bool
     (let ((is-darwin (equal ht "aarch64-apple-darwin")))
@@ -687,6 +752,7 @@
            (not (any-cat-selected-p (runtime-catalog) sm only))
            (or is-darwin (not (any-cat-selected-p (rss-runs) sm only)))
            (or is-darwin (not (tier-on-p "full" sm)) (not (any-mc-row-on-p (runtime-catalog-multicore) only)))
+           (or is-darwin (not (tier-on-p "full" sm)) (not (any-ci-on-p (ci-samples) only)))
            (not (any-cat-selected-p (cachegrind-runs) sm only))
            (not (any-cat-selected-p (devloop-runs) sm only))
            (not (only-p only "leaf_cabi"))
@@ -707,7 +773,11 @@
                                "invariant.elf_unreadable" "invariant.disasm_bad" "invariant.src_files_over_cap"
                                "invariant.lib_files_over_cap" "invariant.tools_files_over_cap"
                                "invariant.browser_web_over_1mib" "invariant.codec_shake_leaks"
-                               "invariant.stage2_fixed_point")))
+                               "invariant.stage2_fixed_point"
+                               "ci.workflow.lean_max_shard_cost" "ci.workflow.linux_jobs"
+                               "ci.workflow.max_shard_cost" "ci.workflow.total_jobs"
+                               "ci.hosted.critical_path_secs" "ci.hosted.lean_critical_path_secs"
+                               "ci.hosted.macos_arm64_secs" "ci.hosted.total_runner_mins")))
            (a1 (size-matrix-ids (sized-outputs) (list ".bytes") base))
            (a2 (size-matrix-ids (segment-outputs) (list ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages") a1))
            (a3 (size-matrix-ids (macho-outputs) (list ".text" ".const" ".data" ".data_const") a2))
@@ -799,6 +869,10 @@
                                               (cat "runtime." (at r 3) ".median_us"))
                                         acc)))))
 
+  ;; Adds the .insns and .secs ids of every CI sample.
+  (def- ci-sample-ids ((rs (list any)) (acc (list str))) -> (list str)
+    (if (null rs) acc (ci-sample-ids (cdr rs) (append (list (cat (at (car rs) 0) ".insns") (cat (at (car rs) 0) ".secs")) acc))))
+
   ;; Every host-dependent metric id across all tiers (for profile schema validation).
   (def all-host-ids () -> (list str)
     (let* ((dids (compile-ids (devloop-runs)))
@@ -809,7 +883,7 @@
            (a3 (cg-run-ids (cachegrind-runs) a2))
            (a4 (append (leaf-metric-ids t t) a3))
            (a5 (multicore-ids (runtime-catalog-multicore) (expect-runs (runtime-catalog) t t t a4)))
-           (a6 (expect-pmu-ids cids "compile." ".wall_us" t t a5)))
+           (a6 (ci-sample-ids (ci-samples) (cons "ci.geomean.insns" (expect-pmu-ids cids "compile." ".wall_us" t t a5)))))
       (host-only a6 nil)))
 
   ;; True when maxrss helper was built cleanly in cfg.
@@ -831,7 +905,9 @@
                                        "invariant.elf_wx_segments" "invariant.elf_exec_stack"
                                        "invariant.elf_dynamic" "invariant.elf_unreadable"
                                        "invariant.src_files_over_cap" "invariant.lib_files_over_cap"
-                                       "invariant.tools_files_over_cap"))))
+                                       "invariant.tools_files_over_cap"
+                                       "ci.workflow.lean_max_shard_cost" "ci.workflow.linux_jobs"
+                                       "ci.workflow.max_shard_cost" "ci.workflow.total_jobs"))))
            (s1 (size-matrix-ids (keep-strs (sized-outputs) cids nil) (list ".bytes") base))
            (s2 (size-matrix-ids (keep-strs (segment-outputs) cids nil)
                                 (list ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages") s1))

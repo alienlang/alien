@@ -1608,6 +1608,34 @@
         (list "--verify-ir" "--lib-dir" "tools/scripts")
         "PERF_GUARD_MULTICORE_TESTS_PASSED"
         (all-modes))
+      (run-modes repo-dir
+        alien
+        "ci_perf --verify-ir"
+        "tests/tooling/ci_perf/ci_perf_test.aln"
+        (list "--verify-ir" "--lib-dir" "tools/scripts")
+        "CI_PERF_TESTS_PASSED"
+        (all-modes))
+      (run-modes repo-dir
+        alien
+        "ci_hosted --verify-ir"
+        "tests/tooling/ci_perf/ci_hosted_test.aln"
+        (list "--verify-ir" "--lib-dir" "tools/scripts")
+        "CI_HOSTED_TESTS_PASSED"
+        (all-modes))
+      (run-modes repo-dir
+        alien
+        "ci_samples --verify-ir"
+        "tests/tooling/ci_perf/ci_samples_test.aln"
+        (list "--verify-ir" "--lib-dir" "tools/scripts")
+        "CI_SAMPLES_TESTS_PASSED"
+        (all-modes))
+      (run-modes repo-dir
+        alien
+        "ci_score --verify-ir"
+        "tests/tooling/ci_perf/ci_score_test.aln"
+        (list "--verify-ir" "--lib-dir" "tools/scripts")
+        "CI_SCORE_TESTS_PASSED"
+        (all-modes))
       (run-multicore-runner repo-dir))))
 
 ;; Builds the regex suite file (reported as label, passing on marker) for AArch64 at -O2 and runs it under
