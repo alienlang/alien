@@ -187,7 +187,7 @@
     (row "cuInit" "0" nil (cu/cu-init api 0))
     (row "cuDriverGetVersion" "p" 13000 (cu/cu-driver-version api))
     (row "cuDeviceGetCount" "p" 8 (cu/cu-device-count api))
-    (row "cuDeviceGet" "p,3" 3 (cu/cu-device-get api 3))
+    (row "cuDeviceGet" "p,2147483647" 3 (cu/cu-device-get api 2147483647))
     (row "cuDeviceGetName" "p,255,3" "Mock GPU" (cu/cu-device-name api 3))
     (row "cuDeviceTotalMem_v2" "p,3" 85899345920 (cu/cu-device-total-mem api 3))
     (row "cuDeviceGetAttribute" "p,75,3" -7 (cu/cu-device-attr api 75 3))
