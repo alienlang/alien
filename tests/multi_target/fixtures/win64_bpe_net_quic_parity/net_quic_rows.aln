@@ -1,0 +1,263 @@
+(import observe :as o)
+(import os.net_quic_access :as q)
+
+;; Numbers around each limit of the module, and both ends of the fixnum range.
+(def- edges () -> (list i64)
+  (list -1152921504606846976 -2 -1 0 1 2 3 4 5 6 7 8 9 20 21 22 63 64 65 1023 1024 1025 1199 1200 1201 8191 8192 8193 16383 16384
+    16385 59999 60000 60001 65534 65535 65536 262143 262144 262145 2097151 2097152 2097153 8388607 8388608 8388609 4294967294
+    4294967295 4294967296 281474976710654 281474976710655 281474976710656 4503599627370493 4503599627370494 4503599627370495
+    4503599627370496 1152921504606846975))
+
+;; Add the direct neighbors of each argument to the common numbers.
+(def- near ((args (vec i64)) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc
+    (let ((x (at args i))) (near args (fx- i 1) (cons (fx- x 1) (cons x (cons (fx+ x 1) acc)))))))
+
+;; Change one argument of an accepted call at a time, so that a refusal comes from that argument alone.
+(def- vary ((name str) (args (vec i64)) (f (fn ((vec i64)) str))) -> i64 !io
+  (o/rows name (o/span 0 (fx- (len args) 1))
+    (lambda ((k i64)) -> str
+      (o/runs (lambda ((x i64)) -> str (f (vec-set args k x))) (near args (fx- (len args) 1) (edges))))))
+
+;; Print the constants in groups.
+(def- constant-rows () -> i64 !io
+  (progn
+    (print (cat "spaces=" (o/ints (list (q/QUIC-SPACE-INITIAL) (q/QUIC-SPACE-HANDSHAKE) (q/QUIC-SPACE-1RTT)))))
+    (print (cat "states=" (o/ints (list (q/QUIC-STATE-INIT) (q/QUIC-STATE-INITIAL-SENT) (q/QUIC-STATE-HANDSHAKE)
+                                    (q/QUIC-STATE-ESTABLISHED) (q/QUIC-STATE-CLOSING) (q/QUIC-STATE-CLOSED)))))
+    (print (cat "dispatch=" (o/ints (list (q/QUIC-RX-DISP-REJECT) (q/QUIC-RX-DISP-CUR) (q/QUIC-RX-DISP-PREV) (q/QUIC-RX-DISP-CAND)))))
+    (print (cat "numbers=" (o/ints (list (q/QUIC-VERSION-1) (q/QUIC-MAX-PN) (q/QUIC-REPLAY-WINDOW)))))
+    (print (cat "budgets=" (o/ints (list (q/QUIC-INITIAL-MIN-DGRAM) (q/QUIC-PRE-VER-INITIAL-BUDGET) (q/QUIC-PRE-VER-HS-BUDGET)
+                                     (q/QUIC-MAX-PTO-PROBES) (q/QUIC-PTO-MAX-MS)))))
+    (print (cat "flow-limits=" (o/ints (list (q/QUIC-LOCAL-MAX-DATA) (q/QUIC-LOCAL-STREAM-MAX-DATA)))))
+    (print (cat "stream-limits=" (o/ints (list (q/QUIC-MAX-BIDI-STREAMS) (q/QUIC-MAX-CRIT-UNI-STREAMS) (q/QUIC-MAX-UNKNOWN-UNI-STREAMS)))))
+    (print (cat "aead-limits=" (o/ints (list (q/QUIC-AEAD-LIMIT-GCM) (q/QUIC-AEAD-LIMIT-CHACHA) (q/QUIC-AEAD-FAIL-LIMIT)))))
+    (print (cat "key-limits=" (o/ints (list (q/QUIC-PREV-KEY-MAX-PKTS) (q/QUIC-STATELESS-RESET-MIN-LEN)))))
+    0))
+
+;; The checks of one number.
+(def- scalar-rows () -> i64 !io
+  (progn
+    (vary "flag" (vec 0) (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-flag-p (at v 0)))))
+    (vary "space" (vec 0) (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-space-ok (at v 0)))))
+    (vary "state" (vec 0) (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-state-ok (at v 0)))))
+    (vary "number" (vec 0) (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-pn-valid-p (at v 0)))))
+    (vary "spin" (vec 0) (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-spin-zero-ok (at v 0)))))))
+
+;; Rebuild numbers whose low bits lie around the expected one and half a window away from it.
+(def- rebuild-rows ((bits i64)) -> i64 !io
+  (let* ((win (fxshl 1 bits)) (half (fxshr win 1)) (end 4503599627370496) (block (fx* 5 win))
+         (bases (list -1 0 1 (fx- half 2) (fx- half 1) half (fx- win 2) (fx- win 1) win (fx+ block (fx- half 1)) (fx+ block half)
+                  (fx- end (fx+ win 2)) (fx- end (fx+ win 1)) (fx- end (fx+ half 2)) (fx- end (fx+ half 1)) (fx- end 3) (fx- end 2))))
+    (o/rows (cat "rebuild-" (str bits)) bases
+      (lambda ((largest i64)) -> str
+        (let ((low (lambda ((d i64)) -> i64 (fxand (fx+ (fx+ largest 1) d) (fx- win 1)))))
+          (o/join (lambda ((x i64)) -> str (str (q/os-net-quic-pn-reconstruct largest x bits)))
+            (list 0 1 (fx- win 1) (low (fx- 0 (fx+ half 1))) (low (fx- 0 half)) (low (fx- 1 half)) (low -1) (low 0) (low 1)
+              (low (fx- half 1)) (low half) (low (fx+ half 1)))))))))
+
+;; Rebuilding with refused widths, bases and wire numbers.
+(def- rebuild-check-rows () -> i64 !io
+  (progn
+    (print (cat "rebuild-bits=" (o/runs (lambda ((b i64)) -> str (str (q/os-net-quic-pn-reconstruct 300 200 b))) (o/span -2 40))))
+    (o/rows "rebuild-wire" (list 8 16 24 32)
+      (lambda ((b i64)) -> str
+        (o/join (lambda ((x i64)) -> str (str (q/os-net-quic-pn-reconstruct -1 x b)))
+          (list -2 -1 0 1 (fx- (fxshl 1 b) 2) (fx- (fxshl 1 b) 1) (fxshl 1 b) (fx+ (fxshl 1 b) 1)))))
+    (print (cat "rebuild-base=" (o/runs (lambda ((x i64)) -> str (str (q/os-net-quic-pn-reconstruct x 200 8))) (edges))))
+    0))
+
+;; Verdict on the number that lies d below 100, for a mask of one word and for a mask of two words.
+(def- replay-one ((mask i64) (d i64)) -> str (o/yn (q/os-net-quic-replay-ok 100 mask (fx- 100 d))))
+(def- replay-two ((lo i64) (hi i64) (d i64)) -> str (o/yn (q/os-net-quic-pn-replay-ok 100 lo hi (fx- 100 d))))
+
+;; One seen packet, one missing packet and random masks, then the other arguments.
+(def- replay-rows () -> i64 !io
+  (let ((bit (lambda ((k i64)) -> i64 (if (or (fx< k 0) (fx> k 31)) 0 (fxshl 1 k)))) (full 4294967295))
+    (o/rows "replay-one" (o/span 0 59)
+      (lambda ((k i64)) -> str
+        (cat (o/runs (lambda ((d i64)) -> str (replay-one (fxshl 1 k) d)) (o/span -2 66)) " / "
+             (o/runs (lambda ((d i64)) -> str (replay-one (fx- 1152921504606846975 (fxshl 1 k)) d)) (o/span -2 66)))))
+    (o/rows "replay-two" (o/span 0 63)
+      (lambda ((k i64)) -> str
+        (cat (o/runs (lambda ((d i64)) -> str (replay-two (bit k) (bit (fx- k 32)) d)) (o/span -2 70)) " / "
+             (o/runs (lambda ((d i64)) -> str (replay-two (fx- full (bit k)) (fx- full (bit (fx- k 32))) d)) (o/span -2 70)))))
+    (o/rows "replay-mix" (o/span 1 12)
+      (lambda ((seed i64)) -> str
+        (let* ((lo (o/noise (o/noise seed))) (hi (o/noise lo)))
+          (o/join (lambda ((d i64)) -> str (replay-two lo hi d)) (o/span -1 65)))))
+    (vary "replay-word" (vec 100 0 41) (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-replay-ok (at v 0) (at v 1) (at v 2)))))
+    (vary "replay-word-high" (vec 4503599627370494 0 4503599627370492)
+      (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-replay-ok (at v 0) (at v 1) (at v 2)))))
+    (vary "replay-first" (vec -1 0 0) (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-replay-ok (at v 0) (at v 1) (at v 2)))))
+    (vary "replay-words" (vec 100 0 0 41)
+      (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-pn-replay-ok (at v 0) (at v 1) (at v 2) (at v 3)))))
+    (vary "replay-words-high" (vec 4503599627370494 0 0 4503599627370492)
+      (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-pn-replay-ok (at v 0) (at v 1) (at v 2) (at v 3)))))
+    (vary "replay-words-first" (vec -1 0 0 0)
+      (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-pn-replay-ok (at v 0) (at v 1) (at v 2) (at v 3)))))))
+
+;; Padding, probes and byte budgets before the server is verified, from calls that use up a budget exactly.
+(def- budget-rows () -> i64 !io
+  (let ((initial (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-initial-tx-ok (at v 0) (at v 1) (at v 2)))))
+        (early (lambda ((v (vec i64))) -> str
+          (o/yn (q/os-net-quic-pre-verified-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5)))))
+        (client (lambda ((v (vec i64))) -> str
+          (o/yn (q/os-net-quic-client-tx-budget-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5))))))
+    (vary "initial-first" (vec 1200 0 0) initial)
+    (vary "initial-last" (vec 1200 15184 6) initial)
+    (vary "initial-one" (vec 16384 0 3) initial)
+    (vary "early-initial" (vec 0 1 1200 15184 9000 6) early)
+    (vary "early-initial-one" (vec 0 1 16384 0 -1 0) early)
+    (vary "early-handshake" (vec 0 0 1 20000 8191 6) early)
+    (vary "early-handshake-one" (vec 0 0 8192 -1 0 0) early)
+    (vary "verified-initial" (vec 1 1 1200 20000 20000 6) early)
+    (vary "verified" (vec 1 0 65535 -1 -1 0) early)
+    (vary "client-initial" (vec 0 1200 15184 6 1 0) client)
+    (vary "client-handshake" (vec 0 1 8191 6 0 0) client)
+    (vary "client-verified" (vec 1 65535 20000 0 0 0) client)))
+
+;; Flow control, stream counts and final sizes.
+(def- flow-rows () -> i64 !io
+  (let ((flow (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-flow-ok (at v 0) (at v 1) (at v 2) (at v 3)))))
+        (grow (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-flow-mono-ok (at v 0) (at v 1) (at v 2)))))
+        (streams (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-max-streams-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4)))))
+        (final (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-final-size-ok (at v 0) (at v 1) (at v 2) (at v 3))))))
+    (vary "flow-low" (vec 0 0 0 0) flow)
+    (vary "flow-high" (vec 4503599627370495 4503599627370495 2097152 2097152) flow)
+    (vary "grow-low" (vec 0 0 0) grow)
+    (vary "grow-high" (vec 7 4503599627370495 4503599627370495) grow)
+    (vary "grow-mid" (vec 100 200 300) grow)
+    (vary "streams-low" (vec 0 0 0 0 0) streams)
+    (vary "streams-high" (vec 5 4503599627370495 4503599627370495 9 9) streams)
+    (vary "streams-mid" (vec 10 20 15 3 6) streams)
+    (vary "final-open" (vec 0 7 262144 262144) final)
+    (vary "final-known" (vec 1 40 40 30) final)
+    (vary "final-empty" (vec 1 0 0 0) final)))
+
+;; Probe times, the bound peer, sealing limits and the count of failed openings.
+(def- limit-rows () -> i64 !io
+  (let ((probe (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-pto-ok (at v 0) (at v 1)))))
+        (path (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-path-ok (at v 0) (at v 1)))))
+        (sealed (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-aead-limit-ok (at v 0) (at v 1)))))
+        (failed (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-aead-fail-ok (at v 0) (at v 1)))))
+        (count (lambda ((v (vec i64))) -> str (str (q/os-net-quic-aead-fail-inc (at v 0) (at v 1))))))
+    (vary "probe" (vec 1 0) probe)
+    (vary "path" (vec 1 1) path)
+    (vary "sealed-low" (vec 0 1) sealed)
+    (vary "sealed-high" (vec 281474976710654 281474976710655) sealed)
+    (vary "failed-low" (vec 0 1) failed)
+    (vary "failed-high" (vec 1023 1024) failed)
+    (vary "count-low" (vec 0 1) count)
+    (vary "count-mid" (vec 40 50) count)
+    (vary "count-high" (vec 1023 1024) count)))
+
+;; Permission to send, to close and to hand a datagram over.
+(def- permit-rows () -> i64 !io
+  (progn
+    (vary "send" (vec 1 1 1 1 0)
+      (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-tx-auth-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4)))))
+    (vary "close" (vec 1 1 1 1 0 1 0)
+      (lambda ((v (vec i64))) -> str
+        (o/yn (q/os-net-quic-close-emit-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6)))))
+    (vary "post" (vec 1 1 1 0 1 0)
+      (lambda ((v (vec i64))) -> str
+        (o/yn (q/os-net-quic-post-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5)))))))
+
+;; New streams, Retry, version negotiation and stateless reset.
+(def- admit-rows () -> i64 !io
+  (let ((stream (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-stream-admit-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4)))))
+        (one-way (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-uni-admit-ok (at v 0) (at v 1) (at v 2)))))
+        (binding (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-retry-tp-ok (at v 0) (at v 1) (at v 2) (at v 3))))))
+    (vary "stream-low" (vec 0 0 1 1 2) stream)
+    (vary "stream-high" (vec 7 4503599627370494 4503599627370495 4503599627370494 4503599627370495) stream)
+    (vary "stream-mid" (vec 3 30 40 50 60) stream)
+    (vary "one-way-critical" (vec 1 2 9) one-way)
+    (vary "one-way-unknown" (vec 0 9 3) one-way)
+    (vary "retry" (vec 1 0 0 1 1 1 1)
+      (lambda ((v (vec i64))) -> str
+        (o/yn (q/os-net-quic-retry-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6)))))
+    (vary "binding-retry" (vec 1 1 1 1) binding)
+    (vary "binding-direct" (vec 0 1 1 0) binding)
+    (vary "version" (vec 1 0 1 1 0)
+      (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-vn-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4)))))
+    (vary "reset" (vec 1 1 1 21 0 1)
+      (lambda ((v (vec i64))) -> str
+        (o/yn (q/os-net-quic-stateless-reset-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5)))))))
+
+;; Order of packet numbers across a key change, one argument at a time.
+(def- epoch-rows () -> i64 !io
+  (let ((current (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-cur-commit-ok (at v 0) (at v 1) (at v 2) (at v 3)))))
+        (previous (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-prev-commit-ok (at v 0) (at v 1) (at v 2) (at v 3)))))
+        (update (lambda ((v (vec i64))) -> str
+          (o/yn (q/os-net-quic-ku-commit-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6)))))
+        (choice (lambda ((v (vec i64))) -> str
+          (str (q/os-net-quic-rx-ku-dispatch (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6))))))
+    (vary "current-first" (vec 0 -1 -1 -1) current)
+    (vary "current" (vec 40 30 31 31) current)
+    (vary "current-high" (vec 4503599627370494 4503599627370493 4503599627370494 4503599627370494) current)
+    (vary "previous" (vec 30 30 31 1) previous)
+    (vary "previous-high" (vec 4503599627370493 4503599627370493 4503599627370494 1) previous)
+    (vary "update" (vec 1 4 5 41 30 31 40) update)
+    (vary "update-first" (vec 1 0 1 1 -1 0 0) update)
+    (vary "update-high" (vec 1 4503599627370494 4503599627370495 4503599627370494 7 9 4503599627370493) update)
+    (print (cat "update-epoch="
+             (o/runs (lambda ((x i64)) -> str (o/yn (q/os-net-quic-ku-commit-ok 1 x (fx+ x 1) 41 30 31 40)))
+               (list -3 -2 -1 0 1 2 4503599627370493 4503599627370494 4503599627370495 4503599627370496))))
+    (vary "choice-current" (vec 1 1 40 30 31 35 0) choice)
+    (vary "choice-previous" (vec 0 1 30 30 31 35 1) choice)
+    (vary "choice-candidate" (vec 1 0 36 30 31 35 0) choice)))
+
+;; Small numbers in each combination: a row fixes the flags and the highest number of the previous epoch.
+(def- order-rows () -> i64 !io
+  (let ((each (lambda ((f (fn (i64 i64 i64) str))) -> str
+          (o/runs (lambda ((x i64)) -> str (f (fx- (fx/ x 36) 2) (fx- (fxmod (fx/ x 6) 6) 2) (fx- (fxmod x 6) 1))) (o/span 0 215)))))
+    (o/rows "order-current" (o/span -2 3)
+      (lambda ((prev i64)) -> str
+        (each (lambda ((lo i64) (hi i64) (pn i64)) -> str (o/yn (q/os-net-quic-cur-commit-ok pn prev lo hi))))))
+    (o/rows "order-previous" (o/span -2 3)
+      (lambda ((prev i64)) -> str
+        (o/runs (lambda ((x i64)) -> str (o/yn (q/os-net-quic-prev-commit-ok (fx- (fxmod x 6) 1) prev (fx- (fx/ x 6) 2) 1))) (o/span 0 35))))
+    (o/rows "order-update" (o/span -2 3)
+      (lambda ((prev i64)) -> str
+        (each (lambda ((lo i64) (hi i64) (pn i64)) -> str (o/yn (q/os-net-quic-ku-commit-ok 1 4 5 pn prev lo hi))))))
+    (o/rows "order-choice" (o/span 0 23)
+      (lambda ((n i64)) -> str
+        (each (lambda ((lo i64) (hi i64) (pn i64)) -> str
+          (str (q/os-net-quic-rx-ku-dispatch (fxand n 1) (fxand (fxshr n 1) 1) pn (fx- (fx/ n 8) 1) lo hi (fxand (fxshr n 2) 1)))))))))
+
+;; Key updates of the sender and the life of a retired key.
+(def- key-rows () -> i64 !io
+  (let ((answer (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-peer-tx-ku-required-p (at v 0) (at v 1)))))
+        (own (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-local-tx-ku-ok (at v 0) (at v 1) (at v 2) (at v 3)))))
+        (retired (lambda ((v (vec i64))) -> str (o/yn (q/os-net-quic-prev-key-retain-ok (at v 0) (at v 1) (at v 2))))))
+    (vary "answer-low" (vec 1 0) answer)
+    (vary "answer-high" (vec 4503599627370495 4503599627370494) answer)
+    (vary "own-low" (vec 1 1 0 0) own)
+    (vary "own-high" (vec 1 1 4503599627370494 4503599627370495) own)
+    (vary "own-mid" (vec 1 1 30 40) own)
+    (vary "retired-low" (vec 0 1 0) retired)
+    (vary "retired-high" (vec 180000 60000 63) retired)
+    (vary "retired-mid" (vec 302 101 9) retired)))
+
+;; Emit the transcript in a fixed order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (constant-rows)
+    (scalar-rows)
+    (rebuild-rows 8)
+    (rebuild-rows 16)
+    (rebuild-rows 24)
+    (rebuild-rows 32)
+    (rebuild-check-rows)
+    (replay-rows)
+    (budget-rows)
+    (flow-rows)
+    (limit-rows)
+    (permit-rows)
+    (admit-rows)
+    (epoch-rows)
+    (order-rows)
+    (key-rows)
+    (print "complete")
+    0))

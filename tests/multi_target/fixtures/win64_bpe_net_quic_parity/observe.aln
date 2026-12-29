@@ -1,0 +1,53 @@
+(module observe
+  (import str :as s)
+  (export noise pick span ints yn runs join rows caught)
+
+  ;; Step a 32-bit linear congruential generator.
+  (def noise ((state i64)) -> i64 (fxand (fx+ (fx* state 69069) 1) 4294967295))
+
+  ;; Choose a number below n by the value of a generator state without its low byte.
+  (def pick ((state i64) (n i64)) -> i64 (fxmod (fxshr state 8) n))
+
+  ;; List the integers from lo through hi.
+  (def- span-loop ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (fx< hi lo) acc (span-loop lo (fx- hi 1) (cons hi acc))))
+  (def span ((lo i64) (hi i64)) -> (list i64) (span-loop lo hi nil))
+
+  ;; Show a list of numbers; an empty list shows as "-".
+  (def- ints-loop ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (s/join-nonempty (reverse acc) ",") (ints-loop (cdr xs) (cons (str (car xs)) acc))))
+  (def ints ((xs (list i64))) -> str (if (null xs) "-" (ints-loop xs nil)))
+
+  ;; Show a verdict.
+  (def yn ((b bool)) -> str (if b "y" "n"))
+
+  ;; Name a run of equal results; a run of one has no count.
+  (def- run-text ((v str) (n i64)) -> str (if (fx= n 1) v (cat v "*" (str n))))
+
+  ;; Fold the results over a list into runs, starting with a run of n times v.
+  (def- run-loop ((f (fn (i64) str)) (xs (list i64)) (v str) (n i64) (acc (list str))) -> str
+    (if (null xs) (s/join-nonempty (reverse (cons (run-text v n) acc)) " ")
+      (let ((r (f (car xs))))
+        (if (equal r v) (run-loop f (cdr xs) v (fx+ n 1) acc)
+          (run-loop f (cdr xs) r 1 (cons (run-text v n) acc))))))
+  (def runs ((f (fn (i64) str)) (xs (list i64))) -> str (run-loop f (cdr xs) (f (car xs)) 1 nil))
+
+  ;; Join one text for each element of a list.
+  (def- join-loop ((f (fn (i64) str)) (xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (s/join-nonempty (reverse acc) " ") (join-loop f (cdr xs) (cons (f (car xs)) acc))))
+  (def join ((f (fn (i64) str)) (xs (list i64))) -> str (join-loop f xs nil))
+
+  ;; Print one row for each element of a list.
+  (def rows ((name str) (xs (list i64)) (f (fn (i64) str))) -> i64 !io
+    (if (null xs) 0
+      (progn (print (cat name "-" (str (car xs)) "=" (f (car xs)))) (rows name (cdr xs) f))))
+
+  ;; Show a text with each byte outside of printable ASCII as two hexadecimal digits in angle brackets.
+  (def- plain ((text str) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len text)) (bytes-concat (reverse acc))
+      (let* ((c (byte text i)) (one (bytes-byte c)))
+        (plain text (fx+ i 1) (cons (if (and (fx>= c 32) (fx<= c 126)) one (cat "<" (s/bytes-to-hex one) ">")) acc)))))
+
+  ;; Show the result of a call, or its error text behind an exclamation mark.
+  (def caught ((f (fn () str))) -> str !try
+    (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) (plain (cat "!" (at r 1)) 0 nil)))))

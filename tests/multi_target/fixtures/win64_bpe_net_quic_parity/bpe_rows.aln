@@ -1,0 +1,271 @@
+(import ml.bpe :as b)
+(import observe :as o)
+(import str :as s)
+
+;; The separator of training texts, which is also the default special token.
+(def- end-mark () -> str "<|endoftext|>")
+
+;; Read a flat list of ids as pairs.
+(def- pairs ((xs (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null xs) (reverse acc) (pairs (cdr (cdr xs)) (cons (cons (car xs) (car (cdr xs))) acc))))
+
+;; Build a tokenizer from a flat list of ids and its special tokens.
+(def- made ((xs (list i64)) (specials (list str))) -> b/BpeTokenizer
+  (b/bpe-make-byte-tokenizer-with-specials (pairs xs nil) specials))
+
+;; Show the bytes of a token in hexadecimal; an empty token shows as "empty" and a missing id as "none".
+(def- spelled ((tok b/BpeTokenizer) (id i64)) -> str
+  (let ((v (map-get-or (b/bpetokenizer-inv-vocab tok) id nil))) (cond ((null v) "none") ((equal v "") "empty") (t (s/bytes-to-hex v)))))
+
+;; Show the id that the vocabulary gives to a spelling.
+(def- known ((tok b/BpeTokenizer) (text str)) -> str (str (map-get-or (b/bpetokenizer-vocab tok) text -1)))
+
+;; Show size, both reserved ids, the merge count and the tokens from 256 on, one past the end included.
+(def- shape ((tok b/BpeTokenizer)) -> str
+  (let ((n (b/bpe-vocab-size tok)))
+    (cat (str n) "/" (str (b/bpetokenizer-eos-id tok)) "/" (str (b/bpetokenizer-bos-id tok)) "/"
+         (str (map-len (b/bpetokenizer-merges tok))) "/" (o/join (lambda ((id i64)) -> str (spelled tok id)) (o/span 256 n)))))
+
+;; Write each merge at its rank.
+(def- by-rank ((m (map (pair i64 i64) i64)) (keys (list (pair i64 i64))) (out (vec str))) -> (vec str)
+  (if (null keys) out
+    (let ((p (car keys)))
+      (by-rank m (cdr keys) (vec-set out (get-or m p 0) (cat (str (car p)) "." (str (cdr p))))))))
+
+;; Show the merges of a tokenizer in the order of their ranks.
+(def- merges ((tok b/BpeTokenizer)) -> str
+  (let* ((m (b/bpetokenizer-merges tok)) (n (map-len m)) (v (by-rank m (map-keys m) (vec-make n "?"))))
+    (if (fx= n 0) "-" (o/join (lambda ((i i64)) -> str (at v i)) (o/span 0 (fx- n 1))))))
+
+;; Show the ids of a text, and "y" when they decode to the text again.
+(def- coded ((tok b/BpeTokenizer) (text str)) -> str
+  (let ((ids (b/bpe-encode tok text))) (cat (o/ints ids) ":" (o/yn (equal (b/bpe-decode tok ids) text)))))
+
+;; Each byte as a token, by id and by spelling, and as a text of one byte.
+(def- byte-rows () -> i64 !io
+  (let ((tok (made nil nil)))
+    (print (cat "plain=" (shape tok)))
+    (print (cat "default=" (shape (b/bpe-make-byte-tokenizer nil))))
+    (o/rows "bytes" (o/span 0 15)
+      (lambda ((k i64)) -> str
+        (o/join
+          (lambda ((c i64)) -> str
+            (cat (s/bytes-to-hex (b/bpe-decode tok (list c))) "," (known tok (bytes-byte c)) "," (o/ints (b/bpe-encode tok (bytes-byte c)))))
+          (o/span (fx* k 16) (fx+ (fx* k 16) 15)))))))
+
+;; Show the shape of a new tokenizer, or why it is refused.
+(def- build ((name str) (xs (list i64)) (specials (list str))) -> any (!io !try)
+  (print (cat "build-" name "=" (o/caught (lambda () -> str (shape (made xs specials)))))))
+
+;; Merge lists that build, and one refusal of each kind behind a good merge.
+(def- build-rows () -> i64 (!io !try)
+  (progn
+    (build "one" (list 97 98) nil)
+    (build "chain" (list 97 98 256 99 257 257 100 258) nil)
+    (build "same-text" (list 97 97 97 256 256 97) nil)
+    (build "swapped" (list 97 98 98 97) nil)
+    (build "edge-bytes" (list 0 255 255 0) nil)
+    (build "low-first" (list 97 98 -1 97) nil)
+    (build "low-second" (list 97 98 97 -1) nil)
+    (build "own-first" (list 97 98 257 97) nil)
+    (build "own-second" (list 97 98 97 257) nil)
+    (build "newest" (list 97 98 256 256) nil)
+    (build "repeated" (list 97 98 98 99 97 98) nil)
+    0))
+
+;; Special tokens: which one ends a text, and which spellings are refused.
+(def- special-rows () -> i64 (!io !try)
+  (progn
+    (build "special-end" (list 97 98) (list (end-mark)))
+    (build "special-first" (list 97 98) (list "<s>" "</s>" "<pad>"))
+    (build "special-end-later" (list 97 98) (list "<s>" (end-mark) "<pad>"))
+    (build "special-end-first" nil (list (end-mark) "<s>"))
+    (build "special-near-end" nil (list "<s>" "<|endoftext|" "<|ENDOFTEXT|>"))
+    (build "special-empty" nil (list ""))
+    (build "special-first-byte" nil (list (bytes-byte 0)))
+    (build "special-last-byte" nil (list "<s>" (bytes-byte 255)))
+    (build "special-merge" (list 97 98 98 99) (list "ab" "bc"))
+    (build "special-merge-twice" (list 97 98) (list "ab" "ab"))
+    (build "special-twice" (list 97 98) (list "<s>" "<s>"))
+    (build "special-third" (list 97 98) (list "<s>" "<t>" "<u>" "<t>"))
+    (let ((tok (made (list 97 98 98 99) (list "ab" "<s>"))))
+      (print (cat "special-known=" (known tok "ab") " " (known tok "bc") " " (known tok "<s>") " " (known tok "abc")))
+      (print (cat "special-text=" (coded tok "ab<s>bc"))))
+    0))
+
+;; Double a token n times, starting with "aa" as token 256.
+(def- doubled ((n i64) (id i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) (cons 97 (cons 97 acc)) (doubled (fx- n 1) (fx- id 1) (cons id (cons id acc)))))
+
+;; Show size and the length of the newest token, or why a merge list is refused.
+(def- measured ((name str) (xs (list i64))) -> any (!io !try)
+  (print (cat name "="
+           (o/caught (lambda () -> str
+             (let* ((tok (made xs nil)) (n (b/bpe-vocab-size tok)))
+               (cat (str n) "/" (str (len (b/bpe-decode tok (list (fx- n 1))))))))))))
+
+;; Pair the numbers from n down to i as quotient and remainder by k, each plus a base.
+(def- grid ((i i64) (n i64) (k i64) (base i64) (acc (list i64))) -> (list i64)
+  (if (fx< n i) acc (grid i (fx- n 1) k base (cons (fx+ base (fx/ n k)) (cons (fx+ base (fxmod n k)) acc)))))
+
+;; Pair one token with each byte from n down to 0.
+(def- with-bytes ((id i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx< n 0) acc (with-bytes id (fx- n 1) (cons id (cons n acc)))))
+
+;; Fill a vocabulary to 33551615 bytes with 8138 tokens of 4096 bytes, then add short tokens of two bytes and extra ones.
+(def- filled ((short i64) (extra (list i64))) -> (list i64)
+  (let ((chain (list 265 264 266 263 267 262 268 261 269 260 270 259 271 258 272 257 273 256 274 97)))
+    (append (doubled 9 264 nil)
+      (append chain (append (with-bytes 275 95 nil) (append (grid 0 8137 96 276 nil) (append (grid 0 (fx- short 1) 256 0 nil) extra)))))))
+
+;; The longest token, and the total size of a vocabulary, up to each limit and one byte past it.
+(def- size-rows () -> i64 (!io !try)
+  (let ((chain (doubled 10 265 nil)))
+    (measured "token-2048" chain)
+    (measured "token-4096" (append chain (list 266 266)))
+    (measured "token-4097" (append chain (list 266 266 267 97)))
+    (measured "token-4097-left" (append chain (list 266 266 97 267)))
+    (measured "token-2049-2048" (append chain (list 266 97 267 266)))
+    (measured "token-2048-2049" (append chain (list 266 97 266 267)))
+    (measured "total-under" (filled 1408 nil))
+    (measured "total-limit" (filled 1407 (list 256 98)))
+    (measured "total-over" (filled 1406 (list 256 98 256 99)))
+    0))
+
+;; Learn merges from a text and show them.
+(def- learned ((text str) (n i64)) -> str (merges (b/bpe-train text n)))
+
+;; Spell the number x with n letters from "a" on, k letters in use.
+(def- word ((x i64) (n i64) (k i64) (out str)) -> str
+  (if (fx= n 0) out (word (fx/ x k) (fx- n 1) k (cat (bytes-byte (fx+ 97 (fxmod x k))) out))))
+
+;; Learn from a text with several limits.
+(def- learn ((name str) (text str)) -> any !io
+  (print (cat "learn-" name "=" (o/join (lambda ((n i64)) -> str (cat (str n) ":" (learned text n))) (list 0 1 2 3 9)))))
+
+;; Texts with one feature each, then each short text of two and of three letters.
+(def- learn-rows () -> i64 (!io !try)
+  (progn
+    (learn "empty" "")
+    (learn "byte" "a")
+    (learn "once" "ab")
+    (learn "twice" "abab")
+    (learn "overlap" "aaa")
+    (learn "overlap-even" "aaaa")
+    (learn "overlap-odd" "aaaaaaa")
+    (learn "count-first" "bcabab")
+    (learn "count-wins" "abbcabbcbc")
+    (learn "tie-first" "bdbdacac")
+    (learn "tie-second" "acacabab")
+    (learn "tie-merged" "xabyxabyab")
+    (learn "grown" "abcdabcdabcd")
+    (learn "gone" "abcxbcabc")
+    (learn "bytes" (cat (bytes-byte 0) (bytes-byte 255) (bytes-byte 0) (bytes-byte 255)))
+    (learn "mark-only" (end-mark))
+    (learn "mark-between" (cat "ab" (end-mark) "ab"))
+    (learn "mark-across" (cat "a" (end-mark) "ba" (end-mark) "ba" (end-mark) "b"))
+    (learn "mark-ends" (cat (end-mark) "ab" (end-mark) (end-mark) "abc" (end-mark)))
+    (learn "mark-cut" "<|endoftext|<|endoftext|")
+    (print (cat "learn-negative=" (o/caught (lambda () -> str (learned "abab" -1))) " " (o/caught (lambda () -> str (learned "" -1)))))
+    (o/rows "learn-two" (o/span 1 9)
+      (lambda ((n i64)) -> str
+        (let ((count (fxshl 1 n)))
+          (o/runs (lambda ((x i64)) -> str (learned (word x n 2 "") 4)) (o/span 0 (fx- (if (fx< count 128) count 128) 1))))))
+    (o/rows "learn-three" (o/span 0 26)
+      (lambda ((x i64)) -> str (o/runs (lambda ((y i64)) -> str (learned (word (fx+ (fx* x 27) y) 6 3 "") 4)) (o/span 0 26))))))
+
+;; Build a random text of n letters from the first k letters.
+(def- random-text ((state i64) (n i64) (k i64) (out (list str))) -> str
+  (if (fx= n 0) (bytes-concat out)
+    (let ((next (o/noise state))) (random-text next (fx- n 1) k (cons (bytes-byte (fx+ 97 (o/pick next k))) out)))))
+
+;; Learn from random texts, and code the text and other texts of the same letters.
+(def- random-rows () -> i64 !io
+  (progn
+    (o/rows "random" (o/span 1 60)
+      (lambda ((seed i64)) -> str
+        (let* ((x (o/noise (o/noise seed))) (y (o/noise x)) (k (fx+ 2 (o/pick x 4))) (text (random-text y (fx+ 8 (o/pick y 90)) k nil))
+               (tok (b/bpe-train text (fx+ 1 (o/pick (o/noise y) 24)))) (other (random-text seed 40 k nil)))
+          (cat (merges tok) " " (coded tok text) " " (coded tok other)))))
+    (o/rows "large" (list 7 11 25)
+      (lambda ((k i64)) -> str
+        (let* ((text (random-text k 3000 k nil)) (tok (b/bpe-train text 120)) (other (random-text (fx+ k 1) 300 k nil)))
+          (cat (merges tok) " " (coded tok text) " " (coded tok other)))))))
+
+;; Give merges ranks by hand, as triples of both ids and the rank.
+(def- ranked ((xs (list i64)) (acc (map (pair i64 i64) i64))) -> (map (pair i64 i64) i64)
+  (if (null xs) acc
+    (ranked (cdr (cdr (cdr xs))) (put acc (cons (car xs) (car (cdr xs))) (car (cdr (cdr xs)))))))
+(def- by-hand ((xs (list i64))) -> b/BpeTokenizer
+  (let ((tok (made nil nil))) (b/make-bpetokenizer (b/bpetokenizer-vocab tok) (b/bpetokenizer-inv-vocab tok) (ranked xs (map)) -1 -1)))
+
+;; Choose n random merges with ranks below m over three letters and the first m tokens; ranks may repeat.
+(def- random-ranks ((state i64) (n i64) (m i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) acc
+    (let* ((a (o/noise state)) (b (o/noise a)) (c (o/noise b))
+           (id (lambda ((s i64)) -> i64 (let ((x (o/pick s (fx+ 6 m)))) (if (fx< x 6) (fx+ 97 (fxmod x 3)) (fx+ 250 x))))))
+      (random-ranks c (fx- n 1) m (cons (id a) (cons (id b) (cons (o/pick c m) acc)))))))
+
+;; Code three texts with one merge at each rank of a list, or show why the rank is refused.
+(def- rank-rows ((ranks (list i64))) -> i64 (!io !try)
+  (if (null ranks) 0
+    (let* ((tok (by-hand (list 97 98 (car ranks)))) (code (lambda ((text str)) -> str (o/ints (b/bpe-encode tok text)))))
+      (print (cat "rank-" (str (car ranks)) "=" (o/caught (lambda () -> str (code "ab"))) " " (o/caught (lambda () -> str (code "xab")))
+               " " (o/caught (lambda () -> str (code "abxab")))))
+      (rank-rows (cdr ranks)))))
+
+;; Order of merges in a text, ranks at the ends of their range, and random ranks.
+(def- code-rows () -> i64 (!io !try)
+  (let ((code (lambda ((name str) (xs (list i64)) (text str)) -> any
+          (print (cat "code-" name "=" (coded (made xs nil) text))))))
+    (code "empty" (list 97 98) "")
+    (code "byte" (list 97 98) "a")
+    (code "none" (list 97 98) "ba")
+    (code "pair" (list 97 98) "ab")
+    (code "left-first" (list 97 98 98 99) "abc")
+    (code "right-first" (list 98 99 97 98) "abc")
+    (code "same" (list 97 97) "aaaaa")
+    (code "same-twice" (list 97 97 256 256) "aaaaaaaaaaa")
+    (code "chain" (list 97 98 256 99 100 257 258 101) "dabceabc")
+    (code "late-left" (list 98 99 97 256 257 257) "abcabcabc")
+    (code "no-merges" nil "abc")
+    (code "mark" (list 60 124) (end-mark))
+    (rank-rows (list -1 0 1 2147483390 2147483391 2147483392 1152921504606846718 1152921504606846719 1152921504606846720
+                 1152921504606846975))
+    (o/rows "ranks" (o/span 1 60)
+      (lambda ((seed i64)) -> str
+        (let* ((x (o/noise (o/noise seed))) (tok (by-hand (random-ranks x (fx+ 4 (o/pick x 12)) (fx+ 4 (o/pick x 12)) nil))))
+          (o/join (lambda ((k i64)) -> str (o/ints (b/bpe-encode tok (random-text (fx+ (fx* seed 8) k) (fx+ 3 (fx* k 9)) 3 nil)))) (o/span 0 3)))))))
+
+;; Decode a list of ids with the merges "ab" and "abc" and one special token, or show why it is refused.
+(def- decoded ((name str) (ids (list i64))) -> any (!io !try)
+  (let ((tok (made (list 97 98 256 99) (list "<s>"))))
+    (print (cat "decode-" name "=" (o/caught (lambda () -> str (s/bytes-to-hex (b/bpe-decode tok ids))))))))
+
+;; Lists of ids of each length, with an unknown id in each position.
+(def- decode-rows () -> i64 (!io !try)
+  (progn
+    (decoded "nothing" nil)
+    (decoded "one" (list 257))
+    (decoded "special" (list 258))
+    (decoded "more" (list 256 0 255 257 258 10))
+    (decoded "unknown" (list 259))
+    (decoded "negative" (list -1))
+    (decoded "unknown-first" (list 259 97))
+    (decoded "unknown-last" (list 97 98 259))
+    (decoded "negative-last" (list 97 -1))
+    0))
+
+;; Emit the transcript in a fixed order so it can be compared as bytes.
+(def xa-cli-main () -> i64 (!io !try)
+  (progn
+    (byte-rows)
+    (build-rows)
+    (special-rows)
+    (size-rows)
+    (learn-rows)
+    (random-rows)
+    (code-rows)
+    (decode-rows)
+    (print "complete")
+    0))
