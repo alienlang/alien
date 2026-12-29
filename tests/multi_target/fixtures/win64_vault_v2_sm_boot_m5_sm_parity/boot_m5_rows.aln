@@ -1,0 +1,111 @@
+(import observe :as o)
+(import os.boot_m5_sm :as b)
+
+;; A flag and its neighbors.
+(def- flags () -> (list i64) (list -1 0 1 2))
+
+;; Lock states 0 to 4 with neighbors on both sides.
+(def- locks () -> (list i64) (o/span -2 6))
+
+;; Values around both ends of a range that starts at 0 or 1 and ends at n or just below it.
+(def- edges ((n i64)) -> (list i64) (list -1 0 1 2 (fx- n 2) (fx- n 1) n (fx+ n 1)))
+
+;; Updates of the freshness record: flags and owners, then generations.
+(def- fresh-rows () -> i64 !io
+  (progn
+    (print (cat "top=" (str (b/M5-SM-MAX-ID))))
+    (o/rows2 "begin" (flags) (flags)
+      (lambda ((frz i64) (rec i64)) -> str
+        (o/runs2 (lambda ((pend i64) (owner i64)) -> i64 (b/m5-agg-begin-ok frz rec pend owner 9)) (o/span -1 5) (o/span -1 5))))
+    (o/rows "begin-gen" (o/span -1 5)
+      (lambda ((owner i64)) -> str
+        (o/runs (lambda ((gen i64)) -> i64 (b/m5-agg-begin-ok 0 1 0 owner gen)) (edges (b/M5-SM-MAX-ID)))))
+    (o/rows2 "finish" (flags) (flags)
+      (lambda ((frz i64) (same i64)) -> str
+        (o/runs2 (lambda ((pend i64) (owner i64)) -> i64 (b/m5-agg-finish-ok frz pend owner same)) (o/span -1 5) (o/span -1 5))))
+    (o/rows "frozen" (o/span -2 3)
+      (lambda ((frz i64)) -> str (o/runs (lambda ((rc i64)) -> i64 (b/m5-agg-persist-next-frozen frz rc)) (o/span -2 4))))
+    (o/rows "reconciled" (o/span -2 3)
+      (lambda ((rec i64)) -> str (o/runs (lambda ((rc i64)) -> i64 (b/m5-agg-persist-next-rec rec rc)) (o/span -2 4))))))
+
+;; Show a fence step over three flags for one lock state; a group holds the first flag.
+(def- fence ((f (fn (i64 i64 i64) i64))) -> str
+  (o/runs2 (lambda ((boot i64) (k i64)) -> i64 (f boot (fx- (fx/ k 4) 1) (fx- (fxmod k 4) 1))) (flags) (o/span 0 15)))
+
+;; Lock states of the display fence and the classes that each state opens.
+(def- lock-rows () -> i64 !io
+  (progn
+    (o/rows2 "admit" (flags) (flags)
+      (lambda ((e i64) (frz i64)) -> str (o/runs (lambda ((st i64)) -> i64 (b/m5-uf-unlock-admit st e frz)) (locks))))
+    (o/rows "display" (locks)
+      (lambda ((st i64)) -> str (fence (lambda ((boot i64) (ep i64) (ack i64)) -> i64 (b/m5-uf-display-ack-next st boot ep ack)))))
+    (o/rows "lock" (locks) (lambda ((st i64)) -> str (str (b/m5-uf-begin-lock-next st))))
+    (o/rows "locked" (locks)
+      (lambda ((st i64)) -> str (fence (lambda ((boot i64) (ep i64) (ack i64)) -> i64 (b/m5-uf-finish-lock-next st boot ep ack)))))
+    (o/rows2 "class" (o/span -1 8) (flags)
+      (lambda ((class i64) (boot i64)) -> str
+        (o/runs2 (lambda ((ep i64) (st i64)) -> i64 (b/m5-uf-aead-class-ok class st boot ep)) (flags) (locks))))))
+
+;; Failed attempts around the limit, for limits around both ends of their range.
+(def- attempt-rows () -> i64 !io
+  (o/rows2 "fails" (list -1 0 1 2 5 1023 1024 1025) (flags)
+    (lambda ((most i64) (matched i64)) -> str
+      (o/runs (lambda ((n i64)) -> i64 (b/m5-uf-fails-next n most matched)) (edges most)))))
+
+;; Reserved domains, publisher rotation and removal of a package.
+(def- package-rows () -> i64 !io
+  (progn
+    (o/rows "reserve" (flags)
+      (lambda ((consent i64)) -> str
+        (o/runs (lambda ((hwm i64)) -> i64 (b/m5-pkg-reserve-next-hwm hwm consent))
+          (list -1 0 62 63 64 65 524288 1048573 1048574 1048575 1048576))))
+    (o/rows2 "rotate" (flags) (flags)
+      (lambda ((old i64) (new i64)) -> str
+        (o/runs2 (lambda ((store i64) (rot i64)) -> i64 (b/m5-pkg-rot-admit old new store rot 7)) (flags) (o/span 5 10))))
+    (o/rows "rotate-from" (edges (b/M5-SM-MAX-ID))
+      (lambda ((cur i64)) -> str
+        (o/runs (lambda ((d i64)) -> i64 (b/m5-pkg-rot-admit 1 1 1 (fx+ cur d) cur)) (o/span -2 3))))
+    (o/rows2 "remove" (o/span -1 6) (o/span 0 3)
+      (lambda ((reg i64) (phase i64)) -> str
+        (o/runs2 (lambda ((live i64) (purged i64)) -> i64 (b/m5-pkg-uninstall-next reg phase live purged)) (flags) (flags))))))
+
+;; Pending generations at 0 and around the successor of cur.
+(def- pend-of ((cur i64) (k i64)) -> i64 (if (fx= k 0) 0 (fx+ cur (fx- k 2))))
+
+;; Masks around both ends of the range, and a mask with gaps.
+(def- masks () -> (list i64) (list -2 -1 0 1 2 262143 262144 349525 524286 524287 524288))
+
+;; Rollover of the writer credential: begin, one step for each index, and completion.
+(def- roll-rows () -> i64 !io
+  (progn
+    (o/rows2 "roll" (o/span 0 3) (flags)
+      (lambda ((ver i64) (s1 i64)) -> str
+        (cat (o/runs (lambda ((k i64)) -> i64 (b/m5-roll-begin-ok ver s1 5 (pend-of 5 k) 3)) (o/span 0 5)) "/"
+             (o/runs (lambda ((k i64)) -> i64 (b/m5-roll-step-mask ver s1 5 (pend-of 5 k) 3 6)) (o/span 0 5)) "/"
+             (o/runs (lambda ((k i64)) -> i64 (b/m5-roll-complete-next-gen ver s1 5 (pend-of 5 k) 524287)) (o/span 0 5)))))
+    (o/rows "roll-gen" (edges (b/M5-SM-MAX-ID))
+      (lambda ((cur i64)) -> str
+        (cat (o/runs (lambda ((k i64)) -> i64 (b/m5-roll-begin-ok 2 1 cur (pend-of cur k) 3)) (o/span 0 5)) "/"
+             (o/runs (lambda ((k i64)) -> i64 (b/m5-roll-step-mask 2 1 cur (pend-of cur k) 3 6)) (o/span 0 5)) "/"
+             (o/runs (lambda ((k i64)) -> i64 (b/m5-roll-complete-next-gen 2 1 cur (pend-of cur k) 524287)) (o/span 0 5)))))
+    (o/rows "roll-mask" (masks)
+      (lambda ((mask i64)) -> str
+        (cat (o/runs (lambda ((k i64)) -> i64 (b/m5-roll-begin-ok 2 1 5 (pend-of 5 k) mask)) (o/span 0 5)) "/"
+             (o/runs (lambda ((k i64)) -> i64 (b/m5-roll-complete-next-gen 2 1 5 (pend-of 5 k) mask)) (o/span 0 5)))))
+    (o/rows "roll-step" (o/span -1 20)
+      (lambda ((idx i64)) -> str (o/runs (lambda ((mask i64)) -> i64 (b/m5-roll-step-mask 2 1 5 6 mask idx)) (masks))))
+    (o/rows "roll-gap" (o/span 0 18)
+      (lambda ((idx i64)) -> str
+        (let ((gap (fx- 524287 (fxshl 1 idx))))
+          (cat (str (b/m5-roll-complete-next-gen 2 1 5 6 gap)) "/" (str (b/m5-roll-step-mask 2 1 5 6 gap idx))))))))
+
+;; Emit the transcript in a fixed order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (fresh-rows)
+    (lock-rows)
+    (attempt-rows)
+    (package-rows)
+    (roll-rows)
+    (print "complete")
+    0))
