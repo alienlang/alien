@@ -1,27 +1,29 @@
 ;;; tests/audio_rt/native_leaf_s_mods/host_unit.aln -- driver objects and host-unit orchestration.
 
 (module native_leaf_s_mods.host_unit
-  (export run-host-unit)
+  (export build-host-inputs run-host-unit)
   (import audio_rt_host_helpers :only (find-tool compile-sanitizer-main))
-  (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
+  (import audio_rt_pool_helpers :only (SubJob SubRes job))
+  (import native_leaf_s_mods.checked_jobs :only (checked-jobs expect-stdout))
   (import sh :as sh)
   (import str :as s)
   (import native_leaf_s_mods.header_abi :only (check-header-abi))
-  (import native_leaf_s_mods.win32_checks :only (run-win32-alias-smoke run-win32-mixed-check))
+  (import native_leaf_s_mods.win32_checks :only (run-win32-alias-smoke prepare-win32-fixture win32-link-job))
   (import native_leaf_s_mods.cxx_coff :only (run-cxx-header-check run-coff-switch-check))
-  (import native_leaf_s_mods.leaf_units :only (build-unit-leaves run-linked-unit run-mobile-leaf-check))
+  (import native_leaf_s_mods.leaf_units :only (unit-leaf-jobs unit-leaf-objs mobile-build-jobs
+                                                 mobile-link-job posix-link-job posix-run-job memcheck-job))
 
-  ;; One pooled spec for the callback-context object build (exact serial argv), id is "ctx".
+  ;; One pooled spec for the callback-context object build (exact serial argv), with a private output.
   (def- ctx-spec ((root str) (target str) (obj str)) -> SubJob !exec
-    (vec "ctx"
+    (vec "compile callback context"
          (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-static-mut"
                "-O2" "--verify-ir" "--target" target "--file"
                (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln") "--out-obj" obj)
          nil nil nil))
 
-  ;; One pooled spec for the pthread worker driver build (exact compile-driver-object argv), id is "worker".
+  ;; One pooled spec for the pthread worker driver build (exact compile-driver-object argv), with a private output.
   (def- worker-spec ((root str) (target str) (obj str)) -> SubJob !exec
-    (vec "worker"
+    (vec "compile pthread worker"
          (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
                "--lib" "--lib-dir" (sh/path-join root "tests/audio_rt")
                "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" target
@@ -29,9 +31,9 @@
                "--out-obj" obj)
          nil nil nil))
 
-  ;; One pooled spec for one Alien C-ABI driver build (exact compile-driver-object argv), id is `name`.
+  ;; One pooled spec for one Alien C-ABI driver build (exact compile-driver-object argv), with a private output.
   (def- unit-spec ((root str) (target str) (name str) (obj str)) -> SubJob !exec
-    (vec name
+    (vec (cat "compile " name " driver")
          (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
                "--lib-dir" (sh/path-join root "tests/audio_rt") "--lib-dir" (sh/path-join root "tests/audio_rt/bridges")
                "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" target
@@ -39,53 +41,131 @@
                "--out-obj" obj)
          nil nil nil))
 
-  ;; Report one failed driver build like compile-driver-object did, returning its raise text.
-  (def- driver-fail ((obj str) (tail str) (r SubRes)) -> str !io
-    (progn (print-err (cat "[FAIL] compile " obj ":\n" (at r 2) (at r 3))) tail))
+  ;; Probe support by linking and running a minimal binary. Only explicit toolchain
+  ;; unavailability can skip the check. Keep the shell alive through timeout -k 2's
+  ;; grace period so the process group is killed even if a compiler child ignores TERM.
+  (def- sanitizer-job ((cc str) (flags (list str)) (main-obj str) (bin str) (label str)) -> SubJob
+    (vec label
+         (append (list "/bin/sh" "-c"
+                       (cat "trap '/bin/sleep 3; exit 124' TERM; "
+                            "bin=$1; shift; "
+                            "if msg=$(LC_ALL=C \"$@\" 2>&1); then :; else "
+                            "rc=$?; printf '%s\\n' \"$msg\" >&2; "
+                            "case $rc in 124|125|126|127|137|143) exit \"$rc\";; esac; "
+                            "case $msg in *unsupported*'-fsanitize'*|*unrecognized*'-fsanitize'*|"
+                            "*'cannot find '*libclang_rt.*|*'cannot find -lasan'*|*'cannot find -lubsan'*|"
+                            "*'library not found'*libclang_rt.*) printf unavailable; exit 0;; esac; exit \"$rc\"; fi; "
+                            "if msg=$(LC_ALL=C \"$bin\" 2>&1); then printf available; else "
+                            "rc=$?; printf '%s\\n' \"$msg\" >&2; "
+                            "case $rc in 124|125|126|137|143) exit \"$rc\";; esac; "
+                            "case $msg in *'LeakSanitizer has encountered a fatal error'*|"
+                            "*'Library not loaded:'*libclang_rt.*|*'cannot open shared object file'*libasan*) "
+                            "printf unavailable;; *) exit \"$rc\";; esac; fi")
+                       "_" bin cc "-std=c11")
+                 flags (list "-x" "c" "/dev/null" "-x" "none" main-obj "-o" bin))
+         nil nil 30))
 
-  ;; Build the callback-context and both Alien C-ABI drivers in one pool, checking each in the serial order.
-  (def- build-driver-objs ((root str) (wd str) (target str)) -> (list str) (!io !exec !actors !try)
-    (let* ((ctx (cat wd "/callback-context.o")) (worker (cat wd "/thread-worker.o"))
-           (rdir (cat wd "/leaf_posix.o")) (rwin (cat wd "/leaf_win.o"))
-           (rs (pool-results (list (ctx-spec root target ctx) (worker-spec root target worker)
-                               (unit-spec root target "posix" rdir) (unit-spec root target "win" rwin)))))
-      (cond
-        ((null rs) (error "native_leaf_s_test: driver build pool failed"))
-        ((not (fx= (at (car rs) 1) 0)) (error (cat "callback context object:\n" (at (car rs) 2) (at (car rs) 3))))
-        ((not (fx= (at (nth 1 rs) 1) 0)) (error (driver-fail worker "compile native pthread worker" (nth 1 rs))))
-        ((not (fx= (at (nth 2 rs) 1) 0)) (error (driver-fail rdir "compile native posix driver" (nth 2 rs))))
-        ((not (fx= (at (nth 3 rs) 1) 0)) (error (driver-fail rwin "compile native win driver" (nth 3 rs))))
-        (t (list ctx worker rdir rwin)))))
+  ;; The probe job has already passed its exit-status check.
+  (def- sanitizer-available ((r SubRes)) -> bool
+    (case (at r 2)
+      ("available" t)
+      ("unavailable" nil)
+      (t (error (cat (at r 0) ": invalid probe result: " (at r 2) (at r 3))))))
 
-  ;; Build and exercise the native and Win32 inline variants, preserving every independent check.
-  (def run-host-unit ((root str) (wd str) (hdr str) (target str) (cc str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (let* ((inc (sh/path-join root "ext/audio_rt"))
-           (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" hdr) ""))
-           (_c (if (not (fx= (at c99 0) 0)) (error (cat "--emit-header C99:\n" (at c99 2)))))
-           (leaf-objs (build-unit-leaves root wd target
-                       (list (vec "adsp_native_link_s" "lib/audio_rt/adsp_native_leaf_s.aln")
-                             (vec "adsp_native_core_leaf_s" "ext/audio_rt/native/adsp_native_core_leaf_s.als")
-                             (vec "adsp_swap_rack_leaf_s" "ext/audio_rt/native/adsp_swap_rack_leaf_s.als")
-                             (vec "adsp_plugin_leaf_s" "ext/audio_rt/native/adsp_plugin_leaf_s.aln")
-                             (vec "adsp_clap_leaf_s" "ext/audio_rt/clap/adsp_clap_leaf_s.aln")
-                             (vec "adsp_clap_adapter_s" "ext/audio_rt/clap/adsp_clap_adapter_s.als"))))
-           (drv (build-driver-objs root wd target))
-           (ctx (car drv)) (worker (nth 1 drv)) (native (nth 2 drv)) (win (nth 3 drv))
+  ;; Both instrumented links use the same hardening flags.
+  (def- sanitizer-flags ((kind str)) -> (list str)
+    (list "-g" (cat "-fsanitize=" kind) "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+
+  ;; Every link reads objects from the completed build stage.
+  (def- run-linked-units ((cc str) (inc str) (wd str) (target str) (inputs (list str)) (win str) (has-asan bool) (has-ubsan bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((plain (cat wd "/leaf_unit_o2"))
+           (asan (cat wd "/leaf_unit_asan"))
+           (win-bin (cat wd "/win32_fallback_unit"))
+           (win-leaf (prepare-win32-fixture wd target))
+           (_links (checked-jobs (list (posix-link-job cc inc wd inputs nil plain) (mobile-link-job cc wd))))
+           (vg (sh/which "valgrind"))
+           ;; The plain binary is ready. Run it and Memcheck alongside both instrumented links.
+           (builds (checked-jobs (append
+                     (list (posix-run-job "POSIX unit run" plain "0"))
+                     (if vg (list (memcheck-job vg plain wd)) nil)
+                     (if-some (wl win-leaf) (list (win32-link-job cc inc wd win wl (if has-ubsan (sanitizer-flags "undefined") nil))) nil)
+                     (if has-asan (list (posix-link-job cc inc wd inputs (sanitizer-flags "address,undefined") asan)) nil))))
+           (runs (checked-jobs (append
+                    (if win-leaf (list (posix-run-job "_WIN32 fallback run" win-bin "0")) nil)
+                    (list (job "mobile shim leaf run" (list (cat wd "/mobile_leaf_unit")) nil))
+                    (if has-asan (list (posix-run-job "ASan + UBSan unit run" asan "1")) nil))))
+           (mob-idx (if win-leaf 1 0))
+           (asan-idx (if win-leaf 2 1)))
+      (expect-stdout (car builds) "NATIVE_LEAF_OK"
+                     "native_leaf_s_test (unit, CLAP 23 leaves, M1/M2/M3, 128 MIDI notes, four-thread atomics)")
+      (if vg
+        (expect-stdout (nth 1 builds) "NATIVE_LEAF_OK" "native_leaf_s_test (Valgrind 0 errors, 0 leaks)")
+        (print "[SKIP] native_leaf_s_test (Valgrind): valgrind not found"))
+      (if has-asan
+        (expect-stdout (nth asan-idx runs) "NATIVE_LEAF_OK" "native_leaf_s_test (ASan + UBSan)")
+        (print "[SKIP] native_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable"))
+      (if win-leaf
+        (progn
+          (expect-stdout (car runs) "WIN32_LEAF_OK"
+                         (if has-ubsan "native_leaf_s_test (_WIN32 fallback wraparound + UBSan)"
+                             "native_leaf_s_test (_WIN32 fallback wraparound)"))
+          (if (not has-ubsan) (print "[SKIP] native_leaf_s_test (_WIN32 fallback UBSan): sanitizer runtime unavailable"))))
+      (expect-stdout (nth mob-idx runs) "[OK] mobile shim leaf ABI and behavior" "mobile shim leaf ABI and behavior")
+      (+ (if vg 0 1)
+        (if has-asan 0 1)
+        (cond
+          ((not win-leaf) 1)
+          (has-ubsan 0)
+          (t 1)))))
+
+  ;; Source-to-object pairs shared by the producer and the POSIX linker.
+  (def- unit-leaf-files () -> (list (vec str))
+    (list (vec "adsp_native_link_s" "lib/audio_rt/adsp_native_leaf_s.aln")
+          (vec "adsp_native_core_leaf_s" "ext/audio_rt/native/adsp_native_core_leaf_s.als")
+          (vec "adsp_swap_rack_leaf_s" "ext/audio_rt/native/adsp_swap_rack_leaf_s.als")
+          (vec "adsp_plugin_leaf_s" "ext/audio_rt/native/adsp_plugin_leaf_s.aln")
+          (vec "adsp_clap_leaf_s" "ext/audio_rt/clap/adsp_clap_leaf_s.aln")
+          (vec "adsp_clap_adapter_s" "ext/audio_rt/clap/adsp_clap_adapter_s.als")))
+
+  ;; Private object paths shared by driver builds and their later links.
+  (def- driver-objs ((wd str)) -> (tuple str str str str)
+    (vec (cat wd "/callback-context.o") (cat wd "/thread-worker.o")
+         (cat wd "/leaf_posix.o") (cat wd "/leaf_win.o")))
+
+  ;; The host object and header are already complete. Both probes read only the
+  ;; separately built probe main. The remaining jobs write independent objects.
+  (def build-host-inputs ((root str) (wd str) (hdr str) (target str) (cc str) (cross-jobs (list SubJob)))
+    -> (tuple bool bool) (!io !fs-ro !exec !actors !try)
+    (let* ((driver (driver-objs wd))
            (probe (or (compile-sanitizer-main root target (cat wd "/san_probe_main.o")) (error "sanitizer probe main")))
+           (rs (checked-jobs
+                 (append
+                   (list (sanitizer-job cc (sanitizer-flags "address,undefined") probe (cat wd "/san_probe_native_leaf") "ASan + UBSan probe")
+                         (sanitizer-job cc (sanitizer-flags "undefined") probe (cat wd "/san_probe_win32") "_WIN32 UBSan probe")
+                         (unit-spec root target "posix" (at driver 2)) (unit-spec root target "win" (at driver 3))
+                         (worker-spec root target (at driver 1)) (ctx-spec root target (at driver 0))
+                         (job "--emit-header C99" (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" hdr) nil))
+                   (unit-leaf-jobs root wd target (unit-leaf-files))
+                   (mobile-build-jobs root wd target)
+                   cross-jobs))))
+      (vec (sanitizer-available (car rs)) (sanitizer-available (nth 1 rs)))))
+
+  ;; All producer jobs have passed before the ABI checks and links read their objects.
+  (def run-host-unit ((root str) (wd str) (target str) (cc str) (probes (tuple bool bool)))
+    -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((inc (sh/path-join root "ext/audio_rt"))
+           (driver (driver-objs wd))
            (rc-abi (cond ((not (s/contains target "-linux")) (print "[SKIP] native_leaf_s_test (header ABI): non-ELF host") 1)
                          ((null (find-tool "readelf")) (print "[SKIP] native_leaf_s_test (header ABI): readelf not found") 1)
                          ((and (check-header-abi cc inc wd nil) (check-header-abi cc inc wd t))
                           (print "[OK] native_leaf_s_test (native/Win32 DWARF signatures and layout)") 0)
-                         (t -1)))
-           (inputs (append (list native worker ctx
+                         (t (error "native/Win32 DWARF signatures and layout mismatch"))))
+           (inputs (append (list (at driver 2) (at driver 1) (at driver 0)
                                  (sh/path-join inc "native/adsp_fifo.c") (sh/path-join inc "native/adsp_gate.c")
-                                 (sh/path-join inc "clap/adsp_clap_adapter.c")) leaf-objs))
-           (rc-posix (run-linked-unit cc inc wd inputs probe))
-           (rc-win (run-win32-mixed-check cc inc wd win probe target))
+                                 (sh/path-join inc "clap/adsp_clap_adapter.c")) (unit-leaf-objs wd (unit-leaf-files))))
+           (rc-units (run-linked-units cc inc wd target inputs (at driver 3) (at probes 0) (at probes 1)))
            (rc-alias (run-win32-alias-smoke inc wd))
-           (rc-cxx (run-cxx-header-check inc)) (rc-mobile (run-mobile-leaf-check root cc wd target))
+           (rc-cxx (run-cxx-header-check inc))
            (rc-coff (run-coff-switch-check root cc inc wd)))
-      (if (or (fx< rc-abi 0) (fx< rc-posix 0) (fx< rc-win 0) (fx< rc-alias 0) (fx< rc-cxx 0)
-              (fx< rc-mobile 0) (fx< rc-coff 0)) -1
-        (+ rc-abi rc-posix rc-win rc-alias rc-cxx rc-mobile rc-coff))))
-)
+      (if (or (fx< rc-alias 0) (fx< rc-cxx 0) (fx< rc-coff 0)) -1
+        (+ rc-abi rc-units rc-alias rc-cxx rc-coff)))))
