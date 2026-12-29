@@ -1,0 +1,316 @@
+;;; Pure, zero-GC RFC 4648 section 8 (Base16) text validator, inspector, slice decoder and canonical encoder
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, no imports, one self-tail loop per pass).
+;;;
+;;; Text is a run of bytes, two hex digits each. Empty text is valid and holds 0 bytes. Flags:
+;;;   1 LOWERCASE-ONLY    refuse `A`-`F` and the prefix `0X`
+;;;   2 UPPERCASE-ONLY    refuse `a`-`f` (the prefix may be `0x` or `0X`); together with 1 it is -1
+;;;   4 ALLOW-0X-PREFIX   one `0x` or `0X` may come first, and at least one byte must follow it
+;;;   8 ALLOW-COLON-SEP   `:` between bytes (`aa:bb:cc`), either between all of them or between none
+;;;  16 ALLOW-WHITESPACE  skip space, tab, LF and CR, but not inside a byte or the prefix (`0 x12` is -3 at the space)
+;;; Any other bit is -1. A `:`, `x`, `X` or whitespace byte whose flag is off is an ordinary non-hex byte (-2).
+;;;
+;;; Error codes (`hex-valid?` iff 0). The scan goes left to right and the first failure wins. The offset is
+;;; absolute: the byte that could not be accepted, or `end` when the text stopped too early.
+;;;   -1 bad bounds or flags, negative `wp` or `out-len`, short meta, or encoded size out of i64 range (offset -1)
+;;;   -2 not a hex digit
+;;;   -3 odd digit count: `end` or whitespace where the second digit of a byte belongs
+;;;   -4 separator misplaced: leading, trailing or double `:`, `:` inside a byte, or only some bytes separated
+;;;   -5 bad prefix: nothing after `0x`, or `0X` under LOWERCASE-ONLY
+;;;   -6 letter case refused by LOWERCASE-ONLY or UPPERCASE-ONLY, also where a `:` is missing (not -4)
+;;;   -7 destination too small, from the two `-check` functions only
+;;;
+;;; Meta (10 slots, one reusable `!i64-vec`): [0] decoded byte length, [1] hex digits (without the prefix),
+;;; [2] separators, [3] 1 with a prefix, [4] 1 if a digit is `A`-`F`, [5] 1 if a digit is `a`-`f`, [6] flags,
+;;; [7] KIND-*, [8] error code or 0, [9] error offset or -1. Every call rewrites all ten; on error slots 0..7
+;;; are -1. A buffer under 10 slots is left as it is, and `hex-meta-rc` reports -1 for it.
+;;;
+;;; `-into` functions leave `out` untouched on any error. Call the matching `-check` first to learn the code or
+;;; the number of bytes that will be written. The encoder takes the same flags, except ALLOW-WHITESPACE, and
+;;; writes only text that the validator accepts under them, so 0 bytes with a prefix are refused (-5).
+;;; Running time depends on the data when decoding and when encoding, so do not use this module for secret keys;
+;;; `crypto/hex-encode` and `crypto/hex-decode` are for those.
+;;;
+;;; Arithmetic is `fx`, which keeps the general integer runtime out of small programs. No step can wrap: every
+;;; argument is an i64, subtractions follow a sign check, and sizes are bounded before they are multiplied.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module hex_checked
+  (export FLAG-LOWERCASE-ONLY FLAG-UPPERCASE-ONLY FLAG-ALLOW-0X-PREFIX FLAG-ALLOW-COLON-SEP FLAG-ALLOW-WHITESPACE
+          KIND-PLAIN KIND-COLON KIND-MAC48 KIND-EUI64 KIND-SHA1 KIND-SHA256
+          hex-meta-new hex-meta-rc hex-err-msg hex-validate-into hex-validate hex-valid?
+          hex-decoded-size hex-decode-check hex-decode-into hex-encoded-size hex-encode-check hex-encode-into)
+
+  ;; ============================================================================
+  ;; 1. Flags and kinds
+  ;; ============================================================================
+
+  ;; Refuse uppercase digits; the encoder's default.
+  (def FLAG-LOWERCASE-ONLY () -> i64 1)
+  ;; Refuse lowercase digits; the encoder writes uppercase ones.
+  (def FLAG-UPPERCASE-ONLY () -> i64 2)
+  ;; Accept a leading `0x`; the encoder writes one.
+  (def FLAG-ALLOW-0X-PREFIX () -> i64 4)
+  ;; Accept `:` between bytes; the encoder writes them.
+  (def FLAG-ALLOW-COLON-SEP () -> i64 8)
+  ;; Skip whitespace between bytes; validator and decoder only.
+  (def FLAG-ALLOW-WHITESPACE () -> i64 16)
+  ;; No separators.
+  (def KIND-PLAIN () -> i64 0)
+  ;; Colon-separated, but none of the lengths below, or with a prefix.
+  (def KIND-COLON () -> i64 1)
+  ;; Colon-separated, 6 bytes: a MAC address.
+  (def KIND-MAC48 () -> i64 2)
+  ;; Colon-separated, 8 bytes: an EUI-64 address.
+  (def KIND-EUI64 () -> i64 3)
+  ;; Colon-separated, 20 bytes: a SHA-1 fingerprint.
+  (def KIND-SHA1 () -> i64 4)
+  ;; Colon-separated, 32 bytes: a SHA-256 fingerprint.
+  (def KIND-SHA256 () -> i64 5)
+
+  ;; True iff `flags` holds only known bits and does not demand both letter cases.
+  (def- flags-ok? ((flags i64)) -> bool
+    (and (fx>= flags 0) (fx<= flags 31) (not (fx= (fxand flags 3) 3))))
+
+  ;; True iff `x` has the single bit `bit` set.
+  (def- bit? ((x i64) (bit i64)) -> bool
+    (not (fx= (fxand x bit) 0)))
+
+  ;; ============================================================================
+  ;; 2. Bounds, byte access and the metadata buffer
+  ;; ============================================================================
+
+  ;; True iff `[start .. end)` is a valid subrange of a buffer of length `n`.
+  (def- check-bounds ((n i64) (start i64) (end i64)) -> bool
+    (and (fx>= start 0) (fx<= start end) (fx<= end n)))
+
+  ;; `size` if that many bytes fit at `wp` in a buffer of `out-len`, else -7. Both must be >= 0, so the
+  ;; subtraction cannot overflow.
+  (def- check-room ((out-len i64) (wp i64) (size i64)) -> i64
+    (if (fx<= size (fx- out-len wp)) size -7))
+
+  ;; Byte `i`, or 0 when out of bounds. Here and in `put-u8` the plain `<` on the length is what alien-lean can
+  ;; extract; it compiles to the same code as `fx<`.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Store byte `b` at `i`; out-of-range arguments change nothing.
+  (def- put-u8 ((out !u8-vec) (i i64) (b i64)) -> !u8-vec
+    (if (and (fx>= i 0) (< i (u8-vec-len out)) (fx>= b 0) (fx<= b 255)) (u8-vec-set out i b) out))
+
+  ;; Store `v` in slot `i`; an out-of-range slot changes nothing.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Fresh 10-slot metadata buffer, all -1 (reads as an error until it is filled).
+  (def hex-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Result code held in `meta`: 0 or a negative error (-1 for a short buffer or an impossible code). A caller's
+  ;; slot can hold any 64-bit value, and `fx<=` traps on one wider than an i64, so `fixnump` comes first.
+  (def hex-meta-rc ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10) -1
+      (let ((rc (i64-vec-ref meta 8))) (if (and (fixnump rc) (fx<= rc 0) (fx>= rc -6)) rc -1))))
+
+  ;; Record error `rc` at offset `off` and set slots 0..7 to -1.
+  (def- meta-fail ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (let* (((m1 !i64-vec) (put-i64 (put-i64 (put-i64 (put-i64 meta 0 -1) 1 -1) 2 -1) 3 -1))
+           ((m2 !i64-vec) (put-i64 (put-i64 (put-i64 (put-i64 m1 4 -1) 5 -1) 6 -1) 7 -1)))
+      (put-i64 (put-i64 m2 8 rc) 9 off)))
+
+  ;; ============================================================================
+  ;; 3. Scanner. A valid scan returns `bytes * 16` plus the bits 1 colon-separated, 2 prefix, 4 uppercase digit
+  ;;    and 8 lowercase digit. A failed one returns `-(offset * 16 + n)` for error code `-n`.
+  ;; ============================================================================
+
+  ;; Pack error `-n` at `off` (buffer lengths keep this far below 2^60).
+  (def- fault ((off i64) (n i64)) -> i64
+    (fx- (fx+ (fx* off 16) n)))
+
+  ;; Error code of a scan result, or 0.
+  (def- scan-rc ((r i64)) -> i64
+    (if (fx< r 0) (fx- (fxand (fx- r) 15)) 0))
+
+  ;; Value 0..15 of an ASCII hex digit, or -1.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((fx< b 48) -1)
+      ((fx<= b 57) (fx- b 48))
+      ((fx< b 65) -1)
+      ((fx<= b 70) (fx- b 55))
+      ((fx< b 97) -1)
+      ((fx<= b 102) (fx- b 87))
+      (t -1)))
+
+  ;; What byte `b` is under `flags`: 0 a digit `0`-`9`, 4 or 8 an uppercase or lowercase digit, 16 a separator,
+  ;; 17 whitespace, or the error code -2 or -6.
+  (def- classify ((b i64) (flags i64)) -> i64
+    (cond
+      ((fx>= (hex-val b) 0)
+       (cond ((fx< b 65) 0)
+             ((fx< b 97) (if (bit? flags 1) -6 4))
+             (t (if (bit? flags 2) -6 8))))
+      ((fx= b 58) (if (bit? flags 8) 16 -2))
+      ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (if (bit? flags 16) 17 -2))
+      (t -2)))
+
+  ;; True iff `x` or `X` at `p` completes a prefix: the only digit so far is the `0` just before it.
+  (def- prefix-x? ((src &u8-vec) (p i64) (flags i64) (acc i64) (st i64)) -> bool
+    (and (bit? flags 4) (fx= st 1) (fx= acc 0) (fx= (fxor (get-u8 src p) 32) 120) (fx= (get-u8 src (fx- p 1)) 48)))
+
+  ;; Verdict at the end of the text in state `st`, see `scan-loop`.
+  (def- scan-end ((end i64) (acc i64) (st i64)) -> i64
+    (cond
+      ((fx= st 1) (fault end 3))
+      ((fx= st 3) (fault end 4))
+      ((fx= acc 2) (fault end 5))
+      (t acc)))
+
+  ;; Scan `src[p..end)`. `acc` is the result so far. State `st` is 0 before the first byte, 1 inside a byte,
+  ;; 2 after a byte and 3 after a separator.
+  (def- scan-loop ((src &u8-vec) (p i64) (end i64) (flags i64) (acc i64) (st i64)) -> i64
+    (decreases (- end p))
+    (if (fx>= p end) (scan-end end acc st)
+      (let ((c (classify (get-u8 src p) flags)))
+        (cond
+          ((fx< c 0)
+           (cond ((not (prefix-x? src p flags acc st)) (fault p (fx- c)))
+                 ((and (fx= (get-u8 src p) 88) (bit? flags 1)) (fault p 5))
+                 (t (scan-loop src (fx+ p 1) end flags 2 0))))
+          ((fx= c 17) (if (fx= st 1) (fault p 3) (scan-loop src (fx+ p 1) end flags acc st)))
+          ((fx= c 16)
+           ;; Allowed after the first byte, and later only if every byte so far was separated.
+           (if (and (fx= st 2) (or (bit? acc 1) (fx< acc 32)))
+             (scan-loop src (fx+ p 1) end flags (fxor acc 1) 3)
+             (fault p 4)))
+          ((fx= st 1) (scan-loop src (fx+ p 1) end flags (fx+ (fxor acc c) 16) 2))
+          ((and (fx= st 2) (bit? acc 1)) (fault p 4))
+          (t (scan-loop src (fx+ p 1) end flags (fxor acc c) 1))))))
+
+  ;; Checked entry to the scanner: its result, or -1 for bad bounds or flags. No scan result is -1, since the
+  ;; smallest fault is 2.
+  (def- scan-text ((src &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (if (and (flags-ok? flags) (check-bounds (u8-vec-len src) start end))
+      (scan-loop src start end flags 0 0)
+      -1))
+
+  ;; ============================================================================
+  ;; 4. Validators
+  ;; ============================================================================
+
+  ;; Kind of a valid text of `n` bytes from the low bits of its scan result.
+  (def- kind-of ((n i64) (acc i64)) -> i64
+    (cond
+      ((not (bit? acc 1)) 0)
+      ((bit? acc 2) 1)
+      (t (case n (6 2) (8 3) (20 4) (32 5) (else 1)))))
+
+  ;; 1 if `x` has the single bit `bit` set, else 0.
+  (def- bit01 ((x i64) (bit i64)) -> i64
+    (if (bit? x bit) 1 0))
+
+  ;; Fill all ten slots from the scan result `r` of a valid text.
+  (def- meta-ok ((meta !i64-vec) (r i64) (flags i64)) -> !i64-vec
+    (let* ((n (fxshr r 4))
+           ((m1 !i64-vec) (put-i64 (put-i64 (put-i64 meta 0 n) 1 (fx* n 2)) 2 (if (bit? r 1) (fx- n 1) 0)))
+           ((m2 !i64-vec) (put-i64 (put-i64 (put-i64 m1 3 (bit01 r 2)) 4 (bit01 r 4)) 5 (bit01 r 8))))
+      (put-i64 (put-i64 (put-i64 (put-i64 m2 6 flags) 7 (kind-of n r)) 8 0) 9 -1)))
+
+  ;; Validate `src[start..end)` and fill the ten slots of `meta`. Allocates nothing.
+  (def hex-validate-into ((src &u8-vec) (start i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 10) meta
+      (let ((r (scan-text src start end flags)))
+        (cond
+          ((fx>= r 0) (meta-ok meta r flags))
+          ((fx= r -1) (meta-fail meta -1 -1))
+          (t (meta-fail meta (scan-rc r) (fxshr (fx- r) 4)))))))
+
+  ;; Result code only: 0 or -1..-6. Allocates nothing.
+  (def hex-validate ((src &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (scan-rc (scan-text src start end flags)))
+
+  ;; True iff `src[start..end)` is hex text accepted under `flags`.
+  (def hex-valid? ((src &u8-vec) (start i64) (end i64) (flags i64)) -> bool
+    (fx>= (scan-text src start end flags) 0))
+
+  ;; ============================================================================
+  ;; 5. Decoder
+  ;; ============================================================================
+
+  ;; Bytes held in the text `src[start..end)`, or the error code -1..-6.
+  (def hex-decoded-size ((src &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (let ((r (scan-text src start end flags)))
+      (if (fx< r 0) (scan-rc r) (fxshr r 4))))
+
+  ;; Bytes that `hex-decode-into` will write at `wp` in a buffer of `out-len`, or why it will not: -1 for a bad
+  ;; argument, then the text error, then -7.
+  (def hex-decode-check ((out-len i64) (wp i64) (src &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (let ((n (if (or (fx< out-len 0) (fx< wp 0)) -1 (hex-decoded-size src start end flags))))
+      (if (fx< n 0) n (check-room out-len wp n))))
+
+  ;; Decode validated text `src[p..end)` to `out` at `wp`. `hi` is the pending high digit or -1. Any other byte
+  ;; is a separator, whitespace, or the `x` of a prefix, whose `0` is dropped here.
+  (def- decode-loop ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (end i64) (hi i64)) -> !u8-vec
+    (decreases (- end p))
+    (if (fx>= p end) out
+      (let ((v (hex-val (get-u8 src p))))
+        (if (or (fx< v 0) (fx< hi 0))
+          (decode-loop out wp src (fx+ p 1) end v)
+          (decode-loop (put-u8 out wp (fx+ (fx* hi 16) v)) (fx+ wp 1) src (fx+ p 1) end -1)))))
+
+  ;; Decode `src[start..end)` to `out[wp..)`, or leave `out` untouched on any error.
+  (def hex-decode-into ((out !u8-vec) (wp i64) (src &u8-vec) (start i64) (end i64) (flags i64)) -> !u8-vec
+    (if (fx< (hex-decode-check (u8-vec-len out) wp src start end flags) 0) out
+      (decode-loop out wp src start end -1)))
+
+  ;; ============================================================================
+  ;; 6. Canonical encoder
+  ;; ============================================================================
+
+  ;; Exact text length for `n` bytes under `flags`: `2n`, or `3n - 1` with separators, plus 2 with a prefix.
+  ;; -1 for a negative `n`, unusable flags or a length above the i64 maximum 2^60 - 1; -5 for a bare prefix.
+  (def hex-encoded-size ((n i64) (flags i64)) -> i64
+    (let* ((sep (bit01 flags 8)) (width (fx+ 2 sep)) (pre (bit01 flags 4)))
+      (cond
+        ((or (fx< n 0) (bit? flags 16) (not (flags-ok? flags))) -1)
+        ((fx= n 0) (if (fx= pre 1) -5 0))
+        ;; The largest `n` is (2^60 - 1) / width rounded down, or one less with a prefix. It is tested before the
+        ;; product, so nothing below can wrap.
+        ((fx> n (fx- (if (fx= sep 1) 384307168202282325 576460752303423487) pre)) -1)
+        (t (fx+ (fx- (fx* n width) sep) (fx* 2 pre))))))
+
+  ;; Bytes that `hex-encode-into` will write at `wp` in a buffer of `out-len`, or why it will not: -1 for a bad
+  ;; argument, -5 for a bare prefix, then -7.
+  (def hex-encode-check ((out-len i64) (wp i64) (src &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (if (or (fx< out-len 0) (fx< wp 0) (not (check-bounds (u8-vec-len src) start end))) -1
+      (let ((n (hex-encoded-size (fx- end start) flags)))
+        (if (fx< n 0) n (check-room out-len wp n)))))
+
+  ;; ASCII digit of `v` in 0..15; `alpha` is 87 for lowercase or 55 for uppercase.
+  (def- digit ((v i64) (alpha i64)) -> i64
+    (fx+ v (if (fx< v 10) 48 alpha)))
+
+  ;; Encode `src[p..end)` to `out` at `q`, with `:` between bytes when `sep` is 1.
+  (def- encode-loop ((out !u8-vec) (q i64) (src &u8-vec) (p i64) (end i64) (alpha i64) (sep i64)) -> !u8-vec
+    (decreases (- end p))
+    (if (fx>= p end) out
+      (let* ((b (get-u8 src p))
+             ((o1 !u8-vec) (put-u8 (put-u8 out q (digit (fxshr b 4) alpha)) (fx+ q 1) (digit (fxand b 15) alpha)))
+             ((o2 !u8-vec) (if (and (fx= sep 1) (fx< (fx+ p 1) end)) (put-u8 o1 (fx+ q 2) 58) o1)))
+        (encode-loop o2 (fx+ q (fx+ 2 sep)) src (fx+ p 1) end alpha sep))))
+
+  ;; Encode the bytes `src[start..end)` to `out[wp..)`, or leave `out` untouched on any error. The digits are
+  ;; lowercase unless UPPERCASE-ONLY is set; the prefix is always `0x`.
+  (def hex-encode-into ((out !u8-vec) (wp i64) (src &u8-vec) (start i64) (end i64) (flags i64)) -> !u8-vec
+    (if (fx< (hex-encode-check (u8-vec-len out) wp src start end flags) 0) out
+      (let ((alpha (if (bit? flags 2) 55 87)) (sep (bit01 flags 8)))
+        (if (bit? flags 4)
+          (encode-loop (put-u8 (put-u8 out wp 48) (fx+ wp 1) 120) (fx+ wp 2) src start end alpha sep)
+          (encode-loop out wp src start end alpha sep)))))
+
+  ;; Short description of a result code.
+  (def hex-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok") (-1 "bad bounds, flags, size or metadata buffer") (-2 "not a hex digit")
+      (-3 "odd number of hex digits") (-4 "misplaced separator") (-5 "malformed 0x prefix")
+      (-6 "letter case not allowed") (-7 "destination too small") (else "unknown hex_checked error"))))
