@@ -67,11 +67,13 @@
 ;;;   crypto_core  20 zero-cap module compiles, crypto/mem/scale/scalar25519/wycheproof_corpus/stream (+ verify-ir, AES-NI/SW,
 ;;;                65/256 MiB, PEAK_LIVE <= 64 KiB, standalone link)/xeddsa/blake3 (+ PEAK_LIVE <= 64 KiB)/webauth_jwks/p256_fast
 ;;;                (+ AVX2 dispatch)/safe/quic_1rtt_zc/noise_pq, HW parity (SHA-256/512, BLAKE2b, SHA-1, HMAC-SHA256), modexp_ct
-;;;                (+ Wasm32 + fuel), ct_dudect_linked, stack-headroom guards, and crypto_builtin_guard_test AArch64 -O2.
+;;;                (+ Wasm32 + fuel), ct_dudect_linked, stack-headroom guards, and
+;;;                crypto_builtin_guard_test and base64_limits_test AArch64 -O2.
 ;;;   crypto_pqc   acvp_pqc_kat, pqc_mlkem, pqc_mldsa, pqc_slhdsa_hpke, wycheproof_acvp, pqc_simd_parity,
-;;;                crypto_builtin_guard_test native (-O1/-O2, default and GC64K), and strict apply rejects.
-;;;   crypto_guard_o1    crypto_builtin_guard_test AArch64 -O1 default run under qemu-aarch64 ([SKIP] without qemu-aarch64).
-;;;   crypto_guard_o1gc  crypto_builtin_guard_test AArch64 -O1 GC64K run under qemu-aarch64 ([SKIP] without qemu-aarch64).
+;;;                crypto_builtin_guard_test and base64_limits_test native (-O1/-O2, default and GC64K), the -O1 inlining of both
+;;;                on x86-64 and AArch64, and strict apply rejects.
+;;;   crypto_guard_o1    The same two tests, AArch64 -O1 default runs under qemu-aarch64 ([SKIP] without qemu-aarch64).
+;;;   crypto_guard_o1gc  The same two tests, AArch64 -O1 GC64K runs under qemu-aarch64 ([SKIP] without qemu-aarch64).
 ;;;   cryptoproto bech32, argon2, noise, and age pure zero-caps compiles (--strict-types --caps none), standards-vector suite
 ;;;         (tests/stdlib/net/crypto_proto_test.aln: BIP-173/BIP-350, RFC 7693 BLAKE2b, RFC 9106 Argon2d/2i/2id + PHC, Noise XX/IK/NK, C2SP age v1,
 ;;;         exact SHA-256 parity across -O1/-O2/GC64K/AArch64), and hostile bomb + mutation fuzz suite (tests/stdlib/net/crypto_proto_hostile_test.aln).
@@ -3056,24 +3058,46 @@
 (def- crypto-builtin-guard-marker () -> str
   "PASS CRYPTO-BUILTIN-GUARDS: 10 apply + 10 direct dynamic wrong-type traps + 5 bounds traps + 21 first-class @crypto closures")
 
-;; Compile and run crypto_builtin_guard_test natively across -O1 and -O2 (default and GC64K).
+;; Size in bytes of the scan loop of base64-decode-ct in crypto suite `suite`, built with -O1 -g for target, or 0. Helpers
+;; that the compiler inlines make it more than twice as large.
+(def- base64-scan-size ((repo-dir str) (alien str) (tmp-dir str) (suite str) (target str)) -> i64 (!fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir (cat suite "-size-" target)))
+         (r (sh/exec-in-dir repo-dir nil (list alien "-O1" "-g" "--target" target "--lib-dir" "lib" "--file" (cat "tests/crypto/" suite ".aln") "--bin" bin) "")))
+    (if (fx= (at r 0) 0) (len (pkg-elf-sym-bytes bin "base64_ct/ct-scan")) 0)))
+
+;; Check that -O1 inlines in base64_limits_test, a program with fewer than 64 functions, and not in the larger
+;; crypto_builtin_guard_test. Otherwise the first gets ten times slower under qemu-aarch64, or no long run is left for the
+;; loops without inlining. Needs no emulator.
+(def- run-base64-limits-inlined ((repo-dir str) (alien str) (tmp-dir str) (target str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((small (base64-scan-size repo-dir alien tmp-dir "base64_limits_test" target))
+         (large (base64-scan-size repo-dir alien tmp-dir "crypto_builtin_guard_test" target))
+         (ok (and (fx> large 0) (fx> (fx* 2 small) (fx* 3 large)))))
+    (print (cat (if ok "[PASS]" "[FAIL]") " base64_limits_test " target " -O1: helpers inlined here and not in crypto_builtin_guard_test (ct-scan "
+                (str small) " and " (str large) " bytes)"))
+    (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
+
+;; Compile and run crypto_builtin_guard_test and base64_limits_test natively across -O1 and -O2 (default and GC64K).
 (def- run-crypto-builtin-guard-native ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let ((marker (crypto-builtin-guard-marker)))
     (->> tally
       (run-linked-crypto-opt repo-dir alien tmp-dir "crypto_builtin_guard_test" marker nil "-O1" nil)
-      (run-linked-crypto-opt repo-dir alien tmp-dir "crypto_builtin_guard_test" marker nil "-O2" nil))))
+      (run-linked-crypto-opt repo-dir alien tmp-dir "crypto_builtin_guard_test" marker nil "-O2" nil)
+      (run-linked-crypto-opt repo-dir alien tmp-dir "base64_limits_test" "PASS BASE64-LIMITS" nil "-O1" t)
+      (run-linked-crypto-opt repo-dir alien tmp-dir "base64_limits_test" "PASS BASE64-LIMITS" nil "-O2" t)
+      (run-base64-limits-inlined repo-dir alien tmp-dir "x86-64-linux")
+      (run-base64-limits-inlined repo-dir alien tmp-dir "aarch64-linux"))))
 
-;; Compile and run crypto_builtin_guard_test on AArch64 for opt, running default and/or GC64K under QEMU.
-(def- run-crypto-builtin-guard-a64 ((repo-dir str) (alien str) (tmp-dir str) (opt str) (default-p bool) (gc-p bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+;; Compile and run a crypto suite on AArch64 for opt, strict or gradual, running default and/or GC64K under QEMU.
+(def- run-crypto-opt-a64 ((repo-dir str) (alien str) (tmp-dir str) (suite str) (marker str) (opt str) (strict-p bool) (default-p bool) (gc-p bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let ((qemu (sh/find-qemu-aarch64)))
     (if (null qemu)
-      (let* ((bin (sh/path-join tmp-dir (cat "crypto_builtin_guard_test-aarch64" opt)))
-             (built (run-marker-check repo-dir (cat "crypto_builtin_guard_test aarch64 " opt " build")
-                      (list alien opt "--lib-dir" "lib" "--file" "tests/crypto/crypto_builtin_guard_test.aln"
-                            "--bin" bin "--target" "aarch64-linux")
+      (let* ((bin (sh/path-join tmp-dir (cat suite "-aarch64" opt)))
+             (built (run-marker-check repo-dir (cat suite " aarch64 " opt " build")
+                      (append (list alien opt "--lib-dir" "lib" "--file" (cat "tests/crypto/" suite ".aln")
+                                    "--bin" bin "--target" "aarch64-linux") (if strict-p (list "--strict-types") nil))
                       nil nil tally)))
         (print
-          (cat "[SKIP] crypto_builtin_guard_test AArch64 "
+          (cat "[SKIP] " suite " AArch64 "
             opt
             (cond
               ((and default-p gc-p) "")
@@ -3081,7 +3105,13 @@
               (t " default"))
             ": qemu-aarch64 not found"))
         built)
-      (run-linked-crypto-opt-sel repo-dir alien tmp-dir "crypto_builtin_guard_test" (crypto-builtin-guard-marker) qemu opt nil default-p gc-p tally))))
+      (run-linked-crypto-opt-sel repo-dir alien tmp-dir suite marker qemu opt strict-p default-p gc-p tally))))
+
+;; Run crypto_builtin_guard_test and base64_limits_test on AArch64 in the chosen modes.
+(def- run-crypto-builtin-guard-a64 ((repo-dir str) (alien str) (tmp-dir str) (opt str) (default-p bool) (gc-p bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-crypto-opt-a64 repo-dir alien tmp-dir "crypto_builtin_guard_test" (crypto-builtin-guard-marker) opt nil default-p gc-p)
+    (run-crypto-opt-a64 repo-dir alien tmp-dir "base64_limits_test" "PASS BASE64-LIMITS" opt t default-p gc-p)))
 
 ;; Exercise one linked crypto test natively and, when available, under QEMU with strict or gradual typing.
 (def- run-linked-crypto-mode ((repo-dir str) (alien str) (tmp-dir str) (suite str) (marker str) (strict-p bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -7183,7 +7213,7 @@
 
 ;; Four balanced crypto section rows (all selectable together via umbrella alias "crypto"):
 ;; keeps crypto_stream paired with run-crypto-stream-modes (shared tmp-dir binary crypto_stream_a64)
-;; and splits the two ~228 s AArch64 -O1 runs of crypto_builtin_guard_test into their own sections.
+;; and keeps the AArch64 -O1 runs of crypto_builtin_guard_test and base64_limits_test in two sections of their own.
 (def- section-crypto-rows () (!io !fs !exec !dyn !try)
   (list
     (sec (list "crypto" "crypto_core") '((rat run-pdf-compiles
