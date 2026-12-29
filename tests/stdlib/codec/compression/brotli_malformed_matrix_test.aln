@@ -640,35 +640,143 @@
     (make-mcase "multi-meta-block" (multi-stream) "ABCDABCD" 0)
     (make-mcase "bomb-64k" (bomb-stream) (rep-str "A" 65536) 0)))
 
+;; Literals 'A' and 'B' in two one-symbol trees, where 'B' takes only the
+;; LSB6 context of 'e'. Then a command code with the given symbols and a
+;; distance code for distances 1 and 2. The block isn't the last one.
+(def- bw-after-e ((w Bw) (mlen i64) (cmds (list i64))) -> Bw
+  (let* ((w1 (bw-simple (bw-put (bw-comp w nil mlen 0 2) 0 1) (list 0 1) 1 0))
+         (w2 (bw-varu8 (bw-put (bw-put (bw-put w1 0 37) 1 27) 0 1) 1)))
+    (bw-simple1 (bw-simple (bw-simple1 (bw-simple1 w2 65 8) 66 8) cmds 10 0) 16 6)))
+
+;; "time" from the dictionary and then a literal whose tree the word's last
+;; byte selects.
+(def- word-context-stream () -> str
+  (finish-tail (bw-puts (bw-after-e (bw-start) 9 (list (cmd-sym 0 4) (cmd-sym 1 4)))
+                        (list (cons 0 1) (cons 0 1) (cons 1 1) (cons 0 1))) 32))
+
+;; The same literal right after a history of one byte.
+(def- byte-context-stream () -> str
+  (finish-tail (bw-put (bw-after-e (bw-raw (bw-align (bw-meta (bw-start) nil 1 t)) "e") 5 (list (cmd-sym 1 4))) 0 1) 32))
+
+;; A distance one past the 1008-byte window, although the history is longer.
+;; It names the first dictionary word instead of reaching the history.
+(def- window-edge-stream () -> str
+  (let* ((w0 (bw-puts (bw-new) (list (cons 1 1) (cons 0 3) (cons 2 3))))
+         (w1 (bw-raw (bw-align (bw-meta w0 nil 1100 t)) (rep-str "z" 1100)))
+         (p (dist-pack 1009))
+         (w2 (bw-simple1 (bw-simple1 (bw-varu8 (bw-comp w1 nil 4 0 1) 1) 65 8) (cmd-sym 0 4) 10)))
+    (finish-tail (bw-dist-extra (bw-simple1 w2 (fxand p 255) 6) p) 32)))
+
+;; What the deep-codes rows decode to: copies of 3563 bytes from 47 back and
+;; 4866 bytes from 1000 back, and both once more behind "po" and "op".
+(def- deep-want () -> str
+  (let ((s (lz-extend (lz-extend (hist64) 47 3563) 1000 4866)))
+    (cat (lz-extend (cat (lz-extend (cat s "po") 47 3563) "op") 1000 4866) (rep-str "z" 32))))
+
+;; Shapes that the fast command loop treats on its own. The deep-codes rows
+;; use 15-bit codes for commands, literals, and distances, so that a command
+;; takes 39 bits and one 64-bit load can't hold what follows it. The other
+;; pinned streams came from a random stream writer. They mix context modes
+;; between literal block types, switch types in all three categories, and
+;; push a distance into a ring of four equal ones. The runner has the
+;; reference decoder confirm every one of them.
+(def- fast-loop-cases () -> (list MCase)
+  (list
+    (make-mcase "context-after-word-fast" (word-context-stream) (cat "timeBBBBB" (rep-str "z" 32)) 0)
+    (make-mcase "context-after-one-byte-fast" (byte-context-stream) (cat "eBBBBB" (rep-str "z" 32)) 0)
+    (make-mcase "distance-past-window-fast" (window-edge-stream)
+      (cat (rep-str "z" 1100) (cat "time" (rep-str "z" 32))) 0)
+    (make-mcase "deep-codes-one-tree"
+      (hx (cat "f00310303132333435363738394142434445464748494a4b4c4d4e4f505152535455565758595a6162636465666768696a6b"
+               "6c6d6e6f707172737475767778797a2b2fe80e0200f0dfffe2ebdfaffee88ffee88ffee88ffee88f36e6e2b6e3719f7e56e1"
+               "bfffc5d7bf5ffdd11ffdd11ffdd11ffdd11ffdd11ffdd1c45cdc763ceed3cffee88ffee88ffee88ffee88ffee88ffee88ffe"
+               "e88ffee88ffee88ffee88ffee88f66f547a7f8eff91ecbd7ff3163ed832c5ef9b57ff3ffff4a0b00fe7ff2ffe35500f8ffaf"
+               "ffff4b0b00feffffbfff9ffcff791500fe7fffffffff3a3e00027a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a"
+               "7a7a7a7a7a7a7a7a03"))
+      (deep-want) 0)
+    (make-mcase "deep-codes-contexts"
+      (hx (cat "f00310303132333435363738394142434445464748494a4b4c4d4e4f505152535455565758595a6162636465666768696a6b"
+               "6c6d6e6f707172737475767778797a2b2fe80e028050aaaaaaaaaaaaaaaa82fffe175fff7ef5477ff4477ff4477ff4477fb4"
+               "3117b71d8ffbf4b30afffd2fbefefdea8ffee88ffee88ffee88ffe68632e6e3b1ef7e96715fefb5f7cfdfbd51ffdd11ffdd1"
+               "1ffdd11ffdd11ffdd11f4dccc56dc7e33efdec8ffee88ffee88ffee88ffee88ffee88ffee88ffee88ffee88ffee88ffee88f"
+               "fe68567f748aff9eefb17cfd1f33d63ec8e2955ffb37ffffafb400e0ff27ff3f5e0580fffffaffbfb400e0fffffffbffc9ff"
+               "9f5701e0fff7ffffffafe303207a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a03"))
+      (deep-want) 0)
+    (make-mcase "mixed-modes-lsb6-first"
+      (hx (cat "b1d8051870a7603b5738fa30ce6d271b03ee226ca7550e94813bffd2efca6a728673dcdefda5eef5d47e737f6533d51ef9f8"
+               "ba54ec3da93e8a9ada9f4bd57f7eec440908000000c0262a19bea603fae85d375fc094f3593e9fcfe7b77c3e1fdfdba2fb7c"
+               "1adde7f3f97c3e9fcfe7f3f97c3e1fdfe7f3f97c3e9fcfa78799b3f5b6dbb367cf72f93d7bf6ecd9b3b3674fd74bf7ec496e"
+               "cf9e3d7bf624ddb367cff47bf6ecd9b367cf9e3d7bf6ec8900ba89ac6d69dbb6bd8f8fab8fb88f4415b06b77cfffc2767f5c"
+               "d7755d79df756db97fe2996580fa4e4d08776bcf7d6fd6b677dcd500"))
+      (hx (cat "5f1f5fbd5fbd5fbd5fbd5fbd375fbd37375fbd375fbd37377cbd375fbd37377cbd375f74377c37bdbd375f74377c37405f32"
+               "1f32377c37405f321f7c7c40bd5f7432bd5f7432bd5f1f375f7432bd5f1f375f7432bd5f1f375f7432bd5f1f375f7432bd5f"
+               "1f375f7432bd5f1f375f7432bd5f1f375f7432bd5f1f375f7432bd5f1f375f7432bd5f1f375f7432bd5f1f375f7432bd5f1f"
+               "375f7432bd5f1f375f401f5f5f5f5fbd375f1f5f747474747474747437373737373737373737")) 0)
+    (make-mcase "mixed-modes-all-switches"
+      (hx (cat "1b5b01d1d852806003bda99d39c7bacfc606ee6ad01db1f37ad4efaed74fa72e7f8aeab9fdd636f6aefdc61c2f6702010000"
+               "00ce16fa14f028b8c9ba7d7d7d7d7d8dbe625f5f5f5f5f5f5f5f7b5f5fdf1e9e85814ab039fcf9f9f9f9f9f9f9f9f9f9b9bd"
+               "f6f3f373edf1e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7f7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e787806d2c1c62897d3eab"
+               "cfe7f3f98c006fb8439eb5f6edefefefefefefaff6770cd0395fb217b6aec495ea887bf475415545a18f94f4c7e11f07bffc"
+               "bbf5e707b01f776f09e476b7c946d738b7e1bdfbf36567fb4fbb65effdf692fec1e4e8bbaf76bfe05edc2dac5e674cc4ef7f"
+               "562070dffb0c77db67af7a7e9bcf67f047e6d90023a5a72a613ae04d9dcd44feeef6df1e9e83"))
+      (hx (cat "4848480a4881de0a4881b74a85484a814a4a8185b70aa3854885b70ac0488181814a85dedade0adade48814a85de48814a81"
+               "de58855885588558855885588558855885588558855885588558855885588558855885588558855885588558855885588558"
+               "855885588558855885de4881484a81814a85dedade0ada0ab785b70a0ab785b70a0ab785b70ac0484a4a4a81c0484a4a4a81"
+               "c0484a4a814a4a484a4a81484a4a814a818185de0a814a818185de818185de4a818185b7584881818585de4a818185deb7b7"
+               "daa38181818585de4a81b7daa3b7b70a85de0aa38185584a58de0aa38185584a4848da58584a4848da58584a48b7488558de"
+               "488558de488558de48488558deb7488185b7deb7488185b7deb748b7deb74885dededaa34ab74885dededa58855885deb7b7"
+               "b7dedaa3deda5885588558855885deb7b7b7deda58850ac048815885deb7b7b7deda588548815885b7b7b7deb7deda58")) 0)
+    (make-mcase "ring-of-equal-distances"
+      (hx (cat "1b2d010cb863b063fd1c810202000000b0ccc20f36c63e9fcfe7f3f97c3e9fcf6cfaa1cff623e07496b52bcbe9eee3e3e3e3"
+               "a30678fd7e7b7bf6dfbdf3fbf5bbd7af5fbff0daebd72fad3370d9f35696d93ab7f67db3fd3a5c6a7256d9b6da1ad3e26ab0"
+               "c8f3caf7dab0b34ecc66d67c00"))
+      (rep-str "~" 302) 0)))
+
 ;; Write n literal trees whose code-length code has one symbol, so each tree
 ;; takes 40 bits on the wire but costs over 500 units of decoder work.
 (def- bw-costly-trees ((w Bw) (n i64)) -> Bw
   (if (fx<= n 0) w
     (bw-costly-trees (bw-cl w (list 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)) (fx- n 1))))
 
-;; Write n two-byte copies at distance 4. At five units of work for two
-;; bytes, no other command costs the decoder as much per output byte.
-(def- bw-dear-copies ((w Bw) (n i64)) -> Bw
-  (if (fx<= n 0) w (bw-dear-copies (bw-puts w (list (cons 0 1) (cons 1 1))) (fx- n 1))))
+;; Write n two-byte copies at distance 4. Kind 5 spells the distance out,
+;; and at five units of work for two bytes no other command costs the
+;; decoder as much per output byte. Kind 4 takes it from the ring for four
+;; units, and kind 3 is a command that implies it, for three. Kind 0 also
+;; costs three, but names a word whose transform omits all of it, behind
+;; four bytes of output, so nothing bounds how many of them a block holds.
+(def- bw-dear-copies ((w Bw) (kind i64) (n i64)) -> Bw
+  (if (fx<= n 0) w
+    (bw-dear-copies
+      (cond ((fx= kind 5) (bw-puts w (list (cons 0 1) (cons 1 1)))) ((fx= kind 0) (bw-dist-extra (bw-put w 0 1) (empty-word)))
+            (t (bw-put w 0 1)))
+      kind (fx- n 1))))
+
+;; The packed distance of kind 0.
+(def- empty-word () -> i64 (dist-pack (fx+ 5 (fxshl 64 10))))
 
 ;; A block of 135 costly trees leaves little of the work budget. The block
-;; after it spends that on m dear copies, puts 1 at the head of the distance
-;; ring, and then asks for three less than that. Whichever comes first, the
-;; end of the budget or that bad distance, has to be what gets reported.
-;; Copies behind the bad distance keep the stream length the same for all m.
-(def- work-edge-stream ((m i64)) -> str
+;; after it spends that on m copies of one kind, puts 1 at the head of the
+;; distance ring, and then asks for three less than that. Whichever comes
+;; first, the end of the budget or that bad distance, has to be what gets
+;; reported. Copies behind the bad distance keep the stream length the same
+;; for all m.
+(def- work-edge-stream ((kind i64) (m i64)) -> str
   (let* ((w1 (bw-simple1 (bw-put (bw-comp (bw-start) nil 4 0 135) 0 1) 0 8))
          (w2 (bw-costly-trees (bw-varu8 (bw-put w1 0 1) 1) 135))
          (w3 (bw-put (bw-simple1 (bw-simple1 w2 (cmd-sym 4 2) 10) 0 6) 0 8))
-         (w4 (bw-simple1 (bw-simple1 (bw-varu8 (bw-comp w3 nil 200 0 1) 1) 65 8) (cmd-sym 0 2) 10))
-         (w5 (bw-puts (bw-dear-copies (bw-simple w4 (list 17 8 16) 6 0) m) (list (cons 3 2) (cons 0 1) (cons 1 2)))))
-    (finish-tail (bw-dear-copies w5 (fx- 60 m)) 32)))
+         (w4 (bw-simple1 (bw-varu8 (bw-comp w3 nil 200 0 1) 1) 65 8))
+         (w5 (if (fx= kind 3) (bw-simple w4 (list 0 (cmd-sym 0 2)) 10 0) (bw-simple1 w4 (cmd-sym 0 (if (fx= kind 0) 4 2)) 10)))
+         (code (cond ((fx= kind 5) 17) ((fx= kind 0) (fxand (empty-word) 255)) (t 0)))
+         (w6 (bw-dear-copies (bw-simple w5 (list code 8 16) 6 0) kind m))
+         (w7 (if (fx= kind 3) (bw-puts w6 (list (cons 1 1) (cons 3 2) (cons 0 1) (cons 1 1) (cons 1 2)))
+               (bw-puts w6 (list (cons 3 2) (cons 0 1) (cons 1 2))))))
+    (finish-tail (bw-dear-copies w7 kind (fx- 60 m)) 32)))
 
 ;; Every valid row: the wire-format shapes, the flushed encoder streams, the
 ;; stream-end sweep, and the block that outgrows its first buffer.
 (def- all-valid-cases () -> (list MCase)
   (append (valid-cases)
-    (append (flushed-cases)
+    (append (append (fast-loop-cases) (flushed-cases))
       (end-cases 0 (list (make-mcase "grow-mid-command" (grow-stream)
                                      (cat (grow-want (hist64) 0 61) (rep-str "z" 32)) 0))))))
 
@@ -823,14 +931,14 @@
     (bw-finish (bw-raw (bw-align (bw-meta (bw-start) nil 10 t)) "ABC"))))
 
 ;; A ring delta that goes below one. A copy at distance 1 puts 1 at the ring
-;; head, and code 8 then asks for r0-3. The fast form appends plain bytes
+;; head, and code 8 then asks for r0-3, or code 4 for r0-1, which is zero. The fast form appends plain bytes
 ;; the decoder never reaches, purely so the bad distance isn't near the end
 ;; of the stream when the fast meta-block loop reads it.
-(def- nonpositive-stream ((fast bool)) -> str
+(def- nonpositive-stream ((fast bool) (code i64)) -> str
   (let* ((w0 (bw-raw (bw-align (bw-meta (bw-start) nil 4 t)) "ABCD"))
          (p (dist-pack 1))
          (w1 (bw-varu8 (bw-comp w0 (not fast) 8 0 1) 1))
-         (w2 (bw-simple (bw-simple1 (bw-simple1 w1 65 8) (cmd-sym 0 4) 10) (list 16 8) 6 0))
+         (w2 (bw-simple (bw-simple1 (bw-simple1 w1 65 8) (cmd-sym 0 4) 10) (list 16 code) 6 0))
          (w3 (bw-put (bw-dist-extra (bw-put w2 1 1) p) 0 1)))
     (bw-finish (if fast (bw-tail-plain w3 "0123456789ABCDEFGHIJKLMNOPQRSTUV") w3))))
 
@@ -905,11 +1013,13 @@
     (make-mcase "distance-past-history-bad-transform"
       (copy-stream "ABCD" 4 (fx+ 5 (fxshl 121 10)) 4) "dict-xform-oob" 1)
     (make-mcase "dict-copy-past-mlen" (dict-stream 0 0 4 3) "dict-copy-past-mlen" 1)
+    (make-mcase "dict-copy-past-mlen-fast" (dict-stream-fast 0 0 4 3) "dict-copy-past-mlen" 1)
     (make-mcase "copy-past-mlen" (copy-stream "ABCD" 4 4 3) "copy-past-mlen" 1)
     (make-mcase "insert-past-mlen"
       (bw-finish (bw-lit-tail (bw-simple1 (bw-head 3) 65 8) 5)) "insert-past-mlen" 1)
-    (make-mcase "ring-nonpositive" (nonpositive-stream nil) "non-positive-distance" 1)
-    (make-mcase "ring-nonpositive-fast" (nonpositive-stream t) "non-positive-distance" 1)
+    (make-mcase "ring-nonpositive" (nonpositive-stream nil 8) "non-positive-distance" 1)
+    (make-mcase "ring-nonpositive-fast" (nonpositive-stream t 8) "non-positive-distance" 1)
+    (make-mcase "ring-zero-fast" (nonpositive-stream t 4) "non-positive-distance" 1)
     (make-mcase "trailing-after-empty" (cat (bytes-byte 6) (bytes-byte 0)) "" 2)
     (make-mcase "trailing-after-compressed"
       (cat (lit-case 4 (bw-simple (bw-head 4) (list 66 65) 8 0)
@@ -1049,19 +1159,38 @@
                        (if (fx< k 0) (br/BrotliOutputLimit) (br/BrotliOk want))))
            (check-dense-caps d s want (cdr deltas))))))
 
-;; Each dear copy costs five units of work and each output byte the cap
-;; allows adds four, so every copy in front of the bad distance moves the
-;; first cap that reaches it by 5/4 of a byte. The fast loop doesn't count
-;; work per command, so it would report the bad distance too early if its
-;; driver let it run even slightly past the budget.
-(def- check-work-edge ((d br/BrotliDict) (m i64)) -> bool
+;; Each copy of a kind costs so many units of work and each output byte the
+;; cap allows adds four, so every copy in front of the bad distance moves
+;; the first cap that reaches it by cost/4 of a byte. base is four times the cap without
+;; copies. The fast loop doesn't count work per command, so it would report
+;; the bad distance too early if its driver let it run even slightly past
+;; the budget, and too late or never if it lost count of a cheaper copy.
+(def- check-work-edge ((d br/BrotliDict) (kind i64) (cost i64) (base i64) (m i64)) -> bool
   (if (fx> m 60) t
-    (let ((s (work-edge-stream m)) (cap (fxshr (fx+ (fx* 5 m) 1044) 2)))
-      (and (chk (cat "work budget ends before bad distance " (str m))
+    (let ((s (work-edge-stream kind m)) (cap (fxshr (fx+ (fx* cost m) base) 2)) (at (cat (str kind) " after " (str m))))
+      (and (chk (cat "work budget ends before bad distance, kind " at)
                 (equal (br/brotli-decompress-limits d s (fx- cap 1) 16777216) (br/BrotliWorkBudget)))
-           (chk (cat "work budget reaches bad distance " (str m))
+           (chk (cat "work budget reaches bad distance, kind " at)
                 (equal (br/brotli-decompress-limits d s cap 16777216) (br/BrotliCorrupt "non-positive-distance")))
-           (check-work-edge d (fx+ m 1))))))
+           (check-work-edge d kind cost base (fx+ m 1))))))
+
+;; Two literal block types with different context modes over n trees. The
+;; decoder keeps one copy of the literal tables per mode for its fast loop.
+;; With 254 trees there is no room for that, and with few trees it depends
+;; on the caller's table limit. Contexts then have to come from elsewhere.
+;; The first type gives one 'A' for any context. The second has 'B' for the
+;; MSB6 context of 'A' and 'B', and other trees elsewhere. Each of three
+;; commands has one literal and a copy, so the last one meets the second
+;; type at the start of a command. width is that of a tree number.
+(def- wide-modes-stream ((n i64) (width i64)) -> str
+  (let* ((w1 (bw-varu8 (bw-meta (bw-start) nil 15 nil) 2))
+         (w2 (bw-varu8 (bw-varu8 (bw-put (bw-simple1 (bw-simple1 w1 1 2) 0 5) 0 2) 1) 1))
+         (w3 (bw-varu8 (bw-puts w2 (list (cons 0 2) (cons 0 4) (cons 0 2) (cons 1 2))) n))
+         (w4 (bw-rep (bw-simple (bw-put w3 0 1) (list (fx- n 2) 0 (fx- n 1)) width 0) 0 1 64))
+         (w5 (bw-rep (bw-put (bw-rep w4 1 2 16) 3 2) 1 2 47))
+         (w6 (bw-costly-trees (bw-varu8 (bw-put w5 0 1) 1) (fx- n 2)))
+         (w7 (bw-simple1 (bw-simple1 (bw-simple1 (bw-simple1 w6 65 8) 66 8) (cmd-sym 1 4) 10) 16 6)))
+    (finish-tail (bw-puts w7 (list (cons 0 1) (cons 3 2) (cons 0 2))) 32)))
 
 ;; More trees than auxiliary entries can never fit, so the tree reader says
 ;; so before it reads anything, while a count that might fit goes on to find
@@ -1070,6 +1199,20 @@
   (chk (cat "254 trees with " (str headroom) " auxiliary entries left")
        (match (bh/br-read-prefix-trees-flat-rb (bh/br-bits-new "" 1048576 headroom) 254 256 8)
          ((res/Err e) (equal e want)) (_ nil))))
+
+;; The context facts of every byte under the four modes, as u16 in mode order.
+(def- ctx-facts ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 1024) (strbuf-to-str sb)
+    (ctx-facts (fx+ i 1) (strbuf-push-u16! sb (bh/br-ctx-fact (fx+ (fxshl (fxshr i 8) 9) 1792) (fxand i 255))))))
+
+;; The two-byte lookup of the fast loop agrees with two one-byte lookups for
+;; every mode and pair of bytes.
+(def- check-ctx-pairs ((i i64)) -> bool
+  (if (fx>= i 262144) t
+    (let ((o (fx+ (fxshl (fxshr i 16) 9) 1792)) (p1 (fxand (fxshr i 8) 255)) (p2 (fxand i 255)))
+      (if (fx= (bh/br-ctx-pair o p1 p2) (fxor (bh/br-ctx-fact o p1) (fxshr (bh/br-ctx-fact o p2) 6)))
+        (check-ctx-pairs (fx+ i 1))
+        nil))))
 
 ;; Root widths outside 8 to 10 don't fit the packed descriptors, so the tree
 ;; reader has to refuse them before it reads any input.
@@ -1171,6 +1314,111 @@
          (let ((s (noise 60000 5 0 256)))
            (chk "encoder repeated noise size" (fx<= (len (enc (cat s (sub s 55000 60000)))) 60700))))))
 
+;; The streams of many trees are too long for the list that Bw keeps, so they
+;; go straight into one vector. ORs the bits of val, below 2^25, into v from
+;; bit p on.
+(def- at-put ((v !u8-vec) (p i64) (val i64)) -> !u8-vec
+  (let ((i (fxshr p 3))) (u8-vec-set-u32 v i (fxor (u8-vec-u32-at v i) (fxshl val (fxand p 7))))))
+
+;; val k times in a row, n bits apart.
+(def- at-rep ((v !u8-vec) (p i64) (val i64) (n i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0) v (at-rep (at-put v p val) (fx+ p n) val n (fx- k 1))))
+
+;; The start of a complex code whose code length code gives the lengths 0 to
+;; 15 four bits each, 38 bits in all.
+(def- at-cl ((v !u8-vec) (p i64)) -> !u8-vec (at-put (at-put v (fx+ p 2) 17749) (fx+ p 20) 87381))
+
+;; The four bits of a length under that code, which are the length in reverse.
+(def- rev4 ((l i64)) -> i64 (fx- (byte "084<2:6>195=3;7?" l) 48))
+
+;; The symbol lengths of one code, given as (length . count), shortest first.
+(def- at-lens ((v !u8-vec) (p i64) (hist (list (pair i64 i64)))) -> !u8-vec
+  (if (null hist) v
+    (let ((h (car hist)))
+      (at-lens (at-rep v p (rev4 (car h)) 4 (cdr h)) (fx+ p (fxshl (cdr h) 2)) (cdr hist)))))
+
+;; n codes over alpha symbols, all with the lengths of hist.
+(def- at-trees ((v !u8-vec) (p i64) (hist (list (pair i64 i64))) (alpha i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0) v
+    (at-trees (at-lens (at-cl v p) (fx+ p 38) hist) (fx+ p (fx+ 38 (fxshl alpha 2))) hist alpha (fx- n 1))))
+
+;; log2 of a power of two.
+(def- log2 ((x i64)) -> i64 (fx- 63 (i64-clz x)))
+
+;; The low n bits of t in reverse.
+(def- reverse-bits ((t i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (reverse-bits (fxshr t 1) (fx- n 1) (fxor (fxshl acc 1) (fxand t 1)))))
+
+;; Context map entries i to size - 1, entry i naming tree i mod n.
+(def- at-map ((v !u8-vec) (p i64) (i i64) (size i64) (n i64)) -> !u8-vec
+  (if (fx>= i size) v
+    (at-map (at-put v p (reverse-bits (fxand i (fx- n 1)) (log2 n) 0)) (fx+ p (log2 n)) (fx+ i 1) size n)))
+
+;; The bits that the count x, a power of two from 2 to 256, takes as NBLTYPES
+;; or NTREES, and the value they hold.
+(def- count-bits ((x i64)) -> i64 (fx+ 4 (log2 (fx- x 1))))
+(def- count-val ((x i64)) -> i64
+  (let ((nb (log2 (fx- x 1))))
+    (fxor 1 (fxor (fxshl nb 1) (fxshl (fx- (fx- x 1) (fxshl 1 nb)) 4)))))
+
+;; The bits of the block types of one category with n types.
+(def- types-bits ((n i64)) -> i64
+  (if (fx= n 1) 1 (fx+ (count-bits n) (fx+ 4 (fx+ 1 (fx+ (log2 (fx+ n 1)) 33))))))
+
+;; The block types of one category from bit p on: their count, a type code and
+;; a block count code of one symbol each, and a first count.
+(def- at-types ((v !u8-vec) (p i64) (n i64)) -> !u8-vec
+  (if (fx= n 1) v
+    (let* ((q (fx+ p (count-bits n))) (r (fx+ q (fx+ 4 (fx+ 1 (log2 (fx+ n 1)))))))
+      (at-put (at-put (at-put (at-put v p (count-val n)) q 1) r 401) (fx+ r 9) 1000))))
+
+;; The bits of a context map of size entries over n trees.
+(def- cmap-bits ((n i64) (size i64)) -> i64 (fx+ (count-bits n) (fx+ 40 (fx+ (fxshl n 2) (fx* size (log2 n))))))
+
+;; A context map of size entries over n trees from bit p on.
+(def- at-cmap ((v !u8-vec) (p i64) (n i64) (size i64)) -> !u8-vec
+  (let* ((q (fx+ p (fx+ (count-bits n) 1))) (r (fx+ q 38))
+         ((v1 !u8-vec) (at-cl (at-put v p (count-val n)) q))
+         ((v2 !u8-vec) (at-rep v1 r (rev4 (log2 n)) 4 n)))
+    (at-map v2 (fx+ r (fxshl n 2)) 0 size n)))
+
+;; Appends v[i..n) to sb.
+(def- at-bytes ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (at-bytes v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; One meta-block of a single zero byte with n trees in every alphabet, n a
+;; power of two from 8 to 256. Each tree has the lengths that give the largest
+;; table of its alphabet: 630 entries for literals, 1,078 for commands and 894
+;; for distances under npostfix 3 and ndirect 120. The literal map has
+;; max(1, n / 64) block types and the distance map n / 4.
+(def- many-trees-stream ((n i64)) -> str
+  (let* ((ntl (if (fx< n 64) 1 (fx/ n 64)))
+         (i (fx+ 21 (types-bits ntl)))
+         (d (fx+ i (types-bits n)))
+         (p (fx+ d (types-bits (fx/ n 4))))
+         (cl (fx+ p (fx+ 6 (fxshl ntl 1))))
+         (cd (fx+ cl (cmap-bits n (fxshl ntl 6))))
+         (tl (fx+ cd (cmap-bits n n)))
+         (ti (fx+ tl (fx* n 1062)))
+         (td (fx+ ti (fx* n 2854)))
+         (end (fx+ td (fx* n 2118)))
+         ((v0 !u8-vec) (at-types (at-types (at-types (at-put (u8-vec-make 196608 0) 0 2) 21 ntl) i n) d (fx/ n 4)))
+         ((vm !u8-vec) (at-cmap (at-cmap (at-put v0 p 63) cl n (fxshl ntl 6)) cd n n))
+         ((v1 !u8-vec) (at-trees vm tl (list (cons 1 1) (cons 2 1) (cons 9 79) (cons 10 41) (cons 11 97)
+                                             (cons 12 33) (cons 13 1) (cons 14 1) (cons 15 2))
+                                 256 n))
+         ((v2 !u8-vec) (at-trees v1 ti (list (cons 2 1) (cons 3 1) (cons 9 167) (cons 10 217) (cons 11 89)
+                                             (cons 12 129) (cons 13 97) (cons 14 1) (cons 15 2))
+                                 704 n))
+         ((v3 !u8-vec) (at-trees v2 td (list (cons 1 1) (cons 4 1) (cons 9 123) (cons 10 141) (cons 11 41)
+                                             (cons 12 145) (cons 13 1) (cons 14 65) (cons 15 2))
+                                 520 n))
+         ;; command symbol 8 inserts one literal, which is symbol 0 of its tree
+         (out (at-put v3 end 198))
+         (size (fxshr (fx+ end 17) 3)))
+    (at-bytes out 0 size (strbuf-new size))))
+
 ;; Append the lowercase hex form of s starting at i.
 (def- hex-loop ((s str) (i i64) (sb !strbuf)) -> !strbuf
   (if (fx>= i (len s)) sb
@@ -1193,11 +1441,48 @@
            ((sb4 !strbuf) (if ok (hex-loop (sha256 (mcase-want c)) 0 sb3) (strbuf-push-byte! sb3 45))))
       (oracle-loop (cdr cs) (strbuf-push-byte! sb4 10)))))
 
+;; The stream of 256 trees per alphabet as one exported row. It stays out of the
+;; registry, whose cap and truncation sweeps would take long over 190 KB.
+(def- many-trees-row () -> str
+  (let (((sb !strbuf) (hex-loop (many-trees-stream 256) 0 (strbuf-new 390000))))
+    (cat "0 many-trees " (cat (strbuf-to-str sb) (cat " 1 " (cat (strbuf-to-str (hex-loop (sha256 (bytes-byte 0)) 0 (strbuf-new 64))) "\n"))))))
+
 ;; Export the registry for a reference brotli -dc runner. Kind 0 has to
 ;; decode there to the hashed output, and kinds 1 and 2 have to come back
 ;; as corrupt input.
 (def oracle-streams-hex () -> str
-  (oracle-loop (append (all-valid-cases) (append (encoder-cases) (hostile-cases))) (strbuf-new 65536)))
+  (oracle-loop (append (all-valid-cases) (append (encoder-cases) (hostile-cases)))
+               (strbuf-push-str! (strbuf-new 65536) (many-trees-row))))
+
+;; Streams for table limits: two mixed modes over four trees, one deep tree
+;; in each of the three alphabets, and several trees in each of them.
+(def- aux-stream ((which i64)) -> str
+  (if (fx= which 0) (wide-modes-stream 4 2)
+    (mcase-wire (find-case (fast-loop-cases) (if (fx= which 1) "deep-codes-one-tree" "mixed-modes-all-switches")))))
+
+;; What aux-stream decodes to.
+(def- aux-want ((which i64)) -> str
+  (if (fx= which 0) (cat "AAAAABBBBBBBBBB" (rep-str "z" 32))
+    (mcase-want (find-case (fast-loop-cases) (if (fx= which 1) "deep-codes-one-tree" "mixed-modes-all-switches")))))
+
+;; The registry row of a name.
+(def- find-case ((cs (list MCase)) (name str)) -> MCase
+  (cond ((null cs) (error (cat "FAIL: no case " name))) ((equal (mcase-name (car cs)) name) (car cs)) (t (find-case (cdr cs) name))))
+
+;; Below its first sufficient table limit a stream is refused, and from
+;; there on it decodes the same whichever tables still fit.
+(def- check-aux-caps ((d br/BrotliDict) (s str) (want str) (first i64) (cap i64) (last i64)) -> bool
+  (if (fx> cap last) t
+    (and (chk (cat "table limit " (str cap))
+              (equal (br/brotli-decompress-aux-cap d s 65536 16777216 8 cap)
+                     (if (fx< cap first) (br/BrotliUnsupported "aux-tables") (br/BrotliOk want))))
+         (check-aux-caps d s want first (fx+ cap 1) last))))
+
+;; Decode one of aux-stream under a table limit and return the output length,
+;; so a caller can see what the decoder allocates on either side of a limit.
+(def aux-probe ((which i64) (cap i64)) -> i64
+  (match (br/brotli-decompress-aux-cap (dict) (aux-stream which) 65536 16777216 8 cap)
+    ((br/BrotliOk v) (len v)) (_ (error "FAIL: aux-probe"))))
 
 ;; Load the dictionary or stop.
 (def- dict () -> br/BrotliDict
@@ -1220,6 +1505,12 @@
 (def tree-probe ((rounds i64)) -> i64
   (tree-rounds (dict) (finish-tail (bw-tree-flood (bw-start) 40) 16) rounds 0))
 
+;; Decode the stream of n trees under a table limit and return the output
+;; length. The runner caps the heap for this, so that no tree is held twice.
+(def peak-probe ((n i64) (cap i64)) -> i64
+  (match (br/brotli-decompress-aux-cap (dict) (many-trees-stream n) 65536 16777216 8 cap)
+    ((br/BrotliOk v) (len v)) (_ (error "FAIL: peak-probe"))))
+
 ;; Run the whole matrix: registry outcomes, caps and trailing bytes for
 ;; every valid stream, truncation sweeps, and policy limits.
 (def main () -> str
@@ -1228,7 +1519,7 @@
     ((res/Ok d)
      (let ((valid (append (all-valid-cases) (encoder-cases))) (hostile (hostile-cases)))
        (if (and (chk "valid case count" (fx= (check-cases d valid 0) (len valid)))
-                (chk "valid registry is complete" (fx= (len valid) 134))
+                (chk "valid registry is complete" (fx= (len valid) 142))
                 (chk "hostile case count" (fx= (check-cases d hostile 0) (len hostile)))
                 (chk "hostile registry is not empty" (fx>= (len hostile) 30))
                 (check-caps d valid)
@@ -1240,11 +1531,34 @@
                 (check-prefixes d "flushed" (mcase-wire (car (flushed-cases))) 0)
                 (check-dense-caps d (dense-stream) (dense-want)
                                   (list 65536 33 32 31 1 0 -1 -16 -17 -31 -32 -33 -5000 -65023 -65024))
-                (check-work-edge d 0)
+                (check-work-edge d 5 5 1044 0)
+                (check-work-edge d 4 4 1108 0)
+                (check-work-edge d 3 3 1094 0)
+                (check-work-edge d 0 3 206 0)
+                (chk "wide mixed modes"
+                     (equal (dec d (wide-modes-stream 254 8)) (br/BrotliOk (aux-want 0))))
+                ;; past 3,482, where the copies for mixed modes fit next to the
+                ;; 646 charged entries, six tree descriptors and two modes
+                (check-aux-caps d (aux-stream 0) (aux-want 0) 962 950 3490)
+                (check-aux-caps d (aux-stream 1) (aux-want 1) 1504 1495 2312)
+                (check-aux-caps d (aux-stream 2) (aux-want 2) 2384 2375 5070)
+                ;; at 1,200 no joined vector fits, and no table may be held twice
+                (chk "wide mixed modes at a limit of 1200"
+                     (equal (br/brotli-decompress-aux-cap d (aux-stream 0) 65536 16777216 8 1200)
+                            (br/BrotliOk (aux-want 0))))
+                (chk "256 trees per alphabet at the default limit"
+                     (equal (dec d (many-trees-stream 256)) (br/BrotliOk (bytes-byte 0))))
+                (chk "64 trees per alphabet at a tight limit"
+                     (equal (br/brotli-decompress-aux-cap d (many-trees-stream 64) 65536 16777216 8 250000)
+                            (br/BrotliOk (bytes-byte 0))))
                 (check-tree-headroom 253 (bh/HuffAux))
                 (check-tree-headroom 254 (bh/HuffCorrupt "eof"))
                 (check-tree-reader (list 8 9 10))
                 (chk "tree flood output" (fx= (tree-probe 1) 96))
+                (chk "context facts of every mode and byte"
+                     (equal (strbuf-to-str (hex-loop (sha256 (ctx-facts 0 (strbuf-new 2048))) 0 (strbuf-new 64)))
+                            "eb01648e9ad72b743c14bae6afd880e252ead29e7ab147331e2825afe869f159"))
+                (chk "two-byte context lookup" (check-ctx-pairs 0))
                 (check-dict-lengths d 4)
                 (check-dict-transforms d 0)
                 (check-policy d)
