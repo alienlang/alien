@@ -5,28 +5,16 @@
 
 /* Results of ampk_tx_next and ampk_tx_work from TX_RUN on. Smaller values are AMPK_OK or an error. */
 enum { TX_RUN = 16, TX_QUANT_32, TX_QUANT_256, TX_Q8_L2_RG, TX_Q4_K_4R, TX_Q6_K_4R, TX_Q4_K_MT, TX_Q6_K_MT, TX_Q8_L2, TX_Q4_L2,
-       TX_Q8_L1, TX_Q4_L1, TX_Q8_L1_MT, TX_Q4_L1_MT, TX_Q8_4R, TX_Q8, TX_Q4, TX_F32, TX_RULES, TX_F16, TX_F16_SUM };
-enum { TX_SERIAL = 2, TX_JOB_LANES = 552 };
-
-/* Tx and Job of ampk_ops_text_s.als, which rejects a different size. Only the leaves use the unnamed words. */
+       TX_Q8_L1, TX_Q4_L1, TX_Q8_L1_MT, TX_Q4_L1_MT, TX_Q8_4R, TX_Q8, TX_Q4, TX_F32, TX_RULES, TX_F16, TX_F16_SUM, TX_SERIAL = 2 };
+/* Tx and Job of ampk_ops_text_s.als, which rejects a different size. Only the leaves use the unnamed words. mlm_abi_check.aln
+ * compares these layouts and numbers with the leaves. */
 typedef struct { uint64_t total, dyn, words[100]; } tx_op;
 typedef struct {
-    const uint8_t *p, *q; uint8_t *dst; uint64_t ps, qs, hs, qst, g, ng, m, nb, words[15]; const uint8_t *a[16]; float y[TX_JOB_LANES];
+    const uint8_t *p, *q; uint8_t *dst; uint64_t ps, qs, hs, qst, g, ng, m, nb, words[15]; const uint8_t *a[16]; float y[552];
 } tx_job;
-/* The layouts and numbers that ampk_ops_text_s.als spells out. Field k of Job is 8-byte word k after the leading pointers. */
-#define TX_J(f, k) (offsetof(tx_job, f) == ((3u * sizeof(void *) + 7u) & ~(size_t)7u) + 8u * (k))
-_Static_assert(offsetof(tx_op, total) == 0u && offsetof(tx_op, dyn) == 8u && sizeof(tx_op) == 816u, "Tx");
-_Static_assert(offsetof(tx_job, p) == 0u && offsetof(tx_job, q) == sizeof(void *) && offsetof(tx_job, dst) == 2u * sizeof(void *) && TX_J(ps, 0u) && TX_J(qs, 1u) &&
-    TX_J(hs, 2u) && TX_J(qst, 3u) && TX_J(g, 4u) && TX_J(ng, 5u) && TX_J(m, 6u) && TX_J(nb, 7u) && TX_J(words, 8u) && TX_J(a, 23u) &&
-    offsetof(tx_job, y) == offsetof(tx_job, a) + sizeof(((tx_job *)0)->a) && sizeof(tx_job) == offsetof(tx_job, y) + 2208u, "Job");
-_Static_assert(_Generic(&((tx_job *)0)->a, const uint8_t *(*)[16]: 1, default: 0), "Job.a has 16 activation pointers");
-_Static_assert(TX_JOB_LANES == 552, "Job.y has 552 lanes");
-_Static_assert(TX_RUN == 16 && TX_QUANT_32 == 17 && TX_QUANT_256 == 18 && TX_Q8_L2_RG == 19 && TX_Q4_K_4R == 20 && TX_Q6_K_4R == 21 && TX_Q4_K_MT == 22 && TX_Q6_K_MT == 23 && TX_Q8_L2 == 24 &&
-    TX_Q4_L2 == 25 && TX_Q8_L1 == 26 && TX_Q4_L1 == 27 && TX_Q8_L1_MT == 28 && TX_Q4_L1_MT == 29 && TX_Q8_4R == 30 && TX_Q8 == 31 && TX_Q4 == 32 && TX_F32 == 33 && TX_RULES == 34 && TX_F16 == 35 && TX_F16_SUM == 36 &&
-    TX_SERIAL == 2, "kernels");
 typedef struct { const ampk_model *m; tx_op op; } tx_ctx;
-AMPK_INTERNAL int64_t ampk_tx_init(AMPK_RW, AMPK_RO, int64_t rec, int64_t pos, int64_t n, int64_t last), ampk_tx_next(AMPK_RW),
-    ampk_tx_start(AMPK_RW, int64_t tid, int64_t begin, int64_t end), ampk_tx_work(AMPK_RO, AMPK_RW, int64_t y);
+AMPK_INTERNAL int64_t ampk_tx_init(AMPK_RW, AMPK_RO, const void *rec, int64_t pos, int64_t n, int64_t last), ampk_tx_next(AMPK_RW),
+    ampk_tx_start(AMPK_RW, int64_t tid, int64_t begin, int64_t end), ampk_tx_work(AMPK_RO, AMPK_RW, float *y);
 
 #if defined(__wasm__)
 /* The binary16 kernels that ampk_half_wasm_s.als asks for, in the Section 5.5 order with zero FMA. This one sums g rows over nb lanes
@@ -107,7 +95,7 @@ static int tx_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     if (m->record_sp && m->pool && tid > 0u) m->record_sp(m->pool, tid, (sp > AMPK_BATCH_KERNEL_STACK_BOUND) ? (sp - AMPK_BATCH_KERNEL_STACK_BOUND) : 0u);
 #endif
     int64_t rc = ampk_tx_start(&j, sizeof j, tid, begin, end);
-    while (rc == AMPK_OK && (rc = ampk_tx_work(&c->op, sizeof c->op, &j, sizeof j, (int64_t)(uintptr_t)j.y)) > TX_RUN) rc = tx_call(m->tier, rc, &j);
+    while (rc == AMPK_OK && (rc = ampk_tx_work(&c->op, sizeof c->op, &j, sizeof j, j.y)) > TX_RUN) rc = tx_call(m->tier, rc, &j);
     return (int)rc;
 }
 AMPK_COLD_OP int ampk_run_par(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx, int dyn) {
@@ -122,7 +110,7 @@ AMPK_COLD_OP int ampk_run_par(const ampk_model *m, uint32_t total, ampk_par_task
 }
 
 AMPK_COLD_OP int ampk_exec_ops(const ampk_model *m, const ampk_op_rec *r, uint32_t pos, uint32_t n, int run_terminal) {
-    tx_ctx c; c.m = m; int64_t rc = ampk_tx_init(&c.op, sizeof c.op, m, sizeof *m, (int64_t)(uintptr_t)r, pos, n, run_terminal);
+    tx_ctx c; c.m = m; int64_t rc = ampk_tx_init(&c.op, sizeof c.op, m, sizeof *m, r, pos, n, run_terminal);
     while (rc == AMPK_OK && (rc = ampk_tx_next(&c.op, sizeof c.op)) >= TX_RUN)
         rc = (rc == TX_RULES) ? ampk_exec_logit_rules((ampk_model *)(uintptr_t)m, pos + n) : (c.op.dyn == TX_SERIAL) ? tx_worker(&c, 0u, 0u, (uint32_t)c.op.total)
            : ampk_run_par(m, (uint32_t)c.op.total, tx_worker, &c, (int)c.op.dyn);

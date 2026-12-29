@@ -1451,7 +1451,7 @@
 
 ;; Point c at a model: at its STEP program, or at the single ampk_op_rec at rec unless that is 0. A nonzero last runs
 ;; the terminal LOGITS and LOGIT_RULES too.
-(def ampk_tx_init ((c (slice u8 mut)) (m (slice u8)) (rec i64) (pos i64) (n i64) (last i64)) -> i64
+(def ampk_tx_init ((c (slice u8 mut)) (m (slice u8)) (rec (ptr u8)) (pos i64) (n i64) (last i64)) -> i64
   (if (or (!= (len c) (sizeof Tx)) (< (len m) (sizeof Model))) (return 1))
   (let ((tier i64 (field-get Model tier m 0)) (feat i64 0) (own i64 (offsetof Tx own)))
     (if (!= tier 0) (set! feat (call-leaf tier_feat tier)))
@@ -1479,12 +1479,12 @@
     (field-put! Tx last c 0 last)
     (field-put! Tx blocks c 0 0)
     (field-put! Tx idx c 0 0)
-    (if (= rec 0)
+    (if (= (ptr-addr rec) 0)
       (let ((plan i64 (field-get Model plan m 0)))
         (field-put! Tx ops c 0
           (+ (call-leaf view_rec plan (call-leaf u32_at plan 2)) (shl (field-get Model step_first_op m 0) 6)))
         (field-put! Tx count c 0 (field-get Model step_op_count m 0)))
-      (progn (field-put! Tx ops c 0 0) (field-put! Tx count c 0 1) (call-leaf put_rec c (offsetof Tx op) rec)))
+      (progn (field-put! Tx ops c 0 0) (field-put! Tx count c 0 1) (call-leaf put_rec c (offsetof Tx op) (ptr-addr rec))))
     (return 0)))
 
 ;; Go to the next operation that needs workers. Returns 16 when they must run it, 34 for LOGIT_RULES, 0 at the end, or
@@ -1523,9 +1523,9 @@
   (field-put! Job rb j 0 0) (field-put! Job re j 0 0) (field-put! Job ng j 0 0) (field-put! Job err j 0 0)
   (return 0))
 
-;; Advance a started worker. ya addresses the job's temporaries. Returns 0 when it is done, an error, or
+;; Advance a started worker. y points at the job's temporaries. Returns 0 when it is done, an error, or
 ;; the number of a tier kernel to call before the next entry.
-(def ampk_tx_work ((c (slice u8)) (j (slice u8 mut)) (ya i64)) -> i64
+(def ampk_tx_work ((c (slice u8)) (j (slice u8 mut)) (y (ptr f32 mut))) -> i64
   (if (!= (len c) (sizeof Tx)) (return 1))
   (if (!= (len j) (+ (offsetof Job a) (+ (* 16 (sizeof Cell)) 2208))) (return 1))
   (if (= (field-get Tx blocks c 0) 2)
@@ -1533,7 +1533,7 @@
            (field-put! Job phase j 0 1)
            (return (call-leaf ask_quant j (field-get Tx t0 c 0) (field-get Tx i0 c 0) (field-get Tx t1 c 0)
                      (if (>= (field-get Mat dt c (offsetof Tx m0)) 12) 1 0)))))
-  (let ((op i64 (field-get Tx op c 0)))
+  (let ((op i64 (field-get Tx op c 0)) (ya i64 (ptr-addr y)))
     (if (or (= op 6) (= op 21)) (return (call-leaf mat_work c j ya)))
     (if (>= op 20) (return (call-leaf attn_work c j ya)))
     (return (call-leaf row_work c j ya))))
