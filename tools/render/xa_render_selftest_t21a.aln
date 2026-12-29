@@ -22,23 +22,7 @@
 
 ;; Compile and execute a rendered Go program with a custom `main` driver body, reporting `[SKIP]` if `go` is absent.
 (def- xar-t21a-run-go (td (tag str) (src str) (driver str) (want str)) -> bool (!io !fs !exec)
-  (let ((gob (xar-which-cached "go" (cat td "/x"))))
-    (if (equal gob "")
-      (progn (xar-skip "go" (cat tag " go build") (cat td "/x")) t)
-      (let* ((pkg-line "package alien\n")
-             (pos (string-find src pkg-line 0))
-             (hdr (cat "package main\nimport \"fmt\"\nfunc main() { " driver " }\n"))
-             (full (if (fx>= pos 0) (cat (sub src 0 pos) hdr (sub src (fx+ pos (len pkg-line)) (len src))) src))
-             (gp (xar-path-join td (cat tag "_main.go")))
-             (bin (xar-path-join td (cat tag "_bin"))))
-        (write-file gp full)
-        (let ((bres (sys-exec (list gob "build" "-o" bin gp) "")))
-          (xar-safe-unlink gp)
-          (if (not (fx= (car bres) 0))
-            (progn (xar-safe-unlink bin) nil)
-            (let ((rres (sys-exec (list bin) "")))
-              (xar-safe-unlink bin)
-              (and (fx= (car rres) 0) (equal (xar-trim (cadr rres)) want)))))))))
+  (xar-st-run-go-driver td tag src driver "" want))
 
 ;; Run `tsc --noEmit` on `ts` when `tsc` is installed, reporting `[SKIP]` otherwise.
 (def- xar-t21a-check-tsc (td (stem str) (ts str)) -> bool (!io !fs !exec)
@@ -53,27 +37,11 @@
 
 ;; Run `swiftc -parse` when `swiftc` is installed, reporting `[SKIP]` otherwise.
 (def- xar-t21a-check-swift (td (stem str) (code str)) -> bool (!io !fs !exec)
-  (let ((sw (xar-which-cached "swiftc" td)))
-    (if (equal sw "")
-      (progn (xar-skip "swiftc" (cat "t21a " stem " swift") (cat td "/x")) t)
-      (let ((fp (xar-path-join td (cat stem ".swift"))))
-        (write-file fp code)
-        (let ((r (sys-exec (list sw "-parse" fp) "")))
-          (xar-safe-unlink fp)
-          (fx= (car r) 0))))))
+  (xar-st-check-swift-src td stem code (cat "t21a " stem " swift")))
 
 ;; Run `kotlinc` when installed, reporting `[SKIP]` otherwise.
 (def- xar-t21a-check-kotlin (td (stem str) (code str)) -> bool (!io !fs !exec)
-  (let ((kt (xar-which-cached "kotlinc" td)))
-    (if (equal kt "")
-      (progn (xar-skip "kotlinc" (cat "t21a " stem " kotlin") (cat td "/x")) t)
-      (let ((fp (xar-path-join td (cat stem ".kt")))
-            (jar (xar-path-join td (cat stem ".jar"))))
-        (write-file fp code)
-        (let ((r (sys-exec (list kt fp "-d" jar) "")))
-          (xar-safe-unlink fp)
-          (xar-safe-unlink jar)
-          (fx= (car r) 0))))))
+  (xar-st-check-kotlin-src td stem code (cat "t21a " stem " kotlin")))
 
 ;; Canonical Section 2.1 / 8.2 newtype fixture covering primitive, custom-field, string, heap, affine, refined, and generic
 ;; newtypes, plus a `&Scores` borrow of a plain heap newtype.

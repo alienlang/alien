@@ -291,27 +291,11 @@
 
 ;; Optional external `swiftc -parse` check; emits `[SKIP]` when `swiftc` is unavailable.
 (def- xar-st-swift-tool-check (td (code str)) -> bool (!io !fs !exec)
-  (let ((swb (xar-which-cached "swiftc" td)))
-    (if (equal swb "")
-      (progn (xar-skip "swiftc" "swift syntax check" (cat td "/x")) t)
-      (let* ((p (xar-path-join td "st_check.swift"))
-             (_w (write-file p code))
-             (r (sys-exec (list swb "-parse" p) "")))
-        (xar-safe-unlink p)
-        (fx= (car r) 0)))))
+  (xar-st-check-swift-src td "st_check" code "swift syntax check"))
 
 ;; Optional external `kotlinc` check on the standalone fixture; emits `[SKIP]` when `kotlinc` is unavailable.
 (def- xar-st-kotlin-tool-check (td (code str)) -> bool (!io !fs !exec)
-  (let ((ktb (xar-which-cached "kotlinc" td)))
-    (if (equal ktb "")
-      (progn (xar-skip "kotlinc" "kotlin syntax check" (cat td "/x")) t)
-      (let* ((p (xar-path-join td "st_check.kt"))
-             (jar (xar-path-join td "st_check.jar"))
-             (_w (write-file p code))
-             (r (sys-exec (list ktb p "-d" jar) "")))
-        (xar-safe-unlink p)
-        (xar-safe-unlink jar)
-        (fx= (car r) 0)))))
+  (xar-st-check-kotlin-src td "st_check" code "kotlin syntax check"))
 
 ;; Self-test case 50: Swift renderer (`--lang swift`) core language, regressions (H1-H5/M1-M9), mobile UI, `--annotate`, determinism, and balanced syntax.
 (def xar-st-swift (td) (!io !fs !exec)

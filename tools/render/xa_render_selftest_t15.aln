@@ -100,27 +100,11 @@
 
 ;; Run optional `swiftc -parse` syntax validation, emitting `[SKIP]` when `swiftc` is absent.
 (def- xar-t15-test-swift-tool (td (stem str) (code str)) -> bool (!io !fs !exec)
-  (let ((swb (xar-which-cached "swiftc" td)))
-    (if (equal swb "")
-      (progn (xar-skip "swiftc" (cat stem " swift syntax check") (cat td "/x")) t)
-      (let* ((p (xar-path-join td (cat stem ".swift")))
-             (_w (write-file p code))
-             (r (sys-exec (list swb "-parse" p) "")))
-        (xar-safe-unlink p)
-        (fx= (car r) 0)))))
+  (xar-st-check-swift-src td stem code (cat stem " swift syntax check")))
 
 ;; Run optional `kotlinc` syntax validation, emitting `[SKIP]` when `kotlinc` is absent.
 (def- xar-t15-test-kotlin-tool (td (stem str) (code str)) -> bool (!io !fs !exec)
-  (let ((ktb (xar-which-cached "kotlinc" td)))
-    (if (equal ktb "")
-      (progn (xar-skip "kotlinc" (cat stem " kotlin syntax check") (cat td "/x")) t)
-      (let* ((p (xar-path-join td (cat stem ".kt")))
-             (jar (xar-path-join td (cat stem ".jar")))
-             (_w (write-file p code))
-             (r (sys-exec (list ktb p "-d" jar) "")))
-        (xar-safe-unlink p)
-        (xar-safe-unlink jar)
-        (fx= (car r) 0)))))
+  (xar-st-check-kotlin-src td stem code (cat stem " kotlin syntax check")))
 
 ;; Verify Swift and Kotlin delimiter balance, determinism, target needles, clean markers, and optional compilers.
 (def- xar-t15-test-check-sk (td (stem str) (src str) sw-needles kt-needles) (!io !fs !exec)

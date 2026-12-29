@@ -499,6 +499,50 @@
               (values t "")
               (values nil (cat tool " run rc=" (str (car rres)) " out=" (nth 1 rres) " err=" (nth 2 rres))))))))))
 
+;; Compile and run an already assembled Rust fixture, with the caller selecting the run failure diagnostic.
+(def xar-st-run-rust-src (td (stem str) (source str) (want str) (report-run-failure bool)) -> bool (!io !fs !exec)
+  (let ((rc (xar-which-cached "rustc" td)))
+    (if (equal rc "")
+      (progn (xar-skip "rustc" (cat stem " rust run") (cat td "/x")) t)
+      (let* ((src (xar-path-join td (cat stem ".rs")))
+             (exe (xar-path-join td (cat stem "_bin")))
+             (_w (write-file src source))
+             (cr (sys-exec (list rc "--edition=2021" "-o" exe src) "")))
+        (xar-safe-unlink src)
+        (if (not (fx= (car cr) 0))
+          (progn (print (cat "  " stem " rustc: " (xar-trim (nth 2 cr)))) nil)
+          (let ((rr (sys-exec (list exe) "")))
+            (xar-safe-unlink exe)
+            (cond
+              ((and (fx= (car rr) 0) (equal (xar-trim (cadr rr)) want)) t)
+              (report-run-failure
+               (progn (print (cat "  " stem " rust run: got=" (xar-trim (cadr rr)) " want=" want)) nil))
+              (t nil))))))))
+
+;; Run an optional `swiftc` syntax check without changing the caller's fixture name or skip label.
+(def xar-st-check-swift-src (td (stem str) (code str) (skip-label str)) -> bool (!io !fs !exec)
+  (let ((swb (xar-which-cached "swiftc" td)))
+    (if (equal swb "")
+      (progn (xar-skip "swiftc" skip-label (cat td "/x")) t)
+      (let* ((p (xar-path-join td (cat stem ".swift")))
+             (_w (write-file p code))
+             (r (sys-exec (list swb "-parse" p) "")))
+        (xar-safe-unlink p)
+        (fx= (car r) 0)))))
+
+;; Run an optional `kotlinc` syntax check without changing the caller's fixture name or skip label.
+(def xar-st-check-kotlin-src (td (stem str) (code str) (skip-label str)) -> bool (!io !fs !exec)
+  (let ((ktb (xar-which-cached "kotlinc" td)))
+    (if (equal ktb "")
+      (progn (xar-skip "kotlinc" skip-label (cat td "/x")) t)
+      (let* ((p (xar-path-join td (cat stem ".kt")))
+             (jar (xar-path-join td (cat stem ".jar")))
+             (_w (write-file p code))
+             (r (sys-exec (list ktb p "-d" jar) "")))
+        (xar-safe-unlink p)
+        (xar-safe-unlink jar)
+        (fx= (car r) 0)))))
+
 ;; Synthetic Alien program exercising exports, structs, shadowing `let*`, `mv-let`, `case`, `cond`,
 ;; `match`, f64, vectors, and quotes.
 (def xar-st-synthetic-src ()
