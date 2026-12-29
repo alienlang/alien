@@ -1,0 +1,264 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 vs Linux bit-for-bit parity for two pure-Alien modules:
+;;;   1. data.yaml_scalar (lib/data/yaml_scalar.aln)
+;;;   2. html5_tok (lib/document_mods/html5_tok.aln)
+;;; Each fixture prints the value the library computed under its own LABEL=VALUE key and pins
+;;; every byte to an independent Python oracle (spec re-derivation); the suite re-checks the
+;;; Linux -O1 transcript against the expected tables in this file with an ordered checker.
+;;; Covered: data.yaml_scalar -- core-int-kind over 16 spellings including 0o755, 0xff, +42
+;;; and -1152921504606846976, core null/true/false/inf/nan predicates including TRUE, False,
+;;; .INF, +.inf, -.INF and .NAN, core-regular-float? on 9 spellings including -1.5,
+;;; normalize-tag on short, wrapped, bare, unknown and plain tags, parse-int-slice
+;;; dec/plus/neg/oct/hex plus max and max+1 overflow pairs on all three bases (dec/oct/hex),
+;;; classify-core-slice over null, bools including TRUE/False, ints including oct/hex/plus/
+;;; negmin, floats including -1.5, inf variants .INF/+.inf/-.INF, .NAN, str, tilde, empty, int
+;;; overflow and float overflow with exact IEEE-754 bits printed directly, emit-yaml-str plain,
+;;; quote and backslash escapes, invalid UTF-8 refusal and rem byte budget at, above and at the
+;;; exact 2-byte size for the empty string, yaml-f64-eq? including 1e308 vs 2.0 and
+;;; f64-finite? over NaN, signed zero, infinities and finite values,
+;;; ascii-plain-safe? on plain, int, empty, trailing space and document marker, fill-rev-vec
+;;; under pre-filled 0x5a guards (filled range plus untouched tail, and no-fill), and
+;;; push-spaces-loop appended onto a pre-filled 0x5a strbuf for 0, 3 and 70 spaces.
+;;; html5_tok -- tok-normalize over plain, CR, CRLF, LF, BOM, BOM with CR and one invalid
+;;; byte, tok-normalize-noc2 with and without a C2 lead, tok-data-end over short LT, AMP, NUL,
+;;; none, empty and at end plus the 8-byte SWAR-step inputs abc&defg, abc<defg, abc\0defg, a clean
+;;; 16-byte run, and 23-byte chunk-path stops at offset 18 (& and <), tok-lt-or-nul-end over AMP, LT and NUL, tok-lt start, end, ignore, text,
+;;; comment, doctype, CDATA with and without the foreign switch, tok-attr-fast simple, quoted
+;;; value with its dec flag, GT, self-close, empty EOF and unclosed EOF, tok-name-string and
+;;; tok-fix-nul with and without NUL, tok-ws? tab, VT, space, slash, GT and letter, tok-ci-at?
+;;; match, mismatch and short slice, esc-run dash, LT and none, tok-raw-end present and absent,
+;;; tok-script-end-pos present and absent, tok-ws-only? over space/tab/LF, CR and NUL,
+;;; tok-table-flush-at? over letter, markup <! , end tag </a and end-of-input.
+;;; Not covered: yaml_scalar scan-fast-dquote/squote/block-scalar/flow-plain, scan-dq-swar,
+;;; scan-pnl-swar, yblk-hash16, yline-hash512, scan-fast-quoted-nl, scan-folded,
+;;; scan-and-intern-key, scan-and-classify-plain, check-coll-tag, emit-map-key!,
+;;; push-str-max!, normalize-cr-to-lf, fast-skip-lines, anchor-next-prop?, fast-next-line,
+;;; hash-slice-128 and slice-eq-fast?, clamp-limit/range, kvs helpers, YShape learning and
+;;; extraction, duplicate-key maps, doc-marker predicates, format-yaml-f64, uppercase-E and
+;;; signed-exponent floats 1E5 and 1e+5, and normalize-tag !!seq. html5_tok single-quoted
+;;; and unquoted attribute values, comments, form feed (12), script escapes, class-lut bytes,
+;;; skip-ws-l, attr-name-end, tok-raw-end-pos-w, tok-doctype fields and tok-doctype-quirks
+;;; prefixes, tok-arena-estimate and the quirk dictionary.
+;;; Targeted mutation spot-checks (SWAR &/</NUL constants in both 8-byte and chunk paths,
+;;; yaml_scalar.aln:163 < vs <=, attr dec flag, yaml-f64-eq?, html5_tok predicates/flush/ws-only)
+;;; were verified at -O1 and -O2; full branch/operator mutation coverage of all covered helpers
+;;; is not claimed.
+;;; This Not covered list names known gaps and may not be exhaustive. lib/ is untouched
+;;; (git diff lib/ = 0 lines).
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext/win64_yaml_scalar_html5_tok_parity_test.aln [--no-skip]
+;;; Leave WINEPREFIX unset, so that the suite gets a prefix of its own.
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite and the number of LABEL=VALUE lines each prints before `complete`.
+(def- programs () -> (list (pair str i64))
+  (list (cons "ys_fix" 121) (cons "tok_fix" 71)))
+
+;; Names of the programs.
+(def- names-of ((ps (list (pair str i64)))) -> (list str) (if (null ps) nil (cons (car (car ps)) (names-of (cdr ps)))))
+
+;; Lines that program `name` must print before `complete`, or -1 for one that the suite does not know.
+(def- lines-of ((ps (list (pair str i64))) (name str)) -> i64
+  (cond ((null ps) -1) ((equal (car (car ps)) name) (cdr (car ps))) (t (lines-of (cdr ps) name))))
+
+;; Label of one transcript line, the text before its first `=`.
+(def- first-word ((line str)) -> str
+  (let ((eq (string-find line "=" 0)))
+    (if (fx< eq 0) line (sub line 0 eq))))
+
+;; Labels of every check line of out, without the closing `complete` line.
+(def- actual-labels ((lines (list str))) -> (list str)
+  (if (null lines) nil (cons (first-word (car lines)) (actual-labels (cdr lines)))))
+
+;; First k elements of xs, in order.
+(def- take-lines ((xs (list str)) (k i64)) -> (list str)
+  (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take-lines (cdr xs) (fx- k 1)))))
+
+;; True when out has exactly the expected labels, each once, and no other line. It prints both sets otherwise.
+(def- labels-once? ((out str) (name str)) -> bool !io
+  (let* ((ls (s/split-str out "\n")) (n (len ls)) (body (actual-labels (take-lines ls (fx- n 2)))) (got (s/sort-strings body)) (want (labels-of name)))
+    (if (equal got want) t
+      (progn (print (cat "    want labels " (str want) " but got " (str got))) nil))))
+
+;; True when out ends with `complete` and has exactly want lines before it. It prints a wrong number.
+(def- known-lines? ((out str) (want i64)) -> bool !io
+  (let ((n (fx- (len (s/split-str out "\n")) 2)) (end "\ncomplete\n"))
+    (if (and (fx= n want) (fx= (string-find out end 0) (fx- (len out) (len end)))) t
+      (progn (print (cat "    want " (str want) " lines and then `complete`, got " (str n) " lines or another end")) nil))))
+
+;; Split text on newline, dropping one trailing empty element from the final newline.
+(def- split-lines ((text str)) -> (list str)
+  (let ((xs (s/split-str text "\n")))
+    (if (and (pairp xs) (equal (car (reverse xs)) "")) (reverse (cdr (reverse xs))) xs)))
+
+;; Error when rows repeats a label, else "". Duplicates in the expected table fail closed.
+(def- dup-in-want-loop ((rows (list (pair str str))) (seen (map str bool))) -> str
+  (if (null rows) ""
+    (let ((k (car (car rows))))
+      (if (has seen k) (cat "duplicate label in expected table: " k)
+        (dup-in-want-loop (cdr rows) (put seen k t))))))
+
+(def- dup-in-want ((rows (list (pair str str)))) -> str (dup-in-want-loop rows (map)))
+
+;; Compare actual lines against the expected table position by position.
+(def- check-ordered-loop ((lines (list str)) (want (list (pair str str))) (pos i64)) -> str
+  (cond
+    ((null lines)
+     (if (null want) ""
+       (cat "missing rows: got " (str pos) " expected more " (str (len want)) " lines")))
+    ((null want)
+     (cat "extra rows: more lines than expected, first extra " (car lines)))
+    (t
+     (let* ((line (car lines)) (eq (string-find line "=" 0))
+            (k (if (fx< eq 0) line (sub line 0 eq)))
+            (v (if (fx< eq 0) "" (sub line (fx+ eq 1) (len line))))
+            (wk (car (car want))) (wv (cdr (car want))))
+       (cond
+         ((fx< eq 0) (cat "malformed row: " line))
+         ((not (equal k wk)) (cat "wrong order at row " (str pos) ": got label " k " want " wk))
+         ((not (equal v wv)) (cat "wrong value for " k ": got=" v " want=" wv))
+         (t (check-ordered-loop (cdr lines) (cdr want) (fx+ pos 1))))))))
+
+;; Strict ordered checker: duplicate labels in want fail, length mismatch fails,
+;; and every LABEL=VALUE line must equal want at the same position.
+(def- check-ordered ((text str) (want (list (pair str str)))) -> str
+  (let ((dup (dup-in-want want)))
+    (cond
+      ((not (equal dup "")) dup)
+      ((not (s/ends-with text "\ncomplete\n"))
+       "missing trailing complete line")
+      (t
+       (check-ordered-loop (split-lines (sub text 0 (fx- (len text) 9))) want 0)))))
+
+;; Four negative controls proving the ordered checker rejects dup, short, extra and wrong rows.
+(def- self-dup? () -> bool
+  (let ((want (list (cons "a" "1") (cons "b" "2") (cons "a" "1"))))
+    (s/starts-with (check-ordered "a=1\nb=2\ncomplete\n" want) "duplicate label in expected table:")))
+(def- self-short? () -> bool
+  (let ((want (list (cons "a" "1") (cons "b" "2"))))
+    (s/starts-with (check-ordered "a=1\ncomplete\n" want) "missing rows:")))
+(def- self-extra? () -> bool
+  (let ((want (list (cons "a" "1") (cons "b" "2"))))
+    (s/starts-with (check-ordered "a=1\nb=2\nc=3\ncomplete\n" want) "extra rows:")))
+(def- self-wrong? () -> bool
+  (let ((want (list (cons "a" "1") (cons "b" "2"))))
+    (s/starts-with (check-ordered "a=1\nb=9\ncomplete\n" want) "wrong value for b:")))
+
+;; Expected LABEL=VALUE tables kept in this file (not imported by the fixtures).
+(def- expected-for ((name str)) -> (list (pair str str))
+  (cond
+    ((equal name "ys_fix") (list (cons "ik.empty" "0") (cons "ik.dec1" "1") (cons "ik.dec" "1") (cons "ik.plus" "1") (cons "ik.neg" "2") (cons "ik.negmin" "2") (cons "ik.oct" "3") (cons "ik.hex" "4") (cons "ik.hex-low" "4") (cons "ik.bad-oct" "0") (cons "ik.bad-hex" "0") (cons "ik.dec-alpha" "0") (cons "ik.minus-only" "0") (cons "ik.plus-only" "0") (cons "ik.o-prefix-short" "0") (cons "ik.zero" "1") (cons "null.empty" "yes") (cons "null.tilde" "yes") (cons "null.lower" "yes") (cons "null.title" "yes") (cons "null.upper" "yes") (cons "null.short" "no") (cons "null.trail" "no") (cons "true.lower" "yes") (cons "true.title" "yes") (cons "true.upper" "yes") (cons "true.bad" "no") (cons "false.lower" "yes") (cons "false.title" "yes") (cons "false.upper" "yes") (cons "false.bad" "no") (cons "inf.pos" "yes") (cons "inf.upper" "yes") (cons "inf.pos-plus" "yes") (cons "inf.plus-lower" "yes") (cons "inf.neg" "yes") (cons "inf.neg-upper" "yes") (cons "inf.bad" "no") (cons "nan.yes" "yes") (cons "nan.title" "yes") (cons "nan.upper" "yes") (cons "nan.bad" "no") (cons "rf.15" "yes") (cons "rf.int" "no") (cons "rf.exp" "yes") (cons "rf.dot" "yes") (cons "rf.leading-dot" "yes") (cons "rf.neg" "yes") (cons "rf.neg-dec" "yes") (cons "rf.empty-exp" "no") (cons "rf.alpha" "no") (cons "tag.short" "str") (cons "tag.wrapped" "bool") (cons "tag.bang" "!") (cons "tag.unknown" "nil") (cons "tag.plain" "nil") (cons "pint.dec" "1:42") (cons "pint.plus" "1:42") (cons "pint.neg" "1:-42") (cons "pint.oct" "1:493") (cons "pint.hex" "1:3735928559") (cons "pint.max" "1:1152921504606846975") (cons "pint.over" "-1:0") (cons "pint.negmin" "1:-1152921504606846976") (cons "pint.negover" "-1:0") (cons "pint.octmax" "1:1152921504606846975") (cons "pint.octover" "-1:0") (cons "pint.hexmax" "1:1152921504606846975") (cons "pint.hexover" "-1:0") (cons "cls.null" "1:0:0") (cons "cls.booltrue" "2:1:0") (cons "cls.boolfalse" "2:0:0") (cons "cls.int" "3:123:0") (cons "cls.neg" "3:-42:0") (cons "cls.float" "4:0:4609434218613702656") (cons "cls.inf" "4:0:9218868437227405312") (cons "cls.ninf" "4:0:18442240474082181120") (cons "cls.nan" "4:0:9221120237041090560") (cons "cls.str" "0:0:0") (cons "cls.tilde" "1:0:0") (cons "cls.empty" "1:0:0") (cons "cls.intover" "-1:0:0") (cons "cls.float-over" "-2:0:0") (cons "cls.float-ok" "4:0:9214871658872686752") (cons "cls.true-upper" "2:1:0") (cons "cls.false-title" "2:0:0") (cons "cls.oct" "3:493:0") (cons "cls.hex" "3:255:0") (cons "cls.plus" "3:42:0") (cons "cls.negmin" "3:-1152921504606846976:0") (cons "cls.negfloat" "4:0:13832806255468478464") (cons "cls.inf-upper" "4:0:9218868437227405312") (cons "cls.pos-inf-lower" "4:0:9218868437227405312") (cons "cls.neg-inf-upper" "4:0:18442240474082181120") (cons "cls.nan-upper" "4:0:9221120237041090560") (cons "emit.hello" "ok 2268656c6c6f22") (cons "emit.escape-quote" "ok 22615c226222") (cons "emit.escape-backslash" "ok 22615c5c6222") (cons "emit.invalid-utf8" "err yaml: cannot emit invalid UTF-8 string") (cons "emit.rem-at" "ok 2268656c6c6f22") (cons "emit.rem-over" "err yaml: emitted output exceeds max-bytes") (cons "emit.empty-exact" "ok 2222") (cons "f64eq.nan-yes" "yes") (cons "f64eq.nan-no" "no") (cons "f64eq.zero" "no") (cons "f64eq.same" "yes") (cons "f64eq.inf" "yes") (cons "f64eq.big-diff" "no") (cons "finit.yes" "yes") (cons "finit.inf" "no") (cons "finit.nan" "no") (cons "ascii.plain-yes" "yes") (cons "ascii.int-no" "no") (cons "ascii.empty-no" "no") (cons "ascii.trail-no" "no") (cons "ascii.dotdot-no" "no") (cons "vec.fill" "1:2:3:90:90") (cons "vec.nofill" "90:90:90") (cons "buf.spaces0" "5a5a") (cons "buf.spaces3" "5a5a202020") (cons "buf.spaces70" "5a5a20202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020")))
+    ((equal name "tok_fix") (list (cons "norm.abc" "616263") (cons "norm.cr" "610a62") (cons "norm.crlf" "610a62") (cons "norm.lf" "610a62") (cons "norm.bom" "616263") (cons "norm.bom-cr" "610a62") (cons "norm.invalid" "61efbfbd62") (cons "noc2.clean" "616263") (cons "noc2.clean2" "78797a313233") (cons "noc2.c2" "nil") (cons "noc2.c3" "c3a9") (cons "data.lt" "3") (cons "data.amp" "3") (cons "data.nul" "3") (cons "data.none" "4") (cons "data.empty" "0") (cons "data.at-end" "2") (cons "data.amp-long" "3") (cons "data.lt-long" "3") (cons "data.clean16" "16")
+      (cons "data.nul-long" "3")
+      (cons "data.chunk-amp" "18")
+      (cons "data.chunk-lt" "18") (cons "data.chunk-nul" "18") (cons "data.hi-8b" "10") (cons "ltn.amp" "5") (cons "ltn.lt" "3") (cons "ltn.nul" "3") (cons "lt.start" "1:1:2:2") (cons "lt.end" "2:2:3:3") (cons "lt.ignore" "7:0:0:3") (cons "lt.text" "6:0:1:1") (cons "lt.comment" "3:4:5:8") (cons "lt.doctype" "4:9:9:9") (cons "lt.cdata-yes" "5:9:10:13") (cons "lt.cdata-no" "3:2:12:13") (cons "attr.simple" "1:0:1:2:2:0:nil:2") (cons "attr.value" "1:0:1:3:4:0:1:5") (cons "attr.gt" "2:0:0:0:0:0:nil:1") (cons "attr.sclose" "3:0:0:0:0:0:nil:2") (cons "attr.eof" "4:0:0:0:0:0:nil:0") (cons "attr.eof-unclosed" "4:0:0:0:0:0:nil:1") (cons "name.lower" "616263") (cons "name.nul" "61efbfbd62") (cons "fixnul.none" "616263") (cons "fixnul.nul" "61efbfbd62") (cons "ws.tab" "yes") (cons "ws.vt" "no") (cons "ws.space" "yes") (cons "ws.slash" "no") (cons "ws.gt" "no") (cons "ws.letter" "no") (cons "ci.yes" "yes") (cons "ci.no" "no") (cons "ci.short" "no") (cons "esc.dash" "3") (cons "esc.lt" "3") (cons "esc.none" "4") (cons "raw.pos" "2:8") (cons "raw.absent" "4:-1") (cons "script.pos" "2") (cons "script.absent" "-1") (cons "ws-only.yes" "yes") (cons "ws-only.cr" "yes") (cons "ws-only.nul" "no") (cons "ws-only.no" "no") (cons "flush.yes" "yes") (cons "flush.no" "no") (cons "flush.markup" "yes") (cons "flush.endtag" "yes") (cons "flush.eof" "yes")))
+    (t nil)))
+
+;; Labels of one program, sorted for the once-only check.
+(def- labels-of ((name str)) -> (list str)
+  (cond
+    ((equal name "ys_fix") (s/sort-strings (list "ascii.dotdot-no" "ascii.empty-no" "ascii.int-no" "ascii.plain-yes" "ascii.trail-no" "buf.spaces0" "buf.spaces3" "buf.spaces70" "cls.boolfalse" "cls.booltrue" "cls.empty" "cls.false-title" "cls.float" "cls.float-ok" "cls.float-over" "cls.hex" "cls.inf" "cls.inf-upper" "cls.int" "cls.intover" "cls.nan" "cls.nan-upper" "cls.neg" "cls.neg-inf-upper" "cls.negfloat" "cls.negmin" "cls.ninf" "cls.null" "cls.oct" "cls.plus" "cls.pos-inf-lower" "cls.str" "cls.tilde" "cls.true-upper" "emit.empty-exact" "emit.escape-backslash" "emit.escape-quote" "emit.hello" "emit.invalid-utf8" "emit.rem-at" "emit.rem-over" "f64eq.big-diff" "f64eq.inf" "f64eq.nan-no" "f64eq.nan-yes" "f64eq.same" "f64eq.zero" "false.bad" "false.lower" "false.title" "false.upper" "finit.inf" "finit.nan" "finit.yes" "ik.bad-hex" "ik.bad-oct" "ik.dec" "ik.dec-alpha" "ik.dec1" "ik.empty" "ik.hex" "ik.hex-low" "ik.minus-only" "ik.neg" "ik.negmin" "ik.o-prefix-short" "ik.oct" "ik.plus" "ik.plus-only" "ik.zero" "inf.bad" "inf.neg" "inf.neg-upper" "inf.plus-lower" "inf.pos" "inf.pos-plus" "inf.upper" "nan.bad" "nan.title" "nan.upper" "nan.yes" "null.empty" "null.lower" "null.short" "null.tilde" "null.title" "null.trail" "null.upper" "pint.dec" "pint.hex" "pint.hexmax" "pint.hexover" "pint.max" "pint.neg" "pint.negmin" "pint.negover" "pint.oct" "pint.octmax" "pint.octover" "pint.over" "pint.plus" "rf.15" "rf.alpha" "rf.dot" "rf.empty-exp" "rf.exp" "rf.int" "rf.leading-dot" "rf.neg" "rf.neg-dec" "tag.bang" "tag.plain" "tag.short" "tag.unknown" "tag.wrapped" "true.bad" "true.lower" "true.title" "true.upper" "vec.fill" "vec.nofill")))
+    ((equal name "tok_fix") (s/sort-strings (list "attr.eof" "attr.eof-unclosed" "attr.gt" "attr.sclose" "attr.simple" "attr.value" "ci.no" "ci.short" "ci.yes" "data.amp" "data.amp-long" "data.at-end" "data.chunk-amp" "data.chunk-lt" "data.chunk-nul" "data.clean16" "data.hi-8b" "data.empty" "data.lt" "data.lt-long" "data.none" "data.nul" "data.nul-long" "esc.dash" "esc.lt" "esc.none" "fixnul.none" "fixnul.nul" "flush.endtag" "flush.eof" "flush.markup" "flush.no" "flush.yes" "lt.cdata-no" "lt.cdata-yes" "lt.comment" "lt.doctype" "lt.end" "lt.ignore" "lt.start" "lt.text" "ltn.amp" "ltn.lt" "ltn.nul" "name.lower" "name.nul" "noc2.c2" "noc2.c3" "noc2.clean" "noc2.clean2" "norm.abc" "norm.bom" "norm.bom-cr" "norm.cr" "norm.crlf" "norm.invalid" "norm.lf" "raw.absent" "raw.pos" "script.absent" "script.pos" "ws-only.cr" "ws-only.no" "ws-only.nul" "ws-only.yes" "ws.gt" "ws.letter" "ws.slash" "ws.space" "ws.tab" "ws.vt")))
+    (t nil)))
+
+;; Read lowercased DLL names from the parsed PE import table without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Extract the exact PE import table list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+
+;; Require exact stock runtime DLL allowlist: kernel32.dll and ws2_32.dll only.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Sequential run jobs so Wine executions never race on a shared prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Output of a run that passed and wrote no error, else "" after printing what it said.
+(def- clean-output ((b h/Build) (r h/Run)) -> str !io
+  (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
+    (progn (print (cat "    " (h/label b) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+
+;; One run validated against the strict ordered checker, the reference, and tampering controls.
+(def- check-one ((st (list i64)) (b h/Build) (r h/Run) (want str) (claim str)) -> (list i64) !io
+  (let* ((tag (h/label b)) (got (clean-output b r))
+         (row-err (check-ordered got (expected-for (h/title b))))
+         (rows-ok (and (not (equal got "")) (equal row-err "")))
+         (same-ok (and rows-ok (h/same? want got)))
+         (s1 (tally3-check st (cat tag " matches all expected rows strictly") rows-ok))
+         (s2 (tally3-check s1 (cat tag claim) same-ok)))
+    (if (not (equal row-err "")) (print (cat "    row error: " row-err)) nil)
+    (tally3-check s2 (cat tag " rejects all transcript tampering")
+      (and same-ok (h/tampering-refused? got) (not (h/same? got (cat got "x")))))))
+
+;; Keep the Linux -O1 transcripts whose rows all pass, by title. An empty output is never stored.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (r (car rs)) (out (clean-output b r))
+           (want (lines-of (programs) (h/title b)))
+           (s1 (tally3-check st (cat (h/label b) " gives the known answers and all of its lines")
+                 (and (known-lines? out want) (labels-once? out (h/title b)))))
+           (s2 (references-st st s1 b r out refs)))
+      (references s2 (cdr bs) (cdr rs) (if (equal out "") refs (put refs (h/title b) out))))))
+
+;; Validate the reference run with check-one against its own transcript.
+(def- references-st ((st (list i64)) (s1 (list i64)) (b h/Build) (r h/Run) (out str) (refs (map str str))) -> (list i64) !io
+  (if (equal out "") s1 (check-one s1 b r out " gives complete known answers")))
+
+;; Every other build must print the bytes of its reference.
+(def- compare-one ((st (list i64)) (b h/Build) (out str) (refs (map str str))) -> (list i64) !io
+  (let ((key (h/title b)))
+    (if (has refs key)
+      (check-one st b (vec 0 out "") (get refs key) " prints the same bytes")
+      (tally3-check st (cat (h/label b) " has its Linux -O1 reference") nil))))
+
+;; Print the bytes of each build against its reference (row checks included).
+(def- comparisons ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st (comparisons (compare-one st (car bs) (clean-output (car bs) (car rs)) refs) (cdr bs) (cdr rs) refs)))
+
+;; Link, verify the exact DLL allowlist, and run the Windows programs under Wine.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (fx> (nth 1 st) 0) (not (equal (h/tools-no-linker tools) ""))) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (comparisons linked bs (h/run-files env 1 (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))) refs)))))
+
+;; Compile all 8 builds and run Linux -O1, -O2, then Windows -O1/-O2 against it.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((s0 (tally3-check (list 0 0 0) "ordered checker rejects duplicate label in expected table" (self-dup?)))
+         (s1 (tally3-check s0 "ordered checker rejects length mismatch" (self-short?)))
+         (s2 (tally3-check s1 "ordered checker rejects extra rows" (self-extra?)))
+         (s3 (tally3-check s2 "ordered checker rejects wrong values" (self-wrong?)))
+         (names (names-of (programs))) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 (append l2 wins))) (fix "tests/multi_target/fixtures/win64_yaml_scalar_html5_tok_parity")
+         (built (h/check-compiled s3 env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env 1 (jobs env l1 nil nil)) (map)))
+             (native (comparisons (car ref) l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; Fail closed on --no-skip and refuse a caller-owned WINEPREFIX so private cleanup always runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_yaml_scalar_html5_tok_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_yaml_scalar_html5_tok_parity: unset WINEPREFIX for private Wine cleanup") 1)))

@@ -1,0 +1,37 @@
+;;; Checked transcript helpers for the yaml_scalar and html5_tok parity fixtures.
+;;; A program prints every case through check, which prints the value the
+;;; library computed under its own LABEL=VALUE key. A wrong case prints
+;;; WRONG and the program exits non-zero, so each fault shows under its name.
+(module show
+  (import result :as res)
+  (import str :as s)
+  (export check hex flag num attempt tried finish)
+
+  ;; One case: the computed text beside its name when it equals the
+  ;; independent answer, else a line that starts with WRONG.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name "=" got "\n") (cat "WRONG " name ": got " got ", want " want "\n")))
+
+  ;; Lowercase hex of bytes, or empty, which is how the tested scanners
+  ;; refuse their input when nothing remains.
+  (def hex ((b str)) -> str (if (equal b "") "empty" (s/bytes-to-hex b)))
+
+  ;; Text of a verdict.
+  (def flag ((b bool)) -> str (if b "yes" "no"))
+
+  ;; Text of a number.
+  (def num ((n i64)) -> str (str n))
+
+  ;; Text that f returns, or the text of the error that it raises.
+  (def attempt ((f (fn () str))) -> str !try
+    (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) (cat "raised " (s/rstrip-nl (str (at r 1)))))))
+
+  ;; Hex of the bytes that f returns, or the text of the error raised.
+  (def tried ((f (fn () str))) -> str !try (attempt (lambda () -> str (cat "ok " (hex (funcall f))))))
+
+  ;; Print every case and a last line that shows that nothing is missing.
+  ;; The exit code is 1 when a case is wrong.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases)
+      (if (fx>= (string-find (cat "\n" cases) "\nWRONG " 0) 0) (progn (print-err "a case is wrong") 1)
+        (progn (write-stdout "complete\n") 0)))))
