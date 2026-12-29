@@ -846,28 +846,36 @@
                     (print-err "[FAIL] Mach-O -dead_strip: callee survival or dead-strip check failed")
                     (cons 1 0))))))))))
 
-  ;; The pool has a C host import and its ABI witness. Every other relocation must be internal.
-  (def- pool-relocs-ok-p ((lines (list str)) (host str) (sig str) (apple bool) (x64 bool) (saw-host bool)) -> bool
+  ;; The relocation type and the operand that llvm-objdump prints for an ABI witness.
+  (def- pool-witness-kind ((apple bool) (x64 bool)) -> str
+    (cond (apple "ARM64_RELOC_BRANCH26") (x64 "R_X86_64_PLT32") (t "R_AARCH64_JUMP26")))
+  (def- pool-witness-operand ((sig str) (x64 bool)) -> str (if x64 (cat sig "-0x4") sig))
+
+  ;; The pool has a C host import and its ABI witness. Every other relocation must be internal. Returns the number of
+  ;; witness relocations, or -1 for a relocation that is not allowed or no host call. An R_X86_64_NONE witness
+  ;; fails: LLD 18 ignores it, so an ABI mismatch would link.
+  (def- pool-reloc-witnesses ((lines (list str)) (host str) (sig str) (apple bool) (x64 bool) (saw-host bool) (wit i64)) -> i64
     (if (null lines)
-      saw-host
-      (let* ((line (s/trim (car lines))) (parts (s/split-ws line)))
-        (if (or (equal line "") (s/contains line "file format") (s/starts-with line "RELOCATION RECORDS")
-                (s/starts-with line "OFFSET"))
-          (pool-relocs-ok-p (cdr lines) host sig apple x64 saw-host)
-          (and (fx= (len parts) 3)
-               (let* ((op (nth 1 parts)) (sym (nth 2 parts))
-                      (host-call (cond
-                                   (apple (and (equal op "ARM64_RELOC_BRANCH26") (equal sym host)))
-                                   (x64 (and (equal op "R_X86_64_PLT32") (equal sym (cat host "-0x4"))))
-                                   (t (and (equal op "R_AARCH64_CALL26") (equal sym host))))))
-                 (and (or host-call
-                          (cond
-                            (apple (and (equal op "ARM64_RELOC_BRANCH26")
-                                        (or (equal sym sig) (s/starts-with sym "l_xa_")
-                                            (equal sym "_ampk_pool_stack_s"))))
-                            (x64 (and (equal op "R_X86_64_NONE") (equal sym sig)))
-                            (t (and (equal op "R_AARCH64_JUMP26") (equal sym sig)))))
-                      (pool-relocs-ok-p (cdr lines) host sig apple x64 (or saw-host host-call)))))))))
+      (if saw-host wit -1)
+      (let* ((line (s/trim (car lines)))
+             (parts (s/split-ws line)))
+        (cond
+          ((or (equal line "") (s/contains line "file format") (s/starts-with line "RELOCATION RECORDS")
+               (s/starts-with line "OFFSET"))
+           (pool-reloc-witnesses (cdr lines) host sig apple x64 saw-host wit))
+          ((not (fx= (len parts) 3)) -1)
+          (t
+           (let* ((op (nth 1 parts)) (sym (nth 2 parts))
+                  (witness (and (equal op (pool-witness-kind apple x64)) (equal sym (pool-witness-operand sig x64))))
+                  (host-call (cond
+                               (apple (and (equal op "ARM64_RELOC_BRANCH26") (equal sym host)))
+                               (x64 (and (equal op "R_X86_64_PLT32") (equal sym (cat host "-0x4"))))
+                               (t (and (equal op "R_AARCH64_CALL26") (equal sym host))))))
+             (if (or host-call witness
+                     (and apple (equal op "ARM64_RELOC_BRANCH26")
+                          (or (s/starts-with sym "l_xa_") (equal sym "_ampk_pool_stack_s"))))
+               (pool-reloc-witnesses (cdr lines) host sig apple x64 (or saw-host host-call) (if witness (fx+ wit 1) wit))
+               -1)))))))
 
   (def- pool-exports-ok-p ((lines (list str)) (apple bool)) -> bool
     (if (null lines)
@@ -920,10 +928,32 @@
                        (or (equal operand "") (equal (nth 2 words) operand)))))
         (pool-insn-count (cdr lines) ops operand (if hit (fx+ n 1) n)))))
 
-  ;; Require the pool's atomic stores and the target-specific loads, barriers or spin hint.
-  (def- audit-pool-code ((lod str) (obj str) (tgt str) (x64 bool)) -> i64 (!io !exec)
-    (let* ((dis (sh/exec-cmd (list lod "-d" "--no-show-raw-insn" obj) ""))
+  ;; The witness only makes the linker compare ABIs, so no code may reach it: each of its relocations in
+  ;; `llvm-objdump -d -r` must patch a direct jump right after a trap. Returns their number, or -1 for one
+  ;; elsewhere. `prev` and `last` are the two mnemonics before the line and `at-last` the address of `last`. Any other
+  ;; line than an instruction clears them, so a jump carries one relocation and a trap none.
+  (def- pool-code-witnesses ((lines (list str)) (kind str) (operand str) (x64 bool) (prev str) (last str) (at-last i64) (wit i64)) -> i64
+    (if (null lines) wit
+      (let* ((words (s/split-ws (car lines))) (addr (if (null words) "" (car words))) (n (fx- (len addr) 1)))
+        (if (not (and (fx> n 0) (s/ends-with addr ":") (hex-str-p addr 0 n) (fx>= (len words) 2)))
+          (pool-code-witnesses (cdr lines) kind operand x64 "" "" -1 wit)
+          (let ((off (parse-hex-u64 addr 0 n 0)) (op (nth 1 words)))
+            (cond
+              ((and (fx= (len words) 3) (equal op kind) (equal (nth 2 words) operand))
+               (if (and (equal prev (if x64 "ud2" "brk")) (equal last (if x64 "jmp" "b"))
+                        (fx= off (if x64 (fx+ at-last 1) at-last)))
+                 (pool-code-witnesses (cdr lines) kind operand x64 "" "" -1 (fx+ wit 1))
+                 -1))
+              ((or (s/starts-with op "R_") (s/starts-with op "ARM64_RELOC_"))
+               (pool-code-witnesses (cdr lines) kind operand x64 "" "" -1 wit))
+              (t (pool-code-witnesses (cdr lines) kind operand x64 last op off wit))))))))
+
+  ;; Require all `wit` ABI witnesses of the object in unreachable code, the pool's atomic stores and the
+  ;; target-specific loads, barriers or spin hint.
+  (def- audit-pool-code ((lod str) (obj str) (tgt str) (sig str) (apple bool) (x64 bool) (wit i64)) -> i64 (!io !exec)
+    (let* ((dis (sh/exec-cmd (list lod "-d" "-r" "--no-show-raw-insn" obj) ""))
            (lines (s/split-lines (at dis 1)))
+           (code-wit (pool-code-witnesses lines (pool-witness-kind apple x64) (pool-witness-operand sig x64) x64 "" "" -1 0))
            (stores (pool-insn-count lines (if x64 (list "xchg" "xchgl" "xchgq") (list "stlr")) "" 0))
            (pauses (if x64 (pool-insn-count lines (list "pause") "" 0) 0))
            (loads (if x64 0 (pool-insn-count lines (list "ldar") "" 0)))
@@ -934,6 +964,9 @@
       (cond
         ((not (fx= (at dis 0) 0))
          (print-err (cat "[FAIL] ampk_pool_s disassembly " tgt ": " (at dis 2))) 1)
+        ((not (and (fx> wit 0) (fx= code-wit wit)))
+         (print-err (cat "[FAIL] ampk_pool_s disassembly " tgt ": " (str code-wit) " of " (str wit)
+                         " ABI witnesses are jumps right after a trap (-1: one is not)")) 1)
         ((if x64 (or (fx< stores 4) (fx< pauses 1))
                  (or (fx< stores 5) (fx< loads 9) (fx< barriers 2)))
          (print-err (cat "[FAIL] ampk_pool_s disassembly " tgt ": expected " required ", found " found)) 1)
@@ -958,13 +991,14 @@
                 (rel (sh/exec-cmd (list (str lod) "-r" obj) ""))
                 (names (s/split-ws (at und 1)))
                 (defined (if apple (s/split-lines (s/trim (at defs 1)))
-                           (elf-global-lines (s/split-lines (at defs 1))))))
+                           (elf-global-lines (s/split-lines (at defs 1)))))
+                (wit (pool-reloc-witnesses (s/split-lines (at rel 1)) host sig apple x64 nil 0)))
            (if (and (fx= (at und 0) 0) (fx= (at defs 0) 0) (fx= (at rel 0) 0)
                     (fx= (len names) 2) (equal (nth 0 names) host) (equal (nth 1 names) sig)
                     (fx= (len defined) 12) (pool-exports-ok-p defined apple)
-                    (pool-relocs-ok-p (s/split-lines (at rel 1)) host sig apple x64 nil))
+                    (fx> wit 0))
              (progn (print (cat "[PASS] ampk_pool_s object symbols and relocations " tgt))
-                    (cons (fx+ (audit-pool-code lod obj tgt x64) (audit-pool-scalar lod obj tgt x64)) 0))
+                    (cons (fx+ (audit-pool-code lod obj tgt sig apple x64 wit) (audit-pool-scalar lod obj tgt x64)) 0))
              (progn (print-err (cat "[FAIL] ampk_pool_s object symbols or relocations " tgt)) (cons 1 0))))))))
 
   ;; The open, host and Metal objects, as (stem source quoted-def subsections). The
