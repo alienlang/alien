@@ -1,0 +1,121 @@
+;;; tests/web/fuzz_w7_adversarial_mods/w75_range.aln -- fuzz_w7_adversarial Wave 7.5 RFC 9110 Range and If-Range fuzzing (Section 8a) helper for tests/web/fuzz/fuzz_w7_adversarial_test.aln.
+
+(module fuzz_w7_adversarial_mods.w75_range
+  (export test-w75-range-fuzz)
+
+  (import web.types :as wt)
+  (import web.http_cond :as hc)
+  (import fuzz_w7_adversarial_mods.common :only (acc-chk rng-next rng-pick mutate-bytes))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Wave 7.5 RFC 9110 Range / HEAD Framing & RFC 8297 103 Early Hints Fuzzing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a deterministic hostile Range header string from PRNG state x.
+  (def- w75-hostile-range ((x i64)) -> str
+    (let* ((pool (vec "bytes=9223372036854775807-" "bytes=0-9223372036854775807" "bytes=-9223372036854775807"
+                      "bytes=576460752303423488-576460752303423489" "bytes=9999999999999999999-1"
+                      "bytes=-1-5" "bytes=0--1" "bytes=--5" "bytes=+0-1" "bytes=0-+1"
+                      "bytes=000-001" "bytes=0000000000000000000-1" "bytes=0-1, 2-3" "bytes=0-1,2-3,4-5"
+                      "ByTeS=0-1" "BYTES=2-4" "bYtEs=-3" "ByTeS=5-" "bytes= 0 - 1" "bytes=0-1\r\n"
+                      (cat "bytes=0-1" (bytes-byte 0)) "bytes=0-\t1" "bytes=5-4" "bytes=100-99"
+                      "bytes=-0" "bytes=0-0" "bytes=0-" "bytes=-" "bytes=" "items=0-5" ""
+                      "bytes=abc-def" "bytes=1-2-3" "bytes=0-100000000000000000" "  BYTES=0-9  "))
+           (x1 (rng-next x))
+           (mode (fxmod (fxshr x1 3) 4)))
+      (cond
+        ((fx= mode 0) (at pool (rng-pick x1 (len pool))))
+        ((fx= mode 1) (cat "bytes=" (str (rng-pick x1 25)) "-" (str (rng-pick (rng-next x1) 25))))
+        ((fx= mode 2) (cat "ByTeS=-" (str (rng-pick x1 30))))
+        (t (mutate-bytes (at pool (rng-pick x1 (len pool))) (rng-next x1))))))
+
+  ;; Build a deterministic hostile Content-Range header string from PRNG state x.
+  (def- w75-hostile-cr ((x i64)) -> str
+    (let* ((pool (vec "bytes 0-9/10" "BYTES 2-3/10" " ByTeS 4-4/5 " "bytes 0-10/10" "bytes 5-4/10"
+                      "bytes 0-9/9223372036854775807" "bytes -1-5/10" "bytes 0-5/-1" "items 0-9/10"
+                      "bytes */0" "BYTES */10" "Bytes */9223372036854775807" "bytes */-1" "bytes */"
+                      "bytes 0-1/*" "bytes */*" (cat "bytes 0-1/2" (bytes-byte 0)) "bytes 0-1/2\r\n" "" "bytes"))
+           (x1 (rng-next x))
+           (mode (fxmod (fxshr x1 4) 3)))
+      (cond
+        ((fx= mode 0) (at pool (rng-pick x1 (len pool))))
+        ((fx= mode 1) (cat "bytes " (str (rng-pick x1 20)) "-" (str (rng-pick (rng-next x1) 20))
+                           "/" (str (rng-pick (rng-next (rng-next x1)) 20))))
+        (t (mutate-bytes (at pool (rng-pick x1 (len pool))) (rng-next x1))))))
+
+  ;; Run n seeded hostile Range & Content-Range fuzz iterations enforcing bounds invariants on every accepted parse.
+  (def- w75-range-fuzz-loop ((i i64) (n i64) (x i64) (cnt i64)) -> i64
+    (if (fx>= i n)
+      cnt
+      (let* ((x1 (rng-next x))
+             (rh (w75-hostile-range x1))
+             (crh (w75-hostile-cr (rng-next x1)))
+             (totals (vec 0 1 2 5 10 64 1024))
+             (tot (at totals (rng-pick (rng-next x1) (len totals))))
+             (out (hc/range-select rh tot))
+             (range-ok (match out
+                         ((hc/RangeOk s e) (and (fx>= s 0) (fx<= s e) (fx< e tot) (fx<= (fx+ (fx- e s) 1) tot)))
+                         ((hc/RangeNotSatisfiable) t)
+                         ((hc/RangeNone) t)))
+             (cr-ok (let ((v (hc/content-range-parse crh)))
+                      (if (null v) t
+                        (and (fx>= (at v 0) 0) (fx<= (at v 0) (at v 1)) (fx< (at v 1) (at v 2))))))
+             (cu-ok (let ((u (hc/content-range-unsatisfied-parse crh)))
+                      (if (null u) t (fx>= u 0))))
+             (dup-ok (null (hc/range-field (list rh "bytes=0-1")))))
+        (w75-range-fuzz-loop (fx+ i 1) n x1
+          (acc-chk cnt "w75-range-cr-fuzz" (and range-ok cr-ok cu-ok dup-ok))))))
+
+  ;; Build a deterministic hostile If-Range header list and whether it must be permitted against current strong etag.
+  (def- w75-if-range-fuzz-loop ((i i64) (n i64) (x i64) (cnt i64)) -> i64
+    (if (fx>= i n)
+      cnt
+      (let* ((x1 (rng-next x))
+             (cur (cat "\"t" (str (rng-pick x1 99999)) "\""))
+             (other (cat "\"o" (str (rng-pick (rng-next x1) 99999)) "\""))
+             (mode (fxmod i 8))
+             (ok (cond
+                   ((fx= mode 0) (hc/if-range-permits-p nil cur))
+                   ((fx= mode 1) (hc/if-range-permits-p (list cur) cur))
+                   ((fx= mode 2) (not (hc/if-range-permits-p (list (cat "W/" cur)) cur)))
+                   ((fx= mode 3) (not (hc/if-range-permits-p (list (if (equal other cur) "\"diff\"" other)) cur)))
+                   ((fx= mode 4) (not (hc/if-range-permits-p (list cur cur) cur)))
+                   ((fx= mode 5) (not (hc/if-range-permits-p (list "Wed, 21 Oct 2015 07:28:00 GMT") cur)))
+                   ((fx= mode 6) (not (hc/if-range-permits-p (list (cat cur "\r\nx: 1")) cur)))
+                   (t (let ((mut (mutate-bytes cur (rng-next x1))))
+                        (or (not (hc/if-range-permits-p (list mut) cur))
+                            (equal (wt/trim-ows mut) cur)))))))
+        (w75-if-range-fuzz-loop (fx+ i 1) n x1 (acc-chk cnt "w75-if-range-fuzz" ok)))))
+
+  ;; Test Wave 7.5 deterministic Range/If-Range edge matrix plus 550 seeded hostile Range/Content-Range & 160 If-Range vectors.
+  (def test-w75-range-fuzz ((cnt i64)) -> i64
+    (let* ((etag "\"abc123\"")
+           (c1 (acc-chk cnt "w75-range: total=0 suffix>0 -> RangeNone"
+                 (match (hc/range-select "bytes=-5" 0) ((hc/RangeNone) t) (_ nil))))
+           (c2 (acc-chk c1 "w75-range: total=0 suffix=0 -> RangeNotSatisfiable"
+                 (match (hc/range-select "bytes=-0" 0) ((hc/RangeNotSatisfiable) t) (_ nil))))
+           (c3 (acc-chk c2 "w75-range: total=0 from=0 -> RangeNotSatisfiable"
+                 (match (hc/range-select "bytes=0-" 0) ((hc/RangeNotSatisfiable) t) (_ nil))))
+           (c4 (acc-chk c3 "w75-range: total=0 bounds=0-0 -> RangeNotSatisfiable"
+                 (match (hc/range-select "bytes=0-0" 0) ((hc/RangeNotSatisfiable) t) (_ nil))))
+           (c5 (acc-chk c4 "w75-range: mixed-case ByTeS accepted"
+                 (match (hc/range-select "ByTeS=1-3" 10) ((hc/RangeOk 1 3) t) (_ nil))))
+           (c6 (acc-chk c5 "w75-range: duplicate Range lines ignored"
+                 (and (null (hc/range-field (list "bytes=0-1" "bytes=2-3")))
+                      (null (hc/range-field (list "bytes=0-1" "bytes=2-3" "bytes=4-5"))))))
+           (c7 (acc-chk c6 "w75-if-range: weak/date/malformed/repeated/mismatch all rejected"
+                 (and (hc/if-range-permits-p nil etag)
+                      (hc/if-range-permits-p (list etag) etag)
+                      (not (hc/if-range-permits-p (list (cat "W/" etag)) etag))
+                      (not (hc/if-range-permits-p (list "\"other\"") etag))
+                      (not (hc/if-range-permits-p (list "Wed, 21 Oct 2015 07:28:00 GMT") etag))
+                      (not (hc/if-range-permits-p (list "not-an-etag") etag))
+                      (not (hc/if-range-permits-p (list etag etag) etag)))))
+           (c8 (acc-chk c7 "w75-range: huge i64 overflow strings safely rejected"
+                 (and (null (hc/range-spec-parse "bytes=9223372036854775807-9223372036854775807"))
+                      (null (hc/range-spec-parse "bytes=-9223372036854775807"))
+                      (null (hc/range-spec-parse "bytes=9999999999999999999-"))
+                      (null (hc/range-spec-parse "bytes=0000000000000000000-1"))))))
+      (w75-if-range-fuzz-loop 0 160 757599887766 (w75-range-fuzz-loop 0 550 757511223344 c8))))
+
+)

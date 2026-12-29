@@ -1,0 +1,158 @@
+;;; tests/web/fuzz_w7_adversarial_mods/acr_chaos.aln -- fuzz_w7_adversarial live ACR cache and ratelimit chaos (Section 7) helper for tests/web/fuzz/fuzz_w7_adversarial_test.aln.
+
+(module fuzz_w7_adversarial_mods.acr_chaos
+  (export test-acr-cache-chaos test-acr-rl-chaos)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
+  (import compress_bytes :as cb)
+  (import web.cache_core :as cc)
+  (import web.cache :as wc)
+  (import web.ratelimit_core :as rlc)
+  (import web.ratelimit :as wrl)
+  (import fuzz_w7_adversarial_mods.common :only (acc-chk sleep-ms salt32))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Live ACR Cache & RateLimit Chaos
+  ;; ---------------------------------------------------------------------------
+
+  ;; Spawn n concurrent workers hammering cache put/get/del/purge against a small 2-slot gate.
+  (def- spawn-cache-storm ((h wc/CacheHandle) (n i64) (parent (pid i64))) -> bool (!io !actors !try)
+    (if (fx<= n 0)
+      t
+      (let ((wid n))
+        (spawn
+          (lambda () -> bool
+            (let ((ok (cache-worker-loop h wid 0 25)))
+              (send parent (if ok 1 0))
+              t))
+          nil)
+        (spawn-cache-storm h (fx- n 1) parent))))
+
+  ;; Perform m cache ops from one concurrent chaos worker, including occasional oversized values/keys.
+  (def- cache-worker-loop ((h wc/CacheHandle) (wid i64) (i i64) (m i64)) -> bool (!io !actors !try)
+    (if (fx>= i m)
+      t
+      (let* ((k (cc/make-cachekey "t" "ns" (cat "w" (str wid) "-" (str (fxmod i 5)))))
+             (ok (cond
+                   ((fx= (fxmod i 7) 0)
+                    (match (wc/cache-put! h (cc/make-cachekey "t" "ns" (cb/repeat-byte 65 80)) "x" 5000 nil)
+                      ((wc/CachePutDone (cc/CachePutBadKey)) t) ((wc/CachePutUnavailable) t) (_ nil)))
+                   ((fx= (fxmod i 5) 0)
+                    (match (wc/cache-put! h k (cb/repeat-byte 66 513) 5000 nil)
+                      ((wc/CachePutDone (cc/CachePutTooLarge)) t) ((wc/CachePutUnavailable) t) (_ nil)))
+                   ((fx= (fxmod i 3) 0)
+                    (match (wc/cache-get! h k)
+                      ((wc/CacheGetHit _) t) ((wc/CacheGetMiss) t) ((wc/CacheUnavailable) t)))
+                   (t
+                    (match (wc/cache-put! h k (cat "val-" (str i)) 5000 nil)
+                      ((wc/CachePutDone _) t) ((wc/CachePutUnavailable) t))))))
+        (if ok (cache-worker-loop h wid (fx+ i 1) m) nil))))
+
+  ;; Collect n worker completion signals with a bounded 5 s timeout.
+  (def- collect-workers ((n i64) (ok-cnt i64)) -> i64 !actors
+    (if (fx<= n 0)
+      ok-cnt
+      (recv-match
+        (v (collect-workers (fx- n 1) (fx+ ok-cnt v)))
+        ((:after 5000) ok-cnt))))
+
+  ;; Look up integer stat value from a gate stats alist.
+  (def- stat-get ((kvs (list (pair sym i64))) (k sym)) -> i64
+    (cond ((null kvs) -1) ((eq (car (car kvs)) k) (cdr (car kvs))) (t (stat-get (cdr kvs) k))))
+
+  ;; Exercise live ACR cache chaos: slot saturation, killed callers mid-flight, shard kill, clean stop.
+  (def test-acr-cache-chaos ((cnt i64)) -> i64 (!io !actors !fs-ro !try)
+    (let* ((cfg (cc/make-cachecfg 128 65536 512 64 20 32 5000 60000 128))
+           (sh (wc/make-cacheshellcfg 2 80 131072 nil 1000 256))
+           (h (match (wc/cache-start cfg sh 2 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+           ((me (pid i64)) (self)))
+      ;; 1. Slot saturation: 12 concurrent workers x 25 ops over 2 slots
+      (spawn-cache-storm h 12 me)
+      (let* ((w-ok (collect-workers 12 0))
+             ;; 2. Killed callers mid-flight: stall shard 0 briefly, spawn 4 callers, kill them mid-flight
+             (_stall (wc/cache-test-stall-shard! h 0 40))
+             (p1 (spawn (lambda () -> bool (wc/cache-get! h (cc/make-cachekey "t" "ns" "kill1")) t) nil))
+             (p2 (spawn (lambda () -> bool (wc/cache-get! h (cc/make-cachekey "t" "ns" "kill2")) t) nil))
+             (_s1 (sleep-ms 5))
+             (_k1 (sup/exit-actor p1 'kill))
+             (_k2 (sup/exit-actor p2 'kill))
+             (_s2 (sleep-ms 120))
+             ;; After stall & killed callers, normal put/get must work and all slots must recycle!
+             (k-live (cc/make-cachekey "t" "ns" "after-chaos"))
+             (p-ok (match (wc/cache-put! h k-live "survived" 5000 nil)
+                     ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+             (g-ok (match (wc/cache-get! h k-live)
+                     ((wc/CacheGetHit v) (equal v "survived")) (_ nil)))
+             (_s-settle (sleep-ms 30))
+             (gs (match (wc/cache-test-gate-stats h) ((res/Ok kvs) kvs) ((res/Err e) (error e))))
+             (free-slots (stat-get gs 'free-pool))
+             (active-binds (stat-get gs 'active-binds))
+             ;; 3. Kill shard 0 under load: handle must fail closed without hanging, then cache-stop cleans up!
+             (_ks (wc/cache-test-kill-shard! h 0))
+             (_s3 (sleep-ms 40))
+             (post-kill-ok (match (wc/cache-put! h k-live "after-kill" 5000 nil)
+                             ((wc/CachePutDone _) t) ((wc/CachePutUnavailable) t)))
+             (stopped (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000)))
+             (c1 (acc-chk cnt "cache chaos: 12 concurrent workers all completed" (fx= w-ok 12)))
+             (c2 (acc-chk c1 "cache chaos: put works after killed callers" p-ok))
+             (c3 (acc-chk c2 "cache chaos: get works after killed callers" g-ok))
+             (c4 (acc-chk c3 "cache chaos: all 2 slots recycled to free-pool with 0 active binds"
+                   (and (fx= free-slots 2) (fx= active-binds 0))))
+             (c5 (acc-chk c4 "cache chaos: shard kill bounded fail-closed" post-kill-ok))
+             (c6 (acc-chk c5 "cache chaos: clean cache-stop after shard kill" stopped)))
+        c6)))
+
+  ;; Exercise live ACR rate-limiter chaos: slot saturation, shard kill fail-closed, and clean rl-stop.
+  (def test-acr-rl-chaos ((cnt i64)) -> i64 (!io !actors !fs-ro !try)
+    (let* ((tcfg (rlc/make-ratetablecfg 50 16 8 8 (salt32)))
+           (pols (list (rlc/make-ratepolicy "net" 10 1000 5 1 32)
+                       (rlc/make-ratepolicy "princ" 10 1000 5 1 32)))
+           (ps (match (rlc/rate-policies-validate pols tcfg) ((res/Ok x) x) ((res/Err e) (error e))))
+           (kcfg (rlc/rate-key-cfg-default))
+           (kp (match (rlc/rate-key-cfg-validate kcfg) ((res/Ok x) x) ((res/Err e) (error e))))
+           (plan (match (wrl/rl-stages-plan pols tcfg kcfg (list (wrl/make-rateroute "/api" "net" "net"))
+                          (list (wrl/make-rateroute "/api" "princ" "princ")))
+                   ((res/Ok x) x) ((res/Err e) (error e))))
+           (h (match (wrl/rl-start plan 2 2 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+           (pid-n (match (rlc/rate-policy-id ps "net") ((res/Ok x) x) ((res/Err _) (error "pid-n"))))
+           (rk (match (rlc/rate-key-derive kp (rlc/make-ratesubject "" "" nil "198.51.100.7:1234" "" nil) pid-n)
+                 ((res/Ok x) x) ((res/Err _) (error "rk"))))
+           ((me (pid i64)) (self)))
+      ;; 8 concurrent callers hammering 2 slots
+      (spawn-rl-storm h rk 8 me)
+      (let* ((w-ok (collect-workers 8 0))
+             ;; Kill shard 0 and shard 1 -> must return RateUnavailable cleanly without hanging
+             (_k0 (wrl/rl-test-kill-shard! h 0))
+             (_k1 (wrl/rl-test-kill-shard! h 1))
+             (_s1 (sleep-ms 40))
+             (unavail (match (wrl/rl-check! h (wrl/RlStageNetwork) rk) ((wrl/RateUnavailable) t) (_ nil)))
+             (stopped (wrl/rl-stop h (fx+ (net/acr-monotonic-ns) 2000000000)))
+             (c1 (acc-chk cnt "rl chaos: 8 concurrent workers completed" (fx= w-ok 8)))
+             (c2 (acc-chk c1 "rl chaos: dead shards fail closed RateUnavailable" unavail))
+             (c3 (acc-chk c2 "rl chaos: clean rl-stop after shard kills" stopped)))
+        c3)))
+
+  ;; Spawn n concurrent workers issuing rl-check! calls.
+  (def- spawn-rl-storm ((h wrl/RateLimitHandle) (rk rlc/RateKey) (n i64) (parent (pid i64))) -> bool (!io !actors !try)
+    (if (fx<= n 0)
+      t
+      (progn
+        (spawn
+          (lambda () -> bool
+            (let ((ok (rl-worker-loop h rk 0 15)))
+              (send parent (if ok 1 0))
+              t))
+          nil)
+        (spawn-rl-storm h rk (fx- n 1) parent))))
+
+  ;; Run m rl-check! calls from one chaos worker.
+  (def- rl-worker-loop ((h wrl/RateLimitHandle) (rk rlc/RateKey) (i i64) (m i64)) -> bool (!io !actors !try)
+    (if (fx>= i m)
+      t
+      (let ((ok (match (wrl/rl-check! h (wrl/RlStageNetwork) rk)
+                  ((wrl/RateOk _ _) t) ((wrl/RateUnavailable) t))))
+        (if ok (rl-worker-loop h rk (fx+ i 1) m) nil))))
+
+)

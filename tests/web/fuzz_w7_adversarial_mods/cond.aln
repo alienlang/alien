@@ -1,0 +1,168 @@
+;;; tests/web/fuzz_w7_adversarial_mods/cond.aln -- fuzz_w7_adversarial hostile conditional HTTP, Vary and ETag fuzzing (Section 3) helper for tests/web/fuzz/fuzz_w7_adversarial_test.aln.
+
+(module fuzz_w7_adversarial_mods.cond
+  (export run-section-3)
+
+  (import compress_bytes :as cb)
+  (import web.http_cond :as hc)
+  (import fuzz_w7_adversarial_mods.common :only (acc-chk rng-next rng-pick))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Hostile Conditional HTTP, Vary & ETag Fuzzing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a comma-separated list of n distinct valid ETags.
+  (def- make-n-etags ((n i64) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* (((sb1 !strbuf) (if (fx= i 0) sb (strbuf-push-str! sb ", ")))
+             ((sb2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb1 "\"t") (str i)) "\"")))
+        (make-n-etags n (fx+ i 1) sb2))))
+
+  ;; Verify If-Match/If-None-Match edge cases, ETag syntax, and Vary: * merging.
+  (def- test-cond-etag-vary ((cnt i64)) -> i64
+    (let* ((t64 (make-n-etags 64 0 (strbuf-new 512)))
+           (t65 (make-n-etags 65 0 (strbuf-new 512)))
+           (tag-comma "\"a,b,c\"")
+           (tag-bs "\"a\\b\"")
+           (tag-obs (cat "\"" (bytes-byte 128) (bytes-byte 255) "!\""))
+           (tag-ctl (cat "\"a" (bytes-byte 1) "b\""))
+           (tag-nul (cat "\"a" (bytes-byte 0) "b\""))
+           (tag-del (cat "\"a" (bytes-byte 127) "b\""))
+           (tag-sp "\"a b\"")
+           (tag-q "\"a\"b\"")
+           (b4096 (cat "\"" (cb/repeat-byte 97 4094) "\""))
+           (b4097 (cat "\"" (cb/repeat-byte 97 4095) "\""))
+           (v1 (hc/vary-merge (list (cons "Vary" "Accept-Encoding, Origin") (cons "vary" "*, Accept-Language"))
+                              (list "Accept-Encoding")))
+           (v2 (hc/vary-merge (list (cons "Vary" "Origin")) (list "*")))
+           (v3 (hc/vary-merge (list (cons "Vary" "Origin, origin, ACCEPT-ENCODING")) (list "Accept-Encoding")))
+           (c1 (acc-chk cnt "etag embedded comma parsed" (match (hc/if-list-parse (list (cat tag-comma ", W/\"x,y\"")))
+                 ((hc/IfTags xs) (and (fx= (len xs) 2) (equal (hc/etagtag-opaque (car xs)) "a,b,c")
+                                      (hc/etagtag-weak (cadr xs)) (equal (hc/etagtag-opaque (cadr xs)) "x,y")))
+                 (_ nil))))
+           (c2 (acc-chk c1 "etag backslash is legal etagc" (not (null (hc/etag-parse tag-bs)))))
+           (c3 (acc-chk c2 "etag obs-text + 0x21 legal" (not (null (hc/etag-parse tag-obs)))))
+           (c4 (acc-chk c3 "etag CTL rejected" (null (hc/etag-parse tag-ctl))))
+           (c5 (acc-chk c4 "etag NUL rejected" (null (hc/etag-parse tag-nul))))
+           (c6 (acc-chk c5 "etag DEL 0x7F rejected" (null (hc/etag-parse tag-del))))
+           (c7 (acc-chk c6 "etag space rejected" (null (hc/etag-parse tag-sp))))
+           (c8 (acc-chk c7 "etag embedded quote rejected" (null (hc/etag-parse tag-q))))
+           (c9 (acc-chk c8 "etag lowercase w/ rejected" (null (hc/etag-parse "w/\"a\""))))
+           (c10 (acc-chk c9 "etag W/* rejected" (match (hc/if-list-parse (list "W/*")) ((hc/IfMalformed) t) (_ nil))))
+           (c11 (acc-chk c10 "If-Match *, \"a\" rejected" (match (hc/if-list-parse (list "*, \"a\"")) ((hc/IfMalformed) t) (_ nil))))
+           (c12 (acc-chk c11 "If-Match \"\" + * rejected" (match (hc/if-list-parse (list "" "*")) ((hc/IfMalformed) t) (_ nil))))
+           (c13 (acc-chk c12 "If-Match 64 tags accepted" (match (hc/if-list-parse (list t64)) ((hc/IfTags xs) (fx= (len xs) 64)) (_ nil))))
+           (c14 (acc-chk c13 "If-Match 65 tags rejected" (match (hc/if-list-parse (list t65)) ((hc/IfMalformed) t) (_ nil))))
+           (c15 (acc-chk c14 "If-Match 4096B accepted" (match (hc/if-list-parse (list b4096)) ((hc/IfTags _) t) (_ nil))))
+           (c16 (acc-chk c15 "If-Match 4097B rejected" (match (hc/if-list-parse (list b4097)) ((hc/IfMalformed) t) (_ nil))))
+           (c17 (acc-chk c16 "If-Match multi-line folding"
+                  (match (hc/if-list-parse (list "\"a\"" "W/\"b\""))
+                    ((hc/IfTags xs) (fx= (len xs) 2)) (_ nil))))
+           (c18 (acc-chk c17 "Vary * subsumes existing" (equal (hc/header-values v1 "vary") (list "*"))))
+           (c19 (acc-chk c18 "Vary add * subsumes" (equal (hc/header-values v2 "vary") (list "*"))))
+           (c20 (acc-chk c19 "Vary dedup idempotent" (equal (hc/vary-merge v3 (list "origin")) v3))))
+      c20))
+
+  ;; Exhaustively verify cond-write-plan across methods, TableIdentity, If-Match, If-None-Match, and CondObserved.
+  (def- test-cond-write-plan-matrix ((cnt i64)) -> i64
+    (let* ((ta (hc/make-etagtag nil "v1"))
+           (tw (hc/make-etagtag t "v1"))
+           (tb (hc/make-etagtag nil "v2"))
+           (methods (vec "PUT" "PATCH" "DELETE" "POST" "GET" "HEAD"))
+           (idents (vec (hc/TableSeqPk) (hc/TableCallerPk 3)))
+           (ims (vec (hc/IfAbsent) (hc/IfStar) (hc/IfTags (list ta)) (hc/IfTags (list tw)) (hc/IfTags (list tb)) (hc/IfMalformed)))
+           (inms (vec (hc/IfAbsent) (hc/IfStar) (hc/IfTags (list ta)) (hc/IfTags (list tb)) (hc/IfMalformed)))
+           (obss (vec (hc/CondObsAbsent) (hc/CondObsRow 5 ta) (hc/CondObsRow 5 tw) (hc/CondObsRow 5 nil))))
+      (cwp-loop-m methods idents ims inms obss 0 cnt)))
+
+  ;; Outer loop over methods for cond-write-plan state matrix.
+  (def- cwp-loop-m ((ms (vec str)) (ids (vec hc/TableIdentity)) (ims (vec hc/IfList))
+                    (inms (vec hc/IfList)) (obss (vec hc/CondObserved)) (mi i64) (cnt i64)) -> i64
+    (if (fx>= mi (len ms)) cnt
+      (cwp-loop-m ms ids ims inms obss (fx+ mi 1)
+        (cwp-loop-id (at ms mi) ids ims inms obss 0 cnt))))
+
+  ;; Loop over TableIdentity variants for cond-write-plan state matrix.
+  (def- cwp-loop-id ((m str) (ids (vec hc/TableIdentity)) (ims (vec hc/IfList))
+                     (inms (vec hc/IfList)) (obss (vec hc/CondObserved)) (ii i64) (cnt i64)) -> i64
+    (if (fx>= ii (len ids)) cnt
+      (cwp-loop-id m ids ims inms obss (fx+ ii 1)
+        (cwp-loop-im m (at ids ii) ims inms obss 0 cnt))))
+
+  ;; Loop over If-Match variants for cond-write-plan state matrix.
+  (def- cwp-loop-im ((m str) (id hc/TableIdentity) (ims (vec hc/IfList))
+                     (inms (vec hc/IfList)) (obss (vec hc/CondObserved)) (imi i64) (cnt i64)) -> i64
+    (if (fx>= imi (len ims)) cnt
+      (cwp-loop-im m id ims inms obss (fx+ imi 1)
+        (cwp-loop-inm m id (at ims imi) inms obss 0 cnt))))
+
+  ;; Loop over If-None-Match variants for cond-write-plan state matrix.
+  (def- cwp-loop-inm ((m str) (id hc/TableIdentity) (im hc/IfList)
+                      (inms (vec hc/IfList)) (obss (vec hc/CondObserved)) (inmi i64) (cnt i64)) -> i64
+    (if (fx>= inmi (len inms)) cnt
+      (cwp-loop-inm m id im inms obss (fx+ inmi 1)
+        (cwp-loop-obs m id im (at inms inmi) obss 0 cnt))))
+
+  ;; Check exact cond-write-plan invariants on each combination.
+  (def- cwp-loop-obs ((m str) (id hc/TableIdentity) (im hc/IfList) (inm hc/IfList)
+                      (obss (vec hc/CondObserved)) (oi i64) (cnt i64)) -> i64
+    (if (fx>= oi (len obss)) cnt
+      (let* ((obs (at obss oi))
+             (plan (hc/cond-write-plan m id im inm obs))
+             (safe (or (equal m "GET") (equal m "HEAD")))
+             (seq-p (match id ((hc/TableSeqPk) t) (_ nil)))
+             (abs-p (match obs ((hc/CondObsAbsent) t) (_ nil)))
+             (im-bad (match im ((hc/IfMalformed) t) (_ nil)))
+             (inm-bad (match inm ((hc/IfMalformed) t) (_ nil)))
+             (no-cond (and (match im ((hc/IfAbsent) t) (_ nil)) (match inm ((hc/IfAbsent) t) (_ nil))))
+             (ok (cond
+                   (im-bad (match plan ((hc/PlanReject 412) t) (_ nil)))
+                   ((and (not safe) inm-bad) (match plan ((hc/PlanReject 400) t) (_ nil)))
+                   (t (match plan
+                        ((hc/PlanReject st) (or (fx= st 412) (fx= st 404) (fx= st 400) (and safe (fx= st 304))))
+                        ((hc/PlanWrite pin)
+                         (cond
+                           ((and seq-p abs-p) nil)
+                           (no-cond (match pin ((hc/PinNone) t) (_ nil)))
+                           (abs-p (match pin ((hc/PinAbsent) t) (_ nil)))
+                           (seq-p (match pin ((hc/PinRowVersion 5) t) (_ nil)))
+                           (t (match pin ((hc/PinRowTag "\"v1\"") t) (_ nil))))))))))
+        (cwp-loop-obs m id im inm obss (fx+ oi 1) (acc-chk cnt "cond-write-plan-matrix" ok)))))
+
+  ;; Seeded 500-vector ETag & If-list round-trip / malformed parser fuzzing.
+  (def- fuzz-etag-loop ((i i64) (x i64) (cnt i64)) -> i64
+    (if (fx>= i 500)
+      cnt
+      (let* ((x1 (rng-next x))
+             (weak (fx= (fxand x1 1) 1))
+             (alpha "!#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~")
+             (x2 (rng-next x1))
+             (n (fx+ 1 (rng-pick x2 16)))
+             (op (build-etag-opaque x2 n alpha (strbuf-new 24)))
+             (wire (cat (if weak "W/\"" "\"") op "\""))
+             (parsed (hc/etag-parse wire))
+             (ok1 (and (not (null parsed))
+                       (eq (hc/etagtag-weak parsed) weak)
+                       (equal (hc/etagtag-opaque parsed) op)
+                       (equal (hc/etag-render parsed) wire)))
+             (ok2 (and (not (null parsed))
+                    (match (hc/if-list-parse (list wire))
+                      ((hc/IfTags xs) (and (fx= (len xs) 1) (hc/etag-weak-eq (car xs) parsed)))
+                      (_ nil)))))
+        (fuzz-etag-loop (fx+ i 1) (rng-next x2) (acc-chk (acc-chk cnt "etag-rt" ok1) "if-list-rt" ok2)))))
+
+  ;; Build a random legal RFC 9110 etagc opaque string of length n.
+  (def- build-etag-opaque ((x i64) (n i64) (alpha str) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (let ((x1 (rng-next x)))
+        (build-etag-opaque x1 (fx- n 1) alpha (strbuf-push-byte! sb (byte alpha (rng-pick x1 (len alpha))))))))
+
+  ;; Run Section 3: conditional HTTP, Vary & ETag fuzzing.
+  (def run-section-3 () -> i64
+    (->> (test-cond-etag-vary 0)
+      test-cond-write-plan-matrix
+      (fuzz-etag-loop 0 314159265)))
+
+)

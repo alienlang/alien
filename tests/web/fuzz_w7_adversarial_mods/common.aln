@@ -1,0 +1,113 @@
+;;; tests/web/fuzz_w7_adversarial_mods/common.aln -- fuzz_w7_adversarial deterministic PRNG, check accounting and shared request helpers helper for tests/web/fuzz/fuzz_w7_adversarial_test.aln.
+
+(module fuzz_w7_adversarial_mods.common
+  (export acc-chk rng-next rng-pick sleep-ms salt32 mk-req mk-req-full must-dec-plan must-cmp-plan dec-reject-p zstd-rle-frame zstd-huge-fcs-frame mutate-bytes)
+
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.http_cond :as hc)
+  (import web.compress_core :as cmpc)
+  (import web.compress_req :as cmpr)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 0. Deterministic PRNG, Check Accounting & Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Abort immediately with probe label if invariant fails; returns 1 counted check.
+  (def- chk ((label str) (ok bool)) -> i64
+    (if ok 1 (error (cat "FAIL: " label))))
+
+  ;; Accumulate a single boolean check into a running check count.
+  (def acc-chk ((n i64) (label str) (ok bool)) -> i64
+    (if ok (fx+ n 1) (error (cat "FAIL: " label))))
+
+  ;; Deterministic xorshift64 kept in positive 48-bit fixnum range.
+  (def rng-next ((x i64)) -> i64
+    (let* ((a (fxand (fxxor x (fxshl x 13)) 281474976710655))
+           (b (fxxor a (fxshr a 7)))
+           (c (fxand (fxxor b (fxshl b 17)) 281474976710655)))
+      (if (fx= c 0) 918273645564738 c)))
+
+  ;; Uniform index in 0..m-1 from PRNG state.
+  (def rng-pick ((x i64) (m i64)) -> i64
+    (fxmod (fxshr x 5) m))
+
+  ;; Sleep ms milliseconds cooperatively.
+  (def sleep-ms ((ms i64)) -> bool !actors
+    (recv-match ((:after ms) t)))
+
+  ;; Fixed 32-byte test key salt.
+  (def salt32 () -> str "w7-adversarial-fuzz-salt-32bytes")
+
+  ;; Construct a synthetic WebReq with given method, path, headers, and body.
+  (def mk-req ((m str) (p str) (hs (list (pair str str))) (body wt/ReqBody)) -> wt/WebReq
+    (wt/make-webreq (wt/ProtoH1) m p "" "example.test" hs #() body "127.0.0.1:44444" "" 0 "w7-fuzz"))
+
+  ;; Construct a synthetic WebReq with full custom query, authority, peer, TLS cert, and headers.
+  (def mk-req-full ((proto wt/WebProto) (m str) (p str) (q str) (auth str) (hs (list (pair str str)))
+                     (peer str) (cert str)) -> wt/WebReq
+    (wt/make-webreq proto m p q auth hs #() (wt/ReqEmpty) peer cert 0 "w7-fuzz"))
+
+  ;; Extract first matching response header value case-insensitively.
+  (def- hdr1 ((r wt/WebResp) (k str)) -> (? str)
+    (let ((xs (hc/header-values (wt/webresp-headers r) k))) (if (null xs) nil (car xs))))
+
+  ;; Unwrap validated ReqDecodePlan or abort.
+  (def must-dec-plan ((cfg cmpr/ReqDecodeCfg)) -> cmpr/ReqDecodePlan
+    (match (cmpr/req-decode-cfg-validate cfg) ((res/Ok p) p) ((res/Err e) (error e))))
+
+  ;; Unwrap validated CompressPlan or abort.
+  (def must-cmp-plan ((cfg cmpc/CompressCfg)) -> cmpc/CompressPlan
+    (match (cmpc/compress-cfg-validate cfg) ((res/Ok p) p) ((res/Err e) (error e))))
+
+  ;; True iff ReqDecodeOutcome rejected with expected HTTP status and error kind tag.
+  (def dec-reject-p ((out cmpr/ReqDecodeOutcome) (st i64) (kind sym)) -> bool
+    (match out
+      ((cmpr/ReqDecodeReject s e _)
+       (and (fx= s st)
+            (match e
+              ((cmpr/DecodeInputTooLarge) (eq kind 'input))
+              ((cmpr/DecodeOutputLimit) (eq kind 'output))
+              ((cmpr/DecodeWorkBudget) (eq kind 'work))
+              ((cmpr/DecodeCorrupt) (eq kind 'corrupt))
+              ((cmpr/DecodeTrailing) (eq kind 'trailing))
+              ((cmpr/DecodeUnsupported _) (eq kind 'unsupported)))))
+      (_ nil)))
+
+  ;; Build a zstd RLE frame producing n copies of byte b, optionally with single-segment FCS.
+  (def zstd-rle-frame ((b i64) (n i64) (single-seg bool)) -> str
+    (let* ((fhd (if single-seg (if (fx< n 256) 32 160) 0))
+           (hdr (cond
+                  ((not single-seg) (cat (bytes-u32 4247762216) (bytes-byte 0) (bytes-byte 32)))
+                  ((fx< n 256) (cat (bytes-u32 4247762216) (bytes-byte 32) (bytes-byte n)))
+                  (t (cat (bytes-u32 4247762216) (bytes-byte 160) (bytes-u32 n)))))
+           ;; Block header: last=1 (bit 0), kind=1 RLE (bits 1..2 -> 2), size=n (bits 3..23)
+           (bh (fxor 3 (fxshl n 3))))
+      (cat hdr (sub (bytes-u32 bh) 0 3) (bytes-byte b))))
+
+  ;; Build a single-segment zstd frame with an 8-byte FCS claiming huge-size bytes.
+  (def zstd-huge-fcs-frame ((fcs-lo i64) (fcs-hi i64)) -> str
+    ;; FHD = 0xE0: size-code=3 (8-byte FCS), single-segment=1 (bit 5), checksum=0, dict=0
+    (cat (bytes-u32 4247762216) (bytes-byte 224) (bytes-u32 fcs-lo) (bytes-u32 fcs-hi)
+         (sub (bytes-u32 3) 0 3) (bytes-byte 0)))
+
+  ;; Flip one bit, truncate, insert trailing junk, or overwrite a byte in s from seed x.
+  (def mutate-bytes ((s str) (x i64)) -> str
+    (let* ((n (len s))
+           (pos (if (fx= n 0) 0 (rng-pick x n)))
+           (x1 (rng-next x))
+           (bit (fxshl 1 (fxand (fxshr x1 7) 7)))
+           (mode (fxmod (fxshr x1 12) 5)))
+      (cond
+        ((fx= n 0) (bytes-byte (fxand x1 255)))
+        ((fx= mode 0) (sub s 0 pos))
+        ((fx= mode 1) (cat (sub s 0 pos) (bytes-byte (fxxor (byte s pos) bit)) (sub s (fx+ pos 1) n)))
+        ((fx= mode 2) (cat s (bytes-byte (fxand x1 255))))
+        ((fx= mode 3) (cat (sub s 0 pos) (bytes-byte (fxand (fxshr x1 3) 255)) (sub s (fx+ pos 1) n)))
+        (t
+         (let* ((pos2 (rng-pick (rng-next x1) n))
+                (s1 (cat (sub s 0 pos) (bytes-byte (fxxor (byte s pos) bit)) (sub s (fx+ pos 1) n))))
+           (cat (sub s1 0 pos2) (bytes-byte (fxxor (byte s1 pos2) (fxshl 1 (fxand x1 7))))
+                (sub s1 (fx+ pos2 1) n)))))))
+
+)
