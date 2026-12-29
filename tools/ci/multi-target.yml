@@ -46,7 +46,8 @@
 #                             Suites that run extra Lean checks when `lean` is on PATH (`test-game`, `test-quick`, `test-web`
 #                             and others) must stay off shard 12. In a shard, checks that read the state of the checkout run
 #                             before the targets that build into it.
-#   linux-acr                 6 parallel matrix shards (`--shard 0/6 .. 5/6`) of the x86-64 ACR suite + compile perf.
+#   linux-acr                 6 parallel matrix shards (`--shard 0/6 .. 5/6`) of the x86-64 ACR suite, three units at a
+#                             time, then its load-sensitive units one by one, + compile perf on shard 0.
 #   linux-acr-a64             3 parallel matrix shards (`--shard 0/3 .. 2/3`) of the AArch64 ACR QEMU suite, three units at
 #                             a time, then its timing-sensitive units one by one.
 #   linux-aarch64             native `ubuntu-24.04-arm`: static ELFs (stock + ACR), C99/C++ `--lib` link, and native
@@ -1220,9 +1221,9 @@ jobs:
           set -eu
           export PATH="$PWD/build:$PATH"
           if [ "${{ matrix.shard }}" = "0" ]; then
-            make test-acr ACR_RUN_PERF=1 ACR_STRICT_FLAG="--strict-stages --shard ${{ matrix.shard }}/6"
+            make test-acr ACR_RUN_PERF=1 ACR_STRICT_FLAG="--strict-stages --jobs 3 --shard ${{ matrix.shard }}/6"
           else
-            make test-acr ACR_RUN_PERF=0 ACR_STRICT_FLAG="--strict-stages --shard ${{ matrix.shard }}/6"
+            make test-acr ACR_RUN_PERF=0 ACR_STRICT_FLAG="--strict-stages --jobs 3 --shard ${{ matrix.shard }}/6"
           fi
 
   linux-acr-a64:

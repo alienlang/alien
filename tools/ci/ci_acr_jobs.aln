@@ -14,8 +14,7 @@
   ;; judges a commit with the pins of `origin/main`, so land a new pin next to the old one first, then change the job and drop
   ;; the old pin.
   (def- acr-pins () -> (list (list str))
-    (list (list "linux-acr" "test-acr" "df8b58aa98ea5b010f056414e7b7017cef0a6c6dfa27be347e75a4164d7f2d0d"
-                "ceb8b2370211bba3eaf1bac349e58aed45ed52eaffde34e4a7b146aa96e7d767")
+    (list (list "linux-acr" "test-acr" "ceb8b2370211bba3eaf1bac349e58aed45ed52eaffde34e4a7b146aa96e7d767")
           (list "linux-acr-a64" "test-acr-a64" "cf42152f13c35c6135f55544736def2a144c65a8d1170f1539ac5701af02aae2")))
 
   ;; True when a line of `ls` names an ACR suite outside of a comment. Quotes and backslashes do not hide it, but a name that
