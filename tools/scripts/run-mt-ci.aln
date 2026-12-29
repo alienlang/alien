@@ -235,6 +235,7 @@
     "win64_exec_wire_gpu_math_parity_test.aln"
     "win64_vault_pq_v2_access_parity_test.aln"
     "win64_cidr_checked_semver_checked_parity_test.aln"
+    "win64_flac_meta_media_geom_parity_test.aln"
 ))
 
 ;; First name that `xs` has twice, or nil. Such a suite would run twice.

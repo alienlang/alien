@@ -1,0 +1,203 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 vs Linux parity for flac_meta and media_geom.
+;;; Suite: 412 rows (150 flac_fix plus 262 geom_fix). Values come from a separate Python program.
+;;; Linux -O1, Linux -O2, Win64 -O1 and Win64 -O2 bytes are compared line for line.
+;;; Rules held by rows:
+;;;   u64be-at: 8 bytes big-endian, -1 when p is out of range or high word reaches 268435456
+;;;   plane-row-span: (width - 1) * pixel-stride + sample-bytes
+;;;   plane-total-span: (rows - 1) * row-stride + row-span
+;;;   plane-row-offset: offset + r * row-stride
+;;;   spans-disjoint?: e1 <= s2 or e2 <= s1
+;;; All other rules of these modules are only sampled; a fault in them can pass.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext2/win64_flac_meta_media_geom_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, shares the compilers, checks objects, programs and their DLLs, and
+;;; stops Wine. Leave WINEPREFIX unset, so that the suite gets a prefix of its own.
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite and lines each prints before `complete`.
+(def- programs () -> (list (pair str i64))
+  (list (cons "flac_fix" 150) (cons "geom_fix" 262)))
+
+;; Names of the programs.
+(def- names-of ((ps (list (pair str i64)))) -> (list str) (if (null ps) nil (cons (car (car ps)) (names-of (cdr ps)))))
+
+;; Lines that program `name` must print before `complete`, or -1 for one that the suite does not know.
+(def- lines-of ((ps (list (pair str i64))) (name str)) -> i64
+  (cond ((null ps) -1) ((equal (car (car ps)) name) (cdr (car ps))) (t (lines-of (cdr ps) name))))
+
+;; Expected labels of one program, sorted for the once-only check.
+(def- labels-of ((name str)) -> (list str)
+  (cond
+    ((equal name "flac_fix")
+     (s/sort-strings (list
+       "u64.zero" "u64.one" "u64.max-ok" "u64.max1" "u64.placeholder" "u64.neg-p" "u64.past-end" "u64.offset"
+       "u64.offset-oob" "u64.unequal" "skip.none" "skip.empty" "skip.short" "skip.size0" "skip.size5" "skip.footer"
+       "skip.unsync" "magic.ok" "magic.id3-ok" "magic.missing" "magic.empty" "magic.id3-missing" "magic.short" "si.ok"
+       "si.ok-min" "si.minb-bad" "si.maxb-bad" "si.frame-bad" "si.bits-bad" "si.trunc" "si.neg-p" "si.past-end"
+       "si.offset-ok" "si.unequal" "cv.exact" "cv.case" "cv.missing-eq" "cv.prefix" "cv.empty" "cv.first-wins"
+       "cv.unequal" "cv.empty-val" "cv.short" "cm.ok" "cm.ok-X" "cm.missing" "cm.malformed" "cm.over"
+       "cm.max" "cm.short" "mb.small" "mb.empty" "mb.type-mask" "mb.bin" "sibody.ok"
+       "sibody.min" "sibody.md5-short" "siblock.ok" "siblock.notlast" "vorbis.ok" "vorbis.empty" "vorbis.unequal" "seek.ok"
+       "seek.empty" "seek.one" "pad.zero" "pad.small" "pad.neg" "pad.unequal" "pic.ok" "pic.empty-data"
+       "app.ok" "app.empty" "cue.ok" "cue.empty" "meta.minimal" "meta.padding" "meta.vorbis" "meta.seek"
+       "meta.unknown" "meta.app" "meta.picture" "meta.cue" "meta.id3" "meta.err-marker" "meta.err-first" "meta.err-len"
+       "meta.err-dup" "meta.err-forbidden" "meta.err-trunc-hdr" "meta.err-trunc-body" "meta.err-seek-len" "meta.err-trunc-vorbis" "meta.err-si" "si.bits4-ok"
+       "si.frame-eq-ok" "acc-pic-mime" "acc-pic-desc" "acc-cueidx-off" "acc-cueidx-num" "acc-cuetrack-off" "acc-cuetrack-num" "acc-cuetrack-isrc"
+       "acc-cuetrack-audio-t" "acc-cuetrack-audio-nil" "acc-cuetrack-pre" "acc-cuetrack-idxs" "acc-cuesheet-cat" "acc-cuesheet-lead" "acc-cuesheet-cd-t" "acc-cuesheet-cd-nil"
+       "acc-cuesheet-tracks" "acc-streaminfo-p" "acc-flacmeta-p" "u64.largest" "skip.scale6" "skip.scale7" "skip.scale8" "skip.scale9"
+       "skip.maxsize" "skip.flag-unsync" "skip.unsync8" "skip.unsync9" "si.top-bits" "si.min-known-max-unknown" "cv.fold-both"
+       "cm.lower-hex" "cm.lower-name-hex" "meta.err-vorbis-count" "meta.err-vorbis-vendor" "meta.err-vorbis-entry" "meta.err-vorbis-trunc" "seek.three-placeholder" "meta.seek3"
+       "acc-pic-colors" "meta.two-blocks" "meta.trailing-audio" "meta.long-block" "meta.err-app-short" "cue.leadout" "meta.cue-leadout" "meta.err-picture"
+       "meta.err-picture-desc" "meta.err-picture-data" "meta.err-cuesheet" "meta.err-cuesheet-track" "meta.err-cuesheet-index" "meta.err-too-many" "acc-streaminfo-p-nil" "acc-flacmeta-p-nil"
+       )))
+    ((equal name "geom_fix")
+     (s/sort-strings (list
+       "dims.code-ok-unequal" "dims.code-ok-depth16" "dims.code-w0" "dims.code-h0" "dims.code-wneg" "dims.code-ch0" "dims.code-ch1-ok" "dims.code-ch4-ok"
+       "dims.code-ch5" "dims.code-depth7" "dims.code-depth24" "dims.code-w-at" "dims.code-w-over" "dims.code-h-at" "dims.code-h-over" "dims.code-px-at"
+       "dims.code-px-over" "dims.code-bytes-at" "dims.code-bytes-over" "dims.code-bytes-depth16-at" "dims.code-bytes-depth16-over" "dims.code-cap-w" "dims.code-cap-w-over" "dims.bytes-ok"
+       "dims.bytes-refused" "dims.bytes-unequal" "dims.frame-ok" "dims.frame-w0" "dims.frame-w-at" "dims.frame-w-over" "dims.frame-h-over" "dims.frame-px-at"
+       "dims.frame-px-over" "bilin.x0-a" "bilin.x0-b" "bilin.x0-c" "bilin.x0-d" "bilin.x0-degen" "bilin.x0-dneg" "bilin.x0-nd0"
+       "bilin.x0-big" "bilin.x0-up" "bilin.x1-a" "bilin.x1-b" "bilin.x1-c" "bilin.x1-d" "bilin.x1-degen" "bilin.x1-big"
+       "bilin.w1-a" "bilin.w1-b" "bilin.w1-c" "bilin.w1-d" "bilin.w1-e" "bilin.w1-degen" "bilin.w0-a" "bilin.w0-b"
+       "bilin.w0-c" "bilin.w0-last" "bilin.hq8-a" "bilin.hq8-b" "bilin.hq8-unequal" "bilin.vu8-a" "bilin.vu8-b" "bilin.vu8-unequal"
+       "area.tstart-a" "area.tstart-b" "area.tstart-c" "area.tstart-0" "area.tstart-degen" "area.tstart-big" "area.tend-a" "area.tend-b"
+       "area.tend-c" "area.tend-degen" "area.tend-big" "area.tend-neg" "area.ov-a" "area.ov-b" "area.ov-c" "area.ov-out"
+       "area.ov-unequal" "area.hq8-a" "area.hq8-b" "area.hq8-zero" "area.vu8-a" "area.vu8-b" "area.vu8-zero" "plane.rowspan-a"
+       "plane.rowspan-b" "plane.total-a" "plane.total-b" "plane.offset-a" "plane.offset-b" "plane.bounds-ok" "plane.bounds-at" "plane.bounds-over"
+       "plane.bounds-rows0" "plane.bounds-span0" "plane.bounds-span-gt-stride" "plane.bounds-stride-over-cap" "plane.bounds-neg-buf" "plane.bounds-off-over" "plane.bounds-off-at" "plane.disjoint-adj"
+       "plane.disjoint-over" "plane.disjoint-back-adj" "plane.disjoint-back-over" "plane.disjoint-empty" "plane.disjoint-unequal" "clamp.neg" "clamp.zero" "clamp.mid"
+       "clamp.max" "clamp.over" "clamp.big" "yuv.r-m0" "yuv.r-m1" "yuv.r-m2" "yuv.r-m3" "yuv.r-m4"
+       "yuv.r-m0-unequal" "yuv.r-m1-unequal" "yuv.g-m0" "yuv.g-m1" "yuv.g-m2" "yuv.g-m3" "yuv.g-unequal" "yuv.b-m0"
+       "yuv.b-m1" "yuv.b-m2" "yuv.b-m3" "yuv.b-unequal" "lut.pos-zero" "lut.pos-mid" "lut.pos-max" "lut.pos-small"
+       "lut.idx-zero" "lut.idx-mid" "lut.idx-over" "lut.frac-a" "lut.frac-b" "lut.w0-eq" "lut.w0-unequal" "lut.w1-unequal"
+       "lut.w1-eq" "lut.w2-unequal" "lut.w2-eq" "lut.w3-unequal" "lut.w3-eq" "lut.interp-a" "lut.interp-unequal" "lut.premul-a"
+       "lut.premul-b" "lut.premul-zero" "lut.premul-unequal" "vp8.mb-ok" "vp8.mb-min" "vp8.mb-max" "vp8.mb-w0" "vp8.mb-w-over"
+       "vp8.mb-h-over" "vp8.mb-unequal" "vp8.next-ok" "vp8.next-at" "vp8.next-over" "vp8.next-cur-neg" "vp8.next-ps-neg" "vp8.next-pl-neg"
+       "vp8.next-cap-over" "vp8.next-cap-at" "anmf.ok" "anmf.at" "anmf.x-over" "anmf.y-over" "anmf.fw0" "anmf.fh0"
+       "anmf.cw0" "anmf.cw-over" "anmf.cw-at" "anmf.fw-gt-cw" "anmf.unequal" "jpeg.mcu-ok" "jpeg.mcu-ok-prog" "jpeg.mcu-w0"
+       "jpeg.mcu-w-over" "jpeg.mcu-ncomp0" "jpeg.mcu-hv-bad" "jpeg.mcu-inactive-nonzero" "jpeg.mcu-maxb0" "jpeg.mcu-tot-at" "jpeg.mcu-tot-over" "jpeg.scan-base-ok"
+       "jpeg.scan-base-bad-se" "jpeg.scan-prog-ok" "jpeg.scan-prog-bad-ah" "jpeg.scan-prog-bad-ss" "jpeg.scan-ns0" "jpeg.scan-ns5" "jpeg.scan-blk-over" "jpeg.scan-blk-at"
+       "jpeg.scan-ss0-ok" "jpeg.ac-ok" "jpeg.ac-r-over" "jpeg.ac-zrl-ok" "jpeg.ac-zrl-over" "jpeg.ac-k0" "jpeg.ac-se-over" "jpeg.ac-at"
+       "jpeg.ac-k-past" "bilin.w1-disc" "bilin.w0-disc" "yuv.r-disc" "lut.pos-disc" "plane.bounds-exact-fit" "plane.bounds-offset-blocks" "plane.bounds-neg-offset"
+       "plane.bounds-span-eq-stride" "plane.bounds-rows-2pow20-ok" "plane.bounds-rows-2pow20-over" "bilin.x0-right" "bilin.x1-right" "bilin.w1-right" "area.tend-right" "area.tstart-right"
+       "bilin.hq8-round" "bilin.vu8-round" "area.hq8-round" "area.vu8-round" "jpeg.mcu-w17" "jpeg.mcu-h17" "jpeg.mcu-nonsquare" "jpeg.mcu-ncomp2"
+       "jpeg.mcu-ncomp3" "jpeg.mcu-ncomp4" "jpeg.mcu-prog-size" "jpeg.mcu-h-over" "jpeg.mcu-h-at" "jpeg.ac-past-se"
+       "jpeg.ac-zrl-exact" "jpeg.scan-dc-se" "jpeg.scan-se64" "jpeg.scan-ah14" "jpeg.scan-al14" "jpeg.scan-blk0-ns1" "jpeg.scan-blk0-ns2" "yuv.r-lo"
+       "yuv.r-hi" "yuv.g-lo" "yuv.g-hi" "yuv.b-lo" "yuv.b-hi" "yuv.r-pin1" "yuv.r-pin2" "lut.w0-order"
+       "lut.w1-order" "lut.w2-order" "lut.w3-order" "lut.w0-order2" "lut.w1-order2" "lut.pos-127" "lut.premul-127" "lut.premul-128"
+       )))
+    (t nil)))
+
+;; Label of one transcript line, the word before its first space.
+(def- first-word ((line str)) -> str
+  (let ((sp (string-find line " " 0)))
+    (if (fx< sp 0) line (sub line 0 sp))))
+
+;; Labels of each check line of out, without the closing `complete` line.
+(def- actual-labels ((lines (list str))) -> (list str)
+  (if (null lines) nil (cons (first-word (car lines)) (actual-labels (cdr lines)))))
+
+;; First k elements of xs, in order.
+(def- take-lines ((xs (list str)) (k i64)) -> (list str)
+  (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take-lines (cdr xs) (fx- k 1)))))
+
+;; True when out has exactly the expected labels, each once, and no other line. It prints both sets otherwise.
+(def- labels-once? ((out str) (name str)) -> bool !io
+  (let* ((ls (s/split-str out "\n")) (n (len ls)) (body (actual-labels (take-lines ls (fx- n 2)))) (got (s/sort-strings body)) (want (labels-of name)))
+    (if (equal got want) t
+      (progn (print (cat "    want labels " (str want) " but got " (str got))) nil))))
+
+;; True when out ends with `complete` and has exactly want lines before it. It prints a wrong number.
+(def- known-lines? ((out str) (want i64)) -> bool !io
+  (let ((n (fx- (len (s/split-str out "\n")) 2)) (end "\ncomplete\n"))
+    (if (and (fx= n want) (fx= (string-find out end 0) (fx- (len out) (len end)))) t
+      (progn (print (cat "    want " (str want) " lines and then `complete`, got " (str n) " lines or another end")) nil))))
+
+;; Read lowercased DLL names from the parsed PE import table without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Extract the exact PE import table list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+
+;; Require exact stock runtime DLL allowlist: kernel32.dll and ws2_32.dll only.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Sequential run jobs so Wine executions never race on a shared prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Output of a run that passed and wrote no error, else "" after printing what it said.
+(def- clean-output ((b h/Build) (r h/Run)) -> str !io
+  (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
+    (progn (print (cat "    " (h/label b) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+
+;; Tampering controls on one output: changed copies and one byte more must be refused.
+(def- check-changed ((st (list i64)) (b h/Build) (out str)) -> (list i64) !io
+  (tally3-check st (cat (h/label b) " is refused when its output is changed")
+    (and (h/tampering-refused? out) (not (h/same? out (cat out "x"))))))
+
+;; Keep the complete outputs of the Linux -O1 programs, whose checks passed, by title. The check
+;; transcript is kept even when a build fails; an empty output is never stored as a reference, so its later comparisons fail closed.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (out (clean-output b (car rs))) (want (lines-of (programs) (h/title b)))
+           (s1 (tally3-check st (cat (h/label b) " gives the known answers and all of its lines") (and (known-lines? out want) (labels-once? out (h/title b)))))
+           (st2 (check-changed s1 b out)))
+      (references st2 (cdr bs) (cdr rs) (if (equal out "") refs (put refs (h/title b) out))))))
+
+;; Each other build must print a verdict against its reference. A missing reference fails; no fallback value is compared.
+(def- compare-one ((st (list i64)) (b h/Build) (out str) (refs (map str str))) -> (list i64) !io
+  (let ((key (h/title b)))
+    (if (has refs key)
+      (let* ((want (get refs key)) (s1 (tally3-check st (cat (h/label b) " prints the same bytes") (h/same? want out)))
+             (s2 (tally3-check s1 (cat (h/label b) " checks every label once") (labels-once? out key))))
+        (check-changed s2 b out))
+      (tally3-check st (cat (h/label b) " has its Linux -O1 reference") nil))))
+
+;; Print the verdict of each build against its reference.
+(def- comparisons ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st (comparisons (compare-one st (car bs) (clean-output (car bs) (car rs)) refs) (cdr bs) (cdr rs) refs)))
+
+;; Link, verify the exact DLL allowlist, and run the Windows programs under Wine.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (fx> (nth 1 st) 0) (not (equal (h/tools-no-linker tools) ""))) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (comparisons linked bs (h/run-files env 1 (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))) refs)))))
+
+;; Compile the 8 builds through the shared ALIEN_MT_JOBS compiler pool.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (names-of (programs))) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 (append l2 wins))) (fix "tests/multi_target/fixtures/win64_flac_meta_media_geom_parity")
+         (built (h/check-compiled (list 0 0 0) env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env 1 (jobs env l1 nil nil)) (map)))
+             (native (comparisons (car ref) l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; Fail closed on --no-skip and refuse a caller-owned WINEPREFIX so private cleanup always runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_flac_meta_media_geom_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_flac_meta_media_geom_parity: unset WINEPREFIX for private Wine cleanup") 1)))
