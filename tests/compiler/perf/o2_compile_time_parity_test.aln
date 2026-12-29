@@ -1,0 +1,191 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
+;;; tests/compiler/perf/o2_compile_time_parity_test.aln -- Output parity and work bounds of the macro sandbox at compile time.
+;;;
+;;; A macro that the host evaluator cannot run sends its whole expansion wave to the scratch sandbox, which JIT-compiles
+;;; every ready macro with its helpers. The compiler drops unreachable helpers after type checking and lowering
+;;; (`xa-umac-live-hmod`) and finds macro names by length first (`xa-umac-chunk-disps`). This gate checks:
+;;;   1. Bytes: at -O1, -O2 and -Os, a program expanded in the sandbox equals the program expanded on the host, and a
+;;;      program whose macro helpers read structs equals the program whose helpers do not.
+;;;   2. Results: every binary prints the expected values, also with --verify-ir.
+;;;   3. Errors: a faulty helper that no macro can reach is still rejected, with the same message.
+;;;   4. Work: struct accessors that no macro calls add little allocation to a compile, and a name that is no macro
+;;;      costs no string comparison. Both counts are deterministic, so no clock is read.
+
+(import sh :as sh)
+(import str :as s)
+(import compiler_test_check :only (chk))
+(import compiler_test_util :only (has-sub parse-alloc))
+
+;; `(f lo) ... (f hi-1)` joined into one string.
+(def- cat-range ((f (fn (i64) str)) (i i64) (hi i64) (acc (list str))) -> str
+  (if (fx>= i hi) (bytes-concat (reverse acc)) (cat-range f (fx+ i 1) hi (cons (funcall f i) acc))))
+
+;; A struct of `k` i64 fields.
+(def- struct-src ((i i64) (k i64)) -> str
+  (cat "(struct S" (str i) (cat-range (lambda (j) (cat " (f" (str j) " i64)")) 0 k nil) ")\n"))
+
+;; Main program: update field 1 of three structs through the first, a middle and the last macro.
+(def- main-src ((n i64) (k i64)) -> str
+  (let ((show (lambda (i)
+                (cat "  (print (S" (str i) "-f1 (upd" (str i) " (make-S" (str i) (cat-range (lambda (_j) " 2") 0 k nil)
+                     ") " (str (fx+ i 10)) ")))\n"))))
+    (cat "(def xa-cli-main () -> i64 !io (progn\n" (funcall show 0) (funcall show (fx/ n 2)) (funcall show (fx- n 1))
+         "  0))\n")))
+
+;; `n` structs with one macro each. The host evaluator runs these macros; with `sandbox`, an unused macro that holds a
+;; vector literal moves the wave to the sandbox. Every even macro has a long name, so names of many lengths exist.
+(def- wave-src ((n i64) (sandbox bool)) -> str
+  (cat
+    (cat-range
+      (lambda (i)
+        (let ((nm (cat "S" (str i))))
+          (cat (struct-src i 4)
+               "(defmacro upd" (str i) " (v x) `(let ((t# ,x)) (" nm "-with-f1 ,v (" (if (fx= (fxand i 1) 0) "long-name-of-add" "add")
+               (str i) " t# (" nm "-f1 ,v)))))\n"
+               "(defmacro " (if (fx= (fxand i 1) 0) "long-name-of-add" "add") (str i) " (a b) `(fx+ ,a ,b))\n")))
+      0 n nil)
+    (if sandbox "(defmacro in-sandbox (x) (let ((v #(1))) `(fx+ ,x ,(at v 0))))\n" "")
+    (main-src n 4)))
+
+;; `n` structs of `k` fields with one sandbox macro each. With `use`, its helper calls the constructor and one accessor, so
+;; the other accessors and updaters enter the scratch unit but are never called. The expansion is the same without `use`.
+(def- accessor-src ((n i64) (k i64) (use bool)) -> str
+  (cat
+    (cat-range
+      (lambda (i)
+        (let ((is (str i)))
+          (cat (struct-src i k)
+               "(def- h" is " ((n i64)) -> i64 "
+               (if use (cat "(S" is "-f1 (make-S" is " 0 n" (cat-range (lambda (_j) " 0") 2 k nil) "))") "(fx+ n 0)") ")\n"
+               "(defmacro upd" is " (v x) (let ((n (h" is " " is ")) (w #(1))) `(let ((t# ,x)) (S" is
+               "-with-f1 ,v (fx+ t# ,(fx+ n (at w 0)))))))\n")))
+      0 n nil)
+    (main-src n k)))
+
+;; A sandbox macro whose helper only quotes the name of `bad`.
+(def- unreached-src ((bad str)) -> str
+  (cat "(def- one (x) x)\n" bad
+       "(def- pick (x) (if (eq x 'bad) 1 2))\n"
+       "(defmacro mm (x) (let ((v #(1))) `(fx+ ,x ,(fx+ (pick x) (at v 0)))))\n"
+       "(def xa-cli-main () -> i64 !io (progn (print (mm 3)) 0))\n"))
+
+;; Write `src` to `<tmp>/<name>.aln` and return the path.
+(def- put-src ((tmp str) (name str) (src str)) -> str !fs
+  (let ((p (sh/path-join tmp (cat name ".aln")))) (progn (write-file p src) p)))
+
+;; Compile `src` with `flags` (macro cache off) to `out`; returns the ELF bytes, or "" after a failure.
+(def- build ((alien str) (flags (list str)) (src str) (out str)) -> str (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (append (list alien "--no-macro-cache") (append flags (list "--file" src "--out-elf" out))) "")))
+    (if (fx= (at r 0) 0) (read-file out) (progn (print (cat "  build error: " (s/trunc (at r 2) 300 "..."))) ""))))
+
+;; Sources `a` and `b` give one binary at `opt`, and it prints `want`.
+(def- chk-same ((alien str) (tmp str) (opt str) (lbl str) (a str) (b str) (want str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((oa (sh/path-join tmp "same_a")) (ob (sh/path-join tmp "same_b"))
+         (ea (build alien (list opt) a oa))
+         (eb (build alien (list opt) b ob))
+         (f1 (chk (and (fx> (len ea) 0) (equal ea eb)) (cat opt " " lbl ": identical bytes (" (str (len ea)) ")")
+               (cat (str (len ea)) " vs " (str (len eb)) " bytes") fail))
+         (r (sh/exec-cmd (list ob) "")))
+    (chk (and (fx= (at r 0) 0) (equal (at r 1) want)) (cat opt " " lbl ": output") (cat (at r 1) (at r 2)) f1)))
+
+;; Compile `src` with --verify-ir at -O2, and check the output.
+(def- chk-verify ((alien str) (tmp str) (src str) (want str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((out (sh/path-join tmp "verified")) (e (build alien (list "-O2" "--verify-ir") src out))
+         (r (if (fx> (len e) 0) (sh/exec-cmd (list out) "") (vec 1 "" "no binary"))))
+    (chk (and (fx= (at r 0) 0) (equal (at r 1) want)) "-O2 --verify-ir sandbox wave" (cat (at r 1) (at r 2)) fail)))
+
+;; A program with the unreachable helper `bad` fails at `opt` with `want` in its message.
+(def- chk-rejects ((alien str) (tmp str) (opt str) (bad str) (want str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((src (put-src tmp "reject" (unreached-src bad)))
+         (r (sh/exec-cmd (list alien "--no-macro-cache" opt "--file" src "--out-elf" (sh/path-join tmp "reject")) "")))
+    (chk (and (not (fx= (at r 0) 0)) (has-sub (at r 2) want)) (cat opt " rejects unreached helper: " want) (cat (at r 1) (at r 2)) fail)))
+
+;; Bytes the compiler allocates to compile `src` at -O2 on one worker, or -1.
+(def- compile-alloc ((comp str) (src str) (out str)) -> i64 !exec
+  (let ((r (sh/exec-env
+             (list (cons "ALIEN_POOL_MAX_WORKERS" "1") (cons "ALIEN_PAR_WORKERS" "1") (cons "ALIEN_NO_MACRO_CACHE" "1"))
+             (list comp "--gc-stats" "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" src "--out-elf" out) "")))
+    (if (fx= (at r 0) 0) (parse-alloc (cat (at r 1) (at r 2))) -1)))
+
+;; Reaching 40 structs of 24 fields from macro helpers may add at most 40% to the bytes a compile allocates. It adds 19%
+;; when the unreachable accessors are dropped and 77% when they are verified, register-allocated and emitted.
+(def- chk-dead-work ((comp str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((out (sh/path-join tmp "work"))
+         (a0 (compile-alloc comp (put-src tmp "work0" (accessor-src 40 24 nil)) out))
+         (a1 (compile-alloc comp (put-src tmp "work1" (accessor-src 40 24 t)) out))
+         (pct (if (fx> a0 0) (fx/ (fx* 100 (fx- a1 a0)) a0) -1)))
+    (chk (and (fx> a0 0) (fx> a1 0) (fx<= pct 40)) (cat "unreachable accessors add " (str pct) "% allocation (limit 40%)")
+      (cat (str a0) " -> " (str a1) " bytes, +" (str pct) "%") fail)))
+
+;; Macro name `i`: 8 to 30 bytes, so several names share a length.
+(def- mac-name ((i i64)) -> str (cat "m/" (sub "abcdefghijklmnopqrstuvwxyz" 0 (fx+ 3 (fxmod (fx* i 7) 23))) (str (fx+ i 100))))
+
+;; Clauses `(pre name post)` of the first `n` macro names, as text.
+(def- clauses ((n i64) (pre str) (post (fn (i64) str))) -> str
+  (cat "(" (cat-range (lambda (i) (cat pre "(equal h \"" (mac-name i) "\")" (funcall post i) " ")) 0 n nil) ")"))
+
+;; Program over the dispatchers `fns` of `n` macros. Every comparison allocates in `same`, so its heap use counts them. It
+;; looks up all macro names, then `k` times three names that no macro has.
+(def- dispatch-src ((fns str) (n i64)) -> str
+  (cat "(def pair-of (a b) (list a b))\n"
+       "(def same (a b) (let ((p (pair-of a b))) (equal (car p) (car (cdr p)))))\n"
+       "(def pick (i a m) (fx+ i (fx+ a m)))\n"
+       (s/replace-all (s/replace-all (sub fns 1 (fx- (len fns) 1)) "(equal h" "(same h") "__xam_" "mac-") "\n"
+       "(def hits (xs acc) (if (null xs) acc (hits (cdr xs) (fx+ (fx* 31 (fxand acc 1048575)) (if (mac-is (car xs)) (fx+ (mac-call (car xs) 1000 2) (car (mac-defids (car xs)))) 0)))))\n"
+       "(def miss (k acc) (if (fx<= k 0) acc (miss (fx- k 1) (if (or (mac-is \"let\") (mac-is \"fx+\") (mac-is \"a-name-longer-than-every-macro-name-of-this-wave\")) (fx+ acc 1) acc))))\n"
+       "(def main (k) (list (hits (list" (cat-range (lambda (i) (cat " \"" (mac-name i) "\"")) 0 n nil) ") 0) (miss k 0)))\n"))
+
+;; First line and allocated bytes of dispatch program `bin` for `k` rounds of misses.
+(def- run-dispatch ((bin str) (k i64)) -> (pair str i64) !exec
+  (let ((r (sh/exec-cmd (list bin "--gc-stats" "--call" "main" "--int-arg" (str k)) "")))
+    (cons (if (fx= (at r 0) 0) (s/trim (at r 1)) (cat "failed: " (at r 2))) (parse-alloc (cat (at r 1) (at r 2))))))
+
+;; Expected `hits` value of the first `n` macros, from their numbers alone.
+(def- want-hits ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (want-hits (fx+ i 1) n (fx+ (fx* 31 (fxand acc 1048575)) (fx+ (fx+ i 1002) i)))))
+
+;; Dispatchers of `n` macros find every macro, and 3000 lookups of other names compare no strings.
+(def- chk-dispatch ((alien str) (comp str) (tmp str) (n i64) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((args (cat "(" (clauses n "" (lambda (_i) "")) " " (clauses n "(" (lambda (i) (cat " (pick " (str i) " a m))"))) " "
+                    (clauses n "(" (lambda (i) (cat " '(" (str i) "))"))) " " (str n) ")"))
+         (g (sh/exec-cmd (list comp "--call" "xa-umac-build-disp-fns" "--args" args) ""))
+         (src (put-src tmp "dispatch" (dispatch-src (if (fx= (at g 0) 0) (s/trim (at g 1)) "()") n)))
+         (bin (sh/path-join tmp "dispatch"))
+         (e (build alien (list "-O0") src bin))
+         (r0 (if (fx> (len e) 0) (run-dispatch bin 0) (cons "no binary" -1)))
+         (r1 (if (fx> (len e) 0) (run-dispatch bin 1000) (cons "no binary" -1)))
+         (want (cat "(" (str (want-hits 0 n 0)) " 0)"))
+         (grow (fx- (cdr r1) (cdr r0)))
+         (f1 (chk (and (equal (car r0) want) (equal (car r1) want)) (cat (str n) " macros: every name dispatches to its macro")
+               (cat "want " want ", got " (car r0) " and " (car r1)) fail)))
+    (chk (and (fx>= (cdr r0) 0) (fx>= grow 0) (fx< grow 4096)) (cat (str n) " macros: other names compare no strings")
+      (cat "3000 lookups allocate " (str grow) " bytes") f1)))
+
+;; Parity of both program pairs at each level of `opts`.
+(def- chk-levels ((alien str) (tmp str) (opts (list str)) (srcs (vec str)) (fail i64)) -> i64 (!io !fs !exec)
+  (if (null opts)
+    fail
+    (chk-levels alien tmp (cdr opts) srcs
+      (->> fail
+        (chk-same alien tmp (car opts) "host and sandbox expansion" (at srcs 0) (at srcs 1) "12\n47\n81\n")
+        (chk-same alien tmp (car opts) "struct-reading macro helpers" (at srcs 2) (at srcs 3) "11\n51\n89\n")))))
+
+;; Run every check in the private directory `tmp`.
+(def- run-all ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((alien "build/alien") (comp "build/alien-compiler")
+         (srcs (vec (put-src tmp "host" (wave-src 70 nil)) (put-src tmp "sandbox" (wave-src 70 t))
+                    (put-src tmp "plain" (accessor-src 40 6 nil)) (put-src tmp "structs" (accessor-src 40 6 t))))
+         (fails (->> (chk-levels alien tmp (list "-O1" "-O2" "-Os") srcs 0)
+                  (chk-verify alien tmp (at srcs 1) "12\n47\n81\n")
+                  (chk-rejects alien tmp "-O1" "(def- bad (x) (fx+ x nosuch))\n" "Unbound variable: nosuch")
+                  (chk-rejects alien tmp "-O2" "(def- bad ((x i64)) -> i64 (fx+ x \"s\"))\n" "Type error in bad")
+                  (chk-rejects alien tmp "-Os" "(def- bad (x) (one x 1))\n" "Arity mismatch: one expects 1 argument, got 2")
+                  (chk-dead-work comp tmp)
+                  (chk-dispatch alien comp tmp 65)
+                  (chk-dispatch alien comp tmp 300))))
+    (print (if (fx= fails 0) "[PASS] o2_compile_time_parity_test" (cat "[FAIL] o2_compile_time_parity_test: " (str fails) " failures")))
+    (if (fx= fails 0) 0 1)))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec !try !dyn)
+  (sh/with-temp-dir "o2_compile_time" (lambda (td) (run-all td))))

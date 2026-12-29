@@ -2207,3 +2207,46 @@
 ;; Insert a list of lowercase variable names into lexical scope map `lex`, returning `nil` on reserved or duplicate binders.
 (def xa-fev-put-names (xs lex)
   (cond ((null xs) lex) ((or (xa-chk-bad-local-bind-p (car xs) nil) (has lex (car xs))) nil) (t (xa-fev-put-names (cdr xs) (put lex (car xs) t)))))
+
+;;; ============================================================================
+;;; Demand Shake of the Lowered Macro Scratch Unit
+;;; ============================================================================
+
+;; Add to `live` every function of `fm` (name -> AIR-H function) reachable from the names `work` through a call, closure or
+;; symbol operand. Each function is scanned once.
+(def- xa-umac-live-names (work fm live)
+  (cond
+    ((null work) live)
+    ((or (has live (car work)) (not (has fm (car work)))) (xa-umac-live-names (cdr work) fm live))
+    (t (xa-umac-live-names
+         (map-fold (lambda (acc k _v) (cons k acc)) (cdr work) (xa-air-r7m-ref-fns (list (get fm (car work))) (map)))
+         fm (put live (car work) t)))))
+
+;; Prepend the generated `__xam_` functions (walker, dispatchers and compiled macros) of `fns` onto the names `acc`.
+(def- xa-umac-xam-names (fns acc)
+  (if (null fns)
+    acc
+    (let ((nm (xa-air-fn-name (car fns)))) (xa-umac-xam-names (cdr fns) (if (xa-umac-xam-pfx-p nm) (cons nm acc) acc)))))
+
+;; Functions of `fns` whose names are in `live`, in order.
+(def- xa-umac-live-fns (fns live acc)
+  (cond
+    ((null fns) (reverse acc))
+    ((has live (xa-air-fn-name (car fns))) (xa-umac-live-fns (cdr fns) live (cons (car fns) acc)))
+    (t (xa-umac-live-fns (cdr fns) live acc))))
+
+;; Drop from the AIR-H module `hmod` of a macro scratch unit (marked by `xa-umac-scratch-shake`) every function that the
+;; walker, the compiled macros, `top-fn`, the module data and the hook roots cannot reach: mostly the accessors of structs
+;; that a macro helper uses. All of them are already type checked and lowered, so a faulty unused helper reports the
+;; same error, but only code that can run is verified, allocated and emitted. Any other module is returned as is.
+(def xa-umac-live-hmod (cmod top-fn hmod)
+  (let ((hooks (xa-sb-get-val " ?umac_hooks" (xa-cmod-utbl cmod))))
+    (if (null hooks)
+      hmod
+      (let* ((fns (xa-air-mod-funcs hmod))
+             (fm (xa-air-sroa-fn-map fns (map)))
+             (dnames (map-keys (xa-air-ipa2-scan-data (xa-air-mod-data hmod) (map))))
+             (live (xa-umac-live-names (xa-umac-xam-names fns (cons top-fn (xa-append-fast hooks dnames))) fm (map))))
+        (if (fx= (map-len live) (map-len fm))
+          hmod
+          (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) (xa-umac-live-fns fns live nil) (xa-air-mod-attrs hmod)))))))

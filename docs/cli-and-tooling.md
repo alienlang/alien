@@ -129,7 +129,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   compilation per wave and zero mutation of input descriptors; checks mapping relocation and near/far-layout fallback
   against full assembly; and exercises warm sandbox fuel, memory, capability denial and forged descriptors. A second
   self-test checks that macros inside `if-some`, `when-some`, `if-match`, `when-match` and `record` patterns expand in
-  one wave without a sandbox image, once per call, exactly as in the sandbox walker. Also wired
+  one wave without a sandbox image, once per call, exactly as in the sandbox walker. A
+  [parity script](../tests/compiler/perf/o2_compile_time_parity_test.aln) compares sandbox and host expansion byte for byte at
+  `-O1`, `-O2` and `-Os` and bounds the compile-time cost of unused macro helpers. Also wired
   into the Make-free native runner (`tools/xa_run_tests.aln`). See the [design and pin audit](macro-image-reuse.md).
 - **`make test-air-m5a`:** Runs [`tests/air/run_air_m5a_selftest.aln`](../tests/air/run_air_m5a_selftest.aln) (`air-m5a-selftest`): verifies all 79 AArch64 AIR M5A checks including the 34 offline parity fixtures under [`tests/air_m5a_parity/`](../tests/air_m5a_parity/) and NEON execution fixture under [`tests/air_m5a_neon/`](../tests/air_m5a_neon/).
 - **`make test-darwin-full`:** On Apple Silicon macOS hosts, runs a cold bootstrap verifying the byte-exact Mach-O fixed point and `make render-src`, then the portable `build/alien-test` phases, P10-MT1 and P11-MT1 in parallel. The phases that wait on timers run alone at the end.

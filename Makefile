@@ -5458,9 +5458,11 @@ air-m4b-selftest: build/alien-compiler build/alien-compiler-selftest build/alien
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m4b_selftest.aln
 
 # Compiler-host regressions: >512-form waves reuse one checked image while keeping fresh sandbox limits and state, and
-# macros inside if-some, when-some, if-match, when-match and record patterns need no sandbox image at all.
+# macros inside if-some, when-some, if-match, when-match and record patterns need no sandbox image at all. The parity
+# script checks that sandbox and host expansion give the same bytes, and bounds the work for helpers that no macro calls.
 .PHONY: test-umac-batch-image
-test-umac-batch-image: build/alien-umac-batch-test
+test-umac-batch-image: build/alien-umac-batch-test build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/compiler/perf/o2_compile_time_parity_test.aln
 	build/alien-umac-batch-test --call macro-memo-soundness-selftest
 	build/alien-umac-batch-test --call umac-batch-image-selftest
 	build/alien-umac-batch-test --call umac-binding-forms-selftest

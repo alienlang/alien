@@ -2586,13 +2586,15 @@
 ;; The defmacro expander's one-shot scratch sandbox (`xa-macro-scratch-caps`) compiles only what the walker and the
 ;; user macros reach: every non-stdlib function stays a root, plus the variadic `apply` guard and the AIR hook-mask
 ;; roots. The host runtime serves the runtime-to-stdlib hooks (`format-sexp`, `parse-lisp`, ...) from its own copies,
-;; so unreferenced embedded-stdlib functions skip lowering, verification and codegen.
+;; so unreferenced embedded-stdlib functions skip lowering, verification and codegen. The hook roots stay recorded in
+;; the module, so the JIT can drop unreachable helpers once they are type checked and lowered (`xa-umac-live-hmod`).
 (def xa-umac-scratch-shake (mod uforms stdforms)
   (let* ((stdset (xa-umac-std-def-names stdforms nil))
          (hooks (cons "xa-std-proper-list-p"
                   (xa-air-std-roots t (xa-air-needed-hook-mask uforms nil nil) (xa-cmod-trace-fn mod))))
-         (r0 (xa-shake-seed-names hooks (xa-cmod-xcmfuns mod) nil nil)))
-    (xa-shake-mod-finish mod (xa-umac-scratch-roots (xa-cmod-xcmfunord mod) stdset nil) r0)))
+         (r0 (xa-shake-seed-names hooks (xa-cmod-xcmfuns mod) nil nil))
+         (m (xa-shake-mod-finish mod (xa-umac-scratch-roots (xa-cmod-xcmfunord mod) stdset nil) r0)))
+    (xa-cmod-set-utbl m (xa-sb-put " ?umac_hooks" hooks (xa-cmod-utbl m)))))
 ;;; ============================================================================
 ;;; Module-Preserving Private-Macro Expansion (cacheable pre-expanded library modules)
 ;;; ============================================================================

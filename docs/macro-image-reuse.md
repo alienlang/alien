@@ -32,6 +32,24 @@ Cache propagation is strictly pure-functional and zero-mutation:
 A cache hit requires the same architecture, host-symbol bindings and typechecking flags. No capabilities are added
 to the sandbox. Non-cached JIT links skip all streamability scans and host-binding merges.
 
+## Work of a cold image
+
+A cold image costs a JIT compile of the whole wave, often more than the expansion itself. Two rules bound it:
+
+- `xa-umac-live-hmod` drops every function that the walker, the compiled macros, the module data and the hook roots cannot
+  reach. A macro helper that reads one struct field brings in all accessors and updaters of the struct, and most of them
+  are never called. The whole unit is type checked and lowered first, so a faulty unused helper reports the same error.
+  Verification, register allocation and code generation then see only code that can run, so an unused helper no longer
+  fails on a code generation limit such as the frame size. x86-64 and AArch64 share it.
+- With more than 64 ready macros, `xa-umac-chunk-disps` orders the dispatch clauses by name length and tests the length
+  before each 64-clause chunk. The walker asks for every list head whether it names a macro, and most heads are short
+  names such as `let`, so they skip all string comparisons. Names of one length keep their order, so the first match wins
+  as before.
+
+[`o2_compile_time_parity_test.aln`](../tests/compiler/perf/o2_compile_time_parity_test.aln), part of
+`make test-umac-batch-image` and the native runner, compares the emitted bytes with the host expansion at `-O1`, `-O2` and
+`-Os` and bounds both costs by allocation counts. Expansion results and gensym IDs do not depend on either rule.
+
 ## In-process compilation
 
 The runtime refuses every sandbox call inside another sandbox or inside `xa-try`, including the host probe that decides
