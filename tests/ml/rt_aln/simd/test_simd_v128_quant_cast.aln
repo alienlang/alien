@@ -1,0 +1,1208 @@
+;;; Pure-Alien numerical, ABI, dual-end page-guard and live-fenv v128 tests.
+;;; No generated C/assembly, C oracles or build-aux. Auto-discovered by rt_aln.
+;;; ALIEN_NO_SIMD=1 selects the stateless scalar mirror, otherwise baseline v128.
+;;; ALIEN_V128_QUANT_CAST_BENCH=1 compares all six exports at small/large sizes.
+;;; ALIEN_V128_QUANT_CAST_FAULTS=1 checks byte-distinct function-scoped mutants
+;;; at -O1/-O2/-Os, plus a surviving noop. ALIEN_V128_QUANT_CAST_TEST_BIN names this executable.
+;;; ALIEN_V128_QUANT_CAST_SO selects one prebuilt library for Memcheck/mutants.
+;;; The kernel has no writable dispatch state: init(off) returns the host's
+;;; selection; has_simd() reports architectural SSE2/NEON capability. The host
+;;; compiles the same scalar helpers by replacing only vector call sites.
+
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-fegetenv "fegetenv" ((env c-ptr)) -> i32)
+(extern-c c-fesetenv "fesetenv" ((env c-ptr)) -> i32)
+(extern-c c-feclear "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-fetest "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-feenable "feenableexcept" ((mask i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (rlim c-ptr)) -> i32)
+(extern-c c-prctl "prctl" ((option i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-_exit "_exit" ((status i32)) -> void)
+
+;; Loaded entry points, all exercised below rather than merely resolved.
+(struct Api (amax i64) (quant i64) (dequant i64) (q8 i64) (i4 i64) (pack4 i64) (overlap i64) (isa i64)
+  (init i64))
+
+;; Fail closed with a unique diagnostic for mutation-test attribution.
+(def- must! ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "simd_v128_quant_cast: " label))))
+
+;; Allocate exact-size buffers; empty operands still have a valid pointer.
+(def- buf ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (if (fx< n 1) 1 n))))
+    (must! (not (= p 0)) "allocation") p))
+
+;; Release the entire fixture after successful checks.
+(def- free-all! ((xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (c-free (car xs)) (free-all! (cdr xs)))))
+
+;; Float element access, retaining independent scalar f64 arithmetic in the oracle.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Float element write with one binary32 rounding.
+(def- f32! ((p i64) (i i64) (v f64)) -> i64 !ffi
+  (progn (ffi-write-f32 p (fx* i 4) v) 0))
+;; Store raw float bits through two supported little-endian halfword stores.
+(def- put32! ((p i64) (off i64) (u i64)) -> i64 !ffi
+  (progn (ffi-write-u16 p off (fxand u 65535)) (ffi-write-u16 p (fx+ off 2) (fxshr u 16)) 0))
+;; Explicitly round each oracle arithmetic operation to f32.
+(def- rf ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+;; Magnitude without changing NaN handling in worst-gap.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; Never let an unordered comparison turn a NaN error into a successful threshold.
+(def- worst-gap ((a f64) (b f64)) -> f64
+  (if (not (and (f64= a a) (f64= b b))) (f64/ 1.0 0.0) (absf (f64- a b))))
+
+;; Resolve a required symbol, without accepting an absent kernel as a skip.
+(def- entry ((h i64) (name str)) -> i64 !ffi
+  (let ((p (c-dlsym h name))) (must! (not (= p 0)) (cat "symbol " name)) p))
+;; Resolve the complete ABI.
+(def- api! ((h i64)) -> Api !ffi
+  (make-api (entry h "v128_row_absmax_f32") (entry h "v128_quantize_row_i8")
+    (entry h "v128_dequantize_row_i8") (entry h "v128_pack_q8_0_blocks")
+    (entry h "v128_dequant_i4_sym_f32") (entry h "v128_pack_i4_sym")
+    (entry h "v128_quant_cast_check_overlap") (entry h "v128_quant_cast_has_simd")
+    (entry h "v128_quant_cast_init")))
+
+;; Row absmax or Q8_0 pack call.
+(def- call3 ((f i64) (dst i64) (src i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64) -> i64) f dst src n))
+;; Quantization or INT4 packing call.
+(def- quant! ((f i64) (dst i64) (scale i64) (src i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64) -> i64) f dst scale src n))
+;; Dequantization call (scale is the third argument, not the second).
+(def- dequant! ((f i64) (dst i64) (src i64) (scale i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64) -> i64) f dst src scale n))
+;; Unsigned overlap ABI, including high-bit synthetic addresses never dereferenced.
+(def- overlap! ((api Api) (a int) (an int) (b int) (bn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (api-overlap api) a an b bn))
+
+;; Scalar absmax on finite fixtures, using a different reduction from production.
+(def- absmax-ref ((x i64) (i i64) (n i64) (best f64)) -> f64 !ffi
+  (if (fx>= i n) best
+    (let ((a (absf (f32@ x i))))
+      (absmax-ref x (fx+ i 1) n (if (f64> a best) a best)))))
+;; Compute the specified f32 scale, including the positive subnormal floor.
+(def- scale-ref ((a f64) (limit f64)) -> f64
+  (let ((v (rf (f64/ a limit))))
+    (if (and (f64= v 0.0) (f64> a 0.0)) (f32-bits->f64 1) v)))
+;; Nearest-even via floor and the fractional part, independent of production bits.
+(def- rne-ref ((x f64)) -> i64
+  (let* ((lo (f64-floor x)) (v (int lo)) (d (f64- x lo)))
+    (if (or (f64> d 0.5) (and (f64= d 0.5) (not (fx= (fxand v 1) 0)))) (fx+ v 1) v)))
+;; Quantize one finite value under the documented division contract.
+(def- code-ref ((x f64) (scale f64) (limit f64)) -> i64
+  (if (f64= scale 0.0) 0
+    (let ((v (rf (f64/ x scale))))
+      (rne-ref (cond ((f64> v limit) limit) ((f64< v (f64- 0.0 limit)) (f64- 0.0 limit)) (t v))))))
+;; Decode a raw byte, including -128 supplied by independent callers.
+(def- signed8 ((b i64)) -> i64 (if (fx> b 127) (fx- b 256) b))
+
+;; Deterministic non-repeating fixtures: SplitMix64 avalanche of (i + 13),
+;; full period 2^64, so benchmark arrays never repeat across all elements.
+(def- bench-hash ((i i64)) -> i64
+  (let* ((z (u64+ (u64* (u64+ i 13) 6364136223846793005) 1442695040888963407))
+         (a (u64* (u64-xor z (u64-shr z 30)) 12128707989193245525))
+         (b (u64* (u64-xor a (u64-shr a 27)) 10723151780598845931))
+         (h (u64-xor b (u64-shr b 31)))
+         (w (u64-and h 1152921504606846975)))
+    (if (fixnump w) (fx+ w 0) 0)))
+;; Map the 60-bit hash to [-1,1) through a single f64 division.
+(def- fill! ((x i64) (i i64) (n i64) (mode i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((h (bench-hash i))
+           (v (f64/ (f64 (fx- h 576460752303423488)) 576460752303423488.0))
+           (a (cond ((fx= mode 0) v) ((fx= mode 1) 0.0) ((fx= mode 2) (f64* v 1e-38))
+                    ((fx= mode 3) (f64* v 1e38)) ((fx= mode 4) (f64* v (f32-bits->f64 1)))
+                    (t (if (fx= i (fx- n 1)) 127.0 (f64/ (f64 (fx- (fxand i 255) 127)) 2.0))))))
+      (f32! x i a) (fill! x (fx+ i 1) n mode))))
+
+;; Compare every code and every dequantized bit, not just a aggregate error bound.
+(def- check-codes! ((x i64) (q i64) (y i64) (n i64) (scale f64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((want (code-ref (f32@ x i) scale 127.0)) (got (signed8 (ffi-read-u8 q i)))
+           (value (rf (f64* (f64 want) scale))))
+      (must! (fx= want got) (cat "i8 code lane " (str i) " expected " (str want) " got " (str got)))
+      (must! (= (ffi-read-u32 y (fx* i 4)) (f64->f32-bits value)) "i8 dequant bits")
+      (must! (f64= (worst-gap value (f32@ y i)) 0.0) "i8 worst-gap")
+      (check-codes! x q y n scale (fx+ i 1)))))
+
+;; Check one row on deliberately byte-unaligned, exact-boundary allocations.
+(def- row! ((api Api) (n i64) (mode i64)) -> i64 !ffi
+  (let* ((x0 (buf (fx+ (fx* n 4) 1))) (q0 (buf (fx+ n 1))) (y0 (buf (fx+ (fx* n 4) 1)))
+         (x (ffi-ptr-add x0 1)) (q (ffi-ptr-add q0 1)) (y (ffi-ptr-add y0 1))
+         (sc (buf 4)) (a (buf 4)))
+    (fill! x 0 n mode)
+    (ffi-memset q0 165 (fx+ n 1))
+    (ffi-memset y0 165 (fx+ (fx* n 4) 1))
+    (must! (fx= (call3 (api-amax api) a x n) 0) "absmax status")
+    (let* ((am (absmax-ref x 0 n 0.0)) (scale (scale-ref am 127.0)))
+      (must! (= (ffi-read-u32 a 0) (f64->f32-bits am)) "absmax bits")
+      (must! (fx= (quant! (api-quant api) q sc x n) 0) "quant status")
+      (must! (= (ffi-read-u32 sc 0) (f64->f32-bits scale)) "row scale bits")
+      (must! (fx= (dequant! (api-dequant api) y q sc n) 0) "dequant status")
+      (check-codes! x q y n scale 0))
+    (must! (and (fx= (ffi-read-u8 q0 0) 165) (fx= (ffi-read-u8 y0 0) 165)) "leading canaries")
+    (free-all! (list x0 q0 y0 sc a))))
+
+;; INT4 pack, all nibble patterns, odd tails and independent unpacked values.
+(def- i4! ((api Api) (n i64) (mode i64)) -> i64 (!ffi !dyn)
+  (let* ((x (buf (fx* n 4))) (nb (fx/ (fx+ n 1) 2)) (q (buf nb)) (y (buf (fx* n 4))) (sc (buf 4)))
+    (fill! x 0 n mode)
+    (must! (fx= (quant! (api-pack4 api) q sc x n) 0) "INT4 pack status")
+    (let ((scale (scale-ref (absmax-ref x 0 n 0.0) 7.0)))
+      (must! (= (ffi-read-u32 sc 0) (f64->f32-bits scale)) "INT4 scale")
+      (let ((loop (lambda (self i)
+                    (if (fx>= i n) 0
+                      (let* ((b (ffi-read-u8 q (fx/ i 2)))
+                             (c (fx- (fxand (fxshr b (fx* (fxand i 1) 4)) 15) 8)))
+                        (must! (fx= c (code-ref (f32@ x i) scale 7.0)) "INT4 packed code")
+                        (self self (fx+ i 1)))))))
+        (loop loop 0))
+      (if (fx= (fxand n 1) 1) (must! (fx= (fxshr (ffi-read-u8 q (fx- nb 1)) 4) 8) "INT4 odd high nibble") 0))
+    (ffi-memset q 0 nb)
+    (let ((loop (lambda (self i)
+                  (if (fx>= i nb) 0
+                    (progn (ffi-write-u8 q i (fxand (fx* i 37) 255)) (self self (fx+ i 1))))))) (loop loop 0))
+    (f32! sc 0 0.125)
+    (must! (fx= (dequant! (api-i4 api) y q sc n) 0) "INT4 unpack status")
+    (let ((loop (lambda (self i)
+                  (if (fx>= i n) 0
+                    (let* ((b (ffi-read-u8 q (fx/ i 2)))
+                           (c (fx- (fxand (fxshr b (fx* (fxand i 1) 4)) 15) 8)))
+                      (must! (= (ffi-read-u32 y (fx* i 4)) (f64->f32-bits (f64* (f64 c) 0.125))) "INT4 unpack bits")
+                      (self self (fx+ i 1))))))) (loop loop 0))
+    (free-all! (list x q y sc))))
+
+;; Pin subnormal scale rounding, with both signs and an independently checked neighbor.
+(def- i4-subnormal-row! ((api Api) (lo i64) (hi i64)) -> i64 (!ffi !io)
+  (let* ((x (buf 8)) (q (buf 3)) (sc (buf 4))
+         (label (cat "INT4 subnormal {" (str lo) "," (str hi) "}")))
+    (put32! x 0 (if (fx< lo 0) (fx+ 2147483648 (fx- 0 lo)) lo))
+    (put32! x 4 (if (fx< hi 0) (fx+ 2147483648 (fx- 0 hi)) hi))
+    (ffi-memset q 165 3)
+    (print (cat "[TEST] " label))
+    (must! (fx= (quant! (api-pack4 api) (ffi-ptr-add q 1) sc x 2) 0) (cat label " status"))
+    (let* ((s (scale-ref (absmax-ref x 0 2 0.0) 7.0))
+           (a (code-ref (f32@ x 0) s 7.0)) (b (code-ref (f32@ x 1) s 7.0))
+           (want (fxor (fx+ a 8) (fxshl (fx+ b 8) 4))))
+      (must! (= (ffi-read-u32 sc 0) (f64->f32-bits s)) (cat label " scale"))
+      (must! (fx= (ffi-read-u8 q 1) want) (cat label " packed byte expected=" (str want)))
+      (must! (and (fx= (ffi-read-u8 q 0) 165) (fx= (ffi-read-u8 q 2) 165)) (cat label " neighbors")))
+    (free-all! (list x q sc))))
+
+;; Every reviewer witness plus signed paired rows at each scale-rounding boundary.
+(def- i4-subnormals! ((api Api)) -> i64 (!ffi !io !dyn)
+  (i4-subnormal-row! api -10 0) (i4-subnormal-row! api 0 -10)
+  (i4-subnormal-row! api 10 10) (i4-subnormal-row! api -10 -10)
+  (i4-subnormal-row! api 10 0) (i4-subnormal-row! api -8 0)
+  (i4-subnormal-row! api 0 -8) (i4-subnormal-row! api 10 -10)
+  (let ((loop (lambda (loop xs)
+    (if (null xs) 0
+      (let ((v (car xs)))
+        (i4-subnormal-row! api v 0) (i4-subnormal-row! api (fx- 0 v) 0)
+        (i4-subnormal-row! api 0 v) (i4-subnormal-row! api 0 (fx- 0 v))
+        (i4-subnormal-row! api v v) (i4-subnormal-row! api (fx- 0 v) v)
+        (i4-subnormal-row! api v (fx- 0 v)) (i4-subnormal-row! api (fx- 0 v) (fx- 0 v))
+        (loop loop (cdr xs))))))) (loop loop (list 8 9 10 15 16 17 23 24 30 31 38 45)))
+  (print "[PASS] INT4 subnormal clamp: all signed 2^-149 witnesses and neighbor bytes") 0)
+
+;; Inactive decode lanes cannot overflow, and invalid scales must be rejected raw.
+(def- decode-tail! ((api Api) (n i64) (bits i64) (i4 bool)) -> i64 (!ffi !io !dyn)
+  (let* ((q (buf (if i4 (fx/ (fx+ n 1) 2) n))) (y (buf (fx* n 4))) (sc (buf 4)) (env (buf 128))
+         (valid (fx< bits 2139095040)) (mask 9)
+         (label (cat "decode tail n=" (str n) " scale_bits=" (str bits) " INT4=" (str i4))))
+    (ffi-memset q (if i4 153 1) (if i4 (fx/ (fx+ n 1) 2) n))
+    (ffi-memset y 165 (fx* n 4)) (put32! sc 0 bits)
+    (must! (fx= (c-fegetenv env) 0) "tail save fenv")
+    (must! (fx= (c-feclear 61) 0) "tail clear fenv")
+    (must! (fx>= (c-feenable mask) 0) "tail enable FE_OVERFLOW|FE_INVALID")
+    (print (cat "[TEST] live feenableexcept(FE_OVERFLOW|FE_INVALID) " label))
+    (must! (fx= (dequant! (if i4 (api-i4 api) (api-dequant api)) y q sc n) (if valid 0 -1)) label)
+    (must! (fx= (c-fetest 61) 0) (cat label " raised FP flags"))
+    (must! (fx= (c-fesetenv env) 0) "tail restore fenv")
+    (let ((loop (lambda (loop i)
+      (if (fx>= i n) 0
+        (progn (must! (= (ffi-read-u32 y (fx* i 4)) (if valid bits 2779096485)) (cat label " output"))
+               (loop loop (fx+ i 1))))))) (loop loop 0))
+    (free-all! (list q y sc env))))
+
+;; Include FLT_MAX, 1e33 and odd INT4 tails with both overflow and invalid trapped.
+(def- decode-tails! ((api Api)) -> i64 (!ffi !io !dyn)
+  (let ((scales (lambda (scales xs)
+    (if (null xs) 0
+      (progn
+        (let ((lengths (lambda (lengths ns)
+          (if (null ns) 0
+            (progn (decode-tail! api (car ns) (car xs) nil) (decode-tail! api (car ns) (car xs) t)
+                   (lengths lengths (cdr ns))))))) (lengths lengths (list 1 8 15 17 31)))
+        (scales scales (cdr xs)))))))
+    (scales scales (list 2139095039 (f64->f32-bits 1e33) 2139095040 4286578688 2143289345 2139095041)))
+  (print "[PASS] decode tails: FLT_MAX/1e33, odd INT4, Inf/NaN rejection, zero FP flags with traps") 0)
+
+;; Exhaust all 256 signed byte patterns, including externally supplied -128.
+(def- raw-i8! ((api Api)) -> i64 (!ffi !dyn)
+  (let ((q (buf 256)) (y (buf 1024)) (sc (buf 4)))
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 256) 0
+                    (progn (ffi-write-u8 q i i) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((scales (lambda (self xs)
+                    (if (null xs) 0
+                      (progn
+                        (f32! sc 0 (car xs))
+                        (must! (fx= (dequant! (api-dequant api) y q sc 256) 0) "raw i8 status")
+                        (let ((lanes (lambda (ls i)
+                                       (if (fx>= i 256) 0
+                                         (progn
+                                           (must! (= (ffi-read-u32 y (fx* i 4))
+                                                      (f64->f32-bits (f64* (f64 (signed8 i)) (f32@ sc 0))))
+                                                  "raw i8 dequant bits")
+                                           (ls ls (fx+ i 1))))))) (lanes lanes 0))
+                        (self self (cdr xs))))))) (scales scales (list 0.0 0.125 1e-38 1e38)))
+    (free-all! (list q y sc))))
+
+;; Exact powers of two used to decode half encodings, without production bit rebias.
+(def- pow2 ((e i64) (v f64)) -> f64
+  (cond ((fx= e 0) v) ((fx> e 0) (pow2 (fx- e 1) (f64* v 2.0)))
+        (t (pow2 (fx+ e 1) (f64/ v 2.0)))))
+;; Decode positive finite f16 as an exact binary64 number.
+(def- half-value ((h i64)) -> f64
+  (let ((e (fxshr h 10)) (m (fxand h 1023)))
+    (if (fx= e 0) (f64/ (f64 m) 16777216.0) (pow2 (fx- e 25) (f64 (fx+ 1024 m))))))
+;; Binary-search adjacent half encodings; select the nearest, with even ties.
+(def- half-search ((x f64) (lo i64) (hi i64)) -> i64
+  (if (fx<= (fx- hi lo) 1)
+    (let ((a (f64- x (half-value lo))) (b (f64- (half-value hi) x)))
+      (if (or (f64< a b) (and (f64= a b) (fx= (fxand lo 1) 0))) lo hi))
+    (let ((mid (fx/ (fx+ lo hi) 2)))
+      (if (f64< x (half-value mid)) (half-search x lo mid) (half-search x mid hi)))))
+;; Half overflow has a finite rounding threshold, not merely x > 65504.
+(def- half-ref ((x f64)) -> i64
+  (cond ((not (f64< x 65520.0)) 31744) ((not (f64< x 65504.0)) 31743) (t (half-search x 0 31743))))
+
+;; True GGML 34-byte blocks with independent f16 scale and every signed code.
+(def- q8! ((api Api) (n i64) (mode i64)) -> i64 (!ffi !dyn)
+  (let* ((x (buf (fx* n 4))) (q (buf (fx* (fx/ n 32) 34))))
+    (fill! x 0 n mode)
+    (must! (fx= (call3 (api-q8 api) q x n) 0) "Q8_0 status")
+    (let ((loop (lambda (self i)
+                  (if (fx>= i n) 0
+                    (let* ((base (fx* (fx/ i 32) 34)) (xp (ffi-ptr-add x (fx* i 4)))
+                           (scale (scale-ref (absmax-ref xp 0 32 0.0) 127.0))
+                           (lanes (lambda (ls j)
+                                    (if (fx>= j 32) 0
+                                      (progn
+                                        (must! (fx= (signed8 (ffi-read-u8 q (fx+ (fx+ base 2) j)))
+                                                     (code-ref (f32@ xp j) scale 127.0)) "Q8_0 code")
+                                        (ls ls (fx+ j 1)))))))
+                      (must! (fx= (ffi-read-u16 q base) (half-ref scale)) "Q8_0 half scale")
+                      (lanes lanes 0) (self self (fx+ i 32))))))) (loop loop 0))
+    (free-all! (list x q))))
+
+;; Half subnormal/normal boundaries, even/odd ties and the finite overflow threshold.
+(def- q8-half-edges! ((api Api) (xs (list f64))) -> i64 (!ffi !dyn)
+  (if (null xs) 0
+    (let ((x (buf 128)) (q (buf 34)))
+      (let ((loop (lambda (self i)
+                    (if (fx>= i 32) 0
+                      (progn (f32! x i (f64* (car xs) 127.0)) (self self (fx+ i 1))))))) (loop loop 0))
+      (must! (fx= (call3 (api-q8 api) q x 32) 0) "Q8 half boundary status")
+      (must! (fx= (ffi-read-u16 q 0) (half-ref (scale-ref (f32@ x 0) 127.0))) "Q8 half rounding boundary")
+      (free-all! (list x q)) (q8-half-edges! api (cdr xs)))))
+
+;; 9e6 / 127 is in [65536, 131072): exp=143 must encode +Inf, not a NaN.
+(def- q8-half-overflow! ((api Api)) -> i64 !ffi
+  (let ((x (buf 128)) (q (buf 34)))
+    (ffi-memset x 0 128) (f32! x 0 -9e6)
+    (must! (fx= (call3 (api-q8 api) q x 32) 0) "Q8_0 9e6 block status")
+    (must! (fx= (ffi-read-u16 q 0) 31744) "Q8_0 9e6 block scale must be +Inf (0x7c00)")
+    (free-all! (list x q))))
+
+;; Exercise every short tail and all required shapes for all numerical fixture families.
+(def- shapes! ((api Api) (ns (list i64))) -> i64 (!ffi !dyn)
+  (if (null ns) 0
+    (progn
+      (let ((loop (lambda (self mode)
+                    (if (fx>= mode 6) 0
+                      (progn (row! api (car ns) mode) (i4! api (car ns) mode)
+                             (self self (fx+ mode 1))))))) (loop loop 0))
+      (shapes! api (cdr ns)))))
+
+;; Invoke a public ABI using positional pointers for generic boundary fixtures.
+(def- boundary-call! ((api Api) (kind i64) (a i64) (b i64) (c i64)) -> i64 !ffi
+  (cond ((fx= kind 0) (call3 (api-amax api) a b 32))
+        ((fx= kind 1) (call3 (api-q8 api) a b 64))
+        ((fx= kind 2) (quant! (api-quant api) a b c 32))
+        ((fx= kind 3) (quant! (api-pack4 api) a b c 32))
+        ((fx= kind 4) (dequant! (api-dequant api) a b c 32))
+        (t (dequant! (api-i4 api) a b c 32))))
+
+;; Place both orders of one-byte final-element overlap and exact adjacency.
+;; Snapshot the whole arena so every output, not just its first byte, stays checked.
+(def- boundary-pair! ((api Api) (kind i64) (sizes (list i64)) (pa i64) (pb i64)) -> i64 (!ffi !dyn)
+  (let ((mem (buf 768)) (saved (buf 768))
+        (an (nth pa sizes)) (bn (nth pb sizes)))
+    (let ((dirs (lambda (self dir)
+                  (if (fx>= dir 2) 0
+                    (progn
+                      (let ((cases (lambda (cs overlap)
+                                     (if (fx< overlap 0) 0
+                                       (let* ((ao (if (fx= dir 0) 128 (fx- (fx+ 128 bn) overlap)))
+                                              (bo (if (fx= dir 0) (fx- (fx+ 128 an) overlap) 128))
+                                              (ptrs (list (ffi-ptr-add mem (if (fx= pa 0) ao (if (fx= pb 0) bo 512)))
+                                                          (ffi-ptr-add mem (if (fx= pa 1) ao (if (fx= pb 1) bo 512)))
+                                                          (ffi-ptr-add mem (if (fx= pa 2) ao (if (fx= pb 2) bo 512)))))
+                                              (label (cat "last-byte/adjacent kind=" (str kind) " pair="
+                                                (str pa) "/" (str pb)
+                                                          " dir=" (str dir) " overlap=" (str overlap))))
+                                         (ffi-memset mem 0 768)
+                                         (if (fx>= kind 2) (f32! (nth (if (fx< kind 4) 1 2) ptrs) 0 1.0) 0)
+                                         (ffi-memcpy saved mem 768)
+                                         (must! (fx= (boundary-call! api kind (nth 0 ptrs) (nth 1 ptrs) (nth 2 ptrs))
+                                                      (if (fx= overlap 1) -1 0)) label)
+                                         (if (fx= overlap 1) (must! (ffi-memeq mem 0 saved 0 768) (cat
+                                           label " wrote output")) 0)
+                                         (cs cs (fx- overlap 1))))))) (cases cases 1))
+                      (self self (fx+ dir 1))))))) (dirs dirs 0))
+    (free-all! (list mem saved))))
+
+;; All twelve input/output and output/output pairs, each in both address orders.
+(def- boundaries! ((api Api)) -> i64 (!ffi !dyn)
+  (boundary-pair! api 0 (list 4 128 0) 0 1)
+  (boundary-pair! api 1 (list 68 256 0) 0 1)
+  (let ((loop (lambda (self kinds)
+                (if (null kinds) 0
+                  (let* ((kind (car kinds))
+                         (sizes (cond ((fx= kind 2) (list 32 4 128)) ((fx= kind 3) (list 16 4 128))
+                                      ((fx= kind 4) (list 128 32 4)) (t (list 128 16 4)))))
+                    (boundary-pair! api kind sizes 0 1)
+                    (boundary-pair! api kind sizes 0 2)
+                    (if (fx< kind 4) (boundary-pair! api kind sizes 1 2) 0)
+                    (self self (cdr kinds))))))) (loop loop (list 2 3 4 5))) 0)
+
+;; No floating operation on raw Inf, quiet NaN or signaling NaN with INVALID trapped.
+(def- invalid-traps! ((api Api)) -> i64 (!ffi !io !dyn)
+  (let ((x (buf 256)) (q (buf 64)) (sc (buf 4)) (a (buf 4)) (env (buf 128)))
+    (print "[TEST] live feenableexcept(FE_INVALID), 64 floats, nonfinite lane 5")
+    (must! (fx= (c-fegetenv env) 0) "save fenv")
+    (let ((loop (lambda (self bits)
+                  (if (null bits) 0
+                    (progn
+                      (fill! x 0 64 0) (put32! x 20 (car bits))
+                      (ffi-memset q 165 64) (put32! sc 0 1065353216)
+                      (must! (fx= (c-feclear 1) 0) "clear FE_INVALID")
+                      (must! (fx>= (c-feenable 1) 0) "enable FE_INVALID")
+                      (must! (fx= (call3 (api-amax api) a x 64) 0) "trapped absmax status")
+                      (must! (= (ffi-read-u32 a 0) (car bits)) "trapped absmax bits")
+                      (must! (fx= (quant! (api-quant api) q sc x 64) -1) "trapped quant status")
+                      (must! (fx= (quant! (api-pack4 api) q sc x 64) -1) "trapped INT4 status")
+                      (must! (fx= (call3 (api-q8 api) q x 64) -1) "trapped Q8 status")
+                      (must! (fx= (c-fetest 1) 0) "raised FE_INVALID")
+                      (must! (fx= (c-fesetenv env) 0) "restore fenv")
+                      (let ((bytes (lambda (bs i)
+                                     (if (fx>= i 64) 0
+                                       (progn (must! (fx= (ffi-read-u8 q i) 165) "trap wrote codes")
+                                              (bs bs (fx+ i 1))))))) (bytes bytes 0))
+                      (must! (= (ffi-read-u32 sc 0) 1065353216) "trap wrote scale")
+                      (self self (cdr bits))))))) (loop loop (list 2139095040 2143289345 2139095041)))
+    (print "[PASS] live FE_INVALID traps: Inf, quiet NaN and signaling NaN")
+    (free-all! (list x q sc a env))))
+
+;; FLT_TRUE_MIN survives absmax and tiny scales never overflow.
+;; Division x/scale never forms 1/scale, so no FE_OVERFLOW can fire.
+(def- overflow-traps! ((api Api)) -> i64 (!ffi !io !dyn)
+  (let ((x (buf 256)) (q (buf 128)) (sc (buf 4)) (a (buf 4)) (env (buf 128)))
+    (print "[TEST] live feenableexcept(FE_OVERFLOW) 0x7f INT8 and 0x07 INT4")
+    (must! (fx= (c-fegetenv env) 0) "overflow save fenv")
+    (must! (fx= (c-feclear 61) 0) "overflow clear fenv")
+    (must! (fx>= (c-feenable 8) 0) "overflow enable FE_OVERFLOW")
+    (fill! x 0 32 0) (put32! x 0 2139095039)
+    (must! (fx= (quant! (api-quant api) q sc x 32) 0) "0x7f INT8 status")
+    (must! (fx= (quant! (api-pack4 api) q sc x 32) 0) "0x07 INT4 status")
+    (must! (fx= (call3 (api-q8 api) q x 32) 0) "0x7f Q8 status")
+    (must! (fx= (c-fetest 8) 0) "0x7f/0x07 raised FE_OVERFLOW")
+    (f32! x 0 1e-38) (ffi-memset (ffi-ptr-add x 4) 0 124)
+    (must! (fx= (quant! (api-quant api) q sc x 32) 0) "[1e-38,0] status")
+    (must! (fx= (c-fetest 8) 0) "[1e-38,0] raised FE_OVERFLOW")
+    (fill! x 0 64 4)
+    (must! (fx= (call3 (api-q8 api) q x 64) 0) "two-block Q8 status")
+    (must! (fx= (c-fetest 8) 0) "two-block Q8 raised FE_OVERFLOW")
+    (put32! x 0 1) (ffi-memset (ffi-ptr-add x 4) 0 28)
+    (must! (fx= (call3 (api-amax api) a x 8) 0) "true-min absmax status")
+    (must! (= (ffi-read-u32 a 0) 1) "true-min absmax bits (DAZ-immune)")
+    (must! (fx= (c-fetest 8) 0) "true-min raised FE_OVERFLOW")
+    (must! (fx= (c-fesetenv env) 0) "overflow restore fenv")
+    (print "[PASS] live FE_OVERFLOW traps: 0x7f/0x07/[1e-38,0], two-block Q8, true-min")
+    (free-all! (list x q sc a env))))
+
+;; Each special, including -sNaN (0xff800001), is alone in every lane.
+;; Trapping makes accidental FP handling fatal.
+(def- single-specials! ((api Api)) -> i64 (!ffi !io !dyn)
+  (let ((x (buf 256)) (q (buf 80)) (sc (buf 4)) (a (buf 4)) (env (buf 128)))
+    (must! (fx= (c-fegetenv env) 0) "single-lane save fenv")
+    (let ((bits (lambda (bits xs)
+      (if (null xs) 0
+        (progn
+          (let ((lanes (lambda (lanes lane)
+            (if (fx>= lane 8) 0
+              (let* ((u (car xs)) (mag (fxand u 2147483647))
+                     (want (if (fx> mag 2139095040) u mag))
+                     (label (cat "single-special lane=" (str lane) " bits=" (str u))))
+                (fill! x 0 64 0) (put32! x (fx* lane 4) u)
+                (ffi-memset q 165 80) (put32! sc 0 1065353216)
+                (print (cat "[TEST] live feenableexcept " label))
+                (must! (fx= (c-feclear 1) 0) "single-lane clear")
+                (must! (fx>= (c-feenable 1) 0) "single-lane enable")
+                (must! (fx= (call3 (api-amax api) a x 8) 0) (cat label " absmax status"))
+                (must! (= (ffi-read-u32 a 0) want) (cat label " absmax bits"))
+                (must! (fx= (quant! (api-quant api) q sc x 8) -1) (cat label " INT8 accepted"))
+                (must! (fx= (quant! (api-pack4 api) q sc x 8) -1) (cat label " INT4 accepted"))
+                (must! (fx= (call3 (api-q8 api) q x 64) -1) (cat label " Q8 accepted"))
+                (must! (fx= (c-fetest 1) 0) (cat label " FE_INVALID"))
+                (must! (fx= (c-fesetenv env) 0) "single-lane restore")
+                (let ((bytes (lambda (bytes i)
+                  (if (fx>= i 80) 0
+                    (progn (must! (fx= (ffi-read-u8 q i) 165) (cat label " wrote codes")) (bytes bytes (fx+ i 1)))))))
+                  (bytes bytes 0))
+                (must! (= (ffi-read-u32 sc 0) 1065353216) (cat label " wrote scale"))
+                (lanes lanes (fx+ lane 1))))))) (lanes lanes 0))
+          (bits bits (cdr xs))))))) (bits bits (list 2143289345 4290772993 2139095041 4286578689 2139095040 4286578688)))
+    (let ((tail-ns (lambda (tail-ns ns)
+      (if (null ns) 0
+        (let ((n (car ns)))
+          (let ((bits (lambda (bits xs)
+            (if (null xs) 0
+              (let ((u (car xs)))
+                (let ((lanes (lambda (lanes lane)
+                  (if (fx>= lane n) 0
+                    (let* ((mag (fxand u 2147483647))
+                           (want (if (fx> mag 2139095040) u mag))
+                           (label (cat "tail-special n=" (str n) " lane=" (str lane) " bits=" (str u))))
+                      (let ((init (lambda (init i)
+                        (if (fx>= i n) 0
+                          (progn (put32! x (fx* i 4) 1065353216) (init init (fx+ i 1)))))))
+                        (init init 0))
+                      (put32! x (fx* lane 4) u)
+                      (ffi-memset q 165 80) (put32! sc 0 1065353216)
+                      (must! (fx= (c-feclear 1) 0) "tail-lane clear")
+                      (must! (fx>= (c-feenable 1) 0) "tail-lane enable")
+                      (must! (fx= (call3 (api-amax api) a x n) 0) (cat label " absmax status"))
+                      (must! (= (ffi-read-u32 a 0) want) (cat label " absmax bits"))
+                      (must! (fx= (quant! (api-quant api) q sc x n) -1) (cat label " INT8 accepted"))
+                      (must! (fx= (quant! (api-pack4 api) q sc x n) -1) (cat label " INT4 accepted"))
+                      (must! (fx= (c-fetest 1) 0) (cat label " FE_INVALID"))
+                      (must! (fx= (c-fesetenv env) 0) "tail-lane restore")
+                      (let ((bytes (lambda (bytes i)
+                        (if (fx>= i 80) 0
+                          (progn (must! (fx= (ffi-read-u8 q i) 165) (cat label " wrote codes")) (bytes
+                            bytes (fx+ i 1)))))))
+                        (bytes bytes 0))
+                      (must! (= (ffi-read-u32 sc 0) 1065353216) (cat label " wrote scale"))
+                      (lanes lanes (fx+ lane 1)))))))
+                  (lanes lanes (if (fx> n 8) 8 0)))
+                (bits bits (cdr xs)))))))
+            (bits bits (list 2143289345 4290772993 2139095041 4286578689 2139095040 4286578688)))
+          (tail-ns tail-ns (cdr ns)))))))
+      (tail-ns tail-ns (list 1 5 7 9 15 17 21)))
+    (print "[PASS] all 8 lanes + tails: signed qNaN/sNaN and +/-Inf with FE_INVALID trapped")
+    (free-all! (list x q sc a env))))
+
+;; The ninth packed byte (at mem+8) is the sole overlapping byte for both pack (output=mem, input=mem+8)
+;; and decode (source=mem, output=mem+8); floor(n/2) would incorrectly accept it.
+(def- odd-pack-overlap! ((api Api)) -> i64 !ffi
+  (let ((mem (buf 128)) (saved (buf 128)) (sc (buf 4)))
+    (ffi-memset mem 165 128) (fill! (ffi-ptr-add mem 8) 0 17 0)
+    (put32! sc 0 1065353216) (ffi-memcpy saved mem 128)
+    (must! (fx= (quant! (api-pack4 api) mem sc (ffi-ptr-add mem 8) 17) -1) "odd INT4 n=17 last-byte overlap")
+    (must! (fx= (dequant! (api-i4 api) (ffi-ptr-add mem 8) mem sc 17) -1) "odd INT4 decode n=17 last-byte overlap")
+    (must! (ffi-memeq mem 0 saved 0 128) "odd INT4 wrote sentinel")
+    (must! (= (ffi-read-u32 sc 0) 1065353216) "odd INT4 wrote scale")
+    (free-all! (list mem saved sc))))
+
+;; Small negative scale (least subnormal) must be rejected on decode.
+(def- pten-test-negnorm! ((fs (list i64)) (sc i64) (q i64) (x i64)) -> i64 (!ffi !dyn)
+  (put32! sc 0 2147483649)
+  (let ((loop (lambda (self fns)
+                (if (null fns) 0
+                  (progn (must! (fx= (dequant! (car fns) q x sc 0) -1) "empty small negative scale")
+                         (self self (cdr fns))))))) (loop loop fs)))
+
+;; Check the unsigned, non-dereferencing ABI before using any synthetic pointers.
+(def- overlap-contract! ((api Api)) -> i64 !ffi
+  (must! (fx= (overlap! api 100 4 104 8) 0) "direct overlap: adjacent ranges must be disjoint")
+  (must! (fx= (overlap! api 104 8 100 4) 0) "direct overlap: reverse adjacency must be disjoint")
+  (must! (fx= (overlap! api 100 5 104 8) 1) "direct overlap: one-byte intersection")
+  (must! (fx= (overlap! api 104 8 100 5) 1) "direct overlap: reversed one-byte intersection")
+  (must! (fx= (overlap! api 100 0 100 5) 0) "direct overlap: empty range must be disjoint")
+  (must! (fx= (overlap! api 18446744073709551612 8 100 1) 1) "direct overlap: first endpoint wraps")
+  (must! (fx= (overlap! api 100 1 18446744073709551612 8) 1) "direct overlap: second endpoint wraps")
+  (must! (fx= (overlap! api 100 0 18446744073709551614 4) 1) "direct overlap: wrap before empty range")
+  (must! (fx= (overlap! api 9223372036854775808 4 100 4) 0) "direct overlap: unsigned high bit is disjoint")
+  (must! (fx= (overlap! api 100 1073741824 200 1073741824) 1) "direct overlap: intersecting 2^30-byte ranges"))
+
+;; Isolate the dimension guard: these non-null addresses are 1 TiB apart, while
+;; the largest declared span is only 4 GiB + 4 bytes. The kernel must not load.
+(def- dimension-limit! ((api Api)) -> i64 (!ffi !io)
+  ;; 0x10000000000, 0x20000000000, 0x30000000000. Q8_0 must also be divisible by 32.
+  (let ((a 1099511627776) (b 2199023255552) (c 3298534883328) (n 1073741824))
+    (print "[TEST] dimension limit: absmax n=2^30")
+    (must! (fx= (call3 (api-amax api) a b n) -1) "dimension limit: absmax n=2^30")
+    (print "[TEST] dimension limit: Q8_0 n=2^30")
+    (must! (fx= (call3 (api-q8 api) a b n) -1) "dimension limit: Q8_0 n=2^30")
+    (print "[TEST] dimension limit: INT8 quant n=2^30")
+    (must! (fx= (quant! (api-quant api) a b c n) -1) "dimension limit: INT8 quant n=2^30")
+    (print "[TEST] dimension limit: INT8 quant n=2^30+1")
+    (must! (fx= (quant! (api-quant api) a b c (fx+ n 1)) -1) "dimension limit: INT8 quant n=2^30+1")
+    (print "[TEST] dimension limit: INT4 pack n=2^30")
+    (must! (fx= (quant! (api-pack4 api) a b c n) -1) "dimension limit: INT4 pack n=2^30")
+    (print "[TEST] dimension limit: INT4 pack n=2^30+1")
+    (must! (fx= (quant! (api-pack4 api) a b c (fx+ n 1)) -1) "dimension limit: INT4 pack n=2^30+1")
+    (print "[TEST] dimension limit: INT8 decode n=2^30")
+    (must! (fx= (dequant! (api-dequant api) a b c n) -1) "dimension limit: INT8 decode n=2^30")
+    (print "[TEST] dimension limit: INT8 decode n=2^30+1")
+    (must! (fx= (dequant! (api-dequant api) a b c (fx+ n 1)) -1) "dimension limit: INT8 decode n=2^30+1")
+    (print "[TEST] dimension limit: INT4 decode n=2^30")
+    (must! (fx= (dequant! (api-i4 api) a b c n) -1) "dimension limit: INT4 decode n=2^30")
+    (print "[TEST] dimension limit: INT4 decode n=2^30+1")
+    (must! (fx= (dequant! (api-i4 api) a b c (fx+ n 1)) -1) "dimension limit: INT4 decode n=2^30+1")))
+
+;; Invalid dimensions, nulls, wrapped ranges and overlaps, including empty calls.
+(def- args! ((api Api)) -> i64 (!ffi !dyn)
+  (let ((x (buf 260)) (q (buf 260)) (sc (buf 4)))
+    (ffi-memset x 0 260) (ffi-memset q 165 260) (f32! sc 0 1.0)
+    (let ((dims (lambda (self ns)
+                  (if (null ns) 0
+                    (progn
+                      (must! (fx= (call3 (api-amax api) sc x (car ns)) -1) "absmax bad dim")
+                      (must! (fx= (call3 (api-q8 api) q x (car ns)) -1) "Q8_0 bad dim")
+                      (must! (fx= (quant! (api-quant api) q sc x (car ns)) -1) "quant bad dim")
+                      (must! (fx= (quant! (api-pack4 api) q sc x (car ns)) -1) "INT4 bad dim")
+                      (must! (fx= (dequant! (api-dequant api) q x sc (car ns)) -1) "dequant bad dim")
+                      (must! (fx= (dequant! (api-i4 api) q x sc (car ns)) -1) "INT4 unpack bad dim")
+                      (self self (cdr ns))))))) (dims dims (list -1 576460752303423488)))
+    (let ((nulls (lambda (self ns)
+                   (if (null ns) 0
+                     (let ((n (car ns)))
+                       (must! (fx= (call3 (api-amax api) 0 x n) -1) "null absmax dst")
+                       (must! (fx= (call3 (api-amax api) sc 0 n) -1) "null absmax src")
+                       (must! (fx= (call3 (api-q8 api) 0 x n) -1) "null Q8 dst")
+                       (must! (fx= (call3 (api-q8 api) q 0 n) -1) "null Q8 src")
+                       (let ((fs (lambda (fs-self fns)
+                                   (if (null fns) 0
+                                     (progn
+                                       (must! (fx= (quant! (car fns) 0 sc x n) -1) "null arg 1")
+                                       (must! (fx= (quant! (car fns) q 0 x n) -1) "null arg 2")
+                                       (must! (fx= (quant! (car fns) q sc 0 n) -1) "null arg 3")
+                                       (fs-self fs-self (cdr fns)))))))
+                         (fs fs (list (api-quant api) (api-pack4 api) (api-dequant api) (api-i4 api))))
+                       (self self (cdr ns))))))) (nulls nulls (list 0 32)))
+    (must! (fx= (call3 (api-q8 api) q x 16) -1) "Q8_0 n=16 is not a multiple of 32")
+    (must! (fx= (call3 (api-q8 api) q x 17) -1) "Q8_0 n=17 is not a multiple of 32")
+    (must! (fx= (call3 (api-q8 api) q x 48) -1) "Q8_0 n=48 is not a multiple of 32")
+    (must! (fx= (call3 (api-amax api) x x 16) -1) "absmax overlap")
+    (must! (fx= (call3 (api-q8 api) x x 32) -1) "Q8 overlap")
+    (let ((loop (lambda (self fs)
+                  (if (null fs) 0
+                    (progn
+                      (must! (fx= (quant! (car fs) x sc x 17) -1) "quant source overlap")
+                      (must! (fx= (quant! (car fs) q x x 17) -1) "scale source overlap")
+                      (must! (fx= (quant! (car fs) q q x 17) -1) "scale code overlap")
+                      (self self (cdr fs))))))) (loop loop (list (api-quant api) (api-pack4 api))))
+    (let ((loop (lambda (self fs)
+                  (if (null fs) 0
+                    (progn
+                      (must! (fx= (dequant! (car fs) x x sc 17) -1) "decode source overlap")
+                      (must! (fx= (dequant! (car fs) q x q 17) -1) "decode scale overlap")
+                      (f32! sc 0 -1.0)
+                      (must! (fx= (dequant! (car fs) q x sc 0) -1) "empty negative scale")
+                      (must! (fx= (dequant! (car fs) q x sc 17) -1) "nonempty negative scale")
+                      (f32! sc 0 (f64/ 1.0 0.0))
+                      (must! (fx= (dequant! (car fs) q x sc 0) -1) "empty infinite scale")
+                      (f32! sc 0 (f64/ 0.0 0.0))
+                      (must! (fx= (dequant! (car fs) q x sc 0) -1) "empty NaN scale")
+                      (f32! sc 0 1.0) (self self (cdr fs)))))))
+      (loop loop (list (api-dequant api) (api-i4 api))))
+    (let ((loop (lambda (self fs)
+                  (if (null fs) 0
+                    (progn
+                      (put32! sc 0 2147483648)
+                      (must! (fx= (dequant! (car fs) q x sc 0) 0) "empty -0.0 scale accepted")
+                      (pten-test-negnorm! fs sc q x)
+                      (f32! sc 0 1.0) (self self (cdr fs)))))))
+      (loop loop (list (api-dequant api) (api-i4 api))))
+    (must! (fx= (call-c-fn (c-fn (u64 c-ptr i64) -> i64) (api-amax api) 18446744073709551614 x 0) -1)
+      "empty wrapped absmax output")
+    (let ((loop (lambda (self fs)
+                  (if (null fs) 0
+                    (progn
+                      (must! (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr i64) -> i64) (car fs) q
+                        18446744073709551614 x 0) -1) "empty wrapped scale")
+                      (self self (cdr fs))))))) (loop loop (list (api-quant api) (api-pack4 api))))
+    (let ((loop (lambda (self fs)
+                  (if (null fs) 0
+                    (progn
+                      (must! (fx= (call-c-fn (c-fn (c-ptr c-ptr u64 i64) -> i64) (car fs) q x
+                        18446744073709551614 0) -1) "empty wrapped decode scale")
+                      (self self (cdr fs))))))) (loop loop (list (api-dequant api) (api-i4 api))))
+    (must! (fx= (ffi-read-u8 q 0) 165) "rejected calls wrote output")
+    (must! (fx= (call-c-fn (c-fn (u64 c-ptr i64) -> i64) (api-q8 api) 9223372036854775808 x 0) 0)
+           "empty Q8_0 must accept a non-null high-bit destination")
+    (free-all! (list x q sc))))
+
+;; NaNs retain their first raw sign/payload in absmax; quantizers reject atomically.
+(def- specials! ((api Api)) -> i64 (!ffi !dyn)
+  (let ((x (buf 260)) (q (buf 80)) (sc (buf 4)) (a (buf 4)))
+    (let ((loop (lambda (self xs)
+                  (if (null xs) 0
+                    (progn
+                      (fill! x 0 65 0) (put32! x 0 2139095040)
+                      (put32! x 60 (car xs)) (put32! x 256 2143289999)
+                      (must! (fx= (call3 (api-amax api) a x 65) 0) "NaN absmax status")
+                      (must! (= (ffi-read-u32 a 0) (car xs)) "first NaN payload/sign")
+                      (ffi-memset q 165 80) (put32! sc 0 1065353216)
+                      (must! (fx= (quant! (api-quant api) q sc x 65) -1) "NaN quant accepted")
+                      (must! (fx= (quant! (api-pack4 api) q sc x 65) -1) "NaN INT4 accepted")
+                      (must! (fx= (call3 (api-q8 api) q x 64) -1) "NaN Q8 accepted")
+                      (must! (and (fx= (ffi-read-u8 q 0) 165) (= (ffi-read-u32 sc 0) 1065353216)) "NaN wrote output")
+                      (self self (cdr xs))))))) (loop loop (list 2143289345 4290772993 4290847557 2139095041)))
+    (fill! x 0 65 0) (put32! x 256 4286578688)
+    (must! (fx= (call3 (api-amax api) a x 65) 0) "infinite absmax status")
+    (must! (= (ffi-read-u32 a 0) 2139095040) "infinite magnitude")
+    (must! (fx= (quant! (api-quant api) q sc x 65) -1) "Inf quant accepted")
+    (must! (fx= (quant! (api-pack4 api) q sc x 65) -1) "Inf INT4 accepted")
+    (put32! x 128 2139095040)
+    (must! (fx= (call3 (api-q8 api) q x 64) -1) "late Inf Q8 accepted")
+    (must! (fx= (ffi-read-u8 q 0) 165) "late bad block wrote earlier block")
+    (fill! x 0 32 0) (put32! x 124 2143289345) (ffi-memset q 165 80)
+    (must! (fx= (call3 (api-q8 api) q x 32) -1) "Q8_0 lane-31 NaN accepted")
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 80) 0
+                    (progn (must! (fx= (ffi-read-u8 q i) 165) "Q8_0 lane-31 NaN wrote output")
+                           (self self (fx+ i 1))))))) (loop loop 0))
+    (must! (f64> (worst-gap 0.0 (f64/ 0.0 0.0)) 1e30) "worst-gap NaN")
+    (free-all! (list x q sc a))))
+
+;; Linux _SC_PAGESIZE selector; the actual page size is always queried at runtime.
+(def- SC-PAGESIZE () -> i64 30)
+;; Allocate an exact page-end region followed by an inaccessible page.
+;; mmap failure is MAP_FAILED, that is 18446744073709551615 as u64 (-1 as i64).
+(def- guarded ((n i64) (page i64)) -> (pair i64 i64) !ffi
+  (let ((p (c-mmap 0 (fx* page 2) 3 34 -1 0)))
+    (must! (and (not (= p 18446744073709551615)) (not (= p 0))) "mmap guard MAP_FAILED 18446744073709551615")
+    (must! (fx= (c-mprotect (ffi-ptr-add p page) page 0) 0) "mprotect guard")
+    (cons p (ffi-ptr-add p (fx- page n)))))
+;; Allocate an exact page-start region preceded by an inaccessible page.
+(def- guarded-start ((n i64) (page i64)) -> (pair i64 i64) !ffi
+  (let ((p (c-mmap 0 (fx* page 2) 3 34 -1 0)))
+    (must! (and (not (= p 18446744073709551615)) (not (= p 0))) "mmap start guard MAP_FAILED 18446744073709551615")
+    (must! (fx= (c-mprotect p page 0) 0) "mprotect start guard")
+    (cons p (ffi-ptr-add p page))))
+;; Prove a PROT_NONE page really faults: a child with RLIMIT_CORE = 0 dies
+;; with SIGSEGV when it writes to the guard, and the parent checks the signal.
+(def- guard-child! ((page i64)) -> i64 (!ffi !io !dyn)
+  (let* ((p (c-mmap 0 (fx* page 2) 3 34 -1 0)) (status (buf 4)) (rl (buf 16)))
+    (must! (and (not (= p 18446744073709551615)) (not (= p 0))) "mmap sigsegv guard MAP_FAILED 18446744073709551615")
+    (must! (fx= (c-mprotect p page 0) 0) "mprotect sigsegv guard")
+    (print "[TEST] PROT_NONE guard faults with SIGSEGV in a RLIMIT_CORE=0 child")
+    (let ((pid (c-fork)))
+      (must! (not (fx= pid -1)) "fork != -1 guard child")
+      (if (= pid 0)
+        (progn (ffi-memset rl 0 16) (must! (fx= (c-setrlimit 4 rl) 0) "RLIMIT_CORE=0") (must! (fx= (c-prctl 4 0 0 0 0) 0) "PR_SET_DUMPABLE=0") (ffi-write-u8 p 0 1) (c-_exit 0)) 0)
+      (must! (fx= (c-waitpid pid status 0) pid) "waitpid guard child")
+      (must! (fx= (fxand (ffi-read-u32 status 0) 127) 11) "guard child died with SIGSEGV")
+      (must! (fx= (c-munmap p (fx* page 2)) 0) "sigsegv munmap"))
+    (print "[PASS] guard page SIGSEGV child: signal 11, RLIMIT_CORE=0")
+    (free-all! (list status rl))))
+;; Check masked load/store and compact byte reads at inaccessible page boundaries.
+(def- guard! ((api Api) (n i64)) -> i64 (!ffi !dyn)
+  (let* ((page (c-sysconf (SC-PAGESIZE)))
+         (gx (guarded (fx* n 4) page))
+         (gq (guarded n page))
+         (gy (guarded (fx* n 4) page))
+         (g4 (guarded (fx/ (fx+ n 1) 2) page))
+         (x (cdr gx))
+         (q (cdr gq))
+         (y (cdr gy))
+         (p4 (cdr g4))
+         (sc (buf 4))
+         (a (buf 4)))
+    (must! (fx>= page 4096) "invalid page size")
+    (fill! x 0 n 0)
+    (must! (fx= (call3 (api-amax api) a x n) 0) "guard absmax")
+    (must! (fx= (quant! (api-quant api) q sc x n) 0) "guard quant")
+    (must! (fx= (dequant! (api-dequant api) y q sc n) 0) "guard dequant")
+    (check-codes! x q y n (f32@ sc 0) 0)
+    (must! (fx= (quant! (api-pack4 api) p4 sc x n) 0) "guard pack4")
+    (must! (fx= (dequant! (api-i4 api) y p4 sc n) 0) "guard unpack4")
+    (if (and (fx> n 0) (fx= (fxmod n 32) 0))
+      (let ((g8 (guarded (fx* (fx/ n 32) 34) page)))
+        (must! (fx= (call3 (api-q8 api) (cdr g8) x n) 0) "guard Q8_0 pack")
+        (must! (fx= (c-munmap (car g8) (fx* page 2)) 0) "Q8_0 munmap")) 0)
+    (let* ((maps (list (car gx) (car gq) (car gy) (car g4)))
+           (loop (lambda (self ps)
+                   (if (null ps) 0
+                     (progn (must! (fx= (c-munmap (car ps) (fx* page 2)) 0) "munmap")
+                            (self self (cdr ps)))))))
+      (loop loop maps))
+    (free-all! (list sc a))))
+
+;; Same checks with every buffer at a page start, so a read before the
+;; first byte faults on the leading PROT_NONE page.
+(def- guard-start! ((api Api) (n i64)) -> i64 (!ffi !dyn)
+  (let* ((page (c-sysconf (SC-PAGESIZE)))
+         (gx (guarded-start (fx* n 4) page)) (gq (guarded-start n page)) (gy (guarded-start (fx* n 4) page))
+         (g4 (guarded-start (fx/ (fx+ n 1) 2) page))
+         (x (cdr gx)) (q (cdr gq)) (y (cdr gy)) (p4 (cdr g4)) (sc (buf 4)) (a (buf 4)))
+    (must! (fx>= page 4096) "invalid page size")
+    (fill! x 0 n 0)
+    (must! (fx= (call3 (api-amax api) a x n) 0) "start guard absmax")
+    (must! (fx= (quant! (api-quant api) q sc x n) 0) "start guard quant")
+    (must! (fx= (dequant! (api-dequant api) y q sc n) 0) "start guard dequant")
+    (check-codes! x q y n (f32@ sc 0) 0)
+    (must! (fx= (quant! (api-pack4 api) p4 sc x n) 0) "start guard pack4")
+    (must! (fx= (dequant! (api-i4 api) y p4 sc n) 0) "start guard unpack4")
+    (if (and (fx> n 0) (fx= (fxmod n 32) 0))
+      (let ((g8 (guarded-start (fx* (fx/ n 32) 34) page)))
+        (fill! x 0 n 0)
+        (must! (fx= (call3 (api-q8 api) (cdr g8) x n) 0) "start guard Q8_0 pack")
+        (must! (fx= (c-munmap (car g8) (fx* page 2)) 0) "start Q8_0 munmap")) 0)
+    (let* ((maps (list (car gx) (car gq) (car gy) (car g4))) (loop (lambda (self ps) (if (null ps) 0
+      (progn (must! (fx= (c-munmap (car ps) (fx* page 2)) 0) "start munmap") (self self (cdr ps)))))))
+      (loop loop maps))
+    (free-all! (list sc a))))
+
+;; Bit-identity witnesses: division codes must match simd_v512_quant_cast exactly.
+;; These match v512 and the scalar fallback, not compat_tensor_quant (see the
+;; subnormal-scale and Q4_0 clamp differences in simd_v128_quant_cast.als).
+(def- identity! ((api Api)) -> i64 (!ffi !dyn)
+  (let* ((x (buf 128)) (q (buf 128)) (sc (buf 4)) (y (buf 512)))
+    (fill! x 0 32 1) (f32! x 0 1.0137) (f32! x 1 0.05188229) (f32! x 2 21.45)
+    (must! (fx= (quant! (api-quant api) q sc x 32) 0) "row status")
+    (must! (fx= (signed8 (ffi-read-u8 q 0)) 6) "[1.0137,...] -> 6")
+    (must! (fx= (dequant! (api-dequant api) y q sc 32) 0) "dequant status")
+    (fill! x 0 32 0) (f32! x 0 1.0) (put32! x 4 1060135105) (f32! x 2 1.44)
+    (must! (fx= (quant! (api-quant api) q sc x 32) 0) "row2 status")
+    (must! (fx= (signed8 (ffi-read-u8 q 0)) 88) "{1.0,...} -> 88")
+    (must! (fx= (quant! (api-pack4 api) q sc x 32) 0) "pack4 status")
+    (free-all! (list x q sc y))))
+
+
+;; Exercise only raw-bit absmax while DAZ/FTZ is live; no oracle may flush inputs.
+(def- daz-check! ((api Api) (x i64) (a i64) (n i64)) -> i64 !ffi
+  (ffi-memset x 0 (fx* n 4))
+  (put32! x 0 1) (put32! x (fx* (fx- n 1) 4) 8388607)
+  (must! (fx= (call3 (api-amax api) a x n) 0) "DAZ absmax status")
+  (must! (= (ffi-read-u32 a 0) 8388607) "DAZ subnormal maximum")
+  (ffi-memset x 0 (fx* n 4)) (put32! x 0 1)
+  (must! (fx= (call3 (api-amax api) a x n) 0) "DAZ true-min status")
+  (must! (= (ffi-read-u32 a 0) 1) "DAZ true-min bits") 0)
+
+;; x86 glibc fenv_t holds MXCSR at offset 28. 0x8040=32832 is DAZ plus FTZ.
+;; Catch assertion failures before restoring the saved environment, then rethrow.
+(def- daz-ftz! ((api Api)) -> i64 (!ffi !io !dyn !try !fs !exec)
+  (let ((x (buf 512)) (a (buf 4)) (saved (buf 64)) (env (buf 64)) (back (buf 64)))
+    (must! (fx= (c-fegetenv saved) 0) "DAZ save")
+    (let ((r (xa-try (lambda ()
+      (ffi-memcpy env saved 64)
+      (put32! env 28 (fxor (ffi-read-u32 env 28) 32832))
+      (must! (fx= (c-fesetenv env) 0) "DAZ set")
+      (must! (fx= (c-fegetenv back) 0) "DAZ readback")
+      (must! (fx= (fxand (ffi-read-u32 back 28) 32832) 32832) "real MXCSR 0x8040 readback")
+      (let ((loop (lambda (loop ns)
+        (if (null ns) 0 (progn (daz-check! api x a (car ns)) (loop loop (cdr ns)))))))
+        (loop loop (list 1 3 4 5 16 17 33 64)))))))
+      (must! (fx= (c-fesetenv saved) 0) "guaranteed DAZ restore")
+      (must! (fx= (c-fegetenv back) 0) "DAZ restore readback")
+      (must! (= (ffi-read-u32 back 28) (ffi-read-u32 saved 28)) "exact MXCSR restored")
+      (free-all! (list x a saved env back))
+      (if (eq (at r 0) 'ok) 0 (error (str (at r 1)))))
+    (print "[PASS] real MXCSR DAZ+FTZ 0x8040=32832, exact absmax, guaranteed restore") 0))
+
+;; Run the complete non-timing contract against a freshly loaded library.
+(def- accuracy! ((api Api)) -> i64 (!ffi !io !dyn !try !fs !exec)
+  (single-specials! api) (invalid-traps! api) (overflow-traps! api)
+  (decode-tails! api) (raw-i8! api) (i4! api 33 0) (i4-subnormals! api) (identity! api) (edge-bits! api) (declared-wraps! api) (boundaries! api)
+  (odd-pack-overlap! api) (args! api) (specials! api)
+  (q8-half-edges! api (list 0.0 1e-10 2.9802322387695312e-8 4.4703483581542965e-8 5.960464477539063e-8
+                           8.940696716308594e-8 1.341104507446289e-7
+                           0.000061005353927612305 0.00006103515625 1.00048828125 1.00146484375 65504.0 65520.0))
+  (q8-half-overflow! api)
+  (shapes! api (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 31 32 33 63 64 65 127 257))
+  (let ((loop (lambda (self mode)
+                (if (fx>= mode 6) 0
+                  (progn (q8! api 0 mode) (q8! api 32 mode) (q8! api 64 mode) (q8! api 96 mode)
+                         (self self (fx+ mode 1))))))) (loop loop 0))
+  (let ((loop (lambda (self ns)
+                (if (null ns) 0 (progn (guard! api (car ns)) (guard-start! api (car ns)) (self self (cdr ns)))))))
+    (loop loop (list 0 1 2 3 4 5 7 8 9 15 16 17 32 33 64 65)))
+  (print "[PASS] exact scalar parity, tails, zeros, extremes, NaN/Inf, validation, overlap and guard pages") 0)
+
+;; Raw edge witnesses include both saturation signs, vector tiles and tails.
+(def- edge-bits! ((api Api)) -> i64 (!ffi !dyn)
+  (let ((x (buf 256)) (q (buf 80)) (sc (buf 4)) (a (buf 4)) (y (buf 256)))
+    (let ((loop (lambda (loop i)
+      (if (fx>= i 64) 0 (progn (put32! x (fx* i 4) 2147483648) (loop loop (fx+ i 1))))))) (loop loop 0))
+    (must! (fx= (call3 (api-amax api) a x 64) 0) "-0-only absmax status")
+    (must! (= (ffi-read-u32 a 0) 0) "-0-only absmax -> +0 bits")
+    (must! (fx= (quant! (api-quant api) q sc x 64) 0) "-0 quant")
+    (must! (= (ffi-read-u32 sc 0) 0) "-0 row -> +0 scale")
+    (let ((loop (lambda (loop ns)
+      (if (null ns) 0
+        (let ((n (car ns)))
+          (ffi-memset x 0 256) (put32! x 0 190) (put32! x 4 2147483838)
+          (must! (fx= (quant! (api-quant api) q sc x n) 0) "INT8 +/-190*2^-149")
+          (must! (and (fx= (ffi-read-u8 q 0) 127) (fx= (ffi-read-u8 q 1) 129)) "INT8 +/-127 clamp")
+          (must! (= (ffi-read-u32 sc 0) 1) "INT8 subnormal scale")
+          (if (fx= (fxmod n 32) 0)
+            (progn (must! (fx= (call3 (api-q8 api) q x n) 0) "Q8 +/-190*2^-149")
+              (must! (and (fx= (ffi-read-u8 q 2) 127) (fx= (ffi-read-u8 q 3) 129)) "Q8 +/-127 clamp")) 0)
+          (put32! x 0 2147483658) (put32! x 4 10)
+          (must! (fx= (quant! (api-pack4 api) q sc x n) 0) "INT4 -10*2^-149")
+          (must! (fx= (ffi-read-u8 q 0) 241) "INT4 low nibble clamps to -7 (0xf1)")
+          (put32! x 0 10) (put32! x 4 2147483658)
+          (must! (fx= (quant! (api-pack4 api) q sc x n) 0) "INT4 odd index -10*2^-149")
+          (must! (fx= (ffi-read-u8 q 0) 31) "INT4 high nibble clamps to -7, not -8 (0x1f)")
+          (loop loop (cdr ns))))))) (loop loop (list 2 4 5 32 64)))
+    (ffi-memset q 1 80) (ffi-write-u8 q 1 255) (put32! sc 0 2147483648)
+    (must! (fx= (dequant! (api-dequant api) y q sc 5) 0) "decode -0 scale")
+    (must! (and (= (ffi-read-u32 y 0) 2147483648) (= (ffi-read-u32 y 4) 0)) "signed INT8 zero products")
+    (ffi-memset q 121 80)
+    (must! (fx= (dequant! (api-i4 api) y q sc 5) 0) "INT4 decode -0 scale")
+    (must! (and (= (ffi-read-u32 y 0) 2147483648) (= (ffi-read-u32 y 4) 0)) "signed INT4 zero products")
+    ;; Input codes occupy the scale's bytes: both read-only operands may alias.
+    (put32! q 0 1065353216)
+    (must! (fx= (dequant! (api-dequant api) y q q 4) 0) "INT8 src/scale overlap allowed")
+    (must! (= (ffi-read-u32 y 8) (f64->f32-bits -128.0)) "aliased INT8 numerical output")
+    (must! (fx= (dequant! (api-i4 api) y q q 5) 0) "INT4 src/scale overlap allowed")
+    (must! (= (ffi-read-u32 y 0) (f64->f32-bits -8.0)) "aliased INT4 numerical output")
+    (free-all! (list x q sc a y))))
+
+;; Synthetic addresses never reach a load: full declared ranges must reject first.
+(def- declared-wraps! ((api Api)) -> i64 (!ffi !dyn)
+  (let ((x (buf 256)) (q (buf 256)) (sc (buf 4)))
+    (ffi-memset x 0 256) (ffi-memset q 165 256) (f32! sc 0 1.0)
+    (let ((loop (lambda (loop fs)
+      (if (null fs) 0
+        (progn
+          (must! (fx= (call-c-fn (c-fn (c-ptr u64 i64) -> i64) (car fs) q 18446744073709551488 64) -1) "full float input wrap")
+          (loop loop (cdr fs))))))) (loop loop (list (api-amax api) (api-q8 api))))
+    (let ((loop (lambda (loop fs)
+      (if (null fs) 0
+        (progn
+          (must! (fx= (call-c-fn (c-fn (c-ptr c-ptr u64 i64) -> i64) (car fs) q sc 18446744073709551488 64) -1) "quant full input wrap")
+          (must! (fx= (call-c-fn (c-fn (u64 c-ptr c-ptr i64) -> i64) (car fs) 18446744073709551614 sc x 64) -1) "quant full output wrap")
+          (loop loop (cdr fs))))))) (loop loop (list (api-quant api) (api-pack4 api))))
+    (let ((loop (lambda (loop fs)
+      (if (null fs) 0
+        (progn
+          (must! (fx= (call-c-fn (c-fn (u64 c-ptr c-ptr i64) -> i64) (car fs) 18446744073709551488 q sc 64) -1) "decode full output wrap")
+          (must! (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr i64) -> i64) (car fs) x 18446744073709551614 sc 64) -1) "decode full input wrap")
+          (loop loop (cdr fs))))))) (loop loop (list (api-dequant api) (api-i4 api))))
+    (must! (fx= (ffi-read-u8 q 255) 165) "wrapped calls do not write")
+    (free-all! (list x q sc))))
+
+;; Build steps fail closed; compiler failures are never counted as killed faults.
+(def- step! ((argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-timeout 60 nil argv "")))
+    (must! (fx= (at r 0) 0) (cat "build: " (at r 1) (at r 2))) 0))
+
+;; Every temporary mirror remains freestanding, stateless and independently verified.
+(def- compile! ((alien str) (source str) (opt str) (obj str)) -> i64 !exec
+  (step! (list alien "--file" source "--alien-s" "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir"
+    "--out-obj" obj "--emit-mir" (cat obj ".mir"))))
+
+;; Direct object linking uses no C compiler, generated C or libc kernel dependencies.
+(def- link! ((obj str) (so str)) -> i64 !exec
+  (step! (list "ld" "-shared" "-z" "defs" "-o" so obj)))
+
+;; Replace only vector call sites. Scalar helpers and all public validations survive.
+(def- scalar-source ((source str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all (s/replace-all source
+    "call-leaf qc_abs_vector" "call-leaf qc_abs_scalar")
+    "call-leaf qc_encode_vector" "call-leaf qc_encode_scalar")
+    "call-leaf qc_encode4_vector" "call-leaf qc_encode4_scalar")
+    "call-leaf qc_decode_vector" "call-leaf qc_decode_scalar"))
+
+;; Select the stateless host dispatch; the capability itself always remains baseline.
+(def- run-library! ((path str) (fallback bool)) -> i64 (!ffi !io !dyn !try !fs !exec)
+  (let ((h (c-dlopen path 2)))
+    (must! (not (= h 0)) "dlopen")
+    (let* ((api (api! h)) (off (if fallback 1 0)))
+      (must! (fx= (call-c-fn (c-fn () -> i64) (api-isa api)) 1) "architectural SIMD baseline")
+      (must! (fx= (call-c-fn (c-fn (i64) -> i64) (api-init api) off) (if fallback 0 1)) "stateless init decision")
+      (must! (fx= (call-c-fn (c-fn (i64) -> i64) (api-init api) 2) 0) "positive off selects scalar")
+      (must! (fx= (call-c-fn (c-fn (i64) -> i64) (api-init api) -1) 0) "negative off selects scalar")
+      (print (cat "DISPATCH " (if fallback "scalar host mirror" "baseline v128") " off=" (str off)))
+      (overlap-contract! api)
+      (dimension-limit! api)
+      (accuracy! api))
+    (must! (fx= (c-dlclose h) 0) "dlclose") 0))
+
+;; Execute all six data exports with separate output spans for every arm.
+(def- bench-arm! ((api Api) (kind i64) (out i64) (sc i64) (x i64) (q i64) (rows i64) (n i64)) -> i64 (!ffi !dyn)
+  (let ((loop (lambda (loop row)
+    (if (fx>= row rows) 0
+      (let* ((xp (ffi-ptr-add x (fx* (fx* row n) 4))) (sp (ffi-ptr-add sc (fx* row 4)))
+             (op (ffi-ptr-add out (fx* row (bench-bytes kind n)))) (qp (ffi-ptr-add q (fx* row n))))
+        (must! (fx= (cond
+          ((fx= kind 0) (call3 (api-amax api) op xp n))
+          ((fx= kind 1) (quant! (api-quant api) op sp xp n))
+          ((fx= kind 2) (dequant! (api-dequant api) op qp sp n))
+          ((fx= kind 3) (quant! (api-pack4 api) op sp xp n))
+          ((fx= kind 4) (dequant! (api-i4 api) op qp sp n))
+          (t (call3 (api-q8 api) op xp n))) 0) "benchmark status")
+        (loop loop (fx+ row 1))))))) (loop loop 0)))
+
+;; Exact per-row output span for absmax, INT8, INT4 and Q8_0.
+(def- bench-bytes ((kind i64) (n i64)) -> i64
+  (cond ((fx= kind 0) 4) ((fx= kind 1) n) ((or (fx= kind 2) (fx= kind 4)) (fx* n 4))
+    ((fx= kind 3) (fx/ (fx+ n 1) 2)) (t (fx* (fx/ n 32) 34))))
+
+;; Clear both outputs before each measured arm, then compare every byte and scale.
+;; Alternate order to reduce drift; timing includes host dispatch but not clearing.
+(def- bench-sample! ((a Api) (b Api) (kind i64) (oa i64) (ob i64) (sa i64) (sb i64)
+                    (x i64) (q i64) (rows i64) (n i64) (i i64)) -> (pair i64 i64) (!ffi !dyn !io)
+  (ffi-memset oa 0 (fx* rows (bench-bytes kind n))) (ffi-memset ob 0 (fx* rows (bench-bytes kind n)))
+  (if (or (fx= kind 1) (fx= kind 3))
+    (progn (ffi-memset sa 0 (fx* rows 4)) (ffi-memset sb 0 (fx* rows 4))) 0)
+  (let* ((first (fx= (fxand i 1) 0)) (t0 (sys-time-ns)))
+    (bench-arm! (if first a b) kind (if first oa ob) (if first sa sb) x q rows n)
+    (let ((t1 (sys-time-ns)))
+      (bench-arm! (if first b a) kind (if first ob oa) (if first sb sa) x q rows n)
+      (let ((t2 (sys-time-ns)))
+        (must! (ffi-memeq oa 0 ob 0 (fx* rows (bench-bytes kind n))) "ALL benchmark outputs differ")
+        (must! (ffi-memeq sa 0 sb 0 (fx* rows 4)) "ALL benchmark scales differ")
+        (cons (if first (fx- t1 t0) (fx- t2 t1)) (if first (fx- t2 t1) (fx- t1 t0)))))))
+
+;; Sorted samples permit transparent unpinned median ratios, including regressions.
+(def- insert-ns ((v i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx< v (car xs))) (cons v xs) (cons (car xs) (insert-ns v (cdr xs)))))
+
+;; Compare small and large sizes across every output, with an independent warmup.
+(def- benchmark! ((native str) (scalar str) (n i64) (rows i64)) -> i64 (!ffi !io !dyn)
+  (let* ((ha (c-dlopen native 2)) (hb (c-dlopen scalar 2)) (a (api! ha)) (b (api! hb))
+         (x (buf (fx* (fx* rows n) 4))) (q (buf (fx* rows n)))
+         (oa (buf (fx* (fx* rows n) 4))) (ob (buf (fx* (fx* rows n) 4)))
+         (sa (buf (fx* rows 4))) (sb (buf (fx* rows 4))))
+    (fill! x 0 (fx* rows n) 0) (ffi-memset q 37 (fx* rows n))
+    (let ((init (lambda (init row)
+      (if (fx>= row rows) 0 (progn (f32! sa row 0.125) (f32! sb row 0.125) (init init (fx+ row 1))))))) (init init 0))
+    (let ((kinds (lambda (kinds kind)
+      (if (fx>= kind 6) 0
+        (progn
+          (bench-sample! a b kind oa ob sa sb x q rows n 0)
+          (let* ((loop (lambda (loop i as bs)
+            (if (fx>= i 7) (cons as bs)
+              (let ((v (bench-sample! a b kind oa ob sa sb x q rows n i)))
+                (loop loop (fx+ i 1) (insert-ns (car v) as) (insert-ns (cdr v) bs))))))
+                 (times (loop loop 0 nil nil)) (av (nth 3 (car times))) (bv (nth 3 (cdr times))))
+            (must! (and (fx> av 0) (fx> bv 0)) "positive timing")
+            (print (cat "BENCH n=" (str n) " rows=" (str rows) " kind=" (str kind)
+              " scalar_over_v128=" (str (f64/ (f64 bv) (f64 av))) " v128_ns=" (str av)
+              " scalar_ns=" (str bv) " -Os unpinned ALL outputs verified")))
+          (kinds kinds (fx+ kind 1))))))) (kinds kinds 0))
+    (must! (and (fx= (c-dlclose ha) 0) (fx= (c-dlclose hb) 0)) "bench dlclose")
+    (free-all! (list x q oa ob sa sb))))
+
+;; Isolate an exact function body; never replace a matching expression elsewhere.
+(def- function-fault ((source str) (fn str) (old str) (new str)) -> str
+  (let* ((anchor (cat "(def" (if (s/starts-with fn "v128_") " " "- ") fn " "))
+         (start (s/index-of source anchor)))
+    (must! (fx>= start 0) (cat "fault function " fn))
+    (let* ((rest (sub source start (len source))) (next (s/index-of rest "\n(def"))
+           (end (if (fx< next 0) (len source) (fx+ start next))) (body (sub source start end)))
+      (must! (s/contains body old) (cat "fault anchor " fn " " old))
+      (cat (sub source 0 start) (s/replace-all body old new) (sub source end (len source))))))
+
+;; Numerical and boundary faults are scoped independently, never global edits.
+(def- faults () -> (list (list str))
+  (list
+    (list "abs magnitude" "qc_abs_scalar" "(if (> a best)" "(if (< a best)")
+    (list "negative NaN" "qc_abs_scalar" "(bits->f32 u)" "(bits->f32 2143289345)")
+    (list "vector abs magnitude" "qc_abs_vector" "v128-i32x4-max" "v128-i32x4-min")
+    (list "vector lane shift" "qc_abs_vector" "(v128-i32x4-shl (load-v128-u8 x (+ off i)) 1)" "(v128-i32x4-shl (load-v128-u8 x (+ off i)) 2)")
+    (list "nearest odd" "qc_rne" "(= (bit-and q 1) 1)" "(= (bit-and q 1) 0)")
+    (list "negative sign" "qc_rne" "q (- 0 q)" "q q")
+    (list "subnormal scale" "qc_scale" "(bits->f32 1)" "(bits->f32 2)")
+    (list "scale divisor" "qc_scale" "(f32/ amax limit)" "(f32/ amax (f32+ limit 1.0))")
+    (list "scalar clamp" "qc_quot" "(f32-min limit" "(f32-min (f32- limit 1.0)")
+    (list "scalar division" "qc_quot" "(f32/ v s)" "(f32/ v (f32* s 2.0))")
+    (list "vector upper clamp" "qc_quant_tile" "(v128-splat-f32 127.0)" "(v128-splat-f32 126.0)")
+    (list "vector lower clamp" "qc_quant_tile" "(v128-splat-f32 -127.0)" "(v128-splat-f32 -126.0)")
+    (list "tile lane 1" "qc_quant_tile" "(+ off 1)" "off")
+    (list "tile lane 2" "qc_quant_tile" "(+ off 2)" "off")
+    (list "tile lane 3" "qc_quant_tile" "(+ off 3)" "off")
+    (list "packed lane 3" "qc_pack_tile" "(load-u32 tile 12)" "(load-u32 tile 8)")
+    (list "INT8 tail" "qc_encode_vector" "(- n i) s)" "0 s)")
+    (list "INT4 negative clamp" "qc_put4_pair" "((< a -7) -7)" "((< a -7) -8)")
+    (list "INT4 bias" "qc_put4_pair" "(+ 8 a)" "(+ 7 a)")
+    (list "INT4 odd tail" "qc_encode4_scalar" "(hi i64 0)" "(hi i64 1065353216)")
+    (list "signed INT8" "qc_code" "(- b 256)" "(- b 255)")
+    (list "decode nibble bias" "qc_code" ") 15) 8)" ") 15) 7)")
+    (list "scalar decode" "qc_decode_scalar" "(f32* (call-leaf qc_code src i i4) s)" "(f32* (call-leaf qc_code src i i4) (f32* s 2.0))")
+    (list "vector decode" "qc_decode_vector" "(v128-splat-f32 s)" "(v128-splat-f32 (f32* s 2.0))")
+    (list "half rounding" "qc_half" "(set! v (+ v 1))" "(set! v (+ v 2))")
+    (list "Q8 stride" "v128_pack_q8_0_blocks" "(+ b 34)" "(+ b 33)")
+    (list "INT8 divisor" "v128_quantize_row_i8" "qc_scale a 127.0" "qc_scale a 126.0")
+    (list "INT4 divisor" "v128_pack_i4_sym" "qc_scale a 7.0" "qc_scale a 6.0")
+    (list "overlap adjacency" "v128_quant_cast_check_overlap" "(u< a (+ b bn))" "(u<= a (+ b bn))")
+    (list "declared wrap" "qc_wrap" "(u> n" "(u< n")
+    (list "dimension limit: absmax n=2^30" "v128_row_absmax_f32" " (>= n 1073741824)" "")
+    (list "dimension limit: Q8_0 n=2^30" "v128_pack_q8_0_blocks" " (>= n 1073741824)" "")
+    (list "dimension limit: INT8 quant n=2^30" "v128_quantize_row_i8" " (>= n 1073741824)" "")
+    (list "dimension limit: INT4 pack n=2^30" "v128_pack_i4_sym" " (>= n 1073741824)" "")
+    ;; The two decode exports share this guard; the INT8 probe runs first.
+    (list "dimension limit: INT8 decode n=2^30" "qc_decode" " (>= n 1073741824)" "")
+    (list "half exponent 143" "qc_half" "(> exp 142)" "(> exp 143)")
+    (list "INT4 high negative clamp" "qc_put4_pair" "((< b -7) -7)" "((< b -7) -8)")
+    (list "nonempty negative decode scale" "qc_decode" "(and (not (= a 0))" "(and (= n 0) (not (= a 0))")
+    (list "Q8 length multiple of 16" "v128_pack_q8_0_blocks" "(bit-and n 31)" "(bit-and n 15)")
+    (list "Q8 permits 48" "v128_pack_q8_0_blocks" "(not (= (bit-and n 31) 0))" "(and (not (= n 48)) (not (= (bit-and n 31) 0)))")
+    (list "negative sNaN sign" "qc_abs_scalar" "(bits->f32 u)" "(bits->f32 (if (= u 4286578689) 2139095041 u))")
+    (list "negative init off" "v128_quant_cast_init" "(= off 0)" "(<= off 0)")))
+
+;; Only a named assertion or an expected, localized probe signal kills a fault.
+(def- fault-killed? ((name str) (rc i64) (out str) (err str)) -> bool
+  (or (and (not (fx= rc 0)) (s/contains (cat out err) "simd_v128_quant_cast:"))
+      (and (fx= rc 136) (s/contains out "live feenableexcept(FE_OVERFLOW|FE_INVALID) decode tail"))
+      ;; The deliberately unmapped address must fault at this exact guard-removal probe.
+      (and (fx= rc 139) (s/starts-with name "dimension limit: ")
+           (s/ends-with out (cat "[TEST] " name "\n")))))
+
+;; Build each planted library, require byte-distinct output, and reject timeouts.
+;; The identical noop must survive both host modes. Neither compile failure nor
+;; an unattributed crash counts as a kill.
+(def- mutations! ((alien str) (dir str) (source str) (opt str) (exe str)) -> i64 (!exec !fs !io !dyn)
+  (let* ((control (cat dir "/control.als")) (co (cat control ".o")))
+    (write-file control source) (compile! alien control opt co)
+    (let ((loop (lambda (loop fs i)
+      (if (null fs) i
+        (let* ((f (car fs)) (text (function-fault source (nth 1 f) (nth 2 f) (nth 3 f)))
+               (src (cat dir "/fault" (str i) ".als")) (obj (cat src ".o")) (so (cat src ".so"))
+               (ss (cat src ".scalar")) (sobj (cat ss ".o")) (sso (cat ss ".so")))
+          (write-file src text) (compile! alien src opt obj) (link! obj so)
+          (must! (fx= (at (sh/exec-cmd (list "cmp" "-s" co obj) "") 0) 1) (cat "byte-identical fault " (car f)))
+          (write-file ss (scalar-source text)) (compile! alien ss opt sobj) (link! sobj sso)
+          (let* ((a (sh/exec-timeout 30 nil (list "env" (cat "ALIEN_V128_QUANT_CAST_SO=" so) "ALIEN_NO_SIMD=0" exe) ""))
+                 (b (sh/exec-timeout 30 nil (list "env" (cat "ALIEN_V128_QUANT_CAST_SO=" sso) "ALIEN_NO_SIMD=1" exe) "")))
+            (must! (and (not (fx= (at a 0) 124)) (not (fx= (at b 0) 124))
+              (or (fault-killed? (car f) (at a 0) (at a 1) (at a 2))
+                  (fault-killed? (car f) (at b 0) (at b 1) (at b 2))))
+              (cat "survived/crashed/timed-out fault " (car f)))
+            (print (cat "[PASS] " opt " byte-distinct function-scoped fault " (car f)
+              " native_exit=" (str (at a 0)) " scalar_exit=" (str (at b 0)))))
+          (loop loop (cdr fs) (fx+ i 1)))))))
+      (must! (fx= (loop loop (faults) 0) 42) "fault count"))
+    (let* ((so (cat co ".so")) (ss (cat dir "/noop-scalar.als")) (obj (cat ss ".o")) (sso (cat ss ".so")))
+      (link! co so) (write-file ss (scalar-source source)) (compile! alien ss opt obj) (link! obj sso)
+      (let ((a (sh/exec-timeout 30 nil (list "env" (cat "ALIEN_V128_QUANT_CAST_SO=" so) "ALIEN_NO_SIMD=0" exe) ""))
+            (b (sh/exec-timeout 30 nil (list "env" (cat "ALIEN_V128_QUANT_CAST_SO=" sso) "ALIEN_NO_SIMD=1" exe) "")))
+        (must! (and (fx= (at a 0) 0) (fx= (at b 0) 0)) "noop must survive both modes")))
+    (print (cat "[PASS] " opt " planted faults 42/42 (100%), noop survives both modes")) 0))
+
+;; A forked raw FP control must die with SIGFPE, not merely set sticky flags.
+(def- trap-child! ((fn i64) (mask i64)) -> i64 (!ffi !io)
+  (let ((status (buf 4)))
+    (let ((pid (c-fork)))
+      (must! (not (fx= pid -1)) "fork != -1 trap control")
+      (if (fx= pid 0)
+        (progn (must! (fx= (c-feclear 61) 0) "control clear")
+          (must! (fx>= (c-feenable mask) 0) "control feenableexcept")
+          (call-c-fn (c-fn () -> i64) fn) (c-_exit 0)) 0)
+      (must! (fx= (c-waitpid pid status 0) pid) "waitpid == pid trap control")
+      (must! (fx= (fxand (ffi-read-u32 status 0) 127) 8) "real SIGFPE control"))
+    (c-free status) 0))
+
+;; Controls run through exec so Memcheck does not count deliberate fatal writes.
+;; The numerical suite itself, including all buffer accesses, remains under it.
+(def- controls! ((so str)) -> i64 (!ffi !io !dyn)
+  (let ((h (c-dlopen so 2)))
+    (must! (not (= h 0)) "control dlopen")
+    (guard-child! (c-sysconf (SC-PAGESIZE)))
+    (trap-child! (entry h "control_snan") 1)
+    (trap-child! (entry h "control_overflow") 8)
+    (must! (fx= (c-dlclose h) 0) "control dlclose")
+    (print "[PASS] real sNaN 0x7F800001 and overflow SIGFPE controls, fork/waitpid checked") 0))
+
+;; Build raw Typed Alien-S trap witnesses and execute the same compiled harness.
+(def- control-run! ((alien str) (dir str) (exe str)) -> i64 (!exec !fs !io)
+  (let* ((src (cat dir "/controls.als")) (obj (cat src ".o")) (so (cat src ".so")))
+    (write-file src (cat
+      ";; Raw floating-point witnesses, not C oracles.\n"
+      "(def control_snan () -> i64 (return (f32->bits (f32+ (bits->f32 2139095041) 1.0))))\n"
+      "(def control_overflow () -> i64 (return (f32->bits (f32* (bits->f32 2139095039) 2.0))))\n"))
+    (compile! alien src "-O1" obj) (link! obj so)
+    (let ((r (sh/exec-timeout 30 nil (list "env" (cat "ALIEN_V128_QUANT_CAST_CONTROL_SO=" so) exe) "")))
+      (must! (fx= (at r 0) 0) (cat "live controls: " (at r 1) (at r 2)))
+      (print (at r 1))) 0))
+
+;; Memcheck does not emulate DAZ faithfully. Exec the same kernel in a native
+;; child for the live MXCSR check, while all numerical memory tests stay traced.
+(def- live-daz-run! ((so str) (exe str)) -> i64 (!exec !io)
+  (let ((r (sh/exec-timeout 30 nil (list "env" (cat "ALIEN_V128_QUANT_CAST_DAZ_SO=" so) exe) "")))
+    (must! (fx= (at r 0) 0) (cat "live DAZ: " (at r 1) (at r 2)))
+    (print (at r 1)) 0))
+
+;; Both host dispatch choices at all optimization levels, plus optional gates.
+(def- suite! ((alien str) (dir str) (exe str)) -> i64 (!exec !ffi !fs !fs-ro !io !try !dyn)
+  (let* ((path "ext/ml/rt_aln/cpu/simd/simd_v128_quant_cast.als") (source (read-file path))
+         (ss (cat dir "/scalar.als")))
+    (write-file ss (scalar-source source))
+    (control-run! alien dir exe)
+    (let ((loop (lambda (loop opts)
+      (if (null opts) 0
+        (let* ((opt (car opts)) (obj (cat dir "/native" opt ".o")) (so (cat obj ".so"))
+               (sobj (cat dir "/scalar" opt ".o")) (sso (cat sobj ".so")))
+          (compile! alien path opt obj) (link! obj so)
+          (compile! alien ss opt sobj) (link! sobj sso)
+          (run-library! so nil) (run-library! sso t)
+          (live-daz-run! so exe) (live-daz-run! sso exe)
+          (if (and (equal opt "-Os") (equal (sh/getenv "ALIEN_V128_QUANT_CAST_BENCH") "1"))
+            (progn (benchmark! so sso 32 256) (benchmark! so sso 4096 64)) 0)
+          (if (equal (sh/getenv "ALIEN_V128_QUANT_CAST_FAULTS") "1")
+            (mutations! alien dir source opt exe) 0)
+          (print (cat "[PASS] " opt " clean native and scalar mirror"))
+          (loop loop (cdr opts))))))) (loop loop (list "-O1" "-O2" "-Os")))
+    (print "[PASS] simd_v128_quant_cast: all checks passed") 0))
+
+;; Do not generate core dumps from deliberately fatal controls or planted kernels.
+;; Without ALIEN_V128_QUANT_CAST_TEST_BIN, the harness compiles its own Pure-Alien host.
+(def main () -> i64 (!exec !ffi !fs !fs-ro !io !try !dyn)
+  (let ((rl (buf 16)))
+    (ffi-memset rl 0 16) (must! (fx= (c-setrlimit 4 rl) 0) "RLIMIT_CORE=0") (c-free rl)
+    (must! (fx= (c-prctl 4 0 0 0 0) 0) "PR_SET_DUMPABLE=0"))
+  (let ((control (sh/getenv "ALIEN_V128_QUANT_CAST_CONTROL_SO"))
+        (daz (sh/getenv "ALIEN_V128_QUANT_CAST_DAZ_SO"))
+        (prebuilt (sh/getenv "ALIEN_V128_QUANT_CAST_SO")))
+    (cond
+      ((stringp daz)
+        (let ((h (c-dlopen daz 2)))
+          (must! (not (= h 0)) "DAZ dlopen")
+          (daz-ftz! (api! h))
+          (must! (fx= (c-dlclose h) 0) "DAZ dlclose")))
+      ((stringp control) (controls! control))
+      ((stringp prebuilt) (run-library! prebuilt (equal (sh/getenv "ALIEN_NO_SIMD") "1")))
+      (t
+        (let ((alien (or (sh/getenv "ALIEN") "build/alien")))
+          (sh/with-temp-dir "v128-quant-cast"
+            (lambda ((dir str))
+              (let ((configured (sh/getenv "ALIEN_V128_QUANT_CAST_TEST_BIN")))
+                (if (stringp configured) (suite! alien dir configured)
+                  (let ((exe (cat dir "/test")))
+                    (step! (list alien "--file" "tests/ml/rt_aln/simd/test_simd_v128_quant_cast.aln"
+                      "--lib-dir" "lib" "-Os" "--link-exe" exe "--link-lib" "m" "--link-lib" "dl"))
+                    (suite! alien dir exe)))))))))))
