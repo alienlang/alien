@@ -113,7 +113,7 @@
     (if (null neg) 0
       (fx+ (check-neg-compiled p tmp (car neg) (car rs)) (neg-results p tmp (cdr neg) (cdr rs)))))
 
-  ;; Require all 15 live Clang mutations to trigger their specific ELF or Mach-O audit errors.
+  ;; Require all 19 live Clang mutations to trigger their specific ELF or Mach-O audit errors.
   (def run-c11-negatives ((clang str) (inc-dir str) (tmp str) (p sc/Program)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (match (c11/emit-c11 p)
       ((res/Err _) 1)
@@ -128,6 +128,12 @@
                (n-sys (hid (cat "uint64_t adsp_bad_sys(void) {"
                                 " uint64_t v; __asm__ volatile(\"mrs %0, tpidr_el0\" : \"=r\"(v)); return v; }")))
                (n-x18 (hid "void adsp_bad_x18(void) { __asm__ volatile(\"add x18, x18, #1\"); }"))
+               (n-x18-mem
+                 (hid "void adsp_bad_x18_mem(void) { __asm__ volatile(\"ldr x0, [x18, #8]\" ::: \"x0\"); }"))
+               (n-sve (hid "void adsp_bad_sve(void) { __asm__ volatile(\".arch_extension sve\\ncntb x18\"); }"))
+               (n-sme
+                 (hid (cat "void adsp_bad_sme(void) { __asm__ volatile(\".arch_extension sme\\n"
+                           "ld1b {za0h.b[w12, 0]}, p0/z, [x18]\"); }")))
                (n-rmw (hid "uint32_t adsp_bad_rmw(uint32_t *p) { return __atomic_fetch_add(p, 1u, __ATOMIC_RELAXED); }"))
                (n-sec-elf (cat base "\n__attribute__((section(\".text.evil\"), used)) static void adsp_evil(void) {"
                                " __asm__ volatile(\"svc #0\"); }\n"))
@@ -148,6 +154,10 @@
                         (elf "neg_svc_elf" nil n-svc "forbidden exception")
                         (mac "neg_sys_mac" n-sys "system-register")
                         (elf "neg_x18_elf" nil n-x18 "x18")
+                        (elf "neg_x18_mem_elf" nil n-x18-mem "x18")
+                        (mac "neg_x18_mem_mac" n-x18-mem "x18")
+                        (elf "neg_sve_elf" nil n-sve "SVE/SME")
+                        (mac "neg_sme_mac" n-sme "SVE/SME")
                         (elf "neg_rmw_elf" (list "-mno-outline-atomics") n-rmw "exclusive")
                         (elf "neg_rmw_out_elf" (list "-moutline-atomics") n-rmw "undefined symbol")
                         (mac "neg_rmw_mac" n-rmw "LSE atomic")
