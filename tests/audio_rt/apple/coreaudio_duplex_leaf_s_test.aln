@@ -87,6 +87,8 @@
         (vec "frame-zero gap" "capture" "(if (= mode 1) 1 0)" "1")
         (vec "failed capture stays valid" "capture" "(cond ((!= failed 0) 0)" "(cond ((!= failed 0) 1)")
         (vec "failed capture leaves no gap" "capture" "(atomic-fetch-or-u32! gate (offsetof gate_words word) 4 :relaxed))))\n\n;; Finish the far" "(return))))\n\n;; Finish the far")
+        (vec "gap status renders valid" "capture" "((= status 2) 2)" "((= status 1) 2)")
+        (vec "clean status renders gapped" "capture" "((= status 2) 2) (t 1)" "((= status 2) 2) (t 2)")
         (vec "far underflow count" "buses" "(offsetof adsp_ca_duplex_stats far_end_underflows)" "(offsetof adsp_ca_duplex_stats send_drops)")
         (vec "far block length" "buses" "(call-leaf pack-u32 frames got)" "(call-leaf pack-u32 got got)")
         (vec "far block uses one channel" "buses" "(field-get adsp_ca_duplex_ctx far_chans ctx) (field-get" "1 (field-get")

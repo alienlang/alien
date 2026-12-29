@@ -10,7 +10,7 @@
 (extern-c scratch-swap "adsp_s_cad_scratch_swap" ((ctx c-ptr) (i i64) (addr i64)) -> i64)
 (extern-c admit "adsp_s_cad_admit"
   ((ctx c-ptr) (stats c-ptr) (sn i64) (flags c-ptr) (ts c-ptr) (list c-ptr) (frames u32) (gate i32) (took i32)) -> i32)
-(extern-c capture "adsp_s_cad_capture" ((ctx c-ptr) (frames u32) (failed i32) (gap i32)) -> void)
+(extern-c capture "adsp_s_cad_capture" ((ctx c-ptr) (frames u32) (failed i32) (status i32)) -> void)
 (extern-c far-end "adsp_s_cad_far" ((ctx c-ptr) (dstats c-ptr) (dn i64) (frames u32) (got u32)) -> void)
 (extern-c chunk "adsp_s_cad_chunk"
   ((ctx c-ptr) (n i64) (list c-ptr) (ins c-ptr) (outs c-ptr) (frames u32) (done u32)) -> u32)
@@ -208,7 +208,7 @@
           (if ds (ffi-write-u64 ref 416 1))
           (reference-cap (+ ref 576) chans h_max frames 0)))
     (and (set-scratch p (list 576 1000 1000 1984 1000 1000) 0)
-         (progn (capture p frames failed gap) t)
+         (progn (capture p frames failed (+ gap 1)) t)
          (= (scratch-n p 0) (* chans h_max)) (= (scratch-n p 1) (* 5 h_max)) (= (scratch-n p 2) (* 5 h_max))
          (= (scratch-n p 3) h_max) (= (scratch-n p 4) (* 7 h_max)) (= (scratch-n p 5) (* 7 h_max))
          (same? p ref))))

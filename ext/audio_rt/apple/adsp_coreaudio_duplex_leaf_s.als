@@ -180,9 +180,10 @@
           (return (cond ((!= err 0) err) ((= frames 0) 0) ((!= gap 0) 2) (t 1))))))))
 
 ;; Finish the capture and validity buses after the pull. A failed pull leaves silence, no valid frame and
-;; a gap for the next callback. Otherwise only a gap at frame zero is invalid.
-(def adsp_s_cad_capture ((ctx (ptr adsp_ca_duplex_ctx mut)) (frames u32) (failed i32) (gap i32)) -> void
-  (let ((mode i64 (cond ((!= failed 0) 0) ((!= gap 0) 2) (t 1))) (c i64 0)
+;; a gap for the next callback. Otherwise the admit status marks frame zero invalid: status 2 is a gap,
+;; status 1 renders the frame valid, so C passes the status itself.
+(def adsp_s_cad_capture ((ctx (ptr adsp_ca_duplex_ctx mut)) (frames u32) (failed i32) (status i32)) -> void
+  (let ((mode i64 (cond ((!= failed 0) 0) ((= status 2) 2) (t 1))) (c i64 0)
         (chans i64 (field-get adsp_ca_duplex_ctx cap_chans ctx)) (h_max i64 (field-get adsp_ca_duplex_ctx h_max ctx)))
     (field-put! adsp_ca_duplex_ctx last_frame0_valid ctx (if (= mode 1) 1 0))
     (let-mv ((cap (ptr u32 mut)) (val (ptr u32 mut)))
