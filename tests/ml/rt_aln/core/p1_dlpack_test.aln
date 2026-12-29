@@ -1,0 +1,721 @@
+;;; tests/ml/rt_aln/core/p1_dlpack_test.aln -- Compiled native test for core.dlpack.
+;;;
+;;; The point of this suite is the bytes, so it reads descriptors back at literal LP64 offsets
+;;; instead of trusting the module's own accessors, and it hand-builds foreign descriptors the
+;;; same way for import. Ownership gets the same treatment: release callbacks count themselves
+;;; in C memory, zombies stay alive until the last deleter, and every table ends empty. The full
+;;; reader is covered by p1_dlpack_own_test; this suite checks what core.dlpack makes of it.
+;;;
+;;;   build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/core/p1_dlpack_test.aln --link-exe /tmp/p1_dlpack_test \
+;;;     --link-lib dl --link-lib pthread --link-lib m
+;;;   /tmp/p1_dlpack_test
+
+(import core.error :as e)
+(import core.dlpack :as dl)
+(import core.dlpack_own :as own)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-exit-now "_exit" ((rc i32)) -> void)
+
+;; Count one passing check in the C counter block, or abort naming the check that failed.
+(def- chk ((c int) (label str) (ok bool)) -> i64 !ffi
+  (if ok
+    (progn (ffi-write-i64 c 0 (+ (ffi-read-i64 c 0) 1)) 0)
+    (error (cat "p1_dlpack_test FAIL: " label))))
+
+;; Assert a refusal of core.error with an exact wire code and a message that names the cause.
+(def- chk-err ((c int) (label str) (res (pair sym any)) (code str) (want str)) -> i64 !ffi
+  (chk c (cat label " expected " code " about " want ", got " (format-sexp res))
+       (and (eq (car res) 'err) (e/RtErr-p (cdr res)) (equal (e/rt-err-code res) code)
+            (fx>= (string-find (e/rt-err-msg res) want 0) 0))))
+
+;; Unwrap an ok result or fail with the module's own reason.
+(def- must-ok ((label str) (res (pair sym any))) -> any
+  (if (eq (car res) 'ok)
+    (cdr res)
+    (error (cat "p1_dlpack_test " label " expected ok, got: " (str (cdr res))))))
+
+;; Zero n bytes at p so hand-built blocks start from a known state.
+(def- zero-block ((p int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i64 p i 0) (zero-block p (fx+ i 8) n))))
+
+;; One zeroed C block, which the test knows the host can always afford at these sizes.
+(def- alloc ((n i64)) -> int !ffi
+  (let ((p (c-malloc n)))
+    (if (= p 0) (error "p1_dlpack_test: malloc failed") (progn (zero-block p 0 n) p))))
+
+;; A data buffer with a 64-byte test header before it: +0 release count, +8 last key,
+;; +16 descriptor, +24 deleter. The release callbacks find the header from the data pointer,
+;; which is the only thing the module hands them besides the key.
+(def- make-buffer ((nbytes i64)) -> int !ffi
+  (+ (alloc (fx+ 64 nbytes)) 64))
+
+;; Free a buffer made by make-buffer, header and all.
+(def- free-buffer ((data int)) -> i64 !ffi
+  (c-free (- data 64))
+  0)
+
+;; How many times a buffer's release callback has run.
+(def- releases ((data int)) -> int !ffi
+  (ffi-read-i64 (- data 64) 0))
+
+;; The release callback most of the suite uses: count the call and remember the key.
+(def- count-release ((data int) (key int)) -> i64 !ffi
+  (ffi-write-i64 (- data 64) 0 (+ (ffi-read-i64 (- data 64) 0) 1))
+  (ffi-write-i64 (- data 64) 8 key)
+  0)
+
+;; Its C function pointer, in the void (*)(void*, int64_t) shape the module documents.
+(def- count-release-fn () -> int !ffi
+  (ffi-callback count-release ((data c-ptr) (key i64)) -> void))
+
+;; A nastier release callback that calls its own descriptor's deleter again before returning.
+;; The claim word in the export context is what keeps this at one release and one free.
+(def- reentrant-release ((data int) (key int)) -> i64 !ffi
+  (count-release data key)
+  (call-c-fn (c-fn (ptr) -> void) (ffi-read-ptr (- data 64) 24) (ffi-read-ptr (- data 64) 16))
+  0)
+
+;; ---- Dtypes --------------------------------------------------------------------
+;; Rows are (runtime code bits lanes bytes), spelled out here so the test does not borrow the
+;; module's table to check the module's table.
+
+;; Export one two-element tensor per dtype, check its DLDataType bytes, and import it again.
+(def- dtype-rows ((c int) (data int) (rows (list (list i64)))) -> i64 !ffi
+  (if (null rows)
+    0
+    (let* ((r (car rows))
+           (name (cat "dtype " (str (nth 0 r))))
+           (p (must-ok name (dl/dlpack-export-tensor! data (nth 0 r) (list 2) nil 1 0 0)))
+           (back (must-ok name (dl/dlpack-import-tensor! p))))
+      (chk c (cat name " to dlpack")
+           (and (fx= (ffi-read-u8 p 20) (nth 1 r)) (fx= (ffi-read-u8 p 21) (nth 2 r)) (fx= (ffi-read-u16 p 22) 1)))
+      (chk c (cat name " back")
+           (and (fx= (own/dlimportedtensor-dtype back) (nth 0 r))
+                (= (own/dlimportedtensor-nbytes back) (fx* 2 (nth 3 r)))))
+      (must-ok name (dl/dlpack-release-imported! back))
+      (dtype-rows c data (cdr rows)))))
+
+;; Every runtime dtype leaves with its own DLDataType and comes back as itself.
+(def- test-dtypes ((c int)) -> i64 !ffi
+  (let ((data (make-buffer 16)))
+    (dtype-rows c data (list (list 0 2 32 4) (list 1 2 64 8) (list 2 0 32 4) (list 3 1 32 4) (list 4 0 64 8)
+                             (list 5 1 64 8) (list 6 6 8 1) (list 7 2 16 2) (list 8 4 16 2) (list 9 1 8 1)))
+    (free-buffer data)))
+
+;; ---- Legacy export, read back byte by byte -----------------------------------
+
+;; Export a 2x3 f32 CPU tensor with explicit strides and inspect every field at its C offset,
+;; then import the same descriptor and let its deleter release the buffer.
+(def- test-legacy-raw ((c int)) -> i64 !ffi
+  (let* ((data (make-buffer 24))
+         (_ (ffi-write-i32 data 0 1065353216))
+         (p (must-ok "legacy export"
+                     (dl/dlpack-export-tensor! data 0 (list 2 3) (list 3 1) 1 0
+                                               (count-release-fn)))))
+    (chk c "data at 0" (= (ffi-read-ptr p 0) data))
+    (chk c "device type at 8" (fx= (ffi-read-i32 p 8) 1))
+    (chk c "device id at 12" (fx= (ffi-read-i32 p 12) 0))
+    (chk c "ndim at 16" (fx= (ffi-read-i32 p 16) 2))
+    (chk c "dtype code at 20" (fx= (ffi-read-u8 p 20) 2))
+    (chk c "dtype bits at 21" (fx= (ffi-read-u8 p 21) 32))
+    (chk c "dtype lanes at 22" (fx= (ffi-read-u16 p 22) 1))
+    (chk c "shape pointer at 24" (not (= (ffi-read-ptr p 24) 0)))
+    (chk c "shape values" (and (= (ffi-read-i64 (ffi-read-ptr p 24) 0) 2)
+                               (= (ffi-read-i64 (ffi-read-ptr p 24) 8) 3)))
+    (chk c "strides values" (and (= (ffi-read-i64 (ffi-read-ptr p 32) 0) 3)
+                                 (= (ffi-read-i64 (ffi-read-ptr p 32) 8) 1)))
+    (chk c "byte offset at 40" (= (ffi-read-u64 p 40) 0))
+    (chk c "manager ctx at 48" (not (= (ffi-read-ptr p 48) 0)))
+    (chk c "deleter at 56" (not (= (ffi-read-ptr p 56) 0)))
+    (chk c "payload untouched" (fx= (ffi-read-i32 data 0) 1065353216))
+    (let ((t1 (must-ok "legacy reimport" (dl/dlpack-import-tensor! p))))
+      (chk c "import data" (= (own/dlimportedtensor-data-ptr t1) data))
+      (chk c "import dtype" (fx= (own/dlimportedtensor-dtype t1) 0))
+      (chk c "import shape" (equal (own/dlimportedtensor-shape t1) (list 2 3)))
+      (chk c "import strides" (equal (own/dlimportedtensor-strides t1) (list 3 1)))
+      (chk c "import numel" (= (own/dlimportedtensor-numel t1) 6))
+      (chk c "import nbytes" (= (own/dlimportedtensor-nbytes t1) 24))
+      (chk c "import flags" (and (own/dlimportedtensor-contiguous t1)
+                                 (not (own/dlimportedtensor-read-only t1))
+                                 (not (own/dlimportedtensor-versioned t1))))
+      (must-ok "legacy deleter" (dl/dlpack-invoke-deleter! p))
+      (chk c "untracked release ran once" (and (= (releases data) 1) (= (ffi-read-i64 (- data 64) 8) 0)))
+      (free-buffer data))))
+
+;; Scalars carry a NULL shape, nil strides stay NULL, CUDA keeps its device id, and an empty
+;; tensor may point nowhere at all.
+(def- test-shapes ((c int)) -> i64 !ffi
+  (let* ((data (make-buffer 8))
+         (p (must-ok "scalar export"
+                     (dl/dlpack-export-tensor! data 1 nil nil 2 3 (count-release-fn)))))
+    (chk c "scalar ndim" (fx= (ffi-read-i32 p 16) 0))
+    (chk c "scalar shape NULL" (= (ffi-read-ptr p 24) 0))
+    (chk c "compact strides NULL" (= (ffi-read-ptr p 32) 0))
+    (chk c "cuda device" (and (fx= (ffi-read-i32 p 8) 2) (fx= (ffi-read-i32 p 12) 3)))
+    (chk c "f64 dtype" (and (fx= (ffi-read-u8 p 20) 2) (fx= (ffi-read-u8 p 21) 64)))
+    (let ((t1 (must-ok "scalar import" (dl/dlpack-import-tensor! p))))
+      (chk c "scalar numel" (= (own/dlimportedtensor-numel t1) 1))
+      (chk c "scalar device" (and (fx= (own/dlimportedtensor-device-type t1) 2)
+                                  (fx= (own/dlimportedtensor-device-id t1) 3))))
+    (must-ok "scalar deleter" (dl/dlpack-invoke-deleter! p))
+    (free-buffer data))
+  (let ((p (must-ok "empty export" (dl/dlpack-export-tensor! 0 0 (list 0 5) nil 1 0 0))))
+    (let ((t1 (must-ok "empty import" (dl/dlpack-import-tensor! p))))
+      (chk c "empty numel" (= (own/dlimportedtensor-numel t1) 0))
+      (chk c "empty shape kept" (equal (own/dlimportedtensor-shape t1) (list 0 5))))
+    (must-ok "empty deleter" (dl/dlpack-invoke-deleter! p))
+    0))
+
+;; ---- Zombie pins ---------------------------------------------------------------
+
+;; True when a table holds this many entries, exports, bytes and zombies.
+(def- holds? ((tbl dl/DlPinTable) (entries int) (exports int) (bytes int) (zombies int)) -> bool !ffi
+  (let ((s (dl/dl-pin-table-stats tbl)))
+    (and (= (dl/dlpinstats-live-entries s) entries) (= (dl/dlpinstats-live-exports s) exports)
+         (= (dl/dlpinstats-live-bytes s) bytes) (= (dl/dlpinstats-zombies s) zombies))))
+
+;; Pin a CPU f32 tensor of shape under key, with the counting release callback.
+(def- pin! ((tbl dl/DlPinTable) (key int) (data int) (shape (list int))) -> (pair sym any) !ffi
+  (dl/dlpack-export-pinned! tbl key data 0 shape nil 1 0 (count-release-fn)))
+
+;; The central ownership story: two descriptors out, the owner leaves, and the buffer survives
+;; as a zombie until the second deleter runs the release exactly once.
+(def- test-zombie ((c int)) -> i64 !ffi
+  (let* ((tbl (must-ok "table" (dl/dl-pin-table-make 4)))
+         (data (make-buffer 24))
+         (a (must-ok "pin a" (pin! tbl 10 data (list 4)))))
+    (chk c "first export counts its bytes" (holds? tbl 1 1 16 0))
+    (let ((b (must-ok "pin b" (pin! tbl 10 data (list 2 3)))))
+      (chk c "a larger export widens the entry" (holds? tbl 1 2 24 0))
+      (must-ok "small deleter" (dl/dlpack-invoke-deleter! (must-ok "pin small" (pin! tbl 10 data (list 1)))))
+      (chk c "a smaller export does not narrow it" (holds? tbl 1 2 24 0))
+      (chk c "owner leaves a zombie"
+           (eq (must-ok "owner release" (dl/dl-pin-owner-release! tbl 10)) 'zombie))
+      (chk c "zombie counted, not released" (and (holds? tbl 1 2 24 1) (= (releases data) 0)))
+      (chk-err c "zombie re-export" (pin! tbl 10 data (list 6)) "ERR_INVALID_ARG" "zombie")
+      (chk-err c "owner release twice" (dl/dl-pin-owner-release! tbl 10) "ERR_INVALID_ARG" "already released")
+      (chk-err c "free table with zombie" (dl/dl-pin-table-free! tbl) "ERR_BUSY" "live or zombie")
+      (must-ok "first deleter" (dl/dlpack-invoke-deleter! a))
+      (chk c "still pinned after one deleter" (and (holds? tbl 1 1 24 1) (= (releases data) 0)))
+      (must-ok "last deleter" (dl/dlpack-invoke-deleter! b)))
+    (chk c "last deleter released once" (= (releases data) 1))
+    (chk c "release saw the key" (= (ffi-read-i64 (- data 64) 8) 10))
+    (let ((s (dl/dl-pin-table-stats tbl)))
+      (chk c "table drained" (and (holds? tbl 0 0 0 0) (= (dl/dlpinstats-total-exports s) 3)
+                                  (= (dl/dlpinstats-total-releases s) 1))))
+    (chk c "absent key release"
+         (eq (must-ok "absent release" (dl/dl-pin-owner-release! tbl 10)) 'absent))
+    (must-ok "free table" (dl/dl-pin-table-free! tbl))
+    (free-buffer data)))
+
+;; The mirror image, where the descriptors leave first and the owner runs the release, plus the
+;; table limits: capacity, key conflicts, and a released entry that can be used again.
+(def- test-owner-last ((c int)) -> i64 !ffi
+  (let* ((tbl (must-ok "small table" (dl/dl-pin-table-make 1)))
+         (data (make-buffer 16))
+         (other (make-buffer 16))
+         (a (must-ok "pin only" (pin! tbl 11 data (list 4)))))
+    (chk-err c "table full" (pin! tbl 12 other (list 4)) "ERR_TOO_LARGE" "full")
+    (chk-err c "key conflict on buffer" (pin! tbl 11 other (list 4)) "ERR_INVALID_ARG" "different buffer")
+    (chk-err c "key conflict on callback"
+             (dl/dlpack-export-pinned! tbl 11 data 0 (list 4) nil 1 0 0) "ERR_INVALID_ARG" "different buffer")
+    (chk c "refusals left no trace" (and (holds? tbl 1 1 16 0)
+                                         (= (dl/dlpinstats-total-exports (dl/dl-pin-table-stats tbl)) 1)))
+    (must-ok "descriptor leaves first" (dl/dlpack-invoke-deleter! a))
+    (chk c "owner still holds it" (and (holds? tbl 1 0 16 0) (= (releases data) 0)))
+    (chk-err c "free table with an owner" (dl/dl-pin-table-free! tbl) "ERR_BUSY" "live or zombie")
+    (chk c "owner release runs it"
+         (eq (must-ok "owner release" (dl/dl-pin-owner-release! tbl 11)) 'released))
+    (chk c "released once" (= (releases data) 1))
+    (let ((b (must-ok "the entry is free again" (pin! tbl 12 other (list 4)))))
+      (must-ok "second owner release" (dl/dl-pin-owner-release! tbl 12))
+      (must-ok "second deleter" (dl/dlpack-invoke-deleter! b))
+      (chk c "the reused entry released its own buffer" (and (= (releases other) 1) (= (releases data) 1))))
+    (must-ok "free small table" (dl/dl-pin-table-free! tbl))
+    (free-buffer data)
+    (free-buffer other))
+  (chk-err c "zero capacity" (dl/dl-pin-table-make 0) "ERR_INVALID_ARG" "capacity")
+  (chk-err c "huge capacity" (dl/dl-pin-table-make 32769) "ERR_INVALID_ARG" "capacity")
+  (must-ok "free the largest table" (dl/dl-pin-table-free! (must-ok "largest capacity" (dl/dl-pin-table-make 32768))))
+  0)
+
+;; Pin buffer (key mod 4) of data under each key from k down to 1, and drop the descriptor again,
+;; so that only the owner references stay.
+(def- pin-keys ((tbl dl/DlPinTable) (data int) (k int)) -> i64 !ffi
+  (if (= k 0)
+    0
+    (progn (must-ok "chain deleter" (dl/dlpack-invoke-deleter! (must-ok "chain pin" (pin! tbl k data (list 4)))))
+           (pin-keys tbl data (- k 1)))))
+
+;; Release the owners of keys k, k+step and so on up to 64, and count those the table held.
+(def- release-keys ((tbl dl/DlPinTable) (k int) (step int) (n int)) -> int !ffi
+  (if (> k 64)
+    n
+    (release-keys tbl (+ k step) step
+                  (if (eq (must-ok "chain release" (dl/dl-pin-owner-release! tbl k)) 'released) (+ n 1) n))))
+
+;; Pin data under the keys 7 + g * step for g up to n, and drop the descriptors again.
+(def- pin-steps ((tbl dl/DlPinTable) (data int) (step i64) (g i64) (n i64)) -> i64 !ffi
+  (if (fx> g n)
+    0
+    (progn (must-ok "step deleter"
+             (dl/dlpack-invoke-deleter! (must-ok "step pin" (pin! tbl (fx+ (fx* g step) 7) data (list 4)))))
+           (pin-steps tbl data step (fx+ g 1) n))))
+
+;; Count the chains of a table that hold an entry. The heads follow the 88 header bytes and 56 bytes per entry.
+(def- used-chains ((p int) (cap i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i cap)
+    n
+    (used-chains p cap (fx+ i 1) (if (= (ffi-read-i64 p (fx+ (fx+ 88 (fx* cap 56)) (fx* i 8))) 0) n (fx+ n 1)))))
+
+;; Release the owners of those keys again.
+(def- release-steps ((tbl dl/DlPinTable) (step i64) (g i64) (n i64)) -> i64 !ffi
+  (if (fx> g n)
+    0
+    (progn (must-ok "step release" (dl/dl-pin-owner-release! tbl (fx+ (fx* g step) 7)))
+           (release-steps tbl step (fx+ g 1) n))))
+
+;; Keys that differ in a few middle or high bits spread over the chains, or pinning them would take quadratic time.
+;; Steps of 2^20 are the generations of one tensor slot.
+(def- test-spread ((c int) (step i64)) -> i64 !ffi
+  (let ((tbl (must-ok "spread table" (dl/dl-pin-table-make 1024)))
+        (data (make-buffer 16)))
+    (pin-steps tbl data step 1 1024)
+    (chk c (cat "1024 keys at steps of " (str step) " use over half of the chains")
+         (fx> (used-chains (dl/dlpintable-ptr tbl) 1024 0 0) 512))
+    (release-steps tbl step 1 1024)
+    (must-ok "free spread table" (dl/dl-pin-table-free! tbl))
+    (free-buffer data)))
+
+;; Keys that share a hash chain come and go in any order without losing their neighbors. In a
+;; table of 64 entries every chain is short, so this drains and refills it, then fills one chain
+;; of a small table with keys whose hashes are equal modulo its capacity.
+(def- test-chains ((c int)) -> i64 !ffi
+  (let ((tbl (must-ok "chain table" (dl/dl-pin-table-make 64)))
+        (data (make-buffer 16)))
+    (pin-keys tbl data 64)
+    (chk c "64 keys fill the table" (holds? tbl 64 0 1024 0))
+    (chk c "every third key leaves" (= (release-keys tbl 1 3 0) 22))
+    (chk c "a key that left is absent" (= (release-keys tbl 1 3 0) 0))
+    (pin-keys tbl data 64)
+    (chk c "the freed entries are reused" (holds? tbl 64 0 1024 0))
+    (chk c "all keys leave once" (and (= (release-keys tbl 1 1 0) 64) (holds? tbl 0 0 0 0)))
+    (chk c "each release ran once" (= (releases data) 86))
+    (must-ok "free chain table" (dl/dl-pin-table-free! tbl))
+    (free-buffer data))
+  (let ((tbl (must-ok "one chain" (dl/dl-pin-table-make 3)))
+        (data (make-buffer 16)))
+    (must-ok "d5" (dl/dlpack-invoke-deleter! (must-ok "k5" (pin! tbl 5 data (list 1)))))
+    (must-ok "d8" (dl/dlpack-invoke-deleter! (must-ok "k8" (pin! tbl 8 data (list 2)))))
+    (must-ok "d-top" (dl/dlpack-invoke-deleter! (must-ok "k-top" (pin! tbl 9223372036854775805 data (list 3)))))
+    (chk c "three keys in one chain" (holds? tbl 3 0 24 0))
+    (chk c "the middle one leaves" (and (eq (cdr (dl/dl-pin-owner-release! tbl 8)) 'released) (holds? tbl 2 0 16 0)))
+    (chk c "the first one is still there"
+         (and (eq (cdr (dl/dl-pin-owner-release! tbl 5)) 'released) (holds? tbl 1 0 12 0)))
+    (chk c "and so is the last"
+         (and (eq (cdr (dl/dl-pin-owner-release! tbl 9223372036854775805)) 'released) (holds? tbl 0 0 0 0)))
+    (must-ok "free one chain" (dl/dl-pin-table-free! tbl))
+    (free-buffer data)))
+
+;; A release callback that tries to free the table it is running for, whose address is the key.
+;; When that works the process ends here, because the caller of the callback would go on to lock
+;; freed memory and could hang.
+(def- freeing-release ((data int) (key int)) -> i64 (!io !ffi)
+  (count-release data key)
+  (if (not (equal (e/rt-err-code (dl/dl-pin-table-free! (dl/make-dlpintable key))) "ERR_BUSY"))
+    (progn (print "p1_dlpack_test FAIL: a table was freed under its own release callback") (c-exit-now 1)))
+  0)
+
+;; The table refuses to be freed while a release callback runs, from the last deleter of a zombie
+;; and from the owner release alike, and it can be freed right after.
+(def- test-in-flight ((c int)) -> i64 (!io !ffi)
+  (let* ((tbl (must-ok "busy table" (dl/dl-pin-table-make 2)))
+         (key (dl/dlpintable-ptr tbl))
+         (data (make-buffer 16))
+         (fn (ffi-callback freeing-release ((d c-ptr) (k i64)) -> void))
+         (a (must-ok "busy pin" (dl/dlpack-export-pinned! tbl key data 0 (list 4) nil 1 0 fn))))
+    (must-ok "busy zombie" (dl/dl-pin-owner-release! tbl key))
+    (must-ok "busy deleter" (dl/dlpack-invoke-deleter! a))
+    (chk c "a deleter's release ran" (= (releases data) 1))
+    (must-ok "second deleter"
+             (dl/dlpack-invoke-deleter!
+               (must-ok "second pin" (dl/dlpack-export-pinned! tbl key data 0 (list 4) nil 1 0 fn))))
+    (must-ok "busy owner" (dl/dl-pin-owner-release! tbl key))
+    (chk c "an owner's release ran" (= (releases data) 2))
+    (must-ok "free busy table" (dl/dl-pin-table-free! tbl))
+    (free-buffer data)))
+
+;; Export key 1 and drop the descriptor again, n times.
+(def- churn ((tbl dl/DlPinTable) (data int) (n i64)) -> i64 !ffi
+  (if (fx<= n 0)
+    0
+    (progn (must-ok "churn deleter" (dl/dlpack-invoke-deleter! (must-ok "churn pin" (pin! tbl 1 data (list 4)))))
+           (churn tbl data (fx- n 1)))))
+
+;; Run the deleter of every descriptor in ps.
+(def- drop-all ((ps (list int))) -> i64 !ffi
+  (if (null ps) 0 (progn (must-ok "race deleter" (dl/dlpack-invoke-deleter! (car ps))) (drop-all (cdr ps)))))
+
+;; One racing thread: churn on the shared key, then the deleters of its descriptors.
+(def- race-actor ((parent any) (table int) (data int) (ps (list int))) -> i64 (!ffi !actors)
+  (churn (dl/make-dlpintable table) data 3000)
+  (drop-all ps)
+  (send parent 'done)
+  0)
+
+;; Pin 200 buffers under keys from k on, one descriptor each, as (buffers . descriptors).
+(def- race-pins ((tbl dl/DlPinTable) (k int) (n i64) (bufs (list int)) (ps (list int)))
+  -> (pair (list int) (list int)) !ffi
+  (if (fx<= n 0)
+    (cons bufs ps)
+    (let ((data (make-buffer 16)))
+      (race-pins tbl (+ k 1) (fx- n 1) (cons data bufs) (cons (must-ok "race pin" (pin! tbl k data (list 4))) ps)))))
+
+;; Release the owners of keys from k down to stop.
+(def- race-owners ((tbl dl/DlPinTable) (k int) (stop int)) -> i64 !ffi
+  (if (< k stop) 0 (progn (must-ok "race owner" (dl/dl-pin-owner-release! tbl k)) (race-owners tbl (- k 1) stop))))
+
+;; Count the buffers whose release ran exactly once, and free them all.
+(def- once-each ((bufs (list int)) (n i64)) -> i64 !ffi
+  (if (null bufs)
+    n
+    (let ((once (= (releases (car bufs)) 1)))
+      (free-buffer (car bufs))
+      (once-each (cdr bufs) (if once (fx+ n 1) n)))))
+
+;; Three threads churn one shared entry while they and this one end 200 buffers, where the owner
+;; release and the last deleter of a buffer race for its release callback.
+(def- test-race ((c int)) -> i64 (!ffi !actors)
+  (let* ((tbl (must-ok "race table" (dl/dl-pin-table-make 256)))
+         (table (dl/dlpintable-ptr tbl))
+         (data (make-buffer 16))
+         (_ (must-ok "shared deleter" (dl/dlpack-invoke-deleter! (must-ok "shared pin" (pin! tbl 1 data (list 4))))))
+         (pins (race-pins tbl 100 200 nil nil)))
+    (spawn race-actor (list (self) table data (cdr pins)))
+    (spawn race-actor (list (self) table data nil))
+    (spawn race-actor (list (self) table data nil))
+    (churn tbl data 3000)
+    (race-owners tbl 299 100)
+    (recv)
+    (recv)
+    (recv)
+    (chk c "no update of the shared entry was lost"
+         (and (holds? tbl 1 0 16 0) (= (dl/dlpinstats-total-exports (dl/dl-pin-table-stats tbl)) 12201)))
+    (chk c "every raced buffer was released once" (fx= (once-each (car pins) 0) 200))
+    (must-ok "shared owner" (dl/dl-pin-owner-release! tbl 1))
+    (chk c "the shared buffer too" (= (releases data) 1))
+    (must-ok "free race table" (dl/dl-pin-table-free! tbl))
+    (free-buffer data)))
+
+;; A deleter that re-enters itself from the release callback still frees and releases once.
+(def- test-reentrant ((c int)) -> i64 !ffi
+  (let* ((data (make-buffer 8))
+         (p (must-ok "reentrant export"
+                     (dl/dlpack-export-tensor! data 0 (list 2) nil 1 0
+                                               (ffi-callback reentrant-release
+                                                             ((d c-ptr) (k i64)) -> void)))))
+    (ffi-write-ptr (- data 64) 16 p)
+    (ffi-write-ptr (- data 64) 24 (ffi-read-ptr p 56))
+    (must-ok "reentrant deleter" (dl/dlpack-invoke-deleter! p))
+    (chk c "reentrant release ran once" (= (releases data) 1))
+    (free-buffer data)))
+
+;; A deleter leaves a descriptor alone when its context is missing or is not one of this module.
+(def- test-foreign-context ((c int)) -> i64 !ffi
+  (let* ((data (make-buffer 8))
+         (p (must-ok "context export" (dl/dlpack-export-tensor! data 0 (list 2) nil 1 0 (count-release-fn))))
+         (ctx (ffi-read-ptr p 48))
+         (deleter (ffi-read-ptr p 56))
+         (strange (alloc 64)))
+    (call-c-fn (c-fn (ptr) -> void) deleter 0)
+    (ffi-write-ptr p 48 0)
+    (must-ok "NULL context" (dl/dlpack-invoke-deleter! p))
+    (ffi-write-ptr p 48 strange)
+    (must-ok "strange context" (dl/dlpack-invoke-deleter! p))
+    (chk c "a foreign context releases nothing" (= (releases data) 0))
+    (ffi-write-ptr p 48 ctx)
+    (must-ok "own context" (dl/dlpack-invoke-deleter! p))
+    (chk c "its own context releases once" (= (releases data) 1))
+    (c-free strange)
+    (free-buffer data)))
+
+;; ---- DLPack v1.0 -----------------------------------------------------------------
+
+;; Versioned export at literal offsets, including the tensor moved to +32 and the read-only
+;; flag, then import and release through the record.
+(def- test-versioned ((c int)) -> i64 !ffi
+  (let* ((tbl (must-ok "v1 table" (dl/dl-pin-table-make 2)))
+         (data (make-buffer 64))
+         (p (must-ok "v1 export"
+                     (dl/dlpack-export-versioned! tbl 20 data 8 (list 4 8) nil 3 0 1
+                                                  (count-release-fn)))))
+    (chk c "version major at 0" (fx= (ffi-read-u32 p 0) 1))
+    (chk c "version minor at 4" (fx= (ffi-read-u32 p 4) 0))
+    (chk c "manager ctx at 8" (not (= (ffi-read-ptr p 8) 0)))
+    (chk c "deleter at 16" (not (= (ffi-read-ptr p 16) 0)))
+    (chk c "flags at 24" (= (ffi-read-u64 p 24) 1))
+    (chk c "tensor data at 32" (= (ffi-read-ptr p 32) data))
+    (chk c "cuda host device" (fx= (ffi-read-i32 p 40) 3))
+    (chk c "ndim at 48" (fx= (ffi-read-i32 p 48) 2))
+    (chk c "bf16 dtype" (and (fx= (ffi-read-u8 p 52) 4) (fx= (ffi-read-u8 p 53) 16)
+                             (fx= (ffi-read-u16 p 54) 1)))
+    (chk c "v1 shape" (and (= (ffi-read-i64 (ffi-read-ptr p 56) 0) 4)
+                           (= (ffi-read-i64 (ffi-read-ptr p 56) 8) 8)))
+    (let ((t1 (must-ok "v1 import" (dl/dlpack-import-versioned! p))))
+      (chk c "v1 import flags" (and (own/dlimportedtensor-read-only t1)
+                                    (own/dlimportedtensor-versioned t1)))
+      (chk c "v1 import fields" (and (fx= (own/dlimportedtensor-dtype t1) 8)
+                                     (fx= (own/dlimportedtensor-device-type t1) 3)
+                                     (= (own/dlimportedtensor-nbytes t1) 64)))
+      (must-ok "v1 release through record" (dl/dlpack-release-imported! t1)))
+    (chk c "v1 owner still holds" (= (releases data) 0))
+    (must-ok "v1 owner release" (dl/dl-pin-owner-release! tbl 20))
+    (chk c "v1 released once" (= (releases data) 1))
+    (chk c "v1 table drained" (= (dl/dlpinstats-live-entries (dl/dl-pin-table-stats tbl)) 0))
+    (must-ok "free v1 table" (dl/dl-pin-table-free! tbl))
+    (free-buffer data)))
+
+;; ---- Foreign descriptors ----------------------------------------------------------
+;; Hand-built at literal offsets, the way another framework would lay one out. The deleter only
+;; counts itself, so the test keeps the block and can watch the exactly-once handling.
+
+;; The foreign deleter: bump the count the producer keeps in manager_ctx.
+(def- foreign-deleter ((p int)) -> i64 !ffi
+  (let ((ctx (ffi-read-ptr p 48)))
+    (ffi-write-i64 ctx 0 (+ (ffi-read-i64 ctx 0) 1))
+    0))
+
+;; The foreign versioned deleter, whose context sits at +8 instead.
+(def- foreign-versioned-deleter ((p int)) -> i64 !ffi
+  (let ((ctx (ffi-read-ptr p 8)))
+    (ffi-write-i64 ctx 0 (+ (ffi-read-i64 ctx 0) 1))
+    0))
+
+;; A valid foreign 2x1x3 f32 CPU descriptor: data at a 16-byte offset into its allocation, and
+;; a stride of 999 on the dim of one, which producers really do emit.
+(def- foreign-legacy ((data int)) -> int !ffi
+  (let ((p (alloc 512)))
+    (ffi-write-ptr p 0 data)
+    (ffi-write-i32 p 8 1)
+    (ffi-write-i32 p 16 3)
+    (ffi-write-u8 p 20 2)
+    (ffi-write-u8 p 21 32)
+    (ffi-write-u16 p 22 1)
+    (ffi-write-ptr p 24 (+ p 128))
+    (ffi-write-ptr p 32 (+ p 192))
+    (ffi-write-u64 p 40 16)
+    (ffi-write-ptr p 48 (+ p 64))
+    (ffi-write-ptr p 56 (ffi-callback foreign-deleter ((q c-ptr)) -> void))
+    (ffi-write-i64 p 128 2)
+    (ffi-write-i64 p 136 1)
+    (ffi-write-i64 p 144 3)
+    (ffi-write-i64 p 192 3)
+    (ffi-write-i64 p 200 999)
+    (ffi-write-i64 p 208 1)
+    p))
+
+;; A valid foreign v1.0 descriptor over the same tensor, tensor at +32.
+(def- foreign-versioned ((data int)) -> int !ffi
+  (let ((p (alloc 512)))
+    (ffi-write-i32 p 0 1)
+    (ffi-write-i32 p 4 2)
+    (ffi-write-ptr p 8 (+ p 96))
+    (ffi-write-ptr p 16 (ffi-callback foreign-versioned-deleter ((q c-ptr)) -> void))
+    (ffi-write-u64 p 24 3)
+    (ffi-write-ptr p 32 data)
+    (ffi-write-i32 p 40 2)
+    (ffi-write-i32 p 44 1)
+    (ffi-write-i32 p 48 1)
+    (ffi-write-u8 p 52 6)
+    (ffi-write-u8 p 53 8)
+    (ffi-write-u16 p 54 1)
+    (ffi-write-ptr p 56 (+ p 128))
+    (ffi-write-i64 p 128 7)
+    p))
+
+;; Import both foreign dialects, follow the byte offset to the effective address, and invoke
+;; each deleter, including a second attempt that must find nothing left to call.
+(def- test-foreign ((c int)) -> i64 !ffi
+  (let* ((data (make-buffer 64))
+         (p (foreign-legacy data))
+         (t1 (must-ok "foreign import" (dl/dlpack-import-tensor! p))))
+    (chk c "effective address" (= (own/dlimportedtensor-data-ptr t1) (+ data 16)))
+    (chk c "base kept" (and (= (own/dlimportedtensor-base-ptr t1) data)
+                            (= (own/dlimportedtensor-byte-offset t1) 16)))
+    (chk c "dim-of-one stride accepted" (equal (own/dlimportedtensor-strides t1) (list 3 999 1)))
+    (chk c "foreign sizes" (and (= (own/dlimportedtensor-numel t1) 6)
+                                (= (own/dlimportedtensor-nbytes t1) 24)))
+    (must-ok "foreign deleter" (dl/dlpack-invoke-deleter! p))
+    (chk c "foreign deleter ran once" (= (ffi-read-i64 p 64) 1))
+    (must-ok "foreign deleter again" (dl/dlpack-invoke-deleter! p))
+    (chk c "second attempt calls again without writing" (= (ffi-read-i64 p 64) 2))
+    (c-free p)
+    (free-buffer data))
+  (let* ((data (make-buffer 16))
+         (p (foreign-versioned data))
+         (t1 (must-ok "foreign v1 import" (dl/dlpack-import-versioned! p))))
+    (chk c "minor version tolerated" (own/dlimportedtensor-versioned t1))
+    (chk c "bool on cuda" (and (fx= (own/dlimportedtensor-dtype t1) 6)
+                               (fx= (own/dlimportedtensor-device-type t1) 2)
+                               (fx= (own/dlimportedtensor-device-id t1) 1)
+                               (own/dlimportedtensor-read-only t1)))
+    (must-ok "foreign v1 deleter" (dl/dlpack-invoke-versioned-deleter! p))
+    (chk c "foreign v1 deleter ran" (= (ffi-read-i64 p 96) 1))
+    (c-free p)
+    (free-buffer data)))
+
+;; ---- Refusals ----------------------------------------------------------------------
+
+;; Break one field of a fresh foreign descriptor per case, so each refusal has one cause.
+(def- break-foreign ((p int) (data int) (k i64)) -> i64 !ffi
+  (cond
+    ((fx= k 0) (ffi-write-i32 p 16 9))
+    ((fx= k 1) (ffi-write-i32 p 16 -1))
+    ((fx= k 2) (ffi-write-ptr p 24 0))
+    ((fx= k 3) (ffi-write-u16 p 22 2))
+    ((fx= k 4) (ffi-write-i32 p 8 5))
+    ((fx= k 5) (ffi-write-i32 p 12 -1))
+    ((fx= k 6) (ffi-write-i64 p 128 -2))
+    ((fx= k 7) (progn (ffi-write-i64 p 128 3037000500) (ffi-write-i64 p 144 3037000500)))
+    ((fx= k 8) (progn (ffi-write-i32 p 16 1) (ffi-write-i64 p 128 17179869185)
+                      (ffi-write-ptr p 32 0)))
+    ((fx= k 9) (ffi-write-i64 p 192 4))
+    ((fx= k 10) (ffi-write-i64 p 208 -1))
+    ((fx= k 11) (progn (ffi-write-ptr p 0 0) (ffi-write-u64 p 40 0)))
+    ((fx= k 12) (ffi-write-u64 p 40 18))
+    ((fx= k 13) (ffi-write-u64 p 40 18446744073709551608))
+    ((fx= k 14) (progn (ffi-write-ptr p 0 18446744073709551600) (ffi-write-u64 p 40 0)))
+    (t (ffi-write-u8 p 21 8)))
+  0)
+
+;; The code and cause each broken field has to be refused with, in the order of break-foreign.
+(def- refusal-rows () -> (list (pair str str))
+  (list (cons "ERR_INVALID_ARG" "ndim") (cons "ERR_INVALID_ARG" "ndim") (cons "ERR_INVALID_ARG" "NULL DLPack shape")
+        (cons "ERR_BAD_DTYPE" "dtype") (cons "ERR_UNSUPPORTED" "device type") (cons "ERR_INVALID_ARG" "device id")
+        (cons "ERR_INVALID_ARG" "shape") (cons "ERR_INVALID_ARG" "shape") (cons "ERR_TOO_LARGE" "64 GiB")
+        (cons "ERR_UNSUPPORTED" "non-contiguous") (cons "ERR_INVALID_ARG" "strides")
+        (cons "ERR_INVALID_ARG" "NULL DLPack data") (cons "ERR_INVALID_ARG" "misaligned")
+        (cons "ERR_INVALID_ARG" "byte_offset") (cons "ERR_INVALID_ARG" "address space") (cons "ERR_BAD_DTYPE" "dtype")))
+
+;; Run the broken-descriptor cases from k upward, freeing each block as it goes.
+(def- import-refusals ((c int) (data int) (k i64) (rows (list (pair str str)))) -> i64 !ffi
+  (if (null rows)
+    0
+    (let ((p (foreign-legacy data)))
+      (break-foreign p data k)
+      (chk-err c (cat "import refusal " (str k)) (dl/dlpack-import-tensor! p) (car (car rows)) (cdr (car rows)))
+      (c-free p)
+      (import-refusals c data (fx+ k 1) (cdr rows)))))
+
+;; Hostile and merely wrong descriptors, both dialects, plus the NULL cases.
+(def- test-import-refusals ((c int)) -> i64 !ffi
+  (let ((data (make-buffer 64)))
+    (import-refusals c data 0 (refusal-rows))
+    (chk-err c "NULL descriptor" (dl/dlpack-import-tensor! 0) "ERR_INVALID_ARG" "NULL DLPack descriptor")
+    (chk-err c "NULL v1 descriptor" (dl/dlpack-import-versioned! 0) "ERR_INVALID_ARG" "NULL DLPack descriptor")
+    (chk-err c "NULL deleter call" (dl/dlpack-invoke-deleter! 0) "ERR_INVALID_ARG" "NULL DLPack descriptor")
+    (chk-err c "deleter call past the address space" (dl/dlpack-invoke-versioned-deleter! 18446744073709551616)
+             "ERR_INVALID_ARG" "NULL DLPack descriptor")
+    (let ((p (foreign-legacy data)))
+      (ffi-write-ptr p 56 0)
+      (chk-err c "missing deleter" (dl/dlpack-invoke-deleter! p) "ERR_INVALID_ARG" "no deleter")
+      (c-free p))
+    (let ((p (foreign-versioned data)))
+      (ffi-write-i32 p 0 2)
+      (chk-err c "major version 2" (dl/dlpack-import-versioned! p) "ERR_UNSUPPORTED" "major version")
+      (ffi-write-i32 p 0 1)
+      (ffi-write-u64 p 24 4)
+      (chk-err c "sub-byte flag" (dl/dlpack-import-versioned! p) "ERR_UNSUPPORTED" "flags")
+      (c-free p))
+    (free-buffer data)))
+
+;; A size-1 axis may carry any int64 as its stride, both ends included.
+(def- stride-end ((c int) (data int) (stride int)) -> i64 !ffi
+  (let ((p (must-ok "stride end export"
+             (dl/dlpack-export-tensor! data 0 (list 1 4) (list stride 1) 1 0 (count-release-fn)))))
+    (chk c (cat "stride " (str stride) " is written") (= (ffi-read-i64 (ffi-read-ptr p 32) 0) stride))
+    (must-ok "stride end deleter" (dl/dlpack-invoke-deleter! p))
+    (ffi-write-i64 (- data 64) 0 0)
+    0))
+
+;; Exports the runtime must not mint, each leaving the pin table exactly as it found it.
+(def- test-export-refusals ((c int)) -> i64 !ffi
+  (let* ((tbl (must-ok "refusal table" (dl/dl-pin-table-make 2)))
+         (data (make-buffer 64))
+         (fn (count-release-fn))
+         (cpu (lambda (at dt shape strides) (dl/dlpack-export-tensor! at dt shape strides 1 0 fn)))
+         (bad "ERR_INVALID_ARG"))
+    (chk-err c "bad dtype" (cpu data 10 (list 2) nil) "ERR_BAD_DTYPE" "dtype")
+    (chk-err c "ndim 9" (cpu data 0 (list 1 1 1 1 1 1 1 1 1) nil) bad "ndim")
+    (chk-err c "negative dim" (cpu data 0 (list 2 -1) nil) bad "shape")
+    (chk-err c "product overflow" (cpu data 0 (list 3037000500 3037000500) nil) bad "shape")
+    (chk-err c "over slot ceiling" (cpu data 0 (list 17179869185) nil) "ERR_TOO_LARGE" "64 GiB")
+    (chk-err c "compact strides overflow on empty" (cpu data 0 (list 0 4611686018427387904 4) nil) bad "compact strides")
+    (chk-err c "non-contiguous" (cpu data 0 (list 2 3) (list 4 1)) "ERR_UNSUPPORTED" "non-contiguous")
+    (chk-err c "strides length" (cpu data 0 (list 2 3) (list 3)) bad "strides length")
+    (chk-err c "negative stride" (cpu data 0 (list 2 3) (list 3 -1)) bad "strides")
+    (chk-err c "a stride past int64 on a size-1 axis" (cpu data 0 (list 1 4) (list 9223372036854775808 1)) bad "strides")
+    (chk-err c "and one below it" (cpu data 0 (list 1 4) (list -9223372036854775809 1)) bad "strides")
+    (chk-err c "a stride past int64 of an empty tensor" (cpu data 0 (list 0 4) (list 9223372036854775808 1)) bad "strides")
+    (stride-end c data -9223372036854775808)
+    (stride-end c data 9223372036854775807)
+    (chk-err c "NULL data" (cpu 0 0 (list 2) nil) bad "NULL data")
+    (chk-err c "misaligned data" (cpu (+ data 2) 0 (list 2) nil) bad "misaligned")
+    (chk-err c "negative device" (dl/dlpack-export-tensor! data 0 (list 2) nil 2 -1 fn) bad "device id")
+    (chk-err c "unknown device type" (dl/dlpack-export-tensor! data 0 (list 2) nil 4 0 fn) "ERR_UNSUPPORTED" "device type")
+    (chk-err c "negative callback" (dl/dlpack-export-tensor! data 0 (list 2) nil 1 0 -1) bad "callback")
+    (chk-err c "callback past the address space"
+             (dl/dlpack-export-tensor! data 0 (list 2) nil 1 0 18446744073709551616) bad "callback")
+    (chk-err c "pin key zero" (pin! tbl 0 data (list 2)) bad "pin key")
+    (chk-err c "pin key past int64" (pin! tbl 9223372036854775808 data (list 2)) bad "pin key")
+    (chk-err c "bad shape through table" (pin! tbl 1 data (list -1)) bad "shape")
+    (chk-err c "sub-byte flag export"
+             (dl/dlpack-export-versioned! tbl 1 data 0 (list 2) nil 1 0 4 fn) bad "flags")
+    (chk-err c "negative flags" (dl/dlpack-export-versioned! tbl 1 data 0 (list 2) nil 1 0 -1 fn) bad "flags")
+    (chk c "refusals pinned nothing"
+         (and (holds? tbl 0 0 0 0) (= (dl/dlpinstats-total-exports (dl/dl-pin-table-stats tbl)) 0)))
+    (chk c "refusals released nothing" (= (releases data) 0))
+    (let ((p (must-ok "both flags export" (dl/dlpack-export-versioned! tbl 1 data 0 (list 2) nil 1 0 3 fn))))
+      (chk c "both flags reach the descriptor" (= (ffi-read-u64 p 24) 3))
+      (must-ok "both flags deleter" (dl/dlpack-invoke-versioned-deleter! p))
+      (must-ok "both flags owner" (dl/dl-pin-owner-release! tbl 1)))
+    (must-ok "free refusal table" (dl/dl-pin-table-free! tbl))
+    (free-buffer data)))
+
+;; Eight dims is the ceiling, and a shape that sits exactly on it still exports and imports.
+(def- test-rank-ceiling ((c int)) -> i64 !ffi
+  (let* ((data (make-buffer 16))
+         (p (must-ok "rank 8" (dl/dlpack-export-tensor! data 9 (list 1 1 1 1 1 1 1 4) nil
+                                                        1 0 (count-release-fn)))))
+    (let ((t1 (must-ok "rank 8 import" (dl/dlpack-import-tensor! p))))
+      (chk c "rank 8 shape" (equal (own/dlimportedtensor-shape t1) (list 1 1 1 1 1 1 1 4))))
+    (must-ok "rank 8 deleter" (dl/dlpack-invoke-deleter! p))
+    (free-buffer data)))
+
+;; Run every suite against one counter block, then report the count it actually reached.
+(def main () -> i64 (!io !ffi !actors)
+  (let ((c (alloc 64)))
+    (test-dtypes c)
+    (test-legacy-raw c)
+    (test-shapes c)
+    (test-zombie c)
+    (test-owner-last c)
+    (test-chains c)
+    (test-spread c 1048576)
+    (test-spread c 1099511627776)
+    (test-in-flight c)
+    (test-race c)
+    (test-reentrant c)
+    (test-foreign-context c)
+    (test-versioned c)
+    (test-foreign c)
+    (test-import-refusals c)
+    (test-export-refusals c)
+    (test-rank-ceiling c)
+    (print (cat "p1_dlpack_test: " (str (ffi-read-i64 c 0)) " checks passed\n"))
+    (print "P1_DLPACK_TEST_OK\n")
+    (c-free c)
+    0))

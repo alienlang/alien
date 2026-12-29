@@ -1,0 +1,1017 @@
+;;; ext/ml/rt_aln/wire/elem_verbs.aln -- Host elementwise, reduction, norm and matmul verbs in pure Alien.
+;;; These are the reference kernels of the runtime: every verb reads and writes the raw host pointers of
+;;; its TensorSlots with ffi-read-* and ffi-write-*, and a device backend has to agree with the values
+;;; here. Nothing in the file knows about sockets, handles or a GPU.
+;;;
+;;; Conventions, shared by all 27 verbs:
+;;; - Tensors are (output input...). The caller allocates the output, and the verb checks that shape
+;;;   and dtype are exactly what the operation needs before it writes a single element.
+;;; - Dtypes are the DT_* codes 0..9 of core.tensor_table. Floating point verbs take f32 or f64 and
+;;;   compute in f64, rounding once on the store, so an f32 result is the correctly rounded f64 result.
+;;;   Integer verbs take i32 or i64 and wrap in two's complement. WHERE alone reads a bool tensor.
+;;; - A bad shape is ERR_SHAPE, a bad or mixed dtype is ERR_DTYPE, and everything else (arity, an axis
+;;;   outside the tensor, a zero divisor, a negative eps, aliasing the verb cannot honour) is
+;;;   ERR_INVALID_ARG. An error always leaves the output untouched.
+;;; - Elementwise verbs may run in place when the output is exactly one of the inputs. Reductions and
+;;;   MATMUL refuse any overlap, because they would read elements they had already overwritten.
+;;; - An output in a mapped file is ERR_INVALID_ARG, because the mapping may be read-only. A mapped
+;;;   input is fine, since a verb only reads it.
+;;;
+;;; register-elem-verbs! puts only the integer tag of each verb into wire.verb_registry, and
+;;; elem-verb-dispatch! looks a name up exactly and runs its handler from a static match on the tag. The
+;;; registry holds no closure, so this module links with the PTX emitters under !ffi alone.
+;;;
+;;; Arguments beyond the tensors:
+;;; - ADD SUB MUL DIV MAX MIN: (out a b), broadcasting a and b. WHERE: (out cond a b), broadcasting all three.
+;;; - NEG ABS RELU GELU SILU SIGMOID TANH EXP LOG SQRT RSQRT: (out x), same shape.
+;;; - SUM MEAN REDUCE_MAX REDUCE_MIN ARGMAX: (out x) and ints (axis) or (axis keepdim). ARGMAX writes i64.
+;;; - SOFTMAX: (out x) and ints () or (axis), defaulting to the last axis.
+;;; - LAYERNORM: (out x), (out x weight) or (out x weight bias); RMSNORM stops at the weight. Both
+;;;   normalize the last dimension and take floats () or (eps), defaulting to 1e-5.
+;;; - MATMUL: (out a b) and ints () or (transpose-a transpose-b). Batch dimensions broadcast.
+
+(module wire.elem_verbs
+  (export register-elem-verbs! elem-tag-dispatch! elem-verb-dispatch!)
+  (import core.error :only (rt-ok rt-err rt-ok? rt-val ERR-INVALID-ARG ERR-DTYPE ERR-SHAPE ERR-UNKNOWN-VERB))
+  (import core.tensor_table :only (DT-F32 DT-F64 DT-I32 DT-I64 DT-BOOL dtype-size shape-numel
+                                   TensorSlot tensorslot-dtype tensorslot-numel tensorslot-nbytes
+                                   tensorslot-shape tensorslot-is-cuda tensorslot-host-ptr tensorslot-is-mmap))
+  (import wire.verb_registry :only (VerbArgs VerbRegistry verbargs-tensors verbargs-ints verbargs-floats
+                                    verb-tags-register! verb-tag-lookup))
+
+  ;; Host libm, which the C runtime also computes with, so a reference value here is the value a client
+  ;; already gets. The runtime links m for these five and nothing else.
+  (extern-c m-exp "exp" ((x f64)) -> f64)
+  (extern-c m-log "log" ((x f64)) -> f64)
+  (extern-c m-tanh "tanh" ((x f64)) -> f64)
+  (extern-c m-erf "erf" ((x f64)) -> f64)
+  (extern-c m-erfc "erfc" ((x f64)) -> f64)
+
+  ;; Slot access
+
+  ;; Dtype code of a slot.
+  (def- dt ((s TensorSlot)) -> i64 (tensorslot-dtype s))
+
+  ;; Shape of a slot; nil is a scalar.
+  (def- sh ((s TensorSlot)) -> (list i64) (tensorslot-shape s))
+
+  ;; Element count of a slot.
+  (def- num ((s TensorSlot)) -> i64 (tensorslot-numel s))
+
+  ;; Host address of a slot, or 0 for an empty tensor.
+  (def- ptr ((s TensorSlot)) -> i64 (tensorslot-host-ptr s))
+
+  ;; True for f32 and f64, the dtypes the floating point kernels compute on.
+  (def- float-dt? ((d i64)) -> bool
+    (or (fx= d (DT-F32)) (fx= d (DT-F64))))
+
+  ;; True for i32 and i64, the dtypes the integer kernels compute on.
+  (def- int-dt? ((d i64)) -> bool
+    (or (fx= d (DT-I32)) (fx= d (DT-I64))))
+
+  ;; True for a dtype an elementwise verb accepts. Unsigned, bool, f16 and bf16 need their own kernels,
+  ;; and silently reinterpreting them here would be worse than refusing them.
+  (def- numeric-dt? ((d i64)) -> bool
+    (or (float-dt? d) (int-dt? d)))
+
+  ;; Reads element i of an f32 or f64 slot, widening f32 exactly.
+  (def- read-f ((s TensorSlot) (i i64)) -> f64 !ffi
+    (if (fx= (dt s) (DT-F32)) (ffi-read-f32 (ptr s) (fx* i 4)) (ffi-read-f64 (ptr s) (fx* i 8))))
+
+  ;; Writes element i of an f32 or f64 slot, rounding once for f32.
+  (def- write-f! ((s TensorSlot) (i i64) (v f64)) -> nil !ffi
+    (if (fx= (dt s) (DT-F32)) (ffi-write-f32 (ptr s) (fx* i 4) v) (ffi-write-f64 (ptr s) (fx* i 8) v)))
+
+  ;; Reads element i of an i32 or i64 slot as an exact integer, so INT64_MIN survives the trip.
+  (def- read-i ((s TensorSlot) (i i64)) -> int !ffi
+    (if (fx= (dt s) (DT-I32)) (ffi-read-i32 (ptr s) (fx* i 4)) (ffi-read-i64 (ptr s) (fx* i 8))))
+
+  ;; Wraps an exact integer into the two's complement range of an integer dtype.
+  (def- wrap-i ((d i64) (v int)) -> int
+    (let* ((bits (if (fx= d (DT-I32)) 4294967296 18446744073709551616))
+           (r (mod v bits)))
+      (if (>= r (if (fx= d (DT-I32)) 2147483648 9223372036854775808)) (- r bits) r)))
+
+  ;; Writes element i of an integer slot, wrapping v the way the hardware would.
+  (def- write-i! ((s TensorSlot) (i i64) (v int)) -> nil !ffi
+    (if (fx= (dt s) (DT-I32))
+      (ffi-write-i32 (ptr s) (fx* i 4) (wrap-i (dt s) v))
+      (ffi-write-i64 (ptr s) (fx* i 8) (wrap-i (dt s) v))))
+
+  ;; True when bool element i is set. Any nonzero byte counts, as in the C runtime.
+  (def- read-bool ((s TensorSlot) (i i64)) -> bool !ffi
+    (not (fx= (ffi-read-u8 (ptr s) i) 0)))
+
+  ;; Checking a request
+
+  ;; The ERR_DTYPE of a verb, with what it wanted.
+  (def- dtype-err ((verb str) (want str)) -> (pair sym any)
+    (rt-err (ERR-DTYPE) (cat verb " wants " want)))
+
+  ;; The ERR_SHAPE of a verb, showing the shape it refused.
+  (def- shape-err ((verb str) (why str) (shape (list i64))) -> (pair sym any)
+    (rt-err (ERR-SHAPE) (cat verb " " why " " (str shape))))
+
+  ;; Checks one slot against itself: nil, or the error to return. Slots come from core.tensor_table, but
+  ;; a verb that trusts a stale or hand-built slot would read outside an allocation instead of failing.
+  (def- slot-bad ((verb str) (s TensorSlot)) -> (? (pair sym any))
+    (let ((n (shape-numel (sh s))))
+      (cond
+        ((fx= (dtype-size (dt s)) 0)
+         (rt-err (ERR-DTYPE) (cat verb " got dtype code " (str (dt s)) ", which is not 0..9")))
+        ((tensorslot-is-cuda s)
+         (rt-err (ERR-INVALID-ARG) (cat verb " is a host verb and got a CUDA tensor")))
+        ((not (rt-ok? n)) n)
+        ((not (= (cdr n) (num s))) (shape-err verb "got a slot whose element count does not match" (sh s)))
+        ((not (= (tensorslot-nbytes s) (* (num s) (dtype-size (dt s)))))
+         (shape-err verb "got a slot whose byte count does not match" (sh s)))
+        ((and (fx> (num s) 0) (fx<= (ptr s) 0))
+         (rt-err (ERR-INVALID-ARG) (cat verb " got a nonempty tensor with no host memory")))
+        ((and (fx> (num s) 0) (not (fx= (fxmod (ptr s) (dtype-size (dt s))) 0)))
+         (rt-err (ERR-INVALID-ARG) (cat verb " got host memory that is not aligned for its dtype")))
+        (t nil))))
+
+  ;; The first bad slot of a list, or nil.
+  (def- slots-bad ((verb str) (ss (list TensorSlot))) -> (? (pair sym any))
+    (if (null ss)
+      nil
+      (let ((bad (slot-bad verb (car ss))))
+        (if (null bad) (slots-bad verb (cdr ss)) bad))))
+
+  ;; True when two nonempty tensors share a byte. Addresses and sizes meet as exact integers, because a
+  ;; forged size near the fixnum limit must not wrap its way past the check.
+  (def- overlaps? ((a TensorSlot) (b TensorSlot)) -> bool
+    (and (fx> (num a) 0) (fx> (num b) 0)
+         (< (ptr a) (+ (ptr b) (tensorslot-nbytes b)))
+         (< (ptr b) (+ (ptr a) (tensorslot-nbytes a)))))
+
+  ;; True when the output is the input itself, which is the only aliasing an elementwise verb honours:
+  ;; it reads an element before it writes that same element, and touches no other.
+  (def- same-tensor? ((a TensorSlot) (b TensorSlot)) -> bool
+    (and (fx= (ptr a) (ptr b)) (fx= (dt a) (dt b)) (equal (sh a) (sh b))))
+
+  ;; The first input the output may not overlap, as an error, or nil.
+  (def- alias-bad ((verb str) (out TensorSlot) (ins (list TensorSlot)) (in-place bool)) -> (? (pair sym any))
+    (cond
+      ((null ins) nil)
+      ((and (overlaps? out (car ins)) (not (and in-place (same-tensor? out (car ins)))))
+       (rt-err (ERR-INVALID-ARG) (cat verb " got an output that overlaps an input it has to read again")))
+      (t (alias-bad verb out (cdr ins) in-place))))
+
+  ;; True when a count lies between lo and hi.
+  (def- between? ((n i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= n lo) (fx<= n hi)))
+
+  ;; Checks arity, then the slots, a mapped output and aliasing: nil when the verb may look at shapes.
+  ;; Arity comes first, because a request with the wrong number of tensors has no output to check.
+  (def- request-bad ((verb str) (args VerbArgs) (tlo i64) (thi i64) (ilo i64) (ihi i64) (flo i64) (fhi i64)
+                     (in-place bool))
+      -> (? (pair sym any))
+    (let ((ts (verbargs-tensors args)))
+      (if (not (and (between? (len ts) tlo thi)
+                    (between? (len (verbargs-ints args)) ilo ihi)
+                    (between? (len (verbargs-floats args)) flo fhi)))
+        (rt-err (ERR-INVALID-ARG)
+                (cat verb " got " (str (len ts)) " tensors, " (str (len (verbargs-ints args)))
+                     " ints and " (str (len (verbargs-floats args))) " floats"))
+        (let ((bad (slots-bad verb ts)))
+          (cond
+            ((not (null bad)) bad)
+            ((tensorslot-is-mmap (car ts))
+             (rt-err (ERR-INVALID-ARG) (cat verb " got an output in a mapped file, which may be read-only")))
+            (t (alias-bad verb (car ts) (cdr ts) in-place)))))))
+
+  ;; Checks that every slot of a list has one dtype, and that the dtype suits the verb.
+  (def- dtype-bad ((verb str) (ss (list TensorSlot)) (kind i64)) -> (? (pair sym any))
+    (let ((d (dt (car ss))))
+      (cond
+        ((not (cond ((fx= kind 0) (float-dt? d)) ((fx= kind 1) (numeric-dt? d)) (t t)))
+         (dtype-err verb (if (fx= kind 0) "f32 or f64 tensors" "f32, f64, i32 or i64 tensors")))
+        ((not (all-dt? ss d)) (dtype-err verb "one dtype for every tensor, with no implicit cast"))
+        (t nil))))
+
+  ;; True when every slot has dtype d.
+  (def- all-dt? ((ss (list TensorSlot)) (d i64)) -> bool
+    (or (null ss) (and (fx= (dt (car ss)) d) (all-dt? (cdr ss) d))))
+
+  ;; Shapes and broadcasting
+
+  ;; Adds leading copies of v until the list has rank entries. Right alignment is what makes (3) broadcast
+  ;; against (2 3) rather than against (3 2).
+  (def- pad-left ((xs (list i64)) (rank i64) (v i64)) -> (list i64)
+    (if (fx>= (len xs) rank) xs (pad-left (cons v xs) rank v)))
+
+  ;; Broadcasts two aligned shapes into acc: (ok . shape), or ERR_SHAPE at the first pair that cannot.
+  (def- bcast-zip ((verb str) (xs (list i64)) (ys (list i64)) (acc (list i64))) -> (pair sym any)
+    (cond
+      ((null xs) (rt-ok (reverse acc)))
+      ((fx= (car xs) 1) (bcast-zip verb (cdr xs) (cdr ys) (cons (car ys) acc)))
+      ((or (fx= (car ys) 1) (fx= (car xs) (car ys)))
+       (bcast-zip verb (cdr xs) (cdr ys) (cons (car xs) acc)))
+      (t (rt-err (ERR-SHAPE)
+                 (cat verb " cannot broadcast dimension " (str (car xs)) " against " (str (car ys)))))))
+
+  ;; The shape two tensors broadcast to: (ok . shape), where a scalar broadcasts to anything.
+  (def- bcast ((verb str) (a (list i64)) (b (list i64))) -> (pair sym any)
+    (let ((rank (if (fx> (len a) (len b)) (len a) (len b))))
+      (bcast-zip verb (pad-left a rank 1) (pad-left b rank 1) nil)))
+
+  ;; Row-major strides of a shape, built from the innermost dimension out.
+  (def- strides-loop ((dims (list i64)) (stride i64) (acc (list i64))) -> (list i64)
+    (if (null dims) acc (strides-loop (cdr dims) (fx* stride (car dims)) (cons stride acc))))
+
+  ;; Row-major strides of a shape. A dimension of 0 makes the outer strides 0, which never matters,
+  ;; because a tensor with a 0 dimension has no element to index.
+  (def- strides-of ((shape (list i64))) -> (list i64)
+    (strides-loop (reverse shape) 1 nil))
+
+  ;; Strides of an input read through an output shape: a broadcast dimension gets stride 0, so every
+  ;; output coordinate along it lands on the one element the input has.
+  (def- bcast-strides-zip ((dims (list i64)) (strides (list i64)) (acc (list i64))) -> (list i64)
+    (if (null dims)
+      (reverse acc)
+      (bcast-strides-zip (cdr dims) (cdr strides)
+                         (cons (if (fx= (car dims) 1) 0 (car strides)) acc))))
+
+  ;; Input strides aligned to an output shape of the same or a larger rank.
+  (def- bcast-strides ((in-shape (list i64)) (out-shape (list i64))) -> (list i64)
+    (let ((rank (len out-shape)))
+      (bcast-strides-zip (pad-left in-shape rank 1) (pad-left (strides-of in-shape) rank 0) nil)))
+
+  ;; The input element that output element flat reads, walking one dimension at a time.
+  (def- index-loop ((flat i64) (shape (list i64)) (out-strides (list i64)) (in-strides (list i64)) (acc i64)) -> i64
+    (if (null shape)
+      acc
+      (index-loop flat (cdr shape) (cdr out-strides) (cdr in-strides)
+                  (fx+ acc (fx* (fxmod (fx/ flat (car out-strides)) (car shape)) (car in-strides))))))
+
+  ;; The input element that output element flat reads. Identical shapes skip the walk, which is the case
+  ;; nearly every real call takes.
+  (def- elem-index ((flat i64) (out-shape (list i64)) (out-strides (list i64)) (in-strides (list i64))) -> i64
+    (if (null in-strides) flat (index-loop flat out-shape out-strides in-strides 0)))
+
+  ;; Input strides for a verb, or nil when the input already has the output shape.
+  (def- read-strides ((in-shape (list i64)) (out-shape (list i64))) -> (list i64)
+    (if (equal in-shape out-shape) nil (bcast-strides in-shape out-shape)))
+
+  ;; Product of a list of dimensions, which the slot check has already proved fits.
+  (def- prod ((dims (list i64))) -> i64
+    (if (null dims) 1 (fx* (car dims) (prod (cdr dims)))))
+
+  ;; The first n dimensions.
+  (def- take-dims ((dims (list i64)) (n i64)) -> (list i64)
+    (if (or (null dims) (fx<= n 0)) nil (cons (car dims) (take-dims (cdr dims) (fx- n 1)))))
+
+  ;; Dimensions after the first n.
+  (def- drop-dims ((dims (list i64)) (n i64)) -> (list i64)
+    (if (or (null dims) (fx<= n 0)) dims (drop-dims (cdr dims) (fx- n 1))))
+
+  ;; Resolves an axis that may count from the end, or -1 when the tensor has no such axis.
+  (def- axis-of ((axis i64) (rank i64)) -> i64
+    (let ((a (if (fx< axis 0) (fx+ axis rank) axis)))
+      (if (and (fx>= a 0) (fx< a rank)) a -1)))
+
+  ;; The ERR_INVALID_ARG of an axis outside a tensor.
+  (def- axis-err ((verb str) (axis i64) (shape (list i64))) -> (pair sym any)
+    (rt-err (ERR-INVALID-ARG) (cat verb " got axis " (str axis) " for shape " (str shape))))
+
+  ;; Scalar floating point
+
+  ;; True for a NaN.
+  (def- nan? ((x f64)) -> bool
+    (not (f64= x x)))
+
+  ;; IEEE negation: the sign bit flips, so -0 and a NaN payload survive.
+  (def- neg-f ((x f64)) -> f64
+    (let ((u (f64->bits x)))
+      (bits->f64 (if (>= u 9223372036854775808) (- u 9223372036854775808) (+ u 9223372036854775808)))))
+
+  ;; IEEE absolute value: the sign bit clears, which is not the same as max(x, -x) for a NaN.
+  (def- abs-f ((x f64)) -> f64
+    (let ((u (f64->bits x)))
+      (if (>= u 9223372036854775808) (bits->f64 (- u 9223372036854775808)) x)))
+
+  ;; True for -0 alone.
+  (def- neg-zero? ((x f64)) -> bool
+    (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)))
+
+  ;; The larger of two values. A NaN wins, and +0 beats -0, so MAX does not depend on argument order.
+  (def- max-f ((a f64) (b f64)) -> f64
+    (cond ((nan? a) a) ((nan? b) b) ((f64> a b) a) ((f64> b a) b) ((neg-zero? a) b) (t a)))
+
+  ;; The smaller of two values, with the same NaN and signed-zero rules as max-f.
+  (def- min-f ((a f64) (b f64)) -> f64
+    (cond ((nan? a) a) ((nan? b) b) ((f64< a b) a) ((f64< b a) b) ((neg-zero? a) a) (t b)))
+
+  ;; True for a finite value, which eps has to be.
+  (def- finite-f? ((x f64)) -> bool
+    (and (f64= x x) (not (f64> (abs-f x) 1.7976931348623157e308))))
+
+  ;; An element count as an exact f64, by placing it in the mantissa of 1.5 * 2^52, where the spacing
+  ;; is 1. Allocations stop at 2^47 bytes, so no count comes near the 2^51 this holds. Written out
+  ;; because (f64 n) is a dynamic call in a program that holds escaping closures elsewhere, as the
+  ;; whole runtime does.
+  (def- count-f ((n i64)) -> f64
+    (f64- (bits->f64 (+ 4843621399236968448 n)) 6755399441055744.0))
+
+  ;; Reciprocal square root. A plain division keeps every edge: 0 gives +inf, -0 gives -inf, and a
+  ;; negative or NaN input gives a NaN.
+  (def- rsqrt-f ((x f64)) -> f64
+    (f64/ 1.0 (f64sqrt x)))
+
+  ;; Logistic sigmoid, evaluated on the side where exp cannot overflow.
+  (def- sigmoid-f ((x f64)) -> f64 !ffi
+    (if (f64< x 0.0)
+      (let ((e (m-exp x))) (f64/ e (f64+ 1.0 e)))
+      (f64/ 1.0 (f64+ 1.0 (m-exp (neg-f x))))))
+
+  ;; SiLU. The lower end is named, because -inf * 0 is a NaN and the limit is +0 as in C.
+  (def- silu-f ((x f64)) -> f64 !ffi
+    (if (f64= x (f64/ -1.0 0.0)) 0.0 (f64* x (sigmoid-f x))))
+
+  ;; Exact GELU through the error function, not the tanh approximation, because a reference kernel that
+  ;; approximates cannot settle an argument about a device kernel that does. For x below -2 the erf form
+  ;; cancels to -0.0, so the erfc form 0.5 * x * erfc(-x * sqrt(0.5)) keeps the tiny tail, as C does.
+  (def- gelu-f ((x f64)) -> f64 !ffi
+    (cond
+      ((f64= x (f64/ -1.0 0.0)) 0.0)
+      ((f64< x -2.0) (f64* (f64* 0.5 x) (m-erfc (f64* (neg-f x) 0.7071067811865476))))
+      (t (f64* (f64* 0.5 x) (f64+ 1.0 (m-erf (f64* x 0.7071067811865476)))))))
+
+  ;; Binary elementwise: 0 add, 1 sub, 2 mul, 3 div, 4 max, 5 min
+
+  ;; One floating point element. Division follows IEEE, so 1/0 is +inf and 0/0 is a NaN.
+  (def- binary-f ((op i64) (a f64) (b f64)) -> f64
+    (cond
+      ((fx= op 0) (f64+ a b))
+      ((fx= op 1) (f64- a b))
+      ((fx= op 2) (f64* a b))
+      ((fx= op 3) (f64/ a b))
+      ((fx= op 4) (max-f a b))
+      (t (min-f a b))))
+
+  ;; Absolute value of an exact integer.
+  (def- abs-i ((v int)) -> int
+    (if (< v 0) (- 0 v) v))
+
+  ;; Division that truncates toward zero, as C and NumPy do. Alien's own / floors, and -7/2 has to be -3.
+  ;; b is never 0 here; the caller refuses a zero divisor before it writes anything.
+  (def- trunc-div ((a int) (b int)) -> int
+    (let ((q (/ (abs-i a) (abs-i b))))
+      (if (or (and (< a 0) (not (< b 0))) (and (not (< a 0)) (< b 0))) (- 0 q) q)))
+
+  ;; One integer element, exact until the store wraps it. That is what makes INT64_MIN / -1 wrap back to
+  ;; INT64_MIN instead of trapping the way the hardware idiv would.
+  (def- binary-i ((op i64) (a int) (b int)) -> int
+    (cond
+      ((fx= op 0) (+ a b))
+      ((fx= op 1) (- a b))
+      ((fx= op 2) (* a b))
+      ((fx= op 3) (trunc-div a b))
+      ((fx= op 4) (if (> a b) a b))
+      (t (if (< a b) a b))))
+
+  ;; Layout of a broadcast elementwise call: the output shape and strides, then one stride list per input,
+  ;; where nil means the input needs no index arithmetic.
+  (struct EWPlan (shape (list i64)) (out-strides (list i64)) (strides-1 (list i64)) (strides-2 (list i64))
+                  (strides-3 (list i64)))
+
+  ;; The plan of a call whose shapes the caller has checked.
+  (def- ew-plan ((out-shape (list i64)) (a (list i64)) (b (list i64)) (c (list i64))) -> EWPlan
+    (make-ewplan out-shape (strides-of out-shape) (read-strides a out-shape) (read-strides b out-shape)
+                 (read-strides c out-shape)))
+
+  ;; The element of input k that output element i reads.
+  (def- ew-at ((plan EWPlan) (strides (list i64)) (i i64)) -> i64
+    (elem-index i (ewplan-shape plan) (ewplan-out-strides plan) strides))
+
+  ;; True when a broadcast integer divisor holds a 0 that some output element would read. Scanning the
+  ;; divisor itself is enough, because broadcasting only repeats elements it already has.
+  (def- has-zero? ((s TensorSlot) (i i64)) -> bool !ffi
+    (and (fx< i (num s)) (or (= (read-i s i) 0) (has-zero? s (fx+ i 1)))))
+
+  ;; Writes every element of a floating point binary verb.
+  (def- binary-f-loop! ((op i64) (out TensorSlot) (a TensorSlot) (b TensorSlot) (plan EWPlan) (i i64)) -> nil !ffi
+    (if (fx>= i (num out))
+      nil
+      (progn
+        (write-f! out i (binary-f op (read-f a (ew-at plan (ewplan-strides-1 plan) i))
+                                  (read-f b (ew-at plan (ewplan-strides-2 plan) i))))
+        (binary-f-loop! op out a b plan (fx+ i 1)))))
+
+  ;; Writes every element of an integer binary verb.
+  (def- binary-i-loop! ((op i64) (out TensorSlot) (a TensorSlot) (b TensorSlot) (plan EWPlan) (i i64)) -> nil !ffi
+    (if (fx>= i (num out))
+      nil
+      (progn
+        (write-i! out i (binary-i op (read-i a (ew-at plan (ewplan-strides-1 plan) i))
+                                  (read-i b (ew-at plan (ewplan-strides-2 plan) i))))
+        (binary-i-loop! op out a b plan (fx+ i 1)))))
+
+  ;; Runs a binary verb once its shapes broadcast, refusing a zero integer divisor up front so that a
+  ;; failed DIV leaves the output as it found it.
+  (def- binary-run! ((verb str) (op i64) (out TensorSlot) (a TensorSlot) (b TensorSlot)) -> (pair sym any) !ffi
+    (let ((shape (bcast verb (sh a) (sh b))))
+      (cond
+        ((not (rt-ok? shape)) shape)
+        ((not (equal (cdr shape) (sh out)))
+         (shape-err verb "wants an output of the broadcast shape, not" (sh out)))
+        ((and (fx= op 3) (int-dt? (dt out)) (fx> (num out) 0) (has-zero? b 0))
+         (rt-err (ERR-INVALID-ARG) (cat verb " got a zero integer divisor")))
+        (t (let ((plan (ew-plan (sh out) (sh a) (sh b) (sh out))))
+             (if (float-dt? (dt out))
+               (binary-f-loop! op out a b plan 0)
+               (binary-i-loop! op out a b plan 0))
+             (rt-ok (num out)))))))
+
+  ;; One binary elementwise verb, from request check to element count.
+  (def- binary-verb ((verb str) (op i64) (args VerbArgs)) -> (pair sym any) !ffi
+    (let ((bad (request-bad verb args 3 3 0 0 0 0 t))
+          (ts (verbargs-tensors args)))
+      (if (not (null bad))
+        bad
+        (let ((dbad (dtype-bad verb ts 1)))
+          (if (not (null dbad)) dbad (binary-run! verb op (car ts) (cadr ts) (nth 2 ts)))))))
+
+  ;; Writes every element of WHERE over floating point branches.
+  (def- where-f-loop! ((out TensorSlot) (c TensorSlot) (a TensorSlot) (b TensorSlot) (plan EWPlan) (i i64)) -> nil !ffi
+    (if (fx>= i (num out))
+      nil
+      (progn
+        (write-f! out i (if (read-bool c (ew-at plan (ewplan-strides-1 plan) i))
+                          (read-f a (ew-at plan (ewplan-strides-2 plan) i))
+                          (read-f b (ew-at plan (ewplan-strides-3 plan) i))))
+        (where-f-loop! out c a b plan (fx+ i 1)))))
+
+  ;; WHERE: pick from a where the condition holds and from b elsewhere, broadcasting all three. Only the
+  ;; chosen branch is read, so a NaN in the other one cannot leak into the output.
+  (def- where-verb ((args VerbArgs)) -> (pair sym any) !ffi
+    (let ((bad (request-bad "WHERE" args 4 4 0 0 0 0 t))
+          (ts (verbargs-tensors args)))
+      (if (not (null bad))
+        bad
+        (let* ((out (car ts)) (c (cadr ts)) (a (nth 2 ts)) (b (nth 3 ts))
+               (dbad (dtype-bad "WHERE" (list out a b) 1)))
+          (cond
+            ((not (fx= (dt c) (DT-BOOL))) (dtype-err "WHERE" "a bool condition"))
+            ((not (null dbad)) dbad)
+            (t (where-run! out c a b)))))))
+
+  ;; Broadcasts the three inputs of WHERE and writes the output.
+  (def- where-run! ((out TensorSlot) (c TensorSlot) (a TensorSlot) (b TensorSlot)) -> (pair sym any) !ffi
+    (let* ((first (bcast "WHERE" (sh c) (sh a)))
+           (shape (if (rt-ok? first) (bcast "WHERE" (cdr first) (sh b)) first)))
+      (cond
+        ((not (rt-ok? shape)) shape)
+        ((not (equal (cdr shape) (sh out)))
+         (shape-err "WHERE" "wants an output of the broadcast shape, not" (sh out)))
+        (t (let ((plan (ew-plan (sh out) (sh c) (sh a) (sh b))))
+             (if (float-dt? (dt out))
+               (where-f-loop! out c a b plan 0)
+               (where-i! out c a b plan 0))
+             (rt-ok (num out)))))))
+
+  ;; Writes every element of WHERE over integer branches.
+  (def- where-i! ((out TensorSlot) (c TensorSlot) (a TensorSlot) (b TensorSlot) (plan EWPlan) (i i64)) -> nil !ffi
+    (if (fx>= i (num out))
+      nil
+      (progn
+        (write-i! out i (if (read-bool c (ew-at plan (ewplan-strides-1 plan) i))
+                          (read-i a (ew-at plan (ewplan-strides-2 plan) i))
+                          (read-i b (ew-at plan (ewplan-strides-3 plan) i))))
+        (where-i! out c a b plan (fx+ i 1)))))
+
+  ;; Unary elementwise
+
+  ;; One unary element: 0 neg, 1 abs, 2 relu, 3 gelu, 4 silu, 5 sigmoid, 6 tanh, 7 exp, 8 log,
+  ;; 9 sqrt, 10 rsqrt. RELU maps -0.0 to +0.0 as C does and keeps a NaN.
+  (def- unary-f ((op i64) (x f64)) -> f64 !ffi
+    (cond
+      ((fx= op 0) (neg-f x))
+      ((fx= op 1) (abs-f x))
+      ((fx= op 2) (cond ((neg-zero? x) 0.0) ((f64< x 0.0) 0.0) (t x)))
+      ((fx= op 3) (gelu-f x))
+      ((fx= op 4) (silu-f x))
+      ((fx= op 5) (sigmoid-f x))
+      ((fx= op 6) (m-tanh x))
+      ((fx= op 7) (m-exp x))
+      ((fx= op 8) (m-log x))
+      ((fx= op 9) (f64sqrt x))
+      (t (rsqrt-f x))))
+
+  ;; Writes every element of a unary verb.
+  (def- unary-loop! ((op i64) (out TensorSlot) (x TensorSlot) (i i64)) -> nil !ffi
+    (if (fx>= i (num out))
+      nil
+      (progn (write-f! out i (unary-f op (read-f x i))) (unary-loop! op out x (fx+ i 1)))))
+
+  ;; One unary verb: same shape and dtype in and out, which is also what makes it safe in place.
+  (def- unary-verb ((verb str) (op i64) (args VerbArgs)) -> (pair sym any) !ffi
+    (let ((bad (request-bad verb args 2 2 0 0 0 0 t))
+          (ts (verbargs-tensors args)))
+      (if (not (null bad))
+        bad
+        (let ((dbad (dtype-bad verb ts 0)))
+          (cond
+            ((not (null dbad)) dbad)
+            ((not (equal (sh (car ts)) (sh (cadr ts))))
+             (shape-err verb "wants the input shape, not" (sh (car ts))))
+            (t (unary-loop! op (car ts) (cadr ts) 0) (rt-ok (num (car ts)))))))))
+
+  ;; Axis reductions: 0 sum, 1 mean, 2 max, 3 min, 4 argmax
+  ;; A reduction splits a shape into outer, the axis itself, and inner, so one loop covers every rank
+  ;; and every axis: element (o, k, j) lives at (o * axis + k) * inner + j.
+
+  ;; Layout of a reduction or an axis-wise softmax.
+  (struct AxisPlan (outer i64) (axis i64) (inner i64))
+
+  ;; The plan of reducing shape along axis.
+  (def- axis-plan ((shape (list i64)) (axis i64)) -> AxisPlan
+    (make-axisplan (prod (take-dims shape axis)) (nth axis shape) (prod (drop-dims shape (fx+ axis 1)))))
+
+  ;; Flat index of one element of an axis plan.
+  (def- axis-at ((p AxisPlan) (o i64) (k i64) (j i64)) -> i64
+    (fx+ (fx* (fx+ (fx* o (axisplan-axis p)) k) (axisplan-inner p)) j))
+
+  ;; Shape a reduction writes: the axis drops out, or stays as a 1 when keepdim asks for it.
+  (def- reduced-shape ((shape (list i64)) (axis i64) (keepdim bool)) -> (list i64)
+    (append (take-dims shape axis)
+            (append (if keepdim (list 1) nil) (drop-dims shape (fx+ axis 1)))))
+
+  ;; Sum of one floating point slice, in index order. A reference sum has to be reproducible, and a
+  ;; tree reduction that changed with the host would not be.
+  (def- slice-sum-f ((x TensorSlot) (p AxisPlan) (o i64) (j i64) (k i64) (acc f64)) -> f64 !ffi
+    (if (fx>= k (axisplan-axis p))
+      acc
+      (slice-sum-f x p o j (fx+ k 1) (f64+ acc (read-f x (axis-at p o k j))))))
+
+  ;; Extreme of one floating point slice. The first element seeds it, so a NaN anywhere propagates
+  ;; through max-f and min-f instead of losing to an infinity seed.
+  (def- slice-extreme-f ((op i64) (x TensorSlot) (p AxisPlan) (o i64) (j i64) (k i64) (acc f64)) -> f64 !ffi
+    (if (fx>= k (axisplan-axis p))
+      acc
+      (slice-extreme-f op x p o j (fx+ k 1)
+                       (if (fx= op 2) (max-f acc (read-f x (axis-at p o k j)))
+                         (min-f acc (read-f x (axis-at p o k j)))))))
+
+  ;; One floating point reduction result. An empty MEAN is 0/0, which is the NaN NumPy gives. MEAN divides the
+  ;; plain f64 sum, so f64 values whose sum leaves the range give an infinity, also as in NumPy.
+  (def- reduce-f ((op i64) (x TensorSlot) (p AxisPlan) (o i64) (j i64)) -> f64 !ffi
+    (cond
+      ((fx= op 0) (slice-sum-f x p o j 0 0.0))
+      ((fx= op 1) (f64/ (slice-sum-f x p o j 0 0.0) (count-f (axisplan-axis p))))
+      (t (slice-extreme-f op x p o j 1 (read-f x (axis-at p o 0 j))))))
+
+  ;; One integer reduction result, exact until the store wraps a sum.
+  (def- reduce-i-loop ((op i64) (x TensorSlot) (p AxisPlan) (o i64) (j i64) (k i64) (acc int)) -> int !ffi
+    (if (fx>= k (axisplan-axis p))
+      acc
+      (let ((v (read-i x (axis-at p o k j))))
+        (reduce-i-loop op x p o j (fx+ k 1)
+                       (cond ((fx= op 0) (+ acc v))
+                             ((fx= op 2) (if (> v acc) v acc))
+                             (t (if (< v acc) v acc)))))))
+
+  ;; One integer reduction result; a sum starts at 0 and an extreme at the first element.
+  (def- reduce-i ((op i64) (x TensorSlot) (p AxisPlan) (o i64) (j i64)) -> int !ffi
+    (if (fx= op 0)
+      (reduce-i-loop op x p o j 0 0)
+      (reduce-i-loop op x p o j 1 (read-i x (axis-at p o 0 j)))))
+
+  ;; Index of the largest element of a floating point slice. Ties keep the first index, and a NaN wins
+  ;; outright at its first position, as it does in NumPy.
+  (def- argmax-f-loop ((x TensorSlot) (p AxisPlan) (o i64) (j i64) (k i64) (best i64) (best-v f64)) -> i64 !ffi
+    (if (fx>= k (axisplan-axis p))
+      best
+      (let ((v (read-f x (axis-at p o k j))))
+        (cond
+          ((nan? v) k)
+          ((f64> v best-v) (argmax-f-loop x p o j (fx+ k 1) k v))
+          (t (argmax-f-loop x p o j (fx+ k 1) best best-v))))))
+
+  ;; Index of the largest element of an integer slice, first index on a tie.
+  (def- argmax-i-loop ((x TensorSlot) (p AxisPlan) (o i64) (j i64) (k i64) (best i64) (best-v int)) -> i64 !ffi
+    (if (fx>= k (axisplan-axis p))
+      best
+      (let ((v (read-i x (axis-at p o k j))))
+        (if (> v best-v)
+          (argmax-i-loop x p o j (fx+ k 1) k v)
+          (argmax-i-loop x p o j (fx+ k 1) best best-v)))))
+
+  ;; Index of the largest element of a slice of either kind.
+  (def- slice-argmax ((x TensorSlot) (p AxisPlan) (o i64) (j i64)) -> i64 !ffi
+    (if (float-dt? (dt x))
+      (let ((v (read-f x (axis-at p o 0 j))))
+        (if (nan? v) 0 (argmax-f-loop x p o j 1 0 v)))
+      (argmax-i-loop x p o j 1 0 (read-i x (axis-at p o 0 j)))))
+
+  ;; Writes one output row of a reduction: every inner position of one outer index.
+  (def- reduce-row! ((op i64) (out TensorSlot) (x TensorSlot) (p AxisPlan) (o i64) (j i64)) -> nil !ffi
+    (if (fx>= j (axisplan-inner p))
+      nil
+      (progn
+        (cond
+          ((fx= op 4) (write-i! out (fx+ (fx* o (axisplan-inner p)) j) (slice-argmax x p o j)))
+          ((float-dt? (dt x)) (write-f! out (fx+ (fx* o (axisplan-inner p)) j) (reduce-f op x p o j)))
+          (t (write-i! out (fx+ (fx* o (axisplan-inner p)) j) (reduce-i op x p o j))))
+        (reduce-row! op out x p o (fx+ j 1)))))
+
+  ;; Writes every output row of a reduction.
+  (def- reduce-loop! ((op i64) (out TensorSlot) (x TensorSlot) (p AxisPlan) (o i64)) -> nil !ffi
+    (if (fx>= o (axisplan-outer p))
+      nil
+      (progn (reduce-row! op out x p o 0) (reduce-loop! op out x p (fx+ o 1)))))
+
+  ;; Dtype rule of a reduction: MEAN needs floating point, ARGMAX writes i64 whatever it reads, and the
+  ;; rest keep the input dtype.
+  (def- reduce-dtype-bad ((verb str) (op i64) (out TensorSlot) (x TensorSlot)) -> (? (pair sym any))
+    (cond
+      ((fx= op 1) (dtype-bad verb (list out x) 0))
+      ((fx= op 4)
+       (cond ((not (numeric-dt? (dt x))) (dtype-err verb "an f32, f64, i32 or i64 input"))
+             ((not (fx= (dt out) (DT-I64))) (dtype-err verb "an i64 output"))
+             (t nil)))
+      (t (dtype-bad verb (list out x) 1))))
+
+  ;; Runs a reduction whose axis resolved. An extreme or an argmax of an empty axis has no answer, so it
+  ;; is an error rather than a made-up identity; a sum of nothing is 0 and a mean is a NaN.
+  (def- reduce-run! ((verb str) (op i64) (out TensorSlot) (x TensorSlot) (shape (list i64)) (axis i64)
+                     (keepdim bool))
+      -> (pair sym any) !ffi
+    (let ((p (axis-plan shape axis)))
+      (cond
+        ((not (equal (reduced-shape shape axis keepdim) (sh out)))
+         (shape-err verb "wants the reduced shape, not" (sh out)))
+        ((and (fx>= op 2) (fx= (axisplan-axis p) 0) (fx> (num out) 0))
+         (rt-err (ERR-INVALID-ARG) (cat verb " has no answer for an empty axis")))
+        ;; An empty output has nothing to fill, however large its other dimensions are.
+        ((fx= (num out) 0) (rt-ok 0))
+        (t (reduce-loop! op out x p 0) (rt-ok (num out))))))
+
+  ;; One reduction. A scalar reduces as a shape of (1), so SUM of a scalar along axis 0 or -1 is the
+  ;; scalar, and keepdim gives (1) back.
+  (def- reduce-verb ((verb str) (op i64) (args VerbArgs)) -> (pair sym any) !ffi
+    (let ((bad (request-bad verb args 2 2 1 2 0 0 nil))
+          (ts (verbargs-tensors args))
+          (ints (verbargs-ints args)))
+      (if (not (null bad))
+        bad
+        (let* ((out (car ts)) (x (cadr ts))
+               (shape (if (null (sh x)) (list 1) (sh x)))
+               (axis (axis-of (car ints) (len shape)))
+               (keepdim (and (fx= (len ints) 2) (not (fx= (cadr ints) 0))))
+               (dbad (reduce-dtype-bad verb op out x)))
+          (cond
+            ((and (fx= (len ints) 2) (not (or (fx= (cadr ints) 0) (fx= (cadr ints) 1))))
+             (rt-err (ERR-INVALID-ARG) (cat verb " wants keepdim 0 or 1, not " (str (cadr ints)))))
+            ((not (null dbad)) dbad)
+            ((fx< axis 0) (axis-err verb (car ints) (sh x)))
+            (t (reduce-run! verb op out x shape axis keepdim)))))))
+
+  ;; Softmax
+
+  ;; Largest element of one slice, with a NaN propagating so that the whole slice comes back NaN.
+  (def- slice-max ((x TensorSlot) (p AxisPlan) (o i64) (j i64)) -> f64 !ffi
+    (slice-extreme-f 2 x p o j 1 (read-f x (axis-at p o 0 j))))
+
+  ;; Sum of exp(x - mx) over a slice. Subtracting the maximum is the whole point: without it, logits of
+  ;; 1000 overflow f64 long before the division could rescue them.
+  (def- softmax-denom ((x TensorSlot) (p AxisPlan) (o i64) (j i64) (mx f64) (k i64) (acc f64)) -> f64 !ffi
+    (if (fx>= k (axisplan-axis p))
+      acc
+      (softmax-denom x p o j mx (fx+ k 1) (f64+ acc (m-exp (f64- (read-f x (axis-at p o k j)) mx))))))
+
+  ;; Writes one softmax slice. Each element is read before it is written, and the maximum and the
+  ;; denominator are already known, so the call is safe in place.
+  (def- softmax-slice! ((out TensorSlot) (x TensorSlot) (p AxisPlan) (o i64) (j i64) (mx f64) (den f64) (k i64))
+      -> nil !ffi
+    (if (fx>= k (axisplan-axis p))
+      nil
+      (progn
+        (write-f! out (axis-at p o k j) (f64/ (m-exp (f64- (read-f x (axis-at p o k j)) mx)) den))
+        (softmax-slice! out x p o j mx den (fx+ k 1)))))
+
+  ;; Writes every slice of one outer index.
+  (def- softmax-row! ((out TensorSlot) (x TensorSlot) (p AxisPlan) (o i64) (j i64)) -> nil !ffi
+    (if (fx>= j (axisplan-inner p))
+      nil
+      (let ((mx (slice-max x p o j)))
+        (softmax-slice! out x p o j mx (softmax-denom x p o j mx 0 0.0) 0)
+        (softmax-row! out x p o (fx+ j 1)))))
+
+  ;; Writes every slice of a softmax.
+  (def- softmax-loop! ((out TensorSlot) (x TensorSlot) (p AxisPlan) (o i64)) -> nil !ffi
+    (if (fx>= o (axisplan-outer p))
+      nil
+      (progn (softmax-row! out x p o 0) (softmax-loop! out x p (fx+ o 1)))))
+
+  ;; SOFTMAX along an axis, defaulting to the last. An empty axis writes nothing, and a slice holding
+  ;; +inf or nothing but -inf comes back NaN, because inf - inf has no other honest answer.
+  (def- softmax-verb ((args VerbArgs)) -> (pair sym any) !ffi
+    (let ((bad (request-bad "SOFTMAX" args 2 2 0 1 0 0 t))
+          (ts (verbargs-tensors args))
+          (ints (verbargs-ints args)))
+      (if (not (null bad))
+        bad
+        (let* ((out (car ts)) (x (cadr ts))
+               (shape (if (null (sh x)) (list 1) (sh x)))
+               (given (if (null ints) -1 (car ints)))
+               (axis (axis-of given (len shape)))
+               (dbad (dtype-bad "SOFTMAX" ts 0)))
+          (cond
+            ((not (null dbad)) dbad)
+            ((not (equal (sh out) (sh x))) (shape-err "SOFTMAX" "wants the input shape, not" (sh out)))
+            ((fx< axis 0) (axis-err "SOFTMAX" given (sh x)))
+            ((fx= (num out) 0) (rt-ok 0))
+            (t (softmax-loop! out x (axis-plan shape axis) 0) (rt-ok (num out))))))))
+
+  ;; Layer and RMS normalization
+  ;; Statistics are plain sums, as in the C runtime, but in f64. So no finite f32 row can overflow them,
+  ;; and an f64 row whose sum or squares leave the f64 range gets zeros, infinities or NaN.
+  ;; Both work on rows of the last dimension. The weight and the bias are optional trailing tensors, and
+  ;; the row statistics are finished before the row is written, so either verb may run in place.
+
+  ;; One normalization request: rows of width, an optional weight and bias as slots or nil, and eps.
+  (struct NormPlan (rows i64) (width i64) (weight (? TensorSlot)) (bias (? TensorSlot)) (eps f64) (rms bool))
+
+  ;; Sum of one row.
+  (def- row-sum ((x TensorSlot) (base i64) (width i64) (k i64) (acc f64)) -> f64 !ffi
+    (if (fx>= k width) acc (row-sum x base width (fx+ k 1) (f64+ acc (read-f x (fx+ base k))))))
+
+  ;; Sum of squared distances from centre over one row, with centre 0 for RMSNORM.
+  (def- row-spread ((x TensorSlot) (base i64) (width i64) (centre f64) (k i64) (acc f64)) -> f64 !ffi
+    (if (fx>= k width)
+      acc
+      (let ((d (f64- (read-f x (fx+ base k)) centre)))
+        (row-spread x base width centre (fx+ k 1) (f64+ acc (f64* d d))))))
+
+  ;; Centre and scale of one row, as a pair. LAYERNORM takes two passes -- the mean first, then the
+  ;; population variance around it -- because E[x*x] - mean*mean loses the whole answer when a row sits
+  ;; far from zero, and activations with a large offset are ordinary.
+  (def- row-centre-scale ((x TensorSlot) (base i64) (p NormPlan)) -> (pair f64 f64) !ffi
+    (let* ((n (count-f (normplan-width p)))
+           (centre (if (normplan-rms p) 0.0 (f64/ (row-sum x base (normplan-width p) 0 0.0) n)))
+           (spread (f64/ (row-spread x base (normplan-width p) centre 0 0.0) n)))
+      (cons centre (rsqrt-f (f64+ spread (normplan-eps p))))))
+
+  ;; The weight of column k, or 1 when the call gave none.
+  (def- norm-weight ((p NormPlan) (k i64)) -> f64 !ffi
+    (let ((w (normplan-weight p)))
+      (if (null w) 1.0 (read-f w k))))
+
+  ;; The bias of column k, or 0 when the call gave none.
+  (def- norm-bias ((p NormPlan) (k i64)) -> f64 !ffi
+    (let ((b (normplan-bias p)))
+      (if (null b) 0.0 (read-f b k))))
+
+  ;; Writes one normalized row.
+  (def- norm-row! ((out TensorSlot) (x TensorSlot) (p NormPlan) (base i64) (centre f64) (scale f64) (k i64))
+      -> nil !ffi
+    (if (fx>= k (normplan-width p))
+      nil
+      (progn
+        (write-f! out (fx+ base k)
+                  (f64+ (f64* (f64* (f64- (read-f x (fx+ base k)) centre) scale) (norm-weight p k))
+                        (norm-bias p k)))
+        (norm-row! out x p base centre scale (fx+ k 1)))))
+
+  ;; Writes every row of a normalization.
+  (def- norm-loop! ((out TensorSlot) (x TensorSlot) (p NormPlan) (r i64)) -> nil !ffi
+    (if (fx>= r (normplan-rows p))
+      nil
+      (let* ((base (fx* r (normplan-width p)))
+             (cs (row-centre-scale x base p)))
+        (norm-row! out x p base (car cs) (cdr cs) 0)
+        (norm-loop! out x p (fx+ r 1)))))
+
+  ;; True when an optional weight or bias is absent or has exactly the width of a row.
+  (def- norm-vec-ok? ((s (? TensorSlot)) (width i64)) -> bool
+    (or (null s) (equal (sh s) (list width))))
+
+  ;; The eps of a call, or the error refusing it. eps guards a division, so a negative, infinite or NaN
+  ;; one is a caller bug rather than a value to clamp quietly.
+  (def- eps-of ((verb str) (floats (list f64))) -> (pair sym any)
+    (let ((eps (if (null floats) 0.00001 (car floats))))
+      (if (and (finite-f? eps) (not (f64< eps 0.0)))
+        (rt-ok eps)
+        (rt-err (ERR-INVALID-ARG) (cat verb " wants a finite eps of 0 or more, not " (str eps))))))
+
+  ;; The slot at position i of a list, or nil when the caller stopped before it.
+  (def- slot-or-nil ((ts (list TensorSlot)) (i i64)) -> (? TensorSlot)
+    (if (fx< i (len ts)) (nth i ts) nil))
+
+  ;; One normalization verb. A scalar has no last dimension to normalize, and an empty one writes nothing
+  ;; once eps and the shapes have been checked.
+  (def- norm-verb ((verb str) (rms bool) (args VerbArgs)) -> (pair sym any) !ffi
+    (let ((bad (request-bad verb args 2 (if rms 3 4) 0 0 0 1 t))
+          (ts (verbargs-tensors args)))
+      (if (not (null bad))
+        bad
+        (let* ((out (car ts)) (x (cadr ts))
+               (dbad (dtype-bad verb ts 0))
+               (eps (eps-of verb (verbargs-floats args)))
+               (width (if (null (sh x)) 0 (nth (fx- (len (sh x)) 1) (sh x)))))
+          (cond
+            ((not (null dbad)) dbad)
+            ((not (rt-ok? eps)) eps)
+            ((null (sh x)) (shape-err verb "wants at least one dimension, not a scalar" (sh x)))
+            ((not (equal (sh out) (sh x))) (shape-err verb "wants the input shape, not" (sh out)))
+            ((not (norm-vec-ok? (slot-or-nil ts 2) width))
+             (shape-err verb "wants a weight as wide as a row, not" (sh (nth 2 ts))))
+            ((not (norm-vec-ok? (slot-or-nil ts 3) width))
+             (shape-err verb "wants a bias as wide as a row, not" (sh (nth 3 ts))))
+            ((fx= (num out) 0) (rt-ok 0))
+            (t (norm-loop! out x
+                           (make-normplan (fx/ (num x) width) width (slot-or-nil ts 2) (slot-or-nil ts 3)
+                                          (cdr eps) rms)
+                           0)
+               (rt-ok (num out))))))))
+
+  ;; Matmul
+  ;; One reference GEMM per batch index, accumulating in f64 in index order. Transpose flags swap the
+  ;; strides of an operand rather than copying it.
+
+  ;; Layout of a matmul: batch shape and per-operand batch strides, then the matrix sizes and strides.
+  (struct MMPlan (batch (list i64)) (batch-strides (list i64)) (a-batch (list i64)) (b-batch (list i64))
+                  (m i64) (n i64) (k i64) (a-row i64) (a-col i64) (b-row i64) (b-col i64))
+
+  ;; Element strides of a batch operand: its broadcast strides scaled by the size of one of its matrices,
+  ;; because a batch index steps over whole matrices.
+  (def- scale-strides ((strides (list i64)) (per i64)) -> (list i64)
+    (if (null strides) nil (cons (fx* (car strides) per) (scale-strides (cdr strides) per))))
+
+  ;; Batch strides of one operand, in elements, with 0 along every batch dimension it broadcasts.
+  (def- mm-batch-strides ((in-batch (list i64)) (batch (list i64)) (per i64)) -> (list i64)
+    (scale-strides (bcast-strides in-batch batch) per))
+
+  ;; One dot product, accumulated in f64 in index order. An empty contraction is 0, which is what makes
+  ;; a (2 0) by (0 3) matmul a tensor of zeros instead of an error.
+  (def- mm-dot ((a TensorSlot) (b TensorSlot) (p MMPlan) (abase i64) (bbase i64) (i i64) (j i64) (t i64) (acc f64))
+      -> f64 !ffi
+    (if (fx>= t (mmplan-k p))
+      acc
+      (mm-dot a b p abase bbase i j (fx+ t 1)
+              (f64+ acc (f64* (read-f a (fx+ abase (fx+ (fx* i (mmplan-a-row p)) (fx* t (mmplan-a-col p)))))
+                              (read-f b (fx+ bbase (fx+ (fx* t (mmplan-b-row p)) (fx* j (mmplan-b-col p))))))))))
+
+  ;; Writes one row of one output matrix.
+  (def- mm-row! ((out TensorSlot) (a TensorSlot) (b TensorSlot) (p MMPlan) (obase i64) (abase i64) (bbase i64)
+                 (i i64) (j i64))
+      -> nil !ffi
+    (if (fx>= j (mmplan-n p))
+      nil
+      (progn
+        (write-f! out (fx+ obase (fx+ (fx* i (mmplan-n p)) j)) (mm-dot a b p abase bbase i j 0 0.0))
+        (mm-row! out a b p obase abase bbase i (fx+ j 1)))))
+
+  ;; Writes one output matrix.
+  (def- mm-matrix! ((out TensorSlot) (a TensorSlot) (b TensorSlot) (p MMPlan) (obase i64) (abase i64) (bbase i64)
+                    (i i64))
+      -> nil !ffi
+    (if (fx>= i (mmplan-m p))
+      nil
+      (progn (mm-row! out a b p obase abase bbase i 0) (mm-matrix! out a b p obase abase bbase (fx+ i 1)))))
+
+  ;; Writes every batch of a matmul, repeating a broadcast operand through its zero strides.
+  (def- mm-loop! ((out TensorSlot) (a TensorSlot) (b TensorSlot) (p MMPlan) (batches i64) (q i64)) -> nil !ffi
+    (if (fx>= q batches)
+      nil
+      (progn
+        (mm-matrix! out a b p (fx* q (fx* (mmplan-m p) (mmplan-n p)))
+                    (index-loop q (mmplan-batch p) (mmplan-batch-strides p) (mmplan-a-batch p) 0)
+                    (index-loop q (mmplan-batch p) (mmplan-batch-strides p) (mmplan-b-batch p) 0)
+                    0)
+        (mm-loop! out a b p batches (fx+ q 1)))))
+
+  ;; Rows and columns of one operand after its transpose flag.
+  (def- mm-dims ((shape (list i64)) (transposed bool)) -> (pair i64 i64)
+    (let ((r (nth (fx- (len shape) 2) shape)) (c (nth (fx- (len shape) 1) shape)))
+      (if transposed (cons c r) (cons r c))))
+
+  ;; Row and column strides of one stored matrix after its transpose flag.
+  (def- mm-strides ((shape (list i64)) (transposed bool)) -> (pair i64 i64)
+    (let ((c (nth (fx- (len shape) 1) shape)))
+      (if transposed (cons 1 c) (cons c 1))))
+
+  ;; Runs a matmul whose operands have matrices to multiply, checking the contraction and the batch.
+  (def- mm-run! ((out TensorSlot) (a TensorSlot) (b TensorSlot) (ta bool) (tb bool)) -> (pair sym any) !ffi
+    (let* ((ad (mm-dims (sh a) ta)) (bd (mm-dims (sh b) tb))
+           (a-batch (take-dims (sh a) (fx- (len (sh a)) 2)))
+           (b-batch (take-dims (sh b) (fx- (len (sh b)) 2)))
+           (batch (bcast "MATMUL" a-batch b-batch)))
+      (cond
+        ((not (fx= (cdr ad) (car bd)))
+         (rt-err (ERR-SHAPE)
+                 (cat "MATMUL cannot contract " (str (sh a)) " against " (str (sh b)))))
+        ((not (rt-ok? batch)) batch)
+        ((not (equal (append (cdr batch) (list (car ad) (cdr bd))) (sh out)))
+         (shape-err "MATMUL" "wants the broadcast batch followed by the result matrix, not" (sh out)))
+        ((fx= (num out) 0) (rt-ok 0))
+        (t (let* ((as (mm-strides (sh a) ta)) (bs (mm-strides (sh b) tb))
+                  (per-a (fx* (car ad) (cdr ad))) (per-b (fx* (car bd) (cdr bd))))
+             (mm-loop! out a b
+                       (make-mmplan (cdr batch) (strides-of (cdr batch))
+                                    (mm-batch-strides a-batch (cdr batch) per-a)
+                                    (mm-batch-strides b-batch (cdr batch) per-b)
+                                    (car ad) (cdr bd) (cdr ad) (car as) (cdr as) (car bs) (cdr bs))
+                       (prod (cdr batch)) 0)
+             (rt-ok (num out)))))))
+
+  ;; MATMUL of two floating point operands of rank 2 or more. A 2D operand broadcasts over the batch of
+  ;; the other, which is the shape a shared weight matrix arrives in.
+  (def- matmul-verb ((args VerbArgs)) -> (pair sym any) !ffi
+    (let ((bad (request-bad "MATMUL" args 3 3 0 2 0 0 nil))
+          (ts (verbargs-tensors args))
+          (ints (verbargs-ints args)))
+      (if (not (null bad))
+        bad
+        (let ((dbad (dtype-bad "MATMUL" ts 0)))
+          (cond
+            ((fx= (len ints) 1)
+             (rt-err (ERR-INVALID-ARG) "MATMUL wants no ints, or transpose-a and transpose-b"))
+            ((and (fx= (len ints) 2)
+                  (not (and (between? (car ints) 0 1) (between? (cadr ints) 0 1))))
+             (rt-err (ERR-INVALID-ARG) "MATMUL wants transpose flags of 0 or 1"))
+            ((not (null dbad)) dbad)
+            ((or (fx< (len (sh (cadr ts))) 2) (fx< (len (sh (nth 2 ts))) 2))
+             (shape-err "MATMUL" "wants operands of rank 2 or more, not"
+                        (sh (if (fx< (len (sh (cadr ts))) 2) (cadr ts) (nth 2 ts)))))
+            (t (mm-run! (car ts) (cadr ts) (nth 2 ts)
+                        (and (fx= (len ints) 2) (fx= (car ints) 1))
+                        (and (fx= (len ints) 2) (fx= (cadr ints) 1)))))))))
+
+  ;; Registration
+
+  ;; Every verb with its tag, in the order the header documents them. Registration and the match arms of
+  ;; elem-tag-dispatch! both come from this list, so a tag cannot drift away from its handler. This family
+  ;; owns 2001..2027, which leaves the core verbs their own range in a shared registry.
+  (def- elem-verb-rows () -> (list (pair str i64))
+    '(("ADD" . 2001) ("SUB" . 2004) ("MUL" . 2005) ("DIV" . 2006) ("MAX" . 2007) ("MIN" . 2008)
+      ("WHERE" . 2009) ("NEG" . 2010) ("ABS" . 2011) ("RELU" . 2012) ("GELU" . 2013) ("SILU" . 2014)
+      ("SIGMOID" . 2015) ("TANH" . 2016) ("EXP" . 2017) ("LOG" . 2018) ("SQRT" . 2019) ("RSQRT" . 2020)
+      ("SUM" . 2021) ("MEAN" . 2022) ("REDUCE_MAX" . 2023) ("REDUCE_MIN" . 2024) ("ARGMAX" . 2025)
+      ("SOFTMAX" . 2003) ("LAYERNORM" . 2026) ("RMSNORM" . 2027) ("MATMUL" . 2002)))
+
+  ;; Tag of verb name in rows, at compile time.
+  (def- elem-row-tag (name rows)
+    (cond ((null rows) (error (cat "elem-verb-rows has no verb " name)))
+          ((equal (car (car rows)) name) (cdr (car rows)))
+          (t (elem-row-tag name (cdr rows)))))
+
+  ;; Match arms with each verb name replaced by its tag, at compile time.
+  (def- elem-tag-arms (arms)
+    (if (null arms)
+      nil
+      (let ((arm (car arms)))
+        (cons (if (stringp (car arm)) (cons (elem-row-tag (car arm) (elem-verb-rows)) (cdr arm)) arm)
+              (elem-tag-arms (cdr arms))))))
+
+  ;; (match tag ...) with elementwise verb names as patterns. A name outside the family is a compile error.
+  (defmacro elem-match-tag (tag &rest arms)
+    `(match ,tag ,@(elem-tag-arms arms)))
+
+  ;; Registers the tag of all 27 verbs into reg: (ok . registry), or the registration error, with reg
+  ;; unchanged.
+  (def register-elem-verbs! ((reg VerbRegistry)) -> (pair sym any)
+    (verb-tags-register! reg (elem-verb-rows)))
+
+  ;; Runs the verb of a tag, naming every handler directly. A tag of another family, or of no verb at all,
+  ;; is ERR_UNKNOWN_VERB rather than a handler this module guessed at.
+  (def elem-tag-dispatch! ((tag i64) (args VerbArgs)) -> (pair sym any) !ffi
+    (elem-match-tag tag
+      ("ADD" (binary-verb "ADD" 0 args))
+      ("SUB" (binary-verb "SUB" 1 args))
+      ("MUL" (binary-verb "MUL" 2 args))
+      ("DIV" (binary-verb "DIV" 3 args))
+      ("MAX" (binary-verb "MAX" 4 args))
+      ("MIN" (binary-verb "MIN" 5 args))
+      ("WHERE" (where-verb args))
+      ("NEG" (unary-verb "NEG" 0 args))
+      ("ABS" (unary-verb "ABS" 1 args))
+      ("RELU" (unary-verb "RELU" 2 args))
+      ("GELU" (unary-verb "GELU" 3 args))
+      ("SILU" (unary-verb "SILU" 4 args))
+      ("SIGMOID" (unary-verb "SIGMOID" 5 args))
+      ("TANH" (unary-verb "TANH" 6 args))
+      ("EXP" (unary-verb "EXP" 7 args))
+      ("LOG" (unary-verb "LOG" 8 args))
+      ("SQRT" (unary-verb "SQRT" 9 args))
+      ("RSQRT" (unary-verb "RSQRT" 10 args))
+      ("SUM" (reduce-verb "SUM" 0 args))
+      ("MEAN" (reduce-verb "MEAN" 1 args))
+      ("REDUCE_MAX" (reduce-verb "REDUCE_MAX" 2 args))
+      ("REDUCE_MIN" (reduce-verb "REDUCE_MIN" 3 args))
+      ("ARGMAX" (reduce-verb "ARGMAX" 4 args))
+      ("SOFTMAX" (softmax-verb args))
+      ("LAYERNORM" (norm-verb "LAYERNORM" nil args))
+      ("RMSNORM" (norm-verb "RMSNORM" t args))
+      ("MATMUL" (matmul-verb args))
+      (_ (rt-err (ERR-UNKNOWN-VERB) (cat "unknown elementwise verb tag " (str tag))))))
+
+  ;; Looks verb up by its exact full name in reg and runs it. A name the registry does not hold is
+  ;; ERR_UNKNOWN_VERB, and so is a registered verb of another family, whose tag this match does not name.
+  (def elem-verb-dispatch! ((reg VerbRegistry) (verb str) (args VerbArgs)) -> (pair sym any) !ffi
+    (let ((tag (verb-tag-lookup reg verb)))
+      (if (null tag)
+        (rt-err (ERR-UNKNOWN-VERB) (cat "unknown verb " verb))
+        (elem-tag-dispatch! tag args)))))

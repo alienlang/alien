@@ -1,0 +1,90 @@
+;;; ext/ml/rt_aln/wire/verb_registry.aln -- Integer verb tags of the pure Alien ML runtime.
+;;; A transport parses one request, resolves its tensor handles through core.tensor_table, and hands the
+;;; already-checked slots plus scalar arguments to a verb family as a VerbArgs. Handlers therefore never see
+;;; wire text or handles: they validate shapes and dtypes, then compute, and they answer (ok . value) or
+;;; (err . RtErr) like every fallible call of the runtime.
+;;;
+;;; The registry stores only integers. A map or struct that holds handlers with !ffi makes the compiler ask
+;;; for !dyn at every dynamic call of the program, and the PTX emitters do not have it, so such a registry
+;;; cannot link with the whole runtime. Each family instead registers the tag of every
+;;; verb it owns here, then names its handlers directly in a static match on that tag. Nothing in this file
+;;; holds a closure, and registration and lookup are pure.
+;;;
+;;; Lookup is by the exact full name, with no prefix rule: a name that no family registered means nothing,
+;;; even when it extends a name that one did. Families take disjoint tag ranges (core verbs use 1001..1020,
+;;; elementwise verbs 2001..2027), and a duplicate name or a duplicate tag is always an error, so one
+;;; registry can hold every family without either of them silently claiming a verb of the other.
+;;;
+;;; The registry is an immutable value. Registration returns the updated registry and changes nothing on an
+;;; error, so a partly registered family can never serve traffic. State a handler needs, such as the session
+;;; of the core verbs, comes along at dispatch time, because a tag cannot capture it the way a closure did.
+
+(module wire.verb_registry
+  (export VerbArgs make-verbargs verbargs-tensors verbargs-ints verbargs-floats
+          VerbRegistry verb-registry-new verb-tag-register! verb-tags-register! verb-tag-lookup verb-names)
+  (import core.error :only (rt-ok rt-err rt-ok? ERR-INVALID-ARG))
+  (import core.tensor_table :only (TensorSlot))
+
+  ;; One resolved request: tensor slots in the order the verb documents (the output comes first for the
+  ;; verbs of wire.elem_verbs), then its integer and floating point scalars. Unused parts are nil.
+  (struct VerbArgs (tensors (list TensorSlot)) (ints (list i64)) (floats (list f64)))
+
+  ;; Verb name to tag, and tag to name. The second map is what lets registration refuse a tag that another
+  ;; verb already owns; both maps are private, so every entry passes the checks of verb-tag-register!.
+  (struct VerbRegistry (verbs (map str i64)) (tags (map i64 str)))
+
+  ;; An empty registry.
+  (def verb-registry-new () -> VerbRegistry
+    (make-verbregistry (map) (map)))
+
+  ;; True for an upper case letter, the only start of a verb name the C runtime accepts.
+  (def- verb-head-p ((b i64)) -> bool
+    (and (fx>= b 65) (fx<= b 90)))
+
+  ;; True for a byte that may follow: an upper case letter, a digit or an underscore.
+  (def- verb-byte-p ((b i64)) -> bool
+    (or (verb-head-p b) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
+
+  ;; True when every byte of name from i on may appear in a verb name.
+  (def- verb-tail-p ((name str) (i i64)) -> bool
+    (or (fx>= i (len name)) (and (verb-byte-p (char-code-at name i)) (verb-tail-p name (fx+ i 1)))))
+
+  ;; True for a wire verb name: 1 to 64 bytes, starting with a letter. The cap matches the C runtime,
+  ;; which refuses longer verb tokens before any dispatcher scans them.
+  (def- verb-name-p ((name str)) -> bool
+    (and (fx>= (len name) 1) (fx<= (len name) 64)
+         (verb-head-p (char-code-at name 0)) (verb-tail-p name 1)))
+
+  ;; Registers tag under name: (ok . registry). A malformed name, a tag that is not positive, a name that is
+  ;; taken and a tag that another verb owns are all ERR_INVALID_ARG, never a silent replacement, because two
+  ;; families claiming one verb or one tag is a build error.
+  (def verb-tag-register! ((reg VerbRegistry) (name str) (tag i64)) -> (pair sym any)
+    (cond
+      ((not (verb-name-p name))
+       (rt-err (ERR-INVALID-ARG) (cat "malformed verb name " name)))
+      ((fx<= tag 0)
+       (rt-err (ERR-INVALID-ARG) (cat "verb " name " wants a positive tag, not " (str tag))))
+      ((has (verbregistry-verbs reg) name)
+       (rt-err (ERR-INVALID-ARG) (cat "verb already registered " name)))
+      ((has (verbregistry-tags reg) tag)
+       (rt-err (ERR-INVALID-ARG)
+               (cat "verb tag " (str tag) " already belongs to " (map-get-or (verbregistry-tags reg) tag ""))))
+      (t (rt-ok (make-verbregistry (put (verbregistry-verbs reg) name tag)
+                                   (put (verbregistry-tags reg) tag name))))))
+
+  ;; Registers every (name . tag) of rows, or none of them: the first error comes back on its own, and the
+  ;; registry the caller still holds has not changed, so registration of a family is all or nothing.
+  (def verb-tags-register! ((reg VerbRegistry) (rows (list (pair str i64)))) -> (pair sym any)
+    (if (null rows)
+      (rt-ok reg)
+      (let ((r (verb-tag-register! reg (car (car rows)) (cdr (car rows)))))
+        (if (rt-ok? r) (verb-tags-register! (cdr r) (cdr rows)) r))))
+
+  ;; Tag of the verb called exactly name, or nil. There is no prefix rule, so PIN and PINGX mean nothing
+  ;; while PING is registered.
+  (def verb-tag-lookup ((reg VerbRegistry) (name str)) -> (? i64)
+    (map-get-or (verbregistry-verbs reg) name nil))
+
+  ;; Every verb name, sorted, for a capability reply or a test that pins the surface.
+  (def verb-names ((reg VerbRegistry)) -> (list str)
+    (map-keys (verbregistry-verbs reg))))

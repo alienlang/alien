@@ -1,0 +1,1378 @@
+;;; ext/ml/rt_aln/wire/core_verbs.aln -- Core tensor, memory and session verbs of the pure Alien ML runtime.
+;;;
+;;; These are the host reference verbs: they allocate through core.tensor_table, work on the raw host pointer
+;;; of each slot, and a device backend has to agree with their values and their errors. A tensor in device
+;;; memory is refused with ERR_INVALID_ARG rather than read through a host pointer, and SYNC on a session
+;;; that is not the CPU says so instead of pretending that it synchronized anything.
+;;;
+;;; Two entry points share one implementation, so the two surfaces cannot drift apart:
+;;; - core-verb-run takes the wire tokens after the verb name and checks every one of them itself. A
+;;;   malformed dtype, shape, number or hex payload is ERR_PARSE, and nothing is allocated for it.
+;;; - register-core-tensor-verbs! puts the integer tag of the same 18 verbs into wire.verb_registry, and
+;;;   core-verb-dispatch! looks a name up exactly and runs its handler from a static match on the tag. The
+;;;   registry holds no closure, so the CoreSession comes along at dispatch time and the whole runtime,
+;;;   PTX emitters included, links with !ffi alone.
+;;;
+;;; Wire grammar. It is the grammar of this reference and its tests, not the one of the daemon, which
+;;; cpu.static_dispatch serves: ZERO, UPLOAD_HEX, DOWNLOAD_HEX, MEM_STATS and DEVICE are no verbs there,
+;;; FILL takes a count, and ARANGE may leave out its step. A shape is "scalar" or dimensions joined by x, so
+;;; a plain number is the flat shape the C runtime already sends. A dtype is a name (f32 f64 i32 u32 i64 u64 bool f16 bf16 u8) or its DT_* code
+;;; 0..9. Verbs that make a tensor answer (ok . handle), DOWNLOAD_HEX, STATS, MEM_STATS, DEVICE and PING
+;;; answer (ok . string), and FREE and SYNC answer (ok . nil).
+;;;   FILL <dtype> <shape> <value>          ARANGE <dtype> <start> <stop> <step>
+;;;   ZERO <dtype> <shape>                  ONES <dtype> <shape>
+;;;   COPY <h>                              RESHAPE <h> <shape>
+;;;   CAST <h> <dtype>                      SLICE <h> <axis> <start> <end>
+;;;   CONCAT <axis> <h0> [h1 ...]           TRANSPOSE_2D <h>
+;;;   UPLOAD_HEX <dtype> <shape> <hex>      DOWNLOAD_HEX <h>
+;;;   FREE <h>   STATS   MEM_STATS   DEVICE   SYNC   PING
+;;;
+;;; Registry encoding. Tensor slots are looked up again by handle in the session table, so a forged slot
+;;; or a handle from another session gets ERR_STALE_HANDLE and its pointer is never touched. ints carry a
+;;; shape as (rank dims...) and a 64-bit scalar as two unsigned 32-bit limbs, low first, because an Alien
+;;; i64 is 61 bits. FILL takes ints (dtype rank dims... lo hi) with the raw element bits in the limbs,
+;;; ARANGE takes ints (dtype) plus floats (start stop step), or ints (dtype) and three limb pairs for an
+;;; integer dtype, and UPLOAD_HEX takes ints (dtype rank dims... bytes...) with one byte per int, since a
+;;; VerbArgs has no string part for the transport to put hex text in. The other verbs read naturally:
+;;; RESHAPE ints are the shape, CAST ints are (dtype), SLICE ints are (axis start end), and CONCAT ints
+;;; are (axis) with the sources as its tensors.
+;;;
+;;; Semantics worth knowing before you change a line here:
+;;; - CAST follows the C runtime. Integer to integer wraps modulo the destination width, a bool is 0 or 1
+;;;   on both sides, and float to integer truncates toward zero and saturates, with NaN becoming 0 and an
+;;;   infinity becoming the end of the range. Float to float rounds once to nearest even and keeps signed
+;;;   zeros, subnormals and the sign of a NaN, whose payload becomes the canonical quiet NaN. An integer
+;;;   becomes a float with one exact rounding from its full 64 bits, never through an f64 on the way to a
+;;;   narrower format. A cast to the same dtype copies the bytes, so NaN payloads survive it exactly.
+;;; - ARANGE of integers is exact and every value has to fit the dtype. ARANGE of floats takes
+;;;   ceil((stop - start) / step) elements in f64 and rounds each start + i * step once. A zero step is an
+;;;   error and a range that runs the wrong way is empty, the way it is in NumPy.
+;;; - An axis may be negative. Slices are half open, an empty slice is fine, and CONCAT checks dtype, rank
+;;;   and every dimension but the axis before it allocates anything.
+;;; - Scalar text is strict. An integer has to fit its dtype, a float has to match the decimal grammar
+;;;   below or be inf, infinity or nan in any case, and a literal that overflows or underflows f64, or
+;;;   f32 for an f32 tensor, is refused as in the C runtime, but with ERR_INVALID_ARG where C says ERR_PARSE. The hex floats
+;;;   and nan(...) of strtod are not read. 0x text is the raw element bits, which is how clients already
+;;;   send exact f32 constants. A tensor over 64 GiB and a hex payload over 8 MiB are refused before any
+;;;   allocation.
+;;; - A tensor in a mapped file may be read, because these verbs write only tensors they have just
+;;;   allocated. FREE goes through the table, which drops the handle without freeing the mapping.
+
+(module wire.core_verbs
+  (export CoreSession make-coresession coresession-table core-session-cpu
+          core-verb-run register-core-tensor-verbs! core-tag-dispatch! core-verb-dispatch!)
+  (import core.error :only (rt-ok rt-err rt-ok? ERR-INVALID-ARG ERR-OOM ERR-DTYPE ERR-SHAPE ERR-UNKNOWN-VERB))
+  (import core.tensor_table :only (DT-F32 DT-F64 DT-I32 DT-U32 DT-I64 DT-U64 DT-BOOL DT-F16 DT-BF16 DT-U8
+                                   dtype-size dtype-from-str dtype-to-str shape-numel TENSOR-MAX-RANK
+                                   TensorSlot tensorslot-handle tensorslot-dtype tensorslot-numel
+                                   tensorslot-nbytes tensorslot-shape tensorslot-is-cuda tensorslot-host-ptr
+                                   TensorStats tensorstats-live tensorstats-host-bytes tensorstats-dev-bytes
+                                   tensorstats-peak-bytes tensorstats-pinned tensorstats-allocs
+                                   TensorTable tensor-alloc! tensor-get tensor-free! tensor-stats))
+  (import core.mem_pool :only (host-mem-alloc host-mem-free))
+  (import wire.verb_registry :only (VerbArgs VerbRegistry verbargs-tensors verbargs-ints verbargs-floats
+                                    verb-tags-register! verb-tag-lookup))
+  (import core.exact_f32_parse :as xf)
+  (import result :as r)
+  (import ml.bin_codec :as bc)
+  (import str :as s)
+
+  ;; One session: the tensor table every handle belongs to, and the device name DEVICE reports. The table
+  ;; keeps its state in C memory, so this value stays valid while tensors come and go. The caller owns the
+  ;; table and destroys it.
+  (struct CoreSession (table TensorTable) (device str))
+
+  ;; Largest tensor a core verb will allocate: 64 GiB, the slot cap of the C runtime.
+  (def- CORE-MAX-TENSOR-BYTES () -> i64 68719476736)
+
+  ;; Largest tensor the hex verbs will move in one request. Bigger data belongs on the blob transport.
+  (def- CORE-MAX-HEX-BYTES () -> i64 8388608)
+
+  ;; Wire text that does not match the grammar. alien-ml-rt clients already match this code.
+  (def- ERR-PARSE () -> str "ERR_PARSE")
+
+  ;; Largest i64 fixnum. Dims, counts and handles all have to fit in one.
+  (def- FX-MAX () -> i64 1152921504606846975)
+
+  ;; Makes a CPU session over an existing tensor table. Its SYNC is a no-op, because host work is done.
+  (def core-session-cpu ((table TensorTable)) -> CoreSession
+    (make-coresession table "cpu"))
+
+  ;; Result helpers. Parsers are total, so a verb can parse all of its arguments and then report the first
+  ;; error in argument order without nesting.
+
+  ;; A malformed token.
+  (def- parse-err ((msg str)) -> (pair sym any)
+    (rt-err (ERR-PARSE) msg))
+
+  ;; An argument that parsed but makes no sense.
+  (def- bad-arg ((msg str)) -> (pair sym any)
+    (rt-err (ERR-INVALID-ARG) msg))
+
+  ;; The i64 of a success result. Callers check rt-ok? first.
+  (def- r-i64 ((r (pair sym any))) -> i64
+    (let (((v i64) (cdr r))) v))
+
+  ;; The exact integer of a success result, which may be wider than a fixnum.
+  (def- r-int ((r (pair sym any))) -> int
+    (let (((v int) (cdr r))) v))
+
+  ;; The f64 of a success result.
+  (def- r-f64 ((r (pair sym any))) -> f64
+    (let (((v f64) (cdr r))) v))
+
+  ;; The shape of a success result.
+  (def- r-shape ((r (pair sym any))) -> (list i64)
+    (let (((v (list i64)) (cdr r))) v))
+
+  ;; The tensor slot of a success result.
+  (def- r-slot ((r (pair sym any))) -> TensorSlot
+    (let (((v TensorSlot) (cdr r))) v))
+
+  ;; The first n elements of xs, or all of them when there are fewer.
+  (def- take-i64 ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-i64 (cdr xs) (fx- n 1)))))
+
+  ;; xs without its first n elements.
+  (def- drop-i64 ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-i64 (cdr xs) (fx- n 1))))
+
+  ;; True when a is at most b. NaN answers nil, which is what the saturation checks want.
+  (def- f64-le? ((a f64) (b f64)) -> bool
+    (or (f64< a b) (f64= a b)))
+
+  ;; True when a is at least b.
+  (def- f64-ge? ((a f64) (b f64)) -> bool
+    (or (f64> a b) (f64= a b)))
+
+  ;; Number token parsing. Nothing here can trap: the grammar is checked byte by byte before (f64 tok) or
+  ;; any exact conversion sees the text, and lengths are capped before a loop runs.
+
+  ;; True for an ASCII digit.
+  (def- digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True when every byte of tok from i on is a digit, and there is at least one.
+  (def- digits-from? ((tok str) (i i64)) -> bool
+    (and (fx< i (len tok))
+         (or (fx= i (fx- (len tok) 1)) (digits-from? tok (fx+ i 1)))
+         (digit? (byte tok i))))
+
+  ;; Folds the digits of tok from i on into acc.
+  (def- fold-digits ((tok str) (i i64) (acc int)) -> int
+    (if (fx>= i (len tok)) acc (fold-digits tok (fx+ i 1) (+ (* acc 10) (fx- (byte tok i) 48)))))
+
+  ;; An exact decimal integer: an optional sign, then digits. The length cap keeps a hostile token from
+  ;; building a huge BigInt, and 32 bytes still leaves room for leading zeros around a u64.
+  (def- parse-int ((tok str) (what str)) -> (pair sym any)
+    (let* ((n (len tok))
+           (neg (and (fx> n 0) (fx= (byte tok 0) 45)))
+           (i (if (and (fx> n 0) (or neg (fx= (byte tok 0) 43))) 1 0)))
+      (cond
+        ((or (fx= n 0) (fx> n 32) (not (digits-from? tok i)))
+         (parse-err (cat "malformed " what " " tok)))
+        (t (rt-ok (if neg (- 0 (fold-digits tok i 0)) (fold-digits tok i 0)))))))
+
+  ;; A decimal integer that has to fit a fixnum, for axes, offsets and other counts.
+  (def- parse-i64 ((tok str) (what str)) -> (pair sym any)
+    (let ((r (parse-int tok what)))
+      (cond
+        ((not (rt-ok? r)) r)
+        ((fixnump (r-int r)) (rt-ok (r-int r)))
+        (t (bad-arg (cat what " out of range " tok))))))
+
+  ;; A tensor handle: a non-negative fixnum. The table decides whether it is live.
+  (def- parse-handle ((tok str)) -> (pair sym any)
+    (let ((r (parse-int tok "handle")))
+      (cond
+        ((not (rt-ok? r)) r)
+        ((and (fixnump (r-int r)) (>= (r-int r) 0)) (rt-ok (r-int r)))
+        (t (bad-arg (cat "handle out of range " tok))))))
+
+  ;; Value of a hex byte, or -1 when it is not one.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((digit? b) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; True when tok starts with 0x, the raw-bits form clients send for exact constants.
+  (def- hex-token? ((tok str)) -> bool
+    (and (fx>= (len tok) 3) (fx= (byte tok 0) 48) (or (fx= (byte tok 1) 120) (fx= (byte tok 1) 88))))
+
+  ;; Folds hex digits from i on, or answers -1 at the first byte that is not one. Callers cap the length.
+  (def- fold-hex ((tok str) (i i64) (acc int)) -> int
+    (if (fx>= i (len tok))
+      acc
+      (let ((v (hex-val (byte tok i))))
+        (if (fx< v 0) -1 (fold-hex tok (fx+ i 1) (+ (* acc 16) v))))))
+
+  ;; The raw bits of a 0x token, which have to fit in width bits. A token past 16 digits is refused before
+  ;; the fold, because folding a hostile one would build a BigInt as long as the token.
+  (def- parse-hex-bits ((tok str) (width i64)) -> (pair sym any)
+    (let ((v (if (fx> (len tok) 18) -1 (fold-hex tok 2 0))))
+      (cond
+        ((< v 0) (parse-err (cat "malformed raw bits " tok)))
+        ((>= v (pow2 width)) (bad-arg (cat "raw bits " tok " do not fit the dtype")))
+        (t (rt-ok v)))))
+
+  ;; Index just past the digits that start at i.
+  (def- scan-digits ((tok str) (i i64)) -> i64
+    (if (and (fx< i (len tok)) (digit? (byte tok i))) (scan-digits tok (fx+ i 1)) i))
+
+  ;; True when tok from i on is an exponent and nothing else, or when i is already the end.
+  (def- exponent-ok? ((tok str) (i i64)) -> bool
+    (or (fx= i (len tok))
+        (and (fx< i (len tok))
+             (or (fx= (byte tok i) 101) (fx= (byte tok i) 69))
+             (let* ((j (fx+ i 1))
+                    (k (if (and (fx< j (len tok)) (or (fx= (byte tok j) 43) (fx= (byte tok j) 45))) (fx+ j 1) j)))
+               (and (fx< k (len tok)) (fx= (scan-digits tok k) (len tok)))))))
+
+  ;; True for the decimal float grammar: a sign, digits with an optional point or a point with digits,
+  ;; then an optional exponent. (f64 tok) only ever sees text that passed this.
+  (def- decimal-ok? ((tok str)) -> bool
+    (let* ((n (len tok))
+           (i (if (and (fx> n 0) (or (fx= (byte tok 0) 43) (fx= (byte tok 0) 45))) 1 0))
+           (a (scan-digits tok i))
+           (dot (and (fx< a n) (fx= (byte tok a) 46)))
+           (b (if dot (scan-digits tok (fx+ a 1)) a)))
+      (and (fx<= n 512)
+           (or (fx> a i) (and dot (fx> b (fx+ a 1))))
+           (exponent-ok? tok b))))
+
+  ;; An infinity or a quiet NaN with its sign, for the spellings of strtod in any case, or nil for other text.
+  (def- special-float ((tok str)) -> (? f64)
+    (if (or (fx= (len tok) 0) (fx> (len tok) 9))
+      nil
+      (let* ((low (string-downcase tok))
+             (neg (fx= (byte low 0) 45))
+             (body (if (or (fx= (byte low 0) 43) (fx= (byte low 0) 45)) (sub low 1 (len low)) low)))
+        (cond
+          ((or (equal body "inf") (equal body "infinity")) (f64 (if neg "-inf" "inf")))
+          ((equal body "nan") (bits->f64 (nan-bits (DT-F64) neg)))
+          (t nil)))))
+
+  ;; True when the mantissa of a decimal token holds a nonzero digit, so a zero result means underflow.
+  (def- nonzero-mantissa? ((tok str) (i i64)) -> bool
+    (and (fx< i (len tok))
+         (let ((b (byte tok i)))
+           (cond
+             ((or (fx= b 101) (fx= b 69)) nil)
+             ((and (fx>= b 49) (fx<= b 57)) t)
+             (t (nonzero-mantissa? tok (fx+ i 1)))))))
+
+  ;; Correctly rounded f64 of a token. A literal that overflows to an infinity or underflows to zero is
+  ;; refused, the way the C runtime refuses a strtod result that set ERANGE.
+  (def- parse-f64 ((tok str) (what str)) -> (pair sym any)
+    (cond
+      ((not (null (special-float tok))) (rt-ok (or (special-float tok) 0.0)))
+      ((not (decimal-ok? tok)) (parse-err (cat "malformed " what " " tok)))
+      (t (let ((v (f64 tok)))
+           (cond
+             ((not (f64= (f64- v v) 0.0)) (bad-arg (cat what " overflows f64 " tok)))
+             ((and (f64= v 0.0) (nonzero-mantissa? tok 0)) (bad-arg (cat what " underflows f64 " tok)))
+             (t (rt-ok v)))))))
+
+  ;; Dtypes and scalars
+
+  ;; 2^n as an exact integer, so n may be 64.
+  (def- pow2 ((n i64)) -> int
+    (if (fx= n 64) 18446744073709551616 (u64-shl 1 n)))
+
+  ;; True for one of the ten DT_* codes.
+  (def- dtype-ok? ((dt i64)) -> bool
+    (and (fx>= dt 0) (fx<= dt 9)))
+
+  ;; True for f32, f64, f16 and bf16.
+  (def- float-dt? ((dt i64)) -> bool
+    (or (fx= dt (DT-F32)) (fx= dt (DT-F64)) (fx= dt (DT-F16)) (fx= dt (DT-BF16))))
+
+  ;; Bits of one element.
+  (def- dt-bits ((dt i64)) -> i64
+    (fx* 8 (dtype-size dt)))
+
+  ;; Dtype code of a name or of a decimal code 0..9.
+  (def- parse-dtype ((tok str)) -> (pair sym any)
+    (let ((named (dtype-from-str tok))
+          (code (parse-int tok "dtype")))
+      (cond
+        ((fx>= named 0) (rt-ok named))
+        ((and (rt-ok? code) (fixnump (r-int code)) (dtype-ok? (r-i64 code))) (rt-ok (r-i64 code)))
+        (t (rt-err (ERR-DTYPE) (cat "unknown dtype " tok))))))
+
+  ;; Smallest value of an integer dtype. Bool is 0 or 1 here, which is what a scalar may name.
+  (def- int-min ((dt i64)) -> int
+    (case dt
+      (2 -2147483648)
+      (4 -9223372036854775808)
+      (else 0)))
+
+  ;; Largest value of an integer dtype.
+  (def- int-max ((dt i64)) -> int
+    (case dt
+      (2 2147483647)
+      (3 4294967295)
+      (4 9223372036854775807)
+      (5 18446744073709551615)
+      (6 1)
+      (else 255)))
+
+  ;; Raw element bits of an integer that is already known to fit, or that wraps into the width.
+  (def- int-raw ((dt i64) (v int)) -> int
+    (u64-and (u64 v) (- (pow2 (dt-bits dt)) 1)))
+
+  ;; Exponent and mantissa widths of a float dtype, as a pair.
+  (def- ieee-widths ((dt i64)) -> (pair i64 i64)
+    (case dt
+      (0 (cons 8 23))
+      (7 (cons 5 10))
+      (8 (cons 8 7))
+      (else (cons 11 52))))
+
+  ;; The canonical quiet NaN of a float dtype, keeping the sign of the NaN it came from.
+  (def- nan-bits ((dt i64) (neg bool)) -> int
+    (let* ((w (ieee-widths dt))
+           (eb (car w))
+           (mb (cdr w))
+           (q (u64-or (u64-shl (- (pow2 eb) 1) mb) (pow2 (fx- mb 1)))))
+      (if neg (u64-or q (pow2 (fx+ eb mb))) q)))
+
+  ;; True when an f64 is a NaN.
+  (def- nan? ((x f64)) -> bool
+    (not (f64= x x)))
+
+  ;; True when the sign bit of an f64 is set, including for -0.0 and a negative NaN.
+  (def- float-neg? ((x f64)) -> bool
+    (u64>= (f64->bits x) 9223372036854775808))
+
+  ;; Rounds an f64 once into the raw bits of a float dtype. ml.bin_codec does the exact f16 and bf16
+  ;; rounding, and a NaN is handled here so that its sign is not lost.
+  (def- float-bits ((dt i64) (x f64)) -> int
+    (cond
+      ((nan? x) (nan-bits dt (float-neg? x)))
+      ((fx= dt (DT-F64)) (f64->bits x))
+      ((fx= dt (DT-F32)) (f64->f32-bits x))
+      ((fx= dt (DT-F16)) (bc/f16-to-bits x))
+      (t (bc/bf16-to-bits x))))
+
+  ;; Widens raw float bits to an exact f64. Every f32, f16 and bf16 value is an f64 value, and the native
+  ;; widenings keep signed zeros and NaN signs.
+  (def- bits-float ((dt i64) (raw int)) -> f64
+    (case dt
+      (1 (bits->f64 raw))
+      (7 (f16-bits->f32 raw))
+      (8 (f32-bits->f64 (u64-shl raw 16)))
+      (else (f32-bits->f64 raw))))
+
+  ;; Shifts a magnitude right by sh bits with round to nearest even.
+  (def- rne-shift ((mag int) (sh i64)) -> int
+    (let* ((q (u64-shr mag sh))
+           (half (pow2 (fx- sh 1)))
+           (rem (u64-and mag (- (pow2 sh) 1))))
+      (if (or (> rem half) (and (= rem half) (u64= (u64-and q 1) 1))) (+ q 1) q)))
+
+  ;; Packs a rounded significand, answering an infinity when the exponent runs past the format. A carry
+  ;; out of the rounding, which 65520 has on its way to f16, lands here as the next exponent.
+  (def- pack-ieee ((neg bool) (eb i64) (mb i64) (e i64) (sig int)) -> int
+    (let* ((bias (fx- (fxshl 1 (fx- eb 1)) 1))
+           (sign (if neg (pow2 (fx+ eb mb)) 0)))
+      (if (fx> e bias)
+        (u64-or sign (u64-shl (- (pow2 eb) 1) mb))
+        (u64-or sign (u64-or (u64-shl (fx+ e bias) mb) (- sig (pow2 mb)))))))
+
+  ;; Exact integer to float, rounded once from all 64 bits. Going through an f64 would round twice and
+  ;; get values just above a tie wrong, so the significand comes from the magnitude itself.
+  (def- int-float-bits ((dt i64) (v int)) -> int
+    (cond
+      ((= v 0) 0)
+      (t (let* ((w (ieee-widths dt))
+                (eb (car w))
+                (mb (cdr w))
+                (mag (if (< v 0) (- 0 v) v))
+                (e (fx- 63 (i64-clz mag)))
+                (sh (fx- e mb))
+                (sig (if (fx<= sh 0) (u64-shl mag (fx- 0 sh)) (rne-shift mag sh))))
+           (if (= sig (pow2 (fx+ mb 1)))
+             (pack-ieee (< v 0) eb mb (fx+ e 1) (pow2 mb))
+             (pack-ieee (< v 0) eb mb e sig))))))
+
+  ;; Truncates an f64 toward zero. f64->int stops at the i64 range, and the u64 half above it is exact
+  ;; because x - 2^63 loses nothing there.
+  (def- trunc-int ((x f64)) -> int
+    (if (f64-ge? x 9223372036854775808.0)
+      (+ 9223372036854775808 (f64->int (f64- x 9223372036854775808.0)))
+      (f64->int x)))
+
+  ;; The f64 ends of an integer dtype, as (low . high). A value at or past an end saturates to it, which
+  ;; is how rt_f64_to_i32 and its siblings in the C runtime behave.
+  (def- sat-ends ((dt i64)) -> (pair f64 f64)
+    (case dt
+      (2 (cons -2147483648.0 2147483647.0))
+      (3 (cons 0.0 4294967295.0))
+      (4 (cons -9223372036854775808.0 9223372036854775808.0))
+      (5 (cons 0.0 18446744073709551616.0))
+      (else (cons 0.0 255.0))))
+
+  ;; Raw bits of a float cast to an integer dtype: truncate toward zero and saturate, NaN to 0, and a
+  ;; bool from whether the value is zero, so a NaN bool is true.
+  (def- float-int-raw ((dt i64) (x f64)) -> int
+    (cond
+      ((fx= dt (DT-BOOL)) (if (f64= x 0.0) 0 1))
+      ((nan? x) 0)
+      (t (let ((ends (sat-ends dt)))
+           (cond
+             ((f64-ge? x (cdr ends)) (int-raw dt (int-max dt)))
+             ((f64-le? x (car ends)) (int-raw dt (int-min dt)))
+             (t (int-raw dt (trunc-int x))))))))
+
+  ;; Value of raw integer bits, sign extended where the dtype is signed. A bool byte is 0 or 1 whatever
+  ;; a client uploaded, so a cast never turns a stray 2 into the number two.
+  (def- raw-int ((dt i64) (raw int)) -> int
+    (cond
+      ((fx= dt (DT-BOOL)) (if (= raw 0) 0 1))
+      ((and (fx= dt (DT-I32)) (>= raw 2147483648)) (- raw 4294967296))
+      ((and (fx= dt (DT-I64)) (>= raw 9223372036854775808)) (- raw 18446744073709551616))
+      (t raw)))
+
+  ;; Raw bits of one element cast between any two dtypes. Same dtype never comes here, because that cast
+  ;; copies bytes and keeps NaN payloads.
+  (def- cast-raw ((src i64) (dst i64) (raw int)) -> int
+    (cond
+      ((float-dt? src)
+       (let ((x (bits-float src raw)))
+         (if (float-dt? dst) (float-bits dst x) (float-int-raw dst x))))
+      ((fx= dst (DT-BOOL)) (if (= (raw-int src raw) 0) 0 1))
+      ((float-dt? dst) (int-float-bits dst (raw-int src raw)))
+      (t (int-raw dst (raw-int src raw)))))
+
+  ;; Raw bits of a scalar token for a dtype: raw 0x bits, a bool as 0, 1, true or false, an integer that
+  ;; has to fit, or a float. An integer token for a float dtype keeps all its bits, so a big constant
+  ;; rounds once instead of twice.
+  (def- parse-scalar ((dt i64) (tok str)) -> (pair sym any)
+    (cond
+      ((hex-token? tok)
+       (let ((r (parse-hex-bits tok (dt-bits dt))))
+         (if (and (rt-ok? r) (fx= dt (DT-BOOL)) (> (r-int r) 1))
+           (bad-arg "a bool scalar is 0 or 1")
+           r)))
+      ((and (fx= dt (DT-BOOL)) (or (equal tok "true") (equal tok "false")))
+       (rt-ok (if (equal tok "true") 1 0)))
+      ((float-dt? dt) (parse-float-scalar dt tok))
+      (t (let ((r (parse-int tok "scalar")))
+           (cond
+             ((not (rt-ok? r)) r)
+             ((or (< (r-int r) (int-min dt)) (> (r-int r) (int-max dt)))
+              (bad-arg (cat "scalar " tok " does not fit " (dtype-to-str dt))))
+             (t (rt-ok (int-raw dt (r-int r)))))))))
+
+  ;; Raw bits of a float scalar token. A plain integer inside the 64-bit range goes through the exact
+  ;; integer encoder. For f32, decimal text goes through the exact single-rounding parser, as strtof
+  ;; does, so no f64 detour can round twice; overflow to infinity and underflow to zero are refused.
+  ;; Inf and NaN spellings keep the f64 path, which already maps them to the right bits.
+  (def- parse-float-scalar ((dt i64) (tok str)) -> (pair sym any)
+    (let ((i (parse-int tok "scalar")))
+      (cond
+        ((and (rt-ok? i) (>= (r-int i) -9223372036854775808) (<= (r-int i) 18446744073709551615)
+              (not (and (= (r-int i) 0) (fx> (len tok) 0) (fx= (byte tok 0) 45))))
+         (rt-ok (int-float-bits dt (r-int i))))
+        ((fx= dt (DT-F32)) (parse-f32-scalar tok))
+        (t (parse-f64-scalar dt tok)))))
+
+  ;; f32 decimal through the exact parser, with strtof overflow and underflow-to-zero refused.
+  (def- parse-f32-scalar ((tok str)) -> (pair sym any)
+    (cond
+      ((not (null (special-float tok))) (rt-ok (float-bits (DT-F32) (or (special-float tok) 0.0))))
+      ((not (decimal-ok? tok)) (parse-err (cat "malformed scalar " tok)))
+      (t (match (xf/parse-f32-bits tok)
+           ((r/Ok bits)
+            (cond
+              ((fx= (fxand bits 2147483647) 2139095040) (bad-arg (cat "scalar overflows f32 " tok)))
+              ((and (fx= (fxand bits 2147483647) 0) (nonzero-mantissa? tok 0))
+               (bad-arg (cat "scalar underflows f32 " tok)))
+              (t (rt-ok bits))))
+           ((r/Err msg) (parse-err (cat "malformed scalar " tok)))))))
+
+  ;; f64 decimal or inf and nan through the correctly rounded f64 parser.
+  (def- parse-f64-scalar ((dt i64) (tok str)) -> (pair sym any)
+    (let ((f (parse-f64 tok "scalar")))
+      (if (rt-ok? f) (rt-ok (float-bits dt (r-f64 f))) f)))
+
+  ;; Raw bits of one in a dtype, for ONES.
+  (def- one-raw ((dt i64)) -> int
+    (if (float-dt? dt) (float-bits dt 1.0) 1))
+
+  ;; Shapes
+
+  ;; Turns the dimension tokens into a shape, or reports the first one that is not an i64. shape-numel refuses
+  ;; the rest: a negative dimension, a rank past the cap and an element count that overflows.
+  (def- dims-of ((toks (list str)) (acc (list i64))) -> (pair sym any)
+    (if (null toks)
+      (rt-ok (reverse acc))
+      (let ((r (parse-int (car toks) "dimension")))
+        (cond
+          ((not (rt-ok? r)) r)
+          ((not (fixnump (r-int r)))
+           (rt-err (ERR-SHAPE) (cat "dimension out of range " (car toks))))
+          (t (dims-of (cdr toks) (cons (r-i64 r) acc)))))))
+
+  ;; Shape of a token: "scalar", or dimensions joined by x. A plain number is one flat dimension, which
+  ;; is what the clients of the C runtime send today.
+  (def- parse-shape ((tok str)) -> (pair sym any)
+    (cond
+      ((equal tok "scalar") (rt-ok nil))
+      ((or (fx= (len tok) 0) (fx> (len tok) 512)) (parse-err (cat "malformed shape " tok)))
+      (t (dims-of (s/split-char tok "x") nil))))
+
+  ;; Shape as wire text again, for error messages.
+  (def- shape-str ((shape (list i64))) -> str
+    (if (null shape) "scalar" (string-join (dims-str shape nil) "x")))
+
+  ;; Dimension texts in order.
+  (def- dims-str ((shape (list i64)) (acc (list str))) -> (list str)
+    (if (null shape) (reverse acc) (dims-str (cdr shape) (cons (str (car shape)) acc))))
+
+  ;; Axis of a tensor of this rank, accepting the negative form, or ERR_SHAPE.
+  (def- norm-axis ((axis i64) (rank i64) (verb str)) -> (pair sym any)
+    (let ((a (if (fx< axis 0) (fx+ axis rank) axis)))
+      (if (and (fx>= a 0) (fx< a rank))
+        (rt-ok a)
+        (rt-err (ERR-SHAPE) (cat verb " axis " (str axis) " is outside a rank " (str rank) " tensor")))))
+
+  ;; Number of elements of the dimensions in xs. Callers pass a part of a shape the table already checked,
+  ;; or a shape whose product they checked with shape-numel, so the product cannot wrap.
+  (def- product ((xs (list i64))) -> i64
+    (if (null xs) 1 (fx* (car xs) (product (cdr xs)))))
+
+  ;; xs with element i replaced by v.
+  (def- put-at ((xs (list i64)) (i i64) (v i64)) -> (list i64)
+    (cond
+      ((null xs) nil)
+      ((fx= i 0) (cons v (cdr xs)))
+      (t (cons (car xs) (put-at (cdr xs) (fx- i 1) v)))))
+
+  ;; Tensor access. Every pointer in this file comes from the session table in the same call that uses it,
+  ;; and every offset is inside a tensor whose size the table checked for overflow.
+
+  ;; Element count to allocate, or an error for a bad shape or a tensor past the slot cap. The cap is
+  ;; checked by division, so a hostile shape never reaches the allocator or wraps a byte count.
+  (def- checked-numel ((dt i64) (shape (list i64))) -> (pair sym any)
+    (let ((n (shape-numel shape)))
+      (cond
+        ((not (rt-ok? n)) n)
+        ((fx> (r-i64 n) (fx/ (CORE-MAX-TENSOR-BYTES) (dtype-size dt)))
+         (rt-err (ERR-OOM) (cat "tensor of shape " (shape-str shape) " is larger than 64 GiB")))
+        (t n))))
+
+  ;; Allocates a zeroed host tensor: (ok . TensorSlot).
+  (def- new-tensor ((sess CoreSession) (dt i64) (shape (list i64))) -> (pair sym any) !ffi
+    (let ((n (if (dtype-ok? dt)
+               (checked-numel dt shape)
+               (rt-err (ERR-DTYPE) (cat "unknown dtype code " (str dt))))))
+      (if (not (rt-ok? n))
+        n
+        (let ((h (tensor-alloc! (coresession-table sess) dt shape nil host-mem-alloc)))
+          (if (rt-ok? h) (tensor-get (coresession-table sess) (r-i64 h)) h)))))
+
+  ;; The live host tensor behind a handle. A device tensor is refused here, once, for every verb.
+  (def- host-slot ((sess CoreSession) (h i64) (verb str)) -> (pair sym any) !ffi
+    (let ((r (tensor-get (coresession-table sess) h)))
+      (if (and (rt-ok? r) (tensorslot-is-cuda (r-slot r)))
+        (bad-arg (cat verb ": tensor " (str h) " is in device memory; copy it through the driver first"))
+        r)))
+
+  ;; Host address of a slot, or 0 for an empty tensor.
+  (def- ptr ((slot TensorSlot)) -> i64
+    (tensorslot-host-ptr slot))
+
+  ;; Raw bits of element i, read at the width of the dtype.
+  (def- read-raw ((slot TensorSlot) (i i64)) -> int !ffi
+    (let* ((esz (dtype-size (tensorslot-dtype slot)))
+           (off (fx* i esz)))
+      (case esz
+        (1 (ffi-read-u8 (ptr slot) off))
+        (2 (ffi-read-u16 (ptr slot) off))
+        (4 (ffi-read-u32 (ptr slot) off))
+        (else (ffi-read-u64 (ptr slot) off)))))
+
+  ;; Writes raw bits into element i. The four-byte store takes a signed value, so the bits are wrapped
+  ;; into that range first and the bytes written are the ones asked for.
+  (def- write-raw! ((slot TensorSlot) (i i64) (raw int)) -> nil !ffi
+    (let* ((esz (dtype-size (tensorslot-dtype slot)))
+           (off (fx* i esz)))
+      (case esz
+        (1 (ffi-write-u8 (ptr slot) off raw))
+        (2 (ffi-write-u16 (ptr slot) off raw))
+        (4 (ffi-write-i32 (ptr slot) off (if (>= raw 2147483648) (- raw 4294967296) raw)))
+        (else (ffi-write-u64 (ptr slot) off raw)))
+      nil))
+
+  ;; Copies n bytes between two tensors that never overlap, in chunks the copy builtin accepts. An empty
+  ;; copy touches no pointer, which matters because an empty tensor has none.
+  (def- copy-bytes! ((dst TensorSlot) (doff i64) (src TensorSlot) (soff i64) (n i64)) -> nil !ffi
+    (if (fx<= n 0)
+      nil
+      (let ((chunk (if (fx> n 268435456) 268435456 n)))
+        (ffi-copy-at (ptr dst) doff (ptr src) soff chunk)
+        (copy-bytes! dst (fx+ doff chunk) src (fx+ soff chunk) (fx- n chunk)))))
+
+  ;; The handle of a finished tensor.
+  (def- done ((slot TensorSlot)) -> (pair sym any)
+    (rt-ok (tensorslot-handle slot)))
+
+  ;; Creation verbs
+
+  ;; Writes raw into the elements from i on.
+  (def- fill-loop! ((slot TensorSlot) (i i64) (raw int)) -> nil !ffi
+    (if (fx>= i (tensorslot-numel slot))
+      nil
+      (progn (write-raw! slot i raw) (fill-loop! slot (fx+ i 1) raw))))
+
+  ;; A fresh tensor holding one value everywhere. A zero fill is what the allocator already wrote.
+  (def- op-fill ((sess CoreSession) (dt i64) (shape (list i64)) (raw int)) -> (pair sym any) !ffi
+    (let ((r (new-tensor sess dt shape)))
+      (if (not (rt-ok? r))
+        r
+        (progn (if (= raw 0) nil (fill-loop! (r-slot r) 0 raw)) (done (r-slot r))))))
+
+  ;; How many elements an integer range has. A range running the wrong way is empty, and a count past the
+  ;; slot cap is an error rather than a wrapped fixnum.
+  (def- arange-int-count ((dt i64) (start int) (stop int) (step int)) -> (pair sym any)
+    (let* ((diff (if (> step 0) (- stop start) (- start stop)))
+           (s (if (> step 0) step (- 0 step)))
+           (n (if (<= diff 0) 0 (/ (+ diff (- s 1)) s))))
+      (if (> n (fx/ (CORE-MAX-TENSOR-BYTES) (dtype-size dt)))
+        (rt-err (ERR-OOM) "ARANGE is larger than 64 GiB")
+        (rt-ok n))))
+
+  ;; Writes the integer range from i on.
+  (def- arange-int-loop! ((slot TensorSlot) (i i64) (v int) (step int)) -> nil !ffi
+    (if (fx>= i (tensorslot-numel slot))
+      nil
+      (progn (write-raw! slot i (int-raw (tensorslot-dtype slot) v))
+             (arange-int-loop! slot (fx+ i 1) (+ v step) step))))
+
+  ;; Exact integer ARANGE. The range is monotone, so checking its two ends checks every value, and a value
+  ;; outside the dtype is an error rather than a silent wrap.
+  (def- op-arange-int ((sess CoreSession) (dt i64) (start int) (stop int) (step int)) -> (pair sym any) !ffi
+    (let ((c (if (= step 0) (bad-arg "ARANGE step is zero") (arange-int-count dt start stop step))))
+      (cond
+        ((not (rt-ok? c)) c)
+        ((and (fx> (r-i64 c) 0)
+              (let ((last (+ start (* (- (r-i64 c) 1) step))))
+                (or (< start (int-min dt)) (> start (int-max dt))
+                    (< last (int-min dt)) (> last (int-max dt)))))
+         (bad-arg (cat "ARANGE values do not fit " (dtype-to-str dt))))
+        (t (let ((r (new-tensor sess dt (list (r-i64 c)))))
+             (if (rt-ok? r)
+               (progn (arange-int-loop! (r-slot r) 0 start step) (done (r-slot r)))
+               r))))))
+
+  ;; How many elements a float range has: ceil((stop - start) / step), or none when it runs the wrong way.
+  ;; The quotient is bounded before it becomes an integer, because finite ends can still overflow f64.
+  (def- arange-float-count ((dt i64) (start f64) (stop f64) (step f64)) -> (pair sym any)
+    (let ((q (f64/ (f64- stop start) step)))
+      (cond
+        ((f64-le? q 0.0) (rt-ok 0))
+        ((not (f64-le? q (f64 (fx/ (CORE-MAX-TENSOR-BYTES) (dtype-size dt)))))
+         (rt-err (ERR-OOM) "ARANGE is larger than 64 GiB"))
+        (t (rt-ok (f64->int (f64-ceil q)))))))
+
+  ;; Writes start + i * step from i on, rounding each f64 value once into the dtype.
+  (def- arange-float-loop! ((slot TensorSlot) (i i64) (start f64) (step f64)) -> nil !ffi
+    (if (fx>= i (tensorslot-numel slot))
+      nil
+      (progn (write-raw! slot i (float-bits (tensorslot-dtype slot) (f64+ start (f64* (f64 i) step))))
+             (arange-float-loop! slot (fx+ i 1) start step))))
+
+  ;; Float ARANGE. The ends and the step have to be finite, since a range to an infinity has no count.
+  (def- op-arange-float ((sess CoreSession) (dt i64) (start f64) (stop f64) (step f64)) -> (pair sym any) !ffi
+    (let ((c (cond
+               ((f64= step 0.0) (bad-arg "ARANGE step is zero"))
+               ((or (not (f64= (f64- start start) 0.0))
+                    (not (f64= (f64- stop stop) 0.0))
+                    (not (f64= (f64- step step) 0.0)))
+                (bad-arg "ARANGE needs finite start, stop and step"))
+               (t (arange-float-count dt start stop step)))))
+      (if (not (rt-ok? c))
+        c
+        (let ((r (new-tensor sess dt (list (r-i64 c)))))
+          (if (rt-ok? r)
+            (progn (arange-float-loop! (r-slot r) 0 start step) (done (r-slot r)))
+            r)))))
+
+  ;; Shape verbs. A tensor is outer blocks of rows of inner elements for any axis, and SLICE and CONCAT are
+  ;; both a loop over the outer blocks with one byte copy per block, so neither walks elements.
+
+  ;; A deep copy with the same dtype, shape and bytes.
+  (def- op-copy ((sess CoreSession) (src TensorSlot)) -> (pair sym any) !ffi
+    (let ((r (new-tensor sess (tensorslot-dtype src) (tensorslot-shape src))))
+      (if (rt-ok? r)
+        (progn (copy-bytes! (r-slot r) 0 src 0 (tensorslot-nbytes src)) (done (r-slot r)))
+        r)))
+
+  ;; The same bytes under a shape with exactly as many elements. The source stays live and unchanged,
+  ;; because a view that shared memory would make FREE a question about who owns what.
+  (def- op-reshape ((sess CoreSession) (src TensorSlot) (shape (list i64))) -> (pair sym any) !ffi
+    (let ((n (shape-numel shape)))
+      (cond
+        ((not (rt-ok? n)) n)
+        ((not (fx= (r-i64 n) (tensorslot-numel src)))
+         (rt-err (ERR-SHAPE) (cat "RESHAPE from " (shape-str (tensorslot-shape src)) " to "
+                                  (shape-str shape) " changes the element count")))
+        (t (let ((r (new-tensor sess (tensorslot-dtype src) shape)))
+             (if (rt-ok? r)
+               (progn (copy-bytes! (r-slot r) 0 src 0 (tensorslot-nbytes src)) (done (r-slot r)))
+               r))))))
+
+  ;; Casts the elements from i on.
+  (def- cast-loop! ((dst TensorSlot) (src TensorSlot) (i i64)) -> nil !ffi
+    (if (fx>= i (tensorslot-numel src))
+      nil
+      (progn (write-raw! dst i (cast-raw (tensorslot-dtype src) (tensorslot-dtype dst) (read-raw src i)))
+             (cast-loop! dst src (fx+ i 1)))))
+
+  ;; Element cast into a fresh tensor of the same shape. The same dtype copies bytes, so nothing about a
+  ;; NaN payload or a bool byte can change.
+  (def- op-cast ((sess CoreSession) (src TensorSlot) (dt i64)) -> (pair sym any) !ffi
+    (if (not (dtype-ok? dt))
+      (rt-err (ERR-DTYPE) (cat "unknown dtype code " (str dt)))
+      (let ((r (new-tensor sess dt (tensorslot-shape src))))
+        (cond
+          ((not (rt-ok? r)) r)
+          ((fx= dt (tensorslot-dtype src))
+           (copy-bytes! (r-slot r) 0 src 0 (tensorslot-nbytes src)) (done (r-slot r)))
+          (t (cast-loop! (r-slot r) src 0) (done (r-slot r)))))))
+
+  ;; The number of outer steps that fill dst, or 0 for an empty one: its other dimensions may be huge.
+  (def- steps-of ((dst TensorSlot) (outer i64)) -> i64
+    (if (fx= (tensorslot-nbytes dst) 0) 0 outer))
+
+  ;; Copies the outer blocks of a slice from block b on.
+  (def- slice-loop! ((dst TensorSlot) (src TensorSlot) (b i64) (outer i64) (src-block i64) (dst-block i64)
+                     (skip i64)) -> nil !ffi
+    (if (fx>= b outer)
+      nil
+      (progn (copy-bytes! dst (fx* b dst-block) src (fx+ (fx* b src-block) skip) dst-block)
+             (slice-loop! dst src (fx+ b 1) outer src-block dst-block skip))))
+
+  ;; Half-open slice along one axis. Both ends have to be inside the dimension and in order, so an empty
+  ;; slice at either end is fine and a reversed one is not a surprise.
+  (def- op-slice ((sess CoreSession) (src TensorSlot) (axis i64) (start i64) (end i64)) -> (pair sym any) !ffi
+    (let* ((shape (tensorslot-shape src))
+           (a (norm-axis axis (len shape) "SLICE")))
+      (cond
+        ((not (rt-ok? a)) a)
+        ((let ((dim (nth (r-i64 a) shape)))
+           (or (fx< start 0) (fx> end dim) (fx> start end)))
+         (rt-err (ERR-SHAPE) (cat "SLICE " (str start) ".." (str end) " is outside dimension "
+                                  (str (nth (r-i64 a) shape)))))
+        (t (slice-alloc sess src (r-i64 a) start end)))))
+
+  ;; Allocates and fills a slice whose axis and ends are already checked.
+  (def- slice-alloc ((sess CoreSession) (src TensorSlot) (axis i64) (start i64) (end i64)) -> (pair sym any) !ffi
+    (let* ((shape (tensorslot-shape src))
+           (inner (fx* (product (drop-i64 shape (fx+ axis 1))) (dtype-size (tensorslot-dtype src))))
+           (r (new-tensor sess (tensorslot-dtype src) (put-at shape axis (fx- end start)))))
+      (if (rt-ok? r)
+        (progn (slice-loop! (r-slot r) src 0 (steps-of (r-slot r) (product (take-i64 shape axis)))
+                            (fx* (nth axis shape) inner) (fx* (fx- end start) inner) (fx* start inner))
+               (done (r-slot r)))
+        r)))
+
+  ;; True when two shapes agree everywhere except on axis.
+  (def- concat-shape-ok? ((a (list i64)) (b (list i64)) (i i64) (axis i64)) -> bool
+    (or (null a)
+        (and (or (fx= i axis) (fx= (car a) (car b)))
+             (concat-shape-ok? (cdr a) (cdr b) (fx+ i 1) axis))))
+
+  ;; Checks one CONCAT source against the first and adds its axis dimension to total. The sum is bounded
+  ;; before it is added, because two checked dimensions can still overflow a fixnum together.
+  (def- concat-total ((first TensorSlot) (axis i64) (srcs (list TensorSlot)) (total i64)) -> (pair sym any)
+    (if (null srcs)
+      (rt-ok total)
+      (let ((slot (car srcs)))
+        (cond
+          ((not (fx= (tensorslot-dtype slot) (tensorslot-dtype first)))
+           (rt-err (ERR-DTYPE) "CONCAT sources have different dtypes"))
+          ((not (fx= (len (tensorslot-shape slot)) (len (tensorslot-shape first))))
+           (rt-err (ERR-SHAPE) "CONCAT sources have different ranks"))
+          ((not (concat-shape-ok? (tensorslot-shape first) (tensorslot-shape slot) 0 axis))
+           (rt-err (ERR-SHAPE) (cat "CONCAT shape " (shape-str (tensorslot-shape slot))
+                                    " does not fit " (shape-str (tensorslot-shape first)))))
+          ((fx> (nth axis (tensorslot-shape slot)) (fx- (FX-MAX) total))
+           (rt-err (ERR-SHAPE) "CONCAT dimension overflow"))
+          (t (concat-total first axis (cdr srcs) (fx+ total (nth axis (tensorslot-shape slot)))))))))
+
+  ;; Copies one source into its span of every outer block, from block b on.
+  (def- concat-src-loop! ((dst TensorSlot) (src TensorSlot) (b i64) (outer i64) (dst-block i64) (off i64)
+                          (src-block i64)) -> nil !ffi
+    (if (fx>= b outer)
+      nil
+      (progn (copy-bytes! dst (fx+ (fx* b dst-block) off) src (fx* b src-block) src-block)
+             (concat-src-loop! dst src (fx+ b 1) outer dst-block off src-block))))
+
+  ;; Copies the sources in order, each after the ones before it along the axis.
+  (def- concat-loop! ((dst TensorSlot) (srcs (list TensorSlot)) (axis i64) (outer i64) (inner i64)
+                      (off i64)) -> nil !ffi
+    (if (null srcs)
+      nil
+      (let ((block (fx* (nth axis (tensorslot-shape (car srcs))) inner)))
+        (concat-src-loop! dst (car srcs) 0 outer (fx* (nth axis (tensorslot-shape dst)) inner) off block)
+        (concat-loop! dst (cdr srcs) axis outer inner (fx+ off block)))))
+
+  ;; Concatenation along one axis. Every source is checked before the output exists, so a bad last source
+  ;; cannot leave a half written tensor behind.
+  (def- op-concat ((sess CoreSession) (axis i64) (srcs (list TensorSlot))) -> (pair sym any) !ffi
+    (let* ((first (car srcs))
+           (shape (tensorslot-shape first))
+           (a (norm-axis axis (len shape) "CONCAT")))
+      (if (not (rt-ok? a))
+        a
+        (let ((total (concat-total first (r-i64 a) srcs 0)))
+          (if (not (rt-ok? total))
+            total
+            (concat-alloc sess srcs (r-i64 a) (put-at shape (r-i64 a) (r-i64 total))))))))
+
+  ;; Allocates and fills a concatenation whose sources are already checked.
+  (def- concat-alloc ((sess CoreSession) (srcs (list TensorSlot)) (axis i64) (shape (list i64)))
+    -> (pair sym any) !ffi
+    (let* ((dt (tensorslot-dtype (car srcs)))
+           (r (new-tensor sess dt shape)))
+      (if (rt-ok? r)
+        (progn (concat-loop! (r-slot r) srcs axis (steps-of (r-slot r) (product (take-i64 shape axis)))
+                             (fx* (product (drop-i64 shape (fx+ axis 1))) (dtype-size dt)) 0)
+               (done (r-slot r)))
+        r)))
+
+  ;; Copies row i of a transposed matrix, which is column i of the source.
+  (def- transpose-row! ((dst TensorSlot) (src TensorSlot) (i i64) (j i64) (rows i64) (cols i64)) -> nil !ffi
+    (if (fx>= j rows)
+      nil
+      (progn (write-raw! dst (fx+ (fx* i rows) j) (read-raw src (fx+ (fx* j cols) i)))
+             (transpose-row! dst src i (fx+ j 1) rows cols))))
+
+  ;; Copies the transposed rows from i on.
+  (def- transpose-loop! ((dst TensorSlot) (src TensorSlot) (i i64) (rows i64) (cols i64)) -> nil !ffi
+    (if (fx>= i cols)
+      nil
+      (progn (transpose-row! dst src i 0 rows cols) (transpose-loop! dst src (fx+ i 1) rows cols))))
+
+  ;; Transpose of a rank 2 tensor, byte for byte, so every dtype and every NaN payload survives.
+  (def- op-transpose ((sess CoreSession) (src TensorSlot)) -> (pair sym any) !ffi
+    (let ((shape (tensorslot-shape src)))
+      (if (not (fx= (len shape) 2))
+        (rt-err (ERR-SHAPE) (cat "TRANSPOSE_2D needs a rank 2 tensor, not " (shape-str shape)))
+        (let ((r (new-tensor sess (tensorslot-dtype src) (list (cadr shape) (car shape)))))
+          (if (rt-ok? r)
+            (progn (transpose-loop! (r-slot r) src 0 (car shape) (steps-of (r-slot r) (cadr shape))) (done (r-slot r)))
+            r)))))
+
+  ;; Hex transfer and session verbs
+
+  ;; Bytes of a hex payload, or ERR_PARSE at the first pair that is not hex. The length is checked by the
+  ;; caller first, so this loop is bounded by the hex cap.
+  (def- hex-bytes ((hex str) (i i64) (acc (list i64))) -> (pair sym any)
+    (if (fx>= i (len hex))
+      (rt-ok (reverse acc))
+      (let ((hi (hex-val (byte hex i)))
+            (lo (hex-val (byte hex (fx+ i 1)))))
+        (if (or (fx< hi 0) (fx< lo 0))
+          (parse-err (cat "invalid hex byte at " (str i)))
+          (hex-bytes hex (fx+ i 2) (cons (fx+ (fx* hi 16) lo) acc))))))
+
+  ;; Writes bytes into a tensor from offset i on.
+  (def- put-bytes! ((slot TensorSlot) (i i64) (bytes (list i64))) -> nil !ffi
+    (if (null bytes)
+      nil
+      (progn (ffi-write-u8 (ptr slot) i (car bytes)) (put-bytes! slot (fx+ i 1) (cdr bytes)))))
+
+  ;; True when every value is a byte, for the registry form of an upload.
+  (def- bytes-ok? ((bytes (list i64))) -> bool
+    (or (null bytes) (and (fx>= (car bytes) 0) (fx<= (car bytes) 255) (bytes-ok? (cdr bytes)))))
+
+  ;; A fresh tensor holding exactly these bytes. The count has to match the shape before anything exists,
+  ;; and the hex cap applies to both surfaces.
+  (def- op-upload ((sess CoreSession) (dt i64) (shape (list i64)) (bytes (list i64))) -> (pair sym any) !ffi
+    (let ((n (if (dtype-ok? dt) (checked-numel dt shape) (rt-err (ERR-DTYPE) "unknown dtype code"))))
+      (cond
+        ((not (rt-ok? n)) n)
+        ((fx> (fx* (r-i64 n) (dtype-size dt)) (CORE-MAX-HEX-BYTES))
+         (bad-arg "UPLOAD_HEX tensor is larger than 8 MiB; use the blob transport"))
+        ((not (fx= (len bytes) (fx* (r-i64 n) (dtype-size dt))))
+         (bad-arg (cat "UPLOAD_HEX has " (str (len bytes)) " bytes, expected "
+                       (str (fx* (r-i64 n) (dtype-size dt))))))
+        ((not (bytes-ok? bytes)) (bad-arg "UPLOAD_HEX byte outside 0..255"))
+        (t (let ((r (new-tensor sess dt shape)))
+             (if (rt-ok? r) (progn (put-bytes! (r-slot r) 0 bytes) (done (r-slot r))) r))))))
+
+  ;; Appends the hex of the bytes from i on to the builder.
+  (def- hex-loop ((slot TensorSlot) (i i64) (sb !strbuf)) -> !strbuf !ffi
+    (if (fx>= i (tensorslot-nbytes slot))
+      sb
+      (let ((b (ffi-read-u8 (ptr slot) i)))
+        (hex-loop slot (fx+ i 1)
+                  (strbuf-push-byte! (strbuf-push-byte! sb (byte "0123456789abcdef" (fxshr b 4)))
+                                     (byte "0123456789abcdef" (fxand b 15)))))))
+
+  ;; The bytes of a tensor as lower case hex, in memory order.
+  (def- op-download ((src TensorSlot)) -> (pair sym any) !ffi
+    (if (fx> (tensorslot-nbytes src) (CORE-MAX-HEX-BYTES))
+      (bad-arg "DOWNLOAD_HEX tensor is larger than 8 MiB; use the blob transport")
+      (rt-ok (strbuf-to-str (hex-loop src 0 (strbuf-new (fx+ (fx* 2 (tensorslot-nbytes src)) 16)))))))
+
+  ;; Frees a host tensor. The table refuses a pinned one and a handle it does not hold.
+  (def- op-free ((sess CoreSession) (h i64)) -> (pair sym any) !ffi
+    (let ((r (host-slot sess h "FREE")))
+      (if (rt-ok? r)
+        (tensor-free! (coresession-table sess) h host-mem-free)
+        r)))
+
+  ;; The counters of the session table.
+  (def- stats-of ((sess CoreSession)) -> TensorStats !ffi
+    (let (((v TensorStats) (cdr (tensor-stats (coresession-table sess))))) v))
+
+  ;; STATS: how many tensors the session holds and has made, as space separated key=value pairs.
+  (def- op-stats ((sess CoreSession)) -> (pair sym any) !ffi
+    (let ((st (stats-of sess)))
+      (rt-ok (cat "live=" (str (tensorstats-live st)) " allocs=" (str (tensorstats-allocs st))
+                  " pinned=" (str (tensorstats-pinned st)) " device=" (coresession-device sess)))))
+
+  ;; MEM_STATS: exact tensor bytes, without pool rounding, plus the high water mark.
+  (def- op-mem-stats ((sess CoreSession)) -> (pair sym any) !ffi
+    (let ((st (stats-of sess)))
+      (rt-ok (cat "live=" (str (tensorstats-live st))
+                  " host_bytes=" (str (tensorstats-host-bytes st))
+                  " dev_bytes=" (str (tensorstats-dev-bytes st))
+                  " peak_bytes=" (str (tensorstats-peak-bytes st))))))
+
+  ;; SYNC. Host work is already done; a session on a device needs the driver, and this says so.
+  (def- op-sync ((sess CoreSession)) -> (pair sym any)
+    (if (equal (coresession-device sess) "cpu")
+      (rt-ok nil)
+      (bad-arg (cat "SYNC on " (coresession-device sess) " needs the device driver"))))
+
+  ;; Wire token verbs. Each one checks its arity, parses all of its tokens, and only then touches a tensor.
+
+  ;; The error for a verb with the wrong number of arguments, or nil when the count is right.
+  (def- arity-err ((verb str) (toks (list str)) (n i64)) -> (? (pair sym any))
+    (if (fx= (len toks) n)
+      nil
+      (parse-err (cat verb " takes " (str n) " arguments, got " (str (len toks))))))
+
+  ;; FILL, ZERO and ONES, which differ only in where the value comes from. raw is nil for FILL.
+  (def- tok-fill ((sess CoreSession) (verb str) (toks (list str)) (kind i64)) -> (pair sym any) !ffi
+    (let ((bad (arity-err verb toks (if (fx= kind 0) 3 2))))
+      (if (not (null bad))
+        bad
+        (let* ((dt (parse-dtype (car toks)))
+               (shape (parse-shape (cadr toks)))
+               (raw (cond
+                      ((not (rt-ok? dt)) dt)
+                      ((fx= kind 0) (parse-scalar (r-i64 dt) (nth 2 toks)))
+                      ((fx= kind 1) (rt-ok 0))
+                      (t (rt-ok (one-raw (r-i64 dt)))))))
+          (cond
+            ((not (rt-ok? dt)) dt)
+            ((not (rt-ok? shape)) shape)
+            ((not (rt-ok? raw)) raw)
+            (t (op-fill sess (r-i64 dt) (r-shape shape) (r-int raw))))))))
+
+  ;; ARANGE of a float dtype, whose ends are decimals.
+  (def- tok-arange-float ((sess CoreSession) (dt i64) (toks (list str))) -> (pair sym any) !ffi
+    (let ((a (parse-f64 (nth 1 toks) "ARANGE start"))
+          (b (parse-f64 (nth 2 toks) "ARANGE stop"))
+          (c (parse-f64 (nth 3 toks) "ARANGE step")))
+      (cond
+        ((not (rt-ok? a)) a)
+        ((not (rt-ok? b)) b)
+        ((not (rt-ok? c)) c)
+        (t (op-arange-float sess dt (r-f64 a) (r-f64 b) (r-f64 c))))))
+
+  ;; ARANGE of an integer dtype, whose ends stay exact integers all the way through.
+  (def- tok-arange-int ((sess CoreSession) (dt i64) (toks (list str))) -> (pair sym any) !ffi
+    (let ((a (parse-int (nth 1 toks) "ARANGE start"))
+          (b (parse-int (nth 2 toks) "ARANGE stop"))
+          (c (parse-int (nth 3 toks) "ARANGE step")))
+      (cond
+        ((not (rt-ok? a)) a)
+        ((not (rt-ok? b)) b)
+        ((not (rt-ok? c)) c)
+        (t (op-arange-int sess dt (r-int a) (r-int b) (r-int c))))))
+
+  ;; ARANGE, split by dtype so an integer range never passes through a float. The legacy
+  ;; two-token form ARANGE <dtype> <n> from alien-ml-rt means [0, n) with step 1.
+  (def- tok-arange ((sess CoreSession) (toks (list str))) -> (pair sym any) !ffi
+    (cond
+      ((fx= (len toks) 2)
+       (let ((dt (parse-dtype (car toks)))
+             (n (parse-int (cadr toks) "ARANGE stop")))
+         (cond
+           ((not (rt-ok? dt)) dt)
+           ((not (rt-ok? n)) n)
+           ((< (r-int n) 0) (bad-arg (cat "ARANGE count is negative " (cadr toks))))
+           ((float-dt? (r-i64 dt)) (op-arange-float sess (r-i64 dt) 0.0 (f64 (r-int n)) 1.0))
+           (t (op-arange-int sess (r-i64 dt) 0 (r-int n) 1)))))
+      (t (let ((bad (arity-err "ARANGE" toks 4)))
+           (if (not (null bad))
+             bad
+             (let ((dt (parse-dtype (car toks))))
+               (cond
+                 ((not (rt-ok? dt)) dt)
+                 ((float-dt? (r-i64 dt)) (tok-arange-float sess (r-i64 dt) toks))
+                 (t (tok-arange-int sess (r-i64 dt) toks)))))))))
+
+  ;; The host tensor a handle token names.
+  (def- tok-slot ((sess CoreSession) (tok str) (verb str)) -> (pair sym any) !ffi
+    (let ((h (parse-handle tok)))
+      (if (rt-ok? h) (host-slot sess (r-i64 h) verb) h)))
+
+  ;; COPY, TRANSPOSE_2D and DOWNLOAD_HEX: one tensor in, one answer out.
+  (def- tok-one ((sess CoreSession) (verb str) (toks (list str)) (kind i64)) -> (pair sym any) !ffi
+    (let ((bad (arity-err verb toks 1)))
+      (if (not (null bad))
+        bad
+        (let ((src (tok-slot sess (car toks) verb)))
+          (cond
+            ((not (rt-ok? src)) src)
+            ((fx= kind 0) (op-copy sess (r-slot src)))
+            ((fx= kind 1) (op-transpose sess (r-slot src)))
+            (t (op-download (r-slot src))))))))
+
+  ;; RESHAPE or CAST, which take a tensor and one more token.
+  (def- tok-reshape-cast ((sess CoreSession) (verb str) (toks (list str)) (cast bool)) -> (pair sym any) !ffi
+    (let ((bad (arity-err verb toks 2)))
+      (if (not (null bad))
+        bad
+        (let ((src (tok-slot sess (car toks) verb))
+              (shape (parse-shape (cadr toks)))
+              (dt (parse-dtype (cadr toks))))
+          (cond
+            ((not (rt-ok? src)) src)
+            ((and cast (not (rt-ok? dt))) dt)
+            ((and (not cast) (not (rt-ok? shape))) shape)
+            (cast (op-cast sess (r-slot src) (r-i64 dt)))
+            (t (op-reshape sess (r-slot src) (r-shape shape))))))))
+
+  ;; SLICE <h> <axis> <start> <end>.
+  (def- tok-slice ((sess CoreSession) (toks (list str))) -> (pair sym any) !ffi
+    (let ((bad (arity-err "SLICE" toks 4)))
+      (if (not (null bad))
+        bad
+        (let ((src (tok-slot sess (car toks) "SLICE"))
+              (axis (parse-i64 (nth 1 toks) "axis"))
+              (start (parse-i64 (nth 2 toks) "slice start"))
+              (end (parse-i64 (nth 3 toks) "slice end")))
+          (cond
+            ((not (rt-ok? src)) src)
+            ((not (rt-ok? axis)) axis)
+            ((not (rt-ok? start)) start)
+            ((not (rt-ok? end)) end)
+            (t (op-slice sess (r-slot src) (r-i64 axis) (r-i64 start) (r-i64 end))))))))
+
+  ;; Host tensors for a list of handle tokens, or the first error among them.
+  (def- tok-slots ((sess CoreSession) (toks (list str)) (verb str) (acc (list TensorSlot)))
+    -> (pair sym any) !ffi
+    (if (null toks)
+      (rt-ok (reverse acc))
+      (let ((r (tok-slot sess (car toks) verb)))
+        (if (rt-ok? r) (tok-slots sess (cdr toks) verb (cons (r-slot r) acc)) r))))
+
+  ;; CONCAT <axis> <h0> [h1 ...]. The source count is capped, because a request line is not a plan.
+  (def- tok-concat ((sess CoreSession) (toks (list str))) -> (pair sym any) !ffi
+    (cond
+      ((fx< (len toks) 2) (parse-err "CONCAT takes an axis and at least one tensor"))
+      ((fx> (len toks) 1025) (bad-arg "CONCAT takes at most 1024 tensors"))
+      (t (let ((axis (parse-i64 (car toks) "axis"))
+               (srcs (tok-slots sess (cdr toks) "CONCAT" nil)))
+           (cond
+             ((not (rt-ok? axis)) axis)
+             ((not (rt-ok? srcs)) srcs)
+             (t (op-concat sess (r-i64 axis) (let (((v (list TensorSlot)) (cdr srcs))) v))))))))
+
+  ;; UPLOAD_HEX <dtype> <shape> <hex>. The payload length is capped before a byte of it is decoded, and an
+  ;; empty tensor takes the token "-" because a wire token cannot be empty.
+  (def- tok-upload ((sess CoreSession) (toks (list str))) -> (pair sym any) !ffi
+    (let ((bad (arity-err "UPLOAD_HEX" toks 3)))
+      (if (not (null bad))
+        bad
+        (let* ((dt (parse-dtype (car toks)))
+               (shape (parse-shape (cadr toks)))
+               (hex (if (equal (nth 2 toks) "-") "" (nth 2 toks)))
+               (bytes (cond
+                        ((fx> (len hex) (fx* 2 (CORE-MAX-HEX-BYTES)))
+                         (bad-arg "UPLOAD_HEX payload is larger than 8 MiB"))
+                        ((not (fx= (fxand (len hex) 1) 0)) (parse-err "UPLOAD_HEX hex has an odd length"))
+                        (t (hex-bytes hex 0 nil)))))
+          (cond
+            ((not (rt-ok? dt)) dt)
+            ((not (rt-ok? shape)) shape)
+            ((not (rt-ok? bytes)) bytes)
+            (t (op-upload sess (r-i64 dt) (r-shape shape) (r-shape bytes))))))))
+
+  ;; FREE <h>.
+  (def- tok-free ((sess CoreSession) (toks (list str))) -> (pair sym any) !ffi
+    (let ((bad (arity-err "FREE" toks 1)))
+      (if (not (null bad))
+        bad
+        (let ((h (parse-handle (car toks))))
+          (if (rt-ok? h) (op-free sess (r-i64 h)) h)))))
+
+  ;; A session verb, which takes nothing and refuses anything it is given.
+  (def- tok-session ((sess CoreSession) (verb str) (toks (list str))) -> (pair sym any) !ffi
+    (let ((bad (arity-err verb toks 0)))
+      (cond
+        ((not (null bad)) bad)
+        ((equal verb "PING") (rt-ok "PONG"))
+        ((equal verb "DEVICE") (rt-ok (coresession-device sess)))
+        ((equal verb "SYNC") (op-sync sess))
+        ((equal verb "STATS") (op-stats sess))
+        (t (op-mem-stats sess)))))
+
+  ;; Runs one core verb on the wire tokens after its name: (ok . value) or (err . RtErr). An unknown name
+  ;; is ERR_PARSE per the wire design, so clients match malformed requests one way.
+  (def core-verb-run ((sess CoreSession) (verb str) (toks (list str))) -> (pair sym any) !ffi
+    (case verb
+      ("FILL" (tok-fill sess verb toks 0))
+      ("ZERO" (tok-fill sess verb toks 1))
+      ("ONES" (tok-fill sess verb toks 2))
+      ("ARANGE" (tok-arange sess toks))
+      ("COPY" (tok-one sess verb toks 0))
+      ("TRANSPOSE_2D" (tok-one sess verb toks 1))
+      ("DOWNLOAD_HEX" (tok-one sess verb toks 2))
+      ("RESHAPE" (tok-reshape-cast sess verb toks nil))
+      ("CAST" (tok-reshape-cast sess verb toks t))
+      ("SLICE" (tok-slice sess toks))
+      ("CONCAT" (tok-concat sess toks))
+      ("UPLOAD_HEX" (tok-upload sess toks))
+      ("FREE" (tok-free sess toks))
+      (("STATS" "MEM_STATS" "DEVICE" "SYNC" "PING") (tok-session sess verb toks))
+      (else (parse-err (cat "unknown core verb " verb)))))
+
+  ;; Registry adapters. A VerbArgs is already parsed, but it is not already trusted: arities, ranks, limbs
+  ;; and bytes are checked here, and every slot is looked up again by handle in the session table.
+
+  ;; The error for a VerbArgs that does not match the encoding in the header.
+  (def- reg-bad ((verb str)) -> (pair sym any)
+    (bad-arg (cat verb " arguments do not match the core verb encoding")))
+
+  ;; True when the tensor and float parts of an argument are empty.
+  (def- reg-ints-only? ((args VerbArgs)) -> bool
+    (and (null (verbargs-tensors args)) (null (verbargs-floats args))))
+
+  ;; Shape at the head of ints, as (ok . (shape . rest)). The rank is checked before any dimension is read.
+  (def- reg-shape ((verb str) (ints (list i64))) -> (pair sym any)
+    (cond
+      ((null ints) (reg-bad verb))
+      ((or (fx< (car ints) 0) (fx> (car ints) (TENSOR-MAX-RANK)) (fx< (len ints) (fx+ 1 (car ints))))
+       (reg-bad verb))
+      (t (rt-ok (cons (take-i64 (cdr ints) (car ints)) (drop-i64 (cdr ints) (car ints)))))))
+
+  ;; Shape part of a decoded reg-shape result.
+  (def- reg-shape-of ((r (pair sym any))) -> (list i64)
+    (let (((v (list i64)) (car (cdr r)))) v))
+
+  ;; Remaining ints of a decoded reg-shape result.
+  (def- reg-rest-of ((r (pair sym any))) -> (list i64)
+    (let (((v (list i64)) (cdr (cdr r)))) v))
+
+  ;; True for an unsigned 32-bit limb.
+  (def- limb? ((v i64)) -> bool
+    (and (fx>= v 0) (fx<= v 4294967295)))
+
+  ;; Exact 64-bit value of a low and high limb pair.
+  (def- limbs-int ((lo i64) (hi i64)) -> int
+    (u64-or lo (u64-shl hi 32)))
+
+  ;; Two's complement reading of a 64-bit value.
+  (def- signed64 ((v int)) -> int
+    (if (>= v 9223372036854775808) (- v 18446744073709551616) v))
+
+  ;; FILL, ZERO and ONES from ints (dtype rank dims... [lo hi]). The limbs hold raw element bits, so a
+  ;; u64 above the fixnum range and an exact f64 constant both survive the trip.
+  (def- reg-fill ((sess CoreSession) (verb str) (kind i64) (args VerbArgs)) -> (pair sym any) !ffi
+    (let* ((ints (verbargs-ints args))
+           (shape (reg-shape verb (cdr ints))))
+      (cond
+        ((or (not (reg-ints-only? args)) (null ints) (not (dtype-ok? (car ints)))) (reg-bad verb))
+        ((not (rt-ok? shape)) shape)
+        ((fx= kind 0)
+         (let ((rest (reg-rest-of shape)))
+           (if (and (fx= (len rest) 2) (limb? (car rest)) (limb? (cadr rest))
+                    (< (limbs-int (car rest) (cadr rest)) (pow2 (dt-bits (car ints))))
+                    (or (not (fx= (car ints) (DT-BOOL))) (<= (limbs-int (car rest) (cadr rest)) 1)))
+             (op-fill sess (car ints) (reg-shape-of shape) (limbs-int (car rest) (cadr rest)))
+             (reg-bad verb))))
+        ((not (null (reg-rest-of shape))) (reg-bad verb))
+        (t (op-fill sess (car ints) (reg-shape-of shape) (if (fx= kind 1) 0 (one-raw (car ints))))))))
+
+  ;; ARANGE from floats for a float dtype, or from three limb pairs for an integer one. The ends of an
+  ;; unsigned range read as u64 and its step as i64, which is the only reading that covers both.
+  (def- reg-arange ((sess CoreSession) (args VerbArgs)) -> (pair sym any) !ffi
+    (let ((ints (verbargs-ints args))
+          (floats (verbargs-floats args)))
+      (cond
+        ((or (not (null (verbargs-tensors args))) (null ints) (not (dtype-ok? (car ints))))
+         (reg-bad "ARANGE"))
+        ((float-dt? (car ints))
+         (if (and (fx= (len ints) 1) (fx= (len floats) 3))
+           (op-arange-float sess (car ints) (car floats) (cadr floats) (nth 2 floats))
+           (reg-bad "ARANGE")))
+        ((not (and (null floats) (fx= (len ints) 7) (limbs-ok? (cdr ints)))) (reg-bad "ARANGE"))
+        (t (let* ((unsigned (or (fx= (car ints) (DT-U32)) (fx= (car ints) (DT-U64))
+                                (fx= (car ints) (DT-BOOL)) (fx= (car ints) (DT-U8))))
+                  (a (limbs-int (nth 1 ints) (nth 2 ints)))
+                  (b (limbs-int (nth 3 ints) (nth 4 ints))))
+             (op-arange-int sess (car ints) (if unsigned a (signed64 a)) (if unsigned b (signed64 b))
+                            (signed64 (limbs-int (nth 5 ints) (nth 6 ints)))))))))
+
+  ;; True when every value is a limb.
+  (def- limbs-ok? ((xs (list i64))) -> bool
+    (or (null xs) (and (limb? (car xs)) (limbs-ok? (cdr xs)))))
+
+  ;; The live host tensor behind one slot of a VerbArgs. Only its handle is read, never its pointer.
+  (def- reg-slot ((sess CoreSession) (slot TensorSlot) (verb str)) -> (pair sym any) !ffi
+    (host-slot sess (tensorslot-handle slot) verb))
+
+  ;; Live host tensors for a list of slots, or the first error among them.
+  (def- reg-slots ((sess CoreSession) (slots (list TensorSlot)) (verb str) (acc (list TensorSlot)))
+    -> (pair sym any) !ffi
+    (if (null slots)
+      (rt-ok (reverse acc))
+      (let ((r (reg-slot sess (car slots) verb)))
+        (if (rt-ok? r) (reg-slots sess (cdr slots) verb (cons (r-slot r) acc)) r))))
+
+  ;; COPY, TRANSPOSE_2D, DOWNLOAD_HEX and FREE from one tensor and nothing else.
+  (def- reg-one ((sess CoreSession) (verb str) (kind i64) (args VerbArgs)) -> (pair sym any) !ffi
+    (let ((ts (verbargs-tensors args)))
+      (if (not (and (fx= (len ts) 1) (null (verbargs-ints args)) (null (verbargs-floats args))))
+        (reg-bad verb)
+        (let ((src (reg-slot sess (car ts) verb)))
+          (cond
+            ((not (rt-ok? src)) src)
+            ((fx= kind 0) (op-copy sess (r-slot src)))
+            ((fx= kind 1) (op-transpose sess (r-slot src)))
+            ((fx= kind 2) (op-download (r-slot src)))
+            (t (op-free sess (tensorslot-handle (r-slot src)))))))))
+
+  ;; RESHAPE from a shape in ints, or CAST from a dtype code there.
+  (def- reg-reshape-cast ((sess CoreSession) (verb str) (cast bool) (args VerbArgs)) -> (pair sym any) !ffi
+    (let ((ts (verbargs-tensors args))
+          (ints (verbargs-ints args))
+          (shape (reg-shape verb (verbargs-ints args))))
+      (cond
+        ((not (and (fx= (len ts) 1) (null (verbargs-floats args)))) (reg-bad verb))
+        ((and cast (not (fx= (len ints) 1))) (reg-bad verb))
+        ((and (not cast) (or (not (rt-ok? shape)) (not (null (reg-rest-of shape))))) (reg-bad verb))
+        (t (let ((src (reg-slot sess (car ts) verb)))
+             (cond
+               ((not (rt-ok? src)) src)
+               (cast (op-cast sess (r-slot src) (car ints)))
+               (t (op-reshape sess (r-slot src) (reg-shape-of shape)))))))))
+
+  ;; SLICE from one tensor and ints (axis start end).
+  (def- reg-slice ((sess CoreSession) (args VerbArgs)) -> (pair sym any) !ffi
+    (let ((ts (verbargs-tensors args))
+          (ints (verbargs-ints args)))
+      (if (not (and (fx= (len ts) 1) (fx= (len ints) 3) (null (verbargs-floats args))))
+        (reg-bad "SLICE")
+        (let ((src (reg-slot sess (car ts) "SLICE")))
+          (if (rt-ok? src)
+            (op-slice sess (r-slot src) (car ints) (cadr ints) (nth 2 ints))
+            src)))))
+
+  ;; CONCAT from its sources and ints (axis).
+  (def- reg-concat ((sess CoreSession) (args VerbArgs)) -> (pair sym any) !ffi
+    (let ((ts (verbargs-tensors args))
+          (ints (verbargs-ints args)))
+      (cond
+        ((not (and (fx= (len ints) 1) (null (verbargs-floats args)) (fx>= (len ts) 1))) (reg-bad "CONCAT"))
+        ((fx> (len ts) 1024) (bad-arg "CONCAT takes at most 1024 tensors"))
+        (t (let ((srcs (reg-slots sess ts "CONCAT" nil)))
+             (if (rt-ok? srcs)
+               (op-concat sess (car ints) (let (((v (list TensorSlot)) (cdr srcs))) v))
+               srcs))))))
+
+  ;; UPLOAD_HEX from ints (dtype rank dims... bytes...), one byte per int. A VerbArgs has no string part,
+  ;; so the transport decodes the hex and this checks the bytes and their count.
+  (def- reg-upload ((sess CoreSession) (args VerbArgs)) -> (pair sym any) !ffi
+    (let* ((ints (verbargs-ints args))
+           (shape (reg-shape "UPLOAD_HEX" (cdr ints))))
+      (cond
+        ((or (not (reg-ints-only? args)) (null ints) (not (dtype-ok? (car ints)))) (reg-bad "UPLOAD_HEX"))
+        ((not (rt-ok? shape)) shape)
+        (t (op-upload sess (car ints) (reg-shape-of shape) (reg-rest-of shape))))))
+
+  ;; A session verb from an empty VerbArgs.
+  (def- reg-session ((sess CoreSession) (verb str) (args VerbArgs)) -> (pair sym any) !ffi
+    (if (and (null (verbargs-tensors args)) (null (verbargs-ints args)) (null (verbargs-floats args)))
+      (tok-session sess verb nil)
+      (reg-bad verb)))
+
+  ;; Registration and static dispatch
+
+  ;; Every core verb with its tag, in the order the header documents them. Registration and the match arms
+  ;; of core-tag-dispatch! both come from this list, so a tag cannot drift away from its handler. The core
+  ;; family owns 1001..1020; 1002 and 1007 stay free for the verbs that join it next.
+  (def- core-verb-rows () -> (list (pair str i64))
+    '(("FILL" . 1008) ("ARANGE" . 1009) ("ZERO" . 1010) ("ONES" . 1011) ("COPY" . 1012)
+      ("RESHAPE" . 1013) ("CAST" . 1014) ("SLICE" . 1015) ("CONCAT" . 1016) ("TRANSPOSE_2D" . 1017)
+      ("UPLOAD_HEX" . 1018) ("DOWNLOAD_HEX" . 1019) ("FREE" . 1005) ("STATS" . 1003)
+      ("MEM_STATS" . 1004) ("DEVICE" . 1020) ("SYNC" . 1006) ("PING" . 1001)))
+
+  ;; Tag of verb name in rows, at compile time.
+  (def- core-row-tag (name rows)
+    (cond ((null rows) (error (cat "core-verb-rows has no verb " name)))
+          ((equal (car (car rows)) name) (cdr (car rows)))
+          (t (core-row-tag name (cdr rows)))))
+
+  ;; Match arms with each verb name replaced by its tag, at compile time.
+  (def- core-tag-arms (arms)
+    (if (null arms)
+      nil
+      (let ((arm (car arms)))
+        (cons (if (stringp (car arm)) (cons (core-row-tag (car arm) (core-verb-rows)) (cdr arm)) arm)
+              (core-tag-arms (cdr arms))))))
+
+  ;; (match tag ...) with core verb names as patterns. A name that is not a core verb is a compile error.
+  (defmacro core-match-tag (tag &rest arms)
+    `(match ,tag ,@(core-tag-arms arms)))
+
+  ;; Registers the tag of all 18 core verbs into reg: (ok . registry), or the registration error with reg
+  ;; unchanged. No session belongs here, because a tag captures nothing; dispatch takes the session.
+  (def register-core-tensor-verbs! ((reg VerbRegistry)) -> (pair sym any)
+    (verb-tags-register! reg (core-verb-rows)))
+
+  ;; Runs the core verb of a tag in sess, naming every handler directly. A tag of another family, or of no
+  ;; verb at all, is ERR_UNKNOWN_VERB rather than a handler this module guessed at.
+  (def core-tag-dispatch! ((sess CoreSession) (tag i64) (args VerbArgs)) -> (pair sym any) !ffi
+    (core-match-tag tag
+      ("FILL" (reg-fill sess "FILL" 0 args))
+      ("ARANGE" (reg-arange sess args))
+      ("ZERO" (reg-fill sess "ZERO" 1 args))
+      ("ONES" (reg-fill sess "ONES" 2 args))
+      ("COPY" (reg-one sess "COPY" 0 args))
+      ("RESHAPE" (reg-reshape-cast sess "RESHAPE" nil args))
+      ("CAST" (reg-reshape-cast sess "CAST" t args))
+      ("SLICE" (reg-slice sess args))
+      ("CONCAT" (reg-concat sess args))
+      ("TRANSPOSE_2D" (reg-one sess "TRANSPOSE_2D" 1 args))
+      ("UPLOAD_HEX" (reg-upload sess args))
+      ("DOWNLOAD_HEX" (reg-one sess "DOWNLOAD_HEX" 2 args))
+      ("FREE" (reg-one sess "FREE" 3 args))
+      ("STATS" (reg-session sess "STATS" args))
+      ("MEM_STATS" (reg-session sess "MEM_STATS" args))
+      ("DEVICE" (reg-session sess "DEVICE" args))
+      ("SYNC" (reg-session sess "SYNC" args))
+      ("PING" (reg-session sess "PING" args))
+      (_ (rt-err (ERR-UNKNOWN-VERB) (cat "unknown core verb tag " (str tag))))))
+
+  ;; Looks verb up by its exact full name in reg and runs it in sess. A name the registry does not hold is
+  ;; ERR_UNKNOWN_VERB, and so is a registered verb of another family, whose tag this match does not name.
+  (def core-verb-dispatch! ((sess CoreSession) (reg VerbRegistry) (verb str) (args VerbArgs))
+      -> (pair sym any) !ffi
+    (let ((tag (verb-tag-lookup reg verb)))
+      (if (null tag)
+        (rt-err (ERR-UNKNOWN-VERB) (cat "unknown verb " verb))
+        (core-tag-dispatch! sess tag args)))))

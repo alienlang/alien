@@ -1,0 +1,855 @@
+;;; tests/ml/rt_aln/wire/p1_elem_verbs_test.aln -- Native test of the pure Alien elementwise, reduction, norm and matmul verbs.
+;;; Every call travels the real path a transport will take: core.tensor_table allocates the tensors,
+;;; wire.verb_registry gives the integer tag of a name, and wire.elem_verbs dispatches that tag through a
+;;; static match. The expected numbers were computed
+;;; independently of this code, from the definitions of the operations, so agreement means parity and
+;;; not merely that the kernels repeat themselves. Exits 0 only when every check passes.
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --link-exe /tmp/p1_elem_verbs \
+;;;          --link-lib dl --link-lib pthread --link-lib m --file tests/ml/rt_aln/wire/p1_elem_verbs_test.aln
+
+(import core.error :as e)
+(import core.mem_pool :as mp)
+(import core.tensor_table :as tt)
+(import wire.verb_registry :as vr)
+(import wire.elem_verbs :as ev)
+
+;;; Harness
+
+;; Test state: counters in C memory, the tensor table every tensor comes from, and the registry.
+(struct Ctx (c i64) (tbl tt/TensorTable) (reg vr/VerbRegistry))
+
+;; Counts a check and prints it when it failed.
+(def- chk ((x Ctx) (ok bool) (label str)) -> nil (!io !ffi)
+  (let ((off (if ok 0 8)))
+    (ffi-write-i64 (ctx-c x) off (fx+ (ffi-read-i64-fx (ctx-c x) off) 1))
+    (if ok nil (print (cat "[FAIL] " label)))))
+
+;; Positive infinity.
+(def- inf () -> f64 (f64/ 1.0 0.0))
+
+;; A quiet NaN.
+(def- nan () -> f64 (f64/ 0.0 0.0))
+
+;; f64 dtype code, short because most of the test uses it.
+(def- F64 () -> i64 (tt/DT-F64))
+
+;; f32 dtype code.
+(def- F32 () -> i64 (tt/DT-F32))
+
+;; Allocates a zeroed host tensor and returns its slot, the way a transport would hand it to a verb.
+(def- alloc-t ((x Ctx) (dt i64) (shape (list i64))) -> tt/TensorSlot !ffi
+  (let ((h (e/rt-val (tt/tensor-alloc! (ctx-tbl x) dt shape nil mp/host-mem-alloc))))
+    (e/rt-val (tt/tensor-get (ctx-tbl x) h))))
+
+;; Writes floating point values into a slot, narrowing for f32.
+(def- fill-f! ((s tt/TensorSlot) (vs (list f64)) (i i64)) -> nil !ffi
+  (if (null vs)
+    nil
+    (progn
+      (if (fx= (tt/tensorslot-dtype s) (F32))
+        (ffi-write-f32 (tt/tensorslot-host-ptr s) (fx* i 4) (car vs))
+        (ffi-write-f64 (tt/tensorslot-host-ptr s) (fx* i 8) (car vs)))
+      (fill-f! s (cdr vs) (fx+ i 1)))))
+
+;; A floating point tensor holding vs.
+(def- mk-f ((x Ctx) (dt i64) (shape (list i64)) (vs (list f64))) -> tt/TensorSlot !ffi
+  (let ((s (alloc-t x dt shape)))
+    (fill-f! s vs 0)
+    s))
+
+;; Writes exact integers into an i32 or i64 slot.
+(def- fill-i! ((s tt/TensorSlot) (vs (list int)) (i i64)) -> nil !ffi
+  (if (null vs)
+    nil
+    (progn
+      (if (fx= (tt/tensorslot-dtype s) (tt/DT-I32))
+        (ffi-write-i32 (tt/tensorslot-host-ptr s) (fx* i 4) (car vs))
+        (ffi-write-i64 (tt/tensorslot-host-ptr s) (fx* i 8) (car vs)))
+      (fill-i! s (cdr vs) (fx+ i 1)))))
+
+;; An integer tensor holding vs.
+(def- mk-i ((x Ctx) (dt i64) (shape (list i64)) (vs (list int))) -> tt/TensorSlot !ffi
+  (let ((s (alloc-t x dt shape)))
+    (fill-i! s vs 0)
+    s))
+
+;; Writes bytes into a bool slot.
+(def- fill-b! ((s tt/TensorSlot) (vs (list i64)) (i i64)) -> nil !ffi
+  (if (null vs)
+    nil
+    (progn (ffi-write-u8 (tt/tensorslot-host-ptr s) i (car vs)) (fill-b! s (cdr vs) (fx+ i 1)))))
+
+;; A bool tensor holding vs.
+(def- mk-b ((x Ctx) (shape (list i64)) (vs (list i64))) -> tt/TensorSlot !ffi
+  (let ((s (alloc-t x (tt/DT-BOOL) shape)))
+    (fill-b! s vs 0)
+    s))
+
+;; Element i of a floating point slot.
+(def- at-f ((s tt/TensorSlot) (i i64)) -> f64 !ffi
+  (if (fx= (tt/tensorslot-dtype s) (F32))
+    (ffi-read-f32 (tt/tensorslot-host-ptr s) (fx* i 4))
+    (ffi-read-f64 (tt/tensorslot-host-ptr s) (fx* i 8))))
+
+;; Element i of an integer slot, exact so that INT64_MIN can be compared.
+(def- at-i ((s tt/TensorSlot) (i i64)) -> int !ffi
+  (if (fx= (tt/tensorslot-dtype s) (tt/DT-I32))
+    (ffi-read-i32 (tt/tensorslot-host-ptr s) (fx* i 4))
+    (ffi-read-i64 (tt/tensorslot-host-ptr s) (fx* i 8))))
+
+;; Every element of a floating point slot, for a failure message.
+(def- all-f ((s tt/TensorSlot) (i i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i (tt/tensorslot-numel s)) (reverse acc) (all-f s (fx+ i 1) (cons (at-f s i) acc))))
+
+;; Every element of an integer slot, for a failure message.
+(def- all-i ((s tt/TensorSlot) (i i64) (acc (list int))) -> (list int) !ffi
+  (if (fx>= i (tt/tensorslot-numel s)) (reverse acc) (all-i s (fx+ i 1) (cons (at-i s i) acc))))
+
+;; Absolute value, without leaning on the code under test.
+(def- fabs ((v f64)) -> f64
+  (if (f64< v 0.0) (f64- 0.0 v) v))
+
+;; True when a value matches its expectation. NaN matches only NaN, an infinity has to be exact, and a
+;; zero has to carry the right sign, because tolerance would wave all three through.
+(def- close? ((got f64) (want f64) (tol f64)) -> bool
+  (cond
+    ((not (f64= want want)) (not (f64= got got)))
+    ((f64= (fabs want) (inf)) (f64= got want))
+    ((f64= want 0.0) (and (f64= got 0.0) (f64= (f64/ 1.0 got) (f64/ 1.0 want))))
+    (t (f64< (fabs (f64- got want)) (f64+ tol (f64* tol (fabs want)))))))
+
+;; True when every element matches, and the counts agree.
+(def- close-all? ((s tt/TensorSlot) (vs (list f64)) (i i64) (tol f64)) -> bool !ffi
+  (cond
+    ((null vs) (fx= i (tt/tensorslot-numel s)))
+    ((fx>= i (tt/tensorslot-numel s)) nil)
+    ((close? (at-f s i) (car vs) tol) (close-all? s (cdr vs) (fx+ i 1) tol))
+    (t nil)))
+
+;; Runs a verb by its exact name, through its tag and the static match.
+(def- run ((x Ctx) (verb str) (ts (list tt/TensorSlot)) (ints (list i64)) (floats (list f64)))
+    -> (pair sym any) !ffi
+  (ev/elem-verb-dispatch! (ctx-reg x) verb (vr/make-verbargs ts ints floats)))
+
+;; Checks a floating point call: it succeeded, it reported the element count, and the values match.
+(def- expect-f ((x Ctx) (label str) (r (pair sym any)) (s tt/TensorSlot) (vs (list f64)) (tol f64)) -> nil (!io !ffi)
+  (chk x (and (e/rt-ok? r) (= (cdr r) (tt/tensorslot-numel s)) (close-all? s vs 0 tol))
+       (cat label " result=" (str r) " got=" (str (all-f s 0 nil)) " want=" (str vs))))
+
+;; Checks a unary verb on one value to a relative tolerance alone, for results so small that the absolute part of
+;; close? would accept a zero.
+(def- expect-tiny ((x Ctx) (verb str) (v f64) (want f64)) -> nil (!io !ffi)
+  (let* ((o (alloc-t x (F64) (list 1)))
+         (r (run x verb (list o (mk-f x (F64) (list 1) (list v))) nil nil))
+         (got (at-f o 0)))
+    (chk x (and (e/rt-ok? r) (f64< (fabs (f64- (f64/ got want) 1.0)) 1.0e-12))
+         (cat verb " of " (str v) " got=" (str got) " want=" (str want)))))
+
+;; Checks an integer call the same way, with exact equality.
+(def- expect-i ((x Ctx) (label str) (r (pair sym any)) (s tt/TensorSlot) (vs (list int))) -> nil (!io !ffi)
+  (chk x (and (e/rt-ok? r) (= (cdr r) (tt/tensorslot-numel s)) (equal (all-i s 0 nil) vs))
+       (cat label " result=" (str r) " got=" (str (all-i s 0 nil)) " want=" (str vs))))
+
+;; Checks that a call failed with one wire code.
+(def- expect-err ((x Ctx) (label str) (r (pair sym any)) (code str)) -> nil (!io !ffi)
+  (chk x (and (not (e/rt-ok? r)) (equal (e/rt-err-code r) code))
+       (cat label " result=" (str r) " want " code)))
+
+;; Checks that a call failed with ERR_SHAPE because two dimensions do not broadcast.
+(def- expect-no-broadcast ((x Ctx) (label str) (r (pair sym any))) -> nil (!io !ffi)
+  (chk x (and (equal (e/rt-err-code r) "ERR_SHAPE") (fx>= (string-find (e/rt-err-msg r) "cannot broadcast" 0) 0))
+       (cat label " result=" (str r) " want a broadcast error")))
+
+;;; Registry
+
+;; The tags of names, in order.
+(def- tags-of ((reg vr/VerbRegistry) (names (list str))) -> (list (? i64))
+  (if (null names) nil (cons (vr/verb-tag-lookup reg (car names)) (tags-of reg (cdr names)))))
+
+;; The registry holds exactly the documented verbs, refuses a second registration, and says so clearly
+;; when a name means nothing to it.
+(def- test-registry ((x Ctx)) -> nil (!io !ffi)
+  (chk x (equal (vr/verb-names (ctx-reg x))
+                (list "ABS" "ADD" "ARGMAX" "DIV" "EXP" "GELU" "LAYERNORM" "LOG" "MATMUL" "MAX" "MEAN" "MIN" "MUL"
+                      "NEG" "REDUCE_MAX" "REDUCE_MIN" "RELU" "RMSNORM" "RSQRT" "SIGMOID" "SILU" "SOFTMAX" "SQRT"
+                      "SUB" "SUM" "TANH" "WHERE"))
+       "the registered surface")
+  (expect-err x "unknown verb" (run x "CONV2D" nil nil nil) "ERR_UNKNOWN_VERB")
+  (expect-err x "registering the family twice" (ev/register-elem-verbs! (ctx-reg x)) "ERR_INVALID_ARG")
+  (expect-err x "malformed verb name"
+              (vr/verb-tag-register! (vr/verb-registry-new) "add" 9999)
+              "ERR_INVALID_ARG")
+  (chk x (equal (tags-of (ctx-reg x)
+                  (list "ADD" "MATMUL" "SOFTMAX" "SUB" "MUL" "DIV" "MAX" "MIN" "WHERE" "NEG" "ABS" "RELU" "GELU" "SILU"
+                        "SIGMOID" "TANH" "EXP" "LOG" "SQRT" "RSQRT" "SUM" "MEAN" "REDUCE_MAX" "REDUCE_MIN" "ARGMAX"
+                        "LAYERNORM" "RMSNORM"))
+                (list 2001 2002 2003 2004 2005 2006 2007 2008 2009 2010 2011 2012 2013 2014 2015 2016 2017 2018 2019
+                      2020 2021 2022 2023 2024 2025 2026 2027))
+       "every elementwise verb keeps its tag")
+  (chk x (null (vr/verb-tag-lookup (ctx-reg x) "AD")) "a prefix of a verb means nothing")
+  (chk x (null (vr/verb-tag-lookup (ctx-reg x) "ADDX")) "a name extending a verb means nothing")
+  (expect-err x "no prefix dispatch" (run x "ADDX" nil nil nil) "ERR_UNKNOWN_VERB")
+  (expect-err x "a duplicate name" (vr/verb-tag-register! (ctx-reg x) "ADD" 9999) "ERR_INVALID_ARG")
+  (expect-err x "a duplicate tag" (vr/verb-tag-register! (ctx-reg x) "PLUS" 2001) "ERR_INVALID_ARG")
+  (expect-err x "a tag that is not positive" (vr/verb-tag-register! (ctx-reg x) "PLUS" -1) "ERR_INVALID_ARG")
+  (expect-err x "a tag of no verb"
+              (ev/elem-tag-dispatch! 9999 (vr/make-verbargs nil nil nil)) "ERR_UNKNOWN_VERB")
+  (expect-err x "a core tag" (ev/elem-tag-dispatch! 1001 (vr/make-verbargs nil nil nil)) "ERR_UNKNOWN_VERB")
+  (expect-err x "dispatch by tag alone reaches the handler"
+              (ev/elem-tag-dispatch! 2001 (vr/make-verbargs nil nil nil)) "ERR_INVALID_ARG")
+  (let ((blocked (e/rt-val (vr/verb-tag-register! (vr/verb-registry-new) "FOREIGN" 2001))))
+    (expect-err x "a family whose tag another verb owns registers nothing"
+                (ev/register-elem-verbs! blocked) "ERR_INVALID_ARG")
+    (chk x (equal (vr/verb-names blocked) (list "FOREIGN")) "the blocked registry kept only its own verb"))
+  (chk x (fx= (len (vr/verb-names (ctx-reg x))) 27) "a failed registration changed nothing"))
+
+;;; Binary elementwise
+
+;; The six arithmetic verbs on identical shapes, in f64 and f32.
+(def- test-binary-float ((x Ctx)) -> nil (!io !ffi)
+  (let ((a (mk-f x (F64) (list 2 3) (list 1.0 2.0 3.0 4.0 -5.0 0.5)))
+        (b (mk-f x (F64) (list 2 3) (list 10.0 0.5 -3.0 8.0 2.0 0.25))))
+    (let ((o (alloc-t x (F64) (list 2 3))))
+      (expect-f x "ADD" (run x "ADD" (list o a b) nil nil) o (list 11.0 2.5 0.0 12.0 -3.0 0.75) 1.0e-12))
+    (let ((o (alloc-t x (F64) (list 2 3))))
+      (expect-f x "SUB" (run x "SUB" (list o a b) nil nil) o (list -9.0 1.5 6.0 -4.0 -7.0 0.25) 1.0e-12))
+    (let ((o (alloc-t x (F64) (list 2 3))))
+      (expect-f x "MUL" (run x "MUL" (list o a b) nil nil) o (list 10.0 1.0 -9.0 32.0 -10.0 0.125) 1.0e-12))
+    (let ((o (alloc-t x (F64) (list 2 3))))
+      (expect-f x "DIV" (run x "DIV" (list o a b) nil nil) o (list 0.1 4.0 -1.0 0.5 -2.5 2.0) 1.0e-12))
+    (let ((o (alloc-t x (F64) (list 2 3))))
+      (expect-f x "MAX" (run x "MAX" (list o a b) nil nil) o (list 10.0 2.0 3.0 8.0 2.0 0.5) 1.0e-12))
+    (let ((o (alloc-t x (F64) (list 2 3))))
+      (expect-f x "MIN" (run x "MIN" (list o a b) nil nil) o (list 1.0 0.5 -3.0 4.0 -5.0 0.25) 1.0e-12)))
+  (let ((a (mk-f x (F32) (list 4) (list 1.5 -2.0 0.25 100.0)))
+        (b (mk-f x (F32) (list 4) (list 0.5 2.0 8.0 0.01)))
+        (o (alloc-t x (F32) (list 4))))
+    (expect-f x "ADD f32" (run x "ADD" (list o a b) nil nil) o (list 2.0 0.0 8.25 100.01) 1.0e-6))
+  (let ((a (mk-f x (F32) (list 3) (list 1.5 -2.0 0.25)))
+        (b (mk-f x (F32) (list 3) (list 4.0 0.5 -8.0)))
+        (o (alloc-t x (F32) (list 3))))
+    (expect-f x "MUL f32" (run x "MUL" (list o a b) nil nil) o (list 6.0 -1.0 -2.0) 1.0e-6)))
+
+;; Broadcasting from the right, through a 1 dimension, and from a scalar. The bias case in the middle
+;; is the one a real network hits on every layer.
+(def- test-broadcast ((x Ctx)) -> nil (!io !ffi)
+  (let ((a (mk-f x (F64) (list 3 1) (list 1.0 2.0 3.0)))
+        (b (mk-f x (F64) (list 1 4) (list 10.0 20.0 30.0 40.0)))
+        (o (alloc-t x (F64) (list 3 4))))
+    (expect-f x "column against row" (run x "ADD" (list o a b) nil nil) o
+              (list 11.0 21.0 31.0 41.0 12.0 22.0 32.0 42.0 13.0 23.0 33.0 43.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 2 3) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+        (b (mk-f x (F64) (list 3) (list 0.5 -1.0 2.0)))
+        (o (alloc-t x (F64) (list 2 3))))
+    (expect-f x "bias row" (run x "ADD" (list o a b) nil nil) o (list 1.5 1.0 5.0 4.5 4.0 8.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 2 1 3) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+        (b (mk-f x (F64) (list 2 1) (list 10.0 100.0)))
+        (o (alloc-t x (F64) (list 2 2 3))))
+    (expect-f x "rank 3 against rank 2" (run x "ADD" (list o a b) nil nil) o
+              (list 11.0 12.0 13.0 101.0 102.0 103.0 14.0 15.0 16.0 104.0 105.0 106.0) 1.0e-12))
+  (let ((a (mk-f x (F64) nil (list 7.0)))
+        (b (mk-f x (F64) (list 3) (list 1.0 2.0 3.0)))
+        (o (alloc-t x (F64) (list 3))))
+    (expect-f x "scalar" (run x "MUL" (list o a b) nil nil) o (list 7.0 14.0 21.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 0 3) nil))
+        (b (mk-f x (F64) (list 3) (list 1.0 2.0 3.0)))
+        (o (alloc-t x (F64) (list 0 3))))
+    (expect-f x "empty broadcast" (run x "ADD" (list o a b) nil nil) o nil 1.0e-12))
+  (let ((a (mk-f x (F64) (list 3) (list 1.0 2.0 3.0)))
+        (b (mk-f x (F64) (list 3) (list 4.0 5.0 6.0))))
+    (expect-f x "in place" (run x "ADD" (list a a b) nil nil) a (list 5.0 7.0 9.0) 1.0e-12)))
+
+;; NaN, infinities and signed zeros. MAX and MIN have to agree whichever way round the caller puts the
+;; arguments, which a plain comparison would not.
+(def- test-binary-edges ((x Ctx)) -> nil (!io !ffi)
+  (let ((a (mk-f x (F64) (list 6) (list 1.0 -1.0 0.0 1.0 0.0 (inf))))
+        (b (mk-f x (F64) (list 6) (list 0.0 0.0 0.0 -0.0 5.0 (inf))))
+        (o (alloc-t x (F64) (list 6))))
+    (expect-f x "DIV by zero is IEEE" (run x "DIV" (list o a b) nil nil) o
+              (list (inf) (f64- 0.0 (inf)) (nan) (f64- 0.0 (inf)) 0.0 (nan)) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 5) (list (nan) 1.0 0.0 -0.0 (inf))))
+        (b (mk-f x (F64) (list 5) (list 2.0 (nan) -0.0 0.0 3.0)))
+        (o (alloc-t x (F64) (list 5))))
+    (expect-f x "MAX keeps NaN and +0" (run x "MAX" (list o a b) nil nil) o
+              (list (nan) (nan) 0.0 0.0 (inf)) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 5) (list (nan) 1.0 0.0 -0.0 (f64- 0.0 (inf)))))
+        (b (mk-f x (F64) (list 5) (list 2.0 (nan) -0.0 0.0 3.0)))
+        (o (alloc-t x (F64) (list 5))))
+    (expect-f x "MIN keeps NaN and -0" (run x "MIN" (list o a b) nil nil) o
+              (list (nan) (nan) -0.0 -0.0 (f64- 0.0 (inf))) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 3) (list -0.0 (inf) (nan))))
+        (b (mk-f x (F64) (list 3) (list -0.0 (f64- 0.0 (inf)) 1.0)))
+        (o (alloc-t x (F64) (list 3))))
+    (expect-f x "ADD edges" (run x "ADD" (list o a b) nil nil) o (list -0.0 (nan) (nan)) 1.0e-12)))
+
+;; Integer arithmetic wraps, division truncates toward zero, and the two cases that trap the hardware
+;; come back as values.
+(def- test-binary-int ((x Ctx)) -> nil (!io !ffi)
+  (let ((a (mk-i x (tt/DT-I64) (list 4) (list 9223372036854775807 -9223372036854775808 7 -7)))
+        (b (mk-i x (tt/DT-I64) (list 4) (list 1 -1 2 2)))
+        (o (alloc-t x (tt/DT-I64) (list 4))))
+    (expect-i x "ADD i64 wraps" (run x "ADD" (list o a b) nil nil) o
+              (list -9223372036854775808 9223372036854775807 9 -5)))
+  (let ((a (mk-i x (tt/DT-I64) (list 3) (list -9223372036854775808 5 -5)))
+        (b (mk-i x (tt/DT-I64) (list 3) (list 1 8 -8)))
+        (o (alloc-t x (tt/DT-I64) (list 3))))
+    (expect-i x "SUB i64 wraps" (run x "SUB" (list o a b) nil nil) o (list 9223372036854775807 -3 3)))
+  (let ((a (mk-i x (tt/DT-I64) (list 3) (list 4611686018427387904 -9223372036854775808 -6)))
+        (b (mk-i x (tt/DT-I64) (list 3) (list 4 -1 7)))
+        (o (alloc-t x (tt/DT-I64) (list 3))))
+    (expect-i x "MUL i64 wraps" (run x "MUL" (list o a b) nil nil) o (list 0 -9223372036854775808 -42)))
+  (let ((a (mk-i x (tt/DT-I64) (list 6) (list -9223372036854775808 -7 7 -7 7 0)))
+        (b (mk-i x (tt/DT-I64) (list 6) (list -1 2 -2 -2 2 5)))
+        (o (alloc-t x (tt/DT-I64) (list 6))))
+    (expect-i x "DIV i64 truncates and INT64_MIN/-1 wraps" (run x "DIV" (list o a b) nil nil) o
+              (list -9223372036854775808 -3 -3 3 3 0)))
+  (let ((a (mk-i x (tt/DT-I32) (list 4) (list -2147483648 2147483647 -7 65536)))
+        (b (mk-i x (tt/DT-I32) (list 4) (list -1 1 2 65536)))
+        (o (alloc-t x (tt/DT-I32) (list 4))))
+    (expect-i x "DIV i32 INT32_MIN/-1" (run x "DIV" (list o a b) nil nil) o
+              (list -2147483648 2147483647 -3 1)))
+  (let ((a (mk-i x (tt/DT-I32) (list 3) (list 2147483647 65536 -3)))
+        (b (mk-i x (tt/DT-I32) (list 3) (list 1 65536 5)))
+        (o (alloc-t x (tt/DT-I32) (list 3))))
+    (expect-i x "MUL i32 wraps" (run x "MUL" (list o a b) nil nil) o (list 2147483647 0 -15)))
+  (let ((a (mk-i x (tt/DT-I32) (list 3) (list 5 -5 0)))
+        (b (mk-i x (tt/DT-I32) (list 3) (list -5 5 0)))
+        (o (alloc-t x (tt/DT-I32) (list 3))))
+    (expect-i x "MAX i32" (run x "MAX" (list o a b) nil nil) o (list 5 5 0)))
+  (let ((a (mk-i x (tt/DT-I64) (list 3) (list 5 -5 0)))
+        (b (mk-i x (tt/DT-I64) (list 3) (list -5 5 0)))
+        (o (alloc-t x (tt/DT-I64) (list 3))))
+    (expect-i x "MIN i64" (run x "MIN" (list o a b) nil nil) o (list -5 -5 0))))
+
+;; A zero integer divisor is an error, including one that only shows up after broadcasting, and the
+;; output keeps what it had. WHERE reads only the branch it picks.
+(def- test-div-zero-and-where ((x Ctx)) -> nil (!io !ffi)
+  (let ((a (mk-i x (tt/DT-I64) (list 3) (list 1 2 3)))
+        (b (mk-i x (tt/DT-I64) (list 3) (list 1 0 1)))
+        (o (mk-i x (tt/DT-I64) (list 3) (list 99 98 97))))
+    (expect-err x "integer division by zero" (run x "DIV" (list o a b) nil nil) "ERR_INVALID_ARG")
+    (chk x (equal (all-i o 0 nil) (list 99 98 97)) "a failed DIV left the output alone"))
+  (let ((a (mk-i x (tt/DT-I32) (list 2 3) (list 1 2 3 4 5 6)))
+        (b (mk-i x (tt/DT-I32) (list 3) (list 1 2 0)))
+        (o (alloc-t x (tt/DT-I32) (list 2 3))))
+    (expect-err x "broadcast zero divisor" (run x "DIV" (list o a b) nil nil) "ERR_INVALID_ARG"))
+  (let ((a (mk-i x (tt/DT-I64) (list 0) nil))
+        (b (mk-i x (tt/DT-I64) (list 0) nil))
+        (o (alloc-t x (tt/DT-I64) (list 0))))
+    (expect-i x "DIV empty" (run x "DIV" (list o a b) nil nil) o nil))
+  (let ((c (mk-b x (list 2 1) (list 1 0)))
+        (a (mk-f x (F64) (list 2 3) (list 1.0 2.0 3.0 (nan) (nan) (nan))))
+        (b (mk-f x (F64) nil (list -7.0)))
+        (o (alloc-t x (F64) (list 2 3))))
+    (expect-f x "WHERE broadcasts and ignores the other branch" (run x "WHERE" (list o c a b) nil nil) o
+              (list 1.0 2.0 3.0 -7.0 -7.0 -7.0) 1.0e-12))
+  (let ((c (mk-b x (list 4) (list 1 0 255 0)))
+        (a (mk-i x (tt/DT-I32) (list 4) (list 10 20 30 40)))
+        (b (mk-i x (tt/DT-I32) (list 4) (list -1 -2 -3 -4)))
+        (o (alloc-t x (tt/DT-I32) (list 4))))
+    (expect-i x "WHERE i32" (run x "WHERE" (list o c a b) nil nil) o (list 10 -2 30 -4)))
+  (let ((c (mk-f x (F64) (list 2) (list 1.0 0.0)))
+        (a (mk-f x (F64) (list 2) (list 1.0 2.0)))
+        (o (alloc-t x (F64) (list 2))))
+    (expect-err x "WHERE wants a bool condition" (run x "WHERE" (list o c a a) nil nil) "ERR_DTYPE"))
+  (let ((c (mk-b x (list 2) (list 1 0)))
+        (a (mk-f x (F64) (list 2) (list 1.0 2.0)))
+        (o (alloc-t x (F64) (list 1))))
+    (expect-err x "WHERE output of the wrong shape" (run x "WHERE" (list o c a a) nil nil) "ERR_SHAPE")
+    (expect-no-broadcast x "WHERE shapes that do not broadcast"
+                         (run x "WHERE" (list o c a (mk-f x (F64) (list 3) (list 1.0 2.0 3.0))) nil nil))))
+
+;;; Unary
+
+;; Runs one unary verb over vs and compares against want.
+(def- unary-case ((x Ctx) (verb str) (vs (list f64)) (want (list f64)) (tol f64)) -> nil (!io !ffi)
+  (let ((a (mk-f x (F64) (list (len vs)) vs))
+        (o (alloc-t x (F64) (list (len vs)))))
+    (expect-f x verb (run x verb (list o a) nil nil) o want tol)))
+
+;; The activations and elementary functions against values from their definitions, plus the edges each
+;; one has to get right. GELU here is the exact form; the tanh approximation differs in the third decimal.
+(def- test-unary ((x Ctx)) -> nil (!io !ffi)
+  (unary-case x "NEG" (list 1.5 -2.0 0.0 -0.0 (inf) (nan))
+              (list -1.5 2.0 -0.0 0.0 (f64- 0.0 (inf)) (nan)) 1.0e-12)
+  (unary-case x "ABS" (list -1.5 2.0 -0.0 (f64- 0.0 (inf)) (nan))
+              (list 1.5 2.0 0.0 (inf) (nan)) 1.0e-12)
+  (unary-case x "RELU" (list -3.0 -0.0 0.0 2.5 (nan) (inf))
+              (list 0.0 0.0 0.0 2.5 (nan) (inf)) 1.0e-12)
+  (unary-case x "GELU" (list -2.5 -1.0 -0.25 0.0 0.5 1.0 3.0)
+              (list -0.015524163314440398 -0.15865525393145707 -0.10032341857926907 0.0
+                    0.34573123063700656 0.8413447460685429 2.99595030590511) 1.0e-12)
+  (unary-case x "SILU" (list -2.5 -1.0 -0.25 0.0 0.5 1.0 3.0)
+              (list -0.18964545005310887 -0.2689414213699951 -0.10945587477855048 0.0
+                    0.3112296656009273 0.7310585786300049 2.8577223804672998) 1.0e-12)
+  (unary-case x "SIGMOID" (list -2.5 -1.0 -0.25 0.0 0.5 1.0 3.0 1000.0 -1000.0)
+              (list 0.07585818002124355 0.2689414213699951 0.43782349911420193 0.5
+                    0.6224593312018546 0.7310585786300049 0.9525741268224334 1.0 0.0) 1.0e-12)
+  (unary-case x "GELU" (list (inf) (f64- 0.0 (inf)) (nan)) (list (inf) 0.0 (nan)) 1.0e-12)
+  (unary-case x "SILU" (list (inf) (f64- 0.0 (inf)) (nan)) (list (inf) 0.0 (nan)) 1.0e-12)
+  (expect-tiny x "SIGMOID" -710.0 4.47628622567513e-309)
+  (expect-tiny x "SILU" -40.0 -1.6993417021166355e-16)
+  (expect-tiny x "GELU" -10.0 -7.619853024160526e-23)
+  (unary-case x "TANH" (list -2.5 -1.0 -0.25 0.0 0.5 1.0 3.0 (inf) (f64- 0.0 (inf)))
+              (list -0.9866142981514303 -0.7615941559557649 -0.24491866240370913 0.0
+                    0.46211715726000974 0.7615941559557649 0.9950547536867305 1.0 -1.0) 1.0e-12)
+  (unary-case x "EXP" (list -2.5 -1.0 -0.25 0.0 0.5 1.0 3.0 1000.0 -1000.0)
+              (list 0.0820849986238988 0.36787944117144233 0.7788007830714049 1.0
+                    1.6487212707001282 2.718281828459045 20.085536923187668 (inf) 0.0) 1.0e-12)
+  (unary-case x "LOG" (list 0.25 1.0 2.0 10.0 0.0 -1.0 (inf))
+              (list -1.3862943611198906 0.0 0.6931471805599453 2.302585092994046
+                    (f64- 0.0 (inf)) (nan) (inf)) 1.0e-12)
+  (unary-case x "SQRT" (list 0.25 1.0 2.0 10.0 -0.0 -1.0 (inf))
+              (list 0.5 1.0 1.4142135623730951 3.1622776601683795 -0.0 (nan) (inf)) 1.0e-12)
+  (unary-case x "RSQRT" (list 0.25 1.0 2.0 10.0 0.0 -0.0 -1.0 (inf))
+              (list 2.0 1.0 0.7071067811865475 0.31622776601683794 (inf) (f64- 0.0 (inf)) (nan) 0.0) 1.0e-12)
+  (let ((a (mk-f x (F32) (list 3) (list -1.0 0.0 1.0)))
+        (o (alloc-t x (F32) (list 3))))
+    (expect-f x "GELU f32" (run x "GELU" (list o a) nil nil) o
+              (list -0.15865525393145707 0.0 0.8413447460685429) 1.0e-6))
+  (let ((a (mk-f x (F64) (list 2 0 3) nil))
+        (o (alloc-t x (F64) (list 2 0 3))))
+    (expect-f x "RELU empty" (run x "RELU" (list o a) nil nil) o nil 1.0e-12)))
+
+;;; Reductions
+
+;; Every axis of a rank 2 and a rank 3 tensor, negative axes, keepdim, ties and NaN.
+(def- test-reduce ((x Ctx)) -> nil (!io !ffi)
+  (let ((a (mk-f x (F64) (list 2 3) (list 1.0 2.0 4.0 8.0 16.0 32.0))))
+    (let ((o (alloc-t x (F64) (list 3))))
+      (expect-f x "SUM axis 0" (run x "SUM" (list o a) (list 0) nil) o (list 9.0 18.0 36.0) 1.0e-12))
+    (let ((o (alloc-t x (F64) (list 2))))
+      (expect-f x "SUM axis -1" (run x "SUM" (list o a) (list -1) nil) o (list 7.0 56.0) 1.0e-12))
+    (let ((o (alloc-t x (F64) (list 2 1))))
+      (expect-f x "SUM keepdim" (run x "SUM" (list o a) (list 1 1) nil) o (list 7.0 56.0) 1.0e-12))
+    (let ((o (alloc-t x (F64) (list 2))))
+      (expect-f x "MEAN" (run x "MEAN" (list o a) (list 1) nil) o
+                (list 2.3333333333333335 18.666666666666668) 1.0e-12))
+    (let ((o (alloc-t x (F64) (list 3))))
+      (expect-f x "REDUCE_MAX" (run x "REDUCE_MAX" (list o a) (list 0) nil) o (list 8.0 16.0 32.0) 1.0e-12))
+    (let ((o (alloc-t x (F64) (list 3))))
+      (expect-f x "REDUCE_MIN" (run x "REDUCE_MIN" (list o a) (list 0) nil) o (list 1.0 2.0 4.0) 1.0e-12))
+    (let ((o (alloc-t x (tt/DT-I64) (list 2))))
+      (expect-i x "ARGMAX" (run x "ARGMAX" (list o a) (list 1) nil) o (list 2 2))))
+  (let ((a (mk-f x (F64) (list 2 2 2) (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+        (o (alloc-t x (F64) (list 2 2))))
+    (expect-f x "SUM middle axis" (run x "SUM" (list o a) (list 1) nil) o (list 4.0 6.0 12.0 14.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 3 3) (list 5.0 5.0 1.0 (nan) 99.0 1.0 1.0 (nan) 99.0)))
+        (o (alloc-t x (tt/DT-I64) (list 3))))
+    (expect-i x "ARGMAX ties and NaN" (run x "ARGMAX" (list o a) (list 1) nil) o (list 0 0 1)))
+  (let ((a (mk-f x (F64) (list 2 3) (list (nan) (nan) 5.0 (nan) (nan) (nan))))
+        (o (alloc-t x (tt/DT-I64) (list 2))))
+    (expect-i x "ARGMAX several NaN" (run x "ARGMAX" (list o a) (list 1) nil) o (list 0 0)))
+  (let ((a (mk-f x (F64) (list 2 3) (list 1.0 (nan) 3.0 (inf) 2.0 (f64- 0.0 (inf)))))
+        (o (alloc-t x (F64) (list 2))))
+    (expect-f x "REDUCE_MAX NaN" (run x "REDUCE_MAX" (list o a) (list 1) nil) o (list (nan) (inf)) 1.0e-12))
+  (let ((a (mk-i x (tt/DT-I64) (list 2 2) (list 9223372036854775807 1 -5 5)))
+        (o (alloc-t x (tt/DT-I64) (list 2))))
+    (expect-i x "SUM i64 wraps" (run x "SUM" (list o a) (list 1) nil) o (list -9223372036854775808 0))
+    (expect-i x "REDUCE_MAX i64" (run x "REDUCE_MAX" (list o a) (list 1) nil) o (list 9223372036854775807 5))
+    (expect-i x "REDUCE_MIN i64" (run x "REDUCE_MIN" (list o a) (list 1) nil) o (list 1 -5)))
+  (let ((a (mk-i x (tt/DT-I32) (list 2 3) (list 3 -9 4 0 7 7)))
+        (o (alloc-t x (tt/DT-I64) (list 2))))
+    (expect-i x "ARGMAX i32" (run x "ARGMAX" (list o a) (list 1) nil) o (list 2 1)))
+  (let ((a (mk-f x (F32) (list 2 2) (list 1.5 2.5 -4.0 4.0)))
+        (o (alloc-t x (F32) (list 2))))
+    (expect-f x "MEAN f32" (run x "MEAN" (list o a) (list 1) nil) o (list 2.0 0.0) 1.0e-6)))
+
+;; Scalars, empty axes, and the reduction requests that have no answer.
+(def- test-reduce-edges ((x Ctx)) -> nil (!io !ffi)
+  (let ((a (mk-f x (F64) nil (list 6.0)))
+        (o (alloc-t x (F64) nil)))
+    (expect-f x "SUM of a scalar" (run x "SUM" (list o a) (list -1) nil) o (list 6.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 2 0) nil))
+        (o (mk-f x (F64) (list 2) (list 99.0 99.0))))
+    (expect-f x "SUM of an empty axis" (run x "SUM" (list o a) (list 1) nil) o (list 0.0 0.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 2 0) nil))
+        (o (alloc-t x (F64) (list 2))))
+    (expect-f x "MEAN of an empty axis" (run x "MEAN" (list o a) (list 1) nil) o (list (nan) (nan)) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 2 0) nil))
+        (o (mk-f x (F64) (list 2) (list 99.0 99.0))))
+    (expect-err x "REDUCE_MAX of an empty axis" (run x "REDUCE_MAX" (list o a) (list 1) nil) "ERR_INVALID_ARG")
+    (chk x (close-all? o (list 99.0 99.0) 0 1.0e-12) "the refused reduction wrote nothing"))
+  (let ((a (mk-f x (F64) (list 0 3) nil))
+        (o (alloc-t x (tt/DT-I64) (list 0))))
+    (expect-i x "ARGMAX with no rows" (run x "ARGMAX" (list o a) (list 1) nil) o nil))
+  (let ((a (mk-f x (F64) (list 1099511627776 3 0) nil))
+        (o (alloc-t x (F64) (list 1099511627776 0))))
+    (expect-f x "SUM of 2^40 empty rows" (run x "SUM" (list o a) (list 1) nil) o nil 1.0e-12))
+  (let ((a (mk-f x (F64) (list 2 3) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+        (o (alloc-t x (F64) (list 2))))
+    (expect-err x "axis too large" (run x "SUM" (list o a) (list 2) nil) "ERR_INVALID_ARG")
+    (expect-err x "axis too small" (run x "SUM" (list o a) (list -3) nil) "ERR_INVALID_ARG")
+    (expect-err x "keepdim of 2" (run x "SUM" (list o a) (list 1 2) nil) "ERR_INVALID_ARG")
+    (expect-err x "no axis at all" (run x "SUM" (list o a) nil nil) "ERR_INVALID_ARG"))
+  (let ((a (mk-f x (F64) (list 2 3) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+        (o (alloc-t x (F64) (list 3))))
+    (expect-err x "reduced shape mismatch" (run x "SUM" (list o a) (list 1) nil) "ERR_SHAPE"))
+  (let ((a (mk-i x (tt/DT-I64) (list 3) (list 1 2 3)))
+        (o (alloc-t x (tt/DT-I64) nil)))
+    (expect-err x "MEAN of integers" (run x "MEAN" (list o a) (list 0) nil) "ERR_DTYPE"))
+  (let ((a (mk-f x (F64) (list 3) (list 1.0 2.0 3.0)))
+        (o (alloc-t x (tt/DT-I32) nil)))
+    (expect-err x "ARGMAX of bytes" (run x "ARGMAX" (list (alloc-t x (tt/DT-I64) nil) (alloc-t x (tt/DT-U8) (list 3))) (list 0) nil)
+                "ERR_DTYPE")
+    (expect-err x "ARGMAX wants i64 out" (run x "ARGMAX" (list o a) (list 0) nil) "ERR_DTYPE")))
+
+;;; Softmax and the norms
+
+;; Logits large enough to overflow a naive exp, an axis that is not the last, and the slices that have
+;; no distribution to return.
+(def- test-softmax ((x Ctx)) -> nil (!io !ffi)
+  (let ((a (mk-f x (F64) (list 2 3) (list 1000.0 1001.0 999.0 1.0 2.0 3.0)))
+        (o (alloc-t x (F64) (list 2 3))))
+    (expect-f x "SOFTMAX is stable" (run x "SOFTMAX" (list o a) nil nil) o
+              (list 0.24472847105479764 0.6652409557748218 0.09003057317038046
+                    0.09003057317038046 0.24472847105479764 0.6652409557748218) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 1 2) (list -1000.0 -1001.0)))
+        (o (alloc-t x (F64) (list 1 2))))
+    (expect-f x "SOFTMAX of very negative logits" (run x "SOFTMAX" (list o a) nil nil) o
+              (list 0.7310585786300049 0.2689414213699951) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 2 2) (list 1.0 2.0 3.0 5.0)))
+        (o (alloc-t x (F64) (list 2 2))))
+    (expect-f x "SOFTMAX axis 0" (run x "SOFTMAX" (list o a) (list 0) nil) o
+              (list 0.11920292202211755 0.04742587317756679 0.8807970779778823 0.9525741268224334) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 4 2)
+                 (list 0.0 (f64- 0.0 (inf)) (nan) 1.0 (inf) 1.0 (f64- 0.0 (inf)) (f64- 0.0 (inf)))))
+        (o (alloc-t x (F64) (list 4 2))))
+    (expect-f x "SOFTMAX edges" (run x "SOFTMAX" (list o a) nil nil) o
+              (list 1.0 0.0 (nan) (nan) (nan) (nan) (nan) (nan)) 1.0e-12))
+  (let ((a (mk-f x (F32) (list 3) (list 1.0 2.0 3.0))))
+    (expect-f x "SOFTMAX f32 in place" (run x "SOFTMAX" (list a a) nil nil) a
+              (list 0.09003057317038046 0.24472847105479764 0.6652409557748218) 1.0e-6))
+  (let ((a (mk-f x (F64) (list 2 0) nil))
+        (o (alloc-t x (F64) (list 2 0))))
+    (expect-f x "SOFTMAX empty" (run x "SOFTMAX" (list o a) nil nil) o nil 1.0e-12))
+  (let ((a (mk-f x (F64) nil (list 42.0)))
+        (o (alloc-t x (F64) nil)))
+    (expect-f x "SOFTMAX of a scalar" (run x "SOFTMAX" (list o a) nil nil) o (list 1.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 2 2) (list 1.0 2.0 3.0 4.0)))
+        (o (alloc-t x (F64) (list 2 2))))
+    (expect-err x "SOFTMAX output of the wrong shape"
+                (run x "SOFTMAX" (list (alloc-t x (F64) (list 4)) a) nil nil) "ERR_SHAPE")
+    (expect-err x "SOFTMAX axis outside" (run x "SOFTMAX" (list o a) (list 2) nil) "ERR_INVALID_ARG")))
+
+;; Layer and RMS normalization, with and without the affine tensors, on a constant row and with an eps
+;; large enough to see.
+(def- test-norm ((x Ctx)) -> nil (!io !ffi)
+  (let ((a (mk-f x (F64) (list 2 4) (list 1.0 2.0 4.0 8.0 5.0 5.0 5.0 5.0)))
+        (o (alloc-t x (F64) (list 2 4))))
+    (expect-f x "LAYERNORM" (run x "LAYERNORM" (list o a) nil nil) o
+              (list -1.0257545754961932 -0.6527529116793956 0.09325041595419938 1.5852570712213894
+                    0.0 0.0 0.0 0.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 1 4) (list 100000001.0 100000002.0 100000004.0 100000008.0)))
+        (o (alloc-t x (F64) (list 1 4))))
+    (expect-f x "LAYERNORM far from zero" (run x "LAYERNORM" (list o a) nil nil) o
+              (list -1.0257545754961932 -0.6527529116793956 0.09325041595419938 1.5852570712213894) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 1 4) (list 1.0 2.0 4.0 8.0)))
+        (w (mk-f x (F64) (list 4) (list 2.0 0.5 -1.0 1.0)))
+        (b (mk-f x (F64) (list 4) (list 0.25 -0.5 1.0 0.0)))
+        (o (alloc-t x (F64) (list 1 4))))
+    (expect-f x "LAYERNORM with weight and bias" (run x "LAYERNORM" (list o a w b) nil nil) o
+              (list -1.8015091509923864 -0.8263764558396978 0.9067495840458006 1.5852570712213894) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 1 2) (list 0.0 2.0)))
+        (o (alloc-t x (F64) (list 1 2))))
+    (expect-f x "LAYERNORM eps" (run x "LAYERNORM" (list o a) nil (list 0.5)) o
+              (list -0.8164965809277261 0.8164965809277261) 1.0e-12)
+    (expect-f x "LAYERNORM eps 0" (run x "LAYERNORM" (list o a) nil (list 0.0)) o (list -1.0 1.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 1 4) (list 3.0 4.0 0.0 -12.0)))
+        (o (alloc-t x (F64) (list 1 4))))
+    (expect-f x "RMSNORM" (run x "RMSNORM" (list o a) nil nil) o
+              (list 0.461538406918535 0.6153845425580466 0.0 -1.84615362767414) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 1 4) (list 3.0 4.0 0.0 -12.0)))
+        (w (mk-f x (F64) (list 4) (list 2.0 1.0 1.0 0.5)))
+        (o (alloc-t x (F64) (list 1 4))))
+    (expect-f x "RMSNORM with a weight" (run x "RMSNORM" (list o a w) nil nil) o
+              (list 0.92307681383707 0.6153845425580466 0.0 -0.92307681383707) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 2 4) (list 1.0 2.0 4.0 8.0 5.0 5.0 5.0 5.0))))
+    (expect-f x "LAYERNORM in place" (run x "LAYERNORM" (list a a) nil nil) a
+              (list -1.0257545754961932 -0.6527529116793956 0.09325041595419938 1.5852570712213894
+                    0.0 0.0 0.0 0.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 2 0) nil))
+        (o (alloc-t x (F64) (list 2 0))))
+    (expect-f x "RMSNORM empty" (run x "RMSNORM" (list o a) nil nil) o nil 1.0e-12)))
+
+;; The normalization requests that must fail rather than divide by something meaningless.
+(def- test-norm-edges ((x Ctx)) -> nil (!io !ffi)
+  (let ((a (mk-f x (F64) (list 1 4) (list 1.0 2.0 4.0 8.0)))
+        (o (mk-f x (F64) (list 1 4) (list 99.0 99.0 99.0 99.0))))
+    (expect-err x "negative eps" (run x "LAYERNORM" (list o a) nil (list -0.001)) "ERR_INVALID_ARG")
+    (expect-err x "NaN eps" (run x "RMSNORM" (list o a) nil (list (nan))) "ERR_INVALID_ARG")
+    (expect-err x "infinite eps" (run x "LAYERNORM" (list o a) nil (list (inf))) "ERR_INVALID_ARG")
+    (chk x (close-all? o (list 99.0 99.0 99.0 99.0) 0 1.0e-12) "a refused norm wrote nothing"))
+  (let ((a (mk-f x (F64) (list 1 4) (list 1.0 2.0 4.0 8.0)))
+        (w (mk-f x (F64) (list 3) (list 1.0 1.0 1.0)))
+        (o (alloc-t x (F64) (list 1 4))))
+    (expect-err x "weight of the wrong width" (run x "LAYERNORM" (list o a w) nil nil) "ERR_SHAPE")
+    (expect-err x "bias of the wrong width"
+                (run x "LAYERNORM" (list o a (mk-f x (F64) (list 4) (list 1.0 1.0 1.0 1.0)) w) nil nil) "ERR_SHAPE")
+    (expect-err x "LAYERNORM output of the wrong shape"
+                (run x "LAYERNORM" (list (alloc-t x (F64) (list 4)) a) nil nil) "ERR_SHAPE"))
+  (let ((a (mk-f x (F64) (list 1 4) (list 1.0 2.0 4.0 8.0)))
+        (w (mk-f x (F64) (list 4) (list 1.0 1.0 1.0 1.0)))
+        (o (alloc-t x (F64) (list 1 4))))
+    (expect-err x "RMSNORM takes no bias" (run x "RMSNORM" (list o a w w) nil nil) "ERR_INVALID_ARG"))
+  (let ((a (mk-f x (F64) nil (list 3.0)))
+        (o (alloc-t x (F64) nil)))
+    (expect-err x "LAYERNORM of a scalar" (run x "LAYERNORM" (list o a) nil nil) "ERR_SHAPE"))
+  (let ((a (mk-i x (tt/DT-I64) (list 1 2) (list 1 2)))
+        (o (alloc-t x (tt/DT-I64) (list 1 2))))
+    (expect-err x "LAYERNORM of integers" (run x "LAYERNORM" (list o a) nil nil) "ERR_DTYPE")))
+
+;;; Matmul
+
+;; Two dimensions, each transpose flag, a batch, and batch broadcasting from either side.
+(def- test-matmul ((x Ctx)) -> nil (!io !ffi)
+  (let ((a (mk-f x (F64) (list 2 3) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+        (b (mk-f x (F64) (list 3 2) (list 7.0 8.0 9.0 10.0 11.0 12.0)))
+        (o (alloc-t x (F64) (list 2 2))))
+    (expect-f x "MATMUL" (run x "MATMUL" (list o a b) nil nil) o (list 58.0 64.0 139.0 154.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 3 2) (list 1.0 4.0 2.0 5.0 3.0 6.0)))
+        (b (mk-f x (F64) (list 3 2) (list 7.0 8.0 9.0 10.0 11.0 12.0)))
+        (o (alloc-t x (F64) (list 2 2))))
+    (expect-f x "MATMUL transpose a" (run x "MATMUL" (list o a b) (list 1 0) nil) o
+              (list 58.0 64.0 139.0 154.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 2 3) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+        (b (mk-f x (F64) (list 2 3) (list 7.0 9.0 11.0 8.0 10.0 12.0)))
+        (o (alloc-t x (F64) (list 2 2))))
+    (expect-f x "MATMUL transpose b" (run x "MATMUL" (list o a b) (list 0 1) nil) o
+              (list 58.0 64.0 139.0 154.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 3 2) (list 1.0 4.0 2.0 5.0 3.0 6.0)))
+        (b (mk-f x (F64) (list 2 3) (list 7.0 9.0 11.0 8.0 10.0 12.0)))
+        (o (alloc-t x (F64) (list 2 2))))
+    (expect-f x "MATMUL transpose both" (run x "MATMUL" (list o a b) (list 1 1) nil) o
+              (list 58.0 64.0 139.0 154.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 2 2 2) (list 1.0 0.0 0.0 1.0 1.0 2.0 3.0 4.0)))
+        (b (mk-f x (F64) (list 2 2) (list 5.0 6.0 7.0 8.0)))
+        (o (alloc-t x (F64) (list 2 2 2))))
+    (expect-f x "MATMUL shared weight over a batch" (run x "MATMUL" (list o a b) nil nil) o
+              (list 5.0 6.0 7.0 8.0 19.0 22.0 43.0 50.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 2 1 1 2) (list 1.0 2.0 3.0 4.0)))
+        (b (mk-f x (F64) (list 3 2 1) (list 1.0 0.0 0.0 1.0 1.0 1.0)))
+        (o (alloc-t x (F64) (list 2 3 1 1))))
+    (expect-f x "MATMUL broadcast batch" (run x "MATMUL" (list o a b) nil nil) o
+              (list 1.0 2.0 3.0 3.0 4.0 7.0) 1.0e-12))
+  (let ((a (mk-f x (F32) (list 2 2) (list 1.5 -2.0 0.25 4.0)))
+        (b (mk-f x (F32) (list 2 2) (list 2.0 1.0 -1.0 0.5)))
+        (o (alloc-t x (F32) (list 2 2))))
+    (expect-f x "MATMUL f32" (run x "MATMUL" (list o a b) nil nil) o (list 5.0 0.5 -3.5 2.25) 1.0e-6)))
+
+;; Empty matrices and the matmul shapes that do not contract.
+(def- test-matmul-edges ((x Ctx)) -> nil (!io !ffi)
+  (let ((a (mk-f x (F64) (list 2 0) nil))
+        (b (mk-f x (F64) (list 0 3) nil))
+        (o (mk-f x (F64) (list 2 3) (list 9.0 9.0 9.0 9.0 9.0 9.0))))
+    (expect-f x "MATMUL empty contraction is zeros" (run x "MATMUL" (list o a b) nil nil) o
+              (list 0.0 0.0 0.0 0.0 0.0 0.0) 1.0e-12))
+  (let ((a (mk-f x (F64) (list 0 3) nil))
+        (b (mk-f x (F64) (list 3 2) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+        (o (alloc-t x (F64) (list 0 2))))
+    (expect-f x "MATMUL no rows" (run x "MATMUL" (list o a b) nil nil) o nil 1.0e-12))
+  (let ((a (mk-f x (F64) (list 2 3) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+        (b (mk-f x (F64) (list 4 2) (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+        (o (alloc-t x (F64) (list 2 2))))
+    (expect-err x "MATMUL contraction mismatch" (run x "MATMUL" (list o a b) nil nil) "ERR_SHAPE"))
+  (let ((a (mk-f x (F64) (list 2 2 2) (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+        (b (mk-f x (F64) (list 3 2 2) (list 1.0 0.0 0.0 1.0 1.0 0.0 0.0 1.0 1.0 0.0 0.0 1.0)))
+        (o (alloc-t x (F64) (list 2 2 2))))
+    (expect-no-broadcast x "MATMUL batch mismatch" (run x "MATMUL" (list o a b) nil nil)))
+  (let ((a (mk-f x (F64) (list 3) (list 1.0 2.0 3.0)))
+        (b (mk-f x (F64) (list 3 2) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+        (o (alloc-t x (F64) (list 2))))
+    (expect-err x "MATMUL of a vector" (run x "MATMUL" (list o a b) nil nil) "ERR_SHAPE")
+    (let ((r (run x "MATMUL" (list o b a) nil nil)))
+      (chk x (and (equal (e/rt-err-code r) "ERR_SHAPE") (fx>= (string-find (e/rt-err-msg r) "not (3)" 0) 0))
+           (cat "MATMUL by a vector names the vector, result=" (str r))))
+    (expect-err x "MATMUL output of the wrong shape"
+                (run x "MATMUL" (list (alloc-t x (F64) (list 3 1)) b
+                                      (mk-f x (F64) (list 2 2) (list 1.0 2.0 3.0 4.0))) nil nil) "ERR_SHAPE"))
+  (let ((a (mk-f x (F64) (list 2 2) (list 1.0 2.0 3.0 4.0)))
+        (o (alloc-t x (F64) (list 2 2))))
+    (expect-err x "MATMUL one transpose flag" (run x "MATMUL" (list o a a) (list 1) nil) "ERR_INVALID_ARG")
+    (expect-err x "MATMUL transpose flag of 2" (run x "MATMUL" (list o a a) (list 0 2) nil) "ERR_INVALID_ARG")
+    (expect-err x "MATMUL in place" (run x "MATMUL" (list a a a) nil nil) "ERR_INVALID_ARG"))
+  (let ((a (mk-i x (tt/DT-I64) (list 2 2) (list 1 2 3 4)))
+        (o (alloc-t x (tt/DT-I64) (list 2 2))))
+    (expect-err x "MATMUL of integers" (run x "MATMUL" (list o a a) nil nil) "ERR_DTYPE")))
+
+;;; Refusing a bad request
+
+;; Shapes, dtypes and arity. Nothing here may write, and the codes have to stay apart, since a client
+;; matches on them.
+(def- test-validation ((x Ctx)) -> nil (!io !ffi)
+  (let ((a (mk-f x (F64) (list 2 3) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+        (b (mk-f x (F64) (list 4) (list 1.0 2.0 3.0 4.0)))
+        (o (alloc-t x (F64) (list 2 3))))
+    (expect-no-broadcast x "shapes that do not broadcast" (run x "ADD" (list o a b) nil nil)))
+  (let ((a (mk-f x (F64) (list 2 3) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+        (o (mk-f x (F64) (list 3 2) (list 9.0 9.0 9.0 9.0 9.0 9.0))))
+    (expect-err x "output of the wrong shape" (run x "ADD" (list o a a) nil nil) "ERR_SHAPE")
+    (chk x (close-all? o (list 9.0 9.0 9.0 9.0 9.0 9.0) 0 1.0e-12) "the wrong shape wrote nothing"))
+  (let ((a (mk-f x (F64) (list 2) (list 1.0 2.0)))
+        (o (alloc-t x (F64) (list 2 1))))
+    (expect-err x "unary output shape" (run x "RELU" (list o a) nil nil) "ERR_SHAPE"))
+  (let ((a (mk-f x (F64) (list 2) (list 1.0 2.0)))
+        (b (mk-f x (F32) (list 2) (list 1.0 2.0)))
+        (o (alloc-t x (F64) (list 2))))
+    (expect-err x "mixed dtypes" (run x "ADD" (list o a b) nil nil) "ERR_DTYPE"))
+  (let ((a (alloc-t x (tt/DT-BF16) (list 4)))
+        (o (alloc-t x (tt/DT-BF16) (list 4))))
+    (expect-err x "bf16 has its own kernels" (run x "ADD" (list o a a) nil nil) "ERR_DTYPE"))
+  (let ((a (alloc-t x (tt/DT-U8) (list 4)))
+        (o (alloc-t x (tt/DT-U8) (list 4))))
+    (expect-err x "u8 refused" (run x "RELU" (list o a) nil nil) "ERR_DTYPE"))
+  (let ((a (mk-i x (tt/DT-I64) (list 2) (list 1 2)))
+        (o (alloc-t x (tt/DT-I64) (list 2))))
+    (expect-err x "GELU of integers" (run x "GELU" (list o a) nil nil) "ERR_DTYPE"))
+  (let ((a (mk-f x (F64) (list 2) (list 1.0 2.0)))
+        (o (alloc-t x (F64) (list 2))))
+    (expect-err x "too few tensors" (run x "ADD" (list o a) nil nil) "ERR_INVALID_ARG")
+    (expect-err x "too many tensors" (run x "RELU" (list o a a) nil nil) "ERR_INVALID_ARG")
+    (expect-err x "an int nobody asked for" (run x "ADD" (list o a a) (list 1) nil) "ERR_INVALID_ARG")
+    (expect-err x "a float nobody asked for" (run x "RELU" (list o a) nil (list 1.0)) "ERR_INVALID_ARG")))
+
+;; Slots no tensor table would produce. A verb that trusted them would read outside an allocation, so it
+;; checks a slot against itself before it touches the pointer.
+(def- test-forged-slots ((x Ctx)) -> nil (!io !ffi)
+  (let ((a (mk-f x (F64) (list 4) (list 1.0 2.0 3.0 4.0)))
+        (o (alloc-t x (F64) (list 4))))
+    (expect-err x "CUDA tensor that also names host memory"
+                (run x "RELU" (list o (tt/make-tensorslot 1 1 4 32 (list 4) t (tt/tensorslot-host-ptr a) 0 nil nil))
+                     nil nil)
+                "ERR_INVALID_ARG")
+    (expect-err x "CUDA tensor on a host verb"
+                (run x "RELU" (list o (tt/make-tensorslot 1 1 4 32 (list 4) t 0 70368744177664 nil nil)) nil nil)
+                "ERR_INVALID_ARG")
+    (expect-err x "dtype code outside 0..9"
+                (run x "RELU" (list o (tt/make-tensorslot 1 10 4 32 (list 4) nil
+                                                          (tt/tensorslot-host-ptr a) 0 nil nil)) nil nil)
+                "ERR_DTYPE")
+    (expect-err x "element count that lies"
+                (run x "RELU" (list o (tt/make-tensorslot 1 1 99 792 (list 4) nil
+                                                          (tt/tensorslot-host-ptr a) 0 nil nil)) nil nil)
+                "ERR_SHAPE")
+    (expect-err x "byte count that lies"
+                (run x "RELU" (list o (tt/make-tensorslot 1 1 4 8 (list 4) nil
+                                                          (tt/tensorslot-host-ptr a) 0 nil nil)) nil nil)
+                "ERR_SHAPE")
+    (expect-err x "no host memory"
+                (run x "RELU" (list o (tt/make-tensorslot 1 1 4 32 (list 4) nil 0 0 nil nil)) nil nil)
+                "ERR_INVALID_ARG")
+    (expect-err x "negative dimension"
+                (run x "RELU" (list o (tt/make-tensorslot 1 1 4 32 (list -4) nil
+                                                          (tt/tensorslot-host-ptr a) 0 nil nil)) nil nil)
+                "ERR_SHAPE")
+    (expect-err x "unaligned host memory"
+                (run x "RELU" (list o (tt/make-tensorslot 1 1 4 32 (list 4) nil
+                                                          (fx+ (tt/tensorslot-host-ptr a) 1) 0 nil nil)) nil nil)
+                "ERR_INVALID_ARG")
+    (expect-err x "output shifted into its input"
+                (run x "ADD" (list (tt/make-tensorslot 1 1 4 32 (list 4) nil
+                                                       (fx+ (tt/tensorslot-host-ptr a) 8) 0 nil nil)
+                                   a a) nil nil)
+                "ERR_INVALID_ARG")
+    (expect-err x "output shifted into its second input"
+                (run x "ADD" (list (tt/make-tensorslot 1 1 4 32 (list 4) nil
+                                                       (fx- (tt/tensorslot-host-ptr a) 8) 0 nil nil)
+                                   o a) nil nil)
+                "ERR_INVALID_ARG")
+    (expect-err x "output over an input it broadcasts"
+                (run x "ADD" (list a o (tt/make-tensorslot 1 1 1 8 (list 1) nil (tt/tensorslot-host-ptr a) 0 nil nil))
+                     nil nil)
+                "ERR_INVALID_ARG")
+    (expect-err x "output over a condition of another dtype"
+                (run x "WHERE" (list a (tt/make-tensorslot 1 6 4 4 (list 4) nil (tt/tensorslot-host-ptr a) 0 nil nil) o o)
+                     nil nil)
+                "ERR_INVALID_ARG")
+    (chk x (close-all? a (list 1.0 2.0 3.0 4.0) 0 1.0e-12) "no forged call touched the real tensor")))
+
+;; A mapped tensor may be read but never written, in place included. A host allocation stands in for the
+;; mapping, because the table records the same ownership either way and the test owns the bytes.
+(def- test-mapped-tensors ((x Ctx)) -> nil (!io !ffi)
+  (let ((p (e/rt-val (mp/host-mem-alloc 32))))
+    (ffi-write-f64 p 0 -1.0)
+    (ffi-write-f64 p 8 2.0)
+    (ffi-write-f64 p 16 -3.0)
+    (ffi-write-f64 p 24 4.0)
+    (let* ((h (e/rt-val (tt/tensor-adopt-mmap! (ctx-tbl x) (F64) (list 4) p)))
+           (mapped (e/rt-val (tt/tensor-get (ctx-tbl x) h)))
+           (o (alloc-t x (F64) (list 4))))
+      (chk x (tt/tensorslot-is-mmap mapped) "an adopted tensor carries is-mmap")
+      (expect-f x "RELU reads a mapped input" (run x "RELU" (list o mapped) nil nil) o
+                (list 0.0 2.0 0.0 4.0) 1.0e-12)
+      (expect-err x "a mapped output" (run x "RELU" (list mapped o) nil nil) "ERR_INVALID_ARG")
+      (expect-err x "a mapped tensor in place" (run x "RELU" (list mapped mapped) nil nil) "ERR_INVALID_ARG")
+      (expect-err x "a mapped softmax output" (run x "SOFTMAX" (list mapped o) nil nil) "ERR_INVALID_ARG")
+      (chk x (close-all? mapped (list -1.0 2.0 -3.0 4.0) 0 1.0e-12) "no refused call wrote the mapping")
+      (tt/tensor-free! (ctx-tbl x) h mp/host-mem-free)
+      (mp/host-mem-free p)
+      nil)))
+
+;;; A two-layer network, end to end
+
+;; MATMUL, a broadcast bias ADD, GELU, LAYERNORM, MATMUL and SOFTMAX over two examples, checking every
+;; stage so that a failure names the verb that broke rather than only the probabilities.
+(def- test-mlp ((x Ctx)) -> nil (!io !ffi)
+  (let ((input (mk-f x (F32) (list 2 3) (list 1.0 -2.0 0.5 0.0 3.0 -1.0)))
+        (w1 (mk-f x (F32) (list 3 4)
+                  (list 0.5 -1.0 2.0 0.0 1.0 0.25 -0.5 1.5 -2.0 1.0 0.5 -1.0)))
+        (bias (mk-f x (F32) (list 4) (list 0.5 0.0 -1.0 2.0)))
+        (w2 (mk-f x (F32) (list 4 2) (list 1.0 -1.0 0.5 2.0 -1.0 0.5 2.0 0.0)))
+        (hidden (alloc-t x (F32) (list 2 4)))
+        (act (alloc-t x (F32) (list 2 4)))
+        (normed (alloc-t x (F32) (list 2 4)))
+        (logits (alloc-t x (F32) (list 2 2)))
+        (probs (alloc-t x (F32) (list 2 2))))
+    (expect-f x "MLP first matmul" (run x "MATMUL" (list hidden input w1) nil nil) hidden
+              (list -2.5 -1.0 3.25 -3.5 5.0 -0.25 -2.0 5.5) 1.0e-6)
+    (expect-f x "MLP bias broadcast in place" (run x "ADD" (list hidden hidden bias) nil nil) hidden
+              (list -2.0 -1.0 2.25 -1.5 5.5 -0.25 -3.0 7.5) 1.0e-6)
+    (expect-f x "MLP gelu" (run x "GELU" (list act hidden) nil nil) act
+              (list -0.04550026389635842 -0.15865525393145707 2.2224949365261493 -0.10021080190328713
+                    5.499999895557407 -0.10032341857926907 -0.00404969409489031 7.49999999999976) 1.0e-6)
+    (expect-f x "MLP layernorm" (run x "LAYERNORM" (list normed act) nil nil) normed
+              (list -0.5213308574733305 -0.6336880871400458 1.7306746222482157 -0.5756556776348393
+                    0.679084298801284 -0.9918014237666313 -0.9630776550346856 1.2757947800000329) 2.0e-6)
+    (expect-f x "MLP second matmul" (run x "MATMUL" (list logits normed w2) nil nil) logits
+              (list -3.7201608785612477 0.11929199431734683 3.6978508019527196 -3.1442259738518894) 5.0e-6)
+    (expect-f x "MLP softmax" (run x "SOFTMAX" (list probs logits) nil nil) probs
+              (list 0.0210526200317967 0.9789473799682034 0.9989332558174707 0.0010667441825294027) 2.0e-6)
+    (let ((picked (alloc-t x (tt/DT-I64) (list 2))))
+      (expect-i x "MLP predicted classes" (run x "ARGMAX" (list picked probs) (list 1) nil) picked (list 1 0)))))
+
+;;; Entry point
+
+;; Runs every group, frees the table, and returns 0 only when nothing failed.
+(def main () -> i64 (!io !ffi)
+  (let* ((c (e/rt-val (mp/host-mem-alloc 16)))
+         (x (make-ctx c (e/rt-val (tt/tensor-table-new 987654321))
+                      (e/rt-val (ev/register-elem-verbs! (vr/verb-registry-new))))))
+    (mp/host-mem-zero! c 16)
+    (test-registry x)
+    (test-binary-float x)
+    (test-broadcast x)
+    (test-binary-edges x)
+    (test-binary-int x)
+    (test-div-zero-and-where x)
+    (test-unary x)
+    (test-reduce x)
+    (test-reduce-edges x)
+    (test-softmax x)
+    (test-norm x)
+    (test-norm-edges x)
+    (test-matmul x)
+    (test-matmul-edges x)
+    (test-validation x)
+    (test-forged-slots x)
+    (test-mapped-tensors x)
+    (test-mlp x)
+    (chk x (e/rt-ok? (tt/tensor-free-all! (ctx-tbl x) mp/host-mem-free)) "freeing every tensor")
+    (chk x (e/rt-ok? (tt/tensor-table-destroy! (ctx-tbl x))) "destroying the table")
+    (let ((passed (ffi-read-i64-fx c 0)) (failed (ffi-read-i64-fx c 8)))
+      (mp/host-mem-free c)
+      (print (cat (if (fx= failed 0) "P1_ELEM_VERBS_TEST_PASSED" "P1_ELEM_VERBS_TEST_FAILED")
+                  " verbs=27 checks=" (str passed) " failures=" (str failed)))
+      (if (fx= failed 0) 0 1))))

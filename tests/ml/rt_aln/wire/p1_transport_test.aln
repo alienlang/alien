@@ -1,0 +1,413 @@
+;;; tests/ml/rt_aln/wire/p1_transport_test.aln -- Native test of the pure Alien ML runtime socket, blob and signal transport.
+;;; It talks to itself over a real Unix socket in a fresh temporary directory, forks writers for the payloads that
+;;; would not fit a socket buffer, and plants symlinks and fifos where blobs belong. Linux glibc only.
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/wire/p1_transport_test.aln \
+;;;          --link-exe /tmp/p1_transport_test --link-lib dl --link-lib pthread --link-lib m && /tmp/p1_transport_test
+
+(import wire.transport :as tr)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+(extern-c c-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+(extern-c c-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c c-mkdir "mkdir" ((path c-str) (mode u32)) -> i32)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-exit-now "_exit" ((rc i32)) -> void)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+
+;; Records one check. State packs the total under a million and the failures above it, so groups thread one value.
+(def- chk ((st0 i64) (ok bool) (label str)) -> i64 !io
+  (if ok (fx+ st0 1) (progn (print (cat "[FAIL] " label)) (fx+ st0 1000001))))
+
+;; A C string the caller frees.
+(def- cstr ((s str)) -> i64 !ffi
+  (let ((p (c-malloc (fx+ (len s) 1))))
+    (ffi-write-bytes p (len s) s)
+    (ffi-write-u8 p (len s) 0)
+    p))
+
+;; Fills a block with a position-dependent pattern, so a reorder or a repeated chunk cannot pass a memcmp.
+(def- fill-pattern ((p i64) (i i64) (n i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (progn (ffi-write-u8 p i (fxand (fx+ (fx* i 31) (fxshr i 7)) 255))
+           (fill-pattern p (fx+ i 1) n))))
+
+;; Fills a block with letters only, for lines that may not hold NUL, CR or LF.
+(def- fill-letters ((p i64) (i i64) (n i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (progn (ffi-write-u8 p i (fx+ 65 (fxmod i 26)))
+           (fill-letters p (fx+ i 1) n))))
+
+;; Reaps a forked writer and returns true only for a clean exit 0.
+(def- reap ((pid i64)) -> bool !ffi
+  (let* ((status (ffi-alloc-buf 8))
+         (rc (c-waitpid pid status 0))
+         (raw (ffi-read-i32 status 0)))
+    (ffi-free-buf status 8)
+    (and (fx= rc pid) (fx= raw 0))))
+
+;; A path inside the test directory.
+(def- in-dir ((dir str) (name str)) -> str
+  (cat dir "/" name))
+
+;; Connects a client and accepts it, returning the client under a million and the server above it, or -1.
+(def- pair-up ((lfd i64) (sock str)) -> i64 !ffi
+  (let ((cli (tr/unix-connect sock)))
+    (if (fx< cli 0)
+      -1
+      (let ((srv (tr/unix-accept lfd)))
+        (if (fx< srv 0) (progn (tr/fd-close cli) -1) (fx+ cli (fx* srv 1000000)))))))
+
+;; The client end of a pair.
+(def- pair-cli ((p i64)) -> i64
+  (fxmod p 1000000))
+
+;; The server end of a pair.
+(def- pair-srv ((p i64)) -> i64
+  (fx/ p 1000000))
+
+;; Status and text of one frame in a single check.
+(def- line-is ((line tr/WireLine) (status i64) (text str)) -> bool
+  (and (fx= (tr/WireLine-status line) status) (equal (tr/WireLine-text line) text)))
+
+;; Size of a blob read whole and freed again, or -1 when the read is refused.
+(def- read-size ((dir-fd i64) (name str) (max-bytes i64)) -> i64 !ffi
+  (let ((b (tr/blob-read-safe dir-fd name max-bytes)))
+    (tr/blob-free! b)
+    (tr/WireBlob-nbytes b)))
+
+;; Names that could leave the session directory, plus neighbors that must stay legal.
+(def- test-names ((st0 i64)) -> i64 !io
+  (let* ((st1 (chk st0 (and (tr/valid-blob-name? "blob-12.bin") (tr/valid-blob-name? ".lock")
+                            (tr/valid-blob-name? "a..b") (tr/valid-blob-name? "rpc.shm"))
+                   "plain blob names stay legal"))
+         (st2 (chk st1 (not (or (tr/valid-blob-name? "") (tr/valid-blob-name? ".") (tr/valid-blob-name? "..")
+                                (tr/valid-blob-name? "../secret") (tr/valid-blob-name? "a/b") (tr/valid-blob-name? "/etc/passwd")
+                                (tr/valid-blob-name? "a/") (tr/valid-blob-name? (cat "a" (bytes-byte 0) "b"))))
+                   "traversal, slashes and NUL names are refused")))
+    (chk st2 (and (fx= (tr/transport-max-line-bytes) 16777216) (fx= (tr/transport-max-blob-read-bytes) 268435456))
+         "caps match the C daemon")))
+
+;; Reads a 40-byte blob right after freeing a block of the same size class full of 255, so that a missing terminator
+;; cannot hide behind fresh zero pages.
+(def- terminated? ((dir-fd i64) (src i64)) -> bool !ffi
+  (let ((used (c-malloc 41)))
+    (ffi-memset used 255 41)
+    (c-free used)
+    (let* ((wrote (tr/blob-write-safe dir-fd "blob.bin" src 40))
+           (b (tr/blob-read-safe dir-fd "blob.bin" 40))
+           (end (ffi-read-u8 (tr/WireBlob-ptr b) 40)))
+      (tr/blob-free! b)
+      (and wrote (fx= end 0)))))
+
+;; Blob round trip, replacement, empty and oversized reads, and the mapped view of the same bytes.
+(def- test-blobs ((st0 i64) (dir-fd i64)) -> i64 (!io !ffi)
+  (let* ((src (c-malloc 70000))
+         (st1 (progn (fill-pattern src 0 70000)
+                     (chk st0 (tr/blob-write-safe dir-fd "blob.bin" src 70000) "blob write")))
+         (got (tr/blob-read-safe dir-fd "blob.bin" 70000))
+         (st2 (chk st1 (and (fx= (tr/WireBlob-nbytes got) 70000)
+                            (fx= (c-memcmp src (tr/WireBlob-ptr got) 70000) 0)
+                            (fx= (ffi-read-u8 (tr/WireBlob-ptr got) 70000) 0))
+                   "blob read returns the bytes and a terminator"))
+         (mapped (tr/blob-mmap-safe dir-fd "blob.bin" 100000))
+         (st3 (chk st2 (and (fx= (tr/WireBlob-nbytes mapped) 70000)
+                            (fx= (c-memcmp src (tr/WireBlob-ptr mapped) 70000) 0) (tr/blob-munmap! mapped))
+                   "mapped blob matches"))
+         (st4 (chk st3 (and (fx= (read-size dir-fd "blob.bin" 69999) -1)
+                            (fx= (tr/WireBlob-nbytes (tr/blob-mmap-safe dir-fd "blob.bin" 69999)) -1)
+                            (fx= (read-size dir-fd "missing.bin" 10) -1))
+                   "oversized and missing blobs fail before reading")))
+    (tr/blob-free! got)
+    (let* ((st5 (chk st4 (and (tr/blob-write-safe dir-fd "blob.bin" src 5)
+                              (fx= (read-size dir-fd "blob.bin" 100) 5))
+                     "rewriting a blob truncates it"))
+           (st5b (chk st5 (terminated? dir-fd src) "a blob read into used memory still ends in a NUL"))
+           (st6 (chk st5b (and (tr/blob-write-safe dir-fd "empty.bin" 0 0)
+                              (fx= (read-size dir-fd "empty.bin" 0) 0)
+                              (fx= (tr/WireBlob-nbytes (tr/blob-mmap-safe dir-fd "empty.bin" 0)) 0))
+                     "an empty blob is not a failure")))
+      (c-free src)
+      st6)))
+
+;; Planted symlinks, fifos and directories, and names that never reach a syscall.
+(def- test-hostile ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let* ((src (cstr "victim"))
+         (st1 (chk st0 (and (tr/blob-write-safe dir-fd "real.bin" src 6)
+                            (fx= (c-symlink "real.bin" (in-dir dir "link.bin")) 0)
+                            (fx= (c-symlink "/etc/passwd" (in-dir dir "escape.bin")) 0)
+                            (fx= (c-mkfifo (in-dir dir "fifo.bin") 384) 0)
+                            (fx= (c-mkdir (in-dir dir "subdir") 448) 0)
+                            (fx= (c-symlink "subdir" (in-dir dir "dirlink")) 0))
+                   "hostile fixtures exist"))
+         (st2 (chk st1 (and (fx= (read-size dir-fd "link.bin" 100) -1)
+                            (fx= (read-size dir-fd "escape.bin" 100000) -1)
+                            (fx= (tr/WireBlob-nbytes (tr/blob-mmap-safe dir-fd "link.bin" 100)) -1))
+                   "symlink blobs are refused, in or out of the directory"))
+         (st3 (chk st2 (and (fx= (read-size dir-fd "fifo.bin" 100) -1)
+                            (fx= (read-size dir-fd "subdir" 100) -1))
+                   "a fifo returns at once and a directory is not a blob"))
+         (st4 (chk st3 (and (not (tr/blob-write-safe dir-fd "link.bin" src 6))
+                            (not (tr/blob-write-safe dir-fd "fifo.bin" src 6))
+                            (not (tr/blob-write-safe dir-fd "subdir" src 6))
+                            (fx= (read-size dir-fd "real.bin" 100) 6))
+                   "hostile writes are refused and the target keeps its bytes"))
+         (st5 (chk st4 (and (fx= (read-size dir-fd "../" 100) -1)
+                            (not (tr/blob-write-safe dir-fd "../evil.bin" src 6))
+                            (not (tr/blob-unlink-safe dir-fd "../evil.bin"))
+                            (not (tr/blob-write-safe dir-fd "ok.bin" 0 6))
+                            (fx= (tr/dir-open-safe (in-dir dir "dirlink")) -1))
+                   "traversal never reaches openat, and a linked directory is refused"))
+         (fifo-rd (c-open (in-dir dir "fifo.bin") 2048 0))
+         (st6 (chk st5 (and (fx>= fifo-rd 0) (not (tr/blob-write-safe dir-fd "fifo.bin" src 6))
+                            (fx>= (c-open (in-dir dir "fifo.bin") 2048 0) 0))
+                   "a fifo with a reader is refused by kind and left in place")))
+    (if (fx>= fifo-rd 0) (c-close fifo-rd))
+    (c-free src)
+    st6))
+
+;; The shared ring file: exclusive creation, bytes that outlive the mapping, and a symlink that cannot claim the name.
+(def- test-shm ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let* ((shm (tr/shm-create-safe dir-fd "rpc.shm" 4096))
+         (st1 (chk st0 (and (not (fx= (tr/WireShm-ptr shm) 0)) (fx= (tr/WireShm-nbytes shm) 4096)
+                            (fx>= (tr/WireShm-fd shm) 0))
+                   "shared region maps"))
+         (st2 (chk st1 (fx= (tr/WireShm-nbytes (tr/shm-create-safe dir-fd "rpc.shm" 4096)) -1)
+                   "a second ring cannot take the name")))
+    (fill-pattern (tr/WireShm-ptr shm) 0 4096)
+    (let* ((st3 (chk st2 (tr/shm-close! shm) "shared region closes"))
+           (back (tr/blob-read-safe dir-fd "rpc.shm" 4096))
+           (expect (c-malloc 4096))
+           (st4 (progn (fill-pattern expect 0 4096)
+                       (chk st3 (and (fx= (tr/WireBlob-nbytes back) 4096)
+                                     (fx= (c-memcmp expect (tr/WireBlob-ptr back) 4096) 0))
+                            "ring bytes reach the file")))
+           (st5 (chk st4 (and (fx= (tr/WireShm-nbytes (tr/shm-create-safe dir-fd "link.bin" 4096)) -1)
+                              (fx= (tr/WireShm-nbytes (tr/shm-create-safe dir-fd "zero.shm" 0)) -1)
+                              (fx= (tr/WireShm-nbytes (tr/shm-create-safe dir-fd "../x.shm" 4096)) -1))
+                     "a symlink, an empty ring and a traversal name all fail")))
+      (tr/blob-free! back)
+      (c-free expect)
+      st5)))
+
+;; Line framing on one connection: pipelines, bad bytes that cost one line, the exact cap, then a partial goodbye.
+(def- test-lines ((st0 i64) (lfd i64) (sock str)) -> i64 (!io !ffi)
+  (let ((p (pair-up lfd sock)))
+    (if (fx< p 0)
+      (chk st0 nil "connect and accept")
+      (let* ((cli (pair-cli p))
+             (srv (pair-srv p))
+             (r (tr/fd-reader-new srv))
+             (cap (tr/transport-max-line-bytes))
+             (st1 (chk st0 (and (not (fx= r 0)) (fx= (tr/fd-write-str cli "one\ntwo\n\n") 9)) "pipelined write"))
+             (st2 (chk st1 (and (line-is (tr/fd-read-line! r cap) (tr/wire-line-ok) "one")
+                                (line-is (tr/fd-read-line! r cap) (tr/wire-line-ok) "two")
+                                (line-is (tr/fd-read-line! r cap) (tr/wire-line-ok) ""))
+                       "pipelined lines keep their boundaries"))
+             (st3 (progn (tr/fd-write-str cli (cat "bad" (bytes-byte 13) "line\nfine\n"))
+                         (chk st2 (and (fx= (tr/WireLine-status (tr/fd-read-line! r cap)) (tr/wire-line-cr))
+                                       (line-is (tr/fd-read-line! r cap) (tr/wire-line-ok) "fine"))
+                              "a CR costs its own line only")))
+             (st4 (progn (tr/fd-write-str cli (cat "a" (bytes-byte 0) (bytes-byte 13) "b\nnext\n"))
+                         (chk st3 (and (fx= (tr/WireLine-status (tr/fd-read-line! r cap)) (tr/wire-line-nul))
+                                       (line-is (tr/fd-read-line! r cap) (tr/wire-line-ok) "next"))
+                              "NUL outranks CR and the stream survives")))
+             (st5 (progn (tr/fd-write-str cli "123456789012345\n")
+                         (chk st4 (line-is (tr/fd-read-line! r 16) (tr/wire-line-ok) "123456789012345")
+                              "a frame of exactly the cap fits, LF included")))
+             (st5b (progn (tr/fd-write-str cli "a\npart")
+                          (let ((first (tr/fd-read-line! r cap)))
+                            (tr/fd-write-str cli "ial-done\n")
+                            (chk st5 (and (line-is first (tr/wire-line-ok) "a")
+                                          (line-is (tr/fd-read-line! r cap) (tr/wire-line-ok) "partial-done"))
+                                 "a line split across reads compacts and completes")))))
+        (tr/fd-write-str cli "a\nlong-partial")
+        (tr/fd-read-line! r cap)
+        ;; The next bytes are shorter than what the scan has seen, so a scan position that compaction leaves behind
+        ;; would step over the LF and join two lines.
+        (tr/fd-write-str cli "\nnext-line-that-is-longer\n")
+        (let* ((st5c (chk st5b (and (line-is (tr/fd-read-line! r cap) (tr/wire-line-ok) "long-partial")
+                                    (line-is (tr/fd-read-line! r cap) (tr/wire-line-ok) "next-line-that-is-longer"))
+                          "compaction moves the scan position with the bytes")))
+        (tr/fd-write-str cli "partial")
+        (tr/fd-close cli)
+        (let ((st6 (chk st5c (and (line-is (tr/fd-read-line! r cap) (tr/wire-line-eof) "partial")
+                                 (line-is (tr/fd-read-line! r cap) (tr/wire-line-eof) ""))
+                        "end of file carries the partial line once")))
+          (tr/fd-reader-free! r)
+          (tr/fd-close srv)
+          st6))))))
+
+;; A line past the cap kills its reader, and a short exact read says how much actually arrived.
+(def- test-limits ((st0 i64) (lfd i64) (sock str)) -> i64 (!io !ffi)
+  (let ((p (pair-up lfd sock)))
+    (if (fx< p 0)
+      (chk st0 nil "second connection")
+      (let* ((cli (pair-cli p)) (srv (pair-srv p)) (r (tr/fd-reader-new srv)))
+        (tr/fd-write-str cli "0123456789abcdef")
+        (let ((st1 (chk st0 (and (fx= (tr/WireLine-status (tr/fd-read-line! r 16)) (tr/wire-line-too-long))
+                                 (fx= (tr/WireLine-status (tr/fd-read-line! r 16)) (tr/wire-line-too-long))
+                                 (fx= (tr/WireLine-status (tr/fd-read-line! 0 16)) (tr/wire-line-io))
+                                 (fx= (tr/WireLine-status (tr/fd-read-line! r 0)) (tr/wire-line-io)))
+                        "sixteen bytes without an LF pass a sixteen byte cap for good")))
+          (tr/fd-reader-free! r)
+          (tr/fd-close cli)
+          (tr/fd-close srv)
+          (let ((q (pair-up lfd sock)))
+            (if (fx< q 0)
+              (chk st1 nil "third connection")
+              (let* ((buf (c-malloc 16))
+                     (st2 (progn (tr/fd-write-str (pair-cli q) "hello") (tr/fd-close (pair-cli q))
+                                 (chk st1 (and (fx= (tr/fd-read-exact (pair-srv q) buf 10) 5)
+                                               (fx= (tr/fd-read-exact (pair-srv q) buf 0) 0)
+                                               (fx= (tr/fd-read-exact (pair-srv q) 0 4) -1)
+                                               (fx= (tr/fd-write-exact -1 buf 4) -1)
+                                               (fx= (tr/fd-write-str (pair-srv q) "") 0))
+                                      "an exact read reports a short stream as short"))))
+                (c-free buf)
+                (tr/fd-close (pair-srv q))
+                st2))))))))
+
+;; Writes a block and leaves the process with the outcome, for payloads a socket buffer cannot hold at once. The child
+;; frees its copies of the block, a second block and a reader (0 for none), so a leak check of the child stays clean.
+(def- child-write ((fd i64) (buf i64) (n i64) (other i64) (r i64)) -> nil !ffi
+  (let ((sent (tr/fd-write-exact fd buf n)))
+    (c-free buf)
+    (c-free other)
+    (tr/fd-reader-free! r)
+    (c-exit-now (if (fx= sent n) 0 1))))
+
+;; One mebibyte of binary payload in one exact write against one exact read, every byte compared.
+(def- test-big ((st0 i64) (lfd i64) (sock str)) -> i64 (!io !ffi)
+  (let ((p (pair-up lfd sock)))
+    (if (fx< p 0)
+      (chk st0 nil "payload connection")
+      (let* ((n 1048576) (src (c-malloc n)) (dst (c-malloc n)))
+        (fill-pattern src 0 n)
+        (let ((pid (c-fork)))
+          (if (fx= pid 0) (child-write (pair-cli p) src n dst 0))
+          (let ((st1 (chk st0 (and (fx> pid 0) (fx= (tr/fd-read-exact (pair-srv p) dst n) n)
+                                   (fx= (c-memcmp src dst n) 0) (reap pid))
+                          "1 MiB binary payload round trips byte for byte")))
+            (c-free src) (c-free dst)
+            (tr/fd-close (pair-cli p)) (tr/fd-close (pair-srv p))
+            st1))))))
+
+;; A line far past the first buffer, written by a child while the reader grows under it.
+(def- test-long-line ((st0 i64) (lfd i64) (sock str)) -> i64 (!io !ffi)
+  (let ((p (pair-up lfd sock)))
+    (if (fx< p 0)
+      (chk st0 nil "long line connection")
+      (let* ((n 300000) (src (c-malloc (fx+ n 1))) (r (tr/fd-reader-new (pair-srv p))))
+        (fill-letters src 0 n)
+        (ffi-write-u8 src n 10)
+        (let ((pid (c-fork)))
+          (if (fx= pid 0) (child-write (pair-cli p) src (fx+ n 1) 0 r))
+          (let* ((line (tr/fd-read-line! r (tr/transport-max-line-bytes)))
+                 (text (tr/WireLine-text line))
+                 (st1 (chk st0 (and (fx= (tr/WireLine-status line) (tr/wire-line-ok)) (fx= (len text) n)
+                                    (fx= (byte text 0) 65) (fx= (byte text 299999) (fx+ 65 (fxmod 299999 26)))
+                                    (reap pid))
+                           "a 300000 byte line grows the reader and arrives whole")))
+            (c-free src)
+            (tr/fd-reader-free! r)
+            (tr/fd-close (pair-cli p)) (tr/fd-close (pair-srv p))
+            st1))))))
+
+;; Writing to a closed peer, several times over, until the kernel says so.
+(def- write-until-epipe ((fd i64) (left i64)) -> bool !ffi
+  (cond
+    ((fx<= left 0) nil)
+    ((fx= (tr/fd-write-str fd "gone\n") -1) (fx= (tr/transport-errno) 32))
+    (t (write-until-epipe fd (fx- left 1)))))
+
+;; Listener manners: no clobbering a bound path, no absurd paths, and SIGPIPE turned into a plain error.
+(def- test-socket-edges ((st0 i64) (lfd i64) (sock str) (dir str)) -> i64 (!io !ffi)
+  (let* ((st1 (chk st0 (and (fx= (tr/unix-listen sock) -1)
+                            (fx= (tr/unix-connect (in-dir dir "nobody.sock")) -1)
+                            (fx= (tr/unix-listen "") -1)
+                            (fx= (tr/unix-listen (cat sock sock sock sock sock)) -1)
+                            (fx= (tr/unix-accept -1) -1))
+                   "a bound path, a missing peer and an overlong path all fail cleanly"))
+         (p (pair-up lfd sock)))
+    (if (fx< p 0)
+      (chk st1 nil "sigpipe connection")
+      (progn (tr/fd-close (pair-srv p))
+             (let ((st2 (chk st1 (write-until-epipe (pair-cli p) 100) "a closed peer gives EPIPE, not death")))
+               (tr/fd-close (pair-cli p))
+               st2)))))
+
+;; Last, because a pending stop stays pending: both signals queue, and accept and line reads notice promptly.
+(def- test-signals ((st0 i64) (lfd i64) (sock str)) -> i64 (!io !ffi)
+  (let* ((p (pair-up lfd sock))
+         (st1 (chk st0 (and (fx>= p 0) (not (tr/daemon-stop-requested?))
+                            (fx> (tr/daemon-pid) 0) (fx> (tr/daemon-ppid) 0))
+                   "no stop is pending yet")))
+    (c-kill (tr/daemon-pid) 13)
+    (let* ((st2 (chk st1 (not (tr/daemon-stop-requested?)) "SIGPIPE is ignored, not queued as a stop"))
+           (kid (c-fork)))
+      (if (fx= kid 0) (progn (c-kill (tr/daemon-pid) 2) (c-exit-now (if (tr/daemon-stop-requested?) 0 1))))
+      (let ((st2b (chk st2 (reap kid) "SIGINT queues on its own in a child")))
+    (c-kill (tr/daemon-pid) 15)
+      (let* ((r (tr/fd-reader-new (pair-srv p)))
+             (st3 (chk st2b (and (tr/daemon-stop-requested?) (tr/daemon-stop-requested?))
+                       "SIGTERM queues and stays readable"))
+             (st4 (chk st3 (fx= (tr/WireLine-status (tr/fd-read-line! r 1024)) (tr/wire-line-stopped))
+                       "a line reader wakes for the stop"))
+             (st5 (chk st4 (fx= (tr/unix-accept lfd) -1) "accept wakes for the stop")))
+        (tr/fd-reader-free! r)
+        (tr/fd-close (pair-cli p))
+        (tr/fd-close (pair-srv p))
+        st5)))))
+
+;; Removes every fixture, then proves it by removing the directory itself.
+(def- cleanup ((st0 i64) (dir str) (dir-fd i64) (lfd i64) (sock str)) -> i64 (!io !ffi)
+  (tr/fd-close lfd)
+  (let ((st1 (chk st0 (and (tr/unix-unlink sock)
+                           (tr/blob-unlink-safe dir-fd "blob.bin") (tr/blob-unlink-safe dir-fd "empty.bin")
+                           (tr/blob-unlink-safe dir-fd "real.bin") (tr/blob-unlink-safe dir-fd "link.bin")
+                           (tr/blob-unlink-safe dir-fd "escape.bin") (tr/blob-unlink-safe dir-fd "fifo.bin")
+                           (tr/blob-unlink-safe dir-fd "rpc.shm") (tr/blob-unlink-safe dir-fd "dirlink"))
+                  "fixtures unlink by checked names")))
+    (c-rmdir (in-dir dir "subdir"))
+    (tr/fd-close dir-fd)
+    (chk st1 (fx= (c-rmdir dir) 0) "the directory leaves empty")))
+
+;; Builds the directory and listener, then runs every group, signals last.
+(def- run ((dir str)) -> i64 (!io !ffi)
+  (let* ((dir-fd (tr/dir-open-safe dir))
+         (sock (in-dir dir "s.sock"))
+         (lfd (tr/unix-listen sock))
+         (st0 (chk 0 (and (fx>= dir-fd 0) (fx>= lfd 0)) "directory and listener open")))
+    (if (or (fx< dir-fd 0) (fx< lfd 0))
+      st0
+      (cleanup (test-signals (test-socket-edges (test-long-line (test-big (test-limits (test-lines
+                 (test-shm (test-hostile (test-blobs (test-names st0) dir-fd) dir dir-fd) dir dir-fd)
+                 lfd sock) lfd sock) lfd sock) lfd sock) lfd sock dir) lfd sock)
+               dir dir-fd lfd sock))))
+
+;; Arms the signals first, makes a private directory, and returns 0 only when every check passed.
+(def main () -> i64 (!io !ffi)
+  (let* ((armed (tr/install-daemon-signals!))
+         (tmpl (cstr "/tmp/alien-p1-transport-XXXXXX"))
+         (made (c-mkdtemp tmpl))
+         (raw (if (fx= made 0) nil (ffi-read-cstr tmpl 256)))
+         (dir (if (stringp raw) raw "")))
+    (c-free tmpl)
+    (if (or (not armed) (fx= (len dir) 0))
+      (progn (print "[FAIL] signals or temporary directory") 1)
+      (let* ((st (run dir))
+             (fails (fx/ st 1000000))
+             (total (fxmod st 1000000)))
+        (print (if (fx= fails 0)
+                 (cat "P1_TRANSPORT_TEST_PASSED " (str total) " checks")
+                 (cat "P1_TRANSPORT_TEST failed " (str fails) " of " (str total) " checks")))
+        (if (fx= fails 0) 0 1)))))

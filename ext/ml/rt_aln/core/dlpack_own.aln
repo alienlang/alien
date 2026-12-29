@@ -65,10 +65,11 @@
 ;;; happened, and retirement calls the captured pointer without reading or writing the
 ;;; descriptor again, so a descriptor in read-only memory retires like any other.
 ;;;
-;;; The descriptor reader lives here as private code, and that placement carries rule 2.
-;;; Validation and the commit point sit in one module, so no caller can validate a descriptor,
-;;; watch it change, and then register something else under the earlier answer. The reader
-;;; speaks the legacy DLManagedTensor (DLPack v0.8) and DLManagedTensorVersioned (v1.0, with
+;;; The descriptor reader lives here beside the commit point, and that placement carries rule 2.
+;;; dl-own-import! always reads the descriptor itself, so no caller can validate one, watch it
+;;; change, and then register something else under the earlier answer. core.dlpack uses the same
+;;; reader and checks through dl-read-descriptor and dl-export-err, and never registers.
+;;; The reader speaks the legacy DLManagedTensor (DLPack v0.8) and DLManagedTensorVersioned (v1.0, with
 ;;; its version word and flags) at the LP64 offsets the C runtime pins, and it validates
 ;;; everything readable before the ledger sees it: device, dtype, rank, shape, strides,
 ;;; alignment, byte offset, and byte-size overflow, under the same 64 GiB slot ceiling the
@@ -116,7 +117,8 @@
           dl-own-entry dl-own-stats
           dl-own-register-pool! dl-own-wrap-cuda! dl-own-import!
           dl-own-retire! dl-own-retire-with-alloc! dl-own-retire-all! dl-own-retire-all-with-alloc!
-          dl-own-rebind-cuda! dl-own-check-export dl-own-exportable?)
+          dl-own-rebind-cuda! dl-own-check-export dl-own-exportable?
+          dl-read-descriptor dl-tensor-nbytes dl-export-err)
 
   (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -356,6 +358,10 @@
                  (and (>= (car strides) 0) (<= (car strides) (i64-max))))
              (strides-in-range-p (cdr shape) (cdr strides)))))
 
+  ;; True when every value fits the int64 field of a descriptor.
+  (def- int64s-p ((xs (list int))) -> bool
+    (or (null xs) (and (>= (car xs) (- -1 (i64-max))) (<= (car xs) (i64-max)) (int64s-p (cdr xs)))))
+
   ;; What is wrong with strides for shape, or "". Nil strides mean compact, an empty tensor's
   ;; strides describe no memory so the C runtime does not look at them, and anything genuinely
   ;; strided is refused the way the C runtime refuses it: slots hold compact buffers, not views.
@@ -402,6 +408,24 @@
         ((> (+ addr (* numel esz)) (addr-space))
          "ERR_INVALID_ARG buffer runs past the address space")
         (t ""))))
+
+  ;; Bytes of a tensor whose shape and dtype passed the checks above.
+  (def dl-tensor-nbytes ((shape (list int)) (dt i64)) -> int
+    (* (shape-numel shape) (rt-dtype-elem-bytes dt)))
+
+  ;; What is wrong with a tensor about to go out in a descriptor, or "". Beyond the reader's own
+  ;; checks, every compact stride has to fit int64 even for an empty tensor, because a consumer
+  ;; that sees a NULL strides pointer computes them for itself.
+  (def dl-export-err ((data int) (dt i64) (shape (list int)) (strides (list int))
+                      (device-type i64) (device-id i64)) -> str
+    (let ((e (first-err (shape-err shape dt) (device-err device-type device-id))))
+      (cond
+        ((not (equal e "")) e)
+        ((not (dims-in-range-p (dl-compact-strides shape)))
+         "ERR_INVALID_ARG compact strides of the shape overflow int64")
+        ;; An export writes every stride, so each has to fit int64 even where its value does not matter.
+        ((not (int64s-p strides)) "ERR_INVALID_ARG negative or overflowing strides")
+        (t (first-err (strides-err shape strides) (buffer-err data dt (shape-numel shape)))))))
 
   ;; ---- Import ---------------------------------------------------------------
 
@@ -484,6 +508,11 @@
            ((not (or (= flags 0) (= flags 1) (= flags 2) (= flags 3)))
             (fail "ERR_UNSUPPORTED DLPack flags outside read-only and copied"))
            (t (import-core dl-versioned-ptr 32 (or (= flags 1) (= flags 3)) t)))))))
+
+  ;; Reads and validates the descriptor at managed in either layout, for core.dlpack. This takes no
+  ;; ownership and registers nothing.
+  (def dl-read-descriptor ((managed int) (versioned bool)) -> (pair sym any) !ffi
+    (if versioned (dlpack-import-versioned! managed) (dlpack-import-tensor! managed)))
 
   ;; ---- Calling foreign deleters ---------------------------------------------
 
