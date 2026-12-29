@@ -414,6 +414,12 @@
           (print "::endgroup::")
           (report-results (cdr results) verbose pass (fx+ fail 1) skips))))))
 
+;; Set this process, and so every suite, to write no core dumps: tests of traps crash hundreds of children on purpose. When
+;; /proc/sys/kernel/core_pattern starts with a `|`, as on many Linux systems, the kernel ignores a limit of 0 and hands each
+;; crash to a program, which can take a second. It writes nothing for a limit of 1 byte. Without prlimit the limit stays.
+(def- stop-core-dumps () -> any !exec
+  (sh/exec-cmd (list "/bin/sh" "-c" "! [ -x /usr/bin/prlimit ] || /usr/bin/prlimit --core=1: --pid \"$PPID\"") ""))
+
 ;; Execute the `listed` suites, or without any the suites found under `dir`, in parallel. Return 0 iff every suite passed.
 (def- run-mt-suite ((dir str) (listed (list MtSuite)) (jobs i64) (si i64) (sn i64) (tsecs i64) (no-skip bool) (strict-skips bool) (verbose bool))
   -> i64 (!io !fs-ro !exec !actors !try)
@@ -467,6 +473,7 @@
                                      (if (fx> sn 1) (cat " shard=" (str si) "/" (str sn)) "")
                                      (if no-skip " ALIEN_NO_SKIP=1" "")
                                      (if strict-skips " --strict-skips" "") ") ===")))
+                      (_ (stop-core-dumps))
                       (results (sh/run-parallel jobs job-list))
                       (tally (report-results results verbose 0 0 0))
                       (passed (at tally 0))
