@@ -2047,6 +2047,7 @@
       #("v256-const-hoist-determinism" "v256det" "tests/compiler/simd/v256_const_hoist_determinism_test.aln")
       #("stage2-compile-speed-parity" "s2csp" "tests/compiler/driver/stage2_compile_speed_parity_test.aln")
       #("o2-compile-time-parity" "o2ctp" "tests/compiler/perf/o2_compile_time_parity_test.aln")
+      #("r4dp-caller-index" "r4dpindex" "tests/compiler/perf/r4dp_caller_index_test.aln")
       #("jit-export-a64-storex-lean" "jitxsl" "tests/compiler/driver/jit_export_a64_storex_lean_test.aln")
       #("live-codegen-demand-shake" "lcds" "tests/compiler/binary_size/live_codegen_demand_shake_test.aln")
       #("par-fused-qs-gc64k" "pfqsgc" "tests/compiler/binary_size/par_fused_qs_gc64k_test.aln")

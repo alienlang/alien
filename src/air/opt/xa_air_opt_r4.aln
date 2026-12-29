@@ -2070,59 +2070,38 @@
         idx
         (xa-air-r4dp-find-dead-param fn (cdr ps) blks nb (fx+ idx 1))))))
 
-;; Verify EVERY `call` and `tailcall` across `fns` to `nm` has exact arity `np` (and optionally var arg at `req-var-idx`).
-(def- xa-air-r4dp-callers-arity-ok (fns nm (np i64) (req-var-idx i64) skip-nm)
-  (if (null fns)
-    t
-    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)))
-      (cond
-        ((and (not (null skip-nm)) (equal (str (xa-air-fn-name fn)) skip-nm))
-         (xa-air-r4dp-callers-arity-ok (cdr fns) nm np req-var-idx skip-nm))
-        ((xa-air-r4dp-blks-arity-ok blks 0 (vec-len blks) nm np req-var-idx)
-         (xa-air-r4dp-callers-arity-ok (cdr fns) nm np req-var-idx skip-nm))
-        (t nil)))))
-(def- xa-air-r4dp-blks-arity-ok ((blks vec) (b i64) (nb i64) nm (np i64) (req-var-idx i64))
-  (if (fx>= b nb) t
-    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-           (tm-ok (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "tailcall")
-                           (pairp (xa-air-term-args tm)) (eq (xa-air-v-op-tag (car (xa-air-term-args tm))) 'imm-sym)
-                           (equal (str (xa-air-v-op-arg1 (car (xa-air-term-args tm)))) nm))
-                    (let ((as (cdr (xa-air-term-args tm))))
-                      (and (fx= (xa-list-len as) np)
-                           (or (fx< req-var-idx 0) (eq (xa-air-v-op-tag (nth req-var-idx as)) 'var))))
-                    t)))
-      (if (and tm-ok (xa-air-r4dp-iv-arity-ok iv 0 (vec-len iv) nm np req-var-idx))
-        (xa-air-r4dp-blks-arity-ok blks (fx+ b 1) nb nm np req-var-idx)
-        nil))))
-(def- xa-air-r4dp-iv-arity-ok ((iv vec) (i i64) (n i64) nm (np i64) (req-var-idx i64))
-  (if (fx>= i n) t
-    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
-      (if (and (equal op "call") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
-               (equal (str (xa-air-v-op-arg1 (car as))) nm))
-        (let ((cargs (cdr as)))
-          (if (and (fx= (xa-list-len cargs) np)
-                   (or (fx< req-var-idx 0) (eq (xa-air-v-op-tag (nth req-var-idx cargs)) 'var)))
-            (xa-air-r4dp-iv-arity-ok iv (fx+ i 1) n nm np req-var-idx)
-            nil))
-        (xa-air-r4dp-iv-arity-ok iv (fx+ i 1) n nm np req-var-idx)))))
-(def- xa-air-r4dp-collect (all-fns fns ptw-m bad-m dp-m)
+;; Check only this callee's sites. Order is irrelevant to the conjunction; callers pass nil to include self calls.
+(def- xa-air-r4dp-callers-arity-ok (sites (np i64) (req-var-idx i64) skip-nm)
+  (cond
+    ((null sites) t)
+    ((eq sites t) nil)
+    (t
+     (let* ((site (car sites)) (as (cdr site)))
+       (and (or (and (not (null skip-nm)) (equal (car site) skip-nm))
+                (and (fx= (xa-list-len as) np)
+                     (or (fx< req-var-idx 0) (eq (xa-air-v-op-tag (nth req-var-idx as)) 'var))))
+            (xa-air-r4dp-callers-arity-ok (cdr sites) np req-var-idx skip-nm))))))
+
+;; Select dead parameters against the original call sites, before rewriting any function.
+(def- xa-air-r4dp-collect (fns ptw-m callers dp-m)
   (if (null fns) dp-m
     (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (at (xa-air-fn-attrs fn))
-           (ps (xa-air-fn-params fn)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
-      (if (or (not (has ptw-m nm)) (has bad-m nm) (not (xa-air-opt-loop-enabled-p fn))
+           (ps (xa-air-fn-params fn)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+           (sites (if (has ptw-m nm) (get callers nm) t)))
+      (if (or (eq sites t) (not (xa-air-opt-loop-enabled-p fn))
               (xa-air-v-has-attr-p at "raw-mv") (xa-air-v-has-attr-p at "ffi-export")
               (xa-air-r4dp-has-abi-p at)
               (not (fx= (xa-list-len (xa-air-fn-rets fn)) 1)) (fx< (xa-list-len ps) 2))
-        (xa-air-r4dp-collect all-fns (cdr fns) ptw-m bad-m dp-m)
+        (xa-air-r4dp-collect (cdr fns) ptw-m callers dp-m)
         (let* ((bi (xa-air-fn-blkidx fn))
                (preds-m (nth 0 (xa-air-opt-blks-pri-v blks bi)))
                (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
                ;; Require entry block `b0` has ZERO predecessors so dropping param `di` never desyncs backedge jump args!
                (b0-ok (and (null (xa-air-opt-dp-preds-at preds-m 0)) (not (has it (str (xa-air-blk-name (vec-ref blks 0)))))))
                (di (if b0-ok (xa-air-r4dp-find-dead-param fn ps blks nb 0) -1))
-               (dp1 (if (and (fx> di 0) (xa-air-r4dp-callers-arity-ok all-fns nm (xa-list-len ps) -1 nil))
+               (dp1 (if (and (fx> di 0) (xa-air-r4dp-callers-arity-ok sites (xa-list-len ps) -1 nil))
                       (put dp-m nm (cons di (xa-list-len ps))) dp-m)))
-          (xa-air-r4dp-collect all-fns (cdr fns) ptw-m bad-m dp1))))))
+          (xa-air-r4dp-collect (cdr fns) ptw-m callers dp1))))))
 (def- xa-air-r4dp-rw-iv ((iv vec) (i i64) (n i64) dp-m acc chg)
   (if (fx>= i n) (cons (if chg (xa-air-list-to-vec (reverse acc)) iv) chg)
     (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
@@ -2170,39 +2149,58 @@
   (if (null fns) (reverse acc)
     (xa-air-r4dp-map-fns (cdr fns) dp-m (cons (xa-air-r4dp-rw-fn (car fns) dp-m) acc))))
 
-;; Collect every function symbol appearing anywhere other than as the direct callee of a `call`/`tailcall` (fail-closed!).
-(def- xa-air-r4dp-bad-ops (ops wl m)
+;; A PTW symbol outside the direct callee operand escapes, including inside edge and switch operands.
+(def- xa-air-r4dp-bad-ops (ops wl ptw-m m)
   (cond
-    ((null ops) (if (null wl) m (xa-air-r4dp-bad-ops (car wl) (cdr wl) m)))
+    ((null ops) (if (null wl) m (xa-air-r4dp-bad-ops (car wl) (cdr wl) ptw-m m)))
     (t (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
          (cond
-           ((eq tg 'imm-sym) (xa-air-r4dp-bad-ops (cdr ops) wl (put m (str (xa-air-v-op-arg1 a)) t)))
-           ((eq tg 'blk-ref) (xa-air-r4dp-bad-ops (xa-air-v-op-arg2 a) (cons (cdr ops) wl) m))
-           ((eq tg 'sw-arm) (xa-air-r4dp-bad-ops (list (nth 2 a)) (cons (cdr ops) wl) m))
-           (t (xa-air-r4dp-bad-ops (cdr ops) wl m)))))))
-(def- xa-air-r4dp-bad-iv ((iv vec) (i i64) (n i64) m)
+           ((eq tg 'imm-sym)
+            (let ((nm (str (xa-air-v-op-arg1 a))))
+              (xa-air-r4dp-bad-ops (cdr ops) wl ptw-m (if (has ptw-m nm) (put m nm t) m))))
+           ((eq tg 'blk-ref) (xa-air-r4dp-bad-ops (xa-air-v-op-arg2 a) (cons (cdr ops) wl) ptw-m m))
+           ((eq tg 'sw-arm) (xa-air-r4dp-bad-ops (list (nth 2 a)) (cons (cdr ops) wl) ptw-m m))
+           (t (xa-air-r4dp-bad-ops (cdr ops) wl ptw-m m)))))))
+
+;; Bucket direct sites by callee. `t` replaces a bucket for an escaped twin, which neither pass may change.
+(def- xa-air-r4dp-index-ops (as direct-p caller ptw-m m)
+  (if (and direct-p (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym))
+    (let* ((nm (str (xa-air-v-op-arg1 (car as)))) (args (cdr as))
+           (m1 (if (has ptw-m nm)
+                 (let ((sites (get m nm)))
+                   (if (eq sites t) m (put m nm (cons (cons caller args) sites))))
+                 m)))
+      (xa-air-r4dp-bad-ops args nil ptw-m m1))
+    (xa-air-r4dp-bad-ops as nil ptw-m m)))
+
+;; Visit each instruction once, excluding only a `call`'s direct symbol from the escape scan.
+(def- xa-air-r4dp-index-iv ((iv vec) (i i64) (n i64) caller ptw-m m)
   (if (fx>= i n) m
-    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
-           (ops (if (and (equal op "call") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)) (cdr as) as)))
-      (xa-air-r4dp-bad-iv iv (fx+ i 1) n (xa-air-r4dp-bad-ops ops nil m)))))
-(def- xa-air-r4dp-bad-blks ((blks vec) (b i64) (nb i64) m)
+    (let ((ins (vec-ref iv i)))
+      (xa-air-r4dp-index-iv iv (fx+ i 1) n caller ptw-m
+        (xa-air-r4dp-index-ops (xa-air-inst-args ins) (equal (str (xa-air-inst-op ins)) "call") caller ptw-m m)))))
+
+;; Scan every block (including unreachable ones), treating `tailcall` like `call`.
+(def- xa-air-r4dp-index-blks ((blks vec) (b i64) (nb i64) caller ptw-m m)
   (if (fx>= b nb) m
-    (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk))
-           (m1 (xa-air-r4dp-bad-iv (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) m))
-           (tops (if (null tm) nil
-                   (let ((as (xa-air-term-args tm)))
-                     (if (and (equal (str (xa-air-term-op tm)) "tailcall") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym))
-                       (cdr as) as)))))
-      (xa-air-r4dp-bad-blks blks (fx+ b 1) nb (xa-air-r4dp-bad-ops tops nil m1)))))
-(def- xa-air-r4dp-collect-bad (fns m)
+    (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk)) (iv (xa-air-blk-insts blk))
+           (m1 (xa-air-r4dp-index-iv iv 0 (vec-len iv) caller ptw-m m)))
+      (xa-air-r4dp-index-blks blks (fx+ b 1) nb caller ptw-m
+        (if (null tm) m1
+          (xa-air-r4dp-index-ops (xa-air-term-args tm) (equal (str (xa-air-term-op tm)) "tailcall") caller ptw-m m1))))))
+
+;; Index all callers, including roots and exports. Each pass builds this from its own pre-rewrite snapshot.
+(def- xa-air-r4dp-index (fns ptw-m m)
   (if (null fns) m
-    (let ((blks (xa-air-fn-blocks (car fns))))
-      (xa-air-r4dp-collect-bad (cdr fns) (xa-air-r4dp-bad-blks blks 0 (vec-len blks) m)))))
-;; Eliminate dead return values on PTW twin functions across module `fns`.
+    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)))
+      (xa-air-r4dp-index (cdr fns) ptw-m
+        (xa-air-r4dp-index-blks blks 0 (vec-len blks) (str (xa-air-fn-name fn)) ptw-m m)))))
+
+;; Eliminate dead parameters on PTW twin functions across module `fns`.
 (def- xa-air-opt-r4-ptw-dead-ret-fns (fns)
   (let ((ptw-m (xa-air-r3-ptw-twins-map fns)))
     (if (fx= (map-len ptw-m) 0) fns
-      (let ((dp-m (xa-air-r4dp-collect fns fns ptw-m (xa-air-r4dp-collect-bad fns (map)) (map))))
+      (let ((dp-m (xa-air-r4dp-collect fns ptw-m (xa-air-r4dp-index fns ptw-m (map)) (map))))
         (if (fx= (map-len dp-m) 0) fns (xa-air-r4dp-map-fns fns dp-m nil))))))
 
 ;; Public R4 post-pass driver
@@ -2374,10 +2372,12 @@
                    (not (xa-air-r4uf-ops-in-m-p (xa-air-r4d2-drop-nth (cdr as) pidx 0 nil) fw-m)))
             (xa-air-r4uf-scan-fws-iv iv (fx+ i 1) n fname pidx fw-m)
             nil))))))
-(def- xa-air-r4uf-match-fn (all-fns fn ptw-m bad-m)
+;; Check external sites against the snapshot; the separate self-call check validates recursive forwarding.
+(def- xa-air-r4uf-match-fn (fn ptw-m callers)
   (let* ((nm (str (xa-air-fn-name fn))) (at (xa-air-fn-attrs fn))
+         (sites (if (has ptw-m nm) (get callers nm) t))
          (ps (xa-air-fn-params fn)) (np (xa-list-len ps)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
-    (if (or (not (has ptw-m nm)) (has bad-m nm) (not (xa-air-opt-loop-enabled-p fn))
+    (if (or (eq sites t) (not (xa-air-opt-loop-enabled-p fn))
             (xa-air-v-has-attr-p at "raw-mv") (xa-air-v-has-attr-p at "ffi-export")
             (xa-air-r4dp-has-abi-p at)
             (fx< np 2) (not (xa-air-r4-no-reg-p blks 0 nb)))
@@ -2388,7 +2388,7 @@
         (if (null hit) nil
           (let* ((pidx (nth 0 hit)) (pnm (nth 1 hit)) (vb (nth 2 hit)))
             (if (or (not (xa-air-r2u-facts-clean-p fn blks (put (put (map) pnm t) vb t)))
-                    (not (xa-air-r4dp-callers-arity-ok all-fns nm np pidx nm)))
+                    (not (xa-air-r4dp-callers-arity-ok sites np pidx nm)))
               nil
               (let ((chk (xa-air-r4uf-check-vb fn blks nb nm pidx np vb)))
                 (if (or (null chk) (fx= (map-len (nth 1 chk)) 0)) nil
@@ -2475,10 +2475,11 @@
                       (xa-air-term-src tm) (xa-air-term-attrs tm))))
           (xa-air-r4uf-rw-caller-blks blks (fx+ b 1) nb uf-m self-nm vt (put (put tk1 vb t) us t)
             (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) iv1 tm1 (xa-air-blk-attrs blk)) acc) t))))))
-(def- xa-air-r4uf-collect (all-fns fns ptw-m bad-m m)
+;; Select fixnum parameters before rewriting any callers or refreshing their AIR facts.
+(def- xa-air-r4uf-collect (fns ptw-m callers m)
   (if (null fns) m
-    (let* ((fn (car fns)) (sp (xa-air-r4uf-match-fn all-fns fn ptw-m bad-m)))
-      (xa-air-r4uf-collect all-fns (cdr fns) ptw-m bad-m (if (null sp) m (put m (str (xa-air-fn-name fn)) sp))))))
+    (let* ((fn (car fns)) (sp (xa-air-r4uf-match-fn fn ptw-m callers)))
+      (xa-air-r4uf-collect (cdr fns) ptw-m callers (if (null sp) m (put m (str (xa-air-fn-name fn)) sp))))))
 (def- xa-air-r4uf-map-fns (fns uf-m acc)
   (if (null fns) (reverse acc)
     (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (sp (get uf-m nm))
@@ -2503,7 +2504,7 @@
 (def xa-air-opt-r4-unbox-fix-param-fns (fns)
   (let ((ptw-m (xa-air-r3-ptw-twins-map fns)))
     (if (fx= (map-len ptw-m) 0) fns
-      (let ((uf-m (xa-air-r4uf-collect fns fns ptw-m (xa-air-r4dp-collect-bad fns (map)) (map))))
+      (let ((uf-m (xa-air-r4uf-collect fns ptw-m (xa-air-r4dp-index fns ptw-m (map)) (map))))
         (if (fx= (map-len uf-m) 0) fns (xa-air-r4uf-map-fns fns uf-m nil))))))
 
 ;; R7-4: 2-branch small-bitmask disjunction fusion -> single-branch LUT `((LUT >> (x & M)) & 1) != 0`
