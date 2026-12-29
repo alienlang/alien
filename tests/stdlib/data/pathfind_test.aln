@@ -1,7 +1,8 @@
 ;;; tests/stdlib/data/pathfind_test.aln -- Exact optimality oracles for pathfind (--strict-types --caps none).
 ;;; Verifies JPS == A* == Dijkstra on 240 grids, Theta* supercover LOS & dominance on 80 grids,
 ;;; multi-goal Flow Fields vs Dijkstra on 1,440+ cells, and CH == Bidir Dijkstra/A* == Dijkstra on
-;;; 600 queries across 12 directed weighted road networks, pinning a deterministic SHA-256 digest.
+;;; 600 queries across 12 directed weighted road networks, pinning a deterministic SHA-256 digest. Separate digests pin
+;;; every path, cost bit, expansion count, and tie-break of the grid engines, and line of sight is checked exhaustively.
 (import result :as r)
 (import query.pathfind :as pf)
 (import query.pathfind_limits :as pl)
@@ -636,6 +637,179 @@
                "scale-f64-weights rejects overflow/NaN/Inf without raising")))
     t))
 
+;; ---------------------------------------------------------------------------
+;; Exact grid search transcripts: every coordinate, cost bit, expansion count, and tie-break is pinned
+;; ---------------------------------------------------------------------------
+
+;; Appends the length and every lane of v.
+(def- feed-i32s ((sb !strbuf) (v i32-vec) (i i64)) -> !strbuf
+  (if (fx>= i (len v)) (feed-i64 sb i) (feed-i32s (feed-i64 sb (i32-vec-ref v i)) v (fx+ i 1))))
+
+;; Appends every observable field of a path, with the exact bits of its cost.
+(def- feed-path ((sb !strbuf) (p pf/GridPath)) -> !strbuf
+  (feed-i32s
+    (feed-i32s
+      (feed-i64 (feed-i64 (strbuf-push-f64! sb (pf/gridpath-cost p)) (pf/gridpath-expanded p)) (if (pf/gridpath-found p) 1 0))
+      (pf/gridpath-xs p) 0)
+    (pf/gridpath-ys p) 0))
+
+;; Appends a search result or its error text.
+(def- feed-res ((sb !strbuf) (x (r/Result pf/GridPath str))) -> !strbuf
+  (match x ((r/Ok p) (feed-path sb p)) ((r/Err e) (strbuf-push-str! sb e))))
+
+;; Appends every path of a batch.
+(def- feed-batch ((sb !strbuf) (ps (vec pf/GridPath)) (i i64)) -> !strbuf
+  (if (fx>= i (len ps)) sb (feed-batch (feed-path sb (at ps i)) ps (fx+ i 1))))
+
+;; Appends the distance bits and arrow of every flow-field cell.
+(def- feed-flow ((sb !strbuf) (ff pf/FlowField) (w i64) (h i64) (x i64) (y i64)) -> !strbuf
+  (cond
+    ((fx>= y h) sb)
+    ((fx>= x w) (feed-flow sb ff w h 0 (fx+ y 1)))
+    (t
+     (let ((n (pf/grid-flow-next ff x y)))
+       (feed-flow (feed-i64 (strbuf-push-f64! sb (pf/grid-flow-cost ff x y)) (fx+ (fx* (at n 0) 16) (at n 1))) ff w h (fx+ x 1) y)))))
+
+;; Movement and heuristic combination k: bit 0 picks 4-way, bit 1 corner cutting, and k / 4 the heuristic.
+(def- pin-opts ((k i64)) -> pf/GridOpts
+  (ok (pf/grid-opts (fx= (fxand k 1) 0) (fx= (fxand k 2) 2)
+        (cond ((fx< k 4) 'octile) ((fx< k 8) 'euclidean) ((fx< k 12) 'zero) (t 'manhattan)) (pf/default-path-limits)) "pin-opts"))
+
+;; One of four grid families: open, scattered obstacles, rooms, and comb mazes.
+(def- pin-grid ((i i64) (seed i64) (w i64) (h i64)) -> pf/GridMap
+  (cond
+    ((fx= (fxand i 3) 0) (ok (pf/grid-make w h) "pin-open"))
+    ((fx= (fxand i 3) 1) (make-rand-grid seed w h (fx+ 10 (rng-mod seed 34))))
+    ((fx= (fxand i 3) 2) (make-room-grid seed w h))
+    (t (make-maze-grid seed w h))))
+
+;; Single-query A* under all 14 admissible movement and heuristic combinations.
+(def- pin-astar ((g pf/GridMap) (sx i64) (sy i64) (gx i64) (gy i64) (k i64) (sb !strbuf)) -> !strbuf
+  (cond
+    ((fx>= k 16) sb)
+    ((and (fx>= k 12) (fx= (fxand k 1) 0)) (pin-astar g sx sy gx gy (fx+ k 1) sb))
+    (t (pin-astar g sx sy gx gy (fx+ k 1) (feed-res sb (pf/grid-astar-opts g sx sy gx gy (pin-opts k)))))))
+
+;; Batches of queries that reuse one workspace, including a start on its goal; the two JPS runs use a grid whose jump
+;; table was dropped by an edit.
+(def- pin-batch ((g pf/GridMap) (xs i32-vec) (ys i32-vec) (gxs i32-vec) (gys i32-vec) (k i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= k 6)
+    (let ((e (ok (pf/grid-set-blocked g (i32-vec-ref xs 0) (i32-vec-ref ys 0) nil) "pin-edit")))
+      (feed-batch (feed-batch sb (ok (pf/grid-jps-batch e xs ys gxs gys (pin-opts 0)) "pin-jps") 0)
+        (ok (pf/grid-jps-batch (ok (pf/grid-set-blocked g 0 0 t) "pin-edit2") xs ys gxs gys (pin-opts 0)) "pin-jps2") 0))
+    (let ((o (pin-opts (at (vec 1 4 6 8 10 13) k))))
+      (pin-batch g xs ys gxs gys (fx+ k 1) (feed-batch sb (ok (pf/grid-astar-batch g xs ys gxs gys o) "pin-batch") 0)))))
+
+;; Multi-goal flow fields with a repeated goal in all four movement modes, and the traced path from (sx, sy).
+(def- pin-flow ((g pf/GridMap) (gxs i32-vec) (gys i32-vec) (sx i64) (sy i64) (k i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= k 4) sb
+    (let ((ff (ok (pf/grid-flow-field-opts g gxs gys (pin-opts (fx+ 8 k))) "pin-flow")))
+      (pin-flow g gxs gys sx sy (fx+ k 1)
+        (feed-flow (feed-res sb (pf/grid-flow-trace ff sx sy)) ff (pf/grid-width g) (pf/grid-height g) 0 0)))))
+
+;; Transcribes one engine (0 A*, 1 batches, 2 Theta*, 3 flow fields) over 60 small grids and one 96 x 96 grid whose open
+;; list outgrows its first allocation.
+(def- pin-engine ((engine i64) (i i64) (seed i64) (sb !strbuf)) -> !strbuf
+  (if (fx> i 60) sb
+    (let* ((s1 (rng-next seed)) (s2 (rng-next s1)) (s3 (rng-next s2))
+           (w (if (fx= i 60) 96 (fx+ 1 (rng-mod s1 17)))) (h (if (fx= i 60) 96 (fx+ 1 (rng-mod s2 17))))
+           (g (pin-grid i s3 w h))
+           (xs (gen-goal-vec s1 w 0 3 (i32-vec-make 4 0))) (ys (gen-goal-vec s2 h 0 3 (i32-vec-make 4 0)))
+           (gxs (gen-goal-vec s3 w 0 3 (i32-vec-make 4 0))) (gys (gen-goal-vec (rng-next s3) h 0 3 (i32-vec-make 4 0)))
+           (sx (i32-vec-ref xs 0)) (sy (i32-vec-ref ys 0)) (gx (i32-vec-ref gxs 0)) (gy (i32-vec-ref gys 0)))
+      (pin-engine engine (fx+ i 1) s3
+        (cond
+          ((fx= engine 0) (pin-astar g sx sy gx gy 0 sb))
+          ((fx= engine 1) (pin-batch g xs ys gxs gys 0 sb))
+          ((fx= engine 2) (feed-res sb (pf/grid-theta-star g sx sy gx gy)))
+          (t (pin-flow g xs ys (i32-vec-ref gxs 1) (i32-vec-ref gys 1) 0 sb)))))))
+
+;; Compares one engine transcript with its pinned digest.
+(def- check-pin ((name str) (engine i64) (want str)) -> bool
+  (let ((got (cr/sha256-hex (strbuf-to-str (pin-engine engine 0 (fx+ 4242 engine) (strbuf-new 65536))))))
+    (assert-true (equal got want) (cat "grid transcript " name " changed: got " got))))
+
+;; Pins exact paths, costs, expansion counts, and tie-breaks of all grid engines.
+(def- run-grid-transcript-pins () -> bool
+  (and (check-pin "astar" 0 "2c055b1c2ff7bf43bf11026cca5a05d1839cc8dd20ce0c7bcba8e8d9a9f1b5f9")
+       (check-pin "batch" 1 "07348e58e2afb58bfba896ad579092e95ebc8f97a8308e2afec97bec8a7a1912")
+       (check-pin "theta" 2 "e70d209452ba8d1cdb2b2ab2bc5b98f69f19b5444d0ac82c0c5780d5f4a7fcd7")
+       (check-pin "flow" 3 "a810223dc8e647996dcdaa7f9141ff97c3f2b1a4c12df8426d44b0d696afaf8f")))
+
+;; True iff the closed unit square of blocked cell (cx, cy) meets the center-to-center segment.
+(def- segment-hits-cell? ((x0 i64) (y0 i64) (x1 i64) (y1 i64) (cx i64) (cy i64)) -> bool
+  (let* ((dx (fx- x1 x0)) (dy (fx- y1 y0)) (cr (fx- (fx* dx (fx- cy y0)) (fx* dy (fx- cx x0)))))
+    (and (fx>= cx (pl/i64-min x0 x1)) (fx<= cx (pl/i64-max x0 x1))
+         (fx>= cy (pl/i64-min y0 y1)) (fx<= cy (pl/i64-max y0 y1))
+         (fx<= (fx* 2 (pl/i64-abs cr)) (fx+ (pl/i64-abs dx) (pl/i64-abs dy))))))
+
+;; Line of sight by definition: no blocked cell of the w-wide grid touches the segment.
+(def- los-by-cells? ((cells u8-vec) (w i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (i i64)) -> bool
+  (cond
+    ((fx>= i (len cells)) t)
+    ((and (not (fx= (u8-vec-ref cells i) 0)) (segment-hits-cell? x0 y0 x1 y1 (fxmod i w) (fx/ i w))) nil)
+    (t (los-by-cells? cells w x0 y0 x1 y1 (fx+ i 1)))))
+
+;; Compares grid-los? with the definition for every ordered cell pair of g.
+(def- check-los-pairs ((g pf/GridMap) (w i64) (h i64) (k i64)) -> bool
+  (let* ((n (fx* w h)) (a (fx/ k n)) (b (fxmod k n))
+         (x0 (fxmod a w)) (y0 (fx/ a w)) (x1 (fxmod b w)) (y1 (fx/ b w)))
+    (if (fx>= k (fx* n n)) t
+      (let ((_ (assert-true (equal (pf/grid-los? g x0 y0 x1 y1) (los-by-cells? (pf/grid-cells g) w x0 y0 x1 y1 0))
+                 (cat "los " (str x0) "," (str y0) " -> " (str x1) "," (str y1)))))
+        (check-los-pairs g w h (fx+ k 1))))))
+
+;; Exhaustive line-of-sight checks on sparse 9 x 7 grids of growing density.
+(def- run-los-exhaustive ((i i64)) -> bool
+  (if (fx>= i 10) t
+    (let ((_ (check-los-pairs (make-rand-grid (fx+ 900 i) 9 7 (fx* i 3)) 9 7 0)))
+      (run-los-exhaustive (fx+ i 1)))))
+
+;; Crosses the edited grid e with A* (0), Theta* (1), or JPS (2) under an expansion limit.
+(def- limited-search ((e pf/GridMap) (engine i64) (max-exp i64)) -> (r/Result pf/GridPath str)
+  (let ((o (ok (pf/grid-opts t nil 'octile (ok (pf/path-limits 4096 16 16 max-exp 16) "limit")) "limit-opts")))
+    (cond
+      ((fx= engine 0) (pf/grid-astar-opts e 0 0 19 19 o))
+      ((fx= engine 1) (pf/grid-theta-star-opts e 0 0 19 19 o))
+      (t (pf/grid-jps-opts e 0 0 19 19 o)))))
+
+;; A search may expand exactly max-expansions cells: its own count succeeds and one less fails. The grid was edited, so
+;; JPS runs without a jump table.
+(def- run-expansion-limits ((engine i64)) -> bool
+  (if (fx>= engine 3) t
+    (let* ((g (make-rand-grid 31 20 20 25))
+           (e (ok (pf/grid-set-blocked (ok (pf/grid-set-blocked g 0 0 nil) "limit-edit") 19 19 nil) "limit-edit"))
+           (n (pf/gridpath-expanded (ok (limited-search e engine 4096) "limit-free")))
+           (_ (assert-true (and (fx> n 0)
+                                (match (limited-search e engine n) ((r/Ok p) (fx= (pf/gridpath-expanded p) n)) ((r/Err _) nil))
+                                (match (limited-search e engine (fx- n 1))
+                                  ((r/Ok _) nil)
+                                  ((r/Err m) (equal m "pathfind: max-expansions limit exceeded"))))
+                (cat "expansion limit of engine " (str engine)))))
+      (run-expansion-limits (fx+ engine 1)))))
+
+;; True iff x is the error text want.
+(def- (err-is? a) ((x (r/Result a str)) (want str)) -> bool
+  (match x ((r/Ok _) nil) ((r/Err e) (equal e want))))
+
+;; Every batch engine and flow fields reject a coordinate just outside a 5 x 3 grid in any lane and accept its corners.
+(def- run-coordinate-bounds () -> bool
+  (let* ((g (ok (pf/grid-make 5 3) "bounds-grid")) (z (i32-vec-make 2 0)) (o (pf/default-grid-opts))
+         (xm (i32-vec-from-list (list 0 4))) (ym (i32-vec-from-list (list 0 2)))
+         (xb (i32-vec-from-list (list 0 5))) (yb (i32-vec-from-list (list 0 3))) (neg (i32-vec-from-list (list 0 -1)))
+         (be "pathfind: batch query coordinate out of bounds") (fe "pathfind: flow-field goal out of bounds")
+         (_1 (assert-true (and (r/ok-p (pf/grid-astar-batch g xm ym z z o)) (r/ok-p (pf/grid-jps-batch g z z xm ym o))
+                               (r/ok-p (pf/grid-flow-field g xm ym)))
+               "corner coordinates are in bounds"))
+         (_2 (assert-true (and (err-is? (pf/grid-astar-batch g xb z z z o) be) (err-is? (pf/grid-astar-batch g z yb z z o) be)
+                               (err-is? (pf/grid-astar-batch g z z xb z o) be) (err-is? (pf/grid-astar-batch g z z z yb o) be)
+                               (err-is? (pf/grid-jps-batch g neg z z z o) be) (err-is? (pf/grid-jps-batch g z neg z z o) be)
+                               (err-is? (pf/grid-jps-batch g z z neg z o) be) (err-is? (pf/grid-jps-batch g z z z neg o) be))
+               "batch coordinates out of bounds")))
+    (assert-true (and (err-is? (pf/grid-flow-field g xb z) fe) (err-is? (pf/grid-flow-field g z yb) fe)
+                      (err-is? (pf/grid-flow-field g neg z) fe) (err-is? (pf/grid-flow-field g z neg) fe))
+      "flow-field goals out of bounds")))
+
 ;; Entrypoint executing all optimality oracles, review regressions, and pinning the deterministic SHA-256 digest.
 (def main () -> str
   (let* ((_los (check-los-properties 0 31337 (make-rand-grid 31337 24 24 25)))
@@ -651,6 +825,10 @@
          ((sb9 !strbuf) (run-review-m1-regressions sb8))
          (_deep (run-deep-no-tail-call-regressions))
          (_lim (run-limits-wrap-and-hypot-regressions))
+         (_pins (run-grid-transcript-pins))
+         (_los2 (run-los-exhaustive 0))
+         (_exp (run-expansion-limits 0))
+         (_bnd (run-coordinate-bounds))
          (digest (cr/sha256-hex (strbuf-to-str sb9)))
          (expected "96a1a671fe025a0a3d889df73b304781d1b0a17eeebd52f1ae70f8cd4be49228")
          (_pin (assert-true (equal digest expected) (cat "SHA-256 parity drift: got " digest))))
