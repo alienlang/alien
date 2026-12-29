@@ -385,9 +385,9 @@
   },
   "sizes": {
     "ci.workflow.lean_max_shard_cost": 240,
-    "ci.workflow.linux_jobs": 79,
+    "ci.workflow.linux_jobs": 74,
     "ci.workflow.max_shard_cost": 60,
-    "ci.workflow.total_jobs": 81,
+    "ci.workflow.total_jobs": 76,
     "invariant.browser_web_over_1mib": 0,
     "invariant.codec_shake_leaks": 0,
     "invariant.disasm_bad": 0,
