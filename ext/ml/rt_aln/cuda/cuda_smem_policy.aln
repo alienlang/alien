@@ -1,0 +1,15 @@
+;;; ext/ml/rt_aln/cuda/cuda_smem_policy.aln -- Shared-memory opt-in rule for CUDA launches.
+;;;
+;;; The driver charges static and dynamic shared bytes against one default limit, and a block past that
+;;; limit needs the MAX_DYNAMIC_SHARED_SIZE_BYTES attribute raised before it can launch. This module owns
+;;; that one question so light callers such as cuda_attn_ctx can ask it without linking the whole launch
+;;; policy. It has no dependencies and carries no tables, so importing it adds no launch logic.
+(module cuda_smem_policy
+  (export cuda-smem-default-limit cuda-smem-opt-in-p)
+  ;; Shared memory a block may use before the driver must raise the dynamic limit.
+  (def cuda-smem-default-limit () -> int 49152)
+  ;; True when a block needs the driver to raise its dynamic shared-memory limit. The driver charges static
+  ;; and dynamic bytes against one limit, so the sum decides, and a sum exactly at the limit needs no raise.
+  (def cuda-smem-opt-in-p ((dynamic any) (static any)) -> bool
+    (and (integerp dynamic) (integerp static) (>= dynamic 0) (>= static 0)
+         (> (+ dynamic static) (cuda-smem-default-limit)))))

@@ -47,6 +47,7 @@
 ;;;   embedding-reset!  (handle) -> anything; forgets the update history of a cleared embedding table
 
 (module cuda_attn_ctx
+  (import cuda_smem_policy :as sp)
   (export
     AttnDriver attn-op RtErr make-rterr rterr-p rterr-code rterr-msg
     TensorSlot make-tensorslot tensorslot-p tensorslot-handle tensorslot-dtype tensorslot-numel tensorslot-nbytes
@@ -195,9 +196,12 @@
   (def (rt-embedding-reset! w !e :where (AttnDriver w !e)) ((st (RtState w)) (h any)) -> any !e
     (op st 'embedding-reset! (list h)))
 
-  ;; True when a kernel with n bytes of dynamic shared memory needs the opt-in attribute. A kernel may use 49152 bytes without
-  ;; it, and its static shared memory counts against them: flash_fwd_f32_d64 has 49152 dynamic and 4 static bytes.
-  (def smem-opt-in? ((n int)) -> bool (>= n 49152))
+  ;; True when dynamic and driver-reported static bytes need the opt-in attribute. The rule lives in
+  ;; cuda_smem_policy, so every family asks the same question without linking the whole launch policy.
+  ;; The load stores the driver bytes (CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES) in the module plan and the
+  ;; launch reads them from there, never from PTX text: flash_fwd_f32_d64 has 49152 dynamic and 4 static
+  ;; bytes, so it opts in.
+  (def smem-opt-in? ((dynamic int) (static int)) -> bool (sp/cuda-smem-opt-in-p dynamic static))
   ;; Stream processors that the planners divide work over. An unknown count, 0 or less, is taken as 108, as in the C runtime.
   (def (device-sms w) ((st (RtState w))) -> i64 (if (> (rtstate-sm-count st) 0) (rtstate-sm-count st) 108))
 

@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_moe --lib-dir ext/ml/rt_aln/cuda_attn --lib-dir tests/ml/rt_aln/cuda_moe_oracle
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_moe --lib-dir ext/ml/rt_aln/cuda_attn --lib-dir ext/ml/rt_aln/cuda --lib-dir tests/ml/rt_aln/cuda_moe_oracle
 ;;; tests/ml/rt_aln/cuda_moe_oracle/cuda_moe_oracle_test.aln -- Independent
 ;;; differential parity of the Pure-Alien MOE and DSTC verbs against the
 ;;; C oracles rt_cuda_moe.h and rt_cuda_moe_w4_tc.h (leaves w2gm, w8e,

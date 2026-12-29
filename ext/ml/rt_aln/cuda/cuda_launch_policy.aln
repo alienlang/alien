@@ -1,0 +1,1452 @@
+;;; ext/ml/rt_aln/cuda/cuda_launch_policy.aln -- One CUDA launch and module-load policy.
+;;; The families grew their own conventions, and the combined program found the seams. One load path opted
+;;; into large shared memory only when the dynamic bytes alone passed 49152, but the emitted
+;;; flash_fwd_f32_d64 asks for 49152 dynamic bytes on top of a 4-byte static flag, so the kernel the driver
+;;; sees needs 49156 bytes and the opt-in is mandatory. The quant family names a function attribute
+;;; "carveout" or "max-dynamic-shared" while other families pass the driver enums 9 and 8. None of those
+;;; differences carries meaning. This module therefore owns the shared rules, and a family supplies only
+;;; data: the PTX its emitter produced, the entry bytes it plans to launch, and a driver instance.
+;;; Three decisions live here. The PTX target table says which devices a module runs on, and the device
+;;; table with the shared-memory rule decides whether a block fits and whether the driver must raise the
+;;; dynamic limit first. The attribute normalizer turns every spelling a family uses into one driver enum,
+;;; and it refuses an unknown key, a read-only attribute in a set request, and a value outside the range
+;;; the device accepts. The PTX reader is minimal on purpose: it reads only entry names, parameter counts
+;;; and parameter byte sizes with alignment padding, and the launch directives (.maxntid, .reqntid,
+;;; .minnctapersm, .maxnctapersm, .maxnreg, .reqnctapercluster, .maxclusterrank, .noreturn, .pragma). It
+;;; skips function bodies and every declaration it does not need instead of rejecting the modules that
+;;; carry register-parameter .func helpers, such as the dw_gpu_engine_ptx_all modules. Static shared bytes
+;;; never come from PTX text. The load asks the driver for the static bytes of each entry
+;;; (CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES) after the module loads and before any opt-in attribute, stores the
+;;; bytes in the module plan, and the launch reads them from there, so the sum that decides the opt-in is
+;;; always the driver truth and not a text guess.
+;;; A limit on a kernel has to be one the PTX language or the driver sets, because a policy stricter than
+;;; those loses kernels the repository already ships. That is why .maxntid bounds the thread product and
+;;; not each axis, and .minnctapersm, which only guides register allocation in the compiler, never stops
+;;; anything. A form outside the dialect refuses loudly. The test runs the reader over the shipped modules
+;;; plus every catalog key, and the directory scan fails when a new emitter file appears uncovered.
+;;; The driver boundary stays narrow on purpose. Load, attribute, unload and launch calls reach the driver
+;;; only after validation has passed, and a poisoned session or an open graph capture stops a module load
+;;; before the parser even runs. A launch takes the plan its load returned, so the bytes a kernel may use
+;;; are the bytes the load prepared it for. No closure is stored anywhere. The driver instance decides the
+;;; effects, so the tests drive a pure mock and a real runtime may use FFI. Sizes and geometry are exact
+;;; integers, and the validators bound each factor before multiplying, because a hostile dimension must
+;;; not turn into a huge bignum product or wrap a C int on the way to the driver.
+(module cuda_launch_policy
+  (import cuda_smem_policy :as sp)
+  (import ml.ptx_verify_o2 :as v2)
+  (export CudaArch cudaarch-p cudaarch-name cudaarch-code cudaarch-smem-block cudaarch-smem-sm cudaarch-ctas-sm
+          cudaarch-warps-sm cuda-arch-of cuda-arch-names cuda-ptx-targets cuda-target-runs-on-p
+          cuda-smem-default-limit cuda-smem-opt-in-p cuda-func-attr-enum cuda-func-attr-name cuda-func-attr-rows
+          normalize-cuda-func-attr PtxEntry ptxentry-p ptxentry-name ptxentry-params ptxentry-maxntid
+          ptxentry-reqntid ptxentry-minncta ptxentry-maxncta ptxentry-param-bytes ptxentry-maxnreg ptxentry-reqcluster ptxentry-maxcluster
+          PtxManifest ptxmanifest-p ptxmanifest-target
+          ptxmanifest-version ptxmanifest-entries ptxmanifest-bytes parse-ptx-manifest
+          manifest-entry manifest-entry-names check-ptx-manifest LaunchPlan launchplan-p launchplan-entry
+          launchplan-arch launchplan-gx launchplan-gy launchplan-gz launchplan-bx launchplan-by launchplan-bz
+          launchplan-smem launchplan-static-smem launchplan-opt-in launchplan-attrs launchplan-blocks
+          launchplan-threads launchplan-generation validate-cuda-launch validate-cuda-geometry
+          validate-module-launch ModulePlan moduleplan-p moduleplan-key moduleplan-arch moduleplan-manifest
+          moduleplan-entries moduleplan-attrs moduleplan-loaded moduleplan-generation moduleplan-session
+          plan-cuda-module
+          LaunchPolicyDriver lp-poisoned-p
+          lp-capturing-p lp-next-generation lp-resident-generation lp-session lp-load-module! lp-static-smem
+          lp-set-func-attr! lp-unload-module! lp-launch! load-cuda-module! launch-cuda-kernel!)
+
+  ;; A success reply. Callers match on the head, so a refusal can never be read as a value.
+  (def- ok ((v any)) -> any (cons 'ok v))
+  ;; A refusal with a stable code and a message that names the offending value.
+  (def- fail ((code str) (msg str)) -> any (cons 'err (cons code msg)))
+  ;; True for a refusal.
+  (def- err-p ((r any)) -> bool (and (pairp r) (eq (car r) 'err)))
+  ;; True when xs is a proper list. Malformed tables then refuse instead of crashing a length call later.
+  (def- proper-p ((xs any)) -> bool (or (null xs) (and (pairp xs) (proper-p (cdr xs)))))
+  ;; Length of a list the caller has not checked, or nil when it is not a proper list.
+  (def- list-len ((xs any)) -> any (if (proper-p xs) (length xs) nil))
+  ;; True when s uses only the bytes p accepts, checked by index so the cost stays linear.
+  (def- bytes-ok ((s str) (i i64) (kind sym)) -> bool
+    (or (fx>= i (len s)) (and (byte-ok (byte s i) kind) (bytes-ok s (fx+ i 1) kind))))
+  ;; One byte of a verb, a module key or a PTX name, depending on kind.
+  (def- byte-ok ((b i64) (kind sym)) -> bool
+    (cond
+      ((eq kind 'verb) (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
+      ((eq kind 'key)
+       (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
+           (fx= b 95) (fx= b 45) (fx= b 47) (fx= b 46)))
+      (t nil)))
+  ;; True for a module key a driver can cache under.
+  (def- module-key-p ((s any)) -> bool
+    (and (stringp s) (fx> (len s) 0) (fx<= (len s) 256) (bytes-ok s 0 'key)))
+  ;; Hardware limits of one device class. smem-block is the opt-in ceiling for a block, while smem-sm is the
+  ;; whole shared memory of a multiprocessor; the two differ by the kilobyte the driver reserves per block. The
+  ;; occupancy caps are planning data for families, and no launch is refused because of them.
+  (struct CudaArch (name sym) (code int) (smem-block int) (smem-sm int) (ctas-sm int) (warps-sm int))
+  ;; Shared memory a block may use before the driver must raise the dynamic limit. The rule lives in the
+  ;; tiny cuda_smem_policy module so light callers can ask it without linking this whole policy.
+  (def cuda-smem-default-limit () -> int (sp/cuda-smem-default-limit))
+  ;; Static bytes from which the runtime also asks for a full shared-memory carveout. A kernel this
+  ;; large asks for a carveout.
+  (def- carveout-min-static () -> int 48640)
+  ;; The devices the Pure-Alien CUDA families run on, with the occupancy caps the PTX verifier also uses. The
+  ;; list is the only source of ceilings the launch checks.
+  (def- arch-rows () -> any
+    (list (make-cudaarch 'sm_80 80 166912 167936 32 64)
+          (make-cudaarch 'sm_86 86 101376 102400 16 48)
+          (make-cudaarch 'sm_89 89 101376 102400 24 48)
+          (make-cudaarch 'sm_90 90 232448 233472 32 64)
+          (make-cudaarch 'sm_100 100 232448 233472 32 64)
+          (make-cudaarch 'sm_103 103 232448 233472 32 64)
+          (make-cudaarch 'sm_120 120 101376 102400 24 48)))
+  ;; The PTX targets a module may name, as (name number reach). Plain code runs on its own device and on every
+  ;; higher device, while exact code stays on its number and family code stays in its family.
+  (def- target-rows () -> any
+    '(("sm_50" 50 plain) ("sm_52" 52 plain) ("sm_53" 53 plain) ("sm_60" 60 plain) ("sm_61" 61 plain)
+      ("sm_62" 62 plain) ("sm_70" 70 plain) ("sm_72" 72 plain) ("sm_75" 75 plain) ("sm_80" 80 plain)
+      ("sm_86" 86 plain) ("sm_87" 87 plain) ("sm_89" 89 plain) ("sm_90" 90 plain) ("sm_90a" 90 exact)
+      ("sm_100" 100 plain) ("sm_100a" 100 exact) ("sm_100f" 100 family) ("sm_103" 103 plain)
+      ("sm_103a" 103 exact) ("sm_103f" 103 family) ("sm_120" 120 plain) ("sm_120a" 120 exact)
+      ("sm_120f" 120 family)))
+  ;; Names of the supported devices, in capability order.
+  (def cuda-arch-names () -> any (arch-name-list (arch-rows)))
+  ;; Names of architecture rows.
+  (def- arch-name-list ((xs any)) -> any
+    (if (null xs) nil (cons (cudaarch-name (car xs)) (arch-name-list (cdr xs)))))
+  ;; Names of the PTX targets a module may carry, in capability order.
+  (def cuda-ptx-targets () -> any (target-name-list (target-rows)))
+  ;; Names of target rows.
+  (def- target-name-list ((xs any)) -> any
+    (if (null xs) nil (cons (car (car xs)) (target-name-list (cdr xs)))))
+  ;; The device row for a driver number, or nil.
+  (def- arch-find ((xs any) (code any)) -> any
+    (cond ((null xs) nil) ((= (cudaarch-code (car xs)) code) (car xs)) (t (arch-find (cdr xs) code))))
+  ;; The target row for a name written exactly as PTX writes it, or nil.
+  (def- target-row ((name any)) -> any (if (stringp name) (assoc name (target-rows)) nil))
+  ;; A device from the number the driver reports, from "sm_80" or the matching symbol, or nil for anything else.
+  (def cuda-arch-of ((x any)) -> any
+    (cond
+      ((cudaarch-p x) x)
+      ((integerp x) (arch-find (arch-rows) x))
+      ((or (stringp x) (symbolp x))
+       (let ((r (target-row (if (stringp x) x (str x))))) (if (null r) nil (arch-find (arch-rows) (nth 1 r)))))
+      (t nil)))
+  ;; True when a block needs the driver to raise its dynamic shared-memory limit, by the rule in
+  ;; cuda_smem_policy. The driver charges static and dynamic bytes against one limit, so the sum
+  ;; decides, and a sum exactly at the limit needs no raise.
+  (def cuda-smem-opt-in-p ((dynamic any) (static any)) -> bool (sp/cuda-smem-opt-in-p dynamic static))
+  ;; True when PTX for a target row can run on a device.
+  (def- target-fits-p ((a CudaArch) (row any)) -> bool
+    (let ((device (cudaarch-code a)) (code (nth 1 row)) (reach (nth 2 row)))
+      (cond
+        ((eq reach 'exact) (= device code))
+        ((eq reach 'family) (and (>= device code) (= (/ device 10) (/ code 10))))
+        (t (>= device code)))))
+  ;; True when a PTX target name runs on a device, however the caller spells the device.
+  (def cuda-target-runs-on-p ((target any) (arch any)) -> bool
+    (let ((row (target-row target)) (a (cuda-arch-of arch))) (and row a (target-fits-p a row))))
+  ;; The driver attribute table this runtime recognizes, as (enum canonical-name settable aliases). Every
+  ;; family spelling maps to that one row, and only the last two rows may be set.
+  (def cuda-func-attr-rows () -> any
+    '((0 "max-threads-per-block" nil "CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK" "max_threads_per_block")
+      (1 "shared-size-bytes" nil "CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES" "static-shared" "shared_size_bytes")
+      (2 "const-size-bytes" nil "CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES" "const_size_bytes")
+      (3 "local-size-bytes" nil "CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES" "local_size_bytes")
+      (4 "num-regs" nil "CU_FUNC_ATTRIBUTE_NUM_REGS" "num_regs" "registers")
+      (5 "ptx-version" nil "CU_FUNC_ATTRIBUTE_PTX_VERSION" "ptx_version")
+      (6 "binary-version" nil "CU_FUNC_ATTRIBUTE_BINARY_VERSION" "binary_version")
+      (7 "cache-mode-ca" nil "CU_FUNC_ATTRIBUTE_CACHE_MODE_CA" "cache_mode_ca")
+      (8 "max-dynamic-shared-size-bytes" t "CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES"
+         "max-dynamic-shared" "max_dynamic_shared_size_bytes" "dynamic-shared" "smem-opt-in")
+      (9 "preferred-shared-memory-carveout" t "CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT"
+         "carveout" "preferred_shared_memory_carveout" "shared-carveout")))
+  ;; The attribute row for an enum, or nil.
+  (def- attr-row-enum ((xs any) (n int)) -> any
+    (cond ((null xs) nil) ((= (car (car xs)) n) (car xs)) (t (attr-row-enum (cdr xs) n))))
+  ;; The attribute row that answers a name, or nil.
+  (def- attr-row-name ((xs any) (s str)) -> any
+    (cond
+      ((null xs) nil)
+      ((or (equal (nth 1 (car xs)) s) (member s (drop-3 (car xs)))) (car xs))
+      (t (attr-row-name (cdr xs) s))))
+  ;; A row without its first three fields, which leaves the aliases.
+  (def- drop-3 ((xs any)) -> any (cdr (cdr (cdr xs))))
+  ;; The attribute row for any key a family might pass: a driver enum, a name or a symbol.
+  (def- attr-row ((key any)) -> any
+    (cond
+      ((integerp key) (attr-row-enum (cuda-func-attr-rows) key))
+      ((stringp key) (attr-row-name (cuda-func-attr-rows) key))
+      ((symbolp key) (attr-row-name (cuda-func-attr-rows) (str key)))
+      (t nil)))
+  ;; Driver enum of an attribute key, or nil when the table does not know it.
+  (def cuda-func-attr-enum ((key any)) -> any (let ((r (attr-row key))) (if (null r) nil (car r))))
+  ;; Canonical name of an attribute key, or nil when the table does not know it.
+  (def cuda-func-attr-name ((key any)) -> any (let ((r (attr-row key))) (if (null r) nil (nth 1 r))))
+  ;; How a key reads in a refusal, without trusting it to be printable data of a known type.
+  (def- show ((x any)) -> str (if (or (integerp x) (stringp x) (symbolp x)) (str x) (format-sexp x)))
+  ;; One set request in canonical form, as (ok . (enum name value)) or a refusal. The carveout may also be -1,
+  ;; the driver's own default, and the dynamic limit stays inside the device range.
+  (def normalize-cuda-func-attr ((key any) (value any) (arch any)) -> any
+    (let* ((r (attr-row key)) (a (cuda-arch-of arch)))
+      (cond
+        ((null r) (fail "ERR_ATTR" (cat "unknown CUDA function attribute " (show key))))
+        ((null a) (fail "ERR_ARCH" (cat "unknown CUDA architecture " (show arch))))
+        ((not (nth 2 r))
+         (fail "ERR_ATTR" (cat "CUDA function attribute " (nth 1 r) " is read-only")))
+        ((not (integerp value))
+         (fail "ERR_ATTR" (cat "CUDA function attribute " (nth 1 r) " needs an integer value")))
+        ((and (= (car r) 8) (or (< value 0) (> value (cudaarch-smem-block a))))
+         (fail "ERR_ATTR"
+               (cat "max-dynamic-shared-size-bytes " (str value) " is outside 0.."
+                    (str (cudaarch-smem-block a)) " on " (str (cudaarch-name a)))))
+        ((and (= (car r) 9) (or (< value -1) (> value 100)))
+         (fail "ERR_ATTR" (cat "preferred-shared-memory-carveout " (str value) " is outside -1..100")))
+        (t (ok (list (car r) (nth 1 r) value))))))
+  ;; One kernel as the emitted text describes it. A directive the kernel does not carry is nil, while maxntid,
+  ;; reqntid and reqcluster are three exact dimensions when present. Static shared bytes stay out of this
+  ;; record: the load stores the driver-reported bytes in the module plan and the launch reads them from there.
+  (struct PtxEntry (name str) (params int) (param-bytes int) (maxntid any) (reqntid any) (minncta any)
+          (maxncta any) (maxnreg any) (reqcluster any) (maxcluster any))
+  ;; A whole module: its target and PTX version as written, and the entries in emission order with an exact
+  ;; name index for launch lookups. Only the parser builds one, so a launch never validates against a
+  ;; manifest a caller typed by hand.
+  (struct PtxManifest (target str) (version str) (entries any) (index any) (bytes int))
+  ;; Module state while the slim parser walks the text. Entries sit in reverse emission order, names is the
+  ;; exact entry index set, seen is the same set, and bytes is the text size the manifest reports.
+  (struct PtxModState (version any) (target any) (opts any) (address any) (entries any) (names any) (bytes int))
+  ;; Whitespace bytes are space, tab and the line breaks, checked inline in the skip walk.
+  ;; True for a byte that can continue a PTX name.
+  (def- name-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
+        (fx= b 95) (fx= b 36)))
+  ;; True for a byte that can start a PTX name.
+  (def- name-start-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95) (fx= b 36) (fx= b 37)))
+  ;; End of the name that starts at i.
+  (def- name-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (name-byte-p (byte s i))) (name-end s (fx+ i 1) n) i))
+  ;; True when byte i exists and equals b.
+  (def- byte-at-p ((s str) (i i64) (n i64) (b i64)) -> bool (and (fx< i n) (fx= (byte s i) b)))
+  ;; Index of the newline ending a line comment that starts at i, or n.
+  (def- line-comment-end ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte s i) 10)) i (line-comment-end s (fx+ i 1) n)))
+  ;; Index just past the block comment that starts at i, or a refusal when it never ends.
+  (def- block-comment-end ((s str) (i i64) (n i64)) -> any
+    (cond
+      ((fx>= i n) (fail "ERR_PTX" "PTX module has an unterminated comment or string"))
+      ((and (fx= (byte s i) 42) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47)) (fx+ i 2))
+      (t (block-comment-end s (fx+ i 1) n))))
+  ;; The skip walk, one step at a time so a document of any size stays forward moving.
+  (def- lex-skip-loop ((s str) (i i64) (n i64)) -> any
+    (cond
+      ((fx>= i n) i)
+      ((or (fx= (byte s i) 32) (fx= (byte s i) 9) (fx= (byte s i) 10) (fx= (byte s i) 13) (fx= (byte s i) 11) (fx= (byte s i) 12)) (lex-skip-loop s (fx+ i 1) n))
+      ((and (fx= (byte s i) 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+       (lex-skip-loop s (line-comment-end s (fx+ i 2) n) n))
+      ((and (fx= (byte s i) 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+       (let ((j (block-comment-end s (fx+ i 2) n))) (if (err-p j) j (lex-skip-loop s j n))))
+      (t i)))
+  ;; Index just past the quoted string whose text starts at i, or a refusal when it never closes. A backslash
+  ;; before a newline does not end the string, so the next line stays inside it.
+  (def- lex-string-end ((s str) (i i64) (n i64)) -> any
+    (cond
+      ((fx>= i n) (fail "ERR_PTX" "PTX module has an unterminated comment or string"))
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n) (not (fx= (byte s (fx+ i 1)) 10)))
+       (lex-string-end s (fx+ i 2) n))
+      ((fx= (byte s i) 92) (lex-string-end s (fx+ i 1) n))
+      ((fx= (byte s i) 34) (fx+ i 1))
+      ((fx= (byte s i) 10) (fail "ERR_PTX" "PTX module has an unterminated comment or string"))
+      (t (lex-string-end s (fx+ i 1) n))))
+  ;; True for a hex digit byte.
+  (def- hex-digit-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
+  ;; Value of a hex byte, or -1.
+  (def- hex-val ((b i64)) -> int
+    (cond ((and (fx>= b 48) (fx<= b 57)) (- b 48)) ((and (fx>= b 65) (fx<= b 70)) (- b 55))
+          ((and (fx>= b 97) (fx<= b 102)) (- b 87)) (t -1)))
+  ;; True for a decimal digit byte.
+  (def- dec-digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+  ;; Index past the run of decimal digits at i.
+  (def- dec-run-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (dec-digit-p (byte s i))) (dec-run-end s (fx+ i 1) n) i))
+  ;; Index past the run of hex digits at i.
+  (def- hex-run-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (hex-digit-p (byte s i))) (hex-run-end s (fx+ i 1) n) i))
+  ;; The value of digit run [i j) in radix base, or a refusal when it passes a C int or is empty.
+  (def- run-value ((s str) (i i64) (j i64) (base int)) -> any
+    (if (fx>= i j)
+      (fail "ERR_PTX" "PTX module has a malformed integer")
+      (run-value-loop s i j base 0)))
+  ;; The run value from i, checking at each digit so a token of any length stays linear and bounded.
+  (def- run-value-loop ((s str) (i i64) (j i64) (base int) (v int)) -> any
+    (if (fx>= i j)
+      v
+      (let ((w (+ (* v base)
+                  (if (= base 16) (hex-val (byte s i)) (- (byte s i) 48)))))
+        (if (> w 2147483647)
+          -1
+          (run-value-loop s (fx+ i 1) j base w)))))
+  ;; The float token spelling [i end), or a refusal when a name byte follows it.
+  (def- lex-float-token ((s str) (i i64) (end i64) (n i64)) -> any
+    (list (quote float) (sub s i (name-end s end n)) (name-end s end n)))
+  ;; The decimal float token at i whose first digit run ends at j.
+  (def- lex-dec-float ((s str) (i i64) (j i64) (n i64)) -> any
+    (let* ((k (if (and (byte-at-p s j n 46) (dec-digit-p (byte s (fx+ j 1))))
+                  (dec-run-end s (fx+ j 1) n)
+                  j))
+           (e (if (and (fx< k n) (or (fx= (byte s k) 101) (fx= (byte s k) 69)) (exp-digits-p s (fx+ k 1) n))
+                  (exp-end s (fx+ k 1) n)
+                  k)))
+      (lex-float-token s i (float-suffix-end s e n) n)))
+  ;; Index past an optional f or d suffix of a decimal float.
+  (def- float-suffix-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 102) (fx= (byte s i) 70) (fx= (byte s i) 100) (fx= (byte s i) 68)))
+      (fx+ i 1)
+      i))
+  ;; True when digits follow an exponent marker.
+  (def- exp-digits-p ((s str) (i i64) (n i64)) -> bool
+    (let ((j (if (and (fx< i n) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) (fx+ i 1) i)))
+      (and (fx< j n) (dec-digit-p (byte s j)))))
+  ;; Index past an exponent after its e marker.
+  (def- exp-end ((s str) (i i64) (n i64)) -> i64
+    (let ((j (if (and (fx< i n) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) (fx+ i 1) i)))
+      (dec-run-end s j n)))
+  ;; The integer or float token at i, where s(i) is a digit.
+  (def- lex-number ((s str) (i i64) (n i64)) -> any
+    (if (and (fx= (byte s i) 48) (fx< (fx+ i 1) n) (or (fx= (byte s (fx+ i 1)) 120) (fx= (byte s (fx+ i 1)) 88)))
+      (lex-hex s i n)
+      (lex-dec s i n)))
+  ;; The decimal integer or float token at i.
+  (def- lex-dec ((s str) (i i64) (n i64)) -> any
+    (let ((j (dec-run-end s i n)))
+      (cond
+        ((and (fx< j n) (fx= (byte s j) 46) (fx< (fx+ j 1) n) (dec-digit-p (byte s (fx+ j 1))))
+         (lex-dec-float s i j n))
+        ((and (fx< j n) (or (fx= (byte s j) 101) (fx= (byte s j) 69)) (exp-digits-p s (fx+ j 1) n))
+         (lex-float-token s i (float-suffix-end s (exp-end s (fx+ j 1) n) n) n))
+        ((and (fx< j n) (name-byte-p (byte s j)))
+         (lex-float-token s i (name-end s j n) n))
+        (t (let ((v (run-value s i j 10)))
+             (if (or (err-p v) (fx= v -1))
+               (if (err-p v) v (lex-float-token s i (name-end s j n) n))
+               (list (quote int) v j)))))))
+  ;; The hex integer token at i, where s(i..i+1) is the 0x marker.
+  (def- lex-hex ((s str) (i i64) (n i64)) -> any
+    (let ((j (hex-run-end s (fx+ i 2) n)))
+      (cond
+        ((fx= j (fx+ i 2))
+         (fail "ERR_PTX" "PTX module has a malformed integer"))
+        ((and (fx< j n) (name-byte-p (byte s j)))
+         (lex-float-token s i (name-end s j n) n))
+        (t (let ((v (run-value s (fx+ i 2) j 16)))
+             (if (or (err-p v) (fx= v -1))
+               (if (err-p v) v (lex-float-token s i (name-end s j n) n))
+               (list (quote int) v j)))))))
+  (def- ident-end ((s str) (i i64) (n i64)) -> i64
+    (let ((j (name-end s (if (fx= (byte s i) 37) (fx+ i 1) i) n)))
+      (ident-end-loop s j n)))
+  ;; Dotted tails from j.
+  (def- ident-end-loop ((s str) (j i64) (n i64)) -> i64
+    (if (and (fx< (fx+ j 1) n) (fx= (byte s j) 46) (name-start-p (byte s (fx+ j 1))))
+      (ident-end-loop s (name-end s (fx+ j 1) n) n)
+      j))
+  ;; True when the dot at i opens a glued qualifier target such as extern.shared, visible.entry or weak.func.
+  (def- glued-dir-p ((s str) (i i64) (n i64)) -> bool
+    (let ((target (sub s (fx+ i 1) (name-end s (fx+ i 1) n))))
+      (and (or (equal target "shared") (equal target "entry") (equal target "func"))
+           (or (and (fx>= i 7) (fx= (byte s (fx- i 7)) 46) (equal (sub s (fx- i 6) i) "extern"))
+               (and (fx>= i 8) (fx= (byte s (fx- i 8)) 46) (equal (sub s (fx- i 7) i) "visible"))
+               (and (fx>= i 5) (fx= (byte s (fx- i 5)) 46) (equal (sub s (fx- i 4) i) "weak"))))))
+  ;; The next token at or after i, as (kind value next) or a refusal. Kinds are dir, ident, int, float,
+  ;; string and punct, and eof at the end of the text.
+  (def- next-token ((s str) (i i64) (n i64)) -> any
+    (let ((sk (lex-skip-loop s i n)))
+      (if (err-p sk)
+        sk
+        (let ((i sk))
+          (cond
+            ((fx>= i n) (list (quote eof) nil n))
+            ((fx= (byte s i) 34)
+             (let ((j (lex-string-end s (fx+ i 1) n))) (if (err-p j) j (list (quote str) nil j))))
+            ((and (fx= (byte s i) 46) (fx< (fx+ i 1) n) (name-start-p (byte s (fx+ i 1)))
+                  (or (fx= i 0) (and (not (name-byte-p (byte s (fx- i 1)))) (not (fx= (byte s (fx- i 1)) 46)))
+                      (glued-dir-p s i n)))
+             (let ((j (name-end s (fx+ i 1) n))) (list (quote dir) (sub s (fx+ i 1) j) j)))
+            ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+             (let ((r (lex-number s i n))) (if (err-p r) r (list (car r) (nth 1 r) (nth 2 r)))))
+            ((name-start-p (byte s i))
+             (let ((j (ident-end s i n))) (list (quote ident) (sub s i j) j)))
+            (t (list (quote punct) (sub s i (fx+ i 1)) (fx+ i 1))))))))
+  ;; True when token r is the directive called name.
+  (def- tok-dir-p ((r any) (name str)) -> bool
+    (and (eq (car r) (quote dir)) (equal (nth 1 r) name)))
+  ;; True when token r is the punctuation holding ch.
+  (def- tok-punct-p ((r any) (ch str)) -> bool
+    (and (eq (car r) (quote punct)) (equal (nth 1 r) ch)))
+  ;; Readable form of a token for a refusal.
+  (def- tok-show ((r any)) -> str
+    (cond ((eq (car r) (quote eof)) "end of module")
+          ((eq (car r) (quote str)) "a string")
+          ((eq (car r) (quote int)) (str (nth 1 r)))
+          (t (if (stringp (nth 1 r)) (nth 1 r) (format-sexp (nth 1 r))))))
+  ;; Bytes of a PTX scalar type, or nil for a type shared memory cannot hold here.
+  (def- ptx-type-size ((s str)) -> any
+    (let ((r (assoc s (list (cons "b8" 1) (cons "u8" 1) (cons "s8" 1) (cons "b16" 2) (cons "u16" 2)
+                              (cons "s16" 2) (cons "f16" 2) (cons "b32" 4) (cons "u32" 4) (cons "s32" 4)
+                              (cons "f32" 4) (cons "b64" 8) (cons "u64" 8) (cons "s64" 8) (cons "f64" 8)
+                              (cons "b128" 16)))))
+      (if (null r) nil (cdr r))))
+  ;; Which header field a directive fills, or -1. The three with dimensions come first.
+  (def- header-field ((name str)) -> i64
+    (cond ((equal name "maxntid") 0) ((equal name "reqntid") 1) ((equal name "reqnctapercluster") 2)
+          ((equal name "minnctapersm") 3) ((equal name "maxnreg") 4) ((equal name "maxclusterrank") 5)
+          ((equal name "maxnctapersm") 6) (t -1)))
+  ;; A list with element i replaced, for a header state or an open kernel.
+  (def- header-set ((st any) (i i64) (v any)) -> any
+    (if (fx= i 0) (cons v (cdr st)) (cons (car st) (header-set (cdr st) (fx- i 1) v))))
+  ;; Three dimensions from one to three written ones, since PTX fills the rest with one.
+  (def- dims-3 ((xs any)) -> any
+    (cond ((fx= (length xs) 1) (list (car xs) 1 1)) ((fx= (length xs) 2) (list (car xs) (nth 1 xs) 1))
+          ((fx= (length xs) 3) xs) (t nil)))
+  ;; The value a header field keeps: three dimensions for the first directives, one number for the rest.
+  (def- header-value ((field i64) (xs any)) -> any
+    (cond ((fx<= field 2) (dims-3 xs)) ((fx= (length xs) 1) (car xs)) (t nil)))
+  ;; Index of the dot in a version, or -1.
+  (def- dot-index ((s str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) -1) ((fx= (byte s i) 46) i) (t (dot-index s (fx+ i 1) n))))
+  ;; True when [i n) holds only digits.
+  (def- digits-p ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (dec-digit-p (byte s i)) (digits-p s (fx+ i 1) n))))
+  ;; Digits from i into v, or -1 when the value passes 2147483647.
+  (def- ver-num ((s str) (i i64) (n i64) (v int)) -> int
+    (if (and (fx< i n) (dec-digit-p (byte s i)))
+      (let ((w (+ (* v 10) (- (byte s i) 48)))) (if (> w 2147483647) -1 (ver-num s (fx+ i 1) n w)))
+      v))
+  ;; True for a PTX version written as digits, one point and digits.
+  (def- version-p ((s str)) -> bool
+    (let ((k (dot-index s 0 (len s))))
+      (and (fx> k 0) (fx< (fx+ k 1) (len s)) (fx= (dot-index s (fx+ k 1) (len s)) -1)
+           (digits-p s 0 k) (digits-p s (fx+ k 1) (len s)))))
+  ;; A PTX version as (major minor), or nil when either half overflows or is empty.
+  (def- version-parse ((s str)) -> any
+    (let ((k (dot-index s 0 (len s))))
+      (if (or (fx<= k 0) (fx>= (fx+ k 1) (len s))) nil
+        (let* ((maj (ver-num s 0 k 0)) (minor (ver-num s (fx+ k 1) (len s) 0)))
+          (if (or (< maj 0) (< minor 0) (>= maj 10) (>= minor 100)) nil (list maj minor))))))
+  ;; The first word after a target name that is no platform option of the PTX language, or nil.
+  (def- bad-option ((xs any)) -> any
+    (cond ((null xs) nil)
+          ((member (car xs) (list "texmode_unified" "texmode_independent" "debug" "map_f64_to_f32"))
+           (bad-option (cdr xs)))
+          (t (car xs))))
+  ;; The minimum PTX version a target needs, as (major minor), or nil. The small table below comes first: it has
+  ;; the legacy and family targets, and sm_100f, which ptxas takes from 8.8 on while the emitters ask for 9.0. All
+  ;; others ride on the table of the PTX verifier (ml.ptx_verify_o2 target-info, major times ten plus minor).
+  (def- min-ptx-version ((target str)) -> any
+    (let ((own (min-ptx-version-own target)) (ti (v2/target-info (sym target))))
+      (cond
+        (own own)
+        ((and (pairp ti) (integerp (car ti)))
+         (let ((code (car ti))) (list (fx/ code 10) (fxmod code 10))))
+        (t nil))))
+  ;; The minimum PTX version of the legacy and family targets, or nil for any other.
+  (def- min-ptx-version-own ((target str)) -> any
+    (let ((r (assoc target (list (list "sm_50" 4 0) (list "sm_52" 4 1) (list "sm_53" 4 2) (list "sm_60" 5 0)
+                                  (list "sm_61" 5 0) (list "sm_62" 5 0) (list "sm_70" 6 0) (list "sm_72" 6 1)
+                                  (list "sm_75" 6 3) (list "sm_87" 7 4)
+                                  (list "sm_100f" 8 8) (list "sm_103f" 8 8) (list "sm_120a" 8 7) (list "sm_120f" 8 8)))))
+      (if (null r) nil (list (nth 1 r) (nth 2 r)))))
+  ;; True when version v is below the (major minor) it needs.
+  (def- version-below-p ((v str) (want any)) -> bool
+    (let ((have (version-parse v)))
+      (or (null have) (< (car have) (car want))
+          (and (= (car have) (car want)) (< (nth 1 have) (nth 1 want))))))
+  ;; A module-level directive that may stand between and after kernels.
+  (def- module-directive-p ((name str)) -> bool
+    (member name (list "global" "const" "tex" "surf" "samplerref" "file" "loc" "section" "pragma"
+                       "version" "target" "address_size" "common")))
+  ;; Version, target and address seen so far with the kernel scan. Options ride with the target.
+  ;; The module state with a new version.
+  (def- ptxmodstate-with-version ((m PtxModState) (v str)) -> PtxModState
+    (make-ptxmodstate v (ptxmodstate-target m) (ptxmodstate-opts m) (ptxmodstate-address m) (ptxmodstate-entries m) (ptxmodstate-names m) (ptxmodstate-bytes m)))
+  ;; The module state with a new target and its options.
+  (def- ptxmodstate-with-target ((m PtxModState) (t str) (o any)) -> PtxModState
+    (make-ptxmodstate (ptxmodstate-version m) t o (ptxmodstate-address m) (ptxmodstate-entries m) (ptxmodstate-names m) (ptxmodstate-bytes m)))
+  ;; The module state with a new address size.
+  (def- ptxmodstate-with-address ((m PtxModState) (a str)) -> PtxModState
+    (make-ptxmodstate (ptxmodstate-version m) (ptxmodstate-target m) (ptxmodstate-opts m) a (ptxmodstate-entries m) (ptxmodstate-names m) (ptxmodstate-bytes m)))
+  ;; Tokens of a parameter list, as (ok . (count bytes)) or a refusal. A pointer parameter may name a state
+  ;; space. Tokens that are no parameter refuse instead of counting as no parameters.
+  (def- params-of-tokens ((xs any) (entry str)) -> any
+    (let ((bad (params-shared-check xs nil entry)))
+      (if (err-p bad)
+        bad
+        (let* ((segs (param-segments xs nil nil nil)) (count (length segs)))
+          (if (and (null segs) (not (null xs)))
+            (fail "ERR_PTX" (cat "PTX entry " entry " has junk in its parameter list"))
+            (params-bytes-of segs 0 count entry))))))
+  ;; A shared directive in a parameter list with no pointer before it in the same parameter refuses.
+  (def- params-shared-check ((xs any) (ptr any) (entry str)) -> any
+    (if (null xs)
+      nil
+      (let ((tk (car xs)))
+        (cond
+          ((tok-dir-p tk "param") (params-shared-check (cdr xs) nil entry))
+          ((tok-punct-p tk ",") (params-shared-check (cdr xs) nil entry))
+          ((tok-dir-p tk "ptr") (params-shared-check (cdr xs) t entry))
+          ((tok-dir-p tk "shared")
+           (if ptr (params-shared-check (cdr xs) ptr entry)
+               (fail "ERR_PTX" (cat "PTX entry " entry " has a shared declaration in its parameter list"))))
+          (t (params-shared-check (cdr xs) ptr entry))))))
+  ;; Total parameter bytes of segments, with each parameter aligned to its own alignment, capped once past the
+  ;; limit so the sum stays small. An alignment of zero refuses instead of dividing by zero.
+  (def- params-bytes-of ((segs any) (total int) (count i64) (entry str)) -> any
+    (cond
+      ((null segs) (ok (list count total)))
+      ((>= total 40000) (ok (list count total)))
+      (t
+       (let ((one (param-one-bytes (car segs) entry)))
+         (if (err-p one) one
+           (let ((al (car (cdr one))))
+             (if (or (null al) (fx<= al 0))
+               (fail "ERR_PTX" (cat "PTX entry " entry " has a bad parameter alignment"))
+               (params-bytes-of (cdr segs)
+                                (+ (* (/ (+ total al -1) al) al) (nth 1 (cdr one)))
+                                count entry))))))))
+  ;; One parameter as (ok . (align bytes)), or a refusal for a shared directive with no pointer before it.
+  ;; A parameter with no type and no pointer refuses instead of silently counting as eight bytes.
+  (def- param-one-bytes ((xs any) (entry str)) -> any
+    (if (not (seg-has-type xs nil))
+      (fail "ERR_PTX" (cat "PTX entry " entry " has a parameter with no type"))
+      (param-one-bytes-typed xs entry)))
+  ;; One typed parameter as (ok . (align bytes)), once the type is known. A pointer is sized like a scalar
+  ;; from its parameter type. An explicit alignment only raises the natural one, as in ptxas.
+  (def- param-one-bytes-typed ((xs any) (entry str)) -> any
+    (let ((st (param-seg-walk xs entry nil 1 1 nil nil)))
+      (cond
+        ((err-p st) st)
+        (t
+         (let* ((unit (* (nth 1 st) (nth 2 st))) (b (* unit (nth 3 st))) (al (nth 4 st)) (own (if (> unit 16) 16 unit)))
+           (ok (list (if (and al (or (<= al 0) (> al own))) al own) (if (> b 40000) 40000 b))))))))
+  ;; A parameter segment as (is-ptr type-size width product explicit-align), walking its tokens once. A
+  ;; .ptr never touches the size: the type before .ptr stays, types after .ptr are ignored, and an
+  ;; .align after .ptr belongs to pointee memory rather than parameter alignment.
+  (def- param-seg-walk ((xs any) (entry str) (size any) (width int) (prod int) (ptr any) (align any)) -> any
+    (if (null xs)
+      (list ptr (if size size 8) width prod align)
+      (let ((tk (car xs)))
+        (cond
+          ((tok-dir-p tk "ptr") (param-seg-walk (cdr xs) entry size width prod t align))
+          ((tok-dir-p tk "shared") (if ptr (param-seg-walk (cdr xs) entry size width prod ptr align)
+                                     (fail "ERR_PTX" (cat "PTX entry " entry " has a shared declaration in its parameter list"))))
+          ((tok-dir-p tk "align") (param-seg-walk (param-skip-int (cdr xs)) entry size width prod ptr (if ptr align (param-align-of (cdr xs)))))
+          ((tok-dir-p tk "v2") (param-seg-walk (cdr xs) entry size 2 prod ptr align))
+          ((tok-dir-p tk "v4") (param-seg-walk (cdr xs) entry size 4 prod ptr align))
+          ((tok-punct-p tk "[")
+           (let ((d (param-dim-of (cdr xs))))
+             (if (err-p d)
+               (param-seg-walk (cdr xs) entry size width 40000 ptr align)
+               (param-seg-walk (nth 1 d) entry size width (if (> (* prod (car d)) 40000) 40000 (* prod (car d))) ptr align))))
+          ((eq (car tk) (quote dir))
+           (let ((z (ptx-type-size (nth 1 tk))))
+             (param-seg-walk (cdr xs) entry (if ptr size (if z z size)) width prod ptr align)))
+          (t (param-seg-walk (cdr xs) entry size width prod ptr align))))))
+  ;; An explicit alignment at the front of xs, or nil when the next token is no integer.
+  (def- param-align-of ((xs any)) -> any
+    (if (and (pairp xs) (eq (car (car xs)) (quote int))) (nth 1 (car xs)) nil))
+  ;; One array dimension at the front of xs, as (value rest), or an error to cap the product.
+  (def- param-dim-of ((xs any)) -> any
+    (let ((a (car xs)) (b (nth 1 xs)))
+      (if (or (null a) (not (eq (car a) (quote int))) (null b) (not (tok-punct-p b "]")))
+        (fail "ERR_PTX" "bad dimension")
+        (list (nth 1 a) (cdr (cdr xs))))))
+  ;; True when segment tokens carry a scalar type or a pointer, which makes the parameter typed.
+  (def- seg-has-type ((xs any) (ptr any)) -> bool
+    (if (null xs)
+      (not (null ptr))
+      (let ((tk (car xs)))
+        (cond
+          ((tok-dir-p tk "ptr") (seg-has-type (cdr xs) t))
+          ((tok-dir-p tk "shared") (seg-has-type (cdr xs) ptr))
+          ((tok-dir-p tk "align") (seg-has-type (param-skip-int (cdr xs)) ptr))
+          ((or (tok-dir-p tk "v2") (tok-dir-p tk "v4")) (seg-has-type (cdr xs) ptr))
+          ((tok-punct-p tk "[") (seg-has-type (cdr (cdr xs)) ptr))
+          ((eq (car tk) (quote dir)) (or (not (null (ptx-type-size (nth 1 tk)))) (seg-has-type (cdr xs) ptr)))
+          (t (seg-has-type (cdr xs) ptr))))))
+  ;; The tokens after an align marker, past its integer when one follows.
+  (def- param-skip-int ((xs any)) -> any
+    (if (and (pairp xs) (eq (car (car xs)) (quote int))) (cdr xs) xs))
+  ;; Parameter segments of tokens, one per .param, without the markers or commas.
+  (def- param-segments ((xs any) (cur any) (in-param any) (acc any)) -> any
+    (if (null xs)
+      (if in-param (append (reverse acc) (list (reverse cur))) (reverse acc))
+      (let ((tk (car xs)))
+        (cond
+          ((tok-dir-p tk "param")
+           (param-segments (cdr xs) nil t (if in-param (cons (reverse cur) acc) acc)))
+          ((tok-punct-p tk ",")
+           (param-segments (cdr xs) nil nil (if in-param (cons (reverse cur) acc) acc)))
+          (t (if in-param (param-segments (cdr xs) (cons tk cur) t acc) (param-segments (cdr xs) nil nil acc)))))))
+  ;; Tokens of a parenthesized list whose open paren ends at open-next, as (ok . (tokens next)) or a refusal.
+  (def- collect-parens ((s str) (i i64) (n i64) (entry str)) -> any
+    (collect-parens-loop s i n entry 1 nil))
+  ;; Nested parens from i, depth deep, collecting every token.
+  (def- collect-parens-loop ((s str) (i i64) (n i64) (entry str) (depth i64) (acc any)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((eq (car tk) (quote eof))
+         (fail "ERR_PTX" (cat "PTX entry " entry " has an unclosed parameter list")))
+        ((tok-punct-p tk "{")
+         (fail "ERR_PTX" (cat "PTX entry " entry " has a brace in its parameter list")))
+        ((tok-punct-p tk "}")
+         (fail "ERR_PTX" (cat "PTX entry " entry " has a brace in its parameter list")))
+        ((tok-punct-p tk "(")
+         (collect-parens-loop s (nth 2 tk) n entry (fx+ depth 1) (cons tk acc)))
+        ((tok-punct-p tk ")")
+         (if (fx= depth 1)
+           (ok (list (reverse acc) (nth 2 tk)))
+           (collect-parens-loop s (nth 2 tk) n entry (fx- depth 1) (cons tk acc))))
+        (t (collect-parens-loop s (nth 2 tk) n entry depth (cons tk acc))))))
+  ;; Integer values of a header directive, as (ok . (values next)) or a refusal. Commas separate values.
+  (def- read-header-uints ((s str) (i i64) (n i64) (entry str) (name str) (acc any)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((not (eq (car tk) (quote int)))
+         (fail "ERR_PTX"
+               (cat "PTX entry " entry " needs plain decimal ." name " values in 0..2147483647")))
+        (t (read-header-more s (nth 2 tk) n entry name (cons (nth 1 tk) acc))))))
+  ;; More header values after one, while commas join them.
+  (def- read-header-more ((s str) (i i64) (n i64) (entry str) (name str) (acc any)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((tok-punct-p tk ",")
+         (read-header-uints s (nth 2 tk) n entry name acc))
+        (t (ok (list (reverse acc) i))))))
+  ;; Pragma arguments after the directive, as (ok . next) or a refusal.
+  (def- read-pragma ((s str) (i i64) (n i64) (entry str)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((not (eq (car tk) (quote str)))
+         (fail "ERR_PTX" (cat "PTX entry " entry " has a malformed .pragma directive")))
+        (t (read-pragma-more s (nth 2 tk) n entry)))))
+  ;; More pragma strings after one, while commas join them.
+  (def- read-pragma-more ((s str) (i i64) (n i64) (entry str)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((tok-punct-p tk ",") (read-pragma s (nth 2 tk) n entry))
+        ((tok-punct-p tk ";") (ok (nth 2 tk)))
+        (t (fail "ERR_PTX" (cat "PTX entry " entry " has a malformed .pragma directive"))))))
+  ;; Directives between a parameter list and the body, as (ok . (state next outer)) or a refusal, where outer
+  ;; is the index of the open brace when the body starts.
+  (def- parse-header ((s str) (i i64) (n i64) (entry str) (st any) (is-func bool)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((eq (car tk) (quote eof)) (fail "ERR_PTX" (cat "PTX entry " entry " has no body")))
+        ((tok-punct-p tk "{") (ok (list st (nth 2 tk) (fx- (nth 2 tk) 1))))
+        ((tok-punct-p tk ";")
+         (if is-func (ok (list st (nth 2 tk) nil))
+             (fail "ERR_PTX" (cat "PTX entry " entry " is a declaration without a body"))))
+        ((not (eq (car tk) (quote dir)))
+         (fail "ERR_PTX" (cat "PTX entry " entry " has unexpected text before its body: " (tok-show tk))))
+        (t (parse-header-dir s (nth 2 tk) n entry st is-func (nth 1 tk))))))
+  ;; One header directive already read, dispatching on its name.
+  (def- parse-header-dir ((s str) (i i64) (n i64) (entry str) (st any) (is-func bool) (name str)) -> any
+    (cond
+      ((equal name "noreturn") (parse-header s i n entry st is-func))
+      ((equal name "pragma")
+       (let ((r (read-pragma s i n entry)))
+         (if (err-p r) r (parse-header s (cdr r) n entry st is-func))))
+      ((fx< (header-field name) 0)
+       (fail "ERR_PTX"
+             (cat "PTX entry " entry " carries unsupported directive ." name
+                  "; the launch policy must learn its limits before this module loads")))
+      ((not (null (nth (header-field name) st)))
+       (fail "ERR_PTX" (cat "PTX entry " entry " repeats ." name)))
+      (t (let ((r (read-header-uints s i n entry name nil)))
+           (if (err-p r)
+             r
+             (let ((v (header-value (header-field name) (car (cdr r)))))
+               (if (null v)
+                 (fail "ERR_PTX" (cat "PTX entry " entry " has the wrong number of ." name " values"))
+                 (parse-header s (nth 1 (cdr r)) n entry (header-set st (header-field name) v) is-func))))))))
+  ;; A balanced block from just past its open, as (ok . next) or a refusal. Bodies are skipped, never read.
+  (def- skip-block ((s str) (i i64) (n i64) (depth i64)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((eq (car tk) (quote eof)) (fail "ERR_PTX" "PTX module ends inside an open brace"))
+        ((tok-punct-p tk "{") (skip-block s (nth 2 tk) n (fx+ depth 1)))
+        ((tok-punct-p tk "}")
+         (if (fx= depth 1) (ok (nth 2 tk)) (skip-block s (nth 2 tk) n (fx- depth 1))))
+        (t (skip-block s (nth 2 tk) n depth)))))
+  ;; The tail after a skipped block: an optional semicolon, then the module again.
+  (def- skip-after-block ((s str) (i i64) (n i64) (m PtxModState)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((tok-punct-p tk ";") (parse-module s (nth 2 tk) n m))
+        (t (parse-module s i n m)))))
+  ;; The tail of an entry body: skip the block and continue the module.
+  (def- skip-entry-body ((s str) (i i64) (n i64) (m PtxModState)) -> any
+    (let ((r (skip-block s i n 1)))
+      (if (err-p r) r (parse-module s (cdr r) n m))))
+  ;; The kernel at i, where its entry directive ends at i, as (ok . (next m)).
+  (def- parse-entry ((s str) (i i64) (n i64) (m PtxModState)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((not (eq (car tk) (quote ident))) (fail "ERR_PTX" "PTX entry has no kernel name"))
+        ((has (ptxmodstate-names m) (nth 1 tk))
+         (fail "ERR_PTX" (cat "PTX module defines entry " (nth 1 tk) " twice")))
+        (t (parse-entry-tail s (nth 2 tk) n m (nth 1 tk))))))
+  ;; The tail of an entry: parameters, header and body.
+  (def- parse-entry-tail ((s str) (i i64) (n i64) (m PtxModState) (name str)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((tok-punct-p tk "(") (parse-entry-params s (nth 2 tk) n m name))
+        (t (parse-entry-header s i n m name (list 0 0))))))
+  ;; An entry with a parenthesized parameter list.
+  (def- parse-entry-params ((s str) (i i64) (n i64) (m PtxModState) (name str)) -> any
+    (let ((r (collect-parens s i n name)))
+      (if (err-p r)
+        r
+        (let ((c (params-of-tokens (car (cdr r)) name)))
+          (if (err-p c)
+            c
+            (parse-entry-header s (nth 1 (cdr r)) n m name (cdr c)))))))
+  ;; An entry header and body once parameters are known.
+  (def- parse-entry-header ((s str) (i i64) (n i64) (m PtxModState) (name str) (params any)) -> any
+    (let ((h (parse-header s i n name (list nil nil nil nil nil nil nil) nil)))
+      (if (err-p h)
+        h
+        (let* ((hdr (car (cdr h)))
+               (after (nth 1 (cdr h)))
+               (entry (make-ptxentry name (car params) (nth 1 params) (nth 0 hdr) (nth 1 hdr) (nth 3 hdr)
+                                     (nth 6 hdr) (nth 4 hdr) (nth 2 hdr) (nth 5 hdr)))
+               (m2 (make-ptxmodstate (ptxmodstate-version m) (ptxmodstate-target m) (ptxmodstate-opts m)
+                                     (ptxmodstate-address m) (cons entry (ptxmodstate-entries m))
+                                     (put (ptxmodstate-names m) name t) (ptxmodstate-bytes m))))
+          (skip-entry-body s after n m2)))))
+  ;; The function at i, where its func directive ends at i, as (ok . (next m)).
+  ;; Only the entry list matters, so a function is skipped to its body or its declaration end.
+  (def- parse-func ((s str) (i i64) (n i64) (m PtxModState)) -> any
+    (skip-func-tail s i n m 0))
+  ;; A return tuple before a function name, skipped past its matching close.
+  (def- skip-func-tail ((s str) (i i64) (n i64) (m PtxModState) (depth i64)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((eq (car tk) (quote eof)) (fail "ERR_PTX" "PTX module ends inside a function header"))
+        ((tok-punct-p tk "{") (let ((r (skip-block s (nth 2 tk) n 1))) (if (err-p r) r (parse-module s (cdr r) n m))))
+        ((tok-punct-p tk ";") (parse-module s (nth 2 tk) n m))
+        ((tok-punct-p tk "(") (skip-func-tail s (nth 2 tk) n m (fx+ depth 1)))
+        ((tok-punct-p tk ")") (skip-func-tail s (nth 2 tk) n m (if (fx= depth 0) 0 (fx- depth 1))))
+        (t (skip-func-tail s (nth 2 tk) n m depth)))))
+  ;; The version value after its directive, as (ok . (next m)).
+  (def- parse-version ((s str) (i i64) (n i64) (m PtxModState)) -> any
+    (if (not (null (ptxmodstate-version m)))
+      (fail "ERR_PTX" (cat "PTX module has more than one ." "version" " directive"))
+      (let ((tk (next-token s i n)))
+        (cond
+          ((err-p tk) tk)
+          ((or (eq (car tk) (quote eof)) (tok-punct-p tk ";"))
+           (fail "ERR_PTX" (cat "PTX ." "version" " directive misses a value")))
+          (t (version-tail s (nth 2 tk) n m tk))))))
+  ;; One version token read, checking what follows it.
+  (def- version-tail ((s str) (i i64) (n i64) (m PtxModState) (tk any)) -> any
+    (cond
+      ((not (eq (car tk) (quote float)))
+       (fail "ERR_PTX" (cat "PTX version " (tok-show tk) " is malformed")))
+      (t
+       (let ((nx (next-token s i n)))
+         (cond
+           ((err-p nx) nx)
+           ((tok-punct-p nx ",")
+            (fail "ERR_PTX" (cat "PTX ." "version" " directive takes one value")))
+           ((or (eq (car nx) (quote dir)) (eq (car nx) (quote eof)))
+            (if (or (not (version-p (nth 1 tk))) (null (version-parse (nth 1 tk))))
+              (fail "ERR_PTX" (cat "PTX version " (nth 1 tk) " is malformed"))
+              (parse-module s i n (ptxmodstate-with-version m (nth 1 tk)))))
+           (t (fail "ERR_PTX"
+                    (cat "PTX ." "version " (nth 1 tk) " is followed by unexpected text " (tok-show nx)))))))))
+  ;; The target value after its directive, as (ok . (next m)).
+  (def- parse-target ((s str) (i i64) (n i64) (m PtxModState)) -> any
+    (if (not (null (ptxmodstate-target m)))
+      (fail "ERR_PTX" (cat "PTX module has more than one ." "target" " directive"))
+      (let ((tk (next-token s i n)))
+        (cond
+          ((err-p tk) tk)
+          ((or (eq (car tk) (quote eof)) (tok-punct-p tk ";"))
+           (fail "ERR_PTX" (cat "PTX ." "target" " directive misses a value")))
+          ((not (eq (car tk) (quote ident)))
+           (fail "ERR_PTX" (cat "PTX target " (tok-show tk) " is not a target this runtime knows")))
+          (t (target-options s (nth 2 tk) n m (nth 1 tk) nil))))))
+  ;; Target options after the name, while commas join them.
+  (def- target-options ((s str) (i i64) (n i64) (m PtxModState) (target str) (opts any)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((tok-punct-p tk ",")
+         (let ((o (next-token s (nth 2 tk) n)))
+           (cond
+             ((err-p o) o)
+             ((not (eq (car o) (quote ident)))
+              (fail "ERR_PTX" (cat "PTX target " (tok-show o) " is not a target this runtime knows")))
+             (t (target-options s (nth 2 o) n m target (cons (nth 1 o) opts))))))
+        (t (target-end s i n m target (reverse opts) tk)))))
+  ;; A target read, checking what follows it.
+  (def- target-end ((s str) (i i64) (n i64) (m PtxModState) (target str) (opts any) (nx any)) -> any
+    (cond
+      ((or (eq (car nx) (quote dir)) (eq (car nx) (quote eof)))
+       (cond
+         ((null (target-row target))
+          (fail "ERR_PTX" (cat "PTX target " target " is not a target this runtime knows")))
+         ((bad-option opts)
+          (fail "ERR_PTX" (cat "PTX target option " (bad-option opts) " is unknown")))
+         (t (parse-module s i n (ptxmodstate-with-target m target opts)))))
+      (t (fail "ERR_PTX" (cat "PTX ." "target " target " is followed by unexpected text " (tok-show nx))))))
+  ;; The address size value after its directive, as (ok . (next m)).
+  (def- parse-address ((s str) (i i64) (n i64) (m PtxModState)) -> any
+    (if (not (null (ptxmodstate-address m)))
+      (fail "ERR_PTX" "PTX module has more than one .address_size directive")
+      (let ((tk (next-token s i n)))
+        (cond
+          ((err-p tk) tk)
+          ((or (eq (car tk) (quote eof)) (tok-punct-p tk ";"))
+           (fail "ERR_PTX" "PTX .address_size directive misses a value"))
+          ((not (eq (car tk) (quote int)))
+           (fail "ERR_PTX" (cat "PTX address size " (tok-show tk) " is not the 64 bits this runtime launches with")))
+          (t (address-tail s (nth 2 tk) n m (nth 1 tk)))))))
+  ;; One address size read, checking what follows it.
+  (def- address-tail ((s str) (i i64) (n i64) (m PtxModState) (value int)) -> any
+    (let ((nx (next-token s i n)))
+      (cond
+        ((err-p nx) nx)
+        ((tok-punct-p nx ",") (fail "ERR_PTX" "PTX .address_size directive takes one value"))
+        ((or (eq (car nx) (quote dir)) (eq (car nx) (quote eof)))
+         (if (not (= value 64))
+           (fail "ERR_PTX" (cat "PTX address size " (str value) " is not the 64 bits this runtime launches with"))
+           (parse-module s i n (ptxmodstate-with-address m (str value)))))
+        (t (fail "ERR_PTX" (cat "PTX .address_size " (str value) " is followed by unexpected text " (tok-show nx)))))))
+  ;; A qualifier directive already read, dispatching on what follows it.
+  (def- parse-qualified ((s str) (i i64) (n i64) (m PtxModState) (qual str)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((and (eq (car tk) (quote dir)) (member (nth 1 tk) (list "visible" "extern" "weak")))
+         (parse-qualified s (nth 2 tk) n m (if (equal (nth 1 tk) "extern") "extern" qual)))
+        ((tok-dir-p tk "entry") (parse-entry s (nth 2 tk) n m))
+        ((tok-dir-p tk "func") (parse-func s (nth 2 tk) n m))
+        ((or (tok-dir-p tk "file") (tok-dir-p tk "loc")) (skip-file-loc s (nth 2 tk) n m (nth 1 tk)))
+        ((tok-dir-p tk "shared") (skip-module-stmt s (nth 2 tk) n m))
+        ((and (eq (car tk) (quote dir)) (module-directive-p (nth 1 tk)))
+         (skip-module-stmt s (nth 2 tk) n m))
+        (t (fail "ERR_PTX" (cat "PTX module has unexpected text: " (tok-show tk)))))))
+  ;; A module statement after its name, skipped to its semicolon, as (ok . (next m)).
+  (def- skip-module-stmt ((s str) (i i64) (n i64) (m PtxModState)) -> any
+    (let ((tk (next-token s i n)))
+      (if (err-p tk)
+        tk
+        (skip-stmt-token s (nth 2 tk) n m tk))))
+  ;; One skipped statement token.
+  (def- skip-stmt-token ((s str) (i i64) (n i64) (m PtxModState) (tk any)) -> any
+    (cond
+      ((eq (car tk) (quote eof)) (fail "ERR_PTX" "PTX module has unexpected text"))
+      ((tok-punct-p tk ";") (parse-module s i n m))
+      ((tok-punct-p tk "{")
+       (let ((r (skip-block s i n 1)))
+         (if (err-p r)
+           r
+           (skip-after-block s (cdr r) n m))))
+      (t (skip-module-stmt s i n m))))
+  ;; A .file or .loc statement after its name, as (ok . (next m)).
+  (def- skip-file-loc ((s str) (i i64) (n i64) (m PtxModState) (name str)) -> any
+    (if (equal name "file") (skip-file s i n m) (skip-loc s i n m)))
+  ;; A .file line: an optional number and one quoted string, then an optional semicolon.
+  (def- skip-file ((s str) (i i64) (n i64) (m PtxModState)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((eq (car tk) (quote str)) (skip-coda s (nth 2 tk) n m))
+        ((eq (car tk) (quote int))
+         (let ((st (next-token s (nth 2 tk) n)))
+           (cond ((err-p st) st)
+                 ((eq (car st) (quote str)) (skip-coda s (nth 2 st) n m))
+                 (t (fail "ERR_PTX" "PTX .file directive needs a quoted file name")))))
+        (t (fail "ERR_PTX" "PTX .file directive needs a quoted file name")))))
+  ;; A .loc line: three integer fields with commas or whitespace, then an optional semicolon.
+  (def- skip-loc ((s str) (i i64) (n i64) (m PtxModState)) -> any
+    (skip-loc-rest s i n m 3))
+  ;; Three .loc integers, with an optional comma after each but the last.
+  (def- skip-loc-rest ((s str) (i i64) (n i64) (m PtxModState) (left i64)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((not (eq (car tk) (quote int))) (fail "ERR_PTX" "PTX .loc directive needs three integers"))
+        ((fx<= left 1) (skip-coda s (nth 2 tk) n m))
+        (t (let ((nx (next-token s (nth 2 tk) n)))
+             (cond ((err-p nx) nx)
+                   ((tok-punct-p nx ",") (skip-loc-rest s (nth 2 nx) n m (fx- left 1)))
+                   ((eq (car nx) (quote int)) (skip-loc-rest-from s nx n m (fx- left 1)))
+                   (t (fail "ERR_PTX" "PTX .loc directive needs three integers"))))))))
+  ;; The rest after an integer already read, with the next integer still unread past its position.
+  (def- skip-loc-rest-from ((s str) (tk any) (n i64) (m PtxModState) (left i64)) -> any
+    (if (fx<= left 1)
+      (skip-coda s (nth 2 tk) n m)
+      (skip-loc-rest s (nth 2 tk) n m (fx- left 1))))
+  ;; An optional semicolon after a semicolon-free line, then the module again.
+  (def- skip-coda ((s str) (i i64) (n i64) (m PtxModState)) -> any
+    (let ((tk (next-token s i n)))
+      (cond
+        ((err-p tk) tk)
+        ((tok-punct-p tk ";") (parse-module s (nth 2 tk) n m))
+        (t (parse-module s i n m)))))
+  ;; The module from i onward, as (ok . (next m)) or a refusal.
+  (def- parse-module ((s str) (i i64) (n i64) (m PtxModState)) -> any
+    (let ((tk (next-token s i n)))
+      (if (err-p tk)
+        tk
+        (parse-module-token s (nth 2 tk) n m tk))))
+  ;; One module token already read.
+  (def- parse-module-token ((s str) (i i64) (n i64) (m PtxModState) (tk any)) -> any
+    (cond
+      ((eq (car tk) (quote eof)) (ptxmodstate-end m))
+      ((tok-dir-p tk "version") (parse-version s i n m))
+      ((tok-dir-p tk "target") (parse-target s i n m))
+      ((tok-dir-p tk "address_size") (parse-address s i n m))
+      ((and (eq (car tk) (quote dir)) (member (nth 1 tk) (list "visible" "extern" "weak")))
+       (parse-qualified s i n m (nth 1 tk)))
+      ((tok-dir-p tk "entry") (parse-entry s i n m))
+      ((tok-dir-p tk "func") (parse-func s i n m))
+      ((tok-dir-p tk "shared") (skip-module-stmt s i n m))
+      ((or (tok-dir-p tk "file") (tok-dir-p tk "loc")) (skip-file-loc s i n m (nth 1 tk)))
+      ((and (eq (car tk) (quote dir)) (module-directive-p (nth 1 tk))) (skip-module-stmt s i n m))
+      ((tok-punct-p tk "{")
+       (let ((r (skip-block s i n 1)))
+         (if (err-p r) r (skip-after-block s (cdr r) n m))))
+      ((tok-punct-p tk "}") (fail "ERR_PTX" "PTX module closes a brace it never opened"))
+      (t (if (null (ptxmodstate-entries m))
+             (fail "ERR_PTX" (cat "PTX module has unexpected text before its kernel: " (tok-show tk)))
+             (fail "ERR_PTX" "PTX module has unexpected text after its last kernel")))))
+  ;; The finished module, or a refusal naming what is missing or untrusted.
+  (def- ptxmodstate-end ((m PtxModState)) -> any
+    (cond
+      ((null (ptxmodstate-version m)) (fail "ERR_PTX" (cat "PTX module has no ." "version" " directive")))
+      ((null (ptxmodstate-target m)) (fail "ERR_PTX" (cat "PTX module has no ." "target" " directive")))
+      ((null (ptxmodstate-address m)) (fail "ERR_PTX" "PTX module has no .address_size directive"))
+      ((not (equal (ptxmodstate-address m) "64"))
+       (fail "ERR_PTX" (cat "PTX address size " (ptxmodstate-address m) " is not the 64 bits this runtime launches with")))
+      ((or (not (version-p (ptxmodstate-version m))) (null (version-parse (ptxmodstate-version m))))
+       (fail "ERR_PTX" (cat "PTX version " (ptxmodstate-version m) " is malformed")))
+      ((version-below-p (ptxmodstate-version m) (min-ptx-version (ptxmodstate-target m)))
+       (fail "ERR_PTX"
+             (cat "PTX version " (ptxmodstate-version m) " is below " (str (car (min-ptx-version (ptxmodstate-target m))))
+                  "." (str (nth 1 (min-ptx-version (ptxmodstate-target m))))
+                  ", the minimum for target " (ptxmodstate-target m))))
+      ((null (ptxmodstate-entries m)) (fail "ERR_PTX" "PTX module defines no kernel"))
+      (t (let ((entries (reverse (ptxmodstate-entries m))))
+           (ok (make-ptxmanifest (ptxmodstate-target m) (ptxmodstate-version m) entries (entry-index entries (map))
+                                 (ptxmodstate-bytes m)))))))
+  ;; An exact name index over entries.
+  (def- entry-index ((xs any) (m any)) -> any
+    (if (null xs) m (entry-index (cdr xs) (put m (ptxentry-name (car xs)) (car xs)))))
+  ;; True when bytes of s contain no NUL, whose presence would stop the driver mid-module.
+  (def- nul-free-p ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (not (fx= (byte s i) 0)) (nul-free-p s (fx+ i 1) n))))
+  ;; The manifest of a PTX module, or a refusal that names why the text cannot be trusted.
+  (def parse-ptx-manifest ((ptx any)) -> any
+    (cond
+      ((not (stringp ptx)) (fail "ERR_PTX" "PTX module must be text"))
+      ((fx= (len ptx) 0) (fail "ERR_PTX" "PTX module is empty"))
+      ((not (nul-free-p ptx 0 (len ptx))) (fail "ERR_PTX" "PTX module has a NUL byte"))
+      (t (parse-module ptx 0 (len ptx)
+                       (make-ptxmodstate nil nil nil nil nil (map) (len ptx))))))
+  ;; The entry a manifest defines under a name, or nil.
+  (def manifest-entry ((m PtxManifest) (name any)) -> any
+    (if (stringp name) (get (ptxmanifest-index m) name) nil))
+  ;; Entry names in emission order.
+  (def manifest-entry-names ((m PtxManifest)) -> any (entry-names (ptxmanifest-entries m)))
+  ;; Names of entries.
+  (def- entry-names ((xs any)) -> any
+    (if (null xs) nil (cons (ptxentry-name (car xs)) (entry-names (cdr xs)))))
+  ;; A launch the device and the kernel both accept. attrs holds the function attributes the load must have
+  ;; set for this many dynamic bytes with the module plan static bytes, so a launch plan and a load plan can
+  ;; be compared directly. generation names the load that prepared it, so a plan from a module an unload or
+  ;; a reload replaced is stale.
+  (struct LaunchPlan (entry str) (arch sym) (gx int) (gy int) (gz int) (bx int) (by int) (bz int) (smem int)
+          (static-smem int) (opt-in bool) (attrs any) (blocks int) (threads int) (generation any))
+  ;; A module load after every table has been reconciled with the parsed manifest. Entries are (name dynamic
+  ;; static opt-in) in request order with an index by name. Before the load, static is nil because PTX text
+  ;; never supplies it; the load fills it from the driver query and recomputes opt-in, so a planned entry and
+  ;; a loaded entry read the same way. Attrs are (name enum value required) in driver-call order, and loaded
+  ;; turns true only in the plan a successful load returns. generation is the session load number the driver
+  ;; assigned, so the launch can tell this module from a later one under the same key on the same device, and
+  ;; session is the session that loaded it, so a plan of one session can never launch in another.
+  (struct ModulePlan (key str) (arch sym) (manifest any) (entries any) (index any) (attrs any) (loaded bool)
+          (generation any) (session any))
+  ;; True when three dimensions each fit their hardware limit. The caller multiplies only after this passes,
+  ;; so a huge product never forms.
+  (def- dims-fit-p ((xs any) (lim any)) -> bool
+    (and (integerp (nth 0 xs)) (integerp (nth 1 xs)) (integerp (nth 2 xs))
+         (>= (nth 0 xs) 1) (<= (nth 0 xs) (nth 0 lim)) (>= (nth 1 xs) 1) (<= (nth 1 xs) (nth 1 lim))
+         (>= (nth 2 xs) 1) (<= (nth 2 xs) (nth 2 lim))))
+  ;; The product of dimensions a range check has already bounded.
+  (def- dims-product ((xs any)) -> int (* (nth 0 xs) (nth 1 xs) (nth 2 xs)))
+  ;; True when a grid splits evenly into clusters along every axis.
+  (def- dims-divide-p ((grid any) (cluster any)) -> bool
+    (and (= (mod (nth 0 grid) (nth 0 cluster)) 0) (= (mod (nth 1 grid) (nth 1 cluster)) 0)
+         (= (mod (nth 2 grid) (nth 2 cluster)) 0)))
+  ;; Parameter bytes a target allows: the legacy limit before sm_70, the modern limit from sm_70 on.
+  (def- param-byte-limit ((code int)) -> int (if (< code 70) 4096 32764))
+  ;; Why a kernel directive cannot run on a device, or nil when every directive is sane on its own. The
+  ;; maxntid bounds the thread product, and clusters, registers and parameter bytes are checked against
+  ;; their limits. The count itself is bounded only by those bytes, as in C and PTX.
+  (def- entry-check ((target any) (e PtxEntry)) -> any
+    (let* ((name (ptxentry-name e)) (mx (ptxentry-maxntid e)) (rq (ptxentry-reqntid e))
+           (cl (ptxentry-reqcluster e)) (rank (ptxentry-maxcluster e)))
+      (cond
+        ((> (ptxentry-param-bytes e) (param-byte-limit (nth 1 target)))
+         (fail "ERR_PTX"
+               (cat "PTX entry " name " has " (str (ptxentry-param-bytes e))
+                    " parameter bytes, past the " (str (param-byte-limit (nth 1 target))) " the target allows")))
+        ((and mx (or (not (dims-fit-p mx '(1024 1024 1024))) (> (dims-product mx) 1024)))
+         (fail "ERR_PTX" (cat "PTX entry " name " has a maxntid outside 1..1024 threads: " (format-sexp mx))))
+        ((and rq (or (not (dims-fit-p rq '(1024 1024 64))) (> (dims-product rq) 1024)))
+         (fail "ERR_PTX" (cat "PTX entry " name " has a reqntid no block can satisfy: " (format-sexp rq))))
+        ((and mx rq (> (dims-product rq) (dims-product mx)))
+         (fail "ERR_PTX" (cat "PTX entry " name " requires more threads than its own maxntid allows")))
+        ((and (ptxentry-maxnreg e) (or (< (ptxentry-maxnreg e) 1) (> (ptxentry-maxnreg e) 255)))
+         (fail "ERR_PTX" (cat "PTX entry " name " has a maxnreg outside 1..255")))
+        ((and (or cl rank) (< (nth 1 target) 90))
+         (fail "ERR_PTX" (cat "PTX entry " name " asks for a cluster, which target " (car target) " does not have")))
+        ((and cl (or (not (dims-fit-p cl '(8 8 8))) (> (dims-product cl) 8)))
+         (fail "ERR_PTX"
+               (cat "PTX entry " name
+                    " has a reqnctapercluster of " (format-sexp cl)
+                    ", past the 8 blocks a portable cluster holds; clusters past 8 need"
+                    " CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, which this runtime does not set")))
+        ((and rank (or (not (integerp rank)) (< rank 1) (> rank 16)))
+         (fail "ERR_PTX" (cat "PTX entry " name " has a maxclusterrank outside 1..16: " (format-sexp rank))))
+        ((and cl rank (integerp rank) (> (dims-product cl) rank))
+         (fail "ERR_PTX"
+               (cat "PTX entry " name " asks for a cluster of " (str (dims-product cl))
+                    " blocks past its maxclusterrank of " (str rank))))
+        (t nil))))
+  ;; Why a target cannot run on a named device, or nil. Both checks and launches ask this first.
+  (def- arch-refusal ((a any) (arch any) (m PtxManifest)) -> any
+    (cond
+      ((null a) (fail "ERR_ARCH" (cat "unknown CUDA architecture " (show arch))))
+      ((not (target-fits-p a (target-row (ptxmanifest-target m))))
+       (fail "ERR_ARCH" (cat "PTX target " (ptxmanifest-target m) " does not run on " (str (cudaarch-name a)))))
+      (t nil)))
+  ;; Why a manifest cannot load on a device, or (ok . manifest). Every kernel gets checked, including ones a
+  ;; launch never asks for, because the driver compiles the module as a whole.
+  (def check-ptx-manifest ((m PtxManifest) (arch any)) -> any
+    (or (arch-refusal (cuda-arch-of arch) arch m)
+        (entries-check (target-row (ptxmanifest-target m)) (ptxmanifest-entries m))
+        (ok m)))
+  ;; The first kernel with a directive that cannot hold, or nil.
+  (def- entries-check ((target any) (xs any)) -> any
+    (if (null xs) nil (or (entry-check target (car xs)) (entries-check target (cdr xs)))))
+  ;; Why dynamic bytes alone cannot accompany a kernel at plan time, before the driver reports static bytes.
+  ;; The sum with static bytes is checked again once the load fills them in.
+  (def- dynamic-check ((a CudaArch) (e PtxEntry) (dynamic any)) -> any
+    (let ((name (ptxentry-name e)))
+      (cond
+        ((not (integerp dynamic)) (fail "ERR_LAUNCH" (cat "dynamic shared memory for " name " is not an integer")))
+        ((or (< dynamic 0) (> dynamic (cudaarch-smem-block a)))
+         (fail "ERR_LAUNCH"
+               (cat "dynamic shared memory " (str dynamic) " for " name " is outside 0.."
+                    (str (cudaarch-smem-block a)) " on " (str (cudaarch-name a)))))
+        (t nil))))
+  ;; Why dynamic and driver-reported static bytes cannot accompany a kernel, shared by the load table and
+  ;; the launch. Static bytes come from the loaded module plan, which the load filled from the driver.
+  (def- smem-check ((a CudaArch) (e PtxEntry) (dynamic any) (static any)) -> any
+    (let ((name (ptxentry-name e)))
+      (cond
+        ((not (integerp dynamic)) (fail "ERR_LAUNCH" (cat "dynamic shared memory for " name " is not an integer")))
+        ((not (integerp static)) (fail "ERR_LAUNCH" (cat "static shared memory for " name " is not an integer")))
+        ((or (< dynamic 0) (> dynamic (cudaarch-smem-block a)))
+         (fail "ERR_LAUNCH"
+               (cat "dynamic shared memory " (str dynamic) " for " name " is outside 0.."
+                    (str (cudaarch-smem-block a)) " on " (str (cudaarch-name a)))))
+        ((or (< static 0) (> static (cudaarch-smem-block a)))
+         (fail "ERR_LAUNCH"
+               (cat "static shared memory " (str static) " for " name " is outside 0.."
+                    (str (cudaarch-smem-block a)) " on " (str (cudaarch-name a)))))
+        ((> (+ dynamic static) (cudaarch-smem-block a))
+         (fail "ERR_LAUNCH"
+               (cat name " needs " (str dynamic) " dynamic + " (str static) " static shared bytes, past the "
+                    (str (cudaarch-smem-block a)) " a block may use on " (str (cudaarch-name a)))))
+        (t nil))))
+  ;; Attributes a kernel needs for this many dynamic bytes, in driver order. The carveout rides along as a
+  ;; preference only, so a refusal never stops the load.
+  (def- needed-attrs ((name str) (dynamic int) (static int)) -> any
+    (cond
+      ((cuda-smem-opt-in-p dynamic static) (list (list name 8 dynamic t) (list name 9 100 nil)))
+      ((>= static (carveout-min-static)) (list (list name 9 100 nil)))
+      (t nil)))
+  ;; A launch checked against the hardware and against what the kernel itself declared, as (ok . plan).
+  ;; There is no static argument: a standalone launch has no module plan, so it checks dynamic bytes alone.
+  (def validate-cuda-launch ((m PtxManifest) (arch any) (entry any) (gx any) (gy any) (gz any)
+                             (bx any) (by any) (bz any) (smem any)) -> any
+    (validate-cuda-geometry m arch entry (list gx gy gz bx by bz smem)))
+  ;; The same launch check for geometry as one list of seven values, which is how the plan tables carry it.
+  ;; A standalone geometry passes zero static bytes, because only a loaded module plan knows the driver count.
+  (def validate-cuda-geometry ((m PtxManifest) (arch any) (entry any) (geom any)) -> any
+    (geometry-with-static m arch entry geom 0))
+  ;; The geometry check with an explicit static source, used by the module launch with the loaded plan count.
+  (def- geometry-with-static ((m PtxManifest) (arch any) (entry any) (geom any) (static any)) -> any
+    (let* ((a (cuda-arch-of arch)) (e (manifest-entry m entry)) (n (list-len geom)))
+      (or (arch-refusal a arch m)
+          (if (null e) (fail "ERR_PTX" (cat "PTX module defines no entry " (show entry))) nil)
+          (entry-check (target-row (ptxmanifest-target m)) e)
+          (if (or (null n) (not (fx= n 7)))
+            (fail "ERR_LAUNCH" "launch geometry must be (gx gy gz bx by bz smem)")
+            (geometry-of a e (append geom (list static)))))))
+  ;; A launch checked against the module it will run in, as (ok . plan). The static bytes come from the loaded
+  ;; plan, never from the caller, and the launch may not ask for more dynamic memory than the load prepared.
+  (def validate-module-launch ((p any) (arch any) (entry any) (geom any)) -> any
+    (let ((a (cuda-arch-of arch)))
+      (cond
+        ((not (and (moduleplan-p p) (moduleplan-loaded p)))
+         (fail "ERR_LAUNCH" "a launch needs the module plan that load-cuda-module! returned"))
+        ((null (moduleplan-generation p))
+         (fail "ERR_LAUNCH"
+               (cat "module " (moduleplan-key p) " has no load generation, so its launches are stale")))
+        ((null (moduleplan-session p))
+         (fail "ERR_LAUNCH"
+               (cat "module " (moduleplan-key p) " has no load session, so its launches are stale")))
+        ((null a) (fail "ERR_ARCH" (cat "unknown CUDA architecture " (show arch))))
+        ((not (eq (cudaarch-name a) (moduleplan-arch p)))
+         (fail "ERR_ARCH"
+               (cat "module " (moduleplan-key p) " was loaded for " (str (moduleplan-arch p)) ", not for "
+                    (str (cudaarch-name a)))))
+        (t (let ((r (geometry-with-static (moduleplan-manifest p) a entry geom
+                                           (row-static p entry))))
+             (if (err-p r) r (planned-launch p (cdr r))))))))
+  ;; Stored static bytes of a requested entry, or 0 for an entry the load never requested. A requested entry
+  ;; whose static is still nil is unfinalized, so the launch refuses as a non-integer count below.
+  (def- row-static ((p ModulePlan) (entry any)) -> any
+    (let ((row (if (stringp entry) (get (moduleplan-index p) entry) nil)))
+      (if (null row) 0 (nth 2 row))))
+  ;; A valid launch against the row its load planned. The sum with static bytes already passed with the
+  ;; stored count, so only the dynamic limit remains to check here.
+  (def- planned-launch ((p ModulePlan) (x LaunchPlan)) -> any
+    (let ((row (get (moduleplan-index p) (launchplan-entry x))))
+      (cond
+        ((null row)
+         (fail "ERR_LAUNCH"
+               (cat "module " (moduleplan-key p) " was loaded without a request for entry " (launchplan-entry x))))
+        ((> (launchplan-smem x) (nth 1 row))
+         (fail "ERR_LAUNCH"
+               (cat (launchplan-entry x) " asks for " (str (launchplan-smem x)) " dynamic shared bytes, but module "
+                    (moduleplan-key p) " was loaded with a limit of " (str (nth 1 row)))))
+        (t (ok (launchplan-with-generation x (moduleplan-generation p)))))))
+  ;; The numeric half of the launch check, once the module and kernel are known good. Only .reqntid fixes the
+  ;; block shape; every other directive is a ceiling or an exact grid rule.
+  (def- geometry-of ((a CudaArch) (e PtxEntry) (g any)) -> any
+    (let* ((name (ptxentry-name e)) (grid (list (nth 0 g) (nth 1 g) (nth 2 g)))
+           (block (list (nth 3 g) (nth 4 g) (nth 5 g))) (smem (nth 6 g)) (mx (ptxentry-maxntid e))
+           (rq (ptxentry-reqntid e)) (cl (ptxentry-reqcluster e)) (static (nth 7 g))
+           (bad-smem (smem-check a e smem static)))
+      (cond
+        ((not (dims-fit-p grid '(2147483647 65535 65535)))
+         (fail "ERR_LAUNCH"
+               (cat "grid " (format-sexp grid) " for " name
+                    " is outside gx 1..2147483647, gy and gz 1..65535")))
+        ((not (dims-fit-p block '(1024 1024 64)))
+         (fail "ERR_LAUNCH"
+               (cat "block " (format-sexp block) " for " name " is outside bx and by 1..1024, bz 1..64")))
+        ((> (dims-product block) 1024)
+         (fail "ERR_LAUNCH"
+               (cat "block " (format-sexp block) " for " name " has " (str (dims-product block))
+                    " threads, past the 1024 a block may hold")))
+        ((and mx (> (dims-product block) (dims-product mx)))
+         (fail "ERR_LAUNCH"
+               (cat "block " (format-sexp block) " for " name " has " (str (dims-product block))
+                    " threads, past the " (str (dims-product mx)) " its maxntid allows")))
+        ((and rq (not (equal block rq)))
+         (fail "ERR_LAUNCH"
+               (cat "block " (format-sexp block) " for " name " is not its reqntid " (format-sexp rq))))
+        ((and cl (not (dims-divide-p grid cl)))
+         (fail "ERR_LAUNCH"
+               (cat "grid " (format-sexp grid) " for " name " does not divide into clusters of " (format-sexp cl))))
+        (bad-smem bad-smem)
+        (t (ok (make-launchplan name (cudaarch-name a) (nth 0 g) (nth 1 g) (nth 2 g) (nth 3 g) (nth 4 g)
+                                (nth 5 g) smem static (cuda-smem-opt-in-p smem static)
+                                (needed-attrs name smem static) (dims-product grid) (dims-product block) nil))))))
+  ;; Requested entries checked against the manifest, as (ok . (rows . index)). A row is (name dynamic static
+  ;; opt-in). Requests carry dynamic bytes only. Static bytes stay unknown until the driver reports them after
+  ;; the load, so a planned row carries nil for both until the load fills them.
+  (def- module-entries ((a CudaArch) (m PtxManifest) (xs any) (acc any) (index any)) -> any
+    (if (null xs)
+      (ok (cons (reverse acc) index))
+      (let* ((r (car xs)) (n (list-len r)) (e (if (and n (fx= n 2)) (manifest-entry m (car r)) nil))
+             (bad (and e (dynamic-check a e (nth 1 r)))))
+        (cond
+          ((or (null n) (not (fx= n 2)))
+           (fail "ERR_PTX" "a module entry request must be (entry dynamic-shared-bytes)"))
+          ((null e) (fail "ERR_PTX" (cat "PTX module defines no entry " (show (car r)))))
+          ((has index (car r)) (fail "ERR_PTX" (cat "module table requests entry " (car r) " twice")))
+          (bad bad)
+          (t (let ((row (list (car r) (nth 1 r) nil nil)))
+               (module-entries a m (cdr xs) (cons row acc) (put index (car r) row))))))))
+  ;; One caller attribute in canonical form checked against the requested entries, as (ok . (name enum value
+  ;; required)) or a refusal.
+  (def- module-attr ((a CudaArch) (index any) (spec any)) -> any
+    (let* ((n (list-len spec)) (row (if (and n (or (fx= n 3) (fx= n 4)) (stringp (car spec)))
+                                      (get index (car spec)) nil)))
+      (cond
+        ((or (null n) (not (or (fx= n 3) (fx= n 4))))
+         (fail "ERR_ATTR" "a module attribute must be (entry attribute value) or (entry attribute value required)"))
+        ((null row)
+         (fail "ERR_ATTR" (cat "attribute names entry " (show (car spec)) ", which the module table did not request")))
+        ((and (fx= n 4) (not (or (eq (nth 3 spec) t) (null (nth 3 spec)))))
+         (fail "ERR_ATTR" "a module attribute required flag must be t or nil"))
+        (t (let ((r (normalize-cuda-func-attr (nth 1 spec) (nth 2 spec) a)))
+             (cond
+               ((err-p r) r)
+               ((and (= (car (cdr r)) 8) (not (= (nth 2 spec) (nth 1 row))))
+                (fail "ERR_ATTR"
+                      (cat "entry " (car spec) " requests " (str (nth 1 row))
+                           " dynamic shared bytes but sets a limit of " (str (nth 2 spec)))))
+               (t (ok (list (car spec) (car (cdr r)) (nth 2 spec)
+                            ;; The load upgrades this to mandatory once the driver bytes require the opt-in,
+                            ;; so a caller spelling it optional cannot demote it and lose the launch.
+                            (if (and (= (car (cdr r)) 8) (nth 3 row)) t
+                              (if (fx= n 4) (nth 3 spec) (= (car (cdr r)) 8))))))))))))
+  ;; Caller attributes by entry and enum with duplicates folded and conflicts refused. The same attribute twice
+  ;; with one value folds, and with two values refuses.
+  (def- module-attrs ((a CudaArch) (index any) (xs any) (acc any)) -> any
+    (if (null xs)
+      (ok acc)
+      (let ((r (module-attr a index (car xs))))
+        (if (err-p r)
+          r
+          (let* ((spec (cdr r)) (key (attr-key (car spec) (nth 1 spec))) (old (get acc key)))
+            (if (and old (not (= (nth 2 old) (nth 2 spec))))
+              (fail "ERR_ATTR"
+                    (cat "entry " (car spec) " sets " (cuda-func-attr-name (nth 1 spec)) " to both "
+                         (str (nth 2 old)) " and " (str (nth 2 spec))))
+              (module-attrs a index (cdr xs)
+                            (put acc key (list (car spec) (nth 1 spec) (nth 2 spec)
+                                               (or (nth 3 spec) (and old (nth 3 old))))))))))))
+  ;; Map key of an attribute. A kernel name holds no at sign, so two keys never meet.
+  (def- attr-key ((name str) (enum int)) -> str (cat name "@" (str enum)))
+  ;; A provisional plan carries caller attributes only: the opt-in and the carveout wait for driver static bytes.
+  (def- provisional-attrs ((rows any) (given any) (acc any)) -> any
+    (if (null rows)
+      (reverse acc)
+      (let* ((row (car rows)) (name (car row))
+             (limit (get given (attr-key name 8))) (carveout (get given (attr-key name 9)))
+             (acc (if limit (cons limit acc) acc)) (acc (if carveout (cons carveout acc) acc)))
+        (provisional-attrs (cdr rows) given acc))))
+  ;; The driver-call order of a module: each requested entry in turn, its dynamic limit before its carveout.
+  ;; A caller's own attribute stands exactly as given, required flag and all; only absence falls back to what
+  ;; the entry needs.
+  (def- ordered-attrs ((rows any) (given any) (acc any)) -> any
+    (if (null rows)
+      (reverse acc)
+      (let* ((row (car rows))
+             (name (car row))
+             (dynamic (nth 1 row))
+             (limit (get given (attr-key name 8)))
+             (carveout (get given (attr-key name 9)))
+             (need9 (needed-carveout (needed-attrs name dynamic (nth 2 row))))
+             (acc
+               (cond
+                 (limit (cons (if (nth 3 row) (list name 8 dynamic t) limit) acc))
+                 ((nth 3 row) (cons (list name 8 dynamic t) acc))
+                 (t acc)))
+             (acc (cond (carveout (cons carveout acc))
+                        (need9 (cons need9 acc))
+                        (t acc))))
+        (ordered-attrs (cdr rows) given acc))))
+  ;; The carveout of needed attributes, or nil.
+  (def- needed-carveout ((needed any)) -> any
+    (cond ((null needed) nil) ((= (nth 1 (car needed)) 9) (car needed)) (t (needed-carveout (cdr needed)))))
+  ;; A module load planned end to end, as (ok . plan): parse the text, check it against the device, and reconcile
+  ;; dynamic requests with attributes. The plan stays unloaded until the driver reports static bytes.
+  (def plan-cuda-module ((key any) (ptx any) (arch any) (requests any) (attrs any)) -> any
+    (let ((a (cuda-arch-of arch)))
+      (cond
+        ((not (module-key-p key)) (fail "ERR_PTX" (cat "module key " (show key) " is not a cacheable name")))
+        ((null a) (fail "ERR_ARCH" (cat "unknown CUDA architecture " (show arch))))
+        ((or (not (proper-p requests)) (null requests))
+         (fail "ERR_PTX" "a module table must request at least one entry"))
+        ((not (proper-p attrs)) (fail "ERR_ATTR" "module attributes must be a list"))
+        (t (let ((m (parse-ptx-manifest ptx)))
+             (if (err-p m)
+               m
+               (let ((checked (check-ptx-manifest (cdr m) a)))
+                 (if (err-p checked)
+                   checked
+                   (module-plan-of a key (cdr m) requests attrs)))))))))
+  ;; The tables of a plan, once the manifest itself fits the device. Nothing is loaded yet, and the plan says so.
+  (def- module-plan-of ((a CudaArch) (key str) (m PtxManifest) (requests any) (attrs any)) -> any
+    (let ((r (module-entries a m requests nil (map))))
+      (if (err-p r)
+        r
+        (let* ((rows (car (cdr r))) (index (cdr (cdr r))) (given (module-attrs a index attrs (map))))
+          (if (err-p given)
+            given
+            (ok (make-moduleplan key (cudaarch-name a) m rows index (provisional-attrs rows (cdr given) nil) nil
+                                 nil nil)))))))
+  ;; The runtime as this policy sees it. A step returns its value with the next runtime state and a query only
+  ;; its value. Codes follow the CUDA driver, where zero means success, because inventing a second convention
+  ;; at this boundary would only give each real driver a translation to get wrong.
+  (trait (LaunchPolicyDriver rt !e)
+    ;; Session queries: the session is poisoned, and a CUDA graph capture is open.
+    (lp-poisoned-p ((d rt)) -> bool !e)
+    (lp-capturing-p ((d rt)) -> bool !e)
+    ;; The next session load number, and the load number of the module now resident under a key (nil when
+    ;; nothing is). Queries only, so neither logs a driver step.
+    (lp-next-generation ((d rt)) -> any !e)
+    (lp-resident-generation ((d rt) (key str)) -> any !e)
+    ;; The opaque identity of this session. A launch whose module was loaded in another session refuses.
+    (lp-session ((d rt)) -> any !e)
+    ;; Loads validated PTX under a key, with the plan whose entries and attributes the caller will ask for.
+    (lp-load-module! ((d rt) (key str) (ptx str) (plan ModulePlan)) -> (pair int rt) !e)
+    ;; Static shared bytes of an entry of a resident module, as (rc . bytes) with the next runtime state. A
+    ;; zero rc carries the driver count for CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES; any other rc means the load
+    ;; must unload the module and refuse.
+    (lp-static-smem ((d rt) (key str) (entry str)) -> (pair (pair int int) rt) !e)
+    ;; Sets one canonical function attribute by driver enum.
+    (lp-set-func-attr! ((d rt) (key str) (entry str) (attr int) (value int)) -> (pair int rt) !e)
+    ;; Unloads a module whose required attribute the driver refused.
+    (lp-unload-module! ((d rt) (key str)) -> rt !e)
+    ;; Launches a validated plan with one parameter per parameter the kernel declares.
+    (lp-launch! ((d rt) (key str) (plan LaunchPlan) (params any)) -> (pair int rt) !e))
+  ;; The refusal every entry point shares for a poisoned session.
+  (def- poisoned () -> any (fail "ERR_SESSION_POISONED" "session is poisoned"))
+  ;; The refusal for a session with no identity. A nil session must never load or launch.
+  (def- no-session () -> any (fail "ERR_LAUNCH" "session has no identity, so no module can load or launch"))
+  ;; Given attributes of a provisional plan as a lookup map, for final ordering once static bytes are known.
+  (def- given-map-from-attrs ((xs any) (acc any)) -> any
+    (if (null xs) acc
+        (given-map-from-attrs (cdr xs) (put acc (attr-key (car (car xs)) (nth 1 (car xs))) (car xs)))))
+  ;; A loaded plan whose rows and attributes are filled from driver static bytes, with the opt-in recomputed.
+  (def- finalized-plan ((p ModulePlan) (a CudaArch) (rows any) (index any) (given any)) -> ModulePlan
+    (make-moduleplan (moduleplan-key p) (moduleplan-arch p) (moduleplan-manifest p) rows index
+                     (ordered-attrs rows given nil) nil (moduleplan-generation p) (moduleplan-session p)))
+  ;; Driver static bytes of every requested entry in request order, as (ok . plan) with the plan filled from
+  ;; the driver, or the refusal a missing or failing query produced. The caller unloads on any refusal here.
+  (def- (query-plan! rt !e :where (LaunchPolicyDriver rt !e))
+    ((d rt) (key str) (plan ModulePlan)) -> (pair any rt) !e
+    (query-rows! d key plan (cuda-arch-of (moduleplan-arch plan)) (moduleplan-entries plan) nil (map)))
+  ;; Rows queried so far: finalized rows in request order and the static index over them.
+  (def- (query-rows! rt !e :where (LaunchPolicyDriver rt !e))
+    ((d rt) (key str) (plan ModulePlan) (a CudaArch) (rows any) (acc any) (index any)) -> (pair any rt) !e
+    (cond
+      ((lp-poisoned-p d) (cons (poisoned) d))
+      ((null rows)
+       (cons (ok (finalized-plan plan a (reverse acc) index
+                                  (given-map-from-attrs (moduleplan-attrs plan) (map)))) d))
+      (t (let* ((name (car (car rows))) (dynamic (nth 1 (car rows))) (r (lp-static-smem d key name)))
+           (cond
+             ((lp-poisoned-p (cdr r)) (cons (poisoned) (cdr r)))
+             ((not (= (car (car r)) 0))
+              (cons (fail "ERR_CUDA"
+                          (cat "cuFuncGetAttribute(" name ", CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES) failed: "
+                               (str (car (car r))))) (cdr r)))
+             (t (let* ((static (cdr (car r)))
+                       (e (manifest-entry (moduleplan-manifest plan) name))
+                       (bad (and e (smem-check a e dynamic static))))
+                  (if bad
+                    (cons bad (cdr r))
+                    (let ((row (list name dynamic static (cuda-smem-opt-in-p dynamic static))))
+                      (query-rows! (cdr r) key plan a (cdr rows) (cons row acc) (put index name row)))))))))))
+  ;; Attributes applied in plan order, as (error-or-nil . runtime). A refused preference does not stop the
+  ;; load, but a refused required attribute does, and the caller then unloads the module.
+  (def- (apply-attrs! rt !e :where (LaunchPolicyDriver rt !e)) ((d rt) (key str) (xs any))
+    -> (pair any rt) !e
+    (cond
+      ((lp-poisoned-p d) (cons (poisoned) d))
+      ((null xs) (cons nil d))
+      (t (let* ((spec (car xs)) (r (lp-set-func-attr! d key (car spec) (nth 1 spec) (nth 2 spec))))
+           (if (and (nth 3 spec) (not (= (car r) 0)))
+             (cons (fail "ERR_CUDA"
+                         (cat "cuFuncSetAttribute(" (car spec) ", " (cuda-func-attr-name (nth 1 spec)) "="
+                              (str (nth 2 spec)) ") failed: " (str (car r))))
+                   (cdr r))
+             (apply-attrs! (cdr r) key (cdr xs)))))))
+  ;; Loads a module through the policy, as (result . runtime). Poison, capture and a session with no
+  ;; identity stop the load before the parser even runs.
+  (def (load-cuda-module! rt !e :where (LaunchPolicyDriver rt !e))
+    ((d rt) (key any) (ptx any) (arch any) (requests any) (attrs any)) -> (pair any rt) !e
+    (cond
+      ((lp-poisoned-p d) (cons (poisoned) d))
+      ((lp-capturing-p d)
+       (cons (fail "ERR_CAPTURE" "load CUDA modules before CUDA graph capture") d))
+      ((null (lp-session d)) (cons (no-session) d))
+      (t (let ((plan (plan-cuda-module key ptx arch requests attrs)))
+           (if (err-p plan)
+             (cons plan d)
+             (load-planned! d key ptx (moduleplan-with-session
+                                       (moduleplan-with-generation (cdr plan) (lp-next-generation d))
+                                       (lp-session d))))))))
+  ;; The driver half of a load, once the plan is known good. Static bytes are asked after the module loads
+  ;; and before any opt-in attribute, and a query or sum refusal unloads the module like a refused opt-in.
+  (def- (load-planned! rt !e :where (LaunchPolicyDriver rt !e))
+    ((d rt) (key str) (ptx str) (plan ModulePlan)) -> (pair any rt) !e
+    (let ((r (lp-load-module! d key ptx plan)))
+      (cond
+        ((lp-poisoned-p (cdr r)) (cons (poisoned) (cdr r)))
+        ((not (= (car r) 0))
+         (cons (fail "ERR_CUDA" (cat "cuModuleLoadDataEx(" key ") failed: " (str (car r)))) (cdr r)))
+        (t (let ((queried (query-plan! (cdr r) key plan)))
+             (if (err-p (car queried))
+               (if (lp-poisoned-p (cdr queried))
+                 (cons (poisoned) (cdr queried))
+                 (let ((unloaded (lp-unload-module! (cdr queried) key)))
+                   (if (lp-poisoned-p unloaded)
+                     (cons (poisoned) unloaded)
+                     (cons (car queried) unloaded))))
+               (let* ((done (moduleplan-with-loaded (cdr (car queried)) t))
+                      (applied (apply-attrs! (cdr queried) key (moduleplan-attrs done))))
+                 (cond
+                   ((null (car applied)) (cons (ok done) (cdr applied)))
+                   ((lp-poisoned-p (cdr applied)) (cons (poisoned) (cdr applied)))
+                   (t (let ((unloaded (lp-unload-module! (cdr applied) key)))
+                        (if (lp-poisoned-p unloaded)
+                          (cons (poisoned) unloaded)
+                          (cons (car applied) unloaded))))))))))))
+  ;; Launches a kernel of a loaded module, as (result . runtime). The plan from the load carries the key, the
+  ;; generation and the session, so a plan of another module or session refuses before the driver sees it.
+  (def (launch-cuda-kernel! rt !e :where (LaunchPolicyDriver rt !e))
+    ((d rt) (module any) (arch any) (entry any) (geom any) (params any)) -> (pair any rt) !e
+    (if (lp-poisoned-p d)
+      (cons (poisoned) d)
+      (let ((plan (validate-module-launch module arch entry geom)) (n (list-len params)))
+        (if (err-p plan)
+          (cons plan d)
+          (let ((want (ptxentry-params (manifest-entry (moduleplan-manifest module) entry))))
+            (cond
+              ((or (null n) (not (= n want)))
+               (cons (fail "ERR_LAUNCH"
+                           (cat entry " declares " (str want) " parameters, and the launch gave "
+                                (if (null n) "something that is not a list" (str n))))
+                     d))
+              ((null (lp-session d)) (cons (no-session) d))
+              ((not (eq (moduleplan-session module) (lp-session d)))
+               (cons (fail "ERR_LAUNCH"
+                           (cat "module " (moduleplan-key module) " belongs to another session"))
+                     d))
+              ((not (equal (launchplan-generation (cdr plan))
+                           (lp-resident-generation d (moduleplan-key module))))
+               (cons (fail "ERR_LAUNCH"
+                           (cat "module " (moduleplan-key module) " generation "
+                                (str (launchplan-generation (cdr plan)))
+                                " is stale; the module was unloaded or reloaded"))
+                     d))
+              (t (let ((r (lp-launch! d (moduleplan-key module) (cdr plan) params)))
+                (cond
+                  ((lp-poisoned-p (cdr r)) (cons (poisoned) (cdr r)))
+                  ((= (car r) 0) (cons plan (cdr r)))
+                  (t (cons (fail "ERR_CUDA" (cat "cuLaunchKernel(" entry ") failed: " (str (car r))))
+                           (cdr r)))))))))))))
