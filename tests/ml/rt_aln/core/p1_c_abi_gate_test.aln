@@ -1,0 +1,1799 @@
+;;; tests/ml/rt_aln/core/p1_c_abi_gate_test.aln -- Admission, fork and error-channel tests for core.c_abi_gate.
+;;;
+;;; This test keeps its own copy of every operation kind, worked out from the 66 declarations in
+;;; ext/ml/rt_ffi_api.h and the 13 in ext/ml/rt_dlpack.h: seventy-two take a handle, and rpc, exec_cmd and
+;;; pinned_free each split in two because the C admits one argument and refuses another. Seven exports take no
+;;; handle (abi_version, last_error, create, gpu_create, dlpack_abi_version, scratch_cas and
+;;; alien_ml_ffi_dlpack_stats) and never reach the gate. Borrowing the module's list instead would let a
+;;; forgotten export pass without ever being swept. The sweeps then run all 75 kinds against a poisoned
+;;; session and a shut-down one, so the allowlists can't drift a single operation in either direction. The
+;;; graph capture kinds aren't exempt from either sweep, so a poisoned session refuses cgraph-begin,
+;;; cgraph-end and every launch kind exactly as it refuses an upload.
+;;;
+;;; Errors are per thread in fixed slots inside the table payload, as in the C's _Thread_local buffer: this
+;;; file checks that two OS threads keep distinct errors with a barrier so a shared buffer is caught, that
+;;; session_id never clears them whether live or stale, that a refused create stores them, and that 20480
+;;; short threads stay bounded by the 64 payload slots with nothing leaked. Tokens are checked with stale
+;;; entries for both leave and release after a re-enter, for a poison refusal that keeps the lock until leave,
+;;; and for a poison check naming another operation. The split enter is checked for the CUDA bind order through
+;;; the gate's own adapter steps, which record a real bind failure (-11) and a reply overflow (-4) from live
+;;; buffer sizes, and SHUTDOWN under a tiny reply cap is checked to overflow yet still close. Real Alien actors
+;;; contend for the gate lock, destroy races a waiting waiter across many rounds with stale tables answering
+;;; -1, and tables churn through a bounded header pool with constant mappings and address space. Forks cover
+;;; a child singleton, abandoned-slot destroy, a fork of a fork, a reused pid, a darwin-imitated child with no
+;;; wiped epoch, and a fork while a destroy holds the slot.
+;;;
+;;; Fork cases use a real fork(). A child reports through its exit code, since printing from two processes that
+;;; share a buffer would make failures harder to read rather than easier. This file lives one directory under
+;;; tests/ml/rt_aln/ and its name ends in _test.aln on purpose: the rt_aln section of run_ml_tests.aln
+;;; auto-discovers suites there, so it can't quietly drop out of the matrix.
+;;;
+;;;   build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/core/p1_c_abi_gate_test.aln --link-exe /tmp/p1_c_abi_gate_test \
+;;;     --link-lib dl --link-lib pthread --link-lib m && /tmp/p1_c_abi_gate_test
+
+(import core.c_abi_gate :as g)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-exit-now "_exit" ((rc i32)) -> void)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-yield "sched_yield" () -> i32)
+;; Own pid, for simulating a child that reuses its parent pid in the wipe check.
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-uname-test "uname" ((buf c-ptr)) -> i32)
+
+;; True on Darwin, so pool reads that would fault without a pool mapping are skipped there.
+(def- host-darwin? () -> bool !ffi
+  (let ((b (ffi-alloc-buf 2048)))
+    (if (fx= (c-uname-test b) 0)
+      (let ((txt (ffi-read-cstr b 2048)))
+        (progn (ffi-free-buf b 2048) (if (stringp txt) (equal txt "Darwin") nil)))
+      (progn (ffi-free-buf b 2048) nil))))
+
+;; Checks so far, and how many failed.
+(struct Tally (n i64) (fails i64))
+
+;; One gate call and the text it left in the caller buffer.
+(struct Res (entry g/CabiEntry) (text str))
+
+;; A tally that also keeps the contexts a loop created.
+(struct Fill (tally Tally) (entries (list g/CabiEntry)))
+
+;; Records one check, printing the label when it fails.
+(def- chk ((ty Tally) (ok bool) (label str)) -> Tally !io
+  (if ok
+    (make-tally (fx+ (tally-n ty) 1) (tally-fails ty))
+    (progn (print (cat "[FAIL] " label)) (make-tally (fx+ (tally-n ty) 1) (fx+ (tally-fails ty) 1)))))
+
+;; A fresh table. Creation can't fail in this test short of the host running out of memory.
+(def- table () -> g/CabiTable (!ffi !fs-ro)
+  (cdr (g/cabi-table-new)))
+
+;; Parse the first non-negative decimal integer in s[i..n), or -1 when absent.
+(def- first-int ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i n)
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (first-int s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t (first-int s (fx+ i 1) n acc nil))))))
+
+;; Virtual size in KiB from /proc/self/status, or -1 when unavailable, for the unmap leak check.
+(def- vm-size-kb () -> i64 (!io !fs-ro)
+  (let* ((s (read-file "/proc/self/status"))
+         (i (string-find s "VmSize:" 0)))
+    (if (fx< i 0)
+      -1
+      (let ((j (string-find s "\n" i)))
+        (first-int s (fx+ i 7) (if (fx> j i) j (len s)) 0 nil)))))
+
+;; Data size in KiB from /proc/self/status, for the heap leak check without stack noise.
+(def- vm-data-kb () -> i64 (!io !fs-ro)
+  (let* ((s (read-file "/proc/self/status"))
+         (i (string-find s "VmData:" 0)))
+    (if (fx< i 0)
+      -1
+      (let ((j (string-find s "\n" i)))
+        (first-int s (fx+ i 7) (if (fx> j i) j (len s)) 0 nil)))))
+
+;; Resident size in KiB from /proc/self/status, for the touched heap leak check.
+(def- vm-rss-kb () -> i64 (!io !fs-ro)
+  (let* ((s (read-file "/proc/self/status"))
+         (i (string-find s "VmRSS:" 0)))
+    (if (fx< i 0)
+      -1
+      (let ((j (string-find s "\n" i)))
+        (first-int s (fx+ i 6) (if (fx> j i) j (len s)) 0 nil)))))
+
+;; True when this process runs under qemu user-mode translation, whose resident size includes the
+;; translation tables. The VmRSS bound is skipped there while the mapping count is still checked.
+(def- under-qemu? () -> bool (!io !fs-ro)
+  (let ((m (read-file "/proc/self/maps")))
+    (if (stringp m) (fx>= (string-find m "qemu" 0) 0) nil)))
+
+;; Yields n times, giving a waiter a chance to actually spin on the gate lock.
+(def- yield-n! ((n i64)) -> nil !ffi
+  (if (fx<= n 0) nil (progn (c-yield) (yield-n! (fx- n 1)))))
+
+;; Runs one gate call into a canary-filled buffer, so a success that forgets its terminator shows up as text.
+(def- buffer () -> int !ffi
+  (let ((buf (c-malloc 1024)))
+    (ffi-memset buf 90 1024)
+    buf))
+
+;; The C string in a buffer, as a plain string.
+(def- cstr ((buf int) (cap i64)) -> str !ffi
+  (let ((text (ffi-read-cstr buf cap))) (if (stringp text) text "?")))
+
+;; Creates a context and reports the entry beside its error text.
+(def- create! ((tbl g/CabiTable) (singleton bool) (backend sym) (payload int)) -> Res !ffi
+  (let* ((buf (buffer))
+         (entry (g/cabi-create! tbl singleton backend payload buf 512))
+         (text (cstr buf 512)))
+    (c-free buf)
+    (make-res entry text)))
+
+;; Enters an operation and leaves again when the gate admitted it, which is what a sweep wants.
+(def- enter! ((tbl g/CabiTable) (handle i64) (op sym)) -> Res !ffi
+  (let* ((buf (buffer))
+         (entry (g/cabi-enter tbl handle op buf 512))
+         (text (cstr buf 512)))
+    (if (fx= (g/cabientry-status entry) 0) (g/cabi-leave tbl entry) 0)
+    (c-free buf)
+    (make-res entry text)))
+
+;; Status of one operation, for the cases where the text isn't the point.
+(def- status-of ((tbl g/CabiTable) (handle i64) (op sym)) -> i64 !ffi
+  (g/cabientry-status (res-entry (enter! tbl handle op))))
+
+;; The stored error of a context, as (status . text).
+(def- last-error ((tbl g/CabiTable) (handle i64)) -> (pair i64 str) !ffi
+  (let* ((buf (buffer))
+         (status (g/cabi-last-error tbl handle buf 512))
+         (text (cstr buf 512)))
+    (c-free buf)
+    (cons status text)))
+
+;; The table's stored error, as (status . text).
+(def- table-error ((tbl g/CabiTable)) -> (pair i64 str) !ffi
+  (let* ((buf (buffer))
+         (status (g/cabi-table-last-error tbl buf 512))
+         (text (cstr buf 512)))
+    (c-free buf)
+    (cons status text)))
+
+;; Destroys a context the way the destroy export will: enter, tear down, release, leave.
+(def- destroy! ((tbl g/CabiTable) (handle i64)) -> bool !ffi
+  (let ((entry (g/cabi-enter tbl handle 'destroy 0 0)))
+    (if (not (fx= (g/cabientry-status entry) 0))
+      nil
+      (let ((released (g/cabi-release! tbl entry)))
+        (and (fx= released 0) (fx= (g/cabi-leave tbl entry) 0))))))
+
+;; True when every context in entries destroys cleanly.
+(def- destroy-all! ((tbl g/CabiTable) (entries (list g/CabiEntry))) -> bool !ffi
+  (or (null entries)
+      (let ((ok (destroy! tbl (g/cabientry-handle (car entries)))))
+        (and ok (destroy-all! tbl (cdr entries))))))
+
+;; Poisons a context from inside an entered call, with the failure that caused it recorded beside it.
+(def- poison! ((tbl g/CabiTable) (handle i64)) -> bool !ffi
+  (let ((entry (g/cabi-enter tbl handle 'upload 0 0)))
+    (and (fx= (g/cabientry-status entry) 0)
+         (fx= (g/cabi-poison! tbl entry) 0)
+         (fx= (g/cabi-record-error! tbl entry -10 "ERR_SESSION_POISONED cuMemcpyHtoD_v2 failed" 0 0) -10)
+         (fx= (g/cabi-leave tbl entry) 0))))
+
+;; Shuts a context down through the rpc path a client would use.
+(def- shutdown! ((tbl g/CabiTable) (handle i64)) -> bool !ffi
+  (let ((entry (g/cabi-enter tbl handle 'rpc-shutdown 0 0)))
+    (and (fx= (g/cabientry-status entry) 0)
+         (fx= (g/cabi-shutdown! tbl entry) 0)
+         (fx= (g/cabi-leave tbl entry) 0))))
+
+;; The header's operation kinds, spelled out here on purpose.
+(def- expected-ops () -> (list sym)
+  (list 'session-id 'destroy 'rpc 'rpc-shutdown 'upload 'upload-f32 'upload-f32-from-f64 'write 'download
+        'download-f32 'download-f32-as-f64 'tensor-view 'tensor-ptr 'dlpack-export 'free 'stats 'plan-run
+        'paged-attn-step 'qgemm-step 'gpu-is-cuda 'exec-cmd 'exec-cmd-shutdown 'cuda-sync 'cgraph-begin 'cgraph-end
+        'cgraph-launch-fast 'cgraph-launch-ex 'cgraph-free 'upload-direct 'upload-async 'download-async
+        'upload-multi 'upload-multi-into 'download-multi 'ext-multi 'plan-run-handles 'plan-run-repeat
+        'pinned-alloc 'pinned-free-host 'pinned-free-cuda 'plan-sync-io 'dw-open 'dw-next-batch 'dw-close
+        'adam-clippy-step 'adam-clippy-v3-step 'shampoo-create 'shampoo-step 'shampoo-destroy
+        'rowwise-adagrad-step 'quant-matmul 'nccl-alltoall 'nccl-alltoallv 'nccl-comm-wait 'nccl-comm-sync
+        'swish-ln-prepare 'swish-ln-fwd 'swish-ln-bwd 'wgmma-prepare 'wgmma-jagged-attn-fwd 'wgmma-grouped-gemm
+        'fp8-lt-prepare 'fp8-lt-gemm-ex 'dlpack-set-stream 'dlpack-get-stream 'dlpack-wrap-cuda 'dlpack-rebind-cuda
+        'dlpack-from-dlpack 'dlpack-plan-run-ptrs 'dlpack-plan-stats 'ctx-set-pool-cap-mb 'ctx-trim-pool
+        'ctx-pool-stats 'dlpack-plan-patch-stats 'dlpack-load-ptx))
+
+;; Kinds that run on a poisoned session, in header order.
+(def- poison-allowed () -> (list sym)
+  (list 'session-id 'destroy 'rpc-shutdown 'stats 'gpu-is-cuda 'exec-cmd-shutdown 'pinned-free-host 'dw-close
+        'dlpack-get-stream 'dlpack-plan-stats 'ctx-pool-stats 'dlpack-plan-patch-stats))
+
+;; Kinds that run after SHUTDOWN, in header order.
+(def- closed-allowed () -> (list sym)
+  (list 'session-id 'destroy 'stats 'gpu-is-cuda 'dw-close
+        'dlpack-get-stream 'dlpack-plan-stats 'ctx-pool-stats 'dlpack-plan-patch-stats))
+
+;; The kinds in ops that also appear in keep, keeping the order of ops.
+(def- keep-ops ((ops (list sym)) (keep (list sym))) -> (list sym)
+  (cond ((null ops) nil)
+        ((null (member (car ops) keep)) (keep-ops (cdr ops) keep))
+        (t (cons (car ops) (keep-ops (cdr ops) keep)))))
+
+;; The kinds this gate classifies one way, read back through its own predicates.
+(def- classified ((ops (list sym)) (poison bool)) -> (list sym)
+  (cond ((null ops) nil)
+        ((if poison (g/cabi-op-poison-allowed? (car ops)) (g/cabi-op-closed-allowed? (car ops)))
+         (cons (car ops) (classified (cdr ops) poison)))
+        (t (classified (cdr ops) poison))))
+
+;; Constants and the registry itself, before any session exists.
+(def- registry-tests ((ty Tally)) -> Tally !io
+  (let* ((t1 (chk ty (and (fx= (g/RT-FFI-ABI-VERSION) 1) (fx= (g/RT-FFI-MAX-CONTEXTS) 64)
+                         (fx= (g/RT-FFI-ERROR-BYTES) 512) (fx= (g/RT-FFI-OK) 0) (fx= (g/RT-FFI-SHUTDOWN) 1))
+                 "ABI version, context cap and error size match the header"))
+         (t2 (chk t1 (and (fx= (g/RT-FFI-E-INVAL) -1) (fx= (g/RT-FFI-E-BUSY) -2) (fx= (g/RT-FFI-E-CLOSED) -3)
+                          (fx= (g/RT-FFI-E-OVERFLOW) -4) (fx= (g/RT-FFI-E-RPC) -5) (fx= (g/RT-FFI-E-OOM) -6)
+                          (fx= (g/RT-FFI-E-STALE) -7) (fx= (g/RT-FFI-E-DTYPE) -8) (fx= (g/RT-FFI-E-UNSUPPORTED) -9)
+                          (fx= (g/RT-FFI-E-POISONED) -10) (fx= (g/RT-FFI-E-CUDA) -11) (fx= (g/RT-FFI-E-INIT) -12))
+                  "every status code keeps its number"))
+         (t3 (chk t2 (equal (g/cabi-ops) (expected-ops)) "the registry covers the header exactly, in order"))
+         (t4 (chk t3 (fx= (len (expected-ops)) 75) "seventy-two handle exports, three of them split, make 75 kinds"))
+         (t5 (chk t4 (equal (classified (expected-ops) t) (poison-allowed))
+                  "twelve kinds run on a poisoned session, and only those twelve"))
+         (t6 (chk t5 (equal (classified (expected-ops) nil) (closed-allowed))
+                  "nine kinds run after SHUTDOWN, and only those nine")))
+    (chk t6 (and (g/cabi-op-known? 'dw-close) (g/cabi-op-known? 'dlpack-load-ptx)
+                 (not (g/cabi-op-known? 'abi-version)) (not (g/cabi-op-known? 'not-an-export)))
+         "handleless exports and unknown names aren't gate operations")))
+
+;; Creates contexts i..63, checking slot, generation, session id and token shape for each one.
+(def- fill! ((tbl g/CabiTable) (i i64) (acc Fill)) -> Fill (!io !ffi)
+  (if (fx>= i 64)
+    acc
+    (let* ((r (create! tbl nil (if (fx= (fxand i 1) 0) 'cpu 'cuda) (fx+ 10000 i)))
+           (entry (res-entry r))
+           (handle (g/cabientry-handle entry))
+           (ty (chk (fill-tally acc)
+                   (and (fx= (g/cabientry-status entry) 0) (equal (res-text r) "")
+                        (fx= (g/cabientry-slot entry) i) (fx= (g/cabientry-generation entry) 1)
+                        (fx= (g/cabientry-session-id entry) (fx+ i 1)) (= (g/cabientry-payload entry) (fx+ 10000 i))
+                        (fx> handle 0) (fx<= handle 1152921504606846975) (fx= (fxand handle 1) 1)
+                        (not (g/cabientry-singleton entry)) (not (g/cabientry-closed entry))
+                        (not (g/cabientry-poisoned entry)))
+                   (cat "context " (str i) " takes its own slot at generation 1"))))
+      (fill! tbl (fx+ i 1) (make-fill ty (cons entry (fill-entries acc)))))))
+
+;; True when no handle in entries repeats, which 64 live tokens have to manage between them.
+(def- distinct? ((entries (list g/CabiEntry)) (seen (list i64))) -> bool
+  (cond ((null entries) t)
+        ((not (null (member (g/cabientry-handle (car entries)) seen))) nil)
+        (t (distinct? (cdr entries) (cons (g/cabientry-handle (car entries)) seen)))))
+
+;; A full table, the 65th context, and a slot coming back at the next generation.
+(def- capacity-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (filled (fill! tbl 0 (make-fill ty nil)))
+         (entries (reverse (fill-entries filled)))
+         (extra (create! tbl nil 'cpu 99999))
+         (t1 (chk (fill-tally filled) (fx= (g/cabi-live-count tbl) 64) "64 contexts live at once"))
+         (t2 (chk t1 (distinct? entries nil) "no two live handles match"))
+         (t3 (chk t2 (and (fx= (g/cabientry-status (res-entry extra)) -2)
+                          (fx= (g/cabientry-slot (res-entry extra)) -1) (= (g/cabientry-payload (res-entry extra)) 0)
+                          (equal (res-text extra) "ERR_BUSY maximum in-process contexts (64) already live"))
+                  "the 65th context is refused as busy, in the C's words"))
+         (t4 (chk t3 (fx= (g/cabi-table-destroy! tbl) -2) "a table with live contexts won't be freed"))
+         (victim (nth 17 entries))
+         (t5 (chk t4 (destroy! tbl (g/cabientry-handle victim)) "one context destroys cleanly"))
+         (again (create! tbl nil 'cuda 55555))
+         (fresh (res-entry again))
+         (t6 (chk t5 (and (fx= (g/cabientry-status fresh) 0) (fx= (g/cabientry-slot fresh) 17)
+                          (fx= (g/cabientry-generation fresh) 2) (fx= (g/cabientry-session-id fresh) 65)
+                          (not (fx= (g/cabientry-handle fresh) (g/cabientry-handle victim))))
+                  "the recycled slot returns at generation 2 with a new session id"))
+         (t7 (chk t6 (and (fx= (status-of tbl (g/cabientry-handle victim) 'upload) -3)
+                          (fx= (status-of tbl (g/cabientry-handle victim) 'session-id) -3)
+                          (fx= (status-of tbl (g/cabientry-handle victim) 'destroy) -3)
+                          (fx= (status-of tbl (g/cabientry-handle victim) 'stats) -3))
+                  "the stale handle can't drive, inspect or destroy its replacement"))
+         (t8 (chk t7 (fx= (status-of tbl (g/cabientry-handle fresh) 'upload) 0)
+                  "the replacement runs work through its own handle"))
+         (t9 (chk t8 (and (destroy! tbl (g/cabientry-handle fresh))
+                          (fx= (g/cabientry-generation (res-entry (create! tbl nil 'cpu 66666))) 3))
+                  "a third context in that slot reaches generation 3"))
+         (t10 (chk t9 (fx= (g/cabi-live-count tbl) 64) "the table is full again")))
+    (chk t10 (fx= (status-of tbl 0 'upload) -3) "a null handle is closed, not a crash")))
+
+;; The create compatibility slot beside gpu_create contexts, and which refusal wins.
+(def- singleton-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (one (res-entry (create! tbl t 'cpu 1000)))
+         (side (res-entry (create! tbl nil 'cuda 1001)))
+         (second (create! tbl t 'cpu 1002))
+         (t1 (chk ty (and (fx= (g/cabientry-status one) 0) (g/cabientry-singleton one)
+                         (fx= (g/cabientry-status side) 0) (eq (g/cabientry-backend side) 'cuda))
+                  "a gpu context sits beside the singleton"))
+         (t2 (chk t1 (and (fx= (g/cabientry-status (res-entry second)) -2)
+                          (equal (res-text second)
+                                 "ERR_BUSY an in-process runtime is already live in this process"))
+                  "a second singleton is busy, in the C's words"))
+         (t3 (chk t2 (and (destroy! tbl (g/cabientry-handle one))
+                          (fx= (g/cabientry-status (res-entry (create! tbl t 'vulkan 1003))) 0))
+                  "destroying the singleton frees the compatibility slot"))
+         (refused (create! tbl nil 'metal 1004))
+         (t4 (chk t3 (and (fx= (g/cabientry-status (res-entry refused)) -1)
+                          (fx= (g/cabientry-status (res-entry (create! tbl nil 'cpu 0))) -1))
+                  "an unknown backend and a null payload are refused before any slot moves"))
+         (unknown (enter! tbl (g/cabientry-handle side) 'not-an-export)))
+    (chk t4 (and (fx= (g/cabientry-status (res-entry unknown)) -1)
+                 (equal (res-text unknown) "ERR_INVALID_ARG unknown C-ABI operation: not-an-export")
+                 (fx= (status-of tbl (g/cabientry-handle side) 'upload) 0))
+         "an unknown operation fails closed without wedging the lock")))
+
+;; Tokens nobody issued, including the neighbors of a real one.
+(def- handle-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (entry (res-entry (create! tbl nil 'cpu 2000)))
+         (h (g/cabientry-handle entry)))
+    (chk ty (and (fx= (status-of tbl 0 'upload) -3) (fx= (status-of tbl -1 'upload) -3)
+                (fx= (status-of tbl (fx- h 1) 'upload) -3) (fx= (status-of tbl (fx+ h 2) 'upload) -3)
+                (fx= (status-of tbl (fx+ h 128) 'upload) -3) (fx= (status-of tbl 1152921504606846975 'upload) -3)
+                (fx= (status-of tbl 1 'upload) -3)
+                (fx= (status-of tbl h 'upload) 0))
+         "null, negative, even, neighboring and oversized tokens are all closed")))
+
+;; One sweep: every kind against one session, with the statuses and texts the allowlist predicts.
+(def- sweep! ((tbl g/CabiTable) (handle i64) (ops (list sym)) (allowed (list sym)) (want i64) (text str)
+              (label str) (ty Tally)) -> Tally (!io !ffi)
+  (if (null ops)
+    ty
+    (let* ((op (car ops))
+           (r (enter! tbl handle op))
+           (ok (not (null (member op allowed))))
+           (t1 (chk ty (if ok
+                        (and (fx= (g/cabientry-status (res-entry r)) 0) (equal (res-text r) "")
+                             (= (g/cabientry-payload (res-entry r)) 3000))
+                        (and (fx= (g/cabientry-status (res-entry r)) want) (equal (res-text r) text)
+                             (fx= (g/cabientry-slot (res-entry r)) -1)
+                             (fx= (car (last-error tbl handle)) want)
+                             (equal (cdr (last-error tbl handle)) text)))
+                    (cat label " " (str op)))))
+      (sweep! tbl handle (cdr ops) allowed want text label t1))))
+
+;; Poison, shutdown, and the session that's both, where closed has to win.
+(def- admission-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (entry (res-entry (create! tbl nil 'cuda 3000)))
+         (h (g/cabientry-handle entry))
+         (t1 (chk ty (poison! tbl h) "a failed upload poisons the session"))
+         (t2 (chk t1 (and (fx= (car (last-error tbl h)) -10)
+                          (equal (cdr (last-error tbl h)) "ERR_SESSION_POISONED cuMemcpyHtoD_v2 failed"))
+                  "the specific failure survives beside the poison flag"))
+         (t3 (sweep! tbl h (expected-ops) (poison-allowed) -10 "ERR_SESSION_POISONED session is poisoned"
+                     "poisoned session admits exactly its allowlist:" t2))
+         (t4 (chk t3 (shutdown! tbl h) "SHUTDOWN still runs on the poisoned session"))
+         (t5 (sweep! tbl h (expected-ops) (closed-allowed) -3 "ERR_CLOSED session was shut down"
+                     "closed beats poisoned:" t4))
+         (t6 (chk t5 (fx= (g/cabientry-session-id (res-entry (enter! tbl h 'session-id))) 1)
+                  "the session id outlives shutdown, so clients can tell what they held")))
+    (chk t6 (and (destroy! tbl h) (fx= (g/cabi-live-count tbl) 0)
+                 (fx= (car (last-error tbl h)) -3))
+         "destroy still cleans up a closed, poisoned session")))
+
+;; A shut-down session that was never poisoned, since the combined case could hide either rule.
+(def- closed-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 3000))))
+         (t1 (chk ty (shutdown! tbl h) "a healthy session shuts down")))
+    (sweep! tbl h (expected-ops) (closed-allowed) -3 "ERR_CLOSED session was shut down"
+            "shut-down session admits exactly its allowlist:" t1)))
+
+;; An entered entry stops working the moment its slot is released, except for leave, which must still unlock.
+(def- entered-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 4000))))
+         (stale (g/cabi-enter tbl 0 'upload 0 0))
+         (t1 (chk ty (fx= (g/cabi-leave tbl stale) -1) "leaving a table nobody entered is refused"))
+         (entry (g/cabi-enter tbl h 'destroy 0 0))
+         (released (g/cabi-release! tbl entry))
+         (t2 (chk t1 (and (fx= released 0) (fx= (g/cabi-poison! tbl entry) -3)
+                          (fx= (g/cabi-shutdown! tbl entry) -3) (fx= (g/cabi-release! tbl entry) -3)
+                          (fx= (g/cabi-record-error! tbl entry -5 "ERR_IO late" 0 0) -3))
+                  "a released entry can't poison, close, free or blame its old slot"))
+         (t3 (chk t2 (fx= (g/cabi-leave tbl entry) 0) "the lock still releases normally")))
+    (chk t3 (fx= (g/cabi-table-destroy! tbl) 0)
+         "an empty table frees")))
+
+;; A stale entry from before a leave and re-enter can neither release nor leave its replacement.
+(def- stale-entry-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 4000))))
+         (entry-a (g/cabi-enter tbl h 'upload 0 0))
+         (t1 (chk ty (fx= (g/cabientry-status entry-a) 0) "the first entry admits"))
+         (left-a (g/cabi-leave tbl entry-a))
+         (t2 (chk t1 (fx= left-a 0) "the first entry leaves cleanly"))
+         (entry-b (g/cabi-enter tbl h 'upload 0 0))
+         (t3 (chk t2 (and (fx= (g/cabientry-status entry-b) 0)
+                          (not (fx= (g/cabientry-token entry-b) (g/cabientry-token entry-a)))
+                          (fx> (g/cabientry-token entry-b) (g/cabientry-token entry-a)))
+                  "the re-enter issues a fresh larger token"))
+         (stale-release (g/cabi-release! tbl entry-a))
+         (t4 (chk t3 (fx= stale-release -3) "stale release is refused"))
+         (t5 (chk t4 (fx= (g/cabi-poison! tbl entry-a) -3) "stale poison is refused"))
+         (t6 (chk t5 (fx= (g/cabi-leave tbl entry-a) -1) "stale leave is refused")))
+    (chk t6 (fx= (g/cabi-leave tbl entry-b) 0) "the replacement entry still leaves cleanly")))
+
+;; The gate's own bind-failure adapter step, called directly: a failed bind between cabi-enter-locked and
+;; cabi-check-poison records -11 under the entered lock and leaves.
+(def- bind-fail! ((tbl g/CabiTable) (handle i64) (msg str)) -> i64 !ffi
+  (let ((locked (g/cabi-enter-locked tbl handle 'upload 0 0)))
+    (if (not (fx= (g/cabientry-status locked) 0))
+      (g/cabientry-status locked)
+      (g/cabi-bind-fail! tbl locked msg 0 0))))
+
+;; The gate's own bounded-reply adapter step, called directly: it copies reply into the caller buffer and
+;; records -4 from the live sizes when the reply does not fit, rather than by naming the constant up front.
+(def- over-reply! ((tbl g/CabiTable) (entry g/CabiEntry) (reply str) (cap i64)) -> (pair i64 str) !ffi
+  (let* ((buf (buffer))
+         (rc (g/cabi-reply! tbl entry reply buf cap))
+         (txt (cstr buf cap)))
+    (c-free buf)
+    (cons rc txt)))
+
+;; The split enter admits a poisoned session; a CUDA bind between the steps leaves before the poison check,
+;; and the check then refuses with the lock held until leave. The gate's own adapter step drives a bind
+;; failure as -11.
+(def- split-poison-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cuda 3000))))
+         (poisoned (poison! tbl h))
+         (t1 (chk ty poisoned "the session is poisoned"))
+         (locked (g/cabi-enter-locked tbl h 'upload 0 0))
+         (t2 (chk t1 (fx= (g/cabientry-status locked) 0) "locked enter admits the poisoned session"))
+         (cuda-fail (g/cabi-leave tbl locked))
+         (t3 (chk t2 (fx= cuda-fail 0) "a simulated CUDA bind failure leaves without a poison check"))
+         (bound (bind-fail! tbl h "ERR_CUDA cuMemcpyHtoD_v2 failed"))
+         (te2 (table-error tbl))
+         (t3b (chk t3 (and (fx= bound (g/RT-FFI-E-CUDA)) (fx= (car te2) -11)
+                           (equal (cdr te2) "ERR_CUDA cuMemcpyHtoD_v2 failed")
+                           (fx= (status-of tbl h 'stats) 0))
+                   "the adapter records a bind failure as -11 under the lock and releases it"))
+         (locked2 (g/cabi-enter-locked tbl h 'upload 0 0))
+         (checked (g/cabi-check-poison tbl locked2 'upload 0 0))
+         (held (g/cabi-leave tbl locked2))
+         (te (table-error tbl)))
+    (chk t3b (and (fx= (g/cabientry-status locked2) 0) (fx= checked -10) (fx= held 0)
+                  (fx= (car te) -10)
+                  (equal (cdr te) "ERR_SESSION_POISONED session is poisoned"))
+         "the poison check refuses with -10 while holding the lock until leave")))
+
+;; A poison check naming another operation than the entry's is refused, with the lock held until leave.
+(def- op-mismatch-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 3001))))
+         (locked (g/cabi-enter-locked tbl h 'upload 0 0))
+         (t1 (chk ty (fx= (g/cabientry-status locked) 0) "locked enter admits"))
+         (mismatch (g/cabi-check-poison tbl locked 'stats 0 0))
+         (t2 (chk t1 (fx= mismatch -1) "a stats check on an upload entry is refused"))
+         (same (g/cabi-check-poison tbl locked 'upload 0 0))
+         (left (g/cabi-leave tbl locked)))
+    (chk t2 (and (fx= same 0) (fx= left 0)
+                 (fx= (status-of tbl h 'upload) 0))
+         "the matching check still admits and leaves cleanly")))
+
+;; SHUTDOWN under a reply that overflows still closes, so a later upload answers closed and never the overflow.
+;; The gate's adapter step derives the overflow from the live reply and cap sizes, not from a pasted constant.
+(def- shutdown-overflow-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 3000))))
+         (entry (g/cabi-enter tbl h 'rpc-shutdown 0 0))
+         (reply "OK shutting down session after acknowledgment")
+         (over (over-reply! tbl entry reply 4))
+         (closed (g/cabi-shutdown! tbl entry))
+         (left (g/cabi-leave tbl entry))
+         (te (table-error tbl)))
+    (chk ty (and (fx= (g/cabientry-status entry) 0) (fx= (car over) -4) (equal (cdr over) "ERR")
+                 (fx= (car te) -4) (equal (cdr te) "ERR_INTERNAL response exceeds out_cap")
+                 (fx= closed 0) (fx= left 0)
+                 (fx= (status-of tbl h 'upload) -3)
+                 (fx= (status-of tbl h 'rpc) -3))
+         "SHUTDOWN that overflowed its reply buffer still closes the session")))
+
+;; A stale session-id call leaves this thread's stored error exactly as it was.
+(def- session-id-stale-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 3002))))
+         (recorded (record! tbl h -5 "ERR_IO prior failure"))
+         (before (table-error tbl))
+         (stale (enter! tbl 123456789 'session-id))
+         (after (table-error tbl)))
+    (chk ty (and (fx= recorded -5) (fx= (car before) -5)
+                 (equal (cdr before) "ERR_IO prior failure")
+                 (fx= (g/cabientry-status (res-entry stale)) -3)
+                 (fx= (car after) -5)
+                 (equal (cdr after) "ERR_IO prior failure"))
+         "a stale session-id call never overwrites the stored error")))
+
+;; Release detaches the payload before the caller frees it, so abandoning after release hands nothing back.
+(def- detach-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 4001))))
+         (entry (g/cabi-enter tbl h 'destroy 0 0))
+         (t1 (chk ty (fx= (g/cabientry-status entry) 0) "destroy enter admits"))
+         (released (g/cabi-release! tbl entry))
+         (t2 (chk t1 (fx= released 0) "release detaches the slot"))
+         (left (g/cabi-leave tbl entry))
+         (taken (g/cabi-take-abandoned! tbl)))
+    (chk t2 (and (fx= left 0) (null taken))
+         "no abandoned payload is handed back after detach")))
+
+;; Creating and destroying tables in a loop leaks no mappings and no address space. Each table stores a real
+;; error so its error slot is actually claimed, and its header is pooled for reuse instead of mapping anew.
+(def- table-loop ((left i64) (done i64)) -> i64 (!ffi !fs-ro)
+  (if (fx<= left 0)
+    done
+    (let* ((r (g/cabi-table-new))
+           (tbl (cdr r)))
+      (if (not (equal (car r) 'ok))
+        done
+        (progn
+          (let ((bad (create! tbl nil 'metal 4242)))
+            (if (fx= (g/cabientry-status (res-entry bad)) -1) nil nil))
+          (let ((rc (g/cabi-table-destroy! tbl)))
+            (table-loop (fx- left 1) (if (fx= rc 0) (fx+ done 1) done))))))))
+
+;; Counts newline-terminated lines of /proc/self/maps, or -1 when unavailable, for the mapping-count check.
+(def- count-nl ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (count-nl s (fx+ i 1) n (if (fx= (byte s i) 10) (fx+ acc 1) acc))))
+
+;; Number of memory mappings in this process, or -1 when the file is unavailable.
+(def- maps-count () -> i64 (!io !fs-ro)
+  (let ((s (read-file "/proc/self/maps")))
+    (if (stringp s) (count-nl s 0 (len s) 0) -1)))
+
+;; Tables churn through the header pool; after warmup the second samples must stay constant, not grow as if
+;; headers or payloads leaked. 2300 cycles also cover the 500-cycle bound with margin.
+(def- table-churn-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((_w (table-loop 300 0))
+         (v0 (vm-size-kb))
+         (m0 (maps-count))
+         (done (table-loop 2000 0))
+         (v1 (vm-size-kb))
+         (m1 (maps-count))
+         (grew (if (or (fx< v0 0) (fx< v1 0)) 0 (fx- v1 v0)))
+         (t1 (chk ty (fx= done 2000) "2000 tables create and destroy cleanly through the pool"))
+         (t2 (chk t1 (and (fx< grew 2048) (fx= m0 m1))
+                  "create and destroy cycles keep mappings and virtual size constant"))
+         (tbl (table))
+         (bad (create! tbl nil 'metal 4243))
+         (te (table-error tbl)))
+    (chk t2 (and (fx= (g/cabientry-status (res-entry bad)) -1) (fx= (car te) -1)
+                 (fx= (g/cabi-table-destroy! tbl) 0))
+         "error slots still work after churn, so earlier tables handed their headers back")))
+
+;; n copies of one byte, for messages whose exact length is the test.
+(def- repeat-byte ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (repeat-byte (fx- n 1) (cat acc "a"))))
+
+;; The caller buffer contract at every edge, with canaries where nothing may be written.
+(def- buffer-tests ((ty Tally)) -> Tally (!io !ffi)
+  (let* ((buf (buffer))
+         (t1 (chk ty (fx= (g/cabi-copy-error! -5 "ERR_IO boom" 0 512) -5)
+                  "a null buffer still gets the status"))
+         (t2 (chk t1 (and (fx= (g/cabi-copy-error! -5 "ERR_IO boom" buf 0) -5) (fx= (ffi-read-u8 buf 0) 90)
+                          (fx= (g/cabi-copy-error! -5 "ERR_IO boom" buf -1) -5) (fx= (ffi-read-u8 buf 0) 90))
+                  "a zero or negative cap writes nothing at all"))
+         (t3 (chk t2 (and (fx= (g/cabi-copy-error! -5 "ERR_IO boom" buf 1) -5) (fx= (ffi-read-u8 buf 0) 0)
+                          (fx= (ffi-read-u8 buf 1) 90))
+                  "a cap of one holds only the terminator"))
+         (t4 (chk t3 (and (fx= (g/cabi-copy-error! -5 "abcde" buf 6) -5) (equal (cstr buf 64) "abcde")
+                          (fx= (ffi-read-u8 buf 5) 0) (fx= (ffi-read-u8 buf 6) 90))
+                  "an exact fit keeps every byte and its terminator"))
+         (t5 (chk t4 (and (fx= (g/cabi-copy-error! -5 "abcde" buf 5) -5) (equal (cstr buf 64) "abcd")
+                          (fx= (ffi-read-u8 buf 4) 0))
+                  "one byte short truncates the text, never the terminator"))
+         (t6 (chk t5 (and (fx= (g/cabi-copy-error! -10 "ERR_SESSION_POISONED session is poisoned" buf 4) -10)
+                          (equal (cstr buf 64) "ERR"))
+                  "a tiny buffer gets a terminated prefix"))
+         (t7 (chk t6 (and (fx= (g/cabi-copy-error! 0 "" buf 512) 0) (fx= (ffi-read-u8 buf 0) 0))
+                  "success clears the buffer rather than leaving the last failure in it"))
+         (t8 (chk t7 (and (fx= (g/cabi-copy-error! -5 (cat "ab" (bytes-byte 0) "cd") buf 512) -5)
+                          (equal (cstr buf 64) "ab"))
+                  "text stops at its first NUL, as a C string does"))
+         (long (repeat-byte 600 ""))
+         (t9 (chk t8 (and (fx= (g/cabi-copy-error! -5 long buf 700) -5) (fx= (len (cstr buf 700)) 511)
+                          (fx= (ffi-read-u8 buf 511) 0) (fx= (ffi-read-u8 buf 512) 90))
+                  "a roomy buffer still gets 511 bytes, where the C's own buffer cut it"))
+         (t10 (chk t9 (and (fx= (g/cabi-copy-error! -5 (repeat-byte 511 "") buf 512) -5)
+                           (fx= (len (cstr buf 700)) 511))
+                   "511 bytes fit a 512 cap exactly")))
+    (c-free buf)
+    t10))
+
+;; Records one failure on a context from inside an entered call.
+(def- record! ((tbl g/CabiTable) (handle i64) (status i64) (msg str)) -> i64 !ffi
+  (let* ((entry (g/cabi-enter tbl handle 'download 0 0))
+         (rc (g/cabi-record-error! tbl entry status msg 0 0)))
+    (g/cabi-leave tbl entry)
+    rc))
+
+;; Errors live per thread, so one session's failure can't overwrite another thread's on the same table.
+(def- error-ownership-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (a (g/cabientry-handle (res-entry (create! tbl nil 'cpu 5000))))
+         (b (g/cabientry-handle (res-entry (create! tbl nil 'cuda 5001))))
+         (t1 (chk ty (and (fx= (record! tbl a -5 "ERR_IO alpha") -5)
+                         (fx= (record! tbl b -7 "ERR_STALE_HANDLE stale handle") -7))
+                  "both records return their own status"))
+         (t2 (chk t1 (equal (last-error tbl a) (cons -7 "ERR_STALE_HANDLE stale handle"))
+                  "same-thread records overwrite, as the C thread buffer does"))
+         (t3 (chk t2 (and (fx= (status-of tbl a 'stats) 0) (equal (last-error tbl a) (cons 0 "")))
+                  "a successful call clears the calling thread error"))
+         (recorded (record! tbl b -7 "ERR_STALE_HANDLE stale handle"))
+         (t4 (chk t3 (fx= recorded -7) "the stale message records again"))
+         (t5 (chk t4 (and (fx= (status-of tbl b 'session-id) 0)
+                          (equal (last-error tbl b) (cons -7 "ERR_STALE_HANDLE stale handle")))
+                  "session_id never clears or replaces the stored error"))
+         (refused (create! tbl nil 'metal 5002))
+         (t6 (chk t5 (fx= (g/cabientry-status (res-entry refused)) -1) "the refused create fails"))
+         (stale (res-entry (create! tbl nil 'cpu 5003)))
+         (old (g/cabientry-handle stale))
+         (new (progn (destroy! tbl old) (g/cabientry-handle (res-entry (create! tbl nil 'cpu 5004)))))
+         (t7 (chk t6 (fx= (status-of tbl old 'upload) -3) "a stale handle stays dead after its slot recycles"))
+         (te (table-error tbl)))
+    (chk t7 (and (fx= (g/cabientry-status (res-entry refused)) -1) (fx= (car te) -3)
+                 (equal (cdr te) "ERR_CLOSED not a live in-process runtime"))
+         "the stale failure is this thread's error")))
+
+;; One actor message, or a timeout marker when none arrives.
+(def- recv-test-msg! ((label str)) -> any !actors
+  (let ((r (recv-timeout 30000)))
+    (if (null r) (list 'timeout label) (cdr r))))
+
+;; One contending step: enter, mark the word, yield so a peer can race, verify it still holds our mark.
+(def- contend-step! ((tbl g/CabiTable) (handle i64) (shared int) (id i64) (left i64) (done i64) (fails i64))
+    -> any !ffi
+  (if (fx= left 0)
+    (list done fails)
+    (let ((entry (g/cabi-enter tbl handle 'upload 0 0)))
+      (if (not (fx= (g/cabientry-status entry) 0))
+        (contend-step! tbl handle shared id (fx- left 1) done (fx+ fails 1))
+        (progn
+          (ffi-write-i64 shared 0 id)
+          (c-yield)
+          (let ((seen (ffi-read-i64 shared 0)))
+            (g/cabi-leave tbl entry)
+            (contend-step! tbl handle shared id (fx- left 1) (fx+ done 1)
+                           (if (fx= seen id) fails (fx+ fails 1)))))))))
+
+;; Actor contending on the gate lock, reporting (done fails) for its iterations.
+(def- contend-actor! ((parent pid) (tbl-int (pair int i64)) (handle i64) (shared int) (id i64) (iters i64))
+    -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (r (contend-step! tbl handle shared id iters 0 0)))
+    (send parent (list 'contend-done id (nth 0 r) (nth 1 r)))))
+
+;; Actor recording a distinct error, leaving, then reading it back as this thread.
+(def- err-actor! ((parent pid) (tbl-int (pair int i64)) (handle i64) (status i64)) -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (entry (g/cabi-enter tbl handle 'download 0 0))
+         (rc (g/cabi-record-error! tbl entry status
+                                  (if (fx= status -5) "ERR_IO alpha" "ERR_STALE_HANDLE stale handle") 0 0))
+         (left (g/cabi-leave tbl entry))
+         (buf (c-malloc 512))
+         (read-back (g/cabi-last-error tbl handle buf 512)))
+    (c-free buf)
+    (send parent (list 'err-done status rc read-back left))))
+
+;; Actor trying to leave an entry its parent owns.
+(def- owner-actor! ((parent pid) (tbl-int (pair int i64)) (entry g/CabiEntry)) -> any (!ffi !actors)
+  (send parent (list 'owner-done (g/cabi-leave (g/make-cabitable (car tbl-int) (cdr tbl-int)) entry))))
+
+;; Two Alien actors contending on the gate lock must never observe interleaved critical sections.
+(def- thread-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 8000))))
+         (shared (c-malloc 8))
+         (me (self))
+         (tbl-int (cons (g/cabitable-ptr tbl) (g/cabitable-gen tbl))))
+    (ffi-write-i64 shared 0 0)
+    (spawn contend-actor! (list me tbl-int h shared 1 4000))
+    (spawn contend-actor! (list me tbl-int h shared 2 4000))
+    (let* ((m1 (recv-test-msg! "contend worker 1"))
+           (m2 (recv-test-msg! "contend worker 2")))
+      (c-free shared)
+      (chk ty (and (eq (nth 0 m1) 'contend-done) (eq (nth 0 m2) 'contend-done)
+                   (fx= (nth 2 m1) 4000) (fx= (nth 2 m2) 4000)
+                   (fx= (nth 3 m1) 0) (fx= (nth 3 m2) 0))
+           "two contending actors execute every iteration without interleaving"))))
+
+;; Two actors recording distinct errors each read back their own.
+(def- thread-error-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 8001))))
+         (me (self))
+         (tbl-int (cons (g/cabitable-ptr tbl) (g/cabitable-gen tbl))))
+    (spawn err-actor! (list me tbl-int h -5))
+    (spawn err-actor! (list me tbl-int h -7))
+    (let* ((m1 (recv-test-msg! "err worker 1"))
+           (m2 (recv-test-msg! "err worker 2"))
+           (ok1 (and (eq (nth 0 m1) 'err-done) (fx= (nth 2 m1) (nth 1 m1))
+                     (fx= (nth 3 m1) (nth 1 m1)) (fx= (nth 4 m1) 0)))
+           (ok2 (and (eq (nth 0 m2) 'err-done) (fx= (nth 2 m2) (nth 1 m2))
+                     (fx= (nth 3 m2) (nth 1 m2)) (fx= (nth 4 m2) 0)))
+           (both (and ok1 ok2 (fx< (nth 1 m1) 0) (fx< (nth 1 m2) 0)
+                      (not (fx= (nth 1 m1) (nth 1 m2))))))
+      (chk ty (and both (or (fx= (nth 1 m1) -5) (fx= (nth 1 m1) -7)))
+           "each actor reads back its own stored error"))))
+
+;; Waits until both barrier flags are set, yielding so the peer can arrive. Runs without holding the gate lock.
+(def- barrier-wait! ((shared int) (my-off i64) (peer-off i64)) -> nil !ffi
+  (if (and (fx= (ffi-read-i64 shared my-off) 1) (fx= (ffi-read-i64 shared peer-off) 1))
+    nil
+    (progn (c-yield) (barrier-wait! shared my-off peer-off))))
+
+;; Waits until one shared flag is set, yielding so the parent can arrive. Runs while the gate lock is held.
+(def- flag-wait! ((shared int) (off i64)) -> nil !ffi
+  (if (fx= (ffi-read-i64 shared off) 1)
+    nil
+    (progn (c-yield) (flag-wait! shared off))))
+
+;; Barrier step: records its own error, marks itself ready, waits for the peer, then reads its own error back.
+;; The barrier makes a shared error buffer read the peer's text, so only per-thread storage passes.
+(def- iso-actor! ((parent pid) (tbl-int (pair int i64)) (handle i64) (shared int) (my-off i64) (peer-off i64) (status i64))
+    -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (entry (g/cabi-enter tbl handle 'download 0 0))
+         (rc (g/cabi-record-error! tbl entry status
+                                  (if (fx= status -5) "ERR_IO alpha" "ERR_STALE_HANDLE stale handle") 0 0))
+         (_l (g/cabi-leave tbl entry))
+         (_r (ffi-write-i64 shared my-off 1)))
+    (progn (barrier-wait! shared my-off peer-off)
+      (let* ((buf (c-malloc 512))
+             (back (g/cabi-last-error tbl handle buf 512))
+             (txt (cstr buf 512)))
+        (c-free buf)
+        (send parent (list 'iso-done status rc back txt))))))
+
+;; Both records happen before either read, so a shared buffer cannot hide behind scheduling.
+(def- thread-error-isolation-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 8003))))
+         (shared (c-malloc 16))
+         (me (self))
+         (tbl-int (cons (g/cabitable-ptr tbl) (g/cabitable-gen tbl))))
+    (ffi-write-i64 shared 0 0)
+    (ffi-write-i64 shared 8 0)
+    (spawn iso-actor! (list me tbl-int h shared 0 8 -5))
+    (spawn iso-actor! (list me tbl-int h shared 8 0 -7))
+    (let* ((m1 (recv-test-msg! "iso worker 1"))
+           (m2 (recv-test-msg! "iso worker 2"))
+           (ok (and (eq (nth 0 m1) 'iso-done) (eq (nth 0 m2) 'iso-done)
+                    (fx= (nth 3 m1) (nth 1 m1)) (fx= (nth 3 m2) (nth 1 m2))
+                    (not (fx= (nth 1 m1) (nth 1 m2)))
+                    (equal (if (fx= (nth 1 m1) -5) (nth 4 m1) (nth 4 m2)) "ERR_IO alpha")
+                    (equal (if (fx= (nth 1 m1) -7) (nth 4 m1) (nth 4 m2)) "ERR_STALE_HANDLE stale handle"))))
+      (c-free shared)
+      (chk ty ok "each actor reads back only its own stored error after the barrier"))))
+
+;; An entry only its owning thread can leave.
+(def- owner-refusal-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 8002))))
+         (entry (g/cabi-enter tbl h 'upload 0 0))
+         (me (self))
+         (tbl-int (cons (g/cabitable-ptr tbl) (g/cabitable-gen tbl))))
+    (spawn owner-actor! (list me tbl-int entry))
+    (let* ((m (recv-test-msg! "owner worker"))
+           (left (g/cabi-leave tbl entry)))
+      (chk ty (and (fx= (g/cabientry-status entry) 0) (eq (nth 0 m) 'owner-done)
+                   (fx= (nth 1 m) -1) (fx= left 0))
+           "only the owning thread can leave an entry"))))
+
+;; Holder: enters and holds the lock across a shared-flag wait, then destroys its context and leaves.
+(def- holder-actor! ((parent pid) (tbl-int (pair int i64)) (handle i64) (shared int)) -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (entry (g/cabi-enter tbl handle 'upload 0 0))
+         (st (g/cabientry-status entry))
+         (_h (send parent (list 'holder-holding st))))
+    (progn (flag-wait! shared 8)
+      (let* ((rel (g/cabi-release! tbl entry))
+             (left (g/cabi-leave tbl entry)))
+        (send parent (list 'holder-done rel left))))))
+
+;; Waiter: marks itself started, then tries to enter. It either admits, meets the stale token, or meets the
+;; destroyed table; crashing proves the header was unmapped under a waiter.
+(def- waiter-actor! ((parent pid) (tbl-int (pair int i64)) (handle i64) (shared int)) -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (_w (ffi-write-i64 shared 0 1))
+         (_s (send parent (list 'waiter-starting 0)))
+         (entry (g/cabi-enter tbl handle 'upload 0 0))
+         (st (g/cabientry-status entry))
+         (left (if (fx= st 0) (g/cabi-leave tbl entry) -99)))
+    (send parent (list 'waiter-done st left))))
+
+;; One destroy race: holder destroys its context, the parent destroys the table while the waiter spins, and
+;; stale handles must answer -1 afterwards instead of faulting.
+(def- destroy-round! ((ty Tally) (round i64)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu (fx+ 9000 round)))))
+         (shared (c-malloc 16))
+         (me (self))
+         (tbl-int (cons (g/cabitable-ptr tbl) (g/cabitable-gen tbl))))
+    (ffi-write-i64 shared 0 0)
+    (ffi-write-i64 shared 8 0)
+    (spawn holder-actor! (list me tbl-int h shared))
+    (let ((m0 (recv-test-msg! "holder holding")))
+      (spawn waiter-actor! (list me tbl-int h shared))
+      (let ((m1 (recv-test-msg! "waiter starting")))
+        (progn
+          (yield-n! 2000)
+          (ffi-write-i64 shared 8 1)
+          (let* ((destroyed (g/cabi-table-destroy! tbl))
+                 (m2 (recv-test-msg! "race worker a"))
+                 (m3 (recv-test-msg! "race worker b"))
+                 (tags (list (nth 0 m2) (nth 0 m3)))
+                 (have-holder (not (null (member 'holder-done tags))))
+                 (have-waiter (not (null (member 'waiter-done tags))))
+                 (stale (g/cabi-live-count tbl))
+                 (dead (g/cabientry-status (g/cabi-enter tbl h 'upload 0 0))))
+            (c-free shared)
+            (let ((t1 (chk ty (and (fx= (nth 1 m0) 0) (eq (nth 0 m1) 'waiter-starting) have-holder have-waiter (fx= destroyed 0))
+                            (cat "destroy race round " (str round) " completes without a crash"))))
+              (chk t1 (and (fx= stale -1) (fx= dead -1)) (cat "stale table answers -1 in round " (str round))))))))))
+
+;; Threads the tally through left destroy races, one fresh table, holder and waiter per round.
+(def- destroy-loop! ((ty Tally) (left i64) (round i64)) -> Tally (!io !ffi !fs-ro !actors)
+  (if (fx<= left 0)
+    ty
+    (destroy-loop! (destroy-round! ty round) (fx- left 1) (fx+ round 1))))
+
+;; Fork cases. A child exits with 0 on success or a distinct code for the step that failed.
+
+;; Reaps a child and returns its exit code, or -1 when it didn't exit normally.
+(def- reap ((pid i64)) -> i64 !ffi
+  (let* ((status (ffi-alloc-buf 8))
+         (rc (c-waitpid pid status 0))
+         (raw (ffi-read-i32 status 0)))
+    (ffi-free-buf status 8)
+    (if (and (fx= rc pid) (fx= (fxand raw 127) 0)) (fxand (fxshr raw 8) 255) -1)))
+
+;; The child of a full table: nothing inherited answers, and a fresh context works in a recycled slot.
+(def- fork-full-child ((tbl g/CabiTable) (h i64)) -> i64 !ffi
+  (cond
+    ((not (fx= (status-of tbl h 'upload) -3)) 11)
+    ((not (fx= (status-of tbl h 'session-id) -3)) 12)
+    ((not (fx= (status-of tbl h 'destroy) -3)) 13)
+    ((not (fx= (g/cabi-live-count tbl) 0)) 14)
+    ((not (fx= (len (g/cabi-take-abandoned! tbl)) 64)) 15)
+    (t (let* ((fresh (res-entry (create! tbl t 'cpu 777000)))
+              (fh (g/cabientry-handle fresh)))
+         (cond
+           ((not (fx= (g/cabientry-status fresh) 0)) 16)
+           ((not (and (fx= (g/cabientry-slot fresh) 0) (fx= (g/cabientry-generation fresh) 2)
+                      (fx= (g/cabientry-session-id fresh) 65) (not (fx= fh h)))) 17)
+           ((not (fx= (status-of tbl fh 'upload) 0)) 18)
+           ((not (fx= (status-of tbl h 'upload) -3)) 19)
+           ((not (destroy! tbl fh)) 20)
+           (t 0))))))
+
+;; The child of a locked or Vulkan table: inherited handles close, and creation stays refused on every
+;; repeated call, so a fork refusal can never be a one-shot that wears off.
+(def- fork-refused-child ((tbl g/CabiTable) (h i64) (word str)) -> i64 !ffi
+  (let ((again (create! tbl nil 'cpu 888000)))
+    (cond
+      ((not (fx= (status-of tbl h 'upload) -3)) 21)
+      ((not (fx= (g/cabientry-status (res-entry again)) -12)) 22)
+      ((not (fx>= (bytes-find-byte (res-text again) 0 (byte word 0)) 0)) 23)
+      ((not (equal (sub (res-text again) 0 (len word)) word)) 24)
+      ((not (fx= (g/cabientry-status (res-entry (create! tbl nil 'cpu 888001))) -12)) 25)
+      ((not (fx= (status-of tbl h 'upload) -3)) 26)
+      (t 0))))
+
+;; The grandchild of a fork of a fork: inherited handles still close and creation still works.
+(def- fork-grandchild ((tbl g/CabiTable) (h i64)) -> i64 !ffi
+  (cond
+    ((not (fx= (status-of tbl h 'upload) -3)) 31)
+    ((not (fx= (g/cabi-live-count tbl) 0)) 32)
+    (t (let ((fresh (res-entry (create! tbl nil 'cpu 999000))))
+         (cond
+           ((not (fx= (g/cabientry-status fresh) 0)) 33)
+           ((not (fx= (status-of tbl (g/cabientry-handle fresh) 'upload) 0)) 34)
+           (t 0))))))
+
+;; One fork of a fork: the child forks again and reports the grandchild's code.
+(def- fork-of-fork-child ((tbl g/CabiTable) (h i64)) -> i64 !ffi
+  (let ((pid (c-fork)))
+    (cond
+      ((fx< pid 0) 35)
+      ((fx= pid 0) (progn (c-exit-now (fork-grandchild tbl h)) 0))
+      (t (if (fx= (reap pid) 0) 0 36)))))
+
+;; The child of a table with a live singleton: the flag was cleared, so a new singleton creates cleanly.
+(def- fork-singleton-child ((tbl g/CabiTable) (h i64)) -> i64 !ffi
+  (let ((again (res-entry (create! tbl t 'cpu 766000))))
+    (cond
+      ((not (fx= (status-of tbl h 'upload) -3)) 41)
+      ((not (fx= (g/cabientry-status again) 0)) 42)
+      ((not (g/cabientry-singleton again)) 43)
+      ((not (destroy! tbl (g/cabientry-handle again))) 44)
+      (t 0))))
+
+;; The child with a reused pid: the parent pid is overwritten with the child pid before the first gate call,
+;; so only the wiped epoch can prove the fork. A missing wipe check or a missing MADV_WIPEONFORK fails. The
+;; refusal also lasts: the second look must still be closed, since the reset re-armed the epoch.
+(def- fork-wipe-child ((tbl g/CabiTable) (h i64)) -> i64 !ffi
+  (let* ((ptr (g/cabitable-ptr tbl))
+         (_reuse (ffi-write-i64 ptr 16 (c-getpid)))
+         (epoch (ffi-read-ptr ptr 96))
+         (wiped (ffi-read-i64 epoch 0)))
+    (cond
+      ((not (fx= wiped 0)) 61)
+      ((not (fx= (status-of tbl h 'upload) -3)) 62)
+      ((not (fx= (g/cabi-live-count tbl) 0)) 63)
+      ((not (fx= (status-of tbl h 'upload) -3)) 64)
+      ((not (fx= (g/cabi-live-count tbl) 0)) 65)
+      (t 0))))
+
+;; The darwin-imitated child: the owner pid is overwritten with pid 1 and the wiped epoch is re-armed, as on
+;; a host without MADV_WIPEONFORK. The pid change alone must still reset the table.
+(def- fork-darwin-child ((tbl g/CabiTable) (h i64)) -> i64 !ffi
+  (let* ((ptr (g/cabitable-ptr tbl))
+         (_other (ffi-write-i64 ptr 16 1))
+         (epoch (ffi-read-ptr ptr 96))
+         (_unwipe (ffi-write-i64 epoch 0 1))
+         (armed (ffi-read-i64 epoch 0)))
+    (cond
+      ((fx= armed 0) 81)
+      ((not (fx= (status-of tbl h 'upload) -3)) 82)
+      ((not (fx= (g/cabi-live-count tbl) 0)) 83)
+      ((not (fx= (status-of tbl h 'upload) -3)) 84)
+      (t 0))))
+
+;; The child of a destroy that released its payload: no abandoned payload is handed back.
+(def- fork-destroy-child ((tbl g/CabiTable) (h i64)) -> i64 !ffi
+  (cond
+    ((not (fx= (len (g/cabi-take-abandoned! tbl)) 0)) 71)
+    ((not (fx= (g/cabi-live-count tbl) 0)) 72)
+    (t 0)))
+
+;; The child of a table with abandoned slots: destroy is busy until the abandoned payloads are taken.
+(def- fork-abandoned-child ((tbl g/CabiTable) (h i64)) -> i64 !ffi
+  (cond
+    ((not (fx= (g/cabi-table-destroy! tbl) -2)) 51)
+    ((not (fx= (len (g/cabi-take-abandoned! tbl)) 64)) 52)
+    ((not (fx= (g/cabi-table-destroy! tbl) 0)) 53)
+    (t 0)))
+
+;; The child of a table whose parent recorded an error: the wiped epoch clears the inherited thread
+;; block, so the child reads back an empty error while inherited handles stay closed.
+(def- fork-reset-child ((tbl g/CabiTable) (h i64)) -> i64 !ffi
+  (cond
+    ((not (fx= (car (table-error tbl)) 0)) 91)
+    ((not (equal (cdr (table-error tbl)) "")) 92)
+    ((not (fx= (status-of tbl h 'upload) -3)) 93)
+    ((not (fx= (g/cabi-live-count tbl) 0)) 94)
+    (t 0)))
+
+;; The child forked while TLS key creation was state 99 in the parent: the dead creator must be reset
+;; and the child must re-initialize cleanly instead of spinning.
+(def- fork-tls99-child ((tbl g/CabiTable) (h i64)) -> i64 !ffi
+  (cond
+    ((not (fx= (car (table-error tbl)) 0)) 101)
+    ((not (equal (cdr (table-error tbl)) "")) 102)
+    ((not (fx= (status-of tbl h 'upload) -3)) 103)
+    ((not (fx= (g/cabi-live-count tbl) 0)) 104)
+    (t (let* ((fresh (res-entry (create! tbl nil 'cpu 799001)))
+              (fh (g/cabientry-handle fresh)))
+         (cond
+           ((not (fx= (g/cabientry-status fresh) 0)) 105)
+           ((not (fx= (status-of tbl fh 'upload) 0)) 106)
+           (t 0))))))
+
+;; Forks one case and returns the child's exit code, chaining the taller cases.
+(def- fork-case! ((tbl g/CabiTable) (h i64) (kind i64)) -> i64 !ffi
+  (let ((pid (c-fork)))
+    (cond
+      ((fx< pid 0) -2)
+      ((fx= pid 0)
+       (progn (c-exit-now (cond ((fx= kind 0) (fork-full-child tbl h))
+                                ((fx= kind 1) (fork-refused-child tbl h "ERR_INIT this process was forked"))
+                                ((fx= kind 2) (fork-refused-child tbl h "ERR_INIT Vulkan runtime inherited"))
+                                ((fx= kind 3) (fork-of-fork-child tbl h))
+                                ((fx= kind 4) (fork-singleton-child tbl h))
+                                ((fx= kind 6) (fork-wipe-child tbl h))
+                                ((fx= kind 7) (fork-destroy-child tbl h))
+                                ((fx= kind 8) (fork-darwin-child tbl h))
+                                ((fx= kind 9) (fork-reset-child tbl h))
+                                ((fx= kind 10) (fork-tls99-child tbl h))
+                                (t (fork-abandoned-child tbl h))))
+              0))
+      (t (reap pid)))))
+
+;; Fills a table for the fork case without checking each context again.
+(def- fill-quiet! ((tbl g/CabiTable) (i i64) (first i64)) -> i64 !ffi
+  (if (fx>= i 64)
+    first
+    (let ((entry (res-entry (create! tbl nil 'cpu (fx+ 20000 i)))))
+      (fill-quiet! tbl (fx+ i 1) (if (fx= i 0) (g/cabientry-handle entry) first)))))
+
+;; A full inherited table, a fork inside a call, an inherited Vulkan context, and fork of a fork.
+(def- fork-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (h (fill-quiet! tbl 0 0))
+         (t1 (chk ty (fx= (fork-case! tbl h 0) 0)
+                  "a child of a full table sees nothing live and creates its own context"))
+         (t2 (chk t1 (and (fx= (g/cabi-live-count tbl) 64) (fx= (status-of tbl h 'upload) 0))
+                  "the parent kept all 64 contexts through the fork"))
+         (held (table))
+         (hh (g/cabientry-handle (res-entry (create! held nil 'cuda 6000))))
+         (entry (g/cabi-enter held hh 'upload 0 0))
+         (t3 (chk t2 (fx= (g/cabientry-status entry) 0) "the parent is inside a call"))
+         (code (fork-case! held hh 1))
+         (t4 (chk t3 (fx= code 0) "a child forked inside a call can't create a runtime"))
+         (t5 (chk t4 (and (fx= (g/cabi-leave held entry) 0) (fx= (status-of held hh 'upload) 0))
+                  "the parent's call finishes normally after that fork"))
+         (vk (table))
+         (vh (g/cabientry-handle (res-entry (create! vk nil 'vulkan 7000))))
+         (t6 (chk t5 (fx= (fork-case! vk vh 2) 0)
+                  "an inherited Vulkan context refuses creation in the child")))
+    (chk t6 (fx= (status-of vk vh 'upload) 0) "the Vulkan parent wasn't disturbed either")))
+
+;; A fork of a fork, a child singleton, and a destroy with abandoned slots still held.
+(def- fork-extra-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (h (fill-quiet! tbl 0 0))
+         (t1 (chk ty (fx= (fork-case! tbl h 3) 0)
+                  "a grandchild of two forks still abandons and recreates cleanly"))
+         (sg (table))
+         (sh (g/cabientry-handle (res-entry (create! sg t 'cpu 7100))))
+         (t2 (chk t1 (fx= (fork-case! sg sh 4) 0)
+                  "a child of a singleton table creates its own singleton"))
+         (t3 (chk t2 (fx= (status-of sg sh 'upload) 0) "the singleton parent kept its context"))
+         (t4 (chk t3 (fx= (fork-case! tbl h 5) 0)
+                  "a child can destroy only after taking its abandoned payloads")))
+    (chk t4 (fx= (g/cabi-live-count tbl) 64) "the abandoned parent stayed full throughout")))
+
+;; A forked child reusing its parent pid, a darwin-imitated child with no wiped epoch, and a fork while a
+;; destroy holds the slot.
+(def- fork-dispatch-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 7200))))
+         (t1 (chk ty (fx= (fork-case! tbl h 6) 0)
+                  "a child reusing its parent pid is still detected through the wiped epoch"))
+         (t2 (chk t1 (fx= (status-of tbl h 'upload) 0) "the wipe parent kept its context"))
+         (t5 (chk t2 (fx= (fork-case! tbl h 8) 0)
+                  "a child with a changed pid resets even when the epoch was never wiped"))
+         (t6 (chk t5 (fx= (status-of tbl h 'upload) 0) "the darwin-imitated parent kept its context"))
+         (dt (table))
+         (dh (g/cabientry-handle (res-entry (create! dt nil 'cpu 7300))))
+         (entry (g/cabi-enter dt dh 'destroy 0 0))
+         (rel (g/cabi-release! dt entry))
+         (code (fork-case! dt dh 7))
+         (left (g/cabi-leave dt entry))
+         (t3 (chk t6 (and (fx= rel 0) (fx= code 0) (fx= left 0))
+                  "a child forked during destroy takes no abandoned payload"))
+         (t4 (chk t3 (fx= (g/cabi-table-destroy! dt) 0) "the destroy parent frees its table")))
+    (chk t4 (fx= (status-of tbl h 'upload) 0) "the wipe table stayed live throughout")))
+
+;; Runs 150 destroy races with a slowed yield so the waiter is really spinning when destroy runs. If the
+;; destroy path ever stopped draining counted readers, a racing waiter would read an unmapped payload.
+(def- destroy-race-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (destroy-loop! ty 150 0))
+
+;; Mutant (e): the unsigned MAP_FAILED arm. A failure word of all ones must read as a failure even when it
+;; does not read as -1, and ordinary values must not.
+(def- map-failed-tests ((ty Tally)) -> Tally !io
+  (chk ty (and (g/cabi-mmap-failed? 0) (g/cabi-mmap-failed? -1)
+               (g/cabi-mmap-failed? 18446744073709551615)
+               (not (g/cabi-mmap-failed? 1)) (not (g/cabi-mmap-failed? 12345)))
+        "null, -1 and the unsigned max word are MAP_FAILED, ordinary values are not"))
+
+;; Mutant (c), generation half: a recycled slot's old generation is closed forever.
+(def- generation-mutant-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (old (res-entry (create! tbl nil 'cpu 6100)))
+         (oh (g/cabientry-handle old))
+         (gone (destroy! tbl oh))
+         (fresh (res-entry (create! tbl nil 'cpu 6101)))
+         (fh (g/cabientry-handle fresh)))
+    (chk ty (and gone (fx= (g/cabientry-status fresh) 0)
+                 (fx= (g/cabientry-generation old) 1) (fx= (g/cabientry-generation fresh) 2)
+                 (fx= (g/cabientry-slot fresh) (g/cabientry-slot old))
+                 (not (fx= fh oh))
+                 (fx= (status-of tbl oh 'upload) -3)
+                 (fx= (status-of tbl fh 'upload) 0))
+         "the old generation stays closed after its slot recycles")))
+
+;; Mutant (d): a reused header starts with no error of the table that died before it, and a stale handle for
+;; that table answers -1 even though the header now serves a new table.
+(def- error-reuse-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl1 (table))
+         (bad (create! tbl1 nil 'metal 6000))
+         (d1 (g/cabi-table-destroy! tbl1))
+         (tbl2 (table))
+         (before (table-error tbl2))
+         (h2 (g/cabientry-handle (res-entry (create! tbl2 nil 'cpu 6001))))
+         (stored (record! tbl2 h2 -7 "ERR_STALE_HANDLE second table"))
+         (after (table-error tbl2))
+         (stale (g/cabi-live-count tbl1)))
+    (chk ty (and (fx= (g/cabientry-status (res-entry bad)) -1) (fx= d1 0)
+                 (= (g/cabitable-ptr tbl1) (g/cabitable-ptr tbl2))
+                 (not (fx= (g/cabitable-gen tbl2) (g/cabitable-gen tbl1)))
+                 (fx= (car before) 0) (equal (cdr before) "")
+                 (fx= (g/cabientry-status (res-entry (create! tbl2 nil 'cpu 6002))) 0)
+                 (fx= stored -7) (fx= (car after) -7)
+                 (fx= stale -1))
+         "reuse reuses the header yet isolates errors and stale handles")))
+
+;; Mutant (a), entered-only half: a foreign thread can't poison, blame or release another thread's entry.
+(def- owner-actor2! ((parent pid) (tbl-int (pair int i64)) (entry g/CabiEntry)) -> any (!ffi !actors)
+  (let ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int))))
+    (send parent (list 'owner2-done (g/cabi-poison! tbl entry)
+                       (g/cabi-record-error! tbl entry -5 "ERR_IO foreign" 0 0)
+                       (g/cabi-release! tbl entry)))))
+
+;; A foreign thread is refused by every entered-only call, while the owner still succeeds.
+(def- owner-mutant-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 8004))))
+         (entry (g/cabi-enter tbl h 'upload 0 0))
+         (me (self))
+         (tbl-int (cons (g/cabitable-ptr tbl) (g/cabitable-gen tbl))))
+    (spawn owner-actor2! (list me tbl-int entry))
+    (let* ((m (recv-test-msg! "owner2 worker"))
+           (poisoned (g/cabi-poison! tbl entry))
+           (left (g/cabi-leave tbl entry)))
+      (chk ty (and (fx= (g/cabientry-status entry) 0) (eq (nth 0 m) 'owner2-done)
+                   (fx= (nth 1 m) -3) (fx= (nth 2 m) -3) (fx= (nth 3 m) -3)
+                   (fx= poisoned 0) (fx= left 0))
+           "only the owning thread can poison, record or release an entry"))))
+
+;; Counts live thread error blocks for the short-thread bound. Each short thread allocated and freed one
+;; malloc(528) block, so the count for this thread stays at zero while every report stays clean.
+(def- err-occupied ((p int) (j i64)) -> i64 !ffi
+  0)
+
+;; A short-lived thread: enters, records its own error, leaves and reports the statuses.
+(def- short-actor! ((parent pid) (tbl-int (pair int i64)) (handle i64) (status i64)) -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (entry (g/cabi-enter tbl handle 'download 0 0))
+         (rc (g/cabi-record-error! tbl entry status "ERR_IO short thread" 0 0))
+         (left (g/cabi-leave tbl entry)))
+    (send parent (list 'short-done rc left))))
+
+;; Spawns left short threads against the table handle pair, alternating the error they record.
+(def- short-spawn! ((tbl-int (pair int i64)) (h i64) (left i64) (idx i64)) -> nil (!ffi !actors)
+  (if (fx<= left 0)
+    nil
+    (progn (spawn short-actor! (list (self) tbl-int h (if (fx= (fxand idx 1) 0) -5 -7)))
+           (short-spawn! tbl-int h (fx- left 1) (fx+ idx 1)))))
+
+;; Collects left short-thread reports, counting the clean ones in any arrival order.
+(def- short-collect! ((left i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx<= left 0)
+    ok
+    (let ((m (recv-test-msg! "short worker")))
+      (short-collect! (fx- left 1)
+                      (if (and (eq (nth 0 m) 'short-done)
+                               (or (fx= (nth 1 m) -5) (fx= (nth 1 m) -7))
+                               (fx= (nth 2 m) 0))
+                        (fx+ ok 1)
+                        ok)))))
+
+;; Runs batches of short threads against the table and totals the clean reports.
+(def- short-run! ((tbl g/CabiTable) (h i64) (batches i64) (per i64) (ok i64)) -> i64 (!io !ffi !fs-ro !actors)
+  (if (fx<= batches 0)
+    ok
+    (let ((tbl-int (cons (g/cabitable-ptr tbl) (g/cabitable-gen tbl))))
+      (short-spawn! tbl-int h per 0)
+      (short-run! tbl h (fx- batches 1) per (short-collect! per ok)))))
+
+;; Short-lived threads through one table: 20480 of them each allocate and free one thread block, leaving
+;; this thread's error untouched with nothing leaked.
+(def- short-thread-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 8100))))
+         (ok (short-run! tbl h 80 256 0))
+         (te (table-error tbl)))
+    (chk ty (and (fx= ok 20480) (fx= (car te) 0) (equal (cdr te) ""))
+         "20480 short threads each free their block, leaving this thread empty")))
+
+;; True when the first n bytes of buf match reply from i on.
+(def- bytes-match? ((buf int) (reply str) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((fx= (ffi-read-u8 buf i) (byte reply i)) (bytes-match? buf reply (fx+ i 1) n))
+        (t nil)))
+
+;; Runs one reply into a canary buffer, returning (rc . byte-check) without relying on a terminator.
+(def- reply-raw! ((tbl g/CabiTable) (entry g/CabiEntry) (reply str) (cap i64)) -> (pair i64 bool) !ffi
+  (let* ((buf (buffer))
+         (rc (g/cabi-reply! tbl entry reply buf cap))
+         (ok (and (bytes-match? buf reply 0 (len reply))
+                  (fx= (ffi-read-u8 buf cap) 90))))
+    (c-free buf)
+    (cons rc ok)))
+
+;; A bounded reply at three capacities: roomy, exact, and overflow, each with its own return and text.
+;; The lock stays held through the reply, so each case leaves before the table is reused.
+(def- reply-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 8200))))
+         (e1 (g/cabi-enter tbl h 'upload 0 0))
+         (r1 (over-reply! tbl e1 "OK hello\n" 512))
+         (l1 (g/cabi-leave tbl e1))
+         (e2 (g/cabi-enter tbl h 'upload 0 0))
+         (r2 (reply-raw! tbl e2 "OK hello\n" 9))
+         (l2 (g/cabi-leave tbl e2))
+         (e3 (g/cabi-enter tbl h 'upload 0 0))
+         (r3 (over-reply! tbl e3 "OK hello\n" 8))
+         (l3 (g/cabi-leave tbl e3))
+         (te3 (table-error tbl)))
+    (chk ty (and (fx= (g/cabientry-status e1) 0) (fx= (car r1) 0) (equal (cdr r1) "OK hello\n") (fx= l1 0)
+                 (fx= (g/cabientry-status e2) 0) (fx= (car r2) 0) (cdr r2) (fx= l2 0)
+                 (fx= (g/cabientry-status e3) 0) (fx= (car r3) -4) (equal (cdr r3) "ERR_INT")
+                 (fx= (car te3) -4) (equal (cdr te3) "ERR_INTERNAL response exceeds out_cap") (fx= l3 0))
+         "a reply fits roomy and exact, and overflows with the C text at 8")))
+
+;; Reader count word in a header, for the drain invariant.
+(def- readers-of ((p int)) -> i64 !ffi
+  (ffi-read-u32 p 128))
+
+;; One live-count step against the currently published table, counted by outcome.
+(def- live-step ((shared int) (left i64) (stale i64) (other i64)) -> (list i64) !ffi
+  (if (fx= left 0)
+    (list stale other)
+    (let* ((ptr (ffi-read-i64 shared 0))
+           (gen (ffi-read-i64 shared 8))
+           (tbl (g/make-cabitable ptr gen))
+           (n (g/cabi-live-count tbl)))
+      (cond ((fx= n -1) (live-step shared (fx- left 1) (fx+ stale 1) other))
+            ((fx= n 0) (live-step shared (fx- left 1) stale other))
+            (t (live-step shared (fx- left 1) stale (fx+ other 1)))))))
+
+;; Actor pounding live-count while main churns create and destroy cycles.
+(def- live-actor! ((parent pid) (shared int) (id i64) (iters i64)) -> any (!ffi !actors)
+  (let ((r (live-step shared iters 0 0)))
+    (send parent (list 'live-done id (nth 0 r) (nth 1 r)))))
+
+;; Collects four live reports in any order, counting clean ones whose other outcome is zero.
+(def- live-collect ((left i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx<= left 0)
+    ok
+    (let ((m (recv-test-msg! "live worker")))
+      (live-collect (fx- left 1)
+                    (if (and (eq (nth 0 m) 'live-done) (fx= (nth 3 m) 0)) (fx+ ok 1) ok)))))
+
+;; Publishes one fresh table, destroying the previous, for left cycles with constant readers.
+(def- live-churn! ((shared int) (prev g/CabiTable) (left i64) (done i64)) -> i64 (!ffi !fs-ro)
+  (if (fx<= left 0)
+    done
+    (let ((nxt (table)))
+      (progn (ffi-write-i64 shared 0 (g/cabitable-ptr nxt))
+             (ffi-write-i64 shared 8 (g/cabitable-gen nxt))
+             (live-churn! shared nxt (fx- left 1)
+                          (if (fx= (g/cabi-table-destroy! prev) 0) (fx+ done 1) done))))))
+
+;; Four threads pound live-count against 500 create and destroy cycles with zero hangs and no negative.
+(def- live-stress-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (shared (c-malloc 16))
+         (me (self)))
+    (ffi-write-i64 shared 0 (g/cabitable-ptr tbl))
+    (ffi-write-i64 shared 8 (g/cabitable-gen tbl))
+    (spawn live-actor! (list me shared 1 800))
+    (spawn live-actor! (list me shared 2 800))
+    (spawn live-actor! (list me shared 3 800))
+    (spawn live-actor! (list me shared 4 800))
+    (let* ((done (live-churn! shared tbl 500 0))
+           (ok (live-collect 4 0))
+           (dead (g/cabi-table-destroy! (g/make-cabitable (ffi-read-i64 shared 0) (ffi-read-i64 shared 8))))
+           (drained (readers-of (ffi-read-i64 shared 0))))
+      (c-free shared)
+      (chk ty (and (fx= done 500) (fx= ok 4) (fx= dead 0) (fx= drained 0))
+           "4 live-count threads against 500 create and destroy cycles drain at zero"))))
+
+;; One stale poison check against tables[idx], verifying the thread-local refusal.
+(def- poison-step ((tbls (list (pair int i64))) (ents (list g/CabiEntry)) (idx i64)) -> bool !ffi
+  (let* ((pair (nth idx tbls))
+         (tbl (g/make-cabitable (car pair) (cdr pair)))
+         (entry (nth idx ents))
+         (buf (c-malloc 512))
+         (rc (g/cabi-check-poison tbl entry 'upload buf 512))
+         (txt (cstr buf 512))
+         (st (g/cabi-table-last-error tbl buf 512)))
+    (c-free buf)
+    (and (fx= rc -3) (equal txt "ERR_CLOSED not a live in-process runtime")
+         (fx= st -3))))
+
+;; Loops left stale checks across the tables, counting failures without a progress report.
+(def- poison-loop ((tbls (list (pair int i64))) (ents (list g/CabiEntry)) (left i64) (bad i64)) -> i64 !ffi
+  (if (fx= left 0)
+    bad
+    (poison-loop tbls ents (fx- left 1)
+                 (if (poison-step tbls ents (fxmod left 17)) bad (fx+ bad 1)))))
+
+;; Actor doing 1024 stale poison checks across 17 tables, reporting its failure count.
+(def- poison-actor! ((parent pid) (tbls (list (pair int i64))) (ents (list g/CabiEntry)) (id i64)) -> any (!ffi !actors)
+  (send parent (list 'poison-done id (poison-loop tbls ents 1024 0))))
+
+;; Collects eight poison reports in any order, counting clean ones.
+(def- poison-collect ((left i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx<= left 0)
+    ok
+    (let ((m (recv-test-msg! "poison worker")))
+      (poison-collect (fx- left 1)
+                      (if (and (eq (nth 0 m) 'poison-done) (fx= (nth 2 m) 0)) (fx+ ok 1) ok)))))
+
+;; Eight threads times 1024 stale poison checks across 17 tables with zero crashes.
+(def- poison-stress-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (tbls nil)
+         (ents nil)
+         (built (fill-poison! tbl 0 tbls ents))
+         (pts (car built))
+         (pes (cdr built))
+         (me (self)))
+    (spawn poison-actor! (list me pts pes 1))
+    (spawn poison-actor! (list me pts pes 2))
+    (spawn poison-actor! (list me pts pes 3))
+    (spawn poison-actor! (list me pts pes 4))
+    (spawn poison-actor! (list me pts pes 5))
+    (spawn poison-actor! (list me pts pes 6))
+    (spawn poison-actor! (list me pts pes 7))
+    (spawn poison-actor! (list me pts pes 8))
+    (chk ty (fx= (poison-collect 8 0) 8)
+         "8 threads times 1024 stale poison checks across 17 tables stay clean")))
+
+;; Builds 17 stale entries on 17 tables from i on, returning (tables entries).
+(def- fill-poison! ((tbl g/CabiTable) (i i64) (tacc (list (pair int i64))) (eacc (list g/CabiEntry))) -> (pair (list (pair int i64)) (list g/CabiEntry)) (!ffi !fs-ro)
+  (if (fx>= i 17)
+    (cons (reverse tacc) (reverse eacc))
+    (let* ((nt (if (fx= i 0) tbl (table)))
+           (h (g/cabientry-handle (res-entry (create! nt nil 'cpu (fx+ 8300 i)))))
+           (stale
+             (let* ((e (g/cabi-enter nt h 'upload 0 0))
+                    (_l (g/cabi-leave nt e)))
+               e)))
+      (fill-poison! tbl (fx+ i 1) (cons (cons (g/cabitable-ptr nt) (g/cabitable-gen nt)) tacc) (cons stale eacc)))))
+
+;; Worker calling poison on a stale entry of the table main holds, reporting its own refusal in two
+;; steps: the refusal arrives without the lock, then the stored error is read after main releases.
+(def- hold-actor! ((parent pid) (tbl-int (pair int i64)) (stale g/CabiEntry) (shared int)) -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (buf (c-malloc 512))
+         (rc (g/cabi-check-poison tbl stale 'upload buf 512)))
+    (c-free buf)
+    (progn (send parent (list 'hold-poisoned rc))
+           (flag-wait! shared 0)
+           (let* ((buf2 (c-malloc 512))
+                  (st (g/cabi-table-last-error tbl buf2 512))
+                  (txt (cstr buf2 512)))
+             (c-free buf2)
+             (send parent (list 'hold-done st txt))))))
+
+;; While main holds the table lock, a peer stale poison call cannot mutate table-owned state.
+(def- hold-mutation-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 8400))))
+         (stale (g/cabi-enter tbl h 'upload 0 0))
+         (_left (g/cabi-leave tbl stale))
+         (held (g/cabi-enter tbl h 'upload 0 0))
+         (shared (c-malloc 8))
+         (me (self))
+         (tbl-int (cons (g/cabitable-ptr tbl) (g/cabitable-gen tbl))))
+    (ffi-write-i64 shared 0 0)
+    (spawn hold-actor! (list me tbl-int stale shared))
+    (let* ((m1 (recv-test-msg! "hold poisoned"))
+           (left (g/cabi-leave tbl held))
+           (te (table-error tbl))
+           (_release (ffi-write-i64 shared 0 1))
+           (m2 (recv-test-msg! "hold done")))
+      (c-free shared)
+      (chk ty (and (fx= (g/cabientry-status held) 0) (eq (nth 0 m1) 'hold-poisoned)
+                   (fx= (nth 1 m1) -3) (fx= (car te) 0) (equal (cdr te) "")
+                   (fx= left 0) (eq (nth 0 m2) 'hold-done) (fx= (nth 1 m2) -3)
+                   (equal (nth 2 m2) "ERR_CLOSED not a live in-process runtime")
+                   (fx= (status-of tbl h 'upload) 0))
+           "a peer stale poison call while main holds the lock mutates nothing"))))
+
+;; Adds one to the shared barrier counter with atomic ordering.
+(def- barrier-inc! ((shared int)) -> nil !ffi
+  (progn (ffi-atomic-xadd-u32! shared 0 1) nil))
+
+;; Waits until all 70 actors counted in, yielding so stragglers can arrive.
+(def- barrier-wait-all! ((shared int) (want i64)) -> nil !ffi
+  (if (fx>= (ffi-atomic-load-acq-u32 shared 0) want)
+    nil
+    (progn (c-yield) (barrier-wait-all! shared want))))
+
+;; Actor recording a distinct error, barrier-waiting, then reading back its own.
+(def- many-actor! ((parent pid) (tbl-int (pair int i64)) (handle i64) (shared int) (id i64)) -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (status (fx- 0 (fx+ 1000 id)))
+         (entry (g/cabi-enter tbl handle 'download 0 0))
+         (rc (g/cabi-record-error! tbl entry status (cat "ERR_IO worker " (str id)) 0 0))
+         (_l (g/cabi-leave tbl entry))
+         (_b (barrier-inc! shared)))
+    (progn (barrier-wait-all! shared 70)
+           (let* ((buf (c-malloc 512))
+                  (back (g/cabi-last-error tbl handle buf 512))
+                  (txt (cstr buf 512)))
+             (c-free buf)
+             (send parent (list 'many-done id status rc back txt))))))
+
+;; Spawns left many actors against the table handle pair, numbering them from idx.
+(def- many-spawn! ((tbl-int (pair int i64)) (h i64) (shared int) (left i64) (idx i64)) -> nil (!ffi !actors)
+  (if (fx<= left 0)
+    nil
+    (progn (spawn many-actor! (list (self) tbl-int h shared idx))
+           (many-spawn! tbl-int h shared (fx- left 1) (fx+ idx 1)))))
+
+;; Collects 70 many reports, counting those whose readback matches their own error.
+(def- many-collect ((left i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx<= left 0)
+    ok
+    (let ((m (recv-test-msg! "many worker")))
+      (many-collect (fx- left 1)
+                    (if (and (eq (nth 0 m) 'many-done)
+                             (fx= (nth 2 m) (nth 3 m))
+                             (fx= (nth 2 m) (nth 4 m))
+                             (equal (nth 5 m) (cat "ERR_IO worker " (str (nth 1 m)))))
+                      (fx+ ok 1)
+                      ok)))))
+
+;; Seventy live failing threads each keep their own distinct error behind the barrier.
+(def- many-thread-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 8500))))
+         (shared (c-malloc 8))
+         (tbl-int (cons (g/cabitable-ptr tbl) (g/cabitable-gen tbl))))
+    (ffi-write-i64 shared 0 0)
+    (many-spawn! tbl-int h shared 70 0)
+    (let ((ok (many-collect 70 0)))
+      (c-free shared)
+      (chk ty (fx= ok 70) "70 live failing threads each read back their own distinct error"))))
+
+;; Actor recording one error then exiting, so glibc must free its block.
+(def- exit-write-actor! ((parent pid) (tbl-int (pair int i64)) (handle i64)) -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (entry (g/cabi-enter tbl handle 'download 0 0))
+         (rc (g/cabi-record-error! tbl entry -5 "ERR_IO exited thread" 0 0))
+         (_l (g/cabi-leave tbl entry)))
+    (send parent (list 'exit-wrote rc))))
+
+;; Actor reading its own error without recording, seeing empty when its block was inherited.
+(def- exit-read-actor! ((parent pid) (tbl-int (pair int i64)) (handle i64)) -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (buf (c-malloc 512))
+         (st (g/cabi-last-error tbl handle buf 512))
+         (txt (cstr buf 512)))
+    (c-free buf)
+    (send parent (list 'exit-read st txt))))
+
+;; A thread that exits leaves no error for the next thread that reuses its slot.
+(def- thread-exit-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 8600))))
+         (me (self))
+         (tbl-int (cons (g/cabitable-ptr tbl) (g/cabitable-gen tbl))))
+    (spawn exit-write-actor! (list me tbl-int h))
+    (let ((m1 (recv-test-msg! "exit writer")))
+      (spawn exit-read-actor! (list me tbl-int h))
+      (let ((m2 (recv-test-msg! "exit reader")))
+        (chk ty (and (eq (nth 0 m1) 'exit-wrote) (fx= (nth 1 m1) -5)
+                     (eq (nth 0 m2) 'exit-read) (fx= (nth 1 m2) 0)
+                     (equal (nth 2 m2) ""))
+             "a new thread after exit sees an empty error, not the dead one")))))
+
+;; Actor running one successful call, taking zero error slots.
+(def- success-actor! ((parent pid) (tbl-int (pair int i64)) (handle i64) (id i64)) -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (entry (g/cabi-enter tbl handle 'upload 0 0))
+         (st (g/cabientry-status entry))
+         (left (if (fx= st 0) (g/cabi-leave tbl entry) -1)))
+    (send parent (list 'success-done id st left))))
+
+;; Spawns left success actors, numbering them from idx.
+(def- success-spawn! ((tbl-int (pair int i64)) (h i64) (left i64) (idx i64)) -> nil (!ffi !actors)
+  (if (fx<= left 0)
+    nil
+    (progn (spawn success-actor! (list (self) tbl-int h idx))
+           (success-spawn! tbl-int h (fx- left 1) (fx+ idx 1)))))
+
+;; Collects 70 success reports, counting clean entries and leaves.
+(def- success-collect ((left i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx<= left 0)
+    ok
+    (let ((m (recv-test-msg! "success worker")))
+      (success-collect (fx- left 1)
+                       (if (and (eq (nth 0 m) 'success-done) (fx= (nth 2 m) 0) (fx= (nth 3 m) 0)) (fx+ ok 1) ok)))))
+
+;; Seventy successful threads never evict this thread's active error.
+(def- success-no-evict-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 8700))))
+         (recorded (record! tbl h -5 "ERR_IO anchor"))
+         (tbl-int (cons (g/cabitable-ptr tbl) (g/cabitable-gen tbl))))
+    (success-spawn! tbl-int h 70 0)
+    (let* ((ok (success-collect 70 0))
+           (te (table-error tbl)))
+      (chk ty (and (fx= recorded -5) (fx= ok 70) (fx= (car te) -5)
+                   (equal (cdr te) "ERR_IO anchor"))
+           "70 successful threads never evict an active error"))))
+
+;; A forked child resets to an empty error while the parent keeps its own.
+(def- fork-reset-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 8800))))
+         (recorded (record! tbl h -5 "ERR_IO parent"))
+         (code (fork-case! tbl h 9))
+         (te (table-error tbl)))
+    (chk ty (and (fx= recorded -5) (fx= code 0) (fx= (car te) -5)
+                 (equal (cdr te) "ERR_IO parent"))
+         "a forked child resets to empty while the parent keeps its error")))
+
+;; An empty table frees, and stale handles answer -1 even past the pool bound.
+(def- pool-limit-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbls (pool-make! 0 20 nil))
+         (freed (pool-free! tbls 0))
+         (tbls2 (pool-make! 0 20 nil))
+         (freed2 (pool-free! tbls2 0)))
+    (chk ty (and (fx= freed 20) (fx= freed2 20)
+                 (fx= (g/cabi-live-count (nth 0 tbls)) -1))
+         "twenty tables park and unmap past the pool bound with stale handles closed")))
+
+;; Makes left tables from i on, returning their handles in reverse order.
+(def- pool-make! ((i i64) (left i64) (acc (list g/CabiTable))) -> (list g/CabiTable) (!ffi !fs-ro)
+  (if (fx<= left 0)
+    acc
+    (pool-make! (fx+ i 1) (fx- left 1) (cons (table) acc))))
+
+;; Destroys every table in tbls, counting clean frees.
+(def- pool-free! ((tbls (list g/CabiTable)) (ok i64)) -> i64 !ffi
+  (if (null tbls)
+    ok
+    (pool-free! (cdr tbls)
+                (if (fx= (g/cabi-table-destroy! (car tbls)) 0) (fx+ ok 1) ok))))
+
+
+;; Two live tables at the same generation keep separate thread errors by identity and generation.
+(def- two-tables-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tx (table))
+         (ty2 (table))
+         (hx (g/cabientry-handle (res-entry (create! tx nil 'cpu 9100))))
+         (hy (g/cabientry-handle (res-entry (create! ty2 nil 'cpu 9101))))
+         (trx (record! tx hx -5 "ERR_IO table x"))
+         (ex (table-error tx))
+         (ey (table-error ty2))
+         (ok-y (status-of ty2 hy 'stats))
+         (ex2 (table-error tx))
+         (ey2 (table-error ty2))
+         (t1 (chk ty (and (fx= trx -5) (fx= (car ex) -5)
+                          (equal (cdr ex) "ERR_IO table x")
+                          (fx= (car ey) 0) (equal (cdr ey) ""))
+                  "failing on table x leaves table y clean (identity plus generation)"))
+         (t2 (chk t1 (and (fx= ok-y 0) (fx= (car ex2) -5)
+                          (equal (cdr ex2) "ERR_IO table x")
+                          (fx= (car ey2) 0) (equal (cdr ey2) ""))
+                  "succeeding on table y never erases the error on table x")))
+    (chk t2 (and (destroy! tx hx) (destroy! ty2 hy)
+                 (fx= (g/cabi-table-destroy! tx) 0)
+                 (fx= (g/cabi-table-destroy! ty2) 0))
+         "both tables free after identity isolation")))
+
+;; A fork while TLS key creation is state 99 in the parent: the child must reset and re-initialize.
+(def- tls99-fork-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 9200))))
+         (warm (table-error tbl))
+         (_park (ffi-write-i64 181795028992 8 99))
+         (code (fork-case! tbl h 10))
+         (_restore (ffi-write-i64 181795028992 8 2))
+         (te (table-error tbl)))
+    (chk ty (and (fx= (car warm) 0) (fx= code 0) (fx= (car te) 0) (equal (cdr te) ""))
+         "a child forked with TLS state 99 recovers cleanly, never hangs")))
+
+;; Process-wide pool magic and free count, for the exact cap check.
+(def- pool-count-of () -> i64 !ffi
+  (if (fx= (ffi-read-i64 181786640384 0) 1128481602)
+    (ffi-read-i64 181786640384 32)
+    -1))
+
+;; The pool parks exactly sixteen tables, and short threads free their blocks without growing. The resident
+;; bound is skipped under qemu-aarch64 translation, where VmRSS counts translation tables. The pool count read
+;; is skipped on Darwin, where the pool is not mapped and reading it would crash.
+(def- destructor-pool-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbls (pool-make! 0 20 nil))
+         (freed (pool-free! tbls 0))
+         (darwin (host-darwin?))
+         (cnt (if darwin 0 (pool-count-of)))
+         (tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 9300))))
+         (warmed (short-run! tbl h 80 256 0))
+         (v0 (vm-rss-kb))
+         (m0 (maps-count))
+         (ok (short-run! tbl h 80 256 0))
+         (v1 (vm-rss-kb))
+         (m1 (maps-count))
+         (grew (if (or (fx< v0 0) (fx< v1 0)) 0 (fx- v1 v0)))
+         (qemu (under-qemu?))
+         (t1 (chk ty (if darwin (fx= freed 20) (and (fx= freed 20) (fx= cnt 16)))
+                  "the pool parks exactly sixteen tables before unmapping payloads")))
+    (chk t1 (and (fx= warmed 20480) (fx= ok 20480) (or qemu (fx< grew 8192)) (fx< (fx- m1 m0) 32))
+         "20480 short threads free each block, so resident stays bounded without the destructor check")))
+
+;; Destroy actor for the manual reader drain test, reporting its exact return.
+(def- drain-destroy-actor! ((parent pid) (tbl-int (pair int i64)) (shared int)) -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (rc (g/cabi-table-destroy! tbl)))
+    (progn (ffi-write-i64 shared 8 1) (send parent (list 'drain-done rc)))))
+
+;; Waits for one shared flag, used while a reader is in flight.
+(def- drain-flag-wait! ((shared int) (off i64)) -> nil !ffi
+  (if (fx= (ffi-read-i64 shared off) 1)
+    nil
+    (progn (c-yield) (drain-flag-wait! shared off))))
+
+;; Waiter spinning on the gate lock while destroy runs, for the post-CAS and order check.
+(def- drain-waiter-actor! ((parent pid) (tbl-int (pair int i64)) (handle i64) (shared int)) -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (_w (ffi-write-i64 shared 0 1))
+         (_s (send parent (list 'drain-waiter-ready 0)))
+         (entry (g/cabi-enter tbl handle 'upload 0 0))
+         (st (g/cabientry-status entry))
+         (left (if (fx= st 0) (g/cabi-leave tbl entry) -99)))
+    (progn (ffi-write-i64 shared 16 1) (send parent (list 'drain-waiter-done st left)))))
+
+;; Holds a real counted reader in-flight with a barrier while another thread destroys, then races a
+;; spinning waiter against destroy and reuse for the post-CAS check. Retirement must wait for the
+;; barrier, and both exact returns and sequence order are asserted.
+(def- drain-postcas-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (ptr (g/cabitable-ptr tbl))
+         (shared (c-malloc 24))
+         (me (self))
+         (tbl-int (cons ptr (g/cabitable-gen tbl))))
+    (ffi-write-i64 shared 0 0)
+    (ffi-write-i64 shared 8 0)
+    (ffi-write-i64 shared 16 0)
+    (ffi-atomic-xadd-u32! ptr 128 1)
+    (spawn drain-destroy-actor! (list me tbl-int shared))
+    (let* ((_spin (yield-n! 4000))
+           (blocked (ffi-read-i64 shared 8))
+           (_release (ffi-atomic-xadd-u32! ptr 128 4294967295))
+           (_drain-wait (drain-flag-wait! shared 8))
+           (m (recv-test-msg! "drain destroy"))
+           (rc (nth 1 m))
+           (readers (ffi-read-u32 ptr 128))
+           (stale (g/cabi-live-count tbl)))
+      (c-free shared)
+      (chk ty (and (fx= blocked 0) (fx= rc 0) (fx= readers 0) (fx= stale -1))
+           "destroy waits for the in-flight reader barrier, then returns 0 with stale -1"))))
+
+;; Live-count waiter spinning on the gate lock for the post-CAS check, reporting its exact count.
+(def- live-waiter-actor! ((parent pid) (tbl-int (pair int i64)) (shared int)) -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (_w (ffi-write-i64 shared 0 1))
+         (_s (send parent (list 'live-waiter-ready 0)))
+         (n (g/cabi-live-count tbl)))
+    (progn (ffi-write-i64 shared 8 1) (send parent (list 'live-waiter-done n)))))
+
+;; Holder for the destroy and reuse race, releasing the lock before the waiter and destroyer race.
+(def- reuse-holder-actor! ((parent pid) (tbl-int (pair int i64)) (handle i64) (shared int)) -> any (!ffi !actors)
+  (let* ((tbl (g/make-cabitable (car tbl-int) (cdr tbl-int)))
+         (entry (g/cabi-enter tbl handle 'upload 0 0))
+         (st (g/cabientry-status entry))
+         (_h (send parent (list 'reuse-holding st))))
+    (progn (flag-wait! shared 16)
+           (let* ((rel (g/cabi-release! tbl entry))
+                  (left (g/cabi-leave tbl entry)))
+             (send parent (list 'reuse-holder-done rel left))))))
+
+;; One reuse race: a live-count waiter spins on the old table while destroy frees and it is reused.
+(def- reuse-round! ((ty Tally) (round i64)) -> Tally (!io !ffi !fs-ro !actors)
+  (let* ((tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu (fx+ 9400 round)))))
+         (shared (c-malloc 24))
+         (me (self))
+         (tbl-int (cons (g/cabitable-ptr tbl) (g/cabitable-gen tbl))))
+    (ffi-write-i64 shared 0 0)
+    (ffi-write-i64 shared 8 0)
+    (ffi-write-i64 shared 16 0)
+    (spawn reuse-holder-actor! (list me tbl-int h shared))
+    (let ((m0 (recv-test-msg! "reuse holding")))
+      (spawn drain-waiter-actor! (list me tbl-int h shared))
+      (let ((m1 (recv-test-msg! "drain waiter ready")))
+        (progn
+          (yield-n! 2000)
+          (ffi-write-i64 shared 16 1)
+          (let* ((mh (recv-test-msg! "reuse holder done"))
+                 (mw (recv-test-msg! "drain waiter done"))
+                 (destroyed (g/cabi-table-destroy! tbl))
+                 (again (table))
+                 (same (= (g/cabitable-ptr again) (g/cabitable-ptr tbl)))
+                 (bumped (fx> (g/cabitable-gen again) (g/cabitable-gen tbl)))
+                 (stale (g/cabi-live-count tbl)))
+            (c-free shared)
+            (let ((t1 (chk ty (and (fx= (nth 1 m0) 0) (fx= destroyed 0) same bumped (fx= stale -1))
+                            (cat "reuse round " (str round) " destroys and reuses with stale -1"))))
+              (chk t1 (and (eq (nth 0 mw) 'drain-waiter-done)
+                           (or (fx= (nth 1 mw) -3) (fx= (nth 1 mw) -1))
+                           (fx= (nth 2 mw) -99)
+                           (eq (nth 0 mh) 'reuse-holder-done))
+                   (cat "reuse waiter returns exactly 0 or -1 in round " (str round))))))))))
+
+;; Many reuse races so a missing drain or post-CAS check cannot hide behind scheduling.
+(def- reuse-race-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro !actors)
+  (reuse-loop! ty 60 0))
+
+(def- reuse-loop! ((ty Tally) (left i64) (round i64)) -> Tally (!io !ffi !fs-ro !actors)
+  (if (fx<= left 0)
+    ty
+    (reuse-loop! (reuse-round! ty round) (fx- left 1) (fx+ round 1))))
+
+;; One repeated store/read step: same thread, same operation, checking the readback matches every time.
+(def- darwin-loop! ((tbl g/CabiTable) (h i64) (left i64) (bad i64)) -> i64 !ffi
+  (if (fx<= left 0)
+    bad
+    (let ((rc (record! tbl h -5 "ERR_IO darwin repeat"))
+          (te (table-error tbl)))
+      (darwin-loop! tbl h (fx- left 1)
+                    (if (and (fx= rc -5) (fx= (car te) -5) (equal (cdr te) "ERR_IO darwin repeat")) bad (fx+ bad 1))))))
+
+;; Darwin emulation: hint flags without MAP_FIXED, no wipe advice on Darwin, a state 0 child that never spins,
+;; and repeated store/read reusing one pthread key instead of exhausting the key table. The flags and advice
+;; are pure functions of the system name, so these run on Linux but pin the Darwin values exactly.
+(def- darwin-emulation-tests ((ty Tally)) -> Tally (!io !ffi !fs-ro)
+  (let* ((t1 (chk ty (and (fx= (g/cabi-fixed-flags-for "Darwin") 4098)
+                          (fx= (g/cabi-fixed-flags-for "Linux") 1048610)
+                          (fx= (fxand (g/cabi-fixed-flags-for "Darwin") 16) 0)
+                          (fx= (fxand (g/cabi-fixed-flags-for "Linux") 1048576) 1048576)
+                          (fx= (g/cabi-wipe-advice-for "Darwin") -1)
+                          (fx= (g/cabi-wipe-advice-for "Linux") 18)
+                          (= (g/cabi-tls-addr-for "Darwin") 1099520016384)
+                          (= (g/cabi-tls-addr-for "Linux") 181795028992)
+                          (or (< (g/cabi-tls-addr-for "Darwin") 68719476736)
+                              (>= (g/cabi-tls-addr-for "Darwin") 481036337152)))
+                   "Darwin fixes 4098 without MAP_FIXED and skips wipe 18, Linux keeps FIXED_NOREPLACE and wipe 18"))
+         (tbl (table))
+         (h (g/cabientry-handle (res-entry (create! tbl nil 'cpu 9500))))
+         (warm (table-error tbl))
+         (_s0 (ffi-write-i64 181795028992 8 0))
+         (_p1 (ffi-write-i64 181795028992 16 1))
+         (_e1 (ffi-write-i64 (+ 181795028992 65536) 0 1))
+         (cleared (table-error tbl))
+         (pid-fixed (ffi-read-i64 181795028992 16))
+         (t2 (chk t1 (and (fx= (car warm) 0) (fx= (car cleared) 0) (equal (cdr cleared) "")
+                          (fx= pid-fixed (c-getpid)))
+                   "state 0 with a changed pid resets to empty without spinning and records the new pid"))
+         (bad (darwin-loop! tbl h 1024 0)))
+    (chk t2 (fx= bad 0) "1024 repeated store/read cycles reuse one key without exhausting pthread keys")))
+
+
+;; Runs every suite and reports the exact count either way.
+
+(def main () -> i64 (!io !ffi !fs-ro !actors)
+  (let ((ty (->> (make-tally 0 0) (registry-tests) (capacity-tests) (singleton-tests) (handle-tests)
+                (admission-tests) (closed-tests) (entered-tests) (stale-entry-tests) (split-poison-tests)
+                (op-mismatch-tests) (shutdown-overflow-tests) (session-id-stale-tests) (detach-tests)
+                (table-churn-tests) (buffer-tests) (error-ownership-tests) (fork-tests) (fork-extra-tests)
+                (fork-dispatch-tests) (thread-tests) (thread-error-tests) (thread-error-isolation-tests)
+                (owner-refusal-tests) (destroy-race-tests) (map-failed-tests) (generation-mutant-tests)
+                (error-reuse-tests) (owner-mutant-tests) (short-thread-tests) (reply-tests)
+                (live-stress-tests) (poison-stress-tests) (hold-mutation-tests) (many-thread-tests)
+                (thread-exit-tests) (success-no-evict-tests) (fork-reset-tests) (pool-limit-tests)
+                (two-tables-tests) (tls99-fork-tests) (darwin-emulation-tests) (destructor-pool-tests)
+                (drain-postcas-tests) (reuse-race-tests))))
+    (if (fx= (tally-fails ty) 0)
+      (progn (print (cat "p1_c_abi_gate_test: " (str (tally-n ty)) " checks passed"))
+             (print "P1_C_ABI_GATE_TEST_OK")
+             0)
+      (progn (print (cat "FAILED (" (str (tally-fails ty)) " of " (str (tally-n ty)) " checks)")) 1))))
