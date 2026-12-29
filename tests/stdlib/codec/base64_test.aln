@@ -229,7 +229,7 @@
   (and (fx= (b64/base64url-nopad-check-ct s) why) (null (b64/base64url-nopad-decode-ct s))))
 
 ;; 89478486 characters decode to the limit of 64 MiB. Past it a bad text is still refused rather than reported as too
-;; long, whatever is wrong with it. crypto_builtin_guard_test checks the limit error, and that no output is stored.
+;; long, whatever is wrong with it. base64_limits_test checks the limit error, and that no output is stored.
 (def- ct-url-limit-tests () -> bool
   (and (refused? (as 89478489 "") 1) (refused? (as 89478492 ".") 1) (refused? (as 89478479 ".AAAAAAAA") 2)
        (refused? (as 89478487 ".") 2) (refused? (as 89478489 ".") 3) (refused? (as 89478489 "B") 4) (refused? (as 89478486 "B") 4)

@@ -55,7 +55,7 @@
   (list "crypto" "pem_checked" "asn1" "asn1_checked" "crypto/aes_gcm_any_iv" "crypto/hw_aead_v2" "crypto/blake2b" "crypto/crypto_blake3"
         "crypto/sha1" "crypto/sha256_hw_parity" "crypto/sha512_hw_parity" "crypto/hmac_sha256_keyed" "crypto/crypto_stream"
         "crypto/crypto_xeddsa" "crypto/scalar25519" "crypto/p256_fast" "crypto/noise_pq" "crypto/wycheproof_corpus"
-        "crypto/wycheproof_acvp" "crypto/crypto_builtin_guard" "crypto/acr_tls_sansio" "crypto/acr_quic_sansio"
+        "crypto/wycheproof_acvp" "crypto/crypto_builtin_guard" "crypto/base64_limits" "crypto/acr_tls_sansio" "crypto/acr_quic_sansio"
         "crypto/constant_time/aes_ct" "crypto/constant_time/modexp_ct" "crypto/pqc/acvp_pqc_kat" "crypto/pqc/pqc_mldsa"
         "crypto/pqc/pqc_mlkem" "crypto/pqc/pqc_simd_parity" "crypto/pqc/pqc_slhdsa_hpke"))
 

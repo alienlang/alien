@@ -116,7 +116,7 @@
   (list "scalar25519_test.aln" "pqc/pqc_mlkem_test.aln" "noise_pq_test.aln" "crypto_stream_test.aln"
         "crypto_xeddsa_test.aln" "crypto_blake3_test.aln" "pqc/pqc_mldsa_test.aln" "pqc/pqc_slhdsa_hpke_test.aln"
         "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "wycheproof_corpus_test.aln" "pqc/acvp_pqc_kat_test.aln"
-        "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "blake2b_test.aln" "sha1_test.aln" "hmac_sha256_keyed_test.aln" "constant_time/modexp_ct_test.aln" "crypto_builtin_guard_test.aln" "pqc/pqc_simd_parity_test.aln" "constant_time/ct_taint_test.aln"
+        "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "blake2b_test.aln" "sha1_test.aln" "hmac_sha256_keyed_test.aln" "constant_time/modexp_ct_test.aln" "crypto_builtin_guard_test.aln" "base64_limits_test.aln" "pqc/pqc_simd_parity_test.aln" "constant_time/ct_taint_test.aln"
         "constant_time/ct_leaf_audit_test.aln" "p256_fast_test.aln" "crypto_safe_test.aln" "crypto_stack_guard_test.aln"))
 
 ;; Suites that step 3 runs and the inventory requires. A newly added suite still runs without being listed here.
