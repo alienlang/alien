@@ -31,6 +31,8 @@
 (import result :as res)
 (import sh :as sh)
 (import sjson :as j)
+(import str :as s)
+(import ml.cabi_harness :as ch)
 
 (type StrList (list str))
 (type EnvList (list (pair str (? str))))
@@ -172,179 +174,24 @@
                   nil)))
     (make-toolcaps has-to has-cc has-py py-bin is-root has-sp has-st st-ok has-pr has-un un-ok)))
 
-;; ---- Tiny C Stub libcpp_ref_bench.so (Compiled in Test Private Temp Dir) ----
+;; ---- Stand-in for libcpp_ref_bench.so (built in the test's private temp dir) ----
 
-(def- stub-c-head () -> str
-  (cat
-    "#include <stdint.h>\n"
-    "#include <stdio.h>\n"
-    "#include <stdlib.h>\n"
-    "#include <string.h>\n"
-    "#include <math.h>\n"
-    "#include <time.h>\n"
-    "struct NativeBenchResult {\n"
-    "  double fill_p50_us, fill_p95_us, fill_p99_us;\n"
-    "  double step_p50_us, step_p95_us, step_p99_us;\n"
-    "  double tree64_leg_us, tree64_mask_us, tree128_leg_us;\n"
-    "  int64_t cache_hits, cache_misses;\n"
-    "  uint64_t checksum;\n"
-    "};\n"
-    "static int is_fault(const char* name) {\n"
-    "  const char* f = getenv(\"ALIEN_FSM_STUB_FAULT\");\n"
-    "  return f && strcmp(f, name) == 0;\n"
-    "}\n"
-    "static void maybe_delay(void) {\n"
-    "  const char* d = getenv(\"ALIEN_FSM_STUB_DELAY_MS\");\n"
-    "  if (!d || !*d) return;\n"
-    "  long ms = strtol(d, NULL, 10);\n"
-    "  if (ms > 0) { struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&ts, NULL); }\n"
-    "}\n"
-    "static void log_ev(const char* msg) {\n"
-    "  const char* p = getenv(\"ALIEN_FSM_STUB_LOG\");\n"
-    "  if (!p || !*p) return;\n"
-    "  FILE* fp = fopen(p, \"a\");\n"
-    "  if (fp) { fprintf(fp, \"%s\\n\", msg); fclose(fp); }\n"
-    "}\n"
-    "static int check_poison96(const void* p) {\n"
-    "  const unsigned char* b = (const unsigned char*)p;\n"
-    "  for (int i = 0; i < 96; ++i) if (b[i] != 0x5A) return 0;\n"
-    "  return 1;\n"
-    "}\n"
-    "static int check_rounds(int32_t n_rounds) {\n"
-    "  if (n_rounds < 2 || (n_rounds & 1) != 0) return 0;\n"
-    "  const char* er = getenv(\"ALIEN_FSM_STUB_EXPECT_ROUNDS\");\n"
-    "  if (er && *er && n_rounds != (int32_t)strtol(er, NULL, 10)) return 0;\n"
-    "  return 1;\n"
-    "}\n"
-    "static int check_trees(const int32_t* p64, const int32_t* d64, const int32_t* p128, const int32_t* d128, int32_t t0) {\n"
-    "  if (p64[0] != -1 || p128[0] != -1 || d64[0] != t0 || d128[0] != t0) return 0;\n"
-    "  for (int i = 64; i < 128; ++i) if (p128[i] != (i - 1) / 4) return 0;\n"
-    "  return 1;\n"
-    "}\n"
-    "static int32_t g_vocab_size = 0;\n"
-    "int32_t alien_lib_init(void) {\n"
-    "  log_ev(\"init\");\n"
-    "  return is_fault(\"init_fail\") ? -1 : 0;\n"
-    "}\n"
-    "const char* alien_last_error(void) { return \"stub_ok\"; }\n"
-    "int64_t alien_fsm_vocab_size_bytes(int32_t v, int32_t tb_len) {\n"
-    "  if (is_fault(\"vocab_sz_bad\")) return -5;\n"
-    "  if (v < 329 || tb_len <= 0) return -1;\n"
-    "  return 4096;\n"
-    "}\n"
-    "int32_t alien_fsm_vocab_init(void* vm, int64_t vsz, int32_t v, const void* tb, int32_t tb_len,\n"
-    "                             const int32_t* offs, const int32_t* eos, int32_t neos, const uint8_t* spec) {\n"
-    "  log_ev(\"vocab_init\");\n"
-    "  maybe_delay();\n"
-    "  if (is_fault(\"vocab_init_fail\")) return -2;\n"
-    "  if (!vm || ((uintptr_t)vm % 64) != 0 || vsz < 4096 || !tb || !offs || !eos || neos != 1 || !spec) return -3;\n"
-    "  if (offs[0] != 0 || offs[v] != tb_len || eos[0] != v - 2 || spec[v - 1] != 1) return -4;\n"
-    "  g_vocab_size = v;\n"
-    "  ((int32_t*)vm)[0] = v;\n"
-    "  return 0;\n"
-    "}\n"
-    "int64_t alien_fsm_matcher_size_bytes(int32_t d) {\n"
-    "  if (is_fault(\"matcher_sz_bad\")) return 0;\n"
-    "  return d == 128 ? 2048 : -1;\n"
-    "}\n"))
+;; Exports of fsm_bench_stub.als whose names start with alien_, a prefix that Alien reserves.
+(def- stub-exports () -> StrList
+  (list "lib_init" "last_error" "fsm_vocab_size_bytes" "fsm_vocab_init" "fsm_compile_json_schema" "fsm_compile_regex"
+        "fsm_compile_ebnf" "fsm_matcher_size_bytes" "fsm_matcher_init" "fsm_matcher_reset" "fsm_fill_bitmask"
+        "fsm_accept_token" "fsm_rollback"))
+(def- alien-names ((leaves StrList)) -> StrList
+  (if (null leaves) nil (cons (cat "alien_" (car leaves) "=" (car leaves)) (alien-names (cdr leaves)))))
 
-(def- stub-c-bench () -> str
-  (cat
-    "static int64_t stub_compile(const char* kind, const void* vm, const void* sp, int32_t slen, void* gm, int64_t gcap) {\n"
-    "  if (!vm || !sp || slen <= 0) return -1;\n"
-    "  if (!gm) {\n"
-    "    if (is_fault(\"compile_sz_bad\")) return -6;\n"
-    "    return 1024 + (int64_t)slen;\n"
-    "  }\n"
-    "  if (((uintptr_t)gm % 64) != 0 || gcap < 1024 + slen) return -7;\n"
-    "  maybe_delay();\n"
-    "  char buf[64]; snprintf(buf, sizeof(buf), \"compile:%s:%d\", kind, slen); log_ev(buf);\n"
-    "  if (is_fault(\"compile_used_mismatch\")) return gcap - 1;\n"
-    "  ((int32_t*)gm)[0] = slen;\n"
-    "  return gcap;\n"
-    "}\n"
-    "int64_t alien_fsm_compile_json_schema(void* vm, void* sp, int32_t l, int32_t fl, void* gm, int64_t gc) {\n"
-    "  (void)fl; return stub_compile(\"json\", vm, sp, l, gm, gc);\n"
-    "}\n"
-    "int64_t alien_fsm_compile_regex(void* vm, void* sp, int32_t l, int32_t fl, void* gm, int64_t gc) {\n"
-    "  (void)fl; return stub_compile(\"regex\", vm, sp, l, gm, gc);\n"
-    "}\n"
-    "int64_t alien_fsm_compile_ebnf(void* vm, void* sp, int32_t l, int32_t fl, void* gm, int64_t gc) {\n"
-    "  (void)fl; return stub_compile(\"ebnf\", vm, sp, l, gm, gc);\n"
-    "}\n"
-    "int32_t alien_fsm_matcher_init(void* mm, int64_t msz, void* vm, void* gm, int64_t gsz, int32_t d) {\n"
-    "  log_ev(\"matcher_init\");\n"
-    "  if (is_fault(\"matcher_init_fail\")) return -8;\n"
-    "  if (!mm || ((uintptr_t)mm % 64) != 0 || msz < 2048 || !vm || !gm || gsz <= 0 || d != 128) return -9;\n"
-    "  return 0;\n"
-    "}\n"
-    "int32_t alien_fsm_matcher_reset(void* mm) { return mm ? 0 : -1; }\n"
-    "int32_t alien_fsm_fill_bitmask(void* mm, void* out, int32_t w64) {\n"
-    "  if (!mm || !out || w64 <= 0) return -1;\n"
-    "  ((uint64_t*)out)[0] = 1ULL; return 0;\n"
-    "}\n"
-    "int32_t alien_fsm_accept_token(void* mm, int32_t tok) { return (mm && tok >= 0) ? 0 : -1; }\n"
-    "int32_t alien_fsm_rollback(void* mm, int32_t k) { return (mm && k >= 0) ? 0 : -1; }\n"
-    "static int g_a_cnt = 0, g_c_cnt = 0;\n"
-    "int32_t run_native_bench_alien(void* mm, int32_t w64, const int32_t* tr, int32_t tlen, int32_t n_rounds,\n"
-    "                               const int32_t* p64, const int32_t* d64, const int32_t* p128, const int32_t* d128,\n"
-    "                               struct NativeBenchResult* out) {\n"
-    "  log_ev(\"bench:A\");\n"
-    "  if (is_fault(\"alien_bench_fail\")) return -10;\n"
-    "  if (!mm || !tr || tlen <= 0 || !check_rounds(n_rounds) || !p64 || !d64 || !p128 || !d128 || !out) return -11;\n"
-    "  if (g_vocab_size > 0 && w64 != (g_vocab_size + 63) / 64) return -14;\n"
-    "  if (!check_trees(p64, d64, p128, d128, tr[0])) return -12;\n"
-    "  if (!check_poison96(out)) return -77;\n"
-    "  int pass = (g_a_cnt++ & 1);\n"
-    "  if (!is_fault(\"skip_poison_write\")) out->fill_p50_us = pass ? 0.14 : 0.10;\n"
-    "  out->fill_p95_us = pass ? 0.15 : 0.16;\n"
-    "  out->fill_p99_us = pass ? 0.17 : 0.19;\n"
-    "  out->step_p50_us = pass ? 0.22 : 0.18;\n"
-    "  out->step_p95_us = 0.25;\n"
-    "  out->step_p99_us = pass ? 0.30 : 0.28;\n"
-    "  out->tree64_leg_us = pass ? 1.10 : 0.90;\n"
-    "  out->tree64_mask_us = 4.20;\n"
-    "  out->tree128_leg_us = 1.50;\n"
-    "  out->cache_hits = 1000 + tlen;\n"
-    "  if (!is_fault(\"skip_cache_misses_write\")) out->cache_misses = 42;\n"
-    "  if (!is_fault(\"skip_checksum_write\")) out->checksum = 0xDEADBEEFCAFEBABEULL ^ (uint64_t)w64 ^ (uint64_t)tlen;\n"
-    "  if (is_fault(\"nan_metric\")) out->fill_p50_us = NAN;\n"
-    "  if (is_fault(\"neg_metric\")) out->step_p50_us = -0.5;\n"
-    "  return 0;\n"
-    "}\n"
-    "int32_t run_native_bench_cpp(void* vm, void* gm, int32_t w64, const int32_t* tr, int32_t tlen, int32_t n_rounds,\n"
-    "                             const int32_t* p64, const int32_t* d64, const int32_t* p128, const int32_t* d128,\n"
-    "                             struct NativeBenchResult* out) {\n"
-    "  log_ev(\"bench:C\");\n"
-    "  if (is_fault(\"cpp_bench_fail\")) return -20;\n"
-    "  if (!vm || !gm || !tr || tlen <= 0 || !check_rounds(n_rounds) || !p64 || !d64 || !p128 || !d128 || !out) return -21;\n"
-    "  if (g_vocab_size > 0 && w64 != (g_vocab_size + 63) / 64) return -24;\n"
-    "  if (!check_trees(p64, d64, p128, d128, tr[0])) return -22;\n"
-    "  if (!check_poison96(out)) return -77;\n"
-    "  int pass = (g_c_cnt++ & 1);\n"
-    "  out->fill_p50_us = 0.08;\n"
-    "  out->fill_p95_us = 0.11;\n"
-    "  out->fill_p99_us = 0.13;\n"
-    "  out->step_p50_us = 0.12;\n"
-    "  out->step_p95_us = 0.14;\n"
-    "  out->step_p99_us = 0.16;\n"
-    "  out->tree64_leg_us = 0.72;\n"
-    "  out->tree64_mask_us = 2.48;\n"
-    "  out->tree128_leg_us = 1.07;\n"
-    "  out->cache_hits = 1000 + tlen;\n"
-    "  out->cache_misses = 42;\n"
-    "  if (!is_fault(\"skip_checksum_write\")) {\n"
-    "    uint64_t cs = 0xDEADBEEFCAFEBABEULL ^ (uint64_t)w64 ^ (uint64_t)tlen;\n"
-    "    if (is_fault(\"checksum_mismatch\")) cs ^= 1ULL;\n"
-    "    if (is_fault(\"checksum_mismatch_hi\")) cs ^= (1ULL << 32);\n"
-    "    if (is_fault(\"checksum_mismatch_pair2\") && pass == 1) cs ^= 1ULL;\n"
-    "    out->checksum = cs;\n"
-    "  }\n"
-    "  return 0;\n"
-    "}\n"))
-
-(def- stub-c-src () -> str
-  (cat (stub-c-head) (stub-c-bench)))
+;; Compiles the stand-in and links it as the shared library so-path.
+(def- build-stub! ((repo str) (alien str) (alien-run str) (lib-d str) (so-path str)) -> str !exec
+  (let ((dir (core/join-path-clean repo "tests/ml/w68_pure_drivers")))
+    (tool! (append (list "cc" "-shared" "-o" so-path)
+                   (s/split-lines
+                     (s/trim (tool! (append (list alien-run "--lib-dir" lib-d (cat dir "/build_als.aln") alien
+                                                  (cat dir "/fsm_bench_stub.als") (cat so-path ".o"))
+                                            (alien-names (stub-exports))))))))))
 
 ;; Hermetic mock rival worker checking multi-chunk stdin, -B flag, exact n_rounds, live --cleanup-self,
 ;; Sol M1 fail-closed custom-worker responses, & deterministic outputs.
@@ -517,7 +364,7 @@
     ;; Verify exact ABBA ordering (5x A,C,C,A)
     (let ((ltxt (read-file log1)))
       (chk (fx= (count-substr-go ltxt "bench:A\nbench:C\nbench:C\nbench:A\n" 0 0) 5)
-           (cat "1a exact 5x interleaved ABBA (A,C,C,A) order in C stub log, got:\n" ltxt))
+           (cat "1a exact 5x interleaved ABBA (A,C,C,A) order in stub log, got:\n" ltxt))
       (chk (fx= (count-substr-go ltxt "compile:json:" 0 0) 3) "1a 3 json compiles")
       (chk (fx= (count-substr-go ltxt "compile:regex:" 0 0) 1) "1a 1 regex compile")
       (chk (fx= (count-substr-go ltxt "compile:ebnf:" 0 0) 1) "1a 1 ebnf compile"))
@@ -1704,6 +1551,7 @@
          (py-bin (toolcaps-py-bin tools))
          (alien (core/join-path-clean repo "build/alien"))
          (alien-run (core/join-path-clean repo "build/alien-run"))
+         (target (ch/host-target))
          (lib-d (core/join-path-clean repo "lib"))
          (fsm-d (core/join-path-clean repo "bench/ml/fsm"))
          (t-d (core/join-path-clean repo "tests/ml/fsm"))
@@ -1712,19 +1560,18 @@
          (ffi-o (cat tmp "/ffi.o"))
          (helper-bin (cat tmp "/bench_all_ffi"))
          (elf-bin (cat tmp "/bench_all_elf"))
-         (stub-c (cat tmp "/stub_fsm_bench.c"))
          (so-path (cat tmp "/libcpp_ref_bench.so"))
          (mock-wk (cat tmp "/mock_rival_worker.py"))
          (fake-riv (cat tmp "/fake_rivals"))
          (py-path (core/join-path-clean fsm-d "bench_all.py")))
     ;; Pure tool-free Group 0 checks (only build/alien needed): strict compiles, <=190 LOC, & 20k/40k pure parity
-    (tool! (list alien "--strict-types" "--caps" "none" "-O2" "--verify-ir"
+    (tool! (list alien "--target" target "--strict-types" "--caps" "none" "-O2" "--verify-ir"
                  "--lib-dir" lib-d "--lib-dir" fsm-d
                  "--file" (core/join-path-clean fsm-d "bench_all_core.aln") "--out-obj" core-o))
-    (tool! (list alien "--strict-types" "--caps" "none" "-O2" "--verify-ir"
+    (tool! (list alien "--target" target "--strict-types" "--caps" "none" "-O2" "--verify-ir"
                  "--lib-dir" lib-d "--lib-dir" fsm-d "--lib-dir" t-d
                  "--file" (core/join-path-clean t-d "bench_all_core_checks.aln") "--out-obj" chk-o))
-    (tool! (list alien "--strict-types" "--caps" "ffi,io" "-O2" "--verify-ir"
+    (tool! (list alien "--target" target "--strict-types" "--caps" "ffi,io" "-O2" "--verify-ir"
                  "--lib-dir" lib-d "--lib-dir" fsm-d
                  "--file" (core/join-path-clean fsm-d "bench_all_ffi.aln") "--out-obj" ffi-o))
     (tool! (list alien "--strict-types" "-O2" "--verify-ir"
@@ -1761,9 +1608,8 @@
               (chk (or had-pycache (equal (fd-fstatat -100 (core/join-path-clean fsm-d "__pycache__") 1) -2))
                    "Group 0: py_compile must NEVER create bench/ml/fsm/__pycache__"))
             (print "[PASS] Group 0: preflight, strict builds, isolated py_compile (<=190 LOC, 0 __pycache__), & linear-time 20k/40k selection")
-            ;; Build tiny C stub .so, mock rival worker, and fake rival Python modules inside test private temp dir
-            (write-file stub-c (stub-c-src))
-            (tool! (list "cc" "-O2" "-shared" "-fPIC" stub-c "-lm" "-o" so-path))
+            ;; Build the stand-in library, mock rival worker, and fake rival Python modules inside test private temp dir
+            (build-stub! repo alien alien-run lib-d so-path)
             (write-file mock-wk (mock-worker-py-src))
             (write-fake-rivals! fake-riv)
             (let* ((ctx (make-ctx repo tmp so-path helper-bin elf-bin tools mock-wk fake-riv

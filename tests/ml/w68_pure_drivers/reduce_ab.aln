@@ -1,0 +1,196 @@
+;;; A/B speed gate of the runtime's max reductions, elementwise max/min and row maximum against the kernels of reduce_ref.als, for
+;;; tests/ml/cpu/m11_bug_swarm_neon2_r42_test.aln. Both run in turn on the same data, each result has to be the same to the bit,
+;;; and the best time of the runtime may be at most a limit times the best time of the reference.
+;;;
+;;;   reduce_ab TAG SKIP    TAG names the build of the runtime, SKIP is 1 to report slow kernels without failing
+;;;
+;;; The limits, 1.30 to 1.45, are relative to plain C loops that the compiler under test vectorized, so they depend on compiler and
+;;; instruction set. The reference here is the same AVX2 code for each build. The factors say how much faster it is than those C
+;;; loops, measured side by side on an AMD EPYC 9D25 and rounded down: there, limit times factor allows a kernel no more time than
+;;; the C loops did. On other CPUs it can be somewhat more. The factor 0.97 of the 24 columns is lower than the 1.40 measured there,
+;;; because the reference is slower on an EPYC 9D64, where 1.40 allowed up to 1.5 times the time of the C loops.
+;;;
+;;; Without AVX2 and FMA, or with ALIEN_NO_AVX2 in the environment, the reference is the scalar code of reduce_scalar.als, which
+;;; has factors of its own. They hold the same times, except that the float reduction of Clang's AVX build may take 2.5 times as long.
+
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memset "memset" ((p c-ptr) (byte i32) (n u64)) -> c-ptr)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+(extern-c ref-init "ref_init" ((off i64)) -> void)
+(extern-c ref-has-avx2 "ref_has_avx2" () -> i64)
+(extern-c ref-has-avx512 "ref_has_avx512" () -> i64)
+(extern-c fill-f64 "fill_f64" ((x c-ptr) (n i64) (kind i64)) -> void)
+(extern-c fill-f32 "fill_f32" ((x c-ptr) (n i64) (kind i64)) -> void)
+(extern-c ref-reduce-f64 "ref_reduce_f64" ((d c-ptr) (x c-ptr) (rows i64) (n i64)) -> void)
+(extern-c ref-reduce-f32 "ref_reduce_f32" ((d c-ptr) (x c-ptr) (rows i64) (n i64)) -> void)
+(extern-c ref-maxmin-f64 "ref_maxmin_f64" ((is-max i64) (a c-ptr) (b c-ptr) (step i64) (o c-ptr) (n i64)) -> void)
+(extern-c ref-rowmax-sum "ref_rowmax_sum" ((x c-ptr) (rows i64) (n i64) (has-nan c-ptr)) -> f32)
+
+;; The runtime's static functions, under the names that the build gives them. The first parameter of rt_ew_maxmin_f64 is a bool, 0 or 1.
+(extern-c rt-reduce-f64 "c_rt_reduce_max_inner_f64" ((d c-ptr) (x c-ptr) (rows i64) (n i64)) -> void)
+(extern-c rt-reduce-f32 "c_rt_reduce_max_inner_f32" ((d c-ptr) (x c-ptr) (rows i64) (n i64)) -> void)
+(extern-c rt-maxmin-f64 "c_rt_ew_maxmin_f64" ((is-max u32) (a c-ptr) (b c-ptr) (step-a i64) (step-b i64) (o c-ptr) (n i64)) -> void)
+(extern-c rt-rowmax-last "runtime_rowmax_last" ((x c-ptr) (rows i64) (n i64) (has-nan c-ptr)) -> f32)
+
+;; One measurement: kernel op on rows x n values, filled as kind says, with a limit and its factors.
+(struct Row (name str) (op sym) (rows i64) (n i64) (kind i64) (limit f64) (factors (list f64)))
+
+;; What a row works on: operands, the outputs of the reference and the runtime, their size, and one flag byte for each.
+(struct Blocks (x int) (y int) (out-ref int) (out-rt int) (size i64) (nan-ref int) (nan-rt int))
+
+;; Factors of the measurements that share them. The columns are the builds with AVX-512 by GCC and by Clang, with AVX2, with AVX,
+;; with SSE2 (or by Clang without __SSE2__), and by GCC without __SSE2__, and last any build against the scalar reference.
+(def- factors-64 () -> (list f64) '(2.60 0.79 1.65 2.50 2.32 2.61 0.21))
+(def- factors-4k () -> (list f64) '(2.27 0.63 1.38 2.04 2.16 2.78 0.21))
+(def- factors-64k () -> (list f64) '(2.20 0.83 1.35 2.03 2.12 2.73 0.21))
+
+;; Every measurement, in order. The generator runs on from one to the next.
+(def- rows () -> (list Row)
+  (list
+    (make-Row "f64 1x262144x24" 'f64 262144 24 0 1.30 '(2.23 0.97 1.63 2.19 2.19 2.30 0.22))
+    (make-Row "f32 1x262144x48" 'f32 262144 48 0 1.30 '(4.44 0.77 0.79 1.00 2.70 4.40 0.14))
+    (make-Row "f64 1x262144x17" 'f64 262144 17 0 1.30 '(1.19 1.06 1.11 1.17 1.17 1.17 0.22))
+    (make-Row "f64 1x262144x5" 'f64 262144 5 0 1.30 '(0.37 0.43 0.37 0.37 0.38 0.38 0.23))
+    (make-Row "f64 1x8192x64 clean" 'f64 8192 64 0 1.30 (factors-64))
+    (make-Row "f64 1x8192x64 -inf1%" 'f64 8192 64 5 1.30 (factors-64))
+    (make-Row "f64 1x8192x64 -inf50%" 'f64 8192 64 2 1.30 (factors-64))
+    (make-Row "f64 1x8192x64 zeros" 'f64 8192 64 3 1.30 (factors-64))
+    (make-Row "ew max vv 4096 clean" 'max 1 4096 0 1.35 (factors-4k))
+    (make-Row "ew max vv 4096 -inf1%" 'max 1 4096 5 1.35 (factors-4k))
+    (make-Row "ew max vv 4096 -inf50%" 'max 1 4096 2 1.45 (factors-4k))
+    (make-Row "ew max vv 4096 -infblk" 'max 1 4096 4 1.45 (factors-4k))
+    (make-Row "ew max vv 4096 zeros" 'max 1 4096 3 1.45 (factors-4k))
+    (make-Row "ew min vs 4096 -inf50%" 'min 1 4096 2 1.35 '(3.04 1.39 1.39 1.38 1.54 1.93 0.19))
+    (make-Row "ew max vv 65536 -inf1%" 'max 1 65536 5 1.30 (factors-64k))
+    (make-Row "ew max vv 65536 zeros" 'max 1 65536 3 1.30 (factors-64k))
+    (make-Row "rowmax 4096x12" 'rowmax 4096 12 0 1.30 '(0.65 1.19 1.38 1.39 1.49 1.39 0.23))
+    (make-Row "rowmax 4096x24" 'rowmax 4096 24 0 1.30 '(0.61 1.01 2.22 2.20 2.24 2.23 0.16))
+    (make-Row "rowmax 4096x32" 'rowmax 4096 32 0 1.30 '(0.49 0.74 2.44 2.43 2.49 2.47 0.15))
+    (make-Row "rowmax 4096x48" 'rowmax 4096 48 0 1.30 '(0.43 0.67 2.72 2.75 2.89 2.89 0.18))))
+
+;; Column of the factors for a build tag such as "gcc-native" or "clang-avx2".
+(def- build-column ((tag str)) -> i64 !ffi
+  (let ((clang (s/starts-with tag "clang")))
+    (cond
+      ((fx= (ref-has-avx2) 0) 6)
+      ((and (s/ends-with tag "-native") (fx= (ref-has-avx512) 1)) (if clang 1 0))
+      ((or (s/ends-with tag "-native") (s/ends-with tag "-avx2")) 2)
+      ((s/ends-with tag "-noavx2") 3)
+      ((or clang (s/ends-with tag "-sse2")) 4)
+      ((s/ends-with tag "-portable") 5)
+      (t (error (cat "unknown build " tag))))))
+
+;; n bytes that all have the value byte. A failed allocation is an error.
+(def- block ((n i64) (byte i64)) -> int !ffi
+  (let ((p (c-malloc n)))
+    (if (= p 0) (error (cat "no memory for " (str n) " bytes"))
+      (progn (c-memset p byte n) p))))
+
+;; Operands and outputs of one row, each in a block of exactly its size. The outputs of the two sides start with different bytes,
+;; 0x5a and 0xa5, so one that a kernel does not write shows.
+(def- make-blocks! ((r Row)) -> Blocks !ffi
+  (let* ((op (Row-op r)) (count (fx* (Row-rows r) (Row-n r))) (wide (if (or (eq op 'f32) (eq op 'rowmax)) 4 8))
+         (pair (or (eq op 'max) (eq op 'min))) (x (block (fx* wide count) 0)) (y (block (if pair (fx* wide count) 1) 0))
+         (size (fx* wide (Row-n r))))
+    (if (fx= wide 4) (fill-f32 x count (Row-kind r)) (fill-f64 x count (Row-kind r)))
+    (if pair (fill-f64 y count (Row-kind r)) nil)
+    (make-Blocks x y (block size 90) (block size 165) size (block 1 90) (block 1 165))))
+
+;; Releases the blocks of d.
+(def- free-blocks! ((d Blocks)) -> nil !ffi
+  (c-free (Blocks-x d)) (c-free (Blocks-y d)) (c-free (Blocks-out-ref d)) (c-free (Blocks-out-rt d))
+  (c-free (Blocks-nan-ref d)) (c-free (Blocks-nan-rt d))
+  nil)
+
+;; Runs the kernel of row r once, from the reference or the runtime.
+(def- run-kernel! ((r Row) (d Blocks) (ref bool)) -> nil !ffi
+  (let ((op (Row-op r)) (rows (Row-rows r)) (n (Row-n r)) (x (Blocks-x d)) (y (Blocks-y d)))
+    (cond
+      ((eq op 'f64) (if ref (ref-reduce-f64 (Blocks-out-ref d) x rows n) (rt-reduce-f64 (Blocks-out-rt d) x rows n)))
+      ((eq op 'f32) (if ref (ref-reduce-f32 (Blocks-out-ref d) x rows n) (rt-reduce-f32 (Blocks-out-rt d) x rows n)))
+      ((eq op 'rowmax) (if ref (ref-rowmax-sum x rows n (Blocks-nan-ref d)) (rt-rowmax-last x rows n (Blocks-nan-rt d))))
+      ((eq op 'max) (if ref (ref-maxmin-f64 1 x y 1 (Blocks-out-ref d) n) (rt-maxmin-f64 1 x y 1 1 (Blocks-out-rt d) n)))
+      (t (if ref (ref-maxmin-f64 0 x y 0 (Blocks-out-ref d) n) (rt-maxmin-f64 0 x y 1 0 (Blocks-out-rt d) n))))
+    nil))
+
+;; True when both give the same bits for the maximum and the same NaN flag of rows i to 15.
+(def- same-rowmax? ((r Row) (d Blocks) (i i64)) -> bool !ffi
+  (if (fx= i 16) t
+    (let* ((x (+ (Blocks-x d) (* 4 (* i (Row-n r))))) (a (ref-rowmax-sum x 1 (Row-n r) (Blocks-nan-ref d)))
+           (b (rt-rowmax-last x 1 (Row-n r) (Blocks-nan-rt d))))
+      (and (fx= (f64->f32-bits a) (f64->f32-bits b)) (fx= (ffi-read-u8 (Blocks-nan-ref d) 0) (ffi-read-u8 (Blocks-nan-rt d) 0))
+           (same-rowmax? r d (fx+ i 1))))))
+
+;; True when the reference and the runtime agree on row r to the bit.
+(def- same-result? ((r Row) (d Blocks)) -> bool !ffi
+  (if (eq (Row-op r) 'rowmax) (same-rowmax? r d 0)
+    (progn
+      (run-kernel! r d t)
+      (run-kernel! r d nil)
+      (fx= (c-memcmp (Blocks-out-ref d) (Blocks-out-rt d) (Blocks-size d)) 0))))
+
+;; Runs of the kernel in one timing, and timings of each side. The short kernels get more of them, so that their measurements outlast
+;; a disturbance by another process.
+(def- repeats ((r Row)) -> i64
+  (let ((op (Row-op r)) (count (fx* (Row-rows r) (Row-n r))))
+    (cond ((eq op 'rowmax) 6) ((eq op 'f32) (if (fx> count 2000000) 2 8)) ((eq op 'f64) (if (fx> count 1000000) 2 8))
+          ((fx> count 10000) 16) (t 120))))
+(def- rounds ((r Row)) -> i64 (if (or (eq (Row-op r) 'f32) (eq (Row-op r) 'f64)) 9 101))
+
+;; Nanoseconds of one run, over reps runs.
+(def- time-kernel! ((r Row) (d Blocks) (ref bool) (reps i64)) -> f64 (!io !ffi)
+  (let ((start (sys-time-ns)))
+    (repeat-kernel! r d ref reps)
+    (f64/ (f64 (fx- (sys-time-ns) start)) (f64 reps))))
+(def- repeat-kernel! ((r Row) (d Blocks) (ref bool) (left i64)) -> nil !ffi
+  (if (fx= left 0) nil (progn (run-kernel! r d ref) (repeat-kernel! r d ref (fx- left 1)))))
+
+;; The smaller of two times.
+(def- least ((a f64) (b f64)) -> f64 (if (f64< b a) b a))
+
+;; Best times of the reference and the runtime over the rounds from round on. They take turns at going first.
+(def- best-times! ((r Row) (d Blocks) (round i64) (ref f64) (rt f64)) -> (pair f64 f64) (!io !ffi)
+  (if (fx= round (rounds r)) (cons ref rt)
+    (let* ((even (fx= (fxmod round 2) 0)) (reps (repeats r))
+           (t1 (time-kernel! r d even reps)) (t2 (time-kernel! r d (not even) reps)))
+      (best-times! r d (fx+ round 1) (least ref (if even t1 t2)) (least rt (if even t2 t1))))))
+
+;; A number of hundredths with two decimals.
+(def- fixed2 ((x f64)) -> str
+  (let* ((n (f64->int (f64+ (f64* x 100.0) 0.5))) (part (fxmod n 100)))
+    (cat (str (fx/ n 100)) (if (fx< part 10) ".0" ".") (str part))))
+
+;; Checks and times row r, prints the times, and returns the number of failures. A row that is too slow gets another try in new
+;; blocks while tries are left, with the same limit, so a slower kernel fails again. The second try is for the arrays of 10 MiB and
+;; more: they share the memory bandwidth with other processes, which slows the runtime down more than the reference.
+(def- measure! ((r Row) (tag str) (column i64) (skip bool) (tries i64)) -> i64 (!io !ffi)
+  (let* ((d (make-blocks! r)) (same (same-result? r d)) (best (best-times! r d 0 1e18 1e18))
+         (ratio (f64/ (cdr best) (if (f64< (car best) 1.0) 1.0 (car best)))) (limit (f64* (Row-limit r) (nth column (Row-factors r))))
+         (slow (and (not skip) (not (or (f64< ratio limit) (f64= ratio limit))))) (label (cat tag " " (Row-name r))))
+    (free-blocks! d)
+    (print (cat "[AB-PERF] " label ": base=" (fixed2 (f64/ (car best) 1000.0)) "us cand=" (fixed2 (f64/ (cdr best) 1000.0))
+                "us ratio=" (fixed2 ratio) "x (lim=" (fixed2 limit) "x)"))
+    (if same nil (print-err (cat "MISMATCH " (Row-name r))))
+    (cond
+      ((not same) (if slow 2 1))
+      ((and slow (fx> tries 1)) (measure! r tag column skip (fx- tries 1)))
+      (slow (print-err (cat "FAIL [AB-PERF] " label ": " (fixed2 ratio) "x > " (fixed2 limit) "x")) 1)
+      (t 0))))
+
+;; Number of failures over the rows rs.
+(def- measure-all! ((rs (list Row)) (tag str) (column i64) (skip bool) (fails i64)) -> i64 (!io !ffi)
+  (if (null rs) fails
+    (measure-all! (cdr rs) tag column skip (fx+ fails (measure! (car rs) tag column skip 2)))))
+
+;; Exit status 0 when every row passes, else 1.
+(def main () -> i64 (!io !ffi)
+  (let* ((args (sys-argv))
+         (tag (nth 1 args))
+         (skip (equal (nth 2 args) "1")))
+    (ref-init (c-getenv "ALIEN_NO_AVX2"))
+    (if (fx= (measure-all! (rows) tag (build-column tag) skip 0) 0) 0 1)))
