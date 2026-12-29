@@ -1873,6 +1873,22 @@
         ((= n 0) (at (car xs) 1))
         (t (nth-shown (cdr xs) name (- n 1)))))
 
+;; Exact valid/invalid edges of the MoE router shape: experts 1..128 and top-k 1..8.
+;; Each side pins its guard so a one-step looser or stricter limit fails loudly.
+(def- case-moe-router-bounds (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/moe-router-bounds")) (st (mock path nil))
+         (lg128 (add! path (c/DT-F32) 128)) (lg16 (add! path (c/DT-F32) 16)) (lg8 (add! path (c/DT-F32) 8))
+         (code "ERR_INVALID_ARG") (msg "invalid MoE router dimensions"))
+    (progn
+      (expect-ok! path "router experts 128" (run st "MOE_ROUTER_TOPK" (list lg128 1 128 1)))
+      (expect-err! path "router experts 129" (run st "MOE_ROUTER_TOPK" (list lg128 1 129 1)) code msg)
+      (expect-ok! path "router topk-le-experts" (run st "MOE_ROUTER_TOPK" (list lg16 4 4 4)))
+      (expect-err! path "router topk-gt-experts" (run st "MOE_ROUTER_TOPK" (list lg16 4 4 5)) code msg)
+      (expect-ok! path "router topk 8" (run st "MOE_ROUTER_TOPK" (list lg128 1 128 8)))
+      (expect-err! path "router topk 9" (run st "MOE_ROUTER_TOPK" (list lg128 1 128 9)) code msg)
+      (expect-ok! path "router topk 1" (run st "MOE_ROUTER_TOPK" (list lg8 2 4 1)))
+      (expect-err! path "router topk 0" (run st "MOE_ROUTER_TOPK" (list lg8 2 4 0)) code msg))))
+
 ;; Runs every case with its databases in dir.
 (def- run-all (dir) -> i64 (!io !fs !fs-ro !exec !try !dyn)
   (progn
@@ -1882,6 +1898,7 @@
     (case-dstc dir)
     (case-q3 dir)
     (case-moe dir)
+    (case-moe-router-bounds dir)
     (case-moe-ep dir)
     (case-ep8 dir)
     (case-extra dir)

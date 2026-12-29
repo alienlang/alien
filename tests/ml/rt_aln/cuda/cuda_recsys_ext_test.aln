@@ -1133,7 +1133,13 @@
     (same "colred switch" (x/colred-kernel-tag "cuda_op_reduce_sum_f32" 7 64 1 1 0 sha nil) 0)
     (chk "colred route" (x/colred-route-p tag 1 64 256 4 1 1 64 4096 8192))
     (chk "colred short axis" (not (x/colred-route-p tag 1 4 256 4 1 1 64 4096 8192)))
-    (same "colred scratch" (code-of (x/colred-sum-plan tag 4096 8192 0 1 16648 64)) "ERR_OOM") (chk "colred outer" (null (x/colred-geom 65536 8 8)))))
+    (same "colred scratch" (code-of (x/colred-sum-plan tag 4096 8192 0 1 16648 64)) "ERR_OOM") (chk "colred outer" (null (x/colred-geom 65536 8 8)))
+    (chk "colred outer zero" (null (x/colred-geom 0 8 8)))
+    (chk "colred outer one" (not (null (x/colred-geom 1 8 8))))
+    (chk "colred route outer zero" (not (x/colred-route-p tag 0 64 256 4 1 1 64 4096 8192)))
+    (chk "colred route outer one" (x/colred-route-p tag 1 64 256 4 1 1 64 4096 8192))
+    (chk "colred alen eight" (x/colred-route-p tag 1 8 256 4 1 1 64 4096 8192))
+    (chk "colred alen seven" (not (x/colred-route-p tag 1 7 256 4 1 1 64 4096 8192)))))
 
 ;; Fails unless every name is an entry of the module.
 (def- entries-exist ((sigs map) (key str) (ns list)) -> bool
