@@ -7,7 +7,8 @@
 ;;;     tests, and Node host/playground/Wasm scripts except the two E2E suites. Some start servers while other
 ;;;     workers compile. Their limits on that are seconds long, or hold for the fastest of several tries.
 ;;;   - pure: the default and 64 KiB nursery variants run from shared binaries, one process per check.
-;;;   - quiet: the built server programs run, -j at a time, without any compiler or CPU-heavy pure tests beside them.
+;;;   - quiet: the built server programs run, twice -j at a time but at most 16, and one at a time with -j 1, without any
+;;;     compiler or CPU-heavy pure tests beside them. They wait for clocks and sockets nearly all the time.
 ;;;   - alone: the suites of alone-suites run one at a time, with nothing beside them. E2E suites start prebuilt servers.
 ;;; Set NODE_BIN to an absolute path to select a different Node.js executable.
 
@@ -685,7 +686,7 @@
          (jobs (append (limit-builds builds (compiler-env workers)) (gather-pool suites root dir nil)))
          (pool (run-phase "pool" workers jobs (map)))
          (pure (run-phase "pure" workers (run-jobs suites 'pure timeout root dir pool) pool))
-         (quiet (run-phase "quiet" workers (run-jobs suites 'quiet timeout root dir pure) pure)))
+         (quiet (run-phase "quiet" (cond ((fx= workers 1) 1) ((fx> workers 8) 16) (t (fx* 2 workers))) (run-jobs suites 'quiet timeout root dir pure) pure)))
     (run-phase "alone" 1 (run-jobs suites 'alone timeout root dir quiet) quiet)))
 
 ;; Stdout and stderr of a command.
