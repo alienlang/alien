@@ -1,0 +1,94 @@
+;;; tests/web/web_rules_mods/ws.aln -- web_rules WebSocket masks, URLs, retry statuses and reservations helper for tests/web/pure/web_rules_test.aln.
+
+(module web_rules_mods.ws
+  (export masks test-long-lengths test-urls all-statuses test-reservation)
+
+  (import result :as res)
+  (import web.ws :as ws)
+  (import web.webhook_core :as wh)
+  (import web.client_core :as cc)
+  (import web_rules_mods.common :only (check fill))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. WebSocket masks
+  ;; ---------------------------------------------------------------------------
+
+  ;; s with byte i changed by byte i modulo 4 of the key.
+  (def- masked ((s str) (key str) (i i64) (sb !strbuf)) -> str
+    (if (fx= i (len s)) (strbuf-to-str sb)
+      (masked s key (fx+ i 1) (strbuf-push-byte! sb (fxxor (byte s i) (byte key (fxmod i 4)))))))
+
+  ;; Client frames of ns bytes: the length in 1, 3 or 9 bytes, then the key and the masked bytes, and back. A server frame
+  ;; has no key, and each side refuses what only the other one may send.
+  (def masks ((ns (list i64))) -> bool
+    (or (null ns)
+        (let* ((n (car ns)) (key (cat (bytes-byte 1) (bytes-byte 34) (bytes-byte 200) (bytes-byte 255))) (s (fill n 90))
+               (b1 (bytes-byte 130))
+               (size (cond ((fx< n 126) (bytes-byte (fx+ 128 n)))
+                       ((fx< n 65536) (cat (bytes-byte 254) (bytes-byte (fx/ n 256)) (bytes-byte (fxmod n 256))))
+                           (t (cat (bytes-byte 255) (fill 4 0) (bytes-byte 0) (bytes-byte (fx/ n 65536))
+                                   (bytes-byte (fxmod (fx/ n 256) 256)) (bytes-byte (fxmod n 256))))))
+               (wire (cat b1 size key (masked s key 0 (strbuf-new (fx+ n 1)))))
+               (is (lambda ((r ws/WsDecodeResult) (total i64)) -> bool
+                     (match r ((ws/WsFrame f used) (and (equal (ws/wsframedata-payload f) s) (fx= used total))) (_ nil))))
+                     (bad (lambda ((r ws/WsDecodeResult)) -> bool (match r ((ws/WsErr c _) (fx= c 1002)) (_ nil))))
+               (plain (ws/ws-encode-frame t 2 s)))
+          (check (cat "a client frame of " (str n) " bytes")
+                 (and (match (ws/ws-encode-masked-frame t 2 key s) ((res/Ok w) (equal w wire)) ((res/Err _) nil))
+                      (is (ws/ws-decode-frame wire t 100000) (len wire)) (bad (ws/ws-decode-server-frame wire 100000))))
+          (check (cat "a server frame of " (str n) " bytes")
+                 (and (is (ws/ws-decode-server-frame plain 100000) (len plain)) (bad (ws/ws-decode-frame plain t 100000))
+                      (fx= (len plain) (fx- (len wire) 4))))
+          (masks (cdr ns)))))
+
+  ;; A client frame that announces more than 4 GiB: both halves of the 64-bit length are read big-endian, and the frame
+  ;; waits for its whole payload unless the limit is smaller.
+  (def test-long-lengths () -> bool
+    (let* ((wire (cat (bytes-byte 130) (bytes-byte 255) (fill 2 0) (bytes-byte 1) (bytes-byte 2) (bytes-byte 0) (bytes-byte 3)
+                      (bytes-byte 4) (bytes-byte 5) "abcd" "xyz"))
+           (n (fx+ (fx* 258 4294967296) 197637)))
+      (check "a client frame of 258 * 2^32 + 197637 bytes"
+             (and (match (ws/ws-decode-frame wire t (fx* n 2)) ((ws/WsNeedMore k) (fx= k (fx+ n 14))) (_ nil))
+                  (match (ws/ws-decode-frame wire t (fx- n 1)) ((ws/WsErr c _) (fx= c 1009)) (_ nil))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Outgoing requests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Addresses that a webhook may have, and others that may not.
+  (def- urls ((xs (list str)) (ok bool)) -> bool
+    (or (null xs)
+        (progn (check (cat "webhook address " (car xs))
+                      (eq (match (wh/webhook-validate-url (wh/webhook-default-ssrf-policy) (car xs)) ((res/Ok _) t)
+                            ((res/Err _) nil)) ok)) (urls (cdr xs) ok))))
+
+  (def test-urls () -> bool
+    (urls (list "https://a.test/" "https://a.test" "https://a-b.test/x?y=1" (cat "https://" (fill 63 97) ".test/")) t)
+    (urls (list "http://a.test/" "http://a.test:443/" "http://a.test:80/" "https://a.test:444/" "https://a.test:0/"
+                "https://-a.test/" "https://a-.test/" "https://a..test/" "https://.test/" "https://a%2etest/"
+                (cat "https://" (fill 64 97) ".test/") "https://u@a.test/"
+                "https://u:p@a.test/" "https://a.test/#f" "https:///x" "https://a_b.test/" "https://a.test./"
+                "ftp://a.test/" "//a.test/" "" "https://[::1/") nil))
+
+  ;; Answers that are tried again: 429, 502, 503 and 504 for a method that may be repeated, while tries are left.
+  (def all-statuses ((p cc/ClientPlan) (st i64)) -> bool
+    (or (fx= st 600)
+        (let ((again (lambda ((m str) (used i64)) -> bool
+                       (match (cc/client-retry-next p m (cc/HopStatus st nil) used 0 60000) ((cc/RetryAfter _) t)
+                         (_ nil)))) (may (not (null (member st (list 429 502 503 504))))))
+          (check (cat "status " (str st) " is tried again")
+            (and (eq (again "GET" 0) may) (eq (again "GET" 1) may) (eq (again "PUT" 0) may) (eq (again "DELETE" 0) may)
+                 (not (again "GET" 2)) (not (again "POST" 0)) (not (again "PATCH" 0))))
+          (all-statuses p (fx+ st 1)))))
+
+  ;; A call takes the bytes that it reserved, no more and no less, and only once.
+  (def test-reservation ((p cc/ClientPlan)) -> bool
+    (let* ((r (cc/gate-reserve (cc/gate-state-new p) 7 100 9000 1000)) (st (cdr r))
+           (takes (lambda ((s cc/GateState) (ref i64) (n i64)) -> bool (car (cc/gate-handoff-call s ref n)))))
+      (check "a reservation" (and (car r) (fx= (cc/gatestate-queued-bytes st) 100)))
+      (check "its call" (and (takes st 7 100) (not (takes st 7 99)) (not (takes st 7 101)) (not (takes st 8 100))
+                             (takes st 8 0)))
+      (check "not twice" (not (takes (cdr (cc/gate-handoff-call st 7 100)) 7 100)))
+      (check "a second reservation under the same number" (not (car (cc/gate-reserve st 7 10 9000 1000))))))
+
+)

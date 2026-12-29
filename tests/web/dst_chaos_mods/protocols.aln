@@ -1,0 +1,24 @@
+;;; tests/web/dst_chaos_mods/protocols.aln -- dst_chaos web.proto session protocol self-check helper for tests/web/server/dst_chaos_test.aln.
+
+(module dst_chaos_mods.protocols
+  (export test-protocols)
+
+  (import acr_session :as sess)
+  (import web.proto :as wp)
+  (import dst_chaos_mods.common :only (chk))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Session protocol descriptors (web.proto)
+  ;; ---------------------------------------------------------------------------
+
+  ;; All built-in protocols are dual-compatible and deadlock-free; mismatched or self-paired roles are rejected.
+  (def test-protocols () -> bool
+    (and (chk "proto-self-check-cap2" (wp/web-protocols-self-check 2))
+         (chk "proto-self-check-cap8" (wp/web-protocols-self-check 8))
+         (chk "proto-client-vs-client-unsafe" (not (wp/web-protocol-safe-p (wp/proto-rpc-unary-client) (wp/proto-rpc-unary-client) 2)))
+         (chk "proto-unary-vs-sstream-unsafe" (not (wp/web-protocol-safe-p (wp/proto-rpc-unary-client) (wp/proto-rpc-sstr-server) 2)))
+         (chk "proto-live-vs-txn-unsafe" (not (wp/web-protocol-safe-p (wp/proto-live-transport) (wp/proto-data-txn-server) 2)))
+         (chk "proto-dual-involution"
+           (sess/protocol-compatible-p (sess/protocol-dual (sess/protocol-dual (wp/proto-rpc-bidi-client))) (wp/proto-rpc-bidi-server)))))
+
+)

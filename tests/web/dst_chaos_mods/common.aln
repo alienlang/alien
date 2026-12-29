@@ -1,0 +1,78 @@
+;;; tests/web/dst_chaos_mods/common.aln -- dst_chaos shared chaos helpers (check, sleep, PRNG, FD count, waits, mailbox drain, report collector) helper for tests/web/server/dst_chaos_test.aln.
+
+(module dst_chaos_mods.common
+  (export chk nap lcg fd-count wait-done wait-downs monitor-accs rand-blob drain-mailbox collect-reports)
+
+  (import acr_net :as net)
+  (import web.tls_split :as tsplit)
+
+  ;; Fail loudly with the violated invariant label.
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " label))))
+
+  ;; Sleep the calling actor for ms milliseconds.
+  (def nap ((ms i64)) -> bool !actors
+    (recv-match ((:after ms) t)))
+
+  ;; Advance a 31-bit LCG (overflow-free on 61-bit fixnums).
+  (def lcg ((s i64)) -> i64
+    (fxand (fx+ (fx* (fxand s 16777215) 1103515245) 12345) 2147483647))
+
+  ;; Number of open file descriptors in this process (/proc/self/fd), or -1 without procfs.
+  (def fd-count () -> i64 !fs-ro
+    (if (null (sys-stat "/proc/self/fd")) -1 (len (sys-readdir "/proc/self/fd"))))
+
+  ;; Wait for n 'done messages (or 'down notices from monitored workers) until the absolute deadline; returns how many arrived.
+  (def wait-done ((n i64) (got i64) (dl-ns i64)) -> i64 (!io !actors)
+    (if (fx>= got n)
+      got
+      (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem 0)
+          got
+          (recv-match
+            ('done (wait-done n (fx+ got 1) dl-ns))
+            ((:after rem) got))))))
+
+  ;; Wait for n DOWN notices (from monitored actors) until the absolute deadline; returns how many are still missing.
+  (def wait-downs ((n i64) (dl-ns i64)) -> i64 (!io !actors)
+    (if (fx<= n 0)
+      0
+      (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem 0)
+          n
+          (recv-match
+            ((list 'down _ _) (wait-downs (fx- n 1) dl-ns))
+            ((:after rem) n))))))
+
+  ;; Monitor every TLS acceptor pid in ps.
+  (def monitor-accs ((ps (list (pid tsplit/TlsAccMsg)))) -> bool !actors
+    (if (null ps) t (progn (monitor (car ps)) (monitor-accs (cdr ps)))))
+
+  ;; Build n LCG-derived random bytes from seed s.
+  (def rand-blob ((s i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (let ((s1 (lcg s)))
+        (rand-blob s1 (fx- n 1) (strbuf-push-byte! sb (fxand (fxshr s1 9) 255))))))
+
+  ;; Drain every pending message (stale DOWNs, late replies) so later sections start with an empty mailbox.
+  (def drain-mailbox () -> bool !actors
+    (recv-match
+      (_ (drain-mailbox))
+      ((:after 0) t)))
+
+  ;; Wait for count 'done/'bad-* reports; returns the number of bad reports seen.
+  (def collect-reports ((n i64) (bad i64) (dl-ns i64)) -> i64 (!io !actors)
+    (if (fx<= n 0)
+      bad
+      (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem 0)
+          (fx+ bad 1000)
+          (recv-match
+            ('done (collect-reports (fx- n 1) bad dl-ns))
+            ('bad-release (collect-reports (fx- n 1) (fx+ bad 1) dl-ns))
+            ('bad-bind (collect-reports (fx- n 1) (fx+ bad 1) dl-ns))
+            ('bad (collect-reports (fx- n 1) (fx+ bad 1) dl-ns))
+            ((:after rem) (fx+ bad 1000)))))))
+
+)

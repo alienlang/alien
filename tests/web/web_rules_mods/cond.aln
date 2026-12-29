@@ -1,0 +1,59 @@
+;;; tests/web/web_rules_mods/cond.aln -- web_rules entity tags, weights and ranges helper for tests/web/pure/web_rules_test.aln.
+
+(module web_rules_mods.cond
+  (export all-tags test-twice all-ranges no-ranges)
+
+  (import web.http_cond :as hc)
+  (import web_rules_mods.common :only (check))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Tags, weights and ranges
+  ;; ---------------------------------------------------------------------------
+
+  ;; Byte b inside an entity tag: visible bytes but no quote, and all from 128 on (RFC 9110 Section 8.8.3).
+  (def all-tags ((b i64)) -> bool
+    (or (fx= b 256)
+        (let ((ok (or (fx= b 33) (and (fx>= b 35) (fx<= b 126)) (fx>= b 128))) (x (bytes-byte b)))
+          (check (cat "tag byte " (str b))
+            (and (eq (not (null (hc/etag-parse (cat "\"a" x "b\"")))) ok)
+                 (eq (not (null (hc/etag-parse (cat "W/\"" x "\"")))) ok)))
+          (all-tags (fx+ b 1)))))
+
+  ;; A coding that is named twice has the lower weight. If-Range needs one strong tag that is the current one.
+  (def test-twice () -> bool
+    (let ((br (lambda ((lines (list str))) -> bool (match (hc/ae-negotiate (hc/ae-parse lines) (list (hc/CodingBr)))
+                                                     ((hc/CodingBr) t) (_ nil))))
+          (may (lambda ((lines (list str))) -> bool (hc/if-range-permits-p lines "\"x\""))))
+      (check "a coding named twice" (and (br (list "br, br;q=0.5")) (not (br (list "br;q=1, br;q=0")))
+                                         (not (br (list "br;q=0, br;q=1"))) (not (br (list "br" "br;q=0")))
+                                         (not (br (list "br;q=0" "br")))))
+      (check "If-Range" (and (may nil) (may (list "\"x\"")) (not (may (list "\"x\"" "\"x\"")))
+                             (not (may (list "W/\"x\""))) (not (may (list "\"y\""))) (not (may (list "x")))
+                             (not (may (list "Thu, 01 Jan 1970 00:00:00 GMT")))
+                             (not (hc/if-range-permits-p (list "W/\"x\"") "W/\"x\""))
+                             (not (hc/if-range-permits-p (list "\"x\"") "W/\"x\""))))))
+
+  ;; What a range must give of total bytes: 0 all of it, -1 nothing that fits, else start * 100 + end + 1.
+  (def- outcome ((hdr str) (total i64)) -> i64
+    (match (hc/range-select hdr total) ((hc/RangeNone) 0) ((hc/RangeNotSatisfiable) -1)
+      ((hc/RangeOk a b) (fx+ (fx* a 100) (fx+ b 1)))))
+
+  ;; bytes=a-b, bytes=a- and bytes=-b for a and b up to 8 of 0 to 7 bytes. k counts them.
+  (def all-ranges ((k i64)) -> bool
+    (or (fx= k 648)
+        (let* ((a (fxmod k 9)) (b (fxmod (fx/ k 9) 9)) (total (fx/ k 81)) (last (fx- total 1)))
+          (check (cat "range " (str a) "-" (str b) " of " (str total))
+            (and (fx= (outcome (cat "bytes=" (str a) "-" (str b)) total)
+                      (cond ((fx> a b) 0) ((fx>= a total) -1) (t (fx+ (fx* a 100) (fx+ (if (fx> b last) last b) 1)))))
+                 (eq (null (hc/range-spec-parse (cat "bytes=" (str a) "-" (str b)))) (fx> a b))
+                 (fx= (outcome (cat "Bytes=" (str a) "-") total) (if (fx>= a total) -1 (fx+ (fx* a 100) total)))
+                 (fx= (outcome (cat "bytes=-" (str b)) total)
+                      (cond ((fx= b 0) -1) ((fx= total 0) 0)
+                        (t (fx+ (fx* 100 (if (fx>= b total) 0 (fx- total b))) total))))))
+          (all-ranges (fx+ k 1)))))
+
+  ;; Fields that are no single range of bytes are as if they were not there.
+  (def no-ranges ((xs (list str))) -> bool
+    (or (null xs) (progn (check (cat "no range: " (car xs)) (fx= (outcome (car xs) 10) 0)) (no-ranges (cdr xs)))))
+
+)

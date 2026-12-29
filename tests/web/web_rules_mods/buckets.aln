@@ -1,0 +1,61 @@
+;;; tests/web/web_rules_mods/buckets.aln -- web_rules token-bucket model and seeded requests helper for tests/web/pure/web_rules_test.aln.
+
+(module web_rules_mods.buckets
+  (export all-buckets)
+
+  (import result :as res)
+  (import web.auth :as auth)
+  (import web_rules_mods.common :only (check))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Token buckets
+  ;; ---------------------------------------------------------------------------
+
+  ;; One bucket of the list model: name, thousandths of tokens, time of the last look. Oldest first.
+  (type Bk (tuple str i64 i64))
+
+  ;; Next state of the generator, 31 bits, and a number in [0, n) from it.
+  (def- next-seed ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+  (def- pick ((s i64) (n i64)) -> i64 (fxmod (fxshr s 9) n))
+
+  ;; Bucket k of xs, or nil, and xs with it replaced by b.
+  (def- find-bk ((xs (list Bk)) (k str)) -> (? Bk)
+    (cond ((null xs) nil) ((equal (at (car xs) 0) k) (car xs)) (t (find-bk (cdr xs) k))))
+
+  (def- set-bk ((xs (list Bk)) (b Bk)) -> (list Bk)
+    (cond ((null xs) (list b)) ((equal (at (car xs) 0) (at b 0)) (cons b (cdr xs)))
+      (t (cons (car xs) (set-bk (cdr xs) b)))))
+
+  ;; n requests: at most 4 tokens, 3 more in a second, room for 3 of 6 names. The first name goes when a fourth comes.
+  ;; Time may step back, which gives nothing, and a request may cost nothing, less than nothing, or more than fits.
+  (def- buckets ((rl auth/RateLimiter) (xs (list Bk)) (now i64) (s i64) (n i64)) -> bool
+    (or (fx= n 0)
+        (let* ((s1 (next-seed s)) (s2 (next-seed s1)) (s3 (next-seed s2)) (k (cat "k" (str (pick s1 6))))
+               (t1 (fx+ now (fx- (pick s2 900) 150))) (cost (fx- (pick s3 7) 1))
+               (old (find-bk xs k)) (prev (if (null old) t1 (at old 2))) (seen (if (fx> t1 prev) t1 prev))
+               (full (if (null old) 4000 (fx+ (at old 1) (fx* 3 (fx- seen prev))))) (have (if (fx> full 4000) 4000 full))
+               (need (fx* 1000 (cond ((fx< cost 0) 0) ((fx> cost 4) 5) (t cost))))
+               (ok (fx>= have need)) (left (if ok (fx- have need) have))
+               (kept (if (and (null old) (fx= (len xs) 3)) (cdr xs) xs)) (ys (set-bk kept (vec k left seen)))
+               (r (auth/rate-limiter-check rl k t1 cost)) (rl1 (auth/ratelimitres-limiter r)))
+          (check (cat "request of " k " for " (str cost) " at " (str t1))
+            (and (eq (auth/ratelimitres-allowed r) ok) (fx= (auth/ratelimitres-remaining r) (fx/ left 1000))
+                 (fx= (auth/ratelimitres-retry-after-ms r) (if ok 0 (fx/ (fx+ (fx- need have) 2) 3)))))
+          (check "the names that are kept" (and (fx= (len (auth/ratelimiter-buckets rl1)) (len ys))
+                                                (all-in ys (auth/ratelimiter-buckets rl1))))
+          (buckets rl1 ys t1 s3 (fx- n 1)))))
+
+  ;; Every bucket of xs is in m with the same tokens and time.
+  (def- all-in ((xs (list Bk)) (m (map str auth/RateBucket))) -> bool
+    (or (null xs)
+        (let ((b (get m (at (car xs) 0)))) (and (not (null b)) (fx= (auth/ratebucket-tokens-milli b) (at (car xs) 1))
+                                                (fx= (auth/ratebucket-last-ms b) (at (car xs) 2)) (all-in (cdr xs) m)))))
+
+  ;; Seeds s .. 1.
+  (def all-buckets ((s i64)) -> bool
+    (or (fx= s 0)
+        (match (auth/rate-limiter-new (auth/make-ratelimitcfg 4 3 3))
+          ((res/Ok rl) (buckets rl nil 5000 (fx* s 7919) 400) (all-buckets (fx- s 1))) ((res/Err e) (error e)))))
+
+)

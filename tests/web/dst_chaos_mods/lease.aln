@@ -1,0 +1,118 @@
+;;; tests/web/dst_chaos_mods/lease.aln -- dst_chaos LeaseAuthority acquire/check/release/TTL/crash/stop storm helper for tests/web/server/dst_chaos_test.aln.
+
+(module dst_chaos_mods.lease
+  (export test-lease-storm)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import web.data :as wdata)
+  (import dst_chaos_mods.common :only (chk nap drain-mailbox wait-downs collect-reports))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. LeaseAuthority acquire/add-reader/check/release/TTL/crash/stop storm
+  ;; ---------------------------------------------------------------------------
+
+  ;; Helper reader: waits for 'go, verifies it may read and tells its owner, optionally marks itself done, then idles until fenced.
+  (def- lease-helper ((owner (pid sym)) (la (pid wdata/LeaseCmd)) (cap wdata/DbReadCap) (finish bool)) -> bool (!io !actors)
+    (recv-match
+      ('go
+       (let ((ok (wdata/lease-check-read la cap)))
+         (send owner (if ok 'h-ok 'h-bad))
+         (if finish
+           (wdata/lease-done-reader la (wdata/dbreadcap-lease-id cap))
+           (recv-match ('never t)))))))
+
+  ;; Lease owner in one of 5 modes: force-release, cooperative release, crash, TTL expiry, or unauthorized-access probes.
+  (def- lease-owner ((main (pid sym)) (la (pid wdata/LeaseCmd)) (i i64)) -> bool (!io !actors)
+    (let ((mode (fxmod i 5))
+          (ttl (fx+ 40 (fxmod (fx* i 37) 200))))
+      (match (wdata/lease-acquire la "t1" (cat "p" (str i)) i ttl)
+        ((res/Err _) (send main 'bad))
+        ((res/Ok cap)
+         (let* (((me (pid sym)) (self))
+                ((h (pid sym)) (spawn (lambda () (lease-helper me la cap (fx= mode 1))) nil))
+                (added (wdata/lease-add-reader la cap h))
+                (self-read (wdata/lease-check-read la cap))
+                (_go (send h 'go))
+                (h-ok (recv-match ('h-ok t) ('h-bad nil) ((:after 5000) nil)))
+                (forged-rel (if (fx= mode 4) (lease-release-from-other la cap) t)))
+           (send main (if (and self-read h-ok forged-rel (match added ((res/Ok _) t) ((res/Err _) nil))) 'done 'bad))
+           (cond
+             ((fx= mode 0) (wdata/lease-release la cap t) t)
+             ((fx= mode 1) (wdata/lease-release la cap nil) (nap 50) t)
+             ((fx= mode 2) (error "lease owner crash"))
+             ((fx= mode 3) (nap (fx+ ttl 400)) t)
+             (t (wdata/lease-release la cap t) t)))))))
+
+  ;; A non-owner actor holding a copied cap must be refused both release and reader registration (returns t when refused).
+  (def- lease-release-from-other ((la (pid wdata/LeaseCmd)) (cap wdata/DbReadCap)) -> bool (!io !actors)
+    (let* (((me (pid sym)) (self))
+           (_p (spawn (lambda ()
+                        (let ((r1 (wdata/lease-release la cap t))
+                              (r2 (wdata/lease-add-reader la cap me))
+                              (r3 (wdata/lease-check-read la cap)))
+                          (send me (if (and (match r1 ((res/Err _) t) ((res/Ok _) nil))
+                                            (match r2 ((res/Err _) t) ((res/Ok _) nil))
+                                            (not r3))
+                                     'h-ok 'h-bad))))
+                      nil)))
+      (recv-match ('h-ok t) ('h-bad nil) ((:after 5000) nil))))
+
+  ;; Spawn n lease owners.
+  (def- spawn-lease-owners ((main (pid sym)) (la (pid wdata/LeaseCmd)) (i i64) (n i64)) -> bool (!io !actors)
+    (if (fx>= i n)
+      t
+      (progn
+        (spawn (lambda () (lease-owner main la i)) nil)
+        (spawn-lease-owners main la (fx+ i 1) n))))
+
+  ;; Holder owner for the stop storm: acquires, registers a never-finishing helper, reports, then holds forever.
+  (def- lease-holder ((main (pid sym)) (la (pid wdata/LeaseCmd)) (i i64)) -> bool (!io !actors)
+    (match (wdata/lease-acquire la "t2" "holder" i 60000)
+      ((res/Err _) (send main 'bad))
+      ((res/Ok cap)
+       (let (((h (pid sym)) (spawn (lambda () (recv-match ('never t))) nil)))
+         (wdata/lease-add-reader la cap h)
+         (send main 'done)
+         (recv-match ('never t))))))
+
+  ;; Poll the pinned count until it reaches want or the deadline passes; returns the last observed count.
+  (def- wait-pinned ((la (pid wdata/LeaseCmd)) (want i64) (dl-ns i64)) -> i64 (!io !actors)
+    (let ((c (wdata/lease-pinned-count la)))
+      (if (or (fx= c want) (fx>= (net/acr-monotonic-ns) dl-ns))
+        c
+        (progn (nap 50) (wait-pinned la want dl-ns)))))
+
+  ;; Storm 40 owners through every lifecycle path, then stop the authority with 6 active leases and fenced readers.
+  (def test-lease-storm () -> bool (!io !actors)
+    (let* ((la (wdata/lease-authority-start))
+           ((me (pid sym)) (self))
+           (_s (spawn-lease-owners me la 0 40))
+           (bad (collect-reports 40 0 (fx+ (net/acr-monotonic-ns) 20000000000)))
+           (pinned (wait-pinned la 0 (fx+ (net/acr-monotonic-ns) 10000000000)))
+           (bad-ttl (wdata/lease-acquire la "t" "p" 1 0))
+           (bad-ttl2 (wdata/lease-acquire la "t" "p" 1 86400001))
+           (_h (spawn-lease-owners-hold me la 0 6))
+           (bad2 (collect-reports 6 0 (fx+ (net/acr-monotonic-ns) 10000000000)))
+           (pinned2 (wdata/lease-pinned-count la))
+           (_m (monitor la))
+           (_stop (wdata/lease-stop la))
+           (missing (wait-downs 1 (fx+ (net/acr-monotonic-ns) 10000000000))))
+      (drain-mailbox)
+      (and (chk (cat "lease-storm-no-bad " (str bad)) (fx= bad 0))
+           (chk (cat "lease-storm-all-pins-released " (str pinned)) (fx= pinned 0))
+           (chk "lease-zero-ttl-rejected" (match bad-ttl ((res/Err _) t) ((res/Ok _) nil)))
+           (chk "lease-huge-ttl-rejected" (match bad-ttl2 ((res/Err _) t) ((res/Ok _) nil)))
+           (chk (cat "lease-holders-ready " (str bad2)) (fx= bad2 0))
+           (chk (cat "lease-holders-pinned " (str pinned2)) (fx= pinned2 6))
+           (chk "lease-stop-fences-readers-and-exits" (fx= missing 0)))))
+
+  ;; Spawn n long-lived lease holders.
+  (def- spawn-lease-owners-hold ((main (pid sym)) (la (pid wdata/LeaseCmd)) (i i64) (n i64)) -> bool (!io !actors)
+    (if (fx>= i n)
+      t
+      (progn
+        (spawn (lambda () (lease-holder main la i)) nil)
+        (spawn-lease-owners-hold main la (fx+ i 1) n))))
+
+)

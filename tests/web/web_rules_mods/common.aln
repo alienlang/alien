@@ -1,0 +1,16 @@
+;;; tests/web/web_rules_mods/common.aln -- web_rules shared check and byte-fill helpers helper for tests/web/pure/web_rules_test.aln.
+
+(module web_rules_mods.common
+  (export check fill)
+
+  ;; Abort with label unless ok holds.
+  (def check ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "web_rules_test FAIL: " label))))
+
+  ;; Byte b repeated n times.
+  (def fill ((n i64) (b i64)) -> str (strbuf-to-str (fill-loop n b (strbuf-new (fx+ n 1)))))
+
+  (def- fill-loop ((n i64) (b i64) (sb !strbuf)) -> !strbuf
+    (if (fx= n 0) sb (fill-loop (fx- n 1) b (strbuf-push-byte! sb b))))
+
+)

@@ -1,0 +1,162 @@
+;;; tests/web/web_rules_mods/static.aln -- web_rules static files, nonces, HEAD answers and hint counts helper for tests/web/pure/web_rules_test.aln.
+
+(module web_rules_mods.static
+  (export test-files test-nonces all-answers all-link-bytes test-hint-counts)
+
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.http_cond :as hc)
+  (import web.h1 :as h1)
+  (import web.html :as html)
+  (import web.mw :as mw)
+  (import web.static_bundle :as sb)
+  (import web_rules_mods.common :only (check fill))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Static files
+  ;; ---------------------------------------------------------------------------
+
+  ;; Value of header k in r, or "-".
+  (def- header ((r wt/WebResp) (k str)) -> str
+    (let ((v (hc/header-values (wt/webresp-headers r) k))) (if (null v) "-" (car v))))
+
+  ;; b with one more file.
+  (def- with-file ((b sb/StaticBundle) (path str) (body str) (tag str)) -> sb/StaticBundle
+    (match (sb/static-bundle-add-asset b "/srv" path body tag t) ((res/Ok x) x) ((res/Err e) (error e))))
+
+  ;; The answers to requests for files, each kind with the headers that keep a browser from guessing or framing.
+  (def test-files () -> bool
+    (let* ((b (with-file (with-file (with-file (with-file (sb/static-bundle-empty) "/index.html" "<p>" "\"i\"") "/a.js"
+                                               "0123456789" "\"a\"") "/SW.js" "sw" "\"s\"") "/v/1/x.png" "png" "\"p\""))
+           (ask (lambda ((m str) (path str) (hs (list (pair str str)))) -> wt/WebResp
+                  (sb/static-bundle-handle-req b (wt/make-webreq (wt/ProtoH1) m path "" "a.test" hs (vec) (wt/ReqEmpty)
+                                                   "127.0.0.1" "" 0 "") (wt/make-reqenv 0 0 "" nil "" ""))))
+           (safe (lambda ((r wt/WebResp) (st i64)) -> bool
+                   (and (fx= (wt/webresp-status r) st) (equal (header r "x-content-type-options") "nosniff"))))
+           (whole (lambda ((r wt/WebResp) (st i64)) -> bool
+                    (and (safe r st) (equal (header r "x-frame-options") "DENY")
+                         (equal (header r "referrer-policy") "strict-origin-when-cross-origin")
+                         (fx>= (string-find (header r "content-security-policy") "frame-ancestors 'none'" 0) 0))))
+           (r1 (ask "GET" "/a.js" nil)) (part (ask "GET" "/a.js" (list (cons "range" "bytes=2-3"))))
+           (late (ask "GET" "/a.js" (list (cons "range" "bytes=10-"))))
+           (head (ask "HEAD" "/a.js" (list (cons "range" "bytes=2-3")))))
+      (check "a file" (and (whole r1 200) (equal (header r1 "etag") "\"a\"")
+                           (equal (header r1 "cache-control") "public, max-age=3600")
+                           (equal (header r1 "accept-ranges") "bytes")))
+      (check "a part of a file" (and (whole part 206) (equal (header part "content-range") "bytes 2-3/10")
+                                     (match (wt/webresp-body part) ((wt/RespBytes x) (equal x "23")) (_ nil))))
+      (check "no such part" (and (safe late 416) (equal (header late "content-range") "bytes */10")))
+      (check "a question about a file has no part" (and (whole head 200) (equal (header head "content-range") "-")))
+      (check "no such file, no such method" (and (safe (ask "GET" "/b.js" nil) 404) (safe (ask "POST" "/a.js" nil) 405)
+                                                 (equal (header (ask "PUT" "/a.js" nil) "allow") "GET, HEAD")))
+      (check "paths that no request has" (and (safe (ask "GET" "/a.js?x" nil) 400) (safe (ask "GET" "/a.js#x" nil) 400)
+                                              (safe (ask "GET" "/../a.js" nil) 400) (safe (ask "GET" "/a\\b" nil) 400)
+                                              (safe (ask "GET" "a.js" nil) 400)
+                                              (safe (ask "GET" (cat "/a" (bytes-byte 0)) nil) 400) (safe (ask "GET" (cat "/a" (bytes-byte 127) ".js") nil) 400)))
+      (check "pages and the script of a service worker are asked for each time"
+        (and (equal (header (ask "GET" "/" nil) "cache-control") "no-cache")
+             (equal (header (ask "GET" "/index.html" nil) "cache-control") "no-cache")
+             (equal (header (ask "GET" "/SW.js" nil) "cache-control") "no-cache")
+             (equal (header (ask "GET" "/v/1/x.png" nil) "cache-control") "public, max-age=31536000, immutable")))
+      (check "names in capitals are the same kinds of file"
+        (and (equal (sb/static-bundle-cache-control-for-path "/A.WebManifest") "no-cache")
+             (equal (sb/static-bundle-cache-control-for-path "/v/1/A.HTML") "no-cache")
+             (equal (sb/static-bundle-cache-control-for-path "/v/1/A.Htm") "no-cache")
+             (equal (sb/static-bundle-cache-control-for-path "/v/1/__SW_STATE.JSON") "no-cache")
+             (equal (sb/static-bundle-cache-control-for-path "/x/__sw_state.json") "no-cache")
+             (equal (sb/static-bundle-mime-for-path "/A.HTML") (sb/static-bundle-mime-for-path "/a.html"))
+             (equal (sb/static-bundle-mime-for-path "/A.SVG") "image/svg+xml")
+             (equal (sb/static-bundle-mime-for-path "/A.Wasm") "application/wasm")))
+      (check "a file that did not change" (let ((r (ask "GET" "/a.js" (list (cons "if-none-match" "\"a\"")))))
+                                            (and (fx= (wt/webresp-status r) 304)
+                                                 (equal (header r "x-content-type-options") "nosniff"))))))
+
+  ;; Pages with nonces: a good one stands in the policy once, a bad one makes a policy without any nonce, and nothing of
+  ;; it gets into the policy (strict-dynamic only beside a nonce).
+  (def- nonces ((ns (list str)) (good bool)) -> bool
+    (or (null ns)
+        (let* ((n (car ns)) (a (mw/csp-policy-str-opt n (mw/default-csp-cfg)))
+               (b (mw/csp-policy-str-opt n (mw/wasm-csp-cfg 0)))
+               (has (lambda ((s str) (x str)) -> bool (fx>= (string-find s x 0) 0)))
+               (ok (lambda ((s str)) -> bool
+                     (if good (and (has s (cat "'nonce-" n "' 'strict-dynamic'"))
+                                   (fx< (string-find s "nonce-" (fx+ (string-find s "nonce-" 0) 1)) 0))
+                                   (not (or (has s "nonce") (has s "strict-dynamic") (has s "*")))))))
+          (check (cat "policy for nonce " n) (and (ok a) (ok b) (not (has a "unsafe")) (not (has b "'unsafe-eval'"))
+                                                  (not (has b "unsafe-inline"))))
+          (nonces (cdr ns) good))))
+
+  (def test-nonces () -> bool
+    (nonces (list "0123456789abcdef" "AAAAAAAAAAAAAAAAAAAAAA" "ab+/-_0123456789ABCD") t)
+    (nonces (list "" "x" "0123456789abcde" "x'; script-src *" "0123456789abcdef'; script-src *" "0123456789abcdef "
+                  "0123456789abcdef\r\n" "0123456789abcdef;" (fill 129 97) (cat (fill 20 97) (bytes-byte 200))) nil))
+
+  ;; The length that the answer w to HEAD tells, -1 when it tells none, and -2 when a body follows.
+  (def- told-by ((w str)) -> i64
+    (let ((i (string-find w "content-length: " 0)) (n (len w)))
+      (cond
+        ((or (not (string-eq-at w (fx- n 4) "\r\n\r\n")) (fx< (string-find w "\r\n\r\n" 0) (fx- n 4))) -2)
+        ((fx< i 0) -1)
+        (t (let ((x (wt/parse-nonneg-i64-strict (sub w (fx+ i 16) (string-find w "\r" i))))) (if (null x) -4 x))))))
+
+  ;; Answers of every status to GET and HEAD, as HTTP/1.1 sends them. HEAD never has a body. It says how long the answer
+  ;; to GET is, but nothing about a length for 204, for 304 and for a page that is made while it is sent. Links go ahead
+  ;; of the statuses 200 to 399 except 304.
+  (def all-answers ((st i64)) -> bool
+    (or (fx= st 620)
+      (let* ((final (and (fx>= st 200) (fx<= st 599)))
+             (bare (or (fx= st 204) (fx= st 304)))
+             (page (html/html-render-table-page-safe "P" 0 3 (lambda ((i i64)) -> str (str i))
+                                                     (lambda ((i i64)) -> str (cat "https://a.test/" (str i))) "l"))
+             (answer (lambda ((b wt/RespBody)) -> wt/WebResp
+                       (wt/make-webresp st (list (cons "content-type" "text/html")) nil b t)))
+             (told
+               (lambda ((b wt/RespBody)) -> i64
+                 (let ((x (match (h1/web-serialize-h1-parts (answer b) t t)
+                            ((res/Err _) -3) ((res/Ok p) (told-by (cat (car p) (cdr p))))))
+                       (y (match (h1/web-serialize-h1-response (answer b) t t) ((res/Err _) -3)
+                            ((res/Ok w) (told-by w)))))
+                   (if (fx= x y) x -5))))
+             (small (html/html-render-safe (html/h-el 'p nil (list (html/h-text "text")))))
+             (want (lambda ((n i64)) -> i64 (cond ((not final) -3) (bare -1) (t n)))))
+        (check (cat "HEAD with status " (str st))
+          (and (fx= (told (wt/resp-head-body (wt/RespBytes "12345"))) (want 5))
+               (fx= (told (wt/resp-head-body (wt/RespEmpty))) (want 0))
+               (fx= (told (wt/resp-head-body (wt/RespHtml page))) (want -1))
+               (fx= (told (wt/RespHtml small)) (want (html/safehtml-byte-len small)))
+               (fx= (told (wt/resp-head-body (wt/RespHtml small))) (want (html/safehtml-byte-len small)))
+               (fx= (told (wt/RespHeadLen 1234)) (want 1234)) (fx= (told (wt/RespHeadLen -1)) (want -1))
+               (fx= (told (wt/RespHeadLen -7)) (want -1))
+               (fx= (told (wt/RespBytes "12345")) (want 5))))
+        (check (cat "no declared length for GET with status " (str st))
+               (match (h1/web-serialize-h1-parts (answer (wt/RespHeadLen 5)) nil t) ((res/Err _) t) ((res/Ok _) nil)))
+        (let ((sent (h1/web-serialize-h1-early-hints (hinted st 2))))
+          (check (cat "links ahead of status " (str st))
+            (equal sent (if (and (fx>= st 200) (fx<= st 399) (not (fx= st 304)))
+                          "HTTP/1.1 103 Early Hints\r\nlink: </a>\r\nlink: </a>\r\n\r\n" ""))))
+        (all-answers (fx+ st 1)))))
+
+  (def- hinted ((st i64) (n i64)) -> wt/WebResp (wt/make-webresp st (links n) nil (wt/RespEmpty) nil))
+
+  (def- links ((n i64)) -> (list (pair str str))
+    (if (fx= n 0) nil (cons (cons (wt/EARLY-HINT-FIELD) "</a>") (links (fx- n 1)))))
+
+  ;; Byte b inside a link, at its end and at its start: visible bytes and blanks, no blank at the end, and < at the start.
+  (def all-link-bytes ((b i64)) -> bool
+    (or (fx= b 256)
+        (let ((x (bytes-byte b)) (seen (and (fx>= b 32) (fx<= b 126))))
+          (check (cat "link byte " (str b))
+            (and (eq (wt/early-hint-value-ok-p (cat "</a>;" x "x")) seen)
+                 (eq (wt/early-hint-value-ok-p (cat "</a>;" x)) (and seen (fx> b 32)))
+                 (eq (wt/early-hint-value-ok-p (cat x "/a>")) (fx= b 60))
+                 (eq (wt/early-hint-value-ok-p (cat "</" x "a>")) seen)))
+          (all-link-bytes (fx+ b 1)))))
+
+  ;; Answers with no links, as many as are allowed, and one more.
+  (def test-hint-counts () -> bool
+    (check "no links, sixteen and seventeen"
+      (and (equal (h1/web-serialize-h1-early-hints (hinted 200 0)) "")
+           (fx> (len (h1/web-serialize-h1-early-hints (hinted 200 16))) 0)
+           (equal (h1/web-serialize-h1-early-hints (hinted 200 17)) ""))))
+
+)
