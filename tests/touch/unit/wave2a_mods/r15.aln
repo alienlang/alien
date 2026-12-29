@@ -275,7 +275,7 @@
            (fails (+ fails (check "aot-comments-sealed" (comments-sealed? (r15-lines csrc 0 0 nil)))))
            (c-path (cat dir "/r15_evil.c"))
            (_ (write-file c-path csrc))
-           (cc (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"
+           (cc (sys-exec (list (find-cc) "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"
                                "-c" c-path "-o" (cat dir "/r15_evil.o"))
                          ""))
            (fails (+ fails (check "aot-evil-compiles" (= (car cc) 0))))

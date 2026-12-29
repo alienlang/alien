@@ -323,7 +323,7 @@
                                                         (lay/make-frame 0 0 16 16) nil (res/None) (res/None)))
                          nil nil 1 0 nil)
                   ((res/Ok o) (rec/reconcileoutput-snapshot o))
-                  ((res/Err _) (rec/empty-tree-snapshot))))
+                  ((res/Err e) (error (cat "FAIL R57: prev1 reconcile Err " (str e))))))
          (r-dry (match (rec/reconcile-admitted-trees-profile (p/AM-PROFILE-LEGACY-V1) prev1 (res/Some dag24) nil nil 2 0 nil)
                   ((res/Ok _) 0) ((res/Err e) e)))
          ;; Forged TreeSnapshot with next-node-id smaller than existing mounted node-ids must not OOB bucket sort.
