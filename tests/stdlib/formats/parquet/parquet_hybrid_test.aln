@@ -1,0 +1,87 @@
+;;; Exact hybrid encoder regressions against a deliberately scalar wire oracle.
+(module parquet_hybrid_test
+  (import data.parquet_bits :as b)
+  (import data.columnar_wire :as w)
+  (import result :as r)
+  (export check)
+
+  ;; Exact powers keep the oracle independent of the production fixnum bit accumulator.
+  (def- power ((n i64) (x int)) -> int
+    (if (fx<= n 0) x (power (fx- n 1) (* x 2))))
+
+  ;; Emit little-endian bytes of an exact integer without the production emitter.
+  (def- bytes-of ((x int) (n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat (reverse acc))
+      (bytes-of (/ x 256) (fx- n 1) (cons (bytes-byte (mod x 256)) acc))))
+
+  ;; Count one scalar run with the unchanged one-million-value run ceiling.
+  (def- count-run ((v i64-vec) (i i64) (j i64) (x int)) -> i64
+    (if (or (fx>= j (len v)) (fx>= (fx- j i) 1048576) (not (= (at v j) x))) (fx- j i)
+      (count-run v i (fx+ j 1) x)))
+
+  ;; Pack eight lanes with arbitrary-precision arithmetic, padding only beyond the input.
+  (def- group ((v i64-vec) (i i64) (wd i64) (j i64) (acc int)) -> str
+    (if (fx= j 8) (bytes-of acc wd nil)
+      (group v i wd (fx+ j 1)
+        (+ acc (* (if (fx< (fx+ i j) (len v)) (at v (fx+ i j)) 0) (power (fx* j wd) 1))))))
+
+  ;; Return the encoded groups of one literal span, oldest first.
+  (def- groups ((v i64-vec) (i i64) (stop i64) (wd i64) (acc (list str))) -> str
+    (if (fx>= i stop) (bytes-concat (reverse acc))
+      (groups v (fx+ i 8) stop wd (cons (group v i wd 0 0) acc))))
+
+  ;; Literal header and padded group bytes for one span.
+  (def- literal ((v i64-vec) (i i64) (stop i64) (wd i64)) -> str
+    (if (fx>= i stop) ""
+      (cat (w/uvar (fx+ (fx* 2 (fx/ (fx+ (fx- stop i) 7) 8)) 1)) (groups v i stop wd nil))))
+
+  ;; Reference greedy grouping chooses only aligned literal boundaries, without chunked comparisons.
+  (def- reference ((v i64-vec) (wd i64) (i i64) (lit i64) (acc (list str))) -> str
+    (if (fx>= i (len v)) (bytes-concat (reverse (cons (literal v lit i wd) acc)))
+      (let ((k (count-run v i (fx+ i 1) (at v i))))
+        (if (fx>= k 8)
+          (reference v wd (fx+ i k) (fx+ i k)
+            (cons (cat (literal v lit i wd) (w/uvar (fx* k 2)) (bytes-of (at v i) (fx/ (fx+ wd 7) 8) nil)) acc))
+          (reference v wd (if (fx< (fx+ i 8) (len v)) (fx+ i 8) (len v)) lit acc)))))
+
+  ;; Small runs of varying length put mismatches in every lane of the wide scanner and its tail.
+  (def- fixture ((v !i64-vec) (i i64) (seed i64) (wd i64)) -> !i64-vec
+    (if (fx= i (len v)) v
+      (let* ((run (fx+ 1 (fxmod seed 41))) (mask (fx- (fxshl 1 wd) 1))
+             (x (fxand (fx/ (fx+ i (fxmod seed 17)) run) mask)))
+        (fixture (put v i x) (fx+ i 1) seed wd))))
+
+  ;; Compare every wire byte and decode every valid lane, not just its output length.
+  (def- case-ok? ((v i64-vec) (wd i64)) -> bool
+    (let ((s (b/hybrid-encode v wd)))
+      (and (equal s (reference v wd 0 0 nil))
+        (match (b/hybrid s 0 (len s) wd (fx- (fxshl 1 wd) 1) (len v))
+          ((r/Ok out) (equal out v)) (_ nil)))))
+
+  ;; Vary widths, lengths and run alignment deterministically across all chunk residues.
+  (def- small-cases ((i i64)) -> bool
+    (or (fx= i 2400)
+      (let* ((wd (fxmod i 33)) (n (fxmod (fx* i 73) 521)))
+        (and (case-ok? (fixture (i64-vec-make n 0) 0 i wd) wd) (small-cases (fx+ i 1))))))
+
+  ;; Isolate every mismatch lane after the first scalar window and at exact-end tails.
+  (def- spike-cases ((i i64)) -> bool
+    (or (fx= i 81)
+      (and (case-ok? (put (i64-vec-make (fx+ i 1) 0) i 1) 1)
+           (case-ok? (put (i64-vec-make (fx+ i 8) 0) i 1) 7)
+           (case-ok? (put (i64-vec-make 97 0) i 4095) 12)
+           (case-ok? (put (i64-vec-make 257 0) i 4294967295) 32)
+           (case-ok? (put (i64-vec-make 257 15) i 3) 4)
+           (spike-cases (fx+ i 1)))))
+
+  ;; Exact cap splits and spikes immediately around the cap preserve their canonical headers.
+  (def- cap-cases () -> bool
+    (let* ((n 1048585) (v (i64-vec-make n 3)) (s (b/hybrid-encode v 2))
+           (want (cat (w/uvar 2097152) (bytes-byte 3) (w/uvar 18) (bytes-byte 3))))
+      (and (equal s want)
+        (case-ok? (put (i64-vec-make 1048593 0) 1048575 1) 1)
+        (case-ok? (put (i64-vec-make 1048593 0) 1048576 1) 1))))
+
+  ;; Public pure check is run by the existing scale suite, outside all timing regions.
+  (def check () -> bool
+    (and (small-cases 0) (spike-cases 0) (cap-cases))))

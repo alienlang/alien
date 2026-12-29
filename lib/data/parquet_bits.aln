@@ -299,6 +299,23 @@
       (t (let ((v (hybrid-into s p end wd mx count (i64-vec-make count 0) 0)))
            (if (fx< (i64-vec-ref v 0) 0) (r/Err "parquet: malformed RLE/bit-packed data") (r/Ok v))))))
 
+  ;; Check eight raw lanes per backedge after a scalar prefix, falling back at the first unequal window.
+  ;; One stop bounds the vector span and run cap without rechecking both limits per lane.
+  (def- run-blocks ((v i64-vec) (i i64) (x i64) (k i64) (stop i64)) -> i64
+    (let ((q (fx+ i k)))
+      (cond
+        ((or (fx= k stop) (not (fx= (i64-vec-ref v q) x))) k)
+        ((and (fx<= (fx+ k 8) stop)
+              (u64= (i64-vec-ref v (fx+ q 1)) x)
+              (u64= (i64-vec-ref v (fx+ q 2)) x)
+              (u64= (i64-vec-ref v (fx+ q 3)) x)
+              (u64= (i64-vec-ref v (fx+ q 4)) x)
+              (u64= (i64-vec-ref v (fx+ q 5)) x)
+              (u64= (i64-vec-ref v (fx+ q 6)) x)
+              (u64= (i64-vec-ref v (fx+ q 7)) x))
+         (run-blocks v i x (fx+ k 8) stop))
+        (t (run-length v i (fx+ i stop) x (fx+ k 1) stop)))))
+
   ;; Counts how many equal values start at i (at most cap).
   (def- run-length ((v i64-vec) (i i64) (n i64) (x i64) (k i64) (cap i64)) -> i64
     (if (or (fx= (fx+ i k) n) (fx= k cap) (not (fx= (i64-vec-ref v (fx+ i k)) x))) k
@@ -374,7 +391,11 @@
   (def- encode-loop ((v i64-vec) (i i64) (lit i64) (n i64) (wd i64) (b !strbuf)) -> !strbuf
     (cond
       ((fx= i n) (if (fx< lit i) (literal-run v lit n n wd b) b))
-      (t (let ((k (run-length v i n (i64-vec-ref v i) 1 1048576)))
+      (t (let ((k (let ((probe (run-length v i n (i64-vec-ref v i) 1 16)))
+                      (if (fx= probe 16)
+                        (let ((left (fx- n i)))
+                          (run-blocks v i (i64-vec-ref v i) 16 (if (fx< left 1048576) left 1048576)))
+                        probe))))
            (if (fx>= k 8)
              (let (((b2 !strbuf) (if (fx< lit i) (literal-run v lit i n wd b) b)))
                (encode-loop v (fx+ i k) (fx+ i k) n wd
