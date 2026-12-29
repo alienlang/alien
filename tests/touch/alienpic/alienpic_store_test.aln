@@ -229,9 +229,10 @@ protocol ObservableObject: AnyObject {}
   (let* ((i (s/index-of text from)) (rest (if (fx< i 0) "" (sub text i (len text)))) (j (s/index-of rest to)))
     (if (fx< j 0) (error "alienpic_store_test: AlienPicLocalDbStore not found") (sub rest 0 j))))
 
-;; Run a command with HOME in wd for at most 5 minutes. Returns 0, or 1 after printing its output.
+;; Run a command with HOME in wd for at most 5 minutes. Foundation on Linux keeps UserDefaults below XDG_CONFIG_HOME if that is
+;; set, so it goes into wd too, or every run would find the store of the one before. Returns 0, or 1 after printing its output.
 (def- step ((wd str) (what str) (argv (list str))) -> i64 (!io !fs-ro !exec)
-  (let ((r (sh/exec-timeout 300 (list (cons "HOME" wd) (cons "CFFIXED_USER_HOME" wd)) argv "")))
+  (let ((r (sh/exec-timeout 300 (list (cons "HOME" wd) (cons "CFFIXED_USER_HOME" wd) (cons "XDG_CONFIG_HOME" (sh/path-join wd ".config"))) argv "")))
     (if (fx= (at r 0) 0) (progn (print (cat "[PASS] alienpic_store_test: " what)) 0)
       (progn (print-err (cat "[FAIL] alienpic_store_test: " what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) 1))))
 
