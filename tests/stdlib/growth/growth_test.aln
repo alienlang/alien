@@ -49,7 +49,29 @@
     (list (make-case (cat name ", pattern length") (call "late-qmark" 1 1 (list f 20000 1000)) fuel1 bytes1 large 143 1029)
           (make-case (cat name ", cells") (call "late-qmark" 1 1 (list f 5000 30000)) fuel2 bytes2 large 270 110))))
 
-(def- suites () -> (list Suite) (list (csv) (xlsx)))
+;; A whole-stream read plans all messages at once, so it is compared with a cursor. A batch must not pay for the length of
+;; the dictionary, nor a text for the texts before it. The large inputs are those of arrow_ipc_scale_test.aln.
+(def- arrow () -> Suite
+  (make-suite "arrow" "tests/stdlib/formats" "growth.arrow_cost"
+    (list (cons "read-lz4" 2) (cons "cursor-lz4" 2) (cons "read-dict" 3) (cons "utf8-shared" 3))
+    (list (make-case "cursor over LZ4 batches" (call "cursor-lz4" 2000 2000 (list 2000)) 63636664 6130800 (call "cursor-lz4" 16000 16000 (list 16000)) 880 880)
+          (make-case "read-stream of 16,000 LZ4 batches against the cursor"
+                     (call "cursor-lz4" 16000 16000 (list 16000)) 508873804 49026800 (call "read-lz4" 16000 16000 (list 16000)) 138 107)
+          (make-case "20,000 batches, 4,096 dictionary chunks against 1"
+                     (call "read-dict" 1 20000 (list 1 20000)) 567596932 40965840 (call "read-dict" 4096 20000 (list 4096 20000)) 138 315)
+          (make-case "batches over 4,096 dictionary chunks"
+                     (call "read-dict" 4096 2000 (list 4096 2000)) 182435055 80334360 (call "read-dict" 4096 20000 (list 4096 20000)) 427 160)
+          (make-case "UTF-8 texts in one backing string" (call "utf8-shared" 1 20992 (list 0 8192)) 16857063 192 (call "utf8-shared" 1 167936 (list 0 65536)) 880 110)
+          (make-case "UTF-8 texts of quotes in one backing string"
+                     (call "utf8-shared" 1 16896 (list 1 4096)) 5640465 192 (call "utf8-shared" 1 135168 (list 1 32768)) 880 110))))
+
+;; 80 small scans against 10, between a large one and a last one that colours the picture. A copy of a plane for each scan, or
+;; for every fourth one, shows in the bytes. They have less room than the fuel, because only a change in the allocation moves them.
+(def- jpeg () -> Suite
+  (make-suite "jpeg" "tests/stdlib/media" "growth.jpeg_cost" (list (cons "multiscan" 2))
+    (list (make-case "scans of a baseline image" (call "multiscan" 8418997 7168 (list 10)) 504228684 2821800 (call "multiscan" 8418997 25088 (list 80)) 118 123))))
+
+(def- suites () -> (list Suite) (list (csv) (xlsx) (arrow) (jpeg)))
 
 (def- find ((name str) (xs (list Suite))) -> Suite
   (cond ((null xs) (error (cat "no growth suite " name))) ((equal (suite-name (car xs)) name) (car xs)) (t (find name (cdr xs)))))

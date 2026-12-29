@@ -7959,6 +7959,7 @@
       (rat run-pure-a64 "jpeg" "tests/stdlib/media/jpeg_test.aln")
       (ra run-modes "image_scale JPEG fixtures (incl. 256x256 prog 4:2:0), DRI/H3 gates" "tests/stdlib/media/image_scale_test.aln"
         ("--strict-types" "--caps" "io,fs" "--args" "(\"jpeg\")") "JPEG_SCALE_OK" (o2))
+      (ra run-growth "jpeg: how the work grows" "tests/stdlib/growth/growth_test.aln" ("jpeg") "GROWTH_OK")
       (ra run-opt-fallback-dual-names "jpeg_color" "lib/image_mods/jpeg_color.aln"
         ("jpeg_color/render-ycc-420-r4-loop" "jpeg_color/render-ycc-h-r5-loop" "jpeg_color/row-gray-u8"
               "jpeg_color/box-row!" "jpeg_color/v2-row!" "jpeg_color/h2-row!" "jpeg_color/pack-px!"))
@@ -8035,6 +8036,7 @@
         ("--strict-types" "--caps" "io,try" "--wasm-max-pages" "8192") "ALL_TESTS_PASSED")
       (ra run-modes "arrow_ipc_scale 1M rows, 20k batches, 4,096 deltas, 64 MiB bomb" "tests/stdlib/formats/arrow_ipc_scale_test.aln"
         ("--strict-types" "--caps" "io") "ARROW_SCALE_OK" (o2))
+      (ra run-growth "arrow: how the work grows" "tests/stdlib/growth/growth_test.aln" ("arrow") "GROWTH_OK")
       (ra run-modes "arrow_ipc_file mmap, OSFile, waves, ReadLimits & fault safety" "tests/stdlib/formats/arrow_ipc_file_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,fs,exec,try") "ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "arrow_ipc_file" "tests/stdlib/formats/arrow_ipc_file_test.aln" "io,fs-ro,fs,exec,try") (rat run-arrow-oracle)))

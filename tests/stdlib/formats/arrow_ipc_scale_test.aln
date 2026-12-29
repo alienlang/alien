@@ -1,6 +1,6 @@
 ;;; arrow_ipc scale gates: a 1,000,000-row table (int64, float64, int32, utf8) through both formats and both
 ;;; writer codecs with sampled value checks and generous wall-clock bounds, 20,000 one-row batches (linear time),
-;;; 16,000 one-row LZ4_FRAME batches whose whole-stream read must stay linear (within 3x the cursor read), the
+;;; 16,000 one-row LZ4_FRAME batches, 20,000 batches over a long dictionary and 65,536 texts in one string, the
 ;;; 4,096-chunk delta dictionary cap, a 64 MiB LZ4 bomb and the vector-cap traps (rejected without allocating).
 ;;; Prints ARROW_SCALE_OK with timings.
 ;;; Usage: build/alien -O2 --strict-types --caps io --lib-dir lib --file tests/stdlib/formats/arrow_ipc_scale_test.aln --run main
@@ -11,6 +11,7 @@
 (import data.arrow_ipc_lz4 :as z4)
 (import data.flatbuffers :as fb)
 (import result :as r)
+(import growth.arrow_cost :as cost)
 (import formats_test_helpers :as th)
 
 ;; The Ok payload of an array result, or an empty null array.
@@ -77,37 +78,12 @@
                       (_ "")))
       (_ ""))))
 
-;; Counts the batches a stream cursor returns.
-(def- next-all ((st a/Stream) (count i64)) -> i64
-  (match (a/stream-next st) ((r/Ok x) (if (null (car x)) count (next-all (cdr x) (fx+ count 1)))) (_ -1)))
-
-;; 16,000 one-row LZ4_FRAME batches: planning every message of a compressed stream at once must stay linear, so
-;; read-stream may take at most 3x the per-message cursor plus 50 ms (it was quadratic: 468 ms vs 31 ms).
-(def- compressed-batches () -> str !io
-  (let* ((one (arr (w/int-array (m/TInt 32 t) (list 7) nil))) (sc (w/schema (list (w/field "x" (m/TInt 32 t) t nil)) nil))
-         (bs (th/rep-list (w/batch 1 (list one)) 16000 nil)))
-    (match (w/write-stream sc bs (w/make-options 0 8 nil 67108864))
-      ((r/Ok bytes) (let* ((t0 (sys-time-ns)) (whole (match (a/read-stream bytes) ((r/Ok tb) (len (a/table-batches tb))) (_ -1))) (tw (ms t0))
-                           (t1 (sys-time-ns)) (cursor (match (a/stream-open bytes) ((r/Ok st) (next-all st 0)) (_ -1))) (tc (ms t1)))
-                      (if (and (fx= whole 16000) (fx= cursor 16000) (fx<= tw (fx+ (fx* 3 tc) 50))) (cat (str tw) "/" (str tc)) "")))
-      (_ ""))))
-
-;; A dictionary with k one-entry chunks (base plus k - 1 deltas) used by one batch.
-(def- delta-chain ((k i64)) -> (r/Result str str)
-  (let* ((chunks (chunk-list k nil)) (sc (w/schema (list (w/dict-field "d" (m/TInt 32 t) (m/TInt 32 t) 0 t nil)) nil))
-         (col (w/dict-array 0 (m/TInt 32 t) (list (fx- k 1)) nil chunks)))
-    (match col ((r/Ok c) (w/write-stream sc (list (w/batch 1 (list c))) (w/make-options -1 8 nil 67108864))) ((r/Err e) (r/Err e)))))
-
-;; k one-entry int32 chunks.
-(def- chunk-list ((k i64) (acc (list m/Array))) -> (list m/Array)
-  (if (fx<= k 0) acc (chunk-list (fx- k 1) (cons (arr (w/int-array (m/TInt 32 t) (list k) nil)) acc))))
-
 ;; 4,096 dictionary chunks read back; 4,097 are refused as too many deltas.
 (def- deltas () -> str !io
   (let ((t0 (sys-time-ns)))
-    (match (delta-chain 4096)
+    (match (cost/delta-chain 4096)
       ((r/Ok s) (match (a/read-ipc s)
-                  ((r/Ok _tb) (match (delta-chain 4097)
+                  ((r/Ok _tb) (match (cost/delta-chain 4097)
                                 ((r/Ok s2) (match (a/read-ipc s2)
                                              ((r/Err e) (if (fx>= (string-find e "too many dictionary deltas" 0) 0) (str (ms t0)) ""))
                                              (_ "")))
@@ -141,52 +117,6 @@
     (if (and (match huge ((r/Ok tb) (fx= (m/batch-length (car (a/table-batches tb))) 2147483647)) (_ nil)) (r/err-p big) (r/err-p (w/null-array 33554432))
              (fx< t1 20000))
       (cat (str t1) "us") "")))
-
-;; Encapsulates a message with 8-byte metadata alignment for fast batch replication.
-(def- enc-aligned ((x fb/Fb) (body str)) -> str
-  (match (fb/finish x)
-    ((r/Ok b)
-     (let* ((pad (fxand (fx- 0 (len b)) 7))
-            (pb (if (fx= pad 0) b (cat b (sub (bytes-u64 0) 0 pad)))))
-       (cat (bytes-u32 4294967295) (bytes-u32 (len pb)) pb body)))
-    (_ "")))
-
-;; Builds a stream with k dictionary chunks (1 int32 entry each, values 1..k) followed by nb 1-row batches referencing index k - 1.
-(def- dict-many-stream ((k i64) (nb i64)) -> str
-  (match (delta-chain k)
-    ((r/Ok s1)
-     (let* ((prefix (sub s1 0 (fx- (len s1) 8)))
-            (rb (m/record-batch-fb 1 (list (cons 1 0)) (list (cons 0 0) (cons 0 4)) -1))
-            (rb-msg (enc-aligned (m/message-fb 3 rb 8 nil) (cat (bytes-u32 (fx- k 1)) (bytes-u32 0)))))
-       (cat prefix (th/rep rb-msg (fx- nb 1)) (bytes-u32 4294967295) (bytes-u32 0))))
-    (_ "")))
-
-;; Measures reading a k-chunk dictionary stream with 20,000 1-row batches, returning ms or -1 on value/count mismatch.
-(def- read-dict-many-ms ((wire str) (expect-val i64)) -> i64 !io
-  (let* ((t0 (sys-time-ns))
-         (res (a/read-stream wire))
-         (dt (ms t0)))
-    (match res
-      ((r/Ok tb)
-       (let ((bs (a/table-batches tb)))
-         (if (fx= (len bs) 20000)
-           (let* ((dv0 (a/dict-value (at (m/batch-columns (car bs)) 0) 0))
-                  (dvn (a/dict-value (at (m/batch-columns (nth 19999 bs)) 0) 0)))
-             (if (and (not (null dv0)) (not (null dvn))
-                      (= (a/int-at (car dv0) (cdr dv0)) expect-val)
-                      (= (a/int-at (car dvn) (cdr dvn)) expect-val))
-               dt -1))
-           -1)))
-      (_ -1))))
-
-;; 20,000 one-row batches over a 4,096-chunk dictionary must stay O(1) per batch (within 3x + 60 ms of a 1-chunk dict).
-(def- dict-many-batches () -> str !io
-  (let* ((w1 (dict-many-stream 1 20000))
-         (w4096 (dict-many-stream 4096 20000))
-         (t1 (read-dict-many-ms w1 1))
-         (t4096 (read-dict-many-ms w4096 4096)))
-    (if (and (fx>= t1 0) (fx>= t4096 0) (fx< t4096 3000) (fx<= t4096 (fx+ (fx* 3 t1) 60)))
-      (cat (str t4096) "/" (str t1)) "")))
 
 ;; Verifies 1-spec 17 MiB flat bucket and >= 12 x 17 MiB (> 16 MiB slab cap) LZ4 parallel jobs decode cleanly.
 (def- big-lz4-17m () -> str !io
@@ -253,53 +183,30 @@
          (ok (and (fx= (len rs) 40) (check-alt-res rs 0 40 sz 65 66))))
     (if (and ok (fx< dt 5000)) (str dt) "")))
 
-;; Builds 32-bit offsets 0, stride, 2*stride, ..., n*stride.
-(def- mk-u32-stride-offs ((i i64) (n i64) (stride i64) (sb !strbuf)) -> str
-  (if (fx> i n) (strbuf-to-str sb) (mk-u32-stride-offs (fx+ i 1) n stride (strbuf-push-u32! sb (fx* i stride)))))
+;; The inputs of growth/arrow_cost.aln at their full size. Each takes under 100 ms and may take 3 s, or 1 s for the texts, to
+;; build and read. How the work grows is counted in tests/stdlib/growth/growth_test.aln.
+(def- growth-inputs () -> str !io
+  (let* ((a (within 3000 16000 (lambda () -> i64 (cost/read-lz4 16000 1)))) (b (within 3000 16000 (lambda () -> i64 (cost/cursor-lz4 16000 1))))
+         (c (within 3000 1 (lambda () -> i64 (cost/read-dict 1 20000 1)))) (d (within 3000 4096 (lambda () -> i64 (cost/read-dict 4096 20000 1))))
+         (e (within 1000 1 (lambda () -> i64 (cost/utf8-shared 0 65536 1)))) (f (within 1000 1 (lambda () -> i64 (cost/utf8-shared 1 32768 1)))))
+    (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0) (fx< e 0) (fx< f 0)) ""
+      (cat (str a) "/" (str b) "/" (str c) "/" (str d) "/" (str e) "/" (str f)))))
 
-;; Builds a TUtf8 array of rows copies of chunk inside a shared backing string with tail > span >= 4096.
-(def- mk-shared-utf8-scale ((chunk str) (rows i64)) -> m/Array
-  (let* ((clen (len chunk)) (span (fx* rows clen))
-         (body (th/rep-strbuf chunk rows (strbuf-new span)))
-         (pad (bytes-from-tvec (u8-vec-make (fx+ span 4096) 65) 0 (fx+ span 4096)))
-         (backing (cat "HDR01234" body pad))
-         (offs (mk-u32-stride-offs 0 rows clen (strbuf-new (fx* (fx+ rows 1) 4)))))
-    (m/make-array (m/TUtf8) rows 0 (m/empty-buf) (m/make-buf offs 0 (len offs))
-                  (m/make-buf backing 8 span) (vec) nil)))
-
-;; Times validate-array-full on arr (returns ms, or -1 on error).
-(def- time-utf8-val-ms ((arr m/Array)) -> i64 !io
-  (let* ((t0 (sys-time-ns)) (res (rd/validate-array-full arr)) (dt (ms t0)))
-    (if (r/ok-p res) dt -1)))
-
-;; Verifies linear scaling of shared-backing UTF-8 validation on realistic UTF-8 JSON/TSV and hostile
-;; interleaved (64 quotes + 2-byte UTF-8) * N (tail > span >= 4096).
-(def- utf8-shared-linear () -> str !io
-  (let* ((e-ac (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 195) 169)))
-         (u-um (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 195) 188)))
-         (tsv (cat "{\"id\":123,\"name\":\"caf" e-ac "\"}\t\"M" u-um "nchen\"\n"))
-         (q64 (cat (th/rep-strbuf "\"" 64 (strbuf-new 64)) e-ac))
-         (t-tsv1 (time-utf8-val-ms (mk-shared-utf8-scale tsv 32768)))
-         (t-tsv2 (time-utf8-val-ms (mk-shared-utf8-scale tsv 65536)))
-         (t-hos1 (time-utf8-val-ms (mk-shared-utf8-scale q64 16384)))
-         (t-hos2 (time-utf8-val-ms (mk-shared-utf8-scale q64 32768))))
-    (if (and (fx>= t-tsv1 0) (fx>= t-tsv2 0) (fx>= t-hos1 0) (fx>= t-hos2 0)
-             (fx< t-tsv2 1000) (fx<= t-tsv2 (fx+ (fx* 3 t-tsv1) 50))
-             (fx< t-hos2 1000) (fx<= t-hos2 (fx+ (fx* 3 t-hos1) 50)))
-      (cat (str t-tsv1) "/" (str t-tsv2) "/" (str t-hos1) "/" (str t-hos2))
-      "")))
+;; Milliseconds that f takes to return want, or -1 if it returns something else or takes max or longer.
+(def- within ((max i64) (want i64) (f (fn () i64))) -> i64 !io
+  (let* ((t0 (sys-time-ns)) (got (f)) (t (ms t0))) (if (and (fx= got want) (fx< t max)) t -1)))
 
 ;; Runs the gates and prints their timings.
 (def main () -> str !io
   (let* ((tb (table 1000000)) (sc (car tb)) (b (cdr tb))
          (sp (cycle sc b nil -1 2000 1000)) (fp (cycle sc b t -1 2000 1000)) (sl (cycle sc b nil 0 6000 2000)) (fl (cycle sc b t 0 6000 2000))
-         (mb (many-batches)) (cb (compressed-batches)) (dl (deltas)) (dm (dict-many-batches)) (bm (bomb)) (tr (traps))
-         (b17 (big-lz4-17m)) (ov40 (ov-raw-40x5m)) (u8l (utf8-shared-linear)))
-    (if (or (equal sp "") (equal fp "") (equal sl "") (equal fl "") (equal mb "") (equal cb "") (equal dl "") (equal dm "")
-            (equal bm "") (equal tr "") (equal b17 "") (equal ov40 "") (equal u8l ""))
-      (cat "FAIL: arrow scale stream=" sp " file=" fp " stream-lz4=" sl " file-lz4=" fl " batches=" mb " lz4-batches=" cb " deltas=" dl
-           " dict-20k=" dm " bomb=" bm " traps=" tr " lz4-12x17m=" b17 " ov-40x5m=" ov40 " utf8-lin=" u8l)
+         (mb (many-batches)) (gi (growth-inputs)) (dl (deltas)) (bm (bomb)) (tr (traps))
+         (b17 (big-lz4-17m)) (ov40 (ov-raw-40x5m)))
+    (if (or (equal sp "") (equal fp "") (equal sl "") (equal fl "") (equal mb "") (equal gi "") (equal dl "")
+            (equal bm "") (equal tr "") (equal b17 "") (equal ov40 ""))
+      (cat "FAIL: arrow scale stream=" sp " file=" fp " stream-lz4=" sl " file-lz4=" fl " batches=" mb " growth-inputs=" gi " deltas=" dl
+           " bomb=" bm " traps=" tr " lz4-12x17m=" b17 " ov-40x5m=" ov40)
       (cat "ARROW_SCALE_OK rows=1000000 write/read-ms stream=" sp " file=" fp " stream-lz4=" sl " file-lz4=" fl
-           " 20k-batches-ms=" mb " 16k-lz4-batches-ms(read-stream/cursor)=" cb " 4096-deltas-ms=" dl
-           " dict-4096x20k-ms(4096/1)=" dm " lz4-bomb-ms(full/refused/frame-bytes)=" bm
-           " traps=" tr " lz4-12x17m-ms=" b17 " ov-40x5m-ms=" ov40 " utf8-lin=" u8l))))
+           " 20k-batches-ms=" mb " growth-inputs-ms=" gi " 4096-deltas-ms=" dl
+           " lz4-bomb-ms(full/refused/frame-bytes)=" bm
+           " traps=" tr " lz4-12x17m-ms=" b17 " ov-40x5m-ms=" ov40))))

@@ -43,20 +43,19 @@
           (t (cat "PNG_SCALE_OK bomb_us=" (str bomb-us) " ck10k_us=" (str ck10k-us) " h2_ms=" (str h2-ms)))))))
 
   ;; Runs the JPEG section: 15 fixtures (incl. 256x256 prog 4:2:0), 256x256 throughput gate, and H3 80-scan gate.
+  ;; How the work grows with the scans is counted in tests/stdlib/growth/growth_test.aln.
   (def run-jpeg-section () -> str (!io !fs-ro)
     (if (not (verify-jpg-fixtures))
       "FAIL: vendored JPEG fixtures"
       (let* ((jpg256 (read-file "tests/data/image/jpg_scale_256.jpg"))
              (jpg-us (best-jpg-us jpg256 5 -1))
-             (ms10-us (best-jpg-us (make-multiscan-jpg 10) 3 -1))
-             (ms80-us (best-jpg-us (make-multiscan-jpg 80) 3 -1))
-             (base-us (if (fx< ms10-us 500) 500 ms10-us)))
+             (ms80-us (best-jpg-us (make-multiscan-jpg 80) 3 -1)))
         (cond
           ((or (fx< jpg-us 0) (fx>= jpg-us 100000))
            (cat "FAIL: 256x256 JPEG decode took " (str jpg-us) " us (limit 100000)"))
-          ((or (fx< ms10-us 0) (fx< ms80-us 0) (fx> ms80-us (fx* base-us 16)) (fx>= ms80-us 250000))
-           (cat "FAIL: H3 80-scan baseline JPEG took " (str ms80-us) " us vs 10-scan " (str ms10-us) " us"))
-          (t (cat "JPEG_SCALE_OK jpg256_us=" (str jpg-us) " ms10_us=" (str ms10-us) " ms80_us=" (str ms80-us)))))))
+          ((or (fx< ms80-us 0) (fx>= ms80-us 250000))
+           (cat "FAIL: H3 80-scan baseline JPEG took " (str ms80-us) " us (limit 250000)"))
+          (t (cat "JPEG_SCALE_OK jpg256_us=" (str jpg-us) " ms80_us=" (str ms80-us)))))))
 
   ;; Runs the Image section: 256x256 PNG decode + bilinear/area resize + CHW f32 normalize scale gate.
   (def run-image-section () -> str (!io !fs-ro)
