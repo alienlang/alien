@@ -51,9 +51,9 @@
   (struct ProjChunk
     (lo i64) (cnt i64) (dnorms f64-vec) (pnorms f32-vec) (cols (vec f32-vec)))
 
-  ;; Bundle describing an exact brute-force scan context (raw data, optional centered/scaled slab, optional chunked transposed orthonormal projection for exact Pythagorean axpy early-abandon, and certificate params).
+  ;; Bundle describing an exact brute-force scan context (kcand 0 selects the plain f64 scan, raw data, optional centered/scaled slab, optional chunked transposed orthonormal projection for exact Pythagorean axpy early-abandon, and certificate params).
   (struct ExactCtx
-    (mc i64) (n i64) (dim i64) (stride i64) (b i64) (ki i64) (kcand i64) (d1 i64)
+    (mc i64) (n i64) (dim i64) (ki i64) (kcand i64) (d1 i64)
     (data f32-vec) (dnorms f64-vec) (norms-a f64-vec) (scan-data f32-vec) (scan-norms f64-vec)
     (urows (vec f32-vec)) (pchunks (vec ProjChunk)) (seq-ids i32-vec)
     (center f64-vec) (scale f64) (rmax f64))
@@ -330,50 +330,66 @@
 
   ;; 2. Provably-Exact Brute-Force Top-K (AVX2 + exactness certificate + f64 fallback)
 
-  ;; Exact f64 distance between query q[qoff..qoff+dim) (norm2 qn2) and raw data row doff (norm2 vn2).
+  ;; Exact f64 distance between query q[qoff..qoff+dim) (norm2 qn2) and raw data row id. Cosine takes the exact row norm2 from dnorms, or computes it when dnorms is empty.
   (def- exact-dist-raw ((mc i64) (q f32-vec) (qoff i64) (qn2 f64)
-                        (data f32-vec) (doff i64) (vn2 f64) (dim i64)) -> f64
-    (cond
-      ((fx= mc 0) (h/ann-exact-l2-at q qoff data doff 0 dim 0.0))
-      ((fx= mc 1)
-       (if (or (not (f64> qn2 0.0)) (not (f64> vn2 0.0)))
-         1.0
-         (let* ((dot (h/ann-exact-dot-at q qoff data doff 0 dim 0.0))
-                (den (f64* (f64sqrt qn2) (f64sqrt vn2)))
-                (cos (if (f64> den 0.0) (f64/ dot den) 0.0))
-                (c (cond ((f64> cos 1.0) 1.0) ((f64< cos -1.0) -1.0) (t cos))))
-           (f64- 1.0 c))))
-      (t (f64- 0.0 (h/ann-exact-dot-at q qoff data doff 0 dim 0.0)))))
+                        (data f32-vec) (dnorms f64-vec) (id i64) (dim i64)) -> f64
+    (let* ((doff (fx* id dim))
+           (vn2 (cond
+                  ((not (fx= mc 1)) 0.0)
+                  ((fx> (f64-vec-len dnorms) 0) (f64-vec-ref dnorms id))
+                  (t (h/ann-row-norm2-f64 data doff dim)))))
+      (cond
+        ((fx= mc 0) (h/ann-exact-l2-at q qoff data doff 0 dim 0.0))
+        ((fx= mc 1)
+         (if (or (not (f64> qn2 0.0)) (not (f64> vn2 0.0)))
+           1.0
+           (let* ((dot (h/ann-exact-dot-at q qoff data doff 0 dim 0.0))
+                  (den (f64* (f64sqrt qn2) (f64sqrt vn2)))
+                  (cos (if (f64> den 0.0) (f64/ dot den) 0.0))
+                  (c (cond ((f64> cos 1.0) 1.0) ((f64< cos -1.0) -1.0) (t cos))))
+             (f64- 1.0 c))))
+        (t (f64- 0.0 (h/ann-exact-dot-at q qoff data doff 0 dim 0.0))))))
 
   ;; Full-precision f64 brute-force scan over all n rows (used for n <= 64 or whenever certificate fails).
   (def- exact-f64-scan ((mc i64) (data f32-vec) (dnorms f64-vec) (n i64) (dim i64)
                         (q f32-vec) (qoff i64) (qn2 f64) (i i64) (acc (list AnnHit))) -> (list AnnHit)
     (if (fx>= i n)
       acc
-      (let* ((vn2 (if (fx= mc 0) 0.0 (f64-vec-ref dnorms i)))
-             (d (exact-dist-raw mc q qoff qn2 data (fx* i dim) vn2 dim)))
+      (let ((d (exact-dist-raw mc q qoff qn2 data dnorms i dim)))
         (exact-f64-scan mc data dnorms n dim q qoff qn2 (fx+ i 1) (cons (h/make-annhit i d) acc)))))
 
   ;; Takes the first ki elements of a sorted AnnHit vector.
   (def- take-hits ((v (vec AnnHit)) (i i64) (ki i64) (acc (list AnnHit))) -> (vec AnnHit)
     (if (fx>= i ki) (apply vec (reverse acc)) (take-hits v (fx+ i 1) ki (cons (vec-ref v i) acc))))
 
-  ;; Exact f64 top-k for one query q[qoff..qoff+dim).
-  (def- exact-one-f64 ((mc i64) (data f32-vec) (dnorms f64-vec) (n i64) (dim i64)
-                       (q f32-vec) (qoff i64) (qn2 f64) (ki i64)) -> (vec AnnHit)
-    (let ((sorted (h/ann-sort-hits (exact-f64-scan mc data dnorms n dim q qoff qn2 0 nil))))
-      (take-hits sorted 0 (_cu/imin ki (len sorted)) nil)))
+  ;; Exact f64 top-k for query i (norm2 qn2).
+  (def- exact-one-f64 ((ctx ExactCtx) (queries f32-vec) (i i64) (qn2 f64)) -> (vec AnnHit)
+    (let* ((d (exactctx-dim ctx))
+           (sorted (h/ann-sort-hits (exact-f64-scan (exactctx-mc ctx) (exactctx-data ctx) (exactctx-dnorms ctx)
+                                      (exactctx-n ctx) d queries (fx* i d) qn2 0 nil))))
+      (take-hits sorted 0 (_cu/imin (exactctx-ki ctx) (len sorted)) nil)))
 
   ;; Exact cosine hits for a zero query vector (all ids have cosine distance 1.0, ordered 0..ki-1).
   (def- zero-cosine-hits ((i i64) (ki i64) (acc (list AnnHit))) -> (vec AnnHit)
     (if (fx>= i ki) (apply vec (reverse acc)) (zero-cosine-hits (fx+ i 1) ki (cons (h/make-annhit i 1.0) acc))))
 
-  ;; Computes exact f64 squared row norms for all n rows into out[0..n), returning (out . max-n2).
-  (def- fill-norms-f64! ((v f32-vec) (i i64) (n i64) (dim i64) (mx f64) (out !f64-vec)) -> (pair f64-vec f64)
-    (if (fx>= i n)
-      (cons out mx)
-      (let ((sq (h/ann-row-norm2-f64 v (fx* i dim) dim)))
-        (fill-norms-f64! v (fx+ i 1) n dim (if (f64> sq mx) sq mx) (f64-vec-set out i sq)))))
+  ;; Computes exact f64 squared row norms for rows [i..hi) into dn[(i-lo)..(hi-lo)), returning (dn . max-n2).
+  (def- fill-norms-f64-range! ((data f32-vec) (lo i64) (i i64) (hi i64) (dim i64) (mx f64) (dn !f64-vec)) -> (pair f64-vec f64)
+    (if (fx>= i hi) (cons dn mx)
+      (let ((sq (h/ann-row-norm2-f64 data (fx* i dim) dim)))
+        (fill-norms-f64-range! data lo (fx+ i 1) hi dim (if (f64> sq mx) sq mx) (f64-vec-set dn (fx- i lo) sq)))))
+
+  (def- join-norm-vecs! ((parts (vec f64-vec)) (i i64) (np i64) (off i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i np) out
+      (let* ((dv (vec-ref parts i)) (cnt (f64-vec-len dv)))
+        (join-norm-vecs! parts (fx+ i 1) np (fx+ off cnt) (copy-f64-chunk! dv out off 0 cnt)))))
+
+  (def- exact-norms ((data f32-vec) (n i64) (d i64) (nt i64)) -> f64-vec
+    (if (and (fx> nt 1) (fx>= n 8192))
+      (let* ((ranges (h/ann-chunk-ranges n (h/ann-par-chunks n nt)))
+             (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> f64-vec (car (fill-norms-f64-range! data (car rg) (car rg) (cdr rg) d 0.0 (f64-vec-make (fx- (cdr rg) (car rg)) 0.0)))) ranges)))
+        (join-norm-vecs! parts 0 (len parts) 0 (f64-vec-make n 0.0)))
+      (car (fill-norms-f64-range! data 0 0 n d 0.0 (f64-vec-make n 0.0)))))
 
   ;; 2b. Pivoted Modified Gram-Schmidt Orthonormal Subspace Exact Lower Bound
 
@@ -598,13 +614,33 @@
       (let ((idx (fx+ (fx/ (fx* s n) nh) shift)))
         (fill-heldout-ids! (i32-vec-set out (fx+ ns s) (if (fx< idx n) idx (fx- n 1))) n ns nh shift (fx+ s 1)))))
 
-  ;; Attempts to build a 16-dim pivoted-MGS orthonormal f32 basis. When strict? is t (Cosine/Dot), validates on 32 disjoint held-out rows with nk=4 bailout and 0.35 floor; when nil (L2), uses original 64-sample acceptance rule.
-  (def- try-build-mgs ((data f32-vec) (n i64) (d i64) (strict? bool)) -> (pair i64 (vec f32-vec))
-    (let ((ef32 (f32-vec-make 0 0.0)))
+  ;; Factor that scales row id to unit length: read from inv, or from the exact squared norms when inv is empty (0.0 for a zero row).
+  (def- unit-scale ((inv &f64-vec) (norms &f64-vec) (id i64)) -> f64
+    (if (fx> (f64-vec-len inv) 0) (f64-vec-ref inv id)
+      (let ((sq (f64-vec-ref norms id))) (if (f64> sq 0.0) (f64/ 1.0 (f64sqrt sq)) 0.0))))
+
+  ;; Scales rows [i..n) of data to unit length into out.
+  (def- unit-mat! ((data f32-vec) (inv &f64-vec) (norms &f64-vec) (i i64) (n i64) (d i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i n) out
+      (let ((off (fx* i d)))
+        (unit-mat! data inv norms (fx+ i 1) n d (fill-scaled! data 0 (unit-scale inv norms i) off (fx+ off d) out)))))
+
+  ;; Copies rows ids[i..cnt) of data, scaled to unit length, into out.
+  (def- unit-rows! ((data f32-vec) (inv &f64-vec) (norms &f64-vec) (ids &i32-vec) (i i64) (cnt i64) (d i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i cnt) out
+      (let* ((id (i32-vec-ref ids i)) (dst (fx* i d)))
+        (unit-rows! data inv norms ids (fx+ i 1) cnt d
+          (fill-scaled! data (fx- (fx* id d) dst) (unit-scale inv norms id) dst (fx+ dst d) out)))))
+
+  ;; Attempts to build a 16-dim pivoted-MGS orthonormal f32 basis. Cosine (mc 1, on unit sample rows) and Dot (mc 2) validate on 32 disjoint held-out rows with nk=4 bailout and 0.35 floor; L2 (mc 0) uses original 64-sample acceptance rule.
+  (def- try-build-mgs ((mc i64) (raw f32-vec) (inv f64-vec) (norms f64-vec) (n i64) (d i64)) -> (pair i64 (vec f32-vec))
+    (let ((ef32 (f32-vec-make 0 0.0)) (strict? (fx> mc 0)))
       (if (and strict? (fx< n 128)) (cons 0 (vec-make 0 ef32))
         (let* ((ns (_cu/imin n 64)) (nh (if strict? 32 0)) (ntot (fx+ ns nh)) (hlo (if strict? ns 0)) (kmax 16)
                ((s0 !i32-vec) (fill-sample-ids! (i32-vec-make ntot 0) n ns 0))
-               (sids (if strict? (fill-heldout-ids! s0 n ns nh (fx/ n 128) 0) s0))
+               (rids (if strict? (fill-heldout-ids! s0 n ns nh (fx/ n 128) 0) s0))
+               (data (if (fx= mc 1) (unit-rows! raw inv norms rids 0 ntot d (f32-vec-make (fx* ntot d) 0.0)) raw))
+               (sids (if (fx= mc 1) (fill-range-ids! (i32-vec-make ntot 0) 0 0 ntot) rids))
                ((res0 !f64-vec) (fill-sample-res! data sids d ntot 0 (f64-vec-make ntot 0.0)))
                (tot (sum-f64-b res0 0 ns 0.0))
                (htot (if strict? (sum-f64-b res0 ns ntot 0.0) tot)))
@@ -681,8 +717,7 @@
 
   ;; Copies chunk f64-vec src[0..cnt) into dst[off..off+cnt).
   (def- copy-f64-chunk! ((src &f64-vec) (dst !f64-vec) (off i64) (j i64) (cnt i64)) -> !f64-vec
-    (if (fx>= j cnt) dst
-      (copy-f64-chunk! src (f64-vec-set dst (fx+ off j) (f64-vec-ref src j)) off (fx+ j 1) cnt)))
+    (if (fx>= j cnt) dst (copy-f64-chunk! src (f64-vec-set dst (fx+ off j) (f64-vec-ref src j)) off (fx+ j 1) cnt)))
 
   ;; Joins parallel norm chunks into contiguous out-t, out-a, total sum, and global max.
   (def- join-norm-chunks! ((parts (vec (tuple f64-vec f64-vec f64 f64))) (i i64) (np i64) (off i64)
@@ -744,19 +779,12 @@
       (let ((df (f64- (f32-vec-ref data (fx+ roff j)) (f64-vec-ref mu j))))
         (shift-n2 data roff mu (fx+ j 1) dim (f64+ acc (f64* df df))))))
 
-  ;; Max shifted squared norm over ns evenly-spaced sample rows.
+  ;; Max shifted squared norm over ns evenly-spaced sample rows (every row when ns = n).
   (def- sample-var ((data f32-vec) (mu f64-vec) (n i64) (dim i64) (ns i64) (k i64) (mx f64)) -> f64
     (if (fx>= k ns)
       mx
       (let ((v (shift-n2 data (fx* (fx/ (fx* k n) ns) dim) mu 0 dim 0.0)))
         (sample-var data mu n dim ns (fx+ k 1) (if (f64> v mx) v mx)))))
-
-  ;; Max shifted squared norm over all n rows.
-  (def- all-max-shift-n2 ((data f32-vec) (mu f64-vec) (i i64) (n i64) (dim i64) (mx f64)) -> f64
-    (if (fx>= i n)
-      mx
-      (let ((v (shift-n2 data (fx* i dim) mu 0 dim 0.0)))
-        (all-max-shift-n2 data mu (fx+ i 1) n dim (if (f64> v mx) v mx)))))
 
   ;; Copies centered+scaled rows (data[i] - mu) * sc into flat f32-vec out[0..n*dim) and exact norms into snorms[0..n).
   (def- fill-shifted-row! ((data f32-vec) (roff i64) (mu f64-vec) (sc f64) (j i64) (dim i64)
@@ -783,18 +811,6 @@
       (fill-scaled! src off scale (fx+ j 1) end
         (f32-vec-set out j (f64* scale (f32-vec-ref src (fx+ off j)))))))
 
-  ;; Compute the cosine normalization or L2 scale once per row, outside the contiguous lane loop.
-  (def- build-scaled-mat! ((data f32-vec) (dnorms f64-vec) (sc f64) (unit? bool) (i i64) (n i64) (dim i64)
-                           (out !f32-vec) (snorms !f64-vec)) -> (pair f32-vec f64-vec)
-    (if (fx>= i n)
-      (cons out snorms)
-      (let* ((sq (f64-vec-ref dnorms i))
-             (w (if unit? (if (f64> sq 0.0) (f64/ 1.0 (f64sqrt sq)) 0.0) sc))
-             (n2 (if unit? (if (f64> sq 0.0) 1.0 0.0) (f64* sq (f64* sc sc))))
-             (off (fx* i dim))
-             ((o1 !f32-vec) (fill-scaled! data 0 w off (fx+ off dim) out)))
-        (build-scaled-mat! data dnorms sc unit? (fx+ i 1) n dim o1 (f64-vec-set snorms i n2)))))
-
   ;; Fills reusable query vector qbuf[0..dim) with -2 * (queries[qoff+j] - mu[j]) * scale in place.
   (def- fill-shifted-q! ((queries f32-vec) (qoff i64) (mu f64-vec) (scale f64) (j i64) (dim i64)
                          (qbuf !f32-vec)) -> !f32-vec
@@ -803,30 +819,16 @@
       (let ((v (f64* -2.0 (f64* (f64- (f32-vec-ref queries (fx+ qoff j)) (f64-vec-ref mu j)) scale))))
         (fill-shifted-q! queries qoff mu scale (fx+ j 1) dim (f32-vec-set qbuf j v)))))
 
-  ;; Computes exact f64 row norms for [lo..hi) into a flat !f64-vec chunk (zero-copy pmap-vec leaf, 80 KiB/10k rows).
-  (def- fill-norms-f64-range! ((data f32-vec) (lo i64) (i i64) (hi i64) (dim i64) (dn !f64-vec)) -> f64-vec
-    (if (fx>= i hi) dn
-      (fill-norms-f64-range! data lo (fx+ i 1) hi dim
-        (f64-vec-set dn (fx- i lo) (h/ann-row-norm2-f64 data (fx* i dim) dim)))))
-
-  ;; Joins flat f64-vec norm chunks into one contiguous f64-vec.
-  (def- join-f64-chunks! ((parts (vec f64-vec)) (i i64) (np i64) (off i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i np) out
-      (let* ((dv (vec-ref parts i)) (cnt (f64-vec-len dv)))
-        (join-f64-chunks! parts (fx+ i 1) np (fx+ off cnt) (copy-f64-chunk! dv out off 0 cnt)))))
-
-  ;; Builds exact f64 norms (zero-copy parallel f64-vec leaf when nt > 1 and n >= 8192) and single-alloc unit-normalized f32 matrix.
-  (def- build-unit-and-norms ((data f32-vec) (n i64) (dim i64) (nt i64)) -> (pair f32-vec f64-vec)
-    (let* ((dn (if (and (fx> nt 1) (fx>= n 8192))
-                 (let* ((ranges (h/ann-chunk-ranges n (h/ann-par-chunks n nt)))
-                        (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> f64-vec
-                                           (fill-norms-f64-range! data (car rg) (car rg) (cdr rg) dim
-                                             (f64-vec-make (fx- (cdr rg) (car rg)) 0.0)))
-                                         ranges)))
-                   (join-f64-chunks! parts 0 (len parts) 0 (f64-vec-make n 0.0)))
-                 (car (fill-norms-f64! data 0 n dim 0.0 (f64-vec-make n 0.0)))))
-           (um (build-scaled-mat! data dn 1.0 t 0 n dim (f32-vec-make (fx* n dim) 0.0) (f64-vec-make n 0.0))))
-      (cons (car um) dn)))
+  ;; Fills out[0..n) with inverse row norms (0.0 for zero rows) from f32 squares, or exact squares when rows are too short to repay the kernel call. Returns an empty vector when a row is non-finite or a nonzero row has a norm outside 1e-15..1e15. Inside that range raw f32 dots cannot overflow. Single products can still underflow; the range does not rule that out, it only keeps the resulting error far below the certificate margin.
+  (def- fill-inv-norms! ((data f32-vec) (i i64) (n i64) (d i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((off (fx* i d))
+             (n2 (if (fx< d 16) (h/ann-row-norm2-f64 data off d) (f32-vec-dot-at data off data off d))))
+        (cond
+          ((and (f64> n2 1.0e-30) (f64< n2 1.0e30))
+           (fill-inv-norms! data (fx+ i 1) n d (f64-vec-set out i (f64/ 1.0 (f64sqrt n2)))))
+          ((f64= (h/ann-row-norm2-f64 data off d) 0.0) (fill-inv-norms! data (fx+ i 1) n d out))
+          (t (f64-vec-make 0 0.0))))))
 
   ;; Checks the provable exactness certificate after computing exact f64 distances on kcand candidates; for L2 it also budgets binary64 rounding of lb and of every exact distance (scale |q|^2), so far queries keep f64 ties.
   (def- cert-passes? ((ctx ExactCtx) (qn2-eff f64) (kw f64) (dk f64)) -> bool
@@ -855,36 +857,17 @@
                 (lb (f64- kw delta)))
            (and (h/ann-finite? lb) (f64> lb dk)))))))
 
-  ;; Fills sequential row indices [i..n) into out in 4x-unrolled strides for 4-row AVX2 f32-vec-dot-batch.
-  (def- fill-seq-ids! ((out !i32-vec) (i i64) (n i64)) -> i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (fill-seq-ids!
-         (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set out i i) (fx+ i 1) (fx+ i 1))
-                        (fx+ i 2) (fx+ i 2)) (fx+ i 3) (fx+ i 3))
-         (fx+ i 4) n))
-      ((fx< i n) (fill-seq-ids! (i32-vec-set out i i) (fx+ i 1) n))
-      (t out)))
-
   ;; Extracts and certifies top-k exact hits for query i from borrowed beam s at offset boff (strictly self-tail).
-  ;; When allow-retry is t and certification fails, returns empty (vec) so finish-qtile! can batch-retry with wider kcand2
-  ;; on the fast AVX2/subspace path before ever falling back to exact-one-f64 (seals H2 at 0.0% pass-1 cost!).
+  ;; When certification fails, returns empty (vec): finish-qtile! then batch-retries with wider kcand2 on the fast
+  ;; AVX2/subspace path, and finish-retry-sub! falls back to exact-one-f64 (seals H2 at 0.0% pass-1 cost!).
   (def- exact-cert-extract ((s &f64-vec) (boff i64) (ctx ExactCtx) (queries f32-vec) (qn2 f64)
-                            (i i64) (qn2-eff f64) (kw f64) (j i64) (hacc (list AnnHit))
-                            (allow-retry bool)) -> (vec AnnHit)
+                            (i i64) (qn2-eff f64) (kw f64) (j i64) (hacc (list AnnHit))) -> (vec AnnHit)
     (let ((kcand (exactctx-kcand ctx)))
       (if (fx>= j kcand)
         (let* ((sorted (h/ann-sort-hits hacc))
                (ki (exactctx-ki ctx))
                (dk (if (fx>= (len sorted) ki) (h/annhit-dist (vec-ref sorted (fx- ki 1))) 1.0e308)))
-          (cond
-            ((cert-passes? ctx qn2-eff kw dk)
-             (take-hits sorted 0 (_cu/imin ki (len sorted)) nil))
-            (allow-retry (vec))
-            (t
-             (exact-one-f64 (exactctx-mc ctx) (exactctx-data ctx) (exactctx-dnorms ctx)
-               (exactctx-n ctx) (exactctx-dim ctx) queries (fx* i (exactctx-dim ctx))
-               qn2 ki))))
+          (if (cert-passes? ctx qn2-eff kw dk) (take-hits sorted 0 (_cu/imin ki (len sorted)) nil) (vec)))
         (let ((key (f64-vec-ref s (fx+ boff (fx+ 4 (fx* 2 j))))))
           (if (not (f64< key 1.0e299))
             (let* ((sorted (h/ann-sort-hits hacc))
@@ -892,12 +875,10 @@
               (take-hits sorted 0 (_cu/imin ki (len sorted)) nil))
             (let* ((id (f64->int (f64-vec-ref s (fx+ boff (fx+ 5 (fx* 2 j))))))
                    (d (exactctx-dim ctx))
-                   (mc (exactctx-mc ctx))
-                   (vn2 (if (fx= mc 0) 0.0 (f64-vec-ref (exactctx-dnorms ctx) id)))
-                   (dist (exact-dist-raw mc queries (fx* i d) qn2
-                           (exactctx-data ctx) (fx* id d) vn2 d)))
+                   (dist (exact-dist-raw (exactctx-mc ctx) queries (fx* i d) qn2
+                           (exactctx-data ctx) (exactctx-dnorms ctx) id d)))
               (exact-cert-extract s boff ctx queries qn2 i qn2-eff kw (fx+ j 1)
-                (cons (h/make-annhit id dist) hacc) allow-retry)))))))
+                (cons (h/make-annhit id dist) hacc))))))))
 
   ;; In-place 5-param auto-vectorizable add s[j] += norms[row0 + j] for j in [0..cnt) over an L1-hot row tile.
   (def- add-norms-off! ((s !f64-vec) (norms &f64-vec) (row0 i64) (j i64) (cnt i64)) -> !f64-vec
@@ -1003,6 +984,20 @@
            (use-avx (and (fx> lim128 j0) (h/ann-finite? th-hi) (not (f64< th-hi thresh))))
            ((sv1 !i32-vec) (if use-avx (filter-partial-1-avx! acc surv row0 j0 lim128 th-hi) surv)))
       (filter-partial-1-tail! acc sv1 row0 (if use-avx lim128 j0) cnt thresh)))
+
+  ;; In-place multiply s[j] *= inv[row0 + j]: turns raw-row dots into dots with unit rows.
+  (def- mul-norms-off! ((s !f64-vec) (inv &f64-vec) (row0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) s
+      (mul-norms-off! (f64-vec-set s j (f64* (f64-vec-ref s j) (f64-vec-ref inv (fx+ row0 j))))
+        inv row0 (fx+ j 1) cnt)))
+
+  ;; Dots qv with rows [row0..row0+cnt) into s[0..cnt), scaling raw Cosine rows by their inverse norms (none when rows are already unit).
+  (def- dot-span! ((s !f64-vec) (ctx ExactCtx) (qv f32-vec) (row0 i64) (cnt i64)) -> !f64-vec
+    (let* ((d (exactctx-dim ctx)) (sids (exactctx-seq-ids ctx))
+           ((s1 !f64-vec) (if (fx> (i32-vec-len sids) 0)
+                            (f32-vec-dot-batch qv (exactctx-scan-data ctx) d d sids row0 cnt s)
+                            (f32-vec-dot-rows qv (exactctx-scan-data ctx) d d row0 cnt s))))
+      (if (and (fx= (exactctx-mc ctx) 1) (fx> (f64-vec-len (exactctx-scan-norms ctx)) 0)) (mul-norms-off! s1 (exactctx-scan-norms ctx) row0 0 cnt) s1)))
 
   ;; Adds full row norms[surv[1+j] - lo] to s[j] for the ns surviving rows in a chunk starting at lo.
   (def- add-norms-ids-off! ((s !f64-vec) (norms &f64-vec) (surv &i32-vec) (lo i64) (j i64) (ns i64)) -> !f64-vec
@@ -1208,11 +1203,13 @@
               (fx+ q 1) (fx+ surv cs) (fx+ valid 1)))))))
 
   ;; Fast observed-selectivity probe (~25 us) on 64 rows x 4 queries gating Cosine/Dot MGS before building ProjChunks.
-  (def- mgs-probe-ok? ((mc i64) (scan-data f32-vec) (urows (vec f32-vec)) (queries f32-vec)
+  (def- mgs-probe-ok? ((mc i64) (raw f32-vec) (inv f64-vec) (norms f64-vec) (urows (vec f32-vec)) (queries f32-vec)
                        (n i64) (nq i64) (d i64) (nk i64) (kcand i64) (nt i64)) -> bool
     (let* ((np (_cu/imin n 64)) (mp (_cu/imin nq 4))
            (ksub (_cu/imin np (_cu/imax 2 (fx/ (fx+ (fx* kcand np) (fx- n 1)) n))))
-           (pids (fill-sample-ids! (i32-vec-make np 0) n np 0))
+           (rids (fill-sample-ids! (i32-vec-make np 0) n np 0))
+           (scan-data (if (fx= mc 1) (unit-rows! raw inv norms rids 0 np d (f32-vec-make (fx* np d) 0.0)) raw))
+           (pids (if (fx= mc 1) (fill-range-ids! (i32-vec-make np 0) 0 0 np) rids))
            (qids (fill-sample-ids! (i32-vec-make mp 0) nq mp 0))
            (cnum (if (fx= mc 2) (fx+ nk 1) nk))
            (pr (build-chunk-cols! scan-data urows pids d nk np 0 (vec-make cnum (f32-vec-make 0 0.0))
@@ -1277,10 +1274,10 @@
   ;; Runs Stage-2 dot-batch + norm-add + beam merge for ns surviving row IDs in sv[1..ns].
   (def- proj-stage2! ((s !f64-vec) (ctx ExactCtx) (ch ProjChunk) (qv f32-vec) (sv &i32-vec)
                       (ns i64) (boff i64) (kcand i64) (eu u8-vec)) -> !f64-vec
-    (let* ((d (exactctx-dim ctx)) (lo (projchunk-lo ch))
+    (let* ((lo (projchunk-lo ch))
            (full (fx>= (f64->int (f64-vec-ref s (fx+ boff 3))) kcand))
            (kw (if full (f64-vec-ref s (fx+ boff 4)) 1.0e308))
-           ((s1 !f64-vec) (f32-vec-dot-batch qv (exactctx-scan-data ctx) d d sv 1 ns s)))
+           ((s1 !f64-vec) (f32-vec-dot-batch qv (exactctx-scan-data ctx) (exactctx-dim ctx) (exactctx-dim ctx) sv 1 ns s)))
       (if full
         (s2-merge-filtered! s1 (projchunk-dnorms ch) sv lo 0 ns boff kw eu)
         (let (((s2 !f64-vec) (add-norms-ids-off! s1 (projchunk-dnorms ch) sv lo 0 ns)))
@@ -1336,7 +1333,7 @@
                   (thresh (if full0 (f64+ kw0 pad) (f64* 1.0e300 1.0e300))))
              (if (not (h/ann-finite? thresh))
                (let* (((s0r !f64-vec) (f64-beam-reset s0 boff kcand 0))
-                      ((s1 !f64-vec) (f32-vec-dot-rows qv (exactctx-scan-data ctx) d d lo cnt s0r))
+                      ((s1 !f64-vec) (dot-span! s0r ctx qv lo cnt))
                       ((s2 !f64-vec) (add-norms-off! s1 (projchunk-dnorms ch) 0 0 cnt))
                       ((s3 !f64-vec) (f64-beam-merge s2 0 ei lo cnt boff eu)))
                  (scan-proj-chunks! s3 a2 sv0 ctx qvs qp-flat qeff qpad ci nc tboff b0 bstr (fx+ q 1) m ei eu))
@@ -1351,7 +1348,7 @@
                            (f64+ (f64-vec-ref s (fx+ boff 4)) pad)
                            (f64* 1.0e300 1.0e300))))
              (if (not (h/ann-finite? thresh))
-               (let* (((s1 !f64-vec) (f32-vec-dot-rows qv (exactctx-scan-data ctx) d d lo cnt s))
+               (let* (((s1 !f64-vec) (dot-span! s ctx qv lo cnt))
                       ((s2 !f64-vec) (add-norms-off! s1 (projchunk-dnorms ch) 0 0 cnt))
                       ((s3 !f64-vec) (f64-beam-merge s2 0 ei lo cnt boff eu)))
                  (scan-proj-chunks! s3 a2 surv ctx qvs qp-flat qeff qpad ci nc tboff b0 bstr (fx+ q 1) m ei eu))
@@ -1390,24 +1387,27 @@
                           ((s2 !f64-vec) (f32-vec-dot-batch qv (exactctx-scan-data ctx) d d sv1 1 ns s1))
                           ((s4 !f64-vec) (s2-merge-filtered! s2 (exactctx-scan-norms ctx) sv1 0 0 ns boff kw eu)))
                      (scan-qtile-loop! s4 sv1 ctx qvs qeff qpad row0 n blk b0 bstr (fx+ q 1) m ei eu))))
-               (let* (((s1 !f64-vec) (f32-vec-dot-rows qv (exactctx-scan-data ctx) d d row0 cnt s))
+               (let* (((s1 !f64-vec) (dot-span! s ctx qv row0 cnt))
                       ((s2 !f64-vec) (add-norms-off! s1 (exactctx-scan-norms ctx) row0 0 cnt))
                       ((s3 !f64-vec) (f64-beam-merge s2 0 ei row0 cnt boff eu)))
                  (scan-qtile-loop! s3 surv ctx qvs qeff qpad row0 n blk b0 bstr (fx+ q 1) m ei eu))))
-           (let* ((sids (exactctx-seq-ids ctx))
-                  ((s1 !f64-vec)
-                   (if (fx> (i32-vec-len sids) 0)
-                     (f32-vec-dot-batch qv (exactctx-scan-data ctx) d d sids row0 cnt s)
-                     (f32-vec-dot-rows qv (exactctx-scan-data ctx) d d row0 cnt s)))
+           (let* (((s1 !f64-vec) (dot-span! s ctx qv row0 cnt))
                   ((s2 !f64-vec) (if (fx= mc 0) (add-norms-off! s1 (exactctx-scan-norms ctx) row0 0 cnt) s1))
                   ((s3 !f64-vec) (f64-beam-merge s2 0 ei row0 cnt boff eu)))
              (scan-qtile-loop! s3 surv ctx qvs qeff qpad row0 n blk b0 bstr (fx+ q 1) m ei eu)))))))
 
-  ;; Clones ExactCtx with a wider candidate beam kcand2 for H2 tier-2 retry on tie-heavy queries.
-  (def- exactctx-with-kcand ((ctx ExactCtx) (kcand2 i64)) -> ExactCtx
-    (make-exactctx (exactctx-mc ctx) (exactctx-n ctx) (exactctx-dim ctx) (exactctx-stride ctx)
-      (exactctx-b ctx) (exactctx-ki ctx) kcand2 (exactctx-d1 ctx) (exactctx-data ctx)
-      (exactctx-dnorms ctx) (exactctx-norms-a ctx) (exactctx-scan-data ctx) (exactctx-scan-norms ctx)
+  ;; Gives a Cosine context that lacks exact row norms a filled copy, so repeated f64 scans share them.
+  (def- with-exact-norms ((ctx ExactCtx)) -> ExactCtx
+    (let ((n (exactctx-n ctx)))
+      (if (and (fx= (exactctx-mc ctx) 1) (fx= (f64-vec-len (exactctx-dnorms ctx)) 0))
+        (exactctx-with ctx (exactctx-kcand ctx)
+          (exact-norms (exactctx-data ctx) n (exactctx-dim ctx) 1))
+        ctx)))
+
+  ;; Clones ExactCtx with candidate beam kcand2 (wider for H2 tier-2 retry on tie-heavy queries) and exact row norms dn.
+  (def- exactctx-with ((ctx ExactCtx) (kcand2 i64) (dn f64-vec)) -> ExactCtx
+    (make-exactctx (exactctx-mc ctx) (exactctx-n ctx) (exactctx-dim ctx) (exactctx-ki ctx) kcand2 (exactctx-d1 ctx) (exactctx-data ctx)
+      dn (exactctx-norms-a ctx) (exactctx-scan-data ctx) (exactctx-scan-norms ctx)
       (exactctx-urows ctx) (exactctx-pchunks ctx) (exactctx-seq-ids ctx) (exactctx-center ctx)
       (exactctx-scale ctx) (exactctx-rmax ctx)))
 
@@ -1456,7 +1456,7 @@
           (f64-vec-set qpad k (f64-vec-ref (at pq 4) q))
           (i32-vec-set gids k (fx+ lo q))))))
 
-  ;; Certifies a tier-2 retry sub-tile with allow-retry=nil (exact f64 fallback if even kcand2 fails).
+  ;; Certifies a tier-2 retry sub-tile, running the exact f64 scan if even kcand2 fails.
   (def- finish-retry-sub! ((s !f64-vec) (ctx2 ExactCtx) (queries f32-vec) (qns f64-vec) (qeff f64-vec)
                            (gids i32-vec) (b0 i64) (bstr i64) (q i64) (m i64)
                            (acc (list (vec AnnHit)))) -> (list (vec AnnHit))
@@ -1465,17 +1465,20 @@
              (boff (fx+ b0 (fx* q bstr))) (kcand2 (exactctx-kcand ctx2))
              ((s1 !f64-vec) (f64-beam-sort s boff kcand2))
              (kw (f64-vec-ref s1 (fx+ boff (fx+ 4 (fx* 2 (fx- kcand2 1))))))
-             (res-i (exact-cert-extract s1 boff ctx2 queries qn2 idx eff kw 0 nil nil)))
-        (finish-retry-sub! s1 ctx2 queries qns qeff gids b0 bstr (fx+ q 1) m (cons res-i acc)))))
+             (res-i (exact-cert-extract s1 boff ctx2 queries qn2 idx eff kw 0 nil)))
+        (if (fx> (len res-i) 0)
+          (finish-retry-sub! s1 ctx2 queries qns qeff gids b0 bstr (fx+ q 1) m (cons res-i acc))
+          (let ((c (with-exact-norms ctx2)))
+            (finish-retry-sub! s1 c queries qns qeff gids b0 bstr (fx+ q 1) m
+              (cons (exact-one-f64 c queries idx qn2) acc)))))))
 
   ;; Falls back to exact-one-f64 for failed queries when kcand2 cannot be widened within AnnLimits.
   (def- fallback-failed-f64 ((flist (list i64)) (lo i64) (ctx ExactCtx) (queries f32-vec) (qns f64-vec)
                              (acc (list (vec AnnHit)))) -> (list (vec AnnHit))
     (if (null flist) acc
-      (let* ((q (car flist)) (idx (fx+ lo q)) (d (exactctx-dim ctx))
-             (res-i (exact-one-f64 (exactctx-mc ctx) (exactctx-data ctx) (exactctx-dnorms ctx)
-                      (exactctx-n ctx) d queries (fx* idx d) (f64-vec-ref qns q) (exactctx-ki ctx))))
-        (fallback-failed-f64 (cdr flist) lo ctx queries qns (cons res-i acc)))))
+      (let ((q (car flist)) (c (with-exact-norms ctx)))
+        (fallback-failed-f64 (cdr flist) lo c queries qns
+          (cons (exact-one-f64 c queries (fx+ lo q) (f64-vec-ref qns q)) acc)))))
 
   ;; Runs tier-2 wider-beam retry over sub-tiles of failed queries, respecting max-l (returns results in reverse failed order).
   (def- retry-subtiles ((flist (list i64)) (lo i64) (ctx2 ExactCtx) (queries f32-vec)
@@ -1526,7 +1529,7 @@
            (mcap2 (if (fx> mcap0 256) 256 mcap0))
            (f-asc (reverse fdesc)))
       (if (and (fx> kcand2 kcand) (fx>= mcap2 1) (fx<= (fx+ (fx+ b0 bstr2) tbstr2) max-l))
-        (let* ((ctx2 (exactctx-with-kcand ctx kcand2))
+        (let* ((ctx2 (exactctx-with ctx kcand2 (exactctx-dnorms ctx)))
                (rdesc (retry-subtiles f-asc lo ctx2 queries pq blk b0 bstr2 tbstr2 mcap2 ei eu nil)))
           (splice-retry-acc acc (fx- m 1) fdesc rdesc nil))
         (let ((rdesc (fallback-failed-f64 f-asc lo ctx queries (at pq 3) nil)))
@@ -1552,9 +1555,8 @@
       (let ((key (f64-vec-ref s (fx+ boff (fx+ 4 (fx* 2 j))))))
         (if (not (f64< key 1.0e299)) (f64-vec-set s 0 (f64 j))
           (let* ((id (f64->int (f64-vec-ref s (fx+ boff (fx+ 5 (fx* 2 j))))))
-                 (d (exactctx-dim ctx)) (mc (exactctx-mc ctx))
-                 (vn2 (if (fx= mc 0) 0.0 (f64-vec-ref (exactctx-dnorms ctx) id)))
-                 (dist (exact-dist-raw mc queries (fx* i d) qn2 (exactctx-data ctx) (fx* id d) vn2 d))
+                 (d (exactctx-dim ctx))
+                 (dist (exact-dist-raw (exactctx-mc ctx) queries (fx* i d) qn2 (exactctx-data ctx) (exactctx-dnorms ctx) id d))
                  ((s1 !f64-vec) (insert-exact-pair! s j dist id)))
             (rescore-insert-loop! s1 boff ctx queries qn2 i (fx+ j 1) kcand))))))
 
@@ -1588,9 +1590,9 @@
            (finish-qtile! s ctx queries pq lo blk b0 bstr (fx+ q 1) m max-l ei eu failed
              (cons (zero-cosine-hits 0 ki nil) acc)))
           ((f64< eff 0.0)
-           (let ((res-i (exact-one-f64 (exactctx-mc ctx) (exactctx-data ctx) (exactctx-dnorms ctx)
-                          (exactctx-n ctx) (exactctx-dim ctx) queries (fx* idx (exactctx-dim ctx)) qn2 ki)))
-             (finish-qtile! s ctx queries pq lo blk b0 bstr (fx+ q 1) m max-l ei eu failed (cons res-i acc))))
+           (let ((c (with-exact-norms ctx)))
+             (finish-qtile! s c queries pq lo blk b0 bstr (fx+ q 1) m max-l ei eu failed
+               (cons (exact-one-f64 c queries idx qn2) acc))))
           (t
            (let* (((s1 !f64-vec) (f64-beam-sort s boff kcand))
                   (kw (f64-vec-ref s1 (fx+ boff (fx+ 4 (fx* 2 (fx- kcand 1)))))))
@@ -1603,7 +1605,7 @@
                       (res-i (if ok (pairs-to-hits s2 0 take (vec-make take (h/make-annhit 0 0.0))) (vec)))
                       (f1 (if ok failed (cons q failed))))
                  (finish-qtile! s2 ctx queries pq lo blk b0 bstr (fx+ q 1) m max-l ei eu f1 (cons res-i acc)))
-               (let* ((res-i (exact-cert-extract s1 boff ctx queries qn2 idx eff kw 0 nil t))
+               (let* ((res-i (exact-cert-extract s1 boff ctx queries qn2 idx eff kw 0 nil))
                       (f1 (if (fx= (len res-i) 0) (cons q failed) failed)))
                  (finish-qtile! s1 ctx queries pq lo blk b0 bstr (fx+ q 1) m max-l ei eu f1 (cons res-i acc))))))))))
 
@@ -1649,14 +1651,17 @@
              (acc1 (finish-qtile! s1 ctx queries pq i blk b0 bstr 0 m max-l ei eu nil acc)))
         (exact-tiled-chunk ctx queries (fx+ i m) hi max-l ei eu acc1))))
 
-  ;; Runs full-precision f64 exact top-k across queries[i..hi).
-  (def- exact-f64-chunk ((mc i64) (data f32-vec) (dnorms f64-vec) (n i64) (dim i64)
-                         (queries f32-vec) (qnorms f64-vec) (i i64) (hi i64) (ki i64)
-                         (acc (list (vec AnnHit)))) -> (list (vec AnnHit))
-    (if (fx>= i hi)
-      (reverse acc)
-      (exact-f64-chunk mc data dnorms n dim queries qnorms (fx+ i 1) hi ki
-        (cons (exact-one-f64 mc data dnorms n dim queries (fx* i dim) (f64-vec-ref qnorms i) ki) acc))))
+  ;; Runs exact top-k over queries[i..hi): the plain f64 scan when kcand is 0, else the certified tiled scan.
+  (def- exact-chunk ((ctx ExactCtx) (queries f32-vec) (i i64) (hi i64) (max-l i64)
+                     (acc (list (vec AnnHit)))) -> (list (vec AnnHit))
+    (cond
+      ((fx> (exactctx-kcand ctx) 0)
+       (exact-tiled-chunk ctx queries i hi max-l (i32-vec-make 0 0) (u8-vec-make 0 0) nil))
+      ((fx>= i hi) (reverse acc))
+      (t
+       (let ((d (exactctx-dim ctx)))
+         (exact-chunk ctx queries (fx+ i 1) hi max-l
+           (cons (exact-one-f64 ctx queries i (h/ann-row-norm2-f64 queries (fx* i d) d)) acc))))))
 
   ;; Flattens parallel chunk results into one (vec (vec AnnHit)).
   (def- flatten-exact-chunks ((parts (vec (list (vec AnnHit)))) (i i64) (n i64)
@@ -1669,66 +1674,49 @@
   (def- empty-exact-batch ((nq i64) (acc (list (vec AnnHit)))) -> (vec (vec AnnHit))
     (if (fx<= nq 0) (apply vec acc) (empty-exact-batch (fx- nq 1) (cons (vec) acc))))
 
-  ;; Executes ExactCtx over queries serially (nt <= 1) or via flat single-f64-vec pmap-vec chunks (zero graph-walk xfer).
-  (def- run-exact-ctx ((ctx ExactCtx) (queries f32-vec) (nq i64) (nt i64)
-                       (_zlanes i64) (max-l i64)) -> (res/Result (vec (vec AnnHit)) str)
+  ;; Executes ExactCtx over queries serially (nt <= 1) or on pmap-vec chunks, handing hits back through flat f64-vecs (zero graph-walk xfer) when they fit max-l.
+  (def- run-exact-ctx ((ctx ExactCtx) (queries f32-vec) (nq i64) (nt i64) (max-l i64)) -> (res/Result (vec (vec AnnHit)) str)
     (if (or (fx<= nt 1) (fx<= nq 1))
-      (res/Ok (apply vec (exact-tiled-chunk ctx queries 0 nq max-l (i32-vec-make 0 0) (u8-vec-make 0 0) nil)))
+      (res/Ok (apply vec (exact-chunk ctx queries 0 nq max-l nil)))
       (let* ((ki (exactctx-ki ctx))
              (rstr (fx+ 1 (fxshl ki 1)))
              (ranges (h/ann-chunk-ranges nq (h/ann-par-chunks nq nt)))
-             (max-m (fx+ (fx/ nq (len ranges)) 1))
-             (use-flat (and (fx> ki 0) (fx<= ki (exactctx-n ctx)) (h/ann-fits-mul? max-m rstr max-l))))
-        (if use-flat
+             (max-m (fx+ (fx/ nq (len ranges)) 1)))
+        (if (h/ann-fits-mul? max-m rstr max-l)
           (let ((parts (pmap-vec
                          (lambda ((rg (pair i64 i64))) -> f64-vec
-                           (let* ((lo (car rg)) (hi (cdr rg)) (m (fx- hi lo))
-                                  (xs (exact-tiled-chunk ctx queries lo hi max-l (i32-vec-make 0 0) (u8-vec-make 0 0) nil)))
-                             (h/ann-pack-hits-list! xs 0 -1 ki rstr (f64-vec-make (fx* m rstr) 0.0))))
+                           (let ((lo (car rg)) (hi (cdr rg)))
+                             (h/ann-pack-hits-list! (exact-chunk ctx queries lo hi max-l nil) 0 -1 ki rstr
+                               (f64-vec-make (fx* (fx- hi lo) rstr) 0.0))))
                          ranges)))
             (res/Ok (h/ann-unpack-hits-all parts 0 (len parts) 0 rstr 0 (vec-make nq (vec)))))
           (let ((parts (pmap-vec
                          (lambda ((rg (pair i64 i64))) -> (list (vec AnnHit))
-                           (exact-tiled-chunk ctx queries (car rg) (cdr rg) max-l (i32-vec-make 0 0) (u8-vec-make 0 0) nil))
+                           (exact-chunk ctx queries (car rg) (cdr rg) max-l nil))
                          ranges)))
             (res/Ok (flatten-exact-chunks parts 0 (len parts) nil)))))))
 
-  ;; Executes exact f64 fallback over queries either serially or in flat f64-vec pmap-vec parallel chunks.
+  ;; Executes the exact f64 fallback over queries.
   (def- run-exact-f64 ((mc i64) (data f32-vec) (queries f32-vec) (n i64) (nq i64)
                        (d i64) (ki i64) (nt i64) (max-l i64)) -> (res/Result (vec (vec AnnHit)) str)
-    (let* ((dnorms (car (fill-norms-f64! data 0 n d 0.0 (f64-vec-make n 0.0))))
-           (qnorms (car (fill-norms-f64! queries 0 nq d 0.0 (f64-vec-make nq 0.0)))))
-      (if (or (fx<= nt 1) (fx<= nq 1))
-        (res/Ok (apply vec (exact-f64-chunk mc data dnorms n d queries qnorms 0 nq ki nil)))
-        (let* ((ranges (h/ann-chunk-ranges nq (h/ann-par-chunks nq nt)))
-               (rstr (fx+ 1 (fxshl ki 1)))
-               (max-m (fx+ (fx/ nq (len ranges)) 1)))
-          (if (and (fx> ki 0) (h/ann-fits-mul? max-m rstr max-l))
-            (let ((parts (pmap-vec
-                           (lambda ((rg (pair i64 i64))) -> f64-vec
-                             (let* ((lo (car rg)) (hi (cdr rg)) (m (fx- hi lo))
-                                    (xs (exact-f64-chunk mc data dnorms n d queries qnorms lo hi ki nil)))
-                               (h/ann-pack-hits-list! xs 0 -1 ki rstr (f64-vec-make (fx* m rstr) 0.0))))
-                           ranges)))
-              (res/Ok (h/ann-unpack-hits-all parts 0 (len parts) 0 rstr 0 (vec-make nq (vec)))))
-            (let ((parts (pmap-vec
-                           (lambda ((rg (pair i64 i64))) -> (list (vec AnnHit))
-                             (exact-f64-chunk mc data dnorms n d queries qnorms (car rg) (cdr rg) ki nil))
-                           ranges)))
-              (res/Ok (flatten-exact-chunks parts 0 (len parts) nil))))))))
+    (let* ((ec (f64-vec-make 0 0.0))
+           (dnorms (if (fx= mc 1) (exact-norms data n d nt) ec)))
+      (run-exact-ctx
+        (make-exactctx mc n d ki 0 0 data dnorms ec data ec (vec) (vec) (i32-vec-make 0 0) ec 1.0 0.0)
+        queries nq nt max-l)))
 
   ;; Selects the optimal certified AVX2 (orthonormal AXPY subspace, prefix early abandon, zero-copy, centered/scaled, cosine) or f64 path.
   ;; Checks finite data norms from parallel/serial norm prep so no redundant full-corpus serial f32-vec-dot is needed.
   (def- dispatch-exact-fast ((mc i64) (data f32-vec) (queries f32-vec) (qsum f64)
                              (n i64) (nq i64) (d i64) (ki i64) (nt i64)
-                             (kcand i64) (b i64) (zlanes i64) (max-l i64)) -> (res/Result (vec (vec AnnHit)) str)
+                             (kcand i64) (max-l i64)) -> (res/Result (vec (vec AnnHit)) str)
     (let* ((empty-c (f64-vec-make 0 0.0))
            (empty-f32 (f32-vec-make 0 0.0))
            (empty-i32 (i32-vec-make 0 0))
            (empty-ur (vec-make 0 empty-f32))
            (empty-pc (vec-make 0 (make-projchunk 0 0 empty-c (f32-vec-make 0 0.0) (vec)))))
       (cond
-        ((fx> zlanes max-l)
+        ((fx> (fx+ n (fx+ 12 (fxshl kcand 1))) max-l)
          (if (not (h/ann-finite? (f32-vec-dot data data)))
            (res/Err "ann: non-finite vector entry")
            (run-exact-f64 mc data queries n nq d ki nt max-l)))
@@ -1744,7 +1732,7 @@
            (cond
              ((and well-centered q-normal (fx>= n 2048) (fx>= nq 32) (fx>= d 64) (fx<= kcand 128)
                    (h/ann-fits-mul? n 16 max-l))
-              (let* ((mgs (try-build-mgs data n d nil))
+              (let* ((mgs (try-build-mgs 0 data empty-c empty-c n d))
                      (nk (car mgs)) (urows (cdr mgs)))
                 (if (fx> nk 0)
                   (let* ((pc (compute-proj-chunks 0 data empty-c urows n d nk nt))
@@ -1752,64 +1740,74 @@
                     (cond
                       ((not (h/ann-finite? dsum)) (res/Err "ann: non-finite vector entry"))
                       ((or (f64< dsum (f64* 1.0e-10 (f64 n))) (f64> dsum (f64* 1.0e12 (f64 n))))
-                       (dispatch-exact-l2-scaled data queries n nq d ki nt kcand b zlanes max-l empty-c empty-ur empty-pc empty-i32))
+                       (dispatch-exact-l2-scaled data queries n nq d ki nt kcand max-l empty-c empty-ur empty-pc empty-i32))
                       (t
-                       (let ((ctx (make-exactctx 0 n d d b ki kcand nk data empty-c empty-c data empty-c
+                       (let ((ctx (make-exactctx 0 n d ki kcand nk data empty-c empty-c data empty-c
                                     urows (at pc 0) empty-i32 empty-c 1.0 (f64sqrt (at pc 2)))))
-                         (run-exact-ctx ctx queries nq nt zlanes max-l)))))
-                  (dispatch-exact-l2-prefix data queries q-normal n nq d ki nt kcand b zlanes max-l empty-c empty-ur empty-pc empty-i32))))
+                         (run-exact-ctx ctx queries nq nt max-l)))))
+                  (dispatch-exact-l2-prefix data queries q-normal n nq d ki nt kcand max-l empty-c empty-ur empty-pc empty-i32))))
              ((and well-centered q-normal)
-              (dispatch-exact-l2-prefix data queries q-normal n nq d ki nt kcand b zlanes max-l empty-c empty-ur empty-pc empty-i32))
+              (dispatch-exact-l2-prefix data queries q-normal n nq d ki nt kcand max-l empty-c empty-ur empty-pc empty-i32))
              ((and (h/ann-finite? mu-n2) (h/ann-finite? var-est) (f64> mu-n2 (f64* 4.0 var-est)))
               (if (not (h/ann-finite? (f32-vec-dot data data)))
                 (res/Err "ann: non-finite vector entry")
-                (let* ((max-cn2 (all-max-shift-n2 data mu 0 n d 0.0))
+                (let* ((max-cn2 (sample-var data mu n d n 0 0.0))
                        (sc (h/ann-pow2-scale max-cn2))
                        (s2 (f64* sc sc)))
                   (if (or (not (h/ann-finite? s2)) (not (f64> s2 0.0)) (f64> (f64* max-cn2 s2) 1.0e30)
                           (not (h/ann-fits-mul? n d max-l)))
                     (run-exact-f64 0 data queries n nq d ki nt max-l)
-                    (let* ((dn (car (fill-norms-f64! data 0 n d 0.0 (f64-vec-make n 0.0))))
+                    (let* ((dn (exact-norms data n d nt))
                            (sm (build-shifted-mat! data mu sc 0 n d (f32-vec-make (fx* n d) 0.0)
-                                 (f64-vec-make zlanes 0.0)))
-                           (sids (if (and (fx<= n max-l) (fx>= n 4)) (fill-seq-ids! (i32-vec-make n 0) 0 n) empty-i32))
-                           (ctx (make-exactctx 0 n d d b ki kcand 0 data dn empty-c (car sm) (cdr sm)
+                                 (f64-vec-make n 0.0)))
+                           (sids (if (and (fx<= n max-l) (fx>= n 4)) (fill-range-ids! (i32-vec-make n 0) 0 0 n) empty-i32))
+                           (ctx (make-exactctx 0 n d ki kcand 0 data dn empty-c (car sm) (cdr sm)
                                   empty-ur empty-pc sids mu sc (f64sqrt (f64* max-cn2 s2)))))
-                      (run-exact-ctx ctx queries nq nt zlanes max-l))))))
+                      (run-exact-ctx ctx queries nq nt max-l))))))
              (t
               (if (not (h/ann-finite? (f32-vec-dot data data)))
                 (res/Err "ann: non-finite vector entry")
-                (dispatch-exact-l2-scaled data queries n nq d ki nt kcand b zlanes max-l empty-c empty-ur empty-pc empty-i32))))))
+                (dispatch-exact-l2-scaled data queries n nq d ki nt kcand max-l empty-c empty-ur empty-pc empty-i32))))))
         ((fx= mc 1)
-         (cond
-           ((not (h/ann-finite? (f32-vec-dot data data)))
-            (res/Err "ann: non-finite vector entry"))
-           ((not (h/ann-fits-mul? n d max-l))
-            (run-exact-f64 1 data queries n nq d ki nt max-l))
-           (t
-            (let* ((un (build-unit-and-norms data n d nt))
-                   (um (car un)) (dn (cdr un))
-                   (try-sub (and (fx>= n 2048) (fx>= d 64) (fx<= kcand 128)
-                                 (fx>= nq (_cu/imax 64 (fxshl kcand 1))) (h/ann-fits-mul? n 16 max-l)))
-                   (mgs (if try-sub (try-build-mgs um n d t) (cons 0 empty-ur)))
-                   (nk (car mgs)) (urows (cdr mgs))
-                   (use-sub (and (fx> nk 0) (mgs-probe-ok? 1 um urows queries n nq d nk kcand nt))))
-              (if use-sub
-                (let* ((pc (compute-proj-chunks 1 um empty-c urows n d nk nt))
-                       (ctx (make-exactctx 1 n d d b ki kcand nk data dn empty-c um empty-c
-                              urows (at pc 0) empty-i32 empty-c 1.0 1.0)))
-                  (run-exact-ctx ctx queries nq nt zlanes max-l))
-                (let* ((sids (if (and (fx<= n max-l) (fx>= n 4)) (fill-seq-ids! (i32-vec-make n 0) 0 n) empty-i32))
-                       (ctx (make-exactctx 1 n d d b ki kcand 0 data dn empty-c um empty-c
-                              empty-ur empty-pc sids empty-c 1.0 1.0)))
-                  (run-exact-ctx ctx queries nq nt zlanes max-l)))))))
+         ;; Scans raw rows with inverse norms, or a unit matrix when enough queries share it, projection pruning applies, or raw dots are unsafe. Checks the data and max-l before allocating a matrix; small wide batches with all rows in range need no separate finiteness pass, small narrow batches (d < 16) check finiteness before allocating inverse norms.
+         (let* ((fits (h/ann-fits-mul? n d max-l))
+                (big (and fits (fx> nq (fx* nt (_cu/imin 63 d)))))
+                (ok (or (and (not big) (fx>= d 16)) (h/ann-finite? (f32-vec-dot data data))))
+                (inv (if (and (or big (fx< d 16)) (or (and big (fx= nt 1)) (not ok))) empty-c (fill-inv-norms! data 0 n d (f64-vec-make n 0.0))))
+                (raw (fx> (f64-vec-len inv) 0)))
+           (cond
+             ((not (and ok (or big raw (h/ann-finite? (f32-vec-dot data data))))) (res/Err "ann: non-finite vector entry"))
+             ;; Every fast-path buffer must fit max-l: row tile plus beams, query/dim buffer, ids, inv/dn and matrix.
+             ((or (not (or fits raw))
+                  (fx> d max-l)
+                  (fx> (fx+ (fx+ (_cu/imin n 512) 16) (fxshl (fx+ kcand (_cu/imax 20 (fx+ kcand 6))) 1)) max-l))
+              (run-exact-f64 1 data queries n nq d ki nt max-l))
+             (t
+              ;; Without dn, rescoring computes the exact norm of each candidate row.
+              (let* ((dn (if (and raw (fx< (fx* nq kcand) (fx* n nt))) empty-c (exact-norms data n d nt)))
+                     ;; Allocated before the projection basis: placed after it, pruned scans ran up to 16% slower.
+                     ((buf !f32-vec) (f32-vec-make (if big (fx* n d) 0) 0.0))
+                     (mgs (if (and fits (fx>= n 2048) (fx>= d 64) (fx<= kcand 128) (fx>= nq (_cu/imax 64 (fxshl kcand 1))))
+                            (try-build-mgs 1 data inv dn n d)
+                            (cons 0 empty-ur)))
+                     (sub (and (fx> (car mgs) 0) (mgs-probe-ok? 1 data inv dn (cdr mgs) queries n nq d (car mgs) kcand nt)))
+                     (nk (if sub (car mgs) 0))
+                     (unit (or big sub (not raw)))
+                     (rows (if unit (unit-mat! data inv dn 0 n d (if big buf (f32-vec-make (fx* n d) 0.0))) data))
+                     (sids (if (and (not sub) (fx<= n max-l) (fx>= n 4)) (fill-range-ids! (i32-vec-make n 0) 0 0 n) empty-i32)))
+                (run-exact-ctx
+                  (make-exactctx 1 n d ki kcand nk data dn empty-c rows (if unit empty-c inv)
+                    (if sub (cdr mgs) empty-ur)
+                    (if sub (at (compute-proj-chunks 1 rows empty-c (cdr mgs) n d nk nt) 0) empty-pc)
+                    sids empty-c 1.0 1.0)
+                  queries nq nt max-l))))))
         (t
          (let* ((q-ok (and (not (f64< qsum (f64* 1.0e-10 (f64 nq)))) (not (f64> qsum (f64* 1.0e12 (f64 nq))))))
                 (try-sub (and q-ok (fx>= n 2048) (fx>= d 64) (fx<= kcand 128)
                               (fx>= nq (_cu/imax 64 (fxshl kcand 1))) (h/ann-fits-mul? n 17 max-l)))
-                (mgs (if try-sub (try-build-mgs data n d t) (cons 0 empty-ur)))
+                (mgs (if try-sub (try-build-mgs 2 data empty-c empty-c n d) (cons 0 empty-ur)))
                 (nk (car mgs)) (urows (cdr mgs))
-                (use-sub (and (fx> nk 0) (mgs-probe-ok? 2 data urows queries n nq d nk kcand nt)))
+                (use-sub (and (fx> nk 0) (mgs-probe-ok? 2 data empty-c empty-c urows queries n nq d nk kcand nt)))
                 (dn (compute-norms-avx data n d 0 nt))
                 (dsum (at dn 2))
                 (normal-scale (and q-ok (h/ann-finite? dsum)
@@ -1821,18 +1819,18 @@
              (use-sub
               (let* ((rmax (f64sqrt (at dn 3)))
                      (pc (compute-proj-chunks 2 data (at dn 0) urows n d nk nt))
-                     (ctx (make-exactctx 2 n d d b ki kcand nk data (at dn 0) empty-c data (at dn 0)
+                     (ctx (make-exactctx 2 n d ki kcand nk data (at dn 0) empty-c data (at dn 0)
                             urows (at pc 0) empty-i32 empty-c 1.0 rmax)))
-                (run-exact-ctx ctx queries nq nt zlanes max-l)))
+                (run-exact-ctx ctx queries nq nt max-l)))
              (t
-              (let* ((sids (if (and (fx<= n max-l) (fx>= n 4)) (fill-seq-ids! (i32-vec-make n 0) 0 n) empty-i32))
-                     (ctx (make-exactctx 2 n d d b ki kcand 0 data (at dn 0) empty-c data (at dn 0)
+              (let* ((sids (if (and (fx<= n max-l) (fx>= n 4)) (fill-range-ids! (i32-vec-make n 0) 0 0 n) empty-i32))
+                     (ctx (make-exactctx 2 n d ki kcand 0 data (at dn 0) empty-c data (at dn 0)
                             empty-ur empty-pc sids empty-c 1.0 (f64sqrt (at dn 3)))))
-                (run-exact-ctx ctx queries nq nt zlanes max-l)))))))))
+                (run-exact-ctx ctx queries nq nt max-l)))))))))
 
   ;; Dispatches normal-scale zero-copy L2 via prefix early abandon or full AVX2 dot scan (falls back to scaled on extreme norms).
   (def- dispatch-exact-l2-prefix ((data f32-vec) (queries f32-vec) (q-normal bool) (n i64) (nq i64) (d i64)
-                                  (ki i64) (nt i64) (kcand i64) (b i64) (zlanes i64) (max-l i64)
+                                  (ki i64) (nt i64) (kcand i64) (max-l i64)
                                   (empty-c f64-vec) (empty-ur (vec f32-vec)) (empty-pc (vec ProjChunk))
                                   (empty-i32 i32-vec)) -> (res/Result (vec (vec AnnHit)) str)
     (let* ((d1 (if (and (fx>= n 1024) (fx>= nq 4) (fx>= d 64) (fx<= kcand 128))
@@ -1842,31 +1840,31 @@
       (cond
         ((not (h/ann-finite? dsum)) (res/Err "ann: non-finite vector entry"))
         ((or (not q-normal) (f64< dsum (f64* 1.0e-10 (f64 n))) (f64> dsum (f64* 1.0e12 (f64 n))))
-         (dispatch-exact-l2-scaled data queries n nq d ki nt kcand b zlanes max-l empty-c empty-ur empty-pc empty-i32))
+         (dispatch-exact-l2-scaled data queries n nq d ki nt kcand max-l empty-c empty-ur empty-pc empty-i32))
         (t
          (let* ((sids (if (and (fx= d1 0) (fx<= n max-l) (fx>= n 4))
-                        (fill-seq-ids! (i32-vec-make n 0) 0 n) empty-i32))
-                (ctx (make-exactctx 0 n d d b ki kcand d1 data (at dn 0) (at dn 1) data (at dn 0)
+                        (fill-range-ids! (i32-vec-make n 0) 0 0 n) empty-i32))
+                (ctx (make-exactctx 0 n d ki kcand d1 data (at dn 0) (at dn 1) data (at dn 0)
                        empty-ur empty-pc sids empty-c 1.0 (f64sqrt (at dn 3)))))
-           (run-exact-ctx ctx queries nq nt zlanes max-l))))))
+           (run-exact-ctx ctx queries nq nt max-l))))))
 
   ;; Dispatches extreme-scale L2 via power-of-two rescaled matrix or exact f64 fallback.
   (def- dispatch-exact-l2-scaled ((data f32-vec) (queries f32-vec) (n i64) (nq i64) (d i64)
-                                  (ki i64) (nt i64) (kcand i64) (b i64) (zlanes i64) (max-l i64)
+                                  (ki i64) (nt i64) (kcand i64) (max-l i64)
                                   (empty-c f64-vec) (empty-ur (vec f32-vec)) (empty-pc (vec ProjChunk))
                                   (empty-i32 i32-vec)) -> (res/Result (vec (vec AnnHit)) str)
-    (let* ((dn (fill-norms-f64! data 0 n d 0.0 (f64-vec-make n 0.0)))
+    (let* ((dn (fill-norms-f64-range! data 0 0 n d 0.0 (f64-vec-make n 0.0)))
            (sc (h/ann-pow2-scale (cdr dn)))
            (s2 (f64* sc sc)))
       (if (or (not (h/ann-finite? s2)) (not (f64> s2 0.0)) (f64> (f64* (cdr dn) s2) 1.0e30)
               (not (h/ann-fits-mul? n d max-l)))
         (run-exact-f64 0 data queries n nq d ki nt max-l)
-        (let* ((sm (build-scaled-mat! data (car dn) sc nil 0 n d
-                     (f32-vec-make (fx* n d) 0.0) (f64-vec-make zlanes 0.0)))
-               (sids (if (and (fx<= n max-l) (fx>= n 4)) (fill-seq-ids! (i32-vec-make n 0) 0 n) empty-i32))
-               (ctx (make-exactctx 0 n d d b ki kcand 0 data (car dn) empty-c (car sm) (cdr sm)
+        (let* ((sdata (fill-scaled! data 0 sc 0 (fx* n d) (f32-vec-make (fx* n d) 0.0)))
+               (snorms (scale-f64-ip! (copy-f64-chunk! (car dn) (f64-vec-make n 0.0) 0 0 n) s2 0 n))
+               (sids (if (and (fx<= n max-l) (fx>= n 4)) (fill-range-ids! (i32-vec-make n 0) 0 0 n) empty-i32))
+               (ctx (make-exactctx 0 n d ki kcand 0 data (car dn) empty-c sdata snorms
                       empty-ur empty-pc sids empty-c sc (f64sqrt (f64* (cdr dn) s2)))))
-          (run-exact-ctx ctx queries nq nt zlanes max-l)))))
+          (run-exact-ctx ctx queries nq nt max-l)))))
 
   ;; Shared exact brute-force batch driver (serial when threads == 1, pmap-vec when threads > 1, bit-exact).
   (def- exact-batch-core ((data f32-vec) (dim int) (queries f32-vec) (k int)
@@ -1911,10 +1909,8 @@
                               (t (run-exact-f64 mc data queries n nq d (_cu/imin (h/ann-fix k) n) nt max-l)))))
                          (t
                           (let* ((ki (_cu/imin (h/ann-fix k) n))
-                                 (kcand (_cu/imin n (_cu/imax (fx+ ki 2) (fx+ ki (fxshr ki 3)))))
-                                 (b (fx+ n 8))
-                                 (zlanes (fx+ b (fx+ 4 (fx* 2 kcand)))))
-                            (dispatch-exact-fast mc data queries qsum n nq d ki nt kcand b zlanes max-l))))))))))))))))
+                                 (kcand (_cu/imin n (_cu/imax (fx+ ki 2) (fx+ ki (fxshr ki 3))))))
+                            (dispatch-exact-fast mc data queries qsum n nq d ki nt kcand max-l))))))))))))))))
 
   ;; Exact brute-force top-k search for one query across flat f32-vec data (L2, Cosine, or Dot).
   (def ann-exact-topk ((data f32-vec) (dim int) (query f32-vec) (k int)
@@ -1960,30 +1956,26 @@
              (hit (and (not dup) (id-in-hits? id truth 0 tlim))))
         (count-distinct-hits approx truth (fx+ i 1) alim tlim (if hit (fx+ acc 1) acc)))))
 
+  ;; Recall of approx against truth over their first ki hits (1.0 when both are empty).
+  (def- recall-one ((approx (vec AnnHit)) (truth (vec AnnHit)) (ki i64)) -> f64
+    (let ((tlim (_cu/imin ki (len truth))) (alim (_cu/imin ki (len approx))))
+      (if (fx= tlim 0)
+        (if (fx= alim 0) 1.0 0.0)
+        (f64/ (f64 (count-distinct-hits approx truth 0 alim tlim 0)) (f64 tlim)))))
+
   ;; Computes Recall@k for one approximate hit vector against exact truth (deduplicates repeated ids).
   (def ann-query-recall-at-k ((approx (vec AnnHit)) (truth (vec AnnHit)) (k int)) -> (res/Result f64 str)
     (if (not (h/ann-in-range? k 1 33554432))
       (res/Err "ann: k out of allowed range")
-      (let* ((ki (h/ann-fix k))
-             (tlim (_cu/imin ki (len truth)))
-             (alim (_cu/imin ki (len approx))))
-        (if (fx= tlim 0)
-          (res/Ok (if (fx= alim 0) 1.0 0.0))
-          (res/Ok (f64/ (f64 (count-distinct-hits approx truth 0 alim tlim 0)) (f64 tlim)))))))
+      (res/Ok (recall-one approx truth (h/ann-fix k)))))
 
   ;; Accumulates per-query Recall@k across paired batch results [i..nq).
   (def- recall-batch-loop ((approx (vec (vec AnnHit))) (truth (vec (vec AnnHit))) (i i64)
                            (nq i64) (ki i64) (acc f64)) -> f64
     (if (fx>= i nq)
       (f64/ acc (f64 nq))
-      (let* ((a (vec-ref approx i))
-             (tr (vec-ref truth i))
-             (tlim (_cu/imin ki (len tr)))
-             (alim (_cu/imin ki (len a)))
-             (rq (if (fx= tlim 0)
-                   (if (fx= alim 0) 1.0 0.0)
-                   (f64/ (f64 (count-distinct-hits a tr 0 alim tlim 0)) (f64 tlim)))))
-        (recall-batch-loop approx truth (fx+ i 1) nq ki (f64+ acc rq)))))
+      (recall-batch-loop approx truth (fx+ i 1) nq ki
+        (f64+ acc (recall-one (vec-ref approx i) (vec-ref truth i) ki)))))
 
   ;; Computes mean Recall@k over paired approximate and exact batch search results.
   (def ann-recall-at-k ((approx (vec (vec AnnHit))) (truth (vec (vec AnnHit))) (k int)) -> (res/Result f64 str)

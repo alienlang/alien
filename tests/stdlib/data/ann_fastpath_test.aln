@@ -541,11 +541,257 @@
          (_2 (check! (rescore-exact? part pq q data d 1) "rescored distances are not bit-exact")))
     t))
 
+;; Squared norm of v[o..end) in the library's order: groups of 4, then single lanes.
+(def- naive-norm2 ((v f32-vec) (o i64) (end i64) (acc f64)) -> f64
+  (let ((sq (lambda ((i i64)) -> f64 (let ((x (f32-vec-ref v i))) (f64* x x)))))
+    (cond
+      ((fx>= o end) acc)
+      ((fx<= (fx+ o 4) end)
+       (naive-norm2 v (fx+ o 4) end
+         (f64+ acc (f64+ (f64+ (funcall sq o) (funcall sq (fx+ o 1))) (f64+ (funcall sq (fx+ o 2)) (funcall sq (fx+ o 3)))))))
+      (t (naive-norm2 v (fx+ o 1) end (f64+ acc (funcall sq o)))))))
+
+;; Left-to-right f64 dot of q[qo..qo+d) and data[ro..ro+d).
+(def- naive-dot ((q f32-vec) (qo i64) (data f32-vec) (ro i64) (j i64) (d i64) (acc f64)) -> f64
+  (if (fx>= j d) acc
+    (naive-dot q qo data ro (fx+ j 1) d (f64+ acc (f64* (f32-vec-ref q (fx+ qo j)) (f32-vec-ref data (fx+ ro j)))))))
+
+;; Clamped f64 cosine distance; 1.0 when either vector is zero.
+(def- naive-cos ((q f32-vec) (qo i64) (data f32-vec) (ro i64) (d i64)) -> f64
+  (let ((den (f64* (f64sqrt (naive-norm2 q qo (fx+ qo d) 0.0)) (f64sqrt (naive-norm2 data ro (fx+ ro d) 0.0)))))
+    (if (not (f64> den 0.0)) 1.0
+      (let ((c (f64/ (naive-dot q qo data ro 0 d 0.0) den)))
+        (f64- 1.0 (cond ((f64> c 1.0) 1.0) ((f64< c -1.0) -1.0) (t c)))))))
+
+;; Counts rows [i..n) whose (cosine distance, id) precedes (kd, kid).
+(def- cos-rank ((q f32-vec) (qo i64) (data f32-vec) (i i64) (n i64) (d i64) (kd f64) (kid i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (cos-rank q qo data (fx+ i 1) n d kd kid
+      (if (pair-lt? (naive-cos q qo data (fx* i d) d) i kd kid) (fx+ acc 1) acc))))
+
+;; True iff hits hs[i..) have naive distances bit for bit, in strict (dist, id) order, and the last one ranks len-1.
+(def- cos-hits-exact? ((hs (vec ann/AnnHit)) (q f32-vec) (qo i64) (data f32-vec) (n i64) (d i64) (i i64) (pd f64) (pid i64)) -> bool
+  (if (fx>= i (len hs))
+    (fx= (cos-rank q qo data 0 n d pd pid 0) (fx- (len hs) 1))
+    (let* ((h (vec-ref hs i)) (dist (ann/annhit-dist h)) (raw (ann/annhit-id h)) (id (if (fixnump raw) raw 0)))
+      (and (= (f64->bits dist) (f64->bits (naive-cos q qo data (fx* id d) d)))
+           (pair-lt? pd pid dist id)
+           (cos-hits-exact? hs q qo data n d (fx+ i 1) dist id)))))
+
+;; True iff every row of batch b holds the exact cosine top-k of its query.
+(def- cos-batch-exact? ((b (vec (vec ann/AnnHit))) (qs f32-vec) (data f32-vec) (n i64) (d i64) (k i64) (q i64)) -> bool
+  (or (fx>= q (len b))
+      (and (fx= (len (vec-ref b q)) k)
+           (cos-hits-exact? (vec-ref b q) qs (fx* q d) data n d 0 -1.0 -1)
+           (cos-batch-exact? b qs data n d k (fx+ q 1)))))
+
+;; Row multiplier for one corpus kind: 1 mixes safe scales with zero rows, 2 loses f32 squares to underflow, 3 mixes huge and subnormal rows, 5 is small but safe for raw dots, 6 has subnormal rows only, 7 has huge rows only.
+(def- cos-row-scale ((kind i64) (r i64)) -> f64
+  (case (fx+ (fx* kind 10) (fxmod r 5))
+    ((10) 1000.0)
+    ((11) 0.001)
+    ((12) 0.0)
+    ((20 21 22 23 24) 3.0e-23)
+    ((30) 1.0e36)
+    ((31) 1.0e-43)
+    ((32) 3.0e-44)
+    ((50 51 52 53 54) 1.0e-14)
+    ((60 61 62 63 64) 5.0e-45)
+    ((70 71 72 73 74) 7.0e37)
+    (else 1.0)))
+
+;; Copies rows [i..tot/d) of src with their kind's scale; kind 4 repeats the first 7 rows instead.
+(def- cos-corpus! ((src f32-vec) (kind i64) (d i64) (i i64) (tot i64) (dst !f32-vec)) -> f32-vec
+  (if (fx>= i tot) dst
+    (let* ((r (fx/ i d)) (from (if (fx= kind 4) (fx+ (fx* (fxmod r 7) d) (fxmod i d)) i)))
+      (cos-corpus! src kind d (fx+ i 1) tot
+        (f32-vec-set dst i (f64* (cos-row-scale kind r) (f32-vec-ref src from)))))))
+
+;; Checks one corpus kind: raw-row scan (few queries), unit-row scan (many), parallel scan, and tight max-lanes.
+(def- check-cosine-kind ((kind i64) (raw f32-vec) (qs f32-vec) (n i64) (d i64)) -> bool
+  (let* ((data (cos-corpus! raw kind d 0 (fx* n d) (f32-vec-make (fx* n d) 0.0)))
+         (few (slice-f32 qs 0 0 (fx* 5 d) (f32-vec-make (fx* 5 d) 0.0)))
+         (lim (ann/default-ann-limits))
+         (small (ann/ann-limits 1000 64 (fx+ n 100) 64 100 67108864))
+         (tag (cat "cosine kind " (str kind) " "))
+         (b5 (must-ok tag (ann/ann-exact-topk-batch data d few 10 'cosine lim)))
+         (b70 (must-ok tag (ann/ann-exact-topk-batch data d qs 10 'cosine lim)))
+         (p70 (must-ok tag (ann/ann-exact-topk-batch-par data d qs 10 'cosine lim 4)))
+         (s5 (must-ok tag (ann/ann-exact-topk-batch data d few 10 'cosine small))))
+    (and (check! (cos-batch-exact? b5 few data n d 10 0) (cat tag "few queries != oracle"))
+         (check! (cos-batch-exact? b70 qs data n d 10 0) (cat tag "many queries != oracle"))
+         (check! (batch-bit-eq? b70 p70 0) (cat tag "parallel != serial"))
+         (check! (batch-bit-eq? b5 s5 0) (cat tag "tight max-lanes != default")))))
+
+;; Runs every corpus kind [kind..8) at one dimension; query 0 is zero and query 1 is tiny.
+(def- check-cosine-kinds ((kind i64) (n i64) (d i64)) -> bool
+  (or (fx>= kind 8)
+      (let* ((raw (cdr (fill-gauss! 0 (fx* n d) 9917 (f32-vec-make (fx* n d) 0.0))))
+             (qg (cdr (fill-gauss! 0 (fx* 70 d) 551 (f32-vec-make (fx* 70 d) 0.0))))
+             (qs (scale-row! (scale-row! qg 0 d 0.0) d (fx* 2 d) 1.0e-18)))
+        (and (check-cosine-kind kind raw qs n d) (check-cosine-kinds (fx+ kind 1) n d)))))
+
+;; Cosine scans of raw and unit rows agree with a naive oracle over ordinary, mixed-scale, tiny, extreme and duplicated rows, below and above the dimension where row norms switch to f32 squares.
+(def- test-exact-cosine-scales () -> bool
+  (and (check-cosine-kinds 0 611 13) (check-cosine-kinds 0 611 19)))
+
+;; Rows (a, b) repeated for lanes [i..tot).
+(def- fill-pairs! ((a f64) (b f64) (i i64) (tot i64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= i tot) out (fill-pairs! a b (fx+ i 2) tot (f32-vec-set (f32-vec-set out i a) (fx+ i 1) b))))
+
+;; 65 rows: 64 copies of (a, b), then (c, d).
+(def- near-rows ((a f64) (b f64) (c f64) (d f64)) -> f32-vec
+  (fill-pairs! c d 128 130 (fill-pairs! a b 0 128 (f32-vec-make 130 0.0))))
+
+;; True iff each of nq copies of query (qa, qb) finds row want as its exact cosine top-1 among the 65 rows of data.
+(def- top1-is? ((qa f64) (qb f64) (nq i64) (data f32-vec) (want i64) (lim ann/AnnLimits)) -> bool
+  (let* ((q (fill-pairs! qa qb 0 (fx* 2 nq) (f32-vec-make (fx* 2 nq) 0.0)))
+         (b (must-ok "top1" (ann/ann-exact-topk-batch data 2 q 1 'cosine lim))))
+    (and (cos-batch-exact? b q data 65 2 1 0) (= (ann/annhit-id (vec-ref (vec-ref b 0) 0)) want))))
+
+;; Cosine cases at the edges of the raw-row scan: near ties inside the certificate margin, rows near the f32 maximum, lane limits below query/beam/ids buffers, huge rows, and non-finite rows.
+(def- test-exact-cosine-edges () -> bool
+  (let* ((lim (ann/default-ann-limits))
+         ;; Row 64 is the closest, by less than f32 rounding can resolve.
+         (axis (near-rows 3.0030970573425293 3.003103017807007 2.168567419052124 2.168571710586548))
+         ;; Here rounding the unit query puts the 64 equal rows first in the raw and the unit scan, and only the certificate margin catches it.
+         (skew (near-rows 0.32890674471855164 2.0572123527526855 2.5105435848236084 0.8423457145690918))
+         (huge (fill-pairs! 3.0e38 3.0e38 0 130 (f32-vec-make 130 0.0)))
+         (many (cdr (fill-gauss! 0 1900 77 (f32-vec-make 1900 0.0))))
+         (bad (f32-vec-set (cdr (fill-gauss! 0 1900 78 (f32-vec-make 1900 0.0))) 1103 (f64/ 0.0 0.0)))
+         (err (res/Err "ann: non-finite vector entry"))
+         ;; M1: 65 rows, 1024 dim, k=1, max-lanes 127 must use f64 (query buffer 1024 > 127).
+         (d1024 (cdr (fill-gauss! 0 (fx* 65 1024) 1001 (f32-vec-make (fx* 65 1024) 0.0))))
+         (q1024 (cdr (fill-gauss! 0 1024 2002 (f32-vec-make 1024 0.0))))
+         (tight127 (ann/ann-limits 1000 1024 127 64 100 67108864))
+         (def1024 (must-ok "m1-def" (ann/ann-exact-topk-batch d1024 1024 q1024 1 'cosine lim)))
+         (tight1024 (must-ok "m1-tight" (ann/ann-exact-topk-batch d1024 1024 q1024 1 'cosine tight127)))
+         ;; L5: n > max-lanes must fall back without n-entry ids allocation.
+         (d200 (cdr (fill-gauss! 0 (fx* 200 32) 3003 (f32-vec-make (fx* 200 32) 0.0))))
+         (q200 (cdr (fill-gauss! 0 (fx* 4 32) 4004 (f32-vec-make (fx* 4 32) 0.0))))
+         (def200 (must-ok "l5-def" (ann/ann-exact-topk-batch d200 32 q200 10 'cosine lim)))
+         (tight200 (must-ok "l5-tight" (ann/ann-exact-topk-batch d200 32 q200 10 'cosine (ann/ann-limits 1000 64 150 64 100 67108864))))
+         ;; L6: one row scaled to 1e17 (norm about 1e18) is outside 1e-15..1e15 and must stay exact.
+         (praw (cdr (fill-gauss! 0 (fx* 100 19) 5005 (f32-vec-make (fx* 100 19) 0.0))))
+         (d1e17 (scale-row! praw (fx* 99 19) (fx* 100 19) 1.0e17))
+         (q1e17 (cdr (fill-gauss! 0 (fx* 4 19) 6006 (f32-vec-make (fx* 4 19) 0.0))))
+         (b1e17 (must-ok "l6" (ann/ann-exact-topk-batch d1e17 19 q1e17 10 'cosine lim)))
+         ;; M2: 8192x128, 8 queries, last row x1e16 forces unit path; parallel must match serial.
+         (pbig (fill-gauss! 0 (fx* 8192 128) 197 (f32-vec-make (fx* 8192 128) 0.0)))
+         (dbig (scale-row! (cdr pbig) (fx* 8191 128) (fx* 8192 128) 1.0e16))
+         (pq8 (cdr (fill-gauss! 0 (fx* 8 128) 383 (f32-vec-make (fx* 8 128) 0.0))))
+         (ser8 (must-ok "m2-ser" (ann/ann-exact-topk-batch dbig 128 pq8 10 'cosine lim)))
+         (par8 (must-ok "m2-par" (ann/ann-exact-topk-batch-par dbig 128 pq8 10 'cosine lim 8)))
+         ;; Mixed huge row (x1e16) plus NaN row: every order, serial and parallel, must be refused.
+         ;; A huge row alone falls back to the unit path, but a NaN anywhere must still error.
+         (mixq8 (cdr (fill-gauss! 0 (fx* 8 32) 602 (f32-vec-make (fx* 8 32) 0.0))))
+         (mixq300 (cdr (fill-gauss! 0 (fx* 300 32) 603 (f32-vec-make (fx* 300 32) 0.0))))
+         (mixA (f32-vec-set (scale-row! (cdr (fill-gauss! 0 (fx* 9000 32) 601 (f32-vec-make (fx* 9000 32) 0.0))) 0 32 1.0e16) (fx* 50 32) (f64/ 0.0 0.0)))
+         (mixB (f32-vec-set (scale-row! (cdr (fill-gauss! 0 (fx* 9000 32) 601 (f32-vec-make (fx* 9000 32) 0.0))) (fx* 50 32) (fx* 51 32) 1.0e16) 0 (f64/ 0.0 0.0)))
+         (mixC (f32-vec-set (f32-vec-set (scale-row! (cdr (fill-gauss! 0 (fx* 9000 32) 601 (f32-vec-make (fx* 9000 32) 0.0))) 0 32 1.0e16) (fx* 50 32) (f64/ 0.0 0.0)) (fx* 8900 32) (f64/ 0.0 0.0)))
+         (mixD (f32-vec-set (scale-row! (cdr (fill-gauss! 0 (fx* 9000 32) 601 (f32-vec-make (fx* 9000 32) 0.0))) 0 32 1.0e16) (fx* 8900 32) (f64/ 0.0 0.0)))
+         ;; Small-corpus mixed pair, both orders.
+         (mixsA (f32-vec-set (scale-row! (cdr (fill-gauss! 0 (fx* 100 19) 604 (f32-vec-make (fx* 100 19) 0.0))) 0 19 1.0e16) (fx* 50 19) (f64/ 0.0 0.0)))
+         (mixsB (f32-vec-set (scale-row! (cdr (fill-gauss! 0 (fx* 100 19) 604 (f32-vec-make (fx* 100 19) 0.0))) (fx* 50 19) (fx* 51 19) 1.0e16) 0 (f64/ 0.0 0.0)))
+         (mixsq (cdr (fill-gauss! 0 (fx* 4 19) 605 (f32-vec-make (fx* 4 19) 0.0)))))
+    (and (check! (top1-is? 1.0 0.0 1 axis 64 lim) "cosine near tie on an axis")
+         (check! (top1-is? 2.285022497177124 2.69746994972229 1 skew 64 lim) "cosine near tie, raw rows")
+         (check! (top1-is? 2.285022497177124 2.69746994972229 9 skew 64 lim) "cosine near tie, unit rows")
+         ;; 65 rows pass the 83-lane entry check, but one row tile plus two beams needs 127 lanes.
+         (check! (top1-is? 1.0 0.0 1 axis 64 (ann/ann-limits 1000 64 83 64 100 67108864)) "cosine max-lanes 83")
+         (check! (top1-is? -1.0 -1.0 1 huge 0 lim) "cosine rows near the f32 maximum")
+         (check! (equal (ann/ann-exact-topk-batch bad 19 (slice-f32 many 0 0 38 (f32-vec-make 38 0.0)) 10 'cosine lim) err) "small cosine batch accepts NaN")
+         (check! (equal (ann/ann-exact-topk-batch (f32-vec-set (cdr (fill-gauss! 0 800 904 (f32-vec-make 800 0.0))) 401 (f64/ 0.0 0.0)) 8 (cdr (fill-gauss! 0 64 905 (f32-vec-make 64 0.0))) 10 'cosine lim) err) "small narrow cosine batch accepts NaN")
+         (check! (equal (ann/ann-exact-topk-batch-par (f32-vec-set (cdr (fill-gauss! 0 800 904 (f32-vec-make 800 0.0))) 401 (f64/ 0.0 0.0)) 8 (cdr (fill-gauss! 0 64 905 (f32-vec-make 64 0.0))) 10 'cosine lim 8) err) "small narrow parallel cosine batch accepts NaN")
+         (check! (equal (ann/ann-exact-topk-batch bad 19 many 10 'cosine lim) err) "big cosine batch accepts NaN")
+         (check! (equal (ann/ann-exact-topk-batch-par bad 19 many 10 'cosine lim 2) err) "parallel cosine batch accepts NaN")
+         (check! (batch-bit-eq? def1024 tight1024 0) "M1 65x1024 max-lanes 127 fallback bit-exact")
+         (check! (cos-batch-exact? tight1024 q1024 d1024 65 1024 1 0) "M1 tight == oracle")
+         (check! (batch-bit-eq? def200 tight200 0) "L5 n > max-lanes fallback bit-exact")
+         (check! (cos-batch-exact? b1e17 q1e17 d1e17 100 19 10 0) "L6 row 1e17 exact")
+         (check! (batch-bit-eq? ser8 par8 0) "M2 parallel huge-row == serial")
+         (check! (cos-batch-exact? ser8 pq8 dbig 8192 128 10 0) "M2 serial == oracle")
+         (check! (equal (ann/ann-exact-topk-batch mixA 32 mixq8 10 'cosine lim) err) "mixed huge row 0 + NaN row 50 serial")
+         (check! (equal (ann/ann-exact-topk-batch mixB 32 mixq8 10 'cosine lim) err) "mixed NaN row 0 + huge row 50 serial")
+         (check! (equal (ann/ann-exact-topk-batch-par mixA 32 mixq8 10 'cosine lim 8) err) "mixed huge row 0 + NaN row 50 parallel")
+         (check! (equal (ann/ann-exact-topk-batch-par mixB 32 mixq8 10 'cosine lim 8) err) "mixed NaN row 0 + huge row 50 parallel")
+         (check! (equal (ann/ann-exact-topk-batch mixA 32 mixq300 10 'cosine lim) err) "mixed huge+NaN big batch serial")
+         (check! (equal (ann/ann-exact-topk-batch-par mixB 32 mixq300 10 'cosine lim 8) err) "mixed NaN+huge big batch parallel")
+         (check! (equal (ann/ann-exact-topk-batch mixC 32 mixq8 10 'cosine lim) err) "mixed huge row 0 + NaN rows 50 and 8900 serial")
+         (check! (equal (ann/ann-exact-topk-batch-par mixC 32 mixq8 10 'cosine lim 8) err) "mixed huge row 0 + NaN rows 50 and 8900 parallel")
+         (check! (equal (ann/ann-exact-topk-batch mixD 32 mixq8 10 'cosine lim) err) "mixed huge row 0 + NaN row 8900 serial")
+         (check! (equal (ann/ann-exact-topk-batch-par mixD 32 mixq8 10 'cosine lim 8) err) "mixed huge row 0 + NaN row 8900 parallel")
+         (check! (equal (ann/ann-exact-topk-batch mixsA 19 mixsq 10 'cosine lim) err) "mixed small huge+NaN serial")
+         (check! (equal (ann/ann-exact-topk-batch-par mixsA 19 mixsq 10 'cosine lim 8) err) "mixed small huge+NaN parallel")
+         (check! (equal (ann/ann-exact-topk-batch mixsB 19 mixsq 10 'cosine lim) err) "mixed small NaN+huge serial")
+         (check! (equal (ann/ann-exact-topk-batch-par mixsB 19 mixsq 10 'cosine lim 8) err) "mixed small NaN+huge parallel"))))
+
+;; Scales lanes [i..end) of v by sc.
+(def- scale-row! ((v f32-vec) (i i64) (end i64) (sc f64)) -> f32-vec
+  (if (fx>= i end) v (scale-row! (f32-vec-set v i (f64* sc (f32-vec-ref v i))) (fx+ i 1) end sc)))
+
+;; Fills tot Gaussian lanes like fill-gauss!, then scales lanes [lo..hi) by sc (rounding first, as scale-row! does).
+(def- fill-gauss-scaled! ((i i64) (tot i64) (s i64) (lo i64) (hi i64) (sc f64) (out !f32-vec)) -> (pair i64 f32-vec)
+  (if (fx>= i tot) (cons s out)
+    (let* ((g (rand-gauss s 6 0.0))
+           ((o1 !f32-vec) (f32-vec-set out i (cdr g))))
+      (fill-gauss-scaled! (fx+ i 1) tot (car g) lo hi sc
+        (if (and (fx>= i lo) (fx< i hi)) (f32-vec-set o1 i (f64* sc (f32-vec-ref o1 i))) o1)))))
+
+;; M1 R6: 1M x 2 with one NaN, 16 queries on 8 threads (small batch, d < 16) must be refused with the
+;; non-finite error before allocating the 8 B/row inverse-norm vector. tests/run_pkg_test.aln runs this
+;; case under ALIEN_MAX_HEAP=12000000 with a 65536 nursery, where allocating inverse norms first OOMs.
+(def ann-narrow-nan-case () -> str
+  (let* ((data (f32-vec-set (f32-vec-make (fx* 1000000 2) 1.0) 12345 (f64/ 0.0 0.0)))
+         (q (f32-vec-make (fx* 16 2) 1.0))
+         (r (ann/ann-exact-topk-batch-par data 2 q 10 'cosine (ann/default-ann-limits) 8)))
+    (if (equal r (res/Err "ann: non-finite vector entry")) "ANN_NARROW_NAN_OK" "FAIL: M1 narrow NaN")))
+
+;; M4(a): 65x65536 with max-lanes 127 must take the f64 fallback: the dimension-limit guard (dim > max-lanes)
+;; sends it there, and the fallback allocates only about 2.2 MB on the heap while the unguarded fast path
+;; allocates about 18.9 MB. tests/run_pkg_test.aln asserts an upper bound (8 MiB) on ALLOC_BYTES for this
+;; case, which the unguarded path exceeds. An upper bound cannot break when an unrelated copy is removed,
+;; because that only lowers the guarded allocation further.
+(def ann-dimcap-case () -> str
+  (let* ((d65536 (cdr (fill-gauss! 0 (fx* 65 65536) 1001 (f32-vec-make (fx* 65 65536) 0.0))))
+         (q65536 (cdr (fill-gauss! 0 (fx* 63 65536) 2002 (f32-vec-make (fx* 63 65536) 0.0))))
+         (tight127 (ann/ann-limits 1000000 65536 127 64 4096 67108864))
+         (tight65536 (must-ok "m4a-tight" (ann/ann-exact-topk-batch d65536 65536 q65536 1 'cosine tight127))))
+    (if (cos-batch-exact? tight65536 q65536 d65536 65 65536 1 0)
+      "ANN_DIMCAP_MEM_OK" "FAIL: M4a dimcap")))
+
+;; M4(b) serial half: 262144x16 with last row x1e16 forces the unit path, whose exact row norms are computed
+;; with one thread. This case runs only the serial search (plus input building and the oracle), so its
+;; ALLOC_BYTES in tests/run_pkg_test.aln is the serial baseline for the differential check below.
+(def ann-parnorms-serial-case () -> str
+  (let* ((lim (ann/default-ann-limits))
+         (dbig (cdr (fill-gauss-scaled! 0 (fx* 262144 16) 197 (fx* 262143 16) (fx* 262144 16) 1.0e16 (f32-vec-make (fx* 262144 16) 0.0))))
+         (pq8 (cdr (fill-gauss! 0 (fx* 8 16) 383 (f32-vec-make (fx* 8 16) 0.0))))
+         (ser8 (must-ok "m4b-ser" (ann/ann-exact-topk-batch dbig 16 pq8 10 'cosine lim))))
+    (if (cos-batch-exact? ser8 pq8 dbig 262144 16 10 0)
+      "ANN_PARNORMS_SERIAL_OK" "FAIL: M4b parnorms serial")))
+
+;; M4(b) parallel half: the same corpus and queries searched with 8 threads. The parallel exact norms
+;; allocate one part vector per range on top of the joined vector (262144 x 8 bytes), while the serial
+;; loop allocates only the joined vector. tests/run_pkg_test.aln requires the parallel ALLOC_BYTES to
+;; exceed the serial ALLOC_BYTES by at least 1 MiB. The differential cancels input building and every
+;; other common allocation, so removing an unrelated copy cannot break it, while forcing the exact
+;; norms serial collapses the difference to about zero and fails it.
+(def ann-parnorms-parallel-case () -> str
+  (let* ((lim (ann/default-ann-limits))
+         (dbig (cdr (fill-gauss-scaled! 0 (fx* 262144 16) 197 (fx* 262143 16) (fx* 262144 16) 1.0e16 (f32-vec-make (fx* 262144 16) 0.0))))
+         (pq8 (cdr (fill-gauss! 0 (fx* 8 16) 383 (f32-vec-make (fx* 8 16) 0.0))))
+         (par8 (must-ok "m4b-par" (ann/ann-exact-topk-batch-par dbig 16 pq8 10 'cosine lim 8))))
+    (if (cos-batch-exact? par8 pq8 dbig 262144 16 10 0)
+      "ANN_PARNORMS_PARALLEL_OK" "FAIL: M4b parnorms parallel")))
+
 ;; Runs all fast-path, guard, fallback, overflow/tail-parity, tiny-scale, and HNSW graph-digest regression suites.
 (def main () -> str
   (let* ((_1 (test-exact-fastpaths))
          (_2 (test-pq-fastpaths))
          (_3 (test-hnsw-fastpaths))
          (_4 (test-codebook-oracles))
-         (_5 (test-insert-and-rescore)))
+         (_5 (test-insert-and-rescore))
+         (_6 (test-exact-cosine-scales))
+         (_7 (test-exact-cosine-edges)))
     "ANN_FASTPATH_OK ALL_TESTS_PASSED"))

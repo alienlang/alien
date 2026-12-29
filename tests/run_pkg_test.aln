@@ -3065,6 +3065,64 @@
       (peak-digits out (fx+ start 12) 0 nil)
       -1)))
 
+;; Runs ann_fastpath_test.aln case fn under --gc-stats with the explicit default nursery (4194304), returning its ALLOC_BYTES or -1 unless it prints marker.
+(def- ann-case-alloc ((bin str) (fn str) (marker str)) -> i64 !exec
+  (let* ((result (sh/exec-timeout 120 nil (list bin "--gc-size" "4194304" "--gc-stats" "--call" fn) ""))
+         (out (cat (at result 1) (at result 2)))
+         (alloc (stat-figure out "ALLOC_BYTES=")))
+    (if (and (fx= (at result 0) 0) (s/contains out marker) (fx> alloc 0)) alloc -1)))
+
+;; Runs the ann M4(a) dimension-limit guard: ann-dimcap-case must print its marker with ALLOC_BYTES at or
+;; below the 8 MiB ceiling. The guarded f64 fallback allocates about 2.2 MB; dropping the dim > max-lanes
+;; guard sends the same case down the fast path, which allocates about 18.9 MB and exceeds the ceiling.
+;; The ceiling is an upper bound, so an unrelated copy removal (which only lowers the guarded figure) still passes.
+(def- run-ann-dimcap-ceiling ((bin str) (tally (pair i64 i64))) (!io !exec)
+  (let* ((alloc (ann-case-alloc bin "ann-dimcap-case" "ANN_DIMCAP_MEM_OK"))
+         (ok (and (fx> alloc 0) (fx<= alloc 8388608)))
+         (desc "ann dimcap ceiling ann-dimcap-case"))
+    (progn
+      (print (cat (if ok "[PASS] " "[FAIL] ") desc " ALLOC_BYTES=" (str alloc) " (ceiling 8388608)"))
+      (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Runs the ann M4(b) parallel-norm differential: ann-parnorms-parallel-case must allocate at least
+;; 1 MiB more than ann-parnorms-serial-case (the per-range exact-norm part vectors, 262144 x 8 bytes).
+;; Both cases build identical inputs and verify the same oracle, so the difference cancels every common
+;; allocation: removing an unrelated copy cannot fail it, while forcing exact norms serial collapses
+;; the difference to about zero (measured -7592 bytes) and fails it.
+(def- run-ann-parnorms-diff ((bin str) (tally (pair i64 i64))) (!io !exec)
+  (let* ((ser (ann-case-alloc bin "ann-parnorms-serial-case" "ANN_PARNORMS_SERIAL_OK"))
+         (par (ann-case-alloc bin "ann-parnorms-parallel-case" "ANN_PARNORMS_PARALLEL_OK"))
+         (diff (fx- par ser))
+         (ok (and (fx> ser 0) (fx> par 0) (fx>= diff 1048576)))
+         (desc "ann parnorms differential ann-parnorms-parallel-case"))
+    (progn
+      (print (cat (if ok "[PASS] " "[FAIL] ") desc " SERIAL_ALLOC_BYTES=" (str ser) " PAR_ALLOC_BYTES=" (str par) " DIFF=" (str diff) " (floor 1048576)"))
+      (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Runs the ann M1 narrow-NaN guard: ann-narrow-nan-case (1M x 2 with one NaN, 16 queries on 8 threads)
+;; must print its marker under ALIEN_MAX_HEAP=12000000 with a 65536 nursery, refusing the non-finite
+;; entry before allocating the 8 B/row inverse-norm vector. Allocating it first OOMs in that heap.
+(def- run-ann-narrow-nan ((repo-dir str) (bin str) (tally (pair i64 i64))) (!io !exec)
+  (let* ((res (sh/exec-in-dir repo-dir (list (cons "ALIEN_MAX_HEAP" "12000000"))
+                  (list bin "--gc-size" "65536" "--call" "ann-narrow-nan-case") ""))
+         (rc (at res 0))
+         (out (cat (at res 1) (at res 2)))
+         (ok (and (fx= rc 0) (s/contains out "ANN_NARROW_NAN_OK")))
+         (desc "ann narrow NaN ann-narrow-nan-case"))
+    (progn
+      (print (cat (if ok "[PASS] " "[FAIL] ") desc " rc=" (str rc)))
+      (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Builds ann_fastpath_test.aln once at -O2 and runs the ann M4 guards: the dimcap ceiling and the
+;; parallel-norm differential above, plus the M1 narrow-NaN guard.
+(def run-ann-alloc-guards (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "ann_alloc_guards"))
+         (built (run-marker-check repo-dir "ann alloc guards build"
+                  (list alien "-O2" "--strict-types" "--lib-dir" "lib" "--file" "tests/stdlib/data/ann_fastpath_test.aln" "--bin" bin)
+                  nil nil tally)))
+    (if (not (sh/file-p bin)) built
+      (run-ann-narrow-nan repo-dir bin (run-ann-parnorms-diff bin (run-ann-dimcap-ceiling bin built))))))
+
 ;; Compare isolated processes building the same large input, with or without decoding its first invalid quantum.
 (def run-xlang-base64-alloc (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp-dir "xlang_base64_alloc"))
@@ -5979,6 +6037,7 @@
       "ANN_DOS_OK" (o1 o2))
     (ra run-modes "ann fastpath & guard pins (MGS AVX2/tiled-norm/overflow/NaN/tie, PQ16 split/shell/max-l, HNSW digest)"
       "tests/stdlib/data/ann_fastpath_test.aln" strict "ANN_FASTPATH_OK ALL_TESTS_PASSED" all)
+    (rat run-ann-alloc-guards)
     (ra run-opt-fallback-check "ann hot kernels x86-64 -O2 --opt-notes --fail-on-opt-fallback" "tests/stdlib/data/ann_test.aln"
       ("--target" "x86-64-linux" "--opt-notes" "--opt-notes-fn"
        "ann.ann/sq-tile-f32!,ann.ann/mask-le-128,ann.ann/add-col-sq-f32!,ann.ann/init-axpy4-f32!,ann.ann/axpy4-f32!,ann.ann_hnsw/compute-all-norms,ann.ann_hnsw/assign-levels,ann.ann_hnsw/validate-query-batch,ann.ann_hnsw/hb-node,ann.ann_hnsw/hb-greedy,ann.ann_hnsw/hq-greedy-l0,ann.ann_hnsw/l2x4-loop!,ann.ann_hnsw/qform-centered-span!,ann.ann_hnsw/rescore-beam!,ann.ann_pq/best-ball-6,ann.ann_pq/eval-cw-seq!,ann.ann_pq/eval-cw-leaf!,ann.ann_pq/soa-set4!,ann.ann_pq/soa-acc4!,ann.ann_pq/soa-acc4p!,ann.ann_pq/soa-acc1!,ann.ann_pq/soa-cols!,ann.ann_pq/le-mask,ann.ann_pq/assign-soa!,ann.ann_pq/assign-slab!,ann.ann_pq/kmpp-min!,ann.ann_pq/lloyd-step,ann.ann_pq/merge-adc-chunk!,ann.ann_pq/rescore-raw!,ann.ann_pq/fill-query-balls!,ann.ann_pq/finish-balls!,ann.ann_pq/ff-update-mind!,ann.ann_pq/fill-raw-norms!"))
