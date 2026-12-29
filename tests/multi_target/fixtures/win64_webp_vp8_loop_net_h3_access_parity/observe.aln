@@ -1,0 +1,61 @@
+(module observe
+  (import str :as s)
+  (export row numbers swept flag texture hex delta)
+
+  ;; Print one named row.
+  (def row ((name str) (value str)) -> nil !io (print (cat name "=" value)))
+
+  ;; Join integers with commas.
+  (def numbers ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (s/join-nonempty (reverse acc) ",") (numbers (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Show a truth value as a digit.
+  (def flag ((b bool)) -> i64 (if b 1 0))
+
+  ;; Show each input beside the result the function gives for it.
+  (def swept ((f (fn (i64) i64)) (xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (s/join-nonempty (reverse acc) ",")
+      (swept f (cdr xs) (cons (cat (str (car xs)) ":" (str (f (car xs)))) acc))))
+
+  ;; Mix a seed and a position into a number below 8192.
+  (def- mixed ((seed i64) (x i64) (y i64)) -> i64
+    (let ((m (fxmod (fx+ (fx* seed 7919) (fx+ (fx* x 1047) (fx* y 12997))) 65521)))
+      (fxshr (fxmod (fx+ (fx* m m) (fx* m 31)) 65521) 3)))
+
+  ;; One pixel: a level shared by a 4x4 block plus fine grain.
+  (def- pixel ((seed i64) (block i64) (grain i64) (x i64) (y i64)) -> i64
+    (fx+ 90 (fx+ (fxmod (mixed seed (fxshr x 2) (fxshr y 2)) block) (fxmod (mixed (fx+ seed 1) x y) grain))))
+
+  ;; Fill the plane with blocky texture from byte i on.
+  (def- texture-loop ((v !u8-vec) (w i64) (n i64) (seed i64) (block i64) (grain i64) (i i64)) -> !u8-vec
+    (if (fx>= i n) v
+      (texture-loop (u8-vec-set v i (pixel seed block grain (fxmod i w) (fx/ i w))) w n seed block grain (fx+ i 1))))
+
+  ;; Make a plane whose 4x4 blocks differ by less than `block` and whose pixels differ by less than `grain` more.
+  (def texture ((w i64) (h i64) (seed i64) (block i64) (grain i64)) -> !u8-vec
+    (texture-loop (u8-vec-make (fx* w h) 0) w (fx* w h) seed block grain 0))
+
+  ;; Collect the bytes from i to n.
+  (def- hex-loop ((v &u8-vec) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n) (s/bytes-to-hex (strbuf-to-str out)) (hex-loop v (fx+ i 1) n (strbuf-push-byte! out (u8-vec-ref v i)))))
+
+  ;; Show the whole plane, so that pixels a filter must not touch are compared too.
+  (def hex ((v &u8-vec)) -> str (hex-loop v 0 (u8-vec-len v) (strbuf-new 256)))
+
+  ;; Find the end of a run of changed bytes; a run stops at the end of its line.
+  (def- run-end ((a &u8-vec) (b &u8-vec) (i i64) (stop i64)) -> i64
+    (cond ((fx>= i stop) i)
+          ((fx= (u8-vec-ref a i) (u8-vec-ref b i)) i)
+          (t (run-end a b (fx+ i 1) stop))))
+
+  ;; List runs of changed bytes as line.column:hex.
+  (def- delta-loop ((a &u8-vec) (b &u8-vec) (w i64) (i i64) (acc (list str))) -> str
+    (cond
+      ((fx>= i (u8-vec-len a)) (if (null acc) "same" (s/join-nonempty (reverse acc) ",")))
+      ((fx= (u8-vec-ref a i) (u8-vec-ref b i)) (delta-loop a b w (fx+ i 1) acc))
+      (t (let* ((y (fx/ i w)) (e (run-end a b i (fx* (fx+ y 1) w))))
+           (delta-loop a b w e
+             (cons (cat (str y) "." (str (fxmod i w)) ":" (hex-loop b i e (strbuf-new 16))) acc))))))
+
+  ;; Show what changed between two planes of the same size and width.
+  (def delta ((before &u8-vec) (after &u8-vec) (w i64)) -> str (delta-loop before after w 0 nil)))
