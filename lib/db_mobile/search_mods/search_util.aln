@@ -1198,13 +1198,15 @@
           ((or (fx> v 4294967295) (and (fx> sh 0) (fx= b 0))) -1)
           (t (fx+ (fxshl (fx+ pos 1) 32) v))))))
 
-  ;; Read the TFs of the fields in mask `fm` into `out`, or skip them if `out` is empty; next-pos is -1 if malformed (tail-rec).
+  ;; Visit only set field bits. An empty output skips the TFs; a malformed varint returns next-pos -1.
   (def read-tfs ((raw ext-bytes) (pos i64) (end i64) (fm i64) (f i64) (out (!vec i64))) -> (values (vec i64) i64)
-    (cond
-      ((fx= fm 0) (values out pos))
-      ((fx= (fxand fm 1) 0) (read-tfs raw pos end (fxshr fm 1) (fx+ f 1) out))
-      (t (let ((r (read-uv raw pos end 0 0)))
-           (if (fx< r 0)
-             (values out -1)
-             (read-tfs raw (fxshr r 32) end (fxshr fm 1) (fx+ f 1)
-                       (if (fx< f (vec-len out)) (vec-set out f (fx+ (fxand r 4294967295) 1)) out))))))))
+    (if (fx= fm 0)
+      (values out pos)
+      (let ((r (read-uv raw pos end 0 0)))
+        (if (fx< r 0)
+          (values out -1)
+          (let ((field (fx+ f (i64-ctz fm))))
+            (read-tfs raw (fxshr r 32) end (fxand fm (fx- fm 1)) f
+                      (if (fx< field (vec-len out))
+                        (vec-set out field (fx+ (fxand r 4294967295) 1))
+                        out))))))))
