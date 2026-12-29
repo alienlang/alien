@@ -1,0 +1,152 @@
+;;; tests/ml/ffi/host_leaves/w103_pure_drivers/c_meta.aln
+;;; Zero-C helpers to read C macros, enumerators, struct layouts, and symbol aliases
+;;; via tests/ml/w31_pure_drivers/{c_macros,dwarf_reader}.aln with no embedded C source.
+
+(module w103_pure_drivers.c_meta
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+  (export includes checked! cc-is-clang? keep-static-flags query-layout!
+          query-const! parse-layout-map build-alias-obj! build-rt-alias-obj!
+          resolve-rt-cc! elf-has-trap-insn? run-with-memcheck! host-target)
+
+  ;; Expands header names into (-include h1 -include h2 ...) flags.
+  (def includes ((headers (list str))) -> (list str)
+    (if (null headers) nil
+      (cons "-include" (cons (car headers) (includes (cdr headers))))))
+
+  ;; Runs argv with DEBUGINFOD_URLS unset and fails loudly on any non-zero exit.
+  (def checked! ((what str) (argv (list str))) -> str (!exec)
+    (let ((r (sh/exec-env (list (cons "DEBUGINFOD_URLS" "")) argv "")))
+      (if (fx= (at r 0) 0) (at r 1)
+        (error (cat "c_meta: " what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Host target triple derived dynamically from uname.
+  (def host-target () -> str (!exec) (ch/host-target))
+
+  ;; True when cc identifies itself as clang.
+  (def cc-is-clang? ((cc (list str))) -> bool (!exec)
+    (s/contains (checked! "compiler --version" (append cc (list "--version"))) "clang"))
+
+  ;; Flags that keep unused static and static-inline definitions emitted in their own sections.
+  (def keep-static-flags ((cc (list str)) (flags (list str))) -> (list str) (!exec)
+    (append
+      (if (cc-is-clang? cc)
+        (append (ch/clang-emit-all-decls-flags cc flags) (list "-fkeep-static-consts"))
+        (list "-fkeep-static-functions" "-fkeep-inline-functions"
+              "-fno-toplevel-reorder" "-fno-ipa-sra" "-fno-ipa-ra" "-fno-ipa-cp"))
+      (list "-ffunction-sections" "-fdata-sections")))
+
+  ;; Invokes c_meta_cli.aln to resolve queries against headers (c-file="-") or a C translation unit.
+  (def query-layout! ((img str) (queries (list str)) (headers (list str))
+                      (out-file str) (c-file str) (cc-argv (list str))) -> str (!fs-ro !exec)
+    (let ((ar (or (if (sh/exec-p "build/alien-run") "build/alien-run" nil) (sh/which "alien-run") "alien-run")))
+      (checked! "c_meta_cli"
+        (append (list (str ar) "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers"
+                      "tests/ml/ffi/host_leaves/w103_pure_drivers/c_meta_cli.aln"
+                      img (string-join queries ",") (string-join headers ",") out-file c-file)
+                cc-argv))))
+
+  ;; Resolves a single integer macro or enumerator from headers using zero embedded C.
+  (def query-const! ((tmp str) (headers (list str)) (name str) (cc-argv (list str))) -> int (!fs !fs-ro !exec)
+    (let* ((img (sh/path-join tmp (cat "const_" name ".so")))
+           (out (s/trim (query-layout! img (list name) headers "-" "-" cc-argv)))
+           (parts (s/split-char out 124)))
+      (if (fx< (length parts) 2) (error (cat "c_meta: bad constant line: " out))
+        (let ((v (s/parse-int-strict (nth 1 parts))))
+          (if (null v) (error (cat "c_meta: non-integer constant: " out)) v)))))
+
+  ;; Parses "query|val|width" lines into a map from query to value.
+  (def- parse-lines ((lines (list str)) (acc (map str i64))) -> (map str i64)
+    (if (null lines) acc
+      (let* ((ln (s/trim (car lines)))
+             (parts (if (equal ln "") nil (s/split-char ln 124))))
+        (if (or (null parts) (fx< (length parts) 2))
+          (parse-lines (cdr lines) acc)
+          (let ((v (s/parse-int-strict (nth 1 parts))))
+            (if (null v) (error (cat "c_meta: bad integer in layout line: " ln))
+              (parse-lines (cdr lines) (put acc (nth 0 parts) v))))))))
+
+  ;; Loads a layout file into a map from query name to integer value.
+  (def parse-layout-map ((path str)) -> (map str i64) (!fs-ro)
+    (parse-lines (s/split-lines (read-file path)) (map)))
+
+  ;; Generates GNU/Mach-O assembler alias directives exposing static symbols under a prefixed global name.
+  (def- alias-lines ((names (list str)) (alias-pfx str) (sym-pfx str)) -> str
+    (if (null names) ""
+      (let ((new (cat sym-pfx alias-pfx (car names))))
+        (cat "\t.globl " new "\n\t.set " new ", " sym-pfx (car names) "\n"
+             (alias-lines (cdr names) alias-pfx sym-pfx)))))
+
+  ;; Compiles headers alone (no C source) with keep-static flags and appends global aliases.
+  (def build-alias-obj! ((cc (list str)) (flags (list str)) (headers (list str))
+                         (names (list str)) (alias-pfx str) (obj str)) -> str (!fs !fs-ro !exec)
+    (let* ((darwin (equal (s/trim (checked! "uname -s" (list "uname" "-s"))) "Darwin"))
+           (asm (cat obj ".s"))
+           (sym-pfx (if darwin "_" ""))
+           (kf (keep-static-flags cc flags)))
+      (checked! (cat "compile headers for " obj)
+        (append cc (append flags (append kf (append (includes headers) (list "-S" "-x" "c" "/dev/null" "-o" asm))))))
+      (checked! (cat "append aliases to " asm)
+        (list "sh" "-c" "printf %s \"$1\" >> \"$2\"" "sh" (alias-lines names alias-pfx sym-pfx) asm))
+      (checked! (cat "assemble " obj) (append cc (list "-c" asm "-o" obj)))
+      obj))
+
+  ;; Compiles a C translation unit with -fno-inline -S and appends global aliases without loading asm into Alien.
+  (def build-rt-alias-obj! ((cc (list str)) (flags (list str)) (c-file str)
+                            (names (list str)) (alias-pfx str) (obj str)) -> str (!fs !fs-ro !exec)
+    (let* ((darwin (equal (s/trim (checked! "uname -s" (list "uname" "-s"))) "Darwin"))
+           (asm (cat obj ".s"))
+           (sym-pfx (if darwin "_" "")))
+      (checked! (cat "compile " c-file " for " obj)
+        (append cc (append flags (list "-fno-inline" "-S" c-file "-o" asm))))
+      (checked! (cat "append aliases to " asm)
+        (list "sh" "-c" "printf %s \"$1\" >> \"$2\"" "sh" (alias-lines names alias-pfx sym-pfx) asm))
+      (checked! (cat "assemble " obj) (append cc (list "-c" asm "-o" obj)))
+      obj))
+
+  ;; True when assembly has a trapping UBSan instruction and no calls to the sanitizer runtime.
+  ;; Clang 21 emits ud1l with a reason code, GCC emits ud2, and AArch64 emits brk with an immediate.
+  (def elf-has-trap-insn? ((asm-text str)) -> bool
+    (and (or (s/contains asm-text "\tud1") (s/contains asm-text "\tud2")
+             (s/contains asm-text "\tbrk\t#") (s/contains asm-text "\tbrk #"))
+         (not (s/contains asm-text "__ubsan_handle_"))))
+
+  ;; Instrument the real runtime header separately for signed overflow and oversized shifts.
+  ;; Empty-source flag acceptance alone is not evidence: each category must emit runtime-free traps.
+  (def- traps-category? ((cc str) (tmp str) (trap-flag str) (category str)) -> bool (!fs-ro !exec)
+    (let* ((asm (sh/path-join tmp (cat "ub_" category ".s")))
+           (flags (list "-std=c11" "-O1" (cat "-fsanitize=" category) trap-flag
+                        "-DALIEN_ML_HAVE_W2H_LEAVES" "-I." "-Iext/ml"))
+           (r (sh/exec-cmd
+                (append (list cc) (append flags
+                  (append (keep-static-flags (list cc) flags)
+                          (list "-include" "rt_common.h" "-S" "-x" "c" "/dev/null" "-o" asm)))) "")))
+      (and (fx= (at r 0) 0) (elf-has-trap-insn? (read-file asm)))))
+
+  ;; Resolve only flags that actually instrument both UB categories, even if a compiler silently ignores them.
+  (def resolve-rt-cc! ((cc str) (tmp str)) -> (pair str (list str)) (!fs-ro !exec)
+    (let* ((f1 "-fsanitize-trap=undefined")
+           (f2 "-fsanitize-undefined-trap-on-error")
+           (flag (cond
+                   ((and (traps-category? cc tmp f1 "signed-integer-overflow")
+                         (traps-category? cc tmp f1 "shift")) f1)
+                   ((and (traps-category? cc tmp f2 "signed-integer-overflow")
+                         (traps-category? cc tmp f2 "shift")) f2)
+                   (t nil))))
+      (cons cc (if flag (list "-fsanitize=undefined" flag) nil))))
+
+  ;; Runs cmd under Valgrind Memcheck (0 errors, 0 definite/possible leaks) if valgrind is installed.
+  ;; Returns t if Memcheck ran, nil if skipped.
+  (def run-with-memcheck! ((label str) (cmd (list str)) (want-marker str)) -> bool (!io !fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg)
+        (progn (print (cat "[SKIP] Valgrind Memcheck " label ": valgrind not found")) nil)
+        (let ((out (checked! (cat "Memcheck " label)
+                     (append (list (str vg) "-q" "--error-exitcode=99"
+                                   "--leak-check=full" "--show-leak-kinds=definite,possible,indirect"
+                                   "--errors-for-leak-kinds=definite,possible,indirect")
+                             cmd))))
+          (if (s/contains out want-marker)
+            (progn (print (cat "[OK] Valgrind Memcheck " label " (0 errors, 0 leaks)")) t)
+            (error (cat "c_meta: Memcheck " label " missing marker " want-marker ": " out))))))))

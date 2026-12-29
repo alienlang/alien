@@ -1,11 +1,13 @@
 ;;; Builds and runs the two host programs of the C8B freestanding test. The programs, their cases and their checks are in
 ;;; w26_pure_drivers/: c8b_diff_driver.aln calls the 27 planner and classifier leaves through their C ABI, and
 ;;; c8b_caller_driver.aln runs the five dispatchers of ext/ml/alien_ml_rt.c against a fake CUDA driver.
+;;; Private runtime symbols and layouts come from DWARF/macros via w103_pure_drivers/c_meta.aln (zero embedded C).
 (module m18_c8b_audio_omni_tts_fs_fixtures
-  (export run-diff-driver! caller-table-src caller-objs! run-caller-memcheck!)
+  (export run-diff-driver! caller-objs! caller-rt-syms caller-layout-queries run-caller-memcheck!)
   (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
   (import w26_pure_drivers.driver_build :as db)
-  (import w26_pure_drivers.c_table :only (c-table-src))
   (import w26_pure_drivers.c8b_rt_names :only (rt-names))
 
   ;; Compiles host program name from w26_pure_drivers/ and returns its object.
@@ -19,13 +21,55 @@
       (db/run-exact! (list exe) "C8B_DIFF_OK")
       (db/memcheck! exe "C8B_DIFF_OK")))
 
-  ;; The runtime source runtime-c followed by the table of its private names that the dispatcher program uses.
-  (def caller-table-src ((runtime-c str)) -> str (c-table-src runtime-c "c8b_rt_at" (rt-names)))
+  ;; Extracts "&sym" names (without the leading '&') for assembler aliasing.
+  (def- collect-syms ((es (list str)) (acc (list str))) -> (list str)
+    (cond ((null es) (reverse acc))
+          ((s/starts-with (car es) "&") (collect-syms (cdr es) (cons (sub (car es) 1 (len (car es))) acc)))
+          (t (collect-syms (cdr es) acc))))
+
+  ;; Converts non-symbol entries of c8b_rt_names.aln into DWARF/macro queries.
+  (def- collect-queries ((es (list str)) (acc (list str))) -> (list str)
+    (if (null es) (reverse acc)
+      (let ((e (car es)))
+        (cond
+          ((s/starts-with e "&") (collect-queries (cdr es) acc))
+          ((equal e "MAP_PRIVATE | MAP_ANON") (collect-queries (cdr es) (cons "MAP_ANON" (cons "MAP_PRIVATE" acc))))
+          ((equal e "sizeof(RtState)") (collect-queries (cdr es) (cons "sizeof RtState" acc)))
+          ((equal e "sizeof(RtTtsState)") (collect-queries (cdr es) (cons "sizeof RtTtsState" acc)))
+          ((equal e "sizeof(RtWhisperState)") (collect-queries (cdr es) (cons "sizeof RtWhisperState" acc)))
+          ((equal e "sizeof(RtOmniState)") (collect-queries (cdr es) (cons "sizeof RtOmniState" acc)))
+          ((equal e "sizeof(RtOtState)") (collect-queries (cdr es) (cons "sizeof RtOtState" acc)))
+          ((equal e "sizeof(rt_st_dtypes[0])") (collect-queries (cdr es) (cons "sizeof rt_st_dtypes[0]" acc)))
+          ((equal e "sizeof(((RtState *)0)->cu.c1d_fn)") (collect-queries (cdr es) (cons "fieldsize RtState.cu.c1d_fn" acc)))
+          ((equal e "sizeof(((RtTtsState *)0)->fn)") (collect-queries (cdr es) (cons "fieldsize RtTtsState.fn" acc)))
+          ((equal e "sizeof(((RtWhisperState *)0)->fn)") (collect-queries (cdr es) (cons "fieldsize RtWhisperState.fn" acc)))
+          ((equal e "sizeof(((RtOmniState *)0)->fn)") (collect-queries (cdr es) (cons "fieldsize RtOmniState.fn" acc)))
+          ((equal e "sizeof(((RtOtState *)0)->fn)") (collect-queries (cdr es) (cons "fieldsize RtOtState.fn" acc)))
+          (t (collect-queries (cdr es) (cons e acc)))))))
+
+  ;; Static runtime symbols to expose via w103_ assembler aliases.
+  (def caller-rt-syms () -> (list str) (collect-syms (rt-names) nil))
+
+  ;; DWARF/macro queries required to populate C8B_RT_LAYOUT.
+  (def caller-layout-queries () -> (list str) (collect-queries (rt-names) nil))
 
   ;; Objects of the dispatcher program: the driver itself and the words that its fake driver shares.
   (def caller-objs! ((al str) (tmp str)) -> (list str) (!io !exec)
     (list (host-obj! al tmp "c8b_caller_driver")
           (db/leaf-obj! al tmp "host_words" "tests/ml/ffi/w26_pure_drivers/host_words.als" (list "--allow-static-mut"))))
 
-  ;; Runs the linked dispatcher program under Memcheck. Returns whether Memcheck ran.
-  (def run-caller-memcheck! ((exe str)) -> bool (!io !fs-ro !exec) (db/memcheck! exe "C8B_CALLER_OK")))
+  ;; Runs the linked dispatcher program under Memcheck with C8B_RT_LAYOUT set. Returns whether Memcheck ran.
+  (def run-caller-memcheck! ((exe str) (layout str) (darwin bool)) -> bool (!io !fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg)
+        (progn (print "[SKIP] caller Memcheck: valgrind not found") nil)
+        (let* ((tmp (sh/dirname exe))
+               (argv (vgs/valgrind-argv (str vg) tmp
+                       (list "-q" "--error-exitcode=99" "--leak-check=full"
+                             "--errors-for-leak-kinds=definite,possible" exe)))
+               (r (sh/exec-env (list (cons "DEBUGINFOD_URLS" "")
+                                     (cons "C8B_RT_LAYOUT" layout)
+                                     (cons "C8B_RT_DARWIN" (if darwin "1" "0")))
+                               argv "")))
+          (if (and (fx= (at r 0) 0) (s/contains (at r 1) "C8B_CALLER_OK")) t
+            (error (cat "caller Memcheck failed (exit " (str (at r 0)) "): " (at r 1) (at r 2)))))))))

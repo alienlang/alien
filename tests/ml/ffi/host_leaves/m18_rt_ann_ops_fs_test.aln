@@ -4,6 +4,7 @@
 (import sh :as sh)
 (import str :as s)
 (import w2_leaf_audit :as wa)
+(import w103_pure_drivers.c_meta :as cm)
 (import testkit :as tk)
 
 ;; Round after every arithmetic operation. Traverse the L16 tree from the root,
@@ -141,7 +142,6 @@
       "(extern-c split-cent \"ann_split\" ((c c-ptr) (pairs c-ptr) (ns i64) (d i64) (k i64)) -> i64)"
       "(extern-c get-round \"fegetround\" () -> i32)"
       "(extern-c set-round \"fesetround\" ((mode i32)) -> i32)"
-      "(extern-c downward \"ann_fe_downward\" () -> i32)"
       "(def- signed-zero! ((a int) (b int) (ids int) (o int)) -> bool !ffi"
       "  (fill-bytes a 0 16) (fill-bytes b 0 16) (ffi-write-i32 b 0 -2147483648)"
       "  (let* ((saved (get-round)) (set (set-round (downward))) (rc (residual a b ids o 1 4 1))"
@@ -246,11 +246,9 @@
 ;; Compile the real auto-discovered module in isolation, never the daemon or a cached archive.
 (def- run-ann! ((tmp str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((obj (sh/path-join tmp "rt_ann_ops_leaves.o"))
-         ;; The FE_DOWNWARD macro value is platform-specific, not part of the Alien ABI.
-         (fenv (sh/path-join tmp "fenv.o"))
-         (macro (sh/exec-cmd (list cc "-x" "c" "-c" "-" "-o" fenv)
-                             "#include <fenv.h>\nint ann_fe_downward(void) { return FE_DOWNWARD; }\n"))
-         (_env (wa/chk! (cat "compile fenv macro: " (at macro 2)) (fx= (at macro 0) 0)))
+         ;; Read FE_DOWNWARD from <fenv.h> via c_macros / dwarf_reader with zero embedded C.
+         (fe-down (cm/query-const! tmp (list "fenv.h") "FE_DOWNWARD" (list cc)))
+         (fe-def (cat "(def- downward () -> i64 " (str fe-down) ")\n"))
          (build (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                    "--src" "ext/ml/kernels/rt_core_mods/rt_ann_ops_leaves.aln" "--quoted-def" "auto"
                                    "--visibility" "hidden" "--allow-fp-simd" "--out" obj
@@ -261,7 +259,10 @@
     (audit-hidden! obj)
     (if (or (sh/file-p "ext/ml/build/libalien_ml_rt.so") (sh/file-p "ext/ml/build/libalien_ml_rt.dylib"))
       (wa/chk! "expected 12 hidden ANN definitions" (fx= (wa/audit-so-leaks! "ANN" (list obj)) 12)))
-    (wa/run-direct-cabi! cc tmp "ann_driver" (cat (distance-driver) "\n" (append-driver) "\n" (metadata-driver) "\n" (block-driver) "\n") (list obj fenv) "ANN_DIRECT_CABI_OK")
+    (wa/run-direct-cabi! cc tmp "ann_driver"
+                         (cat (distance-driver) "\n" (append-driver) "\n" (metadata-driver) "\n" fe-def (block-driver) "\n")
+                         (list obj) "ANN_DIRECT_CABI_OK")
+    (cm/run-with-memcheck! "ann_driver" (list (sh/path-join tmp "ann_driver")) "ANN_DIRECT_CABI_OK")
     0))
 
 ;; Only publish the runner marker after the linked program succeeds and scratch is cleaned up.

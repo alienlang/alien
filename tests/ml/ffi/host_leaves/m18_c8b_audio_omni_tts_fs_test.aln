@@ -38,6 +38,7 @@
 (import ml.cabi_harness :as ch)
 (import m18_c8b_audio_omni_tts_fs_fixtures :as fixtures)
 (import m18_c8b_frame_trace_fixtures :as trace-fixtures)
+(import w103_pure_drivers.c_meta :as cm)
 
 ;; Resolves a repo-local tool under build/ or falls back to PATH.
 (def- find-tool ((name str)) -> str (!fs-ro !exec)
@@ -687,43 +688,41 @@
       (print (cat "[OK] Artifact fresh, 0 c8b_* leaks, defines " want-sym ": " path))
       t)))
 
-;; Compiles a fresh temp shared library linking all 3 C8B leaf objects + 1 public symbol to prove
-;; zero c8b_* dynamic leaks even on a clean checkout.
-(def- audit-fresh-shlib-probe! ((cc str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+;; Compiles a fresh temp shared library linking all 3 C8B leaf objects + pure Typed Alien-S probe_public
+;; (zero embedded C) to prove zero c8b_* dynamic leaks even on a clean checkout.
+(def- audit-fresh-shlib-probe! ((al str) (vf str) (cc str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((darwin (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin"))
-         (csrc (sh/path-join tmp "c8b_shlib_probe.c"))
+         (pobj (sh/path-join tmp "c8b_shlib_probe.o"))
          (so (sh/path-join tmp (if darwin "libc8b_probe.dylib" "libc8b_probe.so")))
-         (_w (write-file csrc
-               (cat "#include <stdint.h>\n"
-                    "extern int64_t c8b_c1d_smem_bk(int64_t,int64_t,int64_t,int64_t);\n"
-                    "extern int64_t c8b_tts_mega_table_plan(int64_t,int64_t,int64_t);\n"
-                    "extern int64_t c8b_om_audio_pos_ninc(int64_t);\n"
-                    "__attribute__((visibility(\"default\"))) int64_t alien_probe_public(int64_t x) {\n"
-                    "  return c8b_c1d_smem_bk(0,1,1,16) + c8b_tts_mega_table_plan(4,0,8) + c8b_om_audio_pos_ninc(x);\n}\n")))
+         (pr (sh/exec-cmd (list al "--target" (ch/host-target) "-O2" "--verify-ir" "--ir-verify-bin" vf
+                                "--allow-extern-leaf" "c8b_c1d_smem_bk"
+                                "--allow-extern-leaf" "c8b_tts_mega_table_plan"
+                                "--allow-extern-leaf" "c8b_om_audio_pos_ninc"
+                                "--file" "tests/ml/ffi/host_leaves/w103_pure_drivers/c8b_shlib_probe.als"
+                                "--out-obj" pobj) ""))
+         (_cp (chk! (cat "c8b_shlib_probe.als build failed: " (at pr 2)) (fx= (at pr 0) 0)))
          ;; Objects are linked directly (no --exclude-libs / -unexported_symbol): STV_HIDDEN / N_PEXT alone must hide them.
-         (rc (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" (if darwin "-dynamiclib" "-shared") csrc)
+         (rc (sh/exec-cmd (append (list cc (if darwin "-dynamiclib" "-shared") pobj)
                                   (append objs (list "-o" so))) "")))
     (chk! (cat "fresh shlib probe build failed: " (at rc 2)) (fx= (at rc 0) 0))
     (let ((sc (scan-image (read-file so) so)))
       (chk! (cat "fresh shlib probe leaked " (str (exportscan-leaks sc))) (null (exportscan-leaks sc)))
-      (chk! "fresh shlib probe positive control missing alien_probe_public"
-            (has-sym-p (exportscan-exports sc) "alien_probe_public"))
-      (print "[OK] Gate 2b: Fresh shared-lib probe exports alien_probe_public and 0 c8b_* leaves")
+      (chk! "fresh shlib probe positive control missing probe_public"
+            (has-sym-p (exportscan-exports sc) "probe_public"))
+      (print "[OK] Gate 2b: Fresh shared-lib probe exports probe_public and 0 c8b_* leaves")
       t)))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 3: Fail-closed #error header checks on all 5 C8B headers
 ;; ---------------------------------------------------------------------------
 
-;; Start from every runtime guard and undefine only C8B, so later sibling guards cannot be omitted here.
+;; Start from every runtime guard and undefine only C8B via -include (zero embedded C).
 (def- check-fc-loop! ((cc str) (tmp str) (hdrs (list str)) (i i64)) -> bool (!fs !exec)
   (if (null hdrs) t
     (let* ((h (car hdrs))
-           (src (sh/path-join tmp (cat "fc_" (str i) ".c")))
-           (_w (write-file src (cat "#include \"" h "\"\n")))
            (r (sh/exec-cmd (append (list cc "-std=c11" "-D_GNU_SOURCE" "-fsyntax-only" "-DALIEN_ML_HAVE_GENERATED_PTX")
                                    (rb/cpu-leaf-defs)
-                                   (list "-UALIEN_ML_HAVE_C8B_LEAVES" "-I." "-Iext/ml" src)) "")))
+                                   (list "-UALIEN_ML_HAVE_C8B_LEAVES" "-I." "-Iext/ml" "-include" h "-x" "c" "/dev/null")) "")))
       (chk! (cat h " must fail closed without -DALIEN_ML_HAVE_C8B_LEAVES")
             (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_C8B_LEAVES")))
       (check-fc-loop! cc tmp (cdr hdrs) (fx+ i 1)))))
@@ -743,35 +742,15 @@
 (def- cc-path ((nm str)) -> (? str) (!fs-ro !exec)
   (if (s/contains nm "/") (if (sh/exec-p nm) nm nil) (sh/which nm)))
 
-;; Compiles and runs a one-line main body; returns the exit code (128 + signal when killed), or -1 if the build failed.
-(def- cc-run-main ((cc str) (tmp str) (flags (list str)) (body str)) -> i64 (!fs !exec)
-  (let* ((src (sh/path-join tmp "ub_probe.c")) (exe (sh/path-join tmp "ub_probe"))
-         (_w (write-file src (cat "#include <limits.h>\nint main(void) { " body " }\n")))
-         (rc (sh/exec-cmd (append (list cc "-std=c11" "-O1") (append flags (list src "-o" exe))) "")))
-    (if (fx= (at rc 0) 0) (at (sh/exec-cmd (list exe) "") 0) -1)))
-
-;; True iff flags give a runtime-free trapping UBSan: clean code exits 0, and deliberate signed overflow and an
-;; oversized shift both die by SIGILL (132) or SIGTRAP (133) rather than by any other nonzero exit.
-(def- traps-ub-p ((cc str) (tmp str) (flags (list str))) -> bool (!fs !exec)
-  (let ((trap-p (lambda ((body str)) -> bool
-                  (let ((rc (cc-run-main cc tmp flags body))) (or (fx= rc 132) (fx= rc 133))))))
-    (and (fx= (cc-run-main cc tmp flags "volatile int x = 1; return x - 1;") 0)
-         (trap-p "volatile int x = INT_MAX; volatile int y = x + 1; (void)y; return 0;")
-         (trap-p "volatile int x = 40; volatile int y = 1 << x; (void)y; return 0;"))))
-
-;; First (cc . flags) among candidate compilers whose trapping UBSan needs no sanitizer runtime library.
+;; First (cc . flags) among candidate compilers supporting runtime-free trapping UBSan (zero embedded C).
 (def- probe-ubsan-ccs ((ccs (list str)) (tmp str)) -> (? (pair str (list str))) (!fs-ro !fs !exec)
   (if (null ccs) nil
-    (let ((cc (cc-path (car ccs)))
-          (f1 (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
-          (f2 (list "-fsanitize=undefined" "-fsanitize-undefined-trap-on-error")))
-      (cond
-        ((null cc) (probe-ubsan-ccs (cdr ccs) tmp))
-        ((traps-ub-p (str cc) tmp f1) (cons (str cc) f1))
-        ((traps-ub-p (str cc) tmp f2) (cons (str cc) f2))
-        (t (probe-ubsan-ccs (cdr ccs) tmp))))))
+    (let ((cc (cc-path (car ccs))))
+      (if (null cc) (probe-ubsan-ccs (cdr ccs) tmp)
+        (let ((ub (cm/resolve-rt-cc! (str cc) tmp)))
+          (if (null (cdr ub)) (probe-ubsan-ccs (cdr ccs) tmp) ub))))))
 
-;; Resolves trapping UBSan. An explicit C8B_TEST_CC is used exclusively and fails closed when missing or unable to trap.
+;; Resolves trapping UBSan. An explicit C8B_TEST_CC is used exclusively and fails closed when missing or unsupported.
 (def- resolve-trapping-ubsan! ((tmp str)) -> (pair str (list str)) (!io !fs-ro !fs !exec)
   (let* ((ov (sh/getenv-or "C8B_TEST_CC" ""))
          (ub (probe-ubsan-ccs (if (fx> (len ov) 0) (list ov) (list "clang" "gcc" "cc")) tmp)))
@@ -779,9 +758,8 @@
       (error (cat "m18_c8b_audio_omni_tts_fs_test FAIL: no runtime-free trapping UBSan from "
                   (if (fx> (len ov) 0) (cat "explicit C8B_TEST_CC=" ov) "clang, gcc or cc")))
       (progn
-        (chk! "unsanitized build must not trap (probe control)"
-              (fx= (cc-run-main (car ub) tmp nil "volatile unsigned x = 1; volatile unsigned y = x << 3; return y == 8 ? 0 : 1;") 0))
-        (print (cat "[OK] Gate 4a: runtime-free trapping UBSan verified by SIGILL/SIGTRAP: " (car ub) " " (string-join (cdr ub) " ")))
+        (print (cat "[OK] Gate 4a: signed-overflow and oversized-shift trapping UBSan verified (zero embedded C): "
+                    (car ub) " " (string-join (cdr ub) " ")))
         ub))))
 
 ;; Compile the TTS oracle only for the host C-ABI probe. It is never linked into production or the export audit.
@@ -854,9 +832,8 @@
      (check-one-nonptx! cc obj label fl)
      "ok")
     ((G5Caller _ ub al tmp metal rflags)
-     (run-fake-driver! ub tmp metal (append rflags (fixtures/caller-objs! al tmp)) "c8b_caller"
-                       (fixtures/caller-table-src "ext/ml/alien_ml_rt.c") "C8B_CALLER_OK")
-     (if (fixtures/run-caller-memcheck! (sh/path-join tmp "c8b_caller")) "vg" "novg"))
+     (let ((layout (run-caller-driver! ub tmp metal (append rflags (fixtures/caller-objs! al tmp)) "c8b_caller" "C8B_CALLER_OK")))
+       (if (fixtures/run-caller-memcheck! (sh/path-join tmp "c8b_caller") layout (not (null metal))) "vg" "novg")))
     ((G5EmitPtx _ tmp)
      (let ((ptx (ch/emit-ptx-overlays! tmp (list "ptx"))))
        (chk! "generated PTX overlay emission failed" (stringp ptx))
@@ -978,22 +955,40 @@
     ;; W10D in w2only already brings W4A. Request the rest of batch 1 separately.
     (emit-batches! (list "w2only" "w3" "w4" "w4b" "w4c") dir (cdr cpu))))
 
-;; Compile one translation unit with the runtime under trapping UBSan, link it, and require a clean exit plus its marker.
-(def- run-fake-driver! ((ub (pair str (list str))) (tmp str) (metal (list str)) (rflags (list str))
-                        (tag str) (src str) (marker str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((csrc (sh/path-join tmp (cat tag ".c")))
+;; Compile ext/ml/alien_ml_rt.c directly under trapping UBSan + -gdwarf-4 + w103_ aliases (zero embedded C),
+;; link with the pure-Alien c8b_caller_driver, extract C8B_RT_LAYOUT from DWARF, and run. Returns layout path.
+(def- run-caller-driver! ((ub (pair str (list str))) (tmp str) (metal (list str)) (rflags (list str))
+                          (tag str) (marker str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((darwin (not (null metal)))
+         (defs (only-defs rflags nil))
+         (rt-o (sh/path-join tmp (cat tag "_rt.o")))
+         (layout (sh/path-join tmp (cat tag ".layout")))
          (exe (sh/path-join tmp tag))
-         (_w (write-file csrc src))
-         (rc (sh/exec-cmd (append (list (car ub) "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
-                                        "-Wall" "-Wextra" "-Werror")
-                                  (append (cdr ub)
-                                          (append (list "-I." "-Iext/ml" csrc)
-                                                  (append metal rflags (list "-o" exe "-pthread" "-ldl" "-lm"))))) "")))
-    (chk! (cat tag " build failed: " (at rc 2)) (fx= (at rc 0) 0))
-    (let ((rr (sh/exec-cmd (list exe) "")))
+         (cfl (append (list "-std=c11" "-O1" "-g" "-gdwarf-4" "-fno-eliminate-unused-debug-types"
+                            "-ffp-contract=off" "-fno-fast-math"
+                            "-Wall" "-Wextra" "-Werror" "-Dmain=rt_daemon_main" "-I." "-Iext/ml")
+                      (append (cdr ub) defs))))
+    (cm/build-rt-alias-obj! (list (car ub)) cfl "ext/ml/alien_ml_rt.c" (fixtures/caller-rt-syms) "w103_" rt-o)
+    (chk! (cat tag " runtime lacks trap instructions or references __ubsan_handle_")
+          (cm/elf-has-trap-insn? (read-file (cat rt-o ".s"))))
+    (cm/checked! (cat "link " tag)
+      (append (list (car ub))
+              (append (cdr ub)
+                      (append (list rt-o)
+                              (append (if (null metal) nil (append (list "-std=c11" "-I." "-Iext/ml") (append defs metal)))
+                                      (append rflags
+                                              (list (if darwin "-Wl,-export_dynamic" "-Wl,--export-dynamic")
+                                                    "-o" exe "-pthread" "-ldl" "-lm")))))))
+    ;; Darwin keeps DWARF in the compilation object, not the linked executable.
+    (cm/query-layout! (if darwin rt-o exe) (fixtures/caller-layout-queries) nil layout "@elf"
+                      (append (list (car ub) "-I." "-Iext/ml") defs))
+    (let ((rr (sh/exec-env (list (cons "DEBUGINFOD_URLS" "")
+                                 (cons "C8B_RT_LAYOUT" layout)
+                                 (cons "C8B_RT_DARWIN" (if darwin "1" "0")))
+                           (list exe) "")))
       (chk! (cat tag " run failed (exit " (str (at rr 0)) "): " (at rr 1) (at rr 2))
             (and (fx= (at rr 0) 0) (s/contains (at rr 1) marker)))
-      t)))
+      layout)))
 
 ;; Parse optional CLI `--part all|audit|trace` (default "all"); fail closed on unknown flags or values.
 (def- parse-part-arg ((args (list str))) -> str
@@ -1072,7 +1067,7 @@
                                   "ext/ml/kernels/rt_w3_common_leaves.aln") 0)))
     (print "[OK] Gate 1: All 3 C8B modules (30 exports) verified across x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64")
     (run-synth-binary-auditor-controls!)
-    (audit-fresh-shlib-probe! cc tmp objs)
+    (audit-fresh-shlib-probe! al vf cc tmp objs)
     (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
       (if (equal bin "") (print "[SKIP] Gate 2: no daemon selected via ALIEN_ML_RT_BIN")
         (progn (chk! (cat "missing ALIEN_ML_RT_BIN: " bin) (sh/file-p bin))

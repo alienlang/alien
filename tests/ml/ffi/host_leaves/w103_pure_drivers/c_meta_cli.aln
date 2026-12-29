@@ -1,0 +1,78 @@
+;;; tests/ml/ffi/host_leaves/w103_pure_drivers/c_meta_cli.aln
+;;; Subprocess entrypoint that queries C headers via tests/ml/w31_pure_drivers/{c_macros,dwarf_reader}.aln
+;;; without requiring tests/ml/w31_pure_drivers on the caller's --lib-dir.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers c_meta_cli.aln
+;;;   <img-out> <queries-csv> <hdrs-csv> <out-file> <cc> [flags...]
+
+(import sh :as sh)
+(import str :as s)
+(import c_macros :as cm)
+(import dwarf_reader :as dr)
+
+;; Expands header names into (-include h1 -include h2 ...) flags.
+(def- includes ((headers (list str))) -> (list str)
+  (if (null headers) nil
+    (cons "-include" (cons (car headers) (includes (cdr headers))))))
+
+;; Runs argv and fails loudly with output on non-zero exit.
+(def- checked! ((what str) (argv (list str))) -> str (!exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat "c_meta_cli: " what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; Resolves a single query ("sizeof T", "T.f.g", or macro/enum "NAME") into "query|val[|width]".
+(def- query-line ((ms (map str str)) (dw dr/Dwarf) (q str)) -> str
+  (cond
+    ((s/starts-with q "sizeof ")
+     (let* ((ty (sub q 7 (len q))) (sz (dr/size-of dw ty)))
+       (if (null sz) (error (cat "c_meta_cli: missing type " ty)) (cat q "|" (str sz) "|0"))))
+    ((s/starts-with q "fieldsize ")
+     (let* ((path (sub q 10 (len q)))
+            (dot (s/index-of path "."))
+            (ty (sub path 0 dot))
+            (fld (sub path (fx+ dot 1) (len path)))
+            (hit (dr/field-of dw ty fld)))
+       (if (null hit) (error (cat "c_meta_cli: missing field " path))
+         (cat q "|" (str (cdr hit)) "|0"))))
+    ((s/contains q ".")
+     (let* ((dot (s/index-of q "."))
+            (ty (sub q 0 dot))
+            (fld (sub q (fx+ dot 1) (len q)))
+            (hit (dr/scalar-of dw ty fld)))
+       (if (null hit) (error (cat "c_meta_cli: missing field " q))
+         (cat q "|" (str (car hit)) "|" (str (cdr hit))))))
+    (t (let ((v (cm/macro-int ms (lambda ((en str)) -> (? int) (dr/const-of dw en)) q)))
+         (if (null v) (error (cat "c_meta_cli: unresolved constant " q))
+           (cat q "|" (str v) "|0"))))))
+
+;; Resolves a list of query strings against macro map ms and Dwarf dw.
+(def- map-queries ((ms (map str str)) (dw dr/Dwarf) (qs (list str))) -> (list str)
+  (if (null qs) nil (cons (query-line ms dw (car qs)) (map-queries ms dw (cdr qs)))))
+
+;; Resolves all queries from either header files (when c-file is "-") or a full C translation unit.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((av (cdr (sys-argv)))
+         (img (nth 0 av))
+         (queries (s/split-char (nth 1 av) 44))
+         (hdrs-raw (nth 2 av))
+         (out-file (nth 3 av))
+         (c-file (nth 4 av))
+         (cc-argv (cdr (cdr (cdr (cdr (cdr av))))))
+         (hdrs (if (equal hdrs-raw "") nil (s/split-char hdrs-raw 44)))
+         (src-args (if (or (equal c-file "-") (equal c-file "@elf")) (list "-x" "c" "/dev/null") (list c-file)))
+         (elf-mode (equal c-file "@elf"))
+         (darwin (equal (s/trim (checked! "uname -s" (list "uname" "-s"))) "Darwin"))
+         (link (if darwin (list "-c") (list "-fPIC" "-shared" "-nostdlib")))
+         (macro-out (checked! "preprocess macros"
+                      (append cc-argv (append (list "-std=c11" "-w" "-E" "-dM")
+                                              (append (includes hdrs)
+                                                      (if elf-mode (list "ext/ml/alien_ml_rt.c") src-args))))))
+         (ms (cm/read-macros (s/split-lines macro-out) (map)))
+         (_dw (if elf-mode ""
+                (checked! "compile DWARF image"
+                  (append cc-argv (append (list "-std=c11" "-w" "-O0" "-gdwarf-4" "-fno-eliminate-unused-debug-types")
+                                          (append (includes hdrs) (append link (append src-args (list "-o" img)))))))))
+         (dw (dr/dwarf-new (dr/load-image img)))
+         (text (cat (string-join (map-queries ms dw queries) "\n") "\n")))
+    (if (equal out-file "-") (print text) (write-file out-file text))
+    0))
