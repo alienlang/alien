@@ -1097,8 +1097,16 @@
          ;; 9. Host alloc & workspace 64 GiB upper cap
          (c17 (fx+ (chk! (and (eq (car (rt/rt-host-alloc! sp 68719476737)) 'err)
                               (equal (rt/rterr-code (cdr (rt/rt-host-alloc! sp 68719476737))) "ERR_OOM")) "host alloc cap")
-                   (chk! (and (eq (car (rt/rt-host-ws! sp 68719476737)) 'err)
-                              (equal (rt/rterr-code (cdr (rt/rt-host-ws! sp 68719476737))) "ERR_OOM")) "host ws cap")))
+                   (fx+ (chk! (and (eq (car (rt/rt-host-ws! sp 68719476737)) 'err)
+                              (equal (rt/rterr-code (cdr (rt/rt-host-ws! sp 68719476737))) "ERR_OOM")) "host ws cap")
+                   (fx+ (chk! (let* ((r (rt/rt-host-alloc! sp 0)) (w (rt/rt-host-ws! sp 0)) (fk (if (eq (car r) 'ok) (rt/rt-host-free! sp (cdr r)) nil)))
+                              (and (eq (car r) 'ok) (not (= (cdr r) 0)) (eq (car fk) 'ok)
+                                   (eq (car w) 'ok) (not (= (cdr w) 0)))) "zero host alloc returns non-null block and frees cleanly; zero workspace returns non-null block")
+                        (chk! (let* ((r (rt/rt-tensor-alloc! sp (rt/DT-U8) (list 1 1 1 1 1 1 1 1) nil))
+                                   (sh (if (eq (car r) 'ok) (rt/tensorslot-shape (cdr r)) nil))
+                                   (fk (if (eq (car r) 'ok) (rt/rt-tensor-free! sp (rt/tensorslot-handle (cdr r))) nil)))
+                              (and (eq (car r) 'ok) (equal sh (list 1 1 1 1 1 1 1 1)) (eq (car fk) 'ok)))
+                              "eight dimensions are accepted with shape round-trip")))))
          (_dsp (rt/rt-state-destroy! sp))
 
          ;; 10. Dynamic embedding root at byte 184 and its release by rt-state-destroy!
