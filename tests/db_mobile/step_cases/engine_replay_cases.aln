@@ -81,14 +81,19 @@
   ;; Payload of a write batch.
   (def- ops-pay ((ops (list cd/WriteOp))) -> str (ok-str (cd/admw-encode ops)))
 
-  ;; Replay confirmed frames, then 1 unconfirmed frame on RO recovery of eng and its segment seg1. True iff the confirmed
-  ;; frames succeed and the unconfirmed frame fails with 11.
-  (def- ro-unconf-fails-cap ((eng en/Engine) (gen str) (gch i64) (seg1 str) (hm bool) (pays (list str)) (last str))
-      -> bool
-    (steps ((r0 (open-listed gen gch eng (en/engine-listed-logs eng) (en/engine-listed-segs eng) (map) 1 0 1 t))
-            (r1 (en/eng-load-row-segment-ext-v2-pre r0 "" (ext-bytes-from-str seg1) 0 hm 1 nil))
-            (r2 (replay-all r1 2 pays t)))
-      (err= (replay-wc r2 (fx+ 2 (len pays)) last nil) 11)))
+  ;; Replay confirmed frames, then 1 unconfirmed frame on RO recovery of eng and its segment seg1. True iff all frames
+  ;; succeed, the last one without the bytes of the durable snapshot before it, and the segment stays loaded. With a
+  ;; reserve of more bytes, where a writable replay fails too, the last frame fails with 11.
+  (def- ro-unconf-fits-alone ((eng en/Engine) (gen str) (gch i64) (seg1 str) (hm bool) (pays (list str)) (last str)
+                              (more i64)) -> bool
+    (let ((run (lambda ((g i64)) -> EngRes
+                 (let-result ((r0 (open-listed gen g eng (en/engine-listed-logs eng) (en/engine-listed-segs eng) (map) 1 0 1 t))
+                              (r1 (en/eng-load-row-segment-ext-v2-pre r0 "" (ext-bytes-from-str seg1) 0 hm 1 nil))
+                              (r2 (replay-all r1 2 pays t)))
+                   (replay-wc r2 (fx+ 2 (len pays)) last nil)))))
+      (steps ((e (run gch)))
+        (and (fx= (hl-ret e) 0) (fx= (en/engine-durable-frontier e) (fx+ 1 (len pays)))
+             (not (null (en/tablesnap-seg-view (tbl1 e)))) (err= (run (fx+ gch more)) 11)))))
 
   ;; Group 12: finish-replay-snap heap-backed RowSegView compaction under overwrite pressure, host-mapped skip,
   ;; did-compaction guard on ret-ds, and RO vs RW empty log-sizes guard in eng-open-for-recovery.
@@ -120,13 +125,13 @@
                    (:let ts5 (tbl1 r5)))
                   (and (null (en/tablesnap-seg-view ts5)) (fx= (en/tablesnap-pinned-seg-bytes ts5) 0)
                        (fx= (en/tablesnap-row-count ts5) 3) (fx= (en/engine-durable-frontier r5) 1))))
-           ;; Unconfirmed RO replay with pinned==0 fails closed when ret-ds exceeds budget, and a host-mapped RowSegView
-           ;; with pinned>0 is never compacted to drop ret-ds.
-           (chk "host-mapped skip and did-compaction ret-ds guard fail closed"
+           ;; Unconfirmed RO replay gives up the durable snapshot when both don't fit, with pinned==0 and with a host-mapped
+           ;; RowSegView with pinned>0, which is never compacted.
+           (chk "unconfirmed replay fits without the durable snapshot, and fails closed beyond that"
                 (let ((pb (ops-pay (put1 5 b12k))))
-                  (and (ro-unconf-fails-cap e1 gen 30000 (seg-of ck) nil (list (ops-pay (put1 4 b12k))) pb)
-                       (ro-unconf-fails-cap e1 gen 64000 (seg-of ck) t
-                         (list (ops-pay (dels 1 3)) (ops-pay (put1 4 (fill-b 68 14000)))) pb)))))))
+                  (and (ro-unconf-fits-alone e1 gen 30000 (seg-of ck) nil (list (ops-pay (put1 4 b12k))) pb 10000)
+                       (ro-unconf-fits-alone e1 gen 64000 (seg-of ck) t
+                         (list (ops-pay (dels 1 3)) (ops-pay (put1 4 (fill-b 68 14000)))) pb 11000)))))))
 
   ;; Group 13: C3 regression -- pub-rotate-pending-p blocks eng-stage-write & eng-stage-custom-frame while
   ;; eng-ckpt-start-v2-vcache-rot (PubCkpt with cut-log-seq > 0) is in flight, then admits writes on the new log.

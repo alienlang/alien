@@ -9,13 +9,20 @@
 ;;; Runs with --caps none --strict-types -O2 natively and under wasm32-wasi.
 (import result :as res)
 (import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.log :as lg)
 (import db_mobile.proto :as pr)
 (import db_mobile.segment :as sg)
-(import db_mobile.validate :as val)
+(import db_mobile.recover :as rc)
+(import db_mobile.engine :as en)
 (import db_mobile.codec :as cd)
 (import db_mobile.row_seg_view :as rsv)
-(import step_cases.r2_mmap_kit :only (first-code check-groups mvl ok-str id-schema))
-(import step_cases.r2_mmap_run :only (run-code step script maint-op docs-tbl create-db put-doc))
+(import db_mobile.step_codec :as sc)
+(import step_cases.r2_mmap_kit :only (map-list first-code check-groups mvl ok-str must ascii flip-byte id-schema))
+(import step_cases.r2_mmap_run :only (Op Run run-code run-body ok-run-p step script item bytes-at maint-op ckpt-op
+    pub-op publish-ops end-op get-op ld texts-p eng-of docs-tbl create-db blobs-db put-row put-doc del-row put-rows commit-rows frames))
+(import step_cases.r2_mmap_reopen :only (fix-gen fix-man fix-seg fix-wal fix-run ckpt-fix gen-only
+    fix-segs seg-ops reopen log-hdr dec-man))
 (import step_cases.r2_mmap_view_cases :only (test-adms-ext-verify test-row-seg-ext test-search-mapped-and-r15
     test-ckpt-gate-and-guards))
 (import step_cases.r2_mmap_chunk_cases :only (test-load-chunk-capacity-parity))
@@ -85,6 +92,138 @@
       (6 (fx= (attach (envelope fp 1) 1) 0) (fx= (attach (envelope fp 2) 1) 2)
          (fx= (attach (envelope "00000000000000000000000000000000" 1) 1) 2)))))
 
+;; ---------------------------------------------------------------------------
+;; Plain-table reopen room (Bugs 2 and 3): every file set that a healthy session wrote must open again with room to go
+;; on. Bug 2: replay beyond the durable frontier gives up the old snapshot when both do not fit. Bug 3: a writable open
+;; moves live rows out of the loaded segment when dead rows take the room of a checkpoint and a delete. No search or
+;; vector segments here: L617 already covers orphan index segments, so this suite stays plain-table.
+;; Files of a database, as (name . bytes).
+(type FileList (list (pair str str)))
+;; Files by name.
+(def- by-name ((fs FileList) (acc (map str str))) -> (map str str)
+  (if (null fs) acc (by-name (cdr fs) (put acc (car (car fs)) (cdr (car fs))))))
+;; OP-LOAD of the logs in ls, the last of which ends loading.
+(def- log-ops ((ls FileList)) -> (list Op)
+  (if (null ls) nil (cons (ld (car (car ls)) (cdr (car ls)) (null (cdr ls))) (log-ops (cdr ls)))))
+;; The files of fs that manifest m lists as segments.
+(def- listed ((m sg/Manifest) (fs FileList)) -> FileList
+  (if (null fs) nil
+    (let ((rest (listed m (cdr fs))))
+      (if (null (rc/find-seg-by-name (sg/manifest-segs m) (car (car fs)))) rest (cons (car fs) rest)))))
+;; Open the files writable with verify mode ov, after the requests in pre, and publish the manifest of generation gen.
+(def- open-rw ((man str) (ov i64) (pre (list Op)) (segs FileList) (logs FileList) (gen i64)) -> Run
+  (script (append pre (append (seg-ops (listed (dec-man "open" man) segs)) (append (log-ops logs) (list (end-op gen (cat "OPENSAL" (str gen))) (pub-op gen)))))
+          (reopen man t ov 1 nil (map-list car (append segs logs)))))
+;; Status of one request on r.
+(def- code-of ((o Op) (r Run)) -> i64 (run-code (step o r)))
+;; Status of a write of op with plenty of storage.
+(def- write-code ((op pr/Mv) (r Run)) -> i64 (code-of (cons (pr/OP-WRITE) (mvl (mvl op) 67108864)) r))
+;; Updates of n rows from pk on to txt.
+(def- updates ((n i64) (pk i64) (txt str)) -> (list pr/Mv)
+  (if (fx= n 0) nil (cons (put-row 2 1 pk txt) (updates (fx- n 1) (fx+ pk 1) txt))))
+;; Replay the frames of log from byte off and LSN lsn on.
+(def- replay ((e en/Engine) (log str) (off i64) (lsn i64)) -> en/Engine
+  (match (lg/adml-next log off "SALT0001" lsn)
+    ((lg/NextFrame f)
+     (replay (must "replay" (en/eng-apply-replay-frame e (lg/frame-opcode f) lsn (lg/adml-frame-payload log f)))
+             log (lg/frame-end f) (fx+ lsn 1)))
+    (_ e)))
+;; Frame of a migration that adds a nullable column to table 1, from a writable engine on the logs of manifest man.
+(def- migrate-frame ((man str) (gen str) (log1 str) (log2 str)) -> str
+  (let* ((m (dec-man "migrate" man))
+         (rep (must "scan" (rc/replay-log-chain m (put (put (map) "log-1.adml" log1) "log-2.adml" log2) 100)))
+         (e0 (must "recovery" (en/eng-open-for-recovery m rep gen 0 (put (put (map) 1 (len log1)) 2 (len log2)) 1 0 2 nil))))
+    (en/stageresult-frame-bytes
+      (must "migrate" (en/eng-migrate-add-nullable-col (replay e0 log1 36 1) 1 (dbt/make-coldef "extra" 'i64 t "") 3
+                                                       (val/col-limit-none) 67108864)))))
+;; Four rows fill 42% of the heap budget. The first reopen records them as durable. Then the session updates a row, or
+;; adds a column, and stops before it writes another manifest. The next open replays that frame beyond the frontier.
+(def- test-reopen-beyond-frontier () -> i64
+  (let* ((old (ascii 440000 1)) (new (ascii 440000 2)) (cr (blobs-db 4194304)) (gen (bytes-at 0 cr))
+         (segs (gen-only gen)) (log1 (cat (bytes-at 1 cr) (frames (commit-rows (put-rows 4 1 old) 1 cr))))
+         (hdr2 (log-hdr 2 "OPENSAL2" 5))
+         (end (script (append (seg-ops segs) (list (ld "log-1.adml" log1 t) (end-op 2 "OPENSAL2")))
+                      (reopen (bytes-at 2 cr) t 1 1 nil (list "genesis.adms" "log-1.adml"))))
+         (man (bytes-at 3 end)) (w (commit-rows (updates 1 1 new) 5 (step (pub-op 2) end)))
+         (again (lambda ((fr str)) -> Run
+                  (open-rw man 1 nil segs (list (cons "log-1.adml" log1) (cons "log-2.adml" (cat hdr2 fr))) 3)))
+         (up (again (frames w))) (mig (again (migrate-frame man gen log1 hdr2))))
+    (check-groups
+      (1 (ok-run-p end) (fx= (sg/manifest-durable-frontier (dec-man "frontier" man)) 4))
+      (2 (ok-run-p w))
+      (3 (ok-run-p up) (fx= (en/engine-durable-frontier (eng-of up)) 5))
+      (4 (texts-p 1 (list (cons 1 new) (cons 2 old) (cons 4 old)) up))
+      (5 (ok-run-p mig) (fx= (en/dbsnap-schema-version (en/engine-pub-snap (eng-of mig))) 2))
+      (6 (texts-p 1 (list (cons 1 old) (cons 4 old)) mig))
+      (7 (en/engine-rebuild-fence-pending (eng-of mig)) (fx= (code-of (ckpt-op 1) mig) 0)))))
+;; Statuses of an insert, a delete and a checkpoint on r, each tried on its own.
+(def- next-codes ((r Run)) -> (list i64)
+  (list (write-code (put-row 1 1 9 "small") r) (write-code (del-row 1) r) (code-of (ckpt-op 2) r)))
+;; True iff table 1 of r still holds a loaded row segment view.
+(def- has-seg-view-p ((r Run)) -> bool
+  (let ((ts (map-get (en/dbsnap-tables (en/engine-pub-snap (eng-of r))) 1)))
+    (and (not (null ts)) (not (null (en/tablesnap-seg-view ts))))))
+;; Row writes of kind on n sparse keys 64, 128, ... (one per chunk bucket, so no dense chunk is packed).
+(def- sparse-puts ((kind i64) (n i64) (i i64) (txt str)) -> (list pr/Mv)
+  (if (fx>= i n) nil
+    (cons (put-row kind 1 (fx* (fx+ i 1) 64) txt) (sparse-puts kind n (fx+ i 1) txt))))
+;; Checkpoint four rows, then update them all: the segment that an open loads holds only dead rows. The session that wrote
+;; them can go on, and so must the one after it, with full (1) and lazy (2) verification. With only two rows updated, the
+;; segment still fits beside the reserve, so the open keeps the view without compacting it.
+(def- test-room-after-reopen () -> i64
+  (let* ((new (ascii 400000 2)) (f (ckpt-fix (blobs-db 4194304) (maint-op (mvl 1 1 67108864 2)) (put-rows 4 1 (ascii 400000 1))))
+         (w (commit-rows (updates 4 1 new) 5 (script (publish-ops 2) (fix-run f))))
+         (w2 (commit-rows (updates 2 1 new) 5 (script (publish-ops 2) (fix-run f))))
+         (logs (list (cons "log-1.adml" (cat (fix-wal f) (frames w)))))
+         (logs2 (list (cons "log-1.adml" (cat (fix-wal f) (frames w2)))))
+         (r2 (open-rw (fix-man f) 1 nil (fix-segs f) logs2 3))
+         (check (lambda ((ov i64)) -> i64
+                  (let ((r (open-rw (fix-man f) ov nil (fix-segs f) logs 3)))
+                    (check-groups
+                      (1 (ok-run-p r) (not (has-seg-view-p r)))
+                      (2 (equal (next-codes r) (list 0 0 0)))
+                      (3 (texts-p 1 (list (cons 1 new) (cons 4 new)) r)))))))
+    (first-code
+      (0 (check-groups (1 (ok-run-p w) (equal (next-codes w) (list 0 0 0)))
+                       (2 (ok-run-p r2) (has-seg-view-p r2) (equal (next-codes r2) (list 0 0 0)))))
+      (10 (check 1))
+      (20 (check 2)))))
+;; Sparse-PK room edge: 667 x 40 B rows with a 256 KiB heap budget leave 210 B of slack above snap-del-room once
+;; compacted (inside the old bogus +576 B margin). With full (1) and lazy (2) verification, the open must compact and
+;; admit delete and checkpoint with 0 instead of 111. With 666 rows and one update, slack is 406 B, so the open must
+;; keep the segment view without compacting it.
+(def- test-sparse-room-after-reopen () -> i64
+  (let* ((old (ascii 40 1)) (new (ascii 40 2))
+         (f (ckpt-fix (blobs-db 262144) (maint-op (mvl 1 1 67108864 2)) (sparse-puts 1 667 0 old)))
+         (w (commit-rows (sparse-puts 2 667 0 new) 668 (script (publish-ops 2) (fix-run f))))
+         (logs (list (cons "log-1.adml" (cat (fix-wal f) (frames w)))))
+         (fc (ckpt-fix (blobs-db 262144) (maint-op (mvl 1 1 67108864 2)) (sparse-puts 1 666 0 old)))
+         (wc (commit-rows (list (put-row 2 1 64 new)) 667 (script (publish-ops 2) (fix-run fc))))
+         (rc (open-rw (fix-man fc) 1 nil (fix-segs fc) (list (cons "log-1.adml" (cat (fix-wal fc) (frames wc)))) 3))
+         (check (lambda ((ov i64)) -> i64
+                  (let ((r (open-rw (fix-man f) ov nil (fix-segs f) logs 3)))
+                    (if (and (ok-run-p r) (not (has-seg-view-p r))
+                             (fx= (write-code (del-row 64) r) 0) (fx= (code-of (ckpt-op 2) r) 0)
+                             (texts-p 1 (list (cons 64 new) (cons (fx* 667 64) new)) r))
+                      0 1)))))
+    (check-groups
+      (1 (ok-run-p wc) (ok-run-p rc) (has-seg-view-p rc)
+         (fx= (write-code (del-row 64) rc) 0) (fx= (code-of (ckpt-op 2) rc) 0))
+      (2 (ok-run-p w) (fx= (check 1) 0))
+      (3 (fx= (check 2) 0)))))
+;; As before, but row 4 stays in the segment, and its bytes are damaged. With lazy verification the rows cannot be moved
+;; out of the segment. The open must still succeed, and only the read of row 4 reports the damage with 914.
+(def- test-damaged-room () -> i64
+  (let* ((new (ascii 400000 2)) (f (ckpt-fix (blobs-db 4194304) (maint-op (mvl 1 1 67108864 2)) (put-rows 4 1 (ascii 400000 1))))
+         (w (commit-rows (updates 3 1 new) 5 (script (publish-ops 2) (fix-run f))))
+         (seg (fix-seg f)) (bad (flip-byte seg (fx- (len seg) 100000)))
+         (r (open-rw (fix-man f) 2 nil (list (cons "genesis.adms" (fix-gen f)) (cons "seg-1-0.adms" bad))
+                     (list (cons "log-1.adml" (cat (fix-wal f) (frames w)))) 3)))
+    (check-groups
+      (1 (ok-run-p w) (fx> (len seg) 1600000))
+      (2 (ok-run-p r))
+      (3 (texts-p 1 (list (cons 1 new) (cons 3 new)) r))
+      (4 (fx= (code-of (get-op 1 4) r) (sc/status-from-eng (en/EngBadPayload)))))))
 ;; Entry point returning 0 on PASS, non-zero on failure.
 (def main () -> i64
   (first-code
@@ -95,4 +234,6 @@
     (70 (test-streaming-integrity-pins-7b)) (90 (test-partial-frame-and-peak-pins-7c))
     (110 (check-no-adrg-sync-seeding-7d)) (110 (check-log-seq-ascending-7d))
     (130 (check-search-full-deferred-7e)) (130 (check-sync-deferred-and-fail-closed-7e))
+    (140 (test-reopen-beyond-frontier)) (150 (test-room-after-reopen))
+    (180 (test-damaged-room)) (190 (test-sparse-room-after-reopen))
     (200 (test-mut-row-seg-and-gate))))
