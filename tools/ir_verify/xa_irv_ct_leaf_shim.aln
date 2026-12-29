@@ -642,8 +642,8 @@
                (xcl-sl-gate-obj-match-p rv nil 0 va)))))))
 
 ;; True when non-branch store `ins` inside the inline x86-64 TCB entry diamond is a plain 8-byte write (`dir == 2`,
-;; `ix == -1`) strictly inside an allowed TCB, frame, `outer-sp+136`, or proven in-bounds catch-record slot.
-(def- xcl-sl-x64-blk-st-ok-p (ins (is-r15 bool) (fbot i64) (ooff i64) (boff i64) (r10 i64) (rdx i64)) -> bool
+;; `ix == -1`) inside an allowed TCB, frame (above `ooff`, never an `--otel` slot), `outer-sp+136`, or proven catch-record slot.
+(def- xcl-sl-x64-blk-st-ok-p (ins (is-r15 bool) (ooff i64) (boff i64) (r10 i64) (rdx i64)) -> bool
   (let* ((op (at ins 1)) (mem (at ins 4)) (b (at mem 0)) (ix (at mem 1))
          (d (at mem 2)) (w (at mem 3)) (dir (at mem 4)))
     (and (fx= dir 2) (fx= ix -1) (fx= w 8)
@@ -654,8 +654,7 @@
            (or (and is-r15 (fx= b 15)
                     (or (xcl-sl-x64-tcb-woff-p d)
                         (and (fx= d 208) (or (fx= rdx 2) (fx= rdx 4)) (fx= op 1) (xcl-sl-r1-p (at ins 3) 2))))
-               (and (fx= b 5) (fx<= d boff) (fx>= d fbot)
-                    (or (fx>= d (fx+ ooff 8)) (fx<= d (fx- ooff 8))))
+               (and (fx= b 5) (fx<= d boff) (fx>= d (fx+ ooff 8)))
                (and (fx= b 10) (fx= d 136) (fx= r10 1))
                (and (fx= b 2) (or (fx= rdx 2) (fx= rdx 4))
                     (or (fx= d 0) (fx= d 8) (fx= d 16) (fx= d 24)
@@ -676,7 +675,7 @@
 ;; Verify one non-branch instruction inside the inline x86-64 TCB entry diamond preserves `%rsp`/`%rbp` (and `%r15`
 ;; under `is-r15`) plus all saved-arg and `[rbp + ooff]` frame slots, proving exact bounds on every `%gs:`, `%r15`,
 ;; `%rbp`, `%r10`, `%rdx`, `TCB[208]`, and `lock xadd` write (with stale `cmp-tag` cleared on any operand/flag write).
-(def- xcl-sl-x64-blk-step (ins (i i64) (addr i64) (et-rel bool) cm gobjs (is-r15 bool) (fbot i64) (ooff i64) (boff i64) st)
+(def- xcl-sl-x64-blk-step (ins (i i64) (addr i64) (et-rel bool) cm gobjs (is-r15 bool) (ooff i64) (boff i64) st)
   (let* ((op (at ins 1)) (dsts (at ins 2)) (mem (at ins 4)) (x10 (at ins 10))
          (r10 (at st 0)) (rdx (at st 1)) (rcx (at st 2))
          (r11 (at st 3)) (rax (at st 4)) (ct (at st 5)))
@@ -685,7 +684,7 @@
       ((and (fx= op 21) (not (and (equal (at ins 6) "lock xadd") (fx= r11 1) (xcl-sl-mem-p ins 11 0 8 0)))) nil)
       ((or (xcl-sl-has-reg-p dsts 4) (xcl-sl-has-reg-p dsts 5) (and is-r15 (xcl-sl-has-reg-p dsts 15))) nil)
       ((and (not (null mem)) (not (fx= op 21)) (fx>= (at mem 4) 2)
-            (not (xcl-sl-x64-blk-st-ok-p ins is-r15 fbot ooff boff r10 rdx)))
+            (not (xcl-sl-x64-blk-st-ok-p ins is-r15 ooff boff r10 rdx)))
        nil)
       (t
        (let* ((r10-n (if (xcl-sl-has-reg-p dsts 10) 0 r10))
@@ -747,7 +746,7 @@
 ;; every reachable path preserves `%rsp`/`%rbp`/`%r15` and all saved-arg / `[rbp + ooff]` frame slots, enforces exact
 ;; region bounds on `%gs:`/`%r15`/`%rbp`/`%r10`/`%rdx`/`TCB[208]`/`lock xadd` stores (closing the `[63392..66624)` gap
 ;; and binding `lock xadd` to `rt_lib_err_active`/`rt_lib_leaf_gate`), and targets only strictly-forward `om` indices.
-(def- xcl-sl-x64-blk-ok-p (im om (i i64) (stop i64) (hi-idx i64) (addr i64) (end i64) (et-rel bool) cm gobjs (is-r15 bool) (fbot i64) (ooff i64) (boff i64) asym st jmap) -> bool
+(def- xcl-sl-x64-blk-ok-p (im om (i i64) (stop i64) (hi-idx i64) (addr i64) (end i64) (et-rel bool) cm gobjs (is-r15 bool) (ooff i64) (boff i64) asym st jmap) -> bool
   (if (fx>= i stop)
     t
     (let ((cur (xcl-sl-dag-join st (get jmap i))))
@@ -777,12 +776,12 @@
                            (t base-st)))
                    (jm2 (if in-dag (put jmap ti (xcl-sl-dag-join (get jmap ti) t-st)) jmap)))
               (if (or in-dag trap-ok)
-                (xcl-sl-x64-blk-ok-p im om (fx+ i 1) stop hi-idx addr end et-rel cm gobjs is-r15 fbot ooff boff asym f-st jm2)
+                (xcl-sl-x64-blk-ok-p im om (fx+ i 1) stop hi-idx addr end et-rel cm gobjs is-r15 ooff boff asym f-st jm2)
                 nil))
-            (let ((st2 (xcl-sl-x64-blk-step ins i addr et-rel cm gobjs is-r15 fbot ooff boff cur)))
+            (let ((st2 (xcl-sl-x64-blk-step ins i addr et-rel cm gobjs is-r15 ooff boff cur)))
               (if (null st2)
                 nil
-                (xcl-sl-x64-blk-ok-p im om (fx+ i 1) stop hi-idx addr end et-rel cm gobjs is-r15 fbot ooff boff asym st2 jmap)))))))))
+                (xcl-sl-x64-blk-ok-p im om (fx+ i 1) stop hi-idx addr end et-rel cm gobjs is-r15 ooff boff asym st2 jmap)))))))))
 
 ;; True when decoded x86-64 `ins` is exact 64-bit register-only `or src, %r11` (no memory operand; `(at ins 7)`
 ;; is set by `xcl-x86-alu` strictly for 64-bit `r3` register-to-register `or` between distinct registers).
@@ -790,17 +789,23 @@
   (and (fx= (at ins 1) 0) (equal (at ins 6) "or") (null (at ins 4)) (at ins 7)
        (xcl-sl-rf-p (at ins 2) 11) (xcl-sl-has-reg-p (at ins 3) src) (xcl-sl-has-reg-p (at ins 3) 11)))
 
-;; Verify decoded x86-64 TCB entry block (either outlined 4-insn `call __xa_x64_tramp_sysv_entry` or inline fast+reent
-;; diamond converging at exact `save_chain_head` merge), returning instruction index of arg-0 marshalling or -1.
-(def- xcl-sl-x64-entry-end (im om (idx i64) (ni i64) (addr i64) (end i64) (et-rel bool) cm gobjs (is-r15 bool) (fbot i64) (ooff i64) (boff i64) asym) -> i64
+;; Verify the exact `--otel` depth saves at `im[idx..idx+4)`, both through `%r11`: `TCB[77352]` -> `[rbp+boff-128]`, then
+;; `TCB[77368]` -> `[rbp+boff-136]`.
+(def- xcl-sl-x64-otel-saves-p (im (idx i64) (ni i64) (is-r15 bool) (boff i64)) -> bool
+  (and (fx<= (fx+ idx 4) ni)
+       (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))) (i2 (get im (fx+ idx 2))) (i3 (get im (fx+ idx 3))))
+         (and (xcl-sl-x64-tcb-ld-p i0 is-r15 77352 11) (fx= (at i1 1) 1) (xcl-sl-r1-p (at i1 3) 11) (xcl-sl-mem-p i1 5 (fx- boff 128) 8 2)
+              (xcl-sl-x64-tcb-ld-p i2 is-r15 77368 11) (fx= (at i3 1) 1) (xcl-sl-r1-p (at i3 3) 11) (xcl-sl-mem-p i3 5 (fx- boff 136) 8 2)))))
+
+;; Verify the decoded inline x86-64 TCB entry block (under `otel` the two depth saves, else none, then the diamond), returning
+;; instruction index of arg-0 marshalling or -1. A guarded shim is never outlined, so a call of the shared entry is refused.
+(def- xcl-sl-x64-entry-end (im om (idx i64) (ni i64) (addr i64) (end i64) (et-rel bool) cm gobjs (is-r15 bool) (otel bool) (ooff i64) (boff i64) asym) -> i64
+  (if (and otel (not (xcl-sl-x64-otel-saves-p im idx ni is-r15 boff))) -1
+    (xcl-sl-x64-diamond-end im om (if otel (fx+ idx 4) idx) ni addr end et-rel cm gobjs is-r15 ooff boff asym)))
+
+;; Verify the inline fast+reent diamond, from its `TCB[70040]` load at `im[idx]` to the exact `save_chain_head` merge.
+(def- xcl-sl-x64-diamond-end (im om (idx i64) (ni i64) (addr i64) (end i64) (et-rel bool) cm gobjs (is-r15 bool) (ooff i64) (boff i64) asym) -> i64
   (cond
-    ((and (fx<= (fx+ idx 4) ni)
-          (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))) (i2 (get im (fx+ idx 2))) (i3 (get im (fx+ idx 3))))
-            (and (fx= (at i0 1) 12) (xcl-sl-r1-p (at i0 2) 7) (xcl-sl-mem-p i0 5 boff 8 0)
-                 (fx= (at i1 1) 12) (xcl-sl-r1-p (at i1 2) 6)
-                 (fx= (at i2 1) 12) (xcl-sl-r1-p (at i2 2) 2)
-                 (xcl-sl-call-p i3 asym "__xa_x64_tramp_sysv_entry"))))
-     (fx+ idx 4))
     ((and (fx<= (fx+ idx 6) ni)
           (xcl-sl-x64-tcb-ld-p (get im idx) is-r15 70040 0)
           (xcl-sl-x64-tcb-ld-p (get im (fx+ idx 1)) is-r15 70072 11)
@@ -817,8 +822,8 @@
              -1
              (let ((mi (get om (fx- (at jins 5) addr))))
                (if (or (null mi) (not (fixnump mi)) (fx<= mi ri) (fx> (fx+ mi 5) ni)
-                       (not (xcl-sl-x64-blk-ok-p im om (fx+ idx 6) ji ji addr end et-rel cm gobjs is-r15 fbot ooff boff asym (vec 1 0 0 0 0 0) (map)))
-                       (not (xcl-sl-x64-blk-ok-p im om ri mi mi addr end et-rel cm gobjs is-r15 fbot ooff boff asym (vec 1 0 0 0 0 0) (map))))
+                       (not (xcl-sl-x64-blk-ok-p im om (fx+ idx 6) ji ji addr end et-rel cm gobjs is-r15 ooff boff asym (vec 1 0 0 0 0 0) (map)))
+                       (not (xcl-sl-x64-blk-ok-p im om ri mi mi addr end et-rel cm gobjs is-r15 ooff boff asym (vec 1 0 0 0 0 0) (map))))
                  -1
                  (let ((m0 (get im mi)) (m1 (get im (fx+ mi 1))) (m2 (get im (fx+ mi 2)))
                        (m3 (get im (fx+ mi 3))) (m4 (get im (fx+ mi 4))))
@@ -1259,14 +1264,14 @@
                    (ooff (at (at (get im (fx+ h 5)) 4) 2))
                    (r0 (fx+ (fx* cand 8) 128))
                    (f0 (if (fx= (fxand r0 15) 0) r0 (fx+ r0 8)))
-                   (fbot (fx- -8 fsz))
+                   (otel (fx= fsz (fx+ f0 16)))
                    (boff (fx- -16 (fx* cand 8))))
               (cond
-                ((or (fx<= cand 0) (not (or (fx= fsz f0) (fx= fsz (fx+ f0 16))))
+                ((or (fx<= cand 0) (not (or (fx= fsz f0) otel))
                      (not (fx= ooff (fx- 0 (fx+ 136 (fx* cand 8))))))
                  0)
                 ((fx= m 0)
-                 (let ((me (xcl-sl-x64-entry-end im om (fx+ h 6) ni addr end et-rel cm gobjs is-r15 fbot ooff boff asym)))
+                 (let ((me (xcl-sl-x64-entry-end im om (fx+ h 6) ni addr end et-rel cm gobjs is-r15 otel ooff boff asym)))
                    (if (and (fx>= me 0) (fx< me ni)
                             (fx= (at (get im me) 1) 1) (xcl-sl-r1-p (at (get im me) 2) 10)
                             (xcl-sl-mem-p (get im me) 5 ooff 8 1)
@@ -1285,7 +1290,7 @@
                  (let ((p-nil (xcl-sl-x64-nils im (fx+ h 6) ni 0 cand)))
                    (if (fx< p-nil 0)
                      0
-                     (let ((me (xcl-sl-x64-entry-end im om p-nil ni addr end et-rel cm gobjs is-r15 fbot ooff boff asym)))
+                     (let ((me (xcl-sl-x64-entry-end im om p-nil ni addr end et-rel cm gobjs is-r15 otel ooff boff asym)))
                        (if (fx< me 0)
                          0
                          (let ((after-m (xcl-sl-x64-marshal im me ni addr et-rel cm gobjs 0 cand ooff nil asym))
