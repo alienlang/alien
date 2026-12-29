@@ -634,13 +634,145 @@
                  (fx= (u8/valid-to (cat "ab0123456789" bad2 "xyz") 2 14) 12)
                  (fx= (u8/valid-to (cat "0123456789" "é") 0 11) 10))))))
 
+;; Regressions for the NFKC and NFKD direct paths (mark runs, pair composition, isolated mappings) and their guards.
+(def- compat-path-cases () -> (list bool)
+  (let ((ordered (u (list 97 790 848 98))) (hebrew (cat (u (list 1489 1456 1468 1512)) "abcdefg"))
+        (long-in (cat "a" (rep (u (list 769 790)) 40)))
+        (long-out (cat (rep (u (list 790)) 40) (rep (u (list 769)) 39))))
+    (list ;; In-order marks pass without a copy, in words and in short tails; disordered ones are sorted.
+          (match (uc/nfkd ordered) ((res/Ok r) (eq r ordered)) (_ nil))
+          (match (uc/nfkc hebrew) ((res/Ok r) (eq r hebrew)) (_ nil))
+          (okv (uc/nfkd (u (list 97 769 790))) (u (list 97 790 769)))
+          (okv (uc/nfkd (cat (u (list 97 769 790)) "bcdefgh")) (cat (u (list 97 790 769)) "bcdefgh"))
+          (okv (uc/nfkc (cat (u (list 97 848 790)) "bcdefgh")) (cat (u (list 97 790 848)) "bcdefgh"))
+          (okv (uc/nfkc (cat (u (list 1489 1468 1456)) "abcdefg")) (cat (u (list 1489 1456 1468)) "abcdefg"))
+          (okv (uc/nfkc (cat (u (list 1489 1426 790)) "abcdefg")) (cat (u (list 1489 790 1426)) "abcdefg"))
+          (okv (uc/nfkd (cat (u (list 12363 12441 769 790)) "abcdefg")) (cat (u (list 12363 12441 790 769)) "abcdefg"))
+          (eq (uc/quick-check 'nfkc (cat (u (list 1489 1426 790)) "abcdefg")) 'no)
+          (eq (uc/quick-check 'nfkd (cat (u (list 97 769 790)) "bcdefgh")) 'no)
+          (eq (uc/quick-check 'nfd (cat (u (list 97 769 790)) "bcdefgh")) 'no)
+          (eq (uc/quick-check 'nfkd (cat (u (list 97 790 769)) "bcdefgh")) 'yes)
+          (eq (uc/quick-check 'nfkc (cat (u (list 97 769 790)) "bcdefgh")) 'no)
+          (eq (uc/quick-check 'nfkc (cat (u (list 97 790 769)) "bcdefgh")) 'maybe)
+          ;; NFKC pairs compose only before a compatibility boundary (U+3133 decomposes to a T jamo).
+          (okv (uc/nfkc (cat "xe" (u (list 769)) "z")) (cat "x" (u (list 233)) "z"))
+          (okv (uc/nfkc (cat "x" (u (list 97 803 770)) "bcd")) (cat "x" (u (list 7853)) "bcd"))
+          (okv (uc/nfkc (cat (u (list 4352 4449 12595)) "bcd")) (cat (u (list 44035)) "bcd"))
+          (okv (uc/nfc (u (list 4352 4449 4520 4352 4449 4520))) (u (list 44033 44033)))
+          (okv (uc/nfkc (u (list 4352 4449 4520 4352 4449 4520))) (u (list 44033 44033)))
+          ;; A later mark still composes across a two-byte mark of a lower class.
+          (okv (uc/nfc (u (list 97 770 1456 769 98))) (u (list 7845 1456 98)))
+          (okv (uc/nfkc (u (list 97 770 1456 769 98))) (u (list 7845 1456 98)))
+          (okv (uc/nfkc (cat (u (list 4352 4449 4520 4352 4449)) "z")) (cat (u (list 44033 44032)) "z"))
+          (okv (uc/nfkc (cat (u (list 12363 12441)) "abcd")) (cat (u (list 12364)) "abcd"))
+          (okv (uc/nfkc (cat "x" (u (list 890)) "bcdefgh")) (cat "x" (u (list 32 837)) "bcdefgh"))
+          (okv (uc/nfkc (cat "q" (u (list 769)) "bcdefgh")) (cat "q" (u (list 769)) "bcdefgh"))
+          ;; Isolated mappings: internal composition, a leading mark, a supplementary target and adjacent mappings.
+          (okv (uc/nfkc (cat (u (list 13056)) "z")) (cat (u (list 12450 12497 12540 12488)) "z"))
+          (okv (uc/nfkd (cat (u (list 13056)) "z")) (cat (u (list 12450 12495 12442 12540 12488)) "z"))
+          (okv (uc/nfkc (u (list 65398 65438 65418 65439))) (u (list 12460 12497)))
+          (okv (uc/nfkc (u (list 101 65438 769))) (u (list 233 12441)))
+          (okv (uc/nfkd (u (list 64108 64108))) (u (list 148206 148206)))
+          (okv (uc/nfkc (u (list 9312 64257 189 65313))) (cat "1fi1" (u (list 8260)) "2A"))
+          (okv (uc/nfkd (u (list 7879 233 65313 44033))) (u (list 101 803 770 101 769 65 4352 4449 4520)))
+          (okv (uc/nfkd (u (list 233 803 7879 803))) (u (list 101 803 769 101 803 803 770)))
+          (okv (uc/nfkd (u (list 65313 777 803))) (u (list 65 803 777)))
+          (okv (uc/nfkc (u (list 119808 119809 119810))) "ABC")
+          ;; NFC and NFD keep a compatibility starter whose marks need sorting.
+          (okv (uc/nfc (u (list 64257 769 790 98))) (u (list 64257 790 769 98)))
+          (okv (uc/nfd (u (list 64257 769 790 98))) (u (list 64257 790 769 98)))
+          ;; Runs above 32 marks take the counting sort.
+          (okv (uc/nfkc long-in) (cat (u (list 225)) long-out)) (okv (uc/nfc long-in) (cat (u (list 225)) long-out))
+          (okv (uc/nfkd long-in) (cat (cat "a" long-out) (u (list 769))))
+          ;; A mark run past the 256-entry part still sorts a mapping that starts with a lower class (U+FF9E).
+          (okv (uc/nfkd (cat "b" (rep (u (list 769)) 300) (u (list 65438)))) (cat "b" (u (list 12441)) (rep (u (list 769)) 300)))
+          ;; Malformed four-byte forms and errors after a direct write keep their offsets.
+          (err-has (uc/nfkc (cat "a" (bytes-of (list 240 128 128 128)) "bcdefgh")) "invalid UTF-8 at byte 1")
+          (err-has (uc/nfkd (cat "a" (bytes-of (list 244 144 128 128)) "bcdefgh")) "invalid UTF-8 at byte 1")
+          (err-has (uc/nfkc (cat (u (list 101 769)) (bytes-of (list 204)))) "invalid UTF-8 at byte 3")
+          (err-has (uc/nfkc (cat (u (list 9312 9313)) (bytes-of (list 237 160 128)))) "invalid UTF-8 at byte 6"))))
+
+;; Adjacent mappings stay on the segment path, and C3/ASCII pairs remain unchanged including their identity.
+;; Check the last six bytes at every alignment and malformed tails after both copied and directly emitted text.
+(def- compat-run-cases () -> (list bool)
+  (let ((latin (u (list 233 116 233 32 232 108 232 118 101 115)))
+        (circled (u (list 9312 9313))) (ligatures (u (list 64257 64258)))
+        (fraction (u (list 49 8260 50))) (kana (u (list 65398 65438 65418 65439))))
+    (list (match (uc/nfkc (rep latin 1024)) ((res/Ok r) (equal r (rep latin 1024))) (_ nil))
+          (match (uc/nfkc latin) ((res/Ok r) (eq r latin)) (_ nil))
+          (okv (uc/nfkc (rep circled 1024)) (rep "12" 1024))
+          (okv (uc/nfkc (rep ligatures 1024)) (rep "fifl" 1024))
+          (okv (uc/nfkc (rep (u (list 189)) 1024)) (rep fraction 1024))
+          (okv (uc/nfkc (rep kana 1024)) (rep (u (list 12460 12497)) 1024))
+          (okv (uc/nfkc (rep (cat circled ligatures "x") 513)) (rep "12fiflx" 513))
+          (okv (uc/nfkc (rep (u (list 44032 44033 769 790)) 300))
+               (rep (u (list 44032 44033 790 769)) 300))
+          (okv (uc/nfkd (rep (u (list 44032 44033)) 300)) (rep (u (list 4352 4449 4352 4449 4520)) 300))
+          ;; The two-pair C3/ASCII step checks bytes 2 to 5 of its word: ASCII, C3, a continuation byte and ASCII.
+          (nfkc-bad-at? (list 195 169 255 195 169 97 98) 2)
+          (nfkc-bad-at? (list 195 169 97 255 128 97 98) 3)
+          (nfkc-bad-at? (list 195 169 97 195 97 97 98) 3)
+          (nfkc-bad-at? (list 195 169 97 195 169 255 98) 5)
+          ;; The three-byte step refuses the overlong forms U+0000..U+07FF and the surrogates.
+          (nfkc-bad-at? (list 224 128 128) 0) (nfkc-bad-at? (list 224 159 191) 0)
+          (nfkc-bad-at? (list 237 160 128) 0) (nfkc-bad-at? (list 237 191 191) 0)
+          (compat-tail-ok? latin 0))))
+
+;; True when NFKC refuses the bytes bs with an error at exactly byte at, alone and before more clean text.
+(def- nfkc-bad-at? ((bs (list i64)) (at i64)) -> bool
+  (let ((s (bytes-of bs)) (want (res/Err (cat "unicode: invalid UTF-8 at byte " (str at)))))
+    (and (equal (uc/nfkc s) want) (equal (uc/nfkc (cat s "abcdefgh")) want))))
+
+;; Full-width ASCII and U+00A0 become one ASCII byte each: every scalar of the block, the neighbours that keep other
+;; mappings (U+FF5F, U+FF61) or none (U+FF00), a mark after the last letter, short tails and malformed neighbours.
+(def- wide-ascii-cases () -> (list bool)
+  (let* ((abcd (u (list 65313 65314 65315 65316))) (nbsp (u (list 160))) (acute (u (list 769))) (none (u (list 65280))))
+    (list (wide-ascii-ok? 65281)
+          (okv (uc/nfkc abcd) "ABCD") (okv (uc/nfkd abcd) "ABCD")
+          (okv (uc/nfkc (rep abcd 1024)) (rep "ABCD" 1024)) (okv (uc/nfkd (rep abcd 1024)) (rep "ABCD" 1024))
+          (okv (uc/nfkc (rep (cat abcd " x" nbsp) 600)) (rep "ABCD x " 600))
+          (okv (uc/nfkd (rep (cat abcd " x" nbsp) 600)) (rep "ABCD x " 600))
+          (match (uc/nfkc (cat "a" none "bcdefgh")) ((res/Ok r) (equal r (cat "a" none "bcdefgh"))) (_ nil))
+          (okv (uc/nfkc (cat abcd none acute abcd)) (cat "ABCD" none acute "ABCD"))
+          (okv (uc/nfkd (cat (u (list 97 769)) none abcd)) (cat (u (list 97 769)) none "ABCD"))
+          (eq (uc/quick-check 'nfkc (cat "a" none "bcdefgh")) 'yes) (eq (uc/quick-check 'nfkd (cat "a" none "bcdefgh")) 'yes)
+          (eq (uc/quick-check 'nfkc (cat "a" abcd)) 'no) (eq (uc/quick-check 'nfkd (cat nbsp "abcdefgh")) 'no)
+          (okv (uc/nfkc (cat abcd (u (list 65375 65377)) "z")) (cat "ABCD" (u (list 10629 12290)) "z"))
+          (okv (uc/nfkc (cat abcd (u (list 65313 769)) "z")) (cat "ABCD" (u (list 193)) "z"))
+          (okv (uc/nfkd (cat abcd (u (list 65313 769)) "z")) (cat "ABCDA" acute "z"))
+          (okv (uc/nfkc (cat nbsp acute "abcdefg")) (cat " " acute "abcdefg"))
+          (err-has (uc/nfkc (cat abcd (bytes-of (list 239 188)))) "invalid UTF-8 at byte 12")
+          (err-has (uc/nfkd (cat abcd (bytes-of (list 239 188 65)) "bcdefgh")) "invalid UTF-8 at byte 12")
+          (err-has (uc/nfkc (cat nbsp (bytes-of (list 194)) "bcdefgh")) "invalid UTF-8 at byte 2"))))
+
+;; True when each of U+cp..U+FF5E maps to its ASCII scalar under NFKC and NFKD, alone and between other text.
+(def- wide-ascii-ok? ((cp i64)) -> bool
+  (if (fx> cp 65374)
+    t
+    (let ((s (u (list cp))) (want (u (list (fx- cp 65248)))))
+      (and (okv (uc/nfkc s) want) (okv (uc/nfkd s) want)
+           (okv (uc/nfkc (cat "é" s "abcdefgh")) (cat "é" want "abcdefgh"))
+           (okv (uc/nfkd (cat "中" s "中文字")) (cat "中" want "中文字"))
+           (wide-ascii-ok? (fx+ cp 1))))))
+
+;; Every offset around a word load must preserve content and report the first malformed byte exactly.
+(def- compat-tail-ok? ((latin str) (pad i64)) -> bool
+  (if (fx> pad 8)
+    t
+    (let* ((s (cat (rep "x" pad) latin)) (mapped (cat (u (list 9312)) s)) (bad (bytes-of (list 224 159 128))))
+      (and (match (uc/nfkc s) ((res/Ok r) (eq r s)) (_ nil))
+           (equal (uc/nfkc (cat s bad)) (res/Err (cat "unicode: invalid UTF-8 at byte " (str (len s)))))
+           (equal (uc/nfkc (cat mapped bad)) (res/Err (cat "unicode: invalid UTF-8 at byte " (str (len mapped)))))
+           (compat-tail-ok? latin (fx+ pad 1))))))
+
 ;; Every unit section.
 (def- unit-tests () -> (list (pair str i64))
   (list (cons "utf8" (first-bad (utf8-cases) 0)) (cons "norm" (first-bad (norm-cases) 0))
         (cons "case" (first-bad (case-cases) 0)) (cons "seg" (first-bad (seg-cases) 0))
         (cons "prop" (first-bad (prop-cases) 0)) (cons "robust" (first-bad (robust-cases) 0))
         (cons "review" (first-bad (review-cases) 0)) (cons "wasm-stack" (first-bad (wasm-stack-cases) 0))
-        (cons "fast-path" (first-bad (fast-path-cases) 0))))
+        (cons "fast-path" (first-bad (fast-path-cases) 0)) (cons "compat-path" (first-bad (compat-path-cases) 0))
+        (cons "compat-runs" (first-bad (compat-run-cases) 0)) (cons "wide-ascii" (first-bad (wide-ascii-cases) 0))))
 
 ;; True when tests/data/unicode/LICENSE holds the Unicode License v3 text (the generator pins its SHA-256).
 (def- license-ok? () -> bool !fs-ro
