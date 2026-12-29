@@ -1,0 +1,38 @@
+(module observe
+  (import str :as s)
+  (export bytes byte-image meta-image flag hex rep)
+
+  ;; Copy string bytes into the byte-vector form the checked APIs take.
+  (def- copy-bytes ((out !u8-vec) (text str) (i i64)) -> !u8-vec
+    (if (fx>= i (len text)) out
+      (copy-bytes (u8-vec-set out i (byte text i)) text (fx+ i 1))))
+
+  ;; Bytes stay raw here, embedded NUL and high bytes included.
+  (def bytes ((text str)) -> !u8-vec
+    (copy-bytes (u8-vec-make (len text) 0) text 0))
+
+  ;; Whole-buffer hex keeps canaries around a write visible.
+  (def- byte-image-loop ((buf &u8-vec) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (u8-vec-len buf)) (s/bytes-to-hex (strbuf-to-str out))
+      (byte-image-loop buf (fx+ i 1) (strbuf-push-byte! out (u8-vec-ref buf i)))))
+
+  ;; Hex is the printable form of a binary destination.
+  (def byte-image ((buf &u8-vec)) -> str
+    (byte-image-loop buf 0 (strbuf-new (u8-vec-len buf))))
+
+  ;; Accumulating from the back leaves slots in their own order.
+  (def- meta-cells ((meta &i64-vec) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc (meta-cells meta (fx- i 1) (cons (str (i64-vec-ref meta i)) acc))))
+
+  ;; Trailing sentinels belong in the transcript too.
+  (def meta-image ((meta &i64-vec)) -> str
+    (s/join-nonempty (meta-cells meta (fx- (i64-vec-len meta) 1) nil) ","))
+
+  ;; Booleans need a fixed spelling.
+  (def flag ((ok bool)) -> str (if ok "1" "0"))
+
+  ;; Text as hex keeps spacing and line ends honest.
+  (def hex ((text str)) -> str (s/bytes-to-hex text))
+
+  ;; Long boundary inputs read better as a count than as a wall of letters.
+  (def rep ((text str) (n i64)) -> str (s/repeat text n)))
