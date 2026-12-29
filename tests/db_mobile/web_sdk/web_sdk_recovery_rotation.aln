@@ -58,12 +58,72 @@
       "chk(rec.activeLogName !== log && rec.walDeferred === false, 'rotation did not happen');\n"
       "chk(got === 'maintenance-required 109', `admitted on stale free space: ${got}`);\n"
       "chk(await h.get(dbId, 1n, 3n) === null, 'rejected write became visible'); await h.close(dbId);\n"))
+  ;; Create a database with one row, close it, and name its older manifest slot, which the next open overwrites.
+  (def- web-slot-kit-js ((name str)) -> str
+    (cat
+      "const h = new AlienDBWorkerHost(mkMem()), opts = localOpts('" name "');\n"
+      "const put = (id, pk) => h.write(id, [{ kind: 'upsert', tableId: 1n,\n"
+      "  row: { pk, values: [pk, new Uint8Array([Number(pk)])] } }]);\n"
+      "await h.create(opts); const { dbId } = await h.open(opts); await put(dbId, 1n);\n"
+      "const dir = h.getDbInternalForTest(dbId).session.edDir; await h.close(dbId);\n"
+      "const slot = async (n, f) => { const sh = await (await dir.getFileHandle(n))\n"
+      "  .createSyncAccessHandle(); try { return f(sh); } finally { sh.close(); } };\n"
+      "const gen = (n) => slot(n, (sh) => { const b = new Uint8Array(16); sh.read(b, { at: 0 });\n"
+      "  return new DataView(b.buffer).getBigUint64(8, true); });\n"
+      "const old = `manifest.${await gen('manifest.0') < await gen('manifest.1') ? 0 : 1}`;\n"))
+  ;; An open that publishes over a manifest slot one byte too long must leave the slot at its exact size.
+  ;; If the slot stays too long, the next open fails with database-corrupt, though no row is erased.
+  (def- web-oversized-slot-js () -> str
+    (cat (web-slot-kit-js "oversized-slot")
+      "await slot(old, (sh) => { sh.truncate(65537); sh.flush(); });\n"
+      "const re = (await h.open(opts)).dbId; await put(re, 2n); await h.close(re);\n"
+      "chk(await slot(old, (sh) => sh.getSize()) === 65536, 'published slot kept extra byte');\n"
+      "const end = (await h.open(opts)).dbId;\n"
+      "for (const pk of [1n, 2n]) chk((await h.get(end, 1n, pk))?.values[1]?.[0] === Number(pk),\n"
+      "  `oversized inactive slot hid row ${pk}`); await h.close(end);\n"
+      "for (const n of ['manifest.0', 'manifest.1'])\n"
+      "  chk(await slot(n, (sh) => sh.getSize()) === 65536, `slot ${n} is not exact`);\n"))
+  ;; A quota error before the first byte must leave the old slot unchanged as a fallback.
+  ;; A short write must not shrink the slot either, and the next open must still read the row.
+  (def- web-failed-slot-js () -> str
+    (cat (web-slot-kit-js "failed-slot")
+      "const bytes = () => slot(old, (sh) => { const b = new Uint8Array(sh.getSize()); sh.read(b, { at: 0 });\n"
+      "  return b; }); const was = await bytes(); let hits = 0;\n"
+      "chk(was.length === 65536 && C.isAdmnStructurallyValid(was), 'no valid fallback slot to keep');\n"
+      "const quota = () => { throw Object.assign(new Error('full'), { name: 'QuotaExceededError' }); };\n"
+      "for (const [kind, fail] of [['quota', quota], ['short', (b) => b.subarray(0, 4096)]]) {\n"
+      "  mkMem.onWrite = (n, b) => { if (n === old) { hits++; return fail(b); } };\n"
+      "  const code = await err(h.open(opts)).finally(() => { delete mkMem.onWrite; });\n"
+      "  chk(code === 'persist-failed' && hits === 1, `${kind} slot write: ${code} after ${hits} writes`);\n"
+      "  const now = await bytes(); hits = 0;\n"
+      "  chk(now.length === 65536, `${kind} slot write left ${now.length} bytes`);\n"
+      "  if (kind === 'quota') chk(now.every((x, i) => x === was[i]), 'quota error changed the old slot'); }\n"
+      "const end = (await h.open(opts)).dbId;\n"
+      "chk((await h.get(end, 1n, 1n))?.values[1]?.[0] === 1, 'failed slot write hid row 1'); await h.close(end);\n"))
+  ;; Only a complete write may set the slot size. A short write must neither trim an overlong slot nor pad an empty one.
+  ;; The next open still reads the row and leaves the slot at its exact size.
+  (def- web-short-slot-size-js () -> str
+    (cat (web-slot-kit-js "short-slot-size")
+      "for (const size of [65537, 0]) { await slot(old, (sh) => { sh.truncate(size); sh.flush(); }); let hits = 0;\n"
+      "  mkMem.onWrite = (n, b) => { if (n === old) { hits++; return b.subarray(0, 4096); } };\n"
+      "  const code = await err(h.open(opts)).finally(() => { delete mkMem.onWrite; });\n"
+      "  chk(code === 'persist-failed' && hits === 1, `short write at ${size}: ${code} after ${hits} writes`);\n"
+      "  const now = await slot(old, (sh) => sh.getSize());\n"
+      "  chk(now === Math.max(size, 4096), `short write resized the slot from ${size} to ${now} bytes`); }\n"
+      "const end = (await h.open(opts)).dbId;\n"
+      "chk((await h.get(end, 1n, 1n))?.values[1]?.[0] === 1, 'short slot write hid row 1'); await h.close(end);\n"
+      "chk(await slot(old, (sh) => sh.getSize()) === 65536, 'open after a short write left an inexact slot');\n"))
   ;; Collect independent failures so a broken page probe cannot hide either WAL regression.
   (def web-rotation-js () -> str
     (cat "{ const errors = []; try {\n" (page-probe-js)
          "} catch (e) { errors.push(e.message); }\n"
          "try {\n" (web-sealed-ckpt-js) "} catch (e) { errors.push(`sealed-ckpt: ${e.code} ${e.stack}`); }\n"
          "try {\n" (web-rotation-space-js) "} catch (e) { errors.push(`space: ${e.code} ${e.stack}`); }\n"
+         "try {\n" (web-oversized-slot-js)
+         "} catch (e) { errors.push(`oversized-slot: ${e.code} ${e.stack}`); }\n"
+         "try {\n" (web-failed-slot-js) "} catch (e) { errors.push(`failed-slot: ${e.code} ${e.stack}`); }\n"
+         "try {\n" (web-short-slot-size-js)
+         "} catch (e) { errors.push(`short-slot-size: ${e.code} ${e.stack}`); }\n"
          "for (const count of [2400, 4000, 'legacy', 'checkpoint', 'limit', 'torn',\n"
          "  'torn-sealed', 'sealed']) try {\n" (wal-probe-js)
          "} catch (e) { errors.push(`${count}: ${e.code} ${e.stack}`); }\n"

@@ -125,7 +125,7 @@ export class OpfsDbSession {
   }
   async _put(op, fn, b, at, pin, tr, append = false) {
     if (this._poisoned) throw dbErr('persist-failed', `poisoned ${op}`);
-    const snap = toOwnedBytes(b);
+    const snap = toOwnedBytes(b), n = snap.byteLength;
     const e = append ? await this.setActiveLog(fn, false)
       : (pin ? await this.pinFile(fn, true) : await this._acquireHandle(fn, at === 0));
     if (!e) { this._poisoned = true; throw dbErr('persist-failed', `closed ${fn}`); }
@@ -133,10 +133,10 @@ export class OpfsDbSession {
     if (!append && off > 0 && off > e.size) throw dbErr('bad-argument', `offset ${off} > ${e.size}`);
     let w;
     try {
-      if (tr && e.size > 0) { e.handle.truncate(0); e.size = 0; }
-      w = snap.byteLength === 0 ? 0 : e.handle.write(snap, { at: off });
+      w = n ? e.handle.write(snap, { at: off }) : 0;
+      if (tr && w === n && e.handle.getSize() !== n) e.handle.truncate(n);
     } catch (err) { this._poisoned = true; throw dbErr('persist-failed', `write ${fn}: ${errMsg(err)}`); }
-    if (w !== snap.byteLength) { this._poisoned = true; throw dbErr('persist-failed', `short write ${fn}`); }
+    if (w !== n) { this._poisoned = true; throw dbErr('persist-failed', `short write ${fn}`); }
     e.size = tr ? w : Math.max(e.size, off + w);
     e.dirty = true; this._earlyFlushed.delete(fn); this._adapter.recordBytesWritten(w); return e.size;
   }
@@ -148,7 +148,7 @@ export class OpfsDbSession {
   }
   async writeManifestSlot(idx, b, fl = true) {
     const fn = idx === 0 ? 'manifest.0' : 'manifest.1';
-    await this._put('write', fn, b, 0, true, false); if (fl) await this.flushFile(fn);
+    await this._put('write', fn, b, 0, true, true); if (fl) await this.flushFile(fn);
   }
   async flushFile(fn, { allowDuringDrain = false } = {}) {
     if (this.durMode === DUR_MODE_NONE) return false;
