@@ -242,6 +242,8 @@
                 "(def xa-stream-enc-vbcast-yrip (_ins _vaddr _lbls acc) acc)\n"
                 "(def xa-obj-x64-enc-vbcast-yrip (_ins _pos _sz _tm _dm _bm _em _rv b r) (cons b r))\n"
                 "(def xa-gas-vbcast-yrip (_ins) \"\")\n"
+                "(def xa-s3-sse-ext-enc (_ins _acc) (error \"r16: unexpected extended SSE form\"))\n"
+                "(def xa-s3-sse-ext-gas (_ins) (error \"r16: unexpected extended SSE form\"))\n"
                 "(def xa-stream-p2-ld-step (ins rest va penv acc) (list rest (fx+ va (xa-inst-size ins va)) (xa-stream-fn-enc-inst ins va (at penv 0) (at penv 1) acc)))\n"
                 "(def xa-air-rt-put-pairs-u (ps (m !map)) -> !map (if (null ps) m (xa-air-rt-put-pairs-u (cdr ps) (put m (car (car ps)) (cdr (car ps))))))\n"
                 "(def xa-air-rt-clone-umap (src) -> !map (if (or (null src) (fx= (map-len src) 0)) (map) (xa-air-rt-put-pairs-u (map-fold (lambda (acc k v) (cons (cons k v) acc)) nil src) (map))))\n"
