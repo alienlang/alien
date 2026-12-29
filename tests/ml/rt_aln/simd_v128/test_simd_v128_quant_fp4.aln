@@ -1,0 +1,2921 @@
+;;; Pure-Alien scalar-oracle, page-guard, TBI and ABI tests for
+;;; ext/ml/rt_aln/cpu/simd/v128/simd_v128_quant_fp4.als.
+;;; Four-lane SSE2/NEON twin: native and scalar-mirror arms, all 16 nibbles,
+;;; ties, scale and lane sweeps. Dual-end PROT_NONE guards, SIGSEGV child
+;;; with PR_SET_DUMPABLE/RIDDEN core, feenableexcept probe with [SKIP],
+;;; fault sweep, bench. No generated C or assembly, no C strings.
+;;; Each -O1/-O2/-Os library is reopened native and as a scalar mirror.
+;;; The default suite also builds the AArch64 address policy for
+;;; x86-64-linux and runs every non-dereferencing TBI check there (tagged
+;;; null, the exact 2^56 endpoint and one byte past it, and b4/b5 plus
+;;; b4/untagged overlap for each export). Only live tagged accesses need
+;;; hardware TBI, so those stay on AArch64 builds. A source-marked copy puts
+;;; one atomic bit inside each vector loop and pins the exact mask for all
+;;; five exports, with a control for each call site swapped to its scalar twin.
+;;; x86-only MXCSR DAZ sections skip elsewhere. The cap is pinned by forked
+;;; address probes at disjoint 1 TiB bases on every export: 2^30 reaches a
+;;; first dereference and faults there, while 2^30+1 and the first aligned
+;;; size past the cap return -1. No gigabyte fixture is allocated, and the
+;;; n = 512 cases carry the non-zero late-block semantics.
+;;; Covers f64 wide dots (1e38, [1e8, -1e8, 1], 2^100 cancellation bound,
+;;; 1e38*6 and 2^-149*0.5 with weight 6 and 0.5 relative to |want|),
+;;; NVFP4 tails at 48 and 80 with varying scales, the NaN-scale rejection
+;;; contract, the NaN and Inf activation contract under feenableexcept
+;;; traps, every null and overlap pair from a valid base with valid scale
+;;; bytes in overlap bytes, wraparound with empty ranges (addr -8 len 16
+;;; in both orders), reserved scale codes in blocks 0, 1 and 2, DAZ-on
+;;; macro raw bit checks (0x80000001 and 0x00000001), NV E4M3 scale
+;;; overflow and underflow (codes 126 and 1), late-lane and NV-tail Inf,
+;;; negative weights, minus-zero nibble 8, NV scale 0 and signaling NaN
+;;; with exact bits, two bad lanes in the same and across halves for
+;;; quant, far-apart bound witnesses (wrapping negative and just-over-cap
+;;; dots), and MX and NV guard
+;;; pages, n = 512 on every export with distinct non-zero late NVFP4 scales,
+;;; reserved NVFP4 scales at blocks 16..31, a NaN at index 300 of 512 that
+;;; writes nothing, an all -0.0 block packing as 0x88, and dual-end guards
+;;; for all five exports. Only MX quantization is exported; there is no NVFP4 quantizer
+;;; to test.
+;;; ALIEN_V128_QUANT_FP4_BENCH=1 adds 1T/8T GB/s and GFLOP/s, in-cache and DRAM (opt-in, off under Valgrind).
+;;; ALIEN_V128_QUANT_FP4_SO runs an already built library (Memcheck or mutations).
+;;; ALIEN_V128_QUANT_FP4_FAULTS=1 runs compiling production mutations;
+;;; ALIEN_V128_QUANT_FP4_TEST_BIN must then name this compiled test executable.
+
+(import ml.cabi_harness :as ch)
+(import cpu.thread_pool :as tp)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-feclearexcept "feclearexcept" ((flags i32)) -> i32)
+(extern-c c-fetestexcept "fetestexcept" ((flags i32)) -> i32)
+(extern-c c-feraiseexcept "feraiseexcept" ((flags i32)) -> i32)
+(extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
+(extern-c c-feenableexcept "feenableexcept" ((flags i32)) -> i32)
+(extern-c c-fedisableexcept "fedisableexcept" ((flags i32)) -> i32)
+(extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (rlim c-ptr)) -> i32)
+(extern-c c-fegetenv "fegetenv" ((env c-ptr)) -> i32)
+(extern-c c-fesetenv "fesetenv" ((env c-ptr)) -> i32)
+
+;; Loaded entry points, all exercised below rather than merely resolved.
+(struct Api (mxdq i64) (nvdq i64) (mxdot i64) (nvdot i64) (mxq i64) (overlap i64) (isa i64) (init i64))
+
+;; Fail closed with a unique diagnostic for mutation-test attribution.
+(def- must! ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "simd_v128_quant_fp4: " label))))
+
+;; Blocking waitpid that retries when a signal interrupts it (EINTR, errno 4
+;; on Linux). Every forked probe in this suite waits through here, so a stray
+;; signal cannot turn a clean child result into a spurious failure.
+(def- wait-eintr! ((pid i64) (st i64)) -> i64 !ffi
+  (let ((r (c-waitpid pid st 0)))
+    (if (and (fx< r 0) (fx= (ffi-read-i32 (c-errno) 0) 4))
+      (wait-eintr! pid st)
+      r)))
+
+;; Allocate exact-size buffers; empty operands still have a valid pointer.
+(def- buf ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (if (fx< n 1) 1 n))))
+    (must! (not (= p 0)) "allocation") p))
+
+;; Release the entire fixture after successful checks.
+(def- free-all! ((xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (c-free (car xs)) (free-all! (cdr xs)))))
+
+;; Float element access, retaining independent scalar f64 arithmetic in the oracle.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Float element write with one binary32 rounding.
+(def- f32! ((p i64) (i i64) (v f64)) -> i64 !ffi
+  (progn (ffi-write-f32 p (fx* i 4) v) 0))
+;; Double element access for dot results.
+(def- f64@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f64 p (fx* i 8)))
+;; Double element write with one binary64 storage.
+(def- f64! ((p i64) (i i64) (v f64)) -> i64 !ffi
+  (progn (ffi-write-f64 p (fx* i 8) v) 0))
+;; Store raw float bits through two supported little-endian halfword stores.
+(def- put32! ((p i64) (off i64) (u i64)) -> i64 !ffi
+  (progn (ffi-write-u16 p off (fxand u 65535)) (ffi-write-u16 p (fx+ off 2) (fxshr u 16)) 0))
+;; Run f with DAZ set in MXCSR (bit 64), restoring every control bit.
+(def- with-daz! ((f (fn () i64 !ffi))) -> i64 !ffi
+  (let ((env (buf 32)))
+    (must! (fx= (c-fegetenv env) 0) "fegetenv")
+    (let ((old (ffi-read-i32 env 28)))
+      (ffi-write-i32 env 28 (fxor (fxand old -32833) 64))
+      (must! (fx= (c-fesetenv env) 0) "fesetenv DAZ")
+      (let ((r (funcall f)))
+        (ffi-write-i32 env 28 old)
+        (must! (fx= (c-fesetenv env) 0) "fesetenv restore")
+        (must! (fx= (c-fegetenv env) 0) "fegetenv restore")
+        (must! (fx= (fxand (ffi-read-i32 env 28) 65472) (fxand old 65472)) "MXCSR control restored")
+        (free-all! (list env))
+        r))))
+;; Explicitly round each oracle arithmetic operation to f32.
+(def- rf ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+;; Magnitude without changing NaN handling in worst-gap.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; Never let an unordered comparison turn a NaN error into a successful threshold.
+(def- worst-gap ((a f64) (b f64)) -> f64
+  (cond
+    ((f64= a b) 0.0)
+    ((not (and (f64= a a) (f64= b b))) (f64/ 1.0 0.0))
+    (t (absf (f64- a b)))))
+
+;; Resolve a required symbol, without accepting an absent kernel as a skip.
+(def- entry ((h i64) (name str)) -> i64 !ffi
+  (let ((p (c-dlsym h name))) (must! (not (= p 0)) (cat "symbol " name)) p))
+;; Resolve the complete ABI.
+(def- api! ((h i64)) -> Api !ffi
+  (make-api (entry h "v128_mxfp4_dequant_f32") (entry h "v128_nvfp4_dequant_f32")
+    (entry h "v128_mxfp4_dot_f32") (entry h "v128_nvfp4_dot_f32")
+    (entry h "v128_mxfp4_quant_f32") (entry h "v128_fp4_check_overlap")
+    (entry h "v128_fp4_has_simd") (entry h "v128_fp4_init")))
+
+;; MXFP4 dequantization call.
+(def- mxdq! ((api Api) (dst i64) (q i64) (s i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64) -> i64) (api-mxdq api) dst q s n))
+;; NVFP4 dequantization call.
+(def- nvdq! ((api Api) (dst i64) (q i64) (s i64) (macro i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64) -> i64) (api-nvdq api) dst q s macro n))
+;; MXFP4 fused dot call.
+(def- mxdot! ((api Api) (out i64) (act i64) (q i64) (s i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64) -> i64) (api-mxdot api) out act q s n))
+;; NVFP4 fused dot call.
+(def- nvdot! ((api Api) (out i64) (act i64) (q i64) (s i64) (macro i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr i64) -> i64) (api-nvdot api) out act q s macro n))
+;; MXFP4 quantization call.
+(def- mxq! ((api Api) (q i64) (s i64) (x i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64) -> i64) (api-mxq api) q s x n))
+;; Unsigned overlap ABI, including high-bit synthetic addresses never dereferenced.
+(def- overlap! ((api Api) (a int) (an int) (b int) (bn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (api-overlap api) a an b bn))
+;; Bit-pattern u64 call for n = -2^62 outside the 61-bit fixnum range.
+(def- mxq-u64! ((api Api) (q int) (s int) (x int) (n int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64) -> i64) (api-mxq api) q s x n))
+;; u64-pointer callers for M1 negative bound probes (q/s/n outside fixnum range).
+(def- mxdq-qs-u64! ((api Api) (dst i64) (q int) (s int) (n int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64) -> i64) (api-mxdq api) dst q s n))
+(def- nvdq-qs-u64! ((api Api) (dst i64) (q int) (s int) (macro i64) (n int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr u64) -> i64) (api-nvdq api) dst q s macro n))
+(def- mxdot-qs-u64! ((api Api) (out i64) (act i64) (q int) (s int) (n int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr u64) -> i64) (api-mxdot api) out act q s n))
+(def- nvdot-qs-u64! ((api Api) (out i64) (act i64) (q int) (s int) (macro i64) (n int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr u64) -> i64) (api-nvdot api) out act q s macro n))
+;; u64-pointer callers for M5 wrapping tests at n = 0.
+(def- mxdq-ptr! ((api Api) (dst int) (q i64) (s i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 c-ptr c-ptr i64) -> i64) (api-mxdq api) dst q s n))
+(def- nvdq-macro-ptr! ((api Api) (dst i64) (q i64) (s i64) (macro int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 i64) -> i64) (api-nvdq api) dst q s macro n))
+(def- mxdot-out-ptr! ((api Api) (out int) (act i64) (q i64) (s i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 c-ptr c-ptr c-ptr i64) -> i64) (api-mxdot api) out act q s n))
+(def- nvdot-out-ptr! ((api Api) (out int) (act i64) (q i64) (s i64) (macro i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 c-ptr c-ptr c-ptr c-ptr i64) -> i64) (api-nvdot api) out act q s macro n))
+(def- nvdot-macro-ptr! ((api Api) (out i64) (act i64) (q i64) (s i64) (macro int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr u64 i64) -> i64) (api-nvdot api) out act q s macro n))
+(def- mxq-q-ptr! ((api Api) (q int) (s i64) (x i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 c-ptr c-ptr i64) -> i64) (api-mxq api) q s x n))
+;; All-tagged callers for live TBI accesses (u64 addresses, never truncated).
+(def- mxdq-tbi! ((api Api) (dst int) (q int) (s int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 i64) -> i64) (api-mxdq api) dst q s n))
+(def- nvdq-tbi! ((api Api) (dst int) (q int) (s int) (macro int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64 i64) -> i64) (api-nvdq api) dst q s macro n))
+(def- mxdot-tbi! ((api Api) (out int) (act int) (q int) (s int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64 i64) -> i64) (api-mxdot api) out act q s n))
+(def- nvdot-tbi! ((api Api) (out int) (act int) (q int) (s int) (macro int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64 u64 i64) -> i64) (api-nvdot api) out act q s macro n))
+(def- mxq-tbi! ((api Api) (q int) (s int) (x int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 i64) -> i64) (api-mxq api) q s x n))
+
+;; ---- Independent scalar oracles ----
+
+;; Exact power of two by repeated doubling or halving, independent of bits.
+(def- pow2-ref ((e i64) (v f64)) -> f64
+  (cond ((fx= e 0) v) ((fx> e 0) (pow2-ref (fx- e 1) (f64* v 2.0)))
+        (t (pow2-ref (fx+ e 1) (f64/ v 2.0)))))
+
+;; Exact E2M1 table in nibble order, including negative zero.
+(def- e2m1-ref ((code i64)) -> f64
+  (cond ((fx= code 0) 0.0) ((fx= code 1) 0.5) ((fx= code 2) 1.0) ((fx= code 3) 1.5)
+        ((fx= code 4) 2.0) ((fx= code 5) 3.0) ((fx= code 6) 4.0) ((fx= code 7) 6.0)
+        ((fx= code 9) -0.5) ((fx= code 10) -1.0) ((fx= code 11) -1.5) ((fx= code 12) -2.0)
+        ((fx= code 13) -3.0) ((fx= code 14) -4.0) ((fx= code 15) -6.0)
+        (t (f32-bits->f64 2147483648))))
+
+;; FP8 E4M3FN positive scale by the defining exponent and mantissa fields.
+(def- e4m3-ref ((code i64)) -> f64
+  (let* ((e (fxshr code 3)) (m (fxand code 7)))
+    (if (fx= e 0) (f64* (f64 m) 0.001953125) (f64* (f64 (fx+ 8 m)) (pow2-ref (fx- e 10) 1.0)))))
+
+;; Smallest E8M0 code covering peak/6, found by linear search over powers.
+(def- mx-code-ref-loop ((peak f64) (code i64)) -> i64
+  (cond
+    ((fx> code 254) 254)
+    ((not (f64< (f64* (pow2-ref (fx- code 127) 1.0) 6.0) peak)) code)
+    (t (mx-code-ref-loop peak (fx+ code 1)))))
+
+;; E8M0 code for peak, with zero peak giving code zero.
+(def- mx-code-ref ((peak f64)) -> i64
+  (if (f64= peak 0.0) 0 (mx-code-ref-loop peak 0)))
+
+;; Magnitude values for nearest search.
+(def- mag-ref ((m i64)) -> f64
+  (cond ((fx= m 0) 0.0) ((fx= m 1) 0.5) ((fx= m 2) 1.0) ((fx= m 3) 1.5)
+        ((fx= m 4) 2.0) ((fx= m 5) 3.0) ((fx= m 6) 4.0) (t 6.0)))
+
+;; Nearest-search step with tie to an even low bit.
+(def- norm-search ((ax f64) (m i64) (best i64) (bestd f64)) -> i64
+  (if (fx>= m 8) best
+    (let ((d (absf (f64- ax (mag-ref m)))))
+      (norm-search ax (fx+ m 1)
+        (cond ((f64< d bestd) m)
+              ((and (f64= d bestd) (fx= (fxand m 1) 0) (fx= (fxand best 1) 1)) m)
+              (t best))
+        (if (or (f64< d bestd) (and (f64= d bestd) (fx= (fxand m 1) 0) (fx= (fxand best 1) 1))) d bestd)))))
+
+;; Encode one normalized value by nearest distance, independent of thresholds.
+(def- norm-code-ref ((x f64) (scale f64)) -> i64
+  (if (f64= scale 0.0) (if (f64< x 0.0) 8 0)
+    (let* ((y (rf (f64/ x scale))) (ax (absf y)) (neg (u64= (u64-shr (f64->bits y) 63) 1))
+           (m (norm-search ax 0 0 (f64/ 1.0 0.0))))
+      (if neg (fx+ m 8) m))))
+
+;; Deterministic fixtures: mixed signs, zeros, tiny, huge and subnormal.
+(def- fill! ((x i64) (i i64) (n i64) (mode i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((v (f64/ (f64 (fx- (fxmod (fx* (fx+ i 13) 7919) 509) 254)) 254.0))
+           (a (cond ((fx= mode 0) v) ((fx= mode 1) 0.0) ((fx= mode 2) (f64* v 1e-38))
+                    ((fx= mode 3) (f64* v 1e38)) ((fx= mode 4) (f64* v (f32-bits->f64 1)))
+                    (t (if (fx= i (fx- n 1)) 127.0 (f64/ (f64 (fx- (fxmod i 255) 127)) 2.0))))))
+      (f32! x i a) (fill! x (fx+ i 1) n mode))))
+
+;; Scalar absmax on finite fixtures, using a different reduction from production.
+(def- absmax-ref ((x i64) (i i64) (n i64) (best f64)) -> f64 !ffi
+  (if (fx>= i n) best
+    (let ((a (absf (f32@ x i))))
+      (absmax-ref x (fx+ i 1) n (if (f64> a best) a best)))))
+
+;; Check every nibble and scale for one MXFP4 quantized block array.
+(def- check-quant! ((x i64) (q i64) (s i64) (n i64) (b i64)) -> i64 (!ffi !dyn)
+  (if (fx>= (fx* b 32) n) 0
+    (let* ((off (fx* b 32)) (peak (absmax-ref (ffi-ptr-add x (fx* off 4)) 0 32 0.0))
+           (code (mx-code-ref peak)) (scale (pow2-ref (fx- code 127) 1.0)))
+      (must! (fx= (ffi-read-u8 s b) code) (cat "E8M0 code block " (str b)))
+      (let ((loop (lambda (self j)
+                    (if (fx>= j 32) 0
+                      (let* ((el (fx+ off j)) (byte (ffi-read-u8 q (fx/ el 2)))
+                             (got (fxand (fxshr byte (fx* (fxand el 1) 4)) 15))
+                             (want (norm-code-ref (f32@ x el) scale)))
+                        (must! (fx= want got) (cat "E2M1 lane " (str el)))
+                        (self self (fx+ j 1)))))))
+        (loop loop 0))
+      (check-quant! x q s n (fx+ b 1)))))
+
+;; Check bit-exact MXFP4 dequantization against the scalar oracle.
+(def- check-mxdq! ((dst i64) (q i64) (s i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((byte (ffi-read-u8 q (fx/ i 2))) (nib (fxand (fxshr byte (fx* (fxand i 1) 4)) 15))
+           (scale (pow2-ref (fx- (ffi-read-u8 s (fx/ i 32)) 127) 1.0))
+           (want (rf (f64* scale (e2m1-ref nib)))))
+      (must! (= (ffi-read-u32 dst (fx* i 4)) (f64->f32-bits want)) (cat "MX dequant bits " (str i) " want " (str want) " got " (str (f32@ dst i))))
+      (must! (f64= (worst-gap want (f32@ dst i)) 0.0) (cat "MX worst-gap " (str i) " want " (str want) " got " (str (f32@ dst i))))
+      (check-mxdq! dst q s n (fx+ i 1)))))
+
+;; Check bit-exact NVFP4 dequantization against the scalar oracle.
+(def- check-nvdq! ((dst i64) (q i64) (s i64) (macro f64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((byte (ffi-read-u8 q (fx/ i 2))) (nib (fxand (fxshr byte (fx* (fxand i 1) 4)) 15))
+           (e4m3 (e4m3-ref (ffi-read-u8 s (fx/ i 16))))
+           (want (rf (f64* (f64* (e2m1-ref nib) e4m3) macro))))
+      (must! (= (ffi-read-u32 dst (fx* i 4)) (f64->f32-bits want)) (cat "NV dequant bits " (str i) " want " (str want) " got " (str (f32@ dst i))))
+      (must! (f64= (worst-gap want (f32@ dst i)) 0.0) (cat "NV worst-gap " (str i) " want " (str want) " got " (str (f32@ dst i))))
+      (check-nvdq! dst q s macro n (fx+ i 1)))))
+
+;; Block-scale f64 dot oracle over 16 chunks, matching production order.
+(def- dot-oracle ((act i64) (q i64) (s i64) (macro f64) (mx bool) (n i64) (i i64) (total f64)) -> f64 (!ffi !dyn)
+  (if (fx>= i n) total
+    (let* ((block (if mx (fx/ i 32) (fx/ i 16)))
+           (scale (if mx (pow2-ref (fx- (ffi-read-u8 s block) 127) 1.0)
+                      (f64* (e4m3-ref (ffi-read-u8 s block)) macro)))
+           (loop (lambda (self j part)
+                   (if (fx>= j 16) part
+                     (let* ((el (fx+ i j)) (byte (ffi-read-u8 q (fx/ el 2)))
+                            (nib (fxand (fxshr byte (fx* (fxand el 1) 4)) 15)))
+                       (self self (fx+ j 1) (f64+ part (f64* (e2m1-ref nib) (f32@ act el))))))))
+           (part (loop loop 0 0.0)))
+      (dot-oracle act q s macro mx n (fx+ i 16) (f64+ total (f64* part scale))))))
+
+;; Check fused dot with pure relative tolerance against |want|, failing on NaN.
+;; When want is exactly zero, got must be exactly zero; otherwise no absolute
+;; floor is used, so returning 0.0 for any nonzero want fails immediately.
+(def- check-dot! ((got f64) (want f64)) -> i64
+  (must! (f64= got got) "dot NaN")
+  (must! (f64= want want) "oracle NaN")
+  (if (f64= want 0.0)
+    (must! (f64= got 0.0) (cat "dot zero got " (str got) " want " (str want)))
+    (let* ((diff (absf (f64- got want))) (bound (f64* (absf want) 1e-12)))
+      (must! (f64< diff bound) (cat "dot value got " (str got) " want " (str want) " bound " (str bound)))))
+  0)
+
+;; Absolute sum S of scaled products for the honest error bound.
+(def- abs-dot-oracle ((act i64) (q i64) (s i64) (macro f64) (mx bool) (n i64) (i i64) (total f64)) -> f64 (!ffi !dyn)
+  (if (fx>= i n) total
+    (let* ((block (if mx (fx/ i 32) (fx/ i 16)))
+           (scale (if mx (pow2-ref (fx- (ffi-read-u8 s block) 127) 1.0)
+                      (f64* (e4m3-ref (ffi-read-u8 s block)) macro)))
+           (loop (lambda (self j part)
+                   (if (fx>= j 16) part
+                     (let* ((el (fx+ i j)) (byte (ffi-read-u8 q (fx/ el 2)))
+                            (nib (fxand (fxshr byte (fx* (fxand el 1) 4)) 15)))
+                       (self self (fx+ j 1) (f64+ part (absf (f64* (e2m1-ref nib) (f32@ act el)))))))))
+           (part (loop loop 0 0.0)))
+      (abs-dot-oracle act q s macro mx n (fx+ i 16) (f64+ total (f64* part scale))))))
+
+;; Honest bound |got - want| <= n * 2^-52 * S for finite dots.
+(def- check-dot-bound! ((got f64) (want f64) (s f64) (n i64) (label str)) -> i64
+  (must! (f64= got got) (cat label " bound NaN"))
+  (must! (f64= want want) (cat label " oracle bound NaN"))
+  (let* ((bound (f64/ (f64* (f64 n) s) 4503599627370496.0)) (diff (absf (f64- got want))))
+    (must! (or (f64< diff bound) (f64= diff bound)) (cat label " bound got " (str got) " want " (str want) " bound " (str bound) " S " (str s) " diff " (str diff))))
+  0)
+
+;; Strict relative check |got - want| <= 1e-12 * |want| for non cancelling dots.
+(def- check-dot-rel! ((got f64) (want f64) (label str)) -> i64
+  (must! (f64= got got) (cat label " rel NaN"))
+  (must! (f64= want want) (cat label " oracle rel NaN"))
+  (must! (not (f64= want 0.0)) (cat label " rel want zero"))
+  (let* ((diff (absf (f64- got want))) (bound (f64* (absf want) 1e-12)))
+    (must! (f64< diff bound) (cat label " rel got " (str got) " want " (str want) " bound " (str bound))))
+  0)
+
+;; One quant round trip on byte-unaligned, exact-boundary allocations.
+(def- mx-case! ((api Api) (n i64) (mode i64)) -> i64 (!ffi !dyn)
+  (let* ((x0 (buf (fx+ (fx* n 4) 1))) (q0 (buf (fx+ (fx/ n 2) 1))) (s0 (buf (fx+ (fx/ n 32) 1)))
+         (y0 (buf (fx+ (fx* n 4) 1)))
+         (x (ffi-ptr-add x0 1)) (q (ffi-ptr-add q0 1)) (sy (ffi-ptr-add s0 1)) (y (ffi-ptr-add y0 1)))
+    (fill! x 0 n mode)
+    (ffi-memset q0 165 (fx+ (fx/ n 2) 1))
+    (ffi-memset s0 165 (fx+ (fx/ n 32) 1))
+    (must! (fx= (mxq! api q sy x n) 0) "MX quant status")
+    (check-quant! x q sy n 0)
+    (must! (fx= (mxdq! api y q sy n) 0) "MX dequant status")
+    (check-mxdq! y q sy n 0)
+    (must! (and (fx= (ffi-read-u8 q0 0) 165) (fx= (ffi-read-u8 s0 0) 165)) "leading canaries")
+    (free-all! (list x0 q0 s0 y0))))
+
+;; NVFP4 dequant and dot on independent nibble patterns.
+(def- nv-case! ((api Api) (n i64) (mode i64)) -> i64 (!ffi !dyn)
+  (let* ((act (buf (fx* n 4)))
+         (q (buf (fx/ n 2)))
+         (sy (buf (fx/ n 16)))
+         (dst (buf (fx* n 4)))
+         (macro (buf 4))
+         (out (buf 8)))
+    (fill! act 0 n 0)
+    (let ((loop (lambda (self i)
+                  (if (fx>= i (fx/ n 2)) 0
+                    (progn (ffi-write-u8 q i (fxand (fx* (fx+ i 1) 37) 255)) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((loop (lambda (self i)
+                  (if (fx>= i (fx/ n 16)) 0
+                    (progn (ffi-write-u8 sy i (fxmod (fx* (fx+ i 1) 53) 127)) (self self (fx+ i 1))))))) (loop loop 0))
+    (f32! macro
+      0
+      (cond
+        ((fx= mode 0) 0.015625)
+        ((fx= mode 1) 1.0)
+        (t (f64* 1e-38 100.0))))
+    (must! (fx= (nvdq! api dst q sy macro n) 0) "NV dequant status")
+    (check-nvdq! dst q sy (f32@ macro 0) n 0)
+    (must! (fx= (nvdot! api out act q sy macro n) 0) "NV dot status")
+    (check-dot! (f64@ out 0) (dot-oracle act q sy (f32@ macro 0) nil n 0 0.0))
+    (free-all! (list act q sy dst macro out))))
+
+;; Handcrafted tie midpoints with a peak that sets scale one.
+(def- tie! ((api Api) (n i64)) -> i64 (!ffi !dyn)
+  (let* ((x (buf (fx* n 4))) (q (buf (fx/ n 2))) (sy (buf (fx/ n 32))))
+    (let ((loop (lambda (self i)
+                  (if (fx>= i n) 0
+                    (progn
+                      (f32! x i (cond ((fx= i 0) 6.0) ((fx= i 1) 0.25) ((fx= i 2) 0.75)
+                                       ((fx= i 3) 1.25) ((fx= i 4) 1.75) ((fx= i 5) 2.5)
+                                       ((fx= i 6) 3.5) ((fx= i 7) 5.0) ((fx= i 8) -0.25)
+                                       ((fx= i 9) -0.75) ((fx= i 10) -1.25) ((fx= i 11) -1.75)
+                                       ((fx= i 12) -2.5) ((fx= i 13) -3.5) ((fx= i 14) -5.0)
+                                       ((fx= i 15) -6.0) ((fx= i 16) -0.0) (t 0.0)))
+                      (self self (fx+ i 1))))))) (loop loop 0))
+    (must! (fx= (mxq! api q sy x n) 0) "tie quant status")
+    (must! (fx= (ffi-read-u8 sy 0) 127) "tie scale")
+    (check-quant! x q sy n 0)
+    ;; Exact tie codes: 0.25->0, 0.75->2, 1.25->2, 1.75->4, 2.5->4, 3.5->6, 5.0->6.
+    (let ((loop (lambda (self i want)
+                  (if (null want) 0
+                    (let* ((byte (ffi-read-u8 q (fx/ i 2)))
+                           (got (fxand (fxshr byte (fx* (fxand i 1) 4)) 15)))
+                      (must! (fx= got (car want)) (cat "tie lane " (str i)))
+                      (self self (fx+ i 1) (cdr want)))))))
+      (loop loop 0 (list 7 0 2 2 4 4 6 6 8 10 10 12 12 14 14 15 8 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (free-all! (list x q sy))))
+
+;; Extreme E8M0 scales in dequant and dot, with moderate activations.
+(def- extreme! ((api Api)) -> i64 (!ffi !dyn)
+  (let* ((act (buf 128)) (q (buf 16)) (sy (buf 1)) (dst (buf 128)) (out (buf 8)))
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 32) 0 (progn (f32! act i (f64/ (f64 i) 8.0)) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 16) 0 (progn (ffi-write-u8 q i (fxand (fx* i 73) 255)) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((loop (lambda (self codes)
+                  (if (null codes) 0
+                    (progn
+                      (ffi-write-u8 sy 0 (car codes))
+                      (ffi-memset dst 165 128)
+                      (must! (fx= (mxdq! api dst q sy 32) 0) "extreme dequant status")
+                      (check-mxdq! dst q sy 32 0)
+                      (must! (fx= (mxdot! api out act q sy 32) 0) "extreme dot status")
+                      (check-dot-rel! (f64@ out 0) (dot-oracle act q sy 0.0 t 32 0 0.0) "extreme MX dot")
+                      (self self (cdr codes)))))))
+      (loop loop (list 0 1 127 254)))
+    ;; Smallest and largest quant scales from crafted peaks.
+    (let* ((x (buf 128)) (qq (buf 16)) (ss (buf 1)))
+      (let ((loop (lambda (self i)
+                    (if (fx>= i 32) 0 (progn (f32! x i (f32-bits->f64 1)) (self self (fx+ i 1))))))) (loop loop 0))
+      (must! (fx= (mxq! api qq ss x 32) 0) "tiny quant")
+      (must! (fx= (ffi-read-u8 ss 0) 0) "tiny scale code")
+      (let ((loop (lambda (self i)
+                    (if (fx>= i 32) 0 (progn (f32! x i (f64/ (f32-bits->f64 2139095039) 2.0)) (self self (fx+ i 1))))))) (loop loop 0))
+      (must! (fx= (mxq! api qq ss x 32) 0) "huge quant")
+      (must! (fx= (ffi-read-u8 ss 0) (mx-code-ref (absmax-ref x 0 32 0.0))) "huge scale code")
+      ;; FLT_MAX exactly at the clamp threshold must give scale 253.
+      (let ((loop (lambda (self i)
+                    (if (fx>= i 32) 0 (progn (f32! x i (f32-bits->f64 2139095039)) (self self (fx+ i 1))))))) (loop loop 0))
+      (must! (fx= (mxq! api qq ss x 32) 0) "FLT_MAX quant")
+      (must! (fx= (ffi-read-u8 ss 0) (mx-code-ref (absmax-ref x 0 32 0.0))) "FLT_MAX scale code")
+      (free-all! (list x qq ss)))
+    (free-all! (list act q sy dst out))))
+
+;; Valid base succeeds, then dims and nulls fail from that base.
+(def- args-base! ((api Api)) -> i64 (!ffi !dyn)
+  (let ((x (buf 512)) (q (buf 260)) (sy (buf 260)) (dst (buf 1040)) (macro (buf 4)) (out (buf 8)))
+    (ffi-memset x 0 512) (ffi-memset q 165 260) (ffi-memset sy 165 260) (f32! macro 0 1.0) (f64! out 0 0.0)
+    (ffi-write-u8 sy 0 127) (ffi-write-u8 sy 1 127) (ffi-write-u8 sy 2 127) (ffi-write-u8 sy 3 127) (ffi-write-u8 sy 4 127)
+    (must! (fx= (mxdq! api dst q sy 32) 0) "base MX dq")
+    (must! (fx= (mxdot! api out x q sy 32) 0) "base MX dot")
+    (must! (fx= (mxq! api q sy x 32) 0) "base MX quant")
+    (must! (fx= (mxdq! api dst q sy 0) 0) "base MX dq empty")
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60) (ffi-write-u8 sy 2 60) (ffi-write-u8 sy 3 60) (ffi-write-u8 sy 4 60)
+    (must! (fx= (nvdq! api dst q sy macro 32) 0) "base NV dq")
+    (must! (fx= (nvdot! api out x q sy macro 32) 0) "base NV dot")
+    (must! (fx= (nvdq! api dst q sy macro 16) 0) "base NV dq 16")
+    (must! (fx= (nvdq! api dst q sy macro 48) 0) "base NV dq 48")
+    (must! (fx= (nvdq! api dst q sy macro 80) 0) "base NV dq 80")
+    (must! (fx= (nvdot! api out x q sy macro 48) 0) "base NV dot 48")
+    (must! (fx= (nvdot! api out x q sy macro 80) 0) "base NV dot 80")
+    (must! (fx= (nvdq! api dst q sy macro 0) 0) "base NV dq empty")
+    (ffi-write-u8 sy 0 127)
+    (let ((mxbad (lambda (self ns)
+                  (if (null ns) 0
+                    (progn
+                      (must! (fx= (mxdq! api dst q sy (car ns)) -1) "MX dq bad dim")
+                      (must! (fx= (mxdot! api out x q sy (car ns)) -1) "MX dot bad dim")
+                      (must! (fx= (mxq! api q sy x (car ns)) -1) "MX quant bad dim")
+                      (self self (cdr ns))))))) (mxbad mxbad (list -1 -32 1073741825 1 15 16 17 31 33 48 80)))
+    (ffi-write-u8 sy 0 60)
+    (let ((nvbad (lambda (self ns)
+                  (if (null ns) 0
+                    (progn
+                      (must! (fx= (nvdq! api dst q sy macro (car ns)) -1) "NV dq bad dim")
+                      (must! (fx= (nvdot! api out x q sy macro (car ns)) -1) "NV dot bad dim")
+                      (self self (cdr ns))))))) (nvbad nvbad (list -1 -16 1073741825 1 8 15 17 24 31 33 40)))
+    (let ((nulls (lambda (self ns)
+                   (if (null ns) 0
+                     (let ((n (car ns)))
+                       (must! (fx= (mxdq! api 0 q sy n) -1) "null MX dq dst")
+                       (must! (fx= (mxdq! api dst 0 sy n) -1) "null MX dq q")
+                       (must! (fx= (mxdq! api dst q 0 n) -1) "null MX dq s")
+                       (must! (fx= (nvdq! api 0 q sy macro n) -1) "null NV dq dst")
+                       (must! (fx= (nvdq! api dst 0 sy macro n) -1) "null NV dq q")
+                       (must! (fx= (nvdq! api dst q 0 macro n) -1) "null NV dq s")
+                       (must! (fx= (nvdq! api dst q sy 0 n) -1) "null NV dq macro")
+                       (must! (fx= (mxdot! api 0 x q sy n) -1) "null MX dot out")
+                       (must! (fx= (mxdot! api out 0 q sy n) -1) "null MX dot act")
+                       (must! (fx= (mxdot! api out x 0 sy n) -1) "null MX dot q")
+                       (must! (fx= (mxdot! api out x q 0 n) -1) "null MX dot s")
+                       (must! (fx= (nvdot! api 0 x q sy macro n) -1) "null NV dot out")
+                       (must! (fx= (nvdot! api out 0 q sy macro n) -1) "null NV dot act")
+                       (must! (fx= (nvdot! api out x 0 sy macro n) -1) "null NV dot q")
+                       (must! (fx= (nvdot! api out x q 0 macro n) -1) "null NV dot s")
+                       (must! (fx= (nvdot! api out x q sy 0 n) -1) "null NV dot macro")
+                       (must! (fx= (mxq! api 0 sy x n) -1) "null quant q")
+                       (must! (fx= (mxq! api q 0 x n) -1) "null quant s")
+                       (must! (fx= (mxq! api q sy 0 n) -1) "null quant x")
+                       (self self (cdr ns))))))) (nulls nulls (list 0 32)))
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60)
+    (must! (fx= (nvdq! api 0 q sy macro 16) -1) "null NV dq dst 16")
+    (must! (fx= (nvdq! api dst 0 sy macro 16) -1) "null NV dq q 16")
+    (must! (fx= (nvdq! api dst q 0 macro 16) -1) "null NV dq s 16")
+    (must! (fx= (nvdq! api dst q sy 0 16) -1) "null NV dq macro 16")
+    (must! (fx= (nvdot! api 0 x q sy macro 16) -1) "null NV dot out 16")
+    (must! (fx= (nvdot! api out 0 q sy macro 16) -1) "null NV dot act 16")
+    (must! (fx= (nvdot! api out x 0 sy macro 16) -1) "null NV dot q 16")
+    (must! (fx= (nvdot! api out x q 0 macro 16) -1) "null NV dot s 16")
+    (must! (fx= (nvdot! api out x q sy 0 16) -1) "null NV dot macro 16")
+    (free-all! (list x q sy dst macro out))))
+
+;; Fill n u32 words with one bit pattern.
+(def- fill32! ((p i64) (n i64) (u i64)) -> i64 (!ffi !dyn)
+  (let ((loop (lambda (self i)
+                (if (fx>= i n) 0 (progn (put32! p (fx* i 4) u) (self self (fx+ i 1))))))) (loop loop 0)))
+;; Check every u32 word still equals the sentinel after a rejected call.
+(def- check-untouched32! ((p i64) (n i64) (u i64) (label str)) -> i64 (!ffi !dyn)
+  (let ((loop (lambda (self i)
+                (if (fx>= i n) 0 (progn (must! (= (ffi-read-u32 p (fx* i 4)) u) (cat label " word " (str i))) (self self (fx+ i 1))))))) (loop loop 0)))
+;; Check every byte still equals the sentinel after a rejected call.
+(def- check-untouched8! ((p i64) (n i64) (u i64) (label str)) -> i64 (!ffi !dyn)
+  (let ((loop (lambda (self i)
+                (if (fx>= i n) 0 (progn (must! (fx= (ffi-read-u8 p i) u) (cat label " byte " (str i))) (self self (fx+ i 1))))))) (loop loop 0)))
+
+;; Every input and output pair overlaps by one byte in both directions.
+(def- args-overlap! ((api Api)) -> i64 (!ffi !dyn !exec)
+  (let ((x (buf 260)) (q (buf 260)) (sy (buf 260)) (dst (buf 1040)) (macro (buf 4)) (out (buf 8)) (arena (buf 8192)))
+    (ffi-memset x 0 260) (ffi-memset q 165 260) (ffi-memset sy 165 260) (f32! macro 0 1.0) (f64! out 0 0.0)
+    (ffi-write-u8 sy 0 127)
+    (must! (fx= (mxdq! api arena (ffi-ptr-add arena 127) sy 32) -1) "MX dq overlap dst-q fwd")
+    (must! (fx= (mxdq! api (ffi-ptr-add arena 15) arena sy 32) -1) "MX dq overlap dst-q rev")
+    (must! (fx= (mxdq! api arena q (ffi-ptr-add arena 127) 32) -1) "MX dq overlap dst-s fwd")
+    (must! (fx= (mxdq! api arena q arena 32) -1) "MX dq overlap dst-s rev")
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60)
+    (must! (fx= (nvdq! api arena (ffi-ptr-add arena 127) sy macro 32) -1) "NV dq overlap dst-q fwd")
+    (must! (fx= (nvdq! api (ffi-ptr-add arena 15) arena sy macro 32) -1) "NV dq overlap dst-q rev")
+    (ffi-memset arena 60 512)
+    (must! (fx= (nvdq! api arena q (ffi-ptr-add arena 127) macro 32) -1) "NV dq overlap dst-s fwd")
+    (must! (fx= (nvdq! api (ffi-ptr-add arena 1) q arena macro 32) -1) "NV dq overlap dst-s rev")
+    (put32! arena 127 1065353216)
+    (must! (fx= (nvdq! api arena q sy (ffi-ptr-add arena 127) 32) -1) "NV dq overlap dst-macro fwd")
+    (put32! arena 0 1065353216)
+    (must! (fx= (nvdq! api (ffi-ptr-add arena 3) q sy arena 32) -1) "NV dq overlap dst-macro rev")
+    (ffi-write-u8 sy 0 127)
+    (must! (fx= (mxdot! api arena (ffi-ptr-add arena 7) q sy 32) -1) "MX dot overlap out-act fwd")
+    (must! (fx= (mxdot! api (ffi-ptr-add arena 127) arena q sy 32) -1) "MX dot overlap out-act rev")
+    (must! (fx= (mxdot! api arena x (ffi-ptr-add arena 7) sy 32) -1) "MX dot overlap out-q fwd")
+    (must! (fx= (mxdot! api (ffi-ptr-add arena 15) x arena sy 32) -1) "MX dot overlap out-q rev")
+    (must! (fx= (mxdot! api arena x q (ffi-ptr-add arena 7) 32) -1) "MX dot overlap out-s fwd")
+    (must! (fx= (mxdot! api arena x q arena 32) -1) "MX dot overlap out-s rev")
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60)
+    (must! (fx= (nvdot! api arena (ffi-ptr-add arena 7) q sy macro 32) -1) "NV dot overlap out-act fwd")
+    (must! (fx= (nvdot! api (ffi-ptr-add arena 127) arena q sy macro 32) -1) "NV dot overlap out-act rev")
+    (must! (fx= (nvdot! api arena x (ffi-ptr-add arena 7) sy macro 32) -1) "NV dot overlap out-q fwd")
+    (must! (fx= (nvdot! api (ffi-ptr-add arena 15) x arena sy macro 32) -1) "NV dot overlap out-q rev")
+    (ffi-memset arena 60 512)
+    (must! (fx= (nvdot! api arena x q (ffi-ptr-add arena 7) macro 32) -1) "NV dot overlap out-s fwd")
+    (must! (fx= (nvdot! api (ffi-ptr-add arena 1) x q arena macro 32) -1) "NV dot overlap out-s rev")
+    (put32! arena 7 1065353216)
+    (must! (fx= (nvdot! api arena x q sy (ffi-ptr-add arena 7) 32) -1) "NV dot overlap out-macro fwd")
+    (put32! arena 0 1065353216)
+    (must! (fx= (nvdot! api (ffi-ptr-add arena 3) x q sy arena 32) -1) "NV dot overlap out-macro rev")
+    (ffi-write-u8 sy 0 127)
+    (must! (fx= (mxq! api arena (ffi-ptr-add arena 15) x 32) -1) "quant overlap q-s fwd")
+    (must! (fx= (mxq! api arena arena x 32) -1) "quant overlap q-s rev")
+    (must! (fx= (mxq! api arena sy (ffi-ptr-add arena 15) 32) -1) "quant overlap q-x fwd")
+    (must! (fx= (mxq! api (ffi-ptr-add arena 127) sy arena 32) -1) "quant overlap q-x rev")
+    (must! (fx= (mxq! api q arena arena 32) -1) "quant overlap s-x fwd")
+    (must! (fx= (mxq! api q (ffi-ptr-add arena 127) arena 32) -1) "quant overlap s-x rev")
+    (ffi-write-u8 sy 0 60)
+    (f32! macro 0 -1.0)
+    (must! (fx= (nvdq! api dst q sy macro 0) -1) "empty negative macro")
+    (f32! macro 0 (f64/ 1.0 0.0))
+    (must! (fx= (nvdq! api dst q sy macro 0) -1) "empty infinite macro")
+    (f32! macro 0 (f64/ 0.0 0.0))
+    (must! (fx= (nvdq! api dst q sy macro 0) -1) "empty NaN macro")
+    (f32! macro 0 0.0)
+    (must! (fx= (nvdq! api dst q sy macro 0) -1) "empty zero macro")
+    (f32! macro 0 -0.5)
+    (must! (fx= (nvdq! api dst q sy macro 32) -1) "negative macro")
+    (must! (fx= (nvdot! api out x q sy macro 32) -1) "dot negative macro")
+    (f32! macro 0 1.0)
+    (ffi-write-u8 sy 0 255) (fill32! dst 128 3735928559) (fill32! out 2 3735928559) (ffi-memset q 165 260)
+    (must! (fx= (mxdq! api dst q sy 32) -1) "MX reserved scale")
+    (check-untouched32! dst 128 3735928559 "MX reserved scale untouched")
+    (check-untouched8! q 260 165 "MX reserved scale q untouched")
+    (ffi-memset q 165 260) (fill32! out 2 3735928559)
+    (must! (fx= (mxdot! api out x q sy 32) -1) "MX dot reserved scale")
+    (check-untouched32! out 2 3735928559 "MX dot reserved untouched")
+    (check-untouched8! q 260 165 "MX dot reserved q untouched")
+    (ffi-write-u8 sy 0 127) (fill32! dst 128 3735928559) (fill32! out 2 3735928559) (ffi-memset q 165 260)
+    (must! (fx= (nvdq! api dst q sy macro 32) -1) "NV reserved scale")
+    (check-untouched32! dst 128 3735928559 "NV reserved scale untouched")
+    (check-untouched8! q 260 165 "NV reserved scale q untouched")
+    (ffi-memset q 165 260) (fill32! out 2 3735928559)
+    (must! (fx= (nvdot! api out x q sy macro 32) -1) "NV dot reserved scale")
+    (check-untouched32! out 2 3735928559 "NV dot reserved untouched")
+    (check-untouched8! q 260 165 "NV dot reserved q untouched")
+    (ffi-write-u8 sy 0 127) (ffi-write-u8 sy 1 255) (fill32! dst 128 3735928559) (fill32! out 2 3735928559) (ffi-memset q 165 260)
+    (must! (fx= (mxdq! api dst q sy 64) -1) "MX reserved scale block 1")
+    (check-untouched32! dst 128 3735928559 "MX reserved block1 untouched")
+    (check-untouched8! q 260 165 "MX reserved block1 q untouched")
+    (ffi-memset q 165 260) (fill32! out 2 3735928559)
+    (must! (fx= (mxdot! api out x q sy 64) -1) "MX dot reserved scale block 1")
+    (check-untouched32! out 2 3735928559 "MX dot reserved block1 untouched")
+    (check-untouched8! q 260 165 "MX dot reserved block1 q untouched")
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 127) (fill32! dst 128 3735928559) (fill32! out 2 3735928559) (ffi-memset q 165 260)
+    (must! (fx= (nvdq! api dst q sy macro 32) -1) "NV reserved scale block 1")
+    (check-untouched32! dst 128 3735928559 "NV reserved block1 untouched")
+    (check-untouched8! q 260 165 "NV reserved block1 q untouched")
+    (ffi-memset q 165 260) (fill32! out 2 3735928559)
+    (must! (fx= (nvdot! api out x q sy macro 32) -1) "NV dot reserved scale block 1")
+    (check-untouched32! out 2 3735928559 "NV dot reserved block1 untouched")
+    (check-untouched8! q 260 165 "NV dot reserved block1 q untouched")
+    (ffi-write-u8 sy 0 127) (ffi-write-u8 sy 1 127) (ffi-write-u8 sy 2 255) (fill32! dst 128 3735928559) (fill32! out 2 3735928559) (ffi-memset q 165 260)
+    (must! (fx= (mxdq! api dst q sy 96) -1) "MX reserved scale block 2")
+    (check-untouched32! dst 128 3735928559 "MX reserved block2 untouched")
+    (check-untouched8! q 260 165 "MX reserved block2 q untouched")
+    (ffi-memset q 165 260) (fill32! out 2 3735928559)
+    (must! (fx= (mxdot! api out x q sy 96) -1) "MX dot reserved scale block 2")
+    (check-untouched32! out 2 3735928559 "MX dot reserved block2 untouched")
+    (check-untouched8! q 260 165 "MX dot reserved block2 q untouched")
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60) (ffi-write-u8 sy 2 60) (ffi-write-u8 sy 3 60) (ffi-write-u8 sy 4 127) (fill32! dst 128 3735928559) (fill32! out 2 3735928559) (ffi-memset q 165 260)
+    (must! (fx= (nvdq! api dst q sy macro 80) -1) "NV reserved scale block 4")
+    (check-untouched32! dst 128 3735928559 "NV reserved block4 untouched")
+    (check-untouched8! q 260 165 "NV reserved block4 q untouched")
+    (ffi-memset q 165 260) (fill32! out 2 3735928559)
+    (must! (fx= (nvdot! api out x q sy macro 80) -1) "NV dot reserved scale block 4")
+    (check-untouched32! out 2 3735928559 "NV dot reserved block4 untouched")
+    (check-untouched8! q 260 165 "NV dot reserved block4 q untouched")
+    (must! (fx= (overlap! api 100 4 104 8) 0) "adjacent ranges")
+    (must! (fx= (overlap! api 104 8 100 4) 0) "reverse adjacent ranges")
+    (must! (fx= (overlap! api 100 5 104 8) 1) "partial overlap")
+    (must! (fx= (overlap! api 104 8 100 5) 1) "reverse overlap")
+    (must! (fx= (overlap! api 100 0 100 5) 0) "empty range")
+    (if (aarch64?) 0
+      (progn
+        (must! (fx= (overlap! api 18446744073709551612 8 100 1) 1) "unsigned wrap")
+        (must! (fx= (overlap! api 9223372036854775808 4 100 4) 0) "unsigned high bit")
+        (must! (fx= (overlap! api 0 4294967396 4294967346 100) 1) "over 2^32 overlap")
+        (must! (fx= (overlap! api 0 4294967296 4294967296 4) 0) "over 2^32 adjacent")
+        0))
+    (must! (fx= (overlap! api 100 128 228 128) 0) "multi-row adjacent")
+    (must! (fx= (overlap! api 228 128 100 128) 0) "multi-row reverse adjacent")
+    (must! (fx= (overlap! api 100 129 228 128) 1) "multi-row last element")
+    (must! (fx= (overlap! api 228 128 100 129) 1) "multi-row reverse last element")
+    (must! (fx= (overlap! api 18446744073709551612 0 100 5) 0) "empty wraparound")
+    (must! (fx= (overlap! api 100 5 18446744073709551612 0) 0) "empty wraparound reverse")
+    (must! (fx= (overlap! api 18446744073709551608 16 100 0) 1) "empty with real wrap fwd")
+    (must! (fx= (overlap! api 100 0 18446744073709551608 16) 1) "empty with real wrap rev")
+    (free-all! (list x q sy dst macro out arena))))
+
+;; Valid base succeeds, then every single-argument spoil from that base fails.
+(def- args! ((api Api)) -> i64 (!ffi !dyn !exec)
+  (args-base! api) (args-overlap! api) 0)
+
+;; NaNs and infinities are rejected atomically; finite tails set no bad flags.
+(def- specials! ((api Api)) -> i64 (!ffi !dyn)
+  (let ((x (buf 260)) (q (buf 80)) (sy (buf 4)) (dst (buf 1040)) (act (buf 260)) (out (buf 8)) (macro (buf 4)))
+    (let ((loop (lambda (self xs)
+                  (if (null xs) 0
+                    (progn
+                      (fill! x 0 65 0) (put32! x 0 2139095040)
+                      (put32! x 60 (car xs)) (put32! x 256 2143289999)
+                      (ffi-memset q 165 80) (ffi-memset sy 165 4)
+                      (must! (fx= (mxq! api q sy x 64) -1) "NaN quant accepted")
+                      (must! (and (fx= (ffi-read-u8 q 0) 165) (fx= (ffi-read-u8 sy 0) 165)) "NaN wrote output")
+                      (self self (cdr xs))))))) (loop loop (list 2143289345 4290847557 2139095041)))
+    (fill! x 0 64 0) (put32! x 252 4286578688)
+    (must! (fx= (mxq! api q sy x 64) -1) "Inf quant accepted")
+    (must! (fx= (ffi-read-u8 q 0) 165) "Inf wrote output")
+    (must! (f64> (worst-gap 0.0 (f64/ 0.0 0.0)) 1e30) "worst-gap NaN")
+    ;; Finite kernels must not raise invalid, divide by zero or overflow.
+    (fill! x 0 64 0) (fill! act 0 64 0) (ffi-write-u8 sy 0 127)
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 32) 0 (progn (ffi-write-u8 q i (fxand (fx* i 29) 255)) (self self (fx+ i 1))))))) (loop loop 0))
+    (f32! macro 0 1.0)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear")
+    (must! (fx= (mxdq! api dst q sy 32) 0) "finite dequant for flags")
+    (must! (fx= (mxdot! api out act q sy 32) 0) "finite dot for flags")
+    (must! (fx= (mxq! api q sy act 32) 0) "finite quant for flags")
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60)
+    (must! (fx= (nvdq! api dst q sy macro 32) 0) "finite NV dequant for flags")
+    (must! (fx= (nvdot! api out act q sy macro 32) 0) "finite NV dot for flags")
+    (must! (fx= (fxand (c-fetestexcept 63) 13) 0) "spurious invalid overflow divbyzero")
+    (free-all! (list x q sy dst act out macro))))
+
+;; Linux _SC_PAGESIZE selector; the actual page size is always queried at runtime.
+(def- SC-PAGESIZE () -> i64 30)
+;; Allocate an exact page-end region followed by an inaccessible page.
+(def- guarded ((n i64) (page i64)) -> (pair i64 i64) !ffi
+  (let ((p (c-mmap 0 (fx* page 2) 3 34 -1 0)))
+    (must! (and (not (= p -1)) (not (= p 0))) "mmap guard")
+    (must! (fx= (c-mprotect (ffi-ptr-add p page) page 0) 0) "mprotect guard")
+    (cons p (ffi-ptr-add p (fx- page n)))))
+;; Check dequant, dot and quant at inaccessible page boundaries.
+(def- guard! ((api Api) (n i64)) -> i64 (!ffi !dyn)
+  (let* ((page (c-sysconf (SC-PAGESIZE)))
+         (gx (guarded (fx* n 4) page)) (gq (guarded (fx/ n 2) page))
+         (gs (guarded (fx/ n 32) page)) (gy (guarded (fx* n 4) page))
+         (ga (guarded (fx* n 4) page))
+         (x (cdr gx)) (q (cdr gq)) (sy (cdr gs)) (y (cdr gy)) (act (cdr ga))
+         (out (buf 8)))
+    (must! (fx>= page 4096) "invalid page size")
+    (fill! x 0 n 0)
+    (let ((loop (lambda (self b)
+                  (if (fx>= b (fx/ n 32)) 0
+                    (progn (ffi-write-u8 sy b 127) (self self (fx+ b 1))))))) (loop loop 0))
+    (must! (fx= (mxq! api q sy x n) 0) "guard quant")
+    (check-quant! x q sy n 0)
+    (must! (fx= (mxdq! api y q sy n) 0) "guard dequant")
+    (check-mxdq! y q sy n 0)
+    (fill! act 0 n 0)
+    (must! (fx= (mxdot! api out act q sy n) 0) "guard dot")
+    (check-dot! (f64@ out 0) (dot-oracle act q sy 0.0 t n 0 0.0))
+    (let* ((maps (list (car gx) (car gq) (car gs) (car gy) (car ga)))
+           (loop (lambda (self ps)
+                   (if (null ps) 0
+                     (progn (must! (fx= (c-munmap (car ps) (fx* page 2)) 0) "munmap")
+                            (self self (cdr ps)))))))
+      (loop loop maps))
+    (free-all! (list out))))
+
+;; Wide f64 extremes: no f32 overflow, cancellation stays exact, wide matches oracle.
+(def- wide-f64! ((api Api)) -> i64 (!ffi !dyn)
+  (let* ((act (buf 512)) (q (buf 40)) (sy-mx (buf 4)) (sy-nv (buf 8)) (macro (buf 4)) (out (buf 8)))
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 40) 0 (progn (ffi-write-u8 q i 34) (self self (fx+ i 1))))))) (loop loop 0))
+    (ffi-write-u8 sy-mx 0 127) (ffi-write-u8 sy-mx 1 127) (ffi-write-u8 sy-mx 2 127) (ffi-write-u8 sy-mx 3 127)
+    (ffi-write-u8 sy-nv 0 56) (ffi-write-u8 sy-nv 1 56) (ffi-write-u8 sy-nv 2 56) (ffi-write-u8 sy-nv 3 56)
+    (f32! macro 0 1.0)
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 64) 0 (progn (f32! act i 1e38) (self self (fx+ i 1))))))) (loop loop 0))
+    (must! (fx= (mxdot! api out act q sy-mx 32) 0) "H1 MX 1e38 status")
+    (let ((got (f64@ out 0)) (want (dot-oracle act q sy-mx 0.0 t 32 0 0.0)))
+      (must! (f64= got got) "H1 MX 1e38 NaN")
+      (must! (f64< (absf got) 1e300) "H1 MX 1e38 overflowed")
+      (must! (f64< (f64/ (absf (f64- got want)) (f64+ (absf want) 1.0)) 1e-12) "H1 MX 1e38 parity") 0)
+    (must! (fx= (nvdot! api out act q sy-nv macro 32) 0) "H1 NV 1e38 status")
+    (let ((got (f64@ out 0)) (want (dot-oracle act q sy-nv (f32@ macro 0) nil 32 0 0.0)))
+      (must! (f64= got got) "H1 NV 1e38 NaN")
+      (must! (f64< (absf got) 1e300) "H1 NV 1e38 overflowed")
+      (must! (f64< (f64/ (absf (f64- got want)) (f64+ (absf want) 1.0)) 1e-12) "H1 NV 1e38 parity") 0)
+    (must! (fx= (mxdot! api out act q sy-mx 64) 0) "H1 MX 1e38 64 status")
+    (let ((got (f64@ out 0)) (want (dot-oracle act q sy-mx 0.0 t 64 0 0.0)))
+      (must! (f64< (absf got) 1e300) "H1 MX 1e38 64 overflowed")
+      (must! (f64< (f64/ (absf (f64- got want)) (f64+ (absf want) 1.0)) 1e-12) "H1 MX 1e38 64 parity") 0)
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 64) 0 (progn (f32! act i 0.0) (self self (fx+ i 1))))))) (loop loop 0))
+    (f32! act 0 1e8) (f32! act 1 -1e8) (f32! act 2 1.0)
+    (must! (fx= (mxdot! api out act q sy-mx 32) 0) "H1 MX cancel status")
+    (must! (f64= (f64@ out 0) 1.0) "H1 MX cancel exact")
+    (must! (f64= (f64@ out 0) (dot-oracle act q sy-mx 0.0 t 32 0 0.0)) "H1 MX cancel oracle")
+    (must! (fx= (nvdot! api out act q sy-nv macro 32) 0) "H1 NV cancel status")
+    (must! (f64= (f64@ out 0) 1.0) "H1 NV cancel exact")
+    (must! (f64= (f64@ out 0) (dot-oracle act q sy-nv (f32@ macro 0) nil 32 0 0.0)) "H1 NV cancel oracle")
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 64) 0 (progn (f32! act i 0.0) (self self (fx+ i 1))))))) (loop loop 0))
+    (f32! act 0 1e8) (f32! act 1 1.0) (f32! act 2 -1e8)
+    (must! (fx= (mxdot! api out act q sy-mx 32) 0) "H1 MX cancel2 status")
+    (must! (f64= (f64@ out 0) 1.0) "H1 MX cancel2 exact")
+    (must! (fx= (nvdot! api out act q sy-nv macro 32) 0) "H1 NV cancel2 status")
+    (must! (f64= (f64@ out 0) 1.0) "H1 NV cancel2 exact")
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 16) 0 (progn (f32! act i 1e38) (self self (fx+ i 1))))))) (loop loop 0))
+    (must! (fx= (mxdot! api out act q sy-mx 16) -1) "H1 MX 16 invalid sanity")
+    (must! (fx= (nvdot! api out act q sy-nv macro 16) 0) "H1 NV 16 status")
+    (let ((got (f64@ out 0)) (want (dot-oracle act q sy-nv (f32@ macro 0) nil 16 0 0.0)))
+      (must! (f64< (absf got) 1e300) "H1 NV 16 overflowed")
+      (must! (f64< (f64/ (absf (f64- got want)) (f64+ (absf want) 1.0)) 1e-12) "H1 NV 16 parity") 0)
+    ;; H1 honest bound: 2^100, -2^100, 1 cancellation stays within n * 2^-52 * S.
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 64) 0 (progn (f32! act i 0.0) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 40) 0 (progn (ffi-write-u8 q i 34) (self self (fx+ i 1))))))) (loop loop 0))
+    (f32! act 0 1267650600228229401496703205376.0) (f32! act 1 -1267650600228229401496703205376.0) (f32! act 8 1.0)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear H1 2^100")
+    (must! (fx= (mxdot! api out act q sy-mx 32) 0) "H1 MX 2^100 status")
+    (must! (fx= (fxand (c-fetestexcept 63) 13) 0) "H1 MX 2^100 flags")
+    (let* ((got (f64@ out 0)) (want (dot-oracle act q sy-mx 0.0 t 32 0 0.0)) (s (abs-dot-oracle act q sy-mx 0.0 t 32 0 0.0)))
+      (check-dot-bound! got want s 32 "H1 MX 2^100")
+      (must! (f64= want 1.0) "H1 MX 2^100 oracle") 0)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear H1 NV 2^100")
+    (must! (fx= (nvdot! api out act q sy-nv macro 32) 0) "H1 NV 2^100 status")
+    (must! (fx= (fxand (c-fetestexcept 63) 13) 0) "H1 NV 2^100 flags")
+    (let* ((got (f64@ out 0)) (want (dot-oracle act q sy-nv (f32@ macro 0) nil 32 0 0.0)) (s (abs-dot-oracle act q sy-nv (f32@ macro 0) nil 32 0 0.0)))
+      (check-dot-bound! got want s 32 "H1 NV 2^100")
+      (must! (f64= want 1.0) "H1 NV 2^100 oracle") 0)
+    ;; M1 top: 1e38 * 6 leaves f32 range at the top, both formats, relative to |want|.
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 40) 0 (progn (ffi-write-u8 q i 119) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 64) 0 (progn (f32! act i 1e38) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((want (dot-oracle act q sy-mx 0.0 t 32 0 0.0)))
+      (must! (fx= (c-feclearexcept 63) 0) "feclear M1 MX top")
+      (must! (fx= (mxdot! api out act q sy-mx 32) 0) "M1 MX top status")
+      (must! (fx= (fxand (c-fetestexcept 63) 13) 0) "M1 MX top flags")
+      (check-dot-rel! (f64@ out 0) want "M1 MX top") 0)
+    (let ((want (dot-oracle act q sy-nv (f32@ macro 0) nil 32 0 0.0)))
+      (must! (fx= (c-feclearexcept 63) 0) "feclear M1 NV top")
+      (must! (fx= (nvdot! api out act q sy-nv macro 32) 0) "M1 NV top status")
+      (must! (fx= (fxand (c-fetestexcept 63) 13) 0) "M1 NV top flags")
+      (check-dot-rel! (f64@ out 0) want "M1 NV top") 0)
+    ;; M1 bottom: 2^-149 * 0.5 leaves f32 range at the bottom, both formats.
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 40) 0 (progn (ffi-write-u8 q i 17) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 64) 0 (progn (f32! act i (f32-bits->f64 1)) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((want (dot-oracle act q sy-mx 0.0 t 32 0 0.0)))
+      (must! (fx= (c-feclearexcept 63) 0) "feclear M1 MX bottom")
+      (must! (fx= (mxdot! api out act q sy-mx 32) 0) "M1 MX bottom status")
+      (must! (fx= (fxand (c-fetestexcept 63) 13) 0) "M1 MX bottom flags")
+      (check-dot-rel! (f64@ out 0) want "M1 MX bottom") 0)
+    (let ((want (dot-oracle act q sy-nv (f32@ macro 0) nil 32 0 0.0)))
+      (must! (fx= (c-feclearexcept 63) 0) "feclear M1 NV bottom")
+      (must! (fx= (nvdot! api out act q sy-nv macro 32) 0) "M1 NV bottom status")
+      (must! (fx= (fxand (c-fetestexcept 63) 13) 0) "M1 NV bottom flags")
+      (check-dot-rel! (f64@ out 0) want "M1 NV bottom") 0)
+    ;; M1 reviewer scale cases: code 126 with FLT_MAX gives 448 * 3.4028235e38,
+    ;; code 1 with 2^-149 gives 2^-9 * 2^-149 = 2^-158; both leave f32 range.
+    (ffi-memset q 0 40) (ffi-write-u8 q 0 2)
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 16) 0 (progn (f32! act i 0.0) (self self (fx+ i 1))))))) (loop loop 0))
+    (f32! act 0 1.0) (ffi-write-u8 sy-nv 0 126) (ffi-write-u8 sy-nv 1 126) (put32! macro 0 2139095039)
+    (let ((want (dot-oracle act q sy-nv (f32@ macro 0) nil 16 0 0.0)))
+      (must! (f64< (f64/ (absf want) 1.524465e41) 1.000001) "M1 scale overflow magnitude")
+      (must! (f64> (f64/ (absf want) 1.524465e41) 0.999999) "M1 scale overflow magnitude low")
+      (must! (fx= (c-feclearexcept 63) 0) "feclear M1 scale overflow")
+      (must! (fx= (nvdot! api out act q sy-nv macro 16) 0) "M1 scale overflow status")
+      (must! (fx= (fxand (c-fetestexcept 63) 13) 0) "M1 scale overflow flags")
+      (check-dot-rel! (f64@ out 0) want "M1 scale overflow") 0)
+    (ffi-write-u8 sy-nv 0 1) (ffi-write-u8 sy-nv 1 1) (put32! macro 0 1)
+    (let ((want (dot-oracle act q sy-nv (f32@ macro 0) nil 16 0 0.0)))
+      (must! (not (f64= want 0.0)) "M1 scale underflow nonzero")
+      (must! (fx= (c-feclearexcept 63) 0) "feclear M1 scale underflow")
+      (must! (fx= (nvdot! api out act q sy-nv macro 16) 0) "M1 scale underflow status")
+      (must! (fx= (fxand (c-fetestexcept 63) 13) 0) "M1 scale underflow flags")
+      (check-dot-rel! (f64@ out 0) want "M1 scale underflow") 0)
+    ;; M1 vector second-block scales: vector path, second block only.
+    (ffi-memset q 0 40) (ffi-write-u8 q 8 2)
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 32) 0 (progn (f32! act i 0.0) (self self (fx+ i 1))))))) (loop loop 0))
+    (f32! act 16 1.0) (ffi-write-u8 sy-nv 0 56) (ffi-write-u8 sy-nv 1 126) (put32! macro 0 2139095039)
+    (let ((want (dot-oracle act q sy-nv (f32@ macro 0) nil 32 0 0.0)))
+      (must! (f64< (f64/ (absf want) 1.524465e41) 1.000001) "M1 vector scale1 overflow magnitude")
+      (must! (fx= (c-feclearexcept 63) 0) "feclear M1 vector overflow")
+      (must! (fx= (nvdot! api out act q sy-nv macro 32) 0) "M1 vector overflow status")
+      (must! (fx= (fxand (c-fetestexcept 63) 13) 0) "M1 vector overflow flags")
+      (check-dot-rel! (f64@ out 0) want "M1 vector overflow") 0)
+    (ffi-write-u8 sy-nv 0 56) (ffi-write-u8 sy-nv 1 1) (put32! macro 0 1)
+    (let ((want (dot-oracle act q sy-nv (f32@ macro 0) nil 32 0 0.0)))
+      (must! (not (f64= want 0.0)) "M1 vector scale1 underflow nonzero")
+      (must! (fx= (c-feclearexcept 63) 0) "feclear M1 vector underflow")
+      (must! (fx= (nvdot! api out act q sy-nv macro 32) 0) "M1 vector underflow status")
+      (must! (fx= (fxand (c-fetestexcept 63) 13) 0) "M1 vector underflow flags")
+      (check-dot-rel! (f64@ out 0) want "M1 vector underflow") 0)
+    (free-all! (list act q sy-mx sy-nv macro out))))
+
+;; Macro scale and reserved-code rejection, full coverage.
+(def- nan-macro! ((api Api)) -> i64 (!ffi !dyn)
+  (let ((dst (buf 512)) (q (buf 80)) (sy (buf 8)) (macro (buf 4)) (act (buf 512)) (out (buf 8)) (x (buf 512)))
+    (ffi-memset act 0 512) (ffi-memset q 34 80)
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60)
+    (f32! macro 0 1.0)
+    (let ((bad (lambda (self ms)
+                  (if (null ms) 0
+                    (progn
+                      (ffi-memset dst 165 512) (f64! out 0 7.0)
+                      (f32! macro 0 (car ms))
+                      (must! (fx= (nvdq! api dst q sy macro 32) -1) "NV NaN scale dq reject")
+                      (must! (fx= (ffi-read-u8 dst 0) 165) "NV NaN scale dq wrote")
+                      (must! (fx= (nvdot! api out act q sy macro 32) -1) "NV NaN scale dot reject")
+                      (must! (f64= (f64@ out 0) 7.0) "NV NaN scale dot wrote")
+                      (must! (fx= (nvdq! api dst q sy macro 0) -1) "NV NaN scale dq empty reject")
+                      (must! (fx= (nvdot! api out act q sy macro 0) -1) "NV NaN scale dot empty reject")
+                      (self self (cdr ms)))))))
+      (bad bad (list (f64/ 0.0 0.0) (f64/ 1.0 0.0) (f64/ -1.0 0.0) 0.0 -1.0 -0.5)))
+    (f32! macro 0 1.0)
+    (let ((codes (lambda (self cs)
+                  (if (null cs) 0
+                    (progn
+                      (ffi-write-u8 sy 0 (car cs))
+                      (ffi-memset dst 165 512)
+                      (must! (fx= (nvdq! api dst q sy macro 32) -1) "NV reserved code reject")
+                      (must! (fx= (ffi-read-u8 dst 0) 165) "NV reserved code wrote")
+                      (must! (fx= (nvdot! api out act q sy macro 32) -1) "NV dot reserved code reject")
+                      (self self (cdr cs)))))))
+      (codes codes (list 127 128 255)))
+    ;; Every NV scale code 129..254 must also reject in dequant and dot.
+    (let ((loop (lambda (self c)
+                  (if (fx>= c 255) 0
+                    (progn
+                      (ffi-write-u8 sy 0 c)
+                      (ffi-memset dst 165 512)
+                      (must! (fx= (nvdq! api dst q sy macro 32) -1) "NV 129..254 reject")
+                      (must! (fx= (ffi-read-u8 dst 0) 165) "NV 129..254 wrote")
+                      (must! (fx= (nvdot! api out act q sy macro 32) -1) "NV 129..254 dot reject")
+                      (self self (fx+ c 1))))))) (loop loop 129))
+    ;; Macro scale minus zero (bits 2147483648) must reject like zero.
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60) (f32! macro 0 1.0)
+    (put32! macro 0 2147483648) (ffi-memset dst 165 512) (f64! out 0 7.0)
+    (must! (fx= (nvdq! api dst q sy macro 32) -1) "macro minus zero dq reject")
+    (must! (fx= (ffi-read-u8 dst 0) 165) "macro minus zero dq wrote")
+    (must! (fx= (nvdot! api out act q sy macro 32) -1) "macro minus zero dot reject")
+    (must! (f64= (f64@ out 0) 7.0) "macro minus zero dot wrote")
+    (must! (fx= (nvdq! api dst q sy macro 0) -1) "macro minus zero dq empty")
+    (must! (fx= (nvdot! api out act q sy macro 0) -1) "macro minus zero dot empty")
+    (f32! macro 0 1.0)
+    (ffi-write-u8 sy 0 60)
+    (f32! macro 0 (f64/ 0.0 0.0))
+    (must! (fx= (c-feclearexcept 63) 0) "feclear NaN scale")
+    (must! (fx= (nvdq! api dst q sy macro 32) -1) "validate NaN macro")
+    (must! (fx= (c-fetestexcept 63) 0) "scale validation raised flags")
+    (free-all! (list dst q sy macro act out x)) 0))
+;; NaN activation propagation and H2 mixed traps.
+(def- nan-act! ((api Api)) -> i64 (!ffi !dyn !io !exec !fs-ro !try)
+  (let ((feok (fe-traps-ok? api)))
+    (if (or (aarch64?) (under-valgrind?)) 0 (must! (fx= feok 1) "native must support FE_INVALID traps"))
+    (let ((dst (buf 512)) (q (buf 80)) (sy (buf 8)) (macro (buf 4)) (act (buf 512)) (out (buf 8)) (x (buf 512)))
+      (ffi-memset act 0 512) (ffi-memset q 34 80)
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60)
+    (f32! macro 0 1.0)
+    (f32! macro 0 1.0)
+    (fill! act 0 32 0) (put32! act 0 2143289345)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear NaN act")
+    (must! (fx= (nvdot! api out act q sy macro 32) 0) "NaN act dot status")
+    (must! (not (f64= (f64@ out 0) (f64@ out 0))) "NaN act must propagate")
+    (must! (fx= (fxand (c-fetestexcept 63) 1) 0) "NaN act must not raise invalid")
+    (ffi-write-u8 sy 0 127)
+    (fill! act 0 32 0) (put32! act 0 2143289345)
+    (must! (fx= (mxdot! api out act q sy 32) 0) "NaN act MX dot status")
+    (must! (not (f64= (f64@ out 0) (f64@ out 0))) "NaN act MX must propagate")
+    ;; H2 mixed NaN, +Inf at lane 1, -Inf at lane 9, both formats, flags and traps.
+    (fill! act 0 32 0) (put32! act 0 2143289345) (put32! act 4 2139095040) (put32! act 36 4286578688)
+    (ffi-memset q 34 80) (ffi-write-u8 sy 0 127)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear H2 MX mixed")
+    (must! (fx= (mxdot! api out act q sy 32) 0) "H2 MX mixed status")
+    (must! (fx= (c-fetestexcept 63) 0) "H2 MX mixed flags")
+    (must! (not (f64= (f64@ out 0) (f64@ out 0))) "H2 MX mixed NaN")
+    (if (fx= feok 1)
+      (progn
+        (must! (fx= (c-feclearexcept 63) 0) "feclear H2 MX mixed trap")
+        (must! (fx>= (c-feenableexcept 1) 0) "H2 MX mixed trap enable")
+        (must! (fx= (mxdot! api out act q sy 32) 0) "H2 MX mixed trap status")
+        (must! (fx>= (c-fedisableexcept 1) 0) "H2 MX mixed trap disable")
+        (must! (not (f64= (f64@ out 0) (f64@ out 0))) "H2 MX mixed trap NaN"))
+      (print "[SKIP] H2 MX mixed trap enable unavailable"))
+    (ffi-write-u8 sy 0 56) (ffi-write-u8 sy 1 56) (f32! macro 0 1.0)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear H2 NV mixed")
+    (must! (fx= (nvdot! api out act q sy macro 32) 0) "H2 NV mixed status")
+    (must! (fx= (c-fetestexcept 63) 0) "H2 NV mixed flags")
+    (must! (not (f64= (f64@ out 0) (f64@ out 0))) "H2 NV mixed NaN")
+    (if (fx= feok 1)
+      (progn
+        (must! (fx= (c-feclearexcept 63) 0) "feclear H2 NV mixed trap")
+        (must! (fx>= (c-feenableexcept 1) 0) "H2 NV mixed trap enable")
+        (must! (fx= (nvdot! api out act q sy macro 32) 0) "H2 NV mixed trap status")
+        (must! (fx>= (c-fedisableexcept 1) 0) "H2 NV mixed trap disable")
+        (must! (not (f64= (f64@ out 0) (f64@ out 0))) "H2 NV mixed trap NaN"))
+      (print "[SKIP] H2 NV mixed trap enable unavailable"))
+    (free-all! (list dst q sy macro act out x)) 0)))
+;; Single/mixed Inf propagation and zero-scale NaN.
+(def- nan-inf! ((api Api)) -> i64 (!ffi !dyn !io !exec !fs-ro !try)
+  (let ((feok (fe-traps-ok? api)))
+    (if (or (aarch64?) (under-valgrind?)) 0 (must! (fx= feok 1) "native must support FE_INVALID traps"))
+    (let ((dst (buf 512)) (q (buf 80)) (sy (buf 8)) (macro (buf 4)) (act (buf 512)) (out (buf 8)) (x (buf 512)))
+      (ffi-memset act 0 512) (ffi-memset q 34 80)
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60)
+    (f32! macro 0 1.0)
+    ;; H2 single Inf gives Inf, not NaN; mixed opposite Infs give NaN; Inf*0 gives NaN.
+    (ffi-write-u8 sy 0 127)
+    (fill! act 0 32 0) (put32! act 4 2139095040)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear H2 MX single +Inf")
+    (must! (fx= (mxdot! api out act q sy 32) 0) "H2 MX single +Inf status")
+    (must! (fx= (c-fetestexcept 63) 0) "H2 MX single +Inf flags")
+    (must! (f64> (f64@ out 0) 1e308) "H2 MX single +Inf value")
+    (fill! act 0 32 0) (put32! act 4 4286578688)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear H2 MX single -Inf")
+    (must! (fx= (mxdot! api out act q sy 32) 0) "H2 MX single -Inf status")
+    (must! (fx= (c-fetestexcept 63) 0) "H2 MX single -Inf flags")
+    (must! (f64< (f64@ out 0) -1e308) "H2 MX single -Inf value")
+    (fill! act 0 32 0) (put32! act 4 2139095040) (put32! act 36 4286578688)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear H2 MX mixed Inf only")
+    (must! (fx= (mxdot! api out act q sy 32) 0) "H2 MX mixed Inf only status")
+    (must! (fx= (c-fetestexcept 63) 0) "H2 MX mixed Inf only flags")
+    (must! (not (f64= (f64@ out 0) (f64@ out 0))) "H2 MX mixed Inf only NaN")
+    (ffi-memset q 0 80)
+    (fill! act 0 32 0) (put32! act 0 2139095040)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear H2 MX Inf*0")
+    (must! (fx= (mxdot! api out act q sy 32) 0) "H2 MX Inf*0 status")
+    (must! (fx= (c-fetestexcept 63) 0) "H2 MX Inf*0 flags")
+    (must! (not (f64= (f64@ out 0) (f64@ out 0))) "H2 MX Inf*0 NaN")
+    (ffi-memset q 34 80) (ffi-write-u8 sy 0 56) (ffi-write-u8 sy 1 56)
+    (fill! act 0 32 0) (put32! act 4 2139095040)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear H2 NV single +Inf")
+    (must! (fx= (nvdot! api out act q sy macro 32) 0) "H2 NV single +Inf status")
+    (must! (fx= (c-fetestexcept 63) 0) "H2 NV single +Inf flags")
+    (must! (f64> (f64@ out 0) 1e308) "H2 NV single +Inf value")
+    (if (fx= feok 1)
+      (progn
+        (must! (fx= (c-feclearexcept 63) 0) "feclear H2 NV single +Inf trap")
+        (must! (fx>= (c-feenableexcept 1) 0) "H2 NV single +Inf trap enable")
+        (must! (fx= (nvdot! api out act q sy macro 32) 0) "H2 NV single +Inf trap status")
+        (must! (fx>= (c-fedisableexcept 1) 0) "H2 NV single +Inf trap disable")
+        (must! (f64> (f64@ out 0) 1e308) "H2 NV single +Inf trap value"))
+      (print "[SKIP] H2 NV single +Inf trap enable unavailable"))
+    (fill! act 0 32 0) (put32! act 4 4286578688)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear H2 NV single -Inf")
+    (must! (fx= (nvdot! api out act q sy macro 32) 0) "H2 NV single -Inf status")
+    (must! (fx= (c-fetestexcept 63) 0) "H2 NV single -Inf flags")
+    (must! (f64< (f64@ out 0) -1e308) "H2 NV single -Inf value")
+    (if (or (under-valgrind?) (aarch64?))
+      (print "[SKIP] inexact visibility probe under Valgrind or AArch64")
+      (progn
+        (must! (fx= (c-feclearexcept 63) 0) "feclear H2 NV single -Inf inexact probe")
+        (must! (fx= (c-feraiseexcept 32) 0) "feraise inexact")
+        (must! (not (fx= (c-fetestexcept 63) 0)) "inexact must be visible via FE_ALL_EXCEPT")
+        (must! (fx= (c-feclearexcept 63) 0) "feclear after inexact probe")))
+    (fill! act 0 32 0) (put32! act 4 2139095040) (put32! act 36 4286578688)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear H2 NV mixed Inf only")
+    (must! (fx= (nvdot! api out act q sy macro 32) 0) "H2 NV mixed Inf only status")
+    (must! (fx= (c-fetestexcept 63) 0) "H2 NV mixed Inf only flags")
+    (must! (not (f64= (f64@ out 0) (f64@ out 0))) "H2 NV mixed Inf only NaN")
+    ;; H2 required zero-scale case: n=16, q=0x22, scale 0, Inf gives NaN with no invalid.
+    (ffi-memset q 34 80) (ffi-write-u8 sy 0 0) (ffi-write-u8 sy 1 0) (f32! macro 0 1.0)
+    (fill! act 0 16 0) (put32! act 0 2139095040)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear H2 NV zero-scale")
+    (must! (fx= (nvdot! api out act q sy macro 16) 0) "H2 NV zero-scale status")
+    (must! (fx= (c-fetestexcept 63) 0) "H2 NV zero-scale flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "H2 NV zero-scale exact NaN")
+    (if (fx= feok 1)
+      (progn
+        (must! (fx= (c-feclearexcept 63) 0) "feclear H2 NV zero-scale trap")
+        (must! (fx>= (c-feenableexcept 1) 0) "H2 NV zero-scale trap enable")
+        (must! (fx= (nvdot! api out act q sy macro 16) 0) "H2 NV zero-scale trap status")
+        (must! (fx>= (c-fedisableexcept 1) 0) "H2 NV zero-scale trap disable")
+        (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "H2 NV zero-scale trap exact NaN"))
+      (print "[SKIP] H2 NV zero-scale trap enable unavailable"))
+    (free-all! (list dst q sy macro act out x)) 0)))
+;; Late-lane, sign, minus-zero and sNaN checks.
+(def- nan-lanes! ((api Api)) -> i64 (!ffi !dyn !io !exec !fs-ro !try)
+  (let ((feok (fe-traps-ok? api)))
+    (if (or (aarch64?) (under-valgrind?)) 0 (must! (fx= feok 1) "native must support FE_INVALID traps"))
+    (let ((dst (buf 512)) (q (buf 80)) (sy (buf 8)) (macro (buf 4)) (act (buf 512)) (out (buf 8)) (x (buf 512)))
+      (ffi-memset act 0 512) (ffi-memset q 34 80)
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60)
+    (f32! macro 0 1.0)
+    ;; M3 late lanes 16..31, later block, NV tail, signs, minus-zero and sNaN with exact bits.
+    (ffi-memset q 34 80) (ffi-write-u8 sy 0 127) (ffi-write-u8 sy 1 127) (ffi-write-u8 sy 2 127) (ffi-write-u8 sy 3 127)
+    (fill! act 0 64 0) (put32! act 4 2139095040) (put32! act 68 4286578688)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M3 MX lane17 mixed")
+    (must! (fx= (mxdot! api out act q sy 32) 0) "M3 MX lane17 status")
+    (must! (fx= (c-fetestexcept 63) 0) "M3 MX lane17 flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "M3 MX lane17 exact NaN")
+    (fill! act 0 64 0) (put32! act 68 2139095040) (put32! act 124 4286578688)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M3 MX lane31 mixed")
+    (must! (fx= (mxdot! api out act q sy 32) 0) "M3 MX lane31 status")
+    (must! (fx= (c-fetestexcept 63) 0) "M3 MX lane31 flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "M3 MX lane31 exact NaN")
+    (fill! act 0 64 0) (put32! act 4 2139095040) (put32! act 132 4286578688)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M3 MX block1 mixed")
+    (must! (fx= (mxdot! api out act q sy 64) 0) "M3 MX block1 status")
+    (must! (fx= (c-fetestexcept 63) 0) "M3 MX block1 flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "M3 MX block1 exact NaN")
+    (ffi-write-u8 sy 0 56) (ffi-write-u8 sy 1 56) (ffi-write-u8 sy 2 56) (f32! macro 0 1.0)
+    (fill! act 0 32 0) (put32! act 4 2139095040) (put32! act 68 4286578688)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M3 NV lane17 mixed")
+    (must! (fx= (nvdot! api out act q sy macro 32) 0) "M3 NV lane17 status")
+    (must! (fx= (c-fetestexcept 63) 0) "M3 NV lane17 flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "M3 NV lane17 exact NaN")
+    (fill! act 0 48 0) (put32! act 0 2139095040) (put32! act 160 4286578688)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M3 NV tail mixed")
+    (must! (fx= (nvdot! api out act q sy macro 48) 0) "M3 NV tail status")
+    (must! (fx= (c-fetestexcept 63) 0) "M3 NV tail flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "M3 NV tail exact NaN")
+    ;; Single late Inf exact signs keep single-product coverage.
+    (fill! act 0 32 0) (put32! act 68 2139095040)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M3 NV lane17 single")
+    (must! (fx= (nvdot! api out act q sy macro 32) 0) "M3 NV lane17 single status")
+    (must! (fx= (c-fetestexcept 63) 0) "M3 NV lane17 single flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 9218868437227405312) "M3 NV lane17 single exact +Inf")
+    (ffi-memset q 170 80) (ffi-write-u8 sy 0 127)
+    (fill! act 0 32 0) (put32! act 0 2139095040)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M3 MX neg weight")
+    (must! (fx= (mxdot! api out act q sy 32) 0) "M3 MX neg weight status")
+    (must! (fx= (c-fetestexcept 63) 0) "M3 MX neg weight flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 18442240474082181120) "M3 MX neg weight exact -Inf")
+    (ffi-write-u8 q 8 136)
+    (fill! act 0 32 0) (put32! act 68 2139095040)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M3 MX minus-zero")
+    (must! (fx= (mxdot! api out act q sy 32) 0) "M3 MX minus-zero status")
+    (must! (fx= (c-fetestexcept 63) 0) "M3 MX minus-zero flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "M3 MX minus-zero exact NaN")
+    (ffi-memset q 34 80)
+    (fill! act 0 32 0) (put32! act 0 2139095041)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M3 MX sNaN")
+    (must! (fx= (mxdot! api out act q sy 32) 0) "M3 MX sNaN status")
+    (must! (fx= (c-fetestexcept 63) 0) "M3 MX sNaN flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "M3 MX sNaN exact NaN")
+    (if (fx= feok 1)
+      (progn
+        (must! (fx= (c-feclearexcept 63) 0) "feclear M3 MX sNaN trap")
+        (must! (fx>= (c-feenableexcept 1) 0) "M3 MX sNaN trap enable")
+        (must! (fx= (mxdot! api out act q sy 32) 0) "M3 MX sNaN trap status")
+        (must! (fx>= (c-fedisableexcept 1) 0) "M3 MX sNaN trap disable")
+        (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "M3 MX sNaN trap exact NaN"))
+      (print "[SKIP] M3 MX sNaN trap enable unavailable"))
+    (ffi-write-u8 sy 0 56) (ffi-write-u8 sy 1 56) (f32! macro 0 1.0)
+    (fill! act 0 32 0) (put32! act 0 2139095041)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M3 NV sNaN")
+    (must! (fx= (nvdot! api out act q sy macro 32) 0) "M3 NV sNaN status")
+    (must! (fx= (c-fetestexcept 63) 0) "M3 NV sNaN flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "M3 NV sNaN exact NaN")
+    ;; Mixed boundary sNaN with +Inf: a scan missing sNaN would give +Inf, not NaN.
+    (ffi-memset q 34 80) (ffi-write-u8 sy 0 127)
+    (fill! act 0 32 0) (put32! act 0 2139095041) (put32! act 4 2139095040)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M3 MX sNaN mixed")
+    (must! (fx= (mxdot! api out act q sy 32) 0) "M3 MX sNaN mixed status")
+    (must! (fx= (c-fetestexcept 63) 0) "M3 MX sNaN mixed flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "M3 MX sNaN mixed exact NaN")
+    (ffi-write-u8 sy 0 56) (ffi-write-u8 sy 1 56) (f32! macro 0 1.0)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M3 NV sNaN mixed")
+    (must! (fx= (nvdot! api out act q sy macro 32) 0) "M3 NV sNaN mixed status")
+    (must! (fx= (c-fetestexcept 63) 0) "M3 NV sNaN mixed flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "M3 NV sNaN mixed exact NaN")
+    (free-all! (list dst q sy macro act out x)) 0)))
+;; Integer macro denormal and DAZ checks.
+(def- nan-denormal! ((api Api)) -> i64 (!ffi !dyn !io !exec !fs-ro !try)
+  (let ((dst (buf 512)) (q (buf 80)) (sy (buf 8)) (macro (buf 4)) (act (buf 512)) (out (buf 8)) (x (buf 512)))
+    (ffi-memset act 0 512) (ffi-memset q 34 80)
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60)
+    (f32! macro 0 1.0)
+    ;; M2 integer macro checks: 0x80000001 rejects without flags, 0x00000001 accepts.
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60) (fill! act 0 32 0) (ffi-memset q 34 80)
+    (put32! macro 0 2147483649)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M2 neg denormal")
+    (must! (fx= (nvdq! api dst q sy macro 32) -1) "M2 neg denormal dq reject")
+    (must! (fx= (c-fetestexcept 63) 0) "M2 neg denormal dq flags")
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M2 neg denormal dot")
+    (must! (fx= (nvdot! api out act q sy macro 32) -1) "M2 neg denormal dot reject")
+    (must! (fx= (c-fetestexcept 63) 0) "M2 neg denormal dot flags")
+    (must! (fx= (nvdq! api dst q sy macro 0) -1) "M2 neg denormal dq empty reject")
+    (must! (fx= (nvdot! api out act q sy macro 0) -1) "M2 neg denormal dot empty reject")
+    (put32! macro 0 1)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M2 min denormal")
+    (must! (fx= (nvdq! api dst q sy macro 32) 0) "M2 min denormal dq accept")
+    (must! (fx= (fxand (c-fetestexcept 63) 1) 0) "M2 min denormal dq invalid")
+    (check-nvdq! dst q sy (f32@ macro 0) 32 0)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear M2 min denormal dot")
+    (must! (fx= (nvdot! api out act q sy macro 32) 0) "M2 min denormal dot accept")
+    (must! (fx= (fxand (c-fetestexcept 63) 1) 0) "M2 min denormal dot invalid")
+    (check-dot! (f64@ out 0) (dot-oracle act q sy (f32@ macro 0) nil 32 0 0.0))
+    (must! (fx= (nvdq! api dst q sy macro 0) 0) "M2 min denormal dq empty accept")
+    (must! (fx= (nvdot! api out act q sy macro 0) 0) "M2 min denormal dot empty accept")
+    ;; M2 DAZ-on repeat: FP macro checks would flush 0x00000001 to zero and reject.
+    ;; MXCSR layout is x86-only; AArch64 skips with [SKIP].
+    (if (aarch64?)
+      (print "[SKIP] M2 MXCSR DAZ sections on AArch64")
+      (progn
+        (put32! macro 0 2147483649)
+        (with-daz! (lambda () -> i64
+                     (must! (fx= (c-feclearexcept 63) 0) "feclear M2 DAZ neg")
+                     (must! (fx= (nvdq! api dst q sy macro 32) -1) "M2 DAZ neg dq reject")
+                     (must! (fx= (nvdot! api out act q sy macro 32) -1) "M2 DAZ neg dot reject")
+                     (must! (fx= (c-fetestexcept 63) 0) "M2 DAZ neg flags")
+                     0))
+        (put32! macro 0 1)
+        (with-daz! (lambda () -> i64
+                     (must! (fx= (c-feclearexcept 63) 0) "feclear M2 DAZ min")
+                     (must! (fx= (nvdq! api dst q sy macro 32) 0) "M2 DAZ min dq accept")
+                     (must! (fx= (nvdot! api out act q sy macro 32) 0) "M2 DAZ min dot accept")
+                     (must! (fx= (fxand (c-fetestexcept 63) 1) 0) "M2 DAZ min invalid")
+                     0))
+        0))
+    (free-all! (list dst q sy macro act out x)) 0))
+;; Per-lane Inf/NaN scans and quant rejection.
+(def- nan-lane-sweep! ((api Api)) -> i64 (!ffi !dyn)
+  (let ((dst (buf 512)) (q (buf 80)) (sy (buf 8)) (macro (buf 4)) (act (buf 512)) (out (buf 8)) (x (buf 512)))
+    (ffi-memset act 0 512) (ffi-memset q 34 80)
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60)
+    (f32! macro 0 1.0)
+    ;; M3 each lane alone: one +Inf in exactly one of 16 lanes must give
+    ;; +Inf in MX and NV dots and reject quant; a 2 lane scan would miss.
+    (ffi-memset q 34 80) (ffi-write-u8 sy 0 127) (ffi-write-u8 sy 1 127)
+    (let ((loop (lambda (self j)
+                  (if (fx>= j 16) 0
+                    (progn
+                      (fill! act 0 32 0) (put32! act (fx* j 4) 2139095040)
+                      (must! (fx= (c-feclearexcept 63) 0) "feclear M3 lane MX Inf")
+                      (must! (fx= (mxdot! api out act q sy 32) 0) "M3 lane MX Inf status")
+                      (must! (fx= (c-fetestexcept 63) 0) "M3 lane MX Inf flags")
+                      (must! (u64= (f64->bits (f64@ out 0)) 9218868437227405312) "M3 lane MX Inf exact")
+                      (self self (fx+ j 1))))))) (loop loop 0))
+    (ffi-write-u8 sy 0 56) (ffi-write-u8 sy 1 56) (f32! macro 0 1.0)
+    (let ((loop (lambda (self j)
+                  (if (fx>= j 16) 0
+                    (progn
+                      (fill! act 0 32 0) (put32! act (fx* j 4) 2139095040)
+                      (must! (fx= (c-feclearexcept 63) 0) "feclear M3 lane NV Inf")
+                      (must! (fx= (nvdot! api out act q sy macro 32) 0) "M3 lane NV Inf status")
+                      (must! (fx= (c-fetestexcept 63) 0) "M3 lane NV Inf flags")
+                      (must! (u64= (f64->bits (f64@ out 0)) 9218868437227405312) "M3 lane NV Inf exact")
+                      (self self (fx+ j 1))))))) (loop loop 0))
+    ;; Each lane alone with NaN must give NaN in both dots.
+    (let ((loop (lambda (self j)
+                  (if (fx>= j 16) 0
+                    (progn
+                      (fill! act 0 32 0) (put32! act (fx* j 4) 2143289345)
+                      (must! (fx= (c-feclearexcept 63) 0) "feclear M3 lane MX NaN")
+                      (must! (fx= (mxdot! api out act q sy 32) 0) "M3 lane MX NaN status")
+                      (must! (fx= (c-fetestexcept 63) 0) "M3 lane MX NaN flags")
+                      (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "M3 lane MX NaN exact")
+                      (self self (fx+ j 1))))))) (loop loop 0))
+    (let ((loop (lambda (self j)
+                  (if (fx>= j 16) 0
+                    (progn
+                      (fill! act 0 32 0) (put32! act (fx* j 4) 2143289345)
+                      (must! (fx= (c-feclearexcept 63) 0) "feclear M3 lane NV NaN")
+                      (must! (fx= (nvdot! api out act q sy macro 32) 0) "M3 lane NV NaN status")
+                      (must! (fx= (c-fetestexcept 63) 0) "M3 lane NV NaN flags")
+                      (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "M3 lane NV NaN exact")
+                      (self self (fx+ j 1))))))) (loop loop 0))
+    ;; Each lane alone with Inf must reject quant.
+    (let ((loop (lambda (self j)
+                  (if (fx>= j 16) 0
+                    (progn
+                      (fill! x 0 32 0) (put32! x (fx* j 4) 2139095040)
+                      (must! (fx= (mxq! api q sy x 32) -1) "M3 lane quant Inf reject")
+                      (self self (fx+ j 1))))))) (loop loop 0))
+    (free-all! (list dst q sy macro act out x)) 0))
+;; Two-bad-lane quant, minus-zero and scale-one Inf.
+(def- nan-misc! ((api Api)) -> i64 (!ffi !dyn !io !exec !fs-ro !try)
+  (let ((dst (buf 512)) (q (buf 80)) (sy (buf 8)) (macro (buf 4)) (act (buf 512)) (out (buf 8)) (x (buf 512)))
+    (ffi-memset act 0 512) (ffi-memset q 34 80)
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60)
+    (f32! macro 0 1.0)
+    ;; Two bad lanes must reject quant: same half 8+9 and across halves 3+11.
+    (let* ((pairs (list (list 8 9 2139095040 2139095040)
+                        (list 8 9 2143289345 2143289345)
+                        (list 8 9 2139095040 2143289345)
+                        (list 3 11 2139095040 2139095040)
+                        (list 3 11 2143289345 2143289345)
+                        (list 3 11 2139095040 2143289345)))
+           (loop (lambda (self ps)
+                   (if (null ps) 0
+                     (let* ((pr (car ps)) (a (nth 0 pr)) (b (nth 1 pr))
+                            (ua (nth 2 pr)) (ub (nth 3 pr)))
+                       (let ((set (lambda (self2 i)
+                                      (if (fx>= i 32) 0
+                                        (progn (f32! x i 1.0)
+                                               (self2 self2 (fx+ i 1)))))))
+                         (set set 0))
+                       (put32! x (fx* a 4) ua) (put32! x (fx* b 4) ub)
+                       (ffi-memset q 165 16) (ffi-memset sy 165 1)
+                       (must! (fx= (mxq! api q sy x 32) -1) "two bad lanes quant reject")
+                       (must! (and (fx= (ffi-read-u8 q 0) 165)
+                                   (fx= (ffi-read-u8 sy 0) 165)) "two bad lanes wrote output")
+                       (self self (cdr ps)))))))
+      (loop loop pairs))
+    ;; Nibble minus zero 0x8 is honored: dequant bits are 2147483648 and
+    ;; Inf times minus zero gives NaN in NV (MX case already in H2).
+    (ffi-memset q 136 16) (ffi-write-u8 sy 0 127) (ffi-write-u8 sy 1 127)
+    (must! (fx= (mxdq! api dst q sy 32) 0) "minus zero MX dequant")
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 32) 0
+                    (progn (must! (= (ffi-read-u32 dst (fx* i 4)) 2147483648) "minus zero MX dequant bits") (self self (fx+ i 1))))))) (loop loop 0))
+    (ffi-write-u8 sy 0 56) (ffi-write-u8 sy 1 56) (f32! macro 0 1.0)
+    (must! (fx= (nvdq! api dst q sy macro 32) 0) "minus zero NV dequant")
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 32) 0
+                    (progn (must! (= (ffi-read-u32 dst (fx* i 4)) 2147483648) "minus zero NV dequant bits") (self self (fx+ i 1))))))) (loop loop 0))
+    (fill! act 0 32 0) (put32! act 0 2139095040)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear minus zero NV dot")
+    (must! (fx= (nvdot! api out act q sy macro 32) 0) "minus zero NV dot status")
+    (must! (fx= (c-fetestexcept 63) 0) "minus zero NV dot flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 9221120237041090560) "minus zero NV dot NaN")
+    ;; NV scale code 1 with Inf must give Inf, not zero scale NaN.
+    (ffi-memset q 34 16) (ffi-write-u8 sy 0 1) (ffi-write-u8 sy 1 1) (f32! macro 0 1.0)
+    (fill! act 0 16 0) (put32! act 0 2139095040)
+    (must! (fx= (c-feclearexcept 63) 0) "feclear NV scale1 Inf")
+    (must! (fx= (nvdot! api out act q sy macro 16) 0) "NV scale1 Inf status")
+    (must! (fx= (c-fetestexcept 63) 0) "NV scale1 Inf flags")
+    (must! (u64= (f64->bits (f64@ out 0)) 9218868437227405312) "NV scale1 Inf exact")
+    ;; An all -0.0 block has a zero peak, so the scale is code 0 and every
+    ;; packed byte is 0x88 rather than 0x00. DAZ must not change that, because
+    ;; the quantizer substitutes scale one instead of dividing by a subnormal.
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 32) 0 (progn (put32! x (fx* i 4) 2147483648) (self self (fx+ i 1))))))) (loop loop 0))
+    (ffi-memset q 165 16) (ffi-memset sy 165 1)
+    (must! (fx= (mxq! api q sy x 32) 0) "all -0.0 quant")
+    (must! (fx= (ffi-read-u8 sy 0) 0) "all -0.0 scale code")
+    (check-untouched8! q 16 136 "all -0.0 packs as 0x88")
+    (check-quant! x q sy 32 0)
+    (if (aarch64?)
+      (print "[SKIP] DAZ all -0.0 section on AArch64")
+      (progn
+        (ffi-memset q 165 16) (ffi-memset sy 165 1)
+        (with-daz! (lambda () -> i64
+                     (must! (fx= (c-feclearexcept 63) 0) "feclear DAZ all -0.0")
+                     (must! (fx= (mxq! api q sy x 32) 0) "DAZ all -0.0 quant")
+                     (must! (fx= (fxand (c-fetestexcept 63) 1) 0) "DAZ all -0.0 invalid")
+                     0))
+        (must! (fx= (ffi-read-u8 sy 0) 0) "DAZ all -0.0 scale code")
+        (check-untouched8! q 16 136 "DAZ all -0.0 packs as 0x88") 0))
+    ;; Zeros under DAZ still give nibble 0 without FE_INVALID (x86-only MXCSR).
+    (fill! x 0 32 1) (ffi-memset q 165 16) (ffi-memset sy 165 1)
+    (if (aarch64?)
+      (print "[SKIP] DAZ zeros section on AArch64")
+      (progn
+        (with-daz! (lambda () -> i64
+                     (must! (fx= (c-feclearexcept 63) 0) "feclear DAZ zeros")
+                     (must! (fx= (mxq! api q sy x 32) 0) "DAZ zeros quant")
+                     (must! (fx= (fxand (c-fetestexcept 63) 1) 0) "DAZ zeros invalid")
+                     0))
+        (check-quant! x q sy 32 0)))
+    (free-all! (list dst q sy macro act out x)) 0))
+;; NaN-scale rejection contract: same wide and scalar, even for n = 0.
+(def- nan-scales! ((api Api)) -> i64 (!ffi !dyn !io !exec !fs-ro !try)
+  (nan-macro! api) (nan-act! api) (nan-inf! api) (nan-lanes! api)
+  (nan-denormal! api) (nan-lane-sweep! api) (nan-misc! api) 0)
+
+;; One NVFP4 tail at n elements with distinct per-block scales.
+(def- nv-tail-one! ((api Api) (n i64)) -> i64 (!ffi !dyn)
+  (let* ((act (buf (fx* n 4))) (q (buf (fx/ n 2))) (sy (buf (fx/ n 16))) (dst (buf (fx* n 4))) (macro (buf 4)) (out (buf 8)))
+    (fill! act 0 n 0)
+    (let ((loop (lambda (self i)
+                  (if (fx>= i (fx/ n 2)) 0 (progn (ffi-write-u8 q i (fxand (fx* (fx+ (fx* i 3) 1) 37) 255)) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((loop (lambda (self b)
+                  (if (fx>= b (fx/ n 16)) 0 (progn (ffi-write-u8 sy b (fxmod (fx* (fx+ b 1) 29) 127)) (self self (fx+ b 1))))))) (loop loop 0))
+    (f32! macro 0 1.0)
+    (must! (fx= (nvdq! api dst q sy macro n) 0) "NV tail dequant status")
+    (check-nvdq! dst q sy (f32@ macro 0) n 0)
+    (must! (fx= (nvdot! api out act q sy macro n) 0) "NV tail dot status")
+    (check-dot! (f64@ out 0) (dot-oracle act q sy (f32@ macro 0) nil n 0 0.0))
+    (f32! macro 0 2.5)
+    (must! (fx= (nvdq! api dst q sy macro n) 0) "NV tail dequant macro2 status")
+    (check-nvdq! dst q sy (f32@ macro 0) n 0)
+    (must! (fx= (nvdot! api out act q sy macro n) 0) "NV tail dot macro2 status")
+    (check-dot! (f64@ out 0) (dot-oracle act q sy (f32@ macro 0) nil n 0 0.0))
+    (free-all! (list act q sy dst macro out))))
+
+;; NVFP4 tails at 48 and 80 with varying scales.
+(def- nv-tails! ((api Api)) -> i64 (!ffi !dyn)
+  (nv-tail-one! api 48) (nv-tail-one! api 80) 0)
+
+;; NVFP4 dequant and dot at inaccessible page boundaries.
+(def- nv-guard! ((api Api) (n i64)) -> i64 (!ffi !dyn)
+  (let* ((page (c-sysconf (SC-PAGESIZE)))
+         (ga (guarded (fx* n 4) page)) (gq (guarded (fx/ n 2) page))
+         (gs (guarded (fx/ n 16) page)) (gy (guarded (fx* n 4) page))
+         (gm (guarded 4 page)) (go (guarded 8 page))
+         (act (cdr ga)) (q (cdr gq)) (sy (cdr gs)) (dst (cdr gy)) (macro (cdr gm)) (out (cdr go)))
+    (must! (fx>= page 4096) "invalid page size")
+    (fill! act 0 n 0)
+    (let ((loop (lambda (self i)
+                  (if (fx>= i (fx/ n 2)) 0 (progn (ffi-write-u8 q i (fxand (fx* (fx+ i 1) 29) 255)) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((loop (lambda (self b)
+                  (if (fx>= b (fx/ n 16)) 0 (progn (ffi-write-u8 sy b (fxmod (fx* (fx+ b 1) 29) 127)) (self self (fx+ b 1))))))) (loop loop 0))
+    (f32! macro 0 1.0)
+    (must! (fx= (nvdq! api dst q sy macro n) 0) "guard NV dequant")
+    (check-nvdq! dst q sy (f32@ macro 0) n 0)
+    (must! (fx= (nvdot! api out act q sy macro n) 0) "guard NV dot")
+    (check-dot! (f64@ out 0) (dot-oracle act q sy (f32@ macro 0) nil n 0 0.0))
+    (let* ((maps (list (car ga) (car gq) (car gs) (car gy) (car gm) (car go)))
+           (loop (lambda (self ps)
+                   (if (null ps) 0
+                     (progn (must! (fx= (c-munmap (car ps) (fx* page 2)) 0) "munmap")
+                            (self self (cdr ps)))))))
+      (loop loop maps))
+    0))
+
+;; Far-apart bound witnesses: overlap is 0, so only n bounds can reject.
+;; Negative 2^62 wraps byte lengths to 0; just-over-cap dots exit via NaN.
+;; Far mapping is 6.5 GiB with MAP_NORESERVE; a refused mmap skips the over-cap
+;; far cases instead of failing, so tight ulimit -v exits 0 with [SKIP].
+(def- bound-witness! ((api Api)) -> i64 (!ffi !io !dyn !exec)
+  ;; Quant negative witness uses synthetic far addresses (never dereferenced):
+  ;; q at 2^63, bags at 100 give overlap 0 with x length 0, so only n < 0 rejects.
+  ;; Synthetic, so it runs even when the far mmap is refused.
+  (if (aarch64?)
+    (must! (fx= (overlap! api 100 16 1099511627776 16) 0) "far quant overlap TBI")
+    (must! (fx= (overlap! api 100 432345564227567616 9223372036854775808 6917529027641081856) 0) "far quant overlap"))
+  (must! (fx= (mxq-u64! api 9223372036854775808 100 100 13835058055282163712) -1) "far quant negative")
+  (let ((base (c-mmap 0 6979321856 3 16418 -1 0)))
+    (if (or (= base -1) (= base 18446744073709551615) (= base 0))
+      (progn (print "[SKIP] far mmap refused, over-cap far-mmap cases skipped") 0)
+      (let* ((out (ffi-ptr-add base 0))
+             (q (ffi-ptr-add base 4096))
+             (macro (ffi-ptr-add base 1073741824))
+             (act (ffi-ptr-add base 2147483648))
+             (sy (ffi-ptr-add base 1610612736)))
+      (ffi-memset q 34 64)
+      (ffi-write-u8 sy 0 127) (ffi-write-u8 sy 1 127)
+      (f32! macro 0 1.0)
+      (let ((loop (lambda (self i)
+                    (if (fx>= i 64) 0
+                      (progn (f32! act i 1.0) (self self (fx+ i 1)))))))
+        (loop loop 0))
+      (must! (fx= (mxdot! api out act q sy 32) 0) "far MX dot control")
+      (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60)
+      (must! (fx= (nvdot! api out act q sy macro 32) 0) "far NV dot control")
+      (ffi-memset q 34 64) (ffi-write-u8 sy 0 127) (f32! macro 0 1.0)
+      (must! (fx= (overlap! api out 8 act 0) 0) "far empty overlap")
+      (ffi-memset sy 127 33554433) (ffi-memset q 34 64)
+      (ffi-memset act 0 64) (put32! act 0 2143289345)
+      (must! (fx= (overlap! api out 8 act 4294967424) 0) "far MX dot overlap act")
+      (must! (fx= (overlap! api out 8 q 536870928) 0) "far MX dot overlap q")
+      (must! (fx= (overlap! api out 8 sy 33554433) 0) "far MX dot overlap s")
+      (must! (fx= (mxdot! api out act q sy 1073741856) -1) "far MX dot over cap")
+      (ffi-memset sy 60 67108865) (ffi-memset q 34 64)
+      (ffi-memset act 0 64) (put32! act 0 2143289345)
+      (must! (fx= (overlap! api out 8 act 4294967360) 0) "far NV dot overlap act")
+      (must! (fx= (overlap! api out 8 q 536870920) 0) "far NV dot overlap q")
+      (must! (fx= (overlap! api out 8 sy 67108865) 0) "far NV dot overlap s")
+      (must! (fx= (overlap! api out 8 macro 4) 0) "far NV dot overlap macro")
+      (must! (fx= (nvdot! api out act q sy macro 1073741840) -1) "far NV dot over cap")
+      (must! (fx= (c-munmap base 6979321856) 0) "far munmap") 0))))
+
+;; One forked negative bound probe: child calls export which with n (u64 bit pattern),
+;; exiting 0 only on -1; parent fails unless the child cleanly reported -1.
+;; Non-canonical q/s (0x8000000000000000) crash any mutant that dereferences them.
+(def- bound-neg-one! ((api Api) (which i64) (n int) (label str)) -> i64 !ffi
+  (let* ((dst (buf 128)) (out (buf 8)) (act (buf 128)) (macro (buf 4))
+         (sb (buf 16)) (xb (buf 32)) (st (buf 4)) (rl (buf 16)))
+    (f32! macro 0 1.0)
+    (ffi-write-i64 rl 0 0) (ffi-write-i64 rl 8 0)
+    (let ((pid (c-fork)))
+      (cond
+        ((fx< pid 0) (progn (free-all! (list dst out act macro sb xb st rl)) (must! nil (cat "fork failed " label)) 0))
+        ((fx= pid 0)
+         (progn
+           (must! (fx= (c-prctl 4 0 0 0 0) 0) "prctl dumpable off")
+           (must! (fx= (c-setrlimit 4 rl) 0) "setrlimit core zero")
+           (let ((rc (cond
+                        ((fx= which 0) (mxdq-qs-u64! api dst 9223372036854775808 9223372036854775808 n))
+                        ((fx= which 1) (nvdq-qs-u64! api dst 9223372036854775808 9223372036854775808 macro n))
+                        ((fx= which 2) (mxdot-qs-u64! api out act 9223372036854775808 9223372036854775808 n))
+                        ((fx= which 3) (nvdot-qs-u64! api out act 9223372036854775808 9223372036854775808 macro n))
+                        (t (mxq-u64! api 9223372036854775808 sb (ffi-ptr-add xb 16) n)))))
+             (free-all! (list dst out act macro sb xb st rl))
+             (if (fx= rc -1) (progn (c-exit 0) 0) (progn (c-exit 1) 0)))))
+        (t
+         (let* ((got (wait-eintr! pid st)) (status (ffi-read-i32 st 0))
+                (exited (fx= (fxand status 127) 0)) (code (fxand (fxshr status 8) 255)))
+           (free-all! (list dst out act macro sb xb st rl))
+           (must! (and (fx= got pid) exited (fx= code 0)) (cat "bound neg must reject " label))
+           0))))))
+;; Negative bound probes on every export at n = -2^62 and -2^63 (u64 bit patterns).
+(def- bound-neg-w! ((api Api) (ns (list int)) (names (list str)) (nlabels (list str)) (ni i64) (w i64)) -> i64 (!ffi !dyn)
+  (if (fx>= w 5) 0
+    (progn
+      (bound-neg-one! api w (nth ni ns) (cat (nth w names) " " (nth ni nlabels)))
+      (bound-neg-w! api ns names nlabels ni (fx+ w 1)))))
+(def- bound-neg-ni! ((api Api) (ns (list int)) (names (list str)) (nlabels (list str)) (ni i64)) -> i64 (!ffi !dyn)
+  (if (fx>= ni 2) 0
+    (progn
+      (bound-neg-w! api ns names nlabels ni 0)
+      (bound-neg-ni! api ns names nlabels (fx+ ni 1)))))
+(def- bound-neg! ((api Api)) -> i64 (!ffi !dyn)
+  (bound-neg-ni! api (list 13835058055282163712 9223372036854775808)
+    (list "MX dq" "NV dq" "MX dot" "NV dot" "quant") (list "-2^62" "-2^63") 0))
+;; One forked over-cap probe: child calls export which with first aligned n above 2^30
+;; at disjoint synthetic addresses, exiting 0 only on -1; unmapped addresses crash mutants.
+(def- bound-cap-one! ((api Api) (which i64) (n i64) (label str)) -> i64 !ffi
+  (let* ((st (buf 4)) (rl (buf 16)))
+    (ffi-write-i64 rl 0 0) (ffi-write-i64 rl 8 0)
+    (let ((pid (c-fork)))
+      (cond
+        ((fx< pid 0) (progn (free-all! (list st rl)) (must! nil (cat "fork failed " label)) 0))
+        ((fx= pid 0)
+         (progn
+           (must! (fx= (c-prctl 4 0 0 0 0) 0) "prctl dumpable off")
+           (must! (fx= (c-setrlimit 4 rl) 0) "setrlimit core zero")
+           (let ((rc (cond
+                        ((fx= which 0) (mxdq! api 1099511627776 2199023255552 3298534883328 n))
+                        ((fx= which 1) (nvdq! api 1099511627776 2199023255552 3298534883328 4398046511104 n))
+                        ((fx= which 2) (mxdot! api 1099511627776 2199023255552 3298534883328 4398046511104 n))
+                        ((fx= which 3) (nvdot! api 1099511627776 2199023255552 3298534883328 4398046511104 5497558138880 n))
+                        (t (mxq! api 2199023255552 3298534883328 1099511627776 n)))))
+             (free-all! (list st rl))
+             (if (fx= rc -1) (progn (c-exit 0) 0) (progn (c-exit 1) 0)))))
+        (t
+         (let* ((got (wait-eintr! pid st)) (status (ffi-read-i32 st 0))
+                (exited (fx= (fxand status 127) 0)) (code (fxand (fxshr status 8) 255)))
+           (free-all! (list st rl))
+         (must! (and (fx= got pid) exited (fx= code 0)) (cat "bound cap must reject " label))
+         0))))))
+;; SA_SIGINFO handler for the cap probe: exit 42 only when the fault lands
+;; exactly on a 1 TiB probe base, else 99. Async-signal-safe by the same
+;; argument as the guard handler below: one load, compares, then _exit.
+(def- cap-segv-handler ((sig i64) (info int) (ctx int)) -> i64 !ffi
+  (let ((addr (ffi-read-i64 info 16)))
+    (if (or (= addr 1099511627776) (= addr 2199023255552) (= addr 3298534883328)
+            (= addr 4398046511104) (= addr 5497558138880))
+      (progn (c-exit 42) 0)
+      (progn (c-exit 99) 0))))
+;; One export at the disjoint 1 TiB bases the reject probe uses. The extents
+;; at n = 2^30 are at most 4 GiB, so no two ranges come close, and overlap
+;; cannot be the reason a call refuses.
+(def- cap-call! ((api Api) (which i64) (n i64)) -> i64 !ffi
+  (cond
+    ((fx= which 0) (mxdq! api 1099511627776 2199023255552 3298534883328 n))
+    ((fx= which 1) (nvdq! api 1099511627776 2199023255552 3298534883328 4398046511104 n))
+    ((fx= which 2) (mxdot! api 1099511627776 2199023255552 3298534883328 4398046511104 n))
+    ((fx= which 3) (nvdot! api 1099511627776 2199023255552 3298534883328 4398046511104 5497558138880 n))
+    (t (mxq! api 2199023255552 3298534883328 1099511627776 n))))
+;; Accepting n = 2^30 means getting past every check and dereferencing an
+;; operand, which faults at once on the PROT_NONE bases the child reserves. That is the whole
+;; proof, so it needs no gigabyte fixture and it runs in milliseconds. The
+;; n = 512 cases carry the non-zero semantics a fault cannot show. A cap set
+;; any lower returns -1 instead and the parent fails the probe.
+(def- bound-accept-one! ((api Api) (which i64) (label str)) -> i64 (!ffi !dyn)
+  (let* ((st (buf 4)) (rl (buf 16)) (act (buf 152)))
+    (ffi-write-i64 rl 0 0) (ffi-write-i64 rl 8 0) (ffi-memset act 0 152)
+    (let ((pid (c-fork)))
+      (cond
+        ((fx< pid 0) (progn (free-all! (list st rl act)) (must! nil (cat "fork failed " label)) 0))
+        ((fx= pid 0)
+         (progn
+           (must! (fx= (c-prctl 4 0 0 0 0) 0) "prctl dumpable off")
+           (must! (fx= (c-setrlimit 4 rl) 0) "setrlimit core zero")
+           (ffi-write-i64 act 0 (ffi-callback cap-segv-handler ((sig i32) (info c-ptr) (ctx c-ptr)) -> void))
+           (ffi-write-i32 act 136 4)
+           (must! (fx= (c-sigaction 11 act 0) 0) "sigaction SIGSEGV cap probe")
+           ;; Reserve each base PROT_NONE without replacing anything, so the
+           ;; fault does not depend on what the host happens to have mapped.
+           (let ((loop (lambda (self bs)
+                         (if (null bs) 0
+                           (progn
+                             (must! (= (c-mmap (car bs) 4096 0 1048610 -1 0) (car bs)) "cap probe PROT_NONE base")
+                             (self self (cdr bs)))))))
+             (loop loop (list 1099511627776 2199023255552 3298534883328 4398046511104 5497558138880)))
+           (let ((rc (cap-call! api which 1073741824)))
+             (free-all! (list st rl act))
+             (progn (c-exit (if (fx= rc -1) 1 2)) 0))))
+        (t
+         (let* ((got (wait-eintr! pid st)) (status (ffi-read-i32 st 0))
+                (exited (fx= (fxand status 127) 0)) (code (fxand (fxshr status 8) 255)))
+           (free-all! (list st rl act))
+           (must! (and (fx= got pid) exited (fx= code 42))
+                  (cat "2^30 must be accepted and fault on a probe base " label " exit=" (str code)))
+           0))))))
+;; Each export accepts 2^30, then refuses 2^30+1 and the first aligned size
+;; past the cap. Together those bracket the cap exactly for aligned n.
+(def- bound-cap-w! ((api Api) (names (list str)) (w i64) (accept bool)) -> i64 (!ffi !dyn)
+  (if (fx>= w 5) 0
+    (progn
+      (if accept (bound-accept-one! api w (nth w names)) 0)
+      (bound-cap-one! api w 1073741825 (cat (nth w names) " 2^30+1"))
+      (let ((n (if (or (fx= w 1) (fx= w 3)) 1073741840 1073741856)))
+        (bound-cap-one! api w n (cat (nth w names) " " (str n))))
+      (bound-cap-w! api names (fx+ w 1) accept))))
+(def- bound-cap! ((api Api)) -> i64 (!ffi !dyn !io !exec !fs-ro !try)
+  (if (under-valgrind?)
+    (progn (print "[SKIP] 2^30 accept fault probes under Valgrind (intentional SIGSEGV)")
+           (bound-cap-w! api (list "MX dq" "NV dq" "MX dot" "NV dot" "quant") 0 nil))
+    (bound-cap-w! api (list "MX dq" "NV dq" "MX dot" "NV dot" "quant") 0 t)))
+
+;; All 16 E2M1 nibbles 0x0..0xF through MX and NV dequant (dot oracle sweeps elsewhere).
+(def- nibbles! ((api Api)) -> i64 (!ffi !dyn)
+  (let* ((dst (buf 128)) (q (buf 16)) (sy-mx (buf 1)) (sy-nv (buf 2)) (macro (buf 4)) (out (buf 8)) (act (buf 128)))
+    (let ((loop (lambda (self nib)
+                  (if (fx>= nib 16) 0
+                    (progn
+                      (let ((b (fxor (fx* nib 17) (fx* nib 17))))
+                        (ffi-write-u8 q 0 (fxor nib nib))
+                        (let ((loop2 (lambda (self2 i)
+                                       (if (fx>= i 16) 0 (progn (ffi-write-u8 q i (fxor nib (fx* nib 16))) (self2 self2 (fx+ i 1))))))) (loop2 loop2 0)))
+                      (ffi-write-u8 q 0 nib)
+                      (ffi-write-u8 sy-mx 0 127)
+                      (must! (fx= (mxdq! api dst q sy-mx 32) 0) "nibble MX dequant status")
+                      (check-mxdq! dst q sy-mx 32 0)
+                      (ffi-write-u8 sy-nv 0 56) (ffi-write-u8 sy-nv 1 56) (f32! macro 0 1.0)
+                      (must! (fx= (nvdq! api dst q sy-nv macro 32) 0) "nibble NV dequant status")
+                      (check-nvdq! dst q sy-nv (f32@ macro 0) 32 0)
+                      (self self (fx+ nib 1))))))) (loop loop 0))
+    (free-all! (list dst q sy-mx sy-nv macro out act))))
+
+;; Dual-end PROT_NONE buffers: body between two guard pages, both sides exercised.
+(def- dual-mem ((page i64) (body i64)) -> i64 !ffi
+  (let ((p (c-mmap 0 (fx+ body (fx* 2 page)) 3 34 -1 0)))
+    (must! (and (not (= p -1)) (not (= p 18446744073709551615)) (not (= p 0))) "dual mmap MAP_FAILED")
+    (must! (fx= (c-mprotect p page 0) 0) "dual mprotect head")
+    (must! (fx= (c-mprotect (fx+ p (fx+ page body)) page 0) 0) "dual mprotect tail")
+    (fx+ p page)))
+;; All five exports on dual-end buffers placed at one side. Quant writes the
+;; packed and MX scale buffers that dequant and the MX dot then read, and the
+;; NV pair reuses the same mappings with its own scale extent, macro and out.
+(def- dual-guard-side! ((api Api) (n i64) (x i64) (q i64) (smx i64) (snv i64) (y i64) (macro i64) (out i64) (side str)) -> i64 (!ffi !dyn)
+  (fill! x 0 n 0)
+  (ffi-memset q 165 (fx/ n 2)) (ffi-memset smx 165 (fx/ n 32))
+  (must! (fx= (mxq! api q smx x n) 0) (cat "dual guard quant " side))
+  (check-quant! x q smx n 0)
+  (fill-nan! y (fx* n 4))
+  (must! (fx= (mxdq! api y q smx n) 0) (cat "dual guard MX dequant " side))
+  (check-mxdq! y q smx n 0)
+  (f64! out 0 7.0)
+  (must! (fx= (mxdot! api out x q smx n) 0) (cat "dual guard MX dot " side))
+  (check-dot-bound! (f64@ out 0) (dot-oracle x q smx 0.0 t n 0 0.0)
+    (abs-dot-oracle x q smx 0.0 t n 0 0.0) n (cat "dual MX dot " side))
+  (let ((loop (lambda (self i)
+                (if (fx>= i (fx/ n 2)) 0
+                  (progn (ffi-write-u8 q i (fxand (fx+ (fx* i 37) 35) 255)) (self self (fx+ i 1))))))) (loop loop 0))
+  (let ((loop (lambda (self b)
+                (if (fx>= b (fx/ n 16)) 0
+                  (progn (ffi-write-u8 snv b (fx+ 40 (fx* b 15))) (self self (fx+ b 1))))))) (loop loop 0))
+  (f32! macro 0 1.5)
+  (fill-nan! y (fx* n 4))
+  (must! (fx= (nvdq! api y q snv macro n) 0) (cat "dual guard NV dequant " side))
+  (check-nvdq! y q snv (f32@ macro 0) n 0)
+  (f64! out 0 7.0)
+  (must! (fx= (nvdot! api out x q snv macro n) 0) (cat "dual guard NV dot " side))
+  (check-dot-bound! (f64@ out 0) (dot-oracle x q snv (f32@ macro 0) nil n 0 0.0)
+    (abs-dot-oracle x q snv (f32@ macro 0) nil n 0 0.0) n (cat "dual NV dot " side))
+  0)
+;; Every operand of every export touches the trailing guard, then the leading
+;; one. Macro and out get their own dual mappings, so a kernel that reads or
+;; writes a byte too far in either direction faults instead of passing.
+(def- dual-guard-one! ((api Api) (n i64)) -> i64 (!ffi !dyn)
+  (let* ((page (c-sysconf 30)) (body (fx* page 2))
+         (xa (dual-mem page body)) (qa (dual-mem page body)) (sa (dual-mem page body))
+         (ya (dual-mem page body)) (ma (dual-mem page body)) (oa (dual-mem page body)))
+    (must! (fx>= page 4096) "invalid page size")
+    (dual-guard-side! api n (fx- (fx+ xa body) (fx* n 4)) (fx- (fx+ qa body) (fx/ n 2))
+      (fx- (fx+ sa body) (fx/ n 32)) (fx- (fx+ sa body) (fx/ n 16))
+      (fx- (fx+ ya body) (fx* n 4)) (fx- (fx+ ma body) 4) (fx- (fx+ oa body) 8) "end")
+    (dual-guard-side! api n xa qa sa sa ya ma oa "start")
+    (let ((loop (lambda (self ps)
+                  (if (null ps) 0
+                    (progn (must! (fx= (c-munmap (fx- (car ps) page) (fx+ body (fx* 2 page))) 0) "dual munmap")
+                           (self self (cdr ps)))))))
+      (loop loop (list xa qa sa ya ma oa)))))
+
+;; SA_SIGINFO handler: exit 42 only when si_addr is inside the exact guard page, else 99.
+;; Async-signal-safe: single 8-byte si_addr load, fixnum range compares, then _exit only.
+;; No heap, GC, locks, libc calls, or return; the handler never resumes the faulting code.
+;; Fixed guard at 100000000004096 (base 100000000000000 plus one 4096 page), end 100000000008192.
+(def- segv-addr-handler ((sig i64) (info int) (ctx int)) -> i64 !ffi
+  (let ((addr (ffi-read-i64 info 16)))
+    (if (and (fx>= addr 100000000004096) (fx< addr 100000000008192))
+      (progn (c-exit 42) 0)
+      (progn (c-exit 99) 0))))
+;; One forked guard child: fixed PROT_NONE guard via MAP_FIXED_NOREPLACE (never clobbers),
+;; SA_SIGINFO handler, fault at dst, expect want exit.
+;; Exits 7 for SKIP when page size is not 4096 or the fixed mmap is unavailable.
+(def- segv-one! ((api Api) (dst i64) (want i64)) -> i64 (!ffi !io)
+  (let* ((pid (c-fork)) (st (buf 4)))
+    (cond
+      ((fx< pid 0) 0)
+      ((fx= pid 0)
+       (progn
+         (must! (fx= (c-prctl 4 0 0 0 0) 0) "prctl dumpable off")
+         (let ((rl (buf 16)))
+           (ffi-write-i64 rl 0 0) (ffi-write-i64 rl 8 0)
+           (must! (fx= (c-setrlimit 4 rl) 0) "setrlimit core zero"))
+         (let ((page (c-sysconf 30)))
+           (if (not (fx= page 4096))
+             (progn (c-exit 7) 0)
+             (let ((p (c-mmap 100000000000000 (fx* page 2) 3 1048610 -1 0)))
+               (if (not (= p 100000000000000))
+                 (progn (c-exit 7) 0)
+                 (progn
+                   (must! (fx= (c-mprotect 100000000004096 page 0) 0) "mprotect fixed guard")
+                   (let ((act (buf 152)))
+                     (ffi-memset act 0 152)
+                     (ffi-write-i64 act 0 (ffi-callback segv-addr-handler ((sig i32) (info c-ptr) (ctx c-ptr)) -> void))
+                     (ffi-write-i32 act 136 4)
+                     (must! (fx= (c-sigaction 11 act 0) 0) "sigaction SIGSEGV"))
+                   (let ((q (buf 16)) (s (buf 1)))
+                     (ffi-memset q 34 16) (ffi-memset s 127 1)
+                     (must! (fx= (ffi-read-u8 q 0) 34) "child q initialized")
+                     (must! (fx= (ffi-read-u8 s 0) 127) "child s initialized")
+                     (mxdq! api dst q s 32))
+                   (c-exit 0) 0)))))))
+      (t
+       (let* ((got (wait-eintr! pid st)) (status (ffi-read-i32 st 0))
+              (exited (fx= (fxand status 127) 0)) (code (fxand (fxshr status 8) 255)))
+         (free-all! (list st))
+         (cond
+           ((and (fx= got pid) exited (fx= code 7))
+            (progn (print "[SKIP] segv guard fixed mmap unavailable, exact address check skipped") 1))
+           ((and (fx= got pid) exited (fx= code want)) 1)
+           (t 0)))))))
+;; Forked guard children with PR_SET_DUMPABLE=0 and RLIMIT_CORE=0 that install a SA_SIGINFO
+;; SIGSEGV handler checking si_addr in the exact PROT_NONE guard page, exiting 42 on exact
+;; match and 99 otherwise. Packed bytes are 0x22 first. Runs inside accuracy! before [PASS].
+(def- segv-child-dq! ((api Api)) -> i64 (!ffi !io !exec !fs-ro !try)
+  (if (under-valgrind?)
+    (progn (print "[SKIP] segv guard children under Valgrind (signal handlers)") 1)
+    (let ((a (segv-one! api 100000000004096 42))
+          (b (segv-one! api 8192 99)))
+      (cond
+        ((and (fx= a 1) (fx= b 1)) 1)
+        ((aarch64?)
+         (progn (print "[SKIP] segv guard si_addr precision under QEMU AArch64") 1))
+        (t 0)))))
+
+;; Empty fused dot must store +0.0 even though out starts full of sentinel bits.
+(def- empty-dot! ((api Api)) -> i64 (!ffi !dyn)
+  (let ((out (buf 8)) (act (buf 128)) (q (buf 64)) (sy (buf 8)) (macro (buf 4)))
+    (ffi-memset act 0 128) (ffi-memset q 34 64) (ffi-write-u8 sy 0 127) (f32! macro 0 1.0)
+    (put32! out 0 2143289345) (put32! out 4 2143289345)
+    (must! (fx= (mxdot! api out act q sy 0) 0) "empty MX dot status")
+    (must! (= (ffi-read-u32 out 0) 0) "empty MX dot +0.0 low")
+    (must! (= (ffi-read-u32 out 4) 0) "empty MX dot +0.0 high")
+    (put32! out 0 2143289345) (put32! out 4 2143289345)
+    (ffi-write-u8 sy 0 56)
+    (must! (fx= (nvdot! api out act q sy macro 0) 0) "empty NV dot status")
+    (must! (= (ffi-read-u32 out 0) 0) "empty NV dot +0.0 low")
+    (must! (= (ffi-read-u32 out 4) 0) "empty NV dot +0.0 high")
+    (free-all! (list out act q sy macro))))
+;; MX dot with distinct per-block scales and payloads proves block b uses scale b.
+(def- mx-dot-blocks! ((api Api)) -> i64 (!ffi !dyn)
+  (let* ((act (buf 512)) (q (buf 64)) (sy (buf 8)) (out (buf 8)))
+    (let ((loop (lambda (self i) (if (fx>= i 128) 0 (progn (f32! act i 1.0) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((loop (lambda (self b)
+                  (if (fx>= b 64) 0 (progn (ffi-write-u8 q b (cond ((fx< b 16) 34) ((fx< b 32) 68) ((fx< b 48) 102) (t 17))) (self self (fx+ b 1))))))) (loop loop 0))
+    (ffi-write-u8 sy 0 127) (ffi-write-u8 sy 1 128) (ffi-write-u8 sy 2 129) (ffi-write-u8 sy 3 126)
+    (must! (fx= (mxdot! api out act q sy 128) 0) "MX blocks dot status")
+    (check-dot! (f64@ out 0) (dot-oracle act q sy 0.0 t 128 0 0.0))
+    (must! (f64= (f64@ out 0) 680.0) "MX blocks dot exact total")
+    (must! (fx= (mxdot! api out act q sy 64) 0) "MX blocks 64 status")
+    (check-dot! (f64@ out 0) (dot-oracle act q sy 0.0 t 64 0 0.0))
+    (free-all! (list act q sy out))))
+;; Sweep every MX E8M0 and NV E4M3 scale code against the exact oracle.
+(def- scale-sweeps! ((api Api)) -> i64 (!ffi !dyn)
+  (let* ((act (buf 128)) (q (buf 16)) (sy (buf 2)) (dst (buf 128)) (macro (buf 4)) (out (buf 8)))
+    (ffi-memset q 34 16) (f32! macro 0 1.0)
+    (let ((loop (lambda (self i) (if (fx>= i 32) 0 (progn (f32! act i 1.0) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((loop (lambda (self code)
+                  (if (fx>= code 256) 0
+                    (progn
+                      (ffi-write-u8 sy 0 code) (ffi-write-u8 sy 1 code)
+                      (if (fx= code 255)
+                        (must! (fx= (mxdq! api dst q sy 32) -1) "MX sweep reserved reject")
+                        (progn
+                          (must! (fx= (mxdq! api dst q sy 32) 0) "MX sweep dequant status")
+                          (check-mxdq! dst q sy 32 0)
+                          (if (fx= code 137)
+                            (must! (f64= (f32@ dst 0) 1024.0) "MX sweep 137 is 1024.0") 0)
+                          (must! (fx= (mxdot! api out act q sy 32) 0) "MX sweep dot status")
+                          ;; The exact documented bound, not 1e-12 relative: at code 20 a
+                          ;; 16x scale error is far outside n * 2^-52 * S, so it cannot hide.
+                          (check-dot-bound! (f64@ out 0) (dot-oracle act q sy 0.0 t 32 0 0.0)
+                            (abs-dot-oracle act q sy 0.0 t 32 0 0.0) 32 (cat "MX sweep dot code " (str code)))))
+                      (self self (fx+ code 1))))))) (loop loop 0))
+    (let ((loop (lambda (self code)
+                  (if (fx>= code 256) 0
+                    (progn
+                      (ffi-write-u8 sy 0 code) (ffi-write-u8 sy 1 code)
+                      (if (fx>= code 127)
+                        (progn
+                          (must! (fx= (nvdq! api dst q sy macro 32) -1) "NV sweep reserved reject")
+                          (must! (fx= (nvdot! api out act q sy macro 32) -1) "NV sweep dot reserved reject"))
+                        (progn
+                          (must! (fx= (nvdq! api dst q sy macro 32) 0) "NV sweep dequant status")
+                          (check-nvdq! dst q sy (f32@ macro 0) 32 0)
+                          (must! (fx= (nvdot! api out act q sy macro 32) 0) "NV sweep dot status")
+                          (check-dot-bound! (f64@ out 0) (dot-oracle act q sy (f32@ macro 0) nil 32 0 0.0)
+                            (abs-dot-oracle act q sy (f32@ macro 0) nil 32 0 0.0) 32 (cat "NV sweep dot code " (str code)))))
+                      (self self (fx+ code 1))))))) (loop loop 0))
+    (free-all! (list act q sy dst macro out))))
+;; MXFP4 at n = 512, well past the old 96 element shapes and the 128 element
+;; block case. Each of the 16 blocks peaks at its own power of two, so the
+;; scale codes run 118..133 and a kernel that reuses an early block or scale
+;; fails the oracle. A NaN deep in the input and reserved late scales follow.
+(def- large-mx512! ((api Api)) -> i64 (!ffi !dyn)
+  (let* ((x (buf 2048)) (q (buf 256)) (sy (buf 16)) (dst (buf 2048)) (act (buf 2048)) (out (buf 8)))
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 512) 0
+                    (let* ((b (fx/ i 32))
+                           (base (if (fx= (fxmod i 32) 0) 3.0
+                                   (f64/ (f64 (fx- (fxmod (fx* (fx+ i 7) 37) 251) 125)) 64.0))))
+                      (f32! x i (f64* base (pow2-ref (fx- b 8) 1.0)))
+                      (self self (fx+ i 1))))))) (loop loop 0))
+    (fill! act 0 512 0)
+    (ffi-memset q 255 256) (ffi-memset sy 255 16)
+    (must! (fx= (mxq! api q sy x 512) 0) "n=512 MX quant")
+    (check-quant! x q sy 512 0)
+    (let ((loop (lambda (self b)
+                  (if (fx>= b 16) 0
+                    (progn (must! (fx= (ffi-read-u8 sy b) (fx+ 118 b)) (cat "n=512 MX distinct scale block " (str b)))
+                           (self self (fx+ b 1))))))) (loop loop 0))
+    (fill-nan! dst 2048)
+    (must! (fx= (mxdq! api dst q sy 512) 0) "n=512 MX dequant")
+    (check-mxdq! dst q sy 512 0)
+    (f64! out 0 7.0)
+    (must! (fx= (mxdot! api out act q sy 512) 0) "n=512 MX dot")
+    (check-dot-bound! (f64@ out 0) (dot-oracle act q sy 0.0 t 512 0 0.0)
+      (abs-dot-oracle act q sy 0.0 t 512 0 0.0) 512 "n=512 MX dot")
+    ;; NaN at index 300 of 512: the pre-scan must see it, return -1, and
+    ;; leave every packed and scale byte exactly as the caller left it.
+    (put32! x 1200 2143289345)
+    (ffi-memset q 165 256) (ffi-memset sy 165 16)
+    (must! (fx= (mxq! api q sy x 512) -1) "NaN at 300 of 512 must refuse")
+    (check-untouched8! q 256 165 "NaN at 300 wrote no packed bytes")
+    (check-untouched8! sy 16 165 "NaN at 300 wrote no scale bytes")
+    ;; Reserved scales in the second half, one block at a time, both readers.
+    (ffi-memset q 34 256)
+    (let ((loop (lambda (self b)
+                  (if (fx>= b 16) 0 (progn (ffi-write-u8 sy b (fx+ 118 b)) (self self (fx+ b 1))))))) (loop loop 0))
+    (let ((loop (lambda (self b)
+                  (if (fx>= b 16) 0
+                    (progn
+                      (ffi-write-u8 sy b 255) (ffi-memset dst 165 2048) (f64! out 0 7.0)
+                      (must! (fx= (mxdq! api dst q sy 512) -1) (cat "MX reserved scale block " (str b)))
+                      (check-untouched8! dst 2048 165 (cat "MX reserved block " (str b) " dequant wrote"))
+                      (must! (fx= (mxdot! api out act q sy 512) -1) (cat "MX dot reserved scale block " (str b)))
+                      (must! (f64= (f64@ out 0) 7.0) (cat "MX reserved block " (str b) " dot wrote"))
+                      (ffi-write-u8 sy b (fx+ 118 b))
+                      (self self (fx+ b 1))))))) (loop loop 8))
+    (free-all! (list x q sy dst act out))))
+;; NVFP4 at n = 512, past the old 192 element ceiling. All 32 scale codes are
+;; distinct and non-zero, and the first lane of each block is exactly 1.0
+;; before scaling, so blocks 16..31 have unmistakable expected values. That
+;; matters because a scale scan or tile loop that stops near block 12 would
+;; otherwise agree with a repeating fixture.
+(def- large-nv512! ((api Api)) -> i64 (!ffi !dyn)
+  (let* ((act (buf 2048)) (q (buf 256)) (sy (buf 32)) (dst (buf 2048)) (macro (buf 4)) (out (buf 8)))
+    (fill! act 0 512 0)
+    (let ((loop (lambda (self i)
+                  (if (fx>= i 256) 0
+                    (progn (ffi-write-u8 q i (if (fx= (fxmod i 8) 0) 34 (fxand (fx+ (fx* i 37) 35) 255)))
+                           (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((loop (lambda (self b)
+                  (if (fx>= b 32) 0 (progn (ffi-write-u8 sy b (fx+ 20 (fx* b 3))) (self self (fx+ b 1))))))) (loop loop 0))
+    (f32! macro 0 2.5)
+    (fill-nan! dst 2048)
+    (must! (fx= (nvdq! api dst q sy macro 512) 0) "n=512 NV dequant")
+    (check-nvdq! dst q sy (f32@ macro 0) 512 0)
+    (let ((loop (lambda (self b)
+                  (if (fx>= b 32) 0
+                    (let* ((code (fx+ 20 (fx* b 3))) (want (rf (f64* (e4m3-ref code) 2.5)))
+                           (got (f32@ dst (fx* b 16))))
+                      (must! (fx= (ffi-read-u8 sy b) code) (cat "NV late scale code " (str b)))
+                      (must! (not (fx= code 0)) (cat "NV late scale non-zero " (str b)))
+                      (must! (= (ffi-read-u32 dst (fx* b 64)) (f64->f32-bits want))
+                             (cat "NV late block first lane " (str b)))
+                      (must! (f64> got 0.0) (cat "NV late block non-zero " (str b)))
+                      (if (fx> b 16)
+                        (must! (f64> got (f32@ dst (fx* (fx- b 1) 16)))
+                               (cat "NV late scales distinct and rising " (str b)))
+                        0)
+                      (self self (fx+ b 1))))))) (loop loop 16))
+    (f64! out 0 7.0)
+    (must! (fx= (nvdot! api out act q sy macro 512) 0) "n=512 NV dot")
+    (check-dot-bound! (f64@ out 0) (dot-oracle act q sy (f32@ macro 0) nil 512 0 0.0)
+      (abs-dot-oracle act q sy (f32@ macro 0) nil 512 0 0.0) 512 "n=512 NV dot")
+    ;; A reserved code at each of blocks 16..31 in turn, with no writes.
+    (let ((loop (lambda (self b)
+                  (if (fx>= b 32) 0
+                    (progn
+                      (ffi-write-u8 sy b 127) (ffi-memset dst 165 2048) (f64! out 0 7.0)
+                      (must! (fx= (nvdq! api dst q sy macro 512) -1) (cat "NV reserved scale block " (str b)))
+                      (check-untouched8! dst 2048 165 (cat "NV reserved block " (str b) " dequant wrote"))
+                      (must! (fx= (nvdot! api out act q sy macro 512) -1) (cat "NV dot reserved scale block " (str b)))
+                      (must! (f64= (f64@ out 0) 7.0) (cat "NV reserved block " (str b) " dot wrote"))
+                      (ffi-write-u8 sy b (fx+ 20 (fx* b 3)))
+                      (self self (fx+ b 1))))))) (loop loop 16))
+    (free-all! (list act q sy dst macro out))))
+;; All five exports at n = 512 with non-zero late-block data.
+(def- large-512! ((api Api)) -> i64 (!ffi !dyn !io)
+  (large-mx512! api) (large-nv512! api)
+  (print "[PASS] n=512 all exports, NaN at 300 writes nothing, late scales checked") 0)
+
+;; Pin range-check order at n = 0: fixed extents (macro/out) wrapping reject with
+;; -1 without dereference, empty extents need no dereference and return 0.
+(def- wrap-empty! ((api Api)) -> i64 (!ffi !dyn)
+  (let* ((dst (buf 128)) (q (buf 16)) (sy (buf 1)) (macro (buf 4)) (out (buf 8)) (act (buf 128)) (x (buf 128)))
+    (ffi-memset q 34 16) (ffi-write-u8 sy 0 60) (f32! macro 0 1.0) (ffi-memset act 0 128) (ffi-memset x 0 128)
+    (must! (fx= (nvdq-macro-ptr! api dst q sy 18446744073709551614 0) -1) "NV dequant wrap macro at n=0")
+    (must! (fx= (nvdq-macro-ptr! api dst q sy 18446744073709551615 0) -1) "NV dequant wrap macro max at n=0")
+    (must! (fx= (nvdq-macro-ptr! api dst q sy 18446744073709551612 0) -1) "NV dequant wrap macro near at n=0")
+    (must! (fx= (nvdot-macro-ptr! api out act q sy 18446744073709551614 0) -1) "NV dot wrap macro at n=0")
+    (must! (fx= (nvdot-out-ptr! api 18446744073709551614 act q sy macro 0) -1) "NV dot wrap out at n=0")
+    (must! (fx= (nvdot-out-ptr! api 18446744073709551609 act q sy macro 0) -1) "NV dot wrap out near at n=0")
+    (must! (fx= (mxdot-out-ptr! api 18446744073709551614 act q sy 0) -1) "MX dot wrap out at n=0")
+    (must! (fx= (mxdot-out-ptr! api 18446744073709551609 act q sy 0) -1) "MX dot wrap out near at n=0")
+    (must! (fx= (mxdq-ptr! api 18446744073709551614 q sy 0) 0) "MX dequant wrap dst empty at n=0")
+    (must! (fx= (mxq-q-ptr! api 18446744073709551614 sy x 0) 0) "MX quant wrap q empty at n=0")
+    (free-all! (list dst q sy macro out act x))))
+
+;; AArch64 range-check order at n = 0: fixed extents (macro/out) crossing
+;; 2^56 reject with -1 without dereference, empty extents return 0.
+;; Synthetic pointers only, never dereferenced.
+(def- wrap-empty-a64! ((api Api)) -> i64 (!ffi !dyn)
+  (let* ((dst (buf 128)) (q (buf 16)) (sy (buf 1)) (macro (buf 4)) (out (buf 8)) (act (buf 128)) (x (buf 128)))
+    (ffi-memset q 34 16) (ffi-write-u8 sy 0 60) (f32! macro 0 1.0) (ffi-memset act 0 128) (ffi-memset x 0 128)
+    (must! (fx= (nvdq-macro-ptr! api dst q sy 72057594037927934 0) -1) "NV dequant cross macro at n=0")
+    (must! (fx= (nvdq-macro-ptr! api dst q sy 72057594037927935 0) -1) "NV dequant cross macro max at n=0")
+    (must! (fx= (nvdq-macro-ptr! api dst q sy 72057594037927933 0) -1) "NV dequant cross macro near at n=0")
+    (must! (fx= (nvdot-macro-ptr! api out act q sy 72057594037927934 0) -1) "NV dot cross macro at n=0")
+    (must! (fx= (nvdot-out-ptr! api 72057594037927934 act q sy macro 0) -1) "NV dot cross out at n=0")
+    (must! (fx= (nvdot-out-ptr! api 72057594037927929 act q sy macro 0) -1) "NV dot cross out near at n=0")
+    (must! (fx= (mxdot-out-ptr! api 72057594037927934 act q sy 0) -1) "MX dot cross out at n=0")
+    (must! (fx= (mxdot-out-ptr! api 72057594037927929 act q sy 0) -1) "MX dot cross out near at n=0")
+    (must! (fx= (mxdq-ptr! api 72057594037927934 q sy 0) 0) "MX dequant cross dst empty at n=0")
+    (must! (fx= (mxq-q-ptr! api 72057594037927934 sy x 0) 0) "MX quant cross q empty at n=0")
+    (free-all! (list dst q sy macro out act x))))
+
+;; One fixed-input call per export with exact oracle-checked results, the
+;; full init off range, and null-on-empty refusals. Every output starts
+;; NaN-filled, so the oracle checks prove each export wrote every declared
+;; lane. This does not by itself prove vector execution, because the scalar
+;; twin gives the same answers; the source-marked copy in suite! does that.
+(def- witness! ((api Api)) -> i64 (!ffi !dyn !io)
+  (let ((x (buf 128)) (q (buf 16)) (sy (buf 2)) (dst (buf 128)) (act (buf 128)) (out (buf 8)) (macro (buf 4)))
+    (fill! x 0 32 0) (fill! act 0 32 0)
+    (ffi-memset q 0 16) (ffi-write-u8 sy 0 127) (f32! macro 0 1.0)
+    (must! (fx= (call-init (api-init api) 0) 1) "witness init 0")
+    (must! (fx= (call-init (api-init api) 1) 0) "witness init 1")
+    (must! (fx= (call-init (api-init api) 2) 0) "witness init 2")
+    (must! (fx= (call-init (api-init api) -1) 0) "witness init -1")
+    (must! (fx= (call-c-fn (c-fn () -> i64) (api-isa api)) 1) "witness has_simd")
+    (fill-nan! q 16) (fill-nan! sy 1)
+    (must! (fx= (mxq! api q sy x 32) 0) "witness quant")
+    (check-quant! x q sy 32 0)
+    (fill-nan! dst 128)
+    (must! (fx= (mxdq! api dst q sy 32) 0) "witness dequant")
+    (check-mxdq! dst q sy 32 0)
+    (fill-nan! out 8)
+    (must! (fx= (mxdot! api out act q sy 32) 0) "witness dot")
+    (check-dot! (f64@ out 0) (dot-oracle act q sy 0.0 t 32 0 0.0))
+    (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60)
+    (fill-nan! dst 128)
+    (must! (fx= (nvdq! api dst q sy macro 32) 0) "witness NV dequant")
+    (check-nvdq! dst q sy (f32@ macro 0) 32 0)
+    (fill-nan! out 8)
+    (must! (fx= (nvdot! api out act q sy macro 32) 0) "witness NV dot")
+    (check-dot! (f64@ out 0) (dot-oracle act q sy (f32@ macro 0) nil 32 0 0.0))
+    (fill-nan! dst 128)
+    (must! (fx= (nvdq! api dst q sy macro 16) 0) "witness NV dequant 16")
+    (check-nvdq! dst q sy (f32@ macro 0) 16 0)
+    (fill-nan! out 8)
+    (must! (fx= (nvdot! api out act q sy macro 16) 0) "witness NV dot 16")
+    (check-dot! (f64@ out 0) (dot-oracle act q sy (f32@ macro 0) nil 16 0 0.0))
+    (must! (fx= (mxdq! api 0 q sy 0) -1) "witness null MX dq dst empty")
+    (must! (fx= (nvdq! api dst q sy 0 0) -1) "witness null NV dq macro empty")
+    (must! (fx= (mxdot! api 0 act q sy 0) -1) "witness null MX dot out empty")
+    (must! (fx= (nvdot! api out act q sy 0 0) -1) "witness null NV dot macro empty")
+    (must! (fx= (mxq! api q sy 0 0) -1) "witness null quant x empty")
+    (must! (fx= (overlap! api 100 4 104 8) 0) "witness overlap disjoint")
+    (must! (fx= (overlap! api 100 5 104 8) 1) "witness overlap")
+    (free-all! (list x q sy dst act out macro))
+    (print "[PASS] fixed-input witness across all exports") 0))
+
+;; AArch64 address policy through the overlap export. These checks need no
+;; hardware TBI, because nothing is dereferenced, so the default suite runs
+;; them on x86-64 against an x86-64 build of the AArch64 policy as well.
+(def- tbi-overlap! ((api Api)) -> i64 (!ffi !dyn)
+  (let* ((b4 (u64-shl 180 56)) (b5 (u64-shl 181 56)) (p (u64+ b4 4096))
+         (q (u64+ b5 4096)) (lim 72057594037927936))
+    (must! (u64= b4 12970366926827028480) "tagged null is 0xb400000000000000")
+    ;; Tags never make one range into two.
+    (must! (fx= (overlap! api p 16 q 16) 1) "TBI b4/b5 overlap")
+    (must! (fx= (overlap! api q 16 p 16) 1) "TBI b5/b4 overlap")
+    (must! (fx= (overlap! api p 16 4096 16) 1) "TBI b4/untagged overlap")
+    (must! (fx= (overlap! api 4096 16 p 16) 1) "TBI untagged/b4 overlap")
+    (must! (fx= (overlap! api p 16 (u64+ q 16) 16) 0) "TBI tagged adjacency is disjoint")
+    ;; Tagged null fails closed in either position, empty or not.
+    (must! (fx= (overlap! api b4 0 8192 0) 1) "TBI tagged null first")
+    (must! (fx= (overlap! api 8192 0 b4 0) 1) "TBI tagged null second")
+    (must! (fx= (overlap! api b4 16 8192 16) 1) "TBI tagged null non-empty")
+    (must! (fx= (overlap! api b4 0 0 0) 1) "TBI tagged and plain null")
+    (must! (fx= (overlap! api (u64-shl 181 56) 0 8192 0) 1) "TBI b5 tagged null")
+    ;; The endpoint may equal 2^56 exactly. One byte more crosses into the
+    ;; tag byte, and it must refuse in either position and either tag.
+    (must! (fx= (overlap! api (u64+ b4 (u64- lim 16)) 16 8192 0) 0) "TBI endpoint exactly 2^56 accepted")
+    (must! (fx= (overlap! api 8192 0 (u64+ b4 (u64- lim 16)) 16) 0) "TBI endpoint 2^56 accepted reverse")
+    (must! (fx= (overlap! api (u64- lim 1) 1 8192 0) 0) "TBI last byte below 2^56 accepted")
+    (must! (fx= (overlap! api (u64+ b5 (u64- lim 8)) 8 8192 4) 0) "TBI b5 endpoint 2^56 accepted")
+    (must! (fx= (overlap! api (u64+ b4 (u64- lim 16)) 17 8192 0) 1) "TBI endpoint 2^56+1 refused")
+    (must! (fx= (overlap! api 8192 0 (u64+ b4 (u64- lim 16)) 17) 1) "TBI endpoint 2^56+1 refused reverse")
+    (must! (fx= (overlap! api (u64- lim 1) 2 8192 0) 1) "TBI untagged 2^56+1 refused")
+    (must! (fx= (overlap! api (u64+ b5 (u64- lim 8)) 9 8192 4) 1) "TBI b5 2^56+1 refused")
+    (must! (fx= (overlap! api (u64+ b4 (u64- lim 4)) 8 8192 0) 1) "TBI crossing refused")
+    0))
+
+;; Every export refuses tagged null, a 2^56 crossing, and output ranges that
+;; alias an input under another tag or no tag. Validation runs before any
+;; scale or macro read, so these synthetic pointers are never dereferenced
+;; and the whole section is safe in an x86-64 build of the AArch64 policy.
+(def- tbi-refuse! ((api Api)) -> i64 (!ffi !dyn)
+  (let* ((b4 (u64-shl 180 56)) (b5 (u64-shl 181 56)) (null4 b4)
+         (cross (u64+ b4 72057594037927932)) (cross8 (u64+ b4 72057594037927932)) (cross4 (u64+ b4 72057594037927934))
+         (p (u64+ b4 1048576)) (r (u64+ b5 1048576))
+         (dst (buf 128)) (q (buf 16)) (sy (buf 2)) (macro (buf 4)) (out (buf 8)) (act (buf 128)))
+    (ffi-memset q 34 16) (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60) (f32! macro 0 1.0) (ffi-memset act 0 128)
+    ;; Tagged null in the first pointer of each export.
+    (must! (fx= (mxdq-tbi! api null4 q sy 32) -1) "TBI MX dq tagged null")
+    (must! (fx= (nvdq-tbi! api null4 q sy macro 32) -1) "TBI NV dq tagged null")
+    (must! (fx= (mxdot-tbi! api null4 act q sy 32) -1) "TBI MX dot tagged null")
+    (must! (fx= (nvdot-tbi! api null4 act q sy macro 32) -1) "TBI NV dot tagged null")
+    (must! (fx= (mxq-tbi! api null4 sy act 32) -1) "TBI quant tagged null")
+    ;; An output that crosses 2^56, including the eight byte dot results.
+    (must! (fx= (mxdq-tbi! api cross q sy 32) -1) "TBI MX dq crossing")
+    (must! (fx= (nvdq-tbi! api cross q sy macro 32) -1) "TBI NV dq crossing")
+    (must! (fx= (mxdot-tbi! api cross8 act q sy 32) -1) "TBI MX dot out crossing")
+    (must! (fx= (nvdot-tbi! api cross8 act q sy macro 32) -1) "TBI NV dot out crossing")
+    (must! (fx= (mxq-tbi! api cross sy act 32) -1) "TBI quant crossing")
+    ;; Crossing inputs and fixed extents refuse too.
+    (must! (fx= (mxdq-tbi! api dst cross sy 32) -1) "TBI MX dq packed crossing")
+    (must! (fx= (nvdq-tbi! api dst q sy cross4 32) -1) "TBI NV dq macro crossing")
+    (must! (fx= (mxdot-tbi! api out cross q sy 32) -1) "TBI MX dot act crossing")
+    (must! (fx= (nvdot-tbi! api out act q sy cross4 32) -1) "TBI NV dot macro crossing")
+    (must! (fx= (mxq-tbi! api q sy cross 32) -1) "TBI quant input crossing")
+    ;; b4 output over a b5 input is one range, and so is b4 over untagged.
+    (must! (fx= (mxdq-tbi! api p r sy 32) -1) "TBI MX dq b4/b5 alias")
+    (must! (fx= (nvdq-tbi! api p r sy macro 32) -1) "TBI NV dq b4/b5 alias")
+    (must! (fx= (mxdot-tbi! api p r q sy 32) -1) "TBI MX dot b4/b5 alias")
+    (must! (fx= (nvdot-tbi! api p r q sy macro 32) -1) "TBI NV dot b4/b5 alias")
+    (must! (fx= (mxq-tbi! api p sy r 32) -1) "TBI quant b4/b5 alias")
+    (must! (fx= (mxdq-tbi! api p 1048576 sy 32) -1) "TBI MX dq b4/untagged alias")
+    (must! (fx= (nvdq-tbi! api p 1048576 sy macro 32) -1) "TBI NV dq b4/untagged alias")
+    (must! (fx= (mxdot-tbi! api p 1048576 q sy 32) -1) "TBI MX dot b4/untagged alias")
+    (must! (fx= (nvdot-tbi! api p 1048576 q sy macro 32) -1) "TBI NV dot b4/untagged alias")
+    (must! (fx= (mxq-tbi! api p sy 1048576 32) -1) "TBI quant b4/untagged alias")
+    ;; Ordinary validation still applies under this policy.
+    (ffi-write-u8 sy 0 127)
+    (must! (and (fx= (mxdq! api dst q sy 1) -1) (fx= (mxdq! api dst q sy -1) -1)
+                (fx= (nvdq! api dst q sy macro 1) -1) (fx= (mxdot! api out act q sy 1) -1)
+                (fx= (nvdot! api out act q sy macro 1) -1) (fx= (mxq! api q sy act 1) -1)) "TBI kernel refusals")
+    (f32! macro 0 (f64/ 0.0 0.0))
+    (must! (fx= (nvdq! api dst q sy macro 0) -1) "TBI NaN macro empty")
+    (ffi-write-u8 sy 0 255)
+    (must! (fx= (mxdq! api dst q sy 32) -1) "TBI reserved scale")
+    (free-all! (list dst q sy macro out act))))
+
+;; Live tagged-pointer accesses: the AArch64 build validates untagged but
+;; dereferences tagged, relying on hardware TBI. Results check out untagged.
+(def- tbi-live! ((api Api)) -> i64 (!ffi !dyn)
+  (let ((x (buf 128)) (q (buf 16)) (sy (buf 2)) (dst (buf 128)) (act (buf 128)) (out (buf 8)) (macro (buf 4)))
+    (fill! x 0 32 0) (fill! act 0 32 0)
+    (ffi-memset q 0 16) (ffi-write-u8 sy 0 127) (f32! macro 0 1.0)
+    (let* ((tag (u64-shl 180 56)) (other (u64-shl 181 56))
+           (tx (u64+ tag x)) (tq (u64+ tag q)) (tsy (u64+ tag sy))
+           (tdst (u64+ other dst)) (tact (u64+ other act)) (tout (u64+ other out)) (tmacro (u64+ tag macro)))
+      (must! (fx= (mxq-tbi! api tq tsy tx 32) 0) "TBI live quant")
+      (check-quant! x q sy 32 0)
+      (must! (fx= (mxdq-tbi! api tdst tq tsy 32) 0) "TBI live dequant")
+      (check-mxdq! dst q sy 32 0)
+      (must! (fx= (mxdot-tbi! api tout tact tq tsy 32) 0) "TBI live dot")
+      (check-dot! (f64@ out 0) (dot-oracle act q sy 0.0 t 32 0 0.0))
+      (ffi-write-u8 sy 0 60) (ffi-write-u8 sy 1 60)
+      (must! (fx= (nvdq-tbi! api tdst tq tsy tmacro 32) 0) "TBI live NV dequant")
+      (check-nvdq! dst q sy (f32@ macro 0) 32 0)
+      (must! (fx= (nvdot-tbi! api tout tact tq tsy tmacro 32) 0) "TBI live NV dot")
+      (check-dot! (f64@ out 0) (dot-oracle act q sy (f32@ macro 0) nil 32 0 0.0)))
+    (free-all! (list x q sy dst act out macro))))
+
+;; AArch64 TBI proof; x86-64 builds skip with [SKIP] (run under QEMU instead).
+(def- tbi! ((api Api)) -> i64 (!ffi !dyn !io !exec)
+  (if (aarch64?)
+    (progn (tbi-overlap! api) (tbi-refuse! api) (tbi-live! api)
+           (print "[PASS] AArch64 TBI b4/b5 and b4/untagged overlap refused, tagged null refused, 56-bit crossing refused; tagged accesses checked") 0)
+    (progn (print "[SKIP] live tagged accesses need hardware TBI; the default suite runs the AArch64 policy checks on x86-64") 0)))
+
+;; Run the complete non-timing contract against a freshly loaded library.
+(def- accuracy! ((api Api)) -> i64 (!ffi !io !dyn !exec !fs-ro !try)
+  (args! api) (specials! api) (wide-f64! api) (nan-scales! api) (bound-witness! api)
+  (bound-neg! api) (bound-cap! api)
+  (must! (fx= (segv-child-dq! api) 1) "wild dst must SIGSEGV")
+  (nv-case! api 16 0) (nv-case! api 16 1) (nv-tails! api)
+  (shapes! api (list 0 32 64 96))
+  (tie! api 32) (tie! api 64)
+  (extreme! api)
+  (empty-dot! api) (mx-dot-blocks! api) (scale-sweeps! api)
+  (large-512! api) (valgrind-detect! )
+  (if (aarch64?) (wrap-empty-a64! api) (wrap-empty! api))
+  (nibbles! api)
+  (dual-guard-one! api 32) (dual-guard-one! api 64)
+  (let ((loop (lambda (self ns)
+                (if (null ns) 0 (progn (guard! api (car ns)) (self self (cdr ns)))))))
+    (loop loop (list 0 32 64)))
+  (let ((loop (lambda (self ns)
+                (if (null ns) 0 (progn (nv-guard! api (car ns)) (self self (cdr ns)))))))
+    (loop loop (list 16 32 48 80)))
+  (print "[PASS] exact scalar parity, tails, ties, extremes, NaN/Inf, validation, overlap and guard pages") 0)
+
+;; Every short multiple of 32 and all required shapes for all fixture families.
+(def- shapes! ((api Api) (ns (list i64))) -> i64 (!ffi !dyn)
+  (if (null ns) 0
+    (progn
+      (let ((loop (lambda (self mode)
+                    (if (fx>= mode 6) 0
+                      (progn (mx-case! api (car ns) mode) (nv-case! api (fx* (car ns) 2) mode)
+                             (self self (fx+ mode 1))))))) (loop loop 0))
+      (shapes! api (cdr ns)))))
+
+;; One coarse multi-row dispatch; OS actors copy only pointers and scalar captures.
+(def- bench-dq! ((api Api) (pool tp/CpuPool) (q i64) (sy i64) (dst i64) (rows i64) (n i64)) -> i64
+  (!actors !ffi !try !dyn)
+  (let ((r (tp/cpu-parallel-for! pool rows 1
+             (lambda ((lo i64) (hi i64))
+               (let ((loop (lambda (self row)
+                             (if (fx>= row hi) 0
+                               (progn
+                                 (must! (fx= (mxdq! api (ffi-ptr-add dst (fx* (fx* row n) 4))
+                                                     (ffi-ptr-add q (fx* row (fx/ n 2)))
+                                                     (ffi-ptr-add sy (fx* row (fx/ n 32))) n) 0) "benchmark kernel")
+                                 (self self (fx+ row 1))))))) (loop loop lo))))))
+    (must! (and (eq (car r) 'ok) (fx= (cdr r) (tp/cpu-pool-threads pool))) "benchmark chunk count") 0))
+;; One coarse dot dispatch for throughput.
+(def- bench-dot! ((api Api) (pool tp/CpuPool) (act i64) (q i64) (sy i64) (out i64) (rows i64) (n i64)) -> i64
+  (!actors !ffi !try !dyn)
+  (let ((r (tp/cpu-parallel-for! pool rows 1
+             (lambda ((lo i64) (hi i64))
+               (let ((loop (lambda (self row)
+                             (if (fx>= row hi) 0
+                               (progn
+                                 (must! (fx= (mxdot! api (ffi-ptr-add out (fx* row 8))
+                                                      (ffi-ptr-add act (fx* (fx* row n) 4))
+                                                      (ffi-ptr-add q (fx* row (fx/ n 2)))
+                                                      (ffi-ptr-add sy (fx* row (fx/ n 32))) n) 0) "benchmark dot")
+                                 (self self (fx+ row 1))))))) (loop loop lo))))))
+    (must! (and (eq (car r) 'ok) (fx= (cdr r) (tp/cpu-pool-threads pool))) "benchmark dot chunk") 0))
+;; One coarse NV dequant dispatch for throughput.
+(def- bench-nvdq! ((api Api) (pool tp/CpuPool) (q i64) (sy i64) (dst i64) (macro i64) (rows i64) (n i64)) -> i64
+  (!actors !ffi !try !dyn)
+  (let ((r (tp/cpu-parallel-for! pool rows 1
+             (lambda ((lo i64) (hi i64))
+               (let ((loop (lambda (self row)
+                             (if (fx>= row hi) 0
+                               (progn
+                                 (must! (fx= (nvdq! api (ffi-ptr-add dst (fx* (fx* row n) 4))
+                                                     (ffi-ptr-add q (fx* row (fx/ n 2)))
+                                                     (ffi-ptr-add sy (fx* row (fx/ n 16))) macro n) 0) "benchmark NV kernel")
+                                 (self self (fx+ row 1))))))) (loop loop lo))))))
+    (must! (and (eq (car r) 'ok) (fx= (cdr r) (tp/cpu-pool-threads pool))) "benchmark NV chunk count") 0))
+;; One coarse NV dot dispatch for throughput.
+(def- bench-nvdot! ((api Api) (pool tp/CpuPool) (act i64) (q i64) (sy i64) (out i64) (macro i64) (rows i64) (n i64)) -> i64
+  (!actors !ffi !try !dyn)
+  (let ((r (tp/cpu-parallel-for! pool rows 1
+             (lambda ((lo i64) (hi i64))
+               (let ((loop (lambda (self row)
+                             (if (fx>= row hi) 0
+                               (progn
+                                 (must! (fx= (nvdot! api (ffi-ptr-add out (fx* row 8))
+                                                      (ffi-ptr-add act (fx* (fx* row n) 4))
+                                                      (ffi-ptr-add q (fx* row (fx/ n 2)))
+                                                      (ffi-ptr-add sy (fx* row (fx/ n 16))) macro n) 0) "benchmark NV dot")
+                                 (self self (fx+ row 1))))))) (loop loop lo))))))
+    (must! (and (eq (car r) 'ok) (fx= (cdr r) (tp/cpu-pool-threads pool))) "benchmark NV dot chunk") 0))
+;; One coarse MX quant dispatch for throughput.
+(def- bench-mxq! ((api Api) (pool tp/CpuPool) (q i64) (sy i64) (x i64) (rows i64) (n i64)) -> i64
+  (!actors !ffi !try !dyn)
+  (let ((r (tp/cpu-parallel-for! pool rows 1
+             (lambda ((lo i64) (hi i64))
+               (let ((loop (lambda (self row)
+                             (if (fx>= row hi) 0
+                               (progn
+                                 (must! (fx= (mxq! api (ffi-ptr-add q (fx* row (fx/ n 2)))
+                                                    (ffi-ptr-add sy (fx* row (fx/ n 32)))
+                                                    (ffi-ptr-add x (fx* (fx* row n) 4)) n) 0) "benchmark quant")
+                                 (self self (fx+ row 1))))))) (loop loop lo))))))
+    (must! (and (eq (car r) 'ok) (fx= (cdr r) (tp/cpu-pool-threads pool))) "benchmark quant chunk") 0))
+;; Sorted bounded sample insertion for transparent median/min/max reporting.
+(def- insert-ns ((v i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx< v (car xs))) (cons v xs) (cons (car xs) (insert-ns v (cdr xs)))))
+;; Warm then report five wall-clock samples; logical bytes count input once plus outputs.
+(def- bench-size! ((api Api) (width i64) (label str) (rows i64) (n i64) (kind i64)) -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((total (fx* rows n)) (act (buf (fx* total 4))) (q (buf (fx/ total 2))) (sy (buf (fx/ total 32)))
+         (dst (buf (fx* total 4))) (out (buf (fx* rows 8)))
+         (pool (tp/cpu-pool-create width)) (one (tp/cpu-pool-create 1))
+         (ref (buf (fx* total 4))) (rs (buf (fx* rows 8))))
+    (must! (fx= (tp/cpu-pool-threads pool) width) "requested benchmark width unavailable")
+    (fill! act 0 total 0)
+    (let ((loop (lambda (self i)
+                  (if (fx>= i (fx/ total 2)) 0 (progn (ffi-write-u8 q i (fxand (fx* i 29) 255)) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((loop (lambda (self i)
+                  (if (fx>= i (fx/ total 32)) 0 (progn (ffi-write-u8 sy i 127) (self self (fx+ i 1))))))) (loop loop 0))
+    (bench-dq! api one q sy ref rows n)
+    (bench-dq! api pool q sy dst rows n)
+    (must! (ffi-memeq dst 0 ref 0 (fx* total 4)) "benchmark width parity")
+    (bench-dot! api one act q sy rs rows n)
+    (bench-dot! api pool act q sy out rows n)
+    (must! (ffi-memeq out 0 rs 0 (fx* rows 8)) "benchmark dot parity")
+    (fill-nan! dst (fx* total 4)) (fill-nan! out (fx* rows 8))
+    (let* ((loop (lambda (self i times)
+                   (if (fx>= i 5) times
+                     (let ((start (sys-time-ns)))
+                       (if (fx= kind 0) (bench-dq! api pool q sy dst rows n) (bench-dot! api pool act q sy out rows n))
+                       (self self (fx+ i 1) (insert-ns (fx- (sys-time-ns) start) times))))))
+           (times (loop loop 0 nil)) (med (nth 2 times))
+           (bytes (fx+ (fx+ (fx/ total 2) (fx/ total 32)) (fx* total 4))) (flops (fx* total 2)))
+      (must! (fx> med 0) "nonpositive benchmark interval")
+      (if (fx= kind 0)
+        (print (cat "BENCH " label " " (str width) "T GB/s=" (str (f64/ (f64 bytes) (f64 med)))
+                    " median_ns=" (str med) " min_ns=" (str (car times)) " max_ns=" (str (nth 4 times))
+                    " logical_bytes=" (str bytes) " unpinned (host did not enforce CPU affinity)"))
+        (print (cat "BENCH " label " " (str width) "T GFLOP/s=" (str (f64/ (f64 flops) (f64 med)))
+                    " median_ns=" (str med) " min_ns=" (str (car times)) " max_ns=" (str (nth 4 times))
+                    " logical_flops=" (str flops) " unpinned (host did not enforce CPU affinity)"))))
+    (if (fx= kind 0)
+      (must! (ffi-memeq dst 0 ref 0 (fx* total 4)) "measured width parity")
+      (must! (ffi-memeq out 0 rs 0 (fx* rows 8)) "measured dot parity"))
+    (must! (fx= (tp/cpu-pool-destroy! pool) (fx- width 1)) "benchmark worker join")
+    (must! (fx= (tp/cpu-pool-destroy! one) 0) "serial pool close")
+    (free-all! (list act q sy dst out ref rs))))
+
+;; NV bench measuring both dequant and dot widths.
+(def- bench-nv-size! ((api Api) (width i64) (label str) (rows i64) (n i64) (kind i64)) -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((total (fx* rows n)) (act (buf (fx* total 4))) (q (buf (fx/ total 2))) (sy (buf (fx/ total 16)))
+         (dst (buf (fx* total 4))) (out (buf (fx* rows 8))) (macro (buf 4))
+         (pool (tp/cpu-pool-create width)) (one (tp/cpu-pool-create 1))
+         (ref (buf (fx* total 4))) (rs (buf (fx* rows 8))))
+    (must! (fx= (tp/cpu-pool-threads pool) width) "requested benchmark width unavailable")
+    (fill! act 0 total 0) (f32! macro 0 1.0)
+    (let ((loop (lambda (self i)
+                  (if (fx>= i (fx/ total 2)) 0 (progn (ffi-write-u8 q i (fxand (fx* i 29) 255)) (self self (fx+ i 1))))))) (loop loop 0))
+    (let ((loop (lambda (self i)
+                  (if (fx>= i (fx/ total 16)) 0 (progn (ffi-write-u8 sy i (fxmod (fx* (fx+ i 1) 53) 127)) (self self (fx+ i 1))))))) (loop loop 0))
+    (bench-nvdq! api one q sy ref macro rows n)
+    (bench-nvdq! api pool q sy dst macro rows n)
+    (must! (ffi-memeq dst 0 ref 0 (fx* total 4)) "NV benchmark width parity")
+    (bench-nvdot! api one act q sy rs macro rows n)
+    (bench-nvdot! api pool act q sy out macro rows n)
+    (must! (ffi-memeq out 0 rs 0 (fx* rows 8)) "NV benchmark dot parity")
+    (fill-nan! dst (fx* total 4)) (fill-nan! out (fx* rows 8))
+    (let* ((loop (lambda (self i times)
+                   (if (fx>= i 5) times
+                     (let ((start (sys-time-ns)))
+                       (if (fx= kind 0) (bench-nvdq! api pool q sy dst macro rows n) (bench-nvdot! api pool act q sy out macro rows n))
+                       (self self (fx+ i 1) (insert-ns (fx- (sys-time-ns) start) times))))))
+           (times (loop loop 0 nil)) (med (nth 2 times))
+           (bytes (fx+ (fx+ (fx/ total 2) (fx/ total 16)) (fx* total 4))) (flops (fx* total 2)))
+      (must! (fx> med 0) "nonpositive benchmark interval")
+      (if (fx= kind 0)
+        (print (cat "BENCH " label " " (str width) "T GB/s=" (str (f64/ (f64 bytes) (f64 med)))
+                    " median_ns=" (str med) " min_ns=" (str (car times)) " max_ns=" (str (nth 4 times))
+                    " logical_bytes=" (str bytes) " unpinned (host did not enforce CPU affinity)"))
+        (print (cat "BENCH " label " " (str width) "T GFLOP/s=" (str (f64/ (f64 flops) (f64 med)))
+                    " median_ns=" (str med) " min_ns=" (str (car times)) " max_ns=" (str (nth 4 times))
+                    " logical_flops=" (str flops) " unpinned (host did not enforce CPU affinity)"))))
+    (if (fx= kind 0)
+      (must! (ffi-memeq dst 0 ref 0 (fx* total 4)) "measured NV width parity")
+      (must! (ffi-memeq out 0 rs 0 (fx* rows 8)) "measured NV dot parity"))
+    (must! (fx= (tp/cpu-pool-destroy! pool) (fx- width 1)) "benchmark worker join")
+    (must! (fx= (tp/cpu-pool-destroy! one) 0) "serial pool close")
+    (free-all! (list act q sy dst out macro ref rs))))
+;; MX quant bench over finite inputs.
+(def- bench-q-size! ((api Api) (width i64) (label str) (rows i64) (n i64)) -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((total (fx* rows n)) (x (buf (fx* total 4))) (q (buf (fx/ total 2))) (sy (buf (fx/ total 32)))
+         (pool (tp/cpu-pool-create width)) (one (tp/cpu-pool-create 1))
+         (rq (buf (fx/ total 2))) (rs (buf (fx/ total 32))))
+    (must! (fx= (tp/cpu-pool-threads pool) width) "requested benchmark width unavailable")
+    (fill! x 0 total 0)
+    (bench-mxq! api one rq rs x rows n)
+    (bench-mxq! api pool q sy x rows n)
+    (must! (ffi-memeq q 0 rq 0 (fx/ total 2)) "quant benchmark width parity")
+    (must! (ffi-memeq sy 0 rs 0 (fx/ total 32)) "quant benchmark scale parity")
+    (fill-nan! q (fx/ total 2)) (fill-nan! sy (fx/ total 32))
+    (let* ((loop (lambda (self i times)
+                   (if (fx>= i 5) times
+                     (let ((start (sys-time-ns)))
+                       (bench-mxq! api pool q sy x rows n)
+                       (self self (fx+ i 1) (insert-ns (fx- (sys-time-ns) start) times))))))
+           (times (loop loop 0 nil)) (med (nth 2 times))
+           (bytes (fx+ (fx* total 4) (fx+ (fx/ total 2) (fx/ total 32)))))
+      (must! (fx> med 0) "nonpositive benchmark interval")
+      (print (cat "BENCH " label " " (str width) "T GB/s=" (str (f64/ (f64 bytes) (f64 med)))
+                  " median_ns=" (str med) " min_ns=" (str (car times)) " max_ns=" (str (nth 4 times))
+                  " logical_bytes=" (str bytes) " unpinned (host did not enforce CPU affinity)")))
+    (must! (ffi-memeq q 0 rq 0 (fx/ total 2)) "measured quant width parity")
+    (must! (ffi-memeq sy 0 rs 0 (fx/ total 32)) "measured quant scale parity")
+    (must! (fx= (tp/cpu-pool-destroy! pool) (fx- width 1)) "benchmark worker join")
+    (must! (fx= (tp/cpu-pool-destroy! one) 0) "serial pool close")
+    (free-all! (list x q sy rq rs))))
+;; In-cache and DRAM sizes, each dispatched at 1T and 8T widths.
+(def- benchmark! ((api Api) (label str)) -> i64 (!actors !ffi !try !dyn !io)
+  (bench-size! api 1 (cat label " in-cache") 32 1024 0)
+  (bench-size! api 8 (cat label " in-cache") 32 1024 0)
+  (bench-size! api 1 (cat label " DRAM") 4096 4096 0)
+  (bench-size! api 8 (cat label " DRAM") 4096 4096 0)
+  (bench-size! api 1 (cat label " dot in-cache") 32 1024 1)
+  (bench-size! api 8 (cat label " dot in-cache") 32 1024 1)
+  (bench-size! api 1 (cat label " dot DRAM") 4096 4096 1)
+  (bench-size! api 8 (cat label " dot DRAM") 4096 4096 1)
+  (bench-nv-size! api 1 (cat label " NV in-cache") 32 1024 0)
+  (bench-nv-size! api 8 (cat label " NV in-cache") 32 1024 0)
+  (bench-nv-size! api 1 (cat label " NV DRAM") 4096 4096 0)
+  (bench-nv-size! api 8 (cat label " NV DRAM") 4096 4096 0)
+  (bench-nv-size! api 1 (cat label " NV dot in-cache") 32 1024 1)
+  (bench-nv-size! api 8 (cat label " NV dot in-cache") 32 1024 1)
+  (bench-nv-size! api 1 (cat label " NV dot DRAM") 4096 4096 1)
+  (bench-nv-size! api 8 (cat label " NV dot DRAM") 4096 4096 1)
+  (bench-q-size! api 1 (cat label " quant in-cache") 32 1024)
+  (bench-q-size! api 8 (cat label " quant in-cache") 32 1024)
+  (bench-q-size! api 1 (cat label " quant DRAM") 4096 4096)
+  (bench-q-size! api 8 (cat label " quant DRAM") 4096 4096)
+  0)
+
+;; True only for the exact value "1": ALIEN_NO_SIMD selects the scalar host mirror.
+(def- no-simd? () -> bool (!exec !ffi)
+  (equal (sh/getenv "ALIEN_NO_SIMD") "1"))
+;; True on AArch64 (native, QEMU user mode, or Apple Silicon): libc uname
+;; machine field, with no exec (QEMU user mode cannot run host utilities).
+;; Linux uses offset 260, macOS offset 1024; either matching decides.
+(def- machine-at? ((m i64) (kind i64)) -> bool !ffi
+  (if (fx= kind 0)
+    (and (= (ffi-read-u8 m 0) 97) (= (ffi-read-u8 m 1) 97) (= (ffi-read-u8 m 2) 114)
+         (= (ffi-read-u8 m 3) 99) (= (ffi-read-u8 m 4) 104) (= (ffi-read-u8 m 5) 54)
+         (= (ffi-read-u8 m 6) 52))
+    (and (= (ffi-read-u8 m 0) 97) (= (ffi-read-u8 m 1) 114) (= (ffi-read-u8 m 2) 109)
+         (= (ffi-read-u8 m 3) 54) (= (ffi-read-u8 m 4) 52))))
+(def- sysname-darwin? ((b i64)) -> bool !ffi
+  (and (= (ffi-read-u8 b 0) 68) (= (ffi-read-u8 b 1) 97) (= (ffi-read-u8 b 2) 114)
+       (= (ffi-read-u8 b 3) 119) (= (ffi-read-u8 b 4) 105) (= (ffi-read-u8 b 5) 110)))
+(def- aarch64? () -> bool (!ffi)
+  (let ((b (buf 1280)))
+    (if (not (= (c-uname b) 0))
+      (progn (c-free b) nil)
+      (let ((r (if (sysname-darwin? b)
+                 (or (machine-at? (ffi-ptr-add b 1024) 0) (machine-at? (ffi-ptr-add b 1024) 1))
+                 (or (machine-at? (ffi-ptr-add b 260) 0) (machine-at? (ffi-ptr-add b 260) 1)))))
+        (c-free b)
+        r))))
+;; Fill n bytes with 0xFF so a skipped output lane reads back NaN words.
+(def- fill-nan! ((p i64) (n i64)) -> i64 (!ffi !dyn)
+  (progn (ffi-memset p 255 n) 0))
+;; Forked FE_INVALID probe: dlsym feenableexcept at runtime, enable traps in
+;; the child only, run one finite dot, and exit cleanly. Returns false (never
+;; an error) when traps are unavailable, so AArch64/QEMU/macOS skip trap
+;; sections with [SKIP] instead of failing.
+(def- fe-traps-ok? ((api Api)) -> i64 (!ffi)
+  (let ((dst (buf 128)) (q (buf 16)) (sy (buf 1)) (act (buf 128)) (out (buf 8)) (st (buf 4)))
+    (ffi-memset q 34 16) (ffi-write-u8 sy 0 127) (fill! act 0 32 0)
+    (let ((h (c-dlopen "libm.so.6" 2)))
+      (if (= h 0)
+        (progn (free-all! (list dst q sy act out st)) 0)
+        (let ((f (c-dlsym h "feenableexcept")) (g (c-dlsym h "fedisableexcept")))
+          (must! (fx= (c-dlclose h) 0) "femath dlclose")
+          (if (or (= f 0) (= g 0))
+            (progn (free-all! (list dst q sy act out st)) 0)
+            (let ((pid (c-fork)))
+              (cond
+                ((fx< pid 0) (progn (free-all! (list dst q sy act out st)) 0))
+                ((fx= pid 0)
+                 (let ((rc (if (fx< (call-c-fn (c-fn (i32) -> i32) f 1) 0) 7
+                               (progn
+                                 (c-feclearexcept 63)
+                                 (let ((r (mxdot! api out act q sy 32)))
+                                   (call-c-fn (c-fn (i32) -> i32) g 1)
+                                   (if (and (fx= r 0) (fx= (c-fetestexcept 63) 0)) 0 1))))))
+                   (free-all! (list dst q sy act out st))
+                   (c-exit rc)
+                   0))
+                (t
+                 (let* ((got (wait-eintr! pid st)) (status (ffi-read-i32 st 0))
+                        (exited (fx= (fxand status 127) 0)) (code (fxand (fxshr status 8) 255)))
+                   (free-all! (list dst q sy act out st))
+                   (if (and (fx= got pid) exited (fx= code 0)) 1 0)))))))))))
+;; Call library init with explicit off.
+(def- call-init ((f i64) (off i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64) -> i64) f off))
+;; Strict Memcheck maps predicate. Real Memcheck maps its preload library
+;; from a valgrind directory, so only that exact path shape counts. An
+;; environment variable, a library that merely has valgrind in its name, or a
+;; vgpreload file outside such a directory must never skip a check.
+(def- maps-valgrind-strict? ((maps str)) -> bool
+  (s/contains maps "/valgrind/vgpreload_memcheck-"))
+;; True only when this process has Memcheck mapped, read from /proc/self/maps.
+(def- under-valgrind? () -> bool (!exec !ffi !fs-ro !try)
+  (if (not (sh/file-p "/proc/self/maps")) nil
+    (let ((r (xa-try (lambda () -> str (read-file "/proc/self/maps")))))
+      (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (maps-valgrind-strict? (at r 1)) nil))))
+;; Pin the detector itself: lookalike maps and the environment change nothing.
+(def- valgrind-detect! () -> i64 (!exec !ffi !fs-ro !try !dyn)
+  (must! (not (maps-valgrind-strict? "7f0000000000-7f0000001000 r-xp 00000000 00:01 1 /tmp/valgrind_fake.so")) "valgrind_*.so must not match")
+  (must! (not (maps-valgrind-strict? "7f0000000000-7f0000001000 r-xp 00000000 00:01 1 /tmp/valgrind.so")) "bare valgrind name must not match")
+  (must! (not (maps-valgrind-strict? "7f0000000000-7f0000001000 r-xp 00000000 00:01 1 /tmp/vgpreload_memcheck-amd64-linux.so")) "vgpreload outside a valgrind directory must not match")
+  (must! (not (maps-valgrind-strict? "7f0000000000-7f0000001000 r-xp 00000000 00:01 1 /opt/valgrind/vgpreload_core-amd64-linux.so")) "core preload alone must not match")
+  (must! (maps-valgrind-strict? "0483c000-0485a000 r-xp 00000000 00:01 1 /usr/libexec/valgrind/vgpreload_memcheck-amd64-linux.so") "real memcheck maps must match")
+  (let* ((before (under-valgrind?)) (saved (sh/getenv "RUNNING_UNDER_VALGRIND")))
+    (must! (fx= (c-setenv "RUNNING_UNDER_VALGRIND" "1" 1) 0) "setenv detector probe")
+    (let ((during (under-valgrind?)))
+      (if (stringp saved)
+        (must! (fx= (c-setenv "RUNNING_UNDER_VALGRIND" saved 1) 0) "restore detector env")
+        (must! (fx= (c-unsetenv "RUNNING_UNDER_VALGRIND") 0) "unset detector env"))
+      (must! (equal during before) "RUNNING_UNDER_VALGRIND=1 must be ignored")))
+  0)
+;; Temp-copy arm: dlopen path, stateless init token, baseline dispatch check,
+;; fixed-input witness, accuracy, TBI section, optional bench.
+;; Both libraries report the baseline (simd=1). Byte-distinct objects only
+;; show the arms differ, so suite! adds the marked-copy vector proof.
+(def- run-library! ((path str) (fallback bool) (bench bool)) -> i64 (!ffi !io !actors !try !dyn !fs-ro !exec)
+  (let ((h (c-dlopen path 2))
+        (label (if fallback "scalar" "native")))
+    (must! (not (= h 0)) "dlopen")
+    (let* ((api (api! h)) (off (if fallback 1 0)))
+      (must! (fx= (call-init (api-init api) off) (if fallback 0 1)) "stateless init decision")
+      (must! (fx= (call-init (api-init api) 2) 0) "init 2 selects scalar")
+      (must! (fx= (call-init (api-init api) -1) 0) "init -1 selects scalar")
+      (let ((isa (call-c-fn (c-fn () -> i64) (api-isa api))))
+        (print (cat "DISPATCH " label " simd=" (str isa)))
+        (must! (fx= isa 1) "baseline SIMD capability")
+        (witness! api)
+        (accuracy! api)
+        (tbi! api)
+        (if bench (benchmark! api label) 0)))
+    (must! (fx= (c-dlclose h) 0) "dlclose")
+    (print (cat "[PASS] " label " simd_v128_quant_fp4"))
+    0))
+;; Time single-threaded workloads on both arms and print speedup ratios.
+;; Each sample averages 16 calls, and every sample starts by NaN-filling that kind's outputs outside the
+;; clock, and the arm's outputs face the oracle as soon as its samples end.
+;; A second arm therefore cannot inherit the first arm's correct bytes, and
+;; quant verifies scales as well as packed bytes.
+(def- bench-ratio! ((native-so str) (fallback-so str)) -> i64 (!ffi !io !dyn !exec !fs-ro !try)
+  (if (under-valgrind?)
+    (progn (print "[SKIP] bench ratio skipped under Valgrind") 0)
+    (let ((h1 (c-dlopen native-so 2))
+          (h2 (c-dlopen fallback-so 2)))
+      (must! (and (not (= h1 0)) (not (= h2 0))) "ratio dlopen")
+      (let* ((a1 (api! h1)) (a2 (api! h2)) (n 32768)
+             (act (buf (fx* n 4))) (q (buf (fx/ n 2))) (sy (buf (fx/ n 16)))
+             (dst (buf (fx* n 4))) (out (buf 8)) (x (buf (fx* n 4))) (macro (buf 4)))
+        (must! (fx= (call-init (api-init a1) 0) 1) "ratio native init")
+        (must! (fx= (call-init (api-init a2) 1) 0) "ratio fallback init")
+        (let ((i1 (call-c-fn (c-fn () -> i64) (api-isa a1))) (i2 (call-c-fn (c-fn () -> i64) (api-isa a2))))
+          (print (cat "DISPATCH ratio-native simd=" (str i1)))
+          (print (cat "DISPATCH ratio-fallback simd=" (str i2)))
+          (must! (and (fx= i1 1) (fx= i2 1)) "ratio baseline dispatch"))
+        (fill! act 0 n 0) (fill! x 0 n 0) (f32! macro 0 1.5)
+        (let ((loop (lambda (self i) (if (fx>= i (fx/ n 2)) 0 (progn (ffi-write-u8 q i (fxand (fx* i 29) 255)) (self self (fx+ i 1))))))) (loop loop 0))
+        (let ((loop (lambda (self i) (if (fx>= i (fx/ n 32)) 0 (progn (ffi-write-u8 sy i 127) (self self (fx+ i 1))))))) (loop loop 0))
+        (let* ((call-it
+                 (lambda (kind api)
+                   (cond
+                     ((fx= kind 0) (mxdq! api dst q sy n))
+                     ((fx= kind 1) (mxdot! api out act q sy n))
+                     ((fx= kind 3) (nvdq! api dst q sy macro n))
+                     ((fx= kind 4) (nvdot! api out act q sy macro n))
+                     (t (mxq! api q sy x n)))))
+               (clean-it
+                 (lambda (kind)
+                   (cond
+                     ((or (fx= kind 0) (fx= kind 3)) (fill-nan! dst (fx* n 4)))
+                     ((or (fx= kind 1) (fx= kind 4)) (fill-nan! out 8))
+                     (t (progn (fill-nan! q (fx/ n 2)) (fill-nan! sy (fx/ n 32)))))))
+               (time-it
+                 (lambda (self kind api)
+                   (progn
+                     (clean-it kind) (call-it kind api)
+                     (let ((loop2
+                             (lambda (self2 i times)
+                               (if (fx>= i 7) times
+                                 (progn
+                                   (clean-it kind)
+                                   (let ((start (sys-time-ns)))
+                                     (let ((rep (lambda (self3 j)
+                                                  (if (fx>= j 16) 0 (progn (call-it kind api) (self3 self3 (fx+ j 1)))))))
+                                       (rep rep 0))
+                                     (self2 self2 (fx+ i 1) (insert-ns (fx/ (fx- (sys-time-ns) start) 16) times))))))))
+                       (nth 3 (loop2 loop2 0 nil))))))
+               (bytes (fx+ (fx+ (fx/ n 2) (fx/ n 32)) (fx* n 4))) (flops (fx* n 2))
+               (d1 (time-it time-it 0 a1)) (c1 (check-mxdq! dst q sy n 0))
+               (d2 (time-it time-it 0 a2)) (c2 (check-mxdq! dst q sy n 0))
+               (t1 (time-it time-it 1 a1))
+               (c3 (check-dot-bound! (f64@ out 0) (dot-oracle act q sy 0.0 t n 0 0.0)
+                     (abs-dot-oracle act q sy 0.0 t n 0 0.0) n "ratio MX dot native"))
+               (t2 (time-it time-it 1 a2))
+               (c4 (check-dot-bound! (f64@ out 0) (dot-oracle act q sy 0.0 t n 0 0.0)
+                     (abs-dot-oracle act q sy 0.0 t n 0 0.0) n "ratio MX dot scalar")))
+          (let ((loop (lambda (self i) (if (fx>= i (fx/ n 16)) 0 (progn (ffi-write-u8 sy i (fx+ 40 (fxmod (fx* i 7) 70))) (self self (fx+ i 1))))))) (loop loop 0))
+          (let* ((e1 (time-it time-it 3 a1)) (c5 (check-nvdq! dst q sy (f32@ macro 0) n 0))
+                 (e2 (time-it time-it 3 a2)) (c6 (check-nvdq! dst q sy (f32@ macro 0) n 0))
+                 (u1 (time-it time-it 4 a1))
+                 (c7 (check-dot-bound! (f64@ out 0) (dot-oracle act q sy (f32@ macro 0) nil n 0 0.0)
+                       (abs-dot-oracle act q sy (f32@ macro 0) nil n 0 0.0) n "ratio NV dot native"))
+                 (u2 (time-it time-it 4 a2))
+                 (c8 (check-dot-bound! (f64@ out 0) (dot-oracle act q sy (f32@ macro 0) nil n 0 0.0)
+                       (abs-dot-oracle act q sy (f32@ macro 0) nil n 0 0.0) n "ratio NV dot scalar"))
+                 (q1 (time-it time-it 2 a1)) (c9 (check-quant! x q sy n 0))
+                 (q2 (time-it time-it 2 a2)) (c10 (check-quant! x q sy n 0)))
+            (must! (and (fx> d1 0) (fx> d2 0) (fx> t1 0) (fx> t2 0) (fx> e1 0) (fx> e2 0)
+                        (fx> u1 0) (fx> u2 0) (fx> q1 0) (fx> q2 0)) "ratio positive med")
+            (print (cat "BENCH-RATIO MX dequant speedup=" (str (f64/ (f64 d2) (f64 d1))) " native_median_ns=" (str d1) " fallback_median_ns=" (str d2) " native_GB/s=" (str (f64/ (f64 bytes) (f64 d1))) " n=" (str n) " unpinned"))
+            (print (cat "BENCH-RATIO NV dequant speedup=" (str (f64/ (f64 e2) (f64 e1))) " native_median_ns=" (str e1) " fallback_median_ns=" (str e2) " native_GB/s=" (str (f64/ (f64 bytes) (f64 e1))) " n=" (str n) " unpinned"))
+            (print (cat "BENCH-RATIO MX dot speedup=" (str (f64/ (f64 t2) (f64 t1))) " native_median_ns=" (str t1) " fallback_median_ns=" (str t2) " native_GFLOP/s=" (str (f64/ (f64 flops) (f64 t1))) " n=" (str n) " unpinned"))
+            (print (cat "BENCH-RATIO NV dot speedup=" (str (f64/ (f64 u2) (f64 u1))) " native_median_ns=" (str u1) " fallback_median_ns=" (str u2) " native_GFLOP/s=" (str (f64/ (f64 flops) (f64 u1))) " n=" (str n) " unpinned"))
+            (print (cat "BENCH-RATIO quant speedup=" (str (f64/ (f64 q2) (f64 q1))) " native_median_ns=" (str q1) " fallback_median_ns=" (str q2) " native_GB/s=" (str (f64/ (f64 bytes) (f64 q1))) " n=" (str n) " unpinned"))))
+        (free-all! (list act q sy dst out x macro))
+        (must! (fx= (c-dlclose h1) 0) "ratio close native")
+        (must! (fx= (c-dlclose h2) 0) "ratio close fallback")
+        0))))
+
+;; Build helper propagating exit status with a bounded child timeout.
+(def- step! ((argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-timeout 60 nil argv "")))
+    (must! (fx= (at r 0) 0) (cat "build: " (at r 1) (at r 2))) 0))
+;; Compile one quoted policy for x86-64-linux with independent MIR
+;; verification. The AArch64 policy is plain validation arithmetic, so it
+;; builds and runs here even though live tagged accesses cannot.
+(def- compile-args! ((alien str) (source str) (opt str) (obj str) (quoted str) (extra (list str))) -> i64 !exec
+  (step! (append (list alien "--file" source "--quoted-def" quoted "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir")
+                 (append extra (list "--out-obj" obj "--emit-mir" (cat obj ".mir"))))))
+;; Compile the production source under the x86-64 address policy by default.
+(def- compile! ((alien str) (source str) (opt str) (obj str)) -> i64 !exec
+  (compile-args! alien source opt obj "v128-quant-fp4-x64" nil))
+;; Build the stateless scalar mirror by replacing only the vector call sites
+;; named in the kernel header; arithmetic and validation are untouched.
+(def- scalar-source ((source str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all (s/replace-all (s/replace-all (s/replace-all source
+    "call-leaf fp4-abs-vector" "call-leaf fp4-abs-scalar")
+    "call-leaf fp4-dequant-mx-vector" "call-leaf fp4-dequant-mx-scalar")
+    "call-leaf fp4-dequant-nv-vector" "call-leaf fp4-dequant-nv-scalar")
+    "call-leaf fp4-has-nonfinite-vector" "call-leaf fp4-has-nonfinite-scalar")
+    "fp4-dot-vector-mx act q s 0 n" "fp4-dot-scalar-mx act q s 0 n")
+    "fp4-dot-vector-nv act q s m 0 n" "fp4-dot-scalar-nv act q s m 0 n"))
+;; Require byte-distinct objects; an identical pair cannot count as two arms.
+(def- distinct-objs! ((a str) (b str) (label str)) -> i64 !exec
+  (let ((r (sh/exec-timeout 30 nil (list "cmp" "-s" a b) "")))
+    (must! (fx= (at r 0) 1) (cat "objects not byte-distinct: " label)) 0))
+;; Link a freestanding shared kernel; no unresolved library dependency is accepted.
+(def- link! ((cc (list str)) (obj str) (so str)) -> i64 !exec
+  (step! (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj))))
+
+;; One atomic bit per vector loop, inserted at a unique code anchor inside
+;; the loop itself: max-abs 1, nonfinite scan 2, MX dequant 4, NV dequant 8,
+;; MX dot 16 and NV dot 32. The scans mark with a live v128 maximum, and the
+;; dots mark in the inner group loop, so no prologue or dispatch bit can
+;; stand in for loop execution. Uniqueness is checked, because an anchor
+;; that quietly matched twice would prove less than this section claims.
+(def- marked-anchor ((source str) (bit str) (anchor str)) -> str !dyn
+  (must! (fx>= (s/index-of source anchor) 0) (cat "marked anchor missing for bit " bit))
+  (must! (fx= (s/index-of source anchor) (s/last-index-of source anchor))
+         (cat "marked anchor not unique for bit " bit))
+  (s/replace-all source anchor (cat "(static-atomic-fetch-or! fp4-marks " bit ") " anchor)))
+;; Source-marked copy of the production kernel. Only the test copy carries
+;; mutable state, which is why its build alone passes --allow-static-mut.
+(def- marked-source ((source str)) -> str !dyn
+  (let* ((a (marked-anchor source "1"
+              "(set! mx (v128-i32x4-max mx\n          (v128-i32x4-lshr (v128-i32x4-shl (load-v128-u8 x (+ off i)) 1) 1)))"))
+         (b (marked-anchor a "2"
+              "(set! mx (v128-i32x4-max mx\n          (v128-i32x4-lshr (v128-i32x4-shl (load-v128-u8 act (+ off i)) 1) 1)))"))
+         (c (marked-anchor b "4"
+              "(let* ((scale f32 (call-leaf fp4-mx-scale-f32 (ptr-load-u8 s (shr (+ off i) 5))))\n             (base i64 (shr (+ off i) 1)))"))
+         (d (marked-anchor c "8"
+              "(let* ((scale0 f32 (call-leaf fp4-e4m3-f32 (ptr-load-u8 s (shr (+ off i) 4))))"))
+         (e (marked-anchor d "16" "(set! part (f64+ part (call-leaf fp4-dot4 act q (+ off i) j)))"))
+         (f (marked-anchor e "32" "(set! part0 (f64+ part0 (call-leaf fp4-dot4 act q (+ off i) j)))")))
+    (must! (fx= (s/index-of f "(const-table FP4_LUT") (s/last-index-of f "(const-table FP4_LUT")) "marked static anchor")
+    (s/replace-all f "(const-table FP4_LUT"
+      "(static-i64 fp4-marks 0 :atomic)\n(def v128_fp4_marks_read () -> i64 (return (static-atomic-load fp4-marks)))\n(def v128_fp4_marks_reset () -> i64 (static-atomic-store! fp4-marks 0) (return 0))\n(const-table FP4_LUT")))
+;; Exact loop masks for quant, MX dequant, MX dot, NV dequant, NV dot and the
+;; two n = 16 NV cases, resetting between calls. Results still face the
+;; oracle, so a marked copy that changed semantics could not pass either.
+(def- marked-masks! ((h i64)) -> (list i64) (!ffi !dyn)
+  (let* ((api (api! h)) (readf (entry h "v128_fp4_marks_read")) (resetf (entry h "v128_fp4_marks_reset"))
+         (x (buf 256)) (q (buf 32)) (sy (buf 4)) (dst (buf 256)) (act (buf 256)) (out (buf 8)) (macro (buf 4)))
+    (fill! x 0 64 0) (fill! act 0 64 0) (f32! macro 0 1.5)
+    (call-c-fn (c-fn () -> i64) resetf)
+    (ffi-memset q 255 32) (ffi-memset sy 255 2)
+    (must! (fx= (mxq! api q sy x 64) 0) "marked quant")
+    (check-quant! x q sy 64 0)
+    (let ((m1 (call-c-fn (c-fn () -> i64) readf)))
+      (call-c-fn (c-fn () -> i64) resetf)
+      (fill-nan! dst 256)
+      (must! (fx= (mxdq! api dst q sy 64) 0) "marked MX dequant")
+      (check-mxdq! dst q sy 64 0)
+      (let ((m2 (call-c-fn (c-fn () -> i64) readf)))
+        (call-c-fn (c-fn () -> i64) resetf)
+        (must! (fx= (mxdot! api out act q sy 64) 0) "marked MX dot")
+        (check-dot-bound! (f64@ out 0) (dot-oracle act q sy 0.0 t 64 0 0.0)
+          (abs-dot-oracle act q sy 0.0 t 64 0 0.0) 64 "marked MX dot")
+        (let ((m3 (call-c-fn (c-fn () -> i64) readf)))
+          (let ((loop (lambda (self b)
+                        (if (fx>= b 4) 0 (progn (ffi-write-u8 sy b (fx+ 50 (fx* b 10))) (self self (fx+ b 1))))))) (loop loop 0))
+          (call-c-fn (c-fn () -> i64) resetf)
+          (fill-nan! dst 256)
+          (must! (fx= (nvdq! api dst q sy macro 64) 0) "marked NV dequant")
+          (check-nvdq! dst q sy (f32@ macro 0) 64 0)
+          (let ((m4 (call-c-fn (c-fn () -> i64) readf)))
+            (call-c-fn (c-fn () -> i64) resetf)
+            (must! (fx= (nvdot! api out act q sy macro 64) 0) "marked NV dot")
+            (check-dot-bound! (f64@ out 0) (dot-oracle act q sy (f32@ macro 0) nil 64 0 0.0)
+              (abs-dot-oracle act q sy (f32@ macro 0) nil 64 0 0.0) 64 "marked NV dot")
+            (let ((m5 (call-c-fn (c-fn () -> i64) readf)))
+              (call-c-fn (c-fn () -> i64) resetf)
+              (must! (fx= (nvdq! api dst q sy macro 16) 0) "marked NV dequant 16")
+              (check-nvdq! dst q sy (f32@ macro 0) 16 0)
+              (let ((m6 (call-c-fn (c-fn () -> i64) readf)))
+                (call-c-fn (c-fn () -> i64) resetf)
+                (must! (fx= (nvdot! api out act q sy macro 16) 0) "marked NV dot 16")
+                (check-dot-bound! (f64@ out 0) (dot-oracle act q sy (f32@ macro 0) nil 16 0 0.0)
+                  (abs-dot-oracle act q sy (f32@ macro 0) nil 16 0 0.0) 16 "marked NV dot 16")
+                (let ((m7 (call-c-fn (c-fn () -> i64) readf)))
+                  (free-all! (list x q sy dst act out macro))
+                  (list m1 m2 m3 m4 m5 m6 m7))))))))))
+;; Build, link and exercise one marked variant, then close it.
+(def- marked-run! ((alien str) (cc (list str)) (dir str) (name str) (source str)) -> (list i64)
+  (!exec !fs !ffi !dyn)
+  (let* ((src (cat dir "/marked-" name ".als")) (obj (cat src ".o")) (so (cat src ".so")))
+    (write-file src source)
+    (compile-args! alien src "-Os" obj "v128-quant-fp4-x64" (list "--allow-static-mut"))
+    (link! cc obj so)
+    (let ((h (c-dlopen so 2)))
+      (must! (not (= h 0)) (cat "marked dlopen " name))
+      (let ((masks (marked-masks! h)))
+        (must! (fx= (c-dlclose h) 0) (cat "marked dlclose " name))
+        masks))))
+;; A control that swaps one vector call for its scalar twin. The exact masks
+;; are pinned, so this also shows the swap changed only the loop it should.
+(def- marked-control! ((alien str) (cc (list str)) (dir str) (marked str) (name str) (old str) (new str) (want (list i64))) -> i64
+  (!exec !fs !ffi !dyn !io)
+  (must! (s/contains marked old) (cat "marked control anchor " name))
+  (let ((got (marked-run! alien cc dir name (s/replace-all marked old new))))
+    (must! (equal got want) (cat "marked control masks " name " got " (str got) " want " (str want)))
+    (must! (not (equal got (list 3 4 18 8 34 0 2))) (cat "marked control must fail the native masks " name))
+    (print (cat "[PASS] marked control loses exactly its vector loop: " name)) 0))
+;; Vector execution proof for the default suite. Native masks are
+;; quant 3 (nonfinite scan plus max-abs, around the shared scalar encoder),
+;; MX dequant 4, MX dot 18, NV dequant 8, NV dot 34, NV dequant at 16 zero,
+;; and NV dot at 16 only the vector scan. Replacing any vector call with its
+;; scalar twin changes the pinned mask, and each such swap runs here.
+(def- marked-proof! ((alien str) (cc (list str)) (dir str)) -> i64 (!exec !fs !fs-ro !ffi !dyn !io)
+  (let* ((source (read-file "ext/ml/rt_aln/cpu/simd/v128/simd_v128_quant_fp4.als"))
+         (marked (marked-source source)))
+    (must! (not (s/contains source "(static-i64")) "shipped kernel must carry no static state")
+    (must! (not (s/contains source "(static-atomic")) "shipped kernel must carry no atomics")
+    (let ((got (marked-run! alien cc dir "native" marked)))
+      (must! (equal got (list 3 4 18 8 34 0 2)) (cat "marked native masks got " (str got))))
+    (let ((got (marked-run! alien cc dir "scalar" (scalar-source marked))))
+      (must! (equal got (list 0 0 0 0 0 0 0)) (cat "marked scalar masks got " (str got))))
+    (marked-control! alien cc dir marked "abs" "call-leaf fp4-abs-vector" "call-leaf fp4-abs-scalar"
+      (list 2 4 18 8 34 0 2))
+    (marked-control! alien cc dir marked "nonfinite" "call-leaf fp4-has-nonfinite-vector" "call-leaf fp4-has-nonfinite-scalar"
+      (list 1 4 16 8 32 0 0))
+    (marked-control! alien cc dir marked "mxdq" "call-leaf fp4-dequant-mx-vector" "call-leaf fp4-dequant-mx-scalar"
+      (list 3 0 18 8 34 0 2))
+    (marked-control! alien cc dir marked "nvdq" "call-leaf fp4-dequant-nv-vector" "call-leaf fp4-dequant-nv-scalar"
+      (list 3 4 18 0 34 0 2))
+    (marked-control! alien cc dir marked "mxdot" "fp4-dot-vector-mx act q s 0 n" "fp4-dot-scalar-mx act q s 0 n"
+      (list 3 4 2 8 34 0 2))
+    (marked-control! alien cc dir marked "nvdot" "fp4-dot-vector-nv act q s m 0 n" "fp4-dot-scalar-nv act q s m 0 n"
+      (list 3 4 18 8 2 0 2))
+    (print "[PASS] marked copy proves each vector loop in all five exports") 0))
+;; Run the AArch64 address policy natively on x86-64 in the default suite.
+;; The policy quoted-def changes only validation, so an x86-64-linux build
+;; can execute tagged null, exact 2^56 endpoints, crossing refusal and tag
+;; aliasing without QEMU. Live tagged dereferences still need hardware TBI.
+(def- tbi-policy-x64! ((alien str) (cc (list str)) (dir str)) -> i64 (!exec !ffi !dyn !io)
+  (let* ((obj (cat dir "/tbi-a64-on-x64.o")) (so (cat obj ".so")))
+    (compile-args! alien "ext/ml/rt_aln/cpu/simd/v128/simd_v128_quant_fp4.als" "-Os" obj
+      "v128-quant-fp4-a64" nil)
+    (link! cc obj so)
+    (let ((h (c-dlopen so 2)))
+      (must! (not (= h 0)) "TBI policy dlopen")
+      (let ((api (api! h)))
+        (must! (fx= (call-init (api-init api) 0) 1) "TBI policy init")
+        (witness! api)
+        (tbi-overlap! api)
+        (tbi-refuse! api)
+        (wrap-empty-a64! api))
+      (must! (fx= (c-dlclose h) 0) "TBI policy dlclose"))
+    (print "[PASS] AArch64 TBI policy on x86-64: tagged null, 2^56 accepted, 2^56+1 refused, b4/b5 and b4/untagged aliasing") 0))
+
+;; Distinct semantic faults, each expected to compile byte-distinct and fail this suite.
+(def- faults () -> (list (list str))
+  (list
+    (list "E2M1 six" "(if (= code 7) (return 6.0))" "(if (= code 7) (return 5.0))")
+    (list "E2M1 half" "(if (= code 1) (return 0.5))" "(if (= code 1) (return 0.75))")
+    (list "tie 0.25" "(f32-le ax 0.25)" "(f32-le ax 0.125)")
+    (list "tie 0.75" "(f32-lt ax 0.75)" "(f32-lt ax 0.5)")
+    (list "tie 1.25" "(f32-le ax 1.25)" "(f32-le ax 1.0)")
+    (list "tie 1.75" "(f32-lt ax 1.75)" "(f32-lt ax 1.5)")
+    (list "tie 2.5" "(f32-le ax 2.5)" "(f32-le ax 2.0)")
+    (list "tie 3.5" "(f32-lt ax 3.5)" "(f32-lt ax 3.0)")
+    (list "tie 5.0" "(f32-le ax 5.0)" "(f32-le ax 4.0)")
+    (list "E8M0 clamp" "(> code 254)" "(> code 100)")
+    (list "MX subnormal" "4194304" "8388608")
+    (list "E4M3 bias" "(+ e 117)" "(+ e 116)")
+    (list "E4M3 wide bias" "(+ e 1013)" "(+ e 1012)")
+    (list "quant clamp six" "(f32-min 6.0" "(f32-min 5.0")
+    (list "quant clamp neg six" "(f32-max -6.0" "(f32-max -5.0")
+    (list "quant encoder div" "(ptr-load-f32 x (+ off i)) s)" "(ptr-load-f32 x (+ off i)) (f32* s 2.0))")
+    (list "dequant tile lane" "(load-v128-f32 tile 16)" "(load-v128-f32 tile 0)")
+    (list "abs vector shift" "(v128-i32x4-shl (load-v128-u8 x (+ off i)) 1)" "(v128-i32x4-shl (load-v128-u8 x (+ off i)) 2)")
+    (list "nonfinite vector shift" "(v128-i32x4-shl (load-v128-u8 act (+ off i)) 1)" "(v128-i32x4-shl (load-v128-u8 act (+ off i)) 2)")
+    (list "dot4 extract lane" "(v128-extract-f32 wv 0)" "(v128-extract-f32 wv 1)")
+    (list "dot4 byte" "(shr (+ aoff e) 1)" "(shr (+ aoff e) 2)")
+    (list "init nonzero" "(return (if (= off 0) 1 0))" "(return (if (= off 1) 1 0))")
+    (list "absmax mask" "2147483647" "2139095040")
+    (list "overlap adjacency" "(u< a (+ b bn))" "(u<= a (+ b bn))")
+    (list "nibble shift" "(shr b 4)" "(shr b 3)")
+    (list "decode32 lane" "(put-f32! tile 124 (bits->f32 (table-ref FP4_LUT (shr b15 4))))" "(put-f32! tile 124 (bits->f32 (table-ref FP4_LUT (bit-and b15 15))))")
+    (list "MX block" "(shr (+ off i) 5)" "(shr (+ off i) 4)")
+    (list "NV block" "(shr (+ off i) 4)" "(shr (+ off i) 3)")
+    (list "MX dot scale" "(+ code 896)" "(+ code 895)")
+    (list "NaN threshold" "2139095040" "2139095041")
+    (list "MX exponent" "(+ base 127)" "(+ base 126)")
+    (list "LUT six" "0x40C00000" "0x40A00000")
+    (list "LUT half" "0x3F000000" "0x3F400000")
+    (list "H1 f32 scale overflow" "(set! total (f64+ total (f64* part scale)))" "(set! total (f64+ total (f32->f64 (f64->f32 (f64* part scale)))))")
+    (list "M1 NV f32 scale0 overflow" "(set! total (f64+ total (f64* part0 scale0)))" "(set! total (f64+ total (f32->f64 (f64->f32 (f64* part0 scale0)))))")
+    (list "MX scale 255 accepted" "(if (> (ptr-load-u8 s i) 254) (return -1))" "(if (> (ptr-load-u8 s i) 255) (return -1))")
+    (list "M1 E4M3 macro f32 overflow" "(f64* (call-leaf fp4-e4m3-f64 (ptr-load-u8 s (shr (+ off i) 4))) macro64)" "(f32->f64 (f64->f32 (f64* (call-leaf fp4-e4m3-f64 (ptr-load-u8 s (shr (+ off i) 4))) macro64)))")
+    (list "M1 E4M3 macro f32 second half" "(f64* (call-leaf fp4-e4m3-f64 (ptr-load-u8 s (shr (+ off (+ i 16)) 4))) macro64)" "(f32->f64 (f64->f32 (f64* (call-leaf fp4-e4m3-f64 (ptr-load-u8 s (shr (+ off (+ i 16)) 4))) macro64)))")
+    (list "H2 single +Inf to NaN" "(if (= code 2) (return (bits->f64 9218868437227405312)))" "(if (= code 2) (return (bits->f64 9221120237041090560)))")
+    (list "H2 NaN to +Inf" "(return (bits->f64 9221120237041090560))" "(return (bits->f64 9218868437227405312))")
+    (list "M2 macro zero allowed" "(if (= u 0) (return -1))" "(if (= u 999) (return -1))")
+    (list "M2 macro sign allowed" "(if (not (= (bit-and u 2147483648) 0)) (return -1))" "(if (not (= (bit-and u 2147483648) 0)) (return 0))")
+    (list "M2 FP macro zero check" "(if (= u 0) (return -1))" "(if (= (f32-le (ptr-load-f32 macro 0) 0.0) 1) (return -1))")
+    (list "scale loop early exit" "(while (< i nb)" "(while (< i 1)")
+    (list "M3 NV dequant tail" "fp4-dequant-nv-scalar dst q s macro (+ off i) (- n i)" "fp4-dequant-nv-scalar dst q s macro off (- n i)")
+    (list "M3 NV dot tail" "fp4-dot-scalar-nv act q s macro (+ off i) (- n i)" "fp4-dot-scalar-nv act q s macro off (- n i)")
+    (list "H2 NV scale zero ignored" "(if (or (= code 0) (= code 8) (= scode 0)) (return 1))" "(if (or (= code 0) (= code 8)) (return 1))")
+    (list "M3 classify stop 16" "(let ((i i64 0) (has-pos i64 0) (has-neg i64 0))" "(let ((i i64 0) (has-pos i64 0) (has-neg i64 0) (n i64 16))")
+    (list "M3 classify stop 32" "(let ((i i64 0) (has-pos i64 0) (has-neg i64 0))" "(let ((i i64 0) (has-pos i64 0) (has-neg i64 0) (n i64 32))")
+    (list "M3 sign ignored" "(if (= wneg aneg) (set! has-pos 1) (set! has-neg 1))" "(set! has-pos 1)")
+    (list "M3 minus-zero nonzero" "(if (or (= code 0) (= code 8)) (return 1))" "(if (or (= code 0) (= code 9)) (return 1))")
+    (list "M3 sNaN missed" "(if (> a 2139095040) (return 1))" "(if (> a 2139095041) (return 1))")
+    (list "M4 overlap q disabled" "(ptr-addr q) (shr n 1)" "(ptr-addr q) 0")
+    (list "M4 overlap MX s disabled" "(ptr-addr s) (shr n 5)" "(ptr-addr s) 0")
+    (list "M4 overlap NV s disabled" "(ptr-addr s) (shr n 4)" "(ptr-addr s) 0")
+    (list "M4 overlap macro disabled" "(ptr-addr macro) 4" "(ptr-addr macro) 0")
+    (list "M2 small scale returns 0" "(return (bits->f64 (shl (+ code 896) 52)))" "(if (< code 2) (return 0.0) (return (bits->f64 (shl (+ code 896) 52))))")
+    (list "M3 has-nonfinite always true" "(if (>= (load-u32 tile (* j 4)) 2139095040) (return 1))" "(if (>= (load-u32 tile (* j 4)) 0) (return 1))")
+    (list "M3 NV 129 allowed" "(> (ptr-load-u8 s i) 126)" "(> (ptr-load-u8 s i) 254)")
+    (list "M3 macro minus zero allowed" "(if (not (= (bit-and u 2147483648) 0)) (return -1))" "(if (and (not (= (bit-and u 2147483648) 0)) (not (= u 2147483648))) (return -1))")
+    (list "M3 minus-zero honored" "(if (= code 8) (return -0.0))" "(if (= code 8) (return 0.0))")
+    (list "pack nibble shift" "(bit-or lo (shl hi 4))" "(bit-or lo (shl hi 3))")
+    (list "MX dq n<0 removed" "(ptr-null? dst) (ptr-null? q) (ptr-null? s) (< n 0) (> n 1073741824)" "(ptr-null? dst) (ptr-null? q) (ptr-null? s) (< 0 0) (> n 1073741824)")
+    (list "NV dq n<0 removed" "(ptr-null? dst) (ptr-null? q) (ptr-null? s) (ptr-null? macro) (< n 0) (> n 1073741824)" "(ptr-null? dst) (ptr-null? q) (ptr-null? s) (ptr-null? macro) (< 0 0) (> n 1073741824)")
+    (list "MX dot n<0 removed" "(ptr-null? out) (ptr-null? act) (ptr-null? q) (ptr-null? s) (< n 0) (> n 1073741824)" "(ptr-null? out) (ptr-null? act) (ptr-null? q) (ptr-null? s) (< 0 0) (> n 1073741824)")
+    (list "NV dot n<0 removed" "(ptr-null? out) (ptr-null? act) (ptr-null? q) (ptr-null? s) (ptr-null? macro) (< n 0) (> n 1073741824)" "(ptr-null? out) (ptr-null? act) (ptr-null? q) (ptr-null? s) (ptr-null? macro) (< 0 0) (> n 1073741824)")
+    (list "Quant n<0 removed" "(ptr-null? q) (ptr-null? s) (ptr-null? x) (< n 0) (> n 1073741824)" "(ptr-null? q) (ptr-null? s) (ptr-null? x) (< 0 0) (> n 1073741824)")
+    (list "M1 bound n<0 dropped" "(< n 0)" "(< 0 0)")
+    (list "M1 bound over cap dropped" "(> n 1073741824)" "(< 0 0)")
+    (list "MX dq cap removed" "(ptr-null? dst) (ptr-null? q) (ptr-null? s) (< n 0) (> n 1073741824)" "(ptr-null? dst) (ptr-null? q) (ptr-null? s) (< n 0) (< 0 0)")
+    (list "NV dq cap removed" "(ptr-null? dst) (ptr-null? q) (ptr-null? s) (ptr-null? macro) (< n 0) (> n 1073741824)" "(ptr-null? dst) (ptr-null? q) (ptr-null? s) (ptr-null? macro) (< n 0) (< 0 0)")
+    (list "MX dot cap removed" "(ptr-null? out) (ptr-null? act) (ptr-null? q) (ptr-null? s) (< n 0) (> n 1073741824)" "(ptr-null? out) (ptr-null? act) (ptr-null? q) (ptr-null? s) (< n 0) (< 0 0)")
+    (list "NV dot cap removed" "(ptr-null? out) (ptr-null? act) (ptr-null? q) (ptr-null? s) (ptr-null? macro) (< n 0) (> n 1073741824)" "(ptr-null? out) (ptr-null? act) (ptr-null? q) (ptr-null? s) (ptr-null? macro) (< n 0) (< 0 0)")
+    (list "Quant cap removed" "(ptr-null? q) (ptr-null? s) (ptr-null? x) (< n 0) (> n 1073741824)" "(ptr-null? q) (ptr-null? s) (ptr-null? x) (< n 0) (< 0 0)")
+    (list "PF MX dq scale" "fp4-check-mx-scales s (shr n 5)) -1) (return -1))\n  (if (= n 0) (return 0))" "fp4-check-mx-scales s (shr n 5)) 999) (return -1))\n  (if (= n 0) (return 0))")
+    (list "PF MX dot scale" "fp4-check-mx-scales s (shr n 5)) -1) (return -1))\n  (if (= n 0) (progn (ptr-put-f64! out 0 0.0) (return 0)))" "fp4-check-mx-scales s (shr n 5)) 999) (return -1))\n  (if (= n 0) (progn (ptr-put-f64! out 0 0.0) (return 0)))")
+    (list "PF NV dq scale" "fp4-check-nv-scales s (shr n 4)) -1) (return -1))\n  (if (= n 0) (return 0))" "fp4-check-nv-scales s (shr n 4)) 999) (return -1))\n  (if (= n 0) (return 0))")
+    (list "PF NV dot scale" "fp4-check-nv-scales s (shr n 4)) -1) (return -1))\n  (if (= n 0) (progn (ptr-put-f64! out 0 0.0) (return 0)))" "fp4-check-nv-scales s (shr n 4)) 999) (return -1))\n  (if (= n 0) (progn (ptr-put-f64! out 0 0.0) (return 0)))")
+    (list "PF quant scale" "(ptr-put-u8! s (shr i 5) code)" "(ptr-put-u8! s (shr i 5) 0)")
+    (list "PF MX dq empty" "(if (= n 0) (return 0))\n  (if (< n 32) (return (call-leaf fp4-dequant-mx-scalar dst q s 0 n)))" "(if (= n 0) (return -1))\n  (if (< n 32) (return (call-leaf fp4-dequant-mx-scalar dst q s 0 n)))")
+    (list "PF NV dq empty" "(if (= n 0) (return 0))\n  (let ((m f32 (ptr-load-f32 macro 0)))" "(if (= n 0) (return -1))\n  (let ((m f32 (ptr-load-f32 macro 0)))")
+    (list "PF MX dot empty" "(if (= n 0) (progn (ptr-put-f64! out 0 0.0) (return 0)))\n  (let ((has i64 (call-leaf fp4-has-nonfinite-vector act 0 n)))\n    (if (= has 1) (progn (ptr-put-f64! out 0 (call-leaf fp4-nonfinite-result (call-leaf fp4-classify-mx act q 0 n)))" "(if (= n 0) (progn (ptr-put-f64! out 0 1.0) (return 0)))\n  (let ((has i64 (call-leaf fp4-has-nonfinite-vector act 0 n)))\n    (if (= has 1) (progn (ptr-put-f64! out 0 (call-leaf fp4-nonfinite-result (call-leaf fp4-classify-mx act q 0 n)))")
+    (list "PF NV dot empty" "(if (= n 0) (progn (ptr-put-f64! out 0 0.0) (return 0)))\n  (let ((has i64 (call-leaf fp4-has-nonfinite-vector act 0 n)))\n    (if (= has 1) (progn (ptr-put-f64! out 0 (call-leaf fp4-nonfinite-result (call-leaf fp4-classify-nv act q s 0" "(if (= n 0) (progn (ptr-put-f64! out 0 1.0) (return 0)))\n  (let ((has i64 (call-leaf fp4-has-nonfinite-vector act 0 n)))\n    (if (= has 1) (progn (ptr-put-f64! out 0 (call-leaf fp4-nonfinite-result (call-leaf fp4-classify-nv act q s 0")
+    (list "cap lowered below 2^30" "(> n 1073741824)" "(> n 536870912)")
+    (list "NV scale scan stops at 12" "(if (> (ptr-load-u8 s i) 126) (return -1))" "(if (and (< i 12) (> (ptr-load-u8 s i) 126)) (return -1))")
+    (list "MX scale scan stops at 8" "(if (> (ptr-load-u8 s i) 254) (return -1))" "(if (and (< i 8) (> (ptr-load-u8 s i) 254)) (return -1))")
+    (list "quant pre-scan stops at 256" "(call-leaf fp4-has-nonfinite-vector x 0 n)" "(call-leaf fp4-has-nonfinite-vector x 0 (if (> n 256) 256 n))")
+    (list "PF quant empty" "(if (= n 0) (return 0))\n  ;; Vector classifier pre-scan natively" "(if (= n 0) (return -1))\n  ;; Vector classifier pre-scan natively")))
+
+;; True when one mutated source already appears in the seen list.
+(def- mut-seen? ((seen (list str)) (mut str)) -> bool !dyn
+  (cond
+    ((null seen) nil)
+    ((equal (car seen) mut) t)
+    (t (mut-seen? (cdr seen) mut))))
+;; Byte-distinct control objects for the code-section check below.
+(def- control-objs! ((alien str) (cc (list str)) (dir str) (source str) (opt str)) -> (pair str str) (!exec !fs !fs-ro !io)
+  (let* ((csrc (cat dir "/control.als")) (cobj (cat csrc ".o"))
+         (ssrc (cat dir "/control-scalar.als")) (sobj (cat ssrc ".o"))
+         (mirror (scalar-source source)))
+    (write-file csrc source)
+    (write-file ssrc mirror)
+    (must! (not (equal mirror source)) "scalar mirror matches native")
+    (must! (not (s/contains mirror "call-leaf fp4-abs-vector")) "abs mirror did not fire")
+    (must! (not (s/contains mirror "fp4-dot-vector-mx act")) "MX dot mirror did not fire")
+    (must! (not (s/contains mirror "fp4-dot-vector-nv act")) "NV dot mirror did not fire")
+    (must! (s/contains mirror "call-leaf fp4-dot-scalar-mx act") "MX dot mirror did not land")
+    (compile! alien csrc opt cobj)
+    (compile! alien ssrc opt sobj)
+    (distinct-objs! cobj sobj "native versus scalar mirror")
+    (cons cobj sobj)))
+;; Run mutations in child processes with bounded time; compiler failure is not a kill.
+;; Each mutant compiles native and scalar-mirror libraries, both byte-distinct
+;; from the control; the native run, the mirror run, or both must fail closed.
+(def- mutations! ((alien str) (cc (list str)) (dir str) (opt str) (exe str)) -> i64 (!exec !fs !fs-ro !io !try !dyn)
+  (let* ((source (read-file "ext/ml/rt_aln/cpu/simd/v128/simd_v128_quant_fp4.als"))
+         (ctl (control-objs! alien cc dir source opt))
+         (co (car ctl)) (so0 (cdr ctl))
+         (loop (lambda (self fs i caught skipped names seen)
+                 (if (null fs) (list caught skipped names)
+                   (let* ((fault (car fs)) (old (nth 1 fault)) (new (nth 2 fault))
+                          (src (cat dir "/mut" (str i) ".als")) (obj (cat src ".o")) (so (cat src ".so"))
+                          (ssrc (cat src ".scalar.als")) (sobj (cat ssrc ".o")) (sso (cat ssrc ".so"))
+                          (mutated (s/replace-all source old new)))
+                     (must! (s/contains source old) (cat "mutation anchor " (car fault)))
+                     (must! (not (equal mutated source)) (cat "mutant noop " (car fault)))
+                     (must! (not (mut-seen? seen mutated)) (cat "duplicate mutant " (car fault)))
+                     (write-file src mutated)
+                     (write-file ssrc (scalar-source mutated))
+                     (compile! alien src opt obj) (link! cc obj so)
+                     (compile! alien ssrc opt sobj) (link! cc sobj sso)
+                     (distinct-objs! obj co (cat "mutant code section " (car fault)))
+                     (distinct-objs! sobj so0 (cat "mutant scalar section " (car fault)))
+                     (let* (((args (list str)) (list "timeout" "-k" "5" "60" "env" (cat "ALIEN_V128_QUANT_FP4_SO=" so)
+                                        "ALIEN_V128_QUANT_FP4_FAULTS=0" "ALIEN_V128_QUANT_FP4_BENCH=0"))
+                            (a (sh/exec-timeout 65 nil (append args (list "ALIEN_NO_SIMD=0" exe)) ""))
+                            ((args2 (list str)) (list "timeout" "-k" "5" "60" "env" (cat "ALIEN_V128_QUANT_FP4_SO=" sso)
+                                        "ALIEN_V128_QUANT_FP4_FAULTS=0" "ALIEN_V128_QUANT_FP4_BENCH=0"))
+                            (b (sh/exec-timeout 65 nil (append args2 (list "ALIEN_NO_SIMD=1" exe)) "")))
+                       (if (and (equal (car fault) "M1 bound over cap dropped")
+                                (or (s/contains (cat (at a 1) (at a 2)) "[SKIP] far mmap")
+                                    (s/contains (cat (at b 1) (at b 2)) "[SKIP] far mmap")))
+                         (progn
+                           (print (cat "[SKIP] mutation mmap refused, not counted as caught: " (car fault) " native_exit=" (str (at a 0)) " fallback_exit=" (str (at b 0))))
+                           (self self (cdr fs) (fx+ i 1) caught (fx+ skipped 1)
+                             (if (equal names "") (car fault) (cat names ", " (car fault))) (cons mutated seen)))
+                         (progn
+                           (if (or (fx= (at a 0) 124) (fx= (at b 0) 124) (fx>= (at a 0) 128) (fx>= (at b 0) 128) (fx= (at a 0) 137) (fx= (at b 0) 137))
+                             (print (cat "[FAIL] mutation timeout or signal (rc=" (str (at a 0)) "/" (str (at b 0)) "): " (car fault))) 0)
+                           (must! (and (< (at a 0) 128) (< (at b 0) 128) (not (fx= (at a 0) 124)) (not (fx= (at b 0) 124))
+                                       (or (and (fx= (at a 0) 1) (s/contains (cat (at a 1) (at a 2)) "simd_v128_quant_fp4:"))
+                                           (and (fx= (at b 0) 1) (s/contains (cat (at b 1) (at b 2)) "simd_v128_quant_fp4:"))))
+                                  (cat "surviving, timed-out, or signaled mutation " (car fault) " native_exit=" (str (at a 0)) " fallback_exit=" (str (at b 0))))
+                           (print (cat "[PASS] caught planted fault: " (car fault)
+                                       " native_exit=" (str (at a 0)) " fallback_exit=" (str (at b 0))))
+                           (self self (cdr fs) (fx+ i 1) (fx+ caught 1) skipped names (cons mutated seen))))))))))
+    (must! (and (stringp exe) (sh/exec-p exe)) "mutation test executable missing")
+    (let* ((ctl-src (cat dir "/mut-noop.als")) (ctl-obj (cat ctl-src ".o")) (ctl-so (cat ctl-src ".so"))
+           (ctl-ssrc (cat dir "/mut-noop-scalar.als")) (ctl-sobj (cat ctl-ssrc ".o")) (ctl-sso (cat ctl-ssrc ".so")))
+      (write-file ctl-src source)
+      (write-file ctl-ssrc (scalar-source source))
+      (compile! alien ctl-src opt ctl-obj) (link! cc ctl-obj ctl-so)
+      (compile! alien ctl-ssrc opt ctl-sobj) (link! cc ctl-sobj ctl-sso)
+      (let ((r (sh/exec-timeout 30 nil (list "cmp" "-s" ctl-obj co) "")))
+        (must! (fx= (at r 0) 0) "noop object must be byte-identical"))
+      (let ((r (sh/exec-timeout 30 nil (list "cmp" "-s" ctl-sobj so0) "")))
+        (must! (fx= (at r 0) 0) "noop scalar object must be byte-identical"))
+      (let* (((args (list str)) (list "timeout" "-k" "5" "60" "env" (cat "ALIEN_V128_QUANT_FP4_SO=" ctl-so)
+                                         "ALIEN_V128_QUANT_FP4_FAULTS=0" "ALIEN_V128_QUANT_FP4_BENCH=0"))
+             (a (sh/exec-timeout 65 nil (append args (list "ALIEN_NO_SIMD=0" exe)) ""))
+             ((args2 (list str)) (list "timeout" "-k" "5" "60" "env" (cat "ALIEN_V128_QUANT_FP4_SO=" ctl-sso)
+                                         "ALIEN_V128_QUANT_FP4_FAULTS=0" "ALIEN_V128_QUANT_FP4_BENCH=0"))
+             (b (sh/exec-timeout 65 nil (append args2 (list "ALIEN_NO_SIMD=1" exe)) "")))
+        (must! (and (fx= (at a 0) 0) (fx= (at b 0) 0)) "noop control must survive both modes (exit 0)")
+        (print "[PASS] noop mutation survives (clean library passes both modes)")))
+    (let* ((fs (faults)) (total (len fs)) (r (loop loop fs 0 0 0 "" nil)) (caught (nth 0 r)) (skipped (nth 1 r)) (names (nth 2 r)))
+      (must! (fx>= total 40) "insufficient faults")
+      (if (fx= skipped 0)
+        (print (cat "[PASS] planted faults " (str caught) "/" (str total) " caught"))
+        (print (cat "[PASS] planted faults " (str caught) "/" (str total) " caught (" (str skipped) " skipped: " names ")"))))
+    0))
+
+;; All three optimization levels in both modes, plus optional gates.
+;; Temp-copy witness: each level links native and scalar-mirror libraries.
+(def- suite! ((alien str) (cc (list str)) (dir str) (exe str) (saved any)) -> i64 (!exec !ffi !io !fs !fs-ro !try !actors !dyn)
+  (let* ((source "ext/ml/rt_aln/cpu/simd/v128/simd_v128_quant_fp4.als")
+         (scalar (scalar-source (read-file source)))
+         (ssrc (cat dir "/scalar.als"))
+         (loop (lambda (self opts)
+                 (if (null opts) 0
+                   (let* ((opt (car opts)) (obj (cat dir "/quant" opt ".o"))
+                          (so (cat obj ".so"))
+                          (sobj (cat dir "/quant" opt "-scalar.o")) (sso (cat sobj ".so"))
+                          (bench (equal (sh/getenv "ALIEN_V128_QUANT_FP4_BENCH") "1")))
+                     (compile! alien source opt obj) (link! cc obj so)
+                     (compile! alien ssrc opt sobj) (link! cc sobj sso)
+                     (distinct-objs! obj sobj (cat opt " native versus scalar"))
+                     (run-library! so nil bench)
+                     (run-library! sso t bench)
+                     (if (equal opt "-Os") (bench-ratio! so sso) 0)
+                     (print (cat "[PASS] " opt " --verify-ir native and scalar mirror"))
+                     (self self (cdr opts)))))))
+    (write-file ssrc scalar)
+    (must! (not (equal scalar (read-file source))) "scalar mirror matches native")
+    (must! (not (s/contains scalar "call-leaf fp4-abs-vector")) "abs mirror did not fire")
+    (must! (not (s/contains scalar "fp4-dot-vector-mx act")) "MX dot mirror did not fire")
+    (must! (not (s/contains scalar "fp4-dot-vector-nv act")) "NV dot mirror did not fire")
+    (loop loop (list "-O1" "-O2" "-Os"))
+    (marked-proof! alien cc dir)
+    (tbi-policy-x64! alien cc dir)
+    (if (equal (sh/getenv "ALIEN_V128_QUANT_FP4_FAULTS") "1") (mutations! alien cc dir "-Os" exe) 0)
+    (must! (equal (sh/getenv "ALIEN_NO_SIMD") saved) "exact environment restore")
+    (print "[PASS] simd_v128_quant_fp4: all checks passed") 0))
+
+;; Do not generate core dumps from deliberately fatal controls or planted kernels.
+;; TEST_BIN is optional: standalone runs compile their own test executable.
+(def main () -> i64 (!exec !ffi !io !fs !fs-ro !try !actors !dyn)
+  (let ((rl (buf 16)))
+    (ffi-memset rl 0 16) (must! (fx= (c-setrlimit 4 rl) 0) "RLIMIT_CORE=0") (c-free rl)
+    (must! (fx= (c-prctl 4 0 0 0 0) 0) "PR_SET_DUMPABLE=0"))
+  (let ((prebuilt (sh/getenv "ALIEN_V128_QUANT_FP4_SO")))
+    (if (and (stringp prebuilt) (fx> (len prebuilt) 0))
+      (run-library! prebuilt (no-simd?)
+                    (equal (sh/getenv "ALIEN_V128_QUANT_FP4_BENCH") "1"))
+      (let ((alien (or (sh/getenv "ALIEN") "build/alien")) (cc (ch/cc-command))
+            (saved (sh/getenv "ALIEN_NO_SIMD")))
+        (must! (sh/exec-p alien) "compiler missing")
+        (must! (not (null cc)) "linker missing")
+        (sh/with-temp-dir "v128-quant-fp4" (lambda ((dir str)) -> i64
+          (let ((configured (sh/getenv "ALIEN_V128_QUANT_FP4_TEST_BIN")))
+            (if (stringp configured) (suite! alien cc dir configured saved)
+              (let ((exe (cat dir "/test")))
+                (step! (list alien "--file" "tests/ml/rt_aln/simd_v128/test_simd_v128_quant_fp4.aln"
+                  "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln" "--lib-dir" "ext"
+                  "-Os" "--link-exe" exe "--link-lib" "m" "--link-lib" "dl"))
+                (suite! alien cc dir exe saved))))))))))
