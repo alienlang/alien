@@ -1,0 +1,730 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; win64_bmp_geom_png_geom_parity_test.aln -- bmp_geom and png_geom scalar geometry on Linux and Win64.
+;;; Every probe prints one ordered LABEL=VALUE line from the live lib/image_mods/ modules
+;;; (tests/multi_target/fixtures/win64_bmp_geom_png_geom_parity), with no stored witness
+;;; values in the fixtures. The suite checks every build (Linux -O1, Linux -O2, Win64 -O1,
+;;; Win64 -O2) against the frozen expected table below (computed independently from the BMP
+;;; and ISO/IEC 15948 PNG specifications), in exact order and length, with no repeated labels,
+;;; and compares all builds byte for byte with the harness comparator. Each fixture finishes
+;;; with `complete`, must give an empty stderr, and every output is damaged and refused in
+;;; turn. Four self-tests refuse short, duplicated, wrong and out-of-order tables through the
+;;; same checker the builds are judged by. `palette-span-valid?` takes `&u8-vec`, so buffer
+;;; immutability is enforced at compile time rather than by runtime guard rows.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity/win64_bmp_geom_png_geom_parity_test.aln --no-skip
+;;; Not covered:
+;;;   - Equivalent one-operator mutations that cannot change any output: narrowing `x <= w` to
+;;;     `x < w` in `bmp-rle-run-ok?` (already refused by `n >= 1` and `n <= w - x`), widening
+;;;     `b < 1` to `b < 2` in `filter-bpp` (`max(1, ceil)`), and `paeth` sign-mask shifts 59/61
+;;;     instead of 60 (all inputs in 0..255 keep intermediates within signed 12-bit range).
+;;;   - Deeper internal `bmp-ctz32` step constants not distinguished by the probed masks, and
+;;;     `capped-product` second-branch overflow thresholds beyond the probed 2 GiB exact edges.
+;;;   - ARM64 and wasm32 builds of these modules are outside this Win64/Linux x86-64 suite.
+;;; This Not covered list names known gaps and may not be exhaustive.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Programs in largest-compile-first order; helper modules are not entry points.
+(def- programs () -> (list str) (list "pnggeom" "bmpgeom"))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_bmp_geom_png_geom_parity")
+
+;; Expected BMP table part 1.
+(def- expected-bmp-1 () -> (list str)
+  (list
+    "bmp.dib-ok-0=0"
+    "bmp.dib-ok-11=0"
+    "bmp.dib-ok-12=1"
+    "bmp.dib-ok-13=0"
+    "bmp.dib-ok-39=0"
+    "bmp.dib-ok-40=1"
+    "bmp.dib-ok-41=0"
+    "bmp.dib-ok-51=0"
+    "bmp.dib-ok-52=1"
+    "bmp.dib-ok-53=0"
+    "bmp.dib-ok-55=0"
+    "bmp.dib-ok-56=1"
+    "bmp.dib-ok-57=0"
+    "bmp.dib-ok-107=0"
+    "bmp.dib-ok-108=1"
+    "bmp.dib-ok-109=0"
+    "bmp.dib-ok-123=0"
+    "bmp.dib-ok-124=1"
+    "bmp.dib-ok-125=0"
+    "bmp.dib-ok--1=0"
+    "bmp.supported-8--1-0=0"
+    "bmp.supported-0-0-0=0"
+    "bmp.supported-1-0-0=1"
+    "bmp.supported-2-0-0=0"
+    "bmp.supported-3-0-0=0"
+    "bmp.supported-4-0-0=1"
+    "bmp.supported-8-0-0=1"
+    "bmp.supported-16-0-0=1"
+    "bmp.supported-24-0-0=1"
+    "bmp.supported-32-0-0=1"
+    "bmp.supported-33-0-0=0"
+    "bmp.supported--1-0-0=0"
+    "bmp.supported-64-0-0=0"
+    "bmp.supported-8-0-1=1"
+    "bmp.supported-8-1-0=1"
+    "bmp.supported-8-1-1=0"
+    "bmp.supported-4-1-0=0"
+    "bmp.supported-16-1-0=0"
+    "bmp.supported-4-2-0=1"
+    "bmp.supported-4-2-1=0"
+    "bmp.supported-8-2-0=0"
+    "bmp.supported-16-3-0=1"
+    "bmp.supported-32-3-0=1"
+    "bmp.supported-24-3-0=0"
+    "bmp.supported-16-6-0=1"
+    "bmp.supported-32-6-0=1"
+    "bmp.supported-8-6-0=0"
+    "bmp.supported-8-4-0=0"
+    "bmp.supported-8-5-0=0"
+    "bmp.supported--1--1-0=0"
+    "bmp.supported-8-255-0=0"
+    "bmp.palette-1-0=2"
+    "bmp.palette-1-2=2"
+    "bmp.palette-1-3=0"
+    "bmp.palette-4-0=16"
+    "bmp.palette-4-16=16"
+    "bmp.palette-4-17=0"
+    "bmp.palette-8-0=256"
+    "bmp.palette-8-255=255"
+    "bmp.palette-8-256=256"
+    "bmp.palette-8-257=0"
+    "bmp.palette-8--1=0"
+    "bmp.palette-2-0=0"
+    "bmp.palette-16-0=0"
+    "bmp.palette-0-0=0"
+    "bmp.palette-8-100=100"
+    "bmp.abs-height-0=-1"
+    "bmp.abs-height-1=1"
+    "bmp.abs-height-2147483647=2147483647"
+    "bmp.abs-height-2147483648=-1"
+    "bmp.abs-height--1=1"
+    "bmp.abs-height--2147483647=2147483647"
+    "bmp.abs-height--2147483648=-1"
+    "bmp.abs-height--2147483649=-1"
+    "bmp.abs-height-100=100"
+    "bmp.abs-height--100=100"
+    "bmp.source-row-5-1-0=0"
+    "bmp.source-row-5-1-4=4"
+    "bmp.source-row-5-0-0=4"
+    "bmp.source-row-5-0-4=0"
+    "bmp.source-row-5-0-2=2"
+    "bmp.source-row-1-0-0=0"
+    "bmp.source-row-1-1-0=0"
+    "bmp.source-row-10-0-9=0"
+    "bmp.source-row-10-0-0=9"
+    "bmp.row-stride-1-1=4"
+    "bmp.row-stride-8-1=4"
+    "bmp.row-stride-9-1=4"
+    "bmp.row-stride-32-1=4"
+    "bmp.row-stride-33-1=8"
+  ))
+
+;; Expected BMP table part 2.
+(def- expected-bmp-2 () -> (list str)
+  (list
+    "bmp.row-stride-3-4=4"
+    "bmp.row-stride-4-4=4"
+    "bmp.row-stride-5-4=4"
+    "bmp.row-stride-1-8=4"
+    "bmp.row-stride-4-8=4"
+    "bmp.row-stride-5-8=8"
+    "bmp.row-stride-2-16=4"
+    "bmp.row-stride-3-16=8"
+    "bmp.row-stride-1-24=4"
+    "bmp.row-stride-2-24=8"
+    "bmp.row-stride-1-32=4"
+    "bmp.row-stride-65535-8=65536"
+    "bmp.row-stride-65535-32=262140"
+    "bmp.row-stride-65536-8=-1"
+    "bmp.row-stride-0-8=-1"
+    "bmp.row-stride--1-8=-1"
+    "bmp.row-stride-10-2=-1"
+    "bmp.row-stride-10-0=-1"
+    "bmp.row-stride-10-33=-1"
+    "bmp.row-stride-10-64=-1"
+    "bmp.pixel-span-0-12-12-4-3-8=1"
+    "bmp.pixel-span-0-13-12-4-3-8=0"
+    "bmp.pixel-span-0-11-12-4-3-8=0"
+    "bmp.pixel-span-0-13-13-4-3-8=1"
+    "bmp.pixel-span--1-12-12-4-3-8=0"
+    "bmp.pixel-span-5-5-12-4-3-8=0"
+    "bmp.pixel-span-0-12-12-4-0-8=0"
+    "bmp.pixel-span-0-262140-262140-1-65535-1=1"
+    "bmp.pixel-span-0-262140-262140-1-65536-1=0"
+    "bmp.pixel-span-0-12-12-65536-3-8=0"
+    "bmp.pixel-span-0-12-12-4-3-33=0"
+    "bmp.pixel-span-5-17-20-4-3-8=1"
+    "bmp.pixel-span-5-16-20-4-3-8=0"
+    "bmp.pixel-span-12-12-12-4-1-8=0"
+    "bmp.ctz-0=0"
+    "bmp.ctz-1=0"
+    "bmp.ctz-2=1"
+    "bmp.ctz-3=0"
+    "bmp.ctz-4=2"
+    "bmp.ctz-128=7"
+    "bmp.ctz-256=8"
+    "bmp.ctz-240=4"
+    "bmp.ctz-65536=16"
+    "bmp.ctz-2147483648=31"
+    "bmp.ctz-2147483647=0"
+    "bmp.ctz--1=0"
+    "bmp.ctz--100=0"
+    "bmp.ctz-15790320=4"
+    "bmp.ctz-16711935=0"
+    "bmp.mask-max-63488-16=31"
+    "bmp.mask-max-2016-16=63"
+    "bmp.mask-max-31-16=31"
+    "bmp.mask-max-240-16=15"
+    "bmp.mask-max-61680-16=0"
+    "bmp.mask-max-131071-16=0"
+    "bmp.mask-max-0-16=0"
+    "bmp.mask-max--1-16=0"
+    "bmp.mask-max-65535-16=65535"
+    "bmp.mask-max-4294967295-32=4294967295"
+    "bmp.mask-max-4160749568-32=31"
+    "bmp.mask-max-16711935-32=0"
+    "bmp.mask-max-240-8=0"
+    "bmp.mask-max-240-0=0"
+    "bmp.mask-max-1-32=1"
+    "bmp.mask-max-2-32=1"
+    "bmp.mask-max-3-32=3"
+    "bmp.mask-max-5-32=0"
+    "bmp.mask-max-32768-16=1"
+    "bmp.masks-ok-63488-2016-31-0-16=1"
+    "bmp.masks-ok-2016-2016-31-0-16=0"
+    "bmp.masks-ok-61680-2016-31-0-16=0"
+    "bmp.masks-ok-63488-2016-31-65535-16=0"
+    "bmp.masks-ok-63488-2016-31-2016-16=0"
+    "bmp.masks-ok-16711680-65280-255-4278190080-32=1"
+    "bmp.masks-ok-63488-2016-31-0-8=0"
+    "bmp.scale-0-0-7=7"
+    "bmp.scale-5-0-7=7"
+    "bmp.scale-0-255-7=0"
+    "bmp.scale-128-255-7=128"
+    "bmp.scale-255-255-7=255"
+    "bmp.scale-0-1-7=0"
+    "bmp.scale-1-1-7=255"
+    "bmp.scale-1-2-7=128"
+    "bmp.scale-0-2-7=0"
+    "bmp.scale-1-3-7=85"
+    "bmp.scale-2-3-7=170"
+    "bmp.scale-10-3-7=850"
+    "bmp.scale-255-100-7=650"
+    "bmp.scale-1-100-7=3"
+    "bmp.scale-128-254-7=129"
+  ))
+
+;; Expected BMP table part 3.
+(def- expected-bmp-3 () -> (list str)
+  (list
+    "bmp.rle-run-0-0-1-1-1=1"
+    "bmp.rle-run-0-0-1-2-2=1"
+    "bmp.rle-run-1-0-1-2-2=1"
+    "bmp.rle-run-2-0-1-2-2=0"
+    "bmp.rle-run-0-1-2-2-2=1"
+    "bmp.rle-run-0-2-1-2-2=0"
+    "bmp.rle-run-0-0-3-2-2=0"
+    "bmp.rle-run-65535-0-1-65535-1=0"
+    "bmp.rle-run-0-0-1-65536-1=0"
+    "bmp.rle-run-0-0-0-2-2=0"
+    "bmp.rle-run-0-0-1-2-65536=0"
+    "bmp.rle-run-0--1-1-2-2=0"
+    "bmp.rle-run--1-0-1-2-2=0"
+    "bmp.rle-delta-0-0-0-0-1-1=1"
+    "bmp.rle-delta-0-0-1-0-1-1=1"
+    "bmp.rle-delta-0-0-2-0-1-1=0"
+    "bmp.rle-delta-0-0-0-1-1-1=0"
+    "bmp.rle-delta-0-0-0-0-1-2=1"
+    "bmp.rle-delta-0-0-255-255-256-256=1"
+    "bmp.rle-delta-0-0-0-255-1-256=1"
+    "bmp.rle-delta-0-0-0-256-1-256=0"
+    "bmp.rle-delta-0-0-256-0-300-10=0"
+    "bmp.rle-delta-0-0-255-0-300-10=1"
+    "bmp.rle-delta-0-5-10-250-20-256=1"
+    "bmp.supported-4--1-0=0"
+    "bmp.supported-16-4-0=0"
+    "bmp.supported-16-7-0=0"
+    "bmp.pixel-span-0-262144-262144-1-65536-8=0"
+    "bmp.pixel-span-0-4-4-1-1-8=1"
+    "bmp.pixel-span-0-8-11-2-1-24=1"
+    "bmp.pixel-span-0-5-11-1-1-8=1"
+    "bmp.mask-max-65536-16=0"
+    "bmp.masks-ok-0-2-1-0-16=0"
+    "bmp.masks-ok-1-0-4-0-16=0"
+    "bmp.masks-ok-1-2-0-0-16=0"
+    "bmp.masks-ok-2-48-63488-5-16=0"
+    "bmp.masks-ok-1-2-1-0-16=0"
+    "bmp.scale-0--1-7=7"
+    "bmp.scale-1-1023-7=0"
+    "bmp.scale-254-256-7=253"
+    "bmp.rle-run-0-0-1-65535-1=1"
+    "bmp.rle-run-0-0-1-1-65535=1"
+    "bmp.rle-run-0-0--1-1-1=0"
+    "bmp.rle-delta--1-0-0-0-1-1=0"
+    "bmp.rle-delta-0--1-0-0-1-1=0"
+    "bmp.rle-delta-0-0--1-0-1-1=0"
+    "bmp.rle-delta-0-0-0--1-1-1=0"
+    "bmp.rle-delta-0-0-0-256-1-300=0"
+    "bmp.rle-delta-0-0-0-0-65536-1=0"
+    "bmp.rle-delta-0-0-0-0-1-65536=0"
+    "bmp.rle-delta-0-0-0-0-0-1=0"
+    "bmp.rle-delta-1-0-0-0-1-1=1"
+    "bmp.rle-delta-0-0-0-0-65535-65535=1"
+    "bmp.supported-16--1-0=0"
+    "bmp.masks-ok-31744-992-31-32768-16=1"
+    "bmp.masks-ok-8-1-1-0-16=0"
+    "bmp.rle-delta-1-0-1-0-1-1=0"
+    "bmp.rle-delta-0-1-0-1-1-2=0"
+  ))
+
+;; Expected table of the BMP probes, in the fixture's print order.
+(def- expected-bmp () -> (list str)
+  (append (append (expected-bmp-1) (expected-bmp-2)) (expected-bmp-3)))
+;; Expected PNG table part 1.
+(def- expected-png-1 () -> (list str)
+  (list
+    "png.valid-0-1=1"
+    "png.valid-0-2=1"
+    "png.valid-0-4=1"
+    "png.valid-0-8=1"
+    "png.valid-0-16=1"
+    "png.valid-0-0=0"
+    "png.valid-0-3=0"
+    "png.valid-0-32=0"
+    "png.valid-0--1=0"
+    "png.valid-1-1=0"
+    "png.valid-1-8=0"
+    "png.valid-1-16=0"
+    "png.valid-2-8=1"
+    "png.valid-2-16=1"
+    "png.valid-2-1=0"
+    "png.valid-2-4=0"
+    "png.valid-2-32=0"
+    "png.valid-3-1=1"
+    "png.valid-3-2=1"
+    "png.valid-3-4=1"
+    "png.valid-3-8=1"
+    "png.valid-3-16=0"
+    "png.valid-3-32=0"
+    "png.valid-4-8=1"
+    "png.valid-4-16=1"
+    "png.valid-4-4=0"
+    "png.valid-6-8=1"
+    "png.valid-6-16=1"
+    "png.valid-6-1=0"
+    "png.valid-5-8=0"
+    "png.valid-7-8=0"
+    "png.valid-255-8=0"
+    "png.valid--1-8=0"
+    "png.raw-ch-0=1"
+    "png.raw-ch-3=1"
+    "png.raw-ch-2=3"
+    "png.raw-ch-4=2"
+    "png.raw-ch-1=4"
+    "png.raw-ch-5=4"
+    "png.raw-ch-6=4"
+    "png.raw-ch-7=4"
+    "png.raw-ch-255=4"
+    "png.raw-ch--1=4"
+    "png.row-bytes-1-0-1=1"
+    "png.row-bytes-7-0-1=1"
+    "png.row-bytes-8-0-1=1"
+    "png.row-bytes-9-0-1=2"
+    "png.row-bytes-1-0-16=2"
+    "png.row-bytes-3-2-8=9"
+    "png.row-bytes-2-2-16=12"
+    "png.row-bytes-1-4-8=2"
+    "png.row-bytes-1-6-8=4"
+    "png.row-bytes-5-6-16=40"
+    "png.row-bytes-0-0-8=0"
+    "png.row-bytes-65535-6-16=524280"
+    "png.filter-bpp-0-1=1"
+    "png.filter-bpp-0-16=2"
+    "png.filter-bpp-2-8=3"
+    "png.filter-bpp-2-16=6"
+    "png.filter-bpp-4-8=2"
+    "png.filter-bpp-6-8=4"
+    "png.filter-bpp-6-16=8"
+    "png.filter-bpp-0-8=1"
+    "png.a7-x0--1=0"
+    "png.a7-y0--1=0"
+    "png.a7-dx--1=1"
+    "png.a7-dy--1=2"
+    "png.a7-kx--1=0"
+    "png.a7-ky--1=1"
+    "png.a7-x0-0=0"
+    "png.a7-y0-0=0"
+    "png.a7-dx-0=8"
+    "png.a7-dy-0=8"
+    "png.a7-kx-0=3"
+    "png.a7-ky-0=3"
+    "png.a7-x0-1=4"
+    "png.a7-y0-1=0"
+    "png.a7-dx-1=8"
+    "png.a7-dy-1=8"
+    "png.a7-kx-1=3"
+    "png.a7-ky-1=3"
+    "png.a7-x0-2=0"
+    "png.a7-y0-2=4"
+    "png.a7-dx-2=4"
+    "png.a7-dy-2=8"
+    "png.a7-kx-2=2"
+    "png.a7-ky-2=3"
+    "png.a7-x0-3=2"
+    "png.a7-y0-3=0"
+    "png.a7-dx-3=4"
+  ))
+
+;; Expected PNG table part 2.
+(def- expected-png-2 () -> (list str)
+  (list
+    "png.a7-dy-3=4"
+    "png.a7-kx-3=2"
+    "png.a7-ky-3=2"
+    "png.a7-x0-4=0"
+    "png.a7-y0-4=2"
+    "png.a7-dx-4=2"
+    "png.a7-dy-4=4"
+    "png.a7-kx-4=1"
+    "png.a7-ky-4=2"
+    "png.a7-x0-5=1"
+    "png.a7-y0-5=0"
+    "png.a7-dx-5=2"
+    "png.a7-dy-5=2"
+    "png.a7-kx-5=1"
+    "png.a7-ky-5=1"
+    "png.a7-x0-6=0"
+    "png.a7-y0-6=1"
+    "png.a7-dx-6=1"
+    "png.a7-dy-6=2"
+    "png.a7-kx-6=0"
+    "png.a7-ky-6=1"
+    "png.a7-x0-7=0"
+    "png.a7-y0-7=0"
+    "png.a7-dx-7=1"
+    "png.a7-dy-7=2"
+    "png.a7-kx-7=0"
+    "png.a7-ky-7=1"
+    "png.a7-passw-8-0=1"
+    "png.a7-passw-9-0=2"
+    "png.a7-passw-8-1=1"
+    "png.a7-passw-12-1=1"
+    "png.a7-passw-13-1=2"
+    "png.a7-passw-1-0=1"
+    "png.a7-passw-4-1=0"
+    "png.a7-passw-5-1=1"
+    "png.a7-passw-0-0=0"
+    "png.a7-passw-16-2=4"
+    "png.a7-passw-5-3=1"
+    "png.a7-passw-3-4=2"
+    "png.a7-passw-7-5=3"
+    "png.a7-passw-2-6=2"
+    "png.a7-passw-1-6=1"
+    "png.a7-passw-20-3=5"
+    "png.a7-passh-8-0=1"
+    "png.a7-passh-9-0=2"
+    "png.a7-passh-4-2=0"
+    "png.a7-passh-5-2=1"
+    "png.a7-passh-1-6=0"
+    "png.a7-passh-2-6=1"
+    "png.a7-passh-10-1=2"
+    "png.a7-passh-6-3=2"
+    "png.a7-passh-3-4=1"
+    "png.a7-dstx-0-0=0"
+    "png.a7-dstx-0-1=8"
+    "png.a7-dstx-1-2=20"
+    "png.a7-dstx-3-3=14"
+    "png.a7-dstx-6-5=5"
+    "png.a7-dstx-2-7=28"
+    "png.a7-dsty-0-2=16"
+    "png.a7-dsty-2-2=20"
+    "png.a7-dsty-6-3=7"
+    "png.a7-scatter-8-4-0-1-0=32"
+    "png.a7-scatter-8-4-1-0-0=16"
+    "png.a7-scatter-8-1-6-1-1=25"
+    "png.a7-scatter-10-3-3-2-1=150"
+    "png.a7-rowstart-8-4-0-1=256"
+    "png.a7-rowstart-8-4-2-0=128"
+    "png.a7-step-4-0=32"
+    "png.a7-step-4-6=4"
+    "png.a7-step-1-3=4"
+    "png.a7-step-3-4=6"
+    "png.expected-1-1-0-8-0=2"
+    "png.expected-1-1-0-8-1=2"
+    "png.expected-8-8-2-8-0=200"
+    "png.expected-8-8-2-8-1=207"
+    "png.expected-8-8-0-1-0=16"
+    "png.expected-8-8-0-1-1=30"
+    "png.expected-0-8-2-8-0=-1"
+    "png.expected-8-0-2-8-0=-1"
+    "png.expected-2147483647-1-0-1-0=268435457"
+    "png.expected-2147483648-1-0-1-0=-1"
+    "png.expected-1-1073741824-0-8-0=2147483648"
+    "png.expected-1-1073741825-0-8-0=-1"
+    "png.expected-2-1073741824-0-8-0=-1"
+    "png.expected-7-268435456-0-8-0=2147483648"
+    "png.expected-7-268435457-0-8-0=-1"
+    "png.expected-3-5-2-16-0=95"
+    "png.expected-3-5-2-16-1=100"
+    "png.expected-64-64-6-8-1=16504"
+    "png.expected-8-8-2-8-2=-1"
+  ))
+
+;; Expected PNG table part 3.
+(def- expected-png-3 () -> (list str)
+  (list
+    "png.expected-8-8-2-8--1=-1"
+    "png.expected-8-8-1-8-0=-1"
+    "png.expected-8-8-0-3-0=-1"
+    "png.expected-8-8-2-4-0=-1"
+    "png.expected-100-1-0-1-1=19"
+    "png.expected-17-13-6-16-1=1794"
+    "png.expected-1-1073741824-0-8-1=2147483648"
+    "png.expected-1-1073741825-0-8-1=-1"
+    "png.paeth-0-0-0=0"
+    "png.paeth-255-255-255=255"
+    "png.paeth-100-50-20=100"
+    "png.paeth-10-200-100=100"
+    "png.paeth-50-10-200=10"
+    "png.paeth-0-255-255=0"
+    "png.paeth-255-0-128=128"
+    "png.paeth-128-128-128=128"
+    "png.paeth-1-0-0=1"
+    "png.paeth-0-1-1=0"
+    "png.paeth-77-33-155=33"
+    "png.paeth-200-100-150=150"
+    "png.paeth-0-50-20=20"
+    "png.valid-3--1=0"
+    "png.a7-passw--2--1=0"
+    "png.a7-passh--2--1=0"
+    "png.expected-4-1-0-1-1=6"
+    "png.expected-5-1-0-1-1=8"
+    "png.expected-9-1-0-1-1=8"
+    "png.expected-12-1-0-1-1=8"
+    "png.expected-13-1-0-1-1=8"
+    "png.expected-1-4-0-1-1=8"
+    "png.expected-1-5-0-1-1=10"
+    "png.expected-1-9-0-1-1=18"
+    "png.expected-1-12-0-1-1=24"
+    "png.expected-1-13-0-1-1=26"
+    "png.expected-2-1-0-1-1=4"
+    "png.expected-3-1-0-1-1=6"
+    "png.expected-6-1-0-1-1=8"
+    "png.expected-7-1-0-1-1=8"
+    "png.expected-1-2-0-1-1=4"
+    "png.expected-1-3-0-1-1=6"
+    "png.expected-1-6-0-1-1=12"
+    "png.expected-1-7-0-1-1=14"
+    "png.expected-5-5-0-1-1=22"
+    "png.expected-3-3-0-1-1=12"
+    "png.expected-9-9-0-1-1=42"
+    "png.expected-2147483647-1-0-8-0=2147483648"
+    "png.expected-2-268435455-6-8-0=-1"
+    "png.expected-715827882-3-0-8-0=-1"
+    "png.expected-1-1073741825-2-8-1=-1"
+    "png.expected-2147483645-1-0-8-1=-1"
+    "png.expected-2147483644-1-0-8-1=2147483648"
+    "png.paeth-tie-0-3-1=3"
+    "png.paeth-tie-3-0-1=3"
+    "png.paeth-tie-0-3-2=0"
+    "png.paeth-tie-3-0-2=0"
+    "png.paeth-tie-255-252-254=252"
+    "png.paeth-tie-252-255-254=252"
+    "png.pal-span-pn100-hit0=0"
+    "png.pal-span-pn100-hit1=0"
+    "png.pal-span-pn100-hit2=0"
+    "png.pal-span-pn100-hit3=0"
+    "png.pal-span-pn100-hit4=0"
+    "png.pal-span-pn100-hit5=0"
+    "png.pal-span-pn100-hit6=0"
+    "png.pal-span-pn100-under=1"
+    "png.pal-span-all-under=1"
+    "png.pal-span-hit-equal=0"
+    "png.pal-span-hit-over=0"
+    "png.pal-span-pn127-hit0=0"
+    "png.pal-span-pn127-under=1"
+    "png.pal-span-pn128-zeros=1"
+    "png.pal-span-pn128-under=1"
+    "png.pal-span-pn128-hit0=0"
+    "png.pal-span-pn128-hit6=0"
+    "png.pal-span-pn129-under=1"
+    "png.pal-span-pn129-hit0=0"
+    "png.pal-span-pn200-under=1"
+    "png.pal-span-pn200-hit3=0"
+    "png.pal-span-pn255-under7=1"
+    "png.pal-span-pn255-hit5=0"
+    "png.pal-span-pn255-hit=0"
+    "png.pal-span-pn256=1"
+    "png.pal-span-pn257=1"
+    "png.pal-span-empty=1"
+    "png.pal-span-pn0-hit=0"
+    "png.pal-span-pn0-empty=1"
+    "png.pal-span-neg=0"
+    "png.pal-span-len7-under=1"
+    "png.pal-span-len8-hit=0"
+    "png.pal-span-len17-hit=0"
+  ))
+
+;; Expected PNG table part 4.
+(def- expected-png-4 () -> (list str)
+  (list
+    "png.pal-span-off1-under=1"
+    "png.pal-span-off1-hit=0"
+    "png.pal-span-off3-pn128-under=1"
+    "png.pal-span-off3-pn128-hit=0"
+    "png.pal-span-off7-tail-under=1"
+    "png.pal-span-off7-tail-hit=0"
+    "png.paeth-sweep-sum=2139095040"
+    "png.expected-6-1-0-8-1=10"
+    "png.expected-34-1-0-1-1=10"
+    "png.pal-span-step7-len9-pn2=0"
+    "png.pal-span-lo89-len14-pn90=1"
+    "png.pal-span-v128-len7-pn127=0"
+  ))
+
+;; Expected table of the PNG probes, in the fixture's print order.
+(def- expected-png () -> (list str)
+  (append (append (append (expected-png-1) (expected-png-2)) (expected-png-3)) (expected-png-4)))
+;; The expected table for one program title.
+(def- expected-of ((title str)) -> (list str)
+  (if (equal title "pnggeom") (expected-png) (expected-bmp)))
+
+;; Label of one table entry: the text before the separator.
+(def- label-of ((line str)) -> str (sub line 0 (s/index-of line "=")))
+
+;; True when two ordered line lists are equal entry for entry.
+(def- lines-eq-idx? ((got (list str)) (want (list str)) (i i64)) -> bool
+  (if (fx>= i (len want)) t
+    (and (equal (nth i got) (nth i want)) (lines-eq-idx? got want (fx+ i 1)))))
+
+;; True when no label repeats in the expected table.
+(def- no-dups-aux? ((want (list str)) (seen (map str bool))) -> bool
+  (if (null want) t
+    (let ((k (label-of (car want))))
+      (if (has seen k) nil (no-dups-aux? (cdr want) (put seen k t))))))
+
+;; The ordered table of a program output: lines before the completion marker.
+(def- table-lines ((text str)) -> (list str)
+  (let ((ls (s/split-lines text)))
+    (if (or (null ls) (not (equal (car (reverse ls)) "complete"))) nil (reverse (cdr (reverse ls))))))
+
+;; The real ordered checker: length, order, values and the no-repeated-label rule all hold.
+(def check-ordered ((text str) (want (list str))) -> bool
+  (let ((got (table-lines text)))
+    (and (fx= (len got) (len want)) (no-dups-aux? want (map)) (lines-eq-idx? got want 0))))
+
+;; Short table refused: a missing trailing entry fails by length.
+(def- selftest-short? ((want (list str))) -> bool
+  (not (check-ordered (table-text (butlast want)) want)))
+
+;; Build a program-output body from table lines plus the completion marker.
+(def- table-text ((want (list str))) -> str
+  (cat (join-lines want) "complete\n"))
+
+;; Join lines with line feeds.
+(def- join-lines ((xs (list str))) -> str
+  (if (null xs) "" (cat (car xs) "\n" (join-lines (cdr xs)))))
+
+;; Duplicated label in the expected table refused: the second entry repeats the first.
+(def- selftest-dup? ((want (list str))) -> bool
+  (let ((dup (cons (car want) (cons (car want) (cdr (cdr want))))))
+    (not (check-ordered (table-text dup) dup))))
+
+;; Wrong value refused: the last entry carries a different value under the same label.
+(def- selftest-value? ((want (list str))) -> bool
+  (not (check-ordered (cat (join-lines (butlast want)) (changed-last want) "complete\n") want)))
+
+;; The last entry with its value changed.
+(def- butlast ((xs (list str))) -> (list str)
+  (if (null (cdr xs)) nil (cons (car xs) (butlast (cdr xs)))))
+
+;; The last entry with a wrong value.
+(def- changed-last ((xs (list str))) -> str
+  (cat (label-of (car (reverse xs))) "=wrong\n"))
+
+;; Out-of-order entries refused: the first two entries are swapped.
+(def- selftest-order? ((want (list str))) -> bool
+  (not (check-ordered (table-text (cons (nth 1 want) (cons (car want) (cdr (cdr want))))) want)))
+
+;; Give every executable its own bounded run and separate stdout and stderr files.
+;; 120 seconds leaves room for a cold private prefix and its Wine server on this host.
+(def- make-jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs)
+    nil
+    (let ((b (car bs)))
+      (cons (vec vars 120 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (make-jobs env (cdr bs) vars runner)))))
+
+;; Only successful, silent-on-stderr and complete executions may serve as references or comparisons.
+(def- checked-output ((st (list i64)) (b h/Build) (r h/Run)) -> (pair (list i64) bool) !io
+  (let* ((st1 (h/check-run st (cat (h/label b) " runs") r))
+         (ok (and (fx= (at r 0) 0) (equal (at r 2) "") (s/ends-with (at r 1) "\ncomplete\n"))))
+    (if (and (fx= (at r 0) 0) (not (equal (at r 2) ""))) (print (at r 2)) nil)
+    (cons (tally3-check st1 (cat (h/label b) " finishes with status 0, empty stderr and end mark") ok) ok)))
+
+;; Pass the changes through the same comparator that decides parity, for every build.
+(def- check-damage ((st (list i64)) (b h/Build) (text str) (ok bool)) -> (list i64) !io
+  (tally3-check st (cat (h/label b) " refuses changed output")
+    (and ok (h/tampering-refused? text) (not (h/same? text (cat text "x"))))))
+
+;; Keep only validated Linux -O1 outputs as reference bytes.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs)
+    (cons st refs)
+    (let* ((b (car bs)) (r (car rs)) (text (at r 1)) (checked (checked-output st b r)) (ok (cdr checked))
+           (st1 (tally3-check (car checked) (cat (h/label b) " matches the ordered expected table")
+                  (and ok (check-ordered text (expected-of (h/title b)))))))
+      (references (check-damage st1 b text ok) (cdr bs) (cdr rs)
+        (if ok (put refs (h/title b) text) refs)))))
+
+;; Compare every other valid build with Linux -O1, its ordered table and its own damage.
+(def- comparisons ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs)
+    st
+    (let* ((b (car bs)) (r (car rs)) (text (at r 1)) (checked (checked-output st b r)) (ok (cdr checked))
+           (st1 (tally3-check (car checked) (cat (h/label b) " prints byte-identical checked values")
+                  (and ok (h/same? (get-or refs (h/title b) "") text))))
+           (st2 (tally3-check st1 (cat (h/label b) " matches the ordered expected table")
+                  (and ok (check-ordered text (expected-of (h/title b)))))))
+      (comparisons (check-damage st2 b text ok) (cdr bs) (cdr rs) refs))))
+
+;; Compile with the harness shared worker budget and check COFF before linking.
+;; Link-all validates PE and its exact-name system DLL allowlist before any Windows execution.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t))) (all (append l1 l2 wins))
+         (st0 (tally3-check (tally3-check (tally3-check (tally3-check (list 0 0 0)
+                 "ordered checker refuses a short table" (selftest-short? (expected-bmp)))
+                 "ordered checker refuses a repeated label" (selftest-dup? (expected-bmp)))
+                 "ordered checker refuses a wrong value" (selftest-value? (expected-bmp)))
+                 "ordered checker refuses out-of-order entries" (selftest-order? (expected-bmp))))
+         (st (h/check-compiled st0 env all (h/compile-all env (fixtures) all))))
+    (if (fx> (nth 1 st) 0)
+      st
+      (let* ((ref (references st l1 (h/run-files env (h/compilers) (make-jobs env l1 nil nil)) (map)))
+             (st1 (comparisons (car ref) l2 (h/run-files env (h/compilers) (make-jobs env l2 nil nil)) (cdr ref))))
+        (if (not (equal (h/tools-no-linker tools) ""))
+          st1
+          (let ((st2 (h/link-all st1 env wins tools)))
+            (if (or (fx> (nth 1 st2) 0) (not (equal (h/tools-no-runner tools) "")))
+              st2
+              ;; Serialize Wine startup and execution in the suite-private prefix.
+              (comparisons st2 wins
+                (h/run-files env 1 (make-jobs env wins (h/wine-vars env tools) (list (h/tools-runner tools))))
+                (cdr ref)))))))))
+
+;; Require a harness-owned Wine prefix and give commands the standard 520-second budget.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_bmp_geom_png_geom_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_bmp_geom_png_geom_parity: unset WINEPREFIX to use a private prefix") 1)))
