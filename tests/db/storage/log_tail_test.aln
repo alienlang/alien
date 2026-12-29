@@ -1,0 +1,183 @@
+;;; tests/db/storage/log_tail_test.aln -- db.log_tail: the end of a log is kept in a file before it is cut off
+;;; Run with: build/alien -O2 --lib-dir lib --file tests/db/storage/log_tail_test.aln --run main
+;;; 1. The file has the bytes and its first line, for ends around the piece of 1 MiB; tail-cut cuts the log there. A place that isn't in the
+;;;    log, an end that is not its end, nothing to cut, or no regular file: an error, and nothing changes, with sync and without.
+;;; 2. The file is new each time, with mode 0600 whatever the log and the umask are. Whatever stands at a name stays as it is: a whole copy, a
+;;;    part of one, a link, a folder, a pipe. After 1,000 names it is an error. A strange name of the log is one word.
+;;; 3. The bytes can't be kept: the log stays as it is, and nothing of the file is left.
+;;; 4. Under strace, every read, write, sync and cut fails once and is the moment of a kill once: the bytes are in the log, or whole in the
+;;;    file, and the text says which. The first line comes after the syncs of the bytes and of the folder, and the cut after all. A log that
+;;;    grows or shrinks during any of these syncs is an error. A cut that reports an error is "did not cut" only when the length is as before.
+;;;    TailPowerSafe is refused on Apple and where the system can't be recognized.
+(import result :as res)
+(import db.log_tail :as lt)
+(import sh :as sh)
+(import str :as s)
+
+(def- chk ((label str) (ok-p bool)) -> bool !io (if ok-p t (progn (print (cat "[FAIL] log_tail_test: " label)) nil)))
+(def- zeros ((n i64)) -> str (bytes-from-tvec (u8-vec-make n 0) 0 n))
+(def- text-of ((path str)) -> str !fs-ro (if (null (sys-stat path)) "no such file" (read-file path)))
+(def- says-part ((text str) (part str)) -> bool (fx>= (string-find text part 0) 0))
+(def- err? ((r (res/Result str str))) -> bool (match r ((res/Err _) t) (_ nil)))
+(def- show ((r (res/Result str str))) -> str (match r ((res/Ok x) x) ((res/Err e) (cat "error: " e))))
+
+
+;; What the file for the bytes tail from off on of a log named x.log has to be: its first line has room for the longest checksum.
+(def- kept-text ((off i64) (tail str)) -> str
+  (let ((c (str (crc32c-str 0 tail 0 (len tail))))) (cat "ADBX1 x.log " (str off) " " (str (len tail)) " " c (spaces (fx- 10 (len c))) "\n" tail)))
+(def- spaces ((n i64)) -> str (bytes-from-tvec (u8-vec-make n 32) 0 n))
+;; What an open does with its log at p.
+(def- with-log ((p str) (cut bool) (off i64) (end i64) (how lt/TailSafety)) -> (res/Result str str) (!fs !fs-ro !try)
+  (let* ((fd (fd-open p 2 0)) (x (if cut (lt/tail-cut fd p off end how) (lt/tail-keep fd p off end how))) (_c (fd-close fd))) x))
+(def- cut-at ((p str) (off i64) (end i64)) -> (res/Result str str) (!fs !fs-ro !try) (with-log p t off end (lt/TailSynced)))
+(def- keep-at ((p str) (off i64) (end i64) (sync bool)) -> (res/Result str str) (!fs !fs-ro !try) (with-log p nil off end (if sync (lt/TailSynced) (lt/TailUnsynced))))
+;; A folder with the log "head" and tail.
+(def- fresh ((dir str) (tail str)) -> str (!fs !exec)
+  (let* ((_r (sh/rm-rf dir)) (_m (sys-mkdir dir)) (p (cat dir "/x.log")) (_w (write-file p (cat "head" tail)))) p))
+
+;; 1.
+(def- sizes ((dir str) (ns (list i64))) -> bool (!io !fs !fs-ro !try !exec)
+  (or (null ns)
+      (let* ((n (car ns)) (tail (cat (zeros (fx- n 1)) "Z")) (p (fresh dir tail)) (k (keep-at p 4 (fx+ n 4) t)) (same (equal (text-of p) (cat "head" tail)))
+             (r (cut-at p 4 (fx+ n 4))) (second (cat p ".cut-4-2")) (note (show r)))
+        (and (chk (cat (str n) " bytes kept: " (show k)) (and (equal (show k) (cat p ".cut-4")) same (equal (text-of (cat p ".cut-4")) (kept-text 4 tail))))
+             (chk (cat (str n) " bytes cut: " note)
+                  (and (equal note (cat "cut " (str n) " bytes at 4 of x.log. No whole commit could be read at that place, so an acknowledged one may be missing. The bytes are in x.log.cut-4-2"))
+                       (equal (text-of p) "head") (equal (text-of second) (kept-text 4 tail)) (equal (s/sort-strings (sys-readdir dir)) (list "x.log" "x.log.cut-4" "x.log.cut-4-2"))))
+             (sizes dir (cdr ns))))))
+(def- wrong-args ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((p (fresh dir "tail")) (rs (list (cut-at p 4 7) (cut-at p 4 9) (cut-at p 8 8) (cut-at p 9 8) (cut-at p -1 8) (keep-at p 4 7 t)
+                   (keep-at p 4 6 nil) (keep-at p 4 99 nil) (keep-at p 8 8 nil) (keep-at p -1 8 nil))) (q (fresh (cat dir "0") "tail")) (all (cut-at q 0 8)))
+    (and (chk (cat "wrong places: " (str rs)) (all-errs rs)) (chk "a wrong place has no number of bytes" (says-part (show (cut-at p 8 4)) "did not cut, nothing at 8 of x.log: this is no place in it. ")) (chk (cat "the whole log: " (show all)) (and (res/ok-p all) (equal (text-of q) "") (equal (text-of (cat q ".cut-0")) (kept-text 0 "headtail"))))
+         (chk "wrong places change nothing" (and (equal (text-of p) "headtail") (equal (sys-readdir dir) (list "x.log"))))
+         (chk "a cut without a sync is refused" (and (says-part (show (with-log p t 4 8 (lt/TailUnsynced))) "error: could not keep, and so did not cut, 4 bytes at 4 of x.log: a cut has to be synced. ") (equal (text-of p) "headtail")))
+         (chk "a power failure too" (equal (show (with-log p nil 4 8 (lt/TailPowerSafe))) (cat p ".cut-4")))
+         (chk "the other texts" (and (equal (lt/tail-left-note p 4 8) "left out 4 bytes at 4 of x.log. No whole commit could be read at that place, so an acknowledged one may be missing. The file is unchanged")
+                                     (equal (lt/tail-stuck-note p 4 8 "why") "could not keep, and so did not cut, 4 bytes at 4 of x.log: why. No whole commit could be read at that place, so an acknowledged one may be missing")))
+         (let* ((nul (fd-open "/dev/null" 2 0)) (r (show (lt/tail-keep nul "/dev/null" 0 4 (lt/TailSynced)))) (_c (fd-close nul))) (chk (cat "a device: " r) (equal r "error: it is no regular file"))))))
+(def- all-errs ((rs (list (res/Result str str)))) -> bool (or (null rs) (and (err? (car rs)) (all-errs (cdr rs)))))
+
+;; 2. files: (suffix . content) beside the log. The bytes have to land under the suffix want, and the others stay.
+(def- named ((dir str) (what str) (files (list (pair str str))) (link str) (want str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((p (fresh dir "tail")) (_f (write-all p files)) (_l (if (equal link "") 0 (car (sys-exec (list "ln" "-s" link (cat p ".cut-4")) "")))) (r (cut-at p 4 8)))
+    (chk (cat what ": " (show r)) (and (says-part (show r) (cat "The bytes are in x.log" want)) (equal (text-of (cat p want)) (kept-text 4 "tail")) (equal (text-of p) "head") (all-there p files)))))
+(def- write-all ((p str) (fs (list (pair str str)))) -> bool !fs (if (null fs) t (progn (write-file (cat p (car (car fs))) (cdr (car fs))) (write-all p (cdr fs)))))
+(def- all-there ((p str) (fs (list (pair str str)))) -> bool !fs-ro (or (null fs) (and (equal (text-of (cat p (car (car fs)))) (cdr (car fs))) (all-there p (cdr fs)))))
+;; The last name that is tried, and none left.
+(def- many ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((p (fresh dir "tail")) (_1 (write-file (cat p ".cut-4") "x")) (_n (fill-names p 2 999)) (last (cat p ".cut-4-1000")) (r (keep-at p 4 8 t)) (k (text-of last)) (q (cut-at p 4 8)))
+    (chk (cat "a thousand names: " (show r) " " (show q)) (and (equal (show r) last) (equal k (kept-text 4 "tail")) (says-part (show q) "there are 1000 copies for this place, remove old ones") (equal (text-of p) "headtail") (fx= (len (sys-readdir dir)) 1001)))))
+(def- fill-names ((p str) (i i64) (n i64)) -> bool !fs (or (fx> i n) (progn (write-file (cat p ".cut-4-" (str i)) "x") (fill-names p (fx+ i 1) n))))
+(def- names ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((k (kept-text 4 "tail")) (n (len k)) (a ".cut-4"))
+    (and (named dir "a whole copy" (list (cons a k)) "" ".cut-4-2") (named dir "a part of one" (list (cons a (sub k 0 (fx- n 1)))) "" ".cut-4-2") (named dir "an empty file" (list (cons a "")) "" ".cut-4-2") (named dir "two others" (list (cons a "x") (cons ".cut-4-2" "")) "" ".cut-4-3") (many dir)
+         (named dir "a link to the log" nil "x.log" ".cut-4-2") (named dir "a link to nothing" nil "nothing" ".cut-4-2") (chk "nothing came of that link" (null (sys-lstat (cat dir "/nothing")))))))
+(def- mode-of ((path str)) -> i64 !fs-ro (fxand (nth 2 (sys-stat path)) 4095))
+(def- modes ((dir str) (ms (list str))) -> bool (!io !fs !fs-ro !try !exec)
+  (or (null ms)
+      (let* ((p (fresh dir "tail")) (_m (sh/chmod (car ms) p)) (a (keep-at p 4 8 t)) (b (cut-at p 4 8)))
+        (and (chk (cat "a log of mode " (car ms) ": " (show b)) (and (res/ok-p a) (res/ok-p b) (fx= (mode-of (cat p ".cut-4")) 384) (fx= (mode-of (cat p ".cut-4-2")) 384))) (modes dir (cdr ms))))))
+;; A pipe or a folder at the name of the file is left alone, and a pipe is not waited for.
+(def- strange ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((p (fresh dir "tail")) (_1 (sys-exec (list "mkfifo" (cat p ".cut-4")) "")) (_2 (sys-mkdir (cat p ".cut-4-2"))) (b (cut-at p 4 8)))
+    (chk (cat "a pipe and a folder: " (show b)) (and (says-part (show b) "The bytes are in x.log.cut-4-3") (equal (text-of (cat p ".cut-4-3")) (kept-text 4 "tail")) (null (sys-readdir (cat p ".cut-4-2")))))))
+;; The name of the log is one word.
+(def- odd-name ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((_f (fresh dir "tail")) (p (cat dir "/a b\n%c.log")) (_w (write-file p "headtail")) (r (cut-at p 4 8)) (k (text-of (cat p ".cut-4"))))
+    (chk (cat "an odd name: " (show r)) (and (says-part (show r) "4 bytes at 4 of a%20b%0A%25c.log. No") (says-part (show r) "The bytes are in a%20b%0A%25c.log.cut-4") (says-part k "ADBX1 a%20b%0A%25c.log 4 4 ")))))
+
+;; The mode doesn't depend on the umask of the process.
+;; The mode doesn't depend on the umask of the process.
+(def- umask-case ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((p (fresh dir "tail")) (_m (sh/chmod "664" p)) (r (sys-exec (list "/bin/sh" "-c" "umask 077; exec \"$1\" --call child-cut --args \"$2\"" "sh" (car (sys-argv)) (cat "(\"" p "\")")) "")))
+    (if (not (fx= (car r) 0)) (progn (print "[SKIP] log_tail_test, umask: this program can't start itself") t)
+      (chk (cat "under umask 077: " (nth 1 r)) (fx= (mode-of (cat p ".cut-4")) 384)))))
+
+
+;; 3.
+(def- stuck ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((p (fresh dir "tail")) (_m (sh/chmod "500" dir)) (free (fd-open (cat dir "/try") 5 384)) (rs (list (cut-at p 4 8) (keep-at p 4 8 t) (keep-at p 4 8 nil))) (names (s/sort-strings (sys-readdir dir))) (_u (sh/chmod "700" dir)))
+    (if (fx>= free 0) (progn (fd-close free) (print "[SKIP] log_tail_test: the user may write everywhere") t)
+      (chk (cat "can't be kept: " (str rs)) (and (all-errs rs) (says-part (show (car rs)) "error: could not keep, and so did not cut, 4 bytes at 4 of x.log: can't create x.log.cut-4: errno=13. No")
+                      (equal (show (nth 1 rs)) "error: can't create x.log.cut-4: errno=13") (equal (text-of p) "headtail") (equal names (list "x.log")))))))
+
+;; 4. Strace children.
+(def child-cut ((p str)) -> str (!fs !fs-ro !try) (cat "says " (show (cut-at p 4 8))))
+(def child-keep ((p str)) -> str (!fs !fs-ro !try) (cat "says " (show (keep-at p 4 8 nil))))
+(def child-power ((p str)) -> str (!fs !fs-ro !try) (cat "says " (show (with-log p nil 4 8 (lt/TailPowerSafe))) " and " (show (keep-at p 4 8 t))))
+;; Only calls on the log, its file and the folder are traced and can fail, not what the child prints.
+(def- traced ((strace str) (args (list str)) (child str) (p str)) -> str (!io !exec)
+  (let ((r (sys-exec (append (append (list strace "-f" "-o" (cat p ".trace") "-P" p "-P" (cat p ".cut-4") "-P" (cat p ".cut-4-2") "-P" (sh/dirname p)) args) (list (car (sys-argv)) "--call" child "--args" (cat "(\"" p "\")"))) ""))) (cat (nth 1 r) (nth 2 r))))
+;; What an injected fault at call k of sc leaves: "" when right, "past" when the call was not reached.
+(def- one-fault ((strace str) (dir str) (inj str) (kill bool)) -> str (!io !fs !fs-ro !try !exec)
+  (let* ((p (fresh dir "tail")) (out (traced strace (list "-e" (cat "inject=" inj)) "child-cut" p)) (log (text-of p))
+         (kept (equal (text-of (cat p ".cut-4")) (kept-text 4 "tail"))) (cut (equal log "head")))
+    (cond
+      ((and (says-part out "says cut") (not (says-part (text-of (cat p ".trace")) "(INJECTED)"))) "past")
+      ((not (or cut (equal log "headtail"))) (cat "the log is \"" log "\""))
+      ((and cut (not kept)) "cut, and the bytes are gone")
+      (kill (if (or cut (says-part (show (cut-at p 4 8)) "The bytes are in x.log.cut-4")) "" "the next call does not cut"))
+      ((says-part out "says cut") (cat "the failure is not said: " out))
+      ((not (says-part out (if cut "says error: may have cut 4 bytes at 4 of x.log: can't sync: errno=" "did not cut"))) (cat (if cut "cut" "not cut") ", but it says: " out))
+      ((not (or (null (sys-lstat (cat p ".cut-4"))) (and kept (or cut (says-part out "can't cut"))))) "half a file is left")
+      (t ""))))
+(def- each-call ((strace str) (dir str) (sc str) (how str) (k i64) (least i64)) -> bool (!io !fs !fs-ro !try !exec)
+  (let ((r (one-fault strace dir (cat sc ":" how ":when=" (str k)) (equal how "signal=KILL"))))
+    (cond ((equal r "past") (chk (cat sc " " how ": only " (str (fx- k 1)) " calls reached") (fx> k least)))
+          ((equal r "") (each-call strace dir sc how (fx+ k 1) least)) (t (chk (cat sc " " how " at call " (str k) ": " r) nil)))))
+(def- each-how ((sp str) (dir str) (hows (list str)) (sc str) (least i64)) -> bool (!io !fs !fs-ro !try !exec)
+  (or (null hows) (and (each-call sp dir sc (car hows) 1 least) (each-how sp dir (cdr hows) sc least))))
+;; The place behind the last of the texts xs, which have to follow each other in t from i on, or -1.
+(def- after ((t str) (xs (list str)) (i i64)) -> i64
+  (if (or (null xs) (fx< i 0)) i (let ((j (string-find t (car xs) i))) (if (fx< j 0) -1 (after t (cdr xs) (fx+ j (len (car xs))))))))
+(def- order ((strace str) (dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((p (fresh dir "tail")) (h (str (fx- (len (kept-text 4 "tail")) 4))) (_o (traced strace (list "-y" "-s" "3" "-e" "trace=pwrite64,fsync,fdatasync,ftruncate") "child-cut" p)) (t (text-of (cat p ".trace"))) (folder (cat (sh/basename dir) ">) = 0")))
+    (chk (cat "the bytes are safe before the first line, and that before the cut:\n" t)
+         (fx>= (after t (list "pwrite64(" ".cut-4>, \"   \"" "pwrite64(" (cat ".cut-4>, \"tai\"..., 4, " h ") = 4") "fsync(" ".cut-4>) = 0" "fsync(" folder "pwrite64(" ".cut-4>, \"ADB\"" "fsync(" ".cut-4>) = 0" "ftruncate(" "x.log>" "= 0" "fsync(" "x.log>) = 0") 0) 0))))
+;; What a call says that wants safety from a power failure when a look at path gives how, and then one that wants a sync.
+(def- system-of ((strace str) (dir str) (path str) (how str)) -> str (!io !fs !fs-ro !try !exec)
+  (let* ((p (fresh dir "tail")) (r (sys-exec (list strace "-f" "-o" "/dev/null" "-P" path "-e" (cat "inject=newfstatat:" how) (car (sys-argv)) "--call" "child-power" "--args" (cat "(\"" p "\")")) "")))
+    (cat (nth 1 r) " " (text-of p) " " (text-of (cat p ".cut-4")))))
+(def- all-refuse ((xs (list str))) -> bool
+  (or (null xs) (and (says-part (car xs) "says error: this system can't make them safe from a power failure, or can't be recognized and /") (says-part (car xs) (cat " headtail " (kept-text 4 "tail"))) (all-refuse (cdr xs)))))
+(def- one-call ((strace str) (dir str) (inj str) (child str)) -> str (!io !fs !fs-ro !try !exec)
+  (let* ((p (fresh dir "tail")) (o (traced strace (list "-e" (cat "inject=" inj)) child p))) (cat o (if (null (sys-lstat (cat p ".cut-4"))) " none" " file") " " (text-of p))))
+;; Any error of a read or a write ends it, also one that says there is no such call, and the file is gone then. No sync at all without TailSynced.
+(def- calls ((strace str) (dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((a (one-call strace dir "pread64:error=ENOSYS" "child-cut")) (b (one-call strace dir "pread64:retval=0:when=1" "child-cut")) (c (one-call strace dir "pwrite64:error=ENOSYS:when=2" "child-cut")) (d (one-call strace dir "pwrite64:error=ENOSYS:when=3" "child-cut")) (e (one-call strace dir "fsync:error=ENOSYS" "child-cut")) (f (one-call strace dir "fsync:error=EIO" "child-keep"))
+         (sees (list (system-of strace dir "/System/Library" "retval=0") (system-of strace dir "/private/var" "retval=0") (system-of strace dir "/System/Library" "error=EACCES") (system-of strace dir "/private/var" "error=EPERM") (system-of strace dir "/proc/self" "error=ENOENT"))) (linux (system-of strace dir "/nothing" "error=EIO")))
+    (and (chk (cat "no positional read: " a) (and (says-part a "can't read the end of it") (says-part a " none headtail"))) (chk (cat "a read finds the end of the file: " b) (and (says-part b "can't read the end of it") (says-part b " none headtail"))) (chk (cat "no positional write, the second time: " c) (and (says-part c "can't write x.log.cut-4") (says-part c " none headtail"))) (chk (cat "and the third: " d) (and (says-part d "can't write x.log.cut-4") (says-part d " none headtail")))
+         (chk (cat "no sync in the system: " e) (and (says-part e "can't sync x.log.cut-4: errno=38") (says-part e " none headtail"))) (chk (cat "without sync nothing is synced: " f) (and (not (says-part f "error")) (says-part f " file headtail")))
+         (chk (cat "on Linux: " linux) (not (says-part linux "error"))) (chk (cat "on Apple, or where it can't tell: " (str sees)) (all-refuse sees)))))
+;; What another program does while call k of sc waits, which then has the result extra ("" for its own).
+(def- meanwhile ((strace str) (dir str) (k i64) (what str)) -> str (!io !fs !fs-ro !try !exec) (meanwhile-at strace dir "fsync" k "" what))
+(def- meanwhile-at ((strace str) (dir str) (sc str) (k i64) (extra str) (what str)) -> str (!io !fs !fs-ro !try !exec)
+  (let* ((p (fresh dir "tail"))
+         (r (sys-exec (list "/bin/sh" "-c" (cat "\"$1\" -f -o \"$2.trace\" -P \"$2\" -P \"$2.cut-4\" -P \"$5\" -e trace=" sc " -e inject=" sc ":delay_enter=800000" extra ":when=" (str k) " \"$3\" --call child-cut --args \"$4\" & while [ \"$(grep -c " sc " \"$2.trace\" 2>/dev/null)\" != " (str k) " ]; do :; done; " what "; wait")
+                            "sh" strace p (car (sys-argv)) (cat "(\"" p "\")") dir) "")))
+    (cat (nth 1 r) " log " (text-of p) (if (equal (text-of (cat p ".cut-4")) (kept-text 4 "tail")) ", whole copy" ", no copy"))))
+;; A caller that breaks the contract: the log gets longer or shorter meanwhile. A longer one has bytes that the copy lacks, and a cut at off would make
+;; a shorter one longer.
+(def- others ((strace str) (dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((grow "printf X >> \"$2\"") (a (meanwhile strace dir 1 grow)) (b (meanwhile strace dir 2 grow)) (c (meanwhile strace dir 3 grow)) (d (meanwhile strace dir 3 "printf he > \"$2\""))
+         (longer? (lambda ((x str)) -> bool (and (says-part x "did not cut, 4 bytes at 4 of x.log: it has 9 bytes now, not 8. ") (says-part x " log headtailX, no copy")))))
+    (and (chk (cat "the log grows during a sync: " a b c) (and (funcall longer? a) (funcall longer? b) (funcall longer? c))) (chk (cat "it gets shorter: " d) (and (says-part d "it has 2 bytes now, not 8. ") (says-part d " log he, no copy"))))))
+;; A cut that is done although it reports an error: here another program does it while the call waits. Nothing was cut only when the length is as before.
+(def- uncertain ((strace str) (dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((a (meanwhile-at strace dir "ftruncate" 1 ":error=EIO" "printf head > \"$2\"")) (b (meanwhile-at strace dir "ftruncate" 1 ":error=EIO" ":")))
+    (and (chk (cat "a cut that reports an error is done: " a) (and (says-part a "says error: may have cut 4 bytes at 4 of x.log: can't cut: errno=5. ") (says-part a "The bytes are in x.log.cut-4") (says-part a " log head, whole copy")))
+         (chk (cat "and one that isn't: " b) (and (says-part b "says error: did not cut 4 bytes at 4 of x.log: can't cut: errno=5. ") (says-part b "The bytes are in x.log.cut-4") (says-part b " log headtail, whole copy"))))))
+;; True when this binary is an x86-64 ELF: under qemu-user strace would trace the emulator.
+(def- x86-64-p () -> bool (!io !fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file (car (sys-argv))))))) (and (eq (vec-ref r 0) 'ok) (fx>= (len (vec-ref r 1)) 20) (fx= (at (vec-ref r 1) 18) 62))))
+(def- faults ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((w (sh/which "strace")) (sp (if (stringp w) w "")) (each (list "error=EIO" "error=ENOSPC" "signal=KILL")))
+    (if (or (equal sp "") (not (x86-64-p)) (not (fx= (car (sys-exec (list sp "-f" "-o" "/dev/null" "-e" "inject=flock:error=ENOSYS" "/bin/true") "")) 0)))
+      (progn (print "[SKIP] log_tail_test case 4: strace not found, cannot trace, or not x86-64") t)
+      (and (order sp dir) (calls sp dir) (others sp dir) (uncertain sp dir) (each-how sp dir each "pwrite64" 3) (each-how sp dir each "fsync" 4) (each-how sp dir (list "error=EIO" "signal=KILL") "pread64" 1) (each-how sp dir each "ftruncate" 1)))))
+
+(def main () -> str (!io !fs !fs-ro !try !exec)
+  (let ((ok (sh/with-temp-dir "alien_log_tail"
+              (lambda ((root str)) -> bool
+                (let ((dir (cat root "/d"))) (and (sizes dir (list 1 2 4095 1048575 1048576 1048577 3000000)) (wrong-args dir) (names dir) (odd-name dir) (umask-case dir) (modes dir (list "600" "640" "644" "666" "755")) (strange dir) (stuck dir) (faults dir)))))))
+    (if ok "LOG_TAIL_OK" (error "log_tail_test: FAILED (see the [FAIL] line above)"))))

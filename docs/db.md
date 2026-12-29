@@ -24,7 +24,7 @@
   - [`db.embed_lite_wasm`](../lib/db/embed_mods/embed_lite_wasm.aln): `32.6 KiB` gzip lite profile built with native `--wasm-strip` (`33,387 B`, `10.08x` smaller than `sql.js`, `16`-page `1.0 MiB` startup).
   - [`db.embed_wasm_wal`](../lib/db/embed_wasm_wal.aln): opt-in pure WAL codec with `ADBW` v3 binary checkpoints and torn-tail replay for Wasm hosts.
 - **SQL rendering for external databases and exports** ([`db.sql_render`](../lib/db/sql_render.aln) emits parameterized PostgreSQL / SQLite DDL and queries from AlienDB schemas and AQL plans; it never executes SQL).
-- **Pay-for-what-you-use modularity**: a 27-module core / lite profile that never imports the 37 opt-in extensions (enforced by [`tests/db/w12_lite_import_gate_test.aln`](../tests/db/w12_lite_import_gate_test.aln)), so an app needing only tables, indexes, and a WAL ships zero vector, FTS, JSONB GIN, graph, agent-memory, or cluster code ([section 2](internals/db-internals.md#pay-for-what-you-use-core-vs-opt-in-modules)).
+- **Pay-for-what-you-use modularity**: a 28-module core / lite profile that never imports the 37 opt-in extensions (enforced by [`tests/db/w12_lite_import_gate_test.aln`](../tests/db/w12_lite_import_gate_test.aln)), so an app needing only tables, indexes, and a WAL ships zero vector, FTS, JSONB GIN, graph, agent-memory, or cluster code ([section 2](internals/db-internals.md#pay-for-what-you-use-core-vs-opt-in-modules)).
 - **Live Zero-ETL HTAP**: opt-in [`db.dw_htap_delta`](../lib/db/dw_htap_delta.aln) streams committed OLTP micro-batches and `ADBW` WAL replay into an AlienDW `DwDeltaTable`, and [`db.dw_dist_htap`](../lib/db/dw_dist_htap.aln) merges multi-shard CDC into one table so analytical queries see every commit without a rebuild ([section 8](#opt-in-live-zero-etl-htap-into-aliendw-dwdeltatable-dbdw_htap_delta)).
 - **Online maintenance & encrypted backups**: opt-in [`db.pager_vacuum`](../lib/db/pager_vacuum.aln) compacts pager files online ([section 5](#opt-in-online-vacuum-dbpager_vacuum)), and [`db.backup_enc`](../lib/db/backup_enc.aln) seals `ADBE` v1 authenticated encrypted backups ([section 8](#opt-in-encrypted-backups-dbbackup_enc-adbe-v1)).
 - **Extracted-code proofs & self-tested apps**: 68 Lean theorems run directly over `alien-lean` extractions of 11 shipped `lib/db` modules ([section 10](internals/db-internals.md#10-formal-verification-deterministic-chaos--differential-fuzzing)), and two full applications in `examples/db/` run in CI ([section 9](#dogfooding-apps-examplesdb)).
@@ -37,8 +37,8 @@ For full architectural rationale, binary format layouts, and formal proof tables
 
 **AlienDB Pay-For-What-You-Use Architecture:**
 
-- `lib/db/` has 64 modules (50 at the top level, 14 in `embed_mods/` and `acr_mods/` topic folders) and two distributed helpers (42,137 lines total). All compile with `--strict-types -O2`.
-  - 27 core and lite modules.
+- `lib/db/` has 65 modules (50 at the top level, 15 in the topic folders `embed_mods/`, `acr_mods/` and `log_mods/`) and two distributed helpers (43,755 lines total). All compile with `--strict-types -O2`.
+  - 28 core and lite modules.
   - 37 opt-in modules.
 - `lib/db_mobile/` has 63 mobile storage modules (47,826 lines).
 - AlienDB executes AlienQL. It renders SQL for export only.
@@ -76,7 +76,7 @@ Linked only when imported (opt-in modules import core, never the reverse):
 
 - **Formal proofs:** `434` public proofs (`356` Lean 4.36.0 model theorems + `68` theorems over `alien-lean` extractions of `11` shipped `lib/db` modules with `0`-drift gate + `10` `--verify` contracts; `0 sorry`, Init-only)
 - **Chaos & fuzzing:** `12,100+` chaos-swarm trials (`0` lingering processes) and `4,000+` fuzz seeds
-- **CI coverage:** `make test-db` selects `68` suites
+- **CI coverage:** `make test-db` selects `75` suites
 
 </blockquote>
 
@@ -195,7 +195,7 @@ build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w14_chaos_c10
 
 # 15. Self-tested examples/db apps (AlienWeb notes service + offline Wasm ledger on Node / Bun) and full suite
 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w15_dogfood_apps_test.aln --run main
-make test-db   # all 68 suites under tests/db/, in parallel (the Lean mutant suite prints [SKIP] without Lean 4.36.0)
+make test-db   # all 75 suites under tests/db/, in parallel (the Lean mutant suite prints [SKIP] without Lean 4.36.0)
 ```
 
 ---
@@ -1183,7 +1183,7 @@ Two self-tested applications exercise AlienDB end to end ([`examples/db/README.m
   - `--self-test` drives live HTTP on an ephemeral port and checks recompute parity, escaping, tamper/key/rollback rejection, fresh-directory restore, and restart durability.
 - **[`offline_wasm_app.aln`](../examples/db/offline_wasm_app.aln)** with **[`offline_wasm_demo.mjs`](../examples/db/offline_wasm_demo.mjs)**: an offline-first task ledger built as `wasm32 --lib --caps none --wasm-strip --wasm-min-pages 16` over `db.embed_wasm_wal`.
   - The zero-dependency ESM host only persists bytes (portable to IndexedDB, OPFS, or `localStorage`), tearing tails, recovering committed prefixes, rejecting corruption, checkpointing to new generations, and rejecting stale ones on Node and Bun.
-- **CI**: [`tests/db/w15_dogfood_apps_test.aln`](../tests/db/w15_dogfood_apps_test.aln) builds and runs both apps (plus a non-ACR [`db.embed_reactive`](../lib/db/embed_mods/embed_reactive.aln) driver via `--link-exe`, `[SKIP]` without `cc`; Bun `[SKIP]` when absent) requiring exit `0` and `lingering=0`, wired into `make test-db` (68 suites).
+- **CI**: [`tests/db/w15_dogfood_apps_test.aln`](../tests/db/w15_dogfood_apps_test.aln) builds and runs both apps (plus a non-ACR [`db.embed_reactive`](../lib/db/embed_mods/embed_reactive.aln) driver via `--link-exe`, `[SKIP]` without `cc`; Bun `[SKIP]` when absent) requiring exit `0` and `lingering=0`, wired into `make test-db` (75 suites).
 
 ```bash
 build/alien --acr --strict-types -O2 --lib-dir lib --file examples/db/notes_web_app.aln --out-elf /tmp/notes-app
@@ -1216,6 +1216,6 @@ For Level 2-4 apps, AlienDB also hosts the restart-durable privacy deny fence an
 
 All deep reference inventories and multi-database scorecards live in **[`docs/internals/db-internals.md`](internals/db-internals.md)** (and [`docs/designs/db/alien-db-design.md`](designs/db/alien-db-design.md)):
 
-- **[Complete 64-Module Map (`27` Core / `37` Opt-In)](internals/db-internals.md#2-module-map)**
+- **[Complete 65-Module Map (`28` Core / `37` Opt-In)](internals/db-internals.md#2-module-map)**
 - **[Formal Verification, Deterministic Chaos & Differential Fuzzing (434 Public Proofs)](internals/db-internals.md#10-formal-verification-deterministic-chaos--differential-fuzzing)**
 - **[Full 7-Database Head-to-Head Benchmark Matrix & Mobile Hardware Results](internals/db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)**
