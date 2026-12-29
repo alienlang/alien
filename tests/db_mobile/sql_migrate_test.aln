@@ -2,8 +2,16 @@
 ;;; multi-table hash INNER EQUI-JOIN, multi-column GROUP BY, and lightweight SQL query adapter).
 ;;; Pure (--caps none --strict-types). Runs natively (-O2) AND on wasm32-wasi under Node.js.
 ;;; The checks of each topic live in step/sql_migrate_*.aln.
-(import step.sql_migrate_fixtures :only (mk-test-tables create))
-(import step.sql_migrate_plans :only (reopen-for-migration add-column))
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.engine :as en)
+(import db_mobile.sql_migrate :as sm)
+(import step.sql_migrate_fixtures :only (expect error-code-p mk-test-tables mk-seeded-engine create
+                                         sql-count-p sql-error-p))
+(import step.sql_migrate_plans :only (reopen-for-migration add-column nullable-column one-step step
+                                      migrate-one-at-a-time apply-resumable plan-complete
+                                      complete-progress-p))
 (import step.sql_migrate_resume :only (g1-migrations two-migration-steps multi-op-step migrate-empty-tables
                                        resume-canonical-column multi-frame-fence))
 (import step.sql_migrate_rejects :only (reject-unmatched-version reject-overlapping-applied-step
@@ -13,6 +21,56 @@
 (import step.sql_migrate_joins :only (g2-sql-join-groupby g4-sql-join-lit-regress))
 (import step.sql_migrate_limits :only (g3-sql-hardening g5-sql-dos-and-finite g6-sql-repeated-order-key
                                        g7-group-key-distinctness g8-where-op-masks))
+
+;; Name the failed check in the error, so a regression points at its rule.
+(def- chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
+;; Two steps may not share a target version, even though neither goes backwards.
+(def- repeated-version () -> bool
+  (let* ((note (add-column 1 "note" 4)) (age (add-column 1 "age" 5))
+         (validate (lambda ((second i64)) -> (res/Result bool sm/MigErr)
+                     (sm/migrate-validate-plan
+                       (list (step 2 "note" note) (step second "age" age))))))
+    (and (chk "ascending plan versions validate" (expect (res/Ok ok) (funcall validate 3) ok))
+         (chk "repeated plan version is refused as non-monotonic"
+              (error-code-p 2 (funcall validate 2) sm/mig-err-code)))))
+;; A partly applied step resumes only when the stored integer range matches the planned upper bound.
+(def- resumed-upper-bound () -> bool
+  (let* ((note (lambda ((high i64)) -> sm/MigrateOp
+                 (nullable-column 1 "note" 4 'i64 (val/col-limit-int-range 0 high))))
+         (eng (reopen-for-migration (mk-test-tables)))
+         (v2 (car (migrate-one-at-a-time eng (list (funcall note 10)) nil)))
+         (plan (lambda ((high i64)) -> (list sm/MigrationStep)
+                 (one-step 3 "range" (funcall note high) (add-column 1 "age" 5)))))
+    (and (chk "equal integer range resumes the step"
+              (complete-progress-p (plan-complete v2 (funcall plan 10)) 3 1 1))
+         (chk "changed upper bound is a bad plan"
+              (error-code-p 1 (apply-resumable v2 (funcall plan 11)) sm/mig-err-code)))))
+;; A sum equal to the smallest i61 stays an integer; one less becomes a real.
+(def- sum-at-i61-min () -> bool
+  (let* ((low (dbt/DB-I61-MIN))
+         (sum (lambda ((first i64)) -> (list sm/SqlGroupRow)
+                (sm/group-rows-multi (list (vec (dbt/DbInt first)) (vec (dbt/DbInt -1))) nil
+                                     (list (sm/SqlAggSum 0)))))
+         (one (lambda ((v dbt/DbVal)) -> (list sm/SqlGroupRow)
+                (list (sm/make-sqlgrouprow (vec) (vec v))))))
+    (and (chk "sum at the i61 minimum stays an integer"
+              (equal (funcall sum (fx+ low 1)) (funcall one (dbt/DbInt low))))
+         (chk "sum below the i61 minimum becomes a real"
+              (equal (funcall sum low) (funcall one (dbt/DbReal -1152921504606846976.0)))))))
+;; Append n more AND terms to a query.
+(def- and-terms ((n i64) (sql str)) -> str
+  (if (fx<= n 0) sql (and-terms (fx- n 1) (cat sql " AND id >= 1"))))
+;; The predicate limit is inclusive, and a join condition accepts equality only.
+(def- sql-limit-and-join () -> bool
+  (let ((snap (en/engine-pub-snap (mk-seeded-engine)))
+        (where "SELECT id FROM users WHERE id >= 1")
+        (join "SELECT oid FROM users JOIN orders ON users.id "))
+    (and (chk "256 WHERE predicates run" (sql-count-p snap (and-terms 255 where) 1000 3))
+         (chk "257 WHERE predicates exceed the budget"
+              (sql-error-p snap (and-terms 256 where) 1000 4))
+         (chk "JOIN ON equality runs" (sql-count-p snap (cat join "= orders.uid") 1000 5))
+         (chk "JOIN ON inequality is a parse error"
+              (sql-error-p snap (cat join "> orders.uid") 1000 1)))))
 
 ;; Give migration failures distinct result codes to identify regressions and mutation kills.
 (def- migration-resume-tests () -> i64
@@ -49,4 +107,6 @@
     ((not (g6-sql-repeated-order-key)) 6)
     ((not (g7-group-key-distinctness)) 21)
     ((not (g8-where-op-masks)) 22)
+    ((not (and (repeated-version) (resumed-upper-bound) (sum-at-i61-min) (sql-limit-and-join)))
+     24)
     (t (migration-resume-tests))))
