@@ -1,0 +1,58 @@
+(module observe
+  (import str :as s)
+  (export span hex bytes-of joined runs rows rows2 sweep constants)
+
+  ;; List the integers from lo through hi.
+  (def- span-loop ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (fx< hi lo) acc (span-loop lo (fx- hi 1) (cons hi acc))))
+  (def span ((lo i64) (hi i64)) -> (list i64) (span-loop lo hi nil))
+
+  ;; Show bytes as hexadecimal digits.
+  (def- hex-loop ((text str) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc)
+      (let* ((b (byte text i)) (digits "0123456789abcdef") (hi (fxshr b 4)) (lo (fxand b 15)))
+        (hex-loop text (fx- i 1) (cons (sub digits hi (fx+ hi 1)) (cons (sub digits lo (fx+ lo 1)) acc))))))
+  (def hex ((text str)) -> str (hex-loop text (fx- (len text) 1) nil))
+
+  ;; Copy a text into a new byte vector.
+  (def bytes-of ((text str)) -> u8-vec (u8-vec-copy-str (u8-vec-make (len text) 0) 0 text))
+
+  ;; Join one text for each element of a list.
+  (def- joined-loop ((f (fn (i64) str)) (xs (list i64)) (sep str) (acc (list str))) -> str
+    (if (null xs) (s/join-nonempty (reverse acc) sep) (joined-loop f (cdr xs) sep (cons (f (car xs)) acc))))
+  (def joined ((f (fn (i64) str)) (xs (list i64)) (sep str)) -> str (joined-loop f xs sep nil))
+
+  ;; Name a run of equal results; a run of one has no count.
+  (def- run-text ((v str) (n i64)) -> str (if (fx= n 1) v (cat v "*" (str n))))
+
+  ;; Fold the results over a list into runs, starting with a run of n times v.
+  (def- run-loop ((f (fn (i64) str)) (xs (list i64)) (v str) (n i64) (acc (list str))) -> str
+    (if (null xs) (s/join-nonempty (reverse (cons (run-text v n) acc)) " ")
+      (let ((r (f (car xs))))
+        (if (equal r v) (run-loop f (cdr xs) v (fx+ n 1) acc)
+          (run-loop f (cdr xs) r 1 (cons (run-text v n) acc))))))
+  (def runs ((f (fn (i64) str)) (xs (list i64))) -> str (run-loop f (cdr xs) (f (car xs)) 1 nil))
+
+  ;; Print one row for each element of a list.
+  (def rows ((name str) (xs (list i64)) (f (fn (i64) str))) -> i64 !io
+    (if (null xs) 0
+      (progn (print (cat name "-" (str (car xs)) "=" (f (car xs)))) (rows name (cdr xs) f))))
+
+  ;; Print one row of runs over ys for each element of xs.
+  (def rows2 ((name str) (xs (list i64)) (ys (list i64)) (f (fn (i64 i64) str))) -> i64 !io
+    (rows name xs (lambda ((x i64)) -> str (runs (lambda ((y i64)) -> str (f x y)) ys))))
+
+  ;; Change one number at a time and leave the others as they are. Number k has the first label, and a row has the name of the
+  ;; number that changes.
+  (def sweep ((name str) (labels (list str)) (k i64) (base (vec i64)) (probes (list i64)) (f (fn ((vec i64)) str))) -> i64 !io
+    (if (null labels) k
+      (progn (print (cat name "-" (car labels) "=" (runs (lambda ((x i64)) -> str (f (put base k x))) probes)))
+             (sweep name (cdr labels) (fx+ k 1) base probes f))))
+
+  ;; Print each named constant of a module, without the prefix of the module.
+  (def- constant-forms (names)
+    (if (null names) nil
+      (let ((name (str (car names))))
+        (cons (list 'print (list 'cat (sub name (fx+ (string-find name "/" 0) 1) (len name)) "=" (list 'str (list (car names)))))
+              (constant-forms (cdr names))))))
+  (defmacro constants (&rest names) (cons 'progn (constant-forms names))))

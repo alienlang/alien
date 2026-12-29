@@ -1,0 +1,486 @@
+(import observe :as o)
+(import parquet_checked :as pq)
+(import str :as s)
+
+;; A field of a Thrift record: its number, its type and the bytes of its value. Type 0 leaves the field out.
+(struct Field (id i64) (kind i64) (body str))
+
+;; A change of one record of a file: field `slot` gets type `kind`, field `twice` is written again at the end, and the bytes
+;; `more` follow in record `place`. A slot is 16 times the number of its record and the place of the field in that record.
+(struct Change (slot i64) (kind i64) (twice i64) (place i64) (more str))
+
+;; The number that leaves a field out.
+(def- none () -> i64 -1000)
+
+;; No change.
+(def- same () -> Change (make-Change 0 0 0 0 ""))
+
+;; Encode an unsigned number in groups of seven bits.
+(def- varint ((n i64)) -> str
+  (if (fx< n 128) (bytes-byte n) (cat (bytes-byte (fx+ 128 (fxand n 127))) (varint (fxshr n 7)))))
+
+;; Encode a signed number. The first byte holds the sign and six bits, so no step leaves the range of an integer.
+(def- signed ((n i64)) -> str
+  (let* ((neg (fx< n 0)) (m (if neg (fx- -1 n) n)) (low (fx+ (fx* 2 (fxand m 63)) (if neg 1 0))))
+    (if (fx< m 64) (bytes-byte low) (cat (bytes-byte (fx+ 128 low)) (varint (fxshr m 6))))))
+
+;; Fields that hold a number of 32 or 64 bits, a text, a list or a record.
+(def- num ((kind i64) (id i64) (n i64)) -> Field (if (fx= n (none)) (make-Field id 0 "") (make-Field id kind (signed n))))
+(def- text ((id i64) (value str)) -> Field (make-Field id 8 (cat (varint (len value)) value)))
+(def- many ((id i64) (kind i64) (xs (list str))) -> Field
+  (let ((n (len xs)))
+    (make-Field id 9 (cat (if (fx< n 15) (bytes-byte (fx+ (fx* 16 n) kind)) (cat (bytes-byte (fx+ 240 kind)) (varint n))) (bytes-concat xs)))))
+(def- record ((id i64) (body str)) -> Field (make-Field id 12 body))
+
+;; Encode the fields of a record behind field number prev. A step of 1 through 15 fits in the first byte.
+(def- fields ((fs (list Field)) (prev i64) (acc (list str))) -> str
+  (if (null fs) (bytes-concat (reverse acc))
+    (let* ((f (car fs)) (step (fx- (field-id f) prev)))
+      (if (fx= (field-kind f) 0) (fields (cdr fs) prev acc)
+        (let ((head (if (and (fx>= step 1) (fx<= step 15)) (bytes-byte (fx+ (fx* 16 step) (field-kind f)))
+                      (cat (bytes-byte (field-kind f)) (signed (field-id f))))))
+          (fields (cdr fs) (field-id f) (cons (field-body f) (cons head acc))))))))
+
+;; Give the field in one place of a list another type.
+(def- retyped ((fs (list Field)) (i i64) (place i64) (kind i64)) -> (list Field)
+  (if (null fs) nil
+    (let ((f (car fs)))
+      (cons (if (fx= i place) (make-Field (field-id f) kind (field-body f)) f) (retyped (cdr fs) (fx+ i 1) place kind)))))
+
+;; Encode record number `rec` with the change that belongs to it.
+(def- body ((c Change) (rec i64) (fs (list Field))) -> str
+  (let* ((there (if (fx= (fxshr (change-slot c) 4) rec) (retyped fs 0 (fxand (change-slot c) 15) (change-kind c)) fs))
+         (again (if (fx= (fxshr (change-twice c) 4) rec) (append there (list (nth (fxand (change-twice c) 15) fs))) there)))
+    (cat (fields again 0 nil) (if (fx= (change-place c) rec) (change-more c) "") (bytes-byte 0))))
+
+;; Encode an unsigned number of 32 bits, low byte first.
+(def- le32 ((n i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand n 255)) (bytes-byte (fxand (fxshr n 8) 255))
+                      (bytes-byte (fxand (fxshr n 16) 255)) (bytes-byte (fxand (fxshr n 24) 255)))))
+
+;; Put data and a footer between the two marks of a file.
+(def- container ((data str) (footer str)) -> str (cat "PAR1" data footer (le32 (len footer)) "PAR1"))
+
+;; Repeat one byte.
+(def- fill ((b i64) (n i64)) -> str (o/joined (lambda ((i i64)) -> str (bytes-byte b)) (o/span 1 n) ""))
+
+;; Encode a page header: its type, both sizes, the number of its second record and six numbers and a flag for that.
+(def- page ((v (vec i64)) (c Change)) -> str
+  (let ((flag (at v 10)))
+    (body c 7 (list (num 5 1 (at v 0)) (num 5 2 (at v 1)) (num 5 3 (at v 2))
+      (if (fx= (at v 3) (none)) (make-Field 1 0 "")
+        (record (at v 3)
+          (body c 8 (list (num 5 1 (at v 4)) (num 5 2 (at v 5)) (num 5 3 (at v 6)) (num 5 4 (at v 7)) (num 5 5 (at v 8)) (num 5 6 (at v 9))
+                          (if (fx= flag (none)) (make-Field 7 0 "") (make-Field (if (fx= (at v 3) 7) 3 7) flag ""))))))))))
+
+;; Names of the numbers of a page.
+(def- page-labels () -> (list str)
+  (list "type" "raw" "size" "record" "n1" "n2" "n3" "n4" "n5" "n6" "flag"))
+
+;; A data page, an index page, a dictionary page and a data page of version 2.
+(def- data-page () -> (vec i64) (vec 0 8 8 5 1 0 3 3 (none) (none) (none)))
+(def- index-page () -> (vec i64) (vec 1 4 4 6 (none) (none) (none) (none) (none) (none) (none)))
+(def- dict-page () -> (vec i64) (vec 2 16 9 7 2 0 (none) (none) (none) (none) 2))
+(def- late-page () -> (vec i64) (vec 3 20 12 8 3 1 3 8 2 3 1))
+
+;; Encode a page and as many bytes behind its header as it says.
+(def- whole ((v (vec i64))) -> str (cat (page v (same)) (fill 7 (at v 2))))
+
+;; Leave out element i of a list.
+(def- without ((xs (list Field)) (i i64)) -> (list Field)
+  (cond ((null xs) nil) ((fx= i 0) (cdr xs)) (t (cons (car xs) (without (cdr xs) (fx- i 1))))))
+
+;; Order number k of the elements of a list.
+(def- ordered ((k i64) (xs (list Field)) (size i64)) -> (list Field)
+  (if (null xs) nil
+    (let* ((n (len xs)) (block (fx/ size n)) (i (fx/ k block)))
+      (cons (nth i xs) (ordered (fxmod k block) (without xs i) block)))))
+
+;; Encode the ColumnMetaData record of a file with these numbers.
+(def- column ((v (vec i64)) (c Change)) -> str
+  (body c 6 (list (num 5 1 (at v 7)) (many 2 5 (if (fx= (at v 8) (none)) nil (list (signed (at v 8))))) (many 3 8 (list (cat (varint 1) "c")))
+                  (num 5 4 (at v 9)) (num 6 5 (at v 10)) (num 6 6 (at v 11)) (num 6 7 (at v 12)) (num 6 9 (at v 13)) (num 6 10 (at v 14))
+                  (num 6 11 (at v 15)) (num 6 14 (at v 16)) (num 5 15 (at v 17)))))
+
+;; Encode the ColumnChunk record of a file with these numbers.
+(def- chunk ((v (vec i64)) (c Change)) -> str
+  (body c 5 (list (if (fx= (at v 25) (none)) (make-Field 1 0 "") (text 1 (fill 97 (at v 25)))) (num 6 2 (at v 18)) (record 3 (column v c))
+                  (num 6 4 (at v 19)) (num 5 5 (at v 20)) (num 6 6 (at v 21)) (num 5 7 (at v 22)))))
+
+;; List a text n times.
+(def- copies ((value str) (n i64)) -> (list str) (if (fx< n 1) nil (cons value (copies value (fx- n 1)))))
+
+;; Encode the footer of a file with these numbers.
+(def- footer ((v (vec i64)) (c Change)) -> str
+  (let* ((root (body c 1 (list (text 4 "r") (num 5 5 (at v 2)))))
+         (leaf (body c 2 (list (num 5 1 (at v 3)) (num 5 2 (at v 4)) (num 5 3 (at v 5)) (text 4 "c") (num 5 5 (at v 6)))))
+         (group (body c 4 (list (many 1 12 (list (chunk v c))) (num 6 2 (at v 23)) (num 6 3 (at v 24)))))
+         (groups (many 4 12 (copies group (at v 26)))))
+    (body c 3 (ordered (at v 29) (list (num 5 1 (at v 0)) (many 2 12 (list root leaf)) (num 6 3 (at v 1)) groups) 24))))
+
+;; Encode a file with these numbers: the data, a gap, the footer record and a tail.
+(def- file ((v (vec i64)) (data str) (c Change)) -> str
+  (container (cat data (fill 0 (at v 27))) (cat (footer v c) (fill 9 (at v 28)))))
+
+;; Names of the numbers of a file.
+(def- file-labels () -> (list str)
+  (list "version" "rows" "children" "type" "length" "repetition" "leaf-children" "column-type" "encoding" "codec" "values" "raw" "size"
+        "data-at" "index-page-at" "dict-at" "bloom-at" "bloom-size" "file-at" "offsets-at" "offsets-size" "index-at" "index-size"
+        "group-bytes" "group-rows"))
+
+;; Names of the numbers behind these, which give a length or a count to the encoder: a path, the groups, a gap and a tail.
+(def- count-labels () -> (list str) (list "path" "groups" "gap" "tail"))
+
+;; A small file with one data page.
+(def- small-data () -> str (whole (data-page)))
+(def- small ((n i64)) -> (vec i64)
+  (vec 1 1 1 6 (none) 1 (none) 6 0 0 1 n n 4 (none) (none) (none) (none) 4 (none) (none) (none) (none) n 1 (none) 1 0 0 0))
+
+;; A file with a dictionary, a compressed page, each optional field, and two groups that name the same column.
+(def- large-data () -> str (cat (whole (dict-page)) (whole (late-page))))
+(def- large ((d i64) (n i64)) -> (vec i64)
+  (vec 2 6 1 7 5 0 0 7 8 1 3 (fx+ n 15) n (fx+ d 4) 5 4 6 7 9 10 11 12 13 40 3 0 2 n 0 0))
+(def- large-file () -> (vec i64) (large (len (whole (dict-page))) (len (large-data))))
+
+;; Give the status of a file.
+(def- code ((data str) (flags i64)) -> str (str (pq/parquet-validate (o/bytes-of data) 0 (len data) flags 4096 64 64 64 100000)))
+
+;; Show the first n slots of a vector, or each slot.
+(def- first-slots ((m i64-vec) (n i64)) -> str (o/joined (lambda ((i i64)) -> str (str (i64-vec-ref m i))) (o/span 0 (fx- n 1)) ","))
+(def- slots ((m i64-vec)) -> str (first-slots m (i64-vec-len m)))
+
+;; Show what the validator stores for a file in a vector of n slots.
+(def- report ((data str) (flags i64) (n i64)) -> str
+  (slots (pq/parquet-validate-into (o/bytes-of data) 0 (len data) flags 4096 64 64 64 100000 (i64-vec-make n 77))))
+
+;; Show what the validator stores for a page header that starts at byte `off`, with n slots.
+(def- page-report ((data str) (off i64) (size i64) (cap i64) (n i64)) -> str
+  (slots (pq/parquet-validate-page-header-into (o/bytes-of data) off size cap (i64-vec-make n 77))))
+
+;; Give the status of a page header.
+(def- page-code ((data str)) -> str
+  (str (i64-vec-ref (pq/parquet-validate-page-header-into (o/bytes-of data) 0 (len data) 64 (i64-vec-make 6 0)) 0)))
+
+;; Numbers for each field of a record: none, small ones and the neighbors of the limits.
+(def- probes ((top i64)) -> (list i64)
+  (cons (none) (append (o/span -2 top)
+    (list 2147483646 2147483647 2147483648 576460752303423486 576460752303423487 576460752303423488 1152921504606846975))))
+
+;; Flags, sizes, messages and the files that the encoder writes.
+(def- basic-rows () -> i64 !io
+  (progn
+    (o/constants pq/PQ-FLAG-NONE pq/PQ-FLAG-FORBID-ENCRYPTED pq/PQ-FLAG-FORBID-UNKNOWN-CODEC pq/PQ-FLAG-REQUIRE-UNCOMPRESSED
+                 pq/PQ-FLAG-REQUIRE-ROW-GROUPS pq/PQ-FLAG-VALIDATE-DATA-PAGES)
+    (print (cat "flags=" (o/runs (lambda ((x i64)) -> str (if (pq/parquet-flags-valid? x) "y" "n")) (probes 40))))
+    (o/rows "message" (o/span -14 2) pq/parquet-err-msg)
+    (print (cat "fresh=" (slots (pq/parquet-meta-new)) "/" (slots (pq/parquet-page-meta-new))))
+    (o/rows "status" (o/span 0 12) (lambda ((n i64)) -> str (str (pq/parquet-meta-rc (i64-vec-make n -7)))))
+    (o/rows "min-size" (list -2 -1 0 1 42 43 59 60 8168 8169 8187 8188 1048551 1048552 1048571 1048572 134217700 134217701 134217723 134217724
+                             536870910 536870911 536870912)
+      (lambda ((n i64)) -> str (str (pq/parquet-encode-min-size n))))
+    (o/rows2 "min-check" (list -1 0 1 7) (append (o/span -1 2) (o/span 85 101))
+      (lambda ((wp i64) (room i64)) -> str (str (pq/parquet-encode-min-check 3 room wp))))
+    (o/rows "min-file" (o/span 0 6)
+      (lambda ((n i64)) -> str (let ((out (pq/parquet-encode-min (o/bytes-of "abcdefgh") 1 n))) (o/hex (bytes-from-tvec out 0 (u8-vec-len out))))))
+    (o/rows "min-digest" (list 42 43 59 60 8168 8169 8187 8188)
+      (lambda ((n i64)) -> str
+        (let ((out (pq/parquet-encode-min (o/bytes-of (fill 65 n)) 0 n)))
+          (cat (o/hex (sha256 (bytes-from-tvec out 0 (u8-vec-len out)))) " " (code (bytes-from-tvec out 0 (u8-vec-len out)) 31)))))
+    (o/rows2 "min-source" (o/span -1 4) (o/span -1 5)
+      (lambda ((at i64) (n i64)) -> str (str (u8-vec-len (pq/parquet-encode-min (o/bytes-of "abc") at n)))))
+    (o/rows "min-into" (list -1 0 1 2 3)
+      (lambda ((wp i64)) -> str
+        (let ((out (pq/parquet-encode-min-into (o/bytes-of "xyz") 1 2 (u8-vec-make 91 170) wp))) (o/hex (bytes-from-tvec out 0 91)))))))
+
+;; Arguments, marks, lengths and the place of a file in its buffer.
+(def- frame-rows () -> i64 !io
+  (let* ((v (large-file)) (data (file v (large-data) (same))) (n (len data)) (tiny (file (small (len (small-data))) (small-data) (same))))
+    (o/rows "small-report" (list 0 4 16 31) (lambda ((flags i64)) -> str (report tiny flags 10)))
+    (o/rows "large-report" (list 0 1 2 4 8 16 27) (lambda ((flags i64)) -> str (report data flags 10)))
+    (o/rows "slots" (o/span 0 12) (lambda ((k i64)) -> str (cat (report data 0 k) "/" (report data 4 k))))
+    (o/rows2 "flags" (list 0 1) (o/span -2 34) (lambda ((k i64) (flags i64)) -> str (code (if (fx= k 0) tiny data) flags)))
+    (o/sweep "cap" (list "footer" "elements" "groups" "columns" "bytes") 0 (vec 4096 64 64 64 100000) (o/span -1 400)
+      (lambda ((c (vec i64))) -> str (str (pq/parquet-validate (o/bytes-of data) 0 n 0 (at c 0) (at c 1) (at c 2) (at c 3) (at c 4)))))
+    (o/rows2 "place" (o/span -1 3) (o/span -3 3)
+      (lambda ((off i64) (more i64)) -> str (str (pq/parquet-validate (o/bytes-of (cat "ab" tiny "c")) off (fx+ (len tiny) more) 16 4096 64 64 64 4096))))
+    (o/rows "mark" (list 0 1 2 3 -4 -3 -2 -1)
+      (lambda ((k i64)) -> str
+        (let ((i (if (fx< k 0) (fx+ n k) k)))
+          (o/runs (lambda ((d i64)) -> str (code (cat (sub data 0 i) (bytes-byte (fx+ (byte data i) d)) (sub data (fx+ i 1) n)) 0)) (o/span -1 1)))))
+    (print (cat "shortest=" (o/runs (lambda ((k i64)) -> str (code (cat (sub "PAR1xxxx" 0 (fx- k 4)) "PAR1") 0)) (o/span 4 12))))
+    (print (cat "footer-zero=" (code (container "" "") 0) " " (code (container "abc" "") 0)))
+    (o/rows2 "footer-length" (o/span 1 3) (o/span -2 (fx+ n 2))
+      (lambda ((k i64) (x i64)) -> str
+        (code (cat (sub data 0 (fx- n 8)) (if (fx= k 1) (le32 x) (cat (sub (le32 x) 0 k) (bytes-byte 1) (sub (le32 x) (fx+ k 1) 4))) "PAR1") 0)))))
+
+;; One changed number, type or place of a field at a time.
+(def- field-rows () -> i64 !io
+  (let* ((tiny (small-data)) (little (small (len tiny))) (data (large-data)) (v (large-file)))
+    (o/sweep "small" (file-labels) 0 little (probes 160) (lambda ((x (vec i64))) -> str (code (file x tiny (same)) 0)))
+    (o/sweep "small" (count-labels) 25 little (o/span 0 70) (lambda ((x (vec i64))) -> str (code (file x tiny (same)) 0)))
+    (o/sweep "small-pages" (file-labels) 0 little (probes 160) (lambda ((x (vec i64))) -> str (code (file x tiny (same)) 16)))
+    (o/sweep "small-pages" (count-labels) 25 little (o/span 0 70) (lambda ((x (vec i64))) -> str (code (file x tiny (same)) 16)))
+    (o/sweep "large" (file-labels) 0 v (probes 200) (lambda ((x (vec i64))) -> str (code (file x data (same)) 0)))
+    (o/sweep "large" (count-labels) 25 v (o/span 0 130) (lambda ((x (vec i64))) -> str (code (file x data (same)) 0)))
+    (o/sweep "large-pages" (file-labels) 0 v (probes 200) (lambda ((x (vec i64))) -> str (code (file x data (same)) 16)))
+    (o/sweep "large-pages" (count-labels) 25 v (o/span 0 130) (lambda ((x (vec i64))) -> str (code (file x data (same)) 16)))
+    (o/rows2 "codec-flags" (o/span -1 9) (o/span 0 15)
+      (lambda ((codec i64) (flags i64)) -> str (code (file (put v 9 codec) data (same)) flags)))
+    (o/rows2 "dictionary" (append (o/span -1 6) (list 23 24 25 26 27 28 29 30)) (append (o/span -1 45) (list 60 61 62 63 64 65))
+      (lambda ((dict i64) (at i64)) -> str (code (file (put (put v 15 dict) 13 at) data (same)) 0)))
+    (o/rows2 "no-values" (list (none) 0 4 5 25 26) (append (list (none)) (o/span -1 63))
+      (lambda ((dict i64) (size i64)) -> str
+        (code (file (put (put (put (put (put (put v 10 0) 24 0) 1 0) 13 0) 15 dict) 12 size) data (same)) 0)))
+    (o/rows2 "empty" (list (none) 0 1 3 4 5 60 61 62 63 119 120 121 122 123) (list 0 1)
+      (lambda ((at i64) (k i64)) -> str
+        (code (file (put (put (put (put (put (put (put (put v 10 k) 24 0) 1 0) 11 0) 12 0) 13 at) 15 0) 28 0) data (same)) 0)))))
+
+;; Another type or a second copy of each field, and the four footer fields in each order.
+(def- shape-rows () -> i64 !io
+  (let* ((data (large-data)) (v (large-file)) (deep (cat (bytes-byte 9) (signed 20))))
+    (o/rows2 "kind" (append (o/span 16 17) (append (o/span 32 36) (append (o/span 48 51) (append (o/span 64 66) (append (o/span 80 86) (o/span 96 107)))))) (o/span 0 15)
+      (lambda ((slot i64) (kind i64)) -> str (code (file v data (make-Change slot kind 0 0 "")) 16)))
+    (o/rows2 "twice" (o/span 1 6) (o/span 0 11)
+      (lambda ((rec i64) (i i64)) -> str
+        (if (fx< i (nth (fx- rec 1) (list 2 5 4 3 7 12))) (code (file v data (make-Change 0 0 (fx+ (fx* 16 rec) i) 0 "")) 16) ".")))
+    (o/rows "order" (o/span 0 23)
+      (lambda ((k i64)) -> str
+        (let ((w (put v 29 k)))
+          (cat (code (file w data (same)) 16) " " (code (file (put w 9 -1) data (same)) 16) " " (code (file (put w 1 5) data (same)) 16) " "
+               (code (file (put w 26 0) data (same)) 8) " " (code (file (put (put w 26 0) 1 0) data (same)) 0) " "
+               (o/runs (lambda ((slot i64)) -> str (code (file w data (make-Change slot 3 0 0 "")) 16)) (list 64 65 80 81 82 96 97 107)) " "
+               (o/runs (lambda ((rec i64)) -> str (code (file w data (make-Change 0 0 0 rec (cat deep (fill 25 8) (bytes-byte 19) "x"))) 16)) (o/span 1 6))))))))
+
+;; A list, set, map or record inside another, `depth` levels deep. Shape 3 nests the keys of a map and shape 5 takes turns.
+(def- nested ((shape i64) (depth i64)) -> str
+  (let* ((turn (if (fx= shape 5) (fxmod depth 5) shape)) (last (fx= depth 1)) (inner (if last "" (nested shape (fx- depth 1))))
+         (kind (if last 3 (nested-kind shape (fx- depth 1)))) (value (if last "x" inner)))
+    (cond ((fx<= turn 1) (cat (bytes-byte (fx+ 16 kind)) value))
+          ((fx= turn 2) (cat (bytes-byte 1) (bytes-byte (fx+ 48 kind)) "k" value))
+          ((fx= turn 3) (cat (bytes-byte 1) (bytes-byte (fx+ (fx* 16 kind) 3)) value "v"))
+          (t (cat (bytes-byte (fx+ 16 kind)) value (bytes-byte 0))))))
+(def- nested-kind ((shape i64) (depth i64)) -> i64
+  (nth (if (fx= shape 5) (fxmod depth 5) shape) (list 9 10 11 11 12)))
+
+;; Unknown fields: nesting, the width of numbers, headers of lists and maps, and the bytes of each scalar type.
+(def- unknown-rows () -> i64 !io
+  (let* ((data (large-data)) (v (large-file))
+         (with (lambda ((rec i64) (kind i64) (raw str)) -> str (code (file v data (make-Change 0 0 0 rec (cat (bytes-byte kind) (signed 20) raw))) 16))))
+    (o/rows "nesting" (o/span 0 5)
+      (lambda ((shape i64)) -> str
+        (o/joined (lambda ((rec i64)) -> str
+          (o/runs (lambda ((d i64)) -> str (funcall with rec (nested-kind shape d) (nested shape d))) (o/span 1 11))) (o/span 1 6) "/")))
+    (o/rows "page-nesting" (o/span 0 5)
+      (lambda ((shape i64)) -> str
+        (o/joined (lambda ((rec i64)) -> str
+          (o/runs (lambda ((d i64)) -> str
+            (page-code (cat (page (data-page) (make-Change 0 0 0 rec (cat (bytes-byte (nested-kind shape d)) (signed 20) (nested shape d)))) "12345678")))
+            (o/span 1 11))) (o/span 7 8) "/")))
+    (o/rows "width" (o/span 4 6)
+      (lambda ((kind i64)) -> str
+        (o/joined (lambda ((n i64)) -> str
+          (o/runs (lambda ((last i64)) -> str (funcall with 3 kind (cat (fill 255 n) (bytes-byte last)))) (list 0 1 2 3 4 14 15 16 17 126 127 128)))
+          (o/span 0 10) "/")))
+    (o/rows2 "field-number" (o/span 1 4) (append (o/span -2 2) (list 63 64 8191 8192 32766 32767 32768 32769))
+      (lambda ((k i64) (id i64)) -> str
+        (code (file v data (make-Change 0 0 0 (nth k (list 0 3 5 6 4)) (cat (bytes-byte 3) (signed id) "x"))) 0)))
+    (print (cat "field-steps=" (o/runs (lambda ((id i64)) -> str
+      (code (file v data (make-Change 0 0 0 3 (cat (bytes-byte 3) (signed id) "x" (bytes-byte 243) "x"))) 0)) (o/span 32750 32754))))
+    (o/rows2 "scalar" (o/span 1 15) (o/span 0 12)
+      (lambda ((kind i64) (n i64)) -> str (funcall with 3 9 (cat (bytes-byte (fx+ 16 kind)) (fill 1 n)))))
+    (o/rows2 "truth" (o/span 1 2) (o/span 0 4) (lambda ((kind i64) (b i64)) -> str (funcall with 3 9 (cat (bytes-byte (fx+ 16 kind)) (bytes-byte b)))))
+    (o/rows2 "empty-list" (o/span 9 11) (o/span 0 15) (lambda ((kind i64) (et i64)) -> str (funcall with 3 kind (bytes-byte et))))
+    (o/rows2 "long-empty-list" (o/span 9 10) (o/span 0 15) (lambda ((kind i64) (et i64)) -> str (funcall with 3 kind (cat (bytes-byte (fx+ 240 et)) (bytes-byte 0)))))
+    (o/rows2 "list-size" (o/span 14 17) (o/span 0 20)
+      (lambda ((n i64) (k i64)) -> str
+        (code (file v data (make-Change 0 0 0 3 (cat (bytes-byte 9) (signed 20) (if (fx< n 15) (bytes-byte (fx+ (fx* 16 n) 3)) (cat (bytes-byte 243) (varint n))) (fill 0 k)))) 0)))
+    (o/rows2 "map-types" (o/span 0 15) (o/span 0 15)
+      (lambda ((a i64) (b i64)) -> str (funcall with 3 11 (cat (bytes-byte 1) (bytes-byte (fx+ (fx* 16 a) b)) (fill 1 9)))))
+    (o/rows2 "map-size" (o/span 0 6) (o/span 0 14)
+      (lambda ((n i64) (k i64)) -> str (funcall with 3 11 (cat (bytes-byte n) (bytes-byte 51) (fill 0 k)))))
+    (o/rows2 "text-size" (list 3 5 6) (o/span 0 8) (lambda ((rec i64) (n i64)) -> str (funcall with rec 8 (cat (bytes-byte n) "abcd"))))))
+
+;; One changed number or field of a page header at a time.
+(def- page-rows () -> i64 !io
+  (let ((kinds (list (cons "v1" (data-page)) (cons "index" (index-page)) (cons "dict" (dict-page)) (cons "v2" (late-page)))))
+    (progn
+      (o/rows "page" (o/span 0 3) (lambda ((k i64)) -> str (let ((v (cdr (nth k kinds)))) (page-report (cat "ab" (whole v)) 2 (len (whole v)) 64 6))))
+      (o/rows "page-slots" (o/span 0 8) (lambda ((n i64)) -> str (cat (page-report (whole (late-page)) 0 40 64 n) "/" (page-report "" 0 0 64 n))))
+      (o/rows2 "page-cap" (o/span 0 3) (o/span -1 22) (lambda ((k i64) (cap i64)) -> str (let ((w (whole (cdr (nth k kinds))))) (page-report w 0 (len w) cap 6))))
+      (o/rows2 "page-place" (o/span -1 2) (o/span -1 40) (lambda ((off i64) (n i64)) -> str (page-report (whole (data-page)) off n 64 6)))
+      (page-kinds kinds))))
+(def- page-kinds ((kinds (list (pair str (vec i64))))) -> i64 !io
+  (if (null kinds) 0
+    (let* ((v (cdr (car kinds))) (name (cat "page-" (car (car kinds)))) (tail (fill 7 30)))
+      (progn
+        (o/sweep name (page-labels) 0 v (probes 70) (lambda ((x (vec i64))) -> str (if (member (at x 10) (list (none) 1 2 3 5 12)) (page-code (cat (page x (same)) tail)) ".")))
+        (o/rows2 (cat name "-kind") (append (o/span 112 115) (o/span 128 134)) (o/span 0 15)
+          (lambda ((slot i64) (kind i64)) -> str (page-code (cat (page v (make-Change slot kind 0 0 "")) tail))))
+        (print (cat name "-twice=" (o/runs (lambda ((slot i64)) -> str (page-code (cat (page v (make-Change 0 0 slot 0 "")) tail))) (append (o/span 112 115) (o/span 128 134)))))
+        (page-kinds (cdr kinds))))))
+
+;; Encodings that a column names against the encoding of its page, and sums over pages and groups.
+(def- budget-rows () -> i64 !io
+  (let ((v (large-file)) (tiny (small (len (small-data)))))
+    (progn
+      (o/rows2 "used-encoding" (o/span -1 11) (o/span -1 11)
+        (lambda ((named i64) (used i64)) -> str
+          (let ((d (cat (whole (dict-page)) (whole (put (late-page) 7 used)))))
+            (cat (code (file (put v 8 named) d (same)) 16) "/" (code (file (put tiny 8 named) (whole (put (data-page) 5 used)) (same)) 16)))))
+      (o/rows2 "page-values" (o/span 0 3) (o/span 0 5)
+        (lambda ((nulls i64) (n i64)) -> str
+          (o/joined (lambda ((rows i64)) -> str (code (file (put v 10 n) (cat (whole (dict-page)) (whole (put (put (put (late-page) 4 n) 5 nulls) 6 rows))) (same)) 16)) (o/span 0 4) "/")))
+      (o/rows2 "repeated-values" (o/span 0 3) (o/span 0 5)
+        (lambda ((group i64) (n i64)) -> str
+          (o/joined (lambda ((rows i64)) -> str
+            (code (file (put (put (put (put v 5 2) 10 n) 24 group) 1 (fx* 2 group)) (cat (whole (dict-page)) (whole (put (put (put (late-page) 4 n) 5 0) 6 rows))) (same)) 16)) (o/span 0 4) "/")))
+      (o/rows2 "two-pages" (o/span 0 4) (o/span 0 4)
+        (lambda ((a i64) (b i64)) -> str
+          (let* ((x (whole (put (data-page) 4 a))) (y (whole (put (data-page) 4 b))) (d (cat x y)) (n (len d)))
+            (o/joined (lambda ((values i64)) -> str (code (file (put (put (small n) 10 values) 24 values) d (same)) 16)) (o/span 0 4) "/")))))))
+
+;; Encode an element of a schema: its type, its repetition and the number of its children.
+(def- element ((v (vec i64))) -> str
+  (body (same) 9 (list (num 5 1 (at v 0)) (if (fx= (at v 0) 7) (num 5 2 4) (num 5 2 (none))) (num 5 3 (at v 1)) (text 4 "e") (num 5 5 (at v 2)))))
+
+;; Encode the elements of a schema.
+(def- elements ((nodes (list (vec i64)))) -> (list str) (if (null nodes) nil (cons (element (car nodes)) (elements (cdr nodes)))))
+
+;; Give one element of a schema another number of children.
+(def- adopted ((nodes (list (vec i64))) (place i64) (children i64)) -> (list (vec i64))
+  (if (null nodes) nil
+    (cons (if (fx= place 0) (put (car nodes) 2 children) (car nodes)) (adopted (cdr nodes) (fx- place 1) children))))
+
+;; Types of the leaves of a schema, in their order.
+(def- leaf-types ((nodes (list (vec i64)))) -> (list i64)
+  (cond
+    ((null nodes) nil)
+    ((fx= (at (car nodes) 0) (none)) (leaf-types (cdr nodes)))
+    (t (cons (at (car nodes) 0) (leaf-types (cdr nodes))))))
+
+;; A page of version 2 with one row and n values.
+(def- row-page ((n i64)) -> str (whole (vec 3 1 1 8 n 0 1 0 0 0 (none))))
+
+;; Encode the columns for the types ts. Column `wrong` has another type, and column `odd` has two values in its row.
+(def- columns ((ts (list i64)) (k i64) (wrong i64)) -> (list str)
+  (if (null ts) nil
+    (let ((n (len (row-page 1))) (ty (if (fx= k wrong) (fxxor (car ts) 1) (car ts))))
+      (cons (body (same) 5 (list (num 6 2 4) (record 3 (body (same) 6
+              (list (num 5 1 ty) (many 2 5 (list (signed 0))) (many 3 8 nil) (num 5 4 0) (num 6 5 1) (num 6 6 n) (num 6 7 n) (num 6 9 (fx+ 4 (fx* k n))))))))
+            (columns (cdr ts) (fx+ k 1) wrong)))))
+
+;; Encode a file with one row for the elements `nodes`. With `bare`, it has no group.
+(def- schema-file ((nodes (list (vec i64))) (wrong i64) (odd i64) (bare bool)) -> str
+  (let* ((ts (leaf-types nodes))
+         (group (body (same) 4 (list (many 1 12 (columns ts 0 wrong)) (num 6 2 0) (num 6 3 1)))))
+    (container (o/joined (lambda ((k i64)) -> str (row-page (if (fx= k odd) 2 1))) (o/span 0 (fx- (len ts) 1)) "")
+      (body (same) 3 (list (num 5 1 1) (many 2 12 (elements nodes)) (num 6 3 (if bare 0 1)) (many 4 12 (if bare nil (list group))))))))
+
+;; Give the status of a file with many columns, without a limit that it could reach.
+(def- wide-code ((data str)) -> str (str (pq/parquet-validate (o/bytes-of data) 0 (len data) 16 100000 1000 1000 1000 100000)))
+
+;; A schema with n leaves below the root; leaves 0, 1, 5, 6, 10 and so on are repeated.
+(def- wide ((n i64)) -> (list (vec i64)) (cons (vec (none) (none) n) (wide-leaves 0 n)))
+(def- wide-leaves ((k i64) (n i64)) -> (list (vec i64))
+  (if (fx>= k n) nil (cons (vec (fxmod k 8) (if (fx< (fxmod k 5) 2) 2 0) (none)) (wide-leaves (fx+ k 1) n))))
+
+;; Schemas with groups. An element is a type or -1000 for a group, a repetition and the number of its children.
+(def- trees () -> (list (list (vec i64)))
+  (let ((g (none)))
+    (list (list (vec g g 0))
+          (list (vec g g 1) (vec 1 0 g))
+          (list (vec g 2 2) (vec 1 0 g) (vec 1 2 g))
+          (list (vec g g 3) (vec g 2 2) (vec 1 0 g) (vec 2 1 g) (vec 3 0 g) (vec 4 2 g))
+          (list (vec g g 2) (vec g 0 2) (vec g 2 1) (vec 1 0 g) (vec 2 0 g) (vec 3 0 g))
+          (list (vec g g 2) (vec g 2 2) (vec g 2 1) (vec 1 0 g) (vec 2 0 g) (vec 3 0 g))
+          (list (vec g g 3) (vec g 2 0) (vec 1 0 g) (vec g 1 2) (vec 2 2 g) (vec 3 1 g))
+          (list (vec g g 1) (vec g 2 1) (vec g 0 1) (vec g 0 2) (vec 1 0 g) (vec 2 1 g))
+          (list (vec g g 2) (vec 1 0 0) (vec 1 0 0)))))
+
+;; Trees of schema elements, wide schemas and the repetition of each column.
+(def- schema-rows () -> i64 !io
+  (progn
+    (o/rows "tree" (o/span 0 8)
+      (lambda ((k i64)) -> str
+        (let* ((nodes (nth k (trees))) (n (len (leaf-types nodes))))
+          (cat (wide-code (schema-file nodes -1 -1 t)) " " (wide-code (schema-file nodes -1 -1 nil)) " "
+               (o/runs (lambda ((i i64)) -> str (wide-code (schema-file nodes i -1 nil))) (o/span 0 n)) " "
+               (o/runs (lambda ((i i64)) -> str (wide-code (schema-file nodes -1 i nil))) (o/span 0 n))))))
+    (o/rows2 "tree-children" (o/span 0 8) (o/span 0 35)
+      (lambda ((k i64) (i i64)) -> str
+        (let* ((nodes (nth k (trees))) (place (fx/ i 6)) (children (fx- (fxmod i 6) 1)))
+          (if (fx>= place (len nodes)) "."
+            (wide-code (schema-file (adopted nodes place children) -1 -1 t))))))
+    (o/rows "wide" (list 1 2 14 15 16 17 31 32 33 47 48 49 95 96 97 100)
+      (lambda ((n i64)) -> str
+        (cat (wide-code (schema-file (wide n) -1 -1 t)) " " (wide-code (schema-file (wide n) -1 -1 nil)) " "
+             (o/runs (lambda ((i i64)) -> str (wide-code (schema-file (wide n) i -1 nil))) (o/span 0 n)) " "
+             (o/runs (lambda ((i i64)) -> str (wide-code (schema-file (wide n) -1 i nil))) (o/span 0 n)))))
+    (o/rows "wide-report" (list 47 48 49 97)
+      (lambda ((n i64)) -> str
+        (let ((data (schema-file (wide n) -1 -1 nil)))
+          (o/joined (lambda ((size i64)) -> str
+            (let ((m (pq/parquet-validate-into (o/bytes-of data) 0 (len data) 16 100000 1000 1000 1000 100000 (i64-vec-make size 5))))
+              (cat (first-slots m 10) " " (str (i64-vec-len m))))) (list 10 11 14) "/"))))))
+
+;; Encrypted columns and footers under each flag, and signatures behind the footer.
+(def- secret-rows () -> i64 !io
+  (let* ((v (large-file)) (data (large-data)) (key (cat (bytes-byte 12) (signed 8) (bytes-byte 24) (bytes-byte 1) "k" (bytes-byte 0)))
+         (meta (cat (bytes-byte 8) (signed 9) (bytes-byte 2) "ab")) (both (cat key meta)))
+    (progn
+      (o/rows "encrypted" (o/span 0 3)
+        (lambda ((k i64)) -> str
+          (o/joined (lambda ((kind i64)) -> str
+            (o/runs (lambda ((flags i64)) -> str (code (file v data (make-Change (if (fx= kind 0) 82 0) kind 0 5 (nth k (list "" key meta both)))) flags)) (o/span 0 31)))
+            (list 0 12) "/")))
+      (o/rows2 "encrypted-size" (o/span 0 5) (o/span 0 4)
+        (lambda ((n i64) (k i64)) -> str (code (file v data (make-Change 0 0 0 5 (cat (bytes-byte 8) (signed 9) (bytes-byte n) (fill 0 k)))) 0)))
+      (o/rows2 "encrypted-twice" (o/span 0 1) (o/span 0 1)
+        (lambda ((k i64) (flags i64)) -> str (code (file v data (make-Change 0 0 0 5 (if (fx= k 0) (cat key key) (cat meta meta)))) flags)))
+      (o/rows2 "signature" (o/span 0 3) (o/span 0 31)
+        (lambda ((k i64) (tail i64)) -> str (code (file (put v 28 tail) data (make-Change 0 0 0 3 (nth k (list "" key meta both)))) 0)))
+      (o/rows2 "footer-key" (o/span 0 3) (o/span 0 17)
+        (lambda ((k i64) (flags i64)) -> str (code (file (put v 28 28) data (make-Change 0 0 0 3 (nth k (list "" key (cat key meta) (cat key key))))) flags)))
+      (o/rows2 "wrong-kind" (o/span 8 9) (o/span 1 12)
+        (lambda ((id i64) (kind i64)) -> str
+          (cat (code (file v data (make-Change 0 0 0 3 (cat (bytes-byte kind) (signed id) (fill 1 9)))) 0) "/"
+               (code (file v data (make-Change 0 0 0 5 (cat (bytes-byte kind) (signed id) (fill 1 9)))) 0)))))))
+
+;; Old writers: a list of page records in place of a bloom filter length, and an offset behind the column.
+(def- legacy-rows () -> i64 !io
+  (let* ((data (large-data)) (v (put (put (large-file) 16 (none)) 17 (none)))
+         (pages (lambda ((n i64) (et i64)) -> str (cat (bytes-byte 9) (signed 15) (bytes-byte (fx+ (fx* 16 n) et)) (fill 0 n)))))
+    (progn
+      (o/rows2 "page-list" (list (none) 0 4) (o/span 0 3)
+        (lambda ((dict i64) (n i64)) -> str (code (file (put v 15 dict) data (make-Change 0 0 0 6 (funcall pages n 12))) 0)))
+      (o/rows2 "page-list-kind" (o/span 0 1) (o/span 0 15)
+        (lambda ((n i64) (et i64)) -> str (code (file (put v 15 0) data (make-Change 0 0 0 6 (funcall pages n et))) 0)))
+      (print (cat "page-list-bloom=" (code (file (put (put v 15 0) 16 5) data (make-Change 0 0 0 6 (funcall pages 1 12))) 0)))
+      (o/rows2 "file-offset" (list (none) 0 4) (o/span 60 760) (lambda ((dict i64) (at i64)) -> str (code (file (put (put v 15 dict) 18 at) data (same)) 0)))
+      (o/rows2 "file-offset-far" (o/span 0 1) (o/span 380 520)
+        (lambda ((k i64) (at i64)) -> str
+          (let* ((dict (whole (put (put (dict-page) 1 300) 2 200))) (far (cat dict (whole (late-page)))) (w (large (len dict) (len far))))
+            (code (file (put (if (fx= k 0) (put (put (put w 15 0) 16 5) 17 7) w) 18 at) far (same)) 0))))
+      (o/rows2 "file-offset-gap" (list 0 60) (o/span 60 400)
+        (lambda ((gap i64) (at i64)) -> str (code (file (put (put (put (put v 26 1) 1 3) 27 gap) 18 at) data (same)) 0)))
+      (o/rows2 "bloom" (list (none) 0 3 4 5 100 120 121 122 123 124 125) (append (list (none)) (o/span 0 125))
+        (lambda ((at i64) (n i64)) -> str (code (file (put (put v 16 at) 17 n) data (same)) 0)))
+      (o/rows2 "offsets" (list (none) 3 4 5 100 120 121 122 123 124 125) (append (list (none)) (o/span 0 125))
+        (lambda ((at i64) (n i64)) -> str (code (file (put (put v 19 at) 20 n) data (same)) 0)))
+      (o/rows2 "indexes" (list (none) 3 4 5 100 120 121 122 123 124 125) (append (list (none)) (o/span 0 125))
+        (lambda ((at i64) (n i64)) -> str (code (file (put (put v 21 at) 22 n) data (same)) 0))))))
+
+;; Change each byte of the large file in five ways.
+(def- byte-rows () -> i64 !io
+  (let* ((data (file (large-file) (large-data) (same))) (n (len data)))
+    (o/rows "byte" (o/span 4 (fx- n 5))
+      (lambda ((i i64)) -> str
+        (let ((b (byte data i)))
+          (o/runs (lambda ((x i64)) -> str (code (cat (sub data 0 i) (bytes-byte (fxand x 255)) (sub data (fx+ i 1) n)) 16))
+            (list (fx- b 1) (fx+ b 1) (fxxor b 128) 0 255)))))))
+
+;; Print the rows and end with a last line.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (basic-rows) (frame-rows) (field-rows) (shape-rows) (unknown-rows) (page-rows) (budget-rows) (schema-rows) (secret-rows) (legacy-rows) (byte-rows)
+    (print "complete") 0))
