@@ -1,0 +1,928 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/alien_s_ptr_struct_field_test.aln
+;;; End-to-end multi-target verification suite for Typed Alien-S pointer-typed struct fields:
+;;;   1. Field layout parity for `(ptr T)` / `(ptr T mut)` fields: 8-byte pointers on x86-64/AArch64
+;;;      (`Node` sizeof 32, offsets 0/8/16/24; `Table` sizeof 48 with `entries` at 0, `one` at 32,
+;;;      `count` at 40; `TX` sizeof 48 with `one` at 0, `entries` at 8, `count` at 40) and 4-byte
+;;;      pointers on Wasm32 (`Node` sizeof 24, offsets 0/4/8/16; `Table`/`TX` sizeof 32), checked through
+;;;      `--emit-header --emit-struct-defs` numeric `SIZEOF`/`OFF_*` defines (plus `sizeof`/`alignof`/`offsetof`
+;;;      static asserts) and live runtime queries.
+;;;   2. Typed access: `field-get` returns a `(ptr T)` / `(ptr T mut)` the caller dereferences
+;;;      directly (`(load-u8 (field-get s buf) 0)`, `(put-u8! (field-get s mut_buf) 0 v)`) with no
+;;;      raw `i64` cast; `field-put!` stores a typed pointer (mut-to-read-only narrowing is legal,
+;;;      read-only-to-mut widening is not); `field-at` / `field-at-put!` on `(array (ptr T) N)`,
+;;;      `(array (c-fn ...) N)`, `(array (ptr void mut) N)`, and `(array c-ptr N)` elements carry the value the
+;;;      same way (a `(ptr void mut)` element also takes any `i64` word, and `(field-at ...)` yields an `i64`
+;;;      number for `(ptr void mut)` and `c-ptr` elements; a typed non-void pointer never yields a number
+;;;      directly, so take `ptr-addr` or `ptr-null?` explicitly). A `c-ptr`
+;;;      element through a struct pointer takes an `i64` word or a `c-ptr` / `(ptr void mut)` value and
+;;;      refuses a typed pointer such as `(ptr u8 mut)`, just like a single `c-ptr` field; only raw bytes
+;;;      take any pointer value, by its address word. A `(call-fn-ptr (field-at V fns s 0) x)` call infers
+;;;      its callback signature exactly like a plain `c-fn` `field-get`, verified with `--verify-ir` on
+;;;      x86-64 and AArch64. Bare `(array c-fn N)` is intentionally stricter than a single bare `c-fn` field:
+;;;      every accessor refuses it (`field-at` and `field-at-put!`, in both struct-pointer and raw-bytes
+;;;      forms, with the opaque-address diagnostic), whereas a single bare `c-fn` field reads as a number
+;;;      where an `i64` is expected and takes an `i64` through raw bytes.
+;;;   3. Compile matrix: x86-64-none, aarch64-none, and wasm32-none at -O1/-O2/-Os under
+;;;      `--verify-ir` (with `--allow-extern-c`), plus a positive accept matrix for `i64` address-word
+;;;      stores (including `(ptr void mut)` elements, `c-ptr` elements with `i64` and pointer values, and
+;;;      raw-byte slices) and live execution: x86-64 via a Pure Alien driver (mmap/`_exit` extern-c,
+;;;      `gcc -nostartfiles -e`, falling back to `clang` when `gcc` is absent), Wasm32 via
+;;;      `wasm-ld --allow-undefined` plus a Node.js import object that the suite asserts shape-first
+;;;      (where `_exit` always unwinds, so `_exit(0)` is a clean halt `0`, never a fallthrough),
+;;;      and AArch64 two ways: the full Pure Alien driver (same `mmap`/`_exit` extern-c modules,
+;;;      statically linked with `aarch64-linux-gnu-gcc -static -nostartfiles -e` (every cross-gcc link in
+;;;      the branch carries `-static`, so plain `qemu-aarch64` without `-L` never needs the target loader)
+;;;      under `qemu-aarch64`, covering
+;;;      element access with real heap pointers plus constant and dynamic out-of-range traps), falling
+;;;      back to layout queries via `ld.lld -static -e` under `qemu-aarch64` when the cross linker is
+;;;      absent (each leg runs whenever its host tools exist; nothing skips silently).
+;;;   4. Fail-closed negatives, run before and regardless of any live leg: writes through an immutable
+;;;      `(ptr T)` field, read-only-to-mut widening (scalar and array), raw `i64` stores into pointer
+;;;      and `c-fn` fields (scalar and array, including bare `(array c-fn N)` elements, which every accessor
+;;;      refuses as opaque addresses -- intentionally stricter than a single bare `c-fn` field, which reads
+;;;      as a number and takes an `i64` through raw bytes), constant out-of-bounds `field-at` /
+;;;      `field-at-put!` indices, stack-pointer escape into mutable pointer fields (both `field-put!` and
+;;;      `field-at-put!`), typed `c-fn` values through byte slices, and pointer forging from raw byte
+;;;      slices (`field-at` on typed-pointer and `c-fn` arrays, plus reading a `(ptr void mut)`
+;;;      element as a typed pointer). Dynamic out-of-range indices trap at runtime on x86-64 (SIGILL)
+;;;      and AArch64 (SIGTRAP) and Wasm32 (a caught `WebAssembly.RuntimeError`), covering both over-long (`4`) and
+;;;      negative (`-1`) dynamic indices for stores and loads.
+;;;   5. `extern-c` with `(ptr Node mut)` parameters: the module declares `host_ptr_probe`, defines it
+;;;      in a second Pure Alien object for the x86-64/AArch64 links, serves it from the Node.js import object
+;;;      on Wasm32, and the emitted header carries the `psf_ext(struct node *, ...)` prototype.
+;;; There is no C source anywhere in this suite: the only host tools are the assembler/linker
+;;; (`gcc`/`clang`, `aarch64-linux-gnu-gcc`, `wasm-ld`, `ld.lld`), the runtimes (`node`, `qemu-aarch64`), and the libc/`_exit`/`mmap`
+;;; symbols they already provide.
+;;; Two language boundaries shape the driver, and the suite proves each one rather than routing around it:
+;;; `call-leaf` soundly rejects pairing two unknown-provenance heap pointers with mutable access
+;;; (`call-leaf passes potentially aliasing unknown-provenance pointer with mutable access`), and
+;;; `field-at`/`field-at-put!` need parameter structs, so a Pure Alien driver cannot pass one heap pointer
+;;; into another heap struct's array element through a named `(s i p)` leaf call. Real heap-pointer element
+;;; stores therefore run through same-struct donor leaves (`psf_table_move`, `psf_tx_move`: `(field-at-put!
+;;; S entries s i (field-get S one s))`, the exact array-element store lowering fed by a real pointer) plus
+;;; compile-time accept checks for real typed values (same lowering, same bounds); null-element stores,
+;;; every typed load (`psf_at_load`, `psf_tx_load` over real moved pointers), and the callback store plus
+;;; call run live, including on AArch64. Casts that would smuggle a pointer-bearing struct behind `c-ptr`
+;;; or across struct types are rejected (`ptr-cast would hide a struct containing pointers`, `never
+;;; typed-to-typed`), so same-allocation interiors cannot launder a second pointer into a call either.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print PASS or fail immediately with diagnostic context.
+(def- psf-check ((label str) (ok bool)) -> bool !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) t)
+    (error (cat "[FAIL] " label))))
+
+;; Report a check that cannot run here (optional host tool absent).
+(def- psf-skip ((label str) (why str)) -> bool !io
+  (progn (print (cat "[SKIP] " label " (" why ")")) nil))
+
+;; Resolve a repo-relative build binary, honoring an optional env override.
+(def- psf-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env)))
+    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+;; Locate an optional host tool on PATH (no hardcoded fallback paths).
+(def- psf-find-opt ((name str)) -> (? str) (!fs-ro !exec)
+  (let ((w (sh/which name)))
+    (if (and (stringp w) (sh/exec-p w)) w nil)))
+
+;; Run command expecting rc == 0, returning combined stdout+stderr.
+(def- psf-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (psf-check label t) (cat (at r 1) (at r 2)))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; Run command expecting non-zero rc and required substring `need` in output.
+(def- psf-fail ((label str) (need str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+    (cond
+      ((fx= rc 0) (error (cat "[FAIL] " label ": expected non-zero rc, got 0\n" out)))
+      ((and (fx> (len need) 0) (not (s/contains out need)))
+       (error (cat "[FAIL] " label ": expected '" need "' in output, got:\n" out)))
+      (t (psf-check label t)))))
+
+;; Run command expecting rc in `want` (a list of exact codes, for trap-signal legs).
+(def- psf-rc-in ((label str) (want (list i64)) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (rc (at r 0)))
+    (if (psf-rc-member rc want)
+      (psf-check (cat label (cat " (rc=" (cat (str rc) ")"))) t)
+      (error (cat "[FAIL] " label ": expected rc in " (str want) ", got " (str rc))))))
+
+(def- psf-rc-member ((rc i64) (want (list i64))) -> bool
+  (cond
+    ((null want) nil)
+    ((fx= rc (car want)) t)
+    (t (psf-rc-member rc (cdr want)))))
+
+;;; ============================================================================
+;;; Typed Alien-S module sources (pointer-typed struct fields, Pure Alien drivers)
+;;; ============================================================================
+
+;; Struct layouts shared by every module below. `Table.one` is the same-struct donor that lets a
+;; live driver store a real heap pointer into a `Table` element (`psf_table_move`); `TX` is the
+;; standalone donor-shaped struct from the driver test (`psf_tx_move`).
+(def psf-layouts-src () -> str
+  (bytes-concat (list
+    "(struct-layout Node (next (ptr Node mut)) (buf (ptr u8)) (mut_buf (ptr u8 mut)) (len i64))\n"
+    "(struct-layout Table (entries (array (ptr u8) 4)) (one (ptr u8)) (count i64))\n"
+    "(struct-layout VTab (fns (array (c-fn ((x i64)) -> i64) 4)) (count i64))\n"
+    "(struct-layout TX (one (ptr u8)) (entries (array (ptr u8) 4)) (count i64))\n"
+    "(struct-layout NT (ps (array (ptr void mut) 4)) (n i64))\n")))
+
+;; Host-memory externals: page allocation needs no libc init (raw `mmap` syscall wrapper) and the
+;; driver exits through the raw `_exit` wrapper, so `gcc -nostartfiles -e psf_entry` links cleanly.
+(def psf-host-ext-src () -> str
+  (bytes-concat (list
+    "(extern-c c-mmap ((a c-ptr) (n i64) (p i64) (f i64) (d i64) (o i64)) -> c-ptr \"mmap\")\n"
+    "(extern-c c-halt ((code i64)) -> void \"_exit\")\n")))
+
+;; The main module's leaves: layout queries, typed field and array-element access, and extern-c.
+(def psf-mod-leaves-src () -> str
+  (bytes-concat (list
+    (psf-layouts-src)
+    (psf-host-ext-src)
+    "(extern-c host_ptr_probe ((n (ptr Node mut)) (k i64)) -> i64 \"host_ptr_probe\")\n"
+    "\n"
+    ";; C-header layout parity queries (Node: 4 pointers + i64).\n"
+    "(def psf_sz () -> i64 (return (sizeof Node)))\n"
+    "(def psf_al () -> i64 (return (alignof Node)))\n"
+    "(def psf_o0 () -> i64 (return (offsetof Node next)))\n"
+    "(def psf_o1 () -> i64 (return (offsetof Node buf)))\n"
+    "(def psf_o2 () -> i64 (return (offsetof Node mut_buf)))\n"
+    "(def psf_o3 () -> i64 (return (offsetof Node len)))\n"
+    "(def psf_tsz () -> i64 (return (sizeof Table)))\n"
+    "(def psf_teoff () -> i64 (return (offsetof Table entries)))\n"
+    "(def psf_toff () -> i64 (return (offsetof Table count)))\n"
+    "\n"
+    ";; Typed dereference through an immutable pointer field (no i64 cast).\n"
+    "(def psf_load ((s (ptr Node mut))) -> i64\n"
+    "  (return (load-u8 (field-get Node buf s) 0)))\n"
+    "\n"
+    ";; Typed write through a mutable pointer field.\n"
+    "(def psf_store ((s (ptr Node mut)) (v i64)) -> i64\n"
+    "  (put-u8! (field-get Node mut_buf s) 0 v)\n"
+    "  (return (load-u8 (field-get Node mut_buf s) 0)))\n"
+    "\n"
+    ";; Store a typed pointer into a field; mut narrows to read-only.\n"
+    "(def psf_set_buf ((s (ptr Node mut)) (p (ptr u8 mut))) -> i64\n"
+    "  (field-put! Node buf s p)\n"
+    "  (return (load-u8 (field-get Node buf s) 0)))\n"
+    "\n"
+    ";; Null store through the constant 0.\n"
+    "(def psf_set_null ((s (ptr Node mut))) -> i64\n"
+    "  (field-put! Node buf s 0)\n"
+    "  (return (if (ptr-null? (field-get Node buf s)) 1 0)))\n"
+    "\n"
+    ";; Typed pointer array element read: the element is a (ptr u8), dereferenced directly.\n"
+    "(def psf_at_load ((s (ptr Table mut)) (i i64)) -> i64\n"
+    "  (return (load-u8 (field-at Table entries s i) 0)))\n"
+    "\n"
+    ";; Typed pointer array element write.\n"
+    "(def psf_at_put ((s (ptr Table mut)) (i i64) (p (ptr u8))) -> i64\n"
+    "  (field-at-put! Table entries s i p)\n"
+    "  (return (load-u8 (field-at Table entries s i) 0)))\n"
+    "\n"
+    ";; Null store into a pointer array element through the constant 0.\n"
+    "(def psf_at_put_null ((s (ptr Table mut)) (i i64)) -> i64\n"
+    "  (field-at-put! Table entries s i 0)\n"
+    "  (return 0))\n"
+    "\n"
+    ";; Null roundtrip through a pointer array element (no dereference of the null).\n"
+    "(def psf_at_null_p ((s (ptr Table mut)) (i i64)) -> i64\n"
+    "  (return (if (ptr-null? (field-at Table entries s i)) 1 0)))\n"
+    "\n"
+    ";; Real heap-pointer store into a Table element through the same-struct donor `one`: the value\n"
+    ";; comes from `(field-get Table one s)`, so only one heap pointer crosses the `call-leaf` boundary\n"
+    ";; (two would trip the mutable-alias check) while the array-element store lowering runs on a real\n"
+    ";; pointer. Returns the dereferenced payload byte, so mutating this to `255` fails the suite.\n"
+    "(def psf_table_move ((s (ptr Table mut)) (i i64)) -> i64\n"
+    "  (field-at-put! Table entries s i (field-get Table one s))\n"
+    "  (return (load-u8 (field-at Table entries s i) 0)))\n"
+    "\n"
+    ";; Pure-Alien driver test: a real heap pointer into a TX element via the same-struct donor.\n"
+    "(def psf_tx_move ((s (ptr TX mut)) (i i64)) -> i64\n"
+    "  (field-at-put! TX entries s i (field-get TX one s))\n"
+    "  (return (load-u8 (field-at TX entries s i) 0)))\n"
+    "\n"
+    ";; Typed readback of a TX element holding a real moved pointer.\n"
+    "(def psf_tx_load ((s (ptr TX mut)) (i i64)) -> i64\n"
+    "  (return (load-u8 (field-at TX entries s i) 0)))\n"
+    "\n"
+    ";; Typed callback array element called directly: the (field-at ...) value infers its own\n"
+    ";; (c-fn ((x i64)) -> i64) signature with no typed-let workaround.\n"
+    "(def psf_cb_call ((s (ptr VTab mut)) (x i64)) -> i64\n"
+    "  (return (call-fn-ptr (field-at VTab fns s 0) x)))\n"
+    "\n"
+    ";; i64 address-word store into a (ptr void mut) array element (single-field parity).\n"
+    "(def psf_v_put ((s (ptr NT mut)) (i i64) (v i64)) -> i64\n"
+    "  (field-at-put! NT ps s i v)\n"
+    "  (return 0))\n"
+    "\n"
+    ";; Typed readback of a (ptr void mut) array element.\n"
+    "(def psf_v_get ((s (ptr NT mut)) (i i64)) -> (ptr void mut)\n"
+    "  (return (field-at NT ps s i)))\n"
+    "\n"
+    ";; Callback implementation stored into the VTab by the driver.\n"
+    "(def psf_cb_impl ((x i64)) -> i64\n"
+    "  (return (+ x 1)))\n"
+    "\n"
+    ";; Store a callback into a VTab element (`field-at` needs a parameter, so the driver\n"
+    ";; cannot write elements of its own let-bound pointers directly).\n"
+    "(def psf_cb_store ((s (ptr VTab mut)) (f (c-fn ((x i64)) -> i64))) -> i64\n"
+    "  (field-at-put! VTab fns s 0 f)\n"
+    "  (return 0))\n"
+    "\n"
+    ";; Call a callback arriving as a parameter (no store: AArch64 `--verify-ir` forbids\n"
+    ";; static code labels into storing params, so the leaf-addr store lives in modcb.als).\n"
+    "(def psf_cb_thru ((f (c-fn ((x i64)) -> i64)) (x i64)) -> i64\n"
+    "  (return (call-fn-ptr f x)))\n"
+    "\n"
+    ";; extern-c through a struct pointer parameter.\n"
+    "(def psf_ext ((s (ptr Node mut)) (k i64)) -> i64\n"
+    "  (return (host_ptr_probe s k)))\n"
+    "\n")))
+
+;; The main module's Pure Alien driver: it allocates with `mmap`, checks every value, and `_exit`s
+;; with the failure count, so the same entry runs on x86-64 (libc) and Wasm32 (JS host imports).
+(def psf-mod-driver-src () -> str
+  (bytes-concat (list
+    ";; Pure Alien live driver: mmap backing, check every value, _exit with the failure count.\n"
+    "(def psf_entry () -> void\n"
+    "  (let* ((mn c-ptr (c-mmap 0 4096 3 34 -1 0))\n"
+    "         (mt c-ptr (c-mmap 0 4096 3 34 -1 0))\n"
+    "         (mv c-ptr (c-mmap 0 4096 3 34 -1 0))\n"
+    "         (mn2 c-ptr (c-mmap 0 4096 3 34 -1 0))\n"
+    "         (mx c-ptr (c-mmap 0 4096 3 34 -1 0))\n"
+    "         (mp1 c-ptr (c-mmap 0 4096 3 34 -1 0))\n"
+    "         (fails i64 0)\n"
+    "         (s (ptr Node mut) (ptr-cast mn (ptr Node mut)))\n"
+    "         (tb (ptr Table mut) (ptr-cast mt (ptr Table mut)))\n"
+    "         (vt (ptr VTab mut) (ptr-cast mv (ptr VTab mut)))\n"
+    "         (vs (ptr NT mut) (ptr-cast mn2 (ptr NT mut)))\n"
+    "         (txs (ptr TX mut) (ptr-cast mx (ptr TX mut)))\n"
+    "         (pay (ptr u8 mut) (ptr-cast mp1 (ptr u8 mut))))\n"
+    "    (if (ptr-null? mn) (c-halt 91))\n"
+    "    (if (ptr-null? mt) (c-halt 92))\n"
+    "    (if (ptr-null? mv) (c-halt 93))\n"
+    "    (if (ptr-null? mn2) (c-halt 94))\n"
+    "    (if (ptr-null? mx) (c-halt 96))\n"
+    "    (if (ptr-null? mp1) (c-halt 95))\n"
+    "    (put-u8! pay 0 41)\n"
+    "    (put-u8! pay 1 42)\n"
+    "    (field-put! Node next s 0)\n"
+    "    (field-put! Node buf s pay)\n"
+    "    (field-put! Node mut_buf s pay)\n"
+    "    (field-put! Node len s 5)\n"
+    "    (if (!= (call-leaf psf_at_put_null tb 2) 0) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_at_put_null tb 3) 0) (set! fails (+ fails 1)))\n"
+    "    (field-put! Table count tb 2)\n"
+    "    (field-put! VTab count vt 1)\n"
+    "    (if (!= (call-leaf psf_cb_thru (leaf-addr psf_cb_impl) 41) 42) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_o0) 0) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_teoff) 0) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_o3) (+ (call-leaf psf_o2) 8)) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_sz) (+ (call-leaf psf_o3) 8)) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_tsz) (+ (call-leaf psf_toff) 8)) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_al) 8) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_load s) 41) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_store s 43) 43) (set! fails (+ fails 1)))\n"
+    "    (if (!= (ptr-load-u8 pay 0) 43) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_set_null s) 1) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_at_null_p tb 0) 1) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_at_null_p tb 1) 1) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_at_null_p tb 2) 1) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_at_null_p tb 3) 1) (set! fails (+ fails 1)))\n"
+    "    (field-put! Table one tb pay)\n"
+    "    (field-put! TX one txs pay)\n"
+    "    (field-put! TX count txs 4)\n"
+    "    (if (!= (call-leaf psf_table_move tb 2) 43) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_at_load tb 2) 43) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_tx_move txs 2) 43) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_tx_load txs 2) 43) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_ext s 7) 12) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_v_put vs 0 73) 0) (set! fails (+ fails 1)))\n"
+    "    (set! fails (+ fails (if (ptr-null? (call-leaf psf_v_get vs 0)) 1 0)))\n"
+    "    (if (!= (call-leaf psf_v_put vs 0 0) 0) (set! fails (+ fails 1)))\n"
+    "    (set! fails (+ fails (if (ptr-null? (call-leaf psf_v_get vs 0)) 0 1)))\n"
+    "    (c-halt fails))\n"
+    "  (c-halt 97))\n")))
+
+;; The main module, assembled from its leaves and its live driver (the emitted source is unchanged).
+(def psf-mod-src () -> str (bytes-concat (list (psf-mod-leaves-src) (psf-mod-driver-src))))
+
+;; Pure Alien definition of the extern-c probe (linked with the main module on x86-64, so the
+;; suite proves a real cross-object `extern-c` call with zero C source).
+(def psf-probe-src () -> str
+  (bytes-concat (list
+    (psf-layouts-src)
+    "(def host_ptr_probe ((n (ptr Node mut)) (k i64)) -> i64\n"
+    "  (return (+ (field-get Node len n) k)))\n")))
+
+;; x86-64/Wasm32-only module for the callback store-plus-call test: AArch64 `--verify-ir`
+;; forbids passing a static code label into a storing parameter, so this module (which does
+;; exactly that through `(leaf-addr psf_cb2_impl)`) never compiles for AArch64 targets.
+;; Its callback trio is named `psf_cb2_*` (not `psf_cb_*`): the Wasm32 leg links the main module and
+;; this module into one image, and duplicate Wasm symbol definitions would fail the `wasm-ld` link.
+(def psf-modcb-src () -> str
+  (bytes-concat (list
+    (psf-layouts-src)
+    (psf-host-ext-src)
+    "(def psf_cb2_call ((s (ptr VTab mut)) (x i64)) -> i64\n"
+    "  (return (call-fn-ptr (field-at VTab fns s 0) x)))\n"
+    "(def psf_cb2_impl ((x i64)) -> i64\n"
+    "  (return (+ x 1)))\n"
+    "(def psf_cb2_store ((s (ptr VTab mut)) (f (c-fn ((x i64)) -> i64))) -> i64\n"
+    "  (field-at-put! VTab fns s 0 f)\n"
+    "  (return 0))\n"
+    "(def psf_entry_cb () -> void\n"
+    "  (let* ((mv c-ptr (c-mmap 0 4096 3 34 -1 0))\n"
+    "         (fails i64 0)\n"
+    "         (vt (ptr VTab mut) (ptr-cast mv (ptr VTab mut))))\n"
+    "    (if (ptr-null? mv) (c-halt 91))\n"
+    "    (if (!= (call-leaf psf_cb2_store vt (leaf-addr psf_cb2_impl)) 0) (set! fails (+ fails 1)))\n"
+    "    (if (!= (call-leaf psf_cb2_call vt 41) 42) (set! fails (+ fails 1)))\n"
+    "    (c-halt fails))\n"
+    "  (c-halt 97))\n")))
+
+;; Live module for `(array c-ptr N)` pointer writes through a slice: a `static-buf` slice takes a
+;; real heap pointer by address word (exactly like a single `c-ptr` field through raw bytes), and the
+;; readback roundtrips the exact address. Runs on all three targets with `--allow-static-mut`.
+(def psf-modm2-src () -> str
+  (bytes-concat (list
+    "(struct-layout C (a (array c-ptr 2)) (n i64))\n"
+    "(static-buf cbuf 64)\n"
+    (psf-host-ext-src)
+    "(def psf_entry_m2 () -> void\n"
+    "  (let* ((mp1 c-ptr (c-mmap 0 4096 3 34 -1 0))\n"
+    "         (fails i64 0)\n"
+    "         (pay (ptr u8 mut) (ptr-cast mp1 (ptr u8 mut)))\n"
+    "         (w0 i64 0)\n"
+    "         (w1 i64 0))\n"
+    "    (put-u8! pay 0 41)\n"
+    "    (field-at-put! C a cbuf 0 0 pay)\n"
+    "    (field-at-put! C a cbuf 0 1 0)\n"
+    "    (set! w0 (field-at C a cbuf 0 0))\n"
+    "    (set! w1 (field-at C a cbuf 0 1))\n"
+    "    (if (!= w1 0) (set! fails (+ fails 1)))\n"
+    "    (if (!= w0 (ptr-addr pay)) (set! fails (+ fails 1)))\n"
+    "    (c-halt fails))\n"
+    "  (c-halt 97))\n")))
+
+;; Dynamic out-of-range entries: the index is `while`-laundered (never a compile-time constant),
+;; so each entry compiles and then traps `bounds` at runtime. Over-long (`4`) and negative (`-1`)
+;; indices are both covered, for stores and loads. Survival `_exit`s 5, which the leg rejects; the
+;; trap reports SIGILL (x86-64), SIGTRAP (AArch64) or a caught Wasm trap.
+(def psf-oob-src () -> str
+  (bytes-concat (list
+    (psf-layouts-src)
+    (psf-host-ext-src)
+    ";; Null-valued OOB store: the trap fires on the dynamic index whatever the value is.\n"
+    "(def psf_oob_store ((tb (ptr Table mut)) (i i64)) -> i64\n"
+    "  (field-at-put! Table entries tb i 0)\n"
+    "  (return 0))\n"
+    ";; OOB load through a dynamic index.\n"
+    "(def psf_oob_load ((tb (ptr Table mut)) (i i64)) -> i64\n"
+    "  (return (load-u8 (field-at Table entries tb i) 0)))\n"
+    "(def psf_oob_store_entry () -> void\n"
+    "  (let* ((mt c-ptr (c-mmap 0 4096 3 34 -1 0))\n"
+    "         (qb (ptr Table mut) (ptr-cast mt (ptr Table mut)))\n"
+    "         (i i64 0))\n"
+    "    (if (ptr-null? mt) (c-halt 91))\n"
+    "    (while (< i 4) (set! i (+ i 1)))\n"
+    "    (if (!= (call-leaf psf_oob_store qb i) 0) (c-halt 6))\n"
+    "    (c-halt 5))\n"
+    "  (c-halt 97))\n"
+    "(def psf_oob_load_entry () -> void\n"
+    "  (let* ((mt c-ptr (c-mmap 0 4096 3 34 -1 0))\n"
+    "         (qb (ptr Table mut) (ptr-cast mt (ptr Table mut)))\n"
+    "         (i i64 0))\n"
+    "    (if (ptr-null? mt) (c-halt 91))\n"
+    "    (while (< i 4) (set! i (+ i 1)))\n"
+    "    (set! i (+ i (if (!= (call-leaf psf_oob_load qb i) 255) 0 1)))\n"
+    "    (c-halt 5))\n"
+    "  (c-halt 97))\n"
+    "(def psf_oob_neg_store_entry () -> void\n"
+    "  (let* ((mt c-ptr (c-mmap 0 4096 3 34 -1 0))\n"
+    "         (qb (ptr Table mut) (ptr-cast mt (ptr Table mut)))\n"
+    "         (i i64 0))\n"
+    "    (if (ptr-null? mt) (c-halt 91))\n"
+    "    (while (< i 1) (set! i (+ i 1)))\n"
+    "    (set! i (- i 2))\n"
+    "    (if (!= (call-leaf psf_oob_store qb i) 0) (c-halt 6))\n"
+    "    (c-halt 5))\n"
+    "  (c-halt 97))\n"
+    "(def psf_oob_neg_load_entry () -> void\n"
+    "  (let* ((mt c-ptr (c-mmap 0 4096 3 34 -1 0))\n"
+    "         (qb (ptr Table mut) (ptr-cast mt (ptr Table mut)))\n"
+    "         (i i64 0))\n"
+    "    (if (ptr-null? mt) (c-halt 91))\n"
+    "    (while (< i 1) (set! i (+ i 1)))\n"
+    "    (set! i (- i 2))\n"
+    "    (set! i (+ i (if (!= (call-leaf psf_oob_load qb i) 255) 0 1)))\n"
+    "    (c-halt 5))\n"
+    "  (c-halt 97))\n")))
+
+;; AArch64 layout-only live module: no imports, no heap, absolute LP64 checks, raw `svc` exit,
+;; so `ld.lld -static -e` plus `qemu-aarch64` runs it with zero C and zero libc.
+(def psf-a64-src () -> str
+  (bytes-concat (list
+    (psf-layouts-src)
+    "(def psf_layout_entry () -> i64\n"
+    "  (let ((fails i64 0))\n"
+    "    (if (!= (sizeof Node) 32) (set! fails (+ fails 1)))\n"
+    "    (if (!= (alignof Node) 8) (set! fails (+ fails 1)))\n"
+    "    (if (!= (offsetof Node next) 0) (set! fails (+ fails 1)))\n"
+    "    (if (!= (offsetof Node buf) 8) (set! fails (+ fails 1)))\n"
+    "    (if (!= (offsetof Node mut_buf) 16) (set! fails (+ fails 1)))\n"
+    "    (if (!= (offsetof Node len) 24) (set! fails (+ fails 1)))\n"
+    "    (if (!= (sizeof Table) 48) (set! fails (+ fails 1)))\n"
+    "    (if (!= (offsetof Table entries) 0) (set! fails (+ fails 1)))\n"
+    "    (if (!= (offsetof Table one) 32) (set! fails (+ fails 1)))\n"
+    "    (if (!= (offsetof Table count) 40) (set! fails (+ fails 1)))\n"
+    "    (return (a64-svc0 93 fails 0 0 0))))\n")))
+
+;; Node.js runner for the Wasm32 leg: asserts the import shape first (fail-closed on toolchain
+;; drift), serves `mmap` from a grown page, `host_ptr_probe` from linear memory, and `_exit` as an
+;; unwinding halt: `_exit` ALWAYS throws, so `_exit(0)` is a clean halt `0` and never falls through
+;; into the driver's trailing halt. Driver entries run wrapped (halt `0` required); OOB entries must
+;; trap with `WebAssembly.RuntimeError` (survival, including an `_exit`-halt, fails the leg).
+(def psf-wasm-js () -> str
+  (bytes-concat (list
+    "import fs from 'node:fs';\n"
+    "const [wasmPath] = process.argv.slice(2);\n"
+    "const bytes = fs.readFileSync(wasmPath);\n"
+    "const mod = new WebAssembly.Module(bytes);\n"
+    "const imps = WebAssembly.Module.imports(mod);\n"
+    "const got = imps.map((i) => i.module + '.' + i.name + ':' + i.kind).sort();\n"
+    "for (const req of ['env._exit:function', 'env.host_ptr_probe:function', 'env.mmap:function']) {\n"
+    "  if (!got.includes(req)) { console.error('missing import ' + req + ' in ' + JSON.stringify(got)); process.exit(10); }\n"
+    "}\n"
+    "for (const i of imps) {\n"
+    "  if (i.kind === 'memory' || i.kind === 'global' || i.kind === 'table') continue;\n"
+    "  if (i.kind === 'function' && (i.name === '_exit' || i.name === 'host_ptr_probe' || i.name === 'mmap')) continue;\n"
+    "  console.error('unexpected import ' + i.module + '.' + i.name + ':' + i.kind); process.exit(11);\n"
+    "}\n"
+    "class PsfHalt extends Error { constructor(code) { super('psf halt ' + code); this.code = code; } }\n"
+    "const tblImp = imps.find((i) => i.kind === 'table');\n"
+    "let mem = null;\n"
+    "const memImp = imps.find((i) => i.kind === 'memory');\n"
+    "if (memImp) { mem = new WebAssembly.Memory({ initial: 2 }); }\n"
+    "let halt = null;\n"
+    "let brk = 0;\n"
+    "const view = () => new DataView(mem.buffer);\n"
+    "const env = {\n"
+    "  mmap: (a, n) => { const q = ((brk + 15) / 16 | 0) * 16; brk = q + (((Number(n) + 15) / 16 | 0) * 16); return q; },\n"
+    "  _exit: (code) => { halt = code; throw new PsfHalt(code); },\n"
+    "  host_ptr_probe: (n, k) => view().getBigInt64(n + 16, true) + k,\n"
+    "};\n"
+    "if (memImp) { env[memImp.name] = mem; }\n"
+    "if (tblImp) { env[tblImp.name] = new WebAssembly.Table({ initial: 8, element: 'anyfunc' }); }\n"
+    "const inst = new WebAssembly.Instance(mod, { env });\n"
+    "mem = inst.exports.memory || mem;\n"
+    "if (!mem) { console.error('no memory'); process.exit(12); }\n"
+    "brk = mem.buffer.byteLength;\n"
+    "mem.grow(1);\n"
+    "const e = inst.exports;\n"
+    "for (const fn of ['psf_sz', 'psf_al', 'psf_o0', 'psf_o1', 'psf_o2', 'psf_o3', 'psf_tsz', 'psf_teoff', 'psf_toff', 'psf_entry', 'psf_entry_cb', 'psf_entry_m2', 'psf_oob_store_entry', 'psf_oob_load_entry', 'psf_oob_neg_store_entry', 'psf_oob_neg_load_entry']) {\n"
+    "  if (typeof e[fn] !== 'function') { console.error('missing export ' + fn); process.exit(13); }\n"
+    "}\n"
+    "const want = (name, gotv, wantv) => { if (gotv !== wantv) { console.error('bad ' + name + ': ' + gotv); process.exit(14); } };\n"
+    "want('psf_sz', e.psf_sz(), 24n);\n"
+    "want('psf_al', e.psf_al(), 8n);\n"
+    "want('psf_o0', e.psf_o0(), 0n);\n"
+    "want('psf_o1', e.psf_o1(), 4n);\n"
+    "want('psf_o2', e.psf_o2(), 8n);\n"
+    "want('psf_o3', e.psf_o3(), 16n);\n"
+    "want('psf_tsz', e.psf_tsz(), 32n);\n"
+    "want('psf_teoff', e.psf_teoff(), 0n);\n"
+    "want('psf_toff', e.psf_toff(), 24n);\n"
+    "for (const fn of ['psf_entry', 'psf_entry_cb', 'psf_entry_m2']) {\n"
+    "  halt = null;\n"
+    "  try { e[fn](); } catch (err) { if (!(err instanceof PsfHalt)) throw err; }\n"
+    "  if (halt !== 0n) { console.error('halt ' + fn + ' ' + halt); process.exit(15); }\n"
+    "}\n"
+    "for (const fn of ['psf_oob_store_entry', 'psf_oob_load_entry', 'psf_oob_neg_store_entry', 'psf_oob_neg_load_entry']) {\n"
+    "  let trapped = false;\n"
+    "  try { e[fn](); } catch (err) {\n"
+    "    if (err instanceof PsfHalt) { console.error(fn + ' survived OOB (halt ' + err.code + ')'); process.exit(16); }\n"
+    "    else if (err instanceof WebAssembly.RuntimeError) { trapped = true; }\n"
+    "    else { throw err; }\n"
+    "  }\n"
+    "  if (!trapped) { console.error(fn + ' survived OOB'); process.exit(16); }\n"
+    "}\n"
+    "console.log('wasm values ok');\n")))
+
+;;; ============================================================================
+;;; Compile matrix: 3 targets x 3 opt levels under --verify-ir
+;;; ============================================================================
+
+(def- psf-opt-levels () -> (list str) (list "-O1" "-O2" "-Os"))
+
+(def- psf-targets () -> (list str) (list "x86-64-none" "aarch64-none" "wasm32-none"))
+
+;; Per-target numeric header expectations: (node_size, off_buf, off_mut, off_len, table_size, table_count,
+;; table_one, tx_size, tx_entries, tx_count, vtab_size, vtab_count). `nt` shares the vtab numbers.
+(def- psf-layout-expect ((tgt str)) -> (list i64)
+  (if (equal tgt "wasm32-none")
+    (list 24 4 8 16 32 24 16 32 4 24 24 16)
+    (list 32 8 16 24 48 40 32 48 8 40 40 32)))
+
+(def- psf-opt-loop ((alien str) (d str) (f str) (tgts (list str)) (opts (list str)) (failures i64)) -> i64 (!io !fs-ro !exec)
+  (if (null tgts)
+    failures
+    (let ((tgt (car tgts)))
+      (psf-opt-loop alien d f (cdr tgts) opts
+        (psf-opt-inner alien d f tgt opts failures)))))
+
+(def- psf-opt-inner ((alien str) (d str) (f str) (tgt str) (opts (list str)) (failures i64)) -> i64 (!io !fs-ro !exec)
+  (if (null opts)
+    failures
+    (let* ((opt (car opts))
+           (obj (cat d (cat "/m_" (cat tgt (cat "_" (cat opt ".o"))))))
+           (hdr (cat d (cat "/m_" (cat tgt (cat "_" (cat opt ".h"))))))
+           (le (psf-layout-expect tgt))
+           (sz (nth 0 le)))
+      (psf-opt-inner alien d f tgt (cdr opts)
+        (psf-run-case alien d f obj hdr tgt opt sz failures)))))
+
+(def- psf-run-case ((alien str) (d str) (f str) (obj str) (hdr str) (tgt str) (opt str) (sz i64) (failures i64)) -> i64 (!io !fs-ro !exec)
+  (let ((rc (sys-exec (list alien "--alien-s" "--hidden" "--allow-extern-c" "--verify-ir" "--target" tgt opt "--out-obj" obj "--emit-header" hdr "--emit-struct-defs" "--file" f) "")))
+    (if (fx= (at rc 0) 0)
+      (let ((htxt (read-file hdr)) (le (psf-layout-expect tgt)))
+        (if (and (s/contains htxt (cat "#define node_SIZEOF " (str sz)))
+                 (s/contains htxt (cat "#define node_OFF_buf " (str (nth 1 le))))
+                 (s/contains htxt (cat "#define node_OFF_mut_buf " (str (nth 2 le))))
+                 (s/contains htxt (cat "#define node_OFF_len " (str (nth 3 le))))
+                 (s/contains htxt (cat "#define table_SIZEOF " (str (nth 4 le))))
+                 (s/contains htxt (cat "#define table_OFF_count " (str (nth 5 le))))
+                 (s/contains htxt (cat "#define table_OFF_entries 0"))
+                 (s/contains htxt (cat "#define table_OFF_one " (str (nth 6 le))))
+                 (s/contains htxt (cat "#define tx_SIZEOF " (str (nth 7 le))))
+                 (s/contains htxt (cat "#define tx_OFF_one 0"))
+                 (s/contains htxt (cat "#define tx_OFF_entries " (str (nth 8 le))))
+                 (s/contains htxt (cat "#define tx_OFF_count " (str (nth 9 le))))
+                 (s/contains htxt (cat "#define vtab_SIZEOF " (str (nth 10 le))))
+                 (s/contains htxt (cat "#define vtab_OFF_count " (str (nth 11 le))))
+                 (s/contains htxt (cat "#define nt_SIZEOF " (str (nth 10 le))))
+                 (s/contains htxt (cat "#define nt_OFF_n " (str (nth 11 le))))
+                 (s/contains htxt "const uint8_t *buf;")
+                 (s/contains htxt "uint8_t *mut_buf;")
+                 (s/contains htxt "struct node *next;")
+                 (s/contains htxt "const uint8_t *entries[4];")
+                 (s/contains htxt "int64_t (*fns[4])(int64_t );")
+                 (s/contains htxt "void *ps[4];")
+                 (s/contains htxt "int64_t psf_ext(struct node *s, int64_t k);"))
+          (progn (psf-check (cat tgt " " opt " compile + header parity") t) failures)
+          (error (cat "[FAIL] " tgt " " opt " header parity (want node_SIZEOF " (str sz) "):\n" htxt))))
+      (error (cat "[FAIL] " tgt " " opt " compile: " (cat (at rc 1) (at rc 2)))))))
+
+;;; ============================================================================
+;;; Positive accept matrix (valid programs the compiler must take)
+;;; ============================================================================
+
+;; (label, extra-flags, source): i64 words into typed elements, void-element parity, c-ptr roundtrip.
+(def- psf-pos-matrix () -> list
+  (list
+    (list "pos: slice i64 word into c-fn array element" nil
+          "(struct-layout VTab (fns (array (c-fn ((x i64)) -> i64) 4)) (count i64))\n(def f ((s (slice u8 mut)) (v i64)) -> i64 (field-at-put! VTab fns s 0 0 v) (return 0))")
+    (list "pos: slice i64 word into ptr array element" nil
+          "(struct-layout Table (entries (array (ptr u8) 4)) (count i64))\n(def f ((s (slice u8 mut)) (v i64)) -> i64 (field-at-put! Table entries s 0 0 v) (return 0))")
+    (list "pos: i64 word into void-ptr array element" nil
+          "(struct-layout NT (ps (array (ptr void mut) 4)) (n i64))\n(def f ((s (ptr NT mut)) (v i64)) -> i64 (field-at-put! NT ps s 0 v) (return 0))")
+    (list "pos: slice read of void-ptr array element as i64" nil
+          "(struct-layout NT (ps (array (ptr void mut) 4)) (n i64))\n(def f ((s (slice u8 mut)) (i i64)) -> i64 (return (field-at NT ps s 0 i)))")
+    (list "pos: c-ptr array element i64 roundtrip" nil
+          "(struct-layout C (a (array c-ptr 2)) (n i64))\n(def f ((s (ptr C mut)) (v i64)) -> i64 (field-at-put! C a s 0 v) (return (field-at C a s 0)))")
+    (list "pos: leaf-addr store into c-fn array element" (list "--allow-extern-c")
+          "(struct-layout VTab (fns (array (c-fn ((x i64)) -> i64) 4)) (count i64))\n(def impl ((x i64)) -> i64 (return (+ x 1)))\n(def f ((s (ptr VTab mut))) -> i64 (field-at-put! VTab fns s 0 (leaf-addr impl)) (return 0))")
+    (list "pos: slice ptr value into void-ptr array element" nil
+          "(struct-layout NT (ps (array (ptr void mut) 4)) (n i64))\n(def f ((s (slice u8 mut)) (p (ptr u8))) -> i64 (field-at-put! NT ps s 0 0 p) (return 0))")
+    (list "pos: mut-to-read-only narrowing into pointer field" nil
+          "(struct-layout Node (buf (ptr u8)) (len i64))\n(def f ((s (ptr Node mut)) (p (ptr u8 mut))) -> i64 (field-put! Node buf s p) (return 0))")
+    (list "pos: mut-to-read-only narrowing into pointer array element" nil
+          "(struct-layout Table (entries (array (ptr u8) 4)) (count i64))\n(def f ((s (ptr Table mut)) (p (ptr u8 mut))) -> i64 (field-at-put! Table entries s 0 p) (return 0))")
+    (list "pos: pointer value into c-ptr array element" nil
+          "(struct-layout C (a (array c-ptr 2)) (n i64))\n(def f ((s (ptr C mut)) (p (ptr void mut)) (i i64)) -> i64 (field-at-put! C a s i p) (return 0))")
+    (list "pos: slice pointer value into c-ptr array element" nil
+          "(struct-layout C (a (array c-ptr 2)) (n i64))\n(def f ((s (slice u8 mut)) (p (ptr u8)) (i i64)) -> i64 (field-at-put! C a s 0 i p) (return 0))")
+    (list "pos: real heap-typed value into pointer array element" nil
+          "(struct-layout Table (entries (array (ptr u8) 4)) (one (ptr u8)) (count i64))\n(def f ((s (ptr Table mut)) (i i64)) -> i64 (field-at-put! Table entries s i (field-get Table one s)) (return 0))")))
+
+(def- psf-pos-loop ((alien str) (d str) (tgt str) (cases list) (i i64)) -> bool (!io !fs !exec)
+  (if (null cases)
+    t
+    (let* ((cc (car cases))
+           (label (nth 0 cc)) (flags (nth 1 cc)) (src (nth 2 cc))
+           (f (cat d (cat "/pos_" (cat tgt (cat "_" (str i) ".als")))))
+           (obj (cat d (cat "/pos_" (cat tgt (cat "_" (str i) ".o"))))))
+      (write-file f src)
+      (psf-ok (cat tgt " " label)
+        (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--out-obj" obj "--file" f) flags))
+      (psf-pos-loop alien d tgt (cdr cases) (fx+ i 1)))))
+
+(def- psf-pos-targets ((alien str) (d str) (tgts (list str))) -> bool (!io !fs !exec)
+  (if (null tgts)
+    t
+    (progn
+      (psf-pos-loop alien d (car tgts) (psf-pos-matrix) 0)
+      (psf-pos-targets alien d (cdr tgts)))))
+
+;;; ============================================================================
+;;; Live execution: Pure Alien drivers, no C source
+;;; ============================================================================
+
+;; x86-64: link the main module with its Pure Alien probe object (`-e psf_entry`, no start files)
+;; and run it (rc == driver failure count), then the callback, `c-ptr`-slice, and all four OOB trap
+;; binaries (rc == SIGILL). Uses `gcc`, falling back to `clang` when `gcc` is absent, so the leg runs
+;; (never skips) wherever either C driver exists.
+(def- psf-live-x64 ((alien str) (d str) (f str) (fp str) (fo str) (fcb str) (fm2 str)) -> i64 (!io !fs !exec)
+  (let* ((gcc (psf-find-opt "gcc"))
+         (cc (if (null gcc) (psf-find-opt "clang") gcc)))
+    (if (null cc)
+      (progn (psf-skip "live x86-64 execution" "neither gcc nor clang found") 0)
+      (let* ((obj (cat d "/live.o"))
+             (obp (cat d "/live_probe.o"))
+             (obo (cat d "/live_oob.o"))
+             (ocb (cat d "/live_cb.o"))
+             (om2 (cat d "/live_m2.o"))
+             (_c (psf-ok "live x86-64 compile main module"
+                   (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" "x86-64-none" "-O2" "--out-obj" obj "--file" f)))
+             (_p (psf-ok "live x86-64 compile probe module"
+                   (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" "x86-64-none" "-O2" "--out-obj" obp "--file" fp)))
+             (_o (psf-ok "live x86-64 compile OOB module"
+                   (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" "x86-64-none" "-O2" "--out-obj" obo "--file" fo)))
+             (_b (psf-ok "live x86-64 compile callback module"
+                   (list alien "--alien-s" "--hidden" "--allow-extern-c" "--verify-ir" "--target" "x86-64-none" "-O2" "--out-obj" ocb "--file" fcb)))
+             (_m (psf-ok "live x86-64 compile c-ptr-slice module"
+                   (list alien "--alien-s" "--hidden" "--allow-extern-c" "--allow-static-mut" "--target" "x86-64-none" "-O2" "--out-obj" om2 "--file" fm2)))
+             (exe (cat d "/live_driver"))
+             (exb (cat d "/live_driver_cb"))
+             (exm (cat d "/live_driver_m2"))
+             (exs (cat d "/live_oob_store"))
+             (exl (cat d "/live_oob_load"))
+             (exns (cat d "/live_oob_neg_store"))
+             (exnl (cat d "/live_oob_neg_load")))
+        (psf-ok "live x86-64 link driver (no C, -nostartfiles -e psf_entry)"
+          (list cc "-nostartfiles" "-e" "psf_entry" obj obp "-o" exe))
+        (psf-ok "live x86-64 execution (values + layout + callbacks)" (list exe))
+        (psf-ok "live x86-64 link callback driver" (list cc "-nostartfiles" "-e" "psf_entry_cb" ocb "-o" exb))
+        (psf-ok "live x86-64 execution (callback store + direct call)" (list exb))
+        (psf-ok "live x86-64 link c-ptr-slice driver" (list cc "-nostartfiles" "-e" "psf_entry_m2" om2 "-o" exm))
+        (psf-ok "live x86-64 execution (c-ptr slice pointer roundtrip)" (list exm))
+        (psf-ok "live x86-64 link OOB store trap" (list cc "-nostartfiles" "-e" "psf_oob_store_entry" obo "-o" exs))
+        (psf-rc-in "live x86-64 OOB store traps" (list -4 132) (list exs))
+        (psf-ok "live x86-64 link OOB load trap" (list cc "-nostartfiles" "-e" "psf_oob_load_entry" obo "-o" exl))
+        (psf-rc-in "live x86-64 OOB load traps" (list -4 132) (list exl))
+        (psf-ok "live x86-64 link OOB negative-index store trap" (list cc "-nostartfiles" "-e" "psf_oob_neg_store_entry" obo "-o" exns))
+        (psf-rc-in "live x86-64 OOB negative-index store traps" (list -4 132) (list exns))
+        (psf-ok "live x86-64 link OOB negative-index load trap" (list cc "-nostartfiles" "-e" "psf_oob_neg_load_entry" obo "-o" exnl))
+        (psf-rc-in "live x86-64 OOB negative-index load traps" (list -4 132) (list exnl))
+        0))))
+
+;; Wasm32: link with `--allow-undefined` (typed `env.*` imports preserved) and run the drivers plus
+;; all four OOB traps under Node.js with the asserted import object. The main, callback, OOB, and
+;; c-ptr-slice objects link into ONE image, so every defined symbol must be unique (the callback
+;; module's trio is `psf_cb2_*`).
+(def- psf-live-wasm ((alien str) (d str) (f str) (fo str) (fcb str) (fm2 str)) -> i64 (!io !fs !exec)
+  (let* ((wld (psf-find-opt "wasm-ld"))
+         (node (psf-find-opt "node")))
+    (if (or (null wld) (null node))
+      (progn (psf-skip "live wasm32 execution" "wasm-ld or node not found") 0)
+      (let* ((obj (cat d "/live_w.o"))
+             (obo (cat d "/live_wo.o"))
+             (ocb (cat d "/live_wcb.o"))
+             (om2 (cat d "/live_wm2.o"))
+             (_c (psf-ok "live wasm32 compile main module"
+                   (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" "wasm32-none" "-O2" "--out-obj" obj "--file" f)))
+             (_o (psf-ok "live wasm32 compile OOB module"
+                   (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" "wasm32-none" "-O2" "--out-obj" obo "--file" fo)))
+             (_b (psf-ok "live wasm32 compile callback module"
+                   (list alien "--alien-s" "--hidden" "--allow-extern-c" "--verify-ir" "--target" "wasm32-none" "-O2" "--out-obj" ocb "--file" fcb)))
+             (_m (psf-ok "live wasm32 compile c-ptr-slice module"
+                   (list alien "--alien-s" "--hidden" "--allow-extern-c" "--allow-static-mut" "--target" "wasm32-none" "-O2" "--out-obj" om2 "--file" fm2)))
+             (wasm (cat d "/live_w.wasm"))
+             (js (cat d "/live_w.mjs")))
+        (psf-ok "live wasm32 link (undefined env.* imports preserved)"
+          (list wld "--no-entry" "--export=psf_sz" "--export=psf_al" "--export=psf_o0" "--export=psf_o1"
+                "--export=psf_o2" "--export=psf_o3" "--export=psf_tsz" "--export=psf_teoff" "--export=psf_toff"
+                "--export=psf_entry" "--export=psf_entry_cb" "--export=psf_entry_m2"
+                "--export=psf_oob_store_entry" "--export=psf_oob_load_entry"
+                "--export=psf_oob_neg_store_entry" "--export=psf_oob_neg_load_entry"
+                "--export=memory" "--initial-memory=131072" "--allow-undefined" obj ocb obo om2 "-o" wasm))
+        (write-file js (psf-wasm-js))
+        (psf-ok "live wasm32 node --check driver" (list node "--check" js))
+        (psf-ok "live wasm32 execution (layout + drivers + OOB traps)" (list node js wasm))
+        0))))
+
+;; AArch64, full driver first: the main module plus its Pure Alien probe object link with the
+;; cross `aarch64-linux-gnu-gcc -static -nostartfiles -e` and run under plain `qemu-aarch64` (all six
+;; cross-gcc links in this branch pass `-static`, so qemu needs no `-L` sysroot or target loader),
+;; so typed element access (real moved pointers, null roundtrips, void words, callbacks through the
+;; probe) runs live on AArch64 too; then the c-ptr-slice driver and all four OOB trap binaries
+;; (over-long and negative indices, stores and loads; rc == SIGILL). A cross linker that cannot
+;; resolve its own libc ("cannot find -lc") degrades to the layout-only leg instead of failing;
+;; any other link failure still fails loudly, so genuine object errors never hide behind the fallback.
+;; When the cross linker is absent, the layout-only leg runs directly. Either way the leg runs
+;; (never skips) when `qemu-aarch64` and one of the linkers exist.
+(def- psf-live-a64 ((alien str) (d str) (f str) (fp str) (fo str) (fm2 str) (fa str)) -> i64 (!io !fs !exec)
+  (let* ((gcc (psf-find-opt "aarch64-linux-gnu-gcc"))
+         (lld (psf-find-opt "ld.lld"))
+         (qemu (psf-find-opt "qemu-aarch64")))
+    (cond
+      ((and gcc qemu)
+       (let* ((obj (cat d "/live_a.o"))
+              (obp (cat d "/live_a_probe.o"))
+              (obo (cat d "/live_a_oob.o"))
+              (om2 (cat d "/live_a_m2.o"))
+              (_c (psf-ok "live aarch64 compile main module"
+                    (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" "aarch64-none" "-O2" "--out-obj" obj "--file" f)))
+              (_p (psf-ok "live aarch64 compile probe module"
+                    (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" "aarch64-none" "-O2" "--out-obj" obp "--file" fp)))
+              (_o (psf-ok "live aarch64 compile OOB module"
+                    (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" "aarch64-none" "-O2" "--out-obj" obo "--file" fo)))
+              (_m (psf-ok "live aarch64 compile c-ptr-slice module"
+                    (list alien "--alien-s" "--hidden" "--allow-extern-c" "--allow-static-mut" "--target" "aarch64-none" "-O2" "--out-obj" om2 "--file" fm2)))
+              (exe (cat d "/live_a_driver"))
+              (exm (cat d "/live_a_driver_m2"))
+              (exs (cat d "/live_a_oob_store"))
+              (exl (cat d "/live_a_oob_load"))
+              (exns (cat d "/live_a_oob_neg_store"))
+              (exnl (cat d "/live_a_oob_neg_load"))
+              (lr (sys-exec (list gcc "-static" "-nostartfiles" "-e" "psf_entry" obj obp "-o" exe) "")))
+         (cond
+           ((fx= (at lr 0) 0)
+            (progn
+              (psf-check "live aarch64 link driver (no C, -static -nostartfiles -e psf_entry)" t)
+              (psf-ok "live aarch64 execution (values + layout + element access)" (list qemu exe))
+          (psf-ok "live aarch64 link c-ptr-slice driver" (list gcc "-static" "-nostartfiles" "-e" "psf_entry_m2" om2 "-o" exm))
+          (psf-ok "live aarch64 execution (c-ptr slice pointer roundtrip)" (list qemu exm))
+          (psf-ok "live aarch64 link OOB store trap" (list gcc "-static" "-nostartfiles" "-e" "psf_oob_store_entry" obo "-o" exs))
+          (psf-rc-in "live aarch64 OOB store traps" (list -4 -5 132 133) (list qemu exs))
+          (psf-ok "live aarch64 link OOB load trap" (list gcc "-static" "-nostartfiles" "-e" "psf_oob_load_entry" obo "-o" exl))
+          (psf-rc-in "live aarch64 OOB load traps" (list -4 -5 132 133) (list qemu exl))
+          (psf-ok "live aarch64 link OOB negative-index store trap" (list gcc "-static" "-nostartfiles" "-e" "psf_oob_neg_store_entry" obo "-o" exns))
+          (psf-rc-in "live aarch64 OOB negative-index store traps" (list -4 -5 132 133) (list qemu exns))
+          (psf-ok "live aarch64 link OOB negative-index load trap" (list gcc "-static" "-nostartfiles" "-e" "psf_oob_neg_load_entry" obo "-o" exnl))
+          (psf-rc-in "live aarch64 OOB negative-index load traps" (list -4 -5 132 133) (list qemu exnl))
+          0))
+           ((s/contains (cat (at lr 1) (at lr 2)) "cannot find -lc")
+            (progn
+              (print "[NOTE] live aarch64 cross linker cannot resolve its libc; running layout-only leg")
+              (if (null lld)
+                (progn (psf-skip "live aarch64 execution" "no working linker found") 0)
+                (let* ((objl (cat d "/live_a_layout.o"))
+                       (_cl (psf-ok "live aarch64 compile layout module"
+                             (list alien "--alien-s" "--hidden" "--allow-syscall" "--target" "aarch64-none" "-O2" "--out-obj" objl "--file" fa)))
+                       (exel (cat d "/live_a_layout")))
+                  (psf-ok "live aarch64 link (static, -e psf_layout_entry)" (list lld "-static" "-e" "psf_layout_entry" objl "-o" exel))
+                  (psf-ok "live aarch64 execution (layout queries)" (list qemu exel))
+                  0))))
+           (t
+            (error (cat "[FAIL] live aarch64 link driver (no C, -static -nostartfiles -e psf_entry) (rc=" (cat (str (at lr 0)) (cat "):\n" (cat (at lr 1) (at lr 2))))))))))
+      ((and lld qemu)
+       (let* ((objl (cat d "/live_a_layout.o"))
+              (_cl (psf-ok "live aarch64 compile layout module"
+                      (list alien "--alien-s" "--hidden" "--allow-syscall" "--target" "aarch64-none" "-O2" "--out-obj" objl "--file" fa)))
+              (exel (cat d "/live_a_layout")))
+         (psf-ok "live aarch64 link (static, -e psf_layout_entry)" (list lld "-static" "-e" "psf_layout_entry" objl "-o" exel))
+         (psf-ok "live aarch64 execution (layout queries)" (list qemu exel))
+         0))
+      (t (progn (psf-skip "live aarch64 execution" "qemu-aarch64 and a linker not found") 0)))))
+
+;;; ============================================================================
+;;; Fail-closed negatives (run unconditionally, before and regardless of live legs)
+;;; ============================================================================
+
+;; (label, need, source, extra-flags).
+(def- psf-neg-matrix () -> list
+  (list
+    (list "neg: write through immutable (ptr u8) field"
+          "requires a (ptr ... mut) target"
+          "(struct-layout Node (buf (ptr u8)) (len i64))\n(def bad ((s (ptr Node mut)) (v i64)) -> i64 (put-u8! (field-get Node buf s) 0 v) (return 0))"
+          nil)
+    (list "neg: read-only to mut widening in field-put!"
+          "cannot pass read-only pointer to mut"
+          "(struct-layout Node (mut_buf (ptr u8 mut)) (len i64))\n(def bad ((s (ptr Node mut)) (p (ptr u8))) -> i64 (field-put! Node mut_buf s p) (return 0))"
+          nil)
+    (list "neg: read-only to mut widening in array element"
+          "cannot pass read-only pointer to mut"
+          "(struct-layout MT (es (array (ptr u8 mut) 2)) (n i64))\n(def bad ((s (ptr MT mut)) (p (ptr u8))) -> i64 (field-at-put! MT es s 0 p) (return 0))"
+          nil)
+    (list "neg: raw i64 store into pointer field"
+          "type mismatch"
+          "(struct-layout Node (mut_buf (ptr u8 mut)) (len i64))\n(def bad ((s (ptr Node mut)) (a i64)) -> i64 (field-put! Node mut_buf s a) (return 0))"
+          nil)
+    (list "neg: raw i64 store into pointer array element"
+          "type mismatch"
+          "(struct-layout Table (entries (array (ptr u8) 4)) (count i64))\n(def bad ((s (ptr Table mut)) (a i64)) -> i64 (field-at-put! Table entries s 0 a) (return 0))"
+          nil)
+    (list "neg: raw i64 store into c-fn array element"
+          "type mismatch"
+          "(struct-layout VTab (fns (array (c-fn ((x i64)) -> i64) 4)) (count i64))\n(def bad ((s (ptr VTab mut)) (v i64)) -> i64 (field-at-put! VTab fns s 0 v) (return 0))"
+          nil)
+    (list "neg: raw i64 store into c-fn field"
+          "type mismatch"
+          "(struct-layout V (cb (c-fn ((x i64)) -> i64)) (n i64))\n(def bad ((s (ptr V mut)) (v i64)) -> i64 (field-put! V cb s v) (return 0))"
+          nil)
+    (list "neg: stack-ptr escape into mutable pointer field"
+          "stack-ptr cannot escape"
+          "(struct-layout Pair (a i64) (b i64))\n(struct-layout Node (mut_buf (ptr u8 mut)) (len i64))\n(def bad ((s (ptr Node mut)) (v i64)) -> i64 (alloca-fixed pr Pair (field-put! Pair a pr v) (let ((q (ptr u8 mut) (ptr-cast (ptr-cast (ptr-field Pair a pr) (ptr void mut)) (ptr u8 mut)))) (field-put! Node mut_buf s q) (return 0))))"
+          nil)
+    (list "neg: stack-ptr escape into pointer array element"
+          "stack-ptr cannot escape"
+          "(struct-layout Pair (a i64) (b i64))\n(struct-layout Table (entries (array (ptr u8) 4)) (count i64))\n(def bad ((s (ptr Table mut)) (v i64)) -> i64 (alloca-fixed pr Pair (field-put! Pair a pr v) (field-at-put! Table entries s 0 (ptr-field Pair a pr)) (return 0)))"
+          nil)
+    (list "neg: constant out-of-bounds field-at index"
+          "out of bounds"
+          "(struct-layout Table (entries (array (ptr u8) 4)) (count i64))\n(def bad ((s (ptr Table mut))) -> i64 (return (load-u8 (field-at Table entries s 4) 0)))"
+          nil)
+    (list "neg: constant negative field-at index"
+          "out of bounds"
+          "(struct-layout Table (entries (array (ptr u8) 4)) (count i64))\n(def bad ((s (ptr Table mut))) -> i64 (return (load-u8 (field-at Table entries s -1) 0)))"
+          nil)
+    (list "neg: constant out-of-bounds field-at-put! index"
+          "out of bounds"
+          "(struct-layout Table (entries (array (ptr u8) 4)) (count i64))\n(def bad ((s (ptr Table mut)) (p (ptr u8))) -> i64 (field-at-put! Table entries s 4 p) (return 0))"
+          nil)
+    (list "neg: slice forging by reading typed-pointer array element"
+          "forbids pointer forging"
+          "(struct-layout Table (entries (array (ptr u8) 4)) (count i64))\n(def bad ((s (slice u8 mut)) (i i64)) -> i64 (let ((p (ptr u8) (field-at Table entries s 0 i))) (return (load-u8 p 0))))"
+          nil)
+    (list "neg: slice forging by reading c-fn array element"
+          "forbids pointer forging"
+          "(struct-layout VTab (fns (array (c-fn ((x i64)) -> i64) 4)) (count i64))\n(def bad ((s (slice u8 mut)) (i i64)) -> i64 (return (call-fn-ptr (field-at VTab fns s 0 i) i)))"
+          (list "--allow-extern-c"))
+    (list "neg: slice forging by writing typed-pointer array element"
+          "slice/local-buf field-put! cannot write pointer or c-fn field"
+          "(struct-layout Table (entries (array (ptr u8) 4)) (count i64))\n(def bad ((s (slice u8 mut)) (i i64) (p (ptr u8))) -> i64 (field-at-put! Table entries s 0 i p) (return 0))"
+          nil)
+    (list "neg: typed c-fn value through byte slice"
+          "slice/local-buf field-put! cannot write pointer or c-fn field"
+          "(struct-layout VTab (fns (array (c-fn ((x i64)) -> i64) 4)) (count i64))\n(def bad ((s (slice u8 mut)) (g (c-fn ((x i64)) -> i64))) -> i64 (field-at-put! VTab fns s 0 0 g) (return 0))"
+          (list "--allow-extern-c"))
+    (list "neg: void-ptr array element read as typed pointer"
+          "type mismatch"
+          "(struct-layout NT (ps (array (ptr void mut) 4)) (n i64))\n(def bad ((s (ptr NT mut)) (i i64)) -> i64 (let ((p (ptr u8) (field-at NT ps s i))) (return (load-u8 p 0))))"
+          nil)
+    (list "neg: raw i64 store into bare c-fn array element"
+          "a bare c-fn field is an opaque address"
+          "(struct-layout VTab (fns (array c-fn 4)) (count i64))\n(def bad ((s (ptr VTab mut)) (v i64)) -> i64 (field-at-put! VTab fns s 0 v) (return 0))"
+          nil)
+    (list "neg: slice i64 store into bare c-fn array element"
+          "a bare c-fn field is an opaque address"
+          "(struct-layout VTab (fns (array c-fn 4)) (count i64))\n(def bad ((s (slice u8 mut)) (v i64)) -> i64 (field-at-put! VTab fns s 0 0 v) (return 0))"
+          nil)
+    (list "neg: read bare c-fn array element"
+          "a bare c-fn field is an opaque address"
+          "(struct-layout VTab (fns (array c-fn 4)) (count i64))\n(def bad ((s (ptr VTab mut))) -> i64 (return (field-at VTab fns s 0)))"
+          nil)))
+
+(def- psf-neg-loop ((alien str) (d str) (tgt str) (cases list) (i i64)) -> bool (!io !fs !exec)
+  (if (null cases)
+    t
+    (let* ((cc (car cases))
+           (label (nth 0 cc)) (need (nth 1 cc)) (src (nth 2 cc)) (flags (nth 3 cc))
+           (f (cat d (cat "/neg_" (cat tgt (cat "_" (cat (str i) ".als"))))))
+           (obj (cat d (cat "/neg_" (cat tgt (cat "_" (cat (str i) ".o")))))))
+      (write-file f src)
+      (psf-fail (cat tgt " " label) need
+        (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--out-obj" obj "--file" f) flags))
+      (psf-neg-loop alien d tgt (cdr cases) (fx+ i 1)))))
+
+(def- psf-neg-targets ((alien str) (d str) (tgts (list str))) -> bool (!io !fs !exec)
+  (if (null tgts)
+    t
+    (progn
+      (psf-neg-loop alien d (car tgts) (psf-neg-matrix) 0)
+      (psf-neg-targets alien d (cdr tgts)))))
+
+;;; ============================================================================
+;;; Entry point: matrix, positives, negatives (unconditional), then live legs
+;;; ============================================================================
+
+(def main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (psf-bin "ALIEN_BIN" "build/alien")))
+    (sh/with-temp-dir "alien_s_ptr_struct_field_"
+      (lambda ((d str)) -> i64
+        (let ((f (cat d "/mod.als")) (fp (cat d "/probe.als")) (fo (cat d "/oob.als")) (fa (cat d "/a64.als")) (fcb (cat d "/modcb.als")) (fm2 (cat d "/modm2.als")))
+          (write-file f (psf-mod-src))
+          (write-file fp (psf-probe-src))
+          (write-file fo (psf-oob-src))
+          (write-file fa (psf-a64-src))
+          (write-file fcb (psf-modcb-src))
+          (write-file fm2 (psf-modm2-src))
+          (psf-opt-loop alien d f (psf-targets) (psf-opt-levels) 0)
+          (psf-pos-targets alien d (psf-targets))
+          (psf-neg-targets alien d (psf-targets))
+          (psf-live-x64 alien d f fp fo fcb fm2)
+          (psf-live-wasm alien d f fo fcb fm2)
+          (psf-live-a64 alien d f fp fo fm2 fa)
+          (print (cat "[PASS] ALL Typed Alien-S pointer-typed struct-field tests passed!"))
+          0)))))
+
+(main)

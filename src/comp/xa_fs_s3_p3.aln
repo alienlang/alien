@@ -2485,6 +2485,14 @@
                    (key (cat (symbol-to-string (nth 1 x)) (cat "." fnm)))
                    (v (cond ((has sfm key) (get sfm key)) ((has fm fnm) (get fm fnm)) (t nil))))
               (xa-fs-p3-cb-infer-loop t v env ctx k)))
+           ;; A `field-at` element reads back with its array element type, so `(call-fn-ptr (field-at S f p i) ...)`
+           ;; infers the callback signature exactly like `(field-get S f p)` does for a plain `c-fn` field.
+           ((and (eq hd 'field-at) (fx>= (xa-list-len x) 5) (symbolp (nth 1 x)) (symbolp (nth 2 x)))
+            (let* ((sfm (vec-ref ctx 0)) (fm (vec-ref ctx 1)) (fnm (symbol-to-string (nth 2 x)))
+                   (key (cat (symbol-to-string (nth 1 x)) (cat "." fnm)))
+                   (v (cond ((has sfm key) (get sfm key)) ((has fm fnm) (get fm fnm)) (t nil))))
+              (xa-fs-p3-cb-infer-loop t
+                (if (and (pairp v) (eq (car v) 'array) (fx= (xa-list-len v) 3)) (nth 1 v) nil) env ctx k)))
            ((and (eq hd 'leaf-addr) (pairp (cdr x)))
             (let* ((t0 (nth 1 x)) (nm (if (symbolp t0) (symbol-to-string t0) (str t0))) (dm (vec-ref ctx 2)))
               (xa-fs-p3-cb-infer-loop t (if (has dm nm) (get dm nm) nil) env ctx k)))

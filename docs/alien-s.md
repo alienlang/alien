@@ -1666,6 +1666,24 @@ Typed Alien-S is designed so that host runtime, driver, GPU-plan, and mobile-bri
     whole-array extent (`0 <= off <= len - (offsetof(S, f) + N * stride)`) checks, compile-time constant OOB
     rejection, and whole-struct element rejection. `--verify-ir` accepts `v128`, `v256` and `v512` accesses of a
     `field-slice` whose bytes all lie in the field.
+  - Typed pointer and callback array elements (`(array (ptr T [mut]) N)`, `(array (c-fn ...) N)`): an element
+    reads back as its own typed value through a `(ptr S [mut])` (dereference or call with no `i64` cast;
+    `(call-fn-ptr (field-at S f p i) ...)` infers its callback signature like a plain `c-fn` `field-get`) and
+    stores a value of that type (the constant `0` stores null; a `(ptr void mut)` element also takes any `i64`
+    address word, like a single `(ptr void mut)` field; a `c-ptr` element through a struct pointer takes an
+    `i64` word or a `c-ptr` / `(ptr void mut)` value and refuses a typed pointer such as `(ptr u8 mut)`, just
+    like a single `c-ptr` field -- only raw bytes take any pointer value, by its address word). Bare
+    `(array c-fn N)` is intentionally stricter than a single bare `c-fn` field: every accessor refuses a bare
+    array element (`field-at` and `field-at-put!`, in both struct-pointer and raw-bytes forms, with the
+    opaque-address diagnostic), whereas a single bare `c-fn` field reads as a number where an `i64` is
+    expected and takes an `i64` through raw bytes (declare the signature to use a callback array). Through
+    raw bytes an `i64` address word stores into any signature-bearing or typed element, exactly like single-field
+    `field-put!`, and a typed non-void or callback value through raw bytes is rejected (a `(ptr void mut)` or `c-ptr` element takes pointer values by address word there, exactly like single-field `field-put!`). Slice reads of signature-bearing
+    `c-fn`, non-void pointer, and read-only `(ptr void)` elements stay rejected (raw bytes cannot forge them).
+    `(field-at ...)` does yield an `i64` number for `(ptr void mut)` and `c-ptr` elements; a typed non-void
+    pointer never yields a number directly, so take `ptr-addr` explicitly for an address word (or test for null with `ptr-null?`, which yields `bool`, not a number).
+    Live-covered in [`alien_s_ptr_struct_field_test.aln`](../tests/multi_target/alien_s_ptr_struct_field_test.aln)
+    with a Pure Alien driver (no C source).
   - Cross-module ABI companions `xa_leafsig_<sym>_<h16>` include length-prefixed linear SHA-256 structural
     layout digests for `(ptr S [mut])` parameters while leaving non-struct signatures byte-identical.
   - `(const-ptr-table Name (ref ...) [:export])` builds read-only relocated pointer tables on x86-64 and

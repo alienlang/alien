@@ -595,7 +595,8 @@
   (let ((pt (xa-air-rt-s-expr-type x env fs)))
     (if (or (eq (car pt) 'i64) (xa-air-rt-s-ptr-ast-p (car pt))) (cdr pt) (xa-air-rt-s-expr-val x '(ptr void t) env fs))))
 ;; Value of `x` stored in a local or typed struct field of type `want`: a `c-ptr` takes any i64, and every other type only its own values.
-(def- xa-fs-p3-cptr-or-val (x want env fs)
+;; Public so array-element stores (`field-at-put!` on `(array c-ptr N)`) share the exact single-field rule.
+(def xa-fs-p3-cptr-or-val (x want env fs)
   (let ((typed (if (xa-fs-p3-cptr-ty-p want) (xa-air-rt-s-expr-type x env fs) nil)))
     (if (and (pairp typed) (eq (car typed) 'i64))
       (xa-fs-p3-norm-scalar-expr 'c-ptr (cdr typed) (xa-fs-p3-opt-wasm-p (xa-sb-get-val "xa-s-opt-size" env)))

@@ -1619,6 +1619,7 @@
     (xrt-cmd-job "alien-s-s3-struct-array-fuzz" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_s3_struct_array_fuzz_test.aln" nil) env wd 300)
     (xrt-cmd-job "alien-s-extern-c-obj" "" (xrt-aln-script repo "tests/multi_target/alien_s_extern_c_obj_test.aln" nil) env wd 180)
     (xrt-cmd-job "alien-s-struct-ptr-extcall" "" (xrt-aln-script repo "tests/multi_target/alien_s_struct_ptr_extcall_test.aln" nil) env wd 180)
+    (xrt-cmd-job "alien-s-ptr-struct-field" "" (xrt-aln-script repo "tests/multi_target/alien_s_ptr_struct_field_test.aln" nil) env wd 180)
     (xrt-cmd-job "alien-s-s3-ffi-stack" "" (xrt-aln-script repo "tests/multi_target/alien_s_s3_ffi_stack_test.aln" nil) env wd 360)
     (xrt-cmd-job "alien-s-ffi-rules" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_ffi_rules_test.aln" nil) env wd 180)
     (xrt-cmd-job "alien-s-module-forms" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_module_forms_test.aln" nil) env wd 300)

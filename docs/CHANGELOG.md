@@ -105,6 +105,20 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   addresses had made every leaf two to three times slower to verify, even a leaf that uses none of them. Such a leaf now passes
   without these proofs, and any other is verified in full as before. What is accepted and what each error says stay the same.
   A loop with 800 compare arms verifies about ten times faster.
+- **Typed Alien-S pointer and callback array elements:** `(array (ptr T [mut]) N)` and `(array (c-fn ...) N)`
+  elements read back as their own typed value through a `(ptr S [mut])` (no `i64` cast) and store a value of that
+  type (constant `0` stores null; `(ptr void mut)` elements also take `i64` words, like single fields; a `c-ptr`
+  element through a struct pointer refuses a typed pointer such as `(ptr u8 mut)`, just like a single `c-ptr`
+  field, and only raw bytes take any pointer value). Bare `(array c-fn N)` is intentionally stricter than a single
+  bare `c-fn` field: every accessor refuses a bare array element (`field-at` and `field-at-put!`, in both
+  struct-pointer and raw-bytes forms), whereas a single bare `c-fn` field reads as a number where an `i64` is
+  expected and takes an `i64` through raw bytes. Raw bytes store an `i64` address word into signature-bearing or typed
+  elements and never forge a typed value, slice reads of signature-bearing `c-fn`, non-void pointer, and read-only
+  `(ptr void)` elements stay rejected, and `(field-at ...)` does yield an `i64` number for `(ptr void mut)` and
+  `c-ptr` elements (a typed non-void pointer never yields one directly; take `ptr-addr` or `ptr-null?`), while
+  `(call-fn-ptr (field-at S f p i) ...)` infers its
+  callback signature like a plain `c-fn` `field-get`. Covered live on x86-64, Wasm32, and AArch64 by a Pure Alien
+  (zero-C) driver in `tests/multi_target/alien_s_ptr_struct_field_test.aln`.
 - XAO interface extraction checks reserved names before export visibility, without treating unexpanded macro
   arguments as code. Macro-free modules receive one frontend scan; expanded macro results still get shape checks.
 - AArch64 IR verification preserves read-only table provenance through a scaled integer offset, so loaded table
