@@ -157,7 +157,7 @@
          (err= (rc/genesis-payload-decode (set-b gpb 10 1)) 7) (err= (rc/genesis-payload-decode (set-b gpb 32 1)) 7))))
 
 ;; Group 2: open-select (incl. RecCorruptManifest), inspect-dir (dedup + obsolete contents + batch cap),
-;; and check-higher-unlisted-log (damaged/wrong-seq headers, exact-EOF zero-byte frame, bad seq, >16 MiB cap).
+;; and check-higher-unlisted-log (damaged/wrong-seq headers, exact-EOF zero-byte frame, bad seq).
 (def- g-select-inspect () -> bool
   (let* ((gb (mk-genesis-seg 2 2 1048576 1)) (rb (mk-row-seg 42 5 10 1 "rows"))
          (gs (seg-entry (sg/SEG-KIND-GENESIS) "genesis.adms" gb 0 0 0))
@@ -174,8 +174,7 @@
          (h-valid (mk-log 7 "SALT0007" 20 20))
          (h-zero-eof (cat h-hdr (ok-lg (lg/adml-frame-encode "SALT0007" 1 20 ""))))
          (h-bad-magic (cat "XXXX" (sub h-valid 4 (len h-valid)))) (h-bad-hcrc (flip-b h-valid 32))
-         (h-hidden (cat h-hdr (cat "GARBAGE-PREFIX-BYTES!!" (ok-lg (lg/adml-frame-encode "SALT0007" 1 21 "x")))))
-         (h-over16m (cat (pow2-str "A" 24) "X")))
+         (h-hidden (cat h-hdr (cat "GARBAGE-PREFIX-BYTES!!" (ok-lg (lg/adml-frame-encode "SALT0007" 1 21 "x"))))))
     (and (let* ((p (must (rc/open-select s1 s2)))) (fx= (sg/slotpick-slot p) 1)) (err= (rc/open-select "bad" "bad") 2)
          (err= (rc/open-select s2 s2b) 3) (err= (rc/open-select s1 s2-sem-bad) 4)
          (err= (rc/inspect-dir m2 (list "genesis.adms" "log-2.adml") 10) 5)
@@ -246,7 +245,7 @@
          (all-of (list (cons h-empty (cons 0 1)) (cons h-empty (cons 7 0)) (cons h-hdr (cons 7 0))
                        (cons h-torn (cons 7 0)) (cons h-valid (cons 7 6)) (cons h-zero-eof (cons 7 6))
                        (cons h-hidden (cons 7 6)) (cons h-bad-magic (cons 7 6)) (cons h-bad-hcrc (cons 7 6))
-                       (cons h-valid (cons 8 6)) (cons h-over16m (cons 7 6)))
+                       (cons h-valid (cons 8 6)))
            (lambda (row) (err= (rc/check-higher-unlisted-log (car row) (car (cdr row))) (cdr (cdr row))))))))
 
 ;; Group 3: verify-segments (rows schema-fp/sv/cut/cid, genesis mode/cls/hb/cut/ckpt-id/saw-gen, search/vector
@@ -639,9 +638,82 @@
          (err= (rc/genesis-payload-decode (set-b gpb 28 20)) 7)
          (err= (rc/genesis-payload-decode (set-b gpb 31 1)) 7))))
 
+;; Group 14: a file whose name only ends like a log is neither a log of the database, an unlisted
+;; higher log, nor a delete (obsolete) file. Text of a row: the parsed number, the highest number
+;; seen, and the suspect logs. The obsolete (delete) list is checked explicitly as well.
+(def- g-foreign-log-name () -> bool
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1))
+         (gs (seg-entry (sg/SEG-KIND-GENESIS) "genesis.adms" gb 0 0 0))
+         (m (manifest 1 (fp32 42) 1 0 0 1 nil (list gs) (list (log-at 1 1 0)))))
+    (all-of (list (cons "log-9.adml" "9 9 1") (cons "bak-9.adml" "-1 1 0")
+                  (cons "xlog-9.adml" "-1 1 0") (cons "log-99.bak" "-1 1 0"))
+      (lambda (row)
+        (let ((sum (must (rc/inspect-dir m (list "genesis.adms" "log-1.adml" (car row)) 4))))
+          (and (equal (cat (str (rc/parse-log-seq (car row))) " "
+                          (str (rc/inspectsummary-max-log-seq sum)) " "
+                          (str (len (rc/inspectsummary-suspect-higher-logs sum))))
+                     (cdr row))
+               (null (rc/inspectsummary-obsolete-files sum))
+               (not (rc/inspectsummary-has-more-obsolete sum))))))))
+
+;; Group 15: an unlisted higher log may be just as long as the log limit, and a valid frame that
+;; ends at the exact last byte is still found; one more byte is refused.
+(def- g-higher-log-limit () -> bool
+  (let* ((plain (pow2-str "A" 24)) (hdr (mk-log 7 "SALT0007" 20 19))
+         (frm (ok-lg (lg/adml-frame-encode "SALT0007" 1 20 "x")))
+         ;; Filler length makes hdr + filler + frm total exactly ADML-MAX-LOG-BYTES.
+         (fill (fx- (fx- (lg/ADML-MAX-LOG-BYTES) (len hdr)) (len frm)))
+         (exact (cat hdr (sub plain 0 fill) frm)))
+    (and (fx= (len plain) (lg/ADML-MAX-LOG-BYTES)) (err= (rc/check-higher-unlisted-log plain 7) 0)
+         (fx= (len exact) (lg/ADML-MAX-LOG-BYTES)) (err= (rc/check-higher-unlisted-log exact 7) 6)
+         (err= (rc/check-higher-unlisted-log (cat plain "A") 7) 6))))
+
+;; Group 16: a search or vector segment must hold the checkpoint id of its file name. The same
+;; bytes listed under the name of a higher or a lower checkpoint are refused.
+(def- g-owned-ckpt-id () -> bool
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1))
+         (gs (seg-entry (sg/SEG-KIND-GENESIS) "genesis.adms" gb 0 0 0))
+         (structs (list (sg/make-structentry 7 1 (sg/STRUCT-KIND-SEARCH) t)
+                        (sg/make-structentry 9 1 (sg/STRUCT-KIND-VECTOR) t)))
+         (code (lambda ((kind i64) (owner i64) (name str)) -> i64
+                 (let* ((b (mk-owned-seg kind 42 1 owner 1 10 2 "data"))
+                        (segs (list gs (seg-entry kind name b 10 owner 1))))
+                   (err-code (rc/verify-segments
+                               (manifest 1 (fp32 42) 1 10 10 1 structs segs (list (log-at 1 1 0)))
+                               (file-map (list (cons "genesis.adms" gb) (cons name b)))))))))
+    (all-of (list (cons (sg/SEG-KIND-SEARCH) 7) (cons (sg/SEG-KIND-SEARCH-DEL) 7)
+                  (cons (sg/SEG-KIND-VECTOR) 9))
+      (lambda (row)
+        (and (fx= (code (car row) (cdr row) "seg-2-1.adms") 0)
+             (fx= (code (car row) (cdr row) "seg-1-1.adms") 7)
+             (fx= (code (car row) (cdr row) "seg-3-1.adms") 7))))))
+
+;; Group 17: the new log's number must exceed the active log's, also when the caller saw only
+;; lower ones.
+(def- g-new-log-above-active () -> bool
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1))
+         (gs (seg-entry (sg/SEG-KIND-GENESIS) "genesis.adms" gb 0 0 0))
+         (le (log-at 3 1 0)) (m (manifest 1 (fp32 42) 1 0 0 3 nil (list gs) (list le)))
+         (rep (rc/make-replayresult nil 0 (list (rc/make-closedlog le 0)) nil)))
+    (all-of (list (cons 2 1) (cons 3 1) (cons 4 0))
+      (lambda (row)
+        (err= (rc/build-open-end-manifest 0 m rep 1 (car row) "NEWSALT8") (cdr row))))))
+
+;; Group 18: a rotation records the last LSN of the log it closes, also when that log holds just one
+;; frame. A log without a frame gets no recorded end.
+(def- g-rotation-recorded-end () -> bool
+  (let ((logs (list (log-at 1 1 5) (log-at 2 6 0))))
+    (all-of (list (cons 5 0) (cons 6 6) (cons 7 7))
+      (lambda (row)
+        (let ((new-log (log-at 3 (fx+ (car row) 1) 0)))
+          (equal (rc/close-and-append-log logs (car row) new-log nil)
+                 (list (log-at 1 1 5) (log-at 2 6 (cdr row)) new-log)))))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end
                     g-non-rows-v1-integrity g-log-sizes g-genesis-fields g-split-sizes
                     g-non-rows-damage g-wide-opcode g-seg-declared-length
-                    g-sealed-outer-trailer g-genesis-decode-len) 1))
+                    g-sealed-outer-trailer g-genesis-decode-len g-foreign-log-name
+                    g-higher-log-limit g-owned-ckpt-id g-new-log-above-active
+                    g-rotation-recorded-end) 1))

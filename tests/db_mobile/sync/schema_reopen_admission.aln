@@ -1,0 +1,122 @@
+;;; tests/db_mobile/sync/schema_reopen_admission.aln -- Group 9: what an open of a migrated database
+;;; admits. Each limit is checked on both sides, with the exact status of the refusal.
+
+(module schema_reopen_admission
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.engine :as en)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_core :as core)
+  (import admq_device_fixtures :as fx)
+  (import admq_device_fixtures :only (chk))
+  (import schema_reopen_device :only (Dev dev-fs dev-cs dev-err eng file put-flush new-dev
+                                      SEGS-FIRST open-load))
+  (import schema_reopen_steps :only (SCkpt SOpen add-col must data))
+  (export admission-cases)
+
+  ;; Report a wrong text with its label.
+  (def- same ((name str) (want str) (got str)) -> bool
+    (chk (cat "admission: " name ": got " got ", expected " want) (equal got want)))
+  ;; Select a manifest of d and begin to open it, for an app that knows schema versions up to sv,
+  ;; with a store of durability class cls and `free` free bytes.
+  (def- begin ((d Dev) (sv i64) (need-write bool) (cls i64) (free i64)) -> fx/Reply
+    (let ((s (fx/call (fx/new-core-state) (pr/OP-OPEN-SELECT)
+                      (vec (pr/MvBytes (file d "manifest.0")) (pr/MvBytes (file d "manifest.1"))))))
+      (if (not (fx= (fx/reply-code s) 0)) (error "admission: select")
+        (fx/call (fx/reply-cs s) (pr/OP-OPEN-BEGIN)
+                 (vec (pr/MvInt sv) (pr/MvBool need-write) (pr/MvBool t) (pr/MvInt cls)
+                      (pr/MvInt free) (pr/MvInt 1048576) (pr/MvInt 7))))))
+  ;; Status of a begun open, and when it is 0 what the reply says.
+  (def- begin-text ((r fx/Reply)) -> str
+    (if (not (fx= (fx/reply-code r) 0)) (fx/dec (fx/reply-code r))
+      (cat "0" (if (fx/r-bool r 0) " writable" "") (if (fx/r-bool r 1) " degraded" "")
+           (if (fx/r-bool r 2) " older" ""))))
+  ;; Status of OP-OPEN-END with args once every file of d is loaded.
+  (def- end-code ((d Dev) (args (vec pr/Mv))) -> str
+    (match (open-load d 0 (SEGS-FIRST))
+      ((res/Err e) (error (cat "admission: " (dev-err e))))
+      ((res/Ok l) (fx/dec (fx/reply-code (fx/call (dev-cs l) (pr/OP-OPEN-END) args))))))
+  ;; d with bs behind the bytes of file nm.
+  (def- appended ((d Dev) (nm str) (bs str)) -> Dev
+    (match (put-flush d nm (cat (file d nm) bs))
+      ((res/Ok x) x) ((res/Err _) (error "admission: append"))))
+  ;; Load the named files, then end the load.
+  (def- load-files ((d Dev) (cs core/CoreState) (names (list str))) -> fx/Reply
+    (if (null names) (fx/load-end-call cs)
+      (let* ((nm (car names)) (kind (if (fx> (rc/parse-log-seq nm) 0) 1 0))
+             (args (vec (pr/MvInt kind) (pr/MvStr nm) (pr/MvBytes (file d nm)) (pr/MvBool nil)))
+             (r (fx/call cs (pr/OP-LOAD) args)))
+        (if (not (fx= (fx/reply-code r) 0)) (error "admission: load")
+          (load-files d (fx/reply-cs r) (cdr names))))))
+  ;; Open d for writing with `free` free bytes: the status of OP-OPEN-END, and whether it asks for
+  ;; a fence checkpoint.
+  (def- end-with-free ((d Dev) (free i64)) -> str
+    (let* ((b (begin d 9 t (sg/DUR-CLASS-TERM) free)) (names (fx/sim-list-files (dev-fs d)))
+           (i (fx/inspect-higher-cs (dev-fs d)
+                (fx/call (fx/reply-cs b) (pr/OP-INSPECT)
+                         (vec (sc/str-list-to-mv names) (sc/mv-list-0) (pr/MvInt 64)))))
+           (l (load-files d (fx/reply-cs i) (fx/r-strs i 3)))
+           (e (fx/call (fx/reply-cs l) (pr/OP-OPEN-END) (fx/open-end-args 70 70))))
+      (if (fx= (fx/reply-code e) 0) (if (fx/r-bool e 7) "0 fence" "0")
+        (fx/dec (fx/reply-code e)))))
+
+  ;; An app that is older than the checkpointed schema must not open the database. The same version
+  ;; may, and a newer one may and is told to migrate. c is at schema version 3.
+  (def- version-cases ((c Dev)) -> bool
+    (let ((want (lambda ((sv i64) (out str)) -> bool
+                  (same (cat "app at schema version " (fx/dec sv)) out
+                        (begin-text (begin c sv t (sg/DUR-CLASS-TERM) (fx/FREE)))))))
+      (fx/cases want 2 (1 "906") (2 "906") (3 "0 writable") (4 "0 writable older"))))
+  ;; An app that must write needs a store of the class of the database. A reader may use a weaker
+  ;; one.
+  (def- class-cases ((c Dev)) -> bool
+    (let ((want (lambda ((name str) (need-write bool) (cls i64) (out str)) -> bool
+                  (same name out (begin-text (begin c 3 need-write cls (fx/FREE)))))))
+      (fx/cases want 4
+        ("writer on a store of the class" t (sg/DUR-CLASS-TERM) "0 writable")
+        ("writer on a weaker store" t (sg/DUR-CLASS-NONE) "905")
+        ("reader on a weaker store" nil (sg/DUR-CLASS-NONE) "0 degraded"))))
+  ;; A crash can leave a log that no manifest lists. The open must take a number above it, or the
+  ;; new log replaces it.
+  (def- leftover-cases ((d Dev)) -> bool
+    (let* ((header (fx/need-ok (lg/adml-header-encode 50 (fx/salt 50) 20) "header"))
+           (left (appended d (fx/log-name 50) header))
+           (want (lambda ((name str) (x Dev) (seq i64) (out str)) -> bool
+                   (same name out (end-code x (fx/open-end-args seq 60))))))
+      (fx/cases want 4
+        ("log 50 is free" d 50 "0")
+        ("log 50 is left over" left 50 "401")
+        ("log above the left over one" left 51 "0"))))
+  ;; An open may put off its files only when the checkpoint holds everything. Bytes of a torn frame
+  ;; in the log and a migration that no checkpoint holds both refuse that.
+  (def- defer-cases ((d Dev) (c Dev)) -> bool
+    (let* ((torn (appended c (fx/log-name (en/engine-active-log-seq (eng c))) "TORN"))
+           (args (vec (pr/MvInt 60) (pr/MvBytes (fx/salt 60)) (pr/MvBool t)))
+           (want (lambda ((name str) (x Dev) (out str)) -> bool
+                   (same (cat "put off after " name) out (end-code x args)))))
+      (fx/cases want 3 ("a checkpoint" c "0") ("a torn frame" torn "106") ("a migration" d "106"))))
+  ;; The first open after a migration of a table with rows needs a checkpoint, so its free space
+  ;; must also hold that checkpoint and its manifest. After the checkpoint, the new log and its
+  ;; manifest are enough. The thresholds below are the check-open-reserve mandatory peaks for
+  ;; this fixture: the seeded checkpoint estimate is 1337, so with no fence the need is
+  ;; 69632 + (1337 + 69632) = 140601 and with a fence it is
+  ;; (69632 + 1337 + 65536) + (1337 + 69632) = 207474. One byte less fails the
+  ;; admit-open-mandatory-peak check.
+  (def- space-cases ((d Dev) (c Dev)) -> bool
+    (let ((want (lambda ((name str) (x Dev) (free i64) (out str)) -> bool
+                  (same name out (end-with-free x free)))))
+      (fx/cases want 4
+        ("space for the checkpoint" d 207474 "0 fence")
+        ("a byte less than the checkpoint needs" d 207473 "110")
+        ("space for the log" c 140601 "0")
+        ("a byte less than the log needs" c 140600 "110"))))
+  ;; d was migrated twice after its last open. c is the same database after its next open and a
+  ;; checkpoint.
+  (def admission-cases () -> bool
+    (let* ((d (must "admission" (new-dev 11) (append (data) (list (add-col 4 4) (add-col 1 4)))))
+           (c (must "admission" d (list (SOpen) (SCkpt)))))
+      (and (version-cases c) (class-cases c) (leftover-cases d) (defer-cases d c)
+           (space-cases d c)))))
