@@ -52,79 +52,103 @@
   (def- KT-ARM-BODY-WEIGHT () -> i64 80)
   ;; Maximum distinct string-pool entries emitted into one JVM class before sharding into Kernel_s<N>.kt.
   (def- KT-STR-SHARD-SIZE () -> i64 4096)
-  ;; Ordered + O(1)-indexed string-literal intern pool threaded through Kotlin lowering.
-  (struct KtStrPool (items (list (pair str i64))) (index (map str i64)) (count i64))
-  ;; Construct an empty string-literal intern pool.
-  (def- empty-str-pool () -> KtStrPool (make-ktstrpool nil (map) 0))
-  ;; Lowered function body paired with any overflow chunk-helper KotlinFiles and updated string pool.
-  (struct FnEmit (body str) (extra-files (list KotlinFile)) (str-pool KtStrPool))
-  ;; Mutable-style threaded state for lowering one MirFn into Kotlin statements.
+  ;; Ordered + indexed string-literal intern pool threaded through Kotlin lowering, newest entry first in items.
+  (struct KtStrPool (items (list (pair str i64))) (index (map str i64)))
+  ;; Method texts of a shard after one more function, last first, with its helper files and the updated string pool.
+  (struct FnEmit (bodies (list str)) (extra-files (list KotlinFile)) (str-pool KtStrPool))
+  ;; Constants of one lowering: names, the Kotlin nil expression, and the parameters and frame mode of the current MirFn.
+  (struct KtCx
+    (app-name str) (rt str) (nil-ex str) (pkg str) (param-names (list str)) (param-cnt i64) (use-frame bool))
+  ;; Threaded state for lowering one MirFn. A statement is a (head . rest) pair, newest first, so that a long operand is
+  ;; not copied again before its method is joined. Keep structs compact so fields stay inline-allocated.
   (struct KtSt
-    (app-name str) (rt str) (cur-fn-idx i64) (param-names (list str))
-    (param-cnt i64) (use-frame bool) (stmts (list str)) (indent str)
-    (next-slot i64) (free-slots (list i64)) (next-lbl i64) (str-pool KtStrPool))
-  ;; Expression lowering outcome carrying updated state, Kotlin expr, temp slot (-1 if none), and ended flag.
-  (data KtRes (KtOk (st KtSt) (ex str) (slot i64) (ended bool)) (KtErr (code i64) (msg str)))
-  ;; Result of lowering an ordered argument list (distinguishing early METrap termination).
-  (data ArgsRes
-    (ArgsOk (st KtSt) (exs (list str)) (sls (list i64))) (ArgsEnded (st KtSt)) (ArgsErr (code i64) (msg str)))
-  ;; Assemble one generated file from a header, body parts, and a tail with a single copy.
+    (cx KtCx) (stmts (list (pair str str))) (indent str)
+    (next-slot i64) (free-slots (list str)) (next-lbl i64) (str-pool KtStrPool))
+  ;; Expression lowering outcome: state, Kotlin expr and its kind, which is 1 if the expr is a temp slot that the caller must
+  ;; release, 0 if it needs no release, and NEVER if control never gets here.
+  (data KtRes (KtOk (st KtSt) (ex str) (kind i64)) (KtErr (code i64) (msg str)))
+  ;; Kind of an expression that always traps or continues; its Kotlin expr is empty.
+  (def- NEVER () -> i64 -1)
+  ;; Lowered arguments and their live slots, both last first, or the result that stopped the lowering.
+  (data ArgsRes (ArgsOk (st KtSt) (exs (list str)) (sls (list str))) (ArgsStop (r KtRes)))
+  ;; A caller's own append, reverse or bytes-concat replaces the builtin here too, so this module has private ones.
+  ;; Put the items of xs on acc, the last one on top.
+  (def- (rev-onto a) ((xs (list a)) (acc (list a))) -> (list a)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+  ;; The items of xs in reverse order.
+  (def- (kt-rev a) ((xs (list a))) -> (list a) (rev-onto xs nil))
+  ;; The items of xs and then those of ys.
+  (def- (kt-append a) ((xs (list a)) (ys (list a))) -> (list a) (rev-onto (kt-rev xs) ys))
+  ;; First string of xs, or "" at its end.
+  (def- hd ((xs (list str))) -> str (if (null xs) "" (car xs)))
+  ;; Strings of xs after the first one.
+  (def- nx ((xs (list str))) -> (list str) (if (null xs) nil (cdr xs)))
+  ;; Push the strings xs onto acc, each 16 of them joined into one.
+  (def- join-groups ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc
+      (let* ((a (car xs)) (r1 (cdr xs)) (b (hd r1)) (r2 (nx r1)) (c (hd r2)) (r3 (nx r2)) (d (hd r3)) (r4 (nx r3))
+             (e (hd r4)) (r5 (nx r4)) (f (hd r5)) (r6 (nx r5)) (g (hd r6)) (r7 (nx r6)) (h (hd r7)) (r8 (nx r7))
+             (i (hd r8)) (r9 (nx r8)) (j (hd r9)) (r10 (nx r9)) (k (hd r10)) (r11 (nx r10)) (l (hd r11)) (r12 (nx r11))
+             (m (hd r12)) (r13 (nx r12)) (n (hd r13)) (r14 (nx r13)) (o (hd r14)) (r15 (nx r14)) (p (hd r15)) (r16 (nx r15)))
+        (join-groups r16 (cons (if (null r1) a (cat a b c d e f g h i j k l m n o p)) acc)))))
+  ;; Join the strings xs, with a single copy for up to 16 of them.
+  (def- kt-concat ((xs (list str))) -> str
+    (let ((gs (join-groups xs nil)))
+      (cond ((null gs) "") ((null (cdr gs)) (car gs)) (t (kt-concat (kt-rev gs))))))
+  ;; Assemble one generated file from a header, body parts, and a tail.
   (def- join-file ((hdr str) (parts (list str)) (tail str)) -> str
-    (bytes-concat (cons hdr (append parts (list tail)))))
+    (kt-concat (cons hdr (kt-append parts (list tail)))))
+  ;; Push statement (a . b) onto st and continue at indentation ind.
+  (def- push-line ((st KtSt) (a str) (b str) (ind str)) -> KtSt
+    (make-ktst (ktst-cx st) (cons (cons a b) (ktst-stmts st)) ind
+               (ktst-next-slot st) (ktst-free-slots st) (ktst-next-lbl st) (ktst-str-pool st)))
   ;; Append one indented Kotlin source line to st.
-  (def- emit-line ((st KtSt) (line str)) -> KtSt
-    (ktst-with-stmts st (cons (cat (ktst-indent st) line) (ktst-stmts st))))
-  ;; Increase indentation by one two-space level (state carries the indent text itself).
-  (def- indent+1 ((st KtSt)) -> KtSt (ktst-with-indent st (cat (ktst-indent st) "  ")))
-  ;; Decrease indentation by one two-space level.
-  (def- indent-1 ((st KtSt)) -> KtSt
-    (let ((s (ktst-indent st))) (ktst-with-indent st (sub s 0 (fx- (len s) 2)))))
-  ;; Allocate a reusable temporary slot index from free-slots or next-slot.
-  (def- alloc-slot ((st KtSt)) -> (pair KtSt i64)
-    (let ((fs (ktst-free-slots st)))
-      (if (null fs)
-        (let ((s (ktst-next-slot st))) (cons (ktst-with-next-slot st (fx+ s 1)) s))
-        (cons (ktst-with-free-slots st (cdr fs)) (car fs)))))
-  ;; Return slot index s (>= 0) to the free-slots pool; ignores -1.
-  (def- free-slot ((st KtSt) (s i64)) -> KtSt
-    (if (fx< s 0) st (ktst-with-free-slots st (cons s (ktst-free-slots st)))))
-  ;; Push every non-negative slot in ss onto acc in release order.
-  (def- free-list ((ss (list i64)) (acc (list i64))) -> (list i64)
-    (if (null ss) acc (free-list (cdr ss) (if (fx< (car ss) 0) acc (cons (car ss) acc)))))
-  ;; Release a list of temporary slot indices back to free-slots in one state update.
-  (def- free-slots ((st KtSt) (ss (list i64))) -> KtSt
-    (if (null ss) st (ktst-with-free-slots st (free-list ss (ktst-free-slots st)))))
-  ;; Allocate a fresh monotonic helper identifier suffix integer.
-  (def- fresh-lbl ((st KtSt)) -> (pair KtSt i64)
-    (let ((id (ktst-next-lbl st))) (cons (ktst-with-next-lbl st (fx+ id 1)) id)))
-  ;; Format reusable slot expression s<idx> (or f[<P+idx>] in frame mode).
-  (def- slot-name ((st KtSt) (s i64)) -> str
-    (if (ktst-use-frame st) (cat "f[" (str (fx+ (ktst-param-cnt st) s)) "]") (cat "s" (str s))))
+  (def- emit-line ((st KtSt) (line str)) -> KtSt (push-line st (ktst-indent st) line (ktst-indent st)))
+  ;; Append one Kotlin source line to st and indent the lines after it by one more two-space level.
+  (def- open-block ((st KtSt) (line str)) -> KtSt
+    (push-line st (ktst-indent st) line (cat (ktst-indent st) "  ")))
+  ;; Put the slot ex of an expression of this kind on the free list fs, or return fs if there is none to release.
+  (def- put-slot ((kind i64) (ex str) (fs (list str))) -> (list str) (if (fx> kind 0) (cons ex fs) fs))
+  ;; Release the slot of an expression of this kind back to st.
+  (def- free-slot ((st KtSt) (kind i64) (ex str)) -> KtSt
+    (if (fx> kind 0) (ktst-with-free-slots st (cons ex (ktst-free-slots st))) st))
+  ;; Name of a new temporary slot: s<idx>, or f[<P+idx>] in frame mode.
+  (def- new-slot ((st KtSt)) -> str
+    (let ((cx (ktst-cx st)) (i (ktst-next-slot st)))
+      (if (ktcx-use-frame cx) (cat "f[" (str (fx+ (ktcx-param-cnt cx) i)) "]") (cat "s" (str i)))))
+  ;; Allocate a temporary slot from the free list fs or a new one, returning the state and the slot name.
+  (def- alloc-slot ((st KtSt) (fs (list str))) -> (pair KtSt str)
+    (let ((new (null fs)))
+      (cons (make-ktst (ktst-cx st) (ktst-stmts st) (ktst-indent st) (if new (fx+ (ktst-next-slot st) 1) (ktst-next-slot st))
+                       (if new nil (cdr fs)) (ktst-next-lbl st) (ktst-str-pool st)) (if new (new-slot st) (car fs)))))
+  ;; Assign rhs to a slot allocated from the free list fs, which holds the operand slots of rhs, and return the slot name too.
+  (def- assign-slot ((st KtSt) (fs (list str)) (rhs str)) -> (pair KtSt str)
+    (let* ((ind (ktst-indent st)) (new (null fs)) (sn (if new (new-slot st) (car fs))))
+      (cons (make-ktst (ktst-cx st) (cons (cons (cat ind sn " = ") rhs) (ktst-stmts st)) ind
+                       (if new (fx+ (ktst-next-slot st) 1) (ktst-next-slot st)) (if new nil (cdr fs)) (ktst-next-lbl st)
+                       (ktst-str-pool st)) sn)))
+  ;; Lower to an assignment of rhs like assign-slot.
+  (def- emit-to-slot ((st KtSt) (fs (list str)) (rhs str)) -> KtRes
+    (let ((al (assign-slot st fs rhs))) (KtOk (car al) (cdr al) 1)))
   ;; Emit one temporary declaration, in a frame array (with an optional read suffix) or as a local.
   (def- decl-temp ((st KtSt) (frame str) (local str) (kw str) (rhs str) (sfx str) (emit? bool)) -> (pair KtSt str)
-    (let* ((fl (fresh-lbl st)) (st0 (car fl)) (id (cdr fl)))
-      (if (ktst-use-frame st0)
-        (let ((nm (cat frame "[" (str id) "]")))
-          (cons (if emit? (emit-line st0 (cat nm " = " rhs)) st0) (cat nm sfx)))
-        (let ((nm (cat local "_" (str id))))
-          (cons (if emit? (emit-line st0 (cat kw nm " = " rhs)) st0) nm)))))
+    (let* ((id (ktst-next-lbl st)) (st0 (ktst-with-next-lbl st (fx+ id 1))) (fr (ktcx-use-frame (ktst-cx st)))
+           (nm (if fr (cat frame "[" (str id) "]") (cat local "_" (str id)))) (ind (ktst-indent st)))
+      (cons (if emit? (push-line st0 (cat ind (if fr "" kw) nm " = ") rhs ind) st0) (if fr (cat nm sfx) nm))))
   ;; Emit a temporary Array<AlienVal> declaration in local or frame mode, returning (st . expr).
   (def- decl-arr ((st KtSt) (pfx str) (n i64)) -> (pair KtSt str)
-    (let ((rt (ktst-rt st)))
+    (let ((rt (ktcx-rt (ktst-cx st))))
       (decl-temp st "av" pfx "val " (cat "Array<" rt ".AlienVal>(" (str n) ") { " rt ".AlienVal.NilVal }") "!!" t)))
-  ;; Emit a temporary struct-tag Long declaration in local or frame mode, returning (st . expr).
-  (def- decl-tag ((st KtSt) (sn str)) -> (pair KtSt str)
-    (decl-temp st "lv" "tg" "val " (cat (ktst-rt st) ".structTagOf(" sn ")") "" t))
   ;; Emit a temporary hit-index Int declaration initialized to -1 (when emit-init is true).
   (def- decl-hk ((st KtSt) (emit-init bool)) -> (pair KtSt str) (decl-temp st "iv" "hk" "var " "-1" "" emit-init))
-  ;; Intern string literal s into st's O(1)-indexed deduplicated string pool.
-  (def- intern-str ((st KtSt) (s str)) -> (pair KtSt i64)
+  ;; Intern string literal s into st's indexed deduplicated string pool and return its constant expression.
+  (def- lower-str ((st KtSt) (s str)) -> KtRes
     (let* ((sp (ktst-str-pool st)) (imap (ktstrpool-index sp)) (hit (map-get imap s)))
       (if (null hit)
-        (let* ((idx (ktstrpool-count sp))
-               (sp1 (make-ktstrpool (cons (cons s idx) (ktstrpool-items sp)) (map-put imap s idx) (fx+ idx 1))))
-          (cons (ktst-with-str-pool st sp1) idx))
-        (cons st hit))))
+        (let* ((items (ktstrpool-items sp)) (idx (if (null items) 0 (fx+ (cdr (car items)) 1))))
+          (KtOk (ktst-with-str-pool st (make-ktstrpool (cons (cons s idx) items) (map-put imap s idx)))
+                (cat "ctx.constStr(" (str idx) ")") 0))
+        (KtOk st (cat "ctx.constStr(" (str hit) ")") 0))))
   ;; Lexical env is a (map str str) from variable name to Kotlin slot name;
   ;; map-put overwrite gives the same most-recent-wins result as the old list
   ;; scan, with O(1) lookup instead of a linear equal scan per MEVar.
@@ -149,325 +173,331 @@
   ;; True iff the last expression of MEProgn has a self-tail call.
   (def- progn-self-tail? ((es (list fe/MirExpr))) -> bool
     (cond ((null es) nil) ((null (cdr es)) (expr-has-self-tail? (car es))) (t (progn-self-tail? (cdr es)))))
-  ;; Store a branch result in rsn unless that branch already ended.
-  (def- store-result ((st KtSt) (ended bool) (sl i64) (rsn str) (ex str)) -> KtSt
-    (if ended st (emit-line (free-slot st sl) (cat rsn " = " ex))))
+  ;; Finish a branch at outer indentation ind: store its result ex in rsn unless it ended, release its slot, emit its
+  ;; closing line unless that is empty, and continue at indentation next.
+  (def- end-arm ((st KtSt) (ex str) (kind i64) (rsn str) (ind str) (close str) (next str)) -> KtSt
+    (let* ((ss (ktst-stmts st)) (ss1 (if (fx= kind (NEVER)) ss (cons (cons (cat (ktst-indent st) rsn " = ") ex) ss))))
+      (make-ktst (ktst-cx st) (if (fx= (len close) 0) ss1 (cons (cons ind close) ss1)) next (ktst-next-slot st)
+                 (put-slot kind ex (ktst-free-slots st)) (ktst-next-lbl st) (ktst-str-pool st))))
+  ;; Result of a finished branch chain: the shared slot rsn, which is released if every branch ended.
+  (def- join-arms ((st KtSt) (all-ended bool) (rsn str)) -> KtRes
+    (if all-ended (KtOk (free-slot st 1 rsn) "" (NEVER)) (KtOk st rsn 1)))
   ;; Open an if or else-if arm on hit index hk, or a plain else when hk is empty.
   (def- open-arm ((st KtSt) (has-prev bool) (hk str) (idx i64)) -> KtSt
-    (indent+1 (emit-line st (if (equal hk "") "else {"
-                               (cat (if has-prev "else if (" "if (") hk " == " (str idx) ") {")))))
-  ;; Materialize an arbitrary expression into a freshly allocated temp slot.
-  (def- emit-to-slot ((st KtSt) (rhs str)) -> KtRes
-    (let* ((al (alloc-slot st)) (st1 (car al)) (sl (cdr al)) (sn (slot-name st1 sl))
-           (st2 (emit-line st1 (cat sn " = " rhs))))
-      (KtOk st2 sn sl nil)))
-  ;; Lower an ordered argument list left-to-right, returning ArgsEnded on METrap.
+    (open-block st (if (equal hk "") "else {" (cat (if has-prev "else if (" "if (") hk " == " (str idx) ") {"))))
+  ;; Lower an ordered argument list left-to-right, stopping at the first error or ended argument.
   (def- lower-args ((es (list fe/MirExpr)) (env (map str str)) (st KtSt)
-                    (exs (list str)) (sls (list i64))) -> ArgsRes
-    (if (null es) (ArgsOk st (reverse exs) (reverse sls))
-      (match (lower-expr (car es) env st nil) ((KtErr c m) (ArgsErr c m))
-        ((KtOk st1 ex sl ended)
-         (if ended (ArgsEnded (free-slots st1 sls)) (lower-args (cdr es) env st1 (cons ex exs) (cons sl sls)))))))
+                    (exs (list str)) (sls (list str))) -> ArgsRes
+    (if (null es) (ArgsOk st exs sls)
+      (let ((r (lower-expr (car es) env st nil)))
+        (match r
+          ((KtOk st1 ex kind)
+           (if (fx= kind (NEVER))
+             (ArgsStop (if (null sls) r (KtOk (ktst-with-free-slots st1 (rev-onto sls (ktst-free-slots st1))) "" (NEVER))))
+             (lower-args (cdr es) env st1 (cons ex exs) (put-slot kind ex sls))))
+          (_ (ArgsStop r))))))
+  ;; Free list fs after the release of the argument slots sls, given last first.
+  (def- free-args ((sls (list str)) (fs (list str))) -> (list str)
+    (cond ((null sls) fs) ((null (cdr sls)) (cons (car sls) fs)) (t (kt-append sls fs))))
+  ;; Put the comma-separated arguments exs, given last first, in front of tl.
+  (def- args-onto ((exs (list str)) (tl (list str))) -> (list str)
+    (cond ((null exs) tl) ((null (cdr exs)) (cons (car exs) tl))
+      (t (args-onto (cdr exs) (cons ", " (cons (car exs) tl))))))
+  ;; Format a call from its opening text, its arguments given last first, and its closing text.
+  (def- call-text ((open str) (exs (list str)) (close str)) -> str
+    (kt-concat (cons open (args-onto exs (list close)))))
+  ;; Lower operand a and assign the runtime expression `pre a post` to a temp slot.
+  (def- lower-unary ((a fe/MirExpr) (env (map str str)) (st KtSt) (pre str) (post str)) -> KtRes
+    (let ((r (lower-expr a env st nil)))
+      (match r
+        ((KtOk st1 ex kind)
+         (if (fx= kind (NEVER)) r
+           (emit-to-slot st1 (put-slot kind ex (ktst-free-slots st1)) (cat (ktcx-rt (ktst-cx st1)) pre ex post))))
+        (_ r))))
   ;; Lower one MirExpr node into Kotlin ANF statements.
   (def- lower-expr ((e fe/MirExpr) (env (map str str)) (st KtSt) (in-tail bool)) -> KtRes
-    (let ((rt (ktst-rt st)))
-      (match e ((fe/MENil) (KtOk st (cat rt ".AlienVal.NilVal") -1 nil))
-        ((fe/MEBool v) (KtOk st (cat rt ".AlienVal.BoolVal." (if v "TRUE" "FALSE")) -1 nil))
-        ((fe/MEInt v) (KtOk st (cat rt ".AlienVal.IntVal(" (str v) "L)") -1 nil))
-        ((fe/MEStr s) (let ((ir (intern-str st s))) (KtOk (car ir) (cat "ctx.constStr(" (str (cdr ir)) ")") -1 nil)))
+    (let ((cx (ktst-cx st)))
+      (match e ((fe/MENil) (KtOk st (ktcx-nil-ex cx) 0))
+        ((fe/MEBool v) (KtOk st (cat (ktcx-rt cx) ".AlienVal.BoolVal." (if v "TRUE" "FALSE")) 0))
+        ((fe/MEInt v) (KtOk st (cat (ktcx-rt cx) ".AlienVal.IntVal(" (str v) "L)") 0))
+        ((fe/MEStr s) (lower-str st s))
         ((fe/MEVar nm)
          (let ((vn (map-get env nm)))
-           (if (null vn) (KtErr (p/AM-ERR-VERIFY) (cat "unbound var: " nm)) (KtOk st vn -1 nil))))
+           (if (null vn) (KtErr (p/AM-ERR-VERIFY) (cat "unbound var: " nm)) (KtOk st vn 0))))
         ((fe/MELet bs body) (lower-let bs body env st in-tail))
         ((fe/MEIf c t-e f-e) (lower-if c t-e f-e env st in-tail))
         ((fe/MECase sc arms dflt) (lower-case sc arms dflt env st in-tail))
         ((fe/MEMatch sc arms) (lower-match sc arms env st in-tail)) ((fe/MEAnd es) (lower-sc es env st "" ".AlienVal.BoolVal.TRUE"))
         ((fe/MEOr es) (lower-sc es env st "!" ".AlienVal.NilVal"))
-        ((fe/MENot a)
-         (match (lower-expr a env st nil) ((KtErr c m) (KtErr c m))
-           ((KtOk st1 ex sl ended)
-            (if ended (KtOk st1 "" -1 t)
-              (emit-to-slot (free-slot st1 sl) (cat rt ".AlienVal.BoolVal.of(!" rt ".isTruthy(" ex "))"))))))
-        ((fe/MEProgn es) (lower-progn es env st in-tail)) ((fe/MEBinOp op lhs rhs)
-         (match (lower-expr lhs env st nil) ((KtErr c m) (KtErr c m))
-           ((KtOk st1 a asl aend)
-            (if aend (KtOk st1 "" -1 t)
-              (match (lower-expr rhs env st1 nil) ((KtErr c m) (KtErr c m))
-                ((KtOk st2 b bsl bend)
-                 (if bend (KtOk (free-slot st2 asl) "" -1 t) (finish-binop op st2 a asl b bsl))))))))
+        ((fe/MENot a) (lower-unary a env st (cat ".AlienVal.BoolVal.of(!" (ktcx-rt cx) ".isTruthy(") "))"))
+        ((fe/MEProgn es) (lower-progn es env st in-tail)) ((fe/MEBinOp op lhs rhs) (lower-binop op lhs rhs env st))
         ((fe/MEStrOp op args) (lower-strop op args env st)) ((fe/MEPrim op args) (lower-prim op args env st))
         ((fe/MEMkStruct tidx cid args) (lower-mk-struct tidx cid args env st))
-        ((fe/MEStructGet obj fidx _)
-         (match (lower-expr obj env st nil) ((KtErr c m) (KtErr c m))
-           ((KtOk st1 oex osl ended)
-            (if ended (KtOk st1 "" -1 t)
-              (emit-to-slot (free-slot st1 osl) (cat rt ".structGet(" oex ", " (str fidx) ")"))))))
+        ((fe/MEStructGet obj fidx _) (lower-unary obj env st ".structGet(" (cat ", " (str fidx) ")")))
         ((fe/MEStructPred obj tidx cid)
-         (match (lower-expr obj env st nil) ((KtErr c m) (KtErr c m))
-           ((KtOk st1 oex osl ended)
-            (if ended (KtOk st1 "" -1 t)
-              (emit-to-slot (free-slot st1 osl)
-                            (cat rt ".structPred(ctx, " oex ", " (str tidx) "L, " (str cid) ")"))))))
-        ((fe/MEMkVNode k key props binds ch style ex) (lower-mk-vnode k key props binds ch style ex env st))
-        ((fe/MECall nm fidx args is-tail is-self) (lower-call nm fidx args is-tail is-self env st in-tail))
-        ((fe/METrap code) (KtOk (emit-line st (cat "throw " rt ".AlienTrap(" (str code) ")")) "" -1 t)))))
+         (lower-unary obj env st ".structPred(ctx, " (cat ", " (str tidx) "L, " (str cid) ")")))
+        ((fe/MEMkVNode k key props binds ch style ex) (lower-mk-vnode k (list key props binds ch style ex) env st))
+        ((fe/MECall _ fidx args _ is-self) (lower-call fidx args (and in-tail is-self) env st))
+        ((fe/METrap code) (KtOk (emit-line st (cat "throw " (ktcx-rt cx) ".AlienTrap(" (str code) ")")) "" (NEVER))))))
   ;; Lower sequential MELet bindings reusing slots cleanly across scope exit.
   (def- lower-let ((bs (list fe/MirBind)) (body fe/MirExpr) (env (map str str))
                    (st KtSt) (in-tail bool)) -> KtRes
     (if (null bs) (lower-expr body env st in-tail)
-      (let* ((b (car bs)) (bn (fe/mirbind-name b)))
-        (match (lower-expr (fe/mirbind-val b) env st nil) ((KtErr c m) (KtErr c m))
-          ((KtOk st1 vex vsl ended)
-            (cond (ended (KtOk st1 "" -1 t)) ((equal bn "_") (lower-let (cdr bs) body env (free-slot st1 vsl) in-tail))
-              (t
-               (let* ((al (alloc-slot (free-slot st1 vsl))) (st2 (car al)) (bsl (cdr al)) (bsn (slot-name st2 bsl))
-                      (st3 (emit-line st2 (cat bsn " = " vex))) (env1 (map-put env bn bsn)))
-                 (match (lower-let (cdr bs) body env1 st3 in-tail) ((KtErr c m) (KtErr c m))
-                   ((KtOk st4 rex rsl rend)
-                    (if (and (not rend) (fx= rsl -1) (equal rex bsn)) (KtOk st4 rex bsl nil)
-                      (KtOk (free-slot st4 bsl) rex rsl rend))))))))))))
+      (let* ((b (car bs)) (bn (fe/mirbind-name b)) (r (lower-expr (fe/mirbind-val b) env st nil)))
+        (match r
+          ((KtOk st1 vex vk)
+           (cond ((fx= vk (NEVER)) r) ((equal bn "_") (lower-let (cdr bs) body env (free-slot st1 vk vex) in-tail))
+             (t
+              (let* ((al (assign-slot st1 (put-slot vk vex (ktst-free-slots st1)) vex)) (bsn (cdr al))
+                     (r1 (lower-let (cdr bs) body (map-put env bn bsn) (car al) in-tail)))
+                (match r1
+                  ((KtOk st3 rex rk)
+                   (if (and (fx= rk 0) (equal rex bsn)) (KtOk st3 rex 1) (KtOk (free-slot st3 1 bsn) rex rk)))
+                  (_ r1))))))
+          (_ r)))))
   ;; Lower MEIf into an if/else storing both non-ended branch results in one shared slot.
   (def- lower-if ((c fe/MirExpr) (t-e fe/MirExpr) (f-e fe/MirExpr)
                   (env (map str str)) (st KtSt) (in-tail bool)) -> KtRes
-    (match (lower-expr c env st nil) ((KtErr code m) (KtErr code m))
-      ((KtOk st1 cex csl cend)
-       (if cend (KtOk st1 "" -1 t)
-         (let* ((rt (ktst-rt st1)) (al (alloc-slot (free-slot st1 csl))) (st2 (car al)) (rsl (cdr al))
-                (rsn (slot-name st2 rsl)) (st3 (indent+1 (emit-line st2 (cat "if (" rt ".isTruthy(" cex ")) {")))))
-           (match (lower-expr t-e env st3 in-tail) ((KtErr code m) (KtErr code m))
-             ((KtOk st4 tex tsl tend)
-              (let* ((st5 (store-result st4 tend tsl rsn tex))
-                     (st6 (indent+1 (emit-line (indent-1 st5) "} else {"))))
-                (match (lower-expr f-e env st6 in-tail) ((KtErr code m) (KtErr code m))
-                  ((KtOk st7 fex fsl fend)
-                   (let* ((st8 (store-result st7 fend fsl rsn fex))
-                          (st9 (emit-line (indent-1 st8) "}")))
-                     (if (and tend fend) (KtOk (free-slot st9 rsl) "" -1 t) (KtOk st9 rsn rsl nil)))))))))))))
-  ;; Emit metered key tests for one MECase arm in exact AMBC/C11 order.
-  (def- emit-case-keys ((ks (list i64)) (sn str) (hk str) (idx i64) (st KtSt)) -> KtSt
-    (if (null ks) st
-      (let* ((rt (ktst-rt st)) (k (car ks))
-             (line (cat "if (" hk " < 0) { ctx.chargeWork(1L); if ((" sn " as? " rt ".AlienVal.IntVal)?.v == " (str k) "L) " hk " = " (str idx) " }")))
-        (emit-case-keys (cdr ks) sn hk idx (emit-line st line)))))
-  ;; Emit all MECase arm key tests prior to branching on hk.
-  (def- emit-case-tests ((arms (list fe/MirCaseArm)) (sn str) (hk str) (idx i64) (st KtSt)) -> KtSt
-    (if (null arms) st
-      (emit-case-tests (cdr arms) sn hk (fx+ idx 1) (emit-case-keys (fe/mircasearm-keys (car arms)) sn hk idx st))))
-  ;; Emit MECase if/else-if/else chain over hit index hk.
+    (let ((r (lower-expr c env st nil)))
+      (match r
+        ((KtOk st1 cex ck)
+         (if (fx= ck (NEVER)) r
+           (let* ((al (alloc-slot st1 (put-slot ck cex (ktst-free-slots st1)))) (rsn (cdr al))
+                  (st2 (open-block (car al) (cat "if (" (ktcx-rt (ktst-cx st1)) ".isTruthy(" cex ")) {")))
+                  (rt (lower-expr t-e env st2 in-tail)))
+             (match rt
+               ((KtOk st3 tex tk)
+                (let* ((ind (ktst-indent st1))
+                       (rf (lower-expr f-e env (end-arm st3 tex tk rsn ind "} else {" (ktst-indent st2)) in-tail)))
+                  (match rf
+                    ((KtOk st4 fex fk)
+                     (join-arms (end-arm st4 fex fk rsn ind "}" ind) (and (fx= tk (NEVER)) (fx= fk (NEVER))) rsn))
+                    (_ rf))))
+               (_ rt)))))
+        (_ r))))
+  ;; Push one metered `if (<hk> < 0)` test per key of one MECase arm in exact AMBC/C11 order.
+  (def- case-key-lines ((ks (list i64)) (pre str) (post str) (ss (list (pair str str)))) -> (list (pair str str))
+    (if (null ks) ss (case-key-lines (cdr ks) pre post (cons (cons pre (cat (str (car ks)) post)) ss))))
+  ;; Push all MECase arm key tests prior to branching on hk.
+  (def- case-test-lines ((arms (list fe/MirCaseArm)) (pre str) (hk str) (idx i64) (ss (list (pair str str))))
+        -> (list (pair str str))
+    (if (null arms) ss
+      (case-test-lines (cdr arms) pre hk (fx+ idx 1)
+                       (case-key-lines (fe/mircasearm-keys (car arms)) pre (cat "L) " hk " = " (str idx) " }") ss))))
+  ;; Emit MECase if/else-if/else chain over hit index hk, returning rsn, or NEVER if every branch ended.
   (def- lower-case-arms ((arms (list fe/MirCaseArm)) (dflt fe/MirExpr) (hk str) (idx i64)
-                         (rsn str) (env (map str str)) (st KtSt) (in-tail bool)
-                         (has-prev bool) (all-ended bool)) -> (res/Result (pair KtSt bool) (pair i64 str))
-    (if (null arms)
-      (let ((st1 (if has-prev (open-arm st t "" 0) st)))
-        (match (lower-expr dflt env st1 in-tail) ((KtErr c m) (res/Err (cons c m)))
-          ((KtOk st2 dex dsl dend)
-           (let* ((st3 (store-result st2 dend dsl rsn dex))
-                  (st4 (if has-prev (emit-line (indent-1 st3) "}") st3)))
-             (res/Ok (cons st4 (and all-ended dend)))))))
-      (let* ((arm (car arms)) (st1 (open-arm st has-prev hk idx)))
-        (match (lower-expr (fe/mircasearm-body arm) env st1 in-tail) ((KtErr c m) (res/Err (cons c m)))
-          ((KtOk st2 bex bsl bend)
-           (let* ((st3 (store-result st2 bend bsl rsn bex))
-                  (st4 (emit-line (indent-1 st3) "}")))
-             (lower-case-arms (cdr arms) dflt hk (fx+ idx 1) rsn env st4 in-tail t (and all-ended bend))))))))
+                         (rsn str) (env (map str str)) (st KtSt) (in-tail bool) (all-ended bool)) -> KtRes
+    (let* ((last (null arms)) (ind (ktst-indent st)) (chain (fx> idx 0))
+           (st1 (if last (if chain (open-arm st t "" 0) st) (open-arm st chain hk idx)))
+           (r (lower-expr (if last dflt (fe/mircasearm-body (car arms))) env st1 in-tail)))
+      (match r
+        ((KtOk st2 ex kind)
+         (let ((st3 (end-arm st2 ex kind rsn ind (if (or chain (not last)) "}" "") ind)) (ended (and all-ended (fx= kind (NEVER)))))
+           (if last (KtOk st3 rsn (if ended (NEVER) 0))
+             (lower-case-arms (cdr arms) dflt hk (fx+ idx 1) rsn env st3 in-tail ended))))
+        (_ r))))
   ;; Lower MECase: evaluate scrutinee once, run metered key tests, branch on hk.
   (def- lower-case ((sc fe/MirExpr) (arms (list fe/MirCaseArm)) (dflt fe/MirExpr)
                     (env (map str str)) (st KtSt) (in-tail bool)) -> KtRes
-    (match (lower-expr sc env st nil) ((KtErr c m) (KtErr c m))
-      ((KtOk st1 scex scsl scend)
-       (if scend (KtOk st1 "" -1 t)
-         (let* ((al-s (alloc-slot (free-slot st1 scsl))) (st2 (car al-s)) (ssl (cdr al-s)) (sn (slot-name st2 ssl))
-                (st3 (emit-line st2 (cat sn " = " scex))) (al-r (alloc-slot st3)) (st4 (car al-r)) (rsl (cdr al-r))
-                (rsn (slot-name st4 rsl)) (hkp (decl-hk st4 (not (null arms)))) (st5 (car hkp)) (hk (cdr hkp))
-                (st6 (emit-case-tests arms sn hk 0 st5)) (st7 (free-slot st6 ssl)))
-           (match (lower-case-arms arms dflt hk 0 rsn env st7 in-tail nil t) ((res/Err ep) (KtErr (car ep) (cdr ep)))
-             ((res/Ok pr) (if (cdr pr) (KtOk (free-slot (car pr) rsl) "" -1 t) (KtOk (car pr) rsn rsl nil)))))))))
-  ;; Emit metered tag tests for every typed MEMatch arm before the first wildcard.
-  (def- emit-match-tests ((arms (list fe/MirMatchArm)) (tagn str) (hk str) (idx i64) (st KtSt)) -> KtSt
-    (if (or (null arms) (fx< (fe/mirmatcharm-type-idx (car arms)) 0)) st
-      (let* ((arm (car arms)) (tag (eu/native-struct-tag (fe/mirmatcharm-type-idx arm) (fe/mirmatcharm-ctor-id arm)))
-             (line (cat "if (" hk " < 0) { ctx.chargeWork(1L); if (" tagn " == " (str tag) "L) " hk " = " (str idx) " }")))
-        (emit-match-tests (cdr arms) tagn hk (fx+ idx 1) (emit-line st line)))))
+    (let ((r (lower-to-slot sc env st)))
+      (match r
+        ((KtOk st1 sn sk)
+         (if (fx= sk (NEVER)) r
+           (let* ((al (alloc-slot st1 (ktst-free-slots st1))) (rsn (cdr al))
+                  (hkp (decl-hk (car al) (not (null arms)))) (st2 (car hkp)) (hk (cdr hkp))
+                  (pre (cat (ktst-indent st2) "if (" hk " < 0) { ctx.chargeWork(1L); if ((" sn " as? " (ktcx-rt (ktst-cx st1)) ".AlienVal.IntVal)?.v == "))
+                  (st3 (ktst-with-stmts st2 (case-test-lines arms pre hk 0 (ktst-stmts st2))))
+                  (ra (lower-case-arms arms dflt hk 0 rsn env (free-slot st3 1 sn) in-tail t)))
+             (match ra ((KtOk st4 _ kind) (join-arms st4 (fx= kind (NEVER)) rsn)) (_ ra)))))
+        (_ r))))
+  ;; Lower scrutinee e and copy its value into a temp slot.
+  (def- lower-to-slot ((e fe/MirExpr) (env (map str str)) (st KtSt)) -> KtRes
+    (let ((r (lower-expr e env st nil)))
+      (match r
+        ((KtOk st1 ex kind) (if (fx= kind (NEVER)) r (emit-to-slot st1 (put-slot kind ex (ktst-free-slots st1)) ex)))
+        (_ r))))
+  ;; Push metered tag tests for every typed MEMatch arm before the first wildcard.
+  (def- match-test-lines ((arms (list fe/MirMatchArm)) (pre str) (hk str) (idx i64) (ss (list (pair str str))))
+        -> (list (pair str str))
+    (if (or (null arms) (fx< (fe/mirmatcharm-type-idx (car arms)) 0)) ss
+      (let* ((arm (car arms)) (tag (eu/native-struct-tag (fe/mirmatcharm-type-idx arm) (fe/mirmatcharm-ctor-id arm))))
+        (match-test-lines (cdr arms) pre hk (fx+ idx 1) (cons (cons pre (cat (str tag) "L) " hk " = " (str idx) " }")) ss)))))
   ;; Bind non-wildcard pattern fields from scrutinee slot sn into reusable slots.
   (def- bind-match-fields ((bvs (list str)) (sn str) (fidx i64) (env (map str str))
-                           (st KtSt) (bound (list i64)))
-        -> (pair KtSt (pair (map str str) (list i64)))
-    (if (null bvs) (cons st (cons env bound))
-      (let ((v (car bvs)))
-        (if (equal v "_") (bind-match-fields (cdr bvs) sn (fx+ fidx 1) env st bound)
-          (let* ((al (alloc-slot st)) (st1 (car al)) (bsl (cdr al)) (bsn (slot-name st1 bsl))
-                 (rt (ktst-rt st1)) (st2 (emit-line st1 (cat bsn " = " rt ".structGet(" sn ", " (str fidx) ")"))))
-            (bind-match-fields (cdr bvs) sn (fx+ fidx 1) (map-put env v bsn) st2 (cons bsl bound)))))))
-  ;; Emit MEMatch arm if/else chain over hit index hk, trapping ERR_INVALID if unmatched.
+                           (st KtSt) (bound (list str))) -> (pair KtSt (pair (map str str) (list str)))
+    (cond
+      ((null bvs) (cons st (cons env bound)))
+      ((equal (car bvs) "_")
+       (bind-match-fields (cdr bvs) sn (fx+ fidx 1) env st bound))
+      (t
+       (let ((al (assign-slot st (ktst-free-slots st) (cat (ktcx-rt (ktst-cx st)) ".structGet(" sn ", " (str fidx) ")"))))
+         (bind-match-fields (cdr bvs) sn (fx+ fidx 1) (map-put env (car bvs) (cdr al)) (car al) (cons (cdr al) bound))))))
+  ;; Bind the variable of a wildcard arm, if it has one, to a copy of scrutinee slot sn.
+  (def- bind-wildcard ((bvs (list str)) (sn str) (env (map str str)) (st KtSt))
+        -> (pair KtSt (pair (map str str) (list str)))
+    (if (or (null bvs) (equal (car bvs) "_")) (cons st (cons env nil))
+      (let ((al (assign-slot st (ktst-free-slots st) sn)))
+        (cons (car al) (cons (map-put env (car bvs) (cdr al)) (list (cdr al)))))))
+  ;; Emit MEMatch arm if/else chain over hit index hk, trapping ERR_INVALID if unmatched; returns like lower-case-arms.
   (def- lower-match-arms ((arms (list fe/MirMatchArm)) (sn str) (hk str) (idx i64) (rsn str)
-                          (env (map str str)) (st KtSt) (in-tail bool)
-                          (has-prev bool) (all-ended bool)) -> (res/Result (pair KtSt bool) (pair i64 str))
-    (if (null arms)
-      (let* ((rt (ktst-rt st)) (st1 (if has-prev (open-arm st t "" 0) st))
-             (st2 (emit-line st1 (cat "throw " rt ".AlienTrap(-1)")))
-             (st3 (if has-prev (emit-line (indent-1 st2) "}") st2)))
-        (res/Ok (cons st3 all-ended)))
-      (let ((arm (car arms)))
-        (if (fx< (fe/mirmatcharm-type-idx arm) 0)
-          (let* ((bvs (fe/mirmatcharm-bind-vars arm)) (wild (or (null bvs) (equal (car bvs) "_")))
-                 (st1 (if has-prev (open-arm st t "" 0) st)) (al (if wild (cons st1 -1) (alloc-slot st1)))
-                 (st2 (car al)) (bsl (cdr al))
-                 (bsn (if wild "" (slot-name st2 bsl))) (st3 (if wild st2 (emit-line st2 (cat bsn " = " sn))))
-                 (env1 (if wild env (map-put env (car bvs) bsn))))
-            (match (lower-expr (fe/mirmatcharm-body arm) env1 st3 in-tail) ((KtErr c m) (res/Err (cons c m)))
-              ((KtOk st4 bex bsl2 bend)
-               (let* ((st5 (store-result st4 bend bsl2 rsn bex)) (st6 (free-slot st5 bsl))
-                      (st7 (if has-prev (emit-line (indent-1 st6) "}") st6)))
-                 (res/Ok (cons st7 (and all-ended bend)))))))
-          (let* ((st1 (open-arm st has-prev hk idx))
-                 (bp (bind-match-fields (fe/mirmatcharm-bind-vars arm) sn 0 env st1 nil)) (st2 (car bp))
-                 (env1 (car (cdr bp))) (bound (cdr (cdr bp))))
-            (match (lower-expr (fe/mirmatcharm-body arm) env1 st2 in-tail) ((KtErr c m) (res/Err (cons c m)))
-              ((KtOk st3 bex bsl2 bend)
-               (let* ((st4 (store-result st3 bend bsl2 rsn bex))
-                      (st5 (free-slots st4 bound)) (st6 (emit-line (indent-1 st5) "}")))
-                 (lower-match-arms (cdr arms) sn hk (fx+ idx 1) rsn env st6 in-tail t (and all-ended bend))))))))))
+                          (env (map str str)) (st KtSt) (in-tail bool) (all-ended bool)) -> KtRes
+    (let* ((none (null arms)) (last (or none (fx< (fe/mirmatcharm-type-idx (car arms)) 0))) (ind (ktst-indent st))
+           (chain (fx> idx 0)) (st1 (if last (if chain (open-arm st t "" 0) st) (open-arm st chain hk idx))))
+      (if none
+        (let ((st2 (emit-line st1 (cat "throw " (ktcx-rt (ktst-cx st)) ".AlienTrap(-1)"))))
+          (KtOk (if chain (push-line st2 ind "}" ind) st2) rsn (if all-ended (NEVER) 0)))
+        (let* ((bvs (fe/mirmatcharm-bind-vars (car arms)))
+               (bp (if last (bind-wildcard bvs sn env st1) (bind-match-fields bvs sn 0 env st1 nil))) (bound (cdr (cdr bp)))
+               (r (lower-expr (fe/mirmatcharm-body (car arms)) (car (cdr bp)) (car bp) in-tail)))
+          (match r
+            ((KtOk st2 ex kind)
+             (let* ((st3 (end-arm st2 ex kind rsn ind (if (or chain (not last)) "}" "") ind)) (ended (and all-ended (fx= kind (NEVER))))
+                    (st4 (if (null bound) st3 (ktst-with-free-slots st3 (rev-onto bound (ktst-free-slots st3))))))
+               (if last (KtOk st4 rsn (if ended (NEVER) 0))
+                 (lower-match-arms (cdr arms) sn hk (fx+ idx 1) rsn env st4 in-tail ended))))
+            (_ r))))))
   ;; Lower MEMatch: extract struct tag first (trapping non-struct), run metered tests, branch.
   (def- lower-match ((sc fe/MirExpr) (arms (list fe/MirMatchArm))
                      (env (map str str)) (st KtSt) (in-tail bool)) -> KtRes
-    (match (lower-expr sc env st nil) ((KtErr c m) (KtErr c m))
-      ((KtOk st1 scex scsl scend)
-       (if scend (KtOk st1 "" -1 t)
-         (let* ((al-s (alloc-slot (free-slot st1 scsl))) (st2 (car al-s)) (ssl (cdr al-s)) (sn (slot-name st2 ssl))
-                (st3 (emit-line st2 (cat sn " = " scex))) (al-r (alloc-slot st3)) (st4 (car al-r)) (rsl (cdr al-r))
-                (rsn (slot-name st4 rsl)) (tgp (decl-tag st4 sn)) (st5 (car tgp)) (tagn (cdr tgp))
-                (tested (and (not (null arms)) (fx>= (fe/mirmatcharm-type-idx (car arms)) 0)))
-                (hkp (decl-hk st5 tested)) (st6 (car hkp)) (hk (cdr hkp)) (st7 (emit-match-tests arms tagn hk 0 st6)))
-           (match (lower-match-arms arms sn hk 0 rsn env st7 in-tail nil t) ((res/Err ep) (KtErr (car ep) (cdr ep)))
-             ((res/Ok pr)
-              (let ((st8 (free-slot (car pr) ssl)))
-                (if (cdr pr) (KtOk (free-slot st8 rsl) "" -1 t) (KtOk st8 rsn rsl nil))))))))))
+    (let ((r (lower-to-slot sc env st)))
+      (match r
+        ((KtOk st1 sn sk)
+         (if (fx= sk (NEVER)) r
+           (let* ((al (alloc-slot st1 (ktst-free-slots st1))) (rsn (cdr al))
+                  (tgp (decl-temp (car al) "lv" "tg" "val " (cat (ktcx-rt (ktst-cx st1)) ".structTagOf(" sn ")") "" t))
+                  (tested (and (not (null arms)) (fx>= (fe/mirmatcharm-type-idx (car arms)) 0)))
+                  (hkp (decl-hk (car tgp) tested)) (st2 (car hkp)) (hk (cdr hkp))
+                  (pre (cat (ktst-indent st2) "if (" hk " < 0) { ctx.chargeWork(1L); if (" (cdr tgp) " == "))
+                  (st3 (ktst-with-stmts st2 (match-test-lines arms pre hk 0 (ktst-stmts st2))))
+                  (ra (lower-match-arms arms sn hk 0 rsn env st3 in-tail t)))
+             (match ra ((KtOk st4 _ kind) (join-arms (free-slot st4 1 sn) (fx= kind (NEVER)) rsn)) (_ ra)))))
+        (_ r))))
   ;; Lower a short-circuit MEAnd (neg "") or MEOr (neg "!") chain keeping the deciding AlienVal uncoerced.
   (def- lower-sc-loop ((es (list fe/MirExpr)) (env (map str str)) (st KtSt) (rsn str) (neg str)) -> KtRes
-    (let ((rt (ktst-rt st)))
-      (match (lower-expr (car es) env st nil) ((KtErr c m) (KtErr c m))
-        ((KtOk st1 ex sl ended)
-         (if ended (KtOk st1 "" -1 t)
-           (let ((st2 (emit-line (free-slot st1 sl) (cat rsn " = " ex))))
-             (if (null (cdr es)) (KtOk st2 rsn -1 nil)
-               (let ((st3 (indent+1 (emit-line st2 (cat "if (" neg rt ".isTruthy(" rsn ")) {")))))
-                 (match (lower-sc-loop (cdr es) env st3 rsn neg) ((KtErr c m) (KtErr c m))
-                   ((KtOk st4 _ _ _) (KtOk (emit-line (indent-1 st4) "}") rsn -1 nil)))))))))))
+    (let ((r (lower-expr (car es) env st nil)) (ind (ktst-indent st)))
+      (match r
+        ((KtOk st1 ex kind)
+         (if (fx= kind (NEVER)) r
+           (let ((st2 (end-arm st1 ex kind rsn ind "" ind)))
+             (if (null (cdr es)) (KtOk st2 rsn 0)
+               (let* ((st3 (open-block st2 (cat "if (" neg (ktcx-rt (ktst-cx st)) ".isTruthy(" rsn ")) {")))
+                      (r1 (lower-sc-loop (cdr es) env st3 rsn neg)))
+                 (match r1 ((KtOk st4 _ _) (KtOk (push-line st4 ind "}" ind) rsn 0)) (_ r1)))))))
+        (_ r))))
   ;; Lower MEAnd/MEOr; empty is the zero-operand runtime value suffix.
   (def- lower-sc ((es (list fe/MirExpr)) (env (map str str)) (st KtSt) (neg str) (empty str)) -> KtRes
-    (cond ((null es) (KtOk st (cat (ktst-rt st) empty) -1 nil))
+    (cond ((null es) (KtOk st (cat (ktcx-rt (ktst-cx st)) empty) 0))
       ((null (cdr es)) (lower-expr (car es) env st nil))
       (t
-       (let* ((al (alloc-slot st)) (st1 (car al)) (rsl (cdr al)) (rsn (slot-name st1 rsl)))
-         (match (lower-sc-loop es env st1 rsn neg) ((KtErr c m) (KtErr c m))
-           ((KtOk st2 _ _ ended) (if ended (KtOk (free-slot st2 rsl) "" -1 t) (KtOk st2 rsn rsl nil))))))))
+       (let* ((al (alloc-slot st (ktst-free-slots st))) (rsn (cdr al))
+              (r (lower-sc-loop es env (car al) rsn neg)))
+         (match r ((KtOk st1 _ kind) (join-arms st1 (fx= kind (NEVER)) rsn)) (_ r))))))
   ;; Lower MEProgn sequence where only the final expression inherits in-tail.
   (def- lower-progn ((es (list fe/MirExpr)) (env (map str str)) (st KtSt) (in-tail bool)) -> KtRes
-    (cond ((null es) (KtOk st (cat (ktst-rt st) ".AlienVal.NilVal") -1 nil))
+    (cond ((null es) (KtOk st (ktcx-nil-ex (ktst-cx st)) 0))
       ((null (cdr es)) (lower-expr (car es) env st in-tail))
       (t
-       (match (lower-expr (car es) env st nil) ((KtErr c m) (KtErr c m))
-         ((KtOk st1 _ sl ended) (if ended (KtOk st1 "" -1 t) (lower-progn (cdr es) env (free-slot st1 sl) in-tail)))))))
-  ;; Emit the runtime call for a binary operation whose operands are already lowered.
-  (def- finish-binop ((op str) (st KtSt) (a str) (asl i64) (b str) (bsl i64)) -> KtRes
-    (let* ((rt (ktst-rt st)) (st1 (free-slot (free-slot st asl) bsl))
-           (call (if (equal op "=") (cat rt ".AlienVal.BoolVal.of(" rt ".valEq(ctx, " a ", " b "))")
-                   (eu/rt-binop-call op "" rt a b))))
-      (if (fx= (len call) 0) (KtErr (p/AM-ERR-VERIFY) (cat "unknown binop: " op)) (emit-to-slot st1 call))))
+       (let ((r (lower-expr (car es) env st nil)))
+         (match r
+           ((KtOk st1 ex kind) (if (fx= kind (NEVER)) r (lower-progn (cdr es) env (free-slot st1 kind ex) in-tail)))
+           (_ r))))))
+  ;; Assign the runtime call text to a temp slot, or fail on an operation that has none.
+  (def- emit-call ((st KtSt) (fs (list str)) (call str) (kind str) (op str)) -> KtRes
+    (if (fx= (len call) 0) (KtErr (p/AM-ERR-VERIFY) (cat "unknown " kind ": " op)) (emit-to-slot st fs call)))
+  ;; Lower a binary operation evaluating operands left-to-right.
+  (def- lower-binop ((op str) (lhs fe/MirExpr) (rhs fe/MirExpr) (env (map str str)) (st KtSt)) -> KtRes
+    (let ((ra (lower-expr lhs env st nil)))
+      (match ra
+        ((KtOk st1 a ak)
+         (if (fx= ak (NEVER)) ra
+           (let ((rb (lower-expr rhs env st1 nil)))
+             (match rb
+               ((KtOk st2 b bk)
+                (if (fx= bk (NEVER)) (KtOk (free-slot st2 ak a) "" (NEVER))
+                  (let ((rt (ktcx-rt (ktst-cx st2))))
+                    (emit-call st2 (put-slot bk b (put-slot ak a (ktst-free-slots st2)))
+                               (if (equal op "=") (cat rt ".AlienVal.BoolVal.of(" rt ".valEq(ctx, " a ", " b "))")
+                                 (eu/rt-binop-call op "" rt a b)) "binop" op))))
+               (_ rb)))))
+        (_ ra))))
   ;; Lower MEStrOp evaluating operands left-to-right.
   (def- lower-strop ((op str) (args (list fe/MirExpr)) (env (map str str)) (st KtSt)) -> KtRes
-    (match (lower-args args env st nil nil) ((ArgsErr c m) (KtErr c m)) ((ArgsEnded st1) (KtOk st1 "" -1 t))
+    (match (lower-args args env st nil nil) ((ArgsStop r) r)
       ((ArgsOk st1 exs sls)
-       (let* ((rt (ktst-rt st1)) (st2 (free-slots st1 sls)) (call (eu/rt-strop-call op "" rt exs)))
-         (if (fx= (len call) 0) (KtErr (p/AM-ERR-VERIFY) (cat "unknown strop: " op)) (emit-to-slot st2 call))))))
+       (emit-call st1 (free-args sls (ktst-free-slots st1)) (eu/rt-strop-call op "" (ktcx-rt (ktst-cx st1)) (kt-rev exs)) "strop" op))))
   ;; Lower a large element list (> 63 items) incrementally into a Kotlin Array<AlienVal> with O(1) slots.
-  (def- fill-arr-incr ((es (list fe/MirExpr)) (an str) (i i64)
-                       (env (map str str)) (st KtSt)) -> (res/Result (pair KtSt bool) (pair i64 str))
-    (if (null es) (res/Ok (cons st nil))
-      (match (lower-expr (car es) env st nil) ((KtErr c m) (res/Err (cons c m)))
-        ((KtOk st1 ex sl ended)
-         (if ended (res/Ok (cons st1 t))
-           (let ((st2 (emit-line (free-slot st1 sl) (cat an "[" (str i) "] = " ex))))
-             (fill-arr-incr (cdr es) an (fx+ i 1) env st2)))))))
+  (def- fill-arr-incr ((es (list fe/MirExpr)) (an str) (i i64) (env (map str str)) (st KtSt)) -> KtRes
+    (if (null es) (KtOk st "" 0)
+      (let ((r (lower-expr (car es) env st nil)) (ind (ktst-indent st)))
+        (match r
+          ((KtOk st1 ex kind)
+           (if (fx= kind (NEVER)) r
+             (fill-arr-incr (cdr es) an (fx+ i 1) env (push-line (free-slot st1 kind ex) (cat ind an "[" (str i) "] = ") ex ind))))
+          (_ r)))))
+  ;; Assign a runtime constructor call on an array of args to a temp slot; more than 63 args fill a temporary array.
+  (def- lower-arr-call ((args (list fe/MirExpr)) (pfx str) (pre str) (env (map str str)) (st KtSt)) -> KtRes
+    (if (fx> (len args) 63)
+      (let* ((ap (decl-arr st pfx (len args))) (r (fill-arr-incr args (cdr ap) 0 env (car ap))))
+        (match r
+          ((KtOk st1 _ kind) (if (fx= kind (NEVER)) r (emit-to-slot st1 (ktst-free-slots st1) (cat pre (cdr ap) ")"))))
+          (_ r)))
+      (match (lower-args args env st nil nil) ((ArgsStop r) r)
+        ((ArgsOk st1 exs sls)
+         (emit-to-slot st1 (free-args sls (ktst-free-slots st1))
+                       (if (null exs) (cat pre "emptyArray())") (call-text (cat pre "arrayOf(") exs "))")))))))
   ;; AlienVal class tested by a type-predicate prim, or empty for other prims.
   (def- pred-class ((op str)) -> str
     (cond ((equal op "nilp") "NilVal") ((equal op "pairp") "PairVal") ((equal op "vecp") "VecVal")
       ((equal op "strp") "StrVal") ((equal op "intp") "IntVal") ((equal op "structp") "StructVal") (t "")))
   ;; Lower MEPrim operations including O(1)-slot incremental large vec literals.
   (def- lower-prim ((op str) (args (list fe/MirExpr)) (env (map str str)) (st KtSt)) -> KtRes
-    (let* ((rt (ktst-rt st)) (na (if (equal op "vec") (len args) 0)))
-      (if (fx> na 63)
-        (let* ((ap (decl-arr st "va" na)) (st1 (car ap)) (an (cdr ap)))
-          (match (fill-arr-incr args an 0 env st1) ((res/Err ep) (KtErr (car ep) (cdr ep)))
-            ((res/Ok pr) (if (cdr pr) (KtOk (car pr) "" -1 t) (emit-to-slot (car pr) (cat rt ".mkVec(ctx, " an ")"))))))
-        (match (lower-args args env st nil nil) ((ArgsErr c m) (KtErr c m)) ((ArgsEnded st1) (KtOk st1 "" -1 t))
+    (let ((rt (ktcx-rt (ktst-cx st))))
+      (if (equal op "vec") (lower-arr-call args "va" (cat rt ".mkVec(ctx, ") env st)
+        (match (lower-args args env st nil nil) ((ArgsStop r) r)
           ((ArgsOk st1 exs sls)
-           (let* ((st2 (free-slots st1 sls)) (pc (pred-class op))
-                  (call
-                   (cond
-                     ((equal op "vec")
-                      (if (null exs) (cat rt ".mkVec(ctx, emptyArray())")
-                        (cat rt ".mkVec(ctx, arrayOf(" (sx/join-strs exs ", " nil) "))")))
-                     ((not (equal pc "")) (cat rt ".AlienVal.BoolVal.of(" (car exs) " is " rt ".AlienVal." pc ")"))
-                     (t (eu/rt-prim-call op "" rt exs)))))
-             (if (fx= (len call) 0) (KtErr (p/AM-ERR-VERIFY) (cat "unknown prim: " op)) (emit-to-slot st2 call))))))))
+           (let* ((pc (pred-class op)) (xs (kt-rev exs)))
+             (emit-call st1 (free-args sls (ktst-free-slots st1))
+                        (if (equal pc "") (eu/rt-prim-call op "" rt xs)
+                          (cat rt ".AlienVal.BoolVal.of(" (car xs) " is " rt ".AlienVal." pc ")")) "prim" op)))))))
   ;; Lower MEMkStruct with O(1)-slot incremental builder when > 63 fields.
   (def- lower-mk-struct ((tidx i64) (cid i64) (args (list fe/MirExpr))
                          (env (map str str)) (st KtSt)) -> KtRes
-    (let* ((rt (ktst-rt st)) (tag (eu/native-struct-tag tidx cid)) (na (len args)))
-      (if (fx> na 63)
-        (let* ((ap (decl-arr st "sa" na)) (st1 (car ap)) (an (cdr ap)))
-          (match (fill-arr-incr args an 0 env st1) ((res/Err ep) (KtErr (car ep) (cdr ep)))
-            ((res/Ok pr)
-             (if (cdr pr) (KtOk (car pr) "" -1 t) (emit-to-slot (car pr) (cat rt ".mkStruct(ctx, " (str tag) "L, " an ")"))))))
-        (match (lower-args args env st nil nil) ((ArgsErr c m) (KtErr c m)) ((ArgsEnded st1) (KtOk st1 "" -1 t))
-          ((ArgsOk st1 exs sls)
-           (let* ((st2 (free-slots st1 sls))
-                  (arr (if (null exs) "emptyArray()" (cat "arrayOf(" (sx/join-strs exs ", " nil) ")"))))
-             (emit-to-slot st2 (cat rt ".mkStruct(ctx, " (str tag) "L, " arr ")"))))))))
-  ;; Lower MEMkVNode evaluating all 6 dynamic fields in exact MIR order.
-  (def- lower-mk-vnode ((kind i64) (key fe/MirExpr) (props fe/MirExpr) (binds fe/MirExpr)
-                        (ch fe/MirExpr) (style fe/MirExpr) (ex fe/MirExpr)
-                        (env (map str str)) (st KtSt)) -> KtRes
-    (match (lower-args (list key props binds ch style ex) env st nil nil) ((ArgsErr c m) (KtErr c m))
-      ((ArgsEnded st1) (KtOk st1 "" -1 t))
+    (lower-arr-call args "sa" (cat (ktcx-rt (ktst-cx st)) ".mkStruct(ctx, " (str (eu/native-struct-tag tidx cid)) "L, ") env st))
+  ;; Lower MEMkVNode evaluating its 6 dynamic fields in exact MIR order.
+  (def- lower-mk-vnode ((kind i64) (fields (list fe/MirExpr)) (env (map str str)) (st KtSt)) -> KtRes
+    (match (lower-args fields env st nil nil) ((ArgsStop r) r)
       ((ArgsOk st1 exs sls)
-       (let* ((rt (ktst-rt st1)) (st2 (free-slots st1 sls)))
-         (emit-to-slot st2
-                       (cat rt ".mkVNode(ctx, " rt ".AlienVal.IntVal(" (str kind) "L), "
-                            (sx/join-strs exs ", " nil) ")"))))))
+       (let ((rt (ktcx-rt (ktst-cx st1))))
+         (emit-to-slot st1 (free-args sls (ktst-free-slots st1))
+                       (call-text (cat rt ".mkVNode(ctx, " rt ".AlienVal.IntVal(" (str kind) "L), ") exs ")"))))))
   ;; Stage any self-tail argument reading another parameter to preserve parallel swap semantics.
   (def- stage-tail-args ((exs (list str)) (targets (list str)) (all-p (list str)) (st KtSt)
-                         (acc (list str)) (tmp-sls (list i64)))
-        -> (pair KtSt (pair (list str) (list i64)))
-    (if (or (null exs) (null targets)) (cons st (cons (reverse acc) tmp-sls))
-      (let ((av (car exs)) (pn (car targets)))
-        (if (and (not (equal av pn)) (nc/str-in-list? av all-p))
-          (let* ((al (alloc-slot st)) (st1 (car al)) (sl (cdr al)) (sn (slot-name st1 sl))
-                 (st2 (emit-line st1 (cat sn " = " av))))
-            (stage-tail-args (cdr exs) (cdr targets) all-p st2 (cons sn acc) (cons sl tmp-sls)))
-          (stage-tail-args (cdr exs) (cdr targets) all-p st (cons av acc) tmp-sls)))))
+                         (acc (list str)) (tmps (list str)))
+        -> (pair KtSt (pair (list str) (list str)))
+    (if (or (null exs) (null targets)) (cons st (cons (kt-rev acc) tmps))
+      (let ((av (car exs)))
+        (if (and (not (equal av (car targets))) (nc/str-in-list? av all-p))
+          (let ((al (assign-slot st (ktst-free-slots st) av)))
+            (stage-tail-args (cdr exs) (cdr targets) all-p (car al) (cons (cdr al) acc) (cons (cdr al) tmps)))
+          (stage-tail-args (cdr exs) (cdr targets) all-p st (cons av acc) tmps)))))
   ;; Emit parameter reassignments for a self-tail loop backedge, skipping no-op self-assigns.
   (def- rebind-tail-params ((exs (list str)) (targets (list str)) (st KtSt)) -> KtSt
     (if (or (null exs) (null targets)) st
-      (let ((st1 (if (equal (car targets) (car exs)) st (emit-line st (cat (car targets) " = " (car exs))))))
-        (rebind-tail-params (cdr exs) (cdr targets) st1))))
+      (let ((ind (ktst-indent st)))
+        (rebind-tail-params (cdr exs) (cdr targets)
+                            (if (equal (car targets) (car exs)) st (push-line st (cat ind (car targets) " = ") (car exs) ind))))))
   ;; Lower MECall: self-tail calls emit metered loop backedges; other calls target Kernel_<shard>.
-  (def- lower-call ((nm str) (fidx i64) (args (list fe/MirExpr)) (is-tail bool) (is-self bool)
-                    (env (map str str)) (st KtSt) (in-tail bool)) -> KtRes
-    (let ((_ (cons nm is-tail)))
-      (match (lower-args args env st nil nil) ((ArgsErr c m) (KtErr c m)) ((ArgsEnded st1) (KtOk st1 "" -1 t))
-        ((ArgsOk st1 exs sls)
-         (if (and in-tail is-self)
-           (let* ((pns (ktst-param-names st1)) (stg (stage-tail-args exs pns pns st1 nil nil))
-                  (st2 (emit-line (car stg) "ctx.chargeFuel(1L)")) (st3 (rebind-tail-params (car (cdr stg)) pns st2))
-                  (st4 (free-slots (free-slots st3 (cdr (cdr stg))) sls))
-                  (st5 (emit-line st4 (if (ktst-use-frame st4) "run { cont[0] = true; return null }" "continue"))))
-             (KtOk st5 "" -1 t))
-           (let* ((shard (fx/ fidx (KT-SHARD-FNS)))
-                  (callee (cat (ktst-app-name st1) "Kernel_" (str shard) ".fn_" (str fidx)))
-                  (cargs (if (null exs) "ctx" (cat "ctx, " (sx/join-strs exs ", " nil)))) (st2 (free-slots st1 sls)))
-             (emit-to-slot st2 (cat callee "(" cargs ")"))))))))
+  (def- lower-call ((fidx i64) (args (list fe/MirExpr)) (backedge bool) (env (map str str)) (st KtSt)) -> KtRes
+    (match (lower-args args env st nil nil) ((ArgsStop r) r)
+      ((ArgsOk st1 exs sls)
+       (let* ((cx (ktst-cx st1)) (pns (ktcx-param-names cx)))
+         (if backedge
+           (let* ((stg (stage-tail-args (kt-rev exs) pns pns st1 nil nil))
+                  (st2 (rebind-tail-params (car (cdr stg)) pns (emit-line (car stg) "ctx.chargeFuel(1L)"))))
+             (KtOk (emit-line (ktst-with-free-slots st2 (kt-append sls (rev-onto (cdr (cdr stg)) (ktst-free-slots st2))))
+                              (if (ktcx-use-frame cx) "run { cont[0] = true; return null }" "continue")) "" (NEVER)))
+           (emit-to-slot st1 (free-args sls (ktst-free-slots st1))
+                         (call-text (cat (entry-call-target (ktcx-app-name cx) fidx) (if (null exs) "(ctx" "(ctx, ")) exs ")")))))))
   ;; ---------------------------------------------------------------------------
   ;; Function lowering, kernel sharding, and chunked string-pool facade
   ;; ---------------------------------------------------------------------------
@@ -475,39 +505,34 @@
   (def- init-fn-env ((ps (list fe/MirParam)) (i i64) (use-frame bool)
                      (env (map str str)) (pns (list str)))
         -> (pair (map str str) (list str))
-    (if (null ps) (cons env (reverse pns))
+    (if (null ps) (cons env (kt-rev pns))
       (let ((pn (if use-frame (cat "f[" (str i) "]") (cat "p" (str i)))))
         (init-fn-env (cdr ps) (fx+ i 1) use-frame (map-put env (fe/mirparam-name (car ps)) pn) (cons pn pns)))))
-  ;; Build Kotlin parameter declarations for a MirFn signature.
-  (def- fn-sig-params ((pns (list str)) (rt str) (has-loop bool) (acc (list str))) -> str
-    (if (null pns) (sx/join-strs (reverse acc) ", " nil)
-      (let ((nm (if has-loop (cat (car pns) "_") (car pns))))
-        (fn-sig-params (cdr pns) rt has-loop (cons (cat nm ": " rt ".AlienVal") acc)))))
-  ;; Build p0..p{n-1} raw parameter names for a frame-mode MirFn signature.
-  (def- raw-param-names ((i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n) (reverse acc) (raw-param-names (fx+ i 1) n (cons (cat "p" (str i)) acc))))
-  ;; Emit parameter-to-frame copies f[i] = p{i} for frame-mode chunked functions.
-  (def- emit-frame-param-copies ((i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n) (reverse acc) (emit-frame-param-copies (fx+ i 1) n (cons (cat "      f[" (str i) "] = p" (str i)) acc))))
-  ;; Prepend mutable parameter copies when has-loop is true.
-  (def- emit-loop-param-vars ((pns (list str)) (rt str) (acc (list str))) -> (list str)
-    (if (null pns) (reverse acc)
-      (let ((pn (car pns)))
-        (emit-loop-param-vars (cdr pns) rt (cons (cat "      var " pn ": " rt ".AlienVal = " pn "_") acc)))))
-  ;; Prepend reusable temporary slot declarations s0..s{n-1}.
-  (def- emit-slot-decls ((i i64) (n i64) (rt str) (acc (list str))) -> (list str)
-    (if (fx>= i n) (reverse acc)
-      (emit-slot-decls (fx+ i 1) n rt
-                       (cons (cat "      var s" (str i) ": " rt ".AlienVal = " rt ".AlienVal.NilVal") acc))))
+  ;; Put `a <k> b` for each index k < i in front of tl, or `a <k> b <k> c` unless c is nil.
+  (def- index-items ((i i64) (a str) (b str) (c (? str)) (tl (list str))) -> (list str)
+    (if (fx<= i 0) tl
+      (let ((k (str (fx- i 1))))
+        (index-items (fx- i 1) a b c (cons a (cons k (cons b (if (null c) tl (cons k (cons c tl))))))))))
+  ;; Put the opening lines of the Kotlin method of f in front of tl; sfx ends each parameter name.
+  (def- fn-head ((f fe/MirFn) (cx KtCx) (pre str) (sfx str) (tl (list str))) -> (list str)
+    (let ((rt (ktcx-rt cx)))
+      (cons (cat pre "  internal fun fn_" (str (fe/mirfn-fn-idx f)) "(ctx: " rt ".ExecCtx")
+        (index-items (ktcx-param-cnt cx) ", p" (cat sfx ": " rt ".AlienVal") nil
+          (cons (cat "): " rt ".AlienVal {\n    ctx.enterFn()\n    try {") tl)))))
+  ;; Closing lines of every Kotlin kernel method, and the blank line after it.
+  (def- FN-TAIL () -> str "\n    } finally {\n      ctx.leaveFn()\n    }\n  }\n\n")
   ;; Return the first non-space byte index in s at or after i (n when the rest is blank).
   (def- lead-idx ((s str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (not (fx= (byte s i) 32))) i (lead-idx s (fx+ i 1) n)))
   ;; Classify a generated line without copying it: 1 close, 2 close-and-open, 3 open, 0 other.
   (def- line-kind ((s str)) -> i64
-    (let* ((n (len s)) (i (lead-idx s 0 n)))
-      (cond ((fx>= i n) 0) ((and (fx= (byte s i) 125) (fx= (fx+ i 1) n)) 1)
-        ((not (and (fx>= (fx- n i) 2) (fx= (byte s (fx- n 2)) 32) (fx= (byte s (fx- n 1)) 123))) 0)
-        ((fx= (byte s i) 125) 2) (t 3))))
+    (let* ((n (len s)) (z (if (fx> n 0) (byte s (fx- n 1)) 0)))
+      (cond ((fx= z 125) (if (fx= (lead-idx s 0 n) (fx- n 1)) 1 0))
+        ((not (and (fx= z 123) (fx>= n 2) (fx= (byte s (fx- n 2)) 32))) 0)
+        (t (let ((i (lead-idx s 0 n))) (cond ((fx= i (fx- n 1)) 0) ((fx= (byte s i) 125) 2) (t 3)))))))
+  ;; Put lines, given last first, in front of tl with a line break before each.
+  (def- lines-onto ((lines (list str)) (tl (list str))) -> (list str)
+    (if (null lines) tl (lines-onto (cdr lines) (cons "\n" (cons (car lines) tl)))))
   ;; True iff a generated line is an else or else-if opening header.
   (def- else-open? ((s str)) -> bool
     (and (fx= (line-kind s) 3) (string-eq-at s (lead-idx s 0 (len s)) "else")))
@@ -516,9 +541,9 @@
   ;; Extract lines inside a single '{ ... }' branch until matching depth-0 '}' or '} else {'.
   (def- take-branch ((xs (list str)) (depth i64) (acc (list str)))
         -> (pair (list str) (pair str (list str)))
-    (if (null xs) (cons (reverse acc) (cons "" nil))
+    (if (null xs) (cons (kt-rev acc) (cons "" nil))
       (let* ((l (car xs)) (k (line-kind l)))
-        (cond ((and (fx= depth 0) (or (fx= k 1) (fx= k 2))) (cons (reverse acc) (cons l (cdr xs))))
+        (cond ((and (fx= depth 0) (or (fx= k 1) (fx= k 2))) (cons (kt-rev acc) (cons l (cdr xs))))
           ((fx= k 1) (take-branch (cdr xs) (fx- depth 1) (cons l acc)))
           ((fx= k 3) (take-branch (cdr xs) (fx+ depth 1) (cons l acc)))
           (t (take-branch (cdr xs) depth (cons l acc)))))))
@@ -548,22 +573,22 @@
         ((fx= (line-kind close-l) 2) (collect-if-arms close-l rest fidx app-name rt has-loop nid1 hlps1 acc1))
         ((and (not (null rest)) (else-open? (car rest)))
          (collect-if-arms (car rest) (cdr rest) fidx app-name rt has-loop nid1 hlps1 acc1))
-        (t (cons (reverse acc1) (cons rest (cons hlps1 nid1)))))))
+        (t (cons (kt-rev acc1) (cons rest (cons hlps1 nid1)))))))
   ;; Take the leading batch of IfArms fitting within KT-MAX-IF-ARMS and KT-CHUNK-WEIGHT (at least 1).
   (def- take-arm-batch ((arms (list IfArm)) (n i64) (wt i64) (acc (list IfArm)))
         -> (pair (list IfArm) (list IfArm))
-    (if (null arms) (cons (reverse acc) nil)
+    (if (null arms) (cons (kt-rev acc) nil)
       (let* ((a (car arms)) (awt (ifarm-wt a)))
         (if (and (fx> n 0) (or (fx>= n (KT-MAX-IF-ARMS)) (fx> (fx+ wt awt) (KT-CHUNK-WEIGHT))))
-          (cons (reverse acc) arms) (take-arm-batch (cdr arms) (fx+ n 1) (fx+ wt awt) (cons a acc))))))
+          (cons (kt-rev acc) arms) (take-arm-batch (cdr arms) (fx+ n 1) (fx+ wt awt) (cons a acc))))))
   ;; Render a bounded batch of IfArms back into Kotlin if / else-if / else lines.
   (def- render-arms-batch ((arms (list IfArm)) (first? bool) (acc (list str))) -> (list str)
-    (if (null arms) (reverse (cons "        }" acc))
+    (if (null arms) (kt-rev (cons "        }" acc))
       (let* ((a (car arms)) (ch (ifarm-cond-hdr a)) (bd (ifarm-body a)))
         (if (and first? (equal ch "")) bd
           (let* ((hline (cond (first? (cat "        " ch))
                           ((equal ch "") "        } else {") (t (cat "        } else " ch))))
-                 (acc1 (append (reverse bd) (cons hline acc))))
+                 (acc1 (rev-onto bd (cons hline acc))))
             (render-arms-batch (cdr arms) nil acc1))))))
   ;; Format the qualified call line to chunk helper cid in its bounded helper shard object (no lambda).
   (def- chunk-helper-call ((app-name str) (fidx i64) (cid i64) (ind str)) -> str
@@ -576,16 +601,16 @@
     (let* ((sp (take-arm-batch arms 0 0 nil)) (head-arms (car sp)) (tail-arms (cdr sp)))
       (if (null tail-arms) (make-chunkres (render-arms-batch head-arms t nil) hlps nid)
         (let* ((tcr (emit-split-if-arms tail-arms fidx app-name rt has-loop nid hlps)) (cid (chunkres-next-id tcr))
-               (h (emit-chunk-helper fidx cid rt (chunkres-lines tcr)))
+               (h (emit-chunk-helper fidx cid rt (kt-rev (chunkres-lines tcr))))
                (c1 (chunk-helper-call app-name fidx cid "          "))
                (ebody (if has-loop (list c1 "          if (cont[0]) return null") (list c1)))
-               (all-arms (append head-arms (list (make-ifarm "" ebody 3)))))
+               (all-arms (kt-append head-arms (list (make-ifarm "" ebody 3)))))
           (make-chunkres (render-arms-batch all-arms t nil) (cons h (chunkres-helpers tcr)) (fx+ cid 1))))))
   ;; Split a block's lines into bounded atomic top-level units (single statements or split if-chains).
   (def- split-units ((xs (list str)) (fidx i64) (app-name str) (rt str) (has-loop bool)
                      (nid i64) (hlps (list str)) (acc (list (list str))))
         -> (pair (list (list str)) (pair (list str) i64))
-    (if (null xs) (cons (reverse acc) (cons hlps nid))
+    (if (null xs) (cons (kt-rev acc) (cons hlps nid))
       (let ((l (car xs)))
         (if (fx= (line-kind l) 3)
           (let* ((ch (collect-if-arms l (cdr xs) fidx app-name rt has-loop nid hlps nil)) (arms (car ch))
@@ -594,30 +619,31 @@
             (split-units rest fidx app-name rt has-loop (chunkres-next-id icr) (chunkres-helpers icr)
                          (cons (chunkres-lines icr) acc)))
           (split-units (cdr xs) fidx app-name rt has-loop nid hlps (cons (list l) acc))))))
-  ;; Emit one internal outlined chunk helper method for a bounded group of frame-mode lines.
-  (def- emit-chunk-helper ((fidx i64) (cid i64) (rt str) (glines (list str))) -> str
-    (let ((hdr (cat "  @kotlin.Suppress(\"UNREACHABLE_CODE\")\n"
-                    "  internal fun fn_" (str fidx) "_c" (str cid) "(ctx: " rt ".ExecCtx, "
-                    "f: Array<" rt ".AlienVal>, av: Array<Array<" rt ".AlienVal>?>, "
-                    "lv: LongArray, iv: IntArray, cont: BooleanArray): " rt ".AlienVal? {")))
-      (sx/join-strs (append (list hdr) (append glines (list "    return null" "  }" ""))) "\n" nil)))
+  ;; Emit one internal outlined chunk helper method for a bounded group of frame-mode lines, given last first.
+  (def- emit-chunk-helper ((fidx i64) (cid i64) (rt str) (rlines (list str))) -> str
+    (kt-concat
+      (cons (cat "  @kotlin.Suppress(\"UNREACHABLE_CODE\")\n"
+                 "  internal fun fn_" (str fidx) "_c" (str cid) "(ctx: " rt ".ExecCtx, "
+                 "f: Array<" rt ".AlienVal>, av: Array<Array<" rt ".AlienVal>?>, "
+                 "lv: LongArray, iv: IntArray, cont: BooleanArray): " rt ".AlienVal? {")
+            (lines-onto rlines (list "\n    return null\n  }\n")))))
   ;; Flush one packed chunk group into a helper plus its call lines.
   (def- flush-chunk ((fidx i64) (app-name str) (rt str) (has-loop bool) (cur (list str))
                      (calls (list str)) (hlps (list str)) (nid i64)) -> (pair (list str) (list str))
-    (let* ((h (emit-chunk-helper fidx nid rt (reverse cur))) (c1 (chunk-helper-call app-name fidx nid "        ")))
+    (let* ((h (emit-chunk-helper fidx nid rt cur)) (c1 (chunk-helper-call app-name fidx nid "        ")))
       (cons (if has-loop (cons "        if (cont[0]) return null" (cons c1 calls)) (cons c1 calls)) (cons h hlps))))
   ;; Pack atomic units into bytecode-weighted chunk groups (never emits continue inside helpers).
   (def- pack-units ((us (list (list str))) (fidx i64) (app-name str) (rt str) (has-loop bool)
                     (cur (list str)) (cur-wt i64) (calls (list str)) (hlps (list str)) (nid i64)) -> ChunkRes
     (if (null us)
-      (if (null cur) (make-chunkres (reverse calls) hlps nid)
+      (if (null cur) (make-chunkres (kt-rev calls) hlps nid)
         (let ((fl (flush-chunk fidx app-name rt has-loop cur calls hlps nid)))
-          (make-chunkres (reverse (car fl)) (cdr fl) (fx+ nid 1))))
+          (make-chunkres (kt-rev (car fl)) (cdr fl) (fx+ nid 1))))
       (let* ((u (car us)) (uwt (kt-lines-weight u 0)))
         (if (and (fx> cur-wt 0) (fx> (fx+ cur-wt uwt) (KT-CHUNK-WEIGHT)))
           (let ((fl (flush-chunk fidx app-name rt has-loop cur calls hlps nid)))
             (pack-units us fidx app-name rt has-loop nil 0 (car fl) (cdr fl) (fx+ nid 1)))
-          (pack-units (cdr us) fidx app-name rt has-loop (append (reverse u) cur) (fx+ cur-wt uwt) calls hlps nid)))))
+          (pack-units (cdr us) fidx app-name rt has-loop (rev-onto u cur) (fx+ cur-wt uwt) calls hlps nid)))))
   ;; Recursively outline any block exceeding KT-CHUNK-WEIGHT into bounded JVM chunk helpers.
   (def- chunk-block ((lines (list str)) (fidx i64) (app-name str) (rt str) (has-loop bool)
                      (nid i64) (hlps (list str))) -> ChunkRes
@@ -626,162 +652,146 @@
            (cr (pack-units us fidx app-name rt has-loop nil 0 nil hlps1 nid1)))
       (if (fx> (kt-lines-weight (chunkres-lines cr) 0) (KT-CHUNK-WEIGHT))
         (chunk-block (chunkres-lines cr) fidx app-name rt has-loop (chunkres-next-id cr) (chunkres-helpers cr)) cr)))
-  ;; Emit sharded <AppName>Kernel_c<fidx>_<part>.kt files (<= 20 helpers/class to bound JVM CP).
-  (def- emit-helper-files ((hlps (list str)) (fidx i64) (part i64) (app-name str) (pkg str)
-                           (acc (list KotlinFile))) -> (list KotlinFile)
-    (if (null hlps) (reverse acc)
-      (let* ((sp (eu/take-strs hlps (KT-HELPERS-PER-OBJ) nil)) (obj-nm (cat app-name "Kernel_c" (str fidx) "_" (str part)))
-             (src (cat "package " pkg "\n\ninternal object " obj-nm " {\n" (sx/join-strs (car sp) "\n" nil) "}\n")))
-        (emit-helper-files (cdr sp) fidx (fx+ part 1) app-name pkg
-                           (cons (make-kotlinfile (cat obj-nm ".kt") src) acc)))))
-  ;; Rewrite top-level helper cont checks directly inside root while(true) into loop continues.
-  (def- rewrite-root-cont ((xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc)
-      (let* ((l (car xs))
-             (out (if (equal l "        if (cont[0]) return null") "        if (cont[0]) { cont[0] = false; continue }"
-                    l)))
-        (rewrite-root-cont (cdr xs) (cons out acc)))))
+  ;; Push sharded <AppName>Kernel_c<fidx>_<part>.kt files (<= 20 helpers/class to bound JVM CP) onto acc.
+  (def- emit-helper-files ((hlps (list str)) (fidx i64) (part i64) (cx KtCx) (acc (list KotlinFile))) -> (list KotlinFile)
+    (if (null hlps) acc
+      (let* ((sp (eu/take-strs hlps (KT-HELPERS-PER-OBJ) nil))
+             (obj-nm (cat (ktcx-app-name cx) "Kernel_c" (str fidx) "_" (str part)))
+             (src (cat "package " (ktcx-pkg cx) "\n\ninternal object " obj-nm " {\n" (sx/join-strs (car sp) "\n" nil) "}\n")))
+        (emit-helper-files (cdr sp) fidx (fx+ part 1) cx (cons (make-kotlinfile (cat obj-nm ".kt") src) acc)))))
+  ;; Put the root lines xs of a chunked method on acc, last on top. Directly inside a root while(true), has-loop, the
+  ;; helper cont checks become loop continues.
+  (def- root-lines ((xs (list str)) (has-loop bool) (acc (list str))) -> (list str)
+    (if (null xs) acc
+      (root-lines (cdr xs) has-loop
+        (cons (if (and has-loop (equal (car xs) "        if (cont[0]) return null"))
+                "        if (cont[0]) { cont[0] = false; continue }" (car xs)) acc))))
+  ;; Put the text of statements ss, given last first, in front of tl in source order, one string per line.
+  (def- stmt-lines ((ss (list (pair str str))) (tl (list str))) -> (list str)
+    (if (null ss) tl (stmt-lines (cdr ss) (cons (cat (car (car ss)) (cdr (car ss))) tl))))
+  ;; Put both parts of statements ss, given last first, in front of tl in source order.
+  (def- stmts-onto ((ss (list (pair str str))) (tl (list str))) -> (list str)
+    (if (null ss) tl (stmts-onto (cdr ss) (cons (car (car ss)) (cons (cdr (car ss)) tl)))))
+  ;; Sum kt-line-weight over statements whose head starts with a line break.
+  (def- stmts-weight ((ss (list (pair str str))) (acc i64)) -> i64
+    (if (null ss) acc
+      (stmts-weight (cdr ss) (fx+ acc (fx+ 1 (fx/ (fx- (fx+ (len (car (car ss))) (len (cdr (car ss)))) 1) 80))))))
+  ;; Lower the body and return statement of f at base indentation ind; cx0 supplies the names.
+  (def- lower-fn ((f fe/MirFn) (cx0 KtCx) (use-frame bool) (ind str) (pool KtStrPool))
+        -> (res/Result KtSt (pair i64 str))
+    (let* ((ps (fe/mirfn-params f)) (ep (init-fn-env ps 0 use-frame (map) nil))
+           (cx (make-ktcx (ktcx-app-name cx0) (ktcx-rt cx0) (ktcx-nil-ex cx0) (ktcx-pkg cx0) (cdr ep) (len ps) use-frame))
+           (r (lower-expr (fe/mirfn-body f) (car ep) (make-ktst cx nil ind 0 nil 0 pool) t)))
+      (match r ((KtErr c m) (res/Err (cons c (cat (fe/mirfn-name f) ": " m))))
+        ((KtOk st rex sl) (res/Ok (if (fx= sl (NEVER)) st (push-line st (cat ind "return ") rex ind)))))))
   ;; Lower one oversized MirFn in heap-backed frame mode with CP-sharded JVM chunk helper objects.
-  (def- emit-kt-fn-chunked ((f fe/MirFn) (app-name str) (pkg str) (pool KtStrPool))
+  (def- emit-kt-fn-chunked ((f fe/MirFn) (cx0 KtCx) (has-loop bool) (pool KtStrPool) (acc (list str)) (xfiles (list KotlinFile)))
         -> (res/Result FnEmit (pair i64 str))
-    (let* ((rt (cat app-name "Runtime")) (fidx (fe/mirfn-fn-idx f)) (ps (fe/mirfn-params f)) (pcnt (len ps))
-           (ep (init-fn-env ps 0 t (map) nil)) (env (car ep))
-           (pns (cdr ep)) (has-loop (expr-has-self-tail? (fe/mirfn-body f)))
-           (st0 (make-ktst app-name rt fidx pns pcnt t nil "    " 0 nil 0 pool)))
-      (match (lower-expr (fe/mirfn-body f) env st0 t) ((KtErr c m) (res/Err (cons c (cat (fe/mirfn-name f) ": " m))))
-        ((KtOk st1 rex _ ended)
-         (let* ((st2 (if ended st1 (emit-line st1 (cat "return " rex)))) (body-lines (reverse (ktst-stmts st2)))
-                (cr (chunk-block body-lines fidx app-name rt has-loop 0 nil))
-                (root-lines (if has-loop (rewrite-root-cont (chunkres-lines cr) nil) (chunkres-lines cr)))
-                (raw-pns (raw-param-names 0 pcnt nil))
-                (pdecl (fn-sig-params raw-pns rt nil (list (cat "ctx: " rt ".ExecCtx"))))
-                (fsize (fx+ pcnt (ktst-next-slot st2))) (lsize (if (fx> (ktst-next-lbl st2) 0) (ktst-next-lbl st2) 1))
-                (hdr (list "  @kotlin.Suppress(\"UNREACHABLE_CODE\")"
-                           (cat "  internal fun fn_" (str fidx) "(" pdecl "): " rt ".AlienVal {") "    ctx.enterFn()"
-                           "    try {"
-                           (cat "      val f = Array<" rt ".AlienVal>(" (str fsize) ") { " rt ".AlienVal.NilVal }")))
-                (pcopies (emit-frame-param-copies 0 pcnt nil))
-                (aux (list (cat "      val av = arrayOfNulls<Array<" rt ".AlienVal>?>(" (str lsize) ")")
-                           (cat "      val lv = LongArray(" (str lsize) ")")
-                           (cat "      val iv = IntArray(" (str lsize) ")") "      val cont = BooleanArray(1)"))
-                (lopen (if has-loop (list "      while (true) {") nil)) (lclose (if has-loop (list "      }") nil))
-                (tail (list (cat "      return " rt ".AlienVal.NilVal") "    } finally {" "      ctx.leaveFn()" "    }"
-                            "  }" ""))
-                (main-fn (sx/join-strs (append hdr (append pcopies (append aux (append lopen (append root-lines (append lclose tail)))))) "\n" nil))
-                (hfiles (emit-helper-files (reverse (chunkres-helpers cr)) fidx 0 app-name pkg nil)))
-           (res/Ok (make-fnemit main-fn hfiles (ktst-str-pool st2))))))))
-  ;; Lower one MirFn into a Kotlin method inside <AppName>Kernel_<shard> (chunking automatically if oversized).
-  (def- emit-kt-fn ((f fe/MirFn) (app-name str) (pkg str) (pool KtStrPool))
+    (match (lower-fn f cx0 t "    " pool) ((res/Err ep) (res/Err ep))
+      ((res/Ok st)
+       (let* ((cx (ktst-cx st)) (rt (ktcx-rt cx)) (fidx (fe/mirfn-fn-idx f)) (pcnt (ktcx-param-cnt cx)) (lbls (ktst-next-lbl st))
+              (cr (chunk-block (stmt-lines (ktst-stmts st) nil) fidx (ktcx-app-name cx) rt has-loop 0 nil))
+              (lsize (str (if (fx> lbls 0) lbls 1)))
+              (aux (cat "\n      val av = arrayOfNulls<Array<" rt ".AlienVal>?>(" lsize ")\n      val lv = LongArray(" lsize
+                        ")\n      val iv = IntArray(" lsize ")\n      val cont = BooleanArray(1)"
+                        (if has-loop "\n      while (true) {" "")))
+              (tail (list (if has-loop "\n      }" "") "\n      return " (ktcx-nil-ex cx) (FN-TAIL))))
+         (res/Ok
+           (make-fnemit
+             (join-groups
+               (fn-head f cx "  @kotlin.Suppress(\"UNREACHABLE_CODE\")\n" ""
+                 (cons (cat "\n      val f = Array<" rt ".AlienVal>(" (str (fx+ pcnt (ktst-next-slot st))) ") { " rt ".AlienVal.NilVal }")
+                   (index-items pcnt "\n      f[" "] = p" ""
+                     (cons aux (lines-onto (root-lines (chunkres-lines cr) has-loop nil) tail)))))
+               acc)
+             (emit-helper-files (kt-rev (chunkres-helpers cr)) fidx 0 cx xfiles) (ktst-str-pool st)))))))
+  ;; Lower one MirFn into a Kotlin method inside <AppName>Kernel_<shard> (chunking automatically if oversized), pushing its
+  ;; text onto acc and any helper files onto xfiles.
+  (def- emit-kt-fn ((f fe/MirFn) (cx0 KtCx) (pool KtStrPool) (acc (list str)) (xfiles (list KotlinFile)))
         -> (res/Result FnEmit (pair i64 str))
-    (let* ((rt (cat app-name "Runtime")) (ps (fe/mirfn-params f)) (ep (init-fn-env ps 0 nil (map) nil)) (env (car ep))
-           (pns (cdr ep)) (has-loop (expr-has-self-tail? (fe/mirfn-body f))) (base-ind (if has-loop "        " "      "))
-           (st0 (make-ktst app-name rt (fe/mirfn-fn-idx f) pns (len ps) nil nil base-ind 0 nil 0 pool)))
-      (match (lower-expr (fe/mirfn-body f) env st0 t) ((KtErr c m) (res/Err (cons c (cat (fe/mirfn-name f) ": " m))))
-        ((KtOk st1 rex _ ended)
-         (let* ((st2 (if ended st1 (emit-line st1 (cat "return " rex)))) (body-lines (reverse (ktst-stmts st2))))
-           (if (fx> (kt-lines-weight body-lines 0) (KT-MAX-METHOD-WEIGHT)) (emit-kt-fn-chunked f app-name pkg pool)
-             (let* ((pdecl (fn-sig-params pns rt has-loop (list (cat "ctx: " rt ".ExecCtx"))))
-                    (sig (cat "  internal fun fn_" (str (fe/mirfn-fn-idx f)) "(" pdecl "): " rt ".AlienVal {"))
-                    (pvars (if has-loop (emit-loop-param-vars pns rt nil) nil))
-                    (sdecls (emit-slot-decls 0 (ktst-next-slot st2) rt nil))
-                    (loop-open (if has-loop (list "      while (true) {") nil))
-                    (loop-close (if has-loop (list "      }") nil))
-                    (lines (append (list sig "    ctx.enterFn()" "    try {")
-                                   (append pvars
-                                           (append sdecls
-                                                   (append loop-open
-                                                           (append body-lines
-                                                                   (append loop-close
-                                                                           (list "    } finally {" "      ctx.leaveFn()" "    }" "  }" "")))))))))
-               (res/Ok (make-fnemit (sx/join-strs lines "\n" nil) nil (ktst-str-pool st2))))))))))
-  ;; Take up to n items from xs, returning (taken . rest).
-  (def- take-fns ((xs (list fe/MirFn)) (n i64) (acc (list fe/MirFn))) -> (pair (list fe/MirFn) (list fe/MirFn))
-    (if (or (null xs) (fx<= n 0)) (cons (reverse acc) xs) (take-fns (cdr xs) (fx- n 1) (cons (car xs) acc))))
-  ;; Emit all functions belonging to one shard object, collecting any overflow chunk-helper KotlinFiles.
-  (def- emit-shard-body ((fns (list fe/MirFn)) (app-name str) (pkg str)
-                         (pool KtStrPool) (acc (list str)) (xfiles (list KotlinFile)))
-        -> (res/Result FnEmit (pair i64 str))
-    (if (null fns) (res/Ok (make-fnemit (bytes-concat (reverse acc)) (reverse xfiles) pool))
-      (match (emit-kt-fn (car fns) app-name pkg pool) ((res/Err ep) (res/Err ep))
-        ((res/Ok fe0)
-         (emit-shard-body (cdr fns) app-name pkg (fnemit-str-pool fe0) (cons "\n" (cons (fnemit-body fe0) acc))
-                          (append (reverse (fnemit-extra-files fe0)) xfiles))))))
-  ;; Emit all <AppName>Kernel_<N>.kt shard files (<= 16 functions/class) and overflow helper shards.
-  (def- emit-kt-shards ((fns (list fe/MirFn)) (shard-idx i64) (app-name str) (pkg str)
-                        (pool KtStrPool) (acc (list KotlinFile)))
-        -> (res/Result (pair (list KotlinFile) (list (pair str i64))) (pair i64 str))
-    (if (null fns) (res/Ok (cons (reverse acc) (reverse (ktstrpool-items pool))))
-      (let ((chunk (take-fns fns (KT-SHARD-FNS) nil)))
-        (match (emit-shard-body (car chunk) app-name pkg pool nil nil) ((res/Err ep) (res/Err ep))
-          ((res/Ok fe0)
-           (let* ((fname (cat app-name "Kernel_" (str shard-idx) ".kt"))
-                  (src (cat "package " pkg "\n\ninternal object " app-name "Kernel_" (str shard-idx) " {\n"
-                            (fnemit-body fe0) "}\n"))
-                  (acc1 (append (reverse (fnemit-extra-files fe0)) (cons (make-kotlinfile fname src) acc))))
-             (emit-kt-shards (cdr chunk) (fx+ shard-idx 1) app-name pkg (fnemit-str-pool fe0) acc1)))))))
+    (let ((has-loop (expr-has-self-tail? (fe/mirfn-body f))))
+      (match (lower-fn f cx0 nil (if has-loop "\n        " "\n      ") pool) ((res/Err ep) (res/Err ep))
+        ((res/Ok st)
+         (if (fx> (stmts-weight (ktst-stmts st) 0) (KT-MAX-METHOD-WEIGHT))
+           ;; The second lowering interns the same strings in the same order, so it can start from the first one's pool.
+           (emit-kt-fn-chunked f cx0 has-loop (ktst-str-pool st) acc xfiles)
+           (let* ((cx (ktst-cx st)) (rt (ktcx-rt cx)) (tail (list (FN-TAIL)))
+                  (body (stmts-onto (ktst-stmts st) (if has-loop (cons "\n      }" tail) tail)))
+                  (decls (index-items (ktst-next-slot st) "\n      var s" (cat ": " rt ".AlienVal = " rt ".AlienVal.NilVal") nil
+                           (if has-loop (cons "\n      while (true) {" body) body)))
+                  (vars (if has-loop (index-items (ktcx-param-cnt cx) "\n      var p" (cat ": " rt ".AlienVal = p") "_" decls) decls)))
+             (res/Ok (make-fnemit (join-groups (fn-head f cx "" (if has-loop "_" "") vars) acc) xfiles (ktst-str-pool st)))))))))
+  ;; Emit all <AppName>Kernel_<N>.kt shard files (<= 16 functions/class) and overflow helper shards. acc and xfiles hold the
+  ;; texts of n methods and the helper files of the open shard idx, last first; the result pairs the files with the string pool.
+  (def- emit-kt-shards ((fns (list fe/MirFn)) (idx i64) (n i64) (cx KtCx) (pool KtStrPool) (acc (list str))
+                        (xfiles (list KotlinFile)) (files (list KotlinFile)))
+        -> (res/Result (pair (list KotlinFile) KtStrPool) (pair i64 str))
+    (cond
+      ((and (fx> n 0) (or (null fns) (fx= n (KT-SHARD-FNS))))
+       (let* ((obj (cat (ktcx-app-name cx) "Kernel_" (str idx)))
+              (src (join-file (cat "package " (ktcx-pkg cx) "\n\ninternal object " obj " {\n") (kt-rev acc) "}\n")))
+         (emit-kt-shards fns (fx+ idx 1) 0 cx pool nil nil (kt-append xfiles (cons (make-kotlinfile (cat obj ".kt") src) files)))))
+      ((null fns) (res/Ok (cons (kt-rev files) pool)))
+      (t
+       (match (emit-kt-fn (car fns) cx pool acc xfiles) ((res/Err ep) (res/Err ep))
+         ((res/Ok fe0)
+          (emit-kt-shards (cdr fns) idx (fx+ n 1) cx (fnemit-str-pool fe0) (fnemit-bodies fe0)
+                          (fnemit-extra-files fe0) files))))))
   ;; Emit Kotlin expression decoding arbitrary byte string via <= 8192-byte hex chunks.
   (def- emit-hex-chunks ((s str) (pos i64) (n i64) (rt str) (acc (list str))) -> str
     (if (fx>= pos n)
       (cond ((null acc) "ByteArray(0)") ((null (cdr acc)) (car acc))
-        (t (cat "run { val b = " rt ".ByteBuf(" (str n) "); " (sx/join-strs (reverse acc) "; " nil) "; b.toByteArray() }")))
+        (t (cat "run { val b = " rt ".ByteBuf(" (str n) "); " (sx/join-strs (kt-rev acc) "; " nil) "; b.toByteArray() }")))
       (let* ((rem (fx- n pos)) (step (if (fx> rem 8192) 8192 rem)) (hx (nc/bytes-to-hex-str (if (fx= step n) s (sub s pos (fx+ pos step)))))
              (item (if (and (fx= pos 0) (fx= step n)) (cat rt ".hexToBytes(\"" hx "\")")
                      (cat "b.bytes(" rt ".hexToBytes(\"" hx "\"))"))))
         (emit-hex-chunks s (fx+ pos step) n rt (cons item acc)))))
-  ;; Emit chunked string-pool initializer functions (<= 32 strings per helper to bound <clinit>).
-  (def- emit-str-chunks ((pool (list (pair str i64))) (chunk-idx i64) (rt str)
-                         (helpers (list str)) (calls (list str))) -> (pair (list str) (list str))
-    (if (null pool) (cons (reverse helpers) (reverse calls))
-      (let* ((sp (take-str-pairs pool 32 nil)) (body (emit-str-assigns (car sp) rt nil))
-             (fn-nm (cat "initStrChunk_" (str chunk-idx)))
-             (h (cat "  private fun " fn-nm "(arr: Array<" rt ".AlienBytes>) {\n" body "  }\n")))
-        (emit-str-chunks (cdr sp) (fx+ chunk-idx 1) rt (cons h helpers) (cons (cat "    " fn-nm "(arr)") calls)))))
+  ;; Push the chunked initializer functions of string-pool entries (<= 32 strings per helper to bound <clinit>) onto acc and
+  ;; their calls onto calls, both last first; i entries are done.
+  (def- push-str-chunks ((pool (list (pair str i64))) (i i64) (rt str) (acc (list str)) (calls (list str)))
+        -> (pair (list str) (list str))
+    (let* ((chunk (fx/ i 32)) (open (fx= (fx/ (fx+ i 31) 32) chunk)) (k (str chunk))
+           (acc1 (if (and (fx> i 0) (or open (null pool))) (cons "  }\n" acc) acc)))
+      (if (null pool) (cons acc1 calls)
+        (let* ((s (car (car pool)))
+               (acc2 (if open (cons (cat "  private fun initStrChunk_" k "(arr: Array<" rt ".AlienBytes>) {\n") acc1) acc1)))
+          (push-str-chunks (cdr pool) (fx+ i 1) rt
+            (cons (cat "    arr[" (str (cdr (car pool))) "] = " rt ".AlienBytes(" (emit-hex-chunks s 0 (len s) rt nil) ", false)\n") acc2)
+            (if open (cons (cat "    initStrChunk_" k "(arr)") calls) calls))))))
   ;; Take up to n string-pool pairs from xs.
   (def- take-str-pairs ((xs (list (pair str i64))) (n i64) (acc (list (pair str i64))))
         -> (pair (list (pair str i64)) (list (pair str i64)))
-    (if (or (null xs) (fx<= n 0)) (cons (reverse acc) xs) (take-str-pairs (cdr xs) (fx- n 1) (cons (car xs) acc))))
-  ;; Emit array assignment statements for one string-pool chunk.
-  (def- emit-str-assigns ((ps (list (pair str i64))) (rt str) (acc (list str))) -> str
-    (if (null ps) (bytes-concat (reverse acc))
-      (let* ((s (car (car ps))) (idx (cdr (car ps))) (dec (emit-hex-chunks s 0 (len s) rt nil))
-             (line (cat "    arr[" (str idx) "] = " rt ".AlienBytes(" dec ", false)\n")))
-        (emit-str-assigns (cdr ps) rt (cons line acc)))))
-  ;; Emit sharded string-pool helper objects (<AppName>Kernel_s<N>.kt) to stay well below JVM 65,535-slot CP cap.
+    (if (or (null xs) (fx<= n 0)) (cons (kt-rev acc) xs) (take-str-pairs (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Emit sharded string-pool helper objects (<AppName>Kernel_s<N>.kt) to stay well below JVM 65,535-slot CP cap, returning
+  ;; the files and their init calls, both last first.
   (def- emit-str-shards ((pool (list (pair str i64))) (sidx i64) (app-name str) (pkg str) (rt str)
                          (files (list KotlinFile)) (calls (list str)))
         -> (pair (list KotlinFile) (list str))
-    (if (null pool) (cons (reverse files) (reverse calls))
-      (let* ((sp (take-str-pairs pool (KT-STR-SHARD-SIZE) nil)) (sc (emit-str-chunks (car sp) 0 rt nil nil))
-             (helpers (bytes-concat (car sc))) (subcalls (sx/join-strs (cdr sc) "\n" nil))
-             (obj-nm (cat app-name "Kernel_s" (str sidx)))
-             (src (cat "package " pkg "\n\ninternal object " obj-nm " {\n" helpers
-                       "  internal fun initAll(arr: Array<" rt ".AlienBytes>) {\n" subcalls "\n  }\n}\n")))
-        (emit-str-shards (cdr sp) (fx+ sidx 1) app-name pkg rt (cons (make-kotlinfile (cat obj-nm ".kt") src) files)
+    (if (null pool) (cons files calls)
+      (let* ((sp (take-str-pairs pool (KT-STR-SHARD-SIZE) nil)) (obj-nm (cat app-name "Kernel_s" (str sidx)))
+             (sc (push-str-chunks (car sp) 0 rt (list (cat "package " pkg "\n\ninternal object " obj-nm " {\n")) nil))
+             (tail (cat "  internal fun initAll(arr: Array<" rt ".AlienBytes>) {\n" (sx/join-strs (kt-rev (cdr sc)) "\n" nil) "\n  }\n}\n")))
+        (emit-str-shards (cdr sp) (fx+ sidx 1) app-name pkg rt
+                         (cons (make-kotlinfile (cat obj-nm ".kt") (kt-concat (kt-rev (cons tail (car sc))))) files)
                          (cons (cat "    " obj-nm ".initAll(arr)") calls)))))
   ;; Format kernel shard call for entry function index.
   (def- entry-call-target ((app-name str) (fidx i64)) -> str
     (cat app-name "Kernel_" (str (fx/ fidx (KT-SHARD-FNS))) ".fn_" (str fidx)))
-  ;; Build O(1) string-to-index map from finalized pool list.
-  (def- pool-to-map ((pool (list (pair str i64))) (acc (map str i64))) -> (map str i64)
-    (if (null pool) acc (pool-to-map (cdr pool) (map-put acc (car (car pool)) (cdr (car pool))))))
   ;; True iff every string in pool is valid UTF-8 and fits in a single <= 8192-byte directStr arm.
   (def- pool-direct-ok? ((pool (list (pair str i64)))) -> bool
     (cond ((null pool) t)
       ((or (fx> (len (car (car pool))) 8192) (not (nc/utf8-valid? (car (car pool))))) nil)
       (t (pool-direct-ok? (cdr pool)))))
-  ;; Emit directStr `when (i)` arms using escaped Kotlin string literals (R8-inlined to constants).
-  (def- emit-direct-str-arms ((pool (list (pair str i64))) (acc (list str))) -> str
-    (if (null pool) (bytes-concat (reverse acc))
-      (let* ((s (car (car pool))) (idx (cdr (car pool))))
-        (emit-direct-str-arms (cdr pool) (cons (cat "    " (str idx) " -> " (nc/escape-kotlin-str s) "\n") acc)))))
+  ;; Push directStr `when (i)` arms using escaped Kotlin string literals (R8-inlined to constants) onto acc, last first.
+  (def- push-direct-str-arms ((pool (list (pair str i64))) (acc (list str))) -> (list str)
+    (if (null pool) acc
+      (push-direct-str-arms (cdr pool)
+        (cons (cat "    " (str (cdr (car pool))) " -> " (nc/escape-kotlin-str (car (car pool))) "\n") acc))))
   ;; Emit <AppName>Kernel.kt facade (with lazy getters + directStr when direct? is true so R8 strips Runtime).
   (def- emit-kt-kernel-facade ((m fe/MirMod) (app-name str) (pkg str)
                                (pool (list (pair str i64))) (direct? bool)) -> (list KotlinFile)
     (let* ((rt (cat app-name "Runtime")) (sharded (and (not direct?) (fx> (len pool) (KT-STR-SHARD-SIZE))))
            (ss (if sharded (emit-str-shards pool 0 app-name pkg rt nil nil) (cons nil nil)))
-           (sc (if sharded (cons nil nil) (emit-str-chunks pool 0 rt nil nil)))
-           (str-files (car ss))
-           (helpers (if sharded "" (bytes-concat (car sc)))) (calls (sx/join-strs (if sharded (cdr ss) (cdr sc)) "\n" nil))
            (desc (fe/mirmod-schema-desc m)) (desc-ex (emit-hex-chunks desc 0 (len desc) rt nil))
            (sh-hex (nc/u64-le-hex-str (fe/mirmod-schema-hash-bytes m)))
            (e-init (entry-call-target app-name (fe/mirmod-entry-init m)))
@@ -789,59 +799,63 @@
            (e-view (entry-call-target app-name (fe/mirmod-entry-view m))) (mig-idx (fe/mirmod-entry-migrate m))
            (row-idx (fe/mirmod-entry-render-row m)) (has-mig (not (fx= mig-idx (p/AM-BC-ENTRY-ABSENT))))
            (has-row (not (fx= row-idx (p/AM-BC-ENTRY-ABSENT))))
+           (val (cat rt ".AlienVal")) (tv (cat ": " val)) (tb (cat rt ".AlienBytes")) (cx (cat "(ctx: " rt ".ExecCtx"))
+           (cnt (str (len pool))) (mask (str (fe/mirmod-cap-mask m)))
            (mig-fn (if has-mig
-                     (cat "  public fun entryMigrate(ctx: " rt ".ExecCtx, amst: " rt ".AlienVal, oldHex: " rt ".AlienVal): " rt ".AlienVal =\n    "
+                     (cat "  public fun entryMigrate" cx ", amst" tv ", oldHex" tv ")" tv " =\n    "
                           (entry-call-target app-name mig-idx) "(ctx, amst, oldHex)\n")
                      ""))
            (row-fn (if has-row
-                     (cat "  public fun entryRenderRow(ctx: " rt ".ExecCtx, state: " rt ".AlienVal, listId: " rt ".AlienVal, rowIdx: " rt ".AlienVal): " rt ".AlienVal =\n    "
+                     (cat "  public fun entryRenderRow" cx ", state" tv ", listId" tv ", rowIdx" tv ")" tv " =\n    "
                           (entry-call-target app-name row-idx) "(ctx, state, listId, rowIdx)\n")
                      ""))
            (mig-cb (if has-mig "{ c, a, h -> entryMigrate(c, a, h) }" "null"))
            (row-cb (if has-row "{ c, s, l, r -> entryRenderRow(c, s, l, r) }" "null"))
-           (direct-fns
-             (if direct?
-               (cat "  internal fun directStr(i: Int): String = when (i) {\n"
-                    (emit-direct-str-arms pool nil) "    else -> \"\"\n  }\n")
-               ""))
            (desc-block
              (if direct?
                (cat "  @Volatile private var _schemaDesc: ByteArray? = null\n"
                     "  public val SCHEMA_DESC: ByteArray\n"
                     "    get() = _schemaDesc ?: synchronized(this) { _schemaDesc ?: " desc-ex ".also { _schemaDesc = it } }\n")
                (cat "  public val SCHEMA_DESC: ByteArray = " desc-ex "\n")))
+           (head (list (cat "package " pkg "\n\npublic object " app-name "Kernel {\n"
+                            "  public const val CAP_MASK: Long = " mask "L\n" desc-block
+                            "  public val SCHEMA_HASH: Long = 0x" sh-hex "uL.toLong()\n")))
+           (dir (if direct?
+                  (cons "    else -> \"\"\n  }\n"
+                        (push-direct-str-arms pool (cons "  internal fun directStr(i: Int): String = when (i) {\n" head)))
+                  head))
+           (sc (if sharded (cons dir (cdr ss)) (push-str-chunks pool 0 rt dir nil)))
+           (calls (sx/join-strs (kt-rev (cdr sc)) "\n" nil))
            (pool-block
              (if direct?
-               (cat "  @Volatile private var _strPool: Array<" rt ".AlienBytes>? = null\n"
-                    "  public val STR_POOL: Array<" rt ".AlienBytes>\n"
+               (cat "  @Volatile private var _strPool: Array<" tb ">? = null\n"
+                    "  public val STR_POOL: Array<" tb ">\n"
                     "    get() = _strPool ?: synchronized(this) {\n"
                     "      _strPool ?: run {\n"
-                    "        val empty = " rt ".AlienBytes(ByteArray(0), false)\n"
-                    "        val arr = Array(" (str (len pool)) ") { empty }\n" calls "\n        arr\n      }.also { _strPool = it }\n    }\n\n")
-               (cat "  public val STR_POOL: Array<" rt ".AlienBytes> = run {\n"
-                    "    val empty = " rt ".AlienBytes(ByteArray(0), false)\n"
-                    "    val arr = Array(" (str (len pool)) ") { empty }\n" calls "\n    arr\n  }\n\n")))
+                    "        val empty = " tb "(ByteArray(0), false)\n"
+                    "        val arr = Array(" cnt ") { empty }\n" calls "\n        arr\n      }.also { _strPool = it }\n    }\n\n")
+               (cat "  public val STR_POOL: Array<" tb "> = run {\n"
+                    "    val empty = " tb "(ByteArray(0), false)\n"
+                    "    val arr = Array(" cnt ") { empty }\n" calls "\n    arr\n  }\n\n")))
+           (upd-ty (cat "(" rt ".ExecCtx, " val ", " val ") -> " val))
            (def-upd-block
              (if direct?
-               (cat "  @Volatile private var _defaultUpdate: ((" rt ".ExecCtx, " rt ".AlienVal, " rt ".AlienVal) -> " rt ".AlienVal)? = null\n"
-                    "  internal val DEFAULT_UPDATE: (" rt ".ExecCtx, " rt ".AlienVal, " rt ".AlienVal) -> " rt ".AlienVal\n"
+               (cat "  @Volatile private var _defaultUpdate: (" upd-ty ")? = null\n"
+                    "  internal val DEFAULT_UPDATE: " upd-ty "\n"
                     "    get() = _defaultUpdate ?: synchronized(this) {\n"
-                    "      _defaultUpdate ?: ({ c: " rt ".ExecCtx, s: " rt ".AlienVal, e: " rt ".AlienVal -> entryUpdate(c, s, e) }).also { _defaultUpdate = it }\n    }\n")
-               (cat "  internal val DEFAULT_UPDATE: (" rt ".ExecCtx, " rt ".AlienVal, " rt ".AlienVal) -> " rt ".AlienVal = { c, s, e -> entryUpdate(c, s, e) }\n")))
-           (src
-            (cat "package " pkg "\n\npublic object " app-name "Kernel {\n"
-                 "  public const val CAP_MASK: Long = " (str (fe/mirmod-cap-mask m)) "L\n"
-                 desc-block
-                 "  public val SCHEMA_HASH: Long = 0x" sh-hex "uL.toLong()\n" direct-fns helpers pool-block
-                 "  public fun entryInit(ctx: " rt ".ExecCtx): " rt ".AlienVal =\n    " e-init "(ctx)\n"
-                 "  public fun entryUpdate(ctx: " rt ".ExecCtx, state: " rt ".AlienVal, ev: " rt ".AlienVal): " rt ".AlienVal =\n    " e-upd "(ctx, state, ev)\n"
-                 "  public fun entryView(ctx: " rt ".ExecCtx, state: " rt ".AlienVal): " rt ".AlienVal =\n    " e-view "(ctx, state)\n"
+                    "      _defaultUpdate ?: ({ c: " rt ".ExecCtx, s" tv ", e" tv " -> entryUpdate(c, s, e) }).also { _defaultUpdate = it }\n    }\n")
+               (cat "  internal val DEFAULT_UPDATE: " upd-ty " = { c, s, e -> entryUpdate(c, s, e) }\n")))
+           (tail
+            (cat pool-block
+                 "  public fun entryInit" cx ")" tv " =\n    " e-init "(ctx)\n"
+                 "  public fun entryUpdate" cx ", state" tv ", ev" tv ")" tv " =\n    " e-upd "(ctx, state, ev)\n"
+                 "  public fun entryView" cx ", state" tv ")" tv " =\n    " e-view "(ctx, state)\n"
                  mig-fn row-fn def-upd-block
                  "  public fun callbacks(): " rt ".KernelCallbacks = " rt ".KernelCallbacks(\n"
                  "    CAP_MASK, SCHEMA_DESC, SCHEMA_HASH, STR_POOL,\n"
                  "    { c -> entryInit(c) }, DEFAULT_UPDATE, { c, s -> entryView(c, s) },\n"
                  "    " mig-cb ", " row-cb "\n  )\n}\n")))
-      (append str-files (list (make-kotlinfile (cat app-name "Kernel.kt") src)))))
+      (kt-rev (cons (make-kotlinfile (cat app-name "Kernel.kt") (kt-concat (kt-rev (cons tail (car sc))))) (car ss)))))
   ;; ---------------------------------------------------------------------------
   ;; Typed Kotlin Models (<AppName>Models.kt) with wide-struct JVM 255-slot safety
   ;; ---------------------------------------------------------------------------
@@ -912,54 +926,53 @@
   ;; Allocate unique camelCase Kotlin property names for a struct/ctor field list in O(F).
   (def- alloc-field-names ((fs (list fe/MirField)) (used nc/NamePool) (acc (list (pair str fe/MirType))))
         -> (list (pair str fe/MirType))
-    (if (null fs) (reverse acc)
+    (if (null fs) (kt-rev acc)
       (let* ((f (car fs)) (pr (nc/alloc-unique-name-m (nc/to-camel-ident (fe/mirfield-name f)) used)))
         (alloc-field-names (cdr fs) (cdr pr) (cons (cons (car pr) (fe/mirfield-ty f)) acc)))))
   ;; Emit data-class property declarations for a <= 200-slot struct or ADT variant.
   (def- emit-dc-props ((fs (list (pair str fe/MirType))) (app-name str) (tnames (map i64 str))
                        (acc (list str))) -> str
-    (if (null fs) (sx/join-strs (reverse acc) ", " nil)
+    (if (null fs) (sx/join-strs (kt-rev acc) ", " nil)
       (let ((f (car fs)))
         (emit-dc-props (cdr fs) app-name tnames
                        (cons (cat "public val " (car f) ": " (kt-type-name (cdr f) app-name tnames)) acc)))))
   ;; Emit wide-struct (> 200 JVM slots) backing-array getters and Builder setters.
   (def- emit-wide-members ((fs (list (pair str fe/MirType))) (i i64) (app-name str) (tnames (map i64 str))
                            (getters (list str)) (setters (list str))) -> (pair str str)
-    (if (null fs) (cons (bytes-concat (reverse getters)) (bytes-concat (reverse setters)))
+    (if (null fs) (cons (kt-concat (kt-rev getters)) (kt-concat (kt-rev setters)))
       (let* ((fnm (car (car fs))) (ty (kt-type-name (cdr (car fs)) app-name tnames))
-             (g (cat "    @kotlin.Suppress(\"UNCHECKED_CAST\") public val " fnm ": " ty " get() = _alienRawFields[" (str i) "] as " ty "\n"))
-             (s (cat "      public fun set_" fnm "(v: " ty "): Builder { _alienBuf[" (str i) "] = v; _alienSetFlags[" (str i) "] = true; return this }\n")))
+             (k (str i)) (g (cat "    @kotlin.Suppress(\"UNCHECKED_CAST\") public val " fnm ": " ty " get() = _alienRawFields[" k "] as " ty "\n"))
+             (s (cat "      public fun set_" fnm "(v: " ty "): Builder { _alienBuf[" k "] = v; _alienSetFlags[" k "] = true; return this }\n")))
         (emit-wide-members (cdr fs) (fx+ i 1) app-name tnames (cons g getters) (cons s setters)))))
   ;; Emit one struct or ADT variant class (data object, data class, or wide backing-array class).
   (def- emit-product-class ((cname str) (super-clause str) (fs (list (pair str fe/MirType)))
                             (slots i64) (app-name str) (tnames (map i64 str))) -> str
-    (let ((n (len fs)))
-      (cond ((fx= n 0) (cat "  public data object " cname super-clause "\n"))
-        ((fx<= slots 200)
-         (cat "  public data class " cname "(" (emit-dc-props fs app-name tnames nil) ")" super-clause "\n"))
-        (t
-         (let ((wm (emit-wide-members fs 0 app-name tnames nil nil)))
-           (cat "  public class " cname " private constructor(private val _alienRawFields: kotlin.Array<kotlin.Any?>)" super-clause " {\n"
-                (car wm) "    public class Builder {\n"
-                "      private val _alienBuf: kotlin.Array<kotlin.Any?> = kotlin.arrayOfNulls(" (str n) ")\n"
-                "      private val _alienSetFlags: kotlin.BooleanArray = kotlin.BooleanArray(" (str n) ")\n" (cdr wm)
-                "      public fun build(): " cname " {\n"
-                "        for (i in 0 until " (str n) ") { if (!_alienSetFlags[i]) throw kotlin.IllegalStateException(\"unset field \" + i) }\n"
-                "        return " cname "(_alienBuf.copyOf())\n      }\n    }\n"
-                "    public override fun equals(other: kotlin.Any?): kotlin.Boolean = (other is " cname ") && _alienRawFields.contentEquals(other._alienRawFields)\n"
-                "    public override fun hashCode(): kotlin.Int = _alienRawFields.contentHashCode()\n"
-                "    public override fun toString(): kotlin.String = \"" cname "(fields=" (str n) ")\"\n  }\n"))))))
+    (cond ((null fs) (cat "  public data object " cname super-clause "\n"))
+      ((fx<= slots 200)
+       (let ((props (emit-dc-props fs app-name tnames nil))) (cat "  public data class " cname "(" props ")" super-clause "\n")))
+      (t
+       (let ((wm (emit-wide-members fs 0 app-name tnames nil nil)) (n (str (len fs))))
+         (cat "  public class " cname " private constructor(private val _alienRawFields: kotlin.Array<kotlin.Any?>)" super-clause " {\n"
+              (car wm) "    public class Builder {\n"
+              "      private val _alienBuf: kotlin.Array<kotlin.Any?> = kotlin.arrayOfNulls(" n ")\n"
+              "      private val _alienSetFlags: kotlin.BooleanArray = kotlin.BooleanArray(" n ")\n" (cdr wm)
+              "      public fun build(): " cname " {\n"
+              "        for (i in 0 until " n ") { if (!_alienSetFlags[i]) throw kotlin.IllegalStateException(\"unset field \" + i) }\n"
+              "        return " cname "(_alienBuf.copyOf())\n      }\n    }\n"
+              "    public override fun equals(other: kotlin.Any?): kotlin.Boolean = (other is " cname ") && _alienRawFields.contentEquals(other._alienRawFields)\n"
+              "    public override fun hashCode(): kotlin.Int = _alienRawFields.contentHashCode()\n"
+              "    public override fun toString(): kotlin.String = \"" cname "(fields=" n ")\"\n  }\n")))))
   ;; Emit field decode assignments for fromAlienVal (supports both data class and wide Builder).
   (def- emit-from-fields ((fs (list (pair str fe/MirType))) (i i64) (app-name str) (tnames (map i64 str))
                           (wide bool) (acc (list str))) -> (list str)
-    (if (null fs) (reverse acc)
+    (if (null fs) (kt-rev acc)
       (let* ((f (car fs)) (dec (kt-from-val-expr (cdr f) (cat "so.fields[" (str i) "]") app-name tnames))
              (line (if wide (cat "    b.set_" (car f) "(" dec ")") dec)))
         (emit-from-fields (cdr fs) (fx+ i 1) app-name tnames wide (cons line acc)))))
   ;; Emit field encode statements into Array<AlienVal> for toAlienVal.
   (def- emit-to-fields ((fs (list (pair str fe/MirType))) (i i64) (app-name str) (tnames (map i64 str))
                         (acc (list str))) -> str
-    (if (null fs) (bytes-concat (reverse acc))
+    (if (null fs) (kt-concat (kt-rev acc))
       (let* ((f (car fs)) (enc (kt-to-val-expr (cdr f) (cat "v." (car f)) app-name tnames)))
         (emit-to-fields (cdr fs) (fx+ i 1) app-name tnames (cons (cat "    arr[" (str i) "] = " enc "\n") acc)))))
   ;; Emit one struct MirTypeDef plus its fromAlienVal / toAlienVal codecs.
@@ -967,7 +980,8 @@
                             (kt-kw nc/NamePool)) -> str
     (let* ((rt (cat app-name "Runtime")) (raw-fs (fe/mirtypedef-fields td))
            (fs (alloc-field-names raw-fs kt-kw nil)) (n (len fs))
-           (slots (fields-jvm-slots raw-fs 0)) (wide (fx> slots 200)) (tag (eu/native-struct-tag (fe/mirtypedef-type-idx td) 0))
+           (slots (fields-jvm-slots raw-fs 0)) (wide (fx> slots 200)) (tag (str (eu/native-struct-tag (fe/mirtypedef-type-idx td) 0)))
+           (val (cat rt ".AlienVal")) (trap (cat "throw " rt ".AlienTrap(-10)\n")) (cnt (str n))
            (decl (emit-product-class tname "" fs slots app-name tnames))
            (from-body
             (cond ((fx= n 0) (cat "    return " tname "\n"))
@@ -975,74 +989,76 @@
                          (sx/join-strs (emit-from-fields fs 0 app-name tnames t nil) "\n" nil) "\n    return b.build()\n"))
               (t (cat "    return " tname "(" (sx/join-strs (emit-from-fields fs 0 app-name tnames nil nil) ", " nil) ")\n"))))
            (to-body
-            (if (fx= n 0) (cat "    return " rt ".mkStruct(ctx, " (str tag) "L, emptyArray())\n")
-              (cat "    val arr = Array<" rt ".AlienVal>(" (str n) ") { " rt ".AlienVal.NilVal }\n"
-                   (emit-to-fields fs 0 app-name tnames nil)
-                   "    return " rt ".mkStruct(ctx, " (str tag) "L, arr)\n"))))
-      (cat decl "  public fun fromAlienVal_" tname "(v: " rt ".AlienVal): " tname " {\n"
-           "    val so = (v as? " rt ".AlienVal.StructVal)?.s ?: throw " rt ".AlienTrap(-10)\n"
-           "    if (so.tag != " (str tag) "L || so.fields.size != " (str n) ") throw " rt ".AlienTrap(-10)\n"
-           from-body "  }\n" "  public fun toAlienVal_" tname "(ctx: " rt ".ExecCtx, v: " tname "): " rt ".AlienVal {\n"
+            (if (fx= n 0) (cat "    return " rt ".mkStruct(ctx, " tag "L, emptyArray())\n")
+              (cat "    val arr = Array<" val ">(" cnt ") { " val ".NilVal }\n" (emit-to-fields fs 0 app-name tnames nil)
+                   "    return " rt ".mkStruct(ctx, " tag "L, arr)\n"))))
+      (cat decl "  public fun fromAlienVal_" tname "(v: " val "): " tname " {\n"
+           "    val so = (v as? " val ".StructVal)?.s ?: " trap "    if (so.tag != " tag "L || so.fields.size != " cnt ") " trap
+           from-body "  }\n  public fun toAlienVal_" tname "(ctx: " rt ".ExecCtx, v: " tname "): " val " {\n"
            to-body "  }\n\n")))
   ;; Emit ADT variant classes, fromAlienVal arms, and toAlienVal arms in O(C + F).
   (def- emit-kt-adt-ctors ((cs (list fe/MirCtor)) (tidx i64) (tname str) (app-name str)
                            (tnames (map i64 str)) (kt-kw nc/NamePool) (used nc/NamePool)
                            (decls (list str)) (froms (list str)) (tos (list str))) -> (pair str (pair str str))
     (if (null cs)
-      (cons (bytes-concat (reverse decls)) (cons (bytes-concat (reverse froms)) (bytes-concat (reverse tos))))
-      (let* ((rt (cat app-name "Runtime")) (ct (car cs)) (cid (fe/mirctor-ctor-id ct))
+      (cons (kt-concat (kt-rev decls)) (cons (kt-concat (kt-rev froms)) (kt-concat (kt-rev tos))))
+      (let* ((rt (cat app-name "Runtime")) (ct (car cs)) (cid (fe/mirctor-ctor-id ct)) (k (str cid))
              (cpr (nc/alloc-unique-name-m (nc/to-pascal-ident (fe/mirctor-name ct)) used)) (cname (car cpr))
              (qname (cat tname "." cname)) (raw-fs (fe/mirctor-fields ct))
              (fs (alloc-field-names raw-fs kt-kw nil)) (n (len fs))
-             (slots (fields-jvm-slots raw-fs 0)) (wide (fx> slots 200)) (tag (eu/native-struct-tag tidx cid))
+             (cnt (str n)) (val (cat rt ".AlienVal")) (trap (cat "throw " rt ".AlienTrap(-10); "))
+             (slots (fields-jvm-slots raw-fs 0)) (wide (fx> slots 200)) (tag (str (eu/native-struct-tag tidx cid)))
              (d (emit-product-class cname (cat " : " tname) fs slots app-name tnames))
              (f-arm
               (cond
-                ((fx= n 0) (cat "      " (str cid) " -> { if (so.fields.size != 0) throw " rt ".AlienTrap(-10); " qname " }\n"))
-                (wide (cat "      " (str cid) " -> { if (so.fields.size != " (str n) ") throw " rt ".AlienTrap(-10); val b = " qname ".Builder();\n"
+                ((fx= n 0) (cat "      " k " -> { if (so.fields.size != 0) " trap qname " }\n"))
+                (wide (cat "      " k " -> { if (so.fields.size != " cnt ") " trap "val b = " qname ".Builder();\n"
                            (sx/join-strs (emit-from-fields fs 0 app-name tnames t nil) "\n" nil) "\n        b.build() }\n"))
-                (t (cat "      " (str cid) " -> { if (so.fields.size != " (str n) ") throw " rt ".AlienTrap(-10); " qname "("
+                (t (cat "      " k " -> { if (so.fields.size != " cnt ") " trap qname "("
                         (sx/join-strs (emit-from-fields fs 0 app-name tnames nil nil) ", " nil) ") }\n"))))
              (t-arm
-              (if (fx= n 0) (cat "      is " qname " -> " rt ".mkStruct(ctx, " (str tag) "L, emptyArray())\n")
-                (cat "      is " qname " -> {\n        val arr = Array<" rt ".AlienVal>(" (str n) ") { " rt ".AlienVal.NilVal }\n"
+              (if (fx= n 0) (cat "      is " qname " -> " rt ".mkStruct(ctx, " tag "L, emptyArray())\n")
+                (cat "      is " qname " -> {\n        val arr = Array<" val ">(" cnt ") { " val ".NilVal }\n"
                      (emit-to-fields fs 0 app-name tnames nil)
-                     "        " rt ".mkStruct(ctx, " (str tag) "L, arr)\n      }\n"))))
+                     "        " rt ".mkStruct(ctx, " tag "L, arr)\n      }\n"))))
         (emit-kt-adt-ctors (cdr cs) tidx tname app-name tnames kt-kw (cdr cpr)
                            (cons d decls) (cons f-arm froms) (cons t-arm tos)))))
   ;; Emit one ADT MirTypeDef as a Kotlin sealed interface plus codecs.
   (def- emit-kt-adt-def ((td fe/MirTypeDef) (tname str) (app-name str) (tnames (map i64 str))
                          (kt-kw nc/NamePool) (ctor-kw nc/NamePool)) -> str
-    (let* ((rt (cat app-name "Runtime")) (tidx (fe/mirtypedef-type-idx td))
+    (let* ((rt (cat app-name "Runtime")) (val (cat rt ".AlienVal")) (trap (cat "throw " rt ".AlienTrap(-10)\n"))
+           (tidx (fe/mirtypedef-type-idx td)) (tid (str (fx+ tidx 1)))
            (used0 (nc/namepool-add (list tname "Companion" "Builder") ctor-kw))
            (parts (emit-kt-adt-ctors (fe/mirtypedef-ctors td) tidx tname app-name tnames kt-kw used0 nil nil nil)))
       (cat "  public sealed interface " tname " {\n" (car parts) "  }\n"
-           "  public fun fromAlienVal_" tname "(v: " rt ".AlienVal): " tname " {\n"
-           "    val so = (v as? " rt ".AlienVal.StructVal)?.s ?: throw " rt ".AlienTrap(-10)\n"
-           "    if ((so.tag ushr 16) != " (str (fx+ tidx 1)) "L) throw " rt ".AlienTrap(-10)\n"
+           "  public fun fromAlienVal_" tname "(v: " val "): " tname " {\n"
+           "    val so = (v as? " val ".StructVal)?.s ?: " trap
+           "    if ((so.tag ushr 16) != " tid "L) " trap
            "    return when ((so.tag and 0xFFFFL).toInt()) {\n" (car (cdr parts))
-           "      else -> throw " rt ".AlienTrap(-10)\n    }\n  }\n"
-           "  public fun toAlienVal_" tname "(ctx: " rt ".ExecCtx, v: " tname "): " rt ".AlienVal = when (v) {\n"
+           "      else -> " trap "    }\n  }\n"
+           "  public fun toAlienVal_" tname "(ctx: " rt ".ExecCtx, v: " tname "): " val " = when (v) {\n"
            (cdr (cdr parts)) "  }\n\n")))
   ;; Emit all MirTypeDefs inside <AppName>Models in O(T + F + C).
   (def- emit-all-typedefs ((ts (list fe/MirTypeDef)) (app-name str) (tnames (map i64 str))
                            (kt-kw nc/NamePool) (ctor-kw nc/NamePool) (acc (list str))) -> str
-    (if (null ts) (bytes-concat (reverse acc))
+    (if (null ts) (kt-concat (kt-rev acc))
       (let* ((td (car ts)) (tn (lookup-tname tnames (fe/mirtypedef-type-idx td)))
              (code (if (fe/mirtypedef-is-adt td) (emit-kt-adt-def td tn app-name tnames kt-kw ctor-kw)
                      (emit-kt-struct-def td tn app-name tnames kt-kw))))
         (emit-all-typedefs (cdr ts) app-name tnames kt-kw ctor-kw (cons code acc)))))
+  ;; Put each of names, prefixed with pfx, on acc.
+  (def- prefix-names ((pfx str) (names (list str)) (acc (list str))) -> (list str)
+    (if (null names) acc (prefix-names pfx (cdr names) (cons (cat pfx (car names)) acc))))
   ;; Emit <AppName>Models.kt with <AppName>Utf8String, <AppName>List, domain types, and root state codecs.
   (def- emit-kt-models ((m fe/MirMod) (app-name str) (pkg str)) -> KotlinFile
-    (let* ((rt (cat app-name "Runtime"))
-           (reserved (list (cat app-name "Runtime") (cat app-name "Models")
-                           (cat app-name "Kernel") (cat app-name "StateHolder")
-                           (cat app-name "ViewModel") (cat app-name "Utf8String")
-                           (cat app-name "List") (cat app-name "ParityMain")
-                           "Unit" "Boolean" "Long" "Pair" "List" "Any" "Builder" "Companion" "Suppress"
-                           "BooleanArray" "IntArray" "LongArray" "IllegalStateException"
-                           "ArrayList" "AbstractList" "Charsets"
-                           "AlienVal" "AlienTrap" "ExecCtx" "AmLayoutStyle" "AlienVNode"))
+    (let* ((rt (cat app-name "Runtime")) (val (cat rt ".AlienVal")) (utf (cat app-name "Utf8String"))
+           (trap (cat "throw " rt ".AlienTrap("))
+           (reserved (prefix-names app-name
+                       (list "Runtime" "Models" "Kernel" "StateHolder" "ViewModel" "Utf8String" "List" "ParityMain")
+                       (list "Unit" "Boolean" "Long" "Pair" "List" "Any" "Builder" "Companion" "Suppress"
+                         "BooleanArray" "IntArray" "LongArray" "IllegalStateException"
+                         "ArrayList" "AbstractList" "Charsets"
+                         "AlienVal" "AlienTrap" "ExecCtx" "AmLayoutStyle" "AlienVNode")))
            (kt-kw (nc/reserved-name-pool nil nil))
            (model-kw (nc/namepool-add reserved kt-kw))
            (tnames (alloc-type-names (fe/mirmod-types m) model-kw (map)))
@@ -1051,30 +1067,30 @@
            (st-to (kt-to-val-expr st-ty "v" app-name tnames))
            (src
             (cat "package " pkg "\n\n"
-                 "public class " app-name "Utf8String private constructor(private val raw: ByteArray) {\n"
+                 "public class " utf " private constructor(private val raw: ByteArray) {\n"
                  "  public val bytes: ByteArray get() = raw.copyOf()\n"
                  "  public val stringValue: String get() = String(raw, Charsets.UTF_8)\n"
-                 "  public override fun equals(other: Any?): Boolean = (other is " app-name "Utf8String) && raw.contentEquals(other.raw)\n"
+                 "  public override fun equals(other: Any?): Boolean = (other is " utf ") && raw.contentEquals(other.raw)\n"
                  "  public override fun hashCode(): Int = raw.contentHashCode()\n"
                  "  public override fun toString(): String = stringValue\n" "  public companion object {\n"
-                 "    public fun fromBytes(b: ByteArray): " app-name "Utf8String {\n" "      val cp = b.copyOf()\n"
-                 "      if (cp.size > " rt ".STR_MAX_BYTES) throw " rt ".AlienTrap(" rt ".AmStatus.ERR_INVALID)\n"
-                 "      if (!" rt ".utf8Valid(cp)) throw " rt ".AlienTrap(" rt ".AmStatus.ERR_UTF8)\n"
-                 "      return " app-name "Utf8String(cp)\n    }\n"
-                 "    public fun fromString(s: String): " app-name "Utf8String {\n"
+                 "    public fun fromBytes(b: ByteArray): " utf " {\n" "      val cp = b.copyOf()\n"
+                 "      if (cp.size > " rt ".STR_MAX_BYTES) " trap rt ".AmStatus.ERR_INVALID)\n"
+                 "      if (!" rt ".utf8Valid(cp)) " trap rt ".AmStatus.ERR_UTF8)\n"
+                 "      return " utf "(cp)\n    }\n"
+                 "    public fun fromString(s: String): " utf " {\n"
                  "      val b = " rt ".encodeUtf8Strict(s)\n"
-                 "      if (b.size > " rt ".STR_MAX_BYTES) throw " rt ".AlienTrap(" rt ".AmStatus.ERR_INVALID)\n"
-                 "      return " app-name "Utf8String(b)\n    }\n"
-                 "    public fun fromAlienVal(v: " rt ".AlienVal): " app-name "Utf8String {\n"
-                 "      val sb = (v as? " rt ".AlienVal.StrVal)?.s ?: throw " rt ".AlienTrap(-10)\n"
-                 "      return " app-name "Utf8String(sb.toByteArray())\n    }\n  }\n}\n\n"
+                 "      if (b.size > " rt ".STR_MAX_BYTES) " trap rt ".AmStatus.ERR_INVALID)\n"
+                 "      return " utf "(b)\n    }\n"
+                 "    public fun fromAlienVal(v: " val "): " utf " {\n"
+                 "      val sb = (v as? " val ".StrVal)?.s ?: " trap "-10)\n"
+                 "      return " utf "(sb.toByteArray())\n    }\n  }\n}\n\n"
                  "public class " app-name "List<out T>(items: List<T>) : AbstractList<T>() {\n"
                  "  private val backing: List<T> = java.util.ArrayList(items)\n"
                  "  public override val size: Int get() = backing.size\n"
                  "  public override fun get(index: Int): T = backing[index]\n}\n\n"
                  "public object " app-name "Models {\n" defs
-                 "  public fun stateFromAlienVal(v: " rt ".AlienVal): " st-kt " = " st-from "\n"
-                 "  public fun stateToAlienVal(ctx: " rt ".ExecCtx, v: " st-kt "): " rt ".AlienVal = " st-to "\n"
+                 "  public fun stateFromAlienVal(v: " val "): " st-kt " = " st-from "\n"
+                 "  public fun stateToAlienVal(ctx: " rt ".ExecCtx, v: " st-kt "): " val " = " st-to "\n"
                  "}\n")))
       (make-kotlinfile (cat app-name "Models.kt") src)))
   ;; ---------------------------------------------------------------------------
@@ -1082,7 +1098,7 @@
   ;; ---------------------------------------------------------------------------
   ;; Emit <AppName>ParityMain.kt supporting --self-test and <in.atsc> <out.atob>.
   (def- emit-kt-parity-main ((app-name str) (pkg str) (profile i64) (policy i64)) -> KotlinFile
-    (let* ((rt (cat app-name "Runtime"))
+    (let* ((rt (cat app-name "Runtime")) (prof (str profile)) (pol (str policy))
            (src
             (cat "package " pkg "\n\nimport java.io.File\n\n"
                  "private fun " app-name "BuildSelfTestViewport(profile: Int): ByteArray {\n"
@@ -1094,10 +1110,10 @@
                  "    b.i64(0L); b.i32(0); b.i32(0); b.i32(0); b.i32(0); b.u32(1L)\n  }\n"
                  "  return b.toByteArray()\n}\n\n" "public fun main(args: Array<String>) {\n"
                  "  if (args.size == 1 && args[0] == \"--self-test\") {\n"
-                 "    " rt ".HeadlessSession(" app-name "Kernel.callbacks(), " (str profile) ", " (str policy) "L).use { sess ->\n"
+                 "    " rt ".HeadlessSession(" app-name "Kernel.callbacks(), " prof ", " pol "L).use { sess ->\n"
                  "      val amst0 = sess.encodeCommittedAmst()\n" "      val hdr = " rt ".amstHeader(amst0)\n"
                  "      if (hdr.schemaHash != " app-name "Kernel.SCHEMA_HASH) throw IllegalStateException(\"schema hash mismatch\")\n"
-                 "      val vp = " app-name "BuildSelfTestViewport(" (str profile) ")\n"
+                 "      val vp = " app-name "BuildSelfTestViewport(" prof ")\n"
                  "      val t0 = sess.stepAmev(vp)\n"
                  "      if (t0.status != 0) throw IllegalStateException(\"viewport turn failed: ${t0.status}\")\n"
                  "      val atob = " rt ".AtobSerializer.serializeTrace(listOf(t0))\n"
@@ -1108,7 +1124,7 @@
                  "      if (" rt ".amValidImageUri(\"https://cdn.example.com/../a.png\".toByteArray())) throw IllegalStateException(\"uri reject check\")\n"
                  "      println(\"" app-name " SELF_TEST_OK turns=1 amst=\" + amst0.size + \" atob=\" + atob.size)\n"
                  "    }\n    return\n  }\n" "  if (args.size == 2) {\n" "    val script = File(args[0]).readBytes()\n"
-                 "    " rt ".HeadlessSession(" app-name "Kernel.callbacks(), " (str profile) ", " (str policy) "L).use { sess ->\n"
+                 "    " rt ".HeadlessSession(" app-name "Kernel.callbacks(), " prof ", " pol "L).use { sess ->\n"
                  "      val out = " rt ".AtobSerializer.runAtscScript(sess, script)\n"
                  "      File(args[1]).writeBytes(out)\n    }\n    return\n  }\n"
                  "  System.err.println(\"usage: <bin> --self-test | <bin> <in.atsc> <out.atob>\")\n"
@@ -1127,26 +1143,31 @@
            ((nc/ValOk)
             (match (nc/validate-mir-mod m prof pol) ((nc/ValErr c msg) (KotlinErr c msg))
               ((nc/ValOk)
-               (match (emit-kt-shards (fe/mirmod-fns m) 0 app pkg (empty-str-pool) nil)
+               (match (emit-kt-shards (fe/mirmod-fns m) 0 0
+                        (let ((rt (cat app "Runtime"))) (make-ktcx app rt (cat rt ".AlienVal.NilVal") pkg nil 0 nil))
+                        (make-ktstrpool nil (map)) nil nil nil)
                  ((res/Err ep) (KotlinErr (car ep) (cdr ep)))
                  ((res/Ok sr)
-                  (let* ((shards (car sr)) (pool (cdr sr))
+                  (let* ((shards (car sr)) (sp (cdr sr)) (pool (kt-rev (ktstrpool-items sp)))
                          (mf (nf/analyze-mir-features m)) (inc-ui (nc/kotlinemitopts-include-ui opts))
                          (inc-pm (nc/kotlinemitopts-include-parity-main opts))
                          (dp (if (and inc-ui (not inc-pm) (fx<= (len pool) (KT-STR-SHARD-SIZE)) (pool-direct-ok? pool))
-                               (dn/try-lower-direct-native m mf app (pool-to-map pool (map)))
+                               (dn/try-lower-direct-native m mf app (ktstrpool-index sp))
                                nil))
-                         (rt-src (join-file (cat "package " pkg "\n\npublic object " app "Runtime {\n")
-                                            (append (krt/kotlin-rt-core-parts app) (kw/kotlin-wire-parts app)) "\n}\n"))
-                         (rt-file (make-kotlinfile (cat app "Runtime.kt") rt-src)) (mod-file (emit-kt-models m app pkg))
+                         (mod-file (emit-kt-models m app pkg))
                          (fac-files (emit-kt-kernel-facade m app pkg pool (not (null dp))))
+                         ;; Runtime.kt is most of the output: build it late, so that few garbage collections have to copy it.
+                         (rt-src (join-file (cat "package " pkg "\n\npublic object " app "Runtime {\n")
+                                            (kt-append (krt/kotlin-rt-core-parts app) (kw/kotlin-wire-parts app)) "\n}\n"))
+                         (rt-file (make-kotlinfile (cat app "Runtime.kt") rt-src))
                          (ui-files (if inc-ui
                                      (list (make-kotlinfile (cat app "Ui.kt")
-                                             (cat (if (null dp) "" "// alien-touch-direct-native: kotlin-ui\n") (kui/emit-kotlin-ui-for app pkg prof pol mf) (if (null dp) "" (dn/directplan-kt-body dp)))))
+                                             (let ((ui (kui/emit-kotlin-ui-for app pkg prof pol mf)))
+                                               (if (null dp) ui (cat "// alien-touch-direct-native: kotlin-ui\n" ui (dn/directplan-kt-body dp))))))
                                      nil))
                          (pm-files (if inc-pm (list (emit-kt-parity-main app pkg prof pol)) nil))
-                         (all-files (append (list rt-file mod-file)
-                                            (append shards (append fac-files (append ui-files pm-files))))))
+                         (all-files (kt-append (list rt-file mod-file)
+                                            (kt-append shards (kt-append fac-files (kt-append ui-files pm-files))))))
                     (KotlinOk all-files))))))))))))
   ;; Compile AlienTouch Pure Profile source string directly to Kotlin + Compose files.
   (def aot-compile-kotlin-src ((src str) (opts nc/KotlinEmitOpts)) -> KotlinResult
