@@ -8,14 +8,28 @@
 ;;;    status, exactly 64 keys inside a non-root prefix, and a reply under another pass id.
 ;;; 4. Persisted frames: binding kind against group id, binding kind three, and a
 ;;;    version 1 ADSM or ADRG chunk field that stops one byte before its valid payload.
+;;; 5. Wire-bytes parity: exact ADMC byte lengths of a RowRegDeleted tombstone (26 B,
+;;;    L727 F1), AnsRetry (15 B), and SyncGotAbsent (9 B) against sync-resp-wire-bytes.
+;;; 6. Fingerprint-tree inner invariants: child depth strictly above parent, child
+;;;    prefix inside parent, and low 60 bits of the inner XOR digest.
+;;; 7. ADGP replay and ADSM size cap: zero group id, trailing byte, version two,
+;;;    confirm at the exact durable frontier, and exact 3,670,000-byte ADSM limit.
+;;; 8. Codec and sync bounds: illegal column id zero, exact 10,000-row AnsPushOk and
+;;;    AnsRows round-trips, depth-16 AnsKeys too-many, req-seq ceiling, exact
+;;;    pt + max-skew-ms HLC receive boundary, and idempotent sync-confirm-group.
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes; a failed
 ;;; check stops the run with its name.
 
 (import result :as res)
 (import db.types :as dbt)
+(import db_mobile.log :as lg)
+(import db_mobile.segment :as sg)
+(import db_mobile.engine :as en)
+(import db_mobile.step_codec :as sc)
 (import db_mobile.registers :as rg)
 (import db_mobile.sync_tree :as ft)
 (import db_mobile.sync :as sy)
+(import db_mobile.sync_codec :as syc)
 (import db_mobile.sync_persist :as sp)
 (import sync_fixtures :as f)
 (import sync_test_replicas :only (TBLS peer wide-peer put1 put2 put-wide table-of gran
@@ -323,9 +337,209 @@
          (f/chk "a trailing byte after the checkpoint chunk is a bad payload"
                 (equal (sp/adrg-decode (cat adrg (bytes-byte 0))) bad-pay)))))
 
+;; Group 5: compare sync-resp-wire-bytes directly against ADMC-encoded byte lengths for
+;; a RowRegDeleted tombstone (26 B, L727 F1), AnsRetry (15 B), and SyncGotAbsent (9 B).
+(def- g-wire-bytes-and-tombstone () -> bool
+  (let* ((r (peer 57871)) (fp (sy/syncreplica-schema-fp r)) (root (ft/prefix-root))
+         (hdr (sy/make-syncmsghdr 1 555 fp 1 1))
+         (dead (f/gran-dead 1 (rg/make-regver (fxshl 1000 16) 7777)))
+         (wire-of (lambda ((its (list sy/SyncRespItem))) -> i64
+                    (len (f/must "ADMC encode resp"
+                                 (syc/admc-encode-resp (sy/make-syncresp hdr (sy/RespOk) its))))))
+         (empty-rows (list (sy/AnsRows 2 root nil nil)))
+         (del-rows (list (sy/AnsRows 2 root (list dead) nil)))
+         (retry (list (sy/AnsRetry 2 2 root)))
+         (absent (list (sy/AnsRowsFor 2 (list (sy/SyncGotAbsent 1)) nil))))
+    (and (f/want "empty AnsRows encoded length is 87" 87 (wire-of empty-rows))
+         (f/want "empty AnsRows estimate matches wire bytes" (wire-of empty-rows)
+                 (sy/sync-resp-wire-bytes empty-rows 70))
+         (f/want "RowRegDeleted tombstone AnsRows encoded length is 113" 113 (wire-of del-rows))
+         (f/want "RowRegDeleted tombstone estimate matches exact 26 B wire length"
+                 (wire-of del-rows) (sy/sync-resp-wire-bytes del-rows 70))
+         (f/want "AnsRetry encoded length is 85" 85 (wire-of retry))
+         (f/want "AnsRetry estimate matches exact 15 B wire length"
+                 (wire-of retry) (sy/sync-resp-wire-bytes retry 70))
+         (f/want "SyncGotAbsent AnsRowsFor encoded length is 87" 87 (wire-of absent))
+         (f/want "SyncGotAbsent estimate matches exact 9 B wire length"
+                 (wire-of absent) (sy/sync-resp-wire-bytes absent 70)))))
+
+;; Build a sorted leaf entry at radix digits d0 (depth 0), d1 (depth 1), d2 (depth 2), and offset off.
+(def- leaf-at ((d0 i64) (d1 i64) (d2 i64) (off i64)) -> ft/LeafEntry
+  (let ((mk (rg/make-mixedkey (fxor (fxshl d0 27) (fxor (fxshl d1 23) (fxshl d2 19))) (fxshl off 1))))
+    (ft/make-leafentry mk (rg/unmix-pk mk) (rg/make-rowdigest 0 1))))
+
+;; Fill slots i..n-1 of out with leaf entries at (d0, d1, d2).
+(def- fill-leaves ((d0 i64) (d1 i64) (d2 i64) (i i64) (n i64) (out (!vec ft/LeafEntry))) -> (vec ft/LeafEntry)
+  (if (fx>= i n) out (fill-leaves d0 d1 d2 (fx+ i 1) n (vec-set out i (leaf-at d0 d1 d2 i)))))
+
+;; Build a vector of n sorted leaf entries with exact common prefix depth 2 under (d0, d1).
+(def- leaf-vec ((d0 i64) (d1 i64) (n i64)) -> (vec ft/LeafEntry)
+  (fill-leaves d0 d1 1 1 n (vec-make n (leaf-at d0 d1 0 0))))
+
+;; Group 6: structural inner-node invariants in fpt-check-invariants for low 60 bits
+;; of the XOR digest, child prefix strictly deeper than parent, and child inside parent.
+(def- g-tree-inner-invariants () -> bool
+  (let* ((d1 (rg/make-rowdigest 0 1)) (d0 (rg/make-rowdigest 0 0))
+         (p1 (ft/make-prefix 1 (rg/make-mixedkey (fxshl 1 27) 0)))
+         (p10 (ft/make-prefix 2 (rg/make-mixedkey (fxshl 1 27) 0)))
+         (p12 (ft/make-prefix 2 (rg/make-mixedkey (fxor (fxshl 1 27) (fxshl 2 23)) 0)))
+         (p22 (ft/make-prefix 2 (rg/make-mixedkey (fxor (fxshl 2 27) (fxshl 2 23)) 0)))
+         (es17 (leaf-vec 1 0 17)) (es16-in (leaf-vec 1 2 16)) (es16-out (leaf-vec 2 2 16))
+         (es17-shallow (fill-leaves 1 1 0 1 17 (vec-make 17 (leaf-at 1 0 0 0))))
+         (ch-of (lambda ((c0 ft/FpNode) (c2 ft/FpNode)) -> (vec ft/FpNode)
+                  (vec-set (vec-set (vec-make 16 (ft/FpEmpty)) 0 c0) 2 c2)))
+         (l0-ok (ft/FpLeaf p10 17 d1 es17))
+         (l0-same (ft/FpLeaf p1 17 d1 es17-shallow))
+         (l2-in (ft/FpLeaf p12 16 d0 es16-in))
+         (l2-out (ft/FpLeaf p22 16 d0 es16-out))
+         (tree-of (lambda ((root ft/FpNode)) -> ft/FpTree
+                    (funcall vec-set (funcall vec-set (ft/fpt-empty) 1 root) 2 3)))
+         (ok-tree (tree-of (ft/FpInner p1 33 d1 (ch-of l0-ok l2-in))))
+         (bad-lo (tree-of (ft/FpInner p1 33 d0 (ch-of l0-ok l2-in))))
+         (bad-depth (tree-of (ft/FpInner p1 33 d1 (ch-of l0-same l2-in))))
+         (bad-out (tree-of (ft/FpInner p1 33 d1 (ch-of l0-ok l2-out)))))
+    (and (f/chk "valid depth-1 inner tree passes invariants" (ft/fpt-check-invariants ok-tree))
+         (f/chk "corrupted inner low-60 XOR digest fails invariants"
+                (not (ft/fpt-check-invariants bad-lo)))
+         (f/chk "child at same depth as parent fails invariants"
+                (not (ft/fpt-check-invariants bad-depth)))
+         (f/chk "child outside parent prefix with matching digit fails invariants"
+                (not (ft/fpt-check-invariants bad-out))))))
+
+;; Group 7: ADGP frame validation and durable-frontier confirmation via sync-drain-open,
+;; plus the exact 3,670,000-byte ADSM payload ceiling.
+(def- g-persist-adgp-and-size () -> bool
+  (let* ((c (f/must "engine" (en/eng-create (TBLS) 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM)
+                                            8388608 0 57881 "SALT0001")))
+         (eng (en/createresult-engine c))
+         (man0 (f/must "manifest" (sg/admn-decode (en/createresult-manifest-bytes c))))
+         (man-fr5 (sg/make-manifest (sg/manifest-generation man0) (sg/manifest-dur-mode man0)
+                                    (sg/manifest-dur-class man0) (sg/manifest-heap-budget man0)
+                                    (sg/manifest-schema-fp man0) (sg/manifest-schema-version man0)
+                                    (sg/manifest-cut-lsn man0) 5 (sg/manifest-active-log-seq man0)
+                                    (sg/manifest-structs man0) (sg/manifest-segs man0)
+                                    (sg/manifest-logs man0)))
+         (rep (f/must "unbound replica"
+                      (sy/sync-replica-new 57881 (TBLS) nil nil (rg/HLC-DEFAULT-MAX-SKEW-MS))))
+         (fp (sy/syncreplica-schema-fp rep))
+         (adgp (f/must "ADGP" (sp/adgp-encode 555)))
+         (corrupt (sc/status-from-eng (en/EngBadPayload)))
+         (drain (lambda ((lsn i64) (pay str)) -> (res/Result (? sy/SyncReplica) i64)
+                  (sp/sync-drain-open eng man-fr5 (map) (map) rep
+                                      (list (cons (lg/ADML-OP-GROUP) (cons lsn pay))))))
+         (bind-of (lambda ((r (res/Result (? sy/SyncReplica) i64))) -> sy/GroupBind
+                    (let ((rep1 (f/must "drain Ok" r)))
+                      (if (null rep1) (sy/BindUnbound) (sy/syncreplica-bind rep1)))))
+         (err-of (lambda ((r (res/Result (? sy/SyncReplica) i64))) -> i64
+                   (match r ((res/Err code) code) ((res/Ok _) 0))))
+         (fit (sp/adsm-encode 5000 (f/copies 65 3669976) nil fp))
+         (over (sp/adsm-encode 5000 (f/copies 65 3669977) nil fp)))
+    (and (f/chk "ADGP at exact durable frontier is confirmed"
+                (equal (bind-of (drain 5 adgp)) (sy/BindConfirmed 555)))
+         (f/chk "ADGP past durable frontier stays pending"
+                (equal (bind-of (drain 6 adgp)) (sy/BindPending 555)))
+         (f/want "ADGP with zero group id is bad payload" corrupt
+                 (err-of (drain 5 (put-u64-at adgp 8 0))))
+         (f/want "ADGP with trailing byte is bad payload" corrupt
+                 (err-of (drain 5 (cat adgp (bytes-byte 0)))))
+         (f/want "ADGP with version two is bad payload" corrupt
+                 (err-of (drain 5 (put-u32-at adgp 4 2))))
+         (f/want "ADSM of exact 3,670,000 bytes encodes cleanly" 3670000
+                 (len (f/must "ADSM fit" fit)))
+         (f/chk "ADSM of 3,670,001 bytes is rejected"
+                (equal over (sp/adgp-encode 0))))))
+
+;; Group 8: codec column-id zero and 10,000-row AnsPushOk/AnsRows round-trips, plus
+;; depth-16 AnsKeys too-many, req-seq ceiling, exact pt+max-skew HLC receive boundary,
+;; and idempotent sync-confirm-group.
+(def- g-codec-and-sync-bounds () -> bool
+  (let* ((r (put1 (peer 57891) 1 "x" 1.0 5000))
+         (fp (sy/syncreplica-schema-fp r))
+         (hdr (sy/make-syncmsghdr 1 555 fp 1 1))
+         (root (ft/prefix-root))
+         (v (rg/make-regver (fxshl 1000 16) 7777))
+         (cr-ok (f/cell-row 1 v (rg/LiveAlive) (put (map) 2 (f/val-reg v (dbt/DbInt 1)))))
+         (cr-zero (f/cell-row 1 v (rg/LiveAlive) (put (map) 0 (f/val-reg v (dbt/DbInt 1)))))
+         (enc-req (lambda ((sr sy/SyncRow)) -> (res/Result str syc/AdmcErr)
+                    (syc/admc-encode-req (sy/make-syncreq hdr (list (sy/ReqPush 1 (list sr)))))))
+         (push-ok-10k (sy/make-syncresp hdr (sy/RespOk) (list (sy/AnsPushOk 2 10000))))
+         (push-ok-over (sy/make-syncresp hdr (sy/RespOk) (list (sy/AnsPushOk 2 10001))))
+         (push-ok-raw (f/must "encode AnsPushOk 10000" (syc/admc-encode-resp push-ok-10k)))
+         (tombs-10k (ascending-tombs 10000))
+         (ans-10k (sy/make-syncresp hdr (sy/RespOk) (list (sy/AnsRows 2 root tombs-10k nil))))
+         (ans-10k-raw (f/must "encode AnsRows 10000" (syc/admc-encode-resp ans-10k)))
+         (ans-10k-dec (f/must "decode AnsRows 10000" (syc/admc-decode-resp ans-10k-raw)))
+         (mk (rg/mix-pk 1)) (pref16 (ft/make-prefix 16 mk))
+         (tree (sy/synctable-fp-tree (table-of r 1)))
+         (sum16 (f/must "depth-16 sum" (ft/fpt-prefix-summary tree pref16)))
+         (k-req (sy/make-syncreq hdr (list (sy/ReqKeys 1 pref16))))
+         (p0 (match (f/must "start pass" (sy/sync-pass-start r "p" 1 5))
+               ((sy/PassSendReq p _ _ _) p) (_ (error "FAIL: no pass"))))
+         (p-act (match (sy/sync-pass-on-resp r p0 "p"
+                         (sy/make-syncresp hdr (sy/RespOk)
+                           (list (sy/AnsRoots (list (cons 1 (sum 1 9 9))
+                                                    (cons 2 (ft/fpsummary-empty))))))
+                         5000)
+                  ((sy/PassSendReq p _ _ _) p)
+                  (_ (error "FAIL: no active pass"))))
+         (fi16 (funcall vec-set (funcall vec-set (car (funcall vec-ref p-act 9)) 2 pref16) 3 sum16))
+         (p16 (funcall vec-set (funcall vec-set (funcall vec-set (funcall vec-set p-act 3 1)
+                                                                 8 nil)
+                                                 9 (list fi16))
+                               11 k-req))
+         (k-bad (sy/sync-pass-on-resp r p16 "p"
+                  (sy/make-syncresp hdr (sy/RespOk) (list (sy/AnsKeys 1 pref16 t nil))) 5000))
+         (k-good (sy/sync-pass-on-resp r p16 "p"
+                   (sy/make-syncresp hdr (sy/RespOk)
+                     (list (sy/AnsKeys 1 pref16 nil
+                                       (list (ft/make-leafentry mk 1 (ft/fpsummary-xor sum16)))))) 5000))
+         (u60 (dbt/DB-U60-MAX))
+         (p-ok (funcall vec-set (funcall vec-set p0 3 (fx- u60 1)) 11 nil))
+         (p-max (funcall vec-set (funcall vec-set p0 3 u60) 11 nil))
+         (r-ok (f/must "resume u60-1" (sy/sync-pass-resume r p-ok 5)))
+         (r-max (f/must "resume u60" (sy/sync-pass-resume r p-max 5)))
+         (fresh (f/must "fresh" (sy/sync-replica-new 57892 (TBLS) nil nil 60000)))
+         (r-lim (f/must "confirm" (sy/sync-confirm-group (f/must "join" (sy/sync-join-group fresh 555)))))
+         (mr-at (f/must "merge at lim"
+                  (sy/sync-replica-merge-rows r-lim 2 (list (f/gran-dead 1 (rg/make-regver (fxshl 65000 16) 7777))) 5000)))
+         (mr-past (f/must "merge past lim"
+                    (sy/sync-replica-merge-rows r-lim 2 (list (f/gran-dead 1 (rg/make-regver (fxshl 65001 16) 7777))) 5000))))
+    (and (f/chk "column id 1 encodes cleanly" (res/ok-p (enc-req cr-ok)))
+         (f/want "column id 0 is rejected with AdmcBadRow (code 8)" 8
+                 (match (enc-req cr-zero) ((res/Err e) (syc/admc-err-code e)) ((res/Ok _) 0)))
+         (f/chk "AnsPushOk 10,000 round-trips cleanly"
+                (equal (f/must "decode AnsPushOk 10000" (syc/admc-decode-resp push-ok-raw)) push-ok-10k))
+         (f/want "AnsPushOk 10,001 is rejected with AdmcLimitExceeded" 7
+                 (match (syc/admc-encode-resp push-ok-over)
+                   ((res/Err e) (syc/admc-err-code e)) ((res/Ok _) 0)))
+         (f/want "AnsRows 10,000 decodes all 10,000 rows" 10000
+                 (match (sy/syncresp-items ans-10k-dec)
+                   ((cons (sy/AnsRows 2 _ rs nil) nil) (len rs)) (_ -1)))
+         (f/want "depth-16 AnsKeys with too-many=t is protocol error" 8 (failed k-bad))
+         (f/want "depth-16 AnsKeys with matching leaf succeeds" 0 (failed k-good))
+         (f/want "req-seq DB-U60-MAX-1 advances to DB-U60-MAX" u60
+                 (match r-ok
+                   ((sy/PassSendReq _ rq _ _) (sy/syncmsghdr-req-seq (sy/syncreq-hdr rq)))
+                   (_ -1)))
+         (f/want "req-seq at DB-U60-MAX fails with protocol error" 8 (failed r-max))
+         (f/want "incoming row at exact pt+max-skew updates HLC" 65000
+                 (rg/hlc-ms (sy/syncreplica-hlc (sy/syncmergeresult-replica mr-at))))
+         (f/chk "incoming row at exact pt+max-skew is not quarantined"
+                (not (funcall vec-ref mr-at 3)))
+         (f/want "incoming row 1 ms past pt+max-skew leaves HLC at 0" 0
+                 (rg/hlc-ms (sy/syncreplica-hlc (sy/syncmergeresult-replica mr-past))))
+         (f/chk "incoming row 1 ms past pt+max-skew sets clock-skew diag"
+                (funcall vec-ref mr-past 3))
+         (f/chk "sync-confirm-group on BindConfirmed replica is idempotent"
+                (equal (f/must "re-confirm" (sy/sync-confirm-group r-lim)) r-lim))
+         (f/want "sync-confirm-group on BindUnbound replica fails with SyncNotBound" 2
+                 (match (sy/sync-confirm-group fresh)
+                   ((res/Err e) (sy/sync-err-code e)) ((res/Ok _) 0))))))
+
 ;; Return 0 when all groups pass; a failed check stops the run before that.
 (def main () -> i64
   (if (and (g-responder-shape) (g-cumulative-push-bytes) (g-response-row-floor)
            (g-error-items-and-pass-id) (g-non-root-keys) (g-persisted-frames)
-           (g-answer-row-cap))
+           (g-answer-row-cap) (g-wire-bytes-and-tombstone) (g-tree-inner-invariants)
+           (g-persist-adgp-and-size) (g-codec-and-sync-bounds))
     0 1))
