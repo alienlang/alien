@@ -13,10 +13,11 @@
 (extern-c c11-vtable "r80_c11_get_vtable" () -> c-ptr)
 (extern-c c-seal-code "r80_seal_code" ((page c-ptr) (n i64)) -> i64)
 (extern-c c-random "r80_random_i59" ((seed c-ptr) (n i64)) -> i64)
-;; The allocators and initializer of am_arena.h, which native_run.aln compiles with external linkage.
-(extern-c c-arena-init "am_arena_init" ((a c-ptr) (base c-ptr) (cap u64) (id u32)) -> void)
-(extern-c c-alloc-obj "am_arena_alloc_obj" ((arena c-ptr) (tag u32) (n u32)) -> c-ptr)
-(extern-c c-alloc-obj-uninit "am_arena_alloc_obj_uninit" ((arena c-ptr) (tag u32) (n u32)) -> c-ptr)
+;; The arena initializer and allocators of native_leaf.als. They keep the contract of the C ones in am_arena.h,
+;; whose own cases are in tests/touch/c11/test_phase0_c.aln, down to the padding each allocator clears.
+(extern-c c-arena-init "r80_arena_init" ((a c-ptr) (base c-ptr) (cap u64) (id u32)) -> void)
+(extern-c c-alloc-obj "r80_arena_alloc_obj" ((arena c-ptr) (tag u32) (n u32)) -> c-ptr)
+(extern-c c-alloc-obj-uninit "r80_arena_alloc_obj_uninit" ((arena c-ptr) (tag u32) (n u32)) -> c-ptr)
 
 ;; Values, and the error codes and tags that touch_abi has no row for.
 (def- k-nil () -> i64 1) (def- k-false () -> i64 9) (def- k-true () -> i64 17)
@@ -44,7 +45,7 @@
 (def- (holds-for a !e) ((xs (list a)) (f (fn (a) bool !e))) -> bool !e
   (or (null xs) (and (funcall f (car xs)) (holds-for (cdr xs) f))))
 
-;; An empty arena over [base, base + cap) via am_arena_init, and any arena with an explicit used offset.
+;; An empty arena over [base, base + cap) via r80_arena_init, and any arena with an explicit used offset.
 (def- arena! ((a int) (base int) (cap int) (used int) (id i64)) -> i64 !ffi
   (c-arena-init a base cap id) (if (= used 0) 0 (used! a used)))
 (def- used ((a int)) -> int !ffi (ffi-read-u64 a (abi-off "AmArena" "used")))
@@ -308,7 +309,7 @@
              (same? r op (k-false) 0 4 0 0 10) (same? r op (k-nil) 0 4 0 0 10) (same? r op (k-false) 0 0 0 0 10)
              (same? r op (k-nil) 0 0 0 0 10) (same? r op (fix -1) 0 0 0 0 10) (same? r op (fix -511) 0 1 0 0 10))))))
 
-;; Arenas that am_arena_alloc_raw refuses: none at all, no base, used past cap, and sizes that would wrap. Every op has to
+;; Arenas that an arena allocator refuses: none at all, no base, used past cap, and sizes that would wrap. Every op has to
 ;; report AM_ERR_OOM (or AM_ERR_FUEL first) like C11 with the same work charged, and write nothing.
 (def- arena-faults ((r rig)) -> bool (!ffi !io)
   (let* ((m (rig-mem r)) (top (size-max)) (end (- top 7)) (last (ops-end))

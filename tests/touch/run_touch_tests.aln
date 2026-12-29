@@ -122,6 +122,23 @@
                ((null clang-opt) 0)
                ((= f3 0) (run "Phase 0 C11 contracts" (list c-bin)))
                (t 1)))
+         ;; Run the same cases with the bridge compiled freestanding (-ffreestanding makes __STDC_HOSTED__ 0, and
+         ;; -fno-builtin keeps the loop): the hosted build above takes the am_mem.h compiler-builtin path, so only
+         ;; this leg exercises the real freestanding byte loop behind am_arena_alloc_obj and
+         ;; am_arena_alloc_obj_uninit.
+         (free-bin (cat dir "/phase0-c-free"))
+         (f8 (cond
+               ((null clang-opt) 0)
+               ((not (= (+ f3a fc) 0)) 1)
+               (t (run "Phase 0 C11 freestanding contract compile"
+                    (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                          "-ffreestanding" "-fno-builtin"
+                          "-DAM_TEST_ONLY_PHASE0" "-Iext/touch/core"
+                          p0-o codec auth stub "tests/touch/touch_test_abi.c" "-o" free-bin)))))
+         (f9 (cond
+               ((null clang-opt) 0)
+               ((= f8 0) (run "Phase 0 C11 contracts (freestanding byte loop)" (list free-bin)))
+               (t 1)))
          (f5 (run "Phase 0 protocol codegen drift check"
                (list "build/alien-run" "--no-cache" "lib/touch/gen_proto_ids.aln" "--check")))
          (f6 (run "Phase 0 engine struct offsets"
@@ -129,7 +146,7 @@
                        (if (null clang-opt) nil (list clang-opt)))))
          (f7 (run "Phase 0 codec struct layouts"
                (list "build/alien-run" "--lib-dir" "lib" "tests/touch/unit/test_codec_layouts.aln"))))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 f7))))))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 f9))))))))))
 
 ;; Compile and exercise both iOS mock-host programs in dev and release modes.
 (def- ios-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
