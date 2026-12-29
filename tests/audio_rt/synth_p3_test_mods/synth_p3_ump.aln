@@ -1,0 +1,143 @@
+;;; tests/audio_rt/synth_p3_test_mods/synth_p3_ump.aln -- UMP field, width, normalizer and pressure boundary checks for synth_p3_test.aln.
+
+(module synth_p3_test_mods.synth_p3_ump
+  (export test-ump-boundaries)
+  (import audio_rt.midi_ump :as mu)
+  (import compiler.check_helpers :only (bool-cases))
+  (import studio.synth_p3_common :as common)
+  (import spatial_studio_mods.spatial_quality_common :only (map-list))
+
+  ;; Build UMP headers arithmetically, independently of the decoder's shifts and masks.
+  (def- ump-head ((mt i64) (op i64) (idx i64) (attr i64)) -> i64
+    (fx+ (fx* mt 268435456) (fx+ 251658240 (fx+ (fx* op 1048576) (fx+ 983040 (fx+ (fx* idx 256) attr))))))
+
+  ;; MT2 must preserve the upper channel, note and data bits for every channel-voice opcode.
+  (def- test-mt2-fields () -> bool
+    (let* ((words (map-list (lambda ((op i64)) -> i64 (ump-head 2 op 127 127)) '(8 9 10 11 12 13 14)))
+           (events (mu/ump-parse-words words)))
+      (common/need
+        (equal events (list (mu/MidiNoteOff 15 15 127 1.0 127) (mu/MidiNoteOn 15 15 127 1.0 127)
+                            (mu/MidiPolyPress 15 15 127 1.0) (mu/MidiCC 15 15 127 1.0 127)
+                            (mu/MidiProg 15 15 127) (mu/MidiChanPress 15 15 1.0)
+                            (mu/MidiPitchBend 15 15 1.0 16383)))
+        "MT2 channel-voice fields must retain all seven data bits")))
+
+  ;; MT4 uses both velocity bytes, a full unsigned CC word, the program's top byte and both management flags.
+  (def- test-mt4-fields () -> bool
+    (let* ((raw 4275878552)
+           (v16 4660)
+           (events (mu/ump-parse-words
+                     (list (ump-head 4 8 127 0) 305419896 (ump-head 4 9 127 0) 305419896
+                           (ump-head 4 11 74 0) raw (ump-head 4 12 0 0) 2131899478
+                           (ump-head 4 15 127 3) 0))))
+      (common/need
+        (equal events (list (mu/MidiNoteOff 15 15 127 (f64/ 4660.0 65535.0) v16)
+                            (mu/MidiNoteOn 15 15 127 (f64/ 4660.0 65535.0) v16)
+                            (mu/MidiCC 15 15 74 (f64/ (f64 raw) 4294967295.0) raw)
+                            (mu/MidiProg 15 15 127) (mu/MidiPerNoteMgmt 15 15 127 3)))
+        "MT4 velocity, CC, program and management word boundaries")))
+
+  ;; Make at most three opaque payload words for the packet-width fixtures.
+  (def- payload-words ((count i64) (word i64)) -> (list i64)
+    (if (fx<= count 0) nil (cons word (payload-words (fx- count 1) word))))
+
+  ;; Check every packet width, then skip opaque payloads that themselves look like valid MT2 headers.
+  (def- test-ump-widths ((mt i64) (widths (list i64))) -> bool
+    (if (null widths) t
+      (let* ((head (fx* mt 268435456)) (count (car widths))
+             (on (ump-head 2 9 127 127))
+             (payload (payload-words (fx- count 1) on)))
+        (and (common/need (fx= (mu/ump-packet-words head) count) (cat "UMP packet width MT=" (str mt)))
+             (if (member mt '(0 3 5 6 7 8 9 10 11 12 13 14 15))
+               (common/need (equal (mu/ump-parse-words (append (cons head payload) (list on)))
+                                   (list (mu/MidiNoteOn 15 15 127 1.0 127)))
+                            (cat "UMP opaque payload must not become events MT=" (str mt)))
+               t)
+             (test-ump-widths (fx+ mt 1) (cdr widths))))))
+
+  ;; A UMP header with every field distinct. An index or a data byte above 127 also sets its reserved bit.
+  (def- ump-word ((mt i64) (grp i64) (op i64) (ch i64) (idx i64) (attr i64)) -> i64
+    (fx+ (fx* mt 268435456) (fx+ (fx* grp 16777216) (fx+ (fx* op 1048576) (fx+ (fx* ch 65536) (fx+ (fx* idx 256) attr))))))
+
+  ;; One packet of the given words must decode to exactly this event.
+  (def- packet-is ((what str) (words (list i64)) (want mu/MidiEvent)) -> bool
+    (common/need (equal (mu/ump-parse-words words) (list want)) (cat "UMP field mismatch: " what)))
+
+  ;; Group, channel, index and data stay apart in every opcode, and the reserved bit of an index, data or program byte is ignored.
+  (def- test-ump-reserved () -> bool
+    (let* ((low 305419896) (high 4275878552) (u32 (lambda ((v i64)) -> f64 (f64/ (f64 v) 4294967295.0)))
+           (h2 (lambda ((op i64) (d1 i64) (d2 i64)) -> i64 (ump-word 2 3 op 5 d1 d2))) (h4 (lambda ((op i64) (idx i64) (attr i64)) -> i64 (ump-word 4 3 op 5 idx attr))))
+      (bool-cases packet-is
+        ("MT2 note off" (list (h2 8 189 218)) (mu/MidiNoteOff 3 5 61 (f64/ 90.0 127.0) 90))
+        ("MT2 note on" (list (h2 9 189 218)) (mu/MidiNoteOn 3 5 61 (f64/ 90.0 127.0) 90))
+        ("MT2 note on, velocity zero with the reserved bit" (list (h2 9 61 128)) (mu/MidiNoteOff 3 5 61 0.0 0))
+        ("MT2 poly pressure" (list (h2 10 61 90)) (mu/MidiPolyPress 3 5 61 (f64/ 90.0 127.0)))
+        ("MT2 poly pressure, reserved bits" (list (h2 10 189 218)) (mu/MidiPolyPress 3 5 61 (f64/ 90.0 127.0)))
+        ("MT2 controller" (list (h2 11 189 218)) (mu/MidiCC 3 5 61 (f64/ 90.0 127.0) 90))
+        ("MT2 program" (list (h2 12 189 90)) (mu/MidiProg 3 5 61))
+        ("MT2 channel pressure" (list (h2 13 189 90)) (mu/MidiChanPress 3 5 (f64/ 61.0 127.0)))
+        ("MT2 pitch bend" (list (h2 14 189 218)) (mu/MidiPitchBend 3 5 (f64/ 3389.0 8191.0) 11581))
+        ("MT4 registered per-note controller" (list (h4 0 189 202) low) (mu/MidiPerNoteCtrl 3 5 61 t 202 (u32 low)))
+        ("MT4 assignable per-note controller" (list (h4 1 189 202) low) (mu/MidiPerNoteCtrl 3 5 61 nil 202 (u32 low)))
+        ("MT4 per-note bend" (list (h4 6 189 0) low) (mu/MidiPerNoteBend 3 5 61 (f64/ -1842063752.0 2147483648.0)))
+        ("MT4 note off" (list (h4 8 189 0) high) (mu/MidiNoteOff 3 5 61 (f64/ 65244.0 65535.0) 65244))
+        ("MT4 note on" (list (h4 9 189 0) high) (mu/MidiNoteOn 3 5 61 (f64/ 65244.0 65535.0) 65244))
+        ("MT4 poly pressure" (list (h4 10 61 0) low) (mu/MidiPolyPress 3 5 61 (u32 low)))
+        ("MT4 poly pressure, reserved bit" (list (h4 10 189 0) high) (mu/MidiPolyPress 3 5 61 (u32 high)))
+        ("MT4 controller" (list (h4 11 189 0) low) (mu/MidiCC 3 5 61 (u32 low) low))
+        ("MT4 channel pressure" (list (h4 13 0 0) low) (mu/MidiChanPress 3 5 (u32 low)))
+        ("MT4 channel pressure, low half only" (list (h4 13 0 0) 65535) (mu/MidiChanPress 3 5 (u32 65535)))
+        ("MT4 channel pressure, high half" (list (h4 13 0 0) high) (mu/MidiChanPress 3 5 (u32 high)))
+        ("MT4 pitch bend" (list (h4 14 0 0) low) (mu/MidiPitchBend 3 5 (f64/ -1842063752.0 2147483648.0) low))
+        ("MT4 program" (list (h4 12 0 1) 1023410176) (mu/MidiProg 3 5 61))
+        ("MT4 program, reserved bit" (list (h4 12 0 255) 3187671039) (mu/MidiProg 3 5 61))
+        ("MT4 program zero, reserved bit" (list (h4 12 127 0) 2147483648) (mu/MidiProg 3 5 0))
+        ("MT4 management, reserved flags only" (list (h4 15 189 252) 0) (mu/MidiPerNoteMgmt 3 5 61 0))
+        ("MT4 management, detach" (list (h4 15 189 254) 0) (mu/MidiPerNoteMgmt 3 5 61 2))
+        ("MT4 management, reset" (list (h4 15 189 253) 0) (mu/MidiPerNoteMgmt 3 5 61 1))
+        ("MT4 management, both" (list (h4 15 61 255) 4294967295) (mu/MidiPerNoteMgmt 3 5 61 3)))))
+
+  ;; norm maps v to want, and ignores every bit above its word width, set or borrowed.
+  (def- masks-to ((name str) (norm (fn (i64) f64)) (width i64) (v i64) (want f64)) -> bool
+    (common/need (and (f64= (norm v) want) (f64= (norm (fx+ v width)) want) (f64= (norm (fx+ v (fx* 5 width))) want) (f64= (norm (fx- v width)) want))
+                 (cat "MIDI normalizer " name " at " (str v))))
+
+  ;; Each of the four exported normalizers keeps exactly its word width: 16, 32, 32 and 14 bits.
+  (def- test-normalizer-masks () -> bool
+    (bool-cases masks-to
+      ("vel16" mu/midi2-vel16-norm 65536 0 0.0) ("vel16" mu/midi2-vel16-norm 65536 1 (f64/ 1.0 65535.0))
+      ("vel16" mu/midi2-vel16-norm 65536 32768 (f64/ 32768.0 65535.0)) ("vel16" mu/midi2-vel16-norm 65536 65535 1.0)
+      ("u32" mu/midi2-u32-norm 4294967296 0 0.0) ("u32" mu/midi2-u32-norm 4294967296 1 (f64/ 1.0 4294967295.0))
+      ("u32" mu/midi2-u32-norm 4294967296 2147483648 (f64/ 2147483648.0 4294967295.0)) ("u32" mu/midi2-u32-norm 4294967296 4294967295 1.0)
+      ("pb32" mu/midi2-pb32-norm 4294967296 0 -1.0) ("pb32" mu/midi2-pb32-norm 4294967296 1073741824 -0.5)
+      ("pb32" mu/midi2-pb32-norm 4294967296 2147483648 0.0) ("pb32" mu/midi2-pb32-norm 4294967296 4294967295 1.0)
+      ("pb14" mu/midi1-pb14-norm 16384 0 -1.0) ("pb14" mu/midi1-pb14-norm 16384 4096 -0.5)
+      ("pb14" mu/midi1-pb14-norm 16384 8192 0.0) ("pb14" mu/midi1-pb14-norm 16384 16383 1.0)))
+
+  ;; Poly pressure of a byte stream keeps note and pressure apart, and the allocator gives it to that note alone. Channel pressure
+  ;; reaches every note of the channel, and a management event without its reset flag changes nothing.
+  (def- test-note-pressure () -> bool
+    (let* ((on (lambda ((st mu/MpeAlloc) (note i64)) -> mu/MpeAlloc (car (mu/mpe-note-on st 0 2 note 0.5))))
+           (feed (lambda ((st mu/MpeAlloc) (e mu/MidiEvent)) -> mu/MpeAlloc (car (mu/mpe-process-event st e))))
+           (are (lambda ((st mu/MpeAlloc) (p60 f64) (p64 f64)) -> bool
+                  (equal (map-list (lambda ((s mu/MpeSlot)) -> f64 (mu/mpeslot-pressure s)) (mu/mpealloc-slots st)) (list p60 p64))))
+           (s0 (on (on (mu/mpe-init 2) 60) 64)) (s1 (feed s0 (mu/MidiPolyPress 0 2 64 0.25))) (s2 (feed s1 (mu/MidiPolyPress 0 2 188 0.75)))
+           (s3 (feed s2 (mu/MidiPolyPress 0 2 61 1.0))) (s4 (feed s3 (mu/MidiPerNoteMgmt 0 2 64 2))) (s5 (feed s4 (mu/MidiPerNoteMgmt 0 2 64 1))))
+      (and (common/need (equal (cdr (mu/midi1-parse-bytes (mu/midi1-init) (list 165 61 90 62 0))) (list (mu/MidiPolyPress 0 5 61 (f64/ 90.0 127.0)) (mu/MidiPolyPress 0 5 62 0.0)))
+                        "byte stream poly pressure must keep its note")
+           (common/need (and (are s0 0.0 0.0) (are s1 0.0 0.25) (are s2 0.75 0.25) (are s3 0.75 0.25)) "poly pressure must reach only its own note")
+           (common/need (and (are s4 0.75 0.25) (are s5 0.75 0.0)) "only the reset flag clears a note, and only that note")
+           (common/need (are (feed s5 (mu/MidiChanPress 0 2 0.5)) 0.5 0.5) "channel pressure must reach every note of its channel"))))
+
+  ;; MT2 opcodes 7 and 15 and an incomplete MT4 emit nothing; realtime includes the exact 0xF8 boundary.
+  (def test-ump-boundaries () -> bool
+    (let ((on (ump-head 2 9 127 127)) (rt 284688384))
+      (and (test-mt2-fields) (test-mt4-fields) (test-ump-reserved) (test-normalizer-masks) (test-note-pressure)
+           (test-ump-widths 0 '(1 1 1 2 2 4 1 1 2 2 2 3 3 4 4 4))
+           (common/need (equal (mu/ump-parse-words (list rt on))
+                               (list (mu/MidiRealtime 248) (mu/MidiNoteOn 15 15 127 1.0 127)))
+                        "UMP realtime clock must preserve the following packet")
+           (common/need (null (mu/ump-parse-words (list (ump-head 2 7 127 127) (ump-head 2 15 127 127)
+                                                      (ump-head 4 2 127 0) 0 (ump-head 4 9 127 0))))
+                        "Unsupported and truncated UMP packets must not emit events"))))
+)
