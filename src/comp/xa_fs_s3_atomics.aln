@@ -35,7 +35,7 @@
        (error (cat "Alien-S: illegal memory order " (symbol-to-string x) " on atomic store " onm
                    " (expected :relaxed, :release, or :seq-cst)")))
       ((and (eq kind 'fence) (equal ord "rlx"))
-       (error "Alien-S: illegal memory order :relaxed on atomic-fence (expected :acquire, :release, :acq-rel, or :seq-cst)"))
+       (error (cat "Alien-S: illegal memory order " (symbol-to-string x) " on atomic-fence (expected :acquire, :release, :acq-rel, or :seq-cst)")))
       (t ord))))
 
 ;; Standard C11 `memory_order` / TSan `__tsan_memory_order` integer code (`0=relaxed 2=acquire 3=release 4=acq_rel 5=seq_cst`).
@@ -406,22 +406,22 @@
                      (t "-x"))))
     (string-to-symbol (cat stem osfx wsfx))))
 
-;; Return `(list ld-op st-op need-dmb)` for ARMv8.0 LL/SC lowering of `(mty, ord)`.
+;; Return `(list ld-op st-op need-dmb)` for ARMv8.0 LL/SC lowering of `(mty, ord)`; only `:seq-cst` needs `dmb ish`, since `ldaxr`+`stlxr` cover `:acq-rel`.
 (def xa-fs-a64-llsc-ops (mty ord)
   (let* ((wsfx (cond ((or (equal mty "b1") (equal mty "i8")) "-b")
                      ((equal mty "i16") "-h")
                      ((or (equal mty "i32") (equal mty "f32")) "-w")
                      (t "-x")))
-         (acq-p (or (equal ord "acq") (equal ord "acqrel") (equal ord "sc")))
-         (rel-p (or (equal ord "rel") (equal ord "acqrel") (equal ord "sc")))
-         (dmb-p (or (equal ord "acqrel") (equal ord "sc"))))
+         (sc-p (equal ord "sc"))
+         (acq-p (or sc-p (equal ord "acq") (equal ord "acqrel")))
+         (rel-p (or sc-p (equal ord "rel") (equal ord "acqrel"))))
     (list (string-to-symbol (cat (if acq-p "ldaxr" "ldxr") wsfx))
           (string-to-symbol (cat (if rel-p "stlxr" "stxr") wsfx))
-          dmb-p)))
+          sc-p)))
 
-;; Extract explicit `(ord ...)` attribute from AIR instruction `ins`, defaulting to `"sc"`.
-(def xa-fs-a64-inst-ord (ins)
-  (let ((h (xa-air-v-get-attr (xa-air-inst-attrs ins) "ord")))
+;; Extract `(ord ...)` or, when `legacy-p`, `(attr ordering ...)` (never for `l.xbor`/`l.xband`, as in the verifier), defaulting to `"sc"`.
+(def xa-fs-a64-inst-ord (ins legacy-p)
+  (let* ((a (xa-air-inst-attrs ins)) (h (or (xa-air-v-get-attr a "ord") (and legacy-p (xa-air-v-get-attr a "ordering")))))
     (if (null h) "sc" (str (cdr h)))))
 
 ;; Map C11 fence order to AArch64 DMB barrier opcode (`dmb-ishld` for acquire, `dmb-ish` for release/acq-rel/seq-cst).

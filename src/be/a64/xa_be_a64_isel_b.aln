@@ -560,7 +560,7 @@
     (let* ((mo (xa-cmod-mt-opts cmod)) (mode (if (pairp mo) (xa-nth-safe 8 mo) nil)))
       (and (not (null mode)) (not (eq mode 'off))))))
 
-;; Lower ordered atomic `cas`, `xadd`, `xbor`, `xband`, or `xchg` via ARMv8.1-A LSE (`cas*`/`ldadd*`/`swp*`).
+;; Lower ordered atomic `cas`, `xadd`, `xbor`, `xband`, or `xchg` via ARMv8.1-A LSE; only `:seq-cst` keeps a trailing `dmb ish`, since `*al` covers `:acq-rel`.
 (def- xa-be-a64-emit-atomic-lse (kind mty ord dsts args loc-map vmap fr data-map st)
   (let* ((op-base (nth 0 args))
          (op-off (nth 1 args))
@@ -595,7 +595,7 @@
          (tmp2 (xa-be-a64-fr-tmp2 fr))
          (tmp3 (xa-be-a64-fr-tmp3 fr))
          (lse-op (xa-fs-a64-lse-op kind mty ord))
-         (dmb-p (or (equal ord "acqrel") (equal ord "sc")))
+         (dmb-p (equal ord "sc"))
          (s0 (->> st
                (xa-be-a64-emit-store-off 'x t0 29 tmp0 17)
                (xa-be-a64-emit-store-off 'x t1 29 tmp1 17)
@@ -2276,7 +2276,7 @@
              ((equal io-ord "io-acq") (xa-be-a64-e1 'dmb-oshld st))
              ((equal io-ord "io-rel") (xa-be-a64-e1 'dmb-osh st))
              ((equal io-ord "io-seq") (xa-be-a64-e1 'dsb-sy st))
-             (t (xa-be-a64-e1 (xa-fs-a64-fence-op (xa-fs-a64-inst-ord ins)) st)))))
+             (t (xa-be-a64-e1 (xa-fs-a64-fence-op (xa-fs-a64-inst-ord ins t)) st)))))
         (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (122 ;; 'z': l.zext
      (if (equal opstr "l.zext")
@@ -2418,7 +2418,7 @@
                (rem (if has-ty (cdr args) args))
                (akind (cond ((equal opstr "l.xadd") "xadd") ((equal opstr "l.xbor") "xbor")
                             ((equal opstr "l.xband") "xband") (t "xchg"))))
-          (xa-be-a64-emit-atomic-ord akind mty (xa-fs-a64-inst-ord ins) dsts rem loc-map vmap fr data-map st)))
+          (xa-be-a64-emit-atomic-ord akind mty (xa-fs-a64-inst-ord ins (or (equal akind "xadd") (equal akind "xchg"))) dsts rem loc-map vmap fr data-map st)))
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (else (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
 
@@ -2533,7 +2533,7 @@
         (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
                (mty (if has-ty (str (xa-air-v-op-arg1 (car args))) (str d0-ty)))
                (rem (if has-ty (cdr args) args)))
-          (xa-be-a64-emit-atomic-ord "cas" mty (xa-fs-a64-inst-ord ins) dsts rem loc-map vmap fr data-map st)))
+          (xa-be-a64-emit-atomic-ord "cas" mty (xa-fs-a64-inst-ord ins t) dsts rem loc-map vmap fr data-map st)))
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (98 ;; 'b': bitcast, bswap
      (cond
