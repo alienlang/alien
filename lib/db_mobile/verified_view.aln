@@ -296,7 +296,7 @@
     (match vv
       ((PrivView vbr raw plen sp)
        (cond
-         ((or (not (eq vbr vv-brand-fn)) (fx< off 0) (fx< length 0) (fx> length plen) (fx> off (fx- plen length)))
+         ((or (not (eq vbr vv-brand-fn)) (fx< off 0) (fx< length 0) (fx> off (fx- plen length)))
           (values nil vcache nil nil))
          ((or (fx= length 0) (null sp)) (values raw vcache nil nil))
          (t
@@ -418,18 +418,17 @@
 
   ;; Decode canonical signed 61-bit integer directly at raw[pos..pos+8) after block verification (nil if out of i61).
   (def- raw-i61-at ((raw ext-bytes) (pos i64)) -> (? i64)
-    (let ((v (ext-bytes-i64-at raw pos))) (if (fixnump v) (fx+ v 0) nil)))
+    (let ((v (ext-bytes-i64-at raw pos))) (if (fixnump v) v nil)))
 
   ;; Verify payload byte range [off, off + length) against bm; returns unboxed (values ok bm) (0 heap pairs!).
   (def- ensure-bm-span ((raw ext-bytes) (plen i64) (bcrcs str) (bm u8-vec) (off i64) (length i64))
       -> (values bool u8-vec)
     (cond
-      ((or (fx< off 0) (fx< length 0) (fx> length plen) (fx> off (fx- plen length))) (values nil bm))
+      ((or (fx< (fxor off length) 0) (fx> off (fx- plen length))) (values nil bm))
       ((fx= length 0) (values t bm))
       (t (ensure-bm-loop raw plen bcrcs bm (fxshr off 16) (fxshr (fx- (fx+ off length) 1) 16)))))
 
-  ;; Read verified canonical i61 PK at payload offset off using session bm; returns unboxed (values pk bm), pk nil on
-  ;; failure.
+  ;; Read a PK inside the validated PK array, verifying both blocks for a crossing lane.
   (def- sess-pk-at ((raw ext-bytes) (plen i64) (bcrcs str) (off i64) (bm u8-vec)) -> (values (? i64) u8-vec)
     (bind (ok bm1) (ensure-bm-span raw plen bcrcs bm off 8)
       (values (if ok (raw-i61-at raw (fx+ (sg/ADMS-HEADER-BYTES) off)) nil) bm1)))
