@@ -1,0 +1,165 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare 503 verify_num rows and 265 cuda_node_flash_sm90a rows (768 total).
+;;; An independent Python program computes the arithmetic and validation rows;
+;;; PTX digest and head rows are a snapshot of the emitted text today, kept to
+;;; detect drift. Transcripts match byte-for-byte at -O1 and -O2 on Linux and Win64.
+;;;
+;;; Rules held by rows:
+;;; - bf16-exp: 127, 128, 32767, 32768 and 65535 give 0, 1, 255, 0 and 255.
+;;; - f16-pack: (0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1) and (1, 31, 1023) give 0, 32768, 1024, 1 and 65535.
+;;; - u32-pack-le: zero bytes give 0, unit bytes in slots 0 to 3 give 1, 256, 65536 and 16777216, and (255, 255, 255, 255) gives 4294967295.
+;;; - u64 limb predicate: (0, 7), (4294967295, 7), (7, 0) and (7, 4294967295) give 1; (-1, 7), (4294967296, 7), (7, -1) and (7, 4294967296) give 0.
+;;; - u64-limb-add-lo and carry: (0, 0), (4294967295, 0), (4294967295, 1) and (4294967295, 4294967295) give low/carry 0/0, 4294967295/0, 0/1 and 4294967294/1.
+;;; - check-depth!: masked f32 backward depth 1 and 6 name the d1 and d6 entries; 0 and 7 give the flash depth must be in [1, 6] error.
+;;; - ptx-module-raw: masked f32 forward heads pair .version 7.1 with sm_80, 8.0 with sm_90 and 8.5 with sm_90a, then .address_size 64 and a blank line.
+;;;
+;;; All other rules of these modules are only sampled; a fault in them can pass.
+
+(import win64_parity_harness :as h)
+(import mt_test_helpers :only (tally3-check tally3-skip))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+
+;; Name the suite for the harness and fixture lookup.
+(def- suite-name () -> str "win64_verify_num_cuda_flash_parity")
+
+;; Read the fixed reference for each program, preserving the final newline.
+(def- references ((dir str)) -> (map str str) (!fs-ro !try)
+  (map "verify_num_rows" (sh/read-file-or (cat dir "/verify_num_rows.expected") "")
+       "cuda_flash_rows" (sh/read-file-or (cat dir "/cuda_flash_rows.expected") "")))
+
+;; Count newline-terminated lines in a transcript.
+(def- line-count ((text str) (pos i64) (acc i64)) -> i64
+  (let ((nl (string-find text "\n" pos)))
+    (if (fx< nl 0) acc (line-count text (fx+ nl 1) (fx+ acc 1)))))
+
+;; Verify exact data-row count before the closing complete line.
+(def- row-count-ok? ((want str) (expected i64)) -> bool
+  (and (s/ends-with want "\ncomplete\n")
+       (fx= (line-count want 0 0) (fx+ expected 1))))
+
+;; Check row-level changes in addition to the harness's byte-level controls.
+(def- row-tampering-refused? ((want str)) -> bool
+  (let* ((a (string-find want "\n" 0))
+         (b (if (fx< a 0) -1 (string-find want "\n" (fx+ a 1)))))
+    (and (fx>= b 0)
+         (let* ((p (fx+ a 1)) (q (fx+ b 1))
+                (first (sub want 0 p)) (second (sub want p q)) (rest (sub want q (len want))))
+           (and (not (h/same-bytes? want (cat first rest)))
+                (not (h/same-bytes? want (cat first second second rest)))
+                (not (h/same-bytes? want (cat second first rest)))
+                (not (h/same-bytes? want (cat first (sub second 0 (fx- (len second) 2)) "\n" rest)))
+                (not (h/same-bytes? want (cat first "wrong=row\n" rest))))))))
+
+;; Require the golden to match its expected row count and refuse tampering.
+(def- check-reference ((st (list i64)) (name str) (want (map str str)) (rows i64)) -> (list i64) !io
+  (let ((out (get-or want name "")))
+    (tally3-check st (cat name " golden transcript has " (str rows) " rows and rejects tampering")
+      (and (row-count-ok? out rows)
+           (row-tampering-refused? out)
+           (h/tampering-refused? out)))))
+
+;; Extract imports case-insensitively while preserving duplicates.
+(def- imports ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len dlls)) (s/sort-strings acc)
+    (imports dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Check the exact DLL set before running the linked binaries.
+(def- dlls-ok? ((image str)) -> bool !io
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let ((names (imports (pe/pefile-imports f) 0 nil)))
+       (or (equal names (list "kernel32.dll" "ws2_32.dll"))
+           (progn (print (cat "    observed imports: " (str names))) nil))))))
+
+;; Apply the same import check at each Windows optimization level.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (ok (dlls-ok? (sh/read-file-or (h/file-of env b ".exe") ""))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok)
+                  env (cdr bs)))))
+
+;; Pre-initialize a nonexistent Wine prefix so creation stderr never fails fixture runs.
+(def- ensure-prefix ((env h/Env) (tools h/Tools)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((pfx (h/env-prefix env)))
+    (cond
+      ((or (equal pfx "") (sh/file-p (cat pfx "/system.reg"))) t)
+      ((not (sh/mkdir-p pfx))
+       (progn (print (cat "    cannot create Wine prefix " pfx)) nil))
+      (t
+       (let* ((job (vec (h/wine-vars env tools) 300 (cat (h/env-dir env) "/wine-init")
+                        (list (h/tools-runner tools) "cmd" "/c" "exit" "0")))
+              (r (car (h/run-files env 1 (list job))))
+              (rc (at r 0))
+              (err (at r 2)))
+         (if (fx= rc 0) t
+           (progn (print (cat "    wine prefix init rc=" (str rc) " " err)) nil)))))))
+
+;; Build one Windows execution job with bounded timeout.
+(def- win-job ((env h/Env) (tools h/Tools) (b h/Build) (secs i64)) -> h/Job !exec
+  (vec (h/wine-vars env tools) secs (h/file-of env b ".run")
+       (list (h/tools-runner tools) (h/file-of env b ".exe"))))
+
+;; Queue the remaining Windows executables after prefix initialization.
+(def- win-jobs ((env h/Env) (tools h/Tools) (bs (list h/Build))) -> (list h/Job) !exec
+  (if (null bs) nil (cons (win-job env tools (car bs) 120) (win-jobs env tools (cdr bs)))))
+
+;; Require a clean exit, empty stderr, and exact golden transcript for each executable.
+(def- check-windows ((st (list i64)) (bs (list h/Build)) (runs (list h/Run)) (want (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car runs))
+           (ok (if (and (fx= (at r 0) 0) (equal (at r 2) ""))
+                   (h/same? (get-or want (h/title b) "") (at r 1))
+                   (progn (print (cat "    rc=" (str (at r 0)) " " (at r 2))) nil))))
+      (check-windows (tally3-check st (cat (h/label b) " prints the same bytes") ok)
+                     (cdr bs) (cdr runs) want))))
+
+;; Link, check imports, pre-initialize Wine if needed, and run the Windows fixtures.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (want (map str str)))
+  -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let ((linked (if (equal (h/tools-no-linker tools) "")
+                  (check-dlls (h/link-all st env bs tools) env bs) st))
+        (missing (h/missing tools)))
+    (cond
+      ((fx> (nth 1 linked) 0) linked)
+      ((not (equal missing "")) (tally3-skip linked "running Win64 fixtures" missing))
+      (t (let ((ready (tally3-check linked "Wine prefix is initialized" (ensure-prefix env tools))))
+           (if (fx> (nth 1 ready) 0) ready
+             (let* ((first (h/run-files env 1 (list (win-job env tools (car bs) 300))))
+                    (next (check-windows ready (list (car bs)) first want)))
+               (if (fx> (nth 1 next) 0) next
+                 (let ((jobs (win-jobs env tools (cdr bs))))
+                   (check-windows next (cdr bs) (h/run-files env (h/compilers) jobs) want))))))))))
+
+;; Both row programs at one optimization level and target.
+(def- builds ((opt str) (win bool)) -> (list h/Build)
+  (h/builds (list "verify_num_rows" "cuda_flash_rows") opt win))
+
+;; Compare each of the eight transcripts directly with its golden transcript.
+(def- suite ((g h/Guard) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (cat "tests/multi_target/fixtures/" (suite-name)))
+         (want (references dir))
+         (checked (check-reference (check-reference (list 0 0 0) "verify_num_rows" want 503)
+                                   "cuda_flash_rows" want 265))
+         (prefix (h/guard-prefix g))
+         (env (h/make-env "" (h/guard-dir g) (if (equal prefix "") (h/absolute (sh/getenv-or "WINEPREFIX" "")) prefix)
+                (not (equal prefix "")) (fx+ (sys-wall-seconds) 500)))
+         (linux (append (builds "-O1" nil) (builds "-O2" nil)))
+         (win (append (builds "-O1" t) (builds "-O2" t)))
+         (jobs (append linux win)))
+    (if (fx> (nth 1 checked) 0) checked
+      (let ((built (h/check-compiled checked env jobs (h/compile-all env dir jobs))))
+        (if (fx> (nth 1 built) 0) built
+          (let ((native (h/check-outputs built env linux nil nil want)))
+            (if (fx> (nth 1 native) 0) native (windows native env tools win want))))))))
+
+;; Preflight the tools and let the supervisor own process cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (tools (h/find-tools)) (strict (h/strict? args))
+         (code (h/refuse (suite-name) args "" tools strict)))
+    (if (fx>= code 0) code
+      (h/guarded-main (suite-name) 520 (h/own-server tools)
+        (lambda ((g h/Guard)) -> i64 (h/finish (suite-name) strict (suite g tools)))))))

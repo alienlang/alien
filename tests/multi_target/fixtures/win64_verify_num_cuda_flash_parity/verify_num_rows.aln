@@ -1,0 +1,545 @@
+(import ml.verify_num :as v)
+(import observe :as o)
+
+
+;; Binary16 fields, the repacked word and the roundtrip, per bit pattern.
+(def- f16-row ((b i64)) -> any !io
+  (let ((s (v/f16-sign b)) (e (v/f16-exp b)) (m (v/f16-mant b)))
+    (print (cat "f16-" (o/tag b) "=" (o/ints (list s e m (v/f16-pack s e m) (v/f16-roundtrip b)))))))
+
+;; Walk the f16 bit patterns in table order.
+(def- f16-rows ((xs (list i64))) -> any !io
+  (if (null xs) 0 (progn (f16-row (car xs)) (f16-rows (cdr xs)))))
+
+;; Bfloat16 fields, the repacked word and the roundtrip, per bit pattern.
+(def- bf16-row ((b i64)) -> any !io
+  (let ((s (v/bf16-sign b)) (e (v/bf16-exp b)) (m (v/bf16-mant b)))
+    (print (cat "bf16-" (o/tag b) "=" (o/ints (list s e m (v/bf16-pack s e m) (v/bf16-roundtrip b)))))))
+
+;; Walk the bf16 bit patterns in table order.
+(def- bf16-rows ((xs (list i64))) -> any !io
+  (if (null xs) 0 (progn (bf16-row (car xs)) (bf16-rows (cdr xs)))))
+
+;; Binary32 fields, the repacked word and the roundtrip, per bit pattern.
+(def- f32-row ((b i64)) -> any !io
+  (let ((s (v/f32-sign b)) (e (v/f32-exp b)) (m (v/f32-mant b)))
+    (print (cat "f32-" (o/tag b) "=" (o/ints (list s e m (v/f32-pack s e m) (v/f32-roundtrip b)))))))
+
+;; Walk the f32 bit patterns in table order.
+(def- f32-rows ((xs (list i64))) -> any !io
+  (if (null xs) 0 (progn (f32-row (car xs)) (f32-rows (cdr xs)))))
+
+;; Pack named f16 fields directly, apart from any extraction.
+(def- f16pack-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "f16pack-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "-" (o/tag (nth 2 t)) "="
+                 (str (v/f16-pack (nth 0 t) (nth 1 t) (nth 2 t)))))
+        (f16pack-rows (cdr xs))))))
+
+;; Pack named bf16 fields directly, apart from any extraction.
+(def- bf16pack-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "bf16pack-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "-" (o/tag (nth 2 t)) "="
+                 (str (v/bf16-pack (nth 0 t) (nth 1 t) (nth 2 t)))))
+        (bf16pack-rows (cdr xs))))))
+
+;; Pack named f32 fields directly, apart from any extraction.
+(def- f32pack-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "f32pack-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "-" (o/tag (nth 2 t)) "="
+                 (str (v/f32-pack (nth 0 t) (nth 1 t) (nth 2 t)))))
+        (f32pack-rows (cdr xs))))))
+
+;; Little-endian u16 bytes, the repacked value and the roundtrip.
+(def- u16-rows ((xs (list i64))) -> any !io
+  (if (null xs) 0
+    (let* ((u (car xs)) (b0 (v/u16-byte0 u)) (b1 (v/u16-byte1 u)))
+      (progn
+        (print (cat "u16-" (o/tag u) "=" (o/ints (list b0 b1 (v/u16-pack-le b0 b1) (v/u16-le-roundtrip u)))))
+        (u16-rows (cdr xs))))))
+
+;; Pack named u16 byte pairs directly.
+(def- u16pack-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "u16pack-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "="
+                 (str (v/u16-pack-le (nth 0 t) (nth 1 t)))))
+        (u16pack-rows (cdr xs))))))
+
+;; Little-endian u32 bytes, the repacked value and the roundtrip.
+(def- u32-rows ((xs (list i64))) -> any !io
+  (if (null xs) 0
+    (let* ((u (car xs)) (b0 (v/u32-byte0 u)) (b1 (v/u32-byte1 u))
+           (b2 (v/u32-byte2 u)) (b3 (v/u32-byte3 u)))
+      (progn
+        (print (cat "u32-" (o/tag u) "="
+                 (o/ints (list b0 b1 b2 b3 (v/u32-pack-le b0 b1 b2 b3) (v/u32-le-roundtrip u)))))
+        (u32-rows (cdr xs))))))
+
+;; Pack named u32 byte quads directly.
+(def- u32pack-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "u32pack-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "-" (o/tag (nth 2 t)) "-" (o/tag (nth 3 t)) "="
+                 (str (v/u32-pack-le (nth 0 t) (nth 1 t) (nth 2 t) (nth 3 t)))))
+        (u32pack-rows (cdr xs))))))
+
+;; Pack eight named bytes into the low and high u32 limbs.
+(def- u64bytes-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "u64bytes-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "-" (o/tag (nth 2 t)) "-" (o/tag (nth 3 t)) "-" (o/tag (nth 4 t)) "-" (o/tag (nth 5 t)) "-" (o/tag (nth 6 t)) "-" (o/tag (nth 7 t)) "="
+                 (o/ints (list (v/u64-lo-from-bytes (nth 0 t) (nth 1 t) (nth 2 t) (nth 3 t))
+                 (v/u64-hi-from-bytes (nth 4 t) (nth 5 t) (nth 6 t) (nth 7 t))))))
+        (u64bytes-rows (cdr xs))))))
+
+;; The u64 limb predicate, with each axis moved on its own first.
+(def- limb-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "limb-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "="
+                 (str (v/u64-limb-valid-p (nth 0 t) (nth 1 t)))))
+        (limb-rows (cdr xs))))))
+
+;; Low limb and carry of a u64 addition, around the 2^32 threshold.
+(def- add-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "add-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "="
+                 (o/ints (list (v/u64-limb-add-lo (nth 0 t) (nth 1 t))
+                 (v/u64-limb-add-carry (nth 0 t) (nth 1 t))))))
+        (add-rows (cdr xs))))))
+
+;; High limb of a u64 addition, carry included.
+(def- addhi-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "addhi-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "-" (o/tag (nth 2 t)) "="
+                 (str (v/u64-limb-add-hi (nth 0 t) (nth 1 t) (nth 2 t)))))
+        (addhi-rows (cdr xs))))))
+
+;; Philox u32 wrapping addition.
+(def- wrap-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "wrap-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "="
+                 (str (v/philox-u32-add-wrap (nth 0 t) (nth 1 t)))))
+        (wrap-rows (cdr xs))))))
+
+;; Philox counter low word, its carry, and a named high word plus carry.
+(def- inc-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "inc-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "-" (o/tag (nth 2 t)) "="
+                 (o/ints (list (v/philox-ctr-inc-lo (nth 0 t)) (v/philox-ctr-inc-carry (nth 0 t))
+                 (v/philox-ctr-inc-hi (nth 1 t) (nth 2 t))))))
+        (inc-rows (cdr xs))))))
+
+;; Philox key lane after a named number of Weyl rounds.
+(def- advance-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "advance-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "="
+                 (str (v/philox-rounds-advance (nth 0 t) (nth 1 t)))))
+        (advance-rows (cdr xs))))))
+
+;; GradScaler clamping, negative and degenerate bounds included.
+(def- clamp-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "clamp-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "-" (o/tag (nth 2 t)) "="
+                 (str (v/grad-scaler-clamp (nth 0 t) (nth 1 t) (nth 2 t)))))
+        (clamp-rows (cdr xs))))))
+
+;; GradScaler growth, backoff and repeated growth for one scale.
+(def- grad-rows ((xs (list (list i64)))) -> any !io
+  (if (null xs) 0
+    (let ((t (car xs)))
+      (progn
+        (print (cat "grad-" (o/tag (nth 0 t)) "-" (o/tag (nth 1 t)) "-" (o/tag (nth 2 t)) "-" (o/tag (nth 3 t)) "="
+                 (o/ints (list (v/grad-scaler-grow (nth 0 t) (nth 1 t) (nth 2 t))
+                 (v/grad-scaler-backoff (nth 0 t) (nth 1 t) (nth 2 t))
+                 (v/grad-scaler-sim-steps (nth 0 t) (nth 1 t) (nth 2 t) (nth 3 t))))))
+        (grad-rows (cdr xs))))))
+
+;; Bit patterns for the three float formats.
+(def- float-rows () -> any !io
+  (progn
+    (f16-rows (list
+    0 1 2 3 511 512 513 1023 1024 1025 2047 2048 4095 4096 8192 12345 14336 15359 15360 15361
+    16383 16384 17408 21845 29696 30719 30720 31743 31744 31745 32255 32256 32767 32768 32769
+    33791 33792 48127 48128 48129 43690 62464 64511 64512 64513 65534 65535 5120 6144 7167 7168
+    10240 11264 20480 21504 26624))
+    (bf16-rows (list
+    0 1 2 63 64 127 128 129 255 256 384 1024 4096 8192 12345 16255 16256 16257 16384 21845
+    25472 32511 32512 32639 32640 32641 32767 32768 32769 32896 43690 49023 49024 49025 65407
+    65408 65409 65534 65535 1920 2048 8064 16128 32000 32128 32384 48448 57344 65280 65344))
+    (f32-rows (list
+    0 1 2 4194303 4194304 8388607 8388608 8388609 16777216 1056964608 1065353215 1065353216
+    1065353217 1073741824 1090519040 123456789 305419896 570425344 2122317824 2130706431
+    2130706432 2130706433 2143289344 2147483647 2147483648 2147483649 2155872256 3212836863
+    3212836864 3212836865 3288334336 3758096384 4278190079 4286578688 4286578689 4294967294
+    4294967295 83886080 1006632960 2013265920 4000000000))))
+
+;; Direct packing rows, so a field shift cannot hide behind extraction.
+(def- pack-rows () -> any !io
+  (progn
+    (f16pack-rows (list
+    (list 0 0 0)
+    (list 1 0 0)
+    (list 0 1 0)
+    (list 0 0 1)
+    (list 1 31 1023)
+    (list 0 31 0)
+    (list 0 0 1023)
+    (list 1 0 1023)
+    (list 0 15 0)
+    (list 0 15 512)
+    (list 1 15 512)
+    (list 0 14 1023)
+    (list 0 16 1)
+    (list 1 30 17)
+    (list 0 1 1023)
+    (list 1 31 0)
+    (list 0 31 512)
+    (list 1 2 3)))
+    (bf16pack-rows (list
+    (list 0 0 0)
+    (list 1 0 0)
+    (list 0 1 0)
+    (list 0 0 1)
+    (list 1 255 127)
+    (list 0 255 0)
+    (list 0 0 127)
+    (list 1 0 127)
+    (list 0 127 0)
+    (list 0 127 64)
+    (list 1 127 64)
+    (list 0 126 127)
+    (list 0 128 1)
+    (list 1 254 17)
+    (list 0 1 127)
+    (list 1 255 0)
+    (list 0 255 64)
+    (list 1 2 3)))
+    (f32pack-rows (list
+    (list 0 0 0)
+    (list 1 0 0)
+    (list 0 1 0)
+    (list 0 0 1)
+    (list 1 255 8388607)
+    (list 0 255 0)
+    (list 0 0 8388607)
+    (list 1 0 8388607)
+    (list 0 127 0)
+    (list 0 127 4194304)
+    (list 1 127 4194304)
+    (list 0 126 8388607)
+    (list 0 128 1)
+    (list 1 254 12345)
+    (list 0 1 8388607)
+    (list 1 255 0)
+    (list 0 255 4194304)
+    (list 1 2 3)))))
+
+;; Little-endian values and named byte tuples for u16, u32 and u64 limbs.
+(def- byte-rows () -> any !io
+  (progn
+    (u16-rows (list
+    0 1 2 127 128 255 256 257 511 512 4096 12345 21845 32767 32768 43690 65279 65280 65281
+    65534 65535 1024 65025 32512 33023 4660 57005))
+    (u16pack-rows (list
+    (list 0 0)
+    (list 1 0)
+    (list 0 1)
+    (list 255 255)
+    (list 255 0)
+    (list 0 255)
+    (list 128 127)
+    (list 127 128)
+    (list 18 52)
+    (list 52 18)
+    (list 170 85)
+    (list 85 170)
+    (list 1 255)
+    (list 255 1)
+    (list 64 32)
+    (list 0 128)))
+    (u32-rows (list
+    0 1 255 256 257 65535 65536 65537 16777215 16777216 16777217 123456789 305419896 570425344
+    2147483647 2147483648 4278190079 4278190080 4294967294 4294967295 21845 43690 2863311530
+    1431655765 4278255360 16711935 65280 4294901760))
+    (u32pack-rows (list
+    (list 0 0 0 0)
+    (list 1 0 0 0)
+    (list 0 1 0 0)
+    (list 0 0 1 0)
+    (list 0 0 0 1)
+    (list 255 255 255 255)
+    (list 255 0 0 0)
+    (list 0 255 0 0)
+    (list 0 0 255 0)
+    (list 0 0 0 255)
+    (list 18 52 86 120)
+    (list 120 86 52 18)
+    (list 170 85 170 85)
+    (list 85 170 85 170)
+    (list 1 2 3 4)
+    (list 4 3 2 1)
+    (list 128 127 64 32)
+    (list 255 1 255 1)
+    (list 0 128 0 128)))
+    (u64bytes-rows (list
+    (list 0 0 0 0 0 0 0 0)
+    (list 255 255 255 255 255 255 255 255)
+    (list 1 0 0 0 0 0 0 0)
+    (list 0 0 0 0 0 0 0 1)
+    (list 0 1 0 0 0 0 0 0)
+    (list 0 0 0 0 1 0 0 0)
+    (list 18 52 86 120 154 188 222 240)
+    (list 240 222 188 154 120 86 52 18)
+    (list 255 255 255 255 0 0 0 0)
+    (list 0 0 0 0 255 255 255 255)
+    (list 170 85 170 85 85 170 85 170)
+    (list 1 2 3 4 5 6 7 8)
+    (list 8 7 6 5 4 3 2 1)
+    (list 128 127 64 32 16 8 4 2)
+    (list 255 1 255 1 1 255 1 255)
+    (list 0 128 0 128 128 0 128 0)))))
+
+;; Limb predicate and limb addition, each axis and threshold side named.
+(def- limb-rows-all () -> any !io
+  (progn
+    (limb-rows (list
+    (list -4294967296 7)
+    (list -2 7)
+    (list -1 7)
+    (list 0 7)
+    (list 1 7)
+    (list 7 7)
+    (list 4294967294 7)
+    (list 4294967295 7)
+    (list 4294967296 7)
+    (list 4294967297 7)
+    (list 8589934592 7)
+    (list 7 -4294967296)
+    (list 7 -2)
+    (list 7 -1)
+    (list 7 0)
+    (list 7 1)
+    (list 7 4294967294)
+    (list 7 4294967295)
+    (list 7 4294967296)
+    (list 7 4294967297)
+    (list 7 8589934592)
+    (list 0 0)
+    (list 4294967295 4294967295)
+    (list 0 4294967295)
+    (list 4294967295 0)
+    (list -1 -1)
+    (list 4294967296 4294967296)
+    (list -1 4294967295)
+    (list 4294967295 -1)
+    (list 4294967296 0)
+    (list 0 4294967296)
+    (list 2147483648 2147483648)
+    (list 1 4294967295)))
+    (add-rows (list
+    (list 0 0)
+    (list 4294967295 0)
+    (list 0 4294967295)
+    (list 4294967295 1)
+    (list 1 4294967295)
+    (list 4294967295 4294967295)
+    (list 4294967294 1)
+    (list 4294967294 2)
+    (list 2147483648 2147483648)
+    (list 2147483647 2147483648)
+    (list 2147483648 2147483649)
+    (list 1 1)
+    (list 255 1)
+    (list 256 65280)
+    (list 65535 1)
+    (list 123456789 987654321)
+    (list 305419896 570425344)
+    (list 4294967295 2)
+    (list 4294967294 4294967294)
+    (list 1073741824 3221225472)
+    (list 1073741824 3221225471)
+    (list 1073741824 3221225473)
+    (list 0 1)
+    (list 1 0)
+    (list 4000000000 294967295)
+    (list 4000000000 294967296)
+    (list 4000000000 294967297)))
+    (addhi-rows (list
+    (list 0 0 0)
+    (list 0 0 1)
+    (list 4294967295 0 0)
+    (list 4294967295 0 1)
+    (list 0 4294967295 1)
+    (list 4294967295 4294967295 0)
+    (list 4294967295 4294967295 1)
+    (list 4294967294 1 0)
+    (list 4294967294 1 1)
+    (list 4294967294 0 1)
+    (list 2147483648 2147483648 0)
+    (list 2147483648 2147483648 1)
+    (list 2147483647 2147483648 1)
+    (list 1 2 0)
+    (list 1 2 1)
+    (list 123456789 987654321 1)
+    (list 4000000000 294967295 0)
+    (list 4000000000 294967295 1)
+    (list 4000000000 294967296 0)
+    (list 255 255 1)
+    (list 65535 65535 1)
+    (list 4294967295 1 0)
+    (list 4294967295 1 1)))))
+
+;; Wrapping addition, counter increments and key rounds.
+(def- philox-rows () -> any !io
+  (progn
+    (wrap-rows (list
+    (list 0 0)
+    (list 4294967295 1)
+    (list 1 4294967295)
+    (list 4294967295 4294967295)
+    (list 4294967295 0)
+    (list 2147483648 2147483648)
+    (list 2654435769 1640531526)
+    (list 2654435769 1640531527)
+    (list 2654435769 1640531528)
+    (list 12345 67890)
+    (list 4000000000 4000000000)
+    (list 65535 65537)
+    (list 1 1)
+    (list 4294967294 1)
+    (list 4294967294 2)
+    (list 4294967294 3)
+    (list 305419896 570425344)
+    (list 0 4294967295)))
+    (inc-rows (list
+    (list 0 0 0)
+    (list 0 0 1)
+    (list 4294967295 0 1)
+    (list 4294967295 4294967295 1)
+    (list 4294967295 4294967295 0)
+    (list 4294967294 7 1)
+    (list 1 4294967295 0)
+    (list 1 4294967295 1)
+    (list 12345 67890 0)
+    (list 12345 67890 1)
+    (list 2147483647 2147483648 1)
+    (list 2147483648 2147483647 1)
+    (list 4294967295 1 1)
+    (list 0 4294967295 1)
+    (list 65535 65536 1)
+    (list 4294967294 4294967295 1)))
+    (advance-rows (list
+    (list 0 0)
+    (list 0 1)
+    (list 0 2)
+    (list 0 3)
+    (list 0 9)
+    (list 0 10)
+    (list 0 11)
+    (list 0 100)
+    (list 1 10)
+    (list 4294967295 0)
+    (list 4294967295 1)
+    (list 4294967295 2)
+    (list 4294967295 10)
+    (list 1640531526 1)
+    (list 1640531527 1)
+    (list 1640531528 1)
+    (list 1640531527 2)
+    (list 123456789 7)
+    (list 2654435769 1)
+    (list 2654435769 10)
+    (list 1003906242 5)
+    (list 7 64)
+    (list 7 65)
+    (list 4000000000 13)
+    (list 2147483648 10)))))
+
+;; Clamping plus growth, backoff and repeated growth.
+(def- grad-rows-all () -> any !io
+  (progn
+    (clamp-rows (list
+    (list -10 0 100)
+    (list 0 0 100)
+    (list 1 0 100)
+    (list 50 0 100)
+    (list 99 0 100)
+    (list 100 0 100)
+    (list 101 0 100)
+    (list -101 -100 -1)
+    (list -100 -100 -1)
+    (list -50 -100 -1)
+    (list -1 -100 -1)
+    (list 0 -100 -1)
+    (list 7 7 7)
+    (list 6 7 7)
+    (list 8 7 7)
+    (list -5 -5 5)
+    (list 5 -5 5)
+    (list 0 -5 5)
+    (list 536870913 1 536870912)
+    (list 536870912 1 536870912)
+    (list 0 1 536870912)
+    (list 1 1 536870912)
+    (list -4294967296 -1 1)
+    (list 4294967296 -1 1)))
+    (grad-rows (list
+    (list 1 1 1 0)
+    (list 1 1 1 5)
+    (list 1 1 2 1)
+    (list 1 1 2 2)
+    (list 2 1 4 1)
+    (list 2 1 4 2)
+    (list 3 1 5 1)
+    (list 3 1 6 1)
+    (list 3 1 7 1)
+    (list 5 3 100 0)
+    (list 5 3 100 1)
+    (list 5 3 100 10)
+    (list 100 3 100 3)
+    (list 3 3 100 4)
+    (list 7 4 100 2)
+    (list 8 4 100 2)
+    (list 9 4 100 2)
+    (list 15 8 16 1)
+    (list 16 8 16 9)
+    (list 17 1 1000 6)
+    (list 1024 1 536870912 20)
+    (list 536870912 1 536870912 3)
+    (list 268435456 1 536870912 1)
+    (list 268435457 1 536870912 1)
+    (list 2 2 3 7)
+    (list 99 50 100 5)
+    (list 50 50 50 5)
+    (list 51 50 100 1)
+    (list 1000000 999 2000000 4)
+    (list 31 16 64 3)))))
+
+;; End the transcript after the last result.
+(def xa-cli-main () -> i64 !io
+  (progn (float-rows) (pack-rows) (byte-rows) (limb-rows-all) (philox-rows)
+    (grad-rows-all) (print "complete") 0))
