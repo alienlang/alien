@@ -1,0 +1,307 @@
+;;; tests/ml/ffi/cuda_leaves/pure_drivers/bd13_lora.aln
+;;; The LoRA verbs of rt_cuda_lora.h: every GEMM and kernel launch of a QLoRA linear layer forward and backward in BF16 and FP16, the
+;;; fast path for alpha 0, the SGMV kernels, and the faults of the driver calls.
+
+(module bd13_lora
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import bd13_kit :as d)
+  (import bd13_kit :only (put-all!))
+  (export check-verbs! check-faults!)
+
+  (extern-c qlora-schedule "w4e_as_lora_build_qlora_sched"
+            ((req c-ptr) (rn i64) (slots c-ptr) (sn i64) (plan c-ptr) (pn i64) (cfg c-ptr) (cn i64) (out c-ptr)
+             (on i64)) -> i64)
+  (extern-c sgmv-schedule "w4e_as_lora_build_sgmv_sched"
+            ((req c-ptr) (rn i64) (slots c-ptr) (sn i64) (alpha i64) (out c-ptr) (on i64)) -> i64)
+
+  ;; Bits of the floats 1, 0.5, 2048 and 1 / 2048.
+  (def- one () -> i64 1065353216)
+  (def- half () -> i64 1056964608)
+  (def- f2048 () -> i64 1157627904)
+  (def- unscaled () -> i64 973078528)
+
+  ;; ---- Session ----
+
+  ;; A session with the LoRA kernels and cuBLAS on an sm_80 device. extra are further driver calls.
+  (def- open! ((extra str)) -> int !ffi
+    (let ((st (d/session! (d/tagged 97)
+                          (cat "cu.cuLaunchKernel cu.cuMemAlloc_v2 cu.cuMemFree_v2 cu.cuMemsetD32Async cu.cuEventCreate cu.cuEventRecord "
+                                             "cu.cuEventSynchronize cu.cuEventDestroy_v2 cublas.cublasGemmEx cublas.cublasSetMathMode " extra))))
+      (put-all! st "RtState" "cublas.loaded" 1 "cublas.handle" (d/tagged 3249))
+      (k/times (i 0 2) (k/w! (+ st (d/c "RtState.cu.lora_mod")) i (d/tagged 161)))
+      (k/times (i 0 (d/c-small "RT_LORA_FN_COUNT")) (k/w! (+ st (d/c "RtState.cu.lora_fn")) i (d/tagged (+ 512 i))))
+      (architecture! st "sm_80")
+      st))
+  ;; Sets the device architecture.
+  (def- architecture! ((st int) (sm str)) -> bool !ffi
+    (progn (ffi-memcpy (+ st (d/c "RtState.sm_arch")) (k/cstr sm) (fx+ (len sm) 1)) t))
+  ;; Ends the session.
+  (def- close! ((st int)) -> bool !ffi
+    (call-c-fn (c-fn (c-ptr) -> void) (d/c "fn:rt_cuda_lora_teardown") st)
+    (d/reset!))
+  ;; Changes the type or the size of slot i.
+  (def- retype! ((st int) (i i64) (ty str)) -> bool !ffi (d/fld! (d/slot st i) "RtSlot.dtype" (d/c (cat "DT_" ty))))
+  (def- resize! ((st int) (i i64) (n i64) (w i64)) -> bool !ffi (put-all! (d/slot st i) "RtSlot" "numel" n "nbytes" (* n w)))
+  ;; First byte of the scratch block.
+  (def- scratch ((st int)) -> int !ffi (d/rt st "cu.lora_scratch"))
+
+  ;; ---- Checks ----
+
+  ;; Whether launch i runs kernel fn, a RT_LORA_ name.
+  (def- runs? ((i i64) (fn str)) -> bool !ffi (= (d/launched-fn i) (+ 512 (d/c (cat "RT_LORA_" fn "_FN")))))
+
+  ;; One matrix of a GEMM: address and leading dimension.
+  (struct Mat (at int) (ld i64))
+  ;; Checks GEMM i: both transpositions, the sizes m, n and k, alpha, A, B, beta, C and the element types of A and B and of C.
+  (def- gemm! ((what str) (i i64) (ops str) (m i64) (n i64) (kk i64) (alpha i64) (a Mat) (z Mat) (beta i64) (c Mat) (ty str)
+               (cty str)) -> bool !ffi
+    (let ((want (list (d/c (cat "CUBLAS_OP_" (sub ops 0 1))) (d/c (cat "CUBLAS_OP_" (sub ops 1 2))) m n kk alpha (Mat-at a)
+                      (d/c (cat "CUDA_R_" ty))
+                      (Mat-ld a) (Mat-at z) (d/c (cat "CUDA_R_" ty)) (Mat-ld z) beta (Mat-at c) (d/c (cat "CUDA_R_"
+                                                                                                          cty)) (Mat-ld c)))
+          (got (k/listing (lambda ((j i64)) -> int (d/arg "gemm" i j)) 16)))
+      (k/chk! (cat what ": GEMM " (str i) " is " (format-sexp got)) (equal got want))))
+
+  ;; ---- The verbs ----
+
+  ;; The 13 tensors of a QLoRA layer with M rows, 32 outputs, 64 inputs, groups of 32 and rank 8.
+  (struct Layer (x int) (dy int) (w int) (sc int) (zp int) (a int) (b int) (h int) (g int) (y int) (dx int) (da int) (db int))
+  ;; The requests for it, forward and backward, with the numbers dims after the tensors.
+  (def- forward ((l Layer) (dims str)) -> str
+    (cat "QLORA_LINEAR_FWD " (d/handles (list (Layer-x l) (Layer-w l) (Layer-sc l) (Layer-zp l) (Layer-a l) (Layer-b l)
+                                              (Layer-h l) (Layer-y l)) " ")
+         " " dims))
+  (def- backward ((l Layer) (dims str)) -> str
+    (cat "QLORA_LINEAR_BWD "
+         (d/handles (list (Layer-x l) (Layer-dy l) (Layer-w l) (Layer-sc l) (Layer-zp l) (Layer-a l) (Layer-b l) (Layer-h l)
+                          (Layer-g l) (Layer-dx l)
+                          (Layer-da l) (Layer-db l)) " ")
+         " " dims))
+
+  ;; Device address of tensor i of a layer: they lie 64 KiB apart from 0x210000 on.
+  (def- at ((i i64)) -> int !ffi (d/tagged (+ 2097152 (* i 65536))))
+  ;; A layer with rows rows in slots 1 to 13. ty is the type of x, y and dx; dy and B have types of their own.
+  (def- layer! ((st int) (rows i64) (ty str) (dy str) (b str)) -> Layer !ffi
+    (make-Layer (tensor! st 1 ty (* rows 64)) (tensor! st 2 dy (* rows 32)) (tensor! st 3 "U32" 256) (tensor! st 4 "F32" 64)
+                (tensor! st 5 "F32" 64)
+                (tensor! st 6 "F32" 512) (tensor! st 7 b 256) (tensor! st 8 "F32" (* rows 8)) (tensor! st 9 "F32"
+                                                                                                       (* rows 8)) (tensor! st
+                                                                                                                            10 ty (* rows 32))
+                (tensor! st 11 ty (* rows 64)) (tensor! st 12 "F32" 512) (tensor! st 13 "F32" 256)))
+  ;; Fills slot i with n elements at its address.
+  (def- tensor! ((st int) (i i64) (ty str) (n i64)) -> int !ffi (d/slot! st i 1 ty n (+ 2097152 (* i 65536))))
+
+  ;; Only sm_80 and later have the kernels, and a warm-up reserves from 16 bytes to 118 MiB.
+  (def- check-warmup! ((st int)) -> bool !ffi
+    (architecture! st "sm_75")
+    (k/chk! "another verb is not ours" (= (d/Reply-value (d/dispatch! "cuda_lora" st "OTHER" "LORA_WARMUP")) 0))
+    (k/chk! "sm_75 is too old" (d/refused? (d/lora! st "LORA_WARMUP") -1 "ERR_UNSUPPORTED" "sm_80 or later"))
+    (architecture! st "sm_80")
+    (k/chk! "15 bytes are too few" (= (d/Reply-value (d/lora! st "LORA_WARMUP 15")) -1))
+    (d/reset!)
+    (k/chk! "4,096 bytes are reserved"
+      (and (d/ok? (d/lora! st "LORA_WARMUP 4096")) (= (d/rt st "cu.lora_scratch_bytes") 4096) (= (d/calls "alloc") 1))))
+
+  ;; Forward in BF16: the base product, the adapter's three-part product with A, and the update with B. When the groups divide the
+  ;; inputs the dequantizer needs no pitch, and with 48 inputs its pitch is 6.
+  (def- check-forward! ((st int) (l Layer)) -> bool !ffi
+    (d/reset!)
+    (k/chk! "forward" (d/ok? (d/lora! st (forward l "16 32 64 32 8 0.5"))))
+    (let* ((p (scratch st)) (x (make-Mat (at 1) 64)) (y (make-Mat (at 10) 32)) (h3 (+ p 3072)))
+      (k/chk! "3 GEMMs and 4 launches" (and (= (d/calls "gemm") 3) (= (d/calls "launch") 4)))
+      (k/chk! "dequantizer" (and (runs? 0 "DEQUANT") (d/params? 0 0 (list (at 3) (at 4) (at 5) p 256 0 2))))
+      (gemm! "forward" 0 "TN" 32 16 64 (one) (make-Mat p 64) x 0 y "16BF" "16BF")
+      (gemm! "forward" 1 "TN" 24 16 64 (one) (make-Mat p 64) x 0 (make-Mat h3 24) "16BF" "32F")
+      (gemm! "forward" 2 "TN" 32 16 8 (half) (make-Mat (at 7) 8) (make-Mat p 8) (one) y "16BF" "16BF"))
+    (resize! st 1 768 2)
+    (resize! st 3 192 4)
+    (resize! st 6 384 4)
+    (d/reset!)
+    (k/chk! "forward with 48 inputs" (d/ok? (d/lora! st (forward l "16 32 48 32 8 0.5"))))
+    (k/chk! "dequantizer with a pitch" (and (runs? 0 "DEQUANT") (d/params? 0 5 (list 6 2 2))))
+    (resize! st 1 1024 2)
+    (resize! st 3 256 4)
+    (resize! st 6 512 4))
+
+  ;; Backward in BF16 with alpha 0.5: dx = dy W + alpha G A, G = dy B, db = alpha dy' H and da = alpha G' x, where H and G are split in
+  ;; three parts. With alpha -0.0 only the base product remains, and db and da become 0.
+  (def- check-backward! ((st int) (l Layer)) -> bool !ffi
+    (d/reset!)
+    (k/chk! "backward" (d/ok? (d/lora! st (backward l "16 32 64 32 8 0.5"))))
+    (let* ((p (scratch st)) (x (make-Mat (at 1) 64)) (dy (make-Mat (at 2) 32)) (dx (make-Mat (at 11) 64)) (sums (+ p 768)))
+      (k/chk! "6 GEMMs and 9 launches" (and (= (d/calls "gemm") 6) (= (d/calls "launch") 9)))
+      (gemm! "dx = dy W" 0 "NN" 64 16 32 (one) (make-Mat p 64) dy 0 dx "16BF" "16BF")
+      (gemm! "H = x A'" 1 "TN" 24 16 64 (one) (make-Mat p 64) x 0 (make-Mat (+ p 3072) 24) "16BF" "32F")
+      (gemm! "G = dy B" 2 "NN" 8 16 32 (one) (make-Mat (at 7) 8) dy 0 (make-Mat (at 9) 8) "16BF" "32F")
+      (gemm! "dx += alpha G A" 3 "NN" 64 16 8 (half) (make-Mat (+ p 256) 64) (make-Mat p 8) (one) dx "16BF" "16BF")
+      (gemm! "db = dy' H" 4 "NT" 24 32 16 (one) (make-Mat p 24) dy 0 (make-Mat sums 24) "16BF" "32F")
+      (gemm! "da = G' x" 5 "NT" 64 24 16 (one) x (make-Mat p 24) 0 (make-Mat sums 64) "16BF" "32F")
+      (k/chk! "db is combined and scaled" (and (runs? 6 "COMBINE") (d/params? 6 0 (list sums (at 13) 256 8 (one) (half)))))
+      (k/chk! "da is combined and scaled" (and (runs? 8 "COMBINE") (d/params? 8 0 (list sums (at 12) 512 0 (one) (half))))))
+    (d/reset!)
+    (k/chk! "backward with alpha -0.0" (d/ok? (d/lora! st (backward l "16 32 64 32 8 -0.0"))))
+    (k/chk! "one GEMM and one launch" (and (= (d/calls "gemm") 1) (= (d/calls "launch") 1) (= (d/calls "memset") 2)))
+    (k/chk! "db, then da" (and (= (d/arg "memset" 0 0) (at 13)) (= (d/arg "memset" 1 0) (at 12)))))
+
+  ;; Forward in FP16: values are split at scale 2048, and an overflow check decides about a second pass without cuBLAS. A session whose
+  ;; math mode cannot be restored is poisoned.
+  (def- check-half! ((st int) (l Layer)) -> bool !ffi
+    (k/each (i '(1 10 7)) (retype! st i "F16"))
+    (d/reset!)
+    (k/chk! "forward in FP16" (d/ok? (d/lora! st (forward l "16 32 64 32 8 0.5"))))
+    (k/chk! "the retry flag is cleared once" (= (d/calls "memset") 1))
+    (k/chk! "split at 2048" (and (runs? 1 "SPLIT") (d/params? 1 7 (list (f2048)))))
+    (k/chk! "and back" (and (runs? 2 "COMBINE") (d/params? 2 4 (list (unscaled)))))
+    (k/chk! "overflow check and second pass" (and (runs? 4 "CHECK_F16") (runs? 6 "LINEAR")))
+    (d/reset!)
+    (d/fault! "math" 1)
+    (k/chk! "a math mode that stays changed poisons the session"
+      (and (d/refused? (d/lora! st (forward l "16 32 64 32 8 0.5")) -1 "ERR_SESSION_POISONED" "restore cuBLAS")
+           (not (= (d/rt st "poisoned") 0))))
+    (d/rt! st "poisoned" 0))
+
+  ;; Expansion with a base, without one and into its base, shrinking, and an output that is an input.
+  (def- check-sgmv! ((st int)) -> bool !ffi
+    (let* ((in (d/slot! st 20 1 "F32" 32 3211264)) (pages (d/slot! st 21 1 "BF16" 256 3276800))
+           (ids (d/slot! st 22 1 "I32" 4 3342336))
+           (out (d/slot! st 23 1 "BF16" 64 3407872)) (base (d/slot! st 24 1 "BF16" 64 3473408))
+           (expand! (lambda ((from int)) -> d/Reply
+                      (progn (d/reset!) (d/lora! st
+                                                 (cat "LORA_SGMV_EXPAND " (d/handles (list in pages ids from out) " ")
+                                                      " 4 2 16 8 1.0"))))))
+      (k/chk! "expansion onto a base" (d/ok? (expand! base)))
+      (k/chk! "its launch"
+        (and (= (d/calls "launch") 1) (runs? 0 "EXPAND") (d/params? 0 3 (list (d/tagged 3473408) (d/tagged 3407872)))
+             (d/params? 0 11 (list (one)))))
+      (k/chk! "expansion without a base" (and (d/ok? (expand! 0)) (= (d/arg "launch" 0 11) 0)
+                                              (= (d/arg "launch" 0 12) (d/tagged 3407872))))
+      (k/chk! "expansion in place" (and (d/ok? (expand! out)) (d/params? 0 3 (list (d/tagged 3407872) (d/tagged 3407872)))))
+      (d/reset!)
+      (k/chk! "shrinking" (d/ok? (d/lora! st (cat "LORA_SGMV_SHRINK " (d/handles (list out pages ids in) " ") " 4 2 16 8"))))
+      (k/chk! "its launch"
+        (and (runs? 0 "SHRINK") (= (d/arg "launch" 0 1) 2) (= (d/arg "launch" 0 2) 4)
+             (d/params? 0 3 (list (d/tagged 3211264)))))
+      (k/chk! "an output that is an input"
+        (let ((sc (k/dirty (d/c-small "sizeof(RtLoraSchedule)") 90)))
+          (and (= (sgmv! (request 1 (list 4 2 16 8 0))
+                         (leaf-slots (list (list 4096 32 "F32") (list 8192 256 "BF16") (list 12288 4 "I32")
+                                           (list 4096 64 "BF16") nil)) sc) -4)
+               (= (d/fld sc "RtLoraSchedule.nsteps") 0))))))
+
+  ;; ---- The leaves directly ----
+
+  ;; A leaf request with operation op and the numbers dims.
+  (def- request ((op i64) (dims (list int))) -> int !ffi
+    (let ((p (k/zbuf 96))) (k/w! p 0 op) (k/times (i 0 (len dims)) (k/w! p (+ i 2) (nth i dims))) p))
+  ;; The leaf view of live device tensors, each (address elements type), or nil for no tensor.
+  (def- leaf-slots ((xs (list (list any)))) -> int !ffi
+    (let* ((size (d/c-small "sizeof(RtLoraW4eSlot)")) (p (k/zbuf (* size (len xs)))))
+      (k/times (i 0 (len xs))
+        (let ((x (nth i xs)))
+          (if (null x) nil
+            (let* ((n (nth 1 x)) (bytes (* n (d/width (nth 2 x)))))
+              (put-all! (+ p (* size i)) "RtLoraW4eSlot" "dev_ptr" (nth 0 x) "numel" n "nbytes" bytes "alloc_bytes" bytes
+                        "dtype"
+                        (d/c (cat "DT_" (nth 2 x))) "flags" 3)))))
+      p))
+  ;; Status of the SGMV schedule for a request with alpha 1 and 5 tensors, built into sc.
+  (def- sgmv! ((req int) (slots int) (sc int)) -> int !ffi
+    (sgmv-schedule req 96 slots (* 5 (d/c-small "sizeof(RtLoraW4eSlot)")) (one) sc (d/c-small "sizeof(RtLoraSchedule)")))
+  ;; Field nm of step i of a schedule.
+  (def- step ((sc int) (i int) (nm str)) -> int !ffi
+    (d/fld (+ sc (d/c "RtLoraSchedule.steps") (* i (d/c "sizeof(RtLoraStep)"))) (cat "RtLoraStep." nm)))
+
+  ;; The verbs from warm-up to SGMV.
+  (def check-verbs! () -> bool !ffi
+    (k/scope
+      (let ((st (open! "cublas.cublasSetWorkspace_v2")))
+        (unwind-protect
+          (progn
+            (check-warmup! st)
+            (let ((l (layer! st 16 "BF16" "BF16" "BF16")))
+              (check-forward! st l)
+              (check-backward! st l)
+              (check-half! st l))
+            (check-sgmv! st))
+          (close! st)))))
+
+  ;; ---- Faults ----
+
+  ;; Backward with 20 rows and a full-precision B: in BF16 and FP16 through cuBLAS, and in BF16 without it, where dy is F32.
+  (def- check-types! ((st int) (ty str) (blas bool)) -> bool !ffi
+    (let* ((dy (if blas ty "F32")) (n (lambda () -> i64 (d/calls "launch")))
+           (l (layer! st 20 ty dy "F32")) (line (backward l "20 32 64 32 8 0.5")) (half? (equal ty "F16")))
+      (put-all! st "RtState" "cublas.loaded" (if blas 1 0) "cublas_calls" 0)
+      (d/reset!)
+      (k/chk! "backward" (d/ok? (d/lora! st line)))
+      (k/chk! "every GEMM is counted" (= (d/rt st "cublas_calls") (d/calls "gemm")))
+      (if (not blas) nil
+        (let ((want (d/c (if half? "CUDA_R_16F" "CUDA_R_16BF"))))
+          (k/chk! "one event" (= (d/calls "record") 1))
+          (k/chk! "types of the first GEMM" (and (= (d/arg "gemm" 0 7) want) (= (d/arg "gemm" 0 10) want)
+                                                 (= (d/arg "gemm" 0 14) want)))))
+      (if (not half?) nil
+        (k/chk! "the overflow check has a flag of its own"
+          (and (= (d/arg "memset" 0 0) (d/arg "launch" (- (n) 5) 9)) (not (= (d/arg "memset" 0 0) (scratch st))))))
+      (if (and blas (not half?)) (progn (check-splits! 0 0) (check-edges! st l line))
+        (let ((z (if blas (- (n) 4) 0)))
+          (k/chk! "second pass"
+            (and (= (d/arg32 "launch" (+ z 1) 15) 1) (= (d/arg "launch" (+ z 2) 1) 3) (= (d/arg "launch" (+ z 2) 2) 8)
+                 (d/params? (+ z 3) 15 (list (d/c (cat "DT_" ty)) 1)) (d/params? (+ z 3) 13 (list (d/c (cat "DT_" dy))))))))))
+
+  ;; Of the splits in three parts, from launch i on, the first starts at bit 0 and the other three at bit 8. seen counts them.
+  (def- check-splits! ((i i64) (seen i64)) -> bool !ffi
+    (cond ((>= i (d/calls "launch")) (k/chk! "four splits in three parts" (= seen 4)))
+          ((not (and (runs? i "SPLIT") (d/params? i 6 '(1)))) (check-splits! (+ i 1) seen))
+          (t (k/chk! "first bit of a split" (d/params? i 3 (list (if (= seen 0) 0 8)))) (check-splits! (+ i 1) (+ seen 1)))))
+
+  ;; Alpha 0, a launch that fails, and a stream change, which waits for the scratch block once.
+  (def- check-edges! ((st int) (l Layer) (line str)) -> bool !ffi
+    (d/reset!)
+    (k/chk! "alpha 0 clears db and da"
+      (and (d/ok? (d/lora! st (backward l "20 32 64 32 8 0"))) (= (d/arg "memset" 0 2) 256) (= (d/arg "memset" 1 2) 512)))
+    (d/reset!)
+    (d/fault! "launch" 1)
+    (k/chk! "a failed launch ends the call" (and (d/refused? (d/lora! st line) -1 "ERR_CUDA" "launch failed")
+                                                 (= (d/calls "launch") 2)))
+    (d/reset!)
+    (d/rt! st "cu.stream" (d/tagged 98))
+    (k/chk! "a new stream waits" (and (d/ok? (d/lora! st line)) (= (d/calls "stream-wait") 1))))
+
+  ;; Schedules for layers and pages that need more than one block of threads.
+  (def- check-schedules! () -> bool !ffi
+    (let* ((size (d/c-small "sizeof(RtLoraSchedule)")) (sc (k/dirty size 90))
+           (slots (leaf-slots (k/listing (lambda ((i i64)) -> any (list (* 4096 (+ i 1)) 2097152 "F16")) 12)))
+           (n (qlora-schedule (request 0 (list 1024 1024 64 32 8)) 96 (halved! slots 12) 480 (k/i64s (list 2 5 1 1 1 9 9 0)) 64
+                              (k/i64s (list 1 1048576 2097152 (half))) 32 sc size)))
+      (k/chk! "the overflow check covers 1,024 blocks"
+        (and (> n 3) (= (step sc (- n 3) "fn") (d/c "RT_LORA_CHECK_F16_FN")) (= (step sc (- n 3) "gx") 1024))))
+    (let ((pages (lambda ((ty str)) -> int
+                   (leaf-slots (list (list 4096 32 "F32") (list 8192 1040 "BF16") (list 12288 4 "I32") (list 16384 260 "BF16")
+                                     (list 20480 260 ty)))))
+          (req (request 1 (list 4 2 65 8 1))) (sc (k/dirty (d/c-small "sizeof(RtLoraSchedule)") 90)))
+      (k/chk! "65 outputs need two blocks" (and (= (sgmv! req (wide! (pages "BF16")) sc) 1) (= (step sc 0 "gx") 2)))
+      (k/chk! "a base of another type" (= (sgmv! req (wide! (pages "F32")) sc) -5))))
+  ;; Halves the element counts of n leaf tensors, so that each has twice the bytes it needs.
+  (def- halved! ((p int) (n i64)) -> int !ffi (progn (k/times (i 0 n) (d/fld! (+ p (* 40 i)) "RtLoraW4eSlot.numel" 1048576)) p))
+  ;; Gives leaf tensors 3 and 4 a size of 1,040 bytes.
+  (def- wide! ((p int)) -> int !ffi (progn (k/times (i 3 5)
+                                             (put-all! (+ p (* 40 i)) "RtLoraW4eSlot" "nbytes" 1040 "alloc_bytes" 1040)) p))
+
+  ;; Every fault and edge of the callers and leaves.
+  (def check-faults! () -> bool !ffi
+    (k/scope
+      (let* ((st (open! "")) (streams (k/zbuf (d/c-small "sizeof(RtCudaStreamsState)"))))
+        (d/fld! streams "RtCudaStreamsState.cuStreamWaitEvent" (d/c "fn:bd13_stream_wait"))
+        (d/rt! st "streams_state" streams)
+        (unwind-protect
+          (progn
+            (check-types! st "BF16" t)
+            (check-types! st "F16" t)
+            (check-types! st "BF16" nil)
+            (d/rt! st "cu.is_mock" 1)
+            (k/chk! "a mock device has no LoRA" (d/refused? (d/lora! st "LORA_WARMUP") -1 "ERR_UNSUPPORTED" "sm_80 or later"))
+            (d/rt! st "cu.is_mock" 0)
+            (check-schedules!))
+          (close! st))))))

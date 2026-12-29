@@ -1,0 +1,43 @@
+;;; tests/ml/ffi/cuda_leaves/pure_drivers/bd13_driver.aln
+;;; Calls the production C of rt_nccl_opt.h, rt_cuda_lora.h and rt_cuda_dcn_prod.h, inside ext/ml/alien_ml_rt.c, with recording mocks
+;;; for CUDA, cuBLAS and NCCL. tests/ml/ffi/cuda_leaves/m18_bd13_ncclopt_lora_dcn_abi_test.aln builds and runs it.
+;;; Usage: bd13_driver <bridge table>. The first failed check ends it with status 1 and a line that starts with "FAIL: ".
+
+(import w18_pure_drivers.driver_kit :as k)
+(import bd13_kit :as d)
+(import bd13_leaves :as leaves)
+(import bd13_nccl :as nccl)
+(import bd13_lora :as lora)
+(import bd13_dcn :as dcn)
+
+(extern-c bridge-open "bridge_open" ((table c-ptr)) -> i64)
+(extern-c mock-query "bd13_event_query" ((e c-ptr)) -> i32)
+
+;; The runtime looks up cuEventQuery with dlsym, here in this program.
+(def event-query ((e int)) -> i64 !ffi (mock-query e))
+(export-c "cuEventQuery" event-query ((e c-ptr)) -> i32)
+
+;; Runs every check with the bridge table at path, whose block outlives them all: first with plain device addresses and handles, then
+;; with the top byte 0xb4 in each.
+(def- run-checks! ((path str)) -> bool (!fs-ro !ffi)
+  (k/chk! "the bridge table has entries" (fx> (bridge-open (k/bytes-of (read-file path))) 0))
+  (run-pass! 0)
+  (run-pass! 12970366926827028480))
+;; Runs every check with top in each device address and handle.
+(def- run-pass! ((top int)) -> bool !ffi
+  (d/open-mocks! top)
+  (leaves/check-planners!)
+  (leaves/check-hostile!)
+  (nccl/check-multi!)
+  (lora/check-verbs!)
+  (dcn/check-verbs!)
+  (nccl/check-faults!)
+  (lora/check-faults!)
+  (dcn/check-parameters!))
+
+;; Entry point. All buffers are freed after a failure too, so Memcheck reports only errors of the code under test.
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi !try)
+  (let ((r (xa-try (lambda () -> bool (run-checks! (nth 1 (sys-argv)))))))
+    (k/drop-to 0)
+    (if (eq (at r 0) 'ok) (progn (print (cat "BD13_CALLER_OK " (str (k/checks)) " checks")) 0)
+      (progn (print-err (cat "FAIL: " (str (at r 1)) (if (= (d/tagged 0) 0) " (plain addresses)" " (tagged addresses)"))) 1))))

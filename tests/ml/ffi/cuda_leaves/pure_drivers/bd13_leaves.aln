@@ -1,0 +1,240 @@
+;;; tests/ml/ffi/cuda_leaves/pure_drivers/bd13_leaves.aln
+;;; The freestanding leaves behind rt_nccl_opt.h, rt_cuda_lora.h and rt_cuda_dcn_prod.h, called directly: 2,000 random inputs for
+;;; each planner against a reference written here, and hostile pointers and lengths, which must be refused without a fault.
+
+(module bd13_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (import bd13_kit :as d)
+  (import bd13_kit :only (put-all!))
+  (export check-planners! check-hostile!)
+
+  (extern-c dispatch-check "dllm_as_nccl_dispatch_check" ((verb c-ptr) (n i64) (toks i64)) -> i64)
+  (extern-c pack-policy "dllm_as_nccl_pack_policy"
+            ((pk c-ptr) (n i64) (mode i64) (st i64) (ctx i64) (flags i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c exec-plan "dllm_as_nccl_exec_plan" ((pl c-ptr) (n i64) (cap i64) (cuda i64) (ready i64) (out c-ptr) (on i64)) ->
+            i64)
+  (extern-c prepare-multi "dllm_as_nccl_prepare_multi"
+            ((tbl c-ptr) (tn i64) (in c-ptr) (in-n i64) (out c-ptr) (out-n i64) (op c-ptr) (op-n i64) (n i64) (epoch i64)
+             (meta c-ptr) (mn i64)
+             (work c-ptr) (wn i64)) -> i64)
+  (extern-c lora-check "w4e_as_lora_dispatch_check" ((verb c-ptr) (n i64) (sm c-ptr) (sn i64) (flags i64)) -> i64)
+  (extern-c scratch-policy "w4e_as_lora_scratch_policy" ((mode i64) (bytes i64) (cur i64) (gid i64) (flags i64)) -> i64)
+  (extern-c qlora-schedule "w4e_as_lora_build_qlora_sched"
+            ((req c-ptr) (rn i64) (slots c-ptr) (sn i64) (plan c-ptr) (pn i64) (cfg c-ptr) (cn i64) (out c-ptr)
+             (on i64)) -> i64)
+  (extern-c sgmv-schedule "w4e_as_lora_build_sgmv_sched"
+            ((req c-ptr) (rn i64) (slots c-ptr) (sn i64) (alpha i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c verb-schema "w4c_dcn_verb_schema" ((verb c-ptr) (n i64) (toks i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c pack-launch "w4c_dcn_pack_launch"
+            ((req c-ptr) (rn i64) (slots c-ptr) (sn i64) (plan c-ptr) (pn i64) (aux c-ptr) (an i64) (out c-ptr)
+             (on i64)) -> i64)
+  (extern-c ws-select "w4c_dcn_ws_select"
+            ((ents c-ptr) (en i64) (n i64) (cur u64) (floats i64) (cap i64) (out c-ptr) (on i64)) -> i64)
+
+  ;; Bits of r from sh on, modulo m.
+  (def- part ((r int) (sh i64) (m i64)) -> i64 (mod (u64-shr r sh) m))
+  ;; n rounded up to a multiple of m.
+  (def- round-up ((n i64) (m i64)) -> i64 (* (/ (+ n (- m 1)) m) m))
+  ;; 1 for true.
+  (def- bit ((x bool)) -> i64 (if x 1 0))
+  ;; Whether fields names of the object at p have the values vs.
+  (def- fields? ((p int) (type str) (names (list str)) (vs (list int))) -> bool !ffi
+    (or (null names) (and (= (d/fld p (cat type "." (car names))) (car vs)) (fields? p type (cdr names) (cdr vs)))))
+
+  ;; ---- Staging plan and pack policy of DIST_ALLREDUCE_MULTI ----
+
+  ;; One random plan. A captured collective on host tensors is refused with -2.
+  (def- check-exec-plan! ((i i64)) -> bool !ffi
+    (let* ((r (k/next64)) (op (part r 0 3)) (nd (part r 4 513)) (pad (if (= (mod i 10) 0) 0 (* 16 (part r 16 100000))))
+           (cap (part r 40 2)) (cuda (part r 41 2)) (ready (part r 42 2)) (pl (k/zbuf 112)) (got (k/dirty 64 90)))
+      (put-all! pl "DllmNcclMultiPlan" "red_op" op "nd" nd "pad_bytes" pad "flat_numel" (/ pad 4))
+      (let ((rc (exec-plan pl 112 cap cuda ready got 64)))
+        (if (and (= cap 1) (= cuda 0))
+          (k/chk! "a captured plan needs CUDA" (and (= rc -2) (= (d/fld got "DllmNcclExecPlan.use_kernel") 0)))
+          (let* ((kernel (bit (and (> nd 0) (= cuda 1) (= ready 1)))) (table (* kernel nd 64)) (head (round-up table 256)))
+            (k/chk! "staging plan"
+              (and (= rc 0)
+                   (fields? got "DllmNcclExecPlan"
+                            '("use_kernel" "table_bytes" "table_round" "block_bytes" "unpack_off" "nccl_red_op" "need_allreduce"
+                                           "need_block")
+                            (list kernel table head (+ head pad) (/ table 2) (nth op '(0 4 2)) (bit (> pad 0))
+                                  (bit (> (+ head pad) 0)))))))))))
+
+  ;; What the pack policy says in each mode. has reads one flag of the pack state, and fl one bit of the session flags.
+  (def- policy ((mode i64) (has (fn (str) bool)) (fl (fn (i64) bool)) (owned bool) (foreign bool)) -> i64
+    (let* ((usable (and (fl 0) (fl 1) (fl 2))) (blocked (and (fl 0) (or (fl 5) (fl 6))))
+           (idle (and usable (not (fl 4)) (not blocked)))
+           (mask (lambda ((xs (list bool))) -> i64 (mask-of xs 1))))
+      (cond
+        ((= mode 0)
+         (let ((free (and (fl 7) idle)))
+           (mask (list (and free (has "dev_desc")) (and free (has "host_desc") (has "host_pinned"))
+                       (and (has "host_desc") (not (has "host_pinned")))
+                       (and (not free) (has "host_desc") (has "host_pinned") blocked) (and free (has "ev")) (and free
+                                                                                                                 (has "up_stream"))
+                       (and free (has "mod")) (and (not free) (has "mod") blocked)))))
+        ((= mode 1) (if (has "tried") 0 (mask (list t (and (not (fl 8)) (fl 9))))))
+        ((= mode 2) (bit (and usable (not (fl 3)) (not (fl 5)))))
+        ((= mode 3) (cond ((not (and (has "usable") (not (has "unsafe")) owned)) 0) ((has "ev_pending") 2) (t 1)))
+        ((= mode 4) (cond ((not (and usable (not (fl 3)))) 0) ((not (has "tried")) 2)
+                          (t (bit (and (has "usable") (has "fn") owned)))))
+        ((= mode 5) (bit owned))
+        (foreign 0)
+        (t (let ((quiet (and (not (has "unsafe")) idle)))
+             (mask (list t quiet (and quiet (has "ev_pending") (has "cuEventQuery")))))))))
+  ;; The number whose bits are xs, lowest first.
+  (def- mask-of ((xs (list bool)) (w i64)) -> i64 (if (null xs) 0 (+ (if (car xs) w 0) (mask-of (cdr xs) (* 2 w)))))
+
+  ;; Fields of the pack state that bits 0 to 11 of the random word switch on, and their values then.
+  (def- pack-fields () -> (list (pair str i64))
+    (list (cons "tried" 1) (cons "usable" 1) (cons "unsafe" 1) (cons "ev_pending" 1) (cons "host_pinned" 1) (cons "mod" 17)
+          (cons "fn" 34)
+          (cons "host_desc" 51) (cons "dev_desc" 68) (cons "ev" 85) (cons "up_stream" 102) (cons "cuEventQuery" 119)))
+  ;; Position of nm in the pack fields.
+  (def- pack-bit ((nm str) (xs (list (pair str i64))) (i i64)) -> i64
+    (if (equal (car (car xs)) nm) i (pack-bit nm (cdr xs) (fx+ i 1))))
+
+  ;; One random pack state, session and mode.
+  (def- check-pack-policy! () -> bool !ffi
+    (let* ((r (k/next64)) (q (k/next64)) (pk (k/zbuf 96)) (owner (nth (part r 12 3) '(0 4096 39321)))
+           (ctx (nth (part r 14 3) '(0 8192 34952)))
+           (mode (mod q 7)) (flags (part q 8 1024)) (mask (k/dirty 8 90)))
+      (k/times (i 0 12) (let ((f (nth i (pack-fields)))) (d/fld! pk (cat "g_nccl_pack." (car f)) (* (part r i 2) (cdr f)))))
+      (put-all! pk "g_nccl_pack" "owner" owner "owner_ctx" ctx)
+      (k/chk! "pack policy"
+        (and (= (pack-policy pk 96 mode 4096 8192 flags mask 8) 0)
+             (= (ffi-read-u64 mask 0)
+                (policy mode (lambda ((nm str)) -> bool (= (part r (pack-bit nm (pack-fields) 0) 2) 1))
+                        (lambda ((i i64)) -> bool (= (mod (fxshr flags i) 2) 1))
+                        (and (not (= owner 39321)) (not (= ctx 34952))) (= owner 39321)))))))
+
+  ;; ---- LoRA scratch policy ----
+
+  ;; Largest scratch block; rt_cuda_lora.h asserts this value of RT_LORA_SCRATCH_MAX.
+  (def- scratch-max () -> i64 123731968)
+
+  ;; One random request: reserve (mode 0), lease in a capture (1) or warm up (2).
+  (def- check-scratch-policy! () -> bool !ffi
+    (let* ((r (k/next64)) (mode (mod r 3)) (bytes (part r 4 136314880))
+           (cur (if (= mode 2) (+ 2 (part r 32 4)) (part r 32 136314880)))
+           (gid (part r 40 265)) (fl (part r 50 8)) (ready (= (mod fl 2) 1)) (small (<= bytes (scratch-max)))
+           (want (cond
+                   ((= mode 0) (cond ((not (and ready small)) 0) ((<= bytes cur) 1) ((= (mod (/ fl 2) 2) 1) 0) (t 2)))
+                   ((= mode 1) (bit (and ready small (> gid 0) (< gid 258))))
+                   ((= cur 3) 0)
+                   ((and (= cur 4) (>= fl 4) (>= bytes 16) small) 1)
+                   (t -1))))
+      (k/chk! "scratch policy" (= (scratch-policy mode bytes cur gid fl) want))))
+
+  ;; ---- DCN stream workspaces ----
+
+  ;; One workspace: its stream, its size in floats, and its flags live (1), used by a graph (2) and has partial sums (4).
+  (struct Ws (stream int) (floats i64) (flags i64))
+  ;; Whether bit w of the flags of e is set.
+  (def- on? ((e Ws) (w i64)) -> bool (= (mod (/ (Ws-flags e) w) 2) 1))
+  ;; Index of the first workspace from i on that passes, or -1.
+  (def- first-ws ((es (list Ws)) (i i64) (pass (fn (Ws) bool))) -> i64
+    (cond ((null es) -1) ((pass (car es)) i) (t (first-ws (cdr es) (fx+ i 1) pass))))
+  ;; Whether e already holds floats partial sums, and the size that it grows to.
+  (def- fits? ((e Ws) (floats i64)) -> bool (or (= floats 0) (and (on? e 4) (>= (Ws-floats e) floats))))
+  (def- grown ((e Ws) (floats i64)) -> i64 (round-up (if (< (* 2 (Ws-floats e)) floats) floats (* 2 (Ws-floats e))) 65536))
+
+  ;; Status, action, index, flags and new size that the selection must give. After a refusal only the action counts, and for the
+  ;; stream's own workspace only the index too.
+  (def- selection ((es (list Ws)) (cur int) (floats i64) (cap i64)) -> (list i64)
+    (let* ((n (len es)) (own (first-ws es 0 (lambda ((e Ws)) -> bool (= (Ws-stream e) cur))))
+           (idle (first-ws es 0 (lambda ((e Ws)) -> bool (and (not (on? e 1)) (not (on? e 2))))))
+           (dead (first-ws es 0 (lambda ((e Ws)) -> bool (and (not (on? e 1)) (on? e 2)))))
+           (fresh (round-up floats 65536)) (sums (if (> floats 0) 2 0)))
+      (cond
+        ((and (>= own 0) (fits? (nth own es) floats)) (list 0 0 own))
+        ((= cap 1) (list -2 0))
+        ((>= own 0) (list 0 1 own 2 (grown (nth own es) floats)))
+        ((>= idle 0) (if (fits? (nth idle es) floats) (list 0 1 idle 1 0) (list 0 1 idle 3 (grown (nth idle es) floats))))
+        ((< n 32) (list 0 2 n sums fresh))
+        ((>= dead 0) (list 0 3 dead (+ sums 4) fresh))
+        (t (list -3 0)))))
+
+  ;; One random set of workspaces. Every fourth one is full, and in every eighth all are live.
+  (def- check-ws-select! ((i i64)) -> bool !ffi
+    (let* ((r (k/next64)) (n (if (= (mod i 4) 0) 32 (mod r 33)))
+           (es (k/listing (lambda ((j i64)) -> Ws
+                            (let ((e (k/next64)))
+                              (make-Ws (d/tagged (+ 4096 (* 16 j))) (* 64 (part e 0 65536))
+                                       (if (= (mod i 8) 0) (+ 1 (* 2 (part e 1 4))) (part e 20 8)))))
+                          n))
+           (cur (if (and (= (part r 7 2) 1) (> n 0)) (Ws-stream (nth (mod (u64-shr r 8) n) es)) (d/tagged 10066329)))
+           (floats (part r 16 200000)) (cap (part r 36 2)) (ents (k/buf (* 24 n))) (out (k/dirty 32 90)))
+      (k/times (j 0 n)
+        (let ((e (nth j es))) (k/w! ents (* 3 j) (Ws-stream e)) (k/w! ents (+ (* 3 j) 1) (Ws-floats e))
+          (k/w! ents (+ (* 3 j) 2) (Ws-flags e))))
+      (let ((want (selection es cur floats cap)))
+        (k/chk! "workspace selection"
+          (and (= (ws-select ents (* 24 n) n cur floats cap out 32) (car want)) (d/words? out (cdr want)))))))
+
+  ;; Compares every planner with its reference. The inputs are one sequence of a seeded generator.
+  (def check-planners! () -> bool !ffi
+    (k/seed64! 13624456490301806200)
+    (k/times (i 0 2000) (k/scope (check-exec-plan! i) (check-pack-policy!)))
+    (k/times (i 0 2000) (k/scope (check-scratch-policy!)))
+    (k/times (i 0 2000) (k/scope (check-ws-select! i))))
+
+  ;; ---- Hostile inputs ----
+
+  ;; n bytes that were 0x5a before the call.
+  (def- out ((n i64)) -> int !ffi (k/dirty n 90))
+
+  ;; The dist leaves refuse null pointers, negative lengths and short outputs, and clear an output that is long enough.
+  (def- hostile-dist! () -> bool !ffi
+    (let ((four (k/zbuf 4)) (mask (out 8)) (mask2 (out 8)) (plan (out 64)) (work (out 112)) (sum (k/bytes-of "sum")))
+      (k/chk! "dispatch: null verb" (= (dispatch-check 0 0 8) 0))
+      (k/chk! "dispatch: length -1" (= (dispatch-check four -1 8) 0))
+      (k/chk! "dispatch: least length" (= (dispatch-check four (k/imin) 8) 0))
+      (k/chk! "policy: null state" (and (= (pack-policy 0 96 0 0 0 0 mask 8) -1) (= (ffi-read-u64 mask 0) 0)))
+      (k/chk! "policy: length -1" (and (= (pack-policy four -1 0 0 0 0 mask2 8) -1) (= (ffi-read-u64 mask2 0) 0)))
+      (k/chk! "policy: null mask" (= (pack-policy four 96 0 0 0 0 0 8) -1))
+      (k/chk! "policy: short mask" (= (pack-policy four 96 0 0 0 0 four 4) -1))
+      (k/chk! "plan: null plan" (and (= (exec-plan 0 112 0 1 1 plan 64) -1) (= (ffi-read-u64 plan 0) 0)))
+      (k/chk! "plan: null output" (= (exec-plan four -1 0 1 1 0 0) -1))
+      (k/chk! "prepare: nothing at all" (= (prepare-multi 0 -1 0 -1 0 -1 0 -1 1 -1 0 -1 0 0) -10))
+      (k/chk! "prepare: no table" (and (= (prepare-multi 0 0 0 0 0 0 sum 3 1 0 0 0 work 112) -10)
+                                       (= (ffi-read-u64 work 0) 0)))))
+
+  ;; The LoRA leaves, with an architecture number that does not fit an int and a negative one.
+  (def- hostile-lora! () -> bool !ffi
+    (let ((verb (k/bytes-of "LORA_WARMUP")) (n (d/c-small "sizeof(RtLoraSchedule)")))
+      (k/chk! "check: null verb" (= (lora-check 0 -1 0 -1 0) 0))
+      (k/chk! "check: huge architecture" (= (lora-check verb 11 (k/bytes-of "sm_2147483648") 13 3) -1))
+      (k/chk! "check: negative architecture" (= (lora-check verb 11 (k/bytes-of "sm_-80") 6 3) -1))
+      (k/chk! "scratch: mode -1" (= (scratch-policy -1 (k/imax) (k/imin) 0 0) -1))
+      (k/chk! "scratch: -1 bytes" (= (scratch-policy 0 -1 0 0 1) 0))
+      (let ((sc (out n))) (k/chk! "QLoRA: null inputs"
+                                  (and (= (qlora-schedule 0 -1 0 -1 0 -1 0 -1 sc n) -1) (= (ffi-read-u64 sc 0) 0))))
+      (let ((sc (out n))) (k/chk! "SGMV: null inputs and a NaN"
+                                  (and (= (sgmv-schedule 0 -1 0 -1 2143289344 sc n) -1) (= (ffi-read-u64 sc 0) 0))))
+      (k/chk! "QLoRA: null output" (= (qlora-schedule 0 0 0 0 0 0 0 0 0 0) -1))))
+
+  ;; The DCN leaves. The last launch has a counter address so high that the row offset would wrap around.
+  (def- hostile-dcn! () -> bool !ffi
+    (let ((sc (out 64)) (ln (out 240)) (ln2 (out 240)) (ws (out 32)) (ws2 (out 32)) (req (k/zbuf 128)) (plan (k/zbuf 96))
+          (slots (k/zbuf 192))
+          (aux (k/i64s (list 0 18446744073709551515 0 0))))
+      (k/chk! "the C types have these sizes"
+        (equal (list (d/c "sizeof(W4cDcnSchema)") (d/c "sizeof(W4cDcnLaunch)") (d/c "sizeof(W4cReq)") (d/c "sizeof(W4cPlan)")
+                     (d/c "sizeof(W4cSlot)"))
+               (list 64 240 128 96 32)))
+      (k/chk! "schema: null verb" (and (= (verb-schema 0 -1 10 sc 64) 0) (= (d/fld sc "W4cDcnSchema.op") 0)))
+      (k/chk! "schema: null output" (= (verb-schema (k/zbuf 4) 1 1 0 0) -2))
+      (k/chk! "launch: null inputs" (and (= (pack-launch 0 -1 0 -1 0 -1 0 -1 ln 240) -1)
+                                         (= (d/fld ln "W4cDcnLaunch.fn_idx") 0)))
+      (d/fld! req "W4cReq.op" 3)
+      (put-all! plan "W4cPlan" "gx" 4 "bx" 256 "fn" 0)
+      (k/chk! "launch: counter address that wraps"
+        (and (= (pack-launch req 128 slots 192 plan 96 aux 32 ln2 240) -1) (= (d/fld ln2 "W4cDcnLaunch.fn_idx") 0)))
+      (k/chk! "workspaces: null entries" (and (= (ws-select 0 -1 1 0 (k/imax) 0 ws 32) -1)
+                                              (= (d/fld ws "W4cDcnWsPlan.action") 0)))
+      (k/chk! "workspaces: too many floats" (and (= (ws-select 0 0 0 0 (k/imax) 0 ws2 32) -4)
+                                                 (= (d/fld ws2 "W4cDcnWsPlan.action") 0)))))
+
+  ;; Runs the hostile calls of all 11 leaves.
+  (def check-hostile! () -> bool !ffi (k/scope (hostile-dist!) (hostile-lora!) (hostile-dcn!))))
