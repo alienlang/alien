@@ -157,7 +157,8 @@
 ;;;         python3) and the native 1 MiB throughput and hostile-input gates.
 ;;;   thrift   thrift_compact Thrift Compact decoder/encoder suite (--strict-types --caps none) and AArch64 -O2.
 ;;;   snappy   snappy raw Snappy block suite (--strict-types --caps fs-ro, independent-encoder fixtures), AArch64 -O2,
-;;;            and snappy_checked Snappy Raw Block & Framing v1.1 anti-CVE conformance (-O1/-O2/GC64K, -O2
+;;;            the refusal gates (ALLOC_BYTES <= 4 MB for 8 blocks with 2 MiB of junk behind a literal, 20,000 sandbox
+;;;            steps for a 2 MiB block with a bad last tag), and snappy_checked Snappy Raw Block & Framing v1.1 anti-CVE conformance (-O1/-O2/GC64K, -O2
 ;;;            --fail-on-opt-fallback, AArch64, Wasm32 compact).
 ;;;   parquet  parquet reader and parquet_write writer: zero-caps compile checks, the fixture/API suite
 ;;;         (--strict-types --caps fs-ro) and the crafted hostile-input suite in every mode and AArch64 -O2 under
@@ -1633,6 +1634,27 @@
     (if (fx> (car built) (car tally))
       (run-line-check repo-dir "regex prefilter sandbox fuel: 128 KiB of decoys within 320,000 steps"
         (list alien "--jit-aln" flat "--sandbox" "--max-steps" "320000" "--run" "scan") nil "-2" built)
+      built)))
+
+;; Refuses a 2 MiB block with a bad last tag inside the sandbox. One validation pass over its 32,770 tags and the setup take
+;; 15,661 steps; a second pass to name the error takes 26,644. The raw decoder is sliced out of the library source.
+(def- run-snappy-refusal-fuel ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((lib (read-file (sh/path-join repo-dir "lib/compress/snappy.aln")))
+         (a (string-find lib "  ;; Loads one to four little-endian" 0)) (b (string-find lib "  ;; Exact libsnappy 13-bit" 0))
+         (src (sh/path-join tmp-dir "snappy_fuel.aln")) (flat (sh/path-join tmp-dir "snappy_fuel_flat.aln"))
+         (_w (write-file src
+               (cat "(import result :as r)\n(import data.columnar_wire :as w)\n"
+                    (if (and (fx>= a 0) (fx> b a)) (s/replace-all (substring lib a b) "(def decompress" "(def- decompress") "")
+                    "(def- dbl ((x str) (k i64)) -> str (if (fx<= k 0) x (dbl (cat x x) (fx- k 1))))\n"
+                    "(def refuse () -> str\n"
+                    "  (match (decompress (cat (w/uvar 2097217) (bytes-byte 0) \"a\" (dbl (cat (bytes-byte 254) (bytes-byte 1) (bytes-byte 0)) 15)\n"
+                    "                          (bytes-byte 254) (bytes-byte 0) (bytes-byte 0)))\n"
+                    "    ((r/Err e) e) ((r/Ok _) \"accepted\")))\n")))
+         (built (run-marker-check repo-dir "snappy refusal sandbox fuel: expand macros"
+                  (list alien "--lib-dir" "lib" "--file" src "--expand-macros" "--out" flat) nil nil tally)))
+    (if (fx> (car built) (car tally))
+      (run-line-check repo-dir "snappy refusal sandbox fuel: a 2 MiB block with a bad last tag within 20,000 steps"
+        (list alien "--jit-aln" flat "--sandbox" "--max-steps" "20000" "--run" "refuse") nil "\"snappy: invalid copy offset or length\"" built)
       built)))
 
 ;; Checks one real file's round trips and level 6 compression ratio through an entry of tests/stdlib/codec/compression/deflate_test.aln.
@@ -5575,12 +5597,15 @@
       (rat run-pure-a64 "thrift_compact_w8d" "tests/stdlib/codec/thrift_compact_w8d_test.aln")
       (rat run-pure-wasm32-compact "thrift_compact_w8d" "tests/stdlib/codec/thrift_compact_w8d_test.aln")))
     ;; Section snappy: zero-caps compile check of snappy, its suite (fixtures read with fs-ro) in every mode and
-    ;; on AArch64, pure Wave-7W regression suite (native + Wasm32 compact no-tail-call), the raw and framed
-    ;; malformed-input boundary matrix, and snappy_checked.
+    ;; on AArch64, pure Wave-7W regression suite (native + Wasm32 compact no-tail-call), the allocation and step gates on
+    ;; refused blocks, the raw and framed malformed-input boundary matrix, and snappy_checked.
     (sec "snappy" '((rat run-pdf-compiles ("compress.snappy"))
       (ra run-modes "snappy --strict-types --caps fs-ro" "tests/stdlib/codec/snappy_test.aln" ("--strict-types" "--caps" "fs-ro") "ALL_TESTS_PASSED" all)
       (ra run-modes "snappy_w7w --strict-types --caps none" "tests/stdlib/codec/snappy_w7w_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-wasm32-compact "snappy_w7w" "tests/stdlib/codec/snappy_w7w_test.aln")
+      (rat run-peak-live-cases "snappy junk behind a literal" "tests/stdlib/codec/snappy_w7w_test.aln" strict ("junk-behind-literal") "SNAPPY_JUNK_OK"
+        (mem 4194304 4000000 0) (o1 o2))
+      (rat run-snappy-refusal-fuel)
       (rat run-caps-a64 "snappy" "tests/stdlib/codec/snappy_test.aln" "fs-ro")
       (r run-line-check "snappy malformed raw and framed boundary matrix"
         ((repo "build/alien-run") "--lib-dir" "lib"
