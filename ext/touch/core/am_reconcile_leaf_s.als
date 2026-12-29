@@ -116,7 +116,7 @@
 ;; Pay for n units of work, or none if n is negative, or return the error once it runs out.
 (def- charge ((r (ptr u32 mut)) (n i64)) -> i64
   (let ((left i64 (- (ptr-load-u32 r (offsetof Rec work)) (if (< n 0) 0 n))))
-    (ptr-put-u32! r (offsetof Rec work) (if (< left 0) 0 left))
+    (ptr-put-u32! r (offsetof Rec work) (bit-and (if (< left 0) 0 left) 0xffffffff))
     (return (if (< left 0) -5 0))))
 
 ;; The property `id` of the node at p, or 0. A property has four words: its u16 id and from bit 16 whether it's a
@@ -352,16 +352,16 @@
         (y i64 0) (max i64 0))
     (if (= (bit-and look 255) 6) (return (call-leaf set-text m r p (if (= full 0) o 0))))
     (if (= (bit-and look 255) 9)
-      (progn
+      (let ((lid i64 (field-get Node list n 0)))
         (if (= full 0)
           (progn
-            (set! a (call-leaf seek m r (field-get Node list n 0) old (+ old (call-leaf get m (+ old 28)))))
+            (set! a (call-leaf seek m r lid old (+ old (call-leaf get m (+ old 28)))))
             (if (!= a 0)
               (progn
                 (set! gen (call-leaf get m (+ a 48)))
                 (set! y (call-leaf get m (+ a 52)))
                 (if (= o 0) (set! look 512))))
-            (set! a (call-leaf seek m r (field-get Node list n 0) (ptr-load-u32 r (offsetof Rec scrolls))
+            (set! a (call-leaf seek m r lid (ptr-load-u32 r (offsetof Rec scrolls))
                                (ptr-load-u32 r (offsetof Rec scrolls_end))))
             (if (!= a 0) (set! y (call-leaf get m (+ a 20))))
             (if (!= (bit-and look 512) 0) (progn (set! gen (+ gen 1)) (set! y 0)))))
@@ -382,7 +382,7 @@
     (if (< max 0) (set! max 0))
     (if (> y max) (set! y max))
     (field-put! Node look n 0 look)
-    (field-put! Node jump n 0 gen)
+    (field-put! Node jump n 0 (bit-and gen 0xffffffff))
     (field-put! Node scroll n 0 (if (< y 0) 0 y))
     (field-put! Node max_scroll n 0 max)
     (return 0)))
@@ -439,7 +439,8 @@
     (ptr-put-u32! r (offsetof Rec order) (bit-and order 0xffffffff))
     (ptr-put-u32! r (offsetof Rec list) (bit-and list 0xffffffff))
     (if (= full 0)
-      (if (!= (call-leaf get m (+ old 8)) 0) (set! next (call-leaf get m (+ old 8)))))
+      (let ((onext i64 (call-leaf get m (+ old 8))))
+        (if (!= onext 0) (set! next onext))))
     (while (< k n)
       (let* ((i i64 (if (= order 0) k (load-u32 m (+ order (* k 4))))) (p i64 (+ fresh (+ (* i 144) 64))) (o i64 0)
              (id i64 next)
@@ -469,7 +470,7 @@
 (def- move ((m (slice u8 mut)) (r (ptr u32 mut)) (p i64)) -> i64
   (let* ((o i64 (+ (ptr-load-u32 r (offsetof Rec old)) (- (* (call-leaf get m (+ p 140)) 144) 80)))
          (first i64 (call-leaf get m (+ o 16))) (on i64 (* (call-leaf get m (+ o 20)) 4))
-         (cn i64 (call-leaf get m (+ p 20))) (mem i64 (ptr-load-u32 r (offsetof Rec mem)))
+         (cn i64 (call-leaf get m (+ p 20))) (pid i64 (call-leaf get m (+ p 8))) (mem i64 (ptr-load-u32 r (offsetof Rec mem)))
          (rank i64 (call-leaf alloc r (+ on (+ (* cn 24) 16))))
          (inverse i64 (+ (- (ptr-load-u32 r (offsetof Rec inverse)) (- rank 4)) (* first 4)))
          (c i64 (+ (ptr-load-u32 r (offsetof Rec fresh)) (+ (* (call-leaf get m (+ p 16)) 144) 64))) (i i64 rank)
@@ -495,7 +496,7 @@
     (set! row (+ row k))
     (set! i (+ row k))
     (while (> c 0)
-      (let ((q i64 (call-leaf op m r 13 6 (call-leaf get m (+ p 8)))))
+      (let ((q i64 (call-leaf op m r 13 6 pid)))
         (put-u64! m (+ q 5) (bit-or (call-leaf get m (call-leaf get m (+ row (* (call-leaf get m i) 4))))
                                     (shl (call-leaf get m (+ i k)) 32))))
       (set! i (+ i 4))
@@ -537,9 +538,10 @@
             (if (!= fill 0) (put-u32! m c x))
             (put-u32! m d (bit-and (+ c 4) 0xffffffff)))
           (set! i (+ i 4))))
-      (ptr-put-u32! r (offsetof Rec list) (bit-and to 0xffffffff))
-      (set! to from)
-      (set! from (ptr-load-u32 r (offsetof Rec list)))
+      (let ((prev i64 from))
+        (ptr-put-u32! r (offsetof Rec list) (bit-and to 0xffffffff))
+        (set! from to)
+        (set! to prev))
       (set! shift (+ shift bits)))
     (return 0)))
 
@@ -573,9 +575,10 @@
            (v i64 (if (< b last) (bit-and (call-leaf get m b) 65535) 65536))
            (key i64 (if (< u v) u v)) (go i64 1) (q i64 0))
       (if (= u v)
-        (if (= (call-leaf get m a) (call-leaf get m b))
-          (if (and (= step 16) (!= (shr (call-leaf get m a) 16) 0)) (set! go (- 1 (call-leaf same-text m r b a)))
-            (if (= (call-leaf get m (+ a 4)) (call-leaf get m (+ b 4))) (set! go 0)))))
+        (let ((wa i64 (call-leaf get m a)))
+          (if (= wa (call-leaf get m b))
+            (if (and (= step 16) (!= (shr wa 16) 0)) (set! go (- 1 (call-leaf same-text m r b a)))
+              (if (= (call-leaf get m (+ a 4)) (call-leaf get m (+ b 4))) (set! go 0))))))
       (if (and (!= own 0) (or (= key 100) (= key 13))) (set! go (if (and (= own 2) (<= u v)) 1 0)))
       (if (!= go 0)
         (if (<= u v) (call-leaf put m r id a step)
@@ -707,18 +710,19 @@
 ;; Remove the old nodes without a new one from their parents, then destroy them, both in post-order.
 (def- remove ((m (slice u8 mut)) (r (ptr u32 mut))) -> i64
   (let* ((old i64 (ptr-load-u32 r (offsetof Rec old))) (mem i64 (ptr-load-u32 r (offsetof Rec mem)))
+         (inv i64 (ptr-load-u32 r (offsetof Rec inverse)))
          (order i64 (call-leaf walk m r old 1)) (end i64 (+ order (* (call-leaf get m (+ old 4)) 4))) (i i64 order)
          (tag i64 4))
     (if (< order 0) (return order))
     (ptr-put-u32! r (offsetof Rec mem) mem)
     (while (< tag 6)
       (let* ((k i64 (call-leaf get m i)) (p i64 (+ old (+ (* k 144) 64))) (up i64 0))
-        (if (= (call-leaf get m (+ (ptr-load-u32 r (offsetof Rec inverse)) (+ (* k 4) 4))) 0)
-          (if (= tag 5) (call-leaf op m r 5 5 (call-leaf get m (+ p 8)))
-            (progn
-              (set! up (call-leaf get m (+ p 12)))
-              (if (!= up 0) (call-leaf set m (+ (call-leaf op m r 9 4 (call-leaf id-of m old up)) 5)
-                                       (call-leaf get m (+ p 8))))))))
+        (if (= (call-leaf get m (+ inv (+ (* k 4) 4))) 0)
+          (let ((pid i64 (call-leaf get m (+ p 8))))
+            (if (= tag 5) (call-leaf op m r 5 5 pid)
+              (progn
+                (set! up (call-leaf get m (+ p 12)))
+                (if (!= up 0) (call-leaf set m (+ (call-leaf op m r 9 4 (call-leaf id-of m old up)) 5) pid)))))))
       (set! i (+ i 4))
       (if (>= i end) (progn (set! i order) (set! tag (+ tag 1)))))
     (return 0)))
@@ -856,9 +860,10 @@
     (if (= sink 0) (return -7))
     (ptr-put-u32! r (offsetof Rec sink) (bit-and sink 0xffffffff))
     (if (= full 2)
-      (let ((back i64 (- (call-leaf get m (+ old 28)) (call-leaf get m (+ old 24)))))
-        (call-leaf copy m (ptr-load-u32 r (offsetof Rec fresh)) old (+ (* (call-leaf get m (+ old 4)) 144) 64))
-        (call-leaf copy m (+ (ptr-load-u32 r (offsetof Rec fresh)) back) (+ old back) (call-leaf get m (+ old 24)))
+      (let* ((sz i64 (call-leaf get m (+ old 24))) (fr i64 (ptr-load-u32 r (offsetof Rec fresh)))
+             (back i64 (- (call-leaf get m (+ old 28)) sz)))
+        (call-leaf copy m fr old (+ (* (call-leaf get m (+ old 4)) 144) 64))
+        (call-leaf copy m (+ fr back) (+ old back) sz)
         (ptr-put-u32! r (offsetof Rec scrolling) 1))
       (progn
         (set! rc (call-leaf link m r))
@@ -867,9 +872,10 @@
         ;; trees: 40 bytes for a node's create, insert and frame, 57 more for one that scrolls, and at most 5/4 of what
         ;; the tree stores for the rest. For the others write a trial, unmetered. Under the UI profile a patch that's
         ;; too long is a shortage of memory.
-        (let ((n i64 (call-leaf get m (+ (ptr-load-u32 r (offsetof Rec fresh)) 4)))
-              (extra i64 (+ (call-leaf get m (+ (ptr-load-u32 r (offsetof Rec fresh)) 24)) 32))
-              (work i64 (ptr-load-u32 r (offsetof Rec work))))
+        (let* ((fr i64 (ptr-load-u32 r (offsetof Rec fresh)))
+               (n i64 (call-leaf get m (+ fr 4)))
+               (extra i64 (+ (call-leaf get m (+ fr 24)) 32))
+               (work i64 (ptr-load-u32 r (offsetof Rec work))))
           (if (or (> (+ (+ (* n 40) (* (ptr-load-u32 r (offsetof Rec scrolling)) 57)) (+ extra (shr extra 2)))
                      (ptr-load-u32 r (offsetof Rec cap))) (> (+ (* n 4) (shr extra 3)) 65536))
             (progn
