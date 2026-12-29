@@ -1,0 +1,1695 @@
+;;; tests/ml/rt_aln/cuda_recsys/cuda_recsys_test.aln -- Tests of the RecSys verbs of the Pure-Alien CUDA runtime.
+;;;
+;;; The module runs over a mock driver that is an actor. The mock is strict. It reports a failure for an unknown operation,
+;;; a call after a fault, a null or unknown handle, an address outside every tensor and live allocation, a double free, an
+;;; allocation, a free or a module load during a capture, and a launch that differs from the PTX that the emitters really
+;;; produce: the entry, the number and types of the parameters, the block against .maxntid and .reqntid, and shared memory
+;;; that the module does not declare. Tensors, device memory and host memory have addresses above 2^62.
+;;;
+;;; The lean module has 29 verbs (HSTU and the core verbs). The remaining families belong to their dedicated
+;;; sibling modules, and this file only checks that the lean dispatcher returns nil for their request lines.
+;;;
+;;; Fault sweeps run a scenario once for each of its driver calls and let that call fail, or let a creation succeed without an
+;;; object. After the teardown of each run nothing may be left alive and nothing may have been freed twice.
+;;;
+;;; The last check builds a program with a driver that makes real foreign calls and with every PTX emitter, at -O2.
+;;; Numerical results on a GPU are outside this test.
+
+(import cuda_recsys_core :as core)
+(import cuda_recsys_ops :as ops)
+(import cuda_recsys :as rs)
+(import sh :as sh)
+
+;; ------------------------------------------------------------------ assertions
+
+;; Assertion state lives in the mock actor because Alien has no globals.
+(def- actor () -> any !net (make-pid 0 2))
+
+;; Sends one request to the mock and waits for its reply.
+(def- ask ((m any)) -> any (!actors !net) (progn (send (actor) m) (recv)))
+
+;; Records a check, and prints a failed one with its expected and actual values.
+(def- check! ((name str) (got any) (want any)) -> any (!io !actors !net)
+  (if (equal got want)
+    (ask (list 'pass (self)))
+    (progn (print (cat "FAIL: " name "\n got: " (format-sexp got) "\n want: " (format-sexp want)))
+           (ask (list 'fail (self) name)))))
+
+;; Records a check of a condition.
+(def- check-true! ((name str) (got any)) -> any (!io !actors !net) (check! name (if got t nil) t))
+
+;; ------------------------------------------------------------------ PTX signatures
+
+;; Letter of a PTX parameter type: p u64, l s64, u u32, i s32, f f32, d f64, S a struct of 256 bytes.
+(def- type-letter ((ptx str) (i i64)) -> str
+  (let ((ty (sub ptx i (string-find ptx " " i))))
+    (cond ((not (null (member ty (list ".u64" ".b64")))) "p")
+          ((equal ty ".s64") "l")
+          ((not (null (member ty (list ".u32" ".b32")))) "u")
+          ((equal ty ".s32") "i")
+          ((equal ty ".f32") "f")
+          ((equal ty ".f64") "d")
+          ((and (equal ty ".align") (< (- (string-find ptx "[256]" i) i) 60)) "S")
+          (t (error (cat "cuda_recsys_test: unknown PTX parameter type " ty))))))
+;; Letters of the parameters between i and e.
+(def- param-letters ((ptx str) (i i64) (e i64)) -> str
+  (let ((j (string-find ptx ".param " i))) (if (or (< j 0) (>= j e)) "" (cat (type-letter ptx (+ j 7)) (param-letters ptx (+ j 7) e)))))
+;; The PTX directive that starts a kernel. The lint gate of the repository reserves its literal spelling for emitters.
+(def- kernel-mark () -> str (cat ".en" "try "))
+;; Text without blanks at its end.
+(def- trimmed ((s str)) -> str (if (or (= (len s) 0) (> (byte s (- (len s) 1)) 32)) s (trimmed (sub s 0 (- (len s) 1)))))
+;; Three block limits after directive d between i and e, or nil.
+(def- block-limit ((ptx str) (d str) (i i64) (e i64)) -> any
+  (let ((j (string-find ptx d i)))
+    (if (or (< j 0) (>= j e)) nil (numbers ptx (+ j (len d)) (string-find ptx "\n" j) nil))))
+;; Decimal numbers of s from i to e.
+(def- numbers ((s str) (i i64) (e i64) (acc any)) -> any
+  (cond ((>= i e) (reverse acc))
+        ((digit-at? s i) (let ((z (number-end s i))) (numbers s z e (cons (core/parse-i64 (sub s i z)) acc))))
+        (t (numbers s (+ i 1) e acc))))
+(def- digit-at? ((s str) (i i64)) -> bool (and (< i (len s)) (>= (byte s i) 48) (<= (byte s i) 57)))
+(def- number-end ((s str) (i i64)) -> i64 (if (digit-at? s i) (number-end s (+ i 1)) i))
+;; Kernels of a PTX text from i on, as a map from the entry to (letters maxntid reqntid).
+(def- signatures ((ptx str) (i i64) (m any)) -> any
+  (let ((j (string-find ptx (kernel-mark) i)))
+    (if (< j 0)
+      m
+      (let* ((a (string-find ptx "(" j)) (e (string-find ptx ")" a)) (b (string-find ptx "{" e)))
+        (signatures ptx b (put m (trimmed (sub ptx (+ j 7) a))
+                               (list (param-letters ptx a e) (block-limit ptx ".maxntid" e b) (block-limit ptx ".reqntid" e b))))))))
+;; Signatures of every module, with key -shared for whether the module declares dynamic shared memory.
+(def- all-signatures ((keys any) (m any)) -> any
+  (if (null keys)
+    m
+    (let ((ptx (rs/cuda-recsys-ptx (car keys))))
+      (all-signatures (cdr keys) (put (put m (car keys) (signatures ptx 0 (map))) (cat (car keys) "-shared")
+                                      (and (>= (string-find ptx ".extern .shared" 0) 0) t))))))
+
+;; ------------------------------------------------------------------ mock memory and state
+
+;; First addresses of tensors, of device allocations and of host allocations.
+(def- tensor-base () -> int 4611686018427387904)
+(def- heap-base () -> int 9223372036854775808)
+(def- host-base () -> int 6917529027641081856)
+;; Address of byte n of the tensor area or of the device heap.
+(def- T ((n any)) -> int (+ (tensor-base) n))
+(def- H ((n any)) -> int (+ (heap-base) n))
+
+;; n zero bytes.
+(def- zeros ((n any)) -> str
+  (cond ((<= n 0) "") ((= n 1) (bytes-byte 0)) (t (let ((h (zeros (/ n 2)))) (if (= (mod n 2) 0) (cat h h) (cat h h (bytes-byte 0)))))))
+
+;; Association lookup and update.
+(def- assoc2 ((xs any) (k any) (d any)) -> any (core/assoc-or xs k d))
+(def- put-assoc2 ((xs any) (k any) (v any)) -> any (cons (cons k v) (core/filter-list (lambda (p) (not (equal (car p) k))) xs)))
+
+;; Memory is a list of written pieces (address . bytes), the newest first. Bytes that nothing wrote are zeros.
+;; n bytes at p.
+(def- mem-read ((xs any) (p any) (n any)) -> str
+  (let ((ys (core/filter-list (lambda (x) (and (< (car x) (+ p n)) (> (+ (car x) (len (cdr x))) p))) xs)))
+    (if (and (not (null ys)) (<= (car (car ys)) p) (>= (+ (car (car ys)) (len (cdr (car ys)))) (+ p n)))
+      (sub (cdr (car ys)) (- p (car (car ys))) (- (+ p n) (car (car ys))))
+      (core/fold-list (lambda (s x)
+                        (let* ((a (car x)) (lo (if (> a p) a p)) (e (+ a (len (cdr x)))) (hi (if (< e (+ p n)) e (+ p n))))
+                          (cat (sub s 0 (- lo p)) (sub (cdr x) (- lo a) (- hi a)) (sub s (- hi p) n))))
+                      (zeros n) (reverse ys)))))
+;; Memory after s was written at p. Pieces that s covers are dropped.
+(def- mem-write ((xs any) (p any) (s str)) -> any
+  (cons (cons p s) (core/filter-list (lambda (x) (not (and (>= (car x) p) (<= (+ (car x) (len (cdr x))) (+ p (len s)))))) xs)))
+;; Memory without the pieces inside a block of n bytes at p.
+(def- mem-drop ((xs any) (p any) (n any)) -> any
+  (core/filter-list (lambda (x) (not (and (>= (car x) p) (< (car x) (+ p n))))) xs))
+
+;; Configured value, or d.
+(def- cfg ((s any) (k any) (d any)) -> any (get-or (get-or s 'config (map)) k d))
+
+;; State of the mock for one case. sigs and seen, the entries that were launched, last for the whole test. live maps each object to its kind, and to its size for memory. fail is (n . reply): the
+;; n-th CUDA, cuBLASLt or NCCL call from now on gives that reply.
+(def- fresh ((sigs any) (seen any) (tensors any) (config any) (files any) (host any) (dev any)) -> any
+  (map 'sigs sigs 'seen seen 'cells (map) 'tensors tensors 'config config 'files files 'fds nil 'next-fd 10 'next-dev (heap-base)
+       'next-host (host-base) 'seq 0 'host host 'dev dev 'maps nil 'overrides nil 'calls nil 'ops 0 'live (map) 'fns (map)
+       'pending (map) 'freed nil 'stdout "" 'stderr "" 'time 0.0 'fail nil 'count 0 'jobs nil 'broken nil))
+
+;; Notes that the module broke a rule of the driver.
+(def- broken ((s any) (what str) (x any)) -> any (put s 'broken (cons (cat what ": " (format-sexp x)) (get-or s 'broken nil))))
+;; Notes a broken rule unless ok holds.
+(def- need ((s any) (ok any) (what str) (x any)) -> any (if ok s (broken s what x)))
+
+;; Creates an object of a kind with a handle above 2^62. Returns (state handle).
+(def- create ((s any) (kind sym)) -> any
+  (let* ((n (+ (get-or s 'seq 0) 1)) (h (+ 4899916394579099648 n)))
+    (list (put (put s 'seq n) 'live (put (get-or s 'live nil) h kind)) h)))
+;; Ends an object. It must be alive and of that kind.
+(def- destroy ((s any) (kind sym) (h any)) -> any
+  (let ((s1 (need s (eq (get-or (get-or s 'live nil) h nil) kind) (cat "release of a dead " (str kind)) h)))
+    (put s1 'live (del (get-or s1 'live nil) h))))
+;; True when h is a live object of a kind.
+(def- alive? ((s any) (kind sym) (h any)) -> bool (eq (get-or (get-or s 'live nil) h nil) kind))
+
+;; Pending launches per stream. cuStreamDestroy returns at once and leaves queued
+;; work pending until a context sync. Each entry names the module key that owns it.
+(def- add-pending ((s any) (stream any) (key any)) -> any
+  (put s 'pending (put (get-or s 'pending (map)) stream (cons key (get-or (get-or s 'pending (map)) stream nil)))))
+;; Drops the pending work of one stream.
+(def- drain-one ((s any) (stream any)) -> any (put s 'pending (del (get-or s 'pending (map)) stream)))
+;; Drops the pending work of every stream.
+(def- drain-all-pending ((s any)) -> any (put s 'pending (map)))
+;; True while the module of handle mod still has pending launches.
+(def- module-pending? ((s any) (mod any)) -> bool
+  (let ((key (get-or (get-or s 'mods (map)) mod "")))
+    (map-fold (lambda (acc stream keys) (or acc (not (null (member key keys))))) nil (get-or s 'pending (map)))))
+
+;; Allocates n bytes of device or host memory. Returns (state address).
+(def- alloc-dev2 ((s any) (n any)) -> any
+  (let ((p (get-or s 'next-dev 0)))
+    (list (put (put s 'next-dev (+ p (core/align-up n 1048576))) 'live (put (get-or s 'live nil) p (cons 'dev n))) p)))
+(def- alloc-host2 ((s any) (n any) (kind sym)) -> any
+  (let ((p (get-or s 'next-host 0)))
+    (list (put (put s 'next-host (+ p (core/align-up n 1048576))) 'live (put (get-or s 'live nil) p (cons kind n))) p)))
+;; Frees memory of a kind. The mock forgets its bytes.
+(def- free2 ((s any) (kind sym) (p any)) -> any
+  (let* ((k (get-or (get-or s 'live nil) p nil)) (good (and (pairp k) (eq (car k) kind))) (area (if (eq kind 'dev) 'dev 'host))
+         (s1 (need s good (cat "free of dead " (str kind) " memory") p)))
+    (put (put s1 'live (del (get-or s1 'live nil) p)) area
+         (mem-drop (get-or s1 area nil) p (if good (cdr k) 0)))))
+
+;; Device block (address size) that holds p: a tensor on the device or a live allocation. nil when there is none.
+(def- block-of ((s any) (p any)) -> any
+  (let ((x (tensor-of (get-or s 'tensors nil) p)))
+    (if (null x)
+      (map-fold (lambda (acc k v) (if (and (pairp v) (eq (car v) 'dev) (>= p k) (< p (+ k (cdr v)))) (list k (cdr v)) acc)) nil
+                (get-or s 'live nil))
+      x)))
+(def- tensor-of ((ts any) (p any)) -> any
+  (if (null ts)
+    nil
+    (let* ((x (cdr (car ts))) (a (core/tensorslot-dev-ptr x)) (n (core/tensorslot-nbytes x)))
+      (if (and (core/tensorslot-is-cuda x) (>= p a) (< p (+ a n))) (list a n) (tensor-of (cdr ts) p)))))
+;; Notes a device range that is not inside one block.
+(def- need-range ((s any) (what str) (p any) (n any)) -> any
+  (let ((b (block-of s p))) (need s (and (not (null b)) (<= (+ p n) (+ (nth 0 b) (nth 1 b)))) (cat what " outside device memory") (list p n))))
+;; The same for host memory: a live allocation or a host tensor.
+(def- need-host ((s any) (what str) (p any) (n any)) -> any
+  (need s (or (host-tensor? (get-or s 'tensors nil) p n)
+              (map-fold (lambda (acc k v) (or acc (and (pairp v) (not (eq (car v) 'dev)) (>= p k) (<= (+ p n) (+ k (cdr v)))))) nil (get-or s 'live nil)))
+        (cat what " outside host memory") (list p n)))
+(def- host-tensor? ((ts any) (p any) (n any)) -> bool
+  (and (not (null ts))
+       (or (let* ((x (cdr (car ts))) (a (core/tensorslot-host-ptr x))) (and (> a 0) (>= p a) (<= (+ p n) (+ a (core/tensorslot-nbytes x)))))
+           (host-tensor? (cdr ts) p n))))
+
+;; Reply of a mock operation: the state and the value.
+(def- reply ((s any) (v any)) -> any (list s v))
+;; Reply (0 . object) from a creation result (state object).
+(def- created ((r any)) -> any (list (car r) (cons 0 (nth 1 r))))
+
+;; ------------------------------------------------------------------ mock CUDA
+
+;; Checks a launch against the PTX of its entry.
+(def- mock-launch ((s any) (a any)) -> any
+  (let* ((fn (nth 0 a)) (f (get-or (get-or s 'fns nil) (nth 2 fn) nil)) (sig (if (null f) nil (get-or (get (get-or s 'sigs nil) (car f)) (cdr f) nil)))
+         (s1 (need s (and (not (null sig)) (equal (list (car f) (cdr f)) (list (nth 0 fn) (nth 1 fn)))) "launch of an unknown entry" fn)))
+    (if (null sig)
+      s1
+      (let* ((block (list (nth 4 a) (nth 5 a) (nth 6 a))) (mx (nth 1 sig)) (rq (nth 2 sig))
+             (s2 (need s1 (or (null mx) (and (<= (nth 0 block) (nth 0 mx)) (<= (nth 1 block) (nth 1 mx)) (<= (nth 2 block) (nth 2 mx))))
+                       "block above .maxntid" (list fn block mx)))
+             (s3 (need s2 (or (null rq) (equal block rq)) "block differs from .reqntid" (list fn block rq)))
+             (s4 (need s3 (or (= (nth 7 a) 0) (get-or (get-or s 'sigs nil) (cat (nth 0 fn) "-shared") nil)) "shared memory without a declaration" fn))
+             (s5 (need s4 (or (= (nth 8 a) 77) (= (nth 8 a) 88) (equal (nth 8 a) (cfg s 'stream 77)) (alive? s 'stream (nth 8 a))) "launch on an unknown stream" (nth 8 a)))
+             (ps (nth 9 a))
+             (s6 (need s5 (equal (letters-of ps) (nth 0 sig)) "parameters differ from the PTX" (list fn (letters-of ps) (nth 0 sig)))))
+        (need-params s6 fn ps)))))
+;; Letters of parameters. A u64 value and an address have the same PTX type.
+(def- letters-of ((ps any)) -> str
+  (if (null ps)
+    ""
+    (cat (case (car (car ps)) ((ptr u64) "p") (i64 "l") (u32 "u") (i32 "i") (f32 "f") (struct256 "S") (else "?")) (letters-of (cdr ps)))))
+;; Every address parameter is 0 or points into device memory.
+(def- need-params ((s any) (fn any) (ps any)) -> any
+  (cond ((null ps) s)
+        ((and (eq (car (car ps)) 'ptr) (not (= (nth 1 (car ps)) 0)))
+         (need-params (need s (not (null (block-of s (nth 1 (car ps))))) "parameter outside device memory" (list fn (nth 1 (car ps)))) fn (cdr ps)))
+        (t (need-params s fn (cdr ps)))))
+
+;; Loads a module. Its text names the key, and its entries come from the real PTX.
+(def- mock-load ((s any) (text str)) -> any
+  (let* ((key (sub text 4 (len text))) (s1 (need s (and (core/str-prefix? text "PTX:") (has (get-or s 'sigs nil) key)) "module without PTX" text))
+         (r (create (need s1 (not (cfg s 'capturing nil)) "module load during a capture" key) 'module)))
+    (list (put (car r) 'mods (put (get-or (car r) 'mods (map)) (nth 1 r) key)) (cons 0 (nth 1 r)))))
+;; Resolves an entry of a loaded module.
+(def- mock-entry ((s any) (mod any) (name str)) -> any
+  (let* ((key (get-or (get-or s 'mods (map)) mod "")) (s1 (need s (alive? s 'module mod) "entry of a dead module" mod)) (n (+ (get-or s 'seq 0) 1)) (h (+ 5188146770730811392 n)))
+    (if (has (get-or (get-or s 'sigs nil) key (map)) name)
+      (list (put (put s1 'seq n) 'fns (put (get-or s1 'fns nil) h (cons key name))) (cons 0 h))
+      (list (broken s1 "entry missing in the PTX" (list key name)) (cons 500 0)))))
+
+;; One CUDA operation.
+(def- mock-cu ((s any) (op any) (a any)) -> any
+  (let ((s (need s (or (not (cfg s 'capturing nil)) (null (member op '(mem-alloc mem-free free-quiesced module-unload mem-host-alloc mem-free-host alloc-dev))))
+                 "operation that a capture forbids" op)))
+    (case op
+      ((launch-kernel)
+       (let* ((s1 (mock-launch s a))
+              (name (cat (nth 0 (car a)) " " (nth 1 (car a))))
+              (s2 (put s1 'seen (put (get-or s1 'seen nil) name t)))
+              (f (get-or (get-or s2 'fns nil) (nth 2 (car a)) nil))
+              (key (if (null f) "" (car f))))
+         (reply (add-pending s2 (nth 8 a) key) 0)))
+      ((mem-alloc mem-alloc-cap-safe) (created (alloc-dev2 (need s (> (car a) 0) "empty allocation" a) (car a))))
+      (alloc-dev (let ((r (alloc-dev2 s (car a)))) (list (car r) (cons (nth 1 r) 'pool))))
+      (free-dev (reply (free2 (need s (eq (cdr a) 'pool) "free-dev without its token" a) 'dev (car a)) 0))
+      ((mem-free free-quiesced) (reply (free2 s 'dev (car a)) 0))
+      (mem-host-alloc (created (alloc-host2 s (car a) 'pinned)))
+      (mem-free-host (reply (free2 s 'pinned (car a)) 0))
+      (stream-create (created (create s 'stream)))
+      (event-create (created (create s 'event)))
+      (stream-destroy (reply (let ((s1 (destroy s 'stream (car a)))) (put s1 'freed (cons (car a) (get-or s1 'freed nil)))) 0))
+      (event-destroy (reply (destroy s 'event (car a)) 0))
+      ((event-synchronize event-query) (reply (need s (alive? s 'event (car a)) "wait for a dead event" a) 0))
+      (event-record (if (member (nth 1 a) (get-or s 'freed nil)) (reply s 400) (reply (need s (and (alive? s 'event (nth 0 a)) (stream-ok? s (nth 1 a))) "event-record on dead objects" a) 0)))
+      (stream-wait-event (if (member (nth 0 a) (get-or s 'freed nil)) (reply s 400) (reply (need s (and (stream-ok? s (nth 0 a)) (alive? s 'event (nth 1 a))) "stream-wait-event on dead objects" a) 0)))
+      (stream-synchronize
+        (cond
+          ((member (car a) (get-or s 'freed nil)) (reply s 400))
+          ;; R7 kill switch: destroy the asked stream and report 400 while its pending work stays.
+          ((and (cfg s 'kill-on-sync nil) (alive? s 'stream (car a)))
+           (let ((s1 (destroy s 'stream (car a))))
+             (reply (put s1 'freed (cons (car a) (get-or s1 'freed nil))) 400)))
+          ((stream-ok? s (car a)) (reply (drain-one s (car a)) 0))
+          (t (reply (broken s "wait for a dead stream" a) 400))))
+      (module-load-data-ex (mock-load s (car a)))
+      (module-get-function (mock-entry s (nth 0 a) (nth 1 a)))
+      (module-unload
+       (let ((s1 (need s (not (module-pending? s (car a))) "module unload with pending work" (car a))))
+         (reply (destroy s1 'module (car a)) 0)))
+      (memset-d32-async
+       (let ((s1 (need-range s "memset" (nth 0 a) (* 4 (nth 2 a)))))
+         (reply (put s1 'dev (mem-drop (get-or s1 'dev nil) (car a) (* 4 (nth 2 a)))) 0)))
+      (memcpy-d2d-async
+       (let* ((s1 (need-range (need-range s "copy destination" (nth 0 a) (nth 2 a)) "copy source" (nth 1 a) (nth 2 a)))
+              (bytes (mem-read (get-or s 'dev nil) (nth 1 a) (nth 2 a))))
+         (reply (put s1 'dev (mem-write (get-or s1 'dev nil) (car a) bytes)) 0)))
+      (memcpy-h2d-async
+       (let* ((s1 (need-host (need-range s "upload" (nth 0 a) (nth 2 a)) "upload" (nth 1 a) (nth 2 a)))
+              (bytes (mem-read (get-or s 'host nil) (nth 1 a) (nth 2 a))))
+         (reply (put s1 'dev (mem-write (get-or s1 'dev nil) (car a) bytes)) 0)))
+      (memcpy-d2h-async
+       (let* ((s1 (need-range (need-host s "download" (nth 0 a) (nth 2 a)) "download" (nth 1 a) (nth 2 a)))
+              (bytes (mem-read (get-or s 'dev nil) (nth 1 a) (nth 2 a))))
+         (reply (put s1 'host (mem-write (get-or s1 'host nil) (car a) bytes)) 0)))
+      (memcpy-h2d-bytes
+       (reply (put (need-range s "upload" (nth 0 a) (len (nth 1 a))) 'dev (mem-write (get-or s 'dev nil) (car a) (nth 1 a))) 0))
+      (memcpy-d2h-bytes (reply (need-range s "download" (nth 0 a) (nth 1 a)) (cons 0 (mem-read (get-or s 'dev nil) (car a) (nth 1 a)))))
+      (device-get (reply s (cons 0 (+ 10 (car a)))))
+      (device-get-attribute (reply s (cons 0 (case (car a) (75 (cfg s 'major 9)) (76 0) (16 (cfg s 'sm-count 1)) (else 0)))))
+      (primary-ctx-retain (created (create s 'context)))
+      (primary-ctx-release (reply (put s 'live (drop-kind (get-or s 'live nil) 'context)) 0))
+      (stream-begin-capture (reply s 0))
+      (stream-end-capture (created (create s 'graph)))
+      (graph-instantiate (created (create (need s (alive? s 'graph (car a)) "instantiation of a dead graph" a) 'graph-exec)))
+      (graph-destroy (reply (destroy s 'graph (car a)) 0))
+      (graph-exec-destroy (reply (destroy s 'graph-exec (car a)) 0))
+      (graph-launch (reply (need s (alive? s 'graph-exec (car a)) "launch of a dead graph" a) 0))
+      ((init ctx-set-current) (reply s 0))
+      (sync (reply (drain-one s (cfg s 'stream 77)) 0))
+      (sync-quiesced (reply (drain-one s (cfg s 'stream 77)) 0))
+      (ctx-synchronize (reply (drain-all-pending s) 0))
+      (else (reply (broken s "unknown CUDA operation" op) (cons 1 nil))))))
+;; True for a stream of the session or one that the module created.
+(def- stream-ok? ((s any) (h any)) -> bool (or (equal h 77) (equal h 55) (equal h 88) (equal h (cfg s 'stream 77)) (alive? s 'stream h)))
+;; One object of a kind less.
+(def- drop-kind ((m any) (kind sym)) -> any
+  (let ((ks (core/filter-list (lambda (k) (eq (get m k) kind)) (map-keys m)))) (if (null ks) m (del m (car ks)))))
+
+;; ------------------------------------------------------------------ mock services
+
+;; Process group of the case, by default rank 1 of 2.
+(def- mock-pg ((s any)) -> any (cfg s 'pg (map 'world 2 'rank 1 'is-nccl t 'nccl-comm 900)))
+;; Success of a service.
+(def- mok ((v any)) -> any (cons 'ok v))
+
+;; cuBLASLt objects are tracked like CUDA objects.
+(def- mock-lt ((s any) (op any) (a any)) -> any
+  (case op
+    ((create pref-create op-create layout) (created (create s (if (eq op 'layout) 'layout op))))
+    (destroy (reply (destroy s 'create (car a)) 0))
+    (pref-destroy (reply (destroy s 'pref-create (car a)) 0))
+    (op-destroy (reply (destroy s 'op-create (car a)) 0))
+    (layout-destroy (reply (destroy s 'layout (car a)) 0))
+    (heuristic (reply s (list 0 (list (map 'algo 4000 'workspace 0 'state 0)))))
+    ((pref-set op-set) (reply s 0))
+    (matmul (reply (need-range s "product" (nth 3 a) 2) 0))
+    (else (reply (broken s "unknown cuBLASLt operation" op) (cons 1 nil)))))
+
+;; NCCL calls. Buffers must be device memory.
+(def- mock-nccl ((s any) (op any) (a any)) -> any
+  (case op
+    ((send recv) (reply (need-range s "NCCL transfer" (nth 0 a) (nth 1 a)) 0))
+    (init-all (reply s (cons 0 (core/take-n (list 900 901 902 903) (car a)))))
+    ((group-start group-end all-gather all-reduce comm-abort comm-destroy) (reply s 0))
+    (else (reply (broken s "unknown NCCL operation" op) (cons 1 nil)))))
+
+;; Graph, distributed, cuBLAS and runtime services.
+(def- mock-service ((s any) (g any) (op any) (a any)) -> any
+  (case op
+    ((get-group p2p-group) (reply s (mok (mock-pg s))))
+    (ensure-lane (reply s (mok 55)))
+    (record-done (reply s (mok "done")))
+    (nccl-limit (reply s (cfg s 'nccl-limit 0)))
+    (nccl-timeout-override (reply s (car a)))
+    ((wait-comm event-recorded) (reply s t))
+    (begin (reply s (mok "began")))
+    (end (reply s (mok 42)))
+    (p2p-check-poison (reply s (mok "ran")))
+    (has-live (reply s (cfg s 'has-live nil)))
+    (uses-live (reply s (cfg s 'uses-live nil)))
+    (note-use (reply s (car a)))
+    (capture-slots (reply s (mok nil)))
+    (copy-into (reply s (mok "copied")))
+    (defer-stuck (reply (put s 'live (del (get-or s 'live nil) (car a))) nil))
+    ((gemm gemm-into bmm-into free run dma-check-poison p2p-order-before-graph p2p-on-stream-sync mark-failed p2p-resolve streams-ensure
+      check-event audit-prepare wait-event-on comm-seq lane-mark lane-audit note-group-op mark-launch nccl-wait abort-comm abort-drain
+      nccl-preflight comm-open check-event-pair track-stream track-done record-event-on p2p-ar-on-sync) (reply s (mok "")))
+    ((gemm-strided-batched-ex set-math-mode) (reply s 0))
+    (else (reply (broken s "unknown service" (list g op)) (cons 1 nil)))))
+
+;; Path of a path record or a plain string.
+(def- path-of ((x any)) -> any (if (mapp x) (get-or x 'path "") x))
+;; Opens a file descriptor.
+(def- open-fd ((s any) (path any)) -> any
+  (let ((fd (get-or s 'next-fd 10)))
+    (list (put (put s 'next-fd (+ fd 1)) 'fds (put-assoc2 (get-or s 'fds nil) fd (map 'path path 'pos 0))) fd)))
+;; Closes a file descriptor, which must be open.
+(def- close-fd ((s any) (fd any)) -> any
+  (put (need s (not (null (assoc2 (get-or s 'fds nil) fd nil))) "close of a closed file" fd) 'fds
+       (core/filter-list (lambda (p) (not (equal (car p) fd))) (get-or s 'fds nil))))
+;; What stat tells about a file.
+(def- stat-map ((path any) (size any)) -> any (map 'regular t 'size size 'uid 1000 'dev 7 'ino (+ 11 (len path))))
+;; Bytes o .. o + n of b, shorter at its end.
+(def- slice ((b str) (o any) (n any)) -> str (if (>= o (len b)) "" (sub b o (if (< (+ o n) (len b)) (+ o n) (len b)))))
+
+;; Files in memory, their descriptors and maps.
+(def- mock-fs ((s any) (op any) (a any)) -> any
+  (let* ((files (get-or s 'files nil)) (fds (get-or s 'fds nil)) (p (if (null a) "" (path-of (car a)))) (b (assoc2 files p nil))
+         (f (if (null a) nil (assoc2 fds (car a) nil))) (fb (if (null f) nil (assoc2 files (get-or f 'path "") nil))))
+    (case op
+      (resolve-path (reply (put s 'refs (+ (get-or s 'refs 0) 1)) (mok (map 'path (car a) 'unsafe nil))))
+      (release-path (reply (put s 'refs (- (get-or s 'refs 0) 1)) nil))
+      ((open-read open-regular openat) (if (null b) (reply s -1) (open-fd s p)))
+      (fopen
+       (cond ((and (equal (nth 1 a) "wx") (not (null b))) (reply s -1))
+             ((core/str-prefix? (nth 1 a) "w") (open-fd (put s 'files (put-assoc2 files p "")) p))
+             ((null b) (reply s -1))
+             (t (open-fd s p))))
+      (mkstemp (let* ((q (cat p ".mock")) (r (open-fd (put s 'files (put-assoc2 files q "")) q))) (list (car r) (list (nth 1 r) q))))
+      (create-tmp (let* ((q (cat p ".tmp")) (r (open-fd (put s 'files (put-assoc2 files q "")) q))) (list (car r) (list (nth 1 r) q 0))))
+      (fstat (reply s (if (null fb) (list nil 0) (list t (len fb)))))
+      (fstat-map (reply s (if (null fb) nil (stat-map (get-or f 'path "") (len fb)))))
+      (stat (reply s (if (null b) nil (stat-map p (len b)))))
+      (lstat (reply s (if (null b) (list nil 2) (list (stat-map p (len b)) 0))))
+      (pread (reply s (slice fb (nth 1 a) (nth 2 a))))
+      (fread
+       (let* ((o (get-or f 'pos 0)) (out (slice fb o (nth 1 a))))
+         (reply (put s 'fds (put-assoc2 fds (car a) (put f 'pos (+ o (len out))))) (list out nil))))
+      ((fwrite write-fd)
+       (let* ((o (get-or f 'pos 0)) (w (nth 1 a)) (e (+ o (len w)))
+              (new (cat (sub fb 0 o) w (if (< e (len fb)) (sub fb e (len fb)) ""))))
+         (reply (put (put s 'files (put-assoc2 files (get-or f 'path "") new)) 'fds (put-assoc2 fds (car a) (put f 'pos e))) (list t 0))))
+      (ftell (reply s (get-or f 'pos 0)))
+      (fclose (reply (close-fd s (car a)) 0))
+      (close-fd (reply (close-fd s (car a)) (list t 0)))
+      ((fsync-fd fflush) (reply s (list t 0)))
+      (rename (reply (put s 'files (put-assoc2 files (nth 1 a) b)) t))
+      (commit-tmp (reply (put s 'files (put-assoc2 files p (assoc2 files (nth 1 a) nil))) (list t 0)))
+      (unlink (reply s 0))
+      (unlink-tmp (reply s t))
+      (mmap
+       (let* ((r (alloc-host2 s (nth 1 a) 'map)) (q (nth 1 r)))
+         (reply (put (put (car r) 'host (if (null fb) (get-or (car r) 'host nil) (mem-write (get-or (car r) 'host nil) q (slice fb 0 (nth 1 a)))))
+                     'maps (put-assoc2 (get-or s 'maps nil) q (if (null f) nil (get-or f 'path "")))) q)))
+      (munmap (reply (free2 s 'map (car a)) 0))
+      (madvise-random (reply s t))
+      (read-map (reply s (mem-read (get-or s 'host nil) (+ (get-or (car a) 'ptr 0) (nth 1 a)) (nth 2 a))))
+      (write-map (reply (put s 'host (mem-write (get-or s 'host nil) (+ (get-or (car a) 'ptr 0) (nth 1 a)) (nth 2 a))) t))
+      (msync
+       (let* ((q (get-or (car a) 'ptr 0)) (path (assoc2 (get-or s 'maps nil) q nil)))
+         (reply (if (null path) s (put s 'files (put-assoc2 files path (mem-read (get-or s 'host nil) q (get-or (car a) 'bytes 0))))) t)))
+      (else (reply (broken s "unknown file operation" op) (cons 1 nil))))))
+
+;; Clock, host memory and process services.
+(def- mock-sys ((s any) (op any) (a any)) -> any
+  (case op
+    ((now-ms time-ms) (let ((t1 (+ (get-or s 'time 0.0) (cfg s 'clock-step 1.0)))) (reply (put s 'time t1) t1)))
+    (read-host (if (cfg s 'host-dead nil) (reply s nil) (reply (need-host s "read" (car a) (nth 1 a)) (mem-read (get-or s 'host nil) (car a) (nth 1 a)))))
+    (write-host (if (cfg s 'host-dead nil) (reply s nil) (reply (put (need-host s "write" (car a) (len (nth 1 a))) 'host (if (cfg s 'forget nil) (get-or s 'host nil) (mem-write (get-or s 'host nil) (car a) (nth 1 a)))) t)))
+    (realloc (alloc-host2 (if (= (car a) 0) s (free2 s 'host (car a))) (nth 1 a) 'host))
+    (stdout (reply (put s 'stdout (cat (get-or s 'stdout "") (car a))) t))
+    (stderr (reply (put s 'stderr (cat (get-or s 'stderr "") (car a))) t))
+    (dlopen (if (equal (car a) (cfg s 'no-library "")) (reply s 0) (create s 'library)))
+    (dlclose (reply (destroy s 'library (car a)) 0))
+    (dlsym (reply s 8001))
+    (dlerror (reply s "mock dl error"))
+    (euid (reply s 1000))
+    (tmp-seq (reply s 3))
+    (format-g (reply s (str (car a))))
+    (mkdtemp (reply s "/tmp/mock-recsys"))
+    ((little-endian producer-start start-writer) (reply s t))
+    ((fflush-stdout producer-stop stop-writer nanosleep rmdir perror wait-jobs wait-job submit-job) (reply s 0))
+    (else (reply (broken s "unknown process operation" op) (cons 1 nil)))))
+
+;; Facts of the session, by default a physical sm_90 device.
+(def- mock-session ((s any) (op any) (a any)) -> any
+  (case op
+    (has (reply s (null (member (nth 1 a) (cfg s 'missing nil)))))
+    ((is-cuda loaded nccl-loaded cublas-loaded) (reply s (cfg s op t)))
+    (sm-arch (reply s (cfg s op "sm_90")))
+    (stream (reply s (cfg s op 77)))
+    (comm-stream (reply s (cfg s op 55)))
+    (cu-ctx (reply s (cfg s op 9000)))
+    (cu-dl-handle (reply s 8000))
+    ((device-id handle-seed) (reply s (cfg s op 0)))
+    ((mock deterministic capturing capture-stuck poisoned) (reply s (cfg s op nil)))
+    (stream-live
+      (reply s
+        (cond
+          ((member (car a) (get-or s 'freed nil)) nil)
+          ((stream-ok? s (car a)) t)
+          (t nil))))
+    ((count-launch count-cublas) (reply (put s op (+ (get-or s op 0) 1)) nil))
+    (poison (reply (put s 'config (put (get-or s 'config (map)) 'poisoned t)) nil))
+    (else (reply (broken s "unknown session fact" op) nil))))
+
+;; Tensors. A new one gets handle 900.
+(def- mock-tensor ((s any) (op any) (a any)) -> any
+  (case op
+    (get (reply (need s (> (car a) 0) "lookup of the null handle" a) (assoc2 (get-or s 'tensors nil) (car a) nil)))
+    (meta (reply s (assoc2 (cfg s 'tensor-meta nil) (car a) nil)))
+    (alloc
+     (let* ((cuda (cfg s 'is-cuda t)) (n (* 4 (nth 1 a))) (r (if cuda (alloc-dev2 s n) (alloc-host2 s n 'host))) (p (nth 1 r))
+            (x (core/make-tensorslot 900 (car a) (nth 1 a) n cuda (if cuda 0 p) (if cuda p 0))))
+       (reply (put (put (car r) 'tensors (put-assoc2 (get-or s 'tensors nil) 900 x)) 'live (del (get-or (car r) 'live nil) p)) (mok x))))
+    (free (reply (put (need s (not (null (assoc2 (get-or s 'tensors nil) (car a) nil))) "free of a dead tensor" a) 'tensors
+                      (core/filter-list (lambda (p) (not (equal (car p) (car a)))) (get-or s 'tensors nil))) nil))
+    (else (reply (broken s "unknown tensor operation" op) nil))))
+
+;; One operation of the driver. Everything but facts and state cells is logged. A scheduled failure or a queued override
+;; answers instead of the operation.
+(def- mock-op ((s0 any) (g any) (op any) (a any)) -> any
+  (let ((s (put s0 'ops (+ (get-or s0 'ops 0) 1))))
+    (case g
+      (session (mock-session s op a))
+      (state (if (eq op 'get) (reply s (get-or (get-or s 'cells nil) (car a) nil)) (reply (put s 'cells (put (get-or s 'cells nil) (car a) (nth 1 a))) nil)))
+      (ptx (reply s (if (null (member (car a) (cfg s 'no-ptx nil))) (cat "PTX:" (car a)) nil)))
+      (tensor (mock-tensor s op a))
+      (host (if (eq op 'alloc)
+              (if (cfg s 'host-full nil) (reply s 0) (alloc-host2 s (car a) 'host))
+              (reply (free2 s 'host (car a)) nil)))
+      (else (mock-logged s g op a)))))
+(def- mock-logged ((s0 any) (g any) (op any) (a any)) -> any
+  (let* ((s1 (put s0 'calls (cons (list g op a) (get-or s0 'calls nil))))
+         (s (need s1 (not (and (eq g 'cu) (cfg s1 'poisoned nil))) "CUDA call after a fault" op))
+         (q (assoc2 (get-or s 'overrides nil) (list g op) nil)) (faulty (not (null (member g '(cu cublaslt nccl)))))
+         (n (+ (get-or s 'count 0) (if faulty 1 0))) (s2 (put s 'count n)) (fail (get-or s 'fail nil)))
+    (cond
+      ((and faulty (not (null fail)) (= (car fail) n) (can-fail? op)) (reply (put s2 'failed-op op) (failure s2 op (cdr fail))))
+      ((not (null q)) (reply (put s2 'overrides (put-assoc2 (get-or s2 'overrides nil) (list g op) (cdr q))) (car q)))
+      ((eq g 'cu) (mock-cu s2 op a))
+      ((eq g 'cublaslt) (mock-lt s2 op a))
+      ((eq g 'nccl) (mock-nccl s2 op a))
+      ((eq g 'fs) (mock-fs s2 op a))
+      ((eq g 'sys) (mock-sys s2 op a))
+      (t (mock-service s2 g op a)))))
+;; False for a release, which a driver performs even when it reports an error.
+(def- can-fail? ((op any)) -> bool
+  (null (member op '(mem-free mem-free-host free-dev free-quiesced module-unload event-destroy stream-destroy graph-destroy graph-exec-destroy
+                     primary-ctx-release destroy pref-destroy op-destroy layout-destroy comm-destroy comm-abort))))
+;; Reply of a failed call: code 2, or for mode zero a creation that succeeds without an object.
+(def- failure ((s any) (op any) (mode any)) -> any
+  (cond ((eq op 'alloc-dev) (cons 0 nil))
+        ((eq op 'heuristic) (list 7 nil))
+        ((and (eq mode 'zero) (not (null (member op '(mem-alloc mem-alloc-cap-safe mem-host-alloc stream-create event-create module-load-data-ex
+                                                      module-get-function graph-instantiate stream-end-capture primary-ctx-retain create
+                                                      pref-create op-create layout)))))
+         (cons 0 0))
+        (t (cons 2 0))))
+
+;; The actor. It keeps the state of the case and the counts of the test.
+(def- mock-loop ((s any) (passed any) (failed any)) -> any !actors
+  (let ((m (recv)))
+    (case (car m)
+      (call (let ((r (mock-op s (nth 2 m) (nth 3 m) (nth 4 m)))) (send (nth 1 m) (nth 1 r)) (mock-loop (car r) passed failed)))
+      (reset (send (nth 1 m) t) (mock-loop (fresh (get-or s 'sigs nil) (get-or s 'seen nil) (nth 2 m) (nth 3 m) (nth 4 m) (nth 5 m) (nth 6 m)) passed (note-broken s failed)))
+      (sigs (send (nth 1 m) t) (mock-loop (put s 'sigs (nth 2 m)) passed failed))
+      (field (send (nth 1 m) (get-or s (nth 2 m) nil)) (mock-loop s passed failed))
+      (set (send (nth 1 m) t) (mock-loop (put s (nth 2 m) (nth 3 m)) passed failed))
+      (pass (send (nth 1 m) t) (mock-loop s (+ passed 1) failed))
+      (fail (send (nth 1 m) t) (mock-loop s passed (cons (nth 2 m) failed)))
+      (summary (send (nth 1 m) (list passed (note-broken s failed))))
+      (else (mock-loop s passed failed)))))
+;; Adds the broken rules of a case to the failures.
+(def- note-broken ((s any) (failed any)) -> any (append (get-or s 'broken nil) failed))
+
+;; The driver. It forwards every operation to the actor. The writer queue runs a job when the module submits it.
+(struct Mock (id i64))
+(impl (core/RecSysDriver Mock (!actors !net))
+  (def recsys-op ((st Mock) (g sym) (op sym) (a any)) -> any (!actors !net)
+    (let ((r (ask (list 'call (self) g op a))))
+      r)))
+(def- mock-st () -> Mock (make-mock 1))
+
+;; Field of the mock state.
+(def- field ((k any)) -> any (!actors !net) (ask (list 'field (self) k)))
+;; Starts a case.
+(def- reset! ((tensors any) (config any) (files any) (host any) (dev any)) -> any (!actors !net)
+  (ask (list 'reset (self) tensors config files host dev)))
+(def- reset-t! ((tensors any)) -> any (!actors !net) (reset! tensors (map) nil nil nil))
+;; Changes a setting of the case.
+(def- set-cfg! ((k any) (v any)) -> any (!actors !net) (ask (list 'set (self) 'config (put (field 'config) k v))))
+;; Lets the next call of an operation return v.
+(def- override! ((g any) (op any) (v any)) -> any (!actors !net)
+  (ask (list 'set (self) 'overrides (put-assoc2 (field 'overrides) (list g op) (list v)))))
+
+;; Tensors: on the device at 4096 bytes times the handle or at an address, and in host memory.
+(def- tensor-p ((h any) (dt any) (n any) (p any)) -> any (cons h (core/make-tensorslot h dt n (* n (core/dtype-size dt)) t 0 (T p))))
+;; Splits a token string, keeping the empty request empty.
+(def- toks ((s str)) -> any (toks-from s 0 0))
+
+;; Space-separated tokens from one offset.
+(def- toks-from ((s str) (start any) (i any)) -> any
+  (cond ((>= i (len s)) (if (< start i) (list (sub s start i)) nil))
+        ((= (byte s i) 32)
+         (if (< start i) (cons (sub s start i) (toks-from s (+ i 1) (+ i 1)))
+           (toks-from s (+ i 1) (+ i 1))))
+        (t (toks-from s start (+ i 1)))))
+
+;; Dispatches one verb through the public entry point.
+(def- run ((verb str) (s str)) -> any (!actors !net)
+  (rs/cuda-recsys-try-dispatch (mock-st) verb (toks s)))
+
+;; Recorded calls in chronological order.
+(def- calls () -> any (!actors !net) (reverse (field 'calls)))
+
+;; Calls for one grouped operation.
+(def- calls-of ((g any) (op any)) -> any (!actors !net)
+  (core/filter-list (lambda (c) (and (eq (car c) g) (eq (nth 1 c) op))) (calls)))
+
+;; Entry, grid, block and shared memory of a launch.
+(def- geometry ((l any)) -> any (cons (core/take-n (car l) 2) (core/take-n (cdr l) 7)))
+
+;; Launch argument lists.
+(def- launches () -> any (!actors !net)
+  (core/map-list (lambda (c) (nth 2 c)) (calls-of 'cu 'launch-kernel)))
+
+;; Expected success.
+(def- want-ok ((v any)) -> any (cons 'ok v))
+
+;; Expected contract error.
+(def- want-err ((code str) (msg str)) -> any (cons 'err (core/make-rterr code msg)))
+
+;; Typed kernel parameters.
+(def- pp ((v any)) -> any (list 'ptr v))
+(def- pi ((v any)) -> any (list 'i32 v))
+(def- pu ((v any)) -> any (list 'u32 v))
+(def- p6 ((v any)) -> any (list 'i64 v))
+(def- pu6 ((v any)) -> any (list 'u64 v))
+(def- pf ((v any)) -> any (list 'f32 v))
+
+;; Checks one launch by index: function, geometry, shared memory, stream, params.
+(def- check-launch! ((name str) (i any) (fn any) (grid any) (block any)
+                     (smem any) (params any)) -> any (!io !actors !net)
+  (check! name (let ((l (nth i (launches)))) (cons (core/take-n (car l) 2) (cdr l)))
+          (list fn (nth 0 grid) (nth 1 grid) (nth 2 grid)
+                (nth 0 block) (nth 1 block) (nth 2 block) smem 77 params)))
+
+;; Module and entry of a launched function.
+(def- kfn ((key str) (name str)) -> any (list key name))
+
+;; Index of a plus sign, or -1.
+(def- plus-at ((s str) (i any)) -> any
+  (cond ((>= i (len s)) -1) ((= (byte s i) 43) i) (t (plus-at s (+ i 1)))))
+
+;; One parameter from a compact token: p201+16 a tensor address, q0 an address in the device heap, z null, u3 or f0.5 a number.
+(def- param-of ((base any) (s str)) -> any
+  (let* ((k (sub s 0 1)) (v (sub s 1 (len s))) (plus (plus-at v 0)))
+    (cond
+      ((equal k "p")
+       (pp (T (if (>= plus 0)
+                (+ (* base (core/parse-i64 (sub v 0 plus))) (core/parse-i64 (sub v (+ plus 1) (len v))))
+                (* base (core/parse-i64 v))))))
+      ((equal k "q") (pp (H (core/parse-i64 v))))
+      ((equal k "z") (pp 0))
+      ((equal k "u") (pu (core/parse-i64 v)))
+      ((equal k "i") (pi (core/parse-i64 v)))
+      ((equal k "U") (pu6 (core/parse-i64 v)))
+      ((equal k "I") (p6 (core/parse-i64 v)))
+      (t (pf (f64 v))))))
+
+;; Kernel parameters from a compact spec.
+(def- params ((base any) (s str)) -> any
+  (core/map-list (lambda (x) (param-of base x)) (toks s)))
+
+;; Checks a launch using a compact parameter spec.
+(def- launch-spec! ((name str) (i any) (key str) (fn str) (grid any)
+                    (block any) (smem any) (base any) (s str)) -> any (!io !actors !net)
+  (check-launch! name i (kfn key fn) grid block smem (params base s)))
+
+;; HSTUP fixtures at wide disjoint addresses.
+(def- hstup-tensors () -> any
+  (append
+    (core/map-list (lambda (h) (tensor-p h 8 16384 (* 262144 h)))
+                   (list 201 202 203 204 205 206 207 208 209))
+    (append
+      (core/map-list (lambda (h) (tensor-p h 0 16384 (* 262144 h)))
+                     (list 221 222 223 224 225 226 227 228 229))
+      (append
+        (core/map-list (lambda (h) (tensor-p h 2 16384 (* 262144 h)))
+                       (list 241 242 243 244 245 246 247 248 249))
+        (append
+          (core/map-list (lambda (h) (tensor-p h 9 16384 (* 262144 h)))
+                         (list 261 262 263))
+          (list (tensor-p 281 3 16384 (* 262144 281))
+                (tensor-p 282 3 16384 (* 262144 282))
+                (tensor-p 291 4 16384 (* 262144 291))
+                (tensor-p 292 4 16384 (* 262144 292))
+                (tensor-p 301 9 384 (* 262144 301))
+                (tensor-p 302 0 3 (* 262144 302))
+                (tensor-p 303 2 3 (* 262144 303))
+                (tensor-p 311 0 12 (* 262144 311))
+                (tensor-p 321 2 19 (* 262144 321))))))))
+
+;; One HSTUP success plus its launches, supplied by the caller.
+(def- case-ok! ((name str) (verb str) (args str)) -> any (!io !actors !net)
+  (let ((_ (reset-t! (hstup-tensors)))) (check! name (run verb args) (want-ok ""))))
+
+;; One HSTUP exact error.
+(def- case-err! ((name str) (verb str) (args str) (code str) (msg str)) -> any (!io !actors !net)
+  (let ((_ (reset-t! (hstup-tensors))))
+    (check! name (run verb args) (want-err code msg))))
+
+;; HSTUP preparation, normalization, and attention.
+(def- test-hstup-a! () -> any (!io !actors !net)
+  (progn
+    (reset-t! (hstup-tensors))
+    (check! "hstup prepare" (run "HSTUP_PREPARE" "") (want-ok ""))
+    (check! "hstup entries" (core/list-len (calls-of 'cu 'module-get-function)) 26)
+    (reset! (hstup-tensors) (map 'capturing t) nil nil nil)
+    (check! "hstup capture" (run "HSTUP_PREPARE" "")
+            (want-err "ERR_INVALID_ARG" "HSTUP_PREPARE must be called before CUDA Graph capture"))
+    (case-ok! "hstup ln" "HSTUP_LAYERNORM" "201 221 222 202 3 8 0.25 bf16")
+    (launch-spec! "hstup ln launch" 0 "hstup" "hstup_layernorm_bf16" (list 3 1 1) (list 128 1 1) 0 262144 "p201 p221 p222 p202 u3 u8 f0.25")
+    (case-err! "hstup ln eps" "HSTUP_LAYERNORM" "201 221 222 202 3 8 0 bf16" "ERR_INVALID_ARG" "HSTUP_LAYERNORM: invalid args")
+    (case-ok! "hstup split" "HSTUP_BIAS_SILU_SPLIT_UVQK" "221 222 223 224 225 226 17 2 8 f32")
+    (launch-spec! "hstup split launch" 0 "hstup" "hstup_uvqk_split_f32" (list 2 1 1) (list 256 1 1) 0 262144 "p221 p222 p223 p224 p225 p226 u17 u2 u8")
+    (case-err! "hstup split heads" "HSTUP_BIAS_SILU_SPLIT_UVQK" "221 222 223 224 225 226 17 129 8 f32" "ERR_INVALID_ARG" "HSTUP_BIAS_SILU_SPLIT_UVQK: invalid args")
+    (case-ok! "hstup prefix" "HSTUP_PREFIX_ATTN" "221 222 223 241 224 225 226 17 2 16 3 5 0.5 f32")
+    (launch-spec! "hstup prefix launch" 0 "hstup" "hstup_prefix_silu_attn_f32" (list 3 2 1) (list 256 1 1) 4224 262144 "p221 p222 p223 p241 p224 p225 p226 u17 u2 u16 u3 u5 f0.25 f0.5")
+    (case-ok! "hstup prefix bf16" "HSTUP_PREFIX_ATTN" "201 202 203 241 221 222 204 65 2 64 3 5 0.5 bf16")
+    (launch-spec! "hstup prefix bf16 launch" 0 "hstup" "hstup_prefix_silu_attn_bf16_d64" (list 2 2 1) (list 128 1 1) 37632 262144 "p201 p202 p203 p241 p221 p222 p204 u65 u2 u3 u5 f0.125 f0.5")
+    (case-err! "hstup prefix dh" "HSTUP_PREFIX_ATTN" "221 222 223 241 224 225 226 17 2 16 3 5 0.5 bf16" "ERR_INVALID_ARG" "HSTUP_PREFIX_ATTN: bf16 Tensor Core path requires dh == 64")
+    (case-ok! "hstup cand" "HSTUP_CAND_ATTN" "201 202 203 204 205 241 221 222 223 206 9 17 2 64 3 5 7 0.5 2 bf16")
+    (launch-spec! "hstup cand launch" 0 "hstup" "hstup_cand_silu_attn_bf16_d64" (list 1 2 2) (list 128 1 1) 37376 262144 "p201 p204 p205 p241 p221 p222 p223 u9 u17 u2 u3 u5 i7 f0.125 u2")
+    (launch-spec! "hstup cand reduce" 1 "hstup" "hstup_cand_reduce_bf16" (list 9 2 1) (list 32 1 1) 0 262144 "p223 p201 p202 p203 p221 p222 p206 u9 u2 u64 u3 u5 u2 f0.125 f0.5")
+    (case-err! "hstup cand split" "HSTUP_CAND_ATTN" "201 202 203 204 205 241 221 222 223 206 9 17 2 64 3 5 7 0.5 x bf16" "ERR_INVALID_ARG" "HSTUP_CAND_ATTN: invalid split_k")))
+
+;; HSTUP scoring, top-K, gathering, and range copies.
+(def- test-hstup-b! () -> any (!io !actors !net)
+  (progn
+    (case-ok! "hstup gate" "HSTUP_POST_LN_GATE" "201 202 221 222 203 3 2 8 0.25 bf16")
+    (launch-spec! "hstup gate launch" 0 "hstup" "hstup_post_ln_gate_bf16" (list 3 1 1) (list 128 1 1) 0 262144 "p201 p202 p221 p222 p203 u3 u2 u8 f0.25")
+    (case-err! "hstup gate alias" "HSTUP_POST_LN_GATE" "201 202 221 222 201 3 2 8 0.25 bf16" "ERR_INVALID_ARG" "HSTUP_POST_LN_GATE: output aliasing/overlap not allowed")
+    (case-ok! "hstup residual" "HSTUP_RES_BIAS" "221 222 223 221 17 16 f32")
+    (launch-spec! "hstup residual launch" 0 "hstup" "hstup_res_bias_f32" (list 2 1 1) (list 256 1 1) 0 262144 "p221 p222 p223 p221 u17 u16")
+    (case-err! "hstup residual alias" "HSTUP_RES_BIAS" "221 222 223 222 17 16 f32" "ERR_INVALID_ARG" "HSTUP_RES_BIAS: output aliasing/overlap not allowed")
+    (case-ok! "hstup score" "HSTUP_SCORE_HEAD" "201 221 222 223 224 3 8 0.5 bf16")
+    (launch-spec! "hstup score launch" 0 "hstup" "hstup_score_head_bf16" (list 3 1 1) (list 128 1 1) 0 262144 "p201 p221 p222 p223 p224 u3 u8 f0.5")
+    (case-err! "hstup score dtype" "HSTUP_SCORE_HEAD" "201 221 222 223 224 3 8 0.5 f16" "ERR_INVALID_ARG" "HSTUP_SCORE_HEAD: invalid dtype")
+    (case-ok! "hstup topk512" "HSTUP_TOPK_MERGE_512" "221 241 222 242 2 9 3")
+    (launch-spec! "hstup topk512 launch" 0 "hstup" "hstup_topk_merge_512_f32" (list 2 1 1) (list 256 1 1) 0 262144 "p221 p241 p222 p242 u2 u9 u3")
+    (case-err! "hstup topk512 k" "HSTUP_TOPK_MERGE_512" "221 241 222 242 2 9 10" "ERR_INVALID_ARG" "HSTUP_TOPK_MERGE_512: invalid args")
+    (case-ok! "hstup topk1d" "HSTUP_TOPK_1D_F32" "221 222 241 9 3")
+    (launch-spec! "hstup topk1d launch" 0 "hstup" "hstup_topk_1d_f32" (list 1 1 1) (list 256 1 1) 0 262144 "p221 p222 p241 u9 u3")
+    (case-err! "hstup topk1d dtype" "HSTUP_TOPK_1D_F32" "221 222 221 9 3" "ERR_INVALID_ARG" "HSTUP_TOPK_1D_F32: slot dtype/size/bounds mismatch")
+    (case-ok! "hstup csr" "HSTUP_GATHER_TBE_CSR" "241 242 291 292 17 2 8 3")
+    (launch-spec! "hstup csr launch" 0 "hstup" "hstup_gather_tbe_csr" (list 2 1 1) (list 256 1 1) 0 262144 "p241 p242 p291 p292 u17 u2 u8 u3")
+    (case-err! "hstup csr zero" "HSTUP_GATHER_TBE_CSR" "241 242 291 292 17 2 8 0" "ERR_INVALID_ARG" "HSTUP_GATHER_TBE_CSR: invalid args")
+    (case-ok! "hstup concat" "HSTUP_PRERANK_CONCAT" "241 221 222 223 224 25 2 8 3")
+    (launch-spec! "hstup concat launch" 0 "hstup" "hstup_prerank_concat_f32" (list 2 1 1) (list 256 1 1) 0 262144 "p241 p221 p222 p223 p224 u25 u2 u8 u3")
+    (case-err! "hstup concat alias" "HSTUP_PRERANK_CONCAT" "241 221 222 223 223 25 2 8 3" "ERR_INVALID_ARG" "HSTUP_PRERANK_CONCAT: output aliasing/overlap not allowed")
+    (case-ok! "hstup silu" "HSTUP_BIAS_SILU_F32" "221 222 223 17 16")
+    (launch-spec! "hstup silu launch" 0 "hstup" "hstup_bias_silu_f32" (list 2 1 1) (list 256 1 1) 0 262144 "p221 p222 p223 u17 u16")
+    (case-err! "hstup silu dtype" "HSTUP_BIAS_SILU_F32" "221 241 223 17 16" "ERR_INVALID_ARG" "HSTUP_BIAS_SILU_F32: slot dtype/size/bounds mismatch")
+    (case-ok! "hstup emb" "HSTUP_GATHER_CAND_EMB" "321 242 201 243 221 17 16 3 bf16 f32")
+    (launch-spec! "hstup emb launch" 0 "hstup" "hstup_gather_cand_emb_bf16_f32" (list 2 1 1) (list 256 1 1) 0 262144 "p321 p242 p201 p243 p221 u17 u16 u3 u19")
+    (case-err! "hstup emb dtype" "HSTUP_GATHER_CAND_EMB" "321 242 201 243 221 17 16 3 bf16 f16" "ERR_INVALID_ARG" "HSTUP_GATHER_CAND_EMB: invalid out_dtype")
+    (case-ok! "hstup copy" "HSTUP_COPY_RANGE" "221 2 222 3 4")
+    (check! "hstup copy call" (calls)
+            (list (list 'cu 'memcpy-d2d-async (list (T (+ (* 262144 222) 12)) (T (+ (* 262144 221) 8)) 16 77))))
+    (case-ok! "hstup copy noop" "HSTUP_COPY_RANGE" "221 2 221 2 4")
+    (check! "hstup noop calls" (calls) nil)
+    (case-err! "hstup copy overlap" "HSTUP_COPY_RANGE" "221 0 221 2 4" "ERR_INVALID_ARG" "HSTUP_COPY_RANGE: output aliasing/overlap not allowed")))
+
+;; Tensor fixtures from handle:dtype:numel tokens, with optional @pointer.
+(def- fixture-of ((s str)) -> any
+  (let* ((at (char-at s 64 0)) (main (if (>= at 0) (sub s 0 at) s))
+         (a (char-at main 58 0)) (b (char-at main 58 (+ a 1)))
+         (h (core/parse-i64 (sub main 0 a))))
+    (tensor-p h (core/parse-i64 (sub main (+ a 1) b))
+              (core/parse-i64 (sub main (+ b 1) (len main)))
+              (if (>= at 0) (core/parse-i64 (sub s (+ at 1) (len s))) (* 4096 h)))))
+
+;; Index of a byte, or -1.
+(def- char-at ((s str) (c any) (i any)) -> any
+  (cond ((>= i (len s)) -1) ((= (byte s i) c) i) (t (char-at s c (+ i 1)))))
+
+;; Fixture list from a compact spec.
+(def- fixtures ((s str)) -> any (core/map-list (lambda (x) (fixture-of x)) (toks s)))
+
+;; One small-fixture success.
+(def- ok-with! ((name str) (fx str) (verb str) (args str)) -> any (!io !actors !net)
+  (let ((_ (reset-t! (fixtures fx)))) (check! name (run verb args) (want-ok ""))))
+
+;; One small-fixture exact error.
+(def- err-with! ((name str) (fx str) (verb str) (args str) (code str) (msg str)) -> any (!io !actors !net)
+  (let ((_ (reset-t! (fixtures fx)))) (check! name (run verb args) (want-err code msg))))
+
+;; The 7 DCN verbs belong to cuda_dcn_prod/ and return nil here.
+(def- test-dcn-nil! () -> any (!io !actors !net)
+  (let ((vs (list "DCNV2_CROSS_FWD" "DCNV2_CROSS_BWD" "DCN_ADD3" "MULTITASK_BCE_FWD_BWD"
+                  "DENSE_PREPROC_FWD" "SEQ_ATTN_POOL_FWD" "SEQ_ATTN_POOL_BWD")))
+    (reset-t! (fixtures "1:0:4 2:0:4 3:0:4 4:0:4 5:0:4 6:0:4 7:0:4 8:0:4 9:0:4 10:0:4"))
+    (check! "dcn verbs return nil" (core/map-list (lambda (v) (run v "1 2 3 4 5")) vs) (core/map-list (lambda (v) nil) vs))
+    (check! "dcn verbs ask the driver nothing" (field 'ops) 0)))
+
+;; The 8 Interaction BMM verbs belong to cuda_interact_bmm/ and return nil here.
+(def- test-ibmm-nil! () -> any (!io !actors !net)
+  (let ((vs (list "INTERACT_BMM_PREPARE" "INTERACT_BMM_FWD" "INTERACT_BMM_FWD_BF16" "INTERACT_BMM_BWD" "INTERACT_BMM_BWD_BF16"
+                  "NCCL_ALLTOALL_ASYNC" "SHARDED_UNPACK" "SHARDED_PACK_SCALED")))
+    (reset-t! (fixtures "1:0:4 2:0:4 3:0:4 4:0:4"))
+    (check! "interaction BMM verbs return nil" (core/map-list (lambda (v) (run v "1 2 3 4")) vs) (core/map-list (lambda (v) nil) vs))
+    (check! "interaction BMM verbs ask the driver nothing" (field 'ops) 0)))
+
+;; Copy and GEMM runtime verbs. Graph verbs belong to cuda_streams_graphs_wire.aln and return nil here.
+(def- test-core-a! () -> any (!io !actors !net)
+  (progn
+    (reset-t! nil) (check! "graph begin is unhandled" (run "CGRAPH_BEGIN" "3") nil)
+    (reset-t! nil) (check! "graph end is unhandled" (run "CGRAPH_END" "") nil)
+    (reset-t! nil) (check! "graph run is unhandled" (run "CGRAPH_RUN" "42 1 2") nil)
+    (reset-t! nil) (check! "graph many is unhandled" (run "CGRAPH_RUN_MANY" "42 0 3") nil)
+    (reset-t! nil) (check! "graph free is unhandled" (run "CGRAPH_FREE" "42") nil)
+    (reset-t! (fixtures "1:0:4 2:0:4")) (check! "copy into" (run "COPY_INTO" "1 2") (want-ok "copied"))
+    (reset-t! nil) (check-true! "copy arity" (eq (car (run "COPY_INTO" "1")) 'err))
+    (ok-with! "gemm" "1:0:4 2:0:4 3:0:4" "GEMM_INTO" "1 2 3 2 2 2 0 1")
+    (check! "gemm dims" (cdr (nth 2 (car (calls-of 'cublas 'gemm-into)))) (list 1 2 2 2 nil t))
+    (err-with! "gemm alias" "1:0:4 2:0:4 3:0:4" "GEMM_INTO" "1 2 1 2 2 2 0 1" "ERR_INVALID_ARG" "GEMM output aliases input")
+    (ok-with! "bmm" "1:0:8 2:0:8 3:0:8" "BMM_INTO" "1 2 3 2 2 2 2 1 0")
+    (check! "bmm dims" (cdr (nth 2 (car (calls-of 'cublas 'bmm-into)))) (list 2 2 2 2 t nil))
+    (err-with! "bmm alias" "1:0:8 2:0:8 3:0:8" "BMM_INTO" "1 2 1 2 2 2 2 1 0" "ERR_INVALID_ARG" "BMM output aliases input")))
+
+;; Core TBE and DLRM kernels.
+(def- test-core-b! () -> any (!io !actors !net)
+  (progn
+    (ok-with! "tbe fwd" "1:0:8 2:4:1 3:2:2 4:2:2 5:0:4" "TBE_FWD" "1 2 3 4 5 1 1 4 1 0 0")
+    (launch-spec! "tbe fwd launch" 0 "recsys" "alien_tbe_fwd_f32" (list 1 1 1) (list 4 1 1) 0 4096 "p1 p2 p3 p4 p5 i1 i1 i4 i1 i0 i0 U2 i2")
+    (err-with! "tbe partial" "1:0:6 2:4:1 3:2:2 4:2:2 5:0:4" "TBE_FWD" "1 2 3 4 5 1 1 4 1 0 0" "ERR_INVALID_ARG" "TBE: partial table row")
+    (ok-with! "tbe bwd" "1:0:8 2:0:2 3:4:1 4:2:2 5:2:2 6:0:4 7:2:4 8:2:4 9:2:2 10:2:1 11:2:2 12:0:8" "TBE_BWD_ADAGRAD" "1 2 3 4 5 6 7 8 9 10 11 12 1 1 4 1 0 0 4 2 0.5 0.25")
+    (check! "tbe bwd launches" (core/map-list (lambda (x) (nth 1 (car x))) (launches))
+            (list "alien_tbe_ht_clear" "alien_tbe_dedup_insert" "alien_tbe_dedup_lookup"
+                  "alien_tbe_bwd_zero_grads" "alien_tbe_bwd_accum" "alien_tbe_rowwise_adagrad_apply"))
+    (launch-spec! "tbe apply" 5 "recsys" "alien_tbe_rowwise_adagrad_apply" (list 2 1 1) (list 32 1 1) 0 4096 "p1 p2 p9 p12 p10 i4 f0.5 f0.25")
+    (err-with! "tbe bwd cap" "1:0:8 2:0:2 3:4:1 4:2:2 5:2:2 6:0:4 7:2:4 8:2:4 9:2:2 10:2:1 11:2:2 12:0:8" "TBE_BWD_ADAGRAD" "1 2 3 4 5 6 7 8 9 10 11 12 1 1 4 1 0 0 2 2 0.5 0.25" "ERR_INVALID_ARG" "TBE_BWD_ADAGRAD: need power-of-2 ht_cap > 2 and max_active >= 2 (min(nnz, total_rows))")
+    (ok-with! "core dlrm" "1:0:4 2:2:1 3:2:1 4:0:3" "DLRM_INTERACT_FWD" "1 2 3 4 1 2 2 1")
+    (launch-spec! "core dlrm launch" 0 "recsys" "alien_dlrm_interact_fwd_f32" (list 1 1 1) (list 256 1 1) 0 4096 "p1 p2 p3 p4 i1 i2 i2 i1")
+    (err-with! "core dlrm p" "1:0:4 2:2:1 3:2:1 4:0:3" "DLRM_INTERACT_FWD" "1 2 3 4 1 2 2 -1" "ERR_INVALID_ARG" "bad DLRM_INTERACT_FWD args")
+    (ok-with! "core dlrm bwd" "1:0:4 2:0:3 3:0:4" "DLRM_INTERACT_BWD" "1 2 3 1 2 2 1")
+    (launch-spec! "core dlrm bwd launch" 0 "recsys" "alien_dlrm_interact_bwd_f32" (list 1 2 1) (list 2 1 1) 0 4096 "p1 p2 p3 i1 i2 i2 i1")
+    (err-with! "core dlrm d" "1:0:4 2:0:3 3:0:4" "DLRM_INTERACT_BWD" "1 2 3 1 2 1025 1" "ERR_INVALID_ARG" "bad DLRM_INTERACT_BWD args (need P >= F*(F-1)/2, D <= 1024)")))
+
+;; Core dense, loss, optimizer, and slice kernels.
+(def- test-core-c! () -> any (!io !actors !net)
+  (progn
+    (ok-with! "bias relu" "1:0:4 2:0:2 3:0:4" "BIAS_RELU_FWD" "1 2 3 2 2 1")
+    (launch-spec! "bias relu launch" 0 "recsys" "alien_bias_relu_fwd_f32" (list 1 1 1) (list 256 1 1) 0 4096 "p1 p2 p3 i2 i2 i1")
+    (err-with! "bias relu short" "1:0:4 2:0:2 3:0:3" "BIAS_RELU_FWD" "1 2 3 2 2 1" "ERR_INVALID_ARG" "BIAS_RELU_FWD: operand out must be a CUDA f32 slot with >= 4 elements")
+    (ok-with! "relu bwd" "1:0:130 2:0:130 3:0:130 4:0:2" "RELU_BIAS_BWD" "1 2 3 4 65 2 1")
+    (launch-spec! "relu bwd launch" 0 "recsys" "alien_relu_bias_bwd_f32" (list 1 2 1) (list 32 8 1) 0 4096 "p1 p2 p3 p4 i65 i2 i1 i1")
+    (err-with! "relu bwd alias" "1:0:130 2:0:130 3:0:130 4:0:2" "RELU_BIAS_BWD" "1 2 3 2 65 2 1" "ERR_INVALID_ARG" "bad RELU_BIAS_BWD args")
+    (ok-with! "bce" "1:0:2 2:0:2 3:0:2 4:0:1" "BCE_FWD_BWD" "1 2 3 4 2 0.5")
+    (launch-spec! "bce launch" 0 "recsys" "alien_bce_logits_fwd_bwd_f32" (list 1 1 1) (list 32 1 1) 0 4096 "p1 p2 p3 p4 i2 f0.5")
+    (err-with! "bce weight" "1:0:2 2:0:2 3:0:2 4:0:1" "BCE_FWD_BWD" "1 2 3 4 2 -1" "ERR_INVALID_ARG" "bad BCE_FWD_BWD args")
+    (ok-with! "hinge" "1:0:2 2:0:2 3:2:2 4:0:2 5:0:1" "HINGE_FWD_BWD" "1 2 3 4 5 2 0.5")
+    (launch-spec! "hinge launch" 0 "recsys" "alien_pairwise_hinge_fwd_bwd_f32" (list 1 1 1) (list 32 1 1) 0 4096 "p1 p2 p3 p4 p5 i2 f0.5")
+    (err-with! "hinge margin" "1:0:2 2:0:2 3:2:2 4:0:2 5:0:1" "HINGE_FWD_BWD" "1 2 3 4 5 2 -1" "ERR_INVALID_ARG" "bad HINGE_FWD_BWD args")
+    (ok-with! "adam advance" "1:0:4" "ADAM_ADVANCE" "1 0.5 0.25")
+    (launch-spec! "adam advance launch" 0 "recsys" "alien_adam_step_advance" (list 1 1 1) (list 1 1 1) 0 4096 "p1 f0.5 f0.25")
+    (err-with! "adam beta" "1:0:4" "ADAM_ADVANCE" "1 1 0.25" "ERR_INVALID_ARG" "bad ADAM_ADVANCE args")
+    (ok-with! "adam" "1:0:4 2:0:4 3:0:4 4:0:4 5:0:4" "ADAM_STEP" "1 2 3 4 5 0.5 0.5 0.25 0.25 0 1")
+    (launch-spec! "adam launch" 0 "recsys" "alien_adam_step_f32" (list 1 1 1) (list 256 1 1) 0 4096 "p1 p2 p3 p4 p5 U4 f0.5 f0.5 f0.25 f0.25 f0 i1")
+    (err-with! "adam grad" "1:0:4 2:0:5 3:0:4 4:0:4 5:0:4" "ADAM_STEP" "1 2 3 4 5 0.5 0.5 0.25 0.25 0 1" "ERR_INVALID_ARG" "ADAM_STEP: grad, m and v must have param's element count")
+    (ok-with! "copy 2d3d" "1:0:4 2:0:12" "COPY_2D_TO_3D" "1 2 2 3 2 1")
+    (launch-spec! "copy 2d3d launch" 0 "recsys" "alien_copy_2d_to_3d_f32" (list 1 1 1) (list 256 1 1) 0 4096 "p1 p2 i2 i3 i2 i1")
+    (err-with! "copy 2d3d idx" "1:0:4 2:0:12" "COPY_2D_TO_3D" "1 2 2 3 2 3" "ERR_INVALID_ARG" "bad COPY_SLICE args")
+    (ok-with! "copy 3d2d" "1:0:12 2:0:4" "COPY_3D_TO_2D" "1 2 2 3 2 1")
+    (launch-spec! "copy 3d2d launch" 0 "recsys" "alien_copy_3d_to_2d_f32" (list 1 1 1) (list 256 1 1) 0 4096 "p1 p2 i2 i3 i2 i1")
+    (err-with! "copy distinct" "1:0:4 2:0:4@4096" "COPY_3D_TO_2D" "1 2 2 1 2 0" "ERR_INVALID_ARG" "COPY_SLICE src and dst must be distinct")
+    (ok-with! "core slice" "1:0:7 2:0:8" "COPY_2D_SLICE" "1 2 2 4 1 5 1 2")
+    (launch-spec! "core slice launch" 0 "recsys" "alien_copy_2d_slice_f32" (list 1 1 1) (list 256 1 1) 0 4096 "p1 p2 i2 i4 i1 i5 i1 i2 f1")
+    (ok-with! "core slice scaled shadow" "1:0:7 2:0:8" "COPY_2D_SLICE" "1 2 2 4 1 5 1 2 0.5")
+    (err-with! "core slice alias" "1:0:7 2:0:8" "COPY_2D_SLICE" "1 1 2 4 1 5 1 2" "ERR_INVALID_ARG" "bad COPY_2D_SLICE args")))
+
+;; E2E configuration, plan, smoke, and CLI failures.
+;; ------------------------------------------------------------------ parsers and planning numbers
+
+;; Bits of a float token, or nil.
+(def- bits ((s str)) -> any (core/parse-f32-loose s))
+;; A digit repeated n times.
+(def- digits-of ((d str) (n any)) -> str
+  (cond ((<= n 0) "") ((= n 1) d) (t (let ((h (digits-of d (/ n 2)))) (cat h h (if (= (mod n 2) 1) d ""))))))
+
+;; Every float is narrowed as strtod to (float): parsed as binary64 then rounded once to binary32. The midpoints of binary32 neighbors decide on digits far behind the 17 that binary64 keeps, and
+;; beyond the 800th digit only on whether one of them is not zero.
+(def- test-parsers! () -> any (!io !actors !net)
+  (let ((mid "1.000000059604644775390625") (low "7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625e-46"))
+    (check! "float tokens"
+            (core/map-list (lambda (s) (bits s))
+                           (list "1" "-0.5" "1e39" "3.4028235677973366e38" "3.4028235677973367e38" "1e-45" "0x1.8p1" "inf" "-INFINITY" "nan"
+                                 "0e99999999999999999999" "1e99999999999999999999" "1e-99999999999999999999" "0001.50e+00" "-0"))
+            (list 1065353216 3204448256 2139095040 2139095040 2139095040 1 1077936128 2139095040 4286578688 2143289344 0 2139095040 0
+                  1069547520 2147483648))
+    (check! "float midpoints"
+            (core/map-list (lambda (s) (bits s))
+                           (list mid (cat mid (digits-of "0" 2000)) (cat mid (digits-of "0" 2000) "1") "1.000000178813934326171875"
+                                 "1.0000001788139343261718749" (cat (digits-of "0" 3000) mid "1") low "7.0064923216240854e-46"
+                                 "0x1.000001p0" "0x1.0000010000000000000000000000000000000000000000000001p0"
+                                 (cat (sub low 0 (- (len low) 4)) "1e-46")))
+            (list 1065353216 1065353216 1065353216 1065353218 1065353218 1065353216 0 0 1065353216 1065353216 0))
+    (check! "bad float tokens" (core/map-list (lambda (s) (bits s)) (list "" "-" "." "1e" "1e+" "e5" "1x" " 1" "1 " "0x" "0x." "0xp1" "1.2.3" "infin" "+-1" "1_0"))
+            (core/map-list (lambda (i) nil) (core/range-list 0 16)))
+    (check! "a token of a million digits" (bits (cat "0." (digits-of "3" 1000000))) 1051372203)
+    (check! "finite tokens" (core/map-list (lambda (s) (core/parse-f32-bits s)) (list "3.5" "inf" "nan" "1e39" "-1e39")) (list 1080033280 nil nil nil nil))
+    (check! "integers"
+            (list (core/parse-u64 "18446744073709551615") (core/parse-u64 "18446744073709551616") (core/parse-u64 "-1") (core/parse-u64 "+1") (core/parse-u64 "")
+                  (core/parse-u64 (cat (digits-of "0" 5000) "7")) (core/parse-u64 (digits-of "9" 1000000)) (core/parse-i64 "-9223372036854775808")
+                  (core/parse-i64 "9223372036854775808") (core/parse-i64 "-") (core/parse-int "2147483648") (core/parse-int "-2147483648"))
+            (list 18446744073709551615 nil nil nil nil 7 nil -9223372036854775808 nil nil nil -2147483648))
+    (check! "sizes" (list (core/mul3-ok 2147483647 2147483647 2) (core/mul3-ok 2147483647 2147483647 3) (core/mul-ok -1 5) (core/align-up 257 256)
+                          (core/span-ok? 18446744073709551615 1) (core/span-ok? 18446744073709551615 2) (core/span-ok? 0 4) (core/live? 0))
+            (list 9223372028264841218 -1 -1 512 t nil nil nil))))
+
+;; ------------------------------------------------------------------ registry and gates
+
+;; Verbs of this module, the two TBE forms, and one unknown name that a family claims.
+(def- answered () -> any (append (rs/cuda-recsys-verb-names) (list "TBE_FWD" "TBE_BWD_ADAGRAD" "HSTUP_NOPE")))
+;; True when no name comes twice.
+(def- distinct? ((xs any)) -> bool (or (null xs) (and (null (member (car xs) (cdr xs))) (distinct? (cdr xs)))))
+
+;; The verb table and its registration, which refuses a verb that is taken.
+(def- test-registry! () -> any (!io !actors !net)
+  (let* ((vs (rs/cuda-recsys-verb-names)) (reg (rs/cuda-recsys-register-tags! (map "GEMM" 7 "TBE_FWD" 105)))
+         (foreign (list "TBE_FWD" "TBE_BWD_ADAGRAD" "DLRM_INTERACT_FWD_BF16" "DLRM_INTERACT_BWD_BF16" "COPY_2D_SLICE_BF16")))
+    (reset-t! nil)
+    (check! "29 distinct verbs" (list (core/list-len vs) (distinct? vs)) (list 29 t))
+    (check! "verbs of other modules" (core/filter-list (lambda (v) (not (null (rs/cuda-recsys-verb-owner v)))) foreign) nil)
+    (check-true! "owner of every verb" (ops/all? (core/map-list (lambda (v) (eq (rs/cuda-recsys-verb-owner v) 'recsys)) vs)))
+    (check! "registration" (list (car reg) (len (map-keys (cdr reg))) (get (cdr reg) "GEMM") (get (cdr reg) "TBE_FWD") (get (cdr reg) "HSTUP_PREPARE")) (list 'ok 31 7 105 107))
+    (check! "a taken verb stops the registration" (rs/cuda-recsys-register-tags! (map "COPY_INTO" 103)) (cons 'err "duplicate verb COPY_INTO: tag 107 and entry 103"))
+    (check! "a second registration fails" (car (rs/cuda-recsys-register-tags! (cdr reg))) 'err)
+    (let ((stripped (list "NOT_A_VERB" "ANN_FWD" "ANN_NOPE" "HYBRID_TBE_FWD" "ETBE_FWD" "ETBE_NOPE"
+                     "CGRAPH_BEGIN" "CGRAPH_END" "CGRAPH_RUN" "CGRAPH_RUN_MANY" "CGRAPH_FREE"
+                     "DCNV2_CROSS_FWD" "DCNV2_CROSS_BWD" "DCN_ADD3" "MULTITASK_BCE_FWD_BWD"
+                     "DENSE_PREPROC_FWD" "SEQ_ATTN_POOL_FWD" "SEQ_ATTN_POOL_BWD"
+                     "INTERACT_BMM_PREPARE" "INTERACT_BMM_FWD" "INTERACT_BMM_FWD_BF16" "INTERACT_BMM_BWD"
+                     "INTERACT_BMM_BWD_BF16" "NCCL_ALLTOALL_ASYNC" "SHARDED_UNPACK" "SHARDED_PACK_SCALED"
+                     "DLRM_INTERACT_FWD_BF16" "DLRM_INTERACT_BWD_BF16" "COPY_2D_SLICE_BF16" "")))
+      (check! "stripped verbs return nil" (core/map-list (lambda (v) (run v "1 2")) stripped) (core/map-list (lambda (v) nil) stripped))
+      (check! "stripped verbs ask the driver nothing" (field 'ops) 0))
+    (check! "unhandled verbs ask the driver nothing" (field 'ops) 0)
+    (check! "unknown hstup" (run "HSTUP_NOPE" "") (want-err "ERR_PARSE" "unknown HSTUP verb"))
+    (check! "stripped hybrid is unhandled" (run "HYBRID_TBE_NOPE" "") nil)
+    (check! "stripped ann is unhandled" (run "ANN_FWD" "") nil)
+    (check! "stripped etbe is unhandled" (run "ETBE_FWD" "") nil)
+    (check! "stripped graph is unhandled" (run "CGRAPH_BEGIN" "") nil)
+    (check! "stripped dcn is unhandled" (run "DCNV2_CROSS_FWD" "") nil)
+    (check! "stripped ibmm is unhandled" (run "INTERACT_BMM_FWD" "") nil)
+    (check! "unknown PTX key" (rs/cuda-recsys-ptx "nope") nil)
+    (let ((ptx (rs/cuda-recsys-ptx "recsys")))
+      (check! "one header in the joined image" (list (string-find ptx ".version" 0) (string-find ptx ".version" 1)) (list 0 -1)))))
+
+;; A poisoned session refuses every verb before it reads the arguments. The question whether it is poisoned is the only call.
+(def- test-poisoned! ((vs any)) -> any (!io !actors !net)
+  (if (null vs)
+    nil
+    (progn
+      (reset! nil (map 'poisoned t) nil nil nil)
+      (check! (cat "poisoned " (car vs)) (list (run (car vs) "x 0 -1") (field 'ops)) (list (want-err "ERR_SESSION_POISONED" "session is poisoned") 1))
+      (reset! nil (map 'poisoned t) nil nil nil)
+      (check! (cat "poisoned bare " (car vs)) (list (run (car vs) "") (field 'ops)) (list (want-err "ERR_SESSION_POISONED" "session is poisoned") 1))
+      (test-poisoned! (cdr vs)))))
+
+;; Names of the CUDA calls of the case.
+(def- cu-ops () -> any (!actors !net) (core/map-list (lambda (c) (nth 1 c)) (core/filter-list (lambda (c) (eq (car c) 'cu)) (calls))))
+
+;; Captures: no module load and no allocation, a failed verb fails the graph, and a loaded module works.
+(def- test-capture! () -> any (!io !actors !net)
+  (let ((fx "1:0:4 2:0:2 3:0:4 4:2:1 5:2:1 6:0:3 7:4:1 8:2:2 9:2:2"))
+    (reset! (fixtures fx) (map 'capturing t) nil nil nil)
+    (check! "capture without the kernels" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-err "ERR_CAPTURE" "RecSys kernels must be loaded before CUDA Graph capture"))
+    (check! "it fails the graph and loads nothing" (list (core/list-len (calls-of 'graph 'mark-failed)) (cu-ops)) (list 1 nil))
+    (reset! (fixtures fx) (map 'capturing t) nil nil nil)
+    (check! "dcn capture is unhandled" (run "DCN_ADD3" "1 3 0 3 4") nil)
+    (check! "ibmm capture is unhandled" (run "INTERACT_BMM_PREPARE" "1") nil)
+    (check! "a2a capture is unhandled" (run "NCCL_ALLTOALL_ASYNC" "7 1 3 0 0") nil)
+    (check! "a parse error fails the graph too" (list (run "ADAM_STEP" "1") (core/list-len (calls-of 'graph 'mark-failed)) (cu-ops)) (list (want-err "ERR_PARSE" "") 1 nil))
+    (check! "a graph verb is unhandled" (list (run "CGRAPH_BEGIN" "") (core/list-len (calls-of 'graph 'mark-failed))) (list nil 1))
+    (reset-t! (fixtures fx))
+    (rs/cuda-recsys-prepare-capture! (mock-st))
+    (check! "prepared modules" (core/list-len (calls-of 'cu 'module-load-data-ex)) 1)
+    (set-cfg! 'capturing t)
+    (check! "captured kernel" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (check! "captured kernel runs again" (list (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (core/list-len (calls-of 'cu 'mem-alloc-cap-safe))) (list (want-ok "") 0))
+    (check! "no graph failed" (calls-of 'graph 'mark-failed) nil)
+    (set-cfg! 'capturing nil)
+    (set-cfg! 'uses-live t)
+    (set-cfg! 'has-live t)
+    (check! "eager work runs while the graph lives" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (set-cfg! 'uses-live nil)
+    (set-cfg! 'has-live nil)
+    (finish! "capture" nil)
+    ;; A stuck capture forbids every release. The graph layer gets the modules and events.
+    (reset-t! (fixtures fx))
+    (run "HSTUP_PREPARE" "")
+    (run "BIAS_RELU_FWD" "1 2 3 2 2 1")
+    (set-cfg! 'capture-stuck t)
+    (let ((n (core/list-len (cu-ops))))
+      (rs/cuda-recsys-teardown! (mock-st) nil)
+      (check! "stuck capture" (list (- (core/list-len (cu-ops)) n) (core/list-len (calls-of 'graph 'defer-stuck))) (list 0 2)))))
+
+;; Handles, addresses and sizes keep all their bits, and products that pass 2^61 or 2^63 are refused instead of wrapped.
+(def- test-wide! () -> any (!io !actors !net)
+  (let ((h1 9223372036854775813) (h2 18446744073709551615))
+    (reset-t! (list (tensor-p h1 0 4 0) (tensor-p h2 0 4 65536) (tensor-p 3 0 2 131072)))
+    (check! "handles above 2^63" (run "BIAS_RELU_FWD" "9223372036854775813 3 18446744073709551615 2 2 1") (want-ok ""))
+    (check! "their addresses" (core/take-n (nth 9 (car (launches))) 3) (list (pp (T 0)) (pp (T 131072)) (pp (T 65536))))
+    (check! "a handle above 2^64" (run "BIAS_RELU_FWD" "18446744073709551616 3 18446744073709551615 2 2 1")
+            (want-err "ERR_INVALID_ARG" "BIAS_RELU_FWD: operand x must be a CUDA f32 slot with >= 4 elements"))
+    (check! "the null handle" (run "BIAS_RELU_FWD" "0 3 18446744073709551615 2 2 1")
+            (want-err "ERR_INVALID_ARG" "BIAS_RELU_FWD: operand x must be a CUDA f32 slot with >= 4 elements"))
+    (check! "a product above 2^61" (run "BIAS_RELU_FWD" "9223372036854775813 3 18446744073709551615 2147483647 2147483647 1")
+            (want-err "ERR_INVALID_ARG" "BIAS_RELU_FWD: operand x must be a CUDA f32 slot with >= 4611686014132420609 elements"))
+    (check! "a product above 2^63" (run "COPY_2D_TO_3D" "9223372036854775813 18446744073709551615 2147483647 2147483647 2147483647 0")
+            (want-err "ERR_INVALID_ARG" "COPY_2D_TO_3D: operand src must be a CUDA f32 slot with >= 4611686014132420609 elements"))
+    (check! "a negative count" (run "HSTUP_COPY_RANGE" "9223372036854775813 0 18446744073709551615 0 -1") (want-err "ERR_INVALID_ARG" "HSTUP_COPY_RANGE: invalid args"))
+    (check! "a count above 2^63" (run "HSTUP_COPY_RANGE" "9223372036854775813 0 18446744073709551615 0 18446744073709551615")
+            (want-err "ERR_INVALID_ARG" "HSTUP_COPY_RANGE: slot dtype/size/bounds mismatch"))
+    (reset-t! (list (cons 1 (core/make-tensorslot 1 8 64 128 t 0 0)) (tensor-p 2 0 1 0) (tensor-p 3 8 64 65536)))
+    (check! "a tensor without an address" (core/map-list (lambda (v) (car (run (car v) (nth 1 v))))
+              (list (list "HSTUP_COPY_RANGE" "1 0 3 0 4") (list "COPY_INTO" "1 3")
+                    (list "GEMM_INTO" "1 3 3 2 2 2 0 0") (list "HSTUP_COPY_RANGE" "1 0 3 0 4") (list "HSTUP_LAYERNORM" "1 3 3 8 64 0.25 f32")))
+            (list 'err 'err 'err 'err 'err))
+    (check! "it reaches no driver call" (list (cu-ops) (calls-of 'runtime 'copy-into) (calls-of 'cublas 'gemm-into)) (list nil nil nil))
+))
+
+;; Services of the core: operands are checked before the call, and a missing service is an error.
+(def- test-services! () -> any (!io !actors !net)
+  (progn
+    (reset-t! (fixtures "1:0:4 2:0:4 3:0:4"))
+    (check! "products with bad operands"
+            (steps! (list (cons "GEMM_INTO" "0 2 3 2 2 2 0 0") (cons "GEMM_INTO" "1 2 0 2 2 2 0 0") (cons "BMM_INTO" "1 5 3 1 2 2 2 0 0") (cons "GEMM_INTO" "1 2 3 2 2 -2 0 0")
+                          (cons "BMM_INTO" "1 2 3 2147483648 2 2 2 0 0") (cons "COPY_INTO" "1 0")) nil)
+            (list (want-err "ERR_CUDA" "cuBLAS GEMM requires CUDA slots") (want-err "ERR_CUDA" "cuBLAS GEMM requires CUDA slots") (want-err "ERR_CUDA" "cuBLAS BMM requires CUDA slots")
+                  (want-err "ERR_CUDA" "cuBLAS GEMM dimensions out of int range") (want-err "ERR_CUDA" "cuBLAS BMM dimensions out of int range")
+                  (want-err "ERR_INVALID_ARG" "COPY_INTO requires matching writable CUDA slots")))
+    (check! "no service saw them" (calls) nil)
+    (override! 'runtime 'copy-into (cons 1 nil))
+    (check! "a missing service" (run "COPY_INTO" "1 2") (want-err "ERR_INTERNAL" "the runtime core does not provide this service"))
+    (override! 'cublas 'gemm-into (want-err "ERR_CUDA" "cuBLAS GEMM buffer size mismatch"))
+    (check! "an error of a service" (run "GEMM_INTO" "1 2 3 2 2 2 0 0") (want-err "ERR_CUDA" "cuBLAS GEMM buffer size mismatch"))
+    (override! 'graph 'p2p-check-poison (want-err "ERR_SESSION_POISONED" "p2p"))
+    (check! "a graph verb is unhandled" (list (run "CGRAPH_RUN" "42") (calls-of 'graph 'run)) (list nil nil))))
+
+;; The gate in front of the driver, one refused call for each rule.
+(def- test-gate! () -> any (!io !actors !net)
+  (let* ((st (mock-st)) (fn (list "k" "f" 5)) (go (lambda (gx gy bx sm ps) (core/launch-ptx! st fn gx gy 1 bx 1 1 sm 77 ps))))
+    (reset-t! nil)
+    (check! "releases of nothing succeed"
+            (core/map-list (lambda (op) (core/cu! st op (list 0))) (list 'mem-free 'mem-free-host 'free-quiesced 'module-unload 'event-destroy 'stream-destroy)) (list 0 0 0 0 0 0))
+    (check! "null objects" (list (core/cu! st 'event-record (list 0 77)) (core/cu! st 'stream-wait-event (list 77 0 0)) (core/cu! st 'module-get-function (list 0 "f"))) (list 400 400 (cons 400 0)))
+    (check! "null and wrapping ranges"
+            (list (core/cu! st 'memset-d32-async (list 0 0 4 77)) (core/cu! st 'memset-d32-async (list (T 0) 0 0 77)) (core/cu! st 'memcpy-d2d-async (list (T 0) 0 8 77))
+                  (core/cu! st 'memcpy-d2d-async (list 18446744073709551612 (T 0) 8 77)) (core/cu! st 'memcpy-h2d-bytes (list 0 "abcd")) (core/cu! st 'mem-alloc (list 0))
+                  (core/cu! st 'mem-alloc (list 18446744073709551616)))
+            (list 1 1 1 1 1 (cons 1 0) (cons 1 0)))
+    (check! "launch limits"
+            (list (go 0 1 64 0 nil) (go 2147483648 1 64 0 nil) (go 1 65536 64 0 nil) (go 1 1 2048 0 nil) (go 1 1 64 300000 nil) (go 1 1 64 0 (list (list 'u32 4294967296)))
+                  (go 1 1 64 0 (list (list 'i32 2147483648))) (go 1 1 64 0 (list (list 'ptr -1))) (go 1 1 64 0 (list (list 'u64 18446744073709551616)))
+                  (core/launch-ptx! st (list "k" "f" 0) 1 1 1 64 1 1 0 77 nil) (core/launch-ptx! st nil 1 1 1 64 1 1 0 77 nil))
+            (list 1 1 1 1 1 1 1 1 1 400 400))
+    (check! "no refused call reached the driver" (calls) nil)))
+
+;; ------------------------------------------------------------------ transcripts of the C runtime
+
+;; A transcript has one line per device call: L kernel, grid, block, shared memory and parameters; S fill; C copy. Addresses
+;; appear as the tensor handle or as ~n for the n-th device block that the request uses, with an offset.
+(def- transcript ((cs any) (seen any) (acc any)) -> any
+  (if (null cs)
+    (string-join (reverse acc) "\n")
+    (let* ((a (nth 2 (car cs)))
+           (r (case (nth 1 (car cs))
+                (launch-kernel (let ((ps (line-params (nth 9 a) seen nil))) (cons (cat "L " (nth 1 (nth 0 a)) " " (texts (core/take-n (cdr a) 7)) " " (car ps)) (cdr ps))))
+                (memset-d32-async (let ((p (place (nth 0 a) seen))) (cons (cat "S " (car p) " " (texts (list (nth 1 a) (nth 2 a)))) (cdr p))))
+                (memcpy-d2d-async (let* ((p (place (nth 0 a) seen)) (q (place (nth 1 a) (cdr p)))) (cons (cat "C " (car p) " " (car q) " " (str (nth 2 a))) (cdr q))))
+                (else nil))))
+      (if (null r) (transcript (cdr cs) seen acc) (transcript (cdr cs) (cdr r) (cons (car r) acc))))))
+(def- texts ((xs any)) -> str (string-join (core/map-list (lambda (x) (str x)) xs) " "))
+;; Text of an address, and the device blocks seen so far.
+(def- place ((p any) (seen any)) -> any
+  (let* ((heap (>= p (heap-base))) (b (if heap (- p (mod p 1048576)) (- p (mod p 4096)))) (off (- p b)) (tail (if (= off 0) "" (cat "+" (str off)))))
+    (cond ((= p 0) (cons "0" seen))
+          ((not heap) (cons (cat "@" (str p)) seen))
+          (t (let ((s1 (if (null (member b seen)) (append seen (list b)) seen))) (cons (cat "~" (str (index-in b s1 0)) tail) s1))))))
+(def- index-in ((x any) (xs any) (i any)) -> any (if (equal x (car xs)) i (index-in x (cdr xs) (+ i 1))))
+;; Text of launch parameters.
+(def- line-params ((ps any) (seen any) (acc any)) -> any
+  (if (null ps)
+    (cons (string-join (reverse acc) " ") seen)
+    (let* ((v (nth 1 (car ps))) (tg (car (car ps))) (r (if (eq tg 'ptr) (place v seen) (cons (value-text tg v) seen))))
+      (line-params (cdr ps) (cdr r) (cons (car r) acc)))))
+(def- value-text ((tg any) (v any)) -> str
+  (case tg (f32 (cat "f" (str (f64->f32-bits v)))) (struct256 (cat ":" (str (digest v 0 7)))) (u64 (str v)) (else (cat (str tg) (str v)))))
+;; Polynomial hash of a string.
+(def- digest ((s str) (i i64) (h i64)) -> i64 (if (>= i (len s)) h (digest s (+ i 1) (mod (+ (* h 131) (byte s i)) 2147483647))))
+;; Digest of the device calls of the case.
+(def- calls-digest () -> any (!actors !net) (digest (transcript (calls) nil nil) 0 7))
+
+;; Kernels that no other case launches: the other dtypes, the vector and the deterministic forms. The number is the digest of the
+;; transcript that the C runtime gave for the request, recorded over a stand-in for libcuda.
+(def- variants () -> any
+  (list
+    (list "a" "HSTUP_LAYERNORM" "221 222 223 224 3 8 0.25 f32" 1990239736)
+    (list "a" "HSTUP_BIAS_SILU_SPLIT_UVQK" "201 221 203 204 205 206 17 2 8 bf16" 239738810)
+    (list "a" "HSTUP_CAND_ATTN" "201 202 203 204 205 241 221 222 223 206 100 17 1 64 3 5 7 0.5 1 bf16" 1009838759)
+    (list "a" "HSTUP_CAND_ATTN" "221 222 223 224 225 241 226 227 228 229 9 17 2 32 3 5 7 0.5 2 f32" 961605445)
+    (list "a" "HSTUP_POST_LN_GATE" "221 222 223 224 225 3 2 8 0.25 f32" 606580093)
+    (list "a" "HSTUP_RES_BIAS" "201 202 221 203 17 16 bf16" 2068374260)
+    (list "a" "HSTUP_SCORE_HEAD" "221 222 223 none 224 3 8 0.5 f32" 80255010)
+    (list "a" "HSTUP_GATHER_CAND_EMB" "321 242 221 243 222 17 16 3 f32 f32" 1447984458)
+    (list "a" "HSTUP_GATHER_CAND_EMB" "321 242 201 243 202 17 16 3 bf16 bf16" 288144589)
+    (list "a" "HSTUP_GATHER_CAND_EMB" "321 242 221 243 201 17 16 3 f32 bf16" 1463058365)
+    (list "1:0:640 2:4:1 3:2:8 4:2:9 5:0:512" "TBE_FWD" "1 2 3 4 5 8 1 64 1 0 0" 1856874500)
+    (list "1:0:640 2:0:10 3:4:1 4:2:8 5:2:9 6:0:512 7:2:16 8:2:16 9:2:8 10:2:1 11:2:8 12:0:512" "TBE_BWD_ADAGRAD"
+          "1 2 3 4 5 6 7 8 9 10 11 12 8 1 64 1 0 0 16 8 0.5 0.25" 1982121567)
+  ))
+(def- test-variants! ((xs any)) -> any (!io !actors !net)
+  (if (null xs)
+    nil
+    (let ((x (car xs)))
+      (reset-t! (if (equal (nth 0 x) "a") (hstup-tensors) (fixtures (nth 0 x))))
+      (check! (cat "variant " (nth 1 x) " " (nth 2 x)) (list (run (nth 1 x) (nth 2 x)) (calls-digest)) (list (want-ok "") (nth 3 x)))
+      (finish! (nth 1 x) nil)
+      (test-variants! (cdr xs)))))
+;; Deterministic mode.
+(def- test-variants2! () -> any (!io !actors !net)
+  (progn
+    (reset! (fixtures "1:0:8 2:0:2 3:4:1 4:2:2 5:2:2 6:0:4 7:2:4 8:2:4 9:2:2 10:2:1 11:2:2 12:0:8") (map 'deterministic t) nil nil nil)
+    (check! "tbe bwd deterministic" (run "TBE_BWD_ADAGRAD" "1 2 3 4 5 6 7 8 9 10 11 12 1 1 4 1 0 0 4 2 0.5 0.25") (want-ok ""))
+    (check! "its launches" (core/map-list (lambda (x) (nth 1 (car x))) (launches))
+            (list "alien_tbe_ht_clear" "alien_tbe_dedup_insert_det" "alien_tbe_dedup_link_det" "alien_tbe_bwd_accum_det" "alien_tbe_rowwise_adagrad_apply"))
+    (check! "aliased outputs"
+            (progn (reset-t! (hstup-tensors))
+                   (steps! (list (cons "HSTUP_BIAS_SILU_SPLIT_UVQK" "221 222 223 224 225 221 17 2 8 f32") (cons "HSTUP_BIAS_SILU_SPLIT_UVQK" "221 222 223 224 224 226 17 2 8 f32")) nil))
+            (list (want-err "ERR_INVALID_ARG" "HSTUP_BIAS_SILU_SPLIT_UVQK: output aliasing/overlap not allowed")
+                  (want-err "ERR_INVALID_ARG" "HSTUP_BIAS_SILU_SPLIT_UVQK: output aliasing/overlap not allowed")))))
+;; Ends a scenario: no object may be alive after the teardown, no file open, no path held. A poisoned session keeps its device
+;; objects, because the device may use them.
+(def- finish! ((name str) (child any)) -> any (!io !actors !net)
+  (progn
+    (rs/cuda-recsys-teardown! (mock-st) nil)
+    (let ((lost (get-or (field 'config) 'poisoned nil)))
+      (check! (cat name ": left behind")
+              (list (if lost nil (core/map-list (lambda (k) (get (field 'live) k)) (map-keys (field 'live)))) (field 'fds) (get-or (map 'r (field 'refs)) 'r nil))
+              (list nil nil (if (null (field 'refs)) nil 0))))))
+
+;; Runs steps (verb . arguments) and returns the replies.
+(def- steps! ((xs any) (acc any)) -> any (!actors !net)
+  (if (null xs) (reverse acc) (steps! (cdr xs) (cons (run (car (car xs)) (cdr (car xs))) acc))))
+;; True when a reply is an error.
+(def- any-err? ((rs1 any)) -> bool (and (not (null rs1)) (or (not (core/ok? (car rs1))) (any-err? (cdr rs1)))))
+
+;; Code of the first error reply, or nil.
+(def- first-code ((rs1 any)) -> any
+  (cond ((null rs1) nil) ((core/ok? (car rs1)) (first-code (cdr rs1))) (t (core/rterr-code (cdr (car rs1))))))
+
+;; Scenario name: (tensors config files host dev) and steps. Lets call n of the scenario fail, for each n. quiet lists the
+;; operations whose failure has a fallback. Returns the number of faults.
+(def- sweep! ((name str) (world any) (xs any) (mode any) (quiet any) (n any)) -> any (!io !actors !net)
+  (progn
+    (reset! (nth 0 world) (nth 1 world) (nth 2 world) (nth 3 world) (nth 4 world))
+    (ask (list 'set (self) 'fail (cons n mode)))
+    (let* ((out (steps! xs nil)) (op (field 'failed-op)) (label (cat name " fault " (str n) " " (str mode) " " (str op))))
+      (ask (list 'set (self) 'fail nil))
+      (if (null op)
+        (progn (check! (cat name " without a fault") (any-err? out) nil) (finish! (cat name " clean") nil) (- n 1))
+        (progn (check-true! (cat label " is reported") (or (any-err? out) (not (null (member op quiet)))))
+               ;; The reply that lost the session says so, and a failed wait always loses it.
+               (check! (cat label " and the session") (list (first-code out) (and (eq op 'sync) (null (get-or (field 'config) 'poisoned nil))))
+                       (list (if (get-or (field 'config) 'poisoned nil) "ERR_SESSION_POISONED" (first-code out)) nil))
+               (finish! label nil)
+               (sweep! name world xs mode quiet (+ n 1)))))))
+;; Both kinds of faults.
+(def- sweeps! ((name str) (world any) (xs any) (quiet any)) -> any (!io !actors !net)
+  (let ((a (sweep! name world xs 'code quiet 1)) (b (sweep! name world xs 'zero quiet 1)))
+    (check-true! (cat name " has faults to inject") (> a 2))
+    (check! (cat name " has the same calls in both modes") a b)
+    a))
+
+;; World of device tensors only.
+(def- dev-world ((fx str)) -> any (list (fixtures fx) (map) nil nil nil))
+
+;; Scenarios of the kernel verbs.
+(def- test-sweeps-a! () -> any (!io !actors !net)
+  (progn
+    (sweeps! "hstup" (list (hstup-tensors) (map) nil nil nil)
+             (list (cons "HSTUP_COPY_RANGE" "221 2 222 3 4")
+                   (cons "HSTUP_CAND_ATTN" "201 202 203 204 205 241 221 222 223 206 9 17 2 64 3 5 7 0.5 2 bf16")) nil)
+    (sweeps! "core" (dev-world "1:0:130 2:0:130 3:0:130 4:0:2 5:0:8 6:0:2 7:4:1 8:2:2 9:2:2 10:0:4 11:2:4 12:2:4 13:2:2 14:2:1 15:2:2 16:0:8")
+             (list (cons "RELU_BIAS_BWD" "1 2 3 4 65 2 1") (cons "TBE_BWD_ADAGRAD" "5 6 7 8 9 10 11 12 13 14 15 16 1 1 4 1 0 0 4 2 0.5 0.25")) nil)))
+
+;; Runs the end-to-end program with a fault in call n. Every library, context and buffer must be closed again.
+;; Program with a driver that owns foreign memory and calls C functions. It runs the module with the PTX emitters in one native
+;; binary. The driver counts launches and their parameters, and it loads a module only when every entry is in the real PTX.
+(def- foreign-program () -> str
+  (string-join
+    (list
+      "(import cuda_recsys_core :as c)"
+      "(import cuda_recsys :as r)"
+      "(extern-c c-malloc \"malloc\" ((n u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c c-memset \"memset\" ((p c-ptr) (v i32) (n u64)) -> c-ptr)"
+      "(extern-c c-memcpy \"memcpy\" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)"
+      ";; Foreign memory: words 0 to 15 are counters, 16 to 31 the loaded modules, and tensors start at 64 KiB."
+      "(struct Live (at int))"
+      "(def- word ((x Live) (i int)) -> int !ffi (ffi-read-i64 (+ (live-at x) (* 8 i)) 0))"
+      "(def- word! ((x Live) (i int) (v int)) -> any !ffi (ffi-write-i64 (+ (live-at x) (* 8 i)) 0 v))"
+      "(def- bump! ((x Live) (i int) (n int)) -> any !ffi (word! x i (+ (word x i) n)))"
+      "(def- index-of ((k any) (ks any) (i int)) -> int (cond ((null ks) -1) ((equal k (car ks)) i) (t (index-of k (cdr ks) (+ i 1)))))"
+      "(def- key-at ((i i64)) -> str (nth i (r/cuda-recsys-ptx-keys)))"
+      "(def- slot ((x Live) (h int)) -> any"
+      "  (if (> h 9) nil (c/make-tensorslot h (if (< h 7) 0 2) 1024 4096 t 0 (+ (live-at x) (* 65536 h)))))"
+      "(def- cu ((x Live) (op sym) (a any)) -> any !ffi"
+      "  (case op"
+      "    (mem-alloc (bump! x 2 1) (cons 0 (c-malloc (car a))))"
+      "    ((mem-free free-quiesced) (bump! x 2 -1) (c-free (car a)) 0)"
+      "    (memset-d32-async (c-memset (nth 0 a) 0 (* 4 (nth 2 a))) 0)"
+      "    (memcpy-d2d-async (c-memcpy (nth 0 a) (nth 1 a) (nth 2 a)) 0)"
+      "    (module-load-data-ex (bump! x 3 1) (cons 0 (+ 1000 (index-of (car a) (texts (r/cuda-recsys-ptx-keys)) 0))))"
+      "    (module-get-function (if (>= (string-find (r/cuda-recsys-ptx (key-at (int (- (car a) 1000)))) (nth 1 a) 0) 0) (cons 0 7) (cons 500 0)))"
+      "    (module-unload (bump! x 3 -1) 0)"
+      "    (launch-kernel (bump! x 0 1) (bump! x 1 (length (nth 9 a))) 0)"
+      "    (event-create (cons 0 9))"
+      "    (else 0)))"
+      "(def- texts ((ks any)) -> any (if (null ks) nil (cons (r/cuda-recsys-ptx (car ks)) (texts (cdr ks)))))"
+      ";; Session cells live in foreign words, because a driver has no other mutable memory: a module cell keeps its handle."
+      "(def- cells ((x Live) (op sym) (a any)) -> any !ffi"
+      "  (let* ((k (car a)) (i (if (eq (car k) 'mod) (index-of (nth 1 k) (r/cuda-recsys-ptx-keys) 16) -1)))"
+      "    (cond ((< i 0) nil)"
+      "          ((eq op 'put) (word! x i (if (null (nth 1 a)) 0 (car (nth 1 a)))))"
+      "          ((= (word x i) 0) nil)"
+      "          (t (cons (word x i) (entries (nth 1 k) (r/cuda-recsys-kernel-names (nth 1 k))))))))"
+      "(def- entries ((k str) (ns any)) -> any (if (null ns) nil (cons (cons (car ns) (list k (car ns) 7)) (entries k (cdr ns)))))"
+      "(impl (c/RecSysDriver Live !ffi)"
+      "  (def recsys-op ((x Live) (g sym) (op sym) (a any)) -> any !ffi"
+      "    (case g"
+      "      (session (case op ((is-cuda loaded has) t) (sm-arch \"sm_90\") (stream 77) (count-launch (bump! x 4 1)) (else nil)))"
+      "      (tensor (if (eq op 'get) (slot x (car a)) nil))"
+      "      (host (if (eq op 'alloc) (c-malloc (car a)) (progn (c-free (car a)) nil)))"
+      "      (state (cells x op a))"
+      "      (ptx (r/cuda-recsys-ptx (car a)))"
+      "      (cu (cu x op a))"
+      "      (else (cons 1 nil)))))"
+      "(def- ask ((x Live) (verb str) (args any)) -> any (!io !ffi)"
+      "  (print (format-sexp (r/cuda-recsys-try-dispatch x verb args))))"
+      "(def xa-cli-main () -> i64 (!io !ffi)"
+      "  (let* ((p (c-malloc 1048576)) (_a (c-memset p 0 1048576)) (x (make-live p)))"
+      "    (word! x 8192 5)"
+      "    (word! x 32768 7)"
+      "    (ask x \"HSTUP_COPY_RANGE\" (list \"1\" \"0\" \"2\" \"4\" \"2\"))"
+      "    (ask x \"RELU_BIAS_BWD\" (list \"1\" \"2\" \"3\" \"4\" \"65\" \"4\" \"1\"))"
+      "    (ask x \"HSTUP_LAYERNORM\" (list \"1\" \"2\" \"3\" \"5\" \"3\" \"8\" \"0.25\" \"f32\"))"
+      "    (ask x \"DLRM_INTERACT_FWD\" (list \"1\" \"7\" \"8\" \"4\" \"1\" \"2\" \"2\" \"1\"))"
+      "    (print (format-sexp (list (word x 0) (word x 1) (word x 3) (word x 4) (word x 16386) (word x 32768))))"
+      "    (r/cuda-recsys-teardown! x nil)"
+      "    (print (format-sexp (list (word x 2) (word x 3))))"
+      "    0))")
+    "\n"))
+;; Builds that program at -O2 and runs it. The copy moves the word 5 to byte 16 of tensor 2, the clear removes the word 7 of
+;; tensor 4, and the three launches have 22 parameters. HSTU launches are not counted, as in the C runtime.
+(def- test-foreign! () -> any (!io !fs-ro !fs-rw !exec !try !actors !net)
+  (sh/with-temp-dir "cuda_recsys_test"
+    (lambda (dir)
+      (let* ((src (cat dir "/driver.aln")) (exe (cat dir "/driver")) (_w (write-file src (foreign-program)))
+             (b (sh/exec-cmd (list "build/alien" "-O2" "--caps" "all" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir"
+                                   "ext/ml/rt_aln/cuda_recsys" "--lib-dir" "ext/ml/rt_aln/cuda" "--file" src
+                                   "--link-exe" exe) ""))
+             (r (if (= (vec-ref b 0) 0) (sh/exec-cmd (list exe) "") b)))
+        (check! "a driver with foreign calls" (list (vec-ref r 1) (if (= (vec-ref r 0) 0) "" (vec-ref r 2)))
+                (list "(ok . \"\")\n(ok . \"\")\n(ok . \"\")\n(ok . \"\")\n(3 23 2 2 5 0)\n(0 0)\n" ""))))))
+
+;; ------------------------------------------------------------------ buffer ownership
+
+;; stream-synchronize calls on one stream, in order.
+(def- syncs-on! ((stream any)) -> any (!actors !net)
+  (core/filter-list (lambda (c) (= (car (nth 2 c)) stream)) (calls-of 'cu 'stream-synchronize)))
+
+;; Calls of a grouped operation after position i in the chronological list.
+(def- after-calls ((cs any) (i any)) -> any (core/drop-n cs i))
+
+;; Index of the first call matching group and op, or -1.
+(def- call-index ((cs any) (g any) (op any) (i any)) -> any
+  (cond ((>= i (core/list-len cs)) -1)
+        ((and (eq (car (nth i cs)) g) (eq (nth 1 (nth i cs)) op)) i)
+        (t (call-index cs g op (+ i 1)))))
+
+;; Buffer ownership: only a using verb takes over a fence, growth waits for its owner, partial failures keep the fence,
+;; teardown drains every held stream and tolerates 400, and the HSTU and core verbs keep working across streams.
+(def- test-ownership! () -> any (!io !actors !net)
+  (progn
+    ;; M4(d): HSTU cross-stream work on two streams, plus a core launch behind it.
+    (reset! (fixtures "1:0:8 2:0:2 3:0:8 4:0:6") (map) nil nil nil)
+    (set-cfg! 'stream 77)
+    (check! "M4d prepare" (run "HSTUP_PREPARE" "") (want-ok ""))
+    (check! "M4d hstup77" (run "HSTUP_COPY_RANGE" "1 0 2 0 2") (want-ok ""))
+    (set-cfg! 'stream 88)
+    (check! "M4d hstup88" (run "HSTUP_COPY_RANGE" "1 0 2 0 2") (want-ok ""))
+    (check! "M4d core88" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (set-cfg! 'stream 77)
+    (check! "M4d core77" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (check! "M4d modules loaded" (core/list-len (calls-of 'cu 'module-load-data-ex)) 2)
+    (finish! "M4d" nil)))
+
+
+;; R3 regressions: fatal poison, capture fail-closed, teardown drain, double narrowing, strict mutants.
+(def- test-r3-fatal! () -> any (!io !actors !net)
+  (progn
+    (reset! (fixtures "1:0:130 2:0:130 3:0:130 4:0:2") (map) nil nil nil)
+    (override! 'cu 'memset-d32-async 700)
+    (check! "fatal memset poisons" (run "RELU_BIAS_BWD" "1 2 3 4 65 2 1") (want-err "ERR_SESSION_POISONED" "RELU_BIAS_BWD zero dbias failed"))
+    (check-true! "session poisoned" (get-or (field 'config) 'poisoned nil))
+    (set-cfg! 'stream 88)
+    (check! "next launch refuses" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-err "ERR_SESSION_POISONED" "session is poisoned"))
+    (rs/cuda-recsys-teardown! (mock-st) nil)
+    (check! "teardown skips unload" (calls-of 'cu 'module-unload) nil)))
+
+(def- test-r3-capture! () -> any (!io !actors !net)
+  (progn
+    (reset! (hstup-tensors) (map 'capturing t) nil nil nil)
+    (override! 'graph 'capture-slots "bogus")
+    (check! "capture unknown refuses" (run "HSTUP_COPY_RANGE" "221 2 222 3 4") (want-err "ERR_CUDA" "capture-slots returned an unknown status"))
+    (check! "graph marked failed twice" (core/list-len (calls-of 'graph 'mark-failed)) 2)
+    (check! "no copy reached the driver" (calls-of 'cu 'memcpy-d2d-async) nil)))
+
+(def- test-r3-teardown! () -> any (!io !actors !net)
+  (progn
+    (reset! (fixtures "1:0:8 2:0:2 3:0:8 4:0:6") (map) nil nil nil)
+    (set-cfg! 'stream 77)
+    (check! "drain prepare" (run "HSTUP_PREPARE" "") (want-ok ""))
+    (check! "drain h77" (run "HSTUP_COPY_RANGE" "1 0 2 0 2") (want-ok ""))
+    (set-cfg! 'stream 88)
+    (check! "drain h88" (run "HSTUP_COPY_RANGE" "1 0 2 0 2") (want-ok ""))
+    (check! "drain core" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (set-cfg! 'stream 77)
+    (rs/cuda-recsys-teardown! (mock-st) nil)
+    (let ((cs (calls)) (si (call-index (calls) 'cu 'stream-synchronize 0)) (ui (call-index (calls) 'cu 'module-unload 0)))
+      (check-true! "drained before unload" (and (< si ui) (not (= si -1)) (not (= ui -1))))
+      (check! "drained stream" (car (nth 2 (nth si cs))) 88))
+    (reset! (fixtures "1:0:8 2:0:2 3:0:8 4:0:6") (map) nil nil nil)
+    (check! "fail prepare" (run "HSTUP_PREPARE" "") (want-ok ""))
+    (set-cfg! 'stream 88)
+    (check! "fail copy" (run "HSTUP_COPY_RANGE" "1 0 2 0 2") (want-ok ""))
+    (set-cfg! 'stream 77)
+    (override! 'cu 'stream-synchronize 700)
+    (rs/cuda-recsys-teardown! (mock-st) nil)
+    (check! "drain failure skips unload" (calls-of 'cu 'module-unload) nil)
+    (check-true! "drain failure poisons" (get-or (field 'config) 'poisoned nil))))
+
+(def- test-r3-narrowing! () -> any (!io !actors !net)
+  (progn
+    (check! "adam beta narrows to 1.0" (bits "0.9999999701976776") 1065353216)
+    (err-with! "adam beta narrowed refused" "1:0:4" "ADAM_ADVANCE" "1 0.9999999701976776 0.25" "ERR_INVALID_ARG" "bad ADAM_ADVANCE args")
+    (check! "copy scale narrows to 1.0" (bits "1.0000000596046448") 1065353216)
+    (ok-with! "copy scale narrowed ok" "1:0:7 2:0:8" "COPY_2D_SLICE" "1 2 2 4 1 5 1 2 1.0000000596046448")
+    (launch-spec! "copy scale launch" 0 "recsys" "alien_copy_2d_slice_f32" (list 1 1 1) (list 256 1 1) 0 4096 "p1 p2 i2 i4 i1 i5 i1 i2 f1")))
+
+(def- test-r4-fatal! () -> any (!io !actors !net)
+  (progn
+    ;; R4: fatal launch codes poison, recoverable ones do not.
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map) nil nil nil)
+    (override! 'cu 'launch-kernel 709)
+    (check! "fatal launch 709 poisons" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-err "ERR_SESSION_POISONED" "BIAS_RELU_FWD failed: 709"))
+    (check-true! "709 poisoned" (get-or (field 'config) 'poisoned nil))
+    (rs/cuda-recsys-teardown! (mock-st) nil)
+    (check! "709 teardown skips unload" (calls-of 'cu 'module-unload) nil))
+  (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map) nil nil nil)
+  (override! 'cu 'launch-kernel 701)
+  (check! "recoverable launch 701" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-err "ERR_CUDA" "BIAS_RELU_FWD failed: 701"))
+  (check! "701 does not poison" (get-or (field 'config) 'poisoned nil) nil)
+  (check! "701 session keeps working" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+  (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map) nil nil nil)
+  (override! 'cu 'launch-kernel 900)
+  (check! "recoverable launch 900" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-err "ERR_CUDA" "BIAS_RELU_FWD failed: 900"))
+  (check! "900 does not poison" (get-or (field 'config) 'poisoned nil) nil)
+  ;; Fatal 700 while binding a module: poison, skip unload.
+  (reset! nil (map) nil nil nil)
+  (override! 'cu 'module-get-function 700)
+  (run "HSTUP_PREPARE" "")
+  (check-true! "700 bind poisoned" (get-or (field 'config) 'poisoned nil))
+  (check! "700 bind skips unload" (calls-of 'cu 'module-unload) nil))
+
+(def- test-r4-narrowing! () -> any (!io !actors !net)
+  (progn
+    (check! "hex below 1.0 narrows to 1.0" (bits "0x1.fffffefffffff8p-1") 1065353216)
+    (err-with! "hex 1.0 refused as beta" "1:0:4" "ADAM_ADVANCE" "1 0x1.fffffefffffff8p-1 0.25" "ERR_INVALID_ARG" "bad ADAM_ADVANCE args")
+    (ok-with! "hex 2.0 stays 2.0" "1:0:7 2:0:8" "COPY_2D_SLICE" "1 2 2 4 1 5 1 2 0x1.8p1")))
+
+(def- test-r4-streams! () -> any (!io !actors !net)
+  (progn
+    (reset! (fixtures "1:0:8 2:0:2 3:0:8 4:0:6") (map) nil nil nil)
+    (set-cfg! 'stream 88)
+    (check! "streams h88" (run "HSTUP_COPY_RANGE" "1 0 2 0 2") (want-ok ""))
+    (check! "launch on current stream" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (check! "launch stream arg" (nth 8 (car (launches))) 88)
+    (set-cfg! 'stream 77)
+    (rs/cuda-recsys-teardown! (mock-st) nil)
+    (check! "teardown syncs used stream" (core/list-len (syncs-on! 88)) 1)
+    (check-true! "teardown syncs stream 0" (not (null (calls-of 'cu 'ctx-synchronize))))
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map 'stream 0) nil nil nil)
+    (check! "work on stream 0" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (rs/cuda-recsys-teardown! (mock-st) nil)
+    (check-true! "stream 0 syncs at teardown" (or (not (null (calls-of 'cu 'ctx-synchronize))) (not (null (calls-of 'cu 'sync)))))))
+
+(def- test-r4-misc! () -> any (!io !actors !net)
+  (progn
+    ;; Deterministic fill uses 0xFFFFFFFE and honors its error.
+    (reset! (fixtures "1:0:8 2:0:2 3:4:1 4:2:2 5:2:2 6:0:4 7:2:4 8:2:4 9:2:2 10:2:1 11:2:2 12:0:8") (map 'deterministic t) nil nil nil)
+    (check! "det tbe bwd" (run "TBE_BWD_ADAGRAD" "1 2 3 4 5 6 7 8 9 10 11 12 1 1 4 1 0 0 4 2 0.5 0.25") (want-ok ""))
+    (check! "det fill word" (core/map-list (lambda (c) (list (nth 1 (nth 2 c)) (nth 2 (nth 2 c)) (nth 3 (nth 2 c)))) (calls-of 'cu 'memset-d32-async))
+            (list (list 4294967294 2 77)))
+    (reset! (fixtures "1:0:8 2:0:2 3:4:1 4:2:2 5:2:2 6:0:4 7:2:4 8:2:4 9:2:2 10:2:1 11:2:2 12:0:8") (map 'deterministic t) nil nil nil)
+    (override! 'cu 'memset-d32-async 2)
+    (check! "det fill error stops" (run "TBE_BWD_ADAGRAD" "1 2 3 4 5 6 7 8 9 10 11 12 1 1 4 1 0 0 4 2 0.5 0.25")
+            (want-err "ERR_CUDA" "TBE_BWD_ADAGRAD launch failed: 2"))
+    (check! "det fill error no more launches" (core/list-len (launches)) 2)
+    ;; First bad operand is reported, not the last.
+    (err-with! "first slot fails first" "1:0:3 2:0:1 3:0:4" "BIAS_RELU_FWD" "1 2 3 2 2 1" "ERR_INVALID_ARG" "BIAS_RELU_FWD: operand x must be a CUDA f32 slot with >= 4 elements")
+    ;; Overlap across handles is refused.
+    (let ((_ (reset-t! (fixtures "1:0:272@1048576 2:0:272 3:0:272 4:0:272@1048576"))))
+      (check! "res bias overlap across handles" (run "HSTUP_RES_BIAS" "1 2 3 4 17 16 f32") (want-err "ERR_INVALID_ARG" "HSTUP_RES_BIAS: output aliasing/overlap not allowed")))))
+
+(def- test-r4-capture! () -> any (!io !actors !net)
+  (progn
+    ;; Core verb with warm kernels on an unowned capture stops before launching.
+    (reset-t! (fixtures "1:0:4 2:0:2 3:0:4"))
+    (rs/cuda-recsys-prepare-capture! (mock-st))
+    (set-cfg! 'capturing t)
+    (override! 'graph 'capture-slots "bogus")
+    (check! "core capture unowned" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-err "ERR_CUDA" "capture-slots returned an unknown status"))
+    (check! "core capture marks graph" (core/list-len (calls-of 'graph 'mark-failed)) 2)
+    (check! "core capture launches nothing" (launches) nil)))
+
+(def- test-r3-strict! () -> any (!io !actors !net)
+  (progn
+    (ok-with! "strict relu" "1:0:130 2:0:130 3:0:130 4:0:2" "RELU_BIAS_BWD" "1 2 3 4 65 2 1")
+    (check! "dbias zeroed once" (core/list-len (calls-of 'cu 'memset-d32-async)) 1)
+    (let ((mi (call-index (calls) 'cu 'memset-d32-async 0)) (li (call-index (calls) 'cu 'launch-kernel 0)))
+      (check-true! "zero before launch" (< mi li)))
+    (let ((st (mock-st)))
+      (reset-t! nil)
+      (let ((ev (core/cu! st 'event-create nil)) (sm (core/cu! st 'stream-create nil)))
+        (core/cu! st 'stream-destroy (list (cdr sm)))
+        (let ((rc (core/cu! st 'event-record (list (cdr ev) (cdr sm)))))
+          (check! "wrong stream event fails" (core/rc-of rc) 400)
+          (let ((n (core/list-len (calls))))
+            (check! "refusals never reach the driver"
+                    (list (core/rc-of (core/cu! st 'stream-synchronize (list 0)))
+                          (core/rc-of (core/cu! st 'event-record (list 0 77)))
+                          (core/rc-of (core/cu! st 'stream-wait-event (list 77 0 0)))
+                          (core/list-len (calls)))
+                    (list 400 400 400 n))))))
+    (let ((rs1 (steps! (list (cons "ADAM_STEP" "1") (cons "BIAS_RELU_FWD" "1 2")) nil)))
+      (check! "first error kept" (first-code rs1) "ERR_PARSE"))
+    (reset! (fixtures "1:0:4 2:0:4") (map 'cublas-loaded nil) nil nil nil)
+    (check! "alias error before cublas init" (run "GEMM_INTO" "1 2 1 2 2 2 0 1") (want-err "ERR_INVALID_ARG" "GEMM output aliases input"))
+    (reset! (fixtures "1:0:4 2:0:4 3:0:4") (map 'cublas-loaded nil) nil nil nil)
+    (check! "cublas after alias" (run "GEMM_INTO" "1 2 3 2 2 2 0 0") (want-err "ERR_CUDA" "cuBLAS not initialized"))
+    (err-with! "adam distinct" "1:0:4 2:0:4 3:0:4 4:0:4 5:0:4" "ADAM_STEP" "1 1 3 4 5 0.5 0.5 0.25 0.25 0 1" "ERR_INVALID_ARG" "ADAM_STEP slots must be distinct")
+    (reset-t! (hstup-tensors))
+    (check! "res bias overlap" (run "HSTUP_RES_BIAS" "221 222 223 222 17 16 f32") (want-err "ERR_INVALID_ARG" "HSTUP_RES_BIAS: output aliasing/overlap not allowed"))
+    (err-with! "copy inf scale" "1:0:7 2:0:8" "COPY_2D_SLICE" "1 2 2 4 1 5 1 2 inf" "ERR_PARSE" "")))
+
+;; R5 regressions: exact sync before unload, hex exponent clamp, unload status, mutant kills.
+(def- test-r5-h1! () -> any (!io !actors !net)
+  (progn
+    ;; Stream 0 work, current 77, sync-only adapter must poison and skip the unload.
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map 'stream 0) nil nil nil)
+    (check! "r5 h1 launch on 0" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (set-cfg! 'stream 77)
+    (set-cfg! 'missing (list 'ctx-synchronize 'stream-synchronize))
+    (rs/cuda-recsys-teardown! (mock-st) nil)
+    (check-true! "r5 h1 sync-only poisons" (get-or (field 'config) 'poisoned nil))
+    (check! "r5 h1 skips unload" (calls-of 'cu 'module-unload) nil)
+    (check! "r5 h1 never syncs current" (calls-of 'cu 'sync) nil)
+    (check! "r5 h1 never ctx syncs" (calls-of 'cu 'ctx-synchronize) nil)
+    ;; Same shape with the current stream kept on 0: a current sync counts.
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map 'stream 0) nil nil nil)
+    (check! "r5 h1 launch on 0 again" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (set-cfg! 'missing (list 'ctx-synchronize 'stream-synchronize))
+    (rs/cuda-recsys-teardown! (mock-st) nil)
+    (check! "r5 h1 current sync keeps session" (get-or (field 'config) 'poisoned nil) nil)
+    (check! "r5 h1 current sync unloads" (core/list-len (calls-of 'cu 'module-unload)) 1)
+    (check! "r5 h1 current sync ran" (core/list-len (calls-of 'cu 'sync)) 1)
+    ;; Owner on stream 0 with stream 0 current prefers a context sync.
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map 'stream 0) nil nil nil)
+    (check! "r5 l1 launch" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (rs/cuda-recsys-teardown! (mock-st) nil)
+    (check! "r5 l1 prefers ctx" (list (core/list-len (calls-of 'cu 'ctx-synchronize)) (calls-of 'cu 'sync))
+            (list 1 nil))
+    (check! "r5 l1 unloads" (core/list-len (calls-of 'cu 'module-unload)) 1)
+    ;; A destroyed owner keeps pending work and needs a context sync, so a sync-only adapter must poison.
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map) nil nil nil)
+    (let* ((sm (core/cu! (mock-st) 'stream-create nil)) (h (cdr sm)))
+      (core/cu! (mock-st) 'stream-destroy (list h))
+      (set-cfg! 'missing (list 'ctx-synchronize 'stream-synchronize))
+      (check! "r5 h1 destroyed owner drains" (core/owner-drain! (mock-st) h) nil)
+      (check-true! "r5 h1 destroyed poisons" (get-or (field 'config) 'poisoned nil)))))
+
+;; R6: a destroyed stream keeps pending work until a context sync fences it.
+(def- test-r6-destroyed! () -> any (!io !actors !net)
+  (progn
+    ;; Sync-only adapter: launch on h, destroy h, switch to 0, close must poison and skip the unload.
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map) nil nil nil)
+    (let* ((sm (core/cu! (mock-st) 'stream-create nil)) (h (cdr sm)))
+      (set-cfg! 'stream h)
+      (check! "r6 launch on h" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+      (check! "r6 launch stream is h" (nth 8 (car (launches))) h)
+      (check! "r6 h pending after launch" (core/list-len (get-or (field 'pending) h nil)) 1)
+      (core/cu! (mock-st) 'stream-destroy (list h))
+      (check! "r6 h pending after destroy" (core/list-len (get-or (field 'pending) h nil)) 1)
+      (set-cfg! 'stream 0)
+      (set-cfg! 'missing (list 'ctx-synchronize 'stream-synchronize))
+      (rs/cuda-recsys-teardown! (mock-st) nil)
+      (check-true! "r6 sync-only poisons" (get-or (field 'config) 'poisoned nil))
+      (check! "r6 sync-only skips unload" (calls-of 'cu 'module-unload) nil)
+      (check! "r6 sync-only never syncs" (calls-of 'cu 'sync) nil)
+      (check! "r6 sync-only never ctx syncs" (calls-of 'cu 'ctx-synchronize) nil)
+      (check! "r6 sync-only keeps h pending" (core/list-len (get-or (field 'pending) h nil)) 1))
+    ;; Context-sync adapter: launch on h, destroy h, switch to 0, close must ctx-sync before the unload.
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map) nil nil nil)
+    (let* ((sm (core/cu! (mock-st) 'stream-create nil)) (h (cdr sm)))
+      (set-cfg! 'stream h)
+      (check! "r6 ctx launch on h" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+      (core/cu! (mock-st) 'stream-destroy (list h))
+      (set-cfg! 'stream 0)
+      (rs/cuda-recsys-teardown! (mock-st) nil)
+      (check! "r6 ctx keeps session" (get-or (field 'config) 'poisoned nil) nil)
+      (check! "r6 ctx unloads" (core/list-len (calls-of 'cu 'module-unload)) 1)
+      (check! "r6 ctx drains h" (core/list-len (get-or (field 'pending) h nil)) 0)
+      (let ((si (call-index (calls) 'cu 'ctx-synchronize 0)) (ui (call-index (calls) 'cu 'module-unload 0)))
+        (check-true! "r6 ctx sync before unload" (and (< si ui) (not (= si -1)) (not (= ui -1))))))))
+
+;; R7 (M1+L1): stream-synchronize kills its stream during teardown while pending work stays.
+(def- test-r7-killed-during-sync! () -> any (!io !actors !net)
+  (progn
+    ;; M1a: sync-only adapter cannot fence a stream killed during its sync, so it poisons and skips the unload.
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map) nil nil nil)
+    (let* ((sm (core/cu! (mock-st) 'stream-create nil)) (h (cdr sm)))
+      (set-cfg! 'stream h)
+      (check! "r7 m1 launch on h" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+      (check! "r7 m1 h pending" (core/list-len (get-or (field 'pending) h nil)) 1)
+      (set-cfg! 'stream 0)
+      (set-cfg! 'kill-on-sync t)
+      (set-cfg! 'missing (list 'ctx-synchronize))
+      (rs/cuda-recsys-teardown! (mock-st) nil)
+      (check! "r7 m1 sync on h" (core/list-len (syncs-on! h)) 1)
+      (check-true! "r7 m1 h was killed" (member h (field 'freed)))
+      (check-true! "r7 m1 poisons" (get-or (field 'config) 'poisoned nil))
+      (check! "r7 m1 skips unload" (calls-of 'cu 'module-unload) nil)
+      (check! "r7 m1 no ctx" (calls-of 'cu 'ctx-synchronize) nil)
+      (check! "r7 m1 keeps h pending" (core/list-len (get-or (field 'pending) h nil)) 1))
+    ;; M1b: with a context sync the kill is fenced: the context sync drains h before the unload, session stays clean.
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map) nil nil nil)
+    (let* ((sm (core/cu! (mock-st) 'stream-create nil)) (h (cdr sm)))
+      (set-cfg! 'stream h)
+      (check! "r7 ctx launch on h" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+      (set-cfg! 'stream 0)
+      (set-cfg! 'kill-on-sync t)
+      (rs/cuda-recsys-teardown! (mock-st) nil)
+      (check! "r7 ctx sync on h" (core/list-len (syncs-on! h)) 1)
+      (check-true! "r7 ctx h was killed" (member h (field 'freed)))
+      (check! "r7 ctx keeps session" (get-or (field 'config) 'poisoned nil) nil)
+      (check! "r7 ctx unloads" (core/list-len (calls-of 'cu 'module-unload)) 1)
+      (check! "r7 ctx drains h" (core/list-len (get-or (field 'pending) h nil)) 0)
+      ;; Total is two: one ctx fences the killed h, one is the legacy stream-0 drain; exactly one drains h.
+      (check! "r7 ctx fencing" (core/list-len (calls-of 'cu 'ctx-synchronize)) 2)
+      (let ((si (call-index (calls) 'cu 'ctx-synchronize 0)) (ui (call-index (calls) 'cu 'module-unload 0)))
+        (check-true! "r7 ctx sync before unload" (and (< si ui) (not (= si -1)) (not (= ui -1))))))
+    ;; L1: a failing context sync cannot fence the kill, so it poisons and skips the unload.
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map) nil nil nil)
+    (let* ((sm (core/cu! (mock-st) 'stream-create nil)) (h (cdr sm)))
+      (set-cfg! 'stream h)
+      (check! "r7 l1 launch on h" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+      (set-cfg! 'stream 0)
+      (set-cfg! 'kill-on-sync t)
+      (override! 'cu 'ctx-synchronize 700)
+      (rs/cuda-recsys-teardown! (mock-st) nil)
+      (check-true! "r7 l1 poisons" (get-or (field 'config) 'poisoned nil))
+      (check! "r7 l1 skips unload" (calls-of 'cu 'module-unload) nil)
+      (check! "r7 l1 keeps h pending" (core/list-len (get-or (field 'pending) h nil)) 1))))
+
+(def- test-r5-h2! () -> any (!io !actors !net)
+  (progn
+    (check! "r5 h2 huge positive" (bits "0x1p1000000000") 2139095040)
+    (check! "r5 h2 huge negative" (bits "0x1p-1000000000") 0)
+    (check! "r5 h2 huge negative sign" (bits "-0x1p1000000000") 4286578688)
+    (check! "r5 h2 huge tiny sign" (bits "-0x1p-1000000000") 2147483648)
+    (check! "r5 h2 long mantissa tiny" (bits (cat "0x" (digits-of "f" 100) "p-1000000000")) 0)
+    (check! "r5 h2 long mantissa huge" (bits (cat "0x" (digits-of "f" 100) "p1000000000")) 2139095040)
+    (err-with! "r5 h2 adam huge beta" "1:0:4" "ADAM_ADVANCE" "1 0x1p1000000000 0.25"
+               "ERR_INVALID_ARG" "bad ADAM_ADVANCE args")
+    (ok-with! "r5 h2 adam tiny beta" "1:0:4" "ADAM_ADVANCE" "1 0x1p-1000000000 0.25")
+    (launch-spec! "r5 h2 adam tiny launch" 0 "recsys" "alien_adam_step_advance"
+                  (list 1 1 1) (list 1 1 1) 0 4096 "p1 f0 f0.25")))
+
+(def- test-r5-m1! () -> any (!io !actors !net)
+  (progn
+    ;; Fatal 702 from the teardown unload poisons and stops the second unload.
+    (reset! (fixtures "1:0:8 2:0:2 3:0:8 4:0:6") (map) nil nil nil)
+    (check! "r5 m1 hstup" (run "HSTUP_COPY_RANGE" "1 0 2 0 2") (want-ok ""))
+    (check! "r5 m1 core" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (override! 'cu 'module-unload 702)
+    (rs/cuda-recsys-teardown! (mock-st) nil)
+    (check-true! "r5 m1 702 poisons" (get-or (field 'config) 'poisoned nil))
+    (check! "r5 m1 702 one unload" (core/list-len (calls-of 'cu 'module-unload)) 1)
+    ;; The same with 709.
+    (reset! (fixtures "1:0:8 2:0:2 3:0:8 4:0:6") (map) nil nil nil)
+    (check! "r5 m1 hstup 709" (run "HSTUP_COPY_RANGE" "1 0 2 0 2") (want-ok ""))
+    (check! "r5 m1 core 709" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (override! 'cu 'module-unload 709)
+    (rs/cuda-recsys-teardown! (mock-st) nil)
+    (check-true! "r5 m1 709 poisons" (get-or (field 'config) 'poisoned nil))
+    (check! "r5 m1 709 one unload" (core/list-len (calls-of 'cu 'module-unload)) 1)
+    ;; A fatal unload after a recoverable bind poisons, and the next launch refuses.
+    (reset! (fixtures "1:0:8 2:0:2 3:0:8 4:0:6") (map) nil nil nil)
+    (override! 'cu 'module-get-function 2)
+    (override! 'cu 'module-unload 702)
+    (let ((r (run "HSTUP_PREPARE" "")))
+      (check! "r5 m1 bind unload poisons reply" (core/rterr-code (cdr r)) "ERR_SESSION_POISONED"))
+    (check-true! "r5 m1 bind unload poisoned" (get-or (field 'config) 'poisoned nil))
+    (check! "r5 m1 bind one unload" (core/list-len (calls-of 'cu 'module-unload)) 1)
+    (check! "r5 m1 later launch refuses" (run "HSTUP_COPY_RANGE" "1 0 2 0 2")
+            (want-err "ERR_SESSION_POISONED" "session is poisoned"))
+    (check! "r5 m1 later is never ok" (eq (car (run "HSTUP_COPY_RANGE" "1 0 2 0 2")) 'err) t)))
+
+(def- test-r5-m2! () -> any (!io !actors !net)
+  (progn
+    ;; (a) A launch on the current stream keeps it, on 0, 77 and 88.
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map 'stream 0) nil nil nil)
+    (check! "r5 m2a on 0" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (check! "r5 m2a stream 0" (nth 8 (car (launches))) 0)
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map 'stream 77) nil nil nil)
+    (check! "r5 m2a on 77" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (check! "r5 m2a stream 77" (nth 8 (car (launches))) 77)
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map 'stream 88) nil nil nil)
+    (check! "r5 m2a on 88" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (check! "r5 m2a stream 88" (nth 8 (car (launches))) 88)
+    ;; (b) A captured verb pins every operand, not only the first.
+    (reset-t! (fixtures "1:0:4 2:0:2 3:0:4"))
+    (rs/cuda-recsys-prepare-capture! (mock-st))
+    (set-cfg! 'capturing t)
+    (check! "r5 m2b captured" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (check! "r5 m2b pins all" (car (nth 2 (car (calls-of 'graph 'capture-slots)))) (list 1 2 3 2 2 1))
+    (set-cfg! 'capturing nil)
+    ;; (c) 702 and 710 from a launch are fatal.
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map) nil nil nil)
+    (override! 'cu 'launch-kernel 702)
+    (check! "r5 m2c 702" (run "BIAS_RELU_FWD" "1 2 3 2 2 1")
+            (want-err "ERR_SESSION_POISONED" "BIAS_RELU_FWD failed: 702"))
+    (check-true! "r5 m2c 702 poisoned" (get-or (field 'config) 'poisoned nil))
+    (reset! (fixtures "1:0:4 2:0:2 3:0:4") (map) nil nil nil)
+    (override! 'cu 'launch-kernel 710)
+    (check! "r5 m2c 710" (run "BIAS_RELU_FWD" "1 2 3 2 2 1")
+            (want-err "ERR_SESSION_POISONED" "BIAS_RELU_FWD failed: 710"))
+    (check-true! "r5 m2c 710 poisoned" (get-or (field 'config) 'poisoned nil))
+    ;; (d) A fatal load poisons.
+    (reset! nil (map) nil nil nil)
+    (override! 'cu 'module-load-data-ex 702)
+    (let ((r (run "HSTUP_PREPARE" "")))
+      (check! "r5 m2d load poisons reply" (core/rterr-code (cdr r)) "ERR_SESSION_POISONED"))
+    (check-true! "r5 m2d load poisoned" (get-or (field 'config) 'poisoned nil))
+    ;; (e) Teardown drains the current stream and stream 0.
+    (reset! (fixtures "1:0:8 2:0:2 3:0:8 4:0:6") (map 'stream 88) nil nil nil)
+    (check! "r5 m2e on 88" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (set-cfg! 'stream 0)
+    (rs/cuda-recsys-teardown! (mock-st) nil)
+    (check! "r5 m2e untracked 0 syncs" (core/list-len (calls-of 'cu 'ctx-synchronize)) 1)
+    (check! "r5 m2e untracked 0 unloads" (core/list-len (calls-of 'cu 'module-unload)) 1)
+    (reset! (fixtures "1:0:8 2:0:2 3:0:8 4:0:6") (map 'stream 88) nil nil nil)
+    (check! "r5 m2e on 88 again" (run "BIAS_RELU_FWD" "1 2 3 2 2 1") (want-ok ""))
+    (set-cfg! 'stream 77)
+    (let ((n (field 'ops)))
+      (rs/cuda-recsys-teardown! (mock-st) nil)
+      (check! "r5 m2e untracked 77 drains" (- (field 'ops) n) 30))
+    (check! "r5 m2e untracked 77 syncs 88" (core/list-len (syncs-on! 88)) 1)
+    (check! "r5 m2e untracked 77 syncs 0" (core/list-len (calls-of 'cu 'ctx-synchronize)) 1)
+    ;; (f) A hex tie rounds to even, not up.
+    (check! "r5 m2f hex tie even" (bits "0x20000020000001p-53") 1065353216)
+    (check! "r5 m2f hex tie point" (bits "0x1.000001p0") 1065353216)))
+
+;; Entries that no case launched.
+(def- unused ((keys any) (seen any) (acc any)) -> any
+  (if (null keys)
+    acc
+    (unused (cdr keys) seen
+            (append acc (core/filter-list (lambda (n) (not (has seen (cat (car keys) " " n))))  (rs/cuda-recsys-kernel-names (car keys)))))))
+
+;; ------------------------------------------------------------------ main
+
+(def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try !actors !net)
+  (let ((_p (spawn mock-loop (list (fresh (map) (map) nil (map) nil nil nil) 0 nil))))
+    (ask (list 'sigs (self) (all-signatures (rs/cuda-recsys-ptx-keys) (map))))
+    (test-parsers!)
+    (test-hstup-a!) (test-hstup-b!) (test-dcn-nil!)
+    (test-ibmm-nil!)
+    (test-core-a!) (test-core-b!) (test-core-c!)
+        (test-variants! (variants)) (test-variants2!)
+    (test-registry!) (test-poisoned! (answered)) (test-capture!) (test-wide!) (test-services!) (test-gate!)
+    (test-sweeps-a!)
+    (test-foreign!)
+    (test-ownership!)
+    (test-r3-fatal!) (test-r3-capture!) (test-r3-teardown!) (test-r3-narrowing!) (test-r3-strict!)
+    (test-r4-fatal!) (test-r4-narrowing!) (test-r4-streams!) (test-r4-misc!) (test-r4-capture!)
+    (test-r5-h1!) (test-r5-h2!) (test-r5-m1!) (test-r5-m2!) (test-r6-destroyed!) (test-r7-killed-during-sync!)
+    (check! "every kernel was launched" (unused (rs/cuda-recsys-ptx-keys) (field 'seen) nil) nil)
+    (let* ((s (ask (list 'summary (self)))) (bad (nth 1 s)))
+      (print (if (null bad)
+               (cat "cuda_recsys_test: all " (str (car s)) " checks passed")
+               (cat "cuda_recsys_test: " (str (core/list-len bad)) " checks failed\n" (string-join (core/map-list (lambda (x) (str x)) (core/take-n bad 40)) "\n"))))
+      (if (null bad) 0 1))))

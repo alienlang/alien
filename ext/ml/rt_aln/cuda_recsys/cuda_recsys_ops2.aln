@@ -1,0 +1,856 @@
+;;; ext/ml/rt_aln/cuda_recsys/cuda_recsys_ops2.aln -- The core RecSys verbs of the CUDA RecSys runtime.
+;;;
+;;; The HYBRID_TBE_* (10 verbs) belong to ext/ml/rt_aln/cuda_hybrid_tbe/. What stays here is the kept core verbs (14).
+;;; The remaining families belong to their dedicated sibling modules, and the 16 BF16 verbs
+;;; (TBE_FWD_BF16, TBE_FWD_F16, TBE_BWD_ADAGRAD_BF16, TBE_BWD_ADAGRAD_F16, DLRM_INTERACT_FWD_BF16,
+;;; DLRM_INTERACT_BWD_BF16, BIAS_RELU_BF16, BIAS_RELU_FWD_BF16, RELU_BIAS_BWD_BF16, GEMM_INTO_BF16,
+;;; BCE_FWD_BWD_BF16, ADAM_STEP_BF16, COPY_2D_TO_3D_BF16, COPY_3D_TO_2D_BF16, COPY_2D_SLICE_BF16,
+;;; UNPACK_SHARDED_BF16) to cuda_recsys_ext; all return nil here. Graph capture verbs (CGRAPH_BEGIN, CGRAPH_END,
+;;; CGRAPH_RUN, CGRAPH_RUN_MANY, CGRAPH_FREE) belong to ext/ml/rt_aln/cuda/cuda_streams_graphs_wire.aln and are not
+;;; registered here.
+;;;
+;;; The core GEMM and COPY verbs run through services of the core. TBE_FWD and TBE_BWD_ADAGRAD in their
+;;; caller-tensor forms (11 and 22 arguments) are answered from EXT_MULTI here; their own request lines belong to
+;;; cuda_core_vision, which allocates their results. cuda_recsys_core.aln holds the driver contract, the token parsers, the
+;;; module loader and the launch gate.
+
+(module cuda_recsys_ops2
+  (import cuda_recsys_core)
+  (import cuda_recsys_ops)
+  (export recsys-verb-names recsys-dispatch recsys-prepare-capture! recsys-kernels)
+
+  ;; True for a tensor on the device. One with elements must also have an address, so a null pointer never reaches a kernel.
+  (def cuda-arg? ((a any)) -> bool
+    (and (t-present? a) (tensorslot-is-cuda (targ-slot a)) (>= (t-numel a) 0) (or (= (t-numel a) 0) (> (t-ptr a) 0)) t))
+
+  ;; Raw slots for the first n argument tokens.
+  (def- (slots-of-args rt !e :where (RecSysDriver rt !e)) ((st rt) (args any) (n i64)) -> any !e
+    (if (<= n 0) nil (cons (raw-slot st (car args)) (slots-of-args st (cdr args) (- n 1)))))
+
+  ;; Integer tokens at indices, or nil when any one is bad.
+  (def- ints-at ((args any) (idx any) (wide bool)) -> any
+    (if (null idx)
+      nil
+      (let ((v (if wide (parse-i64 (nth-or args (car idx) "")) (parse-int (nth-or args (car idx) "")))))
+        (if (null v) (list 'bad) (cons v (ints-at args (cdr idx) wide))))))
+
+  ;; True when an integer scan hit a bad token.
+  (def- bad-ints? ((xs any) (n i64)) -> bool
+    (or (not (= (list-len xs) n)) (and (member 'bad xs) t)))
+
+  ;; Every core RecSys verb that this module owns. The GEMM verbs run through services of the core. TBE_FWD and
+  ;; TBE_BWD_ADAGRAD are not listed: on a request line of their own they are compute verbs of cuda_core_vision. The forms with
+  ;; 11 and 22 arguments below write into tensors of the caller, and recsys-dispatch answers them when the core routes them
+  ;; here, as the C runtime does inside EXT_MULTI.
+  (def recsys-verb-names () -> any
+    (list "COPY_INTO" "GEMM_INTO" "BMM_INTO"
+          "DLRM_INTERACT_FWD" "DLRM_INTERACT_BWD" "BIAS_RELU_FWD" "RELU_BIAS_BWD" "BCE_FWD_BWD" "HINGE_FWD_BWD"
+          "ADAM_ADVANCE" "ADAM_STEP" "COPY_2D_TO_3D" "COPY_3D_TO_2D" "COPY_2D_SLICE"))
+
+  ;; Core RecSys kernel entry names in module order.
+  (def recsys-kernels () -> any
+    (list "alien_tbe_fwd_f32" "alien_tbe_fwd_f32_d64" "alien_tbe_ht_clear"
+          "alien_tbe_dedup_insert" "alien_tbe_dedup_lookup"
+          "alien_tbe_bwd_zero_grads" "alien_tbe_bwd_accum"
+          "alien_tbe_dedup_insert_det" "alien_tbe_dedup_link_det"
+          "alien_tbe_bwd_accum_det" "alien_tbe_rowwise_adagrad_apply"
+          "alien_tbe_bwd_zero_grads_d64" "alien_tbe_rowwise_adagrad_d64"
+          "alien_dlrm_interact_fwd_f32" "alien_dlrm_interact_bwd_f32"
+          "alien_bias_relu_fwd_f32" "alien_relu_bias_bwd_f32"
+          "alien_bce_logits_fwd_bwd_f32" "alien_pairwise_hinge_fwd_bwd_f32"
+          "alien_adam_step_advance" "alien_adam_step_f32"
+          "alien_copy_2d_to_3d_f32" "alien_copy_3d_to_2d_f32"
+          "alien_copy_2d_slice_f32"))
+
+  ;; Loads the RecSys module, the scalar kernels and the 64-column kernels in one image.
+  (def- (recsys-ensure rt !e :where (RecSysDriver rt !e)) ((st rt)) -> any !e
+    (cond
+      ((or (not (rt-is-cuda st)) (not (session-fact st 'loaded nil))) (fail "ERR_NO_CUDA" "CUDA not initialized"))
+      (t (let ((r (module-fns st "recsys" (recsys-kernels))))
+           (cond
+             ((ok? r) r)
+             ((eq (car (ivalue r)) 'capture)
+              (fail "ERR_CAPTURE" "RecSys kernels must be loaded before CUDA Graph capture"))
+             ((eq (car (ivalue r)) 'no-ptx) (fail "ERR_NO_CUDA" "recsys: built without generated PTX overlay"))
+             ((eq (car (ivalue r)) 'load)
+              (fail "ERR_CUDA" (cat "cuModuleLoadDataEx(recsys) failed: " (str (nth 1 (ivalue r))))))
+             (t (fail "ERR_CUDA" "cuModuleGetFunction(recsys) failed")))))))
+
+  ;; Loads the RecSys module ahead of a capture, which may not load one. A refused load shows at the first verb.
+  (def (recsys-prepare-capture! rt !e :where (RecSysDriver rt !e)) ((st rt)) -> any !e
+    (if (or (capturing? st) (session-fact st 'mock nil)) nil (progn (recsys-ensure st) nil)))
+
+  ;; One-dimensional grid, optionally capped the way Adam caps it.
+  (def- grid-1d ((work any) (bx any) (capped bool)) -> any
+    (if (or (= work 0) (= bx 0))
+      1
+      (let* ((blocks0 (+ 1 (/ (- work 1) bx)))
+             (blocks (if (> blocks0 2147483647) 2147483647 blocks0)))
+        (if (and capped (> blocks 131072)) 131072 blocks))))
+
+  ;; Smallest power of two in [32, 256] that covers x.
+  (def- next-pow2 ((x any)) -> any
+    (cond ((<= x 32) 32) ((<= x 64) 64) ((<= x 128) 128) (t 256)))
+
+  ;; Loss reduction block size.
+  (def- loss-block ((b any)) -> any
+    (cond ((> b 512) 1024) ((> b 256) 512) (t (next-pow2 b))))
+
+  ;; A slot failure carrying index, dtype, and need for the error text.
+  (def- rs-slot-err ((idx i64) (dt any) (need any)) -> any
+    (planned -2 (map 'v0 idx 'v1 dt 'v2 need)))
+
+  ;; A numbered RecSys planning failure.
+  (def- rs-err ((rc i64) (n any)) -> any (planned rc (map 'v0 n)))
+
+  ;; True when a tensor is CUDA memory of the dtype with enough elements
+  ;; and bytes behind it.
+  (def- rs-slot? ((a any) (dt any) (need any)) -> bool
+    (and (cuda-arg? a) (= (t-dtype a) dt) (>= need 0) (>= (t-numel a) need)
+         (or (= need 0)
+             (and (not (= (t-ptr a) 0))
+                  (<= need (/ (t-nbytes a) (if (= dt 4) 8 4)))))))
+
+  ;; Checks tensor specs in order, reporting the first failure.
+  (def- rs-slots ((slots any) (specs any) (rc i64)) -> any
+    (cond
+      ((null specs) nil)
+      ((rs-slot? (slot-at slots (car (car specs))) (nth 1 (car specs)) (nth 2 (car specs)))
+       (rs-slots slots (cdr specs) rc))
+      (t (planned rc (map 'v0 (car (car specs)) 'v1 (nth 1 (car specs))
+                          'v2 (nth 2 (car specs)))))))
+
+  ;; True when tensors have pairwise distinct identity and device pointer.
+  (def- rs-distinct? ((slots any) (n i64)) -> bool
+    (all? (map-list
+            (lambda (i)
+              (all? (map-list
+                      (lambda (j)
+                        (or (>= j i)
+                            (and (not (= (t-handle (slot-at slots i)) (t-handle (slot-at slots j))))
+                                 (not (= (t-ptr (slot-at slots i)) (t-ptr (slot-at slots j)))))))
+                      (range-list 0 n))))
+            (range-list 0 n))))
+
+  ;; Exact RecSys planning error text.
+  (def- rs-plan-error ((op str) (r any) (names any)) -> any
+    (let ((rc (car r)) (pl (cdr r))
+          (msgs (list nil "TBE: partial table row"
+                      "TBE: indices must have <= 2^31-1 elements"
+                      "TBE_FWD: output aliases tables"
+                      "TBE_FWD: operands must be naturally aligned"
+                      "TBE_BWD_ADAGRAD: deterministic B*T must be < 2^31-1"
+                      "TBE_BWD_ADAGRAD: total table rows must be <= 2^31-1"
+                      nil "TBE_BWD_ADAGRAD scratch or operand slots must be distinct"
+                      "TBE_BWD_ADAGRAD: operands must be naturally aligned"
+                      "bad DLRM_INTERACT_FWD args"
+                      "bad DLRM_INTERACT_BWD args (need P >= F*(F-1)/2, D <= 1024)"
+                      "bad BIAS_RELU_FWD args" "bad RELU_BIAS_BWD args"
+                      "bad BCE_FWD_BWD args" "bad HINGE_FWD_BWD args" nil nil
+                      "ADAM_STEP: grad, m and v must have param's element count"
+                      "ADAM_STEP slots must be distinct" "bad COPY_SLICE args"
+                      "COPY_SLICE src and dst must be distinct"
+                      "bad COPY_2D_SLICE args")))
+      (fail "ERR_INVALID_ARG"
+            (cond
+              ((and (= rc -2) (>= (field-of pl 'v0) 0) (< (field-of pl 'v0) (list-len names)))
+               (cat op ": operand " (nth (field-of pl 'v0) names) " must be a CUDA "
+                    (cond ((= (field-of pl 'v1) 0) "f32") ((= (field-of pl 'v1) 2) "i32") (t "i64"))
+                    " slot with >= " (str (field-of pl 'v2)) " elements"))
+              ((and (= rc -3) (>= (field-of pl 'v0) 1) (<= (field-of pl 'v0) 22)
+                    (nth-or msgs (field-of pl 'v0) nil))
+               (nth-or msgs (field-of pl 'v0) "invalid plan request"))
+              ((= rc -4)
+               (cat op ": need power-of-2 ht_cap > " (str (field-of pl 'v0))
+                    " and max_active >= " (str (field-of pl 'v0)) " (min(nnz, total_rows))"))
+              ((= rc -5)
+               (cat op ": bad dims (need B>0, 0<T<=65535, 0<D<=" (str (field-of pl 'v0))
+                    ", 0<=out_f_off, out_f_off+T<=out_F)"))
+              (t (cat op ": invalid plan request"))))))
+
+  ;; Shared TBE operand check; returns total rows or a planning failure.
+  (def- rs-tbe-check ((slots any) (b any) (tt any) (d any) (dmax any)
+                      (outf any) (off any)) -> any
+    (cond
+      ((or (<= b 0) (<= tt 0) (> tt 65535) (<= d 0) (> d dmax) (<= outf 0)
+           (< off 0) (> off outf) (< (- outf off) tt))
+       (rs-err -5 dmax))
+      ((not (rs-slot? (slot-at slots 0) 0 d)) (rs-slot-err 0 0 d))
+      ((not (rs-slot? (slot-at slots 1) 4 tt)) (rs-slot-err 1 4 tt))
+      ((or (not (cuda-arg? (slot-at slots 2))) (not (= (t-dtype (slot-at slots 2)) 2))
+           (< (t-numel (slot-at slots 2)) 0))
+       (rs-slot-err 2 2 0))
+      ((not (rs-slot? (slot-at slots 3) 2 (+ (* b tt) 1)))
+       (rs-slot-err 3 2 (+ (* b tt) 1)))
+      (t (let ((n4 (mul3-ok b outf d)) (tnum (t-numel (slot-at slots 0)))
+               (inum (t-numel (slot-at slots 2))))
+           (cond
+             ((or (< n4 0) (not (rs-slot? (slot-at slots 4) 0 n4))) (rs-slot-err 4 0 n4))
+             ((not (= (mod tnum d) 0)) (rs-err -3 1))
+             ((> inum 2147483647) (rs-err -3 2))
+             ((> tnum (/ (t-nbytes (slot-at slots 0)) 4)) (rs-slot-err 0 0 tnum))
+             ((and (> inum 0)
+                   (or (= (t-ptr (slot-at slots 2)) 0)
+                       (> inum (/ (t-nbytes (slot-at slots 2)) 4))))
+              (rs-slot-err 2 2 inum))
+             (t (planned 0 (map 'rows (/ tnum d)))))))))
+
+  ;; Plans TBE_FWD, picking the D64 vector kernel when it applies.
+  (def- rs-plan-tbe-fwd ((slots any) (a any)) -> any
+    (let* ((b (car a)) (tt (nth 1 a)) (d (nth 2 a))
+           (r (rs-tbe-check slots b tt d 1024 (nth 3 a) (nth 4 a))))
+      (cond
+        ((< (car r) 0) r)
+        ((or (= (t-handle (slot-at slots 0)) (t-handle (slot-at slots 4)))
+             (= (t-ptr (slot-at slots 0)) (t-ptr (slot-at slots 4))))
+         (rs-err -3 3))
+        ((or (not (all? (map-list (lambda (i) (= (mod (t-ptr (slot-at slots i)) 4) 0))
+                                  (list 0 2 3 4))))
+             (not (= (mod (t-ptr (slot-at slots 1)) 8) 0)))
+         (rs-err -3 4))
+        (t (let ((vec (and (= d 64) (>= b 8)
+                           (= (mod (t-ptr (slot-at slots 0)) 16) 0)
+                           (= (mod (t-ptr (slot-at slots 4)) 16) 0))))
+             (planned 0 (map 'rows (field-of (cdr r) 'rows) 'nnz (t-numel (slot-at slots 2))
+                             'vec (if vec 1 0) 'gx (if vec (ceil-div b 8) b)
+                             'gy tt 'bx (if vec 128 d))))))))
+
+  ;; Plans TBE_BWD_ADAGRAD. Distinctness and alignment return -103 so the
+  ;; caller can run its float checks between the two halves, as the C runtime does.
+  (def- (rs-plan-tbe-bwd rt !e :where (RecSysDriver rt !e)) ((st rt) (slots any) (a any)) -> any !e
+    (let* ((b (car a)) (tt (nth 1 a)) (d (nth 2 a)) (htc (nth 5 a))
+           (mact (nth 6 a))
+           (r (rs-tbe-check slots b tt d 256 (nth 3 a) (nth 4 a))))
+      (cond
+        ((< (car r) 0) r)
+        (t (let* ((rows (field-of (cdr r) 'rows)) (inum (t-numel (slot-at slots 2)))
+                  (bags (* b tt)) (uniq (if (< inum rows) inum rows))
+                  (bad (rs-slots slots (list (list 5 0 rows) (list 6 2 htc) (list 7 2 htc)
+                                             (list 8 2 mact) (list 9 2 1) (list 10 2 inum)
+                                             (list 11 0 (* mact d))) -2)))
+             (cond
+               ((and (session-fact st 'deterministic nil) (>= bags 2147483647))
+                (rs-err -3 5))
+               ((> rows 2147483647) (rs-err -3 6))
+               ((or (< htc 2) (> htc 2147483647)
+                    (not (pow2? htc)) (<= htc uniq) (<= mact 0) (< mact uniq))
+                (rs-err -4 uniq))
+               (bad bad)
+               ((not (rs-distinct? slots 12)) (rs-err -103 8))
+               ((or (not (all? (map-list (lambda (i) (= (mod (t-ptr (slot-at slots i)) 4) 0))
+                                         (list 0 2 3 4 5 6 7 8 9 10 11))))
+                    (not (= (mod (t-ptr (slot-at slots 1)) 8) 0)))
+                (rs-err -103 9))
+               (t (rs-tbe-bwd-geometry slots d rows inum htc mact bags))))))))
+
+  ;; True for a positive power of two.
+  (def- pow2? ((n any)) -> bool
+    (cond ((<= n 0) nil) ((= n 1) t) ((= (mod n 2) 1) nil) (t (pow2? (/ n 2)))))
+
+  ;; Geometry for the dedup, accumulate, and Adagrad launches.
+  (def- rs-tbe-bwd-geometry ((slots any) (d any) (rows any) (inum any)
+                             (htc any) (mact any) (bags any)) -> any
+    (let* ((vz (and (= d 64) (>= mact 8) (= (mod (t-ptr (slot-at slots 11)) 16) 0)))
+           (va (and vz (= (mod (t-ptr (slot-at slots 0)) 16) 0)))
+           (vg (ceil-div mact 8))
+           (np2 (if (<= d 32) 32 (next-pow2-wide d))))
+      (planned 0 (map 'rows rows 'nnz inum 'mask (- htc 1)
+                      'bag-blocks (if (> (ceil-div bags 128) 2147483647)
+                                    2147483647 (ceil-div bags 128))
+                      'clear-gx (ceil-div htc 256) 'vz (if vz 1 0)
+                      'va (if va 1 0) 'vg vg 'np2 np2
+                      'apply-bx (if va 128 np2)
+                      'zero-gx (if vz vg mact) 'zero-bx (if vz 128 d)))))
+
+  ;; Smallest power of two covering d, without the 256 cap.
+  (def- next-pow2-wide ((d any)) -> any (pow2-ge 1 d))
+
+  ;; Doubles p until it covers d.
+  (def- pow2-ge ((p any) (d any)) -> any (if (>= p d) p (pow2-ge (* p 2) d)))
+
+  ;; Plans DLRM_INTERACT_FWD and BWD.
+  (def- rs-plan-interact ((slots any) (a any) (bwd bool)) -> any
+    (let* ((b (car a)) (ff (nth 1 a)) (d (nth 2 a)) (pp (nth 3 a))
+           (dp (if (> (+ d pp) (i64-max)) -1 (+ d pp))))
+      (cond
+        ((and (not bwd)
+              (or (<= b 0) (<= ff 0) (<= d 0) (< pp 0)
+                  (= (t-handle (slot-at slots 3)) (t-handle (slot-at slots 0)))))
+         (rs-err -3 10))
+        ((and bwd
+              (or (<= b 0) (<= ff 0) (> ff 65535) (<= d 0) (> d 1024)
+                  (< pp (/ (* ff (- ff 1)) 2))
+                  (= (t-handle (slot-at slots 2)) (t-handle (slot-at slots 0)))
+                  (= (t-handle (slot-at slots 2)) (t-handle (slot-at slots 1)))))
+         (rs-err -3 11))
+        (t (let ((bad (rs-slots slots
+                                (if bwd
+                                  (list (list 0 0 (mul3-ok b ff d))
+                                        (list 1 0 (mul3-ok b dp 1))
+                                        (list 2 0 (mul3-ok b ff d)))
+                                  (list (list 0 0 (mul3-ok b ff d)) (list 1 2 pp)
+                                        (list 2 2 pp) (list 3 0 (mul3-ok b dp 1))))
+                                -2)))
+             (if bad bad (planned 0 (map))))))))
+
+  ;; Plans BIAS_RELU_FWD.
+  (def- rs-plan-bias ((slots any) (a any)) -> any
+    (let ((b (car a)) (c (nth 1 a)))
+      (cond
+        ((or (<= b 0) (<= c 0)
+             (and (> b 1) (= (t-handle (slot-at slots 2)) (t-handle (slot-at slots 1)))))
+         (rs-err -3 12))
+        (t (let* ((bc (mul3-ok b c 1))
+                  (bad (rs-slots slots (list (list 0 0 bc) (list 1 0 c)
+                                             (list 2 0 bc)) -2)))
+             (if bad bad (planned 0 (map 'gx (grid-1d bc 256 nil)))))))))
+
+  ;; Plans RELU_BIAS_BWD, choosing atomic dbias splits when not deterministic.
+  (def- (rs-plan-relu rt !e :where (RecSysDriver rt !e)) ((st rt) (slots any) (a any)) -> any !e
+    (let ((b (car a)) (c (nth 1 a)) (relu (nth 2 a)))
+      (cond
+        ((or (<= b 0) (<= c 0)
+             (= (t-handle (slot-at slots 3)) (t-handle (slot-at slots 1)))
+             (= (t-handle (slot-at slots 3)) (t-handle (slot-at slots 2)))
+             (and (not (= relu 0))
+                  (= (t-handle (slot-at slots 3)) (t-handle (slot-at slots 0)))))
+         (rs-err -3 13))
+        (t (let* ((bc (mul3-ok b c 1))
+                  (bad (rs-slots slots
+                                 (list (list 0 0 (if (not (= relu 0)) bc 0))
+                                       (list 1 0 bc) (list 2 0 bc) (list 3 0 c))
+                                 -2)))
+             (cond
+               (bad bad)
+               (t (let* ((gy0 (if (and (> b 64) (not (session-fact st 'deterministic nil)))
+                                (grid-1d b 64 nil) 1))
+                         (gy (if (> gy0 16) 16 gy0)))
+                    (planned 0 (map 'gx (grid-1d c 32 nil) 'gy gy
+                                    'atomic (if (> gy 1) 1 0)))))))))))
+
+  ;; Plans BCE_FWD_BWD; alias and slot checks run after the float check.
+  (def- rs-plan-bce ((slots any) (a any)) -> any
+    (let ((b (car a)))
+      (cond
+        ((<= b 0) (rs-err -3 14))
+        ((or (= (t-handle (slot-at slots 3)) (t-handle (slot-at slots 0)))
+             (= (t-handle (slot-at slots 3)) (t-handle (slot-at slots 1)))
+             (= (t-handle (slot-at slots 3)) (t-handle (slot-at slots 2))))
+         (rs-err -103 14))
+        (t (let ((bad (rs-slots slots (list (list 0 0 b) (list 1 0 b)
+                                            (list 2 0 b) (list 3 0 1)) -102)))
+             (if bad bad (planned 0 (map 'bx (loss-block b)))))))))
+
+  ;; Plans HINGE_FWD_BWD.
+  (def- rs-plan-hinge ((slots any) (a any)) -> any
+    (let ((b (car a)))
+      (cond
+        ((<= b 0) (rs-err -3 15))
+        ((or (= (t-handle (slot-at slots 4)) (t-handle (slot-at slots 0)))
+             (= (t-handle (slot-at slots 4)) (t-handle (slot-at slots 1)))
+             (= (t-handle (slot-at slots 4)) (t-handle (slot-at slots 3)))
+             (= (t-handle (slot-at slots 3)) (t-handle (slot-at slots 0)))
+             (= (t-handle (slot-at slots 3)) (t-handle (slot-at slots 1))))
+         (rs-err -3 15))
+        (t (let ((bad (rs-slots slots (list (list 0 0 b) (list 1 0 b)
+                                            (list 2 2 b) (list 3 0 b)
+                                            (list 4 0 1)) -2)))
+             (if bad bad (planned 0 (map 'bx (loss-block b)))))))))
+
+  ;; Plans ADAM_STEP; a zero-length parameter is a valid no-op.
+  (def- rs-plan-adam ((slots any)) -> any
+    (let* ((pn (t-numel (slot-at slots 0)))
+           (bad (rs-slots slots (list (list 0 0 pn) (list 1 0 pn) (list 2 0 pn)
+                                      (list 3 0 pn) (list 4 0 4)) -2)))
+      (cond
+        (bad bad)
+        ((or (not (= (t-numel (slot-at slots 1)) pn))
+             (not (= (t-numel (slot-at slots 2)) pn))
+             (not (= (t-numel (slot-at slots 3)) pn)))
+         (rs-err -103 18))
+        ((not (rs-distinct? slots 5)) (rs-err -103 19))
+        ((= pn 0) (planned 1 (map)))
+        (t (planned 0 (map 'gx (grid-1d pn 256 t)))))))
+
+  ;; Plans COPY_2D_TO_3D and COPY_3D_TO_2D.
+  (def- rs-plan-copy-slice ((slots any) (a any) (to3d bool)) -> any
+    (let ((b (car a)) (ff (nth 1 a)) (d (nth 2 a)) (fidx (nth 3 a)))
+      (cond
+        ((or (<= b 0) (<= ff 0) (<= d 0) (< fidx 0) (>= fidx ff)
+             (and (> ff 1) (= (t-handle (slot-at slots 0)) (t-handle (slot-at slots 1)))))
+         (rs-err -3 20))
+        (t (let* ((n2 (mul3-ok b d 1)) (n3 (mul3-ok b ff d))
+                  (bad (rs-slots slots
+                                 (list (list 0 0 (if to3d n2 n3))
+                                       (list 1 0 (if to3d n3 n2))) -2)))
+             (cond
+               (bad bad)
+               ((or (= (t-handle (slot-at slots 0)) (t-handle (slot-at slots 1)))
+                    (= (t-ptr (slot-at slots 0)) (t-ptr (slot-at slots 1))))
+                (rs-err -3 21))
+               (t (planned 0 (map 'gx (grid-1d n2 256 nil))))))))))
+
+  ;; Plans COPY_2D_SLICE; overlap rules differ for scaled and plain forms.
+  (def- rs-plan-copy2d ((slots any) (a any) (scaled bool)) -> any
+    (let ((b (car a)) (ss (nth 1 a)) (so (nth 2 a)) (ds (nth 3 a))
+          (doff (nth 4 a)) (w (nth 5 a)))
+      (cond
+        ((or (<= b 0) (<= w 0) (< ss 0) (< so 0) (< ds 0) (< doff 0))
+         (rs-err -3 22))
+        (t (let ((same (and (t-present? (slot-at slots 0)) (t-present? (slot-at slots 1))
+                            (or (= (t-handle (slot-at slots 0)) (t-handle (slot-at slots 1)))
+                                (= (t-ptr (slot-at slots 0)) (t-ptr (slot-at slots 1)))))))
+             (cond
+               ((or (> so 2147483647) (> doff 2147483647) (> (+ so w) 2147483647)
+                    (> (+ doff w) 2147483647)
+                    (and (not scaled) (> b 1) (< ds w) (not (= ss ds)))
+                    (and (not scaled) same)
+                    (and scaled
+                         (or (and (> b 1) (< ds w))
+                             (and same (or (not (= ss ds)) (not (= so doff)))))))
+                (rs-err -103 22))
+               (t (let* ((sn0 (mul3-ok (- b 1) ss 1)) (dn0 (mul3-ok (- b 1) ds 1))
+                         (sn (if (or (< sn0 0) (> (+ sn0 so w) (i64-max))) -1 (+ sn0 so w)))
+                         (dn (if (or (< dn0 0) (> (+ dn0 doff w) (i64-max))) -1 (+ dn0 doff w)))
+                         (bad (rs-slots slots (list (list 0 0 sn) (list 1 0 dn)) -102)))
+                    (if bad bad
+                      (planned 0 (map 'gx (grid-1d (* b w) 256 nil))))))))))))
+
+  ;; GEMM output aliasing check.
+  (def- rs-gemm-alias? ((slots any) (dims any)) -> bool
+    (and (t-present? (slot-at slots 2)) (all? (map-list (lambda (d) (> d 0)) dims))
+         (or (and (t-present? (slot-at slots 0))
+                  (or (= (t-handle (slot-at slots 2)) (t-handle (slot-at slots 0)))
+                      (= (t-ptr (slot-at slots 2)) (t-ptr (slot-at slots 0)))))
+             (and (t-present? (slot-at slots 1))
+                  (or (= (t-handle (slot-at slots 2)) (t-handle (slot-at slots 1)))
+                      (= (t-ptr (slot-at slots 2)) (t-ptr (slot-at slots 1))))))))
+
+  ;; Runs float checks between planning halves, as the C runtime does.
+  (def- rs-float-gate ((op str) (r any) (names any) (bad-float bool)
+                       (msg str)) -> any
+    (cond
+      ((and (< (car r) 0) (> (car r) -100)) (rs-plan-error op r names))
+      (bad-float (fail "ERR_INVALID_ARG" msg))
+      ((<= (car r) -100)
+       (rs-plan-error op (planned (+ (car r) 100) (cdr r)) names))
+      (t nil)))
+
+  ;; Launches one RecSys kernel with C error text on failure.
+  (def- (rs-launch! rt !e :where (RecSysDriver rt !e)) ((st rt) (fns any) (idx any) (gx any) (gy any) (bx any)
+                    (by any) (params any) (label str)) -> any !e
+    (let ((rc (launch-ptx! st (assoc-or fns (nth idx (recsys-kernels)) nil)
+                           gx gy 1 bx by 1 0 (rt-stream st) params)))
+      (if (= rc 0)
+        (let ((_ (count-launch! st))) (ok ""))
+        (fail "ERR_CUDA" (cat label ": " (str rc))))))
+
+  ;; TBE_FWD execution.
+  (def- (rs-tbe-fwd! rt !e :where (RecSysDriver rt !e)) ((st rt) (slots any) (a any) (mode any)) -> any !e
+    (let ((mr (recsys-ensure st)))
+      (if (not (ok? mr))
+        mr
+        (let ((r (rs-plan-tbe-fwd slots a)))
+          (if (< (car r) 0)
+            (rs-plan-error "TBE_FWD" r
+                           (list "tables" "row_offs" "indices" "offsets" "out/dout"))
+            (let ((pl (cdr r)))
+              (rs-launch! st (ivalue mr) (if (= (field-of pl 'vec) 1) 1 0)
+                          (field-of pl 'gx) (field-of pl 'gy) (field-of pl 'bx) 1
+                          (append (sptrs slots (list 0 1 2 3 4))
+                                  (append (iparms a (list 0 1 2 3 4))
+                                          (list (p-i32 mode) (p-u64 (field-of pl 'rows))
+                                                (p-i32 (field-of pl 'nnz)))))
+                          "TBE_FWD launch failed")))))))
+
+  ;; TBE_BWD_ADAGRAD execution: clear, dedup, accumulate, apply.
+  (def- (rs-tbe-bwd! rt !e :where (RecSysDriver rt !e)) ((st rt) (slots any) (a any) (mode any) (lr any)
+                     (eps any)) -> any !e
+    (let ((mr (recsys-ensure st)))
+      (if (not (ok? mr))
+        mr
+        (let* ((r (rs-plan-tbe-bwd st slots a))
+               (gate (rs-float-gate
+                       "TBE_BWD_ADAGRAD" r
+                       (list "tables" "row_offs" "indices" "offsets" "out/dout"
+                             "row_acc" "ht_keys" "ht_slots" "active_rows"
+                             "active_cnt" "nnz_slot" "active_grads")
+                       (or (not (fge (f32v lr) 0.0)) (not (fgt (f32v eps) 0.0))
+                           (not (f32-finite-bits? lr)) (not (f32-finite-bits? eps)))
+                       "TBE_BWD_ADAGRAD: need finite lr >= 0 and eps > 0")))
+          (if gate gate (rs-tbe-bwd-run! st slots a mode lr eps (cdr r) (ivalue mr)))))))
+
+  ;; The TBE backward launch sequence, deterministic or atomic.
+  (def- (rs-tbe-bwd-run! rt !e :where (RecSysDriver rt !e)) ((st rt) (slots any) (a any) (mode any) (lr any)
+                         (eps any) (pl any) (fns any)) -> any !e
+    (let* ((b (car a)) (tt (nth 1 a)) (d (nth 2 a)) (htc (nth 5 a))
+           (mact (nth 6 a)) (det (session-fact st 'deterministic nil))
+           (label "TBE_BWD_ADAGRAD launch failed")
+           (r1 (rs-launch! st fns 2 (field-of pl 'clear-gx) 1 256 1
+                           (append (sptrs slots (list 6 7 9)) (list (p-i32 htc)))
+                           label))
+           (r2 (if (ok? r1)
+                 (rs-launch! st fns (if det 7 3) (field-of pl 'bag-blocks) 1 128 1
+                             (append (sptrs slots (list 1 2 3 6 7 8 9))
+                                     (list (p-i32 b) (p-i32 tt) (p-i32 (field-of pl 'mask))
+                                           (p-u64 (field-of pl 'rows)) (p-i32 (field-of pl 'nnz))
+                                           (p-i32 mact)))
+                             label)
+                 r1))
+           (r3 (if (and (ok? r2) det (> (t-numel (slot-at slots 2)) 0))
+                 (let ((rc (rc-of (cu! st 'memset-d32-async
+                                       (list (t-ptr (slot-at slots 10)) 4294967294
+                                             (t-numel (slot-at slots 2)) (rt-stream st))))))
+                   (cond ((= rc 0) (progn (track-stream! st (rt-stream st)) (ok "")))
+                         ((fatal-rc? rc) (progn (rt-poison! st) (fail "ERR_CUDA" (cat label ": " (str rc)))))
+                         (t (fail "ERR_CUDA" (cat label ": " (str rc))))))
+                 r2))
+           (r4 (if (ok? r3)
+                 (rs-launch! st fns (if det 8 4) (field-of pl 'bag-blocks) 1 128 1
+                             (append (sptrs slots (list 1 2 3 6 7 10))
+                                     (list (p-i32 b) (p-i32 tt) (p-i32 (field-of pl 'mask))
+                                           (p-u64 (field-of pl 'rows)) (p-i32 (field-of pl 'nnz))))
+                             label)
+                 r3)))
+      (if (not (ok? r4))
+        r4
+        (rs-tbe-bwd-apply! st slots a mode lr eps pl fns det label))))
+
+  ;; TBE backward accumulation and the rowwise Adagrad apply.
+  (def- (rs-tbe-bwd-apply! rt !e :where (RecSysDriver rt !e)) ((st rt) (slots any) (a any) (mode any) (lr any)
+                           (eps any) (pl any) (fns any) (det any) (label str)) -> any !e
+    (let* ((b (car a)) (tt (nth 1 a)) (d (nth 2 a)) (mact (nth 6 a))
+           (r (if det
+                (rs-launch! st fns 9 mact 1 (field-of pl 'np2) 1
+                            (append (sptrs slots (list 4 3 10 11 6 7 8 9))
+                                    (list (p-i32 b) (p-i32 tt) (p-i32 d)
+                                          (p-i32 (nth 3 a)) (p-i32 (nth 4 a))
+                                          (p-i32 mode) (p-i32 (field-of pl 'mask))
+                                          (p-i32 (field-of pl 'nnz))))
+                            label)
+                (let ((rz (rs-launch! st fns (if (= (field-of pl 'vz) 1) 11 5)
+                                      (field-of pl 'zero-gx) 1 (field-of pl 'zero-bx) 1
+                                      (append (sptrs slots (list 11 9))
+                                              (list (if (= (field-of pl 'vz) 1) (p-u32 mact) (p-i32 d))))
+                                      label)))
+                  (if (ok? rz)
+                    (rs-launch! st fns 6 b tt d 1
+                                (append (sptrs slots (list 4 3 10 11))
+                                        (list (p-i32 b) (p-i32 tt) (p-i32 d)
+                                              (p-i32 (nth 3 a)) (p-i32 (nth 4 a))
+                                              (p-i32 mode) (p-i32 (field-of pl 'nnz))))
+                                label)
+                    rz)))))
+      (if (not (ok? r))
+        r
+        (rs-launch! st fns (if (= (field-of pl 'va) 1) 12 10)
+                    (if (= (field-of pl 'va) 1) (field-of pl 'vg) mact) 1 (field-of pl 'apply-bx) 1
+                    (append (sptrs slots (list 0 5 8 11 9))
+                            (list (if (= (field-of pl 'va) 1) (p-u32 mact) (p-i32 d))
+                                  (p-f32bits lr) (p-f32bits eps)))
+                    label))))
+
+  ;; One simple planned RecSys launch, or its planning error.
+  (def- (rs-simple! rt !e :where (RecSysDriver rt !e)) ((st rt) (op str) (r any) (names any) (fns any)
+                    (idx any) (gx any) (gy any) (bx any) (by any)
+                    (params any) (label str)) -> any !e
+    (if (< (car r) 0)
+      (rs-plan-error op r names)
+      (rs-launch! st fns idx gx gy bx by params label)))
+
+  ;; GEMM_INTO and BMM_INTO through the cuBLAS service of the core.
+  (def- (rs-gemm! rt !e :where (RecSysDriver rt !e)) ((st rt) (verb str) (args any)) -> any !e
+    (let* ((bmm (equal verb "BMM_INTO"))
+           (off (if bmm 4 3))
+           (dims (ints-at args (if bmm (list 3 4 5 6 7 8) (list 3 4 5 6 7)) t)))
+      (cond
+        ((bad-ints? dims (if bmm 6 5))
+         (fail "ERR_PARSE" (if bmm "BMM_INTO expects A B C B M N K ta tb"
+                             "GEMM_INTO expects A B C M N K ta tb")))
+        (t (let* ((slots (slots-of-args st args 3))
+                  (b (if bmm (car dims) 1)) (rest (if bmm (cdr dims) dims)))
+             (cond
+               ((rs-gemm-alias? slots (list b (car rest) (nth 1 rest) (nth 2 rest)))
+                (fail "ERR_INVALID_ARG"
+                      (if bmm "BMM output aliases input" "GEMM output aliases input")))
+               ((not (and (rt-is-cuda st) (session-fact st 'loaded nil) (session-fact st 'cublas-loaded nil)))
+                (fail "ERR_CUDA" "cuBLAS not initialized"))
+               ((not (all? (map-list (lambda (a) (cuda-arg? a)) slots)))
+                (fail "ERR_CUDA" (if bmm "cuBLAS BMM requires CUDA slots" "cuBLAS GEMM requires CUDA slots")))
+               ((not (all? (map-list (lambda (d) (and (>= d 0) (<= d 2147483647))) (list b (car rest) (nth 1 rest) (nth 2 rest)))))
+                (fail "ERR_CUDA" (if bmm "cuBLAS BMM dimensions out of int range" "cuBLAS GEMM dimensions out of int range")))
+               (t (let ((r (driver st 'cublas (if bmm 'bmm-into 'gemm-into)
+                                   (list slots b (car rest) (nth 1 rest) (nth 2 rest)
+                                         (not (= (nth 3 rest) 0))
+                                         (not (= (nth 4 rest) 0))))))
+                    (if (ok? r)
+                      (ok "")
+                      (fail "ERR_CUDA" (service-text r "cuBLAS product failed")))))))))))
+
+  ;; Message of a failed service reply, or dflt when the reply has none.
+  (def- service-text ((r any) (dflt str)) -> str
+    (if (and (pairp r) (rterr-p (cdr r))) (rterr-msg (cdr r)) dflt))
+
+  ;; Verb arity table: name, low and high argument counts, arity message.
+  (def- recsys-arities () -> any
+    (list (list "COPY_INTO" 2 2 "")
+          (list "GEMM_INTO" 8 8 "GEMM_INTO expects A B C M N K ta tb")
+          (list "BMM_INTO" 9 9 "BMM_INTO expects A B C B M N K ta tb")
+          (list "TBE_FWD" 11 11 "TBE_FWD expects 11 args")
+          (list "TBE_BWD_ADAGRAD" 22 22 "TBE_BWD_ADAGRAD expects 22 args")
+          (list "DLRM_INTERACT_FWD" 8 8 "") (list "DLRM_INTERACT_BWD" 7 7 "")
+          (list "BIAS_RELU_FWD" 6 6 "") (list "RELU_BIAS_BWD" 7 7 "")
+          (list "BCE_FWD_BWD" 6 6 "") (list "HINGE_FWD_BWD" 7 7 "")
+          (list "ADAM_ADVANCE" 3 3 "") (list "ADAM_STEP" 11 11 "")
+          (list "COPY_2D_TO_3D" 6 6 "") (list "COPY_3D_TO_2D" 6 6 "")
+          (list "COPY_2D_SLICE" 8 9 "")))
+
+  ;; Dispatches the core RecSys verbs and the two TBE forms. During a capture every core verb runs the same ownership
+  ;; check as the HSTU verbs: pin-capture! stops a capture that the graph service refuses to own before any launch.
+  (def (recsys-dispatch rt !e :where (RecSysDriver rt !e)) ((st rt) (verb str) (args any)) -> any !e
+    (let ((row (contract-of (recsys-arities) verb)))
+      (cond
+        ((not row) nil)
+        ((or (< (list-len args) (nth 1 row)) (> (list-len args) (nth 2 row)))
+         (fail "ERR_PARSE" (nth 3 row)))
+        ((capturing? st)
+         (let ((pin (pin-capture! st args)))
+           (if (ok? pin) (rs-route! st verb args) pin)))
+        (t (rs-route! st verb args)))))
+
+  ;; Routes one core verb by name.
+  (def- (rs-route! rt !e :where (RecSysDriver rt !e)) ((st rt) (verb str) (args any)) -> any !e
+    (cond
+      ((equal verb "COPY_INTO")
+       (let ((slots (slots-of-args st args 2)))
+         (if (all? (map-list (lambda (a) (cuda-arg? a)) slots))
+           (driver st 'runtime 'copy-into (list slots))
+           (fail "ERR_INVALID_ARG" "COPY_INTO requires matching writable CUDA slots"))))
+      ((or (equal verb "GEMM_INTO") (equal verb "BMM_INTO")) (rs-gemm! st verb args))
+      ((equal verb "TBE_FWD") (rs-tbe-args! st args nil))
+      ((equal verb "TBE_BWD_ADAGRAD") (rs-tbe-args! st args t))
+      ((member verb (list "DLRM_INTERACT_FWD" "DLRM_INTERACT_BWD"))
+       (rs-interact-args! st verb args))
+      ((member verb (list "BIAS_RELU_FWD" "RELU_BIAS_BWD")) (rs-mlp-args! st verb args))
+      ((member verb (list "BCE_FWD_BWD" "HINGE_FWD_BWD")) (rs-loss-args! st verb args))
+      ((member verb (list "ADAM_ADVANCE" "ADAM_STEP")) (rs-adam-args! st verb args))
+      (t (rs-copy-args! st verb args))))
+
+  ;; Parses and runs the TBE verbs.
+  (def- (rs-tbe-args! rt !e :where (RecSysDriver rt !e)) ((st rt) (args any) (bwd bool)) -> any !e
+    (if bwd
+      (let ((ints (ints-at args (list 12 13 14 15 16 17 18 19) nil))
+            (lr (parse-f32-loose (nth 20 args))) (eps (parse-f32-loose (nth 21 args))))
+        (if (or (bad-ints? ints 8) (not lr) (not eps))
+          (fail "ERR_PARSE" "TBE_BWD_ADAGRAD expects 22 args")
+          (let ((raw (slots-of-args st args 12)))
+            (rs-tbe-bwd! st
+                         (list (slot-at raw 0) (slot-at raw 2) (slot-at raw 3) (slot-at raw 4) (slot-at raw 5)
+                               (slot-at raw 1) (slot-at raw 6) (slot-at raw 7) (slot-at raw 8) (slot-at raw 9)
+                               (slot-at raw 10) (slot-at raw 11))
+                         (list (car ints) (nth 1 ints) (nth 2 ints) (nth 3 ints)
+                               (nth 4 ints) (nth 6 ints) (nth 7 ints))
+                         (nth 5 ints) lr eps))))
+      (let ((ints (ints-at args (list 5 6 7 8 9 10) nil)))
+        (if (bad-ints? ints 6)
+          (fail "ERR_PARSE" "TBE_FWD expects 11 args")
+          (rs-tbe-fwd! st (slots-of-args st args 5) (take-n ints 5) (nth 5 ints))))))
+
+  ;; Parses and runs the fused interaction verbs.
+  (def- (rs-interact-args! rt !e :where (RecSysDriver rt !e)) ((st rt) (verb str) (args any)) -> any !e
+    (let* ((bwd (equal verb "DLRM_INTERACT_BWD"))
+           (d0 (if bwd 3 4))
+           (dims (ints-at args (list d0 (+ d0 1) (+ d0 2) (+ d0 3)) nil)))
+      (cond
+        ((bad-ints? dims 4) (fail "ERR_PARSE" ""))
+        (t (let ((mr (recsys-ensure st)) (slots (slots-of-args st args d0)))
+             (if (not (ok? mr))
+               mr
+               (let ((r (rs-plan-interact slots dims bwd)))
+                 (rs-simple! st verb r
+                             (if bwd (list "all_f" "dout" "d_all_f")
+                               (list "all_f" "pair_i" "pair_j" "out"))
+                             (ivalue mr) (if bwd 14 13) (car dims)
+                             (if bwd (nth 1 dims) 1) (if bwd (nth 2 dims) 256) 1
+                             (append (sptrs slots (range-list 0 d0))
+                                     (iparms dims (list 0 1 2 3)))
+                             (cat verb " failed")))))))))
+
+  ;; Parses and runs the MLP bias and ReLU verbs.
+  (def- (rs-mlp-args! rt !e :where (RecSysDriver rt !e)) ((st rt) (verb str) (args any)) -> any !e
+    (let* ((bwd (equal verb "RELU_BIAS_BWD")) (d0 (if bwd 4 3))
+           (ints (ints-at args (list d0 (+ d0 1) (+ d0 2)) nil)))
+      (cond
+        ((bad-ints? ints 3) (fail "ERR_PARSE" ""))
+        (t (let ((mr (recsys-ensure st)) (slots (slots-of-args st args d0)))
+             (cond
+               ((not (ok? mr)) mr)
+               ((not bwd)
+                (let ((r (rs-plan-bias slots ints)))
+                  (rs-simple! st verb r (list "x" "bias" "out") (ivalue mr) 15
+                              (field-of (cdr r) 'gx) 1 256 1
+                              (append (sptrs slots (list 0 1 2))
+                                      (iparms ints (list 0 1 2)))
+                              "BIAS_RELU_FWD failed")))
+               (t (rs-relu-run! st slots ints (ivalue mr)))))))))
+
+  ;; ReLU backward, zeroing dbias first when atomics split the reduction. The memset runs on the current stream only; C
+  ;; leaves cross-stream dbias synchronization to the caller, and the drain that waits on every tracked stream runs at
+  ;; teardown, not here.
+  (def- (rs-relu-run! rt !e :where (RecSysDriver rt !e)) ((st rt) (slots any) (ints any) (fns any)) -> any !e
+    (let ((r (rs-plan-relu st slots ints)))
+      (cond
+        ((< (car r) 0) (rs-plan-error "RELU_BIAS_BWD" r (list "y" "dy" "dx" "dbias")))
+        ((and (= (field-of (cdr r) 'atomic) 1)
+              (not (= (let ((rc (rc-of (cu! st 'memset-d32-async
+                                           (list (t-ptr (slot-at slots 3)) 0 (nth 1 ints)
+                                                 (rt-stream st))))))
+                        (cond ((= rc 0) (progn (track-stream! st (rt-stream st)) 0))
+                              ((fatal-rc? rc) (progn (rt-poison! st) rc))
+                              (t rc)))
+                     0)))
+         (fail "ERR_CUDA" "RELU_BIAS_BWD zero dbias failed"))
+        (t (rs-launch! st fns 16 (field-of (cdr r) 'gx) (field-of (cdr r) 'gy) 32 8
+                       (append (sptrs slots (list 0 1 2 3))
+                               (append (iparms ints (list 0 1 2))
+                                       (list (p-i32 (field-of (cdr r) 'atomic)))))
+                       "RELU_BIAS_BWD failed")))))
+
+  ;; Parses and runs BCE and hinge losses.
+  (def- (rs-loss-args! rt !e :where (RecSysDriver rt !e)) ((st rt) (verb str) (args any)) -> any !e
+    (let* ((hinge (equal verb "HINGE_FWD_BWD")) (d0 (if hinge 5 4))
+           (b (parse-int (nth d0 args)))
+           (f (parse-f32-loose (nth (+ d0 1) args))))
+      (cond
+        ((or (not b) (not f)) (fail "ERR_PARSE" ""))
+        (t (let ((mr (recsys-ensure st)) (slots (slots-of-args st args d0)))
+             (cond
+               ((not (ok? mr)) mr)
+               (hinge (rs-hinge-run! st slots b f (ivalue mr)))
+               (t (let* ((r (rs-plan-bce slots (list b)))
+                         (gate (rs-float-gate
+                                 "BCE_FWD_BWD" r
+                                 (list "logits" "labels" "dlogits" "loss_out")
+                                 (or (not (fge (f32v f) 0.0))
+                                     (not (f32-finite-bits? f)))
+                                 "bad BCE_FWD_BWD args")))
+                    (if gate
+                      gate
+                      (rs-launch! st (ivalue mr) 17 1 1 (field-of (cdr r) 'bx) 1
+                                  (append (sptrs slots (list 0 1 2 3))
+                                          (list (p-i32 b) (p-f32bits f)))
+                                  "BCE_FWD_BWD failed"))))))))))
+
+  ;; Hinge loss, whose C pre-check runs before planning.
+  (def- (rs-hinge-run! rt !e :where (RecSysDriver rt !e)) ((st rt) (slots any) (b any) (f any) (fns any)) -> any !e
+    (cond
+      ((or (<= b 0) (not (fge (f32v f) 0.0))
+           (= (t-handle (slot-at slots 4)) (t-handle (slot-at slots 0)))
+           (= (t-handle (slot-at slots 4)) (t-handle (slot-at slots 1)))
+           (= (t-handle (slot-at slots 4)) (t-handle (slot-at slots 3)))
+           (= (t-handle (slot-at slots 3)) (t-handle (slot-at slots 0)))
+           (= (t-handle (slot-at slots 3)) (t-handle (slot-at slots 1))))
+       (fail "ERR_INVALID_ARG" "bad HINGE_FWD_BWD args"))
+      (t (let ((r (rs-plan-hinge slots (list b))))
+           (rs-simple! st "HINGE_FWD_BWD" r
+                       (list "logits" "labels" "sess_ids" "dlogits" "loss_out")
+                       fns 18 1 1 (field-of (cdr r) 'bx) 1
+                       (append (sptrs slots (list 0 1 2 3 4))
+                               (list (p-i32 b) (p-f32bits f)))
+                       "HINGE_FWD_BWD failed")))))
+
+  ;; Parses and runs the Adam verbs.
+  (def- (rs-adam-args! rt !e :where (RecSysDriver rt !e)) ((st rt) (verb str) (args any)) -> any !e
+    (if (equal verb "ADAM_ADVANCE")
+      (let ((b1 (parse-f32-loose (nth 1 args))) (b2 (parse-f32-loose (nth 2 args))))
+        (cond
+          ((or (not b1) (not b2)) (fail "ERR_PARSE" ""))
+          (t (let* ((mr (recsys-ensure st)) (slots (slots-of-args st args 1))
+                     (bad (rs-slots slots (list (list 0 0 4)) -2)))
+               (cond
+                 ((not (ok? mr)) mr)
+                 (bad (rs-plan-error "ADAM_ADVANCE" bad (list "step_buf")))
+                 ((not (and (fge (f32v b1) 0.0) (flt (f32v b1) 1.0)
+                            (fge (f32v b2) 0.0) (flt (f32v b2) 1.0)))
+                  (fail "ERR_INVALID_ARG" "bad ADAM_ADVANCE args"))
+                 (t (rs-launch! st (ivalue mr) 19 1 1 1 1
+                                (list (p-ptr (t-ptr (slot-at slots 0)))
+                                      (p-f32bits b1) (p-f32bits b2))
+                                "ADAM_ADVANCE failed")))))))
+      (rs-adam-step-args! st args)))
+
+  ;; ADAM_STEP argument parsing and execution.
+  (def- (rs-adam-step-args! rt !e :where (RecSysDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let ((fs (map-list (lambda (i) (parse-f32-loose (nth i args))) (list 5 6 7 8 9)))
+          (coupled (parse-int (nth 10 args))))
+      (cond
+        ((or (not (all? fs)) (not coupled)) (fail "ERR_PARSE" ""))
+        (t (let ((mr (recsys-ensure st)) (slots (slots-of-args st args 5)))
+             (cond
+               ((not (ok? mr)) mr)
+               ((not (t-present? (slot-at slots 0))) (fail "ERR_INTERNAL" ""))
+               (t (rs-adam-step-run! st slots fs coupled (ivalue mr)))))))))
+
+  ;; ADAM_STEP planning gate and launch; zero length succeeds quietly.
+  (def- (rs-adam-step-run! rt !e :where (RecSysDriver rt !e)) ((st rt) (slots any) (fs any) (coupled any)
+                           (fns any)) -> any !e
+    (let* ((r (rs-plan-adam slots))
+           (gate (rs-float-gate
+                   "ADAM_STEP" r (list "param" "grad" "m" "v" "step_buf")
+                   (or (not (fge (f32v (car fs)) 0.0))
+                       (not (fgt (f32v (nth 3 fs)) 0.0))
+                       (not (fge (f32v (nth 4 fs)) 0.0))
+                       (not (f32-finite-bits? (car fs)))
+                       (not (f32-finite-bits? (nth 3 fs)))
+                       (not (f32-finite-bits? (nth 4 fs)))
+                       (not (and (fge (f32v (nth 1 fs)) 0.0) (flt (f32v (nth 1 fs)) 1.0)
+                                 (fge (f32v (nth 2 fs)) 0.0) (flt (f32v (nth 2 fs)) 1.0))))
+                   "bad ADAM_STEP args")))
+      (cond
+        (gate gate)
+        ((= (car r) 1) (ok ""))
+        (t (rs-launch! st fns 20 (field-of (cdr r) 'gx) 1 256 1
+                       (append (sptrs slots (list 0 1 2 3 4))
+                               (append (list (p-u64 (t-numel (slot-at slots 0))))
+                                       (append (map-list p-f32bits fs)
+                                               (list (p-i32 coupled)))))
+                       "ADAM_STEP failed")))))
+
+  ;; Copy slice verbs, plain and scaled.
+  (def- (rs-copy-args! rt !e :where (RecSysDriver rt !e)) ((st rt) (verb str) (args any)) -> any !e
+    (if (equal verb "COPY_2D_SLICE")
+      (let* ((ints (ints-at args (list 2 3 4 5 6 7) nil))
+             (scaled (= (list-len args) 9))
+             (scale (if scaled (parse-f32-loose (nth 8 args)) (f64->f32-bits 1.0))))
+        (cond
+          ((or (bad-ints? ints 6)
+               (and scaled (or (not scale) (not (f32-finite-bits? scale)))))
+           (fail "ERR_PARSE" ""))
+          (t (let ((mr (recsys-ensure st)) (slots (slots-of-args st args 2)))
+               (if (not (ok? mr))
+                 mr
+                 (let* ((r (rs-plan-copy2d slots ints scaled))
+                        (gate (rs-float-gate "COPY_2D_SLICE" r (list "src" "dst")
+                                             nil
+                                             "bad COPY_2D_SLICE args")))
+                   (if gate
+                     gate
+                     (rs-launch! st (ivalue mr) 23 (field-of (cdr r) 'gx) 1 256 1
+                                 (append (sptrs slots (list 0 1))
+                                         (append (iparms ints (list 0 1 2 3 4 5))
+                                                 (list (p-f32bits scale))))
+                                 "COPY_2D_SLICE failed"))))))))
+      (let* ((to3d (equal verb "COPY_2D_TO_3D"))
+           (ints (ints-at args (list 2 3 4 5) nil)))
+      (cond
+        ((bad-ints? ints 4) (fail "ERR_PARSE" ""))
+        (t (let ((mr (recsys-ensure st)) (slots (slots-of-args st args 2)))
+             (if (not (ok? mr))
+               mr
+               (let ((r (rs-plan-copy-slice slots ints to3d)))
+                 (rs-simple! st verb r (list "src" "dst") (ivalue mr)
+                             (if to3d 21 22) (field-of (cdr r) 'gx) 1 256 1
+                             (append (sptrs slots (list 0 1))
+                                     (iparms ints (list 0 1 2 3)))
+                             "COPY_SLICE failed")))))))))
+)
