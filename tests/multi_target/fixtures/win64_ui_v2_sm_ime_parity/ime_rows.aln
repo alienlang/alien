@@ -1,0 +1,376 @@
+(import os.ime :as ime)
+(import observe :as obs)
+
+;; Show the exported phase, layer, action, key and viewport constants in order.
+(def- constants-row ((tag str)) -> nil !io
+  (print (cat tag "=" (obs/ints (list (ime/TOUCH-DOWN) (ime/TOUCH-MOVE) (ime/TOUCH-UP) (ime/TOUCH-CANCEL)
+    (ime/IME-LAYER-LOWER) (ime/IME-LAYER-SHIFT) (ime/IME-LAYER-NUM)
+    (ime/IME-ACT-NONE) (ime/IME-ACT-COMMIT) (ime/IME-ACT-BACKSPACE) (ime/IME-ACT-ENTER)
+    (ime/IME-ACT-LAYER) (ime/IME-ACT-DISMISS) (ime/IME-ACT-SUPPRESSED)
+    (ime/IME-KEY-CHAR) (ime/IME-KEY-SHIFT) (ime/IME-KEY-BACKSPACE) (ime/IME-KEY-NUM)
+    (ime/IME-KEY-SPACE) (ime/IME-KEY-ENTER) (ime/IME-KEY-DISMISS)
+    (ime/IME-DEFAULT-VP-W) (ime/IME-DEFAULT-VP-H) (ime/IME-DEFAULT-PANEL-H) (ime/IME-MAX-CONTACT-ID))))))
+
+;; Show panel height and top for one viewport height.
+(def- panel-row ((tag str) (h i64)) -> nil !io
+  (print (cat tag "=" (obs/ints (list (ime/ime-panel-height h) (ime/ime-panel-top h))))))
+
+;; Show how many keys a viewport and layer produce.
+(def- layout-count ((tag str) (w i64) (h i64) (layer i64)) -> nil !io
+  (print (cat tag "=" (str (len (ime/ime-layout-keys w h layer))))))
+
+;; Show one key: index, row, box, kind, code, then its label as byte codes.
+(def- key-text ((k ime/ImeKey)) -> str
+  (cat (obs/ints (list (ime/imekey-idx k) (ime/imekey-row k) (ime/imekey-x k) (ime/imekey-y k)
+                       (ime/imekey-w k) (ime/imekey-h k) (ime/imekey-kind k) (ime/imekey-code k)))
+       ":" (obs/text-codes (ime/imekey-label k))))
+
+;; Print the keys of a layout in index order.
+(def- keys-loop ((tag str) (ks (vec ime/ImeKey)) (i i64)) -> nil !io
+  (if (fx>= i (len ks)) nil
+    (progn (print (cat tag "/" (str i) "=" (key-text (at ks i)))) (keys-loop tag ks (fx+ i 1)))))
+
+;; Print a whole layout, one key per row.
+(def- keys ((tag str) (w i64) (h i64) (layer i64)) -> nil !io
+  (keys-loop tag (ime/ime-layout-keys w h layer) 0))
+
+;; Show one chosen key from a layout, or none when the layout has no such key.
+(def- key-at ((tag str) (w i64) (h i64) (layer i64) (idx i64)) -> nil !io
+  (let ((ks (ime/ime-layout-keys w h layer)))
+    (print (cat tag "=" (if (or (fx< idx 0) (fx>= idx (len ks))) "none" (key-text (at ks idx)))))))
+
+;; Show a key centre in fp256, or the refusal pair.
+(def- center-row ((tag str) (w i64) (h i64) (layer i64) (idx i64)) -> nil !io
+  (print (cat tag "=" (obs/ints (ime/ime-key-center-fp256 w h layer idx)))))
+
+;; Show the index of a labelled key, or -1.
+(def- find-row ((tag str) (w i64) (h i64) (layer i64) (label str)) -> nil !io
+  (print (cat tag "=" (str (ime/ime-find-key-idx w h layer label)))))
+
+;; Show which key a fp256 point hits, or -1.
+(def- hit-row ((tag str) (st ime/ImeState) (x i64) (y i64)) -> nil !io
+  (print (cat tag "=" (str (ime/ime-hit-test-fp256 st x y)))))
+
+;; Show whether a fp256 point lies in the panel.
+(def- panel-hit-row ((tag str) (st ime/ImeState) (x i64) (y i64)) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit (ime/ime-panel-hit-fp256? st x y))))))
+
+;; Show a state field by field, then suppression, effective visibility, height and hash.
+(def- state-text ((st ime/ImeState)) -> str
+  (obs/ints (list (obs/bool-bit (ime/imestate-visible st)) (obs/bool-bit (ime/imestate-locked st))
+    (obs/bool-bit (ime/imestate-consent-active st)) (ime/imestate-layer st)
+    (ime/imestate-active-contact st) (ime/imestate-pressed-idx st)
+    (ime/imestate-vp-w st) (ime/imestate-vp-h st) (ime/imestate-mode-epoch st)
+    (ime/imestate-session-id st) (obs/bool-bit (ime/imestate-private-field st))
+    (ime/imestate-last-time-ms st) (ime/imestate-last-event-seq st)
+    (ime/imestate-fence-time-ms st) (ime/imestate-fence-seq st)
+    (obs/bool-bit (ime/ime-suppressed? st)) (obs/bool-bit (ime/ime-effective-visible? st))
+    (ime/ime-height st) (ime/ime-state-hash st))))
+
+;; Print one state row.
+(def- state-row ((tag str) (st ime/ImeState)) -> nil !io
+  (print (cat tag "=" (state-text st))))
+
+;; Print an action, with its text as byte codes, beside the state it leaves behind.
+(def- step-row ((tag str) (sp ime/ImeStep)) -> nil !io
+  (let ((a (ime/imestep-action sp)))
+    (print (cat tag "=" (str (ime/imeaction-kind a)) ":" (str (ime/imeaction-char-code a)) ":"
+                (obs/text-codes (ime/imeaction-text a)) ":" (str (ime/imeaction-layer a)) ":"
+                (str (ime/imeaction-session-id a)) ":" (str (obs/bool-bit (ime/imeaction-private-field a)))
+                ";" (state-text (ime/imestep-state sp))))))
+
+;; Print both state digests.
+(def- sha-row ((tag str) (st ime/ImeState)) -> nil !io
+  (print (cat tag "=" (str (ime/ime-state-hash st)) ":" (ime/ime-state-sha256 st))))
+
+;; The starting viewport and mode epoch the state rows share.
+(def- init-base () -> ime/ImeState (ime/ime-init 360 800 7))
+
+;; An open public session, fenced at 100 ms and sequence 10.
+(def- opened () -> ime/ImeState (ime/ime-open-at (init-base) 42 nil 100 10))
+
+;; An open private session on the same fences.
+(def- private-opened () -> ime/ImeState (ime/ime-open-at (init-base) 43 t 100 10))
+
+;; Fixed fp256 centres of the 360x800 keys, written as plain input data so touch rows do not borrow
+;; their coordinates from the layout code under test.
+(def- centre-x ((idx i64)) -> i64 (nth idx (list 5760 14720 23680 32640 41600 50560 59520 68480
+  77440 86400 10112 19072 28032 36992 45952 54912
+  63872 72832 81792 7552 19072 28032 36992 45952
+  54912 63872 72832 84352 8832 36864 65792 83328)))
+
+;; The matching fp256 y centres, in key index order.
+(def- centre-y ((idx i64)) -> i64 (nth idx (list 156288 156288 156288 156288 156288 156288 156288 156288
+  156288 156288 169856 169856 169856 169856 169856 169856
+  169856 169856 169856 183424 183424 183424 183424 183424
+  183424 183424 183424 183424 196992 196992 196992 196992)))
+
+;; Build a touch frame with an explicit mode epoch.
+(def- ev ((seq i64) (cid i64) (x i64) (y i64) (phase i64) (tms i64) (mep i64)) -> ime/ImeTouch
+  (ime/make-ImeTouch seq cid x y phase tms mep))
+
+;; Step a touch at a raw fp256 point, taking the epoch from the state.
+(def- touch ((st ime/ImeState) (seq i64) (cid i64) (x i64) (y i64) (phase i64) (tms i64)) -> ime/ImeStep
+  (ime/ime-step-touch st (ev seq cid x y phase tms (ime/imestate-mode-epoch st))))
+
+;; Step a touch at the fixed centre of one 360x800 key.
+(def- touch-key ((st ime/ImeState) (seq i64) (cid i64) (idx i64) (phase i64) (tms i64)) -> ime/ImeStep
+  (touch st seq cid (centre-x idx) (centre-y idx) phase tms))
+
+;; Press and release one key 20 ms later, with the next sequence number.
+(def- tap-key ((st ime/ImeState) (seq i64) (cid i64) (idx i64) (tms i64)) -> ime/ImeStep
+  (touch-key (ime/imestep-state (touch-key st seq cid idx 1 tms)) (fx+ seq 1) cid idx 3 (fx+ tms 20)))
+
+;; The opened session with q held down by contact 5 (watermarks 101 ms, sequence 11).
+(def- pressed-q () -> ime/ImeState (ime/imestep-state (touch-key (opened) 11 5 0 1 101)))
+
+;; The opened session after tapping shift.
+(def- shifted () -> ime/ImeState (ime/imestep-state (tap-key (opened) 11 5 19 101)))
+
+;; The opened session after tapping the numeric layer key.
+(def- num-state () -> ime/ImeState (ime/imestep-state (tap-key (opened) 11 5 28 101)))
+
+;; The opened session under consent suppression, fenced at 110 ms and sequence 12.
+(def- consented () -> ime/ImeState (ime/ime-set-consent-at (opened) t 110 12))
+
+;; The opened session after locking at 101 ms and sequence 11.
+(def- locked-opened () -> ime/ImeState (ime/ime-set-locked-at (opened) t 101 11))
+
+;; Panel sizing, the viewport gate, and layouts key by key.
+(def- layout-rows () -> nil !io
+  (constants-row "constants")
+  (panel-row "panel--5" -5)
+  (panel-row "panel-0" 0)
+  (panel-row "panel-1" 1)
+  (panel-row "panel-8" 8)
+  (panel-row "panel-100" 100)
+  (panel-row "panel-319" 319)
+  (panel-row "panel-320" 320)
+  (panel-row "panel-321" 321)
+  (panel-row "panel-582" 582)
+  (panel-row "panel-583" 583)
+  (panel-row "panel-800" 800)
+  (panel-row "panel-1440" 1440)
+  (panel-row "panel-2618" 2618)
+  (panel-row "panel-2619" 2619)
+  (panel-row "panel-4096" 4096)
+  (panel-row "panel-4097" 4097)
+  (layout-count "layout-9x8" 9 8 0)
+  (layout-count "layout-10x7" 10 7 0)
+  (layout-count "layout-10x8" 10 8 0)
+  (layout-count "layout-11x8" 11 8 0)
+  (layout-count "layout-10x9" 10 9 0)
+  (layout-count "layout-0x800" 0 800 0)
+  (layout-count "layout-360x0" 360 0 0)
+  (layout-count "layout--4x800" -4 800 0)
+  (layout-count "layout-360x-4" 360 -4 0)
+  (layout-count "layout-5000x5000" 5000 5000 0)
+  (keys "keys-360-layer-0" 360 800 0)
+  (keys "keys-360-layer-1" 360 800 1)
+  (keys "keys-360-layer-2" 360 800 2)
+  (key-at "key-1280x720-l0-0" 1280 720 0 0)
+  (key-at "key-1280x720-l0-19" 1280 720 0 19)
+  (key-at "key-1280x720-l0-27" 1280 720 0 27)
+  (key-at "key-1280x720-l0-28" 1280 720 0 28)
+  (key-at "key-1280x720-l0-29" 1280 720 0 29)
+  (key-at "key-1280x720-l0-30" 1280 720 0 30)
+  (key-at "key-1280x720-l0-31" 1280 720 0 31)
+  (key-at "key-100x100-l0-0" 100 100 0 0)
+  (key-at "key-100x100-l0-19" 100 100 0 19)
+  (key-at "key-100x100-l0-29" 100 100 0 29)
+  (key-at "key-100x100-l0-31" 100 100 0 31)
+  (key-at "key-4096x4096-l2-0" 4096 4096 2 0)
+  (key-at "key-4096x4096-l2-19" 4096 4096 2 19)
+  (key-at "key-4096x4096-l2-27" 4096 4096 2 27)
+  (key-at "key-4096x4096-l2-31" 4096 4096 2 31)
+  (key-at "key-10x8-l0-0" 10 8 0 0)
+  (key-at "key-10x8-l0-19" 10 8 0 19)
+  (key-at "key-10x8-l0-27" 10 8 0 27)
+  (key-at "key-10x8-l0-28" 10 8 0 28)
+  (key-at "key-10x8-l0-29" 10 8 0 29)
+  (key-at "key-10x8-l0-30" 10 8 0 30)
+  (key-at "key-10x8-l0-31" 10 8 0 31)
+  (key-at "key-5000x5000-l0-0" 5000 5000 0 0)
+  (key-at "key-5000x5000-l0-31" 5000 5000 0 31)
+  (key-at "key-360x800-l3-0" 360 800 3 0)
+  (key-at "key-360x800-l3-19" 360 800 3 19)
+  (key-at "key-360x800-l3-28" 360 800 3 28)
+  (key-at "key-360x800-l-1-0" 360 800 -1 0)
+  (key-at "key-360x800-l-1-19" 360 800 -1 19)
+  (key-at "key-360x800-l-1-28" 360 800 -1 28))
+
+;; Centres, label lookup, fp256 hit edges and panel edges. Key 0 spans x 1792 to 9728 and y 150272
+;; to 162304 in fp256, with gaps on the far sides.
+(def- lookup-rows () -> nil !io
+  (center-row "center-360x800--1" 360 800 0 -1)
+  (center-row "center-360x800-0" 360 800 0 0)
+  (center-row "center-360x800-31" 360 800 0 31)
+  (center-row "center-360x800-32" 360 800 0 32)
+  (center-row "center-10x8-29" 10 8 0 29)
+  (center-row "center-9x8-0" 9 8 0 0)
+  (find-row "find-360x800-l0-q" 360 800 0 "q")
+  (find-row "find-360x800-l0-Q" 360 800 0 "Q")
+  (find-row "find-360x800-l1-CAP" 360 800 1 "CAP")
+  (find-row "find-360x800-l2-eq" 360 800 2 "=")
+  (find-row "find-360x800-l2-quote" 360 800 2 "\"")
+  (find-row "find-360x800-l0-SPACE" 360 800 0 "SPACE")
+  (find-row "find-360x800-l0-missing" 360 800 0 "missing")
+  (find-row "find-9x8-l0-q" 9 8 0 "q")
+  (hit-row "hit-x-1791" (opened) 1791 156288)
+  (hit-row "hit-x-1792" (opened) 1792 156288)
+  (hit-row "hit-x-1793" (opened) 1793 156288)
+  (hit-row "hit-x-9727" (opened) 9727 156288)
+  (hit-row "hit-x-9728" (opened) 9728 156288)
+  (hit-row "hit-x-9729" (opened) 9729 156288)
+  (hit-row "hit-y-150271" (opened) 5760 150271)
+  (hit-row "hit-y-150272" (opened) 5760 150272)
+  (hit-row "hit-y-150273" (opened) 5760 150273)
+  (hit-row "hit-y-162303" (opened) 5760 162303)
+  (hit-row "hit-y-162304" (opened) 5760 162304)
+  (hit-row "hit-y-162305" (opened) 5760 162305)
+  (hit-row "hit-gap-x" (opened) 9856 156288)
+  (hit-row "hit-above-panel" (opened) 5760 1000)
+  (hit-row "hit-space" (opened) 36864 196992)
+  (hit-row "hit-hidden" (init-base) 5760 156288)
+  (hit-row "hit-consented" (consented) 5760 156288)
+  (panel-hit-row "panel-x-negative" (opened) -1 148480)
+  (panel-hit-row "panel-x-0" (opened) 0 148480)
+  (panel-hit-row "panel-x-last" (opened) 92159 148480)
+  (panel-hit-row "panel-x-end" (opened) 92160 148480)
+  (panel-hit-row "panel-y-above" (opened) 0 148479)
+  (panel-hit-row "panel-y-last" (opened) 0 204799)
+  (panel-hit-row "panel-y-end" (opened) 0 204800))
+
+;; Lifecycle transitions: open, dismiss, mode, lock, consent and layer fences.
+(def- state-rows () -> nil !io
+  (state-row "init-base" (init-base))
+  (state-row "init-default" (ime/ime-init 0 0 0))
+  (state-row "init-negative" (ime/ime-init -5 -9 3))
+  (state-row "init-clamped" (ime/ime-init 4097 9000 3))
+  (state-row "init-tiny" (ime/ime-init 1 1 3))
+  (state-row "init-locked" (ime/ime-init-locked 360 800 7))
+  (state-row "open-session--1" (ime/ime-open-at (init-base) -1 nil 100 10))
+  (state-row "open-session-0" (ime/ime-open-at (init-base) 0 nil 100 10))
+  (state-row "open-session-1" (ime/ime-open-at (init-base) 1 nil 100 10))
+  (state-row "opened" (opened))
+  (state-row "private-opened" (private-opened))
+  (state-row "open-locked-state" (ime/ime-open-at (ime/ime-init-locked 360 800 7) 42 nil 100 10))
+  (state-row "open-fence-low" (ime/ime-open-at (opened) 44 nil 50 5))
+  (state-row "open-fence-mixed" (ime/ime-open-at (opened) 44 nil 150 5))
+  (state-row "open-fence-negative" (ime/ime-open-at (opened) 44 nil -1 -1))
+  (state-row "open-compat" (ime/ime-open (init-base) 42))
+  (state-row "open-private-compat" (ime/ime-open-private (init-base) 42))
+  (state-row "open-field-compat" (ime/ime-open-field (pressed-q) 44 t))
+  (state-row "dismiss-opened" (ime/ime-dismiss (opened)))
+  (state-row "dismiss-pressed" (ime/ime-dismiss (pressed-q)))
+  (state-row "mode-clamp" (ime/ime-set-mode-at (opened) 8 -5 5000 120 15))
+  (state-row "mode-clears-press" (ime/ime-set-mode-at (pressed-q) 8 320 568 120 15))
+  (state-row "mode-compat" (ime/ime-set-mode (pressed-q) 8 320 568))
+  (state-row "viewport-10x8" (ime/ime-set-viewport (opened) 10 8))
+  (state-row "viewport-9x8" (ime/ime-set-viewport (opened) 9 8))
+  (state-row "viewport-10x7" (ime/ime-set-viewport (opened) 10 7))
+  (state-row "locked-same-noop" (ime/ime-set-locked-at (opened) nil 100 10))
+  (state-row "locked-same-time" (ime/ime-set-locked-at (opened) nil 101 10))
+  (state-row "locked-same-seq" (ime/ime-set-locked-at (opened) nil 100 11))
+  (state-row "locked-opened" (locked-opened))
+  (state-row "unlock-locked" (ime/ime-set-locked-at (locked-opened) nil 102 12))
+  (state-row "locked-compat-same" (ime/ime-set-locked (opened) nil))
+  (state-row "locked-compat-on" (ime/ime-set-locked (pressed-q) t))
+  (state-row "consented" (consented))
+  (state-row "consent-same-noop" (ime/ime-set-consent-at (consented) t 110 12))
+  (state-row "consent-same-advance" (ime/ime-set-consent-at (consented) t 111 12))
+  (state-row "consent-off" (ime/ime-set-consent-at (consented) nil 111 13))
+  (state-row "consent-compat" (ime/ime-set-consent-active (pressed-q) t))
+  (state-row "layer--1" (ime/ime-set-layer (opened) -1))
+  (state-row "layer-0" (ime/ime-set-layer (opened) 0))
+  (state-row "layer-1" (ime/ime-set-layer (opened) 1))
+  (state-row "layer-2" (ime/ime-set-layer (opened) 2))
+  (state-row "layer-3" (ime/ime-set-layer (opened) 3))
+  (state-row "layer-99" (ime/ime-set-layer (opened) 99))
+  (state-row "layer-consented" (ime/ime-set-layer (consented) 2))
+  (state-row "layer-locked" (ime/ime-set-layer (locked-opened) 2))
+  (state-row "layer-clears-press" (ime/ime-set-layer (pressed-q) 1))
+  (state-row "pressed-q" (pressed-q))
+  (state-row "shifted" (shifted))
+  (state-row "num-state" (num-state)))
+
+;; Touch guards, press flows, taps in each layer, private fields and digests. A guard refusal
+;; changes only that guard, holding the rest of a pressing frame in place.
+(def- touch-rows () -> nil !io
+  (step-row "fence-time-99" (touch-key (opened) 11 5 0 1 99))
+  (step-row "fence-time-100" (touch-key (opened) 11 5 0 1 100))
+  (step-row "fence-time-101" (touch-key (opened) 11 5 0 1 101))
+  (step-row "fence-seq-9" (touch-key (opened) 9 5 0 1 101))
+  (step-row "fence-seq-10" (touch-key (opened) 10 5 0 1 101))
+  (step-row "fence-seq-11" (touch-key (opened) 11 5 0 1 103))
+  (step-row "contact--1" (touch-key (opened) 11 -1 0 1 101))
+  (step-row "contact-0" (touch-key (opened) 11 0 0 1 101))
+  (step-row "contact-1" (touch-key (opened) 11 1 0 1 101))
+  (step-row "contact-4294967294" (touch-key (opened) 11 4294967294 0 1 101))
+  (step-row "contact-4294967295" (touch-key (opened) 11 4294967295 0 1 101))
+  (step-row "contact-4294967296" (touch-key (opened) 11 4294967296 0 1 101))
+  (step-row "phase-0" (touch-key (opened) 11 5 0 0 101))
+  (step-row "phase-5" (touch-key (opened) 11 5 0 5 101))
+  (step-row "cancel-no-press" (touch-key (opened) 11 5 0 4 101))
+  (step-row "move-no-press" (touch-key (opened) 11 5 0 2 101))
+  (step-row "up-no-press" (touch-key (opened) 11 5 0 3 101))
+  (step-row "epoch-6" (ime/ime-step-touch (opened) (ev 11 5 5760 156288 1 101 6)))
+  (step-row "epoch-8" (ime/ime-step-touch (opened) (ev 11 5 5760 156288 1 101 8)))
+  (step-row "down-hidden" (touch-key (init-base) 11 5 0 1 101))
+  (step-row "down-consented" (touch-key (consented) 13 5 0 1 111))
+  (step-row "down-locked" (touch-key (locked-opened) 12 5 0 1 102))
+  (step-row "down-narrow" (touch-key (ime/ime-set-viewport (opened) 9 8) 11 5 0 1 101))
+  (step-row "down-gap" (touch (opened) 11 5 9856 156288 1 101))
+  (step-row "down-above" (touch (opened) 11 5 5760 1000 1 101))
+  (step-row "guarded-neither" (ime/ime-step-touch-guarded (opened) (ev 11 5 5760 156288 1 101 7) nil nil))
+  (step-row "guarded-locked" (ime/ime-step-touch-guarded (opened) (ev 11 5 5760 156288 1 101 7) t nil))
+  (step-row "guarded-consent" (ime/ime-step-touch-guarded (opened) (ev 11 5 5760 156288 1 101 7) nil t))
+  (step-row "guarded-both" (ime/ime-step-touch-guarded (opened) (ev 11 5 5760 156288 1 101 7) t t))
+  (step-row "move-same" (touch-key (pressed-q) 12 5 0 2 101))
+  (step-row "move-other-key" (touch-key (pressed-q) 12 5 1 2 110))
+  (step-row "up-other-key" (touch-key (pressed-q) 12 5 1 3 110))
+  (step-row "other-contact-up" (touch-key (pressed-q) 12 6 0 3 110))
+  (step-row "other-contact-down" (touch-key (pressed-q) 12 6 1 1 110))
+  (step-row "down-again" (touch-key (pressed-q) 12 5 1 1 110))
+  (step-row "cancel-other" (touch-key (pressed-q) 12 99 0 4 110))
+  (step-row "seq-repeat" (touch-key (pressed-q) 11 5 0 3 110))
+  (step-row "up-q" (touch-key (pressed-q) 12 5 0 3 121))
+  (step-row "tap-q" (tap-key (opened) 11 5 0 101))
+  (step-row "tap-space" (tap-key (opened) 11 5 29 101))
+  (step-row "tap-del" (tap-key (opened) 11 5 27 101))
+  (step-row "tap-ret" (tap-key (opened) 11 5 30 101))
+  (step-row "tap-hide" (tap-key (opened) 11 5 31 101))
+  (step-row "tap-shift" (tap-key (opened) 11 5 19 101))
+  (step-row "tap-num" (tap-key (opened) 11 5 28 101))
+  (step-row "shift-tap-a" (tap-key (shifted) 13 5 10 130))
+  (step-row "shift-tap-space" (tap-key (shifted) 13 5 29 130))
+  (step-row "shift-tap-del" (tap-key (shifted) 13 5 27 130))
+  (step-row "shift-tap-ret" (tap-key (shifted) 13 5 30 130))
+  (step-row "shift-tap-cap" (tap-key (shifted) 13 5 19 130))
+  (step-row "shift-tap-hide" (tap-key (shifted) 13 5 31 130))
+  (step-row "shift-tap-num" (tap-key (shifted) 13 5 28 130))
+  (step-row "num-tap-eq" (tap-key (num-state) 13 5 19 130))
+  (step-row "num-tap-1" (tap-key (num-state) 13 5 0 130))
+  (step-row "num-tap-quote" (tap-key (num-state) 13 5 25 130))
+  (step-row "num-tap-colon" (tap-key (num-state) 13 5 12 130))
+  (step-row "num-tap-abc" (tap-key (num-state) 13 5 28 130))
+  (step-row "num-tap-del" (tap-key (num-state) 13 5 27 130))
+  (step-row "private-tap-q" (tap-key (private-opened) 11 5 0 101))
+  (step-row "private-down-q" (touch-key (private-opened) 11 5 0 1 101))
+  (step-row "private-down-w" (touch-key (private-opened) 11 5 1 1 101))
+  (step-row "private-hide" (tap-key (private-opened) 11 5 31 101))
+  (sha-row "sha-init" (init-base))
+  (sha-row "sha-opened" (opened))
+  (sha-row "sha-private" (private-opened))
+  (sha-row "sha-private-q" (ime/imestep-state (touch-key (private-opened) 11 5 0 1 101)))
+  (sha-row "sha-private-w" (ime/imestep-state (touch-key (private-opened) 11 5 1 1 101)))
+  (sha-row "sha-shifted" (shifted))
+  (sha-row "sha-pressed" (pressed-q)))
+
+(def xa-cli-main () -> i64 !io
+  (layout-rows)
+  (lookup-rows)
+  (state-rows)
+  (touch-rows)
+  (print "complete")
+  0)
