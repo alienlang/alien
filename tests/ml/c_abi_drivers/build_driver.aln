@@ -105,12 +105,18 @@
              (cons (if (db/darwin?) (cat "-Wl,-U,_" nm) (cat "-Wl,--defsym=" nm "=0")) more))))))
 
 ;; Links the shared library out from an Alien-S file. The compiler cannot verify one that gives C names with capitals.
+;; On ELF hosts, keep explicitly linked libraries in DT_NEEDED even when the stand-in overrides only a subset of their
+;; symbols (Debian/Ubuntu GCC defaults to --as-needed, which would otherwise drop fallback libraries like mock_libcuda.so).
 (def- build-library! ((out str) (src str) (cc (list str)) (link (list str))) -> str (!fs-ro !exec)
-  (let ((obj (alien-object! src (cat out ".o")
-               (list "--allow-static-mut"
-                     (if (s/contains (read-file src) "(link-name ") "--allow-extern-c" "--verify-ir")))))
+  (let* ((obj (alien-object! src (cat out ".o")
+                (list "--allow-static-mut"
+                      (if (s/contains (read-file src) "(link-name ") "--allow-extern-c" "--verify-ir"))))
+         (keep-link (if (or (null link) (db/darwin?))
+                      link
+                      (append (list "-Wl,--no-as-needed") link (list "-Wl,--as-needed")))))
     (db/must-run! (cat "link " out)
-      (append cc (list "-shared" obj) link (signature-flags (s/split-lines (db/must-run! "nm" (list "nm" "-u" obj))))
+      (append cc (list "-shared" obj) keep-link
+              (signature-flags (s/split-lines (db/must-run! "nm" (list "nm" "-u" obj))))
               (list "-o" out)))))
 
 ;; Links the driver out, and with C flags writes OUT.facts.
