@@ -1,0 +1,96 @@
+;;; tests/ml/recsys/regressions/w99_pure_drivers/w99_bind_layout.aln
+;;; Extracts exact struct sizes, field offsets, and integer macros from a DWARF-4 debug image and -E -dM macro dump,
+;;; emitting Typed Alien-S module w99_layout.als with zero hardcoded C layout numbers.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers w99_bind_layout.aln <debug-image> <macros> <out.als>
+
+(import str :as s)
+(import dwarf_reader :as d)
+(import c_macros :as m)
+
+;; Fails with a clear diagnostic naming the missing DWARF symbol or macro.
+(def- need ((what str) (v (? int))) -> int
+  (if (null v) (error (cat "w99_bind_layout: missing " what)) v))
+
+;; Formats one zero-argument Typed Alien-S getter returning an i64 constant.
+(def- getter ((name str) (val int)) -> str
+  (cat "(def " name " () -> i64 (return " (str val) "))\n"))
+
+;; Emits size getters for each (fn-name . c-type) pair.
+(def- emit-sizes ((dw d/Dwarf) (pairs (list (pair str str)))) -> str
+  (if (null pairs) ""
+    (let* ((nm (car (car pairs))) (ty (cdr (car pairs)))
+           (sz (need (cat "sizeof(" ty ")") (d/size-of dw ty))))
+      (cat (getter nm sz) (emit-sizes dw (cdr pairs))))))
+
+;; Emits offset getters for each (fn-name type field . expected-bytes) row, failing if DWARF width differs.
+(def- emit-fields ((dw d/Dwarf) (rows (list any))) -> str
+  (if (null rows) ""
+    (let* ((r (car rows)) (nm (nth 0 r)) (ty (nth 1 r)) (fld (nth 2 r)) (want-sz (nth 3 r))
+           (fo (d/field-of dw ty fld))
+           (off (need (cat "offsetof(" ty "." fld ")") (if (null fo) nil (car fo))))
+           (sz (need (cat "sizeof(" ty "." fld ")") (if (null fo) nil (cdr fo))))
+           (_w (if (or (= want-sz 0) (= sz want-sz)) t
+                 (error (cat "w99_bind_layout: width mismatch for " ty "." fld ": got " (str sz) ", expected " (str want-sz))))))
+      (cat (getter nm off) (emit-fields dw (cdr rows))))))
+
+;; Emits constant getters for each (fn-name . c-name) pair via c_macros or DWARF enumerators.
+(def- emit-consts ((dw d/Dwarf) (ms (map str str)) (pairs (list (pair str str)))) -> str
+  (if (null pairs) ""
+    (let* ((nm (car (car pairs))) (cn (cdr (car pairs)))
+           (v (need (cat "const " cn) (m/macro-int ms (lambda ((n str)) -> (? int) (d/const-of dw n)) cn))))
+      (cat (getter nm v) (emit-consts dw ms (cdr pairs))))))
+
+;; Entrypoint: writes w99_layout.als for the given linked debug image and macro list.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((av (cdr (sys-argv)))
+         (dw (d/dwarf-new (d/load-image (nth 0 av))))
+         (ms (m/read-macros (s/split-lines (read-file (nth 1 av))) (map)))
+         (avx (if (s/contains (map-get-or ms "__AVX512F__" "") "1") 1 0))
+         (sizes (list (cons "w99_sz_rtstate" "RtState")
+                      (cons "w99_sz_rtslot" "RtSlot")
+                      (cons "w99_sz_rttbequantfwdctx" "RtTbeQuantFwdCtx")
+                      (cons "w99_sz_httable" "HtTable")
+                      (cons "w99_sz_rtplanop" "RtPlanOp")
+                      (cons "w99_sz_w6pspan" "W6pSpan")))
+         (fields (list (list "w99_off_rtstate_slots" "RtState" "slots" 0)
+                       (list "w99_off_rtslot_in_use" "RtSlot" "in_use" 1)
+                       (list "w99_off_rtslot_gen" "RtSlot" "gen" 8)
+                       (list "w99_off_rtslot_dtype" "RtSlot" "dtype" 4)
+                       (list "w99_off_rtslot_numel" "RtSlot" "numel" 8)
+                       (list "w99_off_rtslot_host_ptr" "RtSlot" "host_ptr" 8)
+                       (list "w99_off_rttbe_q_data" "RtTbeQuantFwdCtx" "q_data" 8)
+                       (list "w99_off_rttbe_q_params" "RtTbeQuantFwdCtx" "q_params" 8)
+                       (list "w99_off_rttbe_row_offs" "RtTbeQuantFwdCtx" "row_offs" 8)
+                       (list "w99_off_rttbe_indices" "RtTbeQuantFwdCtx" "indices" 8)
+                       (list "w99_off_rttbe_bag_offs" "RtTbeQuantFwdCtx" "bag_offs" 8)
+                       (list "w99_off_rttbe_out" "RtTbeQuantFwdCtx" "out" 8)
+                       (list "w99_off_rttbe_b" "RtTbeQuantFwdCtx" "B" 8)
+                       (list "w99_off_rttbe_t" "RtTbeQuantFwdCtx" "T" 8)
+                       (list "w99_off_rttbe_d" "RtTbeQuantFwdCtx" "D" 8)
+                       (list "w99_off_rttbe_q_stride" "RtTbeQuantFwdCtx" "q_stride" 8)
+                       (list "w99_off_rttbe_bits" "RtTbeQuantFwdCtx" "bits" 4)
+                       (list "w99_off_rttbe_mode" "RtTbeQuantFwdCtx" "mode" 4)
+                       (list "w99_off_httable_dim" "HtTable" "dim" 4)
+                       (list "w99_off_httable_bf16" "HtTable" "bf16" 1)
+                       (list "w99_off_httable_weight_bytes" "HtTable" "weight_bytes" 4)
+                       (list "w99_off_httable_stride" "HtTable" "stride" 4)
+                       (list "w99_off_rtplanop_cpu_fused" "RtPlanOp" "cpu_fused" 8)))
+         (consts (list (cons "w99_c_rt_max_slots" "RT_MAX_SLOTS")
+                       (cons "w99_c_dt_i64" "DT_I64")
+                       (cons "w99_c_dt_f32" "DT_F32")
+                       (cons "w99_c_dt_f64" "DT_F64")
+                       (cons "w99_c_dt_bf16" "DT_BF16")
+                       (cons "w99_c_dt_f16" "DT_F16")
+                       (cons "w99_c_dt_bool" "DT_BOOL")
+                       (cons "w99_c_rt_dist_q_int8" "RT_DIST_Q_INT8")
+                       (cons "w99_c_fe_invalid" "FE_INVALID")
+                       (cons "w99_c_fe_overflow" "FE_OVERFLOW")
+                       (cons "w99_c_fe_divbyzero" "FE_DIVBYZERO")
+                       (cons "w99_c_fe_all_except" "FE_ALL_EXCEPT")))
+         (src (cat ";;; Generated by w99_bind_layout.aln from DWARF-4 debug info and preprocessor macros.\n"
+                   (getter "w99_c_has_avx512" avx)
+                   (emit-sizes dw sizes)
+                   (emit-fields dw fields)
+                   (emit-consts dw ms consts))))
+    (write-file (nth 2 av) src)
+    0))

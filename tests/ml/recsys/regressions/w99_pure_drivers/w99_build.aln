@@ -1,0 +1,395 @@
+;;; tests/ml/recsys/regressions/w99_pure_drivers/w99_build.aln
+;;; Builds and runs one BP-Bug RecSys regression driver with zero embedded C:
+;;;   1. Compiles ext/ml/alien_ml_rt.c as-is for each variant (gcc native, gcc scalar, clang native, ASan+UBSan,
+;;;      ASan+UBSan native), keeping static functions callable under global w50_<fn> aliases.
+;;;   2. Extracts struct sizes, field offsets, and integer macros via dwarf_reader.aln + c_macros.aln (w99_bind_layout.aln).
+;;;   3. Compiles w99_layout.als and the checked-in bp<N>_shim.als with --verify-ir, plus the Pure-Alien driver .aln.
+;;;   4. Links each variant and runs it, then runs the scalar build under Valgrind Memcheck when valgrind is available:
+;;;      any memory error fails, and so does a definite leak of shim code.
+;;;
+;;; Compilers: gcc and clang (or cc when neither exists) from PATH only. CC, split like a shell command, replaces the one
+;;; of its kind (CC="gcc -pipe"). ALIEN_ML_SAN_CC overrides the sanitizer probe. No C11 compiler is a failure, not a skip.
+;;;
+;;; Usage:
+;;;   alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers \
+;;;     tests/ml/recsys/regressions/w99_pure_drivers/w99_build.aln <bug> <marker> <fns-csv> <allows-csv>
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import ml.cabi_harness :as cabi)
+(import valgrind_support :as vgs)
+
+;; Reports a failing invariant and aborts.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "w99_build: " label))))
+
+;; Runs argv and returns stdout, aborting on any non-zero exit code.
+(def- must-run! ((what str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-timeout 900 nil argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat "w99_build: " what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; Returns the path of a program on PATH, or "" if absent.
+(def- tool ((name str)) -> str (!fs-ro !exec)
+  (let ((p (sh/which name))) (if (stringp p) (str p) "")))
+
+;; Derives the Alien compile target from uname -sm.
+(def- host-target! () -> str (!io !exec)
+  (let ((u (s/trim (must-run! "uname -sm" (list "uname" "-sm")))))
+    (cond
+      ((equal u "Linux x86_64") "x86-64-linux")
+      ((equal u "Linux aarch64") "aarch64-linux")
+      ((equal u "Darwin arm64") "aarch64-apple-darwin")
+      (t (error (cat "w99_build: unsupported host target: " u))))))
+
+;; First line that compiler command cc prints for --version, or "" when it fails.
+(def- cc-version ((cc (list str))) -> str !exec
+  (let ((r (sh/exec-timeout 60 nil (append cc (list "--version")) "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (at r 1)) 0)) (car (s/split-lines (at r 1))) "")))
+
+;; True when compiler command cc reports clang in --version.
+(def- clang-p ((cc (list str))) -> bool !exec
+  (s/contains (cc-version cc) "clang"))
+
+;; Failure text of a host without a C compiler.
+(def- need-cc () -> str "a C11 compiler (gcc or clang) is required")
+
+;; True when path is name inside one of dirs.
+(def- in-dirs-p ((path str) (name str) (dirs (list str))) -> bool
+  (cond ((null dirs) nil)
+        ((and (fx> (len (car dirs)) 0) (equal path (sh/path-join (car dirs) name))) t)
+        (t (in-dirs-p path name (cdr dirs)))))
+
+;; Compiler command of a bare name found on PATH, or nil. resolve-exe-path also tries the system directories, so a hit
+;; outside PATH is dropped: a PATH without a compiler means a host without one.
+(def- path-cc ((name str)) -> (list str) (!fs-ro !exec !try)
+  (let ((hit (cabi/resolve-exe-path name))
+        (path (sh/getenv "PATH")))
+    (if (and (stringp hit) (stringp path) (in-dirs-p (str hit) name (s/split-str (str path) ":"))) (list (str hit)) nil)))
+
+;; Compiler command given in CC, or nil when CC is unset. A malformed or missing one is an error.
+(def- configured-cc () -> (list str) (!fs-ro !exec !try)
+  (if (stringp (sh/getenv "CC"))
+    (match (cabi/resolve-cc-cmd "")
+      ((cabi/CcOk argv) argv)
+      ((cabi/CcMissing reason) (error (cat "w99_build: " (need-cc) ": " reason)))
+      ((cabi/CcErr msg) (error (cat "w99_build: " msg))))
+    nil))
+
+;; The compiler commands of the gcc and clang builds; nil when absent.
+(struct Compilers (gcc (list str)) (clang (list str)))
+
+;; Finds both compilers: CC takes the place of its kind, and cc is used when there is neither gcc nor clang.
+(def- host-compilers () -> Compilers (!fs-ro !exec !try)
+  (let* ((cc (configured-cc))
+         (cc-clang (and (not (null cc)) (clang-p cc)))
+         (gcc (if (or (null cc) cc-clang) (path-cc "gcc") cc))
+         (clang (if cc-clang cc (path-cc "clang")))
+         (other (if (and (null gcc) (null clang)) (path-cc "cc") nil)))
+    (cond ((null other) (make-Compilers gcc clang))
+          ((clang-p other) (make-Compilers nil other))
+          (t (make-Compilers other nil)))))
+
+;; Prints the command and version of one compiler.
+(def- show-cc ((what str) (cc (list str))) -> any (!io !exec)
+  (print (if (null cc) (cat "[INFO] " what ": not found")
+           (cat "[INFO] " what ": " (string-join cc " ") " -- " (cc-version cc)))))
+
+;; Flags keeping static functions callable under the C ABI without losing -O3 AVX-512 codegen.
+(def- keep-flags ((cc (list str))) -> (list str) !exec
+  (if (clang-p cc)
+    (list "-fno-inline" "-fno-inline-functions")
+    (list "-fno-inline" "-fno-ipa-sra" "-fno-ipa-cp" "-fno-ipa-icf"
+          "-fkeep-static-functions" "-fkeep-inline-functions"
+          "-fno-ipa-reference-addressable" "-fno-var-tracking"
+          "-Wno-error=nonnull" "-Wno-error=maybe-uninitialized")))
+
+;; Base strict C11 flags shared by every variant compilation.
+(def- strict-flags () -> (list str)
+  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+        "-Wno-unused-function" "-I." "-Iext/ml" "-Dmain=rt_daemon_main"
+        "-gdwarf-4" "-ffunction-sections" "-fdata-sections"))
+
+;; Sanitizer build flags.
+(def- san-flags () -> (list str)
+  (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
+
+;; Splits a comma-separated string, dropping empty items.
+(def- split-csv ((txt str)) -> (list str)
+  (if (equal txt "") nil (filter-nonempty (s/split-char txt 44))))
+
+;; Removes empty strings from xs.
+(def- filter-nonempty ((xs (list str))) -> (list str)
+  (cond ((null xs) nil)
+        ((equal (car xs) "") (filter-nonempty (cdr xs)))
+        (t (cons (car xs) (filter-nonempty (cdr xs))))))
+
+;; Builds --allow-extern-leaf <item> flag pairs from items.
+(def- allow-args ((items (list str))) -> (list str)
+  (if (null items) nil
+    (cons "--allow-extern-leaf" (cons (car items) (allow-args (cdr items))))))
+
+;; Separates compiler -D/-I flags from object paths in w2-leaf-flags output.
+(def- split-w2f ((words (list str)) (want-opt bool)) -> (list str)
+  (if (null words) nil
+    (let ((rest (split-w2f (cdr words) want-opt)))
+      (if (eq (s/starts-with (car words) "-") want-opt) (cons (car words) rest) rest))))
+
+;; Generates assembler alias directives exposing each static function as w50_<fn>.
+(def- aliases ((fns (list str)) (pre str)) -> str
+  (if (null fns) ""
+    (cat "\t.globl " pre "w50_" (car fns) "\n\t.set " pre "w50_" (car fns) ", " pre (car fns) "\n"
+         (aliases (cdr fns) pre))))
+
+;; Prints every line of out with prefix pfx.
+(def- relay ((pfx str) (out str)) -> bool !io
+  (relay-lines pfx (s/split-lines out)))
+
+;; Helper printing lines with pfx.
+(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
+  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; One driver build variant descriptor.
+(struct Variant (id str) (label str) (cc (list str)) (opt (list str)) (san bool))
+
+;; Label of compiler command cc: its program name and own flags, or dflt when absent.
+(def- cc-label ((cc (list str)) (dflt str)) -> str
+  (if (null cc) dflt (string-join (cons (sh/basename (car cc)) (cdr cc)) " ")))
+
+;; Lists the five standard build variants (native, scalar, clang, ASan+UBSan portable and native).
+(def- variants ((gcc (list str)) (clang (list str)) (san (list str))) -> (list Variant)
+  (list (make-Variant "native" (cat (cc-label gcc "gcc") " -O3 -march=native") gcc (list "-O3" "-march=native") nil)
+        (make-Variant "scalar" (cat (cc-label gcc "gcc") " -O3 scalar") gcc (list "-O3" "-mno-avx512f" "-mno-avx2") nil)
+        (make-Variant "clang" (cat (cc-label clang "clang") " -O3 -march=native") clang (list "-O3" "-march=native") nil)
+        (make-Variant "san" "ASan+UBSan" san (san-flags) t)
+        (make-Variant "san_native" "ASan+UBSan -march=native" san (append (san-flags) (list "-march=native")) t)))
+
+;; Returns -Wl,--defsym=<sym>=0 linker flags for every undefined xa_leafsig_* symbol in nm -u output.
+(def- leafsig-flags ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let* ((ln (car lines))
+           (k (string-find ln "xa_leafsig_" 0))
+           (rest (leafsig-flags (cdr lines))))
+      (if (fx< k 0) rest
+        (cons (cat "-Wl,--defsym=" (s/trim (sub ln k (len ln))) "=0") rest)))))
+
+;; Builds one compile-to-asm job for sh/run-parallel.
+(def- asm-job ((v Variant) (tmp str) (w2-opts (list str))) -> any (!io !fs !exec)
+  (let* ((dir (sh/path-join tmp (Variant-id v)))
+         (_mk (sh/mkdir-p dir))
+         (cc (Variant-cc v))
+         (asm (sh/path-join dir "rt.s"))
+         (cflags (append (strict-flags) (append w2-opts (Variant-opt v))))
+         (sflags (append (list "-S") (append (keep-flags cc) (append cflags (list "ext/ml/alien_ml_rt.c" "-o" asm))))))
+    (vec (Variant-label v) (append cc sflags) nil nil 1800)))
+
+;; Collects asm compile jobs for variants that have a compiler.
+(def- asm-jobs ((vs (list Variant)) (tmp str) (w2-opts (list str))) -> (list any) (!io !fs !exec)
+  (cond ((null vs) nil)
+        ((null (Variant-cc (car vs))) (asm-jobs (cdr vs) tmp w2-opts))
+        (t (cons (asm-job (car vs) tmp w2-opts) (asm-jobs (cdr vs) tmp w2-opts)))))
+
+;; Prints the output of every failed asm job and returns their number added to bad.
+(def- failed-jobs ((rs (list any)) (bad i64)) -> i64 !io
+  (if (null rs) bad
+    (let* ((r (car rs)) (rc (at r 1)))
+      (if (fx= rc 0) (failed-jobs (cdr rs) bad)
+        (progn (print (cat "[FAIL] build " (str (at r 0)) " (rc " (str rc) ")"))
+               (relay "  " (str (at r 3)))
+               (failed-jobs (cdr rs) (fx+ bad 1)))))))
+
+;; Assembles rt.s (already built in parallel), generates & compiles w99_layout.als, compiles bp<bug>_shim.als,
+;; and links with drv-obj and leaf objects. Returns executable path or "" if skipped.
+(def- build-variant! ((v Variant) (tmp str) (al str) (ar str) (tgt str) (bug str) (drv-obj str)
+                      (w2-opts (list str)) (w2-objs (list str)) (fns (list str)) (allows (list str)))
+    -> str (!io !fs !fs-ro !exec !try)
+  (if (null (Variant-cc v))
+    (progn (print (cat "[SKIP] driver " (Variant-label v) ": compiler not found")) "")
+    (let* ((dir (sh/path-join tmp (Variant-id v)))
+           (cc (Variant-cc v))
+           (asm (sh/path-join dir "rt.s"))
+           (named (sh/path-join dir "rt.named.s"))
+           (rt-o (sh/path-join dir "rt.o"))
+           (img (sh/path-join dir "rt.linked"))
+           (macros (sh/path-join dir "rt.macros"))
+           (lay-als (sh/path-join dir "w99_layout.als"))
+           (lay-o (sh/path-join dir "w99_layout.o"))
+           (shim-als (cat "tests/ml/recsys/regressions/w99_pure_drivers/bp" bug "_shim.als"))
+           (shim-o (sh/path-join dir (cat "bp" bug "_shim.o")))
+           (exe (sh/path-join dir (cat "bp" bug "_" (Variant-id v))))
+           (mac (s/contains tgt "darwin"))
+           (cflags (append (strict-flags) (append w2-opts (Variant-opt v))))
+           (_a (write-file named (cat "\t.include \"" asm "\"\n" (aliases fns (if mac "_" "")))))
+           (_o (must-run! (cat (Variant-id v) " assemble rt.named.s") (append cc (list "-c" named "-o" rt-o))))
+           (dbg (if mac rt-o
+                  (progn
+                    (must-run! (cat (Variant-id v) " link debug image")
+                      (append cc (append (list rt-o) (append w2-objs (list "-nostdlib" "-Wl,--unresolved-symbols=ignore-all" "-o" img)))))
+                    img)))
+           (_m (must-run! (cat (Variant-id v) " dump macros")
+                 (append cc (append (list "-E" "-dM" "-include" "fenv.h")
+                                    (append cflags (list "ext/ml/alien_ml_rt.c" "-o" macros))))))
+           (_l (must-run! (cat (Variant-id v) " bind layout")
+                 (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers"
+                       "tests/ml/recsys/regressions/w99_pure_drivers/w99_bind_layout.aln" dbg macros lay-als)))
+           (_lo (must-run! (cat (Variant-id v) " compile w99_layout.als")
+                  (list al "--target" tgt "-O2" "--verify-ir" "--file" lay-als "--out-obj" lay-o)))
+           (_so (must-run! (cat (Variant-id v) " compile bp" bug "_shim.als")
+                  (append (list al "--target" tgt "--allow-fp-simd" "-O2" "--verify-ir")
+                          (append (allow-args allows) (list "--file" shim-als "--out-obj" shim-o)))))
+           (sig-flags (leafsig-flags (s/split-lines (must-run! (cat (Variant-id v) " nm shim") (list "nm" "-u" shim-o)))))
+           (gc (if mac "-Wl,-dead_strip" "-Wl,--gc-sections"))
+           (lflags (append (if (Variant-san v) (san-flags) nil) sig-flags))
+           (_lnk (must-run! (cat (Variant-id v) " link driver")
+                   (append cc (append lflags
+                           (append (list drv-obj shim-o lay-o rt-o)
+                                   (append w2-objs (list gc "-o" exe "-pthread" "-ldl" "-lm"))))))))
+      (print (cat "[PASS] build " (Variant-label v)))
+      exe)))
+
+;; Number of driver builds that ran and number of failed runs.
+(struct Tally (ran i64) (bad i64))
+
+;; Adds one run to tl.
+(def- count-run ((tl Tally) (good bool)) -> Tally
+  (make-Tally (fx+ (Tally-ran tl) 1) (if good (Tally-bad tl) (fx+ (Tally-bad tl) 1))))
+
+;; Runs one built driver executable, checking rc=0, no [FAIL], and marker. A skipped build does not count as a run.
+(def- run-variant! ((v Variant) (exe str) (marker str) (tl Tally)) -> Tally (!io !fs-ro !exec)
+  (if (equal exe "")
+    tl
+    (let* ((env (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")
+                      (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1")))
+           (r (sh/exec-timeout 900 env (list exe) ""))
+           (out (at r 1))
+           (good (and (fx= (at r 0) 0) (not (s/contains out "[FAIL]")) (s/contains out marker))))
+      (relay "  " out)
+      (if good nil (relay "  [stderr] " (at r 2)))
+      (print (cat (if good "[PASS] driver " "[FAIL] driver ") (Variant-label v) " (rc " (str (at r 0)) ")"))
+      (count-run tl good))))
+
+;; Names of the functions that object file obj defines, from nm output lines "<addr> T|t <name>".
+(def- defined-fns ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let ((ws (s/split-ws (car lines)))
+          (rest (defined-fns (cdr lines))))
+      (if (and (fx= (len ws) 3) (or (equal (nth 1 ws) "T") (equal (nth 1 ws) "t"))) (cons (nth 2 ws) rest) rest))))
+
+;; Function name of a Valgrind stack line "==pid==    by 0xADDR: name (where)", or "" for any other line.
+(def- frame-fn ((ln str)) -> str
+  (let* ((a (string-find ln " 0x" 0))
+         (b (if (fx< a 0) -1 (string-find ln ": " a)))
+         (e (if (fx< b 0) -1 (string-find ln " (" b))))
+    (if (fx< e 0) "" (sub ln (fx+ b 2) e))))
+
+;; Splits Memcheck output into one list of lines (header, then stack) per definite leak, dropping everything else.
+(def- leak-records ((lines (list str)) (cur (list str)) (acc (list (list str)))) -> (list (list str))
+  (let ((done (if (null cur) acc (cons (reverse cur) acc))))
+    (cond ((null lines) (reverse done))
+          ((s/contains (car lines) "definitely lost in loss record") (leak-records (cdr lines) (list (car lines)) done))
+          ((or (null cur) (equal (frame-fn (car lines)) "")) (leak-records (cdr lines) nil done))
+          (t (leak-records (cdr lines) (cons (car lines) cur) acc)))))
+
+;; True when a stack line of rec is in one of fns.
+(def- calls-p ((rec (list str)) (fns (list str))) -> bool
+  (cond ((null rec) nil)
+        ((not (null (member (frame-fn (car rec)) fns))) t)
+        (t (calls-p (cdr rec) fns))))
+
+;; Definite leaks with a shim function on the allocation stack. The runtime keeps its HSTU workspace on RtState, and the
+;; bp10 shim, like the C shim before it, frees the state without that workspace, so rt_hstu_scratch_acquire is exempt.
+(def- shim-leaks ((recs (list (list str))) (fns (list str))) -> (list (list str))
+  (cond ((null recs) nil)
+        ((and (calls-p (car recs) fns) (not (calls-p (car recs) (list "rt_hstu_scratch_acquire"))))
+         (cons (car recs) (shim-leaks (cdr recs) fns)))
+        (t (shim-leaks (cdr recs) fns))))
+
+;; Runs exe under Valgrind Memcheck with a full leak check. Fails on a memory error, a failed driver, or a definite leak
+;; that shim-leaks keeps. The other leaks, such as the 4-byte cells that the drivers keep until _exit, are only counted.
+(def- run-memcheck! ((tmp str) (exe str) (shim-o str) (marker str) (tl Tally)) -> Tally (!io !fs-ro !exec)
+  (let ((vg (tool "valgrind")))
+    (cond
+      ((equal exe "") (print "[SKIP] Valgrind Memcheck: no scalar build") tl)
+      ((equal vg "") (print "[SKIP] Valgrind Memcheck: valgrind not found") tl)
+      (t (let* ((env (list (cons "DEBUGINFOD_URLS" "")))
+                (argv (vgs/valgrind-argv vg tmp
+                        (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=definite"
+                              "--errors-for-leak-kinds=none" "--num-callers=40" exe)))
+                (r (sh/exec-timeout 900 env argv ""))
+                (out (at r 1))
+                (clean (and (fx= (at r 0) 0) (not (s/contains out "[FAIL]")) (s/contains out marker)))
+                (fns (defined-fns (s/split-lines (must-run! "nm shim" (list "nm" shim-o)))))
+                (recs (leak-records (s/split-lines (at r 2)) nil nil))
+                (own (shim-leaks recs fns)))
+           (check "nm lists no shim functions" (not (null fns)))
+           (if clean
+             (print "[PASS] Valgrind Memcheck: 0 errors")
+             (progn (relay "  [vg-out] " out) (relay "  [vg-err] " (at r 2))
+                    (print (cat "[FAIL] Valgrind Memcheck (rc " (str (at r 0)) ")"))))
+           (cond
+             ((not (null own))
+              (relay-lines "  [vg-leak] " (apply append own))
+              (print (cat "[FAIL] Valgrind leak check: " (str (len own)) " definite leak(s) from shim code")))
+             (clean
+              (print (cat "[PASS] Valgrind leak check: 0 definite leaks from shim code (" (str (len recs))
+                          " from the driver fixture or the runtime workspace)")))
+             (t (print "[INFO] Valgrind leak check: not judged, because the Memcheck run failed")))
+           (make-Tally (Tally-ran tl) (if (and clean (null own)) (Tally-bad tl) (fx+ (Tally-bad tl) 1))))))))
+
+;; Assembles and runs all variants, then runs Valgrind Memcheck on the scalar build (Valgrind 3.22 lacks AVX-512).
+(def- run-all! ((vs (list Variant)) (tmp str) (al str) (ar str) (tgt str) (bug str) (drv-obj str)
+                (w2-opts (list str)) (w2-objs (list str)) (fns (list str)) (allows (list str))
+                (marker str) (vg-exe str) (tl Tally)) -> Tally (!io !fs !fs-ro !exec !try)
+  (if (null vs)
+    (run-memcheck! tmp vg-exe (sh/path-join tmp (cat "scalar/bp" bug "_shim.o")) marker tl)
+    (let* ((v (car vs))
+           (exe (build-variant! v tmp al ar tgt bug drv-obj w2-opts w2-objs fns allows))
+           (tl2 (run-variant! v exe marker tl))
+           (nxt (if (and (equal (Variant-id v) "scalar") (not (equal exe ""))) exe vg-exe)))
+      (run-all! (cdr vs) tmp al ar tgt bug drv-obj w2-opts w2-objs fns allows marker nxt tl2))))
+
+;; Compiles the Pure-Alien driver once and alien_ml_rt.c in parallel, then runs every variant and Memcheck in tmp.
+;; Raises on a failed build or run, and when no build ran at all.
+(def- run-suite! ((ccs Compilers) (tmp str) (al str) (ar str) (tgt str) (bug str) (drv str) (marker str)
+                  (fns (list str)) (allows (list str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((drv-o (sh/path-join tmp (cat "m13_bp_bug" bug "_driver.o")))
+         (_d (must-run! (cat "compile " drv)
+               (list al "--target" tgt "-O2" "--verify-ir" "--lib-dir" "lib" "--file" drv "--out-obj" drv-o)))
+         (san0 (rb/san-cc-for (san-flags) tmp))
+         (san (if (equal san0 "") nil (list san0)))
+         (_v (progn (show-cc "gcc" (Compilers-gcc ccs)) (show-cc "clang" (Compilers-clang ccs)) (show-cc "ASan+UBSan" san)))
+         (w2f (rb/w2-leaf-flags "." tmp))
+         (w2-opts (split-w2f w2f t))
+         (vs (variants (Compilers-gcc ccs) (Compilers-clang ccs) san))
+         (jobs (asm-jobs vs tmp w2-opts))
+         (_j (check (need-cc) (not (null jobs))))
+         (nf (failed-jobs (sh/run-parallel 5 jobs) 0))
+         (_f (check (cat (str nf) " driver build(s) failed") (fx= nf 0)))
+         (tl (run-all! vs tmp al ar tgt bug drv-o w2-opts (split-w2f w2f nil) fns allows marker "" (make-Tally 0 0))))
+    (print (cat "[SUMMARY] driver builds run=" (str (Tally-ran tl)) " failed=" (str (Tally-bad tl))))
+    (check (need-cc) (fx> (Tally-ran tl) 0))
+    (check (cat (str (Tally-bad tl)) " driver build(s) reported failures") (fx= (Tally-bad tl) 0))))
+
+;; Entrypoint: checks the tools and compilers, then runs the suite in a scratch directory, which stays after a failure
+;; and is named in the error.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((av (cdr (sys-argv)))
+         (bug (nth 0 av))
+         (marker (nth 1 av))
+         (fns (split-csv (nth 2 av)))
+         (allows (split-csv (nth 3 av)))
+         (drv (cat "tests/ml/fixtures/m13_bp_bug" bug "_driver.aln"))
+         (_r (check (cat drv " not found") (sh/file-p drv)))
+         (al (if (sh/exec-p "build/alien") "build/alien" (tool "alien")))
+         (ar (if (sh/exec-p "build/alien-run") "build/alien-run" (tool "alien-run")))
+         (_a (check "alien / alien-run not found" (and (fx> (len al) 0) (fx> (len ar) 0))))
+         (ccs (host-compilers))
+         (_c (check (need-cc) (or (not (null (Compilers-gcc ccs))) (not (null (Compilers-clang ccs))))))
+         (tgt (host-target!))
+         (tmp (sh/mktemp-dir (cat "alien-m13-bp" bug)))
+         (r (xa-try (lambda () -> bool (run-suite! ccs tmp al ar tgt bug drv marker fns allows)))))
+    (if (eq (at r 0) 'ok) nil (error (cat (str (at r 1)) "; artifacts kept in " tmp)))
+    (sh/rm-rf tmp)
+    (print (cat "[PASS] m13_bp_bug" bug "_recsys_test"))
+    0))
