@@ -264,6 +264,23 @@
       (t-close fd)
       (check! ok? "modify test SHM peer"))))
 
+;; Accept exactly the bytes of the documented alphabet, tried one by one after the prefix.
+(def- shm-name-byte-cases! ((b i64)) -> i64
+  (if (fx= b 256)
+    0
+    (let ((c (bytes-byte b)))
+      (check! (eq (shm/shm-name-valid? (cat "/alien_ml_" c))
+                  (s/contains "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" c))
+              (cat "SHM name byte " (str b)))
+      (shm-name-byte-cases! (fx+ b 1)))))
+
+;; Names hold 11 to 255 bytes: the prefix and at least one byte of the alphabet.
+(def- shm-name-boundary! () -> i64 (!ffi !dyn)
+  (check! (shm/shm-name-valid? (cat "/alien_ml_" (s/repeat "a" 245))) "255-byte SHM name")
+  (check! (not (shm/shm-name-valid? (cat "/alien_ml_" (s/repeat "a" 246)))) "256-byte SHM name rejected")
+  (check! (not (shm/shm-name-valid? "/alien_ml_")) "empty SHM suffix rejected")
+  (shm-name-byte-cases! 0))
+
 ;; Round-trip through independently attached sessions and test close vs unlink semantics.
 (def- shm-cases! ((reg rt/VerbRegistry) (src rt/RtState) (dst rt/RtState) (name str)) -> bool (!ffi !dyn)
   (err! (rt/verb-dispatch reg src "SHM_CREATE" (list "/alien_ml_bad/name" "64")) "ERR_INVALID_ARG" "reject SHM slash")
@@ -272,6 +289,7 @@
   (err! (rt/verb-dispatch reg src "SHM_ATTACH" (list "/alien_ml_Z[")) "ERR_INVALID_ARG" "reject SHM '[' after Z")
   (err! (rt/verb-dispatch reg src "SHM_ATTACH" (list "/alien_ml_z{")) "ERR_INVALID_ARG" "reject SHM '{' after z")
   (err! (rt/verb-dispatch reg src "SHM_ATTACH" (list "/alien_ml_9:")) "ERR_INVALID_ARG" "reject SHM ':' after 9")
+  (shm-name-boundary!)
   (err! (rt/verb-dispatch reg src "SHM_CREATE" (list name "1073741825")) "ERR_INVALID_ARG" "SHM capacity limit")
   (let* ((data (pattern 16 0 (u8-vec-make 16 0))) (dims (list 2 2)) (dt (rt/DT-F32))
          (slot (value! (rt/rt-tensor-alloc-from-bytes! src dt dims data) "shared tensor source"))

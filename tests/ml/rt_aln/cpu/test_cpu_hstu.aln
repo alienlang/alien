@@ -286,6 +286,15 @@
                           (with-off (with-flags base rab-h 2 1 1 3 1) off32))
                     0 0.0)))
 
+;; The largest finite double is a finite attention scale and must be accepted.
+(def- test-max-finite-alpha ((ctx Ctx)) -> i64 (!ffi !dyn)
+  (let* ((ones (make-f32 ctx (list 4 1 1) (list 1.0 1.0 1.0 1.0)))
+         (off (make-idx ctx (rt/DT-I64) (list 2) (list 0 4)))
+         (big (make-case ones ones ones off -1 1 4 1 1 4 0 1.7976931348623157e308 2 1 0 0))
+         (r (call-raw ctx "HSTU_FWD" (fwd-args big))))
+    (check (eq (car r) 'ok) "max-finite attention alpha")
+    0))
+
 ;; Hand-computed masks. Q, K, and alpha make every score exactly one, so each
 ;; output is silu(1) times a plain sum of the values its query may read.
 (def- test-mask-sums ((ctx Ctx)) -> i64 (!ffi !dyn)
@@ -878,6 +887,7 @@
     (check (not (near (bits->f64 9221120237041090560) 1.0 0.001)) "NaN never passes near")
     (check (not (near 1.0 (bits->f64 9221120237041090560) 0.001)) "NaN never passes near (rhs)")
     (test-mask-sums ctx)
+    (test-max-finite-alpha ctx)
     (test-empty ctx)
     (test-bf16 ctx)
     (test-silu-edges ctx)
