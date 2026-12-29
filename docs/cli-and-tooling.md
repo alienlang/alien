@@ -808,13 +808,13 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - `make verify-crypto-mutants` runs 206 live semantic-mutation controls across all 14 crypto extracted outputs in disposable snapshots (reconciling all 193 registered roots and 1,670 production exports across 23 source files against [`crypto_coverage_manifest.txt`](../bench/verify/crypto/crypto_coverage_manifest.txt)). Each must trigger extraction drift, an attributed proof error in the target theorem or verified bridge dependency, and a kernel-checked counterexample bound to the frozen target statement. The runner also accepts `--require-lean` (it never skips when Lean is missing), `--jobs N` (same as `VERIFY_JOBS=N`, clamped to 1..4) and `--lean PATH`. `--coverage-only`, given alone, only reconciles that manifest (about 3 s, no Lean); `make check-test-hygiene` runs it. An unusable `--lean` or `LEAN_BIN` fails with exit 1 instead of falling back to another Lean.
   - `verify-crypto-lean` (`bench/verify/crypto/*.lean`, 34 crypto files + 2 shared preludes = 36 files with provenance and live mutation checks); `verify-crypto` adds MIR CT-taint audits, the [crypto footgun audit](../tests/crypto/crypto_footgun_audit.aln), strict pure-crypto import checks, and a Web Live binary-size budget.
   - `verify-wave6` checks the AlienWeb + AlienMVC security models in [`bench/verify/web/AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean) (`W6-M1..W6-M7`, fail-closed headline manifest). All run automatically under `make verify`.
-  - `make verify-pgwire-checked PGWIRE_MUTANT_JOBS=2` checks [PostgreSQL v3.0 framing](../lib/checked_mods/pgwire_checked.aln).
+  - `make verify-pgwire-checked PGWIRE_MUTANT_JOBS=4` checks [PostgreSQL v3.0 framing](../lib/checked_mods/pgwire_checked.aln).
     It compares 80 typed roots against fresh extraction, audits Lean 4.36.0 proofs, runs 500,000
     structured cases and 10,000 raw inputs, then checks 188 production mutations
     against runtime assertions and all 73 public [companion theorems](../bench/verify/pgwire_checked/PgwireCheckedProof.lean).
     Run `./build/alien-run --lib-dir lib tests/run_pkg_test.aln pgwire_checked` for native,
     AArch64 and Wasm32 conformance. See [policy and scope](verification-and-security.md).
-  - `make verify-mqtt-checked MQTT_MUTANT_JOBS=2` checks the [MQTT 3.1.1 and 5.0 codec](../lib/checked_net_mods/mqtt_checked.aln)
+  - `make verify-mqtt-checked MQTT_MUTANT_JOBS=4` checks the [MQTT 3.1.1 and 5.0 codec](../lib/checked_net_mods/mqtt_checked.aln)
     at `-O1` and `-O2`, including steady-state allocation, then checks typed extraction, Lean 4.36.0
     contracts, 153 runtime and theorem mutations, 500,000 property cases and 10,000 raw inputs.
     Run `./build/alien-run --lib-dir lib tests/run_pkg_test.aln mqtt_checked` for the shorter
@@ -826,18 +826,18 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     The [mutation gate](../bench/verify/parquet_checked/test-parquet-mutants.aln) requires direct
     failures for 100 production edits across all 94 public companion theorems, rejects resource
     failures, and runs 500,000 property cases, 2,400 guard cases and 10,000 raw inputs. Use
-    `make verify-parquet-checked PARQUET_MUTANT_JOBS=2` for the bounded two-worker run.
+    `make verify-parquet-checked PARQUET_MUTANT_JOBS=4` for the bounded four-worker run.
   - `verify-ebml-checked` checks EBML v1 and Matroska/WebM framing and the single-track encoder (checked codec #48).
     It verifies byte-identical typed extraction of 76 roots, checks the [Init-only proofs](../bench/verify/ebml_checked/)
     with Lean 4.36.0, runs 100 production mutants and 520,000 fuzz cases, and tests bidirectional VP9 and Opus
     interoperability when `ffmpeg` and `ffprobe` are available.
-  - `make verify-resp-checked RESP_MUTANT_JOBS=2` verifies the [Redis and Valkey codec](../lib/checked_net_mods/resp_checked.aln)
+  - `make verify-resp-checked RESP_MUTANT_JOBS=4` verifies the [Redis and Valkey codec](../lib/checked_net_mods/resp_checked.aln)
     against 64 typed extraction roots, 53 public Lean 4.36.0 theorems, 500,000 generated pipelines,
     10,000 raw inputs and 305 runtime and theorem mutations that pin all 43 companion theorems. Each mutant
     must also prove the negation of its pinned statement. Run `./build/alien-run --lib-dir lib tests/run_pkg_test.aln resp_checked`
     for [native and cross-target fixtures](../tests/stdlib/checked/resp_checked_test.aln) without Lean.
   - `make verify-arrow-ipc-checked ARROW_IPC_MUTANT_JOBS=2` verifies [checked codec 53](../lib/checked_mods/arrow_ipc_checked.aln): Arrow IPC streams, files, tensors and the minimal UInt8 stream encoder. Lean 4.36.0 checks 146 typed roots across two files (73 public / 177 total theorems). The [mutant gate](../bench/verify/arrow_ipc_checked/test-arrow-ipc-mutants.aln) requires direct failures for 122 production mutations across all 40 public companion theorems, 22 matching runtime kills, 500,000 property iterations, 10,000 raw inputs and seeded PyArrow cases. See [Verification & Security](verification-and-security.md#complete-lean-4-verification-inventory) for the `-1..-12` error map, dictionary limits and proof scope.
-  - `make verify-mysql-checked MYSQL_MUTANT_JOBS=1` verifies the [MySQL and MariaDB codec](../lib/checked_mods/mysql_checked.aln)
+  - `make verify-mysql-checked MYSQL_MUTANT_JOBS=4` verifies the [MySQL and MariaDB codec](../lib/checked_mods/mysql_checked.aln)
     against 83 typed extraction roots, 61 companion Lean 4.36.0 theorems, 500,000 generated streams, 10,000 raw
     inputs and 372 runtime and theorem mutations that pin every companion theorem. Each mutant must also prove the
     negation of its pinned statement. Run `./build/alien-run --lib-dir lib tests/run_pkg_test.aln mysql_checked`

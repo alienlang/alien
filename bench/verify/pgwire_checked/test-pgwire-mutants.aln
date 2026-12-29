@@ -3,6 +3,7 @@
 ;;; and Parquet-style isolated proof controls, with independent runtime assertions.
 ;;; Checked-codec methodology inspired by https://github.com/anthropics/rattle.
 (import devtools.mod_path :as mp)
+(import judged :as ju)
 (import sh :as sh)
 (import str :as s)
 
@@ -509,9 +510,9 @@
     ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
     (else (parse-lean-arg (cdr args)))))
 
-;; Clamp parallel worker count to [1, 2].
+;; Clamp parallel worker count to [1, 4].
 (def- clamp-jobs ((j i64)) -> i64
-  (cond ((fx< j 1) 1) ((fx> j 2) 2) (t j)))
+  (cond ((fx< j 1) 1) ((fx> j 4) 4) (t j)))
 
 ;; Parse `--jobs <N>` CLI argument or `PGWIRE_MUTANT_JOBS` env var (default 2).
 (def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
@@ -701,24 +702,28 @@
                    (t nil))
              (+ (if ok 0 1) (results phase idx (cdr ms) (cdr rs)))))))
 
-;; Run the stages in order, failing closed before using any incomplete output.
+;; Run the stages in order, failing closed before using any incomplete output. Returns the number of failures and the names
+;; of the killed mutants.
 (def- phases ((phase i64) (dir str) (base str) (lean str) (roots str) (ms (list (list str)))
-              (idx (map str (pair i64 i64))) (lines (list str)) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (cond ((> phase 6) 0)
-        ((and (= phase 4) (not (prepare-pins dir ms idx lines roots))) 1)
+              (idx (map str (pair i64 i64))) (lines (list str)) (jobs i64)) -> (pair i64 (list str)) (!io !fs !exec !actors !try)
+  (cond ((and (= phase 4) (not (prepare-pins dir ms idx lines roots))) (cons 1 nil))
         (t (let* ((tasks (specs phase dir base lean roots ms)) (rs (sh/run-parallel jobs tasks))
                   (fails (results phase idx ms rs)))
-             (if (> fails 0) fails (phases (+ phase 1) dir base lean roots ms idx lines jobs))))))
+             (cond ((> fails 0) (cons fails nil))
+                   ((= phase 6) (cons 0 (ju/result-names rs)))
+                   (t (phases (+ phase 1) dir base lean roots ms idx lines jobs)))))))
 
-;; Bound peak storage and print progress even when the gate runs unattended.
+;; Bound peak storage and print progress even when the gate runs unattended. Returns the number of failures and the names of
+;; all killed mutants with those in done.
 (def- batches ((dir str) (base str) (lean str) (roots str) (ms (list (list str)))
-               (idx (map str (pair i64 i64))) (lines (list str)) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (if (null ms) 0
+               (idx (map str (pair i64 i64))) (lines (list str)) (jobs i64) (fails i64) (done (list str)))
+    -> (pair i64 (list str)) (!io !fs !exec !actors !try)
+  (if (null ms) (cons fails done)
     (let* ((chunk (take-n ms 4 nil)) (rest (drop-n ms 4))
-           (fails (if (= (prep-all-mutants dir chunk) 0) (phases 0 dir base lean roots chunk idx lines jobs) (length chunk)))
+           (r (if (= (prep-all-mutants dir chunk) 0) (phases 0 dir base lean roots chunk idx lines jobs) (cons (length chunk) nil)))
            (_cl (clean-batch-dirs dir chunk)))
-      (print (cat "[BATCH] " (str (length rest)) " remaining, failures=" (str fails)))
-      (+ fails (batches dir base lean roots rest idx lines jobs)))))
+      (print (cat "[BATCH] " (str (length rest)) " remaining, failures=" (str (car r))))
+      (batches dir base lean roots rest idx lines jobs (+ fails (car r)) (append (cdr r) done)))))
 
 ;; Only trust a clean baseline. Every row must compile, fail the live runtime
 ;; suite, re-extract, pass its positive control and fail the exact Lean pin.
@@ -730,7 +735,7 @@
          (manifest (sh/read-file-or "bench/verify/pgwire_checked/pgwire_roots.txt" ""))
          (roots (find-manifest-roots (s/split-lines manifest) "PgwireCheckedExtracted")))
     (cond
-      ((not (diagnostic-controls?)) (progn (print-err "[FAIL] diagnostic controls") 1))
+      ((not (and (diagnostic-controls?) (ju/batch-control-p))) (progn (print-err "[FAIL] diagnostic or batch controls") 1))
       ((or (not (= (length ms) 100)) (not (validate-mutant-catalog (append ms extra) idx))) 1)
       ((or (not (= (map-len idx) (expected-public-theorem-count))) (= (len roots) 0) (= (len lean) 0))
        (progn (print-err "[FAIL] invalid proof inventory or missing tools") 1))
@@ -743,6 +748,11 @@
                  ((not (and (= (at live 0) 0) (s/contains (at live 1) "PGWIRE_CHECKED_OK ALL_TESTS_PASSED")
                             (sh/mkdir-p base) (build-positive-control lean base proof)))
                   (progn (print-err "[FAIL] positive baseline") 1))
-                 ((> (batches dir base lean roots extra idx lines jobs) 0) 1)
-                 ((> (batches dir base lean roots ms idx lines jobs) 0) 1)
-                 (t (progn (print "[PASS] pgwire: 188/188 runtime failures and direct rc=1 kills; 73/73 public pins") 0))))))))))
+                 (t (let ((r1 (batches dir base lean roots extra idx lines jobs 0 nil)))
+                      (if (> (car r1) 0) 1
+                        (let* ((r2 (batches dir base lean roots ms idx lines jobs 0 (cdr r1)))
+                               (err (ju/judged-err (ju/first-names (append ms extra)) (cdr r2))))
+                          (cond ((> (car r2) 0) 1)
+                                ((not (equal err "")) (progn (print-err (cat "[FAIL] pgwire: " err)) 1))
+                                (t (progn (print (cat "[PASS] pgwire: " (str (length (cdr r2)))
+                                                      "/188 runtime failures and direct rc=1 kills; 73/73 public pins")) 0)))))))))))))))

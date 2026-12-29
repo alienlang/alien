@@ -1,0 +1,59 @@
+;;; lib/audit_mods/judged.aln -- Batches of a mutant catalog, and the proof that each of its mutants was judged.
+;;; A runner that cuts its catalog into batches collects the names of the mutants with a verdict and compares them with the
+;;; catalog at the end, so that a fault in the cutting can not skip a mutant unseen.
+(module judged
+  (export batch-of after-batch result-names first-names judged-err batch-control-p)
+
+  ;; The first n items of xs, or all.
+  (def (batch-of a) ((xs (list a)) (n i64)) -> (list a)
+    (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (batch-of (cdr xs) (fx- n 1)))))
+
+  ;; The items of xs behind the first n.
+  (def (after-batch a) ((xs (list a)) (n i64)) -> (list a)
+    (if (or (null xs) (fx<= n 0)) xs (after-batch (cdr xs) (fx- n 1))))
+
+  ;; The names of the jobs in the results of sh/run-parallel.
+  (def result-names ((rs (list (tuple str i64 str str i64)))) -> (list str)
+    (if (null rs) nil (cons (at (car rs) 0) (result-names (cdr rs)))))
+
+  ;; The names in a catalog whose rows start with the name.
+  (def first-names ((rows (list (list str)))) -> (list str)
+    (if (null rows) nil (cons (car (car rows)) (first-names (cdr rows)))))
+
+  ;; How often each name is in xs, on top of m.
+  (def- tally ((xs (list str)) (m (map str i64))) -> (map str i64)
+    (if (null xs) m (tally (cdr xs) (put m (car xs) (fx+ 1 (get-or m (car xs) 0))))))
+
+  ;; The first name of xs that m does not count exactly once, or "".
+  (def- not-once ((xs (list str)) (m (map str i64))) -> str
+    (cond ((null xs) "") ((fx= (get-or m (car xs) 0) 1) (not-once (cdr xs) m)) (t (car xs))))
+
+  ;; For a catalog of distinct names, none of them empty: "" when done has each of them exactly once and no other, else what is
+  ;; wrong. The runners check their catalogs for that before the first batch.
+  (def judged-err ((catalog (list str)) (done (list str))) -> str
+    (let ((bad (not-once catalog (tally done (map)))) (n (len catalog)) (k (len done)))
+      (cond ((null catalog) "an empty catalog")
+            ((not (equal bad "")) (cat "mutant " bad " was not judged exactly once (" (str k) " verdicts for " (str n) " mutants)"))
+            ((not (fx= k n)) (cat (str k) " verdicts for " (str n) " mutants"))
+            (t ""))))
+
+  ;; The names 1 to n.
+  (def- names ((n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (names (fx- n 1) (cons (str n) acc))))
+
+  ;; xs in batches of n, joined again. An empty batch ends the walk, so its rest is missing.
+  (def- walk ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+    (let ((b (batch-of xs n)))
+      (if (or (null b) (fx> (len b) n)) acc (walk (after-batch xs n) n (append acc b)))))
+
+  ;; Catalogs of 1 to size mutants in batches of 1 to 4: each is judged exactly once.
+  (def- walks-p ((size i64) (n i64)) -> bool
+    (cond ((fx= size 0) t)
+          ((fx= n 0) (walks-p (fx- size 1) 4))
+          (t (and (equal (judged-err (names size nil) (walk (names size nil) n nil)) "") (walks-p size (fx- n 1))))))
+
+  ;; Self-control: the batches lose nothing, and a mutant that is missing, twice or unknown is reported.
+  (def batch-control-p () -> bool
+    (let ((three (list "a" "b" "c")) (bad (lambda ((done (list str))) -> bool (not (equal (judged-err (list "a" "b" "c") done) "")))))
+      (and (walks-p 9 4) (equal (judged-err three (list "c" "a" "b")) "") (funcall bad nil) (funcall bad (list "a" "b"))
+           (funcall bad (list "a" "b" "b")) (funcall bad (list "a" "b" "c" "c")) (funcall bad (list "a" "b" "x"))
+           (funcall bad (list "a" "b" "c" "x")) (not (equal (judged-err nil nil) ""))))))

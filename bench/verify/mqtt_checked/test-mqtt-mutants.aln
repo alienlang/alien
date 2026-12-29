@@ -4,6 +4,7 @@
 ;;; The positive control checks the full manifest and all axiom reports. Mutants
 ;;; of independent scalar guards re-extract the target's dependencies only. Every
 ;;; pinned statement and proof is copied verbatim with its original line numbers.
+(import judged :as ju)
 (import sh :as sh)
 (import str :as s)
 (import verify_mutants :as vm)
@@ -395,25 +396,27 @@
                        (t nil))))
       (and (check-results ctx phase (cdr ms) (cdr rs)) ok))))
 
-;; Run the complete pipeline on one bounded batch.
-(def- phases ((ctx Context) (ms (list (list str))) (phase i64)) -> bool (!io !fs-ro !exec !try !actors)
-  (or (> phase 5)
-      (let ((rs (sh/run-parallel (Context-jobs ctx) (jobs-for ctx phase ms))))
-        (and (check-results ctx phase ms rs) (phases ctx ms (+ phase 1))))))
+;; Run the complete pipeline on one bounded batch. Returns the names of the killed mutants, or nil when any was not.
+(def- phases ((ctx Context) (ms (list (list str))) (phase i64)) -> (list str) (!io !fs-ro !exec !try !actors)
+  (let ((rs (sh/run-parallel (Context-jobs ctx) (jobs-for ctx phase ms))))
+    (cond ((not (check-results ctx phase ms rs)) nil)
+          ((= phase 5) (ju/result-names rs))
+          (t (phases ctx ms (+ phase 1))))))
 
 ;; Release binaries and extracted modules after each successful batch.
 (def- release-batch ((dir str) (ms (list (list str)))) -> bool (!fs-ro !exec)
   (or (null ms) (and (sh/rm-rf (sh/path-join dir (car (car ms)))) (release-batch dir (cdr ms)))))
 
-;; Collect small groups to surface any failed case promptly.
-(def- batches ((ctx Context) (ms (list (list str))) (chunk (list (list str))) (n i64) (done i64))
-    -> bool (!io !fs-ro !exec !try !actors)
-  (cond ((and (= n 0) (null ms)) (= done 153))
+;; Collect small groups to surface any failed case promptly. Returns whether no group failed, and the names of
+;; the killed mutants before that, with the count names in done.
+(def- batches ((ctx Context) (ms (list (list str))) (chunk (list (list str))) (n i64) (count i64) (done (list str)))
+    -> (pair bool (list str)) (!io !fs-ro !exec !try !actors)
+  (cond ((and (= n 0) (null ms)) (cons t done))
         ((or (= n 4) (null ms))
-         (let* ((_msg (print (cat "[BATCH] " (str done) "/153 complete; next " (str n))))
-                (ok (phases ctx (reverse chunk) 0)))
-           (and ok (release-batch (Context-dir ctx) chunk) (batches ctx ms nil 0 (+ done n)))))
-        (t (batches ctx (cdr ms) (cons (car ms) chunk) (+ n 1) done))))
+         (let* ((_msg (print (cat "[BATCH] " (str count) "/153 complete; next " (str n))))
+                (names (phases ctx (reverse chunk) 0)))
+           (if (and (pairp names) (release-batch (Context-dir ctx) chunk)) (batches ctx ms nil 0 (+ count n) (append names done)) (cons nil done))))
+        (t (batches ctx (cdr ms) (cons (car ms) chunk) (+ n 1) count done))))
 
 ;; Resolve the manifest and index all theorem boundaries exactly once.
 (def- suite ((dir str) (lean str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
@@ -426,13 +429,17 @@
                      (prepare ctx ms (make-map) (make-map) (make-map) (make-map))))
            (progn (print-err "[FAIL] MQTT mutation catalog / public theorem coverage") 1))
           ((not (baseline ctx)) (progn (print-err "[FAIL] MQTT positive control") 1))
-          ((not (batches ctx ms nil 0 0)) 1)
-          (t (progn (print "[PASS] MQTT: 153/153 runtime failures and direct rc=1 Lean kills; 35/35 public theorems") 0)))))
+          (t (let* ((r (batches ctx ms nil 0 0 nil)) (done (cdr r)) (err (if (car r) (ju/judged-err (ju/first-names ms) done)
+                           (cat "stopped at the failure above, after " (str (length done)) " killed mutants of earlier groups"))))
+               (if (not (equal err ""))
+                 (progn (print-err (cat "[FAIL] MQTT mutation gate: " err)) 1)
+                 (progn (print (cat "[PASS] MQTT: " (str (length done)) "/153 runtime failures and direct rc=1 Lean kills; 35/35 public theorems")) 0)))))))
 
 ;; Controls always run, including when invoked outside make. No partial-catalog success mode.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv))) (lean (if (and (pairp args) (equal (car args) "--lean")) (cadr args) "lean"))
-         (jobs (if (and (= (length args) 4) (equal (nth 3 args) "1")) 1 2)))
-    (cond ((not (controls)) (progn (print-err "[FAIL] MQTT classifier self-controls") 1))
+         (n (if (and (= (length args) 4) (equal (nth 2 args) "--jobs")) (s/parse-uint (nth 3 args)) nil))
+         (jobs (cond ((null n) 2) ((< n 1) 1) ((> n 4) 4) (t n))))
+    (cond ((not (and (controls) (ju/batch-control-p))) (progn (print-err "[FAIL] MQTT classifier or batch self-controls") 1))
           (t (progn (print "[PASS] MQTT classifier self-controls")
                     (sh/with-temp-dir "mqtt-check" (lambda ((d str)) (suite d lean jobs))))))))

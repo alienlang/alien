@@ -2,6 +2,7 @@
 ;;; Checked RESP: generated trees, prefix replay and real production substitutions.
 ;;; The full proof is the positive control. Each negative check isolates the exact
 ;;; pinned declaration to prevent cascade errors, preserving source line numbers.
+(import judged :as ju)
 (import sh :as sh)
 (import str :as s)
 (import resp_checked :as r)
@@ -917,9 +918,9 @@
     ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
     (else (parse-lean-arg (cdr args)))))
 
-;; Clamp parallel job count to `1..2`.
+;; Clamp parallel job count to `1..4`.
 (def- clamp-jobs ((j i64)) -> i64
-  (cond ((fx< j 1) 1) ((fx> j 2) 2) (t j)))
+  (cond ((fx< j 1) 1) ((fx> j 4) 4) (t j)))
 
 ;; Parse `--jobs <N>` CLI argument or `RESP_MUTANT_JOBS` env var (default 2).
 (def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
@@ -1069,23 +1070,26 @@
                (check-batch dir (cdr ms) idx phase (cdr rs)))
         (progn (print-err (cat "[FAIL] " label " phase=" (str phase) " rc=" (str rc) " " out err)) nil)))))
 
-;; Never run proof classification unless runtime, expansion, extraction and compilation succeeded.
+;; Never run proof classification unless runtime, expansion, extraction and compilation succeeded. Returns the names of the
+;; killed mutants, nil when any of the batch was not.
 (def- phases ((dir str) (base str) (ms (list (list str))) (lean str) (roots str) (phase i64)
-              (idx (map str (pair i64 i64))) (workers i64)) -> bool (!io !fs !exec !actors !try)
-  (or (> phase 5)
-      (and (check-batch dir ms idx phase (sh/run-parallel workers (jobs-for dir base ms lean roots phase)))
-           (phases dir base ms lean roots (+ phase 1) idx workers))))
+              (idx (map str (pair i64 i64))) (workers i64)) -> (list str) (!io !fs !exec !actors !try)
+  (let ((rs (sh/run-parallel workers (jobs-for dir base ms lean roots phase))))
+    (cond ((not (check-batch dir ms idx phase rs)) nil)
+          ((= phase 5) (ju/result-names rs))
+          (t (phases dir base ms lean roots (+ phase 1) idx workers)))))
 
-;; Destroy each batch immediately; peak temporary disk use is independent of catalog size.
+;; Destroy each batch immediately; peak temporary disk use is independent of catalog size. Returns whether no
+;; batch failed, and the names of the killed mutants of all batches before that, with those in done.
 (def- batches ((base str) (ms (list (list str))) (src str) (decls (list (pair str (list str)))) (idx (map str (pair i64 i64)))
-               (lean str) (roots str) (workers i64)) -> bool (!io !fs !exec !actors !try)
-  (or (null ms)
-      (let* ((pair (and (= workers 2) (pairp (cdr ms))))
-             (batch (if pair (list (car ms) (cadr ms)) (list (car ms)))))
-        (and (sh/with-temp-dir "resp-batch"
+               (lean str) (roots str) (workers i64) (done (list str))) -> (pair bool (list str)) (!io !fs !exec !actors !try)
+  (if (null ms) (cons t done)
+      (let* ((batch (ju/batch-of ms workers))
+             (names (sh/with-temp-dir "resp-batch"
                (lambda ((dir str))
-                 (and (prepare dir batch src decls) (phases dir base batch lean roots 0 idx workers))))
-             (batches base (if pair (cddr ms) (cdr ms)) src decls idx lean roots workers)))))
+                 (if (prepare dir batch src decls) (phases dir base batch lean roots 0 idx workers) nil)))))
+        (if (null names) (cons nil done)
+          (batches base (ju/after-batch ms workers) src decls idx lean roots workers (append names done))))))
 
 ;; Compile a genuine negative control and reject its error outside the pinned span.
 (def- negative ((base str) (lean str)) -> bool (!fs !exec !try)
@@ -1095,25 +1099,31 @@
            (and (direct-kill? (at z 0) (at z 1) (at z 2) pfx 2 2)
                 (not (direct-kill? (at z 0) (at z 1) (at z 2) pfx 3 4)))))))
 
-;; Require a passing runtime baseline as well as the unmutated full Lean proof.
-(def- suite ((lean str) (workers i64)) -> bool (!io !fs !exec !actors !try)
+;; Require a passing runtime baseline as well as the unmutated full Lean proof. Returns the result of `batches`.
+(def- suite ((lean str) (workers i64)) -> (pair bool (list str)) (!io !fs !exec !actors !try)
   (let* ((proof "bench/verify/resp_checked/RespCheckedProof.lean") (lines (s/split-lines (sh/read-file-or proof "")))
          (idx (index-thm-spans lines)) (ms (resp-mutants)) (src (sh/read-file-or "lib/checked_net_mods/resp_checked.aln" ""))
          (roots (find-manifest-roots (s/split-lines (sh/read-file-or "bench/verify/resp_checked/resp_roots.txt" ""))
                                      "RespCheckedExtracted"))
          (z (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "tests/stdlib/checked/resp_checked_test.aln" "--run" "main") "")))
-    (and (= (at z 0) 0) (s/contains (at z 1) "RESP_CHECKED_OK ALL_TESTS_PASSED")
-         (> (len roots) 0) (validate-mutant-catalog ms idx src)
-         (sh/with-temp-dir "resp-control"
-           (lambda ((base str))
-             (and (build-positive-control lean base proof) (negative base lean)
-                  (batches base ms src (blocks lines "" nil nil) idx lean roots workers)))))))
+    (if (not (and (= (at z 0) 0) (s/contains (at z 1) "RESP_CHECKED_OK ALL_TESTS_PASSED")
+         (> (len roots) 0) (validate-mutant-catalog ms idx src)))
+      (cons nil nil)
+      (sh/with-temp-dir "resp-control"
+        (lambda ((base str))
+          (if (and (build-positive-control lean base proof) (negative base lean))
+            (batches base ms src (blocks lines "" nil nil) idx lean roots workers nil)
+            (cons nil nil)))))))
 
 ;; The standard gate always runs all 510000 fuzz inputs and the whole catalog.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let ((args (cdr (sys-argv))))
-    (cond ((not (controls?)) (progn (print-err "[FAIL] classifier self-controls") 1))
+    (cond ((not (and (controls?) (ju/batch-control-p))) (progn (print-err "[FAIL] classifier or batch self-controls") 1))
           ((not (fuzz)) 1) ((has-flag? args "--fuzz-only") 0)
-          ((not (suite (parse-lean-arg args) (parse-jobs-arg args))) (progn (print-err "[FAIL] RESP mutation gate") 1))
-          (t (progn (let ((n (str (expected-mutant-count))))
-                    (print (cat "[PASS] " n "/" n " runtime + target-pinned Lean kills (rc=1); 0 timeouts or infrastructure failures"))) 0)))))
+          (t (let* ((r (suite (parse-lean-arg args) (parse-jobs-arg args))) (done (cdr r)) (n (str (length done)))
+                    (err (if (car r) (ju/judged-err (ju/first-names (resp-mutants)) done)
+                           (cat "stopped at the failure above, after " n " killed mutants of earlier batches"))))
+               (if (not (equal err ""))
+                 (progn (print-err (cat "[FAIL] RESP mutation gate: " err)) 1)
+                 (progn (print (cat "[PASS] " n "/" (str (expected-mutant-count))
+                                    " runtime + target-pinned Lean kills (rc=1); 0 timeouts or infrastructure failures")) 0)))))))
