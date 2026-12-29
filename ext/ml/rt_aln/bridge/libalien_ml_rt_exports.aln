@@ -116,6 +116,9 @@
              (progn (status ,r 0) ,@body))))))
 
   ;; Selects a backend without reading more than the longest valid NUL-terminated name.
+  ;; [A] Bridge policy: vulkan and auto-with-device report ERR_UNSUPPORTED here.
+  ;; C attempts Vulkan/CUDA init and may answer ERR_VULKAN, ERR_CUDA_INIT_FAIL,
+  ;; ERR_NO_VULKAN, ERR_NO_CUDA or ERR_INIT. Not a C parity claim.
   (def- backend-status ((backend int) (device i64)) -> i64 !ffi
     (let ((name (if (= backend 0) "auto" (ffi-read-str backend (c-strnlen backend 7)))))
       (cond
@@ -357,16 +360,34 @@
   ;; ABI versions are the published versions of the underlying C declarations.
   (def- abi-version () -> i64 1)
 
-  ;; Appends a terminator only when the exact reply does not fill the caller's buffer.
-  (def- emit-reply ((r int) (dst int) (cap int) (reply str)) -> i64 !ffi
+  ;; Writes one reply, appending NUL only when it does not fill the caller's buffer.
+  ;; Phase routing matches C: pre-dispatch framing errors truncate the original line,
+  ;; post-dispatch replies (OK and handler errors) overflow to the 46B fallback text,
+  ;; truncated to cap when small.
+  ;; [A] Bridge policy: exec overflow last-error stays ERR_TOO_LARGE (C reports
+  ;; response exceeds or error reply exceeds). Not a C parity claim.
+  ;; [A] Bridge policy: exact reply text lengths for unsupported and unknown verbs are
+  ;; the bridge's own (single-digit SHM_INIT 56B here against 73B in C at cap 58,
+  ;; FROBNICATE 56B here against 31B in C at cap 33; id 12 is 57B and a 20-digit
+  ;; id is 75B), so overflow thresholds depend on the bridge's own text.
+  ;; Not a C parity claim.
+  (def- emit-with-overflow ((r int) (dst int) (cap int) (reply str) (overflow str)) -> i64 !ffi
     (let ((n (len reply)))
       (if (< cap n)
-        (let* ((fallback "ERR 0 0 ERR_INTERNAL response exceeds out_cap\n") (m (len fallback)))
-          (if (>= cap m) (ffi-write-bytes dst m fallback) 0)
+        (let* ((m (len overflow))
+               (k (if (and (fixnump cap) (fx< cap m)) (fx+ cap 0) m)))
+          (ffi-write-bytes dst k (sub overflow 0 k))
           (status r -4))
         (progn (ffi-write-bytes dst n reply)
           (if (> cap n) (ffi-write-u8 dst n 0) nil)
           n))))
+  ;; Pre-dispatch framing errors truncate the original line (C ffi_text_reply path).
+  (def- emit-truncated ((r int) (dst int) (cap int) (reply str)) -> i64 !ffi
+    (emit-with-overflow r dst cap reply reply))
+  ;; Post-dispatch replies (OK and handler errors) overflow to the fallback text
+  ;; (C overflow path after capture begins), truncated to cap when small.
+  (def- emit-dispatched ((r int) (dst int) (cap int) (reply str)) -> i64 !ffi
+    (emit-with-overflow r dst cap reply "ERR 0 0 ERR_INTERNAL response exceeds out_cap\n"))
 
   ;; Finds the end of one whitespace or non-whitespace span; the framing check has rejected CR/LF.
   (def- word-boundary ((line str) (i i64) (space bool)) -> i64
@@ -375,6 +396,12 @@
         (if (eq ws space) (word-boundary line (fx+ i 1) space) i))))
 
   ;; Parses only the V1 id and verb; ignored arguments never allocate token lists.
+  ;; Every reply here runs after capture begins, so overflow always emits the fallback.
+  ;; [A] Bridge policy: unsupported and unknown verb text is the bridge's own 56B reply
+  ;; for single-digit ids (SHM_INIT fits at cap 58 here while C overflows its 73B text,
+  ;; FROBNICATE overflows at cap 33 here while C fits its 31B text; id 12 is 57B and
+  ;; a 20-digit id is 75B). Thresholds follow the bridge's own length.
+  ;; Not a C parity claim.
   (def- dispatch ((r int) (st int) (line str) (v1 bool) (dst int) (cap int)) -> i64 !ffi
     (let* ((id-start (if v1 (word-boundary line 2 t) 0))
            (id-end (if v1 (word-boundary line id-start nil) 0))
@@ -382,36 +409,37 @@
            (end (word-boundary line start nil))
            (req (if v1 (s/parse-uint (sub line id-start id-end)) 1)))
       (cond
-        ((fx= start end) (emit-reply r dst cap "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n"))
+        ((fx= start end) (emit-dispatched r dst cap "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n"))
         ((or (null req) (> req 18446744073709551615))
-         (emit-reply r dst cap "ERR 0 0 ERR_PARSE invalid req_id\n"))
+         (emit-dispatched r dst cap "ERR 0 0 ERR_PARSE invalid req_id\n"))
         ((and (fx= (fx- end start) 4) (string-eq-at line start "PING"))
-         (emit-reply r dst cap (cat "OK " (str req) " PONG\n")))
+         (emit-dispatched r dst cap (cat "OK " (str req) " PONG\n")))
         ((and (fx= (fx- end start) 4) (string-eq-at line start "SYNC"))
-         (emit-reply r dst cap (cat "OK " (str req) "\n")))
+         (emit-dispatched r dst cap (cat "OK " (str req) "\n")))
         ((and (fx= (fx- end start) 8) (string-eq-at line start "SHUTDOWN"))
          (ffi-write-i64 st 8 1)
-         (emit-reply r dst cap (cat "OK " (str req) " BYE\n")))
-        (t (emit-reply r dst cap (cat "ERR " (str req) " 0 ERR_UNSUPPORTED verb unavailable in this bridge\n"))))))
+         (emit-dispatched r dst cap (cat "OK " (str req) " BYE\n")))
+        (t (emit-dispatched r dst cap (cat "ERR " (str req) " 0 ERR_UNSUPPORTED verb unavailable in this bridge\n"))))))
 
   ;; Matches exec_cmd's exact recognition of an already-framed request.
   (def- explicit-v1? ((raw str)) -> bool
     (or (equal raw "V1") (s/starts-with raw "V1 ") (s/starts-with raw "V1\t")))
 
   ;; Handles framing and small CPU control verbs without a transport or separate daemon.
+  ;; Framing errors below run before dispatch, so overflow truncates the original line.
   (def- ffi-exec ((token int) (cmd int) (n int) (dst int) (cap int)) -> i64 !ffi
     (if (or (and (= cmd 0) (> n 0)) (= dst 0) (= cap 0))
       (let ((r (registry))) (if (= r 0) -1 (status r -1)))
       (with-session (r st token nil)
-        (if (or (not (fixnump n)) (fx> n 16777216)) (emit-reply r dst cap "ERR 0 0 ERR_PARSE line exceeds max bytes\n")
+        (if (or (not (fixnump n)) (fx> n 16777216)) (emit-truncated r dst cap "ERR 0 0 ERR_PARSE line exceeds max bytes\n")
           (let* ((raw (if (= n 0) "" (ffi-read-str cmd n)))
                  (v1 (explicit-v1? raw))
                  (line (if (s/ends-with raw "\n") (sub raw 0 (fx- n 1)) raw)))
             (cond
-              ((and (not v1) (fx> n 16777211)) (emit-reply r dst cap "ERR 0 0 ERR_PARSE line exceeds max bytes\n"))
-              ((s/contains line (bytes-byte 0)) (emit-reply r dst cap "ERR 0 0 ERR_PARSE NUL byte not allowed\n"))
-              ((s/contains line "\r") (emit-reply r dst cap "ERR 0 0 ERR_PARSE CR not allowed\n"))
-              ((s/contains line "\n") (emit-reply r dst cap "ERR 0 0 ERR_PARSE embedded LF not allowed\n"))
+              ((and (not v1) (fx> n 16777211)) (emit-truncated r dst cap "ERR 0 0 ERR_PARSE line exceeds max bytes\n"))
+              ((s/contains line (bytes-byte 0)) (emit-truncated r dst cap "ERR 0 0 ERR_PARSE NUL byte not allowed\n"))
+              ((s/contains line "\r") (emit-truncated r dst cap "ERR 0 0 ERR_PARSE CR not allowed\n"))
+              ((s/contains line "\n") (emit-truncated r dst cap "ERR 0 0 ERR_PARSE embedded LF not allowed\n"))
               (t (dispatch r st line v1 dst cap))))))))
 
   (export-c "alien_ml_ffi_abi_version" abi-version () -> u32)
