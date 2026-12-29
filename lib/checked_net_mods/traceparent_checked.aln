@@ -1,0 +1,658 @@
+;;; Pure, zero-GC W3C Trace Context (Level 1/2) `traceparent` and `tracestate`
+;;; HTTP header validator, `tracestate` iterator, vendor key lookup and canonical
+;;; emitter (`--caps none --strict-types --fail-on-opt-fallback`, zero imports,
+;;; bounded fixnum arithmetic, self-tail-recursive single forward scans).
+;;;
+;;; traceparent = version "-" trace-id "-" parent-id "-" trace-flags
+;;;   - version: 2 hex digits. `00` is exactly 55 bytes. `ff` is always refused.
+;;;     `01..fe` need FLAG-ALLOW-FUTURE-VERSION, which also allows a `-` after
+;;;     byte 55 followed by zero or more visible ASCII bytes (0x21..0x7E).
+;;;   - trace-id: 32 hex digits, not all zero. parent-id: 16, not all zero.
+;;;   - trace-flags: 2 hex digits, any value; bit 0 = sampled, bit 1 = random.
+;;;   - `A-F` need FLAG-ALLOW-UPPER-HEX, in all four fields.
+;;; tracestate = list-member *( OWS "," OWS list-member ), list-member = key "=" value
+;;;   - key (Level 1 grammar, which is stricter than Level 2):
+;;;     `[a-z][a-z0-9_*/-]{0,255}`, or `tenant@system` with
+;;;     tenant `[a-z0-9][a-z0-9_*/-]{0,240}`, system `[a-z][a-z0-9_*/-]{0,13}`.
+;;;   - value: 1..256 bytes of 0x20..0x7E without `,` and `=`, last one not SP.
+;;;     Leading spaces belong to the value.
+;;;   - A repeated key is refused. At most `max-members` (0..32) members.
+;;;   - Empty members: the W3C grammar allows them, but the default here is
+;;;     stricter and refuses them. FLAG-ALLOW-EMPTY-ELEMENTS skips them and also
+;;;     accepts a field with no members at all.
+;;;
+;;; Flags (any other bit: -1). A flag that does not concern a header has no effect.
+;;;   1 FLAG-ALLOW-OWS: SP/HTAB around a whole traceparent, and around commas and
+;;;     at both ends of a tracestate. It then trims trailing SP/HTAB of a value.
+;;;   2 FLAG-ALLOW-FUTURE-VERSION  4 FLAG-ALLOW-UPPER-HEX
+;;;   8 FLAG-ALLOW-EMPTY-ELEMENTS
+;;;
+;;; Limits: `max-len` is 0..32767 (TRACE-MAX-LEN). The longest list without OWS or
+;;; empty members is 16,447 bytes. Bounds, flags and limits are checked in O(1),
+;;; before `end - start` is computed and before any byte is read.
+;;;
+;;; Errors (rc, then the err-kind values it covers). The leftmost error wins; a
+;;; length limit wins over a bad byte at the same offset of a value. Offsets are
+;;; absolute; -1 has offset -1.
+;;;   -1  1 bad bounds, cursor, flags, limit, `wp` or `size`, or short metadata
+;;;   -2  2 empty field
+;;;   -3  3 longer than max-len (offset start), 4 more than max-members (offset of
+;;;       the extra member); also no room in the destination (-check only)
+;;;   -4  5 SP/HTAB without FLAG-ALLOW-OWS
+;;;   -5  6 version not hex, 7 version `ff`, 8 version `01..fe` without its flag
+;;;   -6  9 expected `-`
+;;;   -7  10 trace-id not hex, 11 trace-id all zero (offset of its first digit)
+;;;   -8  12 parent-id not hex, 13 parent-id all zero (offset of its first digit)
+;;;   -9  14 trace-flags not hex
+;;;   -10 15 traceparent too short (offset end), 16 extra byte after byte 55,
+;;;       17 bad byte in a future-version suffix
+;;;   -11 18 empty list member (offset of the comma or end that should be a key)
+;;;   -12 19 bad first key byte, 20 bad key byte, 21 key, tenant or system too
+;;;       long (first byte over), 22 no `=`, 23 bad first system byte
+;;;   -13 24 empty value, 25 bad value byte, 26 value too long (first byte over),
+;;;       27 trailing SP of a value of at most 256 bytes (offset of the first one)
+;;;   -14 28 duplicate key (offset of the second key, before its value is read)
+;;;
+;;; Metadata, 12 slots of a reusable `!i64-vec`: rc, err-off, version,
+;;; trace-id-off, parent-id-off, trace-flags, sampled, member-count, tenant-count,
+;;; canon-len, flags-seen (OR of the flags the input needed), err-kind. Every call
+;;; writes slots 0..11. Slots of the other header, and all but rc, err-off and
+;;; err-kind on failure, are -1. Slots from 12 up, and vectors shorter than 12,
+;;; are left alone. Accessors return -1 for a short vector or a value out of range.
+;;;
+;;; Duplicate keys: one 15-bit offset per member is kept in eight fixnum
+;;; registers, so each key is compared with at most 31 earlier keys, and only when
+;;; their last bytes agree. Values are never read twice: O(N + K*K*L) with K <= 32
+;;; members and L <= 256 key bytes.
+;;;
+;;; Allocation: trace-meta-new, tracestate-member-new, traceparent-validate,
+;;; traceparent-valid?, tracestate-validate and tracestate-valid? allocate one
+;;; vector. Every other export allocates 0 bytes at -O1, -O2 and -Os.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module traceparent_checked
+  (export FLAG-NONE FLAG-ALLOW-OWS FLAG-ALLOW-FUTURE-VERSION FLAG-ALLOW-UPPER-HEX
+          FLAG-ALLOW-EMPTY-ELEMENTS TRACE-MAX-LEN TRACE-MAX-MEMBERS TRACEPARENT-LEN
+          trace-meta-new trace-meta-rc trace-meta-err-off trace-meta-version
+          trace-meta-trace-id-off trace-meta-parent-id-off trace-meta-trace-flags
+          trace-meta-sampled trace-meta-random trace-meta-member-count
+          trace-meta-tenant-count trace-meta-canon-len trace-meta-flags-seen
+          trace-meta-err-kind trace-err-msg
+          traceparent-validate-into traceparent-validate traceparent-valid?
+          traceparent-emit-canonical-check traceparent-emit-canonical-into
+          tracestate-validate-into tracestate-validate tracestate-valid?
+          tracestate-member-new tracestate-next-member-into tracestate-lookup-into
+          tracestate-canonical-size tracestate-emit-canonical-check
+          tracestate-emit-canonical-into)
+
+  ;; Strict policy: no OWS, version 00 only, lowercase hex, no empty members.
+  (def FLAG-NONE () -> i64 0)
+  ;; Allow SP and HTAB around a traceparent and around tracestate members.
+  (def FLAG-ALLOW-OWS () -> i64 1)
+  ;; Allow traceparent versions 01..fe and their `-` suffix.
+  (def FLAG-ALLOW-FUTURE-VERSION () -> i64 2)
+  ;; Allow `A-F` in traceparent hex fields.
+  (def FLAG-ALLOW-UPPER-HEX () -> i64 4)
+  ;; Skip empty tracestate members instead of refusing them.
+  (def FLAG-ALLOW-EMPTY-ELEMENTS () -> i64 8)
+  ;; Largest accepted `max-len`, so that offsets fit in 15 bits.
+  (def TRACE-MAX-LEN () -> i64 32767)
+  ;; Largest accepted `max-members`, the W3C limit.
+  (def TRACE-MAX-MEMBERS () -> i64 32)
+  ;; Exact length of a version 00 traceparent and of every canonical one.
+  (def TRACEPARENT-LEN () -> i64 55)
+
+  ;; ============================================================================
+  ;; 1. Checks, packed results and metadata
+  ;; ============================================================================
+
+  ;; Bounds, flags and max-len in O(1), using comparisons only.
+  (def- config? ((n i64) (s i64) (e i64) (f i64) (ml i64)) -> bool
+    (and (fx>= s 0) (fx<= s e) (fx<= e n) (fx>= f 0) (fx<= f 15)
+         (fx>= ml 0) (fx<= ml 32767)))
+
+  ;; True iff policy bit `bit` is set.
+  (def- has? ((f i64) (bit i64)) -> bool (fx> (fxand f bit) 0))
+
+  ;; SP and HTAB are the only OWS bytes.
+  (def- ws? ((c i64)) -> bool (or (fx= c 32) (fx= c 9)))
+
+  ;; Scanners return a non-negative packed result, or this negative kind and offset.
+  (def- fail ((kind i64) (off i64)) -> i64 (fx- -1 (fx+ (fx* off 32) kind)))
+
+  ;; Kind of a packed failure.
+  (def- fail-kind ((r i64)) -> i64 (fxand (fx- -1 r) 31))
+
+  ;; Public error code of an err-kind.
+  (def- kind-rc ((k i64)) -> i64
+    (case k
+      (1 -1) (2 -2) ((3 4) -3) (5 -4) ((6 7 8) -5) (9 -6) ((10 11) -7) ((12 13) -8)
+      (14 -9) ((15 16 17) -10) (18 -11) ((19 20 21 22 23) -12) ((24 25 26 27) -13)
+      (else -14)))
+
+  ;; Public error code of a packed failure.
+  (def- fail-rc ((r i64)) -> i64 (kind-rc (fail-kind r)))
+
+  ;; Absolute offset of a packed failure; argument errors have none.
+  (def- fail-off ((r i64)) -> i64
+    (if (fx= (fail-kind r) 1) -1 (fxshr (fx- -1 r) 5)))
+
+  ;; Allocate a 12-slot metadata vector.
+  (def trace-meta-new () -> !i64-vec (i64-vec-make 12 -1))
+
+  ;; Read a slot known to exist, as a value in lo..hi or -1. The range check is on
+  ;; the raw 64-bit word, so a foreign value outside 61 bits is never boxed.
+  (def- slot-in ((m &i64-vec) (slot i64) (lo i64) (hi i64)) -> i64
+    (let ((d (u64- (i64-vec-ref m slot) lo)))
+      (if (u64<= d (u64- hi lo))
+        (let ((x (u64->i64 d))) (if (fixnump x) (fx+ lo x) -1))
+        -1)))
+
+  ;; Checked status shared by the accessors.
+  (def- meta-rc ((m &i64-vec)) -> i64
+    (if (fx< (i64-vec-len m) 12) -1 (slot-in m 0 -14 0)))
+
+  ;; Read a slot that only a successful result defines.
+  (def- ok-slot ((m &i64-vec) (slot i64) (hi i64)) -> i64
+    (if (fx= (meta-rc m) 0) (slot-in m slot 0 hi) -1))
+
+  ;; Status: 0, or -1..-14.
+  (def trace-meta-rc ((m &i64-vec)) -> i64 (meta-rc m))
+  ;; Absolute offset of the error for rc -2..-14.
+  (def trace-meta-err-off ((m &i64-vec)) -> i64
+    (if (fx< (meta-rc m) -1) (slot-in m 1 0 72057594037927935) -1))
+  ;; traceparent version, 0..254.
+  (def trace-meta-version ((m &i64-vec)) -> i64 (ok-slot m 2 254))
+  ;; Absolute offset of the 32 trace-id digits.
+  (def trace-meta-trace-id-off ((m &i64-vec)) -> i64 (ok-slot m 3 72057594037927935))
+  ;; Absolute offset of the 16 parent-id digits.
+  (def trace-meta-parent-id-off ((m &i64-vec)) -> i64 (ok-slot m 4 72057594037927935))
+  ;; trace-flags byte, 0..255.
+  (def trace-meta-trace-flags ((m &i64-vec)) -> i64 (ok-slot m 5 255))
+  ;; Bit 0 of trace-flags, 0 or 1.
+  (def trace-meta-sampled ((m &i64-vec)) -> i64 (ok-slot m 6 1))
+  ;; Bit 1 of trace-flags (Level 2 random trace-id), 0 or 1.
+  (def trace-meta-random ((m &i64-vec)) -> i64
+    (let ((tf (ok-slot m 5 255))) (if (fx< tf 0) -1 (fxand (fxshr tf 1) 1))))
+  ;; Number of tracestate members, 0..32.
+  (def trace-meta-member-count ((m &i64-vec)) -> i64 (ok-slot m 7 32))
+  ;; Number of members with a `tenant@system` key, 0..32.
+  (def trace-meta-tenant-count ((m &i64-vec)) -> i64 (ok-slot m 8 32))
+  ;; Exact number of bytes the canonical emitter writes.
+  (def trace-meta-canon-len ((m &i64-vec)) -> i64 (ok-slot m 9 32767))
+  ;; OR of the policy flags the input needed.
+  (def trace-meta-flags-seen ((m &i64-vec)) -> i64 (ok-slot m 10 15))
+  ;; Detail of the error, 1..28, or 0 on success (see the header).
+  (def trace-meta-err-kind ((m &i64-vec)) -> i64
+    (if (fx< (i64-vec-len m) 12) -1 (slot-in m 11 0 28)))
+
+  ;; Write slots 0..11. The caller has checked the length.
+  (def- meta-put ((m !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)
+                  (s6 i64) (s7 i64) (s8 i64) (s9 i64) (s10 i64) (s11 i64)) -> !i64-vec
+    (let* (((a !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 s0) 1 s1) 2 s2) 3 s3))
+           ((b !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set a 4 s4) 5 s5) 6 s6) 7 s7)))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set b 8 s8) 9 s9) 10 s10) 11 s11)))
+
+  ;; Reset the metadata to a packed failure.
+  (def- meta-fail ((m !i64-vec) (r i64)) -> !i64-vec
+    (meta-put m (fail-rc r) (fail-off r) -1 -1 -1 -1 -1 -1 -1 -1 -1 (fail-kind r)))
+
+  ;; Message for rc 0 and -1..-14.
+  (def trace-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok") (-1 "bad arguments, bounds, flags, limits or short metadata")
+      (-2 "empty field") (-3 "max-len, max-members or destination room exceeded")
+      (-4 "optional whitespace is not allowed") (-5 "invalid or unsupported version")
+      (-6 "expected '-'") (-7 "invalid trace-id") (-8 "invalid parent-id")
+      (-9 "invalid trace-flags") (-10 "wrong traceparent length or suffix")
+      (-11 "empty tracestate member") (-12 "invalid tracestate key")
+      (-13 "invalid tracestate value") (-14 "duplicate tracestate key")
+      (else "unknown traceparent_checked error")))
+
+  ;; ============================================================================
+  ;; 2. traceparent
+  ;; ============================================================================
+
+  ;; First offset at or after `i` that is not OWS, or `i` when OWS is not allowed.
+  (def- skip-ows ((b &u8-vec) (i i64) (e i64) (ok bool)) -> i64
+    (decreases (fx- e i))
+    (if (and ok (fx< i e) (ws? (u8-vec-ref b i))) (skip-ows b (fx+ i 1) e ok) i))
+
+  ;; Scan hex digits up to `lim`. Bit 0 of the result: some digit is not zero.
+  ;; Bit 1: some digit is uppercase.
+  (def- hex-run ((b &u8-vec) (i i64) (lim i64) (e i64) (up bool) (kind i64) (acc i64)) -> i64
+    (decreases (fx- lim i))
+    (cond
+      ((fx>= i lim) acc)
+      ((fx>= i e) (fail 15 i))
+      (t (let ((c (u8-vec-ref b i)))
+           (cond
+             ((fx= c 48) (hex-run b (fx+ i 1) lim e up kind acc))
+             ((or (and (fx>= c 49) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+              (hex-run b (fx+ i 1) lim e up kind (fxor acc 1)))
+             ((and up (fx>= c 65) (fx<= c 70)) (hex-run b (fx+ i 1) lim e up kind 3))
+             (t (fail kind i)))))))
+
+  ;; Value of one validated hex digit; bit 5 folds `A-F` and is set in every digit.
+  (def- hex-val ((c i64)) -> i64
+    (let ((l (fxor c 32))) (if (fx< l 97) (fx- l 48) (fx- l 87))))
+
+  ;; Value of two validated hex digits.
+  (def- hex-pair ((b &u8-vec) (i i64)) -> i64
+    (fx+ (fx* (hex-val (u8-vec-ref b i)) 16) (hex-val (u8-vec-ref b (fx+ i 1)))))
+
+  ;; Require `-` at `i`; 0 or a packed failure.
+  (def- dash ((b &u8-vec) (i i64) (e i64)) -> i64
+    (cond ((fx>= i e) (fail 15 e)) ((fx= (u8-vec-ref b i) 45) 0) (t (fail 9 i))))
+
+  ;; End of a run of visible ASCII bytes in a future-version suffix.
+  (def- visible-end ((b &u8-vec) (i i64) (e i64)) -> i64
+    (decreases (fx- e i))
+    (if (and (fx< i e) (fx>= (u8-vec-ref b i) 33) (fx<= (u8-vec-ref b i) 126))
+      (visible-end b (fx+ i 1) e)
+      i))
+
+  ;; Check what follows byte 55 at `q`; returns 1 when OWS was skipped, else 0.
+  (def- parent-tail ((b &u8-vec) (q i64) (e i64) (f i64) (v i64)) -> i64
+    (let* ((x (if (and (fx> v 0) (fx< q e) (fx= (u8-vec-ref b q) 45))
+                (visible-end b q e)
+                q))
+           (z (skip-ows b x e (has? f 1))))
+      (cond
+        ((fx>= z e) (if (fx> z x) 1 0))
+        ((ws? (u8-vec-ref b z)) (fail 5 z))
+        (t (fail (if (fx> x q) 17 16) z)))))
+
+  ;; Scan version..trace-flags at `p`. Success packs version (8 bits), trace-flags
+  ;; (8), flags-seen (4) and the leading OWS length (15).
+  (def- parent-fields ((b &u8-vec) (s i64) (p i64) (e i64) (f i64)) -> i64
+    (let* ((up (has? f 4))
+           (h (hex-run b p (fx+ p 2) e up 6 0))
+           (v (if (fx< h 0) 0 (hex-pair b p)))
+           (d1 (dash b (fx+ p 2) e))
+           (tid (hex-run b (fx+ p 3) (fx+ p 35) e up 10 0))
+           (d2 (dash b (fx+ p 35) e))
+           (pid (hex-run b (fx+ p 36) (fx+ p 52) e up 12 0))
+           (d3 (dash b (fx+ p 52) e))
+           (tf (hex-run b (fx+ p 53) (fx+ p 55) e up 14 0)))
+      (cond
+        ((fx< h 0) h)
+        ((fx= v 255) (fail 7 p))
+        ((and (fx> v 0) (not (has? f 2))) (fail 8 p))
+        ((fx< d1 0) d1)
+        ((fx< tid 0) tid)
+        ((fx= tid 0) (fail 11 (fx+ p 3)))
+        ((fx< d2 0) d2)
+        ((fx< pid 0) pid)
+        ((fx= pid 0) (fail 13 (fx+ p 36)))
+        ((fx< d3 0) d3)
+        ((fx< tf 0) tf)
+        (t (let ((tl (parent-tail b (fx+ p 55) e f v)))
+             (if (fx< tl 0)
+               tl
+               (let* ((ows (if (fx> p s) 1 tl))
+                      (upper (fx* (fxand (fxor (fxor h tid) (fxor pid tf)) 2) 2))
+                      (seen (fx+ (fx+ ows upper) (if (fx> v 0) 2 0))))
+                 (fx+ (fx+ v (fx* (hex-pair b (fx+ p 53)) 256))
+                      (fx+ (fx* seen 65536) (fx* (fx- p s) 1048576))))))))))
+
+  ;; Checked entry of every traceparent function: O(1) checks, then one scan.
+  (def- parent-scan ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64)) -> i64
+    (cond
+      ((not (config? (u8-vec-len b) s e f ml)) (fail 1 0))
+      ((fx> (fx- e s) ml) (fail 3 s))
+      (t (let ((p (skip-ows b s e (has? f 1))))
+           (cond
+             ((fx>= p e) (fail 2 p))
+             ((ws? (u8-vec-ref b p)) (fail 5 p))
+             (t (parent-fields b s p e f)))))))
+
+  ;; Validate a traceparent and fill `m`; a vector shorter than 12 is left alone.
+  (def traceparent-validate-into ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                  (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 12)
+      m
+      (let ((r (parent-scan b start end flags max-len)))
+        (if (fx< r 0)
+          (meta-fail m r)
+          (let ((p (fx+ start (fxshr r 20))) (tf (fxand (fxshr r 8) 255)))
+            (meta-put m 0 -1 (fxand r 255) (fx+ p 3) (fx+ p 36) tf (fxand tf 1) -1 -1 55
+                      (fxand (fxshr r 16) 15) 0))))))
+
+  ;; Status only; allocates one metadata vector.
+  (def traceparent-validate ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> i64
+    (meta-rc (traceparent-validate-into b start end flags max-len (trace-meta-new))))
+
+  ;; Predicate form; allocates one metadata vector.
+  (def traceparent-valid? ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> bool
+    (fx= (traceparent-validate b start end flags max-len) 0))
+
+  ;; Room check in O(1), then one scan. A packed result, or a packed failure.
+  (def- parent-emit-scan ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (dlen i64) (wp i64)) -> i64
+    (cond
+      ((not (and (config? (u8-vec-len b) s e f ml) (fx>= wp 0) (fx<= wp dlen))) (fail 1 0))
+      ((fx< (fx- dlen wp) 55) (fail 3 0))
+      (t (parent-scan b s e f ml))))
+
+  ;; 55 when the canonical form can be written at `wp` of `dlen` bytes, else an error.
+  (def traceparent-emit-canonical-check ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                         (dlen i64) (wp i64)) -> i64
+    (let ((r (parent-emit-scan b start end flags max-len dlen wp)))
+      (if (fx< r 0) (fail-rc r) 55)))
+
+  ;; Copy src[s..e) to `wp`, setting `bit` in every byte (32 lowers hex digits, 0 copies).
+  (def- copy ((b &u8-vec) (s i64) (e i64) (out !u8-vec) (wp i64) (bit i64)) -> !u8-vec
+    (decreases (fx- e s))
+    (if (fx>= s e)
+      out
+      (copy b (fx+ s 1) e (u8-vec-set out wp (fxor (u8-vec-ref b s) bit)) (fx+ wp 1) bit)))
+
+  ;; Write the 55-byte version 00 form in lowercase, or leave `out` alone on any error.
+  ;; As W3C requires of a parser of a future version, versions 01..fe are written as
+  ;; version 00 with the suffix dropped and only the sampled flag kept.
+  (def traceparent-emit-canonical-into ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                        (out !u8-vec) (wp i64)) -> !u8-vec
+    (let ((r (parent-emit-scan b start end flags max-len (u8-vec-len out) wp)))
+      (if (fx< r 0)
+        out
+        (let* ((p (fx+ start (fxshr r 20)))
+               ((o !u8-vec) (copy b p (fx+ p 55) out wp 32)))
+          (if (fx= (fxand r 255) 0)
+            o
+            (u8-vec-set
+              (u8-vec-set (u8-vec-set (u8-vec-set o wp 48) (fx+ wp 1) 48) (fx+ wp 53) 48)
+              (fx+ wp 54) (fx+ 48 (fxand (fxshr r 8) 1))))))))
+
+  ;; ============================================================================
+  ;; 3. tracestate scanners
+  ;; ============================================================================
+
+  ;; Find the next member from `i`, skipping OWS and empty members when allowed.
+  ;; Success packs its offset (or `e` when none is left) and flags-seen (4 bits).
+  (def- member-start ((b &u8-vec) (i i64) (e i64) (s i64) (f i64) (seen i64)) -> i64
+    (decreases (fx- e i))
+    (let* ((p (skip-ows b i e (has? f 1)))
+           (sn (if (fx> p i) (fxor seen 1) seen)))
+      (cond
+        ((fx>= p e)
+         (cond ((has? f 8) (fx+ (fx* p 16) (fxor sn 8)))
+               ((fx= i s) (fail 2 p))
+               (t (fail 18 p))))
+        ((fx= (u8-vec-ref b p) 44)
+         (if (has? f 8) (member-start b (fx+ p 1) e s f (fxor sn 8)) (fail 18 p)))
+        ((ws? (u8-vec-ref b p)) (fail 5 p))
+        (t (fx+ (fx* p 16) sn)))))
+
+  ;; Lowercase ASCII letter.
+  (def- lcalpha? ((c i64)) -> bool (and (fx>= c 97) (fx<= c 122)))
+
+  ;; ASCII digit.
+  (def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+  ;; Key byte after the first: lcalpha, digit, `_`, `-`, `*` or `/`.
+  (def- key-char? ((c i64)) -> bool
+    (or (lcalpha? c) (digit? c) (fx= c 95) (fx= c 45) (fx= c 42) (fx= c 47)))
+
+  ;; Scan a key from `ks` after its first byte. `at` is the offset of `@`, or -1.
+  ;; Success packs the offset of `=` and one tenant bit.
+  (def- key-rest ((b &u8-vec) (i i64) (e i64) (ks i64) (at i64)) -> i64
+    (decreases (fx- e i))
+    (if (fx>= i e)
+      (fail 22 i)
+      (let ((c (u8-vec-ref b i)))
+        (cond
+          ((and (fx= i (fx+ at 1)) (not (lcalpha? c))) (fail 23 i))
+          ((key-char? c)
+           (if (fx> (if (fx< at 0) (fx- i ks) (fx+ (fx- i at) 241)) 255)
+             (fail 21 i)
+             (key-rest b (fx+ i 1) e ks at)))
+          ((fx= c 61)
+           (cond ((fx>= at 0) (fx+ (fx* i 2) 1))
+                 ((digit? (u8-vec-ref b ks)) (fail 19 ks))
+                 (t (fx* i 2))))
+          ((fx= c 44) (fail 22 i))
+          ((and (fx= c 64) (fx< at 0))
+           (if (fx> (fx- i ks) 241) (fail 21 (fx+ ks 241)) (key-rest b (fx+ i 1) e ks i)))
+          (t (fail 20 i))))))
+
+  ;; Scan a key and its `=`; `ks` is in bounds. A tenant may start with a digit.
+  (def- key-scan ((b &u8-vec) (ks i64) (e i64)) -> i64
+    (let ((c (u8-vec-ref b ks)))
+      (if (or (lcalpha? c) (digit? c)) (key-rest b (fx+ ks 1) e ks -1) (fail 19 ks))))
+
+  ;; Finish a value [vs..nb) whose delimiter is at `i`; bytes nb..i are SP or HTAB.
+  (def- value-done ((i i64) (vs i64) (nb i64) (ws bool)) -> i64
+    (cond
+      ((and (fx> i nb) (not ws)) (fail 27 nb))
+      ((fx= nb vs) (fail 24 vs))
+      (t (fx+ (fx* i 512) (fx- nb vs)))))
+
+  ;; Scan a value to its comma or end. `nb` follows the last non-blank byte and `tab`
+  ;; is the first pending HTAB or -1. Success packs the stop offset and the length.
+  (def- value-scan ((b &u8-vec) (i i64) (e i64) (vs i64) (nb i64) (tab i64) (ws bool)) -> i64
+    (decreases (fx- e i))
+    (if (fx>= i e)
+      (value-done i vs nb ws)
+      (let ((c (u8-vec-ref b i)))
+        (cond
+          ((fx= c 44) (value-done i vs nb ws))
+          ((and ws (ws? c))
+           (value-scan b (fx+ i 1) e vs nb (if (and (fx= c 9) (fx< tab 0)) i tab) ws))
+          ((and (fx>= tab 0) (fx< (fx- tab vs) 256)) (fail 25 tab))
+          ((fx>= (fx- i vs) 256) (fail 26 (fx+ vs 256)))
+          ((fx= c 32) (value-scan b (fx+ i 1) e vs nb tab ws))
+          ((and (fx> c 32) (fx< c 127) (not (fx= c 61)))
+           (value-scan b (fx+ i 1) e vs (fx+ i 1) tab ws))
+          (t (fail 25 i))))))
+
+  ;; True iff a[p..] starts with b[q..qe). `a` must hold that many bytes at `p`. Whole
+  ;; 7-byte words, which are fixnums, are compared first.
+  (def- same? ((a &u8-vec) (p i64) (b &u8-vec) (q i64) (qe i64)) -> bool
+    (decreases (fx- qe q))
+    (cond ((fx>= (fx- qe q) 7)
+           (if (fx= (u8-vec-u56-at a p) (u8-vec-u56-at b q)) (same? a (fx+ p 7) b (fx+ q 7) qe) nil))
+          ((fx>= q qe) t)
+          ((fx= (u8-vec-ref a p) (u8-vec-ref b q)) (same? a (fx+ p 1) b (fx+ q 1) qe))
+          (t nil)))
+
+  ;; True iff a key recorded in register `r` equals b[ks..ke), where b[ke-1] is `=`.
+  ;; A register holds up to four 15-bit `offset - s + 1` values, newest lowest. Keys often
+  ;; share a prefix, so the last key byte, two before `ke`, is compared first.
+  (def- seen-in? ((b &u8-vec) (s i64) (ks i64) (ke i64) (r i64)) -> bool
+    (decreases r)
+    (if (fx= r 0)
+      nil
+      (let ((p (fx+ s (fx- (fxand r 32767) 1))))
+        (if (and (fx= (u8-vec-ref b (fx+ p (fx- (fx- ke ks) 2))) (u8-vec-ref b (fx- ke 2)))
+                 (same? b p b ks ke))
+          t
+          (seen-in? b s ks ke (fxshr r 15))))))
+
+  ;; Shift register `r` up one place, dropping its oldest value, and add `x`.
+  (def- push ((r i64) (x i64)) -> i64 (fx+ (fx* (fxand r 35184372088831) 32768) x))
+
+  ;; One of 32 bits for the last byte of the key whose value starts at `vs`.
+  (def- last-bit ((b &u8-vec) (vs i64)) -> i64
+    (fxshl 1 (fxand (u8-vec-ref b (fx- vs 2)) 31)))
+
+  ;; Validate members from `i`, which is e + 1 once the last member has ended at `e`.
+  ;; `n`, `tn` and `cl` count members, tenants and canonical bytes. `last` has the last-bit
+  ;; of every earlier key, so most new keys need no comparison; r0..r7 hold the key offsets,
+  ;; newest in r0. Success packs members (6 bits), tenants (6), flags-seen (4) and the
+  ;; canonical length (15).
+  (def- state-loop ((b &u8-vec) (s i64) (e i64) (f i64) (mm i64) (i i64) (n i64) (tn i64)
+                    (cl i64) (seen i64) (last i64) (r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64) (r5 i64)
+                    (r6 i64) (r7 i64)) -> i64
+    (decreases (fx- (fx+ e 1) i))
+    (let* ((ms (if (fx> i e) (fx+ (fx* e 16) seen) (member-start b i e s f seen)))
+           (ks (fxshr ms 4))
+           (sn (fxand ms 15)))
+      (cond
+        ((fx< ms 0) ms)
+        ((fx>= ks e) (fx+ (fx+ n (fx* tn 64)) (fx+ (fx* sn 4096) (fx* cl 65536))))
+        ((fx>= n mm) (fail 4 ks))
+        (t (let* ((k (key-scan b ks e)) (vs (fx+ (fxshr k 1) 1)))
+             (cond
+               ((fx< k 0) k)
+               ((and (has? last (last-bit b vs))
+                     (or (seen-in? b s ks vs r0) (seen-in? b s ks vs r1) (seen-in? b s ks vs r2)
+                         (seen-in? b s ks vs r3) (seen-in? b s ks vs r4) (seen-in? b s ks vs r5)
+                         (seen-in? b s ks vs r6) (seen-in? b s ks vs r7)))
+                (fail 28 ks))
+               (t (let* ((v (value-scan b vs e vs vs -1 (has? f 1)))
+                         (stop (fxshr v 9))
+                         (ve (fx+ vs (fxand v 511))))
+                    (if (fx< v 0)
+                      v
+                      (state-loop b s e f mm (fx+ stop 1) (fx+ n 1)
+                        (fx+ tn (fxand k 1)) (fx+ (fx+ cl (fx- ve ks)) (if (fx> n 0) 1 0))
+                        (if (fx> stop ve) (fxor sn 1) sn)
+                        (fxor last (last-bit b vs))
+                        (push r0 (fx+ (fx- ks s) 1)) (push r1 (fxshr r0 45))
+                        (push r2 (fxshr r1 45)) (push r3 (fxshr r2 45)) (push r4 (fxshr r3 45))
+                        (push r5 (fxshr r4 45)) (push r6 (fxshr r5 45))
+                        (push r7 (fxshr r6 45))))))))))))
+
+  ;; Checked entry of the whole-field tracestate functions.
+  (def- state-scan ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mm i64)) -> i64
+    (cond
+      ((not (and (config? (u8-vec-len b) s e f ml) (fx>= mm 0) (fx<= mm 32))) (fail 1 0))
+      ((fx> (fx- e s) ml) (fail 3 s))
+      (t (state-loop b s e f mm s 0 0 0 0 0 0 0 0 0 0 0 0 0))))
+
+  ;; Validate a tracestate and fill `m`; a vector shorter than 12 is left alone.
+  (def tracestate-validate-into ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                 (max-members i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 12)
+      m
+      (let ((r (state-scan b start end flags max-len max-members)))
+        (if (fx< r 0)
+          (meta-fail m r)
+          (meta-put m 0 -1 -1 -1 -1 -1 -1 (fxand r 63) (fxand (fxshr r 6) 63)
+                    (fxshr r 16) (fxand (fxshr r 12) 15) 0)))))
+
+  ;; Status only; allocates one metadata vector.
+  (def tracestate-validate ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                            (max-members i64)) -> i64
+    (meta-rc (tracestate-validate-into b start end flags max-len max-members (trace-meta-new))))
+
+  ;; Predicate form; allocates one metadata vector.
+  (def tracestate-valid? ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                          (max-members i64)) -> bool
+    (fx= (tracestate-validate b start end flags max-len max-members) 0))
+
+  ;; ============================================================================
+  ;; 4. tracestate iterator, lookup and canonical emitter
+  ;; ============================================================================
+
+  ;; Allocate the 7-slot result of the iterator and the lookup.
+  (def tracestate-member-new () -> !i64-vec (i64-vec-make 7 -1))
+
+  ;; Write key-off, key-len, val-off, val-len, has-tenant, next-pos and rc.
+  (def- member-put ((out !i64-vec) (ko i64) (kl i64) (vo i64) (vl i64) (tn i64) (next i64)
+                    (rc i64)) -> !i64-vec
+    (let* (((a !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set out 0 ko) 1 kl) 2 vo)))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set a 3 vl) 4 tn) 5 next) 6 rc)))
+
+  ;; Clear the spans, keeping only the position and status.
+  (def- member-end ((out !i64-vec) (next i64) (rc i64)) -> !i64-vec
+    (member-put out -1 -1 -1 -1 -1 next rc))
+
+  ;; Report the first member from `i` whose key is a[p..p+kl), or any member when kl < 0.
+  (def- member-find ((b &u8-vec) (s i64) (e i64) (i i64) (f i64) (a &u8-vec) (p i64) (kl i64)
+                     (out !i64-vec)) -> !i64-vec
+    (decreases (fx- e i))
+    (let* ((ms (member-start b i e s f 0)) (ks (fxshr ms 4)))
+      (cond
+        ((fx< ms 0) (member-end out (fail-off ms) (fail-rc ms)))
+        ((fx>= ks e) (member-end out e 1))
+        (t (let* ((k (key-scan b ks e)) (eq (fxshr k 1)) (vs (fx+ eq 1)))
+             (if (fx< k 0)
+               (member-end out (fail-off k) (fail-rc k))
+               (let* ((v (value-scan b vs e vs vs -1 (has? f 1))) (stop (fxshr v 9)))
+                 (cond
+                   ((fx< v 0) (member-end out (fail-off v) (fail-rc v)))
+                   ((or (fx< kl 0) (and (fx= kl (fx- eq ks)) (same? b ks a p (fx+ p kl))))
+                    (member-put out ks (fx- eq ks) vs (fxand v 511) (fxand k 1) stop 0))
+                   ((fx>= stop e) (member-end out e 1))
+                   (t (member-find b s e (fx+ stop 1) f a p kl out))))))))))
+
+  ;; Checked entry of the iterator and the lookup; `pos` is `s` or a delimiter.
+  (def- member-entry ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64) (a &u8-vec) (p i64) (kl i64)
+                      (out !i64-vec)) -> !i64-vec
+    (cond
+      ((not (and (config? (u8-vec-len b) s e f 0) (fx>= pos s) (fx<= pos e)
+                 (or (fx= pos s) (fx= pos e) (fx= (u8-vec-ref b pos) 44))))
+       (member-end out -1 -1))
+      ((fx> (fx- e s) 32767) (member-end out s -3))
+      ((and (fx= pos e) (fx> pos s)) (member-end out e 1))
+      (t (member-find b s e (if (fx= pos s) s (fx+ pos 1)) f a p kl out))))
+
+  ;; Read one member of the field [start..end) into slots 0..6 of `out`: key-off,
+  ;; key-len, val-off, val-len, has-tenant, next-pos, rc. Start with pos = start, then
+  ;; pass next-pos back; it is the offset of the comma that ends the member, or `end`,
+  ;; so a trailing comma gives the validator's error. rc 0 is a member, 1 is the end
+  ;; (next-pos = end), and < 0 is the validator's error with next-pos = its offset and
+  ;; the spans -1. max-members and duplicate keys are not checked here; validate first.
+  (def tracestate-next-member-into ((b &u8-vec) (start i64) (end i64) (pos i64) (flags i64)
+                                    (out !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 7) out (member-entry b start end pos flags b 0 -1 out)))
+
+  ;; Find the member whose key is exactly key[key-off..key-off+key-len) (1..256 bytes).
+  ;; Same slots as the iterator; rc 1 means no such key. Members after the match are
+  ;; not read, so validate first to refuse a malformed or duplicated tail.
+  (def tracestate-lookup-into ((b &u8-vec) (start i64) (end i64) (flags i64) (key &u8-vec)
+                               (key-off i64) (key-len i64) (out !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len out) 7) out)
+      ((or (fx< key-off 0) (fx< key-len 1) (fx> key-len 256)
+           (fx> key-len (fx- (u8-vec-len key) key-off)))
+       (member-end out -1 -1))
+      (t (member-entry b start end start flags key key-off key-len out))))
+
+  ;; Exact canonical length (members joined by `,`), or the validator's error.
+  (def tracestate-canonical-size ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                  (max-members i64)) -> i64
+    (let ((r (state-scan b start end flags max-len max-members)))
+      (if (fx< r 0) (fail-rc r) (fxshr r 16))))
+
+  ;; Arguments and room in O(1), then one scan that must agree with `size`.
+  (def- state-emit-check ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mm i64) (size i64)
+                          (dlen i64) (wp i64)) -> i64
+    (cond
+      ((not (and (config? (u8-vec-len b) s e f ml) (fx>= mm 0) (fx<= mm 32)
+                 (fx>= size 0) (fx>= wp 0) (fx<= wp dlen))) -1)
+      ((fx> size (fx- dlen wp)) -3)
+      (t (let ((r (state-scan b s e f ml mm)))
+           (cond ((fx< r 0) (fail-rc r)) ((fx= (fxshr r 16) size) size) (t -1))))))
+
+  ;; `size` when the canonical form is exactly `size` bytes and fits at `wp` of `dlen`
+  ;; bytes, else an error. Take `size` from canon-len or tracestate-canonical-size.
+  (def tracestate-emit-canonical-check ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                        (max-members i64) (size i64) (dlen i64) (wp i64)) -> i64
+    (state-emit-check b start end flags max-len max-members size dlen wp))
+
+  ;; Copy the members of a validated field from `i`, with a comma before all but the first
+  ;; (whose own first byte replaces the comma).
+  (def- state-write ((b &u8-vec) (s i64) (e i64) (f i64) (i i64) (out !u8-vec) (wp i64)
+                     (first bool)) -> !u8-vec
+    (decreases (fx- e i))
+    (let ((ks (fxshr (member-start b i e s f 0) 4)))
+      (if (fx>= ks e)
+        out
+        (let* ((vs (fx+ (fxshr (key-scan b ks e) 1) 1))
+               (v (value-scan b vs e vs vs -1 (has? f 1)))
+               (stop (fxshr v 9))
+               (ve (fx+ vs (fxand v 511)))
+               (at (if first wp (fx+ wp 1)))
+               ((o !u8-vec) (copy b ks ve (u8-vec-set out wp 44) at 0)))
+          (if (fx>= stop e)
+            o
+            (state-write b s e f (fx+ stop 1) o (fx+ at (fx- ve ks)) nil))))))
+
+  ;; Write the canonical field at `wp`, or leave `out` alone on any error.
+  (def tracestate-emit-canonical-into ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                       (max-members i64) (size i64) (out !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx< (state-emit-check b start end flags max-len max-members size (u8-vec-len out) wp) 0)
+      out
+      (state-write b start end flags start out wp t))))
