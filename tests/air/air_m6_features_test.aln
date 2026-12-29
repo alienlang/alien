@@ -738,58 +738,110 @@
          (equal (s/rstrip-nl (at rs 1)) "Linux")
          (equal (s/rstrip-nl (at rm 1)) "x86_64"))))
 
-;; Verify `stage0_vm --bootstrap` passes `-- --compiler-host` through Stage-0 (`sys-argv`), Stage-1 (`argv2`),
-;; and Stage-2 (`argv3`) to match `Makefile` `compiler-stages` byte-for-byte on Linux x86-64 hosts, while
-;; unconditionally checking runner-mode `sys-argv` isolation and `--gc-stress` multi-arg `cli-args` rooting.
+;; Source that Stage-1 and Stage-2 compile to themselves, but only when they run as <out dir>/.bootstrap.*/stageN and get exactly
+;; eight arguments: the entry, the source `wsrc`, the output .../stage(N+1) in the same directory and `-- --compiler-host`.
+(def- s0-native-src (ctx wsrc)
+  (let ((pfx (wpath ctx ".bootstrap.")))
+    (cat "(def xa-daemon-prefix () \"u\")\n"
+         "(def xa-daemon-compile (x) x)\n"
+         "(def xa-jit-compile (x) x)\n"
+         "(def xa-bs-daemon-test (forms) (!io !fs-ro)\n"
+         "  (let* ((av (sys-argv)) (tail (cdr av)) (me (car av)) (n (len me)) (stem (sub me 0 (fx- n 1))) (no (sub me (fx- n 1) n)))\n"
+         "    (if (not (and (fx= (len tail) 8)\n"
+         "                  (equal (sub me 0 " (str (len pfx)) ") " (format-sexp pfx) ")\n"
+         "                  (equal (sub stem (fx- (len stem) 6) (len stem)) \"/stage\")\n"
+         "                  (< (string-find (sub stem " (str (len pfx)) " (fx- (len stem) 6)) \"/\" 0) 0)\n"
+         "                  (equal (nth 0 tail) \"--call\")\n"
+         "                  (equal (nth 1 tail) \"xa-bs-daemon-test\")\n"
+         "                  (equal (nth 2 tail) \"--aln-file-arg\")\n"
+         "                  (equal (nth 3 tail) " (format-sexp wsrc) ")\n"
+         "                  (equal (nth 4 tail) \"--out-elf\")\n"
+         "                  (or (and (equal no \"1\") (equal (nth 5 tail) (cat stem \"2\")))\n"
+         "                      (and (equal no \"2\") (equal (nth 5 tail) (cat stem \"3\"))))\n"
+         "                  (equal (nth 6 tail) \"--\")\n"
+         "                  (equal (nth 7 tail) \"--compiler-host\")))\n"
+         "      (error (cat \"BAD_NATIVE_ARGV: \" (format-sexp av)))\n"
+         "      (let ((raw (read-file me)))\n"
+         "        (cons (len raw) (list raw))))))\n")))
+
+;; Compiler source whose entry xa-bs-daemon-test compiles `dsrc`, but only when the C VM runs it with exactly the
+;; arguments `want`.
+(def- s0-argv-src (ctx dsrc want) !fs-ro
+  (cat (read-file (sh/path-join (ctx-repo ctx) "build/xa_compiler_all.aln"))
+       "\n(def xa-bs-daemon-test (forms)\n"
+       "  (if (not (equal (sys-argv) '" (format-sexp want) "))\n"
+       "    (error (cat \"BAD_S0_ARGV: \" (format-sexp (sys-argv))))\n"
+       "    (xa-compile-air-m4b-elf-packed (xa-obj-read-forms-loop (list " (format-sexp dsrc) ") nil))))\n"))
+
+;; Bootstrap once for each case (tag env-args flags) of one mode, where `env` gets env-args and the VM gets flags. `verify` is the
+;; mode of --verify-stage1. Each mode has files of its own, because the expected arguments are part of the sources, and `ctx` has a
+;; work directory of this run only, so that runs that were given the same directory do not change each other's files.
+(def- check-s0-mode (ctx vm verify cases fail) (!io !fs !fs-ro !exec)
+  (let* ((mode (if verify "verify" "seed"))
+         (dsrc (wpath ctx (cat "s0_dmn_" mode ".aln")))
+         (wsrc (wpath ctx (cat "s0_wrap_" mode ".aln")))
+         (nhost (wpath ctx (cat "s0_nat_host_" mode ".elf")))
+         (nno (wpath ctx (cat "s0_nat_nohost_" mode ".elf")))
+         (_wd (write-file dsrc (s0-native-src ctx wsrc)))
+         (_ww (write-file wsrc (s0-argv-src ctx dsrc
+                (if verify (list "stage0_vm" "--" "--compiler-host") (list "stage0_vm" "--no-typecheck" "--" "--compiler-host")))))
+         (rno (run (list (ctx-comp ctx) "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" dsrc "--out-elf" nno)))
+         (rhost (run (list (ctx-comp ctx) "--call" "xa-compile-air-m4b-elf-packed"
+                           "--aln-file-arg" dsrc "--out-elf" nhost "--" "--compiler-host")))
+         (f1 (chk (and (fx= (at rno 0) 0) (fx= (at rhost 0) 0) (not (equal (read-file nhost) (read-file nno))))
+                  (cat "daemon fixture differs under -- --compiler-host (positive control, " mode " mode)")
+                  (cat (both rno) (both rhost)) fail)))
+    (check-s0-cases vm verify wsrc nhost cases f1)))
+
+;; Run the bootstraps of check-s0-mode: each must end in `nhost`, the ELF of the fixture, and report the comparison that its mode promises.
+(def- check-s0-cases (vm verify wsrc nhost cases fail) (!io !fs-ro !exec)
+  (if (null cases)
+    fail
+    (let* ((c (car cases))
+           (out (cat nhost "." (nth 0 c)))
+           (r (run (append (cons "env" (nth 1 c))
+                           (cons vm (append (nth 2 c) (list "--bootstrap-entry" "xa-bs-daemon-test" "--bootstrap" wsrc out)))))))
+      (check-s0-cases vm verify wsrc nhost (cdr cases)
+        (chk (and (fx= (at r 0) 0) (equal (read-file out) (read-file nhost))
+                  (s/contains (at r 1) (if verify "[PASS] Exact Stage-1 == Stage-2 == Stage-3" "[PASS] Exact Stage-2 == Stage-3")))
+             (cat "stage0_vm --bootstrap, " (nth 0 c) ": arguments of a " (if verify "--verify-stage1" "fast seed")
+                  " run in every stage, and the ELF of the native compiler byte-for-byte")
+             (both r) fail)))))
+
+;; Verify the arguments of `stage0_vm --bootstrap` on Linux x86-64 hosts with a small fixture in place of the compiler: its
+;; output has to be the ELF that the native compiler builds from the same fixture with the entry and flags of `Makefile`
+;; `compiler-stages`. Stage-0 (`sys-argv`) gets `-- --compiler-host`. It also gets `--no-typecheck` before that, unless
+;; --verify-stage1 or ALIEN_VERIFY_STAGE1=1 is given, because then Stage-1 has to equal Stage-2. Stage-1 and Stage-2 never get
+;; `--no-typecheck`. That each stage runs only once, and that the VM really compares the stages, is not checked here. The
+;; files, about 100 MiB, stay only when one of the bootstrap checks fails and the caller gave a work directory.
+;; Unconditionally checks runner-mode `sys-argv` isolation and `--gc-stress` multi-arg `cli-args` rooting.
 (def- check-stage0-compiler-host-parity (ctx vm dummy fail) (!io !fs !fs-ro !exec)
   (let* ((riso (run (list vm dummy "(sys-argv)")))
          (f0 (chk (and (not (fx= (at riso 0) 0)) (s/contains (at riso 2) "Unbound symbol: sys-argv"))
                   "stage0_vm runner mode keeps sys-argv unbound outside --bootstrap" (both riso) fail))
          (rgc (run (list vm "--gc-stress" dummy "(cli-args)" "--" "alpha" "beta" "gamma")))
          (f0b (chk (and (fx= (at rgc 0) 0) (equal (s/rstrip-nl (at rgc 1)) "(\"alpha\" \"beta\" \"gamma\")"))
-                   "stage0_vm --gc-stress preserves multi-arg cli-args list rooting" (both rgc) f0)))
+                   "stage0_vm --gc-stress preserves multi-arg cli-args list rooting" (both rgc) f0))
+         (unset (list "-u" "ALIEN_VERIFY_STAGE1"))
+         (flag (list "--verify-stage1")))
     (if (not (linux-x86-64-host-p))
       (skip "stage0_vm --bootstrap -- --compiler-host ELF parity" "Linux x86-64 host" f0b)
-      (let* ((dsrc (wpath ctx "s0_dmn.aln"))
-             (wsrc (wpath ctx "s0_wrap.aln"))
-             (nhost (wpath ctx "s0_nat_host.elf"))
-             (nno (wpath ctx "s0_nat_nohost.elf"))
-             (sout (wpath ctx "s0_bs_out.elf"))
-             (_wd (write-file dsrc
-                    (cat "(def xa-daemon-prefix () \"u\")\n"
-                         "(def xa-daemon-compile (x) x)\n"
-                         "(def xa-jit-compile (x) x)\n"
-                         "(def xa-bs-daemon-test (forms) (!io !fs-ro)\n"
-                         "  (let* ((av (sys-argv)) (tail (cdr av)))\n"
-                         "    (if (not (and (fx>= (len tail) 8)\n"
-                         "                  (equal (nth 0 tail) \"--call\")\n"
-                         "                  (equal (nth 1 tail) \"xa-bs-daemon-test\")\n"
-                         "                  (equal (nth 2 tail) \"--aln-file-arg\")\n"
-                         "                  (equal (nth 4 tail) \"--out-elf\")\n"
-                         "                  (equal (nth 6 tail) \"--\")\n"
-                         "                  (equal (nth 7 tail) \"--compiler-host\")))\n"
-                         "      (error (cat \"BAD_NATIVE_ARGV: \" (format-sexp tail)))\n"
-                         "      (let ((raw (read-file (car av))))\n"
-                         "        (cons (len raw) (list raw))))))\n")))
-             (rno (run (list (ctx-comp ctx) "--call" "xa-compile-air-m4b-elf-packed"
-                             "--aln-file-arg" dsrc "--out-elf" nno)))
-             (rhost (run (list (ctx-comp ctx) "--call" "xa-compile-air-m4b-elf-packed"
-                               "--aln-file-arg" dsrc "--out-elf" nhost "--" "--compiler-host")))
-             (f1 (chk (and (fx= (at rno 0) 0) (fx= (at rhost 0) 0)
-                           (not (equal (read-file nhost) (read-file nno))))
-                      "daemon fixture differs under -- --compiler-host (positive control)"
-                      (cat (both rno) (both rhost)) f0b))
-             (_ww (write-file wsrc
-                    (cat (read-file (sh/path-join (ctx-repo ctx) "build/xa_compiler_all.aln"))
-                         "\n(def xa-bs-daemon-test (forms)\n"
-                         "  (if (not (equal (sys-argv) (list \"stage0_vm\" \"--\" \"--compiler-host\")))\n"
-                         "    (error (cat \"BAD_S0_ARGV: \" (format-sexp (sys-argv))))\n"
-                         "    (xa-compile-air-m4b-elf-packed (xa-obj-read-forms-loop (list "
-                         (format-sexp dsrc) ") nil))))\n")))
-             (rbs (run (list vm "--bootstrap-entry" "xa-bs-daemon-test" "--bootstrap" wsrc sout))))
-        (chk (and (fx= (at rbs 0) 0) (equal (read-file sout) (read-file nhost)))
-             "stage0_vm --bootstrap passes -- --compiler-host across Stage-0/1/2 and matches Makefile ELF byte-for-byte"
-             (both rbs) f1)))))
+      (let* ((real (or (sh/realpath-existing (ctx-w ctx)) "")) ; a link that changes later must not move what is removed below
+             (mk (if (equal real "") (vec 1 "" (cat "cannot resolve the work directory " (ctx-w ctx) "\n"))
+                   (run (list "mktemp" "-d" (sh/path-join real "s0-argv.XXXXXX")))))
+             (own (vec (ctx-comp ctx) (ctx-alien ctx) (ctx-link ctx) (s/rstrip-nl (at mk 1)) (ctx-qemu ctx) (ctx-cc ctx) (ctx-repo ctx))))
+        (if (not (fx= (at mk 0) 0))
+          (chk nil "private directory for the stage0_vm --bootstrap checks" (both mk) f0b)
+          (let ((f1 (->> f0b
+                      (check-s0-mode own vm nil
+                        (list (list "ALIEN_VERIFY_STAGE1 unset" unset nil)
+                              (list "ALIEN_VERIFY_STAGE1=0" (list "ALIEN_VERIFY_STAGE1=0") nil)))
+                      (check-s0-mode own vm t
+                        (list (list "--verify-stage1" unset flag)
+                              (list "ALIEN_VERIFY_STAGE1=1" (list "ALIEN_VERIFY_STAGE1=1") nil)
+                              (list "--verify-stage1 with ALIEN_VERIFY_STAGE1=0" (list "ALIEN_VERIFY_STAGE1=0") flag))))))
+            (if (fx= f1 f0b) (sh/rm-rf (ctx-w own)) nil)
+            f1))))))
 
 ;; Run section 6 when a C compiler is available: warning-free C11 build, --self-test, entry-flag handling, and the
 ;; compiler's sandboxed defmacro expander running inside the VM (the path every cold bootstrap takes).
