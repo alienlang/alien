@@ -249,58 +249,58 @@
 
   ;; True iff byte b is an ASCII hexadecimal digit [0-9A-Fa-f].
   (def- hex-byte? ((b i64)) -> bool (let ((c (fxor b 32))) (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= c 97) (fx<= c 102)))))
-  ;; True iff a non-lowercase b may appear in an HTTPS tail; punctuation is one mask over 33..64 plus _ and ~.
-  (def- url-rest-byte? ((b i64)) -> bool
-    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 126)
-        (and (fx<= (fxand (fx- b 33) 255) 31) (not (fx= (fxand (fxshr 3590356973 (fx- b 33)) 1) 0)))))
-  ;; Locate the first '/', '?', or '#' delimiter ending the HTTPS authority segment.
-  (def- find-host-end ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) i (let ((b (byte s i))) (if (or (fx= b 47) (fx= b 63) (fx= b 35)) i (find-host-end s (fx+ i 1) n)))))
-  ;; Validate lowercase LDH HTTPS hostname (>= 2 labels, alphabetic TLD lead, no xn-- A-labels or @:[]\).
-  (def- check-https-host ((s str) (i i64) (end i64) (labels i64) (lbl i64) (tld-c i64) (prev-hy bool)) -> bool
-    (if (fx>= i end)
-      (and (fx> lbl 0) (not prev-hy) (fx>= labels 1) (fx>= tld-c 97) (fx<= tld-c 122))
-      (let ((b (byte s i)))
-        (cond
-          ((and (fx= lbl 0) (fx= b 120) (fx<= (fx+ i 4) end) (string-eq-at s i "xn--")) nil)
-          ((fx= b 46) (if (or (fx= lbl 0) prev-hy) nil (check-https-host s (fx+ i 1) end (fx+ labels 1) 0 0 nil)))
-          ((or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)))
-           (and (fx< lbl 63) (check-https-host s (fx+ i 1) end labels (fx+ lbl 1) (if (fx= lbl 0) b tld-c) nil)))
-          ((and (fx= b 45) (fx> lbl 0) (fx< lbl 63)) (check-https-host s (fx+ i 1) end labels (fx+ lbl 1) tld-c t))
-          (t nil)))))
-  ;; Validate HTTPS tail bytes; for image URIs also forbid query/fragment, dot-segments, and non-printable/traversal %HH escapes.
-  (def- check-url-tail ((s str) (i i64) (n i64) (img? bool)) -> bool
+  ;; Set bit 7 of each byte x of a 4-byte word that is not an ASCII letter: adding 31 or 5 to x|32 differs in bit 7 only on
+  ;; a..z. A byte >= 128 is marked too but can carry upward, so only the lowest mark is exact.
+  (def- url-stops ((w i64)) -> i64
+    (let ((f (fxor w 538976288)))
+      (fxand 2155905152 (fxor w (fxxor -1 (fxxor (fx+ f 522133279) (fx+ f 84215045)))))))
+  ;; True iff host label s[st, i) has 1..63 bytes, no hyphen at either end, and no xn-- A-label prefix.
+  (def- host-label? ((s str) (st i64) (i i64)) -> bool
+    (and (fx> i st) (fx<= (fx- i st) 63) (not (fx= (byte s st) 45)) (not (fx= (byte s (fx- i 1)) 45))
+         (not (and (fx= (byte s st) 120) (string-eq-at s st "xn--")))))
+  ;; Return the end of the lowercase LDH host whose current label starts at st (>= 2 labels, alphabetic TLD lead), or 0.
+  (def- https-host-end ((s str) (st i64) (i i64) (n i64)) -> i64
+    (let ((b (if (fx>= i n) 47 (byte s i))))
+      (cond
+        ((or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45)) (https-host-end s st (fx+ i 1) n))
+        ((not (host-label? s st i)) 0)
+        ((fx= b 46) (https-host-end s (fx+ i 1) (fx+ i 1) n))
+        ((and (or (fx= b 47) (fx= b 63) (fx= b 35)) (fx> st 8) (fx>= (byte s st) 97) (fx<= i 261)) i)
+        (t 0))))
+  ;; Validate an HTTPS tail; bit b-33 of mask admits byte b. The image mask omits '#', '?' and '.', so image URIs
+  ;; have no query, fragment, ".." or "." segment, and no %HH escape of a non-printable byte, '.', '/' or backslash.
+  (def- check-url-tail ((s str) (i i64) (n i64) (mask i64)) -> bool
     (if (fx>= i n) t
       (let ((b (byte s i)))
         (cond
-          ((and (fx>= b 97) (fx<= b 122)) (check-url-tail s (if (and (fx<= (fx+ i 4) n)
-               (let ((w (bytes-u32-at s i))) (fx= (fxand (fxand (fx+ w 522133279) (fxxor -1 (fx+ w 84215045))) 2155905152) 2155905152)))
-             (fx+ i 4) (fx+ i 1)) n img?))
-          ((and img? (or (fx= b 63) (fx= b 35))) nil)
+          ((and (fx>= b 97) (fx<= b 122))
+           (if (fx> (fx+ i 4) n) (check-url-tail s (fx+ i 1) n mask)
+             (let ((x (url-stops (bytes-u32-at s i))))
+               (check-url-tail s (if (fx= x 0) (fx+ i 4) (fx+ i (fxshr (i64-ctz x) 3))) n mask))))
           ((fx= b 37)
-           (if (fx>= (fx+ i 2) n) nil
-             (let ((h1 (byte s (fx+ i 1))) (h2 (byte s (fx+ i 2))))
-               (if (and (hex-byte? h1) (hex-byte? h2)
-                        (or (not img?)
-                            (and (fx>= h1 50) (fx<= h1 55)
-                                 (not (or (and (fx= h1 50) (or (fx= h2 101) (fx= h2 69) (fx= h2 102) (fx= h2 70)))
-                                          (and (fx= h1 53) (or (fx= h2 99) (fx= h2 67)))
-                                          (and (fx= h1 55) (or (fx= h2 102) (fx= h2 70))))))))
-                 (check-url-tail s (fx+ i 3) n img?) nil))))
-          ((and img? (fx= b 46)
-                (or (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 46))
-                    (and (fx= (byte s (fx- i 1)) 47)
-                         (or (fx= (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))))) nil)
-          ((url-rest-byte? b) (check-url-tail s (fx+ i 1) n img?))
+           (and (fx< (fx+ i 2) n)
+                (let ((h1 (byte s (fx+ i 1))) (h2 (byte s (fx+ i 2))))
+                  (and (hex-byte? h1) (hex-byte? h2)
+                       (or (fx= mask 288230375480623085)
+                           (and (fx>= h1 50) (fx<= h1 55)
+                                (let ((c (fxor h2 32)))
+                                  (not (or (and (fx= h1 50) (or (fx= c 101) (fx= c 102)))
+                                           (and (fx= h1 53) (fx= c 99)) (and (fx= h1 55) (fx= c 102)))))))))
+                (check-url-tail s (fx+ i 3) n mask)))
+          ((and (fx<= (fxand (fx- b 33) 255) 57) (fx= (fxand (fxshr mask (fxand (fx- b 33) 255)) 1) 1))
+           (check-url-tail s (fx+ i 1) n mask))
+          ((or (fx= b 95) (fx= b 126)) (check-url-tail s (fx+ i 1) n mask))
+          ((fx= b 46)
+           (let ((d (if (fx= (fx+ i 1) n) 47 (byte s (fx+ i 1)))))
+             (if (or (fx= d 46) (and (fx= d 47) (fx= (byte s (fx- i 1)) 47))) nil (check-url-tail s (fx+ i 1) n mask))))
           (t nil)))))
-  ;; Shared strict https:// URL validator parameterized by image-URI traversal restrictions.
-  (def- https-valid-inner? ((s str) (img? bool)) -> bool
-    (let ((n (len s)))
-      (if (or (fx< n 11) (fx> n 2048) (not (string-eq-at s 0 "https://"))) nil
-        (let ((he (find-host-end s 8 n)))
-          (and (fx> he 8) (fx<= (fx- he 8) 253) (check-https-host s 8 he 0 0 0 nil) (check-url-tail s he n img?))))))
+  ;; Shared strict https:// URL validator parameterized by the byte mask of its tail.
+  (def- https-valid-inner? ((s str) (mask i64)) -> bool
+    (let* ((n (len s)) (ok? (and (fx>= n 11) (fx<= n 2048) (string-eq-at s 0 "https://")))
+           (he (if ok? (https-host-end s 8 8 n) 0)))
+      (and (fx> he 0) (check-url-tail s he n mask))))
   ;; Return true iff s is a valid strict https:// URL matching am_native_service.als.
-  (def kit-https-url-valid? ((s str)) -> bool (https-valid-inner? s nil))
+  (def kit-https-url-valid? ((s str)) -> bool (https-valid-inner? s 288230375480623085))
   ;; Validate bundle:// identifier suffix matching [a-z0-9_]+.
   (def- check-bundle-id ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
@@ -311,4 +311,4 @@
   (def kit-image-uri-valid? ((s str)) -> bool
     (let ((n (len s)))
       (if (and (fx>= n 10) (fx<= n 73) (string-eq-at s 0 "bundle://"))
-        (check-bundle-id s 9 n) (https-valid-inner? s t)))))
+        (check-bundle-id s 9 n) (https-valid-inner? s 288230374406873065)))))
