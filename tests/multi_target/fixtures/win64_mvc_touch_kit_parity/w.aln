@@ -1,0 +1,18 @@
+;;; Shared exact assertions for the parity fixtures. Every check compares the
+;;; actual computed value against an independent vector and fails loudly on a mismatch.
+(module w
+  (import result :as r)
+  (export check must finish)
+
+  ;; Equality against an independent vector; success prints the actual value.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (cat name " = " (str got) "\n")
+      (error (cat "wrong " name ": " (str got) ", expected " (str want)))))
+
+  ;; Setup refuses errors rather than substituting a default or an empty value.
+  (def (must a) ((x (r/Result a str))) -> a
+    (match x ((r/Ok v) v) ((r/Err e) (error (cat "setup: " e)))))
+
+  ;; A complete transcript always ends with the harness marker.
+  (def finish ((text str)) -> i64 (!io !exec)
+    (write-stdout text) (write-stdout "complete\n") 0))

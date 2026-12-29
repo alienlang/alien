@@ -1,0 +1,130 @@
+;;; mvc.view: FlatAcc accumulation order (prepend vs forward), int/str prefix
+;;; packing, loop runners, render sealing, DxKid mapping, builder folds, live
+;;; roots, and the compile-time defview / deflayout / mvc-html escaping.
+;;; Expected output is independent: dynamic text is escaped by Python's
+;;; html.escape rules (& < >, plus " in attributes); tag structure is fixed.
+(import mvc.view :as v)
+(import web.html :as html)
+(import w :as w)
+
+(v/defview w-view ((x str)) (:div x))
+(v/defview w-attr ((x str)) (:a :href (cat "/q?t=" x) "go"))
+(v/defview w-loop ((xs (list i64)))
+  (:ul (:for (n i64) xs (:li (str n)))))
+(v/deflayout w-layout ((title str))
+  (:html (:head (:title title)) (:body (:yield))))
+
+;; The string operands of a DxFrame.
+(def- frame-strs ((fr html/DxFrame)) -> (vec str)
+  (match fr ((html/DxFrame s _) s) (_ (vec))))
+
+;; The kid operands of a DxFrame.
+(def- frame-kids ((fr html/DxFrame)) -> (vec html/DxKid)
+  (match fr ((html/DxFrame _ k) k) (_ (vec))))
+
+;; The document operand of a DxKid tag, or "" when it is not a document.
+(def- kid-doc ((k html/DxKid)) -> str
+  (match k ((html/DxDoc d) (html/safehtml-bytes d)) ((html/DxRep _) "")))
+
+;; The frame count of a DxKid tag, or -1 when it is not a repetition.
+(def- kid-frames ((k html/DxKid)) -> i64
+  (match k ((html/DxRep fs) (len fs)) ((html/DxDoc _) -1)))
+
+;; An item frame of a DxKid repetition.
+(def- kid-frame ((k html/DxKid) (i i64)) -> html/DxFrame
+  (match k ((html/DxRep fs) (nth i fs)) (_ (html/html-dx-frame (v/mvc__dx-no-strs) (v/mvc__dx-no-kids)))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((base (v/make-flatacc (list "a") (list 9) nil))
+         (r1 (v/mvc__flat-pfx base 5))
+         (r2 (v/mvc__flat-pfx base "s"))
+         (r3 (v/mvc__flat-pfx-fwd base 5))
+         (r4 (v/mvc__flat-pfx-fwd base "s"))
+         (c0 (v/mvc__flat-init))
+         (c1 (v/mvc__flat-int (v/mvc__flat-str c0 "x") 5))
+         (c2 (v/mvc__flat-doc c1 (v/mvc-html (:em "e"))))
+         (lp (v/mvc__flat-loop (list 1 2 3) (v/mvc__flat-init)
+               (lambda ((x i64) (acc v/FlatAcc)) -> v/FlatAcc (v/mvc__flat-str acc (str x)))))
+         (lr (v/mvc__flat-loop-rev (list 1 2 3) (v/mvc__flat-init)
+               (lambda ((x i64) (acc v/FlatAcc)) -> v/FlatAcc (v/mvc__flat-str acc (str x)))))
+         (kid (v/mvc__dx-loop (list 1 2)
+               (lambda ((x i64)) -> html/DxFrame (html/html-dx-frame (vec (str x))
+                 (vec (html/DxDoc (v/mvc-html (:em (str x)))))))))
+         (folded (v/mvc__fold-html (list "a" "b" "c") (html/html-builder-new)
+               (lambda ((s str) (b html/SafeHtmlBuilder)) -> html/SafeHtmlBuilder
+                 (html/html-sb-close (html/html-sb-text (html/html-sb-open b 'p) s)))))
+         (live (v/mvc__with-live-root (html/html-builder-new)
+               (lambda ((b html/SafeHtmlBuilder)) -> html/SafeHtmlBuilder
+                 (html/html-sb-close (html/html-sb-text (html/html-sb-open b 'p) "hi")))))
+         (opened (html/html-sb-live-root-open (html/html-builder-new)))
+         (live-refused (v/mvc__with-live-root opened
+               (lambda ((b html/SafeHtmlBuilder)) -> html/SafeHtmlBuilder
+                 (html/html-sb-close (html/html-sb-text (html/html-sb-open b 'p) "hi")))))
+         (vrend (html/safehtml-bytes (w-view "<b>&")))
+         (vattr (html/safehtml-bytes (w-attr "a\"<b>&")))
+         (looped (html/safehtml-bytes (w-loop (list 1 2))))
+         (looped-empty (html/safehtml-bytes (w-loop nil)))
+         (laid (html/safehtml-bytes (w-layout "<t>" (w-view "a"))))
+         (two-prog (cat "t" (html/html-prog-char 0) "t" (html/html-prog-char 1)))
+         (acc-rev (v/mvc__flat-str (v/mvc__flat-str (v/mvc__flat-init) "one") "two"))
+         (acc-fwd (v/mvc__flat-str (v/mvc__flat-str (v/mvc__flat-init) "two") "one"))
+         (num-prog (cat "i" "i"))
+         (num-rev (v/mvc__flat-int (v/mvc__flat-int (v/mvc__flat-init) 11) 22))
+         (num-fwd (v/mvc__flat-int (v/mvc__flat-int (v/mvc__flat-init) 22) 11))
+         (doc-prog (cat "m" (html/html-prog-char 0) "m" (html/html-prog-char 1)))
+         (doc-a (v/mvc-html (:em "a")))
+         (doc-b (v/mvc-html (:em "b")))
+         (doc-rev (v/mvc__flat-doc (v/mvc__flat-doc (v/mvc__flat-init) doc-a) doc-b))
+         (doc-fwd (v/mvc__flat-doc (v/mvc__flat-doc (v/mvc__flat-init) doc-b) doc-a))
+         (first-frame (kid-frame kid 0))
+         (second-frame (kid-frame kid 1)))
+    (w/finish (cat
+    (w/check "flat strs" (v/flatacc-strs base) (list "a"))
+    (w/check "flat ints" (v/flatacc-ints base) (list 9))
+    (w/check "flat docs empty" (len (v/flatacc-docs base)) 0)
+    (w/check "pfx int" (v/flatacc-ints r1) (list 5 1 9))
+    (w/check "pfx int strs kept" (v/flatacc-strs r1) (list "a"))
+    (w/check "pfx str" (v/flatacc-strs r2) (list "s" "a"))
+    (w/check "pfx str ints" (v/flatacc-ints r2) (list 0 9))
+    (w/check "pfx fwd int" (v/flatacc-ints r3) (list 1 5 9))
+    (w/check "pfx fwd str" (v/flatacc-strs r4) (list "s" "a"))
+    (w/check "pfx fwd str ints" (v/flatacc-ints r4) (list 0 9))
+    (w/check "init strs" (v/flatacc-strs c0) nil)
+    (w/check "chain strs" (v/flatacc-strs c1) (list "x"))
+    (w/check "chain ints" (v/flatacc-ints c1) (list 5))
+    (w/check "chain docs count" (len (v/flatacc-docs c2)) 1)
+    (w/check "chain doc bytes" (html/safehtml-bytes (car (v/flatacc-docs c2))) "<em>e</em>")
+    (w/check "loop strs" (v/flatacc-strs lp) (list "3" "2" "1"))
+    (w/check "loop ints" (v/flatacc-ints lp) (list 3))
+    (w/check "loop rev strs" (v/flatacc-strs lr) (list "1" "2" "3"))
+    (w/check "loop rev ints" (v/flatacc-ints lr) (list 3))
+    (w/check "render empty" (html/safehtml-bytes (v/mvc__flat-render "" (v/mvc__flat-init) 64)) "")
+    (w/check "render fwd empty" (html/safehtml-bytes (v/mvc__flat-render-fwd "" (v/mvc__flat-init) 64)) "")
+    (w/check "render junk sealed" (html/safehtml-bytes (v/mvc__flat-render "?" (v/mvc__flat-init) 64)) "")
+    (w/check "render fwd junk sealed" (html/safehtml-bytes (v/mvc__flat-render-fwd "?" (v/mvc__flat-init) 64)) "")
+    (w/check "render text" (html/safehtml-bytes (v/mvc__flat-render two-prog acc-rev 1024)) "onetwo")
+    (w/check "render fwd text" (html/safehtml-bytes (v/mvc__flat-render-fwd two-prog acc-fwd 1024)) "onetwo")
+    (w/check "render numbers" (html/safehtml-bytes (v/mvc__flat-render num-prog num-rev 1024)) "1122")
+    (w/check "render fwd numbers" (html/safehtml-bytes (v/mvc__flat-render-fwd num-prog num-fwd 1024)) "1122")
+    (w/check "render docs" (html/safehtml-bytes (v/mvc__flat-render doc-prog doc-rev 1024)) "<em>a</em><em>b</em>")
+    (w/check "render fwd docs"
+      (html/safehtml-bytes (v/mvc__flat-render-fwd doc-prog doc-fwd 1024)) "<em>a</em><em>b</em>")
+    (w/check "dx no strs" (len (v/mvc__dx-no-strs)) 0)
+    (w/check "dx no kids" (len (v/mvc__dx-no-kids)) 0)
+    (w/check "dx loop frames" (kid-frames kid) 2)
+    (w/check "dx loop first strs" (frame-strs first-frame) (vec "1"))
+    (w/check "dx loop second strs" (frame-strs second-frame) (vec "2"))
+    (w/check "dx loop first kids" (len (frame-kids first-frame)) 1)
+    (w/check "dx loop first doc" (kid-doc (at (frame-kids first-frame) 0)) "<em>1</em>")
+    (w/check "dx loop second doc" (kid-doc (at (frame-kids second-frame) 0)) "<em>2</em>")
+    (w/check "dx doc tag" (kid-frames (at (frame-kids first-frame) 0)) -1)
+    (w/check "fold bytes" (html/safehtml-bytes (html/html-sb-finish folded)) "<p>a</p><p>b</p><p>c</p>")
+    (w/check "live bytes" (html/safehtml-bytes (html/html-sb-finish live)) "<div id=\"aw-live-root\"><p>hi</p></div>")
+    (w/check "live refused bytes"
+      (html/safehtml-bytes (html/html-sb-finish live-refused)) "<div id=\"aw-live-root\"></div>")
+    (w/check "defview escaped" vrend "<div>&lt;b&gt;&amp;</div>")
+    (w/check "defview attr escaped" vattr "<a href=\"/q?t=a&quot;&lt;b&gt;&amp;\">go</a>")
+    (w/check "defview loop" looped "<ul><li>1</li><li>2</li></ul>")
+    (w/check "defview loop empty" looped-empty "<ul></ul>")
+    (w/check "deflayout escaped" laid "<html><head><title>&lt;t&gt;</title></head><body><div>a</div></body></html>")
+    ))))
