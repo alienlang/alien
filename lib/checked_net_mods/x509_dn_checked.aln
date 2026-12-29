@@ -1,0 +1,527 @@
+;;; Pure, zero-GC strict RFC 4514 Distinguished Name validator, AVA iterator and canonical emitter
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, no imports, self-tail loops only). All arithmetic stays on
+;;; 61-bit fixnums; only `dn-meta-rc` and `dn-ava-rc` compare full words with `u64<`, because a foreign slot can hold one.
+;;;
+;;; Grammar (RFC 4514 section 3, with the restrictions listed below):
+;;;   DN     = [ RDN *( "," RDN ) ]          RDN = AVA *( "+" AVA )          AVA = type "=" value
+;;;   type   = ALPHA *( ALPHA / DIGIT / "-" )  or  number 1*( "." number )   ; number has no leading zero
+;;;   value  = "#" 1*( HEXDIG HEXDIG )  or  escaped UTF-8 text
+;;;   escape = "\" ( SP / DQUOTE / "#" / "+" / "," / ";" / "<" / "=" / ">" / "\" )  or  "\" HEXDIG HEXDIG
+;;; - Multi-valued RDNs such as `CN=a+UID=1` are part of RFC 4514 and always accepted. `max-avas` bounds them, and a
+;;;   caller that refuses them checks that meta slot 4 is at most 1.
+;;; - Stricter than RFC 4514: the control bytes 0x01..0x1F and 0x7F must be written as `\XX`, like NUL.
+;;; - Unescaped text is strict RFC 3629 UTF-8. The bytes that `\XX` stands for are not checked: `\FF` passes, so a
+;;;   caller that decodes a value has to check the decoded bytes.
+;;; - An unescaped `#` at the start of a value always starts a hexstring. Its BER content is not decoded.
+;;; - RFC 4514 allows an empty value, as in `CN=`. It is refused unless FLAG-ALLOW-EMPTY-VALUE is set.
+;;; - `;` separators, `"..."` quoting and the `OID.` prefix of older RFCs are refused.
+;;; - OID arcs can be of any size. The limits that X.660 sets for the first two (0, 1 or 2, then at most 39 after 0 or 1)
+;;;   hold under FLAG-STRICT-KNOWN-ATTRS only. Without it `9.1=a` passes, as in the grammar of RFC 4512.
+;;; Flags; any other bit is -1:
+;;;   0  FLAG-NONE
+;;;   1  FLAG-ALLOW-EMPTY-DN            accept the empty text, which RFC 4514 allows
+;;;   2  FLAG-ALLOW-SPACES-AROUND-COMMA ignore spaces (0x20) before and after `,` and `+`, as in RFC 1779. A space at
+;;;                                     either end of the text, around `=`, or directly after `=` is still refused.
+;;;   4  FLAG-ALLOW-EMPTY-VALUE         accept `CN=`
+;;;   8  FLAG-STRICT-KNOWN-ATTRS        accept only CN, L, ST, O, OU, C, STREET, DC, UID (in any case) and OIDs that
+;;;                                     X.660 allows: `2.999=a` passes, `9.1=a` and `1.40=a` do not
+;;; Budgets, all >= 0: `max-len` bytes in `[start, end)`, `max-rdns` RDNs, and `max-avas` AVAs in the whole DN.
+;;;
+;;; Error codes. Arguments and the length budget come first, then the scan goes left to right and the first failure
+;;; wins. Offsets are absolute; unless noted, it is the offset of the first byte that cannot be there (`end` if missing).
+;;;   -1  bad bounds, budgets, flags, `wp`, iterator position or meta buffer (offset -1)
+;;;   -2  longer than `max-len` (offset `start + max-len`), whatever the bytes are
+;;;   -3  empty DN without FLAG-ALLOW-EMPTY-DN (offset `start`)
+;;;   -4  no attribute type where one is due, also after a trailing separator; or no `=` after a type
+;;;   -5  malformed numeric OID: leading zero, empty arc or a single arc; under FLAG-STRICT-KNOWN-ATTRS also a digit that
+;;;       takes the first arc above 2, or the second one above 39 after 0 or 1
+;;;   -6  other attribute name under FLAG-STRICT-KNOWN-ATTRS (offset of its first byte; checked at its `=`)
+;;;   -7  empty value without FLAG-ALLOW-EMPTY-VALUE
+;;;   -8  malformed hexstring: no digits, an odd number of digits, or another byte
+;;;   -9  unescaped space at the start of a value (its offset) or at the end (offset of the last one)
+;;;   -10 unescaped `"`, `;`, `<`, `>`, control byte or DEL
+;;;   -11 `\` before neither an escapable character nor two hex digits (offset after what is valid)
+;;;   -12 malformed UTF-8 (offset of the first byte of the sequence)
+;;;   -13 more than `max-rdns` RDNs (offset `start`, or after the `,`, before anything there is looked at)
+;;;   -14 more than `max-avas` AVAs (offset `start`, or after the `+` or `,`; -13 comes first)
+;;;   -15 the canonical text does not fit (only from `dn-emit-canonical-check`). Without FLAG-ALLOW-SPACES-AROUND-COMMA it
+;;;       is as long as the text itself, so -15 comes right after -1, -2 and -3, before any byte is read. With that flag
+;;;       the size is known only after the scan, so -15 comes last.
+;;;
+;;; Meta buffer (one caller-owned `!i64-vec` of at least 12 slots, reusable without clearing):
+;;; [0] error code or 0, [1] error offset or -1, [2] RDNs, [3] AVAs, [4] most AVAs in one RDN, [5] hexstring values,
+;;; [6] escapes, [7] numeric OID types, [8] what the text used: 1 empty DN, 2 ignored spaces, 4 empty value,
+;;; 8 attribute name outside the table (each the flag that decides about it), [9] canonical length, [10] offset and
+;;; [11] length of the first type (-1, -1 for the empty DN). Every call rewrites these twelve; on error slots 2..11 are
+;;; -1. Slots from 12 on are never touched. A buffer under 12 slots is left as it is, and `dn-meta-rc` reports -1.
+;;;
+;;; AVA buffer of `dn-next-ava-into` (at least 8 slots, same rules): [0] type offset, [1] type length, [2] value offset,
+;;; [3] value length without ignored spaces, [4] RDN index from 0, [5] hexstring (0/1), [6] offset of the next AVA or -1
+;;; after the last one, [7] 0, 1 when the DN is empty, or an error code. Unless slot 7 is 0, slots 0..6 are -1.
+;;;
+;;; Canonical text: no ignored spaces, the nine known names in upper case, hex digits of `\XX` and `#...` in upper case.
+;;; Other names, OIDs, the choice of escape and the order of a multi-valued RDN stay as written, so two equal names can
+;;; still have different canonical texts. It is no substitute for the matching rules of RFC 5280.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module x509_dn_checked
+  (export FLAG-NONE FLAG-ALLOW-EMPTY-DN FLAG-ALLOW-SPACES-AROUND-COMMA FLAG-ALLOW-EMPTY-VALUE FLAG-STRICT-KNOWN-ATTRS
+          dn-meta-new dn-meta-rc dn-validate-into dn-validate dn-valid? dn-err-msg
+          dn-ava-new dn-ava-rc dn-next-ava-into
+          dn-canonical-size dn-emit-canonical-check dn-emit-canonical-into)
+
+  ;; ============================================================================
+  ;; 1. Flags, bytes and caller-owned buffers
+  ;; ============================================================================
+
+  ;; Plain RFC 4514 text with at least one RDN and no empty value.
+  (def FLAG-NONE () -> i64 0)
+  ;; Accept the empty DN.
+  (def FLAG-ALLOW-EMPTY-DN () -> i64 1)
+  ;; Ignore spaces before and after `,` and `+`.
+  (def FLAG-ALLOW-SPACES-AROUND-COMMA () -> i64 2)
+  ;; Accept a type without a value, as in `CN=`.
+  (def FLAG-ALLOW-EMPTY-VALUE () -> i64 4)
+  ;; Accept only the nine RFC 4514 table names, and OIDs in the X.660 limits: root arc 0..2, then 0..39 under 0 and 1.
+  (def FLAG-STRICT-KNOWN-ATTRS () -> i64 8)
+
+  ;; True iff `flags` has `bit`.
+  (def- flag? ((flags i64) (bit i64)) -> bool
+    (not (fx= (fxand flags bit) 0)))
+
+  ;; Byte `i` of the text that stops at `end`, or -1 from `end` on, so no caller can look past its span.
+  (def- peek ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (fx< i end) (u8-vec-ref buf i) -1))
+
+  ;; Fresh meta buffer, all -1 (reads as an error until it is filled).
+  (def dn-meta-new () -> !i64-vec
+    (i64-vec-make 12 -1))
+
+  ;; Fresh AVA buffer, all -1.
+  (def dn-ava-new () -> !i64-vec
+    (i64-vec-make 8 -1))
+
+  ;; Result code held in a meta buffer: 0 or a negative error (-1 for a short buffer or an impossible code). `u64<` takes
+  ;; the word without boxing it; read as unsigned, only -14..-1 lie above its last limit.
+  (def dn-meta-rc ((w &i64-vec)) -> i64
+    (cond
+      ((fx< (i64-vec-len w) 12) -1)
+      ((u64< (i64-vec-ref w 0) 1) 0)
+      ((u64< (i64-vec-ref w 0) -14) -1)
+      (t (i64-vec-ref w 0))))
+
+  ;; Result code held in an AVA buffer: 0, 1 for an empty DN, or a negative error. The iterator has no budgets, so it
+  ;; never gives -2, -13 or -14, and these read as -1 like any other impossible code.
+  (def dn-ava-rc ((w &i64-vec)) -> i64
+    (cond
+      ((fx< (i64-vec-len w) 8) -1)
+      ((u64< (i64-vec-ref w 7) 2) (i64-vec-ref w 7))
+      ((u64< (i64-vec-ref w 7) -12) -1)
+      (t (let ((rc (i64-vec-ref w 7))) (if (fx= rc -2) -1 rc)))))
+
+  ;; Store `v` in the slots `i..n-1`.
+  (def- fill ((w !i64-vec) (i i64) (n i64) (v i64)) -> !i64-vec
+    (decreases (fx- n i))
+    (if (fx>= i n) w (fill (i64-vec-set w i v) (fx+ i 1) n v)))
+
+  ;; Add `n` to slot `i`.
+  (def- bump ((w !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (let ((v (i64-vec-ref w i))) (i64-vec-set w i (fx+ v n))))
+
+  ;; ============================================================================
+  ;; 2. One attribute type and value. The scanners return an offset, or `-(offset * 16 + n)` for error code `-n`; a
+  ;;    scanned value gives twice the offset of its end, plus 1 when it has an escape.
+  ;; ============================================================================
+
+  ;; Pack error `-n` at `off` (buffer lengths keep this far below 2^60).
+  (def- fault ((off i64) (n i64)) -> i64
+    (fx- (fx+ (fx* off 16) n)))
+
+  ;; Error code of a packed error, or `r` itself when it is none.
+  (def- unpack ((r i64)) -> i64
+    (if (fx< r 0) (fx- (fxand (fx- r) 15)) r))
+
+  ;; Record a packed error. Bad arguments are packed at offset 0, which no other failure does with their code.
+  (def- fail ((w !i64-vec) (r i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (fill w 2 12 -1) 0 (unpack r)) 1 (if (fx= r -1) -1 (fxshr (fx- r) 4))))
+
+  ;; ASCII digit.
+  (def- digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; ASCII letter of either case. Clearing bit 5 maps only `a..z` onto `A..Z`, and -1 to 223.
+  (def- alpha? ((b i64)) -> bool
+    (let ((c (fxand b 223))) (and (fx>= c 65) (fx<= c 90))))
+
+  ;; Hex digit of either case.
+  (def- hex? ((b i64)) -> bool
+    (or (digit? b) (let ((c (fxand b 223))) (and (fx>= c 65) (fx<= c 70)))))
+
+  ;; `,`, `+` or the end of the text.
+  (def- stop? ((b i64)) -> bool
+    (or (fx= b 44) (fx= b 43) (fx< b 0)))
+
+  ;; First offset from `p` on that holds no space, at most `end`.
+  (def- skip-sp ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (decreases (fx- end p))
+    (if (fx= (peek buf p end) 32) (skip-sp buf (fx+ p 1) end) p))
+
+  ;; Offset of the `=` after the attribute name that goes on at `p`.
+  (def- name-loop ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (decreases (fx- end p))
+    (let ((b (peek buf p end)))
+      (cond
+        ((or (alpha? b) (digit? b) (fx= b 45)) (name-loop buf (fx+ p 1) end))
+        ((fx= b 61) p)
+        (t (fault p 4)))))
+
+  ;; Offset of the `=` after the OID that goes on at `p`. `arc` is 0 where an arc is due, 1 after a zero, and 2 inside
+  ;; any other arc; `dots` is 1 once there was a `.`.
+  (def- oid-loop ((buf &u8-vec) (p i64) (end i64) (arc i64) (dots i64)) -> i64
+    (decreases (fx- end p))
+    (let ((b (peek buf p end)))
+      (cond
+        ((digit? b)
+         (if (fx= arc 1) (fault p 5) (oid-loop buf (fx+ p 1) end (if (and (fx= arc 0) (fx= b 48)) 1 2) dots)))
+        ((fx= arc 0) (fault p 5))
+        ((fx= b 46) (oid-loop buf (fx+ p 1) end 0 1))
+        ((fx= dots 0) (fault p 5))
+        ((fx= b 61) p)
+        (t (fault p 4)))))
+
+  ;; Offset of the first digit that breaks the X.660 limits of the first two arcs of the OID at `p`, or -1. Other faults
+  ;; are left to `oid-loop`, unless they are at the same digit.
+  (def- root-fault ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((a (u8-vec-ref buf p)) (b (peek buf (fx+ p 2) end)))
+      (cond
+        ((fx> a 50) p)
+        ((digit? (peek buf (fx+ p 1) end)) (fx+ p 1))
+        ;; Only a second arc of two or more digits after `0.` or `1.` can still be too large.
+        ((or (fx= a 50) (not (fx= (peek buf (fx+ p 1) end) 46)) (not (digit? b)) (not (digit? (peek buf (fx+ p 3) end)))) -1)
+        ((or (fx= b 48) (fx> b 51)) (fx+ p 3))
+        ((digit? (peek buf (fx+ p 4) end)) (fx+ p 4))
+        (t -1))))
+
+  ;; Offset of the `=` after the attribute type due at `p`.
+  (def- scan-type ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> i64
+    (let ((b (peek buf p end)))
+      (cond
+        ((alpha? b) (name-loop buf (fx+ p 1) end))
+        ((digit? b)
+         (let ((x (if (flag? flags 8) (root-fault buf p end) -1))) (if (fx< x 0) (oid-loop buf p end 0 0) (fault x 5))))
+        (t (fault p 4)))))
+
+  ;; `buf[p..e)` with letters in upper case, read as a big-endian number after `k`. No other name byte becomes a letter.
+  (def- name-key ((buf &u8-vec) (p i64) (e i64) (k i64)) -> i64
+    (decreases (fx- e p))
+    (if (fx>= p e) k (name-key buf (fx+ p 1) e (fx+ (fx* k 256) (fxand (u8-vec-ref buf p) 223)))))
+
+  ;; True iff the valid type `buf[p..e)` is one of the nine names of the RFC 4514 table.
+  (def- known? ((buf &u8-vec) (p i64) (e i64)) -> bool
+    (if (fx> (fx- e p) 6) nil
+      (case (name-key buf p e 0)
+        ;; CN, L, ST, O, OU, C, STREET, DC, UID
+        ((17230 76 21332 79 20309 67 91621622629716 17475 5589316) t)
+        (else nil))))
+
+  ;; True iff the valid type `buf[p..e)` is a name outside the table.
+  (def- other-name? ((buf &u8-vec) (p i64) (e i64)) -> bool
+    (not (or (digit? (u8-vec-ref buf p)) (known? buf p e))))
+
+  ;; End of the hexstring whose next digit pair, if any, is at `p`.
+  (def- hex-loop ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> i64
+    (decreases (fx- end p))
+    (let ((b (peek buf p end)))
+      (cond
+        ((hex? b) (if (hex? (peek buf (fx+ p 1) end)) (hex-loop buf (fx+ p 2) end flags) (fault (fx+ p 1) 8)))
+        ((stop? b) (fx* 2 p))
+        ;; Spaces that lead to a separator end the digits too, when they are ignored.
+        ((and (flag? flags 2) (let ((c (peek buf (skip-sp buf p end) end))) (or (fx= c 44) (fx= c 43)))) (fx* 2 p))
+        (t (fault p 8)))))
+
+  ;; Offset after the escape whose `\` is at `p`.
+  (def- escape-end ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((b (peek buf (fx+ p 1) end)))
+      (cond
+        ((hex? b) (if (hex? (peek buf (fx+ p 2) end)) (fx+ p 3) (fault (fx+ p 2) 11)))
+        ((case b ((32 34 35 43 44 59 60 61 62 92) t) (else nil)) (fx+ p 2))
+        (t (fault (fx+ p 1) 11)))))
+
+  ;; True iff byte `i` lies in `lo..hi`.
+  (def- in-range? ((buf &u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (let ((b (peek buf i end))) (and (fx>= b lo) (fx<= b hi))))
+
+  ;; Offset after the RFC 3629 sequence that starts with the byte `b >= 128` at `p`.
+  (def- utf8-end ((buf &u8-vec) (p i64) (end i64) (b i64)) -> i64
+    (cond
+      ((or (fx< b 194) (fx> b 244)) (fault p 12))
+      ;; The second byte excludes overlong forms (E0, F0), surrogates (ED) and code points above U+10FFFF (F4).
+      ((not (in-range? buf (fx+ p 1) end (case b (224 160) (240 144) (else 128)) (case b (237 159) (244 143) (else 191))))
+       (fault p 12))
+      ((fx< b 224) (fx+ p 2))
+      ((not (in-range? buf (fx+ p 2) end 128 191)) (fault p 12))
+      ((fx< b 240) (fx+ p 3))
+      ((not (in-range? buf (fx+ p 3) end 128 191)) (fault p 12))
+      (t (fx+ p 4))))
+
+  ;; True for a byte below 128 that has to be escaped wherever it is.
+  (def- forbidden? ((b i64)) -> bool
+    (or (fx< b 32) (case b ((34 59 60 62 127) t) (else nil))))
+
+  ;; End of the text value that goes on at `p`. `z` is the offset after its last byte that is no unescaped space, and
+  ;; `esc` is 1 after an escape.
+  (def- text-loop ((buf &u8-vec) (p i64) (end i64) (flags i64) (z i64) (esc i64)) -> i64
+    (decreases (fx- end p))
+    (let ((b (peek buf p end)))
+      (cond
+        ((stop? b)
+         (if (or (fx= z p) (and (flag? flags 2) (fx>= b 0))) (fx+ (fx* 2 z) esc) (fault (fx- p 1) 9)))
+        ((fx= b 32) (text-loop buf (fx+ p 1) end flags z esc))
+        ((fx= b 92)
+         (let ((q (escape-end buf p end))) (if (fx< q 0) q (text-loop buf q end flags q 1))))
+        ((fx>= b 128)
+         (let ((q (utf8-end buf p end b))) (if (fx< q 0) q (text-loop buf q end flags q esc))))
+        ((forbidden? b) (fault p 10))
+        (t (text-loop buf (fx+ p 1) end flags (fx+ p 1) esc)))))
+
+  ;; End of the value due at `v`.
+  (def- scan-value ((buf &u8-vec) (v i64) (end i64) (flags i64)) -> i64
+    (let ((b (peek buf v end)))
+      (cond
+        ((stop? b) (if (flag? flags 4) (fx* 2 v) (fault v 7)))
+        ((fx= b 32) (fault v 9))
+        ((not (fx= b 35)) (text-loop buf v end flags v 0))
+        ((hex? (peek buf (fx+ v 1) end)) (hex-loop buf (fx+ v 1) end flags))
+        (t (fault (fx+ v 1) 8)))))
+
+  ;; End of the value of the AVA at `q` whose type was scanned as `e`.
+  (def- scan-rest ((buf &u8-vec) (q i64) (e i64) (end i64) (flags i64)) -> i64
+    (cond
+      ((fx< e 0) e)
+      ((and (flag? flags 8) (other-name? buf q e)) (fault q 6))
+      (t (scan-value buf (fx+ e 1) end flags))))
+
+  ;; Offset of the type of the AVA due at `p`, after spaces that `flags` ignore. The first AVA has none before it.
+  (def- type-at ((buf &u8-vec) (start i64) (p i64) (end i64) (flags i64)) -> i64
+    (if (and (flag? flags 2) (fx> p start)) (skip-sp buf p end) p))
+
+  ;; ============================================================================
+  ;; 3. Whole names
+  ;; ============================================================================
+
+  ;; True iff `[start, end)` lies in a buffer of `blen` bytes and `flags` has only known bits.
+  (def- span-ok? ((blen i64) (start i64) (end i64) (flags i64)) -> bool
+    (and (fx>= start 0) (fx<= start end) (fx<= end blen) (fx>= flags 0) (fx<= flags 15)))
+
+  ;; 0, or the packed error that is known before any byte is read.
+  (def- arg-fault ((blen i64) (start i64) (end i64) (max-len i64) (max-rdns i64) (max-avas i64) (flags i64)) -> i64
+    (cond
+      ((or (not (span-ok? blen start end flags)) (fx< max-len 0) (fx< max-rdns 0) (fx< max-avas 0)) -1)
+      ((fx> (fx- end start) max-len) (fault (fx+ start max-len) 2))
+      ((and (fx= start end) (not (flag? flags 1))) (fault start 3))
+      (t 0)))
+
+  ;; Packed error when the AVA due at `p`, number `avas` in RDN number `rdns`, exceeds a budget, else 0.
+  (def- over-budget ((p i64) (rdns i64) (avas i64) (max-rdns i64) (max-avas i64)) -> i64
+    (cond ((fx> rdns max-rdns) (fault p 13)) ((fx> avas max-avas) (fault p 14)) (t 0)))
+
+  ;; Escapes in the valid value `buf[p..e)`, after `n` earlier ones.
+  (def- count-escapes ((buf &u8-vec) (p i64) (e i64) (n i64)) -> i64
+    (decreases (fx- e p))
+    (cond
+      ((fx>= p e) n)
+      ((fx= (u8-vec-ref buf p) 92) (count-escapes buf (fx+ p 2) e (fx+ n 1)))
+      (t (count-escapes buf (fx+ p 1) e n))))
+
+  ;; Count the valid AVA with its type at `q`, `=` at `e` and value scanned as `r`, number `in-rdn` of its RDN.
+  ;; `pad` tells whether spaces around it were ignored.
+  (def- note-ava ((w !i64-vec) (buf &u8-vec) (q i64) (e i64) (r i64) (in-rdn i64) (pad bool)) -> !i64-vec
+    (let* ((v (fx+ e 1)) (z (fxshr r 1)) (most (i64-vec-ref w 4)) (used (i64-vec-ref w 8))
+           (now (fx+ (if pad 2 0) (fx+ (if (fx= v z) 4 0) (if (other-name? buf q e) 8 0))))
+           ((w1 !i64-vec) (if (fx> in-rdn most) (i64-vec-set w 4 in-rdn) w))
+           ((w2 !i64-vec) (if (and (fx< v z) (fx= (u8-vec-ref buf v) 35)) (bump w1 5 1) w1))
+           ((w3 !i64-vec) (if (fx= (fxand r 1) 1) (bump w2 6 (count-escapes buf v z 0)) w2))
+           ((w4 !i64-vec) (if (digit? (u8-vec-ref buf q)) (bump w3 7 1) w3))
+           ((w5 !i64-vec) (i64-vec-set w4 8 (fxor used now))))
+      (bump w5 9 (fx- z q))))
+
+  ;; Scan the AVA due at `p`, number `avas` in RDN number `rdns` and number `in-rdn` there, and all after it. Slots 4..9
+  ;; of `w` count what is before `p`.
+  (def- dn-loop ((buf &u8-vec) (start i64) (p i64) (end i64) (max-rdns i64) (max-avas i64) (flags i64) (rdns i64)
+                 (avas i64) (in-rdn i64) (w !i64-vec)) -> !i64-vec
+    (decreases (fx- end p))
+    (let ((o (over-budget p rdns avas max-rdns max-avas)))
+      (if (fx< o 0) (fail w o)
+        (let* ((q (type-at buf start p end flags)) (e (scan-type buf q end flags)) (r (scan-rest buf q e end flags)))
+          (if (fx< r 0) (fail w r)
+            (let* ((z (fxshr r 1)) (d (skip-sp buf z end)) (b (peek buf d end))
+                   ((w1 !i64-vec) (if (fx= avas 1) (i64-vec-set (i64-vec-set w 10 q) 11 (fx- e q)) w))
+                   ((w2 !i64-vec) (note-ava w1 buf q e r in-rdn (or (fx< p q) (fx< z d)))))
+              (cond
+                ((fx< b 0) (i64-vec-set (i64-vec-set w2 2 rdns) 3 avas))
+                ((fx= b 44)
+                 (dn-loop buf start (fx+ d 1) end max-rdns max-avas flags (fx+ rdns 1) (fx+ avas 1) 1 (bump w2 9 1)))
+                (t (dn-loop buf start (fx+ d 1) end max-rdns max-avas flags rdns (fx+ avas 1) (fx+ in-rdn 1)
+                            (bump w2 9 1))))))))))
+
+  ;; Validate `buf[start..end)` as one DN and fill the first twelve slots of `w`. Allocates nothing.
+  (def dn-validate-into ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-rdns i64) (max-avas i64) (flags i64)
+                         (w !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len w) 12) w
+      (let ((r (arg-fault (u8-vec-len buf) start end max-len max-rdns max-avas flags)))
+        (cond
+          ((fx< r 0) (fail w r))
+          ((fx= start end) (fill (i64-vec-set (i64-vec-set (fill w 0 10 0) 1 -1) 8 1) 10 12 -1))
+          (t (dn-loop buf start start end max-rdns max-avas flags 1 1 1 (i64-vec-set (fill w 0 12 0) 1 -1)))))))
+
+  ;; Result code only: 0 or a negative error. A convenience that allocates one meta buffer per call.
+  (def dn-validate ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-rdns i64) (max-avas i64) (flags i64)) -> i64
+    (dn-meta-rc (dn-validate-into buf start end max-len max-rdns max-avas flags (dn-meta-new))))
+
+  ;; True iff `dn-validate` returns 0. Allocates one meta buffer per call too.
+  (def dn-valid? ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-rdns i64) (max-avas i64) (flags i64)) -> bool
+    (fx= (dn-validate buf start end max-len max-rdns max-avas flags) 0))
+
+  ;; ============================================================================
+  ;; 4. Iterator
+  ;; ============================================================================
+
+  ;; Number of `\` directly before `p`, not before `start`, plus `n`.
+  (def- slashes ((buf &u8-vec) (start i64) (p i64) (n i64)) -> i64
+    (decreases (fx- p start))
+    (if (and (fx> p start) (fx= (u8-vec-ref buf (fx- p 1)) 92)) (slashes buf start (fx- p 1) (fx+ n 1)) n))
+
+  ;; Offset after the last separator before `p` that is not escaped, or `start` when there is none.
+  (def- ava-start ((buf &u8-vec) (start i64) (p i64)) -> i64
+    (decreases (fx- p start))
+    (cond
+      ((fx<= p start) start)
+      ((and (case (u8-vec-ref buf (fx- p 1)) ((43 44) t) (else nil)) (fx= (fxand (slashes buf start (fx- p 1) 0) 1) 0)) p)
+      (t (ava-start buf start (fx- p 1)))))
+
+  ;; True iff the `,` or `+` at `c` ends a valid AVA. Reads nothing but that AVA, so a walk stays linear.
+  (def- ends-ava? ((buf &u8-vec) (start i64) (c i64) (flags i64)) -> bool
+    (let* ((end (fx+ c 1)) (q (type-at buf start (ava-start buf start c) end flags))
+           (r (scan-rest buf q (scan-type buf q end flags) end flags)))
+      (and (fx>= r 0) (fx= (skip-sp buf (fxshr r 1) end) c))))
+
+  ;; RDN index of the AVA due at `pos` when the AVA before it is in RDN `idx`, or -1 for a position that no AVA can have.
+  (def- rdn-at ((buf &u8-vec) (start i64) (pos i64) (end i64) (idx i64) (flags i64)) -> i64
+    (cond
+      ((or (fx< pos start) (fx> pos end) (fx< idx 0) (fx> idx (fx- pos start))) -1)
+      ((fx= pos start) 0)
+      (t (let ((next (case (u8-vec-ref buf (fx- pos 1)) (43 idx) (44 (fx+ idx 1)) (else -1))))
+           (if (and (fx>= next 0) (ends-ava? buf start (fx- pos 1) flags)) next -1)))))
+
+  ;; Read the AVA at `pos` of the DN `buf[start..end)` into the first eight slots of `w`. Start with `pos = start` and
+  ;; `rdn-idx = 0`; go on with slots 6 and 4 of the last result until slot 6 is -1. Each AVA is fully checked, so the
+  ;; walk accepts exactly the names that `dn-validate-into` accepts, budgets aside, but an error can come after good
+  ;; AVAs: validate first when that matters. Any `pos` other than `start` has to follow the separator of a valid AVA, or
+  ;; the code is -1; a wrong `rdn-idx` and faults before that AVA are not detected. Allocates nothing.
+  (def dn-next-ava-into ((buf &u8-vec) (start i64) (end i64) (pos i64) (rdn-idx i64) (flags i64) (w !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len w) 8) w
+      (let ((idx (if (span-ok? (u8-vec-len buf) start end flags) (rdn-at buf start pos end rdn-idx flags) -1)))
+        (cond
+          ((fx< idx 0) (fill w 0 8 -1))
+          ((fx= start end) (i64-vec-set (fill w 0 7 -1) 7 (if (flag? flags 1) 1 -3)))
+          (t
+           (let* ((q (type-at buf start pos end flags)) (e (scan-type buf q end flags)) (r (scan-rest buf q e end flags)))
+             (if (fx< r 0) (i64-vec-set (fill w 0 7 -1) 7 (unpack r))
+               (let* ((v (fx+ e 1)) (z (fxshr r 1)) (d (skip-sp buf z end))
+                      ((w1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set w 0 q) 1 (fx- e q)) 2 v))
+                      ((w2 !i64-vec) (i64-vec-set (i64-vec-set w1 3 (fx- z v)) 4 idx))
+                      ((w3 !i64-vec) (i64-vec-set w2 5 (if (fx= (peek buf v z) 35) 1 0))))
+                 (i64-vec-set (i64-vec-set w3 6 (if (fx< d end) (fx+ d 1) -1)) 7 0)))))))))
+
+  ;; ============================================================================
+  ;; 5. Canonical emitter
+  ;; ============================================================================
+
+  ;; Canonical length of the AVA due at `p` and all after it, plus `n`, or a packed error. Counts as `dn-loop` does.
+  (def- size-loop ((buf &u8-vec) (start i64) (p i64) (end i64) (max-rdns i64) (max-avas i64) (flags i64) (rdns i64)
+                   (avas i64) (n i64)) -> i64
+    (decreases (fx- end p))
+    (let ((o (over-budget p rdns avas max-rdns max-avas)))
+      (if (fx< o 0) o
+        (let* ((q (type-at buf start p end flags)) (r (scan-rest buf q (scan-type buf q end flags) end flags)))
+          (if (fx< r 0) r
+            (let* ((z (fxshr r 1)) (d (skip-sp buf z end)) (b (peek buf d end)) (k (fx+ n (fx- z q))))
+              (if (fx< b 0) k
+                (size-loop buf start (fx+ d 1) end max-rdns max-avas flags (if (fx= b 44) (fx+ rdns 1) rdns)
+                           (fx+ avas 1) (fx+ k 1)))))))))
+
+  ;; Exact size of the canonical text of the DN `buf[start..end)`, or the code `dn-validate` gives. Allocates nothing.
+  (def dn-canonical-size ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-rdns i64) (max-avas i64) (flags i64))
+      -> i64
+    (let ((r (arg-fault (u8-vec-len buf) start end max-len max-rdns max-avas flags)))
+      (cond
+        ((fx< r 0) (unpack r))
+        ((fx= start end) 0)
+        (t (unpack (size-loop buf start start end max-rdns max-avas flags 1 1 0))))))
+
+  ;; Bytes that `dn-emit-canonical-into` would write at `wp` of a buffer of `dlen` bytes, or a negative code. A `wp`
+  ;; outside `0..dlen` is -1 before any byte is read. -15 means that the text does not fit; unless spaces are ignored it
+  ;; comes before any byte is read too, so the text can still have faults of its own. Allocates nothing.
+  (def dn-emit-canonical-check ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-rdns i64) (max-avas i64)
+                                (flags i64) (dlen i64) (wp i64)) -> i64
+    (if (or (fx< wp 0) (fx> wp dlen)) -1
+      (let ((r (arg-fault (u8-vec-len buf) start end max-len max-rdns max-avas flags)) (room (fx- dlen wp)))
+        (cond
+          ((fx< r 0) (unpack r))
+          ((and (not (flag? flags 2)) (fx> (fx- end start) room)) -15)
+          (t (let ((n (dn-canonical-size buf start end max-len max-rdns max-avas flags))) (if (fx> n room) -15 n)))))))
+
+  ;; Copy `src[p..e)` to `out[wp..)`, with every byte masked by `mask`.
+  (def- copy-masked ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (e i64) (mask i64)) -> !u8-vec
+    (decreases (fx- e p))
+    (if (fx>= p e) out
+      (copy-masked (u8-vec-set out wp (fxand (u8-vec-ref src p) mask)) (fx+ wp 1) src (fx+ p 1) e mask)))
+
+  ;; The byte `b` of a hexstring or directly after a `\`, with `a..f` in upper case. No other such byte is above 96.
+  (def- upper-hex ((b i64)) -> i64
+    (if (fx> b 96) (fx- b 32) b))
+
+  ;; Copy the valid value `src[p..e)` to `out[wp..)`, with the next `up` bytes and the digits of each `\XX` in upper case.
+  (def- copy-value ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (e i64) (up i64)) -> !u8-vec
+    (decreases (fx- e p))
+    (if (fx>= p e) out
+      (let ((b (u8-vec-ref src p)))
+        (cond
+          ((fx> up 0) (copy-value (u8-vec-set out wp (upper-hex b)) (fx+ wp 1) src (fx+ p 1) e (fx- up 1)))
+          ((fx= b 92)
+           ;; The byte after a `\` is copied with it, since it can be a `\` too.
+           (let ((c (u8-vec-ref src (fx+ p 1))))
+             (copy-value (u8-vec-set (u8-vec-set out wp 92) (fx+ wp 1) (upper-hex c)) (fx+ wp 2) src (fx+ p 2) e
+                         (if (hex? c) 1 0))))
+          (t (copy-value (u8-vec-set out wp b) (fx+ wp 1) src (fx+ p 1) e 0))))))
+
+  ;; Write the canonical text of the valid AVA due at `p` and of all after it at `out[wp..)`.
+  (def- emit-loop ((out !u8-vec) (wp i64) (buf &u8-vec) (start i64) (p i64) (end i64) (flags i64)) -> !u8-vec
+    (decreases (fx- end p))
+    (let* ((q (type-at buf start p end flags)) (e (scan-type buf q end flags)) (v (fx+ e 1))
+           (z (fxshr (scan-value buf v end flags) 1)) (d (skip-sp buf z end)) (vp (fx+ wp (fx- v q)))
+           ((o1 !u8-vec) (copy-masked out wp buf q e (if (known? buf q e) 223 255)))
+           ((o2 !u8-vec) (u8-vec-set o1 (fx- vp 1) 61))
+           ((o3 !u8-vec) (copy-value o2 vp buf v z (if (fx= (peek buf v z) 35) (fx- z v) 0))))
+      (if (fx>= d end) o3
+        (let ((sp (fx+ vp (fx- z v))))
+          (emit-loop (u8-vec-set o3 sp (u8-vec-ref buf d)) (fx+ sp 1) buf start (fx+ d 1) end flags)))))
+
+  ;; Write the canonical text of the DN `buf[start..end)` at `dst[wp..)`, or leave `dst` untouched when
+  ;; `dn-emit-canonical-check` reports an error. Allocates nothing.
+  (def dn-emit-canonical-into ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-rdns i64) (max-avas i64)
+                               (flags i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx<= (dn-emit-canonical-check buf start end max-len max-rdns max-avas flags (u8-vec-len dst) wp) 0) dst
+      (emit-loop dst wp buf start start end flags)))
+
+  ;; Short description of a result code.
+  (def dn-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok") (-1 "bad bounds, budgets, flags, write offset, iterator position or buffer")
+      (-2 "longer than max-len") (-3 "empty name refused by flags") (-4 "no attribute type or no = after it")
+      (-5 "malformed numeric OID") (-6 "unknown attribute name refused by flags") (-7 "empty value refused by flags")
+      (-8 "malformed hexstring") (-9 "unescaped space at the start or end of a value")
+      (-10 "character that must be escaped") (-11 "malformed escape") (-12 "malformed UTF-8")
+      (-13 "more than max-rdns RDNs") (-14 "more than max-avas attributes") (-15 "canonical text does not fit")
+      (else "unknown x509_dn_checked error"))))

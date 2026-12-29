@@ -1,0 +1,965 @@
+;;; Tests for lib/checked_net_mods/x509_dn_checked.aln (--caps none --strict-types --fail-on-opt-fallback):
+;;; - valid names in all twelve slots with their canonical text, with exact budgets and with each budget one short
+;;; - every error code with its exact absolute offset at zero and nonzero `start`, in a span cut out of a longer buffer
+;;;   whose neighbors would continue the last token: `,` `+` `=` `\` `#` `.` a space, `A`, `0` or a UTF-8 tail byte
+;;; - the AVA iterator over every one of those names, also up to the error of an invalid one
+;;; - bad caller arguments up to the integer limits, short and reused buffers, foreign slots, 20,000 AVAs
+;;; - the emitter at zero and nonzero write offsets: exact fit, one byte short, canaries
+;;; - a second parser that works on strings and builds a list of AVAs, against slots, codes, offsets, iterator and
+;;;   canonical text for enumerated texts, random names, one-byte edits of them and every byte value
+;;; - an allocation probe that takes every function through each kind of token, error and early exit, and prints a figure
+;;;   that every round adds to, so a loop that stops early shows up
+;;; - a probe that makes a million calls of each kind that has to stop early in a text of 1 MiB, some of them in one of
+;;;   spaces only; the runner limits its time
+(import x509_dn_checked :as d)
+
+;; ============================================================================
+;; Helpers
+;; ============================================================================
+
+;; Fail loudly unless `got` equals `want`.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Fail loudly unless `ok` holds.
+(def- ok! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name))))
+
+;; Fail loudly unless the strings are equal.
+(def- str! ((name str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; Copy the bytes of `s` from index `i` to `out`.
+(def- put-str ((out !u8-vec) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str (u8-vec-set out i (byte s i)) s (fx+ i 1))))
+
+;; Bytes of `s` as a fresh vector.
+(def- vec-of ((s str)) -> !u8-vec
+  (put-str (u8-vec-make (len s) 0) s 0))
+
+;; `v[i..n)` as a string.
+(def- str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; The whole vector as a string.
+(def- str-of ((v &u8-vec)) -> str
+  (str-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v))))
+
+;; `n` copies of `s` appended to `sb`.
+(def- rep-loop ((n i64) (s str) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop (fx- n 1) s (strbuf-push-str! sb s))))
+
+;; `n` copies of `s`.
+(def- rep ((n i64) (s str)) -> str
+  (rep-loop n s (strbuf-new (fx+ 1 (fx* n (len s))))))
+
+;; One-byte string.
+(def- chr ((b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+;; `n` canary bytes (170).
+(def- pad ((n i64)) -> str
+  (rep n (chr 170)))
+
+;; Neighbor `i`: each one could continue or end the token beside it. The last one is a UTF-8 tail byte.
+(def- neighbor ((i i64)) -> str
+  (let ((j (mod i 10))) (if (fx= j 9) (chr 128) (sub ",+=\\#. A0" j (fx+ j 1)))))
+
+;; Meta buffer with three spare slots, full of junk, so a slot that is not rewritten shows up.
+(def- dirty () -> !i64-vec
+  (i64-vec-make 15 7777))
+
+;; The same for an AVA buffer.
+(def- dirty-ava () -> !i64-vec
+  (i64-vec-make 11 7777))
+
+;; Check slots `i..` of `w` against `want`.
+(def- slots! ((name str) (w &i64-vec) (i i64) (want (list i64))) -> i64
+  (if (null want) (eq! (cat name " slot count") (i64-vec-len w) i)
+    (progn (eq! (cat name " slot " (str i)) (i64-vec-ref w i) (car want)) (slots! name w (fx+ i 1) (cdr want)))))
+
+;; Check that `w` reports error `rc` at `off`, nothing else, and still has its junk in the spare slots.
+(def- failed! ((name str) (w &i64-vec) (rc i64) (off i64)) -> i64
+  (progn (slots! name w 0 (list rc off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 7777 7777 7777))
+         (eq! (cat name " meta-rc") (d/dn-meta-rc w) rc)))
+
+;; Check that `w` reports success with the slots `want` (2..11) and still has its junk in the spare slots.
+(def- filled! ((name str) (w &i64-vec) (want (list i64))) -> i64
+  (progn (slots! name w 0 (append (list 0 -1) (append want (list 7777 7777 7777))))
+         (eq! (cat name " meta-rc") (d/dn-meta-rc w) 0)))
+
+;; Check that an AVA buffer holds only the result code `rc`.
+(def- no-ava! ((name str) (w &i64-vec) (rc i64)) -> i64
+  (progn (slots! name w 0 (list -1 -1 -1 -1 -1 -1 -1 rc 7777 7777 7777)) (eq! (cat name " ava-rc") (d/dn-ava-rc w) rc)))
+
+;; ============================================================================
+;; Reference: works on strings, with one function per grammar rule, and keeps every AVA. It shares no code or method
+;; with the scanner.
+;; ============================================================================
+
+;; One AVA: type and value spans, RDN index, hexstring, escapes, ignored spaces, offset after its separator or -1, and
+;; its canonical text.
+(struct Ava (t0 i64) (tn i64) (v0 i64) (vn i64) (rdn i64) (hex bool) (esc i64) (gap bool) (next i64) (text str))
+
+;; The AVAs of a name, the last one first; with the error that ended it, or code 0.
+(struct Ref (avas (list Ava)) (code i64) (off i64))
+
+;; A part of the text that stops at an offset, with its escapes and canonical text, or an error at that offset.
+(struct Part (code i64) (stop i64) (esc i64) (text str))
+
+;; Flags, `max-rdns` and `max-avas`.
+(type Cfg (tuple i64 i64 i64))
+
+;; True iff the flag word `flags`, 0..15, holds the flag that is worth `bit`.
+(def- has? ((flags i64) (bit i64)) -> bool
+  (fx= (mod (/ flags bit) 2) 1))
+
+;; `s[i]` as a string, or "" past the end.
+(def- ch ((s str) (i i64)) -> str
+  (if (fx>= i (len s)) "" (sub s i (fx+ i 1))))
+
+;; True iff `c` is one of the characters of `set`.
+(def- in? ((c str) (set str)) -> bool
+  (and (not (equal c "")) (fx>= (string-find set c 0) 0)))
+
+;; First index from `i` on whose character is not in `set`.
+(def- run-end ((s str) (i i64) (set str)) -> i64
+  (if (in? (ch s i) set) (run-end s (fx+ i 1) set) i))
+
+;; Character sets, spelled out.
+(def- letters () -> str "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+(def- digits () -> str "0123456789")
+(def- hexes () -> str "0123456789abcdefABCDEF")
+;; Every ASCII character that needs no escape inside a value.
+(def- plain () -> str
+  (cat " !#$%&'()*-./0123456789:=?@[]^_`{|}~" (letters)))
+
+;; `s[i..)` in upper case, appended to `out`.
+(def- upper ((s str) (i i64) (out str)) -> str
+  (if (fx>= i (len s)) out
+    (let ((k (string-find "abcdefghijklmnopqrstuvwxyz" (ch s i) 0)))
+      (upper s (fx+ i 1) (cat out (if (fx< k 0) (ch s i) (ch "ABCDEFGHIJKLMNOPQRSTUVWXYZ" k)))))))
+
+;; True iff `s` is one of `xs`.
+(def- one-of? ((s str) (xs (list str))) -> bool
+  (and (not (null xs)) (or (equal s (car xs)) (one-of? s (cdr xs)))))
+
+;; `s`, or its upper case when it is a name of the RFC 4514 table.
+(def- ref-name ((s str)) -> str
+  (let ((u (upper s 0 ""))) (if (table-name? u) u s)))
+
+;; True iff the upper-case name `u` is in the RFC 4514 table.
+(def- table-name? ((u str)) -> bool
+  (one-of? u (list "CN" "L" "ST" "O" "OU" "C" "STREET" "DC" "UID")))
+
+;; Offset of the first digit of `s[i..e)` that takes the number, `v` so far, above `most`, or -1.
+(def- ref-over ((s str) (i i64) (e i64) (v i64) (most i64)) -> i64
+  (if (fx>= i e) -1
+    (let ((n (fx+ (fx* v 10) (string-find (digits) (ch s i) 0)))) (if (fx> n most) i (ref-over s (fx+ i 1) e n most)))))
+
+;; End of the OID whose arc number `arc`, counted from 0, starts at `i` and may be at most `most`, or anything for -1.
+(def- ref-oid ((s str) (i i64) (arc i64) (most i64)) -> Part
+  (let* ((e (run-end s i (digits))) (dot (equal (ch s e) ".")) (over (if (fx< most 0) -1 (ref-over s i e 0 most))))
+    (cond
+      ((fx= e i) (make-part -5 i 0 ""))
+      ((and (equal (ch s i) "0") (fx> (fx- e i) 1)) (make-part -5 (fx+ i 1) 0 ""))
+      ((fx>= over 0) (make-part -5 over 0 ""))
+      ;; X.660: at most 39 below the roots 0 and 1.
+      (dot (ref-oid s (fx+ e 1) (fx+ arc 1) (if (and (fx= arc 0) (fx>= most 0) (not (equal (sub s i e) "2"))) 39 -1)))
+      ((fx= arc 0) (make-part -5 e 0 ""))
+      (t (make-part 0 e 0 "")))))
+
+;; The type at `i` with its canonical text; it stops at its `=`.
+(def- ref-type ((s str) (i i64) (flags i64)) -> Part
+  (let* ((c (ch s i)) (name (in? c (letters)))
+         (p (cond (name (make-part 0 (run-end s i (cat (letters) (digits) "-")) 0 "")) ((in? c (digits)) (ref-oid s i 0 (if (has? flags 8) 2 -1))) (t (make-part -4 i 0 ""))))
+         (e (part-stop p)))
+    (cond
+      ((fx< (part-code p) 0) p)
+      ((not (equal (ch s e) "=")) (make-part -4 e 0 ""))
+      ((and name (has? flags 8) (not (table-name? (upper (sub s i e) 0 "")))) (make-part -6 i 0 ""))
+      (t (make-part 0 e 0 (if name (ref-name (sub s i e)) (sub s i e)))))))
+
+;; Code point of the `n` bytes at `i`, or -1 when one that is not the first is no tail byte.
+(def- code-point ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (cond
+    ((fx= n 0) acc)
+    ((or (fx>= i (len s)) (not (fx= (/ (byte s i) 64) 2))) -1)
+    (t (code-point s (fx+ i 1) (fx- n 1) (fx+ (fx* acc 64) (mod (byte s i) 64))))))
+
+;; Length of the UTF-8 sequence at `i`, judged by the code point it stands for, or 0.
+(def- ref-utf8 ((s str) (i i64)) -> i64
+  (let* ((b (byte s i)) (n (cond ((fx< b 192) 0) ((fx< b 224) 2) ((fx< b 240) 3) ((fx< b 248) 4) (t 0)))
+         (cp (if (fx= n 0) -1 (code-point s (fx+ i 1) (fx- n 1) (mod b (case n (2 32) (3 16) (else 8)))))))
+    (if (or (fx< cp (case n (2 128) (3 2048) (else 65536))) (fx> cp 1114111) (and (fx>= cp 55296) (fx<= cp 57343))) 0 n)))
+
+;; The character or escape at `i`; it stops after it.
+(def- ref-item ((s str) (i i64)) -> Part
+  (let ((c (ch s i)) (c1 (ch s (fx+ i 1))) (c2 (ch s (fx+ i 2))))
+    (cond
+      ((and (equal c "\\") (in? c1 " \"#+,;<=>\\")) (make-part 0 (fx+ i 2) 1 (cat c c1)))
+      ((and (equal c "\\") (in? c1 (hexes)) (in? c2 (hexes))) (make-part 0 (fx+ i 3) 1 (cat c (upper (cat c1 c2) 0 ""))))
+      ((equal c "\\") (make-part -11 (if (in? c1 (hexes)) (fx+ i 2) (fx+ i 1)) 0 ""))
+      ((in? c (plain)) (make-part 0 (fx+ i 1) 0 c))
+      ((fx< (byte c 0) 128) (make-part -10 i 0 ""))
+      ((fx= (ref-utf8 s i) 0) (make-part -12 i 0 ""))
+      (t (let ((n (ref-utf8 s i))) (make-part 0 (fx+ i n) 0 (sub s i (fx+ i n))))))))
+
+;; Backslashes directly before `i`.
+(def- slashes ((s str) (i i64)) -> i64
+  (if (and (fx> i 0) (equal (ch s (fx- i 1)) "\\")) (fx+ 1 (slashes s (fx- i 1))) 0))
+
+;; Offset after the last character of `s[v..j)` that is no space, at least `v`.
+(def- strip-end ((s str) (v i64) (j i64)) -> i64
+  (if (and (fx> j v) (equal (ch s (fx- j 1)) " ")) (strip-end s v (fx- j 1)) j))
+
+;; The text value that starts at `v` and was read up to `i`, one character after the other. It stops after its last
+;; character, before ignored spaces.
+(def- ref-text ((s str) (v i64) (i i64) (flags i64) (esc i64) (out str)) -> Part
+  (let ((c (ch s i)))
+    (if (or (equal c "") (in? c ",+"))
+      ;; Strip all spaces, then give the escaped one back.
+      (let* ((k (strip-end s v i)) (z (if (and (fx< k i) (fx= (mod (slashes s k) 2) 1)) (fx+ k 1) k)))
+        (if (and (fx< z i) (or (equal c "") (not (has? flags 2)))) (make-part -9 (fx- i 1) 0 "")
+          (make-part 0 z esc (sub out 0 (fx- (len out) (fx- i z))))))
+      (let ((p (ref-item s i)))
+        (if (fx< (part-code p) 0) p (ref-text s v (part-stop p) flags (fx+ esc (part-esc p)) (cat out (part-text p))))))))
+
+;; The value at `v`.
+(def- ref-value ((s str) (v i64) (flags i64)) -> Part
+  (let ((c (ch s v)))
+    (cond
+      ((or (equal c "") (in? c ",+")) (if (has? flags 4) (make-part 0 v 0 "") (make-part -7 v 0 "")))
+      ((equal c " ") (make-part -9 v 0 ""))
+      ((equal c "#")
+       (let* ((z (run-end s (fx+ v 1) (hexes))) (j (if (has? flags 2) (run-end s z " ") z)) (n (fx- z (fx+ v 1))) (after (ch s j)))
+         (if (or (fx= n 0) (fx= (mod n 2) 1) (not (or (in? after ",+") (and (fx= j z) (equal after ""))))) (make-part -8 z 0 "")
+           (make-part 0 z 0 (upper (sub s v z) 0 "")))))
+      (t (ref-text s v v flags 0 "")))))
+
+;; The AVAs from `p` on, number `rdn` counted from 0, after `xs`.
+(def- ref-avas ((s str) (p i64) (rdn i64) (cfg Cfg) (xs (list Ava))) -> Ref
+  (let* ((flags (at cfg 0)) (q (if (and (has? flags 2) (not (null xs))) (run-end s p " ") p)))
+    (cond
+      ((fx>= rdn (at cfg 1)) (make-ref xs -13 p))
+      ((fx>= (len xs) (at cfg 2)) (make-ref xs -14 p))
+      (t
+       (let* ((ty (ref-type s q flags)) (e (part-stop ty)) (va (if (fx< (part-code ty) 0) ty (ref-value s (fx+ e 1) flags))))
+         (if (fx< (part-code va) 0) (make-ref xs (part-code va) (part-stop va))
+           (let* ((v (fx+ e 1)) (z (part-stop va)) (j (run-end s z " ")) (c (ch s j)) (last (equal c ""))
+                  (a (make-ava q (fx- e q) v (fx- z v) rdn (equal (ch s v) "#") (part-esc va) (or (fx< p q) (fx< z j)) (if last -1 (fx+ j 1))
+                               (cat (part-text ty) "=" (part-text va))))
+                  (ys (cons a xs)))
+             (if last (make-ref ys 0 -1) (ref-avas s (fx+ j 1) (if (equal c ",") (fx+ rdn 1) rdn) cfg ys)))))))))
+
+;; The whole text.
+(def- ref-dn ((s str) (max-len i64) (cfg Cfg)) -> Ref
+  (cond
+    ((fx> (len s) max-len) (make-ref nil -2 max-len))
+    ((equal s "") (if (has? (at cfg 0) 1) (make-ref nil 0 -1) (make-ref nil -3 0)))
+    (t (ref-avas s 0 0 cfg nil))))
+
+;; Canonical text of `xs`, the last AVA first, before `out`.
+(def- ref-canon ((xs (list Ava)) (out str)) -> str
+  (if (null xs) out
+    (let* ((a (car xs)) (sep (cond ((null (cdr xs)) "") ((fx= (ava-rdn (car (cdr xs))) (ava-rdn a)) "+") (t ","))))
+      (ref-canon (cdr xs) (cat sep (ava-text a) out)))))
+
+;; AVAs of `xs` in the RDN `rdn`.
+(def- ref-in-rdn ((xs (list Ava)) (rdn i64)) -> i64
+  (if (null xs) 0 (fx+ (if (fx= (ava-rdn (car xs)) rdn) 1 0) (ref-in-rdn (cdr xs) rdn))))
+
+;; Most AVAs of `all` that share the RDN of some member of `xs`.
+(def- ref-most ((xs (list Ava)) (all (list Ava))) -> i64
+  (if (null xs) 0 (let ((a (ref-in-rdn all (ava-rdn (car xs)))) (b (ref-most (cdr xs) all))) (if (fx> a b) a b))))
+
+;; Bits of slot 8 for `a`, whose type starts with `c`.
+(def- ref-used ((a Ava) (c str)) -> i64
+  (fx+ (if (ava-gap a) 2 0) (fx+ (if (fx= (ava-vn a) 0) 4 0) (if (or (in? c (digits)) (table-name? (upper (sub (ava-text a) 0 (ava-tn a)) 0 ""))) 0 8))))
+
+;; Totals of `xs`: hexstrings, escapes, OIDs, bits of slot 8.
+(def- ref-totals ((xs (list Ava)) (hex i64) (esc i64) (oid i64) (used i64)) -> (list i64)
+  (if (null xs) (list hex esc oid used)
+    (let* ((a (car xs)) (c (ch (ava-text a) 0)))
+      (ref-totals (cdr xs) (if (ava-hex a) (fx+ hex 1) hex) (fx+ esc (ava-esc a)) (if (in? c (digits)) (fx+ oid 1) oid) (fxor used (ref-used a c))))))
+
+;; Slots 2..11 for the AVAs `xs`, the last one first, of a text placed at `start`.
+(def- ref-slots ((xs (list Ava)) (start i64)) -> (list i64)
+  (if (null xs) (list 0 0 0 0 0 0 1 0 -1 -1)
+    (let ((a (nth (fx- (len xs) 1) xs)))
+      (append (list (fx+ 1 (ava-rdn (car xs))) (len xs) (ref-most xs xs))
+              (append (ref-totals xs 0 0 0 0) (list (len (ref-canon xs "")) (fx+ start (ava-t0 a)) (ava-tn a)))))))
+
+;; ============================================================================
+;; Expectations
+;; ============================================================================
+
+;; Expect the iterator to yield the AVAs `xs`, the first one first, from `pos` on, and then the code `rc`: 0 for the end
+;; of a valid name, 1 for an empty one, or an error.
+(def- walk! ((name str) (v &u8-vec) (start i64) (end i64) (pos i64) (idx i64) (flags i64) (xs (list Ava)) (rc i64) (w !i64-vec)) -> !i64-vec
+  (let (((w1 !i64-vec) (d/dn-next-ava-into v start end pos idx flags w)))
+    (if (null xs) (let ((_ (no-ava! (cat name " walk end") w1 rc))) w1)
+      (let* ((a (car xs)) (next (if (fx< (ava-next a) 0) -1 (fx+ start (ava-next a))))
+             (_ (slots! (cat name " walk") w1 0 (list (fx+ start (ava-t0 a)) (ava-tn a) (fx+ start (ava-v0 a)) (ava-vn a) (ava-rdn a) (if (ava-hex a) 1 0) next 0 7777 7777 7777)))
+             (_ (eq! (cat name " walk rc") (d/dn-ava-rc w1) 0)))
+        (if (fx< next 0) (let ((_ (ok! (cat name " walk stops") (and (null (cdr xs)) (fx= rc 0))))) w1)
+          (walk! name v start end (i64-vec-ref w1 6) (i64-vec-ref w1 4) flags (cdr xs) rc w1))))))
+
+;; Expect `buf[start..end)` to walk as the reference reads `s`, which has no budgets here.
+(def- walks! ((name str) (s str) (v &u8-vec) (start i64) (flags i64) (w !i64-vec)) -> !i64-vec
+  (let* ((r (ref-dn s (len s) (vec flags 1000000 1000000))) (rc (if (and (fx= (ref-code r) 0) (null (ref-avas-of r))) 1 (ref-code r))))
+    (walk! name v start (fx+ start (len s)) start 0 flags (reverse (ref-avas-of r)) rc w)))
+
+;; The AVAs of `r` (the accessor `ref-avas` would clash with the parser).
+(def- ref-avas-of ((r Ref)) -> (list Ava)
+  (match r ((Ref avas _ _) avas)))
+
+;; Expect the emitter to report `rc` and to leave a buffer of `n` canaries as it is, writing at `wp`.
+(def- unwritten! ((name str) (v &u8-vec) (start i64) (end i64) (max-len i64) (rdns i64) (avas i64) (flags i64) (n i64) (wp i64) (rc i64)) -> i64
+  (progn
+    (eq! (cat name " emit-check") (d/dn-emit-canonical-check v start end max-len rdns avas flags n wp) rc)
+    (str! (cat name " emit") (str-of (d/dn-emit-canonical-into v start end max-len rdns avas flags (vec-of (pad n)) wp)) (pad n))))
+
+;; Code of the emitter for a text of `n` bytes that has the error `rc`, when `room` bytes are left: unless spaces are
+;; ignored, a lack of room comes before everything that has to be read.
+(def- room-rc ((rc i64) (flags i64) (n i64) (room i64)) -> i64
+  (if (or (fx>= rc -3) (has? flags 2) (fx<= n room)) rc -15))
+
+;; Expect error `rc` at absolute offset `off` from every whole-name function.
+(def- bad-span ((name str) (v &u8-vec) (start i64) (end i64) (max-len i64) (rdns i64) (avas i64) (flags i64) (rc i64) (off i64)) -> i64
+  (progn
+    (failed! name (d/dn-validate-into v start end max-len rdns avas flags (dirty)) rc off)
+    (eq! (cat name " validate") (d/dn-validate v start end max-len rdns avas flags) rc)
+    (ok! (cat name " valid?") (not (d/dn-valid? v start end max-len rdns avas flags)))
+    (eq! (cat name " size") (d/dn-canonical-size v start end max-len rdns avas flags) rc)
+    (unwritten! name v start end max-len rdns avas flags 99 3 rc)
+    ;; The write offset comes before every byte of the text; for the room it depends on the flags.
+    (unwritten! (cat name " bad wp") v start end max-len rdns avas flags 40 41 -1)
+    (unwritten! (cat name " no room") v start end max-len rdns avas flags 0 0 (if (fx>= rc -3) rc (room-rc rc flags (fx- end start) 0)))))
+
+;; Expect error `rc` at text offset `off` with `pre` before the text and `post` after it.
+(def- bad-at ((name str) (pre str) (text str) (post str) (max-len i64) (rdns i64) (avas i64) (flags i64) (rc i64) (off i64)) -> i64
+  (let* ((v (vec-of (cat pre text post))) (start (len pre)) (w (walks! name text v start flags (dirty-ava))))
+    (progn (bad-span name v start (fx+ start (len text)) max-len rdns avas flags rc (fx+ start off)) (eq! "spare" (i64-vec-ref w 8) 7777))))
+
+;; `bad-at` at starts 0, 1 and 6 beside each neighbor from `i` on, then inside text that would complete a name.
+(def- bad-with ((name str) (text str) (max-len i64) (rdns i64) (avas i64) (flags i64) (rc i64) (off i64) (i i64)) -> i64
+  (if (fx>= i 10) (bad-at (cat name " in name") "CN=a,O=" text "41=b" max-len rdns avas flags rc off)
+    (let* ((c (neighbor i)) (nm (cat name " beside " c)))
+      (progn (bad-at nm "" text (rep 3 c) max-len rdns avas flags rc off)
+             (bad-at (cat nm " +1") c text c max-len rdns avas flags rc off)
+             (bad-at (cat nm " +6") (rep 6 c) text (rep 2 c) max-len rdns avas flags rc off)
+             (bad-with name text max-len rdns avas flags rc off (fx+ i 1))))))
+
+;; `bad-with` under roomy budgets. The reference has to agree.
+(def- bad! ((s str) (flags i64) (rc i64) (off i64)) -> i64
+  (let ((name (cat "[" s "] flags " (str flags))) (r (ref-dn s 99 (vec flags 9 9))))
+    (progn (eq! (cat name " reference code") (ref-code r) rc) (eq! (cat name " reference offset") (ref-off r) off) (bad-with name s 99 9 9 flags rc off 0))))
+
+;; Expect the name `v[start..start+n)` to be written as `want` at `wp`: exact fit, roomy, one byte short.
+(def- emit-at ((name str) (v &u8-vec) (start i64) (end i64) (rdns i64) (avas i64) (flags i64) (want str) (wp i64)) -> i64
+  (let* ((n (fx- end start)) (k (len want)) (exact (fx+ wp k)) (nm (cat name " wp " (str wp))))
+    (progn
+      (eq! (cat nm " size") (d/dn-canonical-size v start end n rdns avas flags) k)
+      (eq! (cat nm " emit-check") (d/dn-emit-canonical-check v start end n rdns avas flags exact wp) k)
+      (str! (cat nm " exact") (str-of (d/dn-emit-canonical-into v start end n rdns avas flags (vec-of (pad exact)) wp)) (cat (pad wp) want))
+      (str! (cat nm " roomy") (str-of (d/dn-emit-canonical-into v start end n rdns avas flags (vec-of (pad (fx+ exact 4))) wp)) (cat (pad wp) want (pad 4)))
+      ;; Without output there is nothing to run out of; one byte less is a write offset past the end.
+      (if (fx= exact 0) 0 (unwritten! (cat nm " short") v start end n rdns avas flags (fx- exact 1) wp (if (fx= k 0) -1 -15))))))
+
+;; Expect `text` between `pre` and `post` to be valid with the slots `want`, whose slot 10 is relative to the text, under
+;; exactly the budgets it needs, and to be refused under each budget one short.
+(def- good-at ((name str) (pre str) (text str) (post str) (flags i64) (want (list i64)) (canon str)) -> i64
+  (let* ((v (vec-of (cat pre text post))) (start (len pre)) (n (len text)) (end (fx+ start n)) (rdns (car want)) (avas (nth 1 want)) (t0 (nth 8 want))
+         (slots (map-at want 8 (if (fx< t0 0) -1 (fx+ start t0))))
+         ((w !i64-vec) (d/dn-validate-into v start end n rdns avas flags (dirty))) (_ (filled! name w slots))
+         ((w2 !i64-vec) (d/dn-validate-into v start end 1152921504606846975 1152921504606846975 1152921504606846975 flags w)) (_ (filled! (cat name " spare") w2 slots))
+         (a (walks! name text v start flags (dirty-ava))))
+    (progn
+      (eq! "spare" (i64-vec-ref a 10) 7777)
+      (eq! (cat name " validate") (d/dn-validate v start end n rdns avas flags) 0)
+      (ok! (cat name " valid?") (d/dn-valid? v start end n rdns avas flags))
+      (emit-at name v start end rdns avas flags canon 0)
+      (emit-at name v start end rdns avas flags canon 5)
+      (bad-span (cat name " max-len -1") v start end (fx- n 1) rdns avas flags (if (fx= n 0) -1 -2) (if (fx= n 0) -1 (fx- end 1)))
+      (if (fx= avas 0) 0
+        (progn (eq! (cat name " rdns -1") (d/dn-validate v start end n (fx- rdns 1) avas flags) -13)
+               (eq! (cat name " avas -1") (d/dn-validate v start end n rdns (fx- avas 1) flags) -14)
+               (eq! (cat name " both 0") (d/dn-validate v start end n 0 0 flags) -13))))))
+
+;; `xs` with `v` in place of member `i`.
+(def- map-at ((xs (list i64)) (i i64) (v i64)) -> (list i64)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (map-at (cdr xs) (fx- i 1) v))))
+
+;; `good-at` at starts 0 and 3 beside each neighbor from `i` on.
+(def- good-with ((name str) (text str) (flags i64) (want (list i64)) (canon str) (i i64)) -> i64
+  (if (fx>= i 10) 0
+    (let ((c (neighbor i)))
+      (progn (good-at name "" text (rep 2 c) flags want canon) (good-at (cat name " +3") (rep 3 c) text c flags want canon)
+             (good-with name text flags want canon (fx+ i 1))))))
+
+;; Expect `s` to be valid with the slots 2..11 `want`, and its canonical text `canon` to be valid and its own canonical text.
+(def- good! ((s str) (flags i64) (want (list i64)) (canon str)) -> i64
+  (let* ((name (cat "[" s "] flags " (str flags))) (r (ref-dn s 999 (vec flags 99 99))) (n (len canon)) (v (vec-of canon)))
+    (progn (good-with name s flags want canon 0)
+           (eq! (cat name " reference") (ref-code r) 0) (str! (cat name " reference text") (ref-canon (ref-avas-of r) "") canon)
+           (str! (cat name " twice") (str-of (d/dn-emit-canonical-into v 0 n n 99 99 flags (u8-vec-make n 0) 0)) canon))))
+
+;; ============================================================================
+;; Fixed cases
+;; ============================================================================
+
+;; Valid names, among them the examples of RFC 4514 section 4. Slots: RDNs, AVAs, most in one RDN, hexstrings, escapes,
+;; OIDs, used flags, canonical length, first type.
+(def test-valid () -> i64
+  (progn
+    (good! "UID=jsmith,DC=example,DC=net" 0 (list 3 3 1 0 0 0 0 28 0 3) "UID=jsmith,DC=example,DC=net")
+    (good! "OU=Sales+CN=J.  Smith,DC=example,DC=net" 8 (list 3 4 2 0 0 0 0 39 0 2) "OU=Sales+CN=J.  Smith,DC=example,DC=net")
+    (good! "CN=James \\\"Jim\\\" Smith\\, III,DC=example,DC=net" 0 (list 3 3 1 0 3 0 0 46 0 2) "CN=James \\\"Jim\\\" Smith\\, III,DC=example,DC=net")
+    (good! "CN=Before\\0dAfter,DC=example,DC=net" 0 (list 3 3 1 0 1 0 0 35 0 2) "CN=Before\\0DAfter,DC=example,DC=net")
+    (good! "1.3.6.1.4.1.1466.0=#04024869" 8 (list 1 1 1 1 0 1 0 28 0 18) "1.3.6.1.4.1.1466.0=#04024869")
+    (good! "CN=Lu\\C4\\8Di\\C4\\87" 0 (list 1 1 1 0 4 0 0 18 0 2) "CN=Lu\\C4\\8Di\\C4\\87")
+    (good! "cn=a,l=b,st=c,o=d,ou=e,c=f,street=g,dc=h,uid=i" 8 (list 9 9 1 0 0 0 0 46 0 2) "CN=a,L=b,ST=c,O=d,OU=e,C=f,STREET=g,DC=h,UID=i")
+    (good! "Cn=a+uID=1" 8 (list 1 2 2 0 0 0 0 10 0 2) "CN=a+UID=1") (good! "CN=a,CN=b+CN=c+CN=d,CN=e+CN=f" 0 (list 3 6 3 0 0 0 0 29 0 2) "CN=a,CN=b+CN=c+CN=d,CN=e+CN=f")
+    ;; Names outside the table keep their case; so do the ones that only start like one, or have a digit or `-`.
+    (good! "x=1" 0 (list 1 1 1 0 0 0 8 3 0 1) "x=1") (good! "serialNumber=1,cnx=2,c-n=3,o1=4" 0 (list 4 4 1 0 0 0 8 31 0 12) "serialNumber=1,cnx=2,c-n=3,o1=4") (good! "streets=1,Zstreet=1,c-=x" 0 (list 3 3 1 0 0 0 8 24 0 7) "streets=1,Zstreet=1,c-=x")
+    ;; OIDs.
+    (good! "2.5.4.3=foo" 0 (list 1 1 1 0 0 1 0 11 0 7) "2.5.4.3=foo") (good! "0.0=a,10.90=b" 0 (list 2 2 1 0 0 2 0 13 0 3) "0.0=a,10.90=b") (good! "9.99999999999999999999999999=a" 0 (list 1 1 1 0 0 1 0 30 0 28) "9.99999999999999999999999999=a")
+    ;; The limits of X.660 hold only for known attributes, and only for the first two arcs.
+    (good! "0.39=a" 8 (list 1 1 1 0 0 1 0 6 0 4) "0.39=a") (good! "1.39=a" 8 (list 1 1 1 0 0 1 0 6 0 4) "1.39=a") (good! "2.40=a" 8 (list 1 1 1 0 0 1 0 6 0 4) "2.40=a") (good! "2.999=a" 8 (list 1 1 1 0 0 1 0 7 0 5) "2.999=a")
+    (good! "0.9=a,1.0=b,1.4=c+0.10=d" 8 (list 3 4 2 0 0 4 0 24 0 3) "0.9=a,1.0=b,1.4=c+0.10=d") (good! "1.30.40.999=a" 8 (list 1 1 1 0 0 1 0 13 0 11) "1.30.40.999=a") (good! "0.0.40=a" 8 (list 1 1 1 0 0 1 0 8 0 6) "0.0.40=a")
+    (good! "0.40=a" 0 (list 1 1 1 0 0 1 0 6 0 4) "0.40=a") (good! "1.40=a" 7 (list 1 1 1 0 0 1 0 6 0 4) "1.40=a") (good! "3.1=a" 0 (list 1 1 1 0 0 1 0 5 0 3) "3.1=a") (good! "9.1=a" 0 (list 1 1 1 0 0 1 0 5 0 3) "9.1=a") (good! "12.400=a" 0 (list 1 1 1 0 0 1 0 8 0 6) "12.400=a")
+    ;; `start` is no flag word: at 8 it would look like the one for known attributes.
+    (good-at "roots at 8" (pad 8) "9.1=a,1.40=b" "" 0 (list 2 2 1 0 0 2 0 12 0 3) "9.1=a,1.40=b")
+    ;; Every escape, each also as the last character, and the characters that need none.
+    (good! "CN=\\ \\\"\\#\\+\\,\\;\\<\\=\\>\\\\" 0 (list 1 1 1 0 10 0 0 23 0 2) "CN=\\ \\\"\\#\\+\\,\\;\\<\\=\\>\\\\") (good! "CN=\\  a\\ " 0 (list 1 1 1 0 2 0 0 9 0 2) "CN=\\  a\\ ") (good! "CN=\\\\ab\\ab\\\\" 0 (list 1 1 1 0 3 0 0 12 0 2) "CN=\\\\ab\\AB\\\\")
+    (good! "CN=a#=b" 0 (list 1 1 1 0 0 0 0 7 0 2) "CN=a#=b") (good! "CN==" 0 (list 1 1 1 0 0 0 0 4 0 2) "CN==") (good! "CN=!$%&'()*-./:?@[]^_`{|}~" 0 (list 1 1 1 0 0 0 0 26 0 2) "CN=!$%&'()*-./:?@[]^_`{|}~") (good! "CN=\\#ab" 0 (list 1 1 1 0 1 0 0 7 0 2) "CN=\\#ab")
+    ;; Only `#` starts a hexstring.
+    (good! "CN=!abcdef" 0 (list 1 1 1 0 0 0 0 10 0 2) "CN=!abcdef") (good! "CN=$abcdef" 0 (list 1 1 1 0 0 0 0 10 0 2) "CN=$abcdef")
+    (good! "CN=\\00\\fF\\2c\\Aa" 0 (list 1 1 1 0 4 0 0 15 0 2) "CN=\\00\\FF\\2C\\AA") (good! "CN=\\20" 0 (list 1 1 1 0 1 0 0 6 0 2) "CN=\\20") (good! "CN=abcdef\\efabc" 0 (list 1 1 1 0 1 0 0 15 0 2) "CN=abcdef\\EFabc")
+    ;; Hexstrings.
+    (good! "CN=#aB,O=#00ff" 0 (list 2 2 1 2 0 0 0 14 0 2) "CN=#AB,O=#00FF") (good! "CN=#0a+O=x" 0 (list 1 2 2 1 0 0 0 10 0 2) "CN=#0A+O=x")
+    ;; Empty names and values.
+    (good! "" 1 (list 0 0 0 0 0 0 1 0 -1 -1) "") (good! "" 15 (list 0 0 0 0 0 0 1 0 -1 -1) "") (good! "CN=" 4 (list 1 1 1 0 0 0 4 3 0 2) "CN=") (good! "CN=,O=+x=" 4 (list 2 3 2 0 0 0 12 9 0 2) "CN=,O=+x=") (good! "CN=a,2.5=" 15 (list 2 2 1 0 0 1 4 9 0 2) "CN=a,2.5=")
+    ;; Ignored spaces.
+    (good! "CN=a , O=b  +  c=d" 2 (list 2 3 2 0 0 0 2 12 0 2) "CN=a,O=b+C=d") (good! "CN=a ,O=b" 2 (list 2 2 1 0 0 0 2 8 0 2) "CN=a,O=b") (good! "CN=a, O=b" 2 (list 2 2 1 0 0 0 2 8 0 2) "CN=a,O=b") (good! "cn=a,o=b" 2 (list 2 2 1 0 0 0 0 8 0 2) "CN=a,O=b")
+    (good! "CN=a b  c  ,O=\\   ,x=\\20 +y=z" 2 (list 3 4 2 0 2 0 10 24 0 2) "CN=a b  c,O=\\ ,x=\\20+y=z") (good! "CN=#0a  , O=#0b" 2 (list 2 2 1 2 0 0 2 12 0 2) "CN=#0A,O=#0B") (good! "CN=, O=x" 6 (list 2 2 1 0 0 0 6 7 0 2) "CN=,O=x") (good! "CN=a              +x=" 6 (list 1 2 2 0 0 0 14 7 0 2) "CN=a+x=")
+    (good! "CN=a,  2.5=#ab +O=" 6 (list 2 3 2 1 0 1 6 15 0 2) "CN=a,2.5=#AB+O=")
+    ;; UTF-8 at both ends of every range of RFC 3629.
+    (good! (utf8-ends) 0 (list 1 1 1 0 0 0 0 56 0 2) (utf8-ends))))
+
+;; A value with the first and last code point of each row of the RFC 3629 table.
+(def- utf8-ends () -> str
+  (cat "CN=" (chr 194) (chr 128) (chr 223) (chr 191) (chr 224) (chr 160) (chr 128) (chr 224) (chr 191) (chr 191) (chr 225) (chr 128) (chr 128) (chr 236) (chr 191) (chr 191)
+       (chr 237) (chr 128) (chr 128) (chr 237) (chr 159) (chr 191) (chr 238) (chr 128) (chr 128) (chr 239) (chr 191) (chr 191)
+       (chr 240) (chr 144) (chr 128) (chr 128) (chr 240) (chr 191) (chr 191) (chr 191) (chr 241) (chr 128) (chr 128) (chr 128) (chr 243) (chr 191) (chr 191) (chr 191)
+       (chr 244) (chr 128) (chr 128) (chr 128) (chr 244) (chr 143) (chr 191) (chr 191) (chr 97)))
+
+;; Every code from -3 to -12 that a text can cause.
+(def test-errors () -> i64
+  (progn
+    (bad! "" 0 -3 0) (bad! "" 14 -3 0)
+    (bad! "=a" 0 -4 0) (bad! " CN=a" 0 -4 0) (bad! " CN=a" 15 -4 0) (bad! " " 15 -4 0) (bad! "," 15 -4 0) (bad! "+" 15 -4 0) (bad! "-a=1" 0 -4 0) (bad! ".1=1" 0 -4 0) (bad! "@=1" 0 -4 0) (bad! "[=1" 0 -4 0) (bad! "`=1" 0 -4 0) (bad! "{=1" 0 -4 0)
+    (bad! "CN" 0 -4 2) (bad! "CN " 15 -4 2) (bad! "CN =a" 15 -4 2) (bad! "C_N=a" 0 -4 1) (bad! "CN,O=a" 0 -4 2) (bad! "C.N=a" 0 -4 1) (bad! "OID.2.5=a" 0 -4 3) (bad! (cat (chr 195) (chr 169) "=a") 0 -4 0) (bad! (cat "C" (chr 193) "=a") 0 -4 1)
+    (bad! "CN=a," 0 -4 5) (bad! "CN=a+" 0 -4 5) (bad! "CN=a, " 15 -4 6) (bad! "CN=a,,O=b" 15 -4 5) (bad! "CN=a, O=b" 0 -4 5) (bad! "CN=a+ O=b" 13 -4 5) (bad! "CN=a+b" 0 -4 6) (bad! "CN=a, =b" 2 -4 6) (bad! "2.5" 0 -4 3) (bad! "2.5x=a" 0 -4 3) (bad! "2.5 =a" 2 -4 3) (bad! "2.0-=a" 0 -4 3)
+    (bad! "2.05.4.3=a" 0 -5 3) (bad! "02.5=a" 0 -5 1) (bad! "00.5=a" 0 -5 1) (bad! "2.00=a" 0 -5 3) (bad! "2=a" 0 -5 1) (bad! "2" 0 -5 1) (bad! "0" 0 -5 1) (bad! "0=a" 0 -5 1) (bad! "2x=a" 0 -5 1) (bad! "2.=a" 0 -5 2) (bad! "2." 0 -5 2) (bad! "2..5=a" 0 -5 2) (bad! "2.5.=a" 0 -5 4) (bad! "2.a=a" 0 -5 2) (bad! "CN=a,12" 0 -5 7)
+    (bad! "0.40=a" 8 -5 3) (bad! "1.40=a" 8 -5 3) (bad! "3.1=a" 8 -5 0) (bad! "9.1=a" 8 -5 0) (bad! "10.1=a" 8 -5 1) (bad! "20.1=a" 8 -5 1) (bad! "1.390=a" 8 -5 4) (bad! "0.100=a" 8 -5 4) (bad! "1.99=a" 15 -5 3) (bad! "CN=a, 1.40=b" 10 -5 9) (bad! "2.5=a+3.1=b" 8 -5 6)
+    (bad! "3" 8 -5 0) (bad! "3=a" 8 -5 0) (bad! "1=40" 8 -5 1) (bad! "1" 8 -5 1) (bad! "1x55=a" 8 -5 1) (bad! "1.x55=a" 8 -5 2) (bad! "1..55=a" 8 -5 2) (bad! "1.01=a" 8 -5 3) (bad! "1.012=a" 8 -5 3) (bad! "01.5=a" 8 -5 1) (bad! "1.4" 8 -4 3) (bad! "1.4x=a" 8 -4 3) (bad! "1.40x=a" 8 -5 3)
+    (bad! "x=1" 8 -6 0) (bad! "CN=a,cnn=" 8 -6 5) (bad! "CN=a, streets=1" 10 -6 6) (bad! "K=1" 8 -6 0) (bad! "N=1" 8 -6 0) (bad! "SN=1" 8 -6 0) (bad! "emailAddress=1" 15 -6 0) (bad! "C-=1" 8 -6 0) (bad! "D3=1" 8 -6 0) (bad! "x" 8 -4 1) (bad! "UIDS=1" 8 -6 0) (bad! "STREEU=1" 8 -6 0)
+    (bad! "CN=" 0 -7 3) (bad! "CN=" 11 -7 3) (bad! "CN=,O=a" 0 -7 3) (bad! "CN=+O=a" 0 -7 3) (bad! "CN=a,O=" 0 -7 7)
+    (bad! "CN=#" 0 -8 4) (bad! "CN=#" 15 -8 4) (bad! "CN=#A" 0 -8 5) (bad! "CN=#GG" 0 -8 4) (bad! "CN=#AG" 0 -8 5) (bad! "CN=#ABC" 0 -8 7) (bad! "CN=#AB " 0 -8 6) (bad! "CN=#AB " 15 -8 6) (bad! "CN=#AB ,O=a" 0 -8 6) (bad! "CN=#AB x" 2 -8 6) (bad! "CN=#A ,O=a" 2 -8 5) (bad! "CN=# ,O=a" 6 -8 4) (bad! "CN=#,O=a" 4 -8 4)
+    (bad! "CN=#A,O=a" 0 -8 5) (bad! "CN=#AB=" 0 -8 6) (bad! "CN=#AB\\20" 0 -8 6) (bad! "CN=#`0" 0 -8 4) (bad! "CN=#@0" 0 -8 4) (bad! "CN=#0/" 0 -8 5) (bad! "CN=#0:" 0 -8 5) (bad! "CN=#ab#ab" 0 -8 6)
+    (bad! "CN= a" 0 -9 3) (bad! "CN= a" 15 -9 3) (bad! "CN= " 15 -9 3) (bad! "CN= ,O=a" 15 -9 3) (bad! "CN= #ab" 0 -9 3) (bad! "CN=a " 0 -9 4) (bad! "CN=a  " 15 -9 5) (bad! "CN=a ,O=b" 0 -9 4) (bad! "CN=a   +O=b" 13 -9 6) (bad! "CN=\\  " 0 -9 5) (bad! "CN=\\\\ " 0 -9 5) (bad! "CN=a\\20 " 15 -9 7)
+    (bad! "CN=\"a\"" 15 -10 3) (bad! "CN=a;O=b" 15 -10 4) (bad! "CN=a<" 0 -10 4) (bad! "CN=a>b" 0 -10 4) (bad! "CN=a ;" 2 -10 5) (bad! (cat "CN=" (chr 0)) 0 -10 3) (bad! (cat "CN=a" (chr 1) "b") 0 -10 4) (bad! (cat "CN=a" (chr 31)) 15 -10 4) (bad! (cat "CN=a" (chr 127)) 0 -10 4) (bad! "CN=a\tb" 0 -10 4) (bad! "CN=a\n" 0 -10 4) (bad! "CN=a\t,O=b" 2 -10 4)
+    (bad! "CN=\\" 0 -11 4) (bad! "CN=a\\" 0 -11 5) (bad! "CN=\\4" 0 -11 5) (bad! "CN=\\4G" 0 -11 5) (bad! "CN=\\g4" 0 -11 4) (bad! "CN=\\n" 0 -11 4) (bad! "CN=\\x41" 0 -11 4) (bad! "CN=\\\\\\" 0 -11 6) (bad! "CN=\\4,O=a" 0 -11 5) (bad! "CN=\\/" 0 -11 4) (bad! "CN=\\:" 0 -11 4) (bad! "CN=\\?" 0 -11 4) (bad! "CN=\\!" 0 -11 4) (bad! "CN=\\-" 0 -11 4) (bad! "CN=\\$" 0 -11 4) (bad! (cat "CN=\\" (chr 195) (chr 169)) 0 -11 4)
+    (bad-utf8 (list "80" "bf" "c0af" "c1bf" "c2" "c241" "c2c2" "e08080" "e09fbf" "e0a0" "e0a041" "eda080" "edbfbf" "e18041" "e1c080" "f08080" "f08fbfbf" "f0908041" "f09080" "f0904180" "f1c08080" "f4908080" "f5808080" "f8888080" "ff" "fe" "e1" "f1" "f180"
+                    "e1807f" "e180c0" "e17f80" "e1c080" "f0907f80" "f090c080" "f090807f" "f09080c0" "f17f8080"))
+    ;; The first failure wins, whatever follows.
+    (bad! "CN=a;,=" 0 -10 4) (bad! "x=" 8 -6 0) (bad! "x=\"" 0 -10 2) (bad! "2.5.4.3= " 0 -9 8) (bad! "CN=\\q\"" 0 -11 4) (bad! "2.05x= a" 8 -5 3)))
+
+;; `h[i..)` read as pairs of hex digits.
+(def- unhex ((h str) (i i64)) -> str
+  (if (fx>= i (len h)) ""
+    (cat (chr (fx+ (fx* 16 (string-find "0123456789abcdef" (ch h i) 0)) (string-find "0123456789abcdef" (ch h (fx+ i 1)) 0))) (unhex h (fx+ i 2)))))
+
+;; Each malformed sequence at the start, in the middle and before a separator.
+(def- bad-utf8 ((xs (list str))) -> i64
+  (if (null xs) 0
+    (let ((x (unhex (car xs) 0)))
+      (progn (bad! (cat "CN=" x) 0 -12 3) (bad! (cat "CN=a" (chr 195) (chr 169) x "b") 0 -12 6) (bad! (cat "CN=" x ",O=b") 2 -12 3) (bad! (cat "CN=" x "\\80") 0 -12 3) (bad-utf8 (cdr xs))))))
+
+;; Budgets, and which error wins when several apply. The length comes first, even for a valid text.
+(def test-budgets () -> i64
+  (progn
+    (bad-with "max-len 0" "CN=a" 0 9 9 0 -2 0 0) (bad-with "max-len 3" "CN=a" 3 9 9 0 -2 3 0) (bad-with "max-len, junk" ";;;;;" 4 0 0 0 -2 4 0) (bad-with "max-len 0, empty" "" 0 0 0 0 -3 0 0) (bad-with "max-len before budgets" "CN=a" 2 0 0 0 -2 2 0)
+    (bad-with "rdns 0" "CN=a" 9 0 9 0 -13 0 0) (bad-with "avas 0" "CN=a" 9 9 0 0 -14 0 0) (bad-with "both 0" ";" 9 0 0 0 -13 0 0) (bad-with "avas 0, junk" ";" 9 1 0 0 -14 0 0)
+    (bad-with "rdns 1" "CN=a,O=b" 9 1 9 0 -13 5 0) (bad-with "rdns 1, both" "CN=a,O=b" 9 1 1 0 -13 5 0) (bad-with "avas 1" "CN=a,O=b" 9 2 1 0 -14 5 0) (bad-with "avas 1, plus" "CN=a+O=b" 9 1 1 0 -14 5 0) (bad-with "rdns 2" "CN=a+O=b,C=c, " 19 1 9 2 -13 9 0)
+    (bad-with "rdns before spaces" "CN=a  ,   ;" 19 1 9 2 -13 7 0) (bad-with "avas before spaces" "CN=a  +   ;" 19 1 1 2 -14 7 0) (bad-with "rdns at end" "CN=a," 9 1 9 0 -13 5 0) (bad-with "avas at end" "CN=a+" 9 9 1 0 -14 5 0) (bad-with "value before rdns" "CN=;," 9 1 9 0 -10 3 0)
+    (bad-with "avas 3" "a=1+b=2+c=3,d=4" 19 9 3 0 -14 12 0)
+    ;; The other budget can be the largest integer.
+    (bad-with "rdns 1, avas max" "CN=a,O=b" 9 1 1152921504606846975 0 -13 5 0) (bad-with "avas 1, rdns max" "CN=a,O=b" 9 1152921504606846975 1 0 -14 5 0)))
+
+;; ============================================================================
+;; Caller arguments, buffers and size
+;; ============================================================================
+
+;; Expect -1 with offset -1 from every entry point for these arguments over `CN=a,O=b `.
+(def- args! ((name str) (start i64) (end i64) (max-len i64) (rdns i64) (avas i64) (flags i64)) -> i64
+  (bad-span name (vec-of "CN=a,O=b ") start end max-len rdns avas flags -1 -1))
+
+;; Expect -1 from the iterator for these arguments over `CN=a,O=b+C=c `.
+(def- iter! ((name str) (start i64) (end i64) (pos i64) (idx i64) (flags i64)) -> i64
+  (no-ava! name (d/dn-next-ava-into (vec-of "CN=a,O=b+C=c ") start end pos idx flags (dirty-ava)) -1))
+
+;; Expect a meta buffer of `n < 12` slots, and an AVA buffer of `n < 8`, to come back as it was.
+(def- short-buffers ((n i64)) -> i64
+  (if (fx>= n 12) 0
+    (let* ((v (vec-of "CN=a")) ((w1 !i64-vec) (d/dn-validate-into v 0 4 4 1 1 0 (i64-vec-make n 5))) ((w2 !i64-vec) (d/dn-validate-into v 0 3 4 1 1 0 w1))
+           ((w3 !i64-vec) (d/dn-validate-into v 0 9 4 1 1 0 w2)) ((w4 !i64-vec) (d/dn-validate-into v 0 0 4 1 1 1 w3)))
+      (progn (eq! "short meta length" (i64-vec-len w4) n) (all-five w4 0) (eq! "short meta rc" (d/dn-meta-rc w4) -1) (eq! "short zero rc" (d/dn-meta-rc (i64-vec-make n 0)) -1)
+             (if (fx>= n 8) (eq! "long enough ava rc" (d/dn-ava-rc (i64-vec-make n 0)) 0)
+               (let* (((a1 !i64-vec) (d/dn-next-ava-into v 0 4 0 0 0 (i64-vec-make n 5))) ((a2 !i64-vec) (d/dn-next-ava-into v 0 3 0 0 0 a1)) ((a3 !i64-vec) (d/dn-next-ava-into v 0 9 0 0 0 a2)) ((a4 !i64-vec) (d/dn-next-ava-into v 0 0 0 0 1 a3)))
+                 (progn (eq! "short ava length" (i64-vec-len a4) n) (all-five a4 0) (eq! "short ava rc" (d/dn-ava-rc a4) -1) (eq! "short zero ava rc" (d/dn-ava-rc (i64-vec-make n 0)) -1))))
+             (short-buffers (fx+ n 1))))))
+
+;; Expect 5 in every slot of `w` from `i` on.
+(def- all-five ((w &i64-vec) (i i64)) -> i64
+  (if (fx>= i (i64-vec-len w)) 0 (progn (eq! "short slot" (i64-vec-ref w i) 5) (all-five w (fx+ i 1)))))
+
+;; Expect both readers to turn the code slot `v`, which may exceed 61 bits, into `meta` and `ava`.
+(def- reads! ((v int) (meta i64) (ava i64)) -> i64
+  (progn (eq! (cat "meta rc of " (str v)) (d/dn-meta-rc (i64-vec-set (i64-vec-make 12 0) 0 v)) meta)
+         (eq! (cat "ava rc of " (str v)) (d/dn-ava-rc (i64-vec-set (i64-vec-make 8 0) 7 v)) ava)
+         ;; Junk in every other slot, also past the ones in use, does not count.
+         (eq! (cat "long meta rc of " (str v)) (d/dn-meta-rc (i64-vec-set (i64-vec-make 13 23) 0 v)) meta)
+         (eq! (cat "long ava rc of " (str v)) (d/dn-ava-rc (i64-vec-set (i64-vec-make 9 23) 7 v)) ava)))
+
+;; Expect the readers to take each code from `-i` down to -16: all fourteen for a meta buffer, and for an AVA buffer only
+;; those that the iterator gives.
+(def- reads-codes! ((i i64)) -> i64
+  (if (fx> i 16) 0
+    (progn (reads! (fx- i) (if (fx<= i 14) (fx- i) -1) (if (or (fx= i 2) (fx> i 12)) -1 (fx- i))) (reads-codes! (fx+ i 1)))))
+
+;; The readers on fresh and foreign buffers, with every code and with words outside 61 bits.
+(def test-readers () -> i64
+  (progn
+    (reads! 0 0 0) (reads! 1 -1 1) (reads! 2 -1 -1) (reads! 3 -1 -1) (reads-codes! 1)
+    (reads! 9223372036854775807 -1 -1) (reads! -9223372036854775808 -1 -1) (reads! 1152921504606846976 -1 -1) (reads! -1152921504606846977 -1 -1) (reads! 1152921504606846975 -1 -1) (reads! -1152921504606846976 -1 -1) (reads! 4294967296 -1 -1) (reads! -4294967296 -1 -1)
+    (slots! "new meta" (d/dn-meta-new) 0 (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)) (slots! "new ava" (d/dn-ava-new) 0 (list -1 -1 -1 -1 -1 -1 -1 -1))
+    (eq! "new meta rc" (d/dn-meta-rc (d/dn-meta-new)) -1) (eq! "new ava rc" (d/dn-ava-rc (d/dn-ava-new)) -1)
+    (eq! "flag 0" (d/FLAG-NONE) 0) (eq! "flag 1" (d/FLAG-ALLOW-EMPTY-DN) 1) (eq! "flag 2" (d/FLAG-ALLOW-SPACES-AROUND-COMMA) 2) (eq! "flag 4" (d/FLAG-ALLOW-EMPTY-VALUE) 4) (eq! "flag 8" (d/FLAG-STRICT-KNOWN-ATTRS) 8)))
+
+;; Expect the iterator to refuse `pos` in `s[start..)`.
+(def- cursor-bad! ((s str) (start i64) (pos i64) (flags i64)) -> i64
+  (no-ava! (cat "cursor " (str pos) " of [" s "] flags " (str flags)) (d/dn-next-ava-into (vec-of s) start (len s) pos 0 flags (dirty-ava)) -1))
+
+;; Expect the iterator to go on at `pos` in `s[start..)` after RDN `idx` and to find the last AVA, with its type at `t0`,
+;; its value of `vn` bytes at `v0`, and RDN index `rdn`.
+(def- cursor! ((s str) (start i64) (pos i64) (idx i64) (flags i64) (t0 i64) (v0 i64) (vn i64) (rdn i64)) -> i64
+  (slots! (cat "cursor " (str pos) " of [" s "] flags " (str flags)) (d/dn-next-ava-into (vec-of s) start (len s) pos idx flags (dirty-ava)) 0
+    (list t0 (fx- (fx- v0 t0) 1) v0 vn rdn 0 -1 0 7777 7777 7777)))
+
+;; A position has to follow the separator of a valid AVA; only the text between `start` and the position counts.
+(def- test-cursors () -> i64
+  (progn
+    (cursor-bad! ";,CN=a" 0 2 0) (cursor-bad! ";,CN=a" 0 2 15) (cursor-bad! ",CN=a" 0 1 0) (cursor-bad! "+CN=a" 0 1 4) (cursor-bad! "x,CN=a" 0 2 0) (cursor-bad! "=,CN=a" 0 2 4) (cursor-bad! "CN=a,,O=b" 0 6 15) (cursor-bad! "CN=;,O=b" 0 5 0)
+    (cursor-bad! "CN=a\\," 0 6 0) (cursor-bad! "CN=a\\,b" 0 6 0) (cursor-bad! "CN=a\\+b=c" 0 6 0) (cursor-bad! "CN=a\\\\\\,O=b" 0 8 0) (cursor-bad! "CN=a\\,O=b" 5 6 0)
+    (cursor-bad! "CN=a ,O=b" 0 6 0) (cursor-bad! "CN=,O=b" 0 4 0) (cursor-bad! "x=1,O=b" 0 4 8) (cursor-bad! "9.1=a,O=b" 0 6 8) (cursor-bad! "CN=#a,O=b" 0 6 0) (cursor-bad! "CN=\\q,O=b" 0 6 0) (cursor-bad! " CN=a,O=b" 0 6 2) (cursor-bad! "CN=a, O=b,C=c" 0 10 0)
+    ;; The same positions after good AVAs.
+    (cursor! "CN=a\\\\,O=b" 0 7 0 0 7 9 1 1) (cursor! "CN=a ,O=b" 0 6 0 2 6 8 1 1) (cursor! "CN=,O=b" 0 4 0 4 4 6 1 1) (cursor! "x=1,O=b" 0 4 0 0 4 6 1 1) (cursor! "9.1=a+O=b" 0 6 0 0 6 8 1 0) (cursor! "CN=#ab  , O=b" 0 9 3 2 10 12 1 4) (cursor! "CN=a, O=b,C=c" 0 10 1 2 10 12 1 2)
+    (cursor! "CN=a\\,b\\+c,O=b" 0 11 0 0 11 13 1 1) (cursor! "O=x+CN=a,O=b" 0 9 0 0 9 11 1 1) (cursor! ";,CN=a,O=b" 0 7 1 0 7 9 1 2)
+    ;; A `\` or a separator before `start` does not count.
+    (cursor! "\\,CN=a,O=b" 1 7 1 0 7 9 1 2) (cursor! "\\\\,CN=a,O=b" 2 8 1 0 8 10 1 2) (cursor-bad! "CN=a,O=b" 4 5 0) (cursor-bad! "O=,x=a" 2 3 4) (cursor! "+a=b,c=d" 1 5 0 0 5 7 1 1)
+    ;; The index can be as large as the distance from `start`, wherever that is.
+    (cursor! "CN=a,O=b" 0 5 5 0 5 7 1 6) (cursor! "CN=a+O=b" 0 5 5 0 5 7 1 5) (no-ava! "idx 6 of 5" (d/dn-next-ava-into (vec-of "CN=a,O=b") 0 8 5 6 0 (dirty-ava)) -1)
+    (cursor! ",,CN=a,O=b" 2 7 5 0 7 9 1 6) (no-ava! "idx 6 of 5 at 2" (d/dn-next-ava-into (vec-of ",,CN=a,O=b") 2 10 7 6 0 (dirty-ava)) -1) (no-ava! "idx 5 of 4 at 5" (d/dn-next-ava-into (vec-of "CN=a,O=b+C=c ") 5 12 9 5 0 (dirty-ava)) -1)))
+
+;; Bad spans, budgets, flags, write offsets and buffers, up to the limits of i64.
+(def test-arguments () -> i64
+  (let ((imax 1152921504606846975) (imin -1152921504606846976))
+    (progn
+      (args! "start -1" -1 4 9 9 9 0) (args! "start -2^60" imin 4 imax 9 9 0) (args! "start -2^60, end max" imin imax imax 9 9 0) (args! "end 10" 0 10 99 9 9 2) (args! "end max" 0 imax imax 9 9 0) (args! "start > end" 5 4 9 9 9 0) (args! "start > len" 10 10 9 9 9 1) (args! "end -1" 0 -1 9 9 9 0)
+      (args! "both -1" -1 -1 9 9 9 1) (args! "max..min" imax imin 9 9 9 0) (args! "max-len -1" 0 4 -1 9 9 0) (args! "max-len -1, empty" 0 0 -1 9 9 1) (args! "max-len min" 0 4 imin 9 9 0) (args! "rdns -1" 0 4 9 -1 9 0) (args! "rdns min" 0 4 9 imin 9 0) (args! "avas -1" 0 4 9 9 -1 0) (args! "avas min, empty" 0 0 9 9 imin 1)
+      (args! "flags -1" 0 4 9 9 9 -1) (args! "flags 16" 0 4 9 9 9 16) (args! "flags 17, empty" 0 0 9 9 9 17) (args! "flags max" 0 4 9 9 9 imax) (args! "flags min" 0 4 9 9 9 imin) (args! "arguments before max-len" 0 4 0 9 9 32) (args! "rdns before max-len" 0 4 0 -1 9 0) (args! "avas before empty" 0 0 9 9 -1 0)
+      (iter! "it start -1" -1 4 0 0 0) (iter! "it start -2^60" imin 4 imin 0 0) (iter! "it pos -2^60 before start" 5 12 imin 0 0) (iter! "it empty, flags 17" 5 5 5 0 17) (iter! "it empty, idx 1" 5 5 5 1 1) (iter! "it empty, pos 4" 5 5 4 0 1) (iter! "it start -2^60, pos 0" imin 4 0 0 0) (iter! "it end 14" 0 14 0 0 0) (iter! "it end max" 0 imax 0 0 0) (iter! "it start > end" 5 4 5 0 0) (iter! "it flags 16" 0 12 0 0 16) (iter! "it flags -1" 0 12 0 0 -1)
+      (iter! "it pos -1" 0 12 -1 0 0) (iter! "it pos min" 0 12 imin 0 0) (iter! "it pos < start" 5 12 0 0 0) (iter! "it pos > end" 0 12 13 0 2) (iter! "it pos max" 0 12 imax 0 0) (iter! "it idx -1" 0 12 0 -1 0) (iter! "it idx 1 at start" 0 12 0 1 0) (iter! "it idx max" 0 12 9 imax 0) (iter! "it idx min" 0 12 9 imin 0) (iter! "it idx 6" 0 12 5 6 0) (iter! "it idx 1 at start 5" 5 12 5 1 0)
+      (iter! "it pos in type" 0 12 1 0 0) (iter! "it pos at sep" 0 12 4 0 0) (iter! "it pos after =" 0 12 3 0 0) (iter! "it pos at end" 0 12 12 1 0)
+      (test-cursors)
+      ;; A negative index would read from the end of the buffer, here the separator after the name.
+      (let ((v (vec-of "CN=a,")))
+        (progn (no-ava! "it start -1 before 0" (d/dn-next-ava-into v -1 4 0 0 0 (dirty-ava)) -1) (no-ava! "it both -1" (d/dn-next-ava-into v -1 4 -1 0 0 (dirty-ava)) -1)
+               (no-ava! "it start -1 after ," (d/dn-next-ava-into (vec-of "CN=a,O=b") -1 8 5 0 0 (dirty-ava)) -1)
+               (bad-span "start -1, last byte ," v -1 4 9 9 9 0 -1 -1)))
+      ;; The byte before `start` never counts, and the index goes on from the one the caller passes.
+      (let* ((v (vec-of "CN=a,O=b+C=c ")) ((w1 !i64-vec) (d/dn-next-ava-into v 5 12 5 0 0 (dirty-ava))) (_ (slots! "it 5" w1 0 (list 5 1 7 1 0 0 9 0 7777 7777 7777)))
+             ((w2 !i64-vec) (d/dn-next-ava-into v 5 12 9 0 0 w1)) (_ (slots! "it 9" w2 0 (list 9 1 11 1 0 0 -1 0 7777 7777 7777)))
+             ((w3 !i64-vec) (d/dn-next-ava-into v 0 12 9 1 0 w2)) (_ (slots! "it 9 in rdn 1" w3 0 (list 9 1 11 1 1 0 -1 0 7777 7777 7777)))
+             ((w4 !i64-vec) (d/dn-next-ava-into v 0 12 9 9 0 w3)) (_ (slots! "it idx 9" w4 0 (list 9 1 11 1 9 0 -1 0 7777 7777 7777)))
+             ((w5 !i64-vec) (d/dn-next-ava-into v 0 5 5 0 0 w4)) (_ (no-ava! "it trailing comma" w5 -4)) ((w6 !i64-vec) (d/dn-next-ava-into v 5 5 5 0 0 w5)) (_ (no-ava! "it empty refused" w6 -3)))
+        (no-ava! "it empty" (d/dn-next-ava-into v 5 5 5 0 1 w6) 1))
+      (test-write-offsets (vec-of "CN=a,O=b ;") imax imin)
+      (short-buffers 0)
+      ;; The exact twelve and eight slots suffice.
+      (let ((v (vec-of "CN=a")))
+        (progn (slots! "twelve slots" (d/dn-validate-into v 0 4 4 1 1 0 (i64-vec-make 12 9)) 0 (list 0 -1 1 1 1 0 0 0 0 4 0 2)) (slots! "eight slots" (d/dn-next-ava-into v 0 4 0 0 0 (i64-vec-make 8 9)) 0 (list 0 2 3 1 0 0 -1 0)))))))
+
+;; Write offsets around an output of 8 bytes for the name `v[0..8)`; `v[0..10)` is invalid.
+(def- test-write-offsets ((v &u8-vec) (imax i64) (imin i64)) -> i64
+  (progn
+    (unwritten! "wp -1" v 0 8 8 2 2 0 20 -1 -1) (unwritten! "wp -1, bad text" v 0 10 10 2 2 0 20 -1 -1) (unwritten! "wp min" v 0 8 8 2 2 0 20 imin -1) (unwritten! "wp 21" v 0 8 8 2 2 0 20 21 -1) (unwritten! "wp max" v 0 8 8 2 2 0 20 imax -1)
+    (unwritten! "wp 20" v 0 8 8 2 2 0 20 20 -15) (unwritten! "wp 13" v 0 8 8 2 2 0 20 13 -15) (unwritten! "wp 20, bad text" v 0 10 10 2 2 0 20 20 -15) (unwritten! "wp 20, bad text, spaces" v 0 10 10 2 2 2 20 20 -10)
+    (unwritten! "wp 10, bad text" v 0 10 10 2 2 0 20 10 -10) (unwritten! "wp 11, bad text" v 0 10 10 2 2 0 20 11 -15) (unwritten! "wp 11, bad text, spaces" v 0 10 10 2 2 2 20 11 -10)
+    (unwritten! "wp 20, rdns 0" v 0 8 8 0 2 0 20 20 -15) (unwritten! "wp 20, rdns 0, spaces" v 0 8 8 0 2 2 20 20 -13) (unwritten! "wp 20, max-len 7" v 0 8 7 2 2 0 20 20 -2) (unwritten! "wp 20, flags 16" v 0 8 8 2 2 16 20 20 -1) (unwritten! "no room" v 0 8 8 2 2 0 0 0 -15) (unwritten! "wp 1, no room" v 0 8 8 2 2 0 0 1 -1)
+    (unwritten! "empty, wp -1" v 3 3 0 0 0 1 4 -1 -1) (unwritten! "empty, wp 5" v 3 3 0 0 0 1 4 5 -1) (unwritten! "empty, wp 4" v 3 3 0 0 0 1 4 4 0) (unwritten! "empty refused" v 3 3 0 0 0 0 4 4 -3)
+    (eq! "wp 12" (d/dn-emit-canonical-check v 0 8 8 2 2 0 20 12) 8) (eq! "negative output" (d/dn-emit-canonical-check v 0 8 8 2 2 0 -5 0) -1) (eq! "negative output and wp" (d/dn-emit-canonical-check v 0 8 8 2 2 0 -5 -5) -1) (eq! "output max" (d/dn-emit-canonical-check v 0 8 8 2 2 0 imax 0) 8)
+    ;; Adding the size to a write offset near the largest integer would wrap around.
+    (eq! "output max, 8 left" (d/dn-emit-canonical-check v 0 8 8 2 2 0 imax (fx- imax 8)) 8) (eq! "output max, 7 left" (d/dn-emit-canonical-check v 0 8 8 2 2 0 imax (fx- imax 7)) -15) (eq! "output max, 0 left" (d/dn-emit-canonical-check v 0 8 8 2 2 0 imax imax) -15) (eq! "output max, 9 left, bad text" (d/dn-emit-canonical-check v 0 10 10 2 2 0 imax (fx- imax 9)) -15) (eq! "output max, 10 left, bad text" (d/dn-emit-canonical-check v 0 10 10 2 2 0 imax (fx- imax 10)) -10)
+    (eq! "output max, 8 left, spaces" (d/dn-emit-canonical-check v 0 8 8 2 2 2 imax (fx- imax 8)) 8) (eq! "output max, 7 left, spaces" (d/dn-emit-canonical-check v 0 8 8 2 2 2 imax (fx- imax 7)) -15) (eq! "output max, 0 left, spaces" (d/dn-emit-canonical-check v 0 8 8 2 2 2 imax imax) -15)))
+
+;; One buffer through success and failure; each call rewrites all twelve slots.
+(def test-reuse () -> i64
+  (let* ((v (vec-of "x=\\41 , 2.5=#0a+CN=;"))
+         ((w1 !i64-vec) (d/dn-validate-into v 0 15 15 2 2 2 (dirty))) (_ (filled! "reuse 1" w1 (list 2 2 1 1 1 1 10 13 0 1)))
+         ((w2 !i64-vec) (d/dn-validate-into v 0 20 20 2 3 2 w1)) (_ (failed! "reuse 2" w2 -10 19))
+         ((w3 !i64-vec) (d/dn-validate-into v 16 19 3 1 1 4 w2)) (_ (filled! "reuse 3" w3 (list 1 1 1 0 0 0 4 3 16 2)))
+         ((w4 !i64-vec) (d/dn-validate-into v 7 7 0 0 0 1 w3)) (_ (filled! "reuse 4" w4 (list 0 0 0 0 0 0 1 0 -1 -1)))
+         ((w5 !i64-vec) (d/dn-validate-into v 0 15 14 2 2 2 w4)) (_ (failed! "reuse 5" w5 -2 14))
+         ((w6 !i64-vec) (d/dn-validate-into v 0 15 15 2 1 2 w5)) (_ (failed! "reuse 6" w6 -14 7))
+         ((w7 !i64-vec) (d/dn-validate-into v 0 15 15 2 1 99 w6)) (_ (failed! "reuse 7" w7 -1 -1))
+         ((w8 !i64-vec) (d/dn-validate-into v 8 15 15 1 1 0 w7)))
+    (filled! "reuse 8" w8 (list 1 1 1 1 0 1 0 7 8 3))))
+
+;; AVAs that the iterator yields from `pos` on, or -1 after an error.
+(def- count-walk ((v &u8-vec) (end i64) (pos i64) (idx i64) (flags i64) (n i64) (w !i64-vec)) -> i64
+  (let (((w1 !i64-vec) (d/dn-next-ava-into v 0 end pos idx flags w)))
+    (cond ((not (fx= (d/dn-ava-rc w1) 0)) -1) ((fx< (i64-vec-ref w1 6) 0) (fx+ n 1)) (t (count-walk v end (i64-vec-ref w1 6) (i64-vec-ref w1 4) flags (fx+ n 1) w1)))))
+
+;; Expect names of 20,000 AVAs, long values, long runs of spaces and a long type to pass with exact budgets and to fail
+;; one below them.
+(def test-large () -> i64
+  (let* ((n 20000) (many (cat (rep n "CN=a,") "O=b")) (size (len many)) (mv (vec-of many)) (multi (cat (rep n "CN=a+") "O=b")) (uv (vec-of multi))
+         (gaps (cat "CN=a" (rep n " ") "," (rep n " ") "O=#00" (rep n " ") "+C=" (rep n "\\ ") (rep n " ") ",x=y" (rep n (cat " \\0a" (chr 195) (chr 169))))) (m (len gaps)) (gv (vec-of gaps)) (k (fx- m (fx* n 4))))
+    (progn
+      (filled! "many RDNs" (d/dn-validate-into mv 0 size size (fx+ n 1) (fx+ n 1) 0 (dirty)) (list (fx+ n 1) (fx+ n 1) 1 0 0 0 0 size 0 2))
+      (failed! "one RDN too many" (d/dn-validate-into mv 0 size size n (fx+ n 1) 0 (dirty)) -13 (fx* 5 n))
+      (filled! "many AVAs" (d/dn-validate-into uv 0 size size 1 (fx+ n 1) 0 (dirty)) (list 1 (fx+ n 1) (fx+ n 1) 0 0 0 0 size 0 2))
+      (failed! "one AVA too many" (d/dn-validate-into uv 0 size size 1 n 0 (dirty)) -14 (fx* 5 n))
+      (eq! "many walked" (count-walk mv size 0 0 0 0 (d/dn-ava-new)) (fx+ n 1)) (eq! "many walked, one RDN" (count-walk uv size 0 0 0 0 (d/dn-ava-new)) (fx+ n 1))
+      (str! "many written" (str-of (d/dn-emit-canonical-into mv 0 size size size size 0 (u8-vec-make size 0) 0)) many)
+      (filled! "long spaces" (d/dn-validate-into gv 0 m m 3 4 2 (dirty)) (list 3 4 2 1 (fx* 2 n) 0 10 k 0 2))
+      (eq! "long spaces size" (d/dn-canonical-size gv 0 m m 3 4 2) k)
+      (eq! "long spaces walked" (count-walk gv m 0 0 2 0 (d/dn-ava-new)) 4)
+      (str! "long spaces written" (str-of (d/dn-emit-canonical-into gv 0 m m 3 4 2 (u8-vec-make k 0) 0)) (cat "CN=a,O=#00+C=" (rep n "\\ ") ",x=y" (rep n (cat " \\0A" (chr 195) (chr 169)))))
+      (let* ((name (rep n "a1-")) (oid (cat "1" (rep n ".10"))) (s (cat name "=#" (rep n "aB") "," oid "=z")) (m (len s)) (sv (vec-of s)))
+        (progn (filled! "long types" (d/dn-validate-into sv 0 m m 2 2 0 (dirty)) (list 2 2 1 1 0 1 8 m 0 (fx* 3 n)))
+               (str! "long types written" (str-of (d/dn-emit-canonical-into sv 0 m m 2 2 0 (u8-vec-make m 0) 0)) (cat name "=#" (rep n "AB") "," oid "=z")))))))
+
+;; Expect `dn-err-msg` to give `want` for the codes `-i`, `-i-1` and so on, and one common text past the last code.
+(def- messages! ((i i64) (want (list str))) -> i64
+  (if (null want)
+    (progn (str! "message past the end" (d/dn-err-msg (fx- i)) "unknown x509_dn_checked error") (str! "message 1" (d/dn-err-msg 1) "unknown x509_dn_checked error") (str! "message 2" (d/dn-err-msg 2) "unknown x509_dn_checked error")
+           (str! "message max" (d/dn-err-msg 1152921504606846975) "unknown x509_dn_checked error") (str! "message min" (d/dn-err-msg -1152921504606846976) "unknown x509_dn_checked error"))
+    (progn (str! (cat "message " (str i)) (d/dn-err-msg (fx- i)) (car want)) (messages! (fx+ i 1) (cdr want)))))
+
+;; Text of every result code.
+(def test-messages () -> i64
+  (messages! 0
+    (list "ok" "bad bounds, budgets, flags, write offset, iterator position or buffer" "longer than max-len" "empty name refused by flags" "no attribute type or no = after it" "malformed numeric OID"
+          "unknown attribute name refused by flags" "empty value refused by flags" "malformed hexstring" "unescaped space at the start or end of a value" "character that must be escaped" "malformed escape"
+          "malformed UTF-8" "more than max-rdns RDNs" "more than max-avas attributes" "canonical text does not fit")))
+
+;; ============================================================================
+;; Comparison with the reference
+;; ============================================================================
+
+;; Offset after the last separator of `s` before `i` that has an even number of `\` before it, or 0.
+(def- ref-start ((s str) (i i64)) -> i64
+  (cond
+    ((fx= i 0) 0)
+    ((and (in? (ch s (fx- i 1)) ",+") (fx= (mod (slashes s (fx- i 1)) 2) 0)) i)
+    (t (ref-start s (fx- i 1)))))
+
+;; True iff a walk may go on at `pos` of `s`: the text from the last separator to `pos` has to be one whole AVA, so with
+;; AVAs put around it that makes three, or two when it is the first one.
+(def- ref-cursor? ((s str) (pos i64) (flags i64)) -> bool
+  (or (fx= pos 0)
+    (and (in? (ch s (fx- pos 1)) ",+")
+      (let* ((p (ref-start s (fx- pos 1))) (r (ref-dn (cat (if (fx= p 0) "" "CN=a,") (sub s p pos) "CN=a") 9999 (vec flags 99 99))))
+        (and (fx= (ref-code r) 0) (fx= (len (ref-avas-of r)) (if (fx= p 0) 2 3)))))))
+
+;; Compare every function with the reference for `s`, placed beside neighbors that depend on `i`, with budgets that depend
+;; on `i` too.
+(def- compare! ((s str) (flags i64) (i i64) (w !i64-vec)) -> !i64-vec
+  (let* ((c (neighbor i)) (start (mod i 4)) (n (len s)) (end (fx+ start n)) (max-len (if (and (fx> n 0) (fx= (mod i 23) 7)) (fx- n 1) (fx+ n (mod i 3)))) (rdns (if (fx= (mod i 5) 0) (mod (/ i 5) 4) 9)) (avas (if (fx= (mod i 7) 0) (mod (/ i 7) 5) 9))
+         (v (vec-of (cat (rep start c) s (neighbor (/ i 10)) c))) (name (cat "reference [" s "] flags " (str flags) " budgets " (str max-len) " " (str rdns) " " (str avas)))
+         (r (ref-dn s max-len (vec flags rdns avas))) (rc (ref-code r)) (canon (ref-canon (ref-avas-of r) "")) (k (len canon)) (wp (mod i 3))
+         ((w1 !i64-vec) (d/dn-validate-into v start end max-len rdns avas flags w)) (_ (if (fx< rc 0) (failed! name w1 rc (fx+ start (ref-off r))) (filled! name w1 (ref-slots (ref-avas-of r) start))))
+         (a (walks! name s v start flags (dirty-ava))) (pos (mod (/ i 3) (fx+ n 1))) (b (d/dn-next-ava-into v start end (fx+ start pos) 0 flags (dirty-ava))))
+    (progn
+      (ok! (cat name " cursor " (str pos)) (equal (not (fx= (d/dn-ava-rc b) -1)) (ref-cursor? s pos flags)))
+      (eq! (cat name " walk spare") (i64-vec-ref a 9) 7777)
+      (eq! (cat name " size") (d/dn-canonical-size v start end max-len rdns avas flags) (if (fx< rc 0) rc k))
+      (if (fx< rc 0) (unwritten! name v start end max-len rdns avas flags 9 wp (room-rc rc flags n (fx- 9 wp)))
+        (str! (cat name " text") (str-of (d/dn-emit-canonical-into v start end max-len rdns avas flags (vec-of (pad (fx+ k 4))) wp)) (cat (pad wp) canon (pad (fx- 4 wp)))))
+      w1)))
+
+;; Compare every text of up to `depth` more pieces after `s`.
+(def- every-text ((s str) (pieces (list str)) (all (list str)) (depth i64) (i i64) (w !i64-vec)) -> !i64-vec
+  (if (or (null pieces) (fx= depth 0)) w
+    (let* ((y (cat s (car pieces))) ((w1 !i64-vec) (compare! y (mod (/ i 2) 16) i w))
+           ((w2 !i64-vec) (every-text y all all (fx- depth 1) (mod (fx+ (fx* i 37) 11) 1000003) w1)))
+      (every-text s (cdr pieces) all depth (fx+ i 1) w2))))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- next ((x i64)) -> i64
+  (mod (+ (* x 1103515245) 12345) 2147483648))
+
+;; Number in `0..n-1` from the high bits of state `x`.
+(def- pick ((x i64) (n i64)) -> i64
+  (mod (/ x 4096) n))
+
+;; Member of `xs` chosen by state `x`.
+(def- choose ((x i64) (xs (list str))) -> str
+  (nth (pick x (len xs)) xs))
+
+;; Random value of up to `n` further pieces after `s`.
+(def- random-value ((s str) (x i64) (n i64)) -> str
+  (let ((s1 (cat s (choose x (list "a" "Bc" " " "\\," "\\2c" "\\\\" "\\ " "#" "=" "\\fF" "z" (cat (chr 195) (chr 169)) "9" (cat (chr 240) (chr 159) (chr 146) (chr 169)) "f0" "\\+" (cat (chr 226) (chr 130) (chr 172)))))))
+    (if (fx<= n 0) s1 (random-value s1 (next x) (fx- n 1)))))
+
+;; Random name of up to `n` further AVAs after `s`.
+(def- random-name ((s str) (x i64) (n i64)) -> str
+  (let* ((y (next x)) (z (next (fx+ y 977)))
+         (ty (choose x (list "CN" "cn" "O" "oU" "L" "St" "C" "street" "DC" "uid" "2.5.4.3" "0.9.10" "1.40" "3.2" "0.39.1" "email" "x-1" "CN" "O" "sn")))
+         (val (case (pick y 8) (0 (choose z (list "" "#0a" "#aBcD" "#" "#0" " a" "a "))) (1 "") (else (random-value "" z (pick z 4))))) (s1 (cat s ty "=" val)))
+    (if (fx<= n 0) s1 (random-name (cat s1 (choose (next z) (list "," "," "+" " , " "," "+ " " ," ", "))) (next (fx+ z 5)) (fx- n 1)))))
+
+;; `s` with `x` in place of byte `i`.
+(def- replace ((s str) (i i64) (x str)) -> str
+  (cat (sub s 0 i) x (sub s (fx+ i 1) (len s))))
+
+;; `n` random names under random flags, each also with one byte replaced and with one removed.
+(def- random-loop ((n i64) (x i64) (w !i64-vec)) -> !i64-vec
+  (if (fx<= n 0) w
+    (let* ((y (next (fx+ x n))) (z (next y)) (s (random-name "" x (pick z 4))) (flags (if (fx= (pick (next y) 3) 0) (pick (next z) 16) 6)) (k (fx+ 1 (len s)))
+           (c (if (fx= (mod n 2) 0) (choose y (list "\\" "," "+" "=" " " "#" "\"" "." "0" "A" "g" "")) (chr (pick z 256))))
+           ((w1 !i64-vec) (compare! s flags (fx+ n x) w)) ((w2 !i64-vec) (compare! (replace (cat s "x") (pick (fx+ y 13) k) c) flags (fx+ n y) w1)))
+      (random-loop (fx- n 1) (next z) (compare! (replace s (pick (next (fx+ y 5)) (len s)) "") flags (fx+ n z) w2)))))
+
+;; `f` with byte `b` at the place marked `_`.
+(def- mark ((f str) (b i64)) -> str
+  (let ((i (string-find f "_" 0))) (replace f i (chr b))))
+
+;; Every byte value from `b` on in each frame of `fs`, under two flag words.
+(def- every-byte ((fs (list str)) (b i64) (w !i64-vec)) -> !i64-vec
+  (cond
+    ((null fs) w)
+    ((fx>= b 256) (every-byte (cdr fs) 0 w))
+    (t (let ((s (mark (car fs) b))) (every-byte fs (fx+ b 1) (compare! s 0 (fx+ 12 (fx* 5 b)) (compare! s 6 (fx+ 9 (fx* 11 b)) (compare! s 8 (fx+ 4 (fx* 11 b)) w))))))))
+
+;; Every pair of a lead byte and a second byte, before two tail bytes and at the end.
+(def- every-utf8 ((lead i64) (b i64) (w !i64-vec)) -> !i64-vec
+  (cond
+    ((fx> lead 246) w)
+    ((fx> b 193) (every-utf8 (fx+ lead 1) 126 w))
+    (t
+     (let* ((s (cat "CN=" (chr lead) (chr b))) (k (fx+ 11 (fx* 35 (fx+ b lead)))) ((w1 !i64-vec) (compare! s 0 k w)) ((w2 !i64-vec) (compare! (cat s (chr 191)) 0 (fx+ k 2) w1)))
+       (every-utf8 lead (fx+ b 1) (compare! (cat s (chr 128) (chr 191)) 0 (fx+ k 4) w2))))))
+
+;; All reference comparisons, through one reused meta buffer.
+(def test-reference () -> i64
+  (let* ((all (list "CN=" "x" "," "+" " " "\\" "#" "0a" "2.5=" "=")) (few (list "O=" " " "," "\\" "#a" "a"))
+         ((w1 !i64-vec) (every-text "" all all 4 0 (compare! "" 0 0 (dirty))))
+         ((w2 !i64-vec) (every-text "CN=a" few few 6 3 w1))
+         ((w3 !i64-vec) (every-byte (list "_" "_=a" "C_=a" "CN=_" "CN=a_b" "CN=a_" "CN=\\_" "CN=\\_0" "CN=\\0_" "CN=#_0" "CN=#0_" "CN=#00_" "_.5=a" "2._=a" "2.5_=a" "2.0_=a" "CN=a_O=b" "CN=a, _=b" "CN=a _,O=b" "S_=a" "UI_=a" "STREE_=a" "_.40=a" "1_40=a" "1._0=a" "1.4_=a" "0.39_=a" "1._=a") 0 w2))
+         ((w4 !i64-vec) (every-utf8 192 126 w3))
+         ((w5 !i64-vec) (random-loop 40000 20240507 w4)))
+    (eq! "reference" (i64-vec-ref w5 12) 7777)))
+
+;; ============================================================================
+;; Allocation and early-exit probes, and entry point
+;; ============================================================================
+
+;; A text with its flags, `max-len`, `max-rdns` and `max-avas`.
+(type Case (tuple str i64 i64 i64 i64))
+
+;; A case with roomy budgets.
+(def- plain-case ((s str) (flags i64)) -> Case (vec s flags 99 9 9))
+
+;; Texts that take the scanner through each kind of token, each result code, and each branch that ends in one.
+(def- probe-cases () -> (list Case)
+  (list
+    (plain-case (cat "cn=a\\,\\2c" (chr 195) (chr 169) " , 2.5.4.3=#0aff + uid=1 b  ,Street=\\ ,x-1=") 6)
+    (plain-case "" 1) (plain-case "" 0) (plain-case "CN=a" 0) (plain-case "CN=a,O=b" 8) (plain-case "CN=a+O=b" 0) (plain-case "CN=a+O=b,C=c+L=d" 2) (plain-case "x=1" 0) (plain-case "CN=" 4)
+    ;; -2, -13 and -14.
+    (vec "CN=a" 0 1 9 9) (vec "CN=a" 0 3 9 9) (vec "CN=a" 0 0 9 9) (vec "CN=a" 0 9 0 9) (vec "CN=a" 0 9 9 0) (vec "CN=a,O=b" 0 9 1 9) (vec "CN=a,O=b" 0 9 9 1) (vec "CN=a+O=b" 0 9 9 1)
+    ;; -4, -6 and -7.
+    (plain-case ";=a" 0) (plain-case "C;=a" 0) (plain-case "CN" 0) (plain-case "CN=a," 0) (plain-case "CN=a, +" 2) (plain-case "2.5x=a" 0) (plain-case "x=1" 8) (plain-case "streets=1" 8) (plain-case "CN=" 0) (plain-case "CN=,O=a" 0)
+    ;; OIDs, and -5.
+    (plain-case "2.999=a" 8) (plain-case "0.39=a" 8) (plain-case "1.4=a" 8) (plain-case "02.5=a" 0) (plain-case "2..5=a" 0) (plain-case "2=a" 0) (plain-case "9.1=a" 8) (plain-case "10.1=a" 8) (plain-case "1.40=a" 8) (plain-case "1.390=a" 8)
+    ;; Hexstrings, and -8.
+    (plain-case "CN=#aB" 0) (plain-case "CN=#aB ,O=#01+C=a" 2) (plain-case "CN=#" 0) (plain-case "CN=#A" 0) (plain-case "CN=#Ag" 0) (plain-case "CN=#AB x" 2) (plain-case "CN=#AB;" 0)
+    ;; -9 and -10.
+    (plain-case "CN= a" 0) (plain-case "CN=a " 0) (plain-case "CN=a ,O=b" 0) (plain-case "CN=;" 0) (plain-case "CN=a\"" 0) (plain-case (cat "CN=" (chr 127)) 0) (plain-case (cat "CN=a" (chr 1)) 2)
+    ;; Escapes, and -11.
+    (plain-case "CN=\\;\\\\\\fF" 0) (plain-case "CN=\\q" 0) (plain-case "CN=\\" 0) (plain-case "CN=\\4" 0) (plain-case "CN=\\4G" 0)
+    ;; UTF-8 of three and four bytes, and -12 at each byte.
+    (utf8-case "e282ac") (utf8-case "f09f92a9") (utf8-case "ff") (utf8-case "80") (utf8-case "c341") (utf8-case "e0a0") (utf8-case "e08080") (utf8-case "e28241") (utf8-case "f0808080") (utf8-case "f09f41") (utf8-case "f09f9241")))
+
+;; `CN=` and the bytes that `h` spells in hex.
+(def- utf8-case ((h str)) -> Case
+  (plain-case (cat "CN=" (unhex h 0)) 0))
+
+;; The texts of `xs` after `out`, each behind a comma.
+(def- join-cases ((xs (list Case)) (out str)) -> str
+  (if (null xs) out (join-cases (cdr xs) (cat out "," (at (car xs) 0)))))
+
+;; Six numbers for each case of `xs`: start (after `p` and the comma), end, flags and the budgets.
+(def- numbers ((xs (list Case)) (p i64)) -> (list i64)
+  (if (null xs) nil
+    (let* ((c (car xs)) (start (fx+ p 1)) (end (fx+ start (len (at c 0)))))
+      (append (list start end (at c 1) (at c 2) (at c 3) (at c 4)) (numbers (cdr xs) end)))))
+
+;; `ns` from slot `i` of `tab` on.
+(def- tabulate ((ns (list i64)) (i i64) (tab !i64-vec)) -> !i64-vec
+  (if (null ns) tab (tabulate (cdr ns) (fx+ i 1) (i64-vec-set tab i (car ns)))))
+
+;; Running figure `acc` with the result `x` added to it. The order of the results counts too.
+(def- mix ((acc i64) (x i64)) -> i64
+  (mod (fx+ (fx* acc 31) (fx+ x 1000)) 1000003))
+
+;; Everything that the iterator gives for `v[start..end)`, mixed into slot 11 of its buffer.
+(def- walk-figure ((v &u8-vec) (start i64) (end i64) (flags i64) (pos i64) (idx i64) (a !i64-vec)) -> !i64-vec
+  (let* (((a1 !i64-vec) (d/dn-next-ava-into v start end pos idx flags a)) (rc (d/dn-ava-rc a1)) (next (i64-vec-ref a1 6)) (rdn (i64-vec-ref a1 4)) (old (i64-vec-ref a1 11))
+         ((a2 !i64-vec) (i64-vec-set a1 11 (mix (mix (mix old rc) next) (i64-vec-ref a1 3)))))
+    (if (fx< next 0) a2 (walk-figure v start end flags next rdn a2))))
+
+;; The messages of the codes from `rc` up to 2, mixed into `acc`.
+(def- messages-figure ((rc i64) (acc i64)) -> i64
+  (if (fx> rc 2) acc
+    (let ((m (d/dn-err-msg rc))) (messages-figure (fx+ rc 1) (mix (mix acc (len m)) (byte m 1))))))
+
+;; The five flag constants mixed into `acc`.
+(def- flags-figure ((acc i64)) -> i64
+  (mix (mix (mix (mix (mix acc (d/FLAG-NONE)) (d/FLAG-ALLOW-EMPTY-DN)) (d/FLAG-ALLOW-SPACES-AROUND-COMMA)) (d/FLAG-ALLOW-EMPTY-VALUE)) (d/FLAG-STRICT-KNOWN-ATTRS)))
+
+;; Both readers on a buffer whose code slots hold a word outside 61 bits, mixed into `acc`.
+(def- foreign-figure ((w &i64-vec) (acc i64)) -> i64
+  (mix (mix acc (d/dn-meta-rc w)) (d/dn-ava-rc w)))
+
+;; Rounds over the cases in `tab`, from slot `i` on in this one; returns `total` plus the figure of each round, which
+;; starts with `acc`. A round takes all functions but the four that allocate through every case, then through what does
+;; not depend on one: the flag constants, bad arguments, short and foreign buffers, bad positions, a lack of room and every message.
+(def- spin ((n i64) (i i64) (v &u8-vec) (tab &i64-vec) (big &i64-vec) (low &i64-vec) (edge &i64-vec) (out !u8-vec) (w !i64-vec) (a !i64-vec) (sw !i64-vec) (sa !i64-vec)
+             (acc i64) (total i64)) -> i64
+  (cond
+    ((fx<= n 0) total)
+    ((fx< i (i64-vec-len tab))
+     (let* ((start (i64-vec-ref tab i)) (end (i64-vec-ref tab (fx+ i 1))) (fl (i64-vec-ref tab (fx+ i 2))) (most (i64-vec-ref tab (fx+ i 3))) (rdns (i64-vec-ref tab (fx+ i 4))) (avas (i64-vec-ref tab (fx+ i 5)))
+            ((w1 !i64-vec) (d/dn-validate-into v start end most rdns avas fl w)) (rc (d/dn-meta-rc w1)) (off (i64-vec-ref w1 1)) (used (i64-vec-ref w1 8))
+            ((a1 !i64-vec) (walk-figure v start end fl start 0 (i64-vec-set a 11 acc)))
+            (k (d/dn-canonical-size v start end most rdns avas fl)) (c (d/dn-emit-canonical-check v start end most rdns avas fl 100 1)) (c0 (d/dn-emit-canonical-check v start end most rdns avas fl 2 0))
+            ((o1 !u8-vec) (d/dn-emit-canonical-into v start end most rdns avas fl out 1)) (b (u8-vec-ref o1 (if (fx< k 0) 0 k)))
+            (x (mix (mix (mix (i64-vec-ref a1 11) rc) off) used)) (y (mix (mix (mix (mix x k) c) c0) b)))
+       (spin n (fx+ i 6) v tab big low edge o1 w1 a1 sw sa (mix y (len (d/dn-err-msg rc))) total)))
+    (t
+     ;; `CN=a,O=b` is the fifth case.
+     (let* ((s (i64-vec-ref tab 24)) (e (i64-vec-ref tab 25)) (imin -1152921504606846976) (imax 1152921504606846975)
+            ((sw1 !i64-vec) (d/dn-validate-into v s e 9 9 9 0 sw)) ((sa1 !i64-vec) (d/dn-next-ava-into v s e s 0 0 sa)) (x0 (mix (mix (flags-figure acc) (d/dn-meta-rc sw1)) (d/dn-ava-rc sa1)))
+            ((w1 !i64-vec) (d/dn-validate-into v imin imax imax 9 9 0 w)) (r1 (d/dn-meta-rc w1)) ((w2 !i64-vec) (d/dn-validate-into v s e 9 9 9 16 w1)) (r2 (d/dn-meta-rc w2))
+            ((a1 !i64-vec) (d/dn-next-ava-into v imin e s 0 0 a)) (r3 (d/dn-ava-rc a1)) ((a2 !i64-vec) (d/dn-next-ava-into v s e (fx+ s 2) 0 0 a1)) (r4 (d/dn-ava-rc a2)) ((a3 !i64-vec) (d/dn-next-ava-into v s e s 1 0 a2)) (r5 (d/dn-ava-rc a3))
+            ;; The text `,O=b`, which has no AVA before its comma.
+            ((a4 !i64-vec) (d/dn-next-ava-into v (fx+ s 4) e (fx+ s 5) 0 0 a3)) (r6 (d/dn-ava-rc a4)) (k (d/dn-canonical-size v s e 9 -1 9 0))
+            (c1 (d/dn-emit-canonical-check v s e 9 9 9 0 100 -1)) (c2 (d/dn-emit-canonical-check v s e 9 9 9 0 100 101)) (c3 (d/dn-emit-canonical-check v s e 9 9 9 0 100 93)) (c4 (d/dn-emit-canonical-check v s e 9 9 9 2 100 93))
+            ((o1 !u8-vec) (d/dn-emit-canonical-into v s e 9 9 9 0 out -1)) ((o2 !u8-vec) (d/dn-emit-canonical-into v s e 9 9 9 0 o1 93)) ((o3 !u8-vec) (d/dn-emit-canonical-into v s e 9 9 9 2 o2 93)) (b (u8-vec-ref o3 99))
+            (x1 (mix (mix (mix (mix (mix (mix x0 r1) r2) r3) r4) r5) r6)) (x2 (mix (mix (mix (mix (mix (mix x1 k) c1) c2) c3) c4) b)))
+       (spin (fx- n 1) 0 v tab big low edge o3 w2 a4 sw1 sa1 0
+             (fx+ total (messages-figure -16 (foreign-figure edge (foreign-figure low (foreign-figure big x2))))))))))
+
+;; Twelve slots with `x` in both code slots.
+(def- foreign ((x int)) -> !i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 x) 7 x))
+
+;; The figure of `n` rounds.
+(def- probe-rounds ((n i64)) -> i64
+  (let* ((cases (probe-cases)) (v (vec-of (join-cases cases ""))) (tab (tabulate (numbers cases 0) 0 (i64-vec-make (fx* 6 (len cases)) 0))))
+    (spin n 0 v tab (foreign 9223372036854775807) (foreign -9223372036854775808) (foreign 1152921504606846976) (u8-vec-make 100 0) (d/dn-meta-new) (i64-vec-make 12 0) (i64-vec-make 4 0) (i64-vec-make 4 0) 0 0)))
+
+;; The last `k` digits of `x`, always `k` of them, so that the text takes the same memory for every figure.
+(def- put-digits ((x i64) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb)
+    (put-digits x (fx- k 1) (strbuf-push-byte! sb (fx+ 48 (mod (/ x (power-10 (fx- k 1) 1)) 10))))))
+
+;; `acc` times ten to the power of `k`.
+(def- power-10 ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (power-10 (fx- k 1) (fx* acc 10))))
+
+;; What a probe prints: a marker and the figure of its rounds.
+(def- probe-text ((n i64)) -> str
+  (cat "X509_DN_CHECKED_ALLOC_OK " (put-digits (probe-rounds n) 12 (strbuf-new 12))))
+
+;; Setup alone. The figure is 0.
+(def gc-probe-0 () -> str (probe-text 0))
+
+;; The same setup plus 10,000 rounds. The runner requires the same allocation and 10,000 times the figure of one round.
+(def gc-probe-10000 () -> str (probe-text 10000))
+
+;; `n` rounds of calls that must stop early in texts of a megabyte; returns how many gave the expected code. `max-len`
+;; changes from round to round, so no call can be moved out of the loop. `semi` is `CN=;` and `many` is `CN=a,CN=aaa...`,
+;; `gap` is `CN=a,` and spaces, and `long` is one valid name.
+(def- refuse-loop ((n i64) (semi &u8-vec) (many &u8-vec) (gap &u8-vec) (long &u8-vec) (out !u8-vec) (w !i64-vec) (a !i64-vec) (hits i64)) -> i64
+  (if (fx<= n 0) hits
+    (let* ((e (u8-vec-len long)) (m (fx+ e n))
+           ;; Arguments and the length.
+           ((w1 !i64-vec) (d/dn-validate-into long 0 e (mod n 10) 9 9 0 w)) (h1 (hit (d/dn-meta-rc w1) -2 hits)) ((w2 !i64-vec) (d/dn-validate-into gap 0 e 0 9 n 2 w1)) (h2 (hit (d/dn-meta-rc w2) -2 h1)) ((w3 !i64-vec) (d/dn-validate-into long 0 e m 9 9 16 w2)) (h3 (hit (d/dn-meta-rc w3) -1 h2))
+           ;; An early fault, for each function that scans.
+           ((w4 !i64-vec) (d/dn-validate-into semi 0 e m 9 9 0 w3)) (h4 (hit (d/dn-meta-rc w4) -10 h3)) (h5 (hit (d/dn-canonical-size semi 0 e m 9 9 0) -10 h4)) (h6 (hit (d/dn-emit-canonical-check semi 0 e m 9 9 2 e 0) -10 h5)) ((a1 !i64-vec) (d/dn-next-ava-into semi 0 e 0 0 (mod n 8) a)) (h7 (hit (d/dn-ava-rc a1) -10 h6))
+           ;; Budgets.
+           ((w5 !i64-vec) (d/dn-validate-into many 0 e m 1 9 0 w4)) (h8 (hit (d/dn-meta-rc w5) -13 h7)) ((w6 !i64-vec) (d/dn-validate-into many 0 e m 9 1 0 w5)) (h9 (hit (d/dn-meta-rc w6) -14 h8)) ((w7 !i64-vec) (d/dn-validate-into gap 0 e m 1 9 2 w6)) (h10 (hit (d/dn-meta-rc w7) -13 h9))
+           (h11 (hit (d/dn-canonical-size many 0 e m 1 9 0) -13 h10)) (h12 (hit (d/dn-canonical-size gap 0 e m 9 1 2) -14 h11))
+           ;; Write offsets and room, for a name that is valid to its last byte.
+           (h13 (hit (d/dn-emit-canonical-check long 0 e m 9 9 0 e -1) -1 h12)) (h14 (hit (d/dn-emit-canonical-check long 0 e m 9 9 0 8 0) -15 h13)) (h15 (hit (d/dn-emit-canonical-check long 0 e m 9 9 13 e 1) -15 h14))
+           ((o1 !u8-vec) (d/dn-emit-canonical-into long 0 e m 9 9 0 out 0)) ((o2 !u8-vec) (d/dn-emit-canonical-into long 0 e m 9 9 2 o1 -1)) (h16 (hit (u8-vec-ref o2 0) 0 h15))
+           ;; The iterator reads one AVA, and nothing for a bad position.
+           ((a2 !i64-vec) (d/dn-next-ava-into many 0 e 0 0 (mod n 8) a1)) (h17 (hit (d/dn-ava-rc a2) 0 h16)) ((a3 !i64-vec) (d/dn-next-ava-into long 0 e 9 0 (mod n 8) a2)) (h18 (hit (d/dn-ava-rc a3) -1 h17)) ((a4 !i64-vec) (d/dn-next-ava-into long 0 e 0 1 (mod n 8) a3)) (h19 (hit (d/dn-ava-rc a4) -1 h18)))
+      (refuse-loop (fx- n 1) semi many gap long o2 w7 a4 h19))))
+
+;; `n` rounds of calls on `blank`, which holds spaces only, so that a call that looks for the first other byte before it
+;; checks its arguments and the length reads it all. Returns `hits` plus how many gave the expected code.
+(def- refuse-blank ((n i64) (blank &u8-vec) (out !u8-vec) (w !i64-vec) (a !i64-vec) (hits i64)) -> i64
+  (if (fx<= n 0) hits
+    (let* ((e (u8-vec-len blank)) (m (fx+ e n))
+           ;; The length, with and without ignored spaces, for each function that takes `max-len`.
+           ((w1 !i64-vec) (d/dn-validate-into blank 0 e 0 9 n 0 w)) (h1 (hit (d/dn-meta-rc w1) -2 hits)) ((w2 !i64-vec) (d/dn-validate-into blank 0 e 0 9 n 2 w1)) (h2 (hit (d/dn-meta-rc w2) -2 h1))
+           (h3 (hit (d/dn-canonical-size blank 0 e 0 9 n 2) -2 h2)) (h4 (hit (d/dn-emit-canonical-check blank 0 e 0 9 n 2 e 0) -2 h3)) ((o1 !u8-vec) (d/dn-emit-canonical-into blank 0 e 0 9 n 2 out 0)) (h5 (hit (u8-vec-ref o1 0) 0 h4))
+           ;; Bad arguments, and a lack of room.
+           ((w3 !i64-vec) (d/dn-validate-into blank 0 e m 9 -1 2 w2)) (h6 (hit (d/dn-meta-rc w3) -1 h5)) (h7 (hit (d/dn-emit-canonical-check blank 0 e m 9 9 2 e -1) -1 h6)) (h8 (hit (d/dn-emit-canonical-check blank 0 e m 9 9 0 8 0) -15 h7))
+           ((a1 !i64-vec) (d/dn-next-ava-into blank 0 e 0 n 2 a)) (h9 (hit (d/dn-ava-rc a1) -1 h8))
+           ;; No type at the first byte.
+           ((w4 !i64-vec) (d/dn-validate-into blank 0 e m 9 9 2 w3)) (h10 (hit (d/dn-meta-rc w4) -4 h9)) ((a2 !i64-vec) (d/dn-next-ava-into blank 0 e 0 0 (mod n 8) a1)) (h11 (hit (d/dn-ava-rc a2) -4 h10)))
+      (refuse-blank (fx- n 1) blank o1 w4 a2 h11))))
+
+;; `hits`, plus 1 when `got` is `want`.
+(def- hit ((got i64) (want i64) (hits i64)) -> i64
+  (if (fx= got want) (fx+ hits 1) hits))
+
+;; `s` and then `c` up to a length of 1 MiB.
+(def- megabyte ((s str) (c str)) -> !u8-vec
+  (vec-of (cat s (rep (fx- 1048576 (len s)) c))))
+
+;; `n` rounds of 19 calls and `n` more of 11 calls; returns the number of right results.
+(def- refusals ((n i64)) -> i64
+  (refuse-blank n (megabyte "" " ") (u8-vec-make 8 0) (d/dn-meta-new) (d/dn-ava-new)
+    (refuse-loop n (megabyte "CN=;" "a") (megabyte "CN=a,CN=" "a") (megabyte "CN=a," " ") (megabyte "CN=" "a") (u8-vec-make 8 0) (d/dn-meta-new) (d/dn-ava-new) 0)))
+
+;; A million rounds, which take about a second. Reading a megabyte in one of the calls would take minutes, which is far
+;; more than the runner allows.
+(def refuse-probe () -> str
+  (progn (eq! "refusals" (refusals 1000000) 30000000) "X509_DN_CHECKED_REFUSE_OK"))
+
+;; Run every suite.
+(def main () -> str
+  (progn
+    (test-valid) (test-errors) (test-budgets) (test-readers) (test-arguments) (test-reuse) (test-large) (test-messages) (test-reference)
+    (eq! "probe rounds" (probe-rounds 7) (fx* 7 (probe-rounds 1))) (eq! "probe figure" (probe-rounds 1) 532318) (eq! "refusals" (refusals 3) 90)
+    "X509_DN_CHECKED_OK ALL_TESTS_PASSED"))
