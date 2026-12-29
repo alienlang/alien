@@ -9,14 +9,14 @@
   (import runner.hygiene_mods.scanner_selftest :only (size-caps-scanner-selftest))
 
   ;; The size caps of design Section 10.3 on every media source file: at most 2,000 lines per file, and at most 150
-  ;; lines per top-level definition of an .aln file (from its "(def" line to the next top-level form or docblock).
+  ;; lines per top-level definition of an .aln or .als file (from its "(def" line to the next top-level form or docblock).
   ;; Phase 0 lints lib/, src/, and tools/ only, so this check covers bench/media/, bench/verify/media/, and tests/media/
   ;; at any depth, including every .aln module under tests/media/runner/.
   (def size-caps () -> i64 (!io !fs-ro !exec !try)
     (let* ((w (tt/walk "tests/media"))
            (files (append (dir-files "bench/media" ".aln")
                     (append (dir-files "bench/media/c" ".c")
-                      (append (dir-files "bench/media/c" ".h")
+                      (append (append (dir-files "bench/media/c" ".h") (dir-files "bench/media/native" ".als"))
                         (append (dir-files "bench/media/jpeg_simd" ".aln")
                           (append (dir-files "bench/media/jpeg_scalar" ".aln")
                             (append (dir-files "bench/verify/media" ".aln") (with-ext "tests/media" ".aln" (car w) nil))))))))
@@ -32,7 +32,8 @@
       acc
       (let* ((raw (read-file (car fs)))
              (ls (lines-of raw))
-             (long (if (string-eq-at (car fs) (fx- (len (car fs)) 4) ".aln") (longest-def-src raw) "")))
+             (long (if (or (string-eq-at (car fs) (fx- (len (car fs)) 4) ".aln") (string-eq-at (car fs) (fx- (len (car fs)) 4) ".als"))
+                     (longest-def-src raw) "")))
         (cap-loop (cdr fs) (cond ((fx> (length ls) 2000) (cat (car fs) " has " (str (length ls)) " lines")) ((fx> (len long) 0) (cat (car fs) ": " long)) (t ""))))))
 
   ;; The golden inventory (Section 9.5): every file under tests/data/media is a manifest row's file in its folder or one of

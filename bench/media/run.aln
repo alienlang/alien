@@ -6,6 +6,7 @@
 
 (import arms_build :as abuild)
 (import golden_build :as gbuild)
+(import leaf_build :as lbuild)
 (import golden_set :as gs)
 (import sh :as sh)
 (import str :as s)
@@ -84,6 +85,9 @@
 (def- timeout-bin () -> str (!fs-ro !exec !try)
   (let ((t (tool "TIMEOUT" "timeout"))) (if (fx> (len t) 0) t "timeout")))
 
+;; The objcopy that puts the fault injection behind the allocation hooks (OBJCOPY or objcopy on PATH).
+(def- objcopy-bin () -> str (!fs-ro !exec !try) (tool "OBJCOPY" "objcopy"))
+
 ;; The resolved tools of one run.
 (struct Tools (cc str) (cmake str) (curl str) (git str) (taskset str) (alien str) (root str) (nm str) (tar str))
 
@@ -110,7 +114,7 @@
            (+ (missing "git" (tools-git t0))
               (+ (missing "nm" (tools-nm t0))
                  (+ (missing "tar" (tools-tar t0))
-                    (+ (missing "timeout" (tool "TIMEOUT" "timeout"))
+                    (+ (+ (missing "timeout" (tool "TIMEOUT" "timeout")) (missing "objcopy" (objcopy-bin)))
                        (+ (missing "the Alien compiler (ALIEN or build/alien)" (exec-or-empty (tools-alien t0)))
                           (if need-fetch (missing "curl (the pinned sources are not cached)" (tools-curl t0)) 0))))))))))
 
@@ -238,7 +242,7 @@
         "-DWEBP_BUILD_WEBPMUX=OFF" "-DWEBP_BUILD_EXTRAS=OFF"))
 
 ;; The harness patch of libwebp's src/utils/utils.c: route WebPSafeMalloc/WebPSafeCalloc through the recording
-;; functions of bench/media/c/alloc_hooks.c and report every WEBP_MAX_ALLOCABLE_MEMORY refusal. Each anchor must match
+;; functions of bench/media/native/alloc_hooks.als and report every WEBP_MAX_ALLOCABLE_MEMORY refusal. Each anchor must match
 ;; exactly once; returns the SHA-256 of the patched file.
 (def- patch-libwebp ((deps str)) -> str (!fs !fs-ro !try)
   (let ((p (sh/path-join deps "libwebp-1.6.0/src/utils/utils.c")))
@@ -492,15 +496,16 @@
 (def- only-member ((ms (list str)) (name str)) -> bool
   (cond ((null ms) t) ((equal (car ms) name) (only-member (cdr ms) name)) (t nil)))
 
-;; Static libraries every encode-capable C arm links, in link order.
-(def- c-libs ((prefix str)) -> (list str)
-  (list "bench/media/c/alloc_hooks.c" (sh/path-join prefix "lib/libpng16.a") (sh/path-join prefix "lib/libjpeg.a")
-        (sh/path-join prefix "lib/libwebp.a") (sh/path-join prefix "lib/libsharpyuv.a") (sh/path-join prefix "lib/libz.a") "-lm" "-lpthread"))
+;; The allocation hooks, built next to out, and the static libraries that every encode-capable C arm links, in link order.
+(def- c-libs ((t0 Tools) (prefix str) (out str)) -> (list str) (!fs !fs-ro !exec !try)
+  (append (lbuild/build-leaf (tools-root t0) (tools-alien t0) "alloc_hooks" (cat out ".hooks.o"))
+          (list (sh/path-join prefix "lib/libpng16.a") (sh/path-join prefix "lib/libjpeg.a") (sh/path-join prefix "lib/libwebp.a")
+                (sh/path-join prefix "lib/libsharpyuv.a") (sh/path-join prefix "lib/libz.a") "-lm" "-lpthread")))
 
-;; Libraries of the decode-only oracle arms: libwebpdecoder.a (no libsharpyuv), libpng, libjpeg, zlib.
-(def- c-libs-decoder ((prefix str)) -> (list str)
-  (list "bench/media/c/alloc_hooks.c" (sh/path-join prefix "lib/libpng16.a") (sh/path-join prefix "lib/libjpeg.a")
-        (sh/path-join prefix "lib/libwebpdecoder.a") (sh/path-join prefix "lib/libz.a") "-lm" "-lpthread"))
+;; Libraries of the decode-only oracle arms: libwebpdecoder.a of webp-prefix (no libsharpyuv), libpng, libjpeg, zlib.
+(def- decoder-libs ((prefix str) (webp-prefix str)) -> (list str)
+  (list (sh/path-join prefix "lib/libpng16.a") (sh/path-join prefix "lib/libjpeg.a")
+        (sh/path-join webp-prefix "lib/libwebpdecoder.a") (sh/path-join prefix "lib/libz.a") "-lm" "-lpthread"))
 
 ;; ------------------------------------------------------------------------------------------------ builds
 ;; The arms of one parity or timing pass: binaries plus the environment of the C arms (sanitizer options or nil).
@@ -515,7 +520,7 @@
       (if (sh/file-p a) nil (error "bench/media: the sanitized arms need the Alien arm the plain build makes first"))
       (build-into (tools-root t0) (list (tools-alien t0) "-O2" "--lib-dir" "lib" "--file" "bench/media/alien_arm.aln" "--bin" a) a))
     (abuild/build-media-arms (tools-root t0) cc (tools-alien t0) prefix cflags
-                             (and (not san) (w10o/jpeg-simd-available)) (c-libs prefix) c)
+                             (and (not san) (w10o/jpeg-simd-available)) (c-libs t0 prefix c) c)
     (abuild/build-wuffs-arm (tools-root t0) cc (tools-alien t0) prefix deps cflags w)
     (make-arms a c w (if san "" (build-yuv-arm t0 deps prefix cc bin prebuilt-only)) (if san (asan-env) nil) (if san "sanitized" "plain"))))
 
@@ -621,15 +626,17 @@
         ((or (fx= (len (s/trim (car ls))) 0) (s/starts-with (car ls) "#")) (data-lines-loop (cdr ls) acc))
         (t (data-lines-loop (cdr ls) (cons (s/trim (car ls)) acc)))))
 
-;; Builds the oracle into bin; the sanitized form instruments the libraries and C files, not the Alien object.
-(def- build-oracle ((t0 Tools) (cc str) (deps str) (prefix str) (bin str) (san bool)) -> str (!exec !try !fs-ro)
-  (progn
-    (w8o/build-oracle-obj (tools-root t0) (tools-alien t0) "bench/media/oracle.aln" (cat bin ".o"))
-    (build-into (tools-root t0) (append (append (list cc "-std=c11" "-w" "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))
-                                                (cat "-I" (sh/path-join deps "libwebp-1.6.0")) (cat "-I" (sh/path-join deps "libwebp-1.6.0/src"))
-                                                (cat "-DWUFFS_SOURCE=\"" (sh/path-join deps "wuffs-v0.4.c") "\""))
-                                          (if san (san-flags) (list "-O2")))
-                                  (append (list "bench/media/c/oracle.c" (cat bin ".o") "-o" bin) (c-libs-decoder prefix))) bin)
+;; Builds the oracle into bin; the sanitized form instruments the libraries and the Wuffs decoder, not the Alien objects.
+(def- build-oracle ((t0 Tools) (cc str) (deps str) (prefix str) (bin str) (san bool)) -> str (!fs !fs-ro !exec !try)
+  (link-oracle t0 cc deps prefix (if san (san-flags) (list "-O2")) "bench/media/oracle.aln"
+               (lbuild/build-leaf (tools-root t0) (tools-alien t0) "alloc_hooks" (cat bin ".hooks.o"))
+               (decoder-libs prefix prefix) bin))
+
+;; Builds the objects of the oracle program src with the C flags cflags and links them with hooks and libs into bin.
+(def- link-oracle ((t0 Tools) (cc str) (deps str) (prefix str) (cflags (list str)) (src str) (hooks (list str)) (libs (list str)) (bin str))
+  -> str (!fs !fs-ro !exec !try)
+  (let ((objs (gbuild/oracle-objects (tools-root t0) cc (tools-alien t0) deps prefix cflags src bin)))
+    (build-into (tools-root t0) (append (append (cons cc cflags) objs) (append hooks (append libs (list "-o" bin)))) bin)
     bin))
 
 ;; Builds an Alien script into bin.
@@ -762,6 +769,13 @@
           ((or (s/contains (at r 1) "CMAKE_TOOLCHAIN_FILE") (s/contains (at r 1) "CFLAGS")) "controlled-env: an inherited configure input reached the build")
           ((not (s/contains (at r 1) "LC_ALL=C")) "controlled-env: the controlled environment is missing")
           (t ""))))
+
+;; Compiles the leaves of native/ for x86-64 and AArch64, which needs none of the pinned libraries; returns the objects made.
+(def- leaves-self-test () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (or (sh/cwd) ".")) (dir (sh/path-join (or (sh/getenv "TMPDIR") "/tmp") (cat "media-leaves-" (str (sys-time-ns)))))
+         (_ (sh/mkdir-p dir)) (n (lbuild/build-all-leaves root (tools-alien (tools-of root)) dir)))
+    (sh/rm-rf dir)
+    n))
 
 ;; The regression of a missing write, for a parity arm and for an oracle-job producer (the Alien transcript of a
 ;; group): a run that exits 0 without writing its output, with a stale file of the same name left by an earlier row or
@@ -1037,8 +1051,8 @@
                         n
                         (fx+ n 1)))))
 
-;; The arm destination rules, against a copy of the arms linked with c/fault_arm.c so libpng warns on one chosen
-;; write. A warm-up warning must fail before the destination is opened, a warning only during the repetitions must
+;; The arm destination rules, against a copy of the arms whose timed write calls native/png_fault.als in place of
+;; png_write_image, so libpng warns on one chosen write. A warm-up warning must fail before the destination is opened, a warning only during the repetitions must
 ;; still fail, and mkflat onto a symlink to /dev/full must leave the symlink itself in place. Each case asserts the
 ;; exit status and what the destination looks like afterwards.
 (def- fault-destinations ((t0 Tools) (prefix str) (plain Arms) (dir str)) -> (list str) (!io !fs !fs-ro !exec !try)
@@ -1046,9 +1060,9 @@
          (warm (sh/path-join dir "fault_warm.png")) (rep (sh/path-join dir "fault_rep.png"))
          (link (sh/path-join dir "fault_flat_link")))
     (build-into root (append (list (tools-cc t0) "-std=c11" "-O1" "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))
-                                   "-Wl,--wrap=png_create_write_struct" "-Wl,--wrap=png_write_image"
-                                   "bench/media/c/media_arms.c" "bench/media/c/fault_arm.c" (cat (arms-c plain) ".o") "-o" farm)
-                             (c-libs prefix))
+                                   "-Dpng_write_image=media_fault_write_image" "bench/media/c/media_arms.c" (cat (arms-c plain) ".o")
+                                   "-o" farm)
+                             (append (lbuild/build-leaf root (tools-alien t0) "png_fault" (cat farm ".fault.o")) (c-libs t0 prefix farm)))
                 farm)
     (write-file raw "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
     (write-file warm "the warm-up must not open this")
@@ -1078,12 +1092,8 @@
          (lossy-copy (sh/path-join dir "probe_bind_lossy.webp"))
          (_ (write-file lossy-copy (read-file lossy)))
          (fbin (sh/path-join dir "fault_tests"))
-         (_ (w8o/build-oracle-obj (tools-root t0) (tools-alien t0) "bench/media/fault_tests.aln" (cat fbin ".o")))
-         (_ (build-into root (list (tools-cc t0) "-std=c11" "-O1" "-w" "-DMEDIA_FAULT_BUILD" "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))
-                             (cat "-I" (sh/path-join deps "libwebp-1.6.0")) (cat "-I" (sh/path-join deps "libwebp-1.6.0/src"))
-                             (cat "-DWUFFS_SOURCE=\"" (sh/path-join deps "wuffs-v0.4.c") "\"") "bench/media/c/oracle.c" (cat fbin ".o")
-                             "bench/media/c/alloc_hooks.c" (sh/path-join fprefix "lib/libwebpdecoder.a")
-                             (sh/path-join prefix "lib/libpng16.a") (sh/path-join prefix "lib/libz.a") "-lm" "-lpthread" "-o" fbin) fbin))
+         (_ (link-oracle t0 (tools-cc t0) deps prefix (list "-O1") "bench/media/fault_tests.aln"
+                         (lbuild/build-fault-hooks root (tools-alien t0) (objcopy-bin) fbin) (decoder-libs prefix fprefix) fbin))
          (raw (sh/path-join dir "fault_512.rgba"))
          (cap-webp (sh/path-join dir "fault_512.webp"))
          (_ (produce (list fbin "mkraw" raw "512" "512") (list raw)))
@@ -1149,12 +1159,9 @@
 ;; mutant group and fail it in the scored group.
 (def- production-scap ((t0 Tools) (deps str) (prefix str) (fprefix str) (ob OBins) (dir str) (cap-webp str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((root (tools-root t0)) (foracle (sh/path-join dir "oracle_fault"))
-         (_ (w8o/build-oracle-obj (tools-root t0) (tools-alien t0) "bench/media/oracle.aln" (cat foracle ".o")))
-         (_ (build-into root (append (list (tools-cc t0) "-std=c11" "-w" "-O2" "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))
-                                     (cat "-I" (sh/path-join deps "libwebp-1.6.0")) (cat "-I" (sh/path-join deps "libwebp-1.6.0/src"))
-                                     (cat "-DWUFFS_SOURCE=\"" (sh/path-join deps "wuffs-v0.4.c") "\"") "bench/media/c/oracle.c" (cat foracle ".o") "-o" foracle
-                                     "bench/media/c/alloc_hooks.c" (sh/path-join fprefix "lib/libwebpdecoder.a") (sh/path-join prefix "lib/libpng16.a")
-                                     (sh/path-join prefix "lib/libjpeg.a") (sh/path-join prefix "lib/libz.a") "-lm" "-lpthread")) foracle))
+         (_ (link-oracle t0 (tools-cc t0) deps prefix (list "-O2") "bench/media/oracle.aln"
+                         (lbuild/build-leaf root (tools-alien t0) "alloc_hooks" (cat foracle ".hooks.o"))
+                         (decoder-libs prefix fprefix) foracle))
          (full (read-file cap-webp))
          (cut (sh/path-join dir "fault_scap.webp"))
          (_ (write-file cut (cut-vp8l full 64)))
@@ -1624,7 +1631,7 @@
          (plain (build-arms t0 deps prefix bin (tools-cc t0) nil prebuilt-only))
          (san (build-arms t0 deps sprefix bin scc t prebuilt-only))
          (gg (sh/path-join bin "golden_gen"))
-         (_ (gbuild/build-golden-gen root (tools-cc t0) (tools-alien t0) deps prefix (c-libs prefix) gg))
+         (_ (gbuild/build-golden-gen root (tools-cc t0) (tools-alien t0) deps prefix (c-libs t0 prefix gg) gg))
          (_ (check-groups gg dir root))
          (fixtures (make-fixtures t0 scratch (arms-c plain) gg))
          (fx (sh/path-join scratch "fixtures"))
@@ -1915,7 +1922,7 @@
          (_ (sh/mkdir-p scratch)) (_ (sh/mkdir-p deps)) (_ (sh/mkdir-p out))
          (prefix (build-flavor t0 deps (tools-cc t0) "plain" nil))
          (gen (sh/path-join scratch "golden_gen")))
-    (gbuild/build-golden-gen root (tools-cc t0) (tools-alien t0) deps prefix (c-libs prefix) gen)
+    (gbuild/build-golden-gen root (tools-cc t0) (tools-alien t0) deps prefix (c-libs t0 prefix gen) gen)
     (print (cstep (list gen out)))
     0))
 
@@ -1936,10 +1943,10 @@
          (at r 0)))
       ((and (= (len args) 3) (equal (car args) "--golden")) (golden (nth 1 args) (nth 2 args)))
       ((and (= (len args) 1) (equal (car args) "--self-test"))
-       (let ((bad (nm-self-test)) (stale (stale-output-self-test)) (envc (controlled-self-test)) (cli (w10o/cli-self-test)))
-         (if (and (= bad 0) (fx= (len stale) 0) (fx= (len envc) 0) (fx= (len cli) 0))
-           (progn (print "MEDIA_BENCH_SELFTEST_OK nm=5 stale-output=1 controlled-env=1 cli-overrides=1") 0)
-           (progn (print (cat "MEDIA_BENCH_SELFTEST_FAIL nm=" (str bad) " " stale " " envc " " cli)) 1))))
+       (let ((bad (nm-self-test)) (leaves (leaves-self-test)) (stale (stale-output-self-test)) (envc (controlled-self-test)) (cli (w10o/cli-self-test)))
+         (if (and (= bad 0) (fx= leaves 12) (fx= (len stale) 0) (fx= (len envc) 0) (fx= (len cli) 0))
+           (progn (print "MEDIA_BENCH_SELFTEST_OK nm=5 leaves=12 stale-output=1 controlled-env=1 cli-overrides=1") 0)
+           (progn (print (cat "MEDIA_BENCH_SELFTEST_FAIL nm=" (str bad) " leaves=" (str leaves) " " stale " " envc " " cli)) 1))))
       ((and (= (len args) 2) (equal (car args) "--oracles")) (oracle-ok (oracle-job (nth 1 args) nil)))
       ((and (= (len args) 1) (equal (car args) "--prebuilt-inventory")) (progn (print (s/join-nonempty (prebuilt-paths) "\n")) 0))
       ((and (= (len args) 3) (equal (car args) "--oracles") (equal (nth 1 args) "--prebuilt-only"))

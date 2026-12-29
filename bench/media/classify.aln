@@ -1,5 +1,5 @@
 ;;; bench/media/classify.aln -- outcome classifier of the mobile media oracle job (design Section 7.4).
-;;; Joins the Alien side (alien_arm oracle-png/oracle-webp) and the C side (c/oracle.c) against the authoritative input
+;;; Joins the Alien side (alien_arm oracle-png/oracle-webp) and the reference side (oracle.aln) against the authoritative input
 ;;; inventory: every listed input needs exactly one well-formed record per side, and any missing, duplicate, extra, or
 ;;; malformed record fails. Each input is classified as both-accept (bytes and geometry must match), both-reject (limit
 ;;; rejections included), or one listed class of bench/media/divergences.manifest, whose predicates check the specific

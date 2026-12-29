@@ -1,17 +1,21 @@
-;;; bench/media/golden_build.aln -- Builds the golden generator, and holds the checked-boundary machinery
-;;; bench/media/arms_build.aln builds the media arms with: what an Alien program assumes about C is checked against
+;;; bench/media/golden_build.aln -- Builds the golden generator and the oracle's objects, and holds the checked-boundary
+;;; machinery that arms_build.aln builds the media arms with: what an Alien program assumes about C is checked against
 ;;; the pinned headers before anything is linked against them.
 ;;;
-;;; The check compiles the C boundary file with a static assertion for every offset, field type, size and constant in
-;;; golden_abi.aln, and with a prototype for every extern-c declaration the compiler really lowers. The declarations
-;;; come from --expand-macros, so one a top-level macro emits can't slip past the source scan. C rejects a second declaration
+;;; The check compiles a static assertion for every offset, field type, size and constant in golden_abi.aln, and a
+;;; prototype for every extern-c declaration the compiler really lowers, together with the headers and with the C boundary
+;;; file of a program that has one. The declarations come from --expand-macros, so one a top-level macro emits can't slip
+;;; past the source scan. The leaves of native/ add theirs through leaf_build.aln. C rejects a second declaration
 ;;; whose types are not exactly those of the first one, whatever a call could convert, so a declaration that drifts
 ;;; from a header fails here rather than calling through the wrong types.
 
 (module golden_build
   (import sh :as sh)
-  (import golden_abi :only (abi-facts))
-  (export build-golden-gen check-boundary build-into)
+  (import str :as s)
+  (import golden_abi :only (abi-facts private-facts))
+  (import leaf_build :only (build-into build-leaf leaf-facts leaf-prototypes run-step))
+  (import w8_oracle :only (build-oracle-obj))
+  (export build-golden-gen check-boundary oracle-objects)
 
   ;; One static assertion for every fact.
   (def- assertions ((facts (list str))) -> str
@@ -27,24 +31,25 @@
                                ("webp-data" . "const uint8_t *") ("webp-block" . "void *") ("out-w" . "int *")
                                ("out-h" . "int *") ("cfg" . "const WebPConfig *") ("cfg-mut" . "WebPConfig *")
                                ("pic" . "WebPPicture *") ("rgba" . "const uint8_t *") ("wr" . "WebPMemoryWriter *")
-                               ("pal" . "const png_color *") ("pal-a" . "const png_byte *")
-                               ("key" . "const png_color_16 *") ("rows" . "unsigned char *")
-                               ("out-png" . "unsigned char **") ("out-pix" . "unsigned char **")
-                               ("png-data" . "const unsigned char *") ("vp8l-data" . "const unsigned char *")
-                               ("out-n" . "int64_t *") ("out-len" . "int64_t *") ("out-w64" . "int64_t *")
-                               ("out-h64" . "int64_t *") ("out-ch" . "int64_t *") ("out-depth" . "int64_t *")
-                               ("out-transforms" . "int64_t *") ("out-cache" . "int64_t *")
-                               ("out-maxlen" . "int64_t *") ("warning" . "char *") ("px" . "const unsigned char *")
+                               ("pal" . "const png_color *") ("key" . "const png_color_16 *")
+                               ("out-png" . "unsigned char **") ("png-data" . "const unsigned char *")
+                               ("out-len" . "int64_t *") ("warning" . "char *") ("px" . "const unsigned char *")
                                ("data" . "const unsigned char *") ("png-rows" . "const unsigned char *")
-                               ("out-path" . "const char *") ("out-buf" . "unsigned char **")
-                               ("out-warns" . "int64_t *") ("fmt-buf" . "char *")
-                               ("out-webp" . "uint8_t **") ("plane-y" . "const uint8_t *") ("plane-u" . "const uint8_t *")
-                               ("plane-v" . "const uint8_t *") ("plane-vu" . "const uint8_t *")
-                               ("plane-mut" . "uint8_t *") ("rgb" . "const uint8_t *") ("argb" . "const uint8_t *")
-                               ("argb-mut" . "uint8_t *") ("dst-y" . "uint8_t *") ("dst-u" . "uint8_t *")
-                               ("dst-v" . "uint8_t *") ("dst-vu" . "uint8_t *")
+                               ("out-path" . "const char *") ("out-buf" . "unsigned char **") ("out-warns" . "int64_t *")
+                               ("fmt-buf" . "char *") ("out-webp" . "uint8_t **") ("plane-y" . "const uint8_t *")
+                               ("plane-u" . "const uint8_t *") ("plane-v" . "const uint8_t *")
+                               ("plane-vu" . "const uint8_t *") ("plane-mut" . "uint8_t *") ("rgb" . "const uint8_t *")
+                               ("argb" . "const uint8_t *") ("argb-mut" . "uint8_t *") ("dst-y" . "uint8_t *")
+                               ("dst-u" . "uint8_t *") ("dst-v" . "uint8_t *") ("dst-vu" . "uint8_t *")
                                ("stage" . "const char *") ("path" . "const char *") ("stream" . "FILE *")
-                               ("png-bytes" . "const uint8_t *")))
+                               ("png-bytes" . "const uint8_t *") ("png-const" . "png_const_structrp")
+                               ("version" . "const char *") ("line" . "char *") ("bytes" . "const void *")
+                               ("dec-config" . "WebPDecoderConfig *") ("features" . "WebPBitstreamFeatures *")
+                               ("dec-buffer" . "WebPDecBuffer *") ("vp8-io" . "VP8Io *") ("vp8l-dec" . "VP8LDecoder *")
+                               ("wuffs" . "wuffs_png__decoder *") ("wuffs-const" . "const wuffs_png__decoder *")
+                               ("wuffs-config" . "wuffs_base__image_config *") ("wuffs-io" . "wuffs_base__io_buffer *")
+                               ("wuffs-pixbuf" . "wuffs_base__pixel_buffer *")
+                               ("wuffs-opts" . "wuffs_base__decode_frame_options *") ("slice" . "wuffs_base__slice_u8")))
                  '(nil . nil)))
         (error (cat "golden_build: no C type for pointer parameter " name))))
 
@@ -54,6 +59,8 @@
   (def- c-type ((sym str) (name str) (ty any)) -> str
     (cond
       ((eq ty 'c-ptr) (ptr-type name))
+      ((equal name "webp-preset") "WebPPreset")
+      ((equal name "wuffs-blend") "wuffs_base__pixel_blend")
       ((eq ty 'c-str) "const char *")
       ((eq ty 'void) "void")
       ((eq ty 'i32) "int")
@@ -61,7 +68,8 @@
       ((eq ty 'i64) "int64_t")
       ((eq ty 'f32) "float")
       ((eq ty 'f64) "double")
-      ((and (eq ty 'u64) (member sym (list "malloc" "calloc" "realloc" "fread" "WebPDecodeRGBA" "WebPEncodeRGBA"))) "size_t")
+      ((and (eq ty 'u64) (member sym (list "malloc" "calloc" "realloc" "fread" "fwrite" "WebPDecodeRGBA" "WebPEncodeRGBA" "WebPDecode"
+                                            "WebPGetFeaturesInternal"))) "size_t")
       ((and (eq ty 'u64) (member sym (list "crc32" "adler32" "deflateBound"))) "uLong")
       ((and (eq ty 'u32) (member sym (list "crc32" "adler32"))) "uInt")
       ((eq ty 'u64) "uint64_t")
@@ -72,93 +80,154 @@
   ;; wherever C converts it without complaint.
   (def- return-type ((sym str) (ty any)) -> str
     (cond
+      ((member sym (list "WebPGetFeaturesInternal" "WebPDecode")) "VP8StatusCode")
+      ((equal sym "wuffs_png__decoder__workbuf_len") "wuffs_base__range_ii_u64")
       ((not (eq ty 'c-ptr)) (c-type sym "" ty))
-      ((member sym (list "zlibVersion" "media_png_version" "media_arms_meta" "media_arms_jpeg_error" "media_arms_png_write_warning" "media_wuffs_meta")) "const char *")
+      ((s/starts-with sym "wuffs_png__decoder__") "wuffs_base__status")
+      ((equal sym "VP8LNew") "VP8LDecoder *")
+      ((equal sym "fgets") "char *")
+      ((member sym (list "zlibVersion" "png_get_libpng_ver" "media_arms_meta" "media_arms_jpeg_error" "media_arms_png_write_warning" "media_wuffs_meta")) "const char *")
       ((equal sym "fopen") "FILE *")
       ((equal sym "WebPDecodeRGBA") "uint8_t *")
       ((equal sym "media_jpeg_decode") "unsigned char *")
       ((member sym (list "media_time_dec_png" "media_time_enc_png" "media_time_dec_webp" "media_time_enc_webp"
                          "media_time_dec_jpeg" "media_time_enc_jpeg" "media_yuv_time" "media_wuffs_time")) "uint64_t *")
-      ((member sym (list "media_webp_memory_write" "media_arms_webp_memory_write")) "WebPWriterFunction")
+      ((member sym (list "media_arms_webp_memory_write")) "WebPWriterFunction")
       (t "void *")))
 
-  ;; Parameter types of sym, separated by commas.
+  ;; Parameter types of sym. A slice that C takes by value is two words here, of which slice-len is the second.
   (def- param-types ((sym str) (ps (list any))) -> (list str)
-    (if (null ps) nil (cons (c-type sym (str (car (car ps))) (cadr (car ps))) (param-types sym (cdr ps)))))
+    (cond ((null ps) nil) ((equal (str (car (car ps))) "slice-len") (param-types sym (cdr ps))) (t (cons (c-type sym (str (car (car ps))) (cadr (car ps))) (param-types sym (cdr ps))))))
   ;; A parameter list as C text.
   (def- param-text ((sym str) (ps (list any))) -> str
     (if (null ps) "void" (string-join (param-types sym ps) ", ")))
 
-  ;; Declaration d, (extern-c name "sym" params -> ret), as a C prototype.
-  (def- prototype ((d any)) -> str
+  ;; Declaration d, (extern-c name "sym" params -> ret), as a C prototype. The parentheses keep C from expanding a macro
+  ;; of the same name. A program without a C boundary file has none for the media_ functions, which are all Alien then.
+  (def- prototype ((d any) (own bool)) -> str
     (let ((sym (nth 2 d)))
-      (cat (return-type sym (nth 5 d)) " " sym "(" (param-text sym (nth 3 d)) ");\n")))
+      (if (and own (s/starts-with sym "media_")) "" (cat (return-type sym (nth 5 d)) " (" sym ")(" (param-text sym (nth 3 d)) ");\n"))))
 
   ;; Prototypes for all C functions that the forms declare, inside a module or not.
-  (def- prototypes ((forms (list any)) (acc (list str))) -> (list str)
+  (def- prototypes ((forms (list any)) (own bool) (acc (list str))) -> (list str)
     (cond
       ((null forms) (reverse acc))
-      ((not (pairp (car forms))) (prototypes (cdr forms) acc))
-      ((eq (car (car forms)) 'module) (prototypes (append (cddr (car forms)) (cdr forms)) acc))
-      ((eq (car (car forms)) 'extern-c) (prototypes (cdr forms) (cons (prototype (car forms)) acc)))
-      (t (prototypes (cdr forms) acc))))
+      ((not (pairp (car forms))) (prototypes (cdr forms) own acc))
+      ((eq (car (car forms)) 'module) (prototypes (append (cddr (car forms)) (cdr forms)) own acc))
+      ((eq (car (car forms)) 'extern-c) (prototypes (cdr forms) own (cons (prototype (car forms) own) acc)))
+      (t (prototypes (cdr forms) own acc))))
 
-  ;; The C text that checks a macro-expanded program against the pinned headers and the boundary file it links.
+  ;; The C text that checks a macro-expanded program against the pinned headers and the files that it includes besides them.
   ;; The public headers and unistd.h come first because the tables name their types and the declarations may name
   ;; off_t, and not
   ;; every boundary file includes them itself. The POSIX level comes before all three, or a boundary file that asks
   ;; for it in its own first line would find the headers already read without it.
-  (def- check-text ((boundary str) (src str)) -> str
-    (cat "#define _POSIX_C_SOURCE 200809L\n#include <zlib.h>\n#include <png.h>\n#include <webp/encode.h>\n#include <math.h>\n#include <unistd.h>\n#include \"" boundary "\"\n" (assertions (abi-facts))
-         (string-join (or (prototypes (parse-lisp src) nil) (error "golden_build: no C declarations to check")) "")))
+  (def- check-text ((files (list str)) (facts (list str)) (own bool) (src str)) -> str
+    (cat "#define _POSIX_C_SOURCE 200809L\n#include <zlib.h>\n#include <png.h>\n#include <webp/encode.h>\n#include <math.h>\n#include <unistd.h>\n"
+         (string-join (each-str (lambda ((f str)) -> str (cat "#include " f "\n")) files) "") (assertions facts)
+         (string-join (or (prototypes (parse-lisp src) own nil) (error "golden_build: no C declarations to check")) "")))
 
-  ;; Include flags for the boundary file: the installed public headers and libwebp's private ones.
+  ;; Include flags for what is built here: the installed public headers and libwebp's private ones.
   (def- includes ((deps str) (prefix str)) -> (list str)
     (list "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include")) (cat "-I" (sh/path-join deps "libwebp-1.6.0"))
           (cat "-I" (sh/path-join deps "libwebp-1.6.0/src"))))
-
-  ;; Runs argv in root with the given standard input, aborting with the full output on failure.
-  (def- step ((root str) (argv (list str)) (stdin str)) -> str (!exec !try)
-    (let ((r (sh/exec-in-dir root nil argv stdin)))
-      (if (fx= (at r 0) 0)
-        (at r 1)
-        (error (cat "bench/media: command failed (rc=" (str (at r 0)) "): " (str argv) "\n" (at r 1) (at r 2))))))
-
-  ;; Runs a build after deleting its output, and requires the output afterwards, so a build that exits 0 without
-  ;; writing can never leave an earlier object or binary to be linked or run.
-  (def build-into ((root str) (argv (list str)) (out str)) -> str (!fs !fs-ro !exec !try)
-    (sh/rm-rf out)
-    (if (sh/exists-p out)
-      (error (cat "bench/media: could not remove the earlier " out " before rebuilding it"))
-      (let ((r (step root argv "")))
-        (if (sh/file-p out)
-          r
-          (error (cat "bench/media: the build exited 0 without writing " out))))))
 
   ;; The --lib-dir flags for dirs, in order.
   (def- lib-dir-flags ((dirs (list str))) -> (list str)
     (if (null dirs) nil (append (list "--lib-dir" (car dirs)) (lib-dir-flags (cdr dirs)))))
 
-  ;; Checks what the Alien program at src assumes about C, compiling boundary with the caller's defines and include
-  ;; flags so the check sees the configuration that will really be built. The declarations come from --expand-macros,
-  ;; which takes the same library directories the driver build does, so a module the caller selected there is the
-  ;; one whose declarations get checked here.
+  ;; The program at src with its macros expanded. The library directories are those of its build, so a module that the
+  ;; caller selects there is the one whose declarations get checked.
+  (def- expanded ((root str) (alien str) (dirs (list str)) (src str)) -> str (!exec !try)
+    (run-step root (append (append (list alien "--expand-macros") (lib-dir-flags dirs)) (list "--file" src)) ""))
+
+  ;; Compiles text for its errors alone.
+  (def- check-c ((root str) (cc str) (flags (list str)) (text str)) -> str (!exec !try)
+    (run-step root (append (append (list cc "-std=c11" "-Wall" "-Wextra" "-Wno-unused-function" "-fsyntax-only") flags)
+                           (list "-x" "c" "-"))
+              text))
+
+  ;; Checks what the Alien program at src assumes about C, compiling its boundary file with the caller's defines and include
+  ;; flags so the check sees the configuration that will really be built.
   (def check-boundary ((root str) (cc str) (alien str) (defines (list str)) (inc (list str)) (dirs (list str))
                        (boundary str) (src str))
       -> str (!exec !try)
-    (step root (append (append (list cc "-std=c11" "-Wall" "-Wextra" "-Wno-unused-function" "-fsyntax-only") defines)
-                       (append inc (list "-x" "c" "-")))
-          (check-text boundary
-                      (step root (append (append (list alien "--expand-macros") (lib-dir-flags dirs)) (list "--file" src)) ""))))
+    (check-c root cc (append defines inc)
+             (check-text (list (cat "\"" boundary "\"")) (abi-facts) nil (expanded root alien dirs src))))
+
+  ;; Checks a program without a C boundary file, and the leaves it links, against the headers in files.
+  (def- check-program ((root str) (cc str) (alien str) (flags (list str)) (files (list str)) (facts (list str)) (dirs (list str))
+                       (src str) (leaves (list str)))
+      -> str (!fs-ro !exec !try)
+    (check-c root cc flags
+             (cat (check-text files (append facts (all-facts root leaves)) t (expanded root alien dirs src))
+                  (string-join (each-prototypes root leaves) ""))))
+  ;; The facts of several leaves.
+  (def- all-facts ((root str) (leaves (list str))) -> (list str) (!fs-ro !try)
+    (if (null leaves) nil (append (leaf-facts root (car leaves)) (all-facts root (cdr leaves)))))
+  ;; One text of prototypes for each leaf.
+  (def- each-prototypes ((root str) (leaves (list str))) -> (list str) (!fs-ro !try)
+    (if (null leaves) nil (cons (leaf-prototypes root (car leaves)) (each-prototypes root (cdr leaves)))))
 
   ;; Checks the generator against the headers, compiles it, and links it into out against libs, which are the static
   ;; libraries and allocation hooks every encode-capable arm links.
   (def build-golden-gen ((root str) (cc str) (alien str) (deps str) (prefix str) (libs (list str)) (out str)) -> str
       (!fs !fs-ro !exec !try)
-    (check-boundary root cc alien nil (includes deps prefix) (list "lib") "golden_gen.c" "bench/media/golden_gen.aln")
+    (check-program root cc alien (includes deps prefix)
+                   (list "<setjmp.h>" "<stdlib.h>" "<string.h>" "\"src/dec/vp8i_dec.h\"" "\"src/dec/vp8li_dec.h\"")
+                   (append (abi-facts) (jump-facts)) (list "lib") "bench/media/golden_gen.aln" (list "golden_png"))
     (build-into root (list alien "--strict-types" "-O2" "--verify-ir" "--lib-dir" "lib" "--file"
                            "bench/media/golden_gen.aln" "--out-obj" (cat out ".o"))
                 (cat out ".o"))
-    (build-into root (append (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra") (includes deps prefix))
-                             (append (list "bench/media/c/golden_gen.c" (cat out ".o") "-o" out) libs))
-                out)))
+    (build-into root (append (list cc (cat out ".o") "-o" out)
+                             (append (build-leaf root alien "golden_png" (cat out ".png.o")) libs))
+                out))
+
+  ;; What the leaves assume about a jmp_buf: the size that they name to libpng is no larger than it, and it fits into the
+  ;; room of oracle_jpeg.als.
+  (def- jump-facts () -> (list str) (list "sizeof(jmp_buf) >= 64 && sizeof(jmp_buf) <= 512"))
+
+  ;; What oracle_core.aln addresses in zlib's and libwebp's public structs, and the other numbers that it writes out.
+  (def- oracle-facts () -> (list str)
+    (list "sizeof(z_stream) == 112 && offsetof(z_stream, next_in) == 0"
+          "offsetof(z_stream, avail_in) == 8 && offsetof(z_stream, next_out) == 24 && offsetof(z_stream, avail_out) == 32"
+          "sizeof(((z_stream *)0)->avail_in) == 4 && sizeof(((z_stream *)0)->avail_out) == 4"
+          "Z_OK == 0 && Z_STREAM_END == 1 && Z_NEED_DICT == 2 && Z_NO_FLUSH == 0"
+          "Z_DATA_ERROR == -3 && Z_MEM_ERROR == -4 && Z_BUF_ERROR == -5"
+          "sizeof(WebPDecoderConfig) == 240 && offsetof(WebPDecoderConfig, input) == 0"
+          "offsetof(WebPDecoderConfig, output) == 40"
+          "sizeof(WebPBitstreamFeatures) == 40 && sizeof(WebPDecBuffer) == 120 && sizeof(WebPRGBABuffer) == 24"
+          "offsetof(WebPBitstreamFeatures, width) == 0 && offsetof(WebPBitstreamFeatures, height) == 4"
+          "offsetof(WebPDecBuffer, colorspace) == 0 && offsetof(WebPDecBuffer, width) == 4"
+          "offsetof(WebPDecBuffer, height) == 8 && offsetof(WebPDecBuffer, u) == 16"
+          "offsetof(WebPRGBABuffer, rgba) == 0 && MODE_RGBA == 1"
+          "VP8_STATUS_OK == 0 && VP8_STATUS_OUT_OF_MEMORY == 1"
+          "PNG_COLOR_TYPE_GRAY == 0 && PNG_COLOR_TYPE_RGB == 2 && PNG_COLOR_TYPE_PALETTE == 3"
+          "PNG_COLOR_TYPE_GRAY_ALPHA == 4 && PNG_COLOR_TYPE_RGBA == 6"
+          "JCS_GRAYSCALE == 1 && JCS_RGB == 2 && JCS_CMYK == 4 && JCS_YCCK == 5"
+          "sizeof(wuffs_base__status) == sizeof(void *)"))
+
+  ;; The configuration of the pinned header-only Wuffs decoder.
+  (def- wuffs-flags ((deps str)) -> (list str)
+    (list "-DWUFFS_CONFIG__MODULES" "-DWUFFS_CONFIG__MODULE__ADLER32" "-DWUFFS_CONFIG__MODULE__BASE"
+          "-DWUFFS_CONFIG__MODULE__CRC32" "-DWUFFS_CONFIG__MODULE__DEFLATE" "-DWUFFS_CONFIG__MODULE__PNG"
+          "-DWUFFS_CONFIG__MODULE__ZLIB" (cat "-DWUFFS_SOURCE=\"" (sh/path-join deps "wuffs-v0.4.c") "\"")))
+
+  ;; Checks the oracle against the headers and builds its objects next to out: the Alien program src that uses
+  ;; oracle_core.aln, the leaves with the libpng and libjpeg sequences, and the Wuffs decoder with the caller's cflags.
+  ;; Returns the linker arguments that add them to a program.
+  (def oracle-objects ((root str) (cc str) (alien str) (deps str) (prefix str) (cflags (list str)) (src str) (out str))
+      -> (list str) (!fs !fs-ro !exec !try)
+    (check-program root cc alien (cons "-w" (append (wuffs-flags deps) (includes deps prefix)))
+                   (list "WUFFS_SOURCE" "<setjmp.h>" "<stdio.h>" "<stdlib.h>" "<string.h>" "<jpeglib.h>" "\"alloc_hooks.h\""
+                         "\"src/dec/vp8i_dec.h\"" "\"src/dec/vp8li_dec.h\"")
+                   (append (oracle-facts) (append (private-facts) (jump-facts))) (list "lib" "bench/media")
+                   "bench/media/oracle.aln" (list "oracle_png" "oracle_jpeg" "alloc_hooks" "alloc_fault" "png_fault"))
+    (build-oracle-obj root alien src (cat out ".o"))
+    (let ((wuffs (cat out ".wuffs.o")))
+      (build-into root (append (append (cons cc cflags) (list "-std=c11" "-w" "-DWUFFS_IMPLEMENTATION"))
+                               (append (wuffs-flags deps) (list "-c" (sh/path-join deps "wuffs-v0.4.c") "-o" wuffs)))
+                  wuffs)
+      (cons (cat out ".o")
+            (cons wuffs (append (build-leaf root alien "oracle_png" (cat out ".png.o"))
+                                (build-leaf root alien "oracle_jpeg" (cat out ".jpeg.o"))))))))

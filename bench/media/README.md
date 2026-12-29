@@ -46,7 +46,7 @@ Results live in [`results.json`](results.json). The cards and the `BENCH:MEDIA` 
 
 ## Reproduction
 
-Run from the repository root. It needs curl, CMake, git, nm, taskset, and a C compiler.
+Run from the repository root. It needs curl, CMake, git, nm, objcopy, taskset, and a C compiler.
 
 - `ALIEN_MEDIA_SAN_CC` names a sanitizer-capable compiler when the default one cannot link AddressSanitizer.
 - `ALIEN_MEDIA_DEPS_DIR` reuses a dependency directory.
@@ -174,11 +174,11 @@ bench/media/run.aln --self-test                           # offline parser check
   - The 2,000 + 2,000 presubmit mutants that `tests/media/{png,vp8l}_mutants_test.aln` check, dumped with `--run dump` into fresh directories.
 - **Arms:** Alien, four libpng tracks, Wuffs on every input, and libwebp.
   - [`oracle_core.aln`](oracle_core.aln) owns the parsing, limits, classification, digests and records, and it never calls an Alien decoder.
-  - [`c/oracle.c`](c/oracle.c) keeps only the setjmp sequences, the header-only Wuffs decoder and libwebp's internal VP8L probe.
-  - That file also asserts every struct offset the Alien side addresses, so a library upgrade can't move a field quietly.
+  - [`native/oracle_png.als`](native/oracle_png.als) and [`native/oracle_jpeg.als`](native/oracle_jpeg.als) hold the libpng and libjpeg-turbo sequences. A fatal error of those libraries jumps to a `setjmp`, which must not cross a frame of hosted Alien.
+  - [`golden_build.aln`](golden_build.aln) has the C compiler check every struct offset, constant and function type that the Alien side assumes against the pinned headers, so a library upgrade can't move a field quietly.
   - The libpng tracks: API default, strict CRC, unexpanded palette, and `png_read_end` with the info object.
   - Wuffs's limit check uses Alien's raster size, so an over-limit raster is a limit rejection even when Wuffs's RGBA8 copy would fit.
-  - Each arm is built plainly and in a sanitized form. That form instruments only the pinned libraries, the C arms, `c/oracle.c` (Wuffs included) and `c/alloc_hooks.c`; the Alien objects are the plain strict builds.
+  - Each arm is built plainly and in a sanitized form. That form instruments only the pinned libraries (Wuffs included) and the C arms; the Alien objects are the plain strict builds.
   - AddressSanitizer therefore checks the libraries' own accesses, not the buffers the Alien side reaches through FFI.
   - The sanitized run must exit cleanly with outcomes identical to the plain run.
   - Every producer's output (an Alien transcript, a classifier summary, a mutant dump) is deleted first and must exist after it runs.
@@ -240,9 +240,11 @@ bench/media/run.aln --self-test                           # offline parser check
 - [`alien_arm.aln`](alien_arm.aln): the Alien timed arm.
 - [`wuffs_arm.aln`](wuffs_arm.aln), built by [`arms_build.aln`](arms_build.aln) with [`c/wuffs_arm.c`](c/wuffs_arm.c): the Wuffs arm, whose header-only decoder and timed loop stay in C.
 - [`media_arms.aln`](media_arms.aln), built by [`arms_build.aln`](arms_build.aln) with [`c/media_arms.c`](c/media_arms.c): the libpng, libwebp and libjpeg-turbo arms, and [`yuv_arm.aln`](yuv_arm.aln) does the same for libyuv. The drivers, the libyuv input frame, the fixtures and the JPEG evaluation run in Alien, while the C files keep the timed loops that are being measured. [`arm_args.aln`](arm_args.aln) reads their decimal arguments, and the build selects [`jpeg_simd/`](jpeg_simd/jpeg_simd_probe.aln) or [`jpeg_scalar/`](jpeg_scalar/jpeg_simd_probe.aln) for libjpeg-turbo's SIMD answer, so no other library in the process can supply it.
-- [`oracle.aln`](oracle.aln), [`oracle_core.aln`](oracle_core.aln), [`c/oracle.c`](c/oracle.c), [`classify.aln`](classify.aln), [`divergences.manifest`](divergences.manifest), [`gen_divergences.aln`](gen_divergences.aln), [`divergences/`](divergences/): the oracle job.
-- [`c/alloc_hooks.c`](c/alloc_hooks.c), [`fault_tests.aln`](fault_tests.aln), [`fault_asan.aln`](fault_asan.aln), [`c/fault_arm.c`](c/fault_arm.c): allocation signals and fault tests, including the linker wraps that inject a libpng warning into the suite's own copy of the arms.
+- [`oracle.aln`](oracle.aln), [`oracle_core.aln`](oracle_core.aln), [`vp8l_probe.aln`](vp8l_probe.aln), [`native/oracle_png.als`](native/oracle_png.als), [`native/oracle_jpeg.als`](native/oracle_jpeg.als), [`classify.aln`](classify.aln), [`divergences.manifest`](divergences.manifest), [`gen_divergences.aln`](gen_divergences.aln), [`divergences/`](divergences/): the oracle job.
+- [`native/alloc_hooks.als`](native/alloc_hooks.als), [`c/alloc_hooks.h`](c/alloc_hooks.h): the allocation signals, and their declarations for the C arms.
+- [`fault_tests.aln`](fault_tests.aln), [`fault_asan.aln`](fault_asan.aln), [`native/alloc_fault.als`](native/alloc_fault.als), [`native/png_fault.als`](native/png_fault.als): the fault tests, what injects an allocation failure behind the hooks, and what makes libpng warn in the suite's own copy of the arms.
+- [`leaf_build.aln`](leaf_build.aln): compiles the Typed Alien-S files of `native/` and lists the C functions that each may call. `run.aln --self-test` compiles them all for x86-64 and AArch64.
 - [`vp8_portable_oracle.aln`](vp8_portable_oracle.aln), [`vp8_abi.aln`](vp8_abi.aln): the SIMD-disabled VP8 oracle and the libwebp layouts its build checks against the pinned headers.
-- [`golden_gen.aln`](golden_gen.aln), built by [`golden_build.aln`](golden_build.aln) with [`c/golden_gen.c`](c/golden_gen.c): the golden vectors of `tests/data/media/`, the acceptance set, and the prefix-group vectors.
+- [`golden_gen.aln`](golden_gen.aln), built by [`golden_build.aln`](golden_build.aln) with [`native/golden_png.als`](native/golden_png.als): the golden vectors of `tests/data/media/`, the acceptance set, and the prefix-group vectors.
 - [`gen_fixtures.aln`](gen_fixtures.aln), [`fixtures.manifest`](fixtures.manifest): the scored fixtures.
 - [`gen_charts.aln`](gen_charts.aln): the cards under `docs/assets/bench/media/` and the `BENCH:MEDIA` block; `--check` runs in the media test runner.

@@ -1,0 +1,62 @@
+;;; bench/media/vp8l_probe.aln -- libwebp's own decode of a VP8L header, for the oracle and the golden generator.
+;;;
+;;; It calls the private functions of libwebp's VP8L decoder and reads their struct through the offsets of golden_abi.aln,
+;;; which golden_build.aln checks against the pinned private headers.
+
+(module vp8l_probe
+  (import golden_abi :as a)
+  (export Vp8l Vp8l-present Vp8l-header Vp8l-oom Vp8l-groups Vp8l-transforms Vp8l-cache Vp8l-maxlen io-bytes probe)
+
+  (extern-c c-init-io "VP8InitIoInternal" ((vp8-io c-ptr) (abi i32)) -> i32)
+  (extern-c c-new "VP8LNew" () -> c-ptr)
+  (extern-c c-decode-header "VP8LDecodeHeader" ((vp8l-dec c-ptr) (vp8-io c-ptr)) -> i32)
+  (extern-c c-delete "VP8LDelete" ((vp8l-dec c-ptr)) -> void)
+
+  ;; What libwebp made of a header: whether it could allocate a decoder, accepted the header or ran out of memory, then the
+  ;; Huffman groups, the bitset of transforms, the bits of the main color cache and the longest code. Without labels the
+  ;; last three stay 0, and so does all of it for a header that libwebp refused.
+  (struct Vp8l (present bool) (header bool) (oom bool) (groups i64) (transforms i64) (cache i64) (maxlen i64))
+
+  ;; Bytes of the block that probe wants for libwebp's VP8Io.
+  (def io-bytes () -> i64 (a/size-of "VP8Io"))
+
+  ;; Decodes the header of the n bytes at d with the zeroed block io. labels says whether to read the labels too.
+  (def probe ((io int) (d int) (n i64) (labels bool)) -> Vp8l !ffi
+    (c-init-io io (a/const-of "WEBP_DECODER_ABI_VERSION"))
+    (ffi-write-ptr io (a/off64 "VP8Io" "data") d)
+    (ffi-write-i64 io (a/off64 "VP8Io" "data_size") n)
+    (let ((dec (c-new)))
+      (if (= dec 0)
+        (make-Vp8l nil nil nil 0 0 0 0)
+        (let* ((ok (not (fx= (c-decode-header dec io) 0)))
+               (oom (fx= (ffi-read-i32 dec (a/off32 "VP8LDecoder" "status")) (a/const-of "VP8_STATUS_OUT_OF_MEMORY")))
+               (groups (if ok (ffi-read-i32 dec (a/off32 "VP8LDecoder" "hdr.num_htree_groups")) 0))
+               (out (if (and ok labels)
+                      (make-Vp8l t ok oom groups (ffi-read-i32 dec (a/off32 "VP8LDecoder" "transforms_seen"))
+                                 (ffi-read-i32 dec (a/off32 "VP8LDecoder" "hdr.color_cache_size"))
+                                 (longest-code (ffi-read-ptr dec (a/off64 "VP8LDecoder" "hdr.htree_groups")) groups 0))
+                      (make-Vp8l t ok oom groups 0 0 0))))
+          (c-delete dec)
+          out))))
+
+  ;; The longest code in the root tables of the groups left at p. An entry that points at a second-level table has the bits
+  ;; of the longest code below it.
+  (def- longest-code ((p int) (groups i64) (best i64)) -> i64 !ffi
+    (if (fx= groups 0)
+      best
+      (longest-code (ffi-ptr-add p (a/size-of "HTreeGroup")) (fx- groups 1) (longest-of-tables p 0 best))))
+
+  ;; longest-code over the root tables from number i on of one group.
+  (def- longest-of-tables ((group int) (i i64) (best i64)) -> i64 !ffi
+    (if (fx= i (a/const-of "HUFFMAN_CODES_PER_META_CODE"))
+      best
+      (longest-of-tables group (fx+ i 1)
+        (longest-of-entries (ffi-read-ptr group (fx+ (a/off64 "HTreeGroup" "htrees[0]") (fx* 8 i)))
+                            (fxshl 1 (a/const-of "HUFFMAN_TABLE_BITS")) best))))
+
+  ;; longest-code over the last n entries of a root table.
+  (def- longest-of-entries ((table int) (n i64) (best i64)) -> i64 !ffi
+    (if (fx= n 0)
+      best
+      (let ((bits (ffi-read-u8 table (fx+ (fx* (a/size-of "HuffmanCode") (fx- n 1)) (a/off-of "HuffmanCode" "bits")))))
+        (longest-of-entries table (fx- n 1) (if (fx> bits best) bits best))))))

@@ -16,11 +16,11 @@
         (let ((k (+ (pass-skips (lines-of (nth 1 b))) (+ (pass-skips (lines-of (nth 2 b))) (child-skips r))))) (progn (print (cat "[PASS] " rec)) (list 0 k)))
         (progn (print "[FAIL] bench/media/classify.aln self-test") (show (at r 1) (at r 2)) (list 1 0)))))
 
-  ;; The bench harness's offline parser self-test (nm listings of GNU, BSD, and LLVM archives).
+  ;; The bench harness's offline self-test (nm listings of GNU, BSD, and LLVM archives, and the leaves of bench/media/native).
   (def bench-self-test () -> (list i64) (!io !exec)
     (let* ((r (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media" "bench/media/run.aln" "--self-test") ""))
            (rec (terminal-record (at r 1))))
-      (if (and (= (at r 0) 0) (equal rec "MEDIA_BENCH_SELFTEST_OK nm=5 stale-output=1 controlled-env=1 cli-overrides=1"))
+      (if (and (= (at r 0) 0) (equal rec "MEDIA_BENCH_SELFTEST_OK nm=5 leaves=12 stale-output=1 controlled-env=1 cli-overrides=1"))
         (let ((k (child-skips r))) (progn (print (cat "[PASS] " rec)) (list 0 k)))
         (progn (print "[FAIL] bench/media/run.aln --self-test") (show (at r 1) (at r 2)) (list 1 0)))))
 
