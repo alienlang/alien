@@ -1,7 +1,8 @@
 ;;; Drive the C ABI of ext/touch/ios/am_ios_host.als and am_ios_host_dev.als with the real leaf and a scripted core: every am_app_*, am_ambs_gate_*,
 ;;; am_varlist_* and codec function that the host imports is defined here and logs its arguments. So a swapped argument, a
-;;; lost call or a missing owner, busy or bounds check changes a trace, a status or the memory left. A failed check exits
-;;; with its id. ios_host_checks.aln builds, links and mutates it.
+;;; lost call or a missing owner, busy or bounds check changes a trace, a status or the memory left. One run scripts the
+;;; leaf's requests instead (touch_host_cases_run below), because the real leaf only writes narrow request words in range
+;;; and never asks for some view slots here. A failed check exits with its id. ios_host_checks.aln builds, links and mutates it.
 
 (import touch.proto_ids :as p)
 
@@ -37,6 +38,7 @@
 (extern-c h-replay "am_ios_host_tape_replay_reload" ((h c-ptr) (b c-ptr) (n u64) (fl u32) (rep c-ptr)) -> i32)
 (extern-c h-tape "am_ios_host_tape_start" ((h c-ptr)) -> i32)
 (extern-c h-tape-stop "am_ios_host_tape_stop" ((h c-ptr)) -> i32)
+(extern-c real-run "am_ios_s_run" ((w c-ptr) (f c-ptr)) -> i64)
 
 ;; C callers may leave anything above a narrow argument, so these declarations pass whole words.
 (extern-c w-tap "am_ios_host_send_tap" ((h c-ptr) (id i64) (hd i64) (ep i64) (ts i64)) -> i32)
@@ -151,32 +153,44 @@
 ;; ---- View callbacks, with the fake app as their context once the host has one. ----
 
 (def- ctx-app ((c int)) -> int !ffi (ffi-read-ptr c 0))
+;; Each view slot logs under its own number with its own arguments, narrow ones as whole u32 words. The host serves 13
+;; of these slots through one six-word call, so a shared record here would let two swapped slots keep the same trace.
 (def- v0 ((c int)) -> i64 !ffi (call (ctx-app c) 30 nil))
-(def- v1 ((c int) (x i64)) -> i64 !ffi (call (ctx-app c) 31 (list x)))
-(def- v2 ((c int) (x i64) (y i64)) -> i64 !ffi (call (ctx-app c) 32 (list x y)))
-(def- v3 ((c int) (x i64) (y i64) (z i64)) -> i64 !ffi (call (ctx-app c) 33 (list x y z)))
+(def- v-create ((c int) (x i64) (y i64)) -> i64 !ffi (call (ctx-app c) 42 (list x y)))
+(def- v-destroy ((c int) (x i64)) -> i64 !ffi (call (ctx-app c) 43 (list x)))
+(def- v-root ((c int) (x i64)) -> i64 !ffi (call (ctx-app c) 44 (list x)))
+(def- v-insert ((c int) (x i64) (y i64) (z i64)) -> i64 !ffi (call (ctx-app c) 45 (list x y z)))
+(def- v-remove ((c int) (x i64) (y i64)) -> i64 !ffi (call (ctx-app c) 46 (list x y)))
+(def- v-move ((c int) (x i64) (y i64) (z i64)) -> i64 !ffi (call (ctx-app c) 47 (list x y z)))
+(def- v-unset ((c int) (x i64) (p i64)) -> i64 !ffi (call (ctx-app c) 48 (list x p)))
+(def- v-present ((c int) (e int) (depth i64) (ep i64)) -> i64 !ffi (call (ctx-app c) 49 (list (- e c) depth ep)))
 (def- v-tap ((c int) (x i64) (y i64) (z i64)) -> i64 !ffi (call (ctx-app c) 34 (list x y z)))
 (def- v5 ((c int) (x i64) (y i64) (z i64) (w i64) (h i64)) -> i64 !ffi (call (ctx-app c) 35 (list x y z w h)))
-(def- v-i32 ((c int) (x i64) (p i64) (v i64)) -> i64 !ffi (call (ctx-app c) 36 (list x (fxand p 65535) v)))
-(def- v-str ((c int) (x i64) (p i64) (_s int) (n i64)) -> i64 !ffi (call (ctx-app c) 37 (list x (fxand p 65535) (fxand n 65535))))
+(def- v-i32 ((c int) (x i64) (p i64) (v i64)) -> i64 !ffi (call (ctx-app c) 36 (list x p v)))
+(def- v-str ((c int) (x i64) (p i64) (s int) (n i64)) -> i64 !ffi (call (ctx-app c) 37 (list x p (- s c) n)))
 (def- v-size ((c int) (_f i64) (_w i64) (fs i64) (mw i64) (_l i64) (_s int) (n i64) (ow int) (oh int)) -> i64 !ffi
   (progn (ffi-write-i32 ow 0 111) (ffi-write-i32 oh 0 222) (call (ctx-app c) 38 (list fs mw (fxand n 65535)))))
-(def- v-list ((c int) (x i64) (_w int)) -> i64 !ffi (call (ctx-app c) 39 (list x)))
+(def- v-list ((c int) (x i64) (w int)) -> i64 !ffi (call (ctx-app c) 39 (list x (yes w))))
 (def- v-bind ((c int) (x i64) (ev i64) (hd i64) (ep i64) (_i int) (g i64) (j i64)) -> i64 !ffi
   (call (ctx-app c) 41 (list x (fxand ev 255) hd ep g j)))
 (def- v-scroll ((c int) (x i64) (y int) (j i64) (_i int) (restore bool)) -> i64 !ffi
   (call (ctx-app c) 40 (list x y j (if restore 1 0))))
 
-;; AMUIKitOps without present_stack. bind_event goes to slot 13 later, so the first host has to use bind_tap.
+;; AMUIKitOps without present_stack. bind_event goes to slot 13 later, so the first host has to use bind_tap. Only
+;; the scripted host gets present_stack, before the others, so a swapped slot fails its exact trace instead of
+;; crashing a later patch on a missing callback.
 (def- fill-ops ((o int)) -> i64 !ffi
   (ffi-write-ptr o 0 (ffi-callback v0 ((c c-ptr)) -> i32))
-  (let ((one (ffi-callback v1 ((c c-ptr) (x u32)) -> i32)) (two (ffi-callback v2 ((c c-ptr) (x u32) (y u32)) -> i32))
-        (three (ffi-callback v3 ((c c-ptr) (x u32) (y u32) (z u32)) -> i32)))
-    (ffi-write-ptr o 8 two) (ffi-write-ptr o 16 one) (ffi-write-ptr o 24 one) (ffi-write-ptr o 32 three) (ffi-write-ptr o 40 two)
-    (ffi-write-ptr o 48 three) (ffi-write-ptr o 80 two))
+  (ffi-write-ptr o 8 (ffi-callback v-create ((c c-ptr) (x u32) (y u32)) -> i32))
+  (ffi-write-ptr o 16 (ffi-callback v-destroy ((c c-ptr) (x u32)) -> i32))
+  (ffi-write-ptr o 24 (ffi-callback v-root ((c c-ptr) (x u32)) -> i32))
+  (ffi-write-ptr o 32 (ffi-callback v-insert ((c c-ptr) (x u32) (y u32) (z u32)) -> i32))
+  (ffi-write-ptr o 40 (ffi-callback v-remove ((c c-ptr) (x u32) (y u32)) -> i32))
+  (ffi-write-ptr o 48 (ffi-callback v-move ((c c-ptr) (x u32) (y u32) (z u32)) -> i32))
   (ffi-write-ptr o 56 (ffi-callback v5 ((c c-ptr) (x u32) (y i32) (z i32) (w i32) (h i32)) -> i32))
   (ffi-write-ptr o 64 (ffi-callback v-i32 ((c c-ptr) (x u32) (p u32) (v i32)) -> i32))
   (ffi-write-ptr o 72 (ffi-callback v-str ((c c-ptr) (x u32) (p u32) (s c-ptr) (n u32)) -> i32))
+  (ffi-write-ptr o 80 (ffi-callback v-unset ((c c-ptr) (x u32) (p u32)) -> i32))
   (ffi-write-ptr o 88 (ffi-callback v-tap ((c c-ptr) (x u32) (y u32) (z u32)) -> i32))
   (ffi-write-ptr o 96
     (ffi-callback v-size
@@ -262,7 +276,7 @@
 (def- patch-cases ((r int) (h int)) -> i64 (!io !ffi)
   (log r)
   (ck! 10 (and (fx= (mount r h 1) 0) (fx= (ffi-read-u8 (out r) 0) 0)))
-  (ck! 11 (equal (log r) " 30: 32:1,1, 31:1, 32:2,9, 33:1,2,0, 32:3,12, 33:1,3,1, 37:3,108,3, 32:4,8, 33:1,4,2, 36:4,17,9000, 34:3,21,1, 39:2, 40:4,320,11,1,"))
+  (ck! 11 (equal (log r) " 30: 42:1,1, 44:1, 42:2,9, 45:1,2,0, 42:3,12, 45:1,3,1, 37:3,108,700,3, 42:4,8, 45:1,4,2, 36:4,17,9000, 34:3,21,1, 39:2,1, 40:4,320,11,1,"))
   ;; The target of a later scroll is no restore.
   (patch! r 0 1 2 (list (list 14 4)))
   (words! (ffi-ptr-add (buf r) 20) 20 (list 12)) (ffi-write-i64 (buf r) 132 640)
@@ -434,9 +448,52 @@
 (def- rows ((p int) (i i64)) -> i64 !ffi
   (if (fx>= i 4097) 0 (progn (ffi-write-i64 p (fx+ 8 (fx* 24 i)) i) (ffi-write-i64 p (fx+ 16 (fx* 24 i)) 1) (rows p (fx+ i 1)))))
 
+;; ---- The six-word view call, over requests the real leaf never writes here. ----
+;; ios_host_checks.aln renames the host's am_ios_s_run import to touch_host_cases_run. With no script at byte 8192 of
+;; the context that lands in the real leaf, so every case above runs exactly as before; a script there (a count, the
+;; next row, then rows of a request and its five frame words) answers the host's run loop itself and ends it with 32.
+(def- row! ((p int) (i i64) (xs (list int))) -> i64 !ffi
+  (if (null xs) i (progn (ffi-write-i64 p (fx* 8 i) (car xs)) (row! p (fx+ i 1) (cdr xs)))))
+(def- script-rows! ((r int) (i i64) (xs (list (list int)))) -> i64 !ffi
+  (if (null xs) i
+    (progn (row! (ffi-ptr-add r (fx+ 8208 (fx* 48 i))) 0 (car xs)) (script-rows! r (fx+ i 1) (cdr xs)))))
+(def- script! ((r int) (xs (list (list int)))) -> i64 !ffi
+  (let ((n (script-rows! r 0 xs))) (ffi-write-i64 r 8192 n) (ffi-write-i64 r 8200 0) 0))
+;; The context sits at byte 752 of the host, whose first words are the `w` of am_ios_s_run.
+(def- scripted-run ((w int) (f int)) -> i64 !ffi
+  (let* ((r (ffi-read-ptr w 752)) (n (ffi-read-i64-fx r 8192)))
+    (if (fx= n 0) (real-run w f)
+      (let ((i (ffi-read-i64-fx r 8200)))
+        (if (fx>= i n) (progn (ffi-write-i64 r 8192 0) (ffi-write-i64 f 0 0) 32)
+          (let ((row (ffi-ptr-add r (fx+ 8208 (fx* 48 i)))))
+            (ffi-write-i64 r 8200 (fx+ i 1)) (ffi-memcpy (ffi-ptr-add f 8) (ffi-ptr-add row 8) 40)
+            (ffi-read-i64-fx row 0)))))))
+(export-c "touch_host_cases_run" scripted-run ((w c-ptr) (f c-ptr)) -> i64)
+
+;; The 13 shared requests in one run, one exact trace. Each of the 13 slots the host serves through its six-word call
+;; answers once under its own number, so swapping any two of them, in the Ops layout or in the dispatch, changes at
+;; least those two records. The second run leaves bits above every narrow width (depth 3 + 5*256, prop 17 + 5*65536,
+;; prop 108 + 7*65536 with len 3 + 9*65536, prop 19 + 11*65536): the callbacks read whole u32 words, so dropping any
+;; one of the host's masks puts the dirty word itself in the trace.
+(def- slot-cases ((r int) (h int)) -> i64 (!io !ffi)
+  (log r)
+  (script! r (list (list 1 101 2 0 0 0) (list 2 102 0 0 0 0) (list 3 (ffi-ptr-add r 700) 3 777 0 0)
+                   (list 4 104 105 0 0 0) (list 5 106 0 0 0 0) (list 6 107 108 109 0 0) (list 7 110 111 112 0 0)
+                   (list 8 113 17 -7 0 0) (list 9 114 108 (ffi-ptr-add r 700) 3 0) (list 10 115 19 0 0 0)
+                   (list 12 116 -1 22 33 44) (list 13 117 (ffi-ptr-add r 700) 0 0 0) (list 16 0 0 0 0 0)))
+  (ck! 80 (and (fx= (h-lifecycle h 2 90) 0)
+               (equal (log r)
+                 " 42:101,2, 44:102, 49:700,3,777, 46:104,105, 43:106, 47:107,108,109, 45:110,111,112, 36:113,17,-7, 37:114,108,700,3, 48:115,19, 35:116,-1,22,33,44, 39:117,1, 30:")))
+  (script! r (list (list 3 (ffi-ptr-add r 700) 1283 778 0 0) (list 8 201 327697 -7 0 0)
+                   (list 9 202 458860 (ffi-ptr-add r 700) 589827 0) (list 10 203 720915 0 0 0)))
+  (ck! 81 (and (fx= (h-lifecycle h 2 91) 0) (equal (log r) " 49:700,3,778, 36:201,17,-7, 37:202,108,700,3, 48:203,19,"))))
+
 (def main () -> i64 (!io !ffi)
   (let ((r (c-calloc 1 131072)))
     (fill-ops (ffi-ptr-add r 64)) (ffi-write-i32 r 256 1)
+    (ffi-write-ptr r 176 (ffi-callback v-present ((c c-ptr) (e c-ptr) (depth u32) (ep u32)) -> i32))
+    (let ((h (host r))) (slot-cases r h) (h-destroy h))
+    (ffi-write-ptr r 176 0)
     (create-cases r)
     (let ((h (host r)))
       (patch-cases r h) (gate-cases r h)

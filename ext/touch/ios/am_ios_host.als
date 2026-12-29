@@ -9,25 +9,27 @@
 ;;; Exports have the C types of the header. A C bool, int16_t, uint8_t or uint16_t is an i32 or u32, because a leaf has no narrower
 ;;; type, so those exports drop the undefined bits themselves. C addresses that only pass through are i64.
 
-;; AMUIKitOps, in slot order. bind_event and the slots after it, and measure_text, may be NULL.
+;; AMUIKitOps, in slot order. bind_event and the slots after it, and measure_text, may be NULL. Every slot but
+;; bind_tap, measure_text, bind_event and scroll_to takes the same six words: view-call serves them through one call
+;; (see below), so they share one type here. The order and count still match am_ios_reconciler.h.
 (struct-layout Ops
-  (reset_all (c-fn ((ctx i64)) -> i32))
-  (create_view (c-fn ((ctx i64) (id u32) (kind u32)) -> i32))
-  (destroy_view (c-fn ((ctx i64) (id u32)) -> i32))
-  (set_root (c-fn ((ctx i64) (id u32)) -> i32))
-  (insert_child (c-fn ((ctx i64) (parent u32) (child u32) (idx u32)) -> i32))
-  (remove_child (c-fn ((ctx i64) (parent u32) (child u32)) -> i32))
-  (move_child (c-fn ((ctx i64) (parent u32) (child u32) (target u32)) -> i32))
-  (set_frame (c-fn ((ctx i64) (id u32) (x i32) (y i32) (w i32) (h i32)) -> i32))
-  (set_prop_i32 (c-fn ((ctx i64) (id u32) (prop u16) (val i32)) -> i32))
-  (set_prop_str (c-fn ((ctx i64) (id u32) (prop u16) (s i64) (len u16)) -> i32))
-  (unset_prop (c-fn ((ctx i64) (id u32) (prop u16)) -> i32))
+  (reset_all (c-fn ((ctx i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32))
+  (create_view (c-fn ((ctx i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32))
+  (destroy_view (c-fn ((ctx i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32))
+  (set_root (c-fn ((ctx i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32))
+  (insert_child (c-fn ((ctx i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32))
+  (remove_child (c-fn ((ctx i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32))
+  (move_child (c-fn ((ctx i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32))
+  (set_frame (c-fn ((ctx i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32))
+  (set_prop_i32 (c-fn ((ctx i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32))
+  (set_prop_str (c-fn ((ctx i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32))
+  (unset_prop (c-fn ((ctx i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32))
   (bind_tap (c-fn ((ctx i64) (id u32) (hd u32) (ep u32)) -> i32))
   (measure_text
     (c-fn ((ctx i64) (font u16) (weight u16) (size i32) (max_w i32) (lines u16) (s i64) (len u16) (out_w i64) (out_h i64)) -> i32))
   (bind_event (c-fn ((ctx i64) (id u32) (ev u8) (hd u32) (ep u32) (inc u64) (gen u32) (jump u32)) -> i32))
-  (present_stack (c-fn ((ctx i64) (entries i64) (depth u8) (ep u32)) -> i32))
-  (list_window (c-fn ((ctx i64) (id u32) (win i64)) -> i32))
+  (present_stack (c-fn ((ctx i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32))
+  (list_window (c-fn ((ctx i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32))
   (scroll_to (c-fn ((ctx i64) (id u32) (y i64) (jump u32) (inc u64) (restore u8)) -> i32)))
 
 ;; AmAmbsHostGate: the buffer and its size are there twice, in the stream reader and in the gate.
@@ -134,10 +136,11 @@
 
 ;; bind_event, or bind_tap from a host without it.
 (def- view-bind ((h c-ptr) (c i64) (f (ptr i64 mut))) -> i64
-  (let ((o (ptr Ops mut) (call-leaf ops-of h)) (id i64 (bit-and (ptr-load-i64 f 1) 4294967295))
-        (hd i64 (bit-and (ptr-load-i64 f 3) 4294967295)) (ep i64 (bit-and (ptr-load-i64 f 4) 4294967295)))
-    (if (ptr-null? (field-get Ops bind_event o)) (return (call-fn-ptr (field-get Ops bind_tap o) c id hd ep)))
-    (return (call-fn-ptr (field-get Ops bind_event o) c id (ptr-load-i64 f 2) hd ep (ptr-load-i64 f 5)
+  (let* ((o (ptr Ops mut) (call-leaf ops-of h)) (id i64 (bit-and (ptr-load-i64 f 1) 4294967295))
+         (hd i64 (bit-and (ptr-load-i64 f 3) 4294967295)) (ep i64 (bit-and (ptr-load-i64 f 4) 4294967295))
+         (ev (c-fn ((ctx i64) (id u32) (ev u8) (hd u32) (ep u32) (inc u64) (gen u32) (jump u32)) -> i32) (field-get Ops bind_event o)))
+    (if (ptr-null? ev) (return (call-fn-ptr (field-get Ops bind_tap o) c id hd ep)))
+    (return (call-fn-ptr ev c id (ptr-load-i64 f 2) hd ep (ptr-load-i64 f 5)
               (bit-and (ptr-load-i64 f 6) 4294967295) (bit-and (ptr-load-i64 f 7) 4294967295)))))
 ;; Measure one text. The size replaces the first two arguments.
 (def- view-measure ((h c-ptr) (c i64) (f (ptr i64 mut))) -> i64
@@ -148,33 +151,40 @@
                     (ptr-load-i64 f 5) (ptr-load-i64 f 6) (ptr-load-i64 f 7) (ptr-addr size) (+ (ptr-addr size) 4))))
       (ptr-put-i64! f 1 (ptr-load-i32 size 0)) (ptr-put-i64! f 2 (ptr-load-i32 size 1))
       (return rc))))
-;; Requests 1..17: the AM_BP_* view callbacks, reset_all (16) and measure_text (17). 8- and 16-bit arguments truncate in the call.
+;; Requests 1..17: the AM_BP_* view callbacks, reset_all (16) and measure_text (17). One indirect call serves every slot
+;; but bind_event/bind_tap (11), scroll_to (14) and measure_text (17): slots that take fewer words ignore the rest, and
+;; the narrow slots mask their words first (prop for 8..10, len for 9, depth for 3), so the callee observes exactly the
+;; low bits that the per-slot calls passed. The compiler truncates an i64 to a u8/u16 parameter with no trap, and the
+;; masks truncate the same way; u32/i32 slots pass through since their callees read Wn alone. The masks pin the native
+;; caller-extended ABI (Apple ARM64 and Clang x86-64 pass u8/u16 zero-extended to 32 bits, and the callee may read the
+;; full Wn) for every frame content, although am_ios_s_run writes those words in range already. Native targets only: no
+;; Wasm/CFI/arm64e scope. scroll_to keeps its own call because its restore flag is a bool of its word, not the word itself.
 (def- view-call ((h c-ptr) (f (ptr i64 mut)) (k i64)) -> i64
-  ;; Constant frame slots keep the checked reads in this leaf, rather than calling a checked reader for every argument.
-  (let ((o (ptr Ops mut) (call-leaf ops-of h)) (c i64 (field-get Host ctx (call-leaf host h)))
-        (a i64 (bit-and (ptr-load-i64 f 1) 4294967295)) (b i64 (bit-and (ptr-load-i64 f 2) 4294967295))
-        (d i64 (bit-and (ptr-load-i64 f 3) 4294967295)))
-    (return
+  (let ((c i64 (field-get Host ctx (call-leaf host h))))
+    (if (= k 11) (return (call-leaf view-bind h c f)))
+    (if (= k 17) (return (call-leaf view-measure h c f)))
+    ;; Constant frame slots keep the checked reads in this leaf, rather than calling a checked reader for every argument.
+    (let* ((o (ptr Ops mut) (call-leaf ops-of h))
+           (a0 i64 (ptr-load-i64 f 1)) (a1 i64 (ptr-load-i64 f 2)) (a2 i64 (ptr-load-i64 f 3))
+           (a3 i64 (ptr-load-i64 f 4)) (a4 i64 (ptr-load-i64 f 5))
+           (slot (c-fn ((ctx i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32) (field-get Ops reset_all o)))
       (cond
-        ((= k 12)
-         (call-fn-ptr (field-get Ops set_frame o) c a (sar (shl b 32) 32) (sar (shl d 32) 32)
-           (sar (shl (ptr-load-i64 f 4) 32) 32) (sar (shl (ptr-load-i64 f 5) 32) 32)))
-        ((= k 1) (call-fn-ptr (field-get Ops create_view o) c a b))
-        ((= k 7) (call-fn-ptr (field-get Ops insert_child o) c a b d))
-        ((= k 8) (call-fn-ptr (field-get Ops set_prop_i32 o) c a b (sar (shl d 32) 32)))
-        ((= k 9) (call-fn-ptr (field-get Ops set_prop_str o) c a b (ptr-load-i64 f 3) (ptr-load-i64 f 4)))
-        ((= k 11) (call-leaf view-bind h c f))
-        ((= k 17) (call-leaf view-measure h c f))
-        ((= k 2) (call-fn-ptr (field-get Ops set_root o) c a))
-        ((= k 3) (call-fn-ptr (field-get Ops present_stack o) c (ptr-load-i64 f 1) b d))
-        ((= k 4) (call-fn-ptr (field-get Ops remove_child o) c a b))
-        ((= k 5) (call-fn-ptr (field-get Ops destroy_view o) c a))
-        ((= k 6) (call-fn-ptr (field-get Ops move_child o) c a b d))
-        ((= k 10) (call-fn-ptr (field-get Ops unset_prop o) c a b))
-        ((= k 13) (call-fn-ptr (field-get Ops list_window o) c a (ptr-load-i64 f 2)))
-        ((= k 14)
-         (call-fn-ptr (field-get Ops scroll_to o) c a (ptr-load-i64 f 2) d (ptr-load-i64 f 4) (if (= (ptr-load-i64 f 5) 0) 0 1)))
-        (t (call-fn-ptr (field-get Ops reset_all o) c))))))
+        ((= k 12) (set! slot (field-get Ops set_frame o)))
+        ((= k 1) (set! slot (field-get Ops create_view o)))
+        ((= k 7) (set! slot (field-get Ops insert_child o)))
+        ((= k 8) (progn (set! slot (field-get Ops set_prop_i32 o)) (set! a1 (bit-and a1 65535))))
+        ((= k 9) (progn (set! slot (field-get Ops set_prop_str o)) (set! a1 (bit-and a1 65535)) (set! a3 (bit-and a3 65535))))
+        ((= k 2) (set! slot (field-get Ops set_root o)))
+        ((= k 3) (progn (set! slot (field-get Ops present_stack o)) (set! a1 (bit-and a1 255))))
+        ((= k 4) (set! slot (field-get Ops remove_child o)))
+        ((= k 5) (set! slot (field-get Ops destroy_view o)))
+        ((= k 6) (set! slot (field-get Ops move_child o)))
+        ((= k 10) (progn (set! slot (field-get Ops unset_prop o)) (set! a1 (bit-and a1 65535))))
+        ((= k 13) (set! slot (field-get Ops list_window o))))
+      (if (= k 14)
+        (return (call-fn-ptr (field-get Ops scroll_to o) c (bit-and a0 4294967295) a1 (bit-and a2 4294967295) a3
+                  (if (= (ptr-load-i64 f 5) 0) 0 1))))
+      (return (call-fn-ptr slot c a0 a1 a2 a3 a4)))))
 
 ;; Decode ops a[0]..a[3] of the patch a[4] into the array a[5]. a[1] is the position, which each decode advances. Decode only
 ;; a little ahead of the tree ops, so a rejected patch costs no more than that: the first op of a batch may have any size,
