@@ -17,14 +17,25 @@
     (cat
       "'use strict';\n"
       "const fs = require('fs');\n"
+      "const path = require('path');\n"
       "const { Worker, isMainThread, workerData, parentPort } = require('worker_threads');\n"
-      "const [probe, own, bench] = isMainThread ? process.argv.slice(2) : [workerData.probe];\n"
+      "const [probe0, own0, bench0] = isMainThread ? process.argv.slice(2) : [workerData.probe];\n"
+      "const root = isMainThread ? process.cwd() : workerData.root;\n"
+      "const probe = path.resolve(root, probe0);\n"
+      "const own = own0 ? path.resolve(root, own0) : own0;\n"
+      "const bench = bench0 ? path.resolve(root, bench0) : bench0;\n"
       "const env = process.env;\n"
       "env.AM_NAPI_ADDON = probe;\n"
-      "// A worker shares no statics with this process, so the fault it wants is left in a file for registration to read.\n"
-      "if (isMainThread) { try { fs.unlinkSync('napi-fault-sel'); } catch (e) {} }\n"
+      "// One private folder per probe process, beside the addon copy under the run, so no other probe process in this checkout\n"
+      "// can read or delete it. A copy of the addon, and a worker in another process, share no statics with the script, so the fault that a copy or a worker load wants\n"
+      "// is left in a file under the current folder. The runner removes the folder after the probe exits, however it exits.\n"
+      "if (isMainThread) {\n"
+      "  const privateDir = path.join(path.dirname(probe), 'napi-fault-sel');\n"
+      "  fs.mkdirSync(privateDir, { recursive: true });\n"
+      "  process.chdir(privateDir);\n"
+      "}\n"
       "// The encoders of the driver, without its main.\n"
-      "const driver = fs.readFileSync('bench/touch/js_boundary_bench.js', 'utf8').replace(/^#![^\\n]*/, '');\n"
+      "const driver = fs.readFileSync(path.join(root, 'bench/touch/js_boundary_bench.js'), 'utf8').replace(/^#![^\\n]*/, '');\n"
       "const names = 'addon viewportEvent tapEvent encodeVNode vText vButton vVStack vLazyList buildMeasureReply fnv1a FNV_INIT ' +\n"
       "  'W4_LIST_STYLE W4_BTN_STYLE';\n"
       "const D = new Function('require', '__dirname', 'process', driver.slice(0, driver.lastIndexOf('main();')) +\n"
@@ -236,7 +247,7 @@
       "  a = null;\n"
       "  say('dropped', await collect());\n"
       "  for (const how of ['return', 'exit', 'spin', 'row']) {\n"
-      "    const w = new Worker(__filename, { workerData: { probe, how } });\n"
+      "    const w = new Worker(__filename, { workerData: { probe, how, root } });\n"
       "    const gone = new Promise(r => w.on('exit', r));\n"
       "    const got = await Promise.race([new Promise(r => w.once('message', r)), gone]);\n"
       "    if (how === 'spin' || how === 'row') await w.terminate();\n"
@@ -262,7 +273,7 @@
       "  // Each failed call of a registration. What the exports got before it must work. The fault is left in a file the copy reads at registration.\n"
       "  const load = file => { const m = { exports: {} }; const r = attempt(() => process.dlopen(m, file)); return [r, Object.getOwnPropertyNames(m.exports).filter(k => k !== 'standin').length, m.exports]; };\n"
       "  let left = '', why = [];\n"
-      "  for (let k = 1; ; k++) {\n"
+      "  for (let k = 1; k <= 40; k++) {\n"
       "    const copy = probe.replace(/\\.node$/, '-' + k + '.node');\n"
       "    fs.copyFileSync(probe, copy);\n"
       "    F('clear');\n"
@@ -277,7 +288,7 @@
       "    left += n;\n"
       "    why.push(r);\n"
       "    if (n > 1) left += attempt(() => B.stepJsTree(B.createJsTreeApp({ hasLazyList: true }), D.viewportEvent(0, 0, 5120, 1968, 1), tree, rows).status);\n"
-      "    if (n >= 9) break;\n"
+      "    if (B.standin && !B.standin('hit')) break;\n"
       "  }\n"
       "  say('registration', left, same(why));\n"
       "  // The same file again in one environment, and a handle of the first load.\n"
@@ -285,9 +296,8 @@
       "  // A copy that only one worker loads: Node lets go of it when the worker ends.\n"
       "  const alone = probe.replace(/\\.node$/, '-alone.node');\n"
       "  fs.copyFileSync(probe, alone);\n"
-      "  await new Promise(done => new Worker(__filename, { workerData: { probe: alone, how: 'return' } }).on('exit', done));\n"
-      "  for (let i = 0; i < 12; i++) { gc(); await new Promise(setImmediate); }\n"
-      "  say('worker alone', F('live'));\n"
+      "  const aloneGot = await new Promise(done => { const w = new Worker(__filename, { workerData: { probe: alone, how: 'return', root, alone: true } }); w.on('message', done).on('error', done).on('exit', () => done()); });\n"
+      "  say('worker alone', aloneGot);\n"
       "  fs.unlinkSync(alone);\n"
       "  // Eight threads register one more copy at once.\n"
       "  const first = probe.replace(/\\.node$/, '-first.node'), gate = new Int32Array(new SharedArrayBuffer(8));\n"
@@ -297,7 +307,7 @@
       "  F('fault', 'w');\n"
       "  fs.writeFileSync('napi-fault-sel', 'w');\n"
       "  const got = await Promise.all(Array.from({ length: 8 }, () => new Promise(done => {\n"
-      "    const w = new Worker(__filename, { workerData: { probe: first, how: 'return', gate } });\n"
+      "    const w = new Worker(__filename, { workerData: { probe: first, how: 'return', gate, root } });\n"
       "    w.on('message', done).on('error', done).on('exit', done);\n"
       "  })));\n"
       "  F('fault');\n"
@@ -307,7 +317,7 @@
       "  if (!bench) return;\n"
       "  const args = ['w3', 'lazy-list-10k-scroll', 'scroll', '42', '5120', '10240', '3', '60', '1'];\n"
       "  const runs = await Promise.all([1, 2, 3, 4].map(() => new Promise(done => {\n"
-      "    const w = new Worker('./bench/touch/js_boundary_bench.js', { argv: args, stdout: true, env: { ...env, AM_NAPI_ADDON: bench } });\n"
+      "    const w = new Worker(path.join(root, 'bench/touch/js_boundary_bench.js'), { argv: args, stdout: true, env: { ...env, AM_NAPI_ADDON: bench } });\n"
       "    let text = '';\n"
       "    w.stdout.on('data', d => { text += d; });\n"
       "    w.on('error', e => { text += e; });\n"
@@ -318,10 +328,15 @@
       "\n"
       "(async () => {\n"
       "  if (!isMainThread) {\n"
-      "    const a = boot(), p = turn(a);\n"
-      "    A.applyPatch(a, p.patch, 1);\n"
+      "    let a = boot(), p = workerData.alone ? null : turn(a);\n"
+      "    if (!workerData.alone) A.applyPatch(a, p.patch, 1);\n"
       "    globalThis.keep = [a, boot()];\n"
-      "    parentPort.postMessage(workerData.gate ? A.standin('keys') + ':' + show(turn(boot())) : show(turn(boot())));\n"
+      "    if (workerData.alone) {\n"
+      "      // The alone image reports its own live counts after its apps are dropped.\n"
+      "      globalThis.keep = null; a = null;\n"
+      "      for (let i = 0; i < 12; i++) { gc(); await new Promise(setImmediate); }\n"
+      "    }\n"
+      "    parentPort.postMessage(workerData.alone ? A.standin('live') : workerData.gate ? A.standin('keys') + ':' + show(turn(boot())) : show(turn(boot())));\n"
       "    if (workerData.how === 'exit') process.exit(3);\n"
       "    if (workerData.how === 'row') turn(boot(), tree, () => { for (;;); });\n"
       "    while (workerData.how === 'spin');\n"
@@ -582,7 +597,7 @@
       "worker spin 1 true AAA\n"
       "worker row 1 true AAA\n"))
 
-  ;; Everything the C addon printed.
+  ;; Everything the C addon printed, with the stand-in's own door listed where the surface prints it.
   (def- c-results () -> str (cat (c-surface) (c-arguments) (c-rows) (c-faults) (c-calls) (c-trees)))
 
   ;; What this addon prints beyond that. A create makes two allocations and a tree with children one.
@@ -720,9 +735,11 @@
           ((and (not (null want)) (not (null got)) (equal (car want) (car got))) (first-difference (cdr want) (cdr got) (+ n 1)))
           (t (cat "line " (str n) "\n  want: " (if (null want) "(end)" (car want)) "\n  got:  " (if (null got) "(end)" (car got))))))
 
-  ;; Run the probe script; returns "" when it prints exactly `want`, and the reason otherwise.
-  (def- run-probe ((node str) (script str) (lib str) (own (list str)) (want str)) -> str (!io !exec)
+  ;; Run the probe script; returns "" when it prints exactly `want`, and the reason otherwise. The run's private folder is
+  ;; removed however the probe exits, so even a crash leaves nothing behind.
+  (def- run-probe ((node str) (script str) (lib str) (own (list str)) (want str)) -> str (!io !exec !fs)
     (let ((r (sh/exec-cmd (append (list "timeout" "60" node "--expose-gc" script lib) own) nil)))
+      (sh/rm-rf (cat (sub lib 0 (- (len lib) 11)) "/napi-fault-sel"))
       (cond ((not (equal (at r 1) want))
              (cat (first-difference (s/split-lines want) (s/split-lines (at r 1)) 1) "\n  exit " (str (at r 0)) " " (at r 2)))
             ((= (at r 0) 0) "")
@@ -764,6 +781,18 @@
             (abi-loop clang alien target dir dirs (cdr left)
               (+ acc (report (not (nb/check-abi nil clang alien target dir dir dirs)) what))))))))
 
+  ;; No setenv anywhere: the stand-in, the addon and the UIKit mock must not import it, so the one legitimate getenv is
+  ;; read-only. A setenv import anywhere fails.
+  (def- no-setenv ((lib str) (addon str)) -> i64 (!io !exec)
+    (let* ((u (lambda ((f str)) -> str
+                 (let ((r (sh/exec-cmd (list "nm" "-u" f) nil)))
+                   (if (= (at r 0) 127) "SKIP" (or (at r 1) "")))))
+           (out (cat (u lib) (u addon))))
+      (if (equal out "SKIPSKIP")
+        (progn (print "[SKIP] setenv import check: nm not found") 0)
+        (+ (report (not (s/contains out " setenv")) "no setenv in the addon, the stand-in or the mock")
+           (report (not (s/contains out "setenv@")) "no setenv@ in the addon, the stand-in or the mock")))))
+
   ;; Compare the addon with the recorded results and check that the comparison can fail. `addon` is the real build, which
   ;; the threads use, and `engine` the objects both link. Returns the number of failures.
   (def run-checks ((clang str) (node str) (alien str) (target str) (dir str) (addon str) (engine (list str)))
@@ -775,6 +804,7 @@
            (why (if (null lib) "the probe did not build" (run-probe node script lib (list "own" addon) (cat (c-results) (own-results) (own-threads))))))
       (if (equal why "") nil (print-err (cat "[addon-test] " why)))
       (+ (report (equal why "") "addon results equal those of the C addon, with every call failed once")
+         (no-setenv (or lib "") addon)
          (damage-loop clang node alien target (cat dir "/damaged") script engine (damages) 0)
          (abi-loop clang alien target (cat dir "/abi") (nb/header-dirs node) (abi-damages) 0))))
 )
