@@ -32,7 +32,7 @@
     sync-http-parse-push sync-http-exec-push sync-http-exec-push-atomic
     sync-http-parse-pull-query sync-http-slice-deltas
     sync-http-push-resp-json sync-http-pull-resp-json sync-http-err-json
-    sync-http-handle-push sync-http-handle-pull)
+    sync-http-handle-push sync-http-handle-pull sync-http-handle-pull-marked)
 
   ;; Maximum operations permitted in one POST /sync/push batch.
   (def SYNC-HTTP-MAX-BATCH () -> i64 64)
@@ -392,4 +392,32 @@
     (match (let-result ((q (sync-http-parse-pull-query raw-query)))
              (sync-http-slice-deltas all-deltas server-seq q (len extra-fields-json)))
       ((res/Err e) (wt/resp-json (sync-http-err-status e) (sync-http-err-json e)))
-      ((res/Ok page) (wt/resp-json 200 (sync-http-pull-resp-json page extra-fields-json))))))
+      ((res/Ok page) (wt/resp-json 200 (sync-http-pull-resp-json page extra-fields-json)))))
+
+  ;; The since_mark of a pull query: -1 when it isn't there, and an error when it is there twice or isn't a number.
+  (def- since-mark-loop ((q str) (pos i64) (n i64) (mark i64)) -> (res/Result i64 SyncHttpErr)
+    (if (fx>= pos n) (res/Ok mark)
+      (let* ((amp (bytes-find-byte q pos 38)) (end (if (fx< amp 0) n amp)) (part (sub q pos end)) (named (string-eq-at part 0 "since_mark"))
+             (v (if (and named (fx> (len part) 11) (fx= (byte part 10) 61)) (parse-nonneg (sub part 11 (len part))) -1)))
+        (cond
+          ((not (or (equal part "since_mark") (and named (fx> (len part) 10) (fx= (byte part 10) 61)))) (since-mark-loop q (fx+ end 1) n mark))
+          ((or (fx< v 0) (fx>= mark 0)) (res/Err (SyncHttpBadRequest "sync_http: invalid or duplicate since_mark")))
+          (t (since-mark-loop q (fx+ end 1) n v))))))
+  ;; GET /sync/pull for a server that keeps the mark of each delta (mvc.sync_server). mark-at gives the mark of a number of the present history, 0 when it
+  ;; isn't known. A client that sends since_mark (0 when it has none yet) gets "next_mark", the mark of next_seq, with each page, and saves both. When its
+  ;; place isn't one of this history it gets "reset":true and no deltas: it loads everything and replaces its rows and its place in one step. A client that
+  ;; sends no since_mark gets the answer of sync-http-handle-pull.
+  (def sync-http-handle-pull-marked ((raw-query str) (all-deltas (pvec SyncPullDelta)) (server-seq i64) (mark-at (fn (i64) i64)) (extra-fields-json str)) -> wt/WebResp
+    (match (let-result ((q (sync-http-parse-pull-query raw-query)) (m (since-mark-loop raw-query (if (string-eq-at raw-query 0 "?") 1 0) (len raw-query) -1))) (res/Ok (cons q m)))
+      ((res/Err e) (wt/resp-json (sync-http-err-status e) (sync-http-err-json e)))
+      ((res/Ok pr)
+       (let* ((q (car pr)) (m (cdr pr)) (since (syncpullquery-since-seq q)))
+         (cond
+           ((fx< m 0) (sync-http-handle-pull raw-query all-deltas server-seq extra-fields-json))
+           ((and (fx> since 0) (or (fx> since server-seq) (and (fx> m 0) (not (fx= (funcall mark-at since) m)))))
+            (wt/resp-json 200 (sync-http-pull-resp-json (make-syncpullpage server-seq nil nil since) (cat ",\"reset\":true" extra-fields-json))))
+           (t
+            ;; 27 bytes: the field with the largest mark.
+            (match (sync-http-slice-deltas all-deltas server-seq q (fx+ (len extra-fields-json) 27))
+              ((res/Err e) (wt/resp-json (sync-http-err-status e) (sync-http-err-json e)))
+              ((res/Ok page) (wt/resp-json 200 (sync-http-pull-resp-json page (cat ",\"next_mark\":" (str (if (fx> (syncpullpage-next-seq page) 0) (funcall mark-at (syncpullpage-next-seq page)) 0)) extra-fields-json))))))))))))

@@ -10,7 +10,7 @@
     SyncDelta syncdelta-p syncdelta-channel syncdelta-seq syncdelta-db-gen syncdelta-model syncdelta-op syncdelta-pk
     syncdelta-actor-id syncdelta-payload-json sync-delta-make sync-op-name sync-op-parse
     SyncWireEvent SyncWireDelta SyncWireResync SyncWireRevoked SyncWireKeepalive SyncWireInvalid sync-delta->sse
-    sync-resync->sse sync-revoked->sse sync-keepalive->sse sync-parse-sse-frame sync-parse-legacy-touch-op
+    sync-delta->sse-marked sync-resync->sse sync-revoked->sse sync-keepalive->sse sync-parse-sse-frame sync-parse-legacy-touch-op
     SyncState SyncLive SyncNeedsResync SyncRevoked SyncCursor synccursor-p synccursor-channel synccursor-last-seq
     synccursor-db-gen synccursor-state sync-cursor-unhydrated sync-cursor-init sync-cursor-advance
     sync-cursor-apply-snapshot sync-cursor-reauthorize
@@ -226,7 +226,10 @@
         (t ev))))
 
   ;; Encode one validated SyncDelta as an mvc-delta-v1 SSE block via web.sse.
-  (def sync-delta->sse ((d SyncDelta)) -> (res/Result str str)
+  (def sync-delta->sse ((d SyncDelta)) -> (res/Result str str) (delta-sse d ""))
+  ;; The same with the mark of the change, for a client that has sent a mark itself. Every other one refuses the extra field.
+  (def sync-delta->sse-marked ((d SyncDelta) (mark i64)) -> (res/Result str str) (delta-sse d (cat ",\"mark\":" (str mark))))
+  (def- delta-sse ((d SyncDelta) (more str)) -> (res/Result str str)
     (match (sync-op-name (syncdelta-op d))
       ((res/Err e) (sync-err e))
       ((res/Ok op-s)
@@ -238,7 +241,7 @@
                          ",\"op\":" (json/quote-str op-s)
                          ",\"pk\":" (str (syncdelta-pk d))
                          ",\"actor\":" (str (syncdelta-actor-id d))
-                         ",\"payload\":" (syncdelta-payload-json d) "}")))
+                         ",\"payload\":" (syncdelta-payload-json d) more "}")))
          (sse/sse-event-bytes "mvc-delta-v1" data id-s)))))
 
   ;; Encode an mvc-resync-v1 SSE block carrying generation-qualified (min-gen, min-seq).

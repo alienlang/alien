@@ -8,11 +8,11 @@
 (module mvc.sync_broker
   (export
     SYNC-BROKER-RING-CAP
-    SyncSubEvent SyncSubDelta SyncSubResync SyncSubRevoked SyncSubStop
+    SyncSubEvent SyncSubDelta SyncSubMarked SyncSubResync SyncSubRevoked SyncSubStop
     SyncAttachGrant syncattachgrant-p syncattachgrant-id syncattachgrant-uid
     syncattachgrant-auth-epoch syncattachgrant-principal-key syncattachgrant-channel
     syncattachgrant-after-gen syncattachgrant-after-seq syncattachgrant-auth-exp-unix
-    syncattachgrant-grant-exp-unix sync-grant-make
+    syncattachgrant-grant-exp-unix syncattachgrant-marked syncattachgrant-after-mark sync-grant-make sync-grant-make-marked
     SyncAttachReq make-syncattachreq syncattachreq-p syncattachreq-grant-id syncattachreq-uid
     syncattachreq-auth-epoch syncattachreq-principal-key syncattachreq-channel syncattachreq-now-unix
     SyncBrokerInfo syncbrokerinfo-p syncbrokerinfo-gen syncbrokerinfo-seq
@@ -20,7 +20,7 @@
     syncbrokerinfo-total-subs syncbrokerinfo-grants
     SyncBrokerCmd SyncBrokerReply SyncBroker
     sync-broker-start sync-grant-mint sync-attach sync-detach sync-publish
-    sync-broker-sweep-watermark sync-broker-revoke sync-broker-expire-subs
+    sync-publish-marked sync-broker-sweep-place sync-broker-sweep-watermark sync-broker-revoke sync-broker-expire-subs
     sync-broker-info sync-broker-stop)
 
   (import result :as res)
@@ -34,14 +34,16 @@
 
   (def SYNC-BROKER-RING-CAP () -> i64 256)
 
-  ;; Typed event delivered by SyncBroker to one subscribed connection actor.
+  ;; Typed event delivered by SyncBroker to one subscribed connection actor. SyncSubMarked is SyncSubDelta for a client that sends marks.
   (data SyncSubEvent
     (SyncSubDelta (delta sy/SyncDelta))
+    (SyncSubMarked (delta sy/SyncDelta) (mark i64))
     (SyncSubResync (channel str) (min-gen i64) (min-seq i64))
     (SyncSubRevoked (reason str))
     (SyncSubStop))
 
-  ;; Generation-qualified single-use attach ticket (cookie sid OR Bearer "jwt:" + jti principal key).
+  ;; Generation-qualified single-use attach ticket (cookie sid OR Bearer "jwt:" + jti principal key). marked: the client sends marks.
+  ;; after-mark is the one of after-seq, or 0 when it has none yet. Then its place is judged by after-gen, as for a client without marks.
   (struct SyncAttachGrant
     (id str)
     (uid i64)
@@ -51,7 +53,9 @@
     (after-gen i64)
     (after-seq i64)
     (auth-exp-unix i64)
-    (grant-exp-unix i64))
+    (grant-exp-unix i64)
+    (marked bool)
+    (after-mark i64))
 
   ;; Live attach request presented by a connection after verifying its live cookie/JWT credential.
   (struct SyncAttachReq
@@ -85,6 +89,15 @@
   (def sync-grant-make ((id str) (uid i64) (auth-epoch i64) (principal-key str) (channel str)
                         (after-gen i64) (after-seq i64) (auth-exp-unix i64) (grant-exp-unix i64))
       -> (res/Result SyncAttachGrant str)
+    (grant-of id uid auth-epoch principal-key channel after-gen after-seq auth-exp-unix grant-exp-unix nil 0))
+  ;; The same for a client that sends the mark of after-seq, 0 when it has none yet.
+  (def sync-grant-make-marked ((id str) (uid i64) (auth-epoch i64) (principal-key str) (channel str)
+                               (after-gen i64) (after-seq i64) (after-mark i64) (auth-exp-unix i64) (grant-exp-unix i64))
+      -> (res/Result SyncAttachGrant str)
+    (if (or (fx< after-mark 0) (fx> after-mark (sy/SYNC-MAX-SEQ))) (res/Err "sync-grant: after-mark out of bounds")
+      (grant-of id uid auth-epoch principal-key channel after-gen after-seq auth-exp-unix grant-exp-unix t after-mark)))
+  (def- grant-of ((id str) (uid i64) (auth-epoch i64) (principal-key str) (channel str) (after-gen i64) (after-seq i64)
+                  (auth-exp-unix i64) (grant-exp-unix i64) (marked bool) (after-mark i64)) -> (res/Result SyncAttachGrant str)
     (cond
       ((or (fx< (len id) 16) (fx> (len id) 128) (not (key-safe-p id 0 (len id))))
        (res/Err "sync-grant: invalid id"))
@@ -99,8 +112,11 @@
       ((or (fx<= auth-exp-unix 0) (fx<= grant-exp-unix 0))
        (res/Err "sync-grant: expiry must be positive"))
       (t (res/Ok (make-syncattachgrant id uid auth-epoch principal-key channel
-                   after-gen after-seq auth-exp-unix grant-exp-unix)))))
+                   after-gen after-seq auth-exp-unix grant-exp-unix marked after-mark)))))
 
+  (struct RingEntry (delta sy/SyncDelta) (mark i64))
+
+  ;; marked: gets the marks. by-mark: its place was found by its mark, so a higher db-gen of the same history doesn't concern it.
   (struct SyncSub
     (id i64)
     (uid i64)
@@ -109,12 +125,18 @@
     (auth-exp i64)
     (last-sent i64)
     (gap bool)
-    (pid (pid SyncSubEvent)))
+    (pid (pid SyncSubEvent))
+    (marked bool)
+    (by-mark bool))
 
+  ;; mark is the one of seq, 0 when it isn't known. since is the first number that was published with gen: a client without marks can't
+  ;; use older entries of the ring.
   (struct SyncChanSt
     (gen i64)
     (seq i64)
-    (ring (map i64 sy/SyncDelta))
+    (mark i64)
+    (since i64)
+    (ring (map i64 RingEntry))
     (oldest i64)
     (newest i64)
     (subs (map i64 SyncSub)))
@@ -133,8 +155,8 @@
     (SBGrant (ref i64) (grant SyncAttachGrant) (now-u i64) (reply (pid SyncBrokerReply)))
     (SBAttach (ref i64) (req SyncAttachReq) (spid (pid SyncSubEvent)) (reply (pid SyncBrokerReply)))
     (SBDetach (sub-id i64))
-    (SBPublish (delta sy/SyncDelta) (now-u i64))
-    (SBSweep (ref i64) (channel str) (db-gen i64) (db-seq i64) (reply (pid SyncBrokerReply)))
+    (SBPublish (delta sy/SyncDelta) (mark i64) (now-u i64))
+    (SBSweep (ref i64) (channel str) (db-gen i64) (db-seq i64) (mark i64) (reply (pid SyncBrokerReply)))
     (SBRevoke (ref i64) (uid i64) (min-epoch i64) (rev-pkey (? str)) (abs-exp i64) (reply (pid SyncBrokerReply)))
     (SBExpire (now-u i64))
     (SBQuery (ref i64) (channel str) (reply (pid SyncBrokerReply)))
@@ -154,7 +176,7 @@
   ;; ---------------------------------------------------------------------------
 
   (def- chan-new ((gen i64)) -> SyncChanSt
-    (make-syncchanst gen 0 (map) 1 0 (map)))
+    (make-syncchanst gen 0 0 1 (map) 1 0 (map)))
 
   (def- chan-get ((st SyncBrkSt) (ch str)) -> SyncChanSt
     (let ((c (get (syncbrkst-chans st) ch)))
@@ -200,17 +222,25 @@
     (if (null ids) st (remove-subs-loop (remove-sub st (car ids)) (cdr ids))))
 
   ;; Append contiguous delta to channel ring, evicting oldest entries beyond SYNC-BROKER-RING-CAP.
-  (def- ring-push ((c SyncChanSt) (d sy/SyncDelta)) -> SyncChanSt
-    (let* ((seq (sy/syncdelta-seq d))
-           (r0 (put (syncchanst-ring c) seq d))
+  (def- ring-push ((c SyncChanSt) (d sy/SyncDelta) (mark i64)) -> SyncChanSt
+    (let* ((seq (sy/syncdelta-seq d)) (gen (sy/syncdelta-db-gen d))
+           (r0 (put (syncchanst-ring c) seq (make-ringentry d mark)))
            (old0 (if (fx> (syncchanst-oldest c) (syncchanst-newest c)) seq (syncchanst-oldest c)))
            (need-evict (fx> (fx+ (fx- seq old0) 1) (SYNC-BROKER-RING-CAP)))
            (r1 (if need-evict (del r0 old0) r0))
            (old1 (if need-evict (fx+ old0 1) old0)))
-      (make-syncchanst (syncchanst-gen c) seq r1 old1 seq (syncchanst-subs c))))
+      (make-syncchanst gen seq mark (if (fx= gen (syncchanst-gen c)) (syncchanst-since c) seq) r1 old1 seq (syncchanst-subs c))))
+
+  ;; The mark of number n, as far as the broker knows it, else 0.
+  (def- mark-at ((c SyncChanSt) (n i64)) -> i64
+    (if (fx= n (syncchanst-seq c)) (syncchanst-mark c)
+      (let ((e (get (syncchanst-ring c) n))) (if (null e) 0 (ringentry-mark e)))))
+  ;; Whether a client that has seen a number with mark (never 0) has seen the history of this channel up to there. mark-here is 0 when the
+  ;; broker doesn't know the mark, also for a number that isn't reached yet. Then it can't be told, and the client loads everything again.
+  (def- place-known-p ((mark i64) (mark-here i64)) -> bool (and (fx> mark-here 0) (fx= mark mark-here)))
 
   ;; True iff ring covers EVERY sequence in [lo .. hi] contiguously.
-  (def- ring-covers-loop ((ring (map i64 sy/SyncDelta)) (cur i64) (hi i64)) -> bool
+  (def- ring-covers-loop ((ring (map i64 RingEntry)) (cur i64) (hi i64)) -> bool
     (cond
       ((fx> cur hi) t)
       ((not (has ring cur)) nil)
@@ -223,15 +253,19 @@
          (fx= (syncchanst-newest c) hi)
          (ring-covers-loop (syncchanst-ring c) lo hi)))
 
+  ;; Send one delta in the form that the client understands.
+  (def- send-delta ((p (pid SyncSubEvent)) (marked bool) (e RingEntry)) -> bool (!actors !try)
+    (safe-send p (if marked (SyncSubMarked (ringentry-delta e) (ringentry-mark e)) (SyncSubDelta (ringentry-delta e)))))
+
   ;; Replay exact ring range [cur .. hi] to spid in order.
-  (def- replay-ring-loop ((ring (map i64 sy/SyncDelta)) (cur i64) (hi i64)
-                          (spid (pid SyncSubEvent))) -> bool (!actors !try)
+  (def- replay-ring-loop ((ring (map i64 RingEntry)) (cur i64) (hi i64)
+                          (spid (pid SyncSubEvent)) (marked bool)) -> bool (!actors !try)
     (if (fx> cur hi)
       t
-      (let ((d (get ring cur)))
-        (if (or (null d) (not (safe-send spid (SyncSubDelta d))))
+      (let ((e (get ring cur)))
+        (if (or (null e) (not (send-delta spid marked e)))
           nil
-          (replay-ring-loop ring (fx+ cur 1) hi spid)))))
+          (replay-ring-loop ring (fx+ cur 1) hi spid marked)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Serialized Attach (Cases A-D), Publish, Generation-First Sweep & Revoke
@@ -243,7 +277,7 @@
     (let* ((sid (syncbrkst-next-id st))
            (sub (make-syncsub sid (syncattachgrant-uid g) (syncattachgrant-auth-epoch g)
                   (syncattachgrant-principal-key g) (syncattachgrant-auth-exp-unix g)
-                  last-sent gap spid))
+                  last-sent gap spid (syncattachgrant-marked g) (and (not gap) (fx> (syncattachgrant-after-mark g) 0))))
            (c1 (syncchanst-with-subs c (put (syncchanst-subs c) sid sub)))
            (st1 (chan-put st ch c1))
            (st2 (syncbrkst-with-sub-chan st1 (put (syncbrkst-sub-chan st1) sid ch)))
@@ -278,10 +312,10 @@
               (let* ((ch (syncattachgrant-channel g))
                      (c (chan-get st0 ch))
                      (bg (syncchanst-gen c)) (bs (syncchanst-seq c))
-                     (ag (syncattachgrant-after-gen g)) (as (syncattachgrant-after-seq g)))
+                     (ag (syncattachgrant-after-gen g)) (as (syncattachgrant-after-seq g)) (am (syncattachgrant-after-mark g)))
                 (cond
-                  ;; Generation mismatch -> immediate mvc-resync-v1 + gap-pending.
-                  ((not (fx= ag bg))
+                  ;; A place with a mark is judged by it, and a place without one by the generation -> immediate mvc-resync-v1 + gap-pending.
+                  ((if (fx> am 0) (not (place-known-p am (mark-at c as))) (not (fx= ag bg)))
                    (if (safe-send spid (SyncSubResync ch bg bs))
                      (let ((rr (register-sub st0 ch c g as t spid)))
                        (cons (car rr) (res/Ok (cdr rr))))
@@ -291,8 +325,8 @@
                    (let ((rr (register-sub st0 ch c g as nil spid)))
                      (cons (car rr) (res/Ok (cdr rr)))))
                   ;; Case C (after-seq < broker-seq AND ring covers [after-seq + 1 .. broker-seq]).
-                  ((ring-covers-p c (fx+ as 1) bs)
-                   (if (replay-ring-loop (syncchanst-ring c) (fx+ as 1) bs spid)
+                  ((and (ring-covers-p c (fx+ as 1) bs) (or (fx> am 0) (fx>= (fx+ as 1) (syncchanst-since c))))
+                   (if (replay-ring-loop (syncchanst-ring c) (fx+ as 1) bs spid (syncattachgrant-marked g))
                      (let ((rr (register-sub st0 ch c g bs nil spid)))
                        (cons (car rr) (res/Ok (cdr rr))))
                      (cons st0 (res/Err "sync-attach: subscriber closed during replay"))))
@@ -304,84 +338,85 @@
                      (cons st0 (res/Err "sync-attach: subscriber closed during Case-D resync")))))))))))))
 
   ;; Fan out one delta to channel subscribers, dropping expired/dead subscribers cleanly.
-  (def- fanout-delta ((ids (list i64)) (subs (map i64 SyncSub)) (d sy/SyncDelta) (now i64)
+  (def- fanout-delta ((ids (list i64)) (subs (map i64 SyncSub)) (e RingEntry) (now i64)
                       (dead (list i64))) -> (pair (map i64 SyncSub) (list i64)) (!actors !try)
     (if (null ids)
       (cons subs dead)
-      (let* ((id (car ids)) (sub (get subs id)) (seq (sy/syncdelta-seq d)))
+      (let* ((id (car ids)) (sub (get subs id)) (d (ringentry-delta e)) (seq (sy/syncdelta-seq d)))
         (cond
-          ((null sub) (fanout-delta (cdr ids) subs d now dead))
+          ((null sub) (fanout-delta (cdr ids) subs e now dead))
           ((fx>= now (syncsub-auth-exp sub))
            (let ((_ (safe-send (syncsub-pid sub) (SyncSubRevoked "expired"))))
-             (fanout-delta (cdr ids) subs d now (cons id dead))))
-          ((syncsub-gap sub) (fanout-delta (cdr ids) subs d now dead))
-          ((fx<= seq (syncsub-last-sent sub)) (fanout-delta (cdr ids) subs d now dead))
+             (fanout-delta (cdr ids) subs e now (cons id dead))))
+          ((syncsub-gap sub) (fanout-delta (cdr ids) subs e now dead))
+          ((fx<= seq (syncsub-last-sent sub)) (fanout-delta (cdr ids) subs e now dead))
           ((fx= seq (fx+ (syncsub-last-sent sub) 1))
-           (if (safe-send (syncsub-pid sub) (SyncSubDelta d))
-             (fanout-delta (cdr ids) (put subs id (syncsub-with-last-sent sub seq)) d now dead)
-             (fanout-delta (cdr ids) subs d now (cons id dead))))
+           (if (send-delta (syncsub-pid sub) (syncsub-marked sub) e)
+             (fanout-delta (cdr ids) (put subs id (syncsub-with-last-sent sub seq)) e now dead)
+             (fanout-delta (cdr ids) subs e now (cons id dead))))
           (t
            (let ((_ (safe-send (syncsub-pid sub)
                       (SyncSubResync (sy/syncdelta-channel d) (sy/syncdelta-db-gen d) seq))))
-             (fanout-delta (cdr ids) (put subs id (syncsub-with-gap sub t)) d now dead)))))))
+             (fanout-delta (cdr ids) (put subs id (syncsub-with-gap sub t)) e now dead)))))))
 
-  ;; Mark lagging subscribers gap-pending and emit mvc-resync-v1(db-gen, db-seq).
+  ;; Mark lagging subscribers gap-pending and emit mvc-resync-v1(db-gen, db-seq). force-all: everybody but those of keep-marked.
   (def- fanout-resync ((ids (list i64)) (subs (map i64 SyncSub)) (ch str) (dg i64) (ds i64)
-                       (force-all bool) (dead (list i64))) -> (pair (map i64 SyncSub) (list i64)) (!actors !try)
+                       (force-all bool) (keep-marked bool) (dead (list i64))) -> (pair (map i64 SyncSub) (list i64)) (!actors !try)
     (if (null ids)
       (cons subs dead)
       (let* ((id (car ids))
              (sub (get subs id)))
         (cond
-          ((or (null sub) (and (not force-all) (fx>= (syncsub-last-sent sub) ds)))
-           (fanout-resync (cdr ids) subs ch dg ds force-all dead))
+          ((or (null sub) (and keep-marked (syncsub-by-mark sub)) (and (not force-all) (fx>= (syncsub-last-sent sub) ds)))
+           (fanout-resync (cdr ids) subs ch dg ds force-all keep-marked dead))
           ((safe-send (syncsub-pid sub) (SyncSubResync ch dg ds))
-           (fanout-resync (cdr ids) (put subs id (syncsub-with-gap sub t)) ch dg ds force-all dead))
-          (t (fanout-resync (cdr ids) subs ch dg ds force-all (cons id dead)))))))
+           (fanout-resync (cdr ids) (put subs id (syncsub-with-gap sub t)) ch dg ds force-all keep-marked dead))
+          (t (fanout-resync (cdr ids) subs ch dg ds force-all keep-marked (cons id dead)))))))
 
-  ;; Handle published SyncDelta on channel (ignoring duplicates; re-anchoring on gen advance or gap).
-  (def- handle-publish ((st SyncBrkSt) (d sy/SyncDelta) (now i64)) -> SyncBrkSt (!actors !try)
+  ;; Handle published SyncDelta on channel (ignoring duplicates; re-anchoring on gen advance or gap). When only the generation advances and
+  ;; the number goes on, the history is the same: clients without a mark load everything again, and the others get the delta.
+  (def- handle-publish ((st SyncBrkSt) (d sy/SyncDelta) (mark i64) (now i64)) -> SyncBrkSt (!actors !try)
     (let* ((ch (sy/syncdelta-channel d))
-           (c (chan-get st ch))
+           (c (chan-get st ch)) (e (make-ringentry d mark))
            (bg (syncchanst-gen c)) (bs (syncchanst-seq c))
            (dg (sy/syncdelta-db-gen d)) (ds (sy/syncdelta-seq d)))
       (cond
-        ((fx< dg bg) st)
-        ((fx> dg bg)
-         (let* ((c1 (make-syncchanst dg ds (put (map) ds d) ds ds (syncchanst-subs c)))
-                (fo (fanout-resync (map-keys (syncchanst-subs c1)) (syncchanst-subs c1) ch dg ds t nil))
-                (st1 (chan-put st ch (syncchanst-with-subs c1 (car fo)))))
-           (remove-subs-loop st1 (cdr fo))))
-        ((fx<= ds bs) st)
+        ((or (fx< dg bg) (and (fx= dg bg) (fx<= ds bs))) st)
         ((fx= ds (fx+ bs 1))
-         (let* ((c1 (ring-push c d))
-                (fo (fanout-delta (map-keys (syncchanst-subs c1)) (syncchanst-subs c1) d now nil))
+         (let* ((c1 (ring-push c d mark)) (ids (map-keys (syncchanst-subs c1)))
+                (told (if (fx> dg bg) (fanout-resync ids (syncchanst-subs c1) ch dg ds t t nil) (cons (syncchanst-subs c1) nil)))
+                (fo (fanout-delta ids (car told) e now (cdr told)))
                 (st1 (chan-put st ch (syncchanst-with-subs c1 (car fo)))))
            (remove-subs-loop st1 (cdr fo))))
         (t
-         ;; Sequence gap: clear stale ring, re-anchor at (dg, ds), notify lagging subscribers.
-         (let* ((c1 (make-syncchanst dg ds (put (map) ds d) ds ds (syncchanst-subs c)))
-                (fo (fanout-resync (map-keys (syncchanst-subs c1)) (syncchanst-subs c1) ch dg ds nil nil))
+         ;; Another place, or a sequence gap: clear stale ring, re-anchor at (dg, ds), notify lagging subscribers, all of them when the generation has advanced.
+         (let* ((c1 (make-syncchanst dg ds mark ds (put (map) ds e) ds ds (syncchanst-subs c)))
+                (fo (fanout-resync (map-keys (syncchanst-subs c1)) (syncchanst-subs c1) ch dg ds (fx> dg bg) nil nil))
                 (st1 (chan-put st ch (syncchanst-with-subs c1 (car fo)))))
            (remove-subs-loop st1 (cdr fo)))))))
 
   ;; Generation-first lost-publish watermark sweep (rejects invalid channel/bounds and db-gen < broker-gen fail-closed; clears stale ring on jump).
-  (def- handle-sweep ((st SyncBrkSt) (ch str) (dg i64) (ds i64))
+  ;; mark is the one of ds in the database, 0 when the caller doesn't know it.
+  (def- handle-sweep ((st SyncBrkSt) (ch str) (dg i64) (ds i64) (mark i64))
       -> (pair SyncBrkSt (res/Result bool str)) (!actors !try)
     (if (or (not (sy/sync-channel-valid-p ch))
             (fx< dg 1) (fx> dg (sy/SYNC-MAX-SEQ))
             (fx< ds 0) (fx> ds (sy/SYNC-MAX-SEQ)))
       (cons st (res/Err "sync-sweep: invalid channel, generation, or sequence"))
-      (let* ((c (chan-get st ch)) (bg (syncchanst-gen c)) (bs (syncchanst-seq c)))
+      (let* ((c (chan-get st ch)) (bg (syncchanst-gen c)) (bs (syncchanst-seq c)) (bm (syncchanst-mark c))
+             ;; The same number with the same mark, or with one that isn't known on both sides.
+             (same (and (fx= ds bs) (or (fx= bm 0) (fx= mark 0) (fx= bm mark)))))
         (cond
           ((fx< dg bg) (cons st (res/Err "sync-sweep: db-gen regression refused fail-closed")))
-          ((or (fx> dg bg) (and (fx= dg bg) (fx> ds bs)))
-           (let* ((c1 (make-syncchanst dg ds (map) 1 0 (syncchanst-subs c)))
+          ((and same (fx= dg bg)) (cons (if (and (fx= bm 0) (fx> mark 0)) (chan-put st ch (syncchanst-with-mark c mark)) st) (res/Ok nil)))
+          ((and (fx= dg bg) (fx< ds bs)) (cons st (res/Ok nil)))
+          (t
+           (let* ((by-mark (and same (fx> bm 0) (fx= bm mark)))
+                  (c1 (if by-mark (syncchanst-with-since (syncchanst-with-gen c dg) (fx+ ds 1)) (make-syncchanst dg ds mark (fx+ ds 1) (map) 1 0 (syncchanst-subs c))))
                   (fo (fanout-resync (map-keys (syncchanst-subs c1)) (syncchanst-subs c1)
-                        ch dg ds (fx> dg bg) nil))
+                        ch dg ds (or (fx> dg bg) (fx= ds bs)) by-mark nil))
                   (st1 (chan-put st ch (syncchanst-with-subs c1 (car fo)))))
-             (cons (remove-subs-loop st1 (cdr fo)) (res/Ok t))))
-          (t (cons st (res/Ok nil)))))))
+             (cons (remove-subs-loop st1 (cdr fo)) (res/Ok t))))))))
 
   ;; Disconnect matching subscribers across all channels during synchronous revocation or expiry sweep.
   (def- collect-revoked-chan ((ids (list i64)) (subs (map i64 SyncSub)) (uid i64) (min-ep i64)
@@ -467,9 +502,9 @@
            (safe-reply reply (SBRepAttach ref (cdr ar)))
            (broker-loop (car ar))))
         ((SBDetach sub-id) (broker-loop (remove-sub st sub-id)))
-        ((SBPublish d now) (broker-loop (handle-publish st d now)))
-        ((SBSweep ref ch dg ds reply)
-         (let ((sr (handle-sweep st ch dg ds)))
+        ((SBPublish d mark now) (broker-loop (handle-publish st d mark now)))
+        ((SBSweep ref ch dg ds mark reply)
+         (let ((sr (handle-sweep st ch dg ds mark)))
            (safe-reply reply (SBRepSweep ref (cdr sr)))
            (broker-loop (car sr))))
         ((SBRevoke ref uid min-ep rev-pk abs-exp reply)
@@ -532,15 +567,23 @@
     t)
 
   (def sync-publish ((b SyncBroker) (d sy/SyncDelta) (now-unix i64)) -> bool !actors
-    (send b (SBPublish d now-unix))
+    (send b (SBPublish d 0 now-unix))
+    t)
+  ;; Publish a change with the mark that it has in the database: see mvc.sync_server.
+  (def sync-publish-marked ((b SyncBroker) (d sy/SyncDelta) (mark i64) (now-unix i64)) -> bool !actors
+    (send b (SBPublish d mark now-unix))
     t)
 
   (def sync-broker-sweep-watermark ((b SyncBroker) (channel str) (db-gen i64) (db-seq i64))
       -> (res/Result bool str) !actors
+    (sync-broker-sweep-place b channel db-gen db-seq 0))
+  ;; The same with the mark of db-seq, so that the broker knows it after a start.
+  (def sync-broker-sweep-place ((b SyncBroker) (channel str) (db-gen i64) (db-seq i64) (mark i64))
+      -> (res/Result bool str) !actors
     (if (not (__acr_rt_pid_alive b))
       (res/Err "sync-sweep: broker unavailable")
       (let ((ref (sb-fresh-ref (fx+ (fxand db-gen 1073741823) (fxand db-seq 1073741823)))))
-        (send b (SBSweep ref channel db-gen db-seq (self)))
+        (send b (SBSweep ref channel db-gen db-seq mark (self)))
         (recv-match
           ((SBRepSweep r v) :when (fx= r ref) v)
           ((:after 5000) (res/Err "sync-sweep: broker timeout"))))))

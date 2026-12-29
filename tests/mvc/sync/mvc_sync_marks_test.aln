@@ -1,0 +1,263 @@
+;;; tests/mvc/sync/mvc_sync_marks_test.aln -- No client of the live sync keeps rows of a lost history without being told
+;;; Real directories, the real repo, broker and server side. Clients of two kinds follow a channel: "new" ones save and send marks, and "old" ones use the cursor of
+;;; mvc.sync as it is, with a db-gen. After each start, restore, file copy and power failure they attach again, and in the end their rows must be those of the server.
+;;; A failed check raises its name; main returns 42. Run with: build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/sync/mvc_sync_marks_test.aln --run main
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.storage :as stor)
+(import mvc.core :as core)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.sync :as sy)
+(import mvc.sync_broker :as sb)
+(import mvc.sync_server :as ss)
+
+(def- chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
+(def- (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+(def- (must-db a) ((r (res/Result a dbt/DbErr))) -> a (match r ((res/Ok v) v) ((res/Err e) (error (dbt/db-err-msg e)))))
+(def- (must-repo a) ((r (res/Result a core/RepoErr))) -> a (match r ((res/Ok v) v) ((res/Err e) (error (core/repo-err-msg e)))))
+(def- has-text ((s str) (x str)) -> bool (fx>= (string-find s x 0) 0))
+(def- sh ((c str) (a str) (b str)) -> bool !exec (or (fx= (at (sys-exec (list "/bin/sh" "-c" c "_" a b) "") 0) 0) (error (cat "failed: " c))))
+
+;; -- A server: database directory, repo, broker and db-gen --
+(def- UU () -> str "0123456789abcdef")
+(def- notes () -> dbt/TableSchema (dbt/make-tableschema 10 "notes" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "text" 'str nil "")) nil 'local))
+(def- create ((dir str)) -> bool (!fs !fs-ro !try)
+  (let* ((d0 (must-db (stor/disk-db-create dir (UU) (stor/DurableWalBuffered) 0 0))))
+    (match (stor/disk-db-exec-txn-checked d0 (lambda ((x st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr) (res/result-map (st/db-txn-create-table x (notes)) (lambda ((y st/DbTxn)) -> (pair st/DbTxn bool) (cons y t)))))
+      ((stor/DiskTxnOk d _) (stor/disk-db-close d)) ((stor/DiskTxnErr _ e) (error (dbt/db-err-msg e))))))
+(def- open-repo ((dir str)) -> mdl/MvcRepo (!fs !fs-ro !io !actors !try)
+  (let* ((d (must-db (mig/disk-db-open-mode dir 0 (mig/DurableWalBuffered)))) (m (mig/migrate-up! d nil 1700000000)))
+    (must-repo (mdl/mvc-repo-start (car m) nil 1 nil))))
+(def- start ((dir str) (file str) (now i64)) -> ss/SyncServer (!fs !fs-ro !io !actors !try)
+  (let ((repo (open-repo dir))) (ss/make-syncserver repo (sb/sync-broker-start 32) (must (ss/sync-gen-start repo dir file now)))))
+(def- stop ((s ss/SyncServer)) -> bool (!io !actors) (progn (sb/sync-broker-stop (ss/syncserver-broker s)) (ss/sync-gen-stop (ss/syncserver-gen s)) (mdl/mvc-repo-stop (ss/syncserver-repo s))))
+(def- gen ((s ss/SyncServer)) -> i64 (!io !actors) (ss/sync-gen-now (ss/syncserver-gen s)))
+
+;; One change: a note whose id is the number of the change. With told nil the broker doesn't hear of it, as when the server dies in between.
+(def- note ((s ss/SyncServer) (n i64) (text str) (told bool)) -> bool (!io !actors !fs-ro)
+  (let* ((mark (ss/sync-mark-new))
+         (w (must-repo (mdl/repo-write-batch (ss/syncserver-repo s) nil (list (mdl/OpPutRow 10 (dbt/make-dbrow n (vec (dbt/DbInt n) (dbt/DbText text))) 0) (ss/sync-bump-op "feed" mark)))))
+         (seq (car (mdl/writebatchresult-allocated-ids w))))
+    (cond
+      ((not (fx= seq n))
+       (error (cat "the change has number " (str seq) ", not " (str n))))
+      (told
+       (sb/sync-publish-marked (ss/syncserver-broker s) (must (sy/sync-delta-make "feed" seq (gen s) "note" 'put n 1 (cat "{\"t\":\"" text "\"}"))) mark 1000))
+      (t t))))
+(def- notes-to ((s ss/SyncServer) (from i64) (to i64) (text str)) -> bool (!io !actors !fs-ro) (if (fx> from to) t (progn (note s from text t) (notes-to s (fx+ from 1) to text))))
+
+;; -- A client: its rows as one text, its place, and how often it has loaded everything --
+(struct Client (new bool) (rows str) (gen i64) (seq i64) (mark i64) (loads i64) (cur (? sy/SyncCursor)))
+(def- client ((new bool)) -> Client (make-client new "" 0 0 0 0 nil))
+(def- texts ((rs (list dbt/DbRow)) (acc str)) -> str (if (null rs) acc (texts (cdr rs) (cat acc (match (at (dbt/dbrow-vals (car rs)) 1) ((dbt/DbText x) x) (_ "?"))))))
+(def- snapshot ((s ss/SyncServer)) -> (pair ss/SyncPlace str) (!io !actors)
+  (let ((vs (must-repo (mdl/repo-compound-read-writer (ss/syncserver-repo s) (append (ss/sync-place-ops "feed") (list (mdl/SubPkScanAsc 10 0 200)))))))
+    (cons (must (ss/sync-place-of vs)) (match (car (cdr (cdr vs))) ((mdl/ValRows rs) (texts rs "")) (_ "?")))))
+(def- server-rows ((s ss/SyncServer)) -> str (!io !actors) (cdr (snapshot s)))
+;; Load everything. An old client only takes what its cursor allows.
+(def- load ((c Client) (s ss/SyncServer)) -> Client (!io !actors)
+  (let* ((sn (snapshot s))
+         (p (car sn))
+         (g (gen s))
+         (q (ss/syncplace-seq p))
+         (cur (client-cur c))
+         (first (or (client-new c) (null cur))))
+    (match (cond
+             ((null cur) (sy/sync-cursor-init "feed" g q))
+             (first (sy/sync-cursor-init "feed" g q))
+             (t (sy/sync-cursor-apply-snapshot cur "feed" g q)))
+      ((res/Ok x) (make-client (client-new c) (cdr sn) g q (if (client-new c) (ss/syncplace-mark p) 0) (fx+ (client-loads c) 1) x))
+      ((res/Err e) (error (cat "a client is stuck: " e))))))
+(def- text-in ((d sy/SyncDelta)) -> str (let ((p (sy/syncdelta-payload-json d))) (sub p 6 (fx- (len p) 2))))
+;; One step of an old client's cursor.
+(def- step ((c Client) (ev sy/SyncWireEvent)) -> (pair sy/SyncCursor bool) (let ((cur (client-cur c))) (if (null cur) (error "a client without a cursor") (sy/sync-cursor-advance cur ev))))
+;; Take what has come until nothing comes any more. A new client gets marks, an old one never does.
+(def- drain ((c Client) (s ss/SyncServer)) -> Client (!io !actors)
+  (recv-match
+    ((sb/SyncSubDelta d)
+     (if (client-new c) (error "a change without a mark for a client that sends marks")
+       (let ((r (step c (sy/SyncWireDelta d))))
+         (drain (if (cdr r) (make-client nil (cat (client-rows c) (text-in d)) (sy/syncdelta-db-gen d) (sy/syncdelta-seq d) 0 (client-loads c) (car r)) (client-with-cur c (car r))) s))))
+    ((sb/SyncSubMarked d mark)
+     (cond
+       ((not (client-new c)) (error "a mark for a client that doesn't know marks"))
+       ((not (fx= (sy/syncdelta-seq d) (fx+ (client-seq c) 1))) (error "a gap"))
+       (t (drain (make-client t (cat (client-rows c) (text-in d)) (sy/syncdelta-db-gen d) (sy/syncdelta-seq d) mark (client-loads c) (client-cur c)) s))))
+    ((sb/SyncSubResync _ mg ms) (drain (load (if (client-new c) c (client-with-cur c (car (step c (sy/SyncWireResync "feed" mg ms))))) s) s))
+    ((:after 60) c)))
+;; Attach from the saved place, and follow until it is quiet. The first time a client loads everything before. The subscription stays.
+(def- enter ((c0 Client) (s ss/SyncServer) (now i64)) -> (pair Client i64) (!io !actors !fs-ro)
+  (let* ((c (if (fx= (client-gen c0) 0) (load c0 s) c0)) (id (cat "grant-0123456789-" (str (ss/sync-mark-new)))) (b (ss/syncserver-broker s))
+         (_g (must (ss/sync-server-grant s (ss/make-syncclientplace (client-gen c) (client-seq c) (client-new c) (client-mark c)) id 7 1 "sid-a" "feed" 4000000000 4000000000 now)))
+         (sub (must (sb/sync-attach b (sb/make-syncattachreq id 7 1 "sid-a" "feed" now) (self)))))
+    (cons (drain c s) sub)))
+(def- come ((c Client) (s ss/SyncServer) (now i64)) -> Client (!io !actors !fs-ro)
+  (let ((r (enter c s now))) (progn (sb/sync-detach (ss/syncserver-broker s) (cdr r)) (car r))))
+(def- same ((c Client) (s ss/SyncServer)) -> bool (!io !actors) (equal (client-rows c) (server-rows s)))
+
+;; -- Ways to get another history --
+(def- copy ((from str) (to str)) -> bool !exec (sh "rm -rf \"$2\" && cp -a \"$1\" \"$2\"" from to))
+;; The database of from under a new db-uuid in to, as a restore makes it that gives each restored database its own.
+(def- renamed ((from str) (to str) (uuid str)) -> bool (!fs !fs-ro !try !exec)
+  (let* ((d (must-db (stor/disk-db-open-mode from 0 0 (stor/DurableWalBuffered)))) (sn (stor/diskdb-snap d)) (_ (stor/disk-db-close d))
+         (sn2 (st/make-dbsnap uuid (st/dbsnap-tx-id sn) (st/dbsnap-lsn sn) (st/dbsnap-tables sn) (st/dbsnap-name-to-id sn))) (_m (sh "rm -rf \"$1\" && mkdir \"$1\"" to "")))
+    (progn (write-file (cat to "/ckpt.1.adbc") (must-db (wal/ckpt-encode sn2 1))) (write-file (cat to "/wal.1.adbw") (must-db (wal/wal-header-encode uuid 1)))
+      (write-file (cat to "/MANIFEST") (must-db (wal/manifest-encode (wal/make-manifest uuid 1 (st/dbsnap-lsn sn) (st/dbsnap-tx-id sn))))) t)))
+
+;; -- Scenarios. NOW is the clock; T0 the root of the scratch directories. --
+(def- NOW () -> i64 1800000000)
+
+;; Without a restore nobody loads twice when nothing was missed, and the db-gen stays 1.
+(def- t-plain ((r str)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (let* ((d (cat r "/plain")) (f (cat r "/plain.gen")) (_ (create d)) (s (start d f (NOW))) (_1 (notes-to s 1 3 "a")) (n (come (client t) s (NOW))) (o (come (client nil) s (NOW)))
+         (_2 (notes-to s 4 5 "b")) (n (come n s (NOW))) (o (come o s (NOW))))
+    (progn
+      (chk "plain: both have all rows" (and (same n s) (same o s))) (chk "plain: from the ring, without a reload" (and (fx= (client-loads n) 1) (fx= (client-loads o) 1)))
+      (stop s)
+      (let* ((s (start d f (fx+ (NOW) 9))) (n (come n s (NOW))) (o (come o s (NOW))))
+        (progn (chk "plain: a start makes nobody load again" (and (fx= (client-loads n) 1) (fx= (client-loads o) 1))) (chk "plain: db-gen stays 1" (fx= (gen s) 1))
+          (note s 6 "c" nil)
+          (let* ((n (come n s (NOW))) (o (come o s (NOW)))) (chk "plain: a change that the broker never heard of arrives" (and (same n s) (same o s))))
+          (stop s))))))
+
+;; Older files under the same db-uuid, as after a copy, a power failure or a restore of today. The history then goes on past the numbers that clients know.
+(def- t-copy ((r str)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (let* ((d (cat r "/copy")) (k (cat r "/copy.kept")) (f (cat r "/copy.gen")) (_ (create d)) (s (start d f (NOW))) (_1 (notes-to s 1 3 "a")) (_2 (stop s)) (_3 (copy d k))
+         (s (start d f (NOW))) (_4 (notes-to s 4 6 "x")) (n (come (client t) s (NOW))) (o (come (client nil) s (NOW))) (_5 (stop s)) (_6 (copy k d))
+         (s (start d f (NOW))) (_7 (notes-to s 4 6 "y")))
+    (progn
+      (let ((n2 (come n s (NOW)))) (chk "copy: the same number with another mark is told" (and (same n2 s) (fx= (client-loads n2) 2))))
+      ;; The known gap: a client without marks can't see this. Only a new db-uuid or a client that is ahead raises the db-gen.
+      (let ((o2 (come o s (NOW)))) (chk "copy: known gap, an old client at the same number isn't told" (and (not (same o2 s)) (fx= (client-loads o2) 1))))
+      (notes-to s 7 8 "z")
+      (let ((n2 (come n s (NOW)))) (chk "copy: a place that was overtaken is told" (same n2 s)))
+      (stop s))))
+
+;; The way out for old clients that the guide names: a higher number in the file, written by hand while the server is stopped.
+(def- t-by-hand ((r str)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (let* ((d (cat r "/hand")) (k (cat r "/hand.kept")) (f (cat r "/hand.gen")) (_ (create d)) (s (start d f (NOW))) (_1 (notes-to s 1 3 "a")) (_2 (stop s)) (_3 (copy d k)) (s (start d f (NOW)))
+         (_4 (notes-to s 4 6 "x")) (o (come (client nil) s (NOW))) (_5 (stop s)) (_6 (copy k d)) (_7 (write-file f "2\n")) (s (start d f (NOW))) (_8 (notes-to s 4 6 "y")) (o2 (come o s (NOW))))
+    (progn (chk "by hand: old clients are told" (same o2 s)) (stop s))))
+
+;; An old client that is ahead raises the db-gen once for each start. That also reaches the old ones that come later, and leaves those with marks alone.
+(def- t-ahead ((r str)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (let* ((d (cat r "/ahead")) (k (cat r "/ahead.kept")) (f (cat r "/ahead.gen")) (_ (create d)) (s (start d f (NOW))) (_1 (notes-to s 1 3 "a")) (_2 (stop s)) (_3 (copy d k))
+         (s (start d f (NOW))) (_4 (notes-to s 4 6 "x")) (o (come (client nil) s (NOW))) (late (come (client nil) s (NOW))) (_5 (stop s)) (_6 (copy k d))
+         (s (start d f (NOW))) (nr (enter (client t) s (NOW))) (o2 (come o s (NOW))) (g (gen s)))
+    (progn
+      (chk "ahead: the old client loads again" (and (same o2 s) (fx= (client-loads o2) 2))) (chk "ahead: the db-gen is the clock" (fx= g (NOW)))
+      (chk "ahead: it is in the file" (equal (read-file f) (cat (str g) "\n")))
+      (let ((n2 (drain (car nr) s))) (chk "ahead: a client with marks doesn't load again" (and (same n2 s) (fx= (client-loads n2) 1))))
+      (sb/sync-detach (ss/syncserver-broker s) (cdr nr))
+      (notes-to s 4 6 "y")
+      (let ((l2 (come late s (NOW)))) (chk "ahead: an old one that comes later is told" (same l2 s)))
+      (ss/sync-server-grant s (ss/make-syncclientplace (gen s) 999 nil 0) "grant-0123456789-again" 7 1 "sid-a" "feed" 4000000000 4000000000 (fx+ (NOW) 50))
+      (chk "ahead: only once for each start" (fx= (gen s) g))
+      (stop s)
+      ;; The database goes back once more, now to a db-gen that is lower than the one in the file.
+      (copy k d)
+      (let ((s (start d f (NOW)))) (progn (chk "ahead: never below the file" (fx> (gen s) g)) (stop s))))))
+
+;; A new db-uuid is a new history: everybody is told at once, at any number.
+(def- t-uuid ((r str)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (let* ((d (cat r "/uuid")) (e (cat r "/uuid2")) (_ (create d)) (s (start d "" (NOW))) (_1 (notes-to s 1 3 "a")) (_2 (stop s)) (_3 (renamed d e "fedcba9876543210"))
+         (s (start d "" (NOW))) (_4 (notes-to s 4 5 "x")) (n (come (client t) s (NOW))) (o (come (client nil) s (NOW))) (_5 (stop s))
+         (s (start e "" (NOW))) (_6 (notes-to s 4 5 "y")) (n2 (come n s (NOW))) (o2 (come o s (NOW))) (g (gen s)))
+    (progn (chk "uuid: db-gen is raised" (fx= g (NOW))) (chk "uuid: both are told" (and (same n2 s) (same o2 s))) (stop s)
+      (let ((s (start e "" (fx+ (NOW) 77)))) (progn (chk "uuid: the next start keeps the db-gen" (fx= (gen s) g)) (stop s))))))
+
+;; A change by an earlier version has no mark. A client with a mark then loads again instead of trusting an old one.
+(def- t-unmarked ((r str)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (let* ((d (cat r "/unm")) (_ (create d)) (s (start d "" (NOW))) (_1 (notes-to s 1 2 "a")) (n (come (client t) s (NOW)))
+         (_2 (must-repo (mdl/repo-write-batch (ss/syncserver-repo s) nil (list (mdl/OpPutRow 10 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbText "q"))) 0) (mdl/OpBumpStreamWatermark (sy/sync-watermark-key "feed"))))))
+         (p (car (snapshot s))) (n2 (come n s (NOW))))
+    (progn (chk "unmarked: the number counts, the mark is unknown" (and (fx= (ss/syncplace-seq p) 3) (fx= (ss/syncplace-mark p) 0))) (chk "unmarked: the row arrives" (same n2 s))
+      (note s 4 "r" t) (let ((n3 (come n2 s (NOW)))) (chk "unmarked: and it goes on" (and (same n3 s) (fx> (client-mark n3) 0)))) (stop s))))
+
+(def- bump-old ((s ss/SyncServer) (n i64) (to i64)) -> bool (!io !actors)
+  (if (fx> n to) t (progn (must-repo (mdl/repo-write-batch (ss/syncserver-repo s) nil (list (mdl/OpPutRow 10 (dbt/make-dbrow n (vec (dbt/DbInt n) (dbt/DbText "o"))) 0) (mdl/OpBumpStreamWatermark (sy/sync-watermark-key "feed"))))) (bump-old s (fx+ n 1) to))))
+;; Older files, and then changes by an earlier version up to the very number that the client knows: its mark can't be compared.
+(def- t-unknown ((r str)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (let* ((d (cat r "/unk")) (k (cat r "/unk.kept")) (_ (create d)) (s (start d "" (NOW))) (_1 (notes-to s 1 3 "a")) (_2 (stop s)) (_3 (copy d k)) (s (start d "" (NOW)))
+         (_4 (notes-to s 4 6 "x")) (n (come (client t) s (NOW))) (_5 (stop s)) (_6 (copy k d)) (s (start d "" (NOW))) (_7 (bump-old s 4 6)) (n2 (come n s (NOW))))
+    (progn (chk "unknown: a mark that can't be compared isn't trusted" (same n2 s)) (stop s))))
+
+(def- by-old ((d str) (n i64) (to i64)) -> bool (!fs !fs-ro !io !actors !try)
+  (let ((s (ss/make-syncserver (open-repo d) (sb/sync-broker-start 4) (spawn (lambda () -> bool t) nil)))) (progn (bump-old s n to) (sb/sync-broker-stop (ss/syncserver-broker s)) (mdl/mvc-repo-stop (ss/syncserver-repo s)))))
+;; An earlier version made the last change, and a client loads everything there. Then older files come back, and the same number is reached again.
+(def- t-by-old ((r str)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (let* ((d (cat r "/old")) (k (cat r "/old.kept")) (_ (create d)) (s (start d "" (NOW))) (_1 (notes-to s 1 3 "a")) (_2 (stop s)) (_3 (copy d k)) (_4 (by-old d 4 6))
+         (s (start d "" (NOW))) (p (car (snapshot s))) (n (come (client t) s (NOW))) (_5 (stop s)) (s (start d "" (NOW))) (p2 (car (snapshot s))) (n1 (come n s (NOW))) (_6 (stop s)) (_7 (copy k d))
+         (s (start d "" (NOW))) (_8 (notes-to s 4 6 "y")) (n2 (come n1 s (NOW))))
+    (progn (chk "by old: a start marks the last change" (fx> (ss/syncplace-mark p) 0)) (chk "by old: only once" (fx= (ss/syncplace-mark p) (ss/syncplace-mark p2)))
+      (chk "by old: no reload without a reason" (fx= (client-loads n1) 1)) (chk "by old: the same number again is told" (same n2 s)) (stop s))))
+
+;; A restored database that never had a db-gen, and clients that claim one far ahead of the clock.
+(def- t-origin ((r str)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (let ((d (cat r "/ori")))
+    (progn (create d) (write-file (cat d "/pitr.origin") "x")
+      (let* ((s (start d "" (NOW))) (g (gen s)) (far (fx+ g 864000)))
+        (progn (chk "origin: a restored one doesn't begin at 1" (fx= g (NOW)))
+          (chk "origin: a db-gen far ahead of the clock isn't believed" (fx= (ss/sync-gen-ahead (ss/syncserver-gen s) far (NOW)) g))
+          (chk "origin: and doesn't use up the one time" (fx= (ss/sync-gen-ahead (ss/syncserver-gen s) (fx+ g 5) (NOW)) (fx+ g 6))) (stop s))))))
+
+;; The broker alone. Which events a client gets that comes from (gen, seq, mark).
+(def- events ((acc str)) -> str !actors
+  (recv-match ((sb/SyncSubDelta d) (events (cat acc "d" (str (sy/syncdelta-seq d))))) ((sb/SyncSubMarked d _) (events (cat acc "m" (str (sy/syncdelta-seq d))))) ((sb/SyncSubResync _ g n) (events (cat acc "r" (str g) "/" (str n)))) ((:after 60) acc)))
+(def- join ((b sb/SyncBroker) (id str) (marked bool) (g i64) (n i64) (mark i64)) -> i64 !actors
+  (let ((gr (must (if marked (sb/sync-grant-make-marked id 7 1 "sid-a" "feed" g n mark 4000000000 4000000000) (sb/sync-grant-make id 7 1 "sid-a" "feed" g n 4000000000 4000000000)))))
+    (progn (sb/sync-grant-mint b gr (NOW)) (must (sb/sync-attach b (sb/make-syncattachreq id 7 1 "sid-a" "feed" (NOW)) (self))))))
+(def- pub ((b sb/SyncBroker) (g i64) (n i64) (mark i64)) -> bool !actors (sb/sync-publish-marked b (must (sy/sync-delta-make "feed" n g "note" 'put n 1 "{}")) mark (NOW)))
+(def- t-broker () -> bool (!actors !try)
+  (let ((b (sb/sync-broker-start 32)))
+    (progn (sb/sync-broker-sweep-place b "feed" 1 0 0) (pub b 1 1 101) (pub b 1 2 102) (pub b 1 3 103) (sb/sync-broker-sweep-place b "feed" 5 3 103)
+      (let ((x (join b "grant-0123456789-a" nil 5 1 0))) (progn (chk "broker: no changes of an earlier db-gen for a client without marks" (equal (events "") "r5/3")) (sb/sync-detach b x)))
+      (let ((x (join b "grant-0123456789-b" t 1 1 101))) (progn (chk "broker: with marks the ring still counts" (equal (events "") "m2m3")) (sb/sync-detach b x)))
+      (let ((x (join b "grant-0123456789-c" t 5 3 103)))
+        (progn (chk "broker: at the place" (equal (events "") "")) (sb/sync-broker-sweep-place b "feed" 5 3 777) (chk "broker: the same number with another mark" (equal (events "") "r5/3")) (sb/sync-detach b x)))
+      (sb/sync-broker-stop b))))
+
+;; Random histories: changes that the broker hears of or not, starts, copies kept and put back, changes by an earlier version, and clients that come at any time.
+;; A client with marks always has the rows of the server afterwards. One without is only checked when no copy was put back since it came.
+(def- rnd ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+(def- last-of ((s ss/SyncServer)) -> i64 (!io !actors) (ss/syncplace-seq (car (snapshot s))))
+(def- walk ((d str) (s ss/SyncServer) (n Client) (o Client) (kept bool) (back bool) (x0 i64) (left i64)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (let* ((x (rnd x0)) (k (fxmod (fxshr x 8) 12)) (l (if (fx< k 6) (last-of s) 0)) (tx (sub "abcdefghijklmnop" (fxmod (fxshr x 13) 16) (fx+ (fxmod (fxshr x 13) 16) 1))) (f (cat d ".gen")))
+    (cond
+      ((fx= left 0) (stop s))
+      ((fx< k 4) (progn (note s (fx+ l 1) tx t) (walk d s n o kept back x (fx- left 1))))
+      ((fx= k 4) (progn (note s (fx+ l 1) tx nil) (walk d s n o kept back x (fx- left 1))))
+      ((fx= k 5) (progn (stop s) (by-old d (fx+ l 1) (fx+ l 1)) (walk d (start d f (NOW)) n o kept back x (fx- left 1))))
+      ((fx= k 6) (progn (stop s) (copy d (cat d ".kept")) (walk d (start d f (NOW)) n o t back x (fx- left 1))))
+      ((and (fx= k 7) kept) (progn (stop s) (copy (cat d ".kept") d) (walk d (start d f (NOW)) n o t t x (fx- left 1))))
+      ((fx= k 8) (progn (stop s) (walk d (start d f (NOW)) n o kept back x (fx- left 1))))
+      ((fx= k 9) (let ((o2 (come (if back (client nil) o) s (NOW)))) (progn (chk (cat "random: old client, " (str left) " left") (same o2 s)) (walk d s n o2 kept nil x (fx- left 1)))))
+      (t (let ((n2 (come n s (NOW)))) (progn (chk (cat "random: client with marks, " (str left) " left") (same n2 s)) (walk d s n2 o kept back x (fx- left 1))))))))
+(def- t-random ((r str) (seed i64) (to i64)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (if (fx> seed to) t (let ((d (cat r "/rnd" (str seed)))) (progn (create d) (walk d (start d (cat d ".gen") (NOW)) (client t) (client nil) nil nil (fx* seed 7919) 60) (t-random r (fx+ seed 1) to)))))
+
+;; A reader can be behind the writer. A client without marks that comes right after a write isn't ahead because of that.
+(def- quick ((s ss/SyncServer) (n i64) (to i64)) -> bool (!io !actors !fs-ro)
+  (if (fx> n to) t (progn (note s n "q" nil) (must (ss/sync-server-grant s (ss/make-syncclientplace 1 n nil 0) (cat "grant-0123456789-" (str n)) 7 1 "sid-a" "feed" 4000000000 4000000000 (NOW))) (quick s (fx+ n 1) to))))
+(def- t-lag ((r str)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (let* ((d (cat r "/lag")) (_ (create d)) (s (start d "" (NOW)))) (progn (quick s 1 20) (chk "lag: a reader that is behind raises nothing" (fx= (gen s) 1)) (stop s))))
+
+;; What can't be decided is an error, and not a guess.
+(def- start-err ((dir str) (file str)) -> str (!fs !fs-ro !io !actors !try)
+  (let* ((repo (open-repo dir)) (e (match (ss/sync-gen-start repo dir file (NOW)) ((res/Ok g) (progn (ss/sync-gen-stop g) "")) ((res/Err e) e)))) (progn (mdl/mvc-repo-stop repo) e)))
+(def- t-refused ((r str)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (let* ((d (cat r "/ref")) (f (cat r "/ref.gen")))
+    (progn (create d) (chk "refused: file inside the database" (has-text (start-err d (cat d "/gen")) "outside"))
+      (write-file f "12x\n") (chk "refused: damaged file" (has-text (start-err d f) "doesn't hold a db-gen")) (chk "refused: it stays as it was" (equal (read-file f) "12x\n"))
+      (write-file f "") (chk "refused: empty file" (has-text (start-err d f) "doesn't hold a db-gen"))
+      (write-file f "41\n") (chk "refused: a good one is taken" (equal (start-err d f) "")) (chk "refused: above the file" (equal (read-file f) (cat (str (NOW)) "\n"))))))
+
+(def- scratch () -> str (!exec)
+  (let* ((r (at (sys-exec (list "/bin/sh" "-c" "d=$(mktemp -d -t mvc_sync_marks.XXXXXXXX) && printf %s \"$d\"") "") 1))) (if (fx> (len r) 4) r (error "no scratch directory"))))
+(def main () -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let ((r (scratch)))
+    (progn (t-plain r) (t-copy r) (t-by-hand r) (t-lag r) (t-ahead r) (t-uuid r) (t-unmarked r) (t-unknown r) (t-by-old r) (t-origin r) (t-broker) (t-random r 1 6) (t-refused r) (sh "rm -rf \"$1\"" r "") (print "MVC SYNC MARKS TESTS PASSED") 42)))

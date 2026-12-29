@@ -11,7 +11,7 @@
     rowprecondition-expected-ver rowprecondition-owner-col-idx rowprecondition-owner-val
     JobInsert make-jobinsert jobinsert-p jobinsert-queue jobinsert-job-name jobinsert-payload
     jobinsert-idempotency-key jobinsert-max-attempts jobinsert-run-at-unix-ms
-    RepoWriteOp OpPutRow OpDelRow OpAllocSeq OpInsertOutboxJob OpBumpStreamWatermark OpRevokeSid
+    RepoWriteOp OpPutRow OpDelRow OpAllocSeq OpInsertOutboxJob OpBumpStreamWatermark OpBumpSync OpMarkSync OpSyncGen OpRevokeSid
     OpBumpUserEpoch OpSetUserRole OpAssertNotExpired OpPruneRevokedSids OpJobClaimNext OpJobRenewLease OpJobComplete
     OpJobFailOrRetry OpJobMoveToDlq OpJobRetryAt OpJobRetryAfter OpCronTick MVC-JOB-MAX-LEASE-MS
     next-blob-gen OpBlobPublish OpBlobRemove repo-compound-read-writer
@@ -73,6 +73,10 @@
     (OpAllocSeq (seq-id i64))
     (OpInsertOutboxJob (job JobInsert))
     (OpBumpStreamWatermark (channel str))
+    ;; For the live sync: see mvc.sync_server. Each allocates one id: the new number, how many channels got a mark, and the db-gen.
+    (OpBumpSync (wm-key str) (mark i64))
+    (OpMarkSync (mark i64) (limit i64))
+    (OpSyncGen (restored bool) (floor i64) (clock i64) (over i64))
     (OpRevokeSid (sid str) (abs-exp i64))
     (OpBumpUserEpoch (uid i64) (role str))
     (OpSetUserRole (uid i64) (role str))
@@ -382,6 +386,10 @@
       (match op
         ((OpBumpStreamWatermark ch)
          (acc-pair-id acc (rf/txn-bump-stream-watermark-pub tx (mig/MVC-TBL-SEQ) (mig/MVC-TBL-STREAM-WATERMARKS) ch)))
+        ((OpBumpSync key mark) (acc-pair-id acc (rf/txn-bump-sync-pub tx (mig/MVC-TBL-SEQ) (mig/MVC-TBL-STREAM-WATERMARKS) key mark)))
+        ((OpMarkSync mark limit) (acc-pair-id acc (rf/txn-mark-sync-pub tx (mig/MVC-TBL-SEQ) (mig/MVC-TBL-STREAM-WATERMARKS) mark limit)))
+        ((OpSyncGen restored floor clock over)
+         (acc-pair-id acc (rf/txn-sync-gen-pub tx (mig/MVC-TBL-SEQ) (mig/MVC-TBL-STREAM-WATERMARKS) restored floor clock over)))
         ((OpRevokeSid sid abs-exp)
          (acc-tx acc (rf/txn-revoke-sid-pub tx (mig/MVC-TBL-SEQ) (mig/MVC-TBL-REVOKED-SIDS) sid abs-exp) 1))
         ((OpBumpUserEpoch uid role)
@@ -475,6 +483,9 @@
          (if (fx> pk 0) (acc-tx acc (st/db-txn-del tx (mig/MVC-TBL-BLOBS) pk) 1)
            (res/Err (dbt/DbErrConstraint "invalid blob reference"))))
         ((OpBumpStreamWatermark _) (exec-sys-op acc op))
+        ((OpBumpSync _ _) (exec-sys-op acc op))
+        ((OpMarkSync _ _) (exec-sys-op acc op))
+        ((OpSyncGen _ _ _ _) (exec-sys-op acc op))
         ((OpRevokeSid _ _) (exec-sys-op acc op))
         ((OpBumpUserEpoch _ _) (exec-sys-op acc op))
         ((OpSetUserRole _ _) (exec-sys-op acc op))

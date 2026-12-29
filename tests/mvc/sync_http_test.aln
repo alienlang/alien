@@ -416,6 +416,21 @@
          (distinct (op "a" "b" 1 "2") (op "a" "b" 12 "")))))
 
 ;; Return the failing group index, or the MVC runner's success sentinel.
+;; A place with a mark: three deltas with the marks 11, 12 and 13. Without since_mark all is as before.
+(def- test-marks () -> bool
+  (let* ((ds (history 3 1 "" (pvec-empty))) (last (sh/syncpulldelta-seq (pvec-ref ds 2))) (mid (sh/syncpulldelta-seq (pvec-ref ds 1)))
+         (at-n (lambda ((n i64)) -> i64 (cond ((fx= n last) 13) ((fx= n mid) 12) (t 0))))
+         (ask (lambda ((q str)) -> str (resp-body-str (sh/sync-http-handle-pull-marked q ds last at-n ""))))
+         (has (lambda ((q str) (x str)) -> bool (fx>= (string-find (ask q) x 0) 0)))
+         (bad (lambda ((q str)) -> bool (fx= (wt/webresp-status (sh/sync-http-handle-pull-marked q ds last at-n "")) 400)))
+         (n (cat "since_seq=" (str mid))) (plain (cat n "&limit=5")))
+    (and (equal (ask plain) (resp-body-str (sh/sync-http-handle-pull plain ds last "")))
+         (has (cat n "&since_mark=12") ",\"next_mark\":13}") (not (has (cat n "&since_mark=12") "reset"))
+         (has (cat "?since_mark=0&" n) ",\"next_mark\":13}") (has "since_mark=0" ",\"next_mark\":13}") (has "since_mark=0&limit=2" ",\"next_mark\":12}")
+         (has (cat n "&since_mark=99") "\"deltas\":[],\"reset\":true}") (has (cat "since_seq=" (str (fx+ last 1)) "&since_mark=0") "\"reset\":true}")
+         (has "since_seq=1&since_mark=5" "\"reset\":true}")
+         (bad "since_mark") (bad "since_mark=") (bad "since_mark=x") (bad "since_mark=1&since_mark=1") (not (bad "since_marks=x")))))
+
 (def main () -> i64
   (cond
     ((not (test-parse-push)) 1)
@@ -435,4 +450,5 @@
     ((not (test-headroom)) 15)
     ((not (test-push-wire)) 16)
     ((not (test-fingerprint)) 17)
+    ((not (test-marks)) 18)
     (t 42)))

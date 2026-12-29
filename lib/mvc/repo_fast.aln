@@ -20,7 +20,8 @@
     find-col-idx-pub find-idx-for-col-pub find-ord-fk-idx-pub txn-alloc-seq-pub txn-seq-floor-pub stage-pinned-put blob-gen-current-pub
     check-one-precond-pub stage-put-row-pub stage-fast-put-pub
     resolve-uniques-pub snap-verify-fk-index-pub verify-fk-checks-pub unique-idx-names-pub snap-check-session-auth-pub
-    txn-insert-job-pub txn-bump-stream-watermark-pub txn-revoke-sid-pub txn-bump-user-epoch-pub
+    txn-insert-job-pub txn-bump-stream-watermark-pub txn-bump-sync-pub txn-sync-gen-pub sync-place-pub txn-mark-sync-pub
+    sync-mark-key SYNC-MARK-MAX txn-revoke-sid-pub txn-bump-user-epoch-pub
     txn-set-user-role-pub txn-assert-not-expired-pub txn-prune-revoked-sids-pub txn-finish-job-pub txn-job-renew-lease-pub
     txn-job-fail-or-retry-pub txn-cron-tick-pub txn-next-blob-gen-pub txn-publish-blob-pub
     dec-opt-pub dec-list-pub dec-groups-pub dec-map-pub collect-pks-pub
@@ -821,6 +822,74 @@
           (res/result-map (st/db-txn-put tx wm-tid
             (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText ch) (dbt/DbInt ns))))
             (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 ns)))))))
+
+  ;; -- The place of a live-sync channel: its number and a random mark, so that the same number after a restore isn't taken for the same change --
+
+  ;; Largest mark: 44 random bits. 0 stands for an unknown one.
+  (def SYNC-MARK-MAX () -> i64 17592186044415)
+  ;; Key of the mark of the watermark key "v1/sync/<channel>". No channel of a stream has a '/'.
+  (def sync-mark-key ((wm-key str)) -> str (cat "v1/mark/" wm-key))
+  ;; The row of key in the watermark table, or nil.
+  (def- wm-row ((snap st/DbSnap) (wm-tid i64) (key str)) -> (? dbt/DbRow)
+    (let ((hits (st/db-index-eq snap wm-tid "_mvc_stream_watermarks_ch" (dbt/DbText key)))) (if (null hits) nil (car hits))))
+  (def- wm-value ((row (? dbt/DbRow))) -> i64 (if (null row) 0 (val-i64 (at (dbt/dbrow-vals row) 2))))
+  ;; Set the value of key, in a new row when it has none.
+  (def- put-wm ((tx st/DbTxn) (seq-tid i64) (wm-tid i64) (key str) (value i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let ((old (wm-row (st/dbtxn-staging-snap tx) wm-tid key)))
+      (if (not (null old))
+        (st/db-txn-put tx wm-tid (dbt/make-dbrow (dbt/dbrow-pk old) (vec (dbt/DbInt (dbt/dbrow-pk old)) (dbt/DbText key) (dbt/DbInt value))))
+        (res/result-and-then (txn-alloc-seq-pub tx seq-tid wm-tid)
+          (lambda ((pr (pair st/DbTxn i64))) -> (res/Result st/DbTxn dbt/DbErr)
+            (st/db-txn-put (car pr) wm-tid (dbt/make-dbrow (cdr pr) (vec (dbt/DbInt (cdr pr)) (dbt/DbText key) (dbt/DbInt value)))))))))
+
+  ;; Bump the watermark key wm-key and give the new number its mark, in the same commit. The mark row also holds the last 16 bits of the
+  ;; number. So after a bump that writes no mark, as an earlier version does it, the two don't fit, and the mark counts as unknown.
+  (def txn-bump-sync-pub ((tx st/DbTxn) (seq-tid i64) (wm-tid i64) (wm-key str) (mark i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (if (or (fx< mark 1) (fx> mark (SYNC-MARK-MAX)))
+      (res/Err (dbt/DbErrConstraint "sync mark out of range; use sync-bump-op"))
+      (res/result-and-then (txn-bump-stream-watermark-pub tx seq-tid wm-tid wm-key)
+        (lambda ((pr (pair st/DbTxn i64))) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+          (res/result-map (put-wm (car pr) seq-tid wm-tid (sync-mark-key wm-key) (packed-mark (cdr pr) mark))
+            (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 (cdr pr))))))))
+  (def- packed-mark ((seq i64) (mark i64)) -> i64 (fx+ (fxshl (fxand seq 65535) 44) mark))
+  ;; (number . mark) from the values of the two rows, 0 for a row that isn't there.
+  (def sync-place-pub ((seq i64) (packed i64)) -> (pair i64 i64)
+    (cons seq (if (and (fx> packed 0) (fx= (fxshr packed 44) (fxand seq 65535))) (fxand packed (SYNC-MARK-MAX)) 0)))
+
+  ;; Give the number of each live-sync channel a mark that has none, up to limit of them, and return how many got one. An earlier version writes none, and a
+  ;; client that loads everything at such a number couldn't tell it from the same one after a restore.
+  (def txn-mark-sync-pub ((tx st/DbTxn) (seq-tid i64) (wm-tid i64) (mark i64) (limit i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (if (or (fx< mark 1) (fx> mark (SYNC-MARK-MAX))) (res/Err (dbt/DbErrConstraint "sync mark out of range"))
+      (mark-rows tx seq-tid wm-tid mark limit (st/db-snap-all-rows (st/dbtxn-staging-snap tx) wm-tid) 0)))
+  (def- mark-rows ((tx st/DbTxn) (seq-tid i64) (wm-tid i64) (mark i64) (limit i64) (rows (list dbt/DbRow)) (done i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (if (or (null rows) (fx>= done limit)) (res/Ok (cons tx done))
+      (let* ((key (val-str (at (dbt/dbrow-vals (car rows)) 1))) (seq (wm-value (car rows))))
+        (if (or (not (string-eq-at key 0 "v1/sync/")) (fx< seq 1) (fx> (cdr (sync-place-pub seq (wm-value (wm-row (st/dbtxn-staging-snap tx) wm-tid (sync-mark-key key))))) 0))
+          (mark-rows tx seq-tid wm-tid mark limit (cdr rows) done)
+          (match (put-wm tx seq-tid wm-tid (sync-mark-key key) (packed-mark seq mark))
+            ((res/Err e) (res/Err e))
+            ((res/Ok t2) (mark-rows t2 seq-tid wm-tid mark limit (cdr rows) (fx+ done 1))))))))
+
+  ;; -- db-gen, for clients that know no marks --
+  (def- hex-of ((s str) (i i64) (acc str)) -> str
+    (if (fx>= i (len s)) acc (hex-of s (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr (byte s i) 4) (fx+ (fxshr (byte s i) 4) 1)) (sub "0123456789abcdef" (fxand (byte s i) 15) (fx+ (fxand (byte s i) 15) 1))))))
+  (def- GEN-KEY () -> str "v1/gen/")
+  (def- highest-gen ((rows (list dbt/DbRow)) (acc i64)) -> i64
+    (if (null rows) acc
+      (let ((vs (dbt/dbrow-vals (car rows))))
+        (highest-gen (cdr rows) (match (at vs 1) ((dbt/DbText k) (if (and (string-eq-at k 0 (GEN-KEY)) (fx> (val-i64 (at vs 2)) acc)) (val-i64 (at vs 2)) acc)) (_ acc))))))
+  ;; The db-gen of this database, kept for its db-uuid. over < 0: at a start. The row of this db-uuid counts, unless the file outside had a
+  ;; higher number (floor). Without any row it is 1, as apps give today, unless the database was restored. In every other case the history is another
+  ;; one: more than every number known here, and at least the clock. over >= 0: raise it above over.
+  (def txn-sync-gen-pub ((tx st/DbTxn) (seq-tid i64) (wm-tid i64) (restored bool) (floor i64) (clock i64) (over i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (let* ((snap (st/dbtxn-staging-snap tx)) (key (cat (GEN-KEY) (hex-of (st/dbsnap-db-uuid snap) 0 ""))) (own (wm-value (wm-row snap wm-tid key))) (top (highest-gen (st/db-snap-all-rows snap wm-tid) 0))
+           (above (fx+ (fxmax (fxmax top floor) (fxmax over 0)) 1))
+           (gen (cond ((and (fx< over 0) (fx> own 0) (fx>= own floor)) own) ((and (fx< over 0) (fx= top 0) (fx= floor 0) (not restored)) 1) (t (fxmax above clock)))))
+      (cond
+        ((fx> gen 4503599627370495) (res/Err (dbt/DbErrRange "the db-gen of the live sync can't get any higher; check the clock and the file with the highest db-gen")))
+        ((fx= gen own) (res/Ok (cons tx gen)))
+        (t (res/result-map (put-wm tx seq-tid wm-tid key gen) (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 gen)))))))
+  (def- fxmax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
   ;; Upsert revoked session id sid with monotonic max expiry abs-exp in rev-tid.
   (def txn-revoke-sid-pub ((tx st/DbTxn) (seq-tid i64) (rev-tid i64) (sid str) (abs-exp i64))

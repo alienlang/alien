@@ -586,6 +586,8 @@
               (list (cons "privacy_r63_regress_test.aln owner lookup errors -O2" (list "--call" "main-owner-lookups"))))
             (suite env dir "warehouse-os" (list "-O2" "--file" "tests/mvc/mvc_warehouse_os_test.aln")
               (list (cons "mvc_warehouse_os_test.aln -O2" (list "--call" "main"))))
+            (suite env dir "sync-marks" (list "--acr" "--strict-types" "-O2" "--file" "tests/mvc/sync/mvc_sync_marks_test.aln")
+              (list (cons "mvc_sync_marks_test.aln --acr -O2" (list "--call" "main"))))
             (suite env dir "gradual-o2" (list "--caps" "try" "-O2" "--file" "tests/mvc/mvc_gradual_test.aln")
               (list (cons "mvc_gradual_test.aln -O2 (gradual, no --strict-types)" (list "--call" "main")))))
       (append

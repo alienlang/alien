@@ -1,0 +1,176 @@
+;;; lib/mvc/sync_mods/sync_server.aln -- The server side of the live sync after a restore: marks and db-gen
+;;; A restored, copied or cut back database gives the numbers of its changes out again. A client that has seen more keeps rows that the server no longer has, and
+;;; takes other changes with the same numbers for ones that it has seen. Two things tell it:
+;;; - A mark: 44 random bits that each change gets in its own commit. A client saves the number and the mark of the last change, and sends both. The same number
+;;;   with another mark is another history. Nothing has to be configured, and it also works for a file copy, two copies that both go on, and a power failure.
+;;; - The db-gen, for clients that know no marks. It goes up when the database is another one than before, or when such a client shows that something is missing.
+;;;   The highest one is also kept in a file outside of the database directory, because the number in the database goes back with it.
+;;; Compile with: --acr --strict-types --lib-dir lib.
+
+(module mvc.sync_server
+  (import result :as res)
+  (import db.types :as dbt)
+  (import mvc.core :as core)
+  (import mvc.model :as mdl)
+  (import mvc.repo_fast :as rf)
+  (import mvc.migrate :as mig)
+  (import acr_net :as net)
+  (import mvc.sync :as sy)
+  (import mvc.sync_broker :as sb)
+  (export
+    sync-mark-new sync-bump-op sync-place-ops sync-place-of SyncPlace make-syncplace syncplace-p syncplace-seq syncplace-mark
+    SyncGen sync-gen-start sync-gen-now sync-gen-ahead sync-gen-stop
+    SyncServer make-syncserver syncserver-repo syncserver-broker syncserver-gen
+    SyncClientPlace make-syncclientplace syncclientplace-gen syncclientplace-seq syncclientplace-marked syncclientplace-mark sync-server-grant)
+
+  ;; -- Marks --
+
+  ;; A new mark from the random numbers of the kernel, never 0.
+  (def sync-mark-new () -> i64 !fs-ro
+    (let* ((b (sys-random-bytes 6)) (m (fxand (fx+ (bytes-u32-at b 0) (fx* 4294967296 (fx+ (byte b 4) (fx* 256 (byte b 5))))) (rf/SYNC-MARK-MAX)))) (if (fx= m 0) (sync-mark-new) m)))
+  ;; The write op for a change of channel: put it into the same batch as the rows of the change. The batch allocates the number of the change,
+  ;; as OpBumpStreamWatermark does. Use it for every change of the channel: OpBumpStreamWatermark gives no mark. mark is a new one for each change: use it for sync-publish-marked too.
+  (def sync-bump-op ((channel str) (mark i64)) -> mdl/RepoWriteOp (mdl/OpBumpSync (sy/sync-watermark-key channel) mark))
+
+  ;; Number and mark of the last change of a channel. mark is 0 when it isn't known: there is no change yet, or an earlier version made the last one.
+  (struct SyncPlace (seq i64) (mark i64))
+  (def- row-op ((key str)) -> mdl/ReadSubOp (mdl/SubIndexEq (mig/MVC-TBL-STREAM-WATERMARKS) "_mvc_stream_watermarks_ch" (dbt/DbText key) 1))
+  ;; The two read ops for the place of channel. For a snapshot, put them in front of the ops that read its rows, in one repo-compound-read, so that rows and
+  ;; place belong together.
+  (def sync-place-ops ((channel str)) -> (list mdl/ReadSubOp)
+    (list (row-op (sy/sync-watermark-key channel)) (row-op (rf/sync-mark-key (sy/sync-watermark-key channel)))))
+  (def- value-of ((v mdl/ReadSubVal)) -> i64
+    (match v ((mdl/ValRows rows) (if (null rows) 0 (match (at (dbt/dbrow-vals (car rows)) 2) ((dbt/DbInt n) n) (_ -1)))) (_ -1)))
+  ;; The place from the first two values of such a read.
+  (def sync-place-of ((vals (list mdl/ReadSubVal))) -> (res/Result SyncPlace str)
+    (if (or (null vals) (null (cdr vals))) (res/Err "sync-place: two values are needed")
+      (let ((seq (value-of (car vals))) (packed (value-of (car (cdr vals)))))
+        (if (or (fx< seq 0) (fx< packed 0)) (res/Err "sync-place: unexpected values")
+          (let ((p (rf/sync-place-pub seq packed))) (res/Ok (make-syncplace (car p) (cdr p))))))))
+
+  ;; -- db-gen --
+
+  (data SyncGenCmd (GenNow (ref i64) (reply (pid SyncGenReply))) (GenAhead (ref i64) (client i64) (now i64) (reply (pid SyncGenReply))) (GenStop))
+  (data SyncGenReply (GenRep (ref i64) (gen i64)))
+  (type SyncGen (pid SyncGenCmd))
+
+  (def- repo-err ((e core/RepoErr)) -> str (core/repo-err-msg e))
+  (def- write-gen ((repo mdl/MvcRepo) (restored bool) (floor i64) (now i64) (over i64)) -> (res/Result i64 str) (!io !actors)
+    (match (mdl/repo-write-batch repo nil (list (mdl/OpSyncGen restored floor now over)))
+      ((res/Err e) (res/Err (cat "sync-gen: " (repo-err e))))
+      ((res/Ok w) (if (null (mdl/writebatchresult-allocated-ids w)) (res/Err "sync-gen: no number") (res/Ok (car (mdl/writebatchresult-allocated-ids w)))))))
+
+  ;; Mark the last change of each channel that an earlier version made, 5,000 channels in one commit.
+  (def- mark-all ((repo mdl/MvcRepo)) -> (res/Result bool str) (!io !actors !fs-ro)
+    (match (mdl/repo-write-batch repo nil (list (mdl/OpMarkSync (sync-mark-new) 5000)))
+      ((res/Err e) (res/Err (cat "sync-gen: " (repo-err e))))
+      ((res/Ok w) (let ((ids (mdl/writebatchresult-allocated-ids w))) (if (or (null ids) (fx< (car ids) 5000)) (res/Ok t) (mark-all repo))))))
+
+  ;; The highest number that this host has given out: a text file with one number. 0 when it isn't there. Anything else in it is an error.
+  (def- read-floor ((path str)) -> (res/Result i64 str) (!fs-ro !try)
+    (if (equal path "") (res/Ok 0)
+      (match (res/from-try (xa-try (lambda () -> str (if (null (sys-stat path)) "0\n" (read-file path)))))
+        ((res/Err e) (res/Err (cat "sync-gen: can't read " path ": " e)))
+        ((res/Ok s)
+         (let* ((n (len s)) (v (if (and (fx> n 1) (fx= (byte s (fx- n 1)) 10)) (core/parse-i64-strict (sub s 0 (fx- n 1))) nil)))
+           (if (or (null v) (fx< v 0) (fx> v (sy/SYNC-MAX-SEQ))) (res/Err (cat "sync-gen: " path " doesn't hold a db-gen; put the highest one into it that was ever used, or a number above it")) (res/Ok v)))))))
+  ;; Write it in one step and sync it, before anybody sees gen.
+  (def- write-floor ((path str) (gen i64)) -> (res/Result bool str) (!fs !try)
+    (if (equal path "") (res/Ok t)
+      (let* ((tmp (cat path ".tmp")) (fd (fd-open tmp 22 384)) (text (cat (str gen) "\n")))
+        (if (fx< fd 0) (res/Err (cat "sync-gen: can't write " tmp))
+          (let* ((w (fd-pwrite fd text 0)) (s (fd-fdatasync fd)) (c (fd-close fd)))
+            (if (or (not (fx= w (len text))) (fx< s 0) (fx< c 0)) (res/Err (cat "sync-gen: can't write " tmp))
+              (match (res/from-try (xa-try (lambda () -> bool (sys-rename tmp path))))
+                ((res/Ok ok) (if (and ok (fx>= (fd-fsync-dir (dir-of path (len path))) 0)) (res/Ok t) (res/Err (cat "sync-gen: can't replace " path))))
+                ((res/Err e) (res/Err (cat "sync-gen: can't replace " path ": " e))))))))))
+  (def- dir-of ((path str) (i i64)) -> str (cond ((fx= i 0) ".") ((fx= (byte path (fx- i 1)) 47) (if (fx= i 1) "/" (sub path 0 (fx- i 1)))) (t (dir-of path (fx- i 1)))))
+
+  ;; gen is written to the file before it is used. A higher one than in the file means that it isn't there yet.
+  (def- settled ((path str) (floor i64) (gen (res/Result i64 str))) -> (res/Result i64 str) (!fs !try)
+    (match gen
+      ((res/Err e) (res/Err e))
+      ((res/Ok g) (if (fx<= g floor) (res/Ok g) (match (write-floor path g) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok g)))))))
+
+  ;; How far a client's db-gen can lie ahead of the clock and still be believed: one day.
+  (def- MARGIN () -> i64 86400)
+  (def- gen-loop ((repo mdl/MvcRepo) (path str) (gen i64) (raised bool)) -> bool (!io !actors !fs !fs-ro !try)
+    (match (recv)
+      ((GenStop) t)
+      ((GenNow ref reply) (progn (send reply (GenRep ref gen)) (gen-loop repo path gen raised)))
+      ((GenAhead ref client now reply)
+       (let* ((far (fx> client (fx+ (if (fx> now gen) now gen) (MARGIN)))) (new (if (or raised far) (res/Ok gen) (raise repo path gen client now))))
+         (match new
+           ((res/Ok g) (progn (send reply (GenRep ref g)) (gen-loop repo path g (or raised (fx> g gen)))))
+           ;; It couldn't be written, so it isn't used, and the next client tries again.
+           ((res/Err e) (progn (print-err e) (send reply (GenRep ref gen)) (gen-loop repo path gen raised))))))))
+  (def- raise ((repo mdl/MvcRepo) (path str) (gen i64) (client i64) (now i64)) -> (res/Result i64 str) (!io !actors !fs !fs-ro !try)
+    (match (read-floor path)
+      ((res/Err e) (res/Err e))
+      ((res/Ok floor) (settled path floor (write-gen repo nil floor now (if (fx> client gen) client gen))))))
+
+  ;; Decide on the db-gen of this start and serve it, and mark the changes that an earlier version made since the last start. db-dir is the directory of the database, "" for one in memory. gen-file is a file outside of it, in a
+  ;; directory that no restore and no copy of the database replaces. With "" there is none: then a copy of older files put in place of the database gives clients
+  ;; without marks an old db-gen again. now-unix is the clock. Call it once, before any client is served.
+  (def sync-gen-start ((repo mdl/MvcRepo) (db-dir str) (gen-file str) (now-unix i64)) -> (res/Result SyncGen str) (!io !actors !fs !fs-ro !try)
+    (if (inside-p gen-file db-dir) (res/Err (cat "sync-gen: the file must be outside of the database directory: " gen-file))
+      (match (read-floor gen-file)
+        ((res/Err e) (res/Err e))
+        ((res/Ok floor)
+         (match (res/from-try (xa-try (lambda () -> bool (and (not (equal db-dir "")) (not (null (sys-stat (cat db-dir "/pitr.origin"))))))))
+           ((res/Err e) (res/Err (cat "sync-gen: can't look at " db-dir ": " e)))
+           ((res/Ok restored)
+            (match (match (mark-all repo) ((res/Err e) (res/Err e)) ((res/Ok _) (settled gen-file floor (write-gen repo restored floor now-unix -1))))
+              ((res/Err e) (res/Err e))
+              ((res/Ok gen)
+               (let ((_ (if (equal gen-file "") (print-err "sync-gen: no file for the highest db-gen is named; see sync-gen-start") t)))
+                 (res/Ok (spawn (lambda () -> bool (gen-loop repo gen-file gen nil)) nil)))))))))))
+  (def- inside-p ((file str) (dir str)) -> bool (and (fx> (len dir) 0) (fx> (len file) (len dir)) (string-eq-at file 0 (cat dir "/"))))
+
+  (def- ask ((g SyncGen) (cmd (fn (i64) SyncGenCmd))) -> i64 (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)))
+      (send g (cmd ref))
+      (recv-match ((GenRep r gen) :when (fx= r ref) gen) ((:after 5000) 0))))
+  ;; The db-gen for deltas, sweeps and snapshots, 0 when it can't be told. Ask for each, since a client can raise it.
+  (def sync-gen-now ((g SyncGen)) -> i64 (!io !actors) (let (((me (pid SyncGenReply)) (self))) (ask g (lambda ((ref i64)) -> SyncGenCmd (GenNow ref me)))))
+  ;; A client without marks has shown a db-gen or a number that this database never gave out. Raises the db-gen, at most once for each start, since a client can
+  ;; claim anything. Returns the db-gen of now.
+  (def sync-gen-ahead ((g SyncGen) (client-gen i64) (now-unix i64)) -> i64 (!io !actors)
+    (let (((me (pid SyncGenReply)) (self))) (ask g (lambda ((ref i64)) -> SyncGenCmd (GenAhead ref client-gen now-unix me)))))
+  (def sync-gen-stop ((g SyncGen)) -> bool !actors (progn (send g (GenStop)) t))
+
+  ;; -- A client comes --
+
+  (struct SyncServer (repo mdl/MvcRepo) (broker sb/SyncBroker) (gen SyncGen))
+  ;; What the client has sent: the db-gen and number of its place, whether it sends marks, and the mark, 0 when it has none yet.
+  (struct SyncClientPlace (gen i64) (seq i64) (marked bool) (mark i64))
+
+  (def- place-by ((r (res/Result (list mdl/ReadSubVal) core/RepoErr))) -> (res/Result SyncPlace str)
+    (match r ((res/Err e) (res/Err (cat "sync-server: " (repo-err e)))) ((res/Ok vs) (sync-place-of vs))))
+  ;; Mint the grant for a client that wants to follow channel from its place. The broker learns the place of the database first, so that it can tell after a
+  ;; start, too, whether the client's is one of this history. A place that seems to be ahead is looked up again in the writer, since a reader can lag. A
+  ;; client without marks that is really ahead raises the db-gen. Then attach with sync-attach as before.
+  (def sync-server-grant ((s SyncServer) (cl SyncClientPlace) (id str) (uid i64) (auth-epoch i64) (principal-key str) (channel str) (auth-exp-unix i64)
+                          (grant-exp-unix i64) (now-unix i64)) -> (res/Result sb/SyncAttachGrant str) (!io !actors)
+    (let* ((ops (sync-place-ops channel)) (gen0 (sync-gen-now (syncserver-gen s))) (by-gen (fx= (syncclientplace-mark cl) 0)) (first (and by-gen (fx= (syncclientplace-gen cl) 0)))
+           (p0 (place-by (mdl/repo-compound-read (syncserver-repo s) ops)))
+           (seems-ahead (match p0 ((res/Err _) t) ((res/Ok p) (or (fx> (syncclientplace-seq cl) (syncplace-seq p)) (and by-gen (fx> (syncclientplace-gen cl) gen0))))))
+           (p1 (if seems-ahead (place-by (mdl/repo-compound-read-writer (syncserver-repo s) ops)) p0)))
+      (cond
+        ((not (sy/sync-channel-valid-p channel)) (res/Err "sync-server: invalid channel"))
+        ((fx< gen0 1) (res/Err "sync-server: no db-gen"))
+        (t
+         (match p1
+           ((res/Err e) (res/Err e))
+           ((res/Ok p)
+            (let* ((ahead (and by-gen (not first) (or (fx> (syncclientplace-gen cl) gen0) (and (fx= (syncclientplace-gen cl) gen0) (fx> (syncclientplace-seq cl) (syncplace-seq p))))))
+                   (gen (if ahead (sync-gen-ahead (syncserver-gen s) (syncclientplace-gen cl) now-unix) gen0)))
+              (if (fx< gen 1) (res/Err "sync-server: no db-gen")
+              (match (sb/sync-broker-sweep-place (syncserver-broker s) channel gen (syncplace-seq p) (syncplace-mark p))
+                ((res/Err e) (res/Err e))
+                ((res/Ok _)
+                 (match (if (syncclientplace-marked cl)
+                          (sb/sync-grant-make-marked id uid auth-epoch principal-key channel (syncclientplace-gen cl) (syncclientplace-seq cl) (syncclientplace-mark cl) auth-exp-unix grant-exp-unix)
+                          (sb/sync-grant-make id uid auth-epoch principal-key channel (syncclientplace-gen cl) (syncclientplace-seq cl) auth-exp-unix grant-exp-unix))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok g) (if (sb/sync-grant-mint (syncserver-broker s) g now-unix) (res/Ok g) (res/Err "sync-server: the grant was refused")))))))))))))))
