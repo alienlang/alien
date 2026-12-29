@@ -151,11 +151,14 @@
   (let* ((e (rc/ec-enc-init 4))
          (hi4 (rc/ec-encode-bin e 10 11 4))
          (hi8 (rc/ec-encode-bin e 173 174 8))
+         (zero8 (rc/ec-encode-bin e 0 1 8))
          (hi16 (rc/ec-encode-bin hi8 83 84 8)))
     (and (patched-prefix hi4 3 4 (* 48 (pow2 24)))
          (patched-prefix hi8 3 4 (* 61 (pow2 24)))
          (patched-prefix hi16 3 4 (+ (* 61 (pow2 24)) (* 83 (pow2 16))))
          (patched-prefix hi8 201 8 (* 201 (pow2 24)))
+         (fx= (rc/ec-enc-range-bytes zero8) 0)
+         (patched-prefix zero8 201 8 (* 201 (pow2 24)))
          (rc/ecenc-error (rc/ec-enc-patch-initial-bits e 1 1))
          (rc/ecenc-error (rc/ec-enc-patch-initial-bits hi8 0 0))
          (rc/ecenc-error (rc/ec-enc-patch-initial-bits hi8 0 9)))))
@@ -172,6 +175,16 @@
          (bind ((b str) (done rc/EcEnc)) (rc/ec-enc-done roomy)
            (and (not (rc/ecenc-error done)) (fx= (len b) 9)
                 (= (number b 0 0) (+ (* 44371 (pow2 56)) (+ (* 171 (pow2 25)) 1193046))))))))
+;; Valid patch and shrink operations still preserve a prior encoder error.
+(def- t-sticky-encoder-error () -> bool
+  (let* ((pending (rc/ec-encode-bin (rc/ec-enc-init 4) 173 174 8))
+         (bad (rc/ec-enc-bits pending 8 3))
+         (patched (rc/ec-enc-patch-initial-bits bad 3 4))
+         (shrunk (rc/ec-enc-shrink bad 2)))
+    (and (rc/ecenc-error bad) (rc/ecenc-error patched) (rc/ecenc-error shrunk)
+         (fx= (rc/ecenc-storage shrunk) 2)
+         (bind ((b str) (done rc/EcEnc)) (rc/ec-enc-done patched)
+           (and (rc/ecenc-error done) (fx= (byte b 0) 61))))))
 ;; A four-byte input whose first 31 bits encode the complement of the initial decoder value.
 (def- input-for-value ((v i64)) -> str
   (let* ((n (fx* 2 (fx- 2147483647 v)))
@@ -194,6 +207,28 @@
          (binary-case 0 2147483647 0) (binary-case 256 2147483647 1)
          (rc/ecdec-error (rc/ec-decf-to-dec "" (rc/ec-decf-icdf-bin2 "" (rc/ec-decf-from-dec d 0) -1)))
          (rc/ecdec-error (rc/ec-decf-to-dec "" (rc/ec-decf-icdf-bin2 "" (rc/ec-decf-from-dec d 0) 257))))))
+;; The first of three equal symbols retains the two units left over from dividing 2^31 by 3.
+;; Its width is 715827884; floor(width / 256) * 192 is 536870784.
+(def- binary-remainder-case ((delta i64) (symbol i64) (prior-error bool)) -> bool
+  (let* ((cut 536870784)
+         (v (fx+ cut delta))
+         (b (input-for-value (fx+ 1431655764 v)))
+         (d (rc/ec-dec-init-slice b 0 (if prior-error 5 4))))
+    (bind ((first i64) (split rc/EcDec)) (rc/ec-decode d 3)
+      (let* ((r (rc/ec-dec-update split 0 1 3))
+             (f (rc/ec-decf-icdf-bin2 b (rc/ec-decf-from-dec r 0) 192))
+             (s (rc/ec-decf-to-dec b f)))
+        (and (fx= first 0) (fx= (rc/ecdec-rng r) 715827884) (fx= (rc/ecdec-val r) v)
+             (equal (rc/ecdec-error r) prior-error) (equal (rc/ecdec-error s) prior-error)
+             (fx= (i64-vec-ref f 11) symbol)
+             (fx= (rc/ecdec-rng s) (if (fx= symbol 0) 178957100 cut))
+             (fx= (rc/ecdec-val s) (if (fx= symbol 0) delta v)))))))
+
+;; Cover both sides of the cut, and preserve an existing decoder error for a valid split.
+(def- t-binary-remainder () -> bool
+  (and (binary-remainder-case -1 1 nil) (binary-remainder-case 0 0 nil)
+       (binary-remainder-case 1 0 nil) (binary-remainder-case 0 0 t)))
+
 ;; Consuming a binary half interval adds one bit. A skip changes only the budget, preserving the next symbol.
 (def- t-skip-budget () -> bool
   (let* ((d (rc/ec-dec-init (input-for-value 536870912))) (s (rc/ec-dec-skip-to d 37)))
@@ -207,6 +242,8 @@
     (cond
       ((not (t-patch-prefix)) (error "[FAIL] range coder prefix replacement"))
       ((not (t-encoder-shrink)) (error "[FAIL] range coder storage after shrink"))
+      ((not (t-sticky-encoder-error)) (error "[FAIL] range encoder lost a prior error"))
       ((not (t-binary-icdf)) (error "[FAIL] fast binary inverse CDF split"))
+      ((not (t-binary-remainder)) (error "[FAIL] fast binary inverse CDF remainder or prior error"))
       ((not (t-skip-budget)) (error "[FAIL] range decoder skip budget"))
       (t (first-fail (list (edges icdf) (carries icdf) (random 4000 1 icdf) (t-slice-bounds) (t-budget-refusals)) 1)))))

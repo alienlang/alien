@@ -349,7 +349,7 @@
 (import audio_rt.fft_common :as fc)
 (import audio_rt.kernels_w2 :as kw2)
 (import audio_rt_test_helpers :only (hex64))
-(import audio_rt_ref_helpers :only (region f64v start-ok setp poke poke-ints first-sample))
+(import audio_rt_ref_helpers :only (region f64v start-ok setp poke poke-ints first-sample channel near-abs))
 (import audio_rt.nodes_reverb :as nrv)
 (import game.sfx_spatial :as gsp)
 
@@ -1310,9 +1310,55 @@
         (ring-case (car rates) t nil 0) (ring-case (car rates) t nil 1) (ring-case (car rates) t nil 2)
         (ring-matrix (cdr rates)))))
 
+;; Closed-form phase at frame i for a 10 Hz oscillator starting at 0.5 radians.
+(def- moving-delay-phase ((sr i64) (i i64)) -> f64
+  (f64+ 0.5 (f64/ (f64* 62.831853071795865 (f64 i)) (f64 sr))))
+
+;; On a linear ramp, fractional-delay output is the ramp evaluated at the fractional read position.
+;; All taps in this 16-frame block read seeded history before cursor 512.
+(def- moving-delay-channel ((samples (list f64)) (ring f64-vec) (sr i64) (left bool) (i i64)) -> bool
+  (or (null samples)
+      (let* ((phase (moving-delay-phase sr i))
+             (lfo (if left (mp/sin phase) (mp/cos phase)))
+             (delay (f64* (f64+ 2.0 lfo) (f64/ (f64 sr) 1000.0)))
+             (read-pos (f64- (f64 (fx+ 512 i)) delay))
+             (wet (f64* read-pos (if left 0.001953125 -0.0009765625)))
+             (dry (if left 0.125 -0.25)))
+        (and (near-abs (car samples) (f64+ (f64* 0.25 dry) (f64* 0.75 wet)) 0.00001)
+             (near-abs (at ring (fx+ 512 i)) (f64+ dry (f64* 0.5 wet)) 0.00001)
+             (moving-delay-channel (cdr samples) ring sr left (fx+ i 1))))))
+
+;; The f64 trigonometric reference checks moving quadrature taps, stereo feedback writes and the phase step.
+(def- moving-delay-case ((sr i64) (fused bool) (chorus bool)) -> bool
+  (let* ((p (if chorus (nst/chorus-program sr fused) (nst/flanger-program sr fused)))
+         (params (list (cons 0 10.0) (cons 1 1.0) (cons 2 2.0) (cons 3 0.5) (cons 4 0.75)))
+         (ramp (lambda ((scale f64)) -> (list f64)
+                 (series 512 (lambda ((i i64)) -> f64 (f64* scale (f64 i))) nil)))
+         (st (poke-ints
+               (poke (poke (poke (setp p (start-ok p sr) params) "lfo_st" 0 (list 0.5))
+                           "dl_l" 0 (funcall ramp 0.001953125))
+                     "dl_r" 0 (funcall ramp -0.0009765625))
+               "mod_wp" 0 (list 512)))
+         (inputs (list (series 16 (lambda ((_ i64)) -> f64 0.125) nil)
+                       (series 16 (lambda ((_ i64)) -> f64 -0.25) nil)))
+         (out (sc/sched-process p st inputs 16))
+         (next (sc/schedout-state out))
+         (l (channel out 0)) (r (channel out 1)))
+    (need (and (fx= (sc/schedout-status out) (sc/ADSP-OK)) (fx= (len l) 16) (fx= (len r) 16)
+               (moving-delay-channel l (region next "dl_l") sr t 0)
+               (moving-delay-channel r (region next "dl_r") sr nil 0)
+               (near-abs (at (region next "lfo_st") 0) (moving-delay-phase sr 16) 0.000001))
+          (cat (if chorus "chorus" "flanger") " moving delay or feedback at " (str sr)
+               " Hz (" (if fused "fused" "unfused") ")"))))
+
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((_rings (need (ring-matrix (list 44100 48000 96000)) "stereo delay ring tap or cursor mismatch"))
+  (let* ((_moving (map-list
+                    (lambda ((sr i64)) -> bool
+                      (and (moving-delay-case sr nil t) (moving-delay-case sr t t)
+                           (moving-delay-case sr nil nil) (moving-delay-case sr t nil)))
+                    (list 44100 96000)))
+         (_rings (need (ring-matrix (list 44100 48000 96000)) "stereo delay ring tap or cursor mismatch"))
          (_rate (test-chorus-rate-capacity))
          (_m (test-spatial-math-ir))
          (_pc (test-pv-core-chans))

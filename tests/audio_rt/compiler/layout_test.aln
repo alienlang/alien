@@ -283,10 +283,11 @@
 ;; and also when they do not, in either operand order. The free and the assigned names of a block join such ties from its branches.
 (def- t-set-ties () -> bool
   (let* ((is (lambda ((xs (list str)) (ys (list str)) (both (list str)) (common (list str)) (rest (list str))) -> bool
-               (let ((a (names->set xs)) (b (names->set ys)))
-                 (and (equal (map-keys (rc/map-union-s2l a b)) both) (equal (map-keys (rc/map-union-s2l b a)) both)
-                      (equal (map-keys (rc/intersect-bool-maps a b)) common) (equal (map-keys (rc/intersect-bool-maps b a)) common)
-                      (equal (map-keys (rc/del-bool-keys a b)) rest)))))
+               (let ((a (names->set xs)) (b (names->set ys))
+                     (u (names->set both)) (i (names->set common)))
+                 (and (equal (rc/map-union-s2l a b) u) (equal (rc/map-union-s2l b a) u)
+                      (equal (rc/intersect-bool-maps a b) i) (equal (rc/intersect-bool-maps b a) i)
+                      (equal (rc/del-bool-keys a b) (names->set rest))))))
          (set2 (lambda ((p str) (q str)) -> (list ir/Stmt) (list (ir/SSet p (vr (cat p "0"))) (ir/SSet q (vr (cat q "0"))))))
          (b (map-get (rc/precompute-block-info (list (ir/SIf (less (ir/XIn 0) (ir/XF32 0)) (set2 "p" "q") (set2 "r" "s")) (ir/SFor "i" 2 (set2 "t" "u")))) 0)))
     (and (bool-cases is
