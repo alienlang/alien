@@ -1819,12 +1819,61 @@
   (let ((n (len txt)))
     (xat-scan-def-lines txt 0 n fname (xat-scan-def-at txt 0 n fname sib-map))))
 
+;;; Double definitions in one file. The top level is one scope and each module form is another. When a scope defines a function
+;;; twice, the compiler keeps the last one without a message. Only definitions that are written out count, not struct accessors
+;;; or what a macro call produces. Files that the Makefile joins into one program are checked one by one, not against each other.
+
+;; Text of a symbol, or nil for any other form. The reader folds upper case, as the compiler does when it compares names.
+(def- xat-sym-text (x)
+  (if (and (symbolp x) (not (null x))) (str x) nil))
+
+;; True when `f` is a form whose head is one of `names`.
+(def- xat-head-in-p (f names)
+  (and (pairp f) (not (null (member (xat-sym-text (car f)) names)))))
+
+;; Heads of a function definition.
+(def- xat-def-heads () (list "def" "def-" "defun" "defun-local"))
+
+;; Collect the names that the forms of one scope define, skipping definitions without a name.
+(def- xat-body-def-names (body acc)
+  (if (null (pairp body)) (reverse acc)
+    (let* ((f (car body)) (hdr (if (and (xat-head-in-p f (xat-def-heads)) (pairp (cdr f))) (cadr f) nil))
+           (nm (xat-sym-text (if (pairp hdr) (car hdr) hdr))))
+      (xat-body-def-names (cdr body) (if (null nm) acc (cons nm acc))))))
+
+;; Append each name that stands more than once in `names` to `acc` once, followed by `where`. `seen` counts the names so far.
+(def- xat-describe-dups (names where seen acc)
+  (if (null (pairp names)) acc
+    (let* ((nm (car names)) (k (get-or seen nm 0)))
+      (xat-describe-dups (cdr names) where (put seen nm (fx+ k 1)) (if (fx= k 1) (cons (cat nm where) acc) acc)))))
+
+;; Describe the double definitions of every top-level module form in file order, after those in `acc`.
+(def- xat-forms-dups (forms acc)
+  (if (null (pairp forms)) (reverse acc)
+    (let ((f (car forms)))
+      (xat-forms-dups (cdr forms)
+        (if (and (xat-head-in-p f (list "module")) (pairp (cdr f)))
+          (xat-describe-dups (xat-body-def-names (cddr f) nil) (cat " in module " (str (xat-sym-text (cadr f)))) (map) acc)
+          acc)))))
+
+;; Report every function that one scope of the file `p` defines more than once, or nil. A file that can't be parsed fails.
+(def xat-double-defs (txt p)
+  (let ((r (xa-std-parse-lisp-try txt)))
+    (if (not (eq (at r 0) 'ok)) (cat "Phase 0: cannot parse " p ": " (str (at r 1)))
+      (let ((found (xat-forms-dups (at r 1) (xat-describe-dups (xat-body-def-names (at r 1) nil) " at the top level" (map) nil))))
+        (if (null found) nil
+          (cat "Phase 0: " p " defines a function more than once in one scope, and the compiler keeps only the last: "
+               (string-join found ", ")))))))
+
+;; Folders of `tools/` whose names may equal compiler names, so they stay out of the collision scan.
+(def- xat-tools-apart-dirs () (list "cli" "scripts" "bootstrap" "ci"))
+
 ;; Classify each candidate once. Skip links and special files, but never lose a shard to a failed lstat.
 (def- xat-scan-tool-entries (dir top entries work sib-map fcnt) (!fs-ro !try)
   (if (null entries) (values work sib-map fcnt nil)
     (let* ((e (car entries)) (rest (cdr entries)) (aln (xat-src-name-p e))
            (skip (or (xat-startswith e ".")
-                     (and top (or (equal e "cli") (equal e "scripts") (equal e "bootstrap") (equal e "ci"))))))
+                     (and top (not (null (member e (xat-tools-apart-dirs))))))))
       (if (and skip (not aln)) (xat-scan-tool-entries dir top rest work sib-map fcnt)
         (let* ((p (xat-path-join dir e)) (st (xat-try-lstat p)))
           (if (not (pairp st)) (values work sib-map fcnt (cat "Phase 0: cannot lstat tool entry: " p))
@@ -1832,7 +1881,10 @@
               (cond
                 ((and (fx= kind 16384) (not skip)) (xat-scan-tool-entries dir top rest (cons p work) sib-map fcnt))
                 ((and (fx= kind 32768) aln)
-                 (xat-scan-tool-entries dir top rest work (xat-scan-file-defuns (read-file p) e sib-map) (fx+ fcnt 1)))
+                 (let* ((rr (xa-try (lambda () (read-file p)))) (txt (if (eq (at rr 0) 'ok) (at rr 1) ""))
+                        (dup (if (eq (at rr 0) 'ok) (xat-double-defs txt p) (cat "Phase 0: cannot read " p ": " (str (at rr 1))))))
+                   (if dup (values work sib-map fcnt dup)
+                     (xat-scan-tool-entries dir top rest work (xat-scan-file-defuns txt e sib-map) (fx+ fcnt 1)))))
                 (t (xat-scan-tool-entries dir top rest work sib-map fcnt))))))))))
 
 ;; Scan the checked tools root and its shards, reporting unreadable directories instead of losing coverage.
@@ -1843,6 +1895,83 @@
         (values sib-map fcnt (cat "Phase 0: cannot read " dir " (errno " (str entries) ")"))
         (bind (next m2 c2 err) (xat-scan-tool-entries dir (equal dir tools-dir) entries (cdr work) sib-map fcnt)
           (if err (values m2 c2 err) (xat-scan-tool-subdirs-loop tools-dir next m2 c2)))))))
+
+;; Paths of the folders `names` that exist below `dir`. A folder that lstat can't classify stays in, so that reading it fails.
+(def- xat-present-dirs (dir names acc) (!fs-ro !try)
+  (if (null names) acc
+    (let ((p (xat-path-join dir (car names))))
+      (xat-present-dirs dir (cdr names) (if (null (xat-try-lstat p)) acc (cons p acc))))))
+
+;; Scan all tools files for double definitions. Return the names and file count of those that must not collide with `src/`,
+;; the file count of the folders kept apart, and an error or nil.
+(def xat-scan-tools (tools-dir) (!fs-ro !try)
+  (bind (sib-map fcnt err) (xat-scan-tool-subdirs-loop tools-dir (list tools-dir) (map) 0)
+    (if err (values sib-map fcnt 0 err)
+      (bind (_names acnt aerr) (xat-scan-tool-subdirs-loop "" (xat-present-dirs tools-dir (xat-tools-apart-dirs) nil) (map) 0)
+        (values sib-map fcnt acnt aerr)))))
+
+;; Text cases for the double-definition check: a file and what must stand after the fixed part of its message, or nil.
+(def- xat-double-def-cases ()
+  (list
+    (cons "(module m\n  (def- f () 1)\n  (def g () 2)\n  (def- (f a) () 3))\n" "f in module m")
+    (cons "#!x\n;; f\n(module m\n  (def) (def 5 () 1) (def \"f\" () 1)\n  (def f () 1)\n  (def f () 1))\n" "f in module m")
+    (cons "(def x () 1) (MODULE\n M (DEF\tF () 1)\n(defun f;c\n () (f ff)) (def ff () 1)(defun-local FF () 1))" "f in module m, ff in module m")
+    (cons "(module m (def f () 1) (def f () 2) (def f () 3) (def g () 1)\n (def h () 1) (def g () 1))\n(module n (def h () 1)\n (|DEF| |H| () 1))"
+          "f in module m, g in module m, h in module n")
+    (cons "(module m (def || () 1)\n  (def || () 2))\n" " in module m")
+    (cons "(module m (def f () 1))\n(module n (def f () 1))\n" nil)
+    (cons "(module m\n  (def f () \"\n  (def g () 1)\n  (def g () 1)\n\")\n  (def h () '((def k () 1)\n  (def k () 1))))\n" nil)
+    (cons "'(module m\n  (def f () 1)\n  (def f () 1))\n;; (module m (def f () 1) (def f () 1))\n" nil)
+    (cons "(def f () 1)\n(defun g () 1)\n(def- f () 2)\n(def f () 3)\n(def (g a) () 2)\n" "f at the top level, g at the top level")
+    (cons "(module m (def f () 1) (def f () 2))\n(def g () 1)\n(def g () 2)\n" "g at the top level, f in module m")
+    (cons "(def f () 1)\n(module m (def f () 1) (def g () 1))\n(def g () 1)\n" nil)
+    (cons "(def h () \"\n(def f () 1)\n(def f () 1)\n\")\n'(def g () 1)\n'(def g () 1)\n;; (def h () 1)\n" nil)
+    (cons "(def h ()\n  (def f 1)\n  (def f 1))\n" nil)
+    (cons "(module m\n  (def f () 1)\n  (def f2 () 1)\n  (def- ff () (f f)))\n" nil)))
+
+;; First text of `cases` whose verdict is wrong, or nil.
+(def- xat-double-def-miss (cases)
+  (if (null cases) nil
+    (let* ((c (car cases)) (got (xat-double-defs (car c) "x.aln"))
+           (want (if (cdr c) (cat "Phase 0: x.aln defines a function more than once in one scope, and the compiler keeps only the last: " (cdr c)) nil)))
+      (if (equal got want) (xat-double-def-miss (cdr cases)) (cat "wrong verdict '" (str got) "' for: " (car c))))))
+
+;; True when the scan of `tools` names the file at `rel` while its text can't be parsed or has a double, and accepts and
+;; counts it once the text is clean.
+(def- xat-double-file-ok-p (tools rel n0 a0) (!fs-ro !exec !try)
+  (let* ((p (xat-path-join tools rel)) (two "(def f () 1) (def f () 1)")
+         (scan-text (lambda (txt)
+                      (if (not (fx= (car (sys-exec (list "/bin/sh" "-c" "mkdir -p \"${1%/*}\" && printf %s \"$2\" > \"$1\"" "_" p txt) "")) 0)) nil
+                        (bind (_m n a err) (xat-scan-tools tools) (list err n a)))))
+         (cut (scan-text "(module m (def f () 1)")) (dup (scan-text two)) (ok (scan-text "(def f () 1) (module m (def f () 1) (def g () 1))")))
+    (and cut (xat-startswith (str (car cut)) (cat "Phase 0: cannot parse " p ": "))
+         dup (car dup) (equal (car dup) (xat-double-defs two p))
+         (equal ok (list nil n0 a0)))))
+
+;; First of `places`, `(rel n a)`, where the scan of `tools` misses a file, or nil.
+(def- xat-double-file-miss (tools places) (!fs-ro !exec !try)
+  (cond
+    ((null places) nil)
+    ((xat-double-file-ok-p tools (nth 0 (car places)) (nth 1 (car places)) (nth 2 (car places))) (xat-double-file-miss tools (cdr places)))
+    (t (cat "the tools scan misjudged " (nth 0 (car places))))))
+
+;; True when the scan of `tools` names the file `u.aln` that nobody may read.
+(def- xat-unreadable-named-p (tools) (!fs-ro !exec !try)
+  (let ((p (xat-path-join tools "u.aln")))
+    (and (fx= (car (sys-exec (list "/bin/sh" "-c" "echo > \"$1\" && chmod 000 \"$1\"" "_" p) "")) 0)
+         (bind (_m _n _a err) (xat-scan-tools tools) (xat-startswith (str err) (cat "Phase 0: cannot read " p ": ")))
+         (fx= (car (sys-exec (list "rm" "-f" p) "")) 0))))
+
+;; Self-check of the double-definition check: the text cases, an unreadable file unless `perm-ok` is nil (as for root), then
+;; real files in each kind of folder that the scan reads. A double in a hidden folder stays there and must not be reported.
+(def xat-double-def-selfcheck (td perm-ok) (!fs-ro !exec !try)
+  (cond
+    ((xat-double-def-miss (xat-double-def-cases)))
+    ((not (fx= (car (sys-exec (list "/bin/sh" "-c" "for d in .hid scripts/.hid; do mkdir -p \"$1/double/$d\" && echo '(def f () 1) (def f () 1)' > \"$1/double/$d/h.aln\" || exit 1; done" "_" td) "")) 0))
+     "fixture setup failed")
+    ((and perm-ok (not (xat-unreadable-named-p (xat-path-join td "double")))) "the tools scan does not name an unreadable file")
+    (t (xat-double-file-miss (xat-path-join td "double")
+         (list (list "a.aln" 1 0) (list "sub/b.aln" 2 0) (list "scripts/sub/c.aln" 2 1) (list "ci/d.aln" 2 2) (list "cli/e.aln" 2 3) (list "bootstrap/f.aln" 2 4))))))
 
 ;; Report any compiler `src/` definition name that collides with a `tools/*.aln` definition.
 (def xat-find-collisions-loop (names sib-map acc)

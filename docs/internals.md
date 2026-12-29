@@ -339,7 +339,11 @@ tools/bootstrap/stage0_vm.c  (C11 + libm, one-time)
 - **Stage-0 compliance gate (`alien-test` Phase 0)**: scans every compiler defun and checks that the
   compiler modules concatenate to exactly `build/xa_compiler_all.aln` and that the embedded stdlib matches
   its source (`stdlib==embed`), with zero non-tail direct self-recursion, every definition in the `xa-`
-  namespace, and no name collisions with the tool sources in `tools/`. It also lints the
+  namespace, and no name collisions with the tool sources in `tools/`. No `.aln` or `.als` file below `tools/`,
+  hidden folders aside, may define a function twice at its top level or twice in one module form, because the
+  compiler keeps only the last one without a message. This counts definitions written out with `def`, `def-`,
+  `defun` or `defun-local`, not struct accessors or what a macro call produces, and it doesn't compare files
+  that the Makefile joins into one program. The gate also lints the
   [`tests/regress/`](../tests/regress/) corpus the way Phase 23 prepares it (a valid first-line
   `;; regress:` header with a strict mode list, and a `NAME.expected` per case), so a malformed case fails
   this fast gate instead of only a full corpus run. Finally it holds the compiler's

@@ -2219,69 +2219,85 @@
         (t ab)))))
 
 ;; Live filesystem self-check for fail-closed regress and size-lint recursive walkers (symlink, trailing slash/., FIFO, chmod 000 dir, confirmed empty subdirs, and empty corpus root).
-(def- xat-phase0-walk-selfcheck () (!io !fs-ro !exec !try)
+(def- xat-phase0-walk-checks (td) (!io !fs-ro !exec !try)
+  (let* ((sr (sys-exec (list "/bin/sh" "-c"
+                "set -e; mkdir -p \"$1/ok/sub\" \"$1/ok/.hid\" \"$1/ok/.empty_sub\" \"$1/empty_corp/sub\" \"$1/hsym\" \"$1/symf\" \"$1/fifo\" \"$1/fexp\" \"$1/locked/sub\" \"$1/sl/src/sub\" \"$1/sl/tools\" \"$1/sl/lib\" \"$1/sld/src\" \"$1/sld/tools\" \"$1/sld/lib\" \"$1/slh/src\" \"$1/slh/tools\" \"$1/slh/lib\" \"$1/slok/src/sub\" \"$1/slok/tools\" \"$1/slok/lib/.empty_sub\"; printf ';; regress: modes=o1\\n(def main () 1)\\n' > \"$1/ok/sub/c.aln\"; echo 1 > \"$1/ok/sub/c.expected\"; cp \"$1/ok/sub/c.aln\" \"$1/ok/.hid/h.aln\"; echo 1 > \"$1/ok/.hid/h.expected\"; cp \"$1/ok/sub/c.aln\" \"$1/hsym/a.aln\"; ln -s \"$1/ok/sub\" \"$1/hsym/.linkdir\"; cp \"$1/ok/sub/c.aln\" \"$1/symf/a.aln\"; ln -s \"$1/ok/sub/c.aln\" \"$1/symf/bad.aln\"; cp \"$1/ok/sub/c.aln\" \"$1/fifo/ok.aln\"; mkfifo \"$1/fifo/p.aln\"; cp \"$1/ok/sub/c.aln\" \"$1/fexp/a.aln\"; mkfifo \"$1/fexp/a.expected\"; cp \"$1/ok/sub/c.aln\" \"$1/locked/a.aln\"; cp \"$1/ok/sub/c.expected\" \"$1/locked/a.expected\"; cp \"$1/ok/sub/c.aln\" \"$1/locked/sub/b.aln\"; chmod 000 \"$1/locked/sub\"; ln -s \"$1/ok\" \"$1/symroot\"; printf '(def f () 1)\\n' > \"$1/sl/src/sub/a.aln\"; printf '(def t () 1)\\n' > \"$1/sl/tools/t.aln\"; printf '(def l () 1)\\n' > \"$1/sl/lib/l.aln\"; ln -s \"$1/sl/src/sub/a.aln\" \"$1/sl/src/sub/l.aln\"; printf '(def f () 1)\\n' > \"$1/sld/src/a.aln\"; printf '(def t () 1)\\n' > \"$1/sld/tools/t.aln\"; printf '(def l () 1)\\n' > \"$1/sld/lib/l.aln\"; ln -s \"$1/slok/lib\" \"$1/sld/lib/sub_alias\"; printf '(def f () 1)\\n' > \"$1/slh/src/a.aln\"; printf '(def t () 1)\\n' > \"$1/slh/tools/t.aln\"; printf '(def l () 1)\\n' > \"$1/slh/lib/l.aln\"; ln -s \"$1/slok/lib/l.aln\" \"$1/slh/lib/.hidden_sym\"; printf '(def f () 1)\\n' > \"$1/slok/src/sub/a.aln\"; printf '(def t () 1)\\n' > \"$1/slok/tools/t.aln\"; printf '(def l () 1)\\n' > \"$1/slok/lib/l.aln\"" "_" td) ""))
+         (setup-ok (fx= (car sr) 0))
+         (perm-ok (and setup-ok (not (fx= (car (sys-exec (list "ls" (xat-path-join td "locked/sub")) "")) 0))))
+         (_sk (if (and setup-ok (not perm-ok))
+                (print "[SKIP] phase0 walk-selfcheck chmod 000/0444 checks: permissions not restricted for this user")
+                nil))
+         (ok-r (and setup-ok (bind (fs es) (xat-rg-walk-dir (xat-path-join td "ok") t) (and (equal fs (list ".hid/h.aln" "sub/c.aln")) (null es)))))
+         (emp-e (and setup-ok (not (null (xat-phase0-regress-lint (xat-path-join td "empty_corp"))))))
+         (hsym-e (and setup-ok (bind (_f es) (xat-rg-walk-dir (xat-path-join td "hsym") nil) (not (null es)))))
+         (symf-e (and setup-ok (bind (_f es) (xat-rg-walk-dir (xat-path-join td "symf") nil) (not (null es)))))
+         (fifo-e (and setup-ok (bind (_f es) (xat-rg-walk-dir (xat-path-join td "fifo") nil) (not (null es)))))
+         (fexp-e (and setup-ok (bind (_f es) (xat-rg-walk-dir (xat-path-join td "fexp") nil) (not (null es)))))
+         (symr-e (and setup-ok
+                      (bind (_f es1) (xat-rg-walk-dir (xat-path-join td "symroot") nil) (not (null es1)))
+                      (bind (_f es2) (xat-rg-walk-dir (cat (xat-path-join td "symroot") "/") nil) (not (null es2)))
+                      (bind (_f es3) (xat-rg-walk-dir (cat (xat-path-join td "symroot") "/.") nil) (not (null es3)))))
+         (lock-e (if (not perm-ok) t (bind (_f es) (xat-rg-walk-dir (xat-path-join td "locked") nil) (not (null es)))))
+         (tools (xat-path-join td "fifo"))
+         (links-ok (and setup-ok (fx= (car (sys-exec (list "ln" "-s" "../ok" (xat-path-join tools "alias")) "")) 0)
+                        (bind (defs n err) (xat-scan-tool-subdirs-loop tools (list tools) (map) 0)
+                          (and (null err) (fx= n 1) (has defs "main")))))
+         (tree (xat-path-join td "locked"))
+         (locked (xat-path-join tree "sub"))
+         (locked-ok (and setup-ok (fx= (car (sys-exec (list "chmod" "0444" locked) "")) 0)
+                         (or (not perm-ok)
+                             (bind (_defs _n err) (xat-scan-tool-subdirs-loop tree (list tree) (map) 0)
+                               (equal err (cat "Phase 0: cannot lstat tool entry: " locked "/b.aln"))))))
+         (restored (sys-exec (list "chmod" "700" locked) ""))
+         (sl-e (and setup-ok (bind (_f es) (xat-sl-discover-checked (xat-path-join td "sl")) (not (null es)))))
+         (sld-e (and setup-ok (bind (_f es) (xat-sl-discover-checked (xat-path-join td "sld")) (not (null es)))))
+         (slh-e (and setup-ok (bind (_f es) (xat-sl-discover-checked (xat-path-join td "slh")) (not (null es)))))
+         (sl-ok (and setup-ok (fx= (car (sys-exec (list "cp" (xat-path-join td "slok/tools/t.aln") (xat-path-join td "slok/tools/u.als")) "")) 0)
+                     (bind (fs es) (xat-sl-discover-checked (xat-path-join td "slok"))
+                       (and (null es) (equal fs (list "lib/l.aln" "src/sub/a.aln" "tools/t.aln" "tools/u.als"))))))
+         (et-ok (and setup-ok
+                     (fx= (car (sys-exec (list "/bin/sh" "-c"
+                           "set -e; mkdir -p \"$1/et/src/air/rt/x64_tmpl\"; for s in core num data sys sb par pal; do echo x > \"$1/et/src/xa_air_rt_x64_tmpl_$s.aln\"; done" "_" td) "")) 0)
+                     (eq (xat-sl-tmpl-layout (xat-path-join td "et")) 'flat)))
+         (dd-e (if setup-ok (xat-double-def-selfcheck td perm-ok) nil)))
+    (cond
+      ((not setup-ok) "walk-selfcheck: fixture setup failed")
+      ((not ok-r) "walk-selfcheck: valid nested+hidden+empty-sub regress corpus failed")
+      ((not emp-e) "walk-selfcheck: empty regress corpus root was not rejected")
+      ((not hsym-e) "walk-selfcheck: hidden dir symlink in regress was not rejected")
+      ((not symf-e) "walk-selfcheck: symlinked .aln was not rejected")
+      ((not fifo-e) "walk-selfcheck: FIFO .aln was not rejected")
+      ((not fexp-e) "walk-selfcheck: FIFO .expected was not rejected")
+      ((not symr-e) "walk-selfcheck: symlinked regress root (bare, /, /.) was not rejected")
+      ((not lock-e) "walk-selfcheck: chmod 000 subdir was not rejected")
+      ((not links-ok) "walk-selfcheck: tools scan followed a directory link or misclassified a FIFO")
+      ((not (and locked-ok (fx= (car restored) 0))) "walk-selfcheck: tools scan missed chmod 0444 lstat failure or cleanup failed")
+      (dd-e (cat "walk-selfcheck: double definitions: " dd-e))
+      ((not sl-e) "walk-selfcheck: size-lint walker did not reject symlinked .aln")
+      ((not sld-e) "walk-selfcheck: size-lint walker did not reject directory symlink")
+      ((not slh-e) "walk-selfcheck: size-lint walker did not reject hidden symlink")
+      ((not sl-ok) "walk-selfcheck: size-lint walker failed on clean nested+empty-sub tree")
+      ((not et-ok) "walk-selfcheck: empty src/air/rt/x64_tmpl dir did not preserve flat layout")
+      (t nil))))
+
+;; Run the walk checks in a temporary folder and remove it, also when a check raises. With `raise-p` raise the path of the
+;; folder in place of the checks.
+(def- xat-phase0-walk-run (raise-p) (!io !fs-ro !exec !try)
   (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/xa-p0-walk.XXXXXX") ""))
          (td (if (fx= (car mk) 0) (xat-trim (cadr mk)) "")))
-    (if (equal td "")
-      "walk-selfcheck: mktemp -d failed"
-      (let* ((sr (sys-exec (list "/bin/sh" "-c"
-                    "set -e; mkdir -p \"$1/ok/sub\" \"$1/ok/.hid\" \"$1/ok/.empty_sub\" \"$1/empty_corp/sub\" \"$1/hsym\" \"$1/symf\" \"$1/fifo\" \"$1/fexp\" \"$1/locked/sub\" \"$1/sl/src/sub\" \"$1/sl/tools\" \"$1/sl/lib\" \"$1/sld/src\" \"$1/sld/tools\" \"$1/sld/lib\" \"$1/slh/src\" \"$1/slh/tools\" \"$1/slh/lib\" \"$1/slok/src/sub\" \"$1/slok/tools\" \"$1/slok/lib/.empty_sub\"; printf ';; regress: modes=o1\\n(def main () 1)\\n' > \"$1/ok/sub/c.aln\"; echo 1 > \"$1/ok/sub/c.expected\"; cp \"$1/ok/sub/c.aln\" \"$1/ok/.hid/h.aln\"; echo 1 > \"$1/ok/.hid/h.expected\"; cp \"$1/ok/sub/c.aln\" \"$1/hsym/a.aln\"; ln -s \"$1/ok/sub\" \"$1/hsym/.linkdir\"; cp \"$1/ok/sub/c.aln\" \"$1/symf/a.aln\"; ln -s \"$1/ok/sub/c.aln\" \"$1/symf/bad.aln\"; cp \"$1/ok/sub/c.aln\" \"$1/fifo/ok.aln\"; mkfifo \"$1/fifo/p.aln\"; cp \"$1/ok/sub/c.aln\" \"$1/fexp/a.aln\"; mkfifo \"$1/fexp/a.expected\"; cp \"$1/ok/sub/c.aln\" \"$1/locked/a.aln\"; cp \"$1/ok/sub/c.expected\" \"$1/locked/a.expected\"; cp \"$1/ok/sub/c.aln\" \"$1/locked/sub/b.aln\"; chmod 000 \"$1/locked/sub\"; ln -s \"$1/ok\" \"$1/symroot\"; printf '(def f () 1)\\n' > \"$1/sl/src/sub/a.aln\"; printf '(def t () 1)\\n' > \"$1/sl/tools/t.aln\"; printf '(def l () 1)\\n' > \"$1/sl/lib/l.aln\"; ln -s \"$1/sl/src/sub/a.aln\" \"$1/sl/src/sub/l.aln\"; printf '(def f () 1)\\n' > \"$1/sld/src/a.aln\"; printf '(def t () 1)\\n' > \"$1/sld/tools/t.aln\"; printf '(def l () 1)\\n' > \"$1/sld/lib/l.aln\"; ln -s \"$1/slok/lib\" \"$1/sld/lib/sub_alias\"; printf '(def f () 1)\\n' > \"$1/slh/src/a.aln\"; printf '(def t () 1)\\n' > \"$1/slh/tools/t.aln\"; printf '(def l () 1)\\n' > \"$1/slh/lib/l.aln\"; ln -s \"$1/slok/lib/l.aln\" \"$1/slh/lib/.hidden_sym\"; printf '(def f () 1)\\n' > \"$1/slok/src/sub/a.aln\"; printf '(def t () 1)\\n' > \"$1/slok/tools/t.aln\"; printf '(def l () 1)\\n' > \"$1/slok/lib/l.aln\"" "_" td) ""))
-             (setup-ok (fx= (car sr) 0))
-             (perm-ok (and setup-ok (not (fx= (car (sys-exec (list "ls" (xat-path-join td "locked/sub")) "")) 0))))
-             (_sk (if (and setup-ok (not perm-ok))
-                    (print "[SKIP] phase0 walk-selfcheck chmod 000/0444 checks: permissions not restricted for this user")
-                    nil))
-             (ok-r (and setup-ok (bind (fs es) (xat-rg-walk-dir (xat-path-join td "ok") t) (and (equal fs (list ".hid/h.aln" "sub/c.aln")) (null es)))))
-             (emp-e (and setup-ok (not (null (xat-phase0-regress-lint (xat-path-join td "empty_corp"))))))
-             (hsym-e (and setup-ok (bind (_f es) (xat-rg-walk-dir (xat-path-join td "hsym") nil) (not (null es)))))
-             (symf-e (and setup-ok (bind (_f es) (xat-rg-walk-dir (xat-path-join td "symf") nil) (not (null es)))))
-             (fifo-e (and setup-ok (bind (_f es) (xat-rg-walk-dir (xat-path-join td "fifo") nil) (not (null es)))))
-             (fexp-e (and setup-ok (bind (_f es) (xat-rg-walk-dir (xat-path-join td "fexp") nil) (not (null es)))))
-             (symr-e (and setup-ok
-                          (bind (_f es1) (xat-rg-walk-dir (xat-path-join td "symroot") nil) (not (null es1)))
-                          (bind (_f es2) (xat-rg-walk-dir (cat (xat-path-join td "symroot") "/") nil) (not (null es2)))
-                          (bind (_f es3) (xat-rg-walk-dir (cat (xat-path-join td "symroot") "/.") nil) (not (null es3)))))
-             (lock-e (if (not perm-ok) t (bind (_f es) (xat-rg-walk-dir (xat-path-join td "locked") nil) (not (null es)))))
-             (tools (xat-path-join td "fifo"))
-             (links-ok (and setup-ok (fx= (car (sys-exec (list "ln" "-s" "../ok" (xat-path-join tools "alias")) "")) 0)
-                            (bind (defs n err) (xat-scan-tool-subdirs-loop tools (list tools) (map) 0)
-                              (and (null err) (fx= n 1) (has defs "main")))))
-             (tree (xat-path-join td "locked"))
-             (locked (xat-path-join tree "sub"))
-             (locked-ok (and setup-ok (fx= (car (sys-exec (list "chmod" "0444" locked) "")) 0)
-                             (or (not perm-ok)
-                                 (bind (_defs _n err) (xat-scan-tool-subdirs-loop tree (list tree) (map) 0)
-                                   (equal err (cat "Phase 0: cannot lstat tool entry: " locked "/b.aln"))))))
-             (restored (sys-exec (list "chmod" "700" locked) ""))
-             (sl-e (and setup-ok (bind (_f es) (xat-sl-discover-checked (xat-path-join td "sl")) (not (null es)))))
-             (sld-e (and setup-ok (bind (_f es) (xat-sl-discover-checked (xat-path-join td "sld")) (not (null es)))))
-             (slh-e (and setup-ok (bind (_f es) (xat-sl-discover-checked (xat-path-join td "slh")) (not (null es)))))
-             (sl-ok (and setup-ok (fx= (car (sys-exec (list "cp" (xat-path-join td "slok/tools/t.aln") (xat-path-join td "slok/tools/u.als")) "")) 0)
-                         (bind (fs es) (xat-sl-discover-checked (xat-path-join td "slok"))
-                           (and (null es) (equal fs (list "lib/l.aln" "src/sub/a.aln" "tools/t.aln" "tools/u.als"))))))
-             (et-ok (and setup-ok
-                         (fx= (car (sys-exec (list "/bin/sh" "-c"
-                               "set -e; mkdir -p \"$1/et/src/air/rt/x64_tmpl\"; for s in core num data sys sb par pal; do echo x > \"$1/et/src/xa_air_rt_x64_tmpl_$s.aln\"; done" "_" td) "")) 0)
-                         (eq (xat-sl-tmpl-layout (xat-path-join td "et")) 'flat)))
+    (if (equal td "") "walk-selfcheck: mktemp -d failed"
+      (let* ((r (xa-try (lambda () (if raise-p (error td) (xat-phase0-walk-checks td)))))
              (_cl (sys-exec (list "/bin/sh" "-c" "chmod -R u+rwx \"$1\" 2>/dev/null; rm -rf \"$1\"" "_" td) "")))
-        (cond
-          ((not setup-ok) "walk-selfcheck: fixture setup failed")
-          ((not ok-r) "walk-selfcheck: valid nested+hidden+empty-sub regress corpus failed")
-          ((not emp-e) "walk-selfcheck: empty regress corpus root was not rejected")
-          ((not hsym-e) "walk-selfcheck: hidden dir symlink in regress was not rejected")
-          ((not symf-e) "walk-selfcheck: symlinked .aln was not rejected")
-          ((not fifo-e) "walk-selfcheck: FIFO .aln was not rejected")
-          ((not fexp-e) "walk-selfcheck: FIFO .expected was not rejected")
-          ((not symr-e) "walk-selfcheck: symlinked regress root (bare, /, /.) was not rejected")
-          ((not lock-e) "walk-selfcheck: chmod 000 subdir was not rejected")
-          ((not links-ok) "walk-selfcheck: tools scan followed a directory link or misclassified a FIFO")
-          ((not (and locked-ok (fx= (car restored) 0))) "walk-selfcheck: tools scan missed chmod 0444 lstat failure or cleanup failed")
-          ((not sl-e) "walk-selfcheck: size-lint walker did not reject symlinked .aln")
-          ((not sld-e) "walk-selfcheck: size-lint walker did not reject directory symlink")
-          ((not slh-e) "walk-selfcheck: size-lint walker did not reject hidden symlink")
-          ((not sl-ok) "walk-selfcheck: size-lint walker failed on clean nested+empty-sub tree")
-          ((not et-ok) "walk-selfcheck: empty src/air/rt/x64_tmpl dir did not preserve flat layout")
-          (t nil))))))
+        (if (eq (at r 0) 'ok) (at r 1) (error (at r 1)))))))
+
+;; Run the walk self-check after a run that raises, which must pass its error on and leave no folder behind.
+(def- xat-phase0-walk-selfcheck () (!io !fs-ro !exec !try)
+  (let* ((r (xa-try (lambda () (xat-phase0-walk-run t)))) (td (str (at r 1))))
+    (cond
+      ((eq (at r 0) 'ok) (or (at r 1) "walk-selfcheck: an error in a check got lost"))
+      ((not (xat-startswith td "/tmp/xa-p0-walk.")) (cat "walk-selfcheck: wrong error from a check that raises: " td))
+      ((xat-stat-exists td) (cat "walk-selfcheck: a check that raises leaves its folder behind: " td))
+      (t (xat-phase0-walk-run nil)))))
 
 ;; Run Phase 0's pure in-memory static auditor self-checks (Windows paths, phase selection, Wave 1+2, T7, T9A/B/C, T11, size-lint), returning the first error or nil.
 (def- xat-phase0-auditor-selfchecks ()
@@ -2373,8 +2389,8 @@
                ((not (xat-lstat-dir-p tools-dir))
                 (cat "Phase 0: missing, symlink, or non-directory tools root: " tools-dir))
                (t
-                (bind (sib-map fcnt scan-err)
-                  (xat-scan-tool-subdirs-loop tools-dir (list tools-dir) (map) 0)
+                (bind (sib-map fcnt acnt scan-err)
+                  (xat-scan-tools tools-dir)
                   (if scan-err scan-err
                     (let* ((dups (xat-find-collisions-loop names sib-map nil))
                            (sc-err (if dups nil (xat-phase0-auditor-selfchecks)))
@@ -2427,6 +2443,8 @@
                         ((fx< fcnt 8)
                          (cat "Phase 0 tools scan found only " (str fcnt)
                               " tools/*.aln files (expected >= 8) in " tools-dir))
+                        ((and (fx= acnt 0) (xat-stat-exists (xat-path-join root "tools/size_ratchet.sexp")))
+                         (cat "Phase 0 tools scan found no .aln file in the script folders of " tools-dir))
                         (t
                          (progn
                            (print (cat "  [PASS] Phase 0 (" (str ms) " ms): "
@@ -2435,7 +2453,7 @@
                                                  (str (xat-list-len (xat-compiler-modules)))
                                                  "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across "
                                                  (str (len sib-map)) " tool defuns ("
-                                                 (str fcnt) " tools/**/*.aln files), tests/regress headers OK, "
+                                                 (str fcnt) " tools/**/*.aln files), 0 written-out double definitions at the top level or in a module (" (str (fx+ fcnt acnt)) " .aln/.als files, with or without a module form), tests/regress headers OK, "
                                                  (if (fx< ip 0) "init prefix skipped (unsupported host), "
                                                    (cat "init prefix " (str ip) " B <= " (str (xat-phase0-init-prefix-budget)) " B, "))
                                                  (if (xat-stat-exists (xat-path-join root "tools/size_ratchet.sexp"))
