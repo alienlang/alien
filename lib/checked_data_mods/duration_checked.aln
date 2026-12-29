@@ -1,0 +1,742 @@
+;;; Zero-GC pure ISO 8601 and Go/Prometheus human duration validator/parser plus
+;;; canonical ISO 8601 emitter (`--caps none --strict-types --fail-on-opt-fallback`,
+;;; ZERO imports, overflow-free unboxed i64 arithmetic, Wasm32 `--wasm-no-tail-call`
+;;; safe via direct self-tail-recursion only).
+;;;
+;;; Two strict grammars share one reusable 12-slot `!i64-vec` meta buffer and one
+;;; error taxonomy. Error codes (`0` ok, `-1..-6` first failure wins, left to right):
+;;; -1=bad args (bounds, meta length, unknown flag bits), -2=empty or missing value
+;;; (empty input, bare P, bare PT, bare sign), -3=grammar violation (bad or
+;;; out-of-order designator, duplicate designator, weeks mixed, sign without
+;;; duration-flag-allow-signed, whitespace, NUL, unknown or missing human unit, trailing
+;;; bytes), -4=calendar Y/M without duration-flag-allow-calendar-ym (no exact nanos value),
+;;; -5=i64 nanosecond overflow (digit group value or total magnitude exceeds
+;;; INT64_MAX), -6=fraction error (empty or >9 fraction digits, comma without
+;;; duration-flag-allow-comma-frac, fraction on a non-seconds designator in ISO).
+;;; Reported offsets are absolute byte offsets (`end` on success, `-1` for -1).
+;;;
+;;; Meta buffer (12 slots, single reusable `!i64-vec`): [0]=signed total nanoseconds
+;;; of the exact clock component ONLY (see CALENDAR below; 0 on error), [1]=sign
+;;; (+1/-1; `-1` is the cleared marker on error), [2]=years, [3]=months,
+;;; [4]=days, [5]=hours, [6]=minutes, [7]=seconds, [8]=subsecond nanos
+;;; (0..999999999), [9]=format kind (0 ISO, 1 HUMAN), [10]=error code (0 ok,
+;;; negative else), [11]=offset (absolute; `end` on ok, `-1` for -1). Every
+;;; call rewrites all 12 slots; a parse error resets the value slots
+;;; (mid-refusal reset) and a short meta (< 12 slots) is cleared to `-1`. Bad
+;;; caller bounds fail closed with -1 in slots [10..11]; the input buffer is
+;;; never mutated.
+;;;
+;;; CALENDAR (why slot [0] alone is never the whole story): ISO years and date
+;;; months have no fixed nanosecond length, so they are recorded exactly in
+;;; slots [2]/[3] and contribute zero to slot [0]. Slot [0] is the signed exact
+;;; total only when no calendar component is present. Check status with
+;;; `duration-meta-has-calendar?` (true iff `duration-meta-rc` is 0 and an ISO
+;;; result has years or months `> 0`) and `duration-meta-exact-ns?` (true iff
+;;; rc is 0 and there is no calendar component, so slot [0] is the exact total;
+;;; human results always qualify). Never read slot [0] as a duration unless
+;;; `duration-meta-exact-ns?` holds:
+;;; - Pure calendar (`"P1Y"`, `"P2M"` with duration-flag-allow-calendar-ym): rc 0,
+;;;   slot [0] 0, slot [2]/[3] the counts, `has-calendar?` true, `exact-ns?`
+;;;   false. Slot [0] 0 here does NOT mean `PT0S`; `PT0S` has slot [0] 0 with
+;;;   `has-calendar?` false and `exact-ns?` true.
+;;; - Mixed (`"P1Y2D"`, `"P1Y2M3DT4H5M6.7S"`): rc 0, slot [0] the exact clock
+;;;   nanos (e.g. 2 days for `"P1Y2D"`), slots [2]/[3] the calendar counts,
+;;;   `has-calendar?` true, `exact-ns?` false. The year/month part lives only
+;;;   in slots [2]/[3]; a caller that needs an exact duration must reject this
+;;;   shape with `has-calendar?`/`exact-ns?` instead of using slot [0] alone.
+;;; - Exact (`"P2D"`, `"PT1S"`, any human success): rc 0, slot [0] the exact
+;;;   signed total, `has-calendar?` false, `exact-ns?` true.
+;;;
+;;; ISO grammar: `[+-]?P(?:(\d+)W|(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:[.,]\d{1,9})?)S)?)?)`
+;;; with strict designator order, weeks-alone (against duration-flag-allow-weeks), exact
+;;; years/months/days/hours/minutes/seconds/nanos in meta slots when
+;;; duration-flag-allow-calendar-ym is set (years/months carry no nanos value; days are
+;;; exact 86,400s). Human grammar:
+;;; `[+-]?(?:0|(?:(\d+(?:\.\d{1,9})?)(ns|us|micro-s|ms|s|m|h|d|w))+)` with `micro` the
+;;; UTF-8 bytes `0xC2 0xB5` (only under duration-flag-allow-micro), any group order, and
+;;; duplicate units only rejected under duration-flag-human-strict. Sub-nanosecond
+;;; fractions (ns/us/ms) truncate toward zero in the group contribution.
+;;; Slot normalization differs by grammar: human slots 4..8 are normalized from
+;;; the total (`90m` parses to 0 days, 1 hour, 30 minutes, 0 seconds), while
+;;; ISO slots 4..8 are as-written (`PT90M` records 0 days, 0 hours, 90 minutes,
+;;; 0 seconds, and `P2W` records 14 days). A caller that needs as-written ISO
+;;; components reads slots 4..8 directly; a caller that needs normalized
+;;; components must decompose the ISO total itself.
+;;; Human differences from Go time.ParseDuration: this parser requires a digit before
+;;; and after `.` (Go accepts `.5s` and `1.s`; this codec rejects both as -3/-6),
+;;; accepts only U+00B5 MICRO SIGN (C2 B5) for micro (Go also accepts U+03BC GREEK
+;;; SMALL LETTER MU, CE BC; this codec rejects U+03BC), and adds day/week units d/w
+;;; which Go does not have (Go has only ns/us/ms/s/m/h). Go takes any group order
+;;; and fractions, unlike the stricter Prometheus order. Human differences from
+;;; Prometheus model duration: this parser allows any group order and fractions to 9
+;;; digits (Prometheus requires strictly descending y/w/d/h/m/s/ms order with no
+;;; fractions) and has no year unit y (Prometheus allows and requires y first when
+;;; present).
+;;; Range: Go time.Duration is a signed 64-bit nanosecond count reaching about
+;;; 292 years and accepts more than 9 fraction digits; Prometheus reaches about
+;;; 292 years as well but has no ns/us units and no sign. This
+;;; codec caps magnitudes at INT64_MAX = 2^60 - 1 nanoseconds (about 36.5 years)
+;;; because Alien i64 is a 61-bit fixnum, and rejects more than 9 fraction digits
+;;; with -6. For allocating `Duration` records alongside dates,
+;;; use lib/time_mods/datetime.aln (duration-parse/duration-format, which build
+;;; a Duration with days/secs/nanos and do not accept weeks, years, or months).
+;;; Use this module when a zero-allocation windowed [start, end) parse with
+;;; week, strict, and calendar-flag control is needed.
+;;;
+;;; Alien i64 is a 61-bit fixnum: INT64_MAX = 1152921504606846975 (2^60-1) and
+;;; INT64_MIN = -1152921504606846976 (-2^60). Parsers cap the magnitude at
+;;; INT64_MAX; INT64_MIN is emit-only. All bounded index/value arithmetic uses
+;;; fixnum operators (`fx+`, `fx-`, `fx*`, `fx/`, `fxmod`, `fx<`, `fx<=`,
+;;; `fx>`, `fx>=`, `fx=`, `fxand`) rather than promoting general `+`, `-`, `*`,
+;;; `/`, `mod`, `<`, `<=`, `>`, `>=`, `=` in the hot paths. Every `fx*` and
+;;; `fx+` keeps its explicit overflow guard first (`checked-mul` divides before
+;;; multiplying, `checked-add` subtracts from INT64_MAX first, and emit
+;;; decompositions are bounded by construction), so no `fx*` ever wraps; every
+;;; `fx-` on a buffer span runs only after its bounds check. The canonical
+;;; emitter `duration-emit-iso-into` writes minimal `PT0S` /
+;;; `[-]P[nD]T[nH][nM][n[.fff]S]` with trailing fractional zeros stripped, uses
+;;; `fx/` and `fxmod` (floor semantics, verified identical to `/` and `mod`
+;;; including negatives and INT64_MIN) only for decomposition so INT64_MIN
+;;; needs no negation, and leaves `out` untouched on any violation.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module duration_checked
+  (export duration-meta-new duration-meta-rc duration-meta-has-calendar?
+          duration-meta-exact-ns? duration-err-msg
+          duration-iso-validate-into duration-iso-validate duration-iso-valid?
+          duration-human-validate-into duration-human-validate duration-human-valid?
+          duration-iso-wire-size duration-emit-iso-into
+          duration-flag-allow-signed duration-flag-allow-weeks
+          duration-flag-allow-calendar-ym duration-flag-allow-comma-frac
+          duration-flag-allow-micro duration-flag-human-strict)
+
+  ;; ============================================================================
+  ;; 1. Flags and bounds/buffer helpers
+  ;; ============================================================================
+
+  ;; Flag: allow a leading `+`/`-` sign in either grammar.
+  (def duration-flag-allow-signed () -> i64 1)
+
+  ;; Flag: allow ISO weeks `P<n>W` (alone, never mixed with other designators).
+  (def duration-flag-allow-weeks () -> i64 2)
+
+  ;; Flag: allow ISO calendar years `Y` and date months `M` (recorded exactly in
+  ;; meta slots, contributing zero nanoseconds to slot [0]; see CALENDAR above).
+  (def duration-flag-allow-calendar-ym () -> i64 4)
+
+  ;; Flag: accept ISO fractional separator `,` (default separator is `.`).
+  (def duration-flag-allow-comma-frac () -> i64 8)
+
+  ;; Flag: accept the UTF-8 micro sign in the human unit `micro-s` (`0xC2 0xB5`).
+  (def duration-flag-allow-micro () -> i64 16)
+
+  ;; Flag: reject duplicate human units (default allows and sums duplicates).
+  (def duration-flag-human-strict () -> i64 32)
+
+  ;; True iff bit `bit` is set in `flags` (single-bit probe via fxand).
+  (def- flag-bit? ((flags i64) (bit i64)) -> bool
+    (fx= (fxand flags bit) bit))
+
+  ;; True iff `[pos .. end)` is a valid subrange of a buffer of length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (fx>= n 0) (fx>= pos 0) (fx<= pos end) (fx<= end n)))
+
+  ;; Overflow-free bounded span check: `0 <= pos <= blen` and `0 <= n <= blen - pos`.
+  (def- check-span ((blen i64) (pos i64) (n i64)) -> bool
+    (and (fx>= blen 0) (fx>= pos 0) (fx<= pos blen) (fx>= n 0) (fx<= n (fx- blen pos))))
+
+  ;; Safe byte read returning `0` when `i` is out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe byte write leaving `out` unchanged if `wp` or `b` is out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255)) (u8-vec-set out wp b) out))
+
+  ;; Identity cast changing `a` to `b` without runtime effect (for narrowing a
+  ;; range-checked u64 value to i64); the dead `(eq 0 1)` branch keeps the type
+  ;; checker from seeing a direct `a` to `b` return while staying pure.
+  (def- (cast a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
+
+  ;; Safe metadata slot write leaving `m` unchanged when `i` is out of bounds.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; ============================================================================
+  ;; 2. Reusable 12-slot metadata helpers
+  ;; ============================================================================
+
+  ;; Allocate a fresh 12-slot metadata vector initialized to `-1`.
+  (def duration-meta-new () -> !i64-vec
+    (i64-vec-make 12 -1))
+
+  ;; Return `0` when `meta` holds a valid result (`len >= 12` and `meta[10] >= 0`), else negative error code.
+  ;; Slot 10 is read raw and range-checked with unboxed u64 arithmetic (bias by
+  ;; 2^60, compare <= 2^61-1, then u64->i64) before any fx compare, so polluted
+  ;; INT64_MAX/INT64_MIN/2^60 lanes fail closed with -1 and allocate 0 B.
+  (def duration-meta-rc ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 12)
+      -1
+      (let ((raw (i64-vec-ref meta 10)))
+        (if (not (u64<= (u64+ (u64 raw) 1152921504606846976) 2305843009213693951))
+          -1
+          (let ((v (cast (u64->i64 (u64 raw)))))
+            (if (fx>= v 0) 0 v))))))
+
+  ;; True iff `meta` holds a successful ISO result with calendar years or months (`> 0`
+  ;; in slots [2] or [3]). Slots 9/2/3 are each range-checked with unboxed u64
+  ;; arithmetic (bias by 2^60, u64<=, u64->i64) before any fx compare, so
+  ;; polluted INT64_MAX/INT64_MIN/2^60 lanes return nil and allocate 0 B.
+  (def duration-meta-has-calendar? ((meta &i64-vec)) -> bool
+    (if (not (fx= (duration-meta-rc meta) 0)) nil
+      (let* ((raw9 (i64-vec-ref meta 9))
+             (raw2 (i64-vec-ref meta 2))
+             (raw3 (i64-vec-ref meta 3))
+             (ok (and (u64<= (u64+ (u64 raw9) 1152921504606846976) 2305843009213693951)
+                      (u64<= (u64+ (u64 raw2) 1152921504606846976) 2305843009213693951)
+                      (u64<= (u64+ (u64 raw3) 1152921504606846976) 2305843009213693951))))
+        (if (not ok) nil
+          (and (fx= (cast (u64->i64 (u64 raw9))) 0)
+               (or (fx> (cast (u64->i64 (u64 raw2))) 0) (fx> (cast (u64->i64 (u64 raw3))) 0)))))))
+
+  ;; True iff `meta` holds a successful result whose slot [0] is the exact total
+  ;; nanosecond duration: success with no calendar component (human results always
+  ;; qualify; an ISO success qualifies exactly when `duration-meta-has-calendar?`
+  ;; is false). Slots 9/2/3 are range-checked with unboxed u64 arithmetic (bias
+  ;; by 2^60, u64<=, u64->i64) before the calendar test, so polluted lanes
+  ;; return nil and allocate 0 B. Callers must check this before treating
+  ;; slot [0] as a duration.
+  (def duration-meta-exact-ns? ((meta &i64-vec)) -> bool
+    (if (not (fx= (duration-meta-rc meta) 0)) nil
+      (let* ((raw9 (i64-vec-ref meta 9))
+             (raw2 (i64-vec-ref meta 2))
+             (raw3 (i64-vec-ref meta 3))
+             (ok (and (u64<= (u64+ (u64 raw9) 1152921504606846976) 2305843009213693951)
+                      (u64<= (u64+ (u64 raw2) 1152921504606846976) 2305843009213693951)
+                      (u64<= (u64+ (u64 raw3) 1152921504606846976) 2305843009213693951))))
+        (if (not ok) nil
+          (let ((kind (cast (u64->i64 (u64 raw9))))
+                (yrs (cast (u64->i64 (u64 raw2))))
+                (mos (cast (u64->i64 (u64 raw3)))))
+            (if (fx= kind 0) (not (or (fx> yrs 0) (fx> mos 0))) t))))))
+
+  ;; Clear slots `i..i+rem` of an undersized metadata vector to `-1`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond ((fx<= rem 0) meta) ((fx>= i (i64-vec-len meta)) meta)
+          (t (clear-short-meta-loop (put-i64 meta i -1) (fx+ i 1) (fx- rem 1)))))
+
+  ;; Clear every slot of an undersized (`< 12`-slot) metadata vector to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta))) (if (fx<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; Overwrite all 12 slots of `meta` (or clear every slot to `-1` when `len < 12`).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64) (s10 i64) (s11 i64)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 12) (clear-short-meta meta)
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+        5 s5) 6 s6) 7 s7) 8 s8) 9 s9) 10 s10) 11 s11)))
+
+  ;; Record error code `err` at absolute offset `off` with `kind`, resetting value slots
+  ;; to the cleared state (total 0, sign marker -1, components 0).
+  (def- meta-fail-at ((meta !i64-vec) (kind i64) (err i64) (off i64)) -> !i64-vec
+    (meta-write meta 0 -1 0 0 0 0 0 0 0 kind err off))
+
+  ;; ============================================================================
+  ;; 3. Overflow-free unboxed i64 arithmetic (both operands always >= 0)
+  ;; ============================================================================
+
+  ;; Checked product of non-negative `a` and `b`, or `-1` when it would exceed
+  ;; INT64_MAX (guarded by unsigned division, never by trapping overflow).
+  (def- checked-mul ((a i64) (b i64)) -> i64
+    (requires (and (fx>= a 0) (fx>= b 0)))
+    (cond ((or (fx= a 0) (fx= b 0)) 0)
+          ((fx> a (fx/ 1152921504606846975 b)) -1)
+          (t (fx* a b))))
+
+  ;; Checked sum of non-negative `a` and `b`, or `-1` when it would exceed INT64_MAX.
+  (def- checked-add ((a i64) (b i64)) -> i64
+    (requires (and (fx>= a 0) (fx>= b 0)))
+    (if (fx> a (fx- 1152921504606846975 b)) -1 (fx+ a b)))
+
+  ;; Checked total magnitude of days+hours+minutes+seconds+subsec nanos
+  ;; (all components >= 0), or `-1` on overflow.
+  (def- total-clock ((dys i64) (hrs i64) (min i64) (sec i64) (sub i64)) -> i64
+    (let* ((a (checked-mul dys 86400000000000))
+           (b (if (fx< a 0) -1 (checked-mul hrs 3600000000000)))
+           (s1 (if (fx< b 0) -1 (checked-add a b)))
+           (c (if (fx< s1 0) -1 (checked-mul min 60000000000)))
+           (s2 (if (fx< c 0) -1 (checked-add s1 c)))
+           (d (if (fx< s2 0) -1 (checked-mul sec 1000000000)))
+           (s3 (if (fx< d 0) -1 (checked-add s2 d)))
+           (s4 (if (fx< s3 0) -1 (checked-add s3 sub))))
+      s4))
+
+  ;; True when byte `b` is an ASCII digit.
+  (def- is-digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Index of the first non-digit byte in `buf[i..end)`, or `end` when all digits (fuel is `end - i`).
+  (def- digit-run ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond ((fx>= i end) i)
+          ((fx<= rem 0) i)
+          ((is-digit? (get-u8 buf i)) (digit-run buf (fx+ i 1) end (fx- rem 1)))
+          (t i)))
+
+  ;; Tail loop for `digits-val`: value of digits `buf[i..j)` accumulated in `acc`, or `-1` on overflow.
+  (def- digits-val-loop ((buf &u8-vec) (i i64) (j i64) (acc i64) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond ((fx>= i j) acc)
+          ((fx<= rem 0) -1)
+          (t
+           (let* ((v1 (checked-mul acc 10))
+                  (v2 (if (fx< v1 0) -1 (checked-add v1 (fx- (get-u8 buf i) 48)))))
+             (if (fx< v2 0) -1 (digits-val-loop buf (fx+ i 1) j v2 (fx- rem 1)))))))
+
+  ;; Numeric value of the digit span `buf[i..j)` (`j > i`, all digits), or `-1` when it exceeds INT64_MAX.
+  (def- digits-val ((buf &u8-vec) (i i64) (j i64) (rem i64)) -> i64
+    (digits-val-loop buf i j 0 rem))
+
+  ;; 10^k for k in 0..9, else 1.
+  (def- pow10 ((k i64)) -> i64
+    (case k (0 1) (1 10) (2 100) (3 1000) (4 10000) (5 100000) (6 1000000)
+          (7 10000000) (8 100000000) (9 1000000000) (else 1)))
+
+  ;; True when `flags` uses only the four ISO bits (argument is exactly in 0..15).
+  (def- iso-flags-ok? ((flags i64)) -> bool
+    (and (fx>= flags 0) (fx<= flags 15)))
+
+  ;; True when `flags` uses only the human bits (ALLOW_SIGNED=1, ALLOW_MICRO=16, HUMAN_STRICT=32).
+  (def- human-flags-ok? ((flags i64)) -> bool
+    (and (fx>= flags 0) (fx= (fxand flags 49) flags)))
+
+  ;; ============================================================================
+  ;; 4. Strict ISO 8601 duration parser (designator ordinals 0..5)
+  ;; ============================================================================
+
+  ;; Terminal helper for weeks-only form: `v` weeks with designator at `j`; `pos` is
+  ;; the digit start. Overflow (weeks magnitude) is checked at number finish before
+  ;; the trailing-bytes check, so overflowing weeks followed by any error returns
+  ;; -5 at `pos` (first failure wins). This helper never calls back to the loop.
+  (def- iso-weeks ((buf &u8-vec) (pos i64) (j i64) (end i64) (v i64) (sgn i64)
+                   (flags i64) (meta !i64-vec) (lastOrd i64) (seenT i64)) -> !i64-vec
+    (cond
+      ((fx= seenT 1) (meta-fail-at meta 0 -3 j))
+      ((not (flag-bit? flags 2)) (meta-fail-at meta 0 -3 j))
+      ((fx>= lastOrd 0) (meta-fail-at meta 0 -3 j))
+      (t
+       (let* ((d7 (checked-mul v 7))
+              (mag (if (fx< d7 0) -1 (checked-mul d7 86400000000000))))
+         (cond
+           ((fx< mag 0) (meta-fail-at meta 0 -5 pos))
+           ((not (fx= (fx+ j 1) end)) (meta-fail-at meta 0 -3 (fx+ j 1)))
+           (t (meta-write meta (fx* sgn mag) sgn 0 0 d7 0 0 0 0 0 0 end)))))))
+
+  ;; All designator dispatch is inlined in iso-loop below, so iso-loop is the sole
+  ;; self-tail-recursive entry with zero mutual recursion.
+
+  ;; Single self-tail-recursive ISO loop over `buf[pos..end)`; `meta` is rewritten only at
+  ;; exit (success via meta-write, failure via meta-fail-at). Fuel is `end - start + 4`.
+  ;; This is the ONLY recursive entry for ISO parsing: digit scan, fraction scan,
+  ;; designator dispatch, and incremental overflow checks all happen in this same
+  ;; frame and tail-call this same function, with zero mutual recursion. Fraction
+  ;; digits are scanned only when a separator is present (no double scan of whole
+  ;; numbers), avoiding redundant scanning on multi-group inputs. Day/hour/minute/second
+  ;; magnitude is checked at number finish (`total-clock` on cumulative components)
+  ;; so `P13344DT1X` returns -5 at the day digits, not -3 at `X` (first failure wins).
+  (def- iso-loop ((buf &u8-vec) (pos i64) (end i64) (sgn i64) (flags i64) (meta !i64-vec)
+                  (lastOrd i64) (yrs i64) (mos i64) (dys i64) (hrs i64) (min i64) (sec i64)
+                  (sub i64) (seenT i64) (tPos i64) (timeSeen i64) (rem i64)) -> !i64-vec
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos end)
+       (cond
+         ((fx= lastOrd -1) (meta-fail-at meta 0 -2 end))
+         ((and (fx= seenT 1) (fx= timeSeen 0)) (meta-fail-at meta 0 -3 tPos))
+         (t
+          (let ((mag (total-clock dys hrs min sec sub)))
+            (if (fx< mag 0) (meta-fail-at meta 0 -5 end)
+              (meta-write meta (fx* sgn mag) sgn yrs mos dys hrs min sec sub 0 0 end))))))
+      ((fx<= rem 0) (meta-fail-at meta 0 -1 -1))
+      (t
+       (let ((b (get-u8 buf pos)))
+         (cond
+           ((and (fx= b 84) (fx= seenT 1)) (meta-fail-at meta 0 -3 pos))
+           ((fx= b 84) (iso-loop buf (fx+ pos 1) end sgn flags meta lastOrd yrs mos dys hrs min sec sub 1 pos timeSeen (fx- rem 1)))
+           ((not (is-digit? b)) (meta-fail-at meta 0 -3 pos))
+           (t
+            (let* ((j (digit-run buf pos end (fx- end pos)))
+                   (v (digits-val buf pos j (fx- j pos)))
+                   (sep (if (fx< j end) (get-u8 buf j) 0))
+                   (fracF (if (or (fx= sep 46) (fx= sep 44)) 1 0))
+                   ;; Scan fraction digits ONLY when a separator is present; otherwise
+                   ;; scanning at `j + 1` would scan the whole next number a second time
+                   ;; (and at `end` would pass a negative `rem`). Gating on fracF avoids
+                   ;; the double scan.
+                   (j1 (fx+ j 1))
+                   (k1 (if (fx= fracF 1) (digit-run buf j1 end (fx- end j1)) j))
+                   (nd (if (fx= fracF 1) (fx- k1 j1) 0))
+                   (fv (if (fx= fracF 1) (digits-val buf j1 k1 (fx- k1 j1)) 0))
+                   (j2 (if (fx= fracF 1) k1 j))
+                   (sub (if (fx= fracF 1) (fx* fv (pow10 (fx- 9 nd))) 0)))
+              (cond
+                ((fx< v 0) (meta-fail-at meta 0 -5 pos))
+                ((and (fx= sep 44) (not (flag-bit? flags 8))) (meta-fail-at meta 0 -6 j))
+                ((and (fx= fracF 1) (fx= nd 0)) (meta-fail-at meta 0 -6 (fx+ j 1)))
+                ((and (fx= fracF 1) (fx> nd 9)) (meta-fail-at meta 0 -6 (fx+ (fx+ j 1) 9)))
+                ((fx>= j2 end) (meta-fail-at meta 0 -3 end))
+                (t
+                 (let ((d (get-u8 buf j2)))
+                   (cond
+                     ((and (fx= fracF 1) (not (fx= d 83))) (meta-fail-at meta 0 -6 j))
+                     ((fx= d 87) (iso-weeks buf pos j2 end v sgn flags meta lastOrd seenT))
+                     ((fx= d 89)
+                      (cond
+                        ((fx= seenT 1) (meta-fail-at meta 0 -3 j2))
+                        ((not (flag-bit? flags 4)) (meta-fail-at meta 0 -4 j2))
+                        ((fx>= lastOrd 0) (meta-fail-at meta 0 -3 j2))
+                        (t (let ((mag (total-clock dys hrs min sec sub)))
+                             (if (fx< mag 0) (meta-fail-at meta 0 -5 pos)
+                               (iso-loop buf (fx+ j2 1) end sgn flags meta 0 v mos dys hrs min sec sub seenT tPos timeSeen (fx- rem 1)))))))
+                     ((fx= d 77)
+                      (cond
+                        ((fx= seenT 0)
+                         (cond
+                           ((not (flag-bit? flags 4)) (meta-fail-at meta 0 -4 j2))
+                           ((fx>= lastOrd 1) (meta-fail-at meta 0 -3 j2))
+                           (t (iso-loop buf (fx+ j2 1) end sgn flags meta 1 yrs v dys hrs min sec sub seenT tPos timeSeen (fx- rem 1)))))
+                        ((fx>= lastOrd 4) (meta-fail-at meta 0 -3 j2))
+                        (t (let ((mag (total-clock dys hrs v sec sub)))
+                             (if (fx< mag 0) (meta-fail-at meta 0 -5 pos)
+                               (iso-loop buf (fx+ j2 1) end sgn flags meta 4 yrs mos dys hrs v sec sub seenT tPos 1 (fx- rem 1)))))))
+                     ((fx= d 68)
+                      (cond
+                        ((fx= seenT 1) (meta-fail-at meta 0 -3 j2))
+                        ((fx>= lastOrd 2) (meta-fail-at meta 0 -3 j2))
+                        (t (let ((mag (total-clock v hrs min sec sub)))
+                             (if (fx< mag 0) (meta-fail-at meta 0 -5 pos)
+                               (iso-loop buf (fx+ j2 1) end sgn flags meta 2 yrs mos v hrs min sec sub seenT tPos timeSeen (fx- rem 1)))))))
+                     ((fx= d 72)
+                      (cond
+                        ((fx= seenT 0) (meta-fail-at meta 0 -3 j2))
+                        ((fx>= lastOrd 3) (meta-fail-at meta 0 -3 j2))
+                        (t (let ((mag (total-clock dys v min sec sub)))
+                             (if (fx< mag 0) (meta-fail-at meta 0 -5 pos)
+                               (iso-loop buf (fx+ j2 1) end sgn flags meta 3 yrs mos dys v min sec sub seenT tPos 1 (fx- rem 1)))))))
+                     ((fx= d 83)
+                      (cond
+                        ((fx= seenT 0) (meta-fail-at meta 0 -3 j2))
+                        ((fx>= lastOrd 5) (meta-fail-at meta 0 -3 j2))
+                        (t (let ((mag (total-clock dys hrs min v sub)))
+                             (if (fx< mag 0) (meta-fail-at meta 0 -5 pos)
+                               (iso-loop buf (fx+ j2 1) end sgn flags meta 5 yrs mos dys hrs min v sub seenT tPos 1 (fx- rem 1)))))))
+                     (t (meta-fail-at meta 0 -3 j2)))))))))))))
+
+  ;; Consume optional sign and leading `P`, then hand `buf[pos..end)` to iso-loop.
+  (def- iso-parse ((buf &u8-vec) (start i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((fx= start end) (meta-fail-at meta 0 -2 start))
+      (t
+       (let* ((b0 (get-u8 buf start))
+              (signed (or (fx= b0 43) (fx= b0 45))))
+         (cond
+           ((and signed (not (flag-bit? flags 1))) (meta-fail-at meta 0 -3 start))
+           (t
+            (let* ((sgn (if (fx= b0 45) -1 1))
+                   (p1 (if signed (fx+ start 1) start)))
+              (cond
+                ((fx>= p1 end) (meta-fail-at meta 0 -2 end))
+                ((not (fx= (get-u8 buf p1) 80)) (meta-fail-at meta 0 -3 p1))
+                (t (iso-loop buf (fx+ p1 1) end sgn flags meta -1 0 0 0 0 0 0 0 0 -1 0 (fx+ (fx- end start) 4)))))))))))
+
+  ;; Zero-alloc strict ISO 8601 validator populating all 12 slots of `meta` for `buf[start..end)`.
+  (def duration-iso-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len meta) 12) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) start end)) (not (iso-flags-ok? flags)))
+       (meta-fail-at meta 0 -1 -1))
+      (t (iso-parse buf start end flags meta))))
+
+  ;; Convenience validator returning `0` on valid input or `-1..-6` on error.
+  (def duration-iso-validate ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (duration-meta-rc (duration-iso-validate-into buf start end flags (duration-meta-new))))
+
+  ;; Convenience boolean predicate returning true iff `duration-iso-validate` returns `>= 0`.
+  (def duration-iso-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> bool
+    (fx>= (duration-iso-validate buf start end flags) 0))
+
+  ;; ============================================================================
+  ;; 5. Strict Go/Prometheus human duration parser (units 0..8)
+  ;; ============================================================================
+
+  ;; Human unit index at `buf[k1..end)` (0=ns,1=us,2=micro,3=ms,4=s,5=m,6=h,7=d,8=w), or `-1`.
+  ;; Micro is the strict 3-byte sequence C2 B5 73 (U+00B5 plus `s`, 0x73=115); any
+  ;; other third byte, NUL, or a truncated prefix is not micro and fails as unknown.
+  ;; Every byte used to recognize a unit must lie inside [start, end): the early
+  ;; `k1 >= end` guard covers the single-byte units (s, m, h, d, w), and each
+  ;; multi-byte branch checks its full width against `end`.
+  (def- unit-code-at ((buf &u8-vec) (k1 i64) (end i64) (flags i64)) -> i64
+    (if (fx>= k1 end)
+      -1
+      (let ((b0 (get-u8 buf k1)))
+        (cond
+          ((and (fx< (fx+ k1 1) end) (fx= b0 110) (fx= (get-u8 buf (fx+ k1 1)) 115)) 0)
+          ((and (fx< (fx+ k1 1) end) (fx= b0 117) (fx= (get-u8 buf (fx+ k1 1)) 115)) 1)
+          ((and (fx< (fx+ k1 2) end) (fx= b0 194) (fx= (get-u8 buf (fx+ k1 1)) 181) (fx= (get-u8 buf (fx+ k1 2)) 115) (flag-bit? flags 16)) 2)
+          ((and (fx< (fx+ k1 1) end) (fx= b0 109) (fx= (get-u8 buf (fx+ k1 1)) 115)) 3)
+          ((fx= b0 115) 4)
+          ((fx= b0 109) 5)
+          ((fx= b0 104) 6)
+          ((fx= b0 100) 7)
+          ((fx= b0 119) 8)
+          (t -1)))))
+
+  ;; Nanosecond scale of human unit index `idx` (micro counts as microsecond).
+  (def- unit-nanos ((idx i64)) -> i64
+    (case idx (0 1) (1 1000) (2 1000) (3 1000000) (4 1000000000) (5 60000000000)
+          (6 3600000000000) (7 86400000000000) (8 604800000000000) (else 0)))
+
+  ;; Encoded byte width of human unit index `idx` (micro is 3 bytes).
+  (def- unit-width ((idx i64)) -> i64
+    (case idx (0 2) (1 2) (2 3) (3 2) (4 1) (5 1) (6 1) (7 1) (8 1) (else 0)))
+
+  ;; Seen-unit mask bit of human unit index `idx` (`us` and `micro` share bit 2:
+  ;; they are the same microsecond unit, so strict mode rejects `1us1<micro>s`).
+  (def- unit-mask ((idx i64)) -> i64
+    (case idx (0 1) (1 2) (2 2) (3 8) (4 16) (5 32) (6 64) (7 128) (8 256) (else 512)))
+
+  ;; Single self-tail-recursive Go/Prometheus human loop over `buf[pos..end)` accumulating
+  ;; the checked magnitude in `total` (unit order free; mask tracks seen units). This is
+  ;; the ONLY recursive entry for human parsing: digit scan, fraction/unit parse, and
+  ;; total update all happen in this same frame and tail-call this same function, with
+  ;; zero mutual recursion, so 5,000 groups (`0s` x5000) run at constant stack depth on
+  ;; Wasm32 `--wasm-no-tail-call` compact. Helpers (digit-run/digits-val/unit-*) never
+  ;; call back here; digit-run and digits-val-loop are direct self-tail-recursive (digits-val delegates to digits-val-loop).
+  (def- human-loop ((buf &u8-vec) (pos i64) (end i64) (sgn i64) (flags i64) (meta !i64-vec)
+                    (total i64) (mask i64) (groups i64) (rem i64)) -> !i64-vec
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos end)
+       (cond
+         ((fx= groups 0) (meta-fail-at meta 1 -2 end))
+         (t
+          (let* ((tot (fx* sgn total))
+                 (days (fx/ total 86400000000000))
+                 (r0 (fxmod total 86400000000000))
+                 (hrs (fx/ r0 3600000000000))
+                 (r1 (fx- r0 (fx* hrs 3600000000000)))
+                 (min (fx/ r1 60000000000))
+                 (r2 (fx- r1 (fx* min 60000000000)))
+                 (sec (fx/ r2 1000000000))
+                 (sub (fx- r2 (fx* sec 1000000000))))
+            (meta-write meta tot sgn 0 0 days hrs min sec sub 1 0 end)))))
+      ((fx<= rem 0) (meta-fail-at meta 1 -1 -1))
+      ((not (is-digit? (get-u8 buf pos))) (meta-fail-at meta 1 -3 pos))
+      (t
+       (let* ((j (digit-run buf pos end (fx- end pos)))
+              (v (digits-val buf pos j (fx- j pos))))
+         (cond
+           ((fx< v 0) (meta-fail-at meta 1 -5 pos))
+           (t
+            (let* ((fracF (if (and (fx< j end) (fx= (get-u8 buf j) 46)) 1 0))
+                   (k0 (if (fx= fracF 1) (fx+ j 1) j))
+                   (k1 (digit-run buf k0 end (fx- end k0)))
+                   (nd (fx- k1 k0))
+                   (fv (digits-val buf k0 k1 (fx- k1 k0))))
+              (cond
+                ((and (fx= fracF 1) (fx= nd 0)) (meta-fail-at meta 1 -6 k0))
+                ((fx> nd 9) (meta-fail-at meta 1 -6 (fx+ k0 9)))
+                (t
+                 (let ((idx (unit-code-at buf k1 end flags)))
+                   (cond
+                     ((fx< idx 0) (meta-fail-at meta 1 -3 k1))
+                     ((and (flag-bit? flags 32) (fx= (fxand mask (unit-mask idx)) (unit-mask idx)))
+                      (meta-fail-at meta 1 -3 k1))
+                     (t
+                      (let* ((unit (unit-nanos idx))
+                             (d10 (pow10 nd))
+                             (fc (cond
+                                   ((fx= nd 0) 0)
+                                   ((fx= (fxmod unit d10) 0) (checked-mul fv (fx/ unit d10)))
+                                   (t (let ((p0 (checked-mul fv unit)))
+                                        (if (fx< p0 0) -1 (fx/ p0 d10))))))
+                             (m1 (checked-mul v unit))
+                             (group (if (fx< m1 0) -1 (checked-add m1 fc)))
+                             (tot (if (fx< group 0) -1 (checked-add total group))))
+                        (cond
+                          ((fx< tot 0) (meta-fail-at meta 1 -5 pos))
+                          (t
+                           (human-loop buf (fx+ k1 (unit-width idx)) end sgn flags meta tot
+                                       (if (fx= (fxand mask (unit-mask idx)) 0) (fx+ mask (unit-mask idx)) mask)
+                                       (fx+ groups 1) (fx- rem 1)))))))))))))))))
+
+  ;; Consume optional sign; whole-span `0` is a valid bare zero, then hand off to human-loop.
+  (def- human-parse ((buf &u8-vec) (start i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((fx= start end) (meta-fail-at meta 1 -2 start))
+      (t
+       (let* ((b0 (get-u8 buf start))
+              (signed (or (fx= b0 43) (fx= b0 45))))
+         (cond
+           ((and signed (not (flag-bit? flags 1))) (meta-fail-at meta 1 -3 start))
+           (t
+            (let* ((sgn (if (fx= b0 45) -1 1))
+                   (p1 (if signed (fx+ start 1) start)))
+              (cond
+                ((fx>= p1 end) (meta-fail-at meta 1 -2 end))
+                ((and (fx= (fx- end p1) 1) (fx= (get-u8 buf p1) 48))
+                 (meta-write meta 0 sgn 0 0 0 0 0 0 0 1 0 end))
+                (t (human-loop buf p1 end sgn flags meta 0 0 0 (fx+ (fx- end start) 4)))))))))))
+
+  ;; Zero-alloc strict human duration validator populating all 12 slots of `meta` for `buf[start..end)`.
+  (def duration-human-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len meta) 12) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) start end)) (not (human-flags-ok? flags)))
+       (meta-fail-at meta 1 -1 -1))
+      (t (human-parse buf start end flags meta))))
+
+  ;; Convenience validator returning `0` on valid input or `-1..-6` on error.
+  (def duration-human-validate ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (duration-meta-rc (duration-human-validate-into buf start end flags (duration-meta-new))))
+
+  ;; Convenience boolean predicate returning true iff `duration-human-validate` returns `>= 0`.
+  (def duration-human-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> bool
+    (fx>= (duration-human-validate buf start end flags) 0))
+
+  ;; ============================================================================
+  ;; 6. Canonical zero-GC ISO 8601 emitter (`!u8-vec`)
+  ;; ============================================================================
+
+  ;; Split `nanos` into days/hours/minutes/seconds/subsecond-nanos with floor
+  ;; division so INT64_MIN needs no negation; returns (values days hrs mins secs sub).
+  (def- decomp-nanos ((nanos i64)) -> (values i64 i64 i64 i64 i64)
+    (let* ((day 86400000000000)
+           (neg (fx< nanos 0))
+           (q (fx/ nanos day))
+           (r (fxmod nanos day))
+           (days (if neg (if (fx= r 0) (fx- 0 q) (fx- (fx- 0 q) 1)) q))
+           (rem0 (if (and neg (not (fx= r 0))) (fx- day r) r))
+           (h0 3600000000000)
+           (m0 60000000000)
+           (s0 1000000000)
+           (hrs (fx/ rem0 h0))
+           (rem1 (fx- rem0 (fx* hrs h0)))
+           (mins (fx/ rem1 m0))
+           (rem2 (fx- rem1 (fx* mins m0)))
+           (secs (fx/ rem2 s0))
+           (sub (fx- rem2 (fx* secs s0))))
+      (values days hrs mins secs sub)))
+
+  ;; Decimal digit count of `n` (`n >= 0`, minimum 1).
+  (def- digit-count ((n i64) (acc i64)) -> i64
+    (if (fx< n 10) (fx+ acc 1) (digit-count (fx/ n 10) (fx+ acc 1))))
+
+  ;; Trailing zero count of `sub` (`0 < sub < 10^9`, at most 9 digits), fuel-bounded.
+  (def- frac-tz-loop ((sub i64) (acc i64) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond ((or (fx>= acc 9) (not (fx= (fxmod sub 10) 0)) (fx<= rem 0)) acc)
+          (t (frac-tz-loop (fx/ sub 10) (fx+ acc 1) (fx- rem 1)))))
+
+  ;; Write exactly `w` zero-padded decimal digits of `n` (`n < 10^w`) into `out[wp..wp+w)`.
+  (def- emit-digits-loop ((out !u8-vec) (wp i64) (n i64) (w i64) (k i64) (rem i64)) -> !u8-vec
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond ((fx>= k w) out)
+          ((fx<= rem 0) out)
+          (t (emit-digits-loop
+               (put-u8 out (fx+ wp k) (fx+ 48 (fxmod (fx/ n (pow10 (fx- (fx- w 1) k))) 10)))
+               wp n w (fx+ k 1) (fx- rem 1)))))
+
+  ;; Write `sig` leading decimal digits of the 9-digit zero-padded `sub` into `out[wp..wp+sig)`
+  ;; (the most-significant `sig` digits of the 9-digit form; fuel is `sig`).
+  (def- emit-frac-loop ((out !u8-vec) (wp i64) (sub i64) (k i64) (sig i64) (rem i64)) -> !u8-vec
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (if (or (fx>= k sig) (fx<= rem 0))
+      out
+      (emit-frac-loop (put-u8 out (fx+ wp k) (fx+ 48 (fxmod (fx/ sub (pow10 (fx- 8 k))) 10)))
+                      wp sub (fx+ k 1) sig (fx- rem 1))))
+
+  ;; Exact canonical ISO wire length of `nanos` (all i64 values are valid durations;
+  ;; `PT0S` for zero). Decomposition uses floor `/` and `mod` only, so INT64_MIN
+  ;; needs no negation (its day quotient and remainder are both small).
+  (def duration-iso-wire-size ((nanos i64)) -> i64
+    (if (fx= nanos 0)
+      4
+      (bind ((days i64) (hrs i64) (mins i64) (secs i64) (sub i64)) (decomp-nanos nanos)
+        (let* ((neg (fx< nanos 0))
+               (w0 (fx+ (if neg 1 0) 1))
+               (w1 (fx+ w0 (if (fx> days 0) (fx+ (digit-count days 0) 1) 0)))
+               (w2 (fx+ w1 (if (or (fx> hrs 0) (fx> mins 0) (fx> secs 0) (fx> sub 0)) 1 0)))
+               (w3 (fx+ w2 (if (fx> hrs 0) (fx+ (digit-count hrs 0) 1) 0)))
+               (w4 (fx+ w3 (if (fx> mins 0) (fx+ (digit-count mins 0) 1) 0))))
+        (if (or (fx> secs 0) (fx> sub 0))
+          (fx+ w4 (fx+ (fx+ (digit-count secs 0) 1) (if (fx> sub 0) (fx+ 1 (fx- 9 (frac-tz-loop sub 0 9))) 0)))
+          w4)))))
+
+  ;; Emit canonical `[-]P[nD]T[nH][nM][n[.fff]S]` for `nanos` into `out` at `wp`
+  ;; (trailing fractional zeros stripped); `out` is returned unchanged unless the
+  ;; exact-of-fit span `wp..wp+wire` is inside `out`.
+  (def duration-emit-iso-into ((out !u8-vec) (wp i64) (nanos i64)) -> !u8-vec
+    (let ((sz (duration-iso-wire-size nanos)))
+      (cond
+        ((not (check-span (u8-vec-len out) wp sz)) out)
+        ((fx= nanos 0)
+         (let* (((o1 !u8-vec) (put-u8 out wp 80))
+                ((o2 !u8-vec) (put-u8 o1 (fx+ wp 1) 84))
+                ((o3 !u8-vec) (put-u8 o2 (fx+ wp 2) 48))
+                ((o4 !u8-vec) (put-u8 o3 (fx+ wp 3) 83)))
+           o4))
+        (t
+         (bind ((days i64) (hrs i64) (mins i64) (secs i64) (sub i64)) (decomp-nanos nanos)
+           (let* ((neg (fx< nanos 0))
+                (ng (if neg 1 0))
+                (dw (if (fx> days 0) (digit-count days 0) 0))
+                (hw (if (fx> hrs 0) (digit-count hrs 0) 0))
+                (mw (if (fx> mins 0) (digit-count mins 0) 0))
+                (sw (if (or (fx> secs 0) (fx> sub 0)) (digit-count secs 0) 0))
+                (sig (if (fx> sub 0) (fx- 9 (frac-tz-loop sub 0 9)) 0))
+                (hasT (if (or (fx> hrs 0) (fx> mins 0) (fx> secs 0) (fx> sub 0)) 1 0))
+                (pP (fx+ wp ng))
+                (pDdig (fx+ pP 1))
+                (pD (fx+ pDdig dw))
+                (pT (fx+ pD (if (fx> days 0) 1 0)))
+                (pHdig (fx+ pT hasT))
+                (pH (fx+ pHdig hw))
+                (pMdig (fx+ pH (if (fx> hrs 0) 1 0)))
+                (pM (fx+ pMdig mw))
+                (pSdig (fx+ pM (if (fx> mins 0) 1 0)))
+                (pS (if (fx> sub 0) (fx+ (fx+ (fx+ pSdig sw) 1) sig) (fx+ pSdig sw)))
+                ((o1 !u8-vec) (if neg (put-u8 out wp 45) out))
+                ((o2 !u8-vec) (put-u8 o1 pP 80))
+                ((o3 !u8-vec) (if (fx> days 0) (emit-digits-loop o2 pDdig days dw 0 dw) o2))
+                ((o4 !u8-vec) (if (fx> days 0) (put-u8 o3 pD 68) o3))
+                ((o5 !u8-vec) (if (fx= hasT 1) (put-u8 o4 pT 84) o4))
+                ((o6 !u8-vec) (if (fx> hrs 0) (emit-digits-loop o5 pHdig hrs hw 0 hw) o5))
+                ((o7 !u8-vec) (if (fx> hrs 0) (put-u8 o6 pH 72) o6))
+                ((o8 !u8-vec) (if (fx> mins 0) (emit-digits-loop o7 pMdig mins mw 0 mw) o7))
+                ((o9 !u8-vec) (if (fx> mins 0) (put-u8 o8 pM 77) o8))
+                ((o10 !u8-vec) (if (fx> sw 0) (emit-digits-loop o9 pSdig secs sw 0 sw) o9))
+                ((o11 !u8-vec) (if (fx> sub 0) (put-u8 o10 (fx+ pSdig sw) 46) o10))
+                ((o12 !u8-vec) (if (fx> sub 0) (emit-frac-loop o11 (fx+ (fx+ pSdig sw) 1) sub 0 sig sig) o11))
+                ((o13 !u8-vec) (if (fx> sw 0) (put-u8 o12 pS 83) o12)))
+           o13))))))
+
+  ;; Human-readable diagnostic string for deterministic error codes `0` and `-1..-6`.
+  (def duration-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok") (-1 "bad arguments, bounds, flags, or short meta")
+      (-2 "empty or missing duration value") (-3 "grammar violation (designator, order, duplicate, or trailing bytes)")
+      (-4 "calendar year/month without FLAG_ALLOW_CALENDAR_YM") (-5 "i64 nanosecond overflow")
+      (-6 "fraction syntax error")
+      (else "unknown duration_checked error"))))
