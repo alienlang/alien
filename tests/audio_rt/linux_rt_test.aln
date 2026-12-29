@@ -418,7 +418,7 @@
 
 ;; Compile a faulty copy of the arena leaves `src` for each fault, link the oracle with each, and return how many it rejected
 ;; with the expected code. Each stage is one pool, checked in the order of the list before the next begins. A copy that
-;; doesn't compile or link stops the test, so it can't pass for a caught fault.
+;; doesn't compile or link, or a crashed pool worker, stops the test, so it can't pass for a caught fault.
 (def- run-ip-leaf-faults ((root str) (cc str) (tdir str) (oracle (list str)) (flags (list str)) (src str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((rows (ip-leaf-faults)) (tgt (host-alien-target)))
     (each (lambda ((row (vec str))) -> bool
@@ -440,8 +440,10 @@
                 rows)
     (pool-check (lambda ((row (vec str))) -> SubJob (job (at row 0) (cons (ip-fault-bin tdir row) flags) nil))
                 (lambda ((row (vec str)) (r Out)) -> i64
-                  (assert-true (equal (str (at r 0)) (at row 3))
-                               (cat "arena leaf fault " (at row 0) " must fail with rc=" (at row 3) ", got rc=" (str (at r 0)))))
+                  (assert-true (and (equal (str (at r 0)) (at row 3))
+                                    (not (s/contains (at r 2) "run-parallel: worker crashed:")))
+                               (cat "arena leaf fault " (at row 0) " must fail with rc=" (at row 3) ", got rc=" (str (at r 0))
+                                    ":\n" (at r 1) (at r 2))))
                 rows)
     (len rows)))
 
