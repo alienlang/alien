@@ -2124,6 +2124,50 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/android/rules_test.aln"))))
     (+ f2 (+ f3 (+ f3m (+ f12 (+ f41 (+ f43 (+ f44 f45)))))))))
 
+(def- alienpic-last-line ((lines (list str)) (last str)) -> str
+  (if (null lines) last
+    (let ((l (s/trim (car lines))))
+      (alienpic-last-line (cdr lines) (if (> (len l) 0) l last)))))
+
+(def- alienpic-known-skip-p ((line str)) -> bool
+  (or (s/starts-with line "[SKIP] alienpic_store_test: swiftc or timeout not found")
+      (s/starts-with line "[SKIP] run_alienpic_tests: Android needs clang and a JDK with jni.h")))
+
+(def- alienpic-check-skips ((lines (list str)) (seen i64)) -> i64
+  (if (null lines) seen
+    (let ((l (s/trim (car lines))))
+      (cond
+        ((s/starts-with l "[FAIL]") -1)
+        ((s/starts-with l "[SKIP]")
+         (if (alienpic-known-skip-p l) (alienpic-check-skips (cdr lines) (+ seen 1)) -1))
+        (t (alienpic-check-skips (cdr lines) seen))))))
+
+(def- run-alienpic () -> i64 (!io !exec)
+  (let* ((label "AlienPic Android and iOS phone app tests")
+         (argv (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch"
+                     "tests/touch/alienpic/run_alienpic_tests.aln"))
+         (_ (print (cat "\n=== " label " ===")))
+         (r (sh/exec-timed argv ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2))
+         (ms (at r 3))
+         (lines (s/split-lines out))
+         (last (alienpic-last-line lines ""))
+         (skips (alienpic-check-skips lines 0))
+         (no-fail (and (not (s/contains out "[FAIL]")) (not (s/contains err "[FAIL]")))))
+    (if (> (len out) 0) (print out) nil)
+    (if (> (len err) 0) (print-err err) nil)
+    (cond
+      ((and (= rc 0) no-fail (= skips 0) (s/starts-with last "[PASS] run_alienpic_tests"))
+       (progn (print (cat "[PASS] " label " (" (str ms) " ms)")) 0))
+      ((and (= rc 0) no-fail (> skips 0) (s/starts-with last "[PASSED-WITH-SKIPS] run_alienpic_tests"))
+       (progn (print (cat "[PASSED-WITH-SKIPS] " label " (" (str ms) " ms)")) 0))
+      ((= rc 0)
+       (progn (print-err (cat "[FAIL] " label ": bad summary, [FAIL] line, or invalid [SKIP] (" (str ms) " ms)")) 1))
+      (t
+       (progn (print-err (cat "[FAIL] " label " (exit " (str rc) ", " (str ms) " ms)")) 1)))))
+
 ;; Shard 2 (scratch root/wave1, ios): Wave 1 smoke, size budgets and iOS.
 (def- run-shard-2 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((wave1 (cat root "/wave1"))
@@ -2143,8 +2187,9 @@
          (f7d (run "iOS SDK app on an Objective-C and UIKit double, with mutants"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/ios_sdk/test_ios_sdk_app.aln")))
          (f7e (run "iOS UIKit pure checks without a C compiler"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_ios_uikit_pure.aln"))))
-    (+ f1 (+ f40 (+ f7 (+ f7b (+ f7c (+ f7d f7e))))))))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_ios_uikit_pure.aln")))
+         (f7f (run-alienpic)))
+    (+ f1 (+ f40 (+ f7 (+ f7b (+ f7c (+ f7d (+ f7e f7f)))))))))
 
 ;; Run one part of the Android host leaf suite. Shards 5, 6 and 10 each run one, and the three parts cover every leg.
 (def- android-leaf-part ((part str)) -> i64 (!io !exec)

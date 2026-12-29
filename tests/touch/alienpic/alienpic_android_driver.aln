@@ -1,0 +1,963 @@
+;;; tests/touch/alienpic/alienpic_android_driver.aln -- Java that uses AlienPicActivity as a user would: it runs the Activity of the
+;;; AlienPic example with its bytecode on the real engine, on a JVM, and compares the page and the store. run_alienpic_tests.aln
+;;; compiles and runs it. alienpic_store_test.aln has the store of the iOS app take the same writes.
+
+(module alienpic_android_driver
+  (export app-java test-java)
+
+  ;; What the tests share: the running app, its preferences file, taps, texts on the page, and requests to its services.
+  (def app-java () -> str
+    "package com.alien.touch.alienpic;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Build;
+import android.os.Handler;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.EditText;
+import android.widget.TextView;
+import android.window.OnBackInvokedCallback;
+import com.alien.touch.AlienNativeRegistries;
+import com.alien.touch.AlienTouchHost;
+import com.alien.touch.AlienViewReconciler;
+import com.alien.touch.AmProtocol;
+import com.alien.touch.sdk.AndroidViewBackend;
+import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+
+/** AlienPicActivity on the real engine, with a preferences file that outlives it, and what a user does and sees. */
+class AlienPicApp {
+    static final Map<String, Object> DISK = new HashMap<>();
+    static String at;
+    static AlienPicActivity app;
+    static AlienTouchHost host;
+    static AndroidViewBackend backend;
+    static View root;
+
+    static void check(boolean ok, String what) { if (!ok) throw new AssertionError(at + \": \" + what); }
+
+    static void same(Object got, Object want, String what) { check(want == null ? got == null : want.equals(got), what + \" is \" + got + \", not \" + want); }
+
+    static Object field(String name) throws Exception {
+        Field f = AlienPicActivity.class.getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(app);
+    }
+
+    private static Object proxy(Class<?> type, java.lang.reflect.InvocationHandler h) {
+        return Proxy.newProxyInstance(AlienPicApp.class.getClassLoader(), new Class<?>[]{type}, h);
+    }
+
+    /** True while the file of the preferences can't be written. */
+    static boolean full;
+
+    /** Preferences that read DISK, and write it on commit(). While the file is full, commit() changes only what is read, and says so. */
+    static SharedPreferences prefs() {
+        return (SharedPreferences) proxy(SharedPreferences.class, (p, m, a) -> {
+            if (!m.getName().equals(\"edit\")) return DISK.getOrDefault(a[0], a[1]);
+            Map<String, Object> staged = new HashMap<>();
+            return proxy(SharedPreferences.Editor.class, (e, n, b) -> {
+                if (n.getName().equals(\"commit\")) { DISK.putAll(staged); return !full; }
+                staged.put((String) b[0], b[1]);
+                return e;
+            });
+        });
+    }
+
+    /** Start the app. Its posts wait for turns(), as on a device. */
+    static void start() throws Exception {
+        app = new AlienPicActivity();
+        app.onCreate(null);
+        host = (AlienTouchHost) field(\"host\");
+        backend = (AndroidViewBackend) field(\"backend\");
+        root = (View) field(\"rootBox\");
+        root.defer = true;
+        ok(host.sendViewport(48, 390 * 16, 844 * 16, 0, 0), \"start\");
+    }
+
+    static void restart() throws Exception {
+        app.onDestroy();
+        start();
+    }
+
+    /** Run what the main thread has queued, then the timers. */
+    static void turns() {
+        for (int i = 0; i < 2000; i++) {
+            try { root.turn(); } catch (NoSuchElementException e) {
+                if (Handler.DELAYED.isEmpty()) return;
+                Handler.DELAYED.remove(0).run();
+            }
+        }
+        check(false, \"the main thread never comes to rest\");
+    }
+
+    static void ok(int rc, String what) {
+        check(rc == AmProtocol.AM_OK, what + \" returns \" + rc);
+        turns();
+    }
+
+    static void open(String route) {
+        host.enqueueDeepLinkRoute(route);
+        ok(host.drainNextDeepLink(), \"open \" + route);
+    }
+
+    /** The node whose event kind goes to handler. */
+    static long node(int kind, long handler) {
+        for (Map.Entry<Long, AlienViewReconciler.ShadowNode> e : host.getReconciler().getCommittedNodesView().entrySet()) {
+            Long h = e.getValue().bindings.get(kind);
+            if (h != null && h == handler) return e.getKey();
+        }
+        throw new AssertionError(at + \": no view for handler \" + handler);
+    }
+
+    static long epoch() { return host.getReconciler().getCommittedViewEpoch(); }
+
+    static void tap(long handler) { ok(host.sendTap(node(AmProtocol.EV_TAP, handler), handler, epoch()), \"tap \" + handler); }
+
+    static void type(long handler, String text) {
+        ok(host.sendTextChange(node(AmProtocol.EV_TEXT_CHANGE, handler), handler, text, epoch()), \"type into \" + handler);
+    }
+
+    /** The text of the button of handler. */
+    static String label(long handler) {
+        return ((TextView) backend.getMountedView(node(AmProtocol.EV_TAP, handler))).getText().toString();
+    }
+
+    /** The heart and the count on the like button of a photo. */
+    static String like(int photo) { return label(100000 + photo); }
+
+    /** The text in the comment field. */
+    static String draft() { return host.getReconciler().getCommittedNode(node(AmProtocol.EV_TEXT_CHANGE, 28)).text; }
+
+    private static void texts(View v, List<String> out) {
+        if (v instanceof TextView && !(v instanceof EditText) && ((TextView) v).getText() != null) out.add(((TextView) v).getText().toString());
+        if (v instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) v).getChildCount(); i++) texts(((ViewGroup) v).getChildAt(i), out);
+    }
+
+    /** All texts on the screen, those of native views too, one per line. Text fields count apart. */
+    static String page() {
+        List<String> out = new ArrayList<>();
+        texts(root, out);
+        for (Long id : host.getReconciler().getCommittedNodesView().keySet()) {
+            View v = backend.getMountedView(id);
+            if (v != null && !(v instanceof ViewGroup)) texts(v, out);
+        }
+        return \"\\n\" + String.join(\"\\n\", out) + \"\\n\";
+    }
+
+    static void shows(String text) { check(page().contains(text), \"the page doesn't show \" + text + \":\" + page()); }
+
+    static void hides(String text) { check(!page().contains(text), \"the page still shows \" + text); }
+
+    static void stored(String key, Object want) { same(DISK.get(key), want, key + \" in the store\"); }
+
+    /** Dispatch a service request, and leave what it queues for the page queued. */
+    static String dispatch(String service, String body) {
+        String[] answer = {\"none\"};
+        backend.getNativeEffectRegistry().dispatch(1L, service, body, (status, detail) -> {
+            same(answer[0], \"none\", \"the first answer\");
+            answer[0] = status + \" \" + detail;
+        });
+        return answer[0];
+    }
+
+    /** Send a service request as the engine does, and return its status and detail. */
+    static String send(String service, String body) {
+        String answer = dispatch(service, body);
+        turns();
+        return answer;
+    }
+
+    /** The answer of the store to a request that it refuses. */
+    static final String REFUSED = \"-26 db:\";
+    /** The last request of the app to the store. */
+    static String request;
+
+    /** From now on the store reads to where the app writes from. */
+    @SuppressWarnings(\"unchecked\")
+    static void garble(String from, String to) throws Exception {
+        AlienNativeRegistries.EffectRegistry all = backend.getNativeEffectRegistry();
+        Field f = AlienNativeRegistries.EffectRegistry.class.getDeclaredField(\"handlers\");
+        f.setAccessible(true);
+        AlienNativeRegistries.NativeEffectHandler store =
+            ((Map<String, AlienNativeRegistries.NativeEffectHandler>) f.get(all)).get(\"touch.bridge.db.v1\");
+        all.register(\"touch.bridge.db.v1\", (id, service, body, done) -> {
+            request = body;
+            store.handle(id, service, body.replace(from, to), done);
+        });
+    }
+
+    static String write(String query) {
+        return send(\"touch.bridge.db.v1\", \"{\\\"store\\\":\\\"alienpic_main\\\",\\\"mode\\\":\\\"aql\\\",\\\"query\\\":\\\"\" + query + \"\\\"}\");
+    }
+
+    /** A write whose answer for the page is still queued when this returns. */
+    static String queue(String query) {
+        return dispatch(\"touch.bridge.db.v1\", \"{\\\"store\\\":\\\"alienpic_main\\\",\\\"mode\\\":\\\"aql\\\",\\\"query\\\":\\\"\" + query + \"\\\"}\");
+    }
+
+    /** A tap that the page has drawn, while its effects are still queued. */
+    static void tapQueued(long handler) {
+        check(host.sendTap(node(AmProtocol.EV_TAP, handler), handler, epoch()) == AmProtocol.AM_OK, \"tap \" + handler);
+    }
+
+    static void swipeQueued(int photo) {
+        check(host.sendSwipe(node(AmProtocol.EV_SWIPE, 500000 + photo), 500000 + photo, 1, -900, 0, 100, epoch()) == AmProtocol.AM_OK, \"swipe \" + photo);
+    }
+
+    static void typeQueued(long handler, String text) {
+        check(host.sendTextChange(node(AmProtocol.EV_TEXT_CHANGE, handler), handler, text, epoch()) == AmProtocol.AM_OK, \"type \" + handler);
+    }
+
+    /** An event of the database view of the page. */
+    static void event(int op, int id) throws Exception {
+        ((AlienNativeRegistries.NativeEventEmitter) field(\"dbEventEmitter\")).emit(op, id, 0, \"\");
+        turns();
+    }
+
+    /** What Android does on Back while no dialog is open, before the main thread runs what is queued. */
+    static void pressBack() {
+        List<OnBackInvokedCallback> callbacks = app.back.callbacks;
+        if (Build.VERSION.SDK_INT < 33) app.onBackPressed();
+        else if (callbacks.isEmpty()) app.finish();
+        else callbacks.get(callbacks.size() - 1).onBackInvoked();
+    }
+
+    static void back() {
+        pressBack();
+        turns();
+    }
+}
+")
+
+  ;; The tests, each before and after Android 13.
+  (def test-java () -> str
+    "package com.alien.touch.alienpic;
+
+import android.content.ClipData;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
+import android.os.Handler;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.TextView;
+import android.window.OnBackInvokedCallback;
+import com.alien.touch.AlienTouchHost;
+import com.alien.touch.AmProtocol;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.NoSuchElementException;
+
+/** The AlienPic app from the tap to the store and back: what it stores, refuses, merges, shows after a restart, and leaves behind. */
+public final class AlienPicTest extends AlienPicApp {
+    private static void backTest() throws Exception {
+        start();
+        String[] routes = {\"/profile/3\", \"/photo/5\"};
+        for (int i = 0; i < 2; i++) {
+            open(routes[i]);
+            check(backend.getCurrentModalDepth() == i + 1, \"open \" + routes[i]);
+        }
+        for (int pages = 2; pages >= 0; pages--) {
+            check(app.finished == 0, \"the app ended with \" + (pages + 1) + \" page(s) open\");
+            back();
+            check(backend.getCurrentModalDepth() == Math.max(0, pages - 1) && app.finished == (pages == 0 ? 1 : 0),
+                \"Back with \" + pages + \" page(s) open leaves \" + backend.getCurrentModalDepth() + \", finished \" + app.finished);
+        }
+        /* Nothing that was registered or started may act on, or keep, the closed activity. */
+        ok(host.sendTap(node(AmProtocol.EV_TAP, 100001), 100001, epoch()), \"tap\");
+        host.sendTap(node(AmProtocol.EV_TAP, 100002), 100002, epoch());
+        root.turn();
+        same(Handler.DELAYED.size(), 1, \"the number of timers of a like\");
+        same(Handler.delay, 550L, \"the time of the heart\");
+        /* A timer of the longest time that a payload can have waits for a day. */
+        java.lang.reflect.Field effects = host.getClass().getDeclaredField(\"effectHandler\");
+        effects.setAccessible(true);
+        ((AlienTouchHost.EffectHandler) effects.get(host)).onEffects(new AmProtocol.AmEffectPacket(1L, java.util.Collections.singletonList(
+            new AmProtocol.AmEffectRecord(9999L, AmProtocol.EFF_TIMER, null, \"2147483647\"))));
+        same(Handler.delay, 86400000L, \"the time of the longest timer\");
+        app.finished = 0;
+        app.onDestroy();
+        same(Handler.DELAYED.size(), 0, \"the number of timers after the end\");
+        same(app.back.callbacks.size(), 0, \"the number of Back callbacks after the end\");
+        java.lang.reflect.Field gone = backend.getClass().getDeclaredField(\"backendDestroyed\");
+        gone.setAccessible(true);
+        same(gone.get(backend), true, \"the end of the views\");
+        app.onBackPressed();
+        same(app.finished, 0, \"the number of times that Back ended a closed app\");
+        turns();
+    }
+
+    /** Each kind of write from the tap to the store, and back to the page after a restart. */
+    private static void storeTest() throws Exception {
+        start();
+        same(like(1) + like(0), \"\\u2661 463\\u2665 420\", \"the first likes\");
+        tap(100001);
+        stored(\"likes\", \"1\");
+        tap(100000);
+        stored(\"unlikes\", \"0\");
+        for (int photo : new int[]{2, 1}) ok(host.sendSwipe(node(AmProtocol.EV_SWIPE, 500000 + photo), 500000 + photo, 1, -900, 0, 100, epoch()), \"swipe to save\");
+        stored(\"saved\", \"2,1\");
+        ok(host.sendSwipe(node(AmProtocol.EV_SWIPE, 500001), 500001, 1, -900, 0, 100, epoch()), \"swipe to unsave\");
+        stored(\"saved\", \"2\");
+        for (int profile : new int[]{3, 4}) {
+            open(\"/profile/\" + profile);
+            tap(40);
+            shows(\"\\nFollowing!\\n\");
+        }
+        stored(\"follows\", \"3,4\");
+        tap(40);
+        stored(\"follows\", \"3\");
+        back();
+        back();
+        open(\"/photo/2\");
+        shows(\"Likes 506\");
+        View card = backend.getMountedView(node(AmProtocol.EV_NATIVE_EVENT, 23));
+        button(card, \"Saved\").performClick();
+        turns();
+        stored(\"saved\", \"\");
+        button(card, \"Save\").performClick();
+        turns();
+        stored(\"saved\", \"2\");
+        stored(\"tx\", 10);
+        restart();
+        same(like(1) + like(0), \"\\u2665 464\\u2661 419\", \"the likes after a restart\");
+        shows(\"* #2\");
+        hides(\"* #1\");
+        open(\"/profile/3\");
+        shows(\"\\nFollowing\\n\");
+        open(\"/profile/4\");
+        shows(\"\\nFollow\\n\");
+        back();
+        back();
+        /* More likes than the engine has slots for open effects. */
+        for (int i = 0; i < 600; i++) tap(100001);
+        stored(\"tx\", 610);
+        stored(\"likes\", \"1\");
+        /* A list with a double entry, as an older version could write it, and one that is no number. */
+        app.onDestroy();
+        DISK.put(\"likes\", \"1,1,x,3\");
+        start();
+        tap(100001);
+        stored(\"likes\", \"3\");
+        app.onDestroy();
+    }
+
+    private static TextView button(View v, String label) {
+        if (v instanceof android.widget.Button && label.contentEquals(((TextView) v).getText())) return (TextView) v;
+        if (v instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) v).getChildCount(); i++) {
+            TextView b = button(((ViewGroup) v).getChildAt(i), label);
+            if (b != null) return b;
+        }
+        return null;
+    }
+
+    /** A comment is stored and shown as it was typed, or stays in the field with the reason. */
+    private static void commentTest() throws Exception {
+        start();
+        open(\"/photo/2\");
+        StringBuilder longest = new StringBuilder(\"\\ud83d\\udc7d\");
+        while (longest.length() < 278) longest.append('x');
+        /* In JSON, the second and third would end the string, and the next would change. The store must read none of it. */
+        String[] comments = {\"so: blue\", \"\\u00e9\\\",\\\"query\\\":\\\"like:9:1\", \"x\\\",\\\"query\\\":\\\"like:9:1\", \"caf\\u00e9 \\\"hi\\\"\",
+            \"caf\\u00e9 \\\\\\\"hi\\\\\\\" \\\\\\\\ \\\\n \\\\u0041\", \"say \\\"hi\\\" \\\\ {a | b}\", \"\\u00e9 | {\\ud83d\\udc7d}\", \"\\u0301\\t\\\"}\", \"\\\"\",
+            \"one\\n2|two\\n\\n|\\u00e9\\r\\n\\\"}\\n\", longest.toString()};
+        garble(\"\", \"\");
+        StringBuilder all = new StringBuilder();
+        int n = 4;
+        for (String c : comments) {
+            type(28, c);
+            tap(29);
+            shows(\"\\n\" + c + \"\\n\");
+            shows(\"\\nComment posted!\\n\");
+            shows(\"\\nComments (\" + (n = Math.min(6, n + 1)) + \")\\n\");
+            all.append(\"2|\").append(c.replace(\"\\n\", \"\\n|\")).append('\\n');
+            stored(\"comments\", all.toString());
+            stored(\"likes\", \"\");
+            same(request, \"{\\\"store\\\":\\\"alienpic_main\\\",\\\"mode\\\":\\\"aql\\\",\\\"query\\\":\\\"comment:2:\\\"}\\n\" + c, \"the request\");
+        }
+        same(longest.toString().getBytes(StandardCharsets.UTF_8).length, 280, \"the length of the longest comment\");
+        type(28, longest + \"x\");
+        tap(29);
+        shows(\"This comment is too long\");
+        stored(\"comments\", all.toString());
+        same(draft(), longest + \"x\", \"the draft\");
+        type(28, \"\");
+        tap(29);
+        shows(\"Type a comment first\");
+        stored(\"tx\", comments.length);
+        restart();
+        open(\"/photo/2\");
+        shows(\"\\n\" + comments[comments.length - 2] + \"\\n\");
+        shows(\"\\n\" + comments[comments.length - 1] + \"\\n\");
+        back();
+        /* The sheet of the feed has the same field, and names the result in its title. */
+        tap(600000);
+        type(28, \"hello\");
+        tap(29);
+        shows(\"\\nComment posted!\\n\");
+        stored(\"comments\", all + \"0|hello\\n\");
+        tap(20);
+        /* Search finds words of comments, worlds and creators. */
+        for (String[] q : new String[][]{{\"BLUE\", \"1 hits \\u00b7 Kepler #2 by @nova\"}, {\"europa 6\", \"4 hits \\u00b7 Europa #6 by @luma\"},
+                {\"\\\"mar\\\\\", \"4 hits \\u00b7 Mars #1 by @xen\"}, {\"zzz\", \"0 hits\"}}) {
+            type(11, q[0]);
+            shows(\"BM25: \" + q[1]);
+        }
+        type(11, \"\\u00e9\\\",\\\"query\\\":\\\"like:9:1\");
+        hides(\"Not saved\");
+        stored(\"likes\", \"\");
+        stored(\"tx\", comments.length + 1);
+        type(11, longest + \"x\");
+        shows(\"Search is too long\");
+        app.onDestroy();
+    }
+
+    /** A write that the store refuses leaves the page, which says so. The text of a comment goes back into the field. */
+    private static void refusalTest() throws Exception {
+        start();
+        open(\"/photo/2\");
+        type(28, \"kept\");
+        tap(29);
+        tap(30);
+        String reaction = label(30);
+        check(!reaction.equals(label(31)), \"both reactions have the same text\");
+        /* Like comes before the answer to the comment, and clears the toast. */
+        garble(\"comment:2:\", \"comment:10000:\");
+        type(28, \"caf\\u00e9 \\\"hi\\\"\");
+        check(host.sendTap(node(AmProtocol.EV_TAP, 29), 29, epoch()) == AmProtocol.AM_OK, \"tap Post\");
+        shows(\"\\ncaf\\u00e9 \\\"hi\\\"\\n\");
+        tap(100002);
+        shows(\"\\nNot saved\\n\");
+        hides(\"caf\\u00e9\");
+        shows(\"\\nkept\\n\");
+        shows(\"\\nComments (5)\\n\");
+        same(draft(), \"caf\\u00e9 \\\"hi\\\"\", \"the draft after a refusal\");
+        same(label(30), reaction, \"the reaction after a refusal\");
+        same(like(2), \"\\u2665 507\", \"the like button after a refusal\");
+        stored(\"likes\", \"2\");
+        stored(\"comments\", \"2|kept\\n\");
+        /* Two comments before the first answer: each refused one leaves the page, and the field keeps both. */
+        type(28, \"one\");
+        host.sendTap(node(AmProtocol.EV_TAP, 29), 29, epoch());
+        host.sendTextChange(node(AmProtocol.EV_TEXT_CHANGE, 28), 28, \"two\", epoch());
+        tap(29);
+        hides(\"\\none\\n\");
+        hides(\"\\ntwo\\n\");
+        same(draft(), \"one\\n\\ntwo\", \"the draft after two refusals\");
+        /* A refused write without text takes neither of them away. */
+        write(\"like:1:2\");
+        same(draft(), \"one\\n\\ntwo\", \"the draft after a refused like\");
+        /* A failure of another service is none of the store, whatever the toast is. */
+        restart();
+        open(\"/photo/2\");
+        backend.getNativeEffectRegistry().register(\"native.share\", (id, service, body, done) -> done.complete(-26, \"\"));
+        type(28, \"better\");
+        tap(29);
+        shows(\"\\nComment posted!\\n\");
+        tap(21);
+        shows(\"\\nbetter\\n\");
+        shows(\"\\nThat didn't work\\n\");
+        same(draft(), \"\", \"the draft after Share failed\");
+        stored(\"comments\", \"2|kept\\n2|better\\n\");
+        back();
+        open(\"/profile/5\");
+        event(3, 5);
+        shows(\"\\nFollowing\\n\");
+        back();
+        /* A refusal after a refresh, and one while it runs. Neither the number of merges nor the timer replaces the toast. */
+        tap(2);
+        stored(\"sync_merges\", 1);
+        same(write(\"like:1:2\"), REFUSED, \"the answer\");
+        shows(\"Not saved\");
+        hides(\"HLC Sync\");
+        check(host.sendTap(node(AmProtocol.EV_TAP, 2), 2, epoch()) == AmProtocol.AM_OK, \"tap Refresh\");
+        same(label(2), \"Syncing\", \"the button during a refresh\");
+        same(write(\"like:1:2\"), REFUSED, \"the answer during a refresh\");
+        stored(\"sync_merges\", 2);
+        shows(\"Not saved\");
+        same(label(2), \"Refresh\", \"the button after a refusal\");
+        open(\"/profile/5\");
+        shows(\"\\nFollow\\n\");
+        app.onDestroy();
+    }
+
+    /** Answers that the page draws late: a tap while a refresh is queued, and Back before a refusal. */
+    private static void lateTest() throws Exception {
+        start();
+        tap(2);
+        write(\"like:12:0\");
+        restart();
+        open(\"/photo/12\");
+        same(like(12), \"\\u2661 936\", \"the like button before the refresh\");
+        /* The refresh replays the same old like, which loses. Its answer is queued and not yet drawn. */
+        tapQueued(2);
+        root.turn();
+        stored(\"sync_merges\", 2);
+        stored(\"likes\", \"\");
+        stored(\"unlikes\", \"12\");
+        tapQueued(100012);
+        same(like(12), \"\\u2665 937\", \"the like button right after the tap\");
+        root.turn(); /* one queued answer, not the whole queue */
+        same(like(12), \"\\u2665 937\", \"the like button after one refresh answer\");
+        turns();
+        same(like(12), \"\\u2665 937\", \"the like button after the queued refresh answer\");
+        stored(\"likes\", \"12\");
+        /* So the next tap unlikes, as the heart that the user sees says it should. */
+        tap(100012);
+        same(like(12), \"\\u2661 936\", \"the like button after the next tap\");
+        stored(\"likes\", \"\");
+        stored(\"unlikes\", \"12\");
+        /* A write of another device that wins is no different. The user likes and unlikes before it is drawn, and
+           the last write of this phone is the one that the page has to show. */
+        back();
+        open(\"/photo/1\");
+        check(queue(\"sync_remote:like:1:1:1700000090000:9\").startsWith(\"0 db:tx=\"), \"the newer like is refused\");
+        stored(\"likes\", \"1\");
+        tapQueued(100001);
+        tapQueued(100001);
+        root.turn(); /* the newer remote answer alone */
+        same(like(1), \"\\u2661 463\", \"the like button after one newer remote answer\");
+        turns();
+        same(like(1), \"\\u2661 463\", \"the like button after a queued newer like and two taps\");
+        stored(\"likes\", \"\");
+        stored(\"unlikes\", \"12,1\");
+        /* Back, and another photo, before the store refuses a comment. The refused text belongs to its own photo. */
+        back();
+        open(\"/photo/2\");
+        full = true;
+        type(28, \"later\");
+        tapQueued(29);
+        pressBack();
+        tapQueued(400001);
+        turns();
+        full = false;
+        shows(\"\\nNot saved\\n\");
+        same(draft(), \"\", \"the draft of the other photo after the refusal\");
+        type(28, \"other\");
+        back();
+        open(\"/photo/2\");
+        same(draft(), \"later\", \"the refused comment when its photo is opened again\");
+        back();
+        open(\"/photo/1\");
+        same(draft(), \"other\", \"the draft of the other photo, still its own\");
+        back();
+        open(\"/photo/2\");
+        same(draft(), \"later\", \"the refused comment after another round trip\");
+        app.onDestroy();
+    }
+
+    /** A refused like with two refreshes behind it. The refusal sends the newest number of merges, and the answers of the
+        refreshes come after it with that number and an older one. Neither may replace the toast or turn the number back. */
+    private static void staleCountTest() throws Exception {
+        start();
+        tapQueued(100001);
+        tapQueued(2);
+        tapQueued(2);
+        full = true;
+        root.turn(); /* the store refuses the like */
+        full = false;
+        stored(\"sync_merges\", 0);
+        root.turn(); root.turn(); /* it takes both refreshes, whose answers now wait behind the refusal */
+        stored(\"sync_merges\", 2);
+        hides(\"Not saved\");
+        root.turn(); /* the refusal */
+        int late = 0;
+        for (boolean more = true; more; late++) {
+            shows(\"photos \\u00b7 DB tx #2 \\u00b7 HLC 2 \\u00b7 Not saved\\n\");
+            same(like(1), \"\\u2661 463\", \"the refused like after \" + late + \" late answers\");
+            try { root.turn(); } catch (NoSuchElementException e) { more = false; }
+        }
+        check(late > 2, \"only \" + (late - 1) + \" answers came after the refusal\");
+        turns(); /* the timers of the like and the refreshes */
+        shows(\"HLC 2 \\u00b7 Not saved\\n\");
+        /* The next refresh is news again. */
+        tap(2);
+        shows(\"HLC 3 \\u00b7 Synced\\n\");
+        app.onDestroy();
+    }
+
+    /** One answer at a time. A late first answer must not undo the tap that followed it. */
+    private static void raceTest() throws Exception {
+        start();
+        /* Like and unlike before the first store operation runs. Each answer keeps the sequence of its own
+           tap, so delivering the first answer can't refill the heart or corrupt the third tap. */
+        tapQueued(100001);
+        tapQueued(100001);
+        root.turn(); /* the like reaches the store */
+        stored(\"likes\", \"1\");
+        root.turn(); /* then the unlike */
+        stored(\"likes\", \"\");
+        root.turn(); /* only the first tap's answer */
+        same(like(1), \"\\u2661 463\", \"the heart after only the late like answer\");
+        tapQueued(100001);
+        turns();
+        same(like(1), \"\\u2665 464\", \"the heart after the third tap\");
+        stored(\"likes\", \"1\");
+        restart();
+        same(like(1), \"\\u2665 464\", \"the heart after a restart\");
+        /* A refresh captured before two taps is older than both, even though its store work runs first. */
+        tapQueued(2);
+        host.enqueueDeepLinkRoute(\"/photo/12\");
+        check(host.drainNextDeepLink() == AmProtocol.AM_OK, \"open photo 12 while the refresh is queued\");
+        tapQueued(100012);
+        tapQueued(100012);
+        root.turn(); root.turn(); root.turn(); /* refresh, like and unlike reach the store */
+        root.turn(); /* only the refresh answer */
+        same(like(12), \"\\u2661 936\", \"the heart after only the queued refresh answer\");
+        turns();
+        same(like(12), \"\\u2661 936\", \"the heart after the refresh and two taps\");
+        back();
+        /* Save follows the same queue. */
+        swipeQueued(1);
+        swipeQueued(1);
+        root.turn(); root.turn();
+        stored(\"saved\", \"\");
+        hides(\"* #1\");
+        root.turn();
+        hides(\"* #1\");
+        swipeQueued(1);
+        turns();
+        shows(\"* #1\");
+        stored(\"saved\", \"1\");
+        /* So does Follow, whose field is a profile rather than a photo. */
+        open(\"/profile/3\");
+        tapQueued(40);
+        tapQueued(40);
+        root.turn(); root.turn();
+        stored(\"follows\", \"\");
+        shows(\"\\nFollow\\n\");
+        root.turn();
+        shows(\"\\nFollow\\n\");
+        hides(\"\\nFollowing\\n\");
+        tapQueued(40);
+        turns();
+        shows(\"\\nFollowing\\n\");
+        stored(\"follows\", \"3\");
+        back();
+        /* A local Save or Follow answer also has to draw a write that no tap drew first. */
+        write(\"save:2:1\");
+        shows(\"* #2\");
+        open(\"/profile/4\");
+        write(\"follow:4:1\");
+        shows(\"\\nFollowing\\n\");
+        back();
+        /* A comment posted after a refusal can be stored before that refusal is drawn. It stays. */
+        write(\"like:2:0\");
+        open(\"/photo/2\");
+        full = true;
+        type(28, \"refused one\");
+        tapQueued(29);
+        root.turn(); /* the refusal is queued now */
+        full = false;
+        typeQueued(28, \"stored later\");
+        tapQueued(29);
+        tapQueued(100002); /* a like that the store hasn't seen yet */
+        shows(\"\\nstored later\\n\");
+        root.turn(); /* only the late refusal */
+        same(like(2), \"\\u2665 507\", \"the unstored like after a comment refusal\");
+        shows(\"\\nstored later\\n\");
+        hides(\"\\nrefused one\\n\");
+        same(draft(), \"refused one\", \"the refused draft beside the stored comment\");
+        turns();
+        shows(\"\\nstored later\\n\");
+        stored(\"comments\", \"2|stored later\\n\");
+        /* A draft also survives Photo to Profile to Back. */
+        type(28, \"profile draft\");
+        tap(52);
+        back();
+        same(draft(), \"profile draft\", \"the draft after Photo, Profile, Back\");
+        back();
+        /* A local like is in the queue when a losing remote write answers. Delivering only that answer must
+           not draw the old stored state over the tap. */
+        write(\"like:5:0\");
+        open(\"/photo/5\");
+        tapQueued(100005);
+        queue(\"sync_remote:like:5:1:1700000000001:2\");
+        root.turn(); /* the local like reaches the store */
+        root.turn(); /* only the losing remote answer */
+        check(like(5).startsWith(\"\\u2665\"), \"the heart after only a losing remote answer is \" + like(5));
+        turns();
+        stored(\"likes\", \"1,2,5\");
+        /* A refused write starts the page over from the store. A tap that the store hasn't seen yet must stay on
+           the page meanwhile, or the next tap would ask for what the store already has. */
+        write(\"like:5:0\");
+        full = true;
+        queue(\"like:8:1\");
+        full = false;
+        tapQueued(100005);
+        same(like(5), \"\\u2665 636\", \"the heart after the tap\");
+        root.turn(); /* the lists of the refusal would come now */
+        same(like(5), \"\\u2665 636\", \"the unstored like after a refused write\");
+        tapQueued(100005);
+        turns();
+        same(like(5), \"\\u2661 635\", \"the heart after the refusal and two taps\");
+        stored(\"likes\", \"1,2\");
+        tap(100005);
+        same(like(5), \"\\u2665 636\", \"the heart after the next tap\");
+        stored(\"likes\", \"1,2,5\");
+        app.onDestroy();
+    }
+
+    /** What a list of the store has, as sorted JSON. */
+    private static String sorted(String key) {
+        java.util.TreeSet<Integer> ids = new java.util.TreeSet<>();
+        for (String id : String.valueOf(DISK.getOrDefault(key, \"\")).split(\",\")) if (!id.isEmpty()) ids.add(Integer.valueOf(id));
+        return ids.toString().replace(\" \", \"\");
+    }
+
+    /** The writes that alienpic_store_test.aln gives to the reference, of this and other devices, and what it has after each. */
+    private static void mergeTest() throws Exception {
+        start();
+        int n = 0;
+        for (String line : new String(Files.readAllBytes(Paths.get(System.getProperty(\"merges\"))), StandardCharsets.UTF_8).split(\"\\n\")) {
+            String[] p = line.split(\"\\t\");
+            same(send(\"touch.bridge.db.v1\", p[0]), \"0 db:tx=\" + ++n, \"the answer to \" + p[0]);
+            same(sorted(\"likes\") + sorted(\"unlikes\") + sorted(\"saved\") + sorted(\"follows\") + DISK.get(\"sync_merges\"), p[1], \"the state after \" + p[0] + \", number \" + n);
+            if (n % 50 == 0) restart();
+        }
+        same(n, 500, \"the number of writes\");
+        app.onDestroy();
+        /* Many writes, then an unlike, then a refresh, whose like of photo 12 is older. */
+        DISK.clear();
+        start();
+        for (int i = 0; i < 83; i++) write(\"comment:0:x\");
+        write(\"like:12:0\");
+        tap(2);
+        stored(\"likes\", \"\");
+        stored(\"unlikes\", \"12\");
+        app.onDestroy();
+    }
+
+    /** With no room for the file, a write leaves the store and the page, and says so. */
+    private static void fullTest() throws Exception {
+        start();
+        write(\"comment:0:x\");
+        for (int i = 0; i < 2; i++) {
+            Map<String, Object> before = new HashMap<>(DISK);
+            full = true;
+            tap(100001);
+            same(like(1), \"\\u2661 463\", \"the like button without room\");
+            shows(\"Not saved\");
+            open(\"/photo/2\");
+            type(28, \"later\" + i);
+            tap(29);
+            same(draft(), \"later\" + i, \"the draft without room\");
+            hides(\"\\nlater\" + i);
+            same(DISK, before, \"the store without room\");
+            full = false;
+            tap(29);
+            shows(\"\\nlater\" + i);
+            stored(\"tx\", i + 2);
+            back();
+        }
+        stored(\"likes\", \"\");
+        app.onDestroy();
+    }
+
+    /** Writes of other devices. The newer clock wins, then the higher device, also after a restart. */
+    private static void syncTest() throws Exception {
+        start();
+        /* The app sends at most 280 bytes, but a request may use the 8,192 bytes of a native effect body. The
+           only matching character is the last of 7,800, so any shorter cut finds nothing. */
+        String longText = \" \".repeat(7799) + \"6\";
+        same(longText.length() + \" \" + send(\"touch.bridge.db.v1\",
+            \"{\\\"store\\\":\\\"alienpic_main\\\",\\\"mode\\\":\\\"aql\\\",\\\"query\\\":\\\"search:\\\"}\\n\" + longText),
+            \"7800 0 bm25:1\", \"a search of 7,800 characters\");
+        shows(\"BM25: 1 hits \\u00b7 Europa #6 by @luma\");
+        tap(2);
+        same(Handler.delay, 650L, \"the time of a refresh\");
+        stored(\"likes\", \"12\");
+        stored(\"sync_merges\", 1);
+        write(\"like:12:0\");
+        stored(\"unlikes\", \"12\");
+        restart();
+        /* The app starts to count again after a restart, so this brings the same old like. */
+        tap(2);
+        stored(\"likes\", \"\");
+        stored(\"unlikes\", \"12\");
+        /* An old like that loses is still one merge, as in the reference. */
+        stored(\"sync_merges\", 2);
+        String[][] steps = {
+            {\"sync_remote:like:1:1:1700000090000:9\", \"1\", \"\"}, {\"sync_remote:like:1:0:1700000089999:10\", \"1\", \"\"},
+            {\"sync_remote:like:1:0:1700000090000:8\", \"1\", \"\"}, {\"sync_remote:like:1:0:1700000090000:10\", \"\", \"1\"},
+            {\"sync_remote:like:1:1:1700000090000:10\", \"\", \"1\"}, {\"sync_remote:like:1:0:1700000090000:10\", \"\", \"1\"},
+            {\"sync_remote:like:1:1:1700000090001:2\", \"1\", \"\"}, {\"\", \"\", \"1\"}, {\"sync_remote:like:1:1:1700000090001:9\", \"\", \"1\"}};
+        for (String[] s : steps) {
+            if (s[0].isEmpty()) tap(100001);
+            else check(write(s[0]).startsWith(\"0 db:tx=\"), s[0] + \" is refused\");
+            stored(\"likes\", s[1]);
+            same(like(1), s[1].isEmpty() ? \"\\u2661 463\" : \"\\u2665 464\", \"the like button after \" + s[0]);
+        }
+        stored(\"unlikes\", \"12,1\");
+        stored(\"sync_merges\", 10);
+        shows(\"photos \\u00b7 DB tx #4 \\u00b7 HLC 10\");
+        write(\"sync_remote:save:2:1:1700000090000:2\");
+        stored(\"saved\", \"2\");
+        shows(\"* #2\");
+        write(\"sync_remote:save:2:0:1700000090001:2\");
+        stored(\"saved\", \"\");
+        hides(\"* #2\");
+        open(\"/profile/3\");
+        write(\"sync_remote:follow:3:1:1700000090000:2\");
+        shows(\"\\nFollowing\\n\");
+        write(\"sync_remote:follow:3:0:1700000090001:7\");
+        shows(\"\\nFollow\\n\");
+        stored(\"follows\", \"\");
+        restart();
+        write(\"sync_remote:follow:3:1:1700000090001:6\");
+        stored(\"follows\", \"\");
+        write(\"sync_remote:follow:3:1:1700000090001:8\");
+        stored(\"follows\", \"3\");
+        app.onDestroy();
+    }
+
+    /** After an update from an older version, which stored its clock without a counter, a refresh does not undo a new unlike. */
+    private static void updateTest() throws Exception {
+        DISK.put(\"tx\", 2);
+        DISK.put(\"sync_merges\", 1);
+        DISK.put(\"hlc_clock\", 1700000082001L);
+        DISK.put(\"likes\", \"12\");
+        for (int i = 0; i < 2; i++) { /* The second start changes no clock. */
+            start();
+            write(\"like:12:0\");
+            tap(2);
+            stored(\"tx\", 4 + 2 * i);
+            stored(\"likes\", \"\");
+            stored(\"unlikes\", \"12\");
+            app.onDestroy();
+        }
+        /* A clock can stay below 1 << 47 after it has been converted. The format version, not its size, says that
+           it was converted, so restarts do not shift it again and a newer write still wins. */
+        DISK.clear();
+        DISK.put(\"tx\", 1);
+        DISK.put(\"hlc_clock\", 1000L);
+        DISK.put(\"likes\", \"4\");
+        for (int i = 0; i < 2; i++) {
+            start();
+            write(\"comment:0:x\"); /* A comment writes the version and leaves the clock alone. */
+            stored(\"version\", 1);
+            stored(\"hlc_clock\", 1000L << 16);
+            app.onDestroy();
+        }
+        start();
+        write(\"sync_remote:like:4:0:2000:2\");
+        stored(\"likes\", \"\");
+        stored(\"regs\", \"like:4=\" + (2000L << 16) + \"=2,\");
+        restart();
+        stored(\"regs\", \"like:4=\" + (2000L << 16) + \"=2,\");
+        write(\"sync_remote:like:4:1:3000:2\");
+        stored(\"likes\", \"4\");
+        restart();
+        stored(\"likes\", \"4\");
+        stored(\"regs\", \"like:4=\" + (3000L << 16) + \"=2,\");
+        app.onDestroy();
+        /* A clock at the old threshold already has a counter, so the conversion leaves it alone. */
+        DISK.clear();
+        DISK.put(\"hlc_clock\", 1L << 47);
+        start();
+        write(\"comment:0:x\");
+        stored(\"hlc_clock\", 1L << 47);
+        app.onDestroy();
+        /* The WAL budgets of the reference are not a limit of these preferences, which keep no log. */
+        DISK.clear();
+        DISK.put(\"version\", 1);
+        DISK.put(\"tx\", 65536);
+        start();
+        same(write(\"like:1:1\"), \"0 db:tx=65537\", \"a write past the frame budget of a WAL\");
+        app.onDestroy();
+    }
+
+    /** The requests of alienpic_writes.aln, one per line behind + if a store takes them and - if not. */
+    private static void requestTest() throws Exception {
+        start();
+        tap(100002);
+        event(1, 1);
+        same(like(1), \"\\u2665 464\", \"the like button before a refusal\");
+        same(write(\"like:1:2\"), REFUSED, \"the answer\");
+        same(like(1), \"\\u2661 463\", \"the like button after a refusal\");
+        same(like(2), \"\\u2665 507\", \"a stored like after a refusal\");
+        shows(\"Not saved\");
+        int tx = 1, taken = 0, refused = 0;
+        for (String line : new String(Files.readAllBytes(Paths.get(System.getProperty(\"writes\"))), StandardCharsets.UTF_8).split(\"\\n\")) {
+            String body = line.substring(1).replace('\\1', '\\n');
+            Map<String, Object> before = new HashMap<>(DISK);
+            String answer = send(\"touch.bridge.db.v1\", body);
+            if (line.charAt(0) == '+') {
+                if (!body.contains(\"\\\"sync\\\"\")) tx++;
+                same(answer, \"0 db:tx=\" + tx, \"the answer to \" + body);
+                taken++;
+            } else {
+                same(answer, REFUSED, \"the answer to \" + body);
+                same(DISK, before, \"the store after \" + body);
+                refused++;
+            }
+        }
+        check(taken > 15 && refused > 50, taken + \" and \" + refused + \" requests are too few\");
+        restart();
+        stored(\"tx\", tx);
+        same(like(1), \"\\u2665 464\", \"the like button after a restart\");
+        app.onDestroy();
+    }
+
+    /** Share and Copy Link, also where the phone has no app or clipboard for them, and a write that the store refuses. */
+    private static void serviceTest() throws Exception {
+        start();
+        open(\"/photo/2\");
+        Intent.sent = null;
+        ClipData.copied = null;
+        tap(21);
+        same(Intent.sent + \" \" + Intent.type, \"Kepler https://alienlang.github.io/alien/alienpic/ text/plain\", \"what Share sends\");
+        shows(\"Done!\");
+        tap(22);
+        same(String.valueOf(ClipData.copied), \"https://alienlang.github.io/alien/alienpic/?post=2\", \"what Copy Link copies\");
+        Intent.sent = null;
+        for (String body : new String[]{\"{}\", \"{\\\"title\\\":\\\"x\\\"}\", \"{\\\"text\\\":1}\", \"{\\\"text\\\":\\\"a\\\",\\\"other\\\":\\\"b\\\"}\", \"{\\\"text\\\":\\\"\\\\ud800\\\"}\"}) {
+            same(send(\"native.share\", body), \"-26 \", \"the answer to \" + body);
+        }
+        same(Intent.sent, null, \"what Share sends of a bad request\");
+        Context.failure = new SecurityException(\"not allowed\");
+        tap(21);
+        shows(\"\\nNot available here\\n\");
+        hides(\"Done!\");
+        same(send(\"native.clipboard\", \"{\\\"text\\\":\\\"x\\\"}\"), \"-31 \", \"Copy Link without a clipboard\");
+        Context.failure = null;
+        backend.getNativeEffectRegistry().register(\"touch.bridge.db.v1\", (id, service, body, done) -> done.complete(-26, \"\"));
+        tap(100002);
+        shows(\"\\nThat didn't work\\n\");
+        hides(\"Done!\");
+        /* The answer to a refused write is no news: the page waits for op 9, and counts no write. */
+        backend.getNativeEffectRegistry().register(\"touch.bridge.db.v1\", (id, service, body, done) -> done.complete(-26, \"db:\"));
+        tap(100002);
+        hides(\"That didn't work\");
+        shows(\"DB tx #0\");
+        app.onDestroy();
+    }
+
+    private interface Test { void run() throws Exception; }
+
+    public static void main(String[] args) throws Exception {
+        Context.prefs = prefs();
+        Test[] tests = {AlienPicTest::backTest, AlienPicTest::storeTest, AlienPicTest::commentTest, AlienPicTest::refusalTest, AlienPicTest::lateTest, AlienPicTest::staleCountTest, AlienPicTest::raceTest, AlienPicTest::syncTest, AlienPicTest::updateTest, AlienPicTest::mergeTest, AlienPicTest::fullTest,
+            AlienPicTest::requestTest, AlienPicTest::serviceTest};
+        for (int sdk : new int[]{32, 34}) {
+            Build.VERSION.SDK_INT = sdk;
+            for (int i = 0; i < tests.length; i++) {
+                at = \"SDK \" + sdk + \", test \" + (i + 1);
+                DISK.clear();
+                tests[i].run();
+            }
+        }
+        System.out.println(\"ALIENPIC_OK\");
+    }
+}
+"))

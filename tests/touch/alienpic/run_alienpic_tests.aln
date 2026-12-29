@@ -1,0 +1,160 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/alienpic/run_alienpic_tests.aln -- Tests of the AlienPic phone apps. alienpic_store_test.aln compares the store of the
+;;; iOS app with the reference. Then AlienPicActivity runs with its bytecode on the real engine, with the dev and the release
+;;; JNI library, before and after Android 13: Back, each kind of write from the tap to the store and back to the page after a
+;;; restart, comments with quotes, escapes and line breaks, writes of other devices, an update from an older version, refused
+;;; requests, a file that can't be written, and Share. It runs on a JVM against the classes of tests/touch/android_stubs.aln.
+;;; Part of `make test-touch`, or alone:
+;;;   build/alien-run --lib-dir lib --lib-dir tests/touch tests/touch/alienpic/run_alienpic_tests.aln
+;;; Android needs clang and a JDK, and iOS swiftc 6. A missing one is a [SKIP], and the result then
+;;; [PASSED-WITH-SKIPS], or a failure when ALIEN_REQUIRE_HOST_COMPILERS is 1 or true, as in CI.
+
+(import alienpic_android_driver :as ap)
+(import alienpic_writes :as aw)
+(import android_stubs :as ast)
+(import host_source_stubs :as st)
+(import touch_native_support :as ns)
+(import sh :as sh)
+(import str :as s)
+
+;; What the stubs need to run AlienPicActivity: a store, assets from a folder, a count of finish(), the last delay
+;; of a timer, a record of what the clipboard got and of what goes to another app, and a phone that has neither.
+(def- run-patches () -> (list (list str))
+  (list
+    (list "android/content/Context.java" "public SharedPreferences getSharedPreferences(String n, int mode) { return null; }"
+          "public static SharedPreferences prefs; public SharedPreferences getSharedPreferences(String n, int mode) { return prefs; }")
+    (list "android/content/Context.java" "public Object getSystemService(String n) { return null; }"
+          "public static RuntimeException failure; public Object getSystemService(String n) { return failure == null && n.equals(CLIPBOARD_SERVICE) ? new ClipboardManager() : null; }")
+    (list "android/content/Context.java" "public void startActivity(Intent i) {}" "public void startActivity(Intent i) { if (failure != null) throw failure; }")
+    (list "android/content/ClipData.java" "public static ClipData newPlainText(CharSequence l, CharSequence t) { return null; }"
+          "public static CharSequence copied; public static ClipData newPlainText(CharSequence l, CharSequence t) { copied = t; return null; }")
+    (list "android/content/Intent.java" "public Intent putExtra(String k, String v) { return this; }"
+          "public static String sent, type; public Intent putExtra(String k, String v) { sent = v; return this; }")
+    (list "android/content/Intent.java" "public Intent setType(String t) { return this; }" "public Intent setType(String t) { type = t; return this; }")
+    (list "android/os/Handler.java" "{ DELAYED.add(r); return true; }" "{ DELAYED.add(r); delay = ms; return true; } public static long delay;")
+    (list "android/content/res/AssetManager.java" "throw new FileNotFoundException(p);" "return new FileInputStream(new File(System.getProperty(\"assets\"), p));")
+    (list "android/app/Activity.java" "public void finish() {}" "public int finished; public void finish() { finished++; }")))
+
+;; The strict classes keep the Back dispatcher of android_stubs.aln, because a page calls it when it runs.
+(def- dispatcher-p ((file str)) -> bool (equal file "android/window/OnBackInvokedDispatcher.java"))
+
+;; Write whole classes, as (file . text after the package line). Returns 0.
+(def- write-classes ((dir str) (files (list (pair str str)))) -> i64 (!fs !exec)
+  (cond ((null files) 0)
+        ((dispatcher-p (car (car files))) (write-classes dir (cdr files)))
+        (t (let* ((file (car (car files))) (p (sh/path-join dir file)))
+             (sh/mkdir-p (sh/dirname p))
+             (write-file p (cat "package " (s/replace-all (sh/dirname file) "/" ".") ";\n" (cdr (car files))))
+             (write-classes dir (cdr files))))))
+
+;; Add members to generated classes, before the closing brace of each file. Returns 0.
+(def- add-members ((dir str) (files (list (pair str str)))) -> i64 (!fs !fs-ro)
+  (if (null files) 0
+    (let* ((p (sh/path-join dir (car (car files)))) (txt (read-file p)))
+      (write-file p (cat (sub txt 0 (s/last-index-of txt "}")) (cdr (car files)) "\n}\n"))
+      (add-members dir (cdr files)))))
+
+;; Replace a text in generated classes, except the Back dispatcher with null. A text that is no longer there is an error.
+(def- patch ((dir str) (patches (list (list str)))) -> i64 (!fs !fs-ro)
+  (cond ((null patches) 0)
+        ((equal (nth 1 (car patches)) "new OnBackInvokedDispatcher()") (patch dir (cdr patches)))
+        (t (let* ((x (car patches)) (p (sh/path-join dir (nth 0 x))) (txt (read-file p)))
+             (if (s/contains txt (nth 1 x)) (write-file p (s/replace-all txt (nth 1 x) (nth 2 x)))
+               (error (cat "run_alienpic_tests: no `" (nth 1 x) "` in " (nth 0 x))))
+             (patch dir (cdr patches))))))
+
+;; Write the Android classes for the drivers to dir.
+(def- write-android ((dir str)) -> i64 (!fs !fs-ro !exec)
+  (progn (ast/write-stubs dir) (write-classes dir (st/java-classes)) (patch dir (st/java-patches))
+         (add-members dir (st/java-members)) (patch dir (run-patches))))
+
+;; Compile the drivers with the host and AlienPicActivity to dir/classes. Returns the number of failures.
+(def- compile-java ((dir str) (javac str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((stubs (cat dir "/stubs")) (one (cat dir "/AlienPicTest.java")) (app (cat dir "/AlienPicApp.java")))
+    (sh/mkdir-p (cat dir "/classes"))
+    (write-android stubs)
+    (write-file one (ap/test-java))
+    (write-file app (ap/app-java))
+    (write-file (cat dir "/writes.txt") (aw/bodies-text))
+    (+ (ns/run "Merges of the reference store of AlienPic" (append (store-test) (list "--merges" (cat dir "/merges.txt"))))
+       (ns/run "AlienPic Android driver compile"
+         (list javac "-nowarn" "-encoding" "UTF-8" "-sourcepath"
+               (cat stubs ":ext/touch/android/src/main/java:ext/touch/android/sdk/java:examples/alienpic/android/src")
+               "-d" (cat dir "/classes") one app)))))
+
+;; Compile one typed Alien source to an object for this machine.
+(def- leaf ((what str) (src str) (obj str) (extra (list str))) -> i64 (!io !exec)
+  (ns/run what (append (list "build/alien" "--alien-s" "--hidden" "--target" (ns/dbm-host-alien-target) "-O2" "--verify-ir")
+                       (append extra (list "--file" src "--out-obj" obj)))))
+
+;; Build the JNI library of run_touch_tests.aln into dir/dev and dir/release: am_touch_jni_bridge.aln has the JNI entry points
+;; of the host and the SDK. The library stays mapped for attached Java threads. Returns the number of failures.
+(def- build-jni ((dir str) (clang str) (home str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((jni (cat dir "/am_jni_leaf_s.o")) (sdk (cat dir "/am_sdk_leaf_s.o")) (host (cat dir "/am_android_leaf_s.o"))
+         (bridge (cat dir "/am_touch_jni_bridge.o"))
+         (bad (+ (leaf "AlienPic JNI leaf" "lib/touch/am_jni_leaf_s.aln" jni nil)
+                 (leaf "AlienPic SDK leaf" "ext/touch/android/sdk/am_sdk_leaf_s.aln" sdk (list "--allow-fp-simd"))
+                 (leaf "AlienPic host leaf" "ext/touch/android/am_android_leaf_s.aln" host (list "--allow-static-mut"))
+                 (ns/run "AlienPic JNI bridge"
+                   (list "build/alien" "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi,try" "--lib-prefix" "am_touch_"
+                         "--function-sections" "-Os" "--target" (ns/dbm-host-alien-target)
+                         "--file" "ext/touch/android/am_touch_jni_bridge.aln" "--out-obj" bridge))))
+         (cc (list clang "-shared" "-fPIC" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"
+                   (cat "-I" home "/include") (cat "-I" home "/include/linux")
+                   "-Wl,-z,nodelete" "ext/touch/android/am_jni_bridge.c" bridge jni sdk host "-pthread" "-o")))
+    (sh/mkdir-p (cat dir "/dev"))
+    (sh/mkdir-p (cat dir "/release"))
+    (if (not (= bad 0)) bad
+      (+ (ns/run "AlienPic JNI library, dev" (append cc (cons (cat dir "/dev/libalien_touch_jni.so") (ns/jni-core-link dir))))
+         (ns/run "AlienPic JNI library, release"
+           (append cc (cons (cat dir "/release/libalien_touch_jni.so") (cons "-DALIEN_TOUCH_RELEASE" (ns/jni-core-rel-link dir)))))))))
+
+;; Compile the bytecode of AlienPic to dir/assets.
+(def- build-app ((dir str)) -> i64 (!io !fs !exec)
+  (let ((eb (cat dir "/emit_bytecode")))
+    (sh/mkdir-p (cat dir "/assets"))
+    (+ (ns/run "AlienPic bytecode compiler" (list "build/alien" "--lib-dir" "lib" "--file" "examples/touch/emit_bytecode.aln" "--bin" eb))
+       (ns/run "AlienPic bytecode" (list eb "examples/alienpic/alienpic.aln" (cat dir "/assets/alienpic.ambc"))))))
+
+;; Run the drivers on one build of the JNI library.
+(def- run-java ((dir str) (java str) (build str)) -> i64 (!io !exec)
+  (ns/run (cat "AlienPic on Android: Back, writes, comments, other devices, refused requests and Share, " build)
+    (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir "/" build) "-cp" (cat dir "/classes") (cat "-Dassets=" dir "/assets")
+          (cat "-Dwrites=" dir "/writes.txt") (cat "-Dmerges=" dir "/merges.txt") "com.alien.touch.alienpic.AlienPicTest")))
+
+;; Build all parts in dir, then run both builds. Returns the number of failures.
+(def- android ((dir str) (clang str) (javac str) (java str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((bad (+ (build-app dir) (build-jni dir clang (ns/parent-dir (ns/parent-dir javac))) (compile-java dir javac))))
+    (if (= bad 0) (+ (run-java dir java "dev") (run-java dir java "release")) bad)))
+
+;; The command of the store test.
+(def- store-test () -> (list str)
+  (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "examples/alienpic/mvc" "tests/touch/alienpic/alienpic_store_test.aln"))
+
+;; Run the store test and return its failures and skips. Without swiftc it skips the iOS part and still exits with 0, so a
+;; [PASS] of ns/run would hide that.
+(def- store () -> (pair i64 i64) (!io !exec)
+  (let* ((r (sh/exec-cmd (store-test) "")) (skips (if (s/contains (at r 1) "[SKIP]") 1 0)))
+    (print (at r 1))
+    (if (equal (at r 2) "") nil (print-err (at r 2)))
+    (cond ((not (= (at r 0) 0)) (print-err (cat "[FAIL] AlienPic store: the reference and iOS (rc=" (str (at r 0)) ")")) (cons 1 skips))
+          ((= skips 0) (print "[PASS] AlienPic store: the reference and iOS") (cons 0 0))
+          (t (cons 0 skips)))))
+
+;; Run the Android part and return its failures and skips. Without its tools it is a [SKIP], or a failure where they are
+;; required.
+(def- android-or-skip () -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let ((clang (ns/find-clang)) (javac (ns/find-java-bin "javac")) (java (ns/find-java-bin "java"))
+        (must (or (sh/getenv "ALIEN_REQUIRE_HOST_COMPILERS") "")))
+    (cond ((and clang javac java (sh/file-p (cat (ns/parent-dir (ns/parent-dir javac)) "/include/jni.h")))
+           (cons (sh/with-temp-dir "alienpic-android" (lambda ((dir str)) (android dir clang javac java))) 0))
+          ((or (equal must "1") (equal must "true"))
+           (print-err "[FAIL] run_alienpic_tests: clang or a JDK with jni.h not found, but ALIEN_REQUIRE_HOST_COMPILERS is set") (cons 1 0))
+          (t (print "[SKIP] run_alienpic_tests: Android needs clang and a JDK with jni.h") (cons 0 1)))))
+
+;; Entry point, from the root of the checkout. Exits with 1 on any failure. A run that skipped a part says so, and is no [PASS].
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((st (store)) (an (android-or-skip)) (bad (+ (car st) (car an))) (skips (+ (cdr st) (cdr an))))
+    (cond ((not (= bad 0)) (print-err (cat "[FAIL] run_alienpic_tests: " (str bad) " failed")) 1)
+          ((= skips 0) (print "[PASS] run_alienpic_tests") 0)
+          (t (print (cat "[PASSED-WITH-SKIPS] run_alienpic_tests: " (str skips) " of 2 parts skipped, which are NOT verified")) 0))))
