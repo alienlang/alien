@@ -1027,6 +1027,274 @@
              (equal fl-exact-4b (cat (pt/utf8-enc 128512) "abc"))
              (equal fl-2euro (cat euro euro)))))))
 
+;; Rows of a profile as "name calls self total" lines.
+(def- rows-text ((xs (list prof/Row)) (acc (list str))) -> str
+  (if (null xs)
+    (string-join (reverse acc) "|")
+    (let ((x (car xs)))
+      (rows-text (cdr xs)
+        (cons (cat (prof/row-name x) " " (str (prof/row-calls x)) " " (str (prof/row-self x)) " " (str (prof/row-total x))) acc)))))
+
+;; Rows and GC counters of parsed text in fmt with the symbol table syms, or the error message.
+(def- show ((fmt str) (text str) (syms prof/Symtab)) -> str
+  (match (prof/parse-format fmt text syms)
+    ((r/Err e) (cat "ERR " e))
+    ((r/Ok p) (rows-text (prof/profile-rows p) nil))))
+
+;; show without symbols.
+(def- show0 ((fmt str) (text str)) -> str
+  (show fmt text (no-syms)))
+
+;; Folded lines "root;f<i * step mod n> 1" for i in 0..n.
+(def- many-folded ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (many-folded (fx+ i 1) n (strbuf-push-str! sb (cat "root;f" (str (fxmod (fx* i 7) n)) ";leaf;f" (str (fxmod (fx* i 7) n)) " " (str (fx+ 1 (fxmod i 3))) "\n")))))
+
+;; Checks every row of many-folded(n): f<i> has the self and total weight of its one line, root and leaf hold the rest.
+(def- many-ok ((rows (list prof/Row)) (n i64) (sum i64)) -> bool
+  (if (null rows)
+    (fx= n 0)
+    (let* ((x (car rows))
+           (nm (prof/row-name x)))
+      (if (or (equal nm "root") (equal nm "leaf"))
+        (and (fx= (prof/row-self x) 0) (fx= (prof/row-total x) sum) (many-ok (cdr rows) n sum))
+        (and (fx= (prof/row-self x) (prof/row-total x)) (fx>= (prof/row-self x) 1) (many-ok (cdr rows) (fx- n 1) sum))))))
+
+;; Rows in falling self order with ties by name.
+(def- sorted-p ((rows (list prof/Row))) -> bool
+  (or (null rows) (null (cdr rows))
+      (let ((a (car rows))
+            (b (cadr rows)))
+        (and (or (fx> (prof/row-self a) (prof/row-self b)) (and (fx= (prof/row-self a) (prof/row-self b)) (name-lt (prof/row-name a) (prof/row-name b) 0)))
+             (sorted-p (cdr rows))))))
+
+;; Bytewise a < b from byte i on.
+(def- name-lt ((a str) (b str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len b)) nil)
+    ((fx>= i (len a)) t)
+    ((fx= (byte a i) (byte b i)) (name-lt a b (fx+ i 1)))
+    (t (fx< (byte a i) (byte b i)))))
+
+;; "f0 calls=1 .." PROFILE_TOP rows of falling name order with weights 5, 3, 5, 3, ..
+(def- tie-text ((i i64) (sb !strbuf)) -> str
+  (if (fx< i 0)
+    (strbuf-to-str sb)
+    (tie-text (fx- i 1) (strbuf-push-str! sb (cat "  at f" (str i) " calls=1 cycles=" (if (fx= (fxmod i 2) 0) "5" "3") "\n")))))
+
+;; Sum of the weights of the folded lines "path w" whose path is key or lies below it, straight from the text.
+(def- naive-weight ((lines (list str)) (key str) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (let* ((ln (car lines))
+           (k (len key))
+           (hit (and (fx> (len ln) k) (equal (sub ln 0 k) key) (or (fx= (byte ln k) 32) (fx= (byte ln k) 59))))
+           (sp (string-find ln " " 0)))
+      (naive-weight (cdr lines) key (if hit (fx+ acc (prof/parse-uint (sub ln (fx+ sp 1) (len ln)))) acc)))))
+
+;; Letter a..g picked by s / k.
+(def- letter ((s i64) (k i64)) -> str
+  (sub "abcdefg" (fxmod (fx/ s k) 7) (fx+ (fxmod (fx/ s k) 7) 1)))
+
+;; Folded lines over the paths a..g of depth 1 to 4 picked by a small generator.
+(def- tree-text ((s i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (tree-text (fxmod (fx+ (fx* s 1103515245) 12345) 2147483648) (fx- n 1)
+      (strbuf-push-str! sb (cat (letter s 64) (if (fx> (fxmod s 5) 0) (cat ";x" (letter s 512) "yz") "")
+                                (if (fx> (fxmod s 5) 1) (cat ";longer-name-" (letter s 4096)) "")
+                                (if (fx> (fxmod s 5) 3) (cat ";" (letter s 32768)) "") " " (str (fx+ 1 (fxmod (fx/ s 7) 50))) "\n")))))
+
+;; True when the diff tooltip of every path in lines shows the before weight summed straight from the before text.
+(def- diff-ok ((lines (list str)) (before (list str)) (after (list str)) (svg str)) -> bool
+  (or (null lines)
+      (let* ((ln (car lines))
+             (key (sub ln 0 (string-find ln " " 0)))
+             (leaf (pt/last-component (string-join (pt/split-byte key 59) (bytes-byte 1))))
+             (b (naive-weight before key 0))
+             (a (naive-weight after key 0)))
+        (and (contains-p svg (cat "<title>" leaf "&#10;before " (prof/fmt-num b) " -&gt; after " (prof/fmt-num a) " samples ("))
+             (diff-ok (cdr lines) before after svg)))))
+
+;; perf lines of n samples with a distinct address each, all named g<i mod 3>.
+(def- perf-many ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (perf-many (fx+ i 1) n (strbuf-push-str! sb (cat "p 1 1.0: 1 c:\n\t" (str (fx+ 100000 i)) " g" (str (fxmod i 3)) "+0x1 (/x/bin)\n\n")))))
+
+;; True when a quote, backslash or control byte after each number k..14 of plain bytes is found at its exact offset.
+(def- str-offsets-ok ((k i64)) -> bool
+  (or (fx> k 14)
+      (let ((pre (rep-piece (bytes-byte 233) k (strbuf-new 16))))
+        (and (match (prof/json-decode (cat "\"" pre (bytes-byte 31) "abcdefgh\""))
+               ((r/Err e) (equal e (cat "raw control byte inside JSON string at byte " (str (fx+ k 1)))))
+               ((r/Ok _v) nil))
+             (match (prof/json-decode (cat "\"" pre " !#[]~\\\\" pre "\\t" pre "\""))
+               ((r/Ok (prof/JStr s)) (equal s (cat pre " !#[]~\\" pre (bytes-byte 9) pre)))
+               (_ nil))
+             (match (prof/json-decode (cat "\"" pre "\" x"))
+               ((r/Err e) (equal e (cat "trailing data after JSON value at byte " (str (fx+ k 3)))))
+               ((r/Ok _v) nil))
+             (match (prof/json-decode (cat "\"" pre))
+               ((r/Err e) (equal e "unterminated JSON string"))
+               ((r/Ok _v) nil))
+             (str-offsets-ok (fx+ k 1))))))
+
+;; Rows of a one-event trace with the members body.
+(def- tr ((body str)) -> str
+  (show0 "trace" (cat "TRACE {" body "}\n")))
+
+;; TRACE and --profile-json lines read without building JSON values, and everything they must hand to the full decoder.
+(def- test-fast-json ((fails (list str))) -> (list str)
+  (let ((e2 "ERR line 1: TRACE event needs \"fn\" and an \"ns\" integer in 0..2^59"))
+    (->> fails
+      (check "fj-offsets" (and (str-offsets-ok 0) (json-bad (cat "\"a" (bytes-byte 31) "\"")) (not (json-bad "\" \""))))
+      (check "fj-trace" (equal (show0 "trace" (cat "x\nTRACE {\"fn\":\"a\",\"args\":\"(\\\"q\\\" }\\n)\",\"ret\":\"1\",\"ns\":7}\r\n"
+                                                   "TRACE { \"ns\" : 5 , \"fn\" : \"a\" } \nTRACE {\"ns\":0,\"fn\":\"b\"}"))
+                               "a 2 -1 12|b 1 -1 0"))
+      (check "fj-first-wins" (equal (tr "\"fn\":\"a\",\"fn\":\"b\",\"ns\":1,\"ns\":2") "a 1 -1 1"))
+      (check "fj-near-keys" (equal (tr "\"fnn\":\"x\",\"nsx\":4,\"f\":\"y\",\"n\":3,\"fn\":\"a\",\"ns\":1") "a 1 -1 1"))
+      (check "fj-escaped-key" (equal (tr "\"\\u0066n\":\"a\",\"ns\":1") "a 1 -1 1"))
+      (check "fj-escaped-name" (equal (tr "\"fn\":\"a\\u0041\\\"\",\"ns\":1") "aA\" 1 -1 1"))
+      (check "fj-other-kinds" (equal (tr "\"a\":[1,{}],\"b\":null,\"c\":-1.5e3,\"fn\":\"a\",\"ns\":1") "a 1 -1 1"))
+      (check "fj-limits" (and (equal (tr "\"fn\":\"a\",\"ns\":576460752303423488") "a 1 -1 576460752303423488")
+                              (equal (tr "\"fn\":\"a\",\"ns\":576460752303423489") e2)
+                              (equal (tr "\"fn\":\"a\",\"ns\":1000000000000000000") e2) (equal (tr "\"fn\":\"a\",\"ns\":-1") e2)
+                              (equal (tr "\"fn\":\"a\",\"ns\":\"1\",\"ns\":5") e2) (equal (tr "\"fn\":12,\"ns\":1") e2)
+                              (equal (tr "\"fn\":\"\",\"ns\":1") e2) (equal (tr "\"fn\":\"a\"") e2) (equal (tr "\"ns\":1") e2)))
+      (check "fj-bad" (and (equal (tr "\"fn\":\"a\",\"ns\":01") "ERR line 1: malformed TRACE event: leading zero in JSON number at byte 15")
+                           (equal (tr "\"fn\":\"a\",\"ns\":1,") "ERR line 1: malformed TRACE event: expected a JSON object key at byte 17")
+                           (equal (tr "\"fn\":\"a\",\"ns\":1.") "ERR line 1: malformed TRACE event: invalid JSON number at byte 15")
+                           (equal (tr "\"fn\":\"a\\x\",\"ns\":1") "ERR line 1: malformed TRACE event: invalid JSON escape at byte 8")
+                           (equal (tr "\"r\":\"\\x\",\"fn\":\"a\",\"ns\":1") "ERR line 1: malformed TRACE event: invalid JSON escape at byte 6")
+                           (equal (tr "\"fn\":\"a\",\"ns\":1}") "ERR line 1: malformed TRACE event: trailing data after JSON value at byte 17")
+                           (equal (tr "\"r\":\"\\\\\",\",\"fn\":\"a\",\"ns\":1") "ERR line 1: malformed TRACE event: expected ':' at byte 13")
+                           (equal (tr "\"r\":\"\\\",\"k\":1,\"fn\":\"a\",\"ns\":1") "ERR line 1: malformed TRACE event: expected ',' or '}' at byte 10")
+                           (equal (tr "\"fn\":\"a\",\"ns\"x1") "ERR line 1: malformed TRACE event: expected ':' at byte 14")
+                           (equal (tr "\"fn\" \"a\",\"ns\":1") "ERR line 1: malformed TRACE event: expected ':' at byte 6")
+                           (equal (tr "fn\":\"a\",\"ns\":1") "ERR line 1: malformed TRACE event: expected a JSON object key at byte 1")
+                           (equal (show0 "trace" "TRACE {\"fn\":\"a\",\"ns\":1}\n\nTRACE {\"fn\":\"a") "ERR line 3: malformed TRACE event: unterminated JSON string")))
+      (check "fj-profile" (equal (show0 "auto" (cat "{\"profile\":[ {\"fn\":\"a\",\"calls\":1,\"cycles\":5} , {\"cycles\":9,\"calls\":2,\"fn\":\"b\"}] } \n"
+                                                    "{\"profile\":[{\"fn\":\"a\",\"calls\":3,\"cycles\":5,\"ns\":1}]}\n"))
+                                 "a 4 -1 10|b 2 -1 9"))
+      (check "fj-profile-units" (and (equal (show0 "auto" "{\"profile\":[{\"fn\":\"a\",\"calls\":1,\"ns\":5}]}") "a 1 -1 5")
+                                     (equal (show0 "auto" (cat "{\"profile\":[{\"fn\":\"a\",\"calls\":1,\"ns\":5}]}\n" "{\"profile\":[{\"fn\":\"b\",\"calls\":1,\"cycles\":6}]}\n"))
+                                            "a 1 -1 5")
+                                     (equal (show0 "auto" "{\"profile\":[{\"fn\":\"a\",\"calls\":1,\"cycles\":5},{\"fn\":\"b\",\"calls\":1,\"ns\":5}]}")
+                                            "ERR profile entry 1 mixes cycles and ns weights")))
+      (check "fj-profile-bad" (and (equal (show0 "auto" "{\"profile\":[{\"fn\":\"a\",\"calls\":576460752303423489,\"cycles\":5}]}")
+                                          "ERR profile entry 0 (a): \"calls\" must be an integer in 0..2^59")
+                                   (equal (show0 "auto" "{\"profile\":[{\"fn\":\"a\",\"calls\":1,\"cycles\":5},]}")
+                                          "ERR malformed profile JSON: unexpected character in JSON at byte 44")
+                                   (equal (show0 "auto" "{\"profile\":[{\"fn\":\"a\",\"calls\":1,\"cycles\":5}]}x")
+                                          "ERR malformed profile JSON: trailing data after JSON value at byte 45")
+                                   (equal (show0 "auto" "{\"profile\":[{\"fn\":\"a\",\"calls\":1,\"cycles\":5}]]")
+                                          "ERR malformed profile JSON: expected ',' or '}' at byte 44")
+                                   (equal (show0 "auto" "{\"profile\":[{\"fn\":\"a\",\"calls\":1,\"cycles\":5}}") "ERR malformed profile JSON: expected ',' or ']' at byte 43"))))))
+
+;; Rows of one folded stack of n + 1 frames.
+(def- deep ((n i64)) -> str
+  (show0 "folded" (cat (rep-piece "a;" n (strbuf-new 600)) "z 1")))
+
+;; In-place folded parsing: line and count edges, frame trimming, the 256-frame and 1024-byte limits, and weights of
+;; recursive and prefix-sharing paths checked against sums taken straight from the text.
+(def- test-fast-folded ((fails (list str))) -> (list str)
+  (let* ((k1024 (rep-piece "k" 1024 (strbuf-new 1024)))
+         (m (okp (parse (many-folded 0 500 (strbuf-new 16000)))))
+         (sum (if (null m) 0 (prof/profile-total m)))
+         (ta (tree-text 99991 90 (strbuf-new 4000)))
+         (tb (tree-text 424242 90 (strbuf-new 4000)))
+         (pa (okp (parse ta)))
+         (pb (okp (parse tb))))
+    (->> fails
+      (check "ff-edges" (equal (show0 "folded" (cat "\r\n \t \n  # c 1\n GC_COLLECTIONS=1 X=2\nGC_COLLECTIONS 4\n\ta ; b\t;c\t 5 \r\nG;b 0\na;b;c 000000000000000001"))
+                               "c -1 6 6|GC_COLLECTIONS -1 4 4|a -1 0 6|b -1 0 6"))
+      (check "ff-names" (equal (show0 "folded" (cat ";a;; ;b c;x" (bytes-byte 1) "y;" (bytes-byte 195) (bytes-byte 169) " 2"))
+                               (cat (bytes-byte 195) (bytes-byte 169) " -1 2 2|[unknown] -1 0 2|a -1 0 2|b c -1 0 2|x?y -1 0 2")))
+      (check "ff-long" (and (equal (show0 "folded" (cat k1024 " 1")) (cat k1024 " -1 1 1"))
+                            (equal (show0 "folded" (cat k1024 "k;b 1")) (cat "b -1 1 1|" (sub k1024 0 1021) "... -1 0 1"))))
+      (check "ff-depth" (and (equal (deep 255) "z -1 1 1|a -1 0 1") (equal (deep 256) "[+2 frames] -1 1 1|a -1 0 1")
+                             (equal (deep 257) "[+3 frames] -1 1 1|a -1 0 1")))
+      (check "ff-counts" (and (equal (show0 "folded" "a\t5\n\n# x\nb") "ERR line 4: expected '<frame;frame;...> <count>'")
+                              (equal (show0 "folded" "a 1\nb;c") "ERR line 2: expected '<frame;frame;...> <count>'")
+                              (equal (show0 "folded" "a 0000000000000000001") "ERR line 1: sample count must be a non-negative integer")
+                              (equal (show0 "folded" "a 1000000000000000") "a -1 1000000000000000 1000000000000000")
+                              (equal (show0 "folded" "a 1000000000000001") "ERR line 1: sample count exceeds 10^15")
+                              (equal (show0 "folded" (cat (rep-piece "a 1000000000000000\n" 577 (strbuf-new 11000)))) "ERR line 577: total weight exceeds 2^59")))
+      (check "ff-cap" (let ((top (cat (rep-piece "r;a;r;a 1000000000000000\n" 576 (strbuf-new 16000)) "r;a;r;a 460752303423488")))
+                        (and (equal (show0 "folded" (cat (rep-piece "a 1000000000000000\n" 576 (strbuf-new 11000)) "a 460752303423488")) "a -1 576460752303423488 576460752303423488")
+                             (equal (show0 "folded" top) "a -1 576460752303423488 576460752303423488|r -1 0 576460752303423488")
+                             (equal (show0 "folded" (cat top "\nb 1")) "ERR line 578: total weight exceeds 2^59"))))
+      (check "ff-recursion" (equal (show0 "folded" "a;b;a;b 3\na;b;a 1\na;b 2\nb;a;a 4\na;bc 1\nabcdefg;h 1\nabcdefgh;h 1\nabcdefg 1\n")
+                                   "a -1 5 11|b -1 5 10|h -1 2 2|abcdefg -1 1 2|bc -1 1 1|abcdefgh -1 0 1"))
+      (check "ff-many" (and (not (null m)) (fx= (prof/frame-count m) 502) (many-ok (prof/profile-rows m) 500 sum) (sorted-p (prof/profile-rows m))))
+      (check "ff-ties" (equal (show0 "profile" (cat "PROFILE_TOP:\n" (tie-text 8 (strbuf-new 400))))
+                              "f0 1 -1 5|f2 1 -1 5|f4 1 -1 5|f6 1 -1 5|f8 1 -1 5|f1 1 -1 3|f3 1 -1 3|f5 1 -1 3|f7 1 -1 3"))
+      (check "ff-diff-weights" (and (not (null pa)) (not (null pb))
+                                    (diff-ok (prof/split-lines tb) (prof/split-lines ta) (prof/split-lines tb) (prof/render-diff-svg pa pb "d" 20000 nil nil nil))
+                                    (diff-ok (prof/split-lines ta) (prof/split-lines tb) (prof/split-lines ta) (prof/render-diff-svg pb pa "d" 20000 nil nil nil))))
+      (check "ff-diff-order" (let ((a (okp (parse "a 10\nb 10\nc 9\n")))
+                                   (b (okp (parse "a 1\nb 12\nc 13\n"))))
+                               (and (not (null a)) (not (null b))
+                                    (let ((tab (prof/diff-table a b 9 nil)))
+                                      (and (fx< (string-find tab "    -9 " 0) (string-find tab "    +4 " 0)) (fx< (string-find tab "    +4 " 0) (string-find tab "    +2 " 0)))))))
+      (check "ff-narrow" (and (layout-ok "a 11799\nb 1\n" (list "<title>b&#10;1 samples, 0.00% of total; self 1 (0.00%)</title><rect x=\"1189.90\" y=\"64\" width=\"0.10\""))
+                              (not (layout-ok "a 11800\nb 1\n" (list "<title>b&#10;")))))
+      (check "ff-wide-weights" (layout-ok "a 1000000000000000\nb 300000000000000\n"
+                                 (list "<title>b&#10;300,000,000,000,000 samples, 23.07% of total; self 300,000,000,000,000 (23.07%)</title><rect x=\"917.69\" y=\"64\" width=\"272.31\"")))
+      (check "ff-legend" (let ((q (okp (parse "main;rt_x;f_[k] 1\n"))))
+                           (and (not (null q))
+                                (let ((svg (prof/render-svg q "t" 1200 nil nil)))
+                                  (and (all-in svg (list ">user</text>" ">runtime</text>" ">kernel</text>")) (not (contains-p svg ">gc</text>"))
+                                       (fx< (string-find svg ">runtime</text>" 0) (string-find svg ">kernel</text>" 0)))))))
+      (check "ff-text" (let ((rt (if (null m) nil (okp (parse (prof/folded-text m))))))
+                         (and (not (null rt)) (not (null m)) (equal (prof/profile-stacks rt) (prof/profile-stacks m)) (equal (prof/profile-rows rt) (prof/profile-rows m)))))
+      (check "ff-svg" (let ((svg (if (null m) "" (prof/render-svg m "t" 20000 nil nil))))
+                        (and (equal (xml-counts svg) (cons 5516 0)) (fx= (occurrences svg "<g class=\"fr\">" 0 0) 1502)
+                             (fx= (occurrences svg ">root</text></g>\n" 0 0) 1) (fx= (occurrences svg "; self " 0 0) 500)))))))
+
+;; Symbol table of the perf cases.
+(def- pf-syms () -> prof/Symtab
+  (prof/make-symtab "/x/bin" (vec (cons 4096 " al;pha ") (cons 8192 "") (cons 1152921504606846975 "top"))))
+
+;; Rows of a one-line perf sample.
+(def- pf ((line str)) -> str
+  (show "perf" (cat "h\n" line "\n") (pf-syms)))
+
+;; Colors of a plain and a kernel frame name in the subsystem kind.
+(def- fc ((kind str)) -> str
+  (cat (prof/frame-color kind "foo") (prof/frame-color kind "foo_[k]")))
+
+;; perf call chains read through the table of known lines, exact text of cents and colors, and subsystem names.
+(def- test-fast-perf ((fails (list str))) -> (list str)
+  (let* ((syms (pf-syms))
+         (p (okp (prof/parse-perf (cat "h\n\t1000 [unknown] (/x/bin)\n\t1000 [unknown] (/x/bin)\n# c\n  1000 [unknown] (/x/bin) \r\n\n") syms)))
+         (cents (cat (prof/fmt-cent 9) (prof/fmt-cent 10) (prof/fmt-cent 99) (prof/fmt-cent 100) (prof/fmt-cent 999) (prof/fmt-cent 1000) (prof/fmt-cent 9999)
+                     (prof/fmt-cent 10000) (prof/fmt-cent 98765) (prof/fmt-cent 99999) (prof/fmt-cent 100000) (prof/fmt-cent 789123) (prof/fmt-cent 999999)
+                     (prof/fmt-cent 1000000) (prof/fmt-cent -1) (prof/fmt-cent -999) (prof/fmt-cent -100000))))
+    (->> fails
+      (check "fp-repeat" (and (not (null p)) (equal (rows-text (prof/profile-rows p) nil) "al;pha -1 1 1") (equal (prof/folded-text p) "al:pha;al:pha;al:pha 1\n")))
+      (check "fp-many" (equal (show "perf" (perf-many 0 4500 (strbuf-new 200000)) syms) "g0 -1 1500 1500|g1 -1 1500 1500|g2 -1 1500 1500"))
+      (check "fp-names" (and (equal (pf "\t1f f+0x1+0x2 (/l (y)") "f+0x1 -1 1 1") (equal (pf "       \t 1f  a b  (/l)") "a b -1 1 1") (equal (pf " 1f +0x1 (/l)") "+0x1 -1 1 1")
+                             (equal (pf " 1f f (/l/m.ko)") "f_[k] -1 1 1") (equal (pf " 1f f ([kernel.kallsyms])") "f_[k] -1 1 1") (equal (pf " 1f f (ko)") "f -1 1 1")
+                             (equal (pf " 1f (.ko)") "(.ko) -1 1 1")
+                             (equal (pf (cat " 1f " (rep-piece "k" 1022 (strbuf-new 1024)) " ([kernel])")) (cat (rep-piece "k" 1021 (strbuf-new 1024)) "... -1 1 1"))))
+      (check "fp-addresses" (and (equal (pf " fff [unknown] (/x/bin)") "[alien-rt] -1 1 1") (equal (pf " 1000 [unknown] (/y/bin)") "al;pha -1 1 1")
+                                 (equal (pf "\t       1000 [unknown] (/x/bin)") "al;pha -1 1 1") (equal (pf " 0000000000001000 [unknown] (/x/bin)") "[alien-rt] -1 1 1")
+                                 (equal (pf " 1000 [unknown] (/y/bim)") "[unknown] -1 1 1") (equal (pf " 2000 [unknown] (bin)") "[alien-rt] -1 1 1")
+                                 (equal (pf " fffffffffffffff [unknown] (/x/bin)") "top -1 1 1") (equal (pf " ffffffffffffffff [unknown] (/x/bin)") "[alien-rt] -1 1 1")))
+      (check "fp-not-frames" (let ((none "ERR no perf samples found (expected `perf script` output with call chains)"))
+                               (and (equal (pf " 12345678901234567 f (/l)") none) (equal (pf "1f f (/l)") none) (equal (pf " 1g f (/l)") none) (equal (pf " 1f f (/l) x") none)
+                                    (equal (pf " 1f)") none) (equal (pf " (/l)") none))))
+      (check "fp-cents" (equal cents "0.090.100.991.009.9910.0099.99100.00987.65999.991000.007891.239999.9910000.00-0.01-9.99-1000.00"))
+      (check "fp-colors" (equal (cat (fc "root") (fc "kernel") (fc "gc") (fc "acr") (fc "ml") (fc "runtime") (fc "compiler") (fc "user") (fc "") (fc "other"))
+                                (cat "#c8c8c8#c8c8c8#b8b8b8#bcbcbc#68e05f#6ce063#eedc4b#f0dc4f#eb81de#ef81e3#62bdee#66bdf3#a88eee#ac8ef3"
+                                     "#e9bd26#edbc2b#e9bd26#edbc2b#e9bd26#edbc2b")))
+      (check "fp-kinds" (and (equal (prof/classify "_[k]") "kernel") (equal (prof/classify "[k]") "user") (equal (prof/classify "") "user")
+                             (equal (prof/classify "rt_acr_x") "acr") (equal (prof/classify "rt_w2s_gc") "gc") (equal (prof/classify "rt_x") "runtime")
+                             (equal (prof/classify "rtx") "user") (equal (prof/classify "xa_std") "runtime") (equal (prof/classify "xa-ml") "ml"))))))
+
 ;; Runs every group and reports the first failures, or the pass marker followed by the render digest.
 (def main () -> str
   (let ((fails (->> nil
@@ -1050,5 +1318,8 @@
                  test-wasm-stack
                  test-text-overflow
                  test-text-utf8-bounds
-                 test-text-utf8-cut-pins)))
+                 test-text-utf8-cut-pins
+                 test-fast-json
+                 test-fast-folded
+                 test-fast-perf)))
     (if (null fails) (cat "PROF_TESTS_PASSED " (render-digest)) (cat "FAIL: " (string-join (reverse fails) ", ")))))
