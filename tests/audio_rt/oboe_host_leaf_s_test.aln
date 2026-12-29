@@ -49,7 +49,17 @@
               "(atomic-store-rel-u32! request 0 stop)")
         (list "stop bypasses quiescence" "(if (= quiesced 0) (return -1))" "(if (= quiesced 0) (return 0))")
         (list "stop rejects disconnect" "(= status disconnected)" "(= status 1)")
-        (list "close rejects an already closed stream" "(= status closed)) 0 -3)" "(= status 1)) 0 -3)")))
+        (list "close rejects an already closed stream" "(= status closed)) 0 -3)" "(= status 1)) 0 -3)")
+        (list "truncated frame cap" "(<= h_max 65536)" "(<= (bit-and h_max 4294967295) 65536)")
+        (list "truncated channel cap" "(<= chans 32)" "(<= (bit-and chans 4294967295) 32)")
+        (list "negative validation admitted" "(if (!= validation 0)" "(if (> validation 0)")
+        (list "truncated render status" "(if (= status 0)" "(if (= (bit-and status 4294967295) 0)")
+        (list "truncated render span" "(+ 6 (shl (* frames chans) 4))" "(+ 6 (shl (* (bit-and frames 4294967295) chans) 4))")
+        (list "truncated silence channels" "(return (shl (* frames chans) 4))" "(return (shl (* frames (bit-and chans 4294967295)) 4))")
+        (list "negative quiescence stops" "(if (= quiesced 0) (return -1))" "(if (<= quiesced 0) (return -1))")
+        (list "truncated stop status" "(or (= status 0) (= status disconnected)" "(or (= (bit-and status 4294967295) 0) (= status disconnected)")
+        (list "truncated close status" "(or (= status 0) (= status closed))" "(or (= (bit-and status 4294967295) 0) (= status closed))")
+        (list "negative gap unmarked" "(if (!= gap 0)" "(if (> gap 0)")))
 
 ;; Neighboring counters to swap in the leaf's layout: every field moves at least once.
 (def- layout-swaps () -> (list (list str))
@@ -166,7 +176,7 @@
                 (out (s/trim (at r 1)))
                 (ok (if mutant
                         (and (= (at r 0) 1) (s/starts-with out "[FAIL] oboe leaf"))
-                        (and (= (at r 0) 0) (equal out "[OK] oboe leaf parity: 15787 cases")))))
+                        (and (= (at r 0) 0) (equal out "[OK] oboe leaf parity: 15966 cases")))))
            (if ok (progn (if (not mutant) (print out)) t)
              (progn (print-err (cat "[FAIL] parity process rc=" (str (at r 0)) "\n" out "\n" (at r 2))) nil))))))
 

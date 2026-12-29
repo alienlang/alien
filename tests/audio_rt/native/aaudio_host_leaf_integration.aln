@@ -69,7 +69,20 @@
           #("failed exclusive open" "(or (!= status 0)" "(or (> status 0)")
           #("null stream start" "(return -892)" "(return -895)")
           #("null stream state" "(return 12)" "(return 10)")
-          #("null stream xruns" "(if (= operation 3) -1 0)" "0")))
+          #("null stream xruns" "(if (= operation 3) -1 0)" "0")
+          #("truncated rate ceiling" "(<= rate 2147483647)" "(<= (bit-and rate 4294967295) 2147483647)")
+          #("truncated channel ceiling" "(<= channels max_channels)" "(<= (bit-and channels 4294967295) max_channels)")
+          #("truncated frame ceiling" "(<= max_frames 2147483647)" "(<= (bit-and max_frames 4294967295) 2147483647)")
+          #("truncated handle status" "(and (= status 0)" "(and (= (bit-and status 4294967295) 0)")
+          #("truncated handle identity" "(!= has_handle 0)" "(!= (bit-and has_handle 4294967295) 0)")
+          #("truncated burst fit" "(<= burst (sar capacity 1))" "(<= (bit-and burst 4294967295) (sar capacity 1))")
+          #("truncated capacity ceiling" "(> capacity max_frames)" "(> (bit-and capacity 4294967295) max_frames)")
+          #("set size range cap" "(if (> size 0) 1 0)" "(if (and (> size 0) (< size 4294967296)) 1 0)")
+          #("truncated measured rate" "(!= actual_rate requested_rate)"
+            "(!= (bit-and actual_rate 4294967295) (bit-and requested_rate 4294967295))")
+          #("truncated retry status" "(or (!= status 0)" "(or (!= (bit-and status 4294967295) 0)")
+          #("unbounded null operation" "(if (= operation 3) -1 0)" "(if (>= operation 3) -1 0)")
+          #("truncated null operation" "(if (= operation 1) (return -892))" "(if (= (bit-and operation 4294967295) 1) (return -892))")))
 
   ;; One fault for each argument and result of the two AAudio callbacks and for each builder setting.
   (def- wiring-faults () -> (list fault)

@@ -71,22 +71,39 @@
          (callbacks st (+ i 1) (park-miller seed)))
         (t (print (cat "[FAIL] oboe leaf callback " (str i) " seed " (str seed))) nil)))
 
-;; Compare all 8 x 8 dimension boundaries, including inputs from a uint32_t caller.
-(def-indexed-cases configs () i 64 "oboe leaf configuration "
-  (let ((cap (at (vec -1 0 1 512 65535 65536 65537 4294967295) (fx/ i 8)))
-        (ch (at (vec -1 0 1 2 31 32 33 4294967295) (mod i 8))))
+;; Compare all 10 x 10 dimension boundaries, including 64-bit values whose low word is small.
+(def-indexed-cases configs () i 100 "oboe leaf configuration "
+  (let ((cap (at (vec -1 0 1 512 65535 65536 65537 4294967295 4294967296 4294967297) (fx/ i 10)))
+        (ch (at (vec -1 0 1 2 31 32 33 4294967295 4294967296 4294967297) (mod i 10))))
     (= (config-ok cap ch) (if (and (< 0 cap) (< cap 65537) (< 0 ch) (< ch 33)) 1 0))))
 
 ;; Cover success, positive errors and negative errors up to the maximum sample span, with the
-;; exact plan and every counter.
-(def-indexed-cases renders ((st int)) i 45 "oboe leaf render "
-  (let* ((rc (at (vec 0 1 -1 2147483647 -2147483648) (mod i 5)))
-         (n (at (vec 1 512 65536) (mod (fx/ i 5) 3)))
-         (ch (at (vec 1 3 32) (fx/ i 15)))
+;; exact plan and every counter. Statuses, spans and channel counts also probe past 32 bits and
+;; below zero.
+(def-indexed-cases renders ((st int)) i 180 "oboe leaf render "
+  (let* ((rc (at (vec 0 1 -1 2147483647 -2147483648 4294967296) (mod i 6)))
+         (n (at (vec 1 512 65536 4294967297 0 -1) (mod (fx/ i 6) 6)))
+         (ch (at (vec 1 3 32 0 33) (fx/ i 36)))
          (_seed (seeded-u64! st 0 12 1000 1))
          (want (if (= rc 0) 2 (+ 6 (* 16 (* n ch))))))
     (and (= (render-done st 96 rc n ch) want) (= (render-done st 0 rc n ch) want)
              (seeded-u64-match? st 0 12 1000 1 (list 0 0 0 0 0 0 (bit (not (= rc 0))) 0 0 (if (= rc 0) n 0))))))
+
+;; Admit out-of-range validation codes, wide channel counts and negative gaps directly: a nonzero
+;; code is always an error, channels are never truncated, and any nonzero gap is marked.
+(def-indexed-cases admits ((st int)) i 4 "oboe leaf extended admit "
+  (let* ((gate (at (vec 0 1 2 0) i))
+         (ve (at (vec -1 -1 0 0) i))
+         (n (at (vec 100 100 100 100) i))
+         (ch (at (vec 2 2 4294967298 2) i))
+         (gap (at (vec 0 0 0 -1) i))
+         (want (at (vec 7 1 (fxshl (* 100 4294967298) 4) 10) i))
+         (inc (at (vec (list 1 0 0 0 0 1 0 0 0) (list 0 0 0 1 0 1 0 0 0) (list 0 0 1 0 0 0 0 0 0)
+                        (list 1 0 0 0 0 0 0 0 1)) i))
+         (_seed (seeded-u64! st 0 12 1000 1))
+         (plan (admit st 96 gate ve n ch gap)))
+    (and (= plan want) (= (admit st 0 gate ve n ch gap) want)
+         (seeded-u64-match? st 0 12 1000 1 inc))))
 
 ;; Check the stop bit independently of the other plan bits, including a nonzero silence count.
 ;; A continue preserves the request, and neither path modifies the next word.
@@ -103,19 +120,21 @@
              (= (ffi-read-u64 request 0) (+ adjacent want)))))
 
 ;; Four preflight states and a result table. Use distinct SDK codes for disconnect and closed.
+;; Quiescence is any nonzero value, and lifecycle statuses are never truncated to 32 bits.
 (def- lifecycle () -> bool (!ffi !io)
-  (if (and (assert-cases close-begin (-1 0 0) (-1 0 1) (0 1 0) (1 1 1))
+  (if (and (assert-cases close-begin (-1 0 0) (-1 0 1) (0 1 0) (1 1 1) (0 -1 0) (1 -1 1))
            (= (stop-result 0 -899 -869) 0) (= (close-result 0 -869) 0)
            (= (stop-result -899 -899 -869) 0) (= (close-result -899 -869) -3)
            (= (stop-result -869 -899 -869) 0) (= (close-result -869 -869) 0)
            (= (stop-result -1 -899 -869) -2) (= (close-result -1 -869) -3)
-           (= (stop-result 1 -899 -869) -2) (= (close-result 1 -869) -3))
+           (= (stop-result 1 -899 -869) -2) (= (close-result 1 -869) -3)
+           (= (stop-result 4294967296 -899 -869) -2) (= (close-result 4294967296 -869) -3))
     t
     (progn (print "[FAIL] oboe leaf lifecycle") nil)))
 
 ;; A planted production fault must hit the same assertions as a normal failure.
 (def main () -> i64 (!ffi !io)
   (let* ((st (alloc 12 8))
-         (ok (and (configs 0) (callbacks st 0 20261227) (renders st 0) (teardown st 0) (lifecycle))))
+         (ok (and (configs 0) (callbacks st 0 20261227) (renders st 0) (admits st 0) (teardown st 0) (lifecycle))))
     (free st)
-    (if ok (progn (print "[OK] oboe leaf parity: 15787 cases") 0) 1)))
+    (if ok (progn (print "[OK] oboe leaf parity: 15966 cases") 0) 1)))
