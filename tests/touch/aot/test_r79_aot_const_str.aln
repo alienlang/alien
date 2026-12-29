@@ -3,6 +3,7 @@
 ;;; per-code-slot interning parity harness (VM == AOT on AM_SLAB_WIDGET).
 
 (import touch.layout_build :as layout-build)
+(import abi_objs :as abi)
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import valgrind_support :as vgs)
@@ -73,7 +74,7 @@
       (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) 1))))
 
 ;; Emit AMBC + AOT C11 fixture and verify under UBSan-trap, Valgrind, and Release.
-(def xa-cli-main () -> i64 (!io !exec !fs-ro !fs-rw !try)
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !fs-rw !try)
   (let* ((args (cdr (sys-argv)))
          (dir (if (null args) "build/r79-const-str" (car args))))
     (progn
@@ -148,22 +149,22 @@
                              (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target)
                                    "-Os" "--verify-ir" "--file" "ext/touch/core/am_rt_leaf_s.als"
                                    "--out-obj" rt-o)))
-                       (srcs (append (list obj "tests/touch/touch_test_abi.c" c-path)
+                       (modes (list "vtables" "vtable:r79_str_loop"))
+                       (srcs (append (list obj c-path)
                                      (list core-o aot-o rl-o lay-o rec-o codec-o rt-o runtime-o vm-o) (core-srcs)))
                        (fr (+ (build-reload-host "am_reload_s" reload-o) (build-reload-host "am_reload_auth_s" auth-o)))
                        (f1 (if (= (+ f0 fd fr fc frt) 0)
                              (run "R79 const-str intern UBSan-trap compile"
                                (append (append cc (ch/ubsan-trap-flags) (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                             "-DAM_TEST_VTABLES=V(r79_str_loop)" "-Iext/touch/core"))
-                                       (append srcs (list delta-o reload-o auth-o "-o" ubsan-bin))))
+                                             "-Iext/touch/core"))
+                                       (append (abi/objects modes (host-alien-target) dir) (append srcs (list delta-o reload-o auth-o "-o" ubsan-bin)))))
                              1))
                        (f2 (if (= f1 0) (run "R79 const-str intern UBSan-trap run" (list ubsan-bin dir)) 1))
                        (f3 (if (= (+ f0 fc frt) 0)
                              (run "R79 const-str intern release compile"
                                (append (append cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                             "-DALIEN_TOUCH_RELEASE" "-DAM_TEST_VTABLES=V(r79_str_loop)"
-                                             "-Iext/touch/core"))
-                                       (append srcs (list "-o" rel-bin))))
+                                             "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"))
+                                       (append (abi/objects (cons "release" modes) (host-alien-target) dir) (append srcs (list "-o" rel-bin)))))
                              1))
                        (f4 (if (= f3 0) (run "R79 const-str intern release run" (list rel-bin dir)) 1))
                        (vg (sh/which "valgrind"))

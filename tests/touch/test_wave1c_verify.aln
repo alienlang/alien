@@ -2,6 +2,7 @@
 ;;; Run from the repo root: build/alien-run --no-cache tests/touch/test_wave1c_verify.aln [--require-lean]
 
 (import touch.layout_build :as layout-build)
+(import abi_objs :as abi)
 (import touch.proto_ids :as p)
 (import touch.verify_touch :as v)
 (import touch.dev_server :as dev)
@@ -192,7 +193,7 @@
 
 ;; Control A relaxes the output limit in the leaf and the cap that am_reload_s.als passes, leaving the input
 ;; limit intact. Control B relaxes the input size check too and must fail vector 18.
-(def- run-c11-amdp-probe ((dir str) (cc str) (base-p str) (tgt-p str) (amdp-p str)) -> i64 (!fs !exec)
+(def- run-c11-amdp-probe ((dir str) (cc str) (base-p str) (tgt-p str) (amdp-p str)) -> i64 (!fs !fs-ro !exec)
   (let* ((probe-o (cat dir "/test_amdp_tape_c.o"))
          (bin-p (cat dir "/amdp_tape_diff"))
          (host-o (cat dir "/am_reload_s.o"))
@@ -214,6 +215,7 @@
          (tgt (cond ((equal os "Darwin") "aarch64-apple-darwin")
                     ((or (equal m "aarch64") (equal m "arm64")) "aarch64-linux")
                     (t "x86-64-linux")))
+         (bridge (abi/objects nil tgt dir))
          (lf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                 "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o) ""))
          (_ (check (= (at lf 0) 0) (cat "Wave 1C am_core_leaf_s compile failed: " (at lf 2))))
@@ -252,15 +254,15 @@
          (stream-build (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                                         "--file" "ext/touch/core/am_ambp_stream.als" "--out-obj" stream-o) ""))
          (_ (check (= (at stream-build 0) 0) (cat "Wave 1C AMBS stream compile failed: " (at stream-build 2))))
-         (common (list "tests/touch/touch_test_abi.c" stream-o
+         (common (append bridge (list stream-o
                        "ext/touch/core/am_runtime.c"
-                       core-o aot-o rl-o lay-o rec-o delta-o codec-o rt-o runtime-o vm-o auth-o))
+                       core-o aot-o rl-o lay-o rec-o delta-o codec-o rt-o runtime-o vm-o auth-o)))
          (pf (sh/exec-cmd (list "build/alien" "--target" tgt "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
                                 "--strict-types" "--caps" "ffi,io,fs-ro" "-O2" "--verify-ir"
                                 "--file" "tests/touch/c11/wave1c/test_amdp_tape_c.aln" "--out-obj" probe-o) ""))
          (_ (check (= (at pf 0) 0) (cat "Wave 1C test_amdp_tape_c compile failed: " (at pf 1) (at pf 2))))
          (_ (build-reload-host tgt "ext/touch/core/am_reload_s.als" host-o))
-         ;; touch_test_abi.c names the handshake too.
+         ;; The shared ABI names the handshake too.
          (_ (build-reload-host tgt "ext/touch/core/am_reload_auth_s.als" auth-o))
          (comp (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Iext/touch/core" probe-o host-o)
                                     (append common (list "-o" bin-p))) ""))

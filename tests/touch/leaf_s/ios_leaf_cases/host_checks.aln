@@ -8,6 +8,7 @@
   (import uikit_fix_b.mock_mutants :only (mutant-matcher-selftest))
   (import ios_leaf_s_common)
   (import touch.ios_build :as ib)
+  (import abi_objs :as abi)
   (import ios_publish.ios_publish_wrapper :as pubwrap)
   (import ios_scalar.host_driver :as drv)
   (import ios_leaf_cases.mutants :only (pending-mutant))
@@ -71,16 +72,16 @@
       (progn (print "[SKIP] test_ios_leaf_s (shared .so visibility): readelf not found") 1)))
 
   ;; Build and run the host contract + gesture wire parity program, under ASan/UBSan when `san` is set (plain -O2 otherwise).
-  (def- run-mock-check ((cc str) (root str) (wd str) (objs (list str)) (san (list str))) -> i64 (!io !exec !fs-ro)
+  (def- run-mock-check ((cc str) (root str) (wd str) (objs (list str)) (san (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let* ((bin (sh/path-join wd "am_ios_mock_test"))
+           (abi-objs (abi/objects (list "ios") (host-target) wd))
            (srcs (append (host-objs root wd t) (prefix-paths root (mock-host-srcs))))
-           (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DAM_TEST_WITH_IOS"
+           (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                          (cat "-I" (sh/path-join root "ext/touch/core"))
                                          (cat "-I" (sh/path-join root "ext/touch/ios"))
                                          (cat "-I" wd)
-                                         "-ffunction-sections" "-fdata-sections"
-                                         (sh/path-join root "tests/touch/touch_test_abi.c"))
-                                   san srcs objs (list (dead-strip-flag) "-lpthread" "-lm" "-o" bin)) ""))
+                                         "-ffunction-sections" "-fdata-sections")
+                                   san srcs abi-objs objs (list (dead-strip-flag) "-lpthread" "-lm" "-o" bin)) ""))
            (er (if (= (at cr 0) 0) (sh/exec-cmd (list bin "mock") "") cr)))
       (cond
         ((not (= (at cr 0) 0)) (progn (print-err (cat "[FAIL] host contract build:\n" (at cr 2))) -1))

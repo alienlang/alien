@@ -1,7 +1,7 @@
 ;;; tests/touch/c11/test_wave2_aot_harness.aln -- Pure-Alien Wave 2 3-way AMBP parity,
 ;;; randomized VM==AOT fuzz, metered release-AOT trap, and mutual-HMAC hot-reload harness.
-;;; Compiled via build/alien --obj and linked with generated app_*.c + touch_test_abi.c
-;;; (-DAM_TEST_VTABLES=...) + ext/touch/core/am_*.c.
+;;; Compiled via build/alien --obj and linked with generated app_*.c + the shared test ABI objects
+;;; (vtables with the eleven wave2 tables) + ext/touch/core/am_*.c.
 
 (import touch_ffi_core :as fc)
 (import touch_abi :only (abi-size abi-set call-built))

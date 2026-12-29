@@ -5,6 +5,7 @@
 
 (import touch.layout_build :as layout-build)
 (import sh :as sh)
+(import abi_objs :as abi)
 (import cli_mods.common)
 (import cli_mods.builds)
 (import cli_mods.reload)
@@ -19,11 +20,12 @@
 (import cli_mods.ios_package)
 
 ;; Build tests/touch/c11/test_touch_dev_push.aln, which speaks AMDV v2 on its own and verifies every frame tag.
-(def- build-push-harness ((cc str) (out str)) -> (tuple i64 str str) !exec
+(def- build-push-harness ((cc str) (out str)) -> (tuple i64 str str) (!exec !fs !fs-ro !fs-rw)
   (let* ((obj (cat out ".o"))
          (core-o (cat out "_core_leaf_s.o"))
          (aot-o (cat out "_core_aot_leaf_s.o"))
          (tgt (host-alien-target))
+         (bridge (abi/objects (list "posix") tgt (sh/dirname out)))
          (r0 (sh/exec-cmd (list "./build/alien" "--target" tgt "--strict-types" "--lib-dir" "lib"
                                 "--caps" "ffi,io,fs-ro,fs-rw" "-O2"
                                 "--file" "tests/touch/c11/test_touch_dev_push.aln" "--out-obj" obj) ""))
@@ -85,13 +87,15 @@
                (sh/exec-cmd (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                                   "--file" "ext/touch/core/am_rt_leaf_s.als" "--out-obj" rt-o) "")
                tf)))
-    (if (not (= (at rf 0) 0))
-      rf
-      (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                 "-DAM_TEST_WITH_POSIX" "-Iext/touch/core")
-                           (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o rec-o delta-o reload-o
-                                 auth-o codec-o rt-o runtime-o vm-o)
-                           (core-sources) (list "-o" out)) ""))))
+    (cond
+      ((not (= (at rf 0) 0)) rf)
+      (t
+       (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                  "-Iext/touch/core" obj)
+                            bridge
+                            (list core-o aot-o rl-o lay-o rec-o delta-o reload-o
+                                  auth-o codec-o rt-o runtime-o vm-o)
+                            (core-sources) (list "-o" out)) "")))))
 
 ;; The web dev client's keyed AMDV v2 path end to end against the reference peer's push hub. The driver relays
 ;; between the two over ACR sockets, so it is a compiled --acr program like the peer.
@@ -167,14 +171,40 @@
                      (smoke cli (cat out "/smoke"))))))
         (if (= (+ b c wa dbr ao ipd ios k a j w dw vh ne photos d) 0) 0 1)))))
 
+;; Isolate the native dev-push suite from unrelated CLI packaging checks.
+(def- run-push-only ((out str) (cc str) (timeout str)) -> i64 (!io !fs !fs-ro !fs-rw !exec)
+  (let* ((_ (sh/mkdir-p out))
+         (tool (cat out "/reference-peer"))
+         (harness (cat out "/dev-push"))
+         (emit (cat out "/emit-bytecode"))
+         (ambc (cat out "/counter.ambc"))
+         (app "examples/touch/counter.aln")
+         (hb (build-push-harness cc harness))
+         (tb (sh/exec-cmd (list "./build/alien" "--acr" "--strict-types" "--lib-dir" "lib" "-O2"
+                                "--file" "examples/touch/touch_dev_posix.aln" "--bin" tool) ""))
+         (eb (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "examples/touch/emit_bytecode.aln" "--bin" emit) ""))
+         (bc (if (= (at eb 0) 0) (sh/exec-cmd (list emit app ambc) "") eb)))
+    (cond
+      ((not (= (+ (at hb 0) (at tb 0) (at bc 0)) 0))
+       (+ (result "AMDV push harness compilation" hb (= (at hb 0) 0))
+          (result "reference peer compilation" tb (= (at tb 0) 0))
+          (result "counter bytecode compilation" bc (= (at bc 0) 0))))
+      ((= (+ (push-hub-tests out tool ambc harness timeout) (daemon-tests app out tool harness timeout)) 0)
+       0)
+      (t 1))))
+
 ;; Accept an optional caller-owned scratch directory and bound live subprocesses.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (timeout (sh/sys-which "timeout"))
          (cc (sh/sys-which "cc")))
     (cond
-      ((> (len args) 1) (progn (print-err "usage: test_touch_cli.aln [SCRATCH_DIR]") 2))
+      ((> (len args) 2) (progn (print-err "usage: test_touch_cli.aln [--push-only] [SCRATCH_DIR]") 2))
       ((or (null timeout) (not (sh/exec-p "./build/alien")))
        (progn (print "[SKIP] CLI integration: timeout or build/alien not found") 77))
+      ((and (= (len args) 2) (equal (car args) "--push-only"))
+       (if (null cc) (progn (print "[SKIP] native dev push: cc not found") 77)
+         (run-push-only (at args 1) cc timeout)))
+      ((= (len args) 2) (progn (print-err "usage: test_touch_cli.aln [--push-only] [SCRATCH_DIR]") 2))
       ((= (len args) 1) (run-all (car args) timeout cc))
       (t (sh/with-temp-dir "touch-cli-test" (lambda ((dir str)) (run-all dir timeout cc)))))))

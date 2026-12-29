@@ -1,6 +1,6 @@
 ;;; tests/touch/c11/test_touch_dev_push.aln -- Pure-Alien AMDV v2 push-hub, daemon, and hardening regression harness.
 ;;; Driven by tests/touch/test_touch_cli.aln (compiled via build/alien --out-obj and linked with
-;;; touch_test_abi.c -DAM_TEST_WITH_POSIX + ext/touch/core/am_*.c).
+;;; the Typed Alien-S POSIX test object, core test helpers and engine objects).
 ;;; The harness lives in dev_push_mods/*.aln; this file only dispatches the modes.
 
 (import touch_ffi_core :as fc)

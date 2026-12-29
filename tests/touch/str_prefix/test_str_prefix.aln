@@ -7,9 +7,10 @@
 ;;; engine, and faults in am_rt_leaf_s.als.
 ;;; Last, a VM whose verifier predates the operator must refuse the app at load. Wasm runs in
 ;;; tests/web/touch_wasm32_aot_test.aln.
-;;; Usage: build/alien-run --lib-dir lib tests/touch/str_prefix/test_str_prefix.aln SCRATCH_DIR
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/touch tests/touch/str_prefix/test_str_prefix.aln SCRATCH_DIR
 
 (import touch.layout_build :as layout-build)
+(import abi_objs :as abi)
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
@@ -82,13 +83,13 @@
 (def- core-names () -> (list str) (list "am_runtime"))
 (def- paths ((pre str) (xs (list str)) (post str)) -> (list str) (if (null xs) nil (cons (cat pre (car xs) post) (paths pre (cdr xs) post))))
 (def- cc-base ((clang str)) -> (list str)
-  (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-DAM_TEST_VTABLES=V(adv_c11)"))
+  (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"))
 
-;; Link a hosted driver from app C, one am_rt_leaf_s object, the other leaf objects and the rest.
-(def- link-host ((clang str) (flags (list str)) (dir str) (app-c str) (rt str) (rest (list str)) (objs (list str)) (bin str)) -> (list str)
+;; Link a hosted driver from app C, one am_rt_leaf_s object, the other leaf objects, the rest and the test ABI.
+(def- link-host ((clang str) (flags (list str)) (dir str) (app-c str) (rt str) (rest (list str)) (objs (list str)) (bridge (list str)) (bin str)) -> (list str)
   (append (cc-base clang)
     (append flags
-      (append (list (cat dir "/drv.o") "tests/touch/touch_test_abi.c" app-c rt) (append rest (append objs (list "-lm" "-lpthread" "-o" bin)))))))
+      (append (list (cat dir "/drv.o") app-c rt) (append bridge (append rest (append objs (list "-lm" "-lpthread" "-o" bin))))))))
 
 ;; The driver must succeed and say so.
 (def- must-pass ((label str) (argv (list str))) -> i64 (!io !exec)
@@ -126,15 +127,15 @@
         (vec "wrong type accepted" "      (if (< (bit-or n m) 0) (return -1))\n      ;; The work" "      (if (< (bit-or n m) 0) (return 0))\n      ;; The work")))
 
 ;; Build and run each fault against the hosted driver.
-(def- run-faults ((clang str) (dir str) (htgt str) (text str) (fs (list (vec str))) (objs (list str))) -> i64 (!io !fs !exec !try)
+(def- run-faults ((clang str) (dir str) (htgt str) (text str) (fs (list (vec str))) (objs (list str)) (bridge (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (if (null fs) 0
     (let* ((f (car fs)) (src (cat dir "/fault.als")) (obj (cat dir "/fault.o")) (bin (cat dir "/fault")))
       (write-file src (swap text (at f 1) (at f 2)))
       (+ (if (all-ok (at f 0)
                (list (leaf-cmd htgt "-Os" src obj)
-                     (link-host clang (list "-O2") dir (cat dir "/app_c11.o") obj (paths (cat dir "/") (core-names) ".o") (cdr objs) bin)))
+                     (link-host clang (list "-O2") dir (cat dir "/app_c11.o") obj (paths (cat dir "/") (core-names) ".o") (cdr objs) bridge bin)))
            (must-fail (at f 0) "VM" (list bin (cat dir "/app.ambc") "1000")) 1)
-         (run-faults clang dir htgt text (cdr fs) objs)))))
+         (run-faults clang dir htgt text (cdr fs) objs bridge)))))
 
 ;; Inspect live header macros/AST/layout via Clang, compile public.o, and run the Alien helper check.
 (def- check-public-helpers ((clang str) (dir str) (tgt str)) -> i64 (!io !exec !fs-ro)
@@ -155,13 +156,13 @@
 
 ;; The verifier as it was before both operators: six string operations and their arities.
 (def- old-verifier ((text str)) -> str !try (swap (swap text "(if (= op 27) 8 17)" "(if (= op 27) 6 17)") "0xe7a5" "0x7a5"))
-(def- check-old-vm ((clang str) (dir str) (htgt str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+(def- check-old-vm ((clang str) (dir str) (htgt str) (objs (list str)) (bridge (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((src (cat dir "/old_vm_leaf.als")) (obj (cat dir "/old_vm_leaf.o")) (bin (cat dir "/old_vm")))
     (write-file src (old-verifier (read-file "ext/touch/core/am_vm_leaf_s.als")))
     (if (all-ok "older verifier"
           (list (leaf-cmd htgt "-O2" src obj)
                 (link-host clang (list "-O2") dir (cat dir "/app_c11.o") (car objs) (paths (cat dir "/") (core-names) ".o")
-                           (cons (cadr objs) (cons (nth 2 objs) (cons obj (cdr (cddr (cdr objs)))))) bin)))
+                           (cons (cadr objs) (cons (nth 2 objs) (cons obj (cdr (cddr (cdr objs)))))) bridge bin)))
       (+ (must-pass "older VM refuses the app" (list bin (cat dir "/app.ambc") "refuse"))
          (must-fail "current VM does not refuse the app" "load of" (list (cat dir "/host") (cat dir "/app.ambc") "refuse")))
       1)))
@@ -171,6 +172,7 @@
   (let* ((all (leaf-objs dir (leaves))) (rt (car all)) (objs (cdr all)) (app (cat dir "/app_c11.o")) (bc (cat dir "/app.ambc")) (bin (cat dir "/host"))
          (rest (paths (cat dir "/") (core-names) ".o")) (srcs (paths "ext/touch/core/" (core-names) ".c"))
          (compile (lambda ((n str)) -> (list str) (append (cc-base clang) (list "-O2" "-c" (cat "ext/touch/core/" n ".c") "-o" (cat dir "/" n ".o")))))
+         (bridge (abi/objects (list "vtables" "vtable:adv_c11") htgt dir))
          (san (cat dir "/host_ubsan")) (vg (sh/which "valgrind")))
     (if (not (and (emit-c11 clang (list "-O2") dir "text prefix" "(str-slice-floor text start end)" "app_c11.o")
                   (emit-c11 clang (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir "text prefix" "(str-slice-floor text start end)" "app_san.o")
@@ -179,10 +181,10 @@
                   (all-ok "hosted build"
                (append (cons (driver-cmd htgt "str_prefix_host" (cat dir "/drv.o")) (leaf-cmds dir htgt (leaves)))
                  (append (map-list compile (core-names))
-                   (list (link-host clang (list "-O2") dir app rt rest objs bin)
-                         (link-host clang (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir (cat dir "/app_san.o") rt srcs objs san)
-                         (link-host clang (list "-O2") dir (cat dir "/swapped/app_c11.o") rt rest objs (cat bin "_swapped"))
-                         (link-host clang (list "-O2") dir (cat dir "/strict/app_c11.o") rt rest objs (cat bin "_strict"))))))))
+                   (list (link-host clang (list "-O2") dir app rt rest objs bridge bin)
+                         (link-host clang (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir (cat dir "/app_san.o") rt srcs objs bridge san)
+                         (link-host clang (list "-O2") dir (cat dir "/swapped/app_c11.o") rt rest objs bridge (cat bin "_swapped"))
+                         (link-host clang (list "-O2") dir (cat dir "/strict/app_c11.o") rt rest objs bridge (cat bin "_strict"))))))))
       1
       (+ (must-pass "-O2" (list bin bc "200000"))
          (must-pass "trapping UBSan" (list san bc "50000"))
@@ -192,8 +194,8 @@
          (must-fail "exchanged arguments in the C11 app" "C11 AOT" (list (cat bin "_swapped") bc "1000"))
          (must-fail "strict slice in the bytecode" "VM slice" (list bin (cat dir "/strict/app.ambc") "1000"))
          (must-fail "strict slice in the C11 app" "C11 AOT slice" (list (cat bin "_strict") bc "1000"))
-         (run-faults clang dir htgt (read-file "ext/touch/core/am_rt_leaf_s.als") (faults) all)
-         (check-old-vm clang dir htgt all)
+         (run-faults clang dir htgt (read-file "ext/touch/core/am_rt_leaf_s.als") (faults) all bridge)
+         (check-old-vm clang dir htgt all bridge)
          (check-public-helpers clang dir htgt)))))
 
 (def- map-list ((f (fn (str) (list str))) (xs (list str))) -> (list (list str))

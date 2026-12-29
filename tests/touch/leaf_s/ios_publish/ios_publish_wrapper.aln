@@ -7,6 +7,7 @@
   (import sh :as sh)
   (import str :as s)
   (import ios_leaf_s_common)
+  (import abi_objs :as abi)
   (export wrapper-check)
 
   ;; Compile the Alien driver once into wd. It calls the mock library by its C symbols, so a mutant mock object is
@@ -112,9 +113,9 @@
                (core (sh/path-join wd "ios_wrapper_core.o"))
                (srcs (prefix-paths root (list "ext/touch/core/am_runtime.c")))
                (inc (list (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" ios)))
-               (cr (sh/exec-cmd (cons cc (append (list "-std=c11" "-O2" "-r" "-nostdlib" "-ffunction-sections" "-fdata-sections"
-                                                    "-DAM_TEST_WITH_IOS" (sh/path-join root "tests/touch/touch_test_abi.c"))
-                                                 (append inc (append srcs (list "-o" core))))) ""))
+               (abi-objs (abi/objects (list "ios") (abi/host-target) wd))
+               (cr (sh/exec-cmd (cons cc (append (list "-std=c11" "-O2" "-r" "-nostdlib" "-ffunction-sections" "-fdata-sections")
+                                                 (append inc (append srcs abi-objs (list "-o" core))))) ""))
                (objs (append (list (mock-lib-obj root wd) core obj) (host-objs root wd t) (ensure-core-leaves root wd t)))
                (rr (if (fx= (at cr 0) 0)
                      (wrapper-run cc root wd "ok" nil objs)

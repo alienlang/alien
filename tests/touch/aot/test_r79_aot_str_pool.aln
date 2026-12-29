@@ -6,9 +6,10 @@
 ;;; whose literal arena bytes (8 + align8(len) each) pass code_str_arena_bytes is AM_ERR_OOM at load for both
 ;;; (AOT used to register it and trap once a later turn interned the literal past the budget); one that fits
 ;;; exactly boots on both (tests/touch/c11/test_r79_aot_str_pool_c.aln). Run from the repository root:
-;;; build/alien-run --no-cache tests/touch/aot/test_r79_aot_str_pool.aln SCRATCH_DIR
+;;; build/alien-run --no-cache --lib-dir lib --lib-dir tests/touch tests/touch/aot/test_r79_aot_str_pool.aln SCRATCH_DIR
 
 (import touch.layout_build :as layout-build)
+(import abi_objs :as abi)
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import touch.bc_emit :as bc)
@@ -107,7 +108,7 @@
       (t "x86-64-linux"))))
 
 ;; Build the Pure-Alien probe with the host C compiler under trapping UBSan and in release mode, then run both.
-(def- run-probe ((cc (list str)) (dir str)) -> i64 (!io !exec)
+(def- run-probe ((cc (list str)) (dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((obj (cat dir "/r79_str_pool.o"))
          (core-o (cat dir "/am_core_leaf_s.o"))
          (aot-o (cat dir "/am_core_aot_leaf_s.o"))
@@ -156,7 +157,8 @@
          (fc (+ (+ ft frt) (run "am_codec_leaf_s compile"
                (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
                      "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)))))
-         (srcs (append (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o rec-o codec-o rt-o runtime-o vm-o
+         (modes (list "vtables" "vtable:pool601" "vtable:bytes10" "vtable:big10"))
+         (srcs (append (list obj core-o aot-o rl-o lay-o rec-o codec-o rt-o runtime-o vm-o
                              (cat dir "/pool601.c")
                              (cat dir "/bytes10.c") (cat dir "/big10.c"))
                        (core-srcs)))
@@ -165,22 +167,21 @@
          (fr (+ (build-reload-host "am_reload_s" reload-o) (build-reload-host "am_reload_auth_s" auth-o)))
          (f1 (if (= (+ f0 fd fr fc) 0)
                (run "R79 AOT literal pool UBSan-trap compile"
-                 (append (append cc (ch/ubsan-trap-flags) (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g" "-DAM_TEST_VTABLES=V(pool601) V(bytes10) V(big10)" "-Iext/touch/core"))
-                         (append srcs (list delta-o reload-o auth-o "-o" ubsan))))
+                 (append (append cc (ch/ubsan-trap-flags) (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g" "-Iext/touch/core"))
+                         (append (abi/objects modes (host-alien-target) dir) (append srcs (list delta-o reload-o auth-o "-o" ubsan)))))
                1))
          (f2 (if (= f1 0) (run "R79 AOT literal pool UBSan-trap run" (list ubsan dir)) 1))
          (f3 (if (= (+ f0 fc) 0)
                (run "R79 AOT literal pool release compile"
-                 (append (append cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DALIEN_TOUCH_RELEASE"
-                               "-DAM_TEST_VTABLES=V(pool601) V(bytes10) V(big10)" "-Iext/touch/core"))
-                         (append srcs (list "-o" rel))))
+                 (append (append cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"))
+                         (append (abi/objects (cons "release" modes) (host-alien-target) dir) (append srcs (list "-o" rel)))))
                1))
          (f4 (if (= f3 0) (run "R79 AOT literal pool release run" (list rel dir)) 1)))
     (+ f0 (+ f1 (+ f2 (+ f3 f4))))))
 
 ;; Emit the fixtures' AMBC and AOT C11 (601 literals; ten 991 B and ten 4,000 B literals), then build and run the
 ;; VM == AOT probe.
-(def xa-cli-main () -> i64 (!io !exec !fs-ro !fs-rw !try)
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !fs-rw !try)
   (let* ((args (cdr (sys-argv)))
          (emit-only (and (not (null args)) (equal (car args) "--emit-only")))
          (rest (if emit-only (cdr args) args))

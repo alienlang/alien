@@ -1,6 +1,7 @@
 ;;; tests/touch_kit/tk_native_harness.aln -- Shared host build/link helper for Pure-Alien touch_kit drivers.
 (module tk_native_harness
   (import touch.layout_build :as layout-build)
+  (import abi_objs :as abi)
   (import sh :as sh)
   (import str :as s)
   (import tk_parser_obj :as parser)
@@ -67,9 +68,10 @@
                 (vec "-Os" "ext/touch/core/am_ambp_stream.als" "am_ambp_stream.o")))
         (list (build-nsv-leaf dir)))))
 
-  ;; Compile tests/touch_kit/tk_native_driver.aln, link with core + leaves + touch_test_abi.c, and run args.
-  (def compile-and-run-driver ((clang str) (dir str) (run-args (list str))) -> (vec any) (!io !exec)
+  ;; Compile tests/touch_kit/tk_native_driver.aln, link with core + leaves + the shared test ABI, and run args.
+  (def compile-and-run-driver ((clang str) (dir str) (run-args (list str))) -> (vec any) (!io !exec !fs !fs-ro)
     (let* ((leaves (build-touch-leaves dir))
+           (bridge (abi/objects nil (host-target) dir))
            (obj (cat dir "/tk_native_driver.o"))
            (parser (parser/build clang dir (cat dir "/am_native_service.h")))
            (bin (cat dir "/tk_native_driver"))
@@ -79,8 +81,8 @@
       (if (not (fx= (at ar 0) 0))
         (vec 1 "" (cat "alien compile tk_native_driver.aln failed:\n" (at ar 2)))
         (let ((cc (sh/exec-cmd (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"
-                                             parser obj "tests/touch/touch_test_abi.c")
-                                       (append (core-srcs) (append leaves (list "-o" bin)))) "")))
+                                             parser obj)
+                                       (append bridge (append (core-srcs) (append leaves (list "-o" bin))))) "")))
           (if (not (fx= (at cc 0) 0))
             (vec 1 "" (cat "clang link failed:\n" (at cc 2)))
             (sh/exec-cmd (cons bin run-args) "")))))))

@@ -1,6 +1,6 @@
 ;;; tests/touch/c11/test_r79_aot_str_pool_c.aln -- Pure-Alien BugSwarm R79 VM == AOT string-literal pool admission probe.
-;;; Compiled via build/alien --obj and linked with generated pool601.c, bytes10.c, big10.c + touch_test_abi.c
-;;; (-DAM_TEST_VTABLES=...) + ext/touch/core/am_*.c.
+;;; Compiled via build/alien --obj and linked with generated pool601.c, bytes10.c, big10.c + the shared test ABI objects
+;;; (vtables vtable:pool601 vtable:bytes10 vtable:big10) + ext/touch/core/am_*.c.
 
 (import touch_ffi_core :as fc)
 (import touch_abi :only (abi-size abi-set))

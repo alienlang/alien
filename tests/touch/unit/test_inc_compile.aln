@@ -3,6 +3,7 @@
 ;;; including multi-file module sessions and State schema edits.
 
 (import touch.layout_build :as layout-build)
+(import abi_objs :as abi)
 (import touch.inc_compile :as inc)
 (import touch.bc_emit :as bc)
 (import str :as s)
@@ -451,9 +452,10 @@
 
 ;; Build the C oracle (../c11/test_inc_frames_c.aln) in the script's own scratch directory and run it on every pair: it verifies
 ;; both binaries and compares committed AMBP frames from the same viewport trace.
-(def- run-vm-tests ((dir str) (pairs (list str)) (cc (list str))) -> i64 (!io !fs !exec)
+(def- run-vm-tests ((dir str) (pairs (list str)) (cc (list str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((bin (cat dir "/parity"))
          (htgt (ch/host-target))
+         (bridge (abi/objects nil htgt dir))
          (objs (append
                  (leaf-objs dir htgt "-O2"
                    (list "lib/touch/am_core_leaf_s.aln" "lib/touch/am_core_aot_leaf_s.aln" "lib/touch/am_core_reload_leaf_s.aln"
@@ -465,10 +467,9 @@
                                     "--file" "tests/touch/c11/test_inc_frames_c.aln" "--out-obj" (cat dir "/oracle.o")) ""))
          (_ (require (at oracle 2) (= (at oracle 0) 0)))
          (compile (sh/exec-cmd
-                    (append cc (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" (cat dir "/oracle.o")
-                                      "tests/touch/touch_test_abi.c"
-                                      "ext/touch/core/am_runtime.c" "-o" bin)
-                                    objs)) ""))
+                    (append cc (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" (cat dir "/oracle.o"))
+                                    (append bridge (append (list "ext/touch/core/am_runtime.c" "-o" bin)
+                                    objs)))) ""))
          (_ (require (at compile 2) (= (at compile 0) 0)))
          (run (sh/exec-cmd (cons bin pairs) "")))
     (require (at run 2) (= (at run 0) 0))
