@@ -1,0 +1,128 @@
+;;; Appended to the live driver's pure configuration and arithmetic definitions by drivers.aln.
+;;; No engine, native allocation, clock, timing tolerance or duplicated production logic is needed.
+
+;; Accumulate a named failure without stopping subsequent adversarial checks.
+(def- driver-check ((name str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] bench-driver-" name)) 1)))
+
+;; Parse a single numeric option through the real CLI, including its cross-flag validation.
+(def- driver-cfg ((flag str) (value str)) -> BenchCfg
+  (parse-args (list "--model" "fixture.ampk" flag value)))
+
+;; Reject one malformed numeric option through the public argument parser's configuration path.
+(def- driver-rejects ((flag str) (value str)) -> bool
+  (not (BenchCfg-ok (driver-cfg flag value))))
+
+;; Generate a bounded CSV, independently of the production parser, for its cardinality fenceposts.
+(def- driver-csv ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (string-join acc ",") (driver-csv (fx- n 1) (cons "7" acc))))
+
+;; Keep acceptance and value assertions together so silently ignored flags cannot pass.
+(def- driver-numeric-checks () -> i64 !io
+  (let ((th1 (driver-cfg "--threads" "1")) (th64 (driver-cfg "--threads" "64"))
+        (gn3 (driver-cfg "--gen" "3")) (gn1024 (driver-cfg "--gen" "1024"))
+        (ce1 (driver-cfg "--ceiling" "1")) (cemax (driver-cfg "--ceiling" "18446744073709551615"))
+        (e0 (driver-cfg "--eos" "0")) (emax (driver-cfg "--eos" "2147483647")))
+    (fx+ (driver-check "threads-bounds"
+           (and (BenchCfg-ok th1) (fx= (BenchCfg-threads th1) 1)
+                (BenchCfg-ok th64) (fx= (BenchCfg-threads th64) 64)
+                (driver-rejects "--threads" "0") (driver-rejects "--threads" "65")))
+      (fx+ (driver-check "generation-bounds"
+             (and (BenchCfg-ok gn3) (fx= (BenchCfg-gen gn3) 3)
+                  (BenchCfg-ok gn1024) (fx= (BenchCfg-gen gn1024) 1024)
+                  (driver-rejects "--gen" "2") (driver-rejects "--gen" "1025")))
+        (fx+ (driver-check "ceiling-u64"
+               (and (BenchCfg-ok ce1) (= (BenchCfg-ceiling ce1) 1)
+                    (BenchCfg-ok cemax) (= (BenchCfg-ceiling cemax) 18446744073709551615)
+                    (driver-rejects "--ceiling" "0") (driver-rejects "--ceiling" "18446744073709551616")))
+          (driver-check "eos-i32"
+            (and (BenchCfg-ok e0) (fx= (BenchCfg-eos e0) 0)
+                 (BenchCfg-ok emax) (fx= (BenchCfg-eos emax) 2147483647)
+                 (driver-rejects "--eos" "-1") (driver-rejects "--eos" "2147483648"))))))))
+
+;; Numeric syntax stays decimal-only, regardless of whether a field uses fixnums or big integers.
+(def- driver-syntax-checks ((values (list str))) -> i64 !io
+  (if (null values) 0
+    (fx+ (driver-check (cat "numeric-syntax:" (car values))
+           (and (driver-rejects "--threads" (car values))
+                (driver-rejects "--ceiling" (car values))
+                (driver-rejects "--eos" (car values))))
+         (driver-syntax-checks (cdr values)))))
+
+;; Check CSV order, token range, malformed separators, and the inclusive 1024-token cap.
+(def- driver-csv-checks () -> i64 !io
+  (let ((p (driver-cfg "--prompt" "0,7,2147483647"))
+        (cap (driver-cfg "--prompt" (driver-csv 1024 nil))))
+    (fx+ (driver-check "csv-values"
+           (and (BenchCfg-ok p) (equal (BenchCfg-prompt p) (list 0 7 2147483647))
+                (driver-rejects "--prompt" "2147483648") (driver-rejects "--prompt" "-1")))
+      (fx+ (driver-check "csv-cardinality"
+             (and (BenchCfg-ok cap) (fx= (len (BenchCfg-prompt cap)) 1024)
+                  (driver-rejects "--prompt" (driver-csv 1025 nil))))
+        (driver-check "csv-separators"
+          (and (driver-rejects "--prompt" "") (driver-rejects "--prompt" ",1")
+               (driver-rejects "--prompt" "1,") (driver-rejects "--prompt" "1,,2")
+               (driver-rejects "--prompt" "1 2") (driver-rejects "--prompt" "1, 2")))))))
+
+;; Exercise cross-flag validation, defaults, and early failure even before --adapter-only.
+(def- driver-config-checks () -> i64 !io
+  (let ((base (parse-args (list "--model" "fixture.ampk")))
+        (fixed (parse-args (list "--model" "fixture.ampk" "--gen" "3" "--fixed" "7,8,9")))
+        (short (parse-args (list "--model" "fixture.ampk" "--gen" "3" "--fixed" "7,8"))))
+    (fx+ (driver-check "defaults"
+           (and (BenchCfg-ok base) (equal (BenchCfg-mode base) "warm")
+                (equal (BenchCfg-weights base) "copy") (equal (BenchCfg-backend base) "auto")
+                (equal (BenchCfg-mpol base) "any") (equal (BenchCfg-ftier base) "")
+                (fx= (BenchCfg-threads base) 2) (= (BenchCfg-ceiling base) 536870912)
+                (fx= (BenchCfg-gen base) 8) (fx= (BenchCfg-eos base) -1)
+                (equal (BenchCfg-prompt base) (list 1 2 3))))
+      (fx+ (driver-check "fixed-length"
+             (and (BenchCfg-ok fixed) (equal (BenchCfg-fixed fixed) (list 7 8 9))
+                  (not (BenchCfg-ok short))))
+        (driver-check "required-model-and-errors"
+          (and (not (BenchCfg-ok (parse-args nil)))
+               (BenchCfg-ok (parse-args (list "--adapter-only")))
+               (not (BenchCfg-ok (parse-args (list "--bogus" "x" "--adapter-only"))))
+               (not (BenchCfg-ok (parse-args (list "--threads"))))
+               (not (BenchCfg-ok (parse-args (list "--threads" "0" "--threads" "1"))))))))))
+
+;; Assert enum encodings as well as rejecting unsupported selectors.
+(def- driver-enum-checks () -> i64 !io
+  (fx+ (driver-check "enum-encodings"
+         (and (fx= (parse-weights "copy") 0) (fx= (parse-weights "map") 1)
+              (fx= (parse-backend "auto") 0) (fx= (parse-backend "cpu") 1)
+              (fx= (parse-backend "metal") 2) (fx= (parse-backend "metal-required") 3)
+              (fx= (parse-mpol "any") 0) (fx= (parse-mpol "strict") 1)))
+       (driver-check "enum-rejections"
+         (and (fx= (parse-weights "COPY") -1) (fx= (parse-backend "gpu") -1)
+              (fx= (parse-mpol "relaxed") -1) (not (valid-tier-p "avx2"))
+              (valid-tier-p "scalar") (valid-tier-p "wasm_relaxed")
+              (driver-rejects "--mode" "hot") (driver-rejects "--weights" "COPY")
+              (driver-rejects "--backend" "gpu") (driver-rejects "--metal-policy" "relaxed")
+              (driver-rejects "--force-tier" "avx2")))))
+
+;; Exact arithmetic covers saturation, unsigned rollover, zero duration, and half-even rounding ties.
+(def- driver-arithmetic-checks () -> i64 !io
+  (fx+ (driver-check "duration-saturation"
+         (and (= (ns-diff 9 4) 0) (= (ns-diff 4 9) 5) (= (ns-diff 9 9) 0)))
+    (fx+ (driver-check "counter-rollover"
+           (and (= (u64-wrap-diff 18446744073709551614 1) 3)
+                (= (u64-wrap-diff 7 9) 2) (= (u64-wrap-diff 9 9) 0)))
+      (fx+ (driver-check "rate-half-even"
+             (and (equal (rate-2dec 1 8000000000) "0.12")
+                  (equal (rate-2dec 3 8000000000) "0.38")
+                  (equal (rate-2dec 1 250000000) "4.00")))
+        (driver-check "rate-zero-and-neighbors"
+          (and (equal (rate-2dec 1 0) "0.00") (equal (rate-2dec 1 -1) "0.00")
+               (equal (rate-2dec 1 8000000001) "0.12")
+               (equal (rate-2dec 1 7999999999) "0.13")))))))
+
+;; One bounded, engine-free executable reports every failing family and an exact success marker.
+(def xa-cli-main () -> i64 !io
+  (let ((fails (fx+ (driver-numeric-checks)
+                (fx+ (driver-syntax-checks (list "" "+1" "-1" " 1" "1 " "1.0" "0x1" "1x"))
+                  (fx+ (driver-csv-checks)
+                    (fx+ (driver-config-checks) (fx+ (driver-enum-checks) (driver-arithmetic-checks))))))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] bench_protocol driver adversarial boundaries: live pure CLI and arithmetic") 0)
+      1)))

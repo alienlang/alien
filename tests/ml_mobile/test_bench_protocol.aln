@@ -19,6 +19,7 @@
 (import bench_protocol.on_disk :as disk)
 (import bench_protocol.git_history :as hist)
 (import bench_protocol.adversarial :as adv)
+(import bench_protocol.drivers :as drivers)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -26,6 +27,8 @@
         (cons "corpus" (list "bench/ml_mobile/corpus.json"))
         (cons "models" (list "bench/ml_mobile/models.json"))
         (cons "numeric-probe" (list "tests/ml_mobile/bench_protocol/numeric_probe.aln"))
+        (cons "driver" (list "bench/ml_mobile/ampk_bench_driver.aln"))
+        (cons "driver-vectors" (list "tests/ml_mobile/bench_protocol/driver_vectors.aln"))
         (cons "pure-mods" (list "bench/ml_mobile/bench_jcs.aln" "bench/ml_mobile/bench_quality.aln"
                                 "bench/ml_mobile/bench_pins.aln" "bench/ml_mobile/bench_screens.aln"
                                 "bench/ml_mobile/bench_replay.aln" "bench/ml_mobile/bench_cohorts.aln"
@@ -38,6 +41,8 @@
                             "tests/ml_mobile/common/mlm_toolchain.aln"
                             "tests/ml_mobile/common/mlm_wasm.aln"
                             "tests/ml_mobile/bench_protocol/fixtures.aln"
+                            "tests/ml_mobile/bench_protocol/drivers.aln"
+                            "tests/ml_mobile/bench_protocol/driver_vectors.aln"
                             "tests/ml_mobile/bench_protocol/git_history.aln"
                             "tests/ml_mobile/bench_protocol/on_disk.aln"
                             "tests/ml_mobile/bench_protocol/adversarial.aln"
@@ -256,6 +261,7 @@
                  (tot (fxs/checks!
                         (:expr f-pure)
                         (:expr f-mod)
+                        (:expr (drivers/check-drivers (input-of "driver") (input-of "driver-vectors") scratch))
                         (:true "gen-charts-repo-check"
                                (hist/history-reported? repo-r) (cat (at repo-r 1) (at repo-r 2)))
                         (:expr (run-workers jobs scratch gen-bin))
@@ -263,7 +269,7 @@
             (if (fx= tot 0)
               (progn
                 (print (cat "[PASS] bench_protocol: ampk-bench-v13 protocol, 7 pure modules, on-disk e2e + "
-                            "BP-30/33/36/37 + 14 attacks, git-history tests, 195 Section 4 fixtures, & adversarial chart boundaries"))
+                            "driver adversarial boundaries, BP-30/33/36/37 + 14 attacks, git-history tests, 195 Section 4 fixtures, & adversarial chart boundaries"))
                 0)
               (progn (print-err (cat "[FAIL] bench_protocol: " (str tot) " fixture failure(s)")) 1))))))))
 
