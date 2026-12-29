@@ -94,10 +94,11 @@
          (f4 (chk f3 (and (err-has (dl/dl-open-first (list "libc.so.6") 2147483648) (e/ERR-INVALID-ARG) "flags out of range: 2147483648")
                           (err-has (dl/dl-open-first (list "libc.so.6") 4294967297) (e/ERR-INVALID-ARG) "flags out of range")
                           (err-has (dl/dl-open-first (list "libc.so.6") -1) (e/ERR-INVALID-ARG) "flags out of range: -1"))
-                  "flags that are no C int")))
-    (chk f4 (and (err-has (dl/dl-open-first (list "") flags) (e/ERR-INVALID-ARG) "empty")
-                 (err-has (dl/dl-open-first (list (nul-in "libc.so.6")) flags) (e/ERR-INVALID-ARG) "NUL"))
-         "an empty name does not open the main program")))
+                  "flags that are no C int"))
+         (f5 (chk f4 (and (err-has (dl/dl-open-first (list "") flags) (e/ERR-INVALID-ARG) "empty")
+                          (err-has (dl/dl-open-first (list (nul-in "libc.so.6")) flags) (e/ERR-INVALID-ARG) "NUL"))
+                  "an empty name does not open the main program")))
+    (chk f5 (fx= flags 1) "RTLD_LAZY|LOCAL flags")))
 
 ;; Checks integer and pointer access at the edges of each range, and the neighbours of each write.
 (def- test-ints ((f0 i64)) -> i64 (!io !ffi !try)

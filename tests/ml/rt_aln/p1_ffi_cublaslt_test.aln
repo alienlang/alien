@@ -48,6 +48,9 @@
              ((= attr 12) (and (= size 8) (= (ffi-read-i64 data 0) 8589934577)))
              ((= attr 17) (and (= size 8) (= (ffi-read-ptr data 0) 4886718345)))
              ((= attr 25) (and (= size 1) (= (ffi-read-u8 data 0) 1)))
+             ((= attr 91) (and (= size 1) (= (ffi-read-u8 data 0) 127)))
+             ((= attr 92) (and (= size 1) (= (ffi-read-u8 data 0) 128)))
+             ((= attr 93) (and (= size 4) (= (ffi-read-i32 data 0) 2147483647)))
              (t nil))) 0 7))
 
 ;; Encode small layout geometry directly in the opaque number so the launch can verify it.
@@ -254,6 +257,10 @@
                                                        (lt/CUBLASLT_MATMUL_DESC_EPILOGUE) (lt/CUBLASLT_EPILOGUE_GELU_BIAS)) '(ok)))
        (check "i8 descriptor attribute" (equal (lt/cublaslt-matmul-desc-set-i8! api (cdr desc)
                                                      (lt/CUBLASLT_MATMUL_DESC_FAST_ACCUM) 1) '(ok)))
+       (check "i8 descriptor max" (equal (lt/cublaslt-matmul-desc-set-i8! api (cdr desc)
+                                                     91 127) '(ok)))
+       (check "i8 descriptor min" (equal (lt/cublaslt-matmul-desc-set-i8! api (cdr desc)
+                                                     92 -128) '(ok)))
        (check "i64 descriptor attribute" (equal (lt/cublaslt-matmul-desc-set-i64! api (cdr desc)
                                                       (lt/CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD) 8589934577) '(ok)))
        (check "pointer descriptor attribute" (equal (lt/cublaslt-matmul-desc-set-ptr! api (cdr desc)
@@ -269,6 +276,7 @@
        (check "u32 preference including the high bit" (equal (lt/cublaslt-pref-set-u32! api (cdr pref)
          (lt/CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK) 4294967295) '(ok)))
        (check "out-of-range i32 rejected before dispatch" (code? (lt/cublaslt-matmul-desc-set-i32! api (cdr desc) 3 2147483648) "ERR_INVALID_ARG"))
+       (check "i32 descriptor max" (equal (lt/cublaslt-matmul-desc-set-i32! api (cdr desc) 93 2147483647) '(ok)))
        (check "out-of-range u64 rejected before dispatch" (code? (lt/cublaslt-pref-set-u64! api (cdr pref) 1 18446744073709551616) "ERR_INVALID_ARG"))
        (check "preference destroy" (equal (lt/cublaslt-pref-destroy api (cdr pref)) '(ok)))
        (check "layout destroy" (equal (lt/cublaslt-layout-destroy api (cdr layout)) '(ok)))
