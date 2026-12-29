@@ -72,7 +72,7 @@
                                      (rep (on-create rid tables))
                                      (st1 (ss/cs-make-open st (fx+ hid 0) (ss/PHASE-READY) eng rep rep 0 nil nil
                                                            nil nil 0 (fx+ gch 0) 1 0 nil nil nil (map) (map) 0 nil
-                                                           (map) 0 structs nil (map) r20))
+                                                           (map) 0 structs (map) r20))
                                      (resp (pr/MvList (vec (pr/MvBytes (en/createresult-genesis-bytes cr))
                                                            (pr/MvBytes (en/createresult-log1-header cr)) (pr/MvBytes mb)
                                                            (pr/MvInt rid) (pr/MvBytes (en/dbsnap-schema-fp (en/engine-pub-snap eng)))))))
@@ -86,10 +86,9 @@
   (def- (finish-open-select r m) ((st (ss/CoreState r m)) (sl i64) (m0 sg/Manifest)) -> (ss/StepOut (ss/CoreState r m))
     (if (fx< (len (sg/manifest-schema-fp m0)) 0)
       (finish-open-select st sl m0)
-      (let* ((rseg (rc/find-seg-by-kind (sg/manifest-segs m0) (sg/SEG-KIND-REGISTERS)))
-             (st1 (ss/cs-make-open st 0 (ss/PHASE-OPEN-SELECTED) nil (ss/corestate-sync-rep st)
+      (let* ((st1 (ss/cs-make-open st 0 (ss/PHASE-OPEN-SELECTED) nil (ss/corestate-sync-rep st)
                                    (ss/corestate-staged-sync-rep st) (fx+ sl 0) m0 nil nil nil 0 0 0 0 nil nil nil
-                                   (map) (map) 0 nil (map) 0 (sg/manifest-structs m0) rseg (map) (ss/r2-ext-empty)))
+                                   (map) (map) 0 nil (map) 0 (sg/manifest-structs m0) (map) (ss/r2-ext-empty)))
              (hdr (pr/MvList (vec (pr/MvInt sl) (pr/MvInt (sg/manifest-generation m0))
                                 (pr/MvInt (sg/manifest-dur-mode m0)) (pr/MvInt (sg/manifest-dur-class m0))
                                 (pr/MvInt (sg/manifest-heap-budget m0)) (pr/MvInt (sg/manifest-schema-version m0))
@@ -235,7 +234,7 @@
                                                   (ss/corestate-sync-rep st) (ss/corestate-staged-sync-rep st)
                                                   (fx+ (ss/corestate-sel-slot st) 0) m0 (fx= req-w 1) degraded degraded
                                                   (fx+ free-b 0) (fx+ gch 0) 0 0 nil nil nil (map) (map) 0 nil (map) 0
-                                                  (sg/manifest-structs m0) (ss/corestate-active-reg-seg st) (map)
+                                                  (sg/manifest-structs m0) (map)
                                                   (ss/r2-init-open hid ov (if (fx= sf 2) 2 1))))
                             (files (manifest-file-reply m0)))
                        (ss/core-ok-out st1 (pr/MvList (vec (pr/MvBool writable) (pr/MvBool degraded)
@@ -933,8 +932,7 @@
                                                 (fx+ (ss/corestate-max-seen-ckpt-id st) 0)
                                                 (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st)
                                                 nil (map) (map) 0 t (map) 0
-                                                (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st)
-                                                (map) (ss/corestate-r2 st))))
+                                                (ss/corestate-active-structs st) (map) (ss/corestate-r2 st))))
                      (ss/core-ok-out st1 (open-end-no-files-mv t nil)))
                    (ss/core-eng-fail st (en/EngInvalidState))))
                 (t
@@ -955,24 +953,19 @@
                              (if (or is-def (ss/corestate-require-writable st) (not (open-ro-fallback-allowed-p rsv-code)))
                                (ss/core-fail-code st rsv-code)
                                (finish-ro-open st m0 eng t))
-                             (match (ss/patch-manifest-ckpt (rc/openendplan-manifest-bytes plan)
-                                                            (ss/corestate-active-structs st)
-                                                            (ss/corestate-active-reg-seg st))
-                               ((res/Err e) (ss/core-fail-code st e))
-                               ((res/Ok mb)
-                                (let* ((srep (ss/corestate-staged-sync-rep st))
-                                       (nm-m (rc/openendplan-manifest plan))
-                                       (ogen (sg/manifest-generation nm-m))
-                                       (st1 (ss/cs-finish-open st (ss/PHASE-OPEN-FINISHING) eng-w srep
-                                                               (fx+ (rc/openendplan-target-slot plan) 0) nm-m nil
-                                                               nil nil (fx+ nseq 0)
-                                                               (ss/corestate-has-more-obsolete st)
-                                                               (rc/openendplan-newly-obsolete plan) (fx+ ogen 0) (map)))
-                                       (resp (pr/MvList (vec (pr/MvBool t) (pr/MvBool nil)
-                                                           (pr/MvInt (rc/openendplan-target-slot plan))
-                                                           (pr/MvBytes mb)
-                                                           (pr/MvStr (rc/openendplan-new-log-name plan))
-                                                           (pr/MvBytes (rc/openendplan-new-log-header plan))
-                                                           (sc/str-list-to-mv (rc/openendplan-newly-obsolete plan))
-                                                           (pr/MvBool need-fence)))))
-                                  (ss/core-ok-out st1 resp))))))))))))))))))))
+                             (let* ((srep (ss/corestate-staged-sync-rep st))
+                                    (nm-m (rc/openendplan-manifest plan))
+                                    (ogen (sg/manifest-generation nm-m))
+                                    (st1 (ss/cs-finish-open st (ss/PHASE-OPEN-FINISHING) eng-w srep
+                                                            (fx+ (rc/openendplan-target-slot plan) 0) nm-m nil
+                                                            nil nil (fx+ nseq 0)
+                                                            (ss/corestate-has-more-obsolete st)
+                                                            (rc/openendplan-newly-obsolete plan) (fx+ ogen 0) (map)))
+                                    (resp (pr/MvList (vec (pr/MvBool t) (pr/MvBool nil)
+                                                        (pr/MvInt (rc/openendplan-target-slot plan))
+                                                        (pr/MvBytes (rc/openendplan-manifest-bytes plan))
+                                                        (pr/MvStr (rc/openendplan-new-log-name plan))
+                                                        (pr/MvBytes (rc/openendplan-new-log-header plan))
+                                                        (sc/str-list-to-mv (rc/openendplan-newly-obsolete plan))
+                                                        (pr/MvBool need-fence)))))
+                               (ss/core-ok-out st1 resp))))))))))))))))))

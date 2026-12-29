@@ -80,7 +80,7 @@
                                   (sg/make-logentry 3 "log-3.adml" "SALT0003" 2 0)) 0))
            (st0 (ss/cs-make-open (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) 1
                                  (ss/PHASE-OPEN-LOADING) nil nil nil 0 m-bad nil t t 0 0 3 0 nil nil nil
-                                 (map) (map) 0 nil (map) 0 nil nil (map) (ss/r2-init-open 1 0 1)))
+                                 (map) (map) 0 nil (map) 0 nil (map) (ss/r2-init-open 1 0 1)))
            (o1 (sopen/handle-load st0 (cdr (ld "genesis.adms" gen nil))))
            (o2 (sopen/handle-load (ss/stepout-state o1) (cdr (ld "log-2.adml" l2 nil))))
            (o3 (sopen/handle-load (ss/stepout-state o2) (cdr (ld "log-1.adml" l1-h nil))))

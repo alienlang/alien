@@ -44,7 +44,7 @@
   (def- refusals ((e en/Engine) (tid i64)) -> i64
     (fx+ (fx* 1000000 (ecode (en/eng-ckpt-start e 90 (FREE))))
          (fx+ (fx* 10000 (rot-code e 90 90))
-              (fx+ (fx* 100 (ecode (en/eng-rotate-start e 90 "ROTSALT1")))
+              (fx+ (fx* 100 (ecode (en/eng-rotate-start e 90 "ROTSALT1" nil)))
                    (stage-code e (list (cd/OpPut tid (row (en/engine-pub-snap e) tid 1 "lost"))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -194,7 +194,7 @@
            (flag (lambda ((e en/Engine)) -> i64
                    (sg/manifest-feat-flags (f/must "manifest" (sg/admn-decode (en/rotatestartresult-manifest-bytes
                                                                               (f/must "rotate"
-                                                                                      (en/eng-rotate-start e 90 "ROTSALT1")))))))))
+                                                                                      (en/eng-rotate-start e 90 "ROTSALT1" nil)))))))))
       (and (f/chk "format 2 before and after two rotations"
                   (and (fx= (sg/manifest-feat-flags (man (dev-fs v))) 1) (fx= (sg/manifest-feat-flags (man (sm/simdb-fs r2))) 1)))
            (each-way "format 2 is marked" v 1 flag) (each-way "format 1 gets no mark" (ckpt d) 0 flag)

@@ -160,7 +160,7 @@
   ;; Start checkpoint cid in ADMS v1 and move the log to a new file, so that the old log is always
   ;; obsolete.
   (def- start-ckpt ((eng en/Engine) (cid i64) (seq i64) (salt str)) -> (Eng? en/CkptStartResult)
-    (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot eng cid 8388608 1 seq salt)))
+    (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot eng cid 8388608 1 seq salt nil nil)))
 
   ;; Validate bytes as the segment of checkpoint ck, on a host mapping or on the heap.
   (def- attach ((ck en/CkptStartResult) (bytes str) (mapped bool)) -> (Eng? en/DbSnap)

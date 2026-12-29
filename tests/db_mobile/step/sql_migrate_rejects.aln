@@ -96,7 +96,7 @@
            (staged (en/stageresult-engine stage)) (lsn (en/stageresult-lsn stage))
            (appended (need-ok (en/eng-on-append-ok staged lsn) "append without flush"))
            (durable (need-ok (en/eng-on-flush-ok appended lsn) "flush migration"))
-           (rot (need-ok (en/eng-rotate-start durable (fx+ (en/engine-last-log-seq durable) 1) "SALT0002")
+           (rot (need-ok (en/eng-rotate-start durable (fx+ (en/engine-last-log-seq durable) 1) "SALT0002" nil)
                   "start rotation"))
            (plan (list (sm/make-migrationstep 2 "note" (list (add-column 1 "note" 4)))
                        (sm/make-migrationstep 3 "age" (list (add-column 1 "age" 5))))))

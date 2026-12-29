@@ -59,7 +59,7 @@
   (and (check-full-dur-flush "core" (fx/core-state) fx/c-call)
        (check-full-dur-flush "local" (fx/local-state) fx/l-call)))
 
-;; Run the 40 Wave 2A step and FFI-slot test groups.
+;; Run the 41 Wave 2A step and FFI-slot test groups.
 (def main () -> i64
   (run-groups 1 profiles/test-ffi-slot profiles/test-core-crud-query-live recovery/test-checkpoint-and-reopen
               sync/test-two-peer-sync profiles/test-profile-gates-and-poison profiles/test-search-profile
@@ -77,4 +77,4 @@
               sync/test-group-confirm-replay sync/test-sync-capacity-refusal profiles/test-core-write-item-guards
               profiles/test-vector-step-clears-meta profiles/test-vector-reply-bytes
               fast/test-local-write-metadata state/test-state-updates
-              gaps/test-codec-full-gaps test-full-dur-flush))
+              gaps/test-codec-full-gaps test-full-dur-flush recovery/test-synced-ckpt-obsolete-bytes))

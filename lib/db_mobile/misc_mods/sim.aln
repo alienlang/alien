@@ -443,7 +443,7 @@
       -> (res/Result SimDb SimFail)
     (let ((fs (simdb-fs sdb)) (nm (simdb-name sdb)) (ed (simdb-ed-id sdb))
           (e0 (simdb-engine sdb)) (free (simdb-free-bytes sdb)) (deg (simdb-degraded-ro sdb)))
-      (with-engine rr (fs e0 free) (en/eng-rotate-start e0 new-seq new-salt)
+      (with-engine rr (fs e0 free) (en/eng-rotate-start e0 new-seq new-salt nil)
         (let* ((er (en/rotatestartresult-engine rr)) (mode (en/engine-dur-mode er))
                (ln (en/rotatestartresult-log-name rr)) (lh (en/rotatestartresult-log-header rr))
                (mgen (en/rotatestartresult-manifest-gen rr)))

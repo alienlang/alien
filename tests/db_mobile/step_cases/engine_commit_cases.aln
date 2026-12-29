@@ -178,15 +178,15 @@
                   ((e0 (new (list t1) 1 2097152 19 "SALT0001"))
                    (s1 (stage e0 (put1 1 "hi")))
                    ;; Reject rotate with staged frame (6):
-                   (:check (err= (en/eng-rotate-start (held s1) 2 "SALT0002") 6))
+                   (:check (err= (en/eng-rotate-start (held s1) 2 "SALT0002" nil) 6))
                    (ea (en/eng-on-append-ok (held s1) 1))
                    ;; Reject rotate with unflushed frame in normal mode (6):
-                   (:check (err= (en/eng-rotate-start ea 2 "SALT0002") 6))
+                   (:check (err= (en/eng-rotate-start ea 2 "SALT0002" nil) 6))
                    (ef (en/eng-on-flush-ok ea 1))
                    ;; Reject reused salt (1) and non-increasing seq (1):
-                   (:check (and (err= (en/eng-rotate-start ef 2 "SALT0001") 1)
-                                (err= (en/eng-rotate-start ef 1 "SALT0002") 1)))
-                   (rr (en/eng-rotate-start ef 2 "SALT0002"))
+                   (:check (and (err= (en/eng-rotate-start ef 2 "SALT0001" nil) 1)
+                                (err= (en/eng-rotate-start ef 1 "SALT0002" nil) 1)))
+                   (rr (en/eng-rotate-start ef 2 "SALT0002" nil))
                    (:let er (en/rotatestartresult-engine rr))
                    (:let rg (en/rotatestartresult-manifest-gen rr))
                    ;; Staging blocked while PubRotate is pending (6)!
@@ -195,7 +195,7 @@
                    (mf (en/eng-on-manifest-failed er rg))
                    (:let ep (en/manifestfailresult-engine mf))
                    (:check (and (en/engine-poisoned ep) (null (en/manifestfailresult-obsolete-files mf))
-                                (fx= (en/engine-manifest-gen ep) rg) (err= (en/eng-rotate-start ep 3 "SALT0003") 5)))
+                                (fx= (en/engine-manifest-gen ep) rg) (err= (en/eng-rotate-start ep 3 "SALT0003" nil) 5)))
                    ;; Publish rotation -> active-log-seq=2, then 10 more -> 12 logs,
                    ;; 13th rejected (EngAdmitMaintenanceRequired = 9)!
                    (mp (en/eng-on-manifest-published er rg))
@@ -206,4 +206,4 @@
                    (:let slc (en/engine-storage-ledger (en/manifestpubresult-engine mpc)))
                    (:check (fx> (ad/storageledger-known-obsolete-bytes slc) 36))
                    (e12 (rotate-n e2 3 10)))
-                  (err= (en/eng-rotate-start e12 13 "SALT0013") 9)))))))
+                  (err= (en/eng-rotate-start e12 13 "SALT0013" nil) 9)))))))

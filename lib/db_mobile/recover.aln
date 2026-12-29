@@ -21,7 +21,7 @@
     genesis-payload-encode genesis-payload-decode
     open-select inspect-dir check-higher-unlisted-log verify-segments verify-segments-ext-v2
     verify-segments-ext-v2-views verify-segments-ext-v2-views-vc verify-sealed-outer-ext replay-log-chain build-open-end-manifest
-    split-replaced-segs append-seg-end split-logs-at-cut split-logs-for-ckpt append-str-lists find-seg-by-name filter-obs-keep-rows
+    owned-segs split-replaced-segs split-logs-at-cut split-logs-for-ckpt append-str-lists find-seg-by-name filter-obs-keep-rows
     find-seg-by-kind active-log manifest-replay-end manifest-seg-vers manifest-kept
     sum-replaceable-segs sum-closed-logs salt-in-logs-p close-and-append-log)
 
@@ -330,6 +330,19 @@
        t)
       (t (struct-matches-p (cdr xs) oid dv sk))))
 
+  ;; True iff se holds data of a search or vector structure that structs does not list as available. Recovery refuses a
+  ;; manifest with such an entry, so no writer may list one.
+  (def- orphan-seg-p ((structs (list sg/StructEntry)) (se sg/SegEntry)) -> bool
+    (let ((k (sg/segentry-kind se)))
+      (and (seg-owned-kind-p k)
+           (not (struct-matches-p structs (sg/segentry-owner-id se) (sg/segentry-def-version se) (expected-struct-kind k))))))
+
+  ;; The segments segs without those whose structure is missing from structs.
+  (def owned-segs ((segs (list sg/SegEntry)) (structs (list sg/StructEntry)) (acc (list sg/SegEntry)))
+      -> (list sg/SegEntry)
+    (if (null segs) (reverse acc)
+      (owned-segs (cdr segs) structs (if (orphan-seg-p structs (car segs)) acc (cons (car segs) acc)))))
+
   ;; Shared non-acyclic RecErr Result builder (constant tag avoids reloading nm root at every error site).
   (def- (rec-err a) ((e RecErr)) -> (res/Result a RecErr) (sl/dbm-err e ""))
 
@@ -370,8 +383,7 @@
         ((seg-owned-kind-p k)
          (if (or (and (fx= k (sg/SEG-KIND-SEARCH-DEL)) (not (fx= (sg/segheader-cut-lsn h) mcut)))
                  (fx> (sg/segheader-cut-lsn h) mcut)
-                 (not (struct-matches-p (sg/manifest-structs m) (sg/segentry-owner-id se)
-                                        (sg/segentry-def-version se) (expected-struct-kind k))))
+                 (orphan-seg-p (sg/manifest-structs m) se))
            (RecSegmentCorrupt) nil))
         ((or (not (equal (sg/segheader-schema-fp h) (sg/manifest-schema-fp m)))
              (not (fx= (sg/segheader-schema-version h) (sg/manifest-schema-version m)))
@@ -643,27 +655,26 @@
                     (res/Ok (make-openendplan (fx- 1 selected-slot) new-m mbytes new-name lhdr dropped
                                               fence)))))))))))))
 
-  ;; Split segs for a checkpoint of the rows into kept entries, files to delete, and the bytes of
-  ;; those files. moved = its cut differs from the previous one. A deletion segment (ADMD) has the
-  ;; deletes up to its own cut, so a moved cut takes the search segments out of the manifest: the
-  ;; next open reports the index as unavailable, and the next writable one deletes their files. This
-  ;; session may still read them, so it neither names nor counts them for deletion (tail-rec).
-  (def split-replaced-segs ((segs (list sg/SegEntry)) (moved bool) (keep (list sg/SegEntry))
-                            (obs (list str)) (obs-b i64))
+  ;; Split segs for a checkpoint into the next manifest's entries (those kept, then the new ones), files to delete, and the
+  ;; bytes of those files. It deletes the old row and register segments and the segments of a structure that structs no
+  ;; longer lists, which nothing reads any more. moved = its cut differs from the previous one. A deletion segment (ADMD)
+  ;; has the deletes up to its own cut, so a moved cut takes the search segments out of the manifest: the next open reports
+  ;; the index as unavailable, and the next writable one deletes their files. This session may still read them, so it neither
+  ;; names nor counts them for deletion (tail-rec).
+  (def split-replaced-segs ((segs (list sg/SegEntry)) (structs (list sg/StructEntry)) (moved bool) (new (list sg/SegEntry))
+                            (keep (list sg/SegEntry)) (obs (list str)) (obs-b i64))
       -> (values (list sg/SegEntry) (list str) i64)
     (if (null segs)
-      (values (reverse keep) (reverse obs) obs-b)
+      (values (sl/dbm-rev-append keep new) (reverse obs) obs-b)
       (let* ((se (car segs)) (k (sg/segentry-kind se)))
         (cond
-          ((or (fx< k (sg/SEG-KIND-ROWS)) (fx> k (if moved (sg/SEG-KIND-SEARCH-DEL) (sg/SEG-KIND-REGISTERS))))
-           (split-replaced-segs (cdr segs) moved (cons se keep) obs obs-b))
-          ((fx> k (sg/SEG-KIND-REGISTERS)) (split-replaced-segs (cdr segs) moved keep obs obs-b))
-          (t (split-replaced-segs (cdr segs) moved keep (cons (sg/segentry-name se) obs)
-                                  (fx+ obs-b (sg/segentry-length se))))))))
-
-  ;; Append a SegEntry to tail of xs (100% tail-recursive).
-  (def append-seg-end ((xs (list sg/SegEntry)) (e sg/SegEntry) (acc (list sg/SegEntry))) -> (list sg/SegEntry)
-    (if (null xs) (reverse (cons e acc)) (append-seg-end (cdr xs) e (cons (car xs) acc))))
+          ((or (fx= k (sg/SEG-KIND-ROWS)) (fx= k (sg/SEG-KIND-REGISTERS)) (orphan-seg-p structs se))
+           (split-replaced-segs (cdr segs) structs moved new keep (cons (sg/segentry-name se) obs)
+                                (fx+ obs-b (sg/segentry-length se))))
+          (t (split-replaced-segs (cdr segs) structs moved new
+                                  (if (and moved (or (fx= k (sg/SEG-KIND-SEARCH)) (fx= k (sg/SEG-KIND-SEARCH-DEL))))
+                                    keep (cons se keep))
+                                  obs obs-b))))))
 
   ;; Recorded byte size of log sq, or dflt when it has none (one lookup, present or not).
   (def- log-size ((lsz (map i64 i64)) (sq i64) (dflt i64)) -> i64

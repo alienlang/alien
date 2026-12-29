@@ -44,7 +44,7 @@
     (match r ((res/Err f) (all-files (sm/simfail-fs f))) ((res/Ok _) "")))
   ;; Code of a rotating checkpoint, and of staging these writes, in an engine.
   (def rot-code ((e en/Engine) (n i64) (log i64)) -> i64
-    (ecode (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e n (FREE) 1 log "ROTSALT1"))))
+    (ecode (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e n (FREE) 1 log "ROTSALT1" nil nil))))
   (def stage-code ((e en/Engine) (ops (list cd/WriteOp))) -> i64 (ecode (en/eng-stage-write e ops (FREE))))
   ;; Error code of an engine call, 0 when it succeeded.
   (def (ecode a) ((r (res/Result a en/EngErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (en/eng-err-code e))))
@@ -83,7 +83,7 @@
            (f/want (cat name ": checkpoint of format 2") 15 (ecode (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache e n (FREE) 2))))
            (f/want (cat name ": rotating checkpoint") 15 (rot-code e n (fx+ n 1)))
            (f/chk (cat name ": refusal changes no file") (equal (all-files (sm/simdb-fs db)) (files-after r)))
-           (f/want (cat name ": rotation") (if rot 15 0) (ecode (en/eng-rotate-start e (fx+ n 1) "ROTSALT1"))))))
+           (f/want (cat name ": rotation") (if rot 15 0) (ecode (en/eng-rotate-start e (fx+ n 1) "ROTSALT1" nil))))))
   ;; The same for a session on the closed device d, one number behind its last.
   (def refused-on ((name str) (d Dev) (rot bool)) -> bool (ckpt-refused name (ready d) (fx+ (dev-n d) 1) rot))
 

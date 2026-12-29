@@ -717,8 +717,9 @@
          (regs (sg/make-segentry (sg/SEG-KIND-REGISTERS) "seg-2-1.adms" 144 3 5 0 0))
          (search (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-0.adms" 512 4 3 1 1))
          (delta (sg/make-segentry (sg/SEG-KIND-SEARCH-DEL) "seg-2-2.adms" 96 5 5 1 1))
-         (segs (list gen rows search regs delta)))
-    (bind (kept obsolete bytes) (rc/split-replaced-segs segs nil nil nil 0)
+         (segs (list gen rows search regs delta))
+         (index (list (sg/make-structentry 1 1 (sg/STRUCT-KIND-SEARCH) t))))
+    (bind (kept obsolete bytes) (rc/split-replaced-segs segs index nil nil nil nil 0)
       (and (equal kept (list gen search delta))
            (equal obsolete (list "seg-2-0.adms" "seg-2-1.adms"))
            (fx= bytes 400)
@@ -786,20 +787,61 @@
     (and (fx= (rc/sum-replaceable-segs (list rows) (fx- max-bytes 128)) max-bytes)
          (fx= (rc/sum-replaceable-segs (list rows) (fx- max-bytes 127)) -1))))
 
-;; Group 25: a checkpoint replaces only the row and register segments. The genesis, search,
-;; search-delete and vector segments stay listed in order, and only replaced bytes are counted.
+;; One checkpoint of group 25: which structures are listed (bit 0 search, bit 1 vector), whether the
+;; cut moves, the segments kept, and the names and bytes deleted besides rows and registers.
+(struct Split (owned i64) (moved bool) (keep (list sg/SegEntry)) (dead (list str)) (bytes i64))
+
+;; The structures of id 7 for the bits owned. Every missing one has near misses instead: another
+;; version, an unavailable one, and another id.
+(def- owners ((owned i64)) -> (list sg/StructEntry)
+  (let* ((entry (lambda ((bit i64) (kind i64)) -> (list sg/StructEntry)
+                  (if (fx= (fxand owned bit) 0)
+                    (list (sg/make-structentry 7 2 kind t) (sg/make-structentry 7 1 kind nil)
+                          (sg/make-structentry 8 1 kind t))
+                    (list (sg/make-structentry 7 1 kind t))))))
+    (append (entry 1 (sg/STRUCT-KIND-SEARCH)) (entry 2 (sg/STRUCT-KIND-VECTOR)))))
+
+;; Names in xs besides the old row and register segments, which every checkpoint deletes.
+(def- dead-of ((xs (list str))) -> (list str)
+  (cond ((null xs) nil)
+        ((or (equal (car xs) "seg-2-0.adms") (equal (car xs) "seg-2-4.adms")) (dead-of (cdr xs)))
+        (t (cons (car xs) (dead-of (cdr xs))))))
+
+;; Search and vector segments of xs.
+(def- filter-owned ((xs (list sg/SegEntry))) -> (list sg/SegEntry)
+  (cond ((null xs) nil)
+        ((fx< (sg/segentry-kind (car xs)) (sg/SEG-KIND-SEARCH)) (filter-owned (cdr xs)))
+        (t (cons (car xs) (filter-owned (cdr xs))))))
+
+;; Group 25: a checkpoint at the same cut replaces the row and register segments. The genesis,
+;; search, search-delete and vector segments stay listed in order before the new ones, and only
+;; replaced bytes are counted. A moved cut takes the search segments off the list without naming
+;; them. The segments of a structure that is missing, unavailable or of another version or kind are
+;; deleted at any cut, and a rotation leaves out the same ones.
 (def- g-replaced-segs () -> bool
   (let* ((seg (lambda ((kind i64) (name str) (n i64)) -> sg/SegEntry
-                (sg/make-segentry kind name n 0 0 0 0)))
+                (sg/make-segentry kind name n 0 0 (if (fx>= kind (sg/SEG-KIND-SEARCH)) 7 0) 1)))
          (gs (seg (sg/SEG-KIND-GENESIS) "genesis.adms" 1))
          (ss (seg (sg/SEG-KIND-SEARCH) "seg-2-1.adms" 20))
          (sd (seg (sg/SEG-KIND-SEARCH-DEL) "seg-2-2.adms" 300))
          (sv (seg (sg/SEG-KIND-VECTOR) "seg-2-3.adms" 4000))
          (segs (list gs (seg (sg/SEG-KIND-ROWS) "seg-2-0.adms" 50000) ss
                      (seg (sg/SEG-KIND-REGISTERS) "seg-2-4.adms" 600000) sd sv)))
-    (bind (keep obs bytes) (rc/split-replaced-segs segs nil nil nil 0)
-      (and (equal keep (list gs ss sd sv)) (equal obs (list "seg-2-0.adms" "seg-2-4.adms"))
-           (fx= bytes 650000)))))
+    (all-of
+      (list (make-Split 1 nil (list gs ss sd) (list "seg-2-3.adms") 4000)
+            (make-Split 1 t (list gs) (list "seg-2-3.adms") 4000)
+            (make-Split 2 nil (list gs sv) (list "seg-2-1.adms" "seg-2-2.adms") 320)
+            (make-Split 2 t (list gs sv) (list "seg-2-1.adms" "seg-2-2.adms") 320)
+            (make-Split 3 nil (list gs ss sd sv) nil 0)
+            (make-Split 3 t (list gs sv) nil 0)
+            (make-Split 0 nil (list gs) (list "seg-2-1.adms" "seg-2-2.adms" "seg-2-3.adms") 4320))
+      (lambda ((x Split)) -> bool
+        (let ((structs (owners (Split-owned x))) (new (list (seg (sg/SEG-KIND-ROWS) "seg-3-0.adms" 5))))
+          (bind (next obs bytes) (rc/split-replaced-segs segs structs (Split-moved x) new nil nil 0)
+            (and (equal next (append (Split-keep x) new)) (fx= bytes (fx+ 650000 (Split-bytes x)))
+                 (equal (dead-of obs) (Split-dead x)) (fx= (len obs) (fx+ 2 (len (Split-dead x))))
+                 (or (Split-moved x)
+                     (equal (filter-owned (rc/owned-segs segs structs nil)) (cdr (Split-keep x)))))))))))
 
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64

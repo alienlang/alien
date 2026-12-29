@@ -124,7 +124,7 @@
             (ro1 (en/eng-load-row-segment ro0 (seg-of ck1)))
             (fm (mig-land ro1 (c-tag) 1))
             (live (en/eng-finish-open-phase fm))
-            (rr (en/eng-rotate-start live 2 "SALT0002"))
+            (rr (en/eng-rotate-start live 2 "SALT0002" nil))
             (rot-m (sg/admn-decode (en/rotatestartresult-manifest-bytes rr)))
             (:let smap (map "genesis.adms" (gen0 cr) (en/ckptstartresult-seg-name ck1) (seg-of ck1))))
       (and (fx= (sg/manifest-schema-version rot-m) 1) (res/ok-p (rc/verify-segments rot-m smap)))))

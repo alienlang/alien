@@ -11,6 +11,7 @@
   (import db_mobile.admit :as ad)
   (import db_mobile.engine :as en)
   (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_local :as loc)
   (import step.search_seg_fixtures)
   (import step_cases.r2_mmap_kit :only (map-list mvl))
   (import step_cases.r2_mmap_run :as rr)
@@ -252,8 +253,112 @@
         (let p (script (publish-ops 4) c))
         (is 1845 (obsolete-bytes p) (len (or (get (by-name fs (map)) "seg-1-0.adms") "")) 1846 (hits p) (hits r)))))
 
+  ;; Bytes of the files names in fs. A name without a file fails the caller's comparison.
+  (def- bytes-of-names ((nms (list str)) (fs (map str str))) -> i64
+    (if (null nms) 0
+      (let ((b (get fs (car nms)))) (if (null b) -1000000 (fx+ (len b) (bytes-of-names (cdr nms) fs))))))
+
+  ;; Check checkpoint 2 (started by c, generation gen) of a session whose listed search segments lost
+  ;; their definition: its manifest lists none of them and opens, and the ledger counts exactly the
+  ;; files gone that the host is told to delete. fs0 has all files but the new one and the active log.
+  (def- orphans-gone-code ((c rr/Run) (gen i64) (gone (list str)) (fs0 FileList) (log (pair str str))) -> i64
+    (let* ((man (bytes-at 4 c)) (seg "seg-2-0.adms")
+           (fs (append fs0 (list (cons seg (bytes-at 1 c))))) (all (by-name fs (map))))
+      (steps
+        (is 1851 (run-code c) 0)
+        (let m (ro/dec-man "orphans" man))
+        (ok n 1852 (rc/verify-segments m all))
+        (is 1853 (names (listed m t fs)) (list "genesis.adms" seg))
+        (let p (script (publish-ops gen) c))
+        (ok nms 1854 (sc/mv-to-str-list (item 0 (run-body p))))
+        (is 1855 nms gone 1856 (obsolete-bytes p) (bytes-of-names gone all))
+        ;; The next open succeeds without the index, and a new registration finds the rows again.
+        (let o (open-files man (listed m t fs) (car log) (cdr log) nil (fx+ gen 1)))
+        (is 1857 (run-code o) 0 1858 (hits o) (no-index))
+        (is 1859 (map-list car (hits (step (index-op) o))) (list 2 1)))))
+
+  ;; Change the definition of the listed search segments with op, so that no structure of the next
+  ;; manifest owns them, and then checkpoint at the same cut, at a later cut, and after a rotation.
+  (def- orphaned-segs-code ((op rr/Op)) -> i64
+    (let* ((f (search-fix)) (fs (ro/files-segs f)) (gone (list "seg-1-0.adms" "seg-1-1.adms" "seg-1-2.adms"))
+           (log (cons "log-3.adml" (ro/log-hdr 3 "OPENSALT" 3)))
+           (r (step op (open-files (ro/files-man f) fs "log-2.adml" (ro/files-log f) t 3)))
+           (w (commit-rows (list (set-doc 1 "quantum alpha engine" 51)) 3 r))
+           (t0 (step (maint-op (mvl 2 4 (:y "ROTSALT4"))) r)))
+      (steps
+        (is 1850 (run-code r) 0)
+        (run (orphans-gone-code (step (ckpt-op 2) r) 4 gone fs log))
+        (run (orphans-gone-code (step (ckpt-op 2) w) 4 gone fs (cons (car log) (cat (cdr log) (frames w)))))
+        ;; A rotation deletes nothing, but its manifest must open too.
+        (is 1861 (run-code t0) 0)
+        (ok n 1862 (rc/verify-segments (ro/dec-man "rotated" (bytes-at 4 t0)) (by-name fs (map))))
+        (run (orphans-gone-code (step (ckpt-op 2) (step (pub-op 4) t0)) 5 (append gone (list (car log)))
+                                (append fs (list log)) (cons "log-4.adml" (ro/log-hdr 4 "ROTSALT4" 3)))))))
+
+
+  ;; Step one wire request through PROFILE-LOCAL, returning (state . decoded-response).
+  (def- local-op ((st loc/LocalState) (op rr/Op)) -> (pair loc/LocalState pr/Msg)
+    (match (pr/admq-encode (car op) (cdr op))
+      ((res/Err _) (error "FAIL: local request encode"))
+      ((res/Ok req)
+       (let ((out (loc/local-step-raw st req)))
+         (match (pr/admr-decode (loc/local-stepout-resp out) (pr/ADMP-MAX-HEAP-BYTES))
+           ((res/Ok m) (cons (loc/local-stepout-state out) m))
+           ((res/Err _) (error "FAIL: local response decode")))))))
+
+  ;; Run ops sequentially on PROFILE-LOCAL, returning the final (state . response).
+  (def- local-script ((ops (list rr/Op)) (st loc/LocalState)) -> (pair loc/LocalState pr/Msg)
+    (let ((r (local-op st (car ops))))
+      (if (null (cdr ops)) r (local-script (cdr ops) (car r)))))
+
+  ;; Build a PROFILE-LOCAL-compatible manifest with one STRUCT-KIND-INDEX entry and genesis segment only.
+  (def- local-index-man ((man str)) -> str
+    (let* ((m (ro/dec-man "lbase" man))
+           (segs (sg/manifest-segs m)) (base-segs (list (car segs) (car (cdr segs))))
+           (idx (list (sg/make-structentry 1 1 (sg/STRUCT-KIND-INDEX) t))))
+      (ro/enc-man (sg/make-manifest-feat (sg/manifest-generation m) (sg/manifest-dur-mode m)
+                                         (sg/manifest-dur-class m) (sg/manifest-heap-budget m)
+                                         (sg/manifest-schema-fp m) (sg/manifest-schema-version m)
+                                         (sg/manifest-cut-lsn m) (sg/manifest-durable-frontier m)
+                                         (sg/manifest-active-log-seq m) idx base-segs
+                                         (sg/manifest-logs m) (sg/manifest-feat-flags m)))))
+
+  ;; Rotating a live search index keeps its structure entry and owned segments in the manifest, and
+  ;; a PROFILE-LOCAL checkpoint preserves active structures passed through corestate-active-structs.
+  (def- live-index-preserved-code () -> i64
+    (let* ((f (search-fix)) (fs (ro/files-segs f)) (man (ro/files-man f))
+           (r (open-files man fs "log-2.adml" (ro/files-log f) t 3))
+           (rot (step (maint-op (mvl 2 4 (:y "ROTSALT4"))) r))
+           (lman (local-index-man man))
+           (lfs (list (car fs) (car (cdr fs))))
+           (lops (append (list (cons (pr/OP-OPEN-SELECT) (mvl (:y lman) (:y "")))
+                               (cons (pr/OP-OPEN-BEGIN) (mvl 1 (:b t) (:b t) 2 67108864 0 2 2 2))
+                               (cons (pr/OP-INSPECT)
+                                     (mvl (sc/str-list-to-mv (list "genesis.adms" "seg-1-0.adms" "log-2.adml"))
+                                          (sc/mv-list-0) 64)))
+                         (append (ro/seg-ops lfs)
+                                 (list (ld "log-2.adml" (ro/files-log f) t) (end-op 3 "OPENSALT") (pub-op 3)))))
+           (lopen (local-script lops (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES))))
+           (lck (local-op (car lopen) (ckpt-op 2)))
+           (lxs (sc/mv-as-list (pr/msg-body (cdr lck))))
+           (lmb (if (and (not (null lxs)) (fx>= (vec-len lxs) 5)) (sc/mv-as-bytes (vec-ref lxs 4)) nil)))
+      (steps
+        (is 1870 (run-code r) 0 1871 (run-code rot) 0)
+        (let rm (ro/dec-man "live-rot" (bytes-at 4 rot)))
+        (ok n1 1872 (rc/verify-segments rm (by-name fs (map))))
+        (is 1873 (len (sg/manifest-structs rm)) 1
+            1874 (names (listed rm t fs)) (list "genesis.adms" "seg-1-0.adms" "seg-1-1.adms" "seg-1-2.adms"))
+        (is 1875 (pr/msg-code (cdr lopen)) 0 1876 (pr/msg-code (cdr lck)) 0)
+        (is 1877 (null lmb) nil)
+        (let lm (ro/dec-man "local-ckpt" (or lmb "")))
+        (is 1878 (len (sg/manifest-structs lm)) 1))))
+
   ;; Group 18: the manifest of every checkpoint opens again, search never finds a deleted row, and the
   ;; storage ledger counts only files that the host is told to delete.
   (def g18-checkpoint-over-listed-segs () -> i64
-    (steps (run (moved-cut-code t)) (run (moved-cut-code nil)) (run (same-cut-code))))
+    (steps (run (moved-cut-code t)) (run (moved-cut-code nil)) (run (same-cut-code))
+           ;; Drop the index, or register it again with another definition version.
+           (run (orphaned-segs-code (maint-op (mvl 15 1))))
+           (run (orphaned-segs-code (maint-op (mvl 10 1 2 (sdef-fields) t 2 t))))
+           (run (live-index-preserved-code))))
 )
