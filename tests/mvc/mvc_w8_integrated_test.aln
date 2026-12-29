@@ -43,14 +43,14 @@
 (import mvc.auth_flows :as af)
 (import mvc.admin_core :as adc)
 (import mvc.admin :as adm)
+(import kit.auth_tables :as tabs)
 (import mvc_test_kit :only (chk must has-p sleep-ms bs u32))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. The three pillars over one dependency struct
 ;; ---------------------------------------------------------------------------
 
-;; The seven auth tables at ids 900..906.
-(af/defauth-tables AuthTables :base-table-id 900)
+;; The seven auth tables are in kit/auth_tables.aln.
 
 ;; A global admin resource (sequence pk) with a secret column the console never reads or edits.
 (sc/defschema Widget
@@ -78,8 +78,8 @@
 (def- board-init ((_svc app/MvcServices) (_ctx mvc/MvcCtx)) -> (res/Result Board str) (res/Ok (make-board nil)))
 
 ;; :handle: add appends a title.
-(def- board-handle ((_rc lc/LiveReqCtx) (s Board) (ev BoardLiveEv)) -> (res/Result Board str)
-  (match ev ((BoardLiveAdd title) (res/Ok (make-board (append (board-items s) (list title)))))))
+(def- board-handle ((_rc lc/LiveReqCtx) (s Board) (ev W8iBoardEv)) -> (res/Result Board str)
+  (match ev ((W8iBoardAdd title) (res/Ok (make-board (append (board-items s) (list title)))))))
 
 ;; Escaped text body.
 (def- text ((s str)) -> html/SafeHtml (html/html-sb-finish (html/html-sb-text (html/html-builder-new) s)))
@@ -93,7 +93,7 @@
   (lc/make-livetree (list (lc/make-liveregion "items" 'ul nil (lis (board-items s) 0 nil)))))
 
 ;; The AlienLive view behind the Track D assurance guard.
-(live/deflive BoardLive
+(live/deflive W8iBoard
   (:deps (d AppDeps))
   (:services appdeps-svc)
   (:registry appdeps-live)
@@ -106,14 +106,14 @@
   (:render board-render))
 
 ;; The generated Track D controller.
-(af/defauth AuthCtrl (:deps (d AppDeps)) (:services appdeps-svc) (:auth appdeps-auth))
+(af/defauth W8iAuth (:deps (d AppDeps)) (:services appdeps-svc) (:auth appdeps-auth))
 
 ;; Operators see the global scope; everyone else none.
 (def- admin-scope ((ctx mvc/MvcCtx)) -> adc/TenantScope
   (let ((u (mvc/mvcctx-user ctx))) (if (and (not (null u)) (eq (mvc/authuser-role u) 'operator)) (adc/TenantGlobal) (adc/TenantNone))))
 
 ;; The console: mutations need a fresh assurance-2 stepup-ok marker read through auth_flows.
-(adm/defadmin AppAdmin
+(adm/defadmin W8iAdmin
   (:deps (d AppDeps))
   (:services appdeps-svc)
   (:role operator)
@@ -131,7 +131,7 @@
     ((res/Err _) 0)))
 
 ;; The app's own routes: a page exposing the CSRF token, a password stand-in and a role change.
-(ctrl/defcontroller AppCtrl ((d AppDeps))
+(ctrl/defcontroller W8iApp ((d AppDeps))
   (:action home ((ctx mvc/MvcCtx)) -> mvc/MvcResp
     (ctrl/render-page ctx (html/html-sb-finish (html/html-sb-json-script (html/html-builder-new) "aw-csrf" (json/quote-str (mvc/ctx-csrf ctx))))))
   (:action login ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
@@ -142,22 +142,22 @@
       ((res/Err e) (ctrl/render-status 403 e)))))
 
 ;; Every route of the combined app.
-(routes/defroutes app-routes ((deps AppDeps)) (:effects !io !actors !try !fs-ro !fs)
-  (:get "/" (AppCtrl home) :as home)
-  (:post "/login" (AppCtrl login) :as login :format :json)
-  (:post "/app/role" (AppCtrl role) :as role :format :json)
-  (:get "/auth/session" (AuthCtrl session) :as auth-session :format :json)
-  (:post "/auth/passkey/register/begin" (AuthCtrl passkey-register-begin) :as pk-reg-begin :format :json)
-  (:post "/auth/passkey/register/finish" (AuthCtrl passkey-register-finish) :as pk-reg-finish :format :json)
-  (:post "/auth/stepup/begin" (AuthCtrl stepup-begin) :as stepup-begin :format :json)
-  (:post "/auth/stepup/finish" (AuthCtrl stepup-finish) :as stepup-finish :format :json)
-  (:post "/auth/logout" (AuthCtrl logout) :as logout :format :json)
-  (:scope "/w" (:live "/board" BoardLive :as board))
+(routes/defroutes w8i-routes ((deps AppDeps)) (:effects !io !actors !try !fs-ro !fs)
+  (:get "/" (W8iApp home) :as home)
+  (:post "/login" (W8iApp login) :as login :format :json)
+  (:post "/app/role" (W8iApp role) :as role :format :json)
+  (:get "/auth/session" (W8iAuth session) :as auth-session :format :json)
+  (:post "/auth/passkey/register/begin" (W8iAuth passkey-register-begin) :as pk-reg-begin :format :json)
+  (:post "/auth/passkey/register/finish" (W8iAuth passkey-register-finish) :as pk-reg-finish :format :json)
+  (:post "/auth/stepup/begin" (W8iAuth stepup-begin) :as stepup-begin :format :json)
+  (:post "/auth/stepup/finish" (W8iAuth stepup-finish) :as stepup-finish :format :json)
+  (:post "/auth/logout" (W8iAuth logout) :as logout :format :json)
+  (:scope "/w" (:live "/board" W8iBoard :as w8i-board))
   (:scope "/admin"
-    (:get "/:table" (AppAdmin list))
-    (:get "/:table/:id<i64>" (AppAdmin show))
-    (:put "/:table/:id<i64>" (AppAdmin update))
-    (:post "/:table/:id<i64>" (AppAdmin update) :as admin-post)))
+    (:get "/:table" (W8iAdmin list))
+    (:get "/:table/:id<i64>" (W8iAdmin show))
+    (:put "/:table/:id<i64>" (W8iAdmin update))
+    (:post "/:table/:id<i64>" (W8iAdmin update) :as w8i-admin-post)))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. The app BootCell, the hooked AuthCfg and the boot
@@ -207,7 +207,7 @@
     (!io !actors !try !fs-ro !fs)
   (let ((b (cell-get cell 200)))
     (if (null b) (mvc/mvc-resp-of (wt/resp-with-header (wt/resp-text 503 "starting") "Retry-After" "1"))
-      (app-routes-dispatch (make-appdeps svc (appboot-live b) (af/auth-rt (app-auth-cfg (appboot-origin b) (appboot-hook b)) keys (appboot-auth b)))
+      (w8i-routes-dispatch (make-appdeps svc (appboot-live b) (af/auth-rt (app-auth-cfg (appboot-origin b) (appboot-hook b)) keys (appboot-auth b)))
         id ctx))))
 
 ;; No non-live channels.
@@ -215,15 +215,15 @@
 
 ;; Migrations: auth tables, the widget table and the console's audit table.
 (def- migrations () -> (list mig/MigrationDef)
-  (list (AuthTables-migration 1)
+  (list (tabs/auth-migration 1)
         (mig/make-migrationdef 2 "widgets" (crypto/sha256-hex "w8-int:widgets")
           (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-create-table tx (widget-schema))))
-        (AppAdmin-audit-migration 3)))
+        (W8iAdmin-audit-migration 3)))
 
 ;; App configuration: the live channel key is the pure k_live subkey of the master key.
 (def- app-cfg ((key str)) -> app/MvcAppCfg
   (app/make-mvcappcfg 0 "" "" (mig/DurableMemory) "" t "w8i" nil 1 1 (migrations)
-    (append (AuthTables-table-metas) (list (mdl/make-tablemeta (widget-schema) (widget-unique-cols) nil) (AppAdmin-audit-meta))) nil
+    (append (tabs/auth-table-metas) (list (mdl/make-tablemeta (widget-schema) (widget-unique-cols) nil) (W8iAdmin-audit-meta))) nil
     (live/live-stream-cfg key 8 256 no-ch (lambda ((_c str)) -> (list mdl/ReadSubOp) nil) (lambda ((_c str) (_v (list mdl/ReadSubVal))) -> (? html/SafeHtmlFragment) nil))
     nil (proxy/trusted-proxy-empty-cfg) (live/live-assets) nil nil))
 
@@ -271,7 +271,7 @@
          ((root (pid sym)) (spawn (lambda () -> bool (sentinel)) nil))
          ((lg (pid HookMsg)) (spawn (lambda () -> bool (hook-log-loop 0 0)) nil))
          ((cell (pid CellMsg)) (spawn (lambda () -> bool (cell-loop nil root)) nil))
-         (h (must "serve" (app/mvc-serve-routes (app-cfg key) (app-routes)
+         (h (must "serve" (app/mvc-serve-routes (app-cfg key) (w8i-routes)
                            (lambda ((svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (app-action cell keys svc id ctx)) app/mvc-no-jobs)))
          (port (app/mvc-app-port h))
          (early (http/http-request (http/http-client port) "GET" "/auth/session" nil ""))
@@ -289,7 +289,7 @@
       (and (fx= (http/httpreply-status early) 503) (equal (http/http-header early "Retry-After") "1")))
     (chk "live routes answer 503 before BootReady" (fx= (http/httpreply-status early-live) 503))
     (chk "live-ns enabled on the returned broker" (match en ((res/Ok _) t) (_ nil)))
-    (chk "admin boot check accepts the installed tables" (res/ok-p (AppAdmin-boot-check (app/mvc-app-repo h))))
+    (chk "admin boot check accepts the installed tables" (res/ok-p (W8iAdmin-boot-check (app/mvc-app-repo h))))
     (send cell (CellReady b))
     (chk "BootReady confirmed" (not (null (cell-get cell 2000))))
     (make-env h cell b root lg fd0)))
@@ -321,7 +321,7 @@
 (def- refresh ((c http/MvcHttpClient)) -> http/MvcHttpClient !io (http/httpreply-client (http/http-request c "GET" "/" nil "")))
 
 ;; A browser logged in as uid through the Track D password stand-in (one rotation).
-(def- login ((e Env) (uid i64)) -> http/MvcHttpClient !io
+(def- login-as ((e Env) (uid i64)) -> http/MvcHttpClient !io
   (let* ((c0 (refresh (http/http-client (port-of e)))) (r (pj e c0 "/login" (cat "{\"uid\":\"" (str uid) "\"}"))))
     (chk (cat "login " (str uid) ": " (http/httpreply-body r)) (and (fx= (st-of r) 200) (has-p (http/httpreply-body r) "\"rotated\":true")))
     (refresh (http/httpreply-client r))))
@@ -360,10 +360,10 @@
 
 ;; Log uid in, mount the view, attach the stream and read the live-patch frame of one CSRF-protected event.
 (def- open-tab ((e Env) (uid i64) (title str)) -> Tab !io
-  (let* ((c (login e uid)) (pg (http/http-request c "GET" "/w/board" nil "")) (c1 (http/httpreply-client pg))
+  (let* ((c (login-as e uid)) (pg (http/http-request c "GET" "/w/board" nil "")) (c1 (http/httpreply-client pg))
          (pc (page-cfg (http/httpreply-body pg))) (base (car pc)) (inst (nth 1 pc)) (ch (nth 2 pc))
          (fd (attach e c1 base inst ch)))
-    (chk (cat "mount for uid " (str uid)) (and (fx= (st-of pg) 200) (equal base "/w/_live/boardlive") (lc/live-hex16-p inst)))
+    (chk (cat "mount for uid " (str uid)) (and (fx= (st-of pg) 200) (equal base "/w/_live/w8iboard") (lc/live-hex16-p inst)))
     (if (null fd) (error (cat "FAIL: SSE attach for uid " (str uid)))
       (let* ((ev (event e c1 base inst uid 1 title)) (frames (read-until-has fd "" title 4)))
         (chk (cat "event 200 for uid " (str uid)) (and (fx= (st-of ev) 200) (equal (http/httpreply-body ev) "{\"ev\":1,\"seq\":1}")))
@@ -443,7 +443,7 @@
 
 ;; Number of audit rows.
 (def- audit-count ((e Env)) -> i64 (!io !actors)
-  (match (mdl/repo-compound-read-writer (app/mvc-app-repo (env-h e)) (list (mdl/SubCount (AppAdmin-audit-table-id))))
+  (match (mdl/repo-compound-read-writer (app/mvc-app-repo (env-h e)) (list (mdl/SubCount (W8iAdmin-audit-table-id))))
     ((res/Ok vs) (match (car vs) ((mdl/ValCount n) n) (_ -1)))
     ((res/Err _) -1)))
 
@@ -548,7 +548,7 @@
   (let* ((e (boot)) (repo (app/mvc-app-repo (env-h e))) (pk (seed-widget e))
          (_role (must "operator role" (res/result-map-err (mdl/repo-set-user-role! repo 50 "operator") (lambda ((x core/RepoErr)) -> str (core/repo-err-msg x))))))
     (test-logout-closes e)
-    (let ((op (login e 50)))
+    (let ((op (login-as e 50)))
       (test-admin-no-stepup e op pk)
       (let ((op2 (test-admin-stepup e op pk)))
         (test-role-closes e op2)

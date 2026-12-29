@@ -9,7 +9,8 @@
 ;;; find exactly the expected functions in each text, and no second definition of them in the module.
 ;;; 1. Static check: alien-ir-verify --ct-check on x86-64 and AArch64 at -O1 and -O2, with the random bytes and both
 ;;; compared tokens secret. Copies with one leak each must fail on both targets, at -O1 and at -O2, with exit code 1 and
-;;; the expected reason. A timeout or a tool error does not count as a reported leak.
+;;; the expected reason. They are modules of one program, so one run per target checks all of them, each with its own row.
+;;; A timeout or a tool error does not count as a reported leak.
 ;;; 2. Output: random-id gives the same text as crypto/base64url-nopad-encode, which it used before, and the dev token is
 ;;; lowercase hex. Inputs: all 1-byte and 2-byte strings, all 3-byte groups (random-id), all byte pairs in both halves of
 ;;; a 4-byte word (dev token), and lengths 0 to 300. Runs at -O1 and -O2 on x86-64, and on AArch64 when qemu-aarch64 is
@@ -104,24 +105,39 @@
 (def- pass-specs () -> (list str)
   (list "token_mint/random-id:0s" "token_mint/dev-token-mint:0s" "token_mint/dev-token-match-p:0s,1s"))
 
-;; Leaks put into copies of the module: (spec that must fail, text, replacement, reason that the -O1 and the -O2 row must
-;; both give). The first is the code before the change. The last one fails because the runtime helper behind equal is not
+;; Leaks put into copies of the module: (function that must fail with its secret parameters, text, replacement, reason that
+;; the -O1 and the -O2 row must both give). The first is the code before the change. The last one fails because the runtime helper behind equal is not
 ;; audited and the verifier rejects any secret passed to it, not because it found a branch on a secret in there.
 (def- leaks () -> (list (tuple str str str str))
-  (list (vec "token_mint/random-id:0s" "(token-encode raw)" "(crypto/base64url-nopad-encode raw)" "class: secret memory index")
-        (vec "token_mint/random-id:0s" "(b64/base64-encode-ct raw)" "(b64/base64-encode raw)" "class: secret memory index")
-        (vec "token_mint/random-id:0s" "(token-char (byte s i))"
+  (list (vec "random-id:0s" "(token-encode raw)" "(crypto/base64url-nopad-encode raw)" "class: secret memory index")
+        (vec "random-id:0s" "(b64/base64-encode-ct raw)" "(b64/base64-encode raw)" "class: secret memory index")
+        (vec "random-id:0s" "(token-char (byte s i))"
              "(byte \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_\" (fxand (byte s i) 63))" "class: secret memory index")
-        (vec "token_mint/random-id:0s" "(if (fx>= i n) (strbuf-to-str out)"
+        (vec "random-id:0s" "(if (fx>= i n) (strbuf-to-str out)"
              "(if (or (fx>= i n) (fx= (byte s i) 43)) (strbuf-to-str out)" "class: secret branch")
-        (vec "token_mint/dev-token-mint:0s" "(crypto/hex-encode raw)"
+        (vec "dev-token-mint:0s" "(crypto/hex-encode raw)"
              "(bytes-byte (byte \"0123456789abcdef\" (fxand (byte raw 0) 15)))" "class: secret memory index")
-        (vec "token_mint/dev-token-match-p:0s,1s" "(crypto/ct-eq got expected)" "(equal got expected)" "class: unaudited call")))
+        (vec "dev-token-match-p:0s,1s" "(crypto/ct-eq got expected)" "(equal got expected)" "class: unaudited call")))
+
+;; Name of the copy with leak k, which is a module of its own.
+(def- leak-module ((k i64)) -> str (cat "token_leak" (str k)))
+
+;; Specs of the copies with leaks k, k+1, ... for the checker.
+(def- leak-specs ((xs (list (tuple str str str str))) (k i64)) -> (list str)
+  (if (null xs) nil (cons (cat (leak-module k) "/" (at (car xs) 0)) (leak-specs (cdr xs) (fx+ k 1)))))
 
 ;; Program that keeps the checked functions alive.
 (def- check-driver () -> str
   (cat "(import token_mint :as m)\n(def xa-cli-main () -> i64 !io\n  (let ((k (str (sys-argv))))\n"
        "    (print (m/random-id k)) (print (m/dev-token-mint k)) (print (m/dev-token-match-p k (cat k k))) 0))\n"))
+
+;; Program that keeps the functions of all copies with leaks k, k+1, ... alive; imports and calls are the text so far.
+(def- leak-driver ((n i64) (k i64) (imports str) (calls str)) -> str
+  (if (fx>= k n)
+    (cat imports "(def xa-cli-main () -> i64 !io\n  (let ((k (str (sys-argv))))\n" calls "    0))\n")
+    (let ((m (leak-module k)))
+      (leak-driver n (fx+ k 1) (cat imports "(import " m " :as " m ")\n")
+        (cat calls "    (print (" m "/random-id k)) (print (" m "/dev-token-mint k)) (print (" m "/dev-token-match-p k (cat k k)))\n")))))
 
 ;; Program that compares the text of both encoders with references and prints PARITY_OK.
 (def- parity-driver () -> str
@@ -165,9 +181,9 @@
 (def- run ((argv (list str))) -> (pair i64 str) !exec
   (let ((r (sh/exec-cmd (append (list "timeout" "-k" "5" "600") argv) nil))) (cons (at r 0) (cat (at r 1) (at r 2)))))
 
-;; Run the static check on the module in dir/lib.
-(def- verify ((ivf str) (comp str) (dir str) (lib str) (arch str) (specs (list str))) -> (pair i64 str) !exec
-  (run (append (list ivf "--compiler" comp "--arch" arch "--file" (cat dir "/check.aln") "--lib-dir" (cat dir "/" lib) "--lib-dir" "lib")
+;; Run the static check on the program dir/<file>.aln with the modules in dir/lib.
+(def- verify ((ivf str) (comp str) (dir str) (file str) (lib str) (arch str) (specs (list str))) -> (pair i64 str) !exec
+  (run (append (list ivf "--compiler" comp "--arch" arch "--file" (cat dir "/" file ".aln") "--lib-dir" (cat dir "/" lib) "--lib-dir" "lib")
                (ct-args specs))))
 
 ;; True when out has a failing row of spec for the optimization level that tag names, and the lines up to the next row give
@@ -177,23 +193,25 @@
          (e (if (fx< k 0) -1 (string-find out "\nCT-CHECK " k))))
     (and (fx>= e 0) (let ((row (sub out k e))) (and (s/contains row why) (not (s/contains row "  error: ")))))))
 
-;; Number of leaking copies k.. that are not reported at both -O1 and -O2 on one target. A failed check ends with exit code 1;
-;; any other code, such as 124 after a timeout, means that the check did not finish.
-(def- check-leaks ((ivf str) (comp str) (dir str) (arch str) (xs (list (tuple str str str str))) (k i64) (bad i64)) -> i64 (!io !exec)
+;; Number of leaking copies k.. that r, the check of all n copies on one target, does not report at both -O1 and -O2. A failed
+;; check ends with exit code 1 and a summary of all rows; any other end, such as code 124 after a timeout, means that the check
+;; did not finish. Every copy needs both of its rows, so a copy that is not reported fails here also when the others are.
+(def- check-leaks ((r (pair i64 str)) (n i64) (arch str) (xs (list (tuple str str str str))) (k i64) (bad i64)) -> i64 !io
   (if (null xs) bad
-    (let* ((spec (at (car xs) 0)) (why (at (car xs) 3)) (r (verify ivf comp dir (cat "leak" (str k)) arch (list spec)))
+    (let* ((spec (cat (leak-module k) "/" (at (car xs) 0))) (why (at (car xs) 3))
            (pre (if (equal arch "aarch64") "a64-" ""))
            (ok (and (fx= (car r) 1) (leak-row-p (cdr r) (cat pre "O1") spec why) (leak-row-p (cdr r) (cat pre "O2") spec why)
-                    (s/contains (cdr r) "CT-CHECK SUMMARY FAIL: 0 of 2 checks passed, 2 failed"))))
-      (check-leaks ivf comp dir arch (cdr xs) (fx+ k 1)
+                    (s/contains (cdr r) "CT-CHECK SUMMARY FAIL: ") (s/contains (cdr r) (cat " of " (str (fx* 2 n)) " checks passed, ")))))
+      (check-leaks r n arch (cdr xs) (fx+ k 1)
         (fx+ bad (verdict ok (cat "leaking copy " (str k) " reported by " spec " (" arch ", -O1 and -O2)")
                           (cat "exit code " (str (car r)) "\n" (cdr r))))))))
 
 ;; Failures of the static check on one target.
 (def- check-arch ((ivf str) (comp str) (dir str) (arch str)) -> i64 (!io !exec)
-  (let* ((n (str (fx* 2 (len (pass-specs))))) (r (verify ivf comp dir "lib" arch (pass-specs)))
+  (let* ((n (str (fx* 2 (len (pass-specs))))) (r (verify ivf comp dir "check" "lib" arch (pass-specs)))
          (ok (and (fx= (car r) 0) (s/contains (cdr r) (cat "CT-CHECK SUMMARY PASS: " n " of " n " checks passed")))))
-    (check-leaks ivf comp dir arch (leaks) 0 (verdict ok (cat n " static checks (" arch ", -O1 and -O2)") (cdr r)))))
+    (check-leaks (verify ivf comp dir "leaks" "leaks" arch (leak-specs (leaks) 0)) (len (leaks)) arch (leaks) 0
+      (verdict ok (cat n " static checks (" arch ", -O1 and -O2)") (cdr r)))))
 
 ;; Build the output comparison for one target and level and run it, behind the emulator when there is one: 1 unless it passes.
 (def- check-parity ((alien str) (dir str) (target str) (level str) (emu (list str))) -> i64 (!io !exec)
@@ -203,14 +221,16 @@
          (r (if (fx= (car b) 0) (run (append emu (list bin "--call" "xa-cli-main"))) b)))
     (verdict (and (fx= (car r) 0) (s/contains (cdr r) "PARITY_OK")) (cat "same text (" target ", " level ")") (cdr r))))
 
-;; Write src as dir/lib-dir/token_mint.aln.
-(def- write-module ((dir str) (lib str) (src str)) -> i64 (!fs !fs-ro)
-  (let ((d (cat dir "/" lib))) (sh/mkdir-p d) (write-file (cat d "/token_mint.aln") src) 0))
+;; Write src as dir/lib/<name>.aln.
+(def- write-module ((dir str) (lib str) (name str) (src str)) -> i64 (!fs !fs-ro)
+  (let ((d (cat dir "/" lib))) (sh/mkdir-p d) (write-file (cat d "/" name ".aln") src) 0))
 
-;; Write the leaking copies as leak0, leak1, ...
+;; Write the leaking copies k, k+1, ... as modules of their own to dir/leaks.
 (def- write-leaks ((dir str) (src str) (xs (list (tuple str str str str))) (k i64)) -> i64 (!fs !fs-ro)
   (if (null xs) k
-    (let ((_w (write-module dir (cat "leak" (str k)) (swap-once src (at (car xs) 1) (at (car xs) 2))))) (write-leaks dir src (cdr xs) (fx+ k 1)))))
+    (let ((_w (write-module dir "leaks" (leak-module k)
+                (swap-once (swap-once src "(module token_mint\n" (cat "(module " (leak-module k) "\n")) (at (car xs) 1) (at (car xs) 2)))))
+      (write-leaks dir src (cdr xs) (fx+ k 1)))))
 
 ;; The output comparison on both targets; AArch64 is skipped, visibly, without qemu-aarch64.
 (def- check-text ((alien str) (dir str) (qemu (? str))) -> i64 (!io !exec)
@@ -226,8 +246,9 @@
       (progn (print "[FAIL] mvc_token_mint_ct_test: build/alien, build/alien-compiler or build/alien-ir-verify not found") 1)
       (sh/with-temp-dir "mvc-token-mint-ct"
         (lambda ((dir str)) -> i64
-          (let* ((src (mint-module)) (_m (write-module dir "lib" src)) (_l (write-leaks dir src (leaks) 0))
-                 (_c (write-file (cat dir "/check.aln") (check-driver))) (_p (write-file (cat dir "/parity.aln") (parity-driver)))
+          (let* ((src (mint-module)) (_m (write-module dir "lib" "token_mint" src)) (_l (write-leaks dir src (leaks) 0))
+                 (_c (write-file (cat dir "/check.aln") (check-driver)))
+                 (_k (write-file (cat dir "/leaks.aln") (leak-driver (len (leaks)) 0 "" ""))) (_p (write-file (cat dir "/parity.aln") (parity-driver)))
                  (bad (fx+ (check-text alien dir qemu) (fx+ (check-arch ivf comp dir "x86-64") (check-arch ivf comp dir "aarch64")))))
             (if (not (fx= bad 0)) 1
               (progn (print (if (null qemu) "MVC_TOKEN_MINT_CT_PASSED-WITH-SKIPS" "MVC_TOKEN_MINT_CT_PASSED")) 0))))))))

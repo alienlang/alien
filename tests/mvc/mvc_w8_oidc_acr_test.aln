@@ -40,16 +40,16 @@
 (import mvc.auth_oidc :as ao)
 (import mvc.auth_session :as as)
 (import mvc.auth_flows :as af)
+(import kit.auth_tables :as tabs)
 (import mvc_test_kit :only (chk must has-p))
 
-;; The seven auth tables at ids 900..906.
-(af/defauth-tables AuthTables :base-table-id 900)
+;; The seven auth tables are in kit/auth_tables.aln.
 
 ;; The single controller dependency.
 (struct AppDeps (svc app/MvcServices) (auth af/AuthRt))
 
 ;; The generated auth controller.
-(af/defauth AuthCtrl (:deps (d AppDeps)) (:services appdeps-svc) (:auth appdeps-auth))
+(af/defauth OidcAuth (:deps (d AppDeps)) (:services appdeps-svc) (:auth appdeps-auth))
 
 ;; Integer body parameter k (0 when absent).
 (def- int-param ((ctx mvc/MvcCtx) (k str)) -> i64
@@ -58,20 +58,20 @@
     ((res/Err _) 0)))
 
 ;; Password stand-ins for the explicit-link scenario.
-(ctrl/defcontroller AppCtrl ((d AppDeps))
+(ctrl/defcontroller OidcApp ((d AppDeps))
   (:action login ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
     (af/auth-begin-pending (appdeps-auth d) (appdeps-svc d) ctx (int-param ctx "uid")))
   (:action password-stepup ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
     (af/auth-stepup-with-password (appdeps-auth d) (appdeps-svc d) ctx (or (mvc/ctx-user-id ctx) 0))))
 
 ;; Routes of the OIDC fixture.
-(routes/defroutes app-routes ((deps AppDeps)) (:effects !io !actors !try !fs-ro)
-  (:get "/auth/session" (AuthCtrl session) :as auth-session :format :json)
-  (:post "/auth/oidc/:provider/start" (AuthCtrl oidc-start) :as oidc-start :format :json)
-  (:get "/auth/oidc/:provider/callback" (AuthCtrl oidc-callback) :as oidc-callback :format :json)
-  (:post "/auth/logout" (AuthCtrl logout) :as logout :format :json)
-  (:post "/login" (AppCtrl login) :as login :format :json)
-  (:post "/password-stepup" (AppCtrl password-stepup) :as password-stepup :format :json))
+(routes/defroutes oidc-routes ((deps AppDeps)) (:effects !io !actors !try !fs-ro)
+  (:get "/auth/session" (OidcAuth session) :as auth-session :format :json)
+  (:post "/auth/oidc/:provider/start" (OidcAuth oidc-start) :as oidc-start :format :json)
+  (:get "/auth/oidc/:provider/callback" (OidcAuth oidc-callback) :as oidc-callback :format :json)
+  (:post "/auth/logout" (OidcAuth logout) :as logout :format :json)
+  (:post "/login" (OidcApp login) :as login :format :json)
+  (:post "/password-stepup" (OidcApp password-stepup) :as password-stepup :format :json))
 
 ;; base64url without padding.
 (def- b64 ((s str)) -> str (crypto/base64url-nopad-encode s))
@@ -253,8 +253,8 @@
 
 ;; Boot the app, the IdP and Track D with four providers.
 (def- boot () -> Env (!io !actors !try !fs-ro !fs)
-  (let* ((cfg (http/test-app-cfg (list (AuthTables-migration 1)) (AuthTables-table-metas) nil))
-         (rts (must "routes" (res/result-map-err (app-routes) (lambda ((e wt/WebErr)) -> str (wt/web-err-msg e)))))
+  (let* ((cfg (http/test-app-cfg (list (tabs/auth-migration 1)) (tabs/auth-table-metas) nil))
+         (rts (must "routes" (res/result-map-err (oidc-routes) (lambda ((e wt/WebErr)) -> str (wt/web-err-msg e)))))
          (h (must "boot" (app/mvc-boot-local cfg rts (lambda ((s app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (ctrl/render-status 503 "booting")))))
          ((counter (pid IdpLog)) (spawn (lambda () (counter-loop (map) nil)) nil))
          ((gate (pid TokenGate)) (self))
@@ -287,7 +287,7 @@
   (let ((acfg (env-acfg e)) (keys (env-keys e)) (svc (env-svc e)))
     (http/test-local-request (env-h e) c method target hs body
       (lambda ((s app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
-        (app-routes-dispatch (make-appdeps s (af/auth-rt acfg keys svc)) id ctx)))))
+        (oidc-routes-dispatch (make-appdeps s (af/auth-rt acfg keys svc)) id ctx)))))
 
 ;; String member of a JSON body.
 (def- jget ((body str) (k str)) -> str (let ((p (json/parse-unique body))) (if (car p) (json/get-str (cdr p) k "") "")))

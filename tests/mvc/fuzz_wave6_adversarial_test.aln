@@ -773,13 +773,13 @@
   (mvc/mvc-resp-of (wt/resp-text 200 "pong")))
 
 ;; Controller wired into unified chaos routes.
-(ctrl/defcontroller FuzzCtrl ((svc app/MvcServices))
+(ctrl/defcontroller FuzzUCtrl ((svc app/MvcServices))
   (:action ping ((ctx mvc/MvcCtx)) -> mvc/MvcResp (act-ping svc ctx)))
 
 ;; Compiled MVC route table for Battery 1 live chaos tests.
 (router/defroutes fuzz-u-routes ((svc app/MvcServices))
   (:effects !io !actors !try !fs-ro !fs)
-  (:get "/ping" (FuzzCtrl ping) :as ping))
+  (:get "/ping" (FuzzUCtrl ping) :as ping))
 
 ;; Build a volatile MvcAppCfg for unified transport tests.
 (def- mk-u-app-cfg ((port i64) (origin str)) -> app/MvcAppCfg

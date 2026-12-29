@@ -20,7 +20,7 @@
 ;;; - the fields of the records that grant-binds-p, match-keys and reserve-revoked-p compare, which are parameters here,
 ;;;   and the lists of match-keys, which are numbers here.
 ;;; For each checked function except the two copies of ct-eq, a copy with a branch, an early exit or a table must be
-;;; reported.
+;;; reported. The copies are modules of one program, so one run per target checks all of them, each with its own row.
 ;;; Not checked: the random source; the parsers that read a grant request, an event or the query of a stream request; the
 ;;; JSON quoting, which scans for characters that a valid token or channel does not have; the maps of the broker, the live
 ;;; lane and the registry, which look up tokens, session IDs and channels; comparisons of channels and incarnations
@@ -149,9 +149,9 @@
   (if (null xs) (read-file (nth k (files)))
     (let ((s0 (source k (cdr xs)))) (if (fx= (at (car xs) 0) k) (swap-once s0 (at (car xs) 1) (at (car xs) 2)) s0))))
 
-;; Module grant_text made from the sources with the edits xs.
-(def- grant-text ((xs (list edit))) -> str !fs-ro
-  (cat "(module grant_text\n  (export stream-grant-token-valid-p stream-channel-valid-p live-hex16-p live-grant-token live-channel live-channel-ok-p\n"
+;; Module name made from the sources with the edits xs.
+(def- grant-text ((name str) (xs (list edit))) -> str !fs-ro
+  (cat "(module " name "\n  (export stream-grant-token-valid-p stream-channel-valid-p live-hex16-p live-grant-token live-channel live-channel-ok-p\n"
        "          inst-ok stream-grant-make grant-text grant-binds match-keys reserve-revoked-p)\n"
        "  (import base64 :as b64)\n  (import crypto :as crypto)\n  (import result :as res)\n"
        (stubs) (part-types (source 0 xs)) (part-core (source 1 xs)) (part-live (source 2 xs)) (part-stream (source 3 xs))
@@ -160,12 +160,26 @@
 ;; Program that keeps the checked functions alive.
 (def- driver () -> str
   (cat "(import grant_text :as g)\n(import result :as res)\n(import ct :as ct)\n(import crypto :as crypto)\n"
-       "(def xa-cli-main () -> i64 !io\n  (let* ((k (str (sys-argv))) (n (len k)))\n"
-       "    (print (g/stream-grant-token-valid-p k)) (print (g/stream-channel-valid-p k)) (print (g/live-hex16-p k)) (print (g/live-grant-token k))\n"
-       "    (print (g/live-channel k k k n k)) (print (g/live-channel-ok-p k k n k)) (print (g/inst-ok k k))\n"
-       "    (print (res/ok-p (g/stream-grant-make k n n k k n n n))) (print (g/grant-text k k n)) (print (g/grant-binds k k k k n))\n"
-       "    (print (g/match-keys n k k n n 0)) (print (g/reserve-revoked-p n k k n n))\n"
+       "(def xa-cli-main () -> i64 !io\n  (let* ((k (str (sys-argv))) (n (len k)))\n" (calls "g")
        "    (print (ct/ct-eq k k)) (print (crypto/ct-eq k k)) 0))\n"))
+
+;; Calls of every checked function in the module imported as g.
+(def- calls ((g str)) -> str
+  (s/replace-all
+    (cat "    (print (g/stream-grant-token-valid-p k)) (print (g/stream-channel-valid-p k)) (print (g/live-hex16-p k)) (print (g/live-grant-token k))\n"
+         "    (print (g/live-channel k k k n k)) (print (g/live-channel-ok-p k k n k)) (print (g/inst-ok k k))\n"
+         "    (print (res/ok-p (g/stream-grant-make k n n k k n n n))) (print (g/grant-text k k n)) (print (g/grant-binds k k k k n))\n"
+         "    (print (g/match-keys n k k n n 0)) (print (g/reserve-revoked-p n k k n n))\n")
+    "(g/" (cat "(" g "/")))
+
+;; Name of the copy with leaks k, which is a module of its own.
+(def- leak-module ((k i64)) -> str (cat "grant_leak" (str k)))
+
+;; Program that keeps the functions of the copies with leaks k..n-1 alive; imports and uses are the text so far.
+(def- leak-driver ((n i64) (k i64) (imports str) (uses str)) -> str
+  (if (fx>= k n)
+    (cat "(import result :as res)\n" imports "(def xa-cli-main () -> i64 !io\n  (let* ((k (str (sys-argv))) (n (len k)))\n" uses "    0))\n")
+    (leak-driver n (fx+ k 1) (cat imports "(import " (leak-module k) " :as " (leak-module k) ")\n") (cat uses (calls (leak-module k))))))
 
 ;; The checked functions with their secret parameters.
 (def- specs () -> (list str)
@@ -196,13 +210,21 @@
           (list (vec 4 "(crypto/ct-eq (entry-sid e) sid)" "(equal (entry-sid e) sid)") (vec 4 "(crypto/ct-eq rsid sid)" "(equal rsid sid)"))
           (list "grant_text/match-keys:1s,2s" "grant_text/reserve-revoked-p:1s,2s"))))
 
+;; The specs xs of module grant_text for the copy with leaks k.
+(def- leak-specs ((k i64) (xs (list str))) -> (list str)
+  (if (null xs) nil (cons (swap-once (car xs) "grant_text/" (cat (leak-module k) "/")) (leak-specs k (cdr xs)))))
+
+;; The specs that must be reported in all copies with leaks k, k+1, ...
+(def- all-leak-specs ((xs (list (tuple str (list edit) (list str)))) (k i64)) -> (list str)
+  (if (null xs) nil (append (leak-specs k (at (car xs) 2)) (all-leak-specs (cdr xs) (fx+ k 1)))))
+
 ;; "--ct-check spec" pairs.
 (def- ct-args ((xs (list str))) -> (list str) (if (null xs) nil (cons "--ct-check" (cons (car xs) (ct-args (cdr xs))))))
 
-;; Run the verifier on the module in dir/lib for arch: (exit code . output).
-(def- verify ((ivf str) (comp str) (dir str) (lib str) (arch str) (xs (list str))) -> (pair i64 str) !exec
-  (let ((r (sh/exec-cmd (append (list ivf "--compiler" comp "--arch" arch "--file" (cat dir "/driver.aln")
-                                      "--lib-dir" (cat dir "/" lib) "--lib-dir" "lib") (ct-args xs)) nil)))
+;; Run the verifier on the program dir/<file>.aln with the modules in dir/lib for arch: (exit code . output).
+(def- verify ((ivf str) (comp str) (dir str) (file str) (arch str) (xs (list str))) -> (pair i64 str) !exec
+  (let ((r (sh/exec-cmd (append (list ivf "--compiler" comp "--arch" arch "--file" (cat dir "/" file ".aln")
+                                      "--lib-dir" (cat dir "/lib") "--lib-dir" "lib") (ct-args xs)) nil)))
     (cons (at r 0) (cat (at r 1) (at r 2)))))
 
 ;; Print one verdict line; 1 when it failed.
@@ -213,32 +235,46 @@
 (def- hits ((s str) (x str) (i i64) (n i64)) -> i64
   (let ((k (string-find s x i))) (if (fx< k 0) n (hits s x (fx+ k (len x)) (fx+ n 1)))))
 
-;; Those of xs that out does not report at both optimization levels, one per line.
-(def- unreported ((out str) (xs (list str))) -> str
-  (if (null xs) ""
-    (cat (if (fx= (hits out (cat "] " (car xs) " levelA=fail levelB=fail") 0 0) 2) "" (cat "not reported: " (car xs) "\n")) (unreported out (cdr xs)))))
+;; Number of rows in out from i on that begin with row and have no error of the tool in the lines up to the next row, added to n.
+;; A function that is not in the program also gives a failing row, but with such an error.
+(def- leak-rows ((out str) (row str) (i i64) (n i64)) -> i64
+  (let* ((k (string-find out row i)) (e (if (fx< k 0) -1 (string-find out "\nCT-CHECK " k))))
+    (if (fx< e 0) n (leak-rows out row e (if (s/contains (sub out k e) "  error: ") n (fx+ n 1))))))
 
-;; Failures among the copies with leaks xs, which are in dir/leak<k>, dir/leak<k+1>, ...
-(def- check-leaks ((ivf str) (comp str) (dir str) (arch str) (xs (list (tuple str (list edit) (list str)))) (k i64) (bad i64)) -> i64 (!io !exec)
+;; True when out has exactly one such row of spec for the optimization level that tag names.
+(def- leak-row-p ((out str) (tag str) (spec str)) -> bool
+  (fx= (leak-rows out (cat "CT-CHECK FAIL [" tag "] " spec " levelA=fail levelB=fail") 0 0) 1))
+
+;; Those of xs that out does not report at -O1 and at -O2, one per line; pre is what the tags of the target start with.
+(def- unreported ((out str) (pre str) (xs (list str))) -> str
+  (if (null xs) ""
+    (cat (if (and (leak-row-p out (cat pre "O1") (car xs)) (leak-row-p out (cat pre "O2") (car xs))) "" (cat "not reported: " (car xs) "\n"))
+         (unreported out pre (cdr xs)))))
+
+;; Failures among the copies with leaks k, k+1, ... in r, the check of all copies with n rows on one target. A failed check ends
+;; with exit code 1 and a summary of all rows; any other end means that the check did not finish.
+(def- check-leaks ((r (pair i64 str)) (n i64) (arch str) (xs (list (tuple str (list edit) (list str)))) (k i64) (bad i64)) -> i64 !io
   (if (null xs) bad
-    (let* ((r (verify ivf comp dir (cat "leak" (str k)) arch (at (car xs) 2))) (miss (unreported (cdr r) (at (car xs) 2))))
-      (check-leaks ivf comp dir arch (cdr xs) (fx+ k 1)
-        (fx+ bad (verdict (and (not (fx= (car r) 0)) (equal miss "")) (cat (str (len (at (car xs) 2))) " functions reported with " (at (car xs) 0) " (" arch ", -O1 and -O2)")
+    (let ((miss (unreported (cdr r) (if (equal arch "aarch64") "a64-" "") (leak-specs k (at (car xs) 2))))
+          (done (and (fx= (car r) 1) (s/contains (cdr r) "CT-CHECK SUMMARY FAIL: ") (s/contains (cdr r) (cat " of " (str n) " checks passed, ")))))
+      (check-leaks r n arch (cdr xs) (fx+ k 1)
+        (fx+ bad (verdict (and done (equal miss "")) (cat (str (len (at (car xs) 2))) " functions reported with " (at (car xs) 0) " (" arch ", -O1 and -O2)")
                           (cat miss (cdr r))))))))
 
 ;; Failures on one target.
 (def- check-arch ((ivf str) (comp str) (dir str) (arch str)) -> i64 (!io !exec)
-  (let* ((n (str (fx* 2 (len (specs))))) (r (verify ivf comp dir "lib" arch (specs)))
+  (let* ((n (str (fx* 2 (len (specs))))) (r (verify ivf comp dir "driver" arch (specs))) (bad (all-leak-specs (leaks) 0))
          (ok (and (fx= (car r) 0) (s/contains (cdr r) (cat "CT-CHECK SUMMARY PASS: " n " of " n " checks passed")))))
-    (check-leaks ivf comp dir arch (leaks) 0 (verdict ok (cat n " checks (" arch ", -O1 and -O2)") (cdr r)))))
+    (check-leaks (verify ivf comp dir "leaks" arch bad) (fx* 2 (len bad)) arch (leaks) 0
+      (verdict ok (cat n " checks (" arch ", -O1 and -O2)") (cdr r)))))
 
-;; Write module grant_text with the edits xs to dir/lib.
-(def- write-module ((dir str) (lib str) (xs (list edit))) -> i64 (!fs !fs-ro)
-  (let ((d (cat dir "/" lib))) (sh/mkdir-p d) (write-file (cat d "/grant_text.aln") (grant-text xs)) 0))
+;; Write module name with the edits xs to dir/lib.
+(def- write-module ((dir str) (name str) (xs (list edit))) -> i64 (!fs !fs-ro)
+  (let ((d (cat dir "/lib"))) (sh/mkdir-p d) (write-file (cat d "/" name ".aln") (grant-text name xs)) 0))
 
-;; Write the copies with leaks as leak<k>, leak<k+1>, ...
+;; Write the copies with leaks k, k+1, ... as modules of their own.
 (def- write-leaks ((dir str) (xs (list (tuple str (list edit) (list str)))) (k i64)) -> i64 (!fs !fs-ro)
-  (if (null xs) k (let ((_w (write-module dir (cat "leak" (str k)) (at (car xs) 1)))) (write-leaks dir (cdr xs) (fx+ k 1)))))
+  (if (null xs) k (let ((_w (write-module dir (leak-module k) (at (car xs) 1)))) (write-leaks dir (cdr xs) (fx+ k 1)))))
 
 ;; 1 unless the live session makes its tokens with live-grant-token from 18 random bytes.
 (def- check-mint () -> i64 (!io !fs-ro)
@@ -253,6 +289,7 @@
       (progn (print "[SKIP] mvc_w8_live_grant_ct_test: build/alien-ir-verify or build/alien-compiler not found, or not safe to run") 0)
       (sh/with-temp-dir "live-grant-ct"
         (lambda ((dir str)) -> i64
-          (let* ((_m (write-module dir "lib" nil)) (_l (write-leaks dir (leaks) 0)) (_d (write-file (cat dir "/driver.aln") (driver)))
+          (let* ((_m (write-module dir "grant_text" nil)) (_l (write-leaks dir (leaks) 0)) (_d (write-file (cat dir "/driver.aln") (driver)))
+                 (_k (write-file (cat dir "/leaks.aln") (leak-driver (len (leaks)) 0 "" "")))
                  (bad (fx+ (check-mint) (fx+ (check-arch ivf comp dir "x86-64") (check-arch ivf comp dir "aarch64")))))
             (if (fx= bad 0) (progn (print "LIVE_GRANT_CT_PASSED") 0) 1)))))))

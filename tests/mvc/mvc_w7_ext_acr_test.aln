@@ -1488,7 +1488,7 @@
 
 ;; B2-M8 test routes separating /mint (unmatched by rate route) from rate-limited /pub and /echo.
 (router/defroutes b2m8-routes ((svc app/MvcServices))
-  (:get "/mint" (B2M8Ctrl mint) :as b2m8-mint)
+  (:get "/mint" (B2M8Ctrl mint) :as "b2m8-mint")
   (:get "/pub" (B2M8Ctrl pub) :as b2m8-pub)
   (:post "/echo" (B2M8Ctrl echo) :as b2m8-echo))
 

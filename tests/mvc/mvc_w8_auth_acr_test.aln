@@ -48,10 +48,10 @@
 (import mvc.auth_mfa_core :as mf)
 (import mvc.auth_session :as as)
 (import mvc.auth_flows :as af)
+(import kit.auth_tables :as tabs)
 (import mvc_test_kit :only (chk must has-p bs u32 ok-p))
 
-;; The seven auth tables at ids 900..906.
-(af/defauth-tables AuthTables :base-table-id 900)
+;; The seven auth tables are in kit/auth_tables.aln.
 
 ;; The single controller dependency.
 (struct AppDeps (svc app/MvcServices) (auth af/AuthRt))
@@ -63,7 +63,7 @@
 (af/defauth CtxAuthCtrl (:deps (ctx AppDeps)) (:services appdeps-svc) (:auth appdeps-auth))
 
 ;; A read-only global table for the assurance-guarded admin console.
-(sc/defschema Note
+(sc/defschema AuthNote
   (:table-id 960)
   (:pk id i64 :auto t :expose t)
   (:col title str :permit (create) :expose t))
@@ -74,7 +74,7 @@
   (:services appdeps-svc)
   (:guard af/auth-assurance-guard appdeps-auth)
   (:audit-table-id 961)
-  (:table Note (:list title) (:global)))
+  (:table AuthNote (:list title) (:global)))
 
 ;; Integer body parameter k (0 when absent).
 (def- int-param ((ctx mvc/MvcCtx) (k str)) -> i64
@@ -83,7 +83,7 @@
     ((res/Err _) 0)))
 
 ;; The app's own routes: a password stand-in, signup, a guarded page and a role change.
-(ctrl/defcontroller AppCtrl ((d AppDeps))
+(ctrl/defcontroller AuthApp ((d AppDeps))
   (:action login ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
     (af/auth-begin-pending (appdeps-auth d) (appdeps-svc d) ctx (int-param ctx "uid")))
   (:action password-stepup ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
@@ -110,7 +110,7 @@
       ((res/Err e) (ctrl/render-status 403 e)))))
 
 ;; Every Track D route plus the app's own.
-(routes/defroutes app-routes ((deps AppDeps)) (:effects !io !actors !try !fs-ro)
+(routes/defroutes auth-routes ((deps AppDeps)) (:effects !io !actors !try !fs-ro)
   (:get "/auth/session" (AuthCtrl session) :as auth-session :format :json)
   (:post "/auth/passkey/register/begin" (AuthCtrl passkey-register-begin) :as pk-reg-begin :format :json)
   (:post "/auth/passkey/register/finish" (AuthCtrl passkey-register-finish) :as pk-reg-finish :format :json)
@@ -128,13 +128,13 @@
   (:post "/auth/stepup/begin" (AuthCtrl stepup-begin) :as stepup-begin :format :json)
   (:post "/auth/stepup/finish" (AuthCtrl stepup-finish) :as stepup-finish :format :json)
   (:post "/auth/logout" (AuthCtrl logout) :as logout :format :json)
-  (:post "/login" (AppCtrl login) :as login :format :json)
-  (:post "/password-stepup" (AppCtrl password-stepup) :as password-stepup :format :json)
-  (:post "/signup" (AppCtrl signup) :as signup :format :json)
-  (:get "/app/secret" (AppCtrl secret) :as secret :format :json)
-  (:get "/auth/session-export" (AppCtrl secret) :as session-export :format :json)
-  (:post "/app/fresh" (AppCtrl fresh) :as fresh :format :json)
-  (:post "/app/role" (AppCtrl role) :as role :format :json)
+  (:post "/login" (AuthApp login) :as login :format :json)
+  (:post "/password-stepup" (AuthApp password-stepup) :as password-stepup :format :json)
+  (:post "/signup" (AuthApp signup) :as signup :format :json)
+  (:get "/app/secret" (AuthApp secret) :as secret :format :json)
+  (:get "/auth/session-export" (AuthApp secret) :as session-export :format :json)
+  (:post "/app/fresh" (AuthApp fresh) :as fresh :format :json)
+  (:post "/app/role" (AuthApp role) :as role :format :json)
   (:get "/auth/session-ctx" (CtxAuthCtrl session) :as auth-session-ctx :format :json)
   (:get "/admin" (AuthAdmin index) :as admin-home))
 
@@ -160,7 +160,7 @@
   (let ((acfg (env-acfg e)) (keys (env-keys e)) (svc (env-svc e)))
     (http/test-local-request (env-h e) c method target hs body
       (lambda ((s app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
-        (app-routes-dispatch (make-appdeps s (af/auth-rt acfg keys svc)) id (early-boot-ctx ctx))))))
+        (auth-routes-dispatch (make-appdeps s (af/auth-rt acfg keys svc)) id (early-boot-ctx ctx))))))
 
 ;; String member of a JSON body.
 (def- jget ((body str) (k str)) -> str
@@ -219,8 +219,8 @@
 
 ;; Boot the in-process host, then start Track D on its repository (the finite mvc-boot-local host).
 (def- boot ((req-mfa bool)) -> Env (!io !actors !try !fs-ro !fs)
-  (let* ((cfg (http/test-app-cfg (list (AuthTables-migration 1)) (AuthTables-table-metas) nil))
-         (rts (must "routes" (res/result-map-err (app-routes) (lambda ((e wt/WebErr)) -> str (wt/web-err-msg e)))))
+  (let* ((cfg (http/test-app-cfg (list (tabs/auth-migration 1)) (tabs/auth-table-metas) nil))
+         (rts (must "routes" (res/result-map-err (auth-routes) (lambda ((e wt/WebErr)) -> str (wt/web-err-msg e)))))
          (h (must "boot" (app/mvc-boot-local cfg rts (lambda ((s app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
                                                         (ctrl/render-status 503 "booting")))))
          (acfg (auth-cfg (app/mvc-app-origin h) (hook-start 66 67) req-mfa))
@@ -654,9 +654,9 @@
 ;; OpAssertNotExpired: a sensitive batch whose marker expires while it waits is refused by the Writer clock.
 (def- test-writer-expiry ((keys af/AuthKeys)) -> bool (!io !actors !try !fs-ro !fs)
   (let* ((d0 (must "db" (res/result-map-err (mig/disk-db-create "" "w8-auth-expiry" (mig/DurableMemory) 100000) (lambda ((x dbt/DbErr)) -> str (dbt/db-err-msg x)))))
-         (up (mig/migrate-up! d0 (list (AuthTables-migration 1)) 1700000000))
+         (up (mig/migrate-up! d0 (list (tabs/auth-migration 1)) 1700000000))
          (_m (must "migrate" (res/result-map-err (cdr up) (lambda ((x core/RepoErr)) -> str (core/repo-err-msg x)))))
-         (repo (must "repo" (res/result-map-err (mdl/mvc-repo-start-cfg (car up) (AuthTables-table-metas) (mdl/make-mvcrepocfg 1 nil nil 0 t 1800000000000))
+         (repo (must "repo" (res/result-map-err (mdl/mvc-repo-start-cfg (car up) (tabs/auth-table-metas) (mdl/make-mvcrepocfg 1 nil nil 0 t 1800000000000))
                               (lambda ((x core/RepoErr)) -> str (core/repo-err-msg x)))))
          (s (as/make-authstore repo 900 keys (mf/make-authcaps 1024 1024 1024) "member" nil))
          (sd (mvc/make-sessiondata (b64 (sub (crypto/sha256 "expiry") 0 16)) 5 1 1800003600 (mvc/FlashNone) nil))
@@ -682,10 +682,10 @@
   (let* ((ucfg (unified/unified-default-cleartext-cfg 0))
          (tcfg (appu/mvc-transport-unified ucfg (unified/make-unifiedmvcopts nil t nil t) 500 (trc/ShutdownNone)))
          (acfg0 (app/make-mvcappcfg 0 "" "" (mig/DurableMemory) "w8-auth-prod-secret-32-bytes!!!!" nil "w8-a" nil 1 1
-                  (list (AuthTables-migration 1)) (AuthTables-table-metas) nil nil nil (proxy/trusted-proxy-empty-cfg) nil nil nil))
+                  (list (tabs/auth-migration 1)) (tabs/auth-table-metas) nil nil nil (proxy/trusted-proxy-empty-cfg) nil nil nil))
          (pcfg (prod/mvcprodcfg-with-enable-os-signals
-                 (prod/mvc-prod-default-cfg acfg0 tcfg nil (prod/mvc-prod-route-docs (app-routes-table)) (proxy/trusted-proxy-empty-cfg)) nil))
-         (rts (must "routes" (res/result-map-err (app-routes) (lambda ((x wt/WebErr)) -> str (wt/web-err-msg x)))))
+                 (prod/mvc-prod-default-cfg acfg0 tcfg nil (prod/mvc-prod-route-docs (auth-routes-table)) (proxy/trusted-proxy-empty-cfg)) nil))
+         (rts (must "routes" (res/result-map-err (auth-routes) (lambda ((x wt/WebErr)) -> str (wt/web-err-msg x)))))
          (acfg (auth-cfg "http://127.0.0.1" (hook-start 0 -1) nil))
          (keys (must "keys" (af/auth-keys acfg)))
          (hp (must "prod-wrapped boot"
@@ -693,7 +693,7 @@
                  (lambda ((rt app/MvcRuntimeHandle)) -> (res/Result (? af/AuthSvc) str)
                    (match (af/auth-flows-start acfg keys (app/mvc-runtime-repo rt) (self)) ((res/Ok s) (res/Ok s)) ((res/Err x) (res/Err x))))
                  (lambda ((svc (? af/AuthSvc)) (s app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
-                   (if (null svc) (ctrl/render-status 503 "booting") (app-routes-dispatch (make-appdeps s (af/auth-rt acfg keys svc)) id ctx)))
+                   (if (null svc) (ctrl/render-status 503 "booting") (auth-routes-dispatch (make-appdeps s (af/auth-rt acfg keys svc)) id ctx)))
                  (lambda ((svc (? af/AuthSvc)) (_dl i64)) -> bool (if (null svc) t (af/auth-flows-stop svc 1000))) app/mvc-no-jobs)))
          (r (http/http-request (http/http-client (prod/mvc-prod-port (car hp))) "GET" "/auth/session" nil "")))
     (prod/mvc-prod-drain-stop (car hp) 2000)

@@ -27,25 +27,6 @@
 ;; Use one configured origin for boot and metadata, independent of how the requester spells Host.
 (def- origin () -> str "http://127.0.0.1:8080")
 
-;; Obtain a real anonymous session and its remasked CSRF token before login.
-(def- fixture-home ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
-  (ctrl/render-page ctx (html/html-sb-finish
-    (html/html-sb-json-script (html/html-builder-new) "aw-csrf" (json/quote-str (mvc/ctx-csrf ctx))))))
-
-;; The controller seals/rotates this transition; the following request checks the repository epoch.
-(def- fixture-login ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
-  (let ((ss (mvc/mvcctx-session ctx)))
-    (mvc/make-mvcresp (mvc/mvcresp-web (ctrl/redirect-to "/"))
-      (mvc/make-sessiondata (mvc/sessiondata-sid ss) 77 1 (mvc/sessiondata-abs-exp ss) (mvc/FlashNone) nil) (mvc/FlashNone))))
-
-;; Exercise the generated bare-array serializer on an actual request.
-(def- fixture-index ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
-  (ctrl/render-json 200 (items->json (list (make-item 9 "widget" "never expose this" 1)))))
-
-;; Deliberately return a body; the controller removes it but retains its media on the wire.
-(def- fixture-head ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
-  (ctrl/render-json 200 "{}"))
-
 ;; Mount the two document representations with one mode and the trusted deployment facts.
 (def- serve-doc ((ctx mvc/MvcCtx) (mode api/ApiServeMode) (bind str) (docs bool)) -> mvc/MvcResp
   (let ((s (api/make-mvcapiservecfg mode)) (d (api/make-apideploy t (origin) bind t nil))
@@ -53,28 +34,40 @@
     (mvc/mvc-resp-of (if docs (api/mvc-openapi-docs-resp s d caller cfg "/openapi.json")
                         (api/mvc-openapi-json-resp s d caller cfg)))))
 
-;; Leave the default policy off even for verified callers.
-(def- fixture-off ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (serve-doc ctx (api/ApiServeOff) "127.0.0.1" nil))
-
-;; Authenticate the JSON document route with dispatch-time identity, not cookie possession alone.
-(def- fixture-spec ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
-  (serve-doc ctx (api/ApiServeAuthenticated nil) "127.0.0.1" nil))
-
-;; Authenticate the explorer with the same policy as its local spec link.
-(def- fixture-docs ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
-  (serve-doc ctx (api/ApiServeAuthenticated nil) "127.0.0.1" t))
-
-;; In this fixture the legacy listener binds only IPv4 loopback.
-(def- fixture-dev ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
-  (serve-doc ctx (api/ApiServeDevLoopback (list "uid:77")) "127.0.0.1" t))
-
-;; Same loopback origin but a nonloopback deployment fact must fail closed.
-(def- fixture-wan ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
-  (serve-doc ctx (api/ApiServeDevLoopback (list "uid:77")) "0.0.0.0" t))
-
-;; A verified caller not on the operator list must not access dev docs.
-(def- fixture-not-operator ((s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp
-  (serve-doc ctx (api/ApiServeDevLoopback (list "uid:78")) "127.0.0.1" t))
+;; The controller of the fixture. Its actions are global names, so this suite can also be a module of a larger program.
+(ctrl/defcontroller Fixture ((s app/MvcServices))
+  ;; Obtain a real anonymous session and its remasked CSRF token before login.
+  (:action home ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (ctrl/render-page ctx (html/html-sb-finish
+      (html/html-sb-json-script (html/html-builder-new) "aw-csrf" (json/quote-str (mvc/ctx-csrf ctx))))))
+  ;; The controller seals/rotates this transition; the following request checks the repository epoch.
+  (:action login ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (let ((ss (mvc/mvcctx-session ctx)))
+      (mvc/make-mvcresp (mvc/mvcresp-web (ctrl/redirect-to "/"))
+        (mvc/make-sessiondata (mvc/sessiondata-sid ss) 77 1 (mvc/sessiondata-abs-exp ss) (mvc/FlashNone) nil) (mvc/FlashNone))))
+  ;; Exercise the generated bare-array serializer on an actual request.
+  (:action index ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (ctrl/render-json 200 (items->json (list (make-item 9 "widget" "never expose this" 1)))))
+  ;; Deliberately return a body; the controller removes it but retains its media on the wire.
+  (:action head ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (ctrl/render-json 200 "{}"))
+  ;; Leave the default policy off even for verified callers.
+  (:action off ((ctx mvc/MvcCtx)) -> mvc/MvcResp (serve-doc ctx (api/ApiServeOff) "127.0.0.1" nil))
+  ;; Authenticate the JSON document route with dispatch-time identity, not cookie possession alone.
+  (:action spec ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (serve-doc ctx (api/ApiServeAuthenticated nil) "127.0.0.1" nil))
+  ;; Authenticate the explorer with the same policy as its local spec link.
+  (:action docs ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (serve-doc ctx (api/ApiServeAuthenticated nil) "127.0.0.1" t))
+  ;; In this fixture the legacy listener binds only IPv4 loopback.
+  (:action dev ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (serve-doc ctx (api/ApiServeDevLoopback (list "uid:77")) "127.0.0.1" t))
+  ;; Same loopback origin but a nonloopback deployment fact must fail closed.
+  (:action wan ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (serve-doc ctx (api/ApiServeDevLoopback (list "uid:77")) "0.0.0.0" t))
+  ;; A verified caller not on the operator list must not access dev docs.
+  (:action not-operator ((ctx mvc/MvcCtx)) -> mvc/MvcResp
+    (serve-doc ctx (api/ApiServeDevLoopback (list "uid:78")) "127.0.0.1" t)))
 
 ;; Actual controller routes. Documentation mounting does not alter the route DSL or implicit HEAD handling.
 (routes/defroutes live ((svc app/MvcServices)) (:effects !io !fs-ro !fs !actors !try)
