@@ -114,17 +114,6 @@
     (let ((v i64 (if (= mode 0) (call-leaf adm_sp_s_dec_u60 fname 4 (- n 5)) (call-leaf adm_sp_s_segment fname))))
       (return (if (> v 0) v 0)))))
 
-;; Return -1 if any of the first ed_cnt 944-byte AdmEdClass rows (adm_types.h; pinned by _Static_assert in
-;; adm_store_posix.c) carries a state outside ADM_ED_DESTROYING (1) .. ADM_ED_GARBAGE (6), else 0; the caller has
-;; already bounded ed_cnt by the classes length.
-(def- adm_sp_s_states_ok ((classes (slice u8)) (ed_cnt i64)) -> i64
-  (let ((i i64 0) (stride i64 944))
-    (while (< i ed_cnt)
-      (let ((st i64 (load-u32 classes (* i stride))))
-        (if (or (< st 1) (> st 6)) (return -1)))
-      (set! i (+ i 1)))
-    (return 0)))
-
 ;; S9 destroy per-edition action plan over ed_cnt AdmEdClass rows (eds) and the requested (mode, class) byte pairs
 ;; (mc) from adm_s_destroy_plan_editions. act[i] bits: 1 = check the inherited intent quarantine (DESTROYING with
 ;; a durable requested mode), 2 = write a fresh .destroying intent (live state 2..5), 4 = remove as garbage
@@ -136,14 +125,19 @@
     (return -1))
   (let ((stride i64 944))
     (if (or (> ed_cnt (len act)) (> ed_cnt (/ (len mc) 2)) (> ed_cnt (/ (len eds) stride))) (return -1))
-    (if (!= (call-leaf adm_sp_s_states_ok eds ed_cnt) 0) (return -1))
+    ;; Validate every state before writing any action.
     (let ((i i64 0))
       (while (< i ed_cnt)
         (let ((st i64 (load-u32 eds (* i stride))))
-          (cond
-            ((= st 6) (put! act i 4))
-            ((= st 1) (put! act i (if (!= (at mc (* i 2)) 0) 9 8)))
-            (t (put! act i 2))))
+          (if (u> (- st 1) 5) (return -1)))
+        (set! i (+ i 1))))
+    (let ((i i64 0))
+      (while (< i ed_cnt)
+        (let* ((st i64 (load-u32 eds (* i stride)))
+               (action i64 (cond ((= st 6) 4)
+                                 ((= st 1) (if (!= (at mc (* i 2)) 0) 9 8))
+                                 (t 2))))
+          (put! act i action))
         (set! i (+ i 1)))
       (return ed_cnt))))
 
