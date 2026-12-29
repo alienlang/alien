@@ -417,6 +417,8 @@
       (lib-steps "4" 180 nil (list "t_r16_iouring_shutwr_udp_rebind") skip)
       (lib-steps "4" 180 st (list "t_r42_acr_https_linger_close") skip)
       (lib-steps "4" 240 st (list "t_r42_acr_https_gate_stress" "t_r45_acr_https_tiny_records") skip)
+      ;; Sockets that a full mailbox or the actor limit keeps the HTTP server and pool from handing over.
+      (lib-steps "4" 240 st (list "t107_acr_http_handoff") skip)
       (list (lib-step "t_r47_acr_uring_close_release" "4" 180 nil uring " io_uring=1" skip))
       (lib-steps "4" 180 nil (list "t_r16_acr_madvise_inward") skip)
       ;; Self re-exec on a host without binfmt_misc: env exits 126, not 127, and the fixture must try qemu.
