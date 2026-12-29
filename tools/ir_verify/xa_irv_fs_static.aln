@@ -2803,7 +2803,7 @@
 (def xav-sd-audit ((form any) (sdf vec)) -> (pair any str)
   (let ((r (xav-sd-audit-ext form sdf nil))) (cons (at r 0) (at r 1))))
 
-;; Run the AVX2 and AVX-512 rules, the 32-bit C ABI audit (on a trailing `(abi-table ...)`), the static + S3-8d profile audit, and then
+;; Run the CPU-feature rules, the 32-bit C ABI audit (on a trailing `(abi-table ...)`), the static + S3-8d profile audit, and then
 ;; the Tier-B dump verifier on the rewritten core form. A Win64 dump first passes the Win64 rules, and all passes then see its
 ;; ABI bridge; the staged COFF object is checked against the original dump. Last, no leaf may have a reserved name.
 (def xav-sd-verify-form (form0 (rt-tbls list) req-arch (fs-target-p bool) (sdf vec)) -> (values bool str i64 i64 i64)
@@ -2812,14 +2812,14 @@
       ((stringp oe) (values nil oe 0 0 0))
       ((or (xaw-form-p form) (xaw-target-p (at sdf 3))) (xav-sd-verify-w64 form (cdr ab) rt-tbls req-arch sdf))
       (t
-       (let ((v5 (xav-simd-prelude form (at sdf 3) rt-tbls (at sdf 0))))
+       (let ((v5 (xav-simd-any-prelude form (at sdf 3) rt-tbls (at sdf 0) (if (fx>= (vec-len sdf) 8) (at sdf 7) nil))))
          (if (not (equal (at v5 1) "")) (values nil (at v5 1) 0 0 0)
            (let ((ae (xab-audit (car (xav-arr-split-meta (car (xav-sd-split (car (xav-arr-split-meta (at v5 0))))))) (cdr ab) (xav-rt-ext-leaves rt-tbls) nil)))
              (if (stringp ae) (values nil ae 0 0 0)
                (bind (ok msg af mf mi) (xav-sd-verify-native (at v5 0) (append rt-tbls (at v5 2)) req-arch fs-target-p sdf)
                  (let ((ne (if ok (xav-sdo-mir-names-err form (if (fx> (vec-len sdf) 10) (at sdf 10) nil)) "")))
                    (if (equal ne "") (values ok msg af mf mi) (values nil ne af mf mi))))))))))))
-;; ELF64 and Mach-O64 route of `xav-sd-verify-form`, after the AVX2 and AVX-512 rules.
+;; ELF64 and Mach-O64 route of `xav-sd-verify-form`, after the CPU-feature rules.
 (def- xav-sd-verify-native (form (rt-tbls list) req-arch (fs-target-p bool) (sdf vec)) -> (values bool str i64 i64 i64)
   (let ((a (xav-sd-audit-ext form sdf (xav-rt-allow-priv-isa-p rt-tbls))))
     (if (null (at a 0))

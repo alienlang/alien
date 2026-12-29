@@ -158,8 +158,10 @@
          (v (list (xa-v5-arg (nth (fx- (xa-list-len as) 1) as) vty op env fs))))
     (list (if mk (xa-v5-masked id m vty k v) (xa-v5-full m vty v)) fs nil brk)))
 
-;; Feature bits named by `(attrs ...)` entry `a`: 1 AVX-512, 3 with VNNI, 5 with BF16, else 0. The union of the last two is 7.
-(def xa-s3-v512-attr-bits (a) (cond ((eq a 'avx512) 1) ((eq a 'avx512-vnni) 3) ((eq a 'avx512-bf16) 5) (t 0)))
+;; Feature bits named by `(attrs ...)` entry `a`: 1 AVX-512, 3 with VNNI, 5 with BF16 (their union is 7), 8 AArch64 DotProd,
+;; 16 AArch64 I8MM, else 0.
+(def xa-s3-v512-attr-bits (a)
+  (cond ((eq a 'avx512) 1) ((eq a 'avx512-vnni) 3) ((eq a 'avx512-bf16) 5) ((eq a 'a64-dotprod) 8) ((eq a 'a64-i8mm) 16) (t 0)))
 
 ;; Union of the feature bits that attribute list `as` demands of every caller.
 (def- xa-v5-attrs-bits (as acc) (if (null as) acc (xa-v5-attrs-bits (cdr as) (fxor acc (xa-s3-v512-attr-bits (car as))))))
@@ -169,12 +171,14 @@
   (if (and (pairp tail) (pairp (car tail)) (eq (car (car tail)) 'attrs) (xa-air-proper-list-p (car tail))) (xa-v5-attrs-bits (cdr (car tail)) 0) 0))
 
 ;; Name of the contract attribute with feature bits `bits`.
-(def- xa-v5-bits-nm (bits) (case bits (1 "avx512") (3 "avx512-vnni") (5 "avx512-bf16") (else "avx512-vnni avx512-bf16")))
+(def- xa-v5-bits-nm (bits)
+  (case bits (1 "avx512") (3 "avx512-vnni") (5 "avx512-bf16") (7 "avx512-vnni avx512-bf16")
+             (8 "a64-dotprod") (16 "a64-i8mm") (24 "a64-dotprod a64-i8mm") (else (error "Alien-S: x86-64 and AArch64 contract attributes cannot be combined"))))
 
 ;; True when attribute list `as` is non-empty and holds only contract attributes.
 (def- xa-v5-only-bits-p (as) (and (pairp as) (fx> (xa-s3-v512-attr-bits (car as)) 0) (or (null (cdr as)) (xa-v5-only-bits-p (cdr as)))))
 
-;; Split a trailing contract `(attrs avx512 | avx512-vnni | avx512-bf16 ...)` off extern-leaf form `f`: `(cons form bits)`. Any other form stays
+;; Split a trailing contract `(attrs avx512 | avx512-vnni | avx512-bf16 | a64-dotprod | a64-i8mm ...)` off extern-leaf form `f`: `(cons form bits)`. Any other form stays
 ;; whole with bits 0, so its parser rejects other attributes.
 (def xa-s3-v512-ext-split (f)
   (let* ((rv (reverse f)) (l (car rv)))
@@ -188,18 +192,19 @@
         ((and (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6)) (xa-s3-v512-tail-bits (cdr (cdr (cdr (cdr (cdr f)))))))
         (t 0)))
 
-;; Reject a contract attribute anywhere in `fs` unless the target is x86-64 ELF (`elf-p`) and `--allow-fp-simd` is on, even when
-;; the leaf has no `v512` operation. Returns `forms`.
-(def- xa-v5-gate (fs elf-p allow-fp forms)
+;; Reject a contract attribute anywhere in `fs` unless the target has it (`elf-p` for x86-64 ELF, `a64-p` for AArch64) and
+;; `--allow-fp-simd` is on, even when the leaf has no vector operation. No target has both kinds. Returns `forms`.
+(def- xa-v5-gate (fs elf-p a64-p allow-fp forms)
   (if (not (pairp fs)) forms
-    (let ((bits (xa-v5-form-bits (car fs))))
-      (if (or (fx= bits 0) (and elf-p allow-fp)) (xa-v5-gate (cdr fs) elf-p allow-fp forms)
+    (let* ((bits (xa-v5-form-bits (car fs))) (ok (cond ((fx< bits 8) elf-p) ((fx= (fxand bits 7) 0) a64-p) (t nil))))
+      (if (or (fx= bits 0) (and ok allow-fp)) (xa-v5-gate (cdr fs) elf-p a64-p allow-fp forms)
         (error (cat "freestanding: (attrs " (xa-v5-bits-nm bits) ") on leaf " (str (nth 1 (car fs)))
-                    (if elf-p " requires --allow-fp-simd" " requires an x86-64 ELF target (x86-64-linux or x86-64-none)")))))))
+                    (cond (ok " requires --allow-fp-simd") ((fx< bits 8) " requires an x86-64 ELF target (x86-64-linux or x86-64-none)")
+                          (t " requires an AArch64 target"))))))))
 
 ;; Up-front target and flag check of every contract attribute in module `forms`; returns `forms`.
 (def xa-s3-v512-gate-forms (forms isa td allow-fp)
-  (xa-v5-gate forms (and (equal isa "x86-64") (not (xa-tgt-apple-p td)) (not (xa-tgt-coff-p td))) allow-fp forms))
+  (xa-v5-gate forms (and (equal isa "x86-64") (not (xa-tgt-apple-p td)) (not (xa-tgt-coff-p td))) (equal isa "aarch64") allow-fp forms))
 
 ;; True when definition tail `tail`, apart from its contract, uses a `v512` operator or CPU check. Every 512-bit value comes from
 ;; an operator, so names don't count: a variable may be called `v512`.
@@ -207,12 +212,13 @@
   (let ((body (if (and (pairp tail) (pairp (car tail)) (eq (car (car tail)) 'attrs)) (cdr tail) tail))) (not (fx= (fxand (xa-y-family (list body) 0) 12) 0))))
 
 ;; Routine attributes of the leaf with definition tail `tail`: `v512` when it mentions the surface, plus its contract, which
-;; only a freestanding x86-64 ELF compile (static context `sctx`) accepts.
+;; only a freestanding compile (static context `sctx`) for x86-64 ELF or, for the `a64-*` contracts, AArch64 accepts.
 (def xa-s3-v512-leaf-attrs (tail sctx)
   (let* ((bits (xa-s3-v512-tail-bits tail))
-         (_t (if (or (fx= bits 0) (xa-v5-elf-p sctx)) t (error (cat "Alien-S: (attrs " (xa-v5-bits-nm bits) ") requires a freestanding x86-64 ELF target")))))
+         (_t (if (or (fx= bits 0) (if (fx< bits 8) (xa-v5-elf-p sctx) (xa-s3-neon-a64-ctx-p sctx nil))) t (error (cat "Alien-S: (attrs " (xa-v5-bits-nm bits) ") requires a freestanding " (if (fx< bits 8) "x86-64 ELF" "AArch64") " target")))))
     (append (if (xa-v5-mentions-p tail) '(v512) nil)
-            (case bits (0 nil) (1 '(avx512)) (3 '(avx512 avx512-vnni)) (5 '(avx512 avx512-bf16)) (else '(avx512 avx512-vnni avx512-bf16))))))
+            (case bits (0 nil) (1 '(avx512)) (3 '(avx512 avx512-vnni)) (5 '(avx512 avx512-bf16)) (7 '(avx512 avx512-vnni avx512-bf16))
+                       (8 '(a64-dotprod)) (16 '(a64-i8mm)) (else '(a64-dotprod a64-i8mm))))))
 
 ;;; ============================================================================
 ;;; 2. Routine-v2 -> AIR-L Lowering
@@ -662,7 +668,8 @@
 ;;; ============================================================================
 ;;; 6. CPU-Feature Audit & Upper-State Cleanup
 ;;; ============================================================================
-;;; Bit 1 means AVX-512F+BW+DQ+VL is proven, bit 2 VNNI and bit 4 BF16 (each always comes with bit 1). A block holds the bits
+;;; Bit 1 means AVX-512F+BW+DQ+VL is proven, bit 2 VNNI and bit 4 BF16 (each always comes with bit 1); `xa_fs_s3_neon.aln` uses
+;;; bits 8 and 16 with the same contracts and flow for AArch64 DotProd and I8MM. A block holds the bits
 ;;; that every path to it established: the `avx512` contract of its leaf, or the taken side of a branch on a CPU check.
 
 ;; Meet of feature sets `a` and `b`.
@@ -671,7 +678,8 @@
 ;; Feature bits demanded by the contract attributes `attrs` of a leaf.
 (def- xa-v5-fn-bits (attrs)
   (fxor (if (xa-air-v-has-attr-p attrs "avx512") 1 0)
-        (fxor (if (xa-air-v-has-attr-p attrs "avx512-vnni") 3 0) (if (xa-air-v-has-attr-p attrs "avx512-bf16") 5 0))))
+        (fxor (fxor (if (xa-air-v-has-attr-p attrs "avx512-vnni") 3 0) (if (xa-air-v-has-attr-p attrs "avx512-bf16") 5 0))
+              (fxor (if (xa-air-v-has-attr-p attrs "a64-dotprod") 8 0) (if (xa-air-v-has-attr-p attrs "a64-i8mm") 16 0)))))
 
 ;; Map every branch condition that is a CPU check to its feature bits.
 (def- xa-v5-chks (blocks b nb iv j m)
@@ -694,11 +702,12 @@
         (let* ((s (get bi (str (nth 1 a)))) (old (vec-ref av s)) (new (xa-v5-meet old (fxor out extra))))
           (xa-v5-flow-edges (cdr as) bi nb out 0 (if (fx= new old) av (vec-set (vec-set av s new) nb 1))))))))
 
-;; Greatest fixed point of the entry sets; `av[nb]` records a change within a pass.
+;; Greatest fixed point of the entry sets; `av[nb]` records a change within a pass. `ck` gives the feature bits of a branch on
+;; a CPU check, under the condition's name or, when the check proves one branch only, under that block's index.
 (def- xa-v5-flow (blocks b nb bi ck av)
   (if (fx>= b nb) (if (fx= (vec-ref av nb) 0) av (xa-v5-flow blocks 0 nb bi ck (vec-set av nb 0)))
     (let* ((tm (xa-air-blk-term (vec-ref blocks b))) (as (xa-air-term-args tm)) (c (if (pairp as) (car as) nil))
-           (x (if (and (equal (str (xa-air-term-op tm)) "br") (eq (xa-air-v-op-tag c) 'var) (has ck (xa-air-v-op-arg1 c))) (get ck (xa-air-v-op-arg1 c)) 0)))
+           (x (if (and (equal (str (xa-air-term-op tm)) "br") (eq (xa-air-v-op-tag c) 'var)) (cond ((has ck (xa-air-v-op-arg1 c)) (get ck (xa-air-v-op-arg1 c))) ((has ck b) (get ck b)) (t 0)) 0)))
       (xa-v5-flow blocks (fx+ b 1) nb bi ck (xa-v5-flow-edges as bi nb (vec-ref av b) x av)))))
 
 ;; True when any operand or result type in instruction `ins` is wider than 128 bits.
@@ -937,13 +946,13 @@
 ;; `xa_leafsig_*` digest, so an importer that does not declare it cannot link.
 (def xa-s3-v512-sig-ret (ret-ty bits) (if (fx= bits 0) ret-ty (cat (str ret-ty) "|" (xa-v5-bits-nm bits))))
 
-;; Rows `(LABEL bits)` of the contract leaves in `leaves`, onto reversed `acc`: `xfn:` and the name of a defined leaf, or the link
-;; symbol of an imported one (`ext-p`).
+;; Rows `(LABEL bits)` of the contract leaves in `leaves`, onto reversed `acc`: the MIR name of a defined leaf (`xfn:` and its
+;; name on x86-64, its bare name on AArch64), or the link symbol of an imported one (`ext-p`).
 (def- xa-v5-req-rows (leaves ext-p acc)
   (if (null leaves) acc
     (let ((b (if ext-p (xa-s3-v512-ext-bits (car leaves)) (xa-s3-v512-leaf-bits (car leaves)))))
       (xa-v5-req-rows (cdr leaves) ext-p
-        (if (fx= b 0) acc (cons (cat " (" (xa-ir-sexp-esc (if ext-p (nth 1 (car leaves)) (cat "xfn:" (nth 0 (car leaves))))) " " (str b) ")") acc))))))
+        (if (fx= b 0) acc (cons (cat " (" (xa-ir-sexp-esc (if ext-p (nth 1 (car leaves)) (cat (if (fx< b 8) "xfn:" "") (nth 0 (car leaves))))) " " (str b) ")") acc))))))
 
 ;; Index of the last `)` in `s[0..i)`.
 (def- xa-v5-last-paren (s i) (if (or (fx<= i 0) (fx= (char-code-at s (fx- i 1)) 41)) (fx- i 1) (xa-v5-last-paren s (fx- i 1))))
@@ -962,4 +971,7 @@
     (0 "") (1 "/* Requires AVX-512F, BW, DQ and VL: call only after a CPU check. */\n")
     (3 "/* Requires AVX-512F, BW, DQ, VL and VNNI: call only after a CPU check. */\n")
     (5 "/* Requires AVX-512F, BW, DQ, VL and BF16: call only after a CPU check. */\n")
+    (8 "/* Requires FEAT_DotProd: call only after a CPU check. */\n")
+    (16 "/* Requires FEAT_I8MM: call only after a CPU check. */\n")
+    (24 "/* Requires FEAT_DotProd and FEAT_I8MM: call only after a CPU check. */\n")
     (else "/* Requires AVX-512F, BW, DQ, VL, VNNI and BF16: call only after a CPU check. */\n")))

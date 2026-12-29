@@ -499,7 +499,7 @@
            (fxor 2478833664
              (fxor (fxshl (xa-be-a64-chk-reg31 a2 "rn") 16)
                (fxor (fxshl sh 10) (fxor (fxshl a2 5) (xa-be-a64-chk-reg31 a1 "rd"))))))))
-      (rev (xa-be-a64-dproc2-word 3670019072 a1 a2 0))
+      (rev (xa-be-a64-dproc2-word 3670019072 a1 a2 0)) ((v-n2 v-n2a v-n3 v-n3a) (xa-s3-neon-a64-tbl-word ins))
       (else (xa-be-a64-inst-word-g2 pc-vaddr lbls op a1 a2 a3 a4)))))
 ;; (`xa-be-a64-sys-word` lives in `xa_be_x64_priv.aln`.)
 ;; Dispatch group 2 of `xa-be-a64-inst-word` covering the `ldur-h` through `v-fmul` arms, split out to
@@ -2659,11 +2659,11 @@
           fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d
           fmov-dd fmov-dx scvtf-dx fmov-di fmov-si
           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-          v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sadalp-s4 v-uadalp-s4 v-sqxtun-b8 v-sqxtun2-b16 cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16
+          v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-n2a v-sadalp-s4 v-uadalp-s4 v-sqxtun-b8 v-sqxtun2-b16 cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-n2
           v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-cmhi
           v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-rev32
           v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
-          v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-udot-s4 v-smmla-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b
+          v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-n3 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-udot-s4 v-n3a v-smmla-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b
           v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt) nil)
         (else (let ((d (nth 1 ins))) (or (equal d 29) (equal d 31))))))))))
 ;; Rewrite raw callee-saved `x23..x25` restore off `x29` to SP-relative `[sp, #sp_off]` (`0 <= sp_off <= 128`), else nil.

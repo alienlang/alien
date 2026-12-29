@@ -2756,11 +2756,14 @@
 ;; (`xa-air-ra-remat-fresh` and `xa-air-ra-remat-all-vars` live in `src/air/opt/xa_air_opt_dense.aln`.)
 
 ;; Splits one block: drops the split constants' original definitions and clones them before every use.
-;; Returns `(new-insts-vec new-term taken)`.
+;; Returns `(new-insts-vec new-term taken)`. An AArch64 ID register check that ends the block stays last, because only a check
+;; next to its branch proves a feature; the clones for the branch go before it and never read its `b1` result.
 (def- xa-air-ra-remat-blk-insts (insts (i i64) (n i64) term split defs valtbl taken acc)
   (if (fx>= i n)
-    (let ((r (xa-air-ra-remat-clones (xa-air-ra-remat-all-vars (xa-air-term-args term) nil) split defs valtbl taken acc (map))))
-      (list (xa-air-list-to-vec (reverse (nth 0 r)))
+    (let* ((chk (and (pairp acc) (equal (str (xa-air-inst-op (car acc))) "l.cpu.has")
+                     (not (null (xa-s3-neon-a64-id-field (str (xa-air-v-op-arg1 (car (xa-air-inst-args (car acc))))))))))
+           (r (xa-air-ra-remat-clones (xa-air-ra-remat-all-vars (xa-air-term-args term) nil) split defs valtbl taken (if chk (cdr acc) acc) (map))))
+      (list (xa-air-list-to-vec (reverse (if chk (cons (car acc) (nth 0 r)) (nth 0 r))))
             (if (fx= (map-len (nth 1 r)) 0)
               term
               (xa-air-mk-term (xa-air-term-op term) (xa-air-ra-remat-subst-args (xa-air-term-args term) (nth 1 r) nil)

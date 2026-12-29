@@ -2343,7 +2343,7 @@
         ((or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice)))
          (xa-air-rt-s-kinds-abi-counts (cdr ks) (fx+ ngpr 2) nfregs))
         (t (xa-air-rt-s-kinds-abi-counts (cdr ks) (fx+ ngpr 1) nfregs))))))
-;; Parse and validate `(extern-leaf name ["link_sym"] ((p ty [:borrowed]) ...) -> ret-ty [(attrs avx512 | avx512-vnni | avx512-bf16 ...)
+;; Parse and validate `(extern-leaf name ["link_sym"] ((p ty [:borrowed]) ...) -> ret-ty [(attrs avx512 | avx512-vnni | avx512-bf16 | a64-dotprod | a64-i8mm ...)
 ;; | :module "mod"])` with struct table `stbl` into `(list local-nm link-sym ret-ty kinds ngpr nfregs raw-params raw-ret-ty contract-bits module)`,
 ;; where `module` is the Wasm32 import module or nil. Rejects other `(attrs ...)` and bodies fail-closed; `w64` selects the
 ;; Win64 parameter limits.

@@ -1,0 +1,169 @@
+;;; tests/ir_verify/xa_irv_tests_fs_a64_neon.aln -- `alien-ir-verify --self-test` cases for the FEAT_DotProd, FEAT_I8MM and
+;;; table-driven NEON rules of `a64-alien-s` dumps: guard flow over every branch form, contract rows, operand shapes, ID
+;;; register reads, and the decoder against words from GNU as. Each negative case differs from a passing one in a single
+;;; property. Dump texts spell double quotes as `'` (see `xav-sd-q`).
+
+;; Dump of functions `fns` = `((name mode body) ...)` with contract rows `req` ("" for none).
+(def- xav-nxt-dump ((fns list) (req str)) -> str
+  (xav-sd-q (cat "(xa-air-a64-mir-dump-v2 'a64-alien-s' nil nil (" (xav-sd-am-fns fns "") ")" (if (equal req "") "" (cat " (cpu-req " req ")")) ")")))
+
+;; Single leaf `f` with body `b`, without a contract and under contract bits `bits`.
+(def- xav-nxt-1 ((b str)) -> str (xav-nxt-dump (list (list "f" "t" b)) ""))
+(def- xav-nxt-c ((bits str) (b str)) -> str (xav-nxt-dump (list (list "f" "t" b)) (cat "('f' " bits ")")))
+
+;; Leaf `g` with contract `bits`, called by `f` with body `b`.
+(def- xav-nxt-call ((bits str) (b str)) -> str (xav-nxt-dump (list (list "g" "t" "(ret)") (list "f" "t" b)) (cat "('g' " bits ")")))
+
+;; Extract the I8MM and the DotProd field into x3.
+(def- xav-nxt-mm () -> str "(mrs-sysreg 3 16433) (ubfm 3 3 52 55) ")
+(def- xav-nxt-dp () -> str "(mrs-sysreg 3 16432) (ubfm 3 3 44 47) ")
+
+;; Check `ck`, branch `br` over `body` to label 1, then `tail`.
+(def- xav-nxt-g ((ck str) (br str) (body str) (tail str)) -> str (xav-nxt-1 (cat ck br " " body " (lbl 1) " tail " (ret)")))
+
+;; Guard and contract cases `(label dump want)`; "" means the dump must pass.
+(def- xav-nxt-cases-flow () -> list
+  (let* ((mm (xav-nxt-mm)) (dp (xav-nxt-dp)) (m "(v-smmla-s4 0 1 2)") (s "(v-sdot-s4 0 1 2)") (u "(v-udot-s4 0 1 2)")
+         (gi "FEAT_I8MM disallowed without a CPU guard") (gd "FEAT_DotProd disallowed without a CPU guard") (eq "(cmp-i 3 0) (bcond 'eq' 1)"))
+    (list
+      (list "nx-cbz-ok" (xav-nxt-g mm "(cbz 3 1)" m "") "")
+      (list "nx-bcond-ok" (xav-nxt-g mm eq m "") "")
+      (list "nx-cbnz-ok" (xav-nxt-1 (cat mm "(cbnz 3 1) (ret) (lbl 1) " m " (ret)")) "")
+      (list "nx-bcond-ne-ok" (xav-nxt-1 (cat mm "(cmp-i 3 0) (bcond 'ne' 1) (ret) (lbl 1) " m " (ret)")) "")
+      (list "nx-cset-ok" (xav-nxt-g mm "(cmp-i 3 0) (cset 4 'ne') (cbz 4 1)" m "") "")
+      (list "nx-cset-tbz-ok" (xav-nxt-g mm "(cmp-i 3 0) (cset 4 'ne') (tbz 4 0 1)" m "") "")
+      (list "nx-copy-ok" (xav-nxt-g mm "(mov-rr 5 3) (cbz 5 1)" m "") "")
+      (list "nx-far-ok" (xav-nxt-g mm "(cbz-far 3 1)" m "") "")
+      (list "nx-sdot-ok" (xav-nxt-g dp "(cbz 3 1)" (cat s u) "") "")
+      (list "nx-both-ok" (xav-nxt-g mm "(cbz 3 1)" (cat dp "(cbz 3 1) " m s) "") "")
+      (list "nx-none" (xav-nxt-1 (cat m " (ret)")) gi)
+      (list "nx-sdot-none" (xav-nxt-1 (cat mm s " (ret)")) gd)
+      (list "nx-join" (xav-nxt-g mm "(cbz 3 1)" "" m) gi)
+      (list "nx-flip" (xav-nxt-g mm "(cbnz 3 1)" m "") gi)
+      (list "nx-bcond-flip" (xav-nxt-g mm "(cmp-i 3 0) (bcond 'ne' 1)" m "") gi)
+      (list "nx-bcond-other" (xav-nxt-g mm "(cmp-i 3 0) (bcond 'lt' 1)" m "") gi)
+      (list "nx-cmp-one" (xav-nxt-g mm "(cmp-i 3 1) (bcond 'eq' 1)" m "") gi)
+      (list "nx-cset-eq" (xav-nxt-g mm "(cmp-i 3 0) (cset 4 'eq') (cbz 4 1)" m "") gi)
+      ;; Bit 0 of the raw field says nothing: later revisions may report 2.
+      (list "nx-tbz-field" (xav-nxt-g mm "(tbz 3 0 1)" m "") gi)
+      (list "nx-tbz-bit" (xav-nxt-g mm "(cmp-i 3 0) (cset 4 'ne') (tbz 4 1 1)" m "") gi)
+      ;; Neither feature proves the other, and the field must come from the right register.
+      (list "nx-i8mm-under-dotprod" (xav-nxt-g dp "(cbz 3 1)" m "") gi)
+      (list "nx-dotprod-under-i8mm" (xav-nxt-g mm "(cbz 3 1)" s "") gd)
+      (list "nx-field" (xav-nxt-g "(mrs-sysreg 3 16433) (ubfm 3 3 44 47) " "(cbz 3 1)" m "") gi)
+      (list "nx-field-wide" (xav-nxt-g "(mrs-sysreg 3 16433) (ubfm 3 3 52 56) " "(cbz 3 1)" m "") gi)
+      (list "nx-sysreg" (xav-nxt-g "(mrs-sysreg 3 16432) (ubfm 3 3 52 55) " "(cbz 3 1)" m "") gi)
+      (list "nx-raw" (xav-nxt-g "(mrs-sysreg 3 16433) " "(cbz 3 1)" m "") gi)
+      (list "nx-forged-const" (xav-nxt-g "(movz 3 1 0) " "(cbz 3 1)" m "") gi)
+      (list "nx-forged-arg" (xav-nxt-g "" "(cbz 0 1)" m "") gi)
+      (list "nx-clobber" (xav-nxt-g mm "(movz 3 1 0) (cbz 3 1)" m "") gi)
+      (list "nx-clobber-load" (xav-nxt-g mm "(ldur-x 3 0 0) (cbz 3 1)" m "") gi)
+      (list "nx-clobber-flags" (xav-nxt-g mm "(cmp-i 3 0) (cmp-i 0 0) (bcond 'eq' 1)" m "") gi)
+      (list "nx-clobber-adds" (xav-nxt-g mm "(cmp-i 3 0) (adds-i 4 4 1) (bcond 'eq' 1)" m "") gi)
+      (list "nx-clobber-call" (xav-nxt-dump (list (list "g" "t" "(ret)") (list "f" "t" (cat mm "(bl 'g') (cbz 3 1) " m " (lbl 1) (ret)"))) "") gi)
+      (list "nx-label" (xav-nxt-g mm "(lbl 2) (cbz 3 1)" m "") gi)
+      ;; The stack carries no proof, so the compiler never lets a guard's result reach it.
+      (list "nx-spill" (xav-nxt-g mm "(stur-x 3 29 -16) (ldur-x 3 29 -16) (cbz 3 1)" m "") gi)
+      (list "nx-spill-sdot" (xav-nxt-g dp "(stur-x 3 29 -16) (ldur-x 3 29 -16) (cbz 3 1)" s "") gd)
+      (list "nx-loop-ok" (xav-nxt-g mm "(cbz 3 1)" (cat "(lbl 2) " m " (sub-i 0 0 1) (cbnz 0 2)") "") "")
+      (list "nx-loop-entry" (xav-nxt-1 (cat "(cbz 0 2) " mm "(cbz 3 1) (lbl 2) " m " (sub-i 0 0 1) (cbnz 0 2) (lbl 1) (ret)")) gi)
+      (list "nx-loop-back" (xav-nxt-1 (cat mm "(cbz 3 1) (lbl 2) " m " (b 3) (lbl 1) (cbnz 0 2) (lbl 3) (ret)")) gi)
+      (list "nx-unreachable-ok" (xav-nxt-1 (cat "(ret) " m " (ret)")) "")
+      (list "nx-req-ok" (xav-nxt-c "16" (cat m " (ret)")) "")
+      (list "nx-req-dotprod-ok" (xav-nxt-c "8" (cat s u " (ret)")) "")
+      (list "nx-req-both-ok" (xav-nxt-c "24" (cat m s " (ret)")) "")
+      (list "nx-req-weak" (xav-nxt-c "8" (cat m " (ret)")) gi)
+      (list "nx-req-other" (xav-nxt-c "16" (cat s " (ret)")) gd)
+      (list "nx-req-x64" (xav-nxt-c "1" (cat m " (ret)")) "malformed cpu-req row")
+      (list "nx-req-bits" (xav-nxt-c "17" (cat m " (ret)")) "malformed cpu-req row")
+      (list "nx-req-unknown" (xav-nxt-dump (list (list "f" "t" "(ret)")) "('g' 16)") "malformed cpu-req row")
+      (list "nx-req-dup" (xav-nxt-dump (list (list "f" "t" "(ret)")) "('f' 16) ('f' 16)") "malformed cpu-req row")
+      (list "nx-call-ok" (xav-nxt-call "16" (cat mm "(cbz 3 1) (bl 'g') (lbl 1) (ret)")) "")
+      (list "nx-call-none" (xav-nxt-call "16" "(bl 'g') (ret)") gi)
+      (list "nx-call-weak" (xav-nxt-call "24" (cat mm "(cbz 3 1) (bl 'g') (lbl 1) (ret)")) gd)
+      (list "nx-tail-ok" (xav-nxt-call "16" (cat mm "(cbz 3 1) (b 'g') (lbl 1) (ret)")) "")
+      (list "nx-tail-none" (xav-nxt-call "16" "(b 'g')") gi)
+      (list "nx-jcc-ok" (xav-nxt-call "16" (cat mm "(cbnz 3 'g') (ret)")) "")
+      (list "nx-jcc-edge" (xav-nxt-call "16" (cat mm "(cbz 3 'g') (ret)")) gi)
+      (list "nx-ext-none" (xav-nxt-dump (list (list "f" "t" "(bl 'ext') (ret)")) "('ext' 16)") gi)
+      (list "nx-ext-ok" (xav-nxt-dump (list (list "f" "t" (cat mm "(cbz 3 1) (bl 'ext') (lbl 1) (ret)"))) "('ext' 16)") ""))))
+
+;; Operand-shape and placement cases.
+(def- xav-nxt-cases-shape () -> list
+  (let ((bad "malformed NEON table instruction") (dot "malformed matrix or dot-product instruction"))
+    (list
+      (list "nx-table-ok" (xav-nxt-1 "(v-n2 0 1 xtn-h4 0) (v-scvtf-s4 0 1) (v-sadalp-s4 0 1) (v-n2a 0 1 sli-s4 31) (v-n3 0 1 31 ext-b16 15) (v-n3 0 1 15 smull-lane-s4 7) (v-n3a 0 1 31 mla-lane-s4 3) (ret)") "")
+      (list "nx-lane-reg" (xav-nxt-1 "(v-n3 0 1 16 smull-lane-s4 7) (ret)") bad)
+      (list "nx-lane-index" (xav-nxt-1 "(v-n3 0 1 15 smull-lane-s4 8) (ret)") bad)
+      (list "nx-word-lane" (xav-nxt-1 "(v-n3a 0 1 31 mla-lane-s4 4) (ret)") bad)
+      (list "nx-shift" (xav-nxt-1 "(v-n2a 0 1 sli-s4 32) (ret)") bad)
+      (list "nx-shift-zero" (xav-nxt-1 "(v-n2 0 1 shrn-h4 0) (ret)") bad)
+      (list "nx-ext" (xav-nxt-1 "(v-n3 0 1 31 ext-b16 16) (ret)") bad)
+      (list "nx-unused-imm" (xav-nxt-1 "(v-n2 0 1 xtn-h4 1) (ret)") bad)
+      (list "nx-register" (xav-nxt-1 "(v-n2 32 1 xtn-h4 0) (ret)") bad)
+      (list "nx-arity" (xav-nxt-1 "(v-n3 0 1 xtn-h4 0) (ret)") bad)
+      (list "nx-unknown" (xav-nxt-1 "(v-n2 0 1 fcvtzs-s4 0) (ret)") bad)
+      ;; SCVTF and SADALP have their own mnemonics, and a second spelling must not verify.
+      (list "nx-one-scvtf" (xav-nxt-1 "(v-n2 0 1 scvtf-s4 0) (ret)") bad)
+      (list "nx-one-sadalp" (xav-nxt-1 "(v-n2a 0 1 sadalp-s4 0) (ret)") bad)
+      ;; An accumulating form must not pass as one that ignores its destination.
+      (list "nx-class" (xav-nxt-1 "(v-n3 0 1 2 mls-s4 0) (ret)") bad)
+      (list "nx-class-unary" (xav-nxt-1 "(v-n2 0 1 sli-b16 0) (ret)") bad)
+      (list "nx-smmla-reg" (xav-nxt-c "16" "(v-smmla-s4 0 1 32) (ret)") dot)
+      (list "nx-smmla-arity" (xav-nxt-c "16" "(v-smmla-s4 0 1) (ret)") dot)
+      (list "nx-isr-id" (xav-nxt-dump (list (list "f" "isr" "(mrs-sysreg 3 16433) (ret)")) "") "ID register read in an (attrs isr) function"))))
+
+;; Words of GNU as with their canonical decoding.
+(def- xav-nxt-words () -> list
+  '((1310841840 (scvtf-s4 16 31 0 0)) (1310730785 (saddlp-h8 1 17 0 0)) (241248831 (xtn-h4 31 17 0 0)) (237054031 (xtn-b8 15 2 0 0))
+    (253724127 (shrn-h4 31 14 0 1)) (252741183 (shrn-h4 31 17 0 16)) (1314940959 (sadalp-s4 31 0 0 0)) (1863275520 (sli-b16 0 0 0 7))
+    (1866422271 (sli-s4 31 31 0 31)) (1316011023 (addp-h8 15 0 16 0)) (1847805376 (ushl-b16 0 14 3 0)) (1318983745 (uzp1-s4 1 2 30 0))
+    (1319001056 (uzp2-s4 0 31 30 0)) (1845524511 (ext-b16 31 0 0 15)) (1336121424 (fmul-lane-s4 16 2 3 3)) (259238880 (smull-lane-s4 0 31 3 7))
+    (1332979727 (smull2-lane-s4 15 0 3 7)) (1857065984 (mls-s4 0 0 16 0)) (1873742288 (mla-lane-s4 16 14 15 3)) (243236943 (smlal-s4 15 2 31 0))
+    (1316913601 (smlal2-s4 1 14 30 0)) (259991617 (smlal-lane-s4 1 2 15 7)) (1333733377 (smlal2-lane-s4 1 0 15 7))
+    (1319085081 (smmla 25 0 31 0)) (1317245959 (sdot 7 0 3 0)) (1854116935 (udot 7 2 3 0))
+    ;; Neighbours outside the table: USMMLA, UMMLA, SQSHRN, XTN2, ADD, RET.
+    (1317055489 nil) (1853924353 nil) (253727746 nil) (1314990113 nil) (1319273505 nil) (3596551104 nil)))
+
+;; Label of the first word that decodes differently, or "".
+(def- xav-nxt-word-err ((ws list)) -> str
+  (cond ((null ws) "") ((equal (xav-nx-decode (car (car ws))) (nth 1 (car ws))) (xav-nxt-word-err (cdr ws)))
+        (t (cat "word " (str (car (car ws))) " decodes to " (format-sexp (xav-nx-decode (car (car ws))))))))
+
+;; Run the rules on one dump text for `target` with extra policy `rt` and staged object `obj`, returning the error or "".
+(def- xav-nxt-run ((txt str) (target str) (rt list)) -> str (xav-nxt-run-obj txt target rt nil))
+(def- xav-nxt-run-obj ((txt str) (target any) (rt list) (obj any)) -> str
+  (let ((pr (try-parse-lisp txt)))
+    (if (not (and (vecp pr) (eq (at pr 0) 'ok) (pairp (at pr 1)))) "parse error"
+      (at (xav-simd-any-prelude (car (at pr 1)) target (xav-rt-with-ext-leaves (xav-rt-with-allow-fp-simd (append (xav-make-rt-tables-opts t) rt)) (put (map) "ext" t)) t obj) 1))))
+
+;; `n` zero bytes.
+(def- xav-nxt-zeros ((n i64)) -> str (if (fx= n 0) "" (cat (bytes-byte 0) (xav-nxt-zeros (fx- n 1)))))
+
+;; Run every case from `cs`, counting in `n`.
+(def- xav-nxt-loop ((cs list) (n i64)) -> (pair bool str)
+  (if (null cs) (cons t (cat "a64-neon " (str n) "/" (str n)))
+    (let* ((c (car cs)) (want (nth 2 c)) (got (xav-nxt-run (nth 1 c) "aarch64-linux" nil)))
+      (if (if (equal want "") (equal got "") (fx>= (string-find got want 0) 0)) (xav-nxt-loop (cdr cs) (fx+ n 1))
+        (cons nil (cat "a64-neon self-test " (nth 0 c) " expected '" want "', got '" got "'"))))))
+
+;; Entry point: every case, the decoder words, `--a64-dotprod` and `--a64-i8mm` as whole-object proofs of one feature each, and the ID register
+;; rule for Apple targets and Mach-O objects.
+(def xav-nx-selftest () -> (pair bool str)
+  (let ((r (xav-nxt-loop (append (xav-nxt-cases-flow) (xav-nxt-cases-shape)) 0)) (we (xav-nxt-word-err (xav-nxt-words))) (dp (list 'a64-dotprod)) (mf (list 'a64-i8mm))
+        (tb "(v-n2 0 1 xtn-h4 0) "))
+    (cond
+      ((not (car r)) r)
+      ((not (equal we "")) (cons nil (cat "a64-neon self-test: " we)))
+      ((not (equal (xav-nxt-run (xav-nxt-1 (cat tb "(v-sdot-s4 0 1 2) (ret)")) "aarch64-linux" dp) "")) (cons nil "a64-neon self-test: --a64-dotprod refused SDOT"))
+      ((equal (xav-nxt-run (xav-nxt-1 (cat tb "(v-smmla-s4 0 1 2) (ret)")) "aarch64-linux" dp) "") (cons nil "a64-neon self-test: --a64-dotprod proved SMMLA"))
+      ((not (equal (xav-nxt-run (xav-nxt-1 (cat tb "(v-smmla-s4 0 1 2) (ret)")) "aarch64-linux" mf) "")) (cons nil "a64-neon self-test: --a64-i8mm refused SMMLA"))
+      ((equal (xav-nxt-run (xav-nxt-1 (cat tb "(v-sdot-s4 0 1 2) (ret)")) "aarch64-linux" mf) "") (cons nil "a64-neon self-test: --a64-i8mm proved SDOT"))
+      ((equal (xav-nxt-run (xav-nxt-1 (cat tb "(v-udot-s4 0 1 2) (ret)")) "aarch64-linux" mf) "") (cons nil "a64-neon self-test: --a64-i8mm proved UDOT"))
+      ((fx< (string-find (xav-nxt-run (xav-nxt-1 (cat (xav-nxt-mm) "(ret)")) "aarch64-apple-darwin" nil) "ID register read in an Apple dump" 0) 0)
+       (cons nil "a64-neon self-test: Apple dump read an ID register"))
+      ;; Bare headers without code: Mach-O is an Apple object under `--arch aarch64` too, and ELF is not.
+      ((fx< (string-find (xav-nxt-run-obj (xav-nxt-1 (cat (xav-nxt-mm) "(ret)")) nil nil (cat (bytes-concat (list (bytes-byte 207) (bytes-byte 250) (bytes-byte 237) (bytes-byte 254))) (xav-nxt-zeros 60))) "ID register read in an Apple dump" 0) 0)
+       (cons nil "a64-neon self-test: Mach-O object without a target read an ID register"))
+      ((not (equal (xav-nxt-run-obj (xav-nxt-1 (cat (xav-nxt-mm) "(ret)")) nil nil (cat (bytes-byte 127) "ELF" (xav-nxt-zeros 60))) "")) (cons nil "a64-neon self-test: ELF object without a target refused an ID register"))
+      (t r))))

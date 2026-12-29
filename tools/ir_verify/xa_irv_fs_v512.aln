@@ -4,7 +4,8 @@
 ;;; register across `vzeroupper` or a call, that the private CPU probe is exactly
 ;;; the known instruction sequence and nothing else touches its words, and that every AVX, AVX-512, VNNI and BF16 instruction,
 ;;; and every call of an `(attrs avx512)` leaf, runs only where a CPU check or the function's own contract proved the
-;;; feature. It then hands the later passes instructions they already model. Pure-by-default, xav-v5- namespace.
+;;; feature. It then hands the later passes instructions they already model. The last section does the same for FEAT_DotProd,
+;;; FEAT_I8MM and the table-driven NEON forms of an `a64-alien-s` dump. Pure-by-default, xav-v5- and xav-nx- namespaces.
 
 ;; MIR names of the probe and its private words.
 (def- xav-v5-probe-nm () -> str "xfn:xa_cpu_x64_probe")
@@ -317,14 +318,15 @@
        (cons (reverse (cons (car rv) (cdr (cdr rv)))) (cdr (nth 1 rv))))
       (t (cons form nil)))))
 
-;; Map contract rows to feature bits; returns `(cons map err)`. Each row names a distinct function or imported leaf of `names`.
-(def- xav-v5-reqs ((rows any) (names map) (m map)) -> (pair map str)
+;; Map contract rows to feature bits; returns `(cons map err)`. Each row names a distinct function or imported leaf of `names`,
+;; with a feature set from `ok`.
+(def- xav-v5-reqs ((rows any) (names map) (ok list) (m map)) -> (pair map str)
   (if (not (pairp rows)) (cons m "")
     (let ((r (car rows)))
       (if (not (and (pairp r) (fx= (xav-list-len r) 2) (stringp (nth 0 r)) (has names (nth 0 r)) (not (has m (nth 0 r)))
-                    (or (equal (nth 1 r) 1) (equal (nth 1 r) 3) (equal (nth 1 r) 5) (equal (nth 1 r) 7))))
+                    (xav-list-any-p (lambda ((b any)) -> bool (equal b (nth 1 r))) ok)))
         (cons m (cat "malformed cpu-req row: " (format-sexp r)))
-        (xav-v5-reqs (cdr rows) names (put m (nth 0 r) (nth 1 r)))))))
+        (xav-v5-reqs (cdr rows) names ok (put m (nth 0 r) (nth 1 r)))))))
 
 ;; Set of the function names in `fents`.
 (def- xav-v5-names ((fents list) (m map)) -> map
@@ -391,7 +393,296 @@
 ;; Check and rewrite dump root `form`, known to use the surface; returns `(cons form' err)`.
 (def- xav-v5-check ((form list) (target any) (init i64) (exts any)) -> (pair any str)
   (let* ((sp (xav-v5-split form)) (core (car sp)) (fents (nth 4 core))
-         (rq (xav-v5-reqs (cdr sp) (xav-v5-names fents (if (mapp exts) (map-fold (lambda (m k _v) (put m k t)) (map) exts) (map))) (map))))
+         (rq (xav-v5-reqs (cdr sp) (xav-v5-names fents (if (mapp exts) (map-fold (lambda (m k _v) (put m k t)) (map) exts) (map))) '(1 3 5 7) (map))))
     (if (not (equal (cdr rq) "")) (cons nil (cdr rq))
       (let ((r (xav-v5-fents fents (car rq) init (or (not (stringp target)) (fx>= (string-find target "linux" 0) 0)) nil)))
         (if (equal (cdr r) "") (cons (xav-v5-set4 core (car r)) "") (cons nil (cdr r)))))))
+
+;;; ============================================================================
+;;; AArch64 FEAT_DotProd, FEAT_I8MM & Table-Driven NEON Instructions
+;;; ============================================================================
+;;; Bit 8 is FEAT_DotProd and bit 16 FEAT_I8MM. This pass knows the encodings from the Arm ARM rather than from the compiler:
+;;; it checks each `v-n2`, `v-n2a`, `v-n3`, `v-n3a` and `v-smmla-s4` operand, decodes the same instructions out of the staged
+;;; object, and requires both sequences to be equal. It then proves that every dot product, matrix multiply and call of an
+;;; `(attrs a64-*)` leaf is reached only behind a branch on the matching ID register field, a contract, or the
+;;; module flag of that feature (`--a64-dotprod` or `--a64-i8mm`).
+
+;; Rows `(ENC MNEMONIC MASK VALUE FIELD)`: a word `w` is `ENC` when `w & MASK == VALUE`. FIELD places the immediate: `sr` and
+;; `s3`/`s5` shift amounts, `ix` the EXT index, `ls` and `lh` word and halfword lanes, `no` none.
+(def- xav-nx-rows () -> list
+  '((scvtf-s4 v-scvtf-s4 4294966272 1310840832 no) (saddlp-h8 v-n2 4294966272 1310730240 no)
+    (xtn-h4 v-n2 4294966272 241248256 no) (xtn-b8 v-n2 4294966272 237053952 no) (shrn-h4 v-n2 4293983232 252740608 sr)
+    (sadalp-s4 v-sadalp-s4 4294966272 1314940928 no) (sli-b16 v-n2a 4294507520 1862816768 s3) (sli-s4 v-n2a 4292934656 1864389632 s5)
+    (addp-h8 v-n3 4292934656 1314962432 no) (ushl-b16 v-n3 4292934656 1847608320 no)
+    (uzp1-s4 v-n3 4292934656 1317017600 no) (uzp2-s4 v-n3 4292934656 1317033984 no) (ext-b16 v-n3 4292903936 1845493760 ix)
+    (fmul-lane-s4 v-n3 4290835456 1333825536 ls) (smull-lane-s4 v-n3 4290835456 255893504 lh) (smull2-lane-s4 v-n3 4290835456 1329635328 lh)
+    (mls-s4 v-n3a 4292934656 1856017408 no) (mla-lane-s4 v-n3a 4290835456 1870659584 ls)
+    (smlal-s4 v-n3a 4292934656 241205248 no) (smlal2-s4 v-n3a 4292934656 1314947072 no)
+    (smlal-lane-s4 v-n3a 4290835456 255860736 lh) (smlal2-lane-s4 v-n3a 4290835456 1329602560 lh)
+    (smmla v-smmla-s4 4292934656 1317053440 no) (sdot v-sdot-s4 4292934656 1317049344 no) (udot v-udot-s4 4292934656 1853920256 no)))
+
+;; First row of `rows` that satisfies `ok`, or nil.
+(def- xav-nx-find ((rows list) ok) -> any (cond ((null rows) nil) ((ok (car rows)) (car rows)) (t (xav-nx-find (cdr rows) ok))))
+
+;; Smallest and largest immediate of field `f`.
+(def- xav-nx-range ((f any)) -> (pair i64 i64)
+  (case f (sr (cons 1 16)) ((s3 lh) (cons 0 7)) (s5 (cons 0 31)) (ix (cons 0 15)) (ls (cons 0 3)) (else (cons 0 0))))
+
+;; True for a register number 0..31, and for an immediate in range `r`.
+(def- xav-nx-reg-p ((r any)) -> bool (and (fixnump r) (fx>= r 0) (fx<= r 31)))
+(def- xav-nx-imm-p ((k any) (r pair)) -> bool (and (fixnump k) (fx>= k (car r)) (fx<= k (cdr r))))
+
+;; Canonical `(ENC vd vn vm imm)` of MIR instruction `ins`, nil for an instruction outside the table, or an error string.
+;; Five mnemonics of other passes share an encoding with a row; those passes check their operands.
+(def- xav-nx-canon ((ins list)) -> any
+  (let* ((op (car ins)) (n (xav-list-len ins)) (at1 (lambda ((i i64)) -> any (if (fx< i n) (nth i ins) nil))))
+    (case op
+      ((v-smmla-s4 v-sdot-s4 v-udot-s4)
+       (if (and (fx= n 4) (xav-nx-reg-p (at1 1)) (xav-nx-reg-p (at1 2)) (xav-nx-reg-p (at1 3)))
+         (list (case op (v-smmla-s4 'smmla) (v-sdot-s4 'sdot) (else 'udot)) (at1 1) (at1 2) (at1 3) 0) "malformed matrix or dot-product instruction (invalid 3-reg operand)"))
+      ((v-n2 v-n2a v-n3 v-n3a)
+       (let* ((b3 (or (eq op 'v-n3) (eq op 'v-n3a))) (enc (at1 (if b3 4 3))) (imm (at1 (if b3 5 4))) (rm (if b3 (at1 3) 0))
+              (row (xav-nx-find (xav-nx-rows) (lambda (r) -> bool (and (eq (car r) enc) (eq (nth 1 r) op))))))
+         (if (and (not (null row)) (fx= n (if b3 6 5)) (xav-nx-reg-p (at1 1)) (xav-nx-reg-p (at1 2)) (xav-nx-reg-p rm)
+                  (xav-nx-imm-p imm (xav-nx-range (nth 4 row))) (or (not (eq (nth 4 row) 'lh)) (fx< rm 16)))
+           (list enc (at1 1) (at1 2) rm imm) "malformed NEON table instruction")))
+      (v-scvtf-s4 (list 'scvtf-s4 (at1 1) (at1 2) 0 0))
+      (v-sadalp-s4 (list 'sadalp-s4 (at1 1) (at1 2) 0 0))
+      (v-fmul-s4e (list 'fmul-lane-s4 (at1 1) (at1 2) (at1 3) (at1 4)))
+      (v-ext (list 'ext-b16 (at1 1) (at1 2) (at1 3) (at1 4)))
+      (v-uzp1-s4 (list 'uzp1-s4 (at1 1) (at1 2) (at1 3) 0))
+      (else nil))))
+
+;; Canonical form of machine word `w`, or nil when no row matches.
+(def- xav-nx-decode ((w i64)) -> any
+  (let ((row (if (fx= (fxand (fxshr w 25) 79) 7) (xav-nx-find (xav-nx-rows) (lambda (r) -> bool (fx= (fxand w (nth 2 r)) (nth 3 r)))) nil)))
+    (if (null row) nil
+      (let* ((f (nth 4 row)) (h (fxand (fxshr w 16) 31)) (l11 (fxand (fxshr w 11) 1)) (two (case (nth 1 row) ((v-n2 v-n2a v-scvtf-s4 v-sadalp-s4) t) (else nil))))
+        (list (car row) (fxand w 31) (fxand (fxshr w 5) 31) (cond (two 0) ((eq f 'lh) (fxand h 15)) (t h))
+          (case f (sr (fx- 16 (fxand h 15))) (s3 (fxand h 7)) (s5 h) (ix (fxand (fxshr w 11) 15))
+                  (ls (fxor (fxand (fxshr w 21) 1) (fxshl l11 1))) (lh (fxor (fxand (fxshr w 20) 3) (fxshl l11 2))) (else 0)))))))
+
+;; Append the canonical forms of the words in `s[i..e)` to reversed `acc`.
+(def- xav-nx-words ((s str) (i i64) (e i64) (acc list)) -> list
+  (if (fx> (fx+ i 4) e) acc
+    (let ((c (xav-nx-decode (bytes-u32-at s i)))) (xav-nx-words s (fx+ i 4) e (if (null c) acc (cons c acc))))))
+
+;; Append the canonical forms of `insts` to reversed `acc`.
+(def- xav-nx-mir-seq ((insts any) (acc list)) -> list
+  (if (not (pairp insts)) acc
+    (let ((c (if (and (pairp (car insts)) (symbolp (car (car insts)))) (xav-nx-canon (car insts)) nil)))
+      (xav-nx-mir-seq (cdr insts) (if (pairp c) (cons c acc) acc)))))
+
+;; Canonical forms of every function in `fents`, reversed.
+(def- xav-nx-fents-seq ((fents any) (acc list)) -> list
+  (if (not (pairp fents)) acc
+    (let ((fe (car fents))) (xav-nx-fents-seq (cdr fents) (if (and (pairp fe) (fx>= (xav-list-len fe) 5)) (xav-nx-mir-seq (nth 4 fe) acc) acc)))))
+
+;; Canonical forms of the executable sections `i..n-1` of ELF64 object `s`, or of the `__text` sections of Mach-O64 `s`.
+(def- xav-nx-elf-seq ((s str) (sh i64) (i i64) (n i64) (acc list)) -> list
+  (let ((h (fx+ sh (fx* i 64))))
+    (if (or (fx>= i n) (fx> (fx+ h 64) (len s))) acc
+      (let ((off (bytes-u32-at s (fx+ h 24))) (sz (bytes-u32-at s (fx+ h 32))))
+        (xav-nx-elf-seq s sh (fx+ i 1) n
+          (if (and (fx= (bytes-u32-at s (fx+ h 4)) 1) (not (fx= (fxand (bytes-u32-at s (fx+ h 8)) 4) 0)) (fx<= (fx+ off sz) (len s)))
+            (xav-nx-words s off (fx+ off sz) acc) acc))))))
+(def- xav-nx-macho-secs ((s str) (h i64) (n i64) (acc list)) -> list
+  (if (or (fx<= n 0) (fx> (fx+ h 80) (len s))) acc
+    (let ((off (bytes-u32-at s (fx+ h 48))) (sz (bytes-u32-at s (fx+ h 40))))
+      (xav-nx-macho-secs s (fx+ h 80) (fx- n 1)
+        (if (and (equal (sub s h (fx+ h 7)) (cat "__text" (bytes-byte 0))) (fx<= (fx+ off sz) (len s))) (xav-nx-words s off (fx+ off sz) acc) acc)))))
+(def- xav-nx-macho-seq ((s str) (p i64) (n i64) (acc list)) -> list
+  (if (or (fx<= n 0) (fx> (fx+ p 72) (len s)) (fx< (bytes-u32-at s (fx+ p 4)) 8)) acc
+    (xav-nx-macho-seq s (fx+ p (bytes-u32-at s (fx+ p 4))) (fx- n 1)
+      (if (fx= (bytes-u32-at s p) 25) (xav-nx-macho-secs s (fx+ p 72) (bytes-u32-at s (fx+ p 64)) acc) acc))))
+
+;; Error unless staged AArch64 object `obj` holds exactly the table instructions of `fents`, in order and with equal operands.
+(def- xav-nx-obj-err ((fents any) (obj any)) -> str
+  (if (or (not (stringp obj)) (fx< (len obj) 64)) ""
+    (let ((want (xav-nx-fents-seq fents nil))
+          (got (cond ((fx= (bytes-u32-at obj 0) 1179403647) (xav-nx-elf-seq obj (bytes-u32-at obj 40) 0 (fxand (bytes-u32-at obj 60) 65535) nil))
+                     ((fx= (bytes-u32-at obj 0) 4277009103) (xav-nx-macho-seq obj 32 (bytes-u32-at obj 16) nil)) (t nil))))
+      (if (equal want got) "" (xav-nx-diff (reverse want) (reverse got) 0)))))
+
+;; Describe the first difference between the MIR sequence `want` and the object sequence `got`.
+(def- xav-nx-diff ((want list) (got list) (i i64)) -> str
+  (if (and (pairp want) (pairp got) (equal (car want) (car got))) (xav-nx-diff (cdr want) (cdr got) (fx+ i 1))
+    (cat "staged object: NEON table instruction " (str i) " decodes to " (if (pairp got) (format-sexp (car got)) "nothing")
+         ", but the verified MIR has " (if (pairp want) (format-sexp (car want)) "none"))))
+
+;; True when `ins` reads ID_AA64ISAR0_EL1 or ID_AA64ISAR1_EL1.
+(def- xav-nx-id-p ((ins list)) -> bool
+  (and (eq (car ins) 'mrs-sysreg) (fx= (xav-list-len ins) 3) (or (equal (nth 2 ins) 16432) (equal (nth 2 ins) 16433))))
+
+;; Instruction with the same register effects that the later passes model: a move-like, three-register or accumulating NEON
+;; form, and an FPCR read for the ID register read, whose value those passes treat as unknown.
+(def- xav-nx-norm ((ins list)) -> list
+  (case (car ins)
+    (v-n2 (list 'v-sxtl-h4 (nth 1 ins) (nth 2 ins)))
+    (v-n3 (list 'v-addp-s4 (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+    (v-n2a (list 'v-sqxtn2-h8 (nth 1 ins) (nth 2 ins)))
+    ((v-n3a v-smmla-s4 v-sdot-s4 v-udot-s4) (list 'v-fmla 's4 (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+    (else (if (xav-nx-id-p ins) (list 'mrs-sysreg (nth 1 ins) 23072) ins))))
+
+;;; ---- Feature flow ----
+;;; Forward must-analysis. State `#(bits regs flag)`: the features proven on every path to this point; for each register, 100 or
+;;; 101 when it holds ISAR0 or ISAR1, a feature bit when it is nonzero exactly if the CPU has the feature, and 1000 more than
+;;; that bit when it is also 0 or 1; and the feature that condition `ne` currently means, or 0. Register facts never cross
+;;; a label, a call or a stack slot. `xa-s3-nx-sink` in the compiler takes a check as proof only when it can keep it next to its
+;;; one branch, so every guard it accepts also verifies, and a check that moved fails here.
+
+;; Feature bit of register fact `f`, or 0.
+(def- xav-nx-fbit ((f i64)) -> i64 (cond ((fx>= f 1000) (fx- f 1000)) ((or (fx= f 8) (fx= f 16)) f) (t 0)))
+
+;; State after setting register `d` to fact `f`.
+(def- xav-nx-set ((st vec) (d any) (f i64)) -> vec
+  (vec (at st 0) (if (or (fx= f 0) (not (fixnump d)) (fx> d 30)) (del (at st 1) d) (put (at st 1) d f)) (at st 2)))
+
+;; State after non-branching instruction `ins`.
+(def- xav-nx-step ((ins list) (st vec)) -> vec
+  (let* ((op (car ins)) (a (if (pairp (cdr ins)) (nth 1 ins) nil)) (fact (lambda ((r any)) -> i64 (get-or (at st 1) r 0))))
+    (cond
+      ((xav-nx-id-p ins) (xav-nx-set st a (if (equal (nth 2 ins) 16432) 100 101)))
+      ((and (eq op 'ubfm) (equal ins (list 'ubfm a (nth 2 ins) 44 47)) (fx= (fact (nth 2 ins)) 100)) (xav-nx-set st a 8))
+      ((and (eq op 'ubfm) (equal ins (list 'ubfm a (nth 2 ins) 52 55)) (fx= (fact (nth 2 ins)) 101)) (xav-nx-set st a 16))
+      ((and (eq op 'mov-rr) (fx= (xav-list-len ins) 3)) (xav-nx-set st a (if (equal (nth 2 ins) 31) 0 (fact (nth 2 ins)))))
+      ((and (eq op 'cmp-i) (fx= (xav-list-len ins) 3)) (vec (at st 0) (at st 1) (if (equal (nth 2 ins) 0) (xav-nx-fbit (fact a)) 0)))
+      ((eq op 'cset) (xav-nx-set st a (if (and (equal (nth 2 ins) "ne") (fx> (at st 2) 0)) (fx+ 1000 (at st 2)) 0)))
+      (t (let ((n (xav-nx-norm ins)))
+           (vec (at st 0) (if (or (eq op 'bl) (eq op 'blr)) (map) (xav-nx-kill (xav-a64-gpr-write-mask n) 0 (at st 1)))
+                (if (xav-a64-csp-clob-flags-p (car n)) 0 (at st 2))))))))
+
+;; Drop the facts of the registers in mask `w`.
+(def- xav-nx-kill ((w i64) (r i64) (m map)) -> map
+  (if (or (fx= w 0) (fx> r 30) (fx= (map-len m) 0)) m (xav-nx-kill (fxshr w 1) (fx+ r 1) (if (fx= (fxand w 1) 0) m (del m r)))))
+
+;; Meet feature set `bits` into label `k` of `m`; key "!" records a change.
+(def- xav-nx-join ((m map) (k any) (bits i64)) -> map
+  (let* ((old (get-or m k -1)) (new (if (fx< old 0) bits (fxand old bits)))) (if (fx= new old) m (put (put m k new) "!" t))))
+
+;; `(taken . fallthrough)` features that conditional branch `ins` proves from state `st`, or nil for another instruction.
+(def- xav-nx-cond ((ins list) (st vec)) -> any
+  (let* ((op (car ins)) (f (get-or (at st 1) (if (pairp (cdr ins)) (nth 1 ins) nil) 0)))
+    (case op
+      ((bcond bcond-far) (cond ((equal (nth 1 ins) "ne") (cons (at st 2) 0)) ((equal (nth 1 ins) "eq") (cons 0 (at st 2))) (t (cons 0 0))))
+      ((cbnz cbnz-far) (cons (xav-nx-fbit f) 0))
+      ((cbz cbz-far) (cons 0 (xav-nx-fbit f)))
+      ((tbnz tbnz-far) (cons (if (and (fx>= f 1000) (equal (nth 2 ins) 0)) (xav-nx-fbit f) 0) 0))
+      ((tbz tbz-far) (cons 0 (if (and (fx>= f 1000) (equal (nth 2 ins) 0)) (xav-nx-fbit f) 0)))
+      (else nil))))
+
+;; Error when `ins`, or a transfer to contract leaf `tgt`, needs more than feature set `have`, or "".
+(def- xav-nx-need-err ((ins list) (tgt any) (reqs map) (have i64)) -> str
+  (let* ((need (case (car ins) (v-smmla-s4 16) ((v-sdot-s4 v-udot-s4) 8) (else (if (stringp tgt) (get-or reqs tgt 0) 0)))) (miss (fx- need (fxand need have))))
+    (if (fx= miss 0) ""
+      (cat (if (fx= (fxand miss 16) 0) "FEAT_DotProd" "FEAT_I8MM") " disallowed without a CPU guard or " (if (fx= (fxand miss 16) 0) "--a64-dotprod" "--a64-i8mm") ": " (format-sexp ins)))))
+
+;; One pass over `insts[i..]` from state `st` (nil where unreachable) with label features `m`; `chk` reports unproven uses.
+;; `br` may reach every label, through key "*". Returns `(cons m err)`.
+(def- xav-nx-pass ((insts list) (i i64) (st any) (m map) (reqs map) (init i64) (chk bool)) -> (pair map str)
+  (if (not (pairp insts)) (cons m "")
+    (let* ((ins (car insts)) (op (car ins)) (r1 (cdr insts)) (j (fx+ i 1)))
+      (cond
+        ((eq op 'lbl)
+         (let* ((k (xav-lbl-key (nth 1 ins))) (m1 (if (null st) m (xav-nx-join m k (at st 0)))) (m2 (if (fx< (get-or m1 "*" -1) 0) m1 (xav-nx-join m1 k (get m1 "*")))) (b (get-or m2 k -1)))
+           (xav-nx-pass r1 j (if (fx< b 0) nil (vec b (map) 0)) m2 reqs init chk)))
+        ((null st) (xav-nx-pass r1 j st m reqs init chk))
+        (t
+         (let* ((have (fxor (at st 0) init)) (c (xav-nx-cond ins st))
+                (jump (or (eq op 'b) (eq op 'b-far)))
+                (tgt (cond ((or jump (eq op 'bl)) (nth 1 ins)) ((null c) nil) ((or (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far)) (nth 3 ins)) (t (nth 2 ins))))
+                (e (if chk (xav-nx-need-err ins tgt reqs (if (null c) have (fxor have (car c)))) "")))
+           (cond
+             ((not (equal e "")) (cons m (cat "@" (str i) ": " e)))
+             (jump (xav-nx-pass r1 j nil (xav-nx-join m (xav-lbl-key tgt) (at st 0)) reqs init chk))
+             ((not (null c))
+              (xav-nx-pass r1 j (vec (fxor (at st 0) (cdr c)) (at st 1) (at st 2)) (xav-nx-join m (xav-lbl-key tgt) (fxor (at st 0) (car c))) reqs init chk))
+             ((eq op 'br) (xav-nx-pass r1 j nil (xav-nx-join m "*" (at st 0)) reqs init chk))
+             ((or (eq op 'ret) (eq op 'brk)) (xav-nx-pass r1 j nil m reqs init chk))
+             (t (xav-nx-pass r1 j (xav-nx-step ins st) m reqs init chk)))))))))
+
+;; Guard error of a function with contract `own`, or "": passes repeat until no label changes, then one pass checks uses.
+(def- xav-nx-flow-err ((insts list) (own i64) (m map) (reqs map) (init i64)) -> str
+  (let* ((st (vec own (map) 0)) (r (xav-nx-pass insts 0 st m reqs init nil)))
+    (if (has (car r) "!") (xav-nx-flow-err insts own (del (car r) "!") reqs init) (cdr (xav-nx-pass insts 0 st (car r) reqs init t)))))
+
+;; First operand or placement error of `insts`, or "".
+(def- xav-nx-shape-err ((insts list) (i i64) (isr bool) (apple bool)) -> str
+  (if (not (pairp insts)) ""
+    (let ((c (xav-nx-canon (car insts))))
+      (cond
+        ((stringp c) (cat "@" (str i) ": " c " " (format-sexp (car insts))))
+        ((and (xav-nx-id-p (car insts)) (or isr apple)) (cat "@" (str i) ": CPU ID register read in " (if isr "an (attrs isr) function" "an Apple dump")))
+        (t (xav-nx-shape-err (cdr insts) (fx+ i 1) isr apple))))))
+
+;; Check and rewrite every function entry; returns `(cons fents err)`.
+(def- xav-nx-fents ((fents list) (reqs map) (init i64) (apple bool) (acc list)) -> (pair list str)
+  (if (not (pairp fents)) (cons (reverse acc) "")
+    (let ((fe (car fents)))
+      (if (not (and (pairp fe) (fx>= (xav-list-len fe) 5) (pairp (nth 4 fe)) (xav-list-all-p (lambda ((x any)) -> bool (and (pairp x) (symbolp (car x)))) (nth 4 fe))))
+        (xav-nx-fents (cdr fents) reqs init apple (cons fe acc))
+        (let* ((fn (str (nth 0 fe))) (is (nth 4 fe)) (se (xav-nx-shape-err is 0 (eq (nth 3 fe) 'isr) apple))
+               (e (if (equal se "") (xav-nx-flow-err is (get-or reqs fn 0) (map) reqs init) se)))
+          (if (equal e "") (xav-nx-fents (cdr fents) reqs init apple (cons (xav-v5-set4 fe (xav-nx-map xav-nx-norm is)) acc)) (cons nil (cat fn e))))))))
+
+;; `f` applied to each element of `xs`, in order.
+(def- xav-nx-map (f (xs list)) -> list (reverse (xav-list-fold (lambda ((acc list) x) -> list (cons (f x) acc)) nil xs)))
+
+;; True when a function of `fents` has a table instruction, SMMLA or, when `ids`, an ID register read.
+(def- xav-nx-uses-p ((fents any) (ids bool)) -> bool
+  (cond
+    ((not (pairp fents)) nil)
+    ((let ((fe (car fents)))
+       (and (pairp fe) (fx>= (xav-list-len fe) 5) (pairp (nth 4 fe))
+            (xav-list-any-p (lambda ((x any)) -> bool (and (pairp x) (or (case (car x) ((v-n2 v-n2a v-n3 v-n3a v-smmla-s4) t) (else nil)) (and ids (xav-nx-id-p x))))) (nth 4 fe)))) t)
+    (t (xav-nx-uses-p (cdr fents) ids))))
+
+;; Apply the rules to `a64-alien-s` dump root `form` for `target`; `obj` is the staged object or nil. Returns `#(form' err marks)`
+;; like `xav-v5-prelude`. A dump without contracts, table instructions or CPU checks keeps its own checks, but its object
+;; must still match. ID register reads are refused for an Apple target and, since `--arch` names no system, for a Mach-O object.
+(def- xav-nx-prelude ((form list) (target any) (rt-tbls any) (obj any)) -> vec
+  (let* ((sp (xav-v5-split form)) (core (car sp)) (fents (nth 4 core)) (fp (xav-rt-allow-fp-simd-p rt-tbls)) (exts (xav-rt-ext-leaves rt-tbls))
+         (rq (xav-v5-reqs (cdr sp) (xav-v5-names fents (if (mapp exts) (map-fold (lambda (m k _v) (put m k t)) (map) exts) (map))) '(8 16 24) (map)))
+         (oe (xav-nx-obj-err fents obj)))
+    (cond
+      ((not (equal (cdr rq) "")) (vec nil (cdr rq) nil))
+      ((not (equal oe "")) (vec nil oe nil))
+      ((and (null (cdr sp)) (not (xav-nx-uses-p fents fp))) (vec form "" nil))
+      ((not fp) (vec nil "NEON table instruction or CPU contract requires --allow-fp-simd" nil))
+      (t (let ((r (xav-nx-fents fents (car rq) (fxor (if (null (member 'a64-dotprod rt-tbls)) 0 8) (if (null (member 'a64-i8mm rt-tbls)) 0 16)) (or (and (stringp target) (fx>= (string-find target "apple" 0) 0)) (and (stringp obj) (fx>= (len obj) 64) (fx= (bytes-u32-at obj 0) 4277009103))) nil)))
+           (if (equal (cdr r) "") (vec (xav-v5-set4 core (car r)) "" (list 'a64-guarded)) (vec nil (cdr r) nil)))))))
+
+;; Apply the CPU-feature rules of the dump's own machine; every other root passes through unchanged. `obj` is the staged object
+;; or nil, which the x86-64 rules do not need. Returns what `xav-simd-prelude` does.
+(def xav-simd-any-prelude ((form any) (target any) (rt-tbls list) (strict bool) (obj any)) -> vec
+  (if (and (pairp form) (fx>= (xav-list-len form) 5) (equal (str (nth 1 form)) "a64-alien-s") (pairp (nth 4 form)))
+    (let ((v (xav-nx-prelude form target rt-tbls obj))) (if (equal (at v 1) "") v (vec nil (cat "[a64-alien-s MIR] " (at v 1)) nil)))
+    (xav-simd-prelude form target rt-tbls strict)))
+
+;;; ---- AIR-L operand types ----
+
+;; `(result (operands...) imm-lo imm-hi)` of table operation `k` of `v.neon`, or nil; `imm-lo` is nil without an immediate.
+(def xav-nx-air-sig ((k any)) -> any
+  (let ((b "vec:i8:16") (h "vec:i16:8") (w "vec:i32:4") (f "vec:f32:4"))
+    (cond
+      ((not (stringp k)) nil)
+      ((or (equal k "#sdot") (equal k "#udot")) (list w (list w b b) nil nil))
+      ((or (equal k "uzp1-i32") (equal k "uzp2-i32")) (list w (list w w) nil nil))
+      ((equal k "addp-i16") (list h (list h h) nil nil)) ((equal k "saddlp-i8->i16") (list h (list b) nil nil))
+      ((equal k "saddlp-i16->i32") (list w (list h) nil nil)) ((equal k "sadalp-i16->i32") (list w (list w h) nil nil))
+      ((or (equal k "u8x16-shl") (equal k "u8x16-shr")) (list b (list b) 0 7)) ((equal k "u8x16-shift") (list b (list b b) nil nil))
+      ((equal k "u8x16-sli") (list b (list b b) 0 7)) ((equal k "u32x4-sli") (list w (list w w) 0 31)) ((equal k "u8x16-usra") (list b (list b b) 1 8))
+      ((or (equal k "mla-i32") (equal k "mls-i32")) (list w (list w w w) nil nil)) ((equal k "mla-lane-i32") (list w (list w w w) 0 3))
+      ((or (equal k "smlal-lo-i16->i32") (equal k "smlal-hi-i16->i32")) (list w (list w h h) nil nil))
+      ((or (equal k "smlal-lane-lo-i16->i32") (equal k "smlal-lane-hi-i16->i32")) (list w (list w h h) 0 7))
+      ((or (equal k "mull-lane-lo-i16->i32") (equal k "mull-lane-hi-i16->i32")) (list w (list h h) 0 7))
+      ((equal k "ext-u8") (list b (list b b) 0 15)) ((equal k "fmul-lane-f32") (list f (list f f) 0 3))
+      ((equal k "shrn-u32->i16") (list h (list w) 1 16)) ((equal k "narrow-i32->i16") (list h (list w) nil nil))
+      ((equal k "narrow-i16->u8") (list b (list h) nil nil)) (t nil))))
+
+;; True when `args` have types `tys`, followed by an immediate in `[lo, hi]` when `lo` is not nil.
+(def xav-nx-air-args-ok-p (args (tys list) lo hi (val-ty xai-str-str-map)) -> bool
+  (cond
+    ((pairp tys) (and (pairp args) (equal (car tys) (xav-air-opnd-ty (car args) val-ty)) (xav-nx-air-args-ok-p (cdr args) (cdr tys) lo hi val-ty)))
+    ((null lo) (null args))
+    (t (and (pairp args) (null (cdr args)) (xav-air-int-imm-p (car args)) (>= (nth 1 (car args)) lo) (<= (nth 1 (car args)) hi)))))

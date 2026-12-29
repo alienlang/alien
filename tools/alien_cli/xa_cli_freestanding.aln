@@ -778,7 +778,7 @@
 
 ;; True when `as` is non-empty and holds only CPU contract attributes.
 (def- xac-fs-ext-attrs-p ((as any)) -> bool
-  (and (pairp as) (or (eq (car as) 'avx512) (eq (car as) 'avx512-vnni) (eq (car as) 'avx512-bf16))
+  (and (pairp as) (or (eq (car as) 'avx512) (eq (car as) 'avx512-vnni) (eq (car as) 'avx512-bf16) (eq (car as) 'a64-dotprod) (eq (car as) 'a64-i8mm))
        (or (null (cdr as)) (xac-fs-ext-attrs-p (cdr as)))))
 
 ;; Source form `f` without a trailing CPU contract such as `(attrs avx512-bf16)`; the compiler checks the contract.

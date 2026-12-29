@@ -429,6 +429,22 @@
       t
       (error "AArch64 packed far NV branch encoding failed"))))
 
+;; Words GNU as gives the table-driven NEON forms and the DotProd and I8MM instructions, with the first and last immediate
+;; and high registers where the form allows them.
+(def xa-be-a64-neon-tbl-enc-table ()
+  (xa-a64a-neon-table
+    (v-n2 (1 17 saddlp-h8 0 1310730785) (31 17 xtn-h4 0 241248831) (15 2 xtn-b8 0 237054031)
+          (31 14 shrn-h4 1 253724127) (31 17 shrn-h4 16 252741183))
+    (v-n2a (16 2 sli-b16 0 1862816848) (0 0 sli-b16 7 1863275520)
+           (15 31 sli-s4 0 1864390639) (31 31 sli-s4 31 1866422271))
+    (v-n3 (15 0 16 addp-h8 0 1316011023) (0 14 3 ushl-b16 0 1847805376) (1 2 30 uzp1-s4 0 1318983745) (0 31 30 uzp2-s4 0 1319001056)
+          (16 0 31 ext-b16 0 1847525392) (31 0 0 ext-b16 15 1845524511) (15 0 16 fmul-lane-s4 0 1334874127) (16 2 3 fmul-lane-s4 3 1336121424)
+          (31 17 0 smull-lane-s4 0 255894079) (0 31 3 smull-lane-s4 7 259238880) (31 31 3 smull2-lane-s4 0 1329832959) (15 0 3 smull2-lane-s4 7 1332979727))
+    (v-n3a (0 0 16 mls-s4 0 1857065984) (1 31 3 mla-lane-s4 0 1870857185) (16 14 15 mla-lane-s4 3 1873742288)
+           (15 2 31 smlal-s4 0 243236943) (1 14 30 smlal2-s4 0 1316913601) (16 2 3 smlal-lane-s4 0 256057424) (1 2 15 smlal-lane-s4 7 259991617)
+           (0 17 0 smlal2-lane-s4 0 1329603104) (1 0 15 smlal2-lane-s4 7 1333733377))
+    (v-smmla-s4 (25 0 31 1319085081)) (v-sdot-s4 (7 0 3 1317245959)) (v-udot-s4 (7 2 3 1854116935))))
+
 ;; Combined LLVM-sourced NEON encoding table for `xa-be-a64-inst-word` (arithmetic, FP, crypto, widening,
 ;; shifts, reductions, lane moves, byte splats, umin/umax/uabd).
 (def xa-be-a64-neon-enc-table ()
@@ -503,6 +519,10 @@
     (v-fmov-s4 0 256) (v-fmov-s4 32 0) (v-fmov-s4 0 -1) (v-fmov-d2 0 256) (v-fmov-d2 32 0)
     (v-fmov-d2 0 -1) (v-dup-elt d2 0 1 2) (v-dup-elt b16 0 1 16) (v-umov-b 0 1 16)
     (v-smov-s 0 1 4) (v-dup-d 0 1 2) (v-movi0 32) (ldr-rq 0 1 2 2) (v-dup-gpr x2 0 1) (v-mov 0 32)
+    (v-n2 0 1 shrn-h4 0) (v-n2 0 1 shrn-h4 17) (v-n2 0 1 scvtf-s4 0) (v-n2 0 1 saddlp-h8 1) (v-n2 0 1 sli-b16 0) (v-n2 0 32 saddlp-h8 0) (v-n2 0 1 saddlp-h8)
+    (v-n2a 0 1 sli-b16 8) (v-n2a 0 1 sli-s4 32) (v-n2a 0 1 sadalp-s4 0) (v-n2a 0 1 saddlp-h8 0) (v-n3 0 1 2 ext-b16 16) (v-n3 0 1 2 fmul-lane-s4 4)
+    (v-n3 0 1 16 smull-lane-s4 0) (v-n3 0 1 2 smull-lane-s4 8) (v-n3 0 1 2 mls-s4 0) (v-n3 0 1 2 nosuch 0) (v-n3a 0 1 16 smlal-lane-s4 0)
+    (v-n3a 0 1 2 mla-lane-s4 4) (v-n3a 0 1 2 addp-h8 0) (v-n3a 0 1 32 mls-s4 0) (v-smmla-s4 0 1 32)
     (v-umov-d 0 1 18014398509481984) (v-umov-b 0 1 144115188075855872) (v-dup-elt d2 0 1 1152921504606846975)))
 
 ;; Collect the table entries whose encoding differs from LLVM or which the checker rejects.
@@ -670,17 +690,30 @@
            (if fast-p (xa-be-a64-neon-lower-pats) (cons (list 'ldr-rq '_ '_ '_ 0) (cons (list 'str-rq '_ '_ '_ 0) (xa-be-a64-neon-lower-pats))))
            nil)))))
 
+;; Retarget cases `(producer suffix want)`: a table form writes the destination of the move after it when its own destination is dead.
+(def- xa-be-a64-neon-retarget-bad (cs bad)
+  (if (null cs) bad
+    (let ((got (xa-be-a64-peep-try-v-retarget (car (car cs)) (nth 1 (car cs)))))
+      (xa-be-a64-neon-retarget-bad (cdr cs) (if (equal got (nth 2 (car cs))) bad (cons (list (car cs) got) bad))))))
+(def- xa-be-a64-neon-retarget-cases ()
+  '(((v-n2 5 1 saddlp-h8 0) ((v-mov 0 5) (v-movi0 5) (ret)) (v-n2 0 1 saddlp-h8 0))
+    ((v-n2 5 5 shrn-h4 8) ((v-mov 0 5) (v-movi0 5) (ret)) (v-n2 0 5 shrn-h4 8))
+    ((v-n3 5 1 2 uzp1-s4 0) ((v-mov 0 5) (v-movi0 5) (ret)) (v-n3 0 1 2 uzp1-s4 0))
+    ((v-n2 5 1 saddlp-h8 0) ((v-mov 0 5) (v-mov 1 5) (v-movi0 5) (ret)) nil)
+    ((v-n2 5 1 saddlp-h8 0) ((v-mov 0 6) (v-movi0 5) (ret)) nil)
+    ((v-n2a 5 1 sli-b16 4) ((v-mov 0 5) (v-movi0 5) (ret)) nil)))
+
 ;; AArch64 NEON self-test: LLVM-checked encodings, checker rejections, and the NEON shapes of the v.* lowering under
 ;; both register allocators (i64x2 multiply stays emulated). Returns t or raises with the failures.
 (def xa-be-a64-neon-selftest ()
-  (let* ((enc-bad (xa-be-a64-neon-enc-loop (xa-be-a64-neon-enc-table) nil))
+  (let* ((enc-bad (xa-be-a64-neon-enc-loop (append (xa-be-a64-neon-tbl-enc-table) (xa-be-a64-neon-enc-table)) nil))
          (chk-bad (xa-be-a64-neon-bad-loop (xa-be-a64-neon-bad-forms) nil))
          (full-bad (xa-be-a64-neon-lower-check nil))
-         (fast-bad (xa-be-a64-neon-lower-check t)))
-    (if (and (null enc-bad) (null chk-bad) (null full-bad) (null fast-bad))
+         (fast-bad (xa-be-a64-neon-lower-check t)) (rt-bad (xa-be-a64-neon-retarget-bad (xa-be-a64-neon-retarget-cases) nil)))
+    (if (and (null enc-bad) (null chk-bad) (null full-bad) (null fast-bad) (null rt-bad))
       t
       (error (cat "a64 NEON selftest failed: "
-               (format-sexp (list 'enc enc-bad 'chk chk-bad 'full full-bad 'fast fast-bad)))))))
+               (format-sexp (list 'enc enc-bad 'chk chk-bad 'full full-bad 'fast fast-bad 'retarget rt-bad)))))))
 
 ;; Selftest helper: generate dense AIR switch arm text `(k (blk))` for keys lo..hi-1.
 (def xa-be-a64-jtbl-arms-text (k hi blk acc)

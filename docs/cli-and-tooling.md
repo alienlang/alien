@@ -1931,8 +1931,9 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--a64-dotprod` / `--no-a64-dotprod`:**
   - Emit ARMv8.2-A `+dotprod` `sdot` and `udot` (`--a64-dotprod`) or their baseline ARMv8.0-A NEON widening-multiply and pairwise-add sequences (`--no-a64-dotprod`) on AArch64.
   - The compiler rejects combining these flags.
+  - Neither flag affects a dot product behind `(cpu-has-a64-dotprod)` or in an `(attrs a64-dotprod)` leaf, which always uses the instruction ([guide](alien-s.md#aarch64-neon-dotprod-and-i8mm-operations)).
   - Disabled by default on every AArch64 target (including `aarch64-linux`, `aarch64-linux-android`, `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios`) so default builds stay portable across ARMv8.0-A and A10/A11/A12-class devices without `FEAT_DotProd`.
-- **`--a64-i8mm`:** Typed Alien-S on AArch64 only, with `--allow-fp-simd`. Emit ARMv8.6-A `SMMLA` for `v128-smmla-i8->i32`. Off by default, so the baseline form is used.
+- **`--a64-i8mm`:** Typed Alien-S on AArch64 only, with `--allow-fp-simd`. Emit ARMv8.6-A `SMMLA` for `v128-smmla-i8->i32` in every leaf. Off by default, so a leaf gets the baseline form unless it has a `(cpu-has-a64-i8mm)` check or an `(attrs a64-i8mm)` contract, which need no flag. It does not affect `sdot` and `udot`.
 - **`--wasm-relaxed-simd`:** Typed Alien-S on `wasm32-none` only, with `--allow-fp-simd`. Permit the relaxed int8 dot products and record the `relaxed-simd` target feature. Off by default.
 - **`--fp-contract=<fast\|off>`:** `off` (default) preserves separate multiply and add/subtract rounding; `fast` may fuse eligible single-use products. Explicit FMA builtins always fuse, XAO isolates `fast` cache keys, and JIT accepts `off` only.
 - **`--acr`:**

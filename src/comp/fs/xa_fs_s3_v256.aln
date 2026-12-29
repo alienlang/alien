@@ -261,7 +261,7 @@
   (let ((op (car x)))
     (case (if (symbolp op) op nil)
       (nil 0)
-      (attrs (fxor (if (xa-air-rt-in-list-p 'avx2-fma (cdr x)) 2 0) (if (fx> (xa-s3-v512-tail-bits (list x)) 0) 8 0)))
+      (attrs (fxor (if (xa-air-rt-in-list-p 'avx2-fma (cdr x)) 2 0) (if (fx> (fxand (xa-s3-v512-tail-bits (list x)) 7) 0) 8 0)))
       ((cpu-has-avx512 cpu-has-avx512-vnni cpu-has-avx512-bf16) (if (null (cdr x)) 8 0))
       ((cpu-has-avx2-fma cpu-probe-avx2-fma) (if (null (cdr x)) 2 0)) (cpu-features-init! 2)
       (else (cond ((or (xa-y-mem-info op) (and (xa-y-op-row op) (xa-y-pfx-p (symbol-to-string op) "v256-"))) 1)

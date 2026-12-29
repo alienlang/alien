@@ -2277,7 +2277,7 @@
         (xa-be-a64-bref-subst cname 0 (nth 2 targs)) next-bid air-fn ctx))))
 
 ;; Single-dispatch branch-fusion classifier checking `last-ins` and `br-cond-only-in-term-p` at most once per `br` block.
-;; Returns `(cons 'tbz|'tst|'bt|'shc|'shc-k|'zfcmp|'subsbr|'cselbr|'c2hsel m)`, `'fuse`, or `nil`.
+;; Returns `(cons 'tbz|'tst|'bt|'shc|'shc-k|'zfcmp|'subsbr|'cselbr|'c2hsel|'idchk m)`, `'fuse`, or `nil`.
 (def- xa-be-a64-match-br-fusion (insts ni term use-cnt-m air-fn ctx from-bjoin-p)
   (let ((targs (xa-air-term-args term)))
     (if (or (null targs) (not (eq (xa-air-v-op-tag (car targs)) 'var)))
@@ -2386,6 +2386,10 @@
                     (xa-be-a64-br-cond-only-in-term-p cname targs use-cnt-m air-fn (at ctx 7) from-bjoin-p))
              'fuse
              nil))
+          ;; An ID register check whose only reader is this branch tests the field itself, so its result never reaches a stack slot.
+          ((equal lop "l.cpu.has")
+           (let ((idf (xa-s3-neon-a64-id-field (str (xa-air-v-op-arg1 (car (xa-air-inst-args last-ins)))))))
+             (if (and (not (null idf)) (equal (xa-air-v-dst-name (car ldsts)) cname) (xa-be-a64-br-cond-only-in-term-p cname targs use-cnt-m air-fn (at ctx 7) from-bjoin-p)) (cons 'idchk idf) nil)))
           (t nil))))))
 
 ;; Emit all blocks in hot-before-cold order with sandbox loop-header fuel checks, handler entries, and branch fusion.
@@ -2421,7 +2425,7 @@
            (fk0 (if (pairp bfus) (car bfus) nil))
            (emit-n (cond ((eq fk0 'c2hsel) (fx- ni 4))
                          ((or (eq fk0 'bt) (eq fk0 'tbz3)) (fx- ni 3))
-                         ((or (eq fk0 'shc-k) (eq fk0 'zbr)) (fx- ni 1))
+                         ((or (eq fk0 'shc-k) (eq fk0 'zbr) (eq fk0 'idchk)) (fx- ni 1))
                          ((pairp bfus) (fx- ni 2))
                          ((eq bfus 'fuse) (fx- ni 1))
                          (t ni)))
@@ -2438,6 +2442,10 @@
                    (let ((fm (cdr bfus)))
                      (case fk0
                        ((tbz tbz3) (xa-be-a64-lower-tbz-br (nth 0 fm) (nth 1 fm) (nth 2 fm) bid term next-bid air-fn ctx st2))
+                       (idchk
+                        (let* ((targs (xa-air-term-args term)) (cname (xa-air-v-op-arg1 (car targs))))
+                          (xa-be-a64-emit-z-br "ne" 16 bid (xa-be-a64-bref-subst cname 1 (nth 1 targs)) (xa-be-a64-bref-subst cname 0 (nth 2 targs))
+                            next-bid air-fn ctx (xa-s3-neon-a64-emit-field fm 16 st2))))
                        (zbr
                         (let* ((targs (xa-air-term-args term)) (cname (xa-air-v-op-arg1 (car targs)))
                                (zg (xa-be-a64-op-gpr-reg (cdr fm) (at ctx 2) (at ctx 3) (at ctx 4)))
@@ -2705,6 +2713,7 @@
               (xa-be-a64-chk-reg31-p (nth 3 ins)) (xa-be-a64-chk-reg31-p (nth 4 ins)))
        errs
        (cons (cat "invalid NEON 3-reg operand at #" (str idx)) errs)))
+    ((v-n2 v-n2a v-n3 v-n3a) (if (xa-s3-neon-mir-ok-p ins) errs (cons (cat "invalid NEON table operand at #" (str idx)) errs)))
     ((v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-addp-s4 v-faddp-s4 v-sdot-s4 v-udot-s4 v-smmla-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b)
      (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-reg31-p (nth 2 ins))
               (xa-be-a64-chk-reg31-p (nth 3 ins)))

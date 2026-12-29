@@ -282,6 +282,21 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   left out the value 0 where nothing divides by it. Now every instance has to be in a reviewed list of 55 forms, a size
   limit has to be at least `2^30`, and only the divisor of `mul_ratio` may be assumed to be not zero. This holds for the
   actor runtime and app suites that go through these gates, not for every proof. None of them used any of these gaps.
+  999 and means 261, and a bridge that held for empty arrays only, because any positive size limit would do. Now every
+  instance has to be in a reviewed list of 55 forms, and a size limit has to be at least `2^30`. No proof on `main` used
+  either gap: the bound suites use exactly the listed forms, and both of their size limits are `2^30`.
+- **AArch64 I8MM and quantized NEON in Typed Alien-S:** leaves can check for I8MM themselves instead of building the whole module with
+  `--a64-i8mm`, and they get 26 more `v128` operations: pairwise sums, byte shifts, shift-and-insert, multiply-accumulate with
+  lanes, deinterleaving, and narrowing without saturation. Each is one instruction on AArch64, where kernels had to
+  leave the vector registers or go through table lookups before. `(cpu-has-a64-i8mm)` and `(cpu-has-a64-dotprod)` pick a
+  kernel at run time on Linux, Android and bare metal, `(attrs a64-i8mm)` and `(attrs a64-dotprod)` carry the proof across
+  calls and modules, also when `-O2` inlines the callee. `v128-smmla-i8->i32` is one `smmla` there, and dot products behind a
+  DotProd proof become `sdot` and `udot` without a flag. The compiler and
+  `alien-ir-verify` each reject an unproven instruction, and the verifier also decodes these instructions from the
+  object and compares them with the MIR. Values that the allocator recomputes for a branch go before its CPU check, and so
+  do the instructions that quiet `f32` NaNs, so the check stays next to the branch even in a kernel that also scales by
+  `f32` values. The backend stops if a later pass parts the two. Execution was checked under QEMU, not on hardware. See
+  [the guide](alien-s.md#aarch64-neon-dotprod-and-i8mm-operations).
 - **AVX-512 BF16 in Typed Alien-S:** x86-64 ELF leaves can convert `f32` vectors to BF16 pairs and run the BF16 dot
   product (`v512-cvtneps2bf16`, `v512-cvtne2ps2bf16` and `v512-dpbf16ps`), which is what a BF16 matrix multiply needs.
   `(cpu-has-avx512-bf16)` picks the kernel at run time from the same cached probe, and `(attrs avx512-bf16)` contracts

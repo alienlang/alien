@@ -2926,7 +2926,7 @@
 
 ;; True when AIR-L opcode `op` is in the strict positive opt-in `--allow-fp-simd` freestanding allowlist.
 (def- xa-fs-air-op-fp-p (op)
-  (or (xa-s3-v128-air-op-p op) (xa-s3-v256-air-op-p op) (xa-set-has op " v.neon v.cmpeq v.fma v.sdot v.f16.widen v.f16.narrow l.popcnt l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.fmin l.fmax l.fcmp l.cvt.f64.i64 l.cvt.i64.f64 l.cvt.f64.f32 l.cvt.f32.f64 l.bitcast v.div v.load v.store v.add v.sub v.mul v.min v.max v.umin v.umax v.uadd.sat v.usub.sat v.and v.or v.xor v.cmpgt v.select v.broadcast v.extract v.reduce ")))
+  (or (xa-s3-v128-air-op-p op) (xa-s3-v256-air-op-p op) (xa-set-has op " v.neon v.cmpeq v.fma v.sdot v.sar v.f16.widen v.f16.narrow l.popcnt l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.fmin l.fmax l.fcmp l.cvt.f64.i64 l.cvt.i64.f64 l.cvt.f64.f32 l.cvt.f32.f64 l.bitcast v.div v.load v.store v.add v.sub v.mul v.min v.max v.umin v.umax v.uadd.sat v.usub.sat v.and v.or v.xor v.cmpgt v.select v.broadcast v.extract v.reduce ")))
 
 ;; True when x86-64 MIR `ins` is in the `--allow-fp-simd` allowlist: SSE/SSE2/SSSE3, or a `v512` AVX-512 form that `xa-s3-v512-audit-mod` guarded.
 (def- xa-fs-x64-op-fp-ok-p (ins)
@@ -2941,7 +2941,7 @@
 (def- xa-fs-a64-op-fp-ext-p (op)
   (or (xa-s3-v128-a64-fp-op-p op)
       (case op
-        ((v-fmla v-fcvtl-h v-fcvtn-h v-fcvtn2-h v-sdot-s4 v-udot-s4 v-smmla-s4 v-sadalp-s4 v-uadalp-s4 v-ushr v-sshr v-shl v-addp-s4 v-saddlp-s4 v-uaddlp-s4 v-faddp-s4 v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16) t)
+        ((v-fmla v-mla v-usra v-n2a v-fcvtl-h v-fcvtn-h v-fcvtn2-h v-sdot-s4 v-udot-s4 v-n3a v-smmla-s4 v-sadalp-s4 v-uadalp-s4 v-ushr v-sshr v-shl v-addp-s4 v-saddlp-s4 v-uaddlp-s4 v-faddp-s4 v-n3 v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-n2) t)
         ((fmov-dx fmov-xd fmov-sx fmov-xs fmov-dd fmov-ss fmov-di fmov-si
           fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fcmp-d fcmp-d0 fcsel-d
           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcmp-s fcmp-s0 fcsel-s
@@ -2962,7 +2962,7 @@
   (let ((op (car ins)))
     (if (xa-s3-v128-a64-fp-op-p op) nil
       (case op
-        ((v-fmla v-fcvtl-h v-fcvtn-h v-fcvtn2-h v-sdot-s4 v-udot-s4 v-smmla-s4 v-sadalp-s4 v-uadalp-s4 v-ushr v-sshr v-shl v-addp-s4 v-saddlp-s4 v-uaddlp-s4 v-faddp-s4 v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16) nil)
+        ((v-fmla v-mla v-usra v-n2a v-fcvtl-h v-fcvtn-h v-fcvtn2-h v-sdot-s4 v-udot-s4 v-n3a v-smmla-s4 v-sadalp-s4 v-uadalp-s4 v-ushr v-sshr v-shl v-addp-s4 v-saddlp-s4 v-uaddlp-s4 v-faddp-s4 v-n3 v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-n2) nil)
         ((fmov-dd fmov-ss fmov-di fmov-si fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fcmp-d fcmp-d0 fcsel-d
           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcmp-s fcmp-s0 fcsel-s fcvt-ds fcvt-sd
           cnt-8b addv-8b v-add v-sub v-mul v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt

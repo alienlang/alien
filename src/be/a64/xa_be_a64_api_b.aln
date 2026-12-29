@@ -2257,6 +2257,13 @@
 ;; to xa-air-opt-lv-avx2-strip-fn on unsupported shapes) and the GC-root rule R1 legalization (xa-air-l-r1w-fn-ex 'a64).
 (def xa-be-a64-ra-remat-nhr-ipra (air-fn00 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m csp-on)
   (xa-be-a64-ra-remat-nhr-ipra-pgo air-fn00 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m csp-on nil))
+;; `out`, the rewritten `in`, or an error when an ID register check no longer ends its block right before the branch it proves.
+(def- xa-be-a64-idchk-kept (in out)
+  (let ((m (xa-be-a64-idchk-vars (xa-air-fn-blocks in) 0 (map))) (k (xa-be-a64-idchk-vars (xa-air-fn-blocks out) 0 (map))))
+    (map-fold (lambda (o v _t) (if (has k v) o (error (cat "A64 backend: CPU check " v " in " (xa-air-fn-name out) " was parted from its branch")))) out m)))
+(def- xa-be-a64-idchk-vars (bs (b i64) m)
+  (if (fx>= b (vec-len bs)) m
+    (let ((v (xa-be-a64-idchk-var (vec-ref bs b)))) (xa-be-a64-idchk-vars bs (fx+ b 1) (if v (put m v t) m)))))
 ;; `xa-be-a64-ra-remat-nhr-ipra` with explicit pre-legalization `fn-pgo` hints (zero `fn-lbl-map` smuggling).
 (def- xa-be-a64-ra-remat-nhr-ipra-pgo (air-fn00 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m csp-on fn-pgo)
   (let* ((on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
@@ -2350,7 +2357,7 @@
          (rm (xa-be-a64-ra-remat-nhr-ipra-pgo air-l-fn0b fast-ra-p check-p target (xa-air-flm-with-opt-size fn-lbl-map cmod)
                (xa-be-a64-nhr-resolve nhr air-l-fn0b cmod fast-ra-p) ipra-m (xa-be-a64-csp-mode-ok-p cmod fast-ra-p fn-lbl-map) fn-pgo))
          (on-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (nth 3 rm) nil))
-         (air-l-fn (nth 0 rm))
+         (air-l-fn (xa-be-a64-idchk-kept air-l-fn0 (nth 0 rm)))
          (mir-res (nth 1 rm))
          (mfn (nth 0 mir-res))
          (vmap (nth 1 mir-res))

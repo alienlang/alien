@@ -2021,10 +2021,10 @@
       v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-cmhi
       v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
       v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-sshr v-shl
-      v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-dup-gpr v-dup-elt v-dup-s v-dup-d
+      v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16 v-n2 v-dup-gpr v-dup-elt v-dup-s v-dup-d
       v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8
-      v-addp-s4 v-faddp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-udot-s4 v-smmla-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16
-      v-tbl1-16b v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sadalp-s4 v-uadalp-s4 v-sqxtun-b8 v-sqxtun2-b16 v-rev32
+      v-addp-s4 v-faddp-s4 v-n3 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-udot-s4 v-n3a v-smmla-s4 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16
+      v-tbl1-16b v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-n2a v-sadalp-s4 v-uadalp-s4 v-sqxtun-b8 v-sqxtun2-b16 v-rev32
       v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2
       v-sha256su0 v-sha256su1) t)
     (else nil)))
@@ -2836,16 +2836,16 @@
                           (if (null hp) p0 (xa-be-a64-fq-push-rev hp p0)))))))
 
 ;; Flush one block `pid`'s batched `(snz vnz pext)` materializations once:
-;; - if `pid` is NOT in `bid-set` (pure hoist target, e.g. loop preheader): append at end (after any calls in `pid`);
+;; - if `pid` is NOT in `bid-set` (e.g. loop preheader): append at end, after any calls but before an ID register check;
 ;; - if `pid` IS in `bid-set` and `(and has-dq (= pid 0))`: insert immediately AFTER `(car pis)` (`fq_snz_0`);
 ;; - otherwise: prepend at start of `pid` so `snz -> vnz -> pext` strictly dominate all uses in `pid`.
 (def- xa-be-a64-fq-flush-blk (bmap (blocks vec) (pid i64) ent bid-set has-dq)
   (let* ((extra (append (nth 0 ent) (append (nth 1 ent) (reverse (nth 2 ent)))))
          (pb (if (has bmap pid) (get bmap pid) (vec-ref blocks pid)))
-         (pis (reverse (xa-air-l-small-vec-push (xa-air-blk-insts pb) 0 (vec-len (xa-air-blk-insts pb)) nil)))
+         (rpis (xa-air-l-small-vec-push (xa-air-blk-insts pb) 0 (vec-len (xa-air-blk-insts pb)) nil)) (pis (reverse rpis))
          (out (cond
                 ((null extra) pis)
-                ((not (has bid-set pid)) (append pis extra))
+                ((not (has bid-set pid)) (if (xa-be-a64-idchk-var pb) (reverse (cons (car rpis) (xa-rev-prepend extra (cdr rpis)))) (append pis extra)))
                 ((and has-dq (fx= pid 0) (pairp pis)) (cons (car pis) (append extra (cdr pis))))
                 (t (append extra pis)))))
     (put bmap pid (xa-air-mk-blk (xa-air-blk-id pb) (xa-air-blk-name pb) (xa-air-blk-params pb)

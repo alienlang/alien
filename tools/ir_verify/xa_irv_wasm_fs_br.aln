@@ -964,7 +964,7 @@
 ;; True when AArch64 FP/NEON opcode `op` is in the strict positive ARMv8 baseline `--allow-fp-simd` allowlist.
 (def- xav-a64-fs-neon-ok-p (op) -> bool
   (case op
-    ((v-fmla v-fcvtl-h v-fcvtn-h v-fcvtn2-h v-addp-s4 v-saddlp-s4 v-uaddlp-s4 v-ushr v-sshr v-shl v-faddp-s4 v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16) t)
+    ((v-fmla v-mla v-usra v-fcvtl-h v-fcvtn-h v-fcvtn2-h v-addp-s4 v-saddlp-s4 v-uaddlp-s4 v-ushr v-sshr v-shl v-faddp-s4 v-faddp-s v-fmaxv-s v-fminv-s v-saddlv-s4 v-sxtl-h4 v-scvtf-s4 v-fcvtns-s4 v-sxtl2-h8 v-sxtl-b8 v-sxtl2-b16 v-uxtl-b8 v-uxtl2-b16) t)
     ((fmov-dx fmov-xd fmov-sx fmov-xs fmov-dd fmov-ss fmov-di fmov-si fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fcmp-d fcmp-d0 fcsel-d
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcmp-s fcmp-s0 fcsel-s fcvt-ds fcvt-sd scvtf-dx fcvtzs-xd
       ldr-d str-d ldur-d stur-d ldr-rd str-rd stp-d-off ldp-d-off ldr-s str-s ldur-s stur-s ldr-rs str-rs
@@ -1002,11 +1002,9 @@
         ((not (xav-a64-fp-op-p op)) (xav-a64-check-fs-fp-insts (cdr insts) fn-name (fx+ idx 1) allow-fp feats isr-p))
         (isr-p (cat fn-name "@" (str idx) ": forbidden FP/SIMD instruction in (attrs isr) function: " (str op)))
         ((not allow-fp) (cat fn-name "@" (str idx) ": forbidden FP/SIMD instruction in freestanding/Alien-S MIR without --allow-fp-simd: " (str op)))
-        ((and (eq op 'v-smmla-s4) (null (member 'a64-i8mm feats)))
-         (cat fn-name "@" (str idx) ": I8MM instruction requires --a64-i8mm: " (str op)))
         ((and (or (eq op 'v-sdot-s4) (eq op 'v-udot-s4)) (null (member 'a64-dotprod feats)))
          (cat fn-name "@" (str idx) ": DotProd instruction requires --a64-dotprod: " (str op)))
-        ((not (or (eq op 'v-sdot-s4) (eq op 'v-udot-s4) (eq op 'v-smmla-s4) (xav-a64-fs-neon-ok-p op))) (cat fn-name "@" (str idx) ": disallowed non-baseline FP/SIMD instruction under --allow-fp-simd: " (str op)))
+        ((not (or (eq op 'v-sdot-s4) (eq op 'v-udot-s4) (xav-a64-fs-neon-ok-p op))) (cat fn-name "@" (str idx) ": disallowed non-baseline FP/SIMD instruction under --allow-fp-simd: " (str op)))
         (t (xav-a64-check-fs-fp-insts (cdr insts) fn-name (fx+ idx 1) allow-fp feats isr-p))))))
 
 ;; True when any aligned 8-byte frame word `< 0` overlapped by `[o, hi)` is `'undef` in A-CSP frame map `fm`.

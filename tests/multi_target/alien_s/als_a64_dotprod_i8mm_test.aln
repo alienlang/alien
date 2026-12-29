@@ -1,0 +1,791 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/alien_s/als_a64_dotprod_i8mm_test.aln -- Typed Alien-S AArch64 DotProd, I8MM and NEON table operations
+;;; end to end:
+;;;   1. Every operation equals a scalar reference written here, at -O1, -O2 and -Os, over random and extreme lanes and each
+;;;      immediate class. A second leaf per operation keeps 36 vectors live, which spills operands and reaches v16..v31, and
+;;;      a third accumulates twice into a constant, where a lost read of the destination would drop the first result.
+;;;      The baseline object also runs on a Cortex-A53, which has neither extension. Every object passes `alien-ir-verify`.
+;;;   2. `(cpu-has-a64-dotprod)` and `(cpu-has-a64-i8mm)` agree with three CPU models, and a dispatcher returns the same
+;;;      matrix product through SMMLA, SDOT and baseline code.
+;;;   3. The compiler refuses unproven or cross-proven instructions, bad immediates, `(attrs isr)`, and other targets.
+;;;   4. `alien-ir-verify` refuses single-property mutations of real MIR and of the object that belongs to it.
+;;;   5. Contracts cross modules, images and Mach-O. Exact words from GNU as live in the encoder and verifier self-tests.
+;;;   6. The compiler and `alien-ir-verify` agree on every guard flow: a check kept across a loop head, a call or a spill, or
+;;;      read twice, proves nothing to either, and direct checks prove the code behind them even in a frame with far slots, when
+;;;      the allocator recomputes values for an edge of their branch, or when `f32` operands of later code are quieted ahead of it.
+;;;   7. `--a64-i8mm`, contracts and checks work alone and together, the flag says nothing about DotProd, and code without any of
+;;;      them has no SMMLA, whatever its variables are called and on every target. `-O2` refuses an unguarded call of a contract
+;;;      helper that it would inline, and keeps each instruction behind its check when it hoists the bounds checks of a loop. A
+;;;      helper with unproven SMMLA is refused with one message at each level, even behind the check of its caller.
+;;;   8. The portable integer lanes equal the same reference on x86-64 and in Wasm, with and without spilled operands.
+;;; Execution prints `[SKIP]` without the emulator, assembler, linker or host that a target needs.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Report check `lbl`, stopping the suite when `ok` is false.
+(def- chk ((lbl str) (ok bool) (why str)) -> bool !io
+  (if ok (progn (print (cat "  [PASS] " lbl)) t) (progn (print (cat "  [FAIL] " lbl ": " why)) (error (cat "als_a64_dotprod_i8mm_test: " lbl)))))
+
+;; Run `argv` and return `(rc . output)`.
+(def- run ((argv (list str))) -> (pair i64 str) !exec
+  (let ((r (sys-exec argv ""))) (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Tool under `build/`, or the override in environment variable `var`.
+(def- tool ((var str) (nm str)) -> str !exec (sh/getenv-or var (cat "build/" nm)))
+
+;; Compile `src` as `nm` with the extra flags `fl`; `--verify-ir` checks the MIR and the object unless `fl` starts with "raw".
+(def- als ((d str) (nm str) (src str) (target str) (fl (list str))) -> (pair i64 str) (!fs !exec)
+  (let ((f (cat d "/" nm ".als")) (raw (and (pairp fl) (equal (car fl) "raw"))))
+    (write-file f src)
+    (run (append (list (tool "ALIEN_CLI_BIN" "alien") "--alien-s" "--file" f "--target" target)
+           (append (if raw (cdr fl) fl) (if raw nil (list "--verify-ir" "--ir-verify-bin" (tool "ALIEN_IR_VERIFY_BIN" "alien-ir-verify"))))))))
+
+;;; ---- Operations and their scalar reference ----
+
+;; `(operator operands immediates contract)`: "" for a baseline operation.
+(def- ops () -> list
+  (let ((n nil) (lane (list 0 1 2 3)) (lh (list 0 1 2 3 4 5 6 7)))
+    (list
+      (list "v128-addp-i32" 2 n "") (list "v128-addp-i16" 2 n "") (list "v128-saddlp-i8->i16" 1 n "") (list "v128-saddlp-i16->i32" 1 n "")
+      (list "v128-sadalp-i16->i32" 2 n "") (list "v128-i32x4->f32x4" 1 n "")
+      (list "v128-i32x4-add" 2 n "") (list "v128-i32x4-sub" 2 n "") (list "v128-i8x16-sub" 2 n "")
+      (list "v128-i32x4-shl" 1 (list 0 1 16 31) "") (list "v128-u32x4-shr" 1 (list 0 1 16 31) "") (list "v128-i32x4-sar" 1 (list 0 1 16 31) "")
+      (list "v128-u8x16-shl" 1 (list 0 1 4 7) "") (list "v128-u8x16-shr" 1 (list 0 1 4 7) "") (list "v128-u8x16-shift" 2 n "")
+      (list "v128-u8x16-sli" 2 (list 0 4 7) "") (list "v128-u32x4-sli" 2 (list 0 16 31) "") (list "v128-u8x16-usra" 2 (list 1 4 8) "")
+      (list "v128-mla-i32" 3 n "") (list "v128-mls-i32" 3 n "") (list "v128-mla-lane-i32" 3 lane "")
+      (list "v128-smlal-lo-i16->i32" 3 n "") (list "v128-smlal-hi-i16->i32" 3 n "")
+      (list "v128-smlal-lane-lo-i16->i32" 3 lh "") (list "v128-smlal-lane-hi-i16->i32" 3 lh "")
+      (list "v128-mull-lane-lo-i16->i32" 2 lh "") (list "v128-mull-lane-hi-i16->i32" 2 lh "")
+      (list "v128-uzp1-i32" 2 n "") (list "v128-uzp2-i32" 2 n "") (list "v128-ext-u8" 2 (list 0 1 4 8 15) "") (list "v128-fmul-lane-f32" 2 lane "")
+      (list "v128-shrn-u32->i16" 1 (list 1 8 16) "") (list "v128-narrow-i32->i16" 1 n "") (list "v128-narrow-i16->u8" 1 n "")
+      (list "v128-sdot-i8->i32" 3 n "") (list "v128-udot-u8->i32" 3 n "") (list "v128-smmla-i8->i32" 3 n "")
+      (list "v128-sdot-i8->i32" 3 n "a64-dotprod") (list "v128-udot-u8->i32" 3 n "a64-dotprod") (list "v128-smmla-i8->i32" 3 n "a64-i8mm"))))
+
+;; Lane `i` of 16-byte string `v`: unsigned byte, halfword and word, and the signed value of an unsigned `b`-bit number.
+(def- u8 ((v str) (i i64)) -> i64 (at v i))
+(def- u16 ((v str) (i i64)) -> i64 (+ (at v (* i 2)) (* 256 (at v (+ (* i 2) 1)))))
+(def- u32 ((v str) (i i64)) -> i64 (+ (u16 v (* i 2)) (* 65536 (u16 v (+ (* i 2) 1)))))
+(def- sx ((x i64) (b i64)) -> i64 (if (>= x (fxshl 1 (- b 1))) (- x (fxshl 1 b)) x))
+(def- i8 ((v str) (i i64)) -> i64 (sx (u8 v i) 8))
+(def- i16 ((v str) (i i64)) -> i64 (sx (u16 v i) 16))
+
+;; Little-endian `n`-byte encoding of `x` modulo 2^(8n), and the concatenation of `n`-byte lanes `i..16/n-1` of `f`.
+(def- le ((x i64) (n i64)) -> str (if (= n 0) "" (cat (bytes-byte (fxand x 255)) (le (fxshr x 8) (- n 1)))))
+(def- lanes ((f (fn (i64) i64)) (n i64) (i i64)) -> str (if (>= (* i n) 16) "" (cat (le (funcall f i) n) (lanes f n (+ i 1)))))
+
+;; `a * b` modulo 2^32 for unsigned words, without a wide product.
+(def- mul32 ((a i64) (b i64)) -> i64
+  (fxand (+ (* (fxand a 65535) b) (* 65536 (fxand (* (fxshr a 16) (fxand b 65535)) 65535))) 4294967295))
+
+;; Sum of `n` products of bytes `a[i..]` and `b[j..]` read by `g`.
+(def- dot ((g (fn (str i64) i64)) (a str) (i i64) (b str) (j i64) (n i64)) -> i64
+  (if (= n 0) 0 (+ (* (funcall g a i) (funcall g b j)) (dot g a (+ i 1) b (+ j 1) (- n 1)))))
+
+;; `x` shifted left by signed byte count `c`, zero-filling in both directions.
+(def- shift8 ((x i64) (c i64)) -> i64 (cond ((or (> c 7) (< c -7)) 0) ((>= c 0) (fxand (fxshl x c) 255)) (t (fxshr x (- 0 c)))))
+
+;; Pairwise, narrowing, permuting and floating-point results of `op` over operands `x`, `y`, `z` and immediate `k`, or nil.
+(def- expect-a ((op str) (x str) (y str) (k i64)) -> (? str)
+  (let ((xy (cat x y)))
+    (cond
+      ((equal op "v128-addp-i32") (lanes (lambda ((i i64)) -> i64 (+ (u32 xy (* i 2)) (u32 xy (+ (* i 2) 1)))) 4 0))
+      ((equal op "v128-addp-i16") (lanes (lambda ((i i64)) -> i64 (+ (u16 xy (* i 2)) (u16 xy (+ (* i 2) 1)))) 2 0))
+      ((equal op "v128-saddlp-i8->i16") (lanes (lambda ((i i64)) -> i64 (+ (i8 x (* i 2)) (i8 x (+ (* i 2) 1)))) 2 0))
+      ((equal op "v128-saddlp-i16->i32") (lanes (lambda ((i i64)) -> i64 (+ (i16 x (* i 2)) (i16 x (+ (* i 2) 1)))) 4 0))
+      ((equal op "v128-sadalp-i16->i32") (lanes (lambda ((i i64)) -> i64 (+ (u32 x i) (+ (i16 y (* i 2)) (i16 y (+ (* i 2) 1))))) 4 0))
+      ((equal op "v128-i32x4->f32x4") (lanes (lambda ((i i64)) -> i64 (f64->f32-bits (f64 (sx (u32 x i) 32)))) 4 0))
+      ((equal op "v128-uzp1-i32") (lanes (lambda ((i i64)) -> i64 (u32 xy (* i 2))) 4 0))
+      ((equal op "v128-uzp2-i32") (lanes (lambda ((i i64)) -> i64 (u32 xy (+ (* i 2) 1))) 4 0))
+      ((equal op "v128-ext-u8") (sub xy k (+ k 16)))
+      ((equal op "v128-fmul-lane-f32") (lanes (lambda ((i i64)) -> i64 (f64->f32-bits (* (f32-bits->f64 (u32 x i)) (f32-bits->f64 (u32 y k))))) 4 0))
+      ((equal op "v128-shrn-u32->i16") (lanes (lambda ((i i64)) -> i64 (if (< i 4) (fxshr (u32 x i) k) 0)) 2 0))
+      ((equal op "v128-narrow-i32->i16") (lanes (lambda ((i i64)) -> i64 (if (< i 4) (u32 x i) 0)) 2 0))
+      ((equal op "v128-narrow-i16->u8") (lanes (lambda ((i i64)) -> i64 (if (< i 8) (u16 x i) 0)) 1 0))
+      (t nil))))
+
+;; Lane arithmetic and shifts of `op`, or nil.
+(def- expect-b ((op str) (x str) (y str) (z str) (k i64)) -> (? str)
+  (cond
+    ((equal op "v128-i32x4-add") (lanes (lambda ((i i64)) -> i64 (+ (u32 x i) (u32 y i))) 4 0))
+    ((equal op "v128-i32x4-sub") (lanes (lambda ((i i64)) -> i64 (- (u32 x i) (u32 y i))) 4 0))
+    ((equal op "v128-i8x16-sub") (lanes (lambda ((i i64)) -> i64 (- (u8 x i) (u8 y i))) 1 0))
+    ((equal op "v128-i32x4-shl") (lanes (lambda ((i i64)) -> i64 (mul32 (u32 x i) (fxshl 1 k))) 4 0))
+    ((equal op "v128-u32x4-shr") (lanes (lambda ((i i64)) -> i64 (fxshr (u32 x i) k)) 4 0))
+    ((equal op "v128-i32x4-sar") (lanes (lambda ((i i64)) -> i64 (fxshr (sx (u32 x i) 32) k)) 4 0))
+    ((equal op "v128-u8x16-shl") (lanes (lambda ((i i64)) -> i64 (fxshl (u8 x i) k)) 1 0))
+    ((equal op "v128-u8x16-shr") (lanes (lambda ((i i64)) -> i64 (fxshr (u8 x i) k)) 1 0))
+    ((equal op "v128-u8x16-shift") (lanes (lambda ((i i64)) -> i64 (shift8 (u8 x i) (i8 y i))) 1 0))
+    ((equal op "v128-u8x16-sli") (lanes (lambda ((i i64)) -> i64 (+ (mod (u8 x i) (fxshl 1 k)) (fxshl (u8 y i) k))) 1 0))
+    ((equal op "v128-u32x4-sli") (lanes (lambda ((i i64)) -> i64 (+ (mod (u32 x i) (fxshl 1 k)) (mul32 (u32 y i) (fxshl 1 k)))) 4 0))
+    ((equal op "v128-u8x16-usra") (lanes (lambda ((i i64)) -> i64 (+ (u8 x i) (fxshr (u8 y i) k))) 1 0))
+    ((equal op "v128-mla-i32") (lanes (lambda ((i i64)) -> i64 (+ (u32 x i) (mul32 (u32 y i) (u32 z i)))) 4 0))
+    ((equal op "v128-mls-i32") (lanes (lambda ((i i64)) -> i64 (- (u32 x i) (mul32 (u32 y i) (u32 z i)))) 4 0))
+    ((equal op "v128-mla-lane-i32") (lanes (lambda ((i i64)) -> i64 (+ (u32 x i) (mul32 (u32 y i) (u32 z k)))) 4 0))
+    (t nil)))
+
+;; Widening products of `op`, whose scalar model accumulates into `x`, or nil.
+(def- expect-c ((op str) (x str) (y str) (z str) (k i64)) -> (? str)
+  (let ((hi (if (s/contains op "-hi-") 4 0)))
+    (cond
+      ((s/contains op "v128-smlal-lane") (lanes (lambda ((i i64)) -> i64 (+ (u32 x i) (* (i16 y (+ hi i)) (i16 z k)))) 4 0))
+      ((s/contains op "v128-smlal") (lanes (lambda ((i i64)) -> i64 (+ (u32 x i) (* (i16 y (+ hi i)) (i16 z (+ hi i))))) 4 0))
+      ((s/contains op "v128-mull-lane") (lanes (lambda ((i i64)) -> i64 (* (i16 x (+ hi i)) (i16 y k))) 4 0))
+      ((equal op "v128-sdot-i8->i32") (lanes (lambda ((i i64)) -> i64 (+ (u32 x i) (dot i8 y (* i 4) z (* i 4) 4))) 4 0))
+      ((equal op "v128-udot-u8->i32") (lanes (lambda ((i i64)) -> i64 (+ (u32 x i) (dot u8 y (* i 4) z (* i 4) 4))) 4 0))
+      ((equal op "v128-smmla-i8->i32") (lanes (lambda ((i i64)) -> i64 (+ (u32 x i) (dot i8 y (* 8 (fxshr i 1)) z (* 8 (fxand i 1)) 8))) 4 0))
+      (t nil))))
+
+;; Reference result of `op`.
+(def- expect ((op str) (x str) (y str) (z str) (k i64)) -> str
+  (let* ((a (expect-a op x y k)) (b (if (null a) (expect-b op x y z k) a)) (c (if (null b) (expect-c op x y z k) b)))
+    (if (null c) (error (cat "no reference for " op)) (str c))))
+
+;; True when `got` equals `want`; an `f32` product also matches when both lanes are NaN, whose payload the CPU picks.
+(def- same-p ((op str) (got str) (want str)) -> bool
+  (or (equal got want)
+      (and (equal op "v128-fmul-lane-f32") (same-f32-p got want 0))))
+(def- same-f32-p ((a str) (b str) (i i64)) -> bool
+  (or (= i 4)
+      (and (let ((x (u32 a i)) (y (u32 b i)) (nan (lambda ((v i64)) -> bool (> (fxand v 2147483647) 2139095040)))) (or (= x y) (and (funcall nan x) (funcall nan y))))
+           (same-f32-p a b (+ i 1)))))
+
+;;; ---- Generated leaves ----
+
+;; The `i`-th source vector of a leaf, and `sep`-joined text of `f` over `i..n-1`.
+(def- each ((f (fn (i64) str)) (i i64) (n i64)) -> str (if (>= i n) "" (cat (funcall f i) (each f (+ i 1) n))))
+
+;; Operation `op` over the first `n` of `vs`, with immediate text `k`.
+(def- apply-op ((op str) (n i64) (vs (list str)) (k str)) -> str
+  (cat "(" op (each (lambda ((i i64)) -> str (cat " " (nth i vs))) 0 n) k ")"))
+
+;; Leaves `NAME`, `NAMEp` and `NAMEc` for one operation and immediate. The first loads its operands and stores the result.
+;; The second keeps all 36 vectors of the input live across the operation and folds each of them into the result. The third
+;; applies the operation to a constant and then, with its other operands swapped, to that result.
+(def- leaf-pair ((nm str) (op str) (n i64) (k str) (con str)) -> str
+  (let ((at1 (if (equal con "") "" (cat " (attrs " con ")"))) (sig " ((o (ptr u8 mut)) (p (ptr u8))) -> i64"))
+    (cat
+      "(def " nm sig at1 "\n  (put-v128! o 0 " (apply-op op n (list "(load-v128 p 0)" "(load-v128 p 272)" "(load-v128 p 560)") k) ")\n  (return 0))\n"
+      "(def " nm "p" sig at1 "\n  (let* (" (each (lambda ((i i64)) -> str (cat "(x" (str i) " u8x16 (load-v128 p " (str (* i 16)) "))\n    ")) 0 36)
+      "(r v128 " (apply-op op n (list "x0" "x17" "x35") k) ") (q u8x16 x0))\n    (put-v128! o 0 r) (set! q (v128-u8x16-xor (load-v128 o 0) x0))\n"
+      (each (lambda ((i i64)) -> str (cat "    (set! q (v128-u8x16-xor q x" (str i) "))\n")) 1 36)
+      "    (put-v128! o 0 q))\n  (return 0))\n"
+      "(def " nm "c" sig at1 "\n  (let* ((y u8x16 (load-v128 p 272)) (z u8x16 (load-v128 p 560)) (k i32x4 (v128-splat-i32 16909060)))\n"
+      "    (put-v128! o 0 " (apply-op op n (list (apply-op op n (list "k" "y" "z") k) "z" "y") k) "))\n  (return 0))\n")))
+
+;; `(leaf op immediate)` rows, and their source, for the operations of `os` whose contract is empty exactly when `base`.
+(def- cases ((os list) (base bool) (j i64)) -> list
+  (if (null os) nil
+    (let* ((o (car os)) (ks (if (null (nth 2 o)) (list -1) (nth 2 o))))
+      (append (if (equal base (equal (nth 3 o) "")) (map-cases o ks (cat "t" (str j) "_")) nil) (cases (cdr os) base (+ j 1))))))
+(def- map-cases (o ks (nm str)) -> list
+  (if (null ks) nil (cons (list (cat nm (str (len ks))) o (car ks)) (map-cases o (cdr ks) nm))))
+(def- cases-src (cs) -> str
+  (if (null cs) ""
+    (let* ((c (car cs)) (o (nth 1 c)) (k (nth 2 c)))
+      (cat (leaf-pair (nth 0 c) (nth 0 o) (nth 1 o) (if (< k 0) "" (cat " " (str k))) (nth 3 o)) (cases-src (cdr cs))))))
+
+;; Row sums as SMMLA defines them, through SDOT and through baseline NEON, and the dispatcher over all of them.
+(def- src-dispatch () -> str
+  (cat
+    "(def mm ((o (ptr u8 mut)) (p (ptr u8))) -> i64 (attrs a64-i8mm)\n"
+    "  (put-v128! o 0 (v128-smmla-i8->i32 (load-v128 p 0) (load-v128 p 272) (load-v128 p 560)))\n  (return 1))\n"
+    "(def mmdot ((o (ptr u8 mut)) (p (ptr u8))) -> i64\n"
+    "  (let* ((a u8x16 (load-v128 p 272)) (b u8x16 (load-v128 p 560)) (z i32x4 (v128-splat-i32 0)) (r i64 0)\n"
+    "         (s i32x4 (v128-splat-i32 0)) (u i32x4 (v128-splat-i32 0)))\n"
+    "    (if (cpu-has-a64-dotprod)\n"
+    "      (progn (set! s (v128-sdot-i8->i32 z a b)) (set! u (v128-sdot-i8->i32 z a (v128-ext-u8 b b 8))) (set! r 2))\n"
+    "      (progn (set! s (v128-sdot-i8->i32 z a b)) (set! u (v128-sdot-i8->i32 z a (v128-ext-u8 b b 8))) (set! r 3)))\n"
+    "    (put-v128! o 0 (v128-i32x4-add (load-v128 p 0) (v128-shuffle-f32 (v128-addp-i32 s u) (v128-addp-i32 s u) 120)))\n"
+    "    (return r)))\n"
+    "(def disp ((o (ptr u8 mut)) (p (ptr u8))) -> i64\n"
+    "  (if (cpu-has-a64-i8mm) (return (call-leaf mm o p)))\n  (return (call-leaf mmdot o p)))\n"
+    "(def has ((o (ptr u8 mut)) (p (ptr u8))) -> i64\n"
+    "  (let ((r i64 (call-leaf disp o p)))\n    (put-v128! o 0 (v128-splat-i32 0)) (put! o 8 r)\n"
+    "    (put! o 0 (+ (if (cpu-has-a64-dotprod) 8 0) (if (cpu-has-a64-i8mm) 16 0))))\n  (return 0))\n"))
+
+;;; ---- Execution ----
+
+;; Deterministic input: `n` blocks of 576 bytes. Every fourth block repeats an extreme byte, where the products and the
+;; pairwise sums reach their bounds; the rest is pseudo-random.
+(def- inputs ((n i64)) -> str (bytes-concat (input-bytes 0 (* n 576) 12345 nil)))
+(def- input-bytes ((i i64) (n i64) (x i64) (acc (list str))) -> (list str)
+  (if (= i n) (reverse acc)
+    (let* ((blk (/ i 576)) (y (mod (+ (* x 1103515245) 12345) 2147483648))
+           (b (if (= (mod blk 4) 3) (nth (mod (+ (/ blk 4) (/ i 272)) 4) (list 128 127 255 0)) (mod (/ y 65536) 256))))
+      (input-bytes (+ i 1) n y (cons (bytes-byte b) acc)))))
+
+;; Entry shim: call each leaf of table `names` on every block, collect 16 result bytes per call and write them to stdout.
+(def- shim ((names (list str)) (in str) (n i64)) -> str
+  (cat ".text\n.globl _start\n_start:\nldr x19,=tbl\nldr x20,=out\n1: ldr x21,[x19],#8\ncbz x21,3f\nldr x22,=in\nmov x23,#" (str n)
+       "\n2: mov x0,x20\nmov x1,x22\nblr x21\nadd x20,x20,#16\nadd x22,x22,#576\nsubs x23,x23,#1\nb.ne 2b\nb 1b\n"
+       "3: ldr x24,=out\n4: subs x2,x20,x24\nb.eq 5f\nmov x1,x24\nmov x0,#1\nmov x8,#64\nsvc #0\ncmp x0,#0\nb.le 6f\nadd x24,x24,x0\nb 4b\n"
+       "5: mov x0,#0\nmov x8,#93\nsvc #0\n6: mov x0,#1\nmov x8,#93\nsvc #0\n.ltorg\n"
+       ".section .rodata\n.balign 16\nin: .incbin \"" in "\"\n.data\n.balign 8\ntbl:\n"
+       (bytes-concat (names-quads names)) ".quad 0\n.bss\n.balign 16\nout: .skip " (str (* 16 (* n (len names)))) "\n"))
+(def- names-quads ((xs (list str))) -> (list str) (if (null xs) nil (cons (cat ".quad " (car xs) "\n") (names-quads (cdr xs)))))
+
+;; `(assemble-argv link-argv)` prefixes of an available AArch64 toolchain, or nil.
+(def- a64-tools () -> any (!fs-ro !exec)
+  (let ((as (sh/which "aarch64-linux-gnu-as")) (ld (sh/which "aarch64-linux-gnu-ld")) (cl (sh/which "clang")) (ll (sh/which "ld.lld")))
+    (cond ((and (stringp as) (stringp ld)) (list (list (str as)) (list (str ld))))
+          ((and (stringp cl) (stringp ll)) (list (list (str cl) "--target=aarch64-linux-gnu" "-c") (list (str ll)))) (t nil))))
+
+;; Link leaves `names` of object `obj` into `exe` over `n` blocks of `in`.
+(def- link-exe ((d str) (tc list) (obj str) (exe str) (names (list str)) (in str) (n i64)) -> bool (!fs !io !exec)
+  (let* ((_w (write-file (cat exe ".s") (shim names in n)))
+         (a (run (append (nth 0 tc) (list (cat exe ".s") "-o" (cat exe ".s.o"))))) (l (if (= (car a) 0) (run (append (nth 1 tc) (list "-static" (cat exe ".s.o") obj "-o" exe))) a)))
+    (chk (cat "links " (sub exe (len d) (len exe))) (= (car l) 0) (cdr l))))
+
+;; Bytewise exclusive or of the 36 vectors of input block `blk` with 16-byte `r`.
+(def- fold36 ((r str) (blk str)) -> str
+  (lanes (lambda ((i i64)) -> i64 (fold36-byte (at r i) blk i 0)) 1 0))
+(def- fold36-byte ((x i64) (blk str) (i i64) (j i64)) -> i64 (if (= j 36) x (fold36-byte (fxxor x (at blk (+ i (* j 16)))) blk i (+ j 1))))
+
+;; Reference of leaf variant `v` (0 plain, 1 pressure, 2 chained) of `op` over input block `blk`. The pressure leaf's result is
+;; compared after its fold is undone.
+(def- expect-v ((op str) (v i64) (blk str) (k i64)) -> str
+  (let ((y (sub blk 272 288)) (z (sub blk 560 576)))
+    (if (< v 2) (expect op (sub blk 0 16) y z k)
+      (expect op (expect op (lanes (lambda ((_i i64)) -> i64 16909060) 4 0) y z k) z y k))))
+
+;; First mismatch of `out` against the reference for the cases `cs` over input `in`, or "". `pos` is the read position, and
+;; each case has the leaf variants `v` = 0, 1 and 2.
+(def- diff ((cs list) (v i64) (b i64) (n i64) (in str) (out str) (pos i64)) -> str
+  (cond
+    ((null cs) (if (= pos (len out)) "" (cat "output has " (str (len out)) " bytes, expected " (str pos))))
+    ((= b n) (if (= v 2) (diff (cdr cs) 0 0 n in out pos) (diff cs (+ v 1) 0 n in out pos)))
+    ((> (+ pos 16) (len out)) "output is short")
+    (t
+     (let* ((c (car cs)) (op (nth 0 (nth 1 c))) (k (nth 2 c)) (blk (sub in (* b 576) (* (+ b 1) 576)))
+            (r (expect-v op v blk k)) (got (sub out pos (+ pos 16))) (g (if (= v 1) (fold36 got blk) got)))
+       (if (same-p op g r) (diff cs v (+ b 1) n in out (+ pos 16))
+         (cat op " immediate " (str k) (nth v (list "" " under pressure" " chained")) " block " (str b) ": got " (hex g) ", expected " (hex r)))))))
+
+;; Hexadecimal text of `v`.
+(def- hex ((v str)) -> str
+  (each (lambda ((i i64)) -> str (let ((h "0123456789abcdef") (b (at v i))) (cat (sub h (/ b 16) (+ (/ b 16) 1)) (sub h (mod b 16) (+ (mod b 16) 1))))) 0 (len v)))
+
+;; Leaf names of `cs`, each followed by its pressure and chained variants.
+(def- case-names ((cs list)) -> (list str)
+  (if (null cs) nil (let ((nm (nth 0 (car cs)))) (cons nm (cons (cat nm "p") (cons (cat nm "c") (case-names (cdr cs))))))))
+
+;; Compile the leaves of `cs` at `opt` with verification, then run them on `cpus` against the reference.
+(def- run-ops ((d str) (tc any) (qemu any) (tag str) (cs list) (cpus (list str)) (in str) (n i64) (opt str)) -> i64 (!fs !io !exec)
+  (let* ((nm (cat tag opt)) (obj (cat d "/" nm ".o")) (r (als d nm (cases-src cs) "aarch64-linux" (list "--allow-fp-simd" opt "--out-obj" obj))))
+    (chk (cat tag " " opt " compiles and alien-ir-verify accepts it (" (str (* 3 (len cs))) " leaves)") (= (car r) 0) (cdr r))
+    (if (or (null tc) (null qemu)) 1
+      (progn (link-exe d tc obj (cat d "/" nm ".exe") (case-names cs) (cat d "/in.bin") n) (run-cpus d (str qemu) nm cs cpus in n) 0))))
+(def- run-cpus ((d str) (qemu str) (nm str) (cs list) (cpus (list str)) (in str) (n i64)) -> bool (!io !exec)
+  (if (null cpus) t
+    (let* ((r (sys-exec (list qemu "-cpu" (car cpus) (cat d "/" nm ".exe")) "")) (e (if (= (at r 0) 0) (diff cs 0 0 n in (at r 1) 0) (cat "exit " (str (at r 0)) " " (at r 2)))))
+      (chk (cat nm " equals the scalar reference on " (car cpus)) (equal e "") e) (run-cpus d qemu nm cs (cdr cpus) in n))))
+
+;; The checks and the dispatcher on CPU models `ms` = `((model features path) ...)`.
+(def- run-dispatch ((d str) (qemu str) (ms list) (in str) (n i64)) -> bool (!io !exec)
+  (if (null ms) t
+    (let* ((m (car ms)) (r (sys-exec (list qemu "-cpu" (nth 0 m) (cat d "/disp.exe")) "")) (out (at r 1))
+           (mm (list (list "disp" (list "v128-smmla-i8->i32" 3 nil "") -1))))
+      (chk (cat (nth 0 m) " reports feature bits " (str (nth 1 m)) " and takes path " (str (nth 2 m)))
+           (and (= (at r 0) 0) (= (len out) (* 32 n)) (= (u32 (sub out (* 16 n) (+ (* 16 n) 16)) 0) (nth 1 m)) (= (u32 (sub out (* 16 n) (+ (* 16 n) 16)) 2) (nth 2 m)))
+           (cat (str (at r 0)) " " (at r 2)))
+      (let ((e (diff-plain mm n in (sub out 0 (* 16 n)))))
+        (chk (cat (nth 0 m) " dispatch returns the matrix product") (equal e "") e))
+      (run-dispatch d qemu (cdr ms) in n))))
+(def- diff-plain ((cs list) (n i64) (in str) (out str)) -> str (diff-plain-go (nth 0 (nth 1 (car cs))) 0 n in out))
+(def- diff-plain-go ((op str) (b i64) (n i64) (in str) (out str)) -> str
+  (if (= b n) ""
+    (let ((blk (sub in (* b 576) (* (+ b 1) 576))) (got (sub out (* b 16) (* (+ b 1) 16))))
+      (if (equal got (expect op (sub blk 0 16) (sub blk 272 288) (sub blk 560 576) -1)) (diff-plain-go op (+ b 1) n in out) (cat "block " (str b) ": got " (hex got))))))
+
+;;; ---- Portable integer lanes on x86-64 and Wasm ----
+
+;; The operations of `os` that x86-64 and Wasm also have. SMMLA without its contract is one of them.
+(def- portable ((os list)) -> list
+  (if (null os) nil
+    (let ((nm (nth 0 (car os))) (r (portable (cdr os))))
+      (cond ((s/contains " v128-addp-i32 v128-i32x4->f32x4 v128-i32x4-add v128-i32x4-sub v128-i8x16-sub v128-i32x4-shl v128-u32x4-shr v128-i32x4-sar " (cat " " nm " ")) (cons (car os) r))
+            ((equal nm "v128-smmla-i8->i32") (cons (list nm 3 nil "") r)) (t r)))))
+
+;; x86-64 form of `shim`.
+(def- shim-x64 ((names (list str)) (in str) (n i64)) -> str
+  (cat ".text\n.globl _start\n_start:\nlea tbl(%rip),%rbx\nlea out(%rip),%r12\n1: mov (%rbx),%r13\nadd $8,%rbx\ntest %r13,%r13\nje 3f\nlea in(%rip),%r14\nmov $" (str n)
+       ",%ebp\n2: mov %r12,%rdi\nmov %r14,%rsi\ncall *%r13\nadd $16,%r12\nadd $576,%r14\ndec %ebp\njne 2b\njmp 1b\n"
+       "3: lea out(%rip),%r14\n4: mov %r12,%rdx\nsub %r14,%rdx\nje 5f\nmov %r14,%rsi\nmov $1,%edi\nmov $1,%eax\nsyscall\ntest %rax,%rax\njle 6f\nadd %rax,%r14\njmp 4b\n"
+       "5: xor %edi,%edi\nmov $60,%eax\nsyscall\n6: mov $1,%edi\nmov $60,%eax\nsyscall\n"
+       ".section .rodata\n.balign 16\nin: .incbin \"" in "\"\n.data\n.balign 8\ntbl:\n" (bytes-concat (names-quads names))
+       ".quad 0\n.bss\n.balign 16\nout: .skip " (str (* 16 (* n (len names)))) "\n.section .note.GNU-stack,\"\",@progbits\n"))
+
+;; Node driver of a linked Wasm module: the same calls in the same order, with the results on stdout.
+(def- wasm-js ((names (list str)) (n i64)) -> str
+  (cat "const fs=require('node:fs'),e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2]))).exports;\n"
+       "const o=(e.__heap_base.value+15)&~15,p=o+16,d=fs.readFileSync(process.argv[3]);e.memory.grow(1);const out=[];\n"
+       "for(const f of [" (each (lambda ((i i64)) -> str (cat (if (= i 0) "" ",") "'" (nth i names) "'")) 0 (len names)) "])for(let b=0;b<" (str n) ";b++){\n"
+       "new Uint8Array(e.memory.buffer).set(d.subarray(b*576,b*576+576),p);if(e[f](o,p)!==0n)throw Error(f);out.push(Buffer.from(e.memory.buffer.slice(o,o+16)));}\n"
+       "fs.writeSync(1,Buffer.concat(out));\n"))
+
+;; Fail unless `r`, the `sys-exec` result of `tag`, printed the reference results of `cs`.
+(def- same-out ((tag str) r (cs list) (in str) (n i64)) -> bool !io
+  (let ((e (if (= (at r 0) 0) (diff cs 0 0 n in (at r 1) 0) (cat "exit " (str (at r 0)) " " (at r 2))))) (chk (cat tag " equals the scalar reference") (equal e "") e)))
+
+;; Compile, verify and run the portable operations for `target` at each level of `opts`. Returns the number of skipped runs.
+(def- run-portable ((d str) (target str) (cs list) (in str) (n i64) (opts (list str))) -> i64 (!fs !io !exec)
+  (if (null opts) 0
+    (let* ((x64 (equal target "x86-64-linux")) (tag (cat target (car opts))) (obj (cat d "/" tag ".o")) (exe (cat d "/" tag ".exe")) (names (case-names cs))
+           (c (als d tag (cases-src cs) target (list "--allow-fp-simd" (car opts) "--out-obj" obj)))
+           (tl (sh/which (if x64 "cc" "wasm-ld"))) (node (sh/which "node"))
+           (live (and (stringp tl) (if x64 (equal (s/trim (cdr (run (list "uname" "-m")))) "x86_64") (stringp node)))))
+      (chk (cat tag " compiles and alien-ir-verify accepts it (" (str (len names)) " leaves)") (= (car c) 0) (cdr c))
+      (if (not live) (print (cat "  [SKIP] " tag " execution: host, linker or node not found"))
+        (let ((l (if x64 (progn (write-file (cat exe ".s") (shim-x64 names (cat d "/in.bin") n)) (run (list (str tl) "-nostdlib" "-static" "-no-pie" (cat exe ".s") obj "-o" exe)))
+                   (progn (write-file (cat exe ".cjs") (wasm-js names n)) (run (append (list (str tl) "--no-entry" "--export=__heap_base" "--export-memory" "-o" exe obj) (map-exports names)))))))
+          (chk (cat tag " links") (= (car l) 0) (cdr l))
+          (same-out tag (sys-exec (if x64 (list exe) (list (str node) (cat exe ".cjs") exe (cat d "/in.bin"))) "") cs in n)))
+      (+ (if live 0 1) (run-portable d target cs in n (cdr opts))))))
+(def- map-exports ((xs (list str))) -> (list str) (if (null xs) nil (cons (cat "--export=" (car xs)) (map-exports (cdr xs)))))
+
+;;; ---- Guard flows ----
+
+;; `(name loops proven statements [leaf])` flows of a leaf that applies `S` (a guarded operation that accumulates into `c`) once, or `n`
+;; times when `loops`. `C` is the check, `G` its value as an `i64`, `E` the code without the feature, and `P` a use of the 64
+;; scalars that the leaf keeps live; `leaf` is another leaf, `k`, that the statements call. Every kept result must be refused by both tools and every direct check accepted by both.
+(def- flows () -> list
+  (list
+    (list "loop" t nil "(let ((h i64 G)) (while (< i n) (if (!= h 0) S E) (set! i (+ i 1))))")
+    (list "call" nil nil "(let* ((h i64 G) (w i64 (call-leaf ext n))) (if (!= h 0) S E) (set! r (+ r (+ w h))))")
+    (list "callloop" t nil "(let ((h i64 G)) (while (< i n) (set! r (call-leaf ext r)) (if (!= h 0) S E) (set! i (+ i 1))))")
+    (list "spill" nil nil "(let ((h i64 G)) P (if (!= h 0) S E) P (set! r (+ r h)))")
+    (list "reread" nil nil "(let ((h i64 G)) (if (!= h 0) S E) P (set! r (+ r h)))")
+    (list "store" nil nil "(let ((h i64 G)) (put! o 0 h) (if (!= h 0) S E))")
+    (list "direct" nil t "P (if C S E) P")
+    (list "both" nil t "(if (and (> n 0) C) S E)")
+    (list "inside" t t "(while (< i n) (if C S E) (set! i (+ i 1)))")
+    (list "outside" t t "(if C (while (< i n) S (set! i (+ i 1))) (while (< i n) E (set! i (+ i 1))))")
+    (list "guardcall" nil t "(set! r (call-leaf ext n)) (if C (progn (set! r (call-leaf ext r)) S) E)")
+    (list "edge" nil t (edge-flow))
+    (list "f32entry" nil t "(progn (set! r (call-leaf k o p n 2.0 3.0)) (set! c (v128-i32x4-add (load-v128 o 0) (v128-splat-i32 0))))" (f32-entry-leaf))
+    (list "f32loop" t t (f32-loop-flow))))
+
+;; Text that declares `n` scalars derived from `n`, a loop step that mixes each with its neighbor, and their fold into `r`. Uses
+;; inside a loop make the allocator keep the scalars in registers, so a value that crosses anything else gets a stack slot.
+(def- chain-vars ((n i64)) -> str
+  (each (lambda ((i i64)) -> str (cat "(x" (str i) " i64 (+ (* " (if (= i 0) "n" (cat "x" (str (- i 1)))) " 3) n)) ")) 0 n))
+(def- chain-step ((n i64)) -> str
+  (each (lambda ((i i64)) -> str (cat " (set! x" (str i) " (+ (* x" (str i) " 3) x" (str (mod (+ i 1) n)) "))")) 0 n))
+(def- chain-fold ((n i64)) -> str (each (lambda ((i i64)) -> str (cat " (set! r (+ (* r 3) x" (str i) "))")) 0 n))
+
+;; Leaf `k` with a check in its entry block, 32 live scalars and two `f32` parameters whose product comes later. AArch64 code
+;; quiets the NaNs of such an operand once, in the entry block, and that must not part the check from its branch. A wrong
+;; product clears the result.
+(def- f32-entry-leaf () -> str
+  (cat "(def k ((o (ptr u8 mut)) (p (ptr u8)) (n i64) (s f32) (z f32)) -> i64\n  (let* (" (chain-vars 32) "(c i32x4 (v128-splat-i32 0)) (i i64 0) (r i64 0))\n"
+       "    (if C (let* ((a u8x16 (load-v128 p 272)) (b u8x16 (load-v128 p 560))) S) (let* ((a u8x16 (load-v128 p 272)) (b u8x16 (load-v128 p 560))) E))\n"
+       "    (while (< i 4)" (chain-step 32) " (set! i (+ i 1)))" (chain-fold 32) "\n"
+       "    (set! c (v128-i32x4-add c (load-v128 p 0)))\n    (if (!= (f32->i64 (f32+ (f32* s z) (i64->f32 n))) (+ n 6)) (set! c (v128-splat-i32 0)))\n"
+       "    (put-v128! o 0 c)\n    (return r)))\n"))
+
+;; Flow whose check leads straight into a loop with 28 live scalars and an `f32x4` sum of converted vectors, which are quieted
+;; with a constant from the block of the check. An integer sum of the same lanes must agree with it, or `c` is cleared.
+(def- f32-loop-flow () -> str
+  (let ((body (cat " (set! w (v128-u32x4-shr (load-v128 p (* i 16)) 20)) (set! ws (v128-i32x4-add ws w)) (set! fs (v128-f32x4-add fs (v128-i32x4->f32x4 w)))"
+                   (chain-step 28) " (set! i (+ i 1)))")))
+    (cat "(let* (" (chain-vars 28) "(w i32x4 (v128-splat-i32 0)) (ws i32x4 (v128-splat-i32 0)) (fs f32x4 (v128-splat-f32 0.0)))\n    (if C (while (< i n) S" body " (while (< i n) E" body ")" (chain-fold 28)
+         " (if (!= (f32->i64 (v128-f32x4-hsum fs)) (f32->i64 (v128-f32x4-hsum (v128-i32x4->f32x4 ws)))) (set! c (v128-splat-i32 0))))")))
+
+;; Flow whose one-armed check also sets 12 sums `n + 8` to `n + 96` that live across a call, while 34 more scalars take up the
+;; registers. The allocator recomputes the sums for the edge that skips the arm, and a recomputation between the check and
+;; its branch would lose the proof. The total of the sums tells which way the branch went; any other total clears `c`.
+(def- edge-flow () -> str
+  (let ((ks (lambda ((f (fn (i64) str))) -> str (each f 0 12))) (ys (lambda ((f (fn (i64) str))) -> str (each f 0 34))))
+    (cat "(let* (" (funcall ks (lambda ((i i64)) -> str (cat "(k" (str i) " i64 (+ n " (str (* 8 (+ i 1))) ")) "))) "(w i64 (call-leaf ext n)) (s i64 0)"
+         (funcall ys (lambda ((i i64)) -> str (cat " (y" (str i) " i64 (at p " (str (+ 100 (* i 4))) "))")))
+         ") (if C (progn S" (funcall ks (lambda ((i i64)) -> str (cat " (set! k" (str i) " (+ w " (str i) "))"))) "))"
+         (funcall ys (lambda ((i i64)) -> str (cat " (set! r (+ (* r 3) y" (str i) "))"))) (funcall ks (lambda ((i i64)) -> str (cat " (set! s (+ s k" (str i) "))")))
+         " (if (= s (+ (* n 12) 624)) E (if (!= s (+ (* w 12) 66)) (set! c (v128-splat-i32 0)))))")))
+
+;; Replace every one-letter word `k` of `txt` by its text in `kv` = `(k text ...)`.
+(def- subst ((txt str) (kv (list str))) -> str
+  (if (null kv) txt (subst (s/replace-all (s/replace-all txt (cat " " (car kv) " ") (cat " " (nth 1 kv) " ")) (cat " " (car kv) ")") (cat " " (nth 1 kv) ")")) (cdr (cdr kv)))))
+
+;; Source of flow `body` and its other leaf `k` for operation `op` under check `ck`. SMMLA has no code for other processors.
+;; The scalars push some of the leaf's stack slots out of the reach of a load's own offset; `nx` is their number.
+(def- flow-src ((body str) (k str) (op str) (ck str) (nx i64)) -> str
+  (let* ((s1 (cat "(set! c (" op " c a b))")) (use (chain-fold nx))
+         (kv (list "G" "(if C 1 0)" "C" (cat "(" ck ")") "E" (if (s/contains op "smmla") "(set! r (+ r 2))" (cat "(progn " s1 " (set! r (+ r 2)))"))
+                   "S" (cat "(progn " s1 " (set! r (+ r 1)))") "P" (cat "(progn" use ")"))))
+    (cat (subst k kv) "(def ext ((x i64)) -> i64 (return (+ (* x 3) (shr x 7))))\n(def f ((o (ptr u8 mut)) (p (ptr u8))) -> i64\n  (let* ("
+         (each (lambda ((i i64)) -> str (cat "(x" (str i) " i64 (at p " (str (+ 32 (* i 5))) "))\n    ")) 0 nx)
+         "(a u8x16 (load-v128 p 272)) (b u8x16 (load-v128 p 560)) (c i32x4 (v128-i32x4-add (load-v128 p 0) (v128-splat-i32 0))) (i i64 0) (r i64 0) (n i64 (+ (bit-and (at p 40) 3) 1)))\n    "
+         (subst (cat " " body " ") kv)
+         use "\n    (put-v128! o 0 c)\n    (return r)))\n")))
+
+;; `op` applied `n` times to accumulator `x`.
+(def- iterate ((op str) (x str) (y str) (z str) (n i64)) -> str (if (= n 0) x (iterate op (expect op x y z -1) y z (- n 1))))
+
+;; First block of `in` where the 16-byte results `out` differ from the reference of a flow, or "". `op` never ran when `off`.
+(def- flow-diff ((op str) (loops bool) (off bool) (b i64) (n i64) (in str) (out str)) -> str
+  (if (= b n) (if (= (len out) (* 16 n)) "" "bad output length")
+    (let* ((blk (sub in (* b 576) (* (+ b 1) 576))) (want (iterate op (sub blk 0 16) (sub blk 272 288) (sub blk 560 576) (cond (off 0) (loops (+ (fxand (at blk 40) 3) 1)) (t 1)))))
+      (if (and (>= (len out) (* 16 (+ b 1))) (equal (sub out (* 16 b) (* 16 (+ b 1))) want)) (flow-diff op loops off (+ b 1) n in out) (cat "block " (str b) ", expected " (hex want))))))
+
+;; Run flow executable `exe` on each model of `cpus`. Without I8MM a flow of SMMLA leaves the accumulator alone.
+(def- flow-run ((d str) (qemu str) (exe str) (tag str) (op str) (loops bool) (cpus (list str)) (in str) (n i64)) -> bool (!io !exec)
+  (if (null cpus) t
+    (let* ((r (sys-exec (list qemu "-cpu" (car cpus) exe) "")) (off (and (s/contains op "smmla") (equal (car cpus) "cortex-a53")))
+           (e (if (= (at r 0) 0) (flow-diff op loops off 0 n in (at r 1)) (cat "exit " (str (at r 0)) " " (at r 2)))))
+      (chk (cat tag " is right on " (car cpus)) (equal e "") e) (flow-run d qemu exe tag op loops (cdr cpus) in n))))
+
+;; Compile each flow of `fs` with `--verify-ir`. A proven one must have the instruction, an unproven dot product must verify
+;; without it, and the compiler itself must refuse an unproven SMMLA. Run what compiled.
+(def- run-flows ((d str) (tc any) (qemu any) (fs list) (o list) (opt str) (in str) (n i64)) -> bool (!fs !io !exec)
+  (if (null fs) t
+    (let* ((f (car fs)) (nm (nth 0 f)) (ok (nth 2 f)) (op (nth 0 o)) (mm (s/contains op "smmla")) (tag (cat op " " opt " " nm)) (obj (cat d "/flow.o")) (mir (cat d "/flow.mir"))
+           (r (als d "flow" (flow-src (nth 3 f) (if (null (nth 4 f)) "" (nth 4 f)) op (nth 1 o) (if (s/contains " edge f32entry f32loop " (cat " " nm " ")) 0 64)) "aarch64-linux" (list "--allow-fp-simd" opt "--out-obj" obj "--emit-mir" mir))))
+      (if (and mm (not ok))
+        (chk (cat tag ": the compiler refuses the saved check") (and (not (= (car r) 0)) (s/contains (cdr r) "no CPU check proves it on every path")) (cdr r))
+        (progn
+          (chk (cat tag ": compiler and verifier agree") (= (car r) 0) (cdr r))
+          (chk (cat tag (if ok " has the instruction" " keeps the baseline sequence")) (equal ok (s/contains (read-file mir) (nth 2 o))) "wrong selection")
+          (if (or (null tc) (null qemu)) t
+            (progn (link-exe d tc obj (cat d "/flow.exe") (list "f") (cat d "/in.bin") n)
+                   (flow-run d (str qemu) (cat d "/flow.exe") tag op (nth 1 f) (if mm (list "cortex-a53" "max") (list "cortex-a53" "cortex-a76" "max")) in n)))))
+      (run-flows d tc qemu (cdr fs) o opt in n))))
+(def- each-flow ((d str) (tc any) (qemu any) (os list) (opts (list str)) (in str) (n i64)) -> bool (!fs !io !exec)
+  (cond ((null opts) t) ((null os) (each-flow d tc qemu (flow-ops) (cdr opts) in n))
+        (t (progn (run-flows d tc qemu (flows) (car os) (car opts) in n) (each-flow d tc qemu (cdr os) opts in n)))))
+
+;; `(operator check mnemonic)` rows for the flows.
+(def- flow-ops () -> list
+  (list (list "v128-smmla-i8->i32" "cpu-has-a64-i8mm" "(v-smmla-s4 ") (list "v128-sdot-i8->i32" "cpu-has-a64-dotprod" "(v-sdot-s4 ") (list "v128-udot-u8->i32" "cpu-has-a64-dotprod" "(v-udot-s4 ")))
+
+;;; ---- Refusals ----
+
+;; A leaf `f` over vectors `a`, `b`, `c` with attributes `at1`: statements `b1`, then return 0.
+(def- leaf ((at1 str) (b1 str)) -> str
+  (cat "(def f ((o (ptr u8 mut)) (p (ptr u8)) (n i64)) -> i64 " at1 "\n  (let* ((a u8x16 (load-v128 p 0)) (b u8x16 (load-v128 p 16)) (c v128 (load-v128 p 32)))\n    " b1 ")\n  (return 0))\n"))
+
+;; `(label source flags target diagnostic)` cases that must not compile.
+(def- refusals () -> list
+  (let* ((fp (list "--allow-fp-simd")) (lx "aarch64-linux") (mm "(put-v128! o 0 (v128-smmla-i8->i32 c a b))") (no "no CPU check proves it on every path")
+         (imm (lambda ((e str)) -> str (leaf "" (cat "(put-v128! o 0 " e ")")))) (ap "aarch64-apple-darwin")
+         (caller (lambda ((g str)) -> str (cat (leaf "(attrs a64-i8mm)" mm) "(def g ((o (ptr u8 mut)) (p (ptr u8))) -> i64 " g " (return 0))\n"))))
+    (list
+      (list "SMMLA under the DotProd check, beside an I8MM check" (leaf "" (cat "(if (cpu-has-a64-i8mm) (put! o 0 1)) (if (cpu-has-a64-dotprod) " mm ")")) fp lx "FEAT_I8MM")
+      (list "SMMLA on the else side under --a64-dotprod" (leaf "" (cat "(if (cpu-has-a64-i8mm) (put! o 0 1) " mm ")")) (list "--allow-fp-simd" "--a64-dotprod") lx "FEAT_I8MM")
+      (list "SMMLA on the else side" (leaf "" (cat "(if (cpu-has-a64-i8mm) (put! o 0 1) " mm ")")) fp lx no)
+      (list "SMMLA after the guarded block" (leaf "" (cat "(if (cpu-has-a64-i8mm) (put! o 0 1)) " mm)) fp lx no)
+      (list "unguarded contract call" (funcall caller "(return (call-leaf f o p 0))") fp lx no)
+      (list "contract call under the other check" (funcall caller "(if (cpu-has-a64-dotprod) (return (call-leaf f o p 0)))") fp lx "contract call")
+      (list "lane 4 of a word vector" (funcall imm "(v128-mla-lane-i32 c c c 4)") fp lx "0..3")
+      (list "lane 8 of a halfword vector" (funcall imm "(v128-smlal-lane-lo-i16->i32 c a b 8)") fp lx "0..7")
+      (list "byte shift by 8" (funcall imm "(v128-u8x16-shl a 8)") fp lx "0..7")
+      (list "accumulating shift by 0" (funcall imm "(v128-u8x16-usra a b 0)") fp lx "1..8")
+      (list "narrowing shift by 17" (funcall imm "(v128-shrn-u32->i16 c 17)") fp lx "1..16")
+      (list "extract at byte 16" (funcall imm "(v128-ext-u8 a b 16)") fp lx "0..15")
+      (list "negative shift" (funcall imm "(v128-i32x4-shl c -1)") fp lx "0..31")
+      (list "runtime immediate" (funcall imm "(v128-u8x16-shl a n)") fp lx "constant integer")
+      (list "missing immediate" (funcall imm "(v128-ext-u8 a b)") fp lx "wrong arity")
+      (list "extra operand" (funcall imm "(v128-addp-i32 c c c)") fp lx "wrong arity")
+      (list "scalar operand" (funcall imm "(v128-addp-i32 c n)") fp lx "bad v128 op")
+      (list "check with an operand" "(def f () -> i64 (return (if (cpu-has-a64-i8mm 1) 1 0)))\n" fp lx "wrong arity")
+      (list "internal key" (funcall imm "(v128-#sdot c a b)") fp lx "Alien-S")
+      (list "operation without --allow-fp-simd" (leaf "" "(put-v128! o 0 (v128-addp-i32 c c))") nil lx "--allow-fp-simd")
+      (list "check without --allow-fp-simd" "(def f () -> i64 (return (if (cpu-has-a64-i8mm) 1 0)))\n" nil lx "--allow-fp-simd")
+      (list "contract without --allow-fp-simd" "(def f ((x i64)) -> i64 (attrs a64-i8mm) (return x))\n" nil lx "requires --allow-fp-simd")
+      (list "check in an ISR" "(def f () -> i64 (attrs isr) (return (if (cpu-has-a64-i8mm) 1 0)))\n" fp "aarch64-none" "isr")
+      (list "ISR with a contract" "(def f ((x i64)) -> i64 (attrs isr a64-i8mm) (return x))\n" fp "aarch64-none" "cannot be combined with an isr")
+      (list "check on Apple" (leaf "" (cat "(if (cpu-has-a64-i8mm) " mm ")")) fp ap "requires an AArch64 ELF target")
+      (list "check on x86-64" "(def f () -> i64 (return (if (cpu-has-a64-i8mm) 1 0)))\n" fp "x86-64-linux" "requires an AArch64 ELF target")
+      (list "contract on x86-64" "(def f ((x i64)) -> i64 (attrs a64-i8mm) (return x))\n" fp "x86-64-linux" "requires an AArch64 target")
+      (list "contract on Wasm" "(def f ((x i64)) -> i64 (attrs a64-dotprod) (return x))\n" fp "wasm32-none" "requires an AArch64 target")
+      (list "mixed contracts" "(def f ((x i64)) -> i64 (attrs avx512 a64-i8mm) (return x))\n" fp lx "cannot be combined")
+      (list "AArch64 operation on x86-64" (leaf "" "(put-v128! o 0 (v128-addp-i16 c c))") fp "x86-64-linux" "requires an AArch64 target")
+      (list "AArch64 operation on Wasm" (leaf "" "(put-v128! o 0 (v128-uzp1-i32 c c))") fp "wasm32-none" "requires an AArch64 target"))))
+
+;; Run every refusal case.
+(def- run-refusals ((d str) (cs list)) -> bool (!io !fs !exec)
+  (if (null cs) t
+    (let* ((c (car cs)) (r (als d "bad" (nth 1 c) (nth 3 c) (append (list "raw" "-O2" "--out-obj" (cat d "/bad.o")) (nth 2 c)))))
+      (chk (cat "refused: " (nth 0 c)) (and (not (= (car r) 0)) (s/contains (cdr r) (nth 4 c))) (cdr r)) (run-refusals d (cdr cs)))))
+
+;;; ---- Verifier mutations ----
+
+;; `alien-ir-verify` on dump `mir`, with object `obj` unless it is "".
+(def- irv ((mir str) (obj str) (target str) (fl (list str))) -> (pair i64 str) !exec
+  (run (append (list (tool "ALIEN_IR_VERIFY_BIN" "alien-ir-verify") "--target" target "--strict-unpriv" "--allow-fp-simd" "--air-file" mir)
+         (append (if (equal obj "") nil (list "--obj-file" obj)) fl))))
+
+;; `txt` with its first `old` replaced by `new`.
+(def- patch ((txt str) (old str) (new str)) -> str
+  (let ((i (string-find txt old 0))) (if (< i 0) (error (cat "mutation target missing: " old)) (cat (sub txt 0 i) new (sub txt (+ i (len old)) (len txt))))))
+
+;; `(label old new diagnostic)` replacements in the MIR of `src-dispatch`.
+(def- mutations () -> list
+  (let ((gi "FEAT_I8MM disallowed without a CPU guard") (gd "FEAT_DotProd disallowed without a CPU guard"))
+    (list
+      (list "missing contract" "(\"mm\" 16)" "" gi)
+      (list "DotProd contract" "(\"mm\" 16)" "(\"mm\" 8)" gi)
+      (list "x86-64 contract" "(\"mm\" 16)" "(\"mm\" 1)" "malformed cpu-req row")
+      (list "contract of an unknown leaf" "(\"mm\" 16)" "(\"zz\" 16)" "malformed cpu-req row")
+      (list "register number" "(v-smmla-s4 0" "(v-smmla-s4 32" "malformed matrix or dot-product instruction")
+      (list "extract index" "ext-b16 8)" "ext-b16 16)" "malformed NEON table instruction")
+      (list "DotProd field" "44 47)" "48 51)" gd)
+      (list "DotProd register" " 16432)" " 16433)" gd))))
+(def- run-mutations ((d str) (m str) (cs list)) -> bool (!io !fs !exec)
+  (if (null cs) t
+    (let* ((c (car cs)) (f (cat d "/mut.mir")) (_w (write-file f (patch m (nth 1 c) (nth 2 c)))) (r (irv f "" "aarch64-linux" nil)))
+      (chk (cat "alien-ir-verify refuses: " (nth 0 c)) (and (not (= (car r) 0)) (s/contains (cdr r) (nth 3 c))) (cdr r)) (run-mutations d m (cdr cs)))))
+
+;; `obj` with bit `b` of the byte `k` past the first little-endian word `w` flipped.
+(def- flip ((obj str) (w str) (k i64) (b i64)) -> str
+  (let ((i (+ (string-find obj w 0) k))) (cat (sub obj 0 i) (cat (bytes-byte (fxxor (at obj i) b)) (sub obj (+ i 1) (len obj))))))
+
+;; Accept the real dump and object, refuse mutated MIR, an object whose SMMLA names another register, one with USDOT-class
+;; bits in place of SMMLA, and one where SDOT turned into UDOT; then bind and refuse a bare-metal image.
+(def- verifier-checks ((d str)) -> bool (!io !fs !exec)
+  (let* ((mir (cat d "/m.mir")) (obj (cat d "/m.o")) (c (als d "m" (src-dispatch) "aarch64-linux" (list "--allow-fp-simd" "-O2" "--out-obj" obj "--emit-mir" mir)))
+         (_c (chk "dispatch source compiles and verifies" (= (car c) 0) (cdr c))) (ok (irv mir obj "aarch64-linux" nil)) (m (read-file mir)) (o (read-file obj)) (bad (cat d "/bad.o"))
+         ;; smmla v0.4s, vN.16b, vM.16b and sdot: opcode bytes 2 and 3 of the word are fixed except for Rm.
+         (mm (string-find m "(v-smmla-s4 " 0)) (regs (car (parse-lisp (sub m mm (+ (string-find m ")" mm) 1)))))
+         (w (+ 1317053440 (+ (nth 1 regs) (+ (* 32 (nth 2 regs)) (* 65536 (nth 3 regs)))))) (wb (le w 4)))
+    (chk "alien-ir-verify accepts the dump with its object" (= (car ok) 0) (cdr ok))
+    (chk "the object holds the SMMLA word" (>= (string-find o wb 0) 0) (hex wb))
+    (run-mutations d m (mutations))
+    (write-file bad (flip o wb 0 1))
+    (let ((r (irv mir bad "aarch64-linux" nil))) (chk "refused: object SMMLA writes another register" (and (not (= (car r) 0)) (s/contains (cdr r) "decodes to (smmla")) (cdr r)))
+    (write-file bad (flip o wb 3 32))
+    (let ((r (irv mir bad "aarch64-linux" nil))) (chk "refused: object has UMMLA for SMMLA" (and (not (= (car r) 0)) (s/contains (cdr r) "staged object")) (cdr r)))
+    (write-file (cat d "/mut.mir") (patch m "(v-smmla-s4 " "(v-sdot-s4 "))
+    (let ((r (irv (cat d "/mut.mir") obj "aarch64-linux" (list "--a64-dotprod")))) (chk "refused: MIR hides the SMMLA of its object" (and (not (= (car r) 0)) (s/contains (cdr r) "staged object")) (cdr r)))
+    (image-checks d)))
+
+;; A bare-metal image with a contract: `--verify-elf-mir` accepts it and refuses it under the other contract.
+(def- image-checks ((d str)) -> bool (!io !fs !exec)
+  (let* ((elf (cat d "/e.elf")) (em (cat d "/e.mir")) (fl (list "--verify-elf-mir" elf))
+         (c (als d "e" (leaf "(attrs a64-i8mm)" "(put-v128! o 0 (v128-smmla-i8->i32 c a b))") "aarch64-none" (list "raw" "--allow-fp-simd" "-O2" "--out-elf" elf "--emit-mir" em)))
+         (m (if (= (car c) 0) (read-file em) "")) (r (irv em "" "aarch64-none" fl)))
+    (chk "bare-metal contract image compiles" (= (car c) 0) (cdr c))
+    (chk "--verify-elf-mir accepts the image" (= (car r) 0) (cdr r))
+    (write-file em (patch m "(\"f\" 16)" "(\"f\" 8)"))
+    (let ((no (irv em "" "aarch64-none" fl))) (chk "--verify-elf-mir refuses the image under a DotProd contract" (and (not (= (car no) 0)) (s/contains (cdr no) "FEAT_I8MM")) (cdr no)))))
+
+;;; ---- Targets, modules and optimizer interaction ----
+
+;; Contracts on each AArch64 target, across an `extern-leaf`, in the generated header, and next to optimizer motion.
+(def- target-checks ((d str)) -> bool (!io !fs !exec)
+  (let* ((mm "(put-v128! o 0 (v128-smmla-i8->i32 c a b))") (con (leaf "(attrs a64-i8mm a64-dotprod)" (cat mm " (put-v128! o 16 (v128-sdot-i8->i32 c a b))")))
+         (fl (lambda ((o str)) -> (list str) (list "--allow-fp-simd" "-O2" "--out-obj" (cat d "/" o))))
+         (imp (lambda ((ia str) (g str)) -> str (cat "(extern-leaf mmx ((o (ptr u8 mut)) (p (ptr u8))) -> i64" ia ")\n(def go ((o (ptr u8 mut)) (p (ptr u8))) -> i64 " g " (return 0))\n")))
+         (xf (append (funcall fl "x.o") (list "--allow-extern-leaf" "mmx:2:gpr:0")))
+         (guard "(if (cpu-has-a64-i8mm) (return (call-leaf mmx o p)))")
+         (x1 (als d "x1" (funcall imp " (attrs a64-i8mm)" guard) "aarch64-linux" xf))
+         (x2 (als d "x2" (funcall imp " (attrs a64-i8mm)" "(return (call-leaf mmx o p))") "aarch64-linux" xf))
+         (hd (als d "hd" con "aarch64-linux" (append (funcall fl "hd.o") (list "--emit-header" (cat d "/hd.h")))))
+         ;; The product does not change in the loop, so motion past the check would lose its proof.
+         (lp (als d "lp" (leaf "" (cat "(let ((i i64 0)) (while (< i n) (if (cpu-has-a64-i8mm) " mm ") (set! i (+ i 1))))")) "aarch64-linux" (funcall fl "lp.o")))
+         ;; Short-circuit conditions put other tests, and a call, between the two checks and the code they guard.
+         (nm (als d "nm" (cat "(def ext3 ((x i64)) -> i64 (return (+ (* x 3) (shr x 7))))\n"
+                              (leaf "" (cat "(if (and (cpu-has-a64-dotprod) (and (> (call-leaf ext3 n) 9) (and (cpu-has-a64-i8mm) (< n 99)))) (progn " mm " (put-v128! o 16 (v128-sdot-i8->i32 c a b))))")))
+                  "aarch64-linux" (append (funcall fl "nm.o") (list "--emit-mir" (cat d "/nm.mir"))))))
+    (each-target d con (list "aarch64-linux" "aarch64-android" "aarch64-none" "aarch64-apple-darwin" "aarch64-apple-ios"))
+    (chk "guarded extern-leaf contract compiles and verifies" (= (car x1) 0) (cdr x1))
+    (chk "refused: unguarded extern-leaf contract" (and (not (= (car x2) 0)) (s/contains (cdr x2) "contract call")) (cdr x2))
+    (chk "header names the required features" (and (= (car hd) 0) (s/contains (read-file (cat d "/hd.h")) "Requires FEAT_DotProd and FEAT_I8MM")) (cdr hd))
+    (chk "a check inside a loop keeps its proof" (= (car lp) 0) (cdr lp))
+    (chk "checks joined with other conditions prove both features" (and (= (car nm) 0) (s/contains (read-file (cat d "/nm.mir")) "(v-sdot-s4 ")) (cdr nm))))
+(def- each-target ((d str) (src str) (ts (list str))) -> bool (!io !fs !exec)
+  (if (null ts) t
+    (let ((r (als d "tg" src (car ts) (list "--allow-fp-simd" "-O2" "--out-obj" (cat d "/tg.o")))))
+      (chk (cat "both contracts compile and verify for " (car ts)) (= (car r) 0) (cdr r)) (each-target d src (cdr ts)))))
+
+;;; ---- Module flag, helper inlining and check hoisting ----
+
+;; `(label source flags mnemonic present-p)`: what must compile, verify, and have or lack an instruction in its MIR.
+(def- selections () -> list
+  (let* ((e (lambda ((op str)) -> str (cat "(put-v128! o 0 (" op " c a b))"))) (mm (funcall e "v128-smmla-i8->i32")) (sd (funcall e "v128-sdot-i8->i32")) (ud (funcall e "v128-udot-u8->i32"))
+         (m "(v-smmla-s4 ") (s "(v-sdot-s4 ") (u "(v-udot-s4 ") (flag (list "--a64-i8mm")) (ci "(attrs a64-i8mm)") (cd "(attrs a64-dotprod)")
+         (gi (lambda ((x str)) -> str (cat "(if (cpu-has-a64-i8mm) " x ")"))) (gd (lambda ((x str)) -> str (cat "(if (cpu-has-a64-dotprod) " x ")"))))
+    (list
+      (list "no flag, contract or check" (leaf "" mm) nil m nil)
+      (list "DotProd contract" (leaf cd mm) nil m nil)
+      (list "DotProd check" (leaf "" (funcall gd mm)) nil m nil)
+      (list "--a64-dotprod" (leaf "" mm) (list "--a64-dotprod") m nil)
+      (list "--a64-i8mm alone" (leaf "" mm) flag m t)
+      (list "I8MM contract alone" (leaf ci mm) nil m t)
+      (list "I8MM check alone" (leaf "" (funcall gi mm)) nil m t)
+      (list "--a64-i8mm and I8MM contract" (leaf ci mm) flag m t)
+      (list "--a64-i8mm and I8MM check" (leaf "" (funcall gi mm)) flag m t)
+      (list "--a64-i8mm and the else side of a check" (leaf "" (cat "(if (cpu-has-a64-i8mm) (put! o 0 1) " mm ")")) flag m t)
+      (list "SDOT under --a64-i8mm" (leaf "" sd) flag s nil)
+      (list "UDOT under --a64-i8mm" (leaf "" ud) flag u nil)
+      (list "SDOT under --a64-i8mm and an I8MM check" (leaf "" (funcall gi sd)) flag s nil)
+      (list "SDOT under --a64-i8mm and its own check" (leaf "" (funcall gd sd)) flag s t)
+      (list "UDOT under --a64-i8mm and its own contract" (leaf cd ud) flag u t))))
+(def- run-selections ((d str) (cs list) (opts (list str))) -> bool (!io !fs !exec)
+  (cond
+    ((null opts) t) ((null cs) (run-selections d (selections) (cdr opts)))
+    (t (let* ((c (car cs)) (mir (cat d "/sel.mir")) (tag (cat (car opts) " " (nth 0 c)))
+              (r (als d "sel" (nth 1 c) "aarch64-linux" (append (list "--allow-fp-simd" (car opts) "--out-obj" (cat d "/sel.o") "--emit-mir" mir) (nth 2 c)))))
+         (chk (cat tag " compiles and verifies") (= (car r) 0) (cdr r))
+         (chk (cat tag (if (nth 4 c) " has " " has no ") (nth 3 c) "...)") (equal (nth 4 c) (s/contains (read-file mir) (nth 3 c))) "wrong selection")
+         (run-selections d (cdr cs) opts)))))
+
+;; The verifier refuses real SMMLA, SDOT and UDOT whose contract row is gone, unless the flag of that feature is given.
+(def- run-flag-proofs ((d str) (cs list)) -> bool (!io !fs !exec)
+  (if (null cs) t
+    (let* ((c (car cs)) (con (nth 1 c)) (row (nth 2 c)) (own (nth 3 c)) (other (nth 4 c)) (mir (cat d "/fp.mir"))
+           (r (als d "fp" (leaf (cat "(attrs " con ")") (cat "(put-v128! o 0 (" (nth 0 c) " c a b))")) "aarch64-linux" (list "--allow-fp-simd" "-O2" "--out-obj" (cat d "/fp.o") "--emit-mir" mir))))
+      (chk (cat (nth 0 c) " under its contract compiles") (= (car r) 0) (cdr r))
+      (write-file mir (patch (read-file mir) row ""))
+      (let ((no (irv mir "" "aarch64-linux" nil)) (x (irv mir "" "aarch64-linux" (list other))) (y (irv mir "" "aarch64-linux" (list own))))
+        (chk (cat "refused: unguarded " (nth 0 c) " MIR") (and (not (= (car no) 0)) (s/contains (cdr no) own)) (cdr no))
+        (chk (cat "refused: unguarded " (nth 0 c) " MIR under " other) (and (not (= (car x) 0)) (s/contains (cdr x) own)) (cdr x))
+        (chk (cat "alien-ir-verify accepts it under " own) (= (car y) 0) (cdr y)))
+      (run-flag-proofs d (cdr cs)))))
+
+;; Private helper `h` with contract `con` around `op`, and leaf `f` that runs `body`; `mid` calls `h` without a check.
+(def- helper-src ((con str) (op str) (body str)) -> str
+  (let ((sig " ((o (ptr u8 mut)) (p (ptr u8))) -> i64 "))
+    (cat "(def- h" sig "(attrs " con ")\n  (put-v128! o 0 (" op " (load-v128 p 0) (load-v128 p 16) (load-v128 p 32)))\n  (return 0))\n"
+         (if (s/contains body " mid ") (cat "(def- mid" sig "(return (call-leaf h o p)))\n") "") "(def f" sig body " (return 1))\n")))
+
+;; Compile helper source `src` at `opt` with extra flags `fl`, leaving its MIR in `h.mir`.
+(def- helper-als ((d str) (opt str) (src str) (fl (list str))) -> (pair i64 str) (!fs !exec)
+  (als d "h" src "aarch64-linux" (append (list "--allow-fp-simd" opt "--out-obj" (cat d "/h.o") "--emit-mir" (cat d "/h.mir")) fl)))
+
+;; Refuse each `(label body flags)` of `cs` for the helper of flow operation `o`.
+(def- helper-refusals ((d str) (opt str) (o list) (con str) (cs list)) -> bool (!io !fs !exec)
+  (if (null cs) t
+    (let* ((c (car cs)) (r (helper-als d opt (helper-src con (nth 0 o) (nth 1 c)) (nth 2 c))))
+      (chk (cat "refused: " opt " " (nth 0 o) " helper called " (nth 0 c)) (and (not (= (car r) 0)) (s/contains (cdr r) "contract call")) (cdr r))
+      (helper-refusals d opt o con (cdr cs)))))
+
+;; Inlining removes the call that a contract is checked at, and an unproven dot product would silently become baseline code. So
+;; every level must refuse an unguarded call of a helper small enough to inline, also under the flag of the other feature.
+;; A guarded call may be inlined, and then the instruction stays behind the caller's check.
+(def- run-helpers ((d str) (os list) (opts (list str))) -> bool (!io !fs !exec)
+  (cond
+    ((null opts) t) ((null os) (run-helpers d (flow-ops) (cdr opts)))
+    (t
+     (let* ((o (car os)) (op (nth 0 o)) (ck (nth 1 o)) (con (sub ck 8 (len ck))) (mm (equal con "a64-i8mm")) (opt (car opts)) (tag (cat opt " " op " helper"))
+            (call "(return (call-leaf h o p))") (other (if mm "--a64-dotprod" "--a64-i8mm")) (wrong (if mm "cpu-has-a64-dotprod" "cpu-has-a64-i8mm"))
+            (own (if mm "--a64-i8mm" "--a64-dotprod")))
+       (helper-refusals d opt o con
+         (list (list "without a check" call nil) (list (cat "under " other) call (list other))
+               (list "through an unguarded helper" (cat "(if (" ck ") (return (call-leaf mid o p)))") nil)
+               (list "under the other check" (cat "(if (" wrong ") " call ")") nil) (list "on the else side" (cat "(if (" ck ") (return 2) " call ")") nil)))
+       (let ((r (helper-als d opt (helper-src con op call) (list own)))) (chk (cat tag " called under " own " compiles and verifies") (= (car r) 0) (cdr r)))
+       (let* ((r (helper-als d opt (helper-src con op (cat "(if (" ck ") " call ")")) nil)) (_r (chk (cat tag " called under its check compiles and verifies") (= (car r) 0) (cdr r))) (m (read-file (cat d "/h.mir"))))
+         (chk (cat tag " keeps its instruction") (s/contains m (nth 2 o)) m)
+         (if (equal opt "-O2") (chk (cat tag " is inlined behind the check") (not (s/contains m "(bl ")) m) t))
+       (run-helpers d (cdr os) opts)))))
+
+;; Private helper `h` with body `hb` and no contract, and leaf `f` that calls it behind an I8MM check.
+(def- own-src ((hb str)) -> str
+  (let ((sig " ((o (ptr u8 mut)) (p (ptr u8))) -> i64\n  "))
+    (cat "(def- h" sig hb "\n  (return 0))\n(def f" sig "(if (cpu-has-a64-i8mm) (return (call-leaf h o p)))\n  (return 1))\n")))
+
+;; Inlining puts such a helper behind the check of its caller, so each level has to look at `h` before that: all give the same
+;; error, or accept `h` when it proves its own SMMLA.
+(def- run-own-checks ((d str) (opts (list str))) -> bool (!io !fs !exec)
+  (if (null opts) t
+    (let* ((mm "(put-v128! o 0 (v128-smmla-i8->i32 (load-v128 p 0) (load-v128 p 16) (load-v128 p 32)))") (opt (car opts))
+           (after (helper-als d opt (own-src (cat "(if (cpu-has-a64-i8mm) (put! o 0 1)) " mm)) nil))
+           (other (helper-als d opt (own-src (cat "(if (cpu-has-a64-i8mm) (put! o 0 1) " mm ")")) nil))
+           (ok (helper-als d opt (own-src (cat "(if (cpu-has-a64-i8mm) " mm ")")) nil))
+           (msg (cat "freestanding AIR-L audit: SMMLA in h needs FEAT_I8MM but no CPU check proves it on every path; branch on "
+                     "(cpu-has-a64-i8mm) itself, not on a saved result, or declare (attrs a64-i8mm)")))
+      (chk (cat "refused: " opt " SMMLA after the check of a helper without a contract") (and (not (= (car after) 0)) (s/contains (cdr after) msg)) (cdr after))
+      (chk (cat "refused: " opt " SMMLA on the else side of a helper without a contract") (and (not (= (car other) 0)) (s/contains (cdr other) msg)) (cdr other))
+      (chk (cat opt " helper with its own proof compiles and verifies") (= (car ok) 0) (cdr ok))
+      (run-own-checks d (cdr opts)))))
+
+;; Only an attribute or a whole check asks for SMMLA: `(label source)` leaves with a parameter or variable of that name.
+(def- name-cases () -> list
+  (let ((mm "(put-v128! o 0 (v128-smmla-i8->i32 c a b))"))
+    (list
+      (list "a parameter named a64-i8mm" (patch (leaf "" (cat mm " (return a64-i8mm)")) "(n i64)" "(a64-i8mm i64)"))
+      (list "a variable named a64-i8mm" (leaf "" (cat "(let ((a64-i8mm i64 n)) " mm " (return a64-i8mm))")))
+      (list "a variable named cpu-has-a64-i8mm" (leaf "" (cat "(let ((cpu-has-a64-i8mm i64 n)) " mm " (return cpu-has-a64-i8mm))"))))))
+
+;; Each of them compiles to the portable form and verifies on every target of `ts`.
+(def- run-names ((d str) (ts (list str)) (opts (list str)) (cs list)) -> bool (!io !fs !exec)
+  (cond
+    ((null ts) t) ((null opts) (run-names d (cdr ts) (list "-O1" "-O2" "-Os") cs)) ((null cs) (run-names d ts (cdr opts) (name-cases)))
+    (t
+     (let* ((c (car cs)) (wasm (equal (car ts) "wasm32-none")) (mir (cat d "/nv.mir")) (tag (cat (car ts) " " (car opts) " SMMLA beside " (nth 0 c)))
+            (r (als d "nv" (nth 1 c) (car ts) (append (list "--allow-fp-simd" (car opts) "--out-obj" (cat d "/nv.o")) (if wasm nil (list "--emit-mir" mir))))))
+       (chk (cat tag " compiles and verifies") (= (car r) 0) (cdr r))
+       (if wasm t (chk (cat tag " is the portable form") (not (s/contains (read-file mir) "(v-smmla-s4 ")) "native SMMLA"))
+       (run-names d ts opts (cdr cs))))))
+
+;; Compile loop `body` over slices `x` and `y` with accumulator `c`, and require the instruction of flow operation `o`.
+(def- hoist-loop ((d str) (opt str) (o list) (l str) (body str)) -> bool (!io !fs !exec)
+  (let* ((mir (cat d "/ho.mir")) (tag (cat opt " " (nth 0 o) " loop with its check " l))
+         (r (als d "ho" (cat "(def f ((o (ptr u8 mut)) (x (slice u8)) (y (slice u8))) -> i64\n  (let ((c i32x4 (v128-splat-i32 0)) (i i64 0) (n i64 (len x)))\n    " body "\n    (put-v128! o 0 c))\n  (return 0))\n")
+              "aarch64-linux" (list "--allow-fp-simd" opt "--out-obj" (cat d "/ho.o") "--emit-mir" mir))))
+    (chk (cat tag " compiles and verifies") (= (car r) 0) (cdr r))
+    (chk (cat tag " has the instruction") (s/contains (read-file mir) (nth 2 o)) "wrong selection")))
+
+;; Loops whose bounds checks `-O2` hoists: slices walked under a look-ahead test, with the check inside and outside the loop.
+;; Neither the instruction nor its check may move past the other, which `--verify-ir` proves again from the MIR.
+(def- run-hoists ((d str) (os list) (opts (list str))) -> bool (!io !fs !exec)
+  (cond
+    ((null opts) t) ((null os) (run-hoists d (flow-ops) (cdr opts)))
+    (t
+     (let* ((o (car os)) (op (nth 0 o)) (ck (cat "(" (nth 1 o) ")")) (step (cat "(set! c (" op " c (load-v128 x i) (load-v128 y i)))")) (w "(while (<= (+ i 16) n) "))
+       (hoist-loop d (car opts) o "inside" (cat w "(if " ck " " step ") (set! i (+ i 16)))"))
+       (hoist-loop d (car opts) o "outside" (cat "(if " ck " " w step " (set! i (+ i 16))))"))
+       (hoist-loop d (car opts) o "around a fixed product"
+         (cat "(let ((a u8x16 (load-v128 x 0)) (b u8x16 (load-v128 y 0)) (z i32x4 (v128-splat-i32 0))) " w "(if " ck " (set! c (v128-i32x4-add c (" op " z a b)))) (set! i (+ i 16))))"))
+       (run-hoists d (cdr os) opts)))))
+
+;; Require mnemonics `yes` and forbid `no` in the disassembly `txt`.
+(def- mnemonics ((txt str) (yes (list str)) (no (list str))) -> str
+  (cond ((pairp yes) (if (s/contains txt (cat "\t" (car yes) "\t")) (mnemonics txt (cdr yes) no) (cat "missing " (car yes))))
+        ((pairp no) (if (s/contains txt (cat "\t" (car no) "\t")) (cat "unexpected " (car no)) (mnemonics txt nil (cdr no)))) (t "")))
+
+;; One instruction per operation in the baseline object, and the extensions only in the contract object.
+(def- disasm-checks ((d str)) -> i64 (!io !fs-ro !exec)
+  (let ((od (sh/which "aarch64-linux-gnu-objdump")))
+    (if (null od) (progn (print "  [SKIP] disassembly: aarch64-linux-gnu-objdump not found") 1)
+      (let* ((b (run (list (str od) "-d" (cat d "/base-O2.o")))) (x (run (list (str od) "-d" (cat d "/ext-O2.o")))) (ext (list "smmla" "sdot" "udot"))
+             (eb (mnemonics (cdr b) (list "addp" "saddlp" "sadalp" "scvtf" "shl" "ushr" "sshr" "ushl" "sli" "usra" "mla" "mls" "smlal" "smlal2" "smull" "smull2" "uzp1" "uzp2" "ext" "fmul" "shrn" "xtn") ext))
+             (ex (mnemonics (cdr x) ext nil)))
+        (chk "baseline object has every ARMv8.0 form and no DotProd or I8MM" (and (= (car b) 0) (equal eb "")) eb)
+        (chk "contract object has SMMLA, SDOT and UDOT" (and (= (car x) 0) (equal ex "")) ex)
+        0))))
+
+;; Run every group in one private directory; exit status 0 means all checks passed.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "als-a64-i8mm-"
+    (lambda ((d str)) -> i64
+      (let* ((n 16) (in (inputs n)) (tc (a64-tools)) (qemu (sh/which "qemu-aarch64")) (live (and (not (null tc)) (stringp qemu)))
+             (base (cases (ops) t 0)) (ext (cases (ops) nil 0)) (b-cpus (list "cortex-a53" "max")) (x-cpus (list "max")))
+        (write-file (cat d "/in.bin") in)
+        (run-refusals d (refusals))
+        (verifier-checks d)
+        (target-checks d)
+        (run-selections d (selections) (list "-O1" "-O2" "-Os"))
+        (run-flag-proofs d (list (list "v128-smmla-i8->i32" "a64-i8mm" "(cpu-req (\"f\" 16))" "--a64-i8mm" "--a64-dotprod")
+                                 (list "v128-sdot-i8->i32" "a64-dotprod" "(cpu-req (\"f\" 8))" "--a64-dotprod" "--a64-i8mm") (list "v128-udot-u8->i32" "a64-dotprod" "(cpu-req (\"f\" 8))" "--a64-dotprod" "--a64-i8mm")))
+        (run-helpers d (flow-ops) (list "-O1" "-O2" "-Os"))
+        (run-own-checks d (list "-O1" "-O2" "-Os"))
+        (run-names d (list "aarch64-linux" "x86-64-linux" "wasm32-none") (list "-O1" "-O2" "-Os") (name-cases))
+        (run-hoists d (flow-ops) (list "-O1" "-O2" "-Os"))
+        (run-ops d tc qemu "base" base b-cpus in n "-O2")
+        (run-ops d tc qemu "ext" ext x-cpus in n "-O2")
+        (run-ops d tc qemu "base" base x-cpus in n "-O1")
+        (run-ops d tc qemu "ext" ext x-cpus in n "-O1")
+        (run-ops d tc qemu "base" base x-cpus in n "-Os")
+        (run-ops d tc qemu "ext" ext x-cpus in n "-Os")
+        (each-flow d tc qemu (flow-ops) (list "-O1" "-O2" "-Os") in n)
+        (if live
+          (progn (link-exe d tc (cat d "/m.o") (cat d "/disp.exe") (list "disp" "has") (cat d "/in.bin") n)
+                 (run-dispatch d (str qemu) (list (list "cortex-a53" 0 3) (list "cortex-a76" 8 2) (list "max" 24 1)) in n))
+          (print "  [SKIP] AArch64 execution: qemu-aarch64 or an AArch64 assembler and linker not found"))
+        (let ((skips (+ (+ (disasm-checks d) (if live 0 1))
+                        (+ (run-portable d "x86-64-linux" (cases (portable (ops)) t 0) in n (list "-O1" "-O2" "-Os"))
+                           (run-portable d "wasm32-none" (cases (portable (ops)) t 0) in n (list "-O1" "-O2" "-Os"))))))
+          (print (if (= skips 0) "als_a64_dotprod_i8mm_test: PASS" (cat "als_a64_dotprod_i8mm_test: PASSED-WITH-SKIPS (" (str skips) ")")))
+          0)))))
