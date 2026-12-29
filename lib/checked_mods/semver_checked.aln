@@ -1,0 +1,570 @@
+;;; Pure, zero-alloc strict SemVer 2.0.0 checked codec (`--caps none
+;;; --strict-types`, ZERO imports, 100% direct self-tail-recursive, Wasm32
+;;; `--wasm-no-tail-call` safe).
+;;;
+;;; Honest framing scope: validates `MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]` on any
+;;; caller slice `buf[pos..end)` with no leading zeros on numeric core or numeric
+;;; prerelease identifiers, overflow-free core values in `0..2^60-1`, and exact
+;;; absolute error offsets. Precedence comparison implements Section 11 ordering
+;;; while ignoring build metadata. The emitter validates the span itself before
+;;; copying, so the emitted bytes are known good with no caller-side
+;;; pre-validation (callers may still pre-validate with `semver-valid?`).
+;;;
+;;; Why this module exists alongside `lib/devtools/semver.aln` (`devtools.semver`):
+;;; `devtools.semver` is a high-level parsed-value API (`SemVer` structs, npm/Cargo
+;;; ranges and a resolver) capped at 256 bytes per version. This module is the
+;;; wire-level complement: a zero-GC `--caps none` validator, comparator and
+;;; emitter over caller byte slices with no 256-byte limit, so callers can
+;;; validate, compare and copy version spans inside larger wire buffers without
+;;; materializing parsed values or allocating. The `2^60-1` bound applies only
+;;; to the 3 core numbers (MAJOR, MINOR, PATCH); pre-release numeric
+;;; identifiers compare over arbitrarily long decimal digit spans (shorter
+;;; numeric length loses, equal length compares lexicographically), exactly
+;;; matching Section 11 ordering.
+;;;
+;;; Zero-alloc call shapes. `semver-validate-into` takes one caller `!i64-vec`
+;;; meta (10 slots; make them with `semver-meta-new`) and RETURNS the meta, so
+;;; one meta threads through a steady-state loop with zero allocation.
+;;; `semver-compare-with-meta` (two metas), `semver-emit-check-with-meta` and
+;;; `semver-emit-with-meta-into` (one meta each) allocate nothing themselves
+;;; (no vec, string or cell is built inside; the emitter uses one bulk
+;;; `u8-vec-copy`), but they consume their metas and return no meta: affine
+;;; metas live only in straight-line ownership chains (parameters, results,
+;;; locals) and cannot be collected in a list, tuple or multi-value return, so
+;;; a loop over those three must mint a fresh meta per call (a caller-side
+;;; allocation, not the function's). Only `semver-validate-into` threads one
+;;; meta through a loop; `semver-emit-with-meta-into` also threads the
+;;; destination `!u8-vec`.
+;;;   `semver-validate-into`, `semver-compare-with-meta`,
+;;;   `semver-emit-check-with-meta`, `semver-emit-with-meta-into`.
+;;; The `gc-probe`/`gc-probe-control` differential in
+;;; `tests/stdlib/checked/semver_checked_test.aln` (9999 and 10000 iterations,
+;;; exact `ALLOC_BYTES` equality per count under `--gc-stats`) proves these
+;;; four functions allocate nothing: both loops mint identical metas and
+;;; buffers per iteration, but only the probe calls the four functions.
+;;; Allocating convenience wrappers: each allocates a fresh temporary 10-slot
+;;; `!i64-vec` meta on every call (`semver-validate`, `semver-valid?`,
+;;; `semver-wire-size`, `semver-emit-check`, `semver-emit-into`), except
+;;; `semver-compare`, which allocates two such metas per call (192 bytes).
+;;; Hot loops should use `semver-validate-into` with a threaded caller meta.
+;;;
+;;; Early rejection: validation reads at most 21 digits per numeric core
+;;; component and never reports a later failure over an earlier one (first
+;;; failure wins left to right). Pre-release identifiers are checked one by one:
+;;; an empty identifier (`-2`) or a numeric leading zero (`-3`) rejects at its
+;;; `.`, `+` or `end` terminator before the bytes after are read, an invalid byte
+;;; fails (`-5`) at its exact offset after examining that byte only, and a numeric
+;;; core component fails on a leading zero (`-3`, after reading the byte behind
+;;; `0`) or on overflow (`-4`, after reading to the 21st digit) after at most 21
+;;; digits. A failure followed by megabytes of digits therefore rejects in O(1)
+;;; rather than scanning the tail.
+;;;
+;;; Error codes (-1..-5), first failure wins, scanning left to right:
+;;;   -1  bad args or bounds (`pos`/`end` outside `0..len(buf)`, `pos > end`,
+;;;       invalid `wp`/`dst-len`, or undersized `< 10`-slot `meta` with every
+;;;       available slot cleared to `-1`),
+;;;   -2  expected digit, dot, or identifier character missing (empty core
+;;;       component, empty pre/build identifier, or missing dot),
+;;;   -3  leading zero on a numeric core component or numeric-only pre identifier
+;;;       (`1.0.0-01` rejected, `1.0.0-01a` accepted, `1.0.0+01` accepted),
+;;;   -4  numeric core component exceeds `2^60-1 = 1152921504606846975`,
+;;;   -5  unexpected byte (not a digit, dot, hyphen, plus, or identifier char in
+;;;       the current position, or trailing garbage after patch).
+;;; `meta[1]` holds the exact absolute error offset (an index into `buf`, or
+;;; `pos`/`end` for bound errors and `-1` for short-meta errors) even when the
+;;; slice starts past `0`. All 10 meta slots are set on success and cleared on
+;;; error as documented below.
+;;;
+;;; Meta `!i64-vec` layout (length 10; all 10 slots overwritten on ok and err;
+;;; undersized `< 10`-slot meta has slots `0..len(meta)` cleared to `-1`):
+;;;   [0]=rc (`end` on ok, `-1..-5` on fail) and next_pos on ok,
+;;;   [1]=absolute error offset on fail (`-1` on ok),
+;;;   [2]=major (`0..2^60-1` on ok, `-1` on fail),
+;;;   [3]=minor, [4]=patch (same ranges),
+;;;   [5]=prerelease start absolute (`-1` when absent or on fail),
+;;;   [6]=prerelease end absolute exclusive (`-1` when absent or on fail),
+;;;   [7]=build start absolute (`-1` when absent or on fail),
+;;;   [8]=build end absolute exclusive (`-1` when absent or on fail),
+;;;   [9]=features on ok (`0` bare, `1` pre only, `2` build only, `3` both),
+;;;       `-1` on fail.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module semver_checked
+  (export semver-meta-new semver-meta-rc semver-span-valid?
+          semver-validate-into semver-validate semver-valid?
+          semver-compare-with-meta semver-compare
+          semver-wire-size semver-emit-check-with-meta semver-emit-check
+          semver-emit-with-meta-into semver-emit-into
+          semver-err-msg)
+
+  ;; 1. Overflow-Free Bounds, Buffer Access, Flags and Metadata Helpers
+  ;; True iff `0 <= pos <= end <= n` for non-negative buffer length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; Total bounds-checked byte load returning `0` if `i` is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte store leaving `out` unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked `i64-vec` load returning `-1` if `i` is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked `i64-vec` store leaving `m` unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; True iff `b` is an ASCII digit `0..9`.
+  (def- is-digit? ((b i64)) -> bool
+    (and (>= b 48) (<= b 57)))
+
+  ;; True iff `b` is a SemVer identifier char `[0-9A-Za-z-]`.
+  (def- is-ident? ((b i64)) -> bool
+    (or (and (>= b 48) (<= b 57))
+        (and (>= b 65) (<= b 90))
+        (and (>= b 97) (<= b 122))
+        (= b 45)))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer.
+  (def semver-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / `next_pos` from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def semver-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Record error `err` at absolute offset `off` in `meta[0]/meta[1]`, clear `meta[2..9]` to `-1`.
+  (def- meta-fail-at ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
+    (meta-write meta err off -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Tail-recursive helper clearing slots `i..len(meta)` to `-1` for undersized `< 10`-slot `meta`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i (i64-vec-len meta)) meta)
+      (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  ;; Clear every available slot of an undersized `meta` (`0..len(meta)`) to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; True iff slice `buf[pos..end)` is in bounds (`0 <= pos <= end <= len(buf)`).
+  (def semver-span-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (check-bounds (u8-vec-len buf) pos end))
+
+  ;; 2. Digit-Run, Overflow-Free Value and Pre-Release Scanners
+  ;; End of the digit run starting at `i`, consuming at most `left` digits: the first
+  ;; non-digit at or after `i`, or `i + left` when `left` digits are consumed (cap 20).
+  (def- scan-digits-max ((buf &u8-vec) (i i64) (end i64) (left i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (>= i end) (<= left 0)) i)
+      ((<= rem 0) i)
+      ((is-digit? (get-u8 buf i)) (scan-digits-max buf (+ i 1) end (- left 1) (- rem 1)))
+      (t i)))
+
+  ;; Value of digit span `buf[i..e)` in `0..2^60-1`, or `-1` on overflow (overflow-free: checks before `*10`).
+  (def- uint-value-checked ((buf &u8-vec) (i i64) (e i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i e) acc)
+      ((<= rem 0) -1)
+      (t
+        (let ((d (- (get-u8 buf i) 48)))
+          (cond
+            ((or (> acc 115292150460684697)
+                 (and (= acc 115292150460684697) (> d 5)))
+              -1)
+            (t (uint-value-checked buf (+ i 1) e (+ (* acc 10) d) (- rem 1))))))))
+
+  ;; 3. Dot-Separated Identifier Validator for Pre-Release and Build Spans
+  ;; Validate dot-separated identifiers in `buf[s..e)` into `meta` (`meta[0]=0` on ok, else error code).
+  ;; Rejects empty identifiers (`-2`), numeric leading zeros for pre (`-3`), and other bytes (`-5`).
+  (def- validate-ids-loop ((buf &u8-vec) (i i64) (e i64) (id-start i64)
+                           (all-digits bool) (is-pre bool) (rem i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i e)
+        (cond
+          ((= i id-start) (meta-fail-at meta -2 id-start))
+          ((and is-pre all-digits (> (- i id-start) 1) (= (get-u8 buf id-start) 48))
+            (meta-fail-at meta -3 id-start))
+          (t (put-i64 meta 0 0))))
+      ((<= rem 0) (meta-fail-at meta -5 i))
+      (t
+        (let ((b (get-u8 buf i)))
+          (cond
+            ((= b 46)
+              (cond
+                ((= i id-start) (meta-fail-at meta -2 id-start))
+                ((and is-pre all-digits (> (- i id-start) 1) (= (get-u8 buf id-start) 48))
+                  (meta-fail-at meta -3 id-start))
+                (t (validate-ids-loop buf (+ i 1) e (+ i 1) t is-pre (- rem 1) meta))))
+            ((is-ident? b)
+              (validate-ids-loop buf (+ i 1) e id-start
+                                   (and all-digits (is-digit? b)) is-pre (- rem 1) meta))
+            (t (meta-fail-at meta -5 i)))))))
+
+  ;; Validate build-only tail `buf[bs..end)` and write the final success meta on ok.
+  (def- tail-build-only ((buf &u8-vec) (end i64) (major i64) (minor i64) (patch i64)
+                         (bs i64) (meta !i64-vec)) -> !i64-vec
+    (let* (((m1 !i64-vec) (validate-ids-loop buf bs end bs t nil (- end bs) meta))
+           (rc (get-i64 m1 0)))
+      (if (< rc 0)
+        m1
+        (meta-write m1 end -1 major minor patch -1 -1 bs end 2))))
+
+  ;; Validate build tail after a good pre span and write the final success meta on ok.
+  (def- tail-build-from-pre ((buf &u8-vec) (end i64) (major i64) (minor i64) (patch i64)
+                             (ps i64) (pp i64) (meta !i64-vec)) -> !i64-vec
+    (let* ((bs (+ pp 1))
+           ((m2 !i64-vec) (validate-ids-loop buf bs end bs t nil (- end bs) meta))
+           (rc (get-i64 m2 0)))
+      (if (< rc 0)
+        m2
+        (meta-write m2 end -1 major minor patch ps pp bs end 3))))
+
+  ;; Identifier-by-identifier pre-release scan of `buf[ps..end)`: each identifier is
+  ;; fully checked at its `.`, `+` or `end` terminator (empty `-2`, leading-zero `-3`)
+  ;; before any later byte is read, bad bytes fail `-5` at once, so the first failure
+  ;; wins left to right with no bytes read past it. On ok `meta[0]` is the `+` index,
+  ;; else `end` (a negative error code on fail).
+  (def- validate-pre-loop ((buf &u8-vec) (i i64) (end i64) (id-start i64)
+                           (all-digits bool) (rem i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end)
+        (cond
+          ((= i id-start) (meta-fail-at meta -2 id-start))
+          ((and all-digits (> (- i id-start) 1) (= (get-u8 buf id-start) 48))
+            (meta-fail-at meta -3 id-start))
+          (t (put-i64 meta 0 end))))
+      ((<= rem 0) (meta-fail-at meta -5 i))
+      (t
+        (let ((b (get-u8 buf i)))
+          (cond
+            ((= b 43)
+              (cond
+                ((= i id-start) (meta-fail-at meta -2 id-start))
+                ((and all-digits (> (- i id-start) 1) (= (get-u8 buf id-start) 48))
+                  (meta-fail-at meta -3 id-start))
+                (t (put-i64 meta 0 i))))
+            ((= b 46)
+              (cond
+                ((= i id-start) (meta-fail-at meta -2 id-start))
+                ((and all-digits (> (- i id-start) 1) (= (get-u8 buf id-start) 48))
+                  (meta-fail-at meta -3 id-start))
+                (t (validate-pre-loop buf (+ i 1) end (+ i 1) t (- rem 1) meta))))
+            ((is-ident? b)
+              (validate-pre-loop buf (+ i 1) end id-start
+                                   (and all-digits (is-digit? b)) (- rem 1) meta))
+            (t (meta-fail-at meta -5 i)))))))
+
+  ;; Validate pre-release from `ps` (`pp` is the `+` index, else `end`) then dispatch
+  ;; to bare-pre or pre+build success. No lookahead to `+`: `validate-pre-loop` fails
+  ;; at the first offending identifier or byte, so a failure before a long digit tail
+  ;; rejects in O(1) without reading the tail.
+  (def- tail-pre ((buf &u8-vec) (end i64) (major i64) (minor i64) (patch i64)
+                  (ps i64) (meta !i64-vec)) -> !i64-vec
+    (let* (((m0 !i64-vec) (validate-pre-loop buf ps end ps t (- end ps) meta))
+           (pp (get-i64 m0 0)))
+      (cond
+        ((< pp 0) m0)
+        ((>= pp end) (meta-write m0 end -1 major minor patch ps end -1 -1 1))
+        (t (tail-build-from-pre buf end major minor patch ps pp m0)))))
+
+  ;; 4. Zero-Alloc Slice Validator Core
+  ;; Validate tail after patch end `e2` (bare, `-pre`, `+build`, or `-pre+build`) with core values in hand.
+  (def- tail-into-vals ((buf &u8-vec) (end i64) (major i64) (minor i64) (patch i64)
+                        (e2 i64) (meta !i64-vec)) -> !i64-vec
+    (if (>= e2 end)
+      (meta-write meta end -1 major minor patch -1 -1 -1 -1 0)
+      (let ((b (get-u8 buf e2)))
+        (cond
+          ((= b 43) (tail-build-only buf end major minor patch (+ e2 1) meta))
+          ((= b 45) (tail-pre buf end major minor patch (+ e2 1) meta))
+          (t (meta-fail-at meta -5 e2))))))
+
+  ;; Tail-recursive core-component loop (`k=0..2` major/minor/patch with scalar accumulators).
+  ;; Writes `meta` only on error (`meta-fail-at`) or via `tail-into-vals` on success.
+  ;; The digit scan is capped at 20 digits, so a leading zero (`-3`) or overflow (`-4`)
+  ;; after a long digit tail rejects in O(1) instead of scanning the whole run.
+  (def- core-loop ((buf &u8-vec) (pos i64) (end i64) (meta !i64-vec)
+                   (k i64) (e-prev i64) (maj i64) (mn i64) (pat i64)) -> !i64-vec
+    (requires (and (>= k 0) (<= k 3)))
+    (decreases (- 3 k))
+    (cond
+      ((>= k 3) (tail-into-vals buf end maj mn pat e-prev meta))
+      (t
+       (let* ((s (if (= k 0) pos (+ e-prev 1)))
+              (e (scan-digits-max buf s end 20 (- end s))))
+         (cond
+           ((= e s) (meta-fail-at meta -2 s))
+           ((and (> (- e s) 1) (= (get-u8 buf s) 48)) (meta-fail-at meta -3 s))
+           ((and (= (- e s) 20) (< e end) (is-digit? (get-u8 buf e))) (meta-fail-at meta -4 s))
+           (t
+             (let ((v (uint-value-checked buf s e 0 (- e s))))
+               (cond
+                 ((< v 0) (meta-fail-at meta -4 s))
+                 ((and (< k 2) (or (>= e end) (not (= (get-u8 buf e) 46))))
+                   (meta-fail-at meta -2 e))
+                 ((= k 0) (core-loop buf pos end meta 1 e v mn pat))
+                 ((= k 1) (core-loop buf pos end meta 2 e maj v pat))
+                 (t (core-loop buf pos end meta 3 e maj mn v))))))))))
+
+  ;; Zero-alloc strict SemVer 2.0.0 validator writing all 10 slots into caller `meta`.
+  ;; Undersized `< 10`-slot `meta` has slots `0..len(meta)-1` cleared to `-1`.
+  (def semver-validate-into ((buf &u8-vec) (pos i64) (end i64)
+                             (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((not (semver-span-valid? buf pos end))
+        (meta-fail-at meta -1 (if (< pos 0) pos end)))
+      ((= pos end) (meta-fail-at meta -2 pos))
+      (t (core-loop buf pos end meta 0 0 0 0 0))))
+
+  ;; Allocating convenience validator returning `next_pos > 0` (`end`) or exact error `-1..-5`.
+  ;; Allocates a fresh temporary 10-slot meta; use `semver-validate-into` with a reused
+  ;; caller meta for zero-alloc reuse.
+  (def semver-validate ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (semver-meta-rc (semver-validate-into buf pos end (semver-meta-new))))
+
+  ;; Allocating boolean predicate true iff slice `buf[pos..end)` is a valid SemVer (false for
+  ;; every invalid range). Allocates a fresh temporary 10-slot meta; use
+  ;; `semver-validate-into` with a reused caller meta for zero-alloc reuse.
+  (def semver-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (> (semver-validate buf pos end) 0))
+
+  ;; 5. Section 11 Precedence Comparator Helpers (Build Ignored)
+  ;; End of the pre identifier starting at `i` (next `.` or `pre-end`).
+  (def- ident-end ((buf &u8-vec) (i i64) (pre-end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i pre-end) pre-end)
+      ((<= rem 0) pre-end)
+      ((= (get-u8 buf i) 46) i)
+      (t (ident-end buf (+ i 1) pre-end (- rem 1)))))
+
+  ;; True iff every byte in identifier span `buf[s..e)` is a digit.
+  (def- ident-all-digits? ((buf &u8-vec) (i i64) (e i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i e) t)
+      ((<= rem 0) nil)
+      ((is-digit? (get-u8 buf i)) (ident-all-digits? buf (+ i 1) e (- rem 1)))
+      (t nil)))
+
+  ;; Lexicographic byte comparison of spans `b1[i1..e1)` vs `b2[i2..e2)` (`-1/0/1`, shorter prefix first).
+  (def- lex-cmp-loop ((b1 &u8-vec) (i1 i64) (e1 i64)
+                      (b2 &u8-vec) (i2 i64) (e2 i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0)
+        (cond
+          ((< (- e1 i1) (- e2 i2)) -1)
+          ((> (- e1 i1) (- e2 i2)) 1)
+          (t 0)))
+      (t
+       (let* ((ba (get-u8 b1 i1))
+              (bb (get-u8 b2 i2)))
+         (cond
+           ((< ba bb) -1)
+           ((> ba bb) 1)
+           (t (lex-cmp-loop b1 (+ i1 1) e1 b2 (+ i2 1) e2 (- rem 1))))))))
+
+  ;; Section 11.4 ordering of one pre identifier pair (`-1/0/1`): numerics by value, before alphanumerics.
+  (def- cmp-id ((b1 &u8-vec) (s1 i64) (e1 i64)
+                (b2 &u8-vec) (s2 i64) (e2 i64)) -> i64
+    (let* ((a-digits (ident-all-digits? b1 s1 e1 (- e1 s1)))
+           (b-digits (ident-all-digits? b2 s2 e2 (- e2 s2)))
+           (l1 (- e1 s1))
+           (l2 (- e2 s2)))
+      (cond
+        ((and a-digits b-digits)
+          (cond
+            ((< l1 l2) -1)
+            ((> l1 l2) 1)
+            (t (lex-cmp-loop b1 s1 e1 b2 s2 e2 l1))))
+        (a-digits -1)
+        (b-digits 1)
+        (t
+          (lex-cmp-loop b1 s1 e1 b2 s2 e2 (if (< l1 l2) l1 l2))))))
+
+  ;; Identifier-by-identifier pre compare (`-1/0/1`): shorter prefix loses, else first unequal decides.
+  (def- cmp-pre-loop ((b1 &u8-vec) (i1 i64) (e1 i64)
+                      (b2 &u8-vec) (i2 i64) (e2 i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (>= i1 e1) (>= i2 e2))
+        (cond
+          ((and (>= i1 e1) (>= i2 e2)) 0)
+          ((>= i1 e1) -1)
+          (t 1)))
+      ((<= rem 0) 0)
+      (t
+       (let* ((j1 (ident-end b1 i1 e1 (- e1 i1)))
+              (j2 (ident-end b2 i2 e2 (- e2 i2)))
+              (c (cmp-id b1 i1 j1 b2 i2 j2)))
+         (if (not (= c 0))
+           c
+           (let* ((n1 (if (and (< j1 e1) (= (get-u8 b1 j1) 46)) (+ j1 1) j1))
+                  (n2 (if (and (< j2 e2) (= (get-u8 b2 j2) 46)) (+ j2 1) j2)))
+             (cmp-pre-loop b1 n1 e1 b2 n2 e2 (- rem 1))))))))
+
+  ;; Compare two already validated spans using their parsed metas (`-1/0/1`, build ignored).
+  (def- compare-validated ((buf1 &u8-vec) (m1 &i64-vec)
+                           (buf2 &u8-vec) (m2 &i64-vec)) -> i64
+    (let* ((ma1 (get-i64 m1 2))
+           (ma2 (get-i64 m2 2))
+           (mi1 (get-i64 m1 3))
+           (mi2 (get-i64 m2 3))
+           (pa1 (get-i64 m1 4))
+           (pa2 (get-i64 m2 4))
+           (f1 (get-i64 m1 9))
+           (f2 (get-i64 m2 9))
+           (hp1 (if (or (= f1 1) (= f1 3)) 1 0))
+           (hp2 (if (or (= f2 1) (= f2 3)) 1 0))
+           (ps1 (get-i64 m1 5))
+           (pe1 (get-i64 m1 6))
+           (ps2 (get-i64 m2 5))
+           (pe2 (get-i64 m2 6)))
+      (cond
+        ((< ma1 ma2) -1)
+        ((> ma1 ma2) 1)
+        ((< mi1 mi2) -1)
+        ((> mi1 mi2) 1)
+        ((< pa1 pa2) -1)
+        ((> pa1 pa2) 1)
+        ((and (= hp1 0) (= hp2 0)) 0)
+        ((and (= hp1 1) (= hp2 0)) -1)
+        ((and (= hp1 0) (= hp2 1)) 1)
+        (t
+          (cmp-pre-loop buf1 ps1 pe1 buf2 ps2 pe2 (+ (- pe1 ps1) (- pe2 ps2)))))))
+
+  ;; Zero-alloc exact SemVer 2.0.0 Section 11 precedence of two spans (`-1` less, `0` equal,
+  ;; `1` greater, build ignored) validating both spans into the two caller metas. Allocates
+  ;; nothing itself; the metas are consumed and not returned, so loops must mint fresh
+  ;; metas per call. On either invalid span the metas hold the error and 0 is returned.
+  (def semver-compare-with-meta ((buf1 &u8-vec) (pos1 i64) (end1 i64) (m1 !i64-vec)
+                                 (buf2 &u8-vec) (pos2 i64) (end2 i64) (m2 !i64-vec)) -> i64
+    (let* (((w1 !i64-vec) (semver-validate-into buf1 pos1 end1 m1))
+           ((w2 !i64-vec) (semver-validate-into buf2 pos2 end2 m2)))
+      (if (or (< (semver-meta-rc w1) 0) (< (semver-meta-rc w2) 0))
+        0
+        (compare-validated buf1 w1 buf2 w2))))
+
+  ;; Allocating exact SemVer 2.0.0 Section 11 precedence of two spans (`-1` less, `0` equal,
+  ;; `1` greater, build ignored). Assume both spans are valid; returns `0` on invalid
+  ;; input. Allocates two temporary 10-slot metas per call. `semver-compare-with-meta`
+  ;; allocates nothing itself but consumes its metas and returns no meta, so it cannot
+  ;; thread one meta through a loop either; only `semver-validate-into` threads the meta.
+  (def semver-compare ((buf1 &u8-vec) (pos1 i64) (end1 i64)
+                       (buf2 &u8-vec) (pos2 i64) (end2 i64)) -> i64
+    (semver-compare-with-meta buf1 pos1 end1 (semver-meta-new)
+                              buf2 pos2 end2 (semver-meta-new)))
+
+  ;; 6. Canonical Wire Size, Emit Check and Bulk Emitter
+  ;; Allocating exact wire byte length of a validated span (`end - pos`), or `-1` on invalid
+  ;; span. Allocates a fresh temporary 10-slot meta; use `semver-validate-into` with a
+  ;; reused caller meta for zero-alloc reuse.
+  (def semver-wire-size ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (let ((m (semver-validate-into buf pos end (semver-meta-new))))
+      (if (< (semver-meta-rc m) 0) -1 (- end pos))))
+
+  ;; Zero-alloc validate span and `out[wp..wp+ws)` capacity BEFORE emitting, writing the
+  ;; validation into the caller meta. Returns exact wire size on success, `-1` on invalid
+  ;; span/args, or `-12` if `out` is too small. Allocates nothing itself; the meta is
+  ;; consumed and not returned, so loops must mint a fresh meta per call.
+  (def semver-emit-check-with-meta ((buf &u8-vec) (pos i64) (end i64)
+                                    (dst-len i64) (wp i64) (meta !i64-vec)) -> i64
+    (let ((m (semver-validate-into buf pos end meta)))
+      (cond
+        ((< (semver-meta-rc m) 0) -1)
+        ((or (< dst-len 0) (< wp 0) (> wp dst-len)) -1)
+        ((> (- end pos) (- dst-len wp)) -12)
+        (t (- end pos)))))
+
+  ;; Allocating validate span and `out[wp..wp+ws)` capacity BEFORE emitting. Returns exact
+  ;; wire size on success, `-1` on invalid span/args, or `-12` if `out` is too small.
+  ;; Allocates a fresh temporary 10-slot meta per call. `semver-emit-check-with-meta`
+  ;; allocates nothing itself but consumes its meta, so loops must mint a fresh meta per
+  ;; call; only `semver-validate-into` threads the meta.
+  (def semver-emit-check ((buf &u8-vec) (pos i64) (end i64)
+                          (dst-len i64) (wp i64)) -> i64
+    (semver-emit-check-with-meta buf pos end dst-len wp (semver-meta-new)))
+
+  ;; Zero-alloc canonical emitter copying `buf[pos..end)` into `out[wp..wp+len)` after
+  ;; validating into the caller meta (bulk `u8-vec-copy`, no per-byte loop). Opens with an
+  ;; O(1) bounds/capacity check (no scan) and leaves `out` untouched on any failure.
+  ;; Callers know it will copy iff `semver-emit-check-with-meta` returns `>= 0` for the
+  ;; same arguments. Allocates nothing itself; the destination `!u8-vec` is returned for
+  ;; threading but the meta is consumed and not returned, so loops mint a fresh meta.
+  (def semver-emit-with-meta-into ((buf &u8-vec) (pos i64) (end i64)
+                                   (out !u8-vec) (wp i64) (meta !i64-vec)) -> !u8-vec
+    (cond
+      ((not (semver-span-valid? buf pos end)) out)
+      ((or (< wp 0) (> wp (u8-vec-len out))) out)
+      ((> (- end pos) (- (u8-vec-len out) wp)) out)
+      (t
+        (let ((m (semver-validate-into buf pos end meta)))
+          (if (< (semver-meta-rc m) 0)
+            out
+            (u8-vec-copy out wp buf pos (- end pos)))))))
+
+  ;; Allocating canonical emitter copying `buf[pos..end)` into `out[wp..wp+len)` after
+  ;; validation. Opens with an O(1) bounds/capacity check (no scan) and leaves `out`
+  ;; untouched on any failure. Allocates a fresh temporary 10-slot meta per call.
+  ;; `semver-emit-with-meta-into` allocates nothing itself but consumes its meta, so
+  ;; loops mint a fresh meta per call; only `semver-validate-into` threads the meta.
+  ;; Callers know it will copy iff `semver-emit-check` returns `>= 0` for the same arguments.
+  (def semver-emit-into ((buf &u8-vec) (pos i64) (end i64)
+                         (out !u8-vec) (wp i64)) -> !u8-vec
+    (semver-emit-with-meta-into buf pos end out wp (semver-meta-new)))
+
+  ;; Human-readable diagnostic message for SemVer checked-codec error codes `-1..-5` and `-12`.
+  (def semver-err-msg ((r i64)) -> str
+    (case r
+      (-1 "semver: bad args, bounds, or undersized meta")
+      (-2 "semver: expected digit, dot, or identifier")
+      (-3 "semver: leading zero")
+      (-4 "semver: numeric component overflow")
+      (-5 "semver: invalid character")
+      (-12 "semver: destination buffer too small")
+      (else "semver: malformed"))))

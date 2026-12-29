@@ -1,0 +1,631 @@
+;;; tests/stdlib/checked/semver_checked_test.aln -- Strict SemVer 2.0.0 Checked
+;;; Validator, Section 11 Precedence Comparator, Canonical Emitter, Zero-Alloc
+;;; Reuse and Multi-Target Test Suite (`--caps none --strict-types
+;;; --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import semver_checked :as sv)
+
+;; Copy string `s` into `!u8-vec` starting at index `i`.
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+(def- u8-from-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+;; Convert `buf[pos..pos+n)` into a string for equality checks.
+(def- u8-slice-to-str-loop ((sb !strbuf) (buf &u8-vec) (i i64) (end i64)) -> !strbuf
+  (if (fx>= i end)
+    sb
+    (u8-slice-to-str-loop (strbuf-push-byte! sb (u8-vec-ref buf i)) buf (fx+ i 1) end)))
+
+(def- u8-slice-to-str ((buf &u8-vec) (pos i64) (n i64)) -> str
+  (strbuf-to-str (u8-slice-to-str-loop (strbuf-new n) buf pos (fx+ pos n))))
+
+;; True iff all bytes in `buf[i..end)` equal `val`.
+(def- all-u8-eq? ((buf &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref buf i) val)) nil)
+    (t (all-u8-eq? buf (fx+ i 1) end val))))
+
+;; True iff all slots `i..end` of `v` equal `val`.
+(def- all-i64-eq? ((v &i64-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) end val))))
+
+;; Compare two `u8-vec` slices byte for byte over `[i..n)` (with lengths already checked).
+(def- u8-eq-loop ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a (fx+ ao i)) (u8-vec-ref b (fx+ bo i)))) nil)
+    (t (u8-eq-loop a ao b bo (fx+ i 1) n))))
+
+;; True iff `a[ao..ao+n)` equals `b[bo..bo+n)`.
+(def- u8-slice-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (n i64)) -> bool
+  (and (fx>= (u8-vec-len a) (fx+ ao n))
+       (fx>= (u8-vec-len b) (fx+ bo n))
+       (u8-eq-loop a ao b bo 0 n)))
+
+;; Copy `src[0..n)` into `dst[dp..dp+n)`.
+(def- copy-bytes ((dst !u8-vec) (dp i64) (src &u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-bytes (u8-vec-set dst (fx+ dp i) (u8-vec-ref src i)) dp src (fx+ i 1) n)))
+
+(def- clone-u8 ((src &u8-vec)) -> !u8-vec
+  (copy-bytes (u8-vec-make (u8-vec-len src) 0) 0 src 0 (u8-vec-len src)))
+
+;; Validate string `s` over its full span.
+(def- val-str ((s str)) -> i64
+  (let ((b (u8-from-str s)))
+    (sv/semver-validate b 0 (u8-vec-len b))))
+
+;; Check exact error code and absolute offset for string `s` with `777`-prefilled meta.
+(def- check-err-str ((s str) (code i64) (off i64)) -> bool
+  (let* ((b (u8-from-str s))
+         ((m !i64-vec) (sv/semver-validate-into b 0 (u8-vec-len b) (i64-vec-make 10 777))))
+    (and (fx= (i64-vec-ref m 0) code)
+         (fx= (i64-vec-ref m 1) off)
+         (all-i64-eq? m 2 10 -1))))
+
+;; Check all 10 slots for a valid string `s`.
+(def- check-ok-meta ((b &u8-vec) (pos i64) (end i64) (maj i64) (mi i64) (pa i64)
+                     (ps i64) (pe i64) (bs i64) (be i64) (feat i64)) -> bool
+  (let (((m !i64-vec) (sv/semver-validate-into b pos end (i64-vec-make 10 777))))
+    (and (fx= (i64-vec-ref m 0) end)
+         (fx= (i64-vec-ref m 1) -1)
+         (fx= (i64-vec-ref m 2) maj)
+         (fx= (i64-vec-ref m 3) mi)
+         (fx= (i64-vec-ref m 4) pa)
+         (fx= (i64-vec-ref m 5) ps)
+         (fx= (i64-vec-ref m 6) pe)
+         (fx= (i64-vec-ref m 7) bs)
+         (fx= (i64-vec-ref m 8) be)
+         (fx= (i64-vec-ref m 9) feat))))
+
+;; Compare two version strings (full spans).
+(def- cmp-str ((a str) (b str)) -> i64
+  (let* ((ba (u8-from-str a))
+         (bb (u8-from-str b)))
+    (sv/semver-compare ba 0 (u8-vec-len ba) bb 0 (u8-vec-len bb))))
+
+;; 1. Meta lifecycle, short-meta clearing, span helper and `pos=-1,end=-1` bounds.
+(def- check-short-metas ((ok &u8-vec) (k i64)) -> bool
+  (if (fx>= k 10)
+    t
+    (let (((sm !i64-vec) (sv/semver-validate-into ok 0 (u8-vec-len ok) (i64-vec-make k 777))))
+      (and (fx= (i64-vec-len sm) k)
+           (all-i64-eq? sm 0 k -1)
+           (fx= (sv/semver-meta-rc sm) -1)
+           (check-short-metas ok (fx+ k 1))))))
+
+(def- test-meta-and-bounds () -> bool
+  (let* ((b (u8-from-str "1.0.0"))
+         ((fresh !i64-vec) (sv/semver-meta-new)))
+    (and (fx= (i64-vec-len fresh) 10)
+         (all-i64-eq? fresh 0 10 -1)
+         (fx= (sv/semver-meta-rc fresh) -1)
+         (check-short-metas b 0)
+         (sv/semver-span-valid? b 0 5)
+         (sv/semver-span-valid? b 5 5)
+         (not (sv/semver-span-valid? b -1 -1))
+         (not (sv/semver-span-valid? b 0 6))
+         (not (sv/semver-span-valid? b 3 2))
+         (not (sv/semver-span-valid? b -1 5))
+         (not (sv/semver-span-valid? b 0 -1))
+         (not (sv/semver-valid? b -1 -1))
+         (fx= (sv/semver-validate b -1 -1) -1)
+         (fx= (sv/semver-wire-size b -1 -1) -1)
+         (fx= (sv/semver-emit-check b -1 -1 100 0) -1)
+         (not (sv/semver-valid? b 0 6))
+         (not (sv/semver-valid? b 3 2))
+         (not (sv/semver-valid? b 0 -1))
+         (fx= (sv/semver-validate b 0 6) -1)
+         (fx= (sv/semver-validate b 3 2) -1)
+         (fx= (sv/semver-validate b 0 -1) -1)
+         (let (((mn !i64-vec) (sv/semver-validate-into b -1 -1 (i64-vec-make 10 777)))
+               ((mp !i64-vec) (sv/semver-validate-into b -7 5 (i64-vec-make 10 777))))
+           (and (fx= (i64-vec-ref mn 0) -1)
+                (fx= (i64-vec-ref mn 1) -1)
+                (all-i64-eq? mn 2 10 -1)
+                (fx= (i64-vec-ref mp 0) -1)
+                (fx= (i64-vec-ref mp 1) -7)
+                (all-i64-eq? mp 2 10 -1)))
+         (sv/semver-valid? b 0 5)
+         (not (sv/semver-valid? b 5 5))
+         (fx= (sv/semver-validate b 5 5) -2)
+         (fx> (len (sv/semver-err-msg -1)) 8)
+         (fx> (len (sv/semver-err-msg -12)) 8)
+         (not (equal (sv/semver-err-msg -1) (sv/semver-err-msg -2)))
+         (not (equal (sv/semver-err-msg -3) (sv/semver-err-msg -4))))))
+
+;; 2. Core boundary matrix: overflow, empty, missing dot, invalid chars, hyphen.
+(def- test-core-matrix () -> bool
+  (and
+    (sv/semver-valid? (u8-from-str "0.0.0") 0 5)
+    (sv/semver-valid? (u8-from-str "1152921504606846975.0.0") 0 23)
+    (fx= (val-str "1152921504606846975.0.0") 23)
+    (sv/semver-valid? (u8-from-str "0.1152921504606846975.0") 0 23)
+    (sv/semver-valid? (u8-from-str "0.0.1152921504606846975") 0 23)
+    (check-err-str "1152921504606846976.0.0" -4 0)
+    (check-err-str "0.1152921504606846976.0" -4 2)
+    (check-err-str "0.0.1152921504606846976" -4 4)
+    (check-err-str "99999999999999999999.0.0" -4 0)
+    (check-err-str "" -2 0)
+    (check-err-str "1" -2 1)
+    (check-err-str "1." -2 2)
+    (check-err-str "1.0" -2 3)
+    (check-err-str "1.." -2 2)
+    (check-err-str ".0.0" -2 0)
+    (check-err-str "1.0.0." -5 5)
+    (check-err-str "v1.0.0" -2 0)
+    (check-err-str "1-0.0" -2 1)
+    (check-err-str "1a.0.0" -2 1)
+    (check-err-str "1.0.0!" -5 5)
+    (check-err-str "1.0.0 " -5 5)
+    (check-err-str "1.0.0_" -5 5)
+    (sv/semver-valid? (u8-from-str "1.0.0-a-b") 0 9)
+    (sv/semver-valid? (u8-from-str "1.0.0---") 0 8)
+    (check-err-str "1.0.0-" -2 6)
+    (check-err-str "1.0.0+" -2 6)
+    (check-err-str "1.0.0-+" -2 6)
+    (check-err-str "1.0.0-a+" -2 8)
+    (check-err-str "1.0.0-a..b" -2 8)
+    (check-err-str "1.0.0-a." -2 8)
+    (check-err-str "1.0.0-.a" -2 6)
+    (check-err-str "1.0.0-a_b" -5 7)
+    (check-err-str "1.0.0-a!" -5 7)
+    (check-err-str "1.0.0++" -5 6)
+    (check-err-str "1.0.0+a+b" -5 7)
+    ;; First failure wins left to right: an identifier failure before a bad byte
+    ;; reports the identifier error at its own offset, not the later `-5`.
+    (check-err-str "1.0.0-.!" -2 6)
+    (check-err-str "1.0.0-a..!" -2 8)
+    (check-err-str "1.0.0-01.!" -3 6)
+    (check-err-str "1.0.0-@" -5 6)
+    ;; 20-digit core components overflow (-4), not just 19-digit ones.
+    (check-err-str "10000000000000000000.0.0" -4 0)
+    (check-err-str "11529215046068469750.0.0" -4 0)))
+
+;; 3. Leading-zero matrix (core, pre numeric-only, pre alphanumeric, build).
+(def- test-leading-zeros () -> bool
+  (and
+    (check-err-str "01.0.0" -3 0)
+    (check-err-str "1.01.0" -3 2)
+    (check-err-str "1.0.01" -3 4)
+    (check-err-str "00.0.0" -3 0)
+    (sv/semver-valid? (u8-from-str "0.0.0") 0 5)
+    (sv/semver-valid? (u8-from-str "1.0.0-0") 0 7)
+    (check-err-str "1.0.0-00" -3 6)
+    (check-err-str "1.0.0-01" -3 6)
+    (check-err-str "1.0.0-1.01" -3 8)
+    (check-err-str "1.0.0-01.1" -3 6)
+    (check-err-str "1.0.0-alpha.01" -3 12)
+    (sv/semver-valid? (u8-from-str "1.0.0-01a") 0 9)
+    (sv/semver-valid? (u8-from-str "1.0.0-0a") 0 8)
+    (sv/semver-valid? (u8-from-str "1.0.0--01") 0 9)
+    (sv/semver-valid? (u8-from-str "1.0.0-a01") 0 9)
+    (sv/semver-valid? (u8-from-str "1.0.0+0") 0 7)
+    (sv/semver-valid? (u8-from-str "1.0.0+00") 0 8)
+    (sv/semver-valid? (u8-from-str "1.0.0+01") 0 8)
+    (sv/semver-valid? (u8-from-str "1.0.0+01.02") 0 11)
+    (sv/semver-valid? (u8-from-str "1.0.0-a+01") 0 10)
+    (check-err-str "1.0.0-0.01" -3 8)))
+
+;; 4. Exact meta slots on ok and err (777 prefill) plus `ok -> fail -> ok` reuse.
+(def- test-meta-exact-and-reuse () -> bool
+  (let* ((b1 (u8-from-str "1.2.3"))
+         (bpre (u8-from-str "1.0.0-alpha"))
+         (bbld (u8-from-str "1.0.0+build"))
+         (bboth (u8-from-str "1.0.0-alpha+001"))
+         (bbad (u8-from-str "01.0.0"))
+         ((m0 !i64-vec) (sv/semver-meta-new))
+         ((m1 !i64-vec) (sv/semver-validate-into b1 0 5 m0))
+         ((m2 !i64-vec) (sv/semver-validate-into bbad 0 6 m1))
+         (m2-ok (and (fx= (sv/semver-meta-rc m2) -3)
+                     (fx= (i64-vec-ref m2 0) -3)
+                     (fx= (i64-vec-ref m2 1) 0)
+                     (all-i64-eq? m2 2 10 -1)))
+         ((m3 !i64-vec) (sv/semver-validate-into b1 0 5 m2)))
+    (and (check-ok-meta b1 0 5 1 2 3 -1 -1 -1 -1 0)
+         (check-ok-meta bpre 0 11 1 0 0 6 11 -1 -1 1)
+         (check-ok-meta bbld 0 11 1 0 0 -1 -1 6 11 2)
+         (check-ok-meta bboth 0 15 1 0 0 6 11 12 15 3)
+         m2-ok
+         (fx= (sv/semver-meta-rc m3) 5)
+         (fx= (i64-vec-ref m3 0) 5)
+         (fx= (i64-vec-ref m3 1) -1)
+         (fx= (i64-vec-ref m3 2) 1)
+         (fx= (i64-vec-ref m3 3) 2)
+         (fx= (i64-vec-ref m3 4) 3)
+         (fx= (i64-vec-ref m3 5) -1)
+         (fx= (i64-vec-ref m3 6) -1)
+         (fx= (i64-vec-ref m3 7) -1)
+         (fx= (i64-vec-ref m3 8) -1)
+         (fx= (i64-vec-ref m3 9) 0))))
+
+;; 5. Exact absolute offsets for `start > 0` and `end < len`.
+(def- test-absolute-offsets () -> bool
+  (let* ((bx (u8-from-str "XX01.0.0YY"))
+         (bd (u8-from-str "XX1.0.0-alpha.01YY"))
+         (bt (u8-from-str "ZZ1."))
+         (bv (u8-from-str "1.0.0!"))
+         (bpos (u8-from-str "XX1.0.0YY"))
+         ((m1 !i64-vec) (sv/semver-validate-into bx 2 8 (i64-vec-make 10 777)))
+         ((m2 !i64-vec) (sv/semver-validate-into bd 2 16 (i64-vec-make 10 777)))
+         ((m3 !i64-vec) (sv/semver-validate-into bt 2 4 (i64-vec-make 10 777)))
+         ((m4 !i64-vec) (sv/semver-validate-into bv 0 5 (i64-vec-make 10 777)))
+         ((m5 !i64-vec) (sv/semver-validate-into bpos 2 7 (i64-vec-make 10 777))))
+    (and (fx= (sv/semver-meta-rc m1) -3)
+         (fx= (i64-vec-ref m1 1) 2)
+         (all-i64-eq? m1 2 10 -1)
+         (fx= (sv/semver-meta-rc m2) -3)
+         (fx= (i64-vec-ref m2 1) 14)
+         (fx= (sv/semver-meta-rc m3) -2)
+         (fx= (i64-vec-ref m3 1) 4)
+         (fx= (sv/semver-meta-rc m4) 5)
+         (fx= (sv/semver-meta-rc m5) 7)
+         (fx= (i64-vec-ref m5 2) 1)
+         (fx= (i64-vec-ref m5 5) -1)
+         (fx= (i64-vec-ref m5 9) 0)
+         (sv/semver-valid? bv 0 5)
+         (not (sv/semver-valid? bv 0 6)))))
+
+;; 6. Full Section 11 ladder plus core, numeric/alphanumeric and build-ignored cases.
+(def- test-compare-ladder () -> bool
+  (and
+    (fx= (cmp-str "1.0.0-alpha" "1.0.0-alpha.1") -1)
+    (fx= (cmp-str "1.0.0-alpha.1" "1.0.0-alpha") 1)
+    (fx= (cmp-str "1.0.0-alpha.1" "1.0.0-alpha.beta") -1)
+    (fx= (cmp-str "1.0.0-alpha.beta" "1.0.0-beta") -1)
+    (fx= (cmp-str "1.0.0-beta" "1.0.0-beta.2") -1)
+    (fx= (cmp-str "1.0.0-beta.2" "1.0.0-beta.11") -1)
+    (fx= (cmp-str "1.0.0-beta.11" "1.0.0-rc.1") -1)
+    (fx= (cmp-str "1.0.0-rc.1" "1.0.0") -1)
+    (fx= (cmp-str "1.0.0-alpha" "1.0.0-rc.1") -1)
+    (fx= (cmp-str "1.0.0-alpha" "1.0.0") -1)
+    (fx= (cmp-str "1.0.0-alpha" "1.0.0-alpha") 0)
+    (fx= (cmp-str "1.0.0" "1.0.1") -1)
+    (fx= (cmp-str "1.0.1" "1.1.0") -1)
+    (fx= (cmp-str "1.1.0" "2.0.0") -1)
+    (fx= (cmp-str "1.999.999" "2.0.0-0") -1)
+    (fx= (cmp-str "1.0.0-9" "1.0.0-alpha") -1)
+    (fx= (cmp-str "1.0.0-1" "1.0.0-a") -1)
+    (fx= (cmp-str "1.0.0-0" "1.0.0-0a") -1)
+    (fx= (cmp-str "1.0.0-9" "1.0.0-10") -1)
+    (fx= (cmp-str "1.0.0-99" "1.0.0-100") -1)
+    (fx= (cmp-str "1.0.0-10" "1.0.0-9") 1)
+    (fx= (cmp-str "1.0.0-a" "1.0.0-b") -1)
+    (fx= (cmp-str "1.0.0-alpha" "1.0.0-alphabet") -1)
+    (fx= (cmp-str "1.0.0-a" "1.0.0-a.b") -1)
+    (fx= (cmp-str "1.0.0-a.1" "1.0.0-a.1.0") -1)
+    (fx= (cmp-str "1.0.0" "1.0.0+build") 0)
+    (fx= (cmp-str "1.0.0+build1" "1.0.0+build2") 0)
+    (fx= (cmp-str "1.0.0-alpha+1" "1.0.0-alpha+2") 0)
+    (fx= (cmp-str "1.0.0-alpha" "1.0.0-alpha+build") 0)
+    (fx= (cmp-str "1.0.0" "01.0.0") 0)
+    (fx= (cmp-str "01.0.0" "02.0.0") 0)
+    (fx= (cmp-str "01.0.0" "2.0.0") 0)
+    (fx= (cmp-str "1.0.0-9999999999999999999" "1.0.0-10000000000000000000") -1)
+    (fx= (cmp-str "1.0.0-10000000000000000000" "1.0.0-9999999999999999999") 1)
+    (fx= (cmp-str "1.0.0-1000000000000000000000000" "1.0.0-999999999999999999999999") 1)
+    ;; Equal-length numeric identifiers compare lexicographically even past 18 digits.
+    (fx= (cmp-str "1.0.0-1000000000000000000" "1.0.0-1000000000000000001") -1)
+    (fx= (cmp-str "1.0.0-1000000000000000001" "1.0.0-1000000000000000000") 1)))
+
+;; 7. Wire size, emit check/into with canaries, round trip and failure untouched.
+(def- check-emit-roundtrip ((s str)) -> bool
+  (let* ((b (u8-from-str s))
+         (n (u8-vec-len b))
+         (ws (sv/semver-wire-size b 0 n))
+         ((keep !u8-vec) (u8-vec-make (fx+ n 40) 170))
+         (keep-len (u8-vec-len keep))
+         (wp 17)
+         ((dst !u8-vec) (sv/semver-emit-into b 0 n keep wp))
+         ((m !i64-vec) (sv/semver-validate-into dst wp (fx+ wp n) (sv/semver-meta-new))))
+    (and (fx= ws n)
+         (fx= (sv/semver-emit-check b 0 n keep-len wp) n)
+       (all-u8-eq? dst 0 wp 170)
+       (all-u8-eq? dst (fx+ wp n) (u8-vec-len dst) 170)
+       (u8-slice-eq? dst wp b 0 n)
+       (fx= (sv/semver-meta-rc m) (fx+ wp n))
+       (fx= (sv/semver-compare b 0 n dst wp (fx+ wp n)) 0)
+       (equal (u8-slice-to-str dst wp n) s))))
+
+(def- test-wire-and-emit () -> bool
+  (let* ((b (u8-from-str "1.0.0-alpha+001"))
+         (bad (u8-from-str "01.0.0"))
+         ((small !u8-vec) (u8-vec-make 10 170))
+         ((keep1 !u8-vec) (sv/semver-emit-into b 0 15 small 0)))
+    (and (check-emit-roundtrip "1.0.0")
+         (check-emit-roundtrip "1.0.0-alpha.1")
+         (check-emit-roundtrip "1.0.0+build")
+         (fx= (sv/semver-wire-size b 0 15) 15)
+         (fx= (sv/semver-wire-size bad 0 6) -1)
+         (fx= (sv/semver-emit-check b 0 15 14 0) -12)
+         (fx= (sv/semver-emit-check bad 0 6 100 0) -1)
+         (all-u8-eq? keep1 0 10 170)
+         (fx= (sv/semver-emit-check b 0 15 30 10) 15)
+         (fx= (sv/semver-emit-check b 0 15 20 21) -1)
+         (fx= (sv/semver-emit-check b 0 15 -1 0) -1)
+         (fx= (sv/semver-emit-check b 0 15 100 -1) -1)
+         ;; Exact-fit buffer with nonzero `wp` (`wp + wire-size == cap`).
+         (fx= (sv/semver-emit-check b 0 15 20 5) 15)
+         (let* ((exact20 (sv/semver-emit-into b 0 15 (u8-vec-make 20 170) 5)))
+           (and (u8-slice-eq? exact20 5 b 0 15) (all-u8-eq? exact20 0 5 170)))
+         (fx= (sv/semver-emit-check b 0 15 10 10) -12)
+         (fx= (sv/semver-emit-check b 0 15 15 0) 15)
+         (let* ((exact (u8-from-str "1.0.0-alpha+001"))
+                ((dst !u8-vec) (sv/semver-emit-into exact 0 15 (u8-vec-make 15 170) 0))
+                ((m !i64-vec) (sv/semver-validate-into dst 0 15 (sv/semver-meta-new))))
+           (and (u8-slice-eq? dst 0 exact 0 15)
+                (fx= (sv/semver-meta-rc m) 15)))
+         (let* ((src (u8-from-str "XX1.0.0YY"))
+                ((dst !u8-vec) (sv/semver-emit-into src 2 7 (u8-vec-make 20 170) 3))
+                ((m !i64-vec) (sv/semver-validate-into dst 3 8 (sv/semver-meta-new))))
+           (and (fx= (sv/semver-emit-check src 2 7 20 3) 5)
+                (all-u8-eq? dst 0 3 170)
+                (u8-slice-eq? dst 3 src 2 5)
+                (all-u8-eq? dst 8 20 170)
+                (fx= (sv/semver-meta-rc m) 8)))
+         (all-u8-eq? (sv/semver-emit-into b 0 15 (u8-vec-make 10 85) 10) 0 10 85)
+         (all-u8-eq? (sv/semver-emit-into bad 0 6 (u8-vec-make 30 85) 5) 0 30 85)
+         (all-u8-eq? (sv/semver-emit-into b 0 15 (u8-vec-make 10 85) 0) 0 10 85)
+         (all-u8-eq? (sv/semver-emit-into b 0 15 (u8-vec-make 30 85) -1) 0 30 85)
+         (all-u8-eq? (sv/semver-emit-into (u8-from-str "1.0.0") 0 5 (u8-vec-make 8 85) -1) 0 8 85)
+         (all-u8-eq? (sv/semver-emit-into (u8-from-str "1.0.0") 0 5 (u8-vec-make 8 85) -3) 0 8 85)
+         (all-u8-eq? (sv/semver-emit-into b -1 -1 (u8-vec-make 30 85) 0) 0 30 85))))
+
+;; 8. Long pre/build stress through validator, wire size, emitter and round trip.
+(def- push-repeat-loop ((sb !strbuf) (byte i64) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (push-repeat-loop (strbuf-push-byte! sb byte) byte (fx+ i 1) n)))
+
+(def- long-version-str ((pre-n i64) (build-n i64)) -> str
+  (let* ((tot (fx+ (fx+ 6 pre-n) (fx+ 1 build-n)))
+         ((sb0 !strbuf) (strbuf-new tot))
+         ((sb1 !strbuf) (strbuf-push-str! sb0 "1.0.0-"))
+         ((sb2 !strbuf) (push-repeat-loop sb1 97 0 pre-n))
+         ((sb3 !strbuf) (strbuf-push-byte! sb2 43)))
+    (strbuf-to-str (push-repeat-loop sb3 98 0 build-n))))
+
+(def- test-one-long ((pre-n i64) (build-n i64)) -> bool
+  (let* ((s (long-version-str pre-n build-n))
+         (b (u8-from-str s))
+         (n (u8-vec-len b))
+         (ws (sv/semver-wire-size b 0 n))
+         ((m !i64-vec) (sv/semver-validate-into b 0 n (i64-vec-make 10 777)))
+         (wp 11)
+         ((dst !u8-vec) (sv/semver-emit-into b 0 n (u8-vec-make (fx+ n 22) 170) wp))
+         ((m2 !i64-vec) (sv/semver-validate-into dst wp (fx+ wp n) (sv/semver-meta-new))))
+    (and (fx= n (fx+ (fx+ 6 pre-n) (fx+ 1 build-n)))
+         (fx= ws n)
+         (fx= (sv/semver-meta-rc m) n)
+         (fx= (i64-vec-ref m 1) -1)
+         (fx= (i64-vec-ref m 2) 1)
+         (fx= (i64-vec-ref m 5) 6)
+         (fx= (i64-vec-ref m 6) (fx+ 6 pre-n))
+         (fx= (i64-vec-ref m 7) (fx+ (fx+ 6 pre-n) 1))
+         (fx= (i64-vec-ref m 8) n)
+         (fx= (i64-vec-ref m 9) 3)
+         (fx= (sv/semver-emit-check b 0 n (u8-vec-len dst) wp) n)
+         (all-u8-eq? dst 0 wp 170)
+         (fx= (sv/semver-meta-rc m2) (fx+ wp n))
+         (u8-slice-eq? dst wp b 0 n)
+         (fx= (sv/semver-compare b 0 n dst wp (fx+ wp n)) 0))))
+
+(def- push-dotted-loop ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let (((sb1 !strbuf) (strbuf-push-byte! sb 97)))
+      (if (fx= (fx+ i 1) n)
+        sb1
+        (push-dotted-loop (strbuf-push-byte! sb1 46) (fx+ i 1) n)))))
+
+(def- test-dotted-long () -> bool
+  (let* ((ids 20000)
+         (pre-len (fx- (fx* ids 2) 1))
+         ((sb0 !strbuf) (strbuf-new (fx+ (fx+ 6 pre-len) 1)))
+         ((sb1 !strbuf) (strbuf-push-str! sb0 "1.0.0-"))
+         (s (strbuf-to-str (push-dotted-loop sb1 0 ids)))
+         (b (u8-from-str s))
+         (n (u8-vec-len b)))
+    (and (fx= n (fx+ 6 pre-len))
+         (fx= (sv/semver-wire-size b 0 n) n)
+         (sv/semver-valid? b 0 n)
+         (fx= (sv/semver-compare b 0 n b 0 n) 0))))
+
+(def- test-long-stress () -> bool
+  (and (test-one-long 50000 49993)
+       (test-one-long 1000 993)
+       (test-dotted-long)))
+
+;; 10. Zero-alloc `-with-meta` entry points: result parity with wrappers, invalid spans.
+;; Affine metas are consumed on pass, so every with-meta call below gets fresh metas.
+(def- test-with-meta-entry-points () -> bool
+  (let* ((a (u8-from-str "1.0.0-alpha"))
+         (b (u8-from-str "1.0.0-alpha.1"))
+         (bad (u8-from-str "01.0.0"))
+         (c (sv/semver-compare-with-meta a 0 11 (sv/semver-meta-new) b 0 13 (sv/semver-meta-new)))
+         (c2 (sv/semver-compare-with-meta b 0 13 (sv/semver-meta-new) a 0 11 (sv/semver-meta-new)))
+         (cb (sv/semver-compare-with-meta bad 0 6 (sv/semver-meta-new) a 0 11 (sv/semver-meta-new)))
+         (w (sv/semver-emit-check-with-meta a 0 11 50 7 (sv/semver-meta-new)))
+         (w12 (sv/semver-emit-check-with-meta a 0 11 10 5 (sv/semver-meta-new)))
+         (wb (sv/semver-emit-check-with-meta bad 0 6 50 0 (sv/semver-meta-new)))
+         ((sm !i64-vec) (sv/semver-meta-new))
+         ((dst !u8-vec) (sv/semver-emit-with-meta-into a 0 11 (u8-vec-make 30 170) 7 sm)))
+    (and (fx= c -1)
+         (fx= c2 1)
+         (fx= cb 0)
+         (fx= w 11)
+         (fx= w12 -12)
+         (fx= wb -1)
+         (u8-slice-eq? dst 7 a 0 11)
+         (all-u8-eq? dst 0 7 170)
+         (all-u8-eq? dst 18 30 170))))
+
+;; 12. Meta slot edges (9-slot metas refused, 13-slot metas accepted) and compares
+;; over spans not at position 0 (`1.0.02.0.0` with spans at 0 and 5; absolute
+;; absolute pre-release offsets). A span's absolute offsets come from its meta,
+;; so a stale or zero-based offset would mis-compare here.
+(def- test-meta-slot-edges () -> bool
+  (let* ((a (u8-from-str "1.0.0-alpha"))
+         (b (u8-from-str "1.0.0-alpha.1"))
+         (sp (u8-from-str "1.0.02.0.0"))
+         (pp (u8-from-str "1.0.0-alpha1.0.0-beta"))
+         (c9l (sv/semver-compare-with-meta a 0 11 (i64-vec-make 9 777) b 0 13 (sv/semver-meta-new)))
+         (c9r (sv/semver-compare-with-meta a 0 11 (sv/semver-meta-new) b 0 13 (i64-vec-make 9 777)))
+         (c13 (sv/semver-compare-with-meta a 0 11 (i64-vec-make 13 777) b 0 13 (i64-vec-make 13 777)))
+         (c13r (sv/semver-compare-with-meta b 0 13 (i64-vec-make 13 777) a 0 11 (i64-vec-make 13 777)))
+         (w13 (sv/semver-emit-check-with-meta a 0 11 50 7 (i64-vec-make 13 777)))
+         (e13 (sv/semver-emit-with-meta-into a 0 11 (u8-vec-make 30 170) 7 (i64-vec-make 13 777)))
+         ((m13 !i64-vec) (sv/semver-validate-into a 0 11 (i64-vec-make 13 777)))
+         (spc (sv/semver-compare-with-meta sp 0 5 (sv/semver-meta-new) sp 5 10 (sv/semver-meta-new)))
+         (spc2 (sv/semver-compare-with-meta sp 5 10 (sv/semver-meta-new) sp 0 5 (sv/semver-meta-new)))
+         (ppc (sv/semver-compare-with-meta pp 0 11 (sv/semver-meta-new) pp 11 21 (sv/semver-meta-new))))
+    (and (fx= c9l 0)
+         (fx= c9r 0)
+         (fx= c13 -1)
+         (fx= c13r 1)
+         (fx= w13 11)
+         (u8-slice-eq? e13 7 a 0 11)
+         (fx= (sv/semver-meta-rc m13) 11)
+         (fx= (i64-vec-ref m13 10) 777)
+         (fx= (i64-vec-ref m13 12) 777)
+         (fx= spc -1)
+         (fx= spc2 1)
+         (fx= ppc -1)
+         (fx= (sv/semver-compare sp 0 5 sp 5 10) -1)
+         (fx= (sv/semver-compare pp 0 11 pp 11 21) -1))))
+
+;; 11. Early rejection at scale: the first offending byte decides, the bytes after are never scanned.
+(def- fill-u8-loop ((out !u8-vec) (i i64) (n i64) (byte i64)) -> !u8-vec
+  (if (fx>= i n) out (fill-u8-loop (u8-vec-set out i byte) (fx+ i 1) n byte)))
+
+;; Buffer of ``prefix`` followed by `n` copies of ``digit``.
+(def- hostile-buf ((prefix str) (n i64) (digit i64)) -> u8-vec
+  (let* ((head (u8-from-str prefix))
+         (n0 (u8-vec-len head)))
+    (fill-u8-loop (copy-bytes (u8-vec-make (fx+ n0 n) 0) 0 head 0 n0) n0 (fx+ n0 n) digit)))
+
+(def- reject-loop ((buf &u8-vec) (n i64) (code i64) (off i64)) -> bool
+  (if (fx<= n 0)
+    t
+    (let (((m !i64-vec) (sv/semver-validate-into buf 0 (u8-vec-len buf) (sv/semver-meta-new))))
+      (and (fx= (sv/semver-meta-rc m) code)
+           (fx= (i64-vec-ref m 1) off)
+           (reject-loop buf (fx- n 1) code off)))))
+
+;; An invalid byte, a core leading zero and a core overflow are each followed by a 1 MiB digit
+;; tail. Immediate rejection keeps this loop at milliseconds; scanning each tail would walk 128 MiB.
+(def- test-early-reject () -> bool
+  (let* ((pre (hostile-buf "1.0.0-!" 1048576 49))
+         (lead (hostile-buf "01" 1048576 49))
+         (ovf (hostile-buf "9" 1048576 49))
+         ((m1 !i64-vec) (sv/semver-validate-into pre 0 (u8-vec-len pre) (sv/semver-meta-new)))
+         ((m2 !i64-vec) (sv/semver-validate-into lead 0 (u8-vec-len lead) (sv/semver-meta-new)))
+         ((m3 !i64-vec) (sv/semver-validate-into ovf 0 (u8-vec-len ovf) (sv/semver-meta-new))))
+    (and (fx= (sv/semver-meta-rc m1) -5)
+         (fx= (i64-vec-ref m1 1) 6)
+         (fx= (sv/semver-meta-rc m2) -3)
+         (fx= (i64-vec-ref m2 1) 0)
+         (fx= (sv/semver-meta-rc m3) -4)
+         (fx= (i64-vec-ref m3 1) 0)
+         (reject-loop pre 128 -5 6))))
+
+;; Steady-state differential zero-alloc probe: `n` iterations, each calling all four
+;; zero-alloc entry points (`semver-validate-into` threaded, the other three with
+;; metas minted per iteration, because affine metas are consumed on pass and cannot
+;; be collected into a list or returned in `values`). `gc-probe-control` repeats the
+;; same validation threading and the same minted metas and buffer, but calls nothing
+;; instead. Exact ALLOC_BYTES equality between `gc-probe` and `gc-probe-control` at
+;; the same `n` under `--gc-stats` is the 0-bytes-per-function evidence.
+;; Probe algebra per iteration: `17 + (-3) + 0 + 17 + 49`.
+(def- probe-spin ((buf &u8-vec) (bad &u8-vec) (n i64) (m !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((v !i64-vec) (sv/semver-validate-into buf 0 17 m))
+           (vr (sv/semver-meta-rc v))
+           ((w !i64-vec) (sv/semver-validate-into bad 0 6 v))
+           (wr (sv/semver-meta-rc w))
+           (cmp (sv/semver-compare-with-meta buf 0 17 (sv/semver-meta-new)
+                                              buf 0 17 (sv/semver-meta-new)))
+           (chk (sv/semver-emit-check-with-meta buf 0 17 64 0 (sv/semver-meta-new)))
+           ((o !u8-vec) (sv/semver-emit-with-meta-into buf 0 17 (u8-vec-make 64 170) 0
+                                                        (sv/semver-meta-new)))
+           (ob (u8-vec-ref o 0)))
+      (probe-spin buf bad (fx- n 1) w
+                  (fx+ (fx+ (fx+ (fx+ (fx+ acc vr) wr) cmp) chk) ob)))))
+
+;; Control iteration: identical setup and in-loop minting and buffer, but no calls
+;; at all (minted metas are only read, so an allocation planted inside ANY of the
+;; four entry points makes probe and control differ).
+;; Algebra per iteration: `(-1)` threaded-meta read + `(-1)` x4 minted reads + `170`.
+(def- control-spin ((buf &u8-vec) (bad &u8-vec) (n i64) (m &i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* ((mr (sv/semver-meta-rc m))
+           (r1 (sv/semver-meta-rc (sv/semver-meta-new)))
+           (r2 (sv/semver-meta-rc (sv/semver-meta-new)))
+           (r3 (sv/semver-meta-rc (sv/semver-meta-new)))
+           (r4 (sv/semver-meta-rc (sv/semver-meta-new)))
+           ((o !u8-vec) (u8-vec-make 64 170))
+           (ob (u8-vec-ref o 0)))
+      (control-spin buf bad (fx- n 1) m
+                    (fx+ (fx+ (fx+ (fx+ (fx+ acc mr) r1) r2) r3) (fx+ r4 ob))))))
+
+(def gc-probe ((n i64)) -> str
+  (let* ((b (u8-from-str "1.0.0-beta.11+001"))
+         (bad (u8-from-str "01.0.0"))
+         ((m !i64-vec) (sv/semver-meta-new))
+         (acc (probe-spin b bad n m 0)))
+    (if (fx= acc (fx* n 80))
+      "SEMVER_CHECKED_ALLOC_OK"
+      "SEMVER_CHECKED_ALLOC_BAD")))
+
+(def gc-probe-control ((n i64)) -> str
+  (let* ((b (u8-from-str "1.0.0-beta.11+001"))
+         (bad (u8-from-str "01.0.0"))
+         ((m !i64-vec) (sv/semver-meta-new))
+         (acc (control-spin b bad n m 0)))
+    (if (fx= acc (fx* n 165))
+      "SEMVER_CHECKED_ALLOC_OK"
+      "SEMVER_CHECKED_ALLOC_BAD")))
+
+;; 9. Zero-alloc reuse loop plus `valid?`/`validate` agreement sweep.
+(def- reuse-loop ((buf &u8-vec) (meta !i64-vec) (rem i64)) -> bool
+  (let ((n (u8-vec-len buf)))
+    (if (fx<= rem 0)
+      (fx= (sv/semver-meta-rc meta) n)
+      (let (((m1 !i64-vec) (sv/semver-validate-into buf 0 n meta)))
+        (if (not (fx= (sv/semver-meta-rc m1) n))
+          nil
+          (reuse-loop buf m1 (fx- rem 1)))))))
+
+(def- test-reuse () -> bool
+  (let ((b (u8-from-str "1.0.0-beta.11+001")))
+    (and (sv/semver-valid? b 0 17)
+         (not (sv/semver-valid? b 0 4))
+         (fx= (sv/semver-wire-size b 0 17) 17)
+         (reuse-loop b (sv/semver-meta-new) 500))))
+
+(def main () -> str
+  (cond
+    ((not (test-meta-and-bounds)) (error "semver_checked_test: meta/bounds failed"))
+    ((not (test-core-matrix)) (error "semver_checked_test: core failed"))
+    ((not (test-leading-zeros)) (error "semver_checked_test: leading-zero failed"))
+    ((not (test-meta-exact-and-reuse)) (error "semver_checked_test: meta exact failed"))
+    ((not (test-absolute-offsets)) (error "semver_checked_test: offsets failed"))
+    ((not (test-compare-ladder)) (error "semver_checked_test: compare failed"))
+    ((not (test-wire-and-emit)) (error "semver_checked_test: wire/emit failed"))
+    ((not (test-long-stress)) (error "semver_checked_test: long failed"))
+    ((not (test-early-reject)) (error "semver_checked_test: early reject failed"))
+    ((not (test-with-meta-entry-points)) (error "semver_checked_test: with-meta failed"))
+    ((not (test-meta-slot-edges)) (error "semver_checked_test: slot edges failed"))
+    ((not (test-reuse)) (error "semver_checked_test: reuse failed"))
+    (t "SEMVER_CHECKED_OK ALL_TESTS_PASSED")))
