@@ -955,10 +955,10 @@
                (fast-preflight-wops raw p2 end (fx+ i 1) n tid pk rem2))))))))
 
   ;; Decode scalar Mv items after preflight or with inline bounds, budget and ASCII checks.
+  ;; The header and each checked blob charge leave a nonnegative remaining budget.
   (def- fast-dec-dbvals-u ((raw str) (off i64) (end i64) (i i64) (ncols i64) (rem i64) (chk bool)
                            (out (!vec dbt/DbVal))) -> (values (? (vec dbt/DbVal)) i64 i64)
     (cond
-      ((and chk (fx< rem 0)) (values nil off rem))
       ((fx>= i ncols) (values out off rem))
       ((fx>= off end) (values nil off rem))
       (t
@@ -966,7 +966,7 @@
          (bind (dv next rem1)
                (cond
                  ((fx<= tag 2)
-                  (values (cond ((fx= tag 0) (dbt/DbNull)) ((fx= tag 1) (dbt/DbBool nil)) (t (dbt/DbBool t))) p rem))
+                  (values (if (fx= tag 0) (dbt/DbNull) (dbt/DbBool (fx= tag 2))) p rem))
                  ((fx= tag 3)
                   (if (and chk (fx> (fx+ p 8) end))
                     (values nil off rem)
@@ -1007,13 +1007,13 @@
       (fast-dec-dbvals-u raw q end 0 nc rem chk (vec-make nc (dbt/DbNull)))))
 
   ;; Unified monotone-PK write-op fast decoder for table snapshot ts: validates delta-only ops in one pass when is-1p is
-  ;; true, else decodes preflighted ops with vcache. Returns (values ops drops status vcache dirty? corrupt-id).
+  ;; true, else decodes preflighted ops with vcache. Each checked op preserves the nonnegative budget.
+  ;; Returns (values ops drops status vcache dirty? corrupt-id).
   (def- fast-dec-wops-u ((ts en/TableSnap) (raw str) (off i64) (end i64) (i i64) (n i64) (tid i64) (prev-pk i64)
                          (rem i64) (is-1p bool) (ops (list cd/WriteOp)) (drops (list (pair i64 i64)))
                          (vc vv/VerifiedCache) (dirty bool))
       -> (values (list cd/WriteOp) (list (pair i64 i64)) i64 vv/VerifiedCache bool (? vv/VerifiedSegId))
     (cond
-      ((and is-1p (fx< rem 0)) (values nil nil -1 vc dirty nil))
       ((fx>= i n)
        (if (and is-1p (not (fx= off end)))
          (values nil nil -1 vc dirty nil)
@@ -1051,7 +1051,8 @@
     (let ((rlen (len raw))
           (no-vr (vv/make-vblkresult vc nil nil nil)))
       (if (or (fx< rlen 36) (fx> rlen (pr/ADMQ-MAX-BYTES))
-              (not (string-eq-at raw 0 "ADMQ"))
+              ;; "ADMQ" in little-endian byte order.
+              (not (fx= (bytes-u32-at raw 0) 1364018241))
               (not (fx= (bytes-u32-at raw 4) (pr/ADMP-VERSION)))
               (not (fx= (bytes-u32-at raw 8) rlen))
               (not (fx= (bytes-u32-at raw 12) (pr/OP-WRITE)))
