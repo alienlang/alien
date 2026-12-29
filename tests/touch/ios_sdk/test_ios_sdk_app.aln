@@ -69,7 +69,7 @@
 ;; Compile the same typed entries as the shipping targets. Extra leaves are only for the projection.
 (def- native ((label str) (target str) (out str) (dir str) (shared str) (entry str) (extra (list str))) -> Job !exec
   (job label 180 (append (list "env" (cat "IOS_APP_SHARED=" shared) "build/alien-run" "--lib-dir" "lib" (cat (sdk-dir) "/build_app.aln")
-                               (sh/getenv-or "S31A_ALIEN" "build/alien") target out dir entry) extra)))
+                               "build/alien" target out dir entry) extra)))
 
 ;; Keep the projection and visibility bridge out of normal and AOT builds.
 (def- projection ((label str) (target str) (dir str) (out str)) -> Job
@@ -865,7 +865,7 @@
   (progn
     (sh/exec-cmd (list "mount" "--bind" "/dev/null" "/usr/bin/timeout") "")
     (if (or (sh/which "timeout") (sh/which "gtimeout")) 77
-      (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" (cat (sdk-dir) "/build_app.aln") (sh/getenv-or "S31A_ALIEN" "build/alien")
+      (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" (cat (sdk-dir) "/build_app.aln") "build/alien"
                                   "aarch64-apple-ios" out (pic-dir) (cat (pic-dir) "/alienpic_main.als")) "")))
         (if (= (at r 0) 0) 0 (progn (print (cat (at r 1) (at r 2))) 9))))))
 
@@ -880,16 +880,7 @@
     (if (or (null cc) (null objcopy)) (progn (print "[SKIP] iOS SDK app double: needs clang or gcc and objcopy") 0)
       (sh/with-temp-dir "ios-sdk-app"
         (lambda ((tmp str)) -> i64
-          (if (s31a-p tmp) (run-in cc objcopy tmp) (no-compiler)))))))
-;; True if the compiler takes a call through a typed function pointer, which S3-1a brings and the app needs.
-(def- s31a-p ((tmp str)) -> bool (!exec !fs !try)
-  (progn (sh/write-atomic (cat tmp "/s31a.als") "(def f ((g (c-fn ((a i64)) -> i64))) -> i64 (return (call-fn-ptr g 1)))\n" 420)
-    (= (at (sh/exec-cmd (list "timeout" "60" (sh/getenv-or "S31A_ALIEN" "build/alien") "--alien-s" "--target" "x86-64-linux" "--allow-extern-c" "--file" (cat tmp "/s31a.als") "--out-obj" (cat tmp "/s31a.o")) "") 0) 0)))
-;; A build/alien without S3-1a skips. A compiler that S31A_ALIEN names must have it.
-(def- no-compiler () -> i64 (!exec !io)
-  (let ((named (sh/getenv-or "S31A_ALIEN" "")))
-    (print (if (equal named "") "[SKIP] iOS SDK app: build/alien has no S3-1a, and S31A_ALIEN names no compiler" (cat "[FAIL] iOS SDK app: " named ", which S31A_ALIEN names, has no S3-1a")))
-    (if (equal named "") 0 1)))
+          (run-in cc objcopy tmp))))))
 (def- run-in ((cc (list str)) (objcopy str) (tmp str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
   (let* ((ms (append (controls) (mutants))) (as (mutant-apps tmp ms 0)))
     (build-all cc objcopy tmp (append (apps tmp (roots)) as))

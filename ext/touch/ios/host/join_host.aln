@@ -11,7 +11,6 @@
 ;;;   AlienPic and the opt-in Kit. A name that the host does not define is an error.
 ;;; - `where ALIEN OUT.als [EXTRA.als ...]` names the definition of a compile error, since the compiler does not. It replaces one body
 ;;;   at a time by a stub until the error goes away or changes. If several have the same error, it names those that fail on their own.
-;;; S31A_ALIEN in the environment names a compiler with S3-1a in place of ALIEN, until every build/alien has it.
 ;;; HOST_DIR in the environment replaces the folder of the files, for planted faults.
 
 (import sh :as sh)
@@ -52,7 +51,7 @@
 (def- limited () -> (list str) !exec (if (null (sh/which "timeout")) nil (list "timeout" "120")))
 ;; Compiles one object, and returns the compiler's text on failure, else "".
 (def- compile ((alien str) (flags (list str)) (src str) (out str)) -> str !exec
-  (let ((r (sh/exec-cmd (append (limited) (cons (sh/getenv-or "S31A_ALIEN" alien) (list "--alien-s" "--allow-extern-c")) (append flags (list "--file" src "--out-obj" out))) "")))
+  (let ((r (sh/exec-cmd (append (limited) (cons alien (list "--alien-s" "--allow-extern-c")) (append flags (list "--file" src "--out-obj" out))) "")))
     (if (= (at r 0) 0) "" (cat (at r 1) (at r 2) "failed"))))
 (def- ios-flags ((target str) (minos str)) -> (list str) (list "--target" target "--minos" minos "-Os"))
 (def- checked () -> (list str) (list "--allow-fp-simd" "--allow-static-mut" "--verify-ir"))

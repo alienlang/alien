@@ -26,7 +26,7 @@ From the repository root:
 ./examples/alienpic/ios/build_ios_bundle.aln
 ```
 
-This compiles `examples/alienpic/alienpic.aln` into `alienpic.ambc`, emits the Typed Alien-S app entry object (no Alien runtime) and `am_sdk_symbols_{ios,sim}_arm64.o` linked with `-Wl,-e,_alienpic_ios_main`, and packages 240 photos, 12 portraits and the AppIcon into `GeneratedResources/Assets.xcassets/`. Pass `--direct-arm64` to also emit a standalone device Mach-O object. If `build/alien` does not support Alien-S `extern-c`, set `S31A_ALIEN` to a compiler that does.
+This compiles `examples/alienpic/alienpic.aln` into `alienpic.ambc`, emits the Typed Alien-S app entry object (no Alien runtime) and `am_sdk_symbols_{ios,sim}_arm64.o` linked with `-Wl,-e,_alienpic_ios_main`, and packages 240 photos, 12 portraits and the AppIcon into `GeneratedResources/Assets.xcassets/`. Pass `--direct-arm64` to also emit a standalone device Mach-O object.
 
 For AOT, set `ALIEN_TOUCH_EMBED_AOT=1` for the bundle builder and the install or archive script. Set `ALIENPIC_AOT_OBJECT` in `LocalSigning.xcconfig` or on the `xcodebuild` command line to the absolute path of `build/alienpic_module_ios_arm64.o` (device) or `build/alienpic_module_sim_arm64.o` (simulator). Leave it unset for bytecode builds. To omit unused bytecode from AOT, delete `GeneratedResources/alienpic.ambc` after bundling and use `--skip-bundle` or generate the project manually. `--skip-bundle` also keeps the previously built AOT entry object. The scripts otherwise rebuild the bundle and restore the file.
 

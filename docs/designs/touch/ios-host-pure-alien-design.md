@@ -11,8 +11,7 @@
 - **State:** complete. `AMUIKitHost.m` is a shell of 64 lines. On Linux the host passes with a fault at every message and allocation, and whole
   pages and five apps give the same text as the Objective-C host. In real UIKit, iPhone 17 Pro simulator, iOS 26.2, the view trees of the five apps
   are the same too, also after taps. No physical device yet.
-- **It needs a compiler with S3-1a**, for typed function pointers and `extern-c`, and the C struct results that main has had since `0ded15bf7c`.
-  Nothing here can land before S3-1a is on main.
+- **It needs the Alien-S C ABI of `9d8c34e153` (S3-1a)**, for typed function pointers and `extern-c`.
 - **Safety is the price.** Hosted code logs a mistake and goes on. A trap in `.als` ends the user's app. Hence the rules below.
 
 ## Files
@@ -174,7 +173,6 @@ Messages for each call, on the same counting runtime as the Objective-C function
 ## Testing
 
 - `tests/touch/ios_host/test_ios_host.aln` links each probe with the shipped files, the real C engine and a generic Objective-C double.
-  `S31A_ALIEN` names the compiler until `build/alien` has S3-1a; without one the test skips.
 - **The double is hostile on purpose.** Its objects are handles with bit 63 set. Each block of the host's memory ends at a closed page, and a freed
   one stays closed, so an overrun or a use after free ends the process.
 - **Fault runs:** a probe named `fault_...` runs again for each message and each allocation of its steps, in a process of its own, with one fault at that

@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch_kit/ios/test_touch_kit_ios.aln -- Runs the shipped iOS TouchKit on Linux against kit_double.aln, then plants faults in it.
 ;;;
-;;; - The Kit is Typed Alien-S and needs a compiler with S3-1a. S31A_ALIEN names one until build/alien has it. Without one this skips.
+;;; - The Kit is Typed Alien-S.
 ;;; - join_touch_kit.aln makes the source, so the test and the app compile the same files. kit_main.aln has the cases.
 ;;; - A fault changes one shipped file. It counts only if it compiles and the check that it names fails. The table in kit_faults.aln
 ;;;   has a fault for each guard.
@@ -15,7 +15,6 @@
 
 (def- kit-dir () -> str "ext/touch_kit/ios")
 (def- test-dir () -> str "tests/touch_kit/ios")
-(def- s31a () -> str !exec (sh/getenv-or "S31A_ALIEN" "build/alien"))
 (def- command ((argv (list str))) -> str !exec
   (let ((r (sh/exec-cmd (cons "timeout" (cons "120" argv)) ""))) (if (= (at r 0) 0) (at r 1) (error (cat (str (car argv)) " failed: " (at r 1) (at r 2))))))
 
@@ -31,7 +30,7 @@
   (let ((src (cat out ".als")))
     (command (list "env" (cat "TOUCH_KIT_DIR=" dir) "build/alien-run" "--lib-dir" "lib" (cat (kit-dir) "/join_touch_kit.aln") "join" src (cat (test-dir) "/parse_leaves.als")))
     (sh/write-atomic src (renamed (read-file src)) 420)
-    (command (list (s31a) "--alien-s" "--target" "x86-64-linux" "--allow-extern-c" "--allow-fp-simd" "--allow-static-mut" level "--file" src "--out-obj" out))
+    (command (list "build/alien" "--alien-s" "--target" "x86-64-linux" "--allow-extern-c" "--allow-fp-simd" "--allow-static-mut" level "--file" src "--out-obj" out))
     out))
 (def- service-object ((file str) (out str)) -> str !exec
   (progn (command (list "build/alien" "--alien-s" "--verify-ir" "--target" "x86-64-linux" "-O2" "--file" file "--out-obj" out)) out))
@@ -39,7 +38,7 @@
 (def- build-shared ((tmp str)) -> i64 !exec
   (progn
     (command (list "build/alien" "--caps" "ffi,io" "--lib-dir" "lib" "--lib-dir" (test-dir) "-O2" "--file" (cat (test-dir) "/kit_main.aln") "--out-obj" (cat tmp "/main.o")))
-    (command (list (s31a) "--alien-s" "--allow-static-mut" "--allow-extern-c" "--target" "x86-64-linux" "-O2" "--file" (cat (test-dir) "/kit_double_data.als") "--out-obj" (cat tmp "/data.o")))
+    (command (list "build/alien" "--alien-s" "--allow-static-mut" "--allow-extern-c" "--target" "x86-64-linux" "-O2" "--file" (cat (test-dir) "/kit_double_data.als") "--out-obj" (cat tmp "/data.o")))
     (command (list "build/alien" "--alien-s" "--verify-ir" "--target" "x86-64-linux" "-O2" "--file" "ext/touch/core/am_native_service.als" "--out-obj" (cat tmp "/service.o")))
     0))
 (def- link ((cc str) (tmp str) (kit str) (service str) (out str)) -> str !exec
@@ -70,9 +69,9 @@
     (if (or (null qemu) (null cc)) (progn (print "[SKIP] TouchKit on arm64: qemu-aarch64 or aarch64-linux-gnu-gcc not found") 0)
       (progn
         (command (list "build/alien" "--caps" "ffi,io" "--lib-dir" "lib" "--target" "aarch64-linux" "-O2" "--file" (cat (test-dir) "/kit_main.aln") "--out-obj" (o "main.o")))
-        (command (list (s31a) "--alien-s" "--allow-static-mut" "--allow-extern-c" "--target" "aarch64-linux" "-O2" "--file" (cat (test-dir) "/kit_double_data.als") "--out-obj" (o "data.o")))
+        (command (list "build/alien" "--alien-s" "--allow-static-mut" "--allow-extern-c" "--target" "aarch64-linux" "-O2" "--file" (cat (test-dir) "/kit_double_data.als") "--out-obj" (o "data.o")))
         (command (list "build/alien" "--alien-s" "--verify-ir" "--target" "aarch64-linux" "-O2" "--file" "ext/touch/core/am_native_service.als" "--out-obj" (o "service.o")))
-        (command (list (s31a) "--alien-s" "--verify-ir" "--target" "aarch64-linux" "--allow-extern-c" "--allow-fp-simd" "--allow-static-mut" "-Os" "--file" (cat tmp "/kit-Os.o.als") "--out-obj" (o "kit.o")))
+        (command (list "build/alien" "--alien-s" "--verify-ir" "--target" "aarch64-linux" "--allow-extern-c" "--allow-fp-simd" "--allow-static-mut" "-Os" "--file" (cat tmp "/kit-Os.o.als") "--out-obj" (o "kit.o")))
         (let ((r (sh/exec-cmd (list "timeout" "120" (str cc) "-static" (o "main.o") (o "kit.o") (o "data.o") (o "service.o") "-lpthread" "-lm" "-o" (o "run")) "")))
           (if (not (= (at r 0) 0)) (progn (print (cat "[SKIP] TouchKit on arm64: the cross compiler does not link: " (first-line (cat (at r 1) (at r 2) "\n")))) 0)
             (let* ((got (output (list "env" "KIT_CASE=quick" (str qemu) (o "run")))) (ok (clean-p got))) (print (cat (if ok "[OK] TouchKit probes on arm64" "[FAIL] TouchKit probes on arm64") got)) (if ok 0 1))))))))
@@ -155,10 +154,10 @@
 ;; and the object has no name of a reload.
 (def- ios ((tmp str) (target str) (platform str) (ld (? str)) (ar (? str))) -> i64 (!exec !fs !fs-ro !io !try)
   (let* ((o (lambda ((n str)) -> str (cat tmp "/" n "-" target))) (kit (o "kit.o")) (root (o "root.o")) (plain (o "plain.o")) (lib (o "libkit.a")))
-    (command (list "build/alien-run" "--lib-dir" "lib" (cat (kit-dir) "/join_touch_kit.aln") "object" (s31a) target "17.0" kit))
+    (command (list "build/alien-run" "--lib-dir" "lib" (cat (kit-dir) "/join_touch_kit.aln") "object" "build/alien" target "17.0" kit))
     (if (or (null ld) (null ar)) (progn (print (cat "[OK] " target " object passes --verify-ir")) 0)
       (let ((leaf (lambda ((out str) (text str)) -> str (progn (sh/write-atomic (cat out ".als") text 420)
-                    (command (list (s31a) "--alien-s" "--allow-extern-c" "--target" target "--minos" "17.0" "-Os" "--file" (cat out ".als") "--out-obj" out))
+                    (command (list "build/alien" "--alien-s" "--allow-extern-c" "--target" target "--minos" "17.0" "-Os" "--file" (cat out ".als") "--out-obj" out))
                     out)))
             (args (lambda ((out str) (obj str)) -> (list str) (list (str ld) "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-undefined" "dynamic_lookup" "-dead_strip" "-no_uuid" "-no_adhoc_codesign" "-e" "_root" "-o" out obj))))
         (leaf root "(extern-c attach ((a i64)) -> i64 \"am_touch_kit_attach\")\n(def root ((a i64)) -> i64 (return (attach a)))\n")
@@ -177,9 +176,6 @@
 
 ;; ---- Main ----
 
-(def- s31a-p ((tmp str)) -> bool (!exec !fs !try)
-  (progn (sh/write-atomic (cat tmp "/s31a.als") "(def f ((g (c-fn ((a i64)) -> i64))) -> i64 (return (call-fn-ptr g 1)))\n" 420)
-    (= (at (sh/exec-cmd (list "timeout" "60" (s31a) "--alien-s" "--target" "x86-64-linux" "--allow-extern-c" "--file" (cat tmp "/s31a.als") "--out-obj" (cat tmp "/s31a.o")) "") 0) 0)))
 (def- run-all ((cc str) (tmp str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
   (let* ((_ (build-shared tmp)) (runs (+ (header) (run-level cc tmp "-O2") (run-level cc tmp "-Os") (memcheck tmp (sh/which "valgrind")) (arm64 tmp))) (n (length (f/faults)))
          (missed (if (= runs 0) (survivors (sh/run-parallel (jobs) (specs tmp 0 n)) 0) n)) (ld (sh/which "ld64.lld"))
@@ -191,14 +187,9 @@
     (print (if (= bad 0) (cat "[PASS-WITH-SKIPS] test_touch_kit_ios (" (str n) " planted faults caught)") (cat "[FAIL] test_touch_kit_ios: " (str runs) " runs, " (str missed) " faults not caught, " (str apple) " iOS checks")))
     (if (= bad 0) 0 1)))
 
-;; A build/alien without S3-1a skips. A compiler that S31A_ALIEN names must have it.
-(def- no-compiler () -> i64 (!exec !io)
-  (let ((named (sh/getenv-or "S31A_ALIEN" "")))
-    (print (if (equal named "") "[SKIP] iOS TouchKit: build/alien has no S3-1a, and S31A_ALIEN names no compiler" (cat "[FAIL] iOS TouchKit: " named ", which S31A_ALIEN names, has no S3-1a")))
-    (if (equal named "") 0 1)))
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
   (let ((cc (or (sh/which "clang") (sh/which "gcc"))) (v (sys-argv)))
     (cond ((null cc) (print "[SKIP] iOS TouchKit: clang or gcc not found") 0)
           ((and (= (len v) 4) (equal (at v 1) "--fault")) (one-fault cc (at v 2) (or (s/parse-pos-int (at v 3)) 0)))
           (t (sh/with-temp-dir "touch-kit-ios"
-               (lambda ((tmp str)) -> i64 (if (s31a-p tmp) (run-all cc tmp) (no-compiler))))))))
+               (lambda ((tmp str)) -> i64 (run-all cc tmp)))))))
