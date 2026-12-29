@@ -772,7 +772,7 @@
 
 ;; The scripts that take --jobs and divide it among workers of their own.
 (def- takes-jobs ((id str)) -> bool
-  (pairp (member id (list "abi" "kernels" "mobile" "runtime" "w7_kernels" "builds" "speech"))))
+  (pairp (member id (list "abi" "kernels" "mobile" "runtime" "w7_kernels" "builds" "speech" "format" "plan"))))
 
 ;; The job spec of one suite: a child script through build/alien-run, or this binary with --suite. Each runs in its own
 ;; session, so a time limit or a signal to this runner also stops the workers that the suite started.

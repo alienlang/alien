@@ -2,8 +2,10 @@
 ;;; only results that prove their own completeness.
 ;;;
 ;;; A suite makes one Worker per independent group of checks and calls run-pool. Each worker is a command that prints only
-;;; verdict lines ([PASS], [PASS-WITH-SKIPS], [SKIP] or [FAIL]) or [INFO] diagnostics, on either stream, and calls finish
-;;; last. run-pool prints all output in submission order and returns (failures . skips).
+;;; verdict lines ([PASS], [PASS-WITH-SKIPS], [SKIP] or [FAIL] at the start of the line) and [INFO] diagnostics (at the
+;;; start of the line, never a verdict, and never carrying [PASS], [PASS-WITH-SKIPS], [SKIP] or [FAIL]), on either stream;
+;;; it ends with a finish record and prints at least one verdict. run-pool prints all output in submission order and
+;;; returns (failures . skips).
 ;;;
 ;;; Processes. lib/devtools_mods/proc_group.aln runs every worker in its own session (its own process group where the host
 ;;; has no trusted setsid), ends the whole group at the deadline, and does the same when this process dies. A janitor shell
@@ -106,6 +108,14 @@
     (or (s/starts-with line "[PASS]") (s/starts-with line "[PASS-WITH-SKIPS]") (s/starts-with line "[SKIP]")
         (s/starts-with line "[FAIL]")))
 
+  ;; Whether a line is an informational note that never counts as a verdict.
+  (def- info-p ((line str)) -> bool (s/starts-with line "[INFO]"))
+
+  ;; Whether an informational note carries a verdict tag, which would hide the verdict from the counts.
+  (def- info-hidden-p ((line str)) -> bool
+    (and (info-p line) (or (s/contains line "[PASS]") (s/contains line "[PASS-WITH-SKIPS]")
+                           (s/contains line "[SKIP]") (s/contains line "[FAIL]"))))
+
   ;; The number after key in a record field, or -1.
   (def- field ((word str) (key str)) -> i64
     (let ((n (if (and (s/starts-with word key) (fx< (len word) 20)) (s/parse-uint (sub word (len key) (len word))) nil)))
@@ -117,8 +127,8 @@
       (if (and (pairp (cdr rev)) (equal (car rev) "")) (cadr rev) "")))
 
   ;; Check a normal exit of worker id: (vec failures skips problem). Failed checks that the worker reports properly are
-  ;; plain failures with no problem. Any other line counts as diagnostics when the worker fails, and refuses its result
-  ;; when it claims success.
+  ;; plain failures with no problem. [INFO] notes are diagnostics and never verdicts, and one carrying a verdict tag is
+  ;; refused. Any other line counts as diagnostics when the worker fails, and refuses its result when it claims success.
   (def- check-exit ((id str) (o Outcome)) -> (tuple i64 i64 str)
     (let* ((rec (last-line (outcome-out o)))
            (words (s/split-char rec " "))
@@ -128,11 +138,12 @@
            (all (append (s/split-lines (outcome-out o)) (s/split-lines (outcome-err o))))
            (marks (len (keep all (lambda ((l str)) -> bool (s/contains l (mark))))))
            (body (keep all (lambda ((l str)) -> bool (not (s/contains l (mark))))))
-           (junk (keep body (lambda ((l str)) -> bool (not (or (verdict-p l) (s/starts-with l "[INFO]"))))))
-           (verdicts (keep body verdict-p))
+           (junk (keep body (lambda ((l str)) -> bool (and (not (verdict-p l)) (not (info-p l))))))
+           (verdicts (keep body (lambda ((l str)) -> bool (verdict-p l))))
            (f (len (keep body (lambda ((l str)) -> bool (s/starts-with l "[FAIL]")))))
            (k (len (keep body (lambda ((l str)) -> bool (s/starts-with l "[SKIP]")))))
            (hidden (keep body (lambda ((l str)) -> bool (s/contains l "[FAIL]"))))
+           (hidden-info (keep body (lambda ((l str)) -> bool (info-hidden-p l))))
            (rc (outcome-rc o))
            (why (cond
                   ((not (or (fx= rc 0) (fx= rc 1))) "died before it finished")
@@ -140,6 +151,7 @@
                   ((not (fx= marks 1)) "has more than one completion record")
                   ((not (equal (nth 1 words) id)) (cat "has the completion record of another worker: " rec))
                   ((not (equal rec (record id skips fails))) (cat "has a malformed completion record: " rec))
+                  ((pairp hidden-info) (cat "hides a verdict behind [INFO]: " (car hidden-info)))
                   ((null verdicts) "printed no verdict")
                   ((not (fx= skips k)) (cat "reported " (str skips) " skips but printed " (str k) " [SKIP] lines"))
                   ((and (fx= rc 0) (pairp hidden)) (cat "passed but printed a failure: " (car hidden)))
