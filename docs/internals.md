@@ -1426,7 +1426,7 @@ registers, including for immediates shifted by 12. Register `cmp` and `tst` read
   unaffected. The one exemption is a generic ADT constructor the compiler generated: its body only stores its
   parameters behind the variant tag, so the producer keeps `(__xa_vec_lit <tag>)` as the body of its interface stub
   ([`xa-xif-ctor-body`](../src/xa_comp_mod_iface.aln#L1035)) and an importer records the name as a proven constructor
-  ([`xa-xif-put-xctor`](../src/xa_comp_mod_iface.aln#L1441)) when that tag belongs to the ADT the stub
+  ([`xa-xif-put-xctor`](../src/xa_comp_mod_iface.aln#L1443)) when that tag belongs to the ADT the stub
   returns. The proof comes from the producer alone and is never inferred from a signature: a user function or an
   override of a constructor, whatever its name and type, publishes no proof and stays refused, and a build with
   `--check-contracts` trusts none. A constructor of an effect-parameterized ADT takes the `keep-cap` branch of

@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- XAO interface extraction checks reserved names before export visibility, without treating unexpanded macro
+  arguments as code. Macro-free modules receive one frontend scan; expanded macro results still get shape checks.
 - AArch64 IR verification preserves read-only table provenance through a scaled integer offset, so loaded table
   bytes can be passed to local leaves. Writes, escapes, shifted table addresses and unproved offsets within a function remain rejected.
 - **IR verifier condition flags:** AArch64 in-place `subs` uses the result for sign and zero tests and does not

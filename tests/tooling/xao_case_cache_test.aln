@@ -165,6 +165,13 @@
                          (list "quasiquote-with-defmacro" "(defmacro inc (v) (+ v 1))\n(module m (export Quasiquote make-Quasiquote quasiquote-x) (defstruct Quasiquote (x i64)))\n(import m :only (Quasiquote make-Quasiquote quasiquote-x))\n(def main () (quasiquote-x (make-Quasiquote 7)))\n" nil "7")
                          (list "def-only" "(module m (export Def make-Def def-x) (defstruct Def (x i64)))\n(import m :only (Def make-Def def-x))\n(def main () (def-x (make-Def 8)))\n" nil "8")
                          (list "defmacro-only" "(module m (export Defmacro make-Defmacro defmacro-x) (defstruct Defmacro (x i64)))\n(import m :only (Defmacro make-Defmacro defmacro-x))\n(def main () (defmacro-x (make-Defmacro 9)))\n" nil "9")
+                         ;; Macro arguments are syntax data until expansion, not malformed Alien expressions.
+                         (list "macro-arg-let" "(module m (export f) (defmacro grab (spec) (nth 1 spec)) (def f () -> i64 (grab (let 7))))\n(import m :only (f))\n(def main () (f))\n" nil "7")
+                         (list "macro-arg-case" "(module m (export f) (defmacro ignore-it (x) (list (quote +) 20 22)) (def f () (ignore-it (case 3 3))))\n(import m :only (f))\n(def main () (f))\n" nil "42")
+                         (list "macro-arg-dotted-pair" "(module m (export f) (defmacro pair-sum (p) `(+ ,(car p) ,(cdr p))) (def f () (pair-sum (20 . 22))))\n(import m :only (f))\n(def main () (f))\n" nil "42")
+                         ;; Expansion results still receive the ordinary special-form shape checks.
+                         (list "macro-result-let" "(module m (export f) (defmacro bad () (list (quote let) 7)) (def f () (bad)))\n(import m :only (f))\n(def main () (f))\n" "Malformed let")
+                         (list "macro-result-case" "(module m (export f) (defmacro bad () (list (quote case) 3 3)) (def f () (bad)))\n(import m :only (f))\n(def main () (f))\n" "Malformed case clauses")
                          ;; An import alias is not a local binder: xa-std-* aliases are allowed everywhere.
                          (list "alias-std" "(module m2 (def x () 7))\n(import m2 :as xa-std-z)\n(def main () 7)\n" nil "7")
                          ;; The same file with a defmacro defined must still pass in alien-eval.
@@ -186,6 +193,12 @@
                          (list "xa-alias-in-module-after-top-import-with-defmacro" "(defmacro inc (v) (list (quote +) v 1))\n(module m2 (def y () 8))\n(import m2 :as ok)\n(module m (import m2 :as __xa_z) (def x () 7))\n(def main () 7)\n" "Forbidden internal compiler op")
                          ;; A forbidden internal op in the name list is refused identically by all three paths.
                          (list "forbidden-import" "(module m (export __xa_setq) (def x () 7))\n(import m :only (__xa_setq))\n(def main () 7)\n" "Forbidden internal compiler op in user code: __xa_setq")
+                         ;; Reserved-name checks precede undefined-export collection, with or without macros.
+                         (list "forbidden-module-export" "(module m (export __xa_setq) (def x () 7))\n(def main () 7)\n" "Forbidden internal compiler op in user code: __xa_setq")
+                         (list "forbidden-module-export-with-macro" "(module m (export __xa_setq) (defmacro grab (spec) (nth 1 spec)) (def x () (grab (let 7))))\n(def main () 7)\n" "Forbidden internal compiler op in user code: __xa_setq")
+                         (list "forbidden-import-with-macro" "(module m (export __xa_setq) (defmacro grab (spec) (nth 1 spec)) (def x () (grab (let 7))))\n(import m :only (__xa_setq))\n(def main () 7)\n" "Forbidden internal compiler op in user code: __xa_setq")
+                         (list "undefined-module-export" "(module m (export missing) (def x () 7))\n(def main () 7)\n" "Module error: exported symbol missing is not defined in module m")
+                         (list "undefined-module-export-with-macro" "(module m (export missing) (defmacro grab (spec) (nth 1 spec)) (def x () (grab (let 7))))\n(def main () 7)\n" "Module error: exported symbol missing is not defined in module m")
                          (list "forbidden-export" "(def main () 7)\n(export main __xa_setq)\n" "Forbidden internal compiler op in user code: __xa_setq")
                          ;; A malformed (export main (case 3 3)) entry is refused identically by all three paths.
                          (list "malformed-export-case" "(def main () 7)\n(export main (case 3 3))\n" "Malformed case clauses")
