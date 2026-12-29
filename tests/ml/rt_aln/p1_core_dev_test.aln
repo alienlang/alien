@@ -437,6 +437,7 @@
   (let* ((bad (drv-err "query" 1))
          (n (chk-eq n0 (probe-row m (map "major" (cons 'ok 8))) '("sm_80" "Mock-A100-SXM4-80GB") "sm_80"))
          (n (chk-eq n (car (probe-row m (map "major" (cons 'ok 10) "minor" (cons 'ok 3)))) "sm_103" "sm_103"))
+         (n (chk-eq n (car (probe-row m (map "major" (cons 'ok 99) "minor" (cons 'ok 9)))) "sm_999" "sm_999"))
          (n (chk-eq n (car (probe-row m (map "major" bad))) "sm_80" "unknown major version"))
          (n (chk-eq n (car (probe-row m (map "minor" bad))) "sm_80" "unknown minor version"))
          (n (chk-eq n (car (probe-row m (map "major" (cons 'ok 100)))) "sm_80" "impossible major version"))
