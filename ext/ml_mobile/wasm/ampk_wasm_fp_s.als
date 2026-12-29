@@ -1,5 +1,5 @@
-;;; SIMD128 binary32 kernels for the AMPK Wasm tiers: A8 quantization (include/ampk_kernels.h).
-;;; Bit-exact with the scalar tier.
+;;; SIMD128 binary32 kernels for the AMPK Wasm tiers: A8 quantization and the f32 dot product
+;;; (include/ampk_kernels.h). Bit-exact with the scalar tier.
 ;;;
 ;;; V8 rebuilds a vector literal at each use when a loop has more than one exit, and the pointer check of a group is an
 ;;; exit. A vector loaded before the loop stays in its register, so the loops take their constants from this table. Rows
@@ -117,3 +117,22 @@
   (return (call-leaf quant_blocks (ptr-addr x) k (ptr-addr out) 32)))
 (def ampk_quant_a8_256_wasm ((x (ptr f32)) (k usize) (out (ptr u8 mut))) -> usize
   (return (call-leaf quant_blocks (ptr-addr x) k (ptr-addr out) 256)))
+
+;; Exact 0-ULP f32 dot of n values at x and y, with the scalar tier's pairwise order.
+;; Eight products per iteration into two partials, then a scalar tail and pairwise fold.
+(def ampk_dot_f32_wasm ((x (ptr f32)) (y (ptr f32)) (n usize)) -> f32
+  (local-buf pbuf 32)
+  (let* ((lo f32x4 (v128-splat-f32 0.0)) (hi f32x4 (v128-splat-f32 0.0)) (e i64 0))
+    (while (<= (+ e 8) n)
+      (set! lo (v128-f32x4-add lo (v128-f32x4-mul (ptr-load-v128-f32 x e) (ptr-load-v128-f32 y e))))
+      (set! hi (v128-f32x4-add hi (v128-f32x4-mul (ptr-load-v128-f32 x (+ e 4)) (ptr-load-v128-f32 y (+ e 4)))))
+      (set! e (+ e 8)))
+    (put-v128-f32! pbuf 0 lo)
+    (put-v128-f32! pbuf 16 hi)
+    (let ((j i64 0))
+      (while (< e n)
+        (put-f32! pbuf (* j 4) (f32+ (load-f32 pbuf (* j 4)) (f32* (ptr-load-f32 x e) (ptr-load-f32 y e))))
+        (set! j (+ j 1))
+        (set! e (+ e 1))))
+    (return (f32+ (f32+ (f32+ (load-f32 pbuf 0) (load-f32 pbuf 4)) (f32+ (load-f32 pbuf 8) (load-f32 pbuf 12)))
+                  (f32+ (f32+ (load-f32 pbuf 16) (load-f32 pbuf 20)) (f32+ (load-f32 pbuf 24) (load-f32 pbuf 28)))))))
