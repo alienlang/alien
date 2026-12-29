@@ -138,13 +138,56 @@
 ;; The variability is the mean of eight nearest-neighbor distances, offset by 2.1.
 (def- cep-spread ((cm f64-vec) (a i64) (sum f64)) -> f64
   (if (fx= a 8) (f64- (f64/ sum 8.0) 2.1) (cep-spread cm (fx+ a 1) (f64+ sum (cep-min cm a 0 1.0e15)))))
-;; Check the current state, not the one-block-delayed trace used by the network oracle.
-(def- features-ok ((st sc/SchedState)) -> bool
+;; Build the DCT-II basis from cos(pi * (j + 0.5) * i / 22), with the orthonormal DC weight.
+;; Use exact zero at odd multiples of pi/2 before evaluating the other cosines.
+(def- dct22-table ((k i64) (out !f64-vec)) -> f64-vec
+  (if (fx= k 484) out
+    (let* ((j (fx/ k 22)) (i (fxmod k 22)) (phase (fx* (fx+ (fx* 2 j) 1) i))
+           (coef (cond ((fx= i 0) (f64sqrt 0.5))
+                       ((fx= (fxmod phase 44) 22) 0.0)
+                       (t (mp/cos (f64/ (f64* 3.141592653589793 (f64 phase)) 44.0))))))
+      (dct22-table (fx+ k 1) (f64-vec-set out k coef)))))
+;; Check every shipped cosine against the independently computed basis rounded to f32.
+(def- dct22-table-ok ((got f64-vec) (want f64-vec) (k i64)) -> bool
+  (or (fx= k 484)
+      (and (f64= (f64-vec-ref got k) (f32-bits->f64 (f64->f32-bits (f64-vec-ref want k))))
+           (dct22-table-ok got want (fx+ k 1)))))
+;; Scalar DCT-II sum for output i, with input j at table index j*22+i.
+(def- dct22-sum ((dct f64-vec) (src f64-vec) (i i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j 22) acc (dct22-sum dct src i (fx+ j 1) (f64+ acc (f64* (f64-vec-ref src j) (f64-vec-ref dct (fx+ (fx* 22 j) i)))))))
+;; Scalar orthonormal DCT-II output i of src under table dct.
+(def- dct22-out ((dct f64-vec) (src f64-vec) (i i64)) -> f64
+  (f64* (f64sqrt (f64/ 2.0 22.0)) (dct22-sum dct src i 0 0.0)))
+;; Features 34..39 are the first six outputs of a 22-point DCT of the normalized correlation, with -1.3/-0.9 offsets.
+(def- feat34-ok ((ft f64-vec) (ex f64-vec) (dct f64-vec) (i i64)) -> bool
+  (or (fx= i 6)
+    (let ((off
+            (cond
+              ((fx= i 0) 1.3)
+              ((fx= i 1) 0.9)
+              (t 0.0))))
+      (and (near-abs (f64-vec-ref ft (fx+ 34 i)) (f64- (dct22-out dct ex i) off) 0.001)
+           (feat34-ok ft ex dct (fx+ i 1))))))
+;; Absolute cepstra: current cmem row is the 22-point DCT of the log energies with -12/-4 offsets.
+(def- abs-ceps-ok ((cm f64-vec) (ly f64-vec) (dct f64-vec) (m i64) (k i64)) -> bool
+  (or (fx= k 22)
+    (let ((off
+            (cond
+              ((fx= k 0) 12.0)
+              ((fx= k 1) 4.0)
+              (t 0.0))))
+      (and (near-abs (f64-vec-ref cm (fx+ (fx* 22 m) k)) (f64- (dct22-out dct ly k) off) 0.001)
+           (abs-ceps-ok cm ly dct m (fx+ k 1))))))
+;; Use the current frame's rn_exp and rn_ly inputs from library state with the test's DCT basis.
+(def- features-ok ((st sc/SchedState) (dct f64-vec)) -> bool
   (let ((ii (region st "rn_i")) (ft (region st "rn_feat")) (cm (region st "rn_cmem")))
     (or (f64= (f64-vec-ref ii 2) 1.0)
-        (and (ceps-ok ft cm (fxmod (fx+ (f64->int (f64-vec-ref ii 1)) 7) 8) 0)
-             (near-abs (f64-vec-ref ft 40) (f64* 0.01 (f64- (f64-vec-ref ii 3) 300.0)) 0.00001)
-             (near-abs (f64-vec-ref ft 41) (cep-spread cm 0 0.0) 0.002)))))
+        (let ((m (fxmod (fx+ (f64->int (f64-vec-ref ii 1)) 7) 8)))
+          (and (ceps-ok ft cm m 0)
+               (feat34-ok ft (region st "rn_exp") dct 0)
+               (abs-ceps-ok cm (region st "rn_ly") dct m 0)
+               (near-abs (f64-vec-ref ft 40) (f64* 0.01 (f64- (f64-vec-ref ii 3) 300.0)) 0.00001)
+               (near-abs (f64-vec-ref ft 41) (cep-spread cm 0 0.0) 0.002))))))
 ;; ---- Runs ----
 (def- voice ((k i64) (i i64) (s i64) (acc (list f64))) -> (list f64)
   (if (fx>= i 480) (reverse acc)
@@ -154,26 +197,27 @@
 (def- voice-block ((prog sc/Program) (st sc/SchedState) (k i64)) -> sc/SchedOut
   (mono prog st (voice k 0 (fx+ 3 k) nil) 480))
 ;; Runs n blocks. The trace of a block comes out during the next one, and its state is the one after it ran.
-(def- run ((prog sc/Program) (st sc/SchedState) (w f64-vec) (k i64) (n i64) (m Mem) (gf f64-vec) (seen i64)) -> bool
+(def- run ((prog sc/Program) (st sc/SchedState) (w f64-vec) (dct f64-vec) (k i64) (n i64) (m Mem) (gf f64-vec) (seen i64)) -> bool
   (if (fx>= k n)
     (fx>= seen (fx- n 2))
     (let* ((o (voice-block prog st k))
            (tr (out-chan o 1))
            (st1 (sc/schedout-state o)))
-      (and (features-ok st1)
+      (and (features-ok st1 dct)
         (if (or (fx= k 0) (f64= (f64-vec-ref tr 87) 1.0))
-          (run prog st1 w (fx+ k 1) n m (region st1 "rn_gf") seen)
+          (run prog st1 w dct (fx+ k 1) n m (region st1 "rn_gf") seen)
           (if-some (m1 (frame w tr m))
-            (and (bins-ok gf tr (edges) 0 0) (run prog st1 w (fx+ k 1) n m1 (region st1 "rn_gf") (fx+ seen 1)))
+            (and (bins-ok gf tr (edges) 0 0) (run prog st1 w dct (fx+ k 1) n m1 (region st1 "rn_gf") (fx+ seen 1)))
             nil))))))
 ;; State after the first block.
 (def- warm ((prog sc/Program)) -> sc/SchedState (sc/schedout-state (voice-block prog (start prog 48000) 0)))
-(def- t-run ((fused bool) (n i64)) -> bool
-  (let ((prog (nrn/rnnoise-trace-program fused))) (run prog (start prog 48000) (region (warm prog) "rn_w") 0 n (blank-mem) (f64-vec-make 484 0.0) 0)))
+(def- t-run ((fused bool) (n i64) (dct f64-vec)) -> bool
+  (let ((prog (nrn/rnnoise-trace-program fused))) (run prog (start prog 48000) (region (warm prog) "rn_w") dct 0 n (blank-mem) (f64-vec-make 484 0.0) 0)))
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (let ((st (warm (nrn/rnnoise-trace-program t))))
+  (let ((st (warm (nrn/rnnoise-trace-program t))) (dct (dct22-table 0 (f64-vec-make 484 0.0))))
     (first-fail
-      (list (and (fx= (weights-ok (rnw/rnnoise-packed-weights-vals) (region st "rn_w") 0) 87508) (slices-ok (rnw/RNNOISE-TENSOR-SLICES) 0) (fx= (digest (rnw/rnnoise-packed-weights-vals) 2166136261) 632639788))
-            (bands-ok (edges) 0 0 (region st "rn_eb_b") (region st "rn_eb_w")) (t-run t 9) (t-run nil 4)
+      (list (and (dct22-table-ok (region st "rn_dct22") dct 0)
+                 (fx= (weights-ok (rnw/rnnoise-packed-weights-vals) (region st "rn_w") 0) 87508) (slices-ok (rnw/RNNOISE-TENSOR-SLICES) 0) (fx= (digest (rnw/rnnoise-packed-weights-vals) 2166136261) 632639788))
+            (bands-ok (edges) 0 0 (region st "rn_eb_b") (region st "rn_eb_w")) (t-run t 9 dct) (t-run nil 4 dct)
             (and (t-band-energy t) (t-band-energy nil))) 1)))
