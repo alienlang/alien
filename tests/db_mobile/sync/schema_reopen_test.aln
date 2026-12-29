@@ -5,9 +5,16 @@
 ;;; may pass. Group 9 (schema_reopen_admission.aln) checks open admission separately, with labeled
 ;;; checks on a migrated database, and does not go through register replay.
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else the 1-based failing group index.
-;;; Topic checks live beside this file in schema_reopen_*.aln.
+;;; Topic checks live beside this file in schema_reopen_*.aln. Group 12 is here: it checks the
+;;; recovery decisions behind an open, on the files of a migrated device and on small logs.
 
+(import result :as res)
+(import db_mobile.log :as lg)
+(import db_mobile.segment :as sg)
+(import db_mobile.recover :as rc)
 (import admq_device_fixtures :as fx)
+(import schema_reopen_device :only (Dev file new-dev))
+(import schema_reopen_steps :only (SOpen SCkpt add-col must data))
 (import schema_reopen_placement :only (place-cases other-cases))
 (import schema_reopen_refused :only (refused-cases bad-frames bad-sizes))
 (import schema_reopen_extend :only (extend-cases))
@@ -15,6 +22,126 @@
 (import schema_reopen_crash :only (crash-cases))
 (import schema_reopen_damaged :only (damaged-cases))
 (import schema_reopen_admission :only (admission-cases))
+
+;; Compare numbers under a label of group 12.
+(def- same ((name str) (want i64) (got i64)) -> bool
+  (fx/chk (cat "recovery: " name ": got " (fx/dec got) ", expected " (fx/dec want)) (fx= got want)))
+;; Minus the code of a recovery error, or what `value` reads from the result.
+(def- (code a) ((r (res/Result a rc/RecErr)) (value (fn (a) i64))) -> i64
+  (match r ((res/Ok x) (value x)) ((res/Err e) (fx- 0 (rc/rec-err-code e)))))
+;; Manifest that an open of d selects.
+(def- selected ((d Dev)) -> sg/Manifest
+  (match (rc/open-select (file d "manifest.0") (file d "manifest.1"))
+    ((res/Ok p) (sg/slotpick-manifest p)) ((res/Err _) (error "recovery: select"))))
+;; Bytes of the listed segments of d.
+(def- seg-files ((d Dev) (segs (list sg/SegEntry)) (acc (map str str))) -> (map str str)
+  (if (null segs) acc
+    (let ((nm (sg/segentry-name (car segs)))) (seg-files d (cdr segs) (put acc nm (file d nm))))))
+;; Manifest m with another schema version, structures, segments and feature flags.
+(def- changed ((m sg/Manifest) (sver i64) (structs (list sg/StructEntry)) (segs (list sg/SegEntry))
+               (feat i64)) -> sg/Manifest
+  (sg/make-manifest-feat (sg/manifest-generation m) (sg/manifest-dur-mode m)
+                         (sg/manifest-dur-class m) (sg/manifest-heap-budget m)
+                         (sg/manifest-schema-fp m) sver
+                         (sg/manifest-cut-lsn m) (sg/manifest-durable-frontier m)
+                         (sg/manifest-active-log-seq m) structs segs (sg/manifest-logs m) feat))
+;; Segments whose checksums are right must also belong to the manifest: written at its schema
+;; version, and in the envelope that its feature flag announces. m is the manifest of a checkpoint
+;; at version 3.
+(def- segment-cases ((m sg/Manifest) (files (map str str))) -> bool
+  (let* ((segs (sg/manifest-segs m))
+         (want (lambda ((name str) (sver i64) (feat i64) (out i64)) -> bool
+                 (same name out
+                   (code (rc/verify-segments (changed m sver nil segs feat) files)
+                         (lambda ((n i64)) -> i64 n))))))
+    (fx/cases want 4
+      ("segments of the schema version" 3 0 3)
+      ("segments of a newer schema version" 2 0 -7)
+      ("segments of an older schema version" 4 0 -7)
+      ("block checksums announced, none listed" 3 (sg/ADMN-FEAT-ADMS-V2) -7))))
+;; The genesis payload records the replica id of the database, which is never 0.
+(def- genesis-cases ((d Dev)) -> bool
+  (let* ((p (sg/segment-payload (fx/need-ok (sg/adms-decode (file d "genesis.adms")) "genesis")))
+         (want (lambda ((name str) (id i64) (out i64)) -> bool
+                 (same name out
+                   (code (rc/genesis-payload-decode
+                           (cat (sub p 0 20) (bytes-byte id) (sub p 21 (len p))))
+                         rc/genesisparams-replica-id)))))
+    (fx/cases want 3 ("replica id 11" 11 11) ("replica id 0" 0 -7))))
+;; An open lists the vector structure of the manifest again.
+(def- structure-kept ((m sg/Manifest)) -> bool
+  (let* ((structs (list (sg/make-structentry 7 1 (sg/STRUCT-KIND-VECTOR) t)))
+         (rep (rc/make-replayresult nil (sg/manifest-durable-frontier m) nil nil))
+         (m1 (changed m 3 structs (sg/manifest-segs m) 0))
+         (plan (fx/need-ok (rc/build-open-end-manifest 0 m1 rep 98 99 (fx/salt 99)) "open end")))
+    (fx/chk "recovery: open keeps the structures"
+            (equal (sg/manifest-structs (rc/openendplan-manifest plan)) structs))))
+;; A checkpoint replaces the row and register segments, and keeps the vector segment.
+(def- vectors-kept () -> bool
+  (let* ((seg (lambda ((kind i64) (nm str) (n i64)) -> sg/SegEntry
+                (sg/make-segentry kind nm n 0 5 0 0)))
+         (rows (seg (sg/SEG-KIND-ROWS) "seg-2-0.adms" 100))
+         (regs (seg (sg/SEG-KIND-REGISTERS) "seg-2-1.adms" 200))
+         (vecs (seg (sg/SEG-KIND-VECTOR) "seg-2-2.adms" 400)))
+    (bind (keep obs bytes) (rc/split-replaced-segs (list rows regs vecs) nil nil 0)
+      (fx/chk "recovery: checkpoint replaces rows and registers only"
+              (and (equal keep (list vecs)) (equal obs (list "seg-2-0.adms" "seg-2-1.adms"))
+                   (fx= bytes 300))))))
+;; Log number seq with the frames first to last.
+(def- log-of ((seq i64) (first i64) (last i64)) -> str
+  (frames (fx/salt seq) first last
+          (fx/need-ok (lg/adml-header-encode seq (fx/salt seq) first) "log header")))
+(def- frames ((salt str) (lsn i64) (last i64) (acc str)) -> str
+  (if (fx> lsn last) acc
+    (frames salt (fx+ lsn 1) last
+            (cat acc (fx/need-ok (lg/adml-frame-encode salt (lg/ADML-OP-WRITE) lsn "x") "frame")))))
+;; Entry of log seq, and a manifest without a checkpoint that lists only logs.
+(def- entry ((seq i64) (first i64) (end i64)) -> sg/LogEntry
+  (sg/make-logentry seq (fx/log-name seq) (fx/salt seq) first end))
+(def- logs-only ((active i64) (frontier i64) (logs (list sg/LogEntry))) -> sg/Manifest
+  (sg/make-manifest 1 2 1 1048576 "" 1 0 frontier active nil nil logs))
+;; Log 1 is closed and log 2 starts at LSN 3. A recorded end of log 1 must be LSN 2, and a whole
+;; frame behind it does not count. Without a recorded end (0) that frame overlaps log 2.
+(def- replay-cases () -> bool
+  (let ((want (lambda ((name str) (end i64) (last i64) (out i64)) -> bool
+                (same name out
+                  (code (rc/replay-log-chain (logs-only 2 3 (list (entry 1 1 end) (entry 2 3 0)))
+                                             (put (put (map) (fx/log-name 1) (log-of 1 1 last))
+                                                  (fx/log-name 2) (log-of 2 3 3)) 9)
+                        rc/replayresult-final-lsn)))))
+    (fx/cases want 4
+      ("recorded end before the next log" 2 2 3)
+      ("recorded end before the last frame" 1 2 -11)
+      ("recorded end inside the next log" 3 2 -11)
+      ("frame behind the recorded end" 2 3 3)
+      ("frame behind no recorded end" 0 3 -9))))
+;; Log 1 has a size but no replayed frame. More than a header is only understood when the scan read
+;; the log and saw a torn tail; -1 refuses the open.
+(def- unread-cases () -> bool
+  (let* ((e (entry 1 1 0)) (m (logs-only 1 0 (list e)))
+         (want (lambda ((name str) (scanned bool) (size i64) (torn bool) (out i64)) -> bool
+                 (let* ((logs (if scanned (list (rc/make-closedlog e 0)) nil))
+                        (rep (rc/make-replayresult nil 0 logs torn)))
+                   (same name out (rc/manifest-replay-end m rep (put (map) 1 size)))))))
+    (fx/cases want 5
+      ("bare log" t 36 nil 0)
+      ("torn log" t 50 t 0)
+      ("log with unknown bytes" t 50 nil -1)
+      ("bare log without a scan" nil 36 t 0)
+      ("log without a scan" nil 50 t -1))))
+;; A file whose number is above the largest sequence number is not a log.
+(def- name-cases () -> bool
+  (let ((want (lambda ((nm str) (out i64)) -> bool (same nm out (rc/parse-log-seq nm)))))
+    (fx/cases want 2
+      ("log-1152921504606846975.adml" 1152921504606846975)
+      ("log-1152921504606846980.adml" -1))))
+;; Recovery decisions of group 12.
+(def- recovery-cases () -> bool
+  (let* ((d (must "recovery" (new-dev 11)
+                  (append (data) (list (add-col 4 4) (add-col 1 4) (SOpen) (SCkpt)))))
+         (m (selected d)) (files (seg-files d (sg/manifest-segs m) (map))))
+    (and (segment-cases m files) (genesis-cases d) (structure-kept m) (vectors-kept)
+         (replay-cases) (unread-cases) (name-cases))))
 
 ;; Run every group.
 (def main () -> i64
@@ -28,4 +155,5 @@
              (5 (crash-cases))
              (6 (damaged-cases))
              (10 (bad-frames))
-             (11 (bad-sizes))))
+             (11 (bad-sizes))
+             (12 (recovery-cases))))
