@@ -45,7 +45,12 @@
               (fx+ (check "inf-latency-refusal" (latency-refused? spec inf))
                    (check "negative-inf-latency-refusal" (latency-refused? spec ninf)))))))))))
 
+;; True iff the median of xs is NaN (any NaN input poisons the median).
+(def- nan-median? ((xs (list f64))) -> bool
+  (let ((m (bj/median-f64-list xs))) (not (f64= m m))))
+
 ;; Exact medians of finite, nonuniform lists catch midpoint and unsorted-input substitutions.
+;; NaN in any position poisons the median whatever the permutation.
 (def xa-cli-main () -> i64 (!io !fs-ro)
   (let* ((even (bj/median-f64-list (list 109.0 100.0 107.0 102.0 105.0 104.0 103.0 106.0 101.0 108.0)))
          (odd (bj/median-f64-list (list 9.0 1.0 5.0)))
@@ -56,6 +61,13 @@
                  (fx+ (check "inf-refusal" (refused? inf))
                  (fx+ (check "negative-inf-refusal" (refused? ninf))
                       (check "finite-control" (and (bj/finite-f64? 0.0) (bj/finite-f64? -1.0)
-                                                  (bj/finite-f64? 1.0))))))))))
-    (if (fx= (fx+ fails (check-latencies nan inf ninf)) 0)
+                                                  (bj/finite-f64? 1.0)))))))))
+         (nan-fails (fx+ (check "median-nan-first" (nan-median? (list nan 1.0 5.0)))
+                      (fx+ (check "median-nan-middle" (nan-median? (list 1.0 nan 5.0)))
+                      (fx+ (check "median-nan-last" (nan-median? (list 1.0 5.0 nan)))
+                      (fx+ (check "median-nan-even" (nan-median? (list 4.0 nan 1.0 3.0)))
+                      (fx+ (check "median-nan-even-sorted" (nan-median? (list 1.0 3.0 4.0 nan)))
+                      (fx+ (check "median-nan-all" (nan-median? (list nan nan nan)))
+                           (check "median-nan-mixed" (nan-median? (list inf nan ninf 2.0)))))))))))
+    (if (fx= (fx+ fails (fx+ nan-fails (check-latencies nan inf ninf))) 0)
       (progn (print "[PASS] chart numeric boundaries") 0) 1)))

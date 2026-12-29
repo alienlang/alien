@@ -23,7 +23,7 @@
   (def- case-specs ((cases (list (vec any)))) -> (list any)
     (if (null cases) nil (cons (at (car cases) 1) (case-specs (cdr cases)))))
 
-  ;; Mixed items retain count and order. Omit cohorts from unknown-op refusals: it falls back to replay.
+  ;; Mixed items retain count and order; every fixture kind refuses unknown ops.
   (def- check-dispatch ((gen str) (dir str)) -> i64 (!io !fs !exec)
     (let* ((cases (list
              (vec "unknown-kind" (fxs/jobj! "kind" "nope") "unknown fixture kind nope")
@@ -33,6 +33,7 @@
              (vec "unknown-exec-op" (fxs/jobj! "kind" "exec_hash" "op" "nope") "unknown exec_hash op nope")
              (vec "unknown-quality-op" (fxs/jobj! "kind" "quality" "op" "nope") "unknown quality op nope")
              (vec "unknown-screens-op" (fxs/jobj! "kind" "screens" "op" "nope") "unknown screens op nope")
+             (vec "unknown-cohorts-op" (fxs/jobj! "kind" "cohorts" "op" "nope") "unknown cohorts op nope")
              (vec "batch-int" 7 "batch item must be object")
              (vec "batch-null" (fb/jn) "batch item must be object")
              (vec "batch-array" (vec) "batch item must be object")
@@ -253,7 +254,12 @@
                (vec "missing" (del raw "schema") 1 "unsupported schema")
                (vec "type" (put raw "schema" 13) 1 "unsupported schema")
                (vec "v12-verdict" (put raw "verdicts" (vec (map))) 1 "must contain zero verdicts/headlines")
-               (vec "v12-headline" (put raw "headline_cohorts" (vec (map))) 1 "must contain zero verdicts/headlines"))))
+               (vec "v12-headline" (put raw "headline_cohorts" (vec (map))) 1 "must contain zero verdicts/headlines")
+               (vec "v12-verdict-type" (put raw "verdicts" "nope") 1 "must be an array")
+               (vec "v12-headline-type" (put raw "headline_cohorts" 7) 1 "must be an array")
+               (vec "v12-verdict-object" (put raw "verdicts" (map)) 1 "must be an array")
+               (vec "v12-nulls" (put (put raw "verdicts" (fb/jn)) "headline_cohorts" (fb/jn)) 0 "")
+               (vec "v12-missing" (del (del raw "verdicts") "headline_cohorts") 0 ""))))
              (:expr (check-pins gen scratch))
              (:expr (check-svg gen dir))
              (:expr (check-timing gen dir))
