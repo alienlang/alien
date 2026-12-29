@@ -419,7 +419,10 @@
        (match b
          ((JFloat y) (and (f64= x y) (or (not exact) (not (f64= x 0.0)) (equal (f64->str x) (f64->str y)))))
          (_ (and (not exact) (fx= (num-cmp a b) 0)))))
-      (_ (and (not (and exact (float? b))) (fx= (num-cmp a b) 0)))))
+      ((JInt x) (match b ((JInt y) (fx= x y)) (_ (num-eq? a b exact))))
+      (_ (num-eq? a b exact))))
+  ;; Equality of the JInt or JBig a and b (exact: never a float).
+  (def- num-eq? ((a JVal) (b JVal) (exact bool)) -> bool (and (not (and exact (float? b))) (fx= (num-cmp a b) 0)))
   ;; Orders two JSON numbers by exact mathematical value (-1, 0 or 1), or 2 when either is not a number, is NaN or is malformed JBig text.
   (def- num-cmp ((a JVal) (b JVal)) -> i64
     (match a
@@ -730,103 +733,148 @@
   ;; ---- Structural diff producing RFC 6902 patches ----
   ;; Computes an RFC 6902 patch turning old into new (identical values reproduce exact types and zero signs).
   (def jpatch-diff ((old JVal) (new JVal)) -> (res/Result (list JPatchOp) str)
-    (match (diff/diff-values old new diff-view diff-same? diff-id diff-tree)
+    (match (diff/diff-values old new diff-view diff-cmp diff-tree)
       ((res/Err e) (res/Err e)) ((res/Ok ops) (res/Ok (patch-ops ops nil)))))
   ;; How jsonpath_diff sees v: an array by its elements, an object by its members, anything else as a scalar.
   (def- diff-view ((v JVal)) -> (diff/DV JVal) (match v ((JArr xs) (diff/DArr xs)) ((JObj m) (diff/DObj m)) (_ (diff/DScalar))))
-  ;; True when the scalar a is identical to b, so the diff keeps it instead of replacing it.
-  (def- diff-same? ((a JVal) (b JVal)) -> bool (and (not (jval-container? b)) (scalar-eq? a b t)))
+  ;; Compares a and b for jsonpath_diff exactly as their ids would: 1 same (2 for one malformed JBig text, which has an id but is not identical to anything), 0 different (as are NaN and any container of more than 65,536 children), or -1 when one is found to nest past 1024 containers. With self, a and b are one value that is only searched for such nesting.
+  (def- diff-cmp ((a JVal) (b JVal) (self bool)) -> i64
+    (cond ((jval-container? a) (let ((none (vec))) (cmp-loop none none 0 0 0 self (list (cons (cons a b) 0)))))
+          ((or self (scalar-eq? a b t)) 1) ((same-text? a b) 2) (t 0)))
+  ;; Compares the scalars of xs[i, n) and ys[i, n), which sit inside d containers, queueing their containers as ((a . b) . d) (with self, no array without any), then drains the queue.
+  (def- cmp-loop ((xs (vec JVal)) (ys (vec JVal)) (i i64) (n i64) (d i64) (self bool) (work (list (pair (pair JVal JVal) i64)))) -> i64
+    (cond
+      ((fx< i n)
+       (let ((a (at xs i)) (b (at ys i)))
+         (cond
+           ((and (jval-container? a) (not (and self (fx< d 1024) (match a ((JArr z) (fx= (next-ctr z 0 (len z)) (len z))) (_ nil)))))
+            (cmp-loop xs ys (fx+ i 1) n d self (cons (cons (cons a b) d) work)))
+           ((or self (scalar-eq? a b t) (same-text? a b)) (cmp-loop xs ys (fx+ i 1) n d self work))
+           (t 0))))
+      ((null work) 1)
+      (t
+       (let* ((w (car work)) (rest (cdr work)) (a (car (car w))) (b (cdr (car w))) (d1 (fx+ (cdr w) 1)) (k (kid-count a))
+              (fit (and (fx= k (kid-count b)) (fx<= k 65536))))
+         (cond
+           ((fx> d1 1024) -1)
+           ((not (or fit self)) 0)
+           (t
+            (match a
+              ((JArr x) (match b ((JArr y) (cmp-loop x y 0 (if fit k 0) d1 self rest)) (_ 0)))
+              ((JObj x) (match b ((JObj y) (cmp-loop xs ys n n d self (if fit (cmp-members x y d1 self rest) rest))) (_ 0)))
+              (_ 0))))))))
+  ;; Queues the container members of x beside those of y in front of rest, or returns a pair of scalars, which never match, when members differ.
+  (def- cmp-members ((x (map str JVal)) (y (map str JVal)) (d i64) (self bool) (rest (list (pair (pair JVal JVal) i64)))) -> (list (pair (pair JVal JVal) i64))
+    (let* ((z (JNull)) (fail (list (cons (cons z z) 0))))
+      (map-fold (lambda ((w (list (pair (pair JVal JVal) i64))) (k str) (a JVal)) -> (list (pair (pair JVal JVal) i64))
+                  (if (eq w fail) w
+                    (let (((b (? JVal)) (if self a (get y k))))
+                      (cond ((null b) fail) ((jval-container? a) (cons (cons (cons a b) d) w)) ((or self (scalar-eq? a b t) (same-text? a b)) w) (t fail)))))
+                rest x)))
+  ;; True when a and b are one JBig text.
+  (def- (same-text? x) ((a JVal) (b x)) -> bool (match a ((JBig _) (equal a b)) (_ nil)))
   ;; Number of elements of an array or members of an object, else 0.
   (def- kid-count ((v JVal)) -> i64 (match v ((JArr xs) (len xs)) ((JObj m) (len m)) (_ 0)))
   ;; True for arrays and objects.
   (def- jval-container? ((v JVal)) -> bool (match v ((JArr _) t) ((JObj _) t) (_ nil)))
-  ;; Id of v interned from level 0 into tab, for jsonpath_diff (-1 past 1024 nested containers).
-  (def- diff-id ((v JVal) (tab diff/Intern)) -> (pair i64 diff/Intern)
-    (bind ((_it diff/IdT) (id i64) (t2 diff/Intern)) (intern-loop t v (diff/IdLeaf 0) 0 tab 0 nil nil nil) (cons id t2)))
-  ;; Id tree of v built from level 0 into tab, for jsonpath_diff (an IdLeaf -1 past 1024 nested containers).
-  (def- diff-tree ((v JVal) (tab diff/Intern)) -> (pair diff/IdT diff/Intern)
-    (bind ((it diff/IdT) (_id i64) (t2 diff/Intern)) (intern-loop t v (diff/IdLeaf 0) 0 tab 0 nil t nil) (cons it t2)))
-  ;; Builds a KHint from the first element of an array when it is a moderate-sized JObj.
-  (def- arr-khint ((xs (vec JVal)) (tab diff/Intern)) -> (values (? diff/KHint) diff/Intern)
-    (if (fx< (len xs) 2) (values nil tab)
-      (match (at xs 0)
-        ((JObj m)
-         (let ((kl (len m)))
-           (if (or (fx= kl 0) (fx> kl 128)) (values nil tab)
-             (let ((ks (map-keys m)))
-               (bind ((kids (list i64)) (t1 diff/Intern)) (diff/intern-key-ids ks tab nil)
-                 (values (diff/make-khint kl ks kids) t1))))))
-        (_ (values nil tab)))))
-  ;; Continuation frame for iterative hash-consing (O(1) Wasm32 call stack up to depth 1024).
-  (data IntK
-    (IkArr (xs (vec JVal)) (i i64) (n i64) (depth i64) (eh (? diff/KHint)) (ids (list i64)) (kids (list diff/IdT)) (cnt i64))
-    (IkObj (m (map str JVal)) (ks (list str)) (kids-id (list i64)) (depth i64) (cur-k str) (cur-kid i64)
-           (pairs (list (pair i64 i64))) (kmap (map str diff/IdT))))
-  ;; Self-tail-recursive interning state machine (O(1) Wasm32 stack): entering visits v, else resumes ks.
-  (def- intern-loop ((entering bool) (v JVal) (it diff/IdT) (id i64) (tab diff/Intern) (depth i64) (kh (? diff/KHint))
-                     (tree? bool) (ks (list IntK))) -> (values diff/IdT i64 diff/Intern)
+  ;; Id tree of v built from level 0 into tab, for jsonpath_diff (an IdLeaf -1 past 1024 nested containers), or without tree? only its id, as an IdLeaf.
+  (def- diff-tree ((v JVal) (tab diff/Intern) (tree? bool)) -> (pair diff/IdT diff/Intern)
+    (if (jval-container? v) (intern-loop 0 v (diff/IdLeaf 0) tab 0 tree? nil)
+      (bind ((id i64) (t2 diff/Intern)) (scalar-id v tab) (cons (diff/IdLeaf id) t2))))
+  ;; True when v takes an id of its own inside a container key: a container, a long string, a JBig past the fixnums or NaN.
+  (def- boxed? ((v JVal)) -> bool
+    (match v ((JArr _) t) ((JObj _) t) ((JStr x) (fx> (len x) 64)) ((JFloat x) (not (f64= x x))) ((JBig d) (not (diff/big-fixnum? d))) (_ nil)))
+  ;; Boxed elements of xs[0, i) in order in front of acc.
+  (def- boxed-elems ((xs (vec JVal)) (i i64) (acc (list JVal))) -> (list JVal)
+    (if (fx<= i 0) acc (let ((v (at xs (fx- i 1)))) (boxed-elems xs (fx- i 1) (if (boxed? v) (cons v acc) acc)))))
+  ;; The names of ks whose members in m are boxed in front of acc, in reverse, and whether m has every name.
+  (def- boxed-names ((ks (list str)) (m (map str JVal)) (acc (list str))) -> (values (list str) bool)
+    (if (null ks) (values acc t)
+      (let (((v (? JVal)) (get m (car ks))))
+        (if (null v) (values nil nil) (boxed-names (cdr ks) m (if (boxed? v) (cons (car ks) acc) acc))))))
+  ;; Appends the unboxed v to a container key as one self-delimiting token of its kind and content (0 to 64: a string of that length).
+  (def- push-tok ((sb !strbuf) (v JVal)) -> !strbuf
+    (match v
+      ((JInt n) (push-word sb 74 n))
+      ((JStr x) (strbuf-push-str! (strbuf-push-byte! sb (len x)) x))
+      ((JBool x) (strbuf-push-byte! sb (if x 71 72)))
+      ((JFloat x) (strbuf-push-f64! (strbuf-push-byte! sb 73) x))
+      ((JBig d) (push-tok sb (int-val d)))
+      (_ (strbuf-push-byte! sb 70))))
+  ;; Appends the token of kind c with content n (75: the id of a boxed value or long member name).
+  (def- push-word ((sb !strbuf) (c i64) (n i64)) -> !strbuf (strbuf-push-u64! (strbuf-push-byte! sb c) n))
+  ;; Freezes a finished key without copying it.
+  (def- key-str ((sb !strbuf)) -> str (strbuf-to-str sb))
+  ;; Key of an array whose boxed elements have ids, in order.
+  (def- arr-key ((xs (vec JVal)) (i i64) (n i64) (ids (list i64)) (sb !strbuf)) -> str
+    (if (fx>= i n) (key-str sb)
+      (let ((v (at xs i)))
+        (if (boxed? v) (arr-key xs (fx+ i 1) n (cdr ids) (push-word sb 75 (car ids))) (arr-key xs (fx+ i 1) n ids (push-tok sb v))))))
+  ;; Id of an object with the sorted names ks, whose boxed members have the names bs (taken from ks) and ids, in order.
+  (def- obj-id ((m (map str JVal)) (ks (list str)) (bs (list str)) (ids (list i64)) (sb !strbuf) (tab diff/Intern)) -> (values i64 diff/Intern)
+    (if (null ks) (diff/intern-key (key-str sb) tab)
+      (let ((k (car ks)))
+        (bind ((kid i64) (t1 diff/Intern)) (if (fx<= (len k) 64) (values -1 tab) (diff/intern-str k tab))
+          (let (((sb1 !strbuf) (if (fx< kid 0) (strbuf-push-str! (strbuf-push-byte! sb (len k)) k) (push-word sb 75 kid))))
+            (if (and (pairp bs) (eq k (car bs))) (obj-id m (cdr ks) (cdr bs) (cdr ids) (push-word sb1 75 (car ids)) t1)
+              (obj-id m (cdr ks) bs ids (push-tok sb1 (get m k)) t1)))))))
+  ;; Builder for the key of a container of n children that holds only its head byte c.
+  (def- key-buf ((c i64) (n i64)) -> !strbuf (strbuf-push-byte! (strbuf-new (fx+ (fx* n 16) 8)) c))
+  ;; Id of a scalar: an odd number for an integer below 2^57, else an even one from the table.
+  (def- scalar-id ((v JVal) (tab diff/Intern)) -> (values i64 diff/Intern)
+    (match v
+      ((JStr x) (diff/intern-str x tab))
+      ((JBig d) (if (boxed? v) (diff/intern-key (cat "-" d) tab) (scalar-id (int-val d) tab)))
+      (_ (let ((n (match v ((JInt n) n) (_ -1))))
+           (cond ((and (fx>= n 0) (fx< n 144115188075855872)) (values (fx+ (fx* n 2) 1) tab))
+                 ((boxed? v) (diff/fresh-id tab))
+                 (t (diff/intern-key (key-str (push-tok (strbuf-new 16) v)) tab)))))))
+  ;; Trees of the elements of xs from the reversed trees of its boxed elements.
+  (def- fill-kids ((xs (vec JVal)) (i i64) (kids (list diff/IdT)) (dst (!vec diff/IdT))) -> (vec diff/IdT)
+    (cond ((null kids) (let ((done dst)) done))
+          ((boxed? (at xs i)) (fill-kids xs (fx- i 1) (cdr kids) (put dst i (car kids))))
+          (t (fill-kids xs (fx- i 1) kids dst))))
+  ;; Members m with the reversed names bs and their reversed trees kids added.
+  (def- fill-mems ((bs (list str)) (kids (list diff/IdT)) (m (map str diff/IdT))) -> (map str diff/IdT)
+    (if (null bs) m (fill-mems (cdr bs) (cdr kids) (put m (car bs) (car kids)))))
+  ;; Continuation frame for iterative hash-consing (O(1) Wasm32 call stack up to depth 1024): a container, its sorted names and those of its boxed members if it is an object, its boxed children still to intern, and the reversed ids and trees of the others.
+  (struct IntK (v JVal) (names (list str)) (bs (list str)) (todo (list JVal)) (ids (list i64)) (kids (list diff/IdT)))
+  ;; Self-tail-recursive interning state machine (O(1) Wasm32 stack): step 0 visits v, step 1 resumes ks with its id or tree it, step 2 starts on the boxed children of the container on top of ks.
+  (def- intern-loop ((step i64) (v JVal) (it diff/IdT) (tab diff/Intern) (depth i64) (tree? bool) (ks (list IntK))) -> (pair diff/IdT diff/Intern)
     (cond
-      (entering
-       (match v
-         ((JArr xs)
-          (let ((n (len xs)))
-            (cond
-              ((fx>= depth 1024) (values (diff/IdLeaf -1) -1 tab))
-              ((fx> n 65536) (bind ((nid i64) (t2 diff/Intern)) (diff/fresh-id tab) (intern-loop nil v (diff/IdLeaf nid) nid t2 depth nil tree? ks)))
-              ((fx= n 0)
-               (bind ((nid i64) (t2 diff/Intern)) (diff/intern-key "[" tab)
-                 (intern-loop nil v (if tree? (diff/IdArr nid (vec)) (diff/IdLeaf nid)) nid t2 depth nil tree? ks)))
-              (t (bind ((eh (? diff/KHint)) (t1 diff/Intern)) (arr-khint xs tab)
-                   (intern-loop t (at xs 0) it id t1 (fx+ depth 1) eh tree? (cons (IkArr xs 1 n (fx+ depth 1) eh nil nil 0) ks)))))))
-         ((JObj m)
-          (let ((n (len m)))
-            (cond
-              ((fx>= depth 1024) (values (diff/IdLeaf -1) -1 tab))
-              ((fx> n 65536) (bind ((nid i64) (t2 diff/Intern)) (diff/fresh-id tab) (intern-loop nil v (diff/IdLeaf nid) nid t2 depth nil tree? ks)))
-              ((fx= n 0)
-               (bind ((nid i64) (t2 diff/Intern)) (diff/intern-key "{" tab)
-                 (intern-loop nil v (if tree? (diff/IdObj nid (map)) (diff/IdLeaf nid)) nid t2 depth nil tree? ks)))
-              (t
-               (let* ((kh0 (if (and (not (null kh)) (fx= n (diff/khint-klen kh)) (diff/keys-in? (diff/khint-keys kh) m)) kh nil))
-                      (keys (if (not (null kh0)) (diff/khint-keys kh0) (map-keys m)))
-                      (kids-id (if (not (null kh0)) (diff/khint-kids kh0) nil))
-                      (k0 (car keys)))
-                 (bind ((kid0 i64) (t1 diff/Intern)) (if (pairp kids-id) (values (car kids-id) tab) (diff/intern-str k0 tab))
-                   (intern-loop t (get m k0) it id t1 (fx+ depth 1) nil tree?
-                                (cons (IkObj m (cdr keys) (if (pairp kids-id) (cdr kids-id) nil) (fx+ depth 1) k0 kid0 nil (map)) ks))))))))
-         (_
-          (bind ((nid i64) (t2 diff/Intern))
-                (match v
-                  ((JNull) (diff/intern-key "n" tab))
-                  ((JBool b) (diff/intern-key (if b "t" "f") tab))
-                  ((JInt n) (diff/intern-key (cat "i" (str n)) tab))
-                  ((JBig d) (if (diff/big-fixnum? d) (diff/intern-key (cat "i" (str (int d))) tab) (diff/intern-big d tab)))
-                  ((JFloat x) (if (f64= x x) (diff/intern-key (cat "d" (f64->str x)) tab) (diff/fresh-id tab)))
-                  ((JStr x) (diff/intern-str x tab))
-                  (_ (diff/fresh-id tab)))
-            (intern-loop nil v (diff/IdLeaf nid) nid t2 depth nil tree? ks)))))
-      ((null ks) (values it id tab))
+      ((fx> step 0)
+       (if (null ks) (cons it tab)
+         (let* ((f (car ks)) (up (cdr ks)) (c (intk-v f)) (names (intk-names f)) (bs (intk-bs f)) (todo (intk-todo f))
+                (ids (if (fx= step 1) (cons (diff/idt-id it) (intk-ids f)) (intk-ids f))) (kids (if (fx= step 1) (cons it (intk-kids f)) (intk-kids f))))
+           (if (pairp todo) (intern-loop 0 (car todo) it tab depth tree? (cons (make-intk c names bs (cdr todo) ids kids) up))
+             (match c
+               ((JArr xs)
+                (let ((n (len xs)))
+                  (bind ((id i64) (t1 diff/Intern)) (diff/intern-key (arr-key xs 0 n (reverse ids) (key-buf 91 n)) tab)
+                    (intern-loop 1 v (if tree? (diff/IdArr id (if (null ids) (vec) (fill-kids xs (fx- n 1) kids (vec-make n (diff/IdLeaf -1))))) (diff/IdLeaf id)) t1 (fx- depth 1) tree? up))))
+               ((JObj m)
+                (bind ((id i64) (t1 diff/Intern)) (obj-id m names bs (reverse ids) (key-buf 123 (len m)) tab)
+                  (intern-loop 1 v (if tree? (diff/IdObj id (fill-mems (reverse bs) kids (map))) (diff/IdLeaf id)) t1 (fx- depth 1) tree? up)))
+               (_ (cons it tab)))))))
+      ((and (fx>= depth 1024) (jval-container? v)) (cons (diff/IdLeaf -1) tab))
+      ((fx> (kid-count v) 65536) (bind ((id i64) (t1 diff/Intern)) (diff/fresh-id tab) (intern-loop 1 v (diff/IdLeaf id) t1 depth tree? ks)))
       (t
-       (let ((rest (cdr ks)))
-         (match (car ks)
-           ((IkArr xs i n d eh ids kids cnt)
-            (let ((ids1 (cons id ids)) (kids1 (if tree? (cons it kids) kids)) (cnt1 (fx+ cnt 1)))
-              (if (fx< i n)
-                (intern-loop t (at xs i) it id tab d eh tree? (cons (IkArr xs (fx+ i 1) n d eh ids1 kids1 cnt1) rest))
-                (let ((key (diff/fmt-arr-key (reverse ids1) (strbuf-push-byte! (strbuf-new (fx+ (fx* cnt1 4) 8)) 91))))
-                  (bind ((aid i64) (t2 diff/Intern)) (diff/intern-key key tab)
-                    (let ((ait (if tree? (diff/IdArr aid (text/fill-rev-vec (cdr kids1) (vec-make cnt1 (car kids1)) (fx- cnt1 2))) (diff/IdLeaf aid))))
-                      (intern-loop nil v ait aid t2 d nil tree? rest)))))))
-           ((IkObj m rks rkids d cur-k cur-kid pairs kmap)
-            (let ((pairs1 (cons (cons cur-kid id) pairs)) (kmap1 (if tree? (put kmap cur-k it) kmap)))
-              (if (pairp rks)
-                (let ((kn (car rks)))
-                  (bind ((kidn i64) (t1 diff/Intern)) (if (pairp rkids) (values (car rkids) tab) (diff/intern-str kn tab))
-                    (intern-loop t (get m kn) it id t1 d nil tree?
-                                 (cons (IkObj m (cdr rks) (if (pairp rkids) (cdr rkids) nil) d kn kidn pairs1 kmap1) rest))))
-                (let ((key (diff/fmt-obj-key (reverse pairs1) (strbuf-push-byte! (strbuf-new (fx+ (fx* (len m) 8) 8)) 123))))
-                  (bind ((oid i64) (t2 diff/Intern)) (diff/intern-key key tab)
-                    (intern-loop nil v (if tree? (diff/IdObj oid kmap1) (diff/IdLeaf oid)) oid t2 d nil tree? rest)))))))))))
+       (match v
+         ((JArr xs) (intern-loop 2 v it tab (fx+ depth 1) tree? (cons (make-intk v nil nil (boxed-elems xs (len xs) nil) nil nil) ks)))
+         ((JObj m)
+          (bind ((names (list str)) (rbs (list str)) (t1 diff/Intern)) (obj-names m tab)
+            (intern-loop 2 v it t1 (fx+ depth 1) tree? (cons (make-intk v names (reverse rbs) (member-vals m rbs nil) nil nil) ks))))
+         (_ (bind ((id i64) (t1 diff/Intern)) (scalar-id v tab) (intern-loop 1 v (diff/IdLeaf id) t1 depth tree? ks)))))))
+  ;; Members of m with the reversed names ks, in order in front of acc.
+  (def- member-vals ((m (map str JVal)) (ks (list str)) (acc (list JVal))) -> (list JVal)
+    (if (null ks) acc (member-vals m (cdr ks) (cons (get m (car ks)) acc))))
+  ;; Sorted names of m and the reversed names of its boxed members, trying the names of the last object of its size first.
+  (def- obj-names ((m (map str JVal)) (tab diff/Intern)) -> (values (list str) (list str) diff/Intern)
+    (let ((shape (diff/shape-keys (len m) tab)))
+      (bind ((bs (list str)) (hit bool)) (boxed-names shape m nil)
+        (if (and hit (pairp shape)) (values shape bs tab)
+          (let ((ks (map-keys m)))
+            (bind ((bs1 (list str)) (_h bool)) (boxed-names ks m nil) (values ks bs1 (diff/learn-shape (len m) ks tab))))))))
   ;; Patch operations of the reversed diff operations ds, in order, in front of acc.
   (def- patch-ops ((ds (list (diff/DOp JVal))) (acc (list JPatchOp))) -> (list JPatchOp)
     (if (null ds) acc

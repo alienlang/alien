@@ -8,7 +8,9 @@
 ;;; [a 65,537-element array of 10-int arrays] (either way round) must take under 1 ms (building and dropping the trees
 ;;; took 0.1 to 0.5 s) and [0] against a 65,536-element one less than diffing two copies of it. A container of more than
 ;;; 65,536 children takes a fresh id without being walked, so one holding an element 1024 or 1025 levels deep must
-;;; still diff to its single operation (walking it failed with the nesting error). Each diff must now finish within its
+;;; still diff to its single operation (walking it failed with the nesting error). An array of 100,000 integers against one
+;;; with a new string after each of them must take under 1 s: a search of the old ids for every new element, which
+;;; finds nothing, would be quadratic (about 3.5 s). Each diff must now finish within its
 ;;; limit (best of up to 3 runs, stopping at the first one under the limit), and its patch must reproduce the target
 ;;; exactly with the expected number of operations. jsonpatch's json-diff and json-merge-diff are timed as well: a change
 ;;; under 500 nested arrays or 1000 nested objects, each beside a 2000-element array, used to compare the whole subtree
@@ -179,6 +181,17 @@
 (def- wide-name ((k i64) (out !strbuf)) -> str
   (if (fx<= k 0) (strbuf-to-str out) (wide-name (fx- k 1) (strbuf-push-byte! out 110))))
 
+;; The integers i+1 ... n, each followed by a string of its own.
+(def- spaced ((i i64) (n i64) (acc (list jp/JVal))) -> (list jp/JVal)
+  (if (fx>= i n) (reverse acc) (spaced (fx+ i 1) n (cons (jp/JStr (cat "new" (str i))) (cons (jp/JInt (fx+ i 1)) acc)))))
+
+;; Times one diff without replaying its patch (each of the 200,000 edits of one array would copy it), appending "label=us" to the report or a failure line.
+(def- check-time ((label str) (a jp/JVal) (b jp/JVal) (limit-us i64) (acc (pair str str))) -> (pair str str) !io
+  (let ((us (best-us a b limit-us 3 -1)))
+    (if (or (fx< us 0) (fx>= us limit-us))
+      (cons (car acc) (cat (cdr acc) "FAIL: " label " took " (str us) " us (limit " (str limit-us) ", -1 for an error)\n"))
+      (cons (cat (car acc) " " label "=" (str us)) (cdr acc)))))
+
 ;; Runs the diff timings and prints JPATH_DIFF_DOS_OK with the measured times.
 (def main () -> str !io
   (let* ((zero (jp/JInt 0))
@@ -196,5 +209,6 @@
               (check-jpt "nested500" nil (beside 500 nil s1 zero) (beside 500 nil s2 (jp/JInt 1)) 1 1000000)
               (check-jpt "merge1000" t (beside 1000 t s1 zero) (beside 1000 t s2 (jp/JInt 1)) 0 1000000)
               (check-jpt "longname" nil (jp/JObj (map name (jp/jval-array (ints 5000 0 nil)))) (jp/JObj (map name (jp/jval-array (ints 5000 1 nil)))) 1 100000)
+              (check-time "spaced100k" (jp/jval-array (ints 100000 0 nil)) (jp/jval-array (spaced 0 100000 nil)) 1000000)
               (check-wide))))
     (if (equal (cdr r) "") (cat "JPATH_DIFF_DOS_OK best_us:" (car r)) (cdr r))))
