@@ -1,0 +1,199 @@
+;;; Groups 11 to 14 and 16: replay retention, view compaction, pending rotations, live charges and lazy writes.
+
+(module step_cases.engine_replay_cases
+  (import result :as res)
+  (import macros :only (let-result))
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.row_seg_view :as rsv)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.engine :as en)
+  (import step_cases.engine_rows :only (EngRes steps chk all= err= ok-str fill-b tbl-in tbl1 hl-live hl-ret pub-live
+      col mk-tbl mk-row2 put-op put1 del1 puts dels row-is-p))
+  (import step_cases.engine_kit :only (create eng0 gen0 new open-listed reopen-at stage held pay-of append-flush land
+      write mig ckpt ck-eng seg-of publish replay-wc))
+  (export g-shared-rsv-replay-retained g-replay-compact-heap-rsv g-ckpt-rot-blocks-stage g-live-charge-transitions
+          g-lazy-write-corruption)
+
+  ;; Replay p2 confirmed and p3 unconfirmed. True iff table 1 of dur-snap then has a delta (delta?), tombs tombstones and
+  ;; chunks (dense?) as told, and the retained bytes are exactly the schema (sch-n) plus these, at 24 bytes a tombstone.
+  (def- retained-exact-p ((ro1 en/Engine) (sch-n i64) (p2 str) (p3 str) (delta? bool) (tombs i64) (dense? bool)) -> bool
+    (steps ((ro2 (replay-wc ro1 2 p2 t))
+            (ro3 (replay-wc ro2 3 p3 nil))
+            (:let ts-d (tbl-in (en/engine-dur-snap ro3) 1))
+            (:let db (en/tablesnap-delta-bytes ts-d))
+            (:let chb (en/tablesnap-chunk-heap-bytes ts-d))
+            (:check (and (fx= (len (en/tablesnap-tombstones ts-d)) tombs) (if delta? (fx> db 0) (fx= db 0))
+                         (if dense? (fx> chb 0) (fx= chb 0)))))
+      (fx= (hl-ret ro3) (fx+ (fx+ sch-n db) (fx+ (fx* tombs 24) chb)))))
+
+  ;; The salt that the caller chose must reach the engine, its log list, the first log header and the manifest entry.
+  (def- salt-kept-p ((cr en/CreateResult) (salt str)) -> bool
+    (steps ((h (lg/adml-header-decode (en/createresult-log1-header cr)))
+            (m (sg/admn-decode (en/createresult-manifest-bytes cr))))
+      (all= (lambda ((s str)) -> str s) salt
+        (list (en/engine-active-log-salt (eng0 cr)) (sg/logentry-salt (car (en/engine-listed-logs (eng0 cr))))
+              (lg/logheader-salt h) (sg/logentry-salt (car (sg/manifest-logs m)))))))
+
+  ;; Group 11: unconfirmed RO replay shared-RowSegView retained accounting (excludes shared RowSegView,
+  ;; retains dur-snap's own delta-bytes + tombstones + chunk-heap-bytes, and charges full dur-snap on drop).
+  (def g-shared-rsv-replay-retained () -> bool
+    (steps
+      ((cr (create (list (mk-tbl 1 "notes" 'local 16384)) 2 200000 7 "SALT0011"))
+       (:check (salt-kept-p cr "SALT0011"))
+       (e1 (write (eng0 cr) (put1 1 (fill-b 65 10000))))
+       (ck (ckpt e1 1))
+       (s2 (stage e1 (put1 2 (fill-b 66 4000))))
+       (s3 (stage (held s2) (put1 3 "hi")))
+       (sd2 (stage e1 (del1 1)))
+       (s8 (stage e1 (list (put-op 2 "r2") (put-op 3 "r3") (put-op 4 "r4") (put-op 5 "r5") (put-op 6 "r6")
+                           (put-op 7 "r7") (put-op 8 "r8") (put-op 9 "r9") (cd/OpDel 1 1))))
+       (ro0 (reopen-at (gen0 cr) e1 "SALT0011" 1 0 1 t))
+       (ro1 (en/eng-load-row-segment ro0 (seg-of ck)))
+       (:let sch-n (len (en/dbsnap-schema-bytes (en/engine-pub-snap ro1))))
+       (rz (replay-wc ro1 2 (pay-of s2) nil))
+       (rw0 (reopen-at (gen0 cr) e1 "SALT0011" 1 0 1 nil))
+       (rw1 (en/eng-load-row-segment rw0 (seg-of ck)))
+       (sm (mig rw1 1 (col "extra" 'i64 t) 3 (val/col-limit-none)))
+       (rom (en/eng-apply-replay-frame-checked ro1 (lg/ADML-OP-MIGRATE) 2 (pay-of sm) nil)))
+      (and ;; 1. Zero-delta dur-snap + unconfirmed LSN 2: retained == sch-n (excludes 10k RowSegView!).
+           (chk "shared RowSegView unconfirmed replay excludes shared segment" (fx= (hl-ret rz) sch-n))
+           ;; 2. Confirmed 4k delta LSN 2 + unconfirmed LSN 3: retained includes exact delta!
+           (chk "shared RowSegView unconfirmed replay retains exact dur-snap delta"
+                (retained-exact-p ro1 sch-n (pay-of s2) (pay-of s3) t 0 nil))
+           ;; 3. Confirmed delete LSN 2 (1 tombstone on dur-snap) + unconfirmed LSN 3: retained == sch-n + 24!
+           (chk "shared RowSegView unconfirmed replay retains dur-snap tombstone"
+                (retained-exact-p ro1 sch-n (pay-of sd2) (pay-of s3) nil 1 nil))
+           ;; 4. Confirmed 8-row dense 64-PK chunk + tombstone on dur-snap -> exact chunk-heap-bytes included!
+           (chk "shared RowSegView unconfirmed replay retains exact chunk-heap-bytes"
+                (retained-exact-p ro1 sch-n (pay-of s8) (pay-of s3) t 1 t))
+           ;; 5. Unconfirmed rebuild migration drops RowSegView (nvw != dvw): MUST charge full >= 10k dur-snap!
+           (chk "unconfirmed migration dropping RowSegView charges full dur-snap" (fx> (hl-ret rom) 10000)))))
+
+  ;; Replay write payloads from LSN lsn on, all of them confirmed durable or none.
+  (def- replay-all ((eng en/Engine) (lsn i64) (pays (list str)) (conf bool)) -> EngRes
+    (if (null pays)
+      (res/Ok eng)
+      (let-result ((e (replay-wc eng lsn (car pays) conf))) (replay-all e (fx+ lsn 1) (cdr pays) conf))))
+
+  ;; Payload of a write batch.
+  (def- ops-pay ((ops (list cd/WriteOp))) -> str (ok-str (cd/admw-encode ops)))
+
+  ;; Replay confirmed frames, then 1 unconfirmed frame on RO recovery of eng and its segment seg1. True iff the confirmed
+  ;; frames succeed and the unconfirmed frame fails with 11.
+  (def- ro-unconf-fails-cap ((eng en/Engine) (gen str) (gch i64) (seg1 str) (hm bool) (pays (list str)) (last str))
+      -> bool
+    (steps ((r0 (open-listed gen gch eng (en/engine-listed-logs eng) (en/engine-listed-segs eng) (map) 1 0 1 t))
+            (r1 (en/eng-load-row-segment-ext-v2-pre r0 "" (ext-bytes-from-str seg1) 0 hm 1 nil))
+            (r2 (replay-all r1 2 pays t)))
+      (err= (replay-wc r2 (fx+ 2 (len pays)) last nil) 11)))
+
+  ;; Group 12: finish-replay-snap heap-backed RowSegView compaction under overwrite pressure, host-mapped skip,
+  ;; did-compaction guard on ret-ds, and RO vs RW empty log-sizes guard in eng-open-for-recovery.
+  (def g-replay-compact-heap-rsv () -> bool
+    (steps
+      ((:let b12k (fill-b 66 12000))
+       (cr (create (list (mk-tbl 1 "items" 'local 20000)) 2 110000 7 "SALT0012"))
+       (:let gen (gen0 cr))
+       (e1 (write (eng0 cr) (puts 1 3 (fill-b 65 12000))))
+       (ck (ckpt e1 1))
+       (s2 (stage e1 (put1 1 b12k)))
+       (e2 (land s2))
+       (s3 (stage e2 (put1 2 b12k)))
+       (e3 (land s3))
+       (s4 (stage e3 (put1 3 b12k)))
+       (:check (err= (land s4) 0))
+       (:let logs (en/engine-listed-logs e1))
+       (:let segs (en/engine-listed-segs e1)))
+      (and (chk "RO open allows empty log-sizes; RW rejects"
+                (and (res/ok-p (open-listed gen 0 e1 logs segs (map) 1 0 1 t))
+                     (res/err-p (open-listed gen 0 e1 logs segs (map) 1 0 1 nil))))
+           (chk "finish-replay-snap compacts dead pinned heap RowSegView"
+                (steps
+                  ((r0 (open-listed gen 35000 e1 logs segs (map) 1 0 1 t))
+                   (r1 (en/eng-load-row-segment r0 (seg-of ck)))
+                   ;; Replay LSN 2,3,4 unconfirmed (compacts on LSN 4), then LSN 5 unconfirmed (rel-ds avoids double
+                   ;; charge)!
+                   (r5 (replay-all r1 2 (list (pay-of s2) (pay-of s3) (pay-of s4) (pay-of s2)) nil))
+                   (:let ts5 (tbl1 r5)))
+                  (and (null (en/tablesnap-seg-view ts5)) (fx= (en/tablesnap-pinned-seg-bytes ts5) 0)
+                       (fx= (en/tablesnap-row-count ts5) 3) (fx= (en/engine-durable-frontier r5) 1))))
+           ;; Unconfirmed RO replay with pinned==0 fails closed when ret-ds exceeds budget, and a host-mapped RowSegView
+           ;; with pinned>0 is never compacted to drop ret-ds.
+           (chk "host-mapped skip and did-compaction ret-ds guard fail closed"
+                (let ((pb (ops-pay (put1 5 b12k))))
+                  (and (ro-unconf-fails-cap e1 gen 30000 (seg-of ck) nil (list (ops-pay (put1 4 b12k))) pb)
+                       (ro-unconf-fails-cap e1 gen 64000 (seg-of ck) t
+                         (list (ops-pay (dels 1 3)) (ops-pay (put1 4 (fill-b 68 14000)))) pb)))))))
+
+  ;; Group 13: C3 regression -- pub-rotate-pending-p blocks eng-stage-write & eng-stage-custom-frame while
+  ;; eng-ckpt-start-v2-vcache-rot (PubCkpt with cut-log-seq > 0) is in flight, then admits writes on the new log.
+  (def g-ckpt-rot-blocks-stage () -> bool
+    (steps
+      ((e0 (new (list (mk-tbl 1 "items" 'local 256)) 2 2097152 1 "SALT0013"))
+       (e1 (write e0 (put1 1 "alpha")))
+       (ck (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e1 1 8388608 2 2 "ROTSALT2")))
+       (:let e2 (ck-eng ck))
+       (:check (chk "ckpt-rot produced fresh 36B log-2.adml"
+                    (and (equal (en/ckptstartresult-new-log-name ck) "log-2.adml")
+                         (fx= (len (en/ckptstartresult-new-log-header ck)) 36))))
+       (:check (chk "eng-stage-write rejected while PubCkpt cut-log-seq > 0 in flight"
+                    (err= (stage e2 (put1 2 "blocked")) 6)))
+       (:check (chk "eng-stage-custom-frame rejected while PubCkpt cut-log-seq > 0 in flight"
+                    (err= (en/eng-stage-custom-frame e2 (lg/ADML-OP-GROUP) nil "grp" t 8388608) 6)))
+       (mr (publish e2 ck))
+       (:let e4 (en/manifestpubresult-engine mr))
+       (:check (chk "eng-on-manifest-published switched active log to seq 2"
+                    (and (fx= (en/engine-active-log-seq e4) 2) (fx= (en/engine-manifest-gen e4) 2)
+                         (equal (en/engine-active-log-salt e4) "ROTSALT2")))))
+      (chk "eng-stage-write succeeds on new log after publish" (res/ok-p (stage e4 (put1 2 "ok"))))))
+
+  ;; Group 14: a partial flush releases only retired charges; a checkpoint rebase replaces the live charge.
+  (def g-live-charge-transitions () -> bool
+    (steps
+      ((e0 (new (list (mk-tbl 1 "notes" 'local 2048)) 2 4194304 1 "SALT0014"))
+       (s1 (stage e0 (put1 1 "old")))
+       (a1 (en/eng-on-append-ok (held s1) 1))
+       (:let title (fill-b 65 1000))
+       (s2 (stage a1 (put1 1 title)))
+       (:let head (held s2))
+       (f1 (en/eng-on-flush-ok head 1))
+       (:check (and (row-is-p f1 1 (mk-row2 1 "old")) (fx> (hl-live head) (hl-live a1))
+                    (fx= (hl-live f1) (hl-live head)) (fx= (hl-ret f1) (pub-live f1))))
+       (f2 (append-flush f1 2))
+       (:check (and (fx= (hl-live f2) (hl-live head)) (fx= (hl-ret f2) 0)))
+       (ck (ckpt f2 1))
+       (rebased (en/eng-validate-ckpt-row-view (ck-eng ck) (en/ckptstartresult-seg-name ck)
+                  (ext-bytes-from-str (seg-of ck)) t))
+       (ew (en/eng-ckpt-seg-written (ck-eng ck)))
+       (:check (fx= (hl-live ew) (hl-live head)))
+       (mp (en/eng-on-manifest-published-rebase ew (en/ckptstartresult-manifest-gen ck) rebased))
+       (:let er (en/manifestpubresult-engine mp)))
+      ;; The mapped view holds a 64-byte descriptor, the schema, and one 64-byte table directory.
+      (and (fx= (hl-live er) (fx+ (hl-live e0) (fx+ 128 (len (en/dbsnap-schema-bytes rebased)))))
+           (fx< (hl-live er) (hl-live f2)) (fx= (hl-ret er) 0) (row-is-p er 1 (mk-row2 1 title)))))
+
+  ;; Group 16: a write over a lazy row must forward both newly verified blocks and the identity of a later corrupt block's
+  ;; segment.
+  (def g-lazy-write-corruption () -> bool
+    (steps
+      ((cr (create (list (mk-tbl 1 "items" 'local 200000)) 2 4194304 7 "SALT0016"))
+       (e1 (write (eng0 cr) (put1 1 (fill-b 65 132000))))
+       (ck (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache e1 1 8388608 (sg/ADMS-V2-VERSION))))
+       (:let name (en/ckptstartresult-seg-name ck))
+       (:let raw (seg-of ck))
+       ;; The lazy open verifies block 0. The row spans a clean block 1 and a damaged block 2.
+       (:let pos (fx+ (sg/ADMS-HEADER-BYTES) (fx* 2 (sg/ADMS-V2-BLOCK-BYTES))))
+       (:let damaged (cat (sub raw 0 pos) (bytes-byte (fxxor (byte raw pos) 1)) (sub raw (fx+ pos 1) (len raw))))
+       (ro (reopen-at (gen0 cr) (eng0 cr) "SALT0016" 1 0 0 nil))
+       (loaded (en/eng-load-row-segment-ext-v2-pre ro name (ext-bytes-from-str damaged)
+                 (bytes-u32-at raw (fx- (len raw) 4)) nil 2 nil))
+       (live (en/eng-finish-open-phase loaded))
+       (:let view (en/tablesnap-seg-view (tbl1 live)))
+       (:check (not (null view)))
+       (:let wr (en/eng-stage-write-parts-vcache live (put1 1 "replacement") 8388608))
+       (:let corrupt (vv/vblkresult-corrupt-id wr)))
+      (and (err= (vv/vblkresult-val wr) 12) (vv/vblkresult-dirty wr) (not (null corrupt))
+           (equal corrupt (rsv/rowsegview-id view)) (equal (vv/vv-segid-seg-key corrupt) name)))))

@@ -1,0 +1,78 @@
+;;; Row write batches and lazy-block reopen transcripts for the local, search and full profiles.
+
+(module step_cases.adms_v2_reopen_kit
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_search :as sstep)
+  (import db_mobile.step_full :as fstep)
+  (import step_cases.adms_v2_kit :only (mv-field-or admr-body mk-req))
+  (export mk-insert-mvs write-batch-n open-lazy-state open-lazy-search-state open-lazy-full-state)
+
+  ;; Build n insert ops starting at pk0 into MvList (100% tail-recursive).
+  (def mk-insert-mvs ((pk i64) (rem i64) (pad str) (acc (list pr/Mv))) -> (list pr/Mv)
+    (if (fx<= rem 0)
+      (reverse acc)
+      (let ((row (pr/MvList (vec (pr/MvInt pk) (pr/MvList (vec (pr/MvInt pk) (pr/MvStr pad) (pr/MvInt pk)))))))
+        (mk-insert-mvs (fx+ pk 1) (fx- rem 1) pad
+                       (cons (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) row)) acc)))))
+
+  ;; Write n rows starting at pk0 and immediately persist (DUR-MODE-NONE publishes on OP-PERSISTED).
+  (def write-batch-n ((st sstep/SearchState) (pk0 i64) (n i64) (pad str)) -> sstep/SearchState
+    (let* ((ops (apply vec (mk-insert-mvs pk0 n pad nil)))
+           (w-out (sstep/search-step-msg st (mk-req (pr/OP-WRITE) (pr/MvList (vec (pr/MvList ops) (pr/MvInt 33554432))))))
+           (wl (sc/mv-as-list (admr-body (sstep/searchstepout-resp w-out))))
+           (lsn (mv-field-or wl 0 sc/mv-as-int 0))
+           (p-out (sstep/search-step-msg (sstep/searchstepout-state w-out)
+                                         (mk-req (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt lsn)))))))
+      (sstep/searchstepout-state p-out)))
+
+  ;; Construct the shared lazy-block writable reopen transcript through OPEN-END.
+  (def- lazy-open-requests ((gen-b str) (log1-b str) (seg-b str) (seg-nm str) (man-b str) (hid i64))
+      -> (list pr/Msg)
+    (list
+      (mk-req (pr/OP-OPEN-SELECT) (pr/MvList (vec (pr/MvBytes man-b) (pr/MvBytes ""))))
+      (mk-req (pr/OP-OPEN-BEGIN)
+              (pr/MvList (vec (pr/MvInt 1) (pr/MvBool t) (pr/MvBool t) (pr/MvInt 0) (pr/MvInt 33554432)
+                              (pr/MvInt 0) (pr/MvInt hid) (pr/MvInt 2) (pr/MvInt 2))))
+      (mk-req (pr/OP-INSPECT)
+              (pr/MvList (vec (pr/MvList (vec (pr/MvStr "manifest.0") (pr/MvStr "genesis.adms")
+                                              (pr/MvStr seg-nm) (pr/MvStr "log-1.adml")))
+                              (sc/mv-list-0) (pr/MvInt 64))))
+      (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 0) (pr/MvStr "genesis.adms") (pr/MvBytes gen-b) (pr/MvBool nil))))
+      (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 0) (pr/MvStr seg-nm) (pr/MvBytes seg-b) (pr/MvBool nil))))
+      (mk-req (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "log-1.adml") (pr/MvBytes log1-b) (pr/MvBool t))))
+      (mk-req (pr/OP-OPEN-END) (pr/MvList (vec (pr/MvInt 2) (pr/MvBytes "SALT0002"))))))
+
+  ;; Replay open requests until OPEN-END, then publish its manifest generation.
+  (def- (finish-lazy-open state out) ((o out) (remaining (list pr/Msg))
+                                    (step (fn (state pr/Msg) out)) (next-state (fn (out) state))
+                                    (response (fn (out) str))) -> state
+    (if (null remaining)
+      (let* ((body (sc/mv-as-list (admr-body (response o))))
+             (manifest (if (null body) "" (or (sc/mv-as-bytes (vec-ref body 3)) "")))
+             (generation (match (sg/admn-decode manifest) ((res/Ok m) (sg/manifest-generation m)) (_ 3))))
+        (next-state (step (next-state o) (mk-req (pr/OP-MANIFEST-PUBLISHED) (pr/MvList (vec (pr/MvInt generation)))))))
+      (finish-lazy-open (step (next-state o) (car remaining)) (cdr remaining) step next-state response)))
+
+  ;; Run the shared transcript through either production profile's step function.
+  (def (open-lazy-state state out) ((s state) (step (fn (state pr/Msg) out)) (next-state (fn (out) state))
+                                  (response (fn (out) str)) (gen-b str) (log1-b str) (seg-b str)
+                                  (seg-nm str) (man-b str) (hid i64)) -> state
+    (let ((requests (lazy-open-requests gen-b log1-b seg-b seg-nm man-b hid)))
+      (finish-lazy-open (step s (car requests)) (cdr requests) step next-state response)))
+
+  ;; Open SearchState in lazy-block writable mode from (gen-b, log1-b, seg-b, seg-nm, man-b).
+  (def open-lazy-search-state ((gen-b str) (log1-b str) (seg-b str) (seg-nm str) (man-b str) (hid i64))
+      -> sstep/SearchState
+    (open-lazy-state (sstep/search-state-new (sc/PROFILE-FULL) (pr/ADMP-MAX-HEAP-BYTES))
+      sstep/search-step-msg sstep/searchstepout-state sstep/searchstepout-resp
+      gen-b log1-b seg-b seg-nm man-b hid))
+
+  ;; Open FullState in lazy-block writable mode from (gen-b, log1-b, seg-b, seg-nm, man-b).
+  (def open-lazy-full-state ((gen-b str) (log1-b str) (seg-b str) (seg-nm str) (man-b str) (hid i64))
+      -> fstep/FullState
+    (open-lazy-state (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES))
+      fstep/full-step-msg fstep/fullstepout-state fstep/fullstepout-resp
+      gen-b log1-b seg-b seg-nm man-b hid)))

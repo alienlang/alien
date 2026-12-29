@@ -1,0 +1,115 @@
+;;; Group 7: migration openability, strict migration replay, header guards and retained heap.
+
+(module step_cases.engine_guard_cases
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.engine :as en)
+  (import step_cases.engine_rows :only (steps chk all= err= fill-b hl-live hl-ret pub-est col c-tag mk-mt mk-tbl put1
+      del1))
+  (import step_cases.engine_kit :only (create eng0 gen0 new full-db open-listed reopen stage held write mig l32
+      mig-land ckpt ck-eng seg-of full-ckpt full-rotate adms-rehdr log-of mig-gives))
+  (export g-c3-regressions)
+
+  ;; Round-3 regression A: migration checkpoint-peak openability (empty-table migration cannot lock out future ckpt!).
+  (def- check-mig-openability () -> bool
+    (steps ((:let t1 (mk-tbl 1 "notes" 'local 64))
+            (cr0 (full-db t1 10000))
+            ;; Exact tight budget that admits empty DB + checkpoint (live0 + est0 + 20)
+            ;; but CANNOT fit live(snap1) + post-ckpt(snap1) after adding a 50-byte column name (+~120 B)!
+            (cr (full-db t1 (fx+ (fx+ (hl-live (eng0 cr0)) (pub-est (eng0 cr0))) 20)))
+            (ro (reopen (gen0 cr) (eng0 cr)))
+            ;; Empty DB initial checkpoint succeeds under bud, yet migration exceeding bud+post-ckpt fails 11!
+            (:check (err= (ckpt (eng0 cr) 1) 0)))
+      (err= (mig ro 1 (col "very_long_column_name_for_schema_growth_1234567890" 'str t) 3 (l32)) 11)))
+
+  ;; Round-3 regression B: non-vacuous replay-mig-tables guards (drop non-target, mutate non-target, mutate target cols).
+  (def- check-strict-mig-replay () -> bool
+    (let* ((t2 (mk-tbl 2 "t2" 'local 64))
+           (cols (list (col "id" 'i64 nil) (col "title" 'str t) (c-tag)))
+           (lims (vec (val/col-limit-none) (val/col-limit-bytes 64) (l32)))
+           (ix (dbt/make-indexdef "ix_t" "title" t))
+           (sc (dbt/make-tableschema 1 "t1" 2 "id" cols nil 'cell))
+           ;; Valid 3-column t1-v2 for non-vacuous tests on t2 / table count:
+           (t1-ok (mk-mt sc (vec 1 2 3) lims nil 0)))
+      (steps
+        ((cr (create (list (mk-tbl 1 "t1" 'cell 64) t2) 2 2097152 7 "SALT0001"))
+         (ro (reopen (gen0 cr) (eng0 cr)))
+         ;; Control: valid (t1-ok, t2) replays cleanly!
+         (:check (mig-gives ro 1 (list t1-ok t2) 0))
+         ;; Non-vacuous drop of non-target t2 (t1-ok is valid!) -> fails len(mts) check (2):
+         (:check (mig-gives ro 1 (list t1-ok) 2))
+         ;; Non-vacuous mutation of non-target t2 (t1-ok is valid!) -> fails mt-exact-eq-p (2):
+         (:check (mig-gives ro 1 (list t1-ok (mk-tbl 2 "t2" 'local 128)) 2))
+         ;; Single-field mutations on target t1-ok (name, gran, ext, cid, limit, index) -> all rejected (2):
+         (:check (all= (lambda ((mt val/MobileTable)) -> bool (mig-gives ro 1 (list mt t2) 2)) t
+                   (list (mk-mt (dbt/make-tableschema 1 "t1x" 2 "id" cols nil 'cell) (vec 1 2 3) lims nil 0)
+                         (mk-mt (dbt/make-tableschema 1 "t1" 2 "id" cols nil 'row) (vec 1 2 3) lims nil 0)
+                         (mk-mt sc (vec 1 2 3) lims nil 1)
+                         (mk-mt sc (vec 9 2 3) lims nil 0)
+                         (mk-mt sc (vec 1 2 3) (vec (val/col-limit-none) (val/col-limit-bytes 128) (l32)) nil 0)
+                         (mk-mt (dbt/make-tableschema 1 "t1" 2 "id" cols (list ix) 'cell) (vec 1 2 3) lims
+                                (list (val/make-mobileindex ix nil 1)) 0))))
+         ;; Local t2 with valid 3 cols, but a trailing str without a max-bytes limit:
+         (:let t2-nolim (mk-mt (dbt/make-tableschema 2 "t2" 2 "id" cols nil 'local) (vec 1 2 3)
+                               (vec (val/col-limit-none) (val/col-limit-bytes 64) (val/col-limit-none)) nil 0))
+         (:check (mig-gives ro 2 (list (mk-tbl 1 "t1" 'cell 64) t2-nolim) 2))
+         ;; Quiescent eng-finish-open-phase while PubCkpt active MUST fail (6):
+         (ck (ckpt ro 1)))
+        (err= (en/eng-finish-open-phase (ck-eng ck)) 6))))
+
+  ;; Round-3 regression C: genesis hdr cut!=0/fp, load-row-segment fp mismatch, normal-mode retained closed log,
+  ;; pub-unflushed sum-unfl-retained, pending-ckpt heap charge, cut-schema-fp update, and rotation manifest-gen bump.
+  (def- check-remaining-mutants () -> bool
+    (steps
+      ((:let tbls (list (mk-tbl 1 "notes" 'local 50000)))
+       (:let bad-fp (fill-b 99 32))
+       ;; 1. Genesis header cut!=0 (12) and schema-fp mismatch (2), plus load-row-segment schema-fp mismatch (2):
+       (crs (full-db (mk-tbl 1 "notes" 'cell 64) 2097152))
+       (:let es (eng0 crs))
+       (:check (err= (reopen (adms-rehdr (gen0 crs) 1 (en/dbsnap-schema-fp (en/engine-pub-snap es)) 1 1 0) es) 12))
+       (:check (err= (reopen (adms-rehdr (gen0 crs) 1 bad-fp 1 0 0) es) 2))
+       (ck (ckpt es 1))
+       (ro (reopen (gen0 crs) es))
+       (:check (err= (en/eng-load-row-segment ro (adms-rehdr (seg-of ck) 2 bad-fp 1 0 1)) 2))
+       ;; 2. Rotation publication advances manifest-gen, and a checkpoint before replay has reached the end of the
+       ;;    listed logs is refused: it would list rows that are older than the logs promise!
+       (cr2 (create tbls 1 2097152 7 "SALT0001"))
+       (w2 (write (eng0 cr2) (put1 1 "a")))
+       (e2 (full-rotate w2 2 "SALT0002"))
+       (:check (fx= (en/engine-manifest-gen e2) 2))
+       (:let logs (list (log-of 1 "SALT0001" 1 1) (log-of 2 "SALT0002" 2 5) (log-of 3 "SALT0003" 6 0)))
+       (r3 (open-listed (gen0 cr2) 0 e2 logs (en/engine-listed-segs e2) (map 1 100 2 250 3 36) 2 1 0 nil))
+       (:check (err= (ckpt r3 1) 6))
+       ;; 3. Normal-mode pub-unflushed retained blocks follow-up stage (kills sum-unfl-retained):
+       ;;    AND pending-ckpt heap charge rejects eng-ckpt-start when seg-bytes exceeds spare heap!
+       ;;    1 row = ~10,150 live, res-ckpt ~10,350 -> live+res-ckpt ~20,700 + base.
+       ;;    Budget = base + 25,000: put+flush ok; replacing pk=1 needs live+retained+res-ckpt (~30.6k > 25k) -> 11!
+       (eb (new tbls 1 200000 7 "SALT0001"))
+       (:let s10k (fill-b 65 10000))
+       (e3 (new tbls 1 (fx+ (hl-live eb) 25000) 7 "SALT0001"))
+       (w3 (write e3 (put1 1 s10k)))
+       (:check (err= (stage w3 (put1 1 s10k)) 11))
+       ;; Also verify normal-mode fast publish of small delete leaves retained in pub-unflushed!
+       (sd (stage w3 (del1 1)))
+       (e-unfl (en/eng-on-append-ok (held sd) 2))
+       ;; Now e-unfl has staged=[] and pub-unflushed=[LSN 2 with retained=10,150]!
+       ;; Staging a 10k row now needs live(10k)+unfl-retained(10k)+res-ckpt(10k) > 25k -> 11!
+       (:check (and (fx= (hl-ret e-unfl) (en/dbsnap-total-live-bytes (en/engine-dur-snap e-unfl)))
+                    (err= (stage e-unfl (put1 2 s10k)) 11)))
+       ;; Pending ckpt heap charge (pinned+seg+unfl) > 25k -> eng-ckpt-start fails 11!
+       (:check (err= (ckpt e-unfl 1) 11))
+       ;; 4. Checkpoint publish updates engine-cut-schema-fp after a synced-table migration!
+       (fm (mig-land ro (c-tag) 1))
+       (mp (full-ckpt fm 1))
+       (:let ep (en/manifestpubresult-engine mp)))
+      (and (not (equal (en/engine-cut-schema-fp ep) (en/engine-cut-schema-fp es)))
+           (fx= (en/engine-cut-schema-version ep) 2))))
+
+  ;; Group 7: Round-3 regressions (migration checkpoint openability, non-vacuous replay-mig guards, remaining mutants).
+  (def g-c3-regressions () -> bool
+    (and (chk "migration admission enforces post-migration checkpoint heap peak (section 6.11 openability)"
+              (check-mig-openability))
+         (chk "non-vacuous replay-mig-tables guards (drop/mutate non-target, single-field target mutations, pub-ckpt)"
+              (check-strict-mig-replay))
+         (chk "genesis header, load-seg fp, normal retained closed logs, pub-unflushed & pending-ckpt heap, cut-fp"
+              (check-remaining-mutants)))))

@@ -1,0 +1,99 @@
+;;; Checkpoint, manifest, log and reopen fixtures.
+
+(module step_cases.r2_mmap_reopen
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.step_codec :as sc)
+  (import step_cases.r2_mmap_kit :only (map-list mvl ok-str must repeat-byte body-crc))
+  (import step_cases.r2_mmap_run :only (Op Run run-body fresh ok-run-p step script item bytes-at ld commit-rows frames))
+  (export Fix fix-gen fix-hdr fix-seg fix-man fix-wal fix-run ckpt-fix Files make-Files files-segs files-man files-log
+          files-code gen-only fix-segs seg-ops reopen log-hdr enc-man dec-man edit-man seg-ent gen-ent full-man gen-fp
+          resalt frame-hdr man-with-segs)
+
+  ;; Read a whole checkpoint segment through OP-CHECKPOINT-READ-CHUNK, or "" on any failure.
+  (def- read-ckpt-seg ((off i64) (sb !strbuf) (r Run)) -> str
+    (let* ((c (step (cons (pr/OP-CHECKPOINT-READ-CHUNK) (mvl "seg-1-0.adms" (:i off) 524288)) r))
+           (ch (sc/mv-as-bytes (item 0 (run-body c)))) (done (sc/mv-as-bool-tag (item 2 (run-body c)))))
+      (if (or (not (ok-run-p c)) (null ch) (fx< done 0) (and (fx= done 0) (equal ch ""))) ""
+        (let (((sb1 !strbuf) (strbuf-push-str! sb ch)))
+          (if (fx= done 1) (strbuf-to-str sb1) (read-ckpt-seg (fx+ off (len ch)) sb1 c))))))
+
+  ;; Database with a started checkpoint: genesis, log header, row segment, manifest, WAL, and checkpoint run.
+  (struct Fix (gen str) (hdr str) (seg str) (man str) (wal str) (run Run))
+
+  ;; Commit rows from LSN 1 on cr and start ck. Only segments > 500 kB may come back in chunks.
+  (def ckpt-fix ((cr Run) (ck Op) (rows (list pr/Mv))) -> Fix
+    (let* ((gen (bytes-at 0 cr)) (hdr (bytes-at 1 cr)) (w (commit-rows rows 1 cr)) (wal (cat hdr (frames w)))
+           (c (step ck w)) (seg (bytes-at 1 c)))
+      (make-Fix gen hdr (if (and (equal seg "") (fx> (len wal) 500000)) (read-ckpt-seg 0 (strbuf-new (fx+ (len wal) 131072)) c) seg)
+                (bytes-at 4 c) wal c)))
+
+  ;; Files for a reopen: segments, manifest and log, with the last status of the run that wrote them.
+  (struct Files (segs (list (pair str str))) (man str) (log str) (code i64))
+
+  ;; Genesis segment alone, as (name . bytes) rows for reopen.
+  (def gen-only ((gen str)) -> (list (pair str str)) (list (cons "genesis.adms" gen)))
+
+  ;; Genesis and row segments of f.
+  (def fix-segs ((f Fix)) -> (list (pair str str)) (list (cons "genesis.adms" (fix-gen f)) (cons "seg-1-0.adms" (fix-seg f))))
+
+  ;; OP-LOAD ops for segs.
+  (def seg-ops ((segs (list (pair str str)))) -> (list Op)
+    (if (null segs) nil (cons (ld (car (car segs)) (cdr (car segs)) nil) (seg-ops (cdr segs)))))
+
+  ;; Reopen manifest man (rw: writable and adopting) with verify mode ov and segment format sf, loading segs.
+  (def reopen ((man str) (rw bool) (ov i64) (sf i64) (segs (list (pair str str))) (rest (list str))) -> Run
+    (->> (fresh)
+         (script (append (list (cons (pr/OP-OPEN-SELECT) (mvl (:y man) (:y "")))
+                               (cons (pr/OP-OPEN-BEGIN) (mvl 1 (:b rw) (:b rw) 2 67108864 0 2 (:i ov) (:i sf)))
+                               (cons (pr/OP-INSPECT) (mvl (sc/str-list-to-mv (append (map-list car segs) rest)) (sc/mv-list-0) 64)))
+                         (seg-ops segs)))))
+
+  ;; ADML header of log seq whose first record is lsn.
+  (def log-hdr ((seq i64) (salt str) (lsn i64)) -> str (ok-str (lg/adml-header-encode seq salt lsn)))
+
+  ;; Encoded manifest bytes, or "" when the manifest is invalid.
+  (def enc-man ((m sg/Manifest)) -> str (ok-str (sg/admn-encode m)))
+
+  ;; Decode manifest bytes or abort with label.
+  (def dec-man ((label str) (raw str)) -> sg/Manifest (must label (sg/admn-decode raw)))
+
+  ;; Decode manifest raw, apply f, and re-encode (or "" on decode/encode error).
+  (def edit-man ((raw str) (f (fn (sg/Manifest) sg/Manifest))) -> str
+    (match (sg/admn-decode raw) ((res/Ok m) (enc-man (f m))) ((res/Err _) "")))
+
+  ;; Manifest entry of segment file nm with its real length and CRC.
+  (def seg-ent ((kind i64) (nm str) (bs str) (cut i64) (owner i64) (dv i64)) -> sg/SegEntry
+    (sg/make-segentry kind nm (len bs) (body-crc bs) cut owner dv))
+
+  ;; Manifest entry of the genesis segment.
+  (def gen-ent ((gen str)) -> sg/SegEntry (seg-ent (sg/SEG-KIND-GENESIS) "genesis.adms" gen 0 0 0))
+
+  ;; DUR-MODE-FULL manifest with schema version 1 and no structs.
+  (def full-man ((gen i64) (bud i64) (fp str) (cut i64) (frontier i64) (act i64) (segs (list sg/SegEntry))
+                  (logs (list sg/LogEntry)) (feat i64)) -> sg/Manifest
+    (sg/make-manifest-feat gen (sg/DUR-MODE-FULL) 2 bud fp 1 cut frontier act nil segs logs feat))
+
+  ;; Schema fingerprint in the genesis header.
+  (def gen-fp ((gen str)) -> str
+    (match (sg/adms-header-decode-ext (ext-bytes-from-str gen))
+      ((res/Ok h) (sg/segheader-schema-fp h)) ((res/Err _) (repeat-byte 32 1))))
+
+  ;; Copy the "SALT0001" WAL frame fr at lsn into a log salted "SALT0002".
+  (def resalt ((fr str) (lsn i64)) -> str
+    (let ((pay (match (lg/adml-next fr 0 "SALT0001" lsn) ((lg/NextFrame f) (lg/adml-frame-payload fr f)) (_ ""))))
+      (ok-str (lg/adml-frame-encode "SALT0002" (lg/ADML-OP-WRITE) lsn pay))))
+
+  ;; Valid 20-byte "SALT0001" write-frame header at LSN 1 that declares pay payload bytes.
+  (def frame-hdr ((pay i64)) -> str
+    (let ((h16 (cat (bytes-u32 pay) (cat (bytes-u32 1) (bytes-u64 1)))))
+      (cat h16 (bytes-u32 (bytes-crc32c (cat "SALT0001" h16) 0 24)))))
+
+  ;; Copy manifest m with the replacement segment list segs.
+  (def man-with-segs ((m sg/Manifest) (segs (list sg/SegEntry))) -> sg/Manifest
+    (sg/make-manifest-feat (sg/manifest-generation m) (sg/manifest-dur-mode m) (sg/manifest-dur-class m)
+                           (sg/manifest-heap-budget m) (sg/manifest-schema-fp m) (sg/manifest-schema-version m)
+                           (sg/manifest-cut-lsn m) (sg/manifest-durable-frontier m) (sg/manifest-active-log-seq m)
+                           (sg/manifest-structs m) segs (sg/manifest-logs m) (sg/manifest-feat-flags m))))

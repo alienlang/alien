@@ -1,0 +1,127 @@
+;;; OP-LOAD-CHUNK reopen parity and exact admission tests.
+
+(module step_cases.r2_mmap_chunk_cases
+  (import db_mobile.segment :as sg)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.engine :as en)
+  (import db_mobile.row_seg_view :as rsv)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_open :as sopen)
+  (import step_cases.r2_mmap_kit :only (check-groups first-code all-of ascii pattern-bytes))
+  (import step_cases.r2_mmap_run :only (Run run-body reply ok-run-p step script fails-at-p refused-p cap-err item
+      bytes-at ckpt-op format-v2 pub-op fin-op end-op get-op ld chunk-op stream-ops stream-range text-p texts-p core-of
+      eng-of blobs-db put-row del-row commit-rows frames caches))
+  (import step_cases.r2_mmap_reopen :only (Fix fix-gen fix-hdr fix-seg fix-man fix-wal fix-run ckpt-fix gen-only reopen
+      log-hdr enc-man dec-man edit-man seg-ent full-man))
+  (export test-load-chunk-capacity-parity)
+
+  ;; True iff the last v2 block (end of row 2) is verified in both writable caches.
+  (def- last-block-cached-p ((r Run)) -> bool
+    (let ((v (en/tablesnap-seg-view (get (en/dbsnap-tables (en/engine-pub-snap (eng-of r))) 1))))
+      (and (not (null v))
+           (let* ((view (rsv/rowsegview-vv v)) (b (fx- (sg/adms-v2-block-count (vv/vv-payload-len view)) 1)))
+             (all-of "caches" (caches r)
+               (lambda ((vc vv/VerifiedCache)) -> bool (vv/vv-cache-block-verified-p view vc b)))))))
+
+  ;; Test 5a2: Shared RowSegView replay (post-ckpt delete at ~49% ceiling, confirm-durable=nil) avoids double charge.
+  (def- shared-view-replay-5a2-p ((rw Run) (loaded Run) (gen str) (seg str)) -> bool
+    (let* ((dw (commit-rows (list (del-row 1)) 3 rw))
+           (m-oe (edit-man (bytes-at 3 (step (end-op 2 "SALT0003") loaded)) (lambda (m) m)))
+           (g (->> (reopen m-oe nil 0 1 (gen-only gen) (list "seg-1-0.adms" "log-2.adml"))
+                   (stream-range "seg-1-0.adms" seg 0 (len seg) 524288 nil)
+                   (script (list (ld "log-2.adml" (cat (log-hdr 2 "SALT0003" 3) (frames dw)) t)
+                                 (end-op 3 "SALT0004") (get-op 1 1))))))
+      (and (ok-run-p dw) (ok-run-p g) (fx= (sc/mv-as-bool-tag (item 0 (run-body g))) 0))))
+
+  ;; Reopen writable through sealed v1 or lazy v2 chunks, then carry the GET state into delete/replay.
+  (def- writable-replay-p ((f Fix) (p2 str) (lazy bool)) -> bool
+    (let* ((gen (fix-gen f)) (seg (fix-seg f))
+           (loaded (->> (reopen (fix-man f) t (if lazy 2 0) (if lazy 2 1) nil
+                                (list "genesis.adms" "seg-1-0.adms" "log-1.adml"))
+                        (stream-range "genesis.adms" gen 0 (len gen) 1048576 nil)
+                        (stream-range "seg-1-0.adms" seg 0 (len seg) 524288 (not lazy))
+                        (step (ld "log-1.adml" (fix-hdr f) t))))
+           (rw (script (list (end-op 2 "SALT0003") (pub-op 3)) loaded))
+           (rw-get (step (get-op 1 2) rw)))
+      (and (text-p p2 rw-get)
+           (or (not lazy) (and (not (last-block-cached-p rw)) (last-block-cached-p rw-get)))
+           (shared-view-replay-5a2-p rw-get loaded gen seg))))
+
+  ;; Reopen a copy of m with genesis+se under budget bud, features feat, and verify mode ov.
+  (def- open-budget ((m sg/Manifest) (gen str) (se sg/SegEntry) (bud i64) (feat i64) (ov i64)) -> Run
+    (reopen (enc-man (full-man 2 bud (sg/manifest-schema-fp m) 1 1 1 (list (car (sg/manifest-segs m)) se)
+                               (sg/manifest-logs m) feat))
+            nil ov 1 (gen-only gen) (list "seg-1-0.adms" "log-1.adml")))
+
+  ;; Test 5b: Exact single/multi-chunk boundaries, hostile tot/log guards, and in-flight interleaving guards.
+  (def- test-load-chunk-boundaries-5b ((man str) (gen str)) -> i64
+    (let* ((m (dec-man "m-ok" man)) (seg (pattern-bytes 200 5))
+           (se (seg-ent (sg/SEG-KIND-ROWS) "seg-1-0.adms" seg 1 0 0))
+           (bud (fx+ (fx+ (len gen) 200) 64)) (one (stream-ops "seg-1-0.adms" seg 0 200))
+           (two (stream-ops "seg-1-0.adms" seg 0 100)) (eb (open-budget m gen se bud 0 0))
+           (c0 (step (car two) (open-budget m gen se (fx+ bud 1024) 0 0))))
+      (check-groups
+        (6 (ok-run-p (script one eb)))
+        (7 (fails-at-p 1 (cap-err) two eb))
+        (8 (fails-at-p 0 (cap-err) one (open-budget m gen se (fx- bud 1) 0 0)))
+        (9 (fails-at-p 0 (cap-err) two (open-budget m gen se bud (sg/ADMN-FEAT-ADMS-V2) 2)))
+        ;; Hostile out-of-order log tot > bud (before segs loaded -> buffered path) fails on chunk 0.
+        (10 (refused-p (cap-err) (list (chunk-op "log-1.adml" 0 1048576 "abcd" nil)) eb))
+        (11 (refused-p (sc/STATUS-CORRUPT) (list (chunk-op "seg-1-0.adms" 0 201 "abcd" nil)) eb))
+        ;; Between chunks 0 and 1 of seg-1-0.adms every other load fails with BAD-REQUEST; chunk 1 still succeeds.
+        (12 (refused-p (sc/STATUS-BAD-REQUEST)
+                       (list (ld "log-1.adml" "abcd" nil) (fin-op) (chunk-op "log-1.adml" 0 36 "abcd" nil)) c0)
+            (fx= (car (reply (ss/stepout-resp (sopen/step-load-ext (core-of c0) "seg-1-0.adms" (ext-bytes-from-str seg) nil))))
+                 (sc/STATUS-BAD-REQUEST))
+            (ok-run-p (step (cadr two) c0))))))
+
+  ;; Expected verified-block overhead of a row segment of tot bytes under (feat, ov).
+  (def- expected-v2-ov ((feat i64) (ov i64) (tot i64)) -> i64
+    (if (and (fx= ov 2) (not (fx= (fxand feat (sg/ADMN-FEAT-ADMS-V2)) 0)))
+      (let* ((nb (sg/adms-v2-block-count (if (fx> tot 80) (fx- tot 80) 0))) (bm (fxshr (fx+ nb 7) 3)))
+        (fx+ 128 (fx+ (fx* nb 4) (if (fx< bm 1) 1 bm)))) 0))
+
+  ;; Test 5c: 30-case exact admission sweep (1..66 chunks, ADMS v1 & v2, open_verify 0/1/2).
+  ;; tot=140000 (3 blocks) ensures v2ov(clen) < v2ov(tot), pinning exact tot-based v2-ov calculation.
+  (def- test-load-chunk-v2-exact-sweep-5c ((man str) (gen str)) -> i64
+    (let* ((tot 140000) (seg (pattern-bytes tot 17)) (v2 (sg/ADMN-FEAT-ADMS-V2)) (m (dec-man "m-ok" man))
+           (se (seg-ent (sg/SEG-KIND-ROWS) "seg-1-0.adms" seg 1 0 0))
+           ;; For every chunk size: need passes all k chunks; need-1 fails with cap-err on chunk k-1.
+           (exact-p (lambda ((feat i64) (ov i64) (size i64)) -> bool
+                      (let* ((k (fx/ (fx+ tot (fx- size 1)) size)) (ops (stream-ops "seg-1-0.adms" seg 0 size))
+                             (need (fx+ (fx+ (len gen) tot) (fx+ (expected-v2-ov feat ov tot) (fx* k 64)))))
+                        (and (ok-run-p (script ops (open-budget m gen se need feat ov)))
+                             (fails-at-p (fx- k 1) (cap-err) ops (open-budget m gen se (fx- need 1) feat ov)))))))
+      (check-groups
+        (13 (all-of "sweep: no modes" (list (cons 0 0) (cons 0 1) (cons 0 2) (cons v2 0) (cons v2 1) (cons v2 2))
+              (lambda ((mode (pair i64 i64))) -> bool
+                (all-of "sweep: no chunk sizes" (list 140000 70000 35000 17500 2122)
+                  (lambda ((size i64)) -> bool (exact-p (car mode) (cdr mode) size)))))))))
+
+  ;; Stream-reopen f read-only in its own frame so ro is freed before writable-replay-p runs.
+  (def- check-ro-chunk-parity-5a ((f Fix) (p1 str) (p2 str)) -> i64
+    (let* ((seg (fix-seg f)) (wal (fix-wal f))
+           (ro (->> (reopen (fix-man f) nil 0 1 (gen-only (fix-gen f)) (list "seg-1-0.adms" "log-1.adml"))
+                    (stream-range "seg-1-0.adms" seg 0 (len seg) 409600 nil)
+                    (stream-range "log-1.adml" wal 0 (len wal) 409600 nil)
+                    (script (list (fin-op) (end-op 2 "SALT0002"))))))
+      (check-groups (3 (ok-run-p ro)) (4 (texts-p 1 (list (cons 1 p1) (cons 2 p2)) ro)))))
+
+  ;; Build and check Test 5a in its own frame, returning (rc . (man . gen)) so the large Fix is freed before 5b/5c.
+  (def- run-chunk-parity-5a () -> (pair i64 (pair str str))
+    (let* ((p1 (ascii 580000 3)) (p2 (ascii 580000 11)) (rows (list (put-row 1 1 1 p1) (put-row 1 1 2 p2)))
+           (f (ckpt-fix (blobs-db 2516582) (ckpt-op 1) rows))
+           (rc (first-code
+                 (0 (check-groups (1 (ok-run-p (fix-run f))) (2 (fx> (len (fix-seg f)) 1048576))))
+                 (0 (check-ro-chunk-parity-5a f p1 p2))
+                 (0 (check-groups
+                      (5 (writable-replay-p f p2 nil)
+                         (writable-replay-p (ckpt-fix (format-v2 (blobs-db 2516582)) (ckpt-op 1) rows) p2 t)))))))
+      (cons rc (cons (fix-man f) (fix-gen f)))))
+
+  ;; Test 5: OP-LOAD-CHUNK reopen capacity parity, multi-chunk integrity, WAL parity, exact boundaries & hostile guards.
+  (def test-load-chunk-capacity-parity () -> i64
+    (let* ((res (run-chunk-parity-5a)) (mg (cdr res)))
+      (first-code (0 (car res)) (0 (test-load-chunk-boundaries-5b (car mg) (cdr mg)))
+                  (0 (test-load-chunk-v2-exact-sweep-5c (car mg) (cdr mg)))))))

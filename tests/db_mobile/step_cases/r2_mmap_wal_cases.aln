@@ -1,0 +1,117 @@
+;;; Streamed WAL reopen parity, edge case and integrity tests.
+
+(module step_cases.r2_mmap_wal_cases
+  (import db_mobile.segment :as sg)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.step_codec :as sc)
+  (import step_cases.r2_mmap_kit :only (check-groups first-code mvl all-of ascii flip-byte))
+  (import step_cases.r2_mmap_run :only (Op Run run-code ok-run-p step script fails-at-p refused-p cap-err bytes-at
+      maint-op ckpt-op pub-op publish-ops fin-op end-op ld chunk-op stream-ops stream-range texts-p blobs-db put-row
+      commit-rows frames))
+  (import step_cases.r2_mmap_reopen :only (fix-hdr fix-man fix-wal fix-run ckpt-fix Files make-Files files-segs
+      files-man files-log files-code gen-only fix-segs reopen log-hdr enc-man seg-ent gen-ent full-man gen-fp resalt
+      frame-hdr))
+  (export test-wal-streaming-parity-6a test-wal-streaming-edges-6b test-streaming-integrity-pins-7b)
+
+  ;; Open ro once and verify both whole-log and 400 KiB streamed RO replays leave ro unchanged.
+  (def- check-ro-wal-parity-6a ((f Files) (want (list (pair i64 str)))) -> i64
+    (let ((ro (reopen (files-man f) nil 0 1 (files-segs f) (list "log-1.adml"))) (log (files-log f)))
+      (check-groups
+        ;; One OP-LOAD of the whole log streams without retention.
+        (2 (texts-p 1 want (script (list (ld "log-1.adml" log t) (end-op 2 "SALT0002")) ro)))
+        ;; 400 KiB chunks split pre-cut and post-cut frames across chunk boundaries.
+        (3 (texts-p 1 want (->> ro (stream-range "log-1.adml" log 0 (len log) 409600 nil)
+                                (script (list (fin-op) (end-op 2 "SALT0002")))))))))
+
+  ;; Build Test 6a fixture in its own frame so Fix.run and w6 are freed before the RO/RW reopens.
+  (def- wal-parity-fix-6a ((p6 str)) -> Files
+    (let* ((f (ckpt-fix (blobs-db 2516582) (ckpt-op 1)
+                        (list (put-row 1 1 1 (ascii 580000 1)) (put-row 2 1 1 (ascii 580000 2))
+                              (put-row 2 1 1 (ascii 580000 3)) (put-row 2 1 1 (ascii 580000 4))
+                              (put-row 2 1 1 (ascii 580000 5)))))
+           (w6 (commit-rows (list (put-row 2 1 1 p6)) 6 (script (publish-ops 2) (fix-run f)))))
+      (make-Files (fix-segs f) (fix-man f) (cat (fix-wal f) (frames w6)) (run-code w6))))
+
+  ;; Test 6a: Pure FullState overwrite-heavy WAL reopen parity (> 1x heap_budget in listed WAL bytes).
+  ;; 2.4 MiB budget, 1 insert + 4 upserts of a 580 KB row -> checkpoint (cut=5) + 1 post-cut upsert (LSN 6);
+  ;; log-1.adml (~3.48 MB, above the budget) reopens cleanly RO (OP-LOAD & OP-LOAD-CHUNK) and RW (OP-LOAD-CHUNK).
+  (def test-wal-streaming-parity-6a () -> i64
+    (let* ((p6 (ascii 580000 6)) (f (wal-parity-fix-6a p6)) (log (files-log f)) (want (list (cons 1 p6))))
+      (first-code
+        (0 (check-groups (1 (fx= (files-code f) 0) (fx> (len log) 2516582))))
+        (0 (check-ro-wal-parity-6a f want))
+        (0 (check-groups
+             (4 (texts-p 1 want (->> (reopen (files-man f) t 0 1 (files-segs f) (list "log-1.adml"))
+                                     (stream-range "log-1.adml" log 0 (len log) 307200 nil)
+                                     (script (list (fin-op) (end-op 2 "SALT0003") (pub-op 3)))))))))))
+
+  ;; Test 6b: Streaming WAL edge cases (out-of-order log drain, 17-byte tiny chunks, hostile WAL & profile guards).
+  (def test-wal-streaming-edges-6b () -> i64
+    (let* ((bud 2516582) (db (blobs-db bud)) (gen (bytes-at 0 db)) (hdr1 (bytes-at 1 db))
+           (w1 (commit-rows (list (put-row 1 1 1 "row-one-alpha")) 1 db)) (log1 (cat hdr1 (frames w1)))
+           (hdr2 (log-hdr 2 "SALT0002" 2))
+           (log2 (cat hdr2 (resalt (frames (commit-rows (list (put-row 1 1 2 "row-two-beta")) 2 w1)) 2)))
+           (le2 (sg/make-logentry 2 "log-2.adml" "SALT0002" 2 0)) (logs (list "log-1.adml" "log-2.adml"))
+           (o1 (reopen (enc-man (full-man 2 bud (gen-fp gen) 0 2 2 (list (gen-ent gen))
+                                          (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 1) le2) 0))
+                       nil 0 1 (gen-only gen) logs))
+           ;; Load log-2.adml BEFORE log-1.adml (buffered in lmap), then stream log-1.adml in 17-byte chunks.
+           (o3 (->> o1 (step (ld "log-2.adml" log2 nil)) (script (stream-ops "log-1.adml" log1 0 17))))
+           (o5 (script (list (fin-op) (end-op 3 "SALT0003")) o3))
+           ;; Pre-cut log-1.adml with unrecorded end (cut=1, replay-end=0) beside a pruned row segment.
+           (seg1 (bytes-at 1 (step (ckpt-op 1) w1)))
+           (mc (reopen (enc-man (full-man 2 bud (gen-fp gen) 1 2 2
+                                          (list (gen-ent gen) (seg-ent (sg/SEG-KIND-ROWS) "seg-1-0.adms" seg1 1 0 0))
+                                          (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0) le2) 0))
+                       nil 0 1 (list (cons "genesis.adms" gen) (cons "seg-1-0.adms" seg1)) logs))
+           (tr-err (sc/status-from-rec (rc/RecLogTruncated))))
+      (check-groups
+        (1 (ok-run-p o5))
+        (2 (texts-p 1 (list (cons 1 "row-one-alpha") (cons 2 "row-two-beta")) o5))
+        ;; Duplicate streamed log and late segment loads fail; a log of more than 16 MiB is damaged.
+        (3 (refused-p (sc/STATUS-BAD-REQUEST)
+                      (list (ld "log-1.adml" log1 nil) (chunk-op "log-1.adml" 0 (len log1) log1 nil)
+                            (ld "genesis.adms" gen nil)) o3)
+           (refused-p (sc/STATUS-CORRUPT) (list (chunk-op "log-1.adml" 0 16777217 "abcd" nil)) o1)
+           (fails-at-p 1 (sc/STATUS-BAD-REQUEST) (list (ld "log-1.adml" log1 nil) (ld "seg-1-0.adms" seg1 nil)) mc))
+        ;; A partial frame declaring 3,000,000 bytes is over budget; 20,000,000 is over the 3.5 MiB frame cap.
+        (4 (refused-p (cap-err) (list (chunk-op "log-1.adml" 0 3000060 (cat hdr1 (frame-hdr 3000000)) nil)) o1)
+           (refused-p (sc/status-from-rec (rc/RecLogCorrupt))
+                      (list (chunk-op "log-1.adml" 0 16777216 (cat hdr1 (frame-hdr 20000000)) nil)) o1))
+        ;; Header-only logs: closed (missing LSN 1), active (missing durable LSN 2), and closed pre-cut.
+        (5 (refused-p tr-err (list (ld "log-1.adml" hdr1 nil)) o1)
+           (fails-at-p 1 tr-err (list (ld "log-1.adml" log1 nil) (ld "log-2.adml" hdr2 t)) o1)
+           (refused-p tr-err (list (ld "log-1.adml" hdr1 nil)) mc)))))
+
+  ;; True iff log-1.adml, loaded whole (pos=0) or in two chunks split at each pos, is LogCorrupt.
+  (def- corrupt-at-splits-p ((raw str) (splits (list i64)) (r Run)) -> bool
+    (all-of "corrupt-at-splits-p: no splits" splits
+      (lambda ((pos i64)) -> bool
+        (fx= (run-code (script (if (fx= pos 0) (list (ld "log-1.adml" raw nil))
+                                 (list (chunk-op "log-1.adml" 0 (len raw) (sub raw 0 pos) nil)
+                                       (chunk-op "log-1.adml" pos (len raw) (sub raw pos (len raw)) nil))) r))
+             (sc/status-from-rec (rc/RecLogCorrupt))))))
+
+  ;; Rotate the active log to log-2.adml.
+  (def- rotate-op () -> Op (maint-op (mvl 2 2 (:y "SALT0002"))))
+
+  ;; Test 7b: Streaming integrity pins (split header CRC corruption returns LogCorrupt; omitted active log returns MissingFile).
+  (def test-streaming-integrity-pins-7b () -> i64
+    (let* ((logs (list "log-1.adml" "log-2.adml"))
+           (f (ckpt-fix (blobs-db 2516582) (ckpt-op 1)
+                        (list (put-row 1 1 1 "row-1") (put-row 1 1 2 "row-2") (put-row 1 1 3 "row-3"))))
+           (rot (script (append (publish-ops 2) (list (rotate-op))) (fix-run f)))
+           ;; Three frames of equal length, so frame 3 starts two thirds into the frame bytes.
+           (h (len (fix-hdr f))) (f3 (fx+ h (fx/ (fx* 2 (fx- (len (fix-wal f)) h)) 3)))
+           (b2 (reopen (bytes-at 4 rot) nil 0 1 (fix-segs f) logs))
+           ;; Active-log omission pin: 2 rows, ckpt (cut=2), 1 row (LSN 3), rotate -> empty active log-2.adml.
+           (g (ckpt-fix (blobs-db 2516582) (ckpt-op 1) (list (put-row 1 1 1 "a1") (put-row 1 1 2 "a2"))))
+           (a3 (commit-rows (list (put-row 1 1 3 "a3")) 3 (script (publish-ops 2) (fix-run g))))
+           (rot2 (step (rotate-op) a3))
+           (o3 (->> (reopen (bytes-at 4 rot2) nil 0 1 (fix-segs g) logs)
+                    (step (ld "log-1.adml" (cat (fix-wal g) (frames a3)) nil)))))
+      (check-groups
+        (1 (ok-run-p rot) (ok-run-p b2)
+           (corrupt-at-splits-p (flip-byte (fix-wal f) (fx+ f3 16)) (list (fx+ f3 19) (fx+ f3 18) (fx+ f3 20) 0) b2))
+        (2 (ok-run-p rot2) (ok-run-p o3) (refused-p (sc/status-from-rec (rc/RecMissingFile)) (list (fin-op)) o3)
+           (ok-run-p (step (ld "log-2.adml" (bytes-at 1 rot2) t) o3)))))))

@@ -1,0 +1,100 @@
+;;; Check macros, wire literals and byte fixtures shared by the R2 mmap case groups.
+
+(module step_cases.r2_mmap_kit
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (export map-list bool-guard check-groups first-code ok-or-code mvl ok-str must all-of ascii pattern-bytes repeat-byte
+          flip-byte body-crc id-schema)
+
+  ;; True iff xs is a non-empty proper list (macro-expansion helper).
+  (def- rows-shape-p (xs) (and (pairp xs) (or (null (cdr xs)) (rows-shape-p (cdr xs)))))
+
+  ;; Results of f on each item of xs in order (also a macro-expansion helper).
+  (def (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+    (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
+
+  ;; Nest rows around tail: emit takes a row and the code after it, ok a row and the row before it (or nil).
+  ;; Reject an empty table and any malformed or repeated row (macro-expansion helper).
+  (def- nest-rows (who shape prev rows ok emit tail)
+    (cond ((not (rows-shape-p rows)) (error (cat who ": expected at least one row")))
+          ((not (and (rows-shape-p (car rows)) (ok (car rows) prev)))
+           (error (cat who ": each row must be " shape)))
+          ((member (car rows) (cdr rows)) (error (cat who ": duplicate row")))
+          (t (emit (car rows) (if (null (cdr rows)) tail (nest-rows who shape (car rows) (cdr rows) ok emit tail))))))
+
+  ;; Require a boolean guard so other values cannot pass by truthiness.
+  (def bool-guard ((guard bool)) -> bool guard)
+
+  ;; Return the code of the first (code guard ...) row with a false guard, or 0. Codes must strictly ascend above 0.
+  (defmacro check-groups (&rest rows)
+    (let ((guard (lambda (g)
+                   (if (if (pairp g) (and (not (equal g '(and))) (not (equal (car g) 'quote)))
+                         (and (symbolp g) (not (null g)) (not (equal g t))))
+                     `(bool-guard ,g) (error "check-groups: expected a boolean expression")))))
+      (nest-rows "check-groups" "(ascending-positive-code guard ...)" '(0) rows
+                 (lambda (r prev) (and (rows-shape-p (cdr r)) (integerp (car r)) (> (car r) (car prev))))
+                 (lambda (r tail) `(if (and ,@(map-list guard (cdr r))) ,tail ,(car r))) 0)))
+
+  ;; Run (base expr) rows in order; return base + status for the first non-zero status, or 0. A negative status aborts.
+  (defmacro first-code (&rest rows)
+    (nest-rows "first-code" "(non-negative-base call)" nil rows
+               (lambda (r _) (and (integerp (car r)) (>= (car r) 0) (pairp (cdr r)) (pairp (cadr r)) (null (cddr r))))
+               (lambda (r tail) `(let ((rc# ,(cadr r)))
+                                   (cond ((fx< rc# 0) (error "first-code: negative status"))
+                                         ((fx> rc# 0) (fx+ ,(car r) rc#)) (t ,tail)))) 0))
+
+  ;; Bind (name code result-expr) rows in order, returning the row's code on the first Err. Codes ascend above 0.
+  (defmacro ok-or-code (rows body)
+    (nest-rows "ok-or-code" "(name ascending-positive-code call)" '(_ 0) rows
+               (lambda (r prev) (and (symbolp (car r)) (rows-shape-p (cdr r)) (integerp (cadr r))
+                                     (> (cadr r) (cadr prev)) (pairp (cddr r)) (pairp (nth 2 r)) (null (cdr (cddr r)))))
+               (lambda (r tail) `(match ,(nth 2 r) ((res/Err _) ,(cadr r)) ((res/Ok ,(car r)) ,tail))) body))
+
+  ;; Build a non-empty wire list in one pass: literals by type, (:i/:s/:y/:b e), or an Mv expression.
+  (defmacro mvl (&rest xs)
+    (let ((item (lambda (x)
+                  (cond ((or (null x) (equal x t)) `(pr/MvBool ,x)) ((integerp x) `(pr/MvInt ,x))
+                        ((stringp x) `(pr/MvStr ,x)) ((symbolp x) x) ((not (pairp x)) (error "mvl: unsupported literal"))
+                        ((not (and (symbolp (car x)) (equal (sub (str (car x)) 0 1) ":"))) x)
+                        ((not (and (pairp (cdr x)) (null (cddr x)))) (error "mvl: a tagged item takes one expression"))
+                        ((equal (car x) ':i) `(pr/MvInt ,(cadr x))) ((equal (car x) ':s) `(pr/MvStr ,(cadr x)))
+                        ((equal (car x) ':y) `(pr/MvBytes ,(cadr x))) ((equal (car x) ':b) `(pr/MvBool ,(cadr x)))
+                        (t (error "mvl: unknown tag"))))))
+      (if (rows-shape-p xs) `(pr/MvList (vec ,@(map-list item xs))) (error "mvl: expected at least one item"))))
+
+  ;; Ok value of an encoder, or "" on Err (which every later decode or load rejects).
+  (def (ok-str e) ((r (res/Result str e))) -> str (match r ((res/Ok s) s) ((res/Err _) "")))
+
+  ;; Ok value of a fixture step, or abort with its label.
+  (def (must a e) ((label str) (r (res/Result a e))) -> a (match r ((res/Ok v) v) ((res/Err _) (error label))))
+
+  ;; True iff check passes for every row of a table. An empty table aborts with label.
+  (def (all-of a) ((label str) (rows (list a)) (check (fn (a) bool))) -> bool
+    (cond ((null rows) (error label)) ((not (check (car rows))) nil)
+          (t (or (null (cdr rows)) (all-of label (cdr rows) check)))))
+
+  ;; Append bytes base + (i + seed) mod md for i below n.
+  (def- fill-loop ((i i64) (n i64) (seed i64) (base i64) (md i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (fill-loop (fx+ i 1) n seed base md (strbuf-push-byte! sb (fx+ base (fxmod (fx+ i seed) md))))))
+
+  ;; Deterministic 'A'..'Z' row payload of length n.
+  (def ascii ((n i64) (seed i64)) -> str (fill-loop 0 n seed 65 26 (strbuf-new n)))
+
+  ;; Deterministic segment bytes in 1..251 of length n.
+  (def pattern-bytes ((n i64) (seed i64)) -> str (fill-loop 0 n seed 1 251 (strbuf-new n)))
+
+  ;; n copies of byte b.
+  (def repeat-byte ((n i64) (b i64)) -> str (fill-loop 0 n 0 b 1 (strbuf-new n)))
+
+  ;; Flip the low bit of byte idx of s.
+  (def flip-byte ((s str) (idx i64)) -> str
+    (cat (sub s 0 idx) (cat (repeat-byte 1 (fxxor (char-code-at s idx) 1)) (sub s (fx+ idx 1) (len s)))))
+
+  ;; CRC32C of an envelope without its 4-byte trailer.
+  (def body-crc ((bs str)) -> i64 (bytes-crc32c bs 0 (fx- (len bs) 4)))
+
+  ;; Schema of a local table 1 whose first column is the i64 key "id".
+  (def id-schema ((nm str) (cols (list dbt/ColDef))) -> dbt/TableSchema
+    (dbt/make-tableschema 1 nm 1 "id" (cons (dbt/make-coldef "id" 'i64 nil "") cols) nil 'local)))

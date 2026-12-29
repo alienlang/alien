@@ -1,0 +1,213 @@
+;;; Groups 5 and 6: open-time migrations, rebuild fences, strict replay, durability modes and open guards.
+
+(module step_cases.engine_migrate_cases
+  (import result :as res)
+  (import macros :only (let-result))
+  (import db.types :as dbt)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.admit :as ad)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import step_cases.engine_rows :only (EngRes steps chk err= fill-b tbl1 hl-live hl-ret pub-live overlay-count-p col
+      c-tag mk-tbl mk-row2 put1 del1 row-ncols-eq-p))
+  (import step_cases.engine_kit :only (create eng0 gen0 new full-db open-listed reopen-at reopen reopen-bud stage held
+      pay-of append-flush write mig l32 mig-land ckpt ck-eng seg-of publish salt-for replay-w replay-m mk-admm-bytes
+      adms-rehdr log-of))
+  (export g-migrate-recover g-c2-regressions)
+
+  ;; Insert n rows pk=1..n into table 1, one transaction each (tail-rec).
+  (def- insert-rows-n ((eng en/Engine) (i i64) (n i64)) -> EngRes
+    (if (fx> i n) (res/Ok eng) (let-result ((e1 (write eng (put1 i "row")))) (insert-rows-n e1 (fx+ i 1) n))))
+
+  ;; Empty-table migration probe: emits LSN 3 ADML-OP-MIGRATE frame, rejects gap/bad col/post-open migrate, recovers!
+  (def- check-empty-mig ((t-cell val/MobileTable)) -> bool
+    (steps
+      ((cr (create (list t-cell) 2 2097152 77 "SALT0001"))
+       (s1 (stage (eng0 cr) (put1 1 "old")))
+       (f1 (append-flush (held s1) 1))
+       (s2 (stage f1 (del1 1)))
+       (f2 (append-flush (held s2) 2))
+       (ro0 (reopen (gen0 cr) f2))
+       (:check (err= (replay-w ro0 7 (pay-of s1)) 1))
+       (ro1 (replay-w ro0 1 (pay-of s1)))
+       (ro2 (replay-w ro1 2 (pay-of s2)))
+       (:check (err= (mig ro2 1 (col "req" 'i64 nil) 3 (val/col-limit-none)) 1))
+       (:check (err= (mig ro2 1 (c-tag) 3 (val/col-limit-none)) 2))
+       (sm (mig ro2 1 (c-tag) 3 (l32)))
+       (:check (and (fx= (en/stageresult-lsn sm) 3) (en/stageresult-flush-before-publish sm)
+                    (err= (en/eng-finish-open-phase (held sm)) 6)))
+       (fm (append-flush (held sm) 3))
+       (live (en/eng-finish-open-phase fm))
+       (:check (err= (mig live 1 (c-tag) 4 (l32)) 6))
+       (:let row3 (dbt/make-dbrow 9 (vec (dbt/DbInt 9) (dbt/DbText "new") (dbt/DbText "v2"))))
+       (s4 (stage live (list (cd/OpPut 1 row3))))
+       ;; Reopen from genesis and replay frames 1 (write), 2 (write), 3 (migrate), 4 (write): row pk=9 has 3 cols.
+       (r3 (replay-m ro2 3 (pay-of sm)))
+       (r4 (replay-w r3 4 (pay-of s4))))
+      (row-ncols-eq-p r4 9 3)))
+
+  ;; Verify rebuild fence blocks ordinary writes (7), fence checkpoint clears fence, and v2 ADRS segment reloads.
+  (def- check-fence-and-reload ((gen-b str) (ref en/Engine) (fenced en/Engine)) -> bool
+    (steps ((:check (err= (stage fenced (del1 1)) 7))
+            (ck2 (ckpt fenced 2))
+            (mp2 (publish (ck-eng ck2) ck2))
+            (:check (not (en/engine-rebuild-fence-pending (en/manifestpubresult-engine mp2))))
+            (r20 (reopen-at gen-b ref "SALT0001" 2 1 2 nil))
+            (r21 (en/eng-load-row-segment r20 (seg-of ck2))))
+      (and (fx= (en/dbsnap-schema-version (en/engine-pub-snap r21)) 2) (row-ncols-eq-p r21 1 3))))
+
+  ;; Non-empty SyncCell rebuild probe: exact tight budget check, load-segment guards, fence + reload.
+  (def- check-rebuild-mig ((t-cell val/MobileTable)) -> bool
+    (steps ((cr (create (list t-cell) 2 70000 88 "SALT0001"))
+            (e100 (insert-rows-n (eng0 cr) 1 100))
+            (:let base (fx+ (hl-live e100) (pub-live e100)))
+            (ck1 (ckpt e100 1))
+            ;; Over-budget segment load rejected (11):
+            (rsm (reopen-bud t-cell 10000 88 e100))
+            (:check (err= (en/eng-load-row-segment rsm (seg-of ck1)) 11))
+            ;; Tight budget rejects non-empty SyncCell rebuild (11); double-load into non-empty rejected (6)!
+            (rt0 (reopen-bud t-cell (fx+ base 1200) 88 e100))
+            (rt1 (en/eng-load-row-segment rt0 (seg-of ck1)))
+            (:check (and (err= (en/eng-load-row-segment rt1 (seg-of ck1)) 6) (err= (mig rt1 1 (c-tag) 3 (l32)) 11)))
+            ;; Sufficient budget succeeds, sets rebuild fence, fences writes, checkpoints v2 & reloads:
+            (ro0 (reopen-bud t-cell (fx+ base 25000) 88 e100))
+            (ro1 (en/eng-load-row-segment ro0 (seg-of ck1)))
+            (fm (mig-land ro1 (c-tag) 101))
+            (:check (and (en/engine-rebuild-fence-pending fm) (overlay-count-p (tbl1 fm))))
+            (fenced (en/eng-finish-open-phase fm)))
+      (check-fence-and-reload (gen0 cr) e100 fenced)))
+
+  ;; Migrating a table with live rows replaces its live bytes in the published total. The total grows
+  ;; only by a 17-byte null SyncCell column in each of the two rows. The other table's bytes stay.
+  (def- check-mig-live-total ((t-cell val/MobileTable)) -> bool
+    (steps ((:let tbls (list t-cell (mk-tbl 2 "other" 'local 64)))
+            (cr (create tbls 2 2097152 99 "SALT0001"))
+            (:let ops (list (cd/OpPut 1 (mk-row2 1 "one")) (cd/OpPut 1 (mk-row2 2 "two"))
+                            (cd/OpPut 2 (mk-row2 1 "other"))))
+            (s1 (stage (eng0 cr) ops))
+            (e1 (append-flush (held s1) 1))
+            (ck (ckpt e1 1))
+            (r0 (reopen (gen0 cr) e1))
+            (r1 (en/eng-load-row-segment r0 (seg-of ck)))
+            (:let before (pub-live r1))
+            (fm (mig-land r1 (c-tag) 2))
+            (kept (en/eng-get-row fm 2 1)))
+      (and (fx> before 0) (row-ncols-eq-p fm 1 3) (row-ncols-eq-p fm 2 3)
+           (equal kept (mk-row2 1 "other"))
+           (fx= (pub-live fm) (fx+ before 34)))))
+
+  ;; Group 5: Open-time LSN-bearing migrations (SyncCell 17 B/row peak, empty + non-empty rebuild recovery, replay).
+  (def g-migrate-recover () -> bool
+    (let ((t-cell (mk-tbl 1 "items" 'cell 64)))
+      (and (chk "empty-table migration emits ADML-OP-MIGRATE frame & recovers across replay" (check-empty-mig t-cell))
+           (chk "non-empty SyncCell rebuild checks 17 B/row peak, fences writes, checkpoints v2 & reloads"
+                (check-rebuild-mig t-cell))
+           (chk "migration of live rows does not count the old table's bytes twice"
+                (check-mig-live-total t-cell)))))
+
+  ;; Build n closed+active LogEntry fixtures (1..n) with log-sizes map for 13-log checkpoint rejection test.
+  (def- mk-log-list ((i i64) (n i64) (acc (list sg/LogEntry)) (lsz (map i64 i64)))
+      -> (pair (list sg/LogEntry) (map i64 i64))
+    (if (fx> i n)
+      (cons (reverse acc) lsz)
+      (mk-log-list (fx+ i 1) n (cons (log-of i (salt-for "SLT" i) (fx+ i 1) (if (fx= i n) 0 (fx+ i 1))) acc)
+                   (put lsz i 100))))
+
+  ;; Check rotation after empty-table migration preserves v1 checkpoint schema and passes rc/verify-segments.
+  (def- check-rotate-keeps-cut-schema () -> bool
+    (steps ((cr (full-db (mk-tbl 1 "notes" 'cell 64) 2097152))
+            (ck1 (ckpt (eng0 cr) 1))
+            (mp1 (publish (ck-eng ck1) ck1))
+            (ro0 (reopen-at (gen0 cr) (en/manifestpubresult-engine mp1) "SALT0001" 2 1 1 nil))
+            (ro1 (en/eng-load-row-segment ro0 (seg-of ck1)))
+            (fm (mig-land ro1 (c-tag) 1))
+            (live (en/eng-finish-open-phase fm))
+            (rr (en/eng-rotate-start live 2 "SALT0002"))
+            (rot-m (sg/admn-decode (en/rotatestartresult-manifest-bytes rr)))
+            (:let smap (map "genesis.adms" (gen0 cr) (en/ckptstartresult-seg-name ck1) (seg-of ck1))))
+      (and (fx= (sg/manifest-schema-version rot-m) 1) (res/ok-p (rc/verify-segments rot-m smap)))))
+
+  ;; Check cut < fence-lsn does NOT clear rebuild fence; second migration rejected (7); replay migration strictness.
+  (def- check-fence-lsn-and-mig-replay () -> bool
+    (steps
+      ((:let t1 (mk-tbl 1 "synced1" 'cell 64))
+       (:let t2 (mk-tbl 2 "local2" 'local 64))
+       (cr (create (list t1 t2) 2 2097152 7 "SALT0001"))
+       (s1 (stage (eng0 cr) (put1 1 "a")))
+       (f1 (append-flush (held s1) 1))
+       (ro0 (reopen (gen0 cr) f1))
+       (ro1 (replay-w ro0 1 (pay-of s1)))
+       ;; Crafted bad ADMM payloads: replay rejects a dropped synced table 1 (2) & a mutated non-target t2 max-bytes (2):
+       (:check (err= (replay-m ro1 2 (mk-admm-bytes 1 2 (list t2))) 2))
+       (:check (err= (replay-m ro1 2 (mk-admm-bytes 1 2 (list t1 (mk-tbl 2 "local2" 'local 128)))) 2))
+       ;; Local str column migration without byte limit MUST fail (2):
+       (:check (err= (mig ro1 2 (c-tag) 3 (val/col-limit-none)) 2))
+       ;; Stage non-empty rebuild migration at LSN 2, start ckpt at cut=1 BEFORE flushing LSN 2,
+       ;; flush LSN 2, then publish cut=1 ckpt -> rebuild-fence-lsn MUST remain 2!
+       (sm (mig ro1 1 (c-tag) 3 (l32)))
+       (:let mp (pay-of sm))
+       ;; Flip rebuild-flag byte (offset 8) from 1 -> 0 on non-empty table 1: replay MUST reject (12)!
+       (:check (err= (replay-m ro1 2 (cat (sub mp 0 8) (bytes-byte 0) (sub mp 9 (len mp)))) 12))
+       ;; Valid replay of rebuild migration MUST set rebuild-fence-lsn = 2!
+       (rr (replay-m ro1 2 mp))
+       (:check (fx= (en/engine-rebuild-fence-lsn rr) 2))
+       (ck1 (ckpt (held sm) 1))
+       ;; Cannot finish open phase while PubCkpt is pending (6)!
+       (:check (err= (en/eng-finish-open-phase (ck-eng ck1)) 6))
+       (f2 (append-flush (ck-eng ck1) 2))
+       (mp1 (publish f2 ck1))
+       (:let e-still (en/manifestpubresult-engine mp1)))
+      (and (fx= (en/engine-cut-lsn e-still) 1) (fx= (en/engine-rebuild-fence-lsn e-still) 2)
+           (err= (mig e-still 2 (c-tag) 4 (l32)) 7))))
+
+  ;; Check DUR-MODE-NONE, read-only, 13-log ckpt cap, genesis hdr checks, retained closed logs, replay OOM & seg mismatch.
+  (def- check-modes-and-guards () -> bool
+    (steps
+      ((:let t1 (mk-tbl 1 "notes" 'local 200000))
+       ;; DUR-MODE-NONE: append publishes + advances durable-frontier + releases retained heap; flush is no-op.
+       (en0 (new (list t1) 0 2097152 7 "SALT0001"))
+       (sn (stage en0 (put1 1 "hi")))
+       (n1 (en/eng-on-append-ok (held sn) 1))
+       (:check (and (fx= (hl-live n1) (hl-live (held sn))) (fx= (en/engine-published-lsn n1) 1)
+                    (fx= (en/engine-durable-frontier n1) 1) (fx= (hl-ret n1) 0) (res/ok-p (en/eng-on-flush-ok n1 1))))
+       (cr (create (list t1) 1 2097152 7 "SALT0001"))
+       (:let gen-b (gen0 cr))
+       (:let e0 (eng0 cr))
+       ;; Genesis segment with wrong header schema-version (99) vs ADSC v1 (2):
+       (:check (err= (reopen (adms-rehdr gen-b 1 (en/dbsnap-schema-fp (en/engine-pub-snap e0)) 99 0 0) e0) 2))
+       ;; Read-only handle rejects stage-write with EngReadOnly (4):
+       (ro (reopen-at gen-b e0 "SALT0001" 1 0 0 t))
+       (rlive (en/eng-finish-open-phase ro))
+       (:check (err= (stage rlive (del1 1)) 4))
+       ;; 13 listed logs that replay has not reached: a checkpoint would cut the database at LSN 0 (6).
+       (:let p13 (mk-log-list 1 13 nil (map)))
+       (e13 (open-listed gen-b 0 e0 (car p13) (en/engine-listed-segs e0) (cdr p13) 1 0 0 nil))
+       (:check (err= (ckpt e13 1) 6))
+       ;; Replay write OOM (11) & storage-ledger.max-recoverable-ckpt advance on normal replay:
+       (sbig (stage e0 (put1 1 (fill-b 65 20000))))
+       (rsc (create (list t1) 1 15000 7 "SALT0001"))
+       (rsm (reopen (gen0 rsc) e0))
+       (:check (err= (replay-w rsm 1 (pay-of sbig)) 11))
+       (rok (reopen gen-b e0))
+       (r1 (replay-w rok 1 (pay-of sbig)))
+       (:check (fx> (ad/storageledger-max-recoverable-ckpt (en/engine-storage-ledger r1))
+                    (ad/storageledger-max-recoverable-ckpt (en/engine-storage-ledger rok))))
+       ;; Published-but-unflushed replacement in normal mode holds retained-snap-bytes > 0!
+       (e1 (write e0 (put1 1 "v1")))
+       (s2 (stage e1 (put1 1 "v2")))
+       (e2 (en/eng-on-append-ok (held s2) 2))
+       (:check (fx> (hl-ret e2) 0))
+       ;; Load-row-segment rejects bad kind (genesis segment -> 12):
+       (r0 (reopen gen-b e1)))
+      (err= (en/eng-load-row-segment r0 gen-b) 12)))
+
+  ;; Group 6: Round-2 regressions (cut-schema rotation parity, fence-lsn, strict migrate replay, modes & guards).
+  (def g-c2-regressions () -> bool
+    (and (chk "rotation after empty-table migration keeps checkpoint schema & passes rc/verify-segments"
+              (check-rotate-keeps-cut-schema))
+         (chk "rebuild-fence-lsn survives cut < fence-lsn ckpt, blocks 2nd mig, & strict ADML-OP-MIGRATE replay"
+              (check-fence-lsn-and-mig-replay))
+         (chk "DUR-MODE-NONE, read-only, 13-log ckpt cap, genesis header, replay OOM & pub-unflushed retained"
+              (check-modes-and-guards)))))

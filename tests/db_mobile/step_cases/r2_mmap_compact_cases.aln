@@ -1,0 +1,165 @@
+;;; Replay compaction, cache eviction and heap peak tests.
+
+(module step_cases.r2_mmap_compact_cases
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.admit :as ad)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.step_state :as ss)
+  (import step_cases.r2_mmap_kit :only (check-groups first-code ok-or-code mvl ok-str all-of ascii id-schema))
+  (import step_cases.r2_mmap_run :only (Op Run ok-run-p step script fails-at-p cap-err bytes-at ckpt-op format-v2 pub-op
+      publish-ops fin-op end-op ld chunk-op stream-range texts-p core-of eng-of sync-rep text-tbl create-db blobs-tbl
+      blobs-db put-row del-row put-rows commit-rows frames caches))
+  (import step_cases.r2_mmap_reopen :only (fix-man fix-wal fix-run ckpt-fix gen-only fix-segs reopen enc-man dec-man
+      gen-ent full-man gen-fp frame-hdr))
+  (export test-lazy-compaction-cache-eviction-7a test-partial-frame-and-peak-pins-7c)
+
+  ;; ADMS v2 delete+reinsert witness without keeping Fix.run pinned in wasm32.
+  (struct Wit (man str) (segs (list (pair str str))) (log str) (split i64))
+
+  ;; On the 4 MiB db cr: commit pre + 4 x 490 kB, ckpt v2, publish, del 1..4 + put 5..8 q.
+  (def- overwrite-wit ((cr Run) (pre (list pr/Mv)) (q str)) -> Wit
+    (let* ((n (len pre))
+           (f0 (ckpt-fix (format-v2 cr) (ckpt-op 1) (append pre (put-rows 4 1 (ascii 490000 1)))))
+           (d (commit-rows (list (del-row 1) (del-row 2) (del-row 3) (del-row 4) (put-row 1 1 5 q)) (fx+ n 5)
+                           (script (publish-ops 2) (fix-run f0))))
+           (e (commit-rows (put-rows 3 6 q) (fx+ n 10) d))
+           (w0 (fix-wal f0)) (fd (frames d)))
+      (make-Wit (fix-man f0) (fix-segs f0) (bytes-concat (list w0 fd (frames e))) (fx+ (len w0) (len fd)))))
+
+  ;; True iff both caches hold blocks of seg-1-0.adms (held is t), or neither does (held is nil).
+  (def- seg-cached-p ((held bool) (r Run)) -> bool
+    (all-of "caches" (caches r)
+      (lambda ((vc vv/VerifiedCache)) -> bool (equal (vv/vv-cache-has-seg-key-p vc "seg-1-0.adms") held))))
+
+  ;; Verify multi-table ADMS v2 compaction in its own frame so w2 and r4 are freed before the pin check.
+  (def- check-v2-multi-table-7a () -> i64
+    (let* ((cr (create-db (mvl (blobs-tbl) (text-tbl 2 "meta" 0 0 "val" 256)) (sg/DUR-MODE-FULL) 4194304 0 1 "SALT0001"))
+           (w2 (overwrite-wit cr (list (put-row 1 2 1 "keep-t2-row")) (ascii 490000 9)))
+           (r4 (->> (reopen (wit-man w2) nil 2 2 (wit-segs w2) (list "log-1.adml"))
+                    (script (list (ld "log-1.adml" (wit-log w2) t) (end-op 2 "SALT0002"))))))
+      (check-groups (1 (texts-p 2 (list (cons 1 "keep-t2-row")) r4)) (2 (seg-cached-p nil r4)))))
+
+  ;; Verify search-struct manifest cut-tbls stripping.
+  (def- check-search-pin-7a ((w Wit)) -> i64
+    (let* ((ms (ok-str (ss/patch-manifest-structs (wit-man w)
+                                                  (list (sg/make-structentry 1 1 (sg/STRUCT-KIND-SEARCH) t)))))
+           (s3 (->> (reopen ms nil 2 2 (wit-segs w) (list "log-1.adml")) (step (ld "log-1.adml" (wit-log w) t))))
+           (es3 (ss/corestate-eng (core-of s3))) (ct3 (get-or (ss/corestate-cut-tbls (core-of s3)) 1 nil)))
+      (check-groups
+        (3 (ok-run-p s3) (not (null es3))
+           (and (not (null ct3)) (null (en/tablesnap-seg-view ct3)) (fx= (en/tablesnap-row-count ct3) 4)))
+        (4 (seg-cached-p nil s3)))))
+
+  ;; Verify tail replay compacts and evicts without mutating pc; return (rc . pd) so pc frees before pp/ck2.
+  (def- check-lazy-compact-7a ((w Wit)) -> (pair i64 Run)
+    (let* ((log (wit-log w)) (sp (wit-split w))
+           ;; Chunks up to split fill the lazy cache without compacting; the tail compacts before OP-OPEN-END.
+           (pc (stream-range "log-1.adml" log 0 sp 1048576 nil (reopen (wit-man w) t 2 2 (wit-segs w) (list "log-1.adml"))))
+           (pd (stream-range "log-1.adml" log sp (len log) 1048576 nil pc))
+           (rc (check-groups
+                 (1 (ok-run-p pc) (seg-cached-p t pc))
+                 (2 (ok-run-p pd) (seg-cached-p nil pd)
+                    (all-of "caches" (caches pd)
+                      (lambda ((vc vv/VerifiedCache)) -> bool (fx= (vv/vv-cache-entry-count vc) 0)))))))
+      (cons rc pd)))
+
+  ;; Run Test 7a groups 1..4 in their own frame so pc, pd, pp and ck2 are released before ro and w2.
+  (def- check-lazy-rw-7a ((w Wit) (q490 str)) -> i64
+    (let ((res (check-lazy-compact-7a w)))
+      (first-code
+        (0 (car res))
+        (0 (let ((pp (script (list (fin-op) (end-op 2 "SALT0002") (pub-op 3)) (cdr res))))
+             (check-groups
+               (3 (texts-p 1 (list (cons 8 q490)) pp))
+               ;; Two more 60 kB rows + first checkpoint: real retained memory MUST stay <= 4 MiB budget.
+               (4 (let* ((p60 (ascii 60000 3))
+                         (ck2 (step (ckpt-op 2) (commit-rows (list (put-row 1 1 9 p60) (put-row 1 1 10 p60)) 13 pp))))
+                    (and (ok-run-p ck2) (seg-cached-p nil ck2)
+                         (fx<= (ad/heap-used (en/engine-heap-ledger (eng-of ck2))) 4194304))))))))))
+
+  ;; Run Test 7a group 5 (RO eviction) in its own frame.
+  (def- check-lazy-ro-7a ((w Wit)) -> i64
+    (let ((ro (->> (reopen (wit-man w) nil 2 2 (wit-segs w) (list "log-1.adml"))
+                   (script (list (ld "log-1.adml" (wit-log w) t) (end-op 2 "SALT0002"))))))
+      (check-groups (5 (ok-run-p ro) (seg-cached-p nil ro)
+                       (fx= (vv/vv-cache-entry-count (en/engine-vcache (eng-of ro))) 0)))))
+
+  ;; Test 7a: Lazy-block (open_verify=2) replay compaction evicts old v2 segment from BOTH engine and R2 caches
+  ;; so real retained memory stays <= 100% of manifest-heap-budget through reopen and first checkpoint.
+  (def test-lazy-compaction-cache-eviction-7a () -> i64
+    (let* ((q490 (ascii 490000 7)) (w (overwrite-wit (blobs-db 4194304) nil q490)))
+      (first-code (0 (check-lazy-rw-7a w q490)) (0 (check-lazy-ro-7a w))
+                  (5 (check-v2-multi-table-7a)) (5 (check-search-pin-7a w)))))
+
+  ;; True iff replay result r fails with EngAdmitCapacityExceeded.
+  (def- over-capacity-p ((r (res/Result en/Engine en/EngErr))) -> bool
+    (match r ((res/Err (en/EngAdmitCapacityExceeded)) t) (_ nil)))
+
+  ;; Verify post-compaction heap check still enforces frame peak AND allow-compact=nil fails closed.
+  (def- check-post-compact-peak-7c () -> i64
+    (let* ((mt (val/make-mobiletable (id-schema "blobs" (list (dbt/make-coldef "payload" 'str nil ""))) (vec 1 2)
+                                     (vec (val/col-limit-none) (val/col-limit-bytes 200000)) (val/SyncLocal) nil 0))
+           (put-op (lambda ((pk i64) (n i64) (seed i64))
+                     (cd/OpPut 1 (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText (ascii n seed)))))))
+           (p-big (ok-str (cd/admw-encode (list (cd/OpDel 1 1) (put-op 2 105000 2)))))
+           (p-fit (ok-str (cd/admw-encode (list (cd/OpDel 1 1) (put-op 2 75000 3))))))
+      (ok-or-code
+        ((cr 1 (en/eng-create (list mt) 1 2 2 300000 0 7 "SALT007C"))
+         (sr 2 (en/eng-stage-write (en/createresult-engine cr) (list (put-op 1 120000 1)) 4000000))
+         (ea 3 (en/eng-on-append-ok (en/stageresult-engine sr) 1))
+         (ef 4 (en/eng-on-flush-ok ea 1)) (ck 5 (en/eng-ckpt-start ef 1 4000000))
+         (ro0 6 (en/eng-open-for-recovery (dec-man "manifest" (en/createresult-manifest-bytes cr)) nil
+                                          (en/createresult-genesis-bytes cr) 0 (map) 0 1 1 t))
+         (ro1 7 (en/eng-load-row-segment ro0 (en/ckptstartresult-seg-bytes ck))))
+        (check-groups
+          (8 (over-capacity-p (en/eng-apply-replay-frame-checked ro1 (lg/ADML-OP-WRITE) 2 p-big nil)))
+          (9 (over-capacity-p (en/eng-apply-replay-frame-opt ro1 (lg/ADML-OP-WRITE) 2 p-fit nil nil)))
+          (10 (match (en/eng-apply-replay-frame-checked ro1 (lg/ADML-OP-WRITE) 2 p-fit nil)
+                ((res/Ok e) (null (en/tablesnap-seg-view (get (en/dbsnap-tables (en/engine-pub-snap e)) 1))))
+                (_ nil)))))))
+
+  ;; Verify read-only open does NOT confirm a pending ADML-OP-GROUP frame above durable-frontier (while RW does).
+  (def- check-ro-sync-group-7c () -> i64
+    (let* ((cr (create-db (mvl (text-tbl 1 "notes" 2 0 "title" 256)) (sg/DUR-MODE-FULL) 4194304 0 101 "SALT0099"))
+           ;; Stage ADML-OP-GROUP at LSN 1 without flushing (the manifest keeps durable-frontier=0 < 1).
+           (grp (step (cons (pr/OP-SYNC-CREATE-GROUP) (mvl 555 67108864)) cr)) (gfr (bytes-at 2 grp))
+           (ops (list (ld "log-1.adml" (cat (bytes-at 1 cr) gfr) t) (end-op 2 "SALT0100")))
+           (gen (gen-only (bytes-at 0 cr)))
+           (ro (script ops (reopen (bytes-at 2 cr) nil 0 1 gen (list "log-1.adml"))))
+           (rw (script ops (reopen (bytes-at 2 cr) t 0 1 gen (list "log-1.adml"))))
+           (rep-ro (sync-rep ro)) (rep-rw (sync-rep rw)))
+      (check-groups
+        (11 (ok-run-p grp) (fx> (len gfr) 0))
+        (12 (ok-run-p ro) (and (not (null rep-ro)) (match (sy/syncreplica-bind rep-ro) ((sy/BindPending 555) t) (_ nil))))
+        (13 (ok-run-p rw) (and (not (null rep-rw)) (match (sy/syncreplica-bind rep-rw) ((sy/BindConfirmed 555) t) (_ nil)))))))
+
+  ;; Three chunks of a log whose first frame declares pay bytes: header plus 10 payload bytes, then 10 bytes twice.
+  (def- partial-ops ((hdr str) (pay i64)) -> (list Op)
+    (let ((tot (fx+ 60 pay)))
+      (list (chunk-op "log-1.adml" 0 tot (cat hdr (cat (frame-hdr pay) "0123456789")) nil)
+            (chunk-op "log-1.adml" 66 tot "0123456789" nil) (chunk-op "log-1.adml" 76 tot "0123456789" nil))))
+
+  ;; Test 7c: Partial-frame 64 B memory charges, post-compaction peak check, and RO sync-group non-confirmation.
+  (def test-partial-frame-and-peak-pins-7c () -> i64
+    (let* ((bud 262144) (db (blobs-db bud)) (gen (bytes-at 0 db)) (hdr (bytes-at 1 db))
+           (s1 (reopen (enc-man (full-man 1 bud (gen-fp gen) 0 0 1 (list (gen-ent gen))
+                                          (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0)) 0))
+                       nil 0 1 (gen-only gen) (list "log-1.adml")))
+           ;; Prime the engine with the 36-byte header chunk to read exact live-bytes.
+           (pr0 (step (chunk-op "log-1.adml" 0 300000 hdr nil) s1))
+           (room (fx- bud (ad/heapledger-live-bytes (en/engine-heap-ledger (eng-of pr0))))))
+      (first-code
+        (0 (check-groups
+             ;; Accumulation: 1 part (bud-64) and 2 parts (bud) fit; 3 parts (bud+64) do not.
+             ;; First pause: 1 part (bud+32) does not fit.
+             (1 (ok-run-p pr0) (fails-at-p 2 (cap-err) (partial-ops hdr (fx- room 128)) s1)
+                (fails-at-p 0 (cap-err) (partial-ops hdr (fx- room 32)) s1))))
+        (0 (check-post-compact-peak-7c)) (0 (check-ro-sync-group-7c))))))

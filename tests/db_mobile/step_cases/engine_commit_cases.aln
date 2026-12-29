@@ -1,0 +1,209 @@
+;;; Groups 1, 2 and 4: creation, poison, commit order, admission, checkpoints and log rotations.
+
+(module step_cases.engine_commit_cases
+  (import result :as res)
+  (import macros :only (let-result))
+  (import db_mobile.validate :as val)
+  (import db_mobile.admit :as ad)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import step_cases.engine_rows :only (EngRes steps chk all= err= fill-b hl-live pub-est mk-tbl put1 del1 puts))
+  (import step_cases.engine_kit :only (create gen0 new stage held write ckpt ck-eng seg-of full-ckpt full-rotate
+      salt-for))
+  (export g-create-poison-est g-commit-admit g-ckpt-rotate)
+
+  ;; Build n empty local tables (tids 1..n) in front of acc for multi-table checkpoint-size estimation checks.
+  (def- mk-many-tbls ((n i64) (acc (list val/MobileTable))) -> (list val/MobileTable)
+    (if (fx= n 0) acc (mk-many-tbls (fx- n 1) (cons (mk-tbl n (cat "t" (cd/u60-to-dec n)) 'local 64) acc))))
+
+  ;; Repeat n rotations (seq..seq+n-1) to exercise the 12-log operating cap (tail-rec).
+  (def- rotate-n ((eng en/Engine) (seq i64) (rem i64)) -> EngRes
+    (if (fx<= rem 0)
+      (res/Ok eng)
+      (let-result ((e1 (full-rotate eng seq (salt-for "ROT" seq)))) (rotate-n e1 (fx+ seq 1) (fx- rem 1)))))
+
+  ;; Stage n small frames in normal mode without flushing (tail-rec) to test 64-staged / 256-unflushed caps.
+  (def- stage-small-n ((eng en/Engine) (i i64) (rem i64) (append-each bool)) -> EngRes
+    (if (fx<= rem 0)
+      (res/Ok eng)
+      (let-result ((sr (stage eng (put1 i "x")))
+                   (e1 (if append-each (en/eng-on-append-ok (held sr) (en/stageresult-lsn sr)) (res/Ok (held sr)))))
+        (stage-small-n e1 (fx+ i 1) (fx- rem 1) append-each))))
+
+  ;; Group 1: EngErr codes, eng-create budget check, distinct local genesis bytes, 40-table snap-ckpt-est, S2 poison.
+  (def g-create-poison-est () -> bool
+    (let ((ta (mk-tbl 1 "local_a" 'local 64)) (tb (mk-tbl 1 "local_b" 'local 64)))
+      (and (chk "all 15 EngErr codes and constant messages"
+                (and (all= (lambda ((row (pair en/EngErr i64))) -> bool (fx= (en/eng-err-code (car row)) (cdr row))) t
+                       (list (cons (en/EngBadArg) 1) (cons (en/EngSchemaErr) 2) (cons (en/EngNotFound) 3)
+                             (cons (en/EngReadOnly) 4) (cons (en/EngPoisoned) 5) (cons (en/EngInvalidState) 6)
+                             (cons (en/EngRebuildFenceRequired) 7) (cons (en/EngAdmitPersistBacklog) 8)
+                             (cons (en/EngAdmitMaintenanceRequired) 9) (cons (en/EngAdmitStorageFull) 10)
+                             (cons (en/EngAdmitCapacityExceeded) 11) (cons (en/EngBadPayload) 12)
+                             (cons (en/EngFrameTooLarge) 13) (cons (en/EngInvariantErr) 14)
+                             (cons (en/EngProfileRequired) 15)))
+                     (fx> (len (en/eng-err-msg (en/EngPoisoned))) 5)))
+           (chk "eng-create rejects 1-byte budget (11), bad replica-id (1), and distinguishes local schemas in genesis"
+                (steps ((:check (err= (create (list ta) 2 1 99 "SALT0001") 11))
+                        (:check (err= (create (list ta) 2 1048576 0 "SALT0001") 1))
+                        (ca (create (list ta) 2 1048576 99 "SALT0001"))
+                        (cb (create (list tb) 2 1048576 99 "SALT0001")))
+                  (not (equal (gen0 ca) (gen0 cb)))))
+           (chk "40 empty tables: snap-ckpt-est >= actual ADMS(ADRS(snap)) bytes (no reserve undercharge!)"
+                (steps ((e0 (new (mk-many-tbls 40 nil) 2 4194304 7 "SALT0001")) (ck (ckpt e0 1)))
+                  (fx>= (pub-est e0) (len (seg-of ck)))))
+           (chk "S2 poison rejects eng-get-row & eng-table-row-count (5) and reports BOTH pub-unflushed & staged LSNs"
+                (steps ((e0 (new (list ta) 1 1048576 7 "SALT0001"))
+                        (s1 (stage e0 (put1 1 "a")))
+                        (e1 (en/eng-on-append-ok (held s1) 1))
+                        ;; LSN 1 is published-but-unflushed in normal mode; stage LSN 2 (unappended):
+                        (s2 (stage e1 (put1 2 "b")))
+                        (:let pf (en/eng-on-io-fail (held s2)))
+                        (:let pe (car pf)))
+                  (and (en/engine-poisoned pe) (equal (cdr pf) (list 1 2)) (err= (en/eng-get-row pe 1 1) 5)
+                       (err= (en/eng-table-row-count pe 1) 5) (err= (stage pe (del1 1)) 5)
+                       (err= (en/eng-on-append-ok pe 2) 5) (err= (en/eng-on-flush-ok pe 1) 5)))))))
+
+  ;; Group 2: Full / normal / none commit ordering + out-of-order rejections + all admission error codes at stage time.
+  (def g-commit-admit () -> bool
+    (let ((t1 (mk-tbl 1 "notes" 'cell 500000)) (t-wide (mk-tbl 1 "w" 'local 1048576)))
+      (and (chk "full mode: out-of-order append (1), unappended/out-of-range flush (1), exact publish on flush"
+                (steps ((e0 (new (list t1) 2 2097152 11 "SALT0001"))
+                        (s1 (stage e0 (put1 1 "a")))
+                        (s2 (stage (held s1) (put1 2 "b")))
+                        (:let e2 (held s2))
+                        (:check (fx= (en/engine-published-lsn e2) 0))
+                        ;; Out-of-order append (LSN 2 before 1) MUST fail:
+                        (:check (err= (en/eng-on-append-ok e2 2) 1))
+                        ;; Unappended flush (LSN 1 before append) MUST fail:
+                        (:check (and (err= (en/eng-on-flush-ok e2 1) 1) (err= (en/eng-on-flush-ok e2 99) 1)))
+                        (e3 (en/eng-on-append-ok e2 1))
+                        (:check (and (fx= (en/engine-published-lsn e3) 0) (err= (en/eng-on-flush-ok e3 2) 1)))
+                        (e4 (en/eng-on-flush-ok e3 1)))
+                  (and (fx= (en/engine-published-lsn e4) 1) (fx= (en/engine-durable-frontier e4) 1))))
+           (chk "normal mode: small fast publish, >256 KiB barrier holds follow-up small frame, 256-txn window"
+                (steps ((e0 (new (list t1) 1 8388608 11 "SALT0001"))
+                        (s1 (stage e0 (put1 1 (fill-b 65 270000))))
+                        (:check (en/stageresult-flush-before-publish s1))
+                        (e1 (en/eng-on-append-ok (held s1) 1))
+                        ;; Barrier holds LSN 1 AND follow-up small LSN 2 until flush drains!
+                        (:check (fx= (en/engine-published-lsn e1) 0))
+                        (s2 (stage e1 (put1 2 "sm")))
+                        (:check (en/stageresult-flush-before-publish s2))
+                        (e2 (en/eng-on-append-ok (held s2) 2))
+                        (:check (fx= (en/engine-published-lsn e2) 0))
+                        (e3 (en/eng-on-flush-ok e2 2)))
+                  (and (fx= (en/engine-published-lsn e3) 2) (fx= (en/engine-durable-frontier e3) 2)
+                       (not (ad/stagestate-flush-barrier-pending (en/engine-stage-state e3))))))
+           (chk "stage-time admission: persist-backlog (8), storage-full (10), maintenance-req (9), capacity (11), 3.5M"
+                (steps
+                  ((e0 (new (list t-wide) 1 8388608 11 "SALT0001"))
+                   ;; Storage-full (free=100 < reserve):
+                   (:check (err= (en/eng-stage-write e0 (put1 1 "a") 100) 10))
+                   ;; Heap capacity-exceeded under tight 10 KiB budget:
+                   (et (new (list t-wide) 2 10000 11 "SALT0001"))
+                   (:check (err= (stage et (put1 1 (fill-b 65 20000))) 11))
+                   ;; Persist-backlog (65th unappended staged txn > 64):
+                   (e64 (stage-small-n e0 1 64 nil))
+                   (:check (err= (stage e64 (put1 65 "x")) 8))
+                   ;; 257th unflushed normal-mode txn triggers flush-before-publish barrier!
+                   (e256 (stage-small-n e0 1 256 t))
+                   (s257 (stage e256 (put1 257 "x")))
+                   (:check (en/stageresult-flush-before-publish s257))
+                   ;; Frame > 3.5 MiB rejected (EngFrameTooLarge = 13):
+                   (:check (err= (en/eng-stage-write e0 (puts 1 5 (fill-b 65 900000)) 20000000) 13))
+                   ;; Maintenance-required (9): after checkpoint leaves obsolete segs closing deficit:
+                   (ew (write e0 (put1 1 (fill-b 65 80000))))
+                   (mp1 (full-ckpt ew 1))
+                   (mp2 (full-ckpt (en/manifestpubresult-engine mp1) 2))
+                   ;; known-obsolete-bytes >= 80,000 from seg-1-0.adms! Pick free just below reserve:
+                   (:let e2 (en/manifestpubresult-engine mp2))
+                   (:let rsv (ad/storage-reserve (en/engine-storage-ledger e2) (pub-est e2))))
+                  (err= (en/eng-stage-write e2 (del1 999) (fx- rsv 10000)) 9))))))
+
+  ;; Checkpoint publication order, abandonment, and an ambiguous manifest failure from one in-flight checkpoint.
+  (def- check-ckpt-phases ((t1 val/MobileTable)) -> bool
+    (steps
+      ((e0 (new (list t1) 2 4194304 19 "SALT0001"))
+       (e1 (write e0 (put1 1 (fill-b 68 100000))))
+       (ck (en/eng-ckpt-start e1 5 500000))
+       (:let ec (ck-eng ck))
+       (:let sb (len (seg-of ck)))
+       (:let g (en/ckptstartresult-manifest-gen ck))
+       ;; Storage reserve still holds ckpt-in-flight == sb; manifest-gen & slot NOT bumped yet!
+       (:check (and (fx= (ad/storageledger-ckpt-in-flight (en/engine-storage-ledger ec)) sb)
+                    (fx= (en/engine-manifest-gen ec) 1) (fx= (en/engine-selected-slot ec) 0)))
+       ;; Available space reflects in-flight segment bytes (500000 - sb < 400000):
+       (:check (fx= (ad/available-space (en/engine-storage-ledger ec) 500000) (fx- 500000 sb)))
+       ;; Publishing BEFORE seg-written fails (6); wrong gen fails (1):
+       (:check (and (err= (en/eng-on-manifest-published ec g) 6) (err= (en/eng-on-manifest-published ec 999) 1)))
+       ;; Pre-manifest abandon BEFORE seg-written -> live handle, ckpt-id 5 burned,
+       ;; abandoned-in-flight == sb -> settled -> deleted!
+       (mf (en/eng-ckpt-abandon ec))
+       (:let ef (en/manifestfailresult-engine mf))
+       (:check (and (fx= (hl-live ef) (hl-live ec)) (not (en/engine-poisoned ef))
+                    (null (en/manifestfailresult-obsolete-files mf))
+                    (fx= (ad/storageledger-abandoned-in-flight (en/engine-storage-ledger ef)) sb)
+                    (err= (en/eng-ckpt-start ef 5 500000) 1)))
+       (ed (en/eng-on-abandoned-step-done ef sb))
+       (:check (fx= (ad/storageledger-known-obsolete-bytes (en/engine-storage-ledger ed)) sb))
+       (ecl (en/eng-on-obsolete-deleted ed sb nil))
+       (:check (fx= (ad/storageledger-known-obsolete-bytes (en/engine-storage-ledger ecl)) 0))
+       ;; Abandon AFTER seg-written lists the segment for deletion:
+       (ew (en/eng-ckpt-seg-written ec))
+       (ma (en/eng-ckpt-abandon ew))
+       (:let ea (en/manifestfailresult-engine ma))
+       (:check (and (fx= (hl-live ea) (hl-live ew)) (not (en/engine-poisoned ea))
+                    (equal (car (en/manifestfailresult-obsolete-files ma)) "seg-5-0.adms")))
+       ;; Ambiguous manifest-failed AFTER seg-written -> POISONS handle, returns obs=nil, burns generation g!
+       (mf2 (en/eng-on-manifest-failed ew g))
+       (:let ep2 (en/manifestfailresult-engine mf2))
+       (:check (and (en/engine-poisoned ep2) (null (en/manifestfailresult-obsolete-files mf2))
+                    (fx= (en/engine-manifest-gen ep2) g)))
+       (mp (en/eng-on-manifest-published ew g))
+       (:let ep (en/manifestpubresult-engine mp))
+       (:check (and (fx= (hl-live ep) (hl-live ew)) (fx= (en/engine-manifest-gen ep) 2)
+                    (fx= (en/engine-selected-slot ep) 1)
+                    (fx= (ad/storageledger-ckpt-in-flight (en/engine-storage-ledger ep)) 0) (err= (ckpt ep 5) 1)))
+       (mp2 (full-ckpt ep 6)))
+      (equal (en/manifestpubresult-obsolete-files mp2) (list "seg-5-0.adms"))))
+
+  ;; Group 4: Two-phase pending-publication checkpoints & fenced log rotations (in-flight charge, ack/fail, ID burn).
+  (def g-ckpt-rotate () -> bool
+    (let ((t1 (mk-tbl 1 "notes" 'local 300000)))
+      (and (chk "checkpoint keeps ckpt-in-flight charged until seg-written, validates gen ack, burns failed ckpt-id"
+                (check-ckpt-phases t1))
+           (chk "fenced log rotation rejects staged/unflushed, blocks writes while pending, tracks log bytes, caps at 12"
+                (steps
+                  ((e0 (new (list t1) 1 2097152 19 "SALT0001"))
+                   (s1 (stage e0 (put1 1 "hi")))
+                   ;; Reject rotate with staged frame (6):
+                   (:check (err= (en/eng-rotate-start (held s1) 2 "SALT0002") 6))
+                   (ea (en/eng-on-append-ok (held s1) 1))
+                   ;; Reject rotate with unflushed frame in normal mode (6):
+                   (:check (err= (en/eng-rotate-start ea 2 "SALT0002") 6))
+                   (ef (en/eng-on-flush-ok ea 1))
+                   ;; Reject reused salt (1) and non-increasing seq (1):
+                   (:check (and (err= (en/eng-rotate-start ef 2 "SALT0001") 1)
+                                (err= (en/eng-rotate-start ef 1 "SALT0002") 1)))
+                   (rr (en/eng-rotate-start ef 2 "SALT0002"))
+                   (:let er (en/rotatestartresult-engine rr))
+                   (:let rg (en/rotatestartresult-manifest-gen rr))
+                   ;; Staging blocked while PubRotate is pending (6)!
+                   (:check (err= (stage er (del1 1)) 6))
+                   ;; Ambiguous manifest-failed on rotation -> POISONS handle, returns obs=nil, burns gen!
+                   (mf (en/eng-on-manifest-failed er rg))
+                   (:let ep (en/manifestfailresult-engine mf))
+                   (:check (and (en/engine-poisoned ep) (null (en/manifestfailresult-obsolete-files mf))
+                                (fx= (en/engine-manifest-gen ep) rg) (err= (en/eng-rotate-start ep 3 "SALT0003") 5)))
+                   ;; Publish rotation -> active-log-seq=2, then 10 more -> 12 logs,
+                   ;; 13th rejected (EngAdmitMaintenanceRequired = 9)!
+                   (mp (en/eng-on-manifest-published er rg))
+                   (:let e2 (en/manifestpubresult-engine mp))
+                   (:check (fx= (en/engine-active-log-seq e2) 2))
+                   ;; Ckpt drops log-1 -> obsolete has log-1!
+                   (mpc (full-ckpt e2 1))
+                   (:let slc (en/engine-storage-ledger (en/manifestpubresult-engine mpc)))
+                   (:check (fx> (ad/storageledger-known-obsolete-bytes slc) 36))
+                   (e12 (rotate-n e2 3 10)))
+                  (err= (en/eng-rotate-start e12 13 "SALT0013") 9)))))))
