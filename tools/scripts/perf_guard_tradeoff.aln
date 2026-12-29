@@ -1220,7 +1220,7 @@
                (s/contains lo "release"))
           (mem-str-p lo
             (list "makefile" "gnumakefile" "lib/non_aln_scope.aln" "lib/topic-folders"
-                  "lib/devtools/ci_coverage.aln"
+                  "lib/devtools/ci_coverage.aln" "lib/devtools/par_check.aln"
                   "tools/xao_linker/xa_xao_build.aln" "tools/xao_linker/xa_xao_build_b.aln"
                   "tools/xao_linker/xa_xao_cli.aln"
                   "tools/scripts/check_pre_push.aln" "tools/scripts/bisect_perf_guard.aln"

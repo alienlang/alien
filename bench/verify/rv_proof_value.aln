@@ -7,6 +7,7 @@
   (import rv_lean_scan :as ls)
   (import rv_lean_defs :as df)
   (import rv_lean_stmt :as st)
+  (import devtools.par_check :as par)
   (export audit
           self-test
           registered-p
@@ -1355,21 +1356,36 @@
       ((s/starts-with id "support:") "Support")
       (t "Debt")))
 
-  ;; Reconcile every discovered `.lean`/`.LEAN` path and every registered path against the actual filesystem.
-  (def- reconcile ((root str) (paths (list str)) (reg (map str any)) (seen-reg (map str bool))
+  ;; What `reconcile` needs from the bytes of path p: `#(readable observation untracked-limit)`.
+  (def- inspect ((root str) (p str)) -> (vec any) !fs-ro
+    (let* ((abs (cat root "/" p))
+           (st (and (regular-no-symlink-p root p) (sys-lstat abs)))
+           (raw (and st (or (not (lean-path-p p)) (fx= (fxand (nth 2 st) 73) 0)) (read-file abs)))
+           (obs (if raw (observe p raw) nil)))
+      (vec (stringp raw) obs (and (stringp raw) (null obs) (has-untracked-limit-p raw)))))
+
+  ;; `inspect` for each path.
+  (def- inspect-all ((root str) (ps (list str)) (acc (list any))) -> (list any) !fs-ro
+    (if (null ps) (reverse acc) (inspect-all root (cdr ps) (cons (inspect root (car ps)) acc))))
+
+  ;; Actor for `inspect-all`.
+  (def- inspect-worker ((parent any) (args (list any))) -> any (!fs-ro !actors !try)
+    (par/reply parent (lambda () (inspect-all (nth 1 args) (nth 0 args) nil))))
+
+  ;; Reconcile every discovered `.lean`/`.LEAN` path and every registered path against the actual filesystem. seen holds what
+  ;; `inspect` found for each path.
+  (def- reconcile ((root str) (paths (list str)) (seen (list any)) (reg (map str any)) (seen-reg (map str bool))
                    (counts (map str i64)) (uses i64) (files i64) (rows (list str)) (infos (map str any)) (verbose bool)) (!io !fs-ro)
     (if (null paths)
       (vec counts uses files (reverse rows) infos)
       (let* ((p (car paths))
-             (abs (cat root "/" p))
              (old (get reg p))
              (role (if (and old (stringp (car old))) (car old) "unregistered"))
              (tier (grade role))
              (lean (lean-path-p p))
              (reg-ok (and (has seen-reg p) (regular-no-symlink-p root p)))
-             (st (and reg-ok (sys-lstat abs)))
-             (raw (and st (or (not lean) (fx= (fxand (nth 2 st) 73) 0)) (read-file abs)))
-             (obs (if raw (observe p raw) nil))
+             (raw (and reg-ok (at (car seen) 0)))
+             (obs (if raw (at (car seen) 1) nil))
              (new (if obs (at obs 0) nil))
              (seal (if new (car new) nil))
              (surf (if new (cdr new) nil))
@@ -1382,7 +1398,7 @@
                                ((not old) "new unregistered .lean file (no lockfile binding)")
                                ((not reg-ok) "missing, hidden, or symlinked path component")
                                ((not raw) "non-regular or executable .lean file")
-                               ((and (not new) (has-untracked-limit-p raw))
+                               ((and (not new) (at (car seen) 2))
                                 "untracked, zero, or non-canonical maxHeartbeats/maxRecDepth, ambiguous Lean lexing, or `#exit`/`#guard_msgs`/`unlock_limits`/`with_weak_namespace`/quoted declarations")
                                ((not new) "duplicate or invalid #print axioms obligation ID")
                                ((not (equal (cadr old) (car new))) "obligation ID mismatch with proof_value.lock")
@@ -1395,7 +1411,7 @@
                   (_ (if verbose
                        (print (cat p "\t" key "\t" role "\t" (if (stringp (car surf)) (car surf) "") "\t" (str n) "\t" (string-join ids ",")))
                        nil)))
-             (reconcile root (cdr paths) reg seen-reg
+             (reconcile root (cdr paths) (cdr seen) reg seen-reg
                (put counts key (fx+ 1 (or (get counts key) 0)))
                (fx+ uses n)
                (if (fx> n 0) (fx+ files 1) files)
@@ -1484,7 +1500,7 @@
     (if (null ps) (reverse acc) (lean-paths (cdr ps) (if (lean-path-p (car ps)) (cons (car ps) acc) acc))))
 
   ;; Reconcile the entire tree (0 subprocesses) and require `bench/verify/proof_value.lock` to match byte-for-byte.
-  (def audit ((root str) (verbose bool)) -> i64 (!io !fs-ro)
+  (def audit ((root str) (verbose bool)) -> i64 (!io !fs-ro !actors !try)
     (if (not (and (fx= (mode root) 16384) (regular-no-symlink-p root (lock-path))))
       (progn (print-err "[FAIL] proof-value: missing, symlinked, or non-regular proof_value.lock") 1)
       (let* ((lock-raw (read-file (cat root "/" (lock-path))))
@@ -1497,7 +1513,7 @@
               (let* ((leans (car (cdr wr)))
                      (seen-reg (cdr (cdr wr)))
                      (paths (s/uniq-sorted (s/sort-strings (append leans (map-keys reg)))))
-                     (result (reconcile root paths reg seen-reg (map) 0 0 nil (map) verbose)))
+                     (result (reconcile root paths (par/each-dealt inspect-worker paths (list root)) reg seen-reg (map) 0 0 nil (map) verbose)))
                 (if (not result)
                   1
                   (let ((ce (import-closure-error paths (at result 4))))
