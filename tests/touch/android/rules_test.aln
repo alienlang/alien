@@ -33,7 +33,7 @@
         (make-sdk "db_mobile" "ext/db_mobile/android/consumer-rules.pro" (list "ext/db_mobile/android")
                   (list "lib/db_mobile/adm_jni_leaf_s.aln"))
         (make-sdk "media_mobile" "ext/media_mobile/android/consumer-rules.pro" (list "ext/media_mobile/android")
-                  (list "lib/media_mods/media_core_leaf_s.aln"))
+                  (list "ext/media_mobile/core/amm_core_leaf_s.als"))
         (make-sdk "game" "ext/game/android/consumer-rules.pro" (list "ext/game/android") nil)))
 
 ;; Files with native methods that are samples, not part of an SDK that brings rules.

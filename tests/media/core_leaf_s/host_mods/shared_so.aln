@@ -4,6 +4,7 @@
   (import sh :as sh)
   (import str :as s)
   (import core_leaf_s.objects :only (find-tool))
+  (import core_leaf_s.objects_mods.formats_elf :only (public-names))
   (export check-shared-visibility write-amm-stubs)
 
   ;; Return true iff `readelf --dyn-syms -W` output defines exact GLOBAL DEFAULT FUNC `sym` with Ndx != UND.
@@ -19,6 +20,10 @@
                  (equal (at cols 7) sym))
           t
           (has-dynsym-export-p (cdr lines) sym)))))
+
+  ;; True when the listing defines every one of the names as an exported function.
+  (def- exports-all-p ((lines (list str)) (names (list str))) -> bool
+    (or (null names) (and (has-dynsym-export-p lines (car names)) (exports-all-p lines (cdr names)))))
 
   ;; Build -shared -fPIC .so (amm_core.c + stubs + leaf .o) for one AMM_PROFILE and verify 0 JUMP_SLOT & 0 exported amm_s_*.
   (def- check-one-so ((cc str) (re str) (root str) (wd str) (stub str) (obj str) (prof str)) -> i64 (!io !exec)
@@ -36,8 +41,8 @@
         ((s/contains (at rr 1) "amm_s_")
          (progn (print-err (cat "[FAIL] shared .so p" prof " has relocation for amm_s_*:\n" (at rr 1))) -1))
         ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms p" prof ":\n" (at sr 2))) -1))
-        ((not (has-dynsym-export-p (s/split-lines (at sr 1)) "amm_exif_tiff_orientation"))
-         (progn (print-err (cat "[FAIL] shared .so p" prof " missing defined GLOBAL DEFAULT FUNC amm_exif_tiff_orientation in dynsym")) -1))
+        ((not (exports-all-p (s/split-lines (at sr 1)) (cons "amm_exif_tiff_orientation" (public-names))))
+         (progn (print-err (cat "[FAIL] shared .so p" prof " misses a public GLOBAL DEFAULT FUNC in dynsym:\n" (at sr 1))) -1))
         ((s/contains (at sr 1) "amm_s_")
          (progn (print-err (cat "[FAIL] shared .so p" prof " exports amm_s_* in dynsym:\n" (at sr 1))) -1))
         (t 0))))

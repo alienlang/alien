@@ -1,0 +1,60 @@
+;;; tests/media/core_leaf_s/objects_mods/visibility_faults.aln -- Planted symbol faults that the ELF and Mach-O audits must reject.
+;;; Each one changes a single symbol of an object that passed, so nothing else can explain a rejection. No host tool is needed.
+
+(module core_leaf_s.objects_mods.visibility_faults
+  (import core_leaf_s.objects_mods.formats_elf :only (rd-u32 cstr-at elf-symtab elf-symbols-ok-p))
+  (import core_leaf_s.objects_mods.formats_macho :only (macho-symtab macho-symbols-ok-p))
+  (export missed-faults)
+
+  ;; Offset of the symbol entry with exactly this name. ELF and Mach-O entries both start with the 32-bit offset of the name.
+  (def- entry-of ((bs str) (strs i64) (p i64) (end i64) (size i64) (name str)) -> i64
+    (cond ((fx>= p end) (error (cat "visibility_faults: no symbol " name)))
+          ((equal (cstr-at bs (fx+ strs (rd-u32 bs p))) name) p)
+          (t (entry-of bs strs (fx+ p size) end size name))))
+
+  ;; The object with the bytes of new at offset p.
+  (def- patch ((bs str) (p i64) (new str)) -> str
+    (cat (sub bs 0 p) new (sub bs (fx+ p (len new)) (len bs))))
+
+  ;; The object with the name of entry p moved on by k bytes, which leaves only a suffix of it.
+  (def- rename ((bs str) (p i64) (k i64)) -> str
+    (let ((n (fx+ (rd-u32 bs p) k)))
+      (patch bs p (cat (bytes-byte (fxand n 255)) (bytes-byte (fxand (fxshr n 8) 255)) (bytes-byte (fxand (fxshr n 16) 255)) (bytes-byte (fxshr n 24))))))
+
+  ;; ELF faults as label and object. The two bytes at offset 4 are the binding (16 global, 32 weak) plus FUNC (2), and the
+  ;; visibility (0 default, 2 hidden, 3 protected).
+  (def- elf-faults ((bs str) (tab (vec i64))) -> (list (vec str))
+    (let* ((find (lambda ((name str)) -> i64 (entry-of bs (at tab 2) (at tab 0) (at tab 1) 24 name)))
+           (step (fx+ (find "amm_s_step") 4)) (meta (find "amm_meta_init")) (probe (find "amm_probe_init")))
+      (list (vec "weak default amm_s_step" (patch bs step (cat (bytes-byte 34) (bytes-byte 0))))
+            (vec "global default amm_s_step" (patch bs step (cat (bytes-byte 18) (bytes-byte 0))))
+            (vec "protected amm_s_step" (patch bs step (cat (bytes-byte 18) (bytes-byte 3))))
+            (vec "hidden amm_meta_init" (patch bs (fx+ meta 4) (cat (bytes-byte 18) (bytes-byte 2))))
+            (vec "suffix _meta_init" (rename bs meta 3))
+            (vec "amm_image_init twice" (patch bs probe (sub bs (find "amm_image_init") (fx+ (find "amm_image_init") 4)))))))
+
+  ;; Mach-O faults as label and object. The byte at offset 4 is 15 for a visible definition and 31 for a hidden one.
+  (def- macho-faults ((bs str) (tab (vec i64))) -> (list (vec str))
+    (let* ((find (lambda ((name str)) -> i64 (entry-of bs (at tab 2) (at tab 0) (at tab 1) 16 name)))
+           (meta (find "_amm_meta_init")) (probe (find "_amm_probe_init")))
+      (list (vec "suffix _meta_init" (rename bs meta 4))
+            (vec "suffix _version" (rename bs (find "_amm_abi_version") 8))
+            (vec "visible _amm_s_step" (patch bs (fx+ (find "_amm_s_step") 4) (bytes-byte 15)))
+            (vec "hidden _amm_meta_init" (patch bs (fx+ meta 4) (bytes-byte 31)))
+            (vec "_amm_image_init twice" (patch bs probe (sub bs (find "_amm_image_init") (fx+ (find "_amm_image_init") 4)))))))
+
+  ;; Labels of the faults that the audit of this object format accepts, each after a space.
+  (def- accepted ((faults (list (vec str))) (ok-p (fn (str) bool))) -> str
+    (if (null faults) ""
+      (cat (if (ok-p (at (car faults) 1)) (cat " " (at (car faults) 0) ";") "") (accepted (cdr faults) ok-p))))
+
+  ;; Plant every fault of its format in an object that passed the audit. Returns those that still pass, or "". A minimum OS
+  ;; version marks a Mach-O object.
+  (def missed-faults ((bs str) (plat i64) (minos i64)) -> str
+    (if (fx> minos 0)
+      (if-some (tab (macho-symtab bs plat minos))
+        (accepted (macho-faults bs tab) (lambda ((o str)) -> bool (macho-symbols-ok-p o plat minos)))
+        " no symbol table")
+      (if-some (tab (elf-symtab bs))
+        (accepted (elf-faults bs tab) elf-symbols-ok-p)
+        " no symbol table"))))

@@ -1,0 +1,65 @@
+;;; tests/media/core_boundary/leaf_driver.aln -- Checks the worker steps and the public leaves of amm_core_leaf_s.als.
+;;; core_boundary_test.aln builds this file as an object and links it with nothing but a leaf: first the shipped one, which must
+;;; print LEAF_DRIVER_OK, then leaves with a planted fault, which must not. sdk_lifecycle_driver.aln covers the caller events.
+
+(extern-c step "amm_s_step" ((state i64) (event i64)) -> i64)
+(extern-c abi-version "amm_abi_version" () -> i32)
+(extern-c image-init "amm_image_init" ((rec c-ptr)) -> void)
+(extern-c probe-init "amm_probe_init" ((rec c-ptr)) -> void)
+(extern-c meta-init "amm_meta_init" ((rec c-ptr)) -> void)
+
+;; Fails the test with the values that disagree.
+(def- must-equal ((what str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 1 (error (cat "leaf_driver: " what ": got " (str got) ", expected " (str want)))))
+
+;; Effect word of a worker that goes on to its next command from this state, waking the variables in the mask. Without a
+;; signal (128) it sleeps in operation 3. Otherwise it consumes the signal, then runs the command of a taken slot (64) in
+;; operation 7 or tears down in operation 8. Bits 24 up name the event that follows.
+(def- take-word ((state i64) (wake i64)) -> i64
+  (fxor (fxor (fxand state 383) (fxshl wake 16))
+        (cond ((fx= (fxand state 128) 0) (fxor (fxshl 3 20) (fxshl 4 24)))
+              ((fx= (fxand state 64) 0) (fxor (fxshl 8 20) (fxshl 9 24)))
+              (t (fxor (fxshl 7 20) (fxshl 5 24))))))
+
+;; Effect word that worker event 4 to 9 must have in this state. Done (5), trapped (6) and started (8) latch their bits, wake
+;; someone, and take the next command in the same step. A failed startup (7) and a latched trap (9) end the worker.
+(def- worker-word ((state i64) (event i64)) -> i64
+  (cond ((fx= event 4) (take-word state 0))
+        ((fx= event 5) (take-word (fxor state 256) 8))
+        ((fx= event 6) (take-word (fxor state 264) 8))
+        ((fx= event 7) (fxor (fxor state 16) (fxshl 1 16)))
+        ((fx= event 8) (take-word (fxor state 48) 1))
+        (t (fxor (fxor state 8) (fxshl 1 16)))))
+
+;; Compares every worker event in every one of the 512 states. Returns the number of steps.
+(def- check-steps ((state i64) (event i64) (n i64)) -> i64 !ffi
+  (cond ((fx= state 512) n)
+        ((fx= event 10) (check-steps (fx+ state 1) 4 n))
+        (t (check-steps state (fx+ event 1)
+             (fx+ n (must-equal (cat "event " (str event) " in state " (str state)) (step state event) (worker-word state event)))))))
+
+;; Calls the public initializer of the record with this many bytes.
+(def- init ((size i64) (rec int)) -> i64 !ffi
+  (progn (cond ((fx= size 48) (image-init rec)) ((fx= size 24) (probe-init rec)) (t (meta-init rec))) 0))
+
+;; Compares bytes i to 71 of a buffer with a fresh record at offset at: its size, then zeros, and 170 everywhere around it.
+(def- check-bytes ((buf int) (at i64) (size i64) (i i64)) -> i64 !ffi
+  (if (fx= i 72) 1
+    (progn (must-equal (cat "byte " (str (fx- i at)) " of the " (str size) "-byte record") (ffi-read-u8 buf i)
+                       (cond ((or (fx< i at) (fx>= i (fx+ at size))) 170) ((fx= i at) size) (t 0)))
+           (check-bytes buf at size (fx+ i 1)))))
+
+;; An initializer clears every byte, padding included, stores the size, touches nothing else and ignores NULL.
+(def- check-init ((size i64) (at i64)) -> i64 !ffi
+  (let ((buf (ffi-alloc-buf 72)))
+    (ffi-memset buf 170 72)
+    (init size 0)
+    (init size (ffi-ptr-add buf at))
+    (let ((n (check-bytes buf at size 0))) (ffi-free-buf buf 72) n)))
+
+;; Entry point. AmmProbe needs only 4-byte alignment, so its record starts off an 8-byte boundary.
+(def main () -> i64 (!io !ffi)
+  (let ((steps (check-steps 0 4 0)))
+    (must-equal "amm_abi_version" (abi-version) 1)
+    (print (cat "LEAF_DRIVER_OK steps=" (str steps) " records=" (str (fx+ (check-init 48 8) (fx+ (check-init 24 4) (check-init 56 8))))))
+    0))

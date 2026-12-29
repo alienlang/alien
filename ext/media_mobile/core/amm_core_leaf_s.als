@@ -1,10 +1,11 @@
-;;; Alien Mobile Media Typed Alien-S zero-GC native leaf module (`lib/media_core_leaf_s.aln`).
+;;; Alien Mobile Media Typed Alien-S zero-GC native leaf module (`ext/media_mobile/core/amm_core_leaf_s.als`).
 ;;; Compiled via `build/alien --alien-s --hidden --caps none --verify-ir --out-obj` (-O2 or -Os) for x86-64/AArch64 Linux,
 ;;; Android, and Apple Mach-O64 (iOS, iOS Simulator, macOS) with zero GC, zero libc, and 0 UND.
-;;; Retires freestanding overlap, limits/wire packing, span/encode/NV21 validation, struct init,
-;;; output-contract/unpacking logic, allocator records and the worker lifecycle formerly in `ext/media_mobile/core/amm_core.c`.
+;;; Owns overlap, limits/wire packing, span/encode/NV21 validation, struct init, output contracts, allocator records and the
+;;; worker lifecycle. amm_core.c next to it keeps only what needs libc, pthreads or thread-local storage, which a leaf can't call.
+;;; The public functions of amm_core.h that need none of those are the leaves with default visibility. All others stay hidden.
 
-;; Public C records of amm_core.h. The generated header carries their sizes and offsets, and amm_core.c pins both to the v1 numbers.
+;; Public C records of amm_core.h. The generated header carries their sizes and offsets, and amm_core.c compares both with its own.
 (struct-layout AmmLimits (struct_size u32) (max_width u32) (max_height u32) (max_pixels u64) (max_bytes u64)
   (max_frames u32) (max_input_bytes u32) (max_output_bytes u32) (auto_orient u8))
 (struct-layout AmmImage (struct_size u32) (data u64) (len u64) (width u32) (height u32) (channels u8)
@@ -12,9 +13,31 @@
 (struct-layout AmmProbe (struct_size u32) (format u32) (width u32) (height u32) (channels u8) (bit_depth u8)
   (interlaced u8) (progressive u8) (orientation u8))
 (struct-layout AmmMeta (struct_size u32) (icc_data u64) (icc_len u64) (exif_data u64) (exif_len u64) (xmp_data u64) (xmp_len u64))
-;; Contexts of amm_host_alloc and amm_host_alloc_meta. They own the output buffers until publication: one for pixels, or ICC, EXIF and XMP.
+;; Contexts of amm_host_alloc and amm_host_alloc_meta. They own the output buffers until publication: one for pixels, or ICC, EXIF and XMP. C knows only their sizes and that the buffers come first.
 (struct-layout AmmAllocCtx (buf u64) (len u64))
 (struct-layout AmmMetaAllocCtx (buf0 u64) (buf1 u64) (buf2 u64) (len0 u64) (len1 u64) (len2 u64))
+
+;; Return the frozen ABI version (AMM_ABI_VERSION_CURRENT).
+(def amm_abi_version () -> u32 (attrs (visibility default)) (return 1))
+
+;; View the record of a C caller as words. The narrowest record alignment, that of AmmProbe, allows only 32-bit ones.
+(def- amm_s_words ((addr i64)) -> (values (ptr u32 mut) i64) (return (values addr 0)))
+
+;; Zero a public record of size bytes, padding included, and store its size in struct_size. A NULL record is left alone.
+(def- amm_s_init_record ((addr i64) (size i64)) -> void
+  (if (!= addr 0)
+    (let-mv ((w (ptr u32 mut)) (zero i64)) (call-leaf amm_s_words addr)
+      (ptr-put-u32! w 0 size)
+      (let ((i i64 1))
+        (while (< i (sar size 2)) (ptr-put-u32! w i zero) (set! i (+ i 1)))))))
+
+;; Public initializers of the three output records.
+(def amm_image_init ((img (ptr AmmImage mut))) -> void (attrs (visibility default))
+  (call-leaf amm_s_init_record (ptr-addr img) (sizeof AmmImage)))
+(def amm_probe_init ((out (ptr AmmProbe mut))) -> void (attrs (visibility default))
+  (call-leaf amm_s_init_record (ptr-addr out) (sizeof AmmProbe)))
+(def amm_meta_init ((out (ptr AmmMeta mut))) -> void (attrs (visibility default))
+  (call-leaf amm_s_init_record (ptr-addr out) (sizeof AmmMeta)))
 
 ;; Return 1 iff unsigned byte spans [a0..a0+alen) and [b0..b0+blen) overlap; 0 on NULL or zero len.
 (def amm_s_spans_overlap ((a0 i64) (alen i64) (b0 i64) (blen i64)) -> i64
@@ -321,8 +344,9 @@
 
 ;; Pure worker lifecycle. amm_core.c calls amm_s_step_fx with its mutex held, stores the new state, performs the named effects and feeds back the next event.
 ;; State bits: 0-2 phase (0 new, 1 starting, 2 running, 3 draining, 4 stopped), 8 trapped, 16 startup finished, 32 startup succeeded, 64 slot taken, 128 command or stop signal pending, 256 command done.
-;; Effect bits: 16-19 wake the condition variables idle, stopped, command and done; 20-23 operation (0 return, 1-4 wait on that variable, 5 spawn, 6 join); 24-27 the event that continues after it; 32 up the result code, which amm_s_outcome describes.
+;; Effect bits: 16-19 wake the condition variables idle, stopped, command and done; 20-23 operation (0 return, 1-4 wait on that variable, 5 spawn, 6 join, 7 run the command, 8 tear the runtime down); 24-27 the event that continues after it; 32 up the result code, which amm_s_outcome describes.
 ;; Caller events: 1 submit, 2 await the command, 3 shut down, 10 spawn failed, 11 spawned, 12 drain, 13 worker joined, 14 failed worker joined. Worker events: 4 take a command, 5 done, 6 trapped, 7 startup failed, 8 started, 9 latch a trap.
+;; The worker raises only 7 or 8 itself. Every later step continues from the one before it until operation 0 ends the thread. The caller adds 1 to the event after operation 7 when the command trapped, and stops after a clean operation 8.
 
 ;; Stop for good and wake every waiter with a result: 0 clean, 1 trapped, 3 and 4 failed startups.
 (def- amm_s_stopped ((state i64) (code i64)) -> i64
@@ -337,16 +361,18 @@
   (if (!= (bit-and state 64) 0) (return (bit-or state (+ (shl 1 20) (shl 12 24)))))
   (return (bit-or state (+ (+ 128 (shl 4 16)) (+ (shl 6 20) (shl 13 24))))))
 
-;; Take result 1 stops the worker: only a drained shutdown signals without a taken slot.
+;; Run a signaled command, or tear down when none is there: only a drained shutdown signals without a taken slot. Sleep until the signal.
+(def- amm_s_take ((state i64)) -> i64
+  (if (= (bit-and state 128) 0) (return (bit-or state (+ (shl 3 20) (shl 4 24)))))
+  (return (bit-or (- state 128) (if (= (bit-and state 64) 0) (+ (shl 8 20) (shl 9 24)) (+ (shl 7 20) (shl 5 24))))))
+
+;; A finished startup or command goes straight on to the next command. A failed startup and a latched trap end the worker, with no teardown after the former.
 (def- amm_s_worker_step ((state i64) (event i64)) -> i64
-  (if (= event 4)
-    (progn
-      (if (= (bit-and state 128) 0) (return (bit-or state (+ (shl 3 20) (shl 4 24)))))
-      (return (bit-or (bit-and state 383) (if (= (bit-and state 64) 0) (shl 1 32) 0)))))
-  (if (= event 5) (return (bit-or state (+ 256 (shl 8 16)))))
-  (if (= event 6) (return (bit-or state (+ 264 (shl 8 16)))))
+  (if (= event 4) (return (call-leaf amm_s_take state)))
+  (if (= event 5) (return (call-leaf amm_s_take (bit-or state (+ 256 (shl 8 16))))))
+  (if (= event 6) (return (call-leaf amm_s_take (bit-or state (+ 264 (shl 8 16))))))
   (if (= event 7) (return (bit-or state (+ 16 (shl 1 16)))))
-  (if (= event 8) (return (bit-or state (+ 48 (shl 1 16)))))
+  (if (= event 8) (return (call-leaf amm_s_take (bit-or state (+ 48 (shl 1 16))))))
   (return (bit-or state (+ 8 (shl 1 16)))))
 
 ;; Decide one lifecycle event. Every branch either finishes the event or names the one operation it blocks on.

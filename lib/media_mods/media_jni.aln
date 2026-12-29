@@ -3,7 +3,7 @@
 ;;; ext/media_mobile/android/build_aar.aln links it into the one media library next to a media_ffi_*_native profile, so the
 ;;; bridge adds no second runtime. It copies arrays with GetByteArrayRegion and SetByteArrayRegion only (no pinning), checks
 ;;; for an exception after every JNI call that can raise, and leaves argument, range and length checks, their texts and the
-;;; command layout to media_core_leaf_s.aln.
+;;; command layout to amm_core_leaf_s.als.
 ;;; Every Java thread that calls it attaches to the runtime until the thread exits. The runtime cannot unload before that,
 ;;; so the library links with -z nodelete and amm_core.c is built with AMM_KEEP_RUNTIME=1.
 ;;; When the runtime could not run a call (out of memory or stack), on a new thread or an attached one, the caller gets the
@@ -46,7 +46,7 @@
   (def- o-why () -> i64 304)
   (def- o-text () -> i64 400)
 
-  ;; Diagnostics of the bridge itself, by row of AMM_JNI_ERRORS in media_core_leaf_s.aln.
+  ;; Diagnostics of the bridge itself, by row of AMM_JNI_ERRORS in amm_core_leaf_s.als.
   (def- e-malloc () -> i64 11)
   (def- e-byte-array () -> i64 12)
   (def- e-find-class () -> i64 13)

@@ -5,6 +5,7 @@
   (import str :as s)
   (import core_leaf_s.objects_mods.formats_elf :only (verify-elf-obj))
   (import core_leaf_s.objects_mods.formats_macho :only (verify-macho-obj))
+  (import core_leaf_s.objects_mods.visibility_faults :only (missed-faults))
   (export find-tool run-target-specs)
 
   ;; Probe a host binary on PATH.
@@ -14,7 +15,7 @@
         (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
         nil)))
 
-  ;; Compile and verify each target spec `(tgt extra kind minos)`; returns -1 on fail, else skip count.
+  ;; Compile and verify each target spec `(tgt extra kind minos)`, and require the audit to reject planted symbol faults; returns -1 on fail, else skip count.
   (def run-target-specs ((alien str) (src str) (wd str) (hdr str) (opt str) (nm (? str)) (lnm (? str))
                           (xs (list (vec any))) (emit-h bool) (skips i64)) -> i64 (!io !fs-ro !exec)
     (if (null xs)
@@ -28,9 +29,11 @@
              (rc (sh/exec-cmd cmd ""))
              (vr (if (fx= (at rc 0) 0)
                    (if (fx> mver 0) (verify-macho-obj obj kind mver lnm) (verify-elf-obj obj kind nm))
-                   -1)))
-        (if (fx< vr 0)
-          (progn (print-err (cat "[FAIL] core_leaf_s_test target " tgt ":\n" (at rc 1) (at rc 2))) -1)
-          (progn
-            (print (cat "[OK] core_leaf_s_test target " tgt " " opt " (" (str (len (read-file obj))) " B)"))
+                   -1))
+             (missed (if (fx< vr 0) "" (missed-faults (read-file obj) kind mver))))
+        (cond
+          ((fx< vr 0) (progn (print-err (cat "[FAIL] core_leaf_s_test target " tgt ":\n" (at rc 1) (at rc 2))) -1))
+          ((not (equal missed "")) (progn (print-err (cat "[FAIL] core_leaf_s_test target " tgt ": the symbol audit accepts" missed)) -1))
+          (t
+            (print (cat "[OK] core_leaf_s_test target " tgt " " opt " (" (str (len (read-file obj))) " B, planted symbol faults rejected)"))
             (run-target-specs alien src wd hdr opt nm lnm (cdr xs) nil (fx+ skips vr))))))))

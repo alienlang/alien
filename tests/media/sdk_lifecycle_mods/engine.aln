@@ -17,10 +17,11 @@
       ((fx= ev 2) (progn (must (fx= (at w 1) i) "the slot changed owner" w) (end-submit p (vec-set w 1 -1) i ev code)))
       ((or (fx= ev 10) (fx= ev 14)) (end-submit p w i ev code))
       ((or (fx= ev 3) (fx= ev 12) (fx= ev 13)) (end-shutdown p w i code))
-      ((fx= ev 4) (must (fx<= code 1) "unknown take result" w)
-       (cond ((fx= code 0) (run-command p w)) ((plan-teardown-fails p) (vec-set w (ix 0 1) 9)) (t (vec-set w (ix 0 0) 6))))
-      ((or (fx= ev 5) (fx= ev 6) (fx= ev 8)) (drive p w 0 4))
-      (t (vec-set w (ix 0 0) 6))))
+      (t (must (and (or (fx= ev 7) (fx= ev 9)) (fx= code 0)) "the worker ended without a teardown" w) (vec-set w (ix 0 0) 6))))
+
+  ;; The worker tears the runtime down outside the mutex. Only a failure raises another event.
+  (def- teardown ((p Plan) (w (vec i64)) (next i64)) -> (vec i64)
+    (if (plan-teardown-fails p) (vec-set w (ix 0 1) next) (vec-set w (ix 0 0) 6)))
 
   ;; Plays amm_step of amm_core.c for thread i until it blocks, releases the mutex or finishes.
   (def drive ((p Plan) (w (vec i64)) (i i64) (ev i64)) -> (vec i64) !ffi
@@ -29,7 +30,7 @@
            (parked (vec-set (vec-set v (ix i 0) (if (fx= op 6) 5 op)) (ix i 1) next)))
       (must (event-of-role-p (at w (ix i 2)) ev) (cat "thread " (str i) " got foreign event " (str ev)) w)
       (must (or (fx= (fxand (at w 0) 16) 0) (not (or (fx= ev 7) (fx= ev 8)))) "startup finished twice" w)
-      (must (and (fx>= fx 0) (fx<= op 6) (fx= (fxand (fxshr fx 9) 127) 0) (fx= (fxshr (fxand fx 4294967295) 28) 0)) "malformed effect word" w)
+      (must (and (fx>= fx 0) (fx<= op 8) (fx= (fxand (fxshr fx 9) 127) 0) (fx= (fxshr (fxand fx 4294967295) 28) 0)) "malformed effect word" w)
       (cond
         ((fx= op 0) (must (fx= next 0) "a finished event names another" w) (finish p v i ev (fxshr fx 32)))
         ((fx= op 5)
@@ -38,6 +39,8 @@
            (if (plan-spawn-ok p)
              (drive p (vec-set (vec-set (vec-set v 3 1) (ix 0 0) 0) (ix 0 1) (if (plan-init-ok p) 8 7)) i next)
              (drive p v i 10))))
+        ((fx= op 7) (must (and (fx= i 0) (fx= next 5)) "a command ran off the worker or continues elsewhere" w) (run-command p v))
+        ((fx= op 8) (must (and (fx= i 0) (fx= next 9)) "a teardown ran off the worker or continues elsewhere" w) (teardown p v next))
         (t parked))))
 
   ;; Fails unless a world where nothing can run on its own is a legitimate end: every caller is back, and the worker is gone

@@ -1,5 +1,5 @@
 (module entry_mods.builds
-  (export need targets compile-leaf check-targets build-bin run-modes emit-native-hdr)
+  (export need targets compile-leaf check-targets build-bin run-modes emit-native-hdr build-driver run-leaf-driver run-teardown-driver)
   (import sh :as sh)
 
   ;; Stop the suite with a useful message when a check fails.
@@ -40,17 +40,25 @@
         (print (cat "[OK] core_boundary_test leaf verified for " t))
         (check-targets root tmp src (cdr xs)))))
 
+  ;; The generated leaf header has lower-case struct tags. With the public ones it agrees with amm_core.h, as in amm_core.c.
+  (def- public-tags () -> (list str) (list "-Dammimage=AmmImage" "-Dammprobe=AmmProbe" "-Dammmeta=AmmMeta"))
+
   ;; Build the harness against one leaf object and one C wrapper source. The wrapper alone gets its
-  ;; heap calls renamed, which is what makes its leaks and double frees visible to the harness.
-  (def build-bin ((cc str) (root str) (tmp str) (leaf-o str) (core-src str) (prof str) (name str)) -> str !exec
+  ;; heap calls renamed, which is what makes its leaks and double frees visible to the harness. The extra arguments go to
+  ;; the harness compiler and linker.
+  (def- link-bin ((cc str) (root str) (tmp str) (leaf-o str) (core-src str) (prof str) (name str) (extra (list str))) -> str !exec
     (let* ((core-o (cat tmp "/" name "-core.o")) (bin (cat tmp "/" name))
            (flags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                         (cat "-DAMM_PROFILE=" prof) "-DAMM_TESTING"
                         (cat "-I" root "/ext/media_mobile/core") (cat "-I" tmp)))
            (_1 (must (cat "C wrapper " name)
                      (append flags (list "-Dmalloc=amm_track_malloc" "-Dfree=amm_track_free" "-c" core-src "-o" core-o))))
-           (_2 (must (cat "harness " name) (append flags (list (cat tmp "/harness.c") core-o leaf-o "-lpthread" "-o" bin)))))
+           (_2 (must (cat "harness " name) (append flags (append (public-tags) (append extra (list (cat tmp "/harness.c") core-o leaf-o "-lm" "-lpthread" "-o" bin)))))))
       bin))
+
+  ;; Build the harness with its own scenarios.
+  (def build-bin ((cc str) (root str) (tmp str) (leaf-o str) (core-src str) (prof str) (name str)) -> str !exec
+    (link-bin cc root tmp leaf-o core-src prof name nil))
 
   ;; Run scenarios until one fails; returns its exit code and everything the scenarios printed.
   (def run-modes ((bin str) (ms (list str)) (acc str)) -> (vec any) !exec
@@ -68,4 +76,23 @@
                          "--strict-c-abi" "--lib-prefix" "amm_" "--emit-header" (cat tmp "/amm_native.h")
                          "--file" (cat root "/lib/media_mods/media_ffi_full_native.aln")
                          "--out-obj" (cat tmp "/amm_native.o")))))
-      0)))
+      0))
+
+  ;; Compile leaf_driver.aln or teardown_driver.aln to an object that every leaf or wrapper can be linked with.
+  (def build-driver ((root str) (tmp str) (target str) (name str)) -> str !exec
+    (let* ((obj (cat tmp "/" name ".o"))
+           (_ (must name
+                (list (cat root "/build/alien") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" target "--lib-dir"
+                      (cat root "/lib") "--file" (cat root "/tests/media/core_boundary/" name ".aln") "--out-obj" obj))))
+      obj))
+
+  ;; Link the driver with one leaf object and run it. Returns its exit code and output.
+  (def run-leaf-driver ((cc str) (tmp str) (driver str) (leaf-o str)) -> (vec any) !exec
+    (let* ((bin (cat tmp "/leaf_driver")) (_ (must "leaf driver link" (list cc driver leaf-o "-lm" "-lpthread" "-o" bin)))
+           (r (sh/exec-timeout 60 nil (list bin) "")))
+      (vec (at r 0) (cat (at r 1) (at r 2)))))
+
+  ;; Link teardown_driver.aln with one wrapper, the leaf and the scripted replies of the harness, whose own main gets another
+  ;; name, and run it. Returns its exit code and output.
+  (def run-teardown-driver ((cc str) (root str) (tmp str) (driver str) (leaf-o str) (core-src str)) -> (vec any) !exec
+    (run-modes (link-bin cc root tmp leaf-o core-src "1" "teardown_driver" (list "-Dmain=harness_main" driver)) (list "") "")))

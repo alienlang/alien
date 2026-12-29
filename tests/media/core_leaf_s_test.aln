@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/media/core_leaf_s_test.aln -- 7-target binary audit, AArch64 x18/x28 disassembly check,
 ;;; C99/C11 checks of the generated amm_leaf_s.h, shared-library 0 JUMP_SLOT + hidden-visibility check, and
-;;; exhaustive ASan/UBSan + Valgrind unit suite for `lib/media_mods/media_core_leaf_s.aln` (Wave 3D). Also checks every public field of
+;;; exhaustive ASan/UBSan + Valgrind unit suite for `ext/media_mobile/core/amm_core_leaf_s.als` (Wave 3D). Also checks every public field of
 ;;; amm_core.h against the record layouts the compiler states for the leaf, and explores every lifecycle schedule with
 ;;; sdk_lifecycle_driver.aln.
 
@@ -10,11 +10,11 @@
 (import core_leaf_s.objects :only (find-tool run-target-specs audit-a64-disasm))
 (import core_leaf_s.host :only (run-host-checks))
 
-;; Walk upward from `dir` looking for `lib/media_mods/media_core_leaf_s.aln`.
+;; Walk upward from `dir` looking for `ext/media_mobile/core/amm_core_leaf_s.als`.
 (def- find-root-up ((dir (? str))) -> str (!fs-ro)
   (cond
     ((or (null dir) (equal dir "")) ".")
-    ((sh/file-p (sh/path-join dir "lib/media_mods/media_core_leaf_s.aln")) dir)
+    ((sh/file-p (sh/path-join dir "ext/media_mobile/core/amm_core_leaf_s.als")) dir)
     (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
 
 ;; Emit the native SDK prototypes that amm_core.c includes. The full profile declares everything the decode-only one does.
@@ -38,7 +38,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (find-root-up (sh/cwd)))
          (alien (sh/path-join root "build/alien"))
-         (src (sh/path-join root "lib/media_mods/media_core_leaf_s.aln"))
+         (src (sh/path-join root "ext/media_mobile/core/amm_core_leaf_s.als"))
          (nm (find-tool "nm"))
          (lnm (find-tool "llvm-nm"))
          (specs (list (vec "x86-64-linux" nil 62 0)

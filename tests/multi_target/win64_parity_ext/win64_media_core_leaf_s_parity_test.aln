@@ -5,7 +5,7 @@
 ;;; Never ok. Outer checks verify exact row count and exact ordered label set.
 
 ;; Comparison audit: automated one-fault-per-comparison run over
-;; lib/media_mods/media_core_leaf_s.aln (345 comparison faults, 340 killed at
+;; ext/media_mobile/core/amm_core_leaf_s.als (345 comparison faults, 340 killed at
 ;; Linux -O1, key samples re-verified at -O2; 5 survived, listed under
 ;; Not covered). Each fault flips one comparison (= to !=, != to =, < to >=,
 ;; > to <=, <= to <, >= to >, u< to u>, u> to u<) in a temporary lib copy;
@@ -282,9 +282,14 @@
                 (h/same? (get-or refs (h/title b) "") (at r 1)))))
       (compare a (cdr bs) (cdr rs) refs))))
 
+;; The leaf without its three public record initializers. Their struct pointers cannot be compiled for Win64, and no row calls them.
+(def- without-initializers ((src str)) -> str
+  (let* ((from (string-find src "(def amm_image_init (" 0)) (to (if (fx< from 0) -1 (string-find src "\n\n" from))))
+    (if (fx< to 0) (error "media core leaf parity: the public initializers moved") (cat (sub src 0 from) (sub src to (len src))))))
+
 ;; Build leaf and fixture objects, then link, one build at a time.
-(def- leaf-cmd ((win bool) (opt str) (out str)) -> (list str)
-  (list "build/alien" "--alien-s" "--caps" "none" "--verify-ir" "--target" (if win "win64" "x86-64-linux") opt "--file" "lib/media_mods/media_core_leaf_s.aln" "--out-obj" out))
+(def- leaf-cmd ((win bool) (opt str) (src str) (out str)) -> (list str)
+  (list "build/alien" "--alien-s" "--caps" "none" "--verify-ir" "--target" (if win "win64" "x86-64-linux") opt "--file" src "--out-obj" out))
 (def- fix-cmd ((win bool) (opt str) (name str) (out str)) -> (list str)
   (if win
     (list "build/alien" "--lib-dir" "lib"
@@ -302,11 +307,13 @@
         (append linker (list fix-obj exe leaf-obj))
         (append linker (list leaf-obj (cat "/out:" exe) fix-obj) libs)))
     (list "cc" "-no-pie" "-pthread" fix-obj leaf-obj "-o" exe)))
-(def- build-one-b ((st (list i64)) (env h/Env) (tools h/Tools) (b h/Build)) -> (list i64) (!io !fs-ro !exec !try)
+(def- build-one-b ((st (list i64)) (env h/Env) (tools h/Tools) (b h/Build)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (let* ((name (h/build-name b)) (opt (h/build-opt b)) (win (h/build-win b)) (dir (h/env-dir env))
          (leaf-base (cat dir "/" name opt (if win "-win" "-linux") "-leaf")) (fix-base (cat dir "/" name opt (if win "-win" "-linux") "-fix"))
          (exe (h/file-of env b ".exe")) (leaf-obj (cat leaf-base ".obj")) (fix-obj (cat fix-base ".obj"))
-         (r1 (h/run-file env nil 120 (cat leaf-base ".cc") (leaf-cmd win opt leaf-obj)))
+         (shipped "ext/media_mobile/core/amm_core_leaf_s.als") (src (if win (cat leaf-base ".als") shipped))
+         (_ (if win (write-file src (without-initializers (read-file shipped))) nil))
+         (r1 (h/run-file env nil 120 (cat leaf-base ".cc") (leaf-cmd win opt src leaf-obj)))
          (st1 (h/check-run st (cat (h/label b) " leaf compiles") r1))
          (r2 (h/run-file env nil 120 (cat fix-base ".cc") (fix-cmd win opt name fix-obj)))
          (st2 (h/check-run st1 (cat (h/label b) " fixture compiles") r2)))
@@ -315,7 +322,7 @@
       (let* ((r3 (h/run-file env nil 120 (cat dir "/" name opt (if win "-win" "-linux") "-ld") (link-cmd win tools fix-obj exe leaf-obj)))
              (st3 (h/check-run st2 (cat (h/label b) " links") r3)))
         (if win (tally3-check st3 (cat (h/label b) " is an AMD64 program") (h/amd64-exe? (sh/read-file-or exe ""))) st3)))))
-(def- build-all ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build))) -> (list i64) (!io !fs-ro !exec !try)
+(def- build-all ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build))) -> (list i64) (!io !fs !fs-ro !exec !try)
   (if (null bs) st (build-all (build-one-b st env tools (car bs)) env tools (cdr bs))))
 
 ;; Compiler slots come from the harness. Link checks enforce its system-DLL allowlist.

@@ -1,0 +1,36 @@
+;;; tests/media/core_boundary/teardown_driver.aln -- Checks that a failed runtime teardown in amm_core.c leaves the SDK trapped.
+;;; core_boundary_test.aln links this file with the C wrapper, a leaf and the scripted replies of the C harness: first with the shipped
+;;; wrapper, which must print TEARDOWN_DRIVER_OK, then with one that skips the trap, which must fail the last check.
+
+(extern-c decode "amm_decode" ((in c-ptr) (n u64) (limits c-ptr) (out c-ptr)) -> i32)
+(extern-c shutdown "amm_shutdown" () -> i32)
+(extern-c last-error "amm_last_error" () -> c-ptr)
+(extern-c image-init "amm_image_init" ((rec c-ptr)) -> void)
+(extern-c image-free "amm_image_free" ((rec c-ptr)) -> void)
+(extern-c set-hooks "amm_test_set_hooks" ((hooks c-ptr)) -> void)
+
+;; Fails the test unless the call returned this code. A code other than 0 must also leave this text for the caller.
+(def- must-return ((what str) (rc i64) (want i64) (text str)) -> i64 !ffi
+  (let ((got (if (fx= rc 0) "" (or (ffi-read-cstr (last-error) 512) ""))))
+    (if (and (fx= rc want) (equal got text)) 1
+      (error (cat "teardown_driver: " what ": got " (str rc) " \"" got "\", expected " (str want) " \"" text "\"")))))
+
+;; Decodes an input that the scripted native entry accepts, and returns the code. The 48-byte AmmImage follows the input.
+(def- decode-once ((buf int)) -> i64 !ffi
+  (let ((image (ffi-ptr-add buf 8)))
+    (ffi-memset buf 0 56)
+    (image-init image)
+    (let ((rc (decode buf 8 0 image))) (image-free image) rc)))
+
+;; Entry point. The hook at offset 20 of the 40-byte AmmTestHooks makes the runtime shutdown return -1.
+(def main () -> i64 (!io !ffi)
+  (let ((buf (ffi-alloc-buf 56)))
+    (ffi-memset buf 0 56)
+    (ffi-write-i32 buf 20 1)
+    (set-hooks buf)
+    (must-return "decode before the teardown" (decode-once buf) 0 "")
+    (must-return "failed teardown" (shutdown) 8 "amm: runtime teardown failed (detach=0, shutdown=-1)")
+    (must-return "decode after the failed teardown" (decode-once buf) 8 "amm: runtime is trapped")
+    (ffi-free-buf buf 56)
+    (print "TEARDOWN_DRIVER_OK")
+    0))
