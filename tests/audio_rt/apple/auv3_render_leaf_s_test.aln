@@ -4,12 +4,30 @@
 (import sh :as sh)
 (import str :as s)
 (import audio_rt_host_helpers :only (find-tool repo-root))
-(import bridges.leaf_suite_helpers :only (host-target alien-s-cmd verify-obj-cmd c-cmd plant-once all-p bad in-dir))
+(import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
+(import bridges.leaf_suite_helpers :only (host-target alien-s-cmd verify-obj-cmd c-cmd plant-once bad in-dir map-l))
 
 ;; Return true only for tool success. Build failures and traps cannot kill a mutant.
 (def- ok ((cmd (list str))) -> bool (!io !exec)
   (let ((r (sh/exec-timeout 60 nil cmd "")))
     (or (fx= (at r 0) 0) (bad (cat "[FAIL] AUv3 " (at r 1) (at r 2))))))
+
+;; One pooled subprocess job with the same 60s limit as the serial `ok` guard, via the built-in per-job timeout.
+(def- timed-job ((id str) (argv (list str))) -> SubJob (vec id argv nil nil 60))
+
+;; Run one pool stage (tag, argv) specs and require every result to succeed.
+(def- pool-ok ((specs (list (pair str (list str))))) -> bool (!io !exec !actors !try)
+  (if (null specs) t
+    (let ((rs (pool-results (map-l (lambda ((spec (pair str (list str)))) -> SubJob (timed-job (car spec) (cdr spec))) specs))))
+      (if (null rs) (error "AUv3 pool: lost result")
+        (pool-ok-check specs rs)))))
+
+;; Require every pooled result to succeed in spec order, printing the serial failure on the first bad one.
+(def- pool-ok-check ((specs (list (pair str (list str)))) (rs (list SubRes))) -> bool (!io !exec)
+  (cond ((null specs) t)
+        ((fx= (at (car rs) 1) 0) (pool-ok-check (cdr specs) (cdr rs)))
+        (t (bad (cat "[FAIL] AUv3 " (car (car specs)) " returned " (str (at (car rs) 1)) ":\n"
+                    (at (car rs) 2) (at (car rs) 3))))))
 
 ;; Compile and independently bind the strict post-RA audit to the staged object.
 (def- build-leaf ((root str) (dir str) (src str) (target str) (name str) (header str)) -> bool (!io !exec)
@@ -17,6 +35,39 @@
     (and (ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--verify-ir") target src obj
                           (list "--emit-mir" mir "--emit-header" (sh/path-join dir (cat header ".h")) "--emit-struct-defs")))
          (ok (verify-obj-cmd root (list "--allow-fp-simd") target mir obj nil)))))
+
+;; The two argv of one leaf build, so a whole stage can be queued as one pool.
+(def- leaf-argv ((root str) (dir str) (src str) (target str) (name str) (header str) (canon bool))
+    -> (pair (list str) (list str))
+  (let ((obj (sh/path-join dir (cat name ".o"))) (mir (sh/path-join dir (cat name ".mir")))
+        ;; Host builds emit the canonical header the C units include.
+        ;; Every other pooled build owns a private header so no two parallel jobs race on one path.
+        (hdr (sh/path-join dir (if canon (cat header ".h") (cat header "-" name ".h")))))
+    (cons (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--verify-ir") target src obj
+                       (list "--emit-mir" mir "--emit-header" hdr "--emit-struct-defs"))
+          (verify-obj-cmd root (list "--allow-fp-simd") target mir obj nil))))
+
+;; One (tag, argv) compile spec for the leaf named `name` of source `src` under `target`.
+(def- leaf-compile-spec ((root str) (dir str) (src str) (target str) (name str) (header str) (canon bool))
+    -> (pair str (list str))
+  (cons (cat name "-compile") (car (leaf-argv root dir src target name header canon))))
+
+;; One (tag, argv) verifier spec for the leaf named `name` of source `src` under `target`.
+(def- leaf-verify-spec ((root str) (dir str) (src str) (target str) (name str) (header str) (canon bool))
+    -> (pair str (list str))
+  (cons (cat name "-verify") (cdr (leaf-argv root dir src target name header canon))))
+
+;; Specs of every leaf build in `builds`, each a (src, target, name, header, canon) row.
+(def- leaf-build-specs ((idx (fn (str str str str str str bool) (pair str (list str)))) (root str) (dir str)
+                        (builds (list (vec str)))) -> (list (pair str (list str)))
+  (if (null builds) nil
+    (cons (idx root dir (at (car builds) 0) (at (car builds) 1) (at (car builds) 2) (at (car builds) 3)
+              (equal (at (car builds) 4) "c"))
+          (leaf-build-specs idx root dir (cdr builds)))))
+
+;; One leaf check for the name `name`, as a (src, target, name, header, canon) row.
+(def- build-row ((src str) (target str) (name str) (header str) (canon str)) -> (vec str)
+  (vec src target name header canon))
 
 ;; Hosted Alien imports scalar returns, so publish each view's second word through a pointer.
 (def- view-probes () -> str
@@ -67,11 +118,9 @@
        "  (return 0))\n"))
 
 ;; Build the pool for the host. Production leaves have no statics, so only this probe allows them.
-(def- build-pool ((root str) (dir str) (target str)) -> bool (!io !fs !exec)
-  (let ((src (sh/path-join dir "pool.aln")))
-    (write-file src (pool-probe))
-    (ok (alien-s-cmd root (list "--hidden" "-O2" "--verify-ir" "--allow-static-mut") target src
-                     (sh/path-join dir "pool.o") nil))))
+(def- build-pool-argv ((root str) (dir str) (target str)) -> (list str)
+  (alien-s-cmd root (list "--hidden" "-O2" "--verify-ir" "--allow-static-mut") target
+               (sh/path-join dir "pool.aln") (sh/path-join dir "pool.o") nil))
 
 ;; Link the driver against one object and distinguish success from a reported mismatch.
 (def- compare-leaf ((root str) (dir str) (name str) (mismatch str)) -> bool (!io !exec)
@@ -134,21 +183,114 @@
         (vec "parameter view extent" "params_n view 0 bytes" "params_n view 0 0")
         (vec "descriptor presence" "desc_ok view 0 1" "desc_ok view 0 0")))
 
+;; Numbered one mutation with its index, so each pooled compare owns distinct archive and binary paths.
+(def- mutant-rows ((faults (list (vec str))) (i i64)) -> (list (pair i64 (vec str)))
+  (if (null faults) nil
+    (cons (cons i (car faults)) (mutant-rows (cdr faults) (fx+ i 1)))))
+
+;; Distinct mutant leaf name of the fault numbered `idx` of group `group` under `object`.
+(def- mutant-name ((object str) (group str) (idx i64)) -> str (cat object "-" group "-" (str idx)))
+
+;; Distinct mutant archive of one fault, fresh per group so `ar` cannot accumulate stale members.
+(def- mutant-archive ((dir str) (group str) (idx i64)) -> str
+  (sh/path-join dir (cat "libauv3test-" group "-" (str idx) ".a")))
+
+;; Distinct mutant binary of one fault, fresh per group.
+(def- mutant-bin ((dir str) (group str) (idx i64)) -> str
+  (sh/path-join dir (cat "compare-" group "-" (str idx))))
+
+;; Write every planted fault source up front, reporting a bad anchor for the first fault that has one.
+(def- plant-mutant-sources ((dir str) (group str) (object str) (src str) (faults (list (vec str)))) -> bool (!io !fs !fs-ro)
+  (plant-sources dir group object src (mutant-rows faults 0)))
+
+;; Walk the numbered faults writing each source; nil stops at the first bad anchor like the serial suite.
+(def- plant-sources ((dir str) (group str) (object str) (src str) (rows (list (pair i64 (vec str))))) -> bool (!io !fs !fs-ro)
+  (if (null rows) t
+    (let* ((row (car rows)) (fault (cdr row)))
+      (if-some (changed (plant-once src (at fault 1) (at fault 2)))
+        (progn (write-file (sh/path-join dir (cat (mutant-name object group (car row)) ".aln")) changed)
+               (plant-sources dir group object src (cdr rows)))
+        (bad (cat "[FAIL] AUv3 mutant anchor " (at fault 0)))))))
+
+;; Archive members with the mutant leaf in place of the clean one.
+(def- mutant-members ((dir str) (group str) (object str) (idx i64)) -> (list str)
+  (map-l (lambda ((n str)) -> str (sh/path-join dir (if (equal n (cat object ".o")) (cat (mutant-name object group idx) ".o") n)))
+         (list "render.o" "transfer.o" "machine.o" "gate.o" "native.o" "core.o" "life.o" "pool.o")))
+
+;; One (tag, argv) mutant archive spec for the fault numbered `idx`.
+(def- mutant-archive-spec ((dir str) (group str) (object str) (idx i64)) -> (pair str (list str))
+  (cons (cat "archive-" group "-" (str idx))
+        (append (list "ar" "rcs" (mutant-archive dir group idx))
+                (mutant-members dir group object idx))))
+
+;; One (tag, argv) mutant link spec for the fault numbered `idx`.
+(def- mutant-link-spec ((root str) (dir str) (group str) (idx i64)) -> (pair str (list str))
+  (cons (cat "link-" group "-" (str idx))
+        (list (sh/path-join root "build/alien") "--strict-types" "--caps" "io,ffi" "-O2"
+              "--file" (sh/path-join root "tests/audio_rt/bridges/auv3_render_leaf_driver.aln")
+              "--link-exe" (mutant-bin dir group idx) "--link-dir" dir "--link-lib" (cat "auv3test-" group "-" (str idx)))))
+
+;; One (tag, argv) run spec for the fault numbered `idx`.
+(def- mutant-run-spec ((dir str) (group str) (idx i64)) -> (pair str (list str))
+  (cons (cat "run-" (str idx)) (list (mutant-bin dir group idx))))
+
+;; Walk every pooled run result in fault order, printing each killed mutant like the serial suite.
+(def- runs-walk ((rows (list (pair i64 (vec str)))) (rs (list SubRes)) (mismatch str)) -> bool (!io !exec)
+  (if (null rows) t
+    (let ((name (at (cdr (car rows)) 0)) (r (car rs)))
+      (if (and (fx= (at r 1) 1) (s/starts-with (at r 2) mismatch) (s/ends-with (at r 2) "\n1\n"))
+        (progn (print (cat "[OK] AUv3 mutant " name ": " (car (s/split-lines (at r 2)))))
+               (runs-walk (cdr rows) (cdr rs) mismatch))
+        (bad (cat "[FAIL] AUv3 " name " returned " (str (at r 1)) "\n" (at r 2) (at r 3)))))))
+
 ;; Mutant compilation, verification and linking must all succeed before comparing.
 (def- kill-mutants ((root str) (dir str) (target str) (src str) (object str) (header str)
-                    (mismatch str) (faults (list (vec str)))) -> bool (!io !fs !exec)
-  (all-p
-    (lambda ((fault (vec str))) -> bool
-      (let ((path (sh/path-join dir "mutant.aln")))
-        (if-some (changed (plant-once src (at fault 1) (at fault 2)))
-          (progn (write-file path changed)
-                 (and (build-leaf root dir path target object header) (compare-leaf root dir (at fault 0) mismatch)))
-          (bad (cat "[FAIL] AUv3 mutant anchor " (at fault 0)))))) faults))
+                    (group str) (mismatch str) (faults (list (vec str)))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((rows (mutant-rows faults 0)))
+    (cond
+      ((null rows) (error "AUv3 kill-mutants: empty fault list"))
+      ((not (plant-mutant-sources dir group object src faults)) nil)
+      (t
+       (and (pool-ok (leaf-build-specs leaf-compile-spec root dir
+                             (mutant-build-rows dir target group object header rows)))
+            (pool-ok (leaf-build-specs leaf-verify-spec root dir
+                             (mutant-build-rows dir target group object header rows)))
+            (pool-ok (mutant-archive-specs dir group object rows))
+            (pool-ok (mutant-link-specs root dir group rows))
+            (let ((rres (pool-results (mutant-run-jobs dir group rows))))
+              (if (null rres) (error "AUv3 kill-mutants: lost run result")
+                (runs-walk rows rres mismatch))))))))
+
+;; One leaf build row per numbered fault.
+(def- mutant-build-rows ((dir str) (target str) (group str) (object str) (header str) (rows (list (pair i64 (vec str)))))
+    -> (list (vec str))
+  (if (null rows) nil
+    (cons (build-row (sh/path-join dir (cat (mutant-name object group (car (car rows))) ".aln"))
+                     target (mutant-name object group (car (car rows))) header "")
+          (mutant-build-rows dir target group object header (cdr rows)))))
+
+;; Pool jobs for the run stage of every numbered fault.
+(def- mutant-run-jobs ((dir str) (group str) (rows (list (pair i64 (vec str))))) -> (list SubJob)
+  (if (null rows) nil
+    (let ((spec (mutant-run-spec dir group (car (car rows)))))
+      (cons (timed-job (car spec) (cdr spec))
+            (mutant-run-jobs dir group (cdr rows))))))
+
+;; Distinct archive specs of every numbered fault.
+(def- mutant-archive-specs ((dir str) (group str) (object str) (rows (list (pair i64 (vec str))))) -> (list (pair str (list str)))
+  (if (null rows) nil
+    (cons (mutant-archive-spec dir group object (car (car rows))) (mutant-archive-specs dir group object (cdr rows)))))
+
+;; Distinct link specs of every numbered fault.
+(def- mutant-link-specs ((root str) (dir str) (group str) (rows (list (pair i64 (vec str))))) -> (list (pair str (list str)))
+  (if (null rows) nil
+    (cons (mutant-link-spec root dir group (car (car rows))) (mutant-link-specs root dir group (cdr rows)))))
 
 ;; Audit both leaf modules for every target, retaining the host objects for linking.
-(def- build-pair ((root str) (dir str) (target str) (transfer str) (machine str) (suffix str)) -> bool (!io !exec)
-  (and (build-leaf root dir transfer target (cat "transfer" suffix) "adsp_auv3_render_leaf_s")
-       (build-leaf root dir machine target (cat "machine" suffix) "adsp_plugin_leaf_s")))
+(def- build-pair-specs ((root str) (dir str) (target str) (transfer str) (machine str) (suffix str) (canon str))
+    -> (list (vec str))
+  (list (build-row transfer target (cat "transfer" suffix) "adsp_auv3_render_leaf_s" canon)
+        (build-row machine target (cat "machine" suffix) "adsp_plugin_leaf_s" canon)))
 
 ;; Build an independent verifier for fresh audio-only builds.
 (def- ensure-verifier ((root str)) -> bool (!io !fs-ro !exec)
@@ -157,7 +299,7 @@
       (bad "[FAIL] AUv3 independent verifier unavailable")))
 
 ;; Cross-target verification stays separate from native execution.
-(def- run-suite ((root str) (target str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-suite ((root str) (target str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((transfer (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_leaf_s.aln"))
          (machine (sh/path-join root "ext/audio_rt/native/adsp_plugin_leaf_s.aln"))
          (probed (sh/path-join dir "probed.aln"))
@@ -166,25 +308,38 @@
          (core (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln"))
          (audio (sh/path-join root "ext/audio_rt"))
          (kill (lambda ((kind str) (faults (list (vec str)))) -> bool
-                 (kill-mutants root dir target probed-src "transfer" "adsp_auv3_render_leaf_s"
-                               (cat "AUv3 " kind " mismatch at case ") faults))))
+                 (kill-mutants root dir target probed-src "transfer" "adsp_auv3_render_leaf_s" kind
+                               (cat "AUv3 " kind " mismatch at case ") faults)))
+         (cc-low (c-cmd "cc" (list "-Dposix_memalign=auv3_test_memalign" "-Dfree=auv3_test_free" "-I" dir "-I" audio
+                                  "-c" (sh/path-join audio "native/adsp_gate.c") "-o" (sh/path-join dir "gate.o")))))
     (write-file probed probed-src)
+    (write-file (sh/path-join dir "pool.aln") (pool-probe))
     (if (and (ensure-verifier root)
-             (all-p (lambda ((tgt str)) -> bool (build-pair root dir tgt transfer machine (cat "-" tgt)))
-                    (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin"))
-             (build-pair root dir target probed machine "")
-             (build-leaf root dir native target "native" "adsp_native_leaf_s")
-             (build-leaf root dir core target "core" "adsp_native_core_leaf_s")
-             (ok (c-cmd "cc" (list "-Dposix_memalign=auv3_test_memalign" "-Dfree=auv3_test_free" "-I" dir "-I" audio
-                                   "-c" (sh/path-join audio "native/adsp_gate.c") "-o" (sh/path-join dir "gate.o"))))
-             (ok (c-cmd "cc" (list "-I" dir "-I" audio "-c" (sh/path-join audio "apple/adsp_auv3_render_c.c")
-                                   "-o" (sh/path-join dir "render.o"))))
-             (build-pool root dir target)
-             ;; Give the header's inline lifecycle entry points external linkage by compiling the header itself.
-             (ok (c-cmd "cc" (list "-DADSP_AUV3_INLINE=" "-Dcalloc=auv3_test_calloc" "-Dfree=auv3_test_free" "-I" audio
-                                   "-x" "c" "-c" (sh/path-join audio "apple/adsp_auv3.h") "-o" (sh/path-join dir "life.o"))))
+             ;; Every leaf compile and the host probe build are independent: queue them all as one pool.
+             (pool-ok (append (leaf-build-specs leaf-compile-spec root dir
+                                 (append (build-pair-specs root dir "x86-64-linux" transfer machine "-x86-64-linux" "")
+                                         (append (build-pair-specs root dir "aarch64-linux" transfer machine "-aarch64-linux" "")
+                                                 (append (build-pair-specs root dir "aarch64-apple-darwin" transfer machine "-aarch64-apple-darwin" "")
+                                                         (append (build-pair-specs root dir target probed machine "" "c")
+                                                                 (list (build-row native target "native" "adsp_native_leaf_s" "c")
+                                                                       (build-row core target "core" "adsp_native_core_leaf_s" "c")))))))
+                        (list (cons "pool" (build-pool-argv root dir target)))))
+             ;; The verifiers and the C units wait for the leaf headers, so they share the next pool.
+             (pool-ok (append (leaf-build-specs leaf-verify-spec root dir
+                                 (append (build-pair-specs root dir "x86-64-linux" transfer machine "-x86-64-linux" "")
+                                         (append (build-pair-specs root dir "aarch64-linux" transfer machine "-aarch64-linux" "")
+                                                 (append (build-pair-specs root dir "aarch64-apple-darwin" transfer machine "-aarch64-apple-darwin" "")
+                                                         (append (build-pair-specs root dir target probed machine "" "c")
+                                                                 (list (build-row native target "native" "adsp_native_leaf_s" "c")
+                                                                       (build-row core target "core" "adsp_native_core_leaf_s" "c")))))))
+                        (list (cons "gate" cc-low)
+                              (cons "render" (c-cmd "cc" (list "-I" dir "-I" audio "-c" (sh/path-join audio "apple/adsp_auv3_render_c.c")
+                                                              "-o" (sh/path-join dir "render.o"))))
+                              ;; Give the header's inline lifecycle entry points external linkage by compiling the header itself.
+                              (cons "life" (c-cmd "cc" (list "-DADSP_AUV3_INLINE=" "-Dcalloc=auv3_test_calloc" "-Dfree=auv3_test_free" "-I" audio
+                                                              "-x" "c" "-c" (sh/path-join audio "apple/adsp_auv3.h") "-o" (sh/path-join dir "life.o")))))))
              (compare-leaf root dir "baseline" "")
-             (kill-mutants root dir target (read-file machine) "machine" "adsp_plugin_leaf_s"
+             (kill-mutants root dir target (read-file machine) "machine" "adsp_plugin_leaf_s" "callback"
                            "AUv3 callback mismatch at case " (callback-mutations))
              (build-leaf root dir machine target "machine" "adsp_plugin_leaf_s")
              (kill "parity" (mutations)) (kill "prefix" (prefix-mutations)) (kill "lifecycle" (life-mutations)))
@@ -192,7 +347,7 @@
       1)))
 
 ;; Use the standard audio test root and temporary-directory isolation.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((target (host-target t)))
     (if (or (equal target "") (null (find-tool "cc")) (null (find-tool "ar")))
       (progn (print "[SKIP] AUv3 differential: native C linker or supported host not found") 0)
