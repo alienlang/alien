@@ -124,17 +124,6 @@
               ((fx= sn 2) "")
               (t (cat "x64_audit_coff: static symbol in unexpected section: " nm))))))))
 
-  ;; Verify `glbs` equals exact 18 expected `<pfx><sfx>` names.
-  (def- check-exact-18-syms ((glbs (list str)) (pfx str) (sfxs (list str)) (errs (list str))) -> (list str)
-    (if (null sfxs)
-      (if (fx= (len glbs) 18) errs
-        (cons (cat "x64_audit_coff: expected exactly 18 external symbols, got " (str (len glbs))) errs))
-      (let ((want (cat pfx (car sfxs))))
-        (check-exact-18-syms glbs pfx (cdr sfxs)
-                             (if (null (member want glbs))
-                               (cons (cat "x64_audit_coff: missing exported ABI symbol: " want) errs)
-                               errs)))))
-
   ;; Verify decoded `.rdata` local symbols match certified `RoPool` offsets and >=16B alignment.
   (def- audit-rdata-syms ((want (list oe/ObjSym)) (syms (list cd/CoffDecSym)) (errs (list str))) -> (list str)
     (if (null want) errs
@@ -195,7 +184,7 @@
           (collect-ext-text-syms (cdr syms) (insert-off (cons (cd/coffdecsym-val s) (cd/coffdecsym-name s)) acc nil))
           (collect-ext-text-syms (cdr syms) acc)))))
 
-  ;; Trim trailing `0x90`/`0xCC` padding bytes from `[st, en)`.
+  ;; Trim trailing `0x90`/`0xCC` padding bytes from `[st, en)`, where `en` lies inside `text`.
   (def- trim-pad-end ((text str) (st i64) (en i64)) -> i64
     (if (and (fx> en st) (or (fx= (byte text (fx- en 1)) 144) (fx= (byte text (fx- en 1)) 204)))
       (trim-pad-end text st (fx- en 1)) en))
@@ -213,9 +202,9 @@
                    (cons "x64_audit_coff: non-NOP/INT3 trailing bytes in .text" errs)))
       (let* ((cur (car sorted))
              (st (car cur)) (nm (cdr cur))
-             (lim (if (null (cdr sorted)) (len text) (car (car (cdr sorted)))))
+             (tlen (len text)) (lim (if (null (cdr sorted)) tlen (car (car (cdr sorted)))))
              (pr (find-pdata-begin precs st))
-             (en (if (null pr) (trim-pad-end text st lim) (cd/coffpdatarec-end pr)))
+             (en (if (null pr) (trim-pad-end text st (if (fx< lim tlen) lim tlen)) (cd/coffpdatarec-end pr)))
              (e (cond
                   ((fx< st prev-end) (cat "x64_audit_coff: overlapping .text symbol at " nm))
                   ((not (ac/check-nop-gap text prev-end st)) (cat "x64_audit_coff: unaudited gap before " nm))
@@ -409,16 +398,6 @@
            (cons fbytes (cat "x64_audit_coff: missing Win64 128-bit xmm6..15 save in " nm)))
           (t (cons fbytes ""))))))
 
-  ;; Reject any jump landing inside the middle of an epilogue.
-  (def- audit-no-mid-ep-jumps ((nm str) (insns (list dec/DecInsn)) (ep-spans i64-vec) (m i64)
-                               (errs (list str))) -> (list str)
-    (if (null insns) errs
-      (let* ((i (car insns)) (op (dec/decinsn-op i)))
-        (audit-no-mid-ep-jumps nm (cdr insns) ep-spans m
-          (if (and (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-JCC)))
-                   (ac/hits-open-closed-p (dec/decinsn-target i) ep-spans m))
-            (cons (cat "x64_audit_coff: mid-epilogue jump in " nm " at " (str (dec/decinsn-off i))) errs) errs)))))
-
   ;; Check 7 GPR restores + `add rsp, fbytes` + `pop rbp` ending right before `ret` at `ri` in O(1).
   (def- ok-nonfp-tail-p ((iv (vec dec/DecInsn)) (ri i64) (fbytes i64)) -> bool
     (and (fx>= ri 9) (check-gpr-slots iv (fx- ri 9) nil 0)
@@ -441,7 +420,7 @@
            (e0 (if ok-mx nil (list (cat "x64_audit_coff: invalid Win64 MXCSR setup in " nm))))
            (e1 (audit-win64-fp-exits-loop nm iv 0 (len iv) fbytes nil))
            (ep (ac/collect-ep-spans iv ret-idxs 21))
-           (e2 (audit-no-mid-ep-jumps nm insns (car ep) (cdr ep) nil)))
+           (e2 (ac/audit-no-mid-epilogue-jumps "x64_audit_coff: mid-epilogue jump in " nm insns (car ep) (cdr ep) nil)))
       (append e0 e1 e2)))
 
   ;; True when `i` is `vldmxcsr [rsp + 56]`, restoring the caller MXCSR.
@@ -473,7 +452,7 @@
                                  (fbytes i64) (ret-idxs (list i64)) (errs (list str))) -> (list str)
     (if (fx>= idx n)
       (let ((ep (ac/collect-ep-spans iv ret-idxs 9)))
-        (audit-no-mid-ep-jumps nm insns (car ep) (cdr ep) errs))
+        (ac/audit-no-mid-epilogue-jumps "x64_audit_coff: mid-epilogue jump in " nm insns (car ep) (cdr ep) errs))
       (let* ((ins (at iv idx))
              (e (cond
                   ((or (dec/decinsn-is-fp ins) (dec/decinsn-is-vex ins))
@@ -896,7 +875,7 @@
               (e-orel (if (null (cd/coffdecobj-other-rels obj)) nil
                         (list "x64_audit_coff: forbidden relocations in .rdata or .xdata")))
               (sr (audit-coff-syms (cd/coffdecobj-syms obj) nil nil))
-              (e-sym (check-exact-18-syms (car sr) pfx (ac/abi-suffixes) (cdr sr)))
+              (e-sym (ac/check-exact-18-syms "x64_audit_coff: " "external" (car sr) pfx (ac/abi-suffixes) (cdr sr)))
               (e-rob (if (equal (cd/coffdecobj-rdata obj) want-ro) nil
                        (list "x64_audit_coff: .rdata bytes do not match certified constant pool")))
               (e-ros (audit-rdata-syms want-ro-syms (cd/coffdecobj-syms obj) nil))

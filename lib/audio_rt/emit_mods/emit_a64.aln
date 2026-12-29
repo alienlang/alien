@@ -1513,17 +1513,19 @@
 
   ;; Validate `p` (must be `fused` profile for direct AArch64 NEON) and assemble all 18 C ABI functions + `.rodata`.
   (def emit-a64-parts ((p sc/Program)) -> (res/Result A64Parts str)
-    (let ((vs (sc/program-violations p))
-          (k (sc/program-kernel p)))
-      (cond
-        ((not (null vs)) (res/Err (cat "emit_a64: " (car vs))))
-        ((not (ir/kernel-fused k))
-         (res/Err "emit_a64: AArch64 NEON backend requires the fused floating-point profile"))
-        (t
+    (match (emit-checked-parts p) ((res/Err m) (res/Err m)) ((res/Ok r) (res/Ok (cdr r)))))
+
+  ;; `emit-a64-parts` paired with the checked program, which the object writers then hand to the auditor.
+  (def- emit-checked-parts ((p sc/Program)) -> (res/Result (pair sc/CheckedProgram A64Parts) str)
+    (match (sc/check-program p)
+      ((res/Err m) (res/Err (cat "emit_a64: " m)))
+      ((res/Ok cp)
+       (if (not (ir/kernel-fused (sc/program-kernel p)))
+         (res/Err "emit_a64: AArch64 NEON backend requires the fused floating-point profile")
          (match (emit-process-mid p)
            ((res/Err m) (res/Err m))
            ((res/Ok pr)
-            (let* ((mid (car pr)) (fsz (cdr pr)) (nm (ir/kernel-name k))
+            (let* ((mid (car pr)) (fsz (cdr pr)) (nm (ir/kernel-name (sc/program-kernel p)))
                    (rp (rt/ro-pack-runtime-tables p))
                    (fns (append (rt/emit-getters p)
                                 (list (cons "_init" (rt/emit-init p))
@@ -1538,30 +1540,30 @@
                    (text-p (link-fns nm fns 0 nil nil nil)) (text (car text-p)) (tsym (car (cdr text-p)))
                    (rels (cdr (cdr text-p)))
                    (all-syms (append (buf/ro-syms rp) tsym)))
-              (res/Ok (make-A64Parts text (buf/ro-bytes rp) (buf/ro-align rp) all-syms rels)))))))))
+              (res/Ok (cons cp (make-A64Parts text (buf/ro-bytes rp) (buf/ro-align rp) all-syms rels))))))))))
 
   ;; Emit and fail-closed section 6.5/6.6 audit a freestanding AArch64 ELF64 relocatable object (`ET_REL`, `.o`).
   (def emit-a64-elf ((p sc/Program)) -> (res/Result str str)
-    (match (emit-a64-parts p)
+    (match (emit-checked-parts p)
       ((res/Err m) (res/Err m))
-      ((res/Ok pt)
-       (match (oe/emit-elf64-reloc (A64Parts-text pt) (A64Parts-rodata pt) (A64Parts-rodata-align pt)
-                                   (A64Parts-syms pt) (A64Parts-rels pt))
+      ((res/Ok r)
+       (match (oe/emit-elf64-reloc (A64Parts-text (cdr r)) (A64Parts-rodata (cdr r)) (A64Parts-rodata-align (cdr r))
+                                   (A64Parts-syms (cdr r)) (A64Parts-rels (cdr r)))
          ((res/Err m) (res/Err m))
          ((res/Ok bs)
-          (let ((errs (au/audit-a64-elf-valid p bs)))
+          (let ((errs (au/audit-a64-elf-valid (car r) bs)))
             (if (null errs) (res/Ok bs) (res/Err (cat "emit_a64: elf audit failed: " (car errs))))))))))
 
   ;; Emit and fail-closed section 6.5/6.6 audit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`, `.o`) for `platform` (`om/PLAT-MACOS`, `om/PLAT-IOS`, or `om/PLAT-IOSSIM`) with explicit packed `minos` version.
   (def emit-a64-macho-minos ((p sc/Program) (platform i64) (minos i64)) -> (res/Result str str)
-    (match (emit-a64-parts p)
+    (match (emit-checked-parts p)
       ((res/Err m) (res/Err m))
-      ((res/Ok pt)
-       (match (om/emit-macho64-reloc-minos platform minos (A64Parts-text pt) (A64Parts-rodata pt)
-                                           (A64Parts-rodata-align pt) (A64Parts-syms pt) (A64Parts-rels pt))
+      ((res/Ok r)
+       (match (om/emit-macho64-reloc-minos platform minos (A64Parts-text (cdr r)) (A64Parts-rodata (cdr r))
+                                           (A64Parts-rodata-align (cdr r)) (A64Parts-syms (cdr r)) (A64Parts-rels (cdr r)))
          ((res/Err m) (res/Err m))
          ((res/Ok bs)
-          (let ((errs (au/audit-a64-macho-valid p platform bs)))
+          (let ((errs (au/audit-a64-macho-valid (car r) platform bs)))
             (if (null errs) (res/Ok bs) (res/Err (cat "emit_a64: macho audit failed: " (car errs))))))))))
 
   ;; Emit and fail-closed section 6.5/6.6 audit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`, `.o`) for `platform` using freestanding defaults (`macOS 11.0`, `iOS 12.0`, `iOS Simulator 12.0`).

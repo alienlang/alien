@@ -4,10 +4,10 @@
 ;;; Pure (`--caps none --strict-types`).
 (module audio_rt.x64_audit_common
   (export
-    abi-suffixes fp-suffixes starts-with-p add-err rd-u32 insert-span check-ro-u32x4
+    abi-suffixes check-exact-18-syms fp-suffixes starts-with-p add-err rd-u32 insert-span check-ro-u32x4
     check-ro-u32x8 check-ro-u64x2 parse-hex8 check-nop-gap ends-with-term-p rev-prepend-insns
     rip-insn-p build-rip-map build-ro-map audit-rip-have-relocs is-gpr-save-p is-gpr-rest-p insns-to-vec
-    build-ret-set find-ret-indices collect-ep-spans hits-open-closed-p writes-gpr-p reads-sp-bp-p
+    build-ret-set find-ret-indices collect-ep-spans audit-no-mid-epilogue-jumps writes-gpr-p reads-sp-bp-p
     audit-all-getters audit-ring-push-order
     ro-slab-spans br-target collect-be-targets role-fix audit-proc-mem-loop entry-roles off-idx
     build-loop-prefs loop-has-progress-p clobbers-eflags-p proc-max-back-edges collect-br-targets audit-div-guard
@@ -60,6 +60,14 @@
           "_channels_in" "_channels_out" "_latency_frames" "_ring_capacity"
           "_init" "_param_set" "_table_set" "_bank_set" "_prefault" "_position"
           "_ring_push_n" "_process" "_process_interleaved"))
+
+  ;; Verify `glbs` equals the exact expected `<pfx><sfx>` names; `tag` and `noun` word the diagnostics.
+  (def check-exact-18-syms ((tag str) (noun str) (glbs (list str)) (pfx str) (sfxs (list str)) (errs (list str))) -> (list str)
+    (if (null sfxs)
+      (if (fx= (len glbs) 18) errs (cons (cat tag "expected exactly 18 " noun " symbols, got " (str (len glbs))) errs))
+      (let ((want (cat pfx (car sfxs))))
+        (check-exact-18-syms tag noun glbs pfx (cdr sfxs)
+                             (if (null (member want glbs)) (cons (cat tag "missing exported ABI symbol: " want) errs) errs)))))
 
   ;; The 5 FP-touching ABI suffixes requiring `xmm6..15` preservation + MXCSR isolation + `vzeroupper`.
   (def fp-suffixes () -> (list str)
@@ -119,8 +127,8 @@
       (let ((d (hex-val (byte s (fx+ pos i)))))
         (if (fx< d 0) -1 (parse-hex8 s pos (fx+ i 1) (fxor (fxshl acc 4) d))))))
 
-  ;; Verify every byte in `text[pos..lim)` is `0x90` (NOP) or `0xCC` (INT3).
-  (def check-nop-gap ((text str) (pos i64) (lim i64)) -> bool (cond ((fx>= pos lim) t)
+  ;; Verify every byte in `text[pos..lim)` is `0x90` (NOP) or `0xCC` (INT3); a gap that leaves `text` fails.
+  (def check-nop-gap ((text str) (pos i64) (lim i64)) -> bool (cond ((fx>= pos lim) t) ((fx> lim (len text)) nil)
           ((or (fx= (byte text pos) 144) (fx= (byte text pos) 204)) (check-nop-gap text (fx+ pos 1) lim))
           (t nil)))
 
@@ -209,9 +217,19 @@
           (bsearch-span-lo spans pc lo mid)))))
 
   ;; True when `pc` falls strictly inside `(lo, hi]` for any monotone span in packed `spans` (O(log m)).
-  (def hits-open-closed-p ((pc i64) (spans i64-vec) (m i64)) -> bool (if (fx<= m 0) nil
+  (def- hits-open-closed-p ((pc i64) (spans i64-vec) (m i64)) -> bool (if (fx<= m 0) nil
       (let ((j (bsearch-span-lo spans pc 0 m)))
         (and (fx>= j 0) (fx<= pc (i64-vec-ref spans (fx+ (fxshl j 1) 1)))))))
+
+  ;; Verify no branch in `insns` lands strictly inside an epilogue span `(ep-start-pc, ret-pc]`, which would skip
+  ;; restores; `msg` starts each diagnostic.
+  (def audit-no-mid-epilogue-jumps ((msg str) (nm str) (insns (list dec/DecInsn)) (ep-spans i64-vec) (m i64)
+                                    (errs (list str))) -> (list str)
+    (if (null insns) errs
+      (let ((tgt (br-target (car insns))))
+        (audit-no-mid-epilogue-jumps msg nm (cdr insns) ep-spans m
+          (if (and (fx>= tgt 0) (hits-open-closed-p tgt ep-spans m))
+            (cons (cat msg nm " at " (str (dec/decinsn-off (car insns)))) errs) errs)))))
 
   ;; True when instruction `i` writes GPR `decinsn-dst`.
   (def writes-gpr-p ((i dec/DecInsn)) -> bool

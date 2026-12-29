@@ -11,7 +11,7 @@
     wasmmemlayout-mailbox-off wasmmemlayout-mailbox-bytes
     wasmmemlayout-table-stages wasmmemlayout-bank-stages wasmmemlayout-bank-l2p
     wasmmemlayout-total-bytes wasmmemlayout-pages
-    wasm-layout-of wasm-layout-violations wasm-region-addr wasm-io-in-addr wasm-io-out-addr
+    wasm-layout-of wasm-layout-violations wasm-layout-errors wasm-region-addr wasm-io-in-addr wasm-io-out-addr
     wasm-table-stage-addr wasm-bank-stage-addr wasm-bank-l2p-addr
     wasm-const-datas)
 
@@ -133,13 +133,17 @@
 
   ;; Validate `wml` against `p`'s layout and wasm32 section 6.2/6.5 limits before emitting bytecode.
   (def wasm-layout-violations ((p sc/Program) (wml WasmMemLayout)) -> (list str)
+    (wasm-layout-errors p wml (wasm-const-datas p wml)))
+
+  ;; `wasm-layout-violations` for a caller that already holds `ds`, the data segments of `p` under `wml`.
+  (def wasm-layout-errors ((p sc/Program) (wml WasmMemLayout) (ds (list we/WasmData))) -> (list str)
     (let* ((l (sc/program-layout p))
            (ca (lay/layout-const-align l)) (sa (lay/layout-slab-align l))
            (cbase (wasmmemlayout-const-base wml)) (cbytes (wasmmemlayout-const-bytes wml))
            (aux-end (wasmmemlayout-aux-end wml)) (sb (wasmmemlayout-slab-base wml))
            (sbytes (wasmmemlayout-slab-bytes wml)) (mb (wasmmemlayout-mailbox-off wml))
            (mbytes (wasmmemlayout-mailbox-bytes wml)) (tot (wasmmemlayout-total-bytes wml))
-           (pgs (wasmmemlayout-pages wml)) (ds (wasm-const-datas p wml)))
+           (pgs (wasmmemlayout-pages wml)))
       (layout-errs
         ((and (_cu/pow2-p ca) (fx>= ca (WASM-GUARD-BYTES)) (fx<= ca (WASM-MAX-ALIGN)))
          "wasm32 const_align must be a power of two in 16 .. 4096")

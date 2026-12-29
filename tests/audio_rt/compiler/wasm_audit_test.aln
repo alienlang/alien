@@ -460,6 +460,15 @@
 ;; True when a freshly emitted module passes the full audit.
 (def- audit-ok ((p sc/Program) (shared bool)) -> bool (null (wa/audit-wasm p shared (must-emit p shared))))
 
+;; Every proper prefix of module `bs` down to `n` bytes is refused.
+(def- prefixes-refused ((p sc/Program) (bs str) (n i64)) -> bool
+  (or (fx< n 0) (and (not (null (wa/audit-wasm p nil (sub bs 0 n)))) (prefixes-refused p bs (fx- n 1)))))
+
+;; The entry point for checked programs still refuses the wrong floating-point profile.
+(def- checked-profile-refused ((pf sc/Program) (bs str)) -> bool
+  (must-ok (sc/check-program pf) (lambda ((cp sc/CheckedProgram)) -> bool
+    (any-has (wa/audit-wasm-valid cp nil bs) "requires the unfused"))))
+
 ;; Run all positive audits, negative controls, and WasmBundle checks.
 (def main () -> i64
   (let* ((gm (must-lower (kw1/w1-gain-mix-graph nil)))
@@ -497,5 +506,7 @@
         (test-neg-memidx-reserved)
         (test-wasm-bundle bq bq-f)
         (test-hostile-o1-stack-and-linear-flow gm (wl/wasm-layout-of gm))
-        (test-wasm-dec-locals-bomb))
+        (test-wasm-dec-locals-bomb)
+        (prefixes-refused dv dv-u (fx- (len dv-u) 1))
+        (checked-profile-refused bq-f dv-u))
       1)))

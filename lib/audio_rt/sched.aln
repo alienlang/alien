@@ -34,7 +34,7 @@
     program-banks program-delays program-step-wires program-out-wires program-resets program-consts
     program-custom-events program-io-in program-io-out program-ring program-event-stage program-stats
     program-sched program-block-bufs
-    program-build program-violations
+    program-build program-violations CheckedProgram checkedprogram-prog check-program
     UnitCls ClsBad ClsGood
     clamp-param validate-bank-f32 classify-unit validate-batch
     BankRt make-bankrt bankrt-active bankrt-fading bankrt-prog bankrt-has-pending
@@ -391,9 +391,17 @@
                            (cons (ir/make-region rn (ir/EF32) b 16 (ir/KState) "_sched") rs)
                            (cons rn ns)))))
 
+  ;; A Program that passed `program-violations`. The constructor stays private to `check-program`, so an entry point that
+  ;; takes one cannot be reached with an unvalidated program.
+  (struct CheckedProgram (prog Program))
+
+  ;; Validate `p`, returning it as checked or its first violation.
+  (def check-program ((p Program)) -> (res/Result CheckedProgram str)
+    (let ((vs (program-violations p))) (if (null vs) (res/Ok (make-checkedprogram p)) (res/Err (car vs)))))
+
   ;; Assemble a complete Program by adding the standard template regions (`_adsp_io_in`, `_adsp_io_out`,
   ;; `_adsp_ring`, `_adsp_ev_stage`, `_adsp_stats`, `_adsp_sched`, and any block buffers) to `k`'s user regions
-  ;; and computing the slab layout. Does not run validation; call `program-violations`.
+  ;; and computing the slab layout. Does not run validation; call `program-violations` or `check-program`.
   (def program-build ((k ir/Kernel) (latency i64) (params (list ParamSpec)) (tables (list TableSpec))
                       (banks (list BankSpec)) (delays (list DelaySpec)) (step-wires (list (list Wire)))
                       (out-wires (list Wire)) (resets (list ResetInit)) (consts (list ConstInit))
