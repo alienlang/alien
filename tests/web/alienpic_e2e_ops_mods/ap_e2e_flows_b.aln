@@ -1,0 +1,167 @@
+;;; tests/web/alienpic_e2e_ops_mods/ap_e2e_flows_b.aln -- Flows 28..62 (DB, sync, full saves, hardening).
+
+(module alienpic_e2e_ops_mods.ap_e2e_flows_b
+  (export flows-part-b)
+
+  (import web_bridge :as b)
+  (import alienpic_e2e_ops_mods.ap_e2e_common :only (flush-steps snap-out find-node-by-bind step-tap-btn step-enq step-fire-timers step-nav-pop typed-comment aql-body))
+  (import alienpic_e2e_ops_mods.ap_e2e_ui_state :only (step-viewport-kbd step-transitions))
+  (import alienpic_e2e_ops_mods.ap_e2e_persistence :only (step-offline-store step-db-cold-restart))
+  (import alienpic_e2e_ops_mods.ap_e2e_db_fakes :only (step-db-hardening-fakes))
+  (import alienpic_e2e_ops_mods.ap_e2e_db_real :only (step-db-hardening-real))
+
+  ;; Helper: db_state step sequence.
+  (def- step-db-state () -> (list any)
+    (list
+      (b/s-call "_st" (list "dbSess" "state") nil)
+      (b/s-call "_wh" (list "dbSess" "walHex") nil)
+      (b/s-call "_wl" (list "dbLS" "storage" "getItem") (list "alienpic:adml:v1"))
+      (b/s-outs (list (cons "ok" (b/jt)) (cons "st" (b/r "_st")) (cons "walHex" (b/r "_wh")) (cons "walLs" (b/jor (list (b/r "_wl") "")))))))
+
+  ;; One turn of the real page with a Refresh and two taps on the like button of the photo that it syncs. Every event that
+  ;; the database view sends to the page is kept in _same: the like of the Refresh is older than both taps and must not come.
+  (def- step-same-photo () -> (list any)
+    (let ((tap (lambda ((ent str) (hid i64))
+                 (b/s-call0 (list "host" "enqueue")
+                   (list (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list ent 0))) (cons "handler" hid) (cons "arg3" (b/r "_ep")))))))))
+      (append
+        (step-fire-timers) ; ends the second refresh, so the next one syncs photo 2
+        (step-enq 6 4 11 -1 -1 4 11 0 6 0 0 "Kepler" 15 "meta")
+        (step-tap-btn "Top #2" -1 -1 nil 0 "meta")
+        (find-node-by-bind "_rfr" 2 2 -1 -1 -1)
+        (find-node-by-bind "_lik" 2 100002 -1 -1 -1)
+        (list
+          (b/s-let "_same" (b/jvec))
+          (b/s-let "_enq" (b/jbind (list "host" "enqueue")))
+          (b/s-call "_ep" (list "host" "epoch") nil)
+          (b/s-call "_st0" (list "dbSess" "state") nil)
+          (b/s-set "host" "enqueue"
+            (b/jfn (list "e")
+              (list (b/s-if (b/jeq (b/rp (list "e" "kind")) 18)
+                      (list (b/s-push "_same" (b/jlist (list (b/rp (list "e" "arg0")) (b/rp (list "e" "arg1"))
+                                                             (b/rp (list "e" "arg2")) (b/rp (list "e" "str")))))))
+                    (b/s-call0 "_enq" (list (b/r "e"))))
+              (b/jundef)))
+          (b/s-sync (list (tap "_rfr" 2) (tap "_lik" 100002) (tap "_lik" 100002))))
+        (flush-steps 0)
+        (list (b/s-del "host" "enqueue") (b/s-call "_st1" (list "dbSess" "state") nil))
+        (snap-out (b/rp (list "env" "mount")) "full"
+          (list (cons "same" (b/r "_same")) (cons "sameWas" (b/r "_st0")) (cons "sameSt" (b/r "_st1"))
+                (cons "sameLike" (b/jor (list (b/ropt (list "_lik" 1 "el" "textContent")) "")))))
+        (step-nav-pop "meta"))))
+
+  ;; Swipe photos 0 to 63 to save them, which fills the list of the page. Then swipe each one off, compare its card with
+  ;; the store, and swipe it back. The page doesn't get the answers of the store here: they would hide a photo it kept.
+  (def- step-full-saves () -> (list any)
+    (let* ((find (append
+                   (list (b/s-set (list "_feed" 1 "el") "scrollTop" (b/jmul (b/r "_p") 390))
+                         (b/s-call0 (list "_feed" 1 "el" "dispatchEvent") (list (b/jmap (list (cons "type" "scroll"))))))
+                   (flush-steps 0)
+                   (find-node-by-bind "_row" 11 (b/jadd 500000 (b/r "_p")) -1 -1 -1)))
+           (swipe (append
+                    (list (b/s-call "_ep" (list "host" "epoch") nil)
+                          (b/s-call0 (list "host" "enqueue")
+                            (list (b/jmap (list (cons "kind" 11) (cons "target" (b/rp (list "_row" 0)))
+                                                (cons "handler" (b/jadd 500000 (b/r "_p"))) (cons "arg0" -1200) (cons "arg1" 1)
+                                                (cons "arg2" 0) (cons "arg3" (b/r "_ep")) (cons "arg4" 120))))))
+                    (flush-steps 0)))
+           (card (b/s-call "_txt" (list "_row" 1 "el" "collectText") nil))
+           ;; The card shows "* #12" for a saved photo 12, and "#12" for another one.
+           (want (lambda ((saved any))
+                   (list card
+                         (b/s-call "_sv" (list "dbSess" "state") nil)
+                         (b/s-let "_got" (b/jlist (list (b/jinc (b/r "_txt") "* #") (b/jinc (b/rp (list "_sv" "saved")) (b/r "_p")))))
+                         (b/s-if (b/jne (b/jstr (b/r "_got")) (b/jstr (b/jlist (list saved saved))))
+                           (list (b/s-push "_stuck" (b/jlist (list (b/r "_p") saved (b/r "_got"))))))))))
+      (append
+        (find-node-by-bind "_feed" 12 2 -1 -1 -1)
+        (list
+          (b/s-let "_enq" (b/jbind (list "host" "enqueue")))
+          (b/s-set "host" "enqueue"
+            (b/jfn (list "e") (list (b/s-if (b/jne (b/rp (list "e" "kind")) 18) (list (b/s-call0 "_enq" (list (b/r "e"))))))
+              (b/jundef)))
+          (b/s-let "_stuck" (b/jvec))
+          ;; Earlier flows saved some, and photo 1 before the store was there.
+          (b/s-for "_p" 0 64
+            (append find (list card (b/s-if (b/jinc (b/r "_txt") "* #") swipe)) swipe (want (b/jt))))
+          (b/s-call "_full" (list "dbSess" "state") nil)
+          (b/s-for "_p" 0 64 (append find swipe (want (b/jf)) swipe (want (b/jt))))
+          (b/s-call "_again" (list "dbSess" "state") nil)
+          (b/s-del "host" "enqueue")))))
+
+  ;; Build Flows 28..62 (viewport/kbd through AlienDB + destroy + bridge hardening).
+  (def flows-part-b ((assets-rel str)) -> (list any)
+    (list
+      ;; 28..33: viewport_kbd, transitions, offline_store, snap, LTR, RTL
+      (step-viewport-kbd)
+      (step-transitions)
+      (step-offline-store)
+      (snap-out (b/rp (list "env" "mount")) "full" nil)
+      (step-tap-btn "LTR" 10 -1 nil 0 "full")
+      (step-tap-btn "RTL" 10 -1 nil 0 "full")
+      ;; 34: db_attach
+      (append
+        (list (b/s-call "dbSess" (list "dbm" "attachAlienPicDb")
+                        (list (b/jmap (list (cons "host" (b/r "host")) (cons "wasmBytes" (b/r "dbBytes")) (cons "storage" (b/rp (list "dbLS" "storage"))))))))
+        (flush-steps 0)
+        (list (b/s-wasm-val "_dv" (b/r "dbBytes"))
+              (b/s-call "_st" (list "dbSess" "state") nil)
+              (b/s-call "_p5" (list "dbSess" "photos") (list 0 5))
+              (b/s-outs (list (cons "ok" (b/jt)) (cons "dbValid" (b/r "_dv")) (cons "st" (b/r "_st")) (cons "p5" (b/jlen (b/r "_p5")))))))
+      ;; 35..44: like -> db_state -> cold restart -> All -> db_state -> swipes -> sheet
+      (step-enq -1 2 0 100000 200000 2 -1 0 0 0 0 nil 15 "full")
+      (step-db-state)
+      (step-db-cold-restart assets-rel)
+      (step-tap-btn "All" 3 -1 nil 0 "full")
+      (step-db-state)
+      (step-enq -1 11 0 500000 600000 11 -1 -1200 1 0 120 nil 15 "full")
+      (step-db-state)
+      (step-enq -1 11 0 500000 600000 11 -1 1200 2 0 120 nil 15 "meta")
+      (step-db-state)
+      (step-enq -1 2 0 600000 700000 2 -1 0 0 0 0 nil 0 "full")
+      ;; 45..54: sheet comment -> db_state -> Post -> db_state -> dismiss -> BM25 -> Clear -> db_state -> Refresh -> db_state
+      (step-enq 6 4 28 -1 -1 4 28 0 2 0 0 (typed-comment) 0 "meta")
+      (step-db-state)
+      (step-tap-btn "Post" 29 -1 nil 15 "full")
+      (step-db-state)
+      (step-enq -1 11 20 -1 -1 11 20 0 4 1200 120 nil 0 "full")
+      (step-enq 6 4 11 -1 -1 4 11 0 2 0 0 "Sheet comment" 15 "full")
+      (step-tap-btn "Clear" 12 -1 nil 0 "full")
+      (step-db-state)
+      (step-tap-btn "Refresh" 2 -1 nil 15 "full")
+      (step-db-state)
+      ;; 55: db_open_fresh
+      (list (b/s-call "_dbf" (list "dbm" "instantiateAlienPicDb") (list (b/r "dbBytes")))
+            (b/s-call "_wh" (list "dbSess" "walHex") nil)
+            (b/s-call "_st" (list "_dbf" "open") (list (b/r "_wh")))
+            (b/s-outs (list (cons "ok" (b/jt)) (cons "st" (b/r "_st")))))
+      ;; 56..58: BM25 Kepler -> Top # -> nav_pop
+      (step-enq 6 4 11 -1 -1 4 11 0 4 0 0 "Kepler" 15 "full")
+      (step-tap-btn "Top #" -1 -1 nil 0 "full")
+      (step-nav-pop "meta")
+      ;; 59: a Refresh and two taps on one photo in one turn, db_apply_and_search, and a refused comment
+      (append
+        (step-same-photo)
+        (list (b/s-call "_bef" (list "dbSess" "state") nil)
+              (b/s-call "_ar" (list "dbSess" "applyFlatJson") (list (aql-body "\"sync_remote:like:0:0:1700000000001:2\"")))
+              (b/s-call "_aft" (list "dbSess" "state") nil)
+              (b/s-call "_k1" (list "dbSess" "search") (list "Kepler" 12))
+              (b/s-call "_k2" (list "dbSess" "search") (list "kepler" 12))
+              (b/s-call "_emp" (list "dbSess" "search") (list "" 12)))
+        (flush-steps 0)
+        (list (b/s-call "_bad" (list "dbSess" "applyFlatJson") (list (cat (aql-body "\"comment:10000:\"") "\n" (typed-comment)))))
+        (flush-steps 0)
+        (snap-out (b/rp (list "env" "mount")) "full"
+          (list (cons "before" (b/r "_bef")) (cons "ar" (b/r "_ar")) (cons "bad" (b/r "_bad"))
+                (cons "after" (b/r "_aft")) (cons "k1" (b/r "_k1")) (cons "k2" (b/r "_k2")) (cons "empty" (b/r "_emp")))))
+      ;; 60: a full list of saves, then destroy
+      (append
+        (step-full-saves)
+        (list (b/s-let "_f" (b/jlen (b/r "faults")))
+              (b/s-call0 (list "host" "destroy") nil)
+              (b/s-outs (list (cons "ok" (b/jt)) (cons "faults" (b/r "_f")) (cons "stuck" (b/r "_stuck"))
+                              (cons "full" (b/jlen (b/rp (list "_full" "saved")))) (cons "again" (b/jlen (b/rp (list "_again" "saved"))))))))
+      ;; 61..62: alienpic_db.wasm bridge hardening (fake faulty cores, then real routing)
+      (step-db-hardening-fakes)
+      (step-db-hardening-real)))
+)

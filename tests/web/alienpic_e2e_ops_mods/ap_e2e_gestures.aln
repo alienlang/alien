@@ -1,0 +1,71 @@
+;;; tests/web/alienpic_e2e_ops_mods/ap_e2e_gestures.aln -- Photo touch/WC and lightbox gesture steps.
+
+(module alienpic_e2e_ops_mods.ap_e2e_gestures
+  (export step-touch-photo-wc step-lightbox)
+
+  (import web_bridge :as b)
+  (import alienpic_e2e_ops_mods.ap_e2e_common :only (flush-steps snap-out find-node-by-el find-node-by-bind img-tf-steps))
+
+  ;; Step sequence for touch_photo_and_wc.
+  (def step-touch-photo-wc () -> (list any)
+    (append
+      (find-node-by-bind "_pe" 2 400001 -1 -1 -1)
+      (list
+        (b/s-call0 (list "_pe" 1 "el" "dispatchEvent") (list (b/jmap (list (cons "type" "pointerdown") (cons "pointerType" "touch") (cons "pointerId" 7) (cons "isPrimary" (b/jt)) (cons "isTrusted" (b/jt)) (cons "eventPhase" 2) (cons "clientX" 180) (cons "clientY" 320)))))
+        (b/s-call0 (list "_pe" 1 "el" "dispatchEvent") (list (b/jmap (list (cons "type" "pointerup") (cons "pointerType" "touch") (cons "pointerId" 7) (cons "isPrimary" (b/jt)) (cons "isTrusted" (b/jt)) (cons "eventPhase" 2) (cons "clientX" 182) (cons "clientY" 321))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_st1" (b/jlen (b/rp (list "host" "rec" "committed" "stack"))))
+        (b/s-call0 (list "_pe" 1 "el" "dispatchEvent") (list (b/jmap (list (cons "type" "click") (cons "isTrusted" (b/jt)) (cons "eventPhase" 2) (cons "clientX" 182) (cons "clientY" 321))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_st2" (b/jlen (b/rp (list "host" "rec" "committed" "stack"))))
+        (b/s-mk "_wl" "walk" (b/jmap (list (cons "root" (b/rp (list "env" "mount"))))))
+        (b/s-let "_wc" (b/jfind (b/r "_wl") "e" (b/jeq (b/rp (list "e" "className")) "ap-wc")))
+        (b/s-mk "_ww" "walk" (b/jmap (list (cons "root" (b/r "_wc")))))
+        (b/s-let "heldSaveBtn" (b/jor (list (b/jfind (b/r "_ww") "e" (b/jeq (b/rp (list "e" "tagName")) "BUTTON")) (b/jn)))))
+      (snap-out (b/rp (list "env" "mount")) "full"
+        (list (cons "st1" (b/r "_st1")) (cons "st2" (b/r "_st2"))
+              (cons "wcText" (b/jor (list (b/ropt (list "_wc" "textContent")) "")))
+              (cons "beforeSave" (b/jor (list (b/ropt (list "heldSaveBtn" "textContent")) "")))))))
+
+  ;; Step sequence for lightbox_flow (double-tap zoom 2.5x, pan, verify frame, reset 1.0x).
+  (def step-lightbox () -> (list any)
+    (append
+      (find-node-by-bind "_lb" 15 24 -1 -1 -1)
+      (list (b/s-call "_ep" (list "host" "epoch") nil)
+            (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 17) (cons "target" (b/rp (list "_lb" 0))) (cons "handler" 26) (cons "arg0" 1600) (cons "arg2" 960) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (img-tf-steps "_zTf" (b/rp (list "_lb" 1 "el")))
+      (list
+        (b/s-mk "_wl1" "walk" (b/jmap (list (cons "root" (b/rp (list "env" "mount"))))))
+        (b/s-let "_r25" (b/sbool (b/jfind (b/r "_wl1") "e" (b/jand (list (b/jeq (b/rp (list "e" "tagName")) "BUTTON") (b/jinc (b/rp (list "e" "textContent")) "Reset 2.5x"))))))
+        (b/s-call "_ep" (list "host" "epoch") nil)
+        (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 16) (cons "target" (b/rp (list "_lb" 0))) (cons "handler" 25) (cons "arg0" 0) (cons "arg1" 0) (cons "arg2" 0) (cons "arg3" (b/r "_ep")) (cons "arg4" 0))))))
+      (flush-steps 0)
+      (list (b/s-call "_ep" (list "host" "epoch") nil)
+            (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 16) (cons "target" (b/rp (list "_lb" 0))) (cons "handler" 25) (cons "arg0" -320) (cons "arg1" 0) (cons "arg2" -160) (cons "arg3" (b/r "_ep")) (cons "arg4" 1))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_ents" (b/jmap-arr (b/jentries (b/rp (list "host" "rec" "els"))) "p" (b/jlist (list (b/rp (list "p" 0)) (b/jspread (list (b/rp (list "p" 1)) (b/jmap (list (cons "node" (b/jn))))))))))
+        (b/s-each "e" (b/r "_ents") (list (b/s-call "nd" (list "host" "rec" "committed" "nodes" "get") (list (b/rp (list "e" 0)))) (b/s-set (list "e" 1) "node" (b/r "nd"))))
+        (b/s-let "_pan" (b/jfind (b/r "_ents") "x" (b/jand (list (b/jeq (b/ropt (list "x" 1 "node" "kind")) 7) (b/jeq (b/ropt (list "x" 1 "node" "p" "24")) -320) (b/jeq (b/ropt (list "x" 1 "node" "p" "25")) -160)))))
+        (b/s-mk "_wl2" "walk" (b/jmap (list (cons "root" (b/rp (list "env" "mount"))))))
+        (b/s-let "_rb" (b/jfind (b/r "_wl2") "e" (b/jand (list (b/jeq (b/rp (list "e" "tagName")) "BUTTON") (b/jinc (b/rp (list "e" "textContent")) "Reset 2.5x")))))
+        (find-node-by-el "_re" (b/r "_rb"))
+        (b/s-call "_ep" (list "host" "epoch") nil)
+        (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list "_re" 0))) (cons "handler" 27) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list
+        (b/s-mk "_wl3" "walk" (b/jmap (list (cons "root" (b/rp (list "env" "mount"))))))
+        (b/s-let "_r10" (b/sbool (b/jfind (b/r "_wl3") "e" (b/jand (list (b/jeq (b/rp (list "e" "tagName")) "BUTTON") (b/jinc (b/rp (list "e" "textContent")) "Reset 1.0x"))))))
+        (b/s-outs (list
+          (cons "ok" (b/jt)) (cons "lbFound" (b/sbool (b/r "_lb"))) (cons "hasReset25" (b/r "_r25")) (cons "zTf" (b/r "_zTf"))
+          (cons "panFound" (b/sbool (b/r "_pan")))
+          (cons "domW" (b/jpf (b/ropt (list "_pan" 1 "el" "style" "width"))))
+          (cons "domH" (b/jpf (b/ropt (list "_pan" 1 "el" "style" "height"))))
+          (cons "f2" (b/jor (list (b/ropt (list "_pan" 1 "node" "f" 2)) 0)))
+          (cons "f3" (b/jor (list (b/ropt (list "_pan" 1 "node" "f" 3)) 0)))
+          (cons "fit" (b/jor (list (b/ropt (list "_pan" 1 "el" "style" "objectFit")) "")))
+          (cons "hasReset10" (b/r "_r10")))))))
+)
