@@ -672,9 +672,9 @@
          (s17 (q-neg s16 dir fmt "a declined record whose tier claims 1" (q-setf o "noop_alloc" 1 1) od dd want tw mf)))
     s17))
 
-;; COFF `.drectve` helpers for the trailing-section negatives: a foreign section inserted after `.drectve`
-;; (with every raw, relocation, line-number and symbol-table offset shifted by 40 so only the trailing rule
-;; fails), and the swapped `.drectve`/`.alienlf` order (full 40-byte headers exchanged, section symbols and
+;; COFF `.drectve` helpers for the trailing-section negatives: a foreign section inserted at the end (after
+;; `.alienlf`, so `.alienlf` is no longer last) (with every raw, relocation, line-number and symbol-table offset shifted by 40 so only the trailing rule
+;; fails), and the swapped `.drectve`/`.alienlf` order so `.alienlf` comes before `.drectve` (full 40-byte headers exchanged, section symbols and
 ;; their auxiliary Number fields following so only the trailing rule fails).
 (def- q-coff-fixup-foreign (b secs i base ins)
   (if (fx>= i (len secs))
@@ -707,9 +707,11 @@
          (base (fx+ 20 opt))
          (h (fx+ base (fx* 40 mi)))
          (hd (fx+ base (fx* 40 di)))
-         (hb (sub b h (fx+ h 40)))
-         (db (sub b hd (fx+ hd 40)))
-         (swapped (bytes-concat (list (sub b 0 h) db hb (sub b (fx+ hd 40) (len b)))))
+         (lo (if (fx< h hd) h hd))
+         (hi (if (fx< h hd) hd h))
+         (blo (sub b lo (fx+ lo 40)))
+         (bhi (sub b hi (fx+ hi 40)))
+         (swapped (bytes-concat (list (sub b 0 lo) bhi (sub b (fx+ lo 40) hi) blo (sub b (fx+ hi 40) (len b)))))
          (symoff (vec-ref (q-o-extra o) 1))
          (ym (q-sym-named (q-o-syms o) ".alienlf"))
          (yd (q-sym-named (q-o-syms o) ".drectve"))
@@ -761,8 +763,8 @@
                      (q-patch (q-patch b (fx+ hd 24) (vec-ref th 4) 4) (fx+ hd 32) 1 2) od dd want tw mf))
               (s11 (q-neg s10 dir fmt "an empty .drectve section" (q-patch (q-patch b (fx+ hd 16) 0 4) (fx+ yqd 18) 0 4) od dd want tw mf))
               (s12 (q-neg s11 dir fmt "a symbol placed in .drectve" (q-patch b (fx+ yqd 14) 32 2) od dd want tw mf))
-              (s13 (q-neg s12 dir fmt "a foreign section after .drectve" (q-coff-foreign-bytes o b) od dd want tw mf))
-              (s14 (q-neg s13 dir fmt ".alienlf and .drectve in the wrong order" (q-coff-swap-order-bytes o b) od dd want tw mf)))
+              (s13 (q-neg s12 dir fmt "a foreign section after .alienlf (so .alienlf is not last)" (q-coff-foreign-bytes o b) od dd want tw mf))
+              (s14 (q-neg s13 dir fmt ".alienlf before .drectve (wrong order)" (q-coff-swap-order-bytes o b) od dd want tw mf)))
          (q-neg s14 dir fmt "an unterminated payload string table" (q-patch b last 65 1) od dd want tw mf)))
       (t
        (let* ((secs (vec-ref (q-o-extra o) 1)) (li (q-sec-idx secs "__ALIEN,__leaf" 0))
@@ -1926,8 +1928,8 @@
 (def- q-rebind-sym (b o gi k)
   (let ((p (fx+ (fx+ (vec-ref (q-o-extra o) 5) (fx* 8 gi)) 4))) (q-patch b p (fxor (fxand (q-u b p 4) 4278190080) k) 4)))
 
-;; COFF `-g` section-number / SECREL positive (Test #12): on the Win64 `-O2 -g --lib` kernels object `.alienlf` is the second-last
-;; section (15 of 16) before `.drectve` (16), sections 7..14 are `.debug_abbrev`..`.debug_str` in the writer's order with section symbols 12..26,
+;; COFF `-g` section-number / SECREL positive (Test #12): on the Win64 `-O2 -g --lib` kernels object `.alienlf` is the last
+;; section (16 of 16) after `.drectve` (15), sections 7..14 are `.debug_abbrev`..`.debug_str` in the writer's order with section symbols 12..26,
 ;; every SECREL names the section symbol of an intended target (`.debug_info`: the CU abbrev offset names `.debug_abbrev`,
 ;; the rest `.debug_line` / `.debug_str` / `.debug_ranges` / `.debug_loc`; `.debug_aranges` names `.debug_info`;
 ;; `.debug_frame` names `.debug_frame`), every ADDR64 names `.text` (symbol 0), and llvm-dwarfdump --verify is clean.
@@ -1937,8 +1939,8 @@
       (q-chk st "self-test coff -g: the Win64 -O2 -g kernels object builds" nil)
       (let* ((secs (vec-ref (q-o-extra o) 0)) (ys (q-o-syms o))
              (dw '(".debug_abbrev" ".debug_info" ".debug_line" ".debug_ranges" ".debug_aranges" ".debug_frame" ".debug_loc" ".debug_str"))
-             (s1 (q-chk st "self-test coff -g: .alienlf is second-last (15/16) before .drectve and sections 7..14 are .debug_abbrev .. .debug_str in order"
-                   (and (fx= (len secs) 16) (equal (vec-ref (nth 14 secs) 0) ".alienlf") (equal (vec-ref (nth 15 secs) 0) ".drectve") (equal (q-coff-names o (q-drop secs 6) 8) dw))))
+             (s1 (q-chk st "self-test coff -g: .alienlf is last (16/16) after .drectve (15) and sections 7..14 are .debug_abbrev .. .debug_str in order"
+                   (and (fx= (len secs) 16) (equal (vec-ref (nth 14 secs) 0) ".drectve") (equal (vec-ref (nth 15 secs) 0) ".alienlf") (equal (q-coff-names o (q-drop secs 6) 8) dw))))
              (s2 (q-chk s1 "self-test coff -g: the DWARF section symbols are symbol indices 12..26 and symbol 0 is .text"
                    (and (q-coff-secsyms-ok ys dw 7 12) (equal (q-s-name (q-sym-by-idx ys 0)) ".text"))))
              (b (q-o-bytes o)) (dv (q-dwarf-verify dd p))

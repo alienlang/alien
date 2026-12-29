@@ -1666,32 +1666,77 @@
 
 ;; Raw 40-byte COFF section header named want, as (index vsize vaddr rawsz rawptr relptr lineptr nrel nline chars),
 ;; or nil when no such section exists. This reads the bytes directly rather than trusting a parser's decoding.
-(def w4-coff-sec-loop ((b str) (want str) (i i64) (n i64)) -> any
+(def w4-coff-sec-loop ((b str) (want str) (i i64) (n i64) (strtab i64)) -> any
   (if (fx>= i n)
     nil
     (let ((o (fx+ 20 (fx* i 40))))
-      (if (and (equal (sub b o (fx+ o (len want))) want)
-               (or (fx= (len want) 8) (fx= (byte b (fx+ o (len want))) 0)))
+      (if (equal (w4-coff-sec-name b o strtab) want)
         (list i (rd-u32 b (fx+ o 8)) (rd-u32 b (fx+ o 12)) (rd-u32 b (fx+ o 16)) (rd-u32 b (fx+ o 20))
               (rd-u32 b (fx+ o 24)) (rd-u32 b (fx+ o 28)) (rd-u16 b (fx+ o 32)) (rd-u16 b (fx+ o 34))
               (rd-u32 b (fx+ o 36)))
-        (w4-coff-sec-loop b want (fx+ i 1) n)))))
+        (w4-coff-sec-loop b want (fx+ i 1) n strtab)))))
+
+;; The resolved name of the COFF section header at offset o (resolving `/<offset>` via the string table at strtab).
+(def w4-coff-sec-name ((b str) (o i64) (strtab i64)) -> str
+  (let ((raw (sub b o (fx+ o 8))))
+    (if (and (fx> (len raw) 1) (fx= (byte raw 0) 47))
+      (let ((off (w4-coff-parse-offset raw 1 0)))
+        (if (and (fx> strtab 0) (fx>= off 4) (fx< (fx+ strtab off) (len b)))
+          (w4-coff-cstr b (fx+ strtab off))
+          (w4-coff-cstr raw 0)))
+      (w4-coff-cstr raw 0))))
+
+;; Parse the decimal offset after `/` in a COFF long-name reference, or -1 on failure.
+(def w4-coff-parse-offset ((raw str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len raw))
+    acc
+    (let ((c (byte raw i)))
+      (cond
+        ((fx= c 0) acc)
+        ((and (fx>= c 48) (fx<= c 57)) (w4-coff-parse-offset raw (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))))
+        (t -1)))))
+
+;; NUL-terminated string of b at off (stopping at the end).
+(def w4-coff-cstr ((b str) (off i64)) -> str
+  (w4-coff-cstr-loop b off off))
+
+(def w4-coff-cstr-loop ((b str) (start i64) (i i64)) -> str
+  (if (or (fx>= i (len b)) (fx= (byte b i) 0))
+    (sub b start i)
+    (w4-coff-cstr-loop b start (fx+ i 1))))
 
 ;; Raw COFF section header named want in object bytes b, or nil.
 (def w4-coff-sec ((b str) (want str)) -> any
-  (if (fx< (len b) 20) nil (w4-coff-sec-loop b want 0 (rd-u16 b 2))))
+  (if (fx< (len b) 20) nil
+    (let* ((symoff (rd-u32 b 8))
+           (strtab (if (fx> symoff 0) (fx+ symoff (fx* (rd-u32 b 12) 18)) 0)))
+      (w4-coff-sec-loop b want 0 (rd-u16 b 2) strtab))))
 
 ;; True when every byte of s is printable ASCII, so a linker directive holds no NUL or control byte.
 (def w4-printable-p ((s str) (i i64)) -> bool
   (or (fx>= i (len s))
       (and (fx>= (byte s i) 32) (fx<= (byte s i) 126) (w4-printable-p s (fx+ i 1)))))
 
-;; True when object bytes b end with a well-formed .drectve holding exactly want: no virtual size or address,
+;; True when every one of the eight DWARF sections of b is absent or sits below section index di.
+(def w4-dwf-below-p ((b str) (di i64) (names (list str))) -> bool
+  (if (null names) t
+    (let ((sec (w4-coff-sec b (car names))))
+      (and (or (null sec) (fx< (nth 0 sec) di))
+           (w4-dwf-below-p b di (cdr names))))))
+
+;; True when object bytes b hold a well-formed .drectve holding exactly want: no virtual size or address,
 ;; no relocations or line numbers, and IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_ALIGN_1BYTES.
+;; The directives sit after every DWARF section and before `.alienlf`, which is the last section when present,
+;; and are themselves last when no leaf metadata exists.
 (def w4-drectve-ok-p ((b str) (want str)) -> bool
   (let ((sec (w4-coff-sec b ".drectve")))
     (and (pairp sec)
-         (fx= (nth 0 sec) (fx- (rd-u16 b 2) 1))
+         (w4-dwf-below-p b (nth 0 sec)
+           (list ".debug_abbrev" ".debug_info" ".debug_line" ".debug_ranges" ".debug_aranges" ".debug_frame" ".debug_loc" ".debug_str"))
+         (let ((lf (w4-coff-sec b ".alienlf")) (n (rd-u16 b 2)))
+           (if (pairp lf)
+             (and (fx= (nth 0 lf) (fx- n 1)) (fx= (nth 0 sec) (fx- n 2)))
+             (fx= (nth 0 sec) (fx- n 1))))
          (fx= (nth 1 sec) 0) (fx= (nth 2 sec) 0)
          (fx= (nth 3 sec) (len want)) (fx> (nth 4 sec) 0)
          (fx<= (fx+ (nth 4 sec) (nth 3 sec)) (len b))
@@ -1699,6 +1744,17 @@
          (fx= (nth 9 sec) 1051136)
          (w4-printable-p want 0)
          (equal (sub b (nth 4 sec) (fx+ (nth 4 sec) (nth 3 sec))) want))))
+
+;; Swap the 40-byte section headers of sections i and j in object bytes b. Used to construct
+;; negative-test objects where sections are in the wrong order while every other field is consistent.
+(def w4-swap-sec-hdrs ((b str) (i i64) (j i64)) -> str
+  (let* ((lo (if (fx< i j) i j))
+         (hi (if (fx< i j) j i))
+         (oi (fx+ 20 (fx* lo 40)))
+         (oj (fx+ 20 (fx* hi 40)))
+         (hlo (sub b oi (fx+ oi 40)))
+         (hhi (sub b oj (fx+ oj 40))))
+    (bytes-concat (list (sub b 0 oi) hhi (sub b (fx+ oi 40) oj) hlo (sub b (fx+ oj 40) (len b))))))
 
 ;; Names of the defined external symbols among COFF symbols syms from index i on, in symbol table order.
 (def w4-coff-exts-loop (syms (i i64) (acc (list str))) -> (list str)
@@ -1830,12 +1886,19 @@
          (s3 (tally3-check s2 "win64 DLL exports: the directives name exactly the defined externals, so no rt_ local can leak"
                (and (equal (w4-coff-exts b1) (w4-dll-names)) (equal (w4-coff-exts b2) (w4-dll-names))
                     (has-substr-p b2 "rt_lib_init") (has-substr-p b2 "rt_gc_run"))))
-         (s4 (tally3-check s3 "win64 DLL exports: -g keeps its eight DWARF sections and puts .drectve after .alienlf"
+         (s4 (tally3-check s3 "win64 DLL exports: -g keeps its eight DWARF sections and puts .drectve after them and .alienlf last"
                (and (fx= (rd-u16 bg 2) 16) (w4-drectve-ok-p bg (w4-dll-directive))
                     (pairp (w4-coff-sec bg ".alienlf"))
-                    (fx= (nth 0 (w4-coff-sec bg ".alienlf")) 14)
+                    (fx= (nth 0 (w4-coff-sec bg ".alienlf")) 15)
                     (has-substr-p bg ".debug_info") (has-substr-p bg ".debug_line"))))
-         (s5 (tally3-check s4 "win64 DLL exports: --otel also exports alien_otel_after_fork"
+         (s4neg (tally3-check s4 "win64 DLL exports: .drectve swapped before .debug_str is refused (long-name .debug_* resolution)"
+               (let ((dr (w4-coff-sec bg ".drectve")) (db (w4-coff-sec bg ".debug_str")))
+                 (and (pairp dr) (pairp db)
+                      (let ((swapped (w4-swap-sec-hdrs bg (nth 0 db) (nth 0 dr))))
+                        (and (pairp (w4-coff-sec bg ".text")) (pairp (w4-coff-sec bg ".pdata")) (fx= (len swapped) (len bg))
+                             (not (w4-dwf-below-p swapped (nth 0 (w4-coff-sec swapped ".drectve")) (list ".debug_str")))
+                             (not (w4-drectve-ok-p swapped (w4-dll-directive)))))))))
+         (s5 (tally3-check s4neg "win64 DLL exports: --otel also exports alien_otel_after_fork"
                (w4-drectve-ok-p bo (cat " -export:\"d_alien_otel_after_fork\"" (w4-dll-directive)))))
          (s6 (tally3-check s5 "win64 DLL exports: the zero-GC pure-leaf library carries the same six lifecycle exports"
                (w4-drectve-ok-p bp
