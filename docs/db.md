@@ -631,8 +631,11 @@ no safe way yet.
   majority has acknowledged, if a second failure follows: the server has forgotten the write, and when all others that have
   it are down, the rest of the group can be promoted without it. `kill -9` alone doesn't make a server forget a write; the
   other problems of this list remain. Mode `0` waits for `fdatasync` before it confirms. A database that ran in mode `1`
-  isn't made durable by opening it in mode `0`. This was found by reading the code and with a run in Lean, not yet with
-  live processes.
+  isn't made durable by opening it in mode `0`. `strace` shows the order of the calls on live processes. The loss itself was
+  found by reading the code and with a run in Lean, not yet with a power failure.
+- **Directory of another cluster:** a replica can't tell which cluster its directory belongs to. If a directory of another
+  cluster with the same group number is started in the place of a replica, it counts as a follower. After a failover the
+  acknowledged writes of the group were gone, and writes of the other cluster were there.
 - **Change streams:** a stream can skip acknowledged writes without an error, if it was opened while the primary had
   no majority or while an old primary was running. `ds/dist-stream-resume` takes the same start for a shard without a
   saved position. After an old primary has taken over, a stream doesn't report that earlier events no longer hold.
@@ -647,6 +650,8 @@ no safe way yet.
   - Then ask the primary of every shard with `da/dist-alnr-health`. No answer means "unknown", not "doesn't own it". If
     both, none or an unknown shard owns the range, keep the clients stopped, copy the directories and don't repeat the
     move. There is no tool that repairs this yet.
+- **Wrong port in a session:** `da/dist-alnr-session` doesn't notice that a port belongs to another cluster. If the range
+  fits, that cluster takes the reads and writes and acknowledges them.
 - **Stale reads in transactions:** `PREPARE` and `COMMIT_LA` compare the version of a key. A version can come back with
   another value after a delete and an insert, after a failover, and after a move that was undone. The transaction then
   overwrites an acknowledged write.
