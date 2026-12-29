@@ -43,6 +43,10 @@
                         "ERR_SESSION_POISONED ERR_UNKNOWN_VERB ERR_INTERNAL"))
          "wire codes")))
 
+;; Pins RTLD_LAZY | RTLD_LOCAL to glibc's 1 on Linux; 2 (RTLD_NOW) still opens on this host.
+(def- test-rtld ((f0 i64)) -> i64 !io
+  (chk f0 (fx= (dl/RTLD-LAZY-LOCAL) 1) "RTLD-LAZY-LOCAL is 1"))
+
 ;; True when x and y differ by less than 1e-15.
 (def- near-p ((x f64) (y f64)) -> bool
   (and (f64< (f64- x y) 0.000000000000001) (f64< (f64- y x) 0.000000000000001)))
@@ -184,6 +188,6 @@
 
 ;; Runs every group and returns the exit status: 0 when all checks pass, else 1.
 (def main () -> i64 (!io !ffi !try)
-  (let ((fails (test-blocks (test-floats (test-ints (test-open-errors (test-calls (test-errors 0))))))))
+  (let ((fails (test-blocks (test-floats (test-ints (test-open-errors (test-calls (test-errors (test-rtld 0)))))))))
     (print (if (fx= fails 0) "P1_FFI_DL_TEST_PASSED" (cat "P1_FFI_DL_TEST failed checks: " (str fails))))
     (if (fx= fails 0) 0 1)))

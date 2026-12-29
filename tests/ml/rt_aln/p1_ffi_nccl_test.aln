@@ -303,6 +303,8 @@
   (check "recv uses full size_t and the default stream" (equal (n/nccl-recv api 2001 18446744073709551615 0 7 101 0) '(ok)))
   (check "reject count beyond size_t" (err-has (n/nccl-send api 1001 18446744073709551616 0 7 101 0) "ERR_INVALID_ARG" "ncclSend"))
   (check "reject negative count" (err-has (n/nccl-all-gather api 1001 2001 -1 9 101 401) "ERR_INVALID_ARG" "ncclAllGather"))
+  (check "missing send symbol beats bad arg" (err-has (n/nccl-send (n/nccl-null-api) 0 -1 99 -1 0 0) "ERR_NOT_FOUND" "ncclSend"))
+  (check "missing all-gather symbol beats bad arg" (err-has (n/nccl-all-gather (n/nccl-null-api) 0 0 -1 99 0 0) "ERR_NOT_FOUND" "ncclAllGather"))
   (check "reject invalid dtype/op/root before C narrowing"
     (and (err-has (n/nccl-broadcast api 1001 2001 1 10 1 101 401) "ERR_INVALID_ARG" "ncclBroadcast")
          (err-has (n/nccl-all-reduce api 1001 2001 1 9 5 101 401) "ERR_INVALID_ARG" "ncclAllReduce")
@@ -318,6 +320,7 @@
   (ffi-write-i32 cell 0 0)
   (check "zero all-to-all does not submit work" (and (equal (n/nccl-all-to-all api 0 0 0 7 cell 41) '(ok))
                                                      (fx= (ffi-read-i32 cell 0) 0) (equal (group-state) "closed")))
+  (check "missing all-to-all symbol beats bad arg" (err-has (n/nccl-all-to-all (n/nccl-null-api) 0 0 -1 99 0 0) "ERR_NOT_FOUND" "ncclSend"))
   (check "all-to-all rejects overlapping buffers and overflow"
     (and (err-has (n/nccl-all-to-all api 4096 4112 3 7 cell 41) "ERR_INVALID_ARG" "ncclAllToAll")
          (err-has (n/nccl-all-to-all api 4096 8192 18446744073709551615 8 cell 41) "ERR_INVALID_ARG" "ncclAllToAll")
