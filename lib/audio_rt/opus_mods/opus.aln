@@ -439,10 +439,14 @@
       ((res/Ok parsed)
        (let* ((tc (toc/opuspacket-toc parsed))
               (cc (opusdecoder-channels st))
-              (tot-fr (toc/opuspacket-total-samples-48k parsed))
-              (tot-sam (fx* tot-fr cc)))
+              (frames (toc/opuspacket-frames parsed))
+              (tot-fr (toc/opuspacket-total-samples-48k parsed)))
          (bind (pcm st1)
-           (decode-frames-loop st pkt tc (toc/opuspacket-frames parsed) (f64-vec-make tot-sam 0.0) 0 cc)
+           ;; The samples of a lone frame are the packet, without a copy.
+           (if (null (cdr frames))
+             (let ((sl (car frames)))
+               (decode-one-frame st pkt (toc/opusframeslice-offset sl) (toc/opusframeslice-length sl) tc))
+             (decode-frames-loop st pkt tc frames (f64-vec-make (fx* tot-fr cc) 0.0) 0 cc))
            (res/Ok (make-opusdecodedpacket pcm tot-fr cc st1)))))))
 
   ;; Conceal a lost packet (`PLC`) of `frame-samples` (`120, 240, 480, 960, 1920, 2880` @ 48 kHz). Dispatches by `prev-redundancy` / `last-mode` (`0=init, 1=SILK, 2=Hybrid, 3=CELT`) so decoder states advance consistently.

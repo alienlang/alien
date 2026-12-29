@@ -111,8 +111,10 @@
            (ce-eq (bind (_s e1) (cenc/celt-encode-with-ec (cenc/celt-enc-new 1) (f64-vec-make 480 0.0) 2 16 17 17 (rc/ec-enc-init 16)) (rc/ec-enc-tell e1)))
            (se-short (bind (b _s) (senc/silk-encode-frame (senc/silk-enc-new 1 16) (f64-vec-make 4 0.0) 40 32) (len b)))
            (se-bad-dur (bind (b _s) (senc/silk-encode-frame (senc/silk-enc-new 1 16) (f64-vec-make 960 0.0) 15 32) (len b)))
-           (dp-bad (bind (yv yy _d) (ct/celt-decode-pulses 0 1 (rc/ec-dec-init "abcd")) (fx+ (i64-vec-len yv) yy)))
-           (ep-bad (rc/ec-enc-tell (ct/celt-encode-pulses (i64-vec-make 1 0) 4 2 (rc/ec-enc-init 16))))
+           (u0 (i64-vec-make 0 0))
+           (dp-bad (bind (yv yy _d) (ct/celt-decode-pulses u0 0 1 (rc/ec-dec-init "abcd"))
+                     (fx+ (i64-vec-len yv) yy)))
+           (ep-bad (rc/ec-enc-tell (ct/celt-encode-pulses u0 (i64-vec-make 1 0) 4 2 (rc/ec-enc-init 16))))
            (rot-bad (f64-vec-len (ct/celt-exp-rotation (f64-vec-make 8 1.0) 0 8 1 0 1 1))))
       (and d-unterm d-neg-idx d-oob-idx d-bad-ftb
            (fx= tf-zero (fxshl (rc/ec-dec-tell d-zero-rng) 3))

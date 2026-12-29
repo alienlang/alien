@@ -2,6 +2,7 @@
 
 (module opus_test_mods.group3_codec
   (export test-group-3-codec)
+  (import result :as res)
   (import audio_rt.opus_toc :as toc)
   (import audio_rt.opus_rc :as rc)
   (import audio_rt.opus_celt_tables :as ct)
@@ -37,12 +38,135 @@
         (and (fx= (opus/opusdecodedpacket-frames dp2) nsam)
              (finite-energy-p (opus/opusdecodedpacket-samples dp2) 0 (fx* nsam ch) 0.0 1.0)))))
 
+  ;; `U(n, k)` for `n <= 176` and `k <= 129` at `130 n + k`, straight from its definition
+  ;; `U(n, k) = U(n - 1, k) + U(n, k - 1) + U(n - 1, k - 1)`. Values stop growing at 2^33.
+  (def- ref-u ((u !i64-vec) (p i64)) -> i64-vec
+    (cond
+      ((fx>= p 23010) u)
+      ((fx= (fxmod p 130) 0) (ref-u u (fx+ p 1)))
+      (t (let ((v (fx+ (i64-vec-ref u (fx- p 130))
+                       (fx+ (i64-vec-ref u (fx- p 1)) (i64-vec-ref u (fx- p 131))))))
+           (ref-u (i64-vec-set u p (if (fx> v 8589934592) 8589934592 v)) (fx+ p 1))))))
+
+  ;; Codeword of `y[0..j]` and the `k` pulses after it (RFC 6716 section 4.3.4.2), where `m` counts the
+  ;; elements from `y[j]` on.
+  (def- ref-codeword ((u i64-vec) (y i64-vec) (j i64) (m i64) (k i64) (idx i64)) -> i64
+    (if (fx< j 0)
+      idx
+      (let* ((v (i64-vec-ref y j)) (k1 (fx+ k (if (fx< v 0) (fx- 0 v) v)))
+             (i1 (fx+ idx (i64-vec-ref u (fx+ (fx* 130 m) k)))))
+        (ref-codeword u y (fx- j 1) (fx+ m 1) k1
+                      (if (fx< v 0) (fx+ i1 (i64-vec-ref u (fx+ (fx* 130 m) (fx+ k1 1)))) i1)))))
+
+  ;; Put `k` pulses into `y`: all on the first (`mode` 0) or last (1) element with a minus sign, or spread by
+  ;; a generator.
+  (def- put-pulses ((y !i64-vec) (n i64) (k i64) (mode i64) (s i64)) -> i64-vec
+    (if (fx<= k 0)
+      y
+      (let* ((s1 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+             (i (case mode (0 0) (1 (fx- n 1)) (else (fxmod (fxshr s1 12) n))))
+             (v (i64-vec-ref y i))
+             (up (and (fx> mode 1) (or (fx> v 0) (and (fx= v 0) (fx= (fxand s1 1024) 0))))))
+        (put-pulses (i64-vec-set y i (if up (fx+ v 1) (fx- v 1))) n (fx- k 1) mode s1))))
+
+  ;; Sum of squares of `a[i..n)` when it equals `b[i..n)`, else -1.
+  (def- same-energy ((a i64-vec) (b i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (cond ((fx>= i n) acc)
+          ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) -1)
+          (t (same-energy a b (fx+ i 1) n (fx+ acc (fx* (i64-vec-ref a i) (i64-vec-ref a i)))))))
+
+  ;; Out-of-table `(n, k)`: `k = 1` keeps its closed-form `V(n, 1) = 2n` decode (pulse at `idx`, energy `1`),
+  ;; while `k >= 3` decodes as zeros and refuses cleanly instead of reading a neighbor row: no error flag,
+  ;; every readable decoder field exactly as it started, and the symbol written into the bytes still there
+  ;; to decode afterwards.
+  (def- check-pulses-oob ((u i64-vec) (n i64) (k i64) (idx i64) (ft i64) (bin i64)) -> bool
+    (bind (bytes _e) (rc/ec-enc-done (rc/ec-enc-uint (rc/ec-enc-init 8) idx ft))
+      (let ((d0 (rc/ec-dec-init bytes)))
+        (bind (y yy dout) (ct/celt-decode-pulses u n k d0)
+          (if (fx= k 1)
+            (and (fx= yy 1) (fx= (i64-vec-ref y bin) 1))
+            (and (fx= yy 0)
+                 (fx= (same-energy y (i64-vec-make n 0) 0 n 0) 0)
+                 (not (rc/ecdec-error dout))
+                 (equal (rc/ecdec-buf dout) (rc/ecdec-buf d0))
+                 (fx= (rc/ecdec-storage dout) (rc/ecdec-storage d0))
+                 (fx= (rc/ecdec-offs dout) (rc/ecdec-offs d0))
+                 (fx= (rc/ecdec-end-offs dout) (rc/ecdec-end-offs d0))
+                 (fx= (rc/ecdec-rng dout) (rc/ecdec-rng d0))
+                 (fx= (rc/ecdec-val dout) (rc/ecdec-val d0))
+                 (fx= (rc/ec-dec-tell dout) (rc/ec-dec-tell d0))
+                 (fx= (rc/ec-dec-tell-frac dout) (rc/ec-dec-tell-frac d0))
+                 (bind (sym d1) (rc/ec-dec-uint dout ft)
+                   (bind (want d2) (rc/ec-dec-uint d0 ft)
+                     (and (fx= sym idx) (fx= sym want) (not (rc/ecdec-error d1))
+                          (fx= (rc/ecdec-rng d1) (rc/ecdec-rng d2))
+                          (fx= (rc/ecdec-val d1) (rc/ecdec-val d2))
+                          (fx= (rc/ecdec-offs d1) (rc/ecdec-offs d2)))))))))))
+
+  ;; The encoder on an out-of-table `(n, k)` whose pulses all sit on the last element: it writes rank
+  ;; `idx` of `ft` codewords with no range-coder error, or, when `ft = 0`, returns the encoder untouched.
+  (def- check-encode-oob ((u i64-vec) (n i64) (k i64) (idx i64) (ft i64)) -> bool
+    (let* ((e0 (rc/ec-enc-init 8)) (y (i64-vec-set (i64-vec-make n 0) (fx- n 1) k))
+           (e2 (ct/celt-encode-pulses u y n k e0)))
+      (bind (got e1) (rc/ec-enc-done e2)
+        (bind (want _w) (rc/ec-enc-done (if (fx= ft 0) e0 (rc/ec-enc-uint e0 idx ft)))
+          (and (equal got want) (not (rc/ecenc-error e1))
+               (or (fx> ft 0) (fx= (rc/ec-enc-tell e2) (rc/ec-enc-tell e0))))))))
+
+  ;; For each `(n, k)` with less than 2^32 codewords, up to 176 bins and 128 pulses: the encoder writes the
+  ;; reference codeword and the decoder gives back the pulses and their energy. Returns the number of pairs,
+  ;; or -1 at the first difference.
+  (def- check-pulses ((u i64-vec) (r i64-vec) (n i64) (k i64) (mode i64) (cnt i64)) -> i64
+    (let* ((p (fx+ (fx* 130 n) k))
+           (nc (if (or (fx> n 176) (fx> k 128)) 8589934592
+                 (fx+ (i64-vec-ref r p) (i64-vec-ref r (fx+ p 1))))))
+      (cond
+        ((fx> n 176) cnt)
+        ((fx>= nc 4294967296) (check-pulses u r (fx+ n 1) 1 0 cnt))
+        ((fx> mode 3) (check-pulses u r n (fx+ k 1) 0 (fx+ cnt 1)))
+        (t
+         (let ((y (put-pulses (i64-vec-make n 0) n k mode (fx+ (fx* 977 n) (fx+ (fx* 31 k) mode))))
+               (e0 (rc/ec-enc-init 8)))
+           (bind (got _e) (rc/ec-enc-done (ct/celt-encode-pulses u y n k e0))
+             (bind (want _w) (rc/ec-enc-done (rc/ec-enc-uint e0 (ref-codeword r y (fx- n 1) 1 0 0) nc))
+               (bind (y1 yy _d) (ct/celt-decode-pulses u n k (rc/ec-dec-init got))
+                 (if (and (equal got want) (fx= yy (same-energy y y1 0 n 0)))
+                   (check-pulses u r n k (fx+ mode 1) cnt)
+                   -1)))))))))
+
+  ;; Weighted sum of `v[i..n)` in units of 2^-30.
+  (def- pcm-sum ((v f64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((q (f64->int (f64-floor (f64* 1073741824.0 (f64-vec-ref v i))))))
+        (pcm-sum v (fx+ i 1) n (fx+ acc (fx* (fx+ (fxmod i 97) 1) q))))))
+
+  ;; Append `n` generated bytes to `sb`.
+  (def- noise-bytes ((sb !strbuf) (n i64) (s i64)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (let ((s1 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647)))
+        (noise-bytes (strbuf-push-byte! sb (fxand (fxshr s1 16) 255)) (fx- n 1) s1))))
+
+  ;; `pcm-sum` over `rem` stereo fullband 20 ms CELT packets of 160 generated bytes. They split bands into
+  ;; partitions that fold from both halves of the bands below.
+  (def- noise-packets-sum ((d opus/OpusDecoder) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
+      acc
+      (match (opus/opus-decode-packet d (noise-bytes (strbuf-push-byte! (strbuf-new 161) 252)
+                                                     160 (fx* 7919 rem)))
+        ((res/Err _) -1)
+        ((res/Ok dp)
+         (noise-packets-sum (opus/opusdecodedpacket-decoder dp) (fx- rem 1)
+                            (pcm-sum (opus/opusdecodedpacket-samples dp) 0 1920 acc))))))
+
   ;; Test CELT mathops, CWRS, MDCT<->IMDCT (all 4 sizes), CELT/SILK/Hybrid encode-decode, and PLC.
   (def test-group-3-codec () -> bool
     (let* ((pv (i64-vec-from-list (list 2 -1 0 3 -2 1 0 0)))
-           (pe0 (ct/celt-encode-pulses pv 8 9 (rc/ec-enc-init 16))))
+           (u (ct/celttables-pvq-u (ct/celt-tables-new)))
+           (pe0 (ct/celt-encode-pulses u pv 8 9 (rc/ec-enc-init 16))))
       (bind (pbytes _pef) (rc/ec-enc-done pe0)
-        (bind (pv-dec yy _pd) (ct/celt-decode-pulses 8 9 (rc/ec-dec-init pbytes))
+        (bind (pv-dec yy _pd) (ct/celt-decode-pulses u 8 9 (rc/ec-dec-init pbytes))
           (let ((cwrs-ok (and (fx= yy 19)
                               (fx= (i64-vec-ref pv-dec 0) 2) (fx= (i64-vec-ref pv-dec 1) -1)
                               (fx= (i64-vec-ref pv-dec 3) 3) (fx= (i64-vec-ref pv-dec 4) -2)))
@@ -50,6 +174,25 @@
                                  (dp (opus/opus-decode-plc d0 960)))
                           (fx= (opus/opusdecodedpacket-frames dp) 960))))
             (and cwrs-ok plc-ok
+                 (fx= (check-pulses u (ref-u (i64-vec-set (i64-vec-make 23010 0) 0 1) 131) 2 1 0 0) 1659)
+                 ;; Out-of-table `(n, k)`: `(177, 1)` and `(500, 1)` keep the closed-form decode of rank 176,
+                 ;; `(176, 5)` decodes as zeros with the decoder untouched (no neighbor-row read).
+                 (check-pulses-oob u 177 1 176 354 176)
+                 (check-pulses-oob u 500 1 176 1000 176)
+                 (check-pulses-oob u 176 5 0 1000 0)
+                 ;; `(110, 5)` is the first refused shape at row 6's border: `U(110, 5)` is in the table
+                 ;; but `U(110, 6)` sits one past row 6's limit of 109, so raising that limit to 110 fails
+                 ;; here. The encoder mirrors the decoder: `(177, 1)` writes rank 176 of 354, `(300, 2)`
+                 ;; rank 89999 of 180000, `(500, 1)` and `(1200, 1)` their last-bin ranks, and `(176, 5)`
+                 ;; and `(110, 5)` write nothing at all.
+                 (check-pulses-oob u 110 5 0 1000 0)
+                 (check-encode-oob u 177 1 176 354)
+                 (check-encode-oob u 300 2 89999 180000)
+                 (check-encode-oob u 176 5 0 0)
+                 (check-encode-oob u 500 1 499 1000)
+                 (check-encode-oob u 1200 1 1199 2400)
+                 (check-encode-oob u 110 5 0 0)
+                 (ok-let ((d1 (opus/opus-decoder-new 2))) (fx= (noise-packets-sum d1 4 0) 105626646291))
                  ;; Exact `libopus` `test_unit_mathops.c` bitexact vectors.
                  (fx= (ct/celt-bitexact-cos 64) 32767)
                  (fx= (ct/celt-bitexact-cos 8192) 23171)

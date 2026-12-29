@@ -448,7 +448,7 @@
         (restore-signs-from-ax (if (fx= v 0) iy (i64-vec-set iy i v)) ax x (fx+ i 1) n))))
 
   ;; Algebraic PVQ quantization (`alg_quant`): forward spreading rotation, packed-f64 greedy PVQ search, CWRS encode.
-  (def- alg-quant ((x f64-vec) (n i64) (k i64) (spread i64) (nb i64) (enc rc/EcEnc)) -> rc/EcEnc
+  (def- alg-quant ((u i64-vec) (x f64-vec) (n i64) (k i64) (spread i64) (nb i64) (enc rc/EcEnc)) -> rc/EcEnc
     (let ((xr (ct/celt-exp-rotation (clone-f64 x (f64-vec-make n 0.0) 0 n) 0 n 1 nb k spread)))
       (if (fx= k 1)
         (let* ((bj (pvq-argmax xr 0 n 0 -1.0))
@@ -461,7 +461,7 @@
                   (pvq-init-and-greedy ax0 0 n (f64/ (f64- (f64 k) 1.5) l1) k 0.0 0.0)
                   (pvq-greedy-step ax0 (fxshl n 1) k 0.0 0.0)))
                (iy (restore-signs-from-ax (i64-vec-make n 0) ax1 xr 0 n)))
-          (ct/celt-encode-pulses iy n k enc)))))
+          (ct/celt-encode-pulses u iy n k enc)))))
 
   ;; Compute `stereo_itheta(X, Y, stereo, N)` in `[0, 16384]`.
   (def- stereo-itheta-loop ((x f64-vec) (y f64-vec) (i i64) (n i64) (stereo bool) (em f64) (es f64))
@@ -548,10 +548,11 @@
             (values itheta delta qalloc b1 vx vy e1))))))
 
   ;; Recursive mono partition encoder (`quant_partition`, encode mode).
-  (def- encode-partition ((cidx i64-vec) (cb i64-vec) (logn i64-vec) (band i64) (x f64-vec) (n i64)
+  (def- encode-partition ((tbl ct/CeltTables) (band i64) (x f64-vec) (n i64)
                           (b i64) (nb i64) (lm i64)
                           (spread i64) (rem-bits i64) (enc rc/EcEnc)) -> (values i64 rc/EcEnc)
-    (let* ((off (i64-vec-ref cidx (fx+ (fx* (fx+ lm 1) 21) band)))
+    (let* ((cidx (ct/celttables-cache-index tbl)) (cb (ct/celttables-cache-bits tbl))
+           (off (i64-vec-ref cidx (fx+ (fx* (fx+ lm 1) 21) band)))
            (max-b (i64-vec-ref cb (fx+ off (i64-vec-ref cb off)))))
       (if (and (not (fx= lm -1)) (fx> b (fx+ max-b 12)) (fx> n 2))
         (let* ((nh (fxshr n 1))
@@ -561,7 +562,7 @@
                (x0 (clone-f64 x (f64-vec-make nh 0.0) 0 nh))
                (x1 (slice-f64 x nh nh)))
           (bind (itheta delta0 qalloc b1 vx vy e1)
-            (encode-theta logn band x0 x1 1.0 1.0 nh b b0 lm1 nil 0 rem-bits enc)
+            (encode-theta (ct/celttables-logn tbl) band x0 x1 1.0 1.0 nh b b0 lm1 nil 0 rem-bits enc)
             (let* ((delta (cc/transient-delta delta0 itheta b0 nh lm1))
                    (mbits0 (imax 0 (imin b1 (ct/celt-sudiv (fx- b1 delta) 2))))
                    (sbits0 (fx- b1 mbits0))
@@ -572,14 +573,14 @@
                    (va (if m-first vx vy))
                    (vb (if m-first vy vx))
                    (can-reb (if m-first (not (fx= itheta 0)) (not (fx= itheta 16384)))))
-              (bind (rem2 e2) (encode-partition cidx cb logn band va nh b-a nb1 lm1 spread rem1 e1)
+              (bind (rem2 e2) (encode-partition tbl band va nh b-a nb1 lm1 spread rem1 e1)
                 (let* ((reb (fx- b-a (fx- rem1 rem2)))
                        (b-b (if (and (fx> reb 24) can-reb) (fx+ b-b0 (fx- reb 24)) b-b0)))
-                  (encode-partition cidx cb logn band vb nh b-b nb1 lm1 spread rem2 e2))))))
+                  (encode-partition tbl band vb nh b-b nb1 lm1 spread rem2 e2))))))
         (let ((q0 (ct/celt-bits2pulses cidx cb band lm b)))
           (bind (q rem1) (cc/fit-pulses-budget cidx cb band lm q0 rem-bits)
             (if (not (fx= q 0))
-              (values rem1 (alg-quant x n (ct/celt-get-pulses q) spread nb enc))
+              (values rem1 (alg-quant (ct/celttables-pvq-u tbl) x n (ct/celt-get-pulses q) spread nb enc))
               (values rem1 enc)))))))
 
   ;; Apply `recombine` Haar steps on `x` for `encode-band`.
@@ -599,13 +600,13 @@
       (values rem-bits enc)))
 
   ;; Encode one mono band (`quant_band`, encode mode).
-  (def- encode-band ((cidx i64-vec) (cb i64-vec) (logn i64-vec) (band i64) (x f64-vec) (n i64)
+  (def- encode-band ((tbl ct/CeltTables) (band i64) (x f64-vec) (n i64)
                      (b i64) (nb-in i64) (lm i64)
                      (spread i64) (tf-chg i64) (rem-bits i64) (enc rc/EcEnc)) -> (values i64 rc/EcEnc)
     (cond
       ((fx= n 1) (encode-sign x rem-bits enc))
       ((and (fx<= nb-in 1) (fx= tf-chg 0))
-       (encode-partition cidx cb logn band x n b nb-in lm spread rem-bits enc))
+       (encode-partition tbl band x n b nb-in lm spread rem-bits enc))
       (t
        (let* ((long-blk (fx= nb-in 1))
               (rec (if (fx> tf-chg 0) tf-chg 0))
@@ -617,17 +618,17 @@
                        (ct/celt-deinterleave-hadamard (clone-f64 x2 (f64-vec-make n 0.0) 0 n)
                                                       0 (fxshr n-b0 rec) (fxshl b0 rec) long-blk)
                        x2)))
-             (encode-partition cidx cb logn band x3 n b b0 lm spread rem-bits enc)))))))
+             (encode-partition tbl band x3 n b b0 lm spread rem-bits enc)))))))
 
   ;; Encode one stereo band (`quant_band_stereo`, encode mode).
-  (def- encode-band-stereo ((cidx i64-vec) (cb i64-vec) (logn i64-vec) (band i64) (x f64-vec) (y f64-vec)
+  (def- encode-band-stereo ((tbl ct/CeltTables) (band i64) (x f64-vec) (y f64-vec)
                             (el f64) (er f64) (n i64) (b i64)
                             (nb i64) (lm i64) (spread i64) (tf-chg i64) (intens i64)
                             (rem-bits i64) (enc rc/EcEnc)) -> (values i64 rc/EcEnc)
     (if (fx= n 1)
       (bind (rem1 e1) (encode-sign x rem-bits enc) (encode-sign y rem1 e1))
       (bind (itheta delta qalloc b1 vx vy e1)
-        (encode-theta logn band x y el er n b nb lm t intens rem-bits enc)
+        (encode-theta (ct/celttables-logn tbl) band x y el er n b nb lm t intens rem-bits enc)
         (if (fx= n 2)
           (let* ((sbits (if (and (not (fx= itheta 0)) (not (fx= itheta 16384))) 8 0))
                  (mbits (fx- b1 sbits))
@@ -638,7 +639,7 @@
                  (sgn (if (f64< (f64- (f64* (f64-vec-ref x2 0) (f64-vec-ref y2 1))
                                       (f64* (f64-vec-ref x2 1) (f64-vec-ref y2 0))) 0.0) 1 0))
                  (e2 (if (fx> sbits 0) (rc/ec-enc-bits e1 sgn 1) e1)))
-            (encode-band cidx cb logn band x2 2 mbits nb lm spread tf-chg rem1 e2))
+            (encode-band tbl band x2 2 mbits nb lm spread tf-chg rem1 e2))
           (let* ((mbits0 (imax 0 (imin b1 (ct/celt-sudiv (fx- b1 delta) 2))))
                  (sbits0 (fx- b1 mbits0))
                  (rem1 (fx- rem-bits qalloc))
@@ -648,13 +649,13 @@
                  (va (if m-first vx vy))
                  (vb (if m-first vy vx))
                  (can-reb (if m-first (not (fx= itheta 0)) (not (fx= itheta 16384)))))
-            (bind (rem2 e2) (encode-band cidx cb logn band va n b-a nb lm spread tf-chg rem1 e1)
+            (bind (rem2 e2) (encode-band tbl band va n b-a nb lm spread tf-chg rem1 e1)
               (let* ((reb (fx- b-a (fx- rem1 rem2)))
                      (b-b (if (and (fx> reb 24) can-reb) (fx+ b-b0 (fx- reb 24)) b-b0)))
-                (encode-band cidx cb logn band vb n b-b nb lm spread tf-chg rem2 e2))))))))
+                (encode-band tbl band vb n b-b nb lm spread tf-chg rem2 e2))))))))
 
   ;; Encode all CELT bands `[start, end)` (`quant_all_bands`, encode mode).
-  (def- encode-all-bands ((cidx i64-vec) (cb-tab i64-vec) (logn i64-vec)
+  (def- encode-all-bands ((tbl ct/CeltTables)
                           (i i64) (start i64) (end i64) (ch i64) (lm i64) (m i64) (nb i64) (n-tot i64)
                           (eb i64-vec) (be f64-vec) (pulses i64-vec) (tf-res i64-vec) (spread i64)
                           (intens i64) (tot-bits i64) (cb i64) (bal i64) (x f64-vec) (enc rc/EcEnc)) -> rc/EcEnc
@@ -673,11 +674,11 @@
              (xb (slice-f64 x bi n)))
         (bind (_rem e1)
           (if (fx= ch 2)
-            (encode-band-stereo cidx cb-tab logn i xb (slice-f64 x (fx+ n-tot bi) n)
+            (encode-band-stereo tbl i xb (slice-f64 x (fx+ n-tot bi) n)
                                 (f64-vec-ref be i) (f64-vec-ref be (fx+ 21 i))
                                 n b nb lm spread tf-chg intens rem-bits enc)
-            (encode-band cidx cb-tab logn i xb n b nb lm spread tf-chg rem-bits enc))
-          (encode-all-bands cidx cb-tab logn (fx+ i 1) start end ch lm m nb n-tot eb be pulses tf-res spread intens
+            (encode-band tbl i xb n b nb lm spread tf-chg rem-bits enc))
+          (encode-all-bands tbl (fx+ i 1) start end ch lm m nb n-tot eb be pulses tf-res spread intens
                             tot-bits cb (fx+ bal1 (fx+ (i64-vec-ref pulses i) tell)) x e1)))))
 
   ;; Compute inter-frame energy jump distortion to decide `intra_ener`.
@@ -816,9 +817,6 @@
                (m (fxshl 1 lm))
                (n (fxshl 120 lm))
                (eb (ct/celttables-ebands tbl))
-               (cidx (ct/celttables-cache-index tbl))
-               (cb-tab (ct/celttables-cache-bits tbl))
-               (logn (ct/celttables-logn tbl))
                (tot-bits (fxshl nb-bytes 3)))
           (bind (is-tr be ble x new-im new-pm peaks) (analyze-celt-frame st pcm lm start end (fx- tot-bits (rc/ec-enc-tell enc)))
             (let* ((e0 (if (fx= (rc/ec-enc-tell enc) 1) (rc/ec-enc-bit-logp enc 0 15) enc))
@@ -850,7 +848,7 @@
                       (compute-allocation-enc tbl start end cap 5 bits1 ch lm e8)
                       (bind (obe2 err2 e10) (quant-fine-loop start end ch 0 fq (clone-f64 obe1 (f64-vec-make 42 0.0) 0 42)
                                                                    (clone-f64 err1 (f64-vec-make 42 0.0) 0 42) e9)
-                        (let* ((e11 (encode-all-bands cidx cb-tab logn start start end ch lm m (if is-tr1 m 1) n eb be
+                        (let* ((e11 (encode-all-bands tbl start start end ch lm m (if is-tr1 m 1) n eb be
                                                       pulses tf-res spread intens (fx- (fxshl tot-bits 3) ac-rsv)
                                                       cb bal x e10))
                                (e12 (if (fx> ac-rsv 0) (rc/ec-enc-bits e11 1 1) e11)))
