@@ -18,8 +18,10 @@
 ;;; Topic checks live beside this file in sync_test_*.aln.
 
 (import sync_fixtures :as f)
+(import db_mobile.sync_tree :as ft)
+(import db_mobile.sync :as sy)
 (import db_mobile.sync_persist :as sp)
-(import sync_test_replicas :only (TBLS put1 put2 cell gran))
+(import sync_test_replicas :only (TBLS peer put1 put2 cell gran))
 (import sync_test_responder :only (g-binding g-receive-once g-limits g-wide-rows g-clock-and-resend
                                    g-budget-and-order))
 (import sync_test_passes :only (g-reconcile g-paused g-manager g-final-roots))
@@ -41,6 +43,210 @@
                 (list (cons 1 (cell new 1)) (cons 1 (cell new 2)) (cons 2 (gran new 2 7)) (cons 2 (gran new 2 8))))
          (null (sp/sync-extract-changed-rows new old)))))
 
+;; Manager and step after starting or resuming a pass with this round-trip budget.
+(def- mgr-start-budget ((m sy/SyncManager) (r sy/SyncReplica) (who str) (id i64) (budget i64))
+    -> (pair sy/SyncManager sy/PassStep)
+  (f/must who (sy/sync-mgr-start-or-resume m r who id budget)))
+
+;; Manager and step after starting or resuming the pass with a peer.
+(def- mgr-start ((m sy/SyncManager) (r sy/SyncReplica) (who str) (id i64))
+    -> (pair sy/SyncManager sy/PassStep)
+  (mgr-start-budget m r who id 5))
+
+;; Request a step sends, and its header.
+(def- req-of ((st sy/PassStep)) -> sy/SyncReq
+  (match st ((sy/PassSendReq _ rq _ _) rq) (_ (error "FAIL: no request"))))
+(def- hdr-of ((st sy/PassStep)) -> sy/SyncMsgHdr (sy/syncreq-hdr (req-of st)))
+
+;; Roots of an empty peer with tables 1 and 2, so the answer ends a pass.
+(def- empty-roots () -> (list sy/SyncRespItem)
+  (list (sy/AnsRoots (list (cons 1 (ft/fpsummary-empty))
+                           (cons 2 (ft/fpsummary-empty))))))
+
+;; Deliver an answer with this header, status and items to a managed pass.
+(def- answer ((m sy/SyncManager) (r sy/SyncReplica) (who str) (h sy/SyncMsgHdr)
+              (status sy/SyncRespStatus) (its (list sy/SyncRespItem)))
+    -> (pair sy/SyncManager (? sy/PassStep))
+  (sy/sync-mgr-on-resp m r who (sy/make-syncresp h status its) 5000))
+
+;; Deliver the roots that finish a pass under header h.
+(def- finish ((m sy/SyncManager) (r sy/SyncReplica) (h sy/SyncMsgHdr))
+    -> (pair sy/SyncManager (? sy/PassStep))
+  (answer m r "p" h (sy/RespOk) (empty-roots)))
+
+;; Header like h but with this schema fingerprint, pass id and request number.
+(def- hdr-like ((h sy/SyncMsgHdr) (fp str) (pid i64) (seq i64)) -> sy/SyncMsgHdr
+  (sy/make-syncmsghdr (sy/syncmsghdr-version h) (sy/syncmsghdr-group-id h) fp pid seq))
+
+;; True when a finishing answer under header h changes nothing at all.
+(def- ignored-p ((m sy/SyncManager) (r sy/SyncReplica) (h sy/SyncMsgHdr)) -> bool
+  (let ((o (finish m r h)))
+    (and (null (cdr o)) (eq (car o) m) (fx= (sy/sync-mgr-count (car o)) 1))))
+
+;; True when the manager holds no pass and the step reports a finished pass.
+(def- done-p ((o (pair sy/SyncManager (? sy/PassStep)))) -> bool
+  (and (fx= (sy/sync-mgr-count (car o)) 0)
+       (match (cdr o) ((sy/PassDone _ _ _) t) (_ nil))))
+
+;; A finishing answer counts only under the exact header of the request. The
+;; same roots under another schema, or a pass or request number one too high
+;; or one too low, leave the manager itself untouched, and the right header
+;; then ends it.
+(def- g-correlation () -> bool
+  (let* ((r (peer 7101)) (s (mgr-start (sy/sync-mgr-empty) r "p" 77))
+         (m (car s)) (h (hdr-of (cdr s))) (fp (sy/syncmsghdr-schema-fp h))
+         (other (f/copies 65 32)) (pid (sy/syncmsghdr-pass-id h))
+         (seq (sy/syncmsghdr-req-seq h)))
+    (and (f/chk "the other schema really differs" (not (equal other fp)))
+         (f/chk "roots of another schema are ignored"
+                (ignored-p m r (hdr-like h other pid seq)))
+         (f/chk "roots of another pass are ignored"
+                (ignored-p m r (hdr-like h fp (fx+ pid 1) seq)))
+         (f/chk "roots of an older pass are ignored"
+                (ignored-p m r (hdr-like h fp (fx- pid 1) seq)))
+         (f/chk "roots of a later request are ignored"
+                (ignored-p m r (hdr-like h fp pid (fx+ seq 1))))
+         (f/chk "roots of an older request are ignored"
+                (ignored-p m r (hdr-like h fp pid (fx- seq 1))))
+         (f/chk "the exact header then ends the pass"
+                (done-p (finish m r h))))))
+
+;; Resuming a pass sends its request again under the next number. The answer
+;; to request one, which ends the pass while that request is open, then comes
+;; too late: it leaves request two open, and only that request's own answer
+;; ends the pass.
+(def- g-stale-request () -> bool
+  (let* ((r (peer 7104)) (one (mgr-start (sy/sync-mgr-empty) r "p" 77))
+         (two (mgr-start (car one) r "p" 77)) (m (car two))
+         (h1 (hdr-of (cdr one))) (h2 (hdr-of (cdr two))))
+    (and (f/want "the first request has number one" 1 (sy/syncmsghdr-req-seq h1))
+         (f/chk "resuming opens request two of the same pass"
+                (equal h2 (hdr-like h1 (sy/syncmsghdr-schema-fp h1) 77 2)))
+         (f/chk "request one's answer ends the pass while it's open"
+                (done-p (finish (car one) r h1)))
+         (f/chk "request one's answer is ignored once request two is open"
+                (ignored-p m r h1))
+         (f/chk "request two's answer still ends the pass"
+                (done-p (finish (car (finish m r h1)) r h2))))))
+
+;; True when a busy answer kept the pass and sent the exact request rq again
+;; without counting a round trip.
+(def- resent-p ((busy (pair sy/SyncManager (? sy/PassStep))) (r sy/SyncReplica)
+                (rq sy/SyncReq)) -> bool
+  (and (fx= (sy/sync-mgr-count (car busy)) 1)
+       (match (cdr busy)
+         ((sy/PassSendReq p again rep nil)
+          (and (equal again rq) (equal rep r) (fx= (sy/syncpass-pass-id p) 77)
+               (fx= (sy/syncpass-round-trips p) 0)))
+         (_ nil))))
+
+;; A busy peer has answered nothing, so a replica without rows sends its exact
+;; request again too, and the roots it then gets end the pass.
+(def- g-busy-empty () -> bool
+  (let* ((r (peer 7105)) (s (mgr-start (sy/sync-mgr-empty) r "p" 77))
+         (rq (req-of (cdr s))) (h (sy/syncreq-hdr rq))
+         (busy (answer (car s) r "p" h (sy/RespBusy) nil)))
+    (and (f/chk "busy resends the exact request of an empty replica" (resent-p busy r rq))
+         (f/chk "roots after busy end the pass of an empty replica"
+                (done-p (finish (car busy) r h))))))
+
+;; A replica with a row sends its exact request again as well, and here a
+;; budget of two has to cover both steps that follow: the empty roots, which
+;; differ from the local row, and the push they call for. A busy answer that
+;; had spent one of the two would leave the pass paused instead of sending
+;; that push.
+(def- g-busy () -> bool
+  (let* ((r (put1 (peer 7102) 1 "a" 1.0 5000))
+         (s (mgr-start-budget (sy/sync-mgr-empty) r "p" 77 2))
+         (rq (req-of (cdr s)))
+         (busy (answer (car s) r "p" (sy/syncreq-hdr rq) (sy/RespBusy) nil))
+         (next (finish (car busy) r (sy/syncreq-hdr rq))))
+    (and (f/chk "busy resends the exact request, spending no round trip" (resent-p busy r rq))
+         (f/want "the pushing pass stays" 1 (sy/sync-mgr-count (car next)))
+         (f/chk "roots after busy still send the push they call for"
+                (match (cdr next)
+                  ((sy/PassSendReq p push rep nil)
+                   (and (equal rep r) (fx= (sy/syncpass-pass-id p) 77)
+                        (fx= (sy/syncpass-round-trips p) 1)
+                        (fx= (sy/syncmsghdr-req-seq (sy/syncreq-hdr push))
+                             (fx+ (sy/syncmsghdr-req-seq (sy/syncreq-hdr rq)) 1))
+                        (let ((its (sy/syncreq-items push)))
+                          (and (fx= (len its) 1)
+                               (match (car its)
+                                 ((sy/ReqPush tid rows)
+                                  (and (fx= tid 1) (fx= (len rows) 1)))
+                                 (_ nil))))))
+                  (_ nil))))))
+
+;; Three running passes, with the headers of all three requests.
+(struct Trio (mgr sy/SyncManager) (first sy/SyncMsgHdr) (middle sy/SyncMsgHdr) (third sy/SyncMsgHdr))
+(def- trio ((r sy/SyncReplica)) -> Trio
+  (let* ((a (mgr-start (sy/sync-mgr-empty) r "p1" 11))
+         (b (mgr-start (car a) r "p2" 22)) (c (mgr-start (car b) r "p3" 33)))
+    (make-trio (car c) (hdr-of (cdr a)) (hdr-of (cdr b)) (hdr-of (cdr c)))))
+
+;; Pass id a resend step belongs to, or -1 when the step sends nothing.
+(def- sent-id ((st sy/PassStep)) -> i64
+  (match st ((sy/PassSendReq p _ _ _) (sy/syncpass-pass-id p)) (_ -1)))
+
+;; True when two passes remain and both siblings resume as themselves,
+;; keeping their first pass ids rather than the ids offered here.
+(def- siblings-kept-p ((m sy/SyncManager) (r sy/SyncReplica)) -> bool
+  (let* ((a (mgr-start m r "p1" 999)) (c (mgr-start (car a) r "p3" 999)))
+    (and (fx= (sy/sync-mgr-count m) 2) (fx= (sent-id (cdr a)) 11)
+         (fx= (sent-id (cdr c)) 33) (fx= (sy/sync-mgr-count (car c)) 2))))
+
+;; True when an answer finished the first pass and one pass remains.
+(def- first-finished-p ((o (pair sy/SyncManager (? sy/PassStep)))) -> bool
+  (and (fx= (sy/sync-mgr-count (car o)) 1)
+       (match (cdr o)
+         ((sy/PassDone p _ _) (fx= (sy/syncpass-pass-id p) 11))
+         (_ nil))))
+
+;; True when an answer finished the third pass and one pass remains.
+(def- third-finished-p ((o (pair sy/SyncManager (? sy/PassStep)))) -> bool
+  (and (fx= (sy/sync-mgr-count (car o)) 1)
+       (match (cdr o)
+         ((sy/PassDone p _ _) (fx= (sy/syncpass-pass-id p) 33))
+         (_ nil))))
+
+;; Ending the middle pass, cleanly or with a protocol error, removes that
+;; pass alone. A manager that cleared itself would lose both siblings, and a
+;; resume can't show whether either sibling kept its open request, because
+;; resuming sends a fresh one. Each answer therefore goes straight to the
+;; manager that ending the middle pass returned, with no resume first.
+(def- g-siblings () -> bool
+  (let* ((r (peer 7103)) (t1 (trio r)) (t2 (trio r))
+         (done (answer (trio-mgr t1) r "p2" (trio-middle t1)
+                       (sy/RespOk) (empty-roots)))
+         (bad (answer (trio-mgr t2) r "p2" (trio-middle t2)
+                      (sy/RespProtocolError) nil))
+         (p3-after-done (answer (car done) r "p3" (trio-third t1)
+                                (sy/RespOk) (empty-roots)))
+         (p3-after-bad (answer (car bad) r "p3" (trio-third t2)
+                               (sy/RespOk) (empty-roots)))
+         (p1-after-done (answer (car done) r "p1" (trio-first t1)
+                                (sy/RespOk) (empty-roots)))
+         (p1-after-bad (answer (car bad) r "p1" (trio-first t2)
+                               (sy/RespOk) (empty-roots))))
+    (and (f/want "three passes run" 3 (sy/sync-mgr-count (trio-mgr t1)))
+         (f/chk "the middle pass finishes" (match (cdr done)
+                                             ((sy/PassDone p _ _) (fx= (sy/syncpass-pass-id p) 22))
+                                             (_ nil)))
+         (f/chk "the third pass answers without a resume after the middle finishes"
+                (third-finished-p p3-after-done))
+         (f/chk "the first pass answers without a resume after the middle finishes"
+                (first-finished-p p1-after-done))
+         (f/chk "finishing keeps both siblings" (siblings-kept-p (car done) r))
+         (f/want "the middle pass fails with a protocol error" 8
+                 (match (cdr bad) ((sy/PassFailed _ e _) (sy/sync-err-code e)) (_ -1)))
+         (f/chk "the third pass answers without a resume after the middle fails"
+                (third-finished-p p3-after-bad))
+         (f/chk "the first pass answers without a resume after the middle fails"
+                (first-finished-p p1-after-bad))
+         (f/chk "failing keeps both siblings" (siblings-kept-p (car bad) r)))))
+
+
 ;; Return 0 when all groups pass; a failed check stops the run before that.
 (def main () -> i64
   (if (and (g-binding) (g-receive-once) (g-reconcile) (g-limits) (g-malformed) (g-paused) (g-manager) (g-wide-rows)
@@ -56,5 +262,7 @@
            (f/chk "overflowing skew limit" (g-skew-limit-overflow))
            (f/chk "heap total tombstones" (g-heap-total-tombstones))
            (f/chk "responder exact budget boundary" (g-responder-budget-exact))
-           (f/chk "rows changed since an older schema" (g-extract-from-older-schema)))
+           (f/chk "rows changed since an older schema" (g-extract-from-older-schema))
+           (g-correlation) (g-stale-request) (g-busy-empty) (g-busy)
+                               (g-siblings))
     0 1))

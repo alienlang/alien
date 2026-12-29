@@ -289,8 +289,68 @@
         (and (err= (lv/live-subscribe r (car row) nil 0 "x") (cdr row))
              (err= (lv/live-subscribe r nil (car row) 0 "x") (cdr row)))))))
 
+;; True when a registry holding one subscription still has room for a
+;; second under its limit of two, and then refuses a third.
+(def- room-for-one-more-p ((reg lv/LiveRegistry)) -> bool
+  (match (lv/live-subscribe reg (list 2) nil 2 "b")
+    ((res/Ok second)
+     (and (fx= (lv/liveregistry-count (lv/subresult-registry second)) 2)
+          (err= (lv/live-subscribe (lv/subresult-registry second) (list 3) nil 2 "c") 3)))
+    (_ nil)))
+
+;; Group 11: targets sort exactly even when a late ID lands past two earlier
+;; ones, writing a subscription keeps the registry's own limit whether the
+;; registry is full or not, and closing a full registry keeps its count while
+;; it drains. Each limit has a control.
+(def- g-order-limit-close () -> bool
+  (let* ((s (must (lv/live-subscribe (must (lv/live-empty 4))
+                                     (list 5 2 9) (list 50 20 90) 10 "a")))
+         (r (lv/subresult-registry s)) (sub (sub-of r 1))
+         ;; A limit of two survives an unsubscribe and the subscription that
+         ;; takes the freed slot, so the next one is still one too many.
+         (a (must (lv/live-subscribe (must (lv/live-empty 2)) (list 1) nil 1 "a")))
+         (b (must (lv/live-subscribe (lv/subresult-registry a) (list 2) nil 1 "b")))
+         (freed (must (lv/live-unsubscribe (lv/subresult-registry b) 1)))
+         (refilled (must (lv/live-subscribe freed (list 3) nil 1 "c")))
+         ;; Invalidation and delivery write a subscription too. One
+         ;; subscription under a limit of two, rather than a full registry,
+         ;; is what tells the two apart: a write that replaced the limit
+         ;; with the count would leave no room for a second subscription.
+         (one (must (lv/live-subscribe (must (lv/live-empty 2)) (list 1) nil 1 "a")))
+         (dirty (lv/live-invalidate-tables (lv/subresult-registry one) 2 (list 1)))
+         (sent (must (lv/live-deliver dirty 1 2 "a2")))
+         ;; The full registry sits beside it, because it catches the other
+         ;; replacement: one subscription under a limit of one, where a
+         ;; write that set the limit to one more than the count would let a
+         ;; second subscription in.
+         (full (must (lv/live-subscribe (must (lv/live-empty 1)) (list 1) nil 1 "a")))
+         (full-dirty (lv/live-invalidate-tables (lv/subresult-registry full) 2 (list 1)))
+         (full-sent (must (lv/live-deliver full-dirty 1 2 "a2"))))
+    (and (equal (lv/subscription-target-tids sub) (list 2 5 9))
+         (equal (lv/subscription-target-structs sub) (list 20 50 90))
+         (null (lv/live-dirty-ids r))
+         (equal (lv/live-dirty-ids (lv/live-invalidate-tables r 11 (list 8 3 9))) (list 1))
+         (fx= (lv/liveregistry-count (lv/subresult-registry refilled)) 2)
+         (err= (lv/live-subscribe (lv/subresult-registry refilled) (list 4) nil 1 "d") 3)
+         (equal (lv/live-dirty-ids dirty) (list 1)) (null (lv/live-dirty-ids sent))
+         (room-for-one-more-p dirty) (room-for-one-more-p sent)
+         (equal (lv/live-dirty-ids full-dirty) (list 1)) (null (lv/live-dirty-ids full-sent))
+         (err= (lv/live-subscribe full-dirty (list 2) nil 2 "b") 3)
+         (err= (lv/live-subscribe full-sent (list 2) nil 2 "b") 3)
+         ;; The registry holding two says it's full while it's open. Once closing starts,
+         ;; that fence answers first, and the count stays at two, so a write
+         ;; that's already in flight can still dirty a draining subscription.
+         (err= (lv/live-subscribe (lv/subresult-registry b) (list 3) nil 1 "c") 3)
+         (let* ((closing (must (lv/live-begin-close (lv/subresult-registry b))))
+                (hit (lv/live-invalidate-tables closing 2 (list 1))))
+           (and (fx= (lv/liveregistry-count closing) 2)
+                (err= (lv/live-subscribe closing (list 3) nil 1 "c") 4)
+                (equal (lv/live-dirty-ids hit) (list 1))
+                (equal (lv/closeresult-dropped-ids (must (lv/live-finish-close hit)))
+                       (list 1 2)))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (run-groups (list g-sub-bounds g-invalidate-dedup g-invalidate-after-deliver g-close-fence
                     g-visible-bytes g-noop-invalidate g-mutation-gaps
-                    g-wide-write g-repeated-targets g-negative-targets) 1))
+                    g-wide-write g-repeated-targets g-negative-targets g-order-limit-close) 1))
