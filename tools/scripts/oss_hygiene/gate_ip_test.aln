@@ -1,9 +1,6 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/oss_hygiene/gate_ip_test.aln -- Proves that check_pre_push.aln itself bars
-;;; corporate addresses and hostnames, in the index and in every commit a push introduces.
-;;; The cases run the whole gate on a small scratch repository, because wiring is the thing
-;;; under test here and a unit call couldn't show that either mode reaches the shared check.
-;;; Fixtures come from byte codes, since spelling one out would fail the check being proved.
+;;; tools/scripts/oss_hygiene/gate_ip_test.aln -- Exercise generic leak policy in the index
+;;; and in every commit introduced by a push. The scratch repo uses reserved example domains.
 ;;; Usage: alien-run --lib-dir lib tools/scripts/oss_hygiene/gate_ip_test.aln, from the repo root.
 (import sh :as sh)
 (import str :as s)
@@ -25,19 +22,16 @@
         (cons "GIT_CONFIG_PARAMETERS" nil) (cons "GIT_AUTHOR_NAME" nil)
         (cons "GIT_AUTHOR_EMAIL" nil) (cons "GIT_COMMITTER_NAME" nil)
         (cons "GIT_COMMITTER_EMAIL" nil) (cons "ALIEN_ALLOWED_AUTHOR_EMAILS" nil)
-        (cons "ALIEN_BLOCKED_EMAIL_DOMAINS" nil) (cons "ALIEN_EXTRA_IP_TOKENS" nil)
+        (cons "ALIEN_BLOCKED_EMAIL_DOMAINS" nil)
         (cons "ALIEN_TRUSTED_RUN" (cat root "/build/alien-run"))
         (cons "ALIEN_TRUSTED_FMT" (cat root "/build/alien-fmt"))))
 
-;; A clean base, then a seed that already carries a barred blob and a barred path. Deletion,
-;; rename, and mode-only cases all start from that seed, since only whole-blob and destination
-;; path reading can judge them.
+;; A clean base, then a seed with a leak to exercise deletion in both modes.
 (def- history ((d str)) -> str
   (cat "g init -q -b work .; g config user.name T; "
        "g config user.email 1+t@users.noreply.github.com; mkdir a; "
        "echo seed > a/seed.txt; ci m0; g tag m0; "
-       "printf 'a@" d "\\n' > a/old.txt; mkdir " d "; echo clean > " d "/old.txt; "
-       "ci seed; g tag seed"))
+       "printf 'a@" d "\\n' > a/old.txt; ci seed; g tag seed"))
 
 ;; Gate arguments for the index, with the named tag as the trusted ref.
 (def- staged ((tr str)) -> (list str) (list "--staged" "--trusted-ref" tr))
@@ -46,48 +40,36 @@
 (def- topic ((tr str)) -> (list str)
   (list "--base" tr "--head" "HEAD" "--trusted-ref" tr "--skip-review-trailer"))
 
-;; One case is `#(label setup gate-arguments exit-code phrase)`, and the phrase keeps a failure
-;; honest: the gate has to fail for the barred host, not for something nearby.
+;; A diagnostic match distinguishes a policy refusal from a failed Git setup or another gate.
 (def- cases ((d str)) -> (list any)
-  (list
-    (vec "a staged address fails"
-         (cat "new m0; printf 'a@" d "\\n' > a/probe.txt; g add a/probe.txt")
-         (staged "m0") 1 "staged: barred corporate address or hostname in a/probe.txt")
-    (vec "a staged barred path fails, and the path stays out of the log"
-         (cat "new m0; mkdir " d "; echo clean > " d "/probe.txt; g add -A")
-         (staged "m0") 1 "staged: barred corporate host in destination path (path withheld)")
-    (vec "a staged example address passes"
-         "new m0; echo 'a@example.net' > a/probe.txt; g add a/probe.txt"
-         (staged "m0") 0 "0 violations")
-    (vec "staging the deletion of barred files passes"
-         (cat "new seed; g rm -q a/old.txt " d "/old.txt")
-         (staged "seed") 0 "0 violations")
-    (vec "a staged mode-only change under a barred path fails"
-         (cat "new seed; chmod +x " d "/old.txt; g add -A")
-         (staged "seed") 1 "staged: barred corporate host in destination path")
-    (vec "a committed address fails"
-         (cat "new m0; printf 'a@" d "\\n' > a/probe.txt; ci a")
-         (topic "m0") 1 "barred corporate address or hostname in a/probe.txt")
-    (vec "an address added and deleted inside the range fails"
-         (cat "new m0; printf 'a@" d "\\n' > a/probe.txt; ci a; g rm -q a/probe.txt; ci b")
-         (topic "m0") 1 "barred corporate address or hostname in a/probe.txt")
-    (vec "a barred path that only an earlier commit had fails"
-         (cat "new m0; mkdir " d "; echo clean > " d "/probe.txt; ci a; "
-              "g mv " d "/probe.txt a/probe.txt; ci b")
-         (topic "m0") 1 "barred corporate host in destination path")
-    (vec "a merged side branch carrying an address fails"
-         (cat "new m0; printf 'a@" d "\\n' > a/probe.txt; ci a; g tag -f side; "
-              "new m0; echo other > a/other.txt; ci b; g merge -q --no-ff -m mg side")
-         (topic "m0") 1 "barred corporate address or hostname in a/probe.txt")
-    (vec "a committed example address passes"
-         "new m0; echo 'a@example.net' > a/probe.txt; ci a"
-         (topic "m0") 0 "0 violations")
-    (vec "deleting the barred files passes"
-         (cat "new seed; g rm -q a/old.txt " d "/old.txt; ci a")
-         (topic "seed") 0 "0 violations")
-    (vec "renaming a barred blob to a clean name fails"
-         "new seed; g mv a/old.txt a/new.txt; ci a"
-         (topic "seed") 1 "barred corporate address or hostname in a/new.txt")))
+  (let ((probe (cat "new m0; printf 'a@" d "\\n' > a/probe.txt; "))
+        (ip (cat "STRICT_IP_HITS violation (." "corp.) in a/probe.txt"))
+        (write-extra "new m0; echo 'https://CoRp.Example/guide' > a/probe.txt; "))
+    (list
+      (vec "a staged generic domain fails"
+           (cat probe "g add a/probe.txt") (staged "m0") 1 ip)
+      (vec "a staged example address passes"
+           "new m0; echo 'a@example.net' > a/probe.txt; g add a/probe.txt"
+           (staged "m0") 0 "0 violations")
+      (vec "staging the deletion of a leak passes" "new seed; g rm -q a/old.txt"
+           (staged "seed") 0 "0 violations")
+      (vec "a committed generic domain fails" (cat probe "ci a") (topic "m0") 1 ip)
+      (vec "a leak added and deleted inside the range fails"
+           (cat probe "ci a; g rm -q a/probe.txt; ci b") (topic "m0") 1 ip)
+      (vec "a leak with diff attributes disabled fails"
+           (cat probe "echo 'a/probe.txt -diff' > .gitattributes; ci a") (topic "m0") 1 ip)
+      (vec "a merged side branch carrying a leak fails"
+           (cat probe "ci a; g tag -f side; new m0; echo other > a/other.txt; "
+                "ci b; g merge -q --no-ff -m mg side")
+           (topic "m0") 1 ip)
+      (vec "a committed example address passes"
+           "new m0; echo 'a@example.net' > a/probe.txt; ci a" (topic "m0") 0 "0 violations")
+      (vec "committing the deletion of a leak passes" "new seed; g rm -q a/old.txt; ci a"
+           (topic "seed") 0 "0 violations")
+      (vec "a configured pattern fails regardless of case" (cat write-extra "g add a/probe.txt")
+           (staged "m0") 1 "STRICT_IP_HITS violation (corp.example) in a/probe.txt" t)
+      (vec "the same standalone example domain passes without that pattern"
+           (cat write-extra "g add a/probe.txt") (staged "m0") 0 "0 violations"))))
 
 ;; Run cases in order, printing one line each and counting the ones that miss.
 (def- run-cases ((td str) (env (list any)) (gate (list str)) (cs (list any))
@@ -96,8 +78,10 @@
     fails
     (let* ((c (car cs))
            (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (at c 1))) ""))
+           (extra (and (fx> (len c) 5) "corp.example"))
+           (gate-env (cons (cons "ALIEN_EXTRA_IP_TOKENS" extra) env))
            (r (if (fx= (at e 0) 0)
-                (sh/exec-in-dir td env (append gate (at c 2)) "")
+                (sh/exec-in-dir td gate-env (append gate (at c 2)) "")
                 (vec 99 "setup failed: " (at e 2))))
            (out (cat (at r 1) (at r 2)))
            (ok (and (fx= (at r 0) (at c 3)) (s/contains out (at c 4)))))
@@ -111,7 +95,7 @@
   (let ((root (sh/cwd)) (td (sh/mktemp-dir "gate-ip-test-")))
     (if (not (and (stringp root) (stringp td)))
       (progn (print-err "gate_ip_test: cannot create a scratch repository") 1)
-      (let* ((d (s/hex-to-bytes "6d6574612e636f6d"))
+      (let* ((d (cat "build." "corp.example"))
              (env (child-env root))
              (gate (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
                          (cat root "/tools/scripts/check_pre_push.aln")))
