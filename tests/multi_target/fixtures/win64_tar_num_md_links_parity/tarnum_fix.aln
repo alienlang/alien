@@ -1,0 +1,339 @@
+;;; Tar numeric, PAX, path and Windows-device parity probe for compress.tar_num.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+(import compress.tar_num :as tn)
+(import result :as res)
+(import str :as s)
+
+;; FNV-1a 32-bit step.
+(def- fnv-step ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h b) 16777619) 4294967295))
+
+;; Fold of raw string bytes from i.
+(def- fnv-from ((txt str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len txt)) h (fnv-from txt (fx+ i 1) (fnv-step h (byte txt i)))))
+
+;; FNV-1a 32 of raw string bytes.
+(def- fnv-str ((txt str)) -> i64 (fnv-from txt 0 2166136261))
+
+;; Hex of raw bytes.
+(def- hexs ((txt str)) -> str (s/bytes-to-hex txt))
+
+;; Print one row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (progn (print (cat label "=" val)) 0))
+
+;; Show a decimal-digit count with input hash.
+(def- show-dec ((v i64)) -> str
+  (let ((t (str v))) (cat (str (tn/dec-digits v)) ":" (str (fnv-str t)) ":" (str (len t)))))
+
+;; Show a PAX record length with input hash.
+(def- show-paxlen ((k i64) (v i64)) -> str
+  (cat (str (tn/pax-rec-len k v)) ":" (str k) "," (str v)))
+
+;; Show a pushed PAX record as length, hex and hash.
+(def- show-paxpush ((key str) (val str)) -> str
+  (let* ((sb (strbuf-to-str (tn/pax-push-record! (strbuf-new 128) key val))))
+    (cat (str (len sb)) ":" (hexs sb) ":" (str (fnv-str sb)))))
+
+;; Show a Result i64 with the input hash.
+(def- show-res ((r (res/Result i64 str)) (h i64)) -> str
+  (match r
+    ((res/Ok v) (cat "Ok:" (str v) ":" (str h)))
+    ((res/Err e) (cat "Err:" e ":" (str h)))))
+
+;; Show an ustar split with both parts hashed.
+(def- show-ustar ((p any) (h i64)) -> str
+  (if (null p)
+    (cat "nil:" (str h))
+    (let ((a (car p)) (b (cdr p)))
+      (cat (str (len a)) ":" (hexs a) ":" (str (len b)) ":" (hexs b) ":" (str h)))))
+
+;; Show a bool with input hash.
+(def- show-bit ((b bool) (h i64)) -> str
+  (cat (if b "1" "0") ":" (str h)))
+
+;; Decimal digit counts across distinct magnitudes.
+(def- check-decdigits () -> i64 !io
+  (progn
+    (emit "tar.dec.9" (show-dec 9))
+    (emit "tar.dec.10" (show-dec 10))
+    (emit "tar.dec.100" (show-dec 100))
+    (emit "tar.dec.999" (show-dec 999))
+    (emit "tar.dec.1000" (show-dec 1000))
+    (emit "tar.dec.10000" (show-dec 10000))
+    (emit "tar.dec.12345" (show-dec 12345))
+    (emit "tar.dec.100000" (show-dec 100000))
+    (emit "tar.dec.987654321" (show-dec 987654321))
+    0))
+
+;; PAX record lengths on asymmetric pairs plus fixed-point crossings.
+(def- check-paxlen () -> i64 !io
+  (progn
+    (emit "tar.paxlen.90x5" (show-paxlen 90 5))
+    (emit "tar.paxlen.42x53" (show-paxlen 42 53))
+    (emit "tar.paxlen.3x9" (show-paxlen 3 9))
+    (emit "tar.paxlen.9x3" (show-paxlen 9 3))
+    (emit "tar.paxlen.42x17" (show-paxlen 42 17))
+    (emit "tar.paxlen.96x4" (show-paxlen 96 4))
+    (emit "tar.paxlen.995x2" (show-paxlen 995 2))
+    0))
+
+;; PAX record bytes on distinct key and value payloads.
+(def- check-paxpush () -> i64 !io
+  (progn
+    (emit "tar.paxpush.path" (show-paxpush "path" "a/b/c.txt"))
+    (emit "tar.paxpush.size" (show-paxpush "size" "4096"))
+    (emit "tar.paxpush.mtime" (show-paxpush "mtime" "1691234567.89"))
+    (emit "tar.paxpush.link" (show-paxpush "linkpath" "x/y/zw"))
+    0))
+
+;; SWAR octal word collapse on three distinct packed words.
+(def- check-octal-word7 () -> i64 !io
+  (progn
+    (emit "tar.word7.a" (cat (str (tn/octal-word7 1234567890123)) ":1234567890123"))
+    (emit "tar.word7.b" (cat (str (tn/octal-word7 987654321098)) ":987654321098"))
+    (emit "tar.word7.c" (cat (str (tn/octal-word7 424242424242)) ":424242424242"))
+    0))
+
+;; Strict octal fields at non-zero offsets with distinct digits.
+(def- check-octal-strict () -> i64 !io
+  (progn
+    (emit "tar.oct.0644" (show-res (tn/tar-parse-octal-strict "0000644" 0 7) 11))
+    (emit "tar.oct.off3" (show-res (tn/tar-parse-octal-strict "XX0000644" 2 9) 13))
+    (emit "tar.oct.spaces" (show-res (tn/tar-parse-octal-strict "  777  " 0 7) 17))
+    (emit "tar.oct.11digit" (show-res (tn/tar-parse-octal-strict "00000012345" 0 11) 19))
+    (emit "tar.oct.baddig" (show-res (tn/tar-parse-octal-strict "0000eight" 0 9) 23))
+    (emit "tar.oct.garbage" (show-res (tn/tar-parse-octal-strict "0000644 X" 0 9) 29))
+    (emit "tar.oct.empty" (show-res (tn/tar-parse-octal-strict "  " 0 2) 31))
+    (emit "tar.oct.eight" (show-res (tn/tar-parse-octal-strict "0000648" 0 7) 239))
+    (emit "tar.oct.max" (show-res (tn/tar-parse-octal-strict "77777777777777777770" 0 20) 241))
+    (emit "tar.oct.nul7" (show-res (tn/tar-parse-octal-strict (cat "0000644" (bytes-byte 0)) 0 8) 251))
+    (emit "tar.oct.nul11" (show-res (tn/tar-parse-octal-strict (cat "00000012345" (bytes-byte 0)) 0 12) 253))
+    (emit "tar.oct.overflow" (show-res (tn/tar-parse-octal-strict "100000000000000000000" 0 21) 255))
+    (emit "tar.oct.invalidfield" (show-res (tn/tar-parse-octal-strict (cat (bytes-byte 0) "ABC") 0 4) 257))
+    (emit "tar.oct.eight8" (show-res (tn/tar-parse-octal-strict "00000008" 0 8) 259))
+    (emit "tar.oct.nine9" (show-res (tn/tar-parse-octal-strict "00000000090" 0 11) 262))
+    0))
+
+;; Tar numeric fields across octal, empty and base-256 branches.
+(def- check-parse-num () -> i64 !io
+  (let* ((pos256 (cat (bytes-byte 128) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 7)))
+         (pos256x (cat (bytes-byte 128) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 7)))
+         (pos300 (cat (bytes-byte 128) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1) (bytes-byte 44)))
+         (b256ovf (cat (bytes-byte 128) (bytes-byte 5) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 7)))
+         (neg256 (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 248))))
+    (progn
+      (emit "tar.len.oct" (show-res (tn/parse-tar-num "0000644" 0 7 nil nil) 37))
+      (emit "tar.len.empty-ok" (show-res (tn/parse-tar-num "   " 0 3 t nil) 41))
+      (emit "tar.len.empty-no" (show-res (tn/parse-tar-num "   " 0 3 nil nil) 43))
+      (emit "tar.len.pos256" (show-res (tn/parse-tar-num pos256 0 8 nil nil) 47))
+      (emit "tar.len.pos256x" (show-res (tn/parse-tar-num pos256x 0 12 nil nil) 233))
+      (emit "tar.len.neg-ok" (show-res (tn/parse-tar-num neg256 0 8 nil t) 53))
+      (emit "tar.len.neg-no" (show-res (tn/parse-tar-num neg256 0 8 nil nil) 59))
+      (emit "tar.len.pos300" (show-res (tn/parse-tar-num pos300 0 8 nil nil) 265))
+      (emit "tar.len.overflow" (show-res (tn/parse-tar-num b256ovf 0 12 nil nil) 267))
+      (emit "tar.len.bad256" (show-res (tn/parse-tar-num (cat (bytes-byte 144) (bytes-byte 1)) 0 2 nil t) 61))
+      0)))
+
+;; Strict decimal fields at distinct offsets and overflow boundary.
+(def- check-dec () -> i64 !io
+  (progn
+    (emit "tar.dparse.12345" (show-res (tn/tar-parse-dec "12345" 0 5) 67))
+    (emit "tar.dparse.off2" (show-res (tn/tar-parse-dec "AB27022025" 2 10) 71))
+    (emit "tar.dparse.thresh" (show-res (tn/tar-parse-dec "115292150460684697" 0 18) 73))
+    (emit "tar.dparse.maxplus" (show-res (tn/tar-parse-dec "1152921504606846975" 0 19) 235))
+    (emit "tar.dparse.over" (show-res (tn/tar-parse-dec "1152921504606846976" 0 19) 79))
+    (emit "tar.dparse.bad" (show-res (tn/tar-parse-dec "12A45" 0 5) 83))
+    (emit "tar.dparse.nines" (show-res (tn/tar-parse-dec "9999999999999999999" 0 19) 269))
+    (emit "tar.dparse.empty" (show-res (tn/tar-parse-dec "ABC" 0 0) 89))
+    0))
+
+;; PAX mtime values with fractions, negatives and refusals.
+(def- check-paxmtime () -> i64 !io
+  (progn
+    (emit "tar.mtime.frac" (show-res (tn/parse-pax-mtime "1691234567.89") 97))
+    (emit "tar.mtime.neg" (show-res (tn/parse-pax-mtime "-42.5") 101))
+    (emit "tar.mtime.int" (show-res (tn/parse-pax-mtime "987654321") 103))
+    (emit "tar.mtime.baddot" (show-res (tn/parse-pax-mtime "12.") 107))
+    (emit "tar.mtime.min" (show-res (tn/parse-pax-mtime "-1152921504606846976") 109))
+    (emit "tar.mtime.bad" (show-res (tn/parse-pax-mtime "abc") 113))
+    (emit "tar.mtime.negmin" (show-res (tn/parse-pax-mtime "-1152921504606846977") 271))
+    (emit "tar.mtime.dash" (show-res (tn/parse-pax-mtime "-") 273))
+    (emit "tar.mtime.neg1a" (show-res (tn/parse-pax-mtime "-1a") 275))
+    (emit "tar.mtime.fracx" (show-res (tn/parse-pax-mtime "12.x") 277))
+    (emit "tar.mtime.frac3x" (show-res (tn/parse-pax-mtime "12.3x") 279))
+    (emit "tar.mtime.empty" (show-res (tn/parse-pax-mtime "") 127))
+    0))
+
+;; Signed-byte sums from non-zero bases and accumulators.
+(def- check-sum () -> i64 !io
+  (progn
+    (emit "tar.sum.hello" (cat (str (tn/sum-i8-loop "hello" 0 5 17)) ":17:5"))
+    (emit "tar.sum.off2" (cat (str (tn/sum-i8-loop "ZZhelloZZ" 2 7 1000)) ":1000:5"))
+    (emit "tar.sum.high" (cat (str (tn/sum-i8-loop (cat (bytes-byte 200) (bytes-byte 50) (bytes-byte 127)) 0 3 999)) ":999:3"))
+    (emit "tar.sum.neg" (cat (str (tn/sum-i8-loop (cat (bytes-byte 255) (bytes-byte 128)) 0 2 7)) ":7:2"))
+    0))
+
+;; Slash split search on asymmetric windows.
+(def- check-find-split () -> i64 !io
+  (progn
+    (emit "tar.find.a" (str (tn/tar-find-split "a/b/c/d" 6 0)))
+    (emit "tar.find.b" (str (tn/tar-find-split "aaa/bbb/ccc" 10 3)))
+    (emit "tar.find.c" (str (tn/tar-find-split "noslash-here" 11 0)))
+    (emit "tar.find.d" (str (tn/tar-find-split "x/y" 2 1)))
+    0))
+
+;; USTAR splits with nil and distinct prefix lengths.
+(def- check-ustar () -> i64 !io
+  (let* ((p1 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn")
+         (p2 "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp/qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+         (p3 "short/none")
+         (p155 (cat (s/repeat "a" 155) "/" (s/repeat "n" 50))))
+    (progn
+      (emit "tar.ustar.p1" (show-ustar (tn/tar-ustar-split p1) 131))
+      (emit "tar.ustar.p2" (show-ustar (tn/tar-ustar-split p2) 137))
+      (emit "tar.ustar.p3" (show-ustar (tn/tar-ustar-split p3) 139))
+      (emit "tar.ustar.flat" (show-ustar (tn/tar-ustar-split "onlybasename-no-slash-after-thirty-two-chars-a-very-long-name-000") 149))
+      (emit "tar.ustar.p155" (show-ustar (tn/tar-ustar-split p155) 237))
+      (emit "tar.ustar.p156" (show-ustar (tn/tar-ustar-split (cat (s/repeat "a" 156) "/" (s/repeat "n" 50))) 281))
+      (emit "tar.ustar.name100" (show-ustar (tn/tar-ustar-split (cat (s/repeat "a" 50) "/" (s/repeat "n" 100))) 283))
+      (emit "tar.ustar.name101" (show-ustar (tn/tar-ustar-split (cat (s/repeat "a" 50) "/" (s/repeat "n" 101))) 285))
+      (emit "tar.ustar.emptypre" (show-ustar (tn/tar-ustar-split (cat "/" (s/repeat "n" 50))) 287))
+      (emit "tar.ustar.emptyname" (show-ustar (tn/tar-ustar-split (cat (s/repeat "a" 50) "/")) 289))
+      0)))
+
+;; ASCII fallback at non-zero offsets over mixed bytes.
+(def- check-fallback () -> i64 !io
+  (let* ((raw (cat "XX" (bytes-byte 1) "AB" (bytes-byte 200) "CD"))
+         (out1 (tn/ascii-fallback-loop raw 2 7 (strbuf-new 10)))
+         (out2 (tn/ascii-fallback-loop "plain/path/name.txt" 3 15 (strbuf-new 20)))
+         (out3 (tn/ascii-fallback-loop "XXA B" 2 5 (strbuf-new 10))))
+    (progn
+      (emit "tar.fallback.mix" (cat (str (len out1)) ":" (hexs out1) ":" (str (fnv-str out1))))
+      (emit "tar.fallback.off3" (cat (str (len out2)) ":" (hexs out2) ":" (str (fnv-str out2))))
+      (emit "tar.fallback.space" (cat (str (len out3)) ":" (hexs out3) ":" (str (fnv-str out3))))
+      (emit "tar.fallback.bound" (cat (str (len (tn/ascii-fallback-loop (cat "X" (bytes-byte 31) (bytes-byte 126) (bytes-byte 127) "Y") 1 4 (strbuf-new 10)))) ":" (hexs (tn/ascii-fallback-loop (cat "X" (bytes-byte 31) (bytes-byte 126) (bytes-byte 127) "Y") 1 4 (strbuf-new 10))) ":" (str (fnv-str (tn/ascii-fallback-loop (cat "X" (bytes-byte 31) (bytes-byte 126) (bytes-byte 127) "Y") 1 4 (strbuf-new 10))))))
+      0)))
+
+;; Flat key vector growth and full content dump.
+(def- check-keys () -> i64 !io
+  (let* (((empty (!vec str)) (vec-make 16 ""))
+         ((v0 (!vec str)) (tn/tar-keys-push empty 0 "alpha-key"))
+         ((v1 (!vec str)) (tn/tar-keys-push v0 1 "beta-key"))
+         ((v2 (!vec str)) (tn/tar-keys-push v1 2 "gamma-key-42"))
+         (n (vec-len v2))
+         (joined3 (keys-joined v2))
+         ((grown (!vec str)) (grow-keys 17)))
+    (progn
+      (emit "tar.keys.3" (cat (str n) ":" (hexs joined3) ":" (str (fnv-str joined3))))
+      (emit "tar.keys.grow" (cat (str (vec-len grown)) ":" (str (fnv-str (keys-joined grown)))))
+      0)))
+
+;; Helper building 17 keys to cross the 16-slot growth edge.
+(def- grow-keys ((n i64)) -> (!vec str)
+  (let (((empty (!vec str)) (vec-make 0 ""))) (grow-keys-loop empty 0 n)))
+
+;; Recursive builder for grown key vectors.
+(def- grow-keys-loop ((v (!vec str)) (i i64) (n i64)) -> (!vec str)
+  (if (fx>= i n)
+    v
+    (grow-keys-loop (tn/tar-keys-push v i (cat "key-" (str i))) (fx+ i 1) n)))
+
+;; Join keys in index order for hashing.
+(def- keys-joined ((v (&vec str))) -> str
+  (keys-joined-loop v 0 (vec-len v) ""))
+
+;; Recursive join of key vector contents.
+(def- keys-joined-loop ((v (&vec str)) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (keys-joined-loop v (fx+ i 1) n (cat acc (str (at v i)) ";"))))
+
+;; Wrap-around probe placing a second tag past the last slot.
+(def- ht-wrap-row () -> str
+  (let* (((h0 !i64-vec) (i64-vec-make 19 0))
+         ((h1 !i64-vec) (tn/tar-ht-place h0 3333 15 15))
+         ((h2 !i64-vec) (tn/tar-ht-place h1 4444 15 15)))
+    (cat (str (i64-vec-ref h2 3)) ":" (str (i64-vec-ref h2 18)) ":" (ht-dump h2 0 19 ""))))
+
+;; Open-addressing placement with a collision probe.
+(def- check-ht () -> i64 !io
+  (let* (((h0 !i64-vec) (i64-vec-make 19 0))
+         ((h1 !i64-vec) (tn/tar-ht-place h0 1111 5 15))
+         ((h2 !i64-vec) (tn/tar-ht-place h1 2222 5 15))
+         (dump (ht-dump h2 0 19 ""))
+         ((solo !i64-vec) (tn/tar-ht-place (i64-vec-make 19 0) 7777 9 15)))
+    (progn
+      (emit "tar.ht.probe" (cat (str (i64-vec-ref h2 8)) ":" (str (i64-vec-ref h2 9)) ":" dump))
+      (emit "tar.ht.solo" (cat (str (i64-vec-ref solo 12)) ":9"))
+      (emit "tar.ht.wrap" (ht-wrap-row))
+      0)))
+
+;; Dump every hash-table slot in order.
+(def- ht-dump ((v &i64-vec) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (ht-dump v (fx+ i 1) n (cat acc (str (i64-vec-ref v i)) ";"))))
+
+;; Sorted persistent map dump for key copies.
+(def- check-pmap () -> i64 !io
+  (let* ((keys (vec "delta" "alpha" "delta" "beta-9"))
+         (m (tn/tar-keys->pmap keys 0 4 (make-map)))
+         (ks (s/sort-strings (map-keys m)))
+         (joined (string-join ks "|")))
+    (progn
+      (emit "tar.pmap.sorted" (cat (str (map-len m)) ":" joined ":" (str (fnv-str joined))))
+      (emit "tar.pmap.has" (cat (if (has m "alpha") "1" "0") (if (has m "delta") "1" "0") (if (has m "zzz") "1" "0")))
+      0)))
+
+;; Windows device checks at non-zero segment offsets.
+(def- check-winseg () -> i64 !io
+  (progn
+    (emit "tar.seg.con" (show-bit (tn/win-device-seg? "CON.txt" 0 7) 151))
+    (emit "tar.seg.com1" (show-bit (tn/win-device-seg? "xv/com1.txt" 3 11) 157))
+    (emit "tar.seg.nul" (show-bit (tn/win-device-seg? "vy/NUL " 3 7) 163))
+    (emit "tar.seg.aux" (show-bit (tn/win-device-seg? "AUX" 0 3) 167))
+    (emit "tar.seg.clock" (show-bit (tn/win-device-seg? "CLOCK$" 0 6) 173))
+    (emit "tar.seg.normal" (show-bit (tn/win-device-seg? "readme.txt" 0 10) 179))
+    (emit "tar.seg.comx" (show-bit (tn/win-device-seg? "COMx" 0 4) 181))
+    (emit "tar.seg.prn" (show-bit (tn/win-device-seg? "PRN.txt" 0 7) 291))
+    (emit "tar.seg.com0" (show-bit (tn/win-device-seg? "COM0" 0 4) 293))
+    (emit "tar.seg.com10" (show-bit (tn/win-device-seg? "COM10" 0 5) 295))
+    (emit "tar.seg.config" (show-bit (tn/win-device-seg? "CONFIG" 0 6) 297))
+    (emit "tar.seg.nullify" (show-bit (tn/win-device-seg? "nullify" 0 7) 299))
+    (emit "tar.seg.nulcolon" (show-bit (tn/win-device-seg? "NUL:x" 0 5) 302))
+    (emit "tar.seg.concolon" (show-bit (tn/win-device-seg? "CON:ads" 0 7) 303))
+    0))
+
+;; Windows device paths across components and offsets.
+(def- check-winpath () -> i64 !io
+  (progn
+    (emit "tar.path.nul" (show-bit (tn/win-device-path? "a/b/NUL/c" 0 9) 191))
+    (emit "tar.path.aux" (show-bit (tn/win-device-path? "zz/aux.txt" 0 10) 193))
+    (emit "tar.path.normal" (show-bit (tn/win-device-path? "a/b/normal/c" 0 12) 197))
+    (emit "tar.path.off2" (show-bit (tn/win-device-path? "QQa/COM9/data" 2 13) 199))
+    (emit "tar.path.lpt" (show-bit (tn/win-device-path? "x/LPT3" 0 6) 211))
+    0))
+
+;; Main probe.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (check-decdigits)
+    (check-paxlen)
+    (check-paxpush)
+    (check-octal-word7)
+    (check-octal-strict)
+    (check-parse-num)
+    (check-dec)
+    (check-paxmtime)
+    (check-sum)
+    (check-find-split)
+    (check-ustar)
+    (check-fallback)
+    (check-keys)
+    (check-ht)
+    (check-pmap)
+    (check-winseg)
+    (check-winpath)
+    (print "complete")
+    0))

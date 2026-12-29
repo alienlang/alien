@@ -1,0 +1,222 @@
+;;; Markdown link scanner parity probe for doc.markdown_links.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+(import doc.markdown_links :as ml)
+(import str :as s)
+
+;; FNV-1a 32-bit step.
+(def- fnv-step ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h b) 16777619) 4294967295))
+
+;; Fold of raw string bytes from i.
+(def- fnv-from ((txt str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len txt)) h (fnv-from txt (fx+ i 1) (fnv-step h (byte txt i)))))
+
+;; FNV-1a 32 of raw string bytes.
+(def- fnv-str ((txt str)) -> i64 (fnv-from txt 0 2166136261))
+
+;; Hex of raw bytes.
+(def- hexs ((txt str)) -> str (s/bytes-to-hex txt))
+
+;; Print one row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (progn (print (cat label "=" val)) 0))
+
+;; Show a normalized label as length, hex and hash.
+(def- show-norm ((txt str)) -> str
+  (let ((out (ml/normalize-label txt)))
+    (cat (str (len out)) ":" (hexs out) ":" (str (fnv-str out)) ":" (str (fnv-str txt)))))
+
+;; Show a two-tuple or nil with input hash.
+(def- show-t2 ((r any) (h i64)) -> str
+  (if (null r)
+    (cat "nil:" (str h))
+    (let ((a (str (at r 0))) (p (str (at r 1))))
+      (cat (str (len a)) ":" (hexs a) ":" p ":" (str (fnv-str a)) ":" (str h)))))
+
+;; Show a three-tuple or nil with input hash.
+(def- show-t3 ((r any) (h i64)) -> str
+  (if (null r)
+    (cat "nil:" (str h))
+    (let ((a (str (at r 0))) (b (str (at r 1))) (p (str (at r 2))))
+      (cat (str (len a)) ":" (hexs a) ":" (str (len b)) ":" (hexs b) ":" p ":" (str (fnv-str a)) ":" (str (fnv-str b)) ":" (str h)))))
+
+;; Show a number with input hash.
+(def- show-int ((v i64) (h i64)) -> str
+  (cat (str v) ":" (str h)))
+
+;; Show a bool with input hash.
+(def- show-bit ((b bool) (h i64)) -> str
+  (cat (if b "1" "0") ":" (str h)))
+
+;; Label normalization on mixed case and whitespace.
+(def- check-norm () -> i64 !io
+  (progn
+    (emit "md.norm.mixed" (show-norm "  HeLLo   WorLD  "))
+    (emit "md.norm.tab" (show-norm "Foo  Bar\tBaz  "))
+    (emit "md.norm.single" (show-norm "MiXeD123"))
+    (emit "md.norm.collapse" (show-norm "x  y   z"))
+    (emit "md.norm.keep" (show-norm "already fine"))
+    0))
+
+;; Link label scans from non-zero starts.
+(def- check-label () -> i64 !io
+  (progn
+    (emit "md.label.basic" (show-t2 (ml/scan-link-label-loop "xxHello World]" 2 14 2 1002 nil) 201))
+    (emit "md.label.esc" (show-t2 (ml/scan-link-label-loop "a\\]b]" 0 5 0 1000 nil) 203))
+    (emit "md.label.nested" (show-t2 (ml/scan-link-label-loop "ab[cd]" 0 6 0 1000 nil) 205))
+    (emit "md.label.blank" (show-t2 (ml/scan-link-label-loop "   ]" 0 4 0 1000 nil) 207))
+    (emit "md.label.unterm" (show-t2 (ml/scan-link-label-loop "no bracket end" 0 14 0 1000 nil) 209))
+    (emit "md.label.off3" (show-t2 (ml/scan-link-label-loop "preMy Label]" 3 12 3 1003 nil) 211))
+    (emit "md.label.999good" (show-t2 (ml/scan-link-label-loop (cat (s/repeat "a" 999) "]") 0 1000 0 999 nil) 307))
+    (emit "md.label.1000bad" (show-t2 (ml/scan-link-label-loop (cat (s/repeat "a" 1000) "]") 0 1001 0 999 nil) 309))
+    (emit "md.label.z" (show-t2 (ml/scan-link-label-loop "Z]" 0 2 0 1000 nil) 311))
+    (emit "md.label.trailing" (show-t2 (ml/scan-link-label-loop "a ]" 0 3 0 1000 nil) 313))
+    (emit "md.label.leading" (show-t2 (ml/scan-link-label-loop " a]" 0 3 0 1000 nil) 315))
+    (emit "md.label.break" (show-t2 (ml/scan-link-label-loop "a\nb]" 0 4 0 1000 nil) 317))
+    (emit "md.label.escquote" (show-t2 (ml/scan-link-label-loop "\\]" 0 2 0 1000 nil) 319))
+    0))
+
+;; URI scheme scans with limits and bad bytes.
+(def- check-scheme () -> i64 !io
+  (progn
+    (emit "md.scheme.http" (show-int (ml/scan-autolink-scheme "http:rest" 0 9 33) 213))
+    (emit "md.scheme.weird" (show-int (ml/scan-autolink-scheme "a+b-c.d:e" 0 9 33) 215))
+    (emit "md.scheme.bad" (show-int (ml/scan-autolink-scheme "ht!tp:xx" 0 8 33) 217))
+    (emit "md.scheme.lim" (show-int (ml/scan-autolink-scheme "httpsx:rest" 0 11 4) 219))
+    (emit "md.scheme.off2" (show-int (ml/scan-autolink-scheme "QZmailto:?" 2 10 35) 221))
+    (emit "md.scheme.32good" (show-int (ml/scan-autolink-scheme (cat (s/repeat "a" 32) ":x") 0 34 32) 321))
+    (emit "md.scheme.33bad" (show-int (ml/scan-autolink-scheme (cat (s/repeat "a" 33) ":x") 0 35 32) 323))
+    0))
+
+;; URI body scans to the closing bracket.
+(def- check-uri-end () -> i64 !io
+  (progn
+    (emit "md.uri.basic" (show-int (ml/scan-autolink-uri-end "example.com>" 0 12 2048) 223))
+    (emit "md.uri.space" (show-int (ml/scan-autolink-uri-end "a b>c" 0 5 2048) 225))
+    (emit "md.uri.lt" (show-int (ml/scan-autolink-uri-end "ab<cd>" 0 6 2048) 227))
+    (emit "md.uri.eof" (show-int (ml/scan-autolink-uri-end "no bracket" 0 10 2048) 229))
+    (emit "md.uri.off2" (show-int (ml/scan-autolink-uri-end "XXpath/to/page>" 2 15 2050) 231))
+    (emit "md.uri.2048good" (show-int (ml/scan-autolink-uri-end (cat (s/repeat "a" 2048) ">x") 0 2050 2048) 325))
+    (emit "md.uri.2049bad" (show-int (ml/scan-autolink-uri-end (cat (s/repeat "a" 2049) ">x") 0 2051 2048) 327))
+    0))
+
+;; Email autolink scans with hyphens and refusals.
+(def- check-email () -> i64 !io
+  (let* ((long63 (cat "a@" (s/repeat "a" 63) ".b>")))
+    (progn
+      (emit "md.email.basic" (show-int (ml/scan-email-autolink "foo@bar.com>" 0 12 256 0) 233))
+      (emit "md.email.hyphen" (show-int (ml/scan-email-autolink "a-b@x-y.z>" 0 10 256 0) 235))
+      (emit "md.email.nolocal" (show-int (ml/scan-email-autolink "@bar.com>" 0 9 256 0) 237))
+      (emit "md.email.trailhy" (show-int (ml/scan-email-autolink "foo@bar->" 0 9 256 0) 239))
+      (emit "md.email.off2" (show-int (ml/scan-email-autolink "ZZuser@host.info>" 2 17 258 2) 241))
+      (emit "md.email.long63" (show-int (ml/scan-email-autolink long63 0 (len long63) 256 0) 253))
+      (emit "md.email.256good" (show-int (ml/scan-email-autolink (cat "a@" (s/repeat "b" 63) "." (s/repeat "b" 63) "." (s/repeat "b" 63) "." (s/repeat "b" 62) ">") 0 257 256 0) 329))
+      (emit "md.email.257bad" (show-int (ml/scan-email-autolink (cat "a@" (s/repeat "b" 63) "." (s/repeat "b" 63) "." (s/repeat "b" 63) "." (s/repeat "b" 63) ">") 0 258 256 0) 331))
+      (emit "md.email.plus" (show-int (ml/scan-email-autolink "a+b@c.d>" 0 8 256 0) 333))
+      (emit "md.email.dot" (show-int (ml/scan-email-autolink "a.@c.d>" 0 7 256 0) 335))
+      (emit "md.email.under" (show-int (ml/scan-email-autolink "a_b@c.d>" 0 8 256 0) 337))
+      (emit "md.email.quote" (show-int (ml/scan-email-autolink "a\"b@c.d>" 0 8 256 0) 339))
+      (emit "md.email.bhyphendot" (show-int (ml/scan-email-autolink "a@b-.c>" 0 7 256 0) 341))
+      (emit "md.email.dashb" (show-int (ml/scan-email-autolink "a@-b.c>" 0 7 256 0) 343))
+      (emit "md.email.bdotdotc" (show-int (ml/scan-email-autolink "a@b..c>" 0 7 256 0) 345))
+      0)))
+
+;; Whitespace skips with single newlines.
+(def- check-ws () -> i64 !io
+  (progn
+    (emit "md.ws.spaces" (show-int (ml/skip-link-ws "  \t  xx" 0 7) 243))
+    (emit "md.ws.nl" (show-int (ml/skip-link-ws " \n  yy" 0 6) 245))
+    (emit "md.ws.twonl" (show-int (ml/skip-link-ws "\n\nzz" 0 4) 247))
+    (emit "md.ws.off3" (show-int (ml/skip-link-ws "QQQ \t\n  ww" 3 10) 249))
+    0))
+
+;; Shortcut label validity with escapes and brackets.
+(def- check-shortcut () -> i64 !io
+  (progn
+    (emit "md.short.ok" (show-bit (ml/shortcut-label-valid-p "plain Label 42" 0 14 nil) 251))
+    (emit "md.short.bracket" (show-bit (ml/shortcut-label-valid-p "ab[cd" 0 5 nil) 253))
+    (emit "md.short.esc" (show-bit (ml/shortcut-label-valid-p "a\\]b" 0 4 nil) 255))
+    (emit "md.short.blank" (show-bit (ml/shortcut-label-valid-p "   " 0 3 nil) 257))
+    (emit "md.short.plainbool" (show-bit (ml/shortcut-label-valid-p "w9" 0 2 t) 259))
+    (emit "md.short.rbrack" (show-bit (ml/shortcut-label-valid-p "ab]cd" 0 5 nil) 243))
+    0))
+
+;; Link destinations across angle and bare forms.
+(def- check-dest () -> i64 !io
+  (progn
+    (emit "md.dest.angle" (show-t2 (ml/parse-link-dest "<https://example.com/a.b>" 0 25) 261))
+    (emit "md.dest.bare" (show-t2 (ml/parse-link-dest "https://x/y_1" 0 13) 263))
+    (emit "md.dest.parens" (show-t2 (ml/parse-link-dest "https://x/y_(z)" 0 15) 265))
+    (emit "md.dest.emptyparen" (show-t2 (ml/parse-link-dest "/path)" 0 6) 267))
+    (emit "md.dest.off2" (show-t2 (ml/parse-link-dest "QQ<http://h/p q>" 2 16) 269))
+    (emit "md.dest.escparen" (show-t2 (ml/parse-link-dest "a\\(b" 0 4) 271))
+    (emit "md.dest.angle-nl" (show-t2 (ml/parse-link-dest "<a\nb>" 0 5) 245))
+    (emit "md.dest.aparen" (show-t2 (ml/parse-link-dest "a(b" 0 3) 347))
+    (emit "md.dest.aparen-sp" (show-t2 (ml/parse-link-dest "a(b " 0 4) 349))
+    (emit "md.dest.escparen2" (show-t2 (ml/parse-link-dest "a\\)b)" 0 5) 351))
+    (emit "md.dest.empty" (show-t2 (ml/parse-link-dest " " 0 1) 353))
+    (emit "md.dest.del" (show-t2 (ml/parse-link-dest (cat "ab" (bytes-byte 127) "c") 0 4) 355))
+    (emit "md.dest.anglt" (show-t2 (ml/parse-link-dest "<a<b>" 0 5) 357))
+    (emit "md.dest.angleesc" (show-t2 (ml/parse-link-dest "<a\\>b>" 0 6) 359))
+    0))
+
+;; Link titles across quote styles.
+(def- check-title () -> i64 !io
+  (progn
+    (emit "md.title.dquote" (show-t2 (ml/parse-link-title "\"Hello Title\"" 0 13) 273))
+    (emit "md.title.squote" (show-t2 (ml/parse-link-title "'It is\\'s ok'" 0 13) 275))
+    (emit "md.title.paren" (show-t2 (ml/parse-link-title "(A Title)" 0 9) 277))
+    (emit "md.title.unclosed" (show-t2 (ml/parse-link-title "\"no end" 0 7) 279))
+    (emit "md.title.off2" (show-t2 (ml/parse-link-title "QQ\"Off Title\"" 2 13) 281))
+    (emit "md.title.paren-lp" (show-t2 (ml/parse-link-title "(a\\(b(c)" 0 8) 247))
+    (emit "md.title.parenescopen" (show-t2 (ml/parse-link-title "(a\\(b)" 0 6) 367))
+    (emit "md.title.parenescclose" (show-t2 (ml/parse-link-title "(a\\)b)" 0 6) 369))
+    (emit "md.title.entity" (show-t2 (ml/parse-link-title "\"a&amp;b\"" 0 9) 371))
+    (emit "md.title.wrongopener" (show-t2 (ml/parse-link-title "x" 0 1) 373))
+    0))
+
+;; Autolinks for URIs and emails with safety gates.
+(def- check-autolink () -> i64 !io
+  (progn
+    (emit "md.auto.uri" (show-t3 (ml/try-parse-autolink "<https://example.com>" 0 21 20) 283))
+    (emit "md.auto.email" (show-t3 (ml/try-parse-autolink "<foo@bar.com>" 0 13 12) 285))
+    (emit "md.auto.short" (show-t3 (ml/try-parse-autolink "<a:b>" 0 5 4) 287))
+    (emit "md.auto.plain" (show-t3 (ml/try-parse-autolink "no-bracket" 0 10 9) 289))
+    (emit "md.auto.off2" (show-t3 (ml/try-parse-autolink "QQ<http://h/x>" 2 14 13) 291))
+    (emit "md.auto.entity" (show-t3 (ml/try-parse-autolink "<http://h/a&amp;b>" 0 18 17) 249))
+    (emit "md.auto.ab" (show-t3 (ml/try-parse-autolink "<a@b>" 0 5 4) 361))
+    (emit "md.auto.uri-del" (show-t3 (ml/try-parse-autolink (cat "<http://h/a" (bytes-byte 127) "b>") 0 14 13) 363))
+    (emit "md.auto.uri-ctrl" (show-t3 (ml/try-parse-autolink (cat "<http://h/" (bytes-byte 1) ">") 0 12 11) 365))
+    0))
+
+;; Inline link tails with destinations and titles.
+(def- check-tail () -> i64 !io
+  (progn
+    (emit "md.tail.angle-title" (show-t3 (ml/parse-inline-link-tail "<https://x> \"T\")" 0 16) 293))
+    (emit "md.tail.bare" (show-t3 (ml/parse-inline-link-tail "https://x/y)" 0 12) 295))
+    (emit "md.tail.notitle" (show-t3 (ml/parse-inline-link-tail "https://x/y )" 0 13) 297))
+    (emit "md.tail.ws" (show-t3 (ml/parse-inline-link-tail "  <https://x>\n 'T' )" 0 20) 299))
+    (emit "md.tail.emptyref" (show-t3 (ml/parse-inline-link-tail ")" 0 1) 301))
+    (emit "md.tail.badtitle" (show-t3 (ml/parse-inline-link-tail "https://x \"unclosed)" 0 20) 303))
+    (emit "md.tail.nospace" (show-t3 (ml/parse-inline-link-tail "<https://x>\"T\")" 0 15) 251))
+    (emit "md.tail.baddest" (show-t3 (ml/parse-inline-link-tail "a(b )" 0 5) 375))
+    (emit "md.tail.titlejunk" (show-t3 (ml/parse-inline-link-tail "https://x \"T\"x)" 0 15) 377))
+    (emit "md.tail.titlejunknoclose" (show-t3 (ml/parse-inline-link-tail "https://x \"T\"x" 0 14) 379))
+    0))
+
+;; Main probe.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (check-norm)
+    (check-label)
+    (check-scheme)
+    (check-uri-end)
+    (check-email)
+    (check-ws)
+    (check-shortcut)
+    (check-dest)
+    (check-title)
+    (check-autolink)
+    (check-tail)
+    (print "complete")
+    0))
