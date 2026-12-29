@@ -1,0 +1,104 @@
+;;; Pure tests for the packed budgets of lib/db_mobile/sync_codec.aln (ADMC v1, sections 5.5 and 9.6):
+;;; 1. A push whose rows change their column ids, also to as many other ids, keeps the ids of every row.
+;;; 2. Messages exactly at the row, row-byte and fingerprint limits pass both ways, and one more unit is refused.
+;;; 3. A list cut short reports an invalid element inside the frame before the missing ones.
+;;; Pure (--caps none --strict-types). Prints 0 when every group passes; a failed check stops with its name.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync_tree :as ft)
+(import db_mobile.sync :as sy)
+(import db_mobile.sync_codec :as sc)
+(import sync_fixtures :as f)
+
+;; Error code of a codec call, 0 when it succeeds.
+(def- (code a) ((r (res/Result a sc/AdmcErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (sc/admc-err-code e))))
+
+;; Header, version and a request of one push.
+(def- hdr () -> sy/SyncMsgHdr (sy/make-syncmsghdr 1 1 (f/copies 65 32) 1 1))
+(def- ver () -> rg/RegVer (rg/make-regver 65536 7))
+(def- push ((rows (list sy/SyncRow))) -> sy/SyncReqItem (sy/ReqPush 1 rows))
+(def- encode ((items (list sy/SyncReqItem))) -> (res/Result str sc/AdmcErr)
+  (sc/admc-encode-req (sy/make-syncreq (hdr) items)))
+
+;; A cell row with these column ids, the value of each its id.
+(def- row-of ((ids (list i64))) -> sy/SyncRow (f/cell-row 1 (ver) (rg/LiveAlive) (regs ids (map))))
+(def- regs ((ids (list i64)) (acc (map i64 rg/CellReg))) -> (map i64 rg/CellReg)
+  (if (null ids) acc (regs (cdr ids) (put acc (car ids) (f/val-reg (ver) (dbt/DbInt (car ids)))))))
+
+;; Column ids of a row, each of which must hold its own id; nil for a row without cells.
+(def- ids-of ((r sy/SyncRow)) -> (list i64)
+  (match r
+    ((sy/SyncRowCell cr)
+     (let ((cols (rg/cellrow-cols cr))) (f/map-list (lambda ((c i64)) -> i64 (own-id cols c)) (map-keys cols))))
+    (_ nil)))
+(def- own-id ((cols (map i64 rg/CellReg)) (c i64)) -> i64
+  (match (rg/cellreg-val (get cols c)) ((rg/CellValVal (dbt/DbInt n)) n) (_ -1)))
+
+;; Group 1: column ids that shrink, grow and change at the same count, with a row without cells between them.
+(def- g-columns () -> bool
+  (let* ((ids (list (list 1 2) (list 1 2) (list 1 3) (list 2 3) nil (list 3) (list 1 2 3) (list 1 2)))
+         (rows (cons (row-of (list 1 2)) (cons (f/gran-dead 2 (ver)) (f/map-list row-of ids))))
+         (wire (f/must "columns encode" (encode (list (push rows)))))
+         (back (f/must "columns decode" (sc/admc-decode-req wire))))
+    (and (f/chk "columns: same bytes again" (equal wire (f/must "columns encode again" (sc/admc-encode-req back))))
+         (match (car (sy/syncreq-items back))
+           ((sy/ReqPush _ rs)
+            (f/chk "columns of every row" (equal (f/map-list ids-of rs) (cons (list 1 2) (cons nil ids)))))
+           (_ nil)))))
+
+;; Codes of encoding a request and of decoding what it encodes to.
+(def- both ((name str) (want i64) (items (list sy/SyncReqItem))) -> bool
+  (match (encode items)
+    ((res/Ok w) (and (f/want name want 0) (f/want (cat name " decoded") 0 (code (sc/admc-decode-req w)))))
+    ((res/Err e) (f/want name want (sc/admc-err-code e)))))
+
+;; Group 2: 10,000 rows, 2,621,440 row bytes (33 around a value, 54 around one in a cell, 26 for a deleted row) and
+;; 4,096 units, which are charged before the keys of a list are read.
+(def- g-limits () -> bool
+  (let* ((dead (f/gran-dead 1 (ver)))
+         (deads (lambda ((n i64)) -> sy/SyncReqItem (push (f/tabulate 1 n (lambda ((_i i64)) -> sy/SyncRow dead)))))
+         (large (lambda ((n i64)) -> sy/SyncRow (f/gran-row 1 (ver) (vec (dbt/DbBytes (f/copies 66 n))))))
+         (cell (lambda ((n i64)) -> (list sy/SyncReqItem)
+                 (list (push (list (f/cell-row 1 (ver) (rg/LiveAlive)
+                                               (put (map) 1 (f/val-reg (ver) (dbt/DbBytes (f/copies 66 n))))))))))
+         (keys (sy/ReqRowsFor 1 (f/tabulate 1 64 (lambda ((i i64)) -> i64 i))))
+         (lists (f/tabulate 1 64 (lambda ((_i i64)) -> sy/SyncReqItem keys)))
+         (full (f/must "4,096 keys encode" (encode lists)))
+         ;; The same message with a 65th list of one key, which is missing.
+         (over (sealed (cat (sub full 0 64) (bytes-byte 65) (sub full 65 (fx- (len full) 4))
+                            (bytes-byte 5) (bytes-u32 1) (bytes-byte 1) (bytes-byte 0)))))
+    (and (both "10,000 rows" 0 (list (deads 5000) (deads 5000)))
+         (both "10,001 rows" 7 (list (deads 5000) (deads 5001)))
+         (both "2.5 MiB" 0 (list (push (list (large 2621407)))))
+         (both "2.5 MiB and a byte" 7 (list (push (list (large 2621408)))))
+         (both "2.5 MiB in two rows" 0 (list (push (list (large 2621381))) (push (list dead))))
+         (both "2.5 MiB in two rows and a byte" 7 (list (push (list (large 2621382))) (push (list dead))))
+         (both "2.5 MiB in a cell" 0 (cell 2621386)) (both "2.5 MiB in a cell and a byte" 7 (cell 2621387))
+         (f/want "a list over 4,096 keys" 7 (code (sc/admc-decode-req over))) (both "4,096 keys" 0 lists)
+         (both "4,096 keys and roots" 7 (cons (sy/ReqRoots) lists)))))
+
+;; A body with its checksum.
+(def- sealed ((s str)) -> str (cat s (bytes-u32 (bytes-crc32c s 0 (len s)))))
+
+;; A frame with a valid checksum after its last n body bytes are cut, with byte b at `at` when it is not negative.
+(def- cut ((wire str) (n i64) (at i64) (b i64)) -> str
+  (let ((body (sub wire 0 (fx- (len wire) (fx+ n 4)))))
+    (sealed (if (fx< at 0) body (cat (sub body 0 at) (bytes-byte b) (sub body (fx+ at 1) (len body)))))))
+
+;; Group 3: three keys from byte 73 on and three 32-byte leaf entries from byte 83 on, the last one cut short.
+(def- g-cut-lists () -> bool
+  (let* ((keys (f/must "keys encode" (encode (list (sy/ReqRowsFor 1 (list 1 2 3))))))
+         (leaf (lambda ((i i64)) -> ft/LeafEntry (ft/make-leafentry (rg/mix-pk i) i (rg/make-rowdigest i i))))
+         (leaves (f/must "leaves encode" (sc/admc-encode-resp (sy/make-syncresp (hdr) (sy/RespOk)
+                   (list (sy/AnsKeys 1 (ft/prefix-root) nil (f/tabulate 1 3 leaf)))))))
+         (req (lambda ((n i64) (at i64)) -> i64 (code (sc/admc-decode-req (cut keys n at 127)))))
+         (resp (lambda ((n i64) (at i64)) -> i64 (code (sc/admc-decode-resp (cut leaves n at 127))))))
+    (and (f/want "keys" 0 (req 0 -1)) (f/want "a key missing" 3 (req 1 -1)) (f/want "a key wrong" 6 (req 0 80))
+         (f/want "a key wrong before a missing one" 6 (req 1 80)) (f/want "the missing key wrong" 3 (req 1 95))
+         (f/want "leaves" 0 (resp 0 -1)) (f/want "a leaf missing" 3 (resp 1 -1))
+         (f/want "a leaf wrong before a missing one" 6 (resp 1 98)) (f/want "all keys missing" 3 (req 24 -1)))))
+
+;; Return 0 when all groups pass; a failed check stops the run before that.
+(def main () -> i64 (if (and (g-columns) (g-limits) (g-cut-lists)) 0 1))
