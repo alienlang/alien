@@ -2311,12 +2311,13 @@
   (if (sh/dir-p (sh/path-join repo-dir rel)) (list "--lib-dir" rel) nil))
 
 ;; Build --lib-dir arguments covering existing dirs among lib, ext/ml/kernels (+ topic subdirs),
-;; ext/ml/hopper, ext/ml/rt_aln, and non-cpu/io subdirs of ext/ml/rt_aln (cpu/io use qualified cpu.X / io.X).
+;; ext/ml/hopper, ext/ml/rocm, ext/ml/rt_aln, and non-cpu/io subdirs of ext/ml/rt_aln (cpu/io use qualified cpu.X / io.X).
 (def- rt-aln-lib-flags ((repo-dir str)) -> (list str) !fs-ro
   (let* ((base (append (rt-aln-opt-dir repo-dir "lib")
                        (append (rt-aln-opt-dir repo-dir "ext/ml/kernels")
                                (append (rt-aln-opt-dir repo-dir "ext/ml/hopper")
-                                       (rt-aln-opt-dir repo-dir "ext/ml/rt_aln")))))
+                                       (append (rt-aln-opt-dir repo-dir "ext/ml/rocm")
+                                               (rt-aln-opt-dir repo-dir "ext/ml/rt_aln"))))))
          (k-dir (sh/path-join repo-dir "ext/ml/kernels"))
          (k-ents (if (sh/dir-p k-dir) (sys-readdir-result k-dir) -1))
          (with-k (if (integerp k-ents)

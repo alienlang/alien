@@ -105,8 +105,9 @@
          (not (and (e5m2-dt? a-dt) (e5m2-dt? b-dt)))))
 
   ;; Returns t iff alpha is finite and within the binary32 range (and <= FLT_MAX/4 on OCP->FNUZ transcode).
+  ;; NaN bits are checked before ordered compares, which trap on signaling NaNs.
   (def- fp8-alpha-ok? ((alpha f64) (transcode-ocp-to-fnuz bool)) -> bool
-    (if (not (f64= alpha alpha))
+    (if (u64> (u64-and (f64->bits alpha) 9223372036854775807) 9218868437227405312)
       nil
       (let ((amag (if (f64< alpha 0.0) (f64- 0.0 alpha) alpha))
             (lim (if transcode-ocp-to-fnuz 8.5070586659632215e+37 3.4028234663852886e+38)))

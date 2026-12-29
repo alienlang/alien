@@ -6,16 +6,30 @@
           Tile make-Tile Tile-left Tile-right Tile-m Tile-v Tile-li Tile-ri
           tile-new tile-step TileStep TileStep-code TileStep-tile TileStep-weights
           adam-step AdamStep AdamStep-weights AdamStep-m AdamStep-v AdamStep-max
-          AdamStep-shadow rowwise-step rowwise-typed graft-rate norm-sq bf16 pack-f64 unpack-f64)
+          AdamStep-shadow rowwise-step rowwise-typed graft-rate norm-sq bf16 pack-f64 unpack-f64
+          fmin fmax tensorwise-scale)
   ;; Narrow only a validated in-memory vector index, never a handle or byte count.
   (def- (vec-ref a) ((xs (vec a)) (i int)) -> a
     (if (fixnump i) (at xs i) (error "matrix index too large")))
   ;; Float extrema choose the second operand on ties, like the native scalar path.
-  (def- fmin ((a f64) (b f64)) -> f64
-    (cond ((or (not (f64= a a)) (not (f64= b b))) (f64+ a b)) ((f64< a b) a) (t b)))
+  ;; NaN bits are checked before ordered compares, which trap on signaling NaNs;
+  ;; a signaling NaN is quieted (payload kept) without arithmetic.
+  (def fmin ((a f64) (b f64)) -> f64
+    (cond ((u64> (u64-and (f64->bits a) 9223372036854775807) 9218868437227405312)
+           (bits->f64 (u64-or (f64->bits a) 2251799813685248)))
+          ((u64> (u64-and (f64->bits b) 9223372036854775807) 9218868437227405312)
+           (bits->f64 (u64-or (f64->bits b) 2251799813685248)))
+          ((f64< a b) a)
+          (t b)))
   ;; Maximum retains NaN from either slot, including an AMSGrad moment update.
-  (def- fmax ((a f64) (b f64)) -> f64
-    (cond ((or (not (f64= a a)) (not (f64= b b))) (f64+ a b)) ((f64> a b) a) (t b)))
+  ;; NaN bits are checked before ordered compares, which trap on signaling NaNs.
+  (def fmax ((a f64) (b f64)) -> f64
+    (cond ((u64> (u64-and (f64->bits a) 9223372036854775807) 9218868437227405312)
+           (bits->f64 (u64-or (f64->bits a) 2251799813685248)))
+          ((u64> (u64-and (f64->bits b) 9223372036854775807) 9218868437227405312)
+           (bits->f64 (u64-or (f64->bits b) 2251799813685248)))
+          ((f64> a b) a)
+          (t b)))
   ;; Materialize generic immutable vectors at the boundary of tail loops.
   (def- (list->vec a) ((xs (list a))) -> (vec a) (apply vec xs))
   ;; Copy boxed vectors once into unique packed storage for O(1) lane updates.
@@ -232,12 +246,18 @@
              (nd (f64* -1.0 (c/f32 (f64* (c/f32 (c/Options-lr o)) (c/f32 (c/Options-decay o))))))
              (nw (c/f32 (f64- (f32-fma nd wi wi) clipped))))
         (adam-apply w mom a scale shadow (+ i 1) (cons nw ws) (if shadow (cons (bf16 nw) ss) ss)))))
+  ;; Tensorwise clipping scale quiets a signaling NaN payload without arithmetic.
+  (def tensorwise-scale ((ratio f64)) -> f64
+    (cond ((u64> (u64-and (f64->bits ratio) 9223372036854775807) 9218868437227405312)
+           (bits->f64 (u64-or (f64->bits ratio) 2251799813685248)))
+          ((f64> ratio 1.0) (f64/ 1.0 ratio))
+          (t 1.0)))
   ;; Caller validates pairwise backing and options before invoking this numerical kernel.
   (def adam-step ((w (vec f64)) (g (vec f64)) (m (vec f64)) (v (vec f64))
                  (vm (vec f64)) (a c/Adam) (shadow bool)) -> AdamStep
     (let* ((mom (adam-mom g m v vm a 0 nil nil nil nil))
            (ratio (if (= (c/Adam-flags a) 1) (max-ratio w (vec-ref mom 3) a 0 0.0) 0.0)))
-      (adam-apply w mom a (cond ((not (f64= ratio ratio)) ratio) ((f64> ratio 1.0) (f64/ 1.0 ratio)) (t 1.0)) shadow 0 nil nil)))
+      (adam-apply w mom a (tensorwise-scale ratio) shadow 0 nil nil)))
   ;; Add coupled decay before squaring or updating a gradient, with one F32 rounding.
   (def- row-sum ((w &f64-vec) (g (vec f64)) (wo i64) (go i64) (cols i64) (wd f64) (i i64) (s f64)) -> f64
     (if (fx= i cols) s
