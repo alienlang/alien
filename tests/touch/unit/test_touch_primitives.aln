@@ -1,5 +1,6 @@
 ;;; Wave 11D invariants and renderer-neutral parity vectors.
 (import touch.primitives :as p)
+(import touch.dsl :as d)
 (import result :as res)
 (import unicode :as uc)
 
@@ -249,10 +250,49 @@
     (need (and (state-is settle 4 0) (= (p/pull-step settle 'settled 0) 0)) "refresh settling")
     (need (state-is (p/pull-step arm 'cancel 0) 4 0) "cancel never starts refresh")
     (need (= (p/pull-step refresh 'settled 0) refresh) "settled ignored before finish")
-    (need (= (p/pull-step 0 'bogus 2048) 0) "unknown pull event ignored")))
+    (need (= (p/pull-step 0 'bogus 2048) 0) "unknown pull event ignored")
+    (need (and (state-is (p/pull-step arm 'drag 1592) 1 895)
+               (state-is (p/pull-step arm 'drag 1593) 2 896)
+               (state-is (p/pull-step arm 'drag 1597) 2 897)
+               (state-is (p/pull-step pull 'drag 1593) 1 896)
+               (state-is (p/pull-step pull 'drag 1597) 1 897)) "pull hysteresis 895/896/897 boundary")))
+
+;; Pin the public anchor independently, then require both resnap events to agree with it.
+(def- sheet-anchor-is ((detent i64) (viewport i64) (keyboard i64) (peek i64) (top i64) (want i64)) -> i64
+  (let ((anchor (p/sheet-anchor detent viewport keyboard peek top))
+        (kind (if (>= detent 3) 3 detent)))
+    (need (= anchor want) "sheet-anchor exact detent/clamp")
+    (need (state-is (p/sheet-step detent 'insets 0 0 viewport keyboard peek top t) kind anchor)
+          "sheet-anchor/sheet-step insets agree")
+    (need (state-is (p/sheet-step detent 'cancel 0 0 viewport keyboard peek top t) kind anchor)
+          "sheet-anchor/sheet-step cancel agree")))
+
+;; Check all live detents and multiple default detents for each pinned viewport geometry.
+(def- sheet-anchors ((viewport i64) (keyboard i64) (peek i64) (top i64)
+                     (collapsed i64) (half i64) (expanded i64) (dismissed i64)) -> i64
+  (sheet-anchor-is 0 viewport keyboard peek top collapsed)
+  (sheet-anchor-is 1 viewport keyboard peek top half)
+  (sheet-anchor-is 2 viewport keyboard peek top expanded)
+  (sheet-anchor-is 3 viewport keyboard peek top dismissed)
+  (sheet-anchor-is 4 viewport keyboard peek top dismissed)
+  (sheet-anchor-is 7 viewport keyboard peek top dismissed))
+
+;; Distinct anchors catch branch substitutions; merged anchors exercise every clamp and inset limit.
+(def- check-sheet-anchors () -> i64
+  (sheet-anchors 10000 0 1600 400 8400 5000 400 10000)
+  (sheet-anchors 10000 3800 1600 400 4600 3100 400 10000)
+  (sheet-anchors 10000 12000 1600 400 0 0 0 10000)
+  (sheet-anchors 10000 0 1600 12000 10000 10000 10000 10000)
+  (sheet-anchors 10000 0 12000 400 400 400 400 10000)
+  (sheet-anchors 10000 0 1600 6000 8400 6000 6000 10000)
+  (sheet-anchors 10000 0 7000 400 3000 3000 400 10000)
+  (sheet-anchors 10001 2 1600 400 8399 4999 400 10001)
+  (sheet-anchors 0 3800 1600 400 0 0 0 0)
+  (sheet-anchors -1 -1 -1 -1 0 0 0 0))
 
 ;; Project signed fling velocity, then resnap around the keyboard without changing the logical detent.
 (def- check-sheet () -> i64
+  (check-sheet-anchors)
   (let* ((half (p/sheet-step 0 'release 4600 0 10000 0 1600 400 t))
          (up (p/sheet-step half 'release 4600 -30000 10000 0 1600 400 t))
          (down (p/sheet-step half 'release 6000 30000 10000 0 1600 400 t))
@@ -289,7 +329,18 @@
     (need (state-is (p/swipe-step drag 'release 799 1600 640) 2 640) "just below commit threshold")
     (need (= (p/swipe-step commit 'reset 0 1600 640) 0) "reset from committed clears")
     (need (= (p/swipe-step reveal 'reset 0 1600 640) 0) "reset from revealed clears")
-    (need (= (p/swipe-step drag 'bogus 500 1600 640) drag) "unknown swipe event ignored")))
+    (need (= (p/swipe-step drag 'bogus 500 1600 640) drag) "unknown swipe event ignored")
+    (need (and (state-is (p/swipe-step drag 'release 800 1601 641) 2 641)
+               (state-is (p/swipe-step drag 'release 801 1601 641) 3 1601)
+               (state-is (p/swipe-step drag 'release 320 1601 641) 4 0)
+               (state-is (p/swipe-step drag 'release 321 1601 641) 2 641)) "odd-width swipe rounded thresholds")))
+
+;; Negative degrees wrap around the full circle before quarter-wave lookup.
+(def- check-negative-cos () -> i64
+  (need (and (= (d/cos-deg-q16 -1) 65526) (= (d/cos-deg-q16 -60) 32768)
+             (= (d/cos-deg-q16 -90) 0) (= (d/cos-deg-q16 -180) -65536)
+             (= (d/cos-deg-q16 -270) 0) (= (d/cos-deg-q16 -360) 65536)
+             (= (d/cos-deg-q16 -361) 65526)) "negative cosine full-circle wrapping"))
 
 ;; Construct a screen with an explicit logical sibling index and normalized accessibility properties.
 (def- node ((id i64) (role sym) (label str) (flags i64) (level i64) (z i64) (order i64)
@@ -457,6 +508,10 @@
 
 ;; Differential inputs cover the live C11 host bridge primitives (sticky sections and gesture reducers).
 (def- parity () -> i64 (!io)
+  (check-sheet-anchors)
+  (check-pull)
+  (check-swipe)
+  (check-negative-cos)
   (parity-sticky (vec (p/make-Section 12 100 200) (p/make-Section 54 1000 100) (p/make-Section 82 1600 500))
                  (list 99 800 801 999 1000 1599 2600))
   (parity-gestures))
@@ -494,6 +549,7 @@
   (check-pull)
   (check-sheet)
   (check-swipe)
+  (check-negative-cos)
   (check-a11y)
   (check-a11y-deep)
   (cond ((null args) (print "[SKIP] mounted AlienPic accessibility audit: supplied by consolidated C11 runner"))

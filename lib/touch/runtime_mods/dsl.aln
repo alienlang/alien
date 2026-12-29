@@ -42,7 +42,7 @@
 
   ;; Mask integer v modulo power-of-two m into [0, m - 1] without signed-shift UB.
   (def- mask-mod ((v i64) (m i64)) -> i64
-    (fxmod (fx+ (fxmod v m) m) m))
+    (fxand v (fx- m 1)))
 
   ;; Mask integer v to low 8 bits [0..255] without signed-shift UB.
   (def- u8-mask ((v i64)) -> i64
@@ -67,11 +67,11 @@
 
   ;; Unpack signed int16_t horizontal velocity (pt/s) from AM_EV_PAN.arg1_u.
   (def pan-vx-u32 ((vel-packed i64)) -> i64
-    (i16-sext (mask-mod (fx/ (mask-mod vel-packed 4294967296) 65536) 65536)))
+    (i16-sext (fxshr vel-packed 16)))
 
   ;; Unpack signed int16_t vertical velocity (pt/s) from AM_EV_PAN.arg1_u.
   (def pan-vy-u32 ((vel-packed i64)) -> i64
-    (i16-sext (mask-mod vel-packed 65536)))
+    (i16-sext vel-packed))
 
   ;; Truncating integer division toward zero for positive divisor b (matches C / and am_mob_div_trunc),
   ;; overflow-free across the entire signed 61-bit domain including i61-min (-2^60).
@@ -99,7 +99,7 @@
 
   ;; Full-circle Q16 cosine for degree k in [0, 359] via quarter-wave symmetry.
   (def cos-deg-q16 ((k i64)) -> i64
-    (let ((d (fxmod (fx+ (fxmod k 360) 360) 360)))
+    (let ((d (fxmod k 360)))
       (cond
         ((<= d 90) (cos-q16-quarter d))
         ((<= d 180) (fx- 0 (cos-q16-quarter (fx- 180 d))))
@@ -126,7 +126,7 @@
            (s-eff (p/am-clamp-i64 (trunc-div (fx* s0 scale-q8) 256) lo hi))
            (ux-q5 (trunc-div (fx+ (fx* (fx* 2 s0) dfx) (fx* (fx- s0 s-eff) (fx- (fx* 2 f0x) w-q4))) 256))
            (uy-q5 (trunc-div (fx+ (fx* (fx* 2 s0) dfy) (fx* (fx- s0 s-eff) (fx- (fx* 2 f0y) h-q4))) 256))
-           (a (fxmod (fx+ (fxmod rot0 5760) 5760) 5760))
+           (a (fxmod rot0 5760))
            (d (fx/ a 16))
            (f (fxmod a 16))
            (d1 (fxmod (fx+ d 1) 360))
