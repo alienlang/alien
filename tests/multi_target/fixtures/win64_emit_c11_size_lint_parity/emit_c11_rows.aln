@@ -1,0 +1,74 @@
+;;; C11 runtime preamble rows: length, line count, byte sums, helper counts,
+;;; and head and tail bytes of the generated preamble.
+(import audio_rt.emit_c11_rt :as rt)
+(import observe :as obs)
+
+;; Print one numeric row.
+(def- nrow ((tag str) (n i64)) -> nil !io (obs/row tag (str n)))
+
+;; Print one occurrence count for a marker inside the preamble.
+(def- crow ((tag str) (needle str) (pre str)) -> nil !io
+  (nrow tag (obs/count-occ pre needle)))
+
+;; Length, line count, byte sum and weighted sum of the preamble.
+(def- totals ((pre str)) -> nil !io
+  (progn
+    (nrow "pre-len" (len pre))
+    (nrow "pre-nl" (obs/count-occ pre "\n"))
+    (nrow "pre-sum" (obs/byte-sum pre))
+    (nrow "pre-wsum" (obs/byte-wsum pre))))
+
+;; Counts of scalar helper markers.
+(def- scalar ((pre str)) -> nil !io
+  (progn
+    (crow "cnt-ADSP_FN" "ADSP_FN" pre)
+    (crow "cnt-adsp_rd_" "adsp_rd_" pre)
+    (crow "cnt-adsp_wr_" "adsp_wr_" pre)
+    (crow "cnt-adsp_fma32" "adsp_fma32" pre)
+    (crow "cnt-adsp_add32" "adsp_add32" pre)
+    (crow "cnt-adsp_add64" "adsp_add64" pre)
+    (crow "cnt-adsp_add16" "adsp_add16" pre)
+    (crow "cnt-adsp_clz32" "adsp_clz32" pre)
+    (crow "cnt-adsp_clz64" "adsp_clz64" pre)
+    (crow "cnt-adsp_sat16" "adsp_sat16" pre)
+    (crow "cnt-adsp_pmin32" "adsp_pmin32" pre)
+    (crow "cnt-adsp_pmax32" "adsp_pmax32" pre)
+    (crow "cnt-adsp_fsqrt32" "adsp_fsqrt32" pre)
+    (crow "cnt-adsp_canon32" "adsp_canon32" pre)
+    (crow "cnt-adsp_flush32" "adsp_flush32" pre)
+    (crow "cnt-adsp_guard32" "adsp_guard32" pre)
+    (crow "cnt-adsp_safe32" "adsp_safe32" pre)
+    (crow "cnt-adsp_delay_rd" "adsp_delay_rd" pre)))
+
+;; Counts of vector and macro markers.
+(def- vec ((pre str)) -> nil !io
+  (progn
+    (crow "cnt-ADSP_V2_BIN" "ADSP_V2_BIN" pre)
+    (crow "cnt-ADSP_V4_BIN" "ADSP_V4_BIN" pre)
+    (crow "cnt-ADSP_V8_BIN" "ADSP_V8_BIN" pre)
+    (crow "cnt-adsp_f32x4" "adsp_f32x4" pre)
+    (crow "cnt-adsp_ld_f32x4" "adsp_ld_f32x4" pre)
+    (crow "cnt-adsp_st_f32x4" "adsp_st_f32x4" pre)
+    (crow "cnt-adsp_ldc_f32x4" "adsp_ldc_f32x4" pre)
+    (crow "cnt-adsp_splat_f32x4" "adsp_splat_f32x4" pre)
+    (crow "cnt-_Static_assert" "_Static_assert" pre)
+    (crow "cnt-FLT_EVAL_METHOD" "FLT_EVAL_METHOD" pre)
+    (crow "cnt-ADSP_ADD" "ADSP_ADD" pre)
+    (crow "cnt-memcpy" "__builtin_memcpy" pre)))
+
+;; Head and tail bytes as hex.
+(def- edges ((pre str)) -> nil !io
+  (progn
+    (obs/row "head-hex" (obs/hex-of (sub pre 0 24)))
+    (obs/row "tail-hex"
+      (obs/hex-of (sub pre (fx- (len pre) 24) (len pre))))))
+
+(def xa-cli-main () -> i64 !io
+  (let ((pre (rt/c11-runtime-preamble)))
+    (progn
+      (totals pre)
+      (scalar pre)
+      (vec pre)
+      (edges pre)
+      (print "complete")
+      0)))

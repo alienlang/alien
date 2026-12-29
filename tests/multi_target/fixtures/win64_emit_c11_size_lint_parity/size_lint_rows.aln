@@ -1,0 +1,192 @@
+;;; Size lint rows: line counts, canonical paths, definition scans, spans,
+;;; and ratchet checks with boundary inputs on each side.
+(import devtools.size_lint :as sl)
+(import observe :as obs)
+
+;; Number of pairs in a proper list.
+(def- llen (xs acc)
+  (if (null xs) acc (llen (cdr xs) (fx+ acc 1))))
+
+;; Print one numeric row.
+(def- nrow ((tag str) (n i64)) -> nil !io (obs/row tag (str n)))
+
+;; Print one boolean row as 1 or 0.
+(def- brow ((tag str) (b bool)) -> nil !io
+  (obs/row tag (if b "1" "0")))
+
+;; Print loc of one text.
+(def- loc ((tag str) (s str)) -> nil !io (nrow tag (sl/xat-sl-loc s)))
+
+;; Print canon-path-p of one path.
+(def- canon ((tag str) (p str)) -> nil !io (brow tag (sl/xat-sl-canon-path-p p)))
+
+;; First definition name, or none.
+(def- first-name (defs)
+  (if (null defs) "none" (vec-ref (car defs) 1)))
+
+;; Print scan count, first name and error presence for one text.
+(def- scan ((tag str) (s str)) -> nil !io
+  (bind (defs err) (sl/xat-sl-scan-defs s)
+    (obs/row tag
+      (cat (str (llen defs 0)) ":" (first-name defs) ":"
+           (if (null err) "0" "1")))))
+
+;; Print span line, span and waiver state for the first definition.
+(def- span ((tag str) (s str) (wok bool)) -> nil !io
+  (bind (defs err) (sl/xat-sl-scan-defs s)
+    (if (null err)
+      (let ((sp (sl/xat-sl-spans s defs 0 0 wok nil)))
+        (if (null sp)
+          (obs/row tag "none")
+          (let* ((d (car sp)) (w (vec-ref d 4)))
+            (obs/row tag
+              (cat (str (vec-ref d 2)) ":" (str (vec-ref d 3)) ":"
+                   (if (stringp w) "err" (str w)))))))
+      (obs/row tag "scanerr"))))
+
+;; Empty ratchet plus one file with the given text: error count.
+(def- check1 ((tag str) (path str) (text str)) -> nil !io
+  (let* ((rt "(size-ratchet (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150)) (max-waivers 0) (files) (funcs))")
+         (res (sl/xat-sl-check rt (list (cons path text))))
+         (errs (sl/xat-sl-errs res)))
+    (nrow tag (llen errs 0))))
+
+;; Error count for one ratchet text over one file.
+(def- checkr ((tag str) (rt str) (path str) (text str)) -> nil !io
+  (let ((errs (sl/xat-sl-errs (sl/xat-sl-check rt (list (cons path text))))))
+    (nrow tag (llen errs 0))))
+
+;; Error count for one ratchet text over two files.
+(def- check2 ((tag str) (rt str) (p1 str) (t1 str) (p2 str) (t2 str)) -> nil !io
+  (let ((errs (sl/xat-sl-errs
+                (sl/xat-sl-check rt (list (cons p1 t1) (cons p2 t2))))))
+    (nrow tag (llen errs 0))))
+
+;; Long file text with n lines of x plus newline.
+(def- longfile ((n i64)) -> str
+  (obs/repeat-text "x\n" n (strbuf-new (fx* n 2))))
+
+;; Long definition body with n lines of 1.
+(def- longdef ((n i64)) -> str
+  (cat "(def big ()\n" (obs/repeat-text "1\n" n (strbuf-new (fx* n 2))) ")"))
+
+;; Line counts: empty, newline edges, final line with and without newline.
+(def- locs () -> nil !io
+  (progn
+    (loc "loc-empty" "")
+    (loc "loc-nl" "\n")
+    (loc "loc-a" "a")
+    (loc "loc-a-nl" "a\n")
+    (loc "loc-a-nl-b" "a\nb")
+    (loc "loc-a-nl-b-nl" "a\nb\n")
+    (loc "loc-blank" "  \n\t\n")
+    (loc "loc-cr" "a\r")
+    (loc "loc-crlf" "a\r\nb")
+    (loc "loc-crlf2" "a\r\nb\r\n")
+    (loc "loc-many" (longfile 5))))
+
+;; Canonical paths: suffix, prefix, separators and dot dot edges.
+(def- canons () -> nil !io
+  (progn
+    (canon "canon-lib-aln" "lib/a.aln")
+    (canon "canon-src-aln" "src/a.aln")
+    (canon "canon-tools-aln" "tools/a.aln")
+    (canon "canon-lib-als" "lib/a.als")
+    (canon "canon-lib-long" "lib/abcd.aln")
+    (canon "canon-alnx" "lib/a.alnx")
+    (canon "canon-txt" "lib/a.txt")
+    (canon "canon-noprefix" "xib/a.aln")
+    (canon "canon-empty" "")
+    (canon "canon-double" "lib//a.aln")
+    (canon "canon-dot" "lib/./a.aln")
+    (canon "canon-dotdot" "lib/../a.aln")
+    (canon "canon-infix-dotdot" "lib/a..aln")
+    (canon "canon-upper" "LIB/a.aln")
+    (canon "canon-dotonly" "lib/.aln")))
+
+;; Definition scans: heads, nesting, unterminated.
+(def- scans () -> nil !io
+  (progn
+    (scan "scan-def" "(def foo () 1)")
+    (scan "scan-def-dash" "(def- bar () 1)")
+    (scan "scan-defun" "(defun baz () 1)")
+    (scan "scan-defun-local" "(defun-local q () 1)")
+    (scan "scan-defmacro" "(defmacro m () 1)")
+    (scan "scan-two" "(def x 1)\n(def y 2)")
+    (scan "scan-empty" "()")
+    (scan "scan-nested" "((def foo () 1))")
+    (scan "scan-module" "(module m (def f () 1))")
+    (scan "scan-module-two" "(module m (def f () 1) (def g () 2))")
+    (scan "scan-impl" "(impl (Trait T) (def f () 1))")
+    (scan "scan-unterminated" "(def foo")
+    (scan "scan-unbalanced" ")")
+    (scan "scan-shebang" "#!/usr/bin/env\n(def foo () 1)")
+    (scan "scan-shebang-trap" "#!x (\n(def f () -> i64 1)")
+    (scan "scan-comment" "; hello\n(def foo () 1)")
+    (scan "scan-literal" "(def foo () \"(def bar () 1)\")")
+    (scan "scan-named-list" "(def (name a) 1)")
+    (scan "scan-expr" "(+ 1 2)")
+    (scan "scan-atom" "foo")
+    (scan "scan-def-skip" "(def foo) (def bar () 2)")))
+
+;; Spans: line numbers, spans, waiver free, waived and bad marker.
+(def- spans () -> nil !io
+  (progn
+    (span "span-one" "(def foo () 1)" nil)
+    (span "span-two-line" "\n(def foo () 1)" nil)
+    (span "span-three-line" "1\n2\n(def foo () 1)" nil)
+    (span "span-multiline" "(def foo ()\n1\n2\n)" nil)
+    (span "span-waived" ";; lint:allow-long-fn ok\n(def foo () 1)" t)
+    (span "span-badmarker" ";; lint:allow-long-fn\n(def foo () 1)" t)
+    (span "span-blank" " \n(def foo () 1)" nil)
+    (span "span-commentblank" ";; c\n\n(def foo () 1)" t)))
+
+;; Ratchet checks: empty pass, caps, waivers, file and function caps, stale.
+(def- checks () -> nil !io
+  (progn
+    (check1 "check-empty" "lib/a.aln" "(def foo () 1)")
+    (check1 "check-tools" "tools/a.aln" "(def foo () 1)")
+    (check1 "check-src" "src/a.aln" "(def foo () 1)")
+    (check1 "check-longfile-lib" "lib/a.aln" (longfile 2000))
+    (check1 "check-longfile-lib-over" "lib/a.aln" (longfile 2001))
+    (check1 "check-longfile-src" "src/a.aln" (longfile 3001))
+    (check1 "check-longfn" "lib/a.aln" (longdef 148))
+    (check1 "check-longfn-over" "lib/a.aln" (longdef 149))
+    (checkr "check-waived"
+            "(size-ratchet (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150)) (max-waivers 1) (files) (funcs))"
+            "lib/a.aln" (cat ";; lint:allow-long-fn ok\n" (longdef 150)))
+    (check1 "check-badwaiver" "lib/a.aln" ";; lint:allow-long-fn\n(def big () 1)")
+    (checkr "check-badcaps"
+            "(size-ratchet (caps (lib-file 1999) (src-file 3000) (tools-file 3000) (fn 150)) (max-waivers 0) (files) (funcs))"
+            "lib/a.aln" "(def foo () 1)")
+    (checkr "check-badshape"
+            "(size-ratchet (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150)) (files) (funcs))"
+            "lib/a.aln" "(def foo () 1)")
+    (checkr "check-files-stale"
+            "(size-ratchet (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150)) (max-waivers 0) (files (\"lib/z.aln\" 2999)) (funcs))"
+            "lib/a.aln" "(def foo () 1)")
+    (checkr "check-funcs-stale"
+            "(size-ratchet (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150)) (max-waivers 0) (files) (funcs (\"lib/a.aln\" top \"missing\" 151)))"
+            "lib/a.aln" "(def foo () 1)")
+    (checkr "check-files-within"
+            "(size-ratchet (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150)) (max-waivers 0) (files (\"lib/a.aln\" 2000)) (funcs))"
+            "lib/a.aln" "(def foo () 1)")
+    (checkr "check-funcs-within"
+            "(size-ratchet (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150)) (max-waivers 0) (files) (funcs (\"lib/a.aln\" top \"foo\" 150)))"
+            "lib/a.aln" "(def foo () 1)")
+    (checkr "check-waivers-over"
+            "(size-ratchet (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150)) (max-waivers 0) (files) (funcs))"
+            "lib/a.aln" ";; lint:allow-long-fn ok\n(def big () 1)")
+    (check2 "check-two-files"
+            "(size-ratchet (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150)) (max-waivers 0) (files) (funcs))"
+            "lib/a.aln" "(def foo () 1)" "lib/b.aln" "(def bar () 2)")))
+
+(def xa-cli-main () -> i64 !io
+  (progn
+    (locs)
+    (canons)
+    (scans)
+    (spans)
+    (checks)
+    (print "complete")
+    0))
