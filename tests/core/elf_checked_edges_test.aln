@@ -1,0 +1,503 @@
+;;; tests/core/elf_checked_edges_test.aln -- Tables of limits and edges for lib/checked_mods/elf_checked.aln (`--caps none --strict-types`).
+;;; A section of its own in run_pkg_test.aln. elf_checked_test.aln has the other cases; it is a fixed workload of the performance guard, so
+;;; new tables go here. The builders of images below are the same as there. It is in tests/core because tests/stdlib/codec is full.
+;;; Run with: build/alien --caps none --strict-types --lib-dir lib --file tests/core/elf_checked_edges_test.aln --run main
+
+(import result :as res)
+(import elf_checked :as elf)
+(import checked_tables.rows :only (wrong-row wrong-check all-texts bytes-of behind shifted rep slots?))
+
+(def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+(def- u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+(def- make-code () -> u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 4 144) 0 184) 1 60) 3 195))
+
+(def- make-min ((mach i64) (base i64) (fl i64)) -> u8-vec
+  (let ((c (make-code)))
+    (elf/elf64-encode-minimal-exec-into mach base c 0 4 fl (u8-vec-make 180 0) 0)))
+
+;; Limits and edges. The answers come from the ELF gABI and, where a row says so, from the module's own rules in the header
+;; of elf_checked.aln.
+
+;; Images.
+(def- edge-images () -> str
+  (wrong-row
+    (list
+      (vec "a header table inside one segment"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1)
+              (rep 0 11
+                (append (list 64)
+                  (rep 0 19
+                    (append
+                      (list 64 0 56 0 2 0 64 0 0 0 0 0 6 0 0 0 4 0 0 0 64 0 0 0 0 0 0 0 64 0 0 0 0 0 0 0 64 0 0 0 0
+                            0 0 0 112 0 0 0 0 0 0 0 112 0 0 0 0 0 0 0 8 0 0 0 0 0 0 0 1 0 0 0 5)
+                      (rep 0 27 (append (list 176 0 0 0 0 0 0 0 176) (rep 0 8 (list 16 0 0 0 0 0 0)))))))))))
+        176)
+      (vec "the module refuses e_phnum 0xffff and does not look for a count elsewhere"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1)
+              (rep 0 11 (append (list 64) (rep 0 19 (list 64 0 56 0 255 255 64 0 0 0 0 0)))))))
+        -4)
+      (vec "the module refuses e_shnum 0xff00 and above, and reads no extended numbering"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1)
+              (rep 0 19 (append (list 64) (rep 0 11 (list 64 0 56 0 0 0 64 0 0 255 0 0)))))))
+        -4)
+      (vec "the module takes e_shnum 0xfeff, but the section headers are not there"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1)
+              (rep 0 19 (append (list 64) (rep 0 11 (list 64 0 56 0 0 0 64 0 255 254 0 0)))))))
+        -5)
+      (vec "one interpreter"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1)
+              (rep 0 11
+                (append (list 64)
+                  (rep 0 19
+                    (append (list 64 0 56 0 2 0 64 0 0 0 0 0 3 0 0 0 4 0 0 0 176 0 0 0 0 0 0 0 176)
+                      (rep 0 15
+                        (append (list 3 0 0 0 0 0 0 0 3 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 5)
+                          (rep 0 27
+                            (append (list 179 0 0 0 0 0 0 0 179) (rep 0 8 (list 16 0 0 0 0 0 0 47 97 0)))))))))))))
+        179)
+      (vec "an interpreter path of one character"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1)
+              (rep 0 11
+                (append (list 64)
+                  (rep 0 19
+                    (append (list 64 0 56 0 2 0 64 0 0 0 0 0 3 0 0 0 4 0 0 0 176 0 0 0 0 0 0 0 176)
+                      (rep 0 15
+                        (append (list 2 0 0 0 0 0 0 0 2 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 5)
+                          (rep 0 27
+                            (append (list 178 0 0 0 0 0 0 0 178) (rep 0 8 (list 16 0 0 0 0 0 0 47 0)))))))))))))
+        178)
+      (vec "the module takes an interpreter path of up to 4096 bytes"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1)
+              (rep 0 11
+                (append (list 64)
+                  (rep 0 19
+                    (append (list 64 0 56 0 2 0 64 0 0 0 0 0 3 0 0 0 4 0 0 0 176 0 0 0 0 0 0 0 176)
+                      (rep 0 16
+                        (append (list 16 0 0 0 0 0 0 0 16 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 5)
+                          (rep 0 27
+                            (append (list 176 16 0 0 0 0 0 0 176 16 0 0 0 0 0 0 0 16 0 0 0 0 0 0 47)
+                              (rep 97 4094 (list 0)))))))))))))
+        4272)
+      (vec "two interpreters"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1)
+              (rep 0 11
+                (append (list 64)
+                  (rep 0 19
+                    (append (list 64 0 56 0 3 0 64 0 0 0 0 0 3 0 0 0 4 0 0 0 232 0 0 0 0 0 0 0 232)
+                      (rep 0 15
+                        (append
+                          (list 3 0 0 0 0 0 0 0 3 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 3 0 0 0 4 0 0 0 232 0 0 0 0 0 0 0
+                                232)
+                          (rep 0 15
+                            (append (list 3 0 0 0 0 0 0 0 3 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 5)
+                              (rep 0 27
+                                (append (list 235 0 0 0 0 0 0 0 235)
+                                  (rep 0 8 (list 16 0 0 0 0 0 0 47 97 0)))))))))))))))
+        -11)
+      (vec "two PT_PHDR entries"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1)
+              (rep 0 11
+                (append (list 64)
+                  (rep 0 19
+                    (append
+                      (list 64 0 56 0 3 0 64 0 0 0 0 0 6 0 0 0 4 0 0 0 64 0 0 0 0 0 0 0 64 0 0 0 0 0 0 0 64 0 0 0 0
+                            0 0 0 168 0 0 0 0 0 0 0 168 0 0 0 0 0 0 0 8 0 0 0 0 0 0 0 6 0 0 0 4 0 0 0 64 0 0 0 0 0 0
+                            0 64 0 0 0 0 0 0 0 64 0 0 0 0 0 0 0 168 0 0 0 0 0 0 0 168 0 0 0 0 0 0 0 8 0 0 0 0 0 0 0
+                            1 0 0 0 5)
+                      (rep 0 27 (append (list 232 0 0 0 0 0 0 0 232) (rep 0 8 (list 16 0 0 0 0 0 0)))))))))))
+        -12)
+      (vec "the module sees that PT_PHDR follows a load segment before it looks at its sizes"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1)
+              (rep 0 11
+                (append (list 64)
+                  (rep 0 19
+                    (append (list 64 0 56 0 2 0 64 0 0 0 0 0 1 0 0 0 5)
+                      (rep 0 27
+                        (append (list 176 0 0 0 0 0 0 0 176)
+                          (rep 0 8 (list 16 0 0 0 0 0 0 6 0 0 0 4 0 0 0 64 0 0 0 0 0 0 0 64 0 0 0 0 0 0 0 64 0 0 0 0
+                                         0 0 0 112 0 0 0 0 0 0 0 111 0 0 0 0 0 0 0 8 0 0 0 0 0 0 0)))))))))))
+        -12)
+      (vec "the module refuses a PT_PHDR at another address than its segment"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1)
+              (rep 0 11
+                (append (list 64)
+                  (rep 0 19
+                    (append
+                      (list 64 0 56 0 2 0 64 0 0 0 0 0 6 0 0 0 4 0 0 0 64 0 0 0 0 0 0 0 128 0 0 0 0 0 0 0 64 0 0 0 0
+                            0 0 0 112 0 0 0 0 0 0 0 112 0 0 0 0 0 0 0 8 0 0 0 0 0 0 0 1 0 0 0 5)
+                      (rep 0 27 (append (list 176) (rep 0 8 (list 16 0 0 0 0 0 0 0 16 0 0 0 0 0 0)))))))))))
+        -12)
+      (vec "the module refuses a PT_PHDR larger in memory than the table, before it looks at a bad segment"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1)
+              (rep 0 11
+                (append (list 64)
+                  (rep 0 19
+                    (append
+                      (list 64 0 56 0 2 0 64 0 0 0 0 0 6 0 0 0 4 0 0 0 64 0 0 0 0 0 0 0 64 0 0 0 0 0 0 0 64 0 0 0 0
+                            0 0 0 112 0 0 0 0 0 0 0 113 0 0 0 0 0 0 0 8 0 0 0 0 0 0 0 1 0 0 0 7)
+                      (rep 0 27 (append (list 176 0 0 0 0 0 0 0 176) (rep 0 8 (list 16 0 0 0 0 0 0)))))))))))
+        -12))
+    (lambda ((b u8-vec) (s i64)) -> i64 (elf/elf64-validate b s (fx- (u8-vec-len b) s) 0 65535 65535))))
+
+;; Kernel images: the low and the high half of the address space. The module's kernel profile has addresses of 48 bits.
+;; That is a rule of the module: a processor can be set up for more or fewer.
+(def- edge-kernel-addresses () -> str
+  (wrong-kernel-row
+    (list
+      (vec "one segment in the high half"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 0 0 128 255 255 255 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 14
+                    (append (list 128 255 255 255 255 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 0 0 0 0)))))))))
+        120)
+      (vec "one page below the high half of the module's x86-64 profile"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 240 255 255 255 127 255 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 12
+                    (append (list 240 255 255 255 127 255 255 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 0 0 0 0)))))))))
+        -11)
+      (vec "the first page in the high half of the module's x86-64 profile"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 0 0 0 0 128 255 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 16
+                    (append (list 128 255 255 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 0 0 0 0)))))))))
+        120)
+      (vec "one page below the high half of the module's AArch64 profile"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 183 0 1 0 0 0 64 240 255 255 255 255 254 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 12
+                    (append (list 240 255 255 255 255 254 255 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 0 0 0 0)))))))))
+        -11)
+      (vec "the first page in the high half of the module's AArch64 profile"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 183 0 1 0 0 0 64 0 0 0 0 0 255 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 17
+                    (append (list 255 255 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 0 0 0 0)))))))))
+        120)
+      (vec "the low half of the module's AArch64 profile has 2^48 bytes, so 2^47 is in it"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 183 0 1 0 0 0 64 0 0 0 0 128 0 0 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 16
+                    (append (list 128 0 0 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 0 0 0 0)))))))))
+        120)
+      (vec "the low half of the module's x86-64 profile has 2^47 bytes, so 2^47 is not in it"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 0 0 0 0 128 0 0 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 16
+                    (append (list 128 0 0 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 0 0 0 0)))))))))
+        -11)
+      (vec "the last page in the low half of the module's x86-64 profile"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 240 255 255 255 127 0 0 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 12
+                    (append (list 240 255 255 255 127 0 0 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 0 0 0 0)))))))))
+        120)
+      (vec "the last page in the low half of the module's AArch64 profile"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 183 0 1 0 0 0 64 240 255 255 255 255 0 0 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 12
+                    (append (list 240 255 255 255 255 0 0 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 0 0 0 0)))))))))
+        120)
+      (vec "one page above the low half of the module's AArch64 profile"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 183 0 1 0 0 0 64 0 0 0 0 0 1 0 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 17
+                    (append (list 1 0 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120) (rep 0 8 (list 16 0 0 0 0 0 0)))))))))
+        -11))))
+
+;; Kernel images: alignment, permissions, physical addresses.
+(def- edge-kernel-segments () -> str
+  (wrong-kernel-row
+    (list
+      (vec "the module refuses a kernel alignment of 2^32 and 4096"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 0 0 128 255 255 255 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 14
+                    (append (list 128 255 255 255 255 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 1 0 0 0)))))))))
+        -8)
+      (vec "the module refuses a kernel alignment of 2048"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 0 0 128 255 255 255 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 14
+                    (append (list 128 255 255 255 255 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 8 0 0 0 0 0 0)))))))))
+        -8)
+      (vec "the module refuses a kernel alignment of 1024"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 0 0 128 255 255 255 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 14
+                    (append (list 128 255 255 255 255 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 4 0 0 0 0 0 0)))))))))
+        -8)
+      (vec "the module refuses kernel permission bits above 7"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 0 0 128 255 255 255 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 8)
+                  (rep 0 14
+                    (append (list 128 255 255 255 255 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 0 0 0 0)))))))))
+        -9)
+      (vec "the module refuses physical page 0"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 0 0 128 255 255 255 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 14
+                    (append (list 128 255 255 255 255)
+                      (rep 0 8 (append (list 120 0 0 0 0 0 0 0 120) (rep 0 8 (list 16 0 0 0 0 0 0)))))))))))
+        -13)
+      (vec "physical page 1"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 0 0 128 255 255 255 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 14
+                    (append (list 128 255 255 255 255 0 16 0 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 0 0 0 0)))))))))
+        120))))
+
+;; Kernel images: the header table, neighboring segments, the entry point.
+(def- edge-kernel-tables-and-entries () -> str
+  (wrong-kernel-row
+    (list
+      (vec "a header table that is cut off"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 0 0 128 255 255 255 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 14 (list 128 255 255 255 255 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120 0 0 0 0 0 0 0)))))))
+        -5)
+      (vec "a header table without its last byte"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 0 0 128 255 255 255 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 14
+                    (append (list 128 255 255 255 255 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 0 0 0)))))))))
+        -5)
+      (vec "the module refuses a header table one byte inside the file header"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 0 0 128 255 255 255 255 63)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 14
+                    (append (list 128 255 255 255 255 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 0 0 0 0)))))))))
+        -5)
+      (vec "the module refuses a header table inside the file header"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 0 0 128 255 255 255 255)
+              (rep 0 20
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 14
+                    (append (list 128 255 255 255 255 0 0 16 0 0 0 0 0 120 0 0 0 0 0 0 0 120)
+                      (rep 0 8 (list 16 0 0 0 0 0 0)))))))))
+        -5)
+      (vec "two segments on neighboring pages"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 16 0 128 255 255 255 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 2 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 12
+                    (append (list 16 0 128 255 255 255 255 0 0 16 0 0 0 0 0 176 0 0 0 0 0 0 0 176)
+                      (rep 0 8
+                        (append (list 16 0 0 0 0 0 0 1 0 0 0 6)
+                          (rep 0 14
+                            (append (list 128 255 255 255 255 0 0 32 0 0 0 0 0 176)
+                              (rep 0 8 (list 16 0 0 0 0 0 0 0 16 0 0 0 0 0 0)))))))))))))
+        176)
+      (vec "the module refuses two segments that share a page"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 64 16 0 128 255 255 255 255 64)
+              (rep 0 19
+                (append (list 64 0 56 0 2 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 12
+                    (append (list 16 0 128 255 255 255 255 0 0 16 0 0 0 0 0 176 0 0 0 0 0 0 0 176)
+                      (rep 0 8
+                        (append (list 16 0 0 0 0 0 0 1 0 0 0 6)
+                          (rep 0 14 (list 128 255 255 255 255 0 0 32 0 0 0 0 0 176 0 0 0 0 0 0 0 1 16 0 0 0 0 0 0 0
+                                          16 0 0 0 0 0 0)))))))))))
+        -14)
+      (vec "an entry 4 GiB below the end of its segment"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1)
+              (rep 0 11
+                (append (list 64)
+                  (rep 0 19
+                    (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                      (rep 0 12
+                        (append (list 240 255 255 0 0 0 0 0 0 16 0 0 0 0 0 1 16 0 0 0 0 0 0 1 16 0 0 0 0 0 0 0 16)
+                          (rep 0 3983 nil))))))))))
+        -16)
+      (vec "an entry above 4 GiB in a segment that starts below"
+        (append (list 127 69 76 70 2 1 1)
+          (rep 0 9
+            (append (list 2 0 62 0 1 0 0 0 0 0 0 0 1 0 0 0 64)
+              (rep 0 19
+                (append (list 64 0 56 0 1 0 64 0 0 0 0 0 1 0 0 0 5)
+                  (rep 0 12
+                    (append (list 240 255 255 0 0 0 0 0 0 16 0 0 0 0 0 1 16 0 0 0 0 0 0 1 16 0 0 0 0 0 0 0 16)
+                      (rep 0 3983 nil))))))))
+        4097))))
+
+;; Kernel images. The gABI has no such profile: what these rows refuse, the size of the halves of the address space
+;; included, is refused by the module's own rules.
+(def- wrong-kernel-row ((rows (list (tuple str (list i64) i64)))) -> str
+  (wrong-row rows (lambda ((b u8-vec) (s i64)) -> i64 (elf/elf64-validate-kernel-image b s (fx- (u8-vec-len b) s)))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "with its flag 4 the module takes user addresses up to 2^47"
+        (and (fx= (elf/elf64-encode-phdr-check 1 5 0 140737488351232 0 1 4096 4096 4 56 0) 56)
+             (fx= (elf/elf64-encode-phdr-check 1 5 0 140737488351232 0 1 4097 4096 4 56 0) -6)))
+      (cons "the module takes an alignment of 2^30" (fx= (elf/elf64-encode-phdr-check 1 5 0 0 0 1 1 1073741824 0 56 0) 56))
+      (cons "an alignment is a power of 2" (fx= (elf/elf64-encode-phdr-check 1 5 0 0 0 1 1 12288 0 56 0) -8))
+      (cons "address and offset agree modulo the alignment"
+        (and (fx= (elf/elf64-encode-phdr-check 1 5 0 65536 0 1 1 65536 0 56 0) 56)
+             (fx= (elf/elf64-encode-phdr-check 1 5 0 4096 0 1 1 65536 0 56 0) -8)))
+      (cons "the module refuses an executable stack"
+        (and (fx= (elf/elf64-encode-phdr-check 1685382481 6 0 0 0 0 0 1 0 56 0) 56)
+             (fx= (elf/elf64-encode-phdr-check 1685382481 7 0 0 0 0 0 1 0 56 0) -7)))
+      (cons "the module's flag 1 permits writable and executable, but no permission bits above 7"
+        (and (fx= (elf/elf64-encode-phdr-check 1685382481 7 0 0 0 0 0 1 1 56 0) 56)
+             (fx= (elf/elf64-encode-phdr-check 1685382481 7 0 0 0 0 0 1 2 56 0) -7)
+             (fx= (elf/elf64-encode-phdr-check 1685382481 8 0 0 0 0 0 1 0 56 0) -7)
+             (fx= (elf/elf64-encode-phdr-check 1685382482 7 0 0 0 0 0 1 1 56 0) 56)
+             (fx= (elf/elf64-encode-phdr-check 1685382482 0 0 0 0 0 0 1 0 56 0) 56)))
+      (cons "the module refuses a PT_GNU_RELRO that is writable and executable"
+        (fx= (elf/elf64-encode-phdr-check 1685382482 3 0 0 0 0 0 1 0 56 0) -7))
+      (cons "bad arguments clear the result buffer"
+        (let (((m !i64-vec) (elf/elf64-validate-into (bytes-of nil) 0 0 32 64 64 (i64-vec-make 14 7))))
+          (slots? m 0 -1))))))
+
+;; Offsets above 0 in functions that no table asks.
+(def- edge-offsets () -> str
+  (wrong-check
+    (list
+      (cons "a number is read at its offset"
+        (and (fx= (elf/elf64-read-u64-safe (behind 10 (list 5 0 0 0 0 0 0 0)) 10 18 nil) 5)
+             (fx= (elf/elf64-read-u64-safe (behind 10 (list 0 0 0 0 0 0 0 5)) 10 18 t) 5)))
+      (cons "a file starts at its offset"
+        (let* ((b (shifted 10 (make-min 62 4194304 0)))
+               ((m !i64-vec) (elf/elf64-validate-into b 10 180 0 64 64 (elf/elf64-meta-new))))
+          (and (fx= (elf/elf64-meta-rc m) 180) (elf/elf64-valid? b 10 180 0 64 64)
+               (res/ok-p (elf/elf64-validate-checked b 10 180 0 64 64)))))
+      (cons "a file header is written at its offset"
+        (u8-eq? (elf/elf64-encode-ehdr-into 2 62 0 0 0 64 1 0 0 (u8-vec-make 74 170) 10)
+          (shifted 10 (elf/elf64-encode-ehdr-into 2 62 0 0 0 64 1 0 0 (u8-vec-make 64 170) 0))))
+      (cons "a header has to fit behind the offset"
+        (and (fx= (elf/elf64-encode-ehdr-check 2 62 0 0 0 64 1 0 0 74 10) 64)
+             (fx< (elf/elf64-encode-ehdr-check 2 62 0 0 0 64 1 0 0 73 10) 0)
+             (fx= (elf/elf64-encode-phdr-check 1 5 0 0 0 1 1 4096 0 66 10) 56)
+             (fx< (elf/elf64-encode-phdr-check 1 5 0 0 0 1 1 4096 0 65 10) 0)))
+      (cons "code is read, and a file is written, at the offset"
+        (u8-eq?
+          (elf/elf64-encode-minimal-exec-into 62 4194304 (shifted 2 (make-code)) 2 4 0 (u8-vec-make 190 170) 10)
+          (shifted 10 (make-min 62 4194304 0))))
+      (cons "code ends inside its buffer, and the file fits behind the offset"
+        (and (fx= (elf/elf64-encode-minimal-exec-check 62 4194304 (shifted 2 (make-code)) 2 4 0 190 10) 180)
+             (fx< (elf/elf64-encode-minimal-exec-check 62 4194304 (shifted 2 (make-code)) 3 4 0 190 10) 0)
+             (fx< (elf/elf64-encode-minimal-exec-check 62 4194304 (shifted 2 (make-code)) 2 4 0 189 10) 0))))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts (list (edge-images) (edge-kernel-addresses) (edge-kernel-segments) (edge-kernel-tables-and-entries) (edge-checks) (edge-offsets))))
+
+(def main () -> str
+  (let ((e (wrong-edge)))
+    (if (equal e "") "ELF_CHECKED_EDGES_OK ALL_TESTS_PASSED" (error (cat "elf_checked_edges_test: " e)))))

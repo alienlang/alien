@@ -107,7 +107,7 @@
     "tests/media/gif_bmp_hardening_test.aln": "e532cf6230d5b4c0b2d6370f0f5493c6e839d349cdcd99431cc7c7792c6c86c8",
     "tests/ml/cpu/m68_hstu_aliens_test.aln": "8324eb9afae20fd047ea85d5c3ab0130db6e388fb08233a00597db077065b9bf",
     "tests/multi_target/fixtures/leaf_cabi/pc.aln": "e76345fb37c48ea624ac1cb915d30a16ad67f908ab20a5f97e098afc8bf94ef3",
-    "tests/stdlib/codec/elf_checked_test.aln": "b8321938d2b4577908599748cca89ab0235085b8a2cf6e68dbf74d80ab72a46b",
+    "tests/stdlib/codec/elf_checked_test.aln": "95b51cbe98d3637ebdffd7145d831859ff69c34987f66c1967c78fdc2c42fc01",
     "tests/touch/unit/desktop_host_mods/caps_goldens.aln": "00d540ebbadce2beb1747c49c7c896c938a9a3939b7466bc16cd726841b7a444",
     "tests/touch/unit/desktop_host_mods/dynamic.aln": "d78cd980baea379256db48e80f77e65e37370b0b8ed85eb985a7de35f6e19439",
     "tests/touch/unit/desktop_host_mods/hardening.aln": "b4dc3bf291b7c0dc3c65e317cb3506d4f12ff29aed50d3125b3c6bc4b4ea84d6",
