@@ -1,0 +1,180 @@
+;;; tests/db_mobile/packaged_smoke_suite_mods/packaged_smoke_jni_checks.aln -- Driver checks, mutant
+;;; verification, pool-error self-test, Android ELF64 checks, case-count pins, and adm_jni pass.
+(module packaged_smoke_suite_mods.packaged_smoke_jni_checks
+  (import str :as s)
+  (import jni_mutants :as mutants)
+  (import host.packaged_consumer_jni_abi :as ja)
+  (import host.jni_bridge :as bridge)
+  (import packaged_smoke_suite_mods.packaged_smoke_common :only (Runs job run-jobs ran member? check-obj-magic passed))
+  (import packaged_smoke_suite_mods.packaged_smoke_jni_build :only (JniBuild JniBuild-root JniBuild-tgt JniBuild-san jni-host-target jni-path jni-alien-objs jni-alien-jobs jni-state-obj jni-alien-ok? jni-build))
+  (import packaged_smoke_suite_mods.packaged_smoke_jni_decls :only (decl-tasks jni-headers header-jobs decl-texts check-jni-declarations check-jni-missing-core))
+  (import packaged_smoke_suite_mods.packaged_smoke_jni_variants :only (Mutant Mutant-id Mutant-row mutant-outcome exit-line-note slice-mutants jni-variants run-jni-jobs variant-result baseline-ok? item-mutants))
+  (export check-jni-item check-case-counts jni-pass)
+
+  ;; Require the exact exit code and exit line of the driver for each mutant, never a crash, a timeout, or a pool job that
+  ;; never ran. Returns the number that failed.
+  (def- check-jni-mutants ((runs Runs) (ms (list Mutant)) (fails i64)) -> i64 !io
+    (if (null ms)
+      fails
+      (let* ((m (Mutant-row (car ms)))
+             (r (variant-result runs (Mutant-id (car ms))))
+             (outcome (mutant-outcome r m))
+             (shown (s/replace-all (cat (at m 0) " => " (at m 1)) "\n" " ")))
+        (cond
+          ((eq outcome 'killed)
+           (print (cat "[OK] packaged_consumer_smoke adm_jni.aln mutant killed: `" shown "` -> exit " (at m 2))))
+          ((eq outcome 'pool-error)
+           (print-err (cat "[FAIL] packaged_consumer_smoke adm_jni.aln mutant `" shown
+                           "` exited with 1, driver exit line missing: " (at r 2))))
+          (t
+           (print-err (cat "[FAIL] adm_jni.aln mutant `" shown "` expected exit " (at m 2) ", got "
+                           (str (at r 0)) " (" (exit-line-note r m) "): " (at r 2)))))
+        (check-jni-mutants runs (cdr ms) (if (eq outcome 'killed) fails (fx+ fails 1))))))
+
+  ;; True when none of the error texts of a pool job passes for a kill of m, a mutant with exit code 1.
+  (def- pool-texts-hold? ((texts (list str)) (m (vec str))) -> bool
+    (or (null texts) (and (eq (mutant-outcome (vec 1 "" (car texts)) m) 'pool-error) (pool-texts-hold? (cdr texts) m))))
+
+  ;; Self-test of the guard above with an rc=1 mutant of jni_mutants.aln. An error record of the pool never counts as a
+  ;; kill, whatever its error text, even text that nobody has seen yet. A failed driver check does, whatever it left on
+  ;; stderr. The exit line must be a whole line, and other codes need their own one, too. The diagnostic of a missed mutant
+  ;; must say whether the expected line was there. Returns 0 when the guard holds.
+  (def- check-pool-error-guard () -> i64 !io
+    (let* ((m (vec "(cond (ok res)" "(cond (ok out)" "1")) (m2 (vec "a" "b" "2"))
+           (holds (and (pool-texts-hold?
+                         (list "" "run-parallel: worker crashed: test" "File I/O error\n" "Index out of bounds\n"
+                               "Out of memory: heap limit reached\n" "sys-exec/proc-spawn: argv exceeds the limit\n"
+                               "unknown-arbitrary-exception-xyz\n" (ja/exit-line 1)) m)
+                       (eq (mutant-outcome (vec 1 (ja/exit-line 1) "") m) 'killed)
+                       (eq (mutant-outcome (vec 1 (cat "[PASS] earlier step\n" (ja/exit-line 1)) "File I/O error\n") m) 'killed)
+                       (eq (mutant-outcome (vec 1 "fooJNI_DRIVER_EXIT 1\n" "") m) 'pool-error)
+                       (eq (mutant-outcome (vec 1 (ja/exit-line 2) "") m) 'pool-error)
+                       (eq (mutant-outcome (vec 2 (ja/exit-line 2) "") m) 'missed)
+                       (eq (mutant-outcome (vec 2 (ja/exit-line 2) "") m2) 'killed)
+                       (eq (mutant-outcome (vec 2 "" "") m2) 'missed)
+                       (equal (exit-line-note (vec 124 (ja/exit-line 2) "") m2) "expected driver exit line present")
+                       (equal (exit-line-note (vec 3 (ja/exit-line 3) "") m2)
+                              "expected driver exit line missing, found the one for the actual code")
+                       (equal (exit-line-note (vec 2 "fooJNI_DRIVER_EXIT 2\n" "") m2) "expected driver exit line missing"))))
+      (if holds
+        (progn (print "[OK] packaged_consumer_smoke pool-error guard: rc=1 without the driver's exit line is not a killed mutant") 0)
+        (progn (print-err "[FAIL] packaged_consumer_smoke pool-error guard broken") 1))))
+
+  ;; Plant Alien errors in the middle of calls. The frames must clean up.
+  (def- check-jni-planted ((runs Runs)) -> i64 !io
+    (let ((r (variant-result runs "trap")))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] adm_jni contained planted errors"))
+        (progn (print (s/rstrip-nl (at r 1))) 0)
+        (progn (print-err (cat "[FAIL] adm_jni planted errors: rc=" (str (at r 0)) " " (at r 1) (at r 2))) 1))))
+
+  ;; On arm64, run the driver again with a 0xb4 tag on every heap pointer of the bridge, as on Android 11 and later.
+  ;; Other CPUs fault on such an address, so there only the core's own handles carry tags. The sanitizers stay out of
+  ;; this link, because their allocator owns the top byte already.
+  (def- check-jni-tagged-heap ((b JniBuild) (runs Runs)) -> i64 !io
+    (if (not (equal (JniBuild-tgt b) "aarch64-linux"))
+      (progn (print "[SKIP] packaged_consumer_smoke adm_jni on a tagged heap: needs an arm64 CPU") 0)
+      (let ((r (variant-result runs "tag")))
+        (if (fx= (at r 0) 0)
+          (progn (print "[PASS] adm_jni on a heap whose every pointer has the 0xb4 tag") 0)
+          (progn (print-err (cat "[FAIL] adm_jni on a tagged heap: rc=" (str (at r 0)) " " (at r 1) (at r 2))) 1)))))
+
+  ;; How many of the methods have their symbol name, up to its NUL, in ELF object raw. Byte 9 of an ELF header is zero.
+  (def- count-defined ((raw str) (methods (list str)) (n i64)) -> i64
+    (if (or (null methods) (fx< (len raw) 64))
+      n
+      (let ((sym (cat "Java_com_alien_dbmobile_AlienDBNative_" (car (s/split-str (car methods) "(")) (sub raw 9 10))))
+        (count-defined raw (cdr methods) (if (s/contains raw sym) (fx+ n 1) n)))))
+
+  ;; Both Android targets with their ELF machine numbers.
+  (def- android-targets () -> (list (pair str i64)) (list (cons "aarch64-linux-android" 183) (cons "x86-64-linux-android" 62)))
+
+  ;; Jobs that compile the shipped bridge for them.
+  (def- android-jobs ((b JniBuild) (targets (list (pair str i64)))) -> (list (vec any))
+    (if (null targets) nil
+      (let ((tgt (car (car targets))) (root (JniBuild-root b)))
+        (cons (job tgt (bridge/alone-argv root tgt (bridge/bridge-src root) (jni-path b (cat tgt ".o")))) (android-jobs b (cdr targets))))))
+
+  ;; The bridge objects for both Android CPUs must be ELF64 objects of the right machine that define the 31 methods and no
+  ;; JNI_OnLoad, whose absence keeps the library loadable by name alone.
+  (def- check-jni-android ((b JniBuild) (runs Runs) (src str) (targets (list (pair str i64)))) -> i64 (!io !fs-ro)
+    (if (null targets)
+      0
+      (let* ((tgt (car (car targets))) (obj (jni-path b (cat tgt ".o")))
+             (r (ran runs tgt))
+             (raw (if (fx= (at r 0) 0) (read-file obj) ""))
+             (found (count-defined raw (bridge/jni-exports src) 0)))
+        (if (and (check-obj-magic obj 127 69 76 70) (fx= (byte raw 4) 2) (fx= (byte raw 18) (cdr (car targets)))
+                 (fx= found 31) (not (s/contains raw "JNI_OnLoad")))
+          (progn (print (cat "[OK] packaged_consumer_smoke adm_jni.aln for " tgt ": ELF64, 31 methods"))
+                 (check-jni-android b runs src (cdr targets)))
+          (progn (print-err (cat "[FAIL] adm_jni.aln for " tgt ": " (str found) " of 31 methods. " (at r 2))) 1)))))
+
+  ;; True when the unmodified bridge passed. Prints the failure.
+  (def- check-jni-baseline ((runs Runs)) -> bool !io
+    (let ((r (variant-result runs "jni")))
+      (if (baseline-ok? runs) t
+        (progn (print-err (cat "[FAIL] adm_jni mock-JNI driver: rc=" (str (at r 0)) " " (at r 1) (at r 2))) nil))))
+
+  ;; Check the unmodified bridge, then the missing-core link, the Android objects, the tagged heap and
+  ;; the planted errors.
+  (def- check-jni-driver ((b JniBuild) (runs Runs) (src str)) -> i64 (!io !fs-ro)
+    (if (not (check-jni-baseline runs)) 1
+      (progn
+        (print (s/rstrip-nl (at (variant-result runs "jni") 1)))
+        (fx+ (fx+ (fx+ (check-pool-error-guard) (check-jni-missing-core runs))
+                  (check-jni-android b runs src (android-targets)))
+             (fx+ (check-jni-tagged-heap b runs) (check-jni-planted runs))))))
+
+  ;; Check slice sl of the mutants. No kill counts unless the unmodified bridge and the planted errors
+  ;; passed here too, because another process may run the bridge checks. The slices include both
+  ;; teardown scratch faults, so a scratch use that moves outside the table lock can't pass this suite
+  ;; by being lucky with thread timing.
+  (def- check-jni-slice ((runs Runs) (sl (pair i64 i64))) -> i64 !io
+    (if (or (not (check-jni-baseline runs)) (not (fx= (check-jni-planted runs) 0))) 1
+      (check-jni-mutants runs (slice-mutants sl) 0)))
+  ;; What the adm_jni items of a shard read: the build or nil, the job results, the texts of the
+  ;; declaration check, and its running fault checks.
+  (defstruct JniPass (cc (? str)) (b (? JniBuild)) (runs Runs) (texts (list (pair str str))) (misses (list (future str))))
+
+  ;; Report one adm_jni item: 0 when it passed, 1 when this host can't run it, -1 when it failed.
+  ;; Slice sl asks for its mutants, and nil for the declarations and the compiled bridge.
+  (def check-jni-item ((root str) (p JniPass) (sl (? (pair i64 i64)))) -> i64 (!io !fs-ro)
+    (let ((b (JniPass-b p)) (runs (JniPass-runs p)) (texts (JniPass-texts p)))
+      (cond
+        ((null (JniPass-cc p)) (print "[SKIP] packaged_consumer_smoke adm_jni: cc/clang not found") 1)
+        ((null b) (print "[SKIP] packaged_consumer_smoke adm_jni: unsupported host target") 1)
+        ((not (jni-alien-ok? runs (append (jni-alien-objs root) (list (jni-state-obj))))) -1)
+        ((not (null sl)) (passed (check-jni-slice runs sl)))
+        (t (if (null (JniBuild-san b))
+             (print "[SKIP] packaged_consumer_smoke adm_jni ASan/UBSan: sanitizer runtime unavailable")
+             0)
+           (if (not (fx= (check-jni-declarations root runs texts (JniPass-misses p)) 0)) -1
+             (passed (check-jni-driver b runs (cdr (nth 2 texts)))))))))
+  ;; Compare the size of one fault list of jni_mutants.aln with its pin.
+  (def- check-case-count ((name str) (got i64) (want i64)) -> i64 !io
+    (if (fx= got want)
+      0
+      (progn (print-err (cat "[FAIL] packaged_consumer_smoke " name ": " (str got) " cases, pinned at " (str want))) 1)))
+
+  ;; The checks walk these lists, so a deleted case would only make them do less. Every shard pins each
+  ;; size before it starts, also on hosts that skip the bridge. Adding or removing a case must change
+  ;; its pin. Returns the number of lists with another size.
+  (def check-case-counts () -> i64 !io
+    (fx+ (check-case-count "host-cases" (len (mutants/host-cases)) 165)
+         (fx+ (check-case-count "trap-cases" (len (mutants/trap-cases)) 19)
+              (check-case-count "decl-cases" (len (mutants/decl-cases)) 52))))
+  ;; Run the adm_jni jobs of the items, or none when the shard has no such item.
+  (def jni-pass ((root str) (wd str) (cc (? str)) (w i64) (items (list str))) -> JniPass
+      (!io !fs !fs-ro !exec !actors !try)
+    (let* ((own (member? "jni" items)) (ms (item-mutants items)) (tgt (jni-host-target))
+           (b (if (or own (not (null ms))) (jni-build root wd cc tgt) nil)))
+      (if (null b)
+        (make-JniPass cc nil (make-map) nil nil)
+        (let* ((runs1 (run-jobs w (cons (job "state" (bridge/state-argv root tgt (jni-path b "state.o")))
+                                        (append (header-jobs b (jni-headers))
+                                                (jni-alien-jobs root wd tgt (jni-alien-objs root))))
+                                (make-map)))
+               (texts (decl-texts root runs1))
+               (misses (if own (decl-tasks texts (mutants/decl-cases)) nil))
+               (more (if own (android-jobs b (android-targets)) nil)))
+          (make-JniPass cc b (run-jni-jobs b w more (jni-variants (cdr (nth 2 texts)) tgt own ms) runs1) texts misses))))))

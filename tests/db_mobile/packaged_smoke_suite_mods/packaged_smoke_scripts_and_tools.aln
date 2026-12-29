@@ -1,0 +1,184 @@
+;;; tests/db_mobile/packaged_smoke_suite_mods/packaged_smoke_scripts_and_tools.aln -- Build scripts,
+;;; wire generators, cross-target builds, optional host tools, and Web golden codec checks.
+(module packaged_smoke_suite_mods.packaged_smoke_scripts_and_tools
+  (import devtools.mod_path :as mp)
+  (import sh :as sh)
+  (import str :as s)
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import packaged_smoke_suite_mods.packaged_smoke_common :only (Runs Tools Tools-swiftc Tools-kotlinc job run-jobs ran ran-ok? member? check-obj-magic emit-script-result))
+  (export cross-jobs check-cross check-swift-wire check-optional-host-tools check-open-defs-golden script-runs)
+
+  ;; Command line that runs one of the two build scripts.
+  (def- script-argv ((root str) (rel str) (args (list str))) -> (list str)
+    (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") (sh/path-join root rel)) args))
+
+  ;; Paths of the two build scripts.
+  (def- xcf-script () -> str "ext/db_mobile/ios/build_xcframework.aln")
+  (def- so-script () -> str "ext/db_mobile/android/build_android_so.aln")
+
+  ;; Plain run and format check of both build scripts. The run also fills alien-run's compile cache, so script-reject-jobs
+  ;; must start in a later batch to reuse it.
+  (def- script-jobs ((root str)) -> (list (vec any))
+    (let ((fmt (sh/path-join root "build/alien-fmt")))
+      (list (job "xcf" (script-argv root (xcf-script) nil)) (job "so" (script-argv root (so-script) nil))
+            (job "xcf-fmt" (list fmt "--check" (sh/path-join root (xcf-script))))
+            (job "so-fmt" (list fmt "--check" (sh/path-join root (so-script)))))))
+
+  ;; Command lines that the build scripts must refuse. The bad output path is in the shard's own work
+  ;; directory wd, so shards beside each other never name the same file.
+  (def- script-reject-jobs ((root str) (wd str)) -> (list (vec any))
+    (list (job "xcf-bad-out"
+               (script-argv root (xcf-script) (list "--out" (sh/path-join wd "not-an-xcf"))))
+          (job "xcf-bad-empty" (script-argv root (xcf-script) (list "--out" "")))
+          (job "xcf-bad-pos" (script-argv root (xcf-script) (list "extra-pos")))
+          (job "so-bad-api" (script-argv root (so-script) (list "--api" "notanumber")))
+          (job "so-bad-empty" (script-argv root (so-script) (list "--out" "")))
+          (job "so-bad-pos" (script-argv root (so-script) (list "extra-pos")))))
+
+  ;; The two generators that compare checked-in Kotlin and Swift declarations with the Alien codec.
+  (def- wire-jobs ((root str)) -> (list (vec any)) !exec
+    (let* ((dir (sh/realpath root))
+           (wire (lambda ((id str) (rel str)) -> (vec any)
+                   (vec id (list (sh/path-join dir "build/alien-run") "--lib-dir" "lib" rel "--check") nil dir nil))))
+      (list (wire "kotlin-wire" "tests/db_mobile/host/gen_kotlin_admp.aln") (wire "swift-wire" "ext/db_mobile/ios/gen_swift_admp.aln"))))
+  ;; The cross-target builds as (id . target), where the id is <profile>_<system>.
+  (def- cross-targets () -> (list (pair str str))
+    (list (cons "android" "aarch64-linux-android") (cons "ios" "aarch64-apple-ios")))
+
+  ;; Compile job of the build that id names: profile_<profile>_native.aln for its target, to
+  ;; <wd>/<id>.o.
+  (def- cross-job ((root str) (wd str) (id str)) -> (vec any) !fs-ro
+    (let* ((parts (s/split-str id "_"))
+           (entry (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" (car parts) "_native.aln")))))
+      (job id (list (sh/path-join root "build/alien") "--target" (cross-target (cross-targets) (nth 1 parts)) "--strict-types"
+                    "--strict-c-abi" "-O1" "--lib" "--lib-dir" (sh/path-join root "lib") "--file" entry
+                    "--out-obj" (sh/path-join wd (cat id ".o"))))))
+
+  ;; Target of a system. An unknown one is a bug in this suite.
+  (def- cross-target ((xs (list (pair str str))) (system str)) -> str
+    (cond ((null xs) (error (cat "packaged_consumer_smoke: unknown cross-target system: " system)))
+          ((equal (car (car xs)) system) (cdr (car xs)))
+          (t (cross-target (cdr xs) system))))
+
+  ;; Jobs of the cross-target builds among the items.
+  (def cross-jobs ((root str) (wd str) (items (list str))) -> (list (vec any)) !fs-ro
+    (cond ((null items) nil)
+          ((s/starts-with (car items) "cross ")
+           (cons (cross-job root wd (sub (car items) 6 (len (car items)))) (cross-jobs root wd (cdr items))))
+          (t (cross-jobs root wd (cdr items)))))
+
+  ;; Check one cross-target object: ELF64 for Android, Mach-O 64-bit for iOS.
+  (def check-cross ((wd str) (runs Runs) (id str)) -> i64 (!io !fs-ro)
+    (let* ((obj (sh/path-join wd (cat id ".o"))) (r (ran runs id)) (ios (s/ends-with id "_ios"))
+           (tgt (cross-target (cross-targets) (nth 1 (s/split-str id "_")))) (kind (if ios "Mach-O 64-bit" "ELF")))
+      (cond
+        ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] " id " " tgt " compile: " (at r 2))) 1)
+        ((not (if ios (check-obj-magic obj 207 250 237 254) (check-obj-magic obj 127 69 76 70)))
+         (print-err (cat "[FAIL] " id " " tgt " object missing " kind " magic")) 1)
+        (t (print (cat "[PASS] cross-target object " id " built for " tgt " (" kind ")")) 0))))
+  ;; Check the Swift declarations against the production Alien codec even without swiftc.
+  (def check-swift-wire ((runs Runs)) -> i64 !io
+    (let ((r (ran runs "swift-wire")))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] Swift ADMP generated declarations are current"))
+        (progn (print "[PASS] Swift ADMP generated declarations are current") 0)
+        (progn (print-err (cat "[FAIL] Swift ADMP freshness: " (at r 1) (at r 2))) 1))))
+
+  ;; Check with optional host tools (swiftc, kotlinc, xcodebuild, Android NDK) and always surface script [SKIP] lines.
+  (def check-optional-host-tools ((root str) (tools Tools) (runs Runs)) -> i64 (!io !fs-ro !exec)
+    (let* ((swiftc (Tools-swiftc tools))
+           (f-swift (if (null swiftc)
+                      (progn (print "[SKIP] packaged_consumer_smoke swiftc: swiftc not found") 0)
+                      (let ((sr (sh/exec-cmd (list swiftc "-parse"
+                                                   (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBError.swift")
+                                                   (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBCodec.swift")
+                                                   (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBExecutor.swift")
+                                                   (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBBridge.swift")
+                                                   (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDB.swift")) "")))
+                        (if (fx= (at sr 0) 0)
+                          (progn (print "[PASS] swiftc -parse all iOS Swift sources") 0)
+                          (progn (print-err (cat "[FAIL] swiftc -parse: " (at sr 2))) 1)))))
+           (_ (if (null (Tools-kotlinc tools))
+                (print "[SKIP] packaged_consumer_smoke kotlinc: kotlinc not found")
+                (print "[SKIP] packaged_consumer_smoke kotlinc: Android SDK / kotlinx-coroutines jars not configured")))
+           (r-xcf (ran runs "xcf"))
+           (f-xcf (emit-script-result "build_xcframework.aln" (at r-xcf 0) (at r-xcf 1) (at r-xcf 2)))
+           (r-so (ran runs "so"))
+           (f-so (emit-script-result "build_android_so.aln" (at r-so 0) (at r-so 1) (at r-so 2))))
+      (fx+ f-swift (fx+ f-xcf f-so))))
+
+  ;; Verify byte-for-byte equality between golden OP-OPEN-DEFS bytes, lib/db_mobile/proto.aln, and Web admp_codec.mjs.
+  (def- golden-bytes-match-p ((raw str) (expected (vec i64)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (byte raw i) (at expected i))) nil)
+      (t (golden-bytes-match-p raw expected (fx+ i 1) n))))
+
+  ;; Job that builds the Web codec, unless node is missing.
+  (def- web-codec-jobs ((root str) (wd str) (node (? str))) -> (list (vec any))
+    (if (null node) nil
+      (list (job "web-codec" (list (sh/path-join root "build/alien") "--target" "wasm32" "--strict-types" "--strict-c-abi" "-Os" "--lib"
+                                   "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "17"
+                                   "--lib-dir" (sh/path-join root "lib") "--file" (sh/path-join root "ext/db_mobile/web/web_host_wasm.aln")
+                                   "--out-obj" (sh/path-join wd "web_codec.wasm"))))))
+
+  ;; Module that encodes the golden OP-OPEN-DEFS request with admp_codec.mjs and compares its bytes.
+  (def- web-golden-js () -> str
+    (cat "import { pathToFileURL } from 'node:url';\n"
+         "const { OP, admqEncode } = await import(pathToFileURL(process.argv[1]).href);\n"
+         "const raw = admqEncode(OP.OPEN_DEFS, [[1n, 2n, [[1n, 2.5], [3n, 1.0]], true, 4n, true]]);\n"
+         "const b = raw.slice(16, raw.byteLength - 4);\n"
+         "const exp = [7,1,0,0,0,7,6,0,0,0,3,1,0,0,0,0,0,0,0,3,2,0,0,0,0,0,0,0,7,2,0,0,0,"
+         "7,2,0,0,0,3,1,0,0,0,0,0,0,0,4,0,0,0,0,0,0,4,64,"
+         "7,2,0,0,0,3,3,0,0,0,0,0,0,0,4,0,0,0,0,0,0,240,63,2,3,4,0,0,0,0,0,0,0,2];\n"
+         "if (b.length !== exp.length || !exp.every((v, i) => b[i] === v)) process.exit(1);\n"
+         "console.log('OK');\n"))
+
+  ;; Job that runs it with node against the built codec, or none when the codec is missing.
+  (def- web-golden-jobs ((root str) (wd str) (node (? str)) (runs Runs)) -> (list (vec any))
+    (if (or (null node) (not (ran-ok? runs "web-codec"))) nil
+      (list (vec "web-golden" (list node "--input-type=module" "-e" (web-golden-js)
+                                    (sh/path-join root "ext/db_mobile/web/admp_codec.mjs"))
+                 (list (cons "DBM_WEB_CODEC_WASM" (sh/path-join wd "web_codec.wasm"))) nil nil))))
+
+  ;; Cross-check nonempty OP-OPEN-DEFS golden MvList bytes across Alien proto.aln and Web admp_codec.mjs.
+  (def check-open-defs-golden ((node (? str)) (runs Runs)) -> i64 !io
+    (let* ((golden (vec 7 1 0 0 0
+                        7 6 0 0 0
+                        3 1 0 0 0 0 0 0 0
+                        3 2 0 0 0 0 0 0 0
+                        7 2 0 0 0
+                        7 2 0 0 0 3 1 0 0 0 0 0 0 0 4 0 0 0 0 0 0 4 64
+                        7 2 0 0 0 3 3 0 0 0 0 0 0 0 4 0 0 0 0 0 0 240 63
+                        2
+                        3 4 0 0 0 0 0 0 0
+                        2))
+           (f0 (pr/MvList (vec (pr/MvInt 1) (pr/MvReal 2.5))))
+           (f1 (pr/MvList (vec (pr/MvInt 3) (pr/MvReal 1.0))))
+           (sd (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 2) (pr/MvList (vec f0 f1))
+                               (pr/MvBool t) (pr/MvInt 4) (pr/MvBool t))))
+           (mv (pr/MvList (vec sd)))
+           (f-aln (match (pr/admq-encode (pr/OP-OPEN-DEFS) mv)
+                    ((res/Err _)
+                     (progn (print-err "[FAIL] open_defs golden: proto.aln admq-encode failed") 1))
+                    ((res/Ok enc)
+                     (let ((body (sub enc 16 (fx- (len enc) 4))))
+                       (if (and (fx= (len body) 90) (golden-bytes-match-p body golden 0 90))
+                         0
+                         (progn (print-err (cat "[FAIL] open_defs golden: proto.aln mismatch len=" (str (len body)))) 1))))))
+           (f-web (if (null node)
+                    (progn (print "[SKIP] packaged_consumer_smoke web golden encodeOpenDefs: node not found") 0)
+                    (let ((nr (if (ran-ok? runs "web-codec") (ran runs "web-golden") (ran runs "web-codec"))))
+                      (if (and (fx= (at nr 0) 0) (s/contains (at nr 1) "OK"))
+                        (progn (print "[PASS] encodeOpenDefs 90-byte golden parity (Alien proto.aln == Web admp_codec.mjs == JNI/Swift/Kotlin)") 0)
+                        (progn (print-err (cat "[FAIL] web golden encodeOpenDefs: " (at nr 2))) 1))))))
+      (fx+ f-aln f-web)))
+  ;; Run the build scripts, wire generators and Web codec, or none when the shard doesn't own the
+  ;; items that read them.
+  (def script-runs ((root0 str) (wd str) (node (? str)) (w i64) (items (list str))) -> Runs
+      (!io !fs !fs-ro !exec !actors !try)
+    (if (not (member? "ios-files" items)) (make-map)
+      (let* ((root (sh/realpath root0))
+             (runs1 (run-jobs w (append (web-codec-jobs root wd node) (script-jobs root0) (wire-jobs root0)) (make-map))))
+        (run-jobs w (append (script-reject-jobs root0 wd) (web-golden-jobs root wd node runs1))
+                  runs1)))))

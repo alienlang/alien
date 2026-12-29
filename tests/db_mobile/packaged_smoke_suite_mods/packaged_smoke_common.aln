@@ -1,0 +1,108 @@
+;;; tests/db_mobile/packaged_smoke_suite_mods/packaged_smoke_common.aln -- Shared job pool, file audit,
+;;; tool lookup, and result helpers for packaged_consumer_smoke_suite.aln.
+(module packaged_smoke_suite_mods.packaged_smoke_common
+  (import sh :as sh)
+  (import str :as s)
+  (export Runs Tools Tools-cc Tools-node Tools-swiftc Tools-kotlinc job run-jobs ran ran-ok? member? audit-file find-tools check-obj-magic emit-script-result passed)
+
+  ;; Results #(exit-code stdout stderr) of finished jobs by job id.
+  (type Runs (map str (vec any)))
+
+  ;; A sh/run-parallel job in the current directory and environment, without a time limit.
+  (def job ((id str) (argv (list str))) -> (vec any) (vec id argv nil nil nil))
+
+  ;; Add pool results to the finished ones. Two jobs with one id would hide a result, so that stops the run.
+  (def- add-runs ((rs (list (vec any))) (runs Runs)) -> Runs
+    (if (null rs) runs
+      (let* ((r (car rs)) (id (at r 0)))
+        (if (has runs id)
+          (error (cat "packaged_consumer_smoke: duplicate job id: " id))
+          (add-runs (cdr rs) (put runs id (vec (at r 1) (at r 2) (at r 3))))))))
+
+  ;; Run independent jobs on up to w processes and add their results.
+  (def run-jobs ((w i64) (jobs (list (vec any))) (runs Runs)) -> Runs (!io !fs-ro !exec !actors !try)
+    (add-runs (sh/run-parallel w jobs) runs))
+
+  ;; Result of a job. A check that reads a job nobody ran is a bug in this suite, so it stops the run.
+  (def ran ((runs Runs) (id str)) -> (vec any)
+    (if (has runs id) (get runs id) (error (cat "packaged_consumer_smoke: job never ran: " id))))
+
+  ;; True when a job ran and exited with 0.
+  (def ran-ok? ((runs Runs) (id str)) -> bool (and (has runs id) (fx= (at (ran runs id) 0) 0)))
+  ;; Verify that every required substring appears in text; return count of failures.
+  (def- check-must-have ((label str) (text str) (needles (list str)) (fails i64)) -> i64 !io
+    (if (null needles)
+      fails
+      (let ((n (car needles)))
+        (if (s/contains text n)
+          (check-must-have label text (cdr needles) fails)
+          (progn
+            (print-err (cat "[FAIL] " label ": missing required token '" n "'"))
+            (check-must-have label text (cdr needles) (fx+ fails 1)))))))
+
+  ;; Verify that no forbidden substring appears in text; return count of failures.
+  (def- check-must-not-have ((label str) (text str) (needles (list str)) (fails i64)) -> i64 !io
+    (if (null needles)
+      fails
+      (let ((n (car needles)))
+        (if (not (s/contains text n))
+          (check-must-not-have label text (cdr needles) fails)
+          (progn
+            (print-err (cat "[FAIL] " label ": forbidden token present '" n "'"))
+            (check-must-not-have label text (cdr needles) (fx+ fails 1)))))))
+
+  ;; Drop single-line // and block-comment * lines so forbidden-token checks audit code, not explanatory comments.
+  (def- keep-code-lines ((lines (list str)) (acc (list str))) -> str
+    (if (null lines)
+      (s/join-nonempty (reverse acc) "\n")
+      (let* ((ln (car lines))
+             (tr (s/trim ln))
+             (is-cmt (or (s/starts-with tr "//") (s/starts-with tr "/*") (s/starts-with tr "*"))))
+        (keep-code-lines (cdr lines) (if is-cmt acc (cons ln acc))))))
+
+  ;; Read a relative file under root and check required substrings (full file) and forbidden tokens (code lines).
+  (def audit-file ((root str) (rel str) (req (list str)) (ban (list str))) -> i64 (!io !fs-ro)
+    (let ((path (sh/path-join root rel)))
+      (if (not (sh/file-p path))
+        (progn (print-err (cat "[FAIL] missing file: " rel)) 1)
+        (let* ((txt (read-file path))
+               (code (keep-code-lines (s/split-lines txt) nil))
+               (f1 (check-must-have rel txt req 0)))
+          (check-must-not-have rel code ban f1)))))
+  ;; True when xs holds x.
+  (def member? ((x str) (xs (list str))) -> bool (and (not (null xs)) (or (equal x (car xs)) (member? x (cdr xs)))))
+  ;; C compiler for the adm_jni pass: $ALIEN_ML_SAN_CC when it names an executable (it carries the sanitizer runtime
+  ;; that a host's system compiler may lack), else the system clang or cc.
+  (def- jni-cc () -> (? str) (!fs-ro !exec)
+    (let ((pin (sh/getenv "ALIEN_ML_SAN_CC")))
+      (if (sh/exec-p pin) pin (or (sh/sys-which "clang") (sh/sys-which "cc")))))
+
+  ;; External tools of this host, each a path or nil. run-shard calls find-tools once and decides from
+  ;; that result which checks to run or skip, so a tool that disappears during the run fails its check
+  ;; instead of turning it into a [SKIP]. There is no timeout entry: sh/run-parallel calls
+  ;; find-timeout itself for each pool that has a job with a time limit, and gives such a job exit
+  ;; code 127 when it finds none.
+  (defstruct Tools (cc (? str)) (node (? str)) (swiftc (? str)) (kotlinc (? str)))
+  (def find-tools () -> Tools (!fs-ro !exec)
+    (make-Tools (jni-cc) (sh/sys-which "node") (sh/sys-which "swiftc") (sh/sys-which "kotlinc")))
+  ;; Verify object magic bytes (ELF64 or Mach-O 64-bit LE) of a compiled object file.
+  (def check-obj-magic ((path str) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool !fs-ro
+    (if (not (sh/file-p path))
+      nil
+      (let ((raw (read-file path)))
+        (and (fx>= (len raw) 64)
+             (fx= (byte raw 0) b0)
+             (fx= (byte raw 1) b1)
+             (fx= (byte raw 2) b2)
+             (fx= (byte raw 3) b3)))))
+  ;; Print non-empty stdout/stderr from a child script so [SKIP] and [PASS] lines are never hidden.
+  (def emit-script-result ((label str) (rc i64) (raw-out str) (raw-err str)) -> i64 !io
+    (let ((out (s/rstrip-nl raw-out))
+          (err (s/rstrip-nl raw-err)))
+      (if (not (equal out "")) (print out) 0)
+      (if (not (equal err "")) (print-err err) 0)
+      (if (fx= rc 0)
+        0
+        (progn (print-err (cat "[FAIL] " label " exited rc=" (str rc))) 1))))
+  ;; Turn the number of failures of a check into an item result, 0 or -1.
+  (def passed ((bad i64)) -> i64 (if (fx= bad 0) 0 -1)))
