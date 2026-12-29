@@ -225,6 +225,7 @@
     "win64_yaml_scalar_html5_tok_parity_test.aln"
     "win64_bmp_geom_png_geom_parity_test.aln"
     "win64_image_gif_png_filter_parity_test.aln"
+    "win64_crypto_field25519_mlkem_parity_test.aln"
 ))
 
 ;; First name that `xs` has twice, or nil. Such a suite would run twice.
