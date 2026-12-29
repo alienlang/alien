@@ -87,8 +87,14 @@
   ;; with ESRCH) and promotes to a group kill once the child owns its group, then escalates TERM then
   ;; KILL until both are gone. When no setsid is on PATH (macOS), it falls back to verified set -m process-group
   ;; isolation (Mode 3 in proc_group.aln) instead of failing every leg with setsid: command not found.
+  ;; A shell can drop job control and still report success, as dash does without a terminal. The leg would then share
+  ;; the group of its supervisor, and its children would outlive the deadline. So the text, which is also the first
+  ;; argument, starts again under bash then, and no leg runs (97) when bash can't help either.
   (def- leg-supervisor () -> str
-    (cat "pid=; _sig=0; _sn=0; _rc=0; _waited=0;"
+    (cat "_text=$1; shift; if ! command -v setsid >/dev/null 2>&1; then set -m 2>/dev/null; case \"$-\" in *m*) set +m ;;"
+         " *) if [ -n \"${BASH_VERSION:-}\" ] || ! command -v bash >/dev/null 2>&1; then exit 97; fi;"
+         " exec bash -c \"$_text\" _ \"$_text\" \"$@\" ;; esac; fi;"
+         " pid=; _sig=0; _sn=0; _rc=0; _waited=0;"
          " trap '_sig=1; _sn=$((_sn+1))' HUP; trap '_sig=2; _sn=$((_sn+1))' INT; trap '_sig=15; _sn=$((_sn+1))' TERM;"
          " _proc=0; if [ -r /proc/self/stat ]; then _x=; read -r _x _ < /proc/self/stat 2>/dev/null || _x=;"
          " if [ \"$_x\" = \"$$\" ]; then _proc=1; fi; fi;"
@@ -122,7 +128,7 @@
   (def- leg-argv ((tbin (? str)) (secs i64) (id str) (dir str) (script str) (args (list str))) -> (list str)
     (let ((actual (append (list "build/alien-run" "--lib-dir" "lib" script "--leg" id dir) args))
           (tb (if (null tbin) "timeout" tbin)))
-      (append (list tb "--foreground" "-k" "2" "--" (str secs) "/bin/sh" "-c" (leg-supervisor) "_") actual)))
+      (append (list tb "--foreground" "-k" "2" "--" (str secs) "/bin/sh" "-c" (leg-supervisor) "_" (leg-supervisor)) actual)))
 
   ;; Job specs for sh/run-parallel, creating each leg's subdirectory first. Duplicate ids would share a
   ;; directory, so they are an error rather than a race. The specs carry no sh timeout: the foreground
