@@ -1,8 +1,7 @@
 ;;; tests/web/pure/upload_test.aln -- Pure (--caps none --strict-types) test suite for web.upload
 ;;; Run with:
-;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/pure/upload_test.aln --run main
-;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/web/pure/upload_test.aln --run main
-;;; Topic modules additionally require --lib-dir tests/web.
+;;;   build/alien --lib-dir lib --lib-dir tests/web --caps none --strict-types -O1 --file tests/web/pure/upload_test.aln --run main
+;;;   build/alien --lib-dir lib --lib-dir tests/web --caps none --strict-types -O2 --file tests/web/pure/upload_test.aln --run main
 
 (import upload_mods.boundary :only (test-extract-boundary test-quoted-semicolons test-param-smuggling))
 (import upload_mods.filename :only (test-sanitize-filename test-win-device-filenames))

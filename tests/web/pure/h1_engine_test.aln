@@ -1,8 +1,8 @@
 ;;; tests/web/pure/h1_engine_test.aln -- Pure unit & adversarial credit-stress tests for lib/web/h1.aln
 ;;; Run with:
-;;;   build/alien --lib-dir lib --strict-types -O2 --caps try --file tests/web/pure/h1_engine_test.aln --run main
-;;;   build/alien --lib-dir lib --strict-types -O1 --caps try --file tests/web/pure/h1_engine_test.aln --run main
-;;;   build/alien --lib-dir lib --strict-types -O2 --caps try --gc-size 65536 --file tests/web/pure/h1_engine_test.aln --run main
+;;;   build/alien --lib-dir lib --lib-dir tests/web --strict-types -O2 --caps try --file tests/web/pure/h1_engine_test.aln --run main
+;;;   build/alien --lib-dir lib --lib-dir tests/web --strict-types -O1 --caps try --file tests/web/pure/h1_engine_test.aln --run main
+;;;   build/alien --lib-dir lib --lib-dir tests/web --strict-types -O2 --caps try --gc-size 65536 --file tests/web/pure/h1_engine_test.aln --run main
 (import h1_engine_mods.validation :only (test-length-and-value-rules test-target-hash-and-checked-diff))
 (import h1_engine_mods.errors :only (test-errors-timeouts-containment))
 (import h1_engine_mods.tx_budget :only (test-tx-budget-and-trickle-cap))
