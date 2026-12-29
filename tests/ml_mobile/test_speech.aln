@@ -48,7 +48,8 @@
 (import ml_mobile.packer_speech :as ps)
 (import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
-(import common.mlm_parallel :as par)
+(import common.mlm_suite_pool :as pool)
+(import result :as res)
 (import test_speech_host :as shost)
 (import speech.common :as h)
 (import speech.cases_a :as a)
@@ -75,26 +76,44 @@
 ;; Lookup single input path from suite-inputs.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
 
-
 ;; Inputs the runner module needs, resolved where hygiene audits the table.
 (def- runner-inputs () -> (list (pair str (list str)))
   (list (cons "a64-aln" (list (input-of "a64-aln"))) (cons "mem" (list (input-of "mem"))) (cons "io" (list (input-of "io"))) (cons "fenv" (list (input-of "fenv"))) (cons "loader" (list (input-of "loader"))) (cons "rt-e2e" (list (input-of "rt-e2e"))) (cons "rt-mod" (list (input-of "rt-mod"))) (cons "open-native" (list (input-of "open-native")))
         (cons "metal-native" (list (input-of "metal-native")))))
 
-;; The hosted variants share only the read-only Alien objects. Cross-target
-;; legs only read the packages and receive the hosted signatures by argv.
-(def- run-leg ((id str) (dir str) (root str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (par/finish dir
+;; A leg finishes only after its checks return; the pool binds the final record to its submitted id.
+(def- run-leg ((id str) (dir str) (root str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((tally
     (cond
       ((equal id "a64") (c/run-a64-speech (runner-inputs) dir root (car args) (cadr args) (nth 2 args)))
       ((equal id "wasm") (c/run-wasm-speech (runner-inputs) dir root (car args) (cadr args) (nth 2 args) (nth 3 args) (nth 4 args)))
       ((equal id "ffi") (c/run-ffi-speech (runner-inputs) dir root (car args) (cadr args)))
       ((member id (list "clang" "ubsan" "gcc"))
-       (let* ((extra (if (equal id "ubsan") (par/ubsan-flags) nil))
+       (let* ((extra (if (equal id "ubsan") (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") nil))
               (wrap (if (equal (nth 2 args) "wrap") (input-of "interpose") nil))
-              (r (shost/build-speech-hosted (car args) "-O2" extra wrap (cadr args) dir id)))
+              ;; Whole compiler variants already share the body budget.
+              (r (shost/build-speech-hosted (car args) "-O2" extra wrap (cadr args) dir id 1)))
          (if (car r) 0 1)))
       (t (error (cat "unknown speech leg: " id))))))
+    (pool/finish id (tc/skips-of tally) (tc/fails-of tally))))
+
+;; Keep outputs needed by later checks in the owning body directory, not in the short-lived nested pool.
+(def- leg-worker ((root str) (id str) (args (list str))) -> pool/Worker (!io !fs)
+  (let ((dir (cat root "/leg-" id)))
+    (if (not (sh/mkdir-p dir)) (error (cat "cannot create speech leg directory: " dir)) nil)
+    (pool/make-worker id id (append (list (car (sys-argv)) "--leg" id dir root) args) 0)))
+
+;; Run independent legs within one inherited deadline and report them strictly in submission order.
+(def- run-legs ((dir str) (jobs i64) (workers (list pool/Worker))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((counts (pool/run-pool "speech" dir jobs (pool/max-deadline-ms) (pool/default-grace-ms)
+                  (lambda ((root str)) workers))))
+    (fx+ (car counts) (fx* (cdr counts) (tc/skip-mark)))))
+
+;; The hosted reference precedes UBSan and GCC regardless of finish order.
+(def- hosted-workers ((dir str) (cl str) (gcc (? str)) (obj str) (wrap bool)) -> (list pool/Worker) (!io !fs)
+  (append (list (leg-worker dir "clang" (list cl obj (if wrap "wrap" "plain")))
+                (leg-worker dir "ubsan" (list cl obj "plain")))
+          (if (null gcc) nil (list (leg-worker dir "gcc" (list gcc obj "plain"))))))
 
 (def- run-cli ((dir str) (emit-only bool) (full bool) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((nv (h/emit-speech-fixtures dir)))
@@ -110,7 +129,7 @@
                                   (fx+ (a/check-whisper-stream-file dir) (b/check-pack-io-common-guards dir))))))))
              (rc-h (shost/check-speech-header-constants (input-of "rt-speech")))
              (gap (tc/audit-gap))
-             (cl-opt (or (sh/sys-which "clang") (sh/sys-which "cc")))
+             (cl-opt (or (tc/find-clang) (sh/sys-which "cc")))
              (gcc-raw (sh/sys-which "gcc"))
              (gcc-opt (if (and (not (null gcc-raw)) (not (s/contains (at (sh/exec-cmd (list gcc-raw "--version") "") 1)
                  "clang"))) gcc-raw nil))
@@ -122,10 +141,10 @@
                   (fails (tc/fails-of tot))
                   (skips (tc/skips-of tot)))
              (if (fx> fails 0)
-               (progn (print-err (cat "[FAIL] speech: " (cat (str fails) " check(s) failed"))) 1)
+               (progn (print-err (cat "[FAIL] speech: " (cat (str fails) " check(s) failed"))) tot)
                (progn (print (cat
                    "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD, AArch64 and Wasm checks passed ("
-                                  (cat (str skips) " skipped check(s) above are NOT verified)"))) 0))))
+                                  (cat (str skips) " skipped check(s) above are NOT verified)"))) tot))))
           (t (let* ((ao (shost/build-rt-speech-obj (input-of "rt-speech") (input-of "counters") (input-of "fenv") (input-of "open-native")
                                                    (input-of "metal-native") dir))
                     (r-ao (car ao)) (rt-obj (cdr ao)))
@@ -133,55 +152,93 @@
                  ((fx> (tc/fails-of r-ao) 0) 1)
                  ((fx= (len rt-obj) 0)
                   (let* ((fn (shost/run-native-no-alien-obj r-ao))
-                         (cross (par/collect dir (sh/run-parallel jobs
-                                   (list (par/spec dir "a64" (list "" "" ""))
-                                         (par/spec dir "wasm" (list "-" "-" "-" "-" "-"))))))
+                         (cross (run-legs dir jobs
+                                   (list (leg-worker dir "a64" (list "" "" ""))
+                                         (leg-worker dir "wasm" (list "-" "-" "-" "-" "-")))))
                          (tot (fx+ (fx+ f-ggml f-real) (fx+ fn cross))))
                     (if (fx> (tc/fails-of tot) 0)
-                      (progn (print-err (cat "[FAIL] speech: " (cat (str (tc/fails-of tot)) " check(s) failed"))) 1)
+                      (progn (print-err (cat "[FAIL] speech: " (cat (str (tc/fails-of tot)) " check(s) failed"))) tot)
                       (progn (print (cat
                           (cat "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD,"
                                " AArch64 and Wasm checks passed (")
-                                  (cat (str (tc/skips-of tot)) " skipped check(s) above are NOT verified)"))) 0))))
+                                  (cat (str (tc/skips-of tot)) " skipped check(s) above are NOT verified)"))) tot))))
                  (t (let* ((has-gcc (not (null gcc-opt)))
-                           (builds (par/hosted-specs dir cl gcc-opt rt-obj (null gap))))
-                      (if (fx> (par/collect dir (sh/run-parallel jobs builds)) 0)
+                           (builds (hosted-workers dir cl gcc-opt rt-obj (null gap))))
+                      (if (fx> (tc/fails-of (run-legs dir jobs builds)) 0)
                         1
                         (let* ((e-cl (cat dir "/leg-clang/speech_e2e_clang"))
                                (e-ub (cat dir "/leg-ubsan/speech_e2e_ubsan"))
                                (e-gc (if has-gcc (cat dir "/leg-gcc/speech_e2e_gcc") ""))
-                               (rc (shost/run-core-checks dir e-cl e-ub e-gc has-gcc gap cl rt-obj (input-of "whisper-s") (input-of "ops-speech")))
-                               (rw (shost/run-whisper-matrix dir e-cl e-ub e-gc has-gcc full cl rt-obj (null gap)))
+                               (rc (shost/run-core-checks dir e-cl e-ub e-gc has-gcc gap cl rt-obj (input-of "whisper-s") (input-of "ops-speech") jobs))
+                               (rw (shost/run-whisper-matrix dir e-cl e-ub e-gc has-gcc full cl rt-obj (null gap) jobs))
                                (ws (cdr rw))
                                (s-en (at ws 0)) (f-en (at ws 1)) (s-mu (at ws 2)) (f-mu (at ws 3))
                                (v100 (car (cdr rc))) (vfnv (cdr (cdr rc)))
-                               (legs (list (par/spec dir "a64" (list s-en s-mu v100))
-                                           (par/spec dir "wasm" (list f-en (shost/sig-dec-part s-en) f-mu (shost/sig-dec-part s-mu) vfnv))
-                                           (par/spec dir "ffi" (list s-en v100))))
-                               (cross (par/collect dir (sh/run-parallel jobs legs)))
+                               (legs (list (leg-worker dir "a64" (list s-en s-mu v100))
+                                           (leg-worker dir "wasm" (list f-en (shost/sig-dec-part s-en) f-mu (shost/sig-dec-part s-mu) vfnv))
+                                           (leg-worker dir "ffi" (list s-en v100))))
+                               (cross (run-legs dir jobs legs))
                                (tot (fx+ (fx+ f-ggml f-real) (fx+ (car rc) (fx+ (car rw) cross))))
                                (fails (tc/fails-of tot))
                                (skips (tc/skips-of tot)))
                           (cond
-                            ((fx> fails 0) (print-err (cat "[FAIL] speech: " (cat (str fails) " check(s) failed"))) 1)
+                            ((fx> fails 0) (print-err (cat "[FAIL] speech: " (cat (str fails) " check(s) failed"))) tot)
                             ((fx> skips 0)
                              (print (cat
                                  (cat "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD,"
                                       " AArch64 and Wasm checks passed (")
-                                         (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
+                                         (cat (str skips) " skipped check(s) above are NOT verified)"))) tot)
                             (t (print
                                 (cat "[PASS] speech: all differential, Whisper, VAD, AArch64 and Wasm checks"
-                                     " passed, 0 skipped")) 0))))))))))))))
+                                     " passed, 0 skipped")) tot))))))))))))))
 
-;; ABI checking runs once, before fixtures or jobs. --emit still writes
-;; directly into the caller's directory for the sanitizer and runtime gates.
+;; Parse non-job options after canonical parse-jobs: duplicate job flags are valid, and the last valid value wins.
+(def- cli-options ((args (list str)) (mode (? str)) (dir (? str))) -> (tuple (? str) (? str))
+  (cond
+    ((null args) (vec (or mode "--fast") dir))
+    ((member (car args) (list "--fast" "--full"))
+     (if mode (vec nil nil) (cli-options (cdr args) (car args) dir)))
+    ((or dir (equal (car args) "") (s/starts-with (car args) "-")) (vec nil nil))
+    (t (cli-options (cdr args) mode (car args)))))
+
+;; Run the body in the canonical pool. Only its janitor owns and removes a fresh child of the caller's scratch parent.
+(def- supervise ((args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (match (pool/parse-jobs args 4)
+    ((res/Err e) (print-err e) 2)
+    ((res/Ok parsed)
+     (let* ((p (cli-options (cdr parsed) nil nil)) (base (sh/abs-path (or (at p 1) (sh/getenv-or "TMPDIR" "/tmp"))))
+            (exe (car (sys-argv))))
+       (cond
+         ((or (null (at p 0)) (null base) (not (equal (s/split-ws base) (list base))))
+          (print-err "usage: test_speech.aln [--fast|--full] [--jobs N] [DIR]; no scratch whitespace") 2)
+         ((not (sh/mkdir-p base)) (print-err "[FAIL] speech: cannot create scratch parent") 1)
+         ((let ((real (sh/realpath-existing base)))
+            (or (null real) (not (equal (s/split-ws real) (list real)))))
+          (print-err "[FAIL] speech: resolved scratch parent must have no whitespace") 2)
+         ;; ABI skips are outside the body and therefore outside its completion record.
+         ((not (abi/layouts-ok-p "")) 1)
+         (t (let ((counts (pool/run-pool "speech" base (car parsed) 610000 (pool/default-grace-ms)
+                           (lambda ((root str))
+                             (list (pool/make-worker "body" "suite body"
+                                     (list exe "--body" (at p 0) (pool/worker-dir root "body")) 600000))))))
+              (if (fx= (car counts) 0) 0 1))))))))
+
+;; Private workers use the same executable, never another shell supervisor. --emit remains a direct fixture writer.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (cond
-      ((equal (car args) "--leg") (run-leg (nth 1 args) (nth 2 args) (nth 3 args) (cdr (cdr (cdr (cdr args))))))
+      ((equal (car args) "--host-worker") (shost/run-host-worker (cdr args)))
+      ((equal (car args) "--leg")
+       (if (fx>= (len args) 4) (run-leg (nth 1 args) (nth 2 args) (nth 3 args) (cdr (cdr (cdr (cdr args))))) 2))
       ((equal (car args) "--body")
-       (if (abi/layouts-ok-p "") (run-cli (nth 2 args) nil (equal (cadr args) "--full") (s/parse-pos-int (nth 3 args))) 1))
+       (if (fx= (len args) 3)
+         (let ((tally (run-cli (nth 2 args) nil (equal (cadr args) "--full")
+                              (or (s/parse-pos-int (sh/getenv-or "MLM_TEST_JOBS" "1")) 1))))
+           (pool/finish "body" (tc/skips-of tally) (tc/fails-of tally))) 2))
       ((equal (car args) "--emit")
-       (if (and (fx= (len args) 2) (sh/mkdir-p (cadr args)) (abi/layouts-ok-p ""))
-         (run-cli (sh/abs-path (cadr args)) t nil 1) 1))
-      (t (par/supervise "speech" args)))))
+       (cond
+         ((or (not (fx= (len args) 2)) (equal (cadr args) "") (s/starts-with (cadr args) "-"))
+          (print-err "usage: test_speech.aln --emit FIXTURE_DIR") 2)
+         ((and (abi/layouts-ok-p "") (sh/mkdir-p (cadr args))) (run-cli (sh/abs-path (cadr args)) t nil 1))
+         (t 1)))
+      (t (supervise args)))))

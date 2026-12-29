@@ -7,7 +7,7 @@
   (import common.mlm_wasm :as wasm)
   (import common.mlm_native_builds :as native)
   (import common.mlm_object_audit :as audit)
-  (export inputs-from input-from skip-mark fails-of skips-of skip mk-assigns mk-flags prod-flags
+  (export add-results inputs-from input-from skip-mark fails-of skips-of skip mk-assigns mk-flags prod-flags
           base-flags host-os-arch host-alien-target host-link-libs host-isa host-isa-feat host-dotprod
           host-i8mm native-tiers opt-list find-clang find-lld find-wasm-clang find-wasm-ld wasm-ld-has-flag-p
           wasm-ld-no-stack-first-flags wasm-compile-objs wasm-replay wasm-relaxed-p
@@ -17,11 +17,20 @@
           metal-objs build-metal-native-obj build-metal-e3-obj open-native-objs
           audit-freestanding-targets obj-symtab-hidden-ok-p disasm-audit-ok-p find-llvm-bin view-obj
           validators-obj compile-validators ship-validators validator-parts validator-defs tok-parts tok-src scanner-obj layout-obj build-whisper
-          wt-obj runtime-leaves text-native-objs nolibc-objs leaf-obj counters-obj
+          wt-obj runtime-leaves text-native-objs nolibc-objs nolibc-objs-with-clang leaf-obj counters-obj
           counters-path wasm-mem-objs wasm-fp-obj fenv-obj audit-gap strip-index first-diff at-list compare-verdicts canary-run
           mutate-source mutant-outcome memory-cap check-header-constants wasm-mem-grow-count
           wasm-opcode-counts skip-u32s rd-valtype2 skip-locals skip-memarg skip-fc-imm skip-fd-imm
           skip-core-imm)
+
+  ;; Add packed failures and skips independently so neither field can overflow into the other.
+  (def add-results ((a i64) (b i64)) -> i64
+    (let* ((base (skip-mark))
+           (fail (fx+ (fails-of a) (fails-of b)))
+           (skip (fx+ (skips-of a) (skips-of b)))
+           (max-skip 1099511627775))
+      (fx+ (if (fx>= fail base) (fx- base 1) fail)
+           (fx* (if (fx> skip max-skip) max-skip skip) base))))
 
   (def inputs-from ((g str) (t0 (list (pair str (list str))))) -> (list str)
     (harness/inputs-from g t0))
@@ -223,8 +232,12 @@
   (def text-native-objs ((dir str)) -> (list str)
     (native/text-native-objs dir))
 
-  (def nolibc-objs ((mem str) (io str) (dir str)) -> (list str) !exec
+  (def nolibc-objs ((mem str) (io str) (dir str)) -> (list str) (!fs-ro !exec)
     (native/nolibc-objs mem io dir))
+
+  ;; Carry the caller's resolved Clang through the freestanding entry assembly.
+  (def nolibc-objs-with-clang ((cc str) (mem str) (io str) (dir str)) -> (list str) !exec
+    (native/nolibc-objs-with-clang cc mem io dir))
 
   (def leaf-obj ((src str) (tgt str) (dir str) (flags (list str))) -> str !exec
     (native/leaf-obj src tgt dir flags))
