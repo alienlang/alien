@@ -174,21 +174,22 @@
   ;; O(N + V + E) interprocedural return-position reachability (worklist over reverse calls)
   ;; ---------------------------------------------------------------------------
   ;; Linearly threaded accumulator of one return-position analysis. mask is a bitset whose full value top absorbs every
-  ;; later result: style flow has top 1, presentation kinds (NAV=2, SHEET=4, ALERT=8) have top 14.
+  ;; later result: style flow has top 1, and the presentation kinds (NAV=2, SHEET=4, ALERT=8) of a view tree have top 14.
+  ;; A single presentation has top 15, where bit 0 marks an unknown value. View trees read the finished masks of the
+  ;; functions that return a presentation from iv, so a helper adds only the kinds that it can return.
   (struct RetAcc (mask i64) (bnd (map str bool)) (used (map str bool)) (deps (list i64)))
-  ;; Presentation kinds of the tuples (p1 .. pn) of a (view-tree root p1 .. pn); 14 if any is dynamic.
-  (def- mf-scan-pres-items ((ps (list fe/MirExpr)) (acc i64)) -> i64
-    (if (null ps) acc
-      (match (car ps)
-        ((fe/MEPrim op pargs)
-         (if (and (equal op "vec") (fx= (len pargs) 4))
-           (match (mf-nth-expr pargs 1)
-             ((fe/MEInt pk) (if (and (fx>= pk 1) (fx<= pk 3)) (mf-scan-pres-items (cdr ps) (fxor acc (fxshl 1 pk))) 14))
-             (_ 14))
-           14))
-        (_ 14))))
+  ;; Kind bit of the 4-field vec that make-present lowers to, or 15 if its kind is dynamic or args is another vec.
+  (def- mf-pres-tuple-mask ((args (list fe/MirExpr))) -> i64
+    (if (not (fx= (len args) 4)) 15
+      (match (mf-nth-expr args 1) ((fe/MEInt pk) (if (and (fx>= pk 1) (fx<= pk 3)) (fxshl 1 pk) 15)) (_ 15))))
+  ;; Add to acc the kinds that each item of a (view-tree root p1 .. pn) can evaluate to. Each item starts with no bound
+  ;; names, so a name bound outside of it counts as every kind.
+  (def- mf-ret-pres-items ((ps (list fe/MirExpr)) (depth i64) (iv &u8-vec) (acc i64)) -> i64
+    (if (or (null ps) (fx= acc 14)) acc
+      (let ((r (mf-ret-expr (car ps) depth 15 iv iv (make-retacc 0 (map) (map) nil))))
+        (mf-ret-pres-items (cdr ps) depth iv (fxor acc (fxand (retacc-mask r) 14))))))
   ;; Walk reversed MELet bindings backward while linearly restoring bnd in O(1)/bind.
-  (def- mf-ret-let-back ((rbs (list MfRevBind)) (depth i64) (top i64) (rv &u8-vec) (acc RetAcc)) -> RetAcc
+  (def- mf-ret-let-back ((rbs (list MfRevBind)) (depth i64) (top i64) (iv &u8-vec) (rv &u8-vec) (acc RetAcc)) -> RetAcc
     (cond ((null rbs) acc)
       ((fx= (retacc-mask acc) top) (retacc-with-bnd acc (mf-let-unwind rbs (retacc-bnd acc))))
       (t
@@ -196,43 +197,44 @@
               (bn (fe/mirbind-name b)) (bnd1 (if (mfrevbind-was-bound rb) (retacc-bnd acc) (del (retacc-bnd acc) bn)))
               (u (retacc-used acc)) (hit (has u bn))
               (acc1 (make-retacc (retacc-mask acc) bnd1 (if hit (del u bn) u) (retacc-deps acc))))
-         (mf-ret-let-back (cdr rbs) depth top rv (if hit (mf-ret-expr (fe/mirbind-val b) depth top rv acc1) acc1))))))
+         (mf-ret-let-back (cdr rbs) depth top iv rv (if hit (mf-ret-expr (fe/mirbind-val b) depth top iv rv acc1) acc1))))))
   ;; Collect return masks and return-position callees across MECase arms.
-  (def- mf-ret-case ((arms (list fe/MirCaseArm)) (depth i64) (top i64) (rv &u8-vec) (acc RetAcc)) -> RetAcc
+  (def- mf-ret-case ((arms (list fe/MirCaseArm)) (depth i64) (top i64) (iv &u8-vec) (rv &u8-vec) (acc RetAcc)) -> RetAcc
     (if (or (null arms) (fx= (retacc-mask acc) top)) acc
-      (mf-ret-case (cdr arms) depth top rv (mf-ret-expr (fe/mircasearm-body (car arms)) depth top rv acc))))
+      (mf-ret-case (cdr arms) depth top iv rv (mf-ret-expr (fe/mircasearm-body (car arms)) depth top iv rv acc))))
   ;; Collect return masks and return-position callees across MEMatch arms with O(1) shadow/unwind.
-  (def- mf-ret-match ((arms (list fe/MirMatchArm)) (depth i64) (top i64) (rv &u8-vec) (acc RetAcc)) -> RetAcc
+  (def- mf-ret-match ((arms (list fe/MirMatchArm)) (depth i64) (top i64) (iv &u8-vec) (rv &u8-vec) (acc RetAcc)) -> RetAcc
     (if (or (null arms) (fx= (retacc-mask acc) top)) acc
       (let* ((a (car arms)) (sh (mf-shadow (retacc-bnd acc) (fe/mirmatcharm-bind-vars a) nil))
-             (a1 (mf-ret-expr (fe/mirmatcharm-body a) depth top rv
+             (a1 (mf-ret-expr (fe/mirmatcharm-body a) depth top iv rv
                               (make-retacc (retacc-mask acc) (car sh) (retacc-used acc) (retacc-deps acc)))))
-        (mf-ret-match (cdr arms) depth top rv (retacc-with-bnd a1 (mf-unwind (retacc-bnd a1) (cdr sh)))))))
+        (mf-ret-match (cdr arms) depth top iv rv (retacc-with-bnd a1 (mf-unwind (retacc-bnd a1) (cdr sh)))))))
   ;; Collect the return mask, used variables and return-position callees of e in strict O(N). A nil or short style
-  ;; returns no flow; a bare vnode returns no presentation; anything unknown is top.
-  (def- mf-ret-expr ((e fe/MirExpr) (depth i64) (top i64) (rv &u8-vec) (acc RetAcc)) -> RetAcc
+  ;; returns no flow; a view tree of a bare vnode has no presentation; anything unknown is top.
+  (def- mf-ret-expr ((e fe/MirExpr) (depth i64) (top i64) (iv &u8-vec) (rv &u8-vec) (acc RetAcc)) -> RetAcc
     (let ((m0 (retacc-mask acc)) (d1 (fx+ depth 1)))
       (cond ((fx= m0 top) acc) ((fx> depth 12) (retacc-with-mask acc top))
         (t
          (match e ((fe/METrap _) acc)
            ((fe/MENil) (if (fx= top 1) acc (retacc-with-mask acc top)))
-           ((fe/MEMkVNode _ _ _ _ _ _ _) (if (fx= top 1) (retacc-with-mask acc top) acc))
+           ((fe/MEMkVNode _ _ _ _ _ _ _) (if (fx= top 14) acc (retacc-with-mask acc top)))
            ((fe/MEPrim op args)
             (let ((n (len args)))
               (retacc-with-mask acc
                 (cond ((not (equal op "vec")) top)
                   ((fx= top 1) (cond ((fx< n 18) 0) ((fx= n 18) (fxand (mf-scan-clear args 17 3) 1)) (t 1)))
+                  ((fx= top 15) (fxor m0 (mf-pres-tuple-mask args)))
                   ((fx< n 2) top)
-                  (t (fxor m0 (mf-scan-pres-items (cdr args) 0)))))))
+                  (t (mf-ret-pres-items (cdr args) d1 iv m0))))))
            ((fe/MELet bs body)
             (let* ((ou (retacc-used acc)) (rb (mf-let-rev bs (retacc-bnd acc) nil))
-                   (a0 (mf-ret-expr body d1 top rv (make-retacc m0 (car rb) (map) (retacc-deps acc))))
-                   (a1 (mf-ret-let-back (cdr rb) d1 top rv a0)) (nu (retacc-used a1)))
+                   (a0 (mf-ret-expr body d1 top iv rv (make-retacc m0 (car rb) (map) (retacc-deps acc))))
+                   (a1 (mf-ret-let-back (cdr rb) d1 top iv rv a0)) (nu (retacc-used a1)))
               (retacc-with-used a1 (cond ((fx= (len ou) 0) nu) ((fx= (len nu) 0) ou) (t (map-merge ou nu))))))
-           ((fe/MEIf _ t-e e-e) (mf-ret-expr e-e d1 top rv (mf-ret-expr t-e d1 top rv acc)))
-           ((fe/MECase _ arms dflt) (mf-ret-expr dflt d1 top rv (mf-ret-case arms d1 top rv acc)))
-           ((fe/MEMatch _ arms) (mf-ret-match arms d1 top rv acc))
-           ((fe/MEProgn es) (if (null es) (retacc-with-mask acc top) (mf-ret-expr (mf-last-expr es) d1 top rv acc)))
+           ((fe/MEIf _ t-e e-e) (mf-ret-expr e-e d1 top iv rv (mf-ret-expr t-e d1 top iv rv acc)))
+           ((fe/MECase _ arms dflt) (mf-ret-expr dflt d1 top iv rv (mf-ret-case arms d1 top iv rv acc)))
+           ((fe/MEMatch _ arms) (mf-ret-match arms d1 top iv rv acc))
+           ((fe/MEProgn es) (if (null es) (retacc-with-mask acc top) (mf-ret-expr (mf-last-expr es) d1 top iv rv acc)))
            ((fe/MEVar nm)
             (if (has (retacc-bnd acc) nm) (retacc-with-used acc (put (retacc-used acc) nm t)) (retacc-with-mask acc top)))
            ((fe/MECall _ fidx _ _ _)
@@ -260,13 +262,13 @@
       ;; mf-ret-build and the arm above only queue indices of rv, and rev is as long.
       (t (let ((u (car todo))) (mf-ret-bfs (at rev u) (u8-vec-ref rv u) (cdr todo) rev rv)))))
   ;; Scan each MirFn once to seed return masks and reverse-caller edges, then propagate.
-  (def- mf-ret-build ((fns (list fe/MirFn)) (top i64) (rv !u8-vec) (rev (!vec (list i64))) (todo (list i64))) -> !u8-vec
+  (def- mf-ret-build ((fns (list fe/MirFn)) (top i64) (iv &u8-vec) (rv !u8-vec) (rev (!vec (list i64))) (todo (list i64))) -> !u8-vec
     (if (null fns) (mf-ret-bfs nil 0 todo rev rv)
       (let* ((fn (car fns)) (idx (fe/mirfn-fn-idx fn)))
-        (if (or (fx< idx 0) (fx>= idx (u8-vec-len rv))) (mf-ret-build (cdr fns) top rv rev todo)
-          (let* ((r (mf-ret-expr (fe/mirfn-body fn) 0 top rv (make-retacc 0 (map) (map) nil)))
+        (if (or (fx< idx 0) (fx>= idx (u8-vec-len rv))) (mf-ret-build (cdr fns) top iv rv rev todo)
+          (let* ((r (mf-ret-expr (fe/mirfn-body fn) 0 top iv rv (make-retacc 0 (map) (map) nil)))
                  (nw (fxor (u8-vec-ref rv idx) (retacc-mask r))))
-            (mf-ret-build (cdr fns) top (u8-vec-set rv idx nw) (mf-add-rev (retacc-deps r) idx rev)
+            (mf-ret-build (cdr fns) top iv (u8-vec-set rv idx nw) (mf-add-rev (retacc-deps r) idx rev)
                           (if (fx= nw 0) todo (cons idx todo))))))))
   ;; Clear entries for fns present in MirMod to 0 inside an initialized conservative !u8-vec.
   (def- mf-clear-fns-u8 ((fns (list fe/MirFn)) (v !u8-vec)) -> !u8-vec
@@ -300,10 +302,12 @@
     (let* ((fns (fe/mirmod-fns m)) (mx (mf-max-fn-idx fns 0)))
       (if (fx> mx 4096) (mf-all-features)
         (let* ((sz (fx+ mx 1)) ((fv0 !u8-vec) (mf-clear-fns-u8 fns (u8-vec-make sz 1)))
-               (flow-v (mf-ret-build fns 1 fv0 (vec-make sz nil) nil))
+               (none (u8-vec-make 0 0)) (flow-v (mf-ret-build fns 1 none fv0 (vec-make sz nil) nil))
                (base (mf-walk-fns fns flow-v (make-mirfeatures 0 0 0 0 0 nil nil t))) (vidx (fe/mirmod-entry-view m))
+               ((iv0 !u8-vec) (mf-clear-fns-u8 fns (u8-vec-make sz 15)))
+               (item-v (mf-ret-build fns 15 none iv0 (vec-make sz nil) nil))
                ((pv0 !u8-vec) (mf-clear-fns-u8 fns (u8-vec-make sz 14)))
-               (pres-v (mf-ret-build fns 14 pv0 (vec-make sz nil) nil))
+               (pres-v (mf-ret-build fns 14 item-v pv0 (vec-make sz nil) nil))
                (pmask (if (or (fx< vidx 0) (fx>= vidx (u8-vec-len pres-v))) 14 (u8-vec-ref pres-v vidx))))
           (mirfeatures-with-has-noop-update (mirfeatures-with-pres-mask base pmask) (mf-is-noop-update? m))))))
   ;; True iff VNode kind k (0..12) is reachable in mf.

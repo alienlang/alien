@@ -647,6 +647,7 @@
       "tests/touch/touch_lean_mutants_suite.aln"
       "tests/touch/touch_lean_mutants_test.aln"
       "tests/touch/unit/test_wave2a_fe_bc.aln"
+      "tests/touch/unit/test_native_feature_shaking.aln"
       "tests/touch/test_wave2_aot_reload.aln"
       "tests/touch/unit/test_r48_identity_regress.aln"
       "tests/touch/unit/test_r57_touch_parity_regress.aln"
@@ -2307,6 +2308,8 @@
          (_ (sh/mkdir-p r15))
          (f4 (run "Wave 2A frontend and bytecode verifier"
                (list "build/alien-run" "--no-cache" "tests/touch/unit/test_wave2a_fe_bc.aln" wave2a)))
+         (fshake (run "Native feature shaking of presentation hosts"
+                   (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_native_feature_shaking.aln")))
          (f5 (run "Wave 2 AOT, parity, fuel, reload, security, and release gates"
                (list "build/alien-run" "--no-cache" "tests/touch/test_wave2_aot_reload.aln" wave2-aot)))
          (f7c (run "Core Typed Alien-S leaf 5-target/ABI/sanitizer suite"
@@ -2326,7 +2329,7 @@
          (f26 (diff-reload-suite r15))
          (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
                 (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
-    (+ f4 f5 f7c fruntime fcodec f9 f10 f11 f14 f24 f26 f28)))
+    (+ f4 fshake f5 f7c fruntime fcodec f9 f10 f11 f14 f24 f26 f28)))
 
 ;; Shard 8 (private scratch): layout_v2, reload, reconcile and VM leaves with their mutants, and the tagged heap.
 (def- run-shard-8 () -> i64 (!io !exec)
