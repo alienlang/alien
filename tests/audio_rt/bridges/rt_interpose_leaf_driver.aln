@@ -132,6 +132,38 @@
        (check-grid 19 (list map-flags masks) nil)
        (check-grid 20 (list results errors) nil))))
 
+;; Report the dispatch discriminator when a full-width ABI case fails.
+(def- check-abi ((name str) (got int) (want int)) -> i64 (!io !ffi)
+  (if (= got want) 1 (progn (print-err (cat "mismatch dispatch " name)) (c-exit 21) 0)))
+
+;; Set the sign bit alone in each truth test, with earlier branches chosen to
+;; reach that discriminator. Clock errno must also return the original bits.
+(def- check-abi-widths () -> i64 (!io !ffi)
+  (let ((top -9223372036854775808) (size (u64->i64 12975491022403058910)))
+    (+ (check-abi "malloc resolving" (ip-alloc top 1) 1)
+       (check-abi "malloc real symbol" (ip-alloc 0 top) 0)
+       (check-abi "calloc resolving" (ip-calloc top 1 0) 1)
+       (check-abi "calloc real symbol" (ip-calloc 0 top 1) 0)
+       (check-abi "calloc overflow" (ip-calloc 0 0 top) 2)
+       (check-abi "realloc arena pointer" (ip-realloc top 0 1 1) 3)
+       (check-abi "realloc resolving" (ip-realloc 0 top 1 0) 1)
+       (check-abi "realloc real symbol" (ip-realloc 0 0 top 1) 0)
+       (check-abi "realloc nonnull pointer" (ip-realloc 0 0 0 top) 2)
+       (check-abi "reallocarray overflow" (ip-array top 0 0 0 0 0) 4)
+       (check-abi "reallocarray arena pointer" (ip-array 0 top 0 0 0 0) 3)
+       (check-abi "reallocarray resolving" (ip-array 0 0 top 0 1 0) 1)
+       (check-abi "reallocarray nonnull pointer" (ip-array 0 0 1 top 0 0) 2)
+       (check-abi "reallocarray real symbol" (ip-array 0 0 0 1 top 1) 0)
+       (check-abi "reallocarray realloc fallback" (ip-array 0 0 0 1 0 top) 5)
+       (check-abi "free nonnull pointer" (ip-free top 0) 0)
+       (check-abi "free arena pointer" (ip-free 1 top) 1)
+       (check-abi "fortified real symbol" (ip-checked top 0) 0)
+       (check-abi "fortified fallback bounds" (ip-checked 0 top) 7)
+       (check-abi "primary fallback" (ip-chain top 0) 0)
+       (check-abi "secondary fallback" (ip-chain 0 top) 5)
+       (check-abi "clock errno" (ip-clock -1 top 38) top)
+       (check-abi "unsigned copy length" (ip-copy -1 size) size))))
+
 ;; Run the same 3,000 xorshift64 inputs with small-size bias and injected zero clock values.
 (def- check-fuzz ((i i64) (seed int) (cases i64)) -> i64 !ffi
   (if (fx= i 3000)
@@ -284,7 +316,7 @@
 (def main () -> i64 (!ffi !io)
   (let ((probe (c-getenv "ADSP_TEST_PROBE")))
     (if (= probe 0)
-      (let ((cases (+ (check-boundaries) (check-fuzz 0 11400714819323198485 0))))
+      (let ((cases (+ (check-boundaries) (check-fuzz 0 11400714819323198485 0) (check-abi-widths))))
         (print (cat "cases=" (str cases)))
         0)
       (case (ffi-read-cstr probe 7)

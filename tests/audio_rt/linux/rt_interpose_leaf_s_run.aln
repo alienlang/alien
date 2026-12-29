@@ -88,7 +88,7 @@
         (audit-obj a64-o "AArch64")
         (let* ((driver (compile-driver root tdir target))
                (rr (run-oracle-obj cc tdir driver "oracle_leaf" obj)))
-          (assert-true (and (fx= (at rr 0) 0) (equal (at rr 1) "cases=14124\n"))
+          (assert-true (and (fx= (at rr 0) 0) (equal (at rr 1) "cases=14147\n"))
                        (cat "dispatch leaf parity failed rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
           (let ((killed (run-mutants root cc tdir target driver (read-file src))))
             (assert-true (fx= killed 10) "expected all ten dispatch leaf mutants")

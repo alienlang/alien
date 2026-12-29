@@ -433,6 +433,36 @@
                     (cond ((or (fx<= n 256) (not map?)) 0) ((fx> n 2048) (fx+ 2048 (fxshl 1 32))) (t n))) "suffix plan"))
       (actions g bs (fx+ i 1)))))
 
+;; Counts filled with 0xb4000000 in the high word still use uint32_t, while a
+;; state stream's signed 64-bit byte offset keeps it.
+(def- scalar-abi-edges ((g int)) -> i64 (!io !ffi)
+  (let ((channel-high 281474976710656) ; 0x0001000000000000 makes a signed comparison exceed 32
+        (high (u64->i64 12970366926827028480)))
+    (chk g (= (activate-ok (+ channel-high 32) 2 1) 1) "activation input width")
+    (chk g (= (activate-ok 2 (+ channel-high 32) 1) 1) "activation output width")
+    (chk g (= (activate-ok 1 2 high) 0) "activation frame width")
+    (chk g (= (port-type (+ high 2)) 2) "port count width")
+    (note-map! g 1 7 4 0 (none32))
+    (chk g (= (suffix-plan (+ high 257) (nm-p g) 28) 257) "suffix count width")
+    (chk g (= (stream-next 4831838206 4831838211 5) 4831838211) "stream offset width")))
+
+;; Queue keys are bucket * 256 + host index. The cursor carries count, stop
+;; and start from most to least significant. An invalid cursor leaves the queue alone.
+(def- queue-abi-edges ((g int)) -> i64 (!io !ffi)
+  (let* ((ts (times-p g)) (q (queue-p g)) (guard 13016992428851570085) ; 0xb4a5a5a5a5a5a5a5
+         (first (+ (* 3 4294967296) (* 2 65536))))
+    (put32 ts 0 9) (put32 ts 1 17) (put32 ts 2 10)
+    (put64s q (list guard guard guard guard))
+    (chk g (and (= (chunk-due ts 12 q 24 3 8 -1 16) first)
+                (= (get64 q 0) 256) (= (get64 q 1) 258) (= (get64 q 2) 513)
+                (= (get64 q 3) guard)) "packed queue and initial cursor")
+    (chk g (= (chunk-due ts 12 q 24 3 8 first 24) (+ (* 3 4294967296) (* 3 65536) 2)) "packed continuation cursor")
+    (chk g (= (chunk-due ts 12 q 24 3 8 (* 4 4294967296) 1) 0) "cursor count past capacity")
+    (chk g (= (chunk-due ts 12 q 24 3 8 (+ (* 3 4294967296) (* 4 65536)) 24) 0) "cursor start past count")
+    (chk g (and (= (chunk-due ts 12 q 24 3 8 first 0) 0)
+                (= (get64 q 0) 256) (= (get64 q 1) 258) (= (get64 q 2) 513)
+                (= (get64 q 3) guard)) "nonpositive chunk end")))
+
 ;; Entry point: the header's four extension names arrive as arguments.
 (def main () -> i64 (!io !ffi)
   (let ((g (c-calloc 1 8192)) (args (sys-argv)))
@@ -449,5 +479,7 @@
     (short-slices g)
     (drain-edges g)
     (actions g (bounds) 0)
+    (scalar-abi-edges g)
+    (queue-abi-edges g)
     (print (cat "cases=" (str (ffi-read-u64 g 0))))
     0))

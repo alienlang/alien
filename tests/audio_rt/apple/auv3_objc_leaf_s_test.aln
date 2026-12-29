@@ -35,7 +35,7 @@
                       (sh/path-join root "tests/audio_rt/bridges/auv3_objc_leaf_driver.aln") driver))
     (let* ((result (exercise root dir cc target source driver))
            (output (s/trim (at result 1))))
-      (need! (and (= (at result 0) 0) (equal output "12914 parity cases"))
+      (need! (and (= (at result 0) 0) (equal output "12925 parity cases"))
              (cat "Clean AUv3 wrapper differential failed\n" output "\n" (at result 2)))
       (check-pins dir cc)
       (print "[OK] buffer, scratch pointer, and event layout pins; status and channel constants")

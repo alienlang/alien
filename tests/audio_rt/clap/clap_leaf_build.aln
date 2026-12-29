@@ -30,7 +30,7 @@
             (bad (cat "[FAIL] clap_leaf_s_test: undefined symbols in " obj ": " (at r 1) (at r 2)))))))
 
   ;; The cases every form of the leaves must complete, so a driver that stops early can't pass.
-  (def all-cases () -> str "cases=197003")
+  (def all-cases () -> str "cases=197014")
 
   ;; Compile the driver once. Every binary below links this same object.
   (def compile-driver ((root str) (dir str) (tgt str)) -> bool (!io !exec)
