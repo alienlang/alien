@@ -3,18 +3,29 @@
 (module sdk_build_mods.readme
   (import sh :as sh)
   (import str :as s)
-  (import sdk_build_mods.support :only (Job app-c fake-env host-target make-tree sh-block))
+  (import sdk_build_mods.support :only (Job app-object fake-env host-target make-tree sh-block))
   (export readme-job le obj-arch readme-archs want-archs)
 
-  ;; Prepares a tree for README block n and returns the job that runs it with only the target name replaced. A build for this
-  ;; host also runs the program. A build for another target uses stand-ins for gcc and ar.
+  ;; Compile a minimal C header consumer with the exact README command and flags.
+  ;; Native jobs also link and run the Alien driver, preserving its decode, profile and shutdown checks.
+  ;; Other targets keep the original gcc/ar stand-ins and object audits.
   (def readme-job ((root str) (tmp str) (n i64) (target str) (cc str)) -> Job (!fs !fs-ro !exec)
     (let* ((native (equal target (host-target)))
            (d (make-tree root tmp (cat "readme-" (if (fx= n 0) "decode-" "full-") target) (if native nil (list "gcc" "ar"))))
            (block (sh-block (read-file (cat root "/ext/media_mobile/README.md")) 0 n)))
       (if (s/contains block "x86-64-linux") nil (error "sdk_build_test: README build commands not found"))
-      (write-file (cat d "/app.c") (app-c))
-      (write-file (cat d "/run.sh") (cat "set -eu\n" (s/replace-all block "x86-64-linux" target) (if native (cat "./app " (str n) "\n") "")))
+      (if (s/contains block "app.c") nil (error "sdk_build_test: README caller input not found"))
+      (write-file (cat d "/app.c")
+                  (cat "#include \"amm_core.h\"\n"
+                       "int main(void) { AmmImage image; amm_image_init(&image); return amm_shutdown(); }\n"))
+      (app-object root d target)
+      (write-file (cat d "/run.sh")
+                  (cat "set -eu\n" (s/replace-all block "x86-64-linux" target)
+                       (if native
+                         (cat "./app\n"
+                              "gcc app.o build/media_sdk/" (if (fx= n 0) "decode" "full")
+                              "/libalien_media.a -lpthread -lm -o app-driver\n"
+                              "./app-driver " (str n) "\n") "")))
       (vec (sh/basename d) (list "sh" "run.sh") (if native nil (fake-env d cc)) d 240)))
 
   ;; Little-endian n-byte integer at offset pos of o.
