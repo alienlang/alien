@@ -2633,7 +2633,9 @@
     (list "0f01aebb0166b4c08d808a09ad439b0f325160126c21c2052a3c5ba2cc3d7e63"
           "54993edf32a503316df32001aa517ab7e7a5a49c30dfc22aa5d0fe0ba5edce5b"
           ;; Adds a cache of compiled scripts for each shard.
-          "034c8947a71f22abb90d170aa004af12c5da9021306e1ef6d50a86edc60c48e5"))
+          "034c8947a71f22abb90d170aa004af12c5da9021306e1ef6d50a86edc60c48e5"
+          ;; Ends silent package downloads and git fetches.
+          "d0b591ef8d33635314945243f3f2573edacea734f4fdc0bb7f9f1016f5ae3283"))
 
   ;; Trigger block of the workflow. Dropping `push` or `pull_request`, or filtering their paths, would skip the gate.
   (def- ci-triggers () -> (list str)
@@ -2732,7 +2734,9 @@
     (list "0f51dbc672e8dca5eabdc9036faf6d51301701d5fbb0ab6a3bb9c0201837f8d4"
           ;; Packs targets and mutant slices by duration, checks that the shards run each of them exactly once, refuses target
           ;; names that a shell would split, wants a receipt of the planned suite from every slice, and none from a whole target.
-          "15e9316694ffc804e1f1349f122a684b92f9f362451b355a8d6ba8f3b2b1715a"))
+          "15e9316694ffc804e1f1349f122a684b92f9f362451b355a8d6ba8f3b2b1715a"
+          ;; The same, but verify-os-whole-access runs in a copy with the history that its strict Git audit needs.
+          "2bea85f636d19fd1a16d991260491a6af261a46077ac371192502b1c05aa6984"))
 
   ;; Lines after the step whose lines come first, from the line that ends it.
   (def- after-step ((lines (list str))) -> (list str)
@@ -3081,7 +3085,9 @@
 
   ;; Accepted SHA-256 digests of `bootstrap-lean-tools` body in `lean-verify.yml`, comments included.
   (def- ci-lv-bootstrap-digests () -> (list str)
-    (list "dfe8c8a71cb004993d4b73ac6d2820845a583fefd9ebae15c282e5f1a78f937b"))
+    (list "dfe8c8a71cb004993d4b73ac6d2820845a583fefd9ebae15c282e5f1a78f937b"
+          ;; Ends silent package downloads and git fetches.
+          "28f91ec55b2b368702bb06e43e48f30f7824864570fa15eb90bf3360f3501070"))
 
   ;; Header keys of `bootstrap-lean-tools` in `lean-verify.yml` (includes `outputs.base_sha`).
   (def- ci-lv-bootstrap-header () -> (list str)
@@ -3090,7 +3096,9 @@
 
   ;; Accepted SHA-256 digests of `cold-bootstrap-lean` body in `lean-verify.yml`.
   (def- ci-lv-cold-digests () -> (list str)
-    (list "f37d1e39086487e5340f6eb7f4c759836eb417eb333bbe2d886dbb196bc4e2d0"))
+    (list "f37d1e39086487e5340f6eb7f4c759836eb417eb333bbe2d886dbb196bc4e2d0"
+          ;; Ends silent package downloads and git fetches.
+          "58645c97f050da1661b99212337c6eb91e03ed2fbf8972f148496eff20cc3117"))
 
   ;; Header keys of `cold-bootstrap-lean` in `lean-verify.yml`.
   (def- ci-lv-cold-header () -> (list str)
@@ -3106,13 +3114,17 @@
 
   ;; Accepted SHA-256 digests of the deterministic 40-hex base-pin comparison step in `lean-verify.yml`.
   (def- ci-lv-step-digests () -> (list str)
-    (list "2ecbba4788dcdab7c9e7762acdd6707797de0c925343db4dd42c39727d34c50a"))
+    (list "2ecbba4788dcdab7c9e7762acdd6707797de0c925343db4dd42c39727d34c50a"
+          ;; Ends a silent fetch and tries it again.
+          "fe1790a7a88a0016d4cb47b08fca5969b24cea5718a9308c848d1eaa51bea74f"))
 
   ;; Weight of the fail-closed `lean-summary` body (full build/ executables warm == cold provenance) with this SHA-256 digest:
   ;; 100 beside shards that take their targets by position, 200 when it also requires the same plan from all shards, else -1.
   (def- ci-lv-summary-weight ((digest str)) -> i64
     (cond ((equal digest "dc6192d8c2c183066bbf5669b41b015876bdfac9bbe0d7b3f127e9aab3257732") 100)
           ((equal digest "943cca076762c72ab7d2130c0783a1a70dd0fea57bb80faacb825054ab0022a4") 200)
+          ;; The same comparison, behind a package step that ends silent downloads.
+          ((equal digest "314383b5095dd1942f66e6fab3a73d99cf193df64bdf03f591155ce3acfd507d") 200)
           (t -1)))
 
   ;; Exact triggers of `lean-verify.yml` v1 (`main` push, `v*` tags, narrow proof-path PRs, 8h schedule, manual dispatch).
@@ -3130,6 +3142,16 @@
           "      - '**/*.lean'" "      - 'bench/verify/**'" "      - 'tools/lean/**'"
           "      - 'tools/xa_lean.aln'" "      - '.github/workflows/lean-verify.yml'" "      - 'tools/ci/lean-verify.yml'"
           "  schedule:" "    - cron: '17 */4 * * *'" "  workflow_dispatch:"))
+
+  ;; Exact triggers of `lean-verify.yml` v3: like v2, but `main` runs once a day, since a full run outlasts 4 hours.
+  (def- ci-lv-triggers-v3 () -> (list str)
+    (ci-lv-daily (ci-lv-triggers-v2)))
+
+  ;; Triggers with the daily schedule in place of the 4h one.
+  (def- ci-lv-daily ((triggers (list str))) -> (list str)
+    (cond ((null triggers) nil)
+          ((equal (car triggers) "    - cron: '17 */4 * * *'") (cons "    - cron: '17 6 * * *'" (cdr triggers)))
+          (t (cons (car triggers) (ci-lv-daily (cdr triggers))))))
 
   ;; Exact concurrency block of `lean-verify.yml`: cancels superseded PRs/non-main branches; in-progress `main`, tag,
   ;; schedule, and dispatch runs are never cancelled (pending `main` runs coalesce under GitHub Actions queue-depth-1).
@@ -3150,11 +3172,12 @@
     (list "      - 'tools/ci/plan_lean_shards.aln'" "      - 'tools/ci/lean_shard_costs.txt'" "      - 'lib/audit_mods/shard_plan.aln'"))
 
   ;; Weight of a top-level block (other than `jobs:`) in `lean-verify.yml`: 10000 for the v1 or Option 11B v2 triggers, 20000
-  ;; for either with the planner paths, 0 for the other allowed blocks, and -1 for anything else.
+  ;; for either with the planner paths, 30000 for the daily v3 with them, 0 for the other allowed blocks, and -1 for anything else.
   (def- ci-lv-top-block-weight ((lines (list str))) -> i64
     (cond
       ((not (null (member lines (list (ci-lv-triggers) (ci-lv-triggers-v2))))) 10000)
       ((not (null (member lines (list (ci-lv-planned (ci-lv-triggers)) (ci-lv-planned (ci-lv-triggers-v2)))))) 20000)
+      ((equal lines (ci-lv-planned (ci-lv-triggers-v3))) 30000)
       ((or (equal lines (list "name: Lean Verification"))
            (equal lines (ci-lv-concurrency))
            (equal lines (list "permissions:" "  contents: read")))
@@ -3162,7 +3185,7 @@
       (t -1)))
 
   ;; Weight of a job in `lean-verify.yml`: strictly only `bootstrap-lean-tools` (10), `cold-bootstrap-lean` (1000), `lean-verify`
-  ;; (1, or 2 when it runs the shard planner), and `lean-summary` (100 or 200).
+  ;; (1, 2 when it runs the shard planner, or 3 when it also loads the Git history), and `lean-summary` (100 or 200).
   (def- ci-lv-job-weight ((ln str) (body (list str))) -> i64
     (let ((lines (content-lines body nil)))
       (cond
@@ -3178,6 +3201,7 @@
            -1))
         ((equal ln "  lean-verify:")
          (cond ((not (ci-lean-job-ok-p body (ci-lv-job-header) (ci-lv-step-digests))) -1)
+               ((fx> (lines-with lines "copy_with_history() {" 0) 0) 3)
                ((fx> (lines-with lines "tools/ci/plan_lean_shards.aln" 0) 0) 2)
                (t 1)))
         ((equal ln "  lean-summary:") (ci-lv-summary-weight (pin-digest body t)))
@@ -3211,9 +3235,10 @@
              (if (fx< w 0) -1 (ci-lv-scan (cdr b) (cons key seen) (fx+ good w)))))))))
 
   ;; True iff `lean-verify.yml` passes the strict fail-closed 4-job pinned validator. The planner, the summary that compares the
-  ;; plans of all shards and the trigger paths of the planner come together or not at all, so 11111 and 21212 are the only sums.
+  ;; plans of all shards and the trigger paths of the planner come together or not at all: 11111 or 21212. The suites that load the
+  ;; Git history may run every 4 hours (21213), but the daily run needs them (31213).
   (def- ci-split-lv-accepts-p ((raw str)) -> bool
-    (and (ci-lines-plain-p raw) (not (null (member (ci-lv-scan (s/split-char raw 10) nil 0) (list 11111 21212))))))
+    (and (ci-lines-plain-p raw) (not (null (member (ci-lv-scan (s/split-char raw 10) nil 0) (list 11111 21212 21213 31213))))))
 
   ;; Verify CI workflow mirrors exist (non-symlink), are byte-identical, and satisfy either the pre-split
   ;; `multi-target.yml` layout (only when `require-split` is false) or the post-split `multi-target.yml` + `lean-verify.yml`
@@ -6150,6 +6175,27 @@
                         "permissions:\n  contents: read\n\njobs:\n")))
       (cons split-mt (cat lv-top boot-lv "\n\n" (st-lv-cold-job) "\n\n" lv-job "\n\n" (st-lv-summary-job)))))
 
+  ;; The `lean-verify` job text lv with the plain fetch of the base commit, which the pre-split layout had, in place of the one
+  ;; that ends a silent transfer and tries again.
+  (def- st-lv-plain-fetch ((lv str)) -> str
+    (let ((base "          BASE: ${{ needs.bootstrap-lean-tools.outputs.base_sha }}\n") (get "fetch --no-tags --depth=1 origin \"$BASE\"\n"))
+      (s/replace-all
+        (s/replace-all lv (cat base "          GIT_HTTP_LOW_SPEED_LIMIT: 100\n          GIT_HTTP_LOW_SPEED_TIME: 120\n") base)
+        (cat "          # A fetch that stays below 100 bytes/s for 120 s ends. The third failure fails the step.\n"
+             "          fetch() { git fetch \"$@\" || { sleep 15; git fetch \"$@\"; } || { sleep 15; git fetch \"$@\"; }; }\n          " get)
+        (cat "          git " get))))
+
+  ;; The text lv of `lean-verify.yml` without the copy that loads the Git history: the suites as they ran before the daily run.
+  (def- st-lv-no-history ((lv str)) -> str
+    (let ((note "          # The strict Git audit in verify-os-whole-access needs"))
+      (if (not (s/contains lv note)) lv
+        (s/replace-all
+          (s/replace-all
+            (s/replace-all lv (slice-between lv note "          ITEM_LOG=") "")
+            (slice-between lv "            dir=.\n" "            # `pipefail` is on") "")
+          "if ! (cd \"$dir\" && env \"${slice_env[@]}\" UPDATE_BENCH_DOCS=0 make -- \"$tgt\" VERIFY_JOBS=4) 2>&1"
+          "if ! env \"${slice_env[@]}\" UPDATE_BENCH_DOCS=0 make -- \"$tgt\" VERIFY_JOBS=4 2>&1"))))
+
   ;; Synthesize a pre-split `multi-target.yml` from a post-split `(split-mt, split-lv)` pair for dual-layout self-tests.
   (def- synth-pre-workflow ((split-mt str) (split-lv str)) -> str
     (let* ((lv-raw (slice-between split-lv "  lean-verify:\n" "\n  lean-summary:\n"))
@@ -6161,7 +6207,7 @@
            (mt-conc-old "concurrency:\n  group: multi-target-${{ github.ref }}\n  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n")
            (lv-pre (s/replace-all
                      (s/replace-all
-                       (s/replace-all lv-raw "    needs: [bootstrap-lean-tools]\n" "    needs: [bootstrap-and-crossbuild]\n")
+                       (s/replace-all (st-lv-plain-fetch lv-raw) "    needs: [bootstrap-lean-tools]\n" "    needs: [bootstrap-and-crossbuild]\n")
                        "      max-parallel: 6\n" "")
                      (st-lv-pin-step-new) (st-lv-pin-step-old))))
       (s/replace-all
@@ -6365,11 +6411,12 @@
            (v2-push "  push:\n    tags: ['v*']\n")
            (v1-sched "  schedule:\n    - cron: '17 */8 * * *'\n")
            (v2-sched "  schedule:\n    - cron: '17 */4 * * *'\n")
-           (lv-v1 (if (s/contains split-lv v1-push) split-lv
-                    (s/replace-all (s/replace-all split-lv v2-push v1-push) v2-sched v1-sched)))
-           (lv-v2 (if (s/contains split-lv v1-push)
-                    (s/replace-all (s/replace-all split-lv v1-push v2-push) v1-sched v2-sched)
-                    split-lv))
+           (v3-sched "  schedule:\n    - cron: '17 6 * * *'\n")
+           (own "      - 'tools/ci/lean-verify.yml'\n") (both (cat own (string-join (ci-lv-plan-paths) "\n") "\n"))
+           (planned (s/contains split-lv both))
+           (lv-v2 (s/replace-all (s/replace-all (s/replace-all split-lv v1-push v2-push) v1-sched v2-sched) v3-sched v2-sched))
+           (lv-v1 (s/replace-all (s/replace-all lv-v2 v2-push v1-push) v2-sched v1-sched))
+           (lv-v3 (s/replace-all lv-v2 v2-sched v3-sched))
            (neg (lambda ((label str) (a str) (b str)) -> i64 (ci-pred-case ci-split-lv-accepts-p (cat "ci-split-lv negative: " label) split-lv a b nil)))
            (neg-v1 (lambda ((label str) (a str) (b str)) -> i64 (ci-pred-case ci-split-lv-accepts-p (cat "ci-split-lv negative: " label) lv-v1 a b nil)))
            (neg-v2 (lambda ((label str) (a str) (b str)) -> i64 (ci-pred-case ci-split-lv-accepts-p (cat "ci-split-lv v2 negative: " label) lv-v2 a b nil)))
@@ -6422,12 +6469,23 @@
            (f38 (fx+ f37 (neg-v2 "proof pull_request path dropped" "      - '**/*.lean'\n" "")))
            (f39 (fx+ f38 (neg-v2 "workflow_dispatch trigger dropped" "  workflow_dispatch:\n" "")))
            (f40 (fx+ f39 (neg-v2 "branches: [main] with paths-ignore injected" v2-push "  push:\n    branches: [main]\n    paths-ignore: ['**']\n    tags: ['v*']\n")))
-           (own "      - 'tools/ci/lean-verify.yml'\n") (both (cat own (string-join (ci-lv-plan-paths) "\n") "\n"))
-           (planned (s/contains split-lv both))
+           (neg-v3 (lambda ((label str) (a str) (b str)) -> i64 (ci-pred-case ci-split-lv-accepts-p (cat "ci-split-lv v3 negative: " label) lv-v3 a b nil)))
+           ;; The daily run needs the suites that load the Git history. Those came after the planner's paths.
+           (old (st-lv-no-history lv-v2)) (history (and planned (not (equal old lv-v2))))
+           (f40a (fx+ f40 (ci-pred-case ci-split-lv-accepts-p "ci-split-lv v2 positive: suites without the Git history accepted" old "" "" t)))
+           (f40b (fx+ f40a (ci-pred-case ci-split-lv-accepts-p "ci-split-lv v3 negative: suites without the Git history" old v2-sched v3-sched nil)))
+           (f41 (fx+ f40b (ci-pred-case ci-split-lv-accepts-p "ci-split-lv v3: daily schedule accepted with the Git history only" lv-v2 v2-sched v3-sched history)))
+           (f42 (fx+ f41 (neg-v3 "schedule trigger dropped" v3-sched "")))
+           (f43 (fx+ f42 (neg-v3 "schedule weakened to once a week" "17 6 * * *" "17 6 * * 1")))
+           (f44 (fx+ f43 (neg-v3 "schedule weakened to every second day" "17 6 * * *" "17 6 */2 * *")))
+           (f45 (fx+ f44 (neg-v3 "release tag trigger dropped" "    tags: ['v*']\n" "")))
+           (f46 (fx+ f45 (neg-v3 "workflow_dispatch trigger dropped" "  workflow_dispatch:\n" "")))
+           (f47 (fx+ f46 (neg-v3 "push to main with the daily schedule" v2-push v1-push)))
+           (f48 (fx+ f47 (neg-v3 "planner paths dropped" both own)))
            (sum (slice-between split-lv "  lean-summary:\n" ""))
            (mixed (lambda ((lv str) (a str) (b str)) -> bool (let ((y (s/replace-all lv a b))) (or (equal y lv) (ci-split-lv-accepts-p y))))))
       ;; Only the layout with a planner has a comparison of plans that could go missing.
-      (fx+ f40 (assert-bool "ci-split-lv negative: trigger paths or summary of the other shard layout"
+      (fx+ f48 (assert-bool "ci-split-lv negative: trigger paths or summary of the other shard layout"
                  (or (if planned (mixed lv-v1 both own) (mixed lv-v1 own both)) (if planned (mixed lv-v2 both own) (mixed lv-v2 own both))
                      (and planned (mixed split-lv sum (st-lv-summary-job)))) nil))))
 
@@ -7316,5 +7374,5 @@
                (fails (fx+ (fx+ f25 (wave-a-controls root tmp)) (fx+ (move-path-controls) (move-header-controls tmp))))
                (_rm (sh/rm-rf tmp)))
           (if (fx= fails 0)
-            (progn (print "[PASS] provenance-selftest: 886/886 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 896/896 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))
