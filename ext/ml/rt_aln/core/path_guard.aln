@@ -1,0 +1,1068 @@
+;;; ext/ml/rt_aln/core/path_guard.aln -- Central path confinement for the pure Alien ML runtime.
+;;; Every file-path verb in the runtime goes through this module, and it mirrors ext/ml/rt_path_guard.h
+;;; together with the policy leaves that header delegates to, rule for rule. There is no C of its own,
+;;; only (extern-c ...) POSIX calls. Linux glibc on x86-64 and aarch64, because open flags and struct
+;;; stat offsets differ between them.
+;;;
+;;; The policy, unless ALIEN_ML_ALLOW_UNSAFE_PATHS is exactly "1":
+;;;   - A path is nonempty, shorter than 4096 bytes, free of NUL bytes, and doesn't end in '/'. Its leaf
+;;;     runs 1..255 bytes and isn't "." or "..", and no component anywhere is "..".
+;;;   - A relative path stays under the session directory. An absolute path is normalized first (repeated
+;;;     slashes collapse and "." components drop out) and then has to sit strictly inside an allowed
+;;;     root: the session directory, /tmp, an absolute $TMPDIR, or the colon-separated
+;;;     $ALIEN_ML_PATH_ROOTS. Prefix tricks don't work, because the byte after a root has to be '/'.
+;;;     The session directory normalizes before it opens, and a result that's empty or "/" refuses the
+;;;     session outright, so "/", "/." and "/tmp/.." grant nothing instead of granting the filesystem.
+;;;     Roots normalize the same way paths do, so a root with ".." contributes nothing while a trailing
+;;;     slash on a root is harmless. Sixteen roots count in total, implicit ones included, and a roots
+;;;     variable of 4096 bytes or more is ignored whole. An implicit root never grants "/", which covers
+;;;     $TMPDIR=/, while an explicit "/" in $ALIEN_ML_PATH_ROOTS does grant it, as in C.
+;;;   - The trusted root opens by name and may itself be a symlink, again as in C. Everything below it
+;;;     walks one descriptor at a time with O_NOFOLLOW, so neither a parent nor a leaf symlink escapes.
+;;;     The leaf then has to be a regular file by fstat, which refuses FIFOs, devices, sockets and
+;;;     directories. Walk and open failures all share one message, so a caller can't probe what exists.
+;;;   - Another session's directory ("alien-ml-<uid>-*", ".alien-ml-init-*") is refused for reads and
+;;;     writes alike. The kernel cache ("alien-ml-cache-*", or the configured cache directory by
+;;;     identity) is read-only. Writes also refuse dot-files everywhere and, at the top of the session
+;;;     directory, the reserved names rt.sock, rpc.shm, b_*.bin and the bulk-*.bin family.
+;;;   - A write stages a hidden 0600 temp inside the verified target directory, fsyncs it, and renames
+;;;     it over a target that is absent or an euid-owned regular file, then fsyncs the parent. A commit
+;;;     that can't proceed unlinks its temp. At most 64 distinct files land at the top of the session
+;;;     directory through one policy, and cleanup unlinks the ones that did.
+;;;   - An in-place writable open (TBE_MMAP_OPEN and the hybrid backing file) skips only the staging.
+;;;     It resolves under the full write policy, opens the existing leaf O_RDWR with O_NOFOLLOW inside
+;;;     the verified directory, and refuses anything that isn't an euid-owned regular file. There's no
+;;;     O_CREAT or O_TRUNC, so a missing file stays missing and a present one keeps its inode and size.
+;;;
+;;; A PathGuardPolicy takes its four environment-like strings as arguments, so tests never mutate the
+;;; process environment. path-guard-policy-from-env reads the real ones for the daemon. The daemon
+;;; should keep one policy for a session's whole life, once the session directory exists, because the
+;;; policy opens that directory a single time and relative paths duplicate the held descriptor exactly
+;;; as the C code duplicates st->dir_fd. Renaming or replacing the session path afterwards therefore
+;;; can't redirect a relative path. A staged write is consumed exactly once, by commit or by abort.
+;;; Closing a policy marks it closed before it releases the descriptor and table, and that mark is final:
+;;; a closed policy opens nothing, even when the kernel hands its old descriptor number to another directory,
+;;; and a staged write that didn't finish first can't commit through it.
+;;; Closing NEVER frees the 128-byte policy header: the header stays permanently allocated for the
+;;; life of the process, so 20,000 policies cost about 2.5 MiB of headers and every handle copy
+;;; stays memory-safe and non-reusable forever. On close (and on fork-drop) the closer takes the
+;;; header lock, verifies the header is not already closed, marks it permanently closed (live mark
+;;; to 0 and a bumped generation), zeroes the file-table pointer under that same lock, unlocks,
+;;; closes the session descriptor and frees ONLY the 16,896-byte file table. A closed header is
+;;; never reused and its generation is never reset back to 1, so a stale handle can never come
+;;; back to life or alias a later policy. There is no
+;;; process-wide table and no fixed virtual address anywhere in this module: every policy owns a
+;;; private heap header (malloc, 128 bytes) that outlives the policy, so a foreign mapping at any
+;;; address, a sanitizer reservation, a read-only or execute-only page and a blocked access()
+;;; are all irrelevant by construction. Create one policy per session, not per request, which
+;;; keeps concurrent policies of one session from sharing the already-landed session file table.
+;;; A hard link planted inside a trusted tree still opens, as in C, which is one reason the
+;;; session directory itself stays 0700.
+;;; Link with: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --file app.aln --link-exe app \
+;;;          --link-lib dl --link-lib pthread --link-lib m
+
+(module core.path_guard
+  (export PathGuardPolicy pathguardpolicy-p
+          PathGuardPolicy-session-dir PathGuardPolicy-tmpdir PathGuardPolicy-path-roots-env
+          PathGuardPolicy-allow-unsafe-env PathGuardPolicy-cache-dir
+          PathGuardRead pathguardread-p PathGuardRead-fd PathGuardRead-size
+          PathGuardInplace pathguardinplace-p PathGuardInplace-fd PathGuardInplace-size
+          PathGuardStaged pathguardstaged-p PathGuardStaged-fd PathGuardStaged-leaf
+          PathGuardStaged-tmp-name PathGuardStaged-in-session PathGuardStaged-unsafe
+          path-guard-policy path-guard-policy-with-cache path-guard-policy-from-env
+          path-guard-policy-close! path-guard-unsafe?
+          path-guard-open-read path-guard-open-rw-inplace path-guard-open-write-staged
+          path-guard-commit-staged! path-guard-abort-staged! path-guard-close-read!
+          path-guard-close-inplace!
+          path-guard-slot-of path-guard-session-file-count path-guard-cleanup-session! path-guard-fork-drop!)
+  (import core.error :only (rt-ok rt-err rt-ok? ERR-INVALID-ARG ERR-IO))
+
+  ;; One session's confinement policy. State is a private heap block that holds the session-file
+  ;; table pointer, its lock and the temp-name counter, because Alien values don't change under a
+  ;; caller. Chunk is the state pointer (0 when allocation failed), slot is 0 for a live private
+  ;; state and -1 when none, and generation is the state generation the verbs check before use.
+  (struct PathGuardPolicy (session-dir str) (tmpdir str) (path-roots-env str) (allow-unsafe-env str)
+    (cache-dir str) (session-fd i64) (chunk int) (slot i64) (generation i64))
+
+  ;; A confined regular file opened for reading, with the size the same fstat saw. The caller owns fd.
+  (struct PathGuardRead (fd i64) (size i64))
+
+  ;; A confined regular file opened read-write in place, with the size the same fstat saw. The caller
+  ;; owns fd, and its writes land in that inode directly, which is why this isn't a PathGuardRead.
+  (struct PathGuardInplace (fd i64) (size i64))
+
+  ;; A write in progress: fd is the hidden temp, and dirfd is the verified directory it will rename in.
+  (struct PathGuardStaged (policy PathGuardPolicy) (fd i64) (dirfd i64) (leaf str) (tmp-name str)
+    (in-session bool) (unsafe bool) (a64 bool))
+
+  ;; A freshly allocated private state, with the generation a policy carries in it. SlotRef is what
+  ;; an allocation hands back while a policy still assembles; slot is 0 for a live state, -1 for none.
+
+  (struct SlotRef (chunk int) (slot i64) (generation i64))
+
+  ;; What the structural check found. Leaf is the final component of the path as the caller spelled it.
+  (struct Precheck (valid bool) (leaf str) (slash i64) (absolute bool) (relative-dotdot bool))
+
+  ;; The best root so far. Score is what the C leaves compare, and ncand counts roots already considered.
+  (struct RootBest (score i64) (root str) (ncand i64))
+
+  ;; The stat fields confinement uses. Valid is false when the call failed, and err says why.
+  (struct StatInfo (valid bool) (dev int) (ino int) (mode i64) (uid i64) (size i64) (err i64))
+
+  ;; A resolved path: an open directory descriptor plus the leaf to open inside it.
+  (struct PathRef (dirfd i64) (leaf str) (unsafe bool) (in-session bool) (a64 bool))
+
+  ;; The parts of a walk that don't change as it descends.
+  (struct WalkCtx (sess StatInfo) (cache StatInfo) (for-write bool) (a64 bool) (uid i64))
+
+  ;; One step of the component splitter. Kind 0 means the leaf is next, 1 hands back a directory
+  ;; component, and -1 means a component the policy can't accept.
+  (struct CompStep (kind i64) (comp str) (next i64))
+
+  ;; POSIX calls. open and openat always take a mode: the extra register is harmless without O_CREAT,
+  ;; and one declaration then serves every caller.
+
+  (extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-openat "openat" ((dirfd i32) (name c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-fstatat "fstatat" ((dirfd i32) (name c-str) (st c-ptr) (flags i32)) -> i32)
+  (extern-c c-renameat "renameat" ((oldfd i32) (old c-str) (newfd i32) (new c-str)) -> i32)
+  (extern-c c-unlinkat "unlinkat" ((dirfd i32) (name c-str) (flags i32)) -> i32)
+  (extern-c c-fsync "fsync" ((fd i32)) -> i32)
+  (extern-c c-fcntl "fcntl" ((fd i32) (cmd i32) (arg i64)) -> i32)
+  (extern-c c-getpid "getpid" () -> i32)
+  (extern-c c-getuid "getuid" () -> u32)
+  (extern-c c-geteuid "geteuid" () -> u32)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-strlen "strlen" ((s c-ptr)) -> u64)
+  (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-calloc "calloc" ((count u64) (sz u64)) -> c-ptr)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-sched-yield "sched_yield" () -> i32)
+
+  ;; The C messages, byte for byte. Walk, open and file-kind failures share one of them on purpose.
+
+  ;; A path the policy doesn't allow at all.
+  (def- msg-policy () -> str
+    "path must be relative to the session dir or under an allowed root (session dir, /tmp, $TMPDIR, $ALIEN_ML_PATH_ROOTS), without '..'")
+
+  ;; Anything the walk, the open or the file-kind check couldn't do, collapsed to one message.
+  (def- msg-walk () -> str
+    "path is not reachable under its root (missing, inaccessible, or crosses a symlink)")
+
+  ;; A daemon-owned location or a reserved name.
+  (def- msg-deny () -> str
+    "refusing a daemon-owned location (another session, the kernel cache) or a reserved/dot-file name")
+
+  ;; A policy that's closed, or whose state never allocated, and therefore opens nothing.
+  (def- msg-closed () -> str
+    "path guard policy is closed")
+
+  ;; A target a staged write won't replace.
+  (def- msg-replace () -> str
+    "refusing to replace an existing non-regular, symlinked or foreign-owned file")
+
+  ;; This thread's errno.
+  (def- errno-now () -> i64 !ffi
+    (let ((ep (c-errno-loc)))
+      (if (fx= ep 0) 0 (ffi-read-i32 ep 0))))
+
+  ;; Architecture and stat
+
+  ;; True on aarch64, from machine at offset 260 of struct utsname, as wire.transport reads it.
+  (def- host-aarch64? () -> bool !ffi
+    (let* ((ub (ffi-alloc-buf 1024))
+           (rc (c-uname ub))
+           (machine (if (fx= rc 0) (ffi-read-cstr (fx+ ub 260) 65) "")))
+      (ffi-free-buf ub 1024)
+      (equal machine "aarch64")))
+
+  ;; O_DIRECTORY. O_CREAT 64, O_EXCL 128, O_WRONLY 1, O_NONBLOCK 2048 and O_CLOEXEC 524288 agree on
+  ;; both hosts; this flag and O_NOFOLLOW are the two that don't.
+  (def- flag-directory ((a64 bool)) -> i64
+    (if a64 16384 65536))
+
+  ;; O_NOFOLLOW.
+  (def- flag-nofollow ((a64 bool)) -> i64
+    (if a64 32768 131072))
+
+  ;; O_RDONLY | O_DIRECTORY | O_CLOEXEC, for a trusted root the C code also opens by following links.
+  (def- flags-root ((a64 bool)) -> i64
+    (fx+ 524288 (flag-directory a64)))
+
+  ;; O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, for every directory below the root.
+  (def- flags-walk ((a64 bool)) -> i64
+    (fx+ (flags-root a64) (flag-nofollow a64)))
+
+  ;; O_RDONLY | O_CLOEXEC | O_NONBLOCK, plus O_NOFOLLOW unless the caller asked for unsafe paths.
+  ;; The nonblocking bit is what keeps a planted FIFO from wedging the open.
+  (def- flags-read ((a64 bool) (unsafe bool)) -> i64
+    (fx+ 526336 (if unsafe 0 (flag-nofollow a64))))
+
+  ;; O_RDWR | O_CLOEXEC | O_NONBLOCK, plus O_NOFOLLOW unless the caller asked for unsafe paths. No
+  ;; O_CREAT and no O_TRUNC, so the leaf has to exist already and keeps every byte it had.
+  (def- flags-rw-inplace ((a64 bool) (unsafe bool)) -> i64
+    (fx+ 526338 (if unsafe 0 (flag-nofollow a64))))
+
+  ;; O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, for the staged temp.
+  (def- flags-staged ((a64 bool)) -> i64
+    (fx+ 524481 (flag-nofollow a64)))
+
+  ;; Fields of a struct stat buffer. st_dev is at 0, st_ino at 8 and st_size at 48 on both hosts,
+  ;; while st_mode is a word at 24 on x86-64 and at 16 on aarch64, with st_uid right behind the
+  ;; word that follows it in each layout.
+  (def- stat-of-buf ((st i64) (a64 bool) (rc i64) (err i64)) -> StatInfo !ffi
+    (make-statinfo (fx= rc 0) (ffi-read-u64 st 0) (ffi-read-u64 st 8)
+                   (ffi-read-u32 st (if a64 16 24)) (ffi-read-u32 st (if a64 24 28))
+                   (ffi-read-i64-fx st 48) err))
+
+  ;; The failed stat, carrying errno for the one place that tells ENOENT from the rest.
+  (def- stat-failed ((err i64)) -> StatInfo
+    (make-statinfo nil 0 0 0 0 0 err))
+
+  ;; fstat of an open descriptor.
+  (def- stat-fd ((fd i64) (a64 bool)) -> StatInfo !ffi
+    (let* ((st (ffi-alloc-buf 256))
+           (rc (c-fstat fd st))
+           (err (errno-now))
+           (info (if (fx= rc 0) (stat-of-buf st a64 rc err) (stat-failed err))))
+      (ffi-free-buf st 256)
+      info))
+
+  ;; fstatat of a name inside dirfd, which may be AT_FDCWD (-100). Flags 256 is AT_SYMLINK_NOFOLLOW.
+  (def- stat-at ((dirfd i64) (name str) (flags i64) (a64 bool)) -> StatInfo !ffi
+    (let* ((st (ffi-alloc-buf 256))
+           (rc (c-fstatat dirfd name st flags))
+           (err (errno-now))
+           (info (if (fx= rc 0) (stat-of-buf st a64 rc err) (stat-failed err))))
+      (ffi-free-buf st 256)
+      info))
+
+  ;; True when stat saw a regular file.
+  (def- stat-regular? ((s StatInfo)) -> bool
+    (and (StatInfo-valid s) (fx= (fxand (StatInfo-mode s) 61440) 32768)))
+
+  ;; True when two stats name the same file. A failed stat matches nothing, not even another failure.
+  (def- stat-same? ((a StatInfo) (b StatInfo)) -> bool
+    (and (StatInfo-valid a) (StatInfo-valid b)
+         (= (StatInfo-dev a) (StatInfo-dev b)) (= (StatInfo-ino a) (StatInfo-ino b))))
+
+  ;; Lexical policy
+
+  ;; True when s holds a NUL byte, which no syscall here may see.
+  (def- has-nul? ((s str)) -> bool
+    (fx>= (bytes-find-byte s 0 0) 0))
+
+  ;; True when s begins with prefix.
+  (def- starts-with? ((s str) (prefix str)) -> bool
+    (and (fx<= (len prefix) (len s)) (string-eq-at s 0 prefix)))
+
+  ;; True when s ends with suffix.
+  (def- ends-with? ((s str) (suffix str)) -> bool
+    (and (fx<= (len suffix) (len s)) (string-eq-at s (fx- (len s) (len suffix)) suffix)))
+
+  ;; Offset of the '/' or other stop byte at or after i, or the length of s.
+  (def- stop-at ((s str) (i i64) (stop i64)) -> i64
+    (cond ((fx>= i (len s)) (len s)) ((fx= (byte s i) stop) i) (t (stop-at s (fx+ i 1) stop))))
+
+  ;; First offset at or after i whose byte isn't b.
+  (def- skip-byte ((s str) (i i64) (b i64)) -> i64
+    (if (and (fx< i (len s)) (fx= (byte s i) b)) (skip-byte s (fx+ i 1) b) i))
+
+  ;; True when some component of s from pos on is "..".
+  (def- dotdot-from ((s str) (pos i64)) -> bool
+    (if (fx> pos (len s))
+      nil
+      (let ((e (stop-at s pos 47)))
+        (or (equal (sub s pos e) "..") (and (fx< e (len s)) (dotdot-from s (fx+ e 1)))))))
+
+  ;; Offset of the last '/' in s, or -1.
+  (def- last-slash ((s str) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (byte s i) 47) i) (t (last-slash s (fx- i 1)))))
+
+  ;; The structural check every path takes, unsafe ones included: length, trailing slash, NUL bytes
+  ;; and the leaf's size and spelling. Only a relative path records its ".." here, because an
+  ;; absolute one loses that argument later, during normalization.
+  (def- precheck ((path str)) -> Precheck
+    (let ((n (len path)))
+      (if (or (fx<= n 0) (fx>= n 4096) (fx= (byte path (fx- n 1)) 47) (has-nul? path))
+        (make-precheck nil "" -1 nil nil)
+        (let* ((slash (last-slash path (fx- n 1)))
+               (leaf (sub path (fx+ slash 1) n))
+               (absolute (fx= (byte path 0) 47)))
+          (make-precheck (and (fx> (len leaf) 0) (fx<= (len leaf) 255)
+                              (not (equal leaf ".")) (not (equal leaf "..")))
+                         leaf slash absolute (and (not absolute) (dotdot-from path 0)))))))
+
+  ;; Normalizes an absolute path or root the way the C leaves do, or "" when it can't. Repeated
+  ;; slashes collapse, "." drops out, and "..", a NUL byte or a result past 4095 bytes ends it.
+  (def- normalize-loop ((s str) (pos i64) (acc str)) -> str
+    (let ((start (skip-byte s pos 47)))
+      (if (fx>= start (len s))
+        (if (equal acc "") "/" acc)
+        (let* ((e (stop-at s start 47))
+               (comp (sub s start e)))
+          (cond
+            ((or (has-nul? comp) (equal comp "..")) "")
+            ((equal comp ".") (normalize-loop s e acc))
+            (t (let ((grown (cat acc "/" comp)))
+                 (if (fx> (len grown) 4095) "" (normalize-loop s e grown)))))))))
+
+  ;; Normalized form of an absolute string, or "" for anything else.
+  (def- normalize-abs ((s str)) -> str
+    (if (and (fx> (len s) 0) (fx= (byte s 0) 47)) (normalize-loop s 0 "") ""))
+
+  ;; Considers one candidate root for a normalized path. An implicit root can't grant "/", a root
+  ;; matches only when the path continues past it with '/', and the longest match wins while ties
+  ;; keep the root that came first.
+  (def- try-root ((norm str) (cand str) (implicit bool) (best RootBest)) -> RootBest
+    (let ((root (normalize-abs cand)))
+      (if (or (equal root "") (and implicit (equal root "/")))
+        best
+        (let ((score (cond
+                       ((equal root "/") 1)
+                       ((and (fx> (len norm) (len root))
+                             (fx= (byte norm (len root)) 47)
+                             (string-eq-at norm 0 root))
+                        (fx+ (len root) 1))
+                       (t 0))))
+          (if (fx> score (RootBest-score best))
+            (make-rootbest score root (RootBest-ncand best))
+            best)))))
+
+  ;; Records that one more root was considered, whatever it turned out to be worth.
+  (def- counted ((best RootBest)) -> RootBest
+    (make-rootbest (RootBest-score best) (RootBest-root best) (fx+ (RootBest-ncand best) 1)))
+
+  ;; The implicit roots in C order: the session directory when it's set, /tmp, and $TMPDIR when it's
+  ;; absolute. Each one present counts toward the sixteen, even when it grants nothing.
+  (def- implicit-roots ((policy PathGuardPolicy) (norm str)) -> RootBest
+    (let* ((start (make-rootbest 0 "" 0))
+           (sess (PathGuardPolicy-session-dir policy))
+           (tmpdir (PathGuardPolicy-tmpdir policy))
+           (after-sess (if (fx> (len sess) 0) (counted (try-root norm sess t start)) start))
+           (after-tmp (counted (try-root norm "/tmp" t after-sess))))
+      (if (and (fx> (len tmpdir) 0) (fx= (byte tmpdir 0) 47))
+        (counted (try-root norm tmpdir t after-tmp))
+        after-tmp)))
+
+  ;; Walks the colon-separated explicit roots. Empty and relative entries pass by without counting,
+  ;; and the walk stops once sixteen roots have had their turn.
+  (def- extra-roots-loop ((norm str) (env str) (pos i64) (best RootBest)) -> RootBest
+    (let ((start (skip-byte env pos 58)))
+      (if (or (fx>= start (len env)) (fx>= (RootBest-ncand best) 16))
+        best
+        (let* ((e (stop-at env start 58))
+               (entry (sub env start e)))
+          (extra-roots-loop norm env e
+                            (if (fx= (byte entry 0) 47) (counted (try-root norm entry nil best)) best))))))
+
+  ;; Best root for a normalized absolute path. A roots variable of 4096 bytes or more is ignored
+  ;; whole rather than truncated, so a long value can't smuggle in a prefix of itself.
+  (def- best-root ((policy PathGuardPolicy) (norm str)) -> RootBest
+    (let ((env (PathGuardPolicy-path-roots-env policy))
+          (best (implicit-roots policy norm)))
+      (if (or (fx<= (len env) 0) (fx>= (len env) 4096)) best (extra-roots-loop norm env 0 best))))
+
+  ;; Daemon-owned locations and reserved names
+
+  ;; True when the digits from i spell uid and end at a '-'. A leading zero gives the name away
+  ;; unless the uid really is 0, which is the C rule rather than a tidier one.
+  (def- uid-scan ((s str) (i i64) (value i64) (digits i64) (lead0 bool) (uid i64)) -> bool
+    (cond
+      ((fx>= i (len s)) nil)
+      ((fx= (byte s i) 45)
+       (and (fx> digits 0) (or (not lead0) (fx= digits 1)) (fx= value uid)))
+      ((or (fx< (byte s i) 48) (fx> (byte s i) 57) (fx> digits 10)) nil)
+      (t (uid-scan s (fx+ i 1) (fx+ (fx* value 10) (fx- (byte s i) 48)) (fx+ digits 1)
+                   (or lead0 (and (fx= digits 0) (fx= (byte s i) 48))) uid))))
+
+  ;; Classifies one walked directory: 1 refuses the path outright, 2 refuses only a write, 0 is fine.
+  ;; The session's own directory is exempt by identity, so a session nested in an odd place still
+  ;; works, while a like-named directory inside it doesn't.
+  (def- check-comp ((comp str) (uid i64) (in-sess bool) (in-cache bool) (for-write bool)) -> i64
+    (cond
+      ((and (not in-sess)
+            (or (starts-with? comp ".alien-ml-init-")
+                (and (starts-with? comp "alien-ml-") (uid-scan comp 9 0 0 nil uid))))
+       1)
+      ((and for-write (or in-cache (starts-with? comp "alien-ml-cache-"))) 2)
+      (t 0)))
+
+  ;; True for the bulk-*.bin names the daemon reserves, in the exact shapes the C leaves accept.
+  (def- bulk-leaf? ((leaf str)) -> bool
+    (let ((n (len leaf)))
+      (and (fx>= n 11) (starts-with? leaf "bulk-") (ends-with? leaf ".bin")
+           (or (and (fx= n 11) (string-eq-at leaf 5 "in"))
+               (and (fx= n 12) (string-eq-at leaf 5 "out"))
+               (and (fx> n 15) (string-eq-at leaf 5 "ulbuf-"))
+               (and (fx>= n 17) (string-eq-at leaf 5 "arena-")
+                    (or (and (fx= n 17) (string-eq-at leaf 11 "in"))
+                        (and (fx= n 18) (string-eq-at leaf 11 "out"))))))))
+
+  ;; True when a write may not use this leaf. Dot-files are off limits everywhere, and the session's
+  ;; own socket, ring and blob names join them at the top of the session directory.
+  (def- reserved-leaf? ((leaf str) (in-sess bool)) -> bool
+    (or (and (fx> (len leaf) 0) (fx= (byte leaf 0) 46))
+        (and in-sess
+             (or (equal leaf "rt.sock") (equal leaf "rpc.shm")
+                 (and (fx> (len leaf) 6) (starts-with? leaf "b_") (ends-with? leaf ".bin"))
+                 (bulk-leaf? leaf)))))
+
+  ;; The descriptor walk
+
+  ;; Next directory component of rest, skipping empty and "." components as the C splitter does.
+  (def- next-comp ((rest str) (pos i64)) -> CompStep
+    (let ((start (skip-byte rest pos 47)))
+      (if (fx>= start (len rest))
+        (make-compstep 0 "" start)
+        (let ((e (stop-at rest start 47)))
+          (cond
+            ((fx>= e (len rest)) (make-compstep 0 "" e))
+            ((equal (sub rest start e) ".") (next-comp rest (fx+ e 1)))
+            ((or (fx> (fx- e start) 255) (equal (sub rest start e) "..")) (make-compstep -1 "" e))
+            (t (make-compstep 1 (sub rest start e) (fx+ e 1))))))))
+
+  ;; Descends from an open root to the leaf's directory, closing each descriptor as the next one
+  ;; opens and closing the last one on every refusal. A cache verdict only marks the walk and lets
+  ;; it continue, so a missing or linked step deeper down still answers with the walk message.
+  (def- walk-loop ((ctx WalkCtx) (rest str) (pos i64) (fd i64) (denied bool) (leaf str)) -> (pair sym any) !ffi
+    (let ((step (next-comp rest pos)))
+      (cond
+        ((fx< (CompStep-kind step) 0)
+         (progn (c-close fd) (rt-err (ERR-INVALID-ARG) (msg-policy))))
+        ((fx= (CompStep-kind step) 0)
+         (let* ((here (stat-fd fd (WalkCtx-a64 ctx)))
+                (in-sess (stat-same? here (WalkCtx-sess ctx))))
+           (if (and (WalkCtx-for-write ctx) (or denied (reserved-leaf? leaf in-sess)))
+             (progn (c-close fd) (rt-err (ERR-INVALID-ARG) (msg-deny)))
+             (rt-ok (make-pathref fd leaf nil in-sess (WalkCtx-a64 ctx))))))
+        (t (let ((next (c-openat fd (CompStep-comp step) (flags-walk (WalkCtx-a64 ctx)) 0)))
+             (c-close fd)
+             (if (fx< next 0)
+               (rt-err (ERR-IO) (msg-walk))
+               (let* ((here (stat-fd next (WalkCtx-a64 ctx)))
+                      (verdict (check-comp (CompStep-comp step) (WalkCtx-uid ctx)
+                                           (stat-same? here (WalkCtx-sess ctx))
+                                           (stat-same? here (WalkCtx-cache ctx))
+                                           (WalkCtx-for-write ctx))))
+                 (if (fx= verdict 1)
+                   (progn (c-close next) (rt-err (ERR-INVALID-ARG) (msg-deny)))
+                   (walk-loop ctx rest (CompStep-next step) next (or denied (fx= verdict 2)) leaf)))))))))
+
+  ;; Identity of the configured cache directory by name, following links as stat does in C. An unset
+  ;; name, a NUL byte or a name that isn't a directory gives the failed stat, which matches nothing.
+  (def- cache-identity ((path str) (a64 bool)) -> StatInfo !ffi
+    (if (or (equal path "") (has-nul? path))
+      (stat-failed 0)
+      (let ((info (stat-at -100 path 0 a64)))
+        (if (and (StatInfo-valid info) (fx= (fxand (StatInfo-mode info) 61440) 16384))
+          info
+          (stat-failed 0)))))
+
+  ;; Walks rest under an opened root, with the root itself already counted against the cache.
+  (def- walk-under ((policy PathGuardPolicy) (fd i64) (rest str) (leaf str) (sess StatInfo)
+                    (for-write bool) (a64 bool)) -> (pair sym any) !ffi
+    (let* ((cache (cache-identity (PathGuardPolicy-cache-dir policy) a64))
+           (ctx (make-walkctx sess cache for-write a64 (c-getuid)))
+           (denied (and for-write (stat-same? (stat-fd fd a64) cache))))
+      (walk-loop ctx rest 0 fd denied leaf)))
+
+  ;; Resolves a relative path under the held session descriptor, duplicated with F_DUPFD_CLOEXEC
+  ;; (1030) as the C code duplicates st->dir_fd. A policy without a session descriptor is a policy
+  ;; refusal, and the name isn't consulted again, so it can't be swapped under us.
+  (def- resolve-relative ((policy PathGuardPolicy) (path str) (pre Precheck)
+                          (for-write bool) (a64 bool)) -> (pair sym any) !ffi
+    (if (or (fx< (PathGuardPolicy-session-fd policy) 0) (Precheck-relative-dotdot pre))
+      (rt-err (ERR-INVALID-ARG) (msg-policy))
+      (let ((fd (c-fcntl (PathGuardPolicy-session-fd policy) 1030 0)))
+        (if (fx< fd 0)
+          (rt-err (ERR-IO) (msg-walk))
+          (walk-under policy fd path (Precheck-leaf pre) (stat-fd fd a64) for-write a64)))))
+
+  ;; Resolves an absolute path under its longest allowed root.
+  (def- resolve-absolute ((policy PathGuardPolicy) (path str) (pre Precheck)
+                          (for-write bool) (a64 bool)) -> (pair sym any) !ffi
+    (let ((norm (normalize-abs path)))
+      (if (fx<= (len norm) 1)
+        (rt-err (ERR-INVALID-ARG) (msg-policy))
+        (let ((best (best-root policy norm)))
+          (if (fx<= (RootBest-score best) 0)
+            (rt-err (ERR-INVALID-ARG) (msg-policy))
+            (let ((fd (c-open (RootBest-root best) (flags-root a64) 0)))
+              (if (fx< fd 0)
+                (rt-err (ERR-IO) (msg-walk))
+                (walk-under policy fd (sub norm (RootBest-score best) (len norm)) (Precheck-leaf pre)
+                            (if (fx< (PathGuardPolicy-session-fd policy) 0)
+                              (stat-failed 0)
+                              (stat-fd (PathGuardPolicy-session-fd policy) a64))
+                            for-write a64))))))))
+
+  ;; Resolves an unsafe path by opening its parent by name, links and all. The structural check has
+  ;; already had its say, which is why a trailing slash or an overlong leaf still fails here.
+  (def- resolve-unsafe ((path str) (pre Precheck) (a64 bool)) -> (pair sym any) !ffi
+    (let* ((slash (Precheck-slash pre))
+           (dir (cond ((fx< slash 0) ".") ((fx= slash 0) "/") (t (sub path 0 slash))))
+           (fd (c-open dir (flags-root a64) 0)))
+      (if (fx< fd 0)
+        (rt-err (ERR-IO) (msg-walk))
+        (rt-ok (make-pathref fd (Precheck-leaf pre) t nil a64)))))
+
+  ;; One confined resolution through a policy that's known to be live, whose session descriptor is a duplicate
+  ;; this call owns: (ok . PathRef), or the error the daemon should put on the wire.
+  (def- resolve-live ((policy PathGuardPolicy) (path str) (for-write bool)) -> (pair sym any) !ffi
+    (let ((pre (precheck path))
+          (a64 (host-aarch64?)))
+      (cond
+        ((not (Precheck-valid pre)) (rt-err (ERR-INVALID-ARG) (msg-policy)))
+        ((equal (PathGuardPolicy-allow-unsafe-env policy) "1") (resolve-unsafe path pre a64))
+        ((Precheck-absolute pre) (resolve-absolute policy path pre for-write a64))
+        (t (resolve-relative policy path pre for-write a64)))))
+
+  ;; Session-file table and per-policy state
+  ;;
+  ;; There is no process-wide table, no fixed virtual address, no MAP_FIXED probe and no fallback:
+  ;; every policy owns a private heap header of 128 bytes from malloc, and close NEVER frees it.
+  ;; No caller needs a fixed address: every verb takes the policy value that carries the
+  ;; pointer, and tests and actors do the same. Malloc picks an address the kernel and libc chose,
+  ;; so a foreign mapping at any address, a sanitizer reservation, a PROT_NONE or PROT_READ page,
+  ;; an execute-filled or zeroed foreign page, a seccomp-blocked access() and PID namespaces are
+  ;; all irrelevant by construction: this module never reads or writes an address it did not
+  ;; allocate, never probes an address it did not map, and never blocks waiting for a sibling.
+  ;; Any thread may create a policy; libc malloc is thread-safe and no shared lock is taken at
+  ;; creation. No ffi-state cell is ever read or written.
+  ;;
+  ;; A header holds the generation at 0, its spin lock at 8, the session-file count at 16,
+  ;; the temp counter at 24, the file-table pointer at 32, the live mark at 40, the generation
+  ;; mirror at 48, the session descriptor at 56 and the state magic at 64. The file table itself
+  ;; still allocates per policy and runs 264 bytes per entry for 64 files, a leaf length and then
+  ;; the leaf bytes, because 64 session files is the quota itself. Close frees ONLY the file
+  ;; table (16,896 bytes) and never the header, so the table follows the number of OPEN policies
+  ;; while headers add 128 bytes per policy ever opened: 20,000 policies cost about 2.5 MiB of
+  ;; headers and every handle copy stays memory-safe and non-reusable forever.
+  ;;
+  ;; The generation is what makes a closed handle stay closed. A close takes the header lock,
+  ;; verifies the header is not already closed, then marks it permanently closed before it
+  ;; releases anything: the live mark goes to 0 and both generation words (offset 0 and the
+  ;; mirror at 48) move to the bumped value, the file-table pointer is zeroed, the count is
+  ;; cleared, and only then does it unlock, close the descriptor and free the table. The next
+  ;; policy gets a different header address (headers are never freed, so the heap can never
+  ;; hand a closed header out again) and may still get the same descriptor number. That changes
+  ;; nothing for a stale copy: every verb checks the mirror generation under the header lock
+  ;; before it touches state or duplicates a descriptor, and the generation it carries no
+  ;; longer matches the closed header, which keeps its bumped generation forever and is never
+  ;; reset to 1. Two threads closing the same policy race on that lock: exactly one sees the
+  ;; header live, marks it closed, frees the table once and answers true; the other sees it
+  ;; already closed and answers nil without touching anything. A commit rename stays
+  ;; under the header lock, since the quota check and the rename have to be atomic against each other.
+  ;;
+  ;; Locks store the holder pid rather than a plain 1. Threads of one process share a pid and contend
+  ;; normally, while a lock a child inherited from a fork names a pid that is not its own, so the child
+  ;; takes the lock over instead of spinning on a thread that does not exist there. That is what keeps a
+  ;; fork during a close from wedging the child, and the state copy is private across fork so a child
+  ;; cannot close a policy out from under its parent.
+
+  ;; Magic word of a published state block, wide enough that an unrelated block will not carry it.
+  ;; Magic word of a published per-policy state block, wide enough that an unrelated block will not carry it.
+  (def- state-magic () -> i64 506097522914230529)
+
+  ;; Bytes of one per-policy state block.
+  (def- state-bytes () -> i64 128)
+
+  ;; Bytes of the session-file table: 64 entries of 264 bytes.
+  (def- table-bytes () -> i64 16896)
+
+  ;; Takes the spin lock at off, yielding while a thread of this process holds it and taking it over
+  ;; when the pid in it isn't ours, which only a fork leaves behind.
+  (def- spin-lock ((base int) (off i64)) -> nil !ffi
+    (let* ((me (c-getpid))
+           (held (ffi-atomic-cas-u32! base off 0 me)))
+      (cond
+        ((fx= held 0) nil)
+        ((fx= held me) (progn (c-sched-yield) (spin-lock base off)))
+        (t (if (fx= (ffi-atomic-cas-u32! base off held me) held) nil (spin-lock base off))))))
+
+  ;; Releases the spin lock at off with release ordering.
+  (def- spin-unlock ((base int) (off i64)) -> nil !ffi
+    (ffi-atomic-store-rel-u32! base off 0)
+    nil)
+
+  ;; The file table a state owns, or 0 when it never allocated or a close already freed it.
+  (def- state-table ((state int)) -> int !ffi
+    (ffi-read-i64 state 32))
+
+  ;; The state this policy names, or 0 for a policy that never got one. The state magic gets checked
+  ;; here too, so a handle can only ever reach a block this module published.
+  (def- slot-ptr ((policy PathGuardPolicy)) -> int !ffi
+    (let ((chunk (PathGuardPolicy-chunk policy)) (i (PathGuardPolicy-slot policy)))
+      (if (and (not (= chunk 0)) (fx= i 0)
+               (= (ffi-read-i64 chunk 64) (state-magic)))
+        chunk
+        0)))
+
+  ;; True when the state still holds the generation this policy carries, with the state lock held
+  ;; except in the fork path, where the child has one thread and can't trust the lock yet. The
+  ;; mirror at 48 is authoritative: the header outlives the policy and is never freed, so both
+  ;; words survive, and the live mark plus the bumped mirror are what keep a stale copy refused.
+  (def- slot-current? ((policy PathGuardPolicy) (state int)) -> bool !ffi
+    (and (fx= (ffi-read-i64-fx state 40) 1)
+         (fx= (ffi-read-i64-fx state 48) (PathGuardPolicy-generation policy))))
+
+  ;; Takes the state lock.
+  (def- state-lock ((state int)) -> nil !ffi
+    (spin-lock state 8))
+
+  ;; Releases the state lock.
+  (def- state-unlock ((state int)) -> nil !ffi
+    (spin-unlock state 8))
+
+  ;; The handle that names no state, which creation hands back when malloc fails.
+  (def- no-slot () -> SlotRef
+    (make-slotref 0 -1 0))
+
+  ;; One private header from malloc. Headers are never freed, so malloc can never hand a closed
+  ;; header out again: every call returns a block no earlier handle names, starting at generation
+  ;; 1 with a clear counter. The header is unpublished until the policy returns it, so filling
+  ;; it in needs no lock.
+  (def- alloc-state () -> SlotRef !ffi
+    (let ((state (c-malloc (state-bytes))))
+      (if (= state 0)
+        (no-slot)
+        (let ((generation 1))
+          (ffi-write-i64 state 0 generation)
+          (ffi-write-i64 state 16 0)
+          (ffi-write-i64 state 32 0)
+          (ffi-write-i64 state 56 -1)
+          (ffi-write-i64 state 40 1)
+          (ffi-write-i64 state 64 (state-magic))
+          (ffi-write-i64 state 48 generation)
+          (ffi-write-i64 state 8 0)
+          (ffi-write-i64 state 24 0)
+          (make-slotref state 0 generation)))))
+
+  ;; Offset of table entry i.
+  (def- entry-off ((i i64)) -> i64
+    (fx* i 264))
+
+  ;; Leaf stored in entry i, with the lock held. A count above zero means the table is there.
+  (def- entry-leaf ((state int) (i i64)) -> str !ffi
+    (let ((table (state-table state)))
+      (ffi-read-str (+ table (fx+ (entry-off i) 8)) (ffi-read-i64-fx table (entry-off i)))))
+
+  ;; Offset of the entry holding leaf, or -1, with the lock held.
+  (def- find-entry ((state int) (leaf str) (i i64)) -> i64 !ffi
+    (cond
+      ((fx>= i (ffi-read-i64-fx state 16)) -1)
+      ((equal (entry-leaf state i) leaf) i)
+      (t (find-entry state leaf (fx+ i 1)))))
+
+  ;; True when the session quota leaves no room for a new leaf, with the lock held. A file the
+  ;; session already landed may always be replaced.
+  (def- quota-full? ((state int) (leaf str)) -> bool !ffi
+    (and (fx< (find-entry state leaf 0) 0) (fx>= (ffi-read-i64-fx state 16) 64)))
+
+  ;; Records a landed session file, with the lock held and room already checked.
+  (def- register-leaf ((state int) (leaf str)) -> nil !ffi
+    (if (fx>= (find-entry state leaf 0) 0)
+      nil
+      (let ((i (ffi-read-i64-fx state 16)) (table (state-table state)))
+        (ffi-write-i64 table (entry-off i) (len leaf))
+        (ffi-write-bytes (+ table (fx+ (entry-off i) 8)) (len leaf) leaf)
+        (ffi-write-i64 state 16 (fx+ i 1))
+        nil)))
+
+  ;; Next temp-name tag for this policy. Two policies in one process can still draw the same tag,
+  ;; which is why temp creation retries on EEXIST instead of trusting the name. A copy whose policy
+  ;; closed while it was staging draws the attempt number instead, since the counter may belong to
+  ;; whoever reused the state by then, and its commit is going to refuse either way.
+  (def- next-tag ((policy PathGuardPolicy) (attempt i64)) -> i64 !ffi
+    (let ((state (slot-ptr policy)))
+      (if (= state 0)
+        attempt
+        (progn (state-lock state)
+               (let ((tag (if (slot-current? policy state)
+                            (let ((next (fx+ (ffi-read-i64-fx state 24) 1)))
+                              (ffi-write-i64 state 24 next)
+                              next)
+                            attempt)))
+                 (state-unlock state)
+                 tag)))))
+
+  ;; One confined resolution, or the closed refusal. The generation check and the duplicate of the
+  ;; session descriptor happen under the state lock, and the descriptor that's duplicated is the one the
+  ;; state holds rather than the number this copy was made with. A close takes that same lock to raise
+  ;; the generation before it releases anything, so the two can't interleave the dangerous way: either
+  ;; this call finds its own generation, duplicates the real session directory and works through its
+  ;; own descriptor, or it finds a generation that isn't its own and opens nothing at all. That holds
+  ;; when the state and the descriptor number have both moved on to another session, and it's what keeps
+  ;; a reused descriptor from ever standing in for the session this copy named. A policy that never got
+  ;; a state has no generation to check, so it fails closed the same way.
+  (def- resolve ((policy PathGuardPolicy) (path str) (for-write bool)) -> (pair sym any) !ffi
+    (let ((state (slot-ptr policy)))
+      (if (= state 0)
+        (rt-err (ERR-IO) (msg-closed))
+        (progn (state-lock state)
+               (let* ((current (slot-current? policy state))
+                      (fd (if current (ffi-read-i64-fx state 56) -1))
+                      (dup (if (fx>= fd 0) (c-fcntl fd 1030 0) -1)))
+                 (state-unlock state)
+                 (cond
+                   ((not current) (rt-err (ERR-IO) (msg-closed)))
+                   ((and (fx>= fd 0) (fx< dup 0)) (rt-err (ERR-IO) (msg-walk)))
+                   (t (let ((ref (resolve-live (PathGuardPolicy-with-session-fd policy dup) path for-write)))
+                        (if (fx>= dup 0) (c-close dup))
+                        ref))))))))
+
+  ;; Policies
+
+  ;; A policy from its parts, holding the session directory open from here on. The session directory
+  ;; normalizes first, and a result that's empty or "/" refuses the session outright: "/", "/." and
+  ;; "/tmp/.." therefore open nothing and store no session, rather than quietly handing relative paths
+  ;; the whole filesystem. A relative name, a NUL byte and ".." anywhere fail the same way, because
+  ;; normalization answers "" for each of them. An unset or missing session directory leaves no
+  ;; descriptor, which refuses relative paths while absolute roots keep working. The state allocates
+  ;; first, and the session directory opens only once the state exists, so a failed state allocation
+  ;; can't leak an open descriptor. The file table may still fail on its own, leaving session commits to
+  ;; answer with the C out-of-memory message, while a policy without a state opens nothing at all.
+  ;; There is no shared table to fail and no fallback: every creation allocates its own state.
+  (def path-guard-policy-with-cache ((session-dir str) (tmpdir str) (path-roots-env str)
+                                     (allow-unsafe-env str) (cache-dir str)) -> PathGuardPolicy !ffi
+    (let* ((ref (alloc-state))
+           (norm (normalize-abs session-dir))
+           (session (if (or (equal norm "") (equal norm "/")) "" norm))
+           (fd (if (or (fx< (SlotRef-slot ref) 0) (equal session "")) -1
+                   (c-open session (flags-root (host-aarch64?)) 0))))
+      (if (fx>= (SlotRef-slot ref) 0)
+        (let ((state (SlotRef-chunk ref))
+              (table (c-calloc 1 (table-bytes))))
+          (progn (state-lock state)
+                 (ffi-write-i64 state 32 table)
+                 (ffi-write-i64 state 56 fd)
+                 (ffi-write-i64 state 48 (SlotRef-generation ref))
+                 (ffi-write-i64 state 40 1)
+                 (state-unlock state))))
+      (make-pathguardpolicy session tmpdir path-roots-env allow-unsafe-env cache-dir fd
+                            (SlotRef-chunk ref) (SlotRef-slot ref) (SlotRef-generation ref))))
+
+  ;; A policy from the session directory and the three environment-like strings, with no configured
+  ;; kernel cache beyond the alien-ml-cache-* names the walk always refuses for writes.
+  (def path-guard-policy ((session-dir str) (tmpdir str) (path-roots-env str)
+                          (allow-unsafe-env str)) -> PathGuardPolicy !ffi
+    (path-guard-policy-with-cache session-dir tmpdir path-roots-env allow-unsafe-env ""))
+
+  ;; Value of an environment variable, whole, or "" when it isn't set.
+  (def- env-str ((name str)) -> str !ffi
+    (let ((value (c-getenv name)))
+      (if (= value 0) "" (ffi-read-str value (c-strlen value)))))
+
+  ;; A policy that reads TMPDIR, ALIEN_ML_PATH_ROOTS and ALIEN_ML_ALLOW_UNSAFE_PATHS once, here.
+  ;; Later environment changes don't move a live session's roots.
+  (def path-guard-policy-from-env ((session-dir str) (cache-dir str)) -> PathGuardPolicy !ffi
+    (path-guard-policy-with-cache session-dir (env-str "TMPDIR") (env-str "ALIEN_ML_PATH_ROOTS")
+                                  (env-str "ALIEN_ML_ALLOW_UNSAFE_PATHS") cache-dir))
+
+  ;; True when this policy was told to allow unsafe paths, which takes the exact string "1".
+  (def path-guard-unsafe? ((policy PathGuardPolicy)) -> bool
+    (equal (PathGuardPolicy-allow-unsafe-env policy) "1"))
+
+  ;; Marks a policy permanently closed, then releases its session descriptor and frees ONLY its
+  ;; file table. The closer takes the header lock, verifies the header is not already closed,
+  ;; and under that lock bumps the generation (both words at 0 and the mirror at 48), clears
+  ;; the live mark and zeroes the file-table pointer, so no resolution can duplicate a
+  ;; descriptor the kernel may already have recycled and a stale copy sees the mismatch at
+  ;; once. Only then does it unlock, close the descriptor and free the table. The 128-byte
+  ;; header itself is NEVER freed: it stays permanently allocated, closed and non-reusable, so
+  ;; concurrent closers, double closes and a malloc(128) that recycles the same size can never
+  ;; touch freed memory or alias a later policy. A second close answers nil without closing
+  ;; anything. Staged writes have to finish first, because a commit through a closed policy refuses.
+  (def path-guard-policy-close! ((policy PathGuardPolicy)) -> bool !ffi
+    (let ((state (slot-ptr policy)))
+      (if (= state 0)
+        nil
+        (progn (state-lock state)
+               (if (not (slot-current? policy state))
+                 (progn (state-unlock state) nil)
+                 (let* ((generation (fx+ (ffi-read-i64-fx state 48) 1))
+                        (fd (ffi-read-i64-fx state 56))
+                        (table (state-table state)))
+                   (ffi-write-i64 state 0 generation)
+                   (ffi-write-i64 state 48 generation)
+                   (ffi-write-i64 state 40 0)
+                   (ffi-write-i64 state 56 -1)
+                   (ffi-write-i64 state 32 0)
+                   (ffi-write-i64 state 16 0)
+                   (state-unlock state)
+                   (if (fx>= fd 0) (c-close fd))
+                   (if (not (= table 0)) (c-free table))
+                   t))))))
+
+  ;; The slot of this policy: 0 for every live private state, which is what a caller watching a
+  ;; long-lived process wants to see stay put across its open and close cycles. -1 when no state.
+  (def path-guard-slot-of ((policy PathGuardPolicy)) -> i64
+    (PathGuardPolicy-slot policy))
+
+  ;; How many distinct files this policy landed at the top of the session directory.
+  (def path-guard-session-file-count ((policy PathGuardPolicy)) -> i64 !ffi
+    (let ((state (slot-ptr policy)))
+      (if (= state 0)
+        0
+        (progn (state-lock state)
+               (let ((n (if (slot-current? policy state) (ffi-read-i64-fx state 16) 0)))
+                 (state-unlock state)
+                 n)))))
+
+  ;; Drops the policy for a child after fork without touching the files. The child never opened that
+  ;; session directory, so holding it would let the child read it through the parent descriptor. Only
+  ;; the child copy of the header is touched: the heap copy is private across fork. A stale handle writes
+  ;; nothing at all: the generation check runs under the header lock before the live mark, count,
+  ;; descriptor or table pointer move, so a handle the parent already closed stays closed in the child.
+  ;; A current handle takes the header lock, verifies it is not already closed, marks it permanently
+  ;; closed (live mark to 0, bumped generation), zeroes the file-table pointer under the lock, unlocks,
+  ;; closes the session descriptor and frees ONLY the 16,896-byte file table, exactly as a close does.
+  ;; The 128-byte header itself is never freed, so the child leaks no descriptor and no table while the
+  ;; header copy stays permanently closed, and a later close in the child simply answers that the
+  ;; policy is already dropped. Locks are taken, not reset, because the spin lock takes over a holder
+  ;; pid that is not the child own. The temp counter is kept in the header, so the child does not
+  ;; reuse a temp name a leftover parent file still carries.
+  (def path-guard-fork-drop! ((policy PathGuardPolicy)) -> nil !ffi
+    (let ((state (slot-ptr policy)))
+      (if (= state 0)
+        nil
+        (progn (state-lock state)
+               (if (not (slot-current? policy state))
+                 (progn (state-unlock state) nil)
+                 (let* ((generation (fx+ (ffi-read-i64-fx state 48) 1))
+                        (fd (ffi-read-i64-fx state 56))
+                        (table (state-table state)))
+                   (ffi-write-i64 state 0 generation)
+                   (ffi-write-i64 state 48 generation)
+                   (ffi-write-i64 state 40 0)
+                   (ffi-write-i64 state 56 -1)
+                   (ffi-write-i64 state 32 0)
+                   (ffi-write-i64 state 16 0)
+                   (state-unlock state)
+                   (if (fx>= fd 0) (c-close fd))
+                   (if (not (= table 0)) (c-free table))
+                   nil))))))
+
+  ;; Unlinks the recorded session files that are still regular, with the lock held, and counts them.
+  ;; A name something else replaced with a link or a FIFO stays, since it isn't ours to remove.
+  (def- cleanup-loop ((state int) (dirfd i64) (a64 bool) (i i64) (removed i64)) -> i64 !ffi
+    (if (fx>= i (ffi-read-i64-fx state 16))
+      removed
+      (let* ((leaf (entry-leaf state i))
+             (gone (and (fx>= dirfd 0)
+                        (stat-regular? (stat-at dirfd leaf 256 a64))
+                        (fx= (c-unlinkat dirfd leaf 0) 0))))
+        (cleanup-loop state dirfd a64 (fx+ i 1) (if gone (fx+ removed 1) removed)))))
+
+  ;; Removes every file this policy landed at the top of the session directory, then forgets the
+  ;; table even when the directory itself is already gone. Returns how many files it unlinked.
+  (def path-guard-cleanup-session! ((policy PathGuardPolicy)) -> i64 !ffi
+    (let* ((state (slot-ptr policy))
+           (a64 (host-aarch64?)))
+      (if (= state 0)
+        0
+        (progn (state-lock state)
+               (let* ((current (slot-current? policy state))
+                      (removed (if current
+                                   (cleanup-loop state (ffi-read-i64-fx state 56) a64 0 0)
+                                   0)))
+                 (if current (ffi-write-i64 state 16 0))
+                 (state-unlock state)
+                 removed)))))
+
+  ;; Reading
+
+  ;; Opens the leaf of a resolved path and insists on a regular file. Every failure closes what it
+  ;; opened and answers with the walk message, kind included.
+  (def- read-ref ((ref PathRef)) -> (pair sym any) !ffi
+    (let ((fd (c-openat (PathRef-dirfd ref) (PathRef-leaf ref)
+                        (flags-read (PathRef-a64 ref) (PathRef-unsafe ref)) 0)))
+      (c-close (PathRef-dirfd ref))
+      (if (fx< fd 0)
+        (rt-err (ERR-IO) (msg-walk))
+        (let ((info (stat-fd fd (PathRef-a64 ref))))
+          (if (and (stat-regular? info) (fx>= (StatInfo-size info) 0))
+            (rt-ok (make-pathguardread fd (StatInfo-size info)))
+            (progn (c-close fd) (rt-err (ERR-IO) (msg-walk))))))))
+
+  ;; Opens a confined regular file for reading: (ok . PathGuardRead). The caller owns the descriptor
+  ;; and closes it with path-guard-close-read!. O_NONBLOCK stays set, as it does in C, which a
+  ;; regular file doesn't notice.
+  (def path-guard-open-read ((policy PathGuardPolicy) (path str)) -> (pair sym any) !ffi
+    (let ((ref (resolve policy path nil)))
+      (if (rt-ok? ref) (read-ref (cdr ref)) ref)))
+
+  ;; Closes a file path-guard-open-read handed out. It never retries on EINTR, where the descriptor
+  ;; state is unclear.
+  (def path-guard-close-read! ((file PathGuardRead)) -> bool !ffi
+    (if (fx< (PathGuardRead-fd file) 0) nil (fx= (c-close (PathGuardRead-fd file)) 0)))
+
+  ;; In-place writable opens
+
+  ;; Opens the leaf of a write-resolved path read-write and insists on an euid-owned regular file.
+  ;; Open and kind failures close what they opened and answer with the walk message, as reads do,
+  ;; while a foreign owner gets the replace refusal the C mmap callers already put on the wire. The
+  ;; owner check reads the opened descriptor, so swapping the name after the open can't change it.
+  (def- inplace-ref ((ref PathRef)) -> (pair sym any) !ffi
+    (let ((fd (c-openat (PathRef-dirfd ref) (PathRef-leaf ref)
+                        (flags-rw-inplace (PathRef-a64 ref) (PathRef-unsafe ref)) 0)))
+      (c-close (PathRef-dirfd ref))
+      (if (fx< fd 0)
+        (rt-err (ERR-IO) (msg-walk))
+        (let ((info (stat-fd fd (PathRef-a64 ref))))
+          (cond
+            ((not (and (stat-regular? info) (fx>= (StatInfo-size info) 0)))
+             (c-close fd) (rt-err (ERR-IO) (msg-walk)))
+            ((and (not (PathRef-unsafe ref)) (not (fx= (StatInfo-uid info) (c-geteuid))))
+             (c-close fd) (rt-err (ERR-INVALID-ARG) (msg-replace)))
+            (t (rt-ok (make-pathguardinplace fd (StatInfo-size info)))))))))
+
+  ;; Opens a confined regular file read-write in place: (ok . PathGuardInplace). This is the verb
+  ;; behind TBE_MMAP_OPEN with writable=1, and behind a hybrid backing file, because a MAP_SHARED
+  ;; mapping has to write the caller's inode rather than a staged copy that a rename swaps in.
+  ;; Skipping the temp is the only relaxation. Resolution still applies the write policy whole, so
+  ;; dot-files, reserved session names, the kernel cache, another session, traversal and anything
+  ;; outside an allowed root are refused, and O_NOFOLLOW covers every directory below the root and
+  ;; the leaf itself. Nothing registers with the session table either, as in C, so the file doesn't
+  ;; spend the 64-file quota and cleanup won't unlink a table the caller still expects to reopen.
+  ;; The caller owns fd and everything after the open: checking size against the bytes it wants,
+  ;; posix_fallocate so a sparse hole can't raise SIGBUS later, the mapping, and msync on the way
+  ;; out. Size comes from the open's own fstat, though another process can still truncate later.
+  (def path-guard-open-rw-inplace ((policy PathGuardPolicy) (path str)) -> (pair sym any) !ffi
+    (let ((ref (resolve policy path t)))
+      (if (rt-ok? ref) (inplace-ref (cdr ref)) ref)))
+
+  ;; Closes a file path-guard-open-rw-inplace handed out. It never retries on EINTR, where the
+  ;; descriptor state is unclear, and it doesn't sync, since only the caller knows the mapping.
+  (def path-guard-close-inplace! ((file PathGuardInplace)) -> bool !ffi
+    (if (fx< (PathGuardInplace-fd file) 0) nil (fx= (c-close (PathGuardInplace-fd file)) 0)))
+
+  ;; Staged writing
+
+  ;; Hidden temp name in the C shape: ".<leaf, 32 bytes at most>.alien-tmp.<pid>.<tag>".
+  (def- tmp-name ((leaf str) (tag i64)) -> str !ffi
+    (cat "." (sub leaf 0 (if (fx> (len leaf) 32) 32 (len leaf))) ".alien-tmp."
+         (str (c-getpid)) "." (str tag)))
+
+  ;; Creates the staged temp inside the verified directory at 0600, retrying a taken name with a
+  ;; fresh tag. Any other failure closes the directory and answers with the walk message.
+  (def- stage-loop ((policy PathGuardPolicy) (ref PathRef) (attempt i64)) -> (pair sym any) !ffi
+    (if (fx>= attempt 128)
+      (progn (c-close (PathRef-dirfd ref)) (rt-err (ERR-IO) (msg-walk)))
+      (let* ((name (tmp-name (PathRef-leaf ref) (next-tag policy attempt)))
+             (fd (c-openat (PathRef-dirfd ref) name (flags-staged (PathRef-a64 ref)) 384))
+             (err (errno-now)))
+        (cond
+          ((fx>= fd 0)
+           (rt-ok (make-pathguardstaged policy fd (PathRef-dirfd ref) (PathRef-leaf ref) name
+                                        (PathRef-in-session ref) (PathRef-unsafe ref) (PathRef-a64 ref))))
+          ((fx= err 17) (stage-loop policy ref (fx+ attempt 1)))
+          (t (progn (c-close (PathRef-dirfd ref)) (rt-err (ERR-IO) (msg-walk))))))))
+
+  ;; Starts a confined write: (ok . PathGuardStaged), whose fd takes the bytes. Resolution applies
+  ;; the write rules now, while the existing target isn't judged until commit, as in C, so a long
+  ;; write can't be blessed by a target that was fine when it started.
+  (def path-guard-open-write-staged ((policy PathGuardPolicy) (path str)) -> (pair sym any) !ffi
+    (let ((ref (resolve policy path t)))
+      (if (rt-ok? ref) (stage-loop policy (cdr ref) 0) ref)))
+
+  ;; fsync with EINTR retried. True when the bytes reached storage.
+  (def- fsync-all ((fd i64)) -> bool !ffi
+    (let ((rc (c-fsync fd)))
+      (or (fx= rc 0) (and (fx= (errno-now) 4) (fsync-all fd)))))
+
+  ;; The C commit verdict for the target alone: absent or an euid-owned regular file may be
+  ;; replaced, anything else that exists may not, and a stat failure other than ENOENT fails closed.
+  (def- target-verdict ((staged PathGuardStaged)) -> i64 !ffi
+    (if (PathGuardStaged-unsafe staged)
+      0
+      (let ((info (stat-at (PathGuardStaged-dirfd staged) (PathGuardStaged-leaf staged) 256
+                           (PathGuardStaged-a64 staged))))
+        (cond
+          ((StatInfo-valid info)
+           (if (and (stat-regular? info) (fx= (StatInfo-uid info) (c-geteuid))) 0 1))
+          ((fx= (StatInfo-err info) 2) 0)
+          (t 2)))))
+
+  ;; Quota, target and rename as one step under the state lock, returning the C verdict: 0 landed,
+  ;; 1 won't replace, 2 walk, 3 quota and 4 no table, while the caller adds 5 for closed. The rename is
+  ;; what makes the write atomic, and a
+  ;; failed rename reads as a refusal to replace, again as in C.
+  (def- commit-under-lock ((staged PathGuardStaged)) -> i64 !ffi
+    (let* ((policy (PathGuardStaged-policy staged))
+           (state (slot-ptr policy))
+           (leaf (PathGuardStaged-leaf staged))
+           (tracked (PathGuardStaged-in-session staged)))
+      (cond
+        ((and tracked (or (= state 0) (= (state-table state) 0))) 4)
+        ((and tracked (quota-full? state leaf)) 3)
+        (t (let ((verdict (target-verdict staged)))
+             (cond
+               ((not (fx= verdict 0)) verdict)
+               ((not (fx= (c-renameat (PathGuardStaged-dirfd staged) (PathGuardStaged-tmp-name staged)
+                                      (PathGuardStaged-dirfd staged) leaf) 0))
+                1)
+               (t (if tracked (register-leaf state leaf)) 0)))))))
+
+  ;; Runs the commit step with the state lock held. A closed policy refuses here too, under the same
+  ;; lock a close raises the generation with, so a stage that outlived its policy can't rename through
+  ;; the state or touch the table the close freed. A stage carries the policy it started from, and the
+  ;; generation check is that policy's, so closing the state and taking it again doesn't matter: the
+  ;; stage still names the old generation. There's always a state to lock, because a policy without one
+  ;; opens nothing.
+  (def- commit-step ((staged PathGuardStaged)) -> i64 !ffi
+    (let ((policy (PathGuardStaged-policy staged))
+          (state (slot-ptr (PathGuardStaged-policy staged))))
+      (if (= state 0)
+        5
+        (progn (state-lock state)
+               (let ((verdict (if (slot-current? policy state) (commit-under-lock staged) 5)))
+                 (state-unlock state)
+                 verdict)))))
+
+  ;; Error for a commit verdict, in the C words.
+  (def- commit-error ((verdict i64)) -> (pair sym any)
+    (cond
+      ((fx= verdict 1) (rt-err (ERR-IO) (msg-replace)))
+      ((fx= verdict 3)
+       (rt-err (ERR-IO) "too many files in the session directory (64); use a path under an allowed root"))
+      ((fx= verdict 4) (rt-err (ERR-IO) "out of memory tracking session directory files"))
+      ((fx= verdict 5) (rt-err (ERR-IO) (msg-closed)))
+      (t (rt-err (ERR-IO) (msg-walk)))))
+
+  ;; Finishes a staged write for good: fsync the temp, close it, then rename it into place under the
+  ;; quota lock and fsync the parent directory. A commit that stops before the rename unlinks the
+  ;; temp and leaves the original exactly as it was. A parent that won't sync after a successful
+  ;; rename is reported as its own error, because the new file is already whole and in place, and
+  ;; unlinking it then would destroy the very thing the caller just wrote.
+  (def path-guard-commit-staged! ((staged PathGuardStaged)) -> (pair sym any) !ffi
+    (let* ((synced (fsync-all (PathGuardStaged-fd staged)))
+           (closed (fx= (c-close (PathGuardStaged-fd staged)) 0)))
+      (if (not (and synced closed))
+        (progn (c-unlinkat (PathGuardStaged-dirfd staged) (PathGuardStaged-tmp-name staged) 0)
+               (c-close (PathGuardStaged-dirfd staged))
+               (rt-err (ERR-IO) "staged write could not be synced to storage"))
+        (let ((verdict (commit-step staged)))
+          (cond
+            ((not (fx= verdict 0))
+             (c-unlinkat (PathGuardStaged-dirfd staged) (PathGuardStaged-tmp-name staged) 0)
+             (c-close (PathGuardStaged-dirfd staged))
+             (commit-error verdict))
+            (t (let ((parent (fsync-all (PathGuardStaged-dirfd staged))))
+                 (c-close (PathGuardStaged-dirfd staged))
+                 (if parent
+                   (rt-ok 0)
+                   (rt-err (ERR-IO) "path was replaced but its parent directory could not be synced")))))))))
+
+  ;; Drops a staged write: close the temp, unlink it inside the verified directory, close the
+  ;; directory. The target was never touched, so there's nothing to put back.
+  (def path-guard-abort-staged! ((staged PathGuardStaged)) -> (pair sym any) !ffi
+    (c-close (PathGuardStaged-fd staged))
+    (let ((gone (fx= (c-unlinkat (PathGuardStaged-dirfd staged) (PathGuardStaged-tmp-name staged) 0) 0)))
+      (c-close (PathGuardStaged-dirfd staged))
+      (if gone (rt-ok 0) (rt-err (ERR-IO) (msg-walk))))))

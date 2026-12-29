@@ -1,0 +1,567 @@
+;;; tests/ml/rt_aln/core/p1_env_config_test.aln -- Native test of core.env_config of the pure Alien ML runtime.
+;;; Every environment is a map handed to env-config-parse, so nothing here touches the process environment and the
+;;; modes can run side by side. The allowlist half builds a real tree in a temporary directory, because a symlink
+;;; escape is only worth testing against a filesystem that actually has the symlink in it.
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/core/p1_env_config_test.aln \
+;;;          --link-exe /tmp/p1_env_config_test && /tmp/p1_env_config_test
+
+(import core.env_config :as c)
+(import core.error :as e)
+(import sh :as sh)
+(import str :as s)
+
+;; Checks so far, as (passed . failed).
+(type Tally (pair i64 i64))
+
+;; Counts one check, and prints its label if it failed.
+(def- chk ((n Tally) (ok bool) (label str)) -> Tally !io
+  (if ok
+    (cons (fx+ (car n) 1) (cdr n))
+    (progn (print (cat "[FAIL] " label)) (cons (car n) (fx+ (cdr n) 1)))))
+
+;; Like chk for two values that must be equal, and prints both if they are not.
+(def- chk-eq ((n Tally) (got any) (want any) (label str)) -> Tally !io
+  (chk n (equal got want) (cat label ": got " (format-sexp got) ", want " (format-sexp want))))
+
+;; Parses the environment in m, where a name that isn't there is unset.
+(def- parse ((m (map str str))) -> (pair sym any)
+  (c/env-config-parse (lambda ((name str)) (get-or m name nil))))
+
+;; The configuration m describes. A refusal raises, since a helper that returned one quietly would hide the bug.
+(def- cfg-of ((m (map str str))) -> c/RtEnvConfig
+  (e/rt-val (parse m)))
+
+;; The configuration one variable makes on its own.
+(def- one ((name str) (v str)) -> c/RtEnvConfig
+  (cfg-of (map name v)))
+
+;; "code: message" of an error result, or "ok" for a success.
+(def- err-text ((r (pair sym any))) -> str
+  (if (eq (car r) 'ok) "ok" (cat (e/rt-err-code r) ": " (e/rt-err-msg r))))
+
+;; The path a check approved, or the code it refused with, so one table can hold both kinds of case.
+(def- path-text ((r (pair sym any))) -> str
+  (if (eq (car r) 'ok) (cdr r) (e/rt-err-code r)))
+
+;; Checks each (name want) integer row against cfg.
+(def- chk-ints ((n Tally) (cfg c/RtEnvConfig) (rows (list any))) -> Tally !io
+  (if (null rows)
+    n
+    (chk-ints (chk-eq n (c/env-int cfg (nth 0 (car rows))) (nth 1 (car rows)) (nth 0 (car rows))) cfg (cdr rows))))
+
+;; Checks each (name want) text row against cfg.
+(def- chk-texts ((n Tally) (cfg c/RtEnvConfig) (rows (list any))) -> Tally !io
+  (if (null rows)
+    n
+    (chk-texts (chk-eq n (c/env-text cfg (nth 0 (car rows))) (nth 1 (car rows)) (nth 0 (car rows))) cfg (cdr rows))))
+
+;; Defaults
+
+;; Every name the legacy runtime reads, spelled out so that dropping or renaming one can't slip by. The live
+;; manifest audit next door proves the list is complete; this copy pins down what it contains today.
+(def- expected-names () -> (list str)
+  (s/split-char
+    (cat
+         "ALIEN_C1D_TILE ALIEN_H100_QUIET ALIEN_METAL_NO_SIMDGROUP ALIEN_ML_ALLOW_MOCK "
+         "ALIEN_ML_ALLOW_UNSAFE_PATHS ALIEN_ML_BULK_DIRECT_CG ALIEN_ML_BULK_PIN_ARENA "
+         "ALIEN_ML_BULK_PREALLOC ALIEN_ML_COLRED ALIEN_ML_CP_AC ALIEN_ML_CUBLAS_LIB ALIEN_ML_CUBLASLT_LIB "
+         "ALIEN_ML_CUDA_CAST ALIEN_ML_CUDA_LIB ALIEN_ML_CUDA_POOL_MAX_MB ALIEN_ML_CUDA_POOL_MIN_FREE_MB "
+         "ALIEN_ML_CU_POOL_MAX_MB ALIEN_ML_DETERMINISTIC ALIEN_ML_DEVICE_ID ALIEN_ML_DISABLE_HSOC_FA3 "
+         "ALIEN_ML_DISABLE_HSOC_GG ALIEN_ML_DISABLE_HSOC_RMSNORM ALIEN_ML_DISABLE_SM90A_F16_ACC "
+         "ALIEN_ML_DIST_ASYNC_AUDIT ALIEN_ML_DIST_FAST_EXCHANGE ALIEN_ML_DIST_FAULT ALIEN_ML_DIST_GRAPH "
+         "ALIEN_ML_DIST_GRAPH_DRAIN_ASYNC ALIEN_ML_DIST_GRAPH_MARK_STRIDE ALIEN_ML_DIST_HOSTRED_BYTES "
+         "ALIEN_ML_DIST_HOSTRED_FORCE ALIEN_ML_DIST_HOSTRED_THREADS ALIEN_ML_DIST_INLINE_BYTES "
+         "ALIEN_ML_DIST_MULTIMEM ALIEN_ML_DIST_ONESHOT_BATCH_WAIT ALIEN_ML_DIST_ONESHOT_BYTES "
+         "ALIEN_ML_DIST_ONESHOT_MARKS ALIEN_ML_DIST_ONESHOT_TRANSPORT ALIEN_ML_DIST_REJECT_TOGETHER "
+         "ALIEN_ML_DIST_TRUSTED_BYTES ALIEN_ML_DIST_TWOSHOT_BYTES ALIEN_ML_ENABLE_SM90A_WGMMA "
+         "ALIEN_ML_EP8_FORCE_REMAT ALIEN_ML_FA4_B256 ALIEN_ML_FA4_BWD ALIEN_ML_FA4_CG2 ALIEN_ML_FA4_SM100 "
+         "ALIEN_ML_FA_B128 ALIEN_ML_FA_GQA_DECODE ALIEN_ML_FLASH_BWD_V2 ALIEN_ML_FORCE_GQA8_TC "
+         "ALIEN_ML_FP8_FAST_ACCUM ALIEN_ML_FP8_LT ALIEN_ML_FP8_LT_AUTOTUNE ALIEN_ML_FP8_LT_FORCE_FALLBACK "
+         "ALIEN_ML_FP8_NATIVE ALIEN_ML_FUSED_SILU_GEMM ALIEN_ML_GEMM_EPI_NO_LT ALIEN_ML_GEMM_FP32_REDUCTION "
+         "ALIEN_ML_HSTU_FAST ALIEN_ML_HSTU_SCRATCH_FLOATS ALIEN_ML_HSTU_TC ALIEN_ML_LLAMA3_ALLOW_PRESEED "
+         "ALIEN_ML_LLAMA3_BATCH_INVARIANT ALIEN_ML_LLAMA3_CONTROL ALIEN_ML_LLAMA3_FAST_NORM "
+         "ALIEN_ML_LLAMA3_FOLD_NORM ALIEN_ML_LLAMA3_FUSE ALIEN_ML_LLAMA3_GEMM ALIEN_ML_LLAMA3_L3_SPLITS "
+         "ALIEN_ML_LLAMA3_ONESHOT_BYTES ALIEN_ML_LLAMA3_OV_BLOCKS ALIEN_ML_LLAMA3_OV_PRIO "
+         "ALIEN_ML_LLAMA3_STEP_GRAPH ALIEN_ML_LT_BF16_SWEEP ALIEN_ML_LT_COLD_BUCKETS "
+         "ALIEN_ML_LT_NO_STALL_CACHE ALIEN_ML_LT_TUNE_BUDGET_MS ALIEN_ML_LT_TUNE_MIN_HITS "
+         "ALIEN_ML_LT_TUNE_SCRATCH_MB ALIEN_ML_MULTI_PACK_KERNEL ALIEN_ML_NCCL_LAUNCH_WAIT_MS "
+         "ALIEN_ML_NCCL_LIB ALIEN_ML_NCCL_TIMEOUT_MS ALIEN_ML_NO_CUBLAS ALIEN_ML_NO_CUBLASLT_GEMM "
+         "ALIEN_ML_NVFP4_FAST_GEMV ALIEN_ML_P2P_SHM_W2 ALIEN_ML_PATH_ROOTS ALIEN_ML_PLAN_ARENA "
+         "ALIEN_ML_PLAN_CG_BATCH_COPY ALIEN_ML_PLAN_CG_BIND ALIEN_ML_PLAN_CG_PATCH "
+         "ALIEN_ML_PLAN_CG_PATCH_RELEASE ALIEN_ML_PLAN_CGRAPH ALIEN_ML_PLAN_CUDA_ARENA "
+         "ALIEN_ML_PLAN_CUDA_ARENA_MAX_BYTES ALIEN_ML_PLAN_LT_GEMM_NO_LT ALIEN_ML_POOL_SPIN_US "
+         "ALIEN_ML_QD_DISABLE_FAST ALIEN_ML_QGEMM_IMPL ALIEN_ML_SHM_DMA_CAP ALIEN_ML_SHM_DMA_CHUNK_KB "
+         "ALIEN_ML_SHM_DMA_FORCE ALIEN_ML_SHM_DMA_MIN_BYTES ALIEN_ML_SHM_DMA_ZC_CTAS ALIEN_ML_SKINNY_GEMM "
+         "ALIEN_ML_SK_PREFER_F32_INPLACE ALIEN_ML_SK_TUNE_BUDGET_MS ALIEN_ML_STATIC_WEIGHTS ALIEN_ML_SYM_GEMM "
+         "ALIEN_ML_TBE_FAST ALIEN_ML_TBE_PREFETCH ALIEN_ML_TF32 ALIEN_ML_THREADS ALIEN_ML_TOPK_FAST "
+         "ALIEN_ML_VIT_FORCE_SPLITK_TEST ALIEN_ML_VIT_GEMM_SWEEP ALIEN_ML_VIT_GEMM_SWEEP_MS "
+         "ALIEN_VD_CONV_NARROW CUDA_DEVICE_MAX_CONNECTIONS LD_LIBRARY_PATH NCCL_CONF_FILE NCCL_SHM_DISABLE "
+         "TMPDIR XDG_CACHE_HOME"
+      )
+    32))
+
+;; Checks that no registered name looks set in an empty environment.
+(def- chk-unset ((n Tally) (cfg c/RtEnvConfig) (names (list str))) -> Tally !io
+  (if (null names)
+    n
+    (chk-unset (chk n (not (c/env-set? cfg (car names))) (cat (car names) " is unset by default")) cfg (cdr names))))
+
+;; An empty environment: the typed defaults, the knob defaults that aren't heuristics, and /tmp as the only root.
+(def- test-defaults ((n0 Tally)) -> Tally !io
+  (let* ((cfg (cfg-of (map)))
+         (n (chk-eq n0 (c/env-var-names) (expected-names) "the registry holds every legacy name"))
+         (n (chk-eq n (len (c/env-var-names)) 126 "the registry holds 126 names"))
+         (n (chk-unset n cfg (c/env-var-names)))
+         (n (chk-eq n (list (c/RtEnvConfig-device-id cfg) (c/RtEnvConfig-deterministic cfg)
+                            (c/RtEnvConfig-tf32 cfg) (c/RtEnvConfig-threads cfg)
+                            (c/RtEnvConfig-pool-spin-us cfg) (c/RtEnvConfig-cu-pool-cap-bytes cfg)
+                            (c/RtEnvConfig-nccl-timeout-ms cfg) (c/RtEnvConfig-nccl-launch-wait-ms cfg)
+                            (c/RtEnvConfig-allow-mock cfg) (c/RtEnvConfig-allow-unsafe-paths cfg))
+                    '(-1 nil nil 8 220 0 -1 60000 nil nil) "the typed defaults"))
+         (n (chk-eq n (list (c/RtEnvConfig-allowed-dirs cfg) (c/RtEnvConfig-session-dir cfg)
+                            (c/RtEnvConfig-tmpdir cfg))
+                    '(("/tmp") "" "") "an empty environment allows /tmp and nothing else"))
+         (n (chk-ints n cfg
+                      '(("ALIEN_C1D_TILE" -1) ("ALIEN_H100_QUIET" 0) ("ALIEN_METAL_NO_SIMDGROUP" 0)
+                        ("ALIEN_ML_CP_AC" -1) ("ALIEN_ML_FA4_CG2" -1) ("ALIEN_ML_PLAN_CGRAPH" -1)
+                        ("ALIEN_ML_FP8_LT" -1) ("ALIEN_ML_DIST_HOSTRED_THREADS" -1) ("ALIEN_ML_TBE_PREFETCH" -1)
+                        ("ALIEN_ML_HSTU_SCRATCH_FLOATS" 16777216) ("ALIEN_ML_CUDA_POOL_MAX_MB" -1)
+                        ("ALIEN_ML_COLRED" 1) ("ALIEN_ML_CUDA_CAST" 1) ("ALIEN_ML_BULK_DIRECT_CG" 1)
+                        ("ALIEN_ML_PLAN_ARENA" 1) ("ALIEN_ML_PLAN_CG_PATCH" 0) ("ALIEN_ML_PLAN_CG_PATCH_RELEASE" 1)
+                        ("ALIEN_ML_DISABLE_HSOC_FA3" 0) ("ALIEN_ML_NO_CUBLAS" 0) ("ALIEN_ML_DIST_GRAPH" 0)
+                        ("ALIEN_ML_DIST_REJECT_TOGETHER" 1) ("ALIEN_ML_LLAMA3_FUSE" 1) ("ALIEN_ML_LLAMA3_OV_BLOCKS" 4)
+                        ("ALIEN_ML_DIST_ASYNC_AUDIT" 16) ("ALIEN_ML_DIST_INLINE_BYTES" 32768)
+                        ("ALIEN_ML_DIST_ONESHOT_BYTES" 65536) ("ALIEN_ML_DIST_TWOSHOT_BYTES" 0)
+                        ("ALIEN_ML_DIST_TRUSTED_BYTES" 0) ("ALIEN_ML_DIST_HOSTRED_BYTES" 0)
+                        ("ALIEN_ML_LT_TUNE_MIN_HITS" 2) ("ALIEN_ML_LT_TUNE_SCRATCH_MB" 128)
+                        ("ALIEN_ML_SK_TUNE_BUDGET_MS" 2000) ("ALIEN_ML_LT_TUNE_BUDGET_MS" -1)
+                        ("ALIEN_ML_DIST_GRAPH_MARK_STRIDE" 1) ("ALIEN_ML_VIT_GEMM_SWEEP_MS" 1000)
+                        ("ALIEN_ML_PLAN_CUDA_ARENA_MAX_BYTES" 68719476736) ("ALIEN_ML_SHM_DMA_ZC_CTAS" 32)
+                        ("ALIEN_ML_HSTU_FAST" 1) ("ALIEN_ML_TBE_FAST" 1) ("ALIEN_ML_SKINNY_GEMM" 1)
+                        ("ALIEN_ML_FUSED_SILU_GEMM" 1) ("ALIEN_ML_TOPK_FAST" 1))))
+         (n (chk-texts n cfg
+                       '(("ALIEN_ML_QGEMM_IMPL" "auto") ("ALIEN_ML_SYM_GEMM" "0")
+                         ("ALIEN_ML_DIST_ONESHOT_TRANSPORT" "auto") ("ALIEN_ML_BULK_PIN_ARENA" "1")
+                         ("ALIEN_ML_LLAMA3_GEMM" "auto") ("ALIEN_ML_DIST_FAULT" "none")
+                         ("ALIEN_ML_CUDA_LIB" "") ("ALIEN_ML_PATH_ROOTS" "") ("ALIEN_ML_LLAMA3_L3_SPLITS" "")
+                         ("ALIEN_VD_CONV_NARROW" "") ("TMPDIR" "") ("XDG_CACHE_HOME" "")
+                         ("LD_LIBRARY_PATH" "") ("NCCL_SHM_DISABLE" "")))))
+    (chk-eq n (list (c/env-int cfg "ALIEN_ML_ALLOWED_DIRS") (c/env-int cfg "ALIEN_ML_MAX_TENSORS")
+                    (c/env-text cfg "ALIEN_ML_GRAPH_CACHE_MAX") (c/env-set? cfg "ALIEN_ML_STRICT_DETERMINISM"))
+            '(-1 -1 "" nil) "variables the C runtime doesn't have stay unregistered")))
+
+;; Valid overrides
+
+;; One crowded environment that exercises every grammar at once, since the parse has to accept them together.
+(def- test-overrides ((n0 Tally)) -> Tally !io
+  (let* ((cfg (cfg-of (map "ALIEN_ML_DEVICE_ID" "3" "ALIEN_ML_DETERMINISTIC" "1" "ALIEN_ML_TF32" "1"
+                           "ALIEN_ML_THREADS" "4" "ALIEN_ML_POOL_SPIN_US" "0"
+                           "ALIEN_ML_CU_POOL_MAX_MB" "256" "ALIEN_ML_CUDA_POOL_MAX_MB" "512"
+                           "ALIEN_ML_CUDA_POOL_MIN_FREE_MB" "64" "ALIEN_ML_NCCL_TIMEOUT_MS" "0"
+                           "ALIEN_ML_NCCL_LAUNCH_WAIT_MS" "1500" "ALIEN_ML_ALLOW_MOCK" "1"
+                           "ALIEN_ML_CUDA_LIB" "/opt/mocks/libcuda.so" "ALIEN_ML_NCCL_LIB" "libnccl.so.2"
+                           "ALIEN_ML_CP_AC" "0" "ALIEN_ML_FA4_CG2" "0" "ALIEN_ML_HSTU_FAST" "2"
+                           "ALIEN_ML_TBE_FAST" "0" "ALIEN_ML_QGEMM_IMPL" "avx512" "ALIEN_ML_SYM_GEMM" "auto"
+                           "ALIEN_ML_BULK_PIN_ARENA" "pageable" "ALIEN_ML_DIST_ONESHOT_TRANSPORT" "multimem"
+                           "ALIEN_ML_LLAMA3_GEMM" "w4t" "ALIEN_ML_DIST_FAULT" "graph_skip:7"
+                           "ALIEN_ML_LLAMA3_L3_SPLITS" "-1,0,8,64" "ALIEN_ML_PLAN_CGRAPH" "1"
+                           "ALIEN_ML_DIST_ONESHOT_BYTES" "1048576" "ALIEN_ML_SHM_DMA_CHUNK_KB" "512"
+                           "ALIEN_ML_TBE_PREFETCH" "16" "TMPDIR" "/var/tmp/scratch/"
+                           "ALIEN_ML_PATH_ROOTS" "/data/a:/data/b")))
+         (n (chk-eq n0 (list (c/RtEnvConfig-device-id cfg) (c/RtEnvConfig-deterministic cfg)
+                             (c/RtEnvConfig-tf32 cfg) (c/RtEnvConfig-threads cfg)
+                             (c/RtEnvConfig-pool-spin-us cfg) (c/RtEnvConfig-cu-pool-cap-bytes cfg)
+                             (c/RtEnvConfig-nccl-timeout-ms cfg) (c/RtEnvConfig-nccl-launch-wait-ms cfg)
+                             (c/RtEnvConfig-allow-mock cfg) (c/RtEnvConfig-allow-unsafe-paths cfg))
+                    '(3 t t 4 0 268435456 0 1500 t nil) "the typed overrides, with the pool cap in bytes"))
+         (n (chk-eq n (c/RtEnvConfig-allowed-dirs cfg) '("/tmp" "/var/tmp/scratch" "/data/a" "/data/b")
+                    "TMPDIR and both colon-separated roots join /tmp"))
+         (n (chk-ints n cfg
+                      '(("ALIEN_ML_CUDA_POOL_MAX_MB" 512) ("ALIEN_ML_CUDA_POOL_MIN_FREE_MB" 64)
+                        ("ALIEN_ML_CP_AC" 0) ("ALIEN_ML_HSTU_FAST" 2) ("ALIEN_ML_TBE_FAST" 0)
+                        ("ALIEN_ML_PLAN_CGRAPH" 1) ("ALIEN_ML_DIST_ONESHOT_BYTES" 1048576)
+                        ("ALIEN_ML_SHM_DMA_CHUNK_KB" 512) ("ALIEN_ML_TBE_PREFETCH" 16))))
+         (n (chk-texts n cfg
+                       '(("ALIEN_ML_CUDA_LIB" "/opt/mocks/libcuda.so") ("ALIEN_ML_QGEMM_IMPL" "avx512")
+                         ("ALIEN_ML_BULK_PIN_ARENA" "pageable") ("ALIEN_ML_DIST_FAULT" "graph_skip:7")
+                         ("ALIEN_ML_LLAMA3_L3_SPLITS" "-1,0,8,64"))))
+         (n (chk n (and (c/env-set? cfg "ALIEN_ML_CP_AC") (c/env-set? cfg "ALIEN_ML_CUDA_LIB")
+                        (not (c/env-set? cfg "ALIEN_ML_TF32x")))
+                 "an explicit zero still counts as set"))
+         (n (chk-eq n (c/RtEnvConfig-device-id (one "ALIEN_ML_DEVICE_ID" "007")) 7 "leading zeros on a device id"))
+         (n (chk-eq n (c/RtEnvConfig-device-id (one "ALIEN_ML_DEVICE_ID" "2147483647")) 2147483647
+                    "the largest device id"))
+         (n (chk-eq n (c/RtEnvConfig-cu-pool-cap-bytes (one "ALIEN_ML_CU_POOL_MAX_MB" "16777216"))
+                    17592186044416 "the largest pool cap"))
+         (n (chk-eq n (c/env-text (one "ALIEN_ML_DIST_FAULT" "oneshot_setup") "ALIEN_ML_DIST_FAULT")
+                    "oneshot_setup" "a fault without a rank"))
+         (n (chk-eq n (c/env-text (one "ALIEN_ML_CUDA_LIB" "/opt/my mocks/lib.so") "ALIEN_ML_CUDA_LIB")
+                    "/opt/my mocks/lib.so" "a space inside a library path")))
+    (chk n (eq (car (parse (map "ALIEN_ML_LLAMA3_L3_SPLITS" "1,2,3,4,5,6,7,8,9,10"))) 'ok)
+           "ten splits are allowed")))
+
+;; Names outside the ALIEN_ML_ prefix
+
+;; The Metal switch, the older kernel and driver switches, TMPDIR and the platform variables. The platform values
+;; stay raw, since refusing a long LD_LIBRARY_PATH would break a host that the legacy runtime ran on happily.
+(def- test-closure ((n0 Tally)) -> Tally !io
+  (let* ((long-ld (s/repeat "/opt/lib:" 600))
+         (cfg (cfg-of (map "ALIEN_C1D_TILE" "3" "ALIEN_H100_QUIET" "1" "ALIEN_METAL_NO_SIMDGROUP" "1"
+                           "ALIEN_VD_CONV_NARROW" "" "CUDA_DEVICE_MAX_CONNECTIONS" "1"
+                           "LD_LIBRARY_PATH" long-ld "NCCL_CONF_FILE" "/tmp/nccl.conf"
+                           "NCCL_SHM_DISABLE" "1" "TMPDIR" "/var/tmp/scratch/"
+                           "XDG_CACHE_HOME" "/tmp/cache")))
+         (n (chk-ints n0 cfg
+                      '(("ALIEN_C1D_TILE" 3) ("ALIEN_H100_QUIET" 1) ("ALIEN_METAL_NO_SIMDGROUP" 1))))
+         (n (chk-texts n cfg
+                       (list (list "CUDA_DEVICE_MAX_CONNECTIONS" "1") (list "LD_LIBRARY_PATH" long-ld)
+                             (list "NCCL_CONF_FILE" "/tmp/nccl.conf") (list "NCCL_SHM_DISABLE" "1")
+                             (list "TMPDIR" "/var/tmp/scratch") (list "XDG_CACHE_HOME" "/tmp/cache"))))
+         (n (chk n (c/env-set? cfg "ALIEN_VD_CONV_NARROW")
+                 "ALIEN_VD_CONV_NARROW signals by being there at all, empty or not"))
+         (n (chk-eq n (list (c/env-int (one "ALIEN_C1D_TILE" "0") "ALIEN_C1D_TILE")
+                            (c/env-set? (one "ALIEN_C1D_TILE" "0") "ALIEN_C1D_TILE")
+                            (c/env-int (cfg-of (map)) "ALIEN_C1D_TILE"))
+                    '(0 t -1) "a forced tile of zero isn't the same as no forced tile"))
+         (rel (one "TMPDIR" "relative/tmp"))
+         (n (chk-eq n (list (c/env-text rel "TMPDIR") (c/env-set? rel "TMPDIR")
+                            (c/RtEnvConfig-allowed-dirs rel))
+                    '("" t ("/tmp")) "an unusable TMPDIR is set, stored empty, and grants nothing")))
+    (chk-eq n (err-text (parse (map "ALIEN_C1D_TILE" "01")))
+            "ERR_INVALID_ARG: invalid ALIEN_C1D_TILE: expected one digit in 0..3"
+            "the tile refusal names its own range")))
+
+;; Empty values and sizes that saturate
+
+;; An empty value counts as unset, a huge size saturates rather than wrapping, and bare presence still signals.
+(def- test-empty-and-clamps ((n0 Tally)) -> Tally !io
+  (let* ((cfg (cfg-of (map "ALIEN_ML_THREADS" "" "ALIEN_ML_DETERMINISTIC" "" "ALIEN_ML_CU_POOL_MAX_MB" ""
+                           "ALIEN_ML_CUDA_LIB" "" "ALIEN_ML_PATH_ROOTS" "" "TMPDIR" "")))
+         (n (chk-eq n0 (list (c/RtEnvConfig-threads cfg) (c/RtEnvConfig-deterministic cfg)
+                             (c/RtEnvConfig-cu-pool-cap-bytes cfg) (c/RtEnvConfig-allowed-dirs cfg))
+                    '(8 nil 0 ("/tmp")) "empty values fall back to the defaults"))
+         (n (chk n (not (or (c/env-set? cfg "ALIEN_ML_THREADS") (c/env-set? cfg "ALIEN_ML_CUDA_LIB")
+                            (c/env-set? cfg "ALIEN_ML_PATH_ROOTS")))
+                 "an empty value doesn't count as set"))
+         (n (chk n (and (c/env-set? (one "ALIEN_ML_GEMM_EPI_NO_LT" "") "ALIEN_ML_GEMM_EPI_NO_LT")
+                        (c/env-set? (one "ALIEN_ML_GEMM_EPI_NO_LT" "0") "ALIEN_ML_GEMM_EPI_NO_LT"))
+                 "ALIEN_ML_GEMM_EPI_NO_LT signals by being there at all"))
+         (n (chk-eq n (list (c/RtEnvConfig-threads (one "ALIEN_ML_THREADS" "0"))
+                            (c/RtEnvConfig-threads (one "ALIEN_ML_THREADS" "32"))
+                            (c/RtEnvConfig-threads (one "ALIEN_ML_THREADS" "4294967297"))
+                            (c/RtEnvConfig-threads (one "ALIEN_ML_THREADS" (s/repeat "9" 4095))))
+                    '(8 16 16 16) "the thread count saturates and never wraps"))
+         (n (chk-eq n (list (c/RtEnvConfig-pool-spin-us (one "ALIEN_ML_POOL_SPIN_US" "999999999999999999999999"))
+                            (c/env-int (one "ALIEN_ML_LT_TUNE_SCRATCH_MB" "999999999999999999999999")
+                                       "ALIEN_ML_LT_TUNE_SCRATCH_MB")
+                            (c/env-int (one "ALIEN_ML_PLAN_CUDA_ARENA_MAX_BYTES" "999999999999999999999999")
+                                       "ALIEN_ML_PLAN_CUDA_ARENA_MAX_BYTES")
+                            (c/env-int (one "ALIEN_ML_DIST_INLINE_BYTES" "999999999999999999999999")
+                                       "ALIEN_ML_DIST_INLINE_BYTES"))
+                    '(1000000 2048 68719476736 1048576) "legacy ceilings saturate a size"))
+         (n (chk-eq n (list (c/env-int (one "ALIEN_ML_VIT_GEMM_SWEEP_MS" "0") "ALIEN_ML_VIT_GEMM_SWEEP_MS")
+                            (c/env-int (one "ALIEN_ML_VIT_GEMM_SWEEP_MS" "9999999999") "ALIEN_ML_VIT_GEMM_SWEEP_MS")
+                            (c/env-int (one "ALIEN_ML_LT_TUNE_SCRATCH_MB" "0") "ALIEN_ML_LT_TUNE_SCRATCH_MB"))
+                    '(1000 3600000 0) "a sweep budget of zero means the default, a scratch of zero means zero")))
+    (chk-eq n (err-text (parse (map "ALIEN_ML_THREADS" " ")))
+            "ERR_INVALID_ARG: invalid ALIEN_ML_THREADS: expected an unsigned decimal, without a sign, spaces or a unit"
+            "whitespace isn't an empty value")))
+
+;; Exact legacy limits and fault names
+
+;; Checks each (name value want) row on its own, so a boundary can't hide behind the rest of its table.
+(def- chk-limits ((n Tally) (rows (list any))) -> Tally !io
+  (if (null rows)
+    n
+    (let ((row (car rows)))
+      (chk-limits (chk-eq n (c/env-int (one (nth 0 row) (nth 1 row)) (nth 0 row)) (nth 2 row)
+                          (cat (nth 0 row) "=" (nth 1 row)))
+                  (cdr rows)))))
+
+;; Checks that each DIST_FAULT spelling parses and comes back exactly as written.
+(def- chk-faults ((n Tally) (values (list str))) -> Tally !io
+  (if (null values)
+    n
+    (chk-faults (chk-eq n (c/env-text (one "ALIEN_ML_DIST_FAULT" (car values)) "ALIEN_ML_DIST_FAULT")
+                        (car values) (cat "ALIEN_ML_DIST_FAULT=" (car values)))
+                (cdr values))))
+
+;; Every boundary of the five knobs whose call site doesn't simply refuse a number it doesn't like. The
+;; two budgets differ on purpose, since 0 means 200 for one and the floor for the other, and a huge spelling
+;; has to land on the same answer as the first value past the edge rather than wrapping. A set cuBLASLt
+;; budget stays explicit even when it's junk, because unset alone lets the caller unlock the 1200 ms sweep.
+(def- test-limits-and-faults ((n0 Tally)) -> Tally !io
+  (let* ((huge (s/repeat "9" 40))
+         (n (chk-limits
+              n0
+              (append
+                '(("ALIEN_ML_LT_TUNE_BUDGET_MS" "0" 200) ("ALIEN_ML_LT_TUNE_BUDGET_MS" "1" 1)
+                  ("ALIEN_ML_LT_TUNE_BUDGET_MS" "200" 200) ("ALIEN_ML_LT_TUNE_BUDGET_MS" "5000" 5000)
+                  ("ALIEN_ML_LT_TUNE_BUDGET_MS" "5001" 200) ("ALIEN_ML_LT_TUNE_BUDGET_MS" "abc" 200)
+                  ("ALIEN_ML_LT_TUNE_BUDGET_MS" "200ms" 200) ("ALIEN_ML_LT_TUNE_BUDGET_MS" "-200" 200)
+                  ("ALIEN_ML_SK_TUNE_BUDGET_MS" "0" 100) ("ALIEN_ML_SK_TUNE_BUDGET_MS" "99" 100)
+                  ("ALIEN_ML_SK_TUNE_BUDGET_MS" "100" 100) ("ALIEN_ML_SK_TUNE_BUDGET_MS" "2000" 2000)
+                  ("ALIEN_ML_SK_TUNE_BUDGET_MS" "60000" 60000) ("ALIEN_ML_SK_TUNE_BUDGET_MS" "60001" 60000)
+                  ("ALIEN_ML_DIST_GRAPH_MARK_STRIDE" "0" 1) ("ALIEN_ML_DIST_GRAPH_MARK_STRIDE" "1" 1)
+                  ("ALIEN_ML_DIST_GRAPH_MARK_STRIDE" "65536" 65536)
+                  ("ALIEN_ML_DIST_GRAPH_MARK_STRIDE" "65537" 1)
+                  ("ALIEN_ML_TBE_PREFETCH" "0" 0) ("ALIEN_ML_TBE_PREFETCH" "1" 1)
+                  ("ALIEN_ML_TBE_PREFETCH" "64" 64) ("ALIEN_ML_TBE_PREFETCH" "65" 64)
+                  ("ALIEN_ML_HSTU_SCRATCH_FLOATS" "0" 16777216)
+                  ("ALIEN_ML_HSTU_SCRATCH_FLOATS" "1" 1)
+                  ("ALIEN_ML_HSTU_SCRATCH_FLOATS" "16777216" 16777216)
+                  ("ALIEN_ML_HSTU_SCRATCH_FLOATS" "1073741824" 1073741824)
+                  ("ALIEN_ML_HSTU_SCRATCH_FLOATS" "1073741825" 1073741824))
+                (list (list "ALIEN_ML_LT_TUNE_BUDGET_MS" huge 200)
+                      (list "ALIEN_ML_SK_TUNE_BUDGET_MS" huge 60000)
+                      (list "ALIEN_ML_DIST_GRAPH_MARK_STRIDE" huge 1)
+                      (list "ALIEN_ML_TBE_PREFETCH" huge 64)
+                      (list "ALIEN_ML_HSTU_SCRATCH_FLOATS" huge 1073741824)))))
+         (n (chk-eq n (list (c/env-int (cfg-of (map)) "ALIEN_ML_LT_TUNE_BUDGET_MS")
+                            (c/env-int (cfg-of (map)) "ALIEN_ML_SK_TUNE_BUDGET_MS")
+                            (c/env-int (cfg-of (map)) "ALIEN_ML_DIST_GRAPH_MARK_STRIDE")
+                            (c/env-int (cfg-of (map)) "ALIEN_ML_TBE_PREFETCH")
+                            (c/env-int (cfg-of (map)) "ALIEN_ML_HSTU_SCRATCH_FLOATS")
+                            (c/env-set? (one "ALIEN_ML_TBE_PREFETCH" "0") "ALIEN_ML_TBE_PREFETCH"))
+                    '(-1 2000 1 -1 16777216 t)
+                    "the five defaults, with the LT budget and prefetch caller-owned until somebody sets them")))
+    (chk-faults n '("none" "uid_drop" "go_skip" "go_late" "go_late:0" "graph_reject" "graph_skip"
+                    "oneshot_nowatch" "oneshot_die" "oneshot_setup" "oneshot_setup_skip"
+                    "boot_transient" "boot_transient:1" "boot_transient:255"))))
+
+;; Hostile values
+
+;; Checks that each (name value) row fails the whole parse and that the message names the variable at fault.
+(def- chk-bad ((n Tally) (rows (list any))) -> Tally !io
+  (if (null rows)
+    n
+    (let* ((name (nth 0 (car rows))) (r (parse (map name (nth 1 (car rows))))))
+      (chk-bad (chk n (and (eq (car r) 'err) (equal (e/rt-err-code r) "ERR_INVALID_ARG")
+                           (s/contains (e/rt-err-msg r) name))
+                    (cat name "=" (format-sexp (nth 1 (car rows))) " gave " (err-text r)))
+               (cdr rows)))))
+
+;; Values the legacy code would have ignored, truncated or wrapped. Each one has to stop the parse instead.
+(def- test-hostile ((n Tally)) -> Tally !io
+  (chk-bad
+    n
+    (append
+      '(("ALIEN_C1D_TILE" "4") ("ALIEN_C1D_TILE" "-1") ("ALIEN_METAL_NO_SIMDGROUP" "2")
+        ("ALIEN_METAL_NO_SIMDGROUP" "yes") ("ALIEN_H100_QUIET" "10")
+        ("ALIEN_ML_DEVICE_ID" "2147483648") ("ALIEN_ML_DEVICE_ID" "99999999999999999999999999")
+        ("ALIEN_ML_DEVICE_ID" "-1") ("ALIEN_ML_DEVICE_ID" "cuda:1") ("ALIEN_ML_DEVICE_ID" "1 ")
+        ("ALIEN_ML_CU_POOL_MAX_MB" "16777217") ("ALIEN_ML_CU_POOL_MAX_MB" "0000000001")
+        ("ALIEN_ML_CU_POOL_MAX_MB" "64MB") ("ALIEN_ML_CUDA_POOL_MAX_MB" "16777217")
+        ("ALIEN_ML_THREADS" "-1") ("ALIEN_ML_THREADS" "+4") ("ALIEN_ML_THREADS" " 4")
+        ("ALIEN_ML_THREADS" "4x") ("ALIEN_ML_THREADS" "4.0") ("ALIEN_ML_THREADS" "0x10")
+        ("ALIEN_ML_POOL_SPIN_US" "-1") ("ALIEN_ML_NCCL_TIMEOUT_MS" "-1")
+        ("ALIEN_ML_NCCL_TIMEOUT_MS" "86400001") ("ALIEN_ML_NCCL_LAUNCH_WAIT_MS" "soon")
+        ("ALIEN_ML_DETERMINISTIC" "true") ("ALIEN_ML_DETERMINISTIC" "2") ("ALIEN_ML_DETERMINISTIC" "01")
+        ("ALIEN_ML_TF32" "yes") ("ALIEN_ML_ALLOW_UNSAFE_PATHS" "11") ("ALIEN_ML_ALLOW_MOCK" "1 ")
+        ("ALIEN_ML_CP_AC" "2") ("ALIEN_ML_PLAN_CGRAPH" "on") ("ALIEN_ML_QD_DISABLE_FAST" "10")
+        ("ALIEN_ML_HSTU_FAST" "3") ("ALIEN_ML_SKINNY_GEMM" "-1") ("ALIEN_ML_FUSED_SILU_GEMM" "02")
+        ("ALIEN_ML_QGEMM_IMPL" "sse") ("ALIEN_ML_QGEMM_IMPL" "AVX2") ("ALIEN_ML_SYM_GEMM" "2")
+        ("ALIEN_ML_DIST_ONESHOT_TRANSPORT" "shm") ("ALIEN_ML_BULK_PIN_ARENA" "pinned")
+        ("ALIEN_ML_LLAMA3_GEMM" "cublas") ("ALIEN_ML_DIST_FAULT" "bogus")
+        ("ALIEN_ML_DIST_FAULT" "graph_skip:256") ("ALIEN_ML_DIST_FAULT" "graph_skip:")
+        ("ALIEN_ML_DIST_FAULT" "none:0") ("ALIEN_ML_DIST_FAULT" "graph_skip:1:2")
+        ("ALIEN_ML_LLAMA3_L3_SPLITS" "1,2,3,4,5,6,7,8,9,10,11") ("ALIEN_ML_LLAMA3_L3_SPLITS" "65")
+        ("ALIEN_ML_LLAMA3_L3_SPLITS" "-2") ("ALIEN_ML_LLAMA3_L3_SPLITS" "1,,2")
+        ("ALIEN_ML_LLAMA3_L3_SPLITS" "1,") ("ALIEN_ML_LLAMA3_L3_SPLITS" "bad")
+        ("ALIEN_ML_LLAMA3_OV_BLOCKS" "0") ("ALIEN_ML_LLAMA3_OV_BLOCKS" "33")
+        ("ALIEN_ML_PLAN_CUDA_ARENA_MAX_BYTES" "0") ("ALIEN_ML_DIST_HOSTRED_THREADS" "16")
+        ("ALIEN_ML_DIST_HOSTRED_BYTES" "2147483649") ("ALIEN_ML_LT_TUNE_MIN_HITS" "0")
+        ("ALIEN_ML_LT_TUNE_MIN_HITS" "+1") ("ALIEN_ML_SHM_DMA_CHUNK_KB" "2049")
+        ("ALIEN_ML_SHM_DMA_ZC_CTAS" "0") ("ALIEN_ML_HSTU_SCRATCH_FLOATS" "-1")
+        ("ALIEN_ML_HSTU_SCRATCH_FLOATS" "16k") ("ALIEN_ML_SK_TUNE_BUDGET_MS" " 2000")
+        ("ALIEN_ML_DIST_GRAPH_MARK_STRIDE" "1.0") ("ALIEN_ML_DIST_FAULT" "go_late:256")
+        ("ALIEN_ML_DIST_FAULT" "boot_transient:") ("ALIEN_ML_DIST_FAULT" "boot_transientx")
+        ("ALIEN_ML_TBE_PREFETCH" "-16") ("ALIEN_ML_CUDA_LIB" " /opt/libcuda.so")
+        ("ALIEN_ML_CUDA_LIB" "/opt/libcuda.so "))
+      (list (list "ALIEN_ML_CUDA_LIB" (cat "/opt/lib" (bytes-byte 0) ".so"))
+            (list "ALIEN_ML_THREADS" (cat (bytes-byte 9) "4"))
+            (list "ALIEN_ML_DETERMINISTIC" (cat "1" (bytes-byte 10)))
+            (list "ALIEN_ML_CUDA_LIB" (cat "/" (s/repeat "a" 4096)))
+            (list "ALIEN_ML_PATH_ROOTS" (s/repeat "/a:" 1400))
+            (list "ALIEN_ML_CU_POOL_MAX_MB" (s/repeat "9" 400))))))
+
+;; Roots and the lexical allowlist
+
+;; The roots one environment grants, which is what the root cases compare.
+(def- roots-of ((m (map str str))) -> (list str)
+  (c/RtEnvConfig-allowed-dirs (cfg-of m)))
+
+;; An unusable TMPDIR or root entry grants nothing, and the list keeps room for the session directory.
+(def- test-roots ((n0 Tally)) -> Tally !io
+  (let* ((n (chk-eq n0 (list (roots-of (map "TMPDIR" "/")) (roots-of (map "TMPDIR" "//."))
+                             (roots-of (map "TMPDIR" "relative/tmp")) (roots-of (map "TMPDIR" "/tmp")))
+                    '(("/tmp") ("/tmp") ("/tmp") ("/tmp")) "TMPDIR=/, //., a relative one and /tmp itself add nothing"))
+         (n (chk-eq n (roots-of (map "ALIEN_ML_PATH_ROOTS" "etc:relative/dir:/:/a/../b::/etc"))
+                    '("/tmp" "/etc") "relative, root and dotdot entries grant nothing"))
+         (n (chk-eq n (roots-of (map "ALIEN_ML_PATH_ROOTS" "/data//x/.:/data/x:/tmp/"))
+                    '("/tmp" "/data/x") "roots are normalized and deduplicated"))
+         (n (chk-eq n (roots-of (map "TMPDIR" "/data/tmp" "ALIEN_ML_PATH_ROOTS" "/data/tmp"))
+                    '("/tmp" "/data/tmp") "TMPDIR and a matching root are one root"))
+         (many (cfg-of (map "ALIEN_ML_PATH_ROOTS"
+                            "/r1:/r2:/r3:/r4:/r5:/r6:/r7:/r8:/r9:/r10:/r11:/r12:/r13:/r14:/r15:/r16:/r17")))
+         (n (chk-eq n (len (c/RtEnvConfig-allowed-dirs many)) 15 "the environment fills at most 15 of 16 roots"))
+         (with-sess (c/env-config-with-session-dir many "/data/sess"))
+         (n (chk-eq n (list (car with-sess) (len (c/RtEnvConfig-allowed-dirs (cdr with-sess)))
+                            (car (c/RtEnvConfig-allowed-dirs (cdr with-sess))))
+                    '(ok 16 "/data/sess") "the session directory still fits, and it comes first")))
+    (chk-eq n (list (err-text (c/env-config-with-session-dir (cfg-of (map)) "/"))
+                    (car (c/env-config-with-session-dir (cfg-of (map)) "relative"))
+                    (car (c/env-config-with-session-dir (cfg-of (map)) "/a/../b")))
+            '("ERR_INVALID_ARG: session dir is not a usable absolute path" err err)
+            "an unusable session directory is refused")))
+
+;; Checks each (path want) lexical row, where want is the approved path or ERR_ACCESS.
+(def- chk-lexical ((n Tally) (cfg c/RtEnvConfig) (rows (list any))) -> Tally !io
+  (if (null rows)
+    n
+    (chk-lexical (chk-eq n (path-text (c/env-check-allowed-path-lexical cfg (nth 0 (car rows))))
+                         (nth 1 (car rows)) (cat "lexical " (format-sexp (nth 0 (car rows)))))
+                 cfg (cdr rows))))
+
+;; Prefix tricks, traversal, malformed paths, session-relative paths and the unsafe opt-in.
+(def- test-lexical ((n0 Tally)) -> Tally !io
+  (let* ((cfg (c/RtEnvConfig-with-allowed-dirs (cfg-of (map)) '("/tmp/ok" "/data/b")))
+         (n (chk-lexical
+              n0 cfg
+              (append
+                '(("/tmp/ok" "/tmp/ok") ("/tmp/ok/f.bin" "/tmp/ok/f.bin")
+                  ("//tmp//ok//./sub/f" "/tmp/ok/sub/f") ("/data/b/x" "/data/b/x")
+                  ("/tmp/ok2/secret" "ERR_ACCESS") ("/tmp/okay" "ERR_ACCESS")
+                  ("/tmp/ok/../secret" "ERR_ACCESS") ("/tmp/ok/sub/../../x" "ERR_ACCESS")
+                  ("/tmp/ok/.." "ERR_ACCESS") ("/tmp/ok/." "ERR_ACCESS") ("/tmp/ok/" "ERR_ACCESS")
+                  ("/etc/passwd" "ERR_ACCESS") ("/" "ERR_ACCESS") ("" "ERR_ACCESS")
+                  ("f.bin" "ERR_ACCESS") ("sub/f" "ERR_ACCESS") ("../f" "ERR_ACCESS")
+                  ("/data/b2/x" "ERR_ACCESS") ("/tmp/ok/a b" "/tmp/ok/a b"))
+                (list (list (cat "/tmp/ok/f" (bytes-byte 0) "/../../etc/passwd") "ERR_ACCESS")
+                      (list (cat "/tmp/ok/" (bytes-byte 10)) "ERR_ACCESS")
+                      (list (cat "/tmp/ok/" (s/repeat "a" 256)) "ERR_ACCESS")
+                      (list (cat "/tmp/ok/" (s/repeat "a" 255)) (cat "/tmp/ok/" (s/repeat "a" 255)))
+                      (list (cat "/tmp/ok" (s/repeat "/a" 2100)) "ERR_ACCESS")))))
+         (n (chk-lexical n (cfg-of (map))
+                         '(("/tmp/anything/f" "/tmp/anything/f") ("/tmpfoo/x" "ERR_ACCESS")
+                           ("/tmp/../etc/passwd" "ERR_ACCESS"))))
+         (roots (cfg-of (map "ALIEN_ML_PATH_ROOTS" "/data/a:/data/b")))
+         (n (chk-lexical n roots
+                         '(("/data/a/f" "/data/a/f") ("/data/b/f" "/data/b/f") ("/data/c/f" "ERR_ACCESS")
+                           ("/data/a2/f" "ERR_ACCESS"))))
+         (sess (e/rt-val (c/env-config-with-session-dir (cfg-of (map)) "/data/sess/")))
+         (n (chk-eq n (c/RtEnvConfig-session-dir sess) "/data/sess" "the session directory is normalized"))
+         (n (chk-lexical n sess
+                         '(("file" "/data/sess/file") ("sub/deep/x.bin" "/data/sess/sub/deep/x.bin")
+                           ("sub//./deep/x" "/data/sess/sub/deep/x") ("../escape" "ERR_ACCESS")
+                           ("sub/../../x" "ERR_ACCESS") ("sub/.." "ERR_ACCESS") ("sub/." "ERR_ACCESS")
+                           ("sub/" "ERR_ACCESS") ("." "ERR_ACCESS") ("/data/sess/file" "/data/sess/file")
+                           ("/data/sess2/file" "ERR_ACCESS"))))
+         (unsafe (one "ALIEN_ML_ALLOW_UNSAFE_PATHS" "1"))
+         (n (chk-lexical n unsafe
+                         '(("/etc/passwd" "/etc/passwd") ("/etc/../etc/passwd" "ERR_ACCESS")
+                           ("relative" "ERR_ACCESS") ("/etc/" "ERR_ACCESS")))))
+    (chk-eq n (list (path-text (c/env-check-allowed-path-lexical cfg (cat "/tmp/ok" (bytes-byte 0))))
+                    (path-text (c/env-check-allowed-path-lexical
+                                 (c/RtEnvConfig-with-allowed-dirs cfg '("" "/" "tmp")) "/etc/passwd")))
+            '("ERR_ACCESS" "ERR_ACCESS")
+            "a trailing NUL and a forged empty or root entry grant nothing")))
+
+;; The filesystem half
+
+;; Runs a command that has to succeed, because a fixture that didn't get built would make the checks after it lie.
+(def- must! ((argv (list str))) -> nil !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) nil (error (cat "cannot run " (format-sexp argv) ": " (at r 1) (at r 2))))))
+
+;; Builds the tree the symlink cases need: an allowed directory, a neighbour, and links in every direction.
+;; Two session-shaped neighbours join them, because the tree itself sits under /tmp and a session there is
+;; where a broader parent root could otherwise cover for an escape.
+(def- build-tree! ((dir str)) -> nil (!fs !exec)
+  (sh/mkdir-p (cat dir "/ok/sub"))
+  (sh/mkdir-p (cat dir "/outside"))
+  (write-file (cat dir "/ok/sub/f") "inside")
+  (write-file (cat dir "/outside/secret") "outside")
+  (must! (list "ln" "-s" (cat dir "/outside") (cat dir "/ok/link")))
+  (must! (list "ln" "-s" (cat dir "/ok/sub") (cat dir "/ok/inner")))
+  (must! (list "ln" "-s" (cat dir "/outside/secret") (cat dir "/ok/flink")))
+  (must! (list "ln" "-s" (cat dir "/outside/gone") (cat dir "/ok/dangling")))
+  (must! (list "ln" "-s" (cat dir "/ok/loop") (cat dir "/ok/loop")))
+  (sh/mkdir-p (cat dir "/sessA"))
+  (sh/mkdir-p (cat dir "/sessB"))
+  (write-file (cat dir "/sessA/own.txt") "mine")
+  (write-file (cat dir "/sessB/secret.txt") "theirs")
+  (must! (list "ln" "-s" (cat dir "/sessB") (cat dir "/sessA/link")))
+  (must! (list "ln" "-s" (cat dir "/sessB/secret.txt") (cat dir "/sessA/leaf")))
+  nil)
+
+;; True when a check approved the path and the canonical answer ends the way the tree says it should. Comparing
+;; the tail keeps the test honest on a host where /tmp is itself a symlink.
+(def- approved? ((r (pair sym any)) (tail str)) -> bool
+  (and (eq (car r) 'ok) (s/ends-with (cdr r) tail)))
+
+;; Symlink escapes, a link that stays home, missing files, a file used as a directory and a loop.
+(def- test-filesystem ((n0 Tally) (dir str)) -> Tally (!io !fs !fs-ro !exec !try)
+  (build-tree! dir)
+  (let* ((ok (cat dir "/ok"))
+         (cfg (c/RtEnvConfig-with-allowed-dirs
+                (e/rt-val (c/env-config-with-session-dir (cfg-of (map)) ok)) (list ok)))
+         (n (chk n0 (approved? (c/env-check-allowed-path cfg (cat ok "/sub/f")) "/ok/sub/f") "a real file inside"))
+         (n (chk n (approved? (c/env-check-allowed-path cfg ok) "/ok") "the root itself"))
+         (n (chk n (approved? (c/env-check-allowed-path cfg (cat ok "/new/deep/file")) "/ok/new/deep/file")
+                 "a file that doesn't exist yet, under directories that don't either"))
+         (n (chk n (approved? (c/env-check-allowed-path cfg (cat ok "/inner/f")) "/ok/sub/f")
+                 "a symlink that stays inside resolves to its target"))
+         (n (chk n (approved? (c/env-check-allowed-path cfg "sub/f") "/ok/sub/f")
+                 "a session-relative path"))
+         (n (chk-eq n (path-text (c/env-check-allowed-path cfg (cat ok "/link/secret"))) "ERR_ACCESS"
+                    "a symlinked directory can't carry a path out"))
+         (n (chk-eq n (path-text (c/env-check-allowed-path cfg (cat ok "/flink"))) "ERR_ACCESS"
+                    "neither can a symlinked leaf"))
+         (n (chk-eq n (path-text (c/env-check-allowed-path cfg (cat ok "/dangling"))) "ERR_ACCESS"
+                    "a dangling link to the outside is still an escape"))
+         (n (chk-eq n (path-text (c/env-check-allowed-path cfg "link/secret")) "ERR_ACCESS"
+                    "a relative path can't ride the link out either"))
+         (n (chk-eq n (path-text (c/env-check-allowed-path cfg (cat ok "/sub/f/child"))) "ERR_ACCESS"
+                    "a regular file isn't a directory on the way through"))
+         (n (chk-eq n (path-text (c/env-check-allowed-path cfg (cat ok "/loop"))) "ERR_ACCESS"
+                    "a symlink loop fails closed"))
+         (n (chk-eq n (path-text (c/env-check-allowed-path cfg (cat dir "/outside/secret"))) "ERR_ACCESS"
+                    "the neighbour is outside, linked or not"))
+         (both (c/RtEnvConfig-with-allowed-dirs cfg (list ok (cat dir "/outside"))))
+         (n (chk-eq n (path-text (c/env-check-allowed-path both (cat ok "/link/secret"))) "ERR_ACCESS"
+                    "a link into a different allowed tree is still refused"))
+         (tmp-sess (e/rt-val (c/env-config-with-session-dir (cfg-of (map)) (cat dir "/sessA"))))
+         (n (chk-eq n (c/RtEnvConfig-allowed-dirs tmp-sess) (list (cat dir "/sessA") "/tmp")
+                    "/tmp really is still an allowed root beside the session"))
+         (n (chk n (approved? (c/env-check-allowed-path tmp-sess "own.txt") "/sessA/own.txt")
+                 "the session's own file still resolves"))
+         (n (chk-eq n (path-text (c/env-check-allowed-path tmp-sess "link/secret.txt")) "ERR_ACCESS"
+                    "a relative symlink into /tmp/sessB fails closed, with no fallback to /tmp"))
+         (n (chk-eq n (path-text (c/env-check-allowed-path tmp-sess (cat dir "/sessA/link/secret.txt")))
+                    "ERR_ACCESS"
+                    "the absolute spelling answers to the longest root, so /tmp can't cover for it either"))
+         (n (chk-eq n (path-text (c/env-check-allowed-path tmp-sess "leaf")) "ERR_ACCESS"
+                    "a leaf link into the other session fails closed the same way"))
+         (n (chk n (approved? (c/env-check-allowed-path tmp-sess (cat dir "/sessB/secret.txt"))
+                              "/sessB/secret.txt")
+                 "naming that file directly is a /tmp path, which is why the governing root has to be picked first"))
+         (unsafe (c/RtEnvConfig-with-allowed-dirs (one "ALIEN_ML_ALLOW_UNSAFE_PATHS" "1") (list ok)))
+         (n (chk n (approved? (c/env-check-allowed-path unsafe (cat dir "/outside/secret")) "/outside/secret")
+                 "the unsafe opt-in drops the root requirement")))
+    (chk-eq n (err-text (c/env-check-allowed-path cfg (cat ok "/link/secret")))
+            "ERR_ACCESS: path is not reachable under its root (missing, inaccessible, or it leaves the root)"
+            "one message for every walk refusal, so it isn't an existence oracle")))
+
+;; Runs every group and returns the exit status: 0 when all checks pass, else 1.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((n (test-hostile (test-limits-and-faults (test-empty-and-clamps (test-closure (test-overrides (test-defaults (cons 0 0))))))))
+         (n (test-lexical (test-roots n)))
+         (n (sh/with-temp-dir-in "/tmp" "p1_env_config" (lambda (dir) (test-filesystem n dir)))))
+    (print (if (fx= (cdr n) 0)
+             (cat "P1_ENV_CONFIG_TEST_PASSED " (str (car n)) " checks, "
+                  (str (len (c/env-var-names))) " env vars")
+             (cat "P1_ENV_CONFIG_TEST_FAILED " (str (cdr n)) " of "
+                  (str (fx+ (car n) (cdr n))) " checks, "
+                  (str (len (c/env-var-names))) " env vars")))
+    (if (fx= (cdr n) 0) 0 1)))

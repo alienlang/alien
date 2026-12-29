@@ -1,0 +1,261 @@
+;;; tests/ml/rt_aln/core/p1_env_manifest_audit_test.aln -- Live audit of the environment registry against the legacy
+;;; runtime sources. A search for a literal getenv("ALIEN_ML_...") isn't enough, because the runtime also passes
+;;; names to wrapper helpers, chooses two of them with a ternary, and keeps several in static name tables that a
+;;; loop hands to getenv. The Metal switch in rt_metal_ops.m doesn't even carry the ALIEN_ML_ prefix.
+;;; This test therefore reads every runtime .c, .h, .m and .cpp file under ext/ml itself. It strips comments and
+;;; character literals, takes every exact ALIEN_* or TMPDIR string literal that remains, and also takes the name in
+;;; every direct getenv call, which is what catches the platform and library variables. Mock libraries and test
+;;; directories stay out, since neither one is runtime code. Nothing here needs a GPU, and the audit of the scanner
+;;; itself runs on a small synthetic source so the wrapper, ternary and table shapes can't regress unnoticed.
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;          --file tests/ml/rt_aln/core/p1_env_manifest_audit_test.aln --link-exe /tmp/p1_env_manifest_audit_test \
+;;;          && /tmp/p1_env_manifest_audit_test
+
+(import core.env_config :as c)
+(import sh :as sh)
+(import str :as s)
+
+;; Checks so far, as (passed . failed).
+(type Tally (pair i64 i64))
+
+;; What a walk of the runtime sources found: file counts by language, and the distinct environment names.
+(struct Scan (files i64) (c-files i64) (h-files i64) (m-files i64) (cpp-files i64) (names (list str)))
+
+;; Counts one check, and prints its label if it failed.
+(def- chk ((n Tally) (ok bool) (label str)) -> Tally !io
+  (if ok
+    (cons (fx+ (car n) 1) (cdr n))
+    (progn (print (cat "[FAIL] " label)) (cons (car n) (fx+ (cdr n) 1)))))
+
+;; Like chk for two values that must be equal, and prints both if they are not.
+(def- chk-eq ((n Tally) (got any) (want any) (label str)) -> Tally !io
+  (chk n (equal got want) (cat label ": got " (format-sexp got) ", want " (format-sexp want))))
+
+;; The byte at i, or -1 outside the string, so lookahead doesn't need a bounds check at every site.
+(def- byte-or ((v str) (i i64)) -> i64
+  (if (and (fx>= i 0) (fx< i (len v))) (byte v i) -1))
+
+;; True for a byte that may appear in an environment name after its first letter, which is also what a C
+;; identifier allows. Lowercase counts, since platform names such as http_proxy aren't shouted.
+(def- name-byte? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
+
+;; True when the rest of v from i is made of environment-name bytes.
+(def- name-tail? ((v str) (i i64)) -> bool
+  (or (fx>= i (len v)) (and (name-byte? (byte v i)) (name-tail? v (fx+ i 1)))))
+
+;; True when v is spelled like an environment name, which an error message or a verb string may also be. The caller
+;; decides whether the context makes that spelling interesting.
+(def- env-name? ((v str)) -> bool
+  (and (fx> (len v) 0) (name-byte? (byte v 0))
+       (not (and (fx>= (byte v 0) 48) (fx<= (byte v 0) 57))) (name-tail? v 1)))
+
+;; The end of the line comment that contains i. A backslash just before the newline keeps the comment going.
+(def- skip-line ((v str) (i i64)) -> i64
+  (cond
+    ((fx>= i (len v)) i)
+    ((and (fx= (byte v i) 10) (not (fx= (byte-or v (fx- i 1)) 92))) (fx+ i 1))
+    (t (skip-line v (fx+ i 1)))))
+
+;; The end of the block comment whose body starts at i, or the end of the file if nobody closed it.
+(def- skip-block ((v str) (i i64)) -> i64
+  (cond
+    ((fx>= i (len v)) i)
+    ((and (fx= (byte v i) 42) (fx= (byte-or v (fx+ i 1)) 47)) (fx+ i 2))
+    (t (skip-block v (fx+ i 1)))))
+
+;; Just past the string or character literal whose body starts at i. An escaped quote doesn't end it.
+(def- skip-quoted ((v str) (i i64) (q i64)) -> i64
+  (cond
+    ((fx>= i (len v)) i)
+    ((fx= (byte v i) 92) (skip-quoted v (fx+ i 2) q))
+    ((fx= (byte v i) q) (fx+ i 1))
+    (t (skip-quoted v (fx+ i 1) q))))
+
+;; The nearest index at or before i that isn't whitespace, or -1.
+(def- prev-code ((v str) (i i64)) -> i64
+  (if (or (fx< i 0) (not (or (fx= (byte v i) 32) (fx= (byte v i) 9) (fx= (byte v i) 10) (fx= (byte v i) 13))))
+    i
+    (prev-code v (fx- i 1))))
+
+;; True when the literal opening at i is the direct argument of getenv, spaces and all. The name before the
+;; parenthesis has to be getenv itself rather than the tail of some longer identifier. Names that reach getenv
+;; through a variable don't need this check, since their literal is already interesting on its own.
+(def- direct-getenv? ((v str) (i i64)) -> bool
+  (let ((p (prev-code v (fx- i 1))))
+    (and (fx= (byte-or v p) 40)
+         (let ((q (prev-code v (fx- p 1))))
+           (and (fx>= q 5) (equal (sub v (fx- q 5) (fx+ q 1)) "getenv")
+                (not (name-byte? (byte-or v (fx- q 6)))))))))
+
+;; True when a literal names the environment: any exact ALIEN_* or TMPDIR literal counts wherever it sits, which is
+;; what covers helpers, ternaries and tables, while another name has to be passed straight to getenv. A literal
+;; that's only a prefix, such as a name built by string concatenation, counts too and then fails the registry check,
+;; because silently accepting a shape the audit can't follow would be exactly the gap this test closes.
+(def- interesting? ((v str) (i i64) (name str)) -> bool
+  (and (env-name? name)
+       (or (s/starts-with name "ALIEN_") (equal name "TMPDIR") (direct-getenv? v i))))
+
+;; The distinct environment names in src, added to names. Comments go first, since rt_cuda_kernels.h discusses a
+;; getenv("LD_HWCAP_MASK") call in prose that the code deliberately doesn't make, and character literals go too, so
+;; a quoted quote can't open a string that was never there. Objective-C @"..." literals aren't C strings that
+;; getenv could take, so the Metal preprocessor macro name in rt_metal_ops.m stays out as well.
+(def- scan-src ((v str) (i i64) (names (list str))) -> (list str)
+  (if (fx>= i (len v))
+    names
+    (let* ((b (byte v i)) (b2 (byte-or v (fx+ i 1))))
+      (cond
+        ((and (fx= b 47) (fx= b2 47)) (scan-src v (skip-line v (fx+ i 2)) names))
+        ((and (fx= b 47) (fx= b2 42)) (scan-src v (skip-block v (fx+ i 2)) names))
+        ((fx= b 34)
+         (let* ((end (skip-quoted v (fx+ i 1) 34))
+                (name (if (fx> end (fx+ i 1)) (sub v (fx+ i 1) (fx- end 1)) "")))
+           (scan-src v end (if (and (not (fx= (byte-or v (fx- i 1)) 64)) (interesting? v i name)
+                                    (null (member name names)))
+                             (cons name names)
+                             names))))
+        ((and (fx= b 39) (not (and (fx>= (byte-or v (fx- i 1)) 48) (fx<= (byte-or v (fx- i 1)) 57)
+                                   (fx>= b2 48) (fx<= b2 57))))
+         (scan-src v (skip-quoted v (fx+ i 1) 39) names))
+        (t (scan-src v (fx+ i 1) names))))))
+
+;; True for a runtime source file name. The mocks are separate test libraries, while every other language counts,
+;; including the one Objective-C and one C++ file that a .c and .h sweep would miss.
+(def- runtime-file? ((name str)) -> bool
+  (and (not (and (s/starts-with name "mock_") (s/ends-with name ".c")))
+       (or (s/ends-with name ".c") (s/ends-with name ".h") (s/ends-with name ".m") (s/ends-with name ".cpp"))))
+
+;; The scan with one file of the given name folded in.
+(def- counted ((sc Scan) (name str) (names (list str))) -> Scan
+  (make-Scan (fx+ (Scan-files sc) 1)
+             (fx+ (Scan-c-files sc) (if (s/ends-with name ".c") 1 0))
+             (fx+ (Scan-h-files sc) (if (s/ends-with name ".h") 1 0))
+             (fx+ (Scan-m-files sc) (if (s/ends-with name ".m") 1 0))
+             (fx+ (Scan-cpp-files sc) (if (s/ends-with name ".cpp") 1 0))
+             names))
+
+;; Scans each entry of dir, descending as it goes. A tests directory isn't runtime code, so the embed CUDA stub
+;; under one doesn't contribute its own stub variables.
+(def- scan-entries ((dir str) (xs (list str)) (sc Scan)) -> Scan !fs-ro
+  (if (null xs)
+    sc
+    (let* ((name (car xs)) (path (cat dir "/" name)))
+      (scan-entries dir (cdr xs)
+                    (cond
+                      ((or (equal name ".") (equal name "..")) sc)
+                      ((sh/dir-p path) (if (equal name "tests") sc (scan-dir path sc)))
+                      ((and (sh/file-p path) (runtime-file? name))
+                       (counted sc name (scan-src (read-file path) 0 (Scan-names sc))))
+                      (t sc))))))
+
+;; Scans every runtime source at or below dir, in sorted order so the result doesn't depend on the filesystem.
+(def- scan-dir ((dir str) (sc Scan)) -> Scan !fs-ro
+  (scan-entries dir (s/sort-strings (sys-readdir dir)) sc))
+
+;; The repository root at or above dir, or "" after depth steps. The runner starts at the root, but a person who
+;; runs the binary by hand from a subdirectory should get the same answer rather than a missing tree.
+(def- find-root ((dir str) (depth i64)) -> str !fs-ro
+  (cond
+    ((sh/file-p (cat dir "/ext/ml/rt_metal_ops.m")) dir)
+    ((or (fx<= depth 0) (equal (sh/dirname dir) dir)) "")
+    (t (find-root (sh/dirname dir) (fx- depth 1)))))
+
+;; The names in xs that aren't in known, in sorted order so a failure reads the same on every host.
+(def- unknown ((xs (list str)) (known (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (s/sort-strings acc)
+    (unknown (cdr xs) known (if (null (member (car xs) known)) (cons (car xs) acc) acc))))
+
+;; Checks that each sentinel name is in names, where the sentinel says which access shape it stands for.
+(def- chk-present ((n Tally) (names (list str)) (rows (list any))) -> Tally !io
+  (if (null rows)
+    n
+    (chk-present (chk n (not (null (member (nth 0 (car rows)) names)))
+                      (cat (nth 0 (car rows)) " (" (nth 1 (car rows)) ") wasn't scanned"))
+                 names (cdr rows))))
+
+;; A synthetic source holding every access shape the runtime uses, plus the prose and macros that mustn't count.
+(def- fixture () -> str
+  (cat "/* getenv(\"LD_HWCAP_MASK\") and \"ALIEN_ML_COMMENTED\" */\n"
+       "// getenv(\"ALIEN_ML_LINE_COMMENT\") \\\n\"ALIEN_ML_SPLICED_COMMENT\"\n"
+       "env_off(\"ALIEN_ML_WRAPPED\"); plan_env_eq(\"ALIEN_ML_PLAN_ARENA\", '0');\n"
+       "getenv(m ? \"ALIEN_ML_TERNARY_A\" : \"ALIEN_ML_TERNARY_B\");\n"
+       "static const char *t[] = {\"ALIEN_ML_TABLE_A\", \"TMPDIR\"}; getenv(t[i]);\n"
+       "getenv(\"ALIEN_METAL_DIRECT\"); getenv ( \"SPACED_DIRECT\" ); getenv(\"XDG_CACHE_HOME\"); getenv(\"http_proxy\");\n"
+       "mygetenv(\"NOT_DIRECT\"); @\"ALIEN_NO_SIMDGROUP_MATRIX\"; char q = '\"';\n"
+       "\"prose about ALIEN_ML_IN_TEXT\"; \"ALIEN_VK_FUTURE\"; \"ALIEN_CUDA_FUTURE\";\n"))
+
+;; The scanner on its own, so a regression in comment stripping or in a name shape fails here with a small input
+;; instead of quietly shrinking what the live walk below can see.
+(def- test-scanner ((n0 Tally)) -> Tally !io
+  (let* ((got (s/sort-strings (scan-src (fixture) 0 nil)))
+         (n (chk-eq n0 got
+                    '("ALIEN_CUDA_FUTURE" "ALIEN_METAL_DIRECT" "ALIEN_ML_PLAN_ARENA" "ALIEN_ML_TABLE_A"
+                      "ALIEN_ML_TERNARY_A" "ALIEN_ML_TERNARY_B" "ALIEN_ML_WRAPPED" "ALIEN_VK_FUTURE"
+                      "SPACED_DIRECT" "TMPDIR" "XDG_CACHE_HOME" "http_proxy")
+                    "wrappers, a ternary, a table, Metal, Vulkan, CUDA and direct names, without the prose"))
+         (n (chk-eq n (scan-src "getenv(\"ALIEN_ML_\" suffix);" 0 nil) '("ALIEN_ML_")
+                    "a name built by concatenation surfaces as its prefix rather than vanishing"))
+         (n (chk-eq n (scan-src "char a = '\\''; \"ALIEN_ML_AFTER_ESCAPE\"" 0 nil) '("ALIEN_ML_AFTER_ESCAPE")
+                    "an escaped quote in a character literal doesn't swallow the next string"))
+         (n (chk-eq n (list (runtime-file? "rt_metal_ops.m") (runtime-file? "ad_cupti_gate.cpp")
+                            (runtime-file? "mock_libcuda.c") (runtime-file? "kernels.aln"))
+                    '(t t nil nil) "Objective-C and C++ count, mocks and Alien sources don't")))
+    (chk-eq n (unknown '("ALIEN_ML_NEW" "TMPDIR") '("TMPDIR") nil) '("ALIEN_ML_NEW")
+            "the registry comparison names what's missing")))
+
+;; The live walk. The registry has to cover everything the sources name, and the sentinels keep the walk honest:
+;; if a directory or a language fell out of the scan, the names that only live there would go with it. The file
+;; count only has to be nonempty, though, because the burn-down is supposed to delete these sources and a floor
+;; set near today's count would break on exactly the change the project wants.
+(def- test-live ((n0 Tally) (root str)) -> Tally (!io !fs-ro)
+  (let* ((sc (scan-dir (cat root "/ext/ml") (make-Scan 0 0 0 0 0 nil)))
+         (names (Scan-names sc))
+         (missing (unknown names (c/env-var-names) nil))
+         (n (chk n0 (fx> (Scan-files sc) 0)
+                 (cat "the walk covered only " (str (Scan-files sc)) " runtime sources")))
+         (n (chk n (and (fx> (Scan-c-files sc) 0) (fx> (Scan-h-files sc) 0)
+                        (fx> (Scan-m-files sc) 0) (fx> (Scan-cpp-files sc) 0))
+                 "the walk covered .c, .h, .m and .cpp sources"))
+         (n (chk n (fx>= (len names) 126)
+                 (cat "the walk found only " (str (len names)) " environment names")))
+         (n (chk-eq n missing nil "0 unregistered active environment variables in ext/ml"))
+         (n (chk-present n names
+                         '(("ALIEN_ML_PLAN_ARENA" "rt_plan_env_eq wrapper")
+                           ("ALIEN_ML_PLAN_CG_BIND" "plan and DLPack wrappers")
+                           ("ALIEN_ML_LLAMA3_FUSE" "rt_llama3_env_off wrapper")
+                           ("ALIEN_ML_HSTU_TC" "rt_hstu_env_mode wrapper")
+                           ("ALIEN_ML_DIST_INLINE_BYTES" "rt_fx_env_u32 wrapper")
+                           ("ALIEN_ML_FA_B128" "ternary getenv")
+                           ("ALIEN_ML_FA_GQA_DECODE" "the other ternary branch")
+                           ("ALIEN_ML_SHM_DMA_CHUNK_KB" "enames table")
+                           ("ALIEN_ML_LLAMA3_OV_BLOCKS" "knobs table")
+                           ("ALIEN_METAL_NO_SIMDGROUP" "rt_metal_ops.m")
+                           ("ALIEN_C1D_TILE" "convolution tile")
+                           ("ALIEN_VD_CONV_NARROW" "video convolution presence")
+                           ("ALIEN_H100_QUIET" "H100 driver")
+                           ("TMPDIR" "path guard") ("XDG_CACHE_HOME" "kernel cache")
+                           ("LD_LIBRARY_PATH" "driver search")
+                           ("CUDA_DEVICE_MAX_CONNECTIONS" "DMA setup")
+                           ("NCCL_SHM_DISABLE" "NCCL configuration")
+                           ("NCCL_CONF_FILE" "NCCL configuration file")))))
+    (chk-eq n (list (member "LD_HWCAP_MASK" names) (member "ALIEN_NO_SIMDGROUP_MATRIX" names)
+                    (member "ALIEN_ML_MOCK_CUDA_LOG" names))
+            '(nil nil nil) "a name in prose, a Metal macro and a mock variable don't count as runtime names")))
+
+;; Runs the scanner checks and then the live walk: 0 when every check passes, else 1.
+(def main () -> i64 (!io !fs-ro)
+  (let* ((cwd (or (sh/cwd) "."))
+         (root (find-root cwd 12))
+         (n (test-scanner (cons 0 0)))
+         (n (if (equal root "")
+              (chk n nil "couldn't find ext/ml/rt_metal_ops.m at or above the working directory")
+              (test-live n root))))
+    (print (if (fx= (cdr n) 0)
+             (cat "P1_ENV_MANIFEST_AUDIT_TEST_PASSED " (str (car n)) " checks, "
+                  (str (len (c/env-var-names))) " env vars")
+             (cat "P1_ENV_MANIFEST_AUDIT_TEST_FAILED " (str (cdr n)) " of "
+                  (str (fx+ (car n) (cdr n))) " checks, "
+                  (str (len (c/env-var-names))) " env vars")))
+    (if (fx= (cdr n) 0) 0 1)))

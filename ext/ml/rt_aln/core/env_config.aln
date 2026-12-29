@@ -1,0 +1,505 @@
+;;; ext/ml/rt_aln/core/env_config.aln -- Environment configuration and the file-path allowlist of the pure Alien ML runtime.
+;;;
+;;; The registry below holds every environment variable that the legacy runtime reads, including the ones it
+;;; reaches through a helper, a ternary or a name table rather than a literal getenv call. That is 126 names: 116
+;;; ALIEN_ML_* variables, the Metal simdgroup switch, three older ALIEN_* kernel and driver switches, TMPDIR, and
+;;; five platform or library variables. There are no ALIEN_VK_* or ALIEN_CUDA_* variables in the runtime. A live
+;;; audit test rescans every non-mock .c, .h, .m and .cpp source under ext/ml, so a new name can't quietly stay
+;;; outside this list. The mock CUDA, cuBLAS and NCCL libraries keep their own ALIEN_ML_MOCK_* variables, because
+;;; they are separate test libraries rather than part of the runtime, and this module still owns the switches that
+;;; decide whether a mock may load.
+;;;
+;;; A few names that people naturally guess at do not exist in the C runtime, so this module doesn't invent them.
+;;; The allowlist is ALIEN_ML_PATH_ROOTS rather than ALIEN_ML_ALLOWED_DIRS, determinism is ALIEN_ML_DETERMINISTIC,
+;;; and there is no graph-cache or tensor-count variable at all: RT_MAX_CGRAPHS (258) and the handle slot count are
+;;; fixed at compile time, and the modules that own those tables already carry the constants.
+;;;
+;;; Parsing is stricter than the legacy code on purpose. The C runtime mostly ignores a value it can't read and
+;;; carries on with a default, which means a typo in a memory cap or a timeout silently does nothing. Here a
+;;; malformed value fails the whole parse with ERR_INVALID_ARG, and the message names the variable without echoing
+;;; the hostile value back into a log. A few pieces of legacy leniency survive because callers rely on them. An empty
+;;; value counts as unset, except where mere presence is itself the signal, and variables that belong to the
+;;; platform or to another library keep their raw value, since a long LD_LIBRARY_PATH isn't ours to refuse. A
+;;; handful of sizes also keep their legacy numeric rule once the spelling is a clean unsigned decimal: some
+;;; saturate at a ceiling, a tuning budget clamps between two bounds, and a value outside a narrow window falls
+;;; back to that knob's default. A huge ALIEN_ML_THREADS therefore still means "as many threads as you have"
+;;; and never wraps around to one.
+;;;
+;;; An unset knob reports -1 when its real default depends on the device, the shape or the group that reads it.
+;;; ALIEN_ML_FA4_CG2 is the clearest case, since unset means "let the heuristic decide" while 0 and 1 both override
+;;; it. Inventing a 0 or a 1 here would quietly change kernel dispatch, so the distinction has to survive, and
+;;; env-set? is there for callers where being set at all matters as much as the value. The cuBLASLt tuning budget
+;;; is -1 unset for the same reason: the caller then picks 200 ms plain or 1200 ms for a sweep. It's also the one
+;;; malformed-value exception, because being set at all suppresses that sweep in C, so a set value outside 1..5000,
+;;; "abc" included, lands on the legacy 200 instead of failing the parse or looking unset.
+;;;
+;;; The allowlist mirrors rt_path_guard.h: relative paths resolve under the session directory, and absolute paths
+;;; must stay inside the session directory, /tmp, a usable TMPDIR, or an ALIEN_ML_PATH_ROOTS entry. Exactly one
+;;; root governs each checked path, though. A relative path answers to the session directory alone, while an
+;;; absolute path answers to its longest matching allowed root, with no fallback to a broader parent such as
+;;; /tmp when a symlink carries it out of a session that happens to live there. It isn't a full
+;;; replacement for that guard, though. Reserved session files, kernel caches, dot-files and atomic write staging
+;;; belong to the file verbs that know whether they're reading or writing, and a check made from path strings can
+;;; go stale if another process swaps a component before the caller opens anything. Callers still need a
+;;; no-follow open; what this module gives them is a canonical path that was inside a root when it was checked.
+;;; ERR_ACCESS is a new internal code, since the legacy daemon collapsed these refusals to ERR_INVALID_ARG and
+;;; ERR_IO, so a wire layer that needs byte-for-byte parity will have to map it back.
+
+(module core.env_config
+  (export RtEnvConfig make-RtEnvConfig RtEnvConfig-p RtEnvConfig-device-id RtEnvConfig-deterministic
+          RtEnvConfig-tf32 RtEnvConfig-threads RtEnvConfig-pool-spin-us RtEnvConfig-cu-pool-cap-bytes
+          RtEnvConfig-nccl-timeout-ms RtEnvConfig-nccl-launch-wait-ms RtEnvConfig-allow-mock
+          RtEnvConfig-allow-unsafe-paths RtEnvConfig-allowed-dirs RtEnvConfig-session-dir RtEnvConfig-tmpdir
+          RtEnvConfig-ints RtEnvConfig-texts RtEnvConfig-with-allowed-dirs
+          ERR-ACCESS env-var-names env-config-parse env-int env-text env-set?
+          env-config-with-session-dir env-check-allowed-path-lexical env-check-allowed-path)
+  (import core.error :as e)
+  (import fs_safe :as fs)
+  (import str :as s)
+
+  ;; One runtime session's environment. The fields are the values the core modules read directly, while ints and
+  ;; texts keep the validated explicit setting for every other registered name, keyed by its full environment name.
+  (struct RtEnvConfig
+    (device-id i64) (deterministic bool) (tf32 bool) (threads i64) (pool-spin-us i64) (cu-pool-cap-bytes i64)
+    (nccl-timeout-ms i64) (nccl-launch-wait-ms i64) (allow-mock bool) (allow-unsafe-paths bool)
+    (allowed-dirs (list str)) (session-dir str) (tmpdir str) (ints (map str i64)) (texts (map str str)))
+
+  ;; How one registered variable is validated. A dflt of -1 means the call site owns the default, and choices is
+  ;; only filled in for a variable that accepts a fixed set of words.
+  (struct EnvSpec
+    (name str) (kind sym) (lo i64) (hi i64) (dflt i64) (choices (list str)) (dflt-text str))
+
+  ;; A path isn't inside an allowed root, or it couldn't be shown to be. The wire layer maps this for parity.
+  (def ERR-ACCESS () -> str "ERR_ACCESS")
+
+  ;; Registry
+
+  ;; An exact "0" or "1" switch with the given default, where -1 keeps a device or shape heuristic in charge.
+  (def- flag ((n str) (d i64)) -> EnvSpec
+    (make-EnvSpec (cat "ALIEN_ML_" n) 'flag 0 1 d nil ""))
+
+  ;; An exact 0, 1 or 2 mode that defaults to 1, which is how the fast-path kernels spell off, auto and forced.
+  (def- mode ((n str)) -> EnvSpec
+    (make-EnvSpec (cat "ALIEN_ML_" n) 'mode 0 2 1 nil ""))
+
+  ;; An unsigned decimal that must land inside lo..hi, so an overflowing or out-of-range value fails the parse.
+  (def- num ((n str) (lo i64) (hi i64) (d i64)) -> EnvSpec
+    (make-EnvSpec (cat "ALIEN_ML_" n) 'num lo hi d nil ""))
+
+  ;; An unsigned decimal that saturates at hi, matching a legacy cap, but still refuses anything below lo.
+  (def- cap ((n str) (lo i64) (hi i64) (d i64)) -> EnvSpec
+    (make-EnvSpec (cat "ALIEN_ML_" n) 'cap lo hi d nil ""))
+
+  ;; An unsigned decimal that saturates at hi and falls back to d below lo, as the thread count and sweep budget do.
+  (def- clamp ((n str) (lo i64) (hi i64) (d i64)) -> EnvSpec
+    (make-EnvSpec (cat "ALIEN_ML_" n) 'clamp lo hi d nil ""))
+
+  ;; An unsigned decimal clamped between lo and hi, so a value below lo becomes lo rather than the default.
+  (def- between ((n str) (lo i64) (hi i64) (d i64)) -> EnvSpec
+    (make-EnvSpec (cat "ALIEN_ML_" n) 'between lo hi d nil ""))
+
+  ;; An unsigned decimal kept only inside lo..hi. Outside that window the fallback applies, which isn't the
+  ;; unset default for the cuBLASLt tuning budget: unset stays -1, while a set value outside 1..5000 means 200.
+  (def- window ((n str) (lo i64) (hi i64) (d i64)) -> EnvSpec
+    (make-EnvSpec (cat "ALIEN_ML_" n) 'window lo hi d nil ""))
+
+  ;; One word from a fixed set, compared exactly so that a near miss can't quietly select a different kernel.
+  (def- choice ((n str) (cs (list str)) (d str)) -> EnvSpec
+    (make-EnvSpec (cat "ALIEN_ML_" n) 'choice 0 0 -1 cs d))
+
+  ;; A variable with its own grammar: a library path, a fault spec, a split list, path roots, or bare presence.
+  (def- text ((n str) (kind sym)) -> EnvSpec
+    (make-EnvSpec (cat "ALIEN_ML_" n) kind 0 0 -1 nil (if (eq kind 'fault) "none" "")))
+
+  ;; An exact "0" or "1" switch whose name doesn't carry the ALIEN_ML_ prefix, as the Metal switch doesn't.
+  (def- flag-name ((n str) (d i64)) -> EnvSpec
+    (make-EnvSpec n 'flag 0 1 d nil ""))
+
+  ;; One digit in 0..hi under a full name, for a forced choice such as the convolution tile.
+  (def- pick-name ((n str) (hi i64) (d i64)) -> EnvSpec
+    (make-EnvSpec n 'mode 0 hi d nil ""))
+
+  ;; A full-name variable with its own grammar, including bare presence and raw platform or library values.
+  (def- text-name ((n str) (kind sym)) -> EnvSpec
+    (make-EnvSpec n kind 0 0 -1 nil ""))
+
+  ;; Every variable the legacy runtime reads, in name order. Bounds and defaults come from the call sites, so a
+  ;; ceiling like the 2 GiB cuBLASLt tuning scratch or the 16 TiB pool cap is the legacy one.
+  (def- specs () -> (list EnvSpec)
+    (list
+    (pick-name "ALIEN_C1D_TILE" 3 -1) (flag-name "ALIEN_H100_QUIET" 0)
+    (flag-name "ALIEN_METAL_NO_SIMDGROUP" 0) (flag "ALLOW_MOCK" 0) (flag "ALLOW_UNSAFE_PATHS" 0) (flag "BULK_DIRECT_CG" 1)
+    (choice "BULK_PIN_ARENA" '("0" "1" "pageable") "1") (flag "BULK_PREALLOC" 1) (flag "COLRED" 1)
+    (flag "CP_AC" -1) (text "CUBLAS_LIB" 'lib) (text "CUBLASLT_LIB" 'lib) (flag "CUDA_CAST" 1)
+    (text "CUDA_LIB" 'lib) (num "CUDA_POOL_MAX_MB" 0 16777216 -1) (num "CUDA_POOL_MIN_FREE_MB" 0 16777216 -1)
+    (num "CU_POOL_MAX_MB" 0 16777216 0) (flag "DETERMINISTIC" 0) (num "DEVICE_ID" 0 2147483647 -1)
+    (flag "DISABLE_HSOC_FA3" 0) (flag "DISABLE_HSOC_GG" 0) (flag "DISABLE_HSOC_RMSNORM" 0)
+    (flag "DISABLE_SM90A_F16_ACC" 0) (cap "DIST_ASYNC_AUDIT" 0 1048576 16) (flag "DIST_FAST_EXCHANGE" 1)
+    (text "DIST_FAULT" 'fault) (flag "DIST_GRAPH" 0) (flag "DIST_GRAPH_DRAIN_ASYNC" 1)
+    (window "DIST_GRAPH_MARK_STRIDE" 1 65536 1) (num "DIST_HOSTRED_BYTES" 0 2147483648 0)
+    (flag "DIST_HOSTRED_FORCE" 0) (num "DIST_HOSTRED_THREADS" 0 15 -1)
+    (cap "DIST_INLINE_BYTES" 0 1048576 32768) (flag "DIST_MULTIMEM" 1) (flag "DIST_ONESHOT_BATCH_WAIT" 1)
+    (cap "DIST_ONESHOT_BYTES" 0 1048576 65536) (flag "DIST_ONESHOT_MARKS" 0)
+    (choice "DIST_ONESHOT_TRANSPORT" '("auto" "host" "p2p" "multimem") "auto") (flag "DIST_REJECT_TOGETHER" 1)
+    (cap "DIST_TRUSTED_BYTES" 0 1073741824 0) (cap "DIST_TWOSHOT_BYTES" 0 1048577 0)
+    (flag "ENABLE_SM90A_WGMMA" 1) (flag "EP8_FORCE_REMAT" 0) (flag "FA4_B256" 1) (flag "FA4_BWD" 1)
+    (flag "FA4_CG2" -1) (flag "FA4_SM100" 1) (flag "FA_B128" -1) (flag "FA_GQA_DECODE" -1)
+    (flag "FLASH_BWD_V2" -1) (flag "FORCE_GQA8_TC" 0) (flag "FP8_FAST_ACCUM" 0) (flag "FP8_LT" -1)
+    (flag "FP8_LT_AUTOTUNE" -1) (flag "FP8_LT_FORCE_FALLBACK" 0) (flag "FP8_NATIVE" 0) (mode "FUSED_SILU_GEMM")
+    (text "GEMM_EPI_NO_LT" 'present) (flag "GEMM_FP32_REDUCTION" 0) (mode "HSTU_FAST")
+    (clamp "HSTU_SCRATCH_FLOATS" 1 1073741824 16777216) (mode "HSTU_TC") (flag "LLAMA3_ALLOW_PRESEED" 0)
+    (flag "LLAMA3_BATCH_INVARIANT" 0) (flag "LLAMA3_CONTROL" 1) (flag "LLAMA3_FAST_NORM" 1)
+    (flag "LLAMA3_FOLD_NORM" 1) (flag "LLAMA3_FUSE" 1) (choice "LLAMA3_GEMM" '("auto" "l3" "w4t") "auto")
+    (text "LLAMA3_L3_SPLITS" 'splits) (cap "LLAMA3_ONESHOT_BYTES" 0 1048576 -1) (num "LLAMA3_OV_BLOCKS" 1 32 4)
+    (flag "LLAMA3_OV_PRIO" 1) (flag "LLAMA3_STEP_GRAPH" 1) (flag "LT_BF16_SWEEP" -1) (flag "LT_COLD_BUCKETS" 1)
+    (flag "LT_NO_STALL_CACHE" 0) (window "LT_TUNE_BUDGET_MS" 1 5000 -1) (num "LT_TUNE_MIN_HITS" 1 1000000 2)
+    (cap "LT_TUNE_SCRATCH_MB" 0 2048 128) (flag "MULTI_PACK_KERNEL" 1)
+    (num "NCCL_LAUNCH_WAIT_MS" 0 86400000 60000) (text "NCCL_LIB" 'lib) (num "NCCL_TIMEOUT_MS" 0 86400000 -1)
+    (flag "NO_CUBLAS" 0) (flag "NO_CUBLASLT_GEMM" 0) (flag "NVFP4_FAST_GEMV" 1) (flag "P2P_SHM_W2" -1)
+    (text "PATH_ROOTS" 'roots) (flag "PLAN_ARENA" 1) (flag "PLAN_CG_BATCH_COPY" 1) (flag "PLAN_CG_BIND" 1)
+    (flag "PLAN_CG_PATCH" 0) (flag "PLAN_CG_PATCH_RELEASE" 1) (flag "PLAN_CGRAPH" -1)
+    (flag "PLAN_CUDA_ARENA" 1) (cap "PLAN_CUDA_ARENA_MAX_BYTES" 1 68719476736 68719476736)
+    (flag "PLAN_LT_GEMM_NO_LT" 0) (cap "POOL_SPIN_US" 0 1000000 220) (flag "QD_DISABLE_FAST" 0)
+    (choice "QGEMM_IMPL" '("auto" "scalar" "avx2" "avx512") "auto") (flag "SHM_DMA_CAP" -1)
+    (num "SHM_DMA_CHUNK_KB" 1 2048 -1) (flag "SHM_DMA_FORCE" 0) (num "SHM_DMA_MIN_BYTES" 0 17592186044416 -1)
+    (num "SHM_DMA_ZC_CTAS" 1 32 32) (mode "SKINNY_GEMM") (flag "SK_PREFER_F32_INPLACE" -1)
+    (between "SK_TUNE_BUDGET_MS" 100 60000 2000) (flag "STATIC_WEIGHTS" 0)
+    (choice "SYM_GEMM" '("0" "1" "auto") "0") (mode "TBE_FAST") (cap "TBE_PREFETCH" 0 64 -1)
+    (flag "TF32" 0) (clamp "THREADS" 1 16 8) (mode "TOPK_FAST") (flag "VIT_FORCE_SPLITK_TEST" 0)
+    (flag "VIT_GEMM_SWEEP" 1) (clamp "VIT_GEMM_SWEEP_MS" 1 3600000 1000)
+    (text-name "ALIEN_VD_CONV_NARROW" 'present) (text-name "CUDA_DEVICE_MAX_CONNECTIONS" 'external)
+    (text-name "LD_LIBRARY_PATH" 'external) (text-name "NCCL_CONF_FILE" 'external)
+    (text-name "NCCL_SHM_DISABLE" 'external) (text-name "TMPDIR" 'external)
+    (text-name "XDG_CACHE_HOME" 'external)
+      ))
+
+  ;; The full name of every registered variable, which is what a caller passes to env-int, env-text and env-set?.
+  (def env-var-names () -> (list str)
+    (spec-names (specs) nil))
+
+  ;; Collects the names of specs in order.
+  (def- spec-names ((xs (list EnvSpec)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (spec-names (cdr xs) (cons (EnvSpec-name (car xs)) acc))))
+
+  ;; The spec for name, or nil when the name isn't registered, so a typo doesn't look like an unset knob.
+  (def- find-spec ((xs (list EnvSpec)) (name str)) -> (? EnvSpec)
+    (cond ((null xs) nil) ((equal (EnvSpec-name (car xs)) name) (car xs)) (t (find-spec (cdr xs) name))))
+
+  ;; Values
+
+  ;; The refusal for a bad value. It names the variable and the rule, but it doesn't echo the value itself.
+  (def- bad ((spec EnvSpec) (why str)) -> (pair sym any)
+    (e/rt-err (e/ERR-INVALID-ARG) (cat "invalid " (EnvSpec-name spec) ": " why)))
+
+  ;; True when s holds a control byte, an embedded NUL included, since no registered grammar has a use for one.
+  (def- control? ((v str) (i i64)) -> bool
+    (if (fx>= i (len v))
+      nil
+      (let ((b (byte v i)))
+        (or (fx< b 32) (fx= b 127) (control? v (fx+ i 1))))))
+
+  ;; Folds the digits of v into acc, stopping at limit so that a thousand-digit value can't overflow anything.
+  ;; It still reads every byte, because a letter hiding behind a huge number has to be caught.
+  (def- digits ((v str) (i i64) (acc i64) (limit i64)) -> i64
+    (if (fx>= i (len v))
+      acc
+      (let ((d (fx- (byte v i) 48)))
+        (if (or (fx< d 0) (fx> d 9))
+          -1
+          (let ((n (fx+ (fx* acc 10) d)))
+            (digits v (fx+ i 1) (if (fx> n limit) limit n) limit))))))
+
+  ;; The unsigned decimal in v, saturated at limit, or -1 when v isn't one. Signs, spaces and units all fail here.
+  (def- unsigned ((v str) (limit i64)) -> i64
+    (if (fx= (len v) 0) -1 (digits v 0 0 limit)))
+
+  ;; Validates a numeric setting. A switch and a mode have to be spelled exactly, while a size follows the rule
+  ;; its legacy call site used: refuse, saturate, clamp between bounds, or fall back. A malformed spelling fails
+  ;; the parse, with one exception: a set cuBLASLt tuning budget must stay explicit, so junk there means 200.
+  (def- parse-number ((spec EnvSpec) (v str)) -> (pair sym any)
+    (let* ((kind (EnvSpec-kind spec))
+           (exact (or (eq kind 'flag) (eq kind 'mode)))
+           (n (unsigned v (fx+ (EnvSpec-hi spec) 1)))
+           (lt-budget (equal (EnvSpec-name spec) "ALIEN_ML_LT_TUNE_BUDGET_MS"))
+           (fallback (if lt-budget 200 (EnvSpec-dflt spec))))
+      (cond
+        ((and exact (fx> (len v) 1))
+         (bad spec (if (eq kind 'flag) "expected 0 or 1" (cat "expected one digit in 0.." (str (EnvSpec-hi spec))))))
+        ((and (equal (EnvSpec-name spec) "ALIEN_ML_CU_POOL_MAX_MB") (fx> (len v) 9))
+         (bad spec "expected at most 9 digits of MiB"))
+        ((and lt-budget (fx< n 0)) (e/rt-ok 200))
+        ((fx< n 0) (bad spec "expected an unsigned decimal, without a sign, spaces or a unit"))
+        ((eq kind 'clamp)
+         (e/rt-ok (cond ((fx< n (EnvSpec-lo spec)) (EnvSpec-dflt spec)) ((fx> n (EnvSpec-hi spec)) (EnvSpec-hi spec)) (t n))))
+        ((eq kind 'between)
+         (e/rt-ok (cond ((fx< n (EnvSpec-lo spec)) (EnvSpec-lo spec)) ((fx> n (EnvSpec-hi spec)) (EnvSpec-hi spec)) (t n))))
+        ((eq kind 'window)
+         (e/rt-ok (if (or (fx< n (EnvSpec-lo spec)) (fx> n (EnvSpec-hi spec))) fallback n)))
+        ((fx< n (EnvSpec-lo spec)) (bad spec (cat "expected at least " (str (EnvSpec-lo spec)))))
+        ((and (eq kind 'cap) (fx> n (EnvSpec-hi spec))) (e/rt-ok (EnvSpec-hi spec)))
+        ((fx> n (EnvSpec-hi spec)) (bad spec (cat "expected at most " (str (EnvSpec-hi spec)))))
+        (t (e/rt-ok n)))))
+
+  ;; The fault kinds the distributed runtime can inject, spelled the way DIST_FAULT spells them.
+  (def- fault-kinds () -> (list str)
+    '("uid_drop" "go_skip" "go_late" "graph_reject" "graph_skip" "oneshot_nowatch" "oneshot_die"
+      "oneshot_setup" "oneshot_setup_skip" "boot_transient"))
+
+  ;; Validates "none" or a fault kind with an optional :rank, where the rank has to name a possible rank.
+  (def- parse-fault ((spec EnvSpec) (v str)) -> (pair sym any)
+    (let* ((parts (s/split-char v 58))
+           (rank (if (fx= (len parts) 2) (unsigned (nth 1 parts) 256) 0)))
+      (if (or (equal v "none")
+              (and (fx<= (len parts) 2) (not (null (member (car parts) (fault-kinds))))
+                   (fx>= rank 0) (fx<= rank 255)))
+        (e/rt-ok v)
+        (bad spec "expected none or a fault kind with an optional :rank in 0..255"))))
+
+  ;; True when every split entry is -1 or a count in 0..64, which is what the Llama-3 plan accepts.
+  (def- splits-ok? ((xs (list str))) -> bool
+    (if (null xs)
+      t
+      (let ((n (unsigned (car xs) 65)))
+        (and (or (equal (car xs) "-1") (and (fx>= n 0) (fx<= n 64))) (splits-ok? (cdr xs))))))
+
+  ;; Validates a setting with its own grammar. Path roots aren't judged entry by entry here, because the legacy
+  ;; guard drops an unusable root rather than refusing to start, and dropping it is the fail-closed half.
+  (def- parse-text ((spec EnvSpec) (v str)) -> (pair sym any)
+    (let ((kind (EnvSpec-kind spec)))
+      (cond
+        ((eq kind 'choice)
+         (if (null (member v (EnvSpec-choices spec)))
+           (bad spec (cat "expected one of " (string-join (EnvSpec-choices spec) ", ")))
+           (e/rt-ok v)))
+        ((eq kind 'fault) (parse-fault spec v))
+        ((eq kind 'splits)
+         (let ((parts (s/split-char v 44)))
+           (if (and (fx<= (len parts) 10) (splits-ok? parts))
+             (e/rt-ok v)
+             (bad spec "expected up to 10 comma-separated integers in -1..64"))))
+        ((eq kind 'lib)
+         (if (or (fx= (byte v 0) 32) (fx= (byte v (fx- (len v) 1)) 32))
+           (bad spec "expected a library path without surrounding spaces")
+           (e/rt-ok v)))
+        (t (e/rt-ok v)))))
+
+  ;; True for a kind that lands in the integer map rather than the text one.
+  (def- numeric? ((kind sym)) -> bool
+    (not (null (member kind '(flag mode num cap clamp between window)))))
+
+  ;; Reads each registered name through lookup and validates what comes back, stopping at the first bad value.
+  ;; The result holds the explicit settings only, so an unset knob stays distinguishable from a set one.
+  (def- (parse-specs !e)
+       ((lookup (fn (str) (? str) !e)) (xs (list EnvSpec)) (ints (map str i64)) (texts (map str str)))
+       -> (pair sym any) !e
+    (if (null xs)
+      (e/rt-ok (cons ints texts))
+      (let* ((spec (car xs))
+             (name (EnvSpec-name spec))
+             (raw (lookup name)))
+        (cond
+          ((null raw) (parse-specs lookup (cdr xs) ints texts))
+          ((and (equal raw "") (not (eq (EnvSpec-kind spec) 'present))) (parse-specs lookup (cdr xs) ints texts))
+          ((eq (EnvSpec-kind spec) 'external) (parse-specs lookup (cdr xs) ints (put texts name raw)))
+          ((fx> (len raw) 4095) (bad spec "value is longer than 4095 bytes"))
+          ((control? raw 0) (bad spec "value holds a control byte"))
+          ((numeric? (EnvSpec-kind spec))
+           (let ((r (parse-number spec raw)))
+             (if (e/rt-ok? r) (parse-specs lookup (cdr xs) (put ints name (cdr r)) texts) r)))
+          (t (let ((r (parse-text spec raw)))
+               (if (e/rt-ok? r) (parse-specs lookup (cdr xs) ints (put texts name (cdr r))) r)))))))
+
+  ;; Paths, lexically
+
+  ;; The components of a path, with empty and "." pieces dropped, or nil when a piece is "..", overlong, or a "."
+  ;; leaf in a path that has to name a file. Nil also covers a path with no components left, such as "/" or "//.".
+  (def- components ((xs (list str)) (strict bool) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((p (car xs)))
+        (cond
+          ((equal p "") (components (cdr xs) strict acc))
+          ((equal p ".") (if (and strict (null (cdr xs))) nil (components (cdr xs) strict acc)))
+          ((or (equal p "..") (fx> (len p) 255)) nil)
+          (t (components (cdr xs) strict (cons p acc)))))))
+
+  ;; Joins components back into an absolute path, or "" when there are none to join.
+  (def- join-path ((xs (list str))) -> str
+    (if (null xs) "" (cat "/" (string-join xs "/"))))
+
+  ;; The normalized form of an absolute path, or "" when it isn't usable. A strict path may not end in a slash,
+  ;; which is how the legacy guard tells a file path from a directory, while a root may.
+  (def- normalize-abs ((p str) (strict bool)) -> str
+    (if (or (fx= (len p) 0) (fx> (len p) 4095) (control? p 0) (not (fx= (byte p 0) 47))
+            (and strict (fx= (byte p (fx- (len p) 1)) 47)))
+      ""
+      (join-path (components (s/split-char p 47) strict nil))))
+
+  ;; The normalized form of a session-relative path, written with a leading slash so that it joins cleanly, or "".
+  (def- normalize-rel ((p str)) -> str
+    (if (or (fx= (len p) 0) (fx> (len p) 4095) (control? p 0) (fx= (byte p 0) 47)
+            (fx= (byte p (fx- (len p) 1)) 47))
+      ""
+      (join-path (components (s/split-char p 47) t nil))))
+
+  ;; Adds a usable root unless it's already there or the list is full. The legacy guard matches at most 16 roots.
+  (def- add-root ((roots (list str)) (root str) (room i64)) -> (list str)
+    (if (or (equal root "") (not (null (member root roots))) (fx>= (len roots) room))
+      roots
+      (append roots (list root))))
+
+  ;; Adds each colon-separated ALIEN_ML_PATH_ROOTS entry that names a usable absolute root, and drops the rest.
+  ;; A relative entry, "/" itself and an entry with ".." in it therefore grant nothing, exactly as in the guard.
+  (def- add-extras ((roots (list str)) (xs (list str))) -> (list str)
+    (if (null xs) roots (add-extras (add-root roots (normalize-abs (car xs) nil) 15) (cdr xs))))
+
+  ;; The roots an environment grants. One slot stays free, because the session directory has to fit later and the
+  ;; legacy guard counts it among its 16.
+  (def- allowed-of ((tmpdir str) (extra str)) -> (list str)
+    (add-extras (add-root (add-root nil "/tmp" 15) tmpdir 15)
+                (if (equal extra "") nil (s/split-char extra 58))))
+
+  ;; True when path is root itself or sits under it at a component boundary, so /tmp/ok2 isn't inside /tmp/ok.
+  (def- under? ((path str) (root str)) -> bool
+    (and (not (equal root "")) (or (equal path root) (s/starts-with path (cat root "/")))))
+
+  ;; True when some root contains path lexically.
+  (def- under-any? ((path str) (roots (list str))) -> bool
+    (and (not (null roots)) (or (under? path (car roots)) (under-any? path (cdr roots)))))
+
+  ;; The absolute path a caller named, resolving a relative one under the session directory, or "" when the path
+  ;; is malformed or relative with no session to resolve against. Nothing here depends on the working directory.
+  (def- lexical-path ((cfg RtEnvConfig) (p str)) -> str
+    (if (and (fx> (len p) 0) (fx= (byte p 0) 47))
+      (normalize-abs p t)
+      (let ((rel (normalize-rel p)))
+        (if (or (equal rel "") (equal (RtEnvConfig-session-dir cfg) ""))
+          ""
+          (cat (RtEnvConfig-session-dir cfg) rel)))))
+
+  ;; The refusal for a path the allowlist won't take. One message covers every reason of its kind, so a caller
+  ;; can't use the difference to learn what exists outside its roots.
+  (def- access-err ((walk bool)) -> (pair sym any)
+    (cons 'err
+          (e/make-RtErr (ERR-ACCESS)
+                        (if walk
+                          "path is not reachable under its root (missing, inaccessible, or it leaves the root)"
+                          "path must be relative to the session dir or under an allowed root, without '..'"))))
+
+  ;; Parsing an environment
+
+  ;; An integer setting, or the default the caller names when the variable wasn't set.
+  (def- int-or ((ints (map str i64)) (name str) (d i64)) -> i64
+    (get-or ints (cat "ALIEN_ML_" name) d))
+
+  ;; Builds the typed fields once every registered name has been validated. TMPDIR is stored in its normalized
+  ;; form, which is empty for a relative or otherwise unusable directory, exactly as the path guard treats it.
+  (def- build ((ints (map str i64)) (texts0 (map str str))) -> RtEnvConfig
+    (let* ((tmpdir (normalize-abs (get-or texts0 "TMPDIR" "") nil))
+           (texts (if (has texts0 "TMPDIR") (put texts0 "TMPDIR" tmpdir) texts0)))
+      (make-RtEnvConfig
+      (int-or ints "DEVICE_ID" -1)
+      (fx= (int-or ints "DETERMINISTIC" 0) 1)
+      (fx= (int-or ints "TF32" 0) 1)
+      (int-or ints "THREADS" 8)
+      (int-or ints "POOL_SPIN_US" 220)
+      (fx* (int-or ints "CU_POOL_MAX_MB" 0) 1048576)
+      (int-or ints "NCCL_TIMEOUT_MS" -1)
+      (int-or ints "NCCL_LAUNCH_WAIT_MS" 60000)
+      (fx= (int-or ints "ALLOW_MOCK" 0) 1)
+      (fx= (int-or ints "ALLOW_UNSAFE_PATHS" 0) 1)
+      (allowed-of tmpdir (get-or texts "ALIEN_ML_PATH_ROOTS" ""))
+      ""
+      tmpdir
+      ints
+      texts)))
+
+  ;; Parses an environment through lookup, which answers a name with its value or nil, into (ok . RtEnvConfig).
+  ;; Tests can pass a map, so they never have to touch the process environment, and the daemon can pass getenv.
+  (def (env-config-parse !e) ((lookup (fn (str) (? str) !e))) -> (pair sym any) !e
+    (let ((r (parse-specs lookup (specs) (map) (map))))
+      (if (e/rt-ok? r) (e/rt-ok (build (car (cdr r)) (cdr (cdr r)))) r)))
+
+  ;; Reading a configuration
+
+  ;; The value of a numeric variable: what was set, else its registered default, which is -1 when the call site
+  ;; owns the decision or the name isn't registered at all.
+  (def env-int ((cfg RtEnvConfig) (name str)) -> i64
+    (let ((spec (find-spec (specs) name)))
+      (if (null spec) -1 (get-or (RtEnvConfig-ints cfg) name (EnvSpec-dflt spec)))))
+
+  ;; The value of a text variable, or its registered default, which is "" for a library path nobody overrode.
+  (def env-text ((cfg RtEnvConfig) (name str)) -> str
+    (let ((spec (find-spec (specs) name)))
+      (if (null spec) "" (get-or (RtEnvConfig-texts cfg) name (EnvSpec-dflt-text spec)))))
+
+  ;; True when the environment named this variable at all. Some call sites care, since an explicit one-shot size
+  ;; clamps differently from the same number arrived at by default.
+  (def env-set? ((cfg RtEnvConfig) (name str)) -> bool
+    (or (has (RtEnvConfig-ints cfg) name) (has (RtEnvConfig-texts cfg) name)))
+
+  ;; The configuration with a session directory, which becomes the first root and the base for relative paths.
+  ;; A directory that isn't a usable absolute root is refused rather than quietly leaving the session unrooted.
+  (def env-config-with-session-dir ((cfg RtEnvConfig) (dir str)) -> (pair sym any)
+    (let* ((root (normalize-abs dir nil))
+           (roots (RtEnvConfig-allowed-dirs cfg)))
+      (cond
+        ((equal root "") (e/rt-err (e/ERR-INVALID-ARG) "session dir is not a usable absolute path"))
+        ((and (null (member root roots)) (fx>= (len roots) 16))
+         (e/rt-err (e/ERR-INVALID-ARG) "no room left for the session dir among 16 allowed roots"))
+        (t (e/rt-ok (RtEnvConfig-with-session-dir
+                      (RtEnvConfig-with-allowed-dirs cfg (if (null (member root roots)) (cons root roots) roots))
+                      root))))))
+
+  ;; The allowlist
+
+  ;; (ok . normalized path) when the path is well formed and lexically inside a root, else ERR_ACCESS. This half
+  ;; needs no filesystem, which makes it the right check for a path that doesn't exist yet on a host you can't read.
+  (def env-check-allowed-path-lexical ((cfg RtEnvConfig) (p str)) -> (pair sym any)
+    (let ((path (lexical-path cfg p)))
+      (if (or (equal path "")
+              (and (not (RtEnvConfig-allow-unsafe-paths cfg)) (not (under-any? path (RtEnvConfig-allowed-dirs cfg)))))
+        (access-err nil)
+        (cons 'ok path))))
+
+  ;; The longest allowed root that contains path lexically, or "" when none does. Length is the whole contest,
+  ;; since only one string of a given length can be a prefix of the path, so list order can't change the answer.
+  (def- longest-root ((path str) (roots (list str)) (best str)) -> str
+    (if (null roots)
+      best
+      (let ((root (car roots)))
+        (longest-root path (cdr roots)
+                      (if (and (under? path root) (fx> (len root) (len best))) root best)))))
+
+  ;; The one root a path answers to. A relative path was resolved under the session directory, so that directory
+  ;; governs it alone, while an absolute path belongs to its longest matching allowed root. There's deliberately
+  ;; no second candidate: a symlink out of a session under /tmp still lands under /tmp, and falling back to that
+  ;; broader parent is exactly the escape this check exists to refuse.
+  (def- governing-root ((cfg RtEnvConfig) (p str) (path str)) -> str
+    (if (and (fx> (len p) 0) (fx= (byte p 0) 47))
+      (longest-root path (RtEnvConfig-allowed-dirs cfg) "")
+      (RtEnvConfig-session-dir cfg)))
+
+  ;; True when the governing root still contains the path after the filesystem has had its say. The root itself
+  ;; resolves first, since /tmp may be a symlink, and an unresolvable root fails closed.
+  (def- root-holds? ((canon str) (root str)) -> bool (!fs-ro !try)
+    (if (equal root "")
+      nil
+      (let ((real (fs/realpath-m root)))
+        (and (car real) (under? canon (cdr real))))))
+
+  ;; (ok . canonical path) when the path is well formed, lexically inside a root, and still inside its governing root
+  ;; once symlinks are resolved, else ERR_ACCESS. Missing trailing components are fine, since a caller checks a
+  ;; path before it creates the file, but an unverifiable component fails closed. ALIEN_ML_ALLOW_UNSAFE_PATHS=1
+  ;; drops the root requirement and nothing else, so "..", a NUL and a trailing slash are still refused.
+  (def env-check-allowed-path ((cfg RtEnvConfig) (p str)) -> (pair sym any) (!fs-ro !try)
+    (let ((lexical (env-check-allowed-path-lexical cfg p)))
+      (if (not (e/rt-ok? lexical))
+        lexical
+        (let* ((path (cdr lexical))
+               (real (fs/realpath-m path)))
+          (if (and (car real)
+                   (or (RtEnvConfig-allow-unsafe-paths cfg)
+                       (root-holds? (cdr real) (governing-root cfg p path))))
+            (cons 'ok (cdr real))
+            (access-err t)))))))
