@@ -1,0 +1,681 @@
+;;; Tests for lib/checked_mods/json_pointer_checked.aln (--caps none --strict-types).
+;;; - RFC 6901 section 5 and 6 vectors, and every code with its exact offset at zero and nonzero start
+;;; - budgets at their edges, max-len before syntax, bad arguments up to the integer limits, buffer reuse
+;;; - iterator, unescaper, array index and escaper, with canaries around every write and on every refusal
+;;; - all 9,331 texts of up to 5 characters over 6 bytes: a plain pointer and its %XX form agree on code, offset and
+;;;   tokens, and the index grammar matches a reference (json_pointer_checked_parity_test.aln compares the same texts
+;;;   with jtools.jsonpatch, which does not compile under --check-contracts)
+;;; - UTF-8 parity with a code point decoder written here, and round trips over all byte values
+;;; `gc-probe-0` and `gc-probe-10000` must report the same ALLOC_BYTES (checked by tests/run_pkg_test.aln).
+(import json_pointer_checked :as jc)
+
+;; Largest and smallest i64 (a 61-bit integer).
+(def- imax () -> i64 1152921504606846975)
+;; Smallest i64.
+(def- imin () -> i64 -1152921504606846976)
+
+;; Fail loudly unless got = want.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name ": got " (str got) " want " (str want)))))
+
+;; Fail loudly unless ok.
+(def- ok! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name))))
+
+;; Fail loudly unless the byte strings are equal.
+(def- str! ((name str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "FAIL " name ": got [" got "] want [" want "]"))))
+
+;; ============================================================================
+;; Fixtures
+;; ============================================================================
+
+;; Append the listed bytes to sb.
+(def- raw-loop ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (raw-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Byte string of the listed bytes.
+(def- raw ((xs (list i64))) -> str (raw-loop xs (strbuf-new 16)))
+
+;; String of n copies of byte b.
+(def- rep-loop ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (<= n 0) (strbuf-to-str sb) (rep-loop b (- n 1) (strbuf-push-byte! sb b))))
+
+;; n copies of byte b.
+(def- rep ((b i64) (n i64)) -> str (rep-loop b n (strbuf-new 16)))
+
+;; Copy s[i..) into out from wp + i.
+(def- put-str ((out !u8-vec) (wp i64) (s str) (i i64)) -> !u8-vec
+  (if (>= i (len s)) out (put-str (u8-vec-set out (+ wp i) (byte s i)) wp s (+ i 1))))
+
+;; Bytes of s.
+(def- vec-of ((s str)) -> u8-vec (put-str (u8-vec-make (len s) 0) 0 s 0))
+
+;; v[i..e) appended to sb.
+(def- sub-loop ((v &u8-vec) (i i64) (e i64) (sb !strbuf)) -> str
+  (if (>= i e) (strbuf-to-str sb) (sub-loop v (+ i 1) e (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; v[p..e) as a string.
+(def- text ((v &u8-vec) (p i64) (e i64)) -> str (sub-loop v p e (strbuf-new 16)))
+
+;; Upper-case hex digit of n.
+(def- hex-digit ((n i64)) -> i64 (if (< n 10) (+ 48 n) (+ 55 n)))
+
+;; Append s[i..) as %XX triples.
+(def- pct-loop ((s str) (i i64) (sb !strbuf)) -> str
+  (if (>= i (len s))
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (pct-loop s (+ i 1)
+        (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 37) (hex-digit (/ b 16))) (hex-digit (mod b 16)))))))
+
+;; "#" and every byte of s as %XX.
+(def- pct ((s str)) -> str (cat "#" (pct-loop s 0 (strbuf-new 16))))
+
+;; Fail unless slots i..e of m all equal want.
+(def- slots! ((name str) (m &i64-vec) (i i64) (e i64) (want i64)) -> i64
+  (if (>= i e) 0 (progn (eq! (cat name " slot " (str i)) (i64-vec-ref m i) want) (slots! name m (+ i 1) e want))))
+
+;; Fail unless slots i.. of m equal the listed values.
+(def- list! ((name str) (m &i64-vec) (i i64) (want (list i64))) -> i64
+  (if (null want)
+    0
+    (progn (eq! (cat name " slot " (str i)) (i64-vec-ref m i) (car want)) (list! name m (+ i 1) (cdr want)))))
+
+;; ============================================================================
+;; Validator
+;; ============================================================================
+
+;; Refuse pre + doc + post at the doc span: code rc at relative offset off, counters cleared over a dirty buffer.
+(def- bad-at ((name str) (doc str) (pre str) (post str) (ml i64) (md i64) (mt i64) (fl i64) (rc i64) (off i64)) -> i64
+  (let* ((v (vec-of (cat pre doc post)))
+         (s (len pre))
+         (e (+ s (len doc)))
+         ((m !i64-vec) (jc/jptr-validate-into v s e ml md mt fl (i64-vec-make 10 77))))
+    (progn
+      (eq! (cat name " rc") (jc/jptr-meta-rc m) rc)
+      (eq! (cat name " off") (i64-vec-ref m 9) (+ s off))
+      (slots! name m 0 8 -1)
+      (eq! (cat name " scalar") (jc/jptr-validate v s e ml md mt fl) rc)
+      (ok! (cat name " pred") (not (jc/jptr-valid? v s e ml md mt fl))))))
+
+;; Refuse doc alone, and between bytes that would complete a cut "~", "%XX" or UTF-8 sequence if they were read.
+(def- bad! ((name str) (doc str) (ml i64) (md i64) (mt i64) (fl i64) (rc i64) (off i64)) -> i64
+  (progn
+    (bad-at name doc "" "" ml md mt fl rc off)
+    (bad-at (cat name " in 000") doc "~~#/~%/" "000" ml md mt fl rc off)
+    (bad-at (cat name " in 80") doc "/#%" (raw (list 128 128 128)) ml md mt fl rc off)))
+
+;; Accept doc under wide budgets, alone and embedded, with counters 0..4 as listed, then root, form and flags.
+(def- good! ((name str) (doc str) (fl i64) (root i64) (frag i64) (counts (list i64))) -> i64
+  (let* ((n (len doc))
+         ((m !i64-vec) (jc/jptr-validate-into (vec-of doc) 0 n 100 100 100 fl (i64-vec-make 10 77)))
+         (v (vec-of (cat "~/#%" doc "~2")))
+         ((w !i64-vec) (jc/jptr-validate-into v 4 (+ 4 n) n 100 100 fl (i64-vec-make 12 77))))
+    (progn
+      (list! name m 0 counts)
+      (list! name m 5 (list root frag fl 0 n))
+      (list! (cat name " embedded") w 0 counts)
+      (list! (cat name " embedded") w 5 (list root frag fl 0 (+ 4 n) 77 77))
+      (eq! (cat name " scalar") (jc/jptr-validate v 4 (+ 4 n) n 100 100 fl) 0)
+      (ok! (cat name " pred") (jc/jptr-valid? v 4 (+ 4 n) n 100 100 fl)))))
+
+;; RFC 6901 section 5 pointers, and their section 6 fragment forms.
+(def- test-rfc () -> i64
+  (progn
+    (good! "empty" "" 0 1 0 (list 0 0 0 0 0))
+    (good! "/foo" "/foo" 0 0 0 (list 1 3 0 3 0))
+    (good! "/foo/0" "/foo/0" 0 0 0 (list 2 4 0 3 0))
+    (good! "/" "/" 0 0 0 (list 1 0 0 0 0))
+    (good! "/a~1b" "/a~1b" 0 0 0 (list 1 3 1 3 0))
+    (good! "/c%d" "/c%d" 0 0 0 (list 1 3 0 3 0))
+    (good! "/e^f" "/e^f" 0 0 0 (list 1 3 0 3 0))
+    (good! "/g|h" "/g|h" 0 0 0 (list 1 3 0 3 0))
+    (good! "/i\\j" "/i\\j" 0 0 0 (list 1 3 0 3 0))
+    (good! "/k\"l" "/k\"l" 0 0 0 (list 1 3 0 3 0))
+    (good! "/ " "/ " 0 0 0 (list 1 1 0 1 0))
+    (good! "/m~0n" "/m~0n" 0 0 0 (list 1 3 1 3 0))
+    (good! "#" "#" 1 1 1 (list 0 0 0 0 0))
+    (list! "empty span before #" (jc/jptr-validate-into (vec-of "a#/b") 1 1 9 9 9 1 (jc/jptr-meta-new)) 0 (list 0 0 0 0 0 1 0 1 0 1))
+    (good! "#/foo" "#/foo" 1 0 1 (list 1 3 0 3 0))
+    (good! "#/foo/0" "#/foo/0" 1 0 1 (list 2 4 0 3 0))
+    (good! "#/" "#/" 1 0 1 (list 1 0 0 0 0))
+    (good! "#/a~1b" "#/a~1b" 1 0 1 (list 1 3 1 3 0))
+    (good! "#/c%25d" "#/c%25d" 1 0 1 (list 1 3 0 3 0))
+    (good! "#/e%5Ef" "#/e%5Ef" 1 0 1 (list 1 3 0 3 0))
+    (good! "#/g%7Ch" "#/g%7Ch" 1 0 1 (list 1 3 0 3 0))
+    (good! "#/i%5Cj" "#/i%5Cj" 1 0 1 (list 1 3 0 3 0))
+    (good! "#/k%22l" "#/k%22l" 1 0 1 (list 1 3 0 3 0))
+    (good! "#/%20" "#/%20" 1 0 1 (list 1 1 0 1 0))
+    (good! "#/m~0n" "#/m~0n" 1 0 1 (list 1 3 1 3 0))))
+
+;; Counters, flags and the forms that only decode to pointer syntax.
+(def- test-counters () -> i64
+  (progn
+    (good! "slashes" "///" 7 0 0 (list 3 0 0 0 0))
+    (good! "longest first" "/abcd/a/bc" 0 0 0 (list 3 7 0 4 0))
+    (good! "longest last" "/a/bc/abcd" 0 0 0 (list 3 7 0 4 0))
+    (good! "escapes" "/~0~1/~01/~1~1~1" 0 0 0 (list 3 7 6 3 0))
+    (good! "dashes" "/-/a/-/--/-a/a-/~0-/-" 0 0 0 (list 8 12 1 2 3))
+    (good! "dash then empty" "/-/" 0 0 0 (list 2 1 0 1 1))
+    (good! "hash and percent are data" "/#/%zz/%" 1 0 0 (list 3 5 0 3 0))
+    (good! "second hash" "#/#" 1 0 1 (list 1 1 0 1 0))
+    (good! "hex cases" "#/%4a%4A%fF" 1 0 1 (list 1 3 0 3 0))
+    (good! "encoded syntax" "#%2Fa%2f%7E1%7e%30%2D/%2D" 1 0 1 (list 3 5 2 3 1))
+    (good! "raw fragment bytes" "#/a b" 5 0 1 (list 1 3 0 3 0))
+    (good! "nul allowed" (raw (list 47 0)) 3 0 0 (list 1 1 0 1 0))
+    (good! "encoded nul allowed" "#/%00" 3 0 1 (list 1 1 0 1 0))
+    (good! "bad utf8 allowed" (raw (list 47 255 192)) 5 0 0 (list 1 2 0 2 0))
+    (good! "utf8" (raw (list 47 195 169 47 226 130 172 47 240 159 152 128)) 2 0 0 (list 3 9 0 4 0))
+    (good! "mixed encoded utf8" (cat "#/" (raw (list 195)) "%A9%F0" (raw (list 159)) "%98%80") 7 0 1 (list 1 6 0 6 0))))
+
+;; Every syntax code with its offset; the smallest offset wins.
+(def- test-syntax-errors () -> i64
+  (progn
+    (bad! "foo" "foo" 9 9 9 0 -3 0)
+    (bad! "tilde start" "~0" 9 9 9 0 -3 0)
+    (bad! "hash without flag" "#/a" 9 9 9 6 -3 0)
+    (bad! "hash foo" "#foo" 9 9 9 1 -3 1)
+    (bad! "hash hash" "##/a" 9 9 9 1 -3 1)
+    (bad! "encoded hash start" "%23/a" 9 9 9 1 -3 0)
+    (bad! "nul start" (raw (list 0)) 9 9 9 7 -3 0)
+    (bad! "/~2" "/~2" 9 9 9 0 -4 1)
+    (bad! "/~a" "/~a" 9 9 9 0 -4 1)
+    (bad! "/~" "/~" 9 9 9 0 -4 1)
+    (bad! "/~/" "/~/0" 9 9 9 0 -4 1)
+    (bad! "/~~0" "/~~0" 9 9 9 0 -4 1)
+    (bad! "/a~0~" "/a/b~0~" 9 9 9 0 -4 6)
+    (bad! "tilde byte 47" (raw (list 47 126 47)) 9 9 9 0 -4 1)
+    (bad! "encoded 0 in plain" "/~%30" 9 9 9 1 -4 1)
+    (bad! "encoded tilde end" "#/a%7E" 99 9 9 1 -4 3)
+    (bad! "encoded tilde 2" "#/%7E%32" 99 9 9 1 -4 2)
+    (bad! "tilde then bad hex" "#/~%3" 99 9 9 1 -4 2)
+    (bad! "#/%2G" "#/%2G" 99 9 9 1 -5 2)
+    (bad! "#/%G2" "#/%G2" 99 9 9 1 -5 2)
+    (bad! "#/%2" "#/a%2" 99 9 9 1 -5 3)
+    (bad! "#/%" "#/%" 99 9 9 1 -5 2)
+    (bad! "#%" "#%zz" 99 9 9 1 -5 1)
+    (bad! "hex edges /" "#/%/0" 99 9 9 1 -5 2)
+    (bad! "hex edges :" "#/%0:" 99 9 9 1 -5 2)
+    (bad! "hex edges @" "#/%@0" 99 9 9 1 -5 2)
+    (bad! "hex edges `" "#/%0`" 99 9 9 1 -5 2)
+    (bad! "hex edges g" "#/%g0" 99 9 9 1 -5 2)
+    (bad! "utf8" (raw (list 47 97 255)) 9 9 9 2 -6 2)
+    (bad! "utf8 cut" (raw (list 47 226 130)) 9 9 9 2 -6 1)
+    (bad! "utf8 cut by /" (raw (list 47 195 47)) 9 9 9 2 -6 1)
+    (bad! "encoded utf8 cut" "#/%E2%82" 99 9 9 3 -6 2)
+    (bad! "encoded utf8 bad tail" "#/%C3%2G" 99 9 9 3 -6 2)
+    (bad! "encoded overlong" "#/a%C0%AF" 99 9 9 3 -6 3)
+    (bad! "nul" (raw (list 47 97 0)) 9 9 9 4 -7 2)
+    (bad! "encoded nul" "#/a%00" 99 9 9 5 -7 3)
+    (bad! "nul before tilde" (raw (list 47 0 126)) 9 9 9 7 -7 1)
+    (bad! "tilde before nul" (raw (list 47 126 0)) 9 9 9 7 -4 1)
+    (bad! "utf8 before nul" (raw (list 47 255 0)) 9 9 9 7 -6 1)))
+
+;; Budgets at their edges, and their order against syntax.
+(def- test-budgets () -> i64
+  (progn
+    (bad! "max-len" "/abc" 3 9 9 0 -2 3)
+    (bad! "max-len beats leading" "foo" 2 9 9 0 -2 2)
+    (bad! "max-len beats tilde" "/~2" 2 9 9 0 -2 2)
+    (bad! "max-len beats hex" "#/%2G" 4 9 9 1 -2 4)
+    (bad! "max-len beats depth" "/a/b" 0 0 0 0 -2 0)
+    (bad! "max-len counts the hash" "#/a" 2 9 9 1 -2 2)
+    (bad! "syntax at max-len" "/~2" 3 9 9 0 -4 1)
+    (bad! "max-depth 0" "/" 9 0 9 0 -8 0)
+    (bad! "max-depth 1" "/a/b" 9 1 9 0 -8 2)
+    (bad! "max-depth encoded" "#/a%2Fb" 9 1 9 1 -8 3)
+    (bad! "max-depth before later syntax" "/a/~" 9 1 9 0 -8 2)
+    (bad! "syntax before max-depth" "/~/a" 9 1 9 0 -4 1)
+    (bad! "max-token-len 0" "/a" 9 9 0 0 -9 1)
+    (bad! "max-token-len 2" "/ab/abc" 9 9 2 0 -9 6)
+    (bad! "max-token-len escape" "/ab~1" 9 9 2 0 -9 3)
+    (bad! "max-token-len encoded" "#/%41%42%43" 99 9 2 1 -9 8)
+    (bad! "max-token-len utf8" (raw (list 47 97 195 169)) 9 9 2 2 -9 2)
+    (bad! "max-token-len bytes" (raw (list 47 97 195 169)) 9 9 2 0 -9 3)
+    (bad! "utf8 wins at one offset" (raw (list 47 97 195)) 9 9 1 2 -6 2)
+    (bad! "tilde wins at one offset" "/~" 9 9 0 0 -4 1)
+    (eq! "exact budgets" (jc/jptr-validate (vec-of "/ab/~0~1") 0 8 8 2 2 7) 0)
+    (eq! "exact utf8 budget" (jc/jptr-validate (vec-of (raw (list 47 195 169))) 0 3 3 1 2 7) 0)
+    (eq! "exact utf8 4" (jc/jptr-validate (vec-of (raw (list 47 240 159 152 128))) 0 5 5 1 4 7) 0)
+    (eq! "short utf8 4" (jc/jptr-validate (vec-of (raw (list 47 240 159 152 128))) 0 5 5 1 3 7) -9)
+    (eq! "short utf8 3" (jc/jptr-validate (vec-of (raw (list 47 226 130 172))) 0 4 4 1 2 7) -9)
+    (eq! "zero budgets" (jc/jptr-validate (vec-of "") 0 0 0 0 0 0) 0)
+    (eq! "empty tokens" (jc/jptr-validate (vec-of "//") 0 2 2 2 0 0) 0)
+    (eq! "largest budgets" (jc/jptr-validate (vec-of "/a") 0 2 (imax) (imax) (imax) 7) 0)))
+
+;; Refuse one argument set with -1 in every slot and through the scalar entry points.
+(def- arg! ((name str) (s i64) (e i64) (ml i64) (md i64) (mt i64) (fl i64)) -> i64
+  (let* ((v (vec-of "/a/b"))
+         ((m !i64-vec) (jc/jptr-validate-into v s e ml md mt fl (i64-vec-make 10 77))))
+    (progn
+      (slots! name m 0 10 -1)
+      (eq! name (jc/jptr-validate v s e ml md mt fl) -1)
+      (ok! name (not (jc/jptr-valid? v s e ml md mt fl))))))
+
+;; Metadata buffers under ten slots are not written and read as -1.
+(def- short-meta ((n i64)) -> i64
+  (if (>= n 10)
+    0
+    (let (((m !i64-vec) (jc/jptr-validate-into (vec-of "/a") 0 2 9 9 9 0 (i64-vec-make n 0))))
+      (progn (eq! "short meta" (jc/jptr-meta-rc m) -1) (slots! "short meta" m 0 n 0) (short-meta (+ n 1))))))
+
+;; Bad bounds, budgets, flags and buffers.
+(def- test-arguments () -> i64
+  (progn
+    (arg! "start -1" -1 4 9 9 9 0)
+    (arg! "start min" (imin) 4 9 9 9 0)
+    (arg! "start > end" 3 2 9 9 9 0)
+    (arg! "end > len" 0 5 9 9 9 0)
+    (arg! "end max" 0 (imax) 9 9 9 0)
+    (arg! "both max" (imax) (imax) (imax) (imax) (imax) 0)
+    (arg! "end min" 0 (imin) 9 9 9 0)
+    (arg! "max-len" 0 4 -1 9 9 0)
+    (arg! "max-len min" 0 4 (imin) 9 9 0)
+    (arg! "max-depth" 0 4 9 -1 9 0)
+    (arg! "max-token-len" 0 4 9 9 -1 0)
+    (arg! "flag 8" 0 4 9 9 9 8)
+    (arg! "flag max" 0 4 9 9 9 (imax))
+    (arg! "flag -1" 0 4 9 9 9 -1)
+    (arg! "flag min" 0 4 9 9 9 (imin))
+    (short-meta 0)
+    (eq! "fresh meta" (jc/jptr-meta-rc (jc/jptr-meta-new)) -1)
+    (slots! "fresh meta" (jc/jptr-meta-new) 0 10 -1)
+    (eq! "flags" (+ (jc/FLAG_ALLOW_URI_FRAGMENT) (+ (* 10 (jc/FLAG_STRICT_UTF8)) (* 100 (jc/FLAG_FORBID_NUL)))) 421)))
+
+;; One buffer through success, a refusal in mid pointer, root, bad arguments and success again.
+(def- test-reuse () -> i64
+  (let* ((v (vec-of "/a~1/-/b~2"))
+         ((m !i64-vec) (jc/jptr-validate-into v 0 7 9 9 9 6 (jc/jptr-meta-new)))
+         (_a (list! "reuse 1" m 0 (list 3 3 1 2 1 0 0 6 0 7)))
+         ((m !i64-vec) (jc/jptr-validate-into v 0 10 99 9 9 6 m))
+         (_b (list! "reuse 2" m 0 (list -1 -1 -1 -1 -1 -1 -1 -1 -4 8)))
+         ((m !i64-vec) (jc/jptr-validate-into v 5 5 9 9 9 1 m))
+         (_c (list! "reuse 3" m 0 (list 0 0 0 0 0 1 0 1 0 5)))
+         ((m !i64-vec) (jc/jptr-validate-into v 5 4 9 9 9 1 m))
+         (_d (list! "reuse 4" m 0 (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+         ((m !i64-vec) (jc/jptr-validate-into v 4 6 9 9 9 0 m)))
+    (list! "reuse 5" m 0 (list 1 1 0 1 1 0 0 0 0 6))))
+
+;; ============================================================================
+;; UTF-8 against a code point decoder
+;; ============================================================================
+
+;; Code point of n continuation bytes of s from i on top of cp, or -1.
+(def- ref-cp ((s str) (i i64) (n i64) (cp i64)) -> i64
+  (cond
+    ((= n 0) cp)
+    ((or (>= i (len s)) (not (= (/ (byte s i) 64) 2))) -1)
+    (t (ref-cp s (+ i 1) (- n 1) (+ (* cp 64) (mod (byte s i) 64))))))
+
+;; Offset of the first bad sequence of s at or after i, or -1: decode by length, then check the code point's range.
+(def- ref-utf8 ((s str) (i i64)) -> i64
+  (if (>= i (len s))
+    -1
+    (let* ((b (byte s i))
+           (n (cond ((< b 128) 0) ((= (/ b 32) 6) 1) ((= (/ b 16) 14) 2) ((= (/ b 8) 30) 3) (t -1)))
+           (cp (cond ((< n 0) -1) ((= n 0) b) (t (ref-cp s (+ i 1) n (mod b (cond ((= n 1) 32) ((= n 2) 16) (t 8))))))))
+      (if (or (< cp (cond ((= n 0) 0) ((= n 1) 128) ((= n 2) 2048) (t 65536)))
+              (and (>= cp 55296) (<= cp 57343)) (> cp 1114111))
+        i
+        (ref-utf8 s (+ i 1 n))))))
+
+;; Compare one token text with the decoder, raw and as %XX.
+(def- utf8! ((s str)) -> i64
+  (let* ((bad (ref-utf8 s 0))
+         (n (len s))
+         (v (vec-of (cat "/" s)))
+         (w (vec-of (pct (cat "/" s))))
+         ((m !i64-vec) (jc/jptr-validate-into v 0 (+ n 1) 99 9 9 6 (jc/jptr-meta-new)))
+         ((k !i64-vec) (jc/jptr-validate-into w 0 (u8-vec-len w) 99 9 9 7 (jc/jptr-meta-new))))
+    (if (< bad 0)
+      (progn (list! "utf8 ok" m 0 (list 1 n 0 n 0 0 0 6 0 (+ n 1))) (list! "utf8 pct ok" k 0 (list 1 n 0 n 0 0 1 7 0)))
+      (progn (list! "utf8 bad" m 8 (list -6 (+ bad 1))) (list! "utf8 pct bad" k 8 (list -6 (+ 4 (* bad 3))))))))
+
+;; Extend prefix by every byte of xs, down to depth more bytes; the fourth byte uses only the short set.
+(def- utf8-tree ((prefix str) (xs (list i64)) (all (list i64)) (depth i64)) -> i64
+  (if (or (null xs) (= depth 0))
+    0
+    (let ((s (cat prefix (rep (car xs) 1))))
+      (progn
+        (utf8! s)
+        (utf8-tree s (if (= depth 2) (list 65 128 191 192) all) all (- depth 1))
+        (utf8-tree prefix (cdr xs) all depth)))))
+
+;; Every sequence of up to 3 boundary bytes, and 4 with a short last set.
+(def- test-utf8 () -> i64
+  (let ((all (list 65 127 128 143 144 159 160 191 192 193 194 223 224 225 236 237 238 239 240 241 243 244 245 247 248 255)))
+    (utf8-tree "" all all 4)))
+
+;; ============================================================================
+;; Iterator, unescaper and array index
+;; ============================================================================
+
+;; Decode the raw token v[s..e) at offset 3 of a canary buffer with exact room, or fail.
+(def- decode! ((v &u8-vec) (s i64) (e i64) (frag i64) (size i64)) -> str
+  (let* ((n (- e s))
+         ((out !u8-vec) (jc/jptr-unescape-token-into (u8-vec-make (+ 3 size) 170) 3 v s n frag)))
+    (progn
+      (eq! "decode size" (jc/jptr-unescape-token-size v s n frag) size)
+      (str! "decode canary" (text out 0 3) (rep 170 3))
+      (text out 3 (+ 3 size)))))
+
+;; Decoded tokens of v[pos..end) in reverse onto acc; fails on an iterator error.
+(def- tokens-loop ((v &u8-vec) (pos i64) (end i64) (frag i64) (tok !i64-vec) (acc (list str))) -> (list str)
+  (let* (((k !i64-vec) (jc/jptr-next-token-into v pos end frag tok))
+         (s (i64-vec-ref k 1))
+         (e (i64-vec-ref k 2)))
+    (if (= (jc/jptr-token-rc k) 1)
+      (let ((x (decode! v s e frag (i64-vec-ref k 3)))) (tokens-loop v e end frag k (cons x acc)))
+      (progn (list! "iterator end" k 0 (list 0 end end 0)) (reverse acc)))))
+
+;; Decoded tokens of doc, read behind a prefix and before a suffix.
+(def- tokens ((doc str) (frag i64)) -> (list str)
+  (tokens-loop (vec-of (cat "~~/" doc "~2")) 3 (+ 3 (len doc)) frag (i64-vec-make 4 77) nil))
+
+;; Fail unless doc has exactly the listed tokens.
+(def- tokens! ((doc str) (frag i64) (want (list str))) -> i64
+  (ok! (cat "tokens of " doc) (equal (tokens doc frag) want)))
+
+;; The iterator refuses doc at pos with code rc at offset off.
+(def- next-bad! ((doc str) (pos i64) (frag i64) (rc i64) (off i64)) -> i64
+  (let (((k !i64-vec) (jc/jptr-next-token-into (vec-of (cat doc "000")) pos (len doc) frag (i64-vec-make 4 77))))
+    (list! (cat "next " doc) k 0 (list rc off -1 -1))))
+
+;; Token buffers under four slots are not written and read as -1.
+(def- short-token ((n i64)) -> i64
+  (if (>= n 4)
+    0
+    (let (((k !i64-vec) (jc/jptr-next-token-into (vec-of "/a") 0 2 0 (i64-vec-make n 1))))
+      (progn (eq! "short token" (jc/jptr-token-rc k) -1) (slots! "short token" k 0 n 1) (short-token (+ n 1))))))
+
+;; Token boundaries, decoded text and refusals.
+(def- test-iterator () -> i64
+  (progn
+    (tokens! "" 0 nil)
+    (tokens! "#" 1 nil)
+    (tokens! "/" 0 (list ""))
+    (tokens! "//a/" 0 (list "" "a" ""))
+    (tokens! "/a~1b/m~0n/~01/~10/~0~1" 0 (list "a/b" "m~n" "~1" "/0" "~/"))
+    (tokens! "/c%d/%2F/#" 0 (list "c%d" "%2F" "#"))
+    (tokens! "#/c%25d/a%2Fb/%7E01/%7e%31/#" 1 (list "c%d" "a" "b" "~1" "/" "#"))
+    (tokens! "#%2f%2F" 1 (list "" ""))
+    (list! "raw span" (jc/jptr-next-token-into (vec-of "/a/b~0c/d") 2 9 0 (jc/jptr-token-new)) 0 (list 1 3 7 3))
+    (list! "raw fragment span" (jc/jptr-next-token-into (vec-of "#/%41%2F") 0 8 1 (jc/jptr-token-new)) 0 (list 1 2 5 1))
+    (next-bad! "a" 0 0 -3 0)
+    (next-bad! "/a" 1 0 -3 1)
+    (next-bad! "#/a" 0 0 -3 0)
+    (next-bad! "##" 0 1 -3 1)
+    (next-bad! "/a~" 0 0 -4 2)
+    (next-bad! "/a~2/b" 0 0 -4 2)
+    (next-bad! "#/~%3" 0 1 -4 2)
+    (next-bad! "/a%2" 0 1 -5 2)
+    (next-bad! "#%2" 0 1 -5 1)
+    (next-bad! "/a" -1 0 -1 -1)
+    (next-bad! "/a" 3 0 -1 -1)
+    (next-bad! "/a" (imin) 0 -1 -1)
+    (next-bad! "/a" (imax) 0 -1 -1)
+    (next-bad! "/a" 0 2 -1 -1)
+    (next-bad! "/a" 0 -1 -1 -1)
+    (list! "end > len" (jc/jptr-next-token-into (vec-of "/a") 0 3 0 (jc/jptr-token-new)) 0 (list -1 -1 -1 -1))
+    (short-token 0)
+    (eq! "fresh token" (jc/jptr-token-rc (jc/jptr-token-new)) -1)))
+
+;; Unescaping s[sp..sp+n) into cap canary bytes at wp must fail with code rc, or for lack of room when rc >= 0.
+(def- unescape-bad! ((name str) (s str) (sp i64) (n i64) (frag i64) (cap i64) (wp i64) (rc i64)) -> i64
+  (let* ((v (vec-of s))
+         ((out !u8-vec) (jc/jptr-unescape-token-into (u8-vec-make cap 170) wp v sp n frag)))
+    (progn
+      (eq! (cat name " size") (jc/jptr-unescape-token-size v sp n frag) rc)
+      (str! (cat name " untouched") (text out 0 (u8-vec-len out)) (rep 170 cap)))))
+
+;; Single-pass decoding, exact fit, nonzero sp and wp, and an untouched destination on every refusal.
+(def- test-unescape () -> i64
+  (let (((out !u8-vec) (jc/jptr-unescape-token-into (u8-vec-make 9 170) 2 (vec-of "//x~01~1~0/") 2 8 0)))
+    (progn
+      (str! "unescape in place" (text out 0 9) (cat (rep 170 2) "x~1/~" (rep 170 2)))
+      (str! "~01" (decode! (vec-of "~01") 0 3 0 2) "~1")
+      (str! "~10" (decode! (vec-of "~10") 0 3 0 2) "/0")
+      (str! "~00" (decode! (vec-of "~00") 0 3 0 2) "~0")
+      (str! "%7E01" (decode! (vec-of "%7E01") 0 5 1 2) "~1")
+      (str! "%2501" (decode! (vec-of "%257E1") 0 6 1 4) "%7E1")
+      (str! "empty" (decode! (vec-of "") 0 0 0 0) "")
+      (unescape-bad! "no room" "ab~1" 0 4 0 2 0 3)
+      (unescape-bad! "no room at wp" "ab~1" 0 4 0 9 7 3)
+      (unescape-bad! "wp -1" "ab" 0 2 0 9 -1 2)
+      (unescape-bad! "wp > len" "" 0 0 0 9 10 0)
+      (unescape-bad! "wp max" "ab" 0 2 0 9 (imax) 2)
+      (unescape-bad! "wp min" "ab" 0 2 0 9 (imin) 2)
+      (unescape-bad! "sp -1" "ab" -1 2 0 9 0 -1)
+      (unescape-bad! "sp > len" "ab" 3 0 0 9 0 -1)
+      (unescape-bad! "sp max" "ab" (imax) (imax) 0 9 0 -1)
+      (unescape-bad! "n -1" "ab" 0 -1 0 9 0 -1)
+      (unescape-bad! "n > len" "ab" 1 2 0 9 0 -1)
+      (unescape-bad! "n max" "ab" 1 (imax) 0 9 0 -1)
+      (unescape-bad! "frag 2" "ab" 0 2 2 9 0 -1)
+      (unescape-bad! "frag -1" "ab" 0 2 -1 9 0 -1)
+      (unescape-bad! "tilde" "ab~2" 0 4 0 9 0 -4)
+      (unescape-bad! "cut tilde" "ab~0" 0 3 0 9 0 -4)
+      (unescape-bad! "hex" "ab%0g" 0 5 1 9 0 -5)
+      (unescape-bad! "cut hex" "ab%00" 0 4 1 9 0 -5)
+      (unescape-bad! "separator" "ab/c" 0 4 0 9 0 -10)
+      (unescape-bad! "encoded separator" "ab%2F" 0 5 1 9 0 -10))))
+
+;; The index result of s must be want, alone and inside other digits.
+(def- index! ((s str) (want i64)) -> i64
+  (progn
+    (eq! (cat "index " s) (jc/jptr-parse-array-index (vec-of s) 0 (len s)) want)
+    (eq! (cat "index inside " s) (jc/jptr-parse-array-index (vec-of (cat "10" s "99")) 2 (len s)) want)))
+
+;; Expected index of a text of up to 4 characters, from its spelling after conversion back to text.
+(def- ref-index ((s str) (i i64) (v i64)) -> i64
+  (cond
+    ((equal s "-") -2)
+    ((>= i (len s)) (if (equal (str v) s) v -3))
+    ((or (< (byte s i) 48) (> (byte s i) 57)) -3)
+    (t (ref-index s (+ i 1) (+ (* v 10) (- (byte s i) 48))))))
+
+;; RFC 6901 section 4 index grammar, the integer limit and bad spans.
+(def- test-index () -> i64
+  (progn
+    (index! "0" 0)
+    (index! "7" 7)
+    (index! "10" 10)
+    (index! "1234567890" 1234567890)
+    (index! "-" -2)
+    (index! "" -3)
+    (index! "00" -3)
+    (index! "01" -3)
+    (index! "+1" -3)
+    (index! "-1" -3)
+    (index! "--" -3)
+    (index! " 1" -3)
+    (index! "1 " -3)
+    (index! "1a" -3)
+    (index! "1/" -3)
+    (index! "1:" -3)
+    (index! "1.0" -3)
+    (index! "1152921504606846975" (imax))
+    (index! "1152921504606846976" -4)
+    (index! "1152921504606846969" 1152921504606846969)
+    (index! "1152921504606846980" -4)
+    (index! "9223372036854775807" -4)
+    (index! "9223372036854775808" -4)
+    (index! "18446744073709551616" -4)
+    (index! (rep 57 400) -4)
+    (index! (cat (rep 57 30) "x") -3)
+    (eq! "index sp -1" (jc/jptr-parse-array-index (vec-of "12") -1 1) -1)
+    (eq! "index n -1" (jc/jptr-parse-array-index (vec-of "12") 0 -1) -1)
+    (eq! "index past end" (jc/jptr-parse-array-index (vec-of "12") 1 2) -1)
+    (eq! "index sp max" (jc/jptr-parse-array-index (vec-of "12") (imax) (imax)) -1)
+    (eq! "index n min" (jc/jptr-parse-array-index (vec-of "12") 0 (imin)) -1)))
+
+;; ============================================================================
+;; Escaper and round trips
+;; ============================================================================
+
+;; Escaping s[sp..sp+n) into cap canary bytes at wp must fail; size is what the size function reports.
+(def- emit-bad! ((name str) (s str) (sp i64) (n i64) (cap i64) (wp i64) (size i64)) -> i64
+  (let* ((v (vec-of s))
+         ((out !u8-vec) (jc/jptr-emit-token-into (u8-vec-make cap 170) wp v sp n)))
+    (progn
+      (eq! (cat name " size") (jc/jptr-escape-token-size v sp n) size)
+      (str! (cat name " untouched") (text out 0 (u8-vec-len out)) (rep 170 cap)))))
+
+;; Known spellings, exact fit, and an untouched destination on every refusal.
+(def- test-emit () -> i64
+  (let (((out !u8-vec) (jc/jptr-emit-token-into (u8-vec-make 11 170) 2 (vec-of "/~a~/b~") 2 4)))
+    (progn
+      (str! "emit in place" (text out 0 11) (cat (rep 170 2) "/a~0~1b" (rep 170 2)))
+      (str! "emit exact" (text (jc/jptr-emit-token-into (u8-vec-make 5 170) 0 (vec-of "~1") 0 2) 0 5) (cat "/~01" (rep 170 1)))
+      (str! "emit empty" (text (jc/jptr-emit-token-into (u8-vec-make 1 170) 0 (vec-of "") 0 0) 0 1) "/")
+      (emit-bad! "no room" "a/" 0 2 3 0 4)
+      (emit-bad! "no room at wp" "a/" 0 2 9 6 4)
+      (emit-bad! "no room for slash" "" 0 0 0 0 1)
+      (emit-bad! "wp -1" "a" 0 1 9 -1 2)
+      (emit-bad! "wp max" "a" 0 1 9 (imax) 2)
+      (emit-bad! "wp min" "a" 0 1 9 (imin) 2)
+      (emit-bad! "sp -1" "a" -1 1 9 0 -1)
+      (emit-bad! "sp > len" "a" 2 0 9 0 -1)
+      (emit-bad! "sp max" "a" (imax) (imax) 9 0 -1)
+      (emit-bad! "n -1" "a" 0 -1 9 0 -1)
+      (emit-bad! "n > len" "ab" 1 2 9 0 -1)
+      (emit-bad! "n max" "a" 0 (imax) 9 0 -1))))
+
+;; Escape s with exact room at a nonzero position, then validate, iterate and unescape it back; also as %XX.
+(def- trip! ((s str)) -> i64
+  (let* ((n (len s))
+         (v (vec-of (cat "~/" s "/")))
+         (size (jc/jptr-escape-token-size v 2 n))
+         (out (jc/jptr-emit-token-into (u8-vec-make (+ size 2) 170) 1 v 2 n))
+         (doc (text out 1 (+ size 1)))
+         ((m !i64-vec) (jc/jptr-validate-into out 1 (+ size 1) size 1 n 0 (jc/jptr-meta-new))))
+    (progn
+      (str! "trip canary" (cat (text out 0 1) (text out (+ size 1) (+ size 2))) (rep 170 2))
+      (list! "trip" m 0 (list 1 n (- size (+ n 1)) n))
+      (eq! "trip rc" (jc/jptr-meta-rc m) 0)
+      (ok! "trip token" (equal (tokens doc 0) (list s)))
+      (ok! "trip encoded" (equal (tokens (pct doc) 1) (list s))))))
+
+;; Round trips of byte b alone, doubled, and next to the two escape digits.
+(def- trip-bytes ((b i64)) -> i64
+  (if (> b 255)
+    0
+    (progn
+      (trip! (rep b 1))
+      (trip! (rep b 2))
+      (trip! (cat "~" (rep b 1) "1/" (rep b 1) "0"))
+      (trip-bytes (+ b 1)))))
+
+;; All 256 byte values in one string.
+(def- all-bytes ((b i64) (sb !strbuf)) -> str
+  (if (> b 255) (strbuf-to-str sb) (all-bytes (+ b 1) (strbuf-push-byte! sb b))))
+
+;; ============================================================================
+;; Every short text
+;; ============================================================================
+
+;; Compare one text with its fully encoded fragment, and its index value with the reference.
+(def- short-text! ((s str)) -> i64
+  (let* ((n (len s))
+         (v (vec-of s))
+         (f (pct s))
+         ((m !i64-vec) (jc/jptr-validate-into v 0 n n 9 9 7 (jc/jptr-meta-new)))
+         ((k !i64-vec) (jc/jptr-validate-into (vec-of f) 0 (len f) (len f) 9 9 7 (jc/jptr-meta-new)))
+         (rc (jc/jptr-meta-rc m)))
+    (progn
+      (eq! (cat "short index " s) (jc/jptr-parse-array-index v 0 n) (ref-index s 0 0))
+      (eq! (cat "short code " s) (jc/jptr-meta-rc k) rc)
+      (eq! (cat "short offset " s) (i64-vec-ref k 9) (+ 1 (* 3 (i64-vec-ref m 9))))
+      (if (= rc 0)
+        (let ((ts (tokens s 0)))
+          (progn (eq! (cat "short depth " s) (i64-vec-ref m 0) (length ts)) (tokens! f 1 ts)))
+        0))))
+
+;; Every text of up to n characters over the given bytes that extends s; returns how many there are.
+(def- short-tree ((s str) (all (list i64)) (xs (list i64)) (n i64)) -> i64
+  (if (or (= n 0) (null xs))
+    0
+    (let* ((x (cat s (rep (car xs) 1)))
+           (_ (short-text! x))
+           (a (short-tree x all all (- n 1)))
+           (b (short-tree s all (cdr xs) n)))
+      (+ 1 a b))))
+
+;; All 9,331 texts of up to 5 characters over / ~ 0 1 - a.
+(def- test-short-texts () -> i64
+  (let ((all (list 47 126 48 49 45 97)))
+    (progn (short-text! "") (eq! "short count" (+ 1 (short-tree "" all all 5)) 9331))))
+
+;; ============================================================================
+;; Messages and scale
+;; ============================================================================
+
+;; Codes n..0 have distinct texts, none of them the fallback.
+(def- msgs ((rc i64)) -> i64
+  (if (> rc 0)
+    0
+    (progn
+      (ok! "message" (not (equal (jc/jptr-err-msg rc) (jc/jptr-err-msg 99))))
+      (ok! "message differs" (not (equal (jc/jptr-err-msg rc) (jc/jptr-err-msg (- rc 1)))))
+      (msgs (+ rc 1)))))
+
+;; A 1 MiB token, 1 MiB of empty tokens and 1 MiB of escapes run in constant stack.
+(def- test-scale () -> i64
+  (let* ((n 1048576)
+         (v (vec-of (rep 47 n)))
+         (w (u8-vec-set (u8-vec-make n 126) 0 47))
+         ((m !i64-vec) (jc/jptr-validate-into v 0 n n n 0 7 (jc/jptr-meta-new)))
+         ((k !i64-vec) (jc/jptr-validate-into w 0 n n 1 n 7 (jc/jptr-meta-new)))
+         (size (jc/jptr-escape-token-size w 1 (- n 1)))
+         (out (jc/jptr-emit-token-into (u8-vec-make size 0) 0 w 1 (- n 1)))
+         ((k2 !i64-vec) (jc/jptr-validate-into out 0 size size 1 n 7 k)))
+    (progn
+      (list! "deep" m 0 (list n 0 0 0 0 0 0 7 0 n))
+      (list! "wide" k2 0 (list 1 (- n 1) (- n 1) (- n 1) 0 0 0 7 0 size))
+      (eq! "wide back" (jc/jptr-unescape-token-size out 1 (- size 1) 0) (- n 1)))))
+
+;; ============================================================================
+;; Allocation probe
+;; ============================================================================
+
+;; Run every allocation-free entry point n times over the same buffers; 0 when every result is right.
+(def- probe-loop ((v &u8-vec) (n i64) (m !i64-vec) (k !i64-vec) (out !u8-vec)) -> i64
+  (if (<= n 0)
+    0
+    (let* (((m !i64-vec) (jc/jptr-validate-into v 0 15 15 2 9 7 m))
+           (bad (jc/jptr-meta-rc m))
+           (off (i64-vec-ref m 9))
+           ((m !i64-vec) (jc/jptr-validate-into v 0 12 15 2 9 7 m))
+           ((k !i64-vec) (jc/jptr-next-token-into v 0 12 1 k))
+           ((k !i64-vec) (jc/jptr-next-token-into v (i64-vec-ref k 2) 12 1 k))
+           (s (i64-vec-ref k 1))
+           (size (i64-vec-ref k 3))
+           ((out !u8-vec) (jc/jptr-unescape-token-into out 0 v s (- (i64-vec-ref k 2) s) 1))
+           (esc (jc/jptr-escape-token-size out 0 size))
+           ((out !u8-vec) (jc/jptr-emit-token-into out 8 v 9 3))
+           (idx (jc/jptr-parse-array-index v 2 2)))
+      (if (and (= bad -4) (= off 12) (= (jc/jptr-meta-rc m) 0) (= (i64-vec-ref m 1) 5) (= size 3) (= esc 6)
+               (= idx 42) (= (u8-vec-ref out 0) 47) (= (u8-vec-ref out 2) 126) (= (u8-vec-ref out 8) 47)
+               (= (u8-vec-ref out 11) 48))
+        (probe-loop v (- n 1) m k out)
+        n))))
+
+;; Set up the probe, run it n times and report.
+(def- probe ((n i64)) -> str
+  (let ((r (probe-loop (vec-of "#/42/%7E1x~0~%2") n (jc/jptr-meta-new) (jc/jptr-token-new) (u8-vec-make 16 0))))
+    (if (= r 0) "JSON_POINTER_CHECKED_ALLOC_OK" (error (cat "FAIL probe " (str r))))))
+
+;; Zero and 10000 rounds: the difference of their ALLOC_BYTES is what the rounds allocate.
+(def gc-probe-0 () -> str (probe 0))
+;; The 10000-round side of the allocation comparison.
+(def gc-probe-10000 () -> str (probe 10000))
+
+;; Run every group.
+(def main () -> str
+  (progn
+    (test-rfc) (test-counters) (test-syntax-errors) (test-budgets) (test-arguments) (test-reuse) (test-utf8)
+    (test-iterator) (test-unescape) (test-index) (test-emit) (trip-bytes 0) (trip! "")
+    (trip! (all-bytes 0 (strbuf-new 256))) (test-short-texts) (msgs -10) (test-scale)
+    (str! "probe" (gc-probe-10000) "JSON_POINTER_CHECKED_ALLOC_OK")
+    "JSON_POINTER_CHECKED_OK ALL_TESTS_PASSED"))

@@ -1,0 +1,88 @@
+;;; Parity of lib/checked_mods/json_pointer_checked.aln with jtools.jsonpatch (--caps none --strict-types), on all
+;;; 9,331 texts of up to 5 characters over / ~ 0 1 - a and on every byte value: pointer verdict and tokens, token
+;;; unescaping, and token escaping. It is separate from json_pointer_checked_test.aln because jtools.jsonpatch does
+;;; not compile under --check-contracts, where that suite also runs.
+(import json_pointer_checked :as jc)
+(import jtools.jsonpatch :as jpt)
+(import result :as res)
+
+;; Fail loudly unless ok.
+(def- ok! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name))))
+
+;; Copy s[i..) into out.
+(def- put-str ((out !u8-vec) (s str) (i i64)) -> !u8-vec
+  (if (>= i (len s)) out (put-str (u8-vec-set out i (byte s i)) s (+ i 1))))
+
+;; Bytes of s.
+(def- vec-of ((s str)) -> u8-vec (put-str (u8-vec-make (len s) 0) s 0))
+
+;; v[i..e) appended to sb.
+(def- text ((v &u8-vec) (i i64) (e i64) (sb !strbuf)) -> str
+  (if (>= i e) (strbuf-to-str sb) (text v (+ i 1) e (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; One byte as a string.
+(def- chr ((b i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+;; Decoded text of the raw token v[s..s+n), whose size is already known.
+(def- decode ((v &u8-vec) (s i64) (n i64) (size i64)) -> str
+  (text (jc/jptr-unescape-token-into (u8-vec-make size 0) 0 v s n 0) 0 size (strbuf-new size)))
+
+;; Decoded tokens of the valid pointer v from pos, in reverse onto acc.
+(def- tokens ((v &u8-vec) (pos i64) (tok !i64-vec) (acc (list str))) -> (list str)
+  (let* (((k !i64-vec) (jc/jptr-next-token-into v pos (u8-vec-len v) 0 tok))
+         (s (i64-vec-ref k 1))
+         (e (i64-vec-ref k 2)))
+    (if (= (jc/jptr-token-rc k) 1)
+      (let ((x (decode v s (- e s) (i64-vec-ref k 3)))) (tokens v e k (cons x acc)))
+      (reverse acc))))
+
+;; Compare s as a pointer, as an escaped token and as a token to escape.
+(def- parity! ((s str)) -> i64
+  (let* ((n (len s))
+         (v (vec-of s))
+         (size (jc/jptr-unescape-token-size v 0 n 0))
+         (esc (jc/jptr-escape-token-size v 0 n)))
+    (progn
+      (match (jpt/jptr-parse s)
+        ((res/Ok want)
+         (ok! (cat "pointer " s) (and (jc/jptr-valid? v 0 n n n n 0) (equal (tokens v 0 (jc/jptr-token-new) nil) want))))
+        ((res/Err _) (ok! (cat "pointer refusal " s) (not (jc/jptr-valid? v 0 n n n n 0)))))
+      (match (jpt/jptr-unescape s)
+        ((res/Ok want) (ok! (cat "unescape " s) (and (= size (len want)) (equal (decode v 0 n size) want))))
+        ((res/Err _) (ok! (cat "unescape refusal " s) (< size 0))))
+      (match (jpt/jptr-escape s)
+        ((res/Ok want)
+         (ok! (cat "escape " s)
+           (equal (text (jc/jptr-emit-token-into (u8-vec-make esc 0) 0 v 0 n) 0 esc (strbuf-new esc)) (cat "/" want))))
+        ((res/Err e) (error e))))))
+
+;; Every text of up to n characters over the given bytes that extends s; returns how many there are.
+(def- tree ((s str) (all (list i64)) (xs (list i64)) (n i64)) -> i64
+  (if (or (= n 0) (null xs))
+    0
+    (let* ((x (cat s (chr (car xs))))
+           (_ (parity! x))
+           (a (tree x all all (- n 1)))
+           (b (tree s all (cdr xs) n)))
+      (+ 1 a b))))
+
+;; Every byte value as a one-byte text, a token, and next to escapes.
+(def- all-bytes ((b i64)) -> i64
+  (if (> b 255)
+    0
+    (progn
+      (parity! (chr b))
+      (parity! (cat "/" (chr b)))
+      (parity! (cat "/~" (chr b)))
+      (parity! (cat "~0" (chr b) "~1"))
+      (all-bytes (+ b 1)))))
+
+;; Run both sweeps.
+(def main () -> str
+  (let ((all (list 47 126 48 49 45 97)))
+    (progn
+      (parity! "")
+      (ok! "count" (= (tree "" all all 5) 9330))
+      (all-bytes 0)
+      "JSON_POINTER_PARITY_OK ALL_TESTS_PASSED")))
