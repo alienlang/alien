@@ -9,7 +9,6 @@
 (import abi.toolchain :as tc)
 (import result :as res)
 (import sh :as sh)
-(import str :as s)
 (import valgrind_support :as vgs)
 (import touch.fe_sexpr :as sx)
 (import touch.layout_build :as layout-build)
@@ -516,10 +515,19 @@
     (and (equal (hdr/macros-ok (cat "#define A 24" (car suffixes) "\n") (list "#define A 24") nil) valid)
          (babi-int-suffixes-ok? (cdr suffixes) valid))))
 
+;; Escape single quotes for POSIX single-quoted shell strings without importing gradual lib/str.aln.
+(def- babi-sh-esc-sq-loop ((txt str) (pos i64) (acc str)) -> str
+  (let ((i (string-find txt "'" pos)))
+    (if (fx< i 0)
+      (if (fx= pos 0) txt (cat acc (sub txt pos (len txt))))
+      (babi-sh-esc-sq-loop txt (fx+ i 1) (cat acc (sub txt pos i) "'\\''")))))
+
+(def- babi-sh-esc-sq ((txt str)) -> str (babi-sh-esc-sq-loop txt 0 ""))
+
 ;; Distinct working wrappers keep precedence checks meaningful, without assuming any Clang install path.
 (def- babi-clang-wrapper ((path str) (cc str)) -> bool (!fs !exec)
-  (write-file path (cat "#!/bin/sh\nPATH='" (s/replace-all (sh/getenv-or "PATH" "") "'" "'\\''")
-                       "' exec '" (s/replace-all cc "'" "'\\''") "' \"$@\"\n"))
+  (write-file path (cat "#!/bin/sh\nPATH='" (babi-sh-esc-sq (sh/getenv-or "PATH" ""))
+                       "' exec '" (babi-sh-esc-sq cc) "' \"$@\"\n"))
   (sh/chmod "755" path))
 
 ;; Run environment-sensitive selection in a child so each case has an isolated CLANG and CC.
