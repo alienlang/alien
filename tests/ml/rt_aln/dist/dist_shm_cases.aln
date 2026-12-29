@@ -1,0 +1,2034 @@
+;;; Case families and fixtures for the dist_shm_oneshot suite.
+
+(module dist_shm_cases
+  (import dist_shm_mock)
+  (import dist_shm_oneshot :as d)
+  (import dist_shm_plan :as p)
+  (import dist_shm_core :as core)
+  (import dist_shm_dma :as dma)
+  (import dist_shm_cap :as cap)
+  (import dist_shm_graph :as g)
+  (import sh :as sh)
+  (export group-map shapes add-rank blank setup-rank setup strict run arg-n eng-err ints5 ints-n eng-handles run-engine eng-ar eng-cp eng-drain eng-marks eng-enable cleanup registry-tests all-owned good-args not-refused poison-tests late-poison-tests code-rows check-rows code-tests no-comm-tests lost-comm-tests lost-used-tests cap-handle-tests see-slot see-stream see-chan other-handle-tests cap-close-tests os-handle-tests buffer-case dma-tests busy-tests kept-count sweep-run sweep-graph sweep-ready sweep-close sweep-allowed sweep zero-tests sweep-tests veto-tests setup-error-tests real-world on-ranks start-ranks join-ranks rank-main same call all-patterns eager-script cp-script coll wait-stream capture-script chunk-script oneshot-script real-tests os-tests graph-tests replay-tests cp-code-tests graph-code-tests graph-fault-tests calls count-sym word-at! negative-size-tests eligible two-fits negative-launch ring-close-tests fd-tests lane-tests lane-case state-hook race-tests bad-names name-tests name-loop nonce-tests nonce-case same-gpu-tests gpu-case peers! fence-tests fence-of fence-find ar-fence ag-fence clock-rig capture-all replay mark-times never step-clock-tests group-limit-tests sparse-clock-tests epoch-clock-tests mixed-clock cursor-tests repeat-pg stairs subgroup-hash-tests repeat-tests repeat-run frame ring-tests ring-state-tests a2a a2av split-tests ffi-tests ffi-codes r6-tests r7-tests r8-tests zero-digits state-hook)
+
+  ;; ---- Fixtures ----------------------------------------------------------
+
+  ;; Process group of world w: NCCL, graph and one-shot negotiated.
+  (def- group-map ((rank i64) (w i64)) -> any
+    (map 'pg-id 0 'rank rank 'w w 'active t 'aborted nil 'is-nccl t
+         'nccl-comm 99 'owner 1 'timeout-ms 5000 'close-gen 3 'graph-req 1
+         'fx-graph-ok 1 'fx-os-bytes 65536 'fx-os-tmask 1 'fx-os-two 32768
+         'graph-seq 0 'ptx-caps 1))
+
+  ;; Tensors of the single-rank tests: handle, dtype, count and value scale.
+  (def- shapes () -> (list any)
+    '((1 0 1024 1) (2 0 4096 2) (3 0 4096 4) (4 0 1024 1) (5 0 131072 4)
+      (6 0 131072 1) (7 0 64 1) (8 0 64 2) (9 0 64 3) (10 0 64 4)
+      (11 8 131072 4) (12 8 131072 1) (13 0 32768 1) (14 0 32768 2)
+      (15 0 65536 1) (16 0 65536 2) (20 8 8192 1) (21 8 128 1) (22 8 8192 1)))
+
+  ;; Add tensors with known bytes to one rank.
+
+  ;; One rank with a live compute stream.
+  (def- add-rank ((w any) (r i64) (world i64) (xs (list any))) -> any
+    (let* ((x (new-obj w r 'session-stream))
+           (rank (map 'session
+                   (map 'id 1 'is-cuda t 'loaded t 'mock nil 'dl t 'sm 90
+                        'sm-arch "sm_90" 'stream (cdr (car x)) 'dev r 'nccl-loaded t
+                        'fx-enabled t 'dir-fd 3 'session-dir "/tmp/sess"
+                        'capturing nil 'capturing-gid 0 'ts-cap 0)
+                   'groups (map 0 (group-map r world)
+                                1 (merge (group-map 0 1)
+                                    (map 'pg-id 1 'is-nccl nil 'nccl-comm 0)))
+                   'tensors (map) 'sub nil)))
+      (add-tensors (put (cdr x) 'ranks (put (get (cdr x) 'ranks) r rank)) r xs t)))
+
+  ;; Machine without ranks. Auto mode simulates agreeing peers.
+  (def- blank ((auto bool)) -> any
+    (map 'auto auto 'ranks (map) 'regions nil 'objs (map) 'mem nil 'words (map)
+         'names (map) 'workers (map) 'fns (map) 'q (map) 'fired (map)
+         'recorded (map) 'boxes (map) 'gens (map) 'gather (map) 'votes (map)
+         'ipcs (map) 'env (map) 'log nil 'errs nil 'next 268435456 'now 1000
+         'acquired 0 'handles 0 'failed 0 'query 0 'capture-state 0 'quiet t 'drain 1
+         'posix nil 'tflags (map) 'next-fd 0 'event-ms (map) 'async-ms (map)))
+
+  ;; Actor with one rank in a world of four.
+  (def- setup-rank ((r i64)) -> any (!actors !try)
+    (spawn machine (list (add-rank (blank t) r 4 (shapes)))))
+  (def- setup () -> any (!actors !try) (setup-rank 0))
+
+  ;; Finish a test: no violation, whatever the module did with the error.
+  (def- strict ((c any) (label str) (f (list str))) -> (list str) (!actors !try)
+    (let ((errs (see c 'errs)))
+      (send c 'stop)
+      (check (cat label ": strict mock: " (if (null errs) "" (car errs))) (null errs) f)))
+
+  ;; Dispatch shortcut for rank 0.
+  (def- run ((c any) (verb str) (args (list str))) -> any (!actors !try)
+    (if (null (d/dist-shm-verb-owner verb))
+      (run-engine c 0 verb args)
+      (d/dist-shm-oneshot-try-dispatch (state-of c 0) verb args)))
+
+  ;; ---- Engine fixtures for verbs owned by sibling modules ----------------
+  ;; dist_shm_oneshot owns only DIST_TS_CAP, DIST_TWOSHOT, DIST_ONESHOT,
+  ;; SHM_INIT and SHM_DETACH. The SHM DMA/CP verbs belong to
+  ;; dist_shm_dma, the DIST_GRAPH verbs to dist_graph/dg_wire and
+  ;; SHM_ENTER to the ring verbs, so run/call route those verbs to the
+  ;; engine here instead of dispatch. The string parsing mirrors the wire
+  ;; tokens the scenes use; parse errors for those verbs are now the
+  ;; owners' contract, so the fixtures accept the well-formed calls.
+
+  ;; Wire tokens as a pair (ok value) or nil.
+  (def- arg-n ((args (list str)) (i i64)) -> any (if (< i (len args)) (nth i args) nil))
+  (def- eng-err ((want str)) -> any (cons 'err (d/make-rterr "ERR_PARSE" want)))
+  (def- ints5 ((args (list str)) (kinds (list any))) -> any (ints-n args kinds 0 nil))
+  (def- ints-n ((args (list str)) (kinds (list any)) (i i64) (acc (list any))) -> any
+    (cond ((null kinds) (reverse acc))
+          (t (let ((v (if (eq (car kinds) 'u64) (p/dsh-parse-u64 (arg-n args i))
+                         (p/dsh-parse-i64 (arg-n args i) -2147483648 2147483647))))
+               (if (null v) nil (ints-n args (cdr kinds) (+ i 1) (cons v acc)))))))
+  (def- eng-handles ((args (list str)) (i i64) (n i64) (acc (list any))) -> any
+    (cond ((= n 0) (reverse acc))
+          ((null (arg-n args i)) nil)
+          (t (let ((v (p/dsh-parse-u64 (arg-n args i))))
+               (if (null v) nil (eng-handles args (+ i 1) (- n 1) (cons v acc)))))))
+
+  ;; One engine call for a verb owned by a sibling module, or nil when the
+  ;; verb is unknown to every owner (as dispatch answered nil).
+  (def- run-engine ((c any) (r i64) (verb str) (args (list str))) -> any (!actors !try)
+    (cond
+      ((equal verb "SHM_DMA_AG_ASYNC")
+       (let ((q (ints5 args (list 'i32 'u64 'u64 'i32 'i32))))
+         (if (or (null q) (not (= (len args) 5)))
+           (eng-err "SHM_DMA_AG_ASYNC expects pg in_h out_h wait_eid done_eid")
+           (dma/dma-ag! (state-of c r) (nth 0 q) (nth 1 q) (nth 2 q) (nth 3 q) (nth 4 q)))))
+      ((equal verb "SHM_DMA_RS_ASYNC")
+       (let ((q (ints5 args (list 'i32 'u64 'u64 'i32 'i32))))
+         (if (or (null q) (not (= (len args) 5)))
+           (eng-err "SHM_DMA_RS_ASYNC expects pg in_h out_h wait_eid done_eid")
+           (dma/dma-reduce! (state-of c r) (nth 0 q) (nth 1 q) (nth 2 q) nil nil 0 0 (nth 3 q) (nth 4 q)))))
+      ((equal verb "SHM_DMA_AR_ASYNC") (eng-ar c r args))
+      ((equal verb "SHM_DMA_SYNC")
+       (let ((pg (p/dsh-parse-i64 (arg-n args 0) 0 15)))
+         (if (or (not (= (len args) 1)) (null pg))
+           (eng-err "SHM_DMA_SYNC expects pg_id")
+           (d/dist-shm-dma-sync! (state-of c r) pg))))
+      ((equal verb "SHM_CP_PREPARE")
+       (let ((q (ints5 args (list 'i32 'u64 'u64))))
+         (if (or (null q) (not (= (len args) 3)))
+           (eng-err "SHM_CP_PREPARE expects pg kv_bytes dkv_bytes")
+           (dma/cp-prepare! (state-of c r) (nth 0 q) (nth 1 q) (nth 2 q)))))
+      ((equal verb "SHM_CP_KV_DONE")
+       (let ((q (ints5 args (list 'i32 'i32))))
+         (if (or (null q) (not (= (len args) 2)))
+           (eng-err "SHM_CP_KV_DONE expects pg slot")
+           (dma/cp-xfer! (state-of c r) 2 (nth 0 q) (nth 1 q) 0 0 0 0 nil verb))))
+      ((equal verb "SHM_CP_DKV_START")
+       (let ((q (ints5 args (list 'i32 'i32 'u64))))
+         (if (or (null q) (not (= (len args) 3)))
+           (eng-err "SHM_CP_DKV_START expects pg n_steps unit_elems")
+           (dma/cp-dkv-start! (state-of c r) (nth 0 q) (nth 1 q) (nth 2 q)))))
+      ((equal verb "SHM_CP_KV_PUT") (eng-cp c r args 6))
+      ((equal verb "SHM_CP_KV_GET") (eng-cp c r args 7))
+      ((equal verb "SHM_CP_DKV_PUT") (eng-cp c r args 10))
+      ((equal verb "SHM_CP_DKV_GET") (eng-cp c r args 11))
+      ((equal verb "DIST_GRAPH_DRAIN") (eng-drain c r args))
+      ((equal verb "DIST_GRAPH_MARKS") (eng-marks c r args))
+      ((equal verb "DIST_GRAPH_ENABLE") (eng-enable c r args))
+      ((equal verb "SHM_ENTER")
+       (if (not (= (len args) 0))
+         (eng-err "SHM_ENTER takes no args")
+         (d/dist-shm-ring-enter! (state-of c r))))
+      (t nil)))
+
+  (def- eng-ar ((c any) (r i64) (args (list str))) -> any (!actors !try)
+    (let ((slice (= (len args) 8)))
+      (if (and (not (= (len args) 6)) (not slice))
+        (eng-err "SHM_DMA_AR_ASYNC expects pg in_h out_h op wait_eid done_eid [elem_off numel]")
+        (let* ((pg (p/dsh-parse-i64 (arg-n args 0) -2147483648 2147483647))
+               (a (p/dsh-parse-u64 (arg-n args 1)))
+               (b (p/dsh-parse-u64 (arg-n args 2)))
+               (wait (p/dsh-parse-i64 (arg-n args 4) -2147483648 2147483647))
+               (done (p/dsh-parse-i64 (arg-n args 5) -2147483648 2147483647))
+               (off (if slice (p/dsh-parse-i64 (arg-n args 6) -9223372036854775808 9223372036854775807) 0))
+               (n (if slice (p/dsh-parse-i64 (arg-n args 7) -9223372036854775808 9223372036854775807) 0)))
+          (if (or (null pg) (null a) (null b) (null wait) (null done) (null off) (null n))
+            (eng-err "SHM_DMA_AR_ASYNC expects pg in_h out_h op wait_eid done_eid [elem_off numel]")
+            (dma/dma-reduce! (state-of c r) pg a b (arg-n args 3) slice off n wait done))))))
+
+  (def- eng-cp ((c any) (r i64) (args (list str)) (vid i64)) -> any (!actors !try)
+    (let* ((verb (nth (- vid 1) (list "SHM_DMA_AG_ASYNC" "SHM_DMA_RS_ASYNC" "SHM_DMA_AR_ASYNC" "SHM_DMA_SYNC"
+                                      "SHM_CP_PREPARE" "SHM_CP_KV_PUT" "SHM_CP_KV_GET" "SHM_CP_KV_DONE"
+                                      "SHM_CP_DKV_START" "SHM_CP_DKV_PUT" "SHM_CP_DKV_GET")))
+           (want (nth (- vid 1) (list "pg in_h out_h wait_eid done_eid" "pg in_h out_h wait_eid done_eid"
+                                      "pg in_h out_h op wait_eid done_eid [elem_off numel]" "pg_id"
+                                      "pg kv_bytes dkv_bytes" "pg slot wait_eid done_eid n h0 ..."
+                                      "pg src slot wait_eid done_eid n h0 ..." "pg slot"
+                                      "pg n_steps unit_elems" "pg dst step wait_eid done_eid n h0 ..."
+                                      "pg wait_eid done_eid n h0 ...")))
+           (bad (eng-err (cat verb " expects " want))))
+      (cond
+        ((= vid 6)
+         (let* ((q (ints5 args (list 'i32 'i32 'i32 'i32)))
+                (n (p/dsh-parse-i64 (arg-n args 4) 1 4))
+                (hs (and n (eng-handles args 5 n nil))))
+           (if (or (null q) (null n) (null hs) (not (= (len args) (+ 5 n)))) bad
+               (dma/cp-xfer! (state-of c r) 0 (nth 0 q) (nth 1 q) 0 (nth 2 q) (nth 3 q) n hs verb))))
+        ((or (= vid 7) (= vid 10))
+         (let* ((q (ints5 args (list 'i32 'i32 'i32 'i32 'i32)))
+                (n (p/dsh-parse-i64 (arg-n args 5) 1 4))
+                (hs (and n (eng-handles args 6 n nil))))
+           (cond
+             ((or (null q) (null n) (null hs) (not (= (len args) (+ 6 n)))
+                  (and (= vid 10) (not (= n 2)) (not (= n 4)))) bad)
+             ((= vid 7)
+              (dma/cp-xfer! (state-of c r) 1 (nth 0 q) (nth 2 q) (nth 1 q) (nth 3 q) (nth 4 q) n hs verb))
+             (t
+              (dma/cp-xfer! (state-of c r) 3 (nth 0 q) (nth 1 q) (nth 2 q) (nth 3 q) (nth 4 q) n hs verb)))))
+        (t (let* ((q (ints5 args (list 'i32 'i32 'i32)))
+                  (n (p/dsh-parse-i64 (arg-n args 3) 2 4))
+                  (hs (and n (eng-handles args 4 n nil))))
+             (if (or (null q) (null n) (null hs) (not (= (len args) (+ 4 n)))
+                     (and (not (= n 2)) (not (= n 4)))) bad
+               (dma/cp-xfer! (state-of c r) 4 (nth 0 q) 0 0 (nth 1 q) (nth 2 q) n hs verb)))))))
+
+  (def- eng-drain ((c any) (r i64) (args (list str))) -> any (!actors !try)
+    (let ((v (cond ((= (len args) 0) 0)
+                   ((= (len args) 1) (p/dsh-parse-i64 (arg-n args 0) 0 2147483647))
+                   (t nil))))
+      (if (null v)
+        (eng-err "DIST_GRAPH_DRAIN expects [wait_ms]")
+        (d/dist-graph-drain! (state-of c r) (if (> v 25000) 25000 v)))))
+
+  (def- eng-marks ((c any) (r i64) (args (list str))) -> any (!actors !try)
+    (let ((pg (p/dsh-parse-i64 (arg-n args 0) -2147483648 2147483647))
+          (stride (p/dsh-parse-i64 (arg-n args 1) 1 65536)))
+      (if (or (not (= (len args) 2)) (null pg) (null stride))
+        (eng-err "DIST_GRAPH_MARKS expects pg stride (1..65536)")
+        (d/dist-graph-set-marks! (state-of c r) pg stride))))
+
+  (def- eng-enable ((c any) (r i64) (args (list str))) -> any (!actors !try)
+    (let ((pg (p/dsh-parse-i64 (arg-n args 0) -2147483648 2147483647))
+          (v (p/dsh-parse-i64 (arg-n args 1) 0 1)))
+      (if (or (not (= (len args) 2)) (null pg) (null v))
+        (eng-err "DIST_GRAPH_ENABLE expects pg 0|1")
+        (d/dist-graph-set-enable! (state-of c r) pg v))))
+
+  (def- cleanup ((c any)) -> any (!actors !try) (d/dist-shm-cleanup-all! (state-of c 0)))
+
+  ;; ---- Verbs, tags and arguments -----------------------------------------
+
+  ;; Names, owners and the tag table.
+  (def- registry-tests ((f (list str))) -> (list str) (!try !actors)
+    (let* ((c (setup)) (names (d/dist-shm-verb-names))
+           (reg (d/dist-shm-register-tags! (map "PING" 'core)))
+           (dup (xa-try (lambda () -> any
+                          (d/dist-shm-register-tags! (map "SHM_INIT" 'other))))))
+      (->> f
+        (check "five verbs" (= (len names) 5))
+        (check "old name" (equal names (d/dist-shm-oneshot-verb-names)))
+        (check "owner" (all-owned names))
+        (check "no prefix claim"
+               (and (null (d/dist-shm-verb-owner "SHM_")) (null (d/dist-shm-verb-owner "SHM_INIT2"))
+                    (null (d/dist-shm-verb-owner "DIST_INIT")) (null (d/dist-shm-verb-owner ""))))
+        (check "tags" (and (= (len reg) 6) (eq (get reg "SHM_DETACH") 'shm)
+                           (eq (get reg "PING") 'core)))
+        (check "duplicate tag" (and (eq (at dup 0) 'err)
+                                    (has2 (str (at dup 1)) "registered twice: SHM_INIT")))
+        (check "unknown verbs"
+               (and (null (run c "DIST_NOPE" nil)) (null (run c "NCCL_SYNC" nil))
+                    (null (run c "DIST_GRAPH_NOPE" nil)) (null (run c "SHM_NOPE" nil))
+                    (null (run c "DIST_TWOSHOTS" nil)) (null (run c "SHUTDOWN" nil))))
+        (check "unknown verb makes no call" (null (see c 'log)))
+        (strict c "registry"))))
+  (def- all-owned ((xs (list str))) -> bool
+    (or (null xs) (and (eq (d/dist-shm-verb-owner (car xs)) 'shm) (all-owned (cdr xs)))))
+
+  ;; A valid argument list for each owned verb, so only the gate can refuse it.
+  (def- good-args () -> (list any)
+    '(("DIST_TS_CAP" "16") ("DIST_TWOSHOT" "0" "8192") ("DIST_ONESHOT" "0" "65536" "host")
+      ("SHM_INIT") ("SHM_DETACH")))
+
+  ;; Verbs whose reply isn't exactly this error.
+  (def- not-refused ((c any) (xs (list any)) (want str) (msg str)) -> (list str) (!actors !try)
+    (if (null xs) nil
+      (let ((r (run c (car (car xs)) (cdr (car xs)))) (rest (not-refused c (cdr xs) want msg)))
+        (if (fails r want msg) rest (cons (car (car xs)) rest)))))
+
+  ;; As on the wire, a poisoned session refuses all five owned verbs before
+  ;; it parses anything or calls the driver. SHUTDOWN isn't one of them.
+  (def- poison-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (init (run c "SHM_INIT" nil)))
+      (ask c (list 'edit (self) 'global (list 0 'ring (map 'active t))))
+      (set! c 'log nil)
+      (sess! c (map 'poisoned t))
+      (let* ((open (not-refused c (good-args) "ERR_SESSION_POISONED" "session is poisoned"))
+             (bad-args (run c "DIST_TS_CAP" (list "x"))) (quiet (null (see c 'log))))
+        (sess! c (map 'poisoned nil 'inproc t))
+        (let* ((shm (run c "SHM_INIT" nil)) (dist (run c "DIST_TS_CAP" (list "3"))))
+          (sess! c (map 'poisoned t))
+          (let ((both (run c "SHM_DETACH" nil)))
+            (->> f
+              (check "ring before poison" (is-ok init))
+              (check (cat "poison gate open for " (string-join open ",")) (null open))
+              (check "poison before parse" (code bad-args "ERR_SESSION_POISONED"))
+              (check "poison gate makes no call" quiet)
+              (check "in-process SHM" (fails shm "ERR_UNSUPPORTED"
+                                         "SHM transport verbs are not available in-process"))
+              (check "in-process DIST" (payload dist "3"))
+              (check "in-process before poison" (code both "ERR_UNSUPPORTED"))
+              (strict c "poison")))))))
+
+  ;; A verb that poisons the session reports the poison, not its own result.
+  (def- late-poison-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (ag (run c "SHM_DMA_AG_ASYNC" (list "0" "1" "2" "0" "1"))))
+      (set! c 'drain-fail t)
+      (let ((r (run c "SHM_DMA_SYNC" (list "0"))) (c2 (setup)))
+        (set! c2 'drain -1)
+        (let ((dr (run c2 "DIST_GRAPH_DRAIN" nil)))
+          (->> f
+            (check "late poison setup" (is-ok ag))
+            (check "late poison code" (fails r "ERR_SESSION_POISONED"
+                                        "SHM_DMA_SYNC detected peer fault or CUDA stream error"))
+            (check "drain poison" (fails dr "ERR_SESSION_POISONED"
+              "an aborted CUDA Graph replay did not drain within its bound: session poisoned"))
+            (strict c "late poison") (strict c2 "drain poison"))))))
+
+  ;; Exact error of one bad request per row: (verb args code message).
+  ;; Exact error of one bad request per owned-verb row: (verb args code message).
+  ;; The stripped verbs (SHM DMA/CP, DIST_GRAPH, SHM_ENTER) are the sibling
+  ;; owners' parse contract now, so their rows must live in those modules'
+  ;; tests, not here.
+  (def- code-rows () -> (list any)
+    '(("DIST_TS_CAP" ("33") "ERR_PARSE" "DIST_TS_CAP expects cap in 0..32")
+      ("DIST_TWOSHOT" ("0" "1048578") "ERR_PARSE" "DIST_TWOSHOT expects pg bytes|-1")
+      ("DIST_ONESHOT" ("0" "1" "bogus") "ERR_PARSE" "DIST_ONESHOT expects pg bytes|-1 [auto|host|p2p|multimem]")
+      ("DIST_ONESHOT" ("9" "1") "ERR_INVALID_ARG" "invalid or inactive pg_id 9")
+      ("SHM_INIT" ("x") "ERR_PARSE" "SHM_INIT expects optional cap_bytes")
+      ("SHM_INIT" ("1" "2") "ERR_PARSE" "SHM_INIT expects optional cap_bytes")
+      ("SHM_DETACH" ("1") "ERR_PARSE" "SHM_DETACH takes no args")
+      ("SHM_DETACH" () "ERR_INVALID_ARG" "SHM_DETACH requires active SHM session")))
+
+  ;; Check every row, naming the ones that differ.
+  (def- check-rows ((c any) (rows (list any)) (f (list str))) -> (list str) (!actors !try)
+    (if (null rows) f
+      (let* ((x (car rows)) (r (run c (car x) (nth 1 x))))
+        (check-rows c (cdr rows)
+          (check (cat "code of " (car x) " " (string-join (nth 1 x) " ") ": "
+                      (if (is-ok r) "ok" (cat (d/rterr-code (cdr r)) " " (d/rterr-msg (cdr r)))))
+                 (fails r (nth 2 x) (nth 3 x)) f)))))
+
+  ;; Every parse, group, handle and state error, then the session gates.
+  (def- code-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (f1 (check-rows c (code-rows) f)))
+      (sess! c (map 'capturing t 'capturing-gid 1))
+      (let* ((sync (run c "SHM_DMA_SYNC" (list "x"))) (ag (run c "SHM_DMA_AG_ASYNC" (list "0" "1" "2" "0" "1")))
+             (ar (run c "SHM_DMA_AR_ASYNC" (list "0" "5" "6" "sum" "0" "1"))))
+        (sess! c (map 'capturing nil 'is-cuda nil))
+        (let ((cpu (run c "SHM_CP_KV_DONE" (list "0" "0"))))
+          (sess! c (map 'is-cuda t 'sm 75 'sm-arch "sm_75"))
+          (let ((old (run c "SHM_CP_PREPARE" (list "0" "1" "1"))))
+            (sess! c (map 'sm 90)) (group! c 0 (map 'aborted t))
+            (let ((dead (run c "SHM_DMA_AG_ASYNC" (list "0" "1" "2" "0" "1"))))
+              (->> f1
+                (check "capture before parse" (fails sync "ERR_PARSE" "SHM_DMA_SYNC expects pg_id"))
+                (check "AG capture" (fails ag "ERR_CAPTURE" "FSDP async collectives cannot run during CUDA Graph capture"))
+                (check "AR capture" (fails ar "ERR_CAPTURE" "SHM_DMA_AR_ASYNC cannot run during CUDA Graph capture"))
+                (check "no CUDA" (fails cpu "ERR_NO_CUDA" "FSDP async collective requires a CUDA session"))
+                (check "old device" (fails old "ERR_INVALID_ARG" "FSDP async collectives require sm_80+ (got sm_75)"))
+                (check "aborted group" (fails dead "ERR_DIST_GROUP_ABORTED" "process group 0 is aborted"))
+                (strict c "codes"))))))))
+
+  ;; ---- Missing handles ---------------------------------------------------
+
+  ;; Every eager and CP path without a communicator. The mock would also refuse
+  ;; the call, so a clean record proves that no driver saw the zero handle.
+  (def- no-comm-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)))
+      (group! c 0 (map 'nccl-comm 0 'pg-id 0))
+      (let* ((ag (run c "SHM_DMA_AG_ASYNC" (list "0" "1" "2" "0" "1")))
+             (rs (run c "SHM_DMA_RS_ASYNC" (list "0" "3" "4" "0" "1")))
+             (ar (run c "SHM_DMA_AR_ASYNC" (list "0" "5" "6" "sum" "0" "1")))
+             (cp (run c "SHM_CP_PREPARE" (list "0" "4096" "4096")))
+             (cap (d/dist-shm-cap-ensure! (state-of c 0) 0))
+             (ready (d/dist-shm-cap-ready (state-of c 0) 0))
+             (os (d/dist-oneshot-after-exchange! (state-of c 0) 0 1))
+             (decl (d/dist-graph-decl-ok (state-of c 0) 0)))
+        (sess! c (map 'capturing t 'capturing-gid 1))
+        (let* ((gc (d/dist-graph-capture! (state-of c 0) 1 0 1 "sum" 0 1 4))
+               (log (see c 'log)))
+          (->> f
+            (check "AG without comm" (fails ag "ERR_INVALID_ARG" "SHM_DMA_AG_ASYNC: requires active NCCL process group"))
+            (check "RS without comm" (fails rs "ERR_INVALID_ARG" "SHM_DMA_RS_ASYNC: requires active NCCL process group"))
+            (check "AR without comm" (fails ar "ERR_INVALID_ARG" "SHM_DMA_AR_ASYNC: requires active NCCL process group"))
+            (check "CP without comm" (fails cp "ERR_INVALID_ARG" "SHM_CP_PREPARE requires active NCCL process group"))
+            (check "capture DMA without comm" (and (is-ok cap) (not ready)))
+            (check "one-shot without comm" (is-ok os))
+            (check "declare without comm" (msg-has decl "must be a live NCCL process group"))
+            (check "capture without comm" (msg-has gc "needs an NCCL process group"))
+            (check "no setup without comm" (and (null (member 'allgather-rec log)) (null (member 'cu-mem-alloc log))))
+            (strict c "no comm"))))))
+
+  ;; A graph whose group lost its communicator, for replay and verification.
+  (def- lost-comm-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)))
+      (sess! c (map 'capturing t 'capturing-gid 1))
+      (let ((cap (d/dist-graph-capture! (state-of c 0) 2 0 1 nil 0 1 2)))
+        (sess! c (map 'capturing nil 'capturing-gid 0))
+        (d/dist-graph-note-abort! (state-of c 0) 1)
+        (group! c 0 (map 'nccl-comm 0)) (set! c 'log nil)
+        (let* ((run-r (d/dist-graph-run! (state-of c 0) 1 1 nil nil))
+               (end-r (d/dist-graph-end-verify! (state-of c 0) 1 (ok t)))
+               (joined (d/dist-graph-join-pending! (state-of c 0) "failed"))
+               (called (see c (list 'logged 'dist-preflight))))
+          (d/dist-graph-abort-stuck! (state-of c 0) 1)
+          (let ((aborted (see c (list 'logged 'nccl-comm-abort))))
+            (d/dist-graph-release! (state-of c 0) 1)
+            (->> f
+              (check "capture before loss" (is-ok cap))
+              (check "replay without comm" (fails run-r "ERR_DIST_GROUP_ABORTED" "CUDA Graph 1: process group 0 is aborted"))
+              (check "verify without comm" (code end-r "ERR_DIST_GROUP_ABORTED"))
+              (check "join without comm" (payload joined "failed"))
+              (check "no exchange without comm" (not called))
+              (check "no NCCL abort without comm" (not aborted))
+              (check "marks freed" (null (see c (list 'live 0))))
+              (strict c "lost comm")))))))
+
+  ;; A second captured group without a communicator, next to a healthy one.
+  (def- lost-used-tests ((f (list str))) -> (list str) (!actors !try)
+    (let ((c (setup)))
+      (group! c 2 (merge (group-map 0 4) (map 'pg-id 2)))
+      (d/dist-graph-declare! (state-of c 0) 1 0)
+      (sess! c (map 'capturing t 'capturing-gid 1))
+      (chan! c 'graphs 1 (map 'pg 0 'gen 3 'declared t 'n 1 'used 5 'try-pg -1
+                              'used-gen (map 0 3 2 3) 'first-pg 2 'colls (list (list 0 0 2))))
+      (sess! c (map 'capturing nil 'capturing-gid 0))
+      (group! c 2 (map 'nccl-comm 0))
+      (let ((a (d/dist-graph-end-verify! (state-of c 0) 1 (ok t))))
+        (group! c 2 (map 'nccl-comm 99 'close-gen 4))
+        (let ((b (d/dist-graph-end-verify! (state-of c 0) 1 (ok t))))
+          (->> f
+            (check "used group without comm" (fails a "ERR_DIST_GROUP_ABORTED"
+              "CUDA Graph 1 captured collectives of process group 2, which is aborted since; CGRAPH_FREE it and re-capture"))
+            (check "used group reopened" (fails b "ERR_DIST_GROUP_ABORTED"
+              "CUDA Graph 1 captured collectives of process group 2, which is destroyed since; CGRAPH_FREE it and re-capture"))
+            (strict c "used groups"))))))
+
+  ;; Capture DMA channel with one missing event, generation or function.
+  (def- cap-handle-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (a (see-slot c 5)) (b (see-slot c 6)))
+      (set! c 'env (map "ALIEN_ML_SHM_DMA_MIN_BYTES" "0"))
+      (let* ((first (d/dist-shm-cap-coll! (state-of c 0) 0 1 a b 0 (see-stream c)))
+             (ev (num (see-chan c 'cap 0) 'ev-done)) (order (num (see-chan c 'cap 0) 'ev-cap-order))
+             (gen (num (see-chan c 'cap 0) 'dma-gen)))
+        (chan! c 'cap 0 (map 'ev-done 0))
+        (let ((wait (d/dist-shm-cap-coll! (state-of c 0) 0 1 a b 0 (see-stream c))))
+          (chan! c 'cap 0 (map 'has-ev-done nil))
+          (let* ((rec (d/dist-shm-cap-coll! (state-of c 0) 0 1 a b 0 (see-stream c)))
+                 (poisoned (get (see c (list 'rank 0 'session)) 'poisoned)))
+            (sess! c (map 'poisoned nil 'capturing t 'capturing-gid 1))
+            (chan! c 'cap 0 (map 'ev-done ev 'ev-cap-order 0 'cap-has-prev t))
+            (let ((no-order (d/dist-shm-cap-coll! (state-of c 0) 0 1 a b 0 (see-stream c))))
+              (chan! c 'cap 0 (map 'ev-cap-order order 'dma-gen 0))
+              (let ((no-gen (d/dist-shm-cap-coll! (state-of c 0) 0 1 a b 0 (see-stream c))))
+                (sess! c (map 'capturing nil 'capturing-gid 0))
+                (chan! c 'cap 0 (map 'dma-gen gen))
+                (cleanup c)
+                (->> f
+                  (check "capture collective" (payload first t))
+                  (check "wait for zero event" (fails wait "ERR_CUDA" "SHM DMA ev_done wait failed"))
+                  (check "record of zero event" (and poisoned (fails rec "ERR_SESSION_POISONED" "SHM DMA ev_done record failed")))
+                  (check "zero order event" (payload no-order t))
+                  (check "zero generation" (fails no-gen "ERR_DIST_INVALID" "missing DMA generation"))
+                  (check "capture channel freed" (null (see c (list 'live 0))))
+                  (strict c "capture handles")))))))))
+  (def- see-slot ((c any) (h i64)) -> any (!actors !try) (get (see c (list 'rank 0 'tensors)) h))
+  (def- see-stream ((c any)) -> any (!actors !try) (get (see c (list 'rank 0 'session)) 'stream))
+  (def- see-chan ((c any) (k sym) (id i64)) -> any (!actors !try)
+    (get (get (see c (list 'rank 0 'sub)) k) id))
+
+  ;; Fallback RMSNorm, missing setup buffers and a graph without a tail mark.
+  (def- other-handle-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (c2 (setup)) (c3 (setup)))
+      (set! c 'no-kernel "alien_dma_rmsnorm_bf16")
+      (let* ((none (d/dist-shm-rmsnorm-ready (state-of c 0) 0))
+             (some (d/dist-shm-rmsnorm-ready (state-of c2 0) 0))
+             (os0 (d/dist-oneshot-after-exchange! (state-of c3 0) 0 1))
+             (info (d/dist-oneshot-pg-info (state-of c3 0) 0)))
+        (d/dist-graph-declare! (state-of c 0) 2 0)
+        (d/dist-graph-release! (state-of c 0) 2)
+        (->> f
+          (check "RMSNorm without a function" (not none))
+          (check "RMSNorm with a function" some)
+          (check "one-shot without setup buffers" (and (is-ok os0) (has2 info "oneshot=0") (has2 info "oneshot_reason=alloc")))
+          (check "no buffers, no exchange" (not (see c3 (list 'logged 'allgather-rec))))
+          (check "release without marks" (not (see c (list 'logged 'dg-destroy-events))))
+          (strict c "rmsnorm") (strict c2 "rmsnorm ready") (strict c3 "setup buffers")))))
+
+  ;; Close of a capture channel whose done event is missing: the drain gets no
+  ;; zero event, the session is poisoned, and a second close does nothing.
+  (def- cap-close-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (made (d/dist-shm-cap-ensure! (state-of c 0) 0)))
+      (chan! c 'cap 0 (map 'ev-done 0 'has-ev-done t 'dma-gen 0))
+      (set! c 'graph-groups (map 'mask 1 'gens (map) 'p2p 0))
+      (let* ((stale (d/dist-shm-cap-graph-validate (state-of c 0) 3)) (sync (d/dist-shm-sync-all! (state-of c 0)))
+             (healthy (null (get (see c (list 'rank 0 'session)) 'poisoned))))
+        (d/dist-shm-group-closing! (state-of c 0) 0)
+        (let ((poisoned (get (see c (list 'rank 0 'session)) 'poisoned)))
+          (set! c 'log nil)
+          (let* ((again (d/dist-shm-group-closing! (state-of c 0) 0)) (drained (see c (list 'logged 'drain-cu))))
+            (->> f
+              (check "capture made" (is-ok made)) (check "generation zero is stale" (code stale "ERR_DIST_INVALID"))
+              (check "sync without the event" (and healthy (is-ok sync)))
+              (check "close without the event poisons" poisoned)
+              (check "second close" (and (is-ok again) (not drained)))
+              (strict c "capture close")))))))
+
+  ;; One of the two setup buffers is missing, or the communicator goes away in
+  ;; the middle of setup without an abort of the group.
+  (def- os-handle-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((a (buffer-case (map 'gscratch 0))) (b (buffer-case (map 'gstage 0))) (c (setup)))
+      (d/dist-oneshot-req (state-of c 0) 0)
+      (set! c 'lose-comm t) (set! c 'fail 'allgather-rec)
+      (let ((lost (d/dist-oneshot-after-exchange! (state-of c 0) 0 1)))
+        (cleanup c)
+        (->> f
+          (check "setup without scratch" a) (check "setup without stage" b)
+          (check "communicator lost in setup" (fails lost "ERR_CUDA" "one-shot channel setup (pg 0): injected"))
+          (check "lost setup freed" (null (see c (list 'live 0))))
+          (strict c "lost communicator")))))
+  (def- buffer-case ((m any)) -> bool (!actors !try)
+    (let ((c (setup)))
+      (d/dist-oneshot-req (state-of c 0) 0)
+      (ask c (list 'edit (self) 'global (list 0 'os-global m)))
+      (d/dist-oneshot-after-exchange! (state-of c 0) 0 1)
+      (let ((good (and (has2 (d/dist-oneshot-pg-info (state-of c 0) 0) "oneshot_reason=alloc")
+                       (not (see c (list 'logged 'allgather-rec))) (null (see c 'errs)))))
+        (send c 'stop) good)))
+
+  ;; ---- Eager DMA on one rank ---------------------------------------------
+
+  ;; Collectives, the worker, faults and the aborted group after them.
+  (def- dma-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup))
+           (ag (run c "SHM_DMA_AG_ASYNC" (list "0" "1" "2" "0" "1")))
+           (rs (run c "SHM_DMA_RS_ASYNC" (list "0" "3" "4" "1" "2")))
+           (wk (d/dist-shm-rs-worker-step! (state-of c 0) 0))
+           (ar (run c "SHM_DMA_AR_ASYNC" (list "0" "5" "6" "mean" "0" "1" "0" "131072")))
+           (wk2 (d/dist-shm-rs-worker-step! (state-of c 0) 0))
+           (small (run c "SHM_DMA_AR_ASYNC" (list "0" "7" "8" "sum" "0" "1")))
+           (part (run c "SHM_DMA_AR_ASYNC" (list "0" "7" "8" "sum" "0" "1" "16" "16")))
+           (sync (run c "SHM_DMA_SYNC" (list "0"))) (n (len (see c (list 'live 0)))))
+      (set! c 'fail 'cu-memcpy-dtoh)
+      (let ((bad-ag (run c "SHM_DMA_AG_ASYNC" (list "0" "1" "2" "0" "1"))))
+        (set! c 'fail nil)
+        (let* ((prior (run c "SHM_DMA_AG_ASYNC" (list "0" "1" "2" "0" "1")))
+               (gone (run c "SHM_DMA_AG_ASYNC" (list "0" "1" "2" "0" "1")))
+               (after (run c "SHM_DMA_SYNC" (list "0")))
+               (closed (d/dist-shm-group-closing! (state-of c 0) 0)))
+          (->> f
+            (check "AG" (payload ag "")) (check "RS" (payload rs ""))
+            (check "RS worker" (payload wk t)) (check "AR slice" (payload ar ""))
+            (check "AR worker" (payload wk2 t))
+            (check "small AR uses NCCL" (and (payload small "") (see c (list 'logged 'streams-nccl-async))))
+            (check "small slice uses a lane" (and (payload part "") (see c (list 'logged 'streams-lane-launch))))
+            (check "sync" (payload sync ""))
+            (check "channel objects" (= n 10))
+            (check "D2H fault" (fails bad-ag "ERR_CUDA" "SHM_DMA_AG_ASYNC: D2H upload failed"))
+            (check "prior fault" (fails prior "ERR_DIST_TIMEOUT" "SHM_DMA_AG_ASYNC: channel faulted on prior collective"))
+            (check "fault aborted the group" (code gone "ERR_DIST_GROUP_ABORTED"))
+            (check "sync sees fault" (fails after "ERR_DIST_TIMEOUT" "SHM_DMA_SYNC detected peer fault or CUDA stream error"))
+            (check "faulted close" (payload closed nil))
+            (check "close frees everything" (null (see c (list 'live 0))))
+            (strict c "eager DMA"))))))
+
+  ;; A drain that fails poisons the session. The registered mapping and pinned
+  ;; buffer stay for the GPU, while the names still go away.
+  (def- busy-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (ag (run c "SHM_DMA_AG_ASYNC" (list "0" "1" "2" "0" "1"))))
+      (set! c 'drain-fail t)
+      (let* ((closed (d/dist-shm-group-closing! (state-of c 0) 0)) (kept (kept-count (see c 'regions))))
+        (->> f
+          (check "busy setup" (is-ok ag))
+          (check "busy close" (payload closed nil))
+          (check "busy memory is kept" (= kept 2))
+          (check "busy streams are kept" (not (see c (list 'logged 'cu-streams-destroy))))
+          (strict c "busy close")))))
+  (def- kept-count ((rs (list any))) -> i64
+    (cond ((null rs) 0) ((get (car rs) 'kept) (+ 1 (kept-count (cdr rs))))
+          (t (kept-count (cdr rs)))))
+
+  ;; ---- Failure sweeps ----------------------------------------------------
+
+  ;; Start each kind of setup on a fresh machine.
+  (def- sweep-run ((c any) (r i64) (kind sym)) -> any (!actors !try)
+    (case kind
+      ((dma) (call c r "SHM_DMA_AG_ASYNC" (list "0" "1" "2" "0" "1")))
+      ((cp) (call c r "SHM_CP_PREPARE" (list "0" "4096" "4096")))
+      ((cap) (d/dist-shm-cap-ensure! (state-of c r) 0))
+      ((ring) (call c r "SHM_INIT" nil))
+      ((graph) (sweep-graph c r))
+      (else (d/dist-oneshot-req (state-of c r) 0)
+            (d/dist-oneshot-after-exchange! (state-of c r) 0 1))))
+
+  ;; Capture with an allocated output, sparse marks and the final step.
+  (def- sweep-graph ((c any) (r i64)) -> any (!actors !try)
+    (progn
+      (sess! c (map 'capturing t 'capturing-gid 1))
+      (d/dist-graph-capture! (state-of c r) 1 0 1 "sum" 0 1 0)
+      (let ((x (d/dist-graph-capture! (state-of c r) 2 0 2 nil 0 1 2)))
+        (d/dist-graph-pre-end! (state-of c r) 1)
+        (sess! c (map 'capturing nil 'capturing-gid 0)) x)))
+
+  ;; Did the setup produce a ready channel?
+  (def- sweep-ready ((c any) (r i64) (kind sym)) -> bool (!actors !try)
+    (let ((sub (see c (list 'rank r 'sub))))
+      (case kind
+        ((dma) (eq (get (get (get sub 'dma) 0) 'state) 'ready))
+        ((cp) (eq (get (get (get sub 'dma) 0) 'cp-state) 'ready))
+        ((cap) (eq (get (get (get sub 'cap) 0) 'state) 'ready))
+        ((ring) (not (null (get sub 'ring))))
+        ((graph) t)
+        (else (eq (get (get (get sub 'os) 0) 'state) 'ready)))))
+
+  ;; Release everything a session holds, as the runtime does at shutdown.
+  (def- sweep-close ((c any) (r i64)) -> any (!actors !try)
+    (progn (d/dist-graph-release! (state-of c r) 1)
+           (d/shm-ring-cleanup! (state-of c r))
+           (d/dist-shm-cleanup-all! (state-of c r))))
+
+  ;; Objects that may outlive a failed setup of this kind: the eager channel
+  ;; under a CP segment, and the setup buffers that all one-shot channels share.
+  (def- sweep-allowed ((c any) (r i64) (kind sym)) -> i64 (!actors !try)
+    (let ((sub (see c (list 'rank r 'sub))))
+      (cond ((or (eq kind 'graph) (sweep-ready c r kind)) 1000)
+            ((and (eq kind 'cp) (eq (get (get (get sub 'dma) 0) 'state) 'ready)) 10)
+            ((not (= (num (get sub 'os-global) 'gscratch) 0)) 2)
+            (t 0))))
+
+  ;; Fail acquisition k of a setup, for k = 1, 2, ... until none is left to
+  ;; fail. Nothing may leak, neither at once nor after the shutdown.
+  (def- sweep ((label str) (r i64) (kind sym) (field sym) (tmask i64) (posix bool)
+               (k i64) (f (list str))) -> (list str) (!actors !try)
+    (let ((c (setup-rank r)))
+      (set! c field k)
+      (set! c 'posix posix)
+      (ask c (list 'edit (self) 'group (list r 0 (map 'fx-os-tmask tmask 'fx-os-bytes (if (= tmask 4) 524288 65536)))))
+      (let* ((res (sweep-run c r kind))
+             (hit? (if (eq field 'veto) (>= (num (see c 'votes) r) k) (> (see c 'failed) 0)))
+             (ready (sweep-ready c r kind))
+             (held (len (see c (list 'live r))))
+             (may (sweep-allowed c r kind))
+             (at (cat label " " (str field) " " (str k)))
+             (op (car (let ((l (see c 'log))) (if (null l) (list "none") l))))
+             ;; The first call after the setup fails during the shutdown. If that keeps
+             ;; memory alive on purpose, the cleanup has to say so.
+             (closed (sweep-close c r))
+             (left (see c (list 'live r)))
+             (f1 (->> f
+                   (check (cat at ": leaked " (str held) " at " (str op)) (<= held may))
+                   (check (cat at ": left " (str left)) (or (null left) (and (not hit?) (code closed "ERR_CUDA"))))
+                   (check (cat at ": last run is ready") (or hit? ready))
+                   (strict c at))))
+        (cond ((or (not hit?) (null res)) (check (cat label " sweep is too short") (> k 2) f1))
+              ((> k 120) (cons (cat label ": sweep doesn't end") f1))
+              (t (sweep label r kind field tmask posix (+ k 1) f1))))))
+
+  ;; The same setups, where a creation call reports success with handle zero.
+  ;; Using that handle anywhere would be a violation in the mock.
+  (def- zero-tests ((f (list str))) -> (list str) (!actors !try)
+    (->> f
+      (sweep "DMA" 0 'dma 'zero-nth 1 nil 1) (sweep "DMA rank 1" 1 'dma 'zero-nth 1 nil 1)
+      (sweep "CP" 0 'cp 'zero-nth 1 nil 1) (sweep "capture" 0 'cap 'zero-nth 1 nil 1)
+      (sweep "one-shot host rank 1" 1 'os 'zero-nth 1 nil 1) (sweep "one-shot peer" 0 'os 'zero-nth 2 nil 1)
+      (sweep "multicast" 0 'os 'zero-nth 4 nil 1) (sweep "multicast rank 1" 1 'os 'zero-nth 4 t 1)
+      (sweep "all transports" 0 'os 'zero-nth 7 nil 1) (sweep "graph capture" 0 'graph 'zero-nth 1 nil 1)))
+
+  ;; Every setup path, on the creating rank and on a peer.
+  (def- sweep-tests ((f (list str))) -> (list str) (!actors !try)
+    (->> f
+      (sweep "DMA rank 0" 0 'dma 'fail-nth 1 nil 1) (sweep "DMA rank 1" 1 'dma 'fail-nth 1 nil 1)
+      (sweep "CP rank 0" 0 'cp 'fail-nth 1 nil 1) (sweep "CP rank 1" 1 'cp 'fail-nth 1 nil 1)
+      (sweep "capture rank 0" 0 'cap 'fail-nth 1 nil 1) (sweep "capture rank 1" 1 'cap 'fail-nth 1 nil 1)
+      (sweep "one-shot host rank 0" 0 'os 'fail-nth 1 nil 1) (sweep "one-shot host rank 1" 1 'os 'fail-nth 1 nil 1)
+      (sweep "one-shot peer" 0 'os 'fail-nth 2 nil 1) (sweep "one-shot peer rank 1" 1 'os 'fail-nth 2 nil 1)
+      (sweep "multicast fabric" 0 'os 'fail-nth 4 nil 1) (sweep "multicast fabric rank 1" 1 'os 'fail-nth 4 nil 1)
+      (sweep "multicast POSIX" 0 'os 'fail-nth 4 t 1) (sweep "multicast POSIX rank 1" 1 'os 'fail-nth 4 t 1)
+      (sweep "all transports" 0 'os 'fail-nth 7 t 1)
+      (sweep "graph capture" 0 'graph 'fail-nth 1 nil 1)))
+
+  ;; A peer that votes no at vote k, so each rejected candidate is undone.
+  (def- veto-tests ((f (list str))) -> (list str) (!actors !try)
+    (->> f
+      (sweep "DMA" 0 'dma 'veto 1 nil 1) (sweep "CP" 0 'cp 'veto 1 nil 1)
+      (sweep "capture" 0 'cap 'veto 1 nil 1) (sweep "capture rank 1" 1 'cap 'veto 1 nil 1)
+      (sweep "all transports" 0 'os 'veto 7 t 1) (sweep "all transports rank 1" 1 'os 'veto 7 nil 1)))
+
+  ;; Exact errors of failed setups, and the fallback after a local refusal.
+  (def- setup-error-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (c2 (setup)) (c3 (setup)) (c4 (setup)))
+      (set! c 'fail 'cu-host-alloc) (set! c2 'fail 'cu-stream-create) (set! c3 'fail 'cu-mem-alloc)
+      (let* ((oom (run c "SHM_DMA_AG_ASYNC" (list "0" "1" "2" "0" "1")))
+             (fall (run c2 "SHM_DMA_AG_ASYNC" (list "0" "1" "2" "0" "1")))
+             (cp (run c2 "SHM_CP_PREPARE" (list "0" "4096" "4096")))
+             (cap (d/dist-shm-cap-ensure! (state-of c3 0) 0))
+             (adv (d/dist-oneshot-req (state-of c4 0) 0)))
+        (set! c4 'fail 'allgather-rec)
+        (let* ((os (d/dist-oneshot-after-exchange! (state-of c4 0) 0 1))
+               (info (d/dist-oneshot-pg-info (state-of c4 0) 0))
+               (g (get (see c (list 'rank 0 'groups)) 0)))
+          (->> f
+            (check "setup out of memory" (fails oom "ERR_OOM" "SHM DMA setup staging alloc failed"))
+            (check "out of memory aborts" (and (get g 'aborted) (= (num g 'nccl-comm) 0)))
+            (check "failed setup falls back" (and (payload fall "") (see c2 (list 'logged 'fsdp-ag-async))))
+            (check "CP answers 0" (payload cp "0"))
+            (check "capture out of memory" (fails cap "ERR_OOM" "SHM DMA cap setup staging alloc failed"))
+            (check "one-shot offer" (= (get adv 'bytes) 524288))
+            (check "one-shot exchange failure" (and (fails os "ERR_CUDA" "one-shot channel setup (pg 0): injected") (has2 info "oneshot_reason=exchange")))
+            (strict c "setup OOM") (strict c2 "setup fallback")
+            (strict c3 "capture OOM") (strict c4 "exchange failure"))))))
+
+  ;; ---- Real ranks: byte-exact collectives --------------------------------
+
+  ;; Machine with several ranks and real waits.
+  (def- real-world ((world i64) (r i64) (w any) (xs (list any)) (g any)) -> any
+    (if (>= r world) w
+      (real-world world (+ r 1) (group-put (add-rank w r world xs) r 0 g) xs g)))
+
+  ;; Run one script on every rank, each in its own actor, and collect failures.
+  (def- on-ranks ((label str) (script sym) (world i64) (xs (list any)) (g any)
+                  (more any) (f (list str))) -> (list str) (!actors !try)
+    (let ((c (spawn machine (list (merge (real-world world 0 (blank nil) xs g) more)))))
+      (start-ranks c script world 0 (self))
+      (let* ((f1 (join-ranks world f))
+             (errs (see c 'errs)))
+        (send c 'stop)
+        (check (cat label ": strict mock: " (if (null errs) "" (car errs))) (null errs) f1))))
+  (def- start-ranks ((c any) (script sym) (world i64) (r i64) (me any)) -> any (!actors !try)
+    (if (>= r world) nil
+      (progn (spawn rank-main (list c script world r me))
+             (start-ranks c script world (+ r 1) me))))
+  (def- join-ranks ((n i64) (f (list str))) -> (list str) (!actors !try)
+    (if (= n 0) f
+      (recv-match ((list 'rank-done xs) (join-ranks (- n 1) (append xs f))))))
+
+  ;; One rank: its script, then a clean shutdown without leaks.
+  (def- rank-main ((c any) (script sym) (world i64) (r i64) (parent any)) -> any (!actors !try)
+    (let* ((f (case script
+                ((eager) (eager-script c r world))
+                ((parallel) (cp-script c r))
+                ((capture) (capture-script c r world))
+                ((chunks) (chunk-script c r world))
+                (else (oneshot-script c r world script)))))
+      (d/dist-shm-cleanup-all! (state-of c r))
+      (let ((left (see c (list 'live r))))
+        (send parent (list 'rank-done
+                           (check (cat (str script) " rank " (str r) " left " (str left))
+                                  (null left) f))))))
+
+  ;; Compare one tensor of rank r with the expected bytes.
+  (def- same ((label str) (c any) (r i64) (h i64) (want str) (f (list str))) -> (list str) (!actors !try)
+    (check (cat label " bytes on rank " (str r)) (equal (see c (list 'bytes r h)) want) f))
+  (def- call ((c any) (r i64) (verb str) (args (list str))) -> any (!actors !try)
+    (if (null (d/dist-shm-verb-owner verb))
+      (run-engine c r verb args)
+      (d/dist-shm-oneshot-try-dispatch (state-of c r) verb args)))
+
+  ;; Data of ranks 0 to world - 1 in order.
+  (def- all-patterns ((n i64) (k i64) (bf16 bool) (world i64) (q i64)) -> str
+    (if (>= q world) ""
+      (cat (pattern n (* k (+ q 1)) bf16) (all-patterns n k bf16 world (+ q 1)))))
+
+  ;; Eager all-gather, reduce-scatter and all-reduce with real peers. The mean
+  ;; of the ranks' scales k and 2k is 3k/2, so the results are exact.
+  (def- eager-script ((c any) (r i64) (world i64)) -> (list str) (!actors !try)
+    (let* ((ag (call c r "SHM_DMA_AG_ASYNC" (list "0" "1" "2" "0" "1")))
+           (rs (call c r "SHM_DMA_RS_ASYNC" (list "0" "3" "4" "1" "2")))
+           (w1 (d/dist-shm-rs-worker-step! (state-of c r) 0))
+           (rb (call c r "SHM_DMA_RS_ASYNC" (list "0" "5" "6" "2" "3")))
+           (w2 (d/dist-shm-rs-worker-step! (state-of c r) 0))
+           (ar (call c r "SHM_DMA_AR_ASYNC" (list "0" "7" "8" "mean" "3" "4")))
+           (w3 (d/dist-shm-rs-worker-step! (state-of c r) 0))
+           (sl (call c r "SHM_DMA_AR_ASYNC" (list "0" "7" "9" "sum" "4" "5" "4" "65540")))
+           (w4 (d/dist-shm-rs-worker-step! (state-of c r) 0))
+           (wrap (call c r "SHM_DMA_AR_ASYNC" (list "0" "7" "8" "mean" "5" "6")))
+           (w5 (d/dist-shm-rs-worker-step! (state-of c r) 0))
+           (sync (call c r "SHM_DMA_SYNC" (list "0")))
+           (sum (pattern 65552 6 nil)) (keep (pattern 65552 (* 8 (+ r 1)) nil)))
+      (->> nil
+        (check "real AG" (payload ag "")) (check "real RS" (payload rs ""))
+        (check "real bf16 RS" (payload rb "")) (check "real AR" (payload ar ""))
+        (check "real AR slice" (payload sl "")) (check "real sync" (payload sync ""))
+        (check "real slot reuse" (and (payload wrap "") (payload w5 t)))
+        (check "real workers" (and (payload w1 t) (payload w2 t) (payload w3 t) (payload w4 t)))
+        (same "AG" c r 2 (all-patterns 1024 1 nil world 0))
+        (same "RS" c r 4 (sub (pattern 4096 3 nil) (* r 8192) (* (+ r 1) 8192)))
+        (same "bf16 RS" c r 6 (sub (pattern 256 3 t) (* r 256) (* (+ r 1) 256)))
+        (same "AR" c r 8 (pattern 65552 3 nil))
+        (same "AR slice" c r 9 (cat (sub keep 0 16) (sub sum 16 (+ 16 (* 4 65540)))
+                                    (sub keep (+ 16 (* 4 65540)) (* 4 65552)))))))
+
+  ;; Context-parallel ring for two ranks: two KV rounds and one dKV reduction.
+  (def- cp-script ((c any) (r i64)) -> (list str) (!actors !try)
+    (let* ((rs (str r)) (peer (- 1 r)) (ps (str peer))
+           (prep (call c r "SHM_CP_PREPARE" (list "0" "4096" "4096")))
+           (again (call c r "SHM_CP_PREPARE" (list "0" "1024" "1024")))
+           (p1 (call c r "SHM_CP_KV_PUT" (list "0" "0" "0" "1" "2" "1" "2")))
+           (g1 (call c r "SHM_CP_KV_GET" (list "0" ps "0" "0" "2" "2" "3" "4")))
+           (d1 (call c r "SHM_CP_KV_DONE" (list "0" "0")))
+           (p2 (call c r "SHM_CP_KV_PUT" (list "0" "0" "0" "3" "2" "2" "1")))
+           (g2 (call c r "SHM_CP_KV_GET" (list "0" ps "0" "0" "4" "2" "5" "6")))
+           (d2 (call c r "SHM_CP_KV_DONE" (list "0" "0")))
+           (go (call c r "SHM_CP_DKV_START" (list "0" "1" "16")))
+           (put1 (call c r "SHM_CP_DKV_PUT"
+                   (append (list "0" ps "1" "0" "5")
+                           (if (= r 0) (list "4" "11" "12" "13" "14") (list "2" "11" "12")))))
+           (wk (d/dist-shm-cp-worker-step! (state-of c r) 0))
+           (get1 (call c r "SHM_CP_DKV_GET"
+                   (append (list "0" "0" "6")
+                           (if (= r 1) (list "4" "15" "16" "17" "18") (list "2" "15" "16")))))
+           (sync (call c r "SHM_DMA_SYNC" (list "0")))
+           (f (->> nil
+                (check "CP prepare" (and (payload prep "1") (payload again "1")))
+                (check "CP puts" (and (payload p1 "") (payload p2 "") (payload put1 "")))
+                (check "CP gets" (and (payload g1 "") (payload g2 "") (payload get1 "")))
+                (check "CP done" (and (payload d1 "") (payload d2 "")))
+                (check "CP worker" (and (payload go "") (payload wk t)))
+                (check (cat "CP sync " rs) (payload sync ""))
+                (same "KV round 1 first" c r 3 (pattern 64 (* 1 (+ peer 1)) nil))
+                (same "KV round 1 second" c r 4 (pattern 64 (* 2 (+ peer 1)) nil))
+                (same "KV round 2 first" c r 5 (pattern 64 (* 2 (+ peer 1)) nil))
+                (same "KV round 2 second" c r 6 (pattern 64 (* 1 (+ peer 1)) nil))
+                (same "dKV first" c r 15 (pattern 16 (* 1 (+ peer 1)) nil))
+                (same "dKV second" c r 16 (pattern 16 (* 2 (+ peer 1)) nil)))))
+      (if (= r 0) f
+        (->> f (same "dKV third" c r 17 (pattern 16 3 nil))
+               (same "dKV fourth" c r 18 (pattern 16 4 nil))))))
+
+  ;; One capture collective with tensor handles.
+  (def- coll ((c any) (r i64) (kind i64) (a i64) (b i64) (op i64)) -> any (!actors !try)
+    (let ((ts (see c (list 'rank r 'tensors))))
+      (d/dist-shm-cap-coll! (state-of c r) 0 kind (get ts a) (get ts b) op
+                            (get (see c (list 'rank r 'session)) 'stream))))
+  (def- wait-stream ((c any) (r i64)) -> any (!actors !try)
+    (answer c r 'rt-driver!
+      (list 'drain-cu (map 'streams (list (get (see c (list 'rank r 'session)) 'stream))))))
+
+  ;; Zero-copy kernels: mean, maximum, all-gather and reduce-scatter.
+  (def- capture-script ((c any) (r i64) (world i64)) -> (list str) (!actors !try)
+    (let* ((mean (coll c r 1 1 2 1)) (top (coll c r 1 1 3 2)) (ag (coll c r 2 1 4 0))
+           (rs (coll c r 3 5 6 0)) (bf (coll c r 1 7 8 0)) (sync (d/dist-shm-sync-all! (state-of c r))))
+      (->> nil
+        (check "capture kernels" (and (payload mean t) (payload top t) (payload ag t) (payload rs t) (payload bf t)))
+        (check "capture ready" (d/dist-shm-cap-ready (state-of c r) 0))
+        (check "capture sync" (payload sync t))
+        (same "capture mean" c r 2 (pattern 1024 3 nil))
+        (same "capture maximum" c r 3 (pattern 1024 4 nil))
+        (same "capture all-gather" c r 4 (all-patterns 1024 2 nil world 0))
+        (same "capture reduce-scatter" c r 6 (sub (pattern 2048 3 nil) (* r 4096) (* (+ r 1) 4096)))
+        (same "capture bf16 sum" c r 8 (pattern 512 6 t)))))
+
+  ;; Copy-engine programs for large transfers: chunks, slots and peer signals.
+  (def- chunk-script ((c any) (r i64) (world i64)) -> (list str) (!actors !try)
+    (let* ((n 131076) (ag (coll c r 2 1 2 0)) (ar (if (= world 2) (coll c r 1 1 3 1) (ok t)))
+           (rs (if (= world 3) (coll c r 3 4 5 0) (ok t))) (sync (d/dist-shm-sync-all! (state-of c r)))
+           (f (->> nil
+                (check "chunk programs" (and (payload ag t) (payload ar t) (payload rs t)))
+                (check "chunk sync" (payload sync t))
+                (check "chunk copies" (see c (list 'logged 'cu-memcpy-dtoh)))
+                (same "chunked all-gather" c r 2 (all-patterns n 2 nil world 0)))))
+      (if (= world 2) (same "chunked mean" c r 3 (pattern n 3 nil) f)
+        (same "chunked reduce-scatter" c r 5
+              (sub (pattern (* 3 196612) 6 nil) (* r 786448) (* (+ r 1) 786448)) f))))
+
+  ;; One-shot, two-shot and multicast kernels through the negotiated channel.
+  (def- oneshot-script ((c any) (r i64) (world i64) (script sym)) -> (list str) (!actors !try)
+    (let* ((adv (d/dist-oneshot-req (state-of c r) 0))
+           (set-r (d/dist-oneshot-after-exchange! (state-of c r) 0 1))
+           (info (d/dist-oneshot-pg-info (state-of c r) 0))
+           (ts (see c (list 'rank r 'tensors))) (s (get (see c (list 'rank r 'session)) 'stream))
+           (pa (addr-of (get ts 1))) (pb (addr-of (get ts 2))) (pc (addr-of (get ts 3)))
+           (two (eq script 'twoshot))
+           (a (d/dist-oneshot-launch! (state-of c r) 0 pa pb (if two 65536 16384) 0 0 s two))
+           (b (d/dist-oneshot-launch! (state-of c r) 0 pb pc (if two 65536 16384) 0
+                                      (if (eq script 'multicast) 0 2) s two))
+           (bar (if (eq script 'multicast)
+                  (d/dist-oneshot-launch! (state-of c r) 0 0 0 0 0 0 s nil) (ok t)))
+           (w (wait-stream c r)) (k (if (= world 3) 6 3)))
+      (->> nil
+        (check (cat (str script) " offer") (> (get adv 'bytes) 0))
+        (check (cat (str script) " setup " info) (and (is-ok set-r) (has2 info "oneshot=1 ")
+          (has2 info (cat "oneshot_transport=" (case script ((peer) "p2p") ((multicast) "multimem") (else "host"))))))
+        (check (cat (str script) " launches") (and (is-ok a) (cdr a) (is-ok b) (cdr b) (is-ok bar) (cdr bar)))
+        (check (cat (str script) " drain") (is-ok w))
+        (same (cat (str script) " sum") c r 2 (pattern 16384 (* 2 k) nil))
+        (same (cat (str script) " second result") c r 3
+              (pattern 16384 (if (eq script 'multicast) (* world (* 2 k)) (* 2 k)) nil)))))
+
+  ;; All multi-rank runs.
+  (def- real-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((env (map 'env (map "ALIEN_ML_SHM_DMA_MIN_BYTES" "0")))
+           (os '((1 0 16384 2) (2 0 16384 9) (3 0 16384 9))))
+      (->> f
+        (on-ranks "eager" 'eager 2
+          '((1 0 1024 1) (2 0 2048 9) (3 0 4096 2) (4 0 2048 9) (5 8 256 2) (6 8 128 9)
+            (7 0 65552 2) (8 0 65552 9) (9 0 65552 8)) (map) (map))
+        (on-ranks "context parallel" 'parallel 2
+          '((1 0 64 1) (2 0 64 2) (3 0 64 9) (4 0 64 9) (5 0 64 9) (6 0 64 9) (11 0 16 1)
+            (12 0 16 2) (13 0 16 3) (14 0 16 4) (15 0 16 9) (16 0 16 9) (17 0 16 9) (18 0 16 9)) (map) (map))
+        (on-ranks "zero-copy capture" 'capture 2
+          '((1 0 1024 2) (2 0 1024 9) (3 0 1024 9) (4 0 2048 9) (5 0 2048 1) (6 0 1024 9)
+            (7 8 512 2) (8 8 512 9)) (map) env)
+        (on-ranks "chunked capture" 'chunks 2 '((1 0 131076 2) (2 0 262152 9) (3 0 131076 9)) (map) env)
+        (on-ranks "chunked capture by the driver port" 'chunks 2 '((1 0 131076 2) (2 0 262152 9) (3 0 131076 9)) (map) (put env 'no-launch t))
+        (on-ranks "chunked capture of three" 'chunks 3
+          '((1 0 131076 2) (2 0 393228 9) (4 0 589836 1) (5 0 196612 9)) (map) env)
+        (on-ranks "one-shot host" 'host 2 os (map) (map))
+        (on-ranks "two-shot host" 'twoshot 3 os (map) (map))
+        (on-ranks "one-shot peer" 'peer 2 os (map 'fx-os-tmask 2) (map))
+        (on-ranks "multicast fabric" 'multicast 2 os (map 'fx-os-tmask 4) (map))
+        (on-ranks "multicast POSIX" 'multicast 3 os (map 'fx-os-tmask 4) (map 'posix t)))))
+
+  ;; ---- One-shot controls and channel reuse -------------------------------
+
+  ;; Control verbs, and a candidate that fails before the next one succeeds. The
+  ;; control words must survive the failed candidate.
+  (def- os-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (cap (run c "DIST_TS_CAP" (list "16"))) (two (run c "DIST_TWOSHOT" (list "0" "8192")))
+           (one (run c "DIST_ONESHOT" (list "0" "65536" "host"))) (c2 (setup)))
+      (group! c2 0 (map 'fx-os-tmask 7))
+      (set! c2 'fail 'os-mm-create)
+      (d/dist-oneshot-req (state-of c2 0) 0)
+      (let* ((set-r (d/dist-oneshot-after-exchange! (state-of c2 0) 0 1))
+             (info (d/dist-oneshot-pg-info (state-of c2 0) 0)) (s (see-stream c2))
+             (go (d/dist-oneshot-launch! (state-of c2 0) 0 (addr-of (see-slot c2 1)) (addr-of (see-slot c2 4))
+                                         1024 0 0 s nil))
+             (again (d/dist-oneshot-after-exchange! (state-of c2 0) 0 1))
+             (setups (get (get (see c2 (list 'rank 0 'sub)) 'os-global) 'n-setups)))
+        (set! c2 'quiet nil)
+        (d/dist-shm-group-closing! (state-of c2 0) 0)
+        (let ((parked (len (get (see c2 (list 'rank 0 'sub)) 'parked))))
+          (set! c2 'quiet t)
+          (cleanup c2)
+          (->> f
+            (check "TS cap" (payload cap "16"))
+            (check "twoshot verb" (and (is-ok two) (string-eq-at (cdr two) 0 "oneshot=0")))
+            (check "oneshot verb" (and (is-ok one) (has2 (cdr one) "oneshot_req=65536")))
+            (check "second transport" (and (is-ok set-r) (has2 info "oneshot_transport=host")))
+            (check "launch after a failed candidate" (payload go t))
+            (check "setup runs once" (and (is-ok again) (= setups 1)))
+            (check "busy channel is parked" (= parked 1))
+            (check "parked channel is freed" (null (see c2 (list 'live 0))))
+            (strict c "one-shot verbs") (strict c2 "transport fallback"))))))
+
+  ;; ---- Distributed graphs ------------------------------------------------
+
+  ;; Capture, sparse marks, verification, replay and release.
+  (def- graph-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (marks (run c "DIST_GRAPH_MARKS" (list "0" "2")))
+           (enable (run c "DIST_GRAPH_ENABLE" (list "0" "1"))) (drain (run c "DIST_GRAPH_DRAIN" (list "99999")))
+           (ms (see c 'drain-ms)) (req (d/dist-oneshot-req (state-of c 0) 0))
+           (set-r (d/dist-oneshot-after-exchange! (state-of c 0) 0 1)))
+      (sess! c (map 'capturing t 'capturing-gid 1))
+      (let* ((a (d/dist-graph-capture! (state-of c 0) 1 0 1 "sum" 0 1 4)) (b (d/dist-graph-capture! (state-of c 0) 2 0 2 nil 0 1 2))
+             (sparse (d/dist-graph-capture! (state-of c 0) 1 0 3 "sum" 0 5 6))
+             (made (d/dist-graph-capture! (state-of c 0) 1 0 4 "sum" 0 1 0))
+             (pre (d/dist-graph-pre-end! (state-of c 0) 1)))
+        (sess! c (map 'capturing nil 'capturing-gid 0))
+        (let* ((verify (d/dist-graph-end-verify! (state-of c 0) 1 (ok t)))
+               (run-r (d/dist-graph-run! (state-of c 0) 1 2 nil nil)))
+          (set! c 'fail 'cu-graph-launch)
+          (let ((lost (d/dist-graph-run! (state-of c 0) 1 2 nil nil)))
+            (set! c 'fail nil)
+            (d/dist-graph-release! (state-of c 0) 1) (cleanup c)
+            (->> f
+              (check "marks" (payload marks "mark_stride=2"))
+              (check "enable" (payload enable "graph_req=1 graph_ok=1"))
+              (check "drain" (and (payload drain "draining=0") (= ms 25000)))
+              (check "graph setup" (is-ok set-r))
+              (check "captures" (and (payload a 4) (payload b 2) (payload sparse 6) (is-ok made)))
+              (check "pre-end" (payload pre t)) (check "end verify" (payload verify t))
+              (check "replay" (payload run-r t))
+              (check "failed launch" (and (code lost "ERR_CUDA") (msg-has lost "cuGraphLaunch failed (injected)")))
+              (check "graph objects freed" (null (see c (list 'live 0))))
+              (strict c "graphs")))))))
+
+  ;; A sparse graph that ends in an unmarked collective gets a tail event, and a
+  ;; replay that never finishes names the channel's own error.
+  (def- replay-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (c2 (setup)))
+      (run c "DIST_GRAPH_MARKS" (list "0" "2"))
+      (sess! c (map 'capturing t 'capturing-gid 1))
+      (let ((a (d/dist-graph-capture! (state-of c 0) 1 0 1 "sum" 0 5 6)))
+        (set! c 'log nil)
+        (let ((pre (d/dist-graph-pre-end! (state-of c 0) 1)) (n (len (see c (list 'live 0)))))
+          (sess! c (map 'capturing nil 'capturing-gid 0))
+          (d/dist-graph-release! (state-of c 0) 1)
+          (d/dist-oneshot-req (state-of c2 0) 0) (d/dist-oneshot-after-exchange! (state-of c2 0) 0 1)
+          (sess! c2 (map 'capturing t 'capturing-gid 1))
+          (d/dist-graph-capture! (state-of c2 0) 1 0 1 "sum" 0 1 4) (d/dist-graph-pre-end! (state-of c2 0) 1)
+          (sess! c2 (map 'capturing nil 'capturing-gid 0))
+          (set! c2 'query 600)
+          ;; The channel entered epoch 1 and never finishes it.
+          (ask c2 (list 'edit (self) 'word (list (+ 64 (get (see-chan c2 'os 0) 'hctl)) 1)))
+          (let ((quiet (d/dist-graph-run! (state-of c2 0) 1 1 nil nil)))
+            (ask c2 (list 'edit (self) 'word (list (+ 4 (get (see-chan c2 'os 0) 'hctl)) 2)))
+            (let ((late (d/dist-graph-run! (state-of c2 0) 1 1 nil nil))
+                  (exits (progn (ask c2 (list 'edit (self) 'word (list (+ 4 (get (see-chan c2 'os 0) 'hctl)) 0)))
+                                (set! c2 'kernel-exits t) (group! c2 0 (map 'aborted nil 'nccl-comm 99))
+                                (d/dist-graph-run! (state-of c2 0) 1 1 nil nil))))
+              (d/dist-graph-release! (state-of c2 0) 1) (cleanup c2)
+              (->> f
+                (check "sparse tail" (and (payload a 6) (payload pre t) (= n 1)))
+                (check "tail freed" (null (see c (list 'live 0))))
+                (check "stuck replay" (and (code quiet "ERR_DIST_TIMEOUT") (msg-has quiet "(one-shot channel: host abort raised;")))
+                (check "device deadline" (and (code late "ERR_DIST_TIMEOUT") (msg-has late "(one-shot channel: device deadline;")))
+                (check "error after the abort" (msg-has exits "(one-shot channel: host abort;"))
+                (check "replay objects freed" (null (see c2 (list 'live 0))))
+                (strict c "sparse tail") (strict c2 "stuck replay"))))))))
+
+  ;; Bad CP tensors: a dead handle and a tensor that is too large differ.
+  (def- cp-code-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (prep (run c "SHM_CP_PREPARE" (list "0" "4096" "4096"))))
+      (set! c 'touched nil)
+      (let* ((stale (run c "SHM_CP_KV_PUT" (list "0" "0" "0" "1" "2" "7" "99"))) (touched (see c 'touched))
+             (big (run c "SHM_CP_KV_PUT" (list "0" "0" "0" "1" "1" "5"))) (early (run c "SHM_CP_KV_GET" (list "0" "1" "0" "0" "1" "1" "7")))
+             (event (run c "SHM_CP_KV_PUT" (list "0" "0" "0" "99" "1" "7"))) (dtype (run c "SHM_CP_DKV_PUT" (list "0" "1" "1" "0" "1" "4" "7" "8" "9" "21"))))
+        (cleanup c)
+        (->> f
+          (check "CP ready" (payload prep "1"))
+          (check "CP stale tensor" (fails stale "ERR_STALE_HANDLE" "SHM_CP_KV_PUT: bad tensor slot 1"))
+          (check "CP marks tensors as used" (equal touched (list 99 7)))
+          (check "CP large tensor" (fails big "ERR_INVALID_ARG" "SHM_CP_KV_PUT: bad tensor slot 0"))
+          (check "CP get before put" (fails early "ERR_INVALID_ARG" "SHM_CP_KV_GET: invalid src/dst/step or missing prerequisite"))
+          (check "CP event" (fails event "ERR_INVALID_ARG" "invalid done event id: 99"))
+          (check "CP dtype" (fails dtype "ERR_INVALID_ARG" "SHM_CP_DKV_PUT: bad tensor slot 3"))
+          (strict c "CP codes")))))
+
+  ;; Capture errors keep their exact codes.
+  (def- graph-code-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (none (d/dist-graph-capture! (state-of c 0) 1 0 1 "sum" 0 1 4)))
+      (sess! c (map 'capturing t 'capturing-gid 1))
+      (let* ((stale (d/dist-graph-capture! (state-of c 0) 1 0 1 "sum" 0 99 4)) (out (d/dist-graph-capture! (state-of c 0) 1 0 1 "sum" 0 1 99))
+             (shape (d/dist-graph-capture! (state-of c 0) 1 0 1 "sum" 0 1 2)) (op (d/dist-graph-capture! (state-of c 0) 1 0 1 "min" 0 1 4))
+             (root (d/dist-graph-capture! (state-of c 0) 4 0 1 nil 7 1 4)) (null-p (d/dist-graph-capture-ptr! (state-of c 0) 1 0 1 0 0 0 0 0))
+             (neg-n (d/dist-graph-capture-ptr! (state-of c 0) 1 0 1 0 4096 8192 -16 0)))
+        (set! c 'fail 'rt-tensor-alloc)
+        (let ((oom (d/dist-graph-capture! (state-of c 0) 1 0 1 "sum" 0 1 0)))
+          (set! c 'fail 'dg-create-events)
+          (let ((marks (d/dist-graph-capture! (state-of c 0) 1 0 1 "sum" 0 1 0)) (live (see c (list 'live 0)))
+                (zero (progn (set! c 'fail nil) (set! c 'zero-nth (+ 1 (see c 'handles)))
+                             (d/dist-graph-capture! (state-of c 0) 1 0 1 "sum" 0 1 4))))
+            (->> f
+              (check "marks without events" (fails zero "ERR_OOM" "could not create the replay marks of a graph-captured collective"))
+              (check "no capture" (fails none "ERR_INVALID_ARG" "no CUDA Graph capture in progress"))
+              (check "stale input" (fails stale "ERR_STALE_HANDLE" "stale input handle"))
+              (check "stale output" (fails out "ERR_STALE_HANDLE" "stale output handle"))
+              (check "output shape" (code shape "ERR_INVALID_ARG"))
+              (check "bad op" (fails op "ERR_INVALID_ARG" "unsupported DIST_ALLREDUCE op: min"))
+              (check "bad root" (fails root "ERR_INVALID_ARG" "invalid src_rank 7"))
+              (check "null pointers" (code null-p "ERR_INVALID_ARG"))
+              (check "negative pointer count" (code neg-n "ERR_INVALID_ARG"))
+              (check "allocation failure" (fails oom "ERR_OOM" "injected"))
+              (check "mark failure" (fails marks "ERR_OOM" "could not create the replay marks of a graph-captured collective"))
+              (check "failed captures free their output" (null live))
+              (strict c "graph codes")))))))
+
+  ;; Pending rejection, and replay errors that come from the wait.
+  (def- graph-fault-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (groups (map 'mask 65537 'gens (map 0 1) 'p2p 0)))
+      (d/dist-graph-declare! (state-of c 0) 2 0) (d/dist-graph-note-abort! (state-of c 0) 2)
+      (let* ((refuses (d/dist-graph-pending-refuses (state-of c 0) "DIST_ALLREDUCE"))
+             (allows (d/dist-graph-pending-refuses (state-of c 0) "DIST_GRAPH_DRAIN"))
+             (joined (d/dist-graph-join-pending! (state-of c 0) "failed"))
+             (local (d/dist-graph-decl-ok (state-of c 0) 1)))
+        (set! c 'graph-groups groups)
+        (let ((none (d/dist-shm-cap-graph-validate (state-of c 0) 3)) (ready (d/dist-shm-cap-ensure! (state-of c 0) 0)))
+          (let ((good (d/dist-shm-cap-graph-validate (state-of c 0) 3))
+                (wait (d/dist-shm-cap-graph-wait-ev! (state-of c 0) 3 (see-stream c)))
+                (post (d/dist-shm-cap-graph-post-launch! (state-of c 0) 3 (see-stream c)))
+                (range (d/dist-shm-cap-graph-validate (state-of c 0) 258)))
+            (group! c 0 (map 'aborted t))
+            (let ((dead (d/dist-shm-cap-graph-validate (state-of c 0) 3))
+                  (gone (progn (set! c 'graph-groups (map 'mask 1 'gens (map 0 1) 'p2p 0))
+                               (d/dist-shm-cap-graph-validate (state-of c 0) 3))))
+              (group! c 0 (map 'aborted nil)) (cleanup c)
+              (->> f
+                (check "pending refuses" (and refuses (not allows)))
+                (check "join pending" (and (is-ok joined) (has2 (cdr joined) "joined pg 0")))
+                (check "declare local group" (code local "ERR_INVALID_ARG"))
+                (check "replay without a channel" (code none "ERR_DIST_INVALID"))
+                (check "replay checks" (and (is-ok ready) (payload good t) (payload wait t) (payload post t)))
+                (check "graph id range" (code range "ERR_INTERNAL"))
+                (check "replay of an aborted group" (fails dead "ERR_DIST_GROUP_ABORTED" "stale graph group 0"))
+                (check "replay without a live group" (code gone "ERR_DIST_INVALID"))
+                (check "replay channel freed" (null (see c (list 'live 0))))
+                (strict c "graph faults"))))))))
+
+  ;; ---- Faults that a later change could bring back -----------------------
+
+  ;; How often the module called one driver operation.
+  (def- calls ((c any) (op sym)) -> i64 (!actors !try) (count-sym (see c 'log) op 0))
+  (def- count-sym ((xs (list any)) (op sym) (n i64)) -> i64
+    (cond ((null xs) n) ((eq (car xs) op) (count-sym (cdr xs) op (+ n 1)))
+          (t (count-sym (cdr xs) op n))))
+  (def- word-at! ((c any) (addr any) (v any)) -> any (!actors !try)
+    (ask c (list 'edit (self) 'word (list addr v))))
+
+  ;; Negative counts. C compares them unsigned, so all of them are too large.
+  (def- negative-size-tests ((f (list str))) -> (list str) (!actors !try)
+    (->> f
+      (negative-launch "host" 1) (negative-launch "peer" 2) (negative-launch "multicast" 4)
+      (check "eligible sizes" (and (eligible 16) (eligible 65536) (not (eligible 65552)) (not (eligible 0))
+                                   (not (eligible -1)) (not (eligible -16)) (not (eligible -9223372036854775808))))
+      (check "two-shot sizes" (and (two-fits 4096) (not (two-fits 0)) (not (two-fits -16)) (not (two-fits 4080))))))
+  (def- eligible ((b any)) -> bool
+    (p/dsh-os-eligible (map 'transport 1 'bytes 65536) b 0 0 4096 8192))
+  (def- two-fits ((b any)) -> bool
+    (p/dsh-os-twoshot (map 'transport 1 'w 4 'bytes 65536 'cslot 16640 'two 4096) b t))
+  (def- negative-launch ((label str) (tmask i64) (f (list str))) -> (list str) (!actors !try)
+    (let ((c (setup)))
+      (group! c 0 (map 'fx-os-tmask tmask))
+      (d/dist-oneshot-req (state-of c 0) 0)
+      (d/dist-oneshot-after-exchange! (state-of c 0) 0 1)
+      (let* ((pa (addr-of (see-slot c 1))) (pb (addr-of (see-slot c 4))) (s (see-stream c))
+             (one (d/dist-oneshot-launch! (state-of c 0) 0 pa pb -16 0 0 s nil))
+             (bf (d/dist-oneshot-launch! (state-of c 0) 0 pa pb -1 8 0 s nil))
+             (two (d/dist-oneshot-launch! (state-of c 0) 0 pa pb -16 0 0 s t))
+             (none (num (map 'n (see c 'launches)) 'n))
+             (good (d/dist-oneshot-launch! (state-of c 0) 0 pa pb 1024 0 0 s nil)))
+        (cleanup c)
+        (->> f
+          (check (cat label " refuses a negative count") (and (payload one nil) (payload bf nil) (payload two nil)))
+          (check (cat label " starts no kernel for it") (= none 0))
+          (check (cat label " still launches") (payload good t))
+          (strict c (cat label " negative count"))))))
+
+  ;; A stopped service loop only marks the ring closed. Cleanup releases it once.
+  (def- ring-close-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (line (lambda ((s str)) (map 'resp "BYE\n" 'continue nil))) (init (run c "SHM_INIT" nil)))
+      (set! c 'requests (list "QUIT"))
+      (let* ((served (d/shm-ring-serve-loop! (state-of c 0) 5 line)) (closed (see c 'ring-closed))
+             (kept (len (see c (list 'live 0)))) (early (calls c 'shm-ring-close)))
+        (d/shm-ring-cleanup! (state-of c 0))
+        (let ((left (see c (list 'live 0))) (once (calls c 'shm-ring-close)))
+          (d/shm-ring-cleanup! (state-of c 0))
+          (->> f
+            (check "ring for the loop" (is-ok init)) (check "loop stops" (payload served nil))
+            (check "loop marks the ring closed" (and closed (= (calls c 'shm-ring-mark-closed) 1)))
+            (check "loop keeps the ring mapped" (and (= kept 2) (= early 0)))
+            (check "cleanup after the loop frees the ring" (null left))
+            (check "ring is released once" (and (= once 1) (= (calls c 'shm-ring-close) 1)))
+            (strict c "ring close"))))))
+
+  ;; Directory descriptor 0 is valid. Only a negative or missing one is absent.
+  (def- fd-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (cl (setup)))
+      (sess! c (map 'dir-fd -1))
+      (let ((neg (run c "SHM_INIT" nil)))
+        (sess! c (map 'dir-fd nil))
+        (let ((none (run c "SHM_INIT" nil)))
+          (sess! c (map 'dir-fd 0))
+          (let ((zero (run c "SHM_INIT" nil)) (ring (get (see c (list 'rank 0 'sub)) 'ring)))
+            (d/shm-ring-cleanup! (state-of c 0))
+            (group! cl 0 (map 'fx-os-tmask 4 'fx-os-bytes 524288)) (set! cl 'posix t)
+            (d/dist-oneshot-req (state-of cl 0) 0)
+            (d/dist-oneshot-after-exchange! (state-of cl 0) 0 1)
+            (let ((info (d/dist-oneshot-pg-info (state-of cl 0) 0)) (served (calls cl 'os-mm-serve)) (shut (calls cl 'fds-close)))
+              (cleanup cl)
+              (->> f
+                (check "negative directory descriptor" (fails neg "ERR_IO" "session directory not initialized"))
+                (check "missing directory descriptor" (fails none "ERR_IO" "session directory not initialized"))
+                (check "directory descriptor 0" (is-ok zero)) (check "ring descriptor 0" (= (get ring 'fd) 0))
+                (check "multicast socket descriptor 0" (and (has2 info "oneshot_transport=multimem") (= served 1)))
+                (check "descriptors close once" (and (= shut 1) (= (calls cl 'fds-close) 1)))
+                (check "descriptor 0 is not leaked" (and (null (see c (list 'live 0))) (null (see cl (list 'live 0)))))
+                (strict c "ring descriptors") (strict cl "multicast descriptors"))))))))
+
+  ;; A worker that loses its peer faults the lane, and it does so before it
+  ;; releases the GPU. A worker that is told to stop leaves the lane healthy.
+  (def- lane-tests ((f (list str))) -> (list str) (!actors !try)
+    (->> f (lane-case "RS timeout" 'rs nil) (lane-case "CP timeout" 'cp nil)
+           (lane-case "RS stop" 'rs "ERR_STOPPED") (lane-case "CP stop" 'cp "ERR_STOPPED")))
+  (def- lane-case ((label str) (kind sym) (why any) (f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (rs (eq kind 'rs))
+           (prep (if rs (ok t) (run c "SHM_CP_PREPARE" (list "0" "4096" "4096"))))
+           (go (if rs (run c "SHM_DMA_RS_ASYNC" (list "0" "3" "4" "0" "1")) (run c "SHM_CP_DKV_START" (list "0" "1" "16")))))
+      (set! c 'fail 'shm-wait64) (set! c 'fail-code why)
+      (let ((w (if rs (d/dist-shm-rs-worker-step! (state-of c 0) 0) (d/dist-shm-cp-worker-step! (state-of c 0) 0)))
+            (seen (see c 'released)))
+        (set! c 'fail nil)
+        (let* ((sync (run c "SHM_DMA_SYNC" (list "0")))
+               (next (if rs (run c "SHM_DMA_RS_ASYNC" (list "0" "3" "4" "0" "1")) (run c "SHM_CP_KV_PUT" (list "0" "0" "0" "1" "1" "7")))))
+          (cleanup c)
+          (->> f
+            (check (cat label " setup") (and (is-ok prep) (is-ok go))) (check (cat label " fails the job") (payload w nil))
+            (check (cat label " releases the GPU in the right state")
+                   (equal seen (cond ((not (null why)) (list nil nil)) (rs (list t nil)) (t (list nil t)))))
+            (check (cat label " sync") (if (null why) (code sync "ERR_DIST_TIMEOUT") (payload sync "")))
+            (check (cat label " next call") (if (null why) (code next "ERR_DIST_TIMEOUT") (is-ok next)))
+            (strict c label))))))
+
+  ;; State function that runs a worker job during one driver call, as the worker
+  ;; thread can. The channel record changes while the caller is in the driver.
+  (defmacro state-hook (c op-name addr work)
+    `(lambda ((op sym) (a (list any))) -> any
+       (progn (if (and (eq op 'rt-driver!) (eq (car a) ,op-name)
+                       (or (null ,addr) (= (num (nth 1 a) 'dev) ,addr))) ,work nil)
+              (answer ,c 0 op a))))
+
+  ;; A job that finishes during another collective must stay finished.
+  (def- race-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (rs (run c "SHM_DMA_RS_ASYNC" (list "0" "3" "4" "0" "1"))) (dev (num (see-chan c 'dma 0) 'dev))
+           ;; Only the last wait of an all-gather is for this rank's own upload.
+           (ag (dma/dma-ag!
+                 (state-hook c 'cu-wait64 dev (d/dist-shm-rs-worker-step! (state-of c 0) 0))
+                 0 1 2 0 2))
+           (ch (see-chan c 'dma 0)) (again (d/dist-shm-rs-worker-step! (state-of c 0) 0))
+           (prep (run c "SHM_CP_PREPARE" (list "0" "4096" "4096"))) (go (run c "SHM_CP_DKV_START" (list "0" "1" "16")))
+           (put1 (dma/cp-xfer!
+                   (state-hook c 'cu-memcpy-dtoh nil (d/dist-shm-cp-worker-step! (state-of c 0) 0))
+                   0 0 0 0 3 1 1 (list 7) "SHM_CP_KV_PUT"))
+           (cp (see-chan c 'dma 0)) (cp-again (d/dist-shm-cp-worker-step! (state-of c 0) 0)))
+      (cleanup c)
+      (->> f
+        (check "race setup" (and (payload rs "") (payload ag "") (payload prep "1") (payload go "") (payload put1 "")))
+        (check "all-gather keeps the RS queue empty" (null (get ch 'rs-q)))
+        (check "all-gather keeps the RS slot history" (equal (nth 0 (get ch 'rs-last)) 1))
+        (check "all-gather advances its own counter" (= (num ch 'ag-gseq) 1))
+        (check "finished RS job stays finished" (payload again nil))
+        (check "KV put keeps the CP queue empty" (null (get cp 'cp-q)))
+        (check "KV put advances its generation" (equal (get cp 'cp-kv-gen) (list 1 0)))
+        (check "finished CP job stays finished" (payload cp-again nil))
+        (strict c "worker race"))))
+
+  ;; Names that rank 0 must not be able to make a peer map.
+  (def- bad-names ((prefix str)) -> (list str)
+    (list (cat prefix "../x") (cat prefix "a/b") (cat prefix "a.b") (cat prefix "a b") prefix "" "/"
+          (cat "x" prefix "1") (sub prefix 1 (len prefix)) "/alien-other-1" (cat prefix (zero-digits 64))))
+  (def- name-tests ((f (list str))) -> (list str) (!actors !try)
+    (->> f (name-loop 'dma (bad-names "/alien-dma-")) (name-loop 'cp (bad-names "/alien-cp-"))
+           (name-loop 'cap (bad-names "/alien-dmacap-")) (name-loop 'os (bad-names "/alien-os-"))))
+  (def- name-loop ((kind sym) (names (list str)) (f (list str))) -> (list str) (!actors !try)
+    (if (null names) f
+      (let ((c (setup-rank 1)))
+        (if (eq kind 'cp) (sweep-run c 1 'dma) nil)
+        (set! c 'log nil) (set! c 'odd-peer (list 0 (map 'shm-name (car names))))
+        (let* ((r (sweep-run c 1 kind)) (mapped (+ (calls c 'shm-map-numa) (calls c 'shm-map-open)))
+               (ready (sweep-ready c 1 kind)) (voted (> (calls c 'allgather-rec) 1)) (at (cat (str kind) " name '" (car names) "'")))
+          (sweep-close c 1)
+          (name-loop kind (cdr names)
+            (->> f
+              (check (cat at " is refused") (and (is-ok r) (not ready) (= mapped 0)))
+              (check (cat at " still votes") voted)
+              (check (cat at " leaks nothing") (null (see c (list 'live 1))))
+              (strict c at)))))))
+
+  ;; A peer must find the advertised nonce in the segment before CUDA sees it.
+  (def- nonce-tests ((f (list str))) -> (list str) (!actors !try)
+    (->> f (nonce-case "wrong nonce" 78 77 nil) (nonce-case "zero nonce" 0 0 nil)
+           (nonce-case "stale segment" 77 79 nil) (nonce-case "matching nonce" 79 79 t)))
+  (def- nonce-case ((label str) (sent any) (found any) (good bool) (f (list str))) -> (list str) (!actors !try)
+    (let ((c (setup-rank 1)))
+      (set! c 'odd-peer (list 0 (map 'nonce sent))) (set! c 'seg-nonce found)
+      (sweep-run c 1 'os)
+      (let ((ready (sweep-ready c 1 'os)) (mapped (calls c 'shm-map-open)) (reg (calls c 'cu-host-register))
+            (info (d/dist-oneshot-pg-info (state-of c 1) 0)))
+        (sweep-close c 1)
+        (->> f
+          (check (cat label " maps the segment") (= mapped 1))
+          (check (cat label " decides") (eq (null good) (null ready)))
+          (check (cat label " registration") (= reg (if good 1 0)))
+          (check (cat label " reason: " info) (has2 info (if good "oneshot_reason=none" "oneshot_reason=host_map")))
+          (check (cat label " leaks nothing") (null (see c (list 'live 1))))
+          (strict c label)))))
+
+  ;; Two ranks on one GPU would deadlock in capture DMA, so the setup refuses a
+  ;; UUID or a PCI address that appears twice, for this rank or between peers.
+  (def- same-gpu-tests ((f (list str))) -> (list str) (!actors !try)
+    (->> f
+      (gpu-case "distinct GPUs" 2 (map) t)
+      (gpu-case "own UUID on a peer" 2 (map 'uuid-lo 1000) nil) (gpu-case "own PCI address on a peer" 3 (map 'pci-bdf 50) nil)
+      (gpu-case "one UUID on two peers" 3 (map 'uuid-lo 1001) nil) (gpu-case "one PCI address on two peers" 2 (map 'pci-bdf 51) nil)
+      (gpu-case "same low UUID half" 2 (map 'uuid-lo 1000 'uuid-hi 8) t)))
+  (def- gpu-case ((label str) (j i64) (fields any) (good bool) (f (list str))) -> (list str) (!actors !try)
+    (let ((c (setup)))
+      (set! c 'odd-peer (list j fields))
+      (let* ((r (d/dist-shm-cap-ensure! (state-of c 0) 0)) (ready (d/dist-shm-cap-ready (state-of c 0) 0)) (mapped (calls c 'shm-map-numa)))
+        (cleanup c)
+        (->> f
+          (check label (and (is-ok r) (eq (null good) (null ready)) (= mapped (if good 1 0))))
+          (check (cat label " leaks nothing") (null (see c (list 'live 0))))
+          (strict c label)))))
+
+  ;; Write one control word of peers 1 to 3.
+  (def- peers! ((c any) (base any) (v i64)) -> any (!actors !try)
+    (progn (word-at! c (+ base 8) v) (word-at! c (+ base 16) v) (word-at! c (+ base 24) v)))
+
+  ;; Slot reuse. All-reduce has eight slots, so chunk 9 writes over the result
+  ;; of chunk 1 and must wait until every rank downloaded it. All-gather has four.
+  (def- fence-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((all (list t t t t t t t t)) (none (list nil nil nil nil nil nil nil nil)) (last (list 1 2 3 4 5 6 7 8)))
+      (->> f
+        (ar-fence "peers never download" 0 nil 8) (ar-fence "one chunk short" 3 nil 11) (ar-fence "peers download" 4 t 12)
+        (ag-fence)
+        (check "AR reuse waits for all" (equal (fence-of 1 last none) (list 15 1)))
+        (check "RS reuse waits for its own rank" (equal (fence-of 0 last none) (list 4 1)))
+        (check "RS after AR waits for all" (equal (fence-of 0 last all) (list 15 1)))
+        (check "first use has no fence" (null (fence-of 1 none none))))))
+
+  ;; Mask and value of the download fence in chunk 9 on rank 2 of 4.
+  (def- fence-of ((mode i64) (last (list any)) (ar (list any))) -> any
+    (let ((w (p/dsh-rs-work (map 'chunk-bytes 1024 'bytes 9216 'ar-mode mode 'g0 1 'nch 9 'bf16 nil) 8 2 4 last ar)))
+      (if (is-ok w) (fence-find (get (cdr w) 'ops)) 'bad)))
+  (def- fence-find ((ops (list any))) -> any
+    (cond ((null ops) nil)
+          ((and (eq (get (car ops) 'op) 'wait) (= (get (car ops) 'dev) 256)) (list (get (car ops) 'mask) (get (car ops) 'n)))
+          (t (fence-find (cdr ops)))))
+
+  ;; Three all-reduces of four chunks. Peers uploaded and reduced everything, but
+  ;; downloaded only the first dn chunks.
+  (def- ar-fence ((label str) (dn i64) (good bool) (reduced i64) (f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (warm (run c "SHM_DMA_AG_ASYNC" (list "0" "1" "2" "0" "0"))) (m (num (see-chan c 'dma 0) 'map)) (args (list "0" "5" "6" "sum" "0" "0")))
+      (set! c 'auto nil) (set! c 'timeouts t)
+      (peers! c (+ m 128) 12) (peers! c (+ m 192) 12) (peers! c (+ m 256) dn)
+      (let* ((a1 (run c "SHM_DMA_AR_ASYNC" args)) (a2 (run c "SHM_DMA_AR_ASYNC" args)) (a3 (run c "SHM_DMA_AR_ASYNC" args))
+             (sent (see c (list 'word (+ m 128)))) (step1 (d/dist-shm-rs-worker-step! (state-of c 0) 0))
+             (step2 (d/dist-shm-rs-worker-step! (state-of c 0) 0)) (step3 (d/dist-shm-rs-worker-step! (state-of c 0) 0)) (n (calls c 'pool-reduce)))
+        (set! c 'auto t) (cleanup c)
+        (->> f
+          (check (cat label ": submits") (and (is-ok warm) (is-ok a1) (is-ok a2) (is-ok a3)))
+          (check (cat label ": upload 9 waits for its slot") (= sent 8))
+          (check (cat label ": chunks 1 to 8") (and (payload step1 t) (payload step2 t)))
+          (check (cat label ": chunk 9") (payload step3 good))
+          (check (cat label ": reduced " (str n)) (= n reduced))
+          (strict c label)))))
+
+  ;; Five all-gathers of one chunk: upload 5 overwrites upload 1.
+  (def- ag-fence ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (args (list "0" "1" "2" "0" "0")) (warm (run c "SHM_DMA_AG_ASYNC" args)) (m (num (see-chan c 'dma 0) 'map)))
+      (set! c 'auto nil)
+      (peers! c m 5) (peers! c (+ m 64) 0)
+      (run c "SHM_DMA_AG_ASYNC" args) (run c "SHM_DMA_AG_ASYNC" args) (run c "SHM_DMA_AG_ASYNC" args)
+      (let* ((r (run c "SHM_DMA_AG_ASYNC" args)) (held (see c (list 'word m))))
+        (word-at! c (+ m 72) 1) (word-at! c (+ m 80) 1) (answer c 0 'rt-driver! (list 'cu-sync (map)))
+        (let ((still (see c (list 'word m))))
+          (word-at! c (+ m 88) 1) (answer c 0 'rt-driver! (list 'cu-sync (map)))
+          (let ((sent (see c (list 'word m))))
+            (set! c 'auto t) (cleanup c)
+            (->> f
+              (check "AG submits" (and (is-ok warm) (is-ok r))) (check "AG upload 5 waits for its slot" (= held 4))
+              (check "AG upload 5 waits for the last peer" (= still 4)) (check "AG upload 5 runs" (= sent 5))
+              (strict c "AG fence")))))))
+
+  ;; ---- Replay clocks -----------------------------------------------------
+
+  ;; Capture one all-reduce per group id, in order, into graph 1 declared on
+  ;; group 0. Group 2 is inside group 0 and has its own time limit.
+  (def- clock-rig ((pgs (list i64)) (limit0 i64) (limit2 i64) (stride str)) -> any (!actors !try)
+    (let ((c (setup)))
+      (group! c 2 (merge (group-map 0 4) (map 'pg-id 2 'timeout-ms limit2)))
+      (group! c 0 (map 'timeout-ms limit0)) (set! c 'within t)
+      (run c "DIST_GRAPH_MARKS" (list "0" stride)) (run c "DIST_GRAPH_MARKS" (list "2" stride))
+      (d/dist-graph-declare! (state-of c 0) 1 0)
+      (sess! c (map 'capturing t 'capturing-gid 1))
+      (capture-all c pgs 1)
+      (d/dist-graph-pre-end! (state-of c 0) 1)
+      (sess! c (map 'capturing nil 'capturing-gid 0)) c))
+  (def- capture-all ((c any) (pgs (list i64)) (seq i64)) -> any (!actors !try)
+    (if (null pgs) nil
+      (progn (d/dist-graph-capture! (state-of c 0) 1 (car pgs) seq "sum" 0 1 4)
+             (capture-all c (cdr pgs) (+ seq 1)))))
+
+  ;; Replay once. Row i of times says when the pre and post mark of collective i
+  ;; are done, tail when the tail mark is, and busy when the stream is, in ms. No
+  ;; stream runs past 300 s, so a wait that forgets its limit ends as a success.
+  (def- replay ((c any) (times (list any)) (tail i64) (busy i64)) -> any (!actors !try)
+    (let ((g (see-chan c 'graphs 1)))
+      (set! c 'event-ms (put (mark-times (reverse (get g 'colls)) times (map)) (num g 'tail-mark) tail))
+      (set! c 'busy-until (if (> busy 300000) 300000 busy)) (set! c 'now 0) (set! c 'event-queries 0)
+      (d/dist-graph-wait! (state-of c 0) 1 0)))
+  (def- mark-times ((xs (list any)) (times (list any)) (m any)) -> any
+    (if (null xs) m
+      (mark-times (cdr xs) (cdr times)
+        (put (put m (nth 0 (car xs)) (nth 0 (car times))) (nth 1 (car xs)) (nth 1 (car times))))))
+  (def- never () -> i64 1000000000)
+
+  ;; Every step gets the whole limit, however long the replay is, and work after
+  ;; the last collective has none.
+  (def- step-clock-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (clock-rig (list 0 0 0 0) 5000 5000 "1")) (steps '((0 4000) (4000 8000) (8000 12000) (12000 16000)))
+           (slow (replay c steps 0 17000)) (queries (see c 'event-queries))
+           (stuck (replay c (list (list 0 4000) (list 4000 8000) (list 8000 (never)) (list (never) (never))) 0 (never)))
+           (compute (replay c '((0 1000) (1000 2000) (2000 3000) (3000 4000)) 0 90000))
+           ;; Collective 1 starts 6 s after collective 0 ends. The launch wait and
+           ;; then the limit run from that end, not from the start of the replay.
+           (gap (replay c '((0 4000) (10000 11000) (11000 12000) (12000 13000)) 0 14000)))
+      (set! c 'async-ms (map 0 (list 2000 (never))))
+      (let ((async (replay c (list (list 0 (never)) (list (never) (never)) (list (never) (never)) (list (never) (never))) 0 (never))))
+        (set! c 'async-ms (map 0 (list 2000 2500)))
+        (let ((blip (replay c steps 0 17000)))
+          (d/dist-graph-release! (state-of c 0) 1)
+          (->> f
+            (check "a long replay of short steps" (payload slow t))
+            (check (cat "polls ask few marks: " (str queries)) (<= queries 60))
+            (check "a step that never ends" (fails stuck "ERR_DIST_TIMEOUT"
+              "CUDA Graph 1 replay 0: collective 2/4 on pg 0 timed out (peer never matched) after 5000 ms; communicator aborted"))
+            (check "compute after the last collective" (payload compute t))
+            (check "compute between collectives" (payload gap t))
+            (check "a lasting NCCL error" (fails async "ERR_DIST_NCCL"
+              "CUDA Graph 1 replay 0: collective 0/4 on pg 0 hit an NCCL async error after 5000 ms; communicator aborted"))
+            (check "a short NCCL error" (payload blip t))
+            (check "replay marks freed" (null (see c (list 'live 0))))
+            (strict c "step clock"))))))
+
+  ;; The running collective keeps the limit of its own group, although a later
+  ;; one has a shorter limit, and the other way round.
+  (def- group-limit-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (clock-rig (list 0 2) 10000 2000 "1")) (own (replay c '((0 6000) (6000 7000)) 0 8000))
+           (short (replay c (list (list 0 6000) (list 6000 (never))) 0 (never)))
+           (long (replay c (list (list 0 (never)) (list (never) (never))) 0 (never))) (c2 (clock-rig (list 2 0) 10000 2000 "1"))
+           (first (replay c2 (list (list 0 (never)) (list (never) (never))) 0 (never))) (later (replay c2 '((0 1000) (1000 9000)) 0 9000)))
+      (d/dist-graph-release! (state-of c 0) 1) (d/dist-graph-release! (state-of c2 0) 1)
+      (->> f
+        (check "a later short limit doesn't apply" (payload own t))
+        (check "the short limit applies to its own group" (fails short "ERR_DIST_TIMEOUT"
+          "CUDA Graph 1 replay 0: collective 1/2 on pg 2 timed out (peer never matched) after 2000 ms; every captured group aborted"))
+        (check "the long limit applies to its own group" (msg-has long "collective 0/2 on pg 0 timed out (peer never matched) after 10000 ms"))
+        (check "a first short limit applies" (msg-has first "collective 0/2 on pg 2 timed out (peer never matched) after 2000 ms"))
+        (check "an earlier short limit doesn't apply" (payload later t))
+        (strict c "group limits") (strict c2 "reversed group limits"))))
+
+  ;; Unmarked work: the tail mark ends the watch, an open one names the tail, and
+  ;; a span in front of a mark counts the groups inside it.
+  (def- sparse-clock-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (clock-rig (list 0) 5000 5000 "2")) (done (replay c '((0 0)) 2000 90000)) (open (replay c '((0 0)) (never) (never)))
+           (c3 (clock-rig (list 0 0 0) 5000 5000 "2")) (after (replay c3 '((0 0) (1000 2000) (0 0)) (never) (never)))
+           (c2 (clock-rig (list 2 0) 9000 2000 "2")) (span (replay c2 (list (list 0 0) (list (never) (never))) 0 (never)))
+           (past (replay c2 '((0 0) (1000 8000)) 0 9000))
+           (c4 (clock-rig (list 2 0 0 0) 9000 2000 "2"))
+           (dropped (replay c4 (list (list 0 0) (list 1000 2000) (list 0 0) (list (never) (never))) 0 (never))))
+      (d/dist-graph-release! (state-of c4 0) 1)
+      (d/dist-graph-release! (state-of c 0) 1) (d/dist-graph-release! (state-of c2 0) 1) (d/dist-graph-release! (state-of c3 0) 1)
+      (->> f
+        (check "a finished tail has no clock" (payload done t))
+        (check "an open tail" (fails open "ERR_DIST_TIMEOUT"
+          "CUDA Graph 1 replay 0: an unmarked tail collective (of 1) on pg 0 timed out (peer never matched) after 5000 ms; communicator aborted"))
+        (check "a tail after a mark" (msg-has after ": an unmarked collective after 1/3 on pg 0 timed out"))
+        (check "a span before a mark" (msg-has span ": an unmarked collective before 1/2 on pg 2 timed out (peer never matched) after 2000 ms"))
+        (check "a finished span drops its limit" (payload past t))
+        (check "a mark ends the span before it" (msg-has dropped ": collective 3/4 on pg 0 timed out (peer never matched) after 9000 ms"))
+        (strict c "sparse tail clock") (strict c2 "sparse span clock") (strict c3 "sparse tail after a mark") (strict c4 "two spans"))))
+
+  ;; Channel epochs have their own clock: many short ones pass, a long one fails.
+  ;; Each drain state has its own text.
+  (def- epoch-clock-tests ((f (list str))) -> (list str) (!actors !try)
+    (let ((c (setup)) (mixed (mixed-clock)))
+      (d/dist-oneshot-req (state-of c 0) 0) (d/dist-oneshot-after-exchange! (state-of c 0) 0 1)
+      (sess! c (map 'capturing t 'capturing-gid 1))
+      (capture-all c (list 0 0) 1) (d/dist-graph-pre-end! (state-of c 0) 1)
+      (sess! c (map 'capturing nil 'capturing-gid 0))
+      (set! c 'epochs '((0 1 0) (7000 2 1) (11000 3 2) (13000 3 3)))
+      (let ((short (replay c '((0 0) (0 0)) 0 14000)))
+        (set! c 'epochs '((0 1 0) (9000 1 1)))
+        (let ((long (replay c '((0 0) (0 0)) 0 14000)))
+          (set! c 'drain 0)
+          (let ((drains (replay c '((0 0) (0 0)) 0 14000)))
+            (set! c 'drain -1)
+            (let ((lost (replay c '((0 0) (0 0)) 0 14000)))
+              (d/dist-graph-release! (state-of c 0) 1) (cleanup c)
+              (->> f
+                (check "epochs restart the launch wait" mixed)
+                (check "short epochs" (payload short t))
+                (check "a long epoch" (fails long "ERR_DIST_TIMEOUT"
+                  "CUDA Graph 1 replay 0: a one-shot collective or the final barrier on pg 0 timed out (peer never matched) after 5000 ms (one-shot channel: host abort raised; one-shot drain 40 us); communicator aborted"))
+                (check "a running drain" (and (code drains "ERR_DIST_TIMEOUT")
+                  (msg-has drains "aborted; draining in the background (later RPCs wait or get ERR_DIST_DRAINING)")))
+                (check "a failed drain" (and (code lost "ERR_SESSION_POISONED") (msg-has lost "aborted (stream did not drain: session poisoned)")))
+                (strict c "epoch clock"))))))))
+
+  ;; Kernels run in front of a marked all-gather. Each finished epoch restarts
+  ;; the launch wait, so the wait for the pre mark begins after the last one.
+  (def- mixed-clock () -> bool (!actors !try)
+    (let ((c (setup)))
+      (d/dist-oneshot-req (state-of c 0) 0) (d/dist-oneshot-after-exchange! (state-of c 0) 0 1)
+      (sess! c (map 'capturing t 'capturing-gid 1))
+      (capture-all c (list 0) 1) (d/dist-graph-capture! (state-of c 0) 2 0 2 nil 0 1 2)
+      (sess! c (map 'capturing nil 'capturing-gid 0))
+      (set! c 'epochs '((0 1 0) (3000 2 1) (4000 3 2) (5000 3 3)))
+      (let* ((good (payload (replay c '((0 0) (10000 11000)) 0 12000) t))
+             (late (msg-has (replay c (list (list 0 0) (list (never) (never))) 0 (never)) "collective 1/2 on pg 0 timed out"))
+             (clean (null (see c 'errs))))
+        (send c 'stop)
+        (and good late clean))))
+
+  ;; A replay of many collectives asks each mark a bounded number of times.
+  (def- cursor-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((n 96) (c (clock-rig (repeat-pg n) 5000 5000 "1")) (r (replay c (stairs 0 n) 0 (* 1000 (+ n 2)))) (q (see c 'event-queries)))
+      (d/dist-graph-release! (state-of c 0) 1)
+      (->> f
+        (check "long history replays" (payload r t))
+        (check (cat "mark queries grow with the history only: " (str q)) (< q (* 6 n)))
+        (check "long history is freed" (null (see c (list 'live 0))))
+        (strict c "long history"))))
+  (def- repeat-pg ((n i64)) -> (list i64) (if (= n 0) nil (cons 0 (repeat-pg (- n 1)))))
+  (def- stairs ((i i64) (n i64)) -> (list any)
+    (if (>= i n) nil (cons (list (* 1000 i) (* 1000 (+ i 1))) (stairs (+ i 1) n))))
+
+  ;; Schedule hash of a one-shot collective on a subgroup and then on the
+  ;; declared group. The numbers come from the compiled C leaves
+  ;; dg_as_rec_kind and dg_as_fold_rec on the same two records.
+  (def- subgroup-hash-tests ((f (list str))) -> (list str) (!actors !try)
+    (let ((c (setup)))
+      (group! c 2 (merge (group-map 0 4) (map 'pg-id 2))) (set! c 'within t)
+      (d/dist-oneshot-req (state-of c 0) 0)
+      (d/dist-oneshot-after-exchange! (state-of c 0) 0 1) (d/dist-oneshot-after-exchange! (state-of c 0) 2 1)
+      (d/dist-graph-declare! (state-of c 0) 1 0)
+      (sess! c (map 'capturing t 'capturing-gid 1))
+      (capture-all c (list 2) 1)
+      (let ((one (get (see-chan c 'graphs 1) 'hash)))
+        (capture-all c (list 0) 2)
+        (let ((both (get (see-chan c 'graphs 1) 'hash)) (kernels (see c 'launches)))
+          (sess! c (map 'capturing nil 'capturing-gid 0))
+          (d/dist-graph-release! (state-of c 0) 1) (cleanup c)
+          (->> f
+            (check "both collectives use the channel" (equal kernels 2))
+            (check (cat "subgroup hash " (str one)) (= one 1557895317177315741))
+            (check (cat "schedule hash " (str both)) (= both 4469153310489757595))
+            (strict c "subgroup hash"))))))
+
+  ;; A repeat below one replays once and verifies the same header as one.
+  (def- repeat-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (clock-rig (list 0) 5000 5000 "1"))
+           (r1 (repeat-run c 1))
+           (r0 (repeat-run c 0))
+           (neg (repeat-run c -3))
+           (r2 (repeat-run c 2))
+           (big (d/dist-graph-run! (state-of c 0) 1 4097 nil nil)))
+      (d/dist-graph-release! (state-of c 0) 1)
+      (->> f
+        (check "one replay" (= (nth 0 r1) 1)) (check "repeat 0 replays once" (equal r0 r1))
+        (check "a negative repeat replays once" (equal neg r1))
+        (check "two replays" (and (= (nth 0 r2) 2) (not (= (nth 1 r2) (nth 1 r1)))))
+        (check "too many replays" (msg-has big "repeat 4097 > 4096"))
+        (strict c "repeat"))))
+
+  ;; Launches, header hash and counted replays of one run.
+  (def- repeat-run ((c any) (n i64)) -> any (!actors !try)
+    (let ((before (num (get (see c (list 'rank 0 'sub)) 'dg) 'n-replays)))
+      (set! c 'log nil) (set! c 'flights nil)
+      (let ((r (d/dist-graph-run! (state-of c 0) 1 n nil nil)))
+        (list (if (payload r t) (calls c 'cu-graph-launch) -1) (get (car (reverse (see c 'flights))) 'hash)
+              (- (num (get (see c (list 'rank 0 'sub)) 'dg) 'n-replays) before)))))
+
+  ;; ---- Shared-memory ring ------------------------------------------------
+
+  ;; Binary frames: a one-byte kind, then the header fields.
+  (def- frame ((kind i64) (b1 i64) (mid any) (n i64) (body str)) -> str
+    (cat (p/dsh-bytes-le kind 1) (p/dsh-bytes-le b1 1) (p/dsh-bytes-le 0 2) (p/dsh-bytes-le mid n) body))
+
+  ;; Uploads and downloads move real bytes through a served ring.
+  (def- ring-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (data (pattern 100 7 nil)) (line (lambda ((s str)) (map 'resp (cat "OK 1 " s "\n") 'continue (not (equal s "QUIT")))))
+           (init (run c "SHM_INIT" nil)) (twice (run c "SHM_INIT" nil)) (enter (run c "SHM_ENTER" nil))
+           (early (run c "SHM_DETACH" nil)))
+      (set! c 'requests
+        (list (frame 1 0 100 8 data) (frame 2 0 500 8 "") (frame 2 0 7 8 "") "V1 1 PING\n"
+              (cat "V1" (p/dsh-bytes-le 0 1) "x") (frame 3 1 4 8 "MLB1V1 1 PING") (frame 2 0 499 8 "")
+              (frame 1 0 101 8 data) "V1 2 PONG" "QUIT"))
+      (let* ((served (d/shm-ring-serve-loop! (state-of c 0) 5 line)) (rs (see c 'replies)) (kept (see c 'frame))
+             (stepped (d/shm-ring-serve-step! (state-of c 0) (frame 1 0 1 8 "abcd") line)))
+        (sess! c (map 'poisoned t))
+        (let ((up (d/shm-ring-serve-step! (state-of c 0) (frame 1 0 1 8 "abcd") line))
+              (down (d/shm-ring-serve-step! (state-of c 0) (frame 2 0 7 8 "") line)) (cb (setup)))
+          (sess! c (map 'poisoned nil))
+          (set! cb 'fail 'shm-ring-header)
+          (let ((no-header (run cb "SHM_INIT" nil)) (max (setup)) (no-file (progn (set! cb 'fail 'shm-ring-create) (run cb "SHM_INIT" nil))))
+            (->> f
+              (check "ring init" (payload init "SHM /tmp/sess/rpc.shm 8388672"))
+              (check "ring twice" (fails twice "ERR_IO" "SHM ring already initialized"))
+              (check "ring enter" (payload enter "SHM_READY")) (check "early detach" (code early "ERR_INVALID_ARG"))
+              (check "ring stops" (payload served nil)) (check "all requests served" (= (len rs) 10))
+              (check "upload reply" (equal (nth 0 rs) "OK 500\n"))
+              (check "download returns the upload" (equal (nth 1 rs) (cat (p/dsh-bytes-le 0 4) (p/dsh-bytes-le 400 8) data)))
+              (check "download of a tensor" (equal (nth 2 rs) (cat (p/dsh-bytes-le 0 4) (p/dsh-bytes-le 256 8) (pattern 64 1 nil))))
+              (check "text line" (equal (nth 3 rs) "OK 1 V1 1 PING\n"))
+              (check "NUL byte" (equal (nth 4 rs) "ERR 0 0 ERR_PARSE NUL byte not allowed\n"))
+              (check "bulk chain" (and (equal kept "MLB1") (equal (nth 5 rs) (cat "OK 1 V1 1 PING\n" (pattern 64 1 nil)))))
+              (check "stale download" (equal (nth 6 rs) (cat (p/dsh-bytes-le 255 1) "ERR_STALE_HANDLE stale handle")))
+              (check "short upload" (equal (nth 7 rs) "ERR 0 0 ERR_INVALID_ARG binary upload byte size mismatch\n"))
+              (check "ring step" (equal (get (cdr stepped) 'resp) "OK 501\n"))
+              (check "poisoned upload" (equal (get (cdr up) 'resp) "ERR 0 0 ERR_SESSION_POISONED session is poisoned\n"))
+              (check "poisoned download" (equal (get (cdr down) 'resp) (cat (p/dsh-bytes-le 255 1) "ERR_SESSION_POISONED session is poisoned")))
+              (check "no ring file" (fails no-file "ERR_IO" "injected"))
+              (check "bad header" (and (fails no-header "ERR_IO" "SHM header initialization failed") (null (see cb (list 'live 0)))))
+              (check "largest ring" (payload (run max "SHM_INIT" (list "18446744073709551615")) "SHM /tmp/sess/rpc.shm 67108928"))
+              (strict cb "ring header") (strict max "largest ring") (strict c "ring")))))))
+
+  ;; Active ring: detach once, and no second init. Capture errors get a note.
+  (def- ring-state-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (line (lambda ((s str)) (map 'resp "" 'continue t))) (init (run c "SHM_INIT" (list "0"))))
+      (ask c (list 'edit (self) 'global (list 0 'ring (map 'active t))))
+      (let* ((again (run c "SHM_INIT" (list "x"))) (enter (run c "SHM_ENTER" nil)) (off (run c "SHM_DETACH" nil)))
+        (sess! c (map 'capturing t 'capturing-gid 1))
+        (let ((big (d/shm-ring-serve-step! (state-of c 0) (frame 1 0 512 8 (zeros 2048)) line)))
+          (sess! c (map 'capturing t))
+          (let ((down (d/shm-ring-serve-step! (state-of c 0) (frame 2 0 7 8 "") line)))
+            (d/shm-ring-cleanup! (state-of c 0))
+            (->> f
+              (check "default ring" (payload init "SHM /tmp/sess/rpc.shm 8388672"))
+              (check "init while active" (fails again "ERR_INVALID_ARG" "SHM_INIT cannot be called while SHM is active"))
+              (check "enter while active" (code enter "ERR_INVALID_ARG")) (check "detach" (payload off "SHM_DETACHED"))
+              (check "upload in a capture" (equal (get (cdr big) 'resp)
+                "ERR 0 0 ERR_CAPTURE upload too large to capture in a CUDA Graph (upload before CGRAPH_BEGIN) (CUDA Graph capture aborted)\n"))
+              (check "download in a capture" (has2 (get (cdr down) 'resp) "ERR_CAPTURE download is not allowed during CUDA Graph capture (CUDA Graph capture aborted)"))
+              (check "ring freed" (null (see c (list 'live 0))))
+              (strict c "ring state")))))))
+
+  ;; ---- In-process all-to-all ---------------------------------------------
+
+  ;; All-to-all shortcuts for rank 0.
+  (def- a2a ((c any) (pg i64) (a i64) (b i64) (ev i64) (flags i64)) -> any (!actors !try)
+    (d/ffi-nccl-alltoall! (state-of c 0) pg a b ev flags))
+  (def- a2av ((c any) (pg i64) (a i64) (b i64) (w i64) (s any) (r any)) -> any (!actors !try)
+    (d/ffi-nccl-alltoallv! (state-of c 0) pg a b w s r 0 0))
+
+  ;; One rank must send exactly what it receives, for every kind of group.
+  (def- split-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (before (see c (list 'bytes 0 2))))
+      (group! c 2 (merge (group-map 0 1) (map 'pg-id 2)))
+      (let* ((local (a2av c -1 1 2 1 (list 1024) (list 4096))) (grow (a2av c 1 1 2 1 (list 1024) (list 4096)))
+             (shrink (a2av c 1 2 1 1 (list 4096) (list 1024))) (nccl (a2av c 2 1 2 1 (list 1024) (list 4096)))
+             (untouched (equal before (see c (list 'bytes 0 2))))
+             (neg (a2av c -1 1 4 1 (list -1024) (list -1024))) (short (a2av c -1 1 4 1 (list 1000) (list 1000)))
+             (nneg (a2av c 2 1 4 1 (list -1024) (list 1024))) (nshort (a2av c 2 1 4 1 (list 1000) (list 1000)))
+             (long (a2av c -1 1 4 1 (list 1024 0) (list 1024 0))) (none (a2av c -1 1 4 1 nil nil))
+             (world (a2av c 1 1 4 2 (list 512 512) (list 512 512))) (nworld (a2av c 0 2 3 2 (list 1 1) (list 1 1)))
+             (peers (a2av c 0 2 3 4 (list 1 1 1 4093) (list 1 1 1 4093))) (self-n (a2av c 0 2 3 4 (list 1 4095 0 0) (list 2 4094 0 0)))
+             (good (a2av c -1 1 4 1 (list 1024) (list 1024))) (moved (see c (list 'bytes 0 4))))
+        (->> f
+          (check "local mismatch" (status local -1 "ERR_SHAPE local alltoallv split mismatch (send=1024 recv=4096 in=1024 out=4096)"))
+          (check "one-rank growth" (status grow -1 "ERR_SHAPE single-rank alltoallv split mismatch"))
+          (check "one-rank shrink" (status shrink -1 "ERR_SHAPE single-rank alltoallv split mismatch"))
+          (check "one-rank NCCL" (status nccl -1 "ERR_INVALID_ARG DIST_ALLTOALLV_ASYNC validation failed (-25)"))
+          (check "refused copies write nothing" untouched)
+          (check "negative local" (= (get (cdr neg) 'status) -1)) (check "short local" (= (get (cdr short) 'status) -1))
+          (check "negative NCCL" (status nneg -1 "ERR_INVALID_ARG DIST_ALLTOALLV_ASYNC validation failed (-22)"))
+          (check "short NCCL" (status nshort -1 "ERR_SHAPE DIST_ALLTOALLV_ASYNC validation failed (-24)"))
+          (check "list too long" (status long -1 "ERR_INVALID_ARG invalid world_size=1 or NULL split arrays"))
+          (check "no lists" (status none -1 "ERR_INVALID_ARG invalid world_size=1 or NULL split arrays"))
+          (check "wrong world" (status world -1 "ERR_INVALID_ARG world_size=2 != pg world=1"))
+          (check "wrong NCCL world" (status nworld -1 "ERR_INVALID_ARG DIST_ALLTOALLV_ASYNC invalid world_size or NULL splits"))
+          (check "peer splits" (payload peers 0))
+          (check "different self count" (status self-n -1 "ERR_INVALID_ARG DIST_ALLTOALLV_ASYNC validation failed (-25)"))
+          (check "matching splits copy" (and (payload good 0) (equal moved (pattern 1024 1 nil))))
+          (strict c "splits")))))
+
+  ;; Routes, argument order and the status of each error code.
+  (def- ffi-tests ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (local (a2a c -1 13 14 0 0)) (moved (see c (list 'bytes 0 14))) (one (a2a c 1 1 4 0 0))
+           (nccl (a2a c 0 2 3 0 0)) (flags (a2a c 0 2 3 0 4)) (neg (a2a c 0 2 3 0 -8)) (ev (a2a c 0 2 3 8 0))
+           (wire (a2a c -1 1 4 0 2)) (same-h (a2a c -1 1 1 0 0)) (stale (a2a c -1 99 4 0 0)) (dt (a2a c -1 5 11 0 0))
+           (numel (a2a c -1 1 2 0 0)) (wait (d/ffi-nccl-comm-wait! (state-of c 0) 0 1)) (ev-w (d/ffi-nccl-comm-wait! (state-of c 0) 0 8))
+           (sync (d/ffi-nccl-comm-sync! (state-of c 0) -1)) (none (d/ffi-nccl-comm-sync! (state-of c 0) 9)))
+      (set! c 'tflags (map 1 (map 'mmap t) 4 (map 'readonly 1) 13 (map 'alloc-bytes 8)))
+      (let ((mm (a2a c -1 1 2 0 0)) (ro (a2a c -1 7 4 0 0)) (thin (a2a c -1 13 14 0 0)))
+        (set! c 'fail 'nccl-comm-alltoall)
+        (let ((cuda (a2a c 0 2 3 0 0)))
+          (set! c 'fail nil) (set! c 'capture-state 1)
+          (let ((cap (a2a c -1 7 8 0 0)))
+            (set! c 'capture-state -1)
+            (let ((fault (a2a c -1 7 8 0 0)) (gone (d/ffi-nccl-comm-wait! (state-of c 0) 0 0)))
+              (->> f
+                (check "FFI local copy" (and (payload local 0) (equal moved (pattern 32768 1 nil)))) (check "FFI one rank" (payload one 0))
+                (check "FFI NCCL" (payload nccl 0)) (check "FFI flags" (status flags -1 "ERR_INVALID_ARG unknown alltoall flags 0x4"))
+                (check "FFI negative flags" (status neg -1 "ERR_INVALID_ARG unknown alltoall flags 0xfffffff8"))
+                (check "FFI event" (status ev -1 "ERR_INVALID_ARG ev_slot 8 out of range [0, 8)"))
+                (check "FFI wire" (status wire -9 "ERR_UNSUPPORTED WIRE_BF16 requires an active CUDA NCCL process group"))
+                (check "FFI same handle" (status same-h -1 "ERR_INVALID_ARG alltoall requires distinct in_h and out_h"))
+                (check "FFI stale" (status stale -7 "ERR_STALE_HANDLE stale tensor handle in alltoall"))
+                (check "FFI dtype" (status dt -8 "ERR_DTYPE alltoall input/output dtype mismatch"))
+                (check "FFI numel" (status numel -1 "ERR_SHAPE alltoall input/output numel mismatch (1024 vs 4096)"))
+                (check "FFI wait" (and (payload wait 0) (payload sync 0))) (check "FFI wait event" (= (get (cdr ev-w) 'status) -1))
+                (check "FFI group" (status none -1 "ERR_INVALID_ARG invalid or inactive pg_id 9"))
+                (check "FFI mmap" (status mm -1 "ERR_INVALID_ARG alltoall rejects mmap, kv_pool, or Metal tensors"))
+                (check "FFI read-only" (= (get (cdr ro) 'status) -1))
+                (check "FFI backing" (status thin -1 "ERR_INVALID_ARG alltoall in has malformed tensor backing"))
+                (check "FFI driver error" (status cuda -11 "ERR_CUDA injected"))
+                (check "FFI capture" (status cap -9 "ERR_CAPTURE alltoall is not allowed during CUDA Graph capture"))
+                (check "FFI stream fault" (status fault -10 "ERR_SESSION_POISONED CUDA stream fault before alltoall"))
+                (check "FFI poisoned" (status gone -10 "ERR_SESSION_POISONED session is poisoned"))
+                (check "FFI status table" (ffi-codes c))
+                (strict c "all-to-all"))))))))
+
+  ;; An aborted or timed-out group is a failed request, not a CUDA error.
+  (def- ffi-codes ((c any)) -> bool (!actors !try)
+    (progn (sess! c (map 'poisoned nil)) (set! c 'capture-state 0) (group! c 0 (map 'aborted t))
+           (status (a2a c 0 2 3 0 0) -5 "ERR_DIST_GROUP_ABORTED process group 0 is aborted")))
+
+  ;; R6. Tagged ARM64 addresses keep their bits through every planner.
+  ;; Aligned values route, misaligned values fall back, never raise.
+  (def- r6-pure ((f (list str))) -> (list str)
+    (let* ((t1 12970366926827094016) (t2 9223372036854775824) (t3 18446744073709486080)
+           (ch (map 'state 'ready 'w 4 'rank 0 'transport 1 'ctl 1 'hctl-dev 1 'bytes 65536
+                    'shm-dev 1 'slot 0 'foff 0 'roff 0 'f2off 0 'cslot 16640)))
+      (->> f
+        (check "R6-H1 eligible tagged" (and (p/dsh-os-eligible (map 'transport 1 'bytes 65536)
+                      16 0 0 t1 t1) (p/dsh-os-eligible (map 'transport 1 'bytes 65536) 16 0 0 t2 t2)
+                      (p/dsh-os-eligible (map 'transport 1 'bytes 65536) 16 0 0 t3 t3)))
+        (check "R6-H1 eligible misaligned" (and (not (p/dsh-os-eligible (map 'transport 1 'bytes 65536)
+                      16 0 0 t1 (+ t1 1))) (not (p/dsh-os-eligible (map 'transport 1 'bytes 65536)
+                      16 0 0 t2 (+ t2 1))) (not (p/dsh-os-eligible (map 'transport 1 'bytes 65536)
+                      16 0 0 t3 (+ t3 1)))))
+        (check "R6-H1 core tagged" (and (not (null (core/os-params ch t1 (+ t1 16) 1024 0 0 nil 0)))
+                      (null (core/os-params ch t1 (+ t1 1) 1024 0 0 nil 0))))
+        (check "R6-H1 cap route tagged" (and (not (null (p/dsh-cap-route (map 'w 2 'kind 1 'dtype 0 'op 0
+                      'ptr-or (u64-or t1 (+ t1 16)) 'in-bytes 1048576 'out-bytes 1048576) 0)))
+                      (null (p/dsh-cap-route (map 'w 2 'kind 1 'dtype 0 'op 0
+                      'ptr-or (u64-or t1 (+ t1 1)) 'in-bytes 1048576 'out-bytes 1048576) 0))))
+        (check "R6-H1 rmsnorm tagged" (and (p/dsh-cap-rmsnorm-ok (map 'w 2 'dtype 8
+                      'weight-dtype 8 'out-dtype 8 'res-dtype 8 'rows 8 'cols 8 'in-bytes 1024
+                      'ptr-or t1)) (not (p/dsh-cap-rmsnorm-ok (map 'w 2 'dtype 8 'weight-dtype 8
+                      'out-dtype 8 'res-dtype 8 'rows 8 'cols 8 'in-bytes 1024 'ptr-or (+ t1 1))))))
+        (check "R6-M1 parse space" (and (= (p/dsh-parse-bound " 8" 0 32) 8)
+                      (= (p/dsh-parse-bound " 64" -1 1048577) 64)
+                      (= (p/dsh-parse-bound " 64" -1 9223372036854775807) 64)))
+        (check "R6-M2 cp base" (and (eq (car (p/dsh-cp-work (map 'n-steps 2 'unit-elems 1 'gen 1
+                      'base-step-seq -1) 0 0 8 4096 4096)) 'err)
+                      (eq (car (p/dsh-cp-work (map 'n-steps 2 'unit-elems 1 'gen 1 'base-step-seq 0)
+                      0 0 8 4096 4096)) 'ok)
+                      (eq (car (p/dsh-cp-work (map 'n-steps 2 'unit-elems 1 'gen 1 'base-step-seq
+                      9223372036854775807) 0 0 8 4096 4096)) 'err)
+                      (eq (car (p/dsh-cp-work (map 'n-steps 2 'unit-elems 1 'gen 1 'base-step-seq
+                      18446744073709551615) 0 0 8 4096 4096)) 'err)))
+        (check "R6-M3 edges" (and (= (p/dsh-os-blocks 4 -1) 32) (= (p/dsh-ts-blocks -1 32) 32)
+                      (not (p/dsh-os-twoshot (map 'transport 1 'w 8 'bytes 1073741840 'cslot 268435456
+                      'two 4096) 1073741840 t)) (p/dsh-os-twoshot (map 'transport 1 'w 8
+                      'bytes 1073741824 'cslot 268435456 'two 4096) 1073741824 t)
+                      (eq (car (p/dsh-rs-work (map 'chunk-bytes 512 'bytes 1024 'ar-mode 1 'g0 1
+                      'nch -1) 0 0 2 nil nil)) 'err)))
+        (check "R6-M4 cfg fallback" (= (p/dsh-os-cfg-bytes (map 'enabled t 'is-nccl t 'w 4
+                      'env-bytes 524288 'req-bytes -1 'req-mask 0 'explicit nil 'override t)) 65536))
+        (check "R6-M4 transport empty" (and (= (p/dsh-os-mask "") 7) (= (p/dsh-os-mask nil) 7)
+                      (= (p/dsh-os-mask "auto") 7)))
+        (check "R6-M4 twoshot host" (and (p/dsh-os-twoshot (map 'transport 1 'w 4 'bytes 65536
+                      'cslot 16640 'two 4096) 4096 t) (not (p/dsh-os-twoshot (map 'transport 2 'w 4
+                      'bytes 65536 'cslot 16640 'two 4096) 4096 t)) (not (p/dsh-os-twoshot
+                      (map 'transport 4 'w 4 'bytes 65536 'cslot 16640 'two 4096) 4096 t))))
+        (check "R6-M4 multimem f32 max" (and (not (p/dsh-os-eligible (map 'transport 4 'bytes 65536)
+                      16 0 2 4096 8192)) (p/dsh-os-eligible (map 'transport 4 'bytes 65536) 16 8 2 4096 8192)
+                      (p/dsh-os-eligible (map 'transport 4 'bytes 65536) 16 0 0 4096 8192)))
+        )))
+
+  (def- r6-a ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup))
+           (ts (run c "DIST_TS_CAP" (list " 8")))
+           (tw (run c "DIST_TWOSHOT" (list "0" " 64")))
+           (on (run c "DIST_ONESHOT" (list "0" " 64"))))
+      (cleanup c)
+      (->> f
+        (check "R6-M1 verbs" (and (is-ok ts) (is-ok tw) (is-ok on)))
+        (strict c "R6 verbs"))))
+
+  (def- r6-b ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c2 (setup))
+           (decl (d/dist-graph-declare! (state-of c2 0) 1 0))
+           (tag1 (d/make-tensorslot 7 0 4 16 (list 4) t 0 12970366926827094016 nil))
+           (tag2 (d/make-tensorslot 8 0 4 16 (list 4) t 0 9223372036854775824 nil))
+           (tag3 (d/make-tensorslot 9 0 4 16 (list 4) t 0 18446744073709486080 nil))
+           (ok1 (core/slot-addr-ok tag1)) (ok2 (core/slot-addr-ok tag2)) (ok3 (core/slot-addr-ok tag3)))
+      (ask c2 (list 'edit (self) 'global (list 0 'os-gcolls (map 1 3))))
+      (let* ((ab (d/dist-graph-abort-stuck! (state-of c2 0) 1))
+             (gcoll (get (get (see c2 (list 'rank 0 'sub)) 'os-gcolls) 1)))
+        (cleanup c2)
+        (->> f
+          (check "R6-H1 graph tagged" (and (is-ok decl) ok1 ok2 ok3))
+          (check "R6-M4 gcoll reset" (= gcoll 0))
+          (strict c2 "R6 graph")))))
+
+  (def- r6-mock ((f (list str))) -> (list str) (!actors !try)
+    (->> f (r6-a) (r6-b)))
+
+  (def- r6-tests ((f (list str))) -> (list str) (!actors !try)
+    (->> f (r6-pure) (r6-mock)))
+
+  ;; R7 H1. Every address is checked on its own. Equal misaligned offsets
+  ;; must not cancel through XOR, and an in-place misaligned pair falls back.
+  (def- r7-pure ((f (list str))) -> (list str)
+    (let* ((t1 12970366926827094016) (t2 9223372036854775824)
+           (ch (map 'state 'ready 'w 4 'rank 0 'transport 1 'ctl 1 'hctl-dev 1
+                    'bytes 65536 'shm-dev 1 'slot 0 'foff 0 'roff 0 'f2off 0
+                    'cslot 16640)))
+      (->> f
+        (check "R7-H1 eligible equal low bits"
+               (and (not (p/dsh-os-eligible (map 'transport 1 'bytes 65536)
+                         16 0 0 4100 8196))
+                    (not (p/dsh-os-eligible (map 'transport 1 'bytes 65536)
+                         16 0 0 (+ t1 8) (+ t2 8)))))
+        (check "R7-H1 eligible in-place"
+               (not (p/dsh-os-eligible (map 'transport 1 'bytes 65536)
+                         16 0 0 4104 4104)))
+        (check "R7-H1 eligible aligned"
+               (and (p/dsh-os-eligible (map 'transport 1 'bytes 65536)
+                         16 0 0 4096 8192)
+                    (p/dsh-os-eligible (map 'transport 1 'bytes 65536)
+                         16 0 0 t1 t2)))
+        (check "R7-H1 eligible invalid addrs"
+               (and (not (p/dsh-os-eligible (map 'transport 1 'bytes 65536)
+                         16 0 0 -16 4096))
+                    (not (p/dsh-os-eligible (map 'transport 1 'bytes 65536)
+                         16 0 0 18446744073709551632 4096))
+                    (not (p/dsh-os-eligible (map 'transport 1 'bytes 65536)
+                         16 0 0 "x" 4096))
+                    (not (p/dsh-os-eligible (map 'transport 1 'bytes 65536)
+                         16 0 0 nil 4096))))
+        (check "R7-H1 core equal low bits"
+               (and (null (core/os-params ch 4100 8196 1024 0 0 nil 0))
+                    (null (core/os-params ch (+ t1 8) (+ t2 8) 1024 0 0 nil 0))
+                    (null (core/os-params ch 4104 4104 1024 0 0 nil 0))))
+        (check "R7-H1 core aligned tagged"
+               (and (not (null (core/os-params ch t1 t2 1024 0 0 nil 0)))
+                    (not (null (core/os-params ch t1 (+ t1 16) 1024 0 0 nil 0)))))
+        (check "R7-H1 core invalid addrs"
+               (and (null (core/os-params ch -16 4096 1024 0 0 nil 0))
+                    (null (core/os-params ch 18446744073709551632 4096 1024 0 0 nil 0))
+                    (null (core/os-params ch "x" 4096 1024 0 0 nil 0))))
+        (check "R7-H1 cap route equal low bits"
+               (and (null (p/dsh-cap-route (map 'w 2 'kind 1 'dtype 0 'op 0
+                         'ptr-or (u64-or 4100 8196) 'in-bytes 1048576
+                         'out-bytes 1048576) 0))
+                    (null (p/dsh-cap-route (map 'w 2 'kind 1 'dtype 0 'op 0
+                         'ptr-or (u64-or (+ t1 8) (+ t2 8)) 'in-bytes 1048576
+                         'out-bytes 1048576) 0))
+                    (null (p/dsh-cap-route (map 'w 2 'kind 1 'dtype 0 'op 0
+                         'ptr-or (u64-or 4104 4104) 'in-bytes 1048576
+                         'out-bytes 1048576) 0))))
+        (check "R7-H1 cap route aligned"
+               (not (null (p/dsh-cap-route (map 'w 2 'kind 1 'dtype 0 'op 0
+                         'ptr-or (u64-or t1 t2) 'in-bytes 1048576
+                         'out-bytes 1048576) 0))))
+        (check "R7-H1 rmsnorm equal low bits"
+               (and (not (p/dsh-cap-rmsnorm-ok (map 'w 2 'dtype 8
+                         'weight-dtype 8 'out-dtype 8 'res-dtype 8 'rows 8
+                         'cols 8 'in-bytes 1024
+                         'ptr-or (u64-or (u64-or 4100 8196) (u64-or 4100 8196)))))
+                    (not (p/dsh-cap-rmsnorm-ok (map 'w 2 'dtype 8
+                         'weight-dtype 8 'out-dtype 8 'res-dtype 8 'rows 8
+                         'cols 8 'in-bytes 1024
+                         'ptr-or (u64-or (u64-or (+ t1 8) (+ t2 8))
+                                          (u64-or (+ t1 8) (+ t2 8))))))
+                    (not (p/dsh-cap-rmsnorm-ok (map 'w 2 'dtype 8
+                         'weight-dtype 8 'out-dtype 8 'res-dtype 8 'rows 8
+                         'cols 8 'in-bytes 1024
+                         'ptr-or (u64-or (u64-or 4104 4104)
+                                          (u64-or 4104 4104)))))))
+        (check "R7-H1 rmsnorm aligned"
+               (p/dsh-cap-rmsnorm-ok (map 'w 2 'dtype 8 'weight-dtype 8
+                    'out-dtype 8 'res-dtype 8 'rows 8 'cols 8 'in-bytes 1024
+                    'ptr-or (u64-or (u64-or t1 t2) (u64-or t1 t2)))))
+        (check "R7-H1 rmsnorm single misaligned"
+               (and (not (p/dsh-cap-rmsnorm-ok (map 'w 2 'dtype 8
+                         'weight-dtype 8 'out-dtype 8 'res-dtype 8 'rows 8
+                         'cols 8 'in-bytes 1024
+                         'ptr-or (u64-or (u64-or 4096 4105) (u64-or 4096 4096)))))
+                    (not (p/dsh-cap-rmsnorm-ok (map 'w 2 'dtype 8
+                         'weight-dtype 8 'out-dtype 8 'res-dtype 8 'rows 8
+                         'cols 8 'in-bytes 1024
+                         'ptr-or (u64-or (u64-or 4096 4096) (u64-or 4096 4105)))))))
+        (check "R7-L1 blocks INT64_MAX"
+               (and (= (p/dsh-os-blocks 1 9223372036854775807) 16)
+                    (= (p/dsh-os-blocks 4 9223372036854775807) 32)
+                    (= (p/dsh-ts-blocks 9223372036854775807 32) 32)
+                    (= (p/dsh-os-blocks 1 -1) 16)
+                    (= (p/dsh-ts-blocks -1 32) 32)))
+        (check "R7-L1 work INT64_MAX"
+               (and (eq (car (p/dsh-cp-work (map 'n-steps 2 'unit-elems 1 'gen 1
+                         'base-step-seq 0) 0 0 8 9223372036854775807 4096)) 'err)
+                    (eq (car (p/dsh-cp-work (map 'n-steps 2 'unit-elems 1 'gen 1
+                         'base-step-seq 0) 0 0 8 4096 9223372036854775807)) 'err)
+                    (eq (car (p/dsh-rs-work (map 'chunk-bytes 9223372036854775807
+                         'bytes 1024 'ar-mode 1 'g0 1 'nch 1 'bf16 nil)
+                         0 0 2 nil nil)) 'err)
+                    (eq (car (p/dsh-rs-work (map 'chunk-bytes 512 'bytes 1024
+                         'ar-mode 1 'g0 9223372036854775807 'nch 1 'bf16 nil)
+                         0 0 2 nil nil)) 'err)
+                    (eq (car (p/dsh-rs-work (map 'chunk-bytes 512
+                         'bytes 9223372036854775807 'ar-mode 1 'g0 1 'nch 1
+                         'bf16 nil) 0 0 2 nil nil)) 'ok)))
+        (check "R7-H2 cp-ops tagged map"
+               (let* ((q (map 'op 0 'rank 0 'w 2 'kv-stride 4096 'dkv-stride
+                            4096 'a0 0 'a1 1 'n 1 'dev 7 'map 12970366926827094016
+                            'gen 5))
+                      (tens (list (map 'nbytes 1024 'is-cuda t 'dtype 0
+                                      'dev-ptr 4096)))
+                      (ok (p/dsh-cp-ops q tens)))
+                 (and (eq (car ok) 'ok)
+                      (= (get (nth 1 (cdr ok)) 'host) 12970366926827094016))))
+        (check "R7-H2 cap uploads tagged base"
+               (let* ((c (map 'w 4 'rank 0 'dev-stage 0))
+                      (ops (cap/cap-rs-uploads c 4096 65536 0 1024
+                             12970366926827094016 2097152 0 0)))
+                 (and (= (len ops) 4)
+                      (= (get (car ops) 'host) 12970366926827094016))))
+        (check "R7-H2 waits tagged base"
+               (let* ((ops (dma/waits 'cu-wait64 11 12970366926827094016
+                           (list (map 'ctl 64) (map 'ctl 128)) 7 "wait64(ag_dn)")))
+                 (and (= (len ops) 2)
+                      (= (get (car ops) 'dev) (+ 12970366926827094016 64))
+                      (= (get (car (cdr ops)) 'dev) (+ 12970366926827094016 128)))))
+        (check "R7-H2 ag-peer-ops tagged slot"
+               (let* ((c (map 's-ag-dn 5))
+                      (b (d/make-tensorslot 99 0 1024 4096 (list 1024) t 0 4096 nil))
+                      (vs (list (map 'ctl 64 'tensor 0 'shm 0)))
+                      (ck (map 'g 7 'off 0 'clen 512))
+                      (ops (dma/ag-peer-ops c b vs ck 12970366926827094016 4096)))
+                 (and (= (len ops) 2)
+                      (= (get (car (cdr ops)) 'host) 12970366926827094016))))
+        (check "R7-H2 rs-uploads tagged slot"
+               (let* ((c (map 's-rs-up 6))
+                      (q (map 'in (d/make-tensorslot 98 0 1024 4096 (list 1024) t 0
+                                8192 nil)))
+                      (vs (list (map 'shm 0 'tensor 0)))
+                      (stp (map 'clen 512))
+                      (ops (dma/rs-uploads c q vs stp 12970366926827094016 0 0)))
+                 (and (= (len ops) 1)
+                      (= (get (car ops) 'host) 12970366926827094016))))
+        (check "R7-M1 req-two override"
+               (and (= (p/dsh-os-req-two (map 'req-bytes 65536 'req-mask 1
+                         'ts-loaded t 'w 4 'override t 'ts-req-bytes 12345
+                         'env-set t 'ts-env-bytes 999)) 12345)
+                    (= (p/dsh-os-req-two (map 'req-bytes 65536 'req-mask 1
+                         'ts-loaded t 'w 4 'override t 'ts-req-bytes 2000000
+                         'env-set t 'ts-env-bytes 999)) 1048577)
+                    (= (p/dsh-os-req-two (map 'req-bytes 65536 'req-mask 1
+                         'ts-loaded t 'w 4 'override nil 'ts-req-bytes -1
+                         'env-set t 'ts-env-bytes 777)) 777)
+                    (= (p/dsh-os-req-two (map 'req-bytes 65536 'req-mask 1
+                         'ts-loaded t 'w 4 'override nil 'ts-req-bytes -1
+                         'env-set nil 'ts-env-bytes 0)) 32768))))))
+
+  (def- r7-verb ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (cap-r (run c "DIST_TS_CAP" (list "8")))
+           (cap-state (get (see c (list 'rank 0 'session)) 'ts-cap))
+           (log (see c 'log)) (two (run c "DIST_TWOSHOT" (list "0" "8192")))
+           (stored (or (get (get (see c (list 'rank 0 'sub)) 'ts-req) 0)
+                           (map 'bytes -1 'gen -1)))
+           (two-bytes (get stored 'bytes)) (two-gen (get stored 'gen))
+           (one (run c "DIST_ONESHOT" (list "0" "65536" "host")))
+           (one-stored (or (get (get (see c (list 'rank 0 'sub)) 'req) 0)
+                              (map 'bytes -1 'gen -1))))
+      (cleanup c)
+      (->> f
+        (check "R7-M1 TS_CAP state" (and (payload cap-r "8") (= cap-state 8)))
+        (check "R7-M1 TS_CAP driver" (not (null (member 'set-ts-cap log))))
+        (check "R7-M1 TWOSHOT stored"
+               (and (is-ok two) (= two-bytes 8192) (= two-gen 4)))
+        (check "R7-M1 ONESHOT stored"
+               (and (is-ok one) (= (get one-stored 'bytes) 65536)
+                    (= (get one-stored 'gen) 4)))
+        (strict c "R7 verbs"))))
+
+  (def- r7-cap ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (s0 (see-stream c)))
+      (set! c 'env (map "ALIEN_ML_SHM_DMA_MIN_BYTES" "0"))
+      (let* ((a0 (see-slot c 5)) (b0 (see-slot c 6))
+           (a-mis (d/make-tensorslot 90 0 4096 16384 (list 4096) t 0
+                    (+ (core/tensorslot-dev-ptr a0) 1) nil))
+           (b-mis (d/make-tensorslot 91 0 4096 16384 (list 4096) t 0
+                    (+ (core/tensorslot-dev-ptr b0) 1) nil))
+           (bad-a (d/make-tensorslot 92 0 4096 16384 (list 4096) t 0 -16 nil))
+           (bad-b (d/make-tensorslot 93 0 4096 16384 (list 4096) t 0 18446744073709551632 nil))
+           (s (see-stream c))
+           (ok-pair (d/dist-shm-cap-coll! (state-of c 0) 0 1 a0 b0 0 s))
+           (mis-a (d/dist-shm-cap-coll! (state-of c 0) 0 1 a-mis b0 0 s))
+           (mis-b (d/dist-shm-cap-coll! (state-of c 0) 0 1 a0 b-mis 0 s))
+           (bad (d/dist-shm-cap-coll! (state-of c 0) 0 1 bad-a b0 0 s))
+           (bad2 (d/dist-shm-cap-coll! (state-of c 0) 0 1 a0 bad-b 0 s))
+           (rms-mis (p/dsh-cap-rmsnorm-ok (map 'w 2 'dtype 8 'weight-dtype 8
+                         'out-dtype 8 'res-dtype 8 'rows 8 'cols 8
+                         'in-bytes 1024 'ptr-or 4105))))
+      (cleanup c)
+      (->> f
+        (check "R7-M1 cap aligned" (payload ok-pair t))
+        (check "R7-M1 cap misalign a" (payload mis-a nil))
+        (check "R7-M1 cap misalign b" (payload mis-b nil))
+        (check "R7-M1 cap invalid slot" (and (payload bad nil) (payload bad2 nil)))
+        (check "R7-M1 rmsnorm misaligned" (not rms-mis))
+        (check "R7 slot guards"
+               (and (core/slot-addr-ok a0) (not (core/slot-addr-ok bad-a))
+                    (not (core/slot-addr-ok bad-b))))
+         (strict c "R7 cap")))))
+
+  (def- r7-mock ((f (list str))) -> (list str) (!actors !try)
+    (->> f (r7-verb) (r7-cap)))
+
+  (def- r7-tests ((f (list str))) -> (list str) (!actors !try)
+    (->> f (r7-pure) (r7-mock)))
+
+  ;; R8 H1. A tagged 2 MiB 4-rank all-reduce runs with full-width
+  ;; mapping, stream and event addresses and no i64 overflow.
+  (def- r8-tagged ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)) (tagged 12970366926827094016)
+           (sa (slot 90 0 524288 tagged t))
+           (sb (slot 91 0 524288 (+ tagged 2097152) t))
+           (ra (map 'base tagged 'size 2097152 'canon tagged 'kind 'tensor 'rank 0 'space 'device 'zero t))
+           (rb (map 'base (+ tagged 2097152) 'size 2097152 'canon (+ tagged 2097152) 'kind 'tensor 'rank 0 'space 'device 'zero t))
+           (ops (cap/cap-peer-ops (map 'w 4 'rank 0 'dev-stage 0) 0 2097152 tagged (+ tagged 16) 0 524288 tagged 2097152 0)))
+      (set! c 'env (map "ALIEN_ML_SHM_DMA_MIN_BYTES" "0"))
+      (ask c (list 'edit (self) 'put (list 'regions (cons rb (cons ra (see c 'regions))))))
+      (ask c (list 'edit (self) 'put (list 'objs (put (put (see c 'objs) (+ tagged 16) (map 'kind 'stream 'rank 0)) (+ tagged 32) (map 'kind 'event 'rank 0)))))
+      (ask c (list 'edit (self) 'tensor (list 90 sa)))
+      (ask c (list 'edit (self) 'tensor (list 91 sb)))
+      (let ((ar (d/dist-shm-cap-coll! (state-of c 0) 0 1 sa sb 0 (+ tagged 16)))
+            (host (get (car ops) 'host))
+            (anch (g/dg-anchored! (state-of c 0) 1 nil nil (+ tagged 32))))
+        (cleanup c)
+        (->> f (check "R8-H1 slot widths" (and (= (core/tensorslot-dev-ptr sa) tagged) (= (core/tensorslot-nbytes sa) 2097152))) (check "R8-H1 tagged peer base" (= host tagged)) (check "R8-H1 tagged event anchor" (eq anch t)) (check "R8-H1 2 MiB 4-rank tagged all-reduce" (payload ar t)) (strict c "R8 tagged")))))
+
+  (def- r8-coll-both8 ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)))
+      (set! c 'env (map "ALIEN_ML_SHM_DMA_MIN_BYTES" "0"))
+      (let* ((a0 (see-slot c 5)) (b0 (see-slot c 6))
+             (a8 (d/make-tensorslot 90 0 4096 16384 (list 4096) t 0
+                   (+ (core/tensorslot-dev-ptr a0) 8) nil))
+             (b8 (d/make-tensorslot 91 0 4096 16384 (list 4096) t 0
+                   (+ (core/tensorslot-dev-ptr b0) 8) nil))
+             (s (see-stream c))
+             (pair (d/dist-shm-cap-coll! (state-of c 0) 0 1 a0 b0 0 s))
+             (both (d/dist-shm-cap-coll! (state-of c 0) 0 1 a8 b8 0 s)))
+        (cleanup c)
+      (->> f
+        (check "R8-M1 cap both at +8" (payload both nil))
+        (check "R8-M1 cap aligned pair" (payload pair t))
+        (strict c "R8 cap both")))))
+
+  ;; R8 M1/L2. One tensor at +2, all tensors at +2, and a -16 slot all
+  ;; fall back from the fused AllReduce+RMSNorm: the alignment must
+  ;; cover every tensor through the OR, with a per-slot guard.
+  (def- r8-rmsnorm-off ((f (list str))) -> (list str) (!actors !try)
+    (let* ((c (setup)))
+      (set! c 'env (map "ALIEN_ML_SHM_DMA_MIN_BYTES" "0"))
+      (let* ((ts (see c (list 'rank 0 'tensors)))
+             (a0 (get ts 20)) (w0 (get ts 21)) (b0 (get ts 22))
+             (a1 (d/make-tensorslot 90 8 8192 16384 (list 8192) t 0 (+ (core/tensorslot-dev-ptr a0) 2) nil))
+             (b1 (d/make-tensorslot 91 8 8192 16384 (list 8192) t 0 (+ (core/tensorslot-dev-ptr b0) 2) nil))
+             (w1 (d/make-tensorslot 92 8 8192 16384 (list 8192) t 0 (+ (core/tensorslot-dev-ptr w0) 2) nil))
+             (bad (d/make-tensorslot 93 8 8192 16384 (list 8192) t 0 -16 nil))
+             (r1 (d/make-tensorslot 94 8 8192 16384 (list 8192) t 0 (+ (core/tensorslot-dev-ptr a0) 2) nil))
+             (s (see-stream c))
+             (one (d/dist-shm-cap-ar-rmsnorm! (state-of c 0) 0 a0 nil w0 b1 64 128 0.00001 s))
+             (all (d/dist-shm-cap-ar-rmsnorm! (state-of c 0) 0 a1 r1 w1 b1 64 128 0.00001 s))
+             (neg (d/dist-shm-cap-ar-rmsnorm! (state-of c 0) 0 a0 nil w0 bad 64 128 0.00001 s))
+             (good (d/dist-shm-cap-ar-rmsnorm! (state-of c 0) 0 a0 nil w0 b0 64 128 0.00001 s)))
+        (cleanup c)
+      (->> f
+        (check "R8-M1 rmsnorm one at +2" (payload one nil))
+        (check "R8-M1 rmsnorm all at +2" (payload all nil))
+        (check "R8-L2 rmsnorm -16 slot" (payload neg nil))
+        (check "R8-M1 rmsnorm aligned" (payload good t))
+        (strict c "R8 rmsnorm")))))
+
+  (def- r8-tests ((f (list str))) -> (list str) (!actors !try)
+    (->> f (r8-tagged) (r8-coll-both8) (r8-rmsnorm-off)))
+
+  (def- zero-digits ((n i64)) -> str (if (= n 0) "" (cat "0" (zero-digits (- n 1))))))

@@ -1,0 +1,815 @@
+;;; ext/ml/rt_aln/dist/dist_shm_cap.aln -- cap channels of the Pure-Alien
+;;; distributed SHM/DMA, one-shot and graph runtime.
+;;; Shared helpers live in dist_shm_core; this module adds its own channels.
+
+(module dist_shm_cap
+  (import dist_shm_plan :as p)
+  (import dist_shm_core :as c)
+  (export cap-abandon! cap-abort cap-allocate! cap-cancel? cap-chunk-ops cap-coll-body! cap-config cap-done-event cap-enter! cap-event-keys cap-failed! cap-fns! cap-fork! cap-free! cap-free-setup! cap-join! cap-mark-fault! cap-passes! cap-peer-ops cap-peers-done cap-peers-wait! cap-phase1! cap-poison-loop cap-prep! cap-probe cap-program! cap-record-order! cap-rmsnorm-body! cap-rs-uploads cap-setup! cap-setup-body! cap-setup-finish! cap-setup-map! cap-sync! cap-validate-loop cap-wait! cap-zc! capture-live dist-shm-cap-ar-rmsnorm! dist-shm-cap-check-poison dist-shm-cap-coll! dist-shm-cap-ensure! dist-shm-cap-graph-clear! dist-shm-cap-graph-post-launch! dist-shm-cap-graph-validate dist-shm-cap-graph-wait-ev! dist-shm-cap-ready dist-shm-rmsnorm-ready dma-blocks dma-done! dma-drain-compute! env-or env-valid graph-commit-track! graph-groups graph-track! graph-valid-loop graph-wait-loop nccl-graph-valid peers-loop post-launch-abort! post-launch-abort-loop post-launch-loop red-srcs rmsnorm-fn! single-queue)
+
+  (def (cap-abort !e) ((st (fn (sym (list any)) any !e)) (c any)) -> i64 !e
+    (cond ((or (null c) (not (p/dsh-flag (get c 'map)))) 0)
+          ((get c 'lost) 1)
+          (t (c/opt st 'shm-load32 (map 'map (get c 'map) 'off 4096) 1))))
+  (def (cap-mark-fault! !e) ((st (fn (sym (list any)) any !e)) (g any) (c any) (stream any)) -> any !e
+    (if (or (not (p/dsh-flag (get c 'map)))
+            (c/ok? (c/drv st 'shm-store32 (map 'map (get c 'map) 'off 4096 'n 1))))
+      nil
+      (c/rec-set! st 'cap (get g 'pg-id) (map 'lost t)))
+    ;; An untracked stream can't be fenced, so later work on it isn't safe.
+    (c/must! st 'track-stream (map 'pg (get g 'pg-id) 'stream stream))
+    (c/must! st 'track-done (map 'stream stream)))
+  (def (dist-shm-cap-check-poison !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (cap-poison-loop st (if (>= pg 0) pg 0)
+                     (if (>= pg 0) (if (> (+ pg 1) 16) 16 (+ pg 1)) 16)))
+  (def (cap-poison-loop !e) ((st (fn (sym (list any)) any !e)) (i i64) (hi i64)) -> any !e
+    (if (>= i hi)
+      (c/ok t)
+      (let ((c (c/rec st 'cap i)))
+        (if (and c (eq (get c 'state) 'ready)
+                 (or (= (c/num c 'owner) 0) (= (c/num c 'owner) (c/sf st 'id 0)))
+                 (= (cap-abort st c) 1))
+          (progn (if (c/group-live st i)
+                   (c/must! st 'nccl-abort-comm (map 'pg i)) nil)
+                 (c/err "ERR_DIST_TIMEOUT"
+                      (cat "SHM DMA cap collective timed out or aborted on pg "
+                           (str i) " (peer absent or stalled)")))
+          (cap-poison-loop st (+ i 1) hi)))))
+  (def (cap-sync! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> bool !e
+    (let ((c (c/rec st 'cap pg)))
+      (if (or (< pg 0) (>= pg 16) (null c)
+              (not (eq (get c 'state) 'ready))
+              (and (not (= (c/num c 'owner) 0))
+                   (not (= (c/num c 'owner) (c/sf st 'id 0)))))
+        t
+        (let ((d (if (c/sf st 'is-cuda nil)
+                   (c/drv st 'drain-cu
+                        (map 'streams (append (c/live-of (c/sess st) '(stream))
+                                              (c/live-of c '(s-up s-dn)))
+                             'event (cap-done-event c)))
+                   (c/ok t))))
+          (and (c/ok? (dist-shm-cap-check-poison st pg)) (c/ok? d))))))
+  (def cap-done-event ((c any)) -> any
+    (if (and (get c 'has-ev-done) (not (= (c/num c 'ev-done) 0)))
+      (c/num c 'ev-done) nil))
+  (def (graph-groups !e) ((st (fn (sym (list any)) any !e)) (slot i64)) -> any !e
+    (c/drv st 'cgraph-groups (map 'slot slot)))
+  (def (nccl-graph-valid !e) ((st (fn (sym (list any)) any !e)) (slot i64)) -> any !e
+    (if (or (<= slot 0) (>= slot 258))
+      (c/err "ERR_INTERNAL" "invalid graph")
+      (let ((q (graph-groups st slot)))
+        (if (c/ok? q) (graph-valid-loop st slot (cdr q) 0) q))))
+  (def (capture-live !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (let ((g (c/group-live st pg)))
+      (if (or (null g) (get g 'aborted)) nil g)))
+  (def (graph-valid-loop !e) ((st (fn (sym (list any)) any !e)) (slot i64) (q any) (i i64)) -> any !e
+    (if (>= i 16)
+      (c/ok q)
+      (let* ((mask (c/num q 'mask)) (g (capture-live st i)))
+        (if (and (not (= (fxand (fxshr mask 16) (fxshl 1 i)) 0))
+                 (or (null g) (not (get g 'is-nccl))
+                     (and (not (= (fxand mask (fxshl 1 i)) 0))
+                          (= (c/num (get q 'gens) i) 0))
+                     (and (not (= (fxand (c/num q 'p2p) (fxshl 1 i)) 0))
+                          (not (get g 'p2p-ready)))))
+          (c/err "ERR_DIST_GROUP_ABORTED" (cat "stale graph group " (str i)))
+          (graph-valid-loop st slot q (+ i 1))))))
+  (def (dist-shm-cap-graph-validate !e) ((st (fn (sym (list any)) any !e)) (slot i64)) -> any !e
+    (let ((v (nccl-graph-valid st slot)))
+      (if (not (c/ok? v)) v
+        (cap-validate-loop st (cdr v) 0))))
+  (def (cap-validate-loop !e) ((st (fn (sym (list any)) any !e)) (q any) (i i64)) -> any !e
+    (if (>= i 16)
+      (c/ok t)
+      (let ((c (c/rec st 'cap i)))
+        (cond
+          ((= (fxand (c/num q 'mask) (fxshl 1 i)) 0)
+           (cap-validate-loop st q (+ i 1)))
+          ((or (null c) (not (p/dsh-flag (get c 'map)))
+               (not (eq (get c 'state) 'ready))
+               (= (c/num c 'dma-gen) 0)
+               (not (= (c/num c 'dma-gen) (c/num (get q 'gens) i)))
+               (and (not (= (c/num c 'owner) 0))
+                    (not (= (c/num c 'owner) (c/sf st 'id 0))))
+               (null (capture-live st i)))
+           (c/err "ERR_DIST_INVALID"
+                (cat "stale CUDA Graph replay rejected: SHM DMA channel for pg "
+                     (str i) " was destroyed or recreated")))
+          ((not (= (cap-abort st c) 0))
+           (c/must! st 'nccl-abort-comm (map 'pg i))
+           (c/err "ERR_DIST_TIMEOUT"
+                (cat "SHM DMA cap channel for pg " (str i)
+                     " timed out or aborted on prior collective")))
+          (t (cap-validate-loop st q (+ i 1)))))))
+  (def (dma-done! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (stream any) (record bool)) -> any !e
+    (let* ((c (c/rec st 'cap pg)) (ev (c/num c 'ev-done)))
+      (cond
+        (record
+         (if (and (not (= ev 0))
+                  (c/ok? (c/drv st 'cu-event-record
+                            (map 'event ev 'stream stream))))
+           (progn (c/rec-set! st 'cap pg (map 'has-ev-done t)) (c/ok t))
+           (progn (c/poison! st)
+                  (dma-drain-compute! st c stream)
+                  (c/err "ERR_SESSION_POISONED"
+                       "SHM DMA ev_done record failed"))))
+        ((and (not (null c)) (get c 'has-ev-done))
+         (if (and (not (= ev 0))
+                  (c/ok? (c/drv st 'cu-stream-wait-event
+                            (map 'stream stream 'event ev 'flags 0))))
+           (c/ok t)
+           (c/err "ERR_CUDA" "SHM DMA ev_done wait failed")))
+        (t (c/ok t)))))
+  (def (dma-drain-compute! !e) ((st (fn (sym (list any)) any !e)) (c any) (stream any)) -> any !e
+    (c/drv st 'drain-cu
+         (map 'streams (c/live-of c '(s-up s-dn)) 'event nil)))
+  (def (dist-shm-cap-graph-wait-ev! !e) ((st (fn (sym (list any)) any !e)) (slot i64) (stream any))
+    -> any !e
+    (let ((v (nccl-graph-valid st slot)))
+      (cond ((not (c/ok? v)) v)
+            ((c/sf st 'capturing nil)
+             (c/err "ERR_INTERNAL" "graph replay wait during capture"))
+            (t (graph-wait-loop st slot (cdr v) stream 0)))))
+  (def (graph-wait-loop !e) ((st (fn (sym (list any)) any !e)) (slot i64) (q any) (stream any) (i i64))
+    -> any !e
+    (if (>= i 16)
+      (graph-track! st slot q stream 0 nil)
+      (let ((r (if (= (fxand (c/num q 'mask) (fxshl 1 i)) 0) (c/ok t)
+                 (dma-done! st i stream nil))))
+        (if (c/ok? r) (graph-wait-loop st slot q stream (+ i 1)) r))))
+  (def (graph-track! !e) ((st (fn (sym (list any)) any !e)) (slot i64) (q any) (stream any) (i i64)
+                           (work any)) -> any !e
+    (cond
+      ((>= i 16)
+       (if (c/dist-graph-has st slot) (c/ok t)
+         (graph-commit-track! st q stream 0 work)))
+      ((= (fxand (fxshr (c/num q 'mask) 16) (fxshl 1 i)) 0)
+       (graph-track! st slot q stream (+ i 1) work))
+      (t (let ((r (c/drv st 'track-prepare (map 'pg i 'stream stream))))
+           (if (c/yes? r)
+             (graph-track! st slot q stream (+ i 1)
+                           (put (if (null work) (map) work) i (cdr r)))
+             (c/err "ERR_CUDA" "cannot track replay stream"))))))
+  (def (graph-commit-track! !e) ((st (fn (sym (list any)) any !e)) (q any) (stream any) (i i64)
+                                  (work any)) -> any !e
+    (cond
+      ((>= i 16) (c/ok t))
+      ((= (fxand (fxshr (c/num q 'mask) 16) (fxshl 1 i)) 0)
+       (graph-commit-track! st q stream (+ i 1) work))
+      ((and (c/ok? (c/drv st 'track-commit
+                      (map 'pg i 'stream stream 'work (get work i))))
+            (or (= (fxand (c/num q 'p2p) (fxshl 1 i)) 0)
+                (c/ok? (c/drv st 'p2p-note-stream (map 'pg i 'stream stream)))))
+       (graph-commit-track! st q stream (+ i 1) work))
+      (t (c/err "ERR_CUDA" "cannot track replay stream"))))
+  (def (dist-shm-cap-graph-post-launch! !e) ((st (fn (sym (list any)) any !e)) (slot i64) (stream any))
+    -> any !e
+    (if (or (c/sf st 'capturing nil) (<= slot 0) (>= slot 258))
+      (c/err "ERR_INTERNAL" "invalid graph")
+      (let ((q (graph-groups st slot)))
+        (if (not (c/ok? q))
+          (progn (c/poison! st)
+                 (c/err "ERR_SESSION_POISONED" "replayed graph has no group record"))
+          (let* ((tracked (or (= (fxshr (c/num (cdr q) 'mask) 16) 0)
+                              (c/must! st 'track-done (map 'stream stream))))
+                 (r (post-launch-loop st (cdr q) stream 0)))
+            (cond ((and tracked (c/ok? r)) r)
+                  ((not (c/ok? r))
+                   (progn (post-launch-abort! st (cdr q))
+                          (c/side! st 'cu-sync (map))
+                          r))
+                  (t (progn (post-launch-abort! st (cdr q))
+                            (c/side! st 'cu-sync (map))
+                            (c/err "ERR_SESSION_POISONED"
+                                 "replay stream tracking failed")))))))))
+  (def (post-launch-abort! !e) ((st (fn (sym (list any)) any !e)) (q any)) -> any !e
+    (post-launch-abort-loop st q 0))
+  (def (post-launch-abort-loop !e) ((st (fn (sym (list any)) any !e)) (q any) (i i64)) -> any !e
+    (if (>= i 16) nil
+      (let ((c (c/rec st 'cap i)))
+        (if (and (not (= (fxand (c/num q 'mask) (fxshl 1 i)) 0)) c
+                 (p/dsh-flag (get c 'map)))
+          (c/ok? (c/drv st 'shm-store32
+                    (map 'map (get c 'map) 'off 4096 'n 1)))
+          nil)
+        (post-launch-abort-loop st q (+ i 1)))))
+  (def (post-launch-loop !e) ((st (fn (sym (list any)) any !e)) (q any) (stream any) (i i64)) -> any !e
+    (if (>= i 16) (c/ok t)
+      (let ((r (if (= (fxand (c/num q 'mask) (fxshl 1 i)) 0) (c/ok t)
+                 (dma-done! st i stream t))))
+        (if (c/ok? r) (post-launch-loop st q stream (+ i 1)) r))))
+  (def (cap-peers-done !e) ((st (fn (sym (list any)) any !e)) (c any)) -> i64 !e
+    (peers-loop st c 0 -1))
+  (def (peers-loop !e) ((st (fn (sym (list any)) any !e)) (c any) (q i64) (i i64)) -> i64 !e
+    (cond
+      ((>= q (get c 'w)) 1)
+      ((> i 3) (peers-loop st c (+ q 1) -1))
+      (t (let* ((base (if (< i 0) 20544 (+ 2048 (* i 512))))
+                (theirs (c/shm64 st c (+ base (* q 64))))
+                (mine (if (null theirs) nil (c/shm64 st c (+ base (* (get c 'rank) 64))))))
+           (cond ((or (null theirs) (null mine)) -1)
+                 ((< theirs mine) 0)
+                 (t (peers-loop st c q (+ i 1))))))))
+  (def (cap-cancel? !e) ((st (fn (sym (list any)) any !e)) (pg i64) (c any)) -> bool !e
+    (let* ((s (c/sess st)) (ev (cap-done-event c)))
+      (cond
+        ((or (not (get s 'is-cuda)) (not (get s 'loaded)) (get s 'poisoned)
+             (get s 'capturing) (get s 'capture-stuck)) t)
+        ((not (p/dsh-flag (get c 'map))) nil)
+        (t (let ((a (cap-abort st c)))
+             (cond ((= a 1) t)
+                   ((or (not (= a 0)) (null ev)) nil)
+                   (t (or (not (cap-wait! st pg ev))
+                          (not (cap-peers-wait! st pg c))))))))))
+  (def (cap-wait! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (ev any)) -> bool !e
+    (c/yes? (c/drv st 'cap-teardown-wait (map 'pg pg 'event ev))))
+  (def (cap-peers-wait! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (c any)) -> bool !e
+    (let* ((done (cap-peers-done st c)) (a (if (= done 0) (cap-abort st c) 0)))
+      (cond ((< done 0) nil)
+            ((or (= done 1) (= a 2)) t)
+            ((= a 0) (and (cap-wait! st pg nil) (cap-peers-wait! st pg c)))
+            (t nil))))
+  (def (cap-free! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> bool !e
+    (let ((c (c/rec st 'cap pg)))
+      (if (or (< pg 0) (>= pg 16) (null c)
+              (and (= (c/num c 'dma-gen) 0) (not (p/dsh-flag (get c 'map)))
+                   (not (get c 'tried)) (eq (get c 'state) 'none)))
+        t
+        (progn
+          (if (and (get c 'has-ev-done) (= (c/num c 'ev-done) 0))
+            (c/poison! st) nil)
+          (let* ((ss (c/live-of c '(s-up s-dn)))
+                 (cancel (cap-cancel? st pg c))
+                 (flagged (or (not (p/dsh-flag (get c 'map)))
+                              (c/ok? (c/drv st (if cancel 'shm-store32 'shm-cas32)
+                                        (map 'map (get c 'map) 'off 4096
+                                             'n (if cancel 1 2) 'want 0)))))
+                 ;; The compute stream may still hold work on the mapping, so
+                 ;; wait for it as well before freeing (only ss is destroyed).
+                 (cuda-ok (c/quiesce! st flagged
+                          (append (c/live-of (c/sess st) '(stream)) ss)
+                          (cap-done-event c)))
+                 (faulted (= (cap-abort st c) 1)))
+            (if cuda-ok
+              (progn
+                (c/destroy! st 'cu-streams-destroy 'streams ss)
+                (c/destroy! st 'cu-events-destroy 'events
+                          (c/live-of c (cap-event-keys)))
+                (c/free-mem! st (get c 'dev-stage))
+                (c/free-mem! st (get c 'dev-seq)))
+              nil)
+            (c/release-map! st (get c 'map) (c/num c 'bytes) (get c 'reg)
+                          (get c 'linked) (get c 'shm-name) cuda-ok)
+            (c/rec-put! st 'cap pg (map 'state 'none))
+            (and cuda-ok (not faulted)))))))
+  (def cap-event-keys () -> (list any)
+    '(ev-fork ev-up ev-dn ev-done ev-cap-order))
+  (def (cap-probe !e) ((st (fn (sym (list any)) any !e)) (rank i64)) -> any !e
+    (let* ((cfg (list (env-or st "ALIEN_ML_SHM_DMA_CHUNK_KB" 1 2048 0)
+                      (env-or st "ALIEN_ML_SHM_DMA_ZC_CTAS" 1 32 32)
+                      (env-or st "ALIEN_ML_SHM_DMA_MIN_BYTES" 0
+                              18446744073709551614 18446744073709551615)))
+           (env-ok (and (env-valid st "ALIEN_ML_SHM_DMA_CHUNK_KB" 1 2048)
+                        (env-valid st "ALIEN_ML_SHM_DMA_ZC_CTAS" 1 32)
+                        (env-valid st "ALIEN_ML_SHM_DMA_MIN_BYTES" 0
+                                   18446744073709551614)))
+           (q (c/opt st 'cap-device-probe (map) (map)))
+           (boot (p/dsh-boot-id (let ((v (get q 'boot-id)))
+                                  (if (null v) "" v))))
+           (eligible (and env-ok (get q 'ptx) (get q 'syms) (get q 'uuid)
+                          boot (>= (c/num q 'sm) 8)
+                          (not (c/env= st "ALIEN_ML_SHM_DMA_CAP" "0"))
+                          (not (single-queue st))))
+           (force (c/env= st "ALIEN_ML_SHM_DMA_FORCE" "1")))
+      (map 'cfg cfg
+           'rec (map 'magic 859917636 'rank rank 'phase 1 'ok eligible
+                     'eligible (if eligible 1 0) 'force (if force 1 0)
+                     'zc-ctas (nth 1 cfg)
+                     'boot-lo (if boot (get boot 'lo) 0)
+                     'boot-hi (if boot (get boot 'hi) 0)
+                     'uuid-lo (c/num q 'uuid-lo) 'uuid-hi (c/num q 'uuid-hi)
+                     'pci-bdf (c/num q 'pci-bdf) 'chunk-kb (nth 0 cfg)
+                     'min-bytes (nth 2 cfg) 'shm-name "")
+           'force force)))
+  (def (env-or !e) ((st (fn (sym (list any)) any !e)) (name str) (lo any) (hi any) (d any)) -> any !e
+    (let ((v (p/dsh-parse-env-u64 (c/env st name) lo hi)))
+      (if (null v) d v)))
+  (def (env-valid !e) ((st (fn (sym (list any)) any !e)) (name str) (lo any) (hi any)) -> bool !e
+    (let ((v (c/env st name)))
+      (or (null v) (equal v "")
+          (not (null (p/dsh-parse-env-u64 v lo hi))))))
+  (def (single-queue !e) ((st (fn (sym (list any)) any !e))) -> bool !e
+    (let* ((v (c/env st "CUDA_DEVICE_MAX_CONNECTIONS"))
+           (n (and v (p/dsh-parse-bound v -2147483648 2147483647))))
+      (and v (not (equal v "")) (not (null n)) (<= n 1))))
+  (def (cap-setup! !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (let ((pg (get g 'pg-id)) (w (get g 'w)))
+      (if (or (< w 2) (> w 8) (not (get g 'is-nccl))
+              (= (c/num g 'nccl-comm) 0) (not (c/sf st 'nccl-loaded nil))
+              (c/sf st 'mock nil))
+        (c/ok (cap-failed! st g))
+        (let ((old (c/rec st 'cap pg)))
+          (if (and (not (null old))
+                   (or (p/dsh-flag (get old 'map))
+                       (not (eq (get old 'state) 'none)))
+                   (not (cap-free! st pg)))
+            (c/err "ERR_SESSION_POISONED" "capture DMA drain failed")
+            (cap-setup-body! st g))))))
+  (def (cap-failed! !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (let ((old (c/rec st 'cap (get g 'pg-id))))
+      (c/rec-put! st 'cap (get g 'pg-id)
+        (c/merge (if (null old) (map) old)
+          (map 'state 'failed 'tried t 'gen (c/num g 'close-gen)
+               'owner (c/sf st 'id 0) 'w (get g 'w) 'rank (get g 'rank))))))
+  (def (cap-setup-body! !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (let* ((pg (get g 'pg-id)) (w (get g 'w))
+           (probe (cap-probe st (get g 'rank))))
+      (c/rec-put! st 'cap pg
+        (map 'state 'failed 'tried t 'gen (c/num g 'close-gen)
+             'owner (c/sf st 'id 0) 'w w 'rank (get g 'rank)
+             'node (c/opt st 'numa-node (map) -1)
+             'bytes (p/dsh-offset 12 w 0 0 0)))
+      (if (c/ok? (c/acquire-all! st 'cap pg
+                 (list (list 'stage 'host-calloc (map 'bytes (* 512 (+ w 1))))
+                       (list 'scratch 'cu-mem-alloc
+                             (map 'bytes (* 256 (+ w 1)))))))
+        (cap-phase1! st g probe)
+        (let ((e (c/setup-oom! st g "SHM DMA cap setup")))
+          (cap-abandon! st g) e))))
+  (def (cap-phase1! !e) ((st (fn (sym (list any)) any !e)) (g any) (probe any)) -> any !e
+    (let* ((pg (get g 'pg-id)) (c (c/rec st 'cap pg)) (rec0 (get probe 'rec))
+           (created (if (and (= (get g 'rank) 0) (get rec0 'ok))
+                      (c/drv st 'shm-rank0-create
+                           (map 'prefix "/alien-dmacap-" 'pg pg
+                                'gen (get c 'gen)
+                                'bytes (get c 'bytes) 'prealloc 40960))
+                      (c/ok (map 'name "" 'linked nil))))
+           (q (if (c/ok? created) (cdr created) (map 'name "" 'linked nil)))
+           (rec1 (c/merge rec0
+                   (map 'ok (and (get rec0 'ok) (c/ok? created))
+                        'shm-name (get q 'name)))))
+      (c/rec-put! st 'cap pg
+        (c/merge c (map 'shm-name (get q 'name) 'linked (get q 'linked))))
+      (let ((v (c/vote! st g c rec1 1 (get rec1 'ok) "SHM DMA cap setup" nil)))
+        (cond
+          ((not (c/ok? v)) (cap-abandon! st g) v)
+          ((not (p/dsh-cap-phase1-ok (get (cdr v) 'recs) (get g 'w)))
+           (cap-abandon! st g) (c/ok (c/rec st 'cap pg)))
+          (t (cap-setup-map! st g probe rec1 (get (cdr v) 'recs)))))))
+  (def (cap-abandon! !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (if (c/sf st 'poisoned nil) nil (cap-free-setup! st (get g 'pg-id)))
+    (cap-free! st (get g 'pg-id))
+    (cap-failed! st g))
+  (def (cap-free-setup! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (let ((c (c/rec st 'cap pg)))
+      (c/free-mem! st (get c 'scratch))
+      (if (p/dsh-flag (get c 'stage))
+        (c/free! st 'host-free (map 'ptr (get c 'stage))) nil)
+      (c/rec-put! st 'cap pg (put (put c 'scratch 0) 'stage 0))))
+  (def (cap-setup-map! !e) ((st (fn (sym (list any)) any !e)) (g any) (probe any) (rec0 any)
+                             (recs (list any))) -> any !e
+    (let* ((pg (get g 'pg-id)) (c (c/rec st 'cap pg))
+           ;; A failed scan wants no segment, so this rank votes no.
+           (scan (c/opt st 'cap-p2p-scan
+                      (map 'recs recs 'w (get g 'w) 'rank (get g 'rank)
+                           'force (get probe 'force)) (map)))
+           (want (p/dsh-flag (get scan 'want-shm)))
+           (ranges (list (map 'off (p/dsh-offset 9 (get g 'rank) 0 0 0)
+                              'len (* 4 2097152))
+                         (map 'off (p/dsh-offset 11 (get g 'w)
+                                                 (get g 'rank) 0 0)
+                              'len (* 2 1048576))))
+           (mapped (if want
+                     (c/map-peer! st 'cap pg 'map (get (car recs) 'shm-name)
+                                "/alien-dmacap-" (get c 'bytes)
+                                (get c 'node) ranges
+                                (= (get g 'rank) 0) 40960)
+                     (c/err "ERR_INVALID_ARG" "peer atomics preferred")))
+           (rec1 (put rec0 'p2p-mask (c/num scan 'mask)))
+           (p2 (c/vote! st g c rec1 2 (and want (c/ok? mapped))
+                      "SHM DMA cap setup" nil)))
+      (cond ((not (c/ok? p2)) (cap-abandon! st g) p2)
+            ((not (get (cdr p2) 'all))
+             (cap-abandon! st g) (c/ok (c/rec st 'cap pg)))
+            (t (cap-setup-finish! st g probe rec1)))))
+  (def (cap-setup-finish! !e) ((st (fn (sym (list any)) any !e)) (g any) (probe any) (rec0 any)) -> any !e
+    (let* ((pg (get g 'pg-id))
+           (fns (and (cap-allocate! st pg) (cap-fns! st)))
+           (gen (p/dsh-gen-next (c/num (c/sstate st) 'cap-gen)))
+           (good (and (not (null fns)) (not (null gen))))
+           (p3 (c/vote! st g (c/rec st 'cap pg) rec0 3 good
+                      "SHM DMA cap setup" nil)))
+      (if (not (c/ok? p3))
+        (progn (cap-abandon! st g) p3)
+        (progn
+          (cap-free-setup! st pg)
+          (c/unlink-name! st 'cap pg 'shm-name 'linked)
+          (if (get (cdr p3) 'all)
+            (progn (c/sub-put! st 'cap-gen gen)
+                   (c/ok (c/rec-put! st 'cap pg
+                         (c/merge (c/rec st 'cap pg)
+                           (cap-config (get probe 'cfg) fns gen)))))
+            (progn (cap-free! st pg) (cap-failed! st g)
+                   (c/ok (c/rec st 'cap pg))))))))
+  (def (cap-allocate! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> bool !e
+    (let* ((c (c/rec st 'cap pg)) (m (get c 'map))
+           (r (c/acquire-all! st 'cap pg
+                (append
+                  (list (list 'reg 'cu-host-register
+                              (map 'map m 'bytes (get c 'bytes) 'flags 3))
+                        (list 'dev 'cu-host-dev-ptr (map 'map m)))
+                  (append
+                    (c/same-steps '(s-up s-dn) 'cu-stream-create 1)
+                    (append
+                      (c/same-steps (cap-event-keys) 'cu-event-create 2)
+                      (list (list 'dev-stage 'cu-mem-alloc (map 'bytes 2097152))
+                            (list 'dev-seq 'cu-mem-alloc (map 'bytes 344)))))))))
+      (and (c/ok? r)
+           (c/ok? (c/drv st 'cu-memset-d32
+                     (map 'dev (get (c/rec st 'cap pg) 'dev-seq) 'value 0 'n 86
+                          'stream (c/sf st 'stream 0))))
+           (c/ok? (c/drv st 'cu-sync (map))))))
+  (def cap-config ((cfg (list any)) (fns any) (gen any)) -> any
+    (let ((has-min (not (= (nth 2 cfg) 18446744073709551615))))
+      (map 'state 'ready 'tried t 'dma-gen gen 'fns fns 'has-ev-done nil
+           'cfg-chunk (if (> (nth 0 cfg) 0) (* (nth 0 cfg) 1024) 0)
+           'cfg-zc-ctas (nth 1 cfg) 'cfg-has-min has-min
+           'cfg-min (if has-min (nth 2 cfg) 0))))
+  (def (cap-fns! !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (c/ptx-fns! st 'dist-shm-dma
+      (list "alien_dma_wait_slot_free" "alien_dma_signal_up"
+            "alien_dma_wait_all_up" "alien_dma_signal_dn"
+            "alien_dma_red_bf16_v8" "alien_dma_red_f32_v4"
+            "alien_dma_copy_v4" "alien_dma_zc_ag_v4"
+            "alien_dma_zc_red_bf16_v8" "alien_dma_zc_red_f32_v4"
+            "alien_dma_zc_ar_rmsnorm_bf16")
+      nil))
+  (def (cap-enter! !e) ((st (fn (sym (list any)) any !e)) (g any)) -> any !e
+    (let ((pg (get g 'pg-id)) (w (get g 'w)))
+      (cond
+        ((or (< w 2) (> w 8)
+             (and (not (= (c/num g 'owner) 0))
+                  (not (= (c/num g 'owner) (c/sf st 'id 0))))) (c/ok nil))
+        (t (let ((c (c/rec st 'cap pg)))
+             (cond
+               ((and c (eq (get c 'state) 'ready)
+                     (= (c/num c 'gen) (c/num g 'close-gen))
+                     (or (= (c/num c 'owner) 0)
+                         (= (c/num c 'owner) (c/sf st 'id 0)))) (c/ok c))
+               ((or (c/sf st 'capturing nil)
+                    (and c (get c 'tried)
+                         (= (c/num c 'gen) (c/num g 'close-gen)))) (c/ok nil))
+               (t (let ((r (cap-setup! st g)))
+                    (if (not (c/ok? r)) r
+                      (c/ok (let ((n (c/rec st 'cap pg)))
+                            (if (and n (eq (get n 'state) 'ready)
+                                     (= (c/num n 'gen)
+                                        (c/num g 'close-gen))) n nil))))))))))))
+  (def (dist-shm-cap-graph-clear! !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (c/cap-clear-loop st 0) (c/ok nil))
+  (def (cap-prep! !e) ((st (fn (sym (list any)) any !e)) (g any) (c any) (stream any)) -> any !e
+    (cond
+      ((not (= (cap-abort st c) 0))
+       (if (not (c/sf st 'capturing nil))
+         (c/must! st 'dist-abort-group (map 'pg (get g 'pg-id))) nil)
+       (c/err "ERR_DIST_TIMEOUT"
+            "SHM DMA cap channel faulted on prior collective"))
+      ((and (c/sf st 'capturing nil) (get c 'cap-has-prev)
+            (not (= (c/num c 'ev-cap-order) 0)))
+       (let ((r (c/drv st 'cu-stream-wait-event
+                     (map 'stream stream 'event (c/num c 'ev-cap-order)
+                          'flags 0))))
+         (if (c/ok? r) (c/ok t)
+           (c/err "ERR_CUDA"
+                "SHM DMA cap ev_cap_order stream wait failed"))))
+      ((not (c/sf st 'capturing nil)) (dma-done! st (get g 'pg-id) stream nil))
+      (t (c/ok t))))
+  (def (cap-record-order! !e) ((st (fn (sym (list any)) any !e)) (g any) (c any) (stream any)) -> any !e
+    (let* ((pg (get g 'pg-id)) (ev (c/num c 'ev-cap-order))
+           (has-ev (not (= ev 0))))
+      (cond
+        ((not (c/sf st 'capturing nil)) (dma-done! st pg stream t))
+        ((and has-ev (not (c/ok? (c/drv st 'cu-event-record
+                                    (map 'event ev 'stream stream)))))
+         (c/err "ERR_CUDA" "SHM DMA cap ev_cap_order event record failed"))
+        (t (if has-ev
+             (c/rec-put! st 'cap pg (put (c/rec st 'cap pg) 'cap-has-prev t)) nil)
+           (if (= (c/num c 'dma-gen) 0)
+             (c/err "ERR_DIST_INVALID" "missing DMA generation")
+             (c/drv st 'capture-group
+                  (map 'pg pg 'dma-gen (c/num c 'dma-gen) 'p2p nil)))))))
+  (def (cap-fork! !e) ((st (fn (sym (list any)) any !e)) (c any) (stream any)) -> bool !e
+    (let ((r (c/seq! st (list (map 'op 'cu-event-record
+                                 'event (c/num c 'ev-fork) 'stream stream)
+                            (map 'op 'cu-stream-wait-event
+                                 'stream (c/num c 's-up)
+                                 'event (c/num c 'ev-fork) 'flags 0)))))
+      (if (not (c/ok? r))
+        nil
+        (let ((d (c/drv st 'cu-stream-wait-event
+                      (map 'stream (c/num c 's-dn) 'event (c/num c 'ev-fork)
+                           'flags 0))))
+          (if (c/ok? d) t
+            (progn (c/seq! st (list (map 'op 'cu-event-record
+                                       'event (c/num c 'ev-up)
+                                       'stream (c/num c 's-up))
+                                  (map 'op 'cu-stream-wait-event
+                                       'stream stream
+                                       'event (c/num c 'ev-up) 'flags 0)))
+                   nil))))))
+  (def (cap-join! !e) ((st (fn (sym (list any)) any !e)) (c any) (stream any) (good bool)) -> bool !e
+    (let ((r (c/seq! st (list (map 'op 'cu-event-record 'event (c/num c 'ev-up)
+                                 'stream (c/num c 's-up))
+                            (map 'op 'cu-event-record 'event (c/num c 'ev-dn)
+                                 'stream (c/num c 's-dn))
+                            (map 'op 'cu-stream-wait-event 'stream stream
+                                 'event (c/num c 'ev-up) 'flags 0)
+                            (map 'op 'cu-stream-wait-event 'stream stream
+                                 'event (c/num c 'ev-dn) 'flags 0)))))
+      (and good (c/ok? r))))
+  (def (cap-zc! !e) ((st (fn (sym (list any)) any !e)) (c any) (kind i64) (in-p any) (res-p any)
+                      (w-p any) (out-p any) (a0 i64) (a1 i64) (bf16 bool)
+                      (op i64) (is-rs bool) (eps any) (tmo any) (stream any))
+    -> bool !e
+    (let* ((ctl (c/num c 'dev))
+           (zbase (+ ctl (p/dsh-offset 10 (get c 'w) 0 0 0)))
+           (seq (+ (c/num c 'dev-seq) 64))
+           (xfer (cond ((= kind 2) (* (* a0 a1) 2))
+                       ((and (= kind 1) is-rs) (* a0 (- (get c 'w) 1)))
+                       (t a0)))
+           (fn (nth (cond ((= kind 0) 7) ((= kind 2) 10)
+                          (bf16 8) (t 9)) (get c 'fns)))
+           (args (cond
+                   ((= kind 0)
+                    (list in-p out-p ctl zbase seq a0 (/ a0 16)
+                          (get c 'rank) (get c 'w) tmo))
+                   ((= kind 1)
+                    (list in-p out-p ctl zbase seq a0 (/ a0 16)
+                          (get c 'rank) (get c 'w) op
+                          (c/red-scale op (get c 'w)) (if is-rs 1 0) tmo))
+                   (t (list in-p res-p w-p out-p ctl zbase seq a0 a1
+                            (get c 'rank) (get c 'w)
+                            (if (f64p eps) eps (f64 eps)) tmo)))))
+      (c/ok? (c/launch! st
+             (c/klaunch fn
+                      (p/dsh-zc-nctas (c/num c 'cfg-zc-ctas)
+                                      (if (> xfer 1073741824) 1073741824 xfer))
+                      256 stream args)))))
+  (def (cap-program! !e) ((st (fn (sym (list any)) any !e)) (c any) (g any) (mode i64) (bytes i64)
+                           (src any) (dst any) (op i64) (bf16 bool)
+                           (stream any) (k i64) (ch i64)) -> bool !e
+    (let* ((sub (if (= mode 1)
+                  (fxand (/ 2097152 (- (get c 'w) 1)) -4096) 2097152))
+           (chunk (if (> ch 0) ch
+                    (p/dsh-cap-chunk (c/num c 'cfg-chunk) bytes sub)))
+           (off (* k chunk)))
+      (cond
+        ((or (<= chunk 0) (> chunk 2097152)
+             (and (= mode 2) (not (= (get c 'w) 2)))) nil)
+        ((>= off bytes) t)
+        (t (let* ((n (if (< (- bytes off) chunk) (- bytes off) chunk))
+                  (slot (fxand k 3))
+                  (r (c/seq! st (cap-chunk-ops st c g mode bytes src dst op
+                                             bf16 stream k n slot sub))))
+             (and (c/ok? r)
+                  (cap-program! st c g mode bytes src dst op bf16 stream
+                                (+ k 1) chunk)))))))
+  (def (cap-chunk-ops !e) ((st (fn (sym (list any)) any !e)) (c any) (g any) (mode i64) (bytes i64)
+                            (src any) (dst any) (op i64) (bf16 bool)
+                            (stream any) (k i64) (n i64) (slot i64) (sub i64))
+    -> (list any) !e
+    (let* ((r (get c 'rank)) (w (get c 'w)) (off (* k (if (= n 0) 1
+             (p/dsh-cap-chunk (c/num c 'cfg-chunk) bytes sub))))
+           (tmo (p/dsh-tmo-ns (c/num g 'timeout-ms)))
+           (base (+ (c/num c 'map) (p/dsh-offset 9 0 slot 0 0)))
+           (fns (get c 'fns)))
+      (append
+        (list (c/klaunch (nth 0 fns) 1 32 (c/num c 's-up)
+                       (list (c/num c 'dev) (c/num c 'dev-seq) slot r w tmo)))
+        (if (= mode 1)
+          (cap-rs-uploads c src bytes off n base sub 1 r)
+          (list (map 'op 'cu-memcpy-dtoh 'stream (c/num c 's-up)
+                     'dev (+ src off) 'host (+ base (* r 8388608)) 'n n
+                     'what "D2H upload")))
+        (list (c/klaunch (nth 1 fns) 1 32 (c/num c 's-up)
+                       (list (c/num c 'dev) (c/num c 'dev-seq) slot r))
+              (c/klaunch (nth 2 fns) 1 32 (c/num c 's-dn)
+                       (list (c/num c 'dev) (c/num c 'dev-seq) slot w
+                             (if (and (= mode 2) (= src dst)) w r) tmo)))
+        (if (and (= mode 0) (= k 0) (not (= (+ dst (* r bytes)) src))
+                 (>= bytes 16))
+          (list (c/klaunch (nth 6 fns) (dma-blocks (/ bytes 16) 128) 256
+                         (c/num c 's-dn)
+                         (list src (+ dst (* r bytes)) (/ bytes 16)
+                               (c/num c 'dev-seq))))
+          nil)
+        (cap-peer-ops c mode bytes src dst off n base sub 1)
+        (list (if (or (= mode 0) (= (/ n 16) 0))
+                (c/klaunch (nth 3 fns) 1 32 (c/num c 's-dn)
+                         (list (c/num c 'dev) (c/num c 'dev-seq) slot r))
+                (c/klaunch (nth (if bf16 4 5) fns)
+                         (dma-blocks (/ n 16) 216) 256 (c/num c 's-dn)
+                         (append (red-srcs c mode bytes src off sub 0)
+                                 (list (+ dst off) (/ n 16) w op
+                                       (c/red-scale op w) (c/num c 'dev)
+                                       (c/num c 'dev-seq) slot r))))))))
+  (def dma-blocks ((nv i64) (cap i64)) -> i64
+    (let ((b (/ (+ nv 255) 256)))
+      (cond ((> b cap) cap) ((= b 0) 1) (t b))))
+  (def cap-rs-uploads ((c any) (src any) (bytes i64) (off i64) (n i64)
+                        (base any) (sub i64) (j i64) (p i64)) -> (list any)
+    (if (>= j (get c 'w))
+      nil
+      (let* ((r (get c 'rank))
+             (q (if (>= (+ r j) (get c 'w)) (- (+ r j) (get c 'w)) (+ r j))))
+        (cons (map 'op 'cu-memcpy-dtoh 'what "D2H upload"
+                   'stream (c/num c 's-up)
+                   'dev (+ src (+ (* q bytes) off))
+                   'host (+ base (* r 8388608)
+                            (* (if (> q r) (- q 1) q) sub))
+                   'n n)
+              (cap-rs-uploads c src bytes off n base sub (+ j 1) q)))))
+  (def cap-peer-ops ((c any) (mode i64) (bytes i64) (src any) (dst any)
+                      (off i64) (n i64) (base any) (sub i64) (j i64))
+    -> (list any)
+    (if (>= j (get c 'w))
+      nil
+      (let* ((r (get c 'rank)) (w (get c 'w))
+             (q (if (>= (+ r j) w) (- (+ r j) w) (+ r j)))
+             (stage (c/num c 'dev-stage)))
+        (append
+          (if (= mode 0)
+            (append
+              (list (map 'op 'cu-memcpy-htod 'what "H2D download"
+                         'stream (c/num c 's-dn) 'dev stage
+                         'host (+ base (* q 8388608)) 'n n))
+              (if (> (/ n 16) 0)
+                (list (c/klaunch (nth 6 (get c 'fns))
+                               (dma-blocks (/ n 16) 128) 256 (c/num c 's-dn)
+                               (list stage (+ dst (+ (* q bytes) off))
+                                     (/ n 16) (c/num c 'dev-seq))))
+                nil))
+            (list (map 'op 'cu-memcpy-htod 'what "H2D download"
+                       'stream (c/num c 's-dn)
+                       'dev (if (= mode 1)
+                              (+ stage (* (if (< q r) q (- q 1)) sub))
+                              stage)
+                       'host (+ base (* q 8388608)
+                                (if (= mode 1)
+                                  (if (< r q) (* r sub) (- (* r sub) sub))
+                                  0))
+                       'n n)))
+          (cap-peer-ops c mode bytes src dst off n base sub (+ j 1))))))
+  (def red-srcs ((c any) (mode i64) (bytes i64) (src any) (off i64)
+                  (sub i64) (q i64)) -> (list any)
+    (if (>= q 8)
+      nil
+      (cons (cond ((>= q (get c 'w)) 0)
+                  ((= q (get c 'rank))
+                   (+ src (+ (if (= mode 1) (* q bytes) 0) off)))
+                  ((= mode 1)
+                   (+ (c/num c 'dev-stage)
+                      (* (if (< q (get c 'rank)) q (- q 1)) sub)))
+                  (t (c/num c 'dev-stage)))
+            (red-srcs c mode bytes src off sub (+ q 1)))))
+  (def (dist-shm-cap-coll! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (kind i64) (in-t any)
+                                (out-t any) (op i64) (stream any)) -> any !e
+    (let ((g (c/group-live st pg)))
+      (cond
+        ((or (null g) (null in-t) (null out-t)) (c/ok nil))
+        (t (let ((c (cap-enter! st g)))
+             (cond
+               ((not (c/ok? c)) c)
+               ((null (cdr c)) (c/ok nil))
+               (t (cap-coll-body! st g (cdr c) kind in-t out-t op
+                                  stream))))))))
+  (def (cap-coll-body! !e) ((st (fn (sym (list any)) any !e)) (g any) (c any) (kind i64) (a any)
+                             (b any) (op i64) (stream any)) -> any !e
+    (if (or (not (c/slot-addr-ok a)) (not (c/slot-addr-ok b)))
+      (c/ok nil)
+    (let ((pl (p/dsh-cap-route
+                (map 'w (get g 'w) 'kind kind 'dtype (c/tensorslot-dtype a)
+                     'op op 'ptr-or (u64-or (c/tensorslot-dev-ptr a)
+                                         (c/tensorslot-dev-ptr b))
+                     'in-bytes (c/tensorslot-nbytes a)
+                     'out-bytes (c/tensorslot-nbytes b)
+                     'has-min (get c 'cfg-has-min)
+                     'min-bytes (c/num c 'cfg-min))
+                (get c 'rank))))
+      (if (null pl)
+        (c/ok nil)
+        (let ((prep (cap-prep! st g c stream)))
+          (if (not (c/ok? prep)) prep
+            (let ((good (cap-passes! st g c pl a b op stream 0)))
+              (if (not good)
+                (progn (cap-mark-fault! st g c stream)
+                       (c/err "ERR_CUDA"
+                            (cat "SHM DMA cap collective kind=" (str kind)
+                                 " failed")))
+                (let ((r (cap-record-order! st g (c/rec st 'cap
+                                                    (get g 'pg-id))
+                                            stream)))
+                  (if (c/ok? r) (c/ok t) r))))))))))
+  (def (cap-passes! !e) ((st (fn (sym (list any)) any !e)) (g any) (c any) (pl any) (a any) (b any)
+                          (op i64) (stream any) (i i64)) -> bool !e
+    (if (>= i (get pl 'passes))
+      t
+      (let* ((mode (if (= i 0) (get pl 'mode) 0))
+             (this-op (if (= mode 0) 0 op))
+             (mid (+ (c/tensorslot-dev-ptr b) (get pl 'mid)))
+             (src (if (= i 0) (c/tensorslot-dev-ptr a) mid))
+             (dst (if (= i 0) mid (c/tensorslot-dev-ptr b)))
+             (good (if (get pl 'zero-copy)
+                     (cap-zc! st c mode src 0 0 dst (get pl 'bytes) 0
+                              (= (c/tensorslot-dtype a) 8) this-op
+                              (and (= i 0) (get pl 'scatter)) 0
+                              (p/dsh-tmo-ns (c/num g 'timeout-ms)) stream)
+                     (and (cap-fork! st c stream)
+                          (cap-join! st c stream
+                            (cap-program! st c g mode (get pl 'bytes)
+                                          src dst this-op
+                                          (= (c/tensorslot-dtype a) 8)
+                                          stream 0 0))))))
+        (and good (cap-passes! st g c pl a b op stream (+ i 1))))))
+  (def (dist-shm-cap-ensure! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (let ((g (c/group-live st pg)))
+      (if (or (null g) (c/sf st 'capturing nil)) (c/ok t)
+        (let ((r (cap-enter! st g)))
+          (if (c/ok? r) (c/ok t) r)))))
+  (def (dist-shm-cap-ready !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> bool !e
+    (let ((g (c/group-live st pg)) (c (c/rec st 'cap pg)))
+      (and g (>= (get g 'w) 2) (<= (get g 'w) 8) c
+           (eq (get c 'state) 'ready)
+           (or (= (c/num c 'owner) 0) (= (c/num c 'owner) (c/sf st 'id 0)))
+           (= (c/num c 'gen) (c/num g 'close-gen)))))
+  (def (dist-shm-cap-ar-rmsnorm! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (a any) (res any)
+                                      (weight any) (b any) (rows i64)
+                                      (cols i64) (eps any) (stream any))
+    -> any !e
+    (let ((g (c/group-live st pg)))
+      (cond
+        ((or (null g) (null a) (null weight) (null b)) (c/ok nil))
+        (t (let ((p2p (c/drv st 'p2p-ar-rmsnorm
+                           (map 'pg pg 'in a 'res res 'weight weight
+                                'out b 'rows rows 'cols cols 'eps eps
+                                'stream stream))))
+             (cond
+               ((c/yes? p2p) (c/ok t))
+               ((not (c/ok? p2p)) p2p)
+               (t (let ((c (cap-enter! st g)))
+                    (cond ((not (c/ok? c)) c)
+                          ((null (cdr c)) (c/ok nil))
+                          (t (cap-rmsnorm-body! st g (cdr c) a res weight
+                                                b rows cols eps
+                                                stream)))))))))))
+  (def (cap-rmsnorm-body! !e) ((st (fn (sym (list any)) any !e)) (g any) (c any) (a any) (res any)
+                                (weight any) (b any) (rows i64) (cols i64)
+                                (eps any) (stream any)) -> any !e
+    (if (or (not (c/slot-addr-ok a)) (not (c/slot-addr-ok weight))
+            (not (c/slot-addr-ok b)) (and res (not (c/slot-addr-ok res)))
+            (not (p/dsh-cap-rmsnorm-ok
+               (map 'w (get g 'w) 'dtype (c/tensorslot-dtype a)
+                    'weight-dtype (c/tensorslot-dtype weight)
+                    'out-dtype (c/tensorslot-dtype b)
+                    'res-dtype (if res (c/tensorslot-dtype res) -1)
+                    'rows rows 'cols cols
+                    'in-bytes (c/tensorslot-nbytes a)
+                    'ptr-or (u64-or (u64-or (c/tensorslot-dev-ptr a)
+                                        (c/tensorslot-dev-ptr b))
+                                  (u64-or (c/tensorslot-dev-ptr weight)
+                                        (if (null res) 0
+                                          (c/tensorslot-dev-ptr res))))))))
+      (c/ok nil)
+      (let ((prep (cap-prep! st g c stream)))
+        (cond
+          ((not (c/ok? prep)) prep)
+          ((not (cap-zc! st c 2 (c/tensorslot-dev-ptr a)
+                         (if res (c/tensorslot-dev-ptr res) 0)
+                         (c/tensorslot-dev-ptr weight)
+                         (c/tensorslot-dev-ptr b) rows cols t 0 nil eps
+                         (p/dsh-tmo-ns (c/num g 'timeout-ms)) stream))
+           (progn (cap-mark-fault! st g c stream)
+                  (c/err "ERR_CUDA"
+                       "SHM DMA cap fused AllReduce+RMSNorm launch failed")))
+          (t
+           (let ((r (cap-record-order! st g (c/rec st 'cap (get g 'pg-id))
+                                       stream)))
+             (if (c/ok? r) (c/ok t) r)))))))
+  (def (dist-shm-rmsnorm-ready !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> bool !e
+    (let ((g (c/group-live st pg)))
+      (and (or (null g) (not (get g 'is-nccl))
+               (not (= (fxand (c/num g 'ptx-caps) 1) 0)))
+           (rmsnorm-fn! st))))
+  (def (rmsnorm-fn! !e) ((st (fn (sym (list any)) any !e))) -> bool !e
+    (let ((s (c/sess st)) (g (get (c/sstate st) 'dg)))
+      (cond ((or (not (get s 'is-cuda)) (not (get s 'loaded))
+                 (get s 'mock)) nil)
+            ((not (= (c/num g 'rmsnorm-fn) 0)) t)
+            ((or (get g 'rmsnorm-failed) (get s 'capturing)) nil)
+            (t (let ((fns (c/ptx-fns! st 'dist-shm-dma
+                                    (list "alien_dma_rmsnorm_bf16") nil)))
+                 (c/sub-put! st 'dg
+                   (c/merge g (map 'rmsnorm-fn (if (null fns) 0 (car fns))
+                                 'rmsnorm-failed (null fns))))
+                 (not (null fns)))))))
+)

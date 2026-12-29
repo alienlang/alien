@@ -1,0 +1,1057 @@
+;;; ext/ml/rt_aln/dist/dist_shm_graph.aln -- graph channels of the Pure-Alien
+;;; distributed SHM/DMA, one-shot and graph runtime.
+;;; Shared helpers live in dist_shm_core; this module adds its own channels.
+
+(module dist_shm_graph
+  (import dist_shm_plan :as p)
+  (import dist_shm_core :as c)
+  (export abort-state-loop abort-used! dg-abort-mask! dg-abort-pg-stuck! dg-abort-replay! dg-abort-set dg-abort-state! dg-advance dg-anchored! dg-async-step dg-can-batch dg-capture-buffers! dg-capture-marked! dg-capture-shape! dg-capture-slot! dg-commit! dg-enqueue! dg-existing-out dg-final! dg-first dg-fold dg-group dg-launch! dg-launch-chunk! dg-launch-lost! dg-limits dg-mark-stride dg-needs-verify dg-new-events! dg-os-abort! dg-os-error dg-os-mask dg-os-tick dg-os-ticks dg-preflight! dg-prologue dg-prologue-check dg-push-marks! dg-rec-kind dg-reduce! dg-run-body! dg-run-commit! dg-run-count! dg-save-tail! dg-set-pending! dg-tightest dg-used-live dg-wait-fail! dg-wait-look! dg-wait-lost! dg-wait-poll! dg-wait-step! dg-wait-sync! dg-watch-clock dg-watch-pick dg-where dg-where-text dist-graph-abort-stuck! dist-graph-capture! dist-graph-capture-ptr! dist-graph-clear-pending! dist-graph-decl-ok dist-graph-declare! dist-graph-end-verify! dist-graph-join-pending! dist-graph-note-abort! dist-graph-note-begin-fail! dist-graph-note-decl-fail! dist-graph-pending-refuses dist-graph-pre-end! dist-graph-release! dist-graph-reset! dist-graph-run! dist-graph-run-refused dist-graph-wait! mark-done nonzero now-ms os-mask-loop raise-loop seq-next! used-live-loop)
+
+  (def (dg-needs-verify !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> bool !e
+    (and (> gid 0) (< gid 258)
+         (let ((g (c/graph st gid)))
+           (and (>= (c/num g 'pg) 0)
+                (or (> (c/num g 'n) 0) (p/dsh-flag (get g 'declared)))))))
+  (def (dist-graph-clear-pending! !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (c/cap-clear-loop st 0)
+    (c/sub-put! st 'pending nil) (c/ok nil))
+  (def (dist-graph-note-decl-fail! !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (c/sub-put! st 'pending (map 'pg -1 'gen 0)) (c/ok nil))
+  (def (dist-graph-reset! !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (if (and (> gid 0) (< gid 258))
+      (progn (c/rec-put! st 'graphs gid (c/empty-graph))
+             (c/sub-put! st 'os-gcolls
+               (put (get (c/sstate st) 'os-gcolls) gid 0)))
+      nil)
+    (c/ok nil))
+  (def (dg-set-pending! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (gen i64)) -> any !e
+    (let ((g (c/group-live st pg)))
+      (if (and g (get g 'is-nccl) (not (get g 'aborted))
+               (= gen (c/num g 'close-gen)))
+        (c/sub-put! st 'pending (map 'pg pg 'gen gen)) nil)))
+  (def (dist-graph-note-abort! !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (c/cap-clear-loop st 0)
+    (if (and (> gid 0) (< gid 258))
+      (let ((g (c/graph st gid)))
+        (cond ((>= (c/num g 'pg) 0) (dg-set-pending! st (c/num g 'pg)
+                                                   (c/num g 'gen)))
+              ((>= (c/num g 'try-pg) 0)
+               (dg-set-pending! st (c/num g 'try-pg) (c/num g 'try-gen)))
+              (t nil)))
+      nil)
+    (c/ok nil))
+  (def (dist-graph-note-begin-fail! !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (let ((g (c/group-live st pg)))
+      (if g (dg-set-pending! st pg (c/num g 'close-gen)) nil))
+    (c/ok nil))
+  (def (dg-abort-pg-stuck! !e) ((st (fn (sym (list any)) any !e)) (pg i64) (gen i64)) -> any !e
+    (let* ((g (c/group-live st pg)) (pd (get (c/sstate st) 'pending)))
+      (if (and pd (= (c/num pd 'pg) pg)) (c/sub-put! st 'pending nil) nil)
+      (if (and g (= gen (c/num g 'close-gen)))
+        (progn (c/must! st 'dist-abort-group (map 'pg pg))
+               (if (and (get g 'is-nccl) (not (= (c/num g 'nccl-comm) 0)))
+                 (c/must! st 'nccl-comm-abort (map 'pg pg)) nil))
+        nil)))
+  (def (dist-graph-abort-stuck! !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (c/cap-clear-loop st 0)
+    (if (and (> gid 0) (< gid 258))
+      (let ((g (c/graph st gid)))
+        (if (>= (c/num g 'pg) 0)
+          (dg-abort-pg-stuck! st (c/num g 'pg) (c/num g 'gen)) nil)
+        (if (>= (c/num g 'try-pg) 0)
+          (dg-abort-pg-stuck! st (c/num g 'try-pg) (c/num g 'try-gen)) nil)
+        (abort-used! st g 0))
+      nil)
+    ;; Reset every stuck field, not only the pending rejection, and drop
+    ;; the one-shot collective count of this graph with it. The marks are
+    ;; destroyed first, as on release, so a reset never leaks them, and a
+    ;; failed destruction is reported like on release.
+    (if (and (> gid 0) (< gid 258))
+      (let* ((g (c/graph st gid)) (s (c/sess st))
+             (evs (append (c/live-of g '(tail-mark)) (get g 'events)))
+             (gone (or (not (get s 'is-cuda)) (not (get s 'loaded))
+                       (get s 'poisoned)
+                       (c/destroy! st 'dg-destroy-events 'events evs))))
+        (c/rec-put! st 'graphs gid (c/empty-graph))
+        (c/sub-put! st 'os-gcolls
+          (put (get (c/sstate st) 'os-gcolls) gid 0))
+        (if gone (c/ok nil) (c/err "ERR_CUDA" "replay marks were not destroyed")))
+      (c/ok nil)))
+  (def (abort-used! !e) ((st (fn (sym (list any)) any !e)) (g any) (i i64)) -> any !e
+    (if (>= i 16) nil
+      (progn (if (not (= (fxand (c/num g 'used) (fxshl 1 i)) 0))
+               (dg-abort-pg-stuck! st i (c/num (get g 'used-gen) i)) nil)
+             (abort-used! st g (+ i 1)))))
+  (def (dist-graph-pending-refuses !e) ((st (fn (sym (list any)) any !e)) (verb str)) -> bool !e
+    (and (get (c/sstate st) 'pending) (c/sf st 'is-cuda nil)
+         (not (c/sf st 'capturing nil)) (p/dsh-pending-refuses verb)))
+  (def (dist-graph-decl-ok !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> any !e
+    (let ((g (c/group st pg)))
+      (cond ((not (c/ok? g)) g)
+            ((or (not (get (cdr g) 'is-nccl))
+                 (= (c/num (cdr g) 'nccl-comm) 0))
+             (c/err "ERR_INVALID_ARG"
+                  (cat "CGRAPH_BEGIN " (str pg)
+                       ": a graph's declared group must be a live NCCL process group")))
+            (t (c/ok t)))))
+  (def (dist-graph-declare! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (pg i64)) -> any !e
+    (let ((g (c/group-live st pg)))
+      (if (and (> gid 0) (< gid 258) g)
+        (c/rec-put! st 'graphs gid
+          (c/merge (c/graph st gid)
+                 (map 'pg pg 'gen (c/num g 'close-gen) 'declared t)))
+        nil))
+    (c/ok nil))
+  (def (dist-graph-release! !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (if (and (> gid 0) (< gid 258))
+      (let* ((g (c/graph st gid)) (s (c/sess st))
+             (evs (append (c/live-of g '(tail-mark)) (get g 'events)))
+             (gone (or (not (get s 'is-cuda)) (not (get s 'loaded))
+                       (get s 'poisoned)
+                       (c/destroy! st 'dg-destroy-events 'events evs))))
+        (dist-graph-reset! st gid)
+        (if gone (c/ok nil)
+          (c/err "ERR_CUDA" (cat "replay marks of CUDA Graph " (str gid)
+                               " were not destroyed"))))
+      (c/ok nil)))
+  (def nonzero ((xs (list any))) -> (list any)
+    (cond ((null xs) nil)
+          ((p/dsh-flag (car xs)) (cons (car xs) (nonzero (cdr xs))))
+          (t (nonzero (cdr xs)))))
+  (def (dg-mark-stride !e) ((st (fn (sym (list any)) any !e)) (pg i64)) -> i64 !e
+    (let* ((m (get (get (c/sstate st) 'marks) pg)) (g (c/group-live st pg)))
+      (p/dsh-mark-stride pg (c/launch-wait st) (c/os-marks-env st)
+                         (c/num m 'stride)
+                         (and m g (= (c/num m 'gen) (c/num g 'close-gen)))
+                         (c/env st "ALIEN_ML_DIST_GRAPH_MARK_STRIDE"))))
+  (def (dg-prologue !e) ((st (fn (sym (list any)) any !e)) (pg i64) (what str)) -> any !e
+    (c/side! st 'fx-clear-timing (map))
+    (let ((gid (c/sf st 'capturing-gid 0)))
+      (if (or (<= gid 0) (>= gid 258))
+        (c/err "ERR_INVALID_ARG" "no CUDA Graph capture in progress")
+        (let ((g (c/group st pg)))
+          (if (not (c/ok? g)) g
+            (dg-prologue-check st gid (cdr g) what))))))
+  (def (dg-prologue-check !e) ((st (fn (sym (list any)) any !e)) (gid i64) (g any) (what str)) -> any !e
+    (let* ((dg (c/graph st gid)) (pg (get g 'pg-id))
+           (neg (if (<= (get g 'w) 1)
+                  (not (= (c/dist-graph-req st pg) 0))
+                  (not (= (c/num g 'fx-graph-ok) 0))))
+           (bad (cond
+                  ((or (not (get g 'is-nccl)) (= (c/num g 'nccl-comm) 0)) 1)
+                  ((and (> (get g 'w) 1) (not (c/sf st 'fx-enabled nil))) 2)
+                  ((or (not neg) (not (get (c/dg-resolve! st) 'marks))) 3)
+                  ((and (>= (c/num dg 'pg) 0) (not (= (c/num dg 'pg) pg))
+                        (not (get dg 'declared))) 4)
+                  ;; A failed query refuses the group as well.
+                  ((and (>= (c/num dg 'pg) 0) (not (= (c/num dg 'pg) pg))
+                        (not (p/dsh-flag
+                               (c/opt st 'dist-group-within
+                                    (map 'pg pg 'outer (c/num dg 'pg)) nil)))) 5)
+                  (t 0))))
+      (cond
+        ((> bad 0)
+         (c/err "ERR_INVALID_ARG"
+              (cat (nth (- bad 1)
+                     (list "dist operations cannot run during CUDA Graph capture (needs an NCCL process group)"
+                           "dist operations cannot run during CUDA Graph capture (ALIEN_ML_DIST_FAST_EXCHANGE=0)"
+                           "dist operations cannot run during CUDA Graph capture unless graph collectives are negotiated on pg"
+                           "a CUDA Graph may capture collectives of one process group only; declare a containing group with CGRAPH_BEGIN <pg>"
+                           "graph-captured collective refused: pg is not contained in the group declared by CGRAPH_BEGIN"))
+                   " (" what " on pg " (str pg) ", graph " (str gid) ")")))
+        (t (c/rec-put! st 'graphs gid
+             (if (>= (c/num dg 'pg) 0) dg
+               (c/merge dg (map 'try-pg pg 'try-gen (c/num g 'close-gen)))))
+           (if (>= (c/num dg 'n) 1048576)
+             (c/err "ERR_INVALID_ARG" "too many collectives in one CUDA Graph")
+             (c/ok (map 'gid gid 'g g)))))))
+  (def dg-fold ((hash any) (r any)) -> any
+    (p/dsh-fnv
+      (cat (p/dsh-bytes-le (c/num r 'pg) 4) (p/dsh-bytes-le (c/num r 'op) 4)
+           (p/dsh-bytes-le (c/num r 'seq) 8) (p/dsh-bytes-le (c/num r 'numel) 8)
+           (p/dsh-bytes-le (c/num r 'dtype) 4) (p/dsh-bytes-le (c/num r 'meta) 4)
+           (p/dsh-bytes-le (c/num r 'kind) 4) (p/dsh-bytes-le (c/num r 'n) 4)
+           (p/dsh-bytes-le (c/num r 'aux) 8))
+      (if (= hash 0) 1469598103934665603 hash)))
+  (def (dg-save-tail! !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (let* ((deps (c/opt st 'cu-capture-deps (map 'stream (c/sf st 'stream 0)) nil))
+           (dg (c/graph st gid)))
+      (c/rec-put! st 'graphs gid
+        (c/merge dg (if (and deps (> (len deps) 0) (<= (len deps) 64))
+                    (map 'tail deps 'tail-ok t)
+                    (map 'tail nil 'tail-ok nil))))))
+  (def (dg-commit! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (r any) (marks (list any)) (sparse bool)
+                         (lw i64)) -> any !e
+    (dg-save-tail! st gid)
+    (let* ((dg (c/graph st gid)) (pg (c/num r 'pg)) (g (c/group-live st pg))
+           (bit (fxshl 1 pg))
+           (dg1 (c/merge dg
+                  (map 'one-sided (or (get dg 'one-sided)
+                                      (and (>= (c/num r 'op) 2)
+                                           (<= (c/num r 'op) 4)))
+                       'pg (if (< (c/num dg 'pg) 0) pg (c/num dg 'pg))
+                       'gen (if (< (c/num dg 'pg) 0) (c/num g 'close-gen)
+                              (c/num dg 'gen))
+                       'used (fxor (c/num dg 'used) bit)
+                       'used-gen (if (= (fxand (c/num dg 'used) bit) 0)
+                                   (put (get dg 'used-gen) pg
+                                        (c/num g 'close-gen))
+                                   (get dg 'used-gen))
+                       'n (+ (c/num dg 'n) 1)
+                       'first-pg (if (= (c/num dg 'n) 0) pg (c/num dg 'first-pg))
+                       'colls (cons (list (car marks) (nth 1 marks)
+                                          (fxor pg (if sparse 128 0)))
+                                    (get dg 'colls))
+                       'hash (dg-fold (c/num dg 'hash) r)))))
+      (c/rec-put! st 'graphs gid
+        (if (not sparse) dg1
+          (c/merge dg1 (map 'sparse-lw (if (get dg 'sparse-any)
+                                       (c/num dg 'sparse-lw) lw)
+                          'sparse-any t 'sparse-tail t
+                          'sparse-tail-pg pg
+                          'sparse-tail-mask
+                          (fxor (c/num dg 'sparse-tail-mask) bit)))))
+      (c/sub-put! st 'dg
+        (put (get (c/sstate st) 'dg) 'n-captured
+             (+ (c/num (get (c/sstate st) 'dg) 'n-captured) 1)))))
+  (def (dg-reduce! !e) ((st (fn (sym (list any)) any !e)) (g any) (c any) (src any) (dst any) (n i64)
+                         (bytes any) (dt i64) (op i64) (stream any)) -> i64 !e
+    (cond
+      ((= n 0) 0)
+      ((null c)
+       (if (c/ok? (c/drv st 'nccl-allreduce
+                     (map 'pg (get g 'pg-id) 'in src 'out dst 'numel n
+                          'dtype dt 'redop op 'stream stream))) 0 -1))
+      (t (let* ((two (p/dsh-os-twoshot c bytes
+                                      (not (null (get (get (c/sstate st)
+                                                           'os-global)
+                                                      'ts-fns)))))
+                (good (c/os-submit! st g c src dst (if two bytes n) dt op
+                                  stream two)))
+           (if (not (c/yes? good))
+             -1
+             (progn
+               (let ((gid (c/sf st 'capturing-gid 0)))
+                 (if (and (> gid 0) (< gid 258))
+                   (c/sub-put! st 'os-gcolls
+                     (put (get (c/sstate st) 'os-gcolls) gid
+                          (+ (c/num (get (c/sstate st) 'os-gcolls) gid) 1)))
+                   nil))
+               (if two 2 1)))))))
+  (def (dg-capture-buffers! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (g any) (r any) (count i64)
+                                  (src any) (dst any) (what str)) -> any !e
+    (let ((bytes (p/dsh-extent count (p/dsh-dtype-size (c/num r 'dtype)))))
+      (if (null bytes)
+        (c/err "ERR_INVALID_ARG"
+             (cat "graph-captured " what " byte extent overflow"))
+        (dg-capture-marked! st gid g r count src dst what bytes))))
+  (def (dg-capture-marked! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (g any) (r any) (count i64)
+                                 (src any) (dst any) (what str) (bytes any)) -> any !e
+    (let* ((dg (c/graph st gid))
+           (c0 (and (= (c/num r 'op) 1) (c/os-chan st g)))
+           (c (and c0 (p/dsh-os-eligible c0 bytes (c/num r 'dtype)
+                                         (c/num r 'meta) src dst) c0))
+           (nomark (and c (not (c/os-marks-env st))))
+           (stride (if nomark 1 (dg-mark-stride st (c/num r 'pg))))
+           (mode (cond ((not (= (c/num r 'op) 1)) 2)
+                       (nomark 0)
+                       ((and (> count 0) (> stride 1)
+                             (not (= (fxmod (c/num dg 'n) stride)
+                                     (- stride 1)))) 1)
+                       (t 2)))
+           (marks (dg-push-marks! st gid (= mode 2))))
+      (cond
+        ((c/ok? marks)
+         (dg-enqueue! st gid g r count src dst what bytes c mode (cdr marks)))
+        ((not (= (c/num r 'op) 1))
+         (c/err "ERR_DIST_NCCL"
+              (cat "enqueueing the NCCL " what
+                   " into the CUDA Graph capture failed")))
+        (t (c/err "ERR_OOM"
+                (cat "could not "
+                     (if (= mode 2) "create the replay marks"
+                       "grow the replay mark table")
+                     " of a graph-captured collective"))))))
+  (def (dg-push-marks! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (real bool)) -> any !e
+    (let* ((dg (c/graph st gid))
+           (evs (if real (dg-new-events! st 2) (c/ok (list 0 0)))))
+      (if (not (c/ok? evs)) evs
+        (progn
+          (if real
+            (c/rec-put! st 'graphs gid
+              (c/merge dg (map 'events (cons (nth 1 (cdr evs))
+                                           (cons (car (cdr evs)) (get dg 'events)))
+                             'has-marks t 'sparse-tail nil
+                             'sparse-tail-mask 0)))
+            nil)
+          (c/ok (cdr evs))))))
+  (def (dg-new-events! !e) ((st (fn (sym (list any)) any !e)) (n i64)) -> any !e
+    (let* ((r (c/drv st 'dg-create-events (map 'n n 'flags 2)))
+           (live (if (c/ok? r) (nonzero (cdr r)) nil)))
+      (cond ((not (c/ok? r)) r)
+            ((= (len live) n) r)
+            (t (c/destroy! st 'dg-destroy-events 'events live)
+               (c/err "ERR_CUDA" "dg-create-events returned no handle")))))
+  (def dg-rec-kind ((vpg i64) (pg i64) (kind i64)) -> i64
+    (if (or (< vpg 0) (= vpg pg)) kind 0))
+  (def (dg-enqueue! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (g any) (r any) (count i64)
+                          (src any) (dst any) (what str) (bytes any) (c any)
+                          (mode i64) (marks (list any))) -> any !e
+    (let* ((stream (c/sf st 'stream 0)) (pre (car marks))
+           (post (nth 1 marks))
+           (pre-ok (or (= pre 0)
+                       (c/ok? (c/drv st 'cu-event-record-flags
+                                 (map 'event pre 'stream stream 'flags 1)))))
+           (kind (if (and pre-ok (= (c/num r 'op) 1) (not (= count 0)))
+                   (dg-reduce! st g c src dst count bytes (c/num r 'dtype)
+                               (c/num r 'meta) stream)
+                   0))
+           (good (and pre-ok
+                      (or (= count 0)
+                          (if (= (c/num r 'op) 1)
+                            (and (>= kind 0)
+                                 (or (not (= mode 0)) (not (= kind 0))))
+                            (c/ok? (c/drv st
+                                   (cond ((= (c/num r 'op) 2) 'nccl-allgather)
+                                         ((= (c/num r 'op) 3)
+                                          'nccl-reducescatter)
+                                         (t 'nccl-broadcast))
+                                   (map 'pg (get g 'pg-id) 'in src
+                                        'out dst 'numel count
+                                        'dtype (c/num r 'dtype)
+                                        'meta (c/num r 'meta)
+                                        'stream stream)))))))
+           (post-ok (or (= post 0)
+                        (and good
+                             (c/ok? (c/drv st 'cu-event-record-flags
+                                       (map 'event post 'stream stream
+                                            'flags 1)))))))
+      (cond
+        ((not (and good post-ok))
+         (c/err "ERR_DIST_NCCL"
+              (if (= (c/num r 'op) 1)
+                (cat "enqueueing the all-reduce ("
+                     (if c "one-shot" "NCCL")
+                     ") into the CUDA Graph capture failed")
+                (cat "enqueueing the NCCL " what
+                     " into the CUDA Graph capture failed"))))
+        (t (let ((sparse (and (= mode 1) (not (= count 0)))))
+             (dg-commit! st gid
+               (c/merge r (map 'kind (dg-rec-kind (c/num (c/graph st gid) 'pg)
+                                                (c/num r 'pg) kind)
+                             'aux (if (= kind 2) (c/sf st 'ts-cap 0) 0)))
+               marks sparse (if sparse (c/launch-wait st) 0))
+             (c/ok t))))))
+  (def (dist-graph-capture! !e) ((st (fn (sym (list any)) any !e)) (op i64) (pg i64) (seq i64)
+                                 (name any) (root i64) (in-h any) (into any))
+    -> any !e
+    (let* ((what (nth (- op 1) (list "DIST_ALLREDUCE" "DIST_ALLGATHER"
+                                     "DIST_REDUCESCATTER"
+                                     "DIST_BROADCAST")))
+           (r (dg-prologue st pg what)))
+      (if (not (c/ok? r)) r
+        (dg-capture-slot! st op pg seq name root in-h into what (cdr r)))))
+  (def (dg-capture-slot! !e) ((st (fn (sym (list any)) any !e)) (op i64) (pg i64) (seq i64) (name any)
+                               (root i64) (in-h any) (into any) (what str)
+                               (q any)) -> any !e
+    (let* ((g (get q 'g))
+           (meta (cond ((or (= op 1) (= op 3)) (p/dsh-redop name t))
+                       ((= op 2) 0)
+                       ((or (< root 0) (>= root (get g 'w))) -2)
+                       (t root))))
+      (cond
+        ((= meta -2) (c/err "ERR_INVALID_ARG"
+                          (cat "invalid src_rank " (str root))))
+        ((< meta 0) (c/err "ERR_INVALID_ARG"
+                         (cat "unsupported " what " op: "
+                              (if (null name) "" name))))
+        (t (let ((a (st 'rt-tensor-get (list in-h))))
+             (cond
+               ((null a) (c/err "ERR_STALE_HANDLE" "stale input handle"))
+               ((not (c/slot-addr-ok a))
+                (c/err "ERR_INVALID_ARG" "invalid device address"))
+               ((or (not (c/tensorslot-is-cuda a))
+                    (not (p/dsh-nccl-dtype (c/tensorslot-dtype a))))
+                (c/err "ERR_INVALID_ARG"
+                     (cat "graph-captured " what
+                          " needs a CUDA tensor of an NCCL dtype")))
+               (t (dg-capture-shape! st op pg seq meta a into what
+                                     q))))))))
+  (def (dg-capture-shape! !e) ((st (fn (sym (list any)) any !e)) (op i64) (pg i64) (seq i64) (meta i64)
+                                (a any) (into any) (what str) (q any)) -> any !e
+    (let* ((g (get q 'g)) (w (get g 'w)) (n (c/tensorslot-numel a))
+           (want (cond ((= op 2) (p/dsh-extent n w)) ((= op 3) (/ n w)) (t n)))
+           (count (if (= op 3) (/ n w) n)))
+      (cond
+        ((and (= op 3) (not (= (fxmod n w) 0)))
+         (c/err "ERR_INVALID_ARG"
+              (cat "an uneven DIST_REDUCESCATTER (numel " (str n)
+                   " % world_size " (str w)
+                   " != 0: floor shards via grouped ncclReduce) cannot be captured into a CUDA Graph; pad the input")))
+        ((null want)
+         (c/err "ERR_INVALID_ARG" "allgather output size overflow"))
+        (t (let ((out (if (and into (not (= into 0)))
+                        (dg-existing-out st into a want what)
+                        (c/drv st 'rt-tensor-alloc
+                             (map 'dtype (c/tensorslot-dtype a)
+                                  'numel want)))))
+             (if (not (c/ok? out))
+               (if (and into (not (= into 0))) out
+                 (c/err (if (c/sf st 'poisoned nil) "ERR_SESSION_POISONED"
+                        "ERR_OOM") (c/rterr-msg (cdr out))))
+               (let* ((b (get (cdr out) 'tensor))
+                      (h (get (cdr out) 'handle))
+                      (r (dg-capture-buffers!
+                           st (get q 'gid) g
+                           (map 'pg pg 'op op 'seq seq 'numel n
+                                'dtype (c/tensorslot-dtype a) 'meta meta
+                                'kind 0 'n 0 'aux 0)
+                           count (c/tensorslot-dev-ptr a)
+                           (c/tensorslot-dev-ptr b) what)))
+                 (if (c/ok? r) (c/ok h)
+                   (progn (if (or (null into) (= into 0))
+                            (c/free! st 'rt-tensor-free (map 'handle h)) nil)
+                          r)))))))))
+  (def (dg-existing-out !e) ((st (fn (sym (list any)) any !e)) (into any) (a any) (want any) (what str))
+    -> any !e
+    (let ((b (st 'rt-tensor-get (list into))))
+      (cond ((null b) (c/err "ERR_STALE_HANDLE" "stale output handle"))
+            ((or (not (c/tensorslot-is-cuda b))
+                 (not (= (c/tensorslot-dtype b) (c/tensorslot-dtype a)))
+                 (not (= (c/tensorslot-numel b) want)))
+             (c/err "ERR_INVALID_ARG"
+                  (cat "graph-captured " what
+                       " output must be a CUDA tensor of the input dtype with "
+                       (str want) " elements")))
+            (t (c/ok (map 'tensor b 'handle into))))))
+  (def (dist-graph-capture-ptr! !e) ((st (fn (sym (list any)) any !e)) (op i64) (pg i64) (seq i64)
+                                     (red i64) (src any) (dst any) (n i64)
+                                     (dt i64)) -> any !e
+    (let ((r (dg-prologue st pg (if (= op 1) "DIST_ALLREDUCE"
+                                  "DIST_ALLGATHER"))))
+      (cond
+        ((not (c/ok? r)) r)
+        ((or (< n 0) (not (p/dsh-nccl-dtype dt)) (= src 0) (= dst 0)
+             (and (not (= op 1)) (not (= op 2)))
+             (and (= op 1) (or (< red 0) (> red 2))))
+         (c/err "ERR_INVALID_ARG"
+              (if (= op 1)
+                "graph-captured all-reduce needs device buffers, an NCCL dtype and sum / mean / max"
+                "graph-captured all-gather needs device buffers and an NCCL dtype")))
+        (t (dg-capture-buffers! st (get (cdr r) 'gid) (get (cdr r) 'g)
+             (map 'pg pg 'op op 'seq seq 'numel n 'dtype dt 'meta red
+                  'kind 0 'n 0 'aux 0)
+             n src dst (if (= op 1) "all-reduce" "all-gather"))))))
+  (def (dg-group !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (let* ((dg (c/graph st gid)) (pg (c/num dg 'pg))
+           (g (if (>= pg 0) (c/group-live st pg) nil)))
+      (cond
+        ((< pg 0)
+         (c/err "ERR_INVALID_ARG"
+              (cat "CUDA Graph " (str gid) " has no verification group")))
+        ((or (null g) (not (= (c/num dg 'gen) (c/num g 'close-gen))))
+         (c/err "ERR_DIST_GROUP_ABORTED"
+              (cat "CUDA Graph " (str gid)
+                   " captured collectives of process group " (str pg)
+                   ", which was destroyed since; CGRAPH_FREE it and re-capture")))
+        ((or (get g 'aborted) (= (c/num g 'nccl-comm) 0))
+         (c/err "ERR_DIST_GROUP_ABORTED"
+              (cat "CUDA Graph " (str gid) ": process group " (str pg)
+                   " is aborted")))
+        (t (c/ok g)))))
+  (def (dg-preflight! !e) ((st (fn (sym (list any)) any !e)) (g any) (op i64) (hash any) (extra i64)
+                            (n i64) (good bool)) -> any !e
+    (if (or (>= (get g 'pg-id) 16) (> n 1048576))
+      (c/err "ERR_INTERNAL" "invalid graph preflight")
+      (c/drv st 'dist-preflight
+           (map 'pg (get g 'pg-id) 'op (if good op -1)
+                'seq (c/num g 'graph-seq)
+                'hash (if (and (= hash 0) (= extra 0)) 0
+                        (mod (p/dsh-fnv (p/dsh-bytes-le extra 8)
+                                          (if (= hash 0)
+                                            1469598103934665603 hash))
+                               9223372036854775808))
+                'n n 'graph t))))
+  (def (seq-next! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (pg i64)) -> any !e
+    (let ((r (c/drv st 'graph-seq-next (map 'pg pg))))
+      (if (c/ok? r) r
+        (c/err (c/rterr-code (cdr r))
+             (cat "CUDA Graph " (str gid) ": the schedule number of pg " (str pg)
+                  " did not advance: " (c/rterr-msg (cdr r)))))))
+  (def (dg-used-live !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (used-live-loop st gid (c/graph st gid) 0))
+  (def (used-live-loop !e) ((st (fn (sym (list any)) any !e)) (gid i64) (dg any) (i i64)) -> any !e
+    (if (>= i 16)
+      (c/ok t)
+      (let* ((g (c/group-live st i))
+             (used (and (not (= (fxand (c/num dg 'used) (fxshl 1 i)) 0))
+                        (not (= i (c/num dg 'pg)))))
+             (gone (or (null g) (not (= (c/num (get dg 'used-gen) i)
+                                        (c/num g 'close-gen))))))
+        (if (and used
+                 (or gone (get g 'aborted) (= (c/num g 'nccl-comm) 0)))
+          (c/err "ERR_DIST_GROUP_ABORTED"
+               (cat "CUDA Graph " (str gid)
+                    " captured collectives of process group " (str i)
+                    ", which is " (if gone "destroyed" "aborted")
+                    " since; CGRAPH_FREE it and re-capture"))
+          (used-live-loop st gid dg (+ i 1))))))
+  (def (dist-graph-end-verify! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (local any)) -> any !e
+    (c/cap-clear-loop st 0)
+    (if (not (dg-needs-verify st gid))
+      local
+      (let ((g (dg-group st gid)))
+        (if (not (c/ok? g))
+          (if (c/ok? local) g local)
+          (let* ((dg (c/graph st gid))
+                 (used (if (c/ok? local) (dg-used-live st gid) local))
+                 (good (and (c/ok? local) (c/ok? used)))
+                 (r (dg-preflight! st (cdr g) 21 (c/num dg 'hash) 0
+                                   (c/num dg 'n) good)))
+            (cond
+              ((not good) (if (c/ok? local) used local))
+              ((not (c/ok? r))
+               (c/err (c/rterr-code (cdr r))
+                    (cat "CGRAPH_END capture verification ("
+                         (str (c/num dg 'n)) " collectives, verified on pg "
+                         (str (c/num dg 'pg)) "): " (c/rterr-msg (cdr r))
+                         (if (equal (c/rterr-code (cdr r))
+                                    "ERR_DIST_SCHEDULE_MISMATCH")
+                           " (ranks captured different collectives: count, order, group, root, op, dtype or size)"
+                           ""))))
+              (t (let ((n (seq-next! st gid (c/num dg 'pg))))
+                   (if (c/ok? n) (c/ok t) n)))))))))
+  (def (dist-graph-join-pending! !e) ((st (fn (sym (list any)) any !e)) (msg str)) -> any !e
+    (let ((pd (get (c/sstate st) 'pending)))
+      (if (null pd)
+        (c/ok msg)
+        (progn
+          (c/sub-put! st 'pending nil)
+          (let ((g (c/group-live st (c/num pd 'pg))))
+            (if (or (c/sf st 'poisoned nil)
+                    (c/env= st "ALIEN_ML_DIST_REJECT_TOGETHER" "0")
+                    (null g) (get g 'aborted) (= (c/num g 'nccl-comm) 0)
+                    (not (= (c/num pd 'gen) (c/num g 'close-gen))))
+              (c/ok msg)
+              (let ((r (dg-preflight! st g -1 0 0 0 nil)))
+                (c/ok (cat msg
+                         " (capture aborted by earlier failure; joined pg "
+                         (str (c/num pd 'pg))
+                         " CGRAPH_END verification rejected: "
+                         (if (c/ok? r) "ok" (c/rterr-code (cdr r))) ")")))))))))
+  (def (dg-anchored! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (g any) (c any) (event any))
+    -> bool !e
+    (let* ((dg (c/graph st gid)) (stream (c/sf st 'stream 0))
+           ;; Without the dependencies the step is appended at the end.
+           (tip (c/opt st 'cu-capture-deps (map 'stream stream) nil))
+           (anchored (and (get dg 'tail-ok) (get dg 'tail) tip
+                          (> (len tip) 0) (< (len tip) 66)
+                          (get (c/dg-resolve! st) 'anchors))))
+      (and (or (not anchored)
+               (c/ok? (c/drv st 'cu-update-capture-deps
+                         (map 'stream stream 'deps (get dg 'tail)
+                              'flags 1))))
+           (if (not (= event 0))
+             (c/ok? (c/drv st 'cu-event-record-flags
+                       (map 'event event 'stream stream 'flags 1)))
+             (c/yes? (c/os-submit! st g c 0 0 0 0 0 stream nil)))
+           (or (not anchored)
+               (let ((after (c/drv st 'cu-capture-deps
+                                 (map 'stream stream))))
+                 (and (c/ok? after) (= (len (cdr after)) 1)
+                      (c/ok? (c/drv st 'cu-update-capture-deps
+                                (map 'stream stream
+                                     'deps (append tip
+                                                   (list (car (cdr after))))
+                                     'flags 1)))))))))
+  (def (dist-graph-pre-end! !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (if (or (<= gid 0) (>= gid 258) (not (c/dist-graph-has st gid)))
+      (c/ok t)
+      (let ((dg (c/graph st gid)))
+        (if (and (get dg 'sparse-tail) (= (c/num dg 'tail-mark) 0))
+          (let ((ev (dg-new-events! st 1)))
+            (if (not (c/ok? ev))
+              (c/err "ERR_DIST_NCCL"
+                   (cat "CUDA Graph " (str gid)
+                        ": recording the sparse-marks tail event into the capture failed"))
+              (progn (c/rec-put! st 'graphs gid
+                       (put dg 'tail-mark (car (cdr ev))))
+                     (if (dg-anchored! st gid nil nil (car (cdr ev)))
+                       (dg-final! st gid)
+                       (c/err "ERR_DIST_NCCL"
+                            (cat "CUDA Graph " (str gid)
+                                 ": recording the sparse-marks tail event into the capture failed"))))))
+          (dg-final! st gid)))))
+  (def (dg-final! !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (let* ((dg (c/graph st gid))
+           (g (c/group-live st (c/num dg 'pg)))
+           (c (c/os-chan st g))
+           (multi (not (= (fxand (c/num dg 'used)
+                                 (- -1 (fxshl 1 (c/num dg 'pg)))) 0))))
+      (cond
+        ((= (c/num dg 'n) 0)
+         (c/err "ERR_INTERNAL" "invalid final graph step"))
+        (multi (c/ok t))
+        (t
+         (c/rec-put! st 'graphs gid
+           (c/merge dg (map 'hash (p/dsh-fnv
+                                  (p/dsh-bytes-le
+                                    (+ (if c 9 10)
+                                       (* (if c 1 0) 4294967296)) 8)
+                                  (if (= (c/num dg 'hash) 0)
+                                    1469598103934665603
+                                    (c/num dg 'hash)))
+                          'fin-commit (null c))))
+         (cond
+           ((null c) (c/ok t))
+           ((dg-anchored! st gid g c 0)
+            (progn (c/rec-put! st 'graphs gid
+                     (put (c/graph st gid) 'fin-barrier t))
+                   (c/ok t)))
+           (t
+            (c/err "ERR_DIST_NCCL"
+                 (cat "CUDA Graph " (str gid)
+                      ": enqueueing the final one-shot barrier into the capture failed"))))))))
+  (def (dist-graph-run-refused !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> any !e
+    (if (and (get (c/sstate st) 'pending) (c/dist-graph-has st gid))
+      (c/err "ERR_CAPTURE_ABORTED"
+           (cat "this rank's CUDA Graph capture was aborted while peers are still capturing: call CGRAPH_END before replaying graph "
+                (str gid)))
+      (c/ok nil)))
+  (def dg-abort-set ((dg any)) -> i64
+    (if (and (>= (c/num dg 'pg) 0)
+             (not (= (fxand (c/num dg 'used)
+                            (- -1 (fxshl 1 (c/num dg 'pg)))) 0)))
+      (fxor (c/num dg 'used) (fxshl 1 (c/num dg 'pg)))
+      (c/num dg 'used)))
+  (def (dg-abort-mask! !e) ((st (fn (sym (list any)) any !e)) (mask i64)) -> any !e
+    (c/side! st 'streams-ensure (map))
+    (c/must! st 'dg-abort-mask (map 'mask mask)))
+  (def (dg-os-abort! !e) ((st (fn (sym (list any)) any !e)) (mask i64) (measure bool)) -> any !e
+    (if (= mask 0)
+      -1
+      (progn (raise-loop st mask 0)
+             (if (not measure) -1
+               (let ((r (c/drv st 'dg-os-drain
+                             (map 'stream (c/sf st 'stream 0)
+                                  'bound-ms 50))))
+                 (c/sub-put! st 'os-global
+                   (c/merge (get (c/sstate st) 'os-global)
+                     (map 'n-errors
+                          (+ (c/num (get (c/sstate st) 'os-global) 'n-errors) 1)
+                          'last-drain-us
+                          (if (and (c/ok? r) (>= (cdr r) 0)) (cdr r)
+                            18446744073709551615))))
+                 (if (c/ok? r) (cdr r) -1))))))
+  (def (raise-loop !e) ((st (fn (sym (list any)) any !e)) (mask i64) (i i64)) -> any !e
+    (if (>= i 16) nil
+      (progn (if (not (= (fxand mask (fxshl 1 i)) 0))
+               (c/os-raise-abort! st (c/group-live st i)) nil)
+             (raise-loop st mask (+ i 1)))))
+  (def (dg-os-mask !e) ((st (fn (sym (list any)) any !e)) (gid i64)) -> i64 !e
+    (let ((dg (c/graph st gid)))
+      (if (and (= (c/num (get (c/sstate st) 'os-gcolls) gid) 0)
+               (not (get dg 'fin-barrier)))
+        0
+        (os-mask-loop st dg 0 0))))
+  (def (os-mask-loop !e) ((st (fn (sym (list any)) any !e)) (dg any) (i i64) (mask i64)) -> i64 !e
+    (if (>= i 16) mask
+      (os-mask-loop st dg (+ i 1)
+        (if (and (not (= (fxand (c/num dg 'used) (fxshl 1 i)) 0))
+                 (c/os-chan st (c/group-live st i)))
+          (fxor mask (fxshl 1 i)) mask))))
+  (def (dg-os-error !e) ((st (fn (sym (list any)) any !e)) (mask i64) (i i64)) -> any !e
+    (cond ((>= i 16) nil)
+          ((= (fxand mask (fxshl 1 i)) 0) (dg-os-error st mask (+ i 1)))
+          (t (let ((e (c/os-error st (c/group-live st i))))
+               (if (not (= e 0)) (map 'e e 'pg i)
+                 (dg-os-error st mask (+ i 1)))))))
+  (def (dist-graph-wait! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (rep i64)) -> any !e
+    (let* ((dg (c/graph st gid)) (osm (dg-os-mask st gid))
+           (q (c/opt st 'dg-wait-capabilities (map) nil)))
+      (if (not (p/dsh-flag q))
+        (dg-wait-sync! st gid dg osm)
+        (let* ((lw (c/launch-wait st)) (start (now-ms st))
+               (x (map 'gid gid 'rep rep 'dg dg 'osm osm
+                       'lw (if (and (get dg 'sparse-any) (<= lw 0))
+                             (c/num dg 'sparse-lw) lw)
+                       'limits (dg-limits st dg 0 nil))))
+          (if (null start) (dg-wait-lost! st x "clock failure")
+            (dg-wait-poll! st x
+              (map 'rest (reverse (get dg 'colls)) 'last nil 'cur 0
+                   'phase start 'clk -1 'pre-done nil 'span-start 0
+                   'span-mask 0 'prog (map) 'errs (map))
+              0))))))
+  (def (dg-wait-lost! !e) ((st (fn (sym (list any)) any !e)) (x any) (why str)) -> any !e
+    (c/poison! st)
+    (dg-abort-state! st (get x 'dg))
+    (c/err "ERR_SESSION_POISONED"
+         (cat why " during CUDA Graph " (str (get x 'gid)) " replay")))
+  (def (dg-limits !e) ((st (fn (sym (list any)) any !e)) (dg any) (i i64) (acc (list any))) -> (list any) !e
+    (if (>= i 16) (reverse acc)
+      (dg-limits st dg (+ i 1)
+        (cons (if (= (fxand (c/num dg 'used) (fxshl 1 i)) 0) 0
+                (p/dsh-timeout-ms (c/num (c/group-live st i) 'timeout-ms)
+                                  (c/env st "ALIEN_ML_NCCL_TIMEOUT_MS")))
+              acc))))
+  (def (dg-wait-sync! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (dg any) (osm i64)) -> any !e
+    (let ((r (c/drv st 'cu-sync (map))))
+      (if (not (c/ok? r))
+        (progn (c/poison! st)
+               (dg-os-abort! st osm nil)
+               (dg-abort-state! st dg)
+               (c/side! st 'cu-sync (map))
+               (c/err "ERR_SESSION_POISONED"
+                    (cat "cuStreamSynchronize failed after CUDA Graph "
+                         (str gid) " replay")))
+        (let ((e (dg-os-error st osm 0)))
+          (if (null e) (c/ok t)
+            (progn (dg-os-abort! st osm nil)
+                   (c/side! st 'cu-sync (map))
+                   (dg-abort-replay! st dg (get e 'pg))
+                   (c/err "ERR_DIST_TIMEOUT"
+                        (cat "CUDA Graph " (str gid)
+                             " replay: one-shot channel of pg "
+                             (str (get e 'pg)) " "
+                             (c/os-errname (get e 'e))
+                             "; communicator aborted"))))))))
+  (def (dg-abort-state! !e) ((st (fn (sym (list any)) any !e)) (dg any)) -> any !e
+    (abort-state-loop st dg 0))
+  (def (abort-state-loop !e) ((st (fn (sym (list any)) any !e)) (dg any) (i i64)) -> any !e
+    (if (>= i 16) nil
+      (progn (if (not (= (fxand (c/num dg 'used) (fxshl 1 i)) 0))
+               (c/must! st 'dist-abort-group (map 'pg i)) nil)
+             (abort-state-loop st dg (+ i 1)))))
+  (def (dg-abort-replay! !e) ((st (fn (sym (list any)) any !e)) (dg any) (stuck i64)) -> any !e
+    (let ((mask (dg-abort-set dg)))
+      (if (= mask 0)
+        (progn (c/side! st 'streams-ensure (map))
+               (c/must! st 'nccl-abort-comm (map 'pg stuck)))
+        (progn (dg-abort-mask! st mask)
+               (if (= (c/num (c/group-live st stuck) 'nccl-comm) 0) nil
+                 (c/must! st 'nccl-abort-comm (map 'pg stuck)))))))
+  (def (now-ms !e) ((st (fn (sym (list any)) any !e))) -> any !e
+    (let ((r (c/drv st 'now-ns (map))))
+      (if (c/ok? r) (/ (cdr r) 1000000) nil)))
+  (def (dg-wait-poll! !e) ((st (fn (sym (list any)) any !e)) (x any) (s any) (it i64)) -> any !e
+    (let* ((r (c/drv st 'cu-stream-query (map 'stream (c/sf st 'stream 0))))
+           (q (if (c/ok? r) (cdr r) -1)) (osm (get x 'osm))
+           (oe (and (= q 0) (not (= osm 0)) (dg-os-error st osm 0))))
+      (cond
+        ((and (= q 0) (null oe)) (c/side! st 'note-cuda-sync (map)) (c/ok t))
+        ((and (not (= q 0)) (not (= q 600)))
+         (dg-wait-lost! st x (cat "CUDA stream fault (" (str q) ")")))
+        ((or oe (= (fxand it 31) 31)) (dg-wait-step! st x s it oe))
+        (t (if (> it 4096) (c/side! st 'sleep-ns (map 'ns 20000)) nil)
+           (dg-wait-poll! st x s (+ it 1))))))
+  (def (dg-wait-step! !e) ((st (fn (sym (list any)) any !e)) (x any) (s0 any) (it i64) (oe0 any)) -> any !e
+    (let ((now (now-ms st)))
+      (if (null now) (dg-wait-lost! st x "clock failure")
+        (dg-wait-look! st x s0 it oe0 now))))
+  (def (dg-wait-look! !e) ((st (fn (sym (list any)) any !e)) (x any) (s0 any) (it i64) (oe0 any) (now any)) -> any !e
+    (let* ((osm (get x 'osm))
+           (s1 (dg-os-ticks st x
+                 (dg-advance st (c/merge s0 (map 'os-exp nil 'io nil)) now) now 0))
+           (oe (or oe0 (get s1 'io)
+                   (and (not (= osm 0)) (dg-os-error st osm 0))))
+           (s (dg-watch-clock st x s1 now (or oe (get s1 'os-exp)))))
+      (if (get s 'idle)
+        (dg-wait-poll! st x s (+ it 1))
+        (let* ((v (dg-watch-pick x s now oe))
+               (a (dg-async-step st (get v 'mask) (get s 'errs) now (get v 'expired) 0)))
+          (if (or oe (get v 'expired) (get a 'hit))
+            (dg-wait-fail! st x s
+              (c/merge v (map 'oe (if oe (get oe 'e) 0) 'async (not (null (get a 'hit)))
+                            'cpg (if (get a 'hit) (get a 'hit) (get v 'cpg)))))
+            (dg-wait-poll! st x (put s 'errs (get a 'errs)) (+ it 1)))))))
+  (def (dg-advance !e) ((st (fn (sym (list any)) any !e)) (s any) (now any)) -> any !e
+    (let ((xs (get s 'rest)))
+      (if (or (null xs) (not (mark-done st (nth 1 (car xs))))) s
+        (let* ((e (car xs)) (real (p/dsh-flag (nth 1 e))) (b (nth 2 e))
+               (next (+ (get s 'cur) 1)))
+          (dg-advance st
+            (c/merge s (map 'rest (cdr xs) 'last e 'cur next 'phase now 'clk -1
+                          'pre-done nil
+                          'span-start (if real next (get s 'span-start))
+                          'span-mask (cond (real 0)
+                                           ((= (fxand b 128) 0) (get s 'span-mask))
+                                           (t (fxor (get s 'span-mask)
+                                                    (fxshl 1 (fxand b 127)))))))
+            now)))))
+  (def (mark-done !e) ((st (fn (sym (list any)) any !e)) (event any)) -> bool !e
+    (or (not (p/dsh-flag event))
+        (let ((r (c/drv st 'cu-event-query (map 'event event))))
+          (and (c/ok? r) (= (cdr r) 0)))))
+  (def (dg-os-ticks !e) ((st (fn (sym (list any)) any !e)) (x any) (s any) (now any) (i i64)) -> any !e
+    (if (>= i 16) s
+      (let ((q (if (= (fxand (get x 'osm) (fxshl 1 i)) 0) nil
+                 (c/os-progress st (c/group-live st i)))))
+        (dg-os-ticks st x
+          (cond
+            ((null q) s)
+            ((or (null (get q 'entered)) (null (get q 'done)))
+             (if (null (get s 'io)) (put s 'io (map 'e 3 'pg i)) s))
+            (t (dg-os-tick s i (get q 'entered) (get q 'done) now
+                           (nth i (get x 'limits)))))
+          now (+ i 1)))))
+  (def dg-os-tick ((s any) (i i64) (en any) (dn any) (now any) (limit any)) -> any
+    (let* ((p (get (get s 'prog) i)) (since (and p (get p 'since)))
+           (fresh (or (null since) (not (= en (c/num p 'entered)))))
+           (late (and (> en dn) (not fresh) (> limit 0) (>= (- now since) limit))))
+      (c/merge s
+        (map 'prog (put (get s 'prog) i
+                        (map 'entered en 'done dn
+                             'since (cond ((<= en dn) nil) (fresh now) (t since))))
+             'phase (if (= dn (c/num p 'done)) (get s 'phase) now)
+             'os-exp (if (and late (null (get s 'os-exp))) i (get s 'os-exp))))))
+  (def (dg-watch-clock !e) ((st (fn (sym (list any)) any !e)) (x any) (s any) (now any) (stuck any)) -> any !e
+    (let* ((dg (get x 'dg)) (lw (get x 'lw)) (end (null (get s 'rest)))
+           (tail (and end (get dg 'sparse-tail) (> lw 0)))
+           (ready (cond (stuck nil)
+                        (tail (and (p/dsh-flag (get dg 'tail-mark))
+                                   (mark-done st (get dg 'tail-mark))))
+                        ((or end (get s 'pre-done)) nil)
+                        (t (mark-done st (car (car (get s 'rest)))))))
+           (clk (cond (stuck (get s 'clk))
+                      ((and ready (not end)) now)
+                      ((and (< (get s 'clk) 0) (> lw 0)
+                            (>= (- now (get s 'phase)) lw)) now)
+                      (t (get s 'clk)))))
+      (c/merge s (map 'idle (and (not stuck) end (or (not tail) ready))
+                    'tail (and (not stuck) tail)
+                    'pre-done (or (get s 'pre-done) (and ready (not end)))
+                    'clk clk))))
+  (def dg-watch-pick ((x any) (s any) (now any) (oe any)) -> any
+    (let* ((dg (get x 'dg)) (os-exp (get s 'os-exp)) (stuck (or oe os-exp))
+           (e (if (null (get s 'rest)) (get s 'last) (car (get s 'rest))))
+           (ci-pg (if (null e) 0 (fxand (nth 2 e) 127)))
+           (own (fxshl 1 ci-pg)) (tail (get s 'tail))
+           (mask (cond ((and tail (not (= (c/num dg 'sparse-tail-mask) 0)))
+                        (c/num dg 'sparse-tail-mask))
+                       (tail (fxshl 1 (c/num dg 'sparse-tail-pg)))
+                       ((or (get s 'pre-done) (not (get dg 'sparse-any))) own)
+                       (t (fxor own (get s 'span-mask)))))
+           (m (dg-tightest (get x 'limits) mask 0 0
+                           (if tail (c/num dg 'sparse-tail-pg) ci-pg)))
+           (cpg (cond (oe (get oe 'pg)) (os-exp os-exp) (t (cdr m))))
+           (limit (if stuck (nth cpg (get x 'limits)) (car m)))
+           (ran (and (>= (get s 'clk) 0) (> limit 0)
+                     (>= (- now (get s 'clk)) limit))))
+      (map 'cpg cpg 'ci-pg ci-pg 'limit limit
+           'mask (if stuck (fxshl 1 cpg) mask)
+           'expired (or (not (null os-exp))
+                        (and ran (or tail (and (not (null e)) (p/dsh-flag (car e)))))))))
+  (def dg-tightest ((limits (list any)) (mask i64) (i i64) (best any) (pg i64)) -> any
+    (if (null limits) (cons best pg)
+      (let ((v (car limits)))
+        (if (and (not (= (fxand mask (fxshl 1 i)) 0)) (> v 0)
+                 (or (= best 0) (< v best)))
+          (dg-tightest (cdr limits) mask (+ i 1) v i)
+          (dg-tightest (cdr limits) mask (+ i 1) best pg)))))
+  (def (dg-async-step !e) ((st (fn (sym (list any)) any !e)) (mask i64) (errs any) (now any) (expired bool)
+                            (i i64)) -> any !e
+    (cond
+      ((>= i 16) (map 'hit nil 'errs errs))
+      ((or (= (fxand mask (fxshl 1 i)) 0)
+           (= (c/num (c/group-live st i) 'nccl-comm) 0)
+           ;; A failed query is no NCCL error; the limit still applies.
+           (not (p/dsh-flag (c/opt st 'nccl-async-error (map 'pg i) nil))))
+       (dg-async-step st mask (put errs i nil) now expired (+ i 1)))
+      (t (let ((since (if (null (get errs i)) now (get errs i))))
+           (if (or expired (>= (- now since) 1000))
+             (map 'hit i 'errs errs)
+             (dg-async-step st mask (put errs i since) now expired (+ i 1)))))))
+  (def dg-where ((s any) (v any) (oe i64)) -> i64
+    (cond ((or (not (= oe 0)) (not (null (get s 'os-exp)))) 0)
+          ((get s 'tail) (if (= (get s 'span-start) 0) 1 2))
+          ((and (not (get s 'pre-done))
+                (not (= (get v 'cpg) (get v 'ci-pg)))) 3)
+          (t 4)))
+  (def dg-where-text ((k i64) (s any) (n i64)) -> str
+    (let ((ci (if (and (> n 0) (>= (get s 'cur) n)) (- n 1) (get s 'cur))))
+      (cond ((= k 0) "a one-shot collective or the final barrier")
+            ((= k 1) (cat "an unmarked tail collective (of " (str n) ")"))
+            ((= k 2) (cat "an unmarked collective after "
+                          (str (- (get s 'span-start) 1)) "/" (str n)))
+            ((= k 3) (cat "an unmarked collective before " (str ci) "/" (str n)))
+            (t (cat "collective " (str ci) "/" (str n))))))
+  (def (dg-wait-fail! !e) ((st (fn (sym (list any)) any !e)) (x any) (s any) (v any)) -> any !e
+    (let* ((dg (get x 'dg)) (gid (get x 'gid)) (osm (get x 'osm)) (cpg (get v 'cpg))
+           (drain (dg-os-abort! st osm
+                                (> (c/num (get (c/sstate st) 'os-gcolls) gid) 0)))
+           (oe (if (not (= (get v 'oe) 0)) (get v 'oe)
+                 (c/num (dg-os-error st osm 0) 'e)))
+           (all (dg-abort-set dg))
+           (multi (not (= (fxand all (- -1 (fxshl 1 cpg))) 0)))
+           (async (and (not (c/env= st "ALIEN_ML_DIST_GRAPH_DRAIN_ASYNC" "0"))
+                       (c/ok? (c/drv st 'dg-abort-async
+                                 (map 'mask (if multi all (fxshl 1 cpg)) 'gid gid)))))
+           (dw (if async
+                 (c/drain-wait! st 0)
+                 (progn (dg-abort-replay! st dg cpg)
+                        (if (c/yes? (c/drv st 'dg-drain-stream (map 'bound-ms 10000)))
+                          nil (c/poison! st))
+                        0)))
+           (poisoned (or (c/sf st 'poisoned nil) (< dw 0)))
+           (why (cond ((= oe 2) 0) ((get v 'async) 1) (t 2))))
+      (c/err (cond (poisoned "ERR_SESSION_POISONED")
+                 ((and (get v 'async) (= oe 0)) "ERR_DIST_NCCL")
+                 (t "ERR_DIST_TIMEOUT"))
+           (cat "CUDA Graph " (str gid) " replay " (str (get x 'rep)) ": "
+                (dg-where-text (dg-where s v oe) s (c/num dg 'n))
+                " on pg " (str cpg) " "
+                (nth why (list "hit the one-shot device deadline"
+                               "hit an NCCL async error"
+                               "timed out (peer never matched)"))
+                " after "
+                (str (cond ((= why 0) (/ (c/os-tmo st (c/group-live st cpg)) 1000000))
+                           ((= why 1) (nth cpg (get x 'limits)))
+                           (t (get v 'limit))))
+                " ms"
+                (if (= osm 0) ""
+                  (cat " (one-shot channel: "
+                       (if (= oe 0) "host abort raised" (c/os-errname oe))
+                       "; one-shot drain "
+                       (if (>= drain 0) (cat (str drain) " us") "> 50 ms")
+                       ")"))
+                "; " (if multi "every captured group" "communicator")
+                " aborted"
+                (cond (poisoned " (stream did not drain: session poisoned)")
+                      ((not async) "")
+                      ((> dw 0) "")
+                      (t "; draining in the background (later RPCs wait or get ERR_DIST_DRAINING)"))))))
+  (def (dg-can-batch !e) ((st (fn (sym (list any)) any !e)) (gid i64) (repeat i64)) -> bool !e
+    (let ((dg (c/graph st gid)) (n (c/num (get (c/sstate st) 'os-gcolls) gid)))
+      (and (> repeat 1) (> n 0) (= n (c/num dg 'n))
+           (not (get dg 'has-marks)) (not (get dg 'sparse-any))
+           (not (get dg 'sparse-tail)) (not (get dg 'fin-commit))
+           (not (c/os-marks-env st))
+           (not (c/env= st "ALIEN_ML_DIST_ONESHOT_BATCH_WAIT" "0"))
+           (not (= (dg-os-mask st gid) 0))
+           (= (fxand (c/num dg 'used) (- -1 (fxshl 1 (c/num dg 'pg)))) 0))))
+  (def (dist-graph-run! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (repeat i64) (profile bool)
+                             (local any)) -> any !e
+    (let ((g (dg-group st gid)))
+      (if (not (c/ok? g)) g
+        (dg-run-body! st gid (if (< repeat 1) 1 repeat) profile local (cdr g)))))
+  (def (dg-run-body! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (repeat i64) (profile bool)
+                           (local any) (g any)) -> any !e
+    (let* ((dg (c/graph st gid))
+           (lc (cond
+                 ((and local (not (c/ok? local))) local)
+                 ((> repeat 4096)
+                  (c/err "ERR_INVALID_ARG"
+                       (cat "CUDA Graph " (str gid)
+                            " has collectives: repeat " (str repeat)
+                            " > 4096")))
+                 (t (let ((u (dg-used-live st gid)))
+                      (cond
+                        ((not (c/ok? u)) u)
+                        ((and (not (= (fxand (c/num dg 'used)
+                                             (- -1 (fxshl 1 (c/num dg 'pg))))
+                                      0))
+                              (not (c/ok? (c/drv st 'streams-ensure (map)))))
+                         (c/err "ERR_UNSUPPORTED"
+                              (cat "CUDA Graph " (str gid)
+                                   " captured several groups but no streams state could be created for bounded concurrent aborts")))
+                        ((c/fault-take st 'graph-reject (get g 'rank))
+                         (c/err "ERR_DIST_FAULT_INJECTED"
+                              (cat "injected local rejection of CUDA Graph "
+                                   (str gid)
+                                   " replay (DIST_FAULT graph_reject)")))
+                        (t (c/drv st 'optim-cgraph-check
+                                (map 'gid gid 'repeat repeat
+                                     'commit nil))))))))
+           (good (c/ok? lc))
+           (r (dg-preflight! st g 20 (c/num dg 'hash) repeat (c/num dg 'n)
+                             good)))
+      (cond
+        ((not good) lc)
+        ((not (c/ok? r))
+         (c/err (c/rterr-code (cdr r))
+              (cat "CUDA Graph " (str gid) " replay header ("
+                   (str (c/num dg 'n)) " collectives, verified on pg "
+                   (str (c/num dg 'pg)) "): " (c/rterr-msg (cdr r)))))
+        (t (c/side! st 'streams-ensure (map))
+           (let ((n (seq-next! st gid (c/num dg 'pg))))
+             (if (c/ok? n) (dg-launch! st gid g repeat profile 0)
+               ;; Peers launch now and would wait for this rank.
+               (progn (dg-abort-replay! st dg (dg-first dg)) n)))))))
+  (def dg-first ((dg any)) -> i64
+    (if (= (c/num dg 'n) 0) (c/num dg 'pg) (c/num dg 'first-pg)))
+  (def (dg-launch! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (g any) (repeat i64) (profile bool)
+                         (it i64)) -> any !e
+    (let* ((dg (c/graph st gid)) (first (dg-first dg)))
+      (cond
+        ((and (= it 0) (c/fault-take st 'graph-skip (get g 'rank)))
+         (dg-abort-replay! st dg first)
+         (c/err "ERR_DIST_FAULT_INJECTED"
+              (cat "injected: CUDA Graph " (str gid)
+                   " launch skipped after the verified replay header (DIST_FAULT graph_skip)")))
+        ((>= it repeat) (dg-run-commit! st gid g repeat profile))
+        (t (let* ((batch (dg-can-batch st gid repeat))
+                  (end (if batch
+                         (if (< (+ it 32) repeat) (+ it 32) repeat)
+                         (+ it 1)))
+                  (r (dg-launch-chunk! st gid dg first it it end batch)))
+             (if (not (c/ok? r)) r
+               (let ((w (dist-graph-wait! st gid it)))
+                 (if (c/ok? w)
+                   (dg-launch! st gid g repeat profile end) w))))))))
+  (def (dg-launch-chunk! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (dg any) (first i64)
+                               (start i64) (j i64) (end i64) (batch bool)) -> any !e
+    (if (>= j end)
+      (c/ok t)
+      (let ((r (c/drv st 'cu-graph-launch
+                    (map 'gid gid 'stream (c/sf st 'stream 0)))))
+        (if (not (c/ok? r))
+          (dg-launch-lost! st gid dg first (and batch (> j start))
+                           "cuGraphLaunch" (cdr r))
+          (let ((n (c/drv st 'optim-cgraph-check
+                        (map 'gid gid 'repeat 1 'commit t))))
+            (if (c/ok? n)
+              (dg-launch-chunk! st gid dg first start (+ j 1) end batch)
+              ;; The launch is already running, so raise the one-shot abort
+              ;; before syncing instead of waiting out its time limit.
+              (dg-launch-lost! st gid dg first t
+                               "optimizer step count" (cdr n))))))))
+  (def (dg-launch-lost! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (dg any) (first i64)
+                              (running bool) (what str) (e any)) -> any !e
+    (if running (dg-os-abort! st (dg-os-mask st gid) t) nil)
+    (dg-abort-replay! st dg first)
+    (if (or (c/sf st 'poisoned nil) (c/ok? (c/drv st 'cu-sync (map))))
+      nil (c/poison! st))
+    (c/err (if (c/sf st 'poisoned nil) "ERR_SESSION_POISONED" "ERR_CUDA")
+         (cat what " failed (" (c/rterr-msg e)
+              ") after the verified replay header; communicator aborted")))
+  (def (dg-run-commit! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (g any) (repeat i64)
+                             (profile bool)) -> any !e
+    (let* ((dg (c/graph st gid))
+           (multi (not (= (fxand (c/num dg 'used)
+                                 (- -1 (fxshl 1 (c/num dg 'pg)))) 0))))
+      (if (or multi (get dg 'fin-commit))
+        (let ((r (dg-preflight! st g 22 (c/num dg 'hash) repeat
+                                (c/num dg 'n) t)))
+          (if (not (c/ok? r))
+            (progn (dg-abort-mask! st (dg-abort-set dg))
+                   (c/err (if (c/sf st 'poisoned nil) "ERR_SESSION_POISONED"
+                          (c/rterr-code (cdr r)))
+                        (cat "CUDA Graph " (str gid)
+                             " replay commit on pg " (str (c/num dg 'pg))
+                             " failed (peer replay failed; "
+                             (if multi "every captured group and pg" "pg")
+                             " aborted): " (c/rterr-msg (cdr r)))))
+            (let ((n (seq-next! st gid (c/num dg 'pg))))
+              (if (c/ok? n) (dg-run-count! st gid repeat profile) n))))
+        (dg-run-count! st gid repeat profile))))
+  (def (dg-run-count! !e) ((st (fn (sym (list any)) any !e)) (gid i64) (repeat i64) (profile bool))
+    -> any !e
+    (if profile
+      (c/side! st 'cgraph-profile-finish (map 'gid gid 'repeat repeat)) nil)
+    (let ((d (get (c/sstate st) 'dg)) (dg (c/graph st gid)))
+      (c/sub-put! st 'dg
+        (c/merge d (map 'n-replays (+ (c/num d 'n-replays) repeat)
+                      'n-replay-colls (+ (c/num d 'n-replay-colls)
+                                         (* repeat (c/num dg 'n)))))))
+    (c/ok t))
+)
