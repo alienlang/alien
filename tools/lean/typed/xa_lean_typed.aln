@@ -2162,21 +2162,33 @@
                    nil)))))))
       (t nil))))
 
+;; Re-enter the originating translator so contract bindings and runtime taint rules stay distinct.
+(def- xal-lower-subterm (expr vt tsigs tenv expected-k contract-p)
+  (if contract-p
+    (xal-contract-term expr vt tsigs tenv expected-k)
+    (xal-typed-expr expr vt tsigs tenv nil expected-k)))
+
+;; Convert a float argument in its original translation context.
+(def- xal-lower-vector-float (expr vt tsigs tenv contract-p)
+  (if contract-p
+    (xal-contract-as-float expr vt tsigs tenv)
+    (xal-typed-as-float expr vt tsigs tenv)))
+
 ;; Check i64-vector operations against index, length, and element facts.
-(def- xal-typed-expr-i64-vectors (hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap)
+(def- xal-lower-i64-vectors (hd args len vt tsigs tenv contract-p prop-ctx expected-k vmap sop smap dmap)
   (cond
     ((xal-t21c-vecx-op-p hd)
-     (xal-t21c-typed-expr hd args len vt tsigs tenv nil))
+     (xal-t21c-typed-expr hd args len vt tsigs tenv contract-p))
     ((and (eq hd 'i64-vec-len) (fx= len 1))
-     (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'i64vec)))
+     (let ((r (xal-lower-subterm (car args) vt tsigs tenv 'i64vec contract-p)))
        (if (and (not (null r)) (xaln-tag-p r 'i64vec))
          (cons 'int (cat "(aI64VecLenTyped " (cdr r) ")"))
          nil)))
     ((and (eq hd 'i64-vec-make) (fx= len 2))
      (if (not (xal-i64vec-safe-p 'i64-vec-make args vt))
        nil
-       (let ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'int))
-             (r1 (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'int)))
+       (let ((r0 (xal-lower-subterm (nth 0 args) vt tsigs tenv 'int contract-p))
+             (r1 (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int contract-p)))
          (if (and (not (null r0))
                (not (null r1))
                (xaln-tag-p r0 'int)
@@ -2186,8 +2198,8 @@
     ((and (eq hd 'i64-vec-ref) (fx= len 2))
      (if (not (xal-i64vec-safe-p 'i64-vec-ref args vt))
        nil
-       (let ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'i64vec))
-             (r1 (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'int)))
+       (let ((r0 (xal-lower-subterm (nth 0 args) vt tsigs tenv 'i64vec contract-p))
+             (r1 (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int contract-p)))
          (if (and (not (null r0))
                (not (null r1))
                (xaln-tag-p r0 'i64vec)
@@ -2197,9 +2209,9 @@
     ((and (eq hd 'i64-vec-set) (fx= len 3))
      (if (not (xal-i64vec-safe-p 'i64-vec-set args vt))
        nil
-       (let ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'i64vec))
-             (r1 (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'int))
-             (r2 (xal-typed-expr (nth 2 args) vt tsigs tenv nil 'int)))
+       (let ((r0 (xal-lower-subterm (nth 0 args) vt tsigs tenv 'i64vec contract-p))
+             (r1 (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int contract-p))
+             (r2 (xal-lower-subterm (nth 2 args) vt tsigs tenv 'int contract-p)))
          (if (and (not (null r0))
                (not (null r1))
                (not (null r2))
@@ -2209,25 +2221,25 @@
            (cons 'i64vec (cat "(aI64VecSetTyped " (cdr r0) " " (cdr r1) " " (cdr r2) ")"))
            nil))))
     ((and (eq hd 'i64-vec-sum) (fx= len 1))
-     (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'i64vec)))
+     (let ((r (xal-lower-subterm (car args) vt tsigs tenv 'i64vec contract-p)))
        (if (and (not (null r)) (xaln-tag-p r 'i64vec))
          (cons 'int (cat "(aSumInts " (cdr r) ")"))
          nil)))
-    (t (xal-typed-expr-f32-vectors hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap))))
+    (t (xal-lower-f32-vectors hd args len vt tsigs tenv contract-p prop-ctx expected-k vmap sop smap dmap))))
 
 ;; Lower f32-vector construction and lane operations after typed bounds checks.
-(def- xal-typed-expr-f32-vectors (hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap)
+(def- xal-lower-f32-vectors (hd args len vt tsigs tenv contract-p prop-ctx expected-k vmap sop smap dmap)
   (cond
     ((and (eq hd 'f32-vec-len) (fx= len 1))
-     (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'f32vec)))
+     (let ((r (xal-lower-subterm (car args) vt tsigs tenv 'f32vec contract-p)))
        (if (and (not (null r)) (xaln-tag-p r 'f32vec))
          (cons 'int (cat "(aF32VecLenTyped " (cdr r) ")"))
          nil)))
     ((and (eq hd 'f32-vec-make) (fx= len 2))
      (if (not (xal-vec-safe-p 'f32-vec-make args vt))
        nil
-       (let* ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'int))
-              (s1 (xal-typed-as-float (nth 1 args) vt tsigs tenv)))
+       (let* ((r0 (xal-lower-subterm (nth 0 args) vt tsigs tenv 'int contract-p))
+              (s1 (xal-lower-vector-float (nth 1 args) vt tsigs tenv contract-p)))
          (if (and (not (null r0)) (xaln-tag-p r0 'int) (not (null s1)))
            (cons 'f32vec (cat "(aF32VecMakeTyped " (cdr r0) " " s1 ")"))
            nil))))
@@ -2235,14 +2247,16 @@
      (if (not (xal-vec-safe-p 'f32-vec-from-list args vt))
        nil
        (xal-let-ok-nil ((lr (xal-literal-list-elems (car args)))
-                        (fr (xal-typed-float-list lr vt tsigs tenv nil)))
+                        (fr (if contract-p
+                              (xal-contract-float-list lr vt tsigs tenv nil)
+                              (xal-typed-float-list lr vt tsigs tenv nil))))
          (cons 'f32vec (cat "[" (xal-join fr ", ") "]")))))
     ((and (eq hd 'f32-vec-ref) (fx= len 2))
      (if (not (xal-vec-safe-p 'f32-vec-ref args vt))
        nil
        (xaln-emit-binop
-         (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'f32vec)
-         (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'int)
+         (xal-lower-subterm (nth 0 args) vt tsigs tenv 'f32vec contract-p)
+         (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int contract-p)
          'f32vec
          'int
          'float
@@ -2250,9 +2264,9 @@
     ((and (eq hd 'f32-vec-set) (fx= len 3))
      (if (not (xal-vec-safe-p 'f32-vec-set args vt))
        nil
-       (let* ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'f32vec))
-              (r1 (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'int))
-              (s2 (xal-typed-as-float (nth 2 args) vt tsigs tenv)))
+       (let* ((r0 (xal-lower-subterm (nth 0 args) vt tsigs tenv 'f32vec contract-p))
+              (r1 (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int contract-p))
+              (s2 (xal-lower-vector-float (nth 2 args) vt tsigs tenv contract-p)))
          (if (and (not (null r0))
                (not (null r1))
                (not (null s2))
@@ -2264,8 +2278,8 @@
      (if (not (xal-vec-safe-p 'f32-vec-add args vt))
        nil
        (xaln-emit-binop
-         (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'f32vec)
-         (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'f32vec)
+         (xal-lower-subterm (nth 0 args) vt tsigs tenv 'f32vec contract-p)
+         (xal-lower-subterm (nth 1 args) vt tsigs tenv 'f32vec contract-p)
          'f32vec
          'f32vec
          'f32vec
@@ -2273,8 +2287,8 @@
     ((and (eq hd 'f32-vec-scale) (fx= len 2))
      (if (not (xal-vec-safe-p 'f32-vec-scale args vt))
        nil
-       (let* ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'f32vec))
-              (s1 (xal-typed-as-float (nth 1 args) vt tsigs tenv)))
+       (let* ((r0 (xal-lower-subterm (nth 0 args) vt tsigs tenv 'f32vec contract-p))
+              (s1 (xal-lower-vector-float (nth 1 args) vt tsigs tenv contract-p)))
          (if (and (not (null r0)) (xaln-tag-p r0 'f32vec) (not (null s1)))
            (cons 'f32vec (cat "(aF32VecScaleTyped " (cdr r0) " " s1 ")"))
            nil))))
@@ -2282,24 +2296,24 @@
      (if (not (xal-vec-safe-p 'f32-vec-dot args vt))
        nil
        (xaln-emit-binop
-         (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'f32vec)
-         (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'f32vec)
+         (xal-lower-subterm (nth 0 args) vt tsigs tenv 'f32vec contract-p)
+         (xal-lower-subterm (nth 1 args) vt tsigs tenv 'f32vec contract-p)
          'f32vec
          'f32vec
          'float
          "(aF32VecDotTyped ")))
     ((and (eq hd 'f32-vec-sum) (fx= len 1))
-     (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'f32vec)))
+     (let ((r (xal-lower-subterm (car args) vt tsigs tenv 'f32vec contract-p)))
        (if (and (not (null r)) (xaln-tag-p r 'f32vec))
          (cons 'float (cat "(aF32VecSumTyped " (cdr r) ")"))
          nil)))
-    (t (xal-typed-expr-i32-vectors hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap))))
+    (t (xal-lower-i32-vectors hd args len vt tsigs tenv contract-p prop-ctx expected-k vmap sop smap dmap))))
 
 ;; Lower signed narrow-vector operations in the unboxed model.
-(def- xal-typed-expr-i32-vectors (hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap)
+(def- xal-lower-i32-vectors (hd args len vt tsigs tenv contract-p prop-ctx expected-k vmap sop smap dmap)
   (cond
     ((and (eq hd 'i32-vec-len) (fx= len 1))
-     (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'i32vec)))
+     (let ((r (xal-lower-subterm (car args) vt tsigs tenv 'i32vec contract-p)))
        (if (and (not (null r)) (xaln-tag-p r 'i32vec))
          (cons 'int (cat "(aI32VecLenTyped " (cdr r) ")"))
          nil)))
@@ -2307,8 +2321,8 @@
      (if (not (xal-vec-safe-p 'i32-vec-make args vt))
        nil
        (xaln-emit-binop
-         (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'int)
-         (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'int)
+         (xal-lower-subterm (nth 0 args) vt tsigs tenv 'int contract-p)
+         (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int contract-p)
          'int
          'int
          'i32vec
@@ -2317,14 +2331,16 @@
      (if (not (xal-vec-safe-p 'i32-vec-from-list args vt))
        nil
        (xal-let-ok-nil ((lr (xal-literal-list-elems (car args)))
-                        (ir (xal-typed-int-list lr vt tsigs tenv "aI32Wrap" nil)))
+                        (ir (if contract-p
+                              (xal-contract-int-list lr vt tsigs tenv "aI32Wrap" nil)
+                              (xal-typed-int-list lr vt tsigs tenv "aI32Wrap" nil))))
          (cons 'i32vec (cat "[" (xal-join ir ", ") "]")))))
     ((and (eq hd 'i32-vec-ref) (fx= len 2))
      (if (not (xal-vec-safe-p 'i32-vec-ref args vt))
        nil
        (xaln-emit-binop
-         (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'i32vec)
-         (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'int)
+         (xal-lower-subterm (nth 0 args) vt tsigs tenv 'i32vec contract-p)
+         (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int contract-p)
          'i32vec
          'int
          'int
@@ -2332,9 +2348,9 @@
     ((and (eq hd 'i32-vec-set) (fx= len 3))
      (if (not (xal-vec-safe-p 'i32-vec-set args vt))
        nil
-       (let* ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'i32vec))
-              (r1 (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'int))
-              (r2 (xal-typed-expr (nth 2 args) vt tsigs tenv nil 'int)))
+       (let* ((r0 (xal-lower-subterm (nth 0 args) vt tsigs tenv 'i32vec contract-p))
+              (r1 (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int contract-p))
+              (r2 (xal-lower-subterm (nth 2 args) vt tsigs tenv 'int contract-p)))
          (if (and (not (null r0))
                (not (null r1))
                (not (null r2))
@@ -2347,8 +2363,8 @@
      (if (not (xal-vec-safe-p 'i32-vec-add args vt))
        nil
        (xaln-emit-binop
-         (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'i32vec)
-         (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'i32vec)
+         (xal-lower-subterm (nth 0 args) vt tsigs tenv 'i32vec contract-p)
+         (xal-lower-subterm (nth 1 args) vt tsigs tenv 'i32vec contract-p)
          'i32vec
          'i32vec
          'i32vec
@@ -2357,24 +2373,24 @@
      (if (not (xal-vec-safe-p 'i32-vec-dot args vt))
        nil
        (xaln-emit-binop
-         (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'i32vec)
-         (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'i32vec)
+         (xal-lower-subterm (nth 0 args) vt tsigs tenv 'i32vec contract-p)
+         (xal-lower-subterm (nth 1 args) vt tsigs tenv 'i32vec contract-p)
          'i32vec
          'i32vec
          'int
          "(aI32VecDotTyped ")))
     ((and (eq hd 'i32-vec-sum) (fx= len 1))
-     (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'i32vec)))
+     (let ((r (xal-lower-subterm (car args) vt tsigs tenv 'i32vec contract-p)))
        (if (and (not (null r)) (xaln-tag-p r 'i32vec))
          (cons 'int (cat "(aSumInts ((" (cdr r) ").map aI32Wrap))"))
          nil)))
-    (t (xal-typed-expr-u8-vectors hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap))))
+    (t (xal-lower-u8-vectors hd args len vt tsigs tenv contract-p prop-ctx expected-k vmap sop smap dmap))))
 
 ;; Check byte-vector operations and the bounded start index of a search.
-(def- xal-typed-expr-u8-vectors (hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap)
+(def- xal-lower-u8-vectors (hd args len vt tsigs tenv contract-p prop-ctx expected-k vmap sop smap dmap)
   (cond
     ((and (eq hd 'u8-vec-len) (fx= len 1))
-     (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'u8vec)))
+     (let ((r (xal-lower-subterm (car args) vt tsigs tenv 'u8vec contract-p)))
        (if (and (not (null r)) (xaln-tag-p r 'u8vec))
          (cons 'int (cat "(aU8VecLenTyped " (cdr r) ")"))
          nil)))
@@ -2382,8 +2398,8 @@
      (if (not (xal-vec-safe-p 'u8-vec-make args vt))
        nil
        (xaln-emit-binop
-         (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'int)
-         (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'int)
+         (xal-lower-subterm (nth 0 args) vt tsigs tenv 'int contract-p)
+         (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int contract-p)
          'int
          'int
          'u8vec
@@ -2392,14 +2408,16 @@
      (if (not (xal-vec-safe-p 'u8-vec-from-list args vt))
        nil
        (xal-let-ok-nil ((lr (xal-literal-list-elems (car args)))
-                        (ir (xal-typed-int-list lr vt tsigs tenv "aU8Wrap" nil)))
+                        (ir (if contract-p
+                              (xal-contract-int-list lr vt tsigs tenv "aU8Wrap" nil)
+                              (xal-typed-int-list lr vt tsigs tenv "aU8Wrap" nil))))
          (cons 'u8vec (cat "[" (xal-join ir ", ") "]")))))
     ((and (eq hd 'u8-vec-ref) (fx= len 2))
      (if (not (xal-vec-safe-p 'u8-vec-ref args vt))
        nil
        (xaln-emit-binop
-         (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'u8vec)
-         (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'int)
+         (xal-lower-subterm (nth 0 args) vt tsigs tenv 'u8vec contract-p)
+         (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int contract-p)
          'u8vec
          'int
          'int
@@ -2407,9 +2425,9 @@
     ((and (eq hd 'u8-vec-set) (fx= len 3))
      (if (not (xal-vec-safe-p 'u8-vec-set args vt))
        nil
-       (let* ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'u8vec))
-              (r1 (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'int))
-              (r2 (xal-typed-expr (nth 2 args) vt tsigs tenv nil 'int)))
+       (let* ((r0 (xal-lower-subterm (nth 0 args) vt tsigs tenv 'u8vec contract-p))
+              (r1 (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int contract-p))
+              (r2 (xal-lower-subterm (nth 2 args) vt tsigs tenv 'int contract-p)))
          (if (and (not (null r0))
                (not (null r1))
                (not (null r2))
@@ -2421,9 +2439,9 @@
     ((and (eq hd 'u8-vec-find) (fx= len 3))
      (if (not (xal-vec-safe-p 'u8-vec-find args vt))
        nil
-       (let* ((r0 (xal-typed-expr (nth 0 args) vt tsigs tenv nil 'u8vec))
-              (r1 (xal-typed-expr (nth 1 args) vt tsigs tenv nil 'int))
-              (r2 (xal-typed-expr (nth 2 args) vt tsigs tenv nil 'int)))
+       (let* ((r0 (xal-lower-subterm (nth 0 args) vt tsigs tenv 'u8vec contract-p))
+              (r1 (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int contract-p))
+              (r2 (xal-lower-subterm (nth 2 args) vt tsigs tenv 'int contract-p)))
          (if (and (not (null r0))
                (not (null r1))
                (not (null r2))
@@ -2433,11 +2451,13 @@
            (cons 'int (cat "(aU8VecFindTyped " (cdr r0) " " (cdr r1) " " (cdr r2) ")"))
            nil))))
     ((and (eq hd 'u8-vec-sum) (fx= len 1))
-     (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'u8vec)))
+     (let ((r (xal-lower-subterm (car args) vt tsigs tenv 'u8vec contract-p)))
        (if (and (not (null r)) (xaln-tag-p r 'u8vec))
          (cons 'int (cat "(aSumInts ((" (cdr r) ").map aU8Wrap))"))
          nil)))
-    (t (xal-typed-expr-control hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap))))
+    (t (if contract-p
+         (xal-contract-term-control hd args len vt tsigs tenv expected-k vmap sop smap dmap)
+         (xal-typed-expr-control hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap)))))
 
 ;; Translate length tests and control flow with typed facts and proposition context.
 (def- xal-typed-expr-control (hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap)
@@ -2730,4 +2750,4 @@
               (if (xal-boolish-p r)
                 (cons 'bool (cat "(!" (cdr r) ")"))
                 nil))))
-         (t (xal-typed-expr-i64-vectors hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap)))))))
+         (t (xal-lower-i64-vectors hd args len vt tsigs tenv nil prop-ctx expected-k vmap sop smap dmap)))))))
