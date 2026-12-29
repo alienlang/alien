@@ -1,0 +1,126 @@
+(import hex_checked :as hex)
+(import parity_buffers :as b)
+(import str :as s)
+
+;; Exercise a nonzero source slice, both metadata and scalar checks, and the byte writer.
+(def- decode-span ((name str) (text str) (start i64) (end i64) (flags i64)
+                   (cap i64) (wp i64) (slots i64)) -> any !io
+  (let* ((src (b/bytes (cat "#?!" text "f7")))
+         (meta (hex/hex-validate-into src start end flags (i64-vec-make slots 67)))
+         (dst (hex/hex-decode-into (u8-vec-make cap 181) wp src start end flags)))
+    (print (cat name "=" (b/meta-image meta) ":" (str (hex/hex-meta-rc meta))
+             ":" (str (hex/hex-validate src start end flags)) ":" (b/flag (hex/hex-valid? src start end flags))
+             ":" (str (hex/hex-decoded-size src start end flags))
+             ":" (str (hex/hex-decode-check cap wp src start end flags)) ":" (b/byte-image dst)))))
+
+;; Keep two source canaries outside the end and two or more destination canaries behind each write.
+(def- decode ((name str) (text str) (flags i64) (cap i64)) -> any !io
+  (decode-span name text (len "#?!") (fx+ (len "#?!") (len text)) flags cap 5 12))
+
+;; Probe the bytes just inside and outside each ASCII digit interval.
+(def- ascii-edges ((codes (list i64))) -> any !io
+  (if (null codes) nil
+    (let ((c (car codes)))
+      (decode (cat "digit-" (str c)) (cat (bytes-byte c) "7") 0 12)
+      (ascii-edges (cdr codes)))))
+
+;; Hold the input fixed while varying flags through both ends of the supported range.
+(def- flag-edges ((flags i64)) -> any !io
+  (if (fx> flags 32) nil
+    (progn
+      (decode (cat "flags-" (str flags)) "07" flags 12)
+      (flag-edges (fx+ flags 1)))))
+
+;; Build colon-separated mixed-case input without copying long literals into the source.
+(def- separated ((n i64)) -> str
+  (cat "aB" (s/repeat ":aB" (fx- n 1))))
+
+;; Distinguish spelling, prefix, separators and whitespace at the state transitions.
+(def- decode-rows () -> any !io
+  (progn
+    (ascii-edges (list 0 47 48 49 56 57 58 64 65 66 69 70 71 96 97 98 101 102 103 127 128 255))
+    (flag-edges -1)
+    (decode "empty" "" 0 12)
+    (decode "lower-end" "8f" 1 12)
+    (decode "lower-reject" "8F" 1 12)
+    (decode "upper-end" "8A" 2 12)
+    (decode "upper-reject" "8a" 2 12)
+    (decode "odd-end" "f" 0 12)
+    (decode "even-end" "f2" 0 12)
+    (decode "prefix-on" "0x7e" 4 12)
+    (decode "prefix-off" "0x7e" 0 12)
+    (decode "prefix-lower" "0x7e" 5 12)
+    (decode "prefix-upper-x" "0X7e" 5 12)
+    (decode "prefix-empty" "0x" 4 12)
+    (decode "prefix-colon" "0x1A:fe:b7" 12 12)
+    (decode "colon-on" "a6:B0:c7" 8 12)
+    (decode "colon-off" "a6:B0:c7" 0 12)
+    (decode "colon-leading" ":a6" 8 12)
+    (decode "colon-trailing" "a6:" 8 12)
+    (decode "colon-double" "a6::B0" 8 12)
+    (decode "colon-inside-byte" "a:6" 8 12)
+    (decode "colon-missing" "a6:B0c7" 8 12)
+    (decode "colon-after-plain" "a6B0:c7" 8 12)
+    (decode "ows-on" "\ta6\r\nB0 " 16 12)
+    (decode "ows-off" "\ta6\r\nB0 " 0 12)
+    (decode "ows-inside-byte" "a 6" 16 12)
+    (decode "mac-before" (separated 5) 8 40)
+    (decode "mac" (separated 6) 8 40)
+    (decode "mac-after" (separated 7) 8 40)
+    (decode "eui" (separated 8) 8 40)
+    (decode "sha1" (separated 20) 8 40)
+    (decode "sha256" (separated 32) 8 40)
+    (decode "long-plain" (s/repeat "7B" 513) 0 520)))
+
+;; Make the boundary of the check API observable without sacrificing writer sentinels.
+(def- decode-arguments () -> any !io
+  (let* ((text "A8b701Ef") (src (b/bytes (cat "#?!" text "f7")))
+         (start (len "#?!")) (end (fx+ start (len text))) (wp 5)
+         (need (fx/ (len text) 2)) (fit (fx+ wp need)))
+    (print (cat "decode-capacity="
+             (str (hex/hex-decode-check (fx- fit 1) wp src start end 0)) ":"
+             (str (hex/hex-decode-check fit wp src start end 0)) ":"
+             (str (hex/hex-decode-check (fx+ fit 1) wp src start end 0))))
+    (decode "decode-roomy" text 0 (fx+ fit 2))
+    (decode "decode-short" text 0 (fx- fit 1))
+    (decode-span "start-negative" text -1 end 0 12 wp 12)
+    (decode-span "end-overflow" text start (fx+ (u8-vec-len src) 1) 0 12 wp 12)
+    (decode-span "empty-span" text start start 0 12 wp 12)
+    (decode-span "backward-span" text start (fx- start 1) 0 12 wp 12)
+    (decode-span "meta-exact" text start end 0 12 wp 10)
+    (decode-span "meta-short" text start end 0 12 wp 9)
+    (decode-span "write-negative" text start end 0 12 -1 12)))
+
+;; Exercise an independent binary input slice and show the entire destination.
+(def- encode ((name str) (data str) (flags i64) (cap i64) (wp i64)) -> any !io
+  (let* ((src (b/bytes (cat "xx?" data "8!"))) (start (len "xx?")) (end (fx+ start (len data)))
+         (check (hex/hex-encode-check cap wp src start end flags))
+         (dst (hex/hex-encode-into (u8-vec-make cap 181) wp src start end flags)))
+    (print (cat name "=" (str (hex/hex-encoded-size (len data) flags))
+             ":" (str check) ":" (b/byte-image dst)))))
+
+;; Observe adjacent encoding size limits without allocating the corresponding buffers.
+(def- size-edge ((name str) (limit i64) (flags i64)) -> any !io
+  (print (cat name "=" (str (hex/hex-encoded-size (fx- limit 1) flags)) ":"
+           (str (hex/hex-encoded-size limit flags)) ":" (str (hex/hex-encoded-size (fx+ limit 1) flags)))))
+
+;; Compare canonical case, prefix and separator choices and transactional refusals.
+(def- encode-rows () -> any !io
+  (let ((data (cat (bytes-byte 0) (bytes-byte 175) (bytes-byte 255) (bytes-byte 19))))
+    (encode "encode-plain" data 0 17 5)
+    (encode "encode-upper" data 2 17 5)
+    (encode "encode-colon" data 10 20 5)
+    (encode "encode-prefixed" data 14 20 5)
+    (encode "encode-space-flag" data 16 20 5)
+    (encode "encode-short" data 14 17 5)
+    (encode "encode-empty" "" 0 12 5)
+    (encode "encode-empty-prefix" "" 4 12 5)
+    (encode "encode-offset-negative" data 14 20 -1)
+    (size-edge "encode-size-plain" 576460752303423487 0)
+    (size-edge "encode-size-prefix" 576460752303423486 4)
+    (size-edge "encode-size-colon" 384307168202282325 8)
+    (size-edge "encode-size-combined" 384307168202282324 12)))
+
+;; Emit an explicit marker after the last result.
+(def xa-cli-main () -> i64 !io
+  (progn (decode-rows) (decode-arguments) (encode-rows) (print "complete") 0))

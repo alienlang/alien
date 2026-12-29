@@ -1,0 +1,140 @@
+(import content_range_checked :as cr)
+(import parity_buffers :as b)
+(import str :as s)
+
+;; Observe raw slots, guarded accessors, the predicate and the canonical writer.
+(def- parse-span ((name str) (text str) (start int) (end int) (budget int) (flags int) (slots i64)) -> any !io
+  (let* ((src (b/bytes (cat "x?!" text "73"))) (cap 80) (wp 7)
+         (meta (cr/crange-validate-into src start end budget flags (i64-vec-make slots 73)))
+         (dst (cr/crange-emit-canonical-into (u8-vec-make cap 197) wp meta)))
+    (print (cat name "=" (b/meta-image meta) ":" (str (cr/crange-meta-rc meta))
+             ":" (str (cr/crange-meta-kind meta)) ":" (str (cr/crange-meta-first meta))
+             ":" (str (cr/crange-meta-last meta)) ":" (str (cr/crange-meta-total meta))
+             ":" (b/flag (cr/crange-valid? src start end budget flags)) ":" (b/byte-image dst)))))
+
+;; Check only the selected window, ending before two source canaries.
+(def- parse ((name str) (text str) (flags i64)) -> any !io
+  (let ((start (len "x?!")))
+    (parse-span name text start (fx+ start (len text)) (fx+ (len text) 11) flags 12)))
+
+;; Exercise each grammar arm, including neighbours that change only one byte or flag.
+(def- grammar-rows () -> any !io
+  (progn
+    (parse "mixed-unit" "bYtEs 17-24/257" 0)
+    (parse "unknown-total" "bytes 17-24/*" 0)
+    (parse "known-total" "bytes 17-24/25" 0)
+    (parse "last-at-total" "bytes 17-24/24" 0)
+    (parse "first-below-last" "bytes 23-24/31" 0)
+    (parse "first-at-last" "bytes 24-24/31" 0)
+    (parse "first-above-last" "bytes 25-24/31" 0)
+    (parse "unsatisfied-zero" "bytes */0" 0)
+    (parse "unsatisfied-large" "bytes */739" 0)
+    (parse "unsatisfied-star" "bytes */*" 0)
+    (parse "leading-zero" "bytes 07-24/31" 0)
+    (parse "no-leading-zero" "bytes 17-24/31" 0)
+    (parse "leading-zero-last" "bytes 0-04/31" 0)
+    (parse "leading-zero-total" "bytes 0-4/01" 0)
+    (parse "wrong-hyphen" "bytes 17+24/31" 0)
+    (parse "wrong-slash" "bytes 17-24:31" 0)
+    (parse "missing-total" "bytes 17-24/" 0)
+    (parse "extra-suffix" "bytes 17-24/31q" 0)
+    (parse "unit-tab" "bytes\t17-24/31" 0)
+    (parse "unit-missing" " 17-24/31" 0)
+    (parse "ows-enabled" " \tBYTES 17-24/31 \t" 1)
+    (parse "ows-disabled" " \tBYTES 17-24/31 \t" 0)
+    (parse "ows-not-lf" " \tBYTES 17-24/31 \n" 1)
+    (parse "ows-not-inner" "bytes  17-24/31" 1)
+    (parse "other-enabled" "items+ v7\tq~" 2)
+    (parse "other-disabled" "items+ v7\tq~" 0)
+    (parse "other-empty" "items+ " 2)
+    (parse "other-del" (cat "items+ v7\tq" (bytes-byte 127)) 2)
+    (parse "other-ctl" "items+ v7\rq~" 2)
+    (parse "other-flag-bits" "items+ v7\tq~" 6)
+    (parse "other-ows" "\titems+ v7 q~ \t" 3)
+    (parse "other-long" (cat "items " (s/repeat "r~7 " 256)) 2)))
+
+;; Reach the fixnum ceiling in the decimal scanner and separately force an extra digit.
+(def- decimal-rows () -> any !io
+  (let ((limit 1152921504606846975))
+    (parse "decimal-below" (cat "bytes */" (str (fx- limit 1))) 0)
+    (parse "decimal-max" (cat "bytes */" (str limit)) 0)
+    (parse "decimal-above" (cat "bytes */" (str (+ limit 1))) 0)
+    (parse "decimal-prefix-below" "bytes */1152921504606846969" 0)
+    (parse "decimal-prefix-above" "bytes */1152921504606846980" 0)
+    (parse "decimal-much-larger" "bytes */11529215046068469800" 0)
+    (parse "decimal-endpoints" (cat "bytes " (str (fx- limit 1)) "-" (str limit) "/*") 0)
+    (parse "decimal-endpoint-overflow" (cat "bytes 17-" (str (+ limit 1)) "/*") 0)))
+
+;; Check the untrimmed wire budget and distinct bad arguments at the same offsets.
+(def- span-rows () -> any !io
+  (let* ((text " \tbytes 17-24/31 ")
+         (start (len "x?!")) (n (len text)) (end (fx+ start n)))
+    (parse-span "budget-roomy" text start end (fx+ n 1) 1 12)
+    (parse-span "budget-equal" text start end n 1 12)
+    (parse-span "budget-short" text start end (fx- n 1) 1 12)
+    (parse-span "budget-negative" text start end -1 1 12)
+    (parse-span "bounds-negative" text -1 end n 1 12)
+    (parse-span "bounds-reversed" text start (fx- start 1) n 1 12)
+    (parse-span "bounds-buffer-end" text start (len (cat "x?!" text "73")) 50 1 12)
+    (parse-span "bounds-past-buffer" text start (fx+ (len (cat "x?!" text "73")) 1) 50 1 12)
+    (parse-span "boxed-budget" text start end 1152921504606846976 1 12)
+    (parse-span "boxed-start" text 1152921504606846976 end n 1 12)
+    (parse-span "meta-exact" text start end n 1 10)
+    (parse-span "meta-short" text start end n 1 9)))
+
+;; The cursor is nonzero and the expected bytes include the whole destination.
+(def- satisfied ((name str) (first int) (last int) (total int) (cap i64) (wp int)) -> any !io
+  (let* ((size (cr/crange-satisfied-size first last total))
+         (dst (cr/crange-emit-satisfied-into (u8-vec-make cap 197) wp first last total)))
+    (print (cat name "=" (str size) ":" (b/byte-image dst)))))
+
+;; The unsatisfied form uses a separate writer and permits a zero complete length.
+(def- unsatisfied ((name str) (total int) (cap i64) (wp int)) -> any !io
+  (let* ((size (cr/crange-unsatisfied-size total))
+         (dst (cr/crange-emit-unsatisfied-into (u8-vec-make cap 197) wp total)))
+    (print (cat name "=" (str size) ":" (b/byte-image dst)))))
+
+;; Check output text and buffer state independently of the parser.
+(def- writer-rows () -> any !io
+  (let* ((wp 7) (fit (fx+ wp (len "bytes 17-24/257"))))
+    (satisfied "write-known" 17 24 257 (fx+ fit 2) wp)
+    (satisfied "write-short" 17 24 257 (fx- fit 1) wp)
+    (satisfied "write-reversed" 25 24 257 (fx+ fit 2) wp)
+    (satisfied "write-last-at-total" 17 24 24 (fx+ fit 2) wp)
+    (satisfied "write-unknown" 17 24 -1 30 wp)
+    (satisfied "write-invalid-sentinel" 17 24 -2 30 wp)
+    (satisfied "write-negative-offset" 17 24 257 30 -1)
+    (satisfied "write-boxed-offset" 17 24 257 30 1152921504606846976)
+    (satisfied "write-wide" 1152921504606846974 1152921504606846975 -1 64 wp)
+    (unsatisfied "write-zero" 0 24 wp)
+    (unsatisfied "write-unsatisfied-short" 0 (fx- (fx+ wp (len "bytes */0")) 1) wp)
+    (unsatisfied "write-unsatisfied-unknown" -1 24 wp)
+    (unsatisfied "write-unsatisfied-boxed" 1152921504606846976 40 wp)))
+
+;; Use the same parsed metadata to test neighbouring body lengths and status codes.
+(def- body-length ((name str) (text str) (status i64) (size int)) -> any !io
+  (let* ((src (b/bytes text))
+         (meta (cr/crange-validate-into src 0 (u8-vec-len src) (len text) 0 (i64-vec-make 12 73))))
+    (print (cat name "=" (b/flag (cr/crange-matches-body-len? meta status size))))))
+
+;; Compare inclusive lengths and the independent body size of an unsatisfied response.
+(def- length-rows () -> any !io
+  (progn
+    (body-length "body-206-short" "bytes 17-24/257" 206 7)
+    (body-length "body-206-fit" "bytes 17-24/257" 206 8)
+    (body-length "body-206-long" "bytes 17-24/257" 206 9)
+    (body-length "body-205-same" "bytes 17-24/257" 205 8)
+    (body-length "body-207-same" "bytes 17-24/257" 207 8)
+    (body-length "body-206-one" "bytes 24-24/*" 206 1)
+    (body-length "body-206-zero" "bytes 24-24/*" 206 0)
+    (body-length "body-416-zero" "bytes */19" 416 0)
+    (body-length "body-416-nonzero" "bytes */19" 416 7)
+    (body-length "body-416-negative" "bytes */19" 416 -1)
+    (body-length "body-416-boxed" "bytes */19" 416 1152921504606846976)
+    (body-length "body-416-satisfied" "bytes 17-24/257" 416 8)
+    (body-length "body-206-unsatisfied" "bytes */19" 206 8)
+    (body-length "body-206-bad-header" "bytes 24-17/*" 206 8)))
+
+;; End the transcript after all API results.
+(def xa-cli-main () -> i64 !io
+  (progn (grammar-rows) (decimal-rows) (span-rows) (writer-rows) (length-rows) (print "complete") 0))
