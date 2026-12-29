@@ -310,30 +310,6 @@
         ((dbt/DbText s) (u8-put-vals (u8-put-tagged v off 4 s) (fx+ off (fx+ 5 (len s))) vs (fx+ i 1) n reals))
         ((dbt/DbBytes s) (u8-put-vals (u8-put-tagged v off 5 s) (fx+ off (fx+ 5 (len s))) vs (fx+ i 1) n reals)))))
 
-  ;; Fast private byte-size accumulator for validated DbVal vector (returns -1 to delegate error diagnostics).
-  (def- w-vals-size-loop ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc i64)) -> i64
-    (cond
-      ((fx> acc 4194304) -1)
-      ((fx>= i n) acc)
-      (t
-       (match (at vs i)
-         ((dbt/DbInt x)
-          (if (and (fx>= x -1152921504606846976) (fx<= x 1152921504606846975))
-            (w-vals-size-loop vs (fx+ i 1) n (fx+ acc 9))
-            -1))
-         (dbt/DbNull (w-vals-size-loop vs (fx+ i 1) n (fx+ acc 1)))
-         ((dbt/DbBool _) (w-vals-size-loop vs (fx+ i 1) n (fx+ acc 2)))
-         ((dbt/DbText s)
-          (let ((sl (len s)))
-            (if (and (fx<= sl (dbt/DB-MAX-STR-BYTES)) (not (dbt/has-nul-byte-p s)) (dbt/utf8-valid-p s))
-              (w-vals-size-loop vs (fx+ i 1) n (fx+ acc (fx+ 5 sl)))
-              -1)))
-         ((dbt/DbBytes bs)
-          (let ((bl (len bs)))
-            (if (fx<= bl (dbt/DB-MAX-STR-BYTES)) (w-vals-size-loop vs (fx+ i 1) n (fx+ acc (fx+ 5 bl))) -1)))
-         ((dbt/DbReal r)
-          (if (dbt/db-f64-finite-p r) (w-vals-size-loop vs (fx+ i 1) n (fx+ acc (fx+ 5 (len (f64->str r))))) -1))))))
-
   ;; Look up live table schema version for tid in snap, defaulting to 1.
   (def- table-sver ((snap st/DbSnap) (tid i64)) -> i64
     (let ((td (get (st/dbsnap-tables snap) tid)))
@@ -444,12 +420,7 @@
   ;; the row needs the validating wal-single-op-size path (row/envelope pk mismatch, out-of-range pk or value, invalid
   ;; text, oversize row).
   (def wal-put-frame-size ((pk i64) (row dbt/DbRow)) -> i64
-    (let* ((vs (dbt/dbrow-vals row)) (ncols (len vs)))
-      (if (and (fx= (dbt/dbrow-pk row) pk) (fx>= pk -1152921504606846976) (fx<= pk 1152921504606846975)
-               (fx<= ncols 65535))
-        (let ((rlen (w-vals-size-loop vs 0 ncols 14)))
-          (if (or (fx< rlen 0) (fx> (fx+ 21 rlen) (WAL-MAX-FRAME-BYTES))) -1 (fx+ 57 rlen)))
-        -1)))
+    (bind (total _reals) (put-frame-size-fast pk row) total))
 
   ;; Closed-world non-acyclic worker encoding a pre-validated single-op PUT frame in one zero-copy FBIP u8-vec with HW CRC32C.
   ;; One store at 32 holds the op byte, the u32 table id and the low bytes of the u32 key width 8, whose last byte is
@@ -545,8 +516,8 @@
         (u8-put-frames (u8-seal-frame v2 off code lsn tx-id plen) (fx+ off (fx+ (WAL-FRAME-OVERHEAD) plen)) (cdr ops) (cdr ps)
                        (fx+ lsn 1) tx-id))))
 
-  ;; w-vals-size-loop with vector scans of ASCII text. Also returns the texts of the real values, last one first, which
-  ;; save the frame writer from formatting them again.
+  ;; acc plus the encoded size of the values vs[i..n), or -1 when one is refused or the row is too large, and the texts
+  ;; of the real values, last one first, which save the frame writer from formatting them again.
   (def- vals-size-fast ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc i64) (reals (list str))) -> (values i64 (list str))
     (cond
       ((fx> acc (dbt/DB-MAX-ROW-BYTES)) (values -1 nil))
