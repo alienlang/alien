@@ -1,0 +1,783 @@
+;;; Tests for lib/checked_mods/bencode_checked.aln (--caps none --strict-types --fail-on-opt-fallback):
+;;; - BEP 3 examples and a torrent-shaped dictionary, checked in all ten slots
+;;; - every error code with its exact absolute offset, at zero and nonzero `start`, over a dirty work buffer,
+;;;   with bytes outside the span that would change the answer if they were read
+;;; - the 2^63 limits of integers and string lengths, key order, budgets, flags and bad caller arguments
+;;; - a second, recursive implementation of the grammar against the scanner: every text up to 5 bytes over a
+;;;   12-byte alphabet, 3,000 random documents and 30,000 one-byte changes to them
+;;; - emitters against `str`, exact fit, one byte short, canaries, and emit -> validate round trips
+;;; - `bencode-validate` at the largest work buffer, around its first try with 64 frames, and its refusals before any
+;;;   buffer is built
+;;; - allocation probes, and 100 KB texts under wide budgets for a 1 MiB heap
+(import bencode_checked :as b)
+
+;; ============================================================================
+;; Helpers
+;; ============================================================================
+
+;; Fail loudly unless `got` equals `want`.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Fail loudly unless `ok` holds.
+(def- ok! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name))))
+
+;; Fail loudly unless the strings are equal.
+(def- str! ((name str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; Copy the bytes of `s` from index `i` to `out`.
+(def- put-str ((out !u8-vec) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str (u8-vec-set out i (byte s i)) s (fx+ i 1))))
+
+;; Bytes of `s` as a fresh vector.
+(def- vec-of ((s str)) -> !u8-vec
+  (put-str (u8-vec-make (len s) 0) s 0))
+
+;; `v[i..n)` as a string.
+(def- str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; The whole vector as a string.
+(def- str-of ((v &u8-vec)) -> str
+  (str-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v))))
+
+;; `n` copies of byte `x` appended to `sb`.
+(def- fill-loop ((n i64) (x i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (fill-loop (fx- n 1) x (strbuf-push-byte! sb x))))
+
+;; `n` copies of byte `x`.
+(def- rep ((n i64) (x i64)) -> str
+  (fill-loop n x (strbuf-new n)))
+
+;; `n` canary bytes (170).
+(def- pad ((n i64)) -> str (rep n 170))
+
+;; Work buffer for `depth` frames plus three spare slots, full of junk, so a slot that is not rewritten shows up.
+(def- dirty ((depth i64)) -> !i64-vec
+  (i64-vec-make (fx+ (b/bencode-work-len depth) 3) 7777))
+
+;; Check that the three spare slots of a `dirty` buffer still hold junk.
+(def- spare! ((name str) (w &i64-vec)) -> i64
+  (let ((n (i64-vec-len w)))
+    (progn (eq! (cat name " spare 1") (i64-vec-ref w (fx- n 1)) 7777) (eq! (cat name " spare 2") (i64-vec-ref w (fx- n 2)) 7777)
+           (eq! (cat name " spare 3") (i64-vec-ref w (fx- n 3)) 7777))))
+
+;; Check that slots `i..7` of `w` hold -1.
+(def- cleared! ((name str) (w &i64-vec) (i i64)) -> i64
+  (if (fx>= i 8) 0 (progn (eq! (cat name " slot " (str i)) (i64-vec-ref w i) -1) (cleared! name w (fx+ i 1)))))
+
+;; Check that `w` reports `rc` at `off` and nothing else.
+(def- failed! ((name str) (w &i64-vec) (rc i64) (off i64)) -> i64
+  (progn
+    (eq! (cat name " rc") (i64-vec-ref w 8) rc)
+    (eq! (cat name " off") (i64-vec-ref w 9) off)
+    (eq! (cat name " meta-rc") (b/bencode-meta-rc w) rc)
+    (cleared! name w 0)))
+
+;; Expect error `rc` at text offset `off` from every entry point, with `pre` bytes `9` before the text and `post`
+;; after it.
+(def- bad-at ((name str) (text str) (post str) (depth i64) (items i64) (flags i64) (rc i64) (off i64) (pre i64)) -> i64
+  (let* ((v (vec-of (cat (rep pre 57) text post))) (end (fx+ pre (len text))) (n (len text))
+         ((w !i64-vec) (b/bencode-validate-into v pre end n depth items flags (dirty depth))))
+    (progn
+      (failed! name w rc (fx+ pre off))
+      (spare! name w)
+      (eq! (cat name " validate") (b/bencode-validate v pre end n depth items flags) rc)
+      (ok! (cat name " valid?") (not (b/bencode-valid? v pre end n depth items flags))))))
+
+;; `bad-at` at three start offsets, with two different texts after the span.
+(def- bad-with ((name str) (text str) (depth i64) (items i64) (flags i64) (rc i64) (off i64)) -> i64
+  (progn
+    (bad-at name text "eeeeeeeeeeee" depth items flags rc off 0)
+    (bad-at (cat name " +1") text ":e1:ae" depth items flags rc off 1)
+    (bad-at (cat name " +7") text "0123456789e" depth items flags rc off 7)))
+
+;; `bad-with` under roomy budgets and no flags.
+(def- bad! ((name str) (text str) (rc i64) (off i64)) -> i64
+  (bad-with name text 40 1000 0 rc off))
+
+;; Check slots 1..9 and slot 0 of a valid document. `counts` lists items, depth, dicts, lists, ints, strings, kind.
+(def- counts! ((name str) (w &i64-vec) (i i64) (counts (list i64))) -> i64
+  (if (null counts) 0
+    (progn (eq! (cat name " slot " (str i)) (i64-vec-ref w i) (car counts)) (counts! name w (fx+ i 1) (cdr counts)))))
+
+;; Expect `text` to be valid with exactly the budgets it needs, at start `pre`, and refused with any one less.
+(def- good-at ((name str) (text str) (flags i64) (pre i64) (counts (list i64))) -> i64
+  (let* ((v (vec-of (cat (rep pre 57) text "e:9"))) (n (len text)) (end (fx+ pre n))
+         (items (car counts)) (depth (car (cdr counts)))
+         ((w !i64-vec) (b/bencode-validate-into v pre end n depth items flags (dirty depth))))
+    (progn
+      (eq! (cat name " code") (i64-vec-ref w 8) 0)
+      (eq! (cat name " meta-rc") (b/bencode-meta-rc w) 0)
+      (eq! (cat name " consumed") (i64-vec-ref w 0) n)
+      (eq! (cat name " root end") (i64-vec-ref w 9) end)
+      (counts! name w 1 counts)
+      (spare! name w)
+      (eq! (cat name " validate") (b/bencode-validate v pre end n depth items flags) 0)
+      (ok! (cat name " valid?") (b/bencode-valid? v pre end n depth items flags))
+      (eq! (cat name " items-1") (b/bencode-validate v pre end n depth (fx- items 1) flags) -14)
+      (eq! (cat name " depth-1") (b/bencode-validate v pre end n (fx- depth 1) items flags) (if (= depth 0) -1 -13))
+      (let (((w2 !i64-vec) (b/bencode-validate-into v pre end (fx- n 1) depth items flags w)))
+        (failed! (cat name " max-len-1") w2 -2 (fx- end 1))))))
+
+;; `good-at` at two start offsets.
+(def- good! ((name str) (text str) (flags i64) (counts (list i64))) -> i64
+  (progn (good-at name text flags 0 counts) (good-at (cat name " +3") text flags 3 counts)))
+
+;; ============================================================================
+;; Valid documents
+;; ============================================================================
+
+;; A single-file torrent: 20 binary bytes in `pieces`, among them NUL, `e`, `:` and bytes above 127.
+(def- torrent () -> str
+  (cat "d8:announce35:udp://tracker.example.org:6969/annc13:announce-listll3:abcel1:xee7:comment0:"
+       "4:infod6:lengthi1048576e4:name8:demo.iso12:piece lengthi262144e6:pieces20:"
+       (rep 1 0) "e:d" (rep 4 255) (rep 1 128) "i0el" (rep 7 200) "ee"))
+
+;; BEP 3 examples, scalars, nesting, key order and limits. Counts: items, depth, dicts, lists, ints, strings, kind.
+(def test-valid () -> i64
+  (progn
+    (good! "bep3 int" "i3e" 0 (list 1 0 0 0 1 0 1)) (good! "bep3 negative" "i-3e" 0 (list 1 0 0 0 1 0 1))
+    (good! "zero" "i0e" 0 (list 1 0 0 0 1 0 1)) (good! "42" "i42e" 0 (list 1 0 0 0 1 0 1))
+    (good! "-42" "i-42e" 0 (list 1 0 0 0 1 0 1)) (good! "inner zeros" "i-100200e" 0 (list 1 0 0 0 1 0 1))
+    (good! "empty string" "0:" 0 (list 1 0 0 0 0 1 2)) (good! "bep3 string" "4:spam" 0 (list 1 0 0 0 0 1 2))
+    (good! "string of syntax" "10:i0ele:d99e" 0 (list 1 0 0 0 0 1 2))
+    (good! "string 100" (cat "100:" (rep 100 101)) 0 (list 1 0 0 0 0 1 2))
+    (good! "empty list" "le" 0 (list 1 1 0 1 0 0 3)) (good! "empty dict" "de" 0 (list 1 1 1 0 0 0 4))
+    (good! "bep3 list" "l4:spam4:eggse" 0 (list 3 1 0 1 0 2 3))
+    (good! "bep3 dict" "d3:cow3:moo4:spam4:eggse" 0 (list 5 1 1 0 0 4 4))
+    (good! "bep3 dict of list" "d4:spaml1:a1:bee" 0 (list 5 2 1 1 0 3 4))
+    (good! "bep3 publisher" "d9:publisher3:bob17:publisher-webpage15:www.example.com18:publisher.location4:homee"
+           0 (list 7 1 1 0 0 6 4))
+    (good! "torrent" (torrent) 0 (list 21 3 2 3 2 14 4))
+    (good! "list of all" "li1e1:aled0:i2eee" 0 (list 7 2 1 2 2 2 3))
+    (good! "depth then shallow" "llleelelee" 0 (list 5 3 0 5 0 0 3))
+    ;; Each dictionary keeps its own previous key across nested containers and siblings.
+    (good! "inner keys" "d1:ad1:zi1ee1:bi2ee" 0 (list 7 2 2 0 2 3 4))
+    (good! "keys after list" "d1:al1:zd1:yleee1:bde1:cle1:di0ee" 0 (list 13 4 3 3 1 6 4))
+    (good! "sibling dicts" "ld1:bi1eed1:ai1eee" 0 (list 7 2 2 1 2 2 3))
+    (good! "empty key first" "d0:i1e1:ai1ee" 0 (list 5 1 1 0 2 2 4))
+    (good! "prefix first" "d1:ale2:aale3:aaalee" 0 (list 7 2 1 3 0 3 4))
+    (good! "bytes, not length" "d2:abi1e1:bi2ee" 0 (list 5 1 1 0 2 2 4))
+    (good! "colon keys" "d1::0:2:::0:11:;;;;;;;;;;;0:e" 0 (list 7 1 1 0 0 6 4))
+    (good! "unsigned 7f 80" (cat "d1:" (rep 1 127) "0:1:" (rep 1 128) "0:e") 0 (list 5 1 1 0 0 4 4))
+    (good! "unsigned 00 ff" (cat "d2:a" (rep 1 0) "0:2:a" (rep 1 255) "0:e") 0 (list 5 1 1 0 0 4 4))
+    ;; Unsorted keys only pass with the flag.
+    (good! "unsorted flag" "d1:b1:11:a1:2e" 1 (list 5 1 1 0 0 4 4))
+    (good! "duplicate flag" "d1:a1:11:a1:2e" 1 (list 5 1 1 0 0 4 4))))
+
+;; The 64-bit limits. The first digit of every number is at offset 1.
+(def test-limits () -> i64
+  (let ((int1 (list 1 0 0 0 1 0 1)))
+    (progn
+      (good! "int max" "i9223372036854775807e" 0 int1) (good! "int min" "i-9223372036854775808e" 0 int1)
+      (good! "int min+1" "i-9223372036854775807e" 0 int1) (good! "int max-8" "i9223372036854775799e" 0 int1)
+      (good! "2^60" "i1152921504606846976e" 0 int1) (good! "-2^60-1" "i-1152921504606846977e" 0 int1)
+      (good! "18 digits" "i999999999999999999e" 0 int1) (good! "19 digits" "i1000000000000000000e" 0 int1)
+      (bad! "int max+1" "i9223372036854775808e" -6 19) (bad! "int min-1" "i-9223372036854775809e" -6 20)
+      (bad! "int max+3" "i9223372036854775810e" -6 19) (bad! "int min-2" "i-9223372036854775810e" -6 20)
+      (bad! "19 nines" "i9999999999999999999e" -6 19) (bad! "20 digits" "i10000000000000000000e" -6 20)
+      (bad! "2^64" "i18446744073709551616e" -6 20) (bad! "2^64 negative" "i-18446744073709551616e" -6 21)
+      (bad! "2^61 * 10" "i23058430092136939520e" -6 20)
+      (bad! "overflow, then junk" "i9223372036854775808x" -6 19) (bad! "junk, then overflow" "i922x372036854775808e" -5 4)
+      (bad! "length max" "9223372036854775807:a" -3 21) (bad! "length max+1" "9223372036854775808:a" -8 18)
+      (bad! "length 20 digits" "99999999999999999999:a" -8 18) (bad! "length 2^64" "18446744073709551616:" -8 19)
+      (bad! "length 2^60" "1152921504606846976:a" -3 21) (bad! "length 2^61" "2305843009213693952:a" -3 21)
+      (bad! "key length max+1" "d9223372036854775808:ae" -8 19))))
+
+;; ============================================================================
+;; Refused documents
+;; ============================================================================
+
+;; Syntax errors at their exact offsets.
+(def test-syntax () -> i64
+  (progn
+    ;; -3: every place where the text can stop.
+    (bad! "empty" "" -3 0) (bad! "i" "i" -3 1) (bad! "i-" "i-" -3 2) (bad! "i0" "i0" -3 2) (bad! "i12" "i12" -3 3)
+    (bad! "i-1" "i-1" -3 3) (bad! "length only" "1" -3 1) (bad! "length zero" "0" -3 1) (bad! "length 12" "12" -3 2)
+    (bad! "no payload" "1:" -3 2) (bad! "short payload" "5:abcd" -3 6) (bad! "short in list" "l5:abcde" -3 8)
+    (bad! "l" "l" -3 1) (bad! "d" "d" -3 1) (bad! "l item" "li1e" -3 4) (bad! "d key" "d1:a" -3 4)
+    (bad! "d value" "d1:ai1e" -3 7) (bad! "nested" "lle" -3 3) (bad! "short key" "d3:ab" -3 5) (bad! "short key head" "d3" -3 2)
+    ;; -4
+    (bad! "root e" "e" -4 0) (bad! "root x" "x" -4 0) (bad! "root colon" ":" -4 0) (bad! "negative length" "-1:a" -4 0)
+    (bad! "plus length" "+1:a" -4 0) (bad! "space" " i1e" -4 0) (bad! "slash" "/" -4 0) (bad! "uppercase" "I1e" -4 0)
+    (bad! "list item" "li1ex" -4 4) (bad! "value" "d1:ax" -4 4) (bad! "nul" (rep 1 0) -4 0) (bad! "ff" (rep 1 255) -4 0)
+    ;; -5
+    (bad! "ie" "ie" -5 1) (bad! "i-e" "i-e" -5 2) (bad! "i-0e" "i-0e" -5 2) (bad! "i-01e" "i-01e" -5 2)
+    (bad! "i00e" "i00e" -5 2) (bad! "i01e" "i01e" -5 2) (bad! "i03e" "i03e" -5 2) (bad! "i+1e" "i+1e" -5 1)
+    (bad! "i--1e" "i--1e" -5 2) (bad! "i1-e" "i1-e" -5 2) (bad! "i1.0e" "i1.0e" -5 2) (bad! "i 1e" "i 1e" -5 1)
+    (bad! "i1 e" "i1 e" -5 2) (bad! "i1:" "i1:" -5 2) (bad! "i/e" "i/e" -5 1) (bad! "i:e" "i:e" -5 1) (bad! "i1/" "i1/e" -5 2)
+    (bad! "i0-" "i0-e" -5 2) (bad! "i1a" "i1ae" -5 2) (bad! "in list" "li1eie" -5 5)
+    ;; -7
+    (bad! "00:" "00:" -7 1) (bad! "01:a" "01:a" -7 1) (bad! "0a" "0a" -7 1) (bad! "1a" "1a" -7 1) (bad! "1e" "1ea" -7 1)
+    (bad! "10 a" "10 a" -7 2) (bad! "1-:" "1-:" -7 1) (bad! "1/:" "1/:a" -7 1) (bad! "key 01" "d01:ai1ee" -7 2)
+    ;; -9
+    (bad! "int key" "di1e1:ae" -9 1) (bad! "list key" "dle1:ae" -9 1) (bad! "dict key" "dde1:ae" -9 1)
+    (bad! "junk key" "dx" -9 1) (bad! "negative key" "d-1:ae" -9 1) (bad! "second key" "d1:a1:bi1ee" -9 7)
+    (bad! "colon key" "d:" -9 1) (bad! "slash key" "d/" -9 1)
+    ;; -10
+    (bad! "odd key" "d1:ae" -10 4) (bad! "odd second key" "d1:a1:b1:ce" -10 10) (bad! "odd inner key" "ld1:aee" -10 5)
+    ;; -15
+    (bad! "trailing" "i1ei2e" -15 3) (bad! "trailing e" "lee" -15 2) (bad! "trailing nul" (cat "0:" (rep 1 0)) -15 2)
+    (bad! "trailing newline" "de\n" -15 2) (bad-with "trailing, flag 1" "0:x" 40 1000 1 -15 2)))
+
+;; Key order, budgets and which failure is reported when several apply.
+(def test-semantics () -> i64
+  (progn
+    (bad! "unsorted" "d1:b1:11:a1:2e" -11 7) (bad! "duplicate" "d1:a1:11:a1:2e" -12 7)
+    (bad! "unsigned order" (cat "d1:" (rep 1 128) "0:1:" (rep 1 127) "0:e") -11 6)
+    (bad! "prefix last" "d2:aai1e1:ai1ee" -11 8) (bad! "empty key last" "d1:ai1e0:i1ee" -11 7)
+    (bad! "duplicate empty" "d0:i1e0:i1ee" -12 6) (bad! "late difference" "d4:abcdle4:abccleee" -11 9)
+    (bad! "duplicate long" "d11:abcdefghijkle11:abcdefghijklee" -12 17)
+    (bad! "third key" "d1:ale1:cle1:blee" -11 11) (bad! "after nested" "d1:bd1:ci1ee1:ai1ee" -11 12)
+    (bad! "duplicate after nested" "d1:bl1:ce1:bi1ee" -12 9) (bad! "inner" "d1:ad1:zle1:ylee1:blee" -11 10)
+    (bad! "unsorted before value" "d1:b0:1:ax" -11 6) (bad! "cut key" "d1:b0:2:a" -3 9)
+    (bad-with "flag, still a string" "d1:b0:i1e0:e" 40 1000 1 -9 6)
+    ;; Budgets.
+    (bad-with "depth 0 list" "le" 0 9 0 -13 0) (bad-with "depth 0 dict" "de" 0 9 0 -13 0)
+    (bad-with "depth 1" "llee" 1 9 0 -13 1) (bad-with "depth 2 value" "d1:ali1eleee" 2 9 0 -13 8)
+    (bad-with "depth reuse" "llelelleee" 2 9 0 -13 6)
+    (bad-with "items 0" "i1e" 1 0 0 -14 0) (bad-with "items 0 string" "0:" 1 0 0 -14 0) (bad-with "items 0 list" "le" 1 0 0 -14 0)
+    (bad-with "items key" "d1:ai1ee" 1 1 0 -14 1) (bad-with "items value" "d1:ai1ee" 1 2 0 -14 4)
+    (bad-with "items third" "li1e0:lee" 2 3 0 -14 6)
+    (bad-with "items before depth" "llee" 1 1 0 -14 1) (bad-with "byte before items" "lx" 1 1 0 -4 1)
+    (bad-with "key type before items" "di1e" 1 1 0 -9 1) (bad-with "odd key at item limit" "d1:ae" 1 2 0 -10 4)
+    (bad-with "items before syntax" "li00e" 1 1 0 -14 1) (bad-with "items before key syntax" "d00:" 1 1 0 -14 1)))
+
+;; Expect -2 at `off` for `text` under `max-len`, whatever the other budgets are.
+(def- long! ((name str) (text str) (max-len i64) (flags i64)) -> i64
+  (let* ((v (vec-of (cat "99" text))) (end (fx+ 2 (len text)))
+         ((w !i64-vec) (b/bencode-validate-into v 2 end max-len 4 100 flags (dirty 4))))
+    (progn (failed! name w -2 (fx+ 2 max-len)) (spare! name w)
+           (eq! (cat name " validate") (b/bencode-validate v 2 end max-len 4 100 flags) -2)
+           (eq! (cat name " no budget") (b/bencode-validate v 2 end max-len 0 0 flags) -2))))
+
+;; The length budget wins over every other verdict, and trailing bytes count toward it.
+(def test-length-budget () -> i64
+  (progn
+    (long! "long string" "4:spam" 5 0) (long! "long string 1" "4:spam" 1 0) (long! "long int" "i123456e" 4 0)
+    (long! "long list" "li1ei2ee" 0 0) (long! "long junk" "xxxx" 3 0) (long! "long overflow" "i9223372036854775808e" 20 0)
+    (long! "long deep" "llllllee" 7 0) (long! "long trailing" "i1ei2e" 5 2) (long! "long trailing root" "i1ei2e" 3 2)
+    (long! "long dict" (torrent) 150 3)))
+
+;; ============================================================================
+;; Flags, streaming and reuse
+;; ============================================================================
+
+;; Read consecutive items of `v[p..end)` by advancing past each root; returns the sum of `index * kind`.
+(def- stream ((v &u8-vec) (p i64) (end i64) (i i64) (acc i64) (w !i64-vec)) -> i64
+  (if (fx>= p end) acc
+    (let* (((w1 !i64-vec) (b/bencode-validate-into v p end 1000 4 9 2 w)) (next (fx+ p (i64-vec-ref w1 0))))
+      (progn (eq! "stream code" (b/bencode-meta-rc w1) 0) (eq! "stream end" (i64-vec-ref w1 9) next)
+             (stream v next end (fx+ i 1) (fx+ acc (fx* i (i64-vec-ref w1 7))) w1)))))
+
+;; Expect a valid root of `n` bytes at offset 4 of `text` with junk after it.
+(def- trail! ((name str) (text str) (n i64)) -> i64
+  (let* ((v (vec-of (cat "9999" text))) (end (fx+ 4 (len text)))
+         ((w !i64-vec) (b/bencode-validate-into v 4 end 1000 4 9 2 (dirty 4))))
+    (progn (eq! (cat name " code") (i64-vec-ref w 8) 0) (eq! (cat name " consumed") (i64-vec-ref w 0) n)
+           (eq! (cat name " root end") (i64-vec-ref w 9) (fx+ 4 n))
+           (eq! (cat name " strict") (b/bencode-validate v 4 end 1000 4 9 0) -15)
+           (eq! (cat name " flag 1") (b/bencode-validate v 4 end 1000 4 9 1) -15)
+           (ok! (cat name " flag 3") (b/bencode-valid? v 4 end 1000 4 9 3)))))
+
+;; Trailing bytes and item streams.
+(def test-trailing () -> i64
+  (progn
+    (trail! "int" "i1ex" 3) (trail! "string" "2:abe" 4) (trail! "list" "leee" 2) (trail! "dict" "d1:ai1ee:" 8)
+    (bad-with "flag, first item bad" "i01ei2e" 9 9 2 -5 2) (bad-with "flag, empty" "" 9 9 2 -3 0)
+    (bad-with "flag, unsorted" "d1:b0:1:a0:ex" 9 9 2 -11 6)
+    (eq! "stream" (stream (vec-of "i7e3:abclede0:i-1e") 0 18 1 0 (b/bencode-work-new 4)) 46)))
+
+;; One buffer through success and failure in turn: every slot belongs to the last call only.
+(def test-reuse () -> i64
+  (let* ((big (vec-of (torrent))) (n (u8-vec-len big)) (int (vec-of "i5e")) (cut (vec-of "d1:al1:b")) (deep (vec-of "llllleeeee"))
+         ((w1 !i64-vec) (b/bencode-validate-into big 0 n n 5 99 0 (dirty 5)))
+         (a (counts! "reuse torrent" w1 1 (list 21 3 2 3 2 14 4 0 n)))
+         ((w2 !i64-vec) (b/bencode-validate-into cut 0 8 8 5 99 0 w1)) (c (failed! "reuse cut" w2 -3 8))
+         ((w3 !i64-vec) (b/bencode-validate-into int 0 3 3 5 99 0 w2))
+         (d (counts! "reuse int" w3 0 (list 3 1 0 0 0 1 0 1 0 3)))
+         ((w4 !i64-vec) (b/bencode-validate-into int 0 9 3 5 99 0 w3)) (e (failed! "reuse args" w4 -1 -1))
+         ((w5 !i64-vec) (b/bencode-validate-into deep 0 10 10 5 99 0 w4))
+         (f (counts! "reuse deep" w5 0 (list 10 5 5 0 5 0 0 3 0 10)))
+         ((w6 !i64-vec) (b/bencode-validate-into int 0 3 2 5 99 0 w5)) (g (failed! "reuse long" w6 -2 2))
+         ((w7 !i64-vec) (b/bencode-validate-into big 0 n n 5 99 0 w6)))
+    (progn (counts! "reuse torrent again" w7 0 (list n 21 3 2 3 2 14 4 0 n)) (spare! "reuse" w7)
+           (fx+ a (fx+ c (fx+ d (fx+ e (fx+ f g))))))))
+
+;; ============================================================================
+;; Caller arguments
+;; ============================================================================
+
+;; Expect -1 for one bad argument set over the valid 6 bytes `4:spam` at offset 2 of 10.
+(def- args! ((name str) (start i64) (end i64) (max-len i64) (depth i64) (items i64) (flags i64)) -> i64
+  (let* ((v (vec-of "994:spam99")) ((w !i64-vec) (b/bencode-validate-into v start end max-len depth items flags (dirty 4))))
+    (progn (failed! name w -1 -1) (spare! name w)
+           (eq! (cat name " validate") (b/bencode-validate v start end max-len depth items flags) -1)
+           (ok! (cat name " valid?") (not (b/bencode-valid? v start end max-len depth items flags))))))
+
+;; Every slot `i..` of `w` still holds 5.
+(def- fives! ((w &i64-vec) (i i64)) -> i64
+  (if (fx>= i (i64-vec-len w)) 0 (progn (eq! "short slot" (i64-vec-ref w i) 5) (fives! w (fx+ i 1)))))
+
+;; Buffers of `n..9` slots are refused and left alone, for a valid text, a bad one and bad arguments.
+(def- short! ((n i64)) -> i64
+  (if (fx>= n 10) 0
+    (let* ((v (vec-of "i1ex"))
+           ((w !i64-vec) (b/bencode-validate-into v 0 9 9 0 9 0
+                           (b/bencode-validate-into v 0 4 9 0 9 0 (b/bencode-validate-into v 0 3 9 0 9 0 (i64-vec-make n 5))))))
+      (progn (eq! "short rc" (b/bencode-meta-rc w) -1) (eq! "short len" (i64-vec-len w) n) (fives! w 0)
+             (eq! "short zero rc" (b/bencode-meta-rc (i64-vec-make n 0)) -1) (short! (fx+ n 1))))))
+
+;; Code from validating `text` with a buffer of `slots` slots and `depth`.
+(def- with-slots ((text str) (slots i64) (depth i64)) -> i64
+  (let* ((v (vec-of text)) (n (len text)))
+    (b/bencode-meta-rc (b/bencode-validate-into v 0 n n depth 9 0 (i64-vec-make slots 7777)))))
+
+;; Bad spans, budgets, flags and buffers, with the i64 extremes among them.
+(def test-arguments () -> i64
+  (let ((imax 1152921504606846975) (imin -1152921504606846976) (v (vec-of "994:spam99")))
+    (progn
+      (args! "start -1" -1 8 9 4 9 0) (args! "start imin" imin 8 9 4 9 0) (args! "start imax" imax 8 9 4 9 0)
+      (args! "end 11" 2 11 99 4 9 0) (args! "end imax" 2 imax imax 4 9 0) (args! "end -1" 0 -1 9 4 9 0)
+      (args! "end imin" 0 imin 9 4 9 0) (args! "start > end" 3 2 9 4 9 0) (args! "start = end + big" 11 11 9 4 9 0)
+      (args! "span imin imax" imin imax imax 4 9 0) (args! "span imax imin" imax imin imax 4 9 0)
+      (args! "len -1" 2 8 -1 4 9 0) (args! "len imin" 2 8 imin 4 9 0) (args! "depth -1" 2 8 9 -1 9 0)
+      (args! "depth imin" 2 8 9 imin 9 0) (args! "items -1" 2 8 9 4 -1 0) (args! "items imin" 2 8 9 4 imin 0)
+      (args! "flags 4" 2 8 9 4 9 4) (args! "flags 7" 2 8 9 4 9 7) (args! "flags -1" 2 8 9 4 9 -1)
+      (args! "flags imax" 2 8 9 4 9 imax) (args! "flags imin" 2 8 9 4 9 imin)
+      ;; A bad argument is reported before the length budget.
+      (args! "flags before length" 2 8 0 4 9 4) (args! "items before length" 2 8 0 4 -1 0)
+      (eq! "all max" (b/bencode-validate v 2 8 imax imax imax 3) 0)
+      (eq! "end = len" (b/bencode-validate v 2 10 9 4 9 2) 0) (eq! "empty at len" (b/bencode-validate v 10 10 9 4 9 0) -3)
+      (short! 0)
+      ;; Two slots per level of `max-depth`, needed even when the text is flat.
+      (eq! "slots exact 0" (with-slots "i1e" 10 0) 0) (eq! "slots exact 2" (with-slots "llee" 14 2) 0)
+      (eq! "slots 13 for 2" (with-slots "llee" 13 2) -1) (eq! "slots 12 for 2" (with-slots "i1e" 12 2) -1)
+      (eq! "slots 11 for 1" (with-slots "le" 11 1) -1) (eq! "slots 12 for 1" (with-slots "le" 12 1) 0)
+      (eq! "slots 10 for 1" (with-slots "i1e" 10 1) -1) (eq! "slots for imax" (with-slots "i1e" 64 imax) -1)
+      (let (((w !i64-vec) (b/bencode-validate-into v 2 8 1 5 9 0 (dirty 3)))) (failed! "slots before length" w -1 -1))
+      (eq! "work-len 0" (b/bencode-work-len 0) 10) (eq! "work-len 7" (b/bencode-work-len 7) 24)
+      (eq! "work-len -1" (b/bencode-work-len -1) -1) (eq! "work-len imin" (b/bencode-work-len imin) -1)
+      (eq! "work-len max" (b/bencode-work-len 576460752303423482) 1152921504606846974)
+      (eq! "work-len max+1" (b/bencode-work-len 576460752303423483) -1) (eq! "work-len imax" (b/bencode-work-len imax) -1)
+      (eq! "work-new 7" (i64-vec-len (b/bencode-work-new 7)) 24) (eq! "work-new -1" (i64-vec-len (b/bencode-work-new -1)) 10)
+      (eq! "work-new rc" (b/bencode-meta-rc (b/bencode-work-new 7)) -1)
+      (eq! "rc 1" (b/bencode-meta-rc (i64-vec-make 10 1)) -1) (eq! "rc -15" (b/bencode-meta-rc (i64-vec-make 10 -15)) -15)
+      (eq! "rc -16" (b/bencode-meta-rc (i64-vec-make 10 -16)) -1)
+      (eq! "rc -2^63" (b/bencode-meta-rc (i64-vec-make 10 -9223372036854775808)) -1)
+      (eq! "flag values" (fx+ (fx* 10 (b/FLAG-ALLOW-UNSORTED-KEYS)) (b/FLAG-ALLOW-TRAILING-BYTES)) 12)
+      (eq! "kind values" (fx+ (fx* 1000 (b/KIND-INT)) (fx+ (fx* 100 (b/KIND-BSTR)) (fx+ (fx* 10 (b/KIND-LIST)) (b/KIND-DICT)))) 1234))))
+
+;; `0:` followed by `n - 2` bytes `0`.
+(def- empty-then-junk ((n i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-make n 48) 1 58))
+
+;; Budgets far above the text: `bencode-validate` must size its own buffer, and refuse a long text before that.
+(def test-own-buffer () -> i64
+  (progn
+    (eq! "100,001 bytes" (b/bencode-validate (u8-vec-make 100001 108) 0 100001 100000 100000 100000 0) -2)
+    (eq! "2^24-3 bytes" (b/bencode-validate (u8-vec-make 16777213 108) 0 16777213 16777212 16777212 99999999 0) -2)
+    (eq! "short text, 2^24-3 levels" (b/bencode-validate (vec-of "0:") 0 2 2 16777213 99999999 2) 0)
+    (eq! "long rest, 2^24-3 levels" (b/bencode-validate (empty-then-junk 16777213) 0 16777213 16777213 16777213 99999999 2) 0)
+    (eq! "long rest, 10 items" (b/bencode-validate (empty-then-junk 16777213) 0 16777213 16777213 16777213 10 2) 0)
+    (eq! "10^8 levels, 10 items" (b/bencode-validate (vec-of "d1:ai1ee") 0 8 8 100000000 10 0) 0)))
+
+;; The largest work buffer: 16,777,211 frames in 33,554,432 slots (256 MiB). Outside `main`, because the Wasm heap is
+;; smaller than that.
+(def largest-buffer () -> str
+  (let ((big 99999999))
+    (progn
+      (eq! "all frames used" (b/bencode-validate (u8-vec-make 16777211 108) 0 16777211 big big big 0) -3)
+      (eq! "one level too many" (b/bencode-validate (u8-vec-make 16777212 108) 0 16777212 big big big 0) -13)
+      "BENCODE_GC_OK")))
+
+;; 20,000 nested lists and 5,000 nested dictionaries: the scan uses no native stack per level.
+(def test-deep () -> i64
+  (let* ((n 20000) (s (cat (rep n 108) (rep n 101))) (v (vec-of s))
+         (over (vec-of (cat (rep 201 108) (rep 201 101)))) (cut (vec-of (rep n 108)))
+         (d (vec-of (cat (deep-dicts 5000 (strbuf-new 25000)) "i0e" (rep 5000 101)))))
+    (progn
+      (eq! "deep" (b/bencode-validate v 0 40000 40000 n n 0) 0)
+      (eq! "deep, depth-1" (b/bencode-validate v 0 40000 40000 (fx- n 1) n 0) -13)
+      (eq! "deep cut" (b/bencode-validate cut 0 n n n n 0) -3)
+      (eq! "deep dicts" (b/bencode-validate d 0 (u8-vec-len d) 30003 5000 10001 0) 0)
+      (eq! "deep dicts, items-1" (b/bencode-validate d 0 (u8-vec-len d) 30003 5000 10000 0) -14)
+      (let (((w !i64-vec) (b/bencode-validate-into over 0 402 402 200 999 0 (dirty 200)))) (failed! "deep over" w -13 200)))))
+
+;; `n` nested lists around `inner`, closed again.
+(def- nested ((n i64) (inner str)) -> str
+  (cat (rep n 108) inner (rep n 101)))
+
+;; Expect `bencode-validate` to give `rc` for `text`, and the one pass of `bencode-validate-into` to agree.
+(def- both! ((name str) (text str) (depth i64) (items i64) (flags i64) (rc i64)) -> i64
+  (let ((v (vec-of text)) (n (len text)))
+    (progn (eq! name (b/bencode-validate v 0 n n depth items flags) rc)
+           (eq! (cat name " into") (b/bencode-meta-rc (b/bencode-validate-into v 0 n n depth items flags (dirty depth))) rc))))
+
+;; Every pair of a nesting `n` and a `max-depth` in 62..67, on both sides of the 64 frames of the first try.
+(def- around-64 ((n i64) (depth i64)) -> i64
+  (cond
+    ((fx> n 67) 0)
+    ((fx> depth 67) (around-64 (fx+ n 1) 62))
+    (t (let ((name (cat "nested " (str n) ", max-depth " (str depth))) (deep (fx> n depth)))
+         (progn
+           (both! name (nested n "") depth 999 0 (if deep -13 0))
+           (both! (cat name ", junk inside") (nested n "x") depth 999 0 (if deep -13 -4))
+           (both! (cat name ", trailing") (cat (nested n "i7e") "x") depth 999 0 (if deep -13 -15))
+           (around-64 n (fx+ depth 1)))))))
+
+;; Text nested deeper than 64 levels is read again with a larger buffer, and the second verdict counts.
+(def test-retry () -> i64
+  (progn
+    (both! "80 levels" (nested 80 "") 100 1000 0 0) (both! "80 levels, exact" (nested 80 "0:") 80 81 0 0)
+    (both! "80 levels, max-depth 79" (nested 80 "") 79 1000 0 -13) (both! "80 levels, items" (nested 80 "0:") 100 80 0 -14)
+    (both! "80 levels, 70 items" (nested 80 "") 100 70 0 -14) (both! "80 levels, cut" (rep 80 108) 100 1000 0 -3)
+    (both! "80 levels, unsorted" (nested 80 "d1:b0:1:a0:e") 100 1000 0 -11)
+    (both! "80 levels, flag 1" (nested 80 "d1:b0:1:a0:e") 100 1000 1 0)
+    (both! "80 levels, flag 2" (cat (nested 80 "") "xx") 100 1000 2 0)
+    (both! "error before level 65" (cat "l" "i01e" (nested 80 "") "e") 100 1000 0 -5)
+    (around-64 62 62)))
+
+;; `n` copies of `d1:k`.
+(def- deep-dicts ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (deep-dicts (fx- n 1) (strbuf-push-str! sb "d1:k"))))
+
+;; ============================================================================
+;; Second implementation of the grammar: recursive, on substrings
+;; ============================================================================
+
+;; Pack error `-n` at `off` below zero.
+(def- ref-err ((off i64) (n i64)) -> i64
+  (fx- 0 (fx+ (fx* off 100) n)))
+
+;; First index from `p` whose byte is not a digit, or `n`.
+(def- skip-digits ((s str) (p i64) (n i64)) -> i64
+  (if (and (fx< p n) (fx>= (byte s p) 48) (fx<= (byte s p) 57)) (skip-digits s (fx+ p 1) n) p))
+
+;; Length of the longest prefix of the digits `ds` that is at most `limit`, a 19-digit text.
+(def- fit ((ds str) (limit str)) -> i64
+  (cond ((fx< (len ds) 19) (len ds))
+        ((str-less? limit (sub ds 0 19) 0) 18)
+        (t 19)))
+
+;; True iff `a` sorts before `b` by unsigned bytes, from index `i`.
+(def- str-less? ((a str) (b str) (i i64)) -> bool
+  (cond ((fx>= i (len b)) nil) ((fx>= i (len a)) t)
+        ((fx= (byte a i) (byte b i)) (str-less? a b (fx+ i 1)))
+        (t (fx< (byte a i) (byte b i)))))
+
+;; Check the number in `s` whose digits start at `p` and end before the byte `term`; returns the index of `term`.
+(def- ref-number ((s str) (p i64) (limit str) (term i64) (code i64)) -> i64
+  (let* ((n (len s)) (q (skip-digits s p n)) (ds (sub s p q)) (zero (and (fx> q p) (fx= (byte s p) 48))) (k (fit ds limit)))
+    (cond
+      ((and zero (fx> (len ds) 1)) (ref-err (fx+ p 1) code))
+      ((fx< k (len ds)) (ref-err (fx+ p k) (fx+ code 1)))
+      ((fx= q n) (ref-err n 3))
+      ((or (fx= q p) (not (fx= (byte s q) term))) (ref-err q code))
+      (t q))))
+
+;; Check the byte string at `p`; returns its end.
+(def- ref-string ((s str) (p i64)) -> i64
+  (let ((c (ref-number s p "9223372036854775807" 58 7)))
+    (cond ((fx< c 0) c)
+          ((fx> (fx- c p) 6) (ref-err (len s) 3))
+          (t (let ((e (fx+ c (fx+ 1 (parse-small (sub s p c) 0 0))))) (if (fx> e (len s)) (ref-err (len s) 3) e))))))
+
+;; Value of a short digit string from index `i`.
+(def- parse-small ((ds str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len ds)) acc (parse-small ds (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte ds i) 48)))))
+
+;; Check the item at `p`; returns its end.
+(def- ref-item ((s str) (p i64)) -> i64
+  (if (fx>= p (len s)) (ref-err p 3)
+    (let ((c (byte s p)))
+      (cond
+        ((fx= c 105)
+         (let* ((neg (and (fx< (fx+ p 1) (len s)) (fx= (byte s (fx+ p 1)) 45))) (d (if neg (fx+ p 2) (fx+ p 1))))
+           (if (and neg (fx< d (len s)) (fx= (byte s d) 48)) (ref-err d 5)
+             (let ((e (ref-number s d (if neg "9223372036854775808" "9223372036854775807") 101 5))) (if (fx< e 0) e (fx+ e 1))))))
+        ((fx= c 108) (ref-list s (fx+ p 1)))
+        ((fx= c 100) (ref-dict s (fx+ p 1) "" t))
+        ((and (fx>= c 48) (fx<= c 57)) (ref-string s p))
+        (t (ref-err p 4))))))
+
+;; Check list items from `p` to the closing `e`.
+(def- ref-list ((s str) (p i64)) -> i64
+  (if (and (fx< p (len s)) (fx= (byte s p) 101)) (fx+ p 1)
+    (let ((e (ref-item s p))) (if (fx< e 0) e (ref-list s e)))))
+
+;; Check dictionary entries from `p` to the closing `e`; `prev` is the previous key unless `first`.
+(def- ref-dict ((s str) (p i64) (prev str) (first bool)) -> i64
+  (cond
+    ((fx>= p (len s)) (ref-err p 3))
+    ((fx= (byte s p) 101) (fx+ p 1))
+    ((or (fx< (byte s p) 48) (fx> (byte s p) 57)) (ref-err p 9))
+    (t
+     (let ((e (ref-string s p)))
+       (if (fx< e 0) e
+         (let ((key (sub s (fx+ (skip-digits s p (len s)) 1) e)))
+           (cond
+             ((and (not first) (equal prev key)) (ref-err p 12))
+             ((and (not first) (str-less? key prev 0)) (ref-err p 11))
+             ((and (fx< e (len s)) (fx= (byte s e) 101)) (ref-err e 10))
+             (t (let ((v (ref-item s e))) (if (fx< v 0) v (ref-dict s v key nil)))))))))))
+
+;; Compare the scanner with the reference on one text, through a reused buffer of 40 frames.
+(def- compare! ((s str) (w !i64-vec)) -> !i64-vec
+  (let* ((e (ref-item s 0)) (n (len s)) (v (vec-of s))
+         (r (if (and (fx>= e 0) (fx< e n)) (ref-err e 15) e))
+         ((w1 !i64-vec) (b/bencode-validate-into v 0 n n 40 1000 0 w)))
+    (if (fx>= r 0)
+      (progn (eq! (cat "ref [" s "]") (i64-vec-ref w1 8) 0) (eq! (cat "ref [" s "] end") (i64-vec-ref w1 9) n) w1)
+      (progn (failed! (cat "ref [" s "]") w1 (fx- 0 (mod (fx- 0 r) 100)) (/ (fx- 0 r) 100)) w1))))
+
+;; Every text that extends `s` by at most `depth` bytes of the alphabet; `i` is the next byte to try.
+(def- every-text ((s str) (i i64) (depth i64) (w !i64-vec)) -> !i64-vec
+  (cond
+    ((or (fx>= i 12) (fx= depth 0)) w)
+    (t (let* ((x (cat s (sub "ilde0123:-ax" i (fx+ i 1))))
+              ((w1 !i64-vec) (every-text x 0 (fx- depth 1) (compare! x w))))
+         (every-text s (fx+ i 1) depth w1)))))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- next ((x i64)) -> i64
+  (mod (+ (* x 1103515245) 12345) 2147483648))
+
+;; Number in `0..n-1` from the high bits of state `x`.
+(def- pick ((x i64) (n i64)) -> i64
+  (mod (/ x 4096) n))
+
+;; Item counts of a document, in slot order: items, depth, dictionaries, lists, integers, strings.
+(type Doc (tuple str i64 i64 i64 i64 i64 i64))
+
+;; Random document from state `x` with at most `depth` levels.
+(def- random-doc ((x i64) (depth i64)) -> Doc
+  (let ((k (pick x (if (fx<= depth 0) 2 5))) (y (next x)))
+    (cond
+      ((fx= k 0) (vec (cat "i" (str (- (* (pick y 200000) (if (fx= (pick (next y) 3) 0) 99999999999 1)) 5000)) "e") 1 0 0 0 1 0))
+      ((fx= k 1) (let ((n (pick y 14))) (vec (cat (str n) ":" (rep n (fx+ 97 (pick (next y) 9)))) 1 0 0 0 0 1)))
+      ((fx= k 2) (random-items (next y) depth (pick y 5) nil 0 (vec "l" 1 1 0 1 0 0)))
+      (t (random-items (next y) depth (pick y 5) t 0 (vec "d" 1 1 1 0 0 0))))))
+
+;; Append `n` random children to `acc`, with ascending keys when `dict`, and close it.
+(def- random-items ((x i64) (depth i64) (n i64) (dict bool) (i i64) (acc Doc)) -> Doc
+  (if (fx>= i n) (vec (cat (at acc 0) "e") (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6))
+    (let* ((c (random-doc x (fx- depth 1))) (k (if dict 1 0))
+           (m (pick x 12))
+           ;; The first byte grows with `i`, past 127 from the third key on.
+           (key (if dict (cat (str (fx+ m 1)) ":" (rep 1 (fx+ 60 (fx* i 45))) (rep m (pick (next x) 256))) "")))
+      (random-items (next (fx+ x (fx+ i 1))) depth n dict (fx+ i 1)
+        (vec (cat (at acc 0) key (at c 0)) (fx+ k (fx+ (at acc 1) (at c 1))) (if (fx> (at acc 2) (at c 2)) (at acc 2) (fx+ 1 (at c 2)))
+             (fx+ (at acc 3) (at c 3)) (fx+ (at acc 4) (at c 4)) (fx+ (at acc 5) (at c 5)) (fx+ k (fx+ (at acc 6) (at c 6))))))))
+
+;; `s` with byte `i` replaced by `x`.
+(def- replace ((s str) (i i64) (x i64)) -> str
+  (cat (sub s 0 i) (rep 1 x) (sub s (fx+ i 1) (len s))))
+
+;; Compare `n` one-byte changes of `s` with the reference.
+(def- changes ((s str) (n i64) (x i64) (w !i64-vec)) -> !i64-vec
+  (if (fx<= n 0) w
+    (let* ((y (next x)) (c (if (fx= (pick y 2) 0) (byte "ilde0123:-9e" (pick (next y) 12)) (pick (next y) 256))))
+      (changes s (fx- n 1) (next (next y)) (compare! (replace s (pick x (len s)) c) w)))))
+
+;; `n` random documents: slots against the generator, then the reference, then ten changes each.
+(def- random-loop ((n i64) (x i64) (w !i64-vec)) -> !i64-vec
+  (if (fx<= n 0) w
+    (let* ((d (random-doc x 5)) (s (at d 0)) (name (cat "random [" s "]")) ((w1 !i64-vec) (compare! s w)))
+      (progn
+        (counts! name w1 0 (list (len s) (at d 1) (at d 2) (at d 3) (at d 4) (at d 5) (at d 6)))
+        (random-loop (fx- n 1) (next (fx+ x n)) (changes s 10 (next x) w1))))))
+
+;; Exhaustive short texts, random documents and their changes, all through one reused buffer.
+(def test-reference () -> i64
+  (let (((w !i64-vec) (random-loop 3000 20240507 (every-text "" 0 5 (compare! "" (dirty 40))))))
+    (spare! "reference" w)))
+
+;; ============================================================================
+;; Emitters
+;; ============================================================================
+
+;; Expect `n` to be written as `i<n>e` at `wp`: size, exact fit, spare room, one byte short, and a round trip.
+(def- int-at ((n int) (wp i64)) -> i64
+  (let* ((want (cat "i" (str n) "e")) (k (len want)) (exact (fx+ wp k)) (name (cat "emit " want))
+         ((o !u8-vec) (b/bencode-emit-int-into (vec-of (pad exact)) wp n)))
+    (progn
+      (eq! (cat name " size") (b/bencode-int-wire-size n) k)
+      (str! (cat name " exact") (str-of o) (cat (pad wp) want))
+      (eq! (cat name " validate") (b/bencode-validate o wp exact k 0 1 0) 0)
+      (str! (cat name " roomy") (str-of (b/bencode-emit-int-into (vec-of (pad (fx+ exact 3))) wp n)) (cat (pad wp) want (pad 3)))
+      (str! (cat name " short") (str-of (b/bencode-emit-int-into (vec-of (pad exact)) (fx+ wp 1) n)) (pad exact)))))
+
+;; `int-at` for `n` and `-n` at two write offsets.
+(def- int! ((n int)) -> i64
+  (progn (int-at n 0) (int-at n 5) (int-at (- 0 n) 0) (int-at (- 0 n) 5)))
+
+;; Values around every power of ten below 2^63.
+(def- powers ((p int) (k i64)) -> i64
+  (if (fx>= k 19) 0 (progn (int! (- p 1)) (int! p) (int! (+ p 1)) (int! (* 9 (/ p 10))) (powers (* p 10) (fx+ k 1)))))
+
+;; Expect `n` to be refused with no output.
+(def- int-refused ((n int)) -> i64
+  (progn (eq! (cat "size " (str n)) (b/bencode-int-wire-size n) -1)
+         (str! (cat "refuse " (str n)) (str-of (b/bencode-emit-int-into (vec-of (pad 40)) 0 n)) (pad 40))))
+
+;; Expect `src[sp..sp+n)` to be written as a string at `wp`, as in `int-at`.
+(def- bstr-at ((src str) (sp i64) (n i64) (wp i64)) -> i64
+  (let* ((want (cat (str n) ":" (sub src sp (fx+ sp n)))) (k (len want)) (exact (fx+ wp k)) (name (cat "bstr " (str n))) (v (vec-of src))
+         ((o !u8-vec) (b/bencode-emit-bstr-into (vec-of (pad exact)) wp v sp n)))
+    (progn
+      (eq! (cat name " size") (b/bencode-bstr-wire-size n) k)
+      (str! (cat name " exact") (str-of o) (cat (pad wp) want))
+      (eq! (cat name " validate") (b/bencode-validate o wp exact k 0 1 0) 0)
+      (str! (cat name " roomy") (str-of (b/bencode-emit-bstr-into (vec-of (pad (fx+ exact 3))) wp v sp n)) (cat (pad wp) want (pad 3)))
+      (str! (cat name " short") (str-of (b/bencode-emit-bstr-into (vec-of (pad exact)) (fx+ wp 1) v sp n)) (pad exact)))))
+
+;; `bstr-at` for lengths `n..1100`, dense below 130 and then in steps of 97 plus the two lengths around 1000.
+(def- lengths ((src str) (n i64)) -> i64
+  (if (fx> n 1100) (progn (bstr-at src 1 999 2) (bstr-at src 1 1000 2))
+    (progn (bstr-at src (mod n 7) n (mod n 5)) (lengths src (fx+ n (if (fx< n 130) 1 97))))))
+
+;; `n` bytes that run through all 256 values.
+(def- ramp ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (ramp (fx+ i 1) n (strbuf-push-byte! sb (mod i 256)))))
+
+;; Expect both emitters to refuse `wp` in a 20-byte buffer.
+(def- wp! ((wp i64)) -> i64
+  (let ((v (vec-of "spam")))
+    (progn (str! (cat "int wp " (str wp)) (str-of (b/bencode-emit-int-into (vec-of (pad 20)) wp 7)) (pad 20))
+           (str! (cat "bstr wp " (str wp)) (str-of (b/bencode-emit-bstr-into (vec-of (pad 20)) wp v 0 4)) (pad 20)))))
+
+;; Expect the source span to be refused with no output.
+(def- span! ((sp i64) (n i64)) -> i64
+  (str! (cat "span " (str sp) " " (str n)) (str-of (b/bencode-emit-bstr-into (vec-of (pad 20)) 0 (vec-of "spam") sp n)) (pad 20)))
+
+;; Emit `d<key>i<n>ee` piece by piece and validate it.
+(def test-compose () -> i64
+  (let* ((k (vec-of "xxkeyxx")) ((o1 !u8-vec) (b/bencode-emit-bstr-into (vec-of (cat "d" (pad 26))) 1 k 2 3))
+         ((o2 !u8-vec) (u8-vec-set (b/bencode-emit-int-into o1 6 -9223372036854775808) 26 101))
+         ((w !i64-vec) (b/bencode-validate-into o2 0 27 27 1 3 2 (dirty 1))))
+    (failed! "compose, room refused" w -4 6)))
+
+;; Integers, strings, refusals and composition.
+(def test-emitters () -> i64
+  (let* ((imax 1152921504606846975) (imin -1152921504606846976) (src (ramp 0 1200 (strbuf-new 1200))))
+    (progn
+      (int! 0) (powers 1 0) (int! 42) (int! 1152921504606846975) (int! 1152921504606846976) (int! 1152921504606846977)
+      (int! 1234567890123456789) (int! 9223372036854775806) (int! 9223372036854775807)
+      (int-at -9223372036854775808 0) (int-at -9223372036854775808 9)
+      (eq! "int min size" (b/bencode-int-wire-size -9223372036854775808) 22)
+      (int-refused 9223372036854775808) (int-refused -9223372036854775809) (int-refused 18446744073709551616)
+      (int-refused -18446744073709551616) (int-refused 18446744073709551621) (int-refused 1000000000000000000000000000000)
+      (lengths src 0)
+      (wp! -1) (wp! imin) (wp! 18) (wp! 20) (wp! 21) (wp! imax)
+      (span! -1 2) (span! imin 2) (span! 0 5) (span! 1 4) (span! 4 1) (span! 5 0) (span! 0 -1) (span! 0 imin) (span! imax 1)
+      (span! 1 imax) (span! imax imax) (bstr-at "spam" 4 0 0) (bstr-at "spam" 3 1 0)
+      (eq! "bstr max" (b/bencode-bstr-wire-size 1152921504606846955) imax)
+      (eq! "bstr max+1" (b/bencode-bstr-wire-size 1152921504606846956) -1) (eq! "bstr imax" (b/bencode-bstr-wire-size imax) -1)
+      (eq! "bstr -1" (b/bencode-bstr-wire-size -1) -1) (eq! "bstr imin" (b/bencode-bstr-wire-size imin) -1)
+      (test-compose))))
+
+;; Every code has its own message, and other values share one.
+(def- messages ((i i64) (seen str)) -> i64
+  (if (fx> i 15) 0
+    (let ((m (cat "|" (b/bencode-err-msg (fx- 0 i)) "|")))
+      (progn (ok! (cat "message " (str i)) (fx< (string-find seen m 0) 0)) (messages (fx+ i 1) (cat seen m))))))
+
+;; ============================================================================
+;; Allocation probe and entry point
+;; ============================================================================
+
+;; One pass over the non-allocating entry points with caller-owned buffers, `n` times; returns how many went wrong.
+(def- spin ((n i64) (good &u8-vec) (bad &u8-vec) (low int) (out !u8-vec) (w !i64-vec) (wrong i64)) -> i64
+  (if (fx<= n 0) wrong
+    (let* (((w1 !i64-vec) (b/bencode-validate-into bad 0 (u8-vec-len bad) 999 8 99 0 w)) (r1 (b/bencode-meta-rc w1))
+           ((w2 !i64-vec) (b/bencode-validate-into good 0 (u8-vec-len good) 999 8 99 0 w1)) (r2 (b/bencode-meta-rc w2))
+           ((o1 !u8-vec) (b/bencode-emit-int-into out 0 low)) (r3 (b/bencode-int-wire-size low))
+           ((w3 !i64-vec) (b/bencode-validate-into o1 0 22 22 0 1 0 w2)) (r4 (b/bencode-meta-rc w3))
+           ((o2 !u8-vec) (b/bencode-emit-bstr-into o1 0 good 0 30))
+           (ok (and (fx= r1 -12) (fx= r2 0) (fx= r3 22) (fx= r4 0) (fx= (u8-vec-ref o2 2) 58))))
+      (spin (fx- n 1) good bad low o2 w3 (if ok wrong (fx+ wrong 1))))))
+
+;; `n` passes over a torrent, a duplicate key, -2^63 and a 30-byte string.
+(def- bencode-gc-loop ((n i64)) -> i64
+  (spin n (vec-of (torrent)) (vec-of "d1:ad1:bi1ee1:ai-9223372036854775808ee") -9223372036854775808 (u8-vec-make 40 0) (b/bencode-work-new 8) 0))
+
+;; Setup cost alone, the baseline for `gc-probe-10000`.
+(def gc-probe-0 () -> str
+  (if (fx= (bencode-gc-loop 0) 0) "BENCODE_GC_OK" "BENCODE_GC_BAD"))
+
+;; The same setup plus 10,000 passes; the runner bounds its total allocation far below one word per pass.
+(def gc-probe-10000 () -> str
+  (if (fx= (bencode-gc-loop 10000) 0) "BENCODE_GC_OK" "BENCODE_GC_BAD"))
+
+;; Sum of the codes of `n` calls of `bencode-validate` on `v` from `start`, for at most 100,000 levels.
+(def- validate-times ((n i64) (v &u8-vec) (start i64) (max-len i64) (max-items i64) (flags i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (validate-times (fx- n 1) v start max-len max-items flags
+      (fx+ acc (b/bencode-validate v start (u8-vec-len v) max-len 100000 max-items flags)))))
+
+;; 1,000 refusals of 100,001 bytes; one buffer for 100,000 levels would take 1.6 MB.
+(def gc-refuse-1000 () -> str
+  (if (fx= (validate-times 1000 (u8-vec-make 100001 108) 0 100000 100000 0 0) -2000) "BENCODE_GC_OK" "BENCODE_GC_BAD"))
+
+;; 100 passes over a long text of which at most 10 items may be read, so 10 frames are enough.
+(def gc-items-100 () -> str
+  (if (fx= (validate-times 100 (empty-then-junk 100001) 0 100001 10 2 0) 0) "BENCODE_GC_OK" "BENCODE_GC_BAD"))
+
+;; 100 passes over the last 2 of 100,001 bytes, so 2 frames are enough.
+(def gc-tail-100 () -> str
+  (if (fx= (validate-times 100 (u8-vec-set (u8-vec-make 100001 48) 100000 58) 99999 100001 100000 0 0) 0) "BENCODE_GC_OK"
+    "BENCODE_GC_BAD"))
+
+;; 1,000 calls each with a bad start, length budget, item budget and flag: -1 allocates nothing either.
+(def gc-bad-args-1000 () -> str
+  (let* ((v (vec-of "d1:ai1ee")) (a (validate-times 1000 v -1 99 99 0 0)) (b (validate-times 1000 v 0 -1 99 0 a))
+         (c (validate-times 1000 v 0 99 -1 0 b)))
+    (if (fx= (validate-times 1000 v 0 99 99 4 c) -4000) "BENCODE_GC_OK" "BENCODE_GC_BAD")))
+
+;; Sum of `n` reads of the result code in `w`.
+(def- rc-times ((n i64) (w &i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc (rc-times (fx- n 1) w (fx+ acc (b/bencode-meta-rc w)))))
+
+;; 10,000 reads each of 2^63-1, -2^63 and 2^60, which do not fit in an `i64` without a box.
+(def gc-foreign-rc-30000 () -> str
+  (let* ((a (rc-times 10000 (i64-vec-make 10 9223372036854775807) 0)) (b (rc-times 10000 (i64-vec-make 10 -9223372036854775808) a)))
+    (if (fx= (rc-times 10000 (i64-vec-make 10 1152921504606846976) b) -30000) "BENCODE_GC_OK" "BENCODE_GC_BAD")))
+
+;; "BENCODE_GC_OK" iff `v` is valid under budgets of 1,000,000 bytes, levels and items.
+(def- wide ((v &u8-vec) (flags i64)) -> str
+  (if (fx= (b/bencode-validate v 0 (u8-vec-len v) 1000000 1000000 1000000 flags) 0) "BENCODE_GC_OK" "BENCODE_GC_BAD"))
+
+;; Bytes of `head` followed by `n` letters `a`, without a string of that length.
+(def- head-then-a ((head str) (n i64)) -> !u8-vec
+  (put-str (u8-vec-make (fx+ (len head) n) 97) head 0))
+
+;; One byte string of 100,000 letters. The runner caps the heap at 1 MiB, less than one frame per byte would take.
+(def small-heap-flat () -> str
+  (wide (head-then-a "100000:" 100000) 0))
+
+;; An empty string with 100,000 bytes after it, under the same cap.
+(def small-heap-trailing () -> str
+  (wide (head-then-a "0:" 100000) 2))
+
+;; A byte string cut short, under the same cap: only -13 may lead to a second, larger buffer.
+(def small-heap-cut () -> str
+  (let ((v (head-then-a "100001:" 100000)))
+    (if (fx= (b/bencode-validate v 0 100007 1000000 1000000 1000000 0) -3) "BENCODE_GC_OK" "BENCODE_GC_BAD")))
+
+;; 80 levels in a short text: the second buffer has a frame per byte of the text, not per level of `max-depth`.
+(def small-heap-deep () -> str
+  (wide (vec-of (nested 80 "")) 0))
+
+;; Run every suite.
+(def main () -> str
+  (progn
+    (test-valid) (test-limits) (test-syntax) (test-semantics) (test-length-budget) (test-trailing) (test-reuse)
+    (test-arguments) (test-own-buffer) (test-deep) (test-retry) (test-emitters) (messages 0 (cat "|" (b/bencode-err-msg 1) "|"))
+    (str! "message unknown" (b/bencode-err-msg -16) (b/bencode-err-msg 1))
+    (test-reference) (eq! "reuse" (bencode-gc-loop 100) 0)
+    (str! "flat" (small-heap-flat) "BENCODE_GC_OK") (str! "trailing" (small-heap-trailing) "BENCODE_GC_OK")
+    "BENCODE_CHECKED_OK ALL_TESTS_PASSED"))

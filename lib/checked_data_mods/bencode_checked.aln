@@ -1,0 +1,373 @@
+;;; Pure, zero-GC strict canonical Bencode (BitTorrent BEP 3) validator and integer / byte-string emitters
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, no imports, one self-tail scan loop, no recursion on input).
+;;;
+;;; Grammar: `i<n>e` integers, `<len>:<bytes>` byte strings, `l<item>*e` lists, `d(<bstr><item>)*e` dictionaries.
+;;; Only the canonical spelling is accepted: no leading zeros, `+`, `-0` or empty numbers, integers within
+;;; [-2^63, 2^63-1], and dictionary keys in strictly ascending raw unsigned byte order (so no duplicates). Flags:
+;;;   1 ALLOW-UNSORTED-KEYS   skip the key comparison, so neither key order nor duplicate keys are checked
+;;;   2 ALLOW-TRAILING-BYTES  stop after the root item; add slot 0 to `start` to read the next one from a stream
+;;; Any other bit is -1. Budgets, all >= 0: `max-len` bytes in `[start, end)`, `max-depth` open lists and
+;;; dictionaries (0 allows only a scalar root), and `max-items` items of every kind, dictionary keys included.
+;;; `max-len` covers the whole span up to `end` under flag 2 too, not just the item that is read.
+;;;
+;;; Error codes (`bencode-valid?` iff 0). The length budget comes first, then the scan goes left to right and the
+;;; first failure wins. Offsets are absolute.
+;;;   -1  bad bounds, budgets, flags or work buffer (offset -1)
+;;;   -2  longer than `max-len` (offset `start + max-len`), whatever the bytes are
+;;;   -3  `end` reached inside an item, or no item at all (offset `end`)
+;;;   -4  no item starts with this byte
+;;;   -5  malformed integer            -6  integer outside [-2^63, 2^63-1]
+;;;   -7  malformed string length      -8  string length above 2^63-1
+;;;   -9  dictionary key is not a byte string        -10 `e` where the value of a key belongs
+;;;   -11 key sorts before the previous one          -12 key equals the previous one
+;;;   -13 deeper than `max-depth`      -14 more than `max-items`
+;;;   -15 bytes after the root item
+;;; Codes -4..-10 and -15 point at the first byte that cannot be accepted. Codes -11..-14 point at the first byte
+;;; of the refused item; a key is compared once it is complete, and an item is counted before its depth is checked.
+;;;
+;;; Work buffer (one caller-owned `!i64-vec` of at least `10 + 2 * max-depth` slots, reusable without clearing):
+;;; [0] bytes consumed, [1] items, [2] deepest nesting, [3] dictionaries, [4] lists, [5] integers, [6] byte
+;;; strings, [7] KIND-* of the root, [8] error code or 0, [9] error offset, or on success the offset just past the
+;;; root. Every call rewrites these ten; on error slots 0..7 are -1. The slots from 10 on are the parser stack.
+;;; No vector holds more than 16,777,211 frames, so text nested deeper than that always returns -13, whatever
+;;; `max-depth` is, unless an earlier byte or another budget fails first.
+;;; It is one buffer because a function can hand back only one unique (`!`) value, and a stack that is not handed
+;;; back could not be reused. A buffer under 10 slots is left as it is, and `bencode-meta-rc` reports -1 for it.
+;;;
+;;; Emitters leave `out` untouched on any error. A write at `wp` fits iff `wp` >= 0 and the wire size is >= 0 and
+;;; at most `(u8-vec-len out) - wp`. The integer is an `int` because Alien's `i64` holds only 61 bits.
+;;;
+;;; Arithmetic on `i64` uses the `fx` forms, which wrap at 61 bits, so every step is bounded first: offsets and
+;;; counts by a buffer length, digits by `push-digit`, sizes by an explicit limit. Only the `int` of the integer
+;;; emitter keeps the general comparisons, because the `fx` ones trap outside 61 bits.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module bencode_checked
+  (export FLAG-ALLOW-UNSORTED-KEYS FLAG-ALLOW-TRAILING-BYTES KIND-INT KIND-BSTR KIND-LIST KIND-DICT
+          bencode-work-len bencode-work-new bencode-meta-rc bencode-err-msg
+          bencode-validate-into bencode-validate bencode-valid?
+          bencode-int-wire-size bencode-emit-int-into bencode-bstr-wire-size bencode-emit-bstr-into)
+
+  ;; ============================================================================
+  ;; 1. Flags and kinds
+  ;; ============================================================================
+
+  ;; Accept dictionary keys in any order, duplicates included.
+  (def FLAG-ALLOW-UNSORTED-KEYS () -> i64 1)
+  ;; Accept bytes after the root item.
+  (def FLAG-ALLOW-TRAILING-BYTES () -> i64 2)
+  ;; Root is an integer.
+  (def KIND-INT () -> i64 1)
+  ;; Root is a byte string.
+  (def KIND-BSTR () -> i64 2)
+  ;; Root is a list.
+  (def KIND-LIST () -> i64 3)
+  ;; Root is a dictionary.
+  (def KIND-DICT () -> i64 4)
+
+  ;; ============================================================================
+  ;; 2. Bounds, buffer access and the work buffer
+  ;; ============================================================================
+
+  ;; True iff `[pos .. pos+n)` lies in a buffer of length `blen`. Nothing here can overflow.
+  (def- span-ok? ((blen i64) (pos i64) (n i64)) -> bool
+    (and (fx>= pos 0) (fx<= pos blen) (fx>= n 0) (fx<= n (fx- blen pos))))
+
+  ;; Byte `i`, or 0 when out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Store byte `b` at `i`; out-of-range arguments change nothing.
+  (def- put-u8 ((out !u8-vec) (i i64) (b i64)) -> !u8-vec
+    (if (and (fx>= i 0) (fx< i (u8-vec-len out)) (fx>= b 0) (fx<= b 255)) (u8-vec-set out i b) out))
+
+  ;; Slot `i`, or -1 when out of bounds. A macro, because a call between two stores would cost the second one
+  ;; its proof that `w` can be updated in place.
+  (defmacro get-i64 (w i)
+    `(let ((ix ,i)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len ,w))) (i64-vec-ref ,w ix) -1)))
+
+  ;; Store `v` in slot `i`; an out-of-range slot changes nothing.
+  (def- put-i64 ((w !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len w))) (i64-vec-set w i v) w))
+
+  ;; Slots needed for `max-depth`, or -1 when it is negative or the size would leave the i64 range.
+  (def bencode-work-len ((max-depth i64)) -> i64
+    (if (or (fx< max-depth 0) (fx> max-depth 576460752303423482)) -1 (fx+ 10 (fx* 2 max-depth))))
+
+  ;; Fresh work buffer for `max-depth`, all -1 (reads as an error until it is filled). A negative `max-depth` or one
+  ;; above 576,460,752,303,423,482 gives 10 slots. One in 16,777,212..576,460,752,303,423,482 raises "Vector size out
+  ;; of range", and a smaller one runs out of memory where the heap cannot hold it, as on Wasm.
+  (def bencode-work-new ((max-depth i64)) -> !i64-vec
+    (let ((n (bencode-work-len max-depth))) (i64-vec-make (if (fx< n 10) 10 n) -1)))
+
+  ;; Result code held in `w`: 0 or a negative error (-1 for a short buffer or an impossible code). A foreign slot
+  ;; can hold a full 64-bit word, which `fx` comparisons would trap on and a `let` would box; `u64` ones do neither.
+  (def bencode-meta-rc ((w &i64-vec)) -> i64
+    (if (and (fx>= (i64-vec-len w) 10) (u64<= (u64- 0 (i64-vec-ref w 8)) 15)) (i64-vec-ref w 8) -1))
+
+  ;; Set slots 0..7 to `v`, slot 8 to `rc` and slot 9 to `off`.
+  (def- meta-fill ((w !i64-vec) (v i64) (rc i64) (off i64)) -> !i64-vec
+    (let* (((w1 !i64-vec) (put-i64 (put-i64 (put-i64 (put-i64 w 0 v) 1 v) 2 v) 3 v))
+           ((w2 !i64-vec) (put-i64 (put-i64 (put-i64 (put-i64 w1 4 v) 5 v) 6 v) 7 v)))
+      (put-i64 (put-i64 w2 8 rc) 9 off)))
+
+  ;; Record error `rc` at offset `off`.
+  (def- fail ((w !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (meta-fill w -1 rc off))
+
+  ;; ============================================================================
+  ;; 3. Number scanners. They return the offset after the token, or `-(offset * 16 + n)` for error code `-n`.
+  ;; ============================================================================
+
+  ;; Pack error `-n` at `off` (`off * 16 + n` stays in 61 bits below 2^56 bytes, far above any buffer length).
+  (def- fault ((off i64) (n i64)) -> i64
+    (fx- (fx+ (fx* off 16) n)))
+
+  ;; Record a packed error.
+  (def- fail-packed ((w !i64-vec) (r i64)) -> !i64-vec
+    (let ((x (fx- r))) (fail w (fx- (fxand x 15)) (fxshr x 4))))
+
+  ;; True iff `b` is an ASCII digit.
+  (def- digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True iff `v * 10 + d` exceeds 2^63 - 8 + `last`. 922337203685477580 is 2^63 / 10 rounded down.
+  (def- over? ((v i64) (d i64) (last i64)) -> bool
+    (or (fx> v 922337203685477580) (and (fx= v 922337203685477580) (fx> d last))))
+
+  ;; `v * 10 + d`, or a value for which every further digit is `over?` once the product could leave 61 bits.
+  (def- push-digit ((v i64) (d i64)) -> i64
+    (if (fx> v 92233720368547758) 922337203685477581 (fx+ (fx* v 10) d)))
+
+  ;; Offset after the `v` payload bytes that start at `q`, or -3 when they do not fit before `end`.
+  (def- payload-end ((q i64) (end i64) (v i64)) -> i64
+    (if (fx> v (fx- end q)) (fault end 3) (fx+ q v)))
+
+  ;; Read digits from `q` after a first digit of value `v`, up to the byte `term`: `e` of an integer or `:` of a
+  ;; string length. `last` is the largest final digit at the 2^63 limit. A digit after `v` = 0 is a leading zero.
+  (def- digits-loop ((buf &u8-vec) (q i64) (end i64) (v i64) (last i64) (term i64)) -> i64
+    (decreases (fx- end q))
+    (if (fx>= q end) (fault end 3)
+      (let ((b (get-u8 buf q)) (n (if (fx= term 58) 7 5)))
+        (cond
+          ((fx= b term) (if (fx= term 58) (payload-end (fx+ q 1) end v) (fx+ q 1)))
+          ((or (not (digit? b)) (fx= v 0)) (fault q n))
+          ((over? v (fx- b 48) last) (fault q (fx+ n 1)))
+          (t (digits-loop buf (fx+ q 1) end (push-digit v (fx- b 48)) last term))))))
+
+  ;; Scan the rest of an integer from `q`, its first digit; `neg` is 1 after a `-`, else 0.
+  (def- scan-digits ((buf &u8-vec) (q i64) (end i64) (neg i64)) -> i64
+    (if (fx>= q end) (fault end 3)
+      (let ((b (get-u8 buf q)))
+        (if (or (not (digit? b)) (and (fx= neg 1) (fx= b 48))) (fault q 5)
+          (digits-loop buf (fx+ q 1) end (fx- b 48) (fx+ 7 neg) 101)))))
+
+  ;; Scan the integer whose `i` is at `p`. A `-` found at `end` itself does no harm: -3 follows either way.
+  (def- scan-int ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((neg (if (fx= (get-u8 buf (fx+ p 1)) 45) 1 0)))
+      (scan-digits buf (fx+ p (fx+ 1 neg)) end neg)))
+
+  ;; Scan the byte string whose first length digit is at `p`.
+  (def- scan-bstr ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (digits-loop buf (fx+ p 1) end (fx- (get-u8 buf p) 48) 7 58))
+
+  ;; ============================================================================
+  ;; 4. Frames and counters. Frame `sp` (1 is the outermost) has two slots, the bounds of the previous key's
+  ;;    payload. The first one is 0 in a dictionary without a key and -1 in a list; no payload starts before 3.
+  ;; ============================================================================
+
+  ;; First slot of frame `sp`.
+  (def- frame ((sp i64)) -> i64
+    (fx+ 8 (fx* 2 sp)))
+
+  ;; Remember `[s, q)` as the previous key of frame `sp`.
+  (def- put-key ((w !i64-vec) (sp i64) (s i64) (q i64)) -> !i64-vec
+    (put-i64 (put-i64 w (frame sp) s) (fx+ (frame sp) 1) q))
+
+  ;; Count one item in slot `slot` and in the total; the first item gives the root kind.
+  (def- count-item ((w !i64-vec) (slot i64) (kind i64)) -> !i64-vec
+    (let* ((n (get-i64 w 1)) (c (get-i64 w slot))
+           ((w1 !i64-vec) (if (fx= n 0) (put-i64 w 7 kind) w)))
+      (put-i64 (put-i64 w1 1 (fx+ n 1)) slot (fx+ c 1))))
+
+  ;; Count the container that starts with `b` and open frame `sp` for it.
+  (def- open-frame ((w !i64-vec) (sp i64) (b i64)) -> !i64-vec
+    (let* ((dict (fx= b 100))
+           ((w1 !i64-vec) (if dict (count-item w 3 4) (count-item w 4 3)))
+           ((w2 !i64-vec) (if (fx> sp (get-i64 w1 2)) (put-i64 w1 2 sp) w1)))
+      (put-i64 w2 (frame sp) (if dict 0 -1))))
+
+  ;; Offset after the `:` of the byte string at `p` that ends at `q`.
+  (def- payload-start ((buf &u8-vec) (p i64) (q i64)) -> i64
+    (decreases (fx- q p))
+    (if (or (fx>= p q) (fx= (get-u8 buf p) 58)) (fx+ p 1) (payload-start buf (fx+ p 1) q)))
+
+  ;; 1, 0 or -1 as `buf[b..bend)` sorts after, equal to or before `buf[a..aend)` by unsigned bytes.
+  (def- compare-loop ((buf &u8-vec) (a i64) (aend i64) (b i64) (bend i64)) -> i64
+    (decreases (fx- bend b))
+    (cond
+      ((fx>= b bend) (if (fx>= a aend) 0 -1))
+      ((fx>= a aend) 1)
+      (t (let ((x (get-u8 buf a)) (y (get-u8 buf b)))
+           (cond ((fx> y x) 1) ((fx< y x) -1) (t (compare-loop buf (fx+ a 1) aend (fx+ b 1) bend)))))))
+
+  ;; Order of the key `buf[s..q)` against the previous key of frame `sp`, or 1 when there is nothing to check.
+  (def- key-order ((buf &u8-vec) (s i64) (q i64) (sp i64) (flags i64) (w &i64-vec)) -> i64
+    (let ((a (get-i64 w (frame sp))))
+      (if (or (fx= a 0) (not (fx= (fxand flags 1) 0))) 1
+        (compare-loop buf a (get-i64 w (fx+ (frame sp) 1)) s q))))
+
+  ;; ============================================================================
+  ;; 5. Validator
+  ;; ============================================================================
+
+  ;; Scan `buf[p..end)` with `sp` frames open. State `st`: 0 an item is due (the root, or the value of a key),
+  ;; 1 an element, a key or `e` is due in frame `sp`, 2 the root is complete.
+  (def- scan-loop ((buf &u8-vec) (p i64) (end i64) (sp i64) (st i64) (max-depth i64) (max-items i64) (flags i64)
+                   (w !i64-vec)) -> !i64-vec
+    (decreases (fx- end p))
+    (let ((b (get-u8 buf p)) (full (fx>= (get-i64 w 1) max-items)))
+      (cond
+        ((fx= st 2)
+         (if (or (fx>= p end) (not (fx= (fxand flags 2) 0))) (put-i64 w 9 p) (fail w -15 p)))
+        ((fx>= p end) (fail w -3 end))
+        ((and (fx= st 1) (fx= b 101))
+         (scan-loop buf (fx+ p 1) end (fx- sp 1) (if (fx= sp 1) 2 1) max-depth max-items flags w))
+        ((and (fx= st 1) (fx>= (get-i64 w (frame sp)) 0))
+         (cond
+           ((not (digit? b)) (fail w -9 p))
+           (full (fail w -14 p))
+           (t
+            (let ((q (scan-bstr buf p end)))
+              (if (fx< q 0) (fail-packed w q)
+                (let* ((s (payload-start buf p q)) (order (key-order buf s q sp flags w)))
+                  (if (fx< order 1) (fail w (if (fx= order 0) -12 -11) p)
+                    (scan-loop buf q end sp 0 max-depth max-items flags
+                               (put-key (count-item w 6 2) sp s q)))))))))
+        ((and (fx= b 101) (fx> sp 0) (fx= st 0)) (fail w -10 p))
+        ((not (or (fx= b 105) (fx= b 108) (fx= b 100) (digit? b))) (fail w -4 p))
+        (full (fail w -14 p))
+        ((or (fx= b 108) (fx= b 100))
+         (if (fx>= sp max-depth) (fail w -13 p)
+           (scan-loop buf (fx+ p 1) end (fx+ sp 1) 1 max-depth max-items flags (open-frame w (fx+ sp 1) b))))
+        (t
+         (let ((q (if (fx= b 105) (scan-int buf p end) (scan-bstr buf p end))))
+           (if (fx< q 0) (fail-packed w q)
+             (scan-loop buf q end sp (if (fx= sp 0) 2 1) max-depth max-items flags
+                        (if (fx= b 105) (count-item w 5 1) (count-item w 6 2)))))))))
+
+  ;; True iff the span, the budgets and the flags are usable.
+  (def- args-ok? ((blen i64) (start i64) (end i64) (max-len i64) (max-depth i64) (max-items i64) (flags i64)) -> bool
+    (and (fx>= start 0) (fx<= start end) (fx<= end blen)
+         (fx>= max-len 0) (fx>= max-depth 0) (fx>= max-items 0) (fx>= flags 0) (fx<= flags 3)))
+
+  ;; Validate `buf[start..end)` and fill the first ten slots of `w`. Allocates nothing.
+  (def bencode-validate-into ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64) (max-items i64)
+                              (flags i64) (w !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len w) 10) w)
+      ((or (not (args-ok? (u8-vec-len buf) start end max-len max-depth max-items flags))
+           (fx> max-depth (fxshr (fx- (i64-vec-len w) 10) 1)))
+       (fail w -1 -1))
+      ((fx> (fx- end start) max-len) (fail w -2 (fx+ start max-len)))
+      (t
+       (let (((w1 !i64-vec) (scan-loop buf start end 0 0 max-depth max-items flags (meta-fill w 0 0 0))))
+         (if (fx= (get-i64 w1 8) 0)
+           (let ((n (fx- (get-i64 w1 9) start))) (put-i64 w1 0 n))
+           w1)))))
+
+  ;; Smaller of `a` and `b`.
+  (def- lesser ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Result code only: 0 or -1..-15. Codes -1 and -2 allocate nothing. Otherwise the work buffer starts with at most
+  ;; 64 frames (about 1 KB). Only a text nested deeper is read again, with a frame for as many levels as `max-depth`,
+  ;; `max-items` and the bytes of the text allow, at most 16,777,211 (the most a buffer holds, so -13 beyond that).
+  (def bencode-validate ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64) (max-items i64)
+                         (flags i64)) -> i64
+    (cond
+      ((not (args-ok? (u8-vec-len buf) start end max-len max-depth max-items flags)) -1)
+      ((fx> (fx- end start) max-len) -2)
+      (t
+       (let* ((depth (lesser (lesser max-depth 16777211) (lesser max-items (fx- end start))))
+              (small-depth (if (fx> depth 64) 64 depth))
+              (rc (bencode-meta-rc
+                    (bencode-validate-into buf start end max-len small-depth max-items flags (bencode-work-new small-depth)))))
+         (if (and (fx= rc -13) (fx> depth 64))
+           (bencode-meta-rc (bencode-validate-into buf start end max-len depth max-items flags (bencode-work-new depth)))
+           rc)))))
+
+  ;; True iff `bencode-validate` returns 0.
+  (def bencode-valid? ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64) (max-items i64)
+                       (flags i64)) -> bool
+    (fx= (bencode-validate buf start end max-len max-depth max-items flags) 0))
+
+  ;; ============================================================================
+  ;; 6. Canonical emitters
+  ;; ============================================================================
+
+  ;; Narrow a value known to fit in 61 bits.
+  (def- narrow ((x int)) -> i64
+    (if (fixnump x) x 0))
+
+  ;; |n| / 10 for any 64-bit `n`. The magnitude of -2^63 exists only as an unsigned word, so it is never negated
+  ;; as a signed one, and it stays unboxed because it does not leave the expression.
+  (def- tenth ((n int)) -> i64
+    (narrow (if (< n 0) (u64-div (u64- 0 n) 10) (u64-div n 10))))
+
+  ;; Last decimal digit of |n| for any 64-bit `n`.
+  (def- last-digit ((n int)) -> i64
+    (narrow (if (< n 0) (u64-rem (u64- 0 n) 10) (u64-rem n 10))))
+
+  ;; `k` plus the number of decimal digits of `v`, counting none for 0.
+  (def- count-digits ((v i64) (k i64)) -> i64
+    (decreases v)
+    (if (fx<= v 0) k (count-digits (fx/ v 10) (fx+ k 1))))
+
+  ;; Write the decimal digits of `v` so that the last one lands at `q`; writes nothing for 0.
+  (def- put-digits ((out !u8-vec) (q i64) (v i64)) -> !u8-vec
+    (decreases v)
+    (if (fx<= v 0) out (put-digits (put-u8 out q (fx+ 48 (fxmod v 10))) (fx- q 1) (fx/ v 10))))
+
+  ;; Exact size of `i<n>e`, or -1 when `n` is outside [-2^63, 2^63-1].
+  (def bencode-int-wire-size ((n int)) -> i64
+    (if (or (< n -9223372036854775808) (> n 9223372036854775807)) -1
+      (fx+ (count-digits (tenth n) 3) (if (< n 0) 1 0))))
+
+  ;; Write `i<n>e` at `out[wp..)`, or leave `out` untouched when `n` is out of range or does not fit.
+  (def bencode-emit-int-into ((out !u8-vec) (wp i64) (n int)) -> !u8-vec
+    (let ((size (bencode-int-wire-size n)))
+      (if (not (span-ok? (u8-vec-len out) wp size)) out
+        (let* ((e (fx+ wp (fx- size 1))) (rest (tenth n)) (last (fx+ 48 (last-digit n)))
+               ((o1 !u8-vec) (put-u8 (put-u8 (put-u8 out wp 105) (fx+ wp 1) 45) e 101)))
+          ;; The `-` is overwritten by the first digit unless `n` is negative.
+          (put-digits (put-u8 o1 (fx- e 1) last) (fx- e 2) rest)))))
+
+  ;; Exact size of `<n>:` plus `n` bytes, or -1 when `n` is negative or the size would exceed 2^60-1.
+  (def bencode-bstr-wire-size ((n i64)) -> i64
+    (if (or (fx< n 0) (fx> n 1152921504606846955)) -1
+      (fx+ n (count-digits (fx/ n 10) 2))))
+
+  ;; Copy `n` bytes from `src[sp..)` to `out[wp..)`.
+  (def- copy-loop ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64)) -> !u8-vec
+    (decreases n)
+    (if (fx<= n 0) out (copy-loop (put-u8 out wp (get-u8 src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- n 1))))
+
+  ;; Write the byte string `src[sp..sp+n)` at `out[wp..)`, or leave `out` untouched when a span is out of bounds.
+  (def bencode-emit-bstr-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64)) -> !u8-vec
+    (let ((size (bencode-bstr-wire-size n)))
+      (if (or (not (span-ok? (u8-vec-len src) sp n)) (not (span-ok? (u8-vec-len out) wp size))) out
+        (let* ((c (fx+ wp (fx- (fx- size n) 1)))
+               ((o1 !u8-vec) (put-u8 (put-u8 out c 58) (fx- c 1) (fx+ 48 (fxmod n 10)))))
+          (copy-loop (put-digits o1 (fx- c 2) (fx/ n 10)) (fx+ c 1) src sp n)))))
+
+  ;; Short description of a result code.
+  (def bencode-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok") (-1 "bad bounds, budgets, flags or work buffer") (-2 "longer than max-len")
+      (-3 "input ends inside an item") (-4 "no item starts with this byte") (-5 "malformed integer")
+      (-6 "integer outside the 64-bit range") (-7 "malformed string length")
+      (-8 "string length above the 64-bit range") (-9 "dictionary key is not a byte string")
+      (-10 "dictionary key without a value") (-11 "dictionary keys out of order") (-12 "duplicate dictionary key")
+      (-13 "nested deeper than max-depth") (-14 "more than max-items items") (-15 "bytes after the root item")
+      (else "unknown bencode_checked error"))))
