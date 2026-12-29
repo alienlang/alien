@@ -13,6 +13,7 @@
 ;;;   5. Fail-closed compiler negative tests & `alien-ir-verify --strict-unpriv` forged-MIR negative tests.
 ;;;   6. Live x86-64 and AArch64 call matrix against C prototypes (mixed widths, spills, variadic floats, output slots).
 ;;;   7. Source-level accept and reject pairs for prototypes, aliasing, borrowed atomics and pointer casts.
+;;;   8. Discarded narrow integer results from direct C calls and external leaf calls.
 
 (import sh :as sh)
 (import str :as s)
@@ -877,6 +878,42 @@
     (ec-inner-zero-case alien irv d "x86-64-linux" "(6 \"ne\"" "(6 \"e\"")
     (ec-inner-zero-case alien irv d "aarch64-linux" "(cbnz 0" "(cbz 0")))
 
+;; Match call instructions rather than merely the external symbol declarations in a native MIR dump.
+(def- ec-call-ops ((op str) (syms (list str))) -> (list str)
+  (if (null syms) nil (cons (cat op (car syms) "\")") (ec-call-ops op (cdr syms)))))
+
+;; Compile and verify both narrow-return call forms at each supported optimization level.
+(def- ec-drop-opt ((alien str) (irv str) (d str) (tgt str) (opt str)) -> bool (!io !exec !fs-rw)
+  (let* ((wasm (equal tgt "wasm32-none")) (src (cat d "/drop.als")) (mir (cat d "/drop.mir"))
+         (obj (cat d "/drop.o")) (lab (cat tgt " " opt " discarded foreign call results"))
+         (host (if wasm " :module \"host\"" ""))
+         (syms '("leaf_i32" "leaf_u32" "c_i32" "c_u32" "c_i16" "c_u16" "c_i8" "c_u8")))
+    (write-file src (cat
+      "(extern-leaf l-i32 \"leaf_i32\" () -> i32" host ")\n"
+      "(extern-leaf l-u32 \"leaf_u32\" () -> u32" host ")\n"
+      "(def discard_leaf () -> void (call-leaf l-i32) (call-leaf l-u32))\n"
+      "(extern-c c-i32 \"c_i32\" () -> i32)\n(extern-c c-u32 \"c_u32\" () -> u32)\n"
+      "(extern-c c-i16 \"c_i16\" () -> i16)\n(extern-c c-u16 \"c_u16\" () -> u16)\n"
+      "(extern-c c-i8 \"c_i8\" () -> i8)\n(extern-c c-u8 \"c_u8\" () -> u8)\n"
+      "(def discard_direct () -> void (c-i32) (c-u32) (c-i16) (c-u16) (c-i8) (c-u8))\n"))
+    (ec-ok (cat lab " --verify-ir")
+      (append (list alien "--target" tgt opt "--file" src "--out-obj" obj "--allow-extern-c" "--verify-ir" "--ir-verify-bin" irv)
+        (if wasm '("--allow-wasm-import" "host.leaf_i32:->i32,host.leaf_u32:->i32")
+          (list "--allow-extern-leaf" "leaf_i32:0:gpr,leaf_u32:0:gpr" "--emit-mir" mir))))
+    (if wasm
+      (ec-check-syms-loop lab (read-file obj) syms)
+      (let ((op (if (equal tgt "x86-64-none") "(9 \"" "(bl \"")))
+        (ec-check-syms-loop lab (read-file mir) (ec-call-ops op syms))))))
+
+;; Exercise the two calls independently of runtime/linker availability.
+(def- run-suite-8-drop ((alien str) (irv str) (d str) (opts (list str))) -> bool (!io !exec !fs-rw)
+  (if (null opts) t
+    (progn
+      (ec-drop-opt alien irv d "x86-64-none" (car opts))
+      (ec-drop-opt alien irv d "aarch64-none" (car opts))
+      (ec-drop-opt alien irv d "wasm32-none" (car opts))
+      (run-suite-8-drop alien irv d (cdr opts)))))
+
 ;; Suite entrypoint: run every suite and clean up temporary workspace on exit.
 (def main () -> i64 (!io !exec !fs-rw)
   (let* ((alien (ec-bin "ALIEN_BIN" "./build/alien"))
@@ -903,6 +940,7 @@
         (run-suite-5-neg-irv irv d)
         (run-suite-6-matrix alien irv cc lld qemu d)
         (run-suite-7-pairs alien irv d)
+        (run-suite-8-drop alien irv d '("-O1" "-O2" "-Os"))
         (ec-rmrf d)
         (print "ALL alien_s_extern_c_obj_test CHECKS PASSED")
         0))))

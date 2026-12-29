@@ -443,6 +443,29 @@
          (a7-ok "aarch64 LL/SC live qemu-aarch64 execution" (list qemu (cat wd "/a64_llsc.exe")))
          t)))))
 
+;; A constant release store may use mov-mi64 on x86-64, but must still address a naturally aligned full word.
+(def- a7-release-imm ((alien str) (irv str) (wd str)) -> bool (!io !exec !fs)
+  (let* ((src (a7-write wd "release.als" "(static-i64 g 0 :atomic)\n(def r1 () -> void (static-atomic-store-rel! g 0))\n"))
+         (mir (cat wd "/release.mir")) (obj (cat wd "/release.o"))
+         (args (list alien "--file" src "--out-obj" obj "--allow-static-mut" "--verify-ir" "--ir-verify-bin" irv "-O2")))
+    (a7-ok "x86-64 constant release store --verify-ir" (append args (list "--target" "x86-64-none" "--emit-mir" mir)))
+    (a7-ok "AArch64 constant release store --verify-ir" (append args '("--target" "aarch64-none")))
+    (a7-ok "Wasm32 constant release store --verify-ir" (append args '("--target" "wasm32-none" "--allow-wasm-atomics")))
+    (let ((body (read-file mir)) (store "(142 0 0 0)") (row "\".bss\" 8 8"))
+      (a7-chk "x86-64 uses a qword immediate store" (fx= (length (s/split-str body store)) 2))
+      (a7-chk "x86-64 has an aligned qword static row" (fx= (length (s/split-str body row)) 2))
+      (a7-fail "x86-64 rejects a partial-width store" "not a full-width offset-0 word access"
+        (a7-release-mut irv wd body store "(136 0 0 1)"))
+      (a7-fail "x86-64 rejects an out-of-bounds qword immediate store" "is not provably inside"
+        (a7-release-mut irv wd body store "(142 0 1 0)"))
+      (a7-fail "x86-64 rejects a misaligned atomic declaration" "not a naturally aligned static word"
+        (a7-release-mut irv wd body row "\".bss\" 8 4")))))
+
+;; Independently audit a single mutation of the verified x86-64 dump.
+(def- a7-release-mut ((irv str) (wd str) (body str) (from str) (to str)) -> (list str) !fs
+  (let ((mir (a7-write wd "release-mut.mir" (s/replace-all body from to))))
+    (list irv "--target" "x86-64-none" "--air-file" mir "--strict-unpriv" "--allow-static-mut")))
+
 ;; A live initialized static makes wasm-ld synthesize __wasm_init_memory; atomics never authorize a start function.
 (def- a7-shared-start ((alien str) (irv str) (lld str) (wd str)) -> bool (!io !fs !exec)
   (let ((src (a7-write wd "init.aln" (cat "(static-u8 counter 7 :atomic)\n"
@@ -680,6 +703,7 @@
           (a7-read-span alien wd "atomic-load-u8" "u8")
           (a7-run-x64 alien cc objdump wd src)
           (a7-run-a64 alien objdump clang lld qemu wd src)
+          (a7-release-imm alien irv wd)
           (a7-run-wasm alien irv lld node wd)
           (a7-run-tsan alien cc wd src)
           (a7-run-negs alien irv wd src)

@@ -1137,7 +1137,7 @@
             (xa-air-rt-s-expr-b1 x op exp-ty env fs)))
          (field-at (xa-fs-s3-expand-field-at x env fs))
          (link-addr (xa-fs-s3-expand-link-addr x env fs))
-         (call-leaf (if (fx>= (xa-list-len x) 2) (xa-air-rt-s-expand-call-leaf (nth 1 x) (cdr (cdr x)) env fs) (xa-air-rt-s-expr-b1 x op exp-ty env fs)))
+         (call-leaf (if (fx>= (xa-list-len x) 2) (xa-air-rt-s-expand-call-leaf (nth 1 x) (cdr (cdr x)) env fs nil) (xa-air-rt-s-expr-b1 x op exp-ty env fs)))
          (call-fn-ptr (if (fx>= (xa-list-len x) 2) (xa-air-rt-s-expand-call-fn-ptr (nth 1 x) (cdr (cdr x)) env fs nil) (xa-air-rt-s-expr-b1 x op exp-ty env fs)))
          ((slice-addr slice-null? ptr-null? ptr-addr sizeof alignof offsetof countof elem-sizeof)
           (cond
@@ -1708,7 +1708,7 @@
                          (error "Alien-S: unsupported statement or wrong operand count")))
         (let-mv (if (and (fx>= n 4) (xa-air-proper-list-p (nth 1 x))) (xa-air-rt-s-expand-let-mv x env fs brk)
                   (error "Alien-S: unsupported statement or wrong operand count")))
-        (call-leaf (if (fx>= n 2) (list (cdr (xa-air-rt-s-expand-call-leaf (nth 1 x) (cdr (cdr x)) env fs)) fs nil brk)
+        (call-leaf (if (fx>= n 2) (list (cdr (xa-air-rt-s-expand-call-leaf (nth 1 x) (cdr (cdr x)) env fs t)) fs nil brk)
                      (error "Alien-S: unsupported statement or wrong operand count")))
         (call-fn-ptr (if (fx>= n 2) (list (xa-air-rt-s-expand-call-fn-ptr (nth 1 x) (cdr (cdr x)) env fs t) fs nil brk)
                        (error "Alien-S: unsupported statement or wrong operand count")))
@@ -2598,9 +2598,9 @@
                  (seen1 (if (and ptr-p (not adr-p)) (xa-fs-p3-check-ptr-alias a (car pt) is-mut seen-sl "call-leaf") seen-sl)))
             (xa-air-rt-s-call-args (cdr args) (cdr kinds) env fs seen1 (fx+ widx 1) (cons ev acc) ext-p)))
          (t (error "Alien-S: internal invalid call-leaf parameter kind")))))))
-;; Selects a sync-bearing call when the checked module graph marks the callee as doing I/O or targeting an `extern-leaf`.
+;; Selects a sync-bearing call for I/O or `extern-leaf`, extending narrow external returns only when the value is used.
 ;; Enforces call-free `fpu-state-transfer`, rejects calling `hw-isr`/`hw-isr-err`, and closes `isr` calls to local `isr` leaves.
-(def- xa-air-rt-s-expand-call-leaf (callee args env fs)
+(def- xa-air-rt-s-expand-call-leaf (callee args env fs discard-p)
   (let* ((cnm (xa-air-rt-s-name callee))
          (ftbl (xa-sb-get-val "xa-s-fns" env))
          (e (if (null ftbl) nil (xa-sb-get cnm ftbl))))
@@ -2632,7 +2632,7 @@
                    ((eq v2rt 'f64) (if sync-p 'xa-s-call-leaf-f64-sync 'xa-s-call-leaf-f64))
                    (t (if sync-p 'xa-s-call-leaf-sync 'xa-s-call-leaf)))))
         (cons (if (or (xa-air-rt-s-ptr-ast-p ret-ty) (xa-air-rt-s-cfn-ty-p ret-ty)) ret-ty v2rt)
-              (xa-fs-p3-norm-ext-ret ret-ty ext-p env (cons op (cons target-sym (xa-air-rt-s-call-args-ext-pub args kinds env fs ext-p)))))))))
+              (xa-fs-p3-norm-ext-ret ret-ty (and ext-p (not discard-p)) env (cons op (cons target-sym (xa-air-rt-s-call-args-ext-pub args kinds env fs ext-p)))))))))
 ;; Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names ext-names ext-syms)`.
 (def- xa-air-rt-s-scan-mod (forms extc-m stbl ftbl edges defs names ext-names ext-syms ptr-bytes w64)
   (if (null forms)

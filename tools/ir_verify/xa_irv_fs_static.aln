@@ -1144,8 +1144,9 @@
     (else nil)))
 
 ;; True when x86-64 opcode `op` may touch an `:atomic` static word: full-width plain `mov`/`movzx` (u8 38/39, u16 245/144,
-;; u32 135/136, i64 2/3) or `lock` RMW (72/73/74, 146/147, 440..446); width and offset 0 are checked by xav-sd-saccess.
-(def- xav-sd-x64-aok-p ((op i64)) -> bool (case op ((2 3 38 39 135 136 144 245 72 73 74 146 147 440 441 442 443 444 445 446) t) (else nil)))
+;; u32 135/136, i64 2/3/142, where 142 stores a sign-extended imm32 to a qword) or `lock` RMW (72/73/74, 146/147,
+;; 440..446); width and offset 0 are checked by xav-sd-saccess.
+(def- xav-sd-x64-aok-p ((op i64)) -> bool (case op ((2 3 38 39 135 136 142 144 245 72 73 74 146 147 440 441 442 443 444 445 446) t) (else nil)))
 
 ;; Memory form of a base+displacement x86-64 opcode as `(kind vals dsts xmm-p)`, or nil.
 (def- xav-sd-x64-bd ((ins list) (k i64)) -> any
