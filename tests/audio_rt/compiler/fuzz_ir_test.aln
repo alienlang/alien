@@ -13,6 +13,9 @@
 (import audio_rt_pool_helpers :only (SubJob Out job pool-check))
 (import str :as s)
 (import audio_rt.ir :as ir)
+(import audio_rt.layout :as lay)
+(import audio_rt.wasm_layout :as wl)
+(import audio_rt.check :as ck)
 (import audio_rt.f32_exact :as fe)
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
@@ -24,6 +27,75 @@
 (import audio_rt_test_helpers :only (hex32))
 (import bridges.leaf_suite_helpers :only (map-l))
 (import audio_rt_host_helpers :only (find-qemu find-root-at check-clang-layouts))
+
+;; Pin independently specified values so shared evaluator/backend drift cannot agree with itself.
+(def- fuzz-equal ((label str) (got any) (want any)) -> bool
+  (if (equal got want) t (error (cat label " expected " (str want) ", got " (str got)))))
+
+;; A fixed, small layout pins the canonical description and an independently computed SHA-256 prefix.
+(def- check-layout-contract () -> bool
+  (let* ((rs (list (ir/make-region "p" (ir/EF32) 4 16 (ir/KParam) "")
+                   (ir/make-region "s" (ir/EF32) 8 16 (ir/KState) "fz")
+                   (ir/make-region "c" (ir/EF32) 4 16 (ir/KConst) "")))
+         (l (lay/layout-of rs)))
+    (fuzz-equal "layout description"
+      (lay/layout-description (lay/layout-placed l) (lay/layout-slab-bytes l) (lay/layout-slab-align l)
+                              (lay/layout-const-bytes l) (lay/layout-const-align l))
+      (cat "adsp-layout-v1\nheader:1347634241:0:4:8:16:128:256:260:384\nslab:512:128\nconst:16:16\n"
+           "p:param:f32:4:16:@s384\ns:state:f32:8:16:fz@s400\nc:const:f32:4:16:@c0\n"))
+    (fuzz-equal "layout hash" (lay/layout-hash l) 262015169418958643)
+    (fuzz-equal "valid layout" (lay/layout-violations rs l) nil)
+    (fuzz-equal "oversized region alignment"
+      (lay/region-violations (ir/make-region "wide" (ir/EF32) 1 8192 (ir/KState) "fz"))
+      '("region 'wide': the alignment must be a power of two of at most 4096 bytes"))))
+
+;; Pin vector storage widths and index traversal, including repeated variables nested under modular nodes.
+(def- check-ir-contract () -> bool
+  (fuzz-equal "i16 element bytes" (ir/elem-bytes (ir/EI16)) 2)
+  (fuzz-equal "i16 vector lanes" (ir/ty-lanes (ir/TI16x8)) 8)
+  (fuzz-equal "index variables"
+    (ir/iexpr-vars (ir/IAdd (ir/IVar "first")
+                    (ir/IMask 3 (ir/IClamp 0 7 (ir/IAdd (ir/IVar "second") (ir/IVar "first"))))))
+    '("first" "second"))
+  (fuzz-equal "wasm guard bytes" (wl/WASM-GUARD-BYTES) 16)
+  (fuzz-equal "wasm page bytes" (wl/WASM-PAGE-BYTES) 65536))
+
+;; Check invalid step diagnostics directly; valid-only fuzz generation cannot detect permissive validators.
+(def- check-step-case ((fused bool) (body (list ir/Stmt)) (want (list str))) -> bool
+  (let* ((st (ir/make-step "fz" (ir/SKFrame) 0 1 body))
+         (k (ir/make-kernel "contract" 64 0 1 '(48000) 6 8 4 fused 65536 nil (list st))))
+    (fuzz-equal "step contract" (ck/step-check k st) want)))
+
+;; Pair each rejection with a nearby valid boundary so an always-reject checker also fails.
+(def- check-step-contract () -> bool
+  (check-step-case t (list (ir/SLet "n" (ir/TI32) (ir/XInt (ir/TI32) 2147483647)) (ir/SOut 0 (kf32 0.0))) nil)
+  (check-step-case t (list (ir/SLet "n" (ir/TI32) (ir/XInt (ir/TI32) 2147483648)) (ir/SOut 0 (kf32 0.0)))
+    '("fz (frame step): integer constant 2147483648 does not fit i32"))
+  (let ((body (list (ir/SOut 0 (ir/XFma (ir/TF32) (kf32 1.0) (kf32 2.0) (kf32 3.0))))))
+    (check-step-case t body nil)
+    (check-step-case nil body '("fz (frame step): fma is allowed only in the fused profile")))
+  (check-step-case t (list (ir/SOut 0 (kf32 0.0))) nil)
+  (check-step-case t nil '("fz (frame step): output port 0 is not written on every path")))
+
+;; Verify emitted public ABI text, which the numerical drivers need not call or include.
+(def- check-c11-contract ((p sc/Program) (source str)) -> bool
+  (let* ((name (ir/kernel-name (sc/program-kernel p)))
+         (header (match (c11/emit-c11-header p) ((res/Ok h) h) ((res/Err m) (error m)))))
+    (if (s/contains source "#define ADSP_ABI_VERSION 1u\n") t (error "C11 ABI version changed"))
+    (if (s/contains source (cat "uint32_t " name "_max_frames(void) { return ADSP_MAX_FRAMES; }\n"))
+      t (error "C11 max_frames getter changed"))
+    (if (s/contains header (cat "\nint32_t  " name "_init(void *slab, uint32_t sample_rate);\n"))
+      t (error "C11 init declaration changed"))))
+
+;; Valid channel addresses must exist, while either side of the declared channel range is rejected.
+(def- check-wasm-channels ((p sc/Program)) -> bool
+  (let ((l (wl/wasm-layout-of p)))
+    (fuzz-equal "negative wasm input" (wl/wasm-io-in-addr p l -1) -1)
+    (fuzz-equal "past wasm input" (wl/wasm-io-in-addr p l 2) -1)
+    (fuzz-equal "negative wasm output" (wl/wasm-io-out-addr p l -1) -1)
+    (fuzz-equal "past wasm output" (wl/wasm-io-out-addr p l 2) -1)
+    (if (and (fx> (wl/wasm-io-in-addr p l 0) 0) (fx> (wl/wasm-io-out-addr p l 1) 0))
+      t (error "valid wasm channel has no address"))))
 
 ;; Xorshift32 PRNG step (deterministic seed).
 (def- rng-step ((s i64)) -> i64
@@ -227,6 +299,8 @@
            (_ (if (not (null (sc/program-violations pu))) (error (cat "fuzz viol u " (str i) ": " (car (sc/program-violations pu)))) 0))
            (eb (match (ea/emit-a64-elf pf) ((res/Ok b) b) ((res/Err m) (error (cat "fuzz a64 " (str i) ": " m)))))
            (cs (match (c11/emit-c11 pf) ((res/Ok s0) s0) ((res/Err m) (error (cat "fuzz c11 " (str i) ": " m)))))
+           (_ (check-c11-contract pf cs))
+           (_ (check-wasm-channels pu))
            (cf (sh/path-join tdir (cat "fz_" (str i) ".c")))
            (_ (write-file cf cs))
            (wb (match (ew/emit-wasm pu nil) ((res/Ok b) b) ((res/Err m) (error (cat "fuzz wasm " (str i) ": " m)))))
@@ -395,6 +469,9 @@
 
 ;; Main entry point: runs IR generation + decoded audits unconditionally; probes each execution backend independently.
 (def- run-in ((tdir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (check-layout-contract)
+  (check-ir-contract)
+  (check-step-contract)
   (let* ((n 24)
          (gen (gen-all-loop 0 n 314159265 tdir nil nil nil nil))
          (root (find-root-at (sh/cwd) "tests/audio_rt/run_audio_rt_tests.aln"))
