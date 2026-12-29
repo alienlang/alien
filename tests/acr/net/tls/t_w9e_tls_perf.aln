@@ -311,22 +311,54 @@
 (def- repeat-call ((f (fn () str)) (n i64)) -> bool
   (if (fx= n 0) t (progn (funcall f) (repeat-call f (fx- n 1)))))
 
-;; Comb keygen must beat the ladder it replaces (best of three tries, so one load spike cannot fail it alone);
-;; Ed25519 timings are reported.
-(def- test-timing ((tries i64)) -> bool (!io !fs-ro)
-  (let* ((k (sha256 "timing"))
-         (comb (per-call-us (lambda () -> str (tls/x25519-base k)) 30))
-         (ladder (per-call-us (lambda () -> str (tls/x25519-scalarmult k (nine))) 30)))
-    (print (cat "  X25519 keygen: comb " (str comb) " us, ladder " (str ladder) " us"))
-    (if (and (fx>= (fx* comb 3) (fx* ladder 2)) (fx> tries 1))
-      (test-timing (fx- tries 1))
-      (let* ((cert (tls/acr-tls-self-signed-cert))
-             (pub (need "pub" (tls/acr-tls-cert-pubkey (car cert))))
-             (sig (tls/ed25519-sign (cdr cert) "m"))
-             (sign (per-call-us (lambda () -> str (tls/ed25519-sign (cdr cert) "m")) 30))
-             (verify (per-call-us (lambda () -> str (if (tls/ed25519-verify pub "m" sig) "t" "")) 30)))
-        (print (cat "  Ed25519: sign " (str sign) " us, verify " (str verify) " us"))
-        (check "comb X25519 keygen at least 1.5x faster than the ladder" (fx< (fx* comb 3) (fx* ladder 2)))))))
+;; Whether the kernel counts the processor time of threads. test-timing asks once, so that a comparison never mixes this
+;; count with the clock.
+(def- counts-cpu-p () -> bool (!fs-ro !actors)
+  (sleep-ms 1)
+  (and (not (null (sys-stat "/proc/self/schedstat"))) (fx> (decimal (read-file "/proc/self/schedstat") 0 0) 0)))
+
+;; With cpu, the nanoseconds that the main thread, in which main runs, has been on a processor so far. A pause of the host
+;; does not count in it. The kernel brings its count up to date when a thread stops running, so this sleeps before it reads.
+;; Without cpu, the clock, and no sleep, since that would count.
+(def- run-ns ((cpu bool)) -> i64 (!io !fs-ro !actors)
+  (if cpu
+    (progn (sleep-ms 1) (decimal (read-file "/proc/self/schedstat") 0 0))
+    (sys-time-ns)))
+
+;; The decimal number that s has from index i on, behind acc.
+(def- decimal ((s str) (i i64) (acc i64)) -> i64
+  (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (decimal s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))
+    acc))
+
+;; Time in nanoseconds of n calls of f, as run-ns measures it.
+(def- calls-ns ((cpu bool) (f (fn () str)) (n i64)) -> i64 (!io !fs-ro !actors)
+  (let ((t0 (run-ns cpu)))
+    (repeat-call f n)
+    (fx- (run-ns cpu) t0)))
+
+;; Time of n rounds of 15 comb keygens and of 15 ladders, in turns. Every call counts, also one that is slow
+;; only now and then.
+(def- comb-and-ladder ((cpu bool) (k str) (n i64) (comb i64) (ladder i64)) -> (pair i64 i64) (!io !fs-ro !actors)
+  (if (fx= n 0) (cons comb ladder)
+    (let* ((c (calls-ns cpu (lambda () -> str (tls/x25519-base k)) 15))
+           (l (calls-ns cpu (lambda () -> str (tls/x25519-scalarmult k (nine))) 15)))
+      (comb-and-ladder cpu k (fx- n 1) (fx+ comb c) (fx+ ladder l)))))
+
+;; Comb keygen must beat the ladder it replaces; Ed25519 timings are reported.
+(def- test-timing () -> bool (!io !fs-ro !actors)
+  (let* ((cpu (counts-cpu-p))
+         (sums (comb-and-ladder cpu (sha256 "timing") 20 0 0))
+         (comb (fx/ (car sums) 300000))
+         (ladder (fx/ (cdr sums) 300000))
+         (cert (tls/acr-tls-self-signed-cert))
+         (pub (need "pub" (tls/acr-tls-cert-pubkey (car cert))))
+         (sig (tls/ed25519-sign (cdr cert) "m"))
+         (sign (per-call-us (lambda () -> str (tls/ed25519-sign (cdr cert) "m")) 30))
+         (verify (per-call-us (lambda () -> str (if (tls/ed25519-verify pub "m" sig) "t" "")) 30)))
+    (print (cat "  X25519 keygen: comb " (str comb) " us, ladder " (str ladder) " us of " (if cpu "processor time" "the clock")))
+    (print (cat "  Ed25519: sign " (str sign) " us, verify " (str verify) " us"))
+    (check "comb X25519 keygen at least 1.5x faster than the ladder" (fx< (fx* (car sums) 3) (fx* (cdr sums) 2)))))
 
 ;; Run every section.
 (def main () -> i64 (!io !fs-ro !actors)
@@ -338,7 +370,7 @@
   (print "[Read-ahead]")
   (test-read-ahead)
   (print "[Timing]")
-  (test-timing 3)
+  (test-timing)
   (print "PASS t_w9e_tls_perf")
   0)
 
