@@ -1087,7 +1087,8 @@
                               (not (diff-blob-path-in? (cat other "/b_8.bin") "8" tmp))
                               (not (diff-blob-path-in? (cat tmp "/../" "b_8.bin") "8" tmp))
                               (not (diff-blob-path-in? (cat tmp "/sub/b_8.bin") "8" tmp))
-                              (not (diff-blob-path-in? (cat tmp "//b_8.bin") "8" tmp)))
+                              (not (diff-blob-path-in? (cat tmp "//b_8.bin") "8" tmp))
+                              (null (diff-download-blob "DOWNLOAD" (cat "OK 5 8 " (cat tmp "/b_8.binX") " 8"))))
                        "blob path check enforces exact canonical session_dir prefix"))
                (n (chk n (s/contains (diff-blob-dir-why "DOWNLOAD"
                                                         (cat "OK 5 7 " tmp "/b_7.bin 8")
