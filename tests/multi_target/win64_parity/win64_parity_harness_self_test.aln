@@ -4,9 +4,10 @@
 ;;; damaged copies, that it finds tools and refuses unusable variables, and that it leaves no process and no file behind when a
 ;;; suite ends, fails, or is stopped by a signal, also when the suite starts its commands itself. Small scripts stand in for Wine, its
 ;;; server and the linker, so all of this runs on every host. With a linker and Wine, real programs are linked, run, compared and cancelled too.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_parity_harness_self_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_parity_harness_self_test.aln [--no-skip] [--case <shard>]
 ;;; Without Wine or a linker, only the part with real Windows programs is skipped. With --no-skip that is an error, as in every suite
-;;; of the harness. The suite starts copies of itself with `--child <mode>`, see `child`.
+;;; of the harness. The full suite runs 14 wait-bound shards in parallel with width 4 and reports in order; each `--case <shard>` runs
+;;; one shard alone. The suite starts copies of itself with `--child <mode>`, see `child`.
 ;;; Env: as for the harness.
 
 (import mt_test_helpers :only (all-substr-p count-substr enc-u16 rd-u16 rd-u32 tally3-check tally3-skip tally3-skip-reason zero-bytes))
@@ -802,26 +803,6 @@
       (list "/bin/sh" "-c" (cat "mkdir -- \"$2\"; { chmod 000 \"$2.out\"; s=$(cat /proc/$$/stat); set -- \"$1\" \"$2\" ${s##*) }; /bin/sh -c \"$1\" sh $$ \"${22}\" 1 20 '' \"0:$2/x/sessions\" \"$2/x\" '' : echo ran 2>\"$2.err\"; rc=$?; } >\"$2.out\"\n"
                                 "[ $rc -eq 143 ] && [ -z \"$(ls -A \"$2\"; cat \"$2.err\")\" ] || { echo \"rc=$rc\"; ls -A \"$2\"; cat \"$2.err\"; exit 1; }") "sh" (h/guard-script) (cat (h/env-dir env) "/early")))))
 
-;; Check that everything of a guarded suite is gone after each way to end, in this order: SIGTERM, the server, SIGKILL for what ignored both,
-;; and only then the files. `rm` in the site sees no process that outlives them. When the supervisor is killed, the suite does its work.
-(def- check-guards ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
-  (if (equal (h/env-caller env) "") (tally3-skip-reason st "the supervisor of a suite that starts its commands itself" "/proc not found")
-    (let* ((vars (stand-ins "stay-although-asked")) (steps "TERM\n-k DIR-wine\n-w DIR-wine\nTERM stay\n-w DIR-wine\nrm DIR-wine\nrm DIR\n") (now (list "env" "--default-signal=INT"))
-           (go (lambda ((st (list i64)) (name str) (sig str) (rc i64) (before (list str)) (mode str)) -> (list i64) (check-guard-end st env name sig rc vars before (list mode) steps)))
-           (st0 (check-guard-keeps (check-guard-view (check-guard-wrong (check-guard-feeds st env (list "./line\nfeed" "./feed-link" "./tail-link" "./odd\nlink")) env) env) env))
-           (st1 (check-guard-end (check-guard-files (check-guard-files st0 env t (guard-file-rows t)) env nil (guard-file-rows nil)) env "a process that one look misses" "none" 0 (stand-ins "server0-0") (list "/bin/sh" "-c" ": >bin/late; exec \"$@\"" "sh") (list "guard-probe" "pass")
-                  "late\n-k DIR-wine\n-w DIR-wine\nrm DIR-wine\nrm DIR\n"))
-           (st1 (check-guard-end st1 env "a later process with the number of one that ended" "none" 0 (stand-ins "server0-0") (list "/bin/sh" "-c" "sleep 600 >/dev/null 2>&1 & echo $! >bin/foreign; exec \"$@\"" "sh") (list "guard-probe" "pass")
-                  "-k DIR-wine\n-w DIR-wine\nrm DIR-wine\nrm DIR\n"))
-           (st1 (check-guard-early st1 env))
-           (st2 (go (go (go st1 "a suite that ends" "none" 0 nil "guard-leave") "a suite that raises an error" "none" 1 nil "guard-boom") "a suite whose time is over" "none" 124 nil "guard-late"))
-           (st3 (go (go st2 "SIGTERM for alien-run" "TERM" 143 nil "guard-hold") "SIGINT for alien-run" "INT" 130 now "guard-hold"))
-      (st4 (go (go st3 "SIGKILL for the group" "group-KILL" 137 (list "timeout" "90") "guard-hold") "SIGTERM for the supervisor" "guard-TERM,HUP,INT,QUIT" 143 nil "guard-hold"))
-           (st5 (go (go st4 "SIGHUP for the supervisor" "guard-HUP,INT,QUIT,TERM" 129 nil "guard-hold") "SIGINT for the supervisor of a suite in the background" "guard-INT,QUIT,TERM,HUP" 130 nil "guard-hold"))
-           (st6 (go (go st5 "SIGQUIT for the supervisor of a suite in the background" "guard-QUIT,TERM,HUP,INT" 131 nil "guard-hold") "SIGKILL for the supervisor" "guard-KILL" 1 nil "guard-hold"))
-           (nest (lambda ((st (list i64)) (name str) (sig str) (rc i64)) -> (list i64) (check-guard-end st env name sig rc vars nil (list "guard-nest") ""))))
-      (nest (nest st6 "SIGTERM for the outer of two supervisors" "guard-TERM" 143) "SIGKILL for the outer of two supervisors" "guard-KILL" 1))))
-
 ;; ---- Compatibility launcher ----
 
 ;; A small script for cold starts and for killing just one process. The hold command and its worker ignore TERM.
@@ -1012,8 +993,11 @@
 
 ;; ---- Suite ----
 
-;; All checks, the quick ones first.
-(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+;; Names of the wait-bound shards, in the original serial check order.
+(def- shard-names () -> (list str) (list "quick" "reentry" "launch" "commands" "messages" "tools" "supervisor" "guards-a" "guards-b" "guards-e" "guards-c" "guards-d" "guards-f" "programs"))
+
+;; The quick pure checks, with the stand-ins that every shard needs.
+(def- shard-quick ((env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((st0 (tally3-check (list 0 0 0) "the comparison sees a changed byte, a line end and a cut" (comparator-ok)))
          (st1 (tally3-check st0 "the negative control needs a complete output" (tamper-check-ok)))
          (st2 (tally3-check st1 "the object check sees another machine, cuts, and bad symbols and relocations" (coff-check-ok (tiny-coff "Sleep"))))
@@ -1025,10 +1009,158 @@
          (st5 (tally3-check st4 "only CI=true keeps a missing Windows tool a skip under ALIEN_NO_SKIP" (policy-ok (policy-rows))))
          (st6 (tally3-check st5 "one suite gets four compilers, beside other suites two" (jobs-ok (jobs-rows))))
          (st7 (tally3-check st6 "the stand-ins can be made" (fx= (make-site env) 0))))
-    (check-programs (check-guards (check-supervisor (check-tools (check-messages (check-commands (check-launch (check-reentry st7 env) env) env) env) env) env) env) env tools)))
+    st7))
+
+;; First part of the guarded suite: feeds, wrong names, view and keeps.
+(def- shard-guards-a ((env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (equal (h/env-caller env) "")
+    (tally3-skip-reason (list 0 0 0) "the supervisor of a suite that starts its commands itself" "/proc not found")
+    (check-guard-keeps (check-guard-view (check-guard-wrong (check-guard-feeds (list 0 0 0) env (list "./line\nfeed" "./feed-link" "./tail-link" "./odd\nlink")) env) env) env)))
+
+;; Output to files, with alien-run.
+(def- shard-guards-b ((env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (equal (h/env-caller env) "")
+    (list 0 0 0)
+    (check-guard-files (list 0 0 0) env t (guard-file-rows t))))
+
+;; Output to files, without alien-run.
+(def- shard-guards-e ((env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (equal (h/env-caller env) "")
+    (list 0 0 0)
+    (check-guard-files (list 0 0 0) env nil (guard-file-rows nil))))
+
+;; Middle part of the guarded suite: stray sessions and an early parent loss.
+(def- shard-guards-c ((env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (equal (h/env-caller env) "")
+    (list 0 0 0)
+    (check-guard-early (check-guard-end (check-guard-end (list 0 0 0) env "a process that one look misses" "none" 0 (stand-ins "server0-0") (list "/bin/sh" "-c" ": >bin/late; exec \"$@\"" "sh") (list "guard-probe" "pass") "late\n-k DIR-wine\n-w DIR-wine\nrm DIR-wine\nrm DIR\n") env "a later process with the number of one that ended" "none" 0 (stand-ins "server0-0") (list "/bin/sh" "-c" "sleep 600 >/dev/null 2>&1 & echo $! >bin/foreign; exec \"$@\"" "sh") (list "guard-probe" "pass") "-k DIR-wine\n-w DIR-wine\nrm DIR-wine\nrm DIR\n") env)))
+
+;; First part of ending by signals.
+(def- shard-guards-d ((env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (h/env-caller env) "")
+    (list 0 0 0)
+    (let* ((vars (stand-ins "stay-although-asked")) (steps "TERM\n-k DIR-wine\n-w DIR-wine\nTERM stay\n-w DIR-wine\nrm DIR-wine\nrm DIR\n") (now (list "env" "--default-signal=INT"))
+           (go (lambda ((st (list i64)) (name str) (sig str) (rc i64) (before (list str)) (mode str)) -> (list i64) (check-guard-end st env name sig rc vars before (list mode) steps)))
+           (st2 (go (go (go (list 0 0 0) "a suite that ends" "none" 0 nil "guard-leave") "a suite that raises an error" "none" 1 nil "guard-boom") "a suite whose time is over" "none" 124 nil "guard-late"))
+           (st3 (go (go st2 "SIGTERM for alien-run" "TERM" 143 nil "guard-hold") "SIGINT for alien-run" "INT" 130 now "guard-hold")))
+      st3)))
+
+;; Second part of ending by signals, with nested suites.
+(def- shard-guards-f ((env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (h/env-caller env) "")
+    (list 0 0 0)
+    (let* ((vars (stand-ins "stay-although-asked")) (steps "TERM\n-k DIR-wine\n-w DIR-wine\nTERM stay\n-w DIR-wine\nrm DIR-wine\nrm DIR\n") (now (list "env" "--default-signal=INT"))
+           (go (lambda ((st (list i64)) (name str) (sig str) (rc i64) (before (list str)) (mode str)) -> (list i64) (check-guard-end st env name sig rc vars before (list mode) steps)))
+           (nest (lambda ((st (list i64)) (name str) (sig str) (rc i64)) -> (list i64) (check-guard-end st env name sig rc vars nil (list "guard-nest") "")))
+           (st4 (go (go (list 0 0 0) "SIGKILL for the group" "group-KILL" 137 (list "timeout" "90") "guard-hold") "SIGTERM for the supervisor" "guard-TERM,HUP,INT,QUIT" 143 nil "guard-hold"))
+           (st5 (go (go st4 "SIGHUP for the supervisor" "guard-HUP,INT,QUIT,TERM" 129 nil "guard-hold") "SIGINT for the supervisor of a suite in the background" "guard-INT,QUIT,TERM,HUP" 130 nil "guard-hold"))
+           (st6 (go (go st5 "SIGQUIT for the supervisor of a suite in the background" "guard-QUIT,TERM,HUP,INT" 131 nil "guard-hold") "SIGKILL for the supervisor" "guard-KILL" 1 nil "guard-hold")))
+      (nest (nest st6 "SIGTERM for the outer of two supervisors" "guard-TERM" 143) "SIGKILL for the outer of two supervisors" "guard-KILL" 1))))
+
+;; Body of one shard. Each shard makes its own stand-ins, so concurrent shards never meet.
+(def- shard-body ((name str) (env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (cond ((equal name "quick") (shard-quick env))
+        ((equal name "reentry") (if (fx= (make-site env) 0) (check-reentry (list 0 0 0) env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        ((equal name "launch") (if (fx= (make-site env) 0) (check-launch (list 0 0 0) env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        ((equal name "commands") (if (fx= (make-site env) 0) (check-commands (list 0 0 0) env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        ((equal name "messages") (if (fx= (make-site env) 0) (check-messages (list 0 0 0) env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        ((equal name "tools") (if (fx= (make-site env) 0) (check-tools (list 0 0 0) env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        ((equal name "supervisor") (if (fx= (make-site env) 0) (check-supervisor (list 0 0 0) env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        ((equal name "guards-a") (if (fx= (make-site env) 0) (shard-guards-a env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        ((equal name "guards-b") (if (fx= (make-site env) 0) (shard-guards-b env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        ((equal name "guards-c") (if (fx= (make-site env) 0) (shard-guards-c env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        ((equal name "guards-d") (if (fx= (make-site env) 0) (shard-guards-d env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        ((equal name "guards-e") (if (fx= (make-site env) 0) (shard-guards-e env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        ((equal name "guards-f") (if (fx= (make-site env) 0) (shard-guards-f env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        ((equal name "programs") (if (fx= (make-site env) 0) (check-programs (list 0 0 0) env tools) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        (t (progn (print (cat "unknown shard " name)) (list 1 1 0)))))
+
+;; Run one shard below its own supervisor and print its counts for the parent.
+(def- shard-case ((name str) (no-skip bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tools (h/find-tools)) (caller (h/parent-pid))
+         (st (h/supervised caller "win64_shard" 520 tools (lambda ((env h/Env)) -> (list i64) (shard-body name env tools))))
+         (strict (h/skips-fatal? no-skip (sh/getenv-or "ALIEN_REQUIRE_WINE" "") (sh/getenv-or "ALIEN_NO_SKIP" "") (sh/getenv-or "CI" ""))))
+    (progn (print (cat "SHARD-COUNTS " name " " (str (nth 0 st)) " " (str (nth 1 st)) " " (str (nth 2 st))))
+           (if (or (not (fx= (nth 1 st) 0)) (and strict (fx> (nth 2 st) 0))) 1 0))))
+
+;; Variables for one shard job. Programs keeps the parent tools; others stay without Wine.
+(def- shard-vars ((env h/Env) (name str)) -> h/Vars
+  (if (equal name "programs")
+    (list (cons "WIN64_PARITY_JOBS" "2"))
+    (append (child-vars env nil) (list (cons "WIN64_PARITY_JOBS" "1")))))
+
+;; Command for one shard job, forwarding parent --no-skip to programs only.
+(def- shard-cmd ((name str) (no-skip bool)) -> (list str) !fs-ro
+  (if (and (equal name "programs") no-skip)
+    (copy (list "--no-skip" "--case" name))
+    (copy (list "--case" name))))
+
+;; Jobs for the shards, for h/run-files. WIN64_PARITY_JOBS is 2 on programs and 1 on others.
+(def- shard-jobs ((env h/Env) (names (list str)) (no-skip bool)) -> (list h/Job) (!fs-ro !exec !try)
+  (if (null names) nil
+    (let ((base (cat (h/env-dir env) "/shard-" (car names))))
+      (cons (vec (shard-vars env (car names)) 360 base (shard-cmd (car names) no-skip))
+            (shard-jobs env (cdr names) no-skip)))))
+
+;; Last non-empty line of shard output, or "" when there is none.
+(def- last-nonempty-line ((out str)) -> str !try
+  (last-nonempty-rest (s/split-lines out) ""))
+
+;; Last non-empty entry of lines, or "" when there is none.
+(def- last-nonempty-rest ((lines (list str)) (last str)) -> str
+  (if (null lines) last
+    (last-nonempty-rest (cdr lines) (if (equal (car lines) "") last (car lines)))))
+
+;; True when s holds only ASCII digits from i on.
+(def- digits-from? ((s str) (i i64)) -> bool
+  (or (fx>= i (len s)) (and (let ((c (byte s i))) (and (fx>= c 48) (fx<= c 57))) (digits-from? s (fx+ i 1)))))
+
+;; True when s is 1 to 9 ASCII digits.
+(def- valid-count? ((s str)) -> bool
+  (and (fx>= (len s) 1) (fx<= (len s) 9) (digits-from? s 0)))
+
+;; Print each shard output in order and sum its counts.
+(def- shard-merge ((names (list str)) (rs (list h/Run)) (tot (list i64))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null names) tot
+    (let* ((name (car names)) (r (car rs)) (rc (at r 0)) (out (at r 1)) (err (at r 2))
+           (line (last-nonempty-line out)) (words (s/split-ws line))
+           (fmt (and (fx= (len words) 5) (equal (nth 0 words) "SHARD-COUNTS") (equal (nth 1 words) name)
+                     (valid-count? (nth 2 words)) (valid-count? (nth 3 words)) (valid-count? (nth 4 words))))
+           (p (if fmt (or (s/parse-uint (nth 2 words)) 0) 0))
+           (f (if fmt (or (s/parse-uint (nth 3 words)) 0) 0))
+           (k (if fmt (or (s/parse-uint (nth 4 words)) 0) 0))
+           (ok (and (fx= rc 0) fmt (fx> (fx+ p (fx+ f k)) 0) (fx= f 0)))
+           (reason (cond ((not (fx= rc 0)) "bad exit")
+                         ((equal line "") "missing counts")
+                         ((not fmt) "bad counts")
+                         ((fx= (fx+ p (fx+ f k)) 0) "empty")
+                         (t "failures")))
+           (clean (if ok (sub out 0 (s/last-index-of out line)) out))
+           (tot1 (if ok (list (fx+ (nth 0 tot) p) (fx+ (nth 1 tot) f) (fx+ (nth 2 tot) k))
+                     (list (nth 0 tot) (fx+ (nth 1 tot) 1) (nth 2 tot)))))
+      (progn (write-stdout clean)
+             (if (equal err "") nil (print-err err))
+             (if ok nil (print (cat "  [FAIL] shard " name " failed (rc=" (str rc) ": " reason ")")))
+             (shard-merge (cdr names) (cdr rs) tot1)))))
+
+;; All checks, split into wait-bound shards that run at once and report in order.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (if (not (sh/dir-p "/proc/self"))
+    (let* ((names (list "quick" "reentry" "launch" "commands" "messages" "tools" "supervisor" "programs"))
+           (rs (h/run-files env 4 (shard-jobs env names (member "--no-skip" (cdr (sys-argv))))))
+           (st (shard-merge names rs (list 0 0 0))))
+      (tally3-skip-reason st "the supervisor of a suite that starts its commands itself" "/proc not found"))
+    (let ((rs (h/run-files env 4 (shard-jobs env (shard-names) (member "--no-skip" (cdr (sys-argv)))))))
+      (shard-merge (shard-names) rs (list 0 0 0)))))
 
 ;; Exit code as for every suite of the harness, or that of a copy.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
-    (if (and (fx>= (len args) 2) (equal (car args) "--child")) (child (nth 1 args) (if (null (cdr (cdr args))) "" (nth 2 args)))
-      (h/suite-main (suite-name) args 520 suite))))
+    (cond ((member "--case" args)
+           (cond ((and (fx= (len args) 2) (equal (car args) "--case") (member (nth 1 args) (shard-names)))
+                  (shard-case (nth 1 args) nil))
+                 ((and (fx= (len args) 3) (equal (car args) "--no-skip") (equal (nth 1 args) "--case") (member (nth 2 args) (shard-names)))
+                  (shard-case (nth 2 args) t))
+                 (t (progn (print-err "usage: win64_parity_harness_self_test.aln [--no-skip]") 2))))
+          ((and (fx>= (len args) 2) (equal (car args) "--child")) (child (nth 1 args) (if (null (cdr (cdr args))) "" (nth 2 args))))
+          (t (h/suite-main (suite-name) args 520 suite)))))
