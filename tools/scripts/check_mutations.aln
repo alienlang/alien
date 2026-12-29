@@ -7,6 +7,7 @@
 (import str :as s)
 (import sjson :as j)
 (import verify_mutants :as vm)
+(import crypto :as crypto)
 
 ;; Emit usage/error message as RFC 8259 JSON when json-p is true, else stderr/stdout, returning rc.
 (def- emit-cli-err ((rc i64) (err str) (json-p bool)) -> i64 !io
@@ -126,20 +127,311 @@
                                     (fx= (vm/suite-exit-code rep-s) 1)))))
                     (fx+ f1 f2)))))))))))
 
+;; ID, status and proof file of each outcome, in order.
+(def- verdicts ((os (list vm/MutantOutcome))) -> (list str)
+  (if (null os) nil (let ((d (vm/MutantOutcome-detail (car os))))
+      (cons (cat (vm/MutantOutcome-id (car os)) "=" (vm/MutantOutcome-status (car os)) (if (s/starts-with d "[") (cat " " (sub d 0 (fx+ (string-find d "]" 0) 1))) "")) (verdicts (cdr os))))))
+
+;; Proof file for the check of trimmed proofs. Lean checks each target twice, whole and trimmed, before a mutant uses it. The open
+;; namespace at the end hides the name of a target.
+(def- trim-proof-text () -> str
+  (cat "import AlienPrelude\nimport SlExtracted\nopen SlExtracted\n"
+       "theorem f_at_1 : sl_f_typed 1 = 2 := by rfl\ntheorem g_at_1 : sl_g_typed 1 = 6 := by rfl\n"
+       "theorem f_or : sl_f_typed 1 = 2 \\/ True := Or.inl f_at_1\nprivate def spare : Nat := 4\n"
+       "theorem either : sl_f_typed 1 = 2 \\/ sl_g_typed 1 = 6 := by first | exact Or.inl (by rfl) | exact Or.inr (by rfl)\n"
+       "theorem one_eq : (1 : Int) = 1 := by rfl\ndef sub_val : Subtype (fun n : Int => n = 1) := Subtype.mk 1 one_eq\n"
+       "theorem by_dec : sub_val.val = 1 /\\ (1 : Int) = 1 := by decide\n"
+       "theorem pos : 0 < 1 := by decide\ntheorem on_proof : (Fin.mk 0 pos : Fin 1).val = 0 := by rfl\nvariable (n : Nat) in\ntheorem var_in : n = n := by rfl\n"
+       "theorem tail : sl_f_typed 1 = 2 \\/ True := by simp\nnamespace Tail\ndef tail : Nat := 0\n"))
+
+;; Proof file with syntax that may not be in a trimmed one. The two targets behind an indented `open scoped` hold for the mutant
+;; only with, and only without, the instance that it opens. Two others look for a way in the file, and one is behind an attribute.
+(def- refused-proof-text () -> str
+  (cat "import AlienPrelude\nimport SlExtracted\nopen SlExtracted\n"
+       "attribute [local irreducible] sl_g_typed in\ntheorem shielded : 1 = 1 := by rfl\n"
+       "theorem after_shield : sl_f_typed 1 = 2 \\/ sl_g_typed 1 = 6 := by first | exact Or.inl (by rfl) | exact Or.inr (by rfl)\n"
+       "class Pick where val : Nat\nclass Skip where val : Nat\ninstance : Pick := Pick.mk 0\ninstance : Skip := Skip.mk 1\n"
+       "namespace Other\nscoped instance (priority := high) : Pick := Pick.mk 1\nscoped instance (priority := high) : Skip := Skip.mk 0\nend Other\n"
+       "theorem before_pick : 1 = 1 := Eq.refl 1\n  open scoped Other in\n"
+       "theorem with_open : sl_f_typed 1 = 2 \\/ Pick.val = 1 := by first | exact Or.inl (by rfl) | exact Or.inr (by rfl)\n"
+       "theorem hidden_alt : sl_f_typed 1 = 2 \\/ (forall n : Nat, 0 + n = n) := Or.inr Nat.zero_add\n"
+       "theorem finds_alt : sl_f_typed 1 = 2 \\/ (forall n : Nat, 0 + n = n) := by first | exact Or.inl (by rfl) | exact?\n"
+       "def P : Prop := sl_g_typed 0 = 5\n@[simp] theorem p_true : P := by show sl_g_typed 0 = 5; rfl\n"
+       "theorem by_simp : sl_f_typed 1 = 2 \\/ P := by first | exact Or.inl (by rfl) | simp\n"))
+;; More of it. A mutant that breaks this theorem would break the check of any other target in the same file.
+(def- refused-proof-more () -> str
+  (cat "theorem before_skip : 1 = 1 := Eq.refl 1\n  open scoped Other in\n"
+       "theorem without_open : sl_f_typed 1 = 2 \\/ Skip.val = 1 := by first | exact Or.inl (by rfl) | exact Or.inr (by rfl)\n"))
+
+;; Proof file whose targets run a program that asks whether the proof of `spare` is a real one, and whether `spare2.eq_1` is there.
+(def- program-proof-text () -> str
+  (cat "import Lean\nimport AlienPrelude\nimport SlExtracted\nopen SlExtracted Lean Elab Tactic\ntheorem spare : 1 = 1 := by exact rfl\ndef spare2 : Nat := 1\n#print axioms spare2.eq_1\n"
+       "theorem asks : sl_f_typed 1 = 2 \\/ True := by\n  first\n  | exact Or.inl (by rfl)\n"
+       "  | (run_tac do if ((<- getConstInfo (Name.mkSimple \"spare\")).value! (allowOpaque := true)).hasSorry then throwError \"no\"); exact Or.inr trivial\n"
+       "theorem looks : sl_f_typed 1 = 2 \\/ True := by\n  first\n  | exact Or.inl (by rfl)\n"
+       "  | (run_tac do unless (<- getEnv).contains (Name.mkStr (Name.mkSimple \"spare2\") \"eq_1\") do throwError \"no\"); exact Or.inr trivial\n"))
+
+;; An AlienSimp whose macro uses a lemma that Lean made for the proof of `spare`, and a proof that calls it.
+(def- other-macro-text () -> str
+  (cat "import Init\nimport AlienPrelude\nnamespace AlienSimp\nmacro \"alien_omega\" : tactic => do\n  let i := Lean.mkIdent (.mkStr (.mkSimple \"spare\") \"_proof_1_1\")\n"
+       "  `(tactic| first | exact (fun _ => Or.inr trivial) $i | rfl)\nend AlienSimp\n"))
+(def- macro-proof-text () -> str
+  (cat "import AlienPrelude\nimport AlienSimp\nimport SlExtracted\nopen SlExtracted\ntheorem spare (n : Nat) (h : n < 2) : n < 5 := by omega\n"
+       "theorem by_macro : sl_f_typed 1 = 2 \\/ True := by first | exact Or.inl (by rfl) | alien_omega\n"))
+
+;; Check trimmed proofs with real Lean on small suites.
+(def- self-test-trims ((opts vm/RunOpts)) -> i64 (!io !fs !exec !actors !try)
+  (sh/with-temp-dir "check-mutations-trim"
+    (lambda ((dir str)) -> i64
+      (let* ((src (sh/path-join dir "sl.aln")) (good (sh/path-join dir "SlProof.lean")) (refused (sh/path-join dir "SlRefusedProof.lean")) (program (sh/path-join dir "SlProgramProof.lean")) (skip (sh/path-join dir "SlSkipProof.lean")) (native (sh/path-join dir "SlNativeProof.lean"))
+             (mini (sh/path-join dir "mini.aln")) (mini-proof (sh/path-join dir "MiniProof.lean"))
+             (wrote (and (sh/write-atomic src "(module sl (export f g)\n  (def f ((x i64)) -> i64 (+ x 1))\n  (def g ((x i64)) -> i64 (+ x 5)))\n" 420)
+                         (sh/write-atomic good (trim-proof-text) 420) (sh/write-atomic refused (refused-proof-text) 420) (sh/write-atomic program (program-proof-text) 420)
+                         (sh/write-atomic native (cat "import AlienPrelude\nimport SlExtracted\n-- AlienNative\nopen SlExtracted\ntheorem other : 1 = 1 := by exact rfl\ntheorem f_at_1 : sl_f_typed 1 = 2 := by rfl\n") 420)
+                         (sh/write-atomic skip (cat (refused-proof-text) (refused-proof-more)) 420)
+                         (sh/write-atomic mini "(module mini (export add1)\n  (def add1 ((x i64)) -> i64 (+ x 1)))\n" 420)
+                         (sh/write-atomic mini-proof "import AlienPrelude\nimport MiniExtracted\nopen MiniExtracted\ntheorem mini_add1_five : mini_add1_typed 5 = 6 := by rfl\n" 420)))
+             (other (sh/path-join dir "other")) (macro-proof (sh/path-join dir "SlMacroProof.lean"))
+             (copied (and (sh/mkdir-p other) (sh/write-atomic (sh/path-join other "AlienPrelude.lean") (sh/read-file-or "bench/verify/AlienPrelude.lean" "") 420)
+                          (sh/write-atomic (sh/path-join other "AlienTypedPrelude.lean") (sh/read-file-or "bench/verify/AlienTypedPrelude.lean" "") 420)
+                          (sh/write-atomic (sh/path-join other "AlienSimp.lean") (other-macro-text) 420) (sh/write-atomic macro-proof (macro-proof-text) 420)))
+             (f-at "(+ x 1)") (f-bad "(+ x 2)")
+             (suite (lambda ((name str) (prf str) (ms (list vm/MutantSpec))) -> vm/MutantSuite
+                      (vm/make-MutantSuite name "4.36.0" "bench/verify/AlienPrelude.lean" src nil "" "" "sl/f,sl/g" "SlExtracted" prf ""
+                        (list "--no-macro-cache") (list "--import-prelude") nil ms)))
+             (lost "    -- Lean must read the copy as the same commands.\n") (public (cat "    txt := txt.replace \"private def\" \"def\"\n" lost))
+             (kill (list (vm/make-mutant "KILL" "f_at_1" f-at f-bad))) (lemma (list (vm/make-mutant "LEMMA" "f_or" f-at f-bad))))
+        (if (not (and wrote copied)) (st-check "trimmed proofs: workspace setup" nil)
+          (fx+ (st-trims "trimmed proofs"
+                 (vm/run-trimmed-suite
+                   (suite "self-test-trims" good
+                     (list (vm/make-mutant "KILL" "f_at_1" f-at f-bad) (vm/make-mutant "OTHER" "f_at_1" "(+ x 5)" "(+ x 6)")
+                           (vm/make-mutant "LEMMA" "f_or" f-at f-bad) (vm/make-mutant "EITHER" "either" f-at f-bad) (vm/make-mutant "TAIL" "tail" f-at f-bad))) opts)
+                 (list "KILL=killed [trimmed proof]" "OTHER=survived [trimmed proof]" "LEMMA=infra_error [trimmed proof]" "EITHER=survived [trimmed proof]"
+                       "TAIL=survived [trimmed proof]") "")
+          (fx+ (st-trims "a file with other syntax runs whole"
+                 (vm/run-trimmed-suite
+                   (suite "self-test-trims" refused
+                     (list (vm/make-mutant "SCOPED" "after_shield" f-at f-bad) (vm/make-mutant "OPEN" "with_open" f-at f-bad)
+                           (vm/make-mutant "SEARCH" "finds_alt" f-at f-bad) (vm/make-mutant "SIMP" "by_simp" f-at f-bad))) opts)
+                 (list "SCOPED=survived [whole proof]" "OPEN=survived [whole proof]" "SEARCH=survived [whole proof]" "SIMP=survived [whole proof]") "")
+          (fx+ (st-trims "a kill in a file with other syntax" (vm/run-trimmed-suite (suite "self-test-trims" skip (list (vm/make-mutant "SKIP" "without_open" f-at f-bad))) opts)
+                 (list "SKIP=killed [whole proof]") "")
+          (fx+ (st-trims "a file with programs runs whole"
+                 (vm/run-trimmed-suite (suite "self-test-trims" program (list (vm/make-mutant "ASKS" "asks" f-at f-bad) (vm/make-mutant "LOOKS" "looks" f-at f-bad))) opts)
+                 (list "ASKS=survived [whole proof]" "LOOKS=survived [whole proof]") "")
+          (fx+ (st-trims "a file that names AlienNative runs whole" (vm/run-trimmed-suite (suite "self-test-trims" native kill) opts) (list "KILL=killed [whole proof]") "")
+          (fx+ (st-trims "a suite with two lists of roots runs whole"
+                 (vm/run-trimmed-suite (suite "self-test-trims" good (cons (vm/make-MutantSpec "ROOTS" "f_at_1" (list (vm/make-MutantEdit "" f-at f-bad)) "sl/g,sl/f" "" "") kill)) opts)
+                 (list "ROOTS=killed [whole proof]" "KILL=killed [whole proof]") "")
+          (fx+ (st-trims "a suite with inline oracles has no proof file to trim"
+                 (vm/run-trimmed-suite
+                   (vm/make-MutantSuite "self-test-trims" "4.36.0" "bench/verify/AlienPrelude.lean" src nil "" "" "sl/f" "SlExtracted" "" "import AlienPrelude\nimport SlExtracted\nopen SlExtracted\n"
+                     (list "--no-macro-cache") (list "--import-prelude") nil
+                     (list (vm/make-oracle-mutant "ORACLE" "o1" "sl/f" "(+ x 1)" "(+ x 9)" "theorem o1 : sl_f_typed 5 = 6 := by rfl" "theorem r_o1 : sl_f_typed 5 = 14 := by rfl"))) opts)
+                 (list "ORACLE=killed") "")
+          (fx+ (st-check (cat "alien-simp-sha256 is the digest of bench/verify/AlienSimp.lean; read the macros there again before you change it, got "
+                              (crypto/sha256-hex (sh/read-file-or "bench/verify/AlienSimp.lean" "")))
+                 (equal (vm/alien-simp-sha256) (crypto/sha256-hex (sh/read-file-or "bench/verify/AlienSimp.lean" ""))))
+          (fx+ (st-trims "a proof with another AlienSimp runs whole"
+                 (vm/run-trimmed-suite
+                   (vm/make-MutantSuite "self-test-trims" "4.36.0" (sh/path-join other "AlienPrelude.lean") src nil "" "" "sl/f,sl/g" "SlExtracted" macro-proof ""
+                     (list "--no-macro-cache") (list "--import-prelude" "--typed") nil (list (vm/make-mutant "MACRO" "by_macro" f-at f-bad))) opts)
+                 (list "MACRO=survived [whole proof]") "")
+          (fx+ (st-trims "a suite that is not on the list runs on the whole proof" (vm/run-trimmed-suite (suite "self-test-whole" good kill) opts) (list "KILL=killed [whole proof]") "")
+          (fx+ (st-trims "run-mutant-suite never trims" (vm/run-mutant-suite (suite "self-test-trims" good kill) opts) (list "KILL=killed [whole proof]") "")
+          (fx+ (bind ((ok bool) (rep (? vm/SuiteReport)) (err str)) (run-manifest (selftest-manifest "self-test-trims" mini mini-proof "M_KILL" "(+ x 2)") opts)
+                 (if (or (not ok) (null rep)) (st-check (cat "manifest of a suite on the list: " err) nil)
+                   (st-trims "a manifest with the name of a suite on the list never trims" rep (list "M_KILL=killed [whole proof]") "")))
+          (fx+ (st-trims "a program that fails stops the suite" (vm/run-suite-with (suite "self-test-trims" good kill) opts "import Nothing\n") nil "cannot trim the proof file")
+          (fx+ (st-trims "a target without its lemma stops the suite"
+                 (vm/run-suite-with (suite "self-test-trims" good lemma) opts (broken-trimmer "      ws := words c.stx ws; want" "      want")) nil
+                 "trimmed proof of f_or failed on the clean extraction")
+          (fx+ (st-trims "a copy that Lean reads in another way is not used"
+                 (vm/run-suite-with (suite "self-test-trims" good kill) opts (broken-trimmer lost public)) (list "KILL=killed [whole proof]") "")
+          (st-trims "a copy that lost a modifier stops the suite"
+                 (vm/run-suite-with (suite "self-test-trims" good kill) opts (s/replace-all (broken-trimmer lost public) " || !c.structEq s then" " then")) nil
+                 "trimmed proofs do not declare the same as the whole proof")))))))))))))))))))))
+
+;; The program for trimmed proofs with one piece of its text replaced, or "" when that is not there once, which no check takes.
+(def- broken-trimmer ((old str) (new str)) -> str
+  (bind ((ok bool) (x str)) (vm/replace-unique (vm/trim-program) old new) (if ok x "")))
+
+;; Check verdict and proof file of every outcome, or that the suite stopped with the error text err.
+(def- st-trims ((label str) (rep vm/SuiteReport) (want (list str)) (err str)) -> i64 !io
+  (let ((got (verdicts (vm/SuiteReport-outcomes rep))) (msg (vm/SuiteReport-error-msg rep)))
+    (st-check (cat label ", got " (string-join got ", ") " " msg)
+      (if (equal err "") (and (vm/SuiteReport-positive-ok rep) (equal got want))
+        (and (not (vm/SuiteReport-positive-ok rep)) (null got) (fx= (vm/suite-exit-code rep) 1) (s/contains msg err))))))
+
+;; A proof file with everything that may stand around a proof.
+(def- trim-sample () -> str
+  (cat "import Init\nnamespace A\nnamespace Pick\ndef c : Nat := 1\nend Pick\n"
+       "theorem lone : 1 = 1 := by\n  skip\n  exact rfl\n  -- behind `lone`\n open Pick in\ntheorem t1 : c = 1 := by rfl\n"
+       "theorem helper (n : Nat) : n + 0 = n := by simp  private theorem same_line : 2 = 2 := by exact rfl\n"
+       "/- c -/ set_option maxRecDepth 700 in\ntheorem t2 :\n    let y := 2; y = 2 := by rfl /- d\n -/ private\ntheorem t3 : 3 = 3 := by rfl\n"
+       "#print axioms helper def here : Nat := 1\ntheorem short : 4 = 4 := rfl private theorem t4 : 5 = 5 := by rfl\ntheorem t5 : (match 1 with\n  | 0 => 5\n  | _ => 6) = 6 := by rfl\n"
+       "theorem down (n : Nat) : 0 + n = n := match n with\n  | 0 => rfl\n  | k + 1 => congrArg (fun x => x + 1) (down k)\ntermination_by n\n"
+       "theorem cases_on : (n : Nat) -> n = n\n  | 0 => by rfl\n  | _ => by rfl\ntheorem goal : 4 = 4 := by exact A.short\nend A\n"))
+;; The copy of it for `goal`.
+(def- trim-sample-goal () -> str
+  (cat "import Init\nnamespace A\nnamespace Pick\ndef c : Nat := 1\nend Pick\n"
+       "theorem lone : 1 = 1 := sorry\n\n           \n  -- behind `lone`\n open Pick in\ntheorem t1 : c = 1 := sorry \n"
+       "theorem helper (n : Nat) : n + 0 = n := sorry    private theorem same_line : 2 = 2 := sorry       \n"
+       "/- c -/ set_option maxRecDepth 700 in\ntheorem t2 :\n    let y := 2; y = 2 := sorry  /- d\n -/ private\ntheorem t3 : 3 = 3 := sorry \n"
+       "                     def here : Nat := 1\ntheorem short : 4 = 4 := rfl private theorem t4 : 5 = 5 := sorry \ntheorem t5 : (match 1 with\n  | 0 => 5\n  | _ => 6) = 6 := sorry \n"
+       "theorem down (n : Nat) : 0 + n = n := match n with\n  | 0 => rfl\n  | k + 1 => congrArg (fun x => x + 1) (down k)\ntermination_by n\n"
+       "theorem cases_on : (n : Nat) -> n = n\n  | 0 => by rfl\n  | _ => by rfl\ntheorem goal : 4 = 4 := by exact A.short\nend A\n"))
+
+;; Declarations for the comparison. Each entry of `compare-cases` replaces a piece of it.
+(def- compare-text () -> str
+  (cat "import Init\ntheorem two.eq_9 : 3 = 3 := by rfl\ndef two : Nat := 2\ndef plain : Nat := 4\ndef spare : Nat := 4\ntheorem cut : two = 2 := by rfl\ntheorem cut.proof_1 : 5 = 5 := by rfl\n"
+       "theorem two.match_1 : 6 = 6 := by rfl\ninstance inst : Inhabited (Fin 3) := Inhabited.mk 1\n"
+       "@[simp] theorem lemma_a : two = 2 := by rfl\nnamespace N\n@[scoped simp] theorem lemma_b : plain = 4 := by rfl\nend N\n"
+       "theorem lvl.{u, v} (a : Sort u) (b : Sort v) : a = a /\\ b = b := by simp\ntheorem uses : two = 2 := by unfold two; rfl\n"
+       "theorem far (n : Nat) (h : n < 2) : n < 5 := by omega\ndef half : Nat -> Nat\n  | 0 => 0\n  | 1 => 0\n  | n + 2 => half n + 1\n"
+       "theorem ind (n : Nat) : half n <= n := by fun_induction half n <;> omega\n"))
+;; What to replace, with what, and what the comparison must say, or "" for a copy that is right.
+(def- compare-cases () -> (list (tuple str str str))
+  (list (vec "theorem cut : two = 2 := by rfl" "theorem cut : two = 2 := sorry" "") (vec "by fun_induction half n <;> omega" "sorry" "")
+        (vec "n < 5 := by omega" "n < 5 := Nat.lt_of_lt_of_le h (by decide)" "far._proof_1_1 is missing")
+        (vec "def two : Nat := 2" "def two : Nat := 1 + 1" "two is another one") (vec "def plain" "abbrev plain" "plain is another one")
+        (vec "def spare" "@[irreducible] def spare" "other entries for reducibilityCore")
+        (vec "theorem cut : two = 2" "theorem cut : 2 = two" "cut is another one") (vec "lvl.{u, v}" "lvl.{v, u}" "lvl is another one") (vec "theorem far (n : Nat)" "theorem far {n : Nat}" "far is another one")
+        (vec "theorem cut.proof_1 : 5 = 5 := by rfl\n" "\n" "cut.proof_1 is missing") (vec "two.eq_9 : 3 = 3" "two.eq_9 : 4 = 4" "two.eq_9 is another one")
+        (vec "theorem two.eq_9 : 3 = 3 := by rfl\n" "\n" "two.eq_9 is missing") (vec "theorem two.match_1 : 6 = 6 := by rfl\n" "\n" "two.match_1 is missing")
+        (vec "theorem uses" "theorem cut.omega_1 : 1 = 1 := by rfl\ntheorem uses" "cut.omega_1 is new")
+        (vec "instance inst" "@[reducible] def inst" "other entries for Lean.Meta.instanceExtension") (vec "@[simp] theorem lemma_a" "theorem lemma_a" "other entries for Lean.Meta.simpExtension")
+        (vec "@[scoped simp]" "@[simp]" "other entries for Lean.Meta.simpExtension") (vec "import Init\n" "import Init.Core\n" "other imports")))
+
+;; What the program in dir says about copies of the proof file text for the theorems thms.
+(def- run-trim ((dir str) (lean str) (name str) (text str) (thms (list str))) -> str (!fs !exec !try)
+  (let ((f (sh/path-join dir (cat name ".lean"))))
+    (if (not (sh/write-atomic f text 420)) "no file"
+      (let ((r (sh/exec-timeout 120 nil (append (list lean "--run" (sh/path-join dir "trim_proofs.lean") "trim" f (sh/path-join dir name)) thms) "")))
+        (s/trim (cat (at r 1) (at r 2)))))))
+;; Check the answer want for the theorem `goal` of a short proof file.
+(def- st-whole ((dir str) (lean str) (label str) (text str) (want str)) -> i64 (!io !fs !exec !try)
+  (let ((got (run-trim dir lean "Whole" text (list "goal")))) (st-check (cat "copy of a file with " label ", got " got) (equal got want))))
+
+;; What the program allows and what its comparison excuses. A change here widens or narrows the trimming, so it must be made twice.
+(def- trim-lists () -> str
+  (cat "264 kinds, 6450231880417707043, [maxRecDepth, contextual, decide, kernel, splits, zeta, zetaDelta], "
+       "[(Lean.declRangeExt, 1), (_private.Lean.Util.CollectAxioms.0.Lean.exportedAxiomsExt, 1), (Lean.Meta.congrKindsExt, 1), "
+       "(Lean.Meta.funIndInfoExt, 1), (Lean.defeqAttr, 0), (Lean.backwardDefeqAttr, 0), (reducibilityCore, 1), "
+       "(Lean.Meta.Match.Extension.extension, 1), (_private.Lean.AuxRecursor.0.Lean.sparseCasesOnExt, 0), "
+       "(_private.Lean.Meta.Constructions.SparseCasesOn.0.Lean.Meta.sparseCasesOnInfoExt, 1), (Lean.Compiler.inlineAttrs, 1), "
+       "(Lean.Compiler.LCNF.impureSigExt, 1), (Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt, 1), "
+       "(Lean.IR.declMapExt, 1)], [_private.Lean.ExtraModUses.0.Lean.extraModUses, Lean.Compiler.LCNF.baseExt, "
+       "Lean.Compiler.LCNF.monoExt]"))
+;; Short proof files that have no copies, and the reason.
+(def- refused-files () -> (list (tuple str str str))
+  (list (vec "a macro" "import Init\nmacro \"x\" : tactic => `(tactic| rfl)\ntheorem goal : 1 = 1 := by x\n" "Lean.Parser.Command.macro in line 2 is not on the list")
+        (vec "a search" "import Init\ntheorem l : 1 = 1 := by simp?\ntheorem goal : 1 = 1 := l\n" "Lean.Parser.Tactic.simpTrace in line 2 is not on the list")
+        (vec "a program in a tactic" "import Init\ntheorem goal : 1 = 1 := by\n  run_tac pure ()\n" "Lean.Parser.Tactic.runTac in line 2 is not on the list")
+        (vec "a command that runs a program" "import Init\nrun_cmd pure ()\ntheorem goal : 1 = 1 := by rfl\n" "Lean.runCmd in line 2 is not on the list")
+        (vec "a sign for a search" "import Init\ntheorem goal : 1 = 1 := by ∎\n" "«tactic∎» in line 2 is not on the list")
+        (vec "a query behind in" "import Init\ndef d : Nat := 1\ntheorem goal : 1 = 1 := by rfl\nopen Nat in\n#print axioms d.eq_1\n" "#print axioms behind `in` in line 4 is not on the list")
+        (vec "an attribute" "import Init\n@[simp] theorem goal : 1 = 1 := by rfl\n" "Lean.Parser.Term.attributes in line 2 is not on the list")
+        (vec "let rec" "import Init\ntheorem goal : 1 = 1 := by let rec f (n : Nat) : Nat := n; exact rfl\n" "Lean.Parser.Tactic.letrec in line 2 is not on the list")
+        (vec "where" "import Init\ntheorem goal : 1 = 1 := id x where x : 1 = 1 := by exact rfl\n" "Lean.Parser.Term.whereDecls in line 2 is not on the list")
+        (vec "another option" "import Init\nset_option autoImplicit true\ntheorem goal : 1 = 1 := by rfl\n" "option autoImplicit in line 2 is not on the list")
+        (vec "another option of a tactic" "import Init\ntheorem goal (n : Nat) : n + 0 = n := by simp +arith\n" "option arith in line 2 is not on the list")
+        (vec "a query that declares a name" "import Init\ndef d : Nat := 1\n#print axioms d.eq_1\ntheorem goal : 1 = 1 := by rfl\n" "#print axioms in line 3 declares a name")
+        (vec "a module of Lean" "import Lean\ntheorem goal : 1 = 1 := by rfl\n" "it imports a module of Lean")
+        (vec "a module of Std" "import Std\ntheorem goal : 1 = 1 := by rfl\n" "it imports a module of Lean") (vec "a module of Lake that needs none of Lean" "import Lake.Version\ntheorem goal : 1 = 1 := by rfl\n" "it imports a module of Lean")
+        (vec "a command that fails" "import Init\ntheorem goal : 1 = 2 := by rfl\ndef d : Nat := \"\"\n" "Lean rejects the command in line 3")
+        (vec "a text that Lean cannot read" "import Init\ntheorem goal : 1 = 1 := by rfl\ntheorem : := 1\n" "Lean cannot read the command in line 3")))
+;; Check the answer for each of them.
+(def- check-refused ((dir str) (lean str) (cs (list (tuple str str str))) (n i64)) -> i64 (!io !fs !exec !try)
+  (if (null cs) n
+    (check-refused dir lean (cdr cs) (fx+ n (st-whole dir lean (at (car cs) 0) (at (car cs) 1) (cat "no trimmed proofs: " (at (car cs) 2)))))))
+
+;; What an import can bring in unseen: a macro for a tactic, and default tactics that need another file's lemma or search.
+(def- check-imports ((dir str) (lean str) (prog str)) -> i64 (!io !fs !exec !try)
+  (let* ((d (sh/path-join dir "imports"))
+         (made (lambda ((name str) (text str)) -> str
+                 (let ((f (sh/path-join d (cat name ".lean"))))
+                   (if (not (and (sh/mkdir-p d) (sh/write-atomic f text 420))) "no file"
+                     (let ((r (sh/exec-timeout 120 nil (list lean "-R" d "-o" (sh/path-join d (cat name ".olean")) f) ""))) (s/trim (cat (at r 1) (at r 2))))))))
+         (errs (cat (made "HasMacro" "import Init\nmacro_rules | `(tactic| omega) => `(tactic| rfl)\n")
+                    (made "HasSyntax" "import Init\nsyntax \"xyz\" : tactic\n")
+                    (made "HasDefault" "import Init\ntheorem use (n : Nat) (_h : n < 5 := by exact spare._proof_1_1) : True := trivial\n")
+                    (made "HasSearch" "import Init\ntheorem use (n : Nat) (_h : n = n := by exact?) : True := trivial\n"))))
+    (fx+ (st-check (cat "imports: files, got " errs) (equal errs ""))
+      (fx+ (st-import d lean prog "HasMacro" "no trimmed proofs: HasMacro has syntax, a macro or an elaborator")
+        (fx+ (st-import d lean prog "HasSyntax" "no trimmed proofs: HasSyntax has syntax, a macro or an elaborator")
+        (fx+ (st-import d lean prog "HasDefault" "goal trimmed: 1 proofs\nstubs: other") (st-import d lean prog "HasSearch" "no trimmed proofs: Lean.Parser.Tactic.exact? in use._auto_1 is not on the list")))))))
+;; Check the answer for a proof file that imports module, and which proofs its copy lost.
+(def- st-import ((d str) (lean str) (prog str) (module str) (want str)) -> i64 (!io !fs !exec !try)
+  (let* ((f (sh/path-join d "P.lean")) (w (sh/write-atomic f (cat "import " module "\ntheorem spare (n : Nat) (h : n < 2) : n < 5 := by omega\ntheorem other : 1 = 1 := by exact rfl\ntheorem goal : 2 = 2 := by rfl\n") 420))
+         (r (sh/exec-timeout 120 (list (cons "LEAN_PATH" d)) (list lean "--run" prog "trim" f (sh/path-join d module) "goal") "")) (stubs (sh/read-file-or (sh/path-join d (cat module "/0/stubs")) ""))
+         (got (cat (s/trim (cat (at r 1) (at r 2))) (if (equal stubs "") "" (cat "\nstubs: " stubs)))))
+    (st-check (cat "a proof that imports " module ", got " got) (and w (equal got want)))))
+
+;; Check the program for trimmed proofs by itself: the text of a copy, the reasons against one, and what the comparison finds.
+(def- self-test-trim-program ((lean str)) -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "check-mutations-trim" (lambda ((dir str)) -> i64 (trim-program-checks dir lean))))
+(def- trim-program-checks ((dir str) (lean str)) -> i64 (!io !fs !exec !try)
+  (let* ((prog (sh/path-join dir "trim_proofs.lean")) (w1 (sh/write-atomic prog (vm/trim-program) 420))
+         (out (run-trim dir lean "Sample" (trim-sample) (list "A.goal" "lone"))) (copy (sh/read-file-or (sh/path-join dir "Sample/0/Sample.lean") "")))
+    (fx+ (st-check "trimmed proofs: workspace setup of the program" w1)
+    (fx+ (st-check (cat "a copy keeps all but the proofs that its target does not name, got " out "\n" copy)
+           (and (equal out "A.goal trimmed: 8 proofs\nlone trimmed: 8 proofs") (equal copy (trim-sample-goal))
+                (equal (sh/read-file-or (sh/path-join dir "Sample/0/stubs") "") "A.lone\nA.t1\nA.helper\n_private.Sample.0.A.same_line\nA.t2\n_private.Sample.0.A.t3\n_private.Sample.0.A.t4\nA.t5")))
+    (fx+ (let* ((r (sh/exec-timeout 120 nil (list lean "--run" prog "lists") "")) (got (s/trim (cat (at r 1) (at r 2))))) (st-check (cat "lists of the program, got " got) (equal got (trim-lists))))
+    (fx+ (check-refused dir lean (refused-files) 0)
+    (fx+ (check-imports dir lean prog)
+    (fx+ (st-whole dir lean "a hole and an index" "import Init\ntheorem goal (x : Array Nat) : x[0]? = x[0]? := by refine ?_; exact (rfl : _ = _)\n" "goal trimmed: 0 proofs")
+         (self-test-compare dir lean prog)))))))))
+
+;; Compile text as module Cmp in dir/name, which may be there already. Returns what Lean printed.
+(def- compile-cmp ((dir str) (name str) (text str) (lean str)) -> str (!fs !exec !try)
+  (let* ((d (sh/path-join dir name)) (f (sh/path-join d "Cmp.lean")))
+    (if (not (and (sh/mkdir-p d) (sh/write-atomic f text 420) (sh/write-atomic (sh/path-join d "stubs") "cut\nind" 420))) "no file"
+      (let ((r (sh/exec-timeout 120 nil (list lean "-Dwarn.sorry=false" "-R" d "-o" (sh/path-join d "Cmp.olean") f) ""))) (s/trim (cat (at r 1) (at r 2)))))))
+
+;; Compare one copy for each of `compare-cases` with the clean file.
+(def- self-test-compare ((dir str) (lean str) (prog str)) -> i64 (!io !fs !exec !try)
+  (let* ((d (sh/path-join dir "cmp")) (made (cat (compile-cmp d "clean" (compare-text) lean) (compile-cases d lean (compare-cases) 0))) (cs (compare-cases))
+         (r (sh/exec-timeout 120 (list (cons "LEAN_PATH" (sh/path-join d "clean")))
+              (append (list lean "--run" prog "compare" (sh/path-join d "clean/Cmp.olean")) (cmp-files d (len cs) nil)) ""))
+         (got (cat "\n" (at r 1) (at r 2))))
+    (fx+ (st-check (cat "comparison: files, got " made) (equal made "")) (fx+ (st-check (cat "comparison: must fail, got " got) (fx= (at r 0) 1)) (check-cases d got cs 0 0)))))
+;; Compile the copy for each case into its own directory. Returns what went wrong.
+(def- compile-cases ((dir str) (lean str) (cs (list (tuple str str str))) (i i64)) -> str (!fs !exec !try)
+  (if (null cs) ""
+    (bind ((ok bool) (text str)) (vm/replace-unique (compare-text) (at (car cs) 0) (at (car cs) 1))
+      (let ((made (if ok (compile-cmp dir (str i) text lean) (cat "not there once: " (at (car cs) 0))))) (cat made (compile-cases dir lean (cdr cs) (fx+ i 1)))))))
+;; The first n compiled copies.
+(def- cmp-files ((dir str) (n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (cmp-files dir (fx- n 1) (cons (sh/path-join dir (cat (str (fx- n 1)) "/Cmp.olean")) acc))))
+;; The comparison must name the file of each case with the right finding, and say nothing about a copy that is right.
+(def- check-cases ((dir str) (got str) (cs (list (tuple str str str))) (i i64) (n i64)) -> i64 !io
+  (if (null cs) n
+    (let* ((want (at (car cs) 2)) (line (cat "\n" (sh/path-join dir (cat (str i) "/Cmp.olean")) ": ")) (right (equal want "")))
+      (check-cases dir got (cdr cs) (fx+ i 1)
+        (fx+ n (st-check (cat "comparison after `" (at (car cs) 1) "` must say `" want "`") (if right (not (s/contains got line)) (s/contains got (cat line want)))))))))
+
+;; Report of the suite that a manifest describes, or an error. Its mutants always run on the whole proof, whatever its name.
+(def- run-manifest ((body str) (opts vm/RunOpts)) -> (values bool (? vm/SuiteReport) str) (!io !fs !exec !actors !try)
+  (bind ((ok bool) (suite (? vm/MutantSuite)) (err str)) (vm/parse-manifest body)
+    (if (or (not ok) (null suite)) (values nil nil err) (values t (vm/run-mutant-suite suite opts) ""))))
+
 ;; Run --manifest suite from disk, printing JSON or human summary and returning exact exit code.
 (def- run-manifest-cli ((mpath str) (opts vm/RunOpts)) -> i64 (!io !fs !exec !actors !try)
   (let ((body (sh/read-file-or mpath "")) (jp (vm/RunOpts-json-out opts)))
     (if (fx= (len body) 0)
       (emit-cli-err 2 (cat "unreadable or empty manifest: " mpath) jp)
-      (bind ((ok bool) (suite (? vm/MutantSuite)) (err str)) (vm/parse-manifest body)
-        (if (or (not ok) (null suite))
+      (bind ((ok bool) (rep (? vm/SuiteReport)) (err str)) (run-manifest body opts)
+        (if (or (not ok) (null rep))
           (emit-cli-err 2 err jp)
-          (vm/print-report (vm/run-mutant-suite suite opts) opts))))))
+          (vm/print-report rep opts))))))
 
 ;; Execute --self-test with clean [SKIP] reporting when Lean 4.36.0 is absent and no --lean override was given.
 (def- run-self-test-cli ((opts vm/RunOpts)) -> i64 (!io !fs !exec !actors !try)
   (let ((fp (self-test-pure)))
-    (bind ((lok bool) (_lp str) (lerr str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
+    (bind ((lok bool) (lp str) (lerr str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
       (cond
         ((and (not lok) (fx= (len (vm/RunOpts-lean-bin opts)) 0))
          (print "[SKIP] check_mutations --self-test: Lean 4.36.0 not found; skipping live Lean 4 checks")
@@ -147,9 +439,9 @@
            (progn (print "[PASS-WITH-SKIPS] check_mutations --self-test: pure invariants passed") 0)
            (progn (print-err (cat "[FAIL] check_mutations --self-test: " (str fp) " failure(s)")) 1)))
         ((not lok) (print-err (cat "[FAIL] check_mutations --self-test: Lean 4.36.0 unavailable: " lerr)) 1)
-        (t (let ((fails (fx+ fp (self-test-lean opts))))
+        (t (let ((fails (fx+ (fx+ (fx+ fp (self-test-trim-program lp)) (self-test-lean opts)) (self-test-trims opts))))
              (if (fx= fails 0)
-               (progn (print "[PASS] check_mutations --self-test: pure invariants + real Lean 4 kill & survivor checks passed") 0)
+               (progn (print "[PASS] check_mutations --self-test: pure invariants + real Lean 4 kill, survivor & trimmed proof checks passed") 0)
                (progn (print-err (cat "[FAIL] check_mutations --self-test: " (str fails) " failure(s)")) 1))))))))
 
 ;; Main CLI entry point for tools/scripts/check_mutations.aln.

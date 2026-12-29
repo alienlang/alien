@@ -189,11 +189,11 @@
                      (fse-ids (pick-suite-ids kept (spec-id-set fse-ms (make-map)) nil))
                      (frm-ids (pick-suite-ids kept (spec-id-set frm-ms (make-map)) nil))
                      (r-fse (if (pairp fse-ids)
-                              (vm/run-mutant-suite (make-fse-suite fse-ms)
+                              (vm/run-trimmed-suite (make-fse-suite fse-ms)
                                 (opts-with-only opts (if has-only fse-ids nil)))
                               nil))
                      (r-frm (if (pairp frm-ids)
-                              (vm/run-mutant-suite (make-frame-suite frm-ms)
+                              (vm/run-trimmed-suite (make-frame-suite frm-ms)
                                 (opts-with-only opts (if has-only frm-ids nil)))
                               nil))
                      (rep (cond

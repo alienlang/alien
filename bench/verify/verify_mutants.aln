@@ -2,6 +2,7 @@
 ;;; Usage: (import verify_mutants :as vm)
 
 (module verify_mutants
+  (import crypto :as crypto)
   (import devtools.mod_path :as mp)
   (import sh :as sh)
   (import str :as s)
@@ -32,7 +33,7 @@
           check-refute-axioms-ok? seal-lean-fuel seal-lean-fuel-native prune-lean-fuel-native diag-hits-target-error? diag-hit-snippet diag-hit-col-snippet
           diag-hit-spans-snippet sanitize-json-str
           parse-manifest extract-aln-imports filter-mutants suite-passed? suite-exit-code report->json
-          format-summary print-report slice-report->json slice-summary print-slice-report discover-lean run-mutant-suite
+          format-summary print-report slice-report->json slice-summary print-slice-report discover-lean run-mutant-suite run-trimmed-suite run-suite-with trim-program alien-simp-sha256
           resource-failure? proof-kill-snippet clean-control? kill-verdict witness-term? witness-list-error judge-mutant lean-env)
 
   ;; Single unique substring edit against a relative file ("" targets the suite source file).
@@ -56,12 +57,12 @@
   ;; Internal execution context bundling resolved binaries, Lean path, control signature index, and controls.
   (struct RunCtx (suite MutantSuite) (opts RunOpts) (alien str) (alen str) (lean str) (lver str)
                  (roots str) (base str) (oracle-p bool) (ctrl-sigs (map str (map str str)))
-                 (ctrl-pruned (map str PrunedCtrl)))
+                 (ctrl-pruned (map str PrunedCtrl)) (trimmer str))
   ;; Column-aware 1-indexed line / 0-indexed column theorem span (`hi-col = -1` means full end of line `hi`) (Sol H1).
   (struct ThmSpan (lo i64) (lo-col i64) (hi i64) (hi-col i64))
-  ;; Prepared per-mutant workspace metadata shared across parallel execution stages.
+  ;; Prepared per-mutant workspace metadata shared across parallel execution stages. args are more Lean options for the proof.
   (struct PrepItem (spec MutantSpec) (mdir str) (mlib str) (moln str) (entry str) (roots str)
-                   (proof-path str) (span ThmSpan) (ref-thms (list str)))
+                   (proof-path str) (span ThmSpan) (ref-thms (list str)) (args (list str)))
   ;; Internal state for single-pass comment/string/column-aware theorem span indexing (Sol H1).
   (struct SpanAcc (scopes (list (pair sym str))) (open-name str) (open-qname str) (open-start i64)
                   (open-col i64) (open-indent i64) (pending-start i64) (pending-col i64) (pending-indent i64)
@@ -1391,6 +1392,8 @@
     (list "error(linter." "[linter." "note: linter." "this linter can be disabled"
           "unusedvariables" "unused_variables" "unused " "is unused" "is not explicitly referenced"))
   ;; True iff lowercased line lo carries an `unknown identifier` diagnostic (Sol H1/Opus M1).
+  ;; "The environment does not contain `Or.left`" is not one of them: Lean says so when a mutant turns the hypothesis of `h.left`
+  ;; into another proposition, which is a real rejection.
   (def- line-unknown-ident? ((lo str)) -> bool
     (or (s/contains lo "unknown identifier") (s/contains lo "error(lean.unknownidentifier)")))
   ;; Expand proof module names into single-quoted and backtick-quoted kernel private-constant cascade prefixes.
@@ -2225,10 +2228,11 @@
               (resolve-root-qthms (cdr ms) def-roots r qthms (put seen thm t) (cons q acc))))))))
 
   ;; Compile proof file + `#print axioms` for targeted theorems against `lp-dir:base` requiring rc=0, zero warnings/sorry, and standard axioms only.
-  (def- run-ctrl-proof-check ((ctx RunCtx) (lp-dir str) (cpath str) (qthms (list str)) (lbl str)) -> (values bool str) (!fs-ro !exec !try)
+  ;; A path in oln keeps the compiled file there, for the comparison with trimmed files.
+  (def- run-ctrl-proof-check ((ctx RunCtx) (lp-dir str) (cpath str) (oln str) (qthms (list str)) (lbl str)) -> (values bool str) (!fs-ro !exec !try)
     (let* ((slargs (strict-lean-args (MutantSuite-lean-args (RunCtx-suite ctx))))
            (res (sh/exec-timeout 300 (lean-env (cat lp-dir ":" (RunCtx-base ctx)))
-                  (append (list (RunCtx-lean ctx)) (append slargs (list cpath))) ""))
+                  (append (list (RunCtx-lean ctx)) (append slargs (if (equal oln "") (list cpath) (list "-R" (sh/dirname cpath) "-o" oln cpath)))) ""))
            (out (cat (at res 1) (at res 2))))
       (if (and (fx= (at res 0) 0) (not (ctrl-has-sorry-or-warn? out))
                (or (null qthms) (check-refute-axioms-ok? out qthms)))
@@ -2251,9 +2255,15 @@
                    (out (cat (at res 1) (at res 2))))
               (if (not (and (fx= (at res 0) 0) (not (ctrl-has-sorry-or-warn? out)))) (make-PrunedCtrl nil nil)
                 (bind ((pok bool) (_err str))
-                  (run-ctrl-proof-check ctx pdir cpath qthms "pruned AlienNative positive control")
+                  (run-ctrl-proof-check ctx pdir cpath "" qthms "pruned AlienNative positive control")
                   (make-PrunedCtrl pok (if pok defs nil))))))))))
 
+  ;; Where the control in rdir keeps the clean proof. The file name is that of the proof file, since it is part of private names.
+  (def- ctrl-proof-path ((ctx RunCtx) (rdir str)) -> str
+    (sh/path-join (sh/path-join rdir "proof") (sh/basename (MutantSuite-proof-file (RunCtx-suite ctx)))))
+  ;; The compiled clean proof beside it, where Lean finds it as a module.
+  (def- ctrl-proof-olean ((ctx RunCtx) (rdir str)) -> str
+    (let ((p (ctrl-proof-path ctx rdir))) (cat (if (s/ends-with p ".lean") (sub p 0 (fx- (len p) 5)) p) ".olean")))
   ;; Verify proof-file compiles cleanly with strict-lean-args, standard axioms on every target theorem, AND passes over native-fuel-sealed clean extractions.
   ;; Where fuel was sealed and the proof names `AlienNative`, which alone can lead to a pruned replay, the routine also records
   ;; whether the pruned slice carried the proof, without letting that answer change the control.
@@ -2270,12 +2280,12 @@
             (bind ((qok bool) (qthms (list str)) (qerr str))
               (resolve-root-qthms ms (RunCtx-roots ctx) r all-q (make-map) nil)
               (if (not qok) (values nil pruned qerr)
-                (let* ((cpath (sh/path-join rdir "CtrlProof.lean"))
+                (let* ((cpath (ctrl-proof-path ctx rdir))
                        (cbody (cat pbody "\n" (close-open-scopes esc nil) "\n" (print-axioms-lines qthms nil) "\n")))
-                  (if (not (sh/write-atomic cpath cbody 420))
-                    (values nil pruned "failed to write CtrlProof.lean")
+                  (if (not (and (sh/mkdir-p (sh/dirname cpath)) (sh/write-atomic cpath cbody 420)))
+                    (values nil pruned "failed to write the control proof")
                     (bind ((ok1 bool) (err1 str))
-                      (run-ctrl-proof-check ctx rdir cpath qthms "positive control proof failed or used non-standard axioms/sorry")
+                      (run-ctrl-proof-check ctx rdir cpath (ctrl-proof-olean ctx rdir) qthms "positive control proof failed or used non-standard axioms/sorry")
                       (if (not ok1) (values nil pruned err1)
                         (let* ((old (sh/read-file-or (sh/path-join rdir (cat emod ".lean")) ""))
                                (new (seal-lean-fuel-native old)))
@@ -2293,7 +2303,7 @@
                                      (if (not (and (fx= (at sres 0) 0) (not (ctrl-has-sorry-or-warn? sout))))
                                        (values nil pruned (cat "compile sealed AlienNative positive control extraction failed: " (s/trim sout)))
                                        (bind ((ok2 bool) (err2 str))
-                                         (run-ctrl-proof-check ctx sdir cpath qthms
+                                         (run-ctrl-proof-check ctx sdir cpath "" qthms
                                            "positive control proof depends on exhausted fuel (failed on sealed AlienNative extraction)")
                                          (if ok2 (check-ctrl-proofs ctx (cdr rlist) rdirs ms
                                              (put pruned r (if (s/contains pbody "AlienNative") (try-ctrl-pruned ctx rdir emod cpath qthms old largs)
@@ -2530,7 +2540,7 @@
                                (prep-workspaces dir ctx pidx (cdr ms) (fx+ idx 1) preps (err-o "stage imported libs failed")))
                               (t (prep-workspaces dir ctx pidx (cdr ms) (fx+ idx 1)
                                    (cons (make-PrepItem sp mdir mlib moln (sh/path-join mlib def-rel)
-                                           mroots ora-path span rthms) preps) outs)))))))))))))))
+                                           mroots ora-path span rthms nil) preps) outs)))))))))))))))
 
   ;; Build `#print axioms <thm>` lines for all refutation theorems.
   (def- print-axioms-lines ((thms (list str)) (acc (list str))) -> str
@@ -2554,7 +2564,10 @@
                     ((eq kind 'extract) (vec id (append (list (RunCtx-alen ctx) "--file" exp "--roots" (PrepItem-roots p) "--module" emod)
                       (append (extract-cli-args (MutantSuite-extract-args suite)) (list "--out" ext))) nil nil 120))
                     ((eq kind 'olean) (vec id (append (list lb "-R" mdir) (append slargs (list "-o" oln ext))) lp nil 300))
-                    ((eq kind 'proof) (vec id (append (list lb) (append slargs (list (PrepItem-proof-path p)))) lp nil 300))
+                    ((eq kind 'proof) (vec id (append (list lb) (append slargs (append (PrepItem-args p) (list (PrepItem-proof-path p))))) lp nil 300))
+                    ((eq kind 'trim-control)
+                     (vec id (append (list lb "-R" mdir) (append slargs (append (PrepItem-args p)
+                       (list "-o" (cat (PrepItem-proof-path p) ".olean") (PrepItem-proof-path p))))) lp nil 300))
                     ((eq kind 'sealed-olean)
                      (vec id (append (list lb "-R" sdir) (append slargs (list "-o" soln sext)))
                           (lean-env (RunCtx-base ctx)) nil 300))
@@ -2869,6 +2882,395 @@
     (if (null preps) nil
       (let ((jw (effective-jobs (RunOpts-jobs (RunCtx-opts ctx)))))
         (sh/run-parallel jw (build-jobs kind ctx jw preps nil)))))
+  ;; ---- Trimmed proof files ----
+  ;; A mutant aims at one theorem, but the whole proof file also proves all the others again. `trim-program` writes a copy
+  ;; for each target in which only proofs of theorems that the target does not name are replaced, with `sorry`. Before a
+  ;; mutant may use a copy, its target must pass in it on the clean extraction and on standard axioms alone, and the copy must
+  ;; declare the same as the clean proof. The mutated extraction is always compiled whole.
+
+  ;; The Lean program that writes and compares trimmed proof files. Its own text says how.
+  (def trim-program () -> str (cat (trim-program-syntax) (trim-program-trim) (trim-program-compare)))
+  ;; First part: which syntax a file may have, and what its imports can hide.
+  (def- trim-program-syntax () -> str
+    (string-join (list
+      "import Lean"
+      "/-!"
+      "Trimmed proof files for the mutants of `verify_mutants.aln`."
+      ""
+      "`trim PROOF DIR THEOREM...` writes `DIR/i/PROOF` for the i-th theorem: the proof file, with `sorry` in place of the proofs of the"
+      "theorems that this one does not name, also not through others. Lean's own parser gives the place of every command and proof. No"
+      "other text changes but `#print axioms`, which becomes blank, and every line and column behind a proof stays. Each copy is parsed"
+      "again and must be the same commands. A file has no copies when it holds any syntax that is not on the list `allowed`, or when one of"
+      "its imports could bring in such syntax unseen, by a macro or by a default tactic of an argument."
+      "`lists` prints what is allowed and what `compare` treats in another way; the self-test holds all of it."
+      ""
+      "`compare CLEAN COPY...` takes compiled files and checks that each copy declares the same as the clean one. All constants must be"
+      "there with the same type, and all but theorems with the same value. The entries of all environment extensions, such as simp"
+      "lemmas and instances, must be equal. Excused are names that Lean made for a theorem without its proof, or on demand."
+      "-/"
+      "open Lean Elab Parser"
+      ""
+      "/-- A plain `theorem` in command `c`, also behind `... in`: its last name part, its proof term, and `c` with `sorry` for the proof. -/"
+      "partial def plainTheorem (c : Syntax) : Option (String × Syntax × Syntax) := do"
+      "  if c.getKind == ``Command.in then"
+      "    let (n, b, i) ← plainTheorem c[2]"
+      "    return (n, b, c.setArg 2 i)"
+      "  let v := c[1][3]"
+      "  guard (c.getKind == ``Command.declaration && c[1].getKind == ``Command.theorem && v.getKind == ``Command.declValSimple)"
+      "  guard (v[2].find? (·.isAtom)).isNone -- no `termination_by`"
+      "  let .str _ n := c[1][1][0].getId | none"
+      "  return (n, v[1], c.setArg 1 (c[1].setArg 3 (v.setArg 1 (mkNode ``Term.sorry #[mkAtom \"sorry\"]))))"
+      ""
+      "/-- All kinds of syntax that a proof file with trimmed copies may have: those of the proof files that existed when this was written."
+      "None can run a program of its own while the file is checked, search for lemmas, or ask what the file declares. Everything else is"
+      "refused, also when it is harmless. -/"
+      "def allowed : Std.HashSet String := Std.HashSet.ofList <| List.flatten <| List.map (fun (p, ks) => (ks.splitOn \" \").map (p ++ ·)) ["
+      "  (\"Lean.Parser.Command.\", \"abbrev commentBody ctor declId declModifiers declSig declValEqns declValSimple declaration definition docComment \\"
+      "    end in inductive moduleDoc mutual namespace noncomputable open openSimple optDeclSig optDeriving printAxioms \\"
+      "    private section sectionHeader set_option theorem variable\"),"
+      "  (\"Lean.Parser.Term.\", \"anonymousCtor app arrow basicFun byTactic byTactic' cdot depArrow dotIdent ellipsis explicit explicitBinder \\"
+      "    forall fromTerm fun have hole hygienicLParen implicitBinder instBinder let letConfig letDecl letId letIdDecl \\"
+      "    letPatDecl match matchAlt matchAlts matchAltsWhereDecls matchDiscr namedArgument nomatch paren pipeProj proj \\"
+      "    prop show sort sufficesDecl syntheticHole tuple type typeAscription typeSpec\"),"
+      "  (\"Lean.Parser.Tactic.Conv.\", \"arg argArg conv convRw__ convSeq convSeq1Indented lhs rhs unfold\"),"
+      "  (\"Lean.Parser.Tactic.\", \"allGoals anyGoals apply assumption case case' caseArg cases cbv change clear configItem congr constructor \\"
+      "    contradiction decide delta discharger done dsimp elimTarget exact extractLets falseOrByContra first focus \\"
+      "    funInduction generalize generalizeArg grind grindLemma grindParam induction inductionAlt inductionAltLHS \\"
+      "    inductionAlts injection intro intros left location locationHyp locationType locationWildcard match negConfigItem \\"
+      "    obtain omega optConfig paren posConfigItem pushCast rcases rcasesPat.ignore rcasesPat.one rcasesPat.paren \\"
+      "    rcasesPat.tuple rcasesPatLo rcasesPatMed refine renameI repeat' replace revert right rintro rintroPat.one \\"
+      "    rotateLeft rotateRight rwRule rwRuleSeq rwSeq rwa rwaAt show simp simpAll simpArgs simpErase simpLemma simpPre \\"
+      "    simpStar simpa simpaArgsRest skip split subst substVars tacDepIfThenElse tacticAnd_intros tacticExact_mod_cast_ \\"
+      "    tacticExfalso tacticHave__ tacticIterate____ tacticLet__ tacticRepeat_ tacticRfl tacticSeq tacticSeq1Indented \\"
+      "    tacticSeqBracketed tacticSuffices_ tacticTrivial tacticTry_ unfold valConfigItem withReducible «tacticNext_=>_» \\"
+      "    «tactic_<;>_»\"),"
+      "  (\"Lean.Parser.Termination.\", \"decreasingBy suffix terminationBy\"),"
+      "  (\"Lean.\", \"Parser.Level.hole binderIdent calcFirstStep calcStep calcSteps calcTactic cdot cdotTk explicitBinders \\"
+      "    unbracketedExplicitBinders «binderPred<_» «binderPred∈_» «term∀__,_»\"),"
+      "  (\"\", \"AlienSimp.tacticAlien_omega coeNotation fieldIdx group hygieneInfo null num patternIgnore str tacticFunext___ \\"
+      "    term!_ termDepIfThenElse termIfThenElse token.disch token.discharger token.«⊢» «tacticBy_cases_:_» «term-_» \\"
+      "    «termExists_,_» «term[_]» «term_!=_» «term_%_» «term_&&&_» «term_&&_» «term_*_» «term_++_» «term_+_» «term_-_» \\"
+      "    «term_/_» «term_::_» «term_<->_» «term_<<<_» «term_<_» «term_<|_» «term_==_» «term_=_» «term_>>>_» «term_>_» \\"
+      "    «term_^^^_» «term_^_» «term__[_]_!» «term__[_]_?» «term__[_]» «term_||_» «term_|||_» «term_×_» «term_↔_» \\"
+      "    «term_∈_» «term_∣_» «term_∧_» «term_∨_» «term_≠_» «term_≤_» «term_≥_» «term¬_» «term‹_›» «term∃_,_»\")]"
+      "/-- Options of commands and tactics that such a file may set. -/"
+      "def options : List String := [\"maxRecDepth\", \"contextual\", \"decide\", \"kernel\", \"splits\", \"zeta\", \"zetaDelta\"]"
+      ""
+      "/-- The first thing in a piece of syntax that is not allowed. -/"
+      "partial def unknown (s : Syntax) : Option String :="
+      "  match s with"
+      "  | .node _ k as =>"
+      "    let opt := if k == ``Command.set_option || k == ``Tactic.posConfigItem || k == ``Tactic.negConfigItem || k == ``Tactic.valConfigItem"
+      "      then toString (as.getD 1 .missing).getId else \"\""
+      "    if !allowed.contains (toString k) then some (toString k)"
+      "    else if k == ``Command.in && (as.getD 2 .missing).getKind == ``Command.printAxioms then some \"#print axioms behind `in`\""
+      "    else if opt != \"\" && !options.contains opt && !opt.startsWith \"linter.\" then some s!\"option {opt}\""
+      "    else as.findSome? unknown"
+      "  | _ => none"
+      ""
+      "/-- All parts of all names in a piece of syntax. -/"
+      "partial def words (s : Syntax) (acc : Std.HashSet String) : Std.HashSet String :="
+      "  match s with"
+      "  | .ident _ _ n _ => n.components.foldl (fun a p => match p with | .str _ x => a.insert x | _ => a) acc"
+      "  | .node _ _ as => as.foldl (fun a x => words x a) acc"
+      "  | _ => acc"
+      ""
+      "/-- What a proof file can use without a trace in its own text: macros of its imports, and default tactics of the arguments in them."
+      "Returns the names in those tactics, whose proofs must stay, or why the file cannot have copies. `AlienSimp` may have macros; the"
+      "caller has compared its text with the known one. -/"
+      "unsafe def hidden (env : Environment) (opts : Options) : Except String (Std.HashSet String) := do"
+      "  let own (i : Nat) : Bool := (env.header.moduleNames[i]!).getRoot != `Init"
+      "  for i in [0:env.header.moduleNames.size] do"
+      "    if own i then"
+      "      let m := env.header.moduleNames[i]!"
+      "      for (e, x) in env.header.moduleData[i]!.entries do"
+      "        if x.size > 0 && m != `AlienSimp && [`Lean.Elab.macroAttribute, `Lean.Elab.Tactic.tacticElabAttribute, `Lean.Elab.Term.termElabAttribute,"
+      "            `Lean.Elab.Command.commandElabAttribute, `Lean.Parser.parserExtension].contains e then throw s!\"{m} has syntax, a macro or an elaborator\""
+      "  let mut ws : Std.HashSet String := {}"
+      "  for i in [0:env.header.moduleNames.size] do"
+      "    if own i then"
+      "      for c in env.header.moduleData[i]!.constants do"
+      "        if c.type.isConstOf ``Syntax then"
+      "          match env.evalConst Syntax opts c.name with"
+      "          | .error e => throw s!\"{c.name} cannot be read: {e}\""
+      "          | .ok s =>"
+      "            if let some k := unknown s then throw s!\"{k} in {c.name} is not on the list\""
+      "            ws := words s ws"
+      "  return ws"
+      ""
+      "") "\n"))
+  ;; Second part: read the commands of a proof file and write its copies.
+  (def- trim-program-trim () -> str
+    (string-join (list
+      "/-- A command, what the parser needs to know before it, `plainTheorem` of it, and the full name of that theorem. -/"
+      "structure Cmd where"
+      "  stx : Syntax"
+      "  scope : ParserModuleContext"
+      "  thm : Option (String × Syntax × Syntax)"
+      "  names : List Name"
+      ""
+      "/-- All commands of a file, the place of the first one, and why the file cannot have copies, or \"\". Plain theorems are elaborated"
+      "without their proofs, which no parser needs. -/"
+      "unsafe def commands (path src : String) : IO (Array Cmd × ModuleParserState × String × Std.HashSet String) := do"
+      "  let ictx := mkInputContext src path"
+      "  let (header, start, msgs) ← parseHeader ictx"
+      "  let (env, msgs) ← processHeader header {} msgs ictx 0 (mainModule := .mkSimple (System.FilePath.fileStem path).get!)"
+      "  let mut st := Command.mkState env msgs (({} : Options).setBool `Elab.async false)"
+      "  let mut ps := start"
+      "  let mut out := #[]"
+      "  -- Only a file that imports a module of Lean itself can hold programs that inspect declarations."
+      "  let mut why := if msgs.hasErrors then \"Lean cannot read the imports\""
+      "    else if env.header.moduleNames.any fun m => [`Lean, `Std, `Lake].contains m.getRoot then \"it imports a module of Lean\" else \"\""
+      "  let ws ← match hidden env {} with"
+      "    | .ok ws => pure ws"
+      "    | .error e => if why == \"\" then why := e"
+      "                  pure {}"
+      "  repeat"
+      "    let sc := st.scopes.head!"
+      "    let pm : ParserModuleContext := { env := st.env, options := sc.opts, currNamespace := sc.currNamespace, openDecls := sc.openDecls }"
+      "    let (c, ps', ms) := parseCommand ictx pm ps {}"
+      "    let line := (ictx.fileMap.toPosition ps.pos).line"
+      "    if why == \"\" && (ms.hasErrors || c.hasMissing) then why := s!\"Lean cannot read the command in line {line}\""
+      "    if isTerminalCommand c then break"
+      "    if let some k := unknown c then"
+      "      if why == \"\" then why := s!\"{k} in line {line} is not on the list\""
+      "    let t := plainTheorem c"
+      "    let old := st.env"
+      "    if c.getKind == ``Command.printAxioms then"
+      "      -- For a name like `f.eq_1` this would make Lean declare it."
+      "      if (ResolveName.resolveGlobalName old sc.opts sc.currNamespace sc.openDecls c[2].getId).any fun (n, _) => isReservedName old n || !old.contains n then"
+      "        if why == \"\" then why := s!\"#print axioms in line {line} declares a name\""
+      "    else"
+      "      let run := Command.elabCommandTopLevel (match t with | some (_, _, s) => s | none => c)"
+      "      let (_, s) ← (run.run { fileName := path, fileMap := ictx.fileMap, snap? := none, cancelTk? := none, cmdPos := ps.pos }).run st"
+      "        |>.toIO (fun _ => IO.userError \"a command failed\")"
+      "      if s.messages.hasErrors && why == \"\" then why := s!\"Lean rejects the command in line {line}\""
+      "      st := s"
+      "    let new := if t.isNone then [] else st.env.constants.map₂.toList.filterMap fun (n, _) => if old.constants.contains n then none else some n"
+      "    out := out.push { stx := c, scope := pm, thm := t, names := new.filter fun n => (declRangeExt.find? st.env n).isSome }"
+      "    ps := ps'"
+      "  return (out, start, why, ws)"
+      ""
+      "/-- `new`, then as many lines and columns as it takes to end where `r` ends. -/"
+      "def fill (map : FileMap) (r : Syntax.Range) (new : String) : String :="
+      "  let a := map.toPosition r.start; let b := map.toPosition r.stop"
+      "  let pad (n : Nat) := String.ofList (List.replicate n ' ')"
+      "  if a.line == b.line then new ++ pad (b.column - a.column - new.length)"
+      "  else new ++ String.ofList (List.replicate (b.line - a.line) '\\n') ++ pad b.column"
+      ""
+      "unsafe def trim (path dir : String) (targets : List String) : IO UInt32 := do"
+      "  let src ← IO.FS.readFile path"
+      "  let (cs, start, why, seed) ← commands path src"
+      "  if why != \"\" then IO.println s!\"no trimmed proofs: {why}\"; return 0"
+      "  let map := src.toFileMap"
+      "  for t in targets, i in [0:targets.length] do"
+      "    -- From the end, since a theorem can name only earlier ones."
+      "    let mut ws : Std.HashSet String := seed.insert (t.splitOn \".\").getLast!"
+      "    let mut cut : List (Syntax.Range × String) := []"
+      "    let mut want : List (ParserModuleContext × Syntax) := []"
+      "    let mut stubs : List Name := []"
+      "    let mut why := \"\""
+      "    for c in cs.reverse do"
+      "      if c.stx.getKind == ``Command.printAxioms then"
+      "        let some r := c.stx.getRange? | why := \"no range\""
+      "        cut := (r, fill map r \"\") :: cut"
+      "        continue"
+      "      if let some (n, b, s) := c.thm then"
+      "        if let some r := b.getRange? then"
+      "          -- A proof shorter than `sorry` stays, so that nothing behind it moves."
+      "          let a := map.toPosition r.start; let z := map.toPosition r.stop"
+      "          if !ws.contains n && (z.line > a.line || z.column ≥ a.column + 5) then"
+      "            cut := (r, fill map r \"sorry\") :: cut; want := (c.scope, s) :: want; stubs := c.names ++ stubs"
+      "            continue"
+      "      ws := words c.stx ws; want := (c.scope, c.stx) :: want"
+      "    let mut txt := \"\"; let mut pos : String.Pos.Raw := 0"
+      "    for (r, new) in cut do"
+      "      if r.start < pos then why := \"ranges overlap\""
+      "      txt := txt ++ String.Pos.Raw.extract src pos r.start ++ new; pos := r.stop"
+      "    txt := txt ++ String.Pos.Raw.extract src pos src.rawEndPos"
+      "    -- Lean must read the copy as the same commands."
+      "    let ictx := mkInputContext txt path"
+      "    let mut ps := start"
+      "    for (pm, s) in want do"
+      "      let (c, ps', ms) := parseCommand ictx pm ps {}"
+      "      if ms.hasErrors || !c.structEq s then why := \"Lean reads the copy in another way\"; break"
+      "      ps := ps'"
+      "    if let some (pm, _) := want.getLast? then"
+      "      if why == \"\" && !isTerminalCommand (parseCommand ictx pm ps {}).1 then why := \"the copy has more commands\""
+      "    if why != \"\" then IO.println s!\"{t} whole: {why}\" else"
+      "      IO.FS.createDirAll s!\"{dir}/{i}\""
+      "      IO.FS.writeFile s!\"{dir}/{i}/{(System.FilePath.fileName path).get!}\" txt"
+      "      IO.FS.writeFile s!\"{dir}/{i}/stubs\" (\"\\n\".intercalate (stubs.map toString))"
+      "      IO.println s!\"{t} trimmed: {stubs.length} proofs\""
+      "  return 0"
+      ""
+      "") "\n"))
+  ;; Last part: compare the compiled copies with the clean proof, and `main`.
+  (def- trim-program-compare () -> str
+    (string-join (list
+      "/-- Equal in structure, for values of any type. -/"
+      "unsafe def same {α β : Type} (a : α) (b : β) : Bool :="
+      "  let p := ShareCommon.shareCommon' ((unsafeCast a, unsafeCast b) : NonScalar × NonScalar)"
+      "  ptrEq p.1 p.2"
+      ""
+      "/-- Extensions with entries for theorems or for names that Lean made on demand, and where the name stands in an entry: 0 for the"
+      "entry itself, 1 for its first field. The entries of all others must be equal, but for `skipped`. -/"
+      "def named : List (String × Nat) :="
+      "  [(\"Lean.declRangeExt\", 1), (\"_private.Lean.Util.CollectAxioms.0.Lean.exportedAxiomsExt\", 1), (\"Lean.Meta.congrKindsExt\", 1), (\"Lean.Meta.funIndInfoExt\", 1),"
+      "   (\"Lean.defeqAttr\", 0), (\"Lean.backwardDefeqAttr\", 0), (\"reducibilityCore\", 1), (\"Lean.Meta.Match.Extension.extension\", 1), (\"_private.Lean.AuxRecursor.0.Lean.sparseCasesOnExt\", 0),"
+      "   (\"_private.Lean.Meta.Constructions.SparseCasesOn.0.Lean.Meta.sparseCasesOnInfoExt\", 1), (\"Lean.Compiler.inlineAttrs\", 1),"
+      "   (\"Lean.Compiler.LCNF.impureSigExt\", 1),"
+      "   (\"Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt\", 1), (\"Lean.IR.declMapExt\", 1)]"
+      "/-- The name in an entry. All values with a name as their first field have it at the same place in memory as a pair. -/"
+      "unsafe def nameIn (e : EnvExtensionEntry) (k : Nat) : Name :="
+      "  if k == 0 then unsafeCast e else (unsafeCast e : Name × NonScalar).1"
+      "/-- Not compared: which modules a file needs, where proofs count, and two early forms of compiled definitions, which hold running"
+      "numbers. The definitions themselves and their final form in `Lean.IR.declMapExt` are compared. -/"
+      "def skipped : List String :="
+      "  [\"_private.Lean.ExtraModUses.0.Lean.extraModUses\", \"Lean.Compiler.LCNF.baseExt\", \"Lean.Compiler.LCNF.monoExt\"]"
+      ""
+      "unsafe def compare (clean : String) (copies : List String) : IO UInt32 := do"
+      "  let (d, _) ← readModuleData clean"
+      "  let env ← importModules (d.imports.push { module := .mkSimple (System.FilePath.fileStem clean).get! }) {} (loadExts := true)"
+      "  let table (m : ModuleData) := (m.constNames.zip m.constants).foldl (init := ({} : Std.HashMap Name ConstantInfo)) fun t (n, i) => t.insert n i"
+      "  let entries (m : ModuleData) := m.entries.foldl (init := ({} : Std.HashMap Name (Array EnvExtensionEntry))) fun t (n, e) => t.insert n e"
+      "  let mine := table d"
+      "  let exts := entries d"
+      "  -- Every declaration that somebody wrote has a range."
+      "  let written := (exts.getD `Lean.declRangeExt #[]).foldl (init := ({} : NameSet)) fun s e => s.insert (unsafeCast e : Name × DeclarationRanges).1"
+      "  let mut bad := 0"
+      "  for f in copies do"
+      "    let (c, _) ← readModuleData f"
+      "    let stubs := (← IO.FS.readFile ((System.FilePath.parent f).get! / \"stubs\")).splitOn \"\\n\""
+      "    let got := table c"
+      "    let theirs := entries c"
+      "    let written := (theirs.getD `Lean.declRangeExt #[]).foldl (init := written) fun s e => s.insert (unsafeCast e : Name × DeclarationRanges).1"
+      "    let rec below (n : Name) : Bool := match n with | .str p _ | .num p _ => stubs.contains (toString p) || below p | _ => false"
+      "    -- Names that Lean made: below a theorem without its proof, or on demand for a definition or a `match` in it, like `f.eq_1`,"
+      "    -- `f.congr_simp` and `f.match_1.splitter`."
+      "    let rec ofMatch (n : Name) : Bool := match n with | .str p _ | .num p _ => (Meta.getMatcherInfoCore? env p).isSome || ofMatch p | _ => false"
+      "    let made (n : Name) : Bool := !written.contains n && (below n || isReservedName env n || ofMatch n || ofMatch (privateToUserName n))"
+      "    let say (what : String) := IO.println s!\"{f}: {what}\""
+      "    if !same d.imports c.imports then say \"other imports\"; bad := bad + 1"
+      "    for (n, i) in mine do"
+      "      match got[n]? with"
+      "      | none => unless made n do say s!\"{n} is missing\"; bad := bad + 1"
+      "      | some j =>"
+      "        let eq := match i, j with"
+      "          | .thmInfo a, .thmInfo b => a.levelParams == b.levelParams && a.type.equal b.type"
+      "          | _, _ => same i j"
+      "        unless eq do say s!\"{n} is another one\"; bad := bad + 1"
+      "    for (n, _) in got do unless mine.contains n || made n do say s!\"{n} is new\"; bad := bad + 1"
+      "    for e in (exts.keys ++ theirs.keys.filter (!exts.contains ·)) do"
+      "      let a := exts.getD e #[]; let b := theirs.getD e #[]"
+      "      let rest (x : Array EnvExtensionEntry) := match named.lookup (toString e) with"
+      "        | some k => x.filter fun y => let n := nameIn y k; !(made n || stubs.contains (toString n))"
+      "        | none => x"
+      "      unless skipped.contains (toString e) || same (rest a) (rest b) do say s!\"other entries for {e}\"; bad := bad + 1"
+      "  if bad == 0 then IO.println s!\"same declarations in {copies.length + 1} files\""
+      "  return if bad == 0 then 0 else 1"
+      ""
+      "unsafe def main (args : List String) : IO UInt32 := do"
+      "  enableInitializersExecution"
+      "  match args with"
+      "  | \"trim\" :: p :: d :: ts => trim p d ts"
+      "  | \"compare\" :: c :: cs => compare c cs"
+      "  | [\"lists\"] => IO.println s!\"{allowed.size} kinds, {hash (allowed.toArray.qsort (· < ·))}, {options}, {named}, {skipped}\"; return 0"
+      "  | _ => return 1"
+      "") "\n"))
+  ;; Suites that `run-trimmed-suite` runs on trimmed proof files. A suite may join only after a complete run in which every mutant
+  ;; had the same verdict as with the whole file. The last one belongs to the self-test of tools/scripts/check_mutations.aln.
+  (def- trimmed-suites () -> (list str)
+    (list "cbor_checked" "elf_checked" "f32_math" "jwt_checked" "tls13_checked" "ws_checked" "x509_checked" "zstd_frame" "zstd_fse"
+          "self-test-trims"))
+  ;; Say in the outcome of each mutant that came as far as its proof which file that was.
+  (def- mark-outcomes ((os (list MutantOutcome)) (files (map str str)) (acc (list MutantOutcome))) -> (list MutantOutcome)
+    (if (null os) (reverse acc)
+      (let ((o (car os)))
+        (mark-outcomes (cdr os) files
+          (cons (make-MutantOutcome (MutantOutcome-id o) (MutantOutcome-target-thm o) (MutantOutcome-status o) (MutantOutcome-elapsed-ms o)
+                  (cat (if (has files (MutantOutcome-id o)) (get files (MutantOutcome-id o)) "") (MutantOutcome-detail o))) acc)))))
+  ;; The same for a report of a proof-file suite.
+  (def- mark-report ((rep SuiteReport) (preps (list PrepItem))) -> SuiteReport
+    (make-SuiteReport (SuiteReport-name rep) (SuiteReport-lean-version rep) (SuiteReport-total rep) (SuiteReport-killed rep) (SuiteReport-survived rep)
+      (SuiteReport-infra-errors rep) (SuiteReport-elapsed-ms rep) (SuiteReport-positive-ok rep)
+      (mark-outcomes (SuiteReport-outcomes rep) (proof-files preps (make-map)) nil) (SuiteReport-error-msg rep)))
+  ;; Which kind of proof file each mutant among preps has.
+  (def- proof-files ((preps (list PrepItem)) (acc (map str str))) -> (map str str)
+    (if (null preps) acc
+      (proof-files (cdr preps) (put acc (MutantSpec-id (PrepItem-spec (car preps))) (if (pairp (PrepItem-args (car preps))) "[trimmed proof] " "[whole proof] ")))))
+  ;; One control item for each theorem in thms that has a copy in dir, with the theorem as its id. idx is its number there. Adds a
+  ;; query for its axioms to the copy. The query is part of what a mutant reports: it shows when the target lost only a lemma.
+  (def- prep-trims ((ctx RunCtx) (dir str) (idx i64) (thms (list str)) (all-q (list str)) (ends str) (acc (list PrepItem))) -> (list PrepItem) (!fs !try)
+    (if (null thms) (reverse acc)
+      (let* ((thm (car thms)) (d (sh/path-join dir (str idx))) (pf (sh/path-join d (sh/basename (MutantSuite-proof-file (RunCtx-suite ctx)))))
+             (txt (sh/read-file-or pf "")))
+        (bind ((qok bool) (q str)) (match-target-qthm thm all-q "")
+          (prep-trims ctx dir (fx+ idx 1) (cdr thms) all-q ends
+            (if (and qok (not (equal txt "")) (sh/write-atomic pf (cat txt "\n" ends "\n" (print-axioms-lines (list q) nil) "\n") 420))
+              (cons (make-PrepItem (make-mutant thm thm "" "") d "" (sh/path-join (RunCtx-base ctx) "ctrl_r0") "" "" pf (make-ThmSpan -1 -1 -1 -1) (list q)
+                      (list "-Dwarn.sorry=false")) acc) acc))))))
+  ;; First copy that Lean did not accept with the clean extraction, with its target on standard axioms alone, or "".
+  (def- trim-control-error ((cs (list PrepItem)) (res (list any))) -> str
+    (if (null cs) ""
+      (let* ((r (car res)) (out (cat (str (at r 2)) (str (at r 3)))))
+        (if (and (fx= (at r 1) 0) (check-refute-axioms-ok? out (PrepItem-ref-thms (car cs)))) (trim-control-error (cdr cs) (cdr res))
+          (cat "trimmed proof of " (MutantSpec-id (PrepItem-spec (car cs))) " failed on the clean extraction: " (s/trim out))))))
+  ;; Compiled files of the control items, as arguments for the comparison.
+  (def- trim-oleans ((cs (list PrepItem))) -> (list str)
+    (if (null cs) nil (cons (cat (PrepItem-proof-path (car cs)) ".olean") (trim-oleans (cdr cs)))))
+  ;; Run the program for trimmed proofs with the compiled clean extraction and proof. Returns exit code and output.
+  (def- run-trim-tool ((ctx RunCtx) (args (list str))) -> (values i64 str) (!fs !exec !try)
+    (let* ((base (RunCtx-base ctx)) (prog (sh/path-join base "trim_proofs.lean"))
+           (lp (cat (sh/path-join base "ctrl_r0/proof") ":" (sh/path-join base "ctrl_r0") ":" base)))
+      (if (not (sh/write-atomic prog (RunCtx-trimmer ctx) 420)) (values 1 "cannot write trim_proofs.lean")
+        (let ((r (sh/exec-timeout 300 (lean-env lp) (append (list (RunCtx-lean ctx) "--run" prog) args) "")))
+          (values (at r 0) (s/trim (cat (at r 1) (at r 2))))))))
+  ;; Check the copies on the clean extraction and compare their declarations with the whole proof. Returns "" when all is well.
+  (def- check-trims ((ctx RunCtx) (cs (list PrepItem))) -> str (!io !fs !exec !actors !try)
+    (let ((res (run-par 'trim-control ctx cs)))
+      (bind ((ok bool) (err str)) (check-par-ids-loop (prep-ids cs nil) res)
+        (let ((bad (if ok (trim-control-error cs res) err)))
+          (if (not (equal bad "")) bad
+            (bind ((rc i64) (out str)) (run-trim-tool ctx (cons "compare" (cons (ctrl-proof-olean ctx (sh/path-join (RunCtx-base ctx) "ctrl_r0")) (trim-oleans cs))))
+              (if (and (fx= rc 0) (equal out (cat "same declarations in " (str (fx+ (len cs) 1)) " files"))) ""
+                (cat "trimmed proofs do not declare the same as the whole proof: " out))))))))
+  ;; Give each mutant the trimmed file of its target, where cs has one.
+  (def- use-trims ((preps (list PrepItem)) (cs (list PrepItem)) (acc (list PrepItem))) -> (list PrepItem)
+    (if (null preps) (reverse acc)
+      (let* ((p (car preps)) (sp (PrepItem-spec p)) (c (find-trim cs (MutantSpec-target-thm sp))))
+        (use-trims (cdr preps) cs
+          (cons (if (null c) p
+                  (make-PrepItem sp (PrepItem-mdir p) (PrepItem-mlib p) (PrepItem-moln p) (PrepItem-entry p) (PrepItem-roots p)
+                    (PrepItem-proof-path c) (PrepItem-span p) (PrepItem-ref-thms p) (PrepItem-args c))) acc)))))
+  ;; The control item for theorem thm, or nil.
+  (def- find-trim ((cs (list PrepItem)) (thm str)) -> (? PrepItem)
+    (cond ((null cs) nil) ((equal (MutantSpec-id (PrepItem-spec (car cs))) thm) (car cs)) (t (find-trim (cdr cs) thm))))
+  ;; Distinct target theorems of preps.
+  (def- prep-targets ((preps (list PrepItem)) (acc (list str))) -> (list str)
+    (if (null preps) (reverse acc)
+      (let ((thm (MutantSpec-target-thm (PrepItem-spec (car preps))))) (prep-targets (cdr preps) (if (member thm acc) acc (cons thm acc))))))
+  ;; SHA-256 of AlienSimp.lean as it was when its macros were read for `trim-program`: they use no name of a proof file and cannot ask for
+  ;; one. After a change to that file read them again, then set the new digest. Until then proofs that import it stay whole.
+  (def alien-simp-sha256 () -> str "60531d8c7f84534d70b03d8cd7c45e5641b0ae5181087645d3db33911404c68d")
+  ;; True unless the proof imports an AlienSimp.lean beside the prelude with another text.
+  (def- known-macros? ((ctx RunCtx)) -> bool (!fs-ro !try)
+    (or (not (sh/file-p (sh/path-join (RunCtx-base ctx) "AlienSimp.olean")))
+        (equal (crypto/sha256-hex (sh/read-file-or (sh/path-join (sh/dirname (MutantSuite-prelude (RunCtx-suite ctx))) "AlienSimp.lean") "")) (alien-simp-sha256))))
+  ;; Move the mutants of a proof-file suite with one roots list to trimmed proof files. The fuel rules for `AlienNative` read the
+  ;; whole proof, so a file with that name stays whole. Returns the items and an error, which stops the suite: a copy that does
+  ;; not match the whole proof may not judge a mutant.
+  (def- trim-stage ((ctx RunCtx) (preps (list PrepItem))) -> (values (list PrepItem) str) (!io !fs !exec !actors !try)
+    (let* ((suite (RunCtx-suite ctx)) (thms (prep-targets preps nil)) (dir (sh/path-join (RunCtx-base ctx) "trim"))
+           (one (null (cdr (collect-distinct-roots (MutantSuite-mutants suite) (RunCtx-roots ctx) (make-map) nil)))))
+      (if (or (equal (RunCtx-trimmer ctx) "") (RunCtx-oracle-p ctx) (null thms) (not one)) (values preps "")
+        (let ((pbody (sh/read-file-or (MutantSuite-proof-file suite) "")))
+          (if (or (s/contains pbody "AlienNative") (not (known-macros? ctx))) (values preps "")
+            (bind ((rc i64) (out str)) (run-trim-tool ctx (append (list "trim" (MutantSuite-proof-file suite) dir) thms))
+              (if (not (fx= rc 0)) (values preps (cat "cannot trim the proof file: " out))
+                (bind ((_tok bool) (all-q (list str)) (esc (list (pair sym str)))) (scan-proof-thms-loop (s/split-lines pbody) 0 nil -1 nil nil nil)
+                  (let ((items (prep-trims ctx dir 0 thms all-q (close-open-scopes esc nil) nil)))
+                    (if (null items) (values preps "") (values (use-trims preps items nil) (check-trims ctx items))))))))))))
   ;; Build a fail-closed SuiteReport with exact active mutant total when preflight or control aborts early.
   (def- mk-fail-rep ((suite MutantSuite) (lver str) (tot i64) (t0 i64) (msg str)) -> SuiteReport !io
     (make-SuiteReport (MutantSuite-name suite) lver tot 0 0 1 (fx/ (fx- (sys-time-ns) t0) 1000000) nil nil msg))
@@ -2892,7 +3294,7 @@
         (bind ((pok bool) (csigs (map str (map str str))) (pruned (map str PrunedCtrl)) (perr str)) (run-positive-control ctx ms)
           (if (not pok) (mk-fail-rep suite (RunCtx-lver ctx) tot t0 perr)
             (let ((ctx2 (make-RunCtx suite (RunCtx-opts ctx) (RunCtx-alien ctx) (RunCtx-alen ctx) (RunCtx-lean ctx)
-                          (RunCtx-lver ctx) (RunCtx-roots ctx) (RunCtx-base ctx) (RunCtx-oracle-p ctx) csigs pruned)))
+                          (RunCtx-lver ctx) (RunCtx-roots ctx) (RunCtx-base ctx) (RunCtx-oracle-p ctx) csigs pruned (RunCtx-trimmer ctx))))
               (bind ((p0 (list PrepItem)) (o0 (map str MutantOutcome))) (prep-workspaces dir ctx2 pidx ms 0 nil (make-map))
                 (bind ((p1 (list PrepItem)) (m1 (map str i64)) (o1 (map str MutantOutcome)))
                   (collect-ok-stage "expand" p0 (run-par 'expand ctx2 p0) (make-map) o0)
@@ -2900,14 +3302,21 @@
                     (collect-ok-stage "extract" p1 (run-par 'extract ctx2 p1) m1 o1)
                     (let ((ptexts (if (RunCtx-oracle-p ctx2) nil
                                     (collect-proof-texts (MutantSuite-proof-file suite) (MutantSuite-extracted-mod suite)))))
-                      (bind ((p2 (list PrepItem)) (o2 (map str MutantOutcome))) (check-extracted-sigs-stage ctx2 ptexts 0 p2a m2 o2a nil)
-                        (bind ((p3 (list PrepItem)) (m3 (map str i64)) (o3 (map str MutantOutcome)))
-                          (collect-ok-stage "compile mutated extraction" p2 (run-par 'olean ctx2 p2) m2 o2)
-                          (bind ((p4 (list PrepItem)) (m4 (map str i64)) (o4 (map str MutantOutcome)) (snips (map str str)))
-                            (collect-proof-stage ctx2 p3 (run-par 'proof ctx2 p3) m3 o3)
-                            (finish-proof-stages ctx2 ms tot t0 p4 m4 o4 snips))))))))))))))
-  ;; Run a complete Lean 4 non-vacuity mutation suite with positive control and parallel workers.
-  (def run-mutant-suite ((suite MutantSuite) (opts RunOpts)) -> SuiteReport (!io !fs !exec !actors !try)
+                      (bind ((p2b (list PrepItem)) (o2 (map str MutantOutcome))) (check-extracted-sigs-stage ctx2 ptexts 0 p2a m2 o2a nil)
+                        (bind ((p2 (list PrepItem)) (serr str)) (trim-stage ctx2 p2b)
+                          (if (not (equal serr "")) (mk-fail-rep suite (RunCtx-lver ctx) tot t0 serr)
+                            (bind ((p3 (list PrepItem)) (m3 (map str i64)) (o3 (map str MutantOutcome)))
+                              (collect-ok-stage "compile mutated extraction" p2 (run-par 'olean ctx2 p2) m2 o2)
+                              (bind ((p4 (list PrepItem)) (m4 (map str i64)) (o4 (map str MutantOutcome)) (snips (map str str)))
+                                (collect-proof-stage ctx2 p3 (run-par 'proof ctx2 p3) m3 o3)
+                                (let ((rep (finish-proof-stages ctx2 ms tot t0 p4 m4 o4 snips))) (if (RunCtx-oracle-p ctx2) rep (mark-report rep p3))))))))))))))))))
+  ;; Run a complete Lean 4 non-vacuity mutation suite with positive control and parallel workers. Every mutant runs on the whole proof file.
+  (def run-mutant-suite ((suite MutantSuite) (opts RunOpts)) -> SuiteReport (!io !fs !exec !actors !try) (run-suite-with suite opts ""))
+  ;; The same for a suite of this repository: one in `trimmed-suites` runs its mutants on trimmed proof files.
+  (def run-trimmed-suite ((suite MutantSuite) (opts RunOpts)) -> SuiteReport (!io !fs !exec !actors !try)
+    (run-suite-with suite opts (if (member (MutantSuite-name suite) (trimmed-suites)) (trim-program) "")))
+  ;; The same with this text of the program for trimmed proof files, or "" for none. The self-test passes broken ones.
+  (def run-suite-with ((suite MutantSuite) (opts RunOpts) (trimmer str)) -> SuiteReport (!io !fs !exec !actors !try)
     (let* ((t0 (sys-time-ns))
            (alien (if (fx> (len (RunOpts-alien-bin opts)) 0) (RunOpts-alien-bin opts) (sh/abs-path "build/alien")))
            (alen (if (fx> (len (RunOpts-alien-lean-bin opts)) 0) (RunOpts-alien-lean-bin opts) (sh/abs-path "build/alien-lean")))
@@ -2936,5 +3345,5 @@
                              (t (sh/with-temp-dir "verify-mutants"
                                   (lambda ((dir str))
                                     (run-stages-in-dir dir
-                                      (make-RunCtx suite opts alien alen lean-bin lver roots (sh/path-join dir "base") ora-p (make-map) (make-map))
+                                      (make-RunCtx suite opts alien alen lean-bin lver roots (sh/path-join dir "base") ora-p (make-map) (make-map) trimmer)
                                       pidx ms t0))))))))))))))))

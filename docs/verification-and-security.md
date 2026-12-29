@@ -215,6 +215,24 @@ the shipped code at this place. It does not show that the statement itself is fa
 each theorem does not show that the theorems cover every fault. Theorems in `*Extracted.lean` files are generated and
 have no mutants of their own. For 17 suites the runner refuses a public theorem that has no mutant.
 
+The clean proof file is checked in full once per run. In the suites of `trimmed-suites` in
+[`verify_mutants.aln`](../bench/verify/verify_mutants.aln) a mutant then runs on a trimmed copy for its target theorem, in which
+theorems that the target does not name, also not through others, have `sorry` as their proof. The mutated extraction is always
+compiled whole. The places of the proofs come from Lean's own parser, and all other text stays, except that `#print axioms`
+becomes blank. A proof file has copies only if all its syntax is on a list of what the proof files use, and if it imports no module
+of Lean itself. So no tactic in it can run a program that asks how a theorem was proved. The same holds for what its imports bring in:
+they may have no syntax or macro of their own, except `AlienSimp.lean`, whose text must be the one with the digest in `alien-simp-sha256`, and a theorem
+that a default tactic in them names keeps its proof. Before a mutant uses a copy:
+
+- Lean parses the copy again and must find the same commands.
+- The target must pass in the copy on the clean extraction, with the standard axioms alone.
+- The compiled copy must agree with the compiled clean proof: the same constants with the same types, the same values for all
+  but theorems, and the same entries for simp lemmas, instances and the other environment extensions. Names that Lean itself
+  makes for a removed proof or on demand may be missing. The program for this lists the few extensions that it treats in another way.
+
+If one of the last two fails, the suite stops. The detail of a mutant that gets as far as its proof says which file that was. An error
+or a timeout of a mutant in a theorem that its target does not name is no longer seen.
+
 From the repository root, after building `alien`, `alien-run` and `alien-lean`:
 
 ```sh
