@@ -1,0 +1,20 @@
+;;; Addresses of static C functions and variables inside a driver, from the table that c_module.aln writes and c_bridge.als
+;;; serves. An address keeps all 64 bits.
+
+(module runtime_probe.addresses
+  (import w18_pure_drivers.driver_kit :as k)
+  (export load-addresses! address)
+
+  (extern-c x-open "bridge_open" ((p c-ptr)) -> i64)
+  (extern-c x-find "bridge_k" ((name c-str)) -> u64)
+
+  ;; Loads the table of this program, which lies next to it. Call it once, in a scope of driver_kit.aln that lasts longer than
+  ;; every lookup.
+  (def load-addresses! () -> nil (!ffi !fs-ro !io)
+    (let ((n (x-open (k/bytes-of (read-file (cat (car (sys-argv)) ".addresses"))))))
+      (k/chk! "the address table has entries" (fx> n 0))
+      nil))
+
+  ;; Address of symbol name.
+  (def address ((name str)) -> int !ffi
+    (let ((p (x-find name))) (if (= p (k/u64max)) (error (cat "no address of " name)) p))))

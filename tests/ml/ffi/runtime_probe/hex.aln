@@ -1,0 +1,16 @@
+;;; Hexadecimal constants, so that a driver states a C constant in the digits of the C source.
+
+(module runtime_probe.hex
+  (export hex)
+
+  ;; Value of hexadecimal digit byte c.
+  (def- digit ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+          ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t (error "hex: not a hexadecimal digit"))))
+
+  ;; Value of s from byte i on, after acc.
+  (def- value ((s str) (i i64) (acc int)) -> int
+    (if (fx>= i (len s)) acc (value s (fx+ i 1) (+ (* 16 acc) (digit (byte s i))))))
+
+  ;; (hex "A5"): the number, computed while the driver compiles.
+  (defmacro hex (digits) (value digits 0 0)))

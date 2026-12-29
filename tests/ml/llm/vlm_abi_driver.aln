@@ -1,0 +1,405 @@
+;;; Calls the public C ABI of libalien_vlm_cuda.so against the mock CUDA driver of bench/verify/vlm: smart resize, device caps,
+;;; engine creation, manifest leaves, checkpoint loading, encode, prefill, decode, and what each injected fault leaves behind.
+;;; m35_vlm_cuda_pure_aln_test.aln writes module w50_c from alien_vlm_cuda.h, builds this driver with fatal sanitizers in the
+;;; mock, runs it with an empty directory as its argument, and pins the number of checks.
+;;;
+;;; Each buffer is a block of its own with exactly the size the engine is told. Error records and outputs hold a pattern
+;;; before every call, so a check never passes on a zero that nobody wrote.
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import runtime_probe.hex :as h)
+
+(extern-c c-truncate "truncate" ((path c-str) (n i64)) -> i32)
+(extern-c mock-reset "vlm_mock_reset" () -> void)
+(extern-c fail-h2d "vlm_mock_set_fail_h2d" ((v i32)) -> void)
+(extern-c fail-sync "vlm_mock_set_fail_sync_rc" ((v i32)) -> void)
+(extern-c fail-pop "vlm_mock_set_fail_pop_rc" ((v i32)) -> void)
+(extern-c fail-ptr-attr "vlm_mock_set_fail_ptr_attr_rc" ((v i32)) -> void)
+(extern-c vmm-active "vlm_mock_set_vmm_active" ((v i32)) -> void)
+(extern-c vmm-base "vlm_mock_set_vmm_base" ((v u64)) -> void)
+(extern-c vmm-size "vlm_mock_set_vmm_size" ((v u64)) -> void)
+(extern-c vmm-access-start "vlm_mock_set_vmm_access_start" ((v u64)) -> void)
+(extern-c vmm-access-next "vlm_mock_set_vmm_access_next" ((v u64)) -> void)
+(extern-c launch-count! "vlm_mock_set_launch_count" ((v i32)) -> void)
+(extern-c launch-count "vlm_mock_launch_count" () -> i32)
+(extern-c cu-ctx-set "cuCtxSetCurrent" ((ctx c-ptr)) -> i32)
+
+(extern-c vlm-smart-resize "vlm_smart_resize" ((h u32) (w u32) (lo u32) (hi u32) (ho c-ptr) (wo c-ptr)) -> i32)
+(extern-c vlm-caps "vlm_query_device_caps" ((dev i32) (caps c-ptr) (err c-ptr)) -> i32)
+(extern-c vlm-create "vlm_engine_create" ((dev i32) (cfg c-ptr) (plan c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c vlm-destroy "vlm_engine_destroy" ((e c-ptr)) -> void)
+(extern-c vlm-load "vlm_engine_load_safetensors" ((e c-ptr) (manifest c-ptr) (err c-ptr)) -> i32)
+(extern-c vlm-load-dir "vlm_engine_load_model_dir" ((e c-ptr) (dir c-str) (err c-ptr)) -> i32)
+(extern-c vlm-seq-alloc "vlm_seq_alloc" ((e c-ptr) (slots u32) (seed u64) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c vlm-seq-free "vlm_seq_free" ((e c-ptr) (seq c-ptr) (err c-ptr)) -> i32)
+(extern-c vlm-encode-bytes "vlm_engine_required_encode_bytes" ((e c-ptr) (n u32) (media c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c vlm-encode "vlm_engine_encode_images" ((e c-ptr) (req c-ptr) (manifest c-ptr) (err c-ptr)) -> i32)
+(extern-c vlm-prefill "vlm_engine_prefill" ((e c-ptr) (req c-ptr) (err c-ptr)) -> i32)
+(extern-c vlm-decode "vlm_engine_decode" ((e c-ptr) (req c-ptr) (err c-ptr)) -> i32)
+
+(extern-c add-u64 "vlm_add_u64" ((a u64) (b u64) (o c-ptr)) -> i32)
+(extern-c mul-u64 "vlm_mul_u64" ((a u64) (b u64) (o c-ptr)) -> i32)
+(extern-c align256 "vlm_align256_u64" ((n u64) (o c-ptr)) -> i32)
+(extern-c add-aligned "vlm_add_aligned" ((acc c-ptr) (raw u64)) -> i32)
+(extern-c mul3-u64 "vlm_mul3_u64" ((a u64) (b u64) (c u64) (o c-ptr)) -> i32)
+(extern-c valid-config "vlm_validate_config" ((cfg c-ptr)) -> i32)
+(extern-c siglip-layout "vlm_compute_siglip_work_layout" ((cfg c-ptr) (lo c-ptr)) -> i32)
+(extern-c plan-eq "vlm_arena_plan_eq" ((a c-ptr) (b c-ptr)) -> i32)
+(extern-c preset-qwen25 "vlm_as_preset_qwen25" ((prec i64) (out c-ptr) (n i64)) -> i64)
+(extern-c preset-siglip "vlm_as_preset_siglip" ((out c-ptr) (n i64)) -> i64)
+(extern-c arena-plan "vlm_as_compute_arena_plan" ((cfg c-ptr) (cn i64) (lo c-ptr) (ln i64) (plan c-ptr) (pn i64)) -> i64)
+
+;; What most checks use: the checkpoint directory, an error record, a small Qwen configuration and its arena plan, the
+;; request to encode one gray 28x28 image with its descriptor and both spans, and the manifest that it fills.
+(struct Kit (dir str) (err int) (cfg int) (plan int) (image int) (rgb int) (vis int) (encode int) (manifest int))
+
+;; A block for one C record or array of n bytes, filled with a pattern that no check expects.
+(def- dirty ((n i64)) -> int !ffi (k/dirty n (h/hex "5a")))
+
+;; Checks result rc of a call that got err. A failure must have written its code and a message with an end.
+(def- check-rc ((err int) (msg str) (want i64) (rc i64)) -> bool !ffi
+  (k/chk! (cat msg ": rc=" (str rc)) (fx= rc want))
+  (or (fx= want 0)
+      (k/chk! (cat msg ", error record")
+        (and (= (c/get err "VlmError.code") want) (stringp (ffi-read-cstr (c/at err "VlmError.msg") (c/size "VlmError.msg")))))))
+
+;; (expect! err msg "STATUS" call): fills err with a pattern, makes the call, and checks its result.
+(defmacro expect! (err msg want call)
+  `(progn (k/fill-byte! ,err (h/hex "a5") (c/size "VlmError")) (check-rc ,err ,msg (c/enum ,want) ,call)))
+
+;; The same, and the state that the engine reports for its pinned buffers.
+(defmacro expect-quarantine! (err msg want call)
+  `(progn (expect! ,err ,msg ,want ,call)
+          (k/chk! (cat ,msg ", quarantine") (= (c/get ,err "VlmError.dma_state") (c/enum "VLM_DMA_UNPROVEN_QUARANTINE")))))
+
+;; ---- Records ----
+
+;; The Qwen preset cut down to one layer of each kind.
+(def- small-qwen () -> int !ffi
+  (let ((p (dirty (c/size "VlmModelConfig"))))
+    (preset-qwen25 (c/enum "VLM_PREC_BF16") p (c/size "VlmModelConfig"))
+    (c/fill! p "VlmModelConfig" "vit_depth" 1 "vit_inter" 64 "vit_inter_pad" 64 "llm_layers" 1 "llm_heads" 2 "llm_kv_heads" 1
+             "llm_head_dim" 128 "llm_hidden" 256 "llm_inter" 64 "vocab_size" 64 "tie_word_emb" 1 "max_pages" 8 "max_patches" 128
+             "max_vis" 32 "max_prefill" 64 "max_batch" 2 "max_gen" 8 "max_media_items" 4 "max_input_rgb_bytes" 65536
+             "max_horiz_bytes" 65536 "max_resized_bytes" 65536)))
+
+;; A copy of the n-byte record at p.
+(def- copy-of ((p int) (n i64)) -> int !ffi (k/copy! (k/buf n) p n))
+
+;; The arena plan of configuration cfg.
+(def- plan-of ((cfg int)) -> int !ffi
+  (let ((plan (dirty (c/size "VlmArenaPlan"))) (n (c/size "VlmSiglipWorkLayout")))
+    (k/chk! "plan" (fx= (arena-plan cfg (c/size "VlmModelConfig") (k/buf n) n plan (c/size "VlmArenaPlan")) 1))
+    plan))
+
+;; A span of n bytes at p, on the host or on the device.
+(def- span ((p int) (n i64) (domain i64)) -> int !ffi (c/new "VlmBufSpan" "ptr" p "capacity_bytes" n "mem_domain" domain))
+;; A span of a whole host block.
+(def- host ((p int)) -> int !ffi (span p (small (k/size p)) (c/enum "VLM_MEM_HOST")))
+;; v as a small number.
+(def- small ((v int)) -> i64 (if (fixnump v) v (error "size out of range")))
+
+;; Fills media descriptor p.
+(def- media! ((p int) (kind i64) (h i64) (w i64) (frames i64) (seconds f64)) -> int !ffi
+  (c/fill! p "VlmMediaDesc" "media_kind" kind "h_in" h "w_in" w "h_out" 28 "w_out" 28 "t_frames" frames
+           "second_per_grid_t" seconds "reserved" 0))
+
+;; A request to encode one image or video.
+(def- encode-one ((media int) (rgb int) (vis int)) -> int !ffi
+  (c/new "VlmEncodeRequest" "num_media" 1 "media" media "rgb_in" rgb "out_vis" vis))
+
+;; ---- Checkpoint files ----
+
+;; Every tensor of the small Qwen checkpoint with its shape. All are BF16 and follow one another.
+(def- tensors () -> (list any)
+  '(("visual.patch_embed.proj.weight" 1280 3 2 14 14) ("visual.blocks.0.norm1.weight" 1280) ("visual.blocks.0.norm2.weight" 1280)
+    ("visual.blocks.0.attn.qkv.weight" 3840 1280) ("visual.blocks.0.attn.qkv.bias" 3840)
+    ("visual.blocks.0.attn.proj.weight" 1280 1280) ("visual.blocks.0.attn.proj.bias" 1280)
+    ("visual.blocks.0.mlp.gate_proj.weight" 64 1280) ("visual.blocks.0.mlp.gate_proj.bias" 64)
+    ("visual.blocks.0.mlp.up_proj.weight" 64 1280) ("visual.blocks.0.mlp.up_proj.bias" 64)
+    ("visual.blocks.0.mlp.down_proj.weight" 1280 64) ("visual.blocks.0.mlp.down_proj.bias" 1280) ("visual.merger.ln_q.weight" 1280)
+    ("visual.merger.mlp.0.weight" 5120 5120) ("visual.merger.mlp.0.bias" 5120) ("visual.merger.mlp.2.weight" 256 5120)
+    ("visual.merger.mlp.2.bias" 256) ("model.embed_tokens.weight" 64 256) ("model.norm.weight" 256)
+    ("model.layers.0.input_layernorm.weight" 256) ("model.layers.0.post_attention_layernorm.weight" 256)
+    ("model.layers.0.self_attn.q_proj.weight" 256 256) ("model.layers.0.self_attn.q_proj.bias" 256)
+    ("model.layers.0.self_attn.k_proj.weight" 128 256) ("model.layers.0.self_attn.k_proj.bias" 128)
+    ("model.layers.0.self_attn.v_proj.weight" 128 256) ("model.layers.0.self_attn.v_proj.bias" 128)
+    ("model.layers.0.self_attn.o_proj.weight" 256 256) ("model.layers.0.mlp.gate_proj.weight" 64 256)
+    ("model.layers.0.mlp.up_proj.weight" 64 256) ("model.layers.0.mlp.down_proj.weight" 256 64)))
+
+;; Product of ns.
+(def- product ((ns (list i64))) -> i64 (if (null ns) 1 (fx* (car ns) (product (cdr ns)))))
+;; ns as text.
+(def- strs ((ns (list i64))) -> (list str) (if (null ns) nil (cons (str (car ns)) (strs (cdr ns)))))
+
+;; The JSON entries of tensors ts, the first at offset off, and the offset after the last.
+(def- entries ((ts (list any)) (off i64) (acc (list str))) -> (pair str i64)
+  (if (null ts) (cons (string-join (reverse acc) ",") off)
+    (let* ((dims (cdr (car ts))) (end (fx+ off (fx* 2 (product dims)))))
+      (entries (cdr ts) end
+        (cons (cat "\"" (car (car ts)) "\":{\"dtype\":\"BF16\",\"shape\":[" (string-join (strs dims) ",") "],\"data_offsets\":["
+                   (str off) "," (str end) "]}") acc)))))
+
+;; Writes a safetensors file with this header and n zero data bytes, which take no room on disk.
+(def- write-shard! ((path str) (header str) (n i64)) -> bool (!ffi !fs)
+  (write-file path (cat (bytes-u64 (len header)) header))
+  (k/chk! (cat "write " path) (fx= (c-truncate path (fx+ (fx+ 8 (len header)) n)) 0)))
+
+;; ---- Checks without an engine ----
+
+;; Smart resize of h x w: the status and, on success, the output size.
+(def- resize! ((h i64) (w i64) (want i64) (ho i64) (wo i64)) -> bool !ffi
+  (let* ((a (dirty 4)) (b (dirty 4)) (rc (vlm-smart-resize h w 3136 12845056 a b)))
+    (k/chk! (cat "smart resize of " (str h) "x" (str w))
+      (and (fx= rc want) (or (not (fx= want 0)) (and (fx= (k/w32 a 0) ho) (fx= (k/w32 b 0) wo)))))))
+
+;; Exact sizes, an empty image, and an aspect ratio above 200.
+(def- check-resize () -> bool !ffi
+  (let ((ok (c/enum "VLM_OK")) (bad (c/enum "VLM_ERR_INVALID_ARG")))
+    (resize! 19 19 ok 84 84)
+    (resize! 1 100 ok 28 560)
+    (resize! 1024 1536 ok 1036 1540)
+    (resize! 0 100 bad 0 0)
+    (resize! 1 201 bad 0 0)))
+
+;; Device capabilities, and two configurations that no engine may be made for.
+(def- check-refusals ((x Kit)) -> bool !ffi
+  (let ((err (kit-err x)) (caps (dirty (c/size "VlmDeviceCaps"))) (bad (small-qwen)) (e (k/zbuf 8)))
+    (expect! err "caps" "VLM_OK" (vlm-caps 0 caps err))
+    (k/chk! "caps values" (and (= (c/get caps "VlmDeviceCaps.cc_major") 8) (= (c/get caps "VlmDeviceCaps.sm_count") 108)))
+    (c/put! bad "VlmModelConfig.precision" (c/enum "VLM_PREC_FP8_DUAL"))
+    (expect! err "fp8 reject" "VLM_ERR_UNSUPPORTED" (vlm-create 0 bad 0 e err))
+    (k/chk! "no fp8 engine" (= (ffi-read-u64 e 0) 0))
+    (c/fill! bad "VlmModelConfig" "precision" (c/enum "VLM_PREC_BF16") "max_media_items" 65)
+    (expect! err "media65" "VLM_ERR_INVALID_ARG" (vlm-create 0 bad 0 e err))))
+
+;; Checks result rc of a manifest leaf and the word that it left at out.
+(def- leaf! ((msg str) (rc i64) (want i64) (out int) (value int)) -> bool !ffi
+  (k/chk! msg (and (fx= rc want) (= (ffi-read-u64 out 0) value))))
+
+;; Checked arithmetic of the arena manifest. A failure leaves the output alone, and a null pointer is a failure.
+(def- check-arithmetic () -> bool !ffi
+  (let* ((max (k/u64max)) (o (k/i64s (list (h/hex "1122334455667788")))) (put! (lambda ((v int)) -> any (ffi-write-u64 o 0 v))))
+    (leaf! "add" (add-u64 100 23 o) 1 o 123)
+    (put! (h/hex "A5A5A5A5A5A5A5A5"))
+    (leaf! "add overflow" (add-u64 max 1 o) 0 o (h/hex "A5A5A5A5A5A5A5A5"))
+    (k/chk! "add null" (fx= (add-u64 1 2 0) 0))
+    (leaf! "mul" (mul-u64 7 9 o) 1 o 63)
+    (put! (h/hex "5A5A5A5A5A5A5A5A"))
+    (leaf! "mul overflow" (mul-u64 (h/hex "200000000") (h/hex "100000000") o) 0 o (h/hex "5A5A5A5A5A5A5A5A"))
+    (k/chk! "mul null" (fx= (mul-u64 2 3 0) 0))
+    (leaf! "align aligned" (align256 (- max 255) o) 1 o (- max 255))
+    (leaf! "align round" (align256 1 o) 1 o 256)
+    (put! (h/hex "123456789ABCDEF0"))
+    (leaf! "align overflow" (align256 (- max 254) o) 0 o (h/hex "123456789ABCDEF0"))
+    (k/chk! "align null" (fx= (align256 1 0) 0))
+    (put! 256)
+    (leaf! "add_aligned" (add-aligned o 1) 1 o 512)
+    (leaf! "add_aligned overflow in alignment" (add-aligned o (- max 254)) 0 o 512)
+    (k/chk! "add_aligned null" (fx= (add-aligned 0 1) 0))
+    (put! (- max 255))
+    (leaf! "add_aligned overflow in sum" (add-aligned o 1) 0 o (- max 255))
+    (leaf! "mul3" (mul3-u64 3 5 7 o) 1 o 105)
+    (put! (h/hex "CAFE0000BEEF0000"))
+    (leaf! "mul3 overflow in first product" (mul3-u64 (h/hex "200000000") (h/hex "100000000") 1 o) 0 o (h/hex "CAFE0000BEEF0000"))
+    (leaf! "mul3 overflow in second product" (mul3-u64 (h/hex "100000000") (h/hex "80000000") 4 o) 0 o (h/hex "CAFE0000BEEF0000"))
+    (k/chk! "mul3 null" (fx= (mul3-u64 1 2 3 0) 0))))
+
+;; Plan p with one bit of byte i changed.
+(def- flipped ((p int) (i i64)) -> int !ffi
+  (let ((q (copy-of p (c/size "VlmArenaPlan")))) (ffi-write-u8 q i (fxxor (ffi-read-u8 q i) 1)) q))
+
+;; Validation of configurations, the SigLIP work layout and the comparison of plans.
+(def- check-manifest ((x Kit)) -> bool !ffi
+  (let* ((cfg (kit-cfg x)) (plan (kit-plan x)) (n (c/size "VlmModelConfig")) (reserved (copy-of cfg n)) (siglip (dirty n))
+         (ln (c/size "VlmSiglipWorkLayout")) (lo (dirty ln)) (last (fx- (c/size "VlmArenaPlan") 1)))
+    (c/put! reserved "VlmModelConfig.reserved0" 1)
+    (k/chk! "validate" (and (fx= (valid-config cfg) 1) (fx= (valid-config reserved) 0) (fx= (valid-config 0) 0)))
+    (preset-siglip siglip n)
+    (k/chk! "siglip layout" (and (fx= (siglip-layout siglip lo) 1) (> (c/get lo "VlmSiglipWorkLayout.total_work_bytes") 0)))
+    (let ((bad (copy-of siglip n)))
+      (c/put! bad "VlmModelConfig.reserved0" 1)
+      (k/fill-byte! lo (h/hex "a5") ln)
+      (k/chk! "refused siglip layout is untouched" (and (fx= (siglip-layout bad lo) 0) (k/filled? lo (h/hex "a5") 0 ln))))
+    (k/chk! "siglip layout null" (and (fx= (siglip-layout 0 lo) 0) (fx= (siglip-layout siglip 0) 0)))
+    (k/chk! "equal plans" (fx= (plan-eq plan (copy-of plan (fx+ last 1))) 1))
+    (k/chk! "plans that differ in one byte"
+      (and (fx= (plan-eq plan (flipped plan 0)) 0) (fx= (plan-eq plan (flipped plan last)) 0)))
+    (k/chk! "plan null" (and (fx= (plan-eq plan 0) 0) (fx= (plan-eq 0 plan) 0)))))
+
+;; ---- Engines ----
+
+;; A new engine for cfg, which must match plan unless that is null.
+(def- engine! ((x Kit) (msg str) (cfg int) (plan int)) -> int !ffi
+  (let ((err (kit-err x)) (out (k/zbuf 8)))
+    (expect! err msg "VLM_OK" (vlm-create 0 cfg plan out err))
+    (k/chk! (cat msg ", engine") (not (= (ffi-read-u64 out 0) 0)))
+    (ffi-read-u64 out 0)))
+
+;; An engine with the small configuration and its checkpoint.
+(def- loaded! ((x Kit) (msg str)) -> int !ffi
+  (let ((e (engine! x msg (kit-cfg x) (kit-plan x))) (err (kit-err x)))
+    (expect! err (cat msg ", load") "VLM_OK" (vlm-load-dir e (kit-dir x) err))
+    e))
+
+;; Ends every injected fault and destroys e.
+(def- end! ((e int)) -> nil !ffi (progn (mock-reset) (vlm-destroy e) nil))
+
+;; Encodes request req, which must end with status want.
+(defmacro encode! (x e msg want req)
+  `(expect! (kit-err ,x) ,msg ,want (vlm-encode ,e ,req (kit-manifest ,x) (kit-err ,x))))
+
+;; Loads the directory after each change: no generation config, a repeated key, half a surrogate pair, a gap in the tensor
+;; data, and at last a valid checkpoint.
+(def- check-loading ((x Kit) (e int) (shard str)) -> bool (!ffi !fs)
+  (let* ((dir (kit-dir x)) (err (kit-err x)) (config (cat dir "/generation_config.json")) (qwen (entries (tensors) 0 nil))
+         (refused (lambda ((msg str)) -> any (expect! err msg "VLM_ERR_INVALID_ARG" (vlm-load-dir e dir err)))))
+    (refused "missing gen_cfg")
+    (write-file config "{\"eos_token_id\":1,\"eos_token_id\":2,\"pad_token_id\":0}")
+    (refused "dup key json")
+    (write-file config "{\"eos_token_id\":[1,2],\"pad_token_id\":0,\"s\":\"\\uD800\"}")
+    (refused "lone surrogate json")
+    (write-file config "{\"eos_token_id\":[1,2],\"pad_token_id\":0}")
+    (write-shard! shard "{\"a\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[4,8]}}" 8)
+    (refused "gap rejected")
+    (write-shard! shard (cat "{" (car qwen) "}") (cdr qwen))
+    (expect! err "valid load" "VLM_OK" (vlm-load-dir e dir err))))
+
+;; Encodes on engines of their own: a video whose byte count wraps past 2^64, which only the limit on input bytes can refuse
+;; here, and host spans whose memory type the driver fails to tell, with a lost context and out of memory.
+(def- check-encode-refusals ((x Kit)) -> nil !ffi
+  (let* ((cfg (small-qwen)) (err (kit-err x))
+         (video (media! (dirty (c/size "VlmMediaDesc")) (c/enum "VLM_MEDIA_VIDEO") 299593 4294010860 4481 1.0)))
+    (c/fill! cfg "VlmModelConfig" "max_patches" 16384 "max_vis" 4096 "max_input_rgb_bytes" 67108864 "max_horiz_bytes" 25165824
+             "max_resized_bytes" 20971520)
+    (let ((e (engine! x "create c1" cfg 0)))
+      (expect! err "load c1" "VLM_OK" (vlm-load-dir e (kit-dir x) err))
+      (encode! x e "wrapped byte count" "VLM_ERR_BOUNDS" (encode-one video (host (k/buf 16)) (kit-vis x)))
+      (k/chk! "RGB limit named" (s/contains (k/cstr-at (c/at err "VlmError.msg") (c/size "VlmError.msg")) "RGB input"))
+      (vlm-destroy e))
+    (let ((e (loaded! x "host span 719")))
+      (fail-ptr-attr 719)
+      (encode! x e "host span sticky 719" "VLM_ERR_CONTEXT_LOST" (kit-encode x))
+      (end! e))
+    (let ((e (loaded! x "host span OOM")))
+      (fail-ptr-attr 2)
+      (encode! x e "host span OOM fails closed" "VLM_ERR_CUDA" (kit-encode x))
+      (end! e))))
+
+;; Maps the mock's virtual range at base, where every query reports access flags.
+(def- map-range! ((base int) (size int) (flags i64)) -> nil !ffi
+  (vmm-active 1) (vmm-base base) (vmm-size size) (vmm-access-start flags) (vmm-access-next flags) nil)
+
+;; Virtual memory may hold an input when it is readable and writable, also at an address with the ARM64 tag 0xb4 and just below
+;; 2^64, but never an output.
+(def- check-virtual-memory ((x Kit) (e int)) -> nil !ffi
+  (let* ((low (h/hex "7000000000")) (high (h/hex "FFFFFFFFFFE00000")) (dev (c/enum "VLM_MEM_DEVICE"))
+         (input (lambda ((p int)) -> int (encode-one (kit-image x) (span p 2352 dev) (kit-vis x)))))
+    (map-range! low 8388608 1)
+    (encode! x e "virtual output" "VLM_ERR_UNSUPPORTED" (encode-one (kit-image x) (kit-rgb x) (span low 512 dev)))
+    (encode! x e "virtual input without write access" "VLM_ERR_INVALID_ARG" (input low))
+    (map-range! low 8388608 3)
+    (encode! x e "virtual input" "VLM_OK" (input low))
+    (map-range! (h/hex "b400000000010000") 8388608 3)
+    (encode! x e "virtual input at a tagged address" "VLM_OK" (input (h/hex "b400000000010000")))
+    (map-range! high (h/hex "1FFFF0") 3)
+    (encode! x e "virtual input near 2^64" "VLM_OK" (input high))
+    (vmm-active 0)
+    nil))
+
+;; Prefill and decode of two live sequences: an exhausted page pool, a handle of another engine, a token past the vocabulary,
+;; and decoding zero and two steps. A live sequence blocks a reload.
+(def- check-sequences ((x Kit) (e int) (weights int)) -> bool !ffi
+  (let* ((err (kit-err x)) (hn (c/size "VlmSeqHandle")) (s0 (dirty hn)) (s1 (dirty hn)) (other (dirty hn))
+         (logits (host (dirty 256))) (status (host (dirty 4))) (first (host (dirty 4))) (seqs (k/i64s (list s0)))
+         (out (host (dirty 16))) (lens (host (dirty 4)))
+         (prefill (lambda ((seq int) (ids (list i64)) (first-token i64) (first int)) -> int
+                    (c/new "VlmPrefillRequest" "batch_size" 1 "emit_first_token" first-token "top_p" 1.0
+                           "rows" (c/new "VlmPrefillRow" "seq" seq "seq_len" 2) "input_ids" (host (k/i32s ids))
+                           "out_first_tokens" first "out_logits" logits "out_row_status" status)))
+         (decode (lambda ((steps i64) (ignore-eos i64)) -> int
+                   (c/new "VlmDecodeRequest" "batch_size" 1 "replay_steps" steps "ignore_eos" ignore-eos "top_p" 1.0 "seqs" seqs
+                          "out_tokens" out "out_lens" lens "out_row_status" status))))
+    (expect! err "alloc s0" "VLM_OK" (vlm-seq-alloc e 64 7 s0 err))
+    (expect! err "alloc s1" "VLM_OK" (vlm-seq-alloc e 64 8 s1 err))
+    (expect! err "oom kv" "VLM_ERR_OOM_KV" (vlm-seq-alloc e 16 9 other err))
+    (k/copy! other s0 hn)
+    (c/put! other "VlmSeqHandle.engine_id" (u64-xor (c/get s0 "VlmSeqHandle.engine_id") 1))
+    (expect! err "foreign handle" "VLM_ERR_INVALID_ARG" (vlm-seq-free e other err))
+    (expect! err "prefill" "VLM_OK" (vlm-prefill e (prefill s0 '(5 6) 1 first) err))
+    (expect! err "prefill oob tok" "VLM_ERR_INVALID_ARG" (vlm-prefill e (prefill s1 '(5 999) 0 0) err))
+    (expect! err "decode R=0" "VLM_OK" (vlm-decode e (decode 0 0) err))
+    (expect! err "decode R=2" "VLM_OK" (vlm-decode e (decode 2 1) err))
+    (expect! err "reload blocked by live seq" "VLM_ERR_BUSY" (vlm-load e weights err))
+    (expect! err "free s0" "VLM_OK" (vlm-seq-free e s0 err))
+    (expect! err "free s1" "VLM_OK" (vlm-seq-free e s1 err))))
+
+;; The size of the visual output of an image and a two-frame video.
+(def- check-encode-bytes ((x Kit) (e int)) -> bool !ffi
+  (let* ((n (c/size "VlmMediaDesc")) (two (k/zbuf (fx* 2 n))) (out (dirty 8)) (err (kit-err x)))
+    (media! two (c/enum "VLM_MEDIA_IMAGE") 28 28 1 1.0)
+    (media! (+ two n) (c/enum "VLM_MEDIA_VIDEO") 28 28 2 0.5)
+    (expect! err "req bytes" "VLM_OK" (vlm-encode-bytes e 2 two out err))
+    (k/chk! "req bytes value" (= (ffi-read-u64 out 0) 1024))))
+
+;; Faults of copies, context pops and stream synchronization. Those that lose the context report it, and a copy whose end is
+;; not proven quarantines the pinned buffers. e is the engine of the checks before.
+(def- check-faults ((x Kit) (e int) (weights int)) -> nil !ffi
+  (let ((err (kit-err x)))
+    (fail-h2d 1)
+    (expect-quarantine! err "h2d 1" "VLM_ERR_CUDA" (vlm-encode e (kit-encode x) (kit-manifest x) err))
+    (end! e)
+    (let ((e (loaded! x "create for h2d 700")))
+      (fail-h2d 700)
+      (expect-quarantine! err "h2d 700" "VLM_ERR_CONTEXT_LOST" (vlm-encode e (kit-encode x) (kit-manifest x) err))
+      (end! e))
+    (let ((e (engine! x "create for pop test" (kit-cfg x) (kit-plan x))))
+      (k/chk! "no current context" (fx= (cu-ctx-set 0) 0))
+      (fail-pop 719)
+      (expect! err "pop sticky 719" "VLM_ERR_CONTEXT_LOST" (vlm-load e weights err))
+      (end! e))
+    (k/each ((code i64) '(719 702 717 718 201))
+      (mock-reset)
+      (fail-sync code)
+      (expect-quarantine! err (cat "sync " (str code)) "VLM_ERR_CONTEXT_LOST"
+        (vlm-create 0 (kit-cfg x) (kit-plan x) (k/zbuf 8) err)))
+    (mock-reset)
+    (vlm-destroy 0)
+    nil))
+
+;; Everything that the checks share.
+(def- setup ((dir str)) -> Kit !ffi
+  (let* ((cfg (small-qwen)) (image (media! (k/zbuf (c/size "VlmMediaDesc")) (c/enum "VLM_MEDIA_IMAGE") 28 28 1 1.0))
+         (rgb (host (k/dirty 2352 128))) (vis (host (dirty 512))))
+    (make-kit dir (dirty (c/size "VlmError")) cfg (plan-of cfg) image rgb vis (encode-one image rgb vis)
+              (dirty (c/size "VlmVisManifest")))))
+
+;; Runs every group in turn.
+(def main () -> i64 (!io !ffi !fs)
+  (k/scope
+    (mock-reset)
+    (let* ((x (setup (nth 1 (sys-argv)))) (shard (cat (kit-dir x) "/model.safetensors"))
+           (weights (c/new "VlmWeightManifest" "struct_size" (c/size "VlmWeightManifest")
+                           "abi_version" (c/enum "VLM_ARENA_ABI_VERSION") "num_shards" 1
+                           "shard_paths" (k/i64s (list (k/cstr shard))) "num_eos_ids" 1 "eos_ids[0]" 1
+                           "image_token_id" 10 "video_token_id" 11)))
+      (check-resize)
+      (check-refusals x)
+      (check-arithmetic)
+      (check-manifest x)
+      (let ((e (engine! x "create qwen" (kit-cfg x) (kit-plan x))) (err (kit-err x)))
+        (k/chk! "engine is aligned for CUtensorMap" (= (mod e 64) 0))
+        (check-loading x e shard)
+        (launch-count! 0)
+        (encode! x e "encode" "VLM_OK" (kit-encode x))
+        (k/chk! "kernels ran" (and (fx> (launch-count) 0) (> (c/get (kit-manifest x) "VlmVisManifest.vis_epoch") 0)))
+        (check-encode-refusals x)
+        (check-virtual-memory x e)
+        (check-sequences x e weights)
+        (check-encode-bytes x e)
+        (expect! err "reload manifest" "VLM_OK" (vlm-load e weights err))
+        (check-faults x e weights))))
+  (print (cat "MOCK_VLM_ABI_PASS checks=" (str (k/checks))))
+  0)

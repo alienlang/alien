@@ -7,6 +7,8 @@
 
 (import str :as s)
 (import ml_ffi_pure_helpers :only (f64-fin? f64-inf? f64-nan? f64<=))
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -25,15 +27,17 @@
 (extern-c c-sqrt "sqrt" ((x f64)) -> f64)
 (extern-c c-ldexp "ldexp" ((x f64) (e i32)) -> f64)
 
-;; Minimal C shim hooks: fork()+foreign deleter callback, PROT_NONE guard page, DLPack struct import, test hooks.
-(extern-c m43-fork-del "m43_test_fork_foreign_deleter" () -> i32)
-(extern-c m43-guard-alloc "m43_guard_alloc" ((xbytes u64) (out-base c-ptr) (out-len c-ptr)) -> c-ptr)
-(extern-c m43-guard-free "m43_guard_free" ((base c-ptr) (map-len u64)) -> void)
-(extern-c m43-dlpack-import-f32 "m43_dlpack_import_f32"
-  ((st c-ptr) (data c-ptr) (ndim i32) (shape c-ptr) (strides c-ptr) (take i32) (oh c-ptr)) -> i32)
-(extern-c m43-hooks-enabled "m43_hooks_enabled" () -> i32)
-(extern-c m43-qd-scratch-cap "m43_qd_scratch_cap" ((st c-ptr)) -> u64)
-(extern-c m43-set-st-fail-after "m43_set_st_fail_after" ((n u64)) -> void)
+;; Processes, pages, and the symbols that only a runtime built with ALIEN_ML_RT_TEST_HOOKS has.
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-exit "_exit" ((status i32)) -> void)
+(extern-c c-fflush "fflush" ((fp c-ptr)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((at c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-dlopen "dlopen" ((path c-ptr) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
 
 ;; Public libalien_ml_rt.so C-ABI entrypoints.
 (extern-c ffi-create "alien_ml_ffi_create" ((be c-str) (thr i32)) -> c-ptr)
@@ -45,6 +49,7 @@
 (extern-c ffi-tensor-view "alien_ml_ffi_tensor_view" ((st c-ptr) (h u64) (v c-ptr)) -> i32)
 (extern-c ffi-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
 (extern-c ffi-stats "alien_ml_ffi_stats" ((st c-ptr) (ah c-ptr) (ab c-ptr) (abl c-ptr)) -> i32)
+(extern-c dlp-import "alien_ml_dlpack_from_dlpack" ((st c-ptr) (mt c-ptr) (own i32) (oh c-ptr)) -> i32)
 (extern-c dlp-plan-ptrs "alien_ml_dlpack_plan_run_ptrs"
   ((st c-ptr) (pid i64) (stream u64) (nin i32) (ins c-ptr) (nout i32) (outs c-ptr) (flags u32)) -> i32)
 
@@ -57,6 +62,73 @@
   (let ((p (c-calloc (if (fx> n 0) n 1) sz)))
     (check! (not (= p 0)) "calloc")
     p))
+
+;; The offsets of this file for RtDlPtrArg and RtFfiTensorView are those of rt_dlpack.h.
+(def- check-abi! () -> bool (!io !ffi)
+  (check! (and (fx= (c/size "RtDlPtrArg") 24) (fx= (c/off "RtDlPtrArg.dev_ptr") 0) (fx= (c/off "RtDlPtrArg.numel") 8)
+               (fx= (c/off "RtDlPtrArg.dtype") 16) (fx= (c/off "RtDlPtrArg.flags") 20))
+          "RtDlPtrArg ABI")
+  (check! (and (fx= (c/size "RtFfiTensorView") 64) (fx= (c/off "RtFfiTensorView.read_only") 56)) "RtFfiTensorView ABI"))
+
+;; Address of test hook name in the loaded runtime, or 0 when it was built without hooks.
+(def- hook ((name str)) -> int !ffi (c-dlsym (c-dlopen 0 (c/enum "RTLD_NOW")) name))
+;; True when the runtime has its test hooks.
+(def- hooks? () -> bool !ffi (not (= (hook "alien_ml_test_qd_scratch_cap") 0)))
+;; Bytes that the scratch buffer of session st keeps.
+(def- qd-scratch-cap ((st int)) -> int !ffi (call-c-fn (c-fn (c-ptr) -> u64) (hook "alien_ml_test_qd_scratch_cap") st))
+;; Makes reads of safetensors files fail after n bytes, or never when n is 0.
+(def- set-st-fail-after! ((n i64)) -> bool (!io !ffi)
+  (let ((p (hook "g_rt_st_test_fail_after_bytes")))
+    (check! (not (= p 0)) "safetensors test hook")
+    (ffi-write-u64 p 0 n)
+    t))
+
+;; A CPU float tensor for DLPack over data with ndim dimensions, in a block of driver_kit.aln.
+(def- managed-f32 ((data int) (ndim i64) (shape int) (strides int)) -> int !ffi
+  (c/new "RtDLManagedTensor" "dl_tensor.data" data "dl_tensor.device.device_type" 1 "dl_tensor.ndim" ndim "dl_tensor.dtype.code" 2
+         "dl_tensor.dtype.bits" 32 "dl_tensor.dtype.lanes" 1 "dl_tensor.shape" shape "dl_tensor.strides" strides))
+
+;; n bytes at data that end at an unreadable page, and the mapping that holds them.
+(struct Guarded (data int) (base int) (mapped i64))
+
+;; Maps n guarded bytes.
+(def- map-guarded! ((n i64)) -> Guarded (!io !ffi)
+  (let* ((page (k/low32 (c-sysconf (c/enum "_SC_PAGESIZE")))) (_page (check! (fx>= page 4096) "page size"))
+         (data (fx* page (fx/ (fx- (fx+ n page) 1) page))) (rw (fxor (c/enum "PROT_READ") (c/enum "PROT_WRITE")))
+         (base (c-mmap 0 (fx+ data page) rw (fxor (c/enum "MAP_PRIVATE") (c/enum "MAP_ANONYMOUS")) -1 0)))
+    (check! (and (not (= base 0)) (not (= base (k/u64max)))) "mmap")
+    (check! (fx= (c-mprotect (+ base data) page (c/enum "PROT_NONE")) 0) "mprotect")
+    (make-guarded (- (+ base data) n) base (fx+ data page))))
+
+;; Deleter of a foreign tensor: counts its calls in the word that manager_ctx points to.
+(def- count-delete ((self int)) -> i64 !ffi
+  (let ((n (c/get self "RtDLManagedTensor.manager_ctx"))) (ffi-write-u64 n 0 (+ (ffi-read-u64 n 0) 1)) 0))
+
+;; What a forked child may do: open and close a session of its own without calling the deleter that it inherited.
+(def- child-status ((calls int)) -> i64 !ffi
+  (let* ((st (ffi-create "cpu" 1)) (ok (and (not (= st 0)) (= (ffi-read-u64 calls 0) 0))))
+    (if (= st 0) nil (ffi-destroy st))
+    (if (and ok (= (ffi-read-u64 calls 0) 0)) 0 77)))
+
+;; fork() with an imported foreign tensor: no deleter call in the child, and exactly one in the parent when it frees the handle.
+(def- test-fork-foreign-deleter! () -> bool (!io !ffi)
+  (k/scope
+    (let* ((st (ffi-create "cpu" 2)) (calls (k/zbuf 8)) (status (k/i32s '(-1))) (hp (k/dirty 8 90)) (data (k/zbuf 64))
+           (mt (managed-f32 data 1 (k/i64s '(16)) (k/i64s '(1)))))
+      (check! (not (= st 0)) "fork: create")
+      (k/f32! data 0 1.0)
+      (c/hooks! (c/fill! mt "RtDLManagedTensor" "manager_ctx" calls) "RtDLManagedTensor" "deleter" count-delete)
+      (check! (fx= (dlp-import st mt 1 hp) 0) "fork: from_dlpack")
+      (c-fflush 0)
+      (let ((pid (c-fork)))
+        (check! (fx>= pid 0) "fork")
+        (if (fx= pid 0) (c-exit (child-status calls)) nil)
+        (check! (fx= (c-waitpid pid status 0) pid) "fork: waitpid")
+        (check! (and (fx= (k/i32-at status 0) 0) (= (ffi-read-u64 calls 0) 0)) "fork: child exits with 0 and no deleter call")
+        (check! (and (fx= (ffi-free st (ffi-read-u64 hp 0)) 0) (= (ffi-read-u64 calls 0) 1)) "fork: one deleter call in the parent")
+        (check! (fx= (ffi-destroy st) 0) "fork: destroy"))))
+  (print "  [PASS] fork() skips foreign DLPack deleter in child, calls once in parent")
+  t)
 
 ;; Floating-point predicates and helpers.
 (def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
@@ -83,18 +155,26 @@
   (ffi-write-u64 p (fx* idx 8) (f64->bits v))
   t)
 
-;; Sends a V1 RPC line and returns (rc . response-string).
+;; An output block of n bytes that holds a pattern no reply has, so a value that nobody wrote is seen.
+(def- out-block! ((n i64)) -> int (!io !ffi) (k/fill-byte! (alloc! n 1) 90 n))
+
+;; Sends a V1 RPC line and returns (rc . response-string). The reply must be one whole line of the reported length, without a
+;; NUL byte, and nothing may be written behind it.
 (def- rpc-raw! ((st int) (req-id str) (body str)) -> (pair i64 str) (!io !ffi)
   (let* ((wire (cat "V1 " req-id " " body))
          (wn (len wire))
          (wb (alloc! (fx+ wn 1) 1))
-         (ob (alloc! 512 1))
-         (olen (alloc! 1 8)))
+         (ob (out-block! 512))
+         (olen (out-block! 8)))
     (ffi-write-bytes wb wn wire)
     (let* ((rc (ffi-rpc st wb wn ob 511 olen))
-           (on (ffi-read-i64-fx olen 0))
-           (cap (if (fx< on 511) on 511))
-           (resp (if (fx> cap 0) (ffi-read-str ob cap) "")))
+           (olen64 (ffi-read-u64 olen 0))
+           (_len (check! (and (> olen64 0) (< olen64 512)) (cat "RPC reply length [" body "]")))
+           (on (k/low32 olen64))
+           (resp (ffi-read-str ob on)))
+      (check! (and (fx= (string-find resp "\n" 0) (fx- on 1)) (fx< (string-find resp (bytes-byte 0) 0) 0)
+                   (k/filled? ob 90 on 512))
+              (cat "RPC reply is not one line [" body "]"))
       (c-free wb) (c-free ob) (c-free olen)
       (cons rc resp))))
 
@@ -131,23 +211,25 @@
 
 ;; Uploads n elements of dtype dt (0=f32, 1=f64) and returns handle.
 (def- up! ((st int) (dt i64) (src int) (n i64)) -> int (!io !ffi)
-  (let ((hp (alloc! 1 8)))
+  (let ((hp (out-block! 8)))
     (check! (fx= (ffi-upload st dt src n hp) 0) "ffi-upload")
     (let ((h (ffi-read-u64 hp 0))) (c-free hp) h)))
 
 ;; Downloads numel f32 elements into dst asserting exact byte count.
 (def- dl-f32! ((st int) (h int) (dst int) (numel i64)) -> bool (!io !ffi)
-  (let ((nbp (alloc! 1 8)) (want (fx* numel 4)))
-    (let ((rc (ffi-download st h dst want nbp)) (got (ffi-read-i64-fx nbp 0)))
+  (let ((nbp (out-block! 8)) (want (fx* numel 4)))
+    (k/fill-byte! dst 90 want)
+    (let ((rc (ffi-download st h dst want nbp)) (got (ffi-read-u64 nbp 0)))
       (c-free nbp)
-      (check! (and (fx= rc 0) (fx= got want)) "download_f32"))))
+      (check! (and (fx= rc 0) (= got want)) "download_f32"))))
 
 ;; Downloads numel f64 elements into dst asserting exact byte count.
 (def- dl-f64! ((st int) (h int) (dst int) (numel i64)) -> bool (!io !ffi)
-  (let ((nbp (alloc! 1 8)) (want (fx* numel 8)))
-    (let ((rc (ffi-download st h dst want nbp)) (got (ffi-read-i64-fx nbp 0)))
+  (let ((nbp (out-block! 8)) (want (fx* numel 8)))
+    (k/fill-byte! dst 90 want)
+    (let ((rc (ffi-download st h dst want nbp)) (got (ffi-read-u64 nbp 0)))
       (c-free nbp)
-      (check! (and (fx= rc 0) (fx= got want)) "download_f64"))))
+      (check! (and (fx= rc 0) (= got want)) "download_f64"))))
 
 ;; Frees handle asserting RT_FFI_OK.
 (def- free-h! ((st int) (h int)) -> bool (!io !ffi)
@@ -371,15 +453,12 @@
 ;; Runs one PROT_NONE guard-page Conv1d case.
 (def- guard-conv1d-case! ((st int) (cin i64) (lin i64) (cout i64) (k i64) (stride i64) (pad i64)) -> bool (!io !ffi)
   (let* ((xel (fx* cin lin)) (xbytes (fx* xel 4))
-         (meta (alloc! 2 8))
-         (xp (m43-guard-alloc xbytes meta (+ meta 8)))
-         (_ck (check! (not (= xp 0)) "guard_alloc"))
-         (base (ffi-read-u64 meta 0)) (mlen (ffi-read-i64-fx meta 8))
-         (sh (alloc! 3 8)) (sr (alloc! 3 8)) (hp (alloc! 1 8)) (vw (alloc! 64 1)))
+         (pages (map-guarded! xbytes)) (xp (guarded-data pages))
+         (sh (alloc! 3 8)) (sr (alloc! 3 8)) (hp (out-block! 8)) (vw (out-block! 64)))
     (fill-mod-f32! xp 0 xel 29 14 0.01)
     (ffi-write-i64 sh 0 1) (ffi-write-i64 sh 8 cin) (ffi-write-i64 sh 16 lin)
     (ffi-write-i64 sr 0 xel) (ffi-write-i64 sr 8 lin) (ffi-write-i64 sr 16 1)
-    (check! (fx= (m43-dlpack-import-f32 st xp 3 sh sr 0 hp) 0) "from_dlpack")
+    (k/scope (check! (fx= (dlp-import st (managed-f32 xp 3 sh sr) 0 hp) 0) "from_dlpack"))
     (let ((hx (ffi-read-u64 hp 0)))
       (check! (and (fx= (ffi-tensor-view st hx vw) 0) (fx= (ffi-read-i32 vw 56) 0)) "dlpack writable view")
       (check! (fx= (ffi-write st hx xp xbytes) 0) "ffi_write on imported dlpack")
@@ -396,9 +475,8 @@
         (check-conv1d-all! got xp wp cin lin cout lout k stride pad 0)
         (free-h! st hy) (free-h! st hw) (free-h! st hx)
         (c-free wp) (c-free got)))
-    (c-free meta) (c-free sh) (c-free sr) (c-free hp) (c-free vw)
-    (m43-guard-free base mlen)
-    t))
+    (c-free sh) (c-free sr) (c-free hp) (c-free vw)
+    (check! (fx= (c-munmap (guarded-base pages) (guarded-mapped pages)) 0) "munmap")))
 
 ;; Independent integer reference for a padded 3x3 filter over 5x17 images.
 (def- panel-ref ((oy i64) (ox i64) (k i64) (n i64) (acc i64)) -> i64
@@ -975,8 +1053,8 @@
       (fill-f64-const! w4k 0 4096 1.0)
       (w-f64! re (fx+ (fx* 4499 2049) 10) (f64/ 0.0 0.0))
       (expect-istft-err! st re im w4k (fx* 4500 2049) 4096 1024 1 0)
-      (if (fx= (m43-hooks-enabled) 1)
-        (check! (fx= (m43-qd-scratch-cap st) 0) "4500f late-NaN qd_scratch_cap trimmed to 0")
+      (if (hooks?)
+        (check! (= (qd-scratch-cap st) 0) "4500f late-NaN qd_scratch_cap trimmed to 0")
         t)
       (c-free re) (c-free im) (c-free w4k))
     (c-free w8) (c-free w4) (c-free w16) (c-free w32)
@@ -996,7 +1074,7 @@
     (istft-edges-a! st)
     (istft-edges-b! st)
     (check! (fx= (ffi-destroy st) 0) "istft destroy 4T"))
-  (print (if (fx= (m43-hooks-enabled) 1)
+  (print (if (hooks?)
            "  [PASS] CPU_ISTFT_F64 1T==8T + subnormal DBL_TRUE_MIN/3e-320 + tiny-overlap + 4pt DBL_MAX + NOLA + 4500f >32MiB NaN trim (hooks)"
            "  [PASS] CPU_ISTFT_F64 1T==8T + subnormal DBL_TRUE_MIN/3e-320 + tiny-overlap + 4pt DBL_MAX + NOLA + 4500f late-NaN error"))
   t)
@@ -1287,7 +1365,7 @@
     (let* ((hxb (up! st 0 xb 4096))
            (hwb (up! st 0 wb (fx* 1024 (fx* 4500 2))))
            (hob (rpc-ok-u64! st (cat "CPU_CONV_TRANSPOSE2D_FWD " (str hxb) " " (str hwb) " 0 1 1024 2 2 4500 2 1 1 0"))))
-      (check! (fx= (m43-qd-scratch-cap st) 0) "ConvTranspose2d >32MiB Cout-balanced qd_scratch_cap trimmed to 0")
+      (check! (= (qd-scratch-cap st) 0) "ConvTranspose2d >32MiB Cout-balanced qd_scratch_cap trimmed to 0")
       (free-h! st hob) (free-h! st hxb) (free-h! st hwb))
     (c-free xb) (c-free wb)
     (print "  [PASS] ConvTranspose2d >32MiB Cout-balanced scratch trim (hooks)")
@@ -1298,7 +1376,7 @@
   (let* ((uv (under-valgrind?))
          (ms (conv-big-part-a! st uv)))
     (conv-big-part-b! st uv)
-    (if (fx= (m43-hooks-enabled) 1) (test-conv-t2d-scratch-trim! st) t)
+    (if (hooks?) (test-conv-t2d-scratch-trim! st) t)
     (conv-big-part-c! st uv)
     (print (cat "  [PASS] ConvTranspose2d 1x1*128x128 (" (s/fmt-f64-2 ms) " ms) + 1x1*1023x1023 crop + 0*NaN + left-clip UBSan + 'none' bias"))
     t))
@@ -1321,9 +1399,9 @@
     (fill-sent-f32! sent 0 64)
     (let* ((hdst (up! st 0 sent 64))
            (cmd (cat "SAFETENSORS_LOAD_INTO " (str fid) " w " (str hdst) " 0")))
-      (m43-set-st-fail-after 64)
+      (set-st-fail-after! 64)
       (rpc-expect-err! st cmd)
-      (m43-set-st-fail-after 0)
+      (set-st-fail-after! 0)
       (dl-f32! st hdst after 64)
       (check! (ffi-memeq sent 0 after 0 256) "SAFETENSORS_LOAD_INTO short-pread rollback left sentinel untouched")
       (rpc-ok-void! st cmd)
@@ -1338,7 +1416,7 @@
   (let* ((p-st (cat tmp-dir "/m43_ro.safetensors"))
          (p-mm (cat tmp-dir "/m43_ro.mmap"))
          (hdr "{\"w\":{\"dtype\":\"F32\",\"shape\":[64],\"data_offsets\":[0,256]}}")
-         (fdat (alloc! 64 4)) (tv (alloc! 64 1)))
+         (fdat (alloc! 64 4)) (tv (out-block! 64)))
     (fill-100-f32! fdat 0 64)
     (check! (write-st-file! p-st hdr fdat 256) "write ro st")
     (check! (write-raw-file! p-mm fdat 256) "write ro mm")
@@ -1348,10 +1426,10 @@
       (rpc-expect-err! st (cat "SAFETENSORS_LOAD_INTO " (str fid) " w " (str hro) " 0"))
       (rpc-expect-err! st (cat "FILL " (str hro) " 1.0"))
       (free-h! st hro)
-      (if (fx= (m43-hooks-enabled) 1) (test-st-load-into-rollback! st fid fdat) t)
+      (if (hooks?) (test-st-load-into-rollback! st fid fdat) t)
       (rpc-ok-void! st (cat "SAFETENSORS_CLOSE " (str fid))))
     (c-unlink p-st) (c-unlink p-mm) (c-free fdat) (c-free tv)
-    (print (if (fx= (m43-hooks-enabled) 1)
+    (print (if (hooks?)
              "  [PASS] rt_slot_is_readonly rejection + SAFETENSORS_LOAD_INTO atomic rollback (hooks)"
              "  [PASS] rt_slot_is_readonly rejection"))
     t))
@@ -1584,7 +1662,7 @@
 
 ;; Hook-only fast driver: exercises late-NaN iSTFT scratch trim, ConvT2d >32MiB scratch trim, and rollback.
 (def- run-hooks-only! ((tmp-dir str)) -> i64 (!io !ffi)
-  (check! (fx= (m43-hooks-enabled) 1) "--hooks-only requires ALIEN_ML_RT_TEST_HOOKS build")
+  (check! (hooks?) "--hooks-only requires ALIEN_ML_RT_TEST_HOOKS build")
   (let ((st (ffi-create "cpu" 4)))
     (check! (not (= st 0)) "hooks create cpu 4T")
     ;; 1. 4500-frame n_fft=4096 late-NaN scratch trim
@@ -1592,7 +1670,7 @@
       (fill-f64-const! w4k 0 4096 1.0)
       (w-f64! re (fx+ (fx* 4499 2049) 10) (f64/ 0.0 0.0))
       (expect-istft-err! st re im w4k (fx* 4500 2049) 4096 1024 1 0)
-      (check! (fx= (m43-qd-scratch-cap st) 0) "hooks: 4500f late-NaN qd_scratch_cap == 0")
+      (check! (= (qd-scratch-cap st) 0) "hooks: 4500f late-NaN qd_scratch_cap == 0")
       (c-free re) (c-free im) (c-free w4k))
     (print "  [PASS] CPU_ISTFT_F64 4500f >32MiB late-NaN scratch trim (hooks)")
     ;; 2. ConvTranspose2d >32MiB Cout-balanced scratch trim
@@ -1602,7 +1680,7 @@
     (let ((sp (alloc! 3 8)))
       (ffi-write-i64 sp 0 -1) (ffi-write-i64 sp 8 -1) (ffi-write-i64 sp 16 -1)
       (check! (and (fx= (ffi-stats st sp (+ sp 8) (+ sp 16)) 0)
-                   (fx= (ffi-read-i64-fx sp 0) 0) (fx= (ffi-read-i64-fx sp 8) 0)) "hooks zero leaks")
+                   (= (ffi-read-u64 sp 0) 0) (= (ffi-read-u64 sp 8) 0)) "hooks zero leaks")
       (c-free sp))
     (check! (fx= (ffi-destroy st) 0) "hooks destroy cpu 4T"))
   (print "M43_PR1_CPU_OPS_HOOKS_PASSED")
@@ -1618,12 +1696,12 @@
                         ((and (fx> (len a2) 0) (not (s/starts-with a2 "-"))) a2)
                         (t "")))
          (owned (fx= (len arg-dir) 0))
+         (_abi (check-abi!))
          (tmp-dir (if owned (mk-private-tmp!) arg-dir))
          (rc (if hooks-only
                (run-hooks-only! tmp-dir)
                (progn
-                 (check! (fx= (m43-fork-del) 0) "fork foreign DLPack deleter safety")
-                 (print "  [PASS] fork() skips foreign DLPack deleter in child, calls once in parent")
+                 (test-fork-foreign-deleter!)
                  (test-istft-hardening!)
                  (let ((st (ffi-create "cpu" 8)))
                    (check! (not (= st 0)) "create cpu 8T")
@@ -1638,7 +1716,7 @@
                    (let ((sp (alloc! 3 8)))
                      (ffi-write-i64 sp 0 -1) (ffi-write-i64 sp 8 -1) (ffi-write-i64 sp 16 -1)
                      (check! (and (fx= (ffi-stats st sp (+ sp 8) (+ sp 16)) 0)
-                                  (fx= (ffi-read-i64-fx sp 0) 0) (fx= (ffi-read-i64-fx sp 8) 0)) "zero leaks")
+                                  (= (ffi-read-u64 sp 0) 0) (= (ffi-read-u64 sp 8) 0)) "zero leaks")
                      (c-free sp))
                    (check! (fx= (ffi-destroy st) 0) "destroy cpu 8T"))
                  (print "M43_PR1_CPU_OPS_C_PASSED")

@@ -1,0 +1,70 @@
+;;; Writes every PTX module that the C sources of the ML runtime embed to DIR/NAME.ptx, and prints the names. Each unit is
+;;; compiled as it is and linked with extract_driver.aln, which reads the arrays by their address.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/gpu --lib-dir tests/ml/ffi --lib-dir tests/ml/w31_pure_drivers
+;;;        extract_run.aln DIR <directory of generated PTX headers> <file of units> <C compiler command> ... -- <flags and
+;;;        objects of the leaves> ...
+
+(import sh :as sh)
+(import str :as s)
+(import dwarf_reader :as d)
+(import ml.cabi_harness :as ch)
+(import cuda_leaves.w50_pure_drivers.driver_build :as db)
+(import runtime_probe.c_module :as c)
+(import ptx_extract.units :as px)
+
+;; Functions that make, name and find the decode variants, and the table of the quantized ones.
+(def- generators () -> (list str)
+  '("rt_pa_gen_decode_ptx" "rt_pa_gen_decode_mma_ptx" "rt_pa_kernel_name" "rt_kvq_variant_idx" "rt_kvq_kernel_name"))
+(def- table () -> str "RT_KVQ_DEC_PTX")
+
+;; Flags that keep inline functions which the C code itself never calls, as the daemon does with a generator.
+(def- keep-functions ((cc (list str))) -> (list str) !exec
+  (if (s/contains (c/must-run! "compiler version" (append cc (list "--version"))) "clang") (ch/clang-emit-all-decls-flags cc nil)
+    (list "-fkeep-inline-functions")))
+
+;; Object file number i.
+(def- object ((dir str) (i i64)) -> str (sh/path-join dir (cat "unit" (str i) ".o")))
+
+;; Compiles the units from number i on. Returns a variant of the driver, (tag object), for each.
+(def- compile-units! ((dir str) (cc (list str)) (ptx-dir str) (defs (list str)) (us (list px/Unit)) (i i64)) -> (list any) !exec
+  (if (null us) nil
+    (let ((source (px/unit-source (car us))) (obj (object dir i)))
+      (c/must-run! (cat "compile " source " on its own")
+        (px/compile-argv cc source (list "-c" "-o" obj) ptx-dir
+                         (if (equal source (px/runtime-source)) (append (keep-functions cc) defs) defs)))
+      (cons (list (cat "unit" (str i)) obj) (compile-units! dir cc ptx-dir defs (cdr us) (fx+ i 1))))))
+
+;; NAME=SIZE for each array, whose size the symbol table states.
+(def- sized ((names (list str)) (syms (map str d/Mark))) -> (list str)
+  (if (null names) nil (cons (cat (car names) "=" (str (d/mark-size (get syms (car names))))) (sized (cdr names) syms))))
+
+;; Runs the driver of each unit, which prints the names of its modules.
+(def- extract! ((dir str) (exes (list str)) (us (list px/Unit))) -> nil (!io !fs !fs-ro !exec)
+  (if (null us) nil
+    (let* ((u (car us)) (exe (car exes)) (arrays (px/unit-arrays u)) (runtime (equal (px/unit-source u) (px/runtime-source)))
+           (syms (c/write-addresses! exe (if runtime (append (cons (table) (generators)) arrays) arrays)))
+           (out (c/must-run! (cat "extract PTX of " (px/unit-source u))
+                  (cons exe (cons dir (cons (if runtime "variants" "arrays") (sized arrays syms)))))))
+      (if (equal out "") nil (print (s/rstrip-nl out)))
+      (extract! dir (cdr exes) (cdr us)))))
+
+;; The words of xs before "--", or with after true those behind it.
+(def- side ((xs (list str)) (after bool)) -> (list str)
+  (cond ((null xs) (error "no -- between the compiler and the flags of the leaves"))
+        ((equal (car xs) "--") (if after (cdr xs) nil))
+        (after (side (cdr xs) t))
+        (t (cons (car xs) (side (cdr xs) nil)))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv))) (dir (nth 0 av)) (ptx-dir (nth 1 av)) (us (px/parse-units (s/split-lines (read-file (nth 2 av)))))
+         (cc (side (cdr (cddr av)) nil)) (leaves (side av t)) (defs (c/leaf-flags leaves nil)) (objs (c/leaf-flags leaves t))
+         (variants (compile-units! dir cc ptx-dir defs us 0)))
+    (c/write-runtime-module! (sh/path-join dir "w50_c.aln") cc (db/target!) (object dir 0) objs
+      (c/must-run! "preprocessor" (px/compile-argv cc (px/runtime-source) (list "-E" "-dM") ptx-dir defs))
+      '("RtPaBuf") '("RT_KVQ_NVAR") (generators) nil)
+    (extract! dir
+      (db/build-driver! dir cc "tests/ml/gpu/ptx_extract/extract_driver.aln" (list "tests/ml/w31_pure_drivers/c_bridge.als")
+                        (append objs (px/link-flags)) variants)
+      us)
+    0))

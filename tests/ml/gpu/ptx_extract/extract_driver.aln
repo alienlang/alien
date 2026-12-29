@@ -1,0 +1,95 @@
+;;; Writes the PTX modules of one C unit that is linked in: each char array that has a .version and a .target, and for the
+;;; daemon every paged-attention and quantized decode variant too. Prints the name of each module.
+;;; Arguments: output directory, "arrays" or "variants", and NAME=SIZE for each array. extract_run.aln builds and runs it.
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import runtime_probe.addresses :as a)
+(import w50_c :as rt)
+
+;; Largest PTX text of a variant whose size C does not state.
+(def- limit () -> i64 16777216)
+
+;; The C string at p, whose end must lie within n bytes.
+(def- text-at ((name str) (p int) (n i64)) -> str !ffi
+  (or (if (= p 0) nil (ffi-read-cstr p n)) (error (cat name " has no end within " (str n) " bytes"))))
+
+;; True for the text of a PTX module.
+(def- ptx? ((text str)) -> bool (and (s/contains text ".version") (s/contains text ".target")))
+
+;; Writes module name.
+(def- write! ((dir str) (name str) (text str)) -> nil (!io !fs) (write-file (cat dir "/" name ".ptx") text) (print name) nil)
+
+;; Writes the arrays among specs that hold PTX. An array has no byte after its end but the final NUL.
+(def- write-arrays! ((dir str) (specs (list str))) -> nil (!io !fs !ffi)
+  (if (null specs) nil
+    (let* ((i (s/index-of (car specs) "=")) (name (sub (car specs) 0 i))
+           (size (or (s/parse-uint (sub (car specs) (fx+ i 1) (len (car specs)))) (error (cat "bad size: " (car specs)))))
+           (text (text-at name (a/address name) (if (fx= size 0) (limit) size))))
+      (if (ptx? text) (write! dir name text) nil)
+      (write-arrays! dir (cdr specs)))))
+
+;; Writes decode variant name, which must be raw PTX with an entry of that name.
+(def- write-variant! ((dir str) (name str) (text str)) -> nil (!io !fs)
+  (if (and (ptx? text) (s/contains text (cat ".entry " name "("))) (write! dir name text)
+    (error (cat "decode variant " name " is not raw PTX with that entry"))))
+
+;; The name that a naming function left in block p of 96 bytes.
+(def- name-in ((p int)) -> str !ffi (text-at "kernel name" p 96))
+
+;; Head dimensions and group counts of the variants.
+(def- shapes () -> (list any) '((64 1) (64 2) (64 4) (64 8) (128 1) (128 2) (128 4) (128 8)))
+;; FP32 output has no variant for 128 and 8.
+(def- shape? ((bf16 i64) (dim i64) (groups i64)) -> bool (or (fx= bf16 1) (fx< dim 128) (fx< groups 8)))
+
+;; Generates and writes the variants of paged attention for shapes xs.
+(def- write-paged! ((dir str) (bf16 i64) (xs (list any))) -> nil (!io !fs !ffi)
+  (if (null xs) nil
+    (let ((dim (nth 0 (car xs))) (groups (nth 1 (car xs))))
+      (if (not (shape? bf16 dim groups)) nil
+        (k/scope
+          (let ((b (c/new "RtPaBuf")) (name (k/dirty 96 90)))
+            (k/chk! "paged attention generator"
+              (if (and (fx= bf16 1) (fx= groups 8)) (rt/rt_pa_gen_decode_mma_ptx b dim t)
+                (rt/rt_pa_gen_decode_ptx b bf16 dim groups t)))
+            (rt/rt_pa_kernel_name name 96 bf16 dim groups)
+            (let ((text (text-at (name-in name) (c/get b "RtPaBuf.p") (limit))))
+              (k/chk! "generated length" (= (c/get b "RtPaBuf.n") (len text)))
+              (k/take-back! (c/get b "RtPaBuf.p"))
+              (write-variant! dir (name-in name) text)))))
+      (write-paged! dir bf16 (cdr xs)))))
+
+;; Writes the quantized variants for shapes xs, one for each index of the table that seen does not have. Returns the indexes.
+(def- write-quantized! ((dir str) (fp8 i64) (bf16 i64) (scale16 i64) (xs (list any)) (seen (list i64))) -> (list i64) (!io !fs !ffi)
+  (if (null xs) seen
+    (let* ((dim (nth 0 (car xs))) (groups (nth 1 (car xs)))
+           (v (if (shape? bf16 dim groups) (rt/rt_kvq_variant_idx fp8 bf16 scale16 dim groups) -1))
+           (new (and (fx>= v 0) (fx< v (c/enum "RT_KVQ_NVAR")) (null (member v seen)))))
+      (if (not new) nil
+        (k/scope
+          (let ((name (k/dirty 96 90)))
+            (k/chk! "quantized kernel name" (rt/rt_kvq_kernel_name name 96 fp8 bf16 scale16 dim groups))
+            (write-variant! dir (name-in name)
+              (text-at (name-in name) (ffi-read-u64 (a/address "RT_KVQ_DEC_PTX") (fx* 8 v)) (limit))))))
+      (write-quantized! dir fp8 bf16 scale16 (cdr xs) (if new (cons v seen) seen)))))
+
+;; The quantized variants of all formats, given as triples of FP8, BF16 output and 16-bit scale.
+(def- write-formats! ((dir str) (formats (list any)) (seen (list i64))) -> (list i64) (!io !fs !ffi)
+  (if (null formats) seen
+    (let ((f (car formats)))
+      (write-formats! dir (cdr formats) (write-quantized! dir (nth 0 f) (nth 1 f) (nth 2 f) (shapes) seen)))))
+
+;; Entry point.
+(def main () -> i64 (!io !fs !fs-ro !ffi)
+  (let* ((av (cdr (sys-argv))) (dir (nth 0 av)))
+    (k/scope
+      (a/load-addresses!)
+      (write-arrays! dir (cddr av))
+      (if (not (equal (nth 1 av) "variants")) nil
+        (progn
+          (write-paged! dir 0 (shapes))
+          (write-paged! dir 1 (shapes))
+          (let ((n (len (write-formats! dir '((0 0 0) (0 0 1) (0 1 0) (0 1 1) (1 0 0) (1 0 1) (1 1 0) (1 1 1)) nil))))
+            (if (fx= n 36) nil (error (cat (str n) " of 36 quantized decode variants written")))))))
+    0))

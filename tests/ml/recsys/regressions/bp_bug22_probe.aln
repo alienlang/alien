@@ -1,0 +1,148 @@
+;;; Calls static functions of ext/ml/alien_ml_rt.c on sessions without a GPU: cuBLASLt requests that must fail while a CUDA
+;;; graph is captured, table-batched embedding calls with sizes that must be refused, and HSTU attention over 2,000 sequences
+;;; of which all but one are empty. bp_bug22_probe_run.aln builds it.
+;;;
+;;; No CUDA function is loaded into these sessions, so a request that is not refused in time crashes the probe. Device
+;;; addresses come both plain and with the ARM64 tag 0xb4 in their top byte.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import runtime_probe.hex :as h)
+(import w50_c :as rt)
+
+;; Buffers for the error code and the message of a call.
+(def- code-size () -> i64 64)
+(def- text-size () -> i64 256)
+(struct Diag (code int) (text int))
+
+;; Makes the buffers.
+(def- diag () -> Diag !ffi (make-diag (k/buf (code-size)) (k/buf (text-size))))
+
+;; Checks that a call returned want, got being its result, and left error code. "" stands for any.
+(def- check-refusal ((d Diag) (msg str) (want any) (code str) (got any)) -> bool !ffi
+  (k/chk! (cat msg ": returned " (str got)) (equal got want))
+  (or (equal code "") (k/chk! (cat msg ": error code") (equal (ffi-read-cstr (diag-code d) (code-size)) code))))
+
+;; (refused! d msg want code call): fills both buffers with a pattern, makes the call and checks how it was refused.
+(defmacro refused! (d msg want code call)
+  `(progn (k/fill-byte! (diag-code ,d) 90 (code-size)) (k/fill-byte! (diag-text ,d) 90 (text-size))
+          (check-refusal ,d ,msg ,want ,code ,call)))
+
+;; (fails! st d msg code call): the same for a request to session st, which must also mark its captured graph as failed.
+(defmacro fails! (st d msg code call)
+  `(progn (c/put! ,st "RtState.cgraphs[1].failed_capture" 0)
+          (refused! ,d ,msg -1 ,code ,call)
+          (k/chk! (cat ,msg ": capture marked as failed") (= (c/get ,st "RtState.cgraphs[1].failed_capture") 1))))
+
+;; ---- cuBLASLt during a capture ----
+
+;; A session that captures graph 1, with 16 floats in each of the slots 1 to 4: A, B, D and a bias.
+(def- capturing-session ((dev int) (lt int)) -> int !ffi
+  (let ((st (c/new "RtState" "is_cuda" 1 "cu.loaded" 1 "cu.is_capturing" 1 "cu.capturing_gid" 1 "cgraphs[1].in_use" 1
+                   "cublaslt" lt)))
+    (k/times (i 1 5)
+      (c/fill! (c/at st "RtState.slots" i) "RtSlot" "in_use" 1 "is_cuda" 1 "gen" 1 "dtype" (c/enum "DT_F32") "numel" 16
+               "dev_ptr" (+ dev (fx* 65536 i))))
+    st))
+
+;; The words of a 4x4x4 LT_GEMM request over slots a, b and d. bias is a slot, or 0 for none.
+(def- gemm ((id str) (epilogue str) (a i64) (b i64) (d i64) (tb str) (bias i64)) -> int !ffi
+  (let ((slot (lambda ((i i64)) -> str (if (fx= i 0) "0" (str (rt/rt_make_handle i 1))))))
+    (words (list "V1" id "LT_GEMM" epilogue (slot a) (slot b) (slot d) "4" "4" "4" "0" tb (slot bias) "0"))))
+;; A C array of the strings xs.
+(def- words ((xs (list str))) -> int !ffi (k/i64s (cstrs xs)))
+;; The strings xs as C strings.
+(def- cstrs ((xs (list str))) -> (list int) !ffi (if (null xs) nil (cons (k/cstr (car xs)) (cstrs (cdr xs)))))
+
+;; Makes entry i of the plan cache warm for a 4x4x4 float product.
+(def- warm! ((lt int) (i i64) (tb i64) (epilogue i64) (workspace i64)) -> int !ffi
+  (c/fill! (c/at lt "struct RtCublasLt.entries" i) "RtLtEntry" "used" (fx+ i 1) "key.m" 4 "key.n" 4 "key.k" 4 "key.tb" tb
+           "key.lda" 4 "key.ldb" 4 "key.ldc" 4 "key.dtype" (c/enum "DT_F32") "key.ep" epilogue "workspace_size" workspace))
+
+;; A refused request during a capture must mark the graph as failed: for a new shape, a missing transpose scratch, a missing
+;; workspace of the graph, and D over A. Device addresses start above dev.
+(def- check-capture ((dev int)) -> bool !ffi
+  (k/scope
+    (let* ((lt (c/new "struct RtCublasLt" "handle" (+ dev 4096))) (st (capturing-session dev lt)) (d (diag))
+           (verb (k/cstr "LT_GEMM")) (plain (gemm "1" "none" 1 2 3 "0" 0))
+           (lt-gemm (lambda ((toks int)) -> any
+                      (rt/rt_cublaslt_try_dispatch st verb toks 14 (diag-code d) (diag-text d) (text-size)))))
+      (fails! st d "cold shape" "ERR_CAPTURE" (lt-gemm plain))
+      (warm! lt 0 1 (c/enum "RT_LT_BGRADB") 0)
+      (fails! st d "cold transpose scratch" "ERR_CAPTURE" (lt-gemm (gemm "2" "bgradb" 1 2 3 "1" 4)))
+      (warm! lt 1 0 (c/enum "RT_LT_NONE") 4096)
+      (fails! st d "cold graph workspace" "ERR_CAPTURE" (lt-gemm plain))
+      (fails! st d "D over A" "ERR_INVALID_ARG"
+        (rt/rt_try_ext_dispatch st verb (gemm "4" "none" 1 2 1 "0" 0) 14 (k/zbuf 64) 64 0 0 (diag-code d) (diag-text d)
+                                (text-size))))))
+
+;; ---- Table-batched embedding guards ----
+
+;; A device tensor of n elements.
+(def- tensor ((dtype i64) (n int) (dev int)) -> int !ffi (c/new "RtSlot" "is_cuda" 1 "dtype" dtype "numel" n "dev_ptr" dev))
+
+;; No batch, and a batch times tables past 2^63, are refused before any launch, and so is a dimension too large for the grid.
+(def- check-embedding ((dev int)) -> bool !ffi
+  (k/scope
+    (let* ((st (c/new "RtState" "is_cuda" 1 "cu.loaded" 1)) (d (diag)) (f32 (c/enum "DT_F32")) (i64s (c/enum "DT_I64"))
+           (w (tensor f32 64 (+ dev 65536))) (acc (tensor f32 16 (+ dev 131072))) (dout (tensor f32 64 (+ dev 196608)))
+           (ro (tensor i64s 2 (+ dev 262144))) (idx (tensor i64s 4 (+ dev 327680))) (bo (tensor i64s 2 (+ dev 393216)))
+           (forward (lambda ((b int) (t int)) -> any
+                      (rt/rt_tbe_fast_fwd st w ro idx bo 0 b t 4 0 (+ dev 458752) (diag-code d) (diag-text d) (text-size))))
+           (mutated (k/zbuf 1))
+           (args (c/new "RtTbeFastBwdArgs" "w" w "acc" acc "dout" dout "ro" ro "idx" idx "bo" bo "B" (k/imax) "T" 2 "D" 4 "R" 16
+                        "lr" 0.01 "eps" 1.0e-8 "wd" 0.0 "inv_d" 0.25))
+           (huge (h/hex "400000000")) (many (h/hex "40000000"))
+           (adagrad (lambda ((w int) (acc int) (dout int) (idx int) (b int) (t int) (dim int)) -> any
+                      (rt/rt_cuda_op_tbe_bwd_adagrad st w acc dout ro idx bo 0 b t dim 0.01 1.0e-8 0.0 0 0 0 0 0 0 0
+                                                     (diag-code d) (diag-text d) (text-size)))))
+      (refused! d "forward with B=0" 0 "" (forward 0 1))
+      (refused! d "forward with B*T overflow" 0 "" (forward (k/imax) 2))
+      (refused! d "backward with B*T overflow" 0 ""
+        (rt/rt_tbe_fast_bwd st args 0 0 mutated (diag-code d) (diag-text d) (text-size)))
+      (k/chk! "refused backward leaves the weights" (fx= (ffi-read-u8 mutated 0) 0))
+      (refused! d "AdaGrad with a huge dimension" nil "ERR_INVALID_ARG"
+        (adagrad (tensor f32 (k/imax) (+ dev 65536)) (tensor f32 many (+ dev 131072)) (tensor f32 (k/imax) (+ dev 196608))
+                 (tensor i64s many (+ dev 327680)) 1 1 huge))
+      (refused! d "AdaGrad with B*T overflow" nil "ERR_RANGE" (adagrad w acc dout idx (k/imax) 2 4)))))
+
+;; ---- HSTU attention ----
+
+;; Attention over B sequences with two tokens in the last one, 64 heads of 8 values. Returns the first word of the output.
+(def- attend! ((st int) (msg str) (dtype i64) (values int)) -> int !ffi
+  (let* ((n 1024) (b 2000) (offsets (k/zbuf (fx* 8 (fx+ b 1)))) (out (k/dirty 8 90)) (d (diag))
+         (x (c/new "RtSlot" "in_use" 1 "dtype" dtype "numel" n "host_ptr" values))
+         (seqs (c/new "RtSlot" "in_use" 1 "dtype" (c/enum "DT_I64") "numel" (fx+ b 1) "host_ptr" offsets)))
+    (k/w! offsets b 2)
+    (k/chk! (cat msg " attention")
+      (rt/rt_op_hstu_attn_fwd st x x x seqs 0 b 2 64 8 2 0 1.0 1 1 out (diag-code d) (diag-text d) (text-size)))
+    (let ((slot (rt/rt_lookup_handle st (ffi-read-u64 out 0))))
+      (k/chk! (cat msg " output") (not (= slot 0)))
+      (k/chk! (cat msg " output type and size") (and (= (c/get slot "RtSlot.dtype") dtype) (= (c/get slot "RtSlot.numel") n)))
+      (c/get slot "RtSlot.host_ptr"))))
+
+;; Empty sequences give finite outputs, and the session gives back every host block at its end.
+(def- check-attention () -> bool !ffi
+  (k/scope
+    (let* ((st (c/new "RtState")) (floats (k/buf 4096)) (halves (k/buf 2048)))
+      (k/times (i 0 1024) (k/f32! floats i 0.25) (ffi-write-u16 halves (fx* 2 i) (h/hex "3e80")))
+      (k/chk! "finite F32 output" (k/finite? (ffi-read-f32 (attend! st "F32" (c/enum "DT_F32") floats) 0)))
+      (k/chk! "finite BF16 output"
+        (not (fx= (fxand (ffi-read-u16 (attend! st "BF16" (c/enum "DT_BF16") halves) 0) (h/hex "7f80")) (h/hex "7f80"))))
+      (rt/rt_pool_destroy (c/at st "RtState.pool"))
+      (rt/rt_hstu_scratch_free st)
+      (k/times (i 0 (c/enum "RT_MAX_SLOTS"))
+        (if (= (c/get (c/at st "RtState.slots" i) "RtSlot.in_use") 0) nil (rt/rt_free_slot_idx st i)))
+      (k/chk! "freed blocks are pooled" (and (> (c/get st "RtState.host_pool_len") 0) (> (c/get st "RtState.host_pool_bytes") 0)))
+      (rt/rt_host_pool_drain st)
+      (k/chk! "drained pool is empty" (and (= (c/get st "RtState.host_pool_len") 0) (= (c/get st "RtState.host_pool_bytes") 0))))))
+
+;; Every group in turn.
+(def main () -> i64 (!io !ffi)
+  (k/scope
+    (k/each (dev (list 0 (h/hex "b400000000000000")))
+      (check-capture dev)
+      (check-embedding dev))
+    (check-attention))
+  (print (cat "C_PROBE_OK checks=" (str (k/checks))))
+  0)
