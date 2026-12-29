@@ -35,7 +35,7 @@
 ;;;     O_CREAT or O_TRUNC, so a missing file stays missing and a present one keeps its inode and size.
 ;;;
 ;;; A PathGuardPolicy takes its four environment-like strings as arguments, so tests never mutate the
-;;; process environment. The daemon reads the real ones and passes them in. The daemon
+;;; process environment. The daemon should read the real ones and pass them in. The daemon
 ;;; should keep one policy for a session's whole life, once the session directory exists, because the
 ;;; policy opens that directory a single time and relative paths duplicate the held descriptor exactly
 ;;; as the C code duplicates st->dir_fd. Renaming or replacing the session path afterwards therefore
