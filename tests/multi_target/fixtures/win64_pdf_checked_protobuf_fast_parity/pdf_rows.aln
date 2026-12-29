@@ -1,0 +1,127 @@
+;;; Exercise PDF framing, slice boundaries, metadata and in-place encoding.
+(import pdf_checked :as pdf)
+(import str :as s)
+
+;; Copy raw input into the vector type consumed by the checked parser.
+(def- fill-bytes ((raw str) (i i64) (v !u8-vec)) -> u8-vec
+  (if (fx>= i (len raw)) v (fill-bytes raw (fx+ i 1) (u8-vec-set v i (byte raw i)))))
+
+;; Serialize the whole destination, including bytes outside the encoder's span.
+(def- buffer-hex ((v &u8-vec) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (u8-vec-len v)) (s/bytes-to-hex (strbuf-to-str out))
+    (buffer-hex v (fx+ i 1) (strbuf-push-byte! out (u8-vec-ref v i)))))
+
+;; Preserve metadata order and any caller-owned slots past the result record.
+(def- meta-text ((v &i64-vec) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (i64-vec-len v)) (strbuf-to-str out)
+    (meta-text v (fx+ i 1)
+      (strbuf-push-str! out (cat (if (fx= i 0) "" ",") (str (i64-vec-ref v i)))))))
+
+;; Print one uniquely labeled oracle row.
+(def- row ((name str) (value str)) -> any !io (print (cat name "=" value)))
+
+;; Print a flag as one digit.
+(def- flag ((v bool)) -> str (if v "1" "0"))
+
+;; Test the status accessor on a record whose first slot differs from its spare slots.
+(def- meta-status ((n i64)) -> any !io
+  (let (((v !i64-vec) (i64-vec-set (i64-vec-make n 73) 0 157)))
+    (row (cat "meta-status-" (str n)) (str (pdf/pdf-meta-rc v)))))
+
+;; Probe both endpoints of the policy flag mask.
+(def- flags ((xs (list i64))) -> any !io
+  (if (null xs) nil
+    (let ((x (car xs)))
+      (row (cat "flags-" (str x)) (flag (pdf/pdf-flags-valid? x)))
+      (flags (cdr xs)))))
+
+;; Check framing at a nonzero caller offset, with guard bytes outside the slice.
+(def- header ((name str) (body str) (trim i64)) -> any !io
+  (let* ((prefix "pre:")
+         (raw (cat prefix body "!?"))
+         (v (fill-bytes raw 0 (u8-vec-make (len raw) 0))))
+    (row name (flag (pdf/pdf-has-header? v (len prefix) (fx- (len (cat prefix body)) trim))))))
+
+;; Assemble a one-object classic PDF with xref offsets relative to its input slice.
+(def- document ((preamble str) (trailer str) (root-gen i64) (xref-adjust i64) (tail str)) -> str
+  (let* ((hdr (cat preamble "%PDF-1.7\n"))
+         (body (cat hdr "1 3 obj\n<< /Type /Catalog >>\nendobj\n")))
+    (cat body "xref\n0 2\n0000000000 65535 f\r\n"
+         (s/pad-left (str (len hdr)) 10 "0") " 00003 n\r\n"
+         "trailer\n<< /Size 2 /Root 1 " (str root-gen) " R" trailer " >>\n"
+         "startxref\n" (str (fx+ (len body) xref-adjust)) tail)))
+
+;; Seed metadata before the call so the transcript detects stale slots on refusal.
+(def- validate ((name str) (body str) (flags i64) (objects i64) (sections i64)
+                (max-bytes i64) (slots i64)) -> any !io
+  (let* ((prefix "outside:")
+         (raw (cat prefix body "!?"))
+         (v (fill-bytes raw 0 (u8-vec-make (len raw) 0)))
+         ((out !i64-vec) (pdf/pdf-validate-into v (len prefix) (len (cat prefix body))
+                            flags objects sections max-bytes (i64-vec-make slots 73))))
+    (row name (cat (str (pdf/pdf-meta-rc out)) ":" (meta-text out 0 (strbuf-new 64))))))
+
+;; Compare adjacent available spans and nearby policy/structure refusals.
+(def- documents () -> any !io
+  (let* ((ending "\n%%EOF\n")
+         (doc (document "" "" 3 0 ending))
+         (n (len doc))
+         (head "%PDF-1.7\n")
+         (short (cat head (s/repeat "p" (fx- 64 (len head)))))
+         (preamble "mail:")
+         (framed (document preamble "" 3 0 ending)))
+    (validate "span-63" (sub short 0 (fx- (len short) 1)) 2 7 3 n 12)
+    (validate "span-64" short 2 7 3 n 12)
+    (validate "span-65" (cat short "p") 2 7 3 n 12)
+    (validate "byte-cap-below" doc 2 7 3 (fx- n 1) 12)
+    (validate "byte-cap-exact" doc 2 7 3 n 12)
+    (validate "byte-cap-above" doc 2 7 3 (fx+ n 1) 12)
+    (validate "meta-short" doc 2 7 3 n 9)
+    (validate "meta-exact" doc 2 7 3 n 10)
+    (validate "meta-spare" doc 2 7 3 n 11)
+    (validate "objects-exact" doc 2 2 3 n 12)
+    (validate "objects-below" doc 2 1 3 n 12)
+    (validate "preamble-permitted" framed 3 7 3 (len framed) 12)
+    (validate "preamble-refused" framed 2 7 3 (len framed) 12)
+    (validate "trailing-permitted" (cat doc " \t") 3 7 3 (len (cat doc " \t")) 12)
+    (validate "trailing-refused" (cat doc " \t") 2 7 3 (len (cat doc " \t")) 12)
+    (validate "eof-missing" (document "" "" 3 0 "\n%%EO?\n") 2 7 3 n 12)
+    (validate "xref-shifted" (document "" "" 3 1 ending) 2 7 3 n 12)
+    (validate "root-generation" (document "" "" 4 0 ending) 2 7 3 n 12)
+    (validate "size-duplicate" (document "" " /Size 2" 3 0 ending) 2 7 3 (fx+ n 40) 12)
+    (validate "encrypt-detected" (document "" " /Encrypt 5 0 R" 3 0 ending) 2 7 3 (fx+ n 40) 12)
+    (validate "encrypt-permitted" (document "" " /Encrypt 5 0 R" 3 0 ending) 0 7 3 (fx+ n 40) 12)))
+
+;; Seed each byte with a position-dependent value to expose boundary writes.
+(def- seed ((i i64) (v !u8-vec)) -> !u8-vec
+  (if (fx>= i (u8-vec-len v)) v
+    (seed (fx+ i 1) (u8-vec-set v i (fx+ 144 (mod i 97))))))
+
+;; Call the real writer and expose the complete buffer on success or refusal.
+(def- encode ((name str) (n i64) (off i64)) -> any !io
+  (let* (((out !u8-vec) (pdf/pdf-encode-minimal-into (seed 0 (u8-vec-make n 0)) off))
+         (size (u8-vec-len out)))
+    (row name (cat (str (pdf/pdf-encode-minimal-check size off)) ":" (buffer-hex out 0 (strbuf-new size))))))
+
+;; Run the PDF fixture in the same order on each target.
+(def xa-cli-main () -> i64 !io
+  (progn
+  (flags (list -2 -1 0 1 30 31 32 33))
+  (meta-status 9) (meta-status 10) (meta-status 11)
+  (header "header-09" "%PDF-1./\n" 0)
+  (header "header-10" "%PDF-1.0\n" 0)
+  (header "header-17" "%PDF-1.7\n" 0)
+  (header "header-18" "%PDF-1.8\n" 0)
+  (header "header-20-cr" "%PDF-2.0\r" 0)
+  (header "header-21" "%PDF-2.1\n" 0)
+  (header "header-cut" "%PDF-1.4\n" 1)
+  (header "header-no-eol" "%PDF-1.4!" 0)
+  (documents)
+  (let* ((size (pdf/pdf-encode-minimal-size)) (off 5) (end (fx+ size off)))
+    (row "encoded-size" (str size))
+    (row "space-exact" (str (pdf/pdf-encode-minimal-check end off)))
+    (encode "encode-spare" (fx+ end 3) off)
+    (encode "encode-negative-offset" (fx+ end 3) -1)
+    (encode "encode-short" (fx- end 1) off))
+  (print "complete")
+  0))

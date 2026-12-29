@@ -1,0 +1,132 @@
+;;; Exercise dense indexes, IEEE scalars, packed varints and schema-guided tapes.
+(import data.protobuf_fast :as pb)
+(import str :as s)
+
+;; Print one uniquely labeled oracle row.
+(def- row ((name str) (value str)) -> any !io (print (cat name "=" value)))
+
+;; Build dense odd field numbers so field 256 reaches the absolute cutoff.
+(def- odd-fields ((i i64) (out (list i64))) -> (list i64)
+  (if (fx< i 1) out (odd-fields (fx- i 2) (cons i out))))
+
+;; Report the full sparse index contents for the relative gate and its neighbors.
+(def- density-relative ((last i64)) -> any !io
+  (let* ((fields (map 3 701 7 208 last 399))
+         (v (pb/dense-fields fields (list 3 7 last))))
+    (row (cat "density-relative-" (str last)) (str v))))
+
+;; Report the size, last slot and its predecessor at the absolute gate.
+(def- density-absolute ((last i64)) -> any !io
+  (let* ((fields (map 127 813 253 529 last 397))
+         (v (pb/dense-fields fields (append (odd-fields 253 nil) (list last))))
+         (n (len v)))
+    (row (cat "density-absolute-" (str last))
+      (if (fx< n 2) (cat (str n) ":short")
+        (cat (str n) ":" (str (at v (fx- n 1))) ":" (str (at v (fx- n 2))))))))
+
+;; Expose index-versus-map dispatch using distinguishable values in each source.
+(def- lookup ((n i64)) -> any !io
+  (row (cat "lookup-" (str n))
+    (str (pb/dense-get (map -1 714 0 522 1 732 2 818 3 269 4 609) (vec 801 nil 902) n))))
+
+;; Probe packed metadata with one argument changed per row.
+(def- field ((name str) (packed bool) (oneof i64) (sub i64)) -> any !io
+  (row name (str (pb/pack-field-meta 13 2 0 packed oneof sub))))
+
+;; Print both the canonical IEEE limbs and the formatter's result.
+(def- ieee ((name str) (hi i64) (lo i64)) -> any !io
+  (bind ((out-hi i64) (out-lo i64)) (pb/f64-limbs (pb/limbs-f64 hi lo))
+    (row name (cat (str out-hi) ":" (str out-lo) ":" (pb/double-text-limbs hi lo)))))
+
+;; Print the complete decoded vector, including zero-valued elements.
+(def- pack-text ((v i64-vec) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (i64-vec-len v)) (strbuf-to-str out)
+    (pack-text v (fx+ i 1)
+      (strbuf-push-str! out (cat (if (fx= i 0) "" ",") (str (i64-vec-ref v i)))))))
+
+;; Use a nonzero slice offset with framing bytes outside the decoder's input.
+(def- pack ((name str) (hex str) (delta i64)) -> any !io
+  (let* ((payload (or (s/hex-to-bytes hex) (error "bad packed fixture")))
+         (prefix "abc")
+         (v (pb/pb-pack-u32-vec (cat prefix payload "!z") (len prefix) (fx+ (len payload) delta))))
+    (row name (pack-text v 0 (strbuf-new 64)))))
+
+;; Inspect each returned element while keeping the large transcript row short.
+(def- count-other ((v i64-vec) (i i64) (n i64) (other i64)) -> i64
+  (if (fx>= i n) other
+    (count-other v (fx+ i 1) n (fx+ other (if (fx= (i64-vec-ref v i) 73) 0 1)))))
+
+;; Test the element budget with dynamically generated, nonzero one-byte varints.
+(def- pack-count ((n i64)) -> any !io
+  (let* ((prefix "pre:")
+         (body (s/repeat "I" n))
+         (raw (cat prefix body "!?"))
+         (v (pb/pb-pack-u32-vec raw (len prefix) (len body)))
+         (count (i64-vec-len v)))
+    (row (cat "count-" (str n)) (cat (str count) ":" (str (count-other v 0 count 0))))))
+
+;; Build fast dispatch for two uint32 fields and a nested message field.
+(def- plan () -> pb/PbFastPlan
+  (let* ((u32 (pb/pack-field-meta 13 0 0 nil -1 -1))
+         ((inner !i64-vec) (i64-vec-set (i64-vec-make 2 0) 1 u32))
+         ((outer !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 5 0) 1 u32)
+                              2 (pb/pack-field-meta 11 0 2 nil -1 0)) 4 u32)))
+    (pb/make-pbfastplan (map "Inner" 0 "Outer" 1) (vec inner outer))))
+
+;; Serialize the tape into a buffer with existing bytes and print its entire contents.
+(def- emit ((tp pb/PbTape)) -> str
+  (let (((sb !strbuf) (strbuf-push-str! (strbuf-new 64) "^!")))
+    (s/bytes-to-hex
+      (strbuf-to-str (pb/pb-tape-emit (pb/pbtape-src tp) (pb/pbtape-tv tp)
+                       (pb/pbtape-tstart tp) (pb/pbtape-tlen tp) sb)))))
+
+;; Observe top-level field presence around the submessage.
+(def- present ((tp pb/PbTape) (num i64)) -> str
+  (if (fx>= (pb/pb-tape-find-field (pb/pbtape-tv tp) (pb/pbtape-tstart tp) (pb/pbtape-tlen tp) num) 0)
+    "1" "0"))
+
+;; Exercise the public tape decoder and emit the exact bytes when it returns a tape.
+(def- tape ((name str) (plan pb/PbFastPlan) (type-name str) (hex str) (depth i64) (budget i64)) -> any !io
+  (bind ((tp (? pb/PbTape)) (rc i64))
+    (pb/pb-tape-decode plan type-name (or (s/hex-to-bytes hex) (error "bad tape fixture")) depth budget)
+    (row name (cat (str rc) ":" (if (null tp) "absent"
+                                  (cat (present tp 1) (present tp 2) (present tp 3) (present tp 4)
+                                       ":" (emit tp)))))))
+
+;; Run the Protobuf fixture in the same order on each target.
+(def xa-cli-main () -> i64 !io
+  (progn
+  (density-relative 11) (density-relative 12) (density-relative 13)
+  (density-absolute 255) (density-absolute 256) (density-absolute 257)
+  (lookup -1) (lookup 0) (lookup 1) (lookup 2) (lookup 3) (lookup 4)
+  (field "field-plain" nil -1 21)
+  (field "field-packed" t -1 21)
+  (field "field-oneof" nil 0 21)
+  (field "field-oneof-next" nil 1 21)
+  (field "field-last-sub" nil -1 65534)
+  (field "field-sub-sentinel" nil -1 65535)
+  (field "field-sub-over" nil -1 65536)
+  (field "field-sub-missing" nil -1 -1)
+  (ieee "ieee-negative-zero" 2147483648 0)
+  (ieee "ieee-finite" 1074397184 0)
+  (ieee "ieee-negative-inf" 4293918720 0)
+  (ieee "ieee-positive-inf" 2146435072 0)
+  (ieee "ieee-nan-payload" 2146959360 57)
+  (pack "varint-widths" "007f8001ff7f808001ffffff7f8080808001ffffffff0f" 0)
+  (pack "varint-max-u32" "49ffffffff0f" 0)
+  (pack "varint-over-u32" "498080808010" 0)
+  (pack "varint-canonical" "4901" 0)
+  (pack "varint-noncanonical" "498100" 0)
+  (pack "varint-truncation-neighbor" "498001" 0)
+  (pack "varint-truncated" "498001" -1)
+  (pack-count 499999) (pack-count 500000) (pack-count 500001)
+  (let ((p (plan)) (wire "0896011202083520ac02"))
+    (tape "tape-nested" p "Outer" wire 4 9)
+    (tape "tape-missing-schema" p "Missing" wire 4 9)
+    (tape "tape-budget-exact" p "Outer" wire 4 4)
+    (tape "tape-budget-below" p "Outer" wire 4 3)
+    (tape "tape-scalar" p "Outer" "08960120ac02" 4 9)
+    (tape "tape-reordered" p "Outer" "20ac02089601" 4 9)
+    (tape "tape-empty" p "Outer" "" 4 9))
+  (print "complete")
+  0))
