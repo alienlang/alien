@@ -136,13 +136,9 @@
       (and (fixnump min-count) (fixnump cap) (fx>= n 2) (fx>= n min-count) (fx<= n cap)
            (finite-p (f64-vec-ref x 0)) (increasing x 1 n))))
 
-  ;; 2^e for |e| <= 1000 by binary powering; every partial product is an exactly representable power of two.
+  ;; For |e| <= 1000, 2^e is normal: encode its biased exponent with zero sign and fraction.
   (def- pow2 ((e i64)) -> f64
-    (pow2-loop (if (fx< e 0) (fx- 0 e) e) (if (fx< e 0) 0.5 2.0) 1.0))
-
-  ;; Multiplies acc by b^n, squaring b once per exponent bit.
-  (def- pow2-loop ((n i64) (b f64) (acc f64)) -> f64
-    (if (fx= n 0) acc (pow2-loop (fxshr n 1) (f64* b b) (if (fx= (fxand n 1) 1) (f64* acc b) acc))))
+    (bits->f64 (u64-shl (fx+ e 1023) 52)))
 
   ;; Exact v * 2^e whenever the result is a normal number, applied in steps of at most 2^1000 toward the result so
   ;; that no intermediate leaves the range between the operand and the result.
@@ -171,9 +167,11 @@
       (let* ((w (f64-vec-ref v i)) (u (if (f64< w 0.0) (f64- 0.0 w) w)))
         (if (or (f64< u 1.0e308) (f64= (f64- u u) 0.0)) (peak v (fx+ i 1) n (if (f64> u best) u best)) u))))
 
-  ;; Lanes of v times 2^-e, reusing v itself when e is zero.
+  ;; Lanes of v times 2^-e. Prefer a single bulk multiply when no intermediate rounding step is needed.
   (def- scaled ((v f64-vec) (e i64)) -> f64-vec
-    (if (fx= e 0) v (scale-into v (fx- 0 e) (f64-vec-make (f64-vec-len v) 0.0) 0)))
+    (cond ((fx= e 0) v)
+          ((and (fx>= e -1000) (fx<= e 1000)) (f64-vec-scale v (pow2 (fx- 0 e))))
+          (t (scale-into v (fx- 0 e) (f64-vec-make (f64-vec-len v) 0.0) 0))))
 
   ;; Writes lanes [i, len) of v times 2^e into out.
   (def- scale-into ((v &f64-vec) (e i64) (out !f64-vec) (i i64)) -> !f64-vec
@@ -815,10 +813,11 @@
   ;; Evaluates a validated record on a batch, scaling coordinates into and results out of a nonzero frame.
   (def- (frame-batch a) ((sp a) (xs f64-vec) (order i64)) -> f64-vec
     (let* ((x (slot sp 1)) (mode (slot sp 3)) (ex (fx+ (slot sp 6) 0)) (ey (fx+ (slot sp 7) 0)) (n (f64-vec-len xs))
-           (out (eval-batch x (slot sp 2) (slot sp 5) mode (frame-queries x mode ex xs (f64-vec-make n 0.0) 0)
-                  (f64-vec-make n 0.0) order nil))
-           (e (out-exp ex ey order)))
-      (if (fx= e 0) out (scale-into out e (f64-vec-make n 0.0) 0))))
+           (q (if (and (eq mode 'error) (not (fx= ex 0)))
+                (frame-queries x mode ex xs (f64-vec-make n 0.0) 0)
+                (scaled xs ex)))
+           (out (eval-batch x (slot sp 2) (slot sp 5) mode q (f64-vec-make n 0.0) order nil)))
+      (scaled out (fx- 0 (out-exp ex ey order)))))
 
   ;; Retains the historical NaN sentinel; new callers should use interp-spline-at.
   (def (spline-deriv a) ((sp a) (v f64) (order int)) -> f64
