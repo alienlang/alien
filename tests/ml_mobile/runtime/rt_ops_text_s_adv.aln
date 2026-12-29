@@ -1,0 +1,568 @@
+;;; Direct boundary checks of the compiled leaf ext/ml_mobile/text/ampk_ops_text_s.als. test_runtime.aln links this program
+;;; with that object alone, so no C code, worker pool or tier kernel takes part. The program fills hand-made records and
+;;; walks ampk_tx_init, ampk_tx_next, ampk_tx_start and ampk_tx_work itself.
+;;; Every record and row ends at a page without access, and another such page lies before it. The words before a row hold
+;;; a fill value that must survive. Results are compared with fixed words, exact arithmetic or the pure references.
+
+(import ml_mobile.ref_numerics :as rn)
+(import ml_mobile.ref_speech :as rs)
+
+(extern-c c-page "getpagesize" () -> i32)
+(extern-c c-uname "uname" ((u c-ptr)) -> i32)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+
+(extern-c x-init "ampk_tx_init"
+  ((c c-ptr) (cn i64) (m c-ptr) (mn i64) (rec c-ptr) (pos i64) (n i64) (last i64)) -> i64)
+(extern-c x-next "ampk_tx_next" ((c c-ptr) (cn i64)) -> i64)
+(extern-c x-start "ampk_tx_start" ((j c-ptr) (jn i64) (tid i64) (begin i64) (end i64)) -> i64)
+(extern-c x-work "ampk_tx_work" ((c c-ptr) (cn i64) (j c-ptr) (jn i64) (y c-ptr)) -> i64)
+(extern-c x-expdiff-row "ampk_expdiff_row_f32" ((sc c-ptr) (m f32) (n i64)) -> i64)
+
+;; Report one failed check by name. All later checks still run.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] ops-text adversarial: " name)) 1)))
+
+;; ---- Guarded memory ----
+
+;; Bytes of the LP64 records Tx and Job, of the temporaries at the end of Job, and of Model, which ends with the STEP program.
+(def- tx-bytes () -> i64 816)
+(def- job-bytes () -> i64 2544)
+(def- tmp-bytes () -> i64 2208)
+(def- model-bytes () -> i64 2448)
+
+;; The fill of all memory before a case writes it, as a byte and as a word.
+(def- fill-byte () -> i64 165)
+(def- fill-word () -> i64 2779096485)
+
+;; The end of each guarded region. x, y and z hold rows, w weights, s scratch and k KV rows. The last seven hold one
+;; record each.
+(struct Mem (size i64) (x int) (y int) (z int) (w int) (s int) (k int)
+  (model int) (plan int) (sizes int) (tensors int) (meta int) (rec int) (tx int) (job int))
+
+;; MAP_PRIVATE | MAP_ANON of this host. MAP_ANON is 0x1000 on Darwin and 0x20 on Linux.
+(def- map-flags () -> i64 !ffi
+  (let* ((u (c-calloc 1 2048)) (darwin (and (not (= u 0)) (= (c-uname u) 0) (equal (ffi-read-str u 6) "Darwin"))))
+    (c-free u)
+    (if darwin 4098 34)))
+
+;; The end of size bytes, a multiple of the page size, between two pages without access. 0 when the host refuses.
+(def- guarded ((page i64) (size i64) (flags i64)) -> int !ffi
+  (let ((p (c-mmap 0 (fx+ size (fx* 2 page)) 3 flags -1 0)))
+    (if (or (= p 0) (= p -1) (= p 18446744073709551615)) 0
+      (let ((end (ffi-ptr-add p (fx+ page size))))
+        (if (and (= (c-mprotect p page 0) 0) (= (c-mprotect end page 0) 0)) end 0)))))
+
+;; All regions, with at least 16 KiB each.
+(def- map-regions () -> Mem !ffi
+  (let* ((page (c-page)) (size (if (fx< page 16384) 16384 page)) (flags (map-flags))
+         (g (lambda () -> int (guarded page size flags))))
+    (make-Mem size (g) (g) (g) (g) (g) (g) (g) (g) (g) (g) (g) (g) (g) (g))))
+
+;; The end of each region.
+(def- ends ((m Mem)) -> (list int)
+  (list (Mem-x m) (Mem-y m) (Mem-z m) (Mem-w m) (Mem-s m) (Mem-k m) (Mem-model m) (Mem-plan m) (Mem-sizes m)
+        (Mem-tensors m) (Mem-meta m) (Mem-rec m) (Mem-tx m) (Mem-job m)))
+
+;; Whether the host gave every region.
+(def- mapped-p ((es (list int))) -> bool (or (null es) (and (not (= (car es) 0)) (mapped-p (cdr es)))))
+
+;; Fill every region.
+(def- refill ((es (list int)) (size i64)) -> i64 !ffi
+  (if (null es) 0
+    (progn (ffi-memset (ffi-ptr-add (car es) (fx- 0 size)) (fill-byte) size) (refill (cdr es) size))))
+
+;; The start of n bytes that end where a region ends.
+(def- before ((end int) (n i64)) -> int !ffi (ffi-ptr-add end (fx- 0 n)))
+
+;; The start of n zero bytes that end where a region ends.
+(def- zeroed ((end int) (n i64)) -> int !ffi
+  (let ((p (before end n))) (ffi-memset p 0 n) p))
+
+;; Write words from byte 0 of p on.
+(def- put-row ((p int) (us (list i64))) -> i64 !ffi
+  (if (null us) 0 (progn (ffi-write-i32 p 0 (car us)) (put-row (ffi-ptr-add p 4) (cdr us)))))
+
+;; Write (offset . word) fields of a record.
+(def- put-words ((p int) (fs (list (pair i64 i64)))) -> i64 !ffi
+  (if (null fs) 0 (progn (ffi-write-i32 p (car (car fs)) (cdr (car fs))) (put-words p (cdr fs)))))
+
+;; Write (offset . address) fields of a record.
+(def- put-ptrs ((p int) (fs (list (pair i64 int)))) -> i64 !ffi
+  (if (null fs) 0 (progn (ffi-write-ptr p (car (car fs)) (cdr (car fs))) (put-ptrs p (cdr fs)))))
+
+;; Place words so that they end where a region ends, and return their start.
+(def- place ((end int) (us (list i64))) -> int !ffi
+  (let ((p (before end (fx* 4 (len us))))) (put-row p us) p))
+
+;; One encoding for every NaN, whose sign and payload arithmetic leaves open.
+(def- canon ((u i64)) -> i64 (if (fx> (fxand u 2147483647) 2139095040) 2143289344 u))
+
+;; Whether the words from p on are us, with every NaN the same.
+(def- words-are ((p int) (us (list i64))) -> bool !ffi
+  (or (null us) (and (fx= (canon (ffi-read-u32 p 0)) (canon (car us))) (words-are (ffi-ptr-add p 4) (cdr us)))))
+
+;; Whether the row that ends at end is us and the 16 bytes before it still hold the fill.
+(def- row-is ((end int) (us (list i64))) -> bool !ffi
+  (let ((p (before end (fx* 4 (len us)))))
+    (and (words-are p us) (words-are (ffi-ptr-add p -16) (copies 4 (fill-word))))))
+
+;; n copies of u.
+(def- copies ((n i64) (u i64)) -> (list i64) (if (fx<= n 0) nil (cons u (copies (fx- n 1) u))))
+
+;; Row us with u in lane i.
+(def- with-lane ((us (list i64)) (i i64) (u i64)) -> (list i64)
+  (cond ((null us) nil) ((fx= i 0) (cons u (cdr us))) (t (cons (car us) (with-lane (cdr us) (fx- i 1) u)))))
+
+;; The binary32 words of numbers that binary32 holds exactly.
+(def- bits ((xs (list f64))) -> (list i64) (if (null xs) nil (cons (f64->f32-bits (car xs)) (bits (cdr xs)))))
+
+;; Combine two rows of the same length lane by lane.
+(def- zip ((f (fn (i64 i64) i64 !pure)) (as (list i64)) (bs (list i64))) -> (list i64)
+  (if (null as) nil (cons (funcall f (car as) (car bs)) (zip f (cdr as) (cdr bs)))))
+
+;; Apply f to each word of a row.
+(def- map-words ((f (fn (i64) i64 !pure)) (us (list i64))) -> (list i64)
+  (if (null us) nil (cons (funcall f (car us)) (map-words f (cdr us)))))
+
+;; Binary32 product and sum on words.
+(def- mul-word ((a i64) (b i64)) -> i64 (f64->f32-bits (rn/r32-mul (f32-bits->f64 a) (f32-bits->f64 b))))
+(def- add-word ((a i64) (b i64)) -> i64 (f64->f32-bits (rn/r32-add (f32-bits->f64 a) (f32-bits->f64 b))))
+
+;; ---- Hand-made models ----
+
+;; A model for one thread and no tier. Buffer 0 of its Region 2 and its weights both start at address 0, so the offset of
+;; a view or tensor is an address and every operand can lie in a region of its own.
+(def- fresh ((m Mem)) -> i64 !ffi
+  (refill (ends m) (Mem-size m))
+  (let* ((model (zeroed (Mem-model m) (model-bytes))) (plan (zeroed (Mem-plan m) 432)) (sizes (zeroed (Mem-sizes m) 56))
+         (tensors (zeroed (Mem-tensors m) 80)) (meta (zeroed (Mem-meta m) 92)))
+    (put-words model (list (cons 12 1)))
+    (put-ptrs model (list (cons 672 meta) (cons 2120 tensors) (cons 2128 plan) (cons 2136 sizes) (cons 2160 (before (Mem-s m) 0))))
+    (zeroed (Mem-rec m) 64)
+    0))
+
+;; The start of each fixed-size record.
+(def- model-of ((m Mem)) -> int !ffi (before (Mem-model m) (model-bytes)))
+(def- plan-of ((m Mem)) -> int !ffi (before (Mem-plan m) 432))
+(def- rec-of ((m Mem)) -> int !ffi (before (Mem-rec m) 64))
+(def- tx-of ((m Mem)) -> int !ffi (before (Mem-tx m) (tx-bytes)))
+(def- job-of ((m Mem)) -> int !ffi (before (Mem-job m) (job-bytes)))
+(def- meta-of ((m Mem)) -> int !ffi (before (Mem-meta m) 92))
+
+;; Buffer view i at offset at, with one row of the given stride and width for each row of a step.
+(def- put-view ((m Mem) (i i64) (at int) (stride i64) (width i64)) -> i64 !ffi
+  (let ((v (ffi-ptr-add (plan-of m) (fx+ 16 (fx* 32 i)))))
+    (put-words v (list (cons 0 0) (cons 4 1) (cons 16 stride) (cons 20 width) (cons 24 0)))
+    (ffi-write-ptr v 8 at)
+    0))
+
+;; View i of tensor 0 with the given number of rows.
+(def- put-weights ((m Mem) (i i64) (rows i64)) -> i64 !ffi
+  (put-words (ffi-ptr-add (plan-of m) (fx+ 16 (fx* 32 i))) (list (cons 0 2147483648) (cons 24 rows))))
+
+;; Tensor 0: its type and layout, row length and address.
+(def- put-tensor ((m Mem) (dt i64) (layout i64) (d0 i64) (at int)) -> i64 !ffi
+  (let ((p (before (Mem-tensors m) 80)))
+    (put-words p (list (cons 20 (fx+ dt (fx* 65536 layout))) (cons 32 d0)))
+    (ffi-write-ptr p 48 at)
+    0))
+
+;; The single operation record: code, flags, views and integers.
+(def- put-rec ((m Mem) (op i64) (fl i64) (vs (list i64)) (is (list i64))) -> i64 !ffi
+  (let ((r (zeroed (Mem-rec m) 64)))
+    (put-words r (list (cons 0 op) (cons 4 fl)))
+    (put-row (ffi-ptr-add r 12) vs)
+    (put-row (ffi-ptr-add r 36) is)))
+
+;; STEP operation i after five views: code and views.
+(def- put-step ((m Mem) (i i64) (op i64) (vs (list i64))) -> i64 !ffi
+  (let ((p (plan-of m)))
+    (ffi-write-i32 p 8 5)
+    (put-words (ffi-ptr-add p (fx+ 176 (fx* 64 i))) (list (cons 0 op)))
+    (put-row (ffi-ptr-add p (fx+ 184 (fx* 64 i))) vs)))
+
+;; Start the record, or the STEP program when rec is false.
+(def- begin ((m Mem) (rec bool) (pos i64) (n i64) (last i64)) -> i64 !ffi
+  (x-init (tx-of m) (tx-bytes) (model-of m) (model-bytes) (if rec (rec-of m) 0) pos n last))
+
+;; The next status of a started program: 16 when workers must run it.
+(def- next ((m Mem)) -> i64 !ffi (x-next (tx-of m) (tx-bytes)))
+
+;; The item count and the scheduling mode of the operation that ampk_tx_next has planned.
+(def- total ((m Mem)) -> i64 !ffi (ffi-read-u32 (tx-of m) 0))
+(def- mode ((m Mem)) -> i64 !ffi (ffi-read-u32 (tx-of m) 8))
+
+;; Run every planned operation on this thread. Returns 0, an error, or the number of a tier kernel, which no case needs.
+(def- finish ((m Mem)) -> i64 !ffi
+  (let ((rc (next m)))
+    (if (not (fx= rc 16)) rc
+      (let* ((j (job-of m)) (st (x-start j (job-bytes) 0 0 (total m)))
+             (done (if (fx= st 0)
+                     (x-work (tx-of m) (tx-bytes) j (job-bytes) (ffi-ptr-add j (fx- (job-bytes) (tmp-bytes)))) st)))
+        (if (fx= done 0) (finish m) done)))))
+
+;; Run the single record for n rows from pos on.
+(def- run-rec ((m Mem) (pos i64) (n i64)) -> i64 !ffi
+  (let ((rc (begin m t pos n 1))) (if (fx= rc 0) (finish m) rc)))
+
+;; ---- Exponential rows ----
+
+;; exp(x - top) of a row that ends at the guard page, against the reference.
+(def- exp-row-ok ((m Mem) (us (list i64)) (top f64)) -> bool !ffi
+  (refill (list (Mem-x m)) (Mem-size m))
+  (let ((p (place (Mem-x m) us)))
+    (and (= (x-expdiff-row p top (len us)) 0)
+         (row-is (Mem-x m) (map-words (lambda ((u i64)) -> i64 (f64->f32-bits (rs/expdiff32 (f32-bits->f64 u) top))) us)))))
+
+;; An ordinary row of n scores from -4 on.
+(def- scores ((i i64) (n i64)) -> (list i64)
+  (if (fx= i n) nil (cons (f64->f32-bits (f64- (f64/ (f64 i) 8.0) 4.0)) (scores (fx+ i 1) n))))
+
+;; The first, the middle and the last lane of a row hold u in turn.
+(def- exp-lanes-ok ((m Mem) (n i64) (u i64)) -> bool !ffi
+  (let ((us (scores 0 n)))
+    (and (exp-row-ok m (with-lane us 0 u) 0.0) (exp-row-ok m (with-lane us (fx/ n 2) u) 0.0)
+         (exp-row-ok m (with-lane us (fx- n 1) u) 0.0) (exp-row-ok m (with-lane us (fx- n 1) u) 1.5))))
+
+;; The same for rows of each length of a list.
+(def- exp-lengths-ok ((m Mem) (ns (list i64)) (u i64)) -> bool !ffi
+  (or (null ns) (and (exp-lanes-ok m (car ns) u) (exp-lengths-ok m (cdr ns) u))))
+
+(def- exp-extremes ((m Mem) (cases (list (pair str i64)))) -> i64 (!io !ffi)
+  (if (null cases) 0
+    (fx+ (check (cat "expdiff row with a difference of " (car (car cases)))
+                (exp-lengths-ok m (list 1 3 4 5 8 63 64 65 68 129) (cdr (car cases))))
+         (exp-extremes m (cdr cases)))))
+
+;; A row of eight equal scores at the high cutoff: a finite word below it, and infinity from it on.
+(def- exp-high-ok ((m Mem) (u i64) (y i64)) -> bool !ffi
+  (refill (list (Mem-x m)) (Mem-size m))
+  (let ((p (place (Mem-x m) (copies 8 u))))
+    (and (= (x-expdiff-row p 0.0 8) 0) (row-is (Mem-x m) (copies 8 y)))))
+
+(def- exp-checks ((m Mem)) -> i64 (!io !ffi)
+  ;; One such lane sends its tile of 64 to the slower path, and the other tiles stay on the vector path.
+  (+ (exp-extremes m
+       (list (cons "-103" 3268280320) (cons "-103.5" 3268345856) (cons "-150" 3273015296) (cons "-200" 3276275712)
+             (cons "-1000" 3296329728) (cons "44" 1110441984) (cons "44.5" 1110573056) (cons "60" 1114636288)
+             (cons "100" 1120403456) (cons "infinity" 2139095040) (cons "-infinity" 4286578688) (cons "NaN" 2143289345)))
+     (check "expdiff row high cutoff" (and (exp-high-ok m 1118925335 2139094916) (exp-high-ok m 1118925336 2139095040)))
+     (check "empty expdiff row" (= (x-expdiff-row (Mem-x m) 0.0 0) 0))))
+
+;; ---- Activations ----
+
+;; One row of n lanes through GELU (11) of a variant or SwiGLU (10), whose input row holds n gates and then n factors.
+(def- activation ((m Mem) (op i64) (variant i64) (n i64) (us (list i64))) -> i64 !ffi
+  (fresh m)
+  (let ((x (place (Mem-x m) us)))
+    (put-view m 0 x (fx* 4 (len us)) (fx* 4 (len us)))
+    (put-view m 1 (before (Mem-z m) (fx* 4 n)) (fx* 4 n) (fx* 4 n))
+    (put-rec m op 0 (list 0 1) (list n variant))
+    (run-rec m 0 1)))
+
+;; A GELU row, and a SwiGLU row of gates gs and factors us, against the references.
+(def- gelu-ok ((m Mem) (variant i64) (us (list i64))) -> bool !ffi
+  (and (fx= (activation m 11 variant (len us) us) 0)
+       (row-is (Mem-z m) (map-words (lambda ((u i64)) -> i64 (f64->f32-bits (rs/gelu32 (f32-bits->f64 u) variant))) us))))
+
+(def- swiglu-ok ((m Mem) (gs (list i64)) (us (list i64))) -> bool !ffi
+  (and (fx= (activation m 10 0 (len gs) (append gs us)) 0)
+       (row-is (Mem-z m)
+         (zip (lambda ((g i64) (u i64)) -> i64
+                (let ((x (f32-bits->f64 g))) (mul-word (f64->f32-bits (rn/r32-mul x (rs/sigmoid32 x))) u))) gs us))))
+
+;; Put each word in each lane of a row that otherwise holds small values.
+(def- activation-lanes-ok ((m Mem) (variant i64) (us (list i64)) (i i64) (u i64)) -> bool !ffi
+  (or (fx= i (len us))
+      (let ((row (with-lane us i u)))
+        (and (if (fx= variant 3) (swiglu-ok m row (reverse us)) (gelu-ok m variant row))
+             (activation-lanes-ok m variant us (fx+ i 1) u)))))
+
+;; The same for each word of a list. Variant 3 is SwiGLU.
+(def- activation-words-ok ((m Mem) (variant i64) (words (list i64))) -> bool !ffi
+  (or (null words)
+      (and (activation-lanes-ok m variant (bits (list 0.5 -1.0 2.0 -0.25 1.5 -3.0 0.75 -2.0 1.0)) 0 (car words))
+           (activation-words-ok m variant (cdr words)))))
+
+;; Magnitudes 90, 99.5, 101, 200 and 300 with both signs lie on both sides of every switch to the slower exponential.
+(def- activation-checks ((m Mem)) -> i64 (!io !ffi)
+  (let ((words (bits (list 90.0 -90.0 99.5 -99.5 101.0 -101.0 200.0 -200.0 300.0 -300.0))))
+    (+ (check "SwiGLU with a large gate in each lane" (activation-words-ok m 3 words))
+       (check "quick GELU with a large input in each lane" (activation-words-ok m 2 words))
+       (check "GELU erf with a large input in each lane" (activation-words-ok m 0 words))
+       (check "GELU tanh with a large input in each lane" (activation-words-ok m 1 words)))))
+
+;; ---- Row operators ----
+
+;; Two rows of five lanes, added (7) or multiplied (8) into a third view. Both inputs stay as they are.
+(def- binary-ok ((m Mem) (op i64)) -> bool !ffi
+  (fresh m)
+  (let* ((as (bits (list 1.0 -2.0 3.0 0.5 7.0 -1.5 4.0 9.0 -8.0 0.25))) (bs (bits (list 2.0 5.0 -1.0 8.0 0.5 3.0 -6.0 1.0 2.0 4.0))))
+    (put-view m 0 (place (Mem-x m) as) 20 20)
+    (put-view m 1 (place (Mem-y m) bs) 20 20)
+    (put-view m 2 (before (Mem-z m) 40) 20 20)
+    (put-rec m op 0 (list 0 1 2) (list 5))
+    (and (fx= (run-rec m 0 2) 0) (row-is (Mem-x m) as) (row-is (Mem-y m) bs)
+         (row-is (Mem-z m) (if (fx= op 7) (zip add-word as bs) (zip mul-word as bs))))))
+
+;; Status of EMBED for one token in a table of three rows. gap rows of readable memory follow the table.
+(def- embed ((m Mem) (tok i64) (gap i64)) -> i64 !ffi
+  (fresh m)
+  (put-tensor m 0 0 4 (place (Mem-w m) (scores 0 (fx* 4 (fx+ 3 gap)))))
+  (put-weights m 0 3)
+  (put-view m 1 (place (Mem-x m) (list tok)) 4 4)
+  (put-view m 2 (before (Mem-z m) 16) 16 16)
+  (put-rec m 1 0 (list 0 1 2) nil)
+  (run-rec m 0 1))
+
+;; The last row is found, and each token past it is refused before the output changes.
+(def- embed-ok ((m Mem) (gap i64)) -> bool !ffi
+  (let ((refused (lambda ((tok i64)) -> bool (and (fx= (embed m tok gap) 1) (row-is (Mem-z m) (copies 4 (fill-word)))))))
+    (and (fx= (embed m 2 gap) 0) (row-is (Mem-z m) (scores 8 12)) (refused 3) (refused 2147483648) (refused 4294967295))))
+
+;; Write n halfwords h from p on, step bytes apart.
+(def- put-halves ((p int) (step i64) (n i64) (h i64)) -> i64 !ffi
+  (if (fx= n 0) 0 (progn (ffi-write-u16 p 0 h) (put-halves (ffi-ptr-add p step) step (fx- n 1) h))))
+
+;; Attention of one query over five binary16 KV rows, whose first row scores 0 and whose others score -gap. Their weights
+;; vanish next to 1, so the output is the first value row.
+(def- attention-ok ((m Mem) (gaps (list f64))) -> bool !ffi
+  (or (null gaps)
+      (progn
+        (fresh m)
+        (let ((k (before (Mem-k m) 160)))
+          (put-words (meta-of m) (list (cons 52 1) (cons 56 1) (cons 60 8) (cons 76 1)))
+          (ffi-memset k 0 80)
+          (put-halves (ffi-ptr-add k 16) 16 4 15360)
+          (put-halves (ffi-ptr-add k 80) 2 8 15360)
+          (put-halves (ffi-ptr-add k 96) 2 32 20480)
+          (put-ptrs (model-of m) (list (cons 2152 k) (cons 2160 (before (Mem-s m) 296))))
+          (put-words (model-of m) (list (cons 792 296) (cons 800 16) (cons 808 80) (cons 816 80) (cons 824 160)))
+          (put-view m 0 (place (Mem-x m) (with-lane (copies 8 0) 0 (f64->f32-bits (f64- 0.0 (car gaps))))) 32 32)
+          (put-view m 1 (before (Mem-z m) 32) 32 32)
+          (put-rec m 20 0 (list 0 1) nil)
+          (ffi-write-i32 (rec-of m) 60 1065353216)
+          (and (fx= (run-rec m 4 1) 0) (row-is (Mem-z m) (copies 8 1065353216)) (attention-ok m (cdr gaps)))))))
+
+(def- operator-checks ((m Mem)) -> i64 (!io !ffi)
+  ;; Only a leaf that refuses the token next to readable memory is asked again with the guard page there.
+  (let ((embed-fails (check "EMBED of the first token past the table" (embed-ok m 1))))
+    (+ (check "ADD into a separate view" (binary-ok m 7))
+       (check "MUL into a separate view" (binary-ok m 8))
+       embed-fails
+       (if (fx= embed-fails 0) (check "EMBED with the table at the guard page" (embed-ok m 0)) 0)
+       (check "attention over scores far below the largest"
+              (attention-ok m (list 99.0 102.5 103.5 150.0 200.0 300.0 1000.0))))))
+
+;; ---- Operator selection ----
+
+;; Each code of a list is refused as unsupported.
+(def- unsupported-ok ((m Mem) (ops (list i64))) -> bool !ffi
+  (or (null ops)
+      (progn (put-rec m (car ops) 0 nil nil)
+             (and (fx= (begin m t 0 1 1) 0) (fx= (next m) 4) (unsupported-ok m (cdr ops))))))
+
+;; A STEP program of LOGITS and LOGIT_RULES, or of the latter alone, gives nothing unless the run is terminal.
+(def- terminal-ok ((m Mem)) -> bool !ffi
+  (fresh m)
+  (put-step m 0 21 (list 0 1))
+  (put-step m 1 22 nil)
+  (put-words (model-of m) (list (cons 2440 0) (cons 2444 2)))
+  (and (fx= (begin m nil 0 1 0) 0) (fx= (next m) 0) (fx= (next m) 0)
+       (progn (put-words (model-of m) (list (cons 2440 1) (cons 2444 1)))
+              (and (fx= (begin m nil 0 1 0) 0) (fx= (next m) 0) (fx= (begin m nil 0 1 1) 0) (fx= (next m) 34)
+                   (fx= (next m) 0)))))
+
+;; Item count of a MATMUL over nine rows of 256 lanes in a layout, or minus the status when the plan refuses it.
+(def- matmul-items ((m Mem) (dt i64) (layout i64)) -> i64 !ffi
+  (put-tensor m dt layout 256 (Mem-w m))
+  (put-weights m 0 9)
+  (put-rec m 6 0 (list 0 1 2) nil)
+  (let ((rc (begin m t 0 1 1)))
+    (if (fx= rc 0) (let ((st (next m))) (if (fx= st 16) (total m) (fx- 0 st))) (fx- 0 rc))))
+
+;; The same for layouts from layout on.
+(def- layouts-ok ((m Mem) (dt i64) (layout i64) (wants (list i64))) -> bool !ffi
+  (or (null wants) (and (fx= (matmul-items m dt layout) (car wants)) (layouts-ok m dt (fx+ layout 1) (cdr wants)))))
+
+;; Items of nine rows for tensor type dt in layouts 0 to 4: single rows, groups of 4 or 8, or -4 for no kernel.
+(def- layout-items ((dt i64)) -> (list i64)
+  (cond ((fx= dt 0) (list 9 -4 -4 -4 -4)) ((fx= dt 1) (list 3 -4 -4 -4 -4)) ((or (fx= dt 2) (fx= dt 8)) (list 9 3 2 -4 -4))
+        ((or (fx= dt 12) (fx= dt 14)) (list 9 -4 -4 9 -4)) (t (list -4 -4 -4 -4 -4))))
+
+(def- layout-checks ((m Mem) (dt i64)) -> i64 (!io !ffi)
+  (if (fx= dt 18) 0
+    (fx+ (check (cat "MATMUL layouts of tensor type " (str dt)) (layouts-ok m dt 0 (layout-items dt))) (layout-checks m (fx+ dt 1)))))
+
+(def- selection-checks ((m Mem)) -> i64 (!io !ffi)
+  (fresh m)
+  (let ((codes (list 0 12 13 14 15 16 23 24 25 26 27 29 30 31 32 40 64 65 65535)))
+    (+ (check "unsupported operators" (unsupported-ok m codes))
+       (check "terminal operators outside a terminal run" (terminal-ok m))
+       (progn (fresh m) (layout-checks m 0)))))
+
+;; ---- Job planning ----
+
+;; One planned record: operator, flags, first integer, rows, threads, and the item count and mode it must get.
+(struct Plan (why str) (op i64) (fl i64) (i0 i64) (n i64) (threads i64) (total i64) (mode i64))
+
+;; Mode 0 splits evenly, 1 balances and 2 stays on one thread. Eight query heads share two KV heads.
+(def- plans () -> (list Plan)
+  (list
+    (make-Plan "one row of a sum" 7 0 32 1 4 1 2) (make-Plan "two rows of a sum" 7 0 32 2 4 2 0)
+    (make-Plan "one row of a norm" 2 0 32 1 4 1 0)
+    (make-Plan "three rotated rows" 18 0 32 3 4 3 2) (make-Plan "four rotated rows" 18 0 32 4 4 4 0)
+    (make-Plan "three stored KV rows" 19 0 0 3 4 3 2) (make-Plan "four stored KV rows" 19 0 0 4 4 4 0)
+    (make-Plan "SwiGLU of 32-lane blocks, two per thread" 10 1 256 1 4 8 0)
+    (make-Plan "SwiGLU of one block less" 10 1 224 1 4 1 2)
+    (make-Plan "SwiGLU of 256-lane blocks, two per thread" 10 2 2048 1 4 8 0)
+    (make-Plan "SwiGLU of one wide block less" 10 2 1792 1 4 1 2)
+    (make-Plan "SwiGLU on one thread" 10 1 256 1 1 1 2) (make-Plan "SwiGLU without a quantizer" 10 0 256 1 4 1 2)
+    (make-Plan "SwiGLU of two rows" 10 1 256 2 4 2 0)
+    (make-Plan "attention with as many KV heads as threads" 20 0 0 1 2 2 0)
+    (make-Plan "attention with fewer KV heads than threads" 20 0 0 1 3 8 0)
+    (make-Plan "attention over three rows" 20 0 0 3 4 6 0) (make-Plan "attention over four rows" 20 0 0 4 4 8 1)
+    (make-Plan "attention on one thread" 20 0 0 1 1 2 0) (make-Plan "cross attention over four rows" 28 0 0 4 4 8 0)))
+
+(def- plan-checks ((m Mem) (ps (list Plan))) -> i64 (!io !ffi)
+  (if (null ps) 0
+    (let ((p (car ps)))
+      (put-words (model-of m) (list (cons 12 (Plan-threads p))))
+      (put-rec m (Plan-op p) (Plan-fl p) (list 0 1 2 3) (list (Plan-i0 p)))
+      (fx+ (check (cat "plan of " (Plan-why p))
+                  (and (fx= (begin m t 0 (Plan-n p) 1) 0) (fx= (next m) 16) (fx= (total m) (Plan-total p))
+                       (fx= (mode m) (Plan-mode p))))
+           (plan-checks m (cdr ps))))))
+
+;; Items of attention on four threads with the given pool and runner. Without either one the plan is that of one thread.
+(def- pooled-items ((m Mem) (pool int) (runner int)) -> i64 !ffi
+  (put-ptrs (model-of m) (list (cons 2408 pool) (cons 2416 runner)))
+  (put-rec m 20 0 (list 0 1) nil)
+  (if (and (fx= (begin m t 0 1 1) 0) (fx= (next m) 16)) (total m) -1))
+
+(def- planning-checks ((m Mem)) -> i64 (!io !ffi)
+  (fresh m)
+  (put-words (meta-of m) (list (cons 52 8) (cons 56 2) (cons 60 32) (cons 76 1) (cons 88 4)))
+  ;; The planner only tests these addresses for 0.
+  (put-ptrs (model-of m) (list (cons 2152 (Mem-k m)) (cons 2240 (Mem-k m)) (cons 2408 (Mem-k m)) (cons 2416 (Mem-k m))))
+  (let ((table (plan-checks m (plans))) (k (Mem-k m)))
+    (put-words (model-of m) (list (cons 12 4)))
+    (fx+ table
+         (check "threads without a pool or without its runner"
+                (and (fx= (pooled-items m k k) 8) (fx= (pooled-items m 0 k) 2) (fx= (pooled-items m k 0) 2)
+                     (fx= (pooled-items m 0 0) 2))))))
+
+;; ---- MATMUL fusion ----
+
+;; The place of a view in buffer 0: offset, stride and row width. A fourth number names another buffer.
+(type Place (list i64))
+
+;; The item counts of successive parallel runs, or the first status that is neither a run nor the end.
+(def- run-items ((m Mem) (left i64)) -> (list i64) !ffi
+  (let ((rc (next m)))
+    (cond ((fx= rc 0) nil) ((or (not (fx= rc 16)) (fx= left 0)) (list (fx- 0 rc))) (t (cons (total m) (run-items m (fx- left 1)))))))
+
+;; Put views i on at their places in the buffer.
+(def- put-places ((m Mem) (i i64) (ps (list Place))) -> i64 !ffi
+  (if (null ps) 0
+    (let ((p (car ps)))
+      (put-view m i (nth 0 p) (nth 1 p) (nth 2 p))
+      (if (fx= (len p) 4) (put-words (ffi-ptr-add (plan-of m) (fx+ 16 (fx* 32 i))) (list (cons 0 (nth 3 p)))) 0)
+      (put-places m (fx+ i 1) (cdr ps)))))
+
+;; Item counts of the parallel runs for a program of count MATMULs over two rows. Each has four weight rows. All read
+;; view 1, at the first place, and each writes one of the next three. The operation table always holds all three. Buffer 1
+;; starts 48 bytes after buffer 0.
+(def- fused ((m Mem) (threads i64) (count i64) (ps (list Place))) -> (list i64) !ffi
+  (fresh m)
+  (put-ptrs (model-of m) (list (cons 2144 (before (Mem-x m) 4096)) (cons 2408 (Mem-k m)) (cons 2416 (Mem-k m))))
+  (put-words (model-of m) (list (cons 12 threads) (cons 2444 count)))
+  (let ((sizes (zeroed (Mem-sizes m) 88)))
+    (put-ptrs sizes (list (cons 56 48)))
+    (put-ptrs (model-of m) (list (cons 2136 sizes))))
+  (put-tensor m 0 0 4 (Mem-w m))
+  (put-weights m 0 4)
+  (put-places m 1 ps)
+  (put-step m 0 6 (list 0 1 2))
+  (put-step m 1 6 (list 0 1 3))
+  (put-step m 2 6 (list 0 1 4))
+  (if (fx= (begin m nil 0 2 1) 0) (run-items m 4) nil))
+
+;; A fusion case with the runs it must give. The input covers bytes 1024 to 1056.
+(struct Fuse (why str) (count i64) (a Place) (b Place) (c Place) (runs (list i64)))
+
+;; Touching spans may fuse, and so may columns of one strided buffer. Any shared byte must keep the runs apart.
+(def- fuses () -> (list Fuse)
+  (let ((c (list 512 16 16)))
+    (list
+      (make-Fuse "three separate outputs" 3 (list 0 16 16) (list 32 16 16) c (list 12))
+      (make-Fuse "a second output that ends where the first starts" 3 (list 32 16 16) (list 0 16 16) c (list 12))
+      (make-Fuse "a program that ends before the third MATMUL" 2 (list 0 16 16) (list 32 16 16) c (list 8))
+      (make-Fuse "a program of one MATMUL" 1 (list 0 16 16) (list 32 16 16) c (list 4))
+      (make-Fuse "a second output that starts in the first" 3 (list 0 16 16) (list 28 16 16) c (list 4 8))
+      (make-Fuse "a second output that ends in the first" 3 (list 32 16 16) (list 4 16 16) c (list 4 8))
+      (make-Fuse "a third output that is the second" 3 (list 0 16 16) (list 32 16 16) (list 32 16 16) (list 8 4))
+      (make-Fuse "a third output that is the first" 3 (list 0 16 16) (list 32 16 16) (list 0 16 16) (list 8 4))
+      (make-Fuse "a second output that starts in the input" 3 (list 0 16 16) (list 1052 16 16) c (list 4 4 4))
+      (make-Fuse "a first output that ends in the input" 3 (list 996 16 16) (list 32 16 16) c (list 4 8))
+      (make-Fuse "outputs in separate columns" 3 (list 0 64 16) (list 16 64 16) c (list 12))
+      (make-Fuse "a second output in the column before the first" 3 (list 16 64 16) (list 0 64 16) c (list 12))
+      (make-Fuse "a second output in another buffer that shares bytes" 3 (list 0 64 16) (list 16 64 16 1) c (list 4 8))
+      (make-Fuse "outputs in columns that overlap" 3 (list 0 64 16) (list 12 64 16) c (list 4 8))
+      (make-Fuse "a first output that wraps into the next row" 3 (list 48 64 32) (list 0 64 16) c (list 4 8))
+      (make-Fuse "a second output that wraps into the next row" 3 (list 0 64 16) (list 48 64 32) c (list 4 8))
+      (make-Fuse "outputs in columns of different strides" 3 (list 0 64 16) (list 16 32 16) c (list 4 8)))))
+
+(def- fuse-checks ((m Mem) (fs (list Fuse))) -> i64 (!io !ffi)
+  (if (null fs) 0
+    (let ((f (car fs)))
+      (fx+ (check (cat "MATMUL fusion with " (Fuse-why f))
+                  (equal (fused m 4 (Fuse-count f) (list (list 1024 16 16) (Fuse-a f) (Fuse-b f) (Fuse-c f))) (Fuse-runs f)))
+           (fuse-checks m (cdr fs))))))
+
+(def- fusion-checks ((m Mem)) -> i64 (!io !ffi)
+  (fx+ (fuse-checks m (fuses))
+       (check "no MATMUL fusion on one thread"
+              (equal (fused m 1 3 (list (list 1024 16 16) (list 0 16 16) (list 32 16 16) (list 512 16 16))) (list 4 4 4)))))
+
+;; ---- Record sizes ----
+
+;; Each entry refuses a record whose size differs by d with status 1, and leaves its bytes alone.
+(def- sizes-ok ((m Mem) (ds (list i64))) -> bool !ffi
+  (or (null ds)
+      (let* ((d (car ds)) (c (tx-of m)) (j (job-of m)) (cn (fx+ (tx-bytes) d)) (jn (fx+ (job-bytes) d)))
+        (and (fx= (x-init c cn (model-of m) (model-bytes) (rec-of m) 0 1 1) 1) (fx= (x-next c cn) 1)
+             (fx= (x-start j jn 0 0 1) 1) (fx= (x-work c cn j (job-bytes) j) 1) (fx= (x-work c (tx-bytes) j jn j) 1)
+             (row-is (Mem-tx m) (copies (fx/ (tx-bytes) 4) (fill-word))) (row-is (Mem-job m) (copies (fx/ (job-bytes) 4) (fill-word)))
+             (sizes-ok m (cdr ds))))))
+
+;; While LOGITS quantizes its input (blocks is 2), ampk_tx_work asks for the quantizer with status 17 and then ends with 0.
+;; Nothing else checks the size of Tx in the first of these entries or of Job in the second.
+(def- work-sizes-ok ((m Mem) (ds (list i64))) -> bool !ffi
+  (or (null ds)
+      (let* ((d (car ds)) (c (zeroed (Mem-tx m) (tx-bytes))) (j (zeroed (Mem-job m) (job-bytes)))
+             (work (lambda ((dc i64) (dj i64)) -> i64 (x-work c (fx+ (tx-bytes) dc) j (fx+ (job-bytes) dj) j))))
+        (put-words c (list (cons 160 2)))
+        (and (fx= (work d 0) 1) (fx= (work 0 0) 17) (fx= (work 0 d) 1) (fx= (work 0 0) 0) (work-sizes-ok m (cdr ds))))))
+
+(def- size-checks ((m Mem)) -> i64 (!io !ffi)
+  (+ (check "records of a wrong size" (progn (fresh m) (sizes-ok m (list -8 -1 1 8 4096))))
+     (check "a quantizer step with a record of a wrong size" (progn (fresh m) (work-sizes-ok m (list -8 -1 1 8 4096))))
+     (check "a model that is one byte short"
+            (and (progn (fresh m) t)
+                 (fx= (x-init (tx-of m) (tx-bytes) (model-of m) (fx- (model-bytes) 1) (rec-of m) 0 1 1) 1)
+                 (row-is (Mem-tx m) (copies (fx/ (tx-bytes) 4) (fill-word)))))))
+
+;; Run every group, and print the pass line only when no check failed.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((m (map-regions)))
+    (if (not (mapped-p (ends m))) (check "guard pages: mmap or mprotect failed" nil)
+      (let ((fails (+ (exp-checks m) (activation-checks m) (operator-checks m) (selection-checks m)
+                      (planning-checks m) (fusion-checks m) (size-checks m))))
+        (if (fx= fails 0)
+          (progn (print (cat "[PASS] ops-text adversarial: exponential, activation and row bounds, operator selection, job plans,"
+                             " fusion and record sizes")) 0)
+          1)))))

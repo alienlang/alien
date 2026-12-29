@@ -10,7 +10,7 @@
   (import mlm_test_common :as tc)
   (export build-runtime-objects build-runtime-variant build-guard-acr run-guard-acr
           build-a64-e2e check-runtime-constants check-tail-mirror check-state-hot-negatives
-          check-alien-rt-negatives run-evidence-check run-rt-ffi-checks run-math-text run-open-adv count-failed-runs extract-sig
+          check-alien-rt-negatives run-evidence-check run-rt-ffi-checks run-math-text run-open-adv run-ops-text count-failed-runs extract-sig
           run-expect-marker run-expect-pass run-sealed-fd run-gqa5-native run-a64-e2e run-cgroup-evidence cgroup-scope memfd-missing-p
           run-e2e-parity-matrix run-opt-level-parity run-pool-host-probe run-open-apple)
 
@@ -388,6 +388,19 @@
           (let* ((bin (build-alien-rt-harness-in cc "-O2" nil nil nil obj open-dir dir "open_adv"))
                  (r (if (car bin) (run-expect-marker "open leaves adversarial" "[PASS] open leaves adversarial:" (list (cdr bin)))
                       bin)))
+            (if (car r) (progn (print (cdr r)) 0) 1))))))
+
+  ;; Link the direct text operator test with the compiled ampk_ops_text_s.als of the "open" worker alone, so that cc is only the
+  ;; linker, and run it. A host without an object target or a linker is the only skip.
+  (def run-ops-text ((src str) (cc str) (tgt str) (open-dir str) (dir str)) -> i64 (!io !fs-ro !exec)
+    (if (or (equal tgt "") (equal cc ""))
+      (tc/skip (cat "ops-text adversarial: " (if (equal cc "") "clang or cc not found" "unsupported host target for Alien native object link")))
+      (let ((obj (compile-alien-obj "ops-text adversarial" "ffi,io" src (cat dir "/ops_text.o") tgt)) (bin (cat dir "/ops_text")))
+        (if (equal obj "") 1
+          (let* ((gc (if (s/contains tgt "apple") "-Wl,-dead_strip" "-Wl,--gc-sections"))
+                 (l (sh/exec-cmd (append (list cc obj (cat open-dir "/ampk_ops_text_s.o") gc) (tc/host-link-libs) (list "-o" bin)) ""))
+                 (r (if (fx= (at l 0) 0) (run-expect-marker "ops-text adversarial" "[PASS] ops-text adversarial:" (list bin))
+                      (progn (print-err (cat "[FAIL] ops-text adversarial link: " (at l 1) (at l 2))) (cons nil "")))))
             (if (car r) (progn (print (cdr r)) 0) 1))))))
 
   ;; Run one command and verify exit 0 + `[PASS]` output; returns (ok . stdout).
