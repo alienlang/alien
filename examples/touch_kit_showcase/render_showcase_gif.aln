@@ -85,8 +85,7 @@
   (list "am_ambp_stream.als" "am_anim_abi.als" "am_anim.h" "am_aot_rt.h" "am_arena.h"
         "am_codec_leaf_s.als" "am_layouts.als" "am_layout_leaf_s.als" "am_reconcile_leaf_s.als"
         "am_reload_s.als" "am_reload_leaf_s.als"
-        "am_layout_v2.h" "am_mem.h"
-        "am_primitives.h" "am_protocol.h" "am_rt_leaf_s.als" "am_runtime_leaf_s.als"
+        "am_mem.h" "am_primitives.h" "am_protocol.h" "am_rt_leaf_s.als" "am_runtime_leaf_s.als"
         "am_runtime.h" "am_vm_leaf_s.als"))
 
 ;; Exact 3 TrueType font assets loaded by load-paint-fonts and pinned in the freshness signature.

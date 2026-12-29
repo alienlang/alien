@@ -311,8 +311,8 @@ Contiguous sections from offset `48` (checked non-overflowing offsets):
 ## 4. Layout, Reconciler, Commit State Machine & Memory Ownership
 
 ### 4.1 Integer Flexbox Subset (`layout.aln` & `am_layout_leaf_s.als`)
-- **Struct pins**: [`am_layout_v2.h`](../../ext/touch/core/am_layout_v2.h) compares every field of the leaf's structs with its C original: size, offset and width.
-  - `test_layout_leaf_s.aln` compiles it for x86-64, AArch64 and Wasm32, and `build_wasm.aln` for each Wasm module. A field that changes on one side only, or that has no pin, stops both.
+- **Struct pins**: `test_layout_leaf_s.aln` compares the compiler-emitted records with the C host records on x86-64, AArch64 and Wasm32. It checks record sizes, field offsets and field widths, and rejects missing fields.
+  - `build_wasm.aln` still runs the build-time pins in [`am_layout_v2.h`](../../ext/touch/core/am_layout_v2.h). That header also preserves the narrow C ABI, which is not interchangeable with the whole-register declarations emitted by `--emit-header`.
 - **No-wrap v1 subset**: `VSTACK`, `HSTACK`, `ZSTACK`, `BOX`, `SPACER`, plus leaf widgets.
 - **Exact Frozen Integer Algorithm**:
   1. Compute `base_i` in `int64_t` (`<= 2^29 - 1`; plain container sum overflow traps `AM_ERR_OVERFLOW`).

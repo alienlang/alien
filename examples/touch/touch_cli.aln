@@ -475,7 +475,7 @@
                            "--android-api" "29" "-O2" "--verify-ir" "--allow-fp-simd"
                            "--file" "ext/touch/android/sdk/am_sdk_leaf_s.aln" "--out-obj" sdk-o))
                 (android-host-leaf alien host-o bridge t)
-                (pack-leaves alien dir ".o" (list "--target" "aarch64-linux-android" "--android-api" "29")
+                (pack-leaves alien dir ".o" (list "--target" "aarch64-linux-android" "--android-api" "29") ""
                              (append (pack-common-leaves)
                                      (list (vec "ext/touch/core/am_vm_leaf_s.als" "am_vm_leaf_s" nil))))
                 (or release
@@ -1398,7 +1398,7 @@
 (def- replay-core-srcs () -> (list str)
   (core))
 
-(def- replay-run ((app-path str) (tape-path str) (expect str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- replay-run ((app-path str) (tape-path str) (expect str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (cond
     ((not (sh/file-p app-path)) (fail (cat "replay: app not found: " app-path)))
     ((not (sh/file-p tape-path)) (fail (cat "replay: tape not found: " tape-path)))
@@ -1427,7 +1427,7 @@
             (write-file bc-file ambc)
             (write-file c-file (replay-harness-c))
             (cond
-              ((not (pack-leaves alien dir ".o" (list "--target" htgt)
+              ((not (pack-leaves alien dir ".o" (list "--target" htgt) ""
                                  (append (pack-common-leaves)
                                          (list (vec "ext/touch/core/am_vm_leaf_s.als" "am_vm_leaf_s" nil)))))
                (fail "replay: runtime leaf build failed"))
@@ -1684,7 +1684,7 @@
 (def- pack-core-sources () -> (list str)
   (core))
 
-;; Common runtime headers staged for both native packaging targets.
+;; The current native C adapters still include the narrow compatibility header, not the generated leaf header.
 (def- pack-core-headers () -> (list str)
   (list "ext/touch/core/am_anim.h" "ext/touch/core/am_aot_rt.h" "ext/touch/core/am_arena.h"
         "ext/touch/core/am_layout_v2.h" "ext/touch/core/am_mem.h"
@@ -1697,15 +1697,27 @@
     (let ((out (cat out-dir "/" (at (car specs) 1) suffix)))
       (and (not (or (sh/symlink-p out) (sh/dir-p out))) (leaf-outputs-safe? out-dir suffix (cdr specs))))))
 
-;; Emit the requested hidden Typed Alien-S files in their original link order.
-(def- pack-leaves ((alien str) (out-dir str) (suffix str) (platform (list str))
-                   (specs (list (tuple str str bool)))) -> bool (!io !exec)
+;; Compile once for both outputs. The leaf header describes the whole-register ABI and must not shadow the C host API.
+(def- pack-layout-leaf ((cmd (list str)) (header str)) -> bool (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "touch-pack-layout"
+    (lambda ((dir str)) -> bool
+      (let ((generated (cat dir "/am_layout_leaf_s.h")))
+        (and (run (append cmd (list "--emit-struct-defs" "--emit-header" generated)))
+             (> (or (sh/file-size generated) 0) 0)
+             (safe-copy-file generated header))))))
+
+;; Emit the requested hidden leaves in link order, with the compiler's layout header for native packages.
+(def- pack-leaves ((alien str) (out-dir str) (suffix str) (platform (list str)) (layout-header str)
+                   (specs (list (tuple str str bool)))) -> bool (!io !exec !fs !fs-ro !try)
   (if (null specs) t
     (let* ((spec (car specs)) (out (cat out-dir "/" (at spec 1) suffix))
-           (opts (if (at spec 2) (list "--allow-fp-simd") nil)))
-      (and (run (layout-build/args "." (append (list alien "--alien-s" "--hidden") opts platform
-                  (list (layout-build/opt-flag (at spec 0)) "--verify-ir" "--file" (at spec 0) "--out-obj" out))))
-           (pack-leaves alien out-dir suffix platform (cdr specs))))))
+           (opts (if (at spec 2) (list "--allow-fp-simd") nil))
+           (cmd (layout-build/args "." (append (list alien "--alien-s" "--hidden") opts platform
+                   (list (layout-build/opt-flag (at spec 0)) "--verify-ir" "--file" (at spec 0) "--out-obj" out)))))
+      (and (if (and (not (equal layout-header "")) (equal (at spec 1) "am_layout_leaf_s"))
+             (pack-layout-leaf cmd layout-header)
+             (run cmd))
+           (pack-leaves alien out-dir suffix platform layout-header (cdr specs))))))
 
 ;; The two objects of the UIKit host that a release has, as every packed app is one.
 (def- pack-uikit-host ((alien str) (prefix str)) -> bool (!io !exec !fs-ro)
@@ -1878,7 +1890,7 @@
                  (host-o (cat rt-dir "/am_ios_host" suffix))
                  (ok-leaf (and (not (sh/symlink-p rt-dir)) (not (or (sh/symlink-p host-o) (sh/dir-p host-o)))
                                (leaf-outputs-safe? rt-dir suffix specs)
-                               (pack-leaves alien rt-dir suffix platform specs)
+                               (pack-leaves alien rt-dir suffix platform (cat art-dir "/am_layout_leaf_s.h") specs)
                                (run (ib/host-argv alien "ext/touch/ios/am_ios_host.als" platform host-o))
                                (pack-uikit-host alien (cat rt-dir "/ios_arm64_"))
                                (pack-ios-kit alien (cat rt-dir "/touch_kit" suffix))))
@@ -1975,7 +1987,8 @@
                       (not (sh/symlink-p bridge-o))
                       (not (sh/dir-p bridge-o))
                       (android-host-leaf alien host-o bridge-o nil)
-                      (pack-leaves alien rt-dir "_android_arm64.o" platform (pack-common-leaves))))
+                      (pack-leaves alien rt-dir "_android_arm64.o" platform (cat art-dir "/am_layout_leaf_s.h")
+                                   (pack-common-leaves))))
                   (cm (cat "cmake_minimum_required(VERSION 3.22)\nproject(alientouch_" slug " C)\n"
                            "if(DEFINED CMAKE_ANDROID_ARCH_ABI AND NOT \"${CMAKE_ANDROID_ARCH_ABI}\" STREQUAL \"\")\n"
                            "  set(ALIENTOUCH_ABI \"${CMAKE_ANDROID_ARCH_ABI}\")\nelse()\n"

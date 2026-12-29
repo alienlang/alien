@@ -1,0 +1,66 @@
+;;; Independent regression oracles for the narrow C ABI still used by the host adapters.
+(module varlist_cases.compat
+  (import sh :as sh)
+  (import str :as s)
+  (import layout_cases.support :only (need-run subdir))
+  (import pure_drivers.harness :as h)
+  (export header public-protos check-pins)
+
+  ;; Header under test, not used to compile or link the Alien-S leaf.
+  (def header () -> str "ext/touch/core/am_layout_v2.h")
+
+  ;; Preprocess the compatibility declarations with a real C compiler.
+  (def public-protos ((cc str)) -> str (!exec !io)
+    (need-run (list cc "-std=c11" "-E" "-P" "-Iext/touch/core" (header)) 0))
+
+  ;; Spell repeated signedness and constant drifts once. Pin tuples are (old header, new header, added definitions).
+  (def- signedness ((old str) (new str) (names (list str))) -> (list (tuple str str str))
+    (if (null names) nil (cons (vec (cat old (car names)) (cat new (car names)) "") (signedness old new (cdr names)))))
+
+  ;; Each entry in the flat name/value table changes one public constant after the header has been read.
+  (def- constants ((undef bool) (xs (list str))) -> (list (tuple str str str))
+    (if (null xs) nil
+      (cons (vec "" "" (cat (if undef (cat "#undef " (car xs) "\n") "") "#define " (car xs) " " (cadr xs) "\n"))
+            (constants undef (cddr xs)))))
+
+  ;; Field and constant drifts. Each must break a static assertion in am_layout_v2.h.
+  (def- pin-mutants () -> (list (tuple str str str))
+    (append (list (vec "int32_t *heights;" "uint32_t *heights;" "") (vec "int64_t *bit;" "uint64_t *bit;" "")
+                  (vec "typedef struct {\n    int32_t *heights;" "typedef struct __attribute__((packed)) {\n    int32_t *heights;" ""))
+            (signedness "uint32_t " "int32_t " '("cap; " "count; " "first_idx;" "end_idx;"))
+            (signedness "int64_t  " "uint64_t " '("window_origin_y_q4;" "content_h_q4;" "max_scroll_q4;" "clamped_scroll_q4;"))
+            (list (vec "int64_t  content_h_q4;\n    int64_t  max_scroll_q4;" "int64_t max_scroll_q4;\n int64_t content_h_q4;" ""))
+            (constants t '("AM_LAZY_ITEM_H_MIN" "15" "AM_LAZY_ITEM_H_MAX" "65537" "AM_LAZY_OVERSCAN_MAX" "65U"
+                           "AM_MAX_LAZY_ROWS" "257U" "AM_MAX_LAZY_TOTAL" "16777217U"))
+            (constants nil '("AM_ERR_INVALID" "(-2)" "AM_ERR_OOM" "(-8)" "AM_ERR_VIEWPORT_ROWS" "(-12)" "AM_OK" "1"))))
+
+  ;; Exact same compile command on the unchanged header must exit 0, so a broken header cannot satisfy the 21 drifts.
+  (def- run-pin-control ((cc str) (dir str)) -> bool (!io !exec !fs !fs-ro)
+    (let* ((d (subdir dir "pin-control")) (c (cat d "/pin.c")))
+      (write-file (cat d "/am_layout_v2.h") (read-file (header)))
+      (write-file c "#include \"am_runtime.h\"\n#include \"am_layout_v2.h\"\n")
+      (let ((r (sh/exec-cmd (list cc "-std=c11" "-w" "-Iext/touch/core" "-fsyntax-only" c) "")))
+        (if (not (= (at r 0) 0))
+          (error (cat "ABI pin control failed on unchanged am_layout_v2.h:\n" (at r 2)))))
+      t))
+
+  ;; Include a private copy of the header with one drift; only a static assertion may reject it.
+  (def- run-pins ((cases (list (tuple str str str))) (cc str) (dir str) (done i64)) -> i64 (!io !exec !fs !fs-ro)
+    (if (null cases) done
+      (let* ((m (car cases)) (d (subdir dir (cat "pin-" (str done)))) (hdr (read-file (header)))
+             (drift (at m 0)) (c (cat d "/pin.c")))
+        (write-file (cat d "/am_layout_v2.h") (if (equal drift "") hdr (h/mutate hdr drift (at m 1))))
+        (write-file c (cat "#include \"am_runtime.h\"\n" (at m 2) "#include \"am_layout_v2.h\"\n"))
+        (let ((r (sh/exec-cmd (list cc "-std=c11" "-w" "-Iext/touch/core" "-fsyntax-only" c) "")))
+          (if (or (= (at r 0) 0) (not (s/contains (at r 2) "static assertion failed")))
+            (error (cat "ABI drift was not pinned: " (at m 0) (at m 2) "\n" (at r 2)))))
+        (run-pins (cdr cases) cc dir (+ done 1)))))
+
+  ;; An unmodified header must pass the same compile used by all fault cases.
+  (def check-pins ((cc str) (dir str)) -> bool (!io !exec !fs !fs-ro)
+    (run-pin-control cc dir)
+    (let ((pins (run-pins (pin-mutants) cc dir 0)))
+      (if (not (= pins 21)) (error "layout_v2 ABI pin inventory drift"))
+      (print (cat "[PASS] layout_v2 ABI pins: control exit 0, " (str pins) "/21 drifts rejected"))
+      t))
+)
