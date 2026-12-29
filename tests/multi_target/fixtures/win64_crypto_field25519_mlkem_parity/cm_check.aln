@@ -1,0 +1,85 @@
+;;; Shared byte helpers for the field25519 and ML-KEM parity fixtures.
+;;; Every output is pinned with its full hex or digest, FNV-1a 32 and CRC-32.
+(module cm_check
+  (import crypto_sha3 :as s3)
+  (import str :as s)
+  (export hex unhex rep pat flip fnv crc sha3hex
+          fmt-ok fmt-large fmt-err fmt-status row finish)
+
+  ;; Hex encode opaque bytes.
+  (def hex ((v str)) -> str (s/bytes-to-hex v))
+
+  ;; Decode hex, failing closed on invalid input.
+  (def unhex ((v str)) -> str
+    (let ((x (s/hex-to-bytes v))) (if (stringp x) x (error "wrong reference hex"))))
+
+  ;; n copies of byte b.
+  (def rep ((b i64) (n i64)) -> str
+    (if (fx<= n 0) "" (strbuf-to-str (rep-loop (strbuf-new n) b n))))
+
+  ;; Append n copies of byte b.
+  (def- rep-loop ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (rep-loop (strbuf-push-byte! sb b) b (fx- n 1))))
+
+  ;; Deterministic pattern: byte i is (i*a+b) mod 256.
+  (def pat ((n i64) (a i64) (b i64)) -> str
+    (strbuf-to-str (pat-loop (strbuf-new n) 0 n a b)))
+
+  ;; Append pattern bytes.
+  (def- pat-loop ((sb !strbuf) (i i64) (n i64) (a i64) (b i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (pat-loop (strbuf-push-byte! sb (fxand (fx+ (fx* i a) b) 255)) (fx+ i 1) n a b)))
+
+  ;; s with the lowest bit of byte i flipped.
+  (def flip ((v str) (i i64)) -> str
+    (cat (sub v 0 i) (bytes-byte (fxxor (byte v i) 1)) (sub v (fx+ i 1) (len v))))
+
+  ;; FNV-1a 32 of data starting from h.
+  (def fnv-loop ((v str) (i i64) (h i64)) -> i64
+    (if (fx>= i (len v)) h
+      (fnv-loop v (fx+ i 1) (fxand (fx* (fxxor h (byte v i)) 16777619) 4294967295))))
+
+  ;; FNV-1a 32 of the whole buffer.
+  (def fnv ((v str)) -> i64 (fnv-loop v 0 2166136261))
+
+  ;; One CRC-32 (IEEE) step for a single bit.
+  (def- crc-bit ((c i64)) -> i64
+    (if (fx= (fxand c 1) 0) (fxshr c 1) (fxxor (fxshr c 1) 3988292384)))
+
+  ;; CRC-32 byte step over the 8 bits of b (xor once, then 8 shifts).
+  (def- crc-byte ((c i64) (k i64)) -> i64
+    (if (fx= k 8) c (crc-byte (crc-bit c) (fx+ k 1))))
+
+  ;; CRC-32 of data starting from the running value c.
+  (def crc-loop ((v str) (i i64) (c i64)) -> i64
+    (if (fx>= i (len v)) (fxxor c 4294967295)
+      (crc-loop v (fx+ i 1) (crc-byte (fxxor c (byte v i)) 0))))
+
+  ;; CRC-32 (IEEE 802.3) of the whole buffer.
+  (def crc ((v str)) -> i64 (crc-loop v 0 4294967295))
+
+  ;; SHA3-256 hex of data.
+  (def sha3hex ((v str)) -> str (hex (s3/sha3-256 v)))
+
+  ;; Small buffer value: full hex plus SHA3, FNV and CRC digests.
+  (def fmt-ok ((v str)) -> str
+    (cat (hex v) ":" (sha3hex v) ":" (str (fnv v)) ":" (str (crc v))))
+
+  ;; Large buffer value: length plus SHA3, FNV and CRC digests of the entire buffer.
+  (def fmt-large ((v str)) -> str
+    (cat (str (len v)) ":" (sha3hex v) ":" (str (fnv v)) ":" (str (crc v))))
+
+  ;; Refusal value: error hex plus FNV and CRC digests.
+  (def fmt-err ((e str)) -> str
+    (cat "ERR:" (hex e) ":" (str (fnv e)) ":" (str (crc e))))
+
+  ;; Status value: tag plus digests of the input bytes.
+  (def fmt-status ((tag str) (v str)) -> str
+    (cat tag ":" (sha3hex v) ":" (str (fnv v)) ":" (str (crc v))))
+
+  ;; One labelled row.
+  (def row ((k str) (v str)) -> (pair str str) (cons k v))
+
+  ;; Emit the transcript and the terminal marker.
+  (def finish ((text str)) -> i64 (!io !exec)
+    (progn (write-stdout text) (write-stdout "complete\n") 0)))
