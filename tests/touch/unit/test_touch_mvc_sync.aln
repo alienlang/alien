@@ -231,7 +231,9 @@
                        (= (clientstate-follows s-late) 1)
                        (= (mmvc/touchsynccursor-last-seq (clientstate-cur s-late)) 3)))
              (chk "session revoke delivered SyncRevoked"
-                  (mmvc/touchsynccursor-needs-resync (clientstate-cur s-web-rev)))
+                  (and (match (mmvc/parse-mvc-sse-frame rev-sse)
+                         ((mmvc/SyncRevoked) t) (_ nil))
+                       (mmvc/touchsynccursor-needs-resync (clientstate-cur s-web-rev))))
              ;; Adversarial SSE/JSON hardening tests (w5-mvc-sse-fuzz closure)
              (chk "reject embedded NUL byte in SSE"
                   (match (mmvc/parse-mvc-sse-frame (cat "event: mvc-op\ndata: {\"ch\":\"a\"" (bytes-byte 0) "}\n\n"))
