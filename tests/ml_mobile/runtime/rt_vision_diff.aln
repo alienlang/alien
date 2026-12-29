@@ -1,5 +1,5 @@
 ;;; tests/ml_mobile/runtime/rt_vision_diff.aln -- Pure-Alien Wave 6 vision single-op differential tester.
-;;; Executes all 8 vision op families through the white-box mini_env bridge against ref_vision.aln vectors.
+;;; Runs bit-exact vision differential vectors and calls the compiled leaves directly at their ABI boundaries.
 
 (module rt_vision_diff
   (import rt_ffi_common :as fc)
@@ -21,6 +21,17 @@
 
   (extern-c c-enc-spans "ampk_enc_spans"
             ((tensors c-ptr) (plan c-ptr) (mem c-ptr) (weights c-ptr) (r2 c-ptr) (k i64) (spans c-ptr)) -> c-ptr)
+
+  (extern-c c-axis "ampk_vis_e10_axis_coefs"
+            ((n i64) (big-n i64) (o i64) (km i64) (lo c-ptr) (lo-n i64) (k c-ptr) (k-n i64)) -> i64)
+  (extern-c c-hrow "ampk_vis_e10_hrow"
+            ((lo c-ptr) (lo-n i64) (xl c-ptr) (xl-n i64) (xk c-ptr) (xk-n i64)
+             (src c-ptr) (src-n i64) (out c-ptr) (out-n i64) (s i64) (km i64)) -> i64)
+  (extern-c c-image-norm "ampk_vis_e10_image_norm"
+            ((src c-ptr) (src-n i64) (out c-ptr) (out-n i64) (lut c-ptr) (lut-n i64) (s i64) (clip i64)) -> i64)
+  (extern-c c-attn "ampk_full_attn_rows"
+            ((q c-ptr) (qn i64) (k c-ptr) (kn i64) (v c-ptr) (vn i64) (out c-ptr) (on i64)
+             (g c-ptr) (gn i64) (pack c-ptr) (pn i64) (sums c-ptr) (sn i64) (begin i64) (end i64) (scale f32)) -> i64)
 
   (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
   (extern-c c-madvise "madvise" ((addr c-ptr) (n u64) (advice i32)) -> i32)
@@ -115,15 +126,139 @@
          (progn (md/wr-u32 o 32 0) (= (call-vis-op o a buf out 64 100 buf 19 0 5 0 0) 8))
          (progn (md/wr-u32 o 0 34) (= (call-vis-op o a buf out 64 100 buf 31 0 8 0 0) 8))))
 
+  ;; Report the specific compiled-leaf sub-check and retain its result.
+  (def- boundary-ok ((name str) (ok bool)) -> bool !io
+    (if ok t (progn (print-err (cat "[FAIL] vision native boundary: " name)) nil)))
+
+  ;; Op 33, mode 1: stride 16 is shorter than one 20-byte row. Only a single row may ignore it.
+  (def- pool-stride-boundary ((o int) (a int) (src int) (out int)) -> bool !ffi
+    (ffi-memset o 0 64) (ffi-memset a 0 100) (ffi-memset src 0 64)
+    (md/wr-u32 o 0 33) (md/wr-u32 o 32 1) (md/wr-u32 a 44 5) (md/wr-u32 a 88 1)
+    (ffi-write-f32 src 16 7.0)
+    (let ((one (call-vis-op o a 0 out 64 100 src 64 0 5 16 0)))
+      (md/wr-u32 a 88 2)
+      (and (= one 0) (f64= (ffi-read-f32 out 16) 7.0)
+           (= (call-vis-op o a 0 out 64 100 src 64 0 5 16 0) 1))))
+
   ;; Allocate only the small scratch spans needed by the raw ABI boundary cases.
   (def- check-vision-boundaries () -> bool (!io !ffi)
     (let* ((sz (c-vis-ws-size 2))
            (ws (fc/xalloc sz)) (st (fc/xalloc 64)) (buf (fc/xalloc 64))
            (out (fc/xalloc 64)) (a (fc/xalloc 100))
            (ok (and (not (= ws 0)) (not (= st 0)) (not (= buf 0)) (not (= out 0)) (not (= a 0))
-                    (resize-boundaries st ws sz buf out) (op-boundaries st a buf out))))
+                    (boundary-ok "resize ABI" (resize-boundaries st ws sz buf out))
+                    (boundary-ok "dispatch ABI" (op-boundaries st a buf out))
+                    (boundary-ok "POOL short stride, one vs two rows" (pool-stride-boundary st a buf out)))))
       (fc/xfree a) (fc/xfree out) (fc/xfree buf) (fc/xfree st) (fc/xfree ws)
       (if ok t (progn (print-err "[FAIL] vision raw ABI boundaries") nil))))
+
+  ;; A one-pixel axis needs only one tap, so neither limit can be hidden by the other or by a buffer guard.
+  (def- axis-limits () -> bool (!io !ffi)
+    (let ((p (fc/xalloc (fx+ 4 (fx* 4 16386)))))
+      (if (= p 0) (boundary-ok "axis scratch allocation" nil)
+        (let* ((k (ffi-ptr-add p 4)) (kn (fx* 4 16386))
+               (big (boundary-ok "axis big_n 16777216/16777217"
+                      (and (= (c-axis 1 16777216 0 1 p 4 k kn) 1)
+                           (= (ffi-read-u32 k 0) 4194304)
+                           (= (c-axis 1 16777217 0 1 p 4 k kn) 0))))
+               (km (boundary-ok "axis kmax 16385/16386"
+                     (and (= (c-axis 1 1 0 16385 p 4 k kn) 1) (= (c-axis 1 1 0 16386 p 4 k kn) 0)))))
+          (fc/xfree p) (and big km)))))
+
+  ;; Every output pixel reads the first source pixel through one Q22 unit tap.
+  (def- fill-hrow-taps ((xl int) (xk int) (i i64)) -> i64 !ffi
+    (if (fx= i 4097) 0
+      (let ((off (fx* i 4)))
+        (md/wr-u32 xl off 1) (md/wr-u32 xk off 4194304)
+        (fill-hrow-taps xl xk (fx+ i 1)))))
+
+  ;; Provide enough coefficient and pixel storage even for the rejected horizontal row.
+  (def- hrow-limits () -> bool (!io !ffi)
+    (let* ((n4 (fx* 4097 4)) (n3 (fx* 4097 3)) (p (fc/xalloc (fx+ (fx* 3 n4) (fx+ 12289 n3)))))
+      (if (= p 0) (boundary-ok "hrow scratch allocation" nil)
+        (let* ((xl (ffi-ptr-add p n4)) (xk (ffi-ptr-add xl n4)) (src (ffi-ptr-add xk n4))
+               (out (ffi-ptr-add src 12289)))
+          (fill-hrow-taps xl xk 0) (ffi-write-u8 src 2 91)
+          (let* ((w (boundary-ok "hrow s 4096/4097"
+                      (and (= (c-hrow p n4 xl n4 xk n4 src 3 out n3 4096 1) 1)
+                           (= (ffi-read-u8 out 12287) 91)
+                           (= (c-hrow p n4 xl n4 xk n4 src 3 out n3 4097 1) 0))))
+                 (sl (boundary-ok "hrow source bytes 12288/12289"
+                       (and (= (c-hrow p n4 xl n4 xk n4 src 12288 out n3 1 1) 1)
+                            (= (c-hrow p n4 xl n4 xk n4 src 12289 out n3 1 1) 0)))))
+            (fc/xfree p) (and w sl))))))
+
+  ;; The resize leaf must refuse 4097 before writing taps, not just fail later at the hrow limit.
+  (def- resize-limit () -> bool (!io !ffi)
+    (let* ((n (fx* 3 (fx* 4097 4097))) (wn (c-vis-ws-size 4097))
+           (p (fc/xalloc (fx+ 40 (fx+ wn n)))))
+      (if (= p 0) (boundary-ok "resize workspace allocation" nil)
+        (let* ((src (ffi-ptr-add p 32)) (ws (ffi-ptr-add p 40)) (out (ffi-ptr-add ws wn)))
+          (ffi-write-u8 src 2 91)
+          (init-state p 7 4096 1 1 3)
+          (let ((last (fx- (fx* 3 (fx* 4096 4096)) 1))
+                (rc (c-vis-step p 32 ws wn ws wn src 3 out n)))
+            (let ((at-limit (and (= rc 0) (= (ffi-read-u8 out last) 91))))
+            (init-state p 7 4097 1 1 3) (md/wr-u32 p 20 165)
+            (let ((over (and (= (c-vis-step p 32 ws wn ws wn src 3 out n) -8) (= (ffi-read-u32 p 20) 165))))
+              (fc/xfree p) (boundary-ok "resize s 4096/4097" (and at-limit over)))))))))
+
+  ;; Set all four byte strides, the query geometry and the key count.
+  (def- init-attn ((g int) (stride i64) (rows i64) (heads i64) (kvh i64) (hd i64) (keys i64)) -> i64 !ffi
+    (ffi-write-i64 g 0 stride) (ffi-write-i64 g 8 stride) (ffi-write-i64 g 16 stride) (ffi-write-i64 g 24 stride)
+    (ffi-write-i64 g 32 rows) (ffi-write-i64 g 40 heads) (ffi-write-i64 g 48 kvh)
+    (ffi-write-i64 g 56 hd) (ffi-write-i64 g 64 keys)
+    0)
+
+  ;; Spans fit 272 dimensions or three 16-dimension heads. Invalid geometry uses an empty work range so
+  ;; a guard regression cannot be masked by a later score/mix check.
+  (def- call-attn-edge ((p int) (g int) (hd i64) (heads i64) (kvh i64) (end i64)) -> i64 !ffi
+    (init-attn g 1088 1 heads kvh hd 2)
+    (c-attn p 1088 (ffi-ptr-add p 1088) 2176 (ffi-ptr-add p 3264) 2176 (ffi-ptr-add p 5440) 1088
+            g 72 (ffi-ptr-add g 72) 5200 (ffi-ptr-add g 5272) 4096 0 end 1.0))
+
+  ;; Every low alignment bit must cause refusal, not just a single odd dimension.
+  (def- attn-misaligned ((p int) (g int) (hd i64)) -> bool !ffi
+    (or (fx= hd 32) (and (= (call-attn-edge p g hd 1 1 0) 1) (attn-misaligned p g (fx+ hd 1)))))
+
+  ;; Scores 0 and the cutoff (0xC2CFF1B4) plus or minus one ULP; only key 2 contributes to output lane 0.
+  (def- attn-cutoff-case ((p int) (g int) (score i64) (want i64)) -> bool !ffi
+    (md/wr-u32 (ffi-ptr-add p 1088) 1088 score)
+    (and (= (call-attn-edge p g 16 1 1 1) 0) (= (ffi-read-u32 (ffi-ptr-add p 5440) 0) want)))
+
+  ;; Check min/max head width, alignment, divisibility and the exp underflow cutoff in the compiled attention leaf.
+  (def- attn-limits () -> bool (!io !ffi)
+    (let ((p (fc/xalloc 15896)))
+      (if (= p 0) (boundary-ok "attention scratch allocation" nil)
+        (let* ((g (ffi-ptr-add p 6528))
+               (hd (boundary-ok "attention hd 15/16 and 256/257/272"
+                     (and (= (call-attn-edge p g 15 1 1 0) 1) (= (call-attn-edge p g 16 1 1 1) 0)
+                          (= (call-attn-edge p g 256 1 1 1) 0) (= (call-attn-edge p g 257 1 1 0) 1)
+                          (= (call-attn-edge p g 272 1 1 0) 1))))
+               (align (boundary-ok "attention hd alignment (17..31)" (attn-misaligned p g 17)))
+               (mod-ok (boundary-ok "attention 2/3 query heads over 2 KV heads"
+                         (and (= (call-attn-edge p g 16 2 2 2) 0) (= (call-attn-edge p g 16 3 2 0) 1)))))
+          (ffi-write-f32 p 0 1.0)
+          (ffi-write-f32 (ffi-ptr-add p 3264) 1088 1.0)
+          (let ((cut (boundary-ok "attention weigh cutoff (adjacent F32 scores)"
+                       (and (attn-cutoff-case p g 3268407733 0) (attn-cutoff-case p g 3268407732 0)
+                            (attn-cutoff-case p g 3268407731 1)))))
+            (fc/xfree p) (and hd align mod-ok cut))))))
+
+  ;; Compare four full query rows so the multi-row score/mix loops also traverse the 1024-byte head.
+  (def- diff-wide-attn ((buf int) (blen i64) (cur int) (okp int)) -> bool (!io !ffi)
+    (let ((p (fc/xalloc 25752)))
+      (if (= p 0) (boundary-ok "wide attention allocation" nil)
+        (let* ((k (ffi-ptr-add p 4096)) (v (ffi-ptr-add k 2048)) (out (ffi-ptr-add v 2048))
+               (want (ffi-ptr-add out 4096)) (g (ffi-ptr-add want 4096))
+               (pack (ffi-ptr-add g 72)) (sums (ffi-ptr-add pack 5200)))
+          (init-attn g 1024 4 1 1 256 2)
+          (ffi-memset out 165 4096)
+          (let ((ok (and (md/read-hex-u32s buf blen cur okp p 1024) (md/read-hex-u32s buf blen cur okp k 512)
+                         (md/read-hex-u32s buf blen cur okp v 512) (md/read-hex-u32s buf blen cur okp want 1024)
+                         (md/check-rc "ATTN_4X256" (c-attn p 4096 k 2048 v 2048 out 4096 g 72 pack 5200 sums 4096 0 1 1.0) 0)
+                         (md/check-u32-bits "ATTN_4X256" out want 1024))))
+            (fc/xfree p) ok)))))
 
   ;; Resize a strided image. A workspace or an image one byte short must be refused.
   (def- c-vis-resize ((arch i64) (s i64) (rgb int) (w i64) (h i64) (stride i64) (out int)) -> i64 (!io !ffi)
@@ -739,7 +874,41 @@
         (if ok (progn (print "[PASS] vision operand spans: buffer, tensor and single-row views of the second record") t)
           (progn (print-err "[FAIL] vision operand spans") nil)))))
 
-  ;; Map the largest region a validated package may have. Only the pages of the 8191 rows are ever touched.
+  ;; IMAGE_NORM touches three output floats, even when its advertised output span is 1 GiB.
+  (def- norm-limits ((p int)) -> bool (!io !ffi)
+    (let* ((src (ffi-ptr-add p (fx+ 1073741824 4096))) (lut (ffi-ptr-add src 4096)))
+      (let ((a (boundary-ok "IMAGE_NORM LUT length 255/256/257"
+                 (and (= (c-image-norm src 3 p 3 lut 255 1 0) 1)
+                      (= (c-image-norm src 3 p 3 lut 256 1 0) 0)
+                      (f64= (ffi-read-f32 p 8) -1.0)
+                      (= (c-image-norm src 3 p 3 lut 257 1 0) 1))))
+            (b (boundary-ok "IMAGE_NORM CHW length 268435456/268435457"
+                 (and (= (c-image-norm src 3 p 268435456 lut 256 1 0) 0)
+                      (= (c-image-norm src 3 p 268435457 lut 256 1 0) 1)))))
+        (and a b))))
+
+  ;; All six in-cap operands resolve. The caller owns extra sentinel slots so a seventh write is detectable.
+  (def- six-spans-ok ((out int) (addr int) (i i64)) -> bool !ffi
+    (if (fx= i 6) (sentinel-ok out 192 256)
+      (and (span-ok out i addr 64 20 1) (six-spans-ok out addr (fx+ i 1)))))
+
+  ;; A raw PLAN record with six/seven operands sharing view 0 (single-row mode with stored row count 0).
+  (def- operand-limit-case ((p int) (n i64)) -> bool !ffi
+    (let ((rec (ffi-ptr-add p 48)) (mem (ffi-ptr-add p 112)) (buf (ffi-ptr-add p 152)) (out (ffi-ptr-add p 216)))
+      (md/wr-u32 rec 4 n) (ffi-memset out 165 256)
+      (and (= (c-enc-spans 0 p mem 0 buf 0 out) rec) (six-spans-ok out buf 0))))
+
+  ;; Only view 0 is present, with a 20-byte stride and a 64-byte backing buffer.
+  (def- operand-limit () -> bool (!io !ffi)
+    (let ((p (fc/xalloc 472)))
+      (if (= p 0) (boundary-ok "encoder span allocation" nil)
+        (progn
+          (md/wr-u32 p 8 1) (md/wr-u32 p 20 2) (md/wr-u32 p 32 20)
+          (ffi-write-i64 p 144 64)
+          (let* ((six (operand-limit-case p 6)) (seven (operand-limit-case p 7)))
+            (fc/xfree p) (boundary-ok "encoder operand cap 6/7 and single-row view" (and six seven)))))))
+
+  ;; Map the largest region a validated package may have. Only the sparse rows and a few norm pages are touched.
   (def- check-sparse-region ((e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
     (let* ((n (fx* 2 (fx* (sparse-rows) (sparse-stride)))) (mac (fc/is-darwin-p))
            ;; MAP_PRIVATE | MAP_ANON | MAP_NORESERVE.
@@ -747,8 +916,8 @@
       (if (or (= p 0) (= p -1) (= p 18446744073709551615))
         (progn (print-err "[FAIL] vision sparse region: mmap of 4 GiB failed") nil)
         ;; MADV_NOHUGEPAGE: with 2 MiB pages each touched row would commit four rows' worth of zeros.
-        (let* ((_ (if mac 0 (c-madvise p n 15))) (ok (sparse-ops-ok e vs ints pp p)) (rc (c-munmap p n)))
-          (if (and ok (fx= rc 0))
+        (let* ((_ (if mac 0 (c-madvise p n 15))) (norm (norm-limits p)) (ok (sparse-ops-ok e vs ints pp p)) (rc (c-munmap p n)))
+          (if (and norm ok (fx= rc 0))
             (progn (print (cat "[PASS] vision sparse region: CLS_PREPEND, POOL, L2_NORM and IMAGE_NORM over "
                                (str (sparse-rows)) " rows " (str (sparse-stride)) " B apart in " (str n) " B")) t)
             (progn (print-err "[FAIL] vision sparse region: an op over a view above 1 GiB differs") nil))))))
@@ -756,6 +925,7 @@
   ;; Dispatch one named vision differential op case.
   (def- dispatch-vision-op ((op str) (buf int) (blen i64) (cur int) (okp int) (e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
     (cond
+      ((equal op "ATTN_4X256") (diff-wide-attn buf blen cur okp))
       ((equal op "RESIZE") (diff-resize buf blen cur okp))
       ((equal op "IMAGE_NORM") (diff-image-norm buf blen cur okp e vs ints pp))
       ((equal op "PATCH_EMBED") (diff-patch-embed buf blen cur okp e vs ints pp))
@@ -815,11 +985,13 @@
                        ((or (not (equal hdr "COUNT")) (not (md/ok-p okp)) (fx<= cnt 0))
                         (progn (print-err "[FAIL] vision diff-ops invalid COUNT header") 1))
                        ((not (and (check-admit (admit-cases) t) (check-vision-boundaries)
+                                  (axis-limits) (hrow-limits) (resize-limit) (attn-limits) (operand-limit)
                                   (check-view-offsets (offset-cases) env vs ints pp t)
                                   (check-operands env vs ints pp)
                                   (check-sparse-region env vs ints pp))) 1)
                        ((run-cases-loop 0 cnt buf blen cur okp env vs ints pp)
-                        (progn (print (bytes-concat (list "[PASS] vision diff-ops: " (str cnt) " cases bit-exact with ref_vision.aln"))) 0))
+                        (progn (print "[PASS] vision compiled leaf boundaries: resize, norm, pool, attention and operand spans")
+                               (print (bytes-concat (list "[PASS] vision diff-ops: " (str cnt) " cases bit-exact with Pure Alien references"))) 0))
                        (t 1))))))
           (md/mini-free env)
           (fc/xfree pp)
