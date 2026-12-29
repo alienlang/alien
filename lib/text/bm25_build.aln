@@ -989,35 +989,64 @@
   ;; Finalization: worst-case O(V log V) merge sort + zero-dest typed CSR scatter
   ;; ---------------------------------------------------------------------------
 
-  ;; Fills pk[tid] with the first 7 bytes of each term, big-endian and zero-padded, which orders most term pairs alone.
-  (def- fill-prefix-keys ((pk !i64-vec) (tb u8-vec) (tspan i32-vec) (tid i64) (j i64) (acc i64)) -> i64-vec
+  ;; Reads a zero-padded 7-byte prefix, using byte loads only at the end of the buffer.
+  (def- prefix-key ((tb u8-vec) (lo i64) (n i64) (left i64) (acc i64)) -> i64
     (cond
-      ((fx>= tid (i64-vec-len pk)) pk)
-      ((fx>= j 7) (fill-prefix-keys (i64-vec-set pk tid acc) tb tspan (fx+ tid 1) 0 0))
-      (t (let* ((base (fxshl tid 2)) (p (fx+ (i32-vec-ref tspan base) j)))
-           (fill-prefix-keys pk tb tspan tid (fx+ j 1)
-             (fxor (fxshl acc 8) (if (fx< p (i32-vec-ref tspan (fx+ base 1))) (u8-vec-ref tb p) 0)))))))
+      ((fx= n 0) (fxshl acc (fxshl left 3)))
+      ((and (fx= left 7) (fx<= (fx+ lo 7) (u8-vec-len tb)))
+       (let ((key (u64-shr (u64-bswap (u8-vec-u56-at tb lo)) 8)))
+         (if (fx>= n 7)
+           (u64->fx key)
+           (let ((pad (fxshl (fx- 7 n) 3)))
+             (u64->fx (u64-shl (u64-shr key pad) pad))))))
+      (t (prefix-key tb (fx+ lo 1) (fx- n 1) (fx- left 1) (fxor (fxshl acc 8) (u8-vec-ref tb lo))))))
 
-  ;; True iff term a sorts before term b, reading the term bytes only when their first 7 bytes agree.
+  ;; Fills pk[tid] with the first 7 bytes of each term, big-endian and zero-padded.
+  (def- fill-prefix-keys ((pk !i64-vec) (tb u8-vec) (tspan i32-vec) (tid i64)) -> i64-vec
+    (if (fx>= tid (i64-vec-len pk))
+      pk
+      (let* ((base (fxshl tid 2)) (lo (i32-vec-ref tspan base)) (hi (i32-vec-ref tspan (fx+ base 1))))
+        (fill-prefix-keys (i64-vec-set pk tid (prefix-key tb lo (fx- hi lo) 7 0)) tb tspan (fx+ tid 1)))))
+
+  ;; Compares suffixes of two terms with equal cached prefixes, eight bytes at a time.
+  (def- suffix-lt? ((tb u8-vec) (a i64) (ae i64) (b i64) (be i64)) -> bool
+    (cond
+      ((fx>= a ae) (fx< b be))
+      ((fx>= b be) nil)
+      ((and (fx<= (fx+ a 8) ae) (fx<= (fx+ b 8) be))
+       (let ((wa (u8-vec-u64-at tb a)) (wb (u8-vec-u64-at tb b)))
+         (if (u64= wa wb)
+           (suffix-lt? tb (fx+ a 8) ae (fx+ b 8) be)
+           (u64< (u64-bswap wa) (u64-bswap wb)))))
+      (t
+       (let ((ca (u8-vec-ref tb a)) (cb (u8-vec-ref tb b)))
+         (if (fx= ca cb) (suffix-lt? tb (fx+ a 1) ae (fx+ b 1) be) (fx< ca cb))))))
+
+  ;; Equal keys settle the common prefix, so compare only the bytes at and after offset 7.
   (def- term-lt? ((tb u8-vec) (tspan i32-vec) (pk i64-vec) (a i64) (b i64)) -> bool
     (let ((ka (t64-ref pk a)) (kb (t64-ref pk b)))
       (if (fx= ka kb)
-        (let ((ba (fxshl a 2)) (bb (fxshl b 2)))
-          (fx< (tok/cmp-u8-slices tb (i32-vec-ref tspan ba) (i32-vec-ref tspan (fx+ ba 1))
-                                  (i32-vec-ref tspan bb) (i32-vec-ref tspan (fx+ bb 1)))
-               0))
+        (let* ((ba (fxshl a 2)) (bb (fxshl b 2))
+               (ae (i32-vec-ref tspan (fx+ ba 1))) (be (i32-vec-ref tspan (fx+ bb 1)))
+               (as (fx+ (i32-vec-ref tspan ba) 7)) (bs (fx+ (i32-vec-ref tspan bb) 7)))
+          (if (or (fx>= as ae) (fx>= bs be))
+            (fx< (fx- ae as) (fx- be bs))
+            (suffix-lt? tb as ae bs be)))
         (fx< ka kb))))
 
   ;; Merges adjacent sorted runs src[i..ie) and src[j..je), then every later pair of w-long runs, into dst.
   (def- merge-vocab-pass ((dst !i32-vec) (src &i32-vec) (tb u8-vec) (tspan i32-vec) (pk i64-vec) (w i64)
                           (i i64) (ie i64) (j i64) (je i64)) -> !i32-vec
     (cond
-      ((or (fx< i ie) (fx< j je))
-       (let* ((left (or (fx>= j je) (and (fx< i ie) (term-lt? tb tspan pk (i32-vec-ref src i) (i32-vec-ref src j)))))
-              ((d1 !i32-vec) (i32-vec-set dst (fx+ i (fx- j ie)) (i32-vec-ref src (if left i j)))))
-         (if left
-           (merge-vocab-pass d1 src tb tspan pk w (fx+ i 1) ie j je)
-           (merge-vocab-pass d1 src tb tspan pk w i ie (fx+ j 1) je))))
+      ((and (fx< i ie) (fx< j je))
+       (let ((a (i32-vec-ref src i)) (b (i32-vec-ref src j)) (out (fx+ i (fx- j ie))))
+         (if (term-lt? tb tspan pk a b)
+           (merge-vocab-pass (i32-vec-set dst out a) src tb tspan pk w (fx+ i 1) ie j je)
+           (merge-vocab-pass (i32-vec-set dst out b) src tb tspan pk w i ie (fx+ j 1) je))))
+      ((fx< i ie)
+       (merge-vocab-pass (i32-vec-set dst (fx+ i (fx- j ie)) (i32-vec-ref src i)) src tb tspan pk w (fx+ i 1) ie j je))
+      ((fx< j je)
+       (merge-vocab-pass (i32-vec-set dst j (i32-vec-ref src j)) src tb tspan pk w i ie (fx+ j 1) je))
       ((fx>= je (i32-vec-len src)) dst)
       (t (let* ((n (i32-vec-len src)) (nie (lim/min-i64 n (fx+ je w))))
            (merge-vocab-pass dst src tb tspan pk w je nie nie (lim/min-i64 n (fx+ nie w)))))))
@@ -1035,7 +1064,7 @@
   ;; Sorts term ids [0..nt) lexicographically by merge sort in O(nt log nt) worst-case comparisons.
   (def- sort-vocab ((tb u8-vec) (tspan i32-vec) (nt i64)) -> i32-vec
     (merge-vocab-loop (fill-iota (i32-vec-make nt 0) 0 nt) (i32-vec-make nt 0) tb tspan
-                      (fill-prefix-keys (i64-vec-make nt 0) tb tspan 0 0 0) 1))
+                      (fill-prefix-keys (i64-vec-make nt 0) tb tspan 0) 1))
 
   ;; Copies bytes tb[a..b) into sb.
   (def- push-u8-span! ((tb u8-vec) (a i64) (b i64) (sb !strbuf)) -> !strbuf

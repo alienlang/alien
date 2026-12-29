@@ -2035,9 +2035,80 @@
          (fx> (len a) 2) (fx> (len n) 2) (fx= (fx+ (len o) (len a)) (fx+ (len c) (len e))) (fx= (fx+ (len n) (len a)) (len c))
          (equal (funcall run "(wide AND pad) AND front") (funcall run "wide AND pad AND front")))))
 
+;; Tests all sorted slots and their live lookups, not just the set of indexed terms.
+(def- vocab-order? ((idx bm25/Bm25Index) (words (list str)) (tid i64)) -> bool
+  (if (null words)
+    (fx= tid (bm25/bm25index-num-terms idx))
+    (let ((w (car words)))
+      (and (equal w (bm25/bm25-term-at idx tid))
+           (fx= tid (bm25/bm25-lookup-term idx w))
+           (vocab-order? idx (cdr words) (fx+ tid 1))))))
+
+;; Emits distinct 128-byte terms. With 63 terms plus a 127-byte word and a final 'z', the term buffer is exactly full.
+(def- full-vocab-bytes ((prefix str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i 163)
+    (strbuf-to-str out)
+    (full-vocab-bytes prefix (fx+ i 1)
+      (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! out prefix) (str i)) 32))))
+
+;; Covers partial prefix words, high UTF-8 bytes, equal 8-byte suffix chunks, both merge remainders and a full buffer.
+(def test-bm25-vocab-sort () -> bool
+  (let* ((mixed (vec "abcdefgabcdefghbram ab z abcdefgh abcdefgi abcdefgabcdefghcram a abcdef"
+                     "abc abcde abcd abcdefg abcdefgéabcdefg abcdefgzabcdefg abcdefgaa abcdefhaa" "" "a ab ab"))
+         (want (list "a" "ab" "abc" "abcd" "abcde" "abcdef" "abcdefg" "abcdefgaa" "abcdefgabcdefghbram"
+                     "abcdefgabcdefghcram" "abcdefgh" "abcdefgi" "abcdefgzabcdefg" "abcdefgéabcdefg" "abcdefhaa" "z"))
+         (pref (th/rep "r" 125))
+         (tail-doc (cat (full-vocab-bytes pref 100 (strbuf-new 8200)) (th/rep "a" 127) " z"))
+         (cfg (bm25/bm25-config 1.2 0.75 (bm25/make-tokopts nil nil 1 128))))
+    (and (match (bm25/bm25-build-cfg mixed cfg)
+           ((res/Ok idx)
+            (and (vocab-order? idx want 0)
+                 (equal (doc-term-positions idx "ab" 3) (list 1 2))
+                 (fx= 2 (bm25/bm25-term-df idx 1))))
+           (_ nil))
+         (match (bm25/bm25-build-cfg (vec tail-doc) cfg)
+           ((res/Ok idx)
+            (and (fx= 65 (bm25/bm25index-num-terms idx))
+                 (fx= 8192 (len (bcore/bm25index-term-bytes idx)))
+                 (equal (bm25/bm25-term-at idx 63) (cat pref "162"))
+                 (equal (bm25/bm25-term-at idx 64) "z")
+                 (equal (doc-term-positions idx "z" 0) (list 64))))
+           (_ nil)))))
+
+;; Checks sorted slots and lookups when the two terms arrive in either order.
+(def- vocab-prefix-pair? ((shorter str) (longer str)) -> bool
+  (let ((want (list shorter longer)))
+    (and (match (bm25/bm25-build (vec shorter longer))
+           ((res/Ok idx) (vocab-order? idx want 0))
+           (_ nil))
+         (match (bm25/bm25-build (vec longer shorter))
+           ((res/Ok idx) (vocab-order? idx want 0))
+           (_ nil)))))
+
+;; The shorter term ends in the byte loop for the first pair and just after an 8-byte suffix step for the second.
+(def- test-bm25-vocab-proper-prefix? () -> bool
+  (and (vocab-prefix-pair? "commonprefix1" "commonprefix10")
+       (vocab-prefix-pair? "abcdefgabcdefgh" "abcdefgabcdefgh0")))
+
+;; 63 * 128 + 122 + 6 fills the initial term buffer. The last term has no seventh byte to load.
+(def- test-bm25-vocab-six-byte-tail? () -> bool
+  (let* ((pref (th/rep "r" 125))
+         (doc (cat (full-vocab-bytes pref 100 (strbuf-new 8200)) (th/rep "a" 122) " zzzzzz"))
+         (cfg (bm25/bm25-config 1.2 0.75 (bm25/make-tokopts nil nil 1 128))))
+    (match (bm25/bm25-build-cfg (vec doc) cfg)
+      ((res/Ok idx)
+       (and (fx= 65 (bm25/bm25index-num-terms idx))
+            (fx= 8192 (len (bcore/bm25index-term-bytes idx)))
+            (equal (bm25/bm25-term-at idx 64) "zzzzzz")
+            (fx= 64 (bm25/bm25-lookup-term idx "zzzzzz"))))
+      (_ nil))))
+
 ;; Main entry point verifying BM25 oracle, 220-query BMW parity, BM25 features, HNSW core + bit-exact digest, and Hybrid search.
 (def main () -> str
   (cond
+    ((not (test-bm25-vocab-sort)) "FAIL: bm25 vocabulary order and offsets")
+    ((not (test-bm25-vocab-proper-prefix?)) "FAIL: bm25 vocabulary proper-prefix order")
+    ((not (test-bm25-vocab-six-byte-tail?)) "FAIL: bm25 vocabulary six-byte tail at buffer end")
     ((not (test-bm25-oracle?)) "FAIL: bm25 exact oracle")
     ((not (test-bmw-equivalence?)) "FAIL: block-max wand 220-query equivalence")
     ((not (test-bm25-features?)) "FAIL: bm25 features")
