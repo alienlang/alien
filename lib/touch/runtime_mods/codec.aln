@@ -571,7 +571,8 @@
           ((= opc (p/AM-BP-DESTROY))
            (if (> (fx+ p1 4) blen)
              (res/Err (p/AM-ERR-INVALID))
-             (bp-node-op (rd-u32 buf p1) (BpDestroy (rd-u32 buf p1)) (fx+ p1 4))))
+             (let ((nid (rd-u32 buf p1)))
+               (bp-node-op nid (BpDestroy nid) (fx+ p1 4)))))
           ((= opc (p/AM-BP-MOVE-CHILD))
            (if (> (fx+ p1 12) blen)
              (res/Err (p/AM-ERR-INVALID))
@@ -814,25 +815,26 @@
 
   ;; Validate per-kind AMEV record slots under profile, mirroring am_amev_decode_profile.
   (def- validate-amev-rec-profile ((profile i64) (ev AmevRecord)) -> (res/Result i64 i64)
-    (let ((k (amevrecord-kind ev))
-          (tid (amevrecord-target-node-id ev))
-          (hid (amevrecord-handler-id ev))
-          (a0 (amevrecord-arg0 ev))
-          (a1 (i32-view (amevrecord-arg1 ev)))
-          (a1u (amevrecord-arg1 ev))
-          (a2 (i32-view (amevrecord-arg2 ev)))
-          (a3 (i32-view (amevrecord-arg3 ev)))
-          (a4 (i32-view (amevrecord-arg4 ev)))
-          (a4u (amevrecord-arg4 ev))
-          (ax (amevrecord-aux-seq ev))
-          (txt (amevrecord-text ev))
-          (qmin (p/AM-Q4-COORD-MIN))
-          (qmax (p/AM-Q4-COORD-MAX)))
+    (let* ((k (amevrecord-kind ev))
+           (tid (amevrecord-target-node-id ev))
+           (hid (amevrecord-handler-id ev))
+           (a0 (amevrecord-arg0 ev))
+           (a1 (i32-view (amevrecord-arg1 ev)))
+           (a1u (amevrecord-arg1 ev))
+           (a2 (i32-view (amevrecord-arg2 ev)))
+           (a3 (i32-view (amevrecord-arg3 ev)))
+           (a4 (i32-view (amevrecord-arg4 ev)))
+           (a4u (amevrecord-arg4 ev))
+           (ax (amevrecord-aux-seq ev))
+           (txt (amevrecord-text ev))
+           (tlen (len txt))
+           (qmin (p/AM-Q4-COORD-MIN))
+           (qmax (p/AM-Q4-COORD-MAX)))
       (cond
         ((not (p/am-profile-event-admitted-p profile k)) (res/Err (p/AM-ERR-INVALID)))
         ((not (p/am-i-mob-in-range a0)) (res/Err (p/AM-ERR-INVALID)))
-        ((> (len txt) 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
-        ((and (> (len txt) 0) (not (amev-kind-has-str? k))) (res/Err (p/AM-ERR-INVALID)))
+        ((> tlen 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
+        ((and (> tlen 0) (not (amev-kind-has-str? k))) (res/Err (p/AM-ERR-INVALID)))
         ((not (utf8-valid? txt)) (res/Err (p/AM-ERR-UTF8)))
         ((and (not (= k (p/AM-EV-SCROLL))) (not (= k (p/AM-EV-VIEWPORT)))
               (not (= k (p/AM-EV-INSETS))) (not (= ax 0)))
@@ -872,14 +874,14 @@
         ((= k (p/AM-EV-NATIVE-EVENT))
          (if (or (= tid 0) (= hid 0) (not (= a4u 0))
                  (< a0 -2147483648) (> a0 2147483647)
-                 (> (len txt) (p/AM-NATIVE-EVENT-STR-MAX))
+                 (> tlen (p/AM-NATIVE-EVENT-STR-MAX))
                  (bytes-have-nul? txt))
            (res/Err (p/AM-ERR-INVALID))
            (res/Ok 0)))
         ((= k (p/AM-EV-LIFECYCLE))
          (if (or (not (= tid 0)) (not (= hid 0))
                  (< a0 (p/AM-LIFECYCLE-FOREGROUND)) (> a0 (p/AM-LIFECYCLE-THEME-DARK))
-                 (not (= a1u 0)) (not (= a2 0)) (not (= a4u 0)) (not (= ax 0)) (not (= (len txt) 0)))
+                 (not (= a1u 0)) (not (= a2 0)) (not (= a4u 0)) (not (= ax 0)) (not (= tlen 0)))
            (res/Err (p/AM-ERR-INVALID))
            (res/Ok 0)))
         ;; Wave 3 LONG_PRESS tightening: force a bound target and zero every
@@ -949,38 +951,46 @@
         ((= k (p/AM-EV-DEEP-LINK))
          (if (or (not (= tid 0)) (not (= hid 0))
                  (not (= a0 0)) (not (= a1u 0)) (not (= a2 0)) (not (= a4u 0))
-                 (< (len txt) 1) (> (len txt) 2048)
+                 (< tlen 1) (> tlen 2048)
                  (not (deep-link-route-valid? txt)))
            (res/Err (p/AM-ERR-INVALID))
            (res/Ok 0)))
         (t (res/Ok 0)))))
 
-  ;; Encode a list of AMEV records under profile enforcing the 1 MiB batch size cap.
-  (def- enc-amev-recs-profile ((profile i64) (evs (list AmevRecord)) (acc (list str)) (tot i64)) -> (res/Result (list str) i64)
+  ;; Exact wire size of AMEV records (20B header + 44B + text each), summed once so the strbuf is sized exactly.
+  ;; Saturates at one past the 1 MiB batch cap so adversarial lengths cannot overflow the sum.
+  (def- amev-wire-size ((evs (list AmevRecord)) (acc i64)) -> i64
     (if (null evs)
-      (res/Ok (reverse acc))
+      (fx+ (p/AM-AMEV-HDR-SIZE) acc)
+      (let ((nacc (fx+ acc (fx+ 44 (len (amevrecord-text (car evs)))))))
+        (if (> nacc 1048556) 1048577 (amev-wire-size (cdr evs) nacc)))))
+
+  ;; Append AMEV records under profile into a unique strbuf, enforcing the 1 MiB batch size cap.
+  (def- enc-amev-recs-sb ((profile i64) (evs (list AmevRecord)) (tot i64) (sb !strbuf)) -> (res/Result str i64)
+    (if (null evs)
+      (res/Ok (strbuf-to-str sb))
       (let ((ev (car evs)))
         (match (validate-amev-rec-profile profile ev)
           ((res/Err e) (res/Err e))
           ((res/Ok _)
            (let* ((txt (amevrecord-text ev))
                   (slen (len txt))
-                  (rec (bytes-concat (list (wr-u32 (fxor (fxand (amevrecord-kind ev) 255)
-                                                          (fxshl (fxand slen 65535) 16)))
-                                           (wr-u32 (amevrecord-target-node-id ev))
-                                           (wr-u32 (amevrecord-handler-id ev))
-                                           (wr-u32 (amevrecord-timestamp-ms ev))
-                                           (wr-i64 (amevrecord-arg0 ev))
-                                           (wr-i32 (amevrecord-arg1 ev))
-                                           (wr-i32 (amevrecord-arg2 ev))
-                                           (wr-i32 (amevrecord-arg3 ev))
-                                           (wr-i32 (amevrecord-arg4 ev))
-                                           (wr-u32 (amevrecord-aux-seq ev))
-                                           txt)))
-                  (nb (fx+ tot (len rec))))
+                  (nb (fx+ tot (fx+ 44 slen))))
              (if (> nb 1048576)
                (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE))
-               (enc-amev-recs-profile profile (cdr evs) (cons rec acc) nb))))))))
+               (let* (((sb1 !strbuf) (sb-u32 sb (fxor (fxand (amevrecord-kind ev) 255)
+                                                (fxshl (fxand slen 65535) 16))))
+                      ((sb2 !strbuf) (sb-u32 sb1 (amevrecord-target-node-id ev)))
+                      ((sb3 !strbuf) (sb-u32 sb2 (amevrecord-handler-id ev)))
+                      ((sb4 !strbuf) (sb-u32 sb3 (amevrecord-timestamp-ms ev)))
+                      ((sb5 !strbuf) (sb-i64 sb4 (amevrecord-arg0 ev)))
+                      ((sb6 !strbuf) (sb-u32 sb5 (amevrecord-arg1 ev)))
+                      ((sb7 !strbuf) (sb-u32 sb6 (amevrecord-arg2 ev)))
+                      ((sb8 !strbuf) (sb-u32 sb7 (amevrecord-arg3 ev)))
+                      ((sb9 !strbuf) (sb-u32 sb8 (amevrecord-arg4 ev)))
+                      ((sb10 !strbuf) (sb-u32 sb9 (amevrecord-aux-seq ev)))
+                      ((sb11 !strbuf) (strbuf-push-str! sb10 txt)))
+                 (enc-amev-recs-sb profile (cdr evs) nb sb11)))))))))
 
   ;; Encode an AmevPacket under profile into a byte-exact AMEV v1 buffer.
   (def encode-amev-profile ((profile i64) (pkt AmevPacket)) -> (res/Result str i64)
@@ -991,14 +1001,16 @@
         ((or (not (p/am-profile-valid-p profile)) (not (= (fxand flags (fx- 0 4)) 0))
              (> n (p/AM-MAX-EVENTS-PER-BATCH))) (res/Err (p/AM-ERR-INVALID)))
         (t
-         (let ((hdr (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMEV))
-                                        (wr-u32 (fxor (fxand (p/AM-PROTO-VERSION) 65535)
-                                                      (fxshl (fxand flags 65535) 16)))
-                                        (wr-u32 (amevpacket-view-epoch pkt))
-                                        (wr-u32 (amevpacket-last-applied-frame-seq pkt))
-                                        (wr-u32 n)))))
-           (let-result ((parts (enc-amev-recs-profile profile evs nil (p/AM-AMEV-HDR-SIZE))))
-             (res/Ok (bytes-concat (cons hdr parts)))))))))
+         (let* ((size (amev-wire-size evs 0))
+                (cap (if (> size 1048576) 1048576 size))
+                ((sb0 !strbuf) (strbuf-new cap))
+                ((sb1 !strbuf) (sb-u32 sb0 (p/AM-MAGIC-AMEV)))
+                ((sb2 !strbuf) (sb-u32 sb1 (fxor (fxand (p/AM-PROTO-VERSION) 65535)
+                                          (fxshl (fxand flags 65535) 16))))
+                ((sb3 !strbuf) (sb-u32 sb2 (amevpacket-view-epoch pkt)))
+                ((sb4 !strbuf) (sb-u32 sb3 (amevpacket-last-applied-frame-seq pkt)))
+                ((sb5 !strbuf) (sb-u32 sb4 n)))
+           (enc-amev-recs-sb profile evs (p/AM-AMEV-HDR-SIZE) sb5))))))
 
   ;; Encode an AmevPacket under AM_PROFILE_LEGACY_V1 into a byte-exact AMEV v1 buffer.
   (def encode-amev ((pkt AmevPacket)) -> (res/Result str i64)
@@ -1079,10 +1091,18 @@
     (code-epoch i64)
     (effects (list AmefRecord)))
 
-  ;; Encode AMEF records of profile-admitted effect kinds while enforcing the 256 KiB cap.
-  (def- enc-amef-recs ((profile i64) (es (list AmefRecord)) (acc (list str)) (tot i64)) -> (res/Result (list str) i64)
+  ;; Exact wire size of AMEF records (16B header + 8B + payload each), summed once so the strbuf is sized exactly.
+  ;; Saturates at one past the 256 KiB cap so adversarial lengths cannot overflow the sum.
+  (def- amef-wire-size ((es (list AmefRecord)) (acc i64)) -> i64
     (if (null es)
-      (res/Ok (reverse acc))
+      (fx+ (p/AM-AMEF-HDR-SIZE) acc)
+      (let ((nacc (fx+ acc (fx+ 8 (len (amefrecord-payload (car es)))))))
+        (if (> nacc 262128) 262145 (amef-wire-size (cdr es) nacc)))))
+
+  ;; Append AMEF records of profile-admitted effect kinds into a unique strbuf, enforcing the 256 KiB cap.
+  (def- enc-amef-recs-sb ((profile i64) (es (list AmefRecord)) (tot i64) (sb !strbuf)) -> (res/Result str i64)
+    (if (null es)
+      (res/Ok (strbuf-to-str sb))
       (let* ((e (car es))
              (k (amefrecord-kind e))
              (pay (amefrecord-payload e))
@@ -1090,14 +1110,12 @@
         (cond
           ((not (p/am-profile-effect-admitted-p profile k)) (res/Err (p/AM-ERR-INVALID)))
           ((> plen 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
+          ((> (fx+ tot (fx+ 8 plen)) 262144) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
           (t
-           (let* ((rec (bytes-concat (list (wr-u32 (amefrecord-effect-id e))
-                                           (wr-u32 (fxor (fxand k 255) (fxshl (fxand plen 65535) 16)))
-                                           pay)))
-                  (nb (fx+ tot (len rec))))
-             (if (> nb 262144)
-               (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE))
-               (enc-amef-recs profile (cdr es) (cons rec acc) nb))))))))
+           (let* (((sb1 !strbuf) (sb-u32 sb (amefrecord-effect-id e)))
+                  ((sb2 !strbuf) (sb-u32 sb1 (fxor (fxand k 255) (fxshl (fxand plen 65535) 16))))
+                  ((sb3 !strbuf) (strbuf-push-str! sb2 pay)))
+             (enc-amef-recs-sb profile (cdr es) (fx+ tot (fx+ 8 plen)) sb3)))))))
 
   ;; Encode an AmefPacket under profile (AM_EFF_NATIVE needs UI_V1) into a byte-exact AMEF v1 buffer.
   (def encode-amef-profile ((profile i64) (pkt AmefPacket)) -> (res/Result str i64)
@@ -1107,12 +1125,14 @@
         ((not (p/am-profile-valid-p profile)) (res/Err (p/AM-ERR-INVALID)))
         ((> n (p/AM-MAX-EFFECTS-LIVE)) (res/Err (p/AM-ERR-EFFECT-CAP)))
         (t
-         (let ((hdr (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMEF))
-                                        (wr-u32 (fxand (p/AM-PROTO-VERSION) 65535))
-                                        (wr-u32 (amefpacket-code-epoch pkt))
-                                        (wr-u32 n)))))
-           (let-result ((parts (enc-amef-recs profile es nil (p/AM-AMEF-HDR-SIZE))))
-             (res/Ok (bytes-concat (cons hdr parts)))))))))
+         (let* ((size (amef-wire-size es 0))
+                (cap (if (> size 262144) 262144 size))
+                ((sb0 !strbuf) (strbuf-new cap))
+                ((sb1 !strbuf) (sb-u32 sb0 (p/AM-MAGIC-AMEF)))
+                ((sb2 !strbuf) (sb-u32 sb1 (fxand (p/AM-PROTO-VERSION) 65535)))
+                ((sb3 !strbuf) (sb-u32 sb2 (amefpacket-code-epoch pkt)))
+                ((sb4 !strbuf) (sb-u32 sb3 n)))
+           (enc-amef-recs-sb profile es (p/AM-AMEF-HDR-SIZE) sb4))))))
 
   ;; Encode an AmefPacket under AM_PROFILE_LEGACY_V1 into a byte-exact AMEF v1 buffer.
   (def encode-amef ((pkt AmefPacket)) -> (res/Result str i64)
@@ -1195,32 +1215,52 @@
     (measure-env-gen i64)
     (results (list AmmrRes)))
 
-  ;; Encode AMMQ request records.
-  (def- enc-ammq-reqs ((rs (list AmmqReq)) (acc (list str))) -> (res/Result (list str) i64)
+  ;; Exact wire size of AMMQ request records (24B header + 20B + text each), summed once so the strbuf is sized exactly.
+  ;; Saturates at the maximum valid wire size (24 + 512 x 65555) so adversarial lengths cannot overflow the sum.
+  (def- ammq-wire-size ((rs (list AmmqReq)) (acc i64)) -> i64
     (if (null rs)
-      (res/Ok (reverse acc))
+      (fx+ (p/AM-AMMQ-HDR-SIZE) acc)
+      (let ((nacc (fx+ acc (fx+ 20 (len (ammqreq-text (car rs)))))))
+        (if (> nacc 33564160) 33564184 (ammq-wire-size (cdr rs) nacc)))))
+
+  ;; Validate AMMQ request records in wire order (per-record 64 KiB text cap, then UTF-8), so a refused packet
+  ;; returns its exact base error before any strbuf is allocated. Callers encode only fully validated records.
+  (def- validate-ammq-reqs ((rs (list AmmqReq))) -> (res/Result i64 i64)
+    (if (null rs)
+      (res/Ok 0)
       (let* ((r (car rs))
              (txt (ammqreq-text r))
              (tlen (len txt)))
         (cond
           ((> tlen 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
           ((not (utf8-valid? txt)) (res/Err (p/AM-ERR-UTF8)))
-          (t
-           (let ((chunk (bytes-concat (list (wr-u32 (ammqreq-req-id r))
-                                            (wr-u32 (fxor (fxand (ammqreq-font-id r) 65535)
-                                                          (fxshl (fxand (ammqreq-font-weight r) 65535) 16)))
-                                            (wr-i32 (ammqreq-font-size-q4 r))
-                                            (wr-i32 (ammqreq-max-w-q4 r))
-                                            (wr-u32 (fxor (fxand (ammqreq-max-lines r) 65535)
-                                                          (fxshl (fxand tlen 65535) 16)))
-                                            txt))))
-             (enc-ammq-reqs (cdr rs) (cons chunk acc))))))))
+          (t (validate-ammq-reqs (cdr rs)))))))
 
-  ;; Encode the shared 24-byte AMMQ/AMMR v1 header (magic, version, round, pending token, env gen, count).
-  (def- amm-hdr ((magic i64) (round i64) (token U64) (gen i64) (n i64)) -> str
-    (bytes-concat (list (wr-u32 magic)
-                        (wr-u32 (fxor (fxand (p/AM-PROTO-VERSION) 65535) (fxshl (fxand round 65535) 16)))
-                        (wr-u64 token) (wr-u32 gen) (wr-u32 n))))
+  ;; Append pre-validated AMMQ request records into a unique strbuf.
+  (def- enc-ammq-reqs-sb ((rs (list AmmqReq)) (sb !strbuf)) -> (res/Result str i64)
+    (if (null rs)
+      (res/Ok (strbuf-to-str sb))
+      (let* ((r (car rs))
+             (txt (ammqreq-text r))
+             (tlen (len txt))
+             ((sb1 !strbuf) (sb-u32 sb (ammqreq-req-id r)))
+             ((sb2 !strbuf) (sb-u32 sb1 (fxor (fxand (ammqreq-font-id r) 65535)
+                                       (fxshl (fxand (ammqreq-font-weight r) 65535) 16))))
+             ((sb3 !strbuf) (sb-u32 sb2 (ammqreq-font-size-q4 r)))
+             ((sb4 !strbuf) (sb-u32 sb3 (ammqreq-max-w-q4 r)))
+             ((sb5 !strbuf) (sb-u32 sb4 (fxor (fxand (ammqreq-max-lines r) 65535)
+                                             (fxshl (fxand tlen 65535) 16))))
+             ((sb6 !strbuf) (strbuf-push-str! sb5 txt)))
+        (enc-ammq-reqs-sb (cdr rs) sb6))))
+
+  ;; Push the shared 24-byte AMMQ/AMMR v1 header (magic, version, round, pending token, env gen, count).
+  (def- sb-amm-hdr ((sb !strbuf) (magic i64) (round i64) (token U64) (gen i64) (n i64)) -> !strbuf
+    (let* (((sb1 !strbuf) (sb-u32 sb magic))
+           ((sb2 !strbuf) (sb-u32 sb1 (fxor (fxand (p/AM-PROTO-VERSION) 65535) (fxshl (fxand round 65535) 16))))
+           ((sb3 !strbuf) (sb-u32 sb2 (u64-lo token)))
+           ((sb4 !strbuf) (sb-u32 sb3 (u64-hi token)))
+           ((sb5 !strbuf) (sb-u32 sb4 gen)))
+      (sb-u32 sb5 n)))
 
   ;; Encode an AmmqPacket into a byte-exact AMMQ v1 buffer (24-byte aligned header).
   (def encode-ammq ((pkt AmmqPacket)) -> (res/Result str i64)
@@ -1228,9 +1268,14 @@
            (n (len rs)))
       (if (> n (p/AM-MAX-MEASURE-BATCH))
         (res/Err (p/AM-ERR-MEASURE-LIMIT))
-        (let-result ((parts (enc-ammq-reqs rs nil)))
-          (res/Ok (bytes-concat (cons (amm-hdr (p/AM-MAGIC-AMMQ) (ammqpacket-round pkt) (ammqpacket-pending-token pkt)
-                                                (ammqpacket-measure-env-gen pkt) n) parts)))))))
+        (match (validate-ammq-reqs rs)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (let* ((size (ammq-wire-size rs 0))
+                  ((sb0 !strbuf) (strbuf-new size))
+                  ((sb1 !strbuf) (sb-amm-hdr sb0 (p/AM-MAGIC-AMMQ) (ammqpacket-round pkt) (ammqpacket-pending-token pkt)
+                                            (ammqpacket-measure-env-gen pkt) n)))
+             (enc-ammq-reqs-sb rs sb1)))))))
 
   ;; Decode rem AMMQ records from buf and enforce exact consumption.
   (def- dec-ammq-reqs ((buf str) (pos i64) (blen i64) (rem i64)
@@ -1275,19 +1320,19 @@
              (let-result ((rs (dec-ammq-reqs buf (p/AM-AMMQ-HDR-SIZE) blen cnt nil)))
                (res/Ok (make-ammqpacket rnd tok gen rs)))))))))
 
-  ;; Encode AMMR result records.
-  (def- enc-ammr-res ((rs (list AmmrRes)) (acc (list str))) -> (res/Result (list str) i64)
+  ;; Append AMMR result records into a unique strbuf.
+  (def- enc-ammr-res-sb ((rs (list AmmrRes)) (sb !strbuf)) -> (res/Result str i64)
     (if (null rs)
-      (res/Ok (reverse acc))
+      (res/Ok (strbuf-to-str sb))
       (let* ((r (car rs))
              (w (ammrres-w-q4 r))
              (h (ammrres-h-q4 r)))
         (if (or (< w 0) (< h 0) (> w (p/AM-Q4-COORD-MAX)) (> h (p/AM-Q4-COORD-MAX)))
           (res/Err (p/AM-ERR-OVERFLOW))
-          (enc-ammr-res (cdr rs)
-                        (cons (bytes-concat (list (wr-u32 (ammrres-req-id r))
-                                                  (wr-i32 w) (wr-i32 h)))
-                              acc))))))
+          (let* (((sb1 !strbuf) (sb-u32 sb (ammrres-req-id r)))
+                 ((sb2 !strbuf) (sb-u32 sb1 w))
+                 ((sb3 !strbuf) (sb-u32 sb2 h)))
+            (enc-ammr-res-sb (cdr rs) sb3))))))
 
   ;; Encode an AmmrPacket into a byte-exact AMMR v1 buffer (24-byte aligned header).
   (def encode-ammr ((pkt AmmrPacket)) -> (res/Result str i64)
@@ -1295,9 +1340,11 @@
            (n (len rs)))
       (if (> n (p/AM-MAX-MEASURE-BATCH))
         (res/Err (p/AM-ERR-MEASURE-LIMIT))
-        (let-result ((parts (enc-ammr-res rs nil)))
-          (res/Ok (bytes-concat (cons (amm-hdr (p/AM-MAGIC-AMMR) (ammrpacket-round pkt) (ammrpacket-pending-token pkt)
-                                                (ammrpacket-measure-env-gen pkt) n) parts)))))))
+        (let* ((size (fx+ (p/AM-AMMR-HDR-SIZE) (fx* n 12)))
+               ((sb0 !strbuf) (strbuf-new size))
+               ((sb1 !strbuf) (sb-amm-hdr sb0 (p/AM-MAGIC-AMMR) (ammrpacket-round pkt) (ammrpacket-pending-token pkt)
+                                         (ammrpacket-measure-env-gen pkt) n)))
+          (enc-ammr-res-sb rs sb1)))))
 
   ;; Decode rem AMMR records from buf and enforce exact consumption.
   (def- dec-ammr-res ((buf str) (pos i64) (blen i64) (rem i64)
