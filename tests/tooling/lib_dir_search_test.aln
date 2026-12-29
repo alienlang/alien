@@ -4,6 +4,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import devtools.import_scan :as imp)
 
 ;; Print [PASS] or [FAIL] for one named check (with the command output on failure) and count failures.
 (def- chk ((ok bool) (label str) (r any) (fail i64)) -> i64 !io
@@ -485,6 +486,56 @@
          (f1 (chk (and (fx= (at r1 0) 0) (s/contains (at r1 1) "IR-VERIFY PASS")) "ir-verify a b" r1 fail)))
     (chk (not (fx= (at r2 0) 0)) "ir-verify control: one root alone fails" r2 f1)))
 
+;; The syntax scanner must not make the path resolver unavailable to strict-typed clients.
+(def- g-strict-mod-path ((c (map str any)) (fail i64)) -> i64 (!io !exec)
+  (let* ((obj (sh/path-join (get c "t") "strict-mod-path.o"))
+         (r (alien c (list "lib") (list "--strict-types" "--lib" "--file" "lib/devtools/mod_path.aln" "--out-obj" obj))))
+    (chk (fx= (at r 0) 0) "compile mod_path with --strict-types" r fail)))
+
+;; Check each name on parsed import forms, including exact text when the scanner refuses it.
+(def- g-import-name-cases ((cases (list (pair str bool))) (fail i64)) -> i64 !io
+  (if (null cases) fail
+    (let* ((name (car (car cases))) (accept (cdr (car cases)))
+           (r (imp/scan-imports (list (list 'import (string-to-symbol name)))))
+           (ok (if accept
+                 (and (car r) (equal (at (cdr r) 1) (list name)))
+                 (and (not (car r)) (equal (cdr r) (cat "Security error: invalid module name: " name))))))
+      (g-import-name-cases (cdr cases) (chk ok (cat "parsed import name " (format-sexp name)) nil fail)))))
+
+;; Test segment starts and tails, separators, and both sides of the segment and byte limits.
+(def- g-import-names ((fail i64)) -> i64 !io
+  (let ((s64 "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz0123456789_a"))
+    (g-import-name-cases
+      (list (cons "_root.ab9.c-d" t) (cons "z" t) (cons "a.b.c.d.e.f.g.h" t) (cons s64 t)
+            (cons "a.b.c.d.e.f.g.h.i" nil) (cons (cat s64 "x") nil)
+            (cons "" nil) (cons "1root" nil) (cons "a.2b" nil) (cons "a.-b" nil)
+            (cons ".a" nil) (cons "a..b" nil) (cons "a." nil)
+            (cons "a/b" nil) (cons "a\\b" nil) (cons "a:b" nil) (cons "a+b" nil)
+            (cons (cat "a" (bytes-byte 128)) nil))
+      fail)))
+
+;; Compare the parsed import graph independently of file lookup and compiler validation.
+(def- g-import-forms ((fail i64)) -> i64 !io
+  (let* ((forms (parse-lisp (cat "(import before) (import local) "
+                                "(module inside (import child) (import before) (import local)) "
+                                "(module local (import from-local)) (import after) (import child)")))
+         (r (imp/scan-imports forms))
+         (names (if (car r) (at (cdr r) 1) nil))
+         (inlines (if (car r) (at (cdr r) 0) (map)))
+         (cycle (imp/scan-imports (parse-lisp "(module self.ref (import self.ref))")))
+         (bad (imp/scan-imports (parse-lisp "(import \"Bad Name\")"))))
+    (->> fail
+      (chk (and (car r) (equal names '("before" "local" "child" "from-local" "after")))
+        "collect module children and keep the first occurrence in source order" nil)
+      (chk (and (car r) (fx= (len (map-keys inlines)) 2) (has inlines "inside") (has inlines "local"))
+        "collect exactly the two inline module names" nil)
+      (chk (and (car r) (equal (imp/external-imports names inlines) '("before" "child" "from-local" "after")))
+        "filter inline modules from the ordered external imports" nil)
+      (chk (equal cycle (cons nil "Module error: circular import detected: self.ref -> self.ref"))
+        "reject module self-import with the exact cycle" nil)
+      (chk (equal bad (cons nil "Security error: invalid module name: Bad Name"))
+        "reject a string import with the exact unquoted argument" nil))))
+
 ;; Collect tool paths, fixture paths, and a cache-neutral environment.
 (def- context ((bin str) (t0 str)) -> (map str any)
   (let ((p (lambda ((rel str)) -> str (sh/path-join t0 rel)))
@@ -525,6 +576,9 @@
              (f12 (g-blocked-package c f11))
              (f13 (g-non-regular c f12))
              (f14 (g-relative c f13))
+             (f15 (g-strict-mod-path c f14))
+             (f16 (g-import-names f15))
+             (f17 (g-import-forms f16))
              (_rm (sh/rm-rf t0)))
-        (print (if (fx= f14 0) "lib_dir_search_test: PASS" (cat "lib_dir_search_test: FAIL " (str f14))))
-        (if (fx= f14 0) 0 1)))))
+        (print (if (fx= f17 0) "lib_dir_search_test: PASS" (cat "lib_dir_search_test: FAIL " (str f17))))
+        (if (fx= f17 0) 0 1)))))

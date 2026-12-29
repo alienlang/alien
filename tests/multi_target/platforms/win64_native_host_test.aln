@@ -82,6 +82,7 @@
     (sh/cp-file (cat repo "/build/xa_compiler_all.aln") (cat root "/build/xa_compiler_all.aln"))
     (sh/cp-file (cat repo "/tools/run/xa_run_core.aln") (cat root "/tools/run/xa_run_core.aln"))
     (sh/cp-file (cat repo "/lib/devtools/mod_path.aln") (cat root "/lib/devtools/mod_path.aln"))
+    (sh/cp-file (cat repo "/lib/devtools/import_scan.aln") (cat root "/lib/devtools/import_scan.aln"))
     (copy-windows env repo root (list "host" "fmt" "builder" "driver" "cli"))
     (write-file (cat root file) (s/replace-all text from to))
     (prepare env repo root (list "--out" (cat root "/out") "--tools" (if (s/starts-with file "/tools/run/") "alien" "alien-fmt") "--sources"))))
@@ -208,7 +209,7 @@
 (def- stand-in-script () -> str
   (cat "set -e; mkdir -p build lib/devtools tools/cli tools/run tools/scripts tc/libs tc/other\n"
        "cp \"$1\"/build/xa_fmt_all.aln \"$1\"/build/xa_compiler_all.aln build/\n"
-       "cp \"$1\"/lib/devtools/mod_path.aln lib/devtools/; cp \"$1\"/tools/run/xa_run_core.aln tools/run/; echo ';; Library.' > lib/unused.aln\n"
+       "cp \"$1\"/lib/devtools/mod_path.aln \"$1\"/lib/devtools/import_scan.aln lib/devtools/; cp \"$1\"/tools/run/xa_run_core.aln tools/run/; echo ';; Library.' > lib/unused.aln\n"
        "cp \"$1\"/tools/cli/xa_windows_*.aln tools/cli/; cp \"$1\"/tools/scripts/prepare_windows_host.aln tools/scripts/\n"
        "cp \"$1\"/README.md \"$1\"/LICENSE-APACHE \"$1\"/LICENSE-MIT .\n"
        "for l in kernel32 ws2_32 bcrypt; do echo $l > tc/libs/$l.lib; echo other > tc/other/$l.lib; done\n"
@@ -270,7 +271,9 @@
                (list (list "tc/lld-link" (cat stale "linker")) (list "tc/libs/kernel32.lib" (cat stale "kernel32.lib"))
                      (list "tc/libs/ws2_32.lib" (cat stale "ws2_32.lib")) (list "tc/libs/bcrypt.lib" (cat stale "bcrypt.lib"))
                      (list "tc/compiler" (cat stale "compiler")) (list "tools/scripts/prepare_windows_host.aln" (cat stale "compiler"))
-                     (list "tools/cli/xa_windows_run.aln" "adapted sources are stale") (list "lib/devtools/mod_path.aln" "adapted sources are stale")
+                     (list "tools/cli/xa_windows_run.aln" "adapted sources are stale")
+                     (list "lib/devtools/mod_path.aln" "adapted sources are stale")
+                     (list "lib/devtools/import_scan.aln" "adapted sources are stale")
                      (list "lib/unused.aln" "checking Windows host library failed")
                      (list "pkg/alien/bin/alien.exe" "did not write alien/bin/alien.exe") (list "pkg/build-inputs" "did not write build-inputs")))
           (fx+ (check-stale env repo root "tc/libs/bcrypt.lib" "rm \"$1\"" (cat stale "bcrypt.lib"))

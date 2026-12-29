@@ -1,0 +1,144 @@
+;;; Parsed import discovery for the CLI and script runner. Keep the syntax tree
+;;; handling separate from the strict-typed module path resolver.
+
+(module devtools.import_scan
+  (import devtools.mod_path :as mp)
+  (export check-import-form scan-imports find-import external-imports)
+
+  ;; Check whether a byte is a valid leading character of a module segment (letter or underscore).
+  (def- mod-seg-start-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+  ;; Check whether a byte is valid inside a module segment (alphanumeric, underscore, or hyphen).
+  (def- mod-seg-char-p ((c i64)) -> bool
+    (or (mod-seg-start-p c) (and (fx>= c 48) (fx<= c 57)) (fx= c 45)))
+
+  ;; Validate dot-separated module segments (at most 8 segments, non-empty, safe identifier charset).
+  (def- valid-mod-name-loop ((s str) (i i64) (n i64) (seg-len i64) (seg-cnt i64)) -> bool
+    (if (fx>= i n)
+      (and (fx> seg-len 0) (fx<= seg-cnt 8))
+      (let ((c (at s i)))
+        (cond
+          ((fx= c 46)
+           (if (or (fx= seg-len 0) (fx>= seg-cnt 8))
+             nil
+             (valid-mod-name-loop s (fx+ i 1) n 0 (fx+ seg-cnt 1))))
+          ((fx= seg-len 0)
+           (if (mod-seg-start-p c)
+             (valid-mod-name-loop s (fx+ i 1) n 1 seg-cnt)
+             nil))
+          ((mod-seg-char-p c)
+           (valid-mod-name-loop s (fx+ i 1) n (fx+ seg-len 1) seg-cnt))
+          (t nil)))))
+
+  ;; Enforce safe dotted module name syntax (1..64 bytes) to block path traversal in (import ...).
+  (def- valid-import-name-p ((name any)) -> bool
+    (if (or (null name) (not (stringp name)))
+      nil
+      (let ((n (len name)))
+        (if (or (fx= n 0) (fx> n 64))
+          nil
+          (valid-mod-name-loop name 0 n 0 1)))))
+
+  ;; Join two or more lib roots after the entry dir as `E, D1, ..., or DN` from a reversed piece list.
+  (def- searched-roots-loop ((dirs (list str)) (acc (list str))) -> str
+    (if (null (cdr dirs))
+      (bytes-concat (reverse (cons (car dirs) (cons ", or " acc))))
+      (searched-roots-loop (cdr dirs) (cons (car dirs) (cons ", " acc)))))
+
+  ;; Name the searched roots in order (`E`, `E or D`, or `E, D1, ..., or DN`) for a missing-module error.
+  (def- searched-roots ((entry-dir str) (lib-dirs (list str))) -> str
+    (cond
+      ((null lib-dirs) entry-dir)
+      ((null (cdr lib-dirs)) (cat entry-dir " or " (car lib-dirs)))
+      (t (searched-roots-loop lib-dirs (list entry-dir)))))
+
+  ;; Locate an imported module file with the shared lookup: the entry dir first, then each `--lib-dir` root in CLI order.
+  ;; Returns the search to use for the next import, and the path or an error.
+  (def find-import ((srch mp/Search) (mod-name str) (entry-dir str) (lib-dirs (list str))) -> (pair mp/Search (pair sym any)) (!fs-ro !try)
+    (if (not (valid-import-name-p mod-name))
+      (cons srch (cons 'err (cat "Security error: invalid module name: " mod-name)))
+      (let* ((r (mp/find-module srch mod-name)) (stop (mp/stop-text (cdr r))))
+        (cons (car r)
+          (if stop (cons 'err stop)
+            (match (cdr r)
+              ((mp/Found path) (cons 'ok path))
+              (_ (cons 'err (cat "Module error: module '" mod-name "' not found in "
+                                 (searched-roots entry-dir lib-dirs))))))))))
+
+  ;; Format a non-symbol (import ...) argument for error diagnostics.
+  (def- format-bad-mod-arg ((arg any)) -> str
+    (cond
+      ((stringp arg) arg)
+      ((null arg) "nil")
+      ((eq arg t) "t")
+      ((symbolp arg) (str arg))
+      (t (format-sexp arg))))
+
+  ;; Validate one (import <sym>) form against module naming rules and self-import cycles, deduplicating imports.
+  (def check-import-form ((form any) (cur-mod any) (seen-imps (map str bool)) (imps-rev (list str))) -> (pair bool any)
+    (if (not (pairp (cdr form)))
+      (cons nil "Security error: invalid module name: ")
+      (let ((arg (cadr form)))
+        (if (not (symbolp arg))
+          (cons nil (cat "Security error: invalid module name: " (format-bad-mod-arg arg)))
+          (let ((nm (str arg)))
+            (cond
+              ((not (valid-import-name-p nm))
+               (cons nil (cat "Security error: invalid module name: " nm)))
+              ((and (not (null cur-mod)) (equal nm cur-mod))
+               (cons nil (cat "Module error: circular import detected: " cur-mod " -> " cur-mod)))
+              ((has seen-imps nm) (cons t (cons seen-imps imps-rev)))
+              (t (cons t (cons (put seen-imps nm t) (cons nm imps-rev))))))))))
+
+  ;; Scan direct child forms inside a (module ...) block to collect its (import ...) declarations.
+  (def- scan-mod-children ((forms any) (cur-mod any) (seen-imps (map str bool)) (imps-rev (list str))) -> (pair bool any)
+    (if (not (pairp forms))
+      (cons t (cons seen-imps imps-rev))
+      (let ((f (car forms)))
+        (if (and (pairp f) (eq (car f) 'import))
+          (let ((r (check-import-form f cur-mod seen-imps imps-rev)))
+            (if (car r)
+              (let ((ir (cdr r))) (scan-mod-children (cdr forms) cur-mod (car ir) (cdr ir)))
+              r))
+          (scan-mod-children (cdr forms) cur-mod seen-imps imps-rev)))))
+
+  ;; Walk top-level forms of a file to collect inline (module ...) names and deduplicated (import ...) names.
+  (def- scan-ast-mods-loop ((forms any) (inlines (map str bool)) (seen-imps (map str bool)) (imps-rev (list str))) -> (pair bool any)
+    (if (not (pairp forms))
+      (cons t (vec inlines (reverse imps-rev)))
+      (let ((f (car forms)))
+        (cond
+          ((and (pairp f) (eq (car f) 'module))
+           (let* ((mname (if (and (pairp (cdr f)) (symbolp (cadr f))) (str (cadr f)) nil))
+                  (in2 (if (not (null mname)) (put inlines mname t) inlines))
+                  (r (if (pairp (cdr f))
+                       (scan-mod-children (cddr f) mname seen-imps imps-rev)
+                       (cons t (cons seen-imps imps-rev)))))
+             (if (car r)
+               (let ((cr (cdr r))) (scan-ast-mods-loop (cdr forms) in2 (car cr) (cdr cr)))
+               r)))
+          ((and (pairp f) (eq (car f) 'import))
+           (let ((r (check-import-form f nil seen-imps imps-rev)))
+             (if (car r)
+               (let ((ir (cdr r))) (scan-ast-mods-loop (cdr forms) inlines (car ir) (cdr ir)))
+               r)))
+          (t (scan-ast-mods-loop (cdr forms) inlines seen-imps imps-rev))))))
+
+  ;; Extract inline module names and all deduplicated imports in source order from parsed forms.
+  (def scan-imports ((forms any)) -> (pair bool any)
+    (scan-ast-mods-loop forms (map) (map) nil))
+
+  ;; Filter out inline-defined modules from an import list so only external file dependencies remain.
+  (def- external-imports-loop ((imps (list str)) (inlines (map str bool)) (acc (list str))) -> (list str)
+    (if (null imps)
+      (reverse acc)
+      (let ((m (car imps)))
+        (if (has inlines m)
+          (external-imports-loop (cdr imps) inlines acc)
+          (external-imports-loop (cdr imps) inlines (cons m acc))))))
+
+  ;; Keep imports that need another file, in their original order.
+  (def external-imports ((imps (list str)) (inlines (map str bool))) -> (list str)
+    (external-imports-loop imps inlines nil))
+)
