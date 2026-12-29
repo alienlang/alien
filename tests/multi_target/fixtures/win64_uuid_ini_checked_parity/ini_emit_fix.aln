@@ -1,0 +1,241 @@
+;;; INI emitter parity probe.
+;;; Covers wire sizes, span predicates and canonical section and key-value emitters.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+
+;;; Win64 parity fixture helpers: byte vectors, hex, FNV-1a, guards, strict rows.
+(import str :as s)
+
+;; Bytes of a string as a mutable vector.
+(def- u8-from ((dst !u8-vec) (txt str) (i i64)) -> !u8-vec
+  (if (fx>= i (len txt)) dst (u8-from (u8-vec-set dst i (byte txt i)) txt (fx+ i 1))))
+
+;; Bytes of a string as a readable vector.
+(def- u8 ((txt str)) -> u8-vec (u8-from (u8-vec-make (len txt) 0) txt 0))
+
+;; Hex of raw bytes.
+(def- hexs ((txt str)) -> str (s/bytes-to-hex txt))
+
+;; Bytes spelled by hex pairs (inputs built here, not by an encoder).
+(def- unhex-from ((b !strbuf) (txt str) (i i64)) -> !strbuf
+  (if (fx>= i (len txt)) b
+    (let* ((hi (let ((c (byte txt i))) (cond ((fx<= c 57) (fx- c 48)) ((fx<= c 70) (fx- c 55)) (t (fx- c 87)))))
+           (lo (let ((c (byte txt (fx+ i 1)))) (cond ((fx<= c 57) (fx- c 48)) ((fx<= c 70) (fx- c 55)) (t (fx- c 87))))))
+      (unhex-from (strbuf-push-byte! b (fx+ (fxshl hi 4) lo)) txt (fx+ i 2)))))
+
+;; Bytes spelled by a hex literal.
+(def- unhex ((txt str)) -> str (strbuf-to-str (unhex-from (strbuf-new (fxshr (len txt) 1)) txt 0)))
+
+;; FNV-1a 32-bit step.
+(def- fnv-step ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h b) 16777619) 4294967295))
+
+;; Fold of raw string bytes.
+(def- fnv-str-from ((txt str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len txt)) h (fnv-str-from txt (fx+ i 1) (fnv-step h (byte txt i)))))
+
+;; FNV-1a 32 of raw string bytes.
+(def- fnv-str ((txt str)) -> i64 (fnv-str-from txt 0 2166136261))
+
+;; True iff the bytes in `v[i..end)` equal `val`.
+(def- all-u8-eq? ((v &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref v i) val)) nil)
+    (t (all-u8-eq? v (fx+ i 1) end val))))
+
+;; Print one row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (progn (print (cat label "=" val)) 0))
+
+(import ini_checked :as i)
+
+;; Section wire size for one length.
+(def- i-secwire-case ((nlen i64)) -> str
+  (str (i/ini-section-wire-size nlen)))
+
+;; Key-value wire size for one pair.
+(def- i-kvwire-case ((klen i64) (vlen i64)) -> str
+  (str (i/ini-kv-wire-size klen vlen)))
+
+;; Section name predicate as 1/0.
+(def- i-secvalid-case ((hex str) (sp i64) (nlen i64)) -> str
+  (if (i/ini-section-name-valid? (u8 (unhex hex)) sp nlen) "1" "0"))
+
+;; Key predicate as 1/0.
+(def- i-keyvalid-case ((hex str) (sp i64) (klen i64)) -> str
+  (if (i/ini-key-valid? (u8 (unhex hex)) sp klen) "1" "0"))
+
+;; Value predicate as 1/0.
+(def- i-valvalid-case ((hex str) (sp i64) (vlen i64)) -> str
+  (if (i/ini-value-valid? (u8 (unhex hex)) sp vlen) "1" "0"))
+
+;; Emit a section and verify it leaves the buffer untouched on refusal.
+;; Calls the real emitter into a sentinel buffer; untouched only when intact.
+(def- i-sec-untouched ((hex str) (sp i64) (nlen i64) (wp i64) (out-len i64) (code str)) -> str
+  (let* ((src (u8 (unhex hex)))
+         ((dst !u8-vec) (u8-vec-make out-len 90))
+         ((d2 !u8-vec) (i/ini-emit-section-into dst wp src sp nlen)))
+    (cat code ":" (if (all-u8-eq? d2 0 out-len 90) "untouched" "dirty"))))
+
+;; Emit a section on the success path with guards.
+(def- i-sec-ok ((hex str) (sp i64) (nlen i64) (wp i64) (out-len i64)) -> str
+  (let* ((src (u8 (unhex hex)))
+         (sz (i/ini-section-wire-size nlen))
+         ((dst !u8-vec) (u8-vec-make out-len 90))
+         ((d2 !u8-vec) (i/ini-emit-section-into dst wp src sp nlen))
+         (pre-ok (all-u8-eq? d2 0 wp 90))
+         (post-ok (all-u8-eq? d2 (fx+ wp sz) out-len 90))
+         (body (bytes-from-tvec d2 wp sz)))
+    (cat (str sz) ":" (hexs body) ":" (str (fnv-str body)) ":" (if (and pre-ok post-ok) "guard-ok" "guard-bad"))))
+
+;; Emit a section, dispatching on the oracle check order.
+;; Every refusal path calls the real emitter into a sentinel buffer.
+(def- i-emitsec-case ((hex str) (sp i64) (nlen i64) (wp i64) (out-len i64)) -> str
+  (let* ((src (u8 (unhex hex)))
+         (sz (i/ini-section-wire-size nlen)))
+    (if (fx< sz 0)
+      (i-sec-untouched hex sp nlen wp out-len (str sz))
+      (let ((slen (fxshr (len hex) 1)))
+        (cond
+          ((not (and (fx>= sp 0) (fx<= sp slen) (fx>= nlen 0) (fx<= nlen (fx- slen sp))))
+           (i-sec-untouched hex sp nlen wp out-len "-1"))
+          ((not (and (fx>= wp 0) (fx<= wp out-len) (fx<= sz (fx- out-len wp))))
+           (i-sec-untouched hex sp nlen wp out-len "-12"))
+          ((not (i/ini-section-name-valid? src sp nlen))
+           (i-sec-untouched hex sp nlen wp out-len "badname"))
+          (t (i-sec-ok hex sp nlen wp out-len)))))))
+
+;; Emit a key-value pair and verify it leaves the buffer untouched on refusal.
+(def- i-kv-untouched ((khex str) (ksp i64) (klen i64) (vhex str) (vsp i64) (vlen i64) (wp i64) (out-len i64) (code str)) -> str
+  (let* ((ksrc (u8 (unhex khex)))
+         (vsrc (u8 (unhex vhex)))
+         ((dst !u8-vec) (u8-vec-make out-len 90))
+         ((d2 !u8-vec) (i/ini-emit-kv-into dst wp ksrc ksp klen vsrc vsp vlen)))
+    (cat code ":" (if (all-u8-eq? d2 0 out-len 90) "untouched" "dirty"))))
+
+;; Emit a key-value pair on the success path with guards.
+(def- i-kv-ok ((khex str) (ksp i64) (klen i64) (vhex str) (vsp i64) (vlen i64) (wp i64) (out-len i64)) -> str
+  (let* ((ksrc (u8 (unhex khex)))
+         (vsrc (u8 (unhex vhex)))
+         (sz (i/ini-kv-wire-size klen vlen))
+         ((dst !u8-vec) (u8-vec-make out-len 90))
+         ((d2 !u8-vec) (i/ini-emit-kv-into dst wp ksrc ksp klen vsrc vsp vlen))
+         (pre-ok (all-u8-eq? d2 0 wp 90))
+         (post-ok (all-u8-eq? d2 (fx+ wp sz) out-len 90))
+         (body (bytes-from-tvec d2 wp sz)))
+    (cat (str sz) ":" (hexs body) ":" (str (fnv-str body)) ":" (if (and pre-ok post-ok) "guard-ok" "guard-bad"))))
+
+;; Emit a key-value pair, dispatching on the oracle check order.
+(def- i-emitkv-case ((khex str) (ksp i64) (klen i64) (vhex str) (vsp i64) (vlen i64) (wp i64) (out-len i64)) -> str
+  (let* ((ksrc (u8 (unhex khex)))
+         (vsrc (u8 (unhex vhex)))
+         (sz (i/ini-kv-wire-size klen vlen)))
+    (if (fx< sz 0)
+      (i-kv-untouched khex ksp klen vhex vsp vlen wp out-len (str sz))
+      (let* ((klen-b (fxshr (len khex) 1))
+             (vlen-b (fxshr (len vhex) 1)))
+        (cond
+          ((or (not (and (fx>= ksp 0) (fx<= ksp klen-b) (fx>= klen 0) (fx<= klen (fx- klen-b ksp))))
+               (not (and (fx>= vsp 0) (fx<= vsp vlen-b) (fx>= vlen 0) (fx<= vlen (fx- vlen-b vsp)))))
+           (i-kv-untouched khex ksp klen vhex vsp vlen wp out-len "-1"))
+          ((not (and (fx>= wp 0) (fx<= wp out-len) (fx<= sz (fx- out-len wp))))
+           (i-kv-untouched khex ksp klen vhex vsp vlen wp out-len "-12"))
+          ((not (i/ini-key-valid? ksrc ksp klen))
+           (i-kv-untouched khex ksp klen vhex vsp vlen wp out-len "badkey"))
+          ((not (i/ini-value-valid? vsrc vsp vlen))
+           (i-kv-untouched khex ksp klen vhex vsp vlen wp out-len "badvalue"))
+          (t (i-kv-ok khex ksp klen vhex vsp vlen wp out-len)))))))
+
+(def- ini-emit-a () -> i64 !io
+  (progn
+    (emit "ie.secwire.0" (i-secwire-case 0))
+    (emit "ie.secwire.1" (i-secwire-case 1))
+    (emit "ie.secwire.5" (i-secwire-case 5))
+    (emit "ie.secwire.max" (i-secwire-case 1152921504606846972))
+    (emit "ie.secwire.over" (i-secwire-case 1152921504606846973))
+    (emit "ie.secwire.neg1" (i-secwire-case -1))
+    (emit "ie.secwire.small" (i-secwire-case 100))
+    (emit "ie.kv.0-0" (i-kvwire-case 0 0))
+    (emit "ie.kv.3-4" (i-kvwire-case 3 4))
+    (emit "ie.kv.1-0" (i-kvwire-case 1 0))
+    (emit "ie.kv.0-1" (i-kvwire-case 0 1))
+    (emit "ie.kv.max-k" (i-kvwire-case 1152921504606846971 0))
+    (emit "ie.kv.over-k" (i-kvwire-case 1152921504606846972 0))
+    (emit "ie.kv.max-v" (i-kvwire-case 0 1152921504606846971))
+    (emit "ie.kv.over-v" (i-kvwire-case 0 1152921504606846972))
+    (emit "ie.kv.neg-k" (i-kvwire-case -1 0))
+    (emit "ie.kv.neg-v" (i-kvwire-case 0 -1))
+    (emit "ie.kv.over-kmax" (i-kvwire-case 1152921504606846975 1))
+    (emit "ie.secvalid.ok" (i-secvalid-case "736572766572" 0 6))
+    (emit "ie.secvalid.single" (i-secvalid-case "61" 0 1))
+    (emit "ie.secvalid.empty" (i-secvalid-case "" 0 0))
+    (emit "ie.secvalid.neg" (i-secvalid-case "616263" 0 -1))
+    (emit "ie.secvalid.sp-left" (i-secvalid-case "20616263" 0 4))
+    (emit "ie.secvalid.sp-right" (i-secvalid-case "61626320" 0 4))
+    (emit "ie.secvalid.forbidden" (i-secvalid-case "613d62" 0 3))
+    (emit "ie.secvalid.hash" (i-secvalid-case "612362" 0 3))
+    (emit "ie.secvalid.squote" (i-secvalid-case "612262" 0 3))
+    (emit "ie.secvalid.rbrack" (i-secvalid-case "615d62" 0 3))
+    (emit "ie.secvalid.del" (i-secvalid-case "617f62" 0 3))
+    (emit "ie.secvalid.lf" (i-secvalid-case "610a62" 0 3))
+    (emit "ie.secvalid.ctrl" (i-secvalid-case "610162" 0 3))
+    (emit "ie.secvalid.oob" (i-secvalid-case "616263" 2 5))
+    (emit "ie.secvalid.offset" (i-secvalid-case "7878736572766572" 2 6))
+    (emit "ie.secvalid.utf8" (i-secvalid-case "c3a9" 0 2))
+    (emit "ie.secvalid.badutf8" (i-secvalid-case "ff" 0 1))
+    (emit "ie.keyvalid.ok" (i-keyvalid-case "686f7374" 0 4))
+    (emit "ie.keyvalid.single" (i-keyvalid-case "61" 0 1))
+    (emit "ie.keyvalid.empty" (i-keyvalid-case "" 0 0))
+    (emit "ie.keyvalid.ws" (i-keyvalid-case "612062" 0 3))
+    (emit "ie.keyvalid.tab" (i-keyvalid-case "610962" 0 3))
+    (emit "ie.keyvalid.forbidden" (i-keyvalid-case "615b62" 0 3))
+    (emit "ie.keyvalid.eq" (i-keyvalid-case "613d62" 0 3))
+    (emit "ie.keyvalid.del" (i-keyvalid-case "617f62" 0 3))
+    (emit "ie.keyvalid.lf" (i-keyvalid-case "610a62" 0 3))
+    0))
+(def- ini-emit-b () -> i64 !io
+  (progn
+    (emit "ie.keyvalid.bom" (i-keyvalid-case "efbbbf6b6579" 0 6))
+    (emit "ie.keyvalid.ctrl" (i-keyvalid-case "6102" 0 2))
+    (emit "ie.keyvalid.oob" (i-keyvalid-case "616263" 2 5))
+    (emit "ie.keyvalid.offset" (i-keyvalid-case "7878686f7374" 2 4))
+    (emit "ie.keyvalid.utf8" (i-keyvalid-case "c3a9" 0 2))
+    (emit "ie.keyvalid.badutf8" (i-keyvalid-case "ff" 0 1))
+    (emit "ie.valvalid.ok" (i-valvalid-case "68656c6c6f" 0 5))
+    (emit "ie.valvalid.empty" (i-valvalid-case "" 0 0))
+    (emit "ie.valvalid.zero-neg" (i-valvalid-case "616263" 0 -1))
+    (emit "ie.valvalid.sp-left" (i-valvalid-case "2068656c6c6f" 0 6))
+    (emit "ie.valvalid.sp-right" (i-valvalid-case "68656c6c6f20" 0 6))
+    (emit "ie.valvalid.quote" (i-valvalid-case "612262" 0 3))
+    (emit "ie.valvalid.spaces" (i-valvalid-case "6120622063" 0 5))
+    (emit "ie.valvalid.ctrl" (i-valvalid-case "610362" 0 3))
+    (emit "ie.valvalid.del" (i-valvalid-case "617f62" 0 3))
+    (emit "ie.valvalid.oob" (i-valvalid-case "616263" 2 5))
+    (emit "ie.valvalid.offset" (i-valvalid-case "787868656c6c6f" 2 5))
+    (emit "ie.valvalid.utf8" (i-valvalid-case "c3a9" 0 2))
+    (emit "ie.valvalid.badutf8" (i-valvalid-case "ff" 0 1))
+    (emit "ie.emitsec.ok" (i-emitsec-case "736572766572" 0 6 0 11))
+    (emit "ie.emitsec.wp4" (i-emitsec-case "736572766572" 0 6 4 15))
+    (emit "ie.emitsec.single" (i-emitsec-case "61" 0 1 0 6))
+    (emit "ie.emitsec.offset" (i-emitsec-case "7878736572766572" 2 6 0 11))
+    (emit "ie.emitsec.empty" (i-emitsec-case "" 0 0 0 10))
+    (emit "ie.emitsec.forbidden" (i-emitsec-case "613d62" 0 3 0 10))
+    (emit "ie.emitsec.small" (i-emitsec-case "736572766572" 0 6 0 8))
+    (emit "ie.emitsec.oob" (i-emitsec-case "616263" 2 5 0 10))
+    (emit "ie.emitsec.oversize" (i-emitsec-case "616263" 0 1152921504606846973 0 10))
+    (emit "ie.emitkv.ok" (i-emitkv-case "686f7374" 0 4 "6578616d706c65" 0 7 0 17))
+    (emit "ie.emitkv.wp4" (i-emitkv-case "686f7374" 0 4 "6578616d706c65" 0 7 4 21))
+    (emit "ie.emitkv.emptyval" (i-emitkv-case "6b" 0 1 "" 0 0 0 7))
+    (emit "ie.emitkv.spaces" (i-emitkv-case "6b" 0 1 "612062" 0 3 0 10))
+    (emit "ie.emitkv.offset" (i-emitkv-case "7878686f7374" 2 4 "797976616c" 2 3 0 13))
+    (emit "ie.emitkv.bomkey" (i-emitkv-case "efbbbf6b6579" 0 6 "76" 0 1 0 11))
+    (emit "ie.emitkv.badval" (i-emitkv-case "6b" 0 1 "612262" 0 3 0 10))
+    (emit "ie.emitkv.small" (i-emitkv-case "686f7374" 0 4 "6578616d706c65" 0 7 0 14))
+    (emit "ie.emitkv.oob" (i-emitkv-case "616263" 2 5 "76" 0 1 0 10))
+    (emit "ie.emitkv.voob" (i-emitkv-case "6b" 0 1 "616263" 2 5 0 10))
+    (emit "ie.emitkv.over" (i-emitkv-case "61" 0 1152921504606846973 "76" 0 1 0 10))
+    (emit "ie.emitkv.edgeval" (i-emitkv-case "6b" 0 1 "2076" 0 2 0 10))
+    0))
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((_1 (ini-emit-a)) (_2 (ini-emit-b)))
+    (progn (print "complete") 0)))

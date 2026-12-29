@@ -1,0 +1,241 @@
+;;; INI checker parity probe.
+;;; Covers ini_checked bounds, UTF-8, CR, controls, line budgets, sections, entries and quoted values.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+
+;;; Win64 parity fixture helpers: byte vectors, strict rows.
+(import str :as s)
+
+;; Bytes of a string as a mutable vector.
+(def- u8-from ((dst !u8-vec) (txt str) (i i64)) -> !u8-vec
+  (if (fx>= i (len txt)) dst (u8-from (u8-vec-set dst i (byte txt i)) txt (fx+ i 1))))
+
+;; Bytes of a string as a readable vector.
+(def- u8 ((txt str)) -> u8-vec (u8-from (u8-vec-make (len txt) 0) txt 0))
+
+;; Bytes spelled by hex pairs (inputs built here, not by an encoder).
+(def- unhex-from ((b !strbuf) (txt str) (i i64)) -> !strbuf
+  (if (fx>= i (len txt)) b
+    (let* ((hi (let ((c (byte txt i))) (cond ((fx<= c 57) (fx- c 48)) ((fx<= c 70) (fx- c 55)) (t (fx- c 87)))))
+           (lo (let ((c (byte txt (fx+ i 1)))) (cond ((fx<= c 57) (fx- c 48)) ((fx<= c 70) (fx- c 55)) (t (fx- c 87))))))
+      (unhex-from (strbuf-push-byte! b (fx+ (fxshl hi 4) lo)) txt (fx+ i 2)))))
+
+;; Bytes spelled by a hex literal.
+(def- unhex ((txt str)) -> str (strbuf-to-str (unhex-from (strbuf-new (fxshr (len txt) 1)) txt 0)))
+
+;; Print one row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (progn (print (cat label "=" val)) 0))
+
+;; All ten metadata slots as colon-joined decimals.
+(def- slots-str ((m &i64-vec)) -> str
+  (cat (str (i64-vec-ref m 0)) ":" (str (i64-vec-ref m 1)) ":" (str (i64-vec-ref m 2)) ":" (str (i64-vec-ref m 3)) ":" (str (i64-vec-ref m 4))
+       ":" (str (i64-vec-ref m 5)) ":" (str (i64-vec-ref m 6)) ":" (str (i64-vec-ref m 7)) ":" (str (i64-vec-ref m 8)) ":" (str (i64-vec-ref m 9))))
+
+(import ini_checked :as i)
+
+;; Validate hex text with dirty meta, printing the slots.
+(def- i-meta-case ((hex str) (start i64) (end i64) (max-lines i64) (max-sections i64) (max-entries i64) (max-key-len i64) (max-val-len i64)) -> str
+  (let* ((v (u8 (unhex hex)))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (i/ini-validate-into v start end max-lines max-sections max-entries max-key-len max-val-len m)))
+    (slots-str m2)))
+
+;; Result code only.
+(def- i-code-case ((hex str) (start i64) (end i64) (max-lines i64) (max-sections i64) (max-entries i64) (max-key-len i64) (max-val-len i64)) -> str
+  (str (i/ini-validate (u8 (unhex hex)) start end max-lines max-sections max-entries max-key-len max-val-len)))
+
+;; Boolean predicate as 1/0.
+(def- i-valid-case ((hex str) (start i64) (end i64) (max-lines i64) (max-sections i64) (max-entries i64) (max-key-len i64) (max-val-len i64)) -> str
+  (if (i/ini-valid? (u8 (unhex hex)) start end max-lines max-sections max-entries max-key-len max-val-len) "1" "0"))
+
+;; Meta rc for a fresh buffer.
+(def- i-metarc-fresh () -> str
+  (str (i/ini-meta-rc (i/ini-meta-new))))
+
+;; Meta rc after a successful validate; end is the byte length of the text.
+(def- i-metarc-success () -> str
+  (let* ((v (u8 (unhex "6b6579203d2076616c75650a")))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (i/ini-validate-into v 0 (u8-vec-len v) 100 10 20 100 200 m)))
+    (str (i/ini-meta-rc m2))))
+
+;; Meta rc after a failing validate; end is the byte length so the grammar
+;; rule (-9 missing separator) decides, not the bounds rule (-1).
+(def- i-metarc-error () -> str
+  (let* ((v (u8 (unhex "6b65792076616c75650a")))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (i/ini-validate-into v 0 (u8-vec-len v) 100 10 20 100 200 m)))
+    (str (i/ini-meta-rc m2))))
+
+;; Meta rc for a short buffer; slot 0 is 0 so a missing length check
+;; would return 0 instead of -1 and fail the row.
+(def- i-metarc-short () -> str
+  (str (i/ini-meta-rc (i64-vec-set (i64-vec-make 9 -1) 0 0))))
+
+;; Meta rc for an out-of-range slot.
+(def- i-metarc-badslot () -> str
+  (str (i/ini-meta-rc (i64-vec-set (i64-vec-make 10 0) 0 -13))))
+
+;; Error message for one code.
+(def- i-err-case ((rc i64)) -> str
+  (i/ini-err-msg rc))
+
+(def- ini-valid-a () -> i64 !io
+  (progn
+    (emit "iv.empty" (i-meta-case "" 0 0 100 10 20 100 200))
+    (emit "iv.one-entry" (i-meta-case "6b6579203d2076616c75650a" 0 12 100 10 20 100 200))
+    (emit "iv.no-terminator" (i-meta-case "6b6579203d2076616c7565" 0 11 100 10 20 100 200))
+    (emit "iv.section-entries" (i-meta-case "5b7365727665725d0a686f7374203d206578616d706c650a706f7274203d20383038300a" 0 36 100 10 20 100 200))
+    (emit "iv.entries-before" (i-meta-case "746f70203d20310a5b7365635d0a61203d20620a" 0 20 100 10 20 100 200))
+    (emit "iv.dup-ok" (i-meta-case "5b6475705d0a61203d20310a5b6475705d0a61203d20320a" 0 24 100 10 20 100 200))
+    (emit "iv.blank-comment" (i-meta-case "0a232068656c6c6f0a3b20776f726c640a090a6b6579203d20760a" 0 27 100 10 20 100 200))
+    (emit "iv.crlf" (i-meta-case "5b615d0d0a6b203d20760d0a" 0 12 100 10 20 100 200))
+    (emit "iv.bom" (i-meta-case "efbbbf6b203d20760a" 0 9 100 10 20 100 200))
+    (emit "iv.colon" (i-meta-case "6b65793a776974683a636f6c6f6e203d20763a780a" 0 21 100 10 20 100 200))
+    (emit "iv.empty-value" (i-meta-case "6b6579203d200a" 0 7 100 10 20 100 200))
+    (emit "iv.hash-in-value" (i-meta-case "6b6579203d206123623b630a" 0 12 100 10 20 100 200))
+    (emit "iv.quoted" (i-meta-case "6b6579203d202268656c6c6f220a" 0 14 100 10 20 100 200))
+    (emit "iv.quoted-empty" (i-meta-case "6b6579203d2022220a" 0 9 100 10 20 100 200))
+    (emit "iv.quoted-esc" (i-meta-case "6b6579203d2022615c6e5c745c5c5c22220a" 0 18 100 10 20 100 200))
+    (emit "iv.section-ws" (i-meta-case "5b20206e616d6520205d0a" 0 11 100 10 20 100 200))
+    (emit "iv.key-ws" (i-meta-case "20206b657920203d202076616c756520200a" 0 18 100 10 20 100 200))
+    (emit "iv.maxlines-at" (i-meta-case "61203d20310a62203d20320a" 0 12 2 10 20 100 200))
+    (emit "iv.maxlines-over" (i-meta-case "61203d20310a62203d20320a" 0 12 1 10 20 100 200))
+    (emit "iv.maxsec-at" (i-meta-case "5b615d0a5b625d0a" 0 8 100 2 20 100 200))
+    (emit "iv.maxsec-over" (i-meta-case "5b615d0a5b625d0a" 0 8 100 1 20 100 200))
+    (emit "iv.maxent-at" (i-meta-case "61203d20310a62203d20320a" 0 12 100 10 2 100 200))
+    (emit "iv.maxent-over" (i-meta-case "61203d20310a62203d20320a" 0 12 100 10 1 100 200))
+    (emit "iv.maxkey-at" (i-meta-case "5b61625d0a" 0 5 100 10 20 2 200))
+    (emit "iv.maxkey-over" (i-meta-case "5b61625d0a" 0 5 100 10 20 1 200))
+    (emit "iv.maxkey-entry-at" (i-meta-case "6162203d20760a" 0 7 100 10 20 2 200))
+    (emit "iv.maxkey-entry-over" (i-meta-case "6162203d20760a" 0 7 100 10 20 1 200))
+    (emit "iv.maxval-at" (i-meta-case "6b203d206162630a" 0 8 100 10 20 100 3))
+    (emit "iv.maxval-over" (i-meta-case "6b203d206162630a" 0 8 100 10 20 100 2))
+    (emit "iv.maxval-quoted-at" (i-meta-case "6b203d20226162220a" 0 9 100 10 20 100 4))
+    (emit "iv.maxval-quoted-over" (i-meta-case "6b203d20226162220a" 0 9 100 10 20 100 3))
+    (emit "iv.barecr" (i-meta-case "6b203d20760d63203d20640a" 0 12 100 10 20 100 200))
+    (emit "iv.control-00" (i-meta-case "6b203d2076000a" 0 7 100 10 20 100 200))
+    (emit "iv.control-del" (i-meta-case "6b203d20767f0a" 0 7 100 10 20 100 200))
+    (emit "iv.prescan-ctrl-first" (i-meta-case "00ff" 0 2 100 10 20 100 200))
+    (emit "iv.prescan-cr-first" (i-meta-case "0dff" 0 2 100 10 20 100 200))
+    (emit "iv.prescan-utf-first" (i-meta-case "ff00" 0 2 100 10 20 100 200))
+    (emit "iv.invalid-utf8" (i-meta-case "6b203d20ff0a" 0 6 100 10 20 100 200))
+    (emit "iv.overlong" (i-meta-case "6b203d20c0800a" 0 7 100 10 20 100 200))
+    (emit "iv.surrogate" (i-meta-case "6b203d20eda0800a" 0 8 100 10 20 100 200))
+    (emit "iv.truncated" (i-meta-case "6b203d20e2820a" 0 7 100 10 20 100 200))
+    (emit "iv.sec-missing-close" (i-meta-case "5b6162630a" 0 5 100 10 20 100 200))
+    (emit "iv.sec-empty" (i-meta-case "5b5d0a" 0 3 100 10 20 100 200))
+    (emit "iv.sec-forbidden-eq" (i-meta-case "5b613d625d0a" 0 6 100 10 20 100 200))
+    (emit "iv.sec-forbidden-eq-maxkey0" (i-meta-case "5b613d625d0a" 0 6 100 10 20 0 200))
+    (emit "iv.sec-trailing" (i-meta-case "5b615d620a" 0 5 100 10 20 100 200))
+    (emit "iv.entry-no-eq" (i-meta-case "6b65792076616c75650a" 0 10 100 10 20 100 200))
+    (emit "iv.entry-emptykey" (i-meta-case "203d2076616c75650a" 0 9 100 10 20 100 200))
+    (emit "iv.entry-ws-key" (i-meta-case "6b652079203d2076616c75650a" 0 13 100 10 20 100 200))
+    0))
+(def- ini-valid-b () -> i64 !io
+  (progn
+    (emit "iv.entry-forbidden" (i-meta-case "6b655b79203d2076616c75650a" 0 13 100 10 20 100 200))
+    (emit "iv.unquoted-quote" (i-meta-case "6b203d206122620a" 0 8 100 10 20 100 200))
+    (emit "iv.quoted-bad-esc" (i-meta-case "6b203d2022615c78220a" 0 10 100 10 20 100 200))
+    (emit "iv.quoted-unterminated" (i-meta-case "6b203d20226162630a" 0 9 100 10 20 100 200))
+    (emit "iv.quoted-trailing" (i-meta-case "6b203d2022612220620a" 0 10 100 10 20 100 200))
+    (emit "iv.negcap" (i-meta-case "6b203d20760a" 0 6 -1 10 20 100 200))
+    (emit "iv.offset-ok" (i-meta-case "78786b6579203d2076616c75650a7979" 2 13 100 10 20 100 200))
+    (emit "iv.offset-bad" (i-meta-case "78786b65792076616c75650a7979" 2 11 100 10 20 100 200))
+    (emit "iv.empty.code" (i-code-case "" 0 0 100 10 20 100 200))
+    (emit "iv.one-entry.code" (i-code-case "6b6579203d2076616c75650a" 0 12 100 10 20 100 200))
+    (emit "iv.entries-before.code" (i-code-case "746f70203d20310a5b7365635d0a61203d20620a" 0 20 100 10 20 100 200))
+    (emit "iv.quoted.code" (i-code-case "6b6579203d202268656c6c6f220a" 0 14 100 10 20 100 200))
+    (emit "iv.maxsec-over.code" (i-code-case "5b615d0a5b625d0a" 0 8 100 1 20 100 200))
+    (emit "iv.maxent-at.code" (i-code-case "61203d20310a62203d20320a" 0 12 100 10 2 100 200))
+    (emit "iv.maxval-quoted-over.code" (i-code-case "6b203d20226162220a" 0 9 100 10 20 100 3))
+    (emit "iv.barecr.code" (i-code-case "6b203d20760d63203d20640a" 0 12 100 10 20 100 200))
+    (emit "iv.prescan-ctrl-first.code" (i-code-case "00ff" 0 2 100 10 20 100 200))
+    (emit "iv.truncated.code" (i-code-case "6b203d20e2820a" 0 7 100 10 20 100 200))
+    (emit "iv.sec-trailing.code" (i-code-case "5b615d620a" 0 5 100 10 20 100 200))
+    (emit "iv.unquoted-quote.code" (i-code-case "6b203d206122620a" 0 8 100 10 20 100 200))
+    (emit "iv.quoted-unterminated.code" (i-code-case "6b203d20226162630a" 0 9 100 10 20 100 200))
+    (emit "iv.quoted-trailing.code" (i-code-case "6b203d2022612220620a" 0 10 100 10 20 100 200))
+    (emit "iv.empty.valid" (i-valid-case "" 0 0 100 10 20 100 200))
+    (emit "iv.one-entry.valid" (i-valid-case "6b6579203d2076616c75650a" 0 12 100 10 20 100 200))
+    (emit "iv.quoted.valid" (i-valid-case "6b6579203d202268656c6c6f220a" 0 14 100 10 20 100 200))
+    (emit "iv.maxsec-over.valid" (i-valid-case "5b615d0a5b625d0a" 0 8 100 1 20 100 200))
+    (emit "iv.prescan-ctrl-first.valid" (i-valid-case "00ff" 0 2 100 10 20 100 200))
+    (emit "iv.truncated.valid" (i-valid-case "6b203d20e2820a" 0 7 100 10 20 100 200))
+    (emit "iv.sec-trailing.valid" (i-valid-case "5b615d620a" 0 5 100 10 20 100 200))
+    (emit "iv.metarc.fresh" (i-metarc-fresh))
+    (emit "iv.metarc.success" (i-metarc-success))
+    (emit "iv.metarc.error" (i-metarc-error))
+    (emit "iv.metarc.short" (i-metarc-short))
+    (emit "iv.metarc.badslot" (i-metarc-badslot))
+    (emit "iv.err.0" (i-err-case 0))
+    (emit "iv.err.-1" (i-err-case -1))
+    (emit "iv.err.-2" (i-err-case -2))
+    (emit "iv.err.-3" (i-err-case -3))
+    (emit "iv.err.-4" (i-err-case -4))
+    (emit "iv.err.-5" (i-err-case -5))
+    (emit "iv.err.-6" (i-err-case -6))
+    (emit "iv.err.-7" (i-err-case -7))
+    (emit "iv.err.-8" (i-err-case -8))
+    (emit "iv.err.-9" (i-err-case -9))
+    (emit "iv.err.-10" (i-err-case -10))
+    (emit "iv.err.-11" (i-err-case -11))
+    (emit "iv.err.-12" (i-err-case -12))
+    (emit "iv.err.5" (i-err-case 5))
+    (emit "iv.err.-13" (i-err-case -13))
+    0))
+(def- ini-valid-extra-a () -> i64 !io
+  (progn
+    (emit "iv.utf8.2ok" (i-meta-case "6b6579203d20c2800a" 0 9 100 10 20 100 200))
+    (emit "iv.utf8.2ok.code" (i-code-case "6b6579203d20c2800a" 0 9 100 10 20 100 200))
+    (emit "iv.utf8.2bf" (i-meta-case "6b6579203d20c2bf0a" 0 9 100 10 20 100 200))
+    (emit "iv.utf8.2bf.code" (i-code-case "6b6579203d20c2bf0a" 0 9 100 10 20 100 200))
+    (emit "iv.utf8.c0" (i-meta-case "6b6579203d20c0800a" 0 9 100 10 20 100 200))
+    (emit "iv.utf8.c0.code" (i-code-case "6b6579203d20c0800a" 0 9 100 10 20 100 200))
+    (emit "iv.utf8.c1" (i-meta-case "6b6579203d20c1bf0a" 0 9 100 10 20 100 200))
+    (emit "iv.utf8.c1.code" (i-code-case "6b6579203d20c1bf0a" 0 9 100 10 20 100 200))
+    (emit "iv.utf8.c2bad" (i-meta-case "6b6579203d20c2200a" 0 9 100 10 20 100 200))
+    (emit "iv.utf8.c2bad.code" (i-code-case "6b6579203d20c2200a" 0 9 100 10 20 100 200))
+    (emit "iv.utf8.3a081" (i-meta-case "6b6579203d20e0a0800a" 0 10 100 10 20 100 200))
+    (emit "iv.utf8.3a081.code" (i-code-case "6b6579203d20e0a0800a" 0 10 100 10 20 100 200))
+    (emit "iv.utf8.3euro" (i-meta-case "6b6579203d20e282ac0a" 0 10 100 10 20 100 200))
+    (emit "iv.utf8.3euro.code" (i-code-case "6b6579203d20e282ac0a" 0 10 100 10 20 100 200))
+    (emit "iv.utf8.e080" (i-meta-case "6b6579203d20e080800a" 0 10 100 10 20 100 200))
+    (emit "iv.utf8.e080.code" (i-code-case "6b6579203d20e080800a" 0 10 100 10 20 100 200))
+    (emit "iv.utf8.surr" (i-meta-case "6b6579203d20eda0800a" 0 10 100 10 20 100 200))
+    (emit "iv.utf8.surr.code" (i-code-case "6b6579203d20eda0800a" 0 10 100 10 20 100 200))
+    (emit "iv.utf8.trunc3" (i-meta-case "6b6579203d20e2820a" 0 9 100 10 20 100 200))
+    (emit "iv.utf8.trunc3.code" (i-code-case "6b6579203d20e2820a" 0 9 100 10 20 100 200))
+    (emit "iv.utf8.4ok" (i-meta-case "6b6579203d20f09080800a" 0 11 100 10 20 100 200))
+    (emit "iv.utf8.4ok.code" (i-code-case "6b6579203d20f09080800a" 0 11 100 10 20 100 200))
+    0))
+(def- ini-valid-extra-b () -> i64 !io
+  (progn
+    (emit "iv.utf8.4max" (i-meta-case "6b6579203d20f48fbfbf0a" 0 11 100 10 20 100 200))
+    (emit "iv.utf8.4max.code" (i-code-case "6b6579203d20f48fbfbf0a" 0 11 100 10 20 100 200))
+    (emit "iv.utf8.f5" (i-meta-case "6b6579203d20f58080800a" 0 11 100 10 20 100 200))
+    (emit "iv.utf8.f5.code" (i-code-case "6b6579203d20f58080800a" 0 11 100 10 20 100 200))
+    (emit "iv.utf8.f0bad" (i-meta-case "6b6579203d20f08080800a" 0 11 100 10 20 100 200))
+    (emit "iv.utf8.f0bad.code" (i-code-case "6b6579203d20f08080800a" 0 11 100 10 20 100 200))
+    (emit "iv.utf8.f4bad" (i-meta-case "6b6579203d20f49080800a" 0 11 100 10 20 100 200))
+    (emit "iv.utf8.f4bad.code" (i-code-case "6b6579203d20f49080800a" 0 11 100 10 20 100 200))
+    (emit "iv.utf8.prescan8" (i-meta-case "3132333435363738ff0a" 0 10 100 10 20 100 200))
+    (emit "iv.utf8.prescan8.code" (i-code-case "3132333435363738ff0a" 0 10 100 10 20 100 200))
+    (emit "iv.tensections" (i-meta-case "5b615d0a5b625d0a5b635d0a5b645d0a5b655d0a5b665d0a5b675d0a5b685d0a5b695d0a5b6a5d0a" 0 40 100 10 20 100 200))
+    (emit "iv.tensections.code" (i-code-case "5b615d0a5b625d0a5b635d0a5b645d0a5b655d0a5b665d0a5b675d0a5b685d0a5b695d0a5b6a5d0a" 0 40 100 10 20 100 200))
+    (emit "iv.elevensections" (i-meta-case "5b615d0a5b625d0a5b635d0a5b645d0a5b655d0a5b665d0a5b675d0a5b685d0a5b695d0a5b6a5d0a5b6b5d0a" 0 44 100 10 20 100 200))
+    (emit "iv.elevensections.code" (i-code-case "5b615d0a5b625d0a5b635d0a5b645d0a5b655d0a5b665d0a5b675d0a5b685d0a5b695d0a5b6a5d0a5b6b5d0a" 0 44 100 10 20 100 200))
+    (emit "iv.quote-trail" (i-meta-case "6b6579203d202261626322780a" 0 13 100 10 20 100 200))
+    (emit "iv.quote-trail.code" (i-code-case "6b6579203d202261626322780a" 0 13 100 10 20 100 200))
+    (emit "iv.quote-escdquote" (i-meta-case "6b6579203d2022615c2262220a" 0 13 100 10 20 100 200))
+    (emit "iv.quote-escdquote.code" (i-code-case "6b6579203d2022615c2262220a" 0 13 100 10 20 100 200))
+    (emit "iv.quote-badesc" (i-meta-case "6b6579203d2022615c7162220a" 0 13 100 10 20 100 200))
+    (emit "iv.quote-badesc.code" (i-code-case "6b6579203d2022615c7162220a" 0 13 100 10 20 100 200))
+    (emit "iv.quote-unclosed" (i-meta-case "6b6579203d20226162630a" 0 11 100 10 20 100 200))
+    (emit "iv.quote-unclosed.code" (i-code-case "6b6579203d20226162630a" 0 11 100 10 20 100 200))
+    (emit "iv.shortmeta-validate" (let* ((v (u8 (unhex "6b6579203d2076616c75650a"))) ((m !i64-vec) (i64-vec-set (i64-vec-make 9 777) 0 0)) ((m2 !i64-vec) (i/ini-validate-into v 0 (u8-vec-len v) 100 10 20 100 200 m))) (cat (str (i64-vec-len m2)) ":" (str (i64-vec-ref m2 0)))))
+    (emit "iv.shortmeta-rc" (str (i/ini-meta-rc (i64-vec-set (i64-vec-make 9 -1) 0 0))))
+    0))
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((_1 (ini-valid-a)) (_2 (ini-valid-b)) (_3 (ini-valid-extra-a)) (_4 (ini-valid-extra-b)))
+    (progn (print "complete") 0)))
