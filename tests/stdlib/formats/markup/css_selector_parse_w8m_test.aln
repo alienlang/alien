@@ -635,10 +635,121 @@
     (assert-eq (and (equal (css/css-query-all doc "[type=checkbox]") (css/css-query-all doc "div"))
                     (equal (css/css-query-all doc "[type=checkbox s]") (res/Ok nil))) "explicit sensitive overrides HTML default")))
 
+;; Ground-truth match list: every element filtered through the VM matches API.
+(def- filter-by-matches ((doc html/HtmlDoc) (nodes (list i64)) (sel cp/CssSelector) (acc (list i64))) -> (list i64)
+  (if (null nodes) (reverse acc)
+    (filter-by-matches doc (cdr nodes) sel (if (css/css-matches-compiled? doc (car nodes) sel) (cons (car nodes) acc) acc))))
+
+;; Checks one attribute selector against the per-element VM reference on every API surface.
+(def- check-attr-case ((doc html/HtmlDoc) (src str)) -> i64
+  (let* ((sel (match (cp/css-parse-selector src) ((res/Ok s) s) ((res/Err e) (error e))))
+         (want (filter-by-matches doc (html/html-elements doc) sel nil))
+         (first (if (null want) -1 (car want)))
+         (_ (assert-eq (equal (css/css-select doc sel) (res/Ok want)) (cat "attr select: " src)))
+         (_ (assert-eq (equal (css/css-query-all doc src) (res/Ok want)) (cat "attr query-all: " src)))
+         (_ (assert-eq (equal (css/css-query-one doc src) (res/Ok first)) (cat "attr query-one: " src))))
+    (assert-eq (equal (css/css-select-first doc sel) (res/Ok first)) (cat "attr select-first: " src))))
+
+;; Runs a list of attribute-selector strings through the ground-truth comparison.
+(def- check-attr-cases ((doc html/HtmlDoc) (srcs (list str))) -> i64
+  (if (null srcs) 0 (let ((_ (check-attr-case doc (car srcs)))) (check-attr-cases doc (cdr srcs)))))
+
+;; Universal single-attribute scans must agree with the VM: word ops guarded to short values, names any length.
+(def- check-universal-attr () -> i64
+  (let* ((doc (match (html/html-parse "<!doctype html><main><div id=a data-kind=k1 data-x=Alpha></div><div id=b data-kind=K1 data-x=\"x Alpha y\"></div><span id=c data-kind=k1 data-x=alpha></span><i id=d data-long-name=AlphaBetaGamma data-x=\"\"></i><p id=e>no</p><b id=f data-x=Beta></b><em id=g data-kind=k2 data-x=Alps></em></main><div id=h data-kind=k1 data-x=Zulu></div>")
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (check-attr-cases doc
+              (list "[data-kind=\"k1\"]" "[data-kind]" "[data-kind=\"k1\" i]" "[data-x^=\"Alp\"]" "[data-x^=\"alp\" i]"
+                    "[data-x$=\"pha\"]" "[data-x*=\"lph\"]" "[data-x*=\"LPHA\" i]" "[data-x~=\"Alpha\"]" "[data-x=\"Alpha\"]"
+                    "[data-x]" ":not([data-x])" "main > [data-kind=\"k1\"]" "main [data-kind=\"k1\"]" "main + [data-kind=\"k1\"]" "b + [data-x]" "em ~ [data-kind=\"k1\"]"
+                    ":not([data-kind=\"k1\"])" "[data-long-name=\"alphabetagamma\" i]" "[data-x=\"AlphaBetaGamma\"]"
+                    "[data-kind=\"k1\"], [data-kind=\"k2\"]" "div[data-kind=\"k1\"]" ".card[data-kind=\"k1\"]"
+                    "[data-kind=\"k1\"][data-x]" "[data-x^=\"\"]" "[data-x=\"\"]")))
+         (_ (assert-eq (equal (css/css-query-all doc "[data-x~=\"Alpha\"]") (css/css-query-all doc "#a, #b")) "word match excludes case variant, keeps exact and phrase"))
+         (_ (assert-eq (equal (css/css-query-all doc "[data-x=\"Alpha\"]") (css/css-query-all doc "#a")) "equals only the exact element"))
+         (_ (assert-eq (equal (css/css-query-all doc "[data-x^=\"alp\" i]") (css/css-query-all doc "#a, #c, #g")) "case-insensitive prefix spans case variants")))
+    (assert-eq (equal (css/css-query-one doc "[data-kind=\"k1\"]") (css/css-query-one doc "#a")) "universal first-match is the first k1 element")))
+
+
+;; Tagged (fast-path) records must agree with the VM: prefix/suffix word scans on inline-tagged names.
+(def- check-universal-attr-tagged () -> i64
+  (let* ((doc (match (html/html-parse "<!doctype html><html><head></head><body><div id=a data-x=\"Alpha\" data-kind=\"k1\"></div><div id=b data-x=\"Beta\" data-kind=\"k2\"></div><span id=c data-x=\"Alps\" data-kind=\"k1\"></span></body></html>")
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (check-attr-cases doc
+              (list "[data-x^=\"Alp\"]" "[data-x^=\"Bet\"]" "[data-x$=\"a\"]" "[data-x$=\"ta\"]" "[data-x=\"Alpha\"]"
+                    "[data-kind=\"k1\"]" "[data-x]" "[data-x^=\"alp\" i]")))
+         (_ (assert-eq (equal (css/css-query-all doc "[data-x^=\"Alp\"]") (css/css-query-all doc "#a, #c")) "tagged prefix matches Alpha and Alps")))
+    (assert-eq (equal (css/css-query-all doc "[data-x$=\"a\"]") (css/css-query-all doc "#a, #b")) "tagged suffix matches Alpha and Beta")))
+
+;; EOF-truncated source: the value ends a few bytes before end-of-string, so the 8B word load must stay guarded.
+(def- check-universal-attr-eof () -> i64
+  (let* ((doc (match (html/html-parse "<!doctype html><html><head></head><body><div data-x=\"Alpha\">")
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (check-attr-cases doc (list "[data-x$=a]" "[data-x^=\"Alp\"]" "[data-x=\"Alpha\"]")))
+         (doc2 (match (html/html-parse "<!doctype html><html><head></head><body><div data-x=\"AlphaBeta\">")
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (check-attr-cases doc2 (list "[data-x$=Beta]" "[data-x$=\"a\"]"))))
+    (assert-eq (equal (css/css-query-all doc "[data-x$=a]") (css/css-query-all doc "div")) "EOF suffix matches the div")))
+
+;; Default case-insensitive attribute (ci==2) applies in HTML only: SVG/MathML values stay case-sensitive.
+(def- check-universal-attr-ci-ns () -> i64
+  (let* ((doc (match (html/html-parse "<!doctype html><html><head></head><body><input id=i type=\"TEXT\"><svg id=s type=\"TEXT\"></svg><math id=m type=\"TEXT\"></math><div id=d type=\"TEXT\"></div></body></html>")
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (check-attr-cases doc (list "[type=\"text\"]" "[type=\"TEXT\"]" "[type=\"text\" i]" "[type=\"text\" s]")))
+         (_ (assert-eq (equal (css/css-query-all doc "[type=\"text\"]") (css/css-query-all doc "#i, #d")) "default-insensitive matches HTML elements only")))
+    (assert-eq (equal (css/css-query-all doc "[type=\"text\" i]") (css/css-query-all doc "#i, #s, #m, #d")) "explicit-insensitive matches every namespace")))
+
+;; Exact work-budget boundary: 1,600 branches over 125,000 elements cost exactly 200,000,000 steps and stay Ok.
+(def- check-universal-attr-budget () -> i64
+  (let* ((body (rep-str "<i></i>" 124995 (strbuf-new 1000000)))
+         (doc (match (html/html-parse (cat "<!doctype html><main>" body "<i hit=yes></i></main>")) ((res/Ok d) d) ((res/Err e) (error e))))
+         (sel-exact (cat (rep-str "[missing=yes]," 1599 (strbuf-new 30000)) "[hit=yes]"))
+         (sel-over (cat (rep-str "[missing=yes]," 1600 (strbuf-new 30000)) "[hit=yes]"))
+         (exact (css/css-query-all doc sel-exact)) (over (css/css-query-all doc sel-over))
+         (_ (assert-eq (equal (match exact ((res/Ok xs) (len xs)) ((res/Err _) -1)) 1) "exactly 200M steps stays Ok")))
+    (assert-eq (equal over (res/Err "css: query exceeded its work budget")) "one step over budget fails")))
+
+;; Tag-index attr scans must agree with the VM: prefix is prefix (not equality), negation inverts, untagged fallback matches.
+(def- check-tag-scan () -> i64
+  (let* ((doc (match (html/html-parse "<!doctype html><html><head></head><body><div data-x=\"Alpha\"></div><div data-x=\"Beta\"></div></body></html>")
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (doc2 (match (html/html-parse "<!doctype html><main><div data-x=Alpha></div><div data-x=Beta></div></main>")
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (check-attr-cases doc (list "div[data-x^=\"Alp\"]" "div:not([data-x^=\"Bet\"])")))
+         (_ (check-attr-cases doc2 (list "div[data-x^=\"Alp\"]")))
+         (_ (assert-eq (fx= (match (css/css-query-all doc "div[data-x^=\"Alp\"]") ((res/Ok xs) (len xs)) ((res/Err e) -1)) 1) "tag prefix is prefix, not equality"))
+         (_ (assert-eq (equal (css/css-query-all doc "div:not([data-x^=\"Bet\"])") (css/css-query-all doc "div[data-x^=\"Alp\"]")) "tag negation keeps non-matches"))
+         (_ (assert-eq (fx= (match (css/css-query-all doc2 "div[data-x^=\"Alp\"]") ((res/Ok xs) (len xs)) ((res/Err e) -1)) 1) "untagged fallback matches")))
+    0))
+
+;; Long attribute names (8B+) keep the HTML-only default case rule through the long-name scan path.
+(def- check-long-name-ns () -> i64
+  (let* ((doc (match (html/html-parse "<!doctype html><main><div id=d language=EN></div><svg id=s language=EN></svg><math id=m language=EN></math></main>")
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (check-attr-cases doc (list "[language=en]" "[language=en i]" "[language=EN]")))
+         (_ (assert-eq (equal (css/css-query-all doc "[language=en]") (css/css-query-all doc "#d")) "default case rule is HTML-only for long names")))
+    0))
+
+;; A budget cut after an early match must surface as Err, never Ok with the -1 sentinel inside.
+(def- check-sentinel-budget () -> i64
+  (let* ((doc (match (html/html-parse (cat "<!doctype html><b hit=yes></b>" (rep-str "<i></i>" 300 (strbuf-new 2100)) "<b hit=yes></b>"))
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (assert-eq (equal (css/css-query-all doc "[hit]:nth-child(n of :nth-child(n of :nth-child(n of :nth-child(n of *))))")
+                             (res/Err "css: query exceeded its work budget")) "exhausted budget after partial match is Err")))
+    0))
+
 ;; Entrypoint executing all Wave-8M differential, SWAR, carry-trap, O(1)-stack, and golden-digest assertions.
 (def main () -> str
   (let* ((_ (check-comment-tokens))
          (_ (check-escape-boundaries))
+         (_ (check-universal-attr))
+         (_ (check-universal-attr-tagged))
+         (_ (check-universal-attr-eof))
+         (_ (check-universal-attr-ci-ns))
+         (_ (check-universal-attr-budget))
+         (_ (check-tag-scan))
+         (_ (check-long-name-ns))
+         (_ (check-sentinel-budget))
          (_ (check-attribute-boundaries))
          (_ (check-o1-stack))
          (_ (check-r2-regressions))

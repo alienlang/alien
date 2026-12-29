@@ -1495,20 +1495,16 @@
     (cond
       ((fx<= ei1 0) (values acc steps)) ((fx> steps (default-budget)) (values (cons -1 acc) steps))
       (t (let* ((ei (fx- ei1 1)) (prev (i32-vec-ref tidx (fx+ 160 ei)))
-                (e (u64-bf (i64-vec-ref order (fx+ (fxshl ei 1) ei)) 20 1099511627775))
-                (xy (i64-vec-ref m (fx+ e 5))) (cnt (fx- (u64-lo xy 67108863) 1))
-                (hit (and (fx> cnt 0)
-                       (let* ((y (fx- (u64-bf xy 26 67108863) 1)) (r0 (attr-find-tag3 m y cnt nsw)))
-                         (if (fx< r0 0) (and (fx= r0 -2) (attr-w7-untagged? as m s e y cnt nsw fl vw vm))
-                           (let* ((vwd (i64-vec-ref m (fx+ r0 2))) (a (u64-lo vwd 268435455)) (b (u64-bf vwd 28 268435455))
-                                     (op (fxand (fxshr fl 1) 15)) (lw (fxshr fl 16)) (pos (attr-val-pos s a b op lw)))
-                                (and (fx>= pos 0)
-                                     (or (str-eq-u64-m? s pos lw vw vm)
-                                         (let ((ci (fxand (fxshr fl 8) 3)))
-                                           (and (fx= op 1) (not (fx= ci 0)) (or (fx= ci 1) (fx= (m-ns m e) 0))
-                                                (ascii-eq-at? s a (attrspec-val-lc (attrscan-sp as)) 0 lw))))))))))
-                (keep (if (fx= (fxand fl 1) 1) (not hit) hit)))
-           (scan-tidx-attr-w7-go as m s order tidx nsw fl vw vm prev (if keep (cons e acc) acc) (fx+ steps 1))))))
+                (e (u64-bf (i64-vec-ref order (fx+ (fxshl ei 1) ei)) 20 1099511627775)) (xy (i64-vec-ref m (fx+ e 5)))
+                (cnt (fx- (u64-lo xy 67108863) 1))
+                (hit (and (fx> cnt 0) (let* ((y (fx- (u64-bf xy 26 67108863) 1)) (r0 (attr-find-tag3 m y cnt nsw)))
+                      (if (fx< r0 0) (and (fx= r0 -2) (attr-w7-untagged? as m s e y cnt nsw fl vw vm))
+                        (let* ((vwd (i64-vec-ref m (fx+ r0 2))) (a (u64-lo vwd 268435455)) (b (u64-bf vwd 28 268435455))
+                               (op (fxand (fxshr fl 1) 15)) (lw (fxshr fl 16)) (pos (attr-val-pos s a b op lw)))
+                          (and (fx>= pos 0) (or (str-eq-u64-m? s pos lw vw vm)
+                            (let ((ci (fxand (fxshr fl 8) 3))) (and (fx= op 1) (not (fx= ci 0)) (or (fx= ci 1) (fx= (m-ns m e) 0))
+                              (ascii-eq-at? s a (attrspec-val-lc (attrscan-sp as)) 0 lw))))))))))
+                (keep (if (fx= (fxand fl 1) 1) (not hit) hit))) (scan-tidx-attr-w7-go as m s order tidx nsw fl vw vm prev (if keep (cons e acc) acc) (fx+ steps 1))))))
   ;; Scans a tag index with the general matcher for values outside the short-word path.
   (def- scan-tidx-attr-go ((cx Ctx) (m i64-vec) (sp AttrSpec) (order i64-vec) (tidx i32-vec)
                           (neg? bool) (ei1 i64) (acc (list i64)) (steps i64)) -> (values (list i64) i64)
@@ -1751,6 +1747,9 @@
          (let* ((bp (car ps)) (ft (bp-ftag bp)) (fb (bp-fbits bp)))
            (or (and (fx> ft 0) (fx< ft 160) (not (fx= fb 0)) (tidx-bp-dead? cx m order tidx fb (bp-xs bp) (i32-vec-ref tidx ft) cap))
                (any-bp-dead? cx m order tidx (cdr ps) cap)))))
+  ;; Post-scan tail: budget sentinel passes through, else reverse the reverse-ordered scan list into forward order.
+  (def- scan1-finish ((r (list i64)) (st i64)) -> (values (list i64) i64)
+    (values (if (and (not (null r)) (fx< (car r) 0)) r (reverse r)) st))
   ;; Runs one live complex selector c over [from, end) with cumulative step budget, returning (values forward-matches steps).
   (def- run-one-bc ((cx Ctx) (m i64-vec) (order i64-vec) (tidx i32-vec) (c BC)
                     (from i64) (end i64) (n i64) (all? bool) (steps i64)) -> (values (list i64) i64)
@@ -1776,8 +1775,10 @@
                  (ulim (if (fx= ft -3) (let ((u (fxshr n 3))) (if (fx> u 2048) 2048 u)) 0))
                  (a-idx (if (and all? fl? has-tidx (not univ-child?) (not fc-anchor?) (fx= from 0) (fx= end n) (not (null rest)))
                           (pick-anchor-loop rest cbs tidx 1 0 99999999 (fx>= subj-cnt 1025) ulim) 0))
-                 (q (make-scan1 cx m tidx bp rest cbs ft pt hi? fb anc fl? all? sf na nb fe (and fl? (cheap-chain? rest cbs)))))
-          (cond
+                 (as (if (and (null rest) fl? (fx= ft -3) (fx= fb 0) (fx= anc 0) (fx= sf 0)) (scan1-attr-scan cx bp) nil)))
+          (if (not (null as)) (bind (r st1) (scan1-attr as order (fx* from 3) (fx* end 3) all? nil steps) (scan1-finish r st1))
+            (let ((q (make-scan1 cx m tidx bp rest cbs ft pt hi? fb anc fl? all? sf na nb fe (and fl? (cheap-chain? rest cbs)))))
+            (cond
             (fc-anchor?
              (let* ((pbp (car rest)) (rxs (cdr (bp-xs bp))))
                (bind (cw cwm) (xs-c7 rxs (ctx-quirks cx))
@@ -1792,8 +1793,7 @@
                    ((fx< (car parents) 0) (values parents st1))
                    (t (bind (rk ok?) (collect-direct-kids m parents -1 (bp-fneed abp) nil)
                         (if ok? (values (reverse rk) st1)
-                          (bind (r st2) (scan1 q order pt fb (fx* from 3) (fx* end 3) nil st1)
-                            (values (if (and (not (null r)) (fx< (car r) 0)) r (reverse r)) st2)))))))))
+                          (bind (r st2) (scan1 q order pt fb (fx* from 3) (fx* end 3) nil st1) (scan1-finish r st2)))))))))
             ((fx> a-idx 0)
              (let* ((aps (drop-n ps a-idx)) (acbs (drop-n cbs a-idx))
                     (abp (car aps)) (aanc (anc-bloom-of (cdr aps) acbs 0))
@@ -1802,8 +1802,7 @@
                  (cond
                    ((null anchors) (values nil st1))
                    ((fx< (car anchors) 0) (values anchors st1))
-                   (t (bind (r st2) (walk-anchors q m anchors -1 (and (fx= a-idx 1) (fx= (car cbs) 0)) nil st1)
-                        (values (if (and (not (null r)) (fx< (car r) 0)) r (reverse r)) st2)))))))
+                   (t (bind (r st2) (walk-anchors q m anchors -1 (and (fx= a-idx 1) (fx= (car cbs) 0)) nil st1) (scan1-finish r st2)))))))
             ((and all? has-tidx (fx> ft 0) (fx< ft 160))
              (let ((hd (i32-vec-ref tidx ft)))
                (cond
@@ -1823,10 +1822,8 @@
                  ((and (fx= ft -3) (not (fx= fb 0)))
                   (if all?
                     (scan1-bloom-rev q order (fx- end3 3) nil steps)
-                    (bind (r st1) (scan1-bloom q order fb anc k0 end3 nil steps)
-                      (values (if (and (not (null r)) (fx< (car r) 0)) r (reverse r)) st1))))
-                 (t (bind (r st1) (scan1 q order pt fb k0 end3 nil steps)
-                      (values (if (and (not (null r)) (fx< (car r) 0)) r (reverse r)) st1))))))))))))
+                    (bind (r st1) (scan1-bloom q order fb anc k0 end3 nil steps) (scan1-finish r st1))))
+                 (t (bind (r st1) (scan1 q order pt fb k0 end3 nil steps) (scan1-finish r st1))))))))))))))
   ;; Prepends reversed id list onto tail in O(|rev|) without double reverse.
   (def- rev-ids-onto ((rev (list i64)) (tail (list i64))) -> (list i64)
     (if (null rev) tail (rev-ids-onto (cdr rev) (cons (car rev) tail))))
@@ -1888,22 +1885,56 @@
               ((null acc) (run-union-loop cx m order tidx (cdr cs) from end n ys st1))
               ((null ys) (run-union-loop cx m order tidx (cdr cs) from end n acc st1))
               (t (run-union-loop cx m order tidx (cdr cs) from end n (merge-ids-loop m acc ys nil) st1))))))
-  ;; Scans packed tag and bloom prefilters without boxing arena words.
-  (def- scan1 ((q Scan1) (order i64-vec) (pt i64) (fb i64) (k i64) (end3 i64) (acc (list i64)) (steps i64)) -> (values (list i64) i64)
-    (if (fx>= k end3) (values acc steps)
-      (let ((w0 (i64-vec-ref order k)) (anc (scan1-anc q)))
-        (cond
-          ((not (and (or (fx= (scan1-ft q) -3) (fx= (u64-lo w0 1048575) pt))
-                     (or (fx= fb 0) (bloom-has? (i64-vec-ref order (fx+ k 1)) fb))
-                     (or (fx= anc 0) (bloom-has? (i64-vec-ref order (fx+ k 2)) anc))
-                     (or (not (scan1-hi? q)) (fx= (m-tag (scan1-m q) (u64-bf w0 20 1099511627775)) (scan1-ft q)))))
-           (scan1 q order pt fb (fx+ k 3) end3 acc steps))
-          ((fx> steps (default-budget)) (values (cons -1 acc) steps))
-          (t (let* ((e (u64-bf w0 20 1099511627775)) (w (scan1-eval q e steps)) (st (pk-steps w)))
+  ;; Hoisted-params forward packed-prefilter scan core (Scan1 fields bound once; scan1-eval flat fast paths inlined; scan1 wraps it).
+  (def- scan1-go ((cx Ctx) (m i64-vec) (order i64-vec) (bp BP) (rest (list BP)) (combs (list i64)) (ft i64) (pt i64) (hi? bool) (fb i64) (anc i64) (flat? bool)
+                  (all? bool) (cheap-r? bool) (k i64) (end3 i64) (acc (list i64)) (steps i64)) -> (values (list i64) i64)
+    (if (fx>= k end3) (values acc steps) (let ((w0 (i64-vec-ref order k)))
+        (cond ((not (and (or (fx= ft -3) (fx= (u64-lo w0 1048575) pt)) (or (fx= fb 0) (bloom-has? (i64-vec-ref order (fx+ k 1)) fb))
+                         (or (fx= anc 0) (bloom-has? (i64-vec-ref order (fx+ k 2)) anc)) (or (not hi?) (fx= (m-tag m (u64-bf w0 20 1099511627775)) ft))))
+               (scan1-go cx m order bp rest combs ft pt hi? fb anc flat? all? cheap-r? (fx+ k 3) end3 acc steps))
+          ((fx> steps (default-budget)) (values (cons -1 acc) steps)) (t (let* ((e (u64-bf w0 20 1099511627775))
+                    (w (if flat? (if (and cheap-r? (not (null rest)) (not (null (bp-xs bp))))
+                          (let ((wc (flat-chain-match cx m rest combs e (fx+ steps 1))))
+                            (cond ((not (fx= (pk-code wc) 0)) wc) ((flat-xs-match-c? cx m (bp-xs bp) e -1) wc) (t (pk 1 (pk-steps wc)))))
+                          (parts-match-flat cx m bp rest combs e steps))
+                        (parts-match cx m bp rest combs e -1 -1 steps))) (st (pk-steps w)))
                (cond ((fx> st (default-budget)) (values (cons -1 acc) st))
-                     ((not (fx= (pk-code w) 0)) (scan1 q order pt fb (fx+ k 3) end3 acc st))
-                     ((scan1-all? q) (scan1 q order pt fb (fx+ k 3) end3 (cons e acc) st))
-                     (t (values (list e) st)))))))))
+                     ((not (fx= (pk-code w) 0)) (scan1-go cx m order bp rest combs ft pt hi? fb anc flat? all? cheap-r? (fx+ k 3) end3 acc st))
+                     (all? (scan1-go cx m order bp rest combs ft pt hi? fb anc flat? all? cheap-r? (fx+ k 3) end3 (cons e acc) st)) (t (values (list e) st)))))))))
+  ;; Unpacks a Scan1 and runs the hoisted forward scan core scan1-go.
+  (def- scan1 ((q Scan1) (order i64-vec) (pt i64) (fb i64) (k i64) (end3 i64) (acc (list i64)) (steps i64)) -> (values (list i64) i64)
+    (scan1-go (scan1-cx q) (scan1-m q) order (scan1-bp q) (scan1-rest q) (scan1-combs q)
+      (scan1-ft q) pt (scan1-hi? q) fb (scan1-anc q) (scan1-flat? q) (scan1-all? q) (scan1-cheap-r? q) k end3 acc steps))
+  ;; Flat hoisted attr hit test on e for short and long names (fl packs op/ci/lw; op0 is presence; nm/nlw serve long scans).
+  (def- attr-w7-hit? ((as AttrScan) (m i64-vec) (s str) (e i64) (nsw i64) (fl i64) (vw i64) (vm i64) (nm str) (nlw i64)) -> bool
+    (let* ((xy (i64-vec-ref m (fx+ e 5))) (cnt (fx- (u64-lo xy 67108863) 1))) (if (fx<= cnt 0) nil (let* ((y (fx- (u64-bf xy 26 67108863) 1))
+               (r0 (if (fx< nsw 0) (attr-find-tag3 m y cnt nsw) (attr-scan-long-fast m s y cnt nm nlw))))
+          (cond ((fx< r0 0) (and (fx= r0 -2) (if (or (fx>= nsw 0) (fx= (fxand (fxshr fl 1) 15) 0))
+                                  (attr-match-slow? (attrscan-cx as) m e (attrscan-sp as)) (attr-w7-untagged? as m s e y cnt nsw fl vw vm)))) ((fx= (fxand (fxshr fl 1) 15) 0) t)
+            (t (let* ((vwd (i64-vec-ref m (fx+ r0 2))) (a (u64-lo vwd 268435455)) (b (u64-bf vwd 28 268435455))
+                     (op (fxand (fxshr fl 1) 15)) (lw (fxshr fl 16)) (pos (attr-val-pos s a b op lw)))
+                 (and (fx>= pos 0) (or (str-eq-u64-m? s pos lw vw vm) (let ((ci (fxand (fxshr fl 8) 3))) (and (fx= op 1) (not (fx= ci 0)) (or (fx= ci 1) (fx= (m-ns m e) 0))
+                   (ascii-eq-at? s a (attrspec-val-lc (attrscan-sp as)) 0 lw))))))))))))
+  ;; Hoisted forward order-vec single-attr scan core for universal subjects (fl packs neg/op/ci/lw; scan1 budget semantics; scan1-attr wraps it).
+  (def- scan1-attr-go ((as AttrScan) (m i64-vec) (s str) (order i64-vec) (nsw i64) (fl i64) (vw i64) (vm i64)
+                       (nm str) (nlw i64) (all? bool) (k i64) (end3 i64) (acc (list i64)) (steps i64)) -> (values (list i64) i64)
+    (cond ((fx>= k end3) (values acc steps)) ((fx> steps (default-budget)) (values (cons -1 acc) steps)) (t (let* ((e (u64-bf (i64-vec-ref order k) 20 1099511627775))
+                (hit (attr-w7-hit? as m s e nsw fl vw vm nm nlw)) (keep (if (fx= (fxand fl 1) 1) (not hit) hit)) (st (fx+ steps 1)))
+           (cond ((fx> st (default-budget)) (values (cons -1 acc) st)) (all? (scan1-attr-go as m s order nsw fl vw vm nm nlw all? (fx+ k 3) end3 (if keep (cons e acc) acc) st))
+                 (keep (values (list e) st)) (t (scan1-attr-go as m s order nsw fl vw vm nm nlw all? (fx+ k 3) end3 acc st)))))))
+  ;; Unpacks an AttrScan and runs the hoisted attribute scan core scan1-attr-go.
+  (def- scan1-attr ((as AttrScan) (order i64-vec) (k i64) (end3 i64) (all? bool) (acc (list i64)) (steps i64)) -> (values (list i64) i64)
+    (let* ((cx (attrscan-cx as)) (sp (attrscan-sp as))
+           (fl (fxor (fxshl (len (attrspec-val sp)) 16) (fxor (fxshl (attrspec-ci sp) 8) (fxor (fxshl (attrspec-op sp) 1) (if (attrscan-neg? as) 1 0))))))
+      (scan1-attr-go as (ctx-m cx) (ctx-s cx) order (attrspec-nsw sp) fl (attrspec-vw sp) (attrspec-vm sp) (attrspec-name sp) (len (attrspec-name sp)) all? k end3 acc steps)))
+  ;; Returns an AttrScan when bp's subject is one hoistable BAttr/BNotAttr (any-length name; op0 presence, or short
+  ;; word values with op1 at any ci or ci0 ops 3/4/5), else nil. Long names take the long-name scan path.
+  (def- scan1-attr-scan ((cx Ctx) (bp BP)) -> (? AttrScan)
+    (let ((xs (bp-xs bp))) (if (or (null xs) (not (null (cdr xs)))) nil
+      (let ((sp (match (car xs) ((BAttr p) p) ((BNotAttr p) p) (_ nil))))
+        (if (null sp) nil (let ((op (attrspec-op sp)) (ci (attrspec-ci sp)) (vm (attrspec-vm sp)) (lw (len (attrspec-val sp))))
+          (if (or (fx= op 0) (and (fx> lw 0) (not (fx= vm 0)) (or (fx= op 1) (and (fx= ci 0) (or (fx= op 3) (fx= op 4) (fx= op 5))))))
+            (make-attrscan cx sp (match (car xs) ((BNotAttr _) t) (_ nil))) nil)))))))
   ;; Finds the first match, entering the VM only if a branch passes its packed prefilters.
   ;; Check spent work before returning a hit or advancing past the last candidate.
   (def- scan-first ((cx Ctx) (m i64-vec) (cs (list BC)) (order i64-vec) (k i64) (end3 i64) (steps i64)) -> (list i64)
