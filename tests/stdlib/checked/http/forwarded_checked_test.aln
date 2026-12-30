@@ -373,7 +373,11 @@
       (yes "msg unknown2" (equal (f/forwarded-err-msg 2) "unknown forwarded error"))
       (ck "ref past" (f/forwarded-ref (i64-vec-make 16 0) 16) -1)
       (ck "ref short" (f/forwarded-ref (i64-vec-make 15 0) 0) -1)
+      (ck "ref lowest status" (f/forwarded-ref (i64-vec-make 16 -14) 0) -14)
+      (ck "ref below lowest status" (f/forwarded-ref (i64-vec-make 16 -15) 0) -1)
       (ck "ref negative" (f/forwarded-ref (i64-vec-make 16 -16) 0) -1)
+      (ck "ref end plus one" (f/forwarded-ref (i64-vec-make 16 72057594037927936) 0) 72057594037927936)
+      (ck "ref above end plus one" (f/forwarded-ref (i64-vec-make 16 72057594037927937) 0) -1)
       0)))
 
 ;; Every public scalar position refuses one forged wide value.

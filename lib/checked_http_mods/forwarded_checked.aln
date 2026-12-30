@@ -106,8 +106,8 @@
   ;; Raw guarded slot read. Only statuses and offsets through end+1 pass.
   (def forwarded-ref ((w &i64-vec) (i0 int)) -> i64
     (if (not (raw? i0 16)) -1 (let ((i (fix i0)))
-        (cond ((not (u64< i 16)) -1) ((fx< (i64-vec-len w) 16) -1) ((u64< (u64+ (i64-vec-ref w i) 15)
-              72057594037927952) (let ((d (u64->i64 (u64+ (i64-vec-ref w i) 15)))) (if (fixnump d) (fx- d 15) -1)))
+        (cond ((not (u64< i 16)) -1) ((fx< (i64-vec-len w) 16) -1) ((u64< (u64+ (i64-vec-ref w i) 14)
+              72057594037927951) (let ((d (u64->i64 (u64+ (i64-vec-ref w i) 14)))) (if (fixnump d) (fx- d 14) -1)))
           (t -1)))))
   ;; Diagnostic text for rc 1, 0, and -1..-14, with a raw guard first.
   (def forwarded-err-msg ((rc0 int)) -> str

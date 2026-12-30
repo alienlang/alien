@@ -376,9 +376,9 @@ ck-wp-at-olen=u-size=0 u-check=0 e-size=0 e-check=0
 ck-empty=u-size=0 u-check=0 e-size=0 e-check=0
 acc-ok=rc=0 off=9 scan=0 get=1
 acc-error=rc=-9 off=4 scan=0 get=-9
-acc-rc--10=rc=-10 off=4 scan=1 get=0
+acc-rc--10=rc=-1 off=4 scan=1 get=0
 acc-rc--11=rc=-1 off=4 scan=-1 get=0
-acc-rc-1=rc=-1 off=4 scan=-10 get=-10
+acc-rc-1=rc=-1 off=4 scan=-1 get=-1
 acc-off--1=rc=0 off=-1 scan=0 get=-1
 acc-off--2=rc=0 off=-1 scan=0 get=-2
 acc-off-max=rc=0 off=1152921504606846975 scan=0 get=1152921504606846975

@@ -149,16 +149,16 @@
   (def- adv ((p i64) (d i64)) -> i64 (narrow (u64+ p d)))
   ;; Read validated rc from metadata slot 0 (-1 when short or forged).
   (def tsv-meta-rc ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 10) -1 (let ((v (i64-vec-ref m 0)))
-        (if (or (u64< v 1) (u64< -11 v)) v -1))))
+        (if (or (u64< v 1) (u64< -10 v)) v -1))))
   ;; Read validated error offset from slot 1 (-1 when short or forged wide).
   (def tsv-meta-err-off ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 10) -1 (let ((v (i64-vec-ref m 1)))
         (if (or (u64< v 1152921504606846976) (u64< -2 v)) v -1))))
   ;; Read any metadata slot by guarded index (-1 when short or OOB slot or forged wide).
   (def tsv-meta-get ((m &i64-vec) (slot i64)) -> i64 (if (and (fx>= (i64-vec-len m) 10) (u64< slot 10))
-      (let ((v (i64-vec-ref m slot))) (if (or (u64< v 1152921504606846976) (u64< -11 v)) v -1)) -1))
+      (let ((v (i64-vec-ref m slot))) (if (or (u64< v 1152921504606846976) (u64< -10 v)) v -1)) -1))
   ;; Read validated iterator status from slot 8 (0 item, 1 EOF, -1..-9 error).
   (def tsv-scan-rc ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 10) -1 (let ((v (i64-vec-ref m 8)))
-        (if (or (u64< v 2) (u64< -11 v)) v -1))))
+        (if (or (u64< v 2) (u64< -10 v)) v -1))))
   ;; Write all ten metadata slots.
   (def- write-meta ((m !i64-vec) (rc i64) (off i64) (rows i64) (first i64)
                     (seen i64) (total i64) (nulls i64) (escs i64) (crlf i64) (trail i64)) -> !i64-vec
