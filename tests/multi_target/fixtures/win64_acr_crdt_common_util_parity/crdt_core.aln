@@ -1,0 +1,143 @@
+;;; acr_crdt.aln -- Parity rows for acr_crdt counter, register and set cores.
+(import acr_crdt :as cr)
+(import str :as s)
+
+;; Print one row as name=value.
+(def- row ((name str) (val str)) -> any !io
+  (print (cat name "=" val)))
+
+;; Print base-10 value.
+(def- irow ((name str) (v i64)) -> any !io
+  (row name (str v)))
+
+;; Print 1 for true, 0 for false.
+(def- brow ((name str) (b bool)) -> any !io
+  (row name (if b "1" "0")))
+
+;; Collect lowercase hex fragments in reverse order, one fragment per string.
+(def- hex-frags ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (hex-frags (cdr xs) (cons (s/bytes-to-hex (car xs)) acc))))
+
+;; Serialize a string list as its count, a colon, and comma-separated lowercase hex.
+(def- join-s ((xs (list str))) -> str
+  (cat (str (len xs)) ":" (string-join (reverse (hex-frags xs nil)) ",")))
+
+;; Print a string as lowercase hex, so separator and non-printing bytes survive.
+(def- hrow ((name str) (v str)) -> any !io
+  (row name (s/bytes-to-hex v)))
+
+;; Print a string list row.
+(def- srow ((name str) (xs (list str))) -> any !io
+  (row name (join-s xs)))
+
+;; Fixnum cap and MV entry cap rows.
+(def- cap-rows () -> any !io
+  (progn
+    (irow "cap-fx" (cr/crdt-fx-cap)) (irow "cap-mv" (cr/crdt-mv-max-entries))))
+
+;; Grow-only counter rows over fresh, incremented, ignored and merged states.
+(def- gc-rows () -> any !io
+  (let* ((g0 (cr/gcounter-new))
+         (g1 (cr/gcounter-inc g0 "a" 5))
+         (g2 (cr/gcounter-inc g1 "b" 3))
+         (g3 (cr/gcounter-inc g2 "a" 2))
+         (g4 (cr/gcounter-inc g3 "b" 0))
+         (g5 (cr/gcounter-inc g3 "b" -4))
+         (h1 (cr/gcounter-inc (cr/gcounter-new) "a" 9))
+         (h2 (cr/gcounter-inc (cr/gcounter-new) "c" 1))
+         (m (cr/gcounter-merge g3 h1))
+         (cap1 (cr/gcounter-inc g0 "a" 1152921504606846974))
+         (cap2 (cr/gcounter-inc cap1 "b" 1)))
+    (progn
+      (irow "gc-empty" (cr/gcounter-value g0)) (irow "gc-one" (cr/gcounter-value g1))
+      (irow "gc-two" (cr/gcounter-value g2)) (irow "gc-acc" (cr/gcounter-value g3))
+      (irow "gc-zero" (cr/gcounter-value g4)) (irow "gc-neg" (cr/gcounter-value g5))
+      (irow "gc-merge" (cr/gcounter-value m))
+      (irow "gc-merge2" (cr/gcounter-value (cr/gcounter-merge g3 h2)))
+      (irow "gc-merge-self" (cr/gcounter-value (cr/gcounter-merge g3 g3)))
+      (irow "gc-delta-one" (cr/gcounter-value (cr/gcounter-inc g3 "b" 1)))
+      (irow "gc-cap-exact" (cr/gcounter-value (cr/gcounter-inc cap1 "a" 1)))
+      (irow "gc-cap-over" (cr/gcounter-value (cr/gcounter-inc cap1 "a" 2)))
+      (irow "gc-cap-sum" (cr/gcounter-value (cr/gcounter-inc cap2 "b" 1))))))
+
+;; Positive-negative counter rows over mixed increments and decrements.
+(def- pn-rows () -> any !io
+  (let* ((p0 (cr/pncounter-new))
+         (p1 (cr/pncounter-inc p0 "a" 7))
+         (p2 (cr/pncounter-dec p1 "a" 2))
+         (p3 (cr/pncounter-inc p2 "b" 1))
+         (p4 (cr/pncounter-dec p3 "b" 5))
+         (p5 (cr/pncounter-inc p4 "a" 0))
+         (q1 (cr/pncounter-inc (cr/pncounter-new) "a" 3))
+         (m (cr/pncounter-merge p4 q1))
+         (q2 (cr/pncounter-dec (cr/pncounter-inc q1 "a" 7) "b" 2)))
+    (progn
+      (irow "pn-empty" (cr/pncounter-value p0)) (irow "pn-inc" (cr/pncounter-value p1))
+      (irow "pn-dec" (cr/pncounter-value p2)) (irow "pn-both" (cr/pncounter-value p3))
+      (irow "pn-neg" (cr/pncounter-value p4)) (irow "pn-zero" (cr/pncounter-value p5))
+      (irow "pn-merge" (cr/pncounter-value m))
+      (irow "pn-merge-win" (cr/pncounter-value (cr/pncounter-merge p4 q2)))
+      (irow "pn-merge-swapped" (cr/pncounter-value (cr/pncounter-merge q2 p4)))
+      (irow "pn-dec-zero" (cr/pncounter-value (cr/pncounter-dec p4 "a" 0)))
+      (irow "pn-dec-neg" (cr/pncounter-value (cr/pncounter-dec p4 "a" -3))))))
+
+;; Last-write-wins rows over fresh, newer, older, replica-tied and value-tied writes.
+(def- lww-rows () -> any !io
+  (let* ((r0 (cr/lww-new "x" 1 "r1"))
+         (r1 (cr/lww-set r0 "y" 2 "r1"))
+         (r2 (cr/lww-set r1 "z" 2 "r0"))
+         (r3 (cr/lww-set r1 "w" 3 "r0"))
+         (r4 (cr/lww-set r1 "y2" 2 "r1"))
+         (m (cr/lww-merge r2 r3))
+         (older (cr/lww-set r1 "old" 1 "r9"))
+         (higher (cr/lww-set r1 "hi" 2 "r2"))
+         (lower (cr/lww-set r1 "x" 2 "r1"))
+         (same (cr/lww-set r1 "y" 2 "r1")))
+    (progn
+      (hrow "lww-val0" (cr/lww-get r0)) (irow "lww-ts0" (cr/lww-ts r0)) (hrow "lww-rep0" (cr/lww-replica r0))
+      (hrow "lww-newer" (cr/lww-get r1)) (irow "lww-ts1" (cr/lww-ts r1))
+      (hrow "lww-older" (cr/lww-get older)) (hrow "lww-rep-tie" (cr/lww-get r2))
+      (hrow "lww-rep-higher" (cr/lww-get higher)) (hrow "lww-rep-higher-id" (cr/lww-replica higher))
+      (hrow "lww-tie-lower" (cr/lww-get lower)) (hrow "lww-same" (cr/lww-get same))
+      (hrow "lww-tie-val" (cr/lww-get r4)) (hrow "lww-merge" (cr/lww-get m))
+      (irow "lww-merge-ts" (cr/lww-ts m)) (hrow "lww-merge-rep" (cr/lww-replica m)))))
+
+;; Observed-remove rows over add, remove, re-add and merged states.
+(def- or-rows () -> any !io
+  (let* ((s0 (cr/orset-new))
+         (s1 (cr/orset-add s0 "r1" "a"))
+         (s2 (cr/orset-add s1 "r2" "b"))
+         (s3 (cr/orset-add s2 "r1" "c"))
+         (s4 (cr/orset-remove s3 "b"))
+         (s5 (cr/orset-remove s4 "missing"))
+         (s6 (cr/orset-add s4 "r2" "b"))
+         (m (cr/orset-merge s4 s3))
+         (conc (cr/orset-add s3 "r2" "b"))
+         (sorted (cr/orset-add (cr/orset-add (cr/orset-add s0 "r1" "b") "r1" "A") "r1" "a")))
+    (progn
+      (brow "or-empty" (cr/orset-contains s0 "a")) (brow "or-a" (cr/orset-contains s1 "a"))
+      (brow "or-b" (cr/orset-contains s2 "b")) (brow "or-rem" (cr/orset-contains s4 "b"))
+      (brow "or-miss" (cr/orset-contains s5 "missing")) (brow "or-readd" (cr/orset-contains s6 "b"))
+      (srow "or-list" (cr/orset-elements s3)) (srow "or-list2" (cr/orset-elements s4))
+      (srow "or-merge" (cr/orset-elements m))
+      (srow "or-add-wins" (cr/orset-elements (cr/orset-merge s4 conc)))
+      (srow "or-add-wins-swapped" (cr/orset-elements (cr/orset-merge conc s4)))
+      (srow "or-sort" (cr/orset-elements sorted))
+      (brow "or-rem-twice" (cr/orset-contains (cr/orset-remove s4 "b") "b"))
+      (srow "or-empty-list" (cr/orset-elements s0)))))
+
+;; Multi-value rows over fresh, single and overwritten states.
+(def- mv-rows () -> any !io
+  (let* ((v0 (cr/mvreg-new))
+         (v1 (cr/mvreg-set v0 "r1" "x"))
+         (v2 (cr/mvreg-set v1 "r1" "y"))
+         (v3 (cr/mvreg-set v2 "r2" "z")))
+    (progn
+      (srow "mv-empty" (cr/mvreg-get v0)) (srow "mv-one" (cr/mvreg-get v1))
+      (srow "mv-two" (cr/mvreg-get v2)) (srow "mv-three" (cr/mvreg-get v3)))))
+
+;; Print the full acr_crdt transcript.
+(def xa-cli-main () -> i64 !io
+  (cap-rows) (gc-rows) (pn-rows) (lww-rows) (or-rows) (mv-rows)
+  (print "complete")
+  0)

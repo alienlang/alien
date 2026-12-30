@@ -1,0 +1,169 @@
+;;; common_util.aln -- Parity rows for common_util pure numeric, list and byte helpers.
+(import common_util :as cu)
+(import str :as s)
+
+;; Print one row as name=value.
+(def- row ((name str) (val str)) -> any !io
+  (print (cat name "=" val)))
+
+;; Print base-10 value.
+(def- irow ((name str) (v i64)) -> any !io
+  (row name (str v)))
+
+;; Print 1 for true, 0 for false.
+(def- brow ((name str) (b bool)) -> any !io
+  (row name (if b "1" "0")))
+
+;; Collect decimal fragments in reverse order, one fragment per integer.
+(def- int-frags ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) acc (int-frags (cdr xs) (cons (str (car xs)) acc))))
+
+;; Join an i64 list with commas in linear time.
+(def- join-i ((xs (list i64))) -> str
+  (string-join (reverse (int-frags xs nil)) ","))
+
+;; Collect lowercase hex fragments in reverse order, one fragment per string.
+(def- hex-frags ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (hex-frags (cdr xs) (cons (s/bytes-to-hex (car xs)) acc))))
+
+;; Serialize a string list as its count, a colon, and comma-separated lowercase hex.
+(def- join-s ((xs (list str))) -> str
+  (cat (str (len xs)) ":" (string-join (reverse (hex-frags xs nil)) ",")))
+
+;; Print a string as lowercase hex, so separator and non-printing bytes survive.
+(def- hrow ((name str) (v str)) -> any !io
+  (row name (s/bytes-to-hex v)))
+
+;; Print an i64 list row.
+(def- lrow ((name str) (xs (list i64))) -> any !io
+  (row name (join-i xs)))
+
+;; Print a string list row.
+(def- srow ((name str) (xs (list str))) -> any !io
+  (row name (join-s xs)))
+
+;; Hex value rows over both digit classes, both letter cases, and just outside.
+(def- hex-rows () -> any !io
+  (progn
+    (irow "hex-48" (cu/hex-val 48)) (irow "hex-57" (cu/hex-val 57)) (irow "hex-65" (cu/hex-val 65))
+    (irow "hex-70" (cu/hex-val 70)) (irow "hex-97" (cu/hex-val 97)) (irow "hex-102" (cu/hex-val 102))
+    (irow "hex-47" (cu/hex-val 47)) (irow "hex-71" (cu/hex-val 71)) (irow "hex-103" (cu/hex-val 103))
+    (irow "hex-58" (cu/hex-val 58)) (irow "hex-64" (cu/hex-val 64)) (irow "hex-96" (cu/hex-val 96))
+    (irow "hexv-65" (cu/hexv 65)) (irow "hex-2-70" (cu/hex-val-2 70))))
+
+;; Min and max rows over ordered, reversed, equal and mixed-sign pairs.
+(def- mm-rows () -> any !io
+  (progn
+    (irow "imin-a" (cu/imin 3 5)) (irow "imin-b" (cu/imin 5 3)) (irow "imin-c" (cu/imin 4 4))
+    (irow "imin-d" (cu/imin -2 0)) (irow "imax-a" (cu/imax 3 5)) (irow "imax-b" (cu/imax 5 3))
+    (irow "imax-c" (cu/imax 4 4)) (irow "imax-d" (cu/imax -1 1)) (irow "maxi-d" (cu/max-i64 4 4))))
+
+;; Reverse-onto and join-ints rows over full, empty and accumulator cases.
+(def- rev-rows () -> any !io
+  (progn
+    (lrow "rev-a" (cu/rev-onto (list 1 2 3) nil)) (lrow "rev-b" (cu/rev-onto (list) (list 9)))
+    (lrow "rev-c" (cu/rev-onto (list 1 2) (list 9 8)))
+    (srow "join-a" (cu/join-ints-loop (list 10 20) nil)) (srow "join-b" (cu/join-ints-loop (list) (list "x")))
+    (lrow "bt-a" (cu/bt-row (list 1 2 3) 2 nil)) (lrow "bt-b" (cu/bt-row (list 1 2 3) 3 nil))
+    (lrow "bt-c" (cu/bt-row (list) 2 nil)) (lrow "bt-zero" (cu/bt-row (list 1) 0 nil)) (lrow "bt-neg" (cu/bt-row (list 1) -1 nil))
+    (lrow "bt-partial" (cu/bt-row (list 1) 3 nil)) (lrow "bt-acc" (cu/bt-row (list 1) 2 (list 9)))
+    (lrow "rep-a" (cu/rep-go 7 3 nil)) (lrow "rep-b" (cu/rep-go 7 0 (list 9)))))
+
+;; Clamp, digit and whitespace rows at and just outside each bound.
+(def- clamp-rows () -> any !io
+  (progn
+    (irow "cl-a" (cu/clampi 5 0 10)) (irow "cl-b" (cu/clampi -1 0 10)) (irow "cl-c" (cu/clampi 11 0 10))
+    (irow "cl-d" (cu/clampi 0 0 0)) (irow "cl-lo" (cu/clampi 0 0 10)) (irow "cl-hi" (cu/clampi 10 0 10))
+    (irow "cl-in-lo" (cu/clampi 1 0 10)) (irow "cl-in-hi" (cu/clampi 9 0 10)) (irow "cc-a" (cu/clamp-cap 5 3)) (irow "cc-b" (cu/clamp-cap 5 10))
+    (irow "cc-c" (cu/clamp-cap -4 10)) (brow "dg-a" (cu/digit? 48)) (brow "dg-b" (cu/digit? 57))
+    (brow "dg-c" (cu/digit? 47)) (brow "dg-d" (cu/digit? 58)) (brow "ws-a" (cu/ws? 32))
+    (brow "ws-b" (cu/ws? 9)) (brow "ws-c" (cu/ws? 10)) (brow "ws-d" (cu/ws? 13))
+    (brow "ws-e" (cu/ws? 12)) (brow "ws-8" (cu/ws? 8)) (brow "ws-11" (cu/ws? 11)) (brow "ws-31" (cu/ws? 31)) (brow "ws-33" (cu/ws? 33))
+    (brow "ws2-a" (cu/ws?-2 32)) (brow "ws2-b" (cu/ws?-2 12))
+    (brow "ws2-c" (cu/ws?-2 33)) (brow "sp-a" (cu/space? 32)) (brow "sp-b" (cu/space? 9)) (brow "sp-c" (cu/space? 14))))
+
+;; Drop, last, nth, iabs and remove rows over present, absent and out-of-range cases.
+(def- list-rows () -> any !io
+  (progn
+    (lrow "dn-a" (cu/drop-n (list 1 2 3 4) 2)) (lrow "dn-b" (cu/drop-n (list 1) 5)) (lrow "dn-c" (cu/drop-n (list 1 2) 0))
+    (irow "li-a" (cu/last-i64 (list 1 2 3))) (irow "li-b" (cu/last-i64 (list 5))) (irow "li-c" (cu/last-i64 (list 9 7)))
+    (irow "nt-a" (cu/nth-i64 (list 10 20 30) 1)) (irow "nt-b" (cu/nth-i64 (list 10) 5)) (irow "nt-c" (cu/nth-i64 (list 10 20) -1))
+    (irow "nt-d" (cu/nth-i64 (list 10 20) 0)) (irow "nt-last" (cu/nth-i64 (list 10 20) 1)) (irow "nt-len" (cu/nth-i64 (list 10 20) 2))
+    (irow "nt-empty" (cu/nth-i64 (list) 0)) (irow "ia-a" (cu/iabs -5)) (irow "ia-b" (cu/iabs 5))
+    (irow "ia-c" (cu/iabs 0)) (irow "ia-d" (cu/iabs -1152921504606846976))
+    (lrow "rm-a" (cu/remove-int (list 1 2 1) 1 nil)) (lrow "rm-b" (cu/remove-int (list 1 2 3) 9 nil))
+    (lrow "rm-c" (cu/remove-int (list) 1 nil)) (lrow "rm-acc" (cu/remove-int (list 1 2 1) 1 (list 9))) (lrow "rm-head-tail" (cu/remove-int (list 1 2 3 1) 1 nil))
+    (lrow "tk-a" (cu/list-take-i64-loop (list 1 2 3 4) 2 nil))
+    (lrow "tk-b" (cu/list-take-i64-loop (list 1 2) 5 nil)) (lrow "tk-c" (cu/list-take-i64-loop (list 1 2) 0 nil))))
+
+;; Product, sum, stop-set and membership rows including empty inputs.
+(def- prod-rows () -> any !io
+  (progn
+    (irow "pr-a" (cu/prod (list 2 3 4))) (irow "pr-b" (cu/prod (list 5))) (irow "pr-c" (cu/prod (list)))
+    (irow "sm-a" (cu/sum-i64 (list 1 2 3) 10)) (irow "sm-b" (cu/sum-i64 (list) 5)) (irow "sm-c" (cu/sum-i64 (list -1 1) 0))
+    (brow "st-a" (cu/stop-p 3 (list 1 2 3))) (brow "st-b" (cu/stop-p 9 (list 1 2 3))) (brow "st-c" (cu/stop-p 1 (list)))
+    (brow "sl-a" (cu/str-in-list? "b" (list "a" "b"))) (brow "sl-b" (cu/str-in-list? "z" (list "a" "b"))) (brow "sl-c" (cu/str-in-list? "a" (list)))
+    (brow "sp2-a" (cu/str-in-p (list "a" "b") "b")) (brow "sp2-b" (cu/str-in-p (list "a" "b") "z"))
+    (brow "hi-a" (cu/has-int-p (list 4 5) 5)) (brow "hi-b" (cu/has-int-p (list 4 5) 9))
+    (irow "ix-a" (cu/list-index (list 7 8 9) 8 0)) (irow "ix-b" (cu/list-index (list 7) 9 0))))
+
+;; Power, log, range and class rows at exact powers and just between them.
+(def- pow-rows () -> any !io
+  (progn
+    (irow "np-a" (cu/next-pow2 5 1)) (irow "np-b" (cu/next-pow2 8 1)) (irow "np-c" (cu/next-pow2 9 1))
+    (irow "np-d" (cu/next-pow2 5 8)) (irow "il-a" (cu/ilog2-i64 8 0)) (irow "il-b" (cu/ilog2-i64 1 0))
+    (irow "il-c" (cu/ilog2-i64 7 0)) (irow "il-d" (cu/ilog2-i64 9 0))
+    (irow "np-zero" (cu/next-pow2 0 1)) (irow "np-one" (cu/next-pow2 1 1)) (irow "np-two" (cu/next-pow2 2 1))
+    (irow "np-three" (cu/next-pow2 3 1)) (irow "np-p-zero" (cu/next-pow2 5 0)) (irow "np-p-neg" (cu/next-pow2 5 -3))
+    (irow "np-p-eq" (cu/next-pow2 8 8)) (irow "np-cap-hi" (cu/next-pow2 576460752303423488 1))
+    (irow "np-cap-over" (cu/next-pow2 576460752303423489 1)) (irow "il-zero" (cu/ilog2-i64 0 7))
+    (irow "il-one-seed" (cu/ilog2-i64 1 7)) (irow "il-two-seed" (cu/ilog2-i64 2 7)) (irow "il-neg" (cu/ilog2-i64 -5 7))
+    (irow "il-15" (cu/ilog2-i64 15 0)) (irow "il-16" (cu/ilog2-i64 16 0))
+    (lrow "rg-a" (cu/range-go 1 4 nil)) (lrow "rg-b" (cu/range-go 3 3 nil)) (lrow "rg-c" (cu/range-go 4 3 nil))
+    (brow "i32-a" (cu/i32-range-p 2147483647)) (brow "i32-b" (cu/i32-range-p 2147483648))
+    (brow "i32-c" (cu/i32-range-p -2147483648)) (brow "pw-a" (cu/pow2-p 8)) (brow "pw-b" (cu/pow2-p 7)) (brow "pw-c" (cu/pow2-p 0))))
+
+;; String scan rows at first and nonzero offsets.
+(def- scan-rows () -> any !io
+  (progn
+    (brow "sw-a" (cu/starts-with-p "abc" "ab")) (brow "sw-b" (cu/starts-with-p "abc" "abd"))
+    (brow "sw-c" (cu/starts-with-p "ab" "abc")) (brow "sw-d" (cu/starts-with-p "" ""))
+    (irow "fc-a" (cu/find-char "abc" 0 3 98)) (irow "fc-b" (cu/find-char "abc" 0 3 122)) (irow "fc-off" (cu/find-char "xxabc" 2 5 98))
+    (irow "ls-a" (cu/last-slash "a/b/c" 4)) (irow "ls-b" (cu/last-slash "abc" 2))
+    (irow "te-a" (cu/tok-end "abc def" 0 7)) (irow "te-b" (cu/tok-end "abc" 0 3)) (irow "te-c" (cu/tok-end " def" 0 4))
+    (irow "de-a" (cu/digit-end "123a" 0 4)) (irow "de-b" (cu/digit-end "a" 0 1)) (irow "dv-a" (cu/digits-val "123" 0 3 0))
+    (irow "dl-a" (cu/digits-loop "123" 0 3 0)) (irow "dl-b" (cu/digits-loop "12a" 0 3 0))))
+
+;; Byte-class rows over letters, digits, separators and high bytes.
+(def- class-rows () -> any !io
+  (progn
+    (brow "al-a" (cu/ascii-alpha? 65)) (brow "al-b" (cu/ascii-alpha? 97)) (brow "al-c" (cu/ascii-alpha? 48))
+    (brow "al-64" (cu/ascii-alpha? 64)) (brow "al-90" (cu/ascii-alpha? 90)) (brow "al-91" (cu/ascii-alpha? 91))
+    (brow "al-96" (cu/ascii-alpha? 96)) (brow "al-122" (cu/ascii-alpha? 122)) (brow "al-123" (cu/ascii-alpha? 123))
+    (brow "al-e" (cu/alpha? 65)) (brow "al-f" (cu/alpha? 97)) (brow "al-g" (cu/alpha? 48))
+    (brow "id-a" (cu/ident-byte? 65)) (brow "id-b" (cu/ident-byte? 97)) (brow "id-c" (cu/ident-byte? 48))
+    (brow "id-d" (cu/ident-byte? 95)) (brow "id-e" (cu/ident-byte? 45)) (brow "id-f" (cu/ident-byte? 47))
+    (brow "ns-a" (cu/name-start? 65)) (brow "ns-b" (cu/name-start? 95)) (brow "ns-c" (cu/name-start? 128)) (brow "ns-d" (cu/name-start? 48))
+    (brow "uc-a" (cu/utf8-cont-p 128)) (brow "uc-b" (cu/utf8-cont-p 191)) (brow "uc-c" (cu/utf8-cont-p 127)) (brow "uc-d" (cu/utf8-cont-p 192))
+    (brow "ds-a" (cu/ds-char-ok? 97)) (brow "ds-b" (cu/ds-char-ok? 65)) (brow "ds-c" (cu/ds-char-ok? 48))
+    (brow "ds-d" (cu/ds-char-ok? 95)) (brow "ds-e" (cu/ds-char-ok? 45)) (irow "lo-a" (cu/lower 65)) (irow "lo-b" (cu/lower 97))
+    (irow "hz-a" (cu/hex-nib 9)) (irow "hz-b" (cu/hex-nib 10)) (irow "hz-c" (cu/hex-nib 15))
+    (hrow "hd-a" (cu/hex-digit 10)) (hrow "hd-b" (cu/hex-digit 15)) (hrow "hd-c" (cu/hex-digit 0)) (hrow "hd-d" (cu/hex-digit 9))
+    (hrow "hn-a" (cu/hex-nibble 10)) (hrow "hn-b" (cu/hex-nibble 15)) (hrow "hn-c" (cu/hex-nibble 0))))
+
+;; Hex-char, wrap and misc rows.
+(def- misc-rows () -> any !io
+  (progn
+    (hrow "hc-a" (cu/hex-char 10)) (hrow "hc-b" (cu/hex-char 15)) (hrow "hc-c" (cu/hex-char 0))
+    (irow "ws3-a" (cu/wrap-s32 0)) (irow "ws3-b" (cu/wrap-s32 2147483647)) (irow "ws3-c" (cu/wrap-s32 2147483648))
+    (irow "ws3-d" (cu/wrap-s32 -1)) (irow "lcg-a" (cu/lcg-next 0)) (irow "lcg-b" (cu/lcg-next 1))
+    (irow "lcg-c" (cu/lcg-next 2)) (irow "lcg-d" (cu/lcg-next 3))
+    (brow "hw-a" (cu/html-ws? 32)) (brow "hw-b" (cu/html-ws? 12)) (brow "hw-c" (cu/html-ws? 14))
+    (brow "eo-a" (cu/dimacs-eol 10)) (brow "eo-b" (cu/dimacs-eol 13)) (brow "eo-c" (cu/dimacs-eol 9))
+    (brow "gs-a" (cu/gs-forbidden-trailer-p "host")) (brow "gs-b" (cu/gs-forbidden-trailer-p "te")) (brow "gs-c" (cu/gs-forbidden-trailer-p "x"))))
+
+;; Print the full common_util transcript.
+(def xa-cli-main () -> i64 !io
+  (hex-rows) (mm-rows) (rev-rows) (clamp-rows) (list-rows) (prod-rows) (pow-rows) (scan-rows) (class-rows) (misc-rows)
+  (print "complete")
+  0)
