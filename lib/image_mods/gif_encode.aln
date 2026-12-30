@@ -14,18 +14,14 @@
   ;; Validated stream geometry and palette policy shared by all frames.
   (struct Options (width i64) (height i64) (clear bool) (dither bool) (limits c/CodecLimits))
 
-  ;; Fast flat-buffer alpha scan for 8-bit images with stride ch (2=gray-alpha, 4=rgba), 4 pixels unrolled.
+  ;; Fast flat-buffer alpha scan for 8-bit images with stride ch (2 or 4): a 16-byte SIMD sign mask over the alpha
+  ;; lanes (alpha >= 128 sets the lane bit), then a scalar tail.
   (def- transparent-flat8 ((b u8-vec) (ch i64) (p i64) (n i64)) -> bool
-    (let ((s4 (fxshl ch 2)))
+    (let ((m (if (fx= ch 4) 4369 21845)))
       (cond
-        ((fx<= (fx+ p s4) n)
-         (if (fx< (fxand (fxand (u8-vec-ref b p) (u8-vec-ref b (fx+ p ch)))
-                         (fxand (u8-vec-ref b (fx+ p (fxshl ch 1))) (u8-vec-ref b (fx+ p (fx* ch 3)))))
-                  128)
-           t
-           (transparent-flat8 b ch (fx+ p s4) n)))
-        ((fx< p n)
-         (if (fx< (u8-vec-ref b p) 128) t (transparent-flat8 b ch (fx+ p ch) n)))
+        ((fx<= (fx+ p 16) n)
+         (if (fx= (fxand (u8-vec-msb16-mask b p) m) m) (transparent-flat8 b ch (fx+ p 16) n) t))
+        ((fx< p n) (if (fx< (u8-vec-ref b p) 128) t (transparent-flat8 b ch (fx+ p ch) n)))
         (t nil))))
 
   ;; Fallback per-sample alpha scan for chunked or 16-bit images.
@@ -39,7 +35,7 @@
   ;; Tests whether an alpha channel yields any transparent palette index after 8-bit conversion.
   (def- transparent ((im img/Image) (ch i64)) -> bool
     (let ((d (img/image-depth im)) (nc (img/image-channels im)))
-      (if (and (fx= d 8) (fx= (img/image-chunk-rows im) 0))
+      (if (and (fx= d 8) (fx= (img/image-chunk-rows im) 0) (or (fx= nc 2) (fx= nc 4)))
         (let* ((b (img/image-bytes im))
                (n (fx* (fx* (img/image-width im) (img/image-height im)) nc)))
           (transparent-flat8 b nc ch (if (fx< n (u8-vec-len b)) n (u8-vec-len b))))
