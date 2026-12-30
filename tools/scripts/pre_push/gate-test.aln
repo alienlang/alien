@@ -952,6 +952,14 @@
       (vec "where a finding of main's copy counts, whatever the branch changed" (cat h "new hy; echo '[FAIL] orphan b' > hyg.txt; sed -i 's/hyg.txt/other.txt/' $H; ci a") (to-pr "hy" (skip)) 1 "[FAIL] test-hygiene: [FAIL] orphan b")
       (vec "no pushed library runs when the check is unchanged" "new hy; echo '(module sh)' > lib/sh.aln; ci a" (topic "hy") 0 "0 violations")
       (vec "a check that ends without a report fails" (cat h "new hy; echo '(def xa-cli-main () -> i64 0)' > $H; ci a") (topic "hy") 1 "[FAIL] test-hygiene: no complete report, exit code 0")
+      ;; A base whose checker imports the module, then a push that only breaks that module. The copy of main still
+      ;; passes, and the broken file is formatted, so only judging by the pushed copy can refuse it.
+      (vec "a push that only breaks a module of the check fails"
+           (cat h "new hy; W=tools/scripts/test_hygiene/wired.aln; mkdir -p tools/scripts/test_hygiene; "
+                "printf '(module test_hygiene.wired\n  (export wired-ok)\n  (def wired-ok () -> i64 0))\n' > $W; "
+                "printf '(import test_hygiene.wired :only (wired-ok))\n(def xa-cli-main () -> i64 !io (progn (wired-ok) (print \"[PASS] check-test-hygiene: ok\") 0))\n' > $H; "
+                "\"$ALIEN_TRUSTED_FMT\" -i $H $W; ci b; g tag -f hw; sed -i 's/-> i64 0/-> i64 (error \"wired is broken\")/' $W; ci a")
+           (topic "hw") 1 "[FAIL] test-hygiene: no complete report, exit code 1")
       (vec "removing the tests does not avoid it" "new hy; g rm -rq tests/compiler; echo '[FAIL] orphan b' > hyg.txt; ci a" (topic "hy") 1 "[FAIL] test-hygiene: [FAIL] orphan b")
       (vec "a broken link and a finding are both named" (cat h "new hy; lower lib; echo '[FAIL] orphan b' > hyg.txt; ci a") (topic "hy") 1 "[FAIL] test-hygiene: [FAIL] orphan b")
       (vec "a chart that gets stale fails" "new hy; echo '[STALE] b.svg' > charts.txt; ci a" (topic "hy") 1 "[FAIL] bench-docs: [STALE] b.svg")
@@ -1393,7 +1401,7 @@ $why\"" (to-main "m0") 0 "[OS-AUDIT-EXEMPT]")
     (vec "tradeoff" 4 (tradeoff-cases))
     (vec "make-test" 11 (make-test-cases))
     (vec "ci-gate" 17 (gate-cases))
-    (vec "tree-checks" 26 (hygiene-cases root))
+    (vec "tree-checks" 27 (hygiene-cases root))
     (vec "os-audit" 72 (os-audit-cases))
     (vec "transport" 11 (transport-cases))
     (vec "launcher" 3 (launch-cases))))

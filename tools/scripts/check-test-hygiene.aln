@@ -1,8 +1,10 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/acr
-;;; Enforces: zero orphaned compiler/web/browser/touch (recursive, exact paths)/ml_mobile/mvc/audio_rt/multi_target tests,
-;;; ACR registry wiring (every entry of the registry's fixture folders a regular, wired .aln, every registered stem
-;;; resolvable), zero unwired Lean proofs recursively across all of bench/verify/** and lib/**, and complete
-;;; non-duplicate Makefile verify: prerequisites.
+;;; Enforces: zero orphaned compiler/web/browser/touch/ml_mobile/mvc/audio_rt/media/multi_target tests, where the
+;;; compiler, web, browser, touch, ml_mobile, mvc, audio_rt, media and multi_target trees are walked recursively,
+;;; so a test in a subfolder cannot hide, plus ACR registry wiring (every entry of the registry's fixture folders
+;;; a regular, wired .aln, every registered stem resolvable), zero unwired Lean proofs recursively across all of
+;;; bench/verify/** and lib/**, and complete non-duplicate Makefile verify: prerequisites. The naming rules and the
+;;; tree checks live in test_hygiene/wired.aln.
 ;;; Also: tests/multicore suites and their make target, identical multi-target CI copies, the native
 ;;; Windows host workflow with the live runner that only a Windows machine can run, and the manual Windows
 ;;; benchmark workflow, which no other gate would notice breaking.
@@ -15,7 +17,8 @@
 (import make_cache_macros :as mcm)
 (import sh :as sh)
 (import str :as s)
-(import test_tree :as tt)
+(import test_hygiene.wired :only (names-path-p check-wired-paths flat-copies-loop report-diags
+                                  names-self-check check-wired-tree check-wired-any test-file-p))
 
 ;; Locate repository root containing Makefile and tests/compiler/.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -105,53 +108,11 @@
           (print-err (cat "[FAIL] " label ": unwired file '" f "'"))
           (check-wired-list label (cdr files) haystack (fx+ fails 1)))))))
 
-;; True when the runner text quotes the complete path, with or without a leading "./": as a string literal, or in single
-;; or escaped double quotes inside a shell command. A partial match would let a stray test pass as wired when its path is
-;; the tail of a wired one, or when only a longer name such as x_test.aln.bak is listed.
-(def- names-path-p ((haystack str) (path str)) -> bool
-  (names-quoted-p haystack path (list "\"" "'" "\\\"")))
-
-;; names-path-p for each quote mark in quotes.
-(def- names-quoted-p ((haystack str) (path str) (quotes (list str))) -> bool
-  (if (null quotes)
-    nil
-    (let ((q (car quotes)))
-      (or (s/contains haystack (cat q path q)) (s/contains haystack (cat q "./" path q))
-          (names-quoted-p haystack path (cdr quotes))))))
-
-;; Check that the runner text names every test by its full path label/f.
-(def- check-wired-paths ((label str) (files (list str)) (haystack str) (fails i64)) -> i64 !io
-  (cond
-    ((null files) fails)
-    ((names-path-p haystack (cat label "/" (car files))) (check-wired-paths label (cdr files) haystack fails))
-    (t
-     (progn
-       (print-err (cat "[FAIL] " label ": unwired file '" (car files) "'"))
-       (check-wired-paths label (cdr files) haystack (fx+ fails 1))))))
-
 ;; Report each test directly in tests tree rel whose name also exists in one of its subfolders: a flat copy that an
 ;; older branch brought back beside the moved test.
 (def- check-flat-copies ((root str) (rel str) (fails i64)) -> i64 (!io !fs-ro !try)
   (let ((files (dir-matching (sh/path-join root rel) "_test.aln")))
-    (flat-copies-loop rel files (nested-names files (make-map)) fails)))
-
-;; Map the basename of every path in a subfolder to that path.
-(def- nested-names ((files (list str)) (m (map str str))) -> (map str str)
-  (cond
-    ((null files) m)
-    ((s/contains (car files) "/") (nested-names (cdr files) (put m (sh/basename (car files)) (car files))))
-    (t (nested-names (cdr files) m))))
-
-;; Print one failure per top-level name that nested holds; returns fails plus their count.
-(def- flat-copies-loop ((rel str) (files (list str)) (nested (map str str)) (fails i64)) -> i64 !io
-  (if (null files)
-    fails
-    (let ((hit (get-or nested (car files) nil)))
-      (if (null hit)
-        (flat-copies-loop rel (cdr files) nested fails)
-        (progn
-          (print-err (cat "[FAIL] " rel ": '" (car files) "' is a flat copy of '" hit "'"))
-          (flat-copies-loop rel (cdr files) nested (fx+ fails 1)))))))
+    (flat-copies-loop rel files fails)))
 
 ;; Classify path p with one no-follow sys-lstat, run under xa-try because it raises on EACCES/ELOOP: "dir", "file",
 ;; or a diagnostic for anything else (symlinks, FIFOs, sockets, devices, a missing path or a failed lstat).
@@ -209,64 +170,6 @@
     (if (equal k "dir")
       (walk-entry abs rel dirs (cons nil nil))
       (cons nil (list (cat rel ": not a real directory (" k ")"))))))
-
-;; Print every diagnostic as "[FAIL] label: d" in sorted order (only the report is sorted); returns their count.
-(def- report-diags ((label str) (ds (list str))) -> i64 !io
-  (report-sorted label (s/sort-strings ds) 0))
-
-;; Print each sorted diagnostic of ds under label; returns n plus their count.
-(def- report-sorted ((label str) (ds (list str)) (n i64)) -> i64 !io
-  (if (null ds)
-    n
-    (progn
-      (print-err (cat "[FAIL] " label ": " (car ds)))
-      (report-sorted label (cdr ds) (fx+ n 1)))))
-
-;; True when the runner or Makefile text names test f of tests tree rel exactly: quoted, as its path under rel with or
-;; without .aln or as its full path, or as a word of a make recipe. A longer name that contains it does not count.
-(def- names-test-p ((haystack str) (rel str) (f str)) -> bool
-  (let ((word (cat " " rel "/" f)))
-    (or (s/contains haystack (cat "\"" f "\"")) (s/contains haystack (cat "\"" (sub f 0 (fx- (len f) 4)) "\""))
-        (names-path-p haystack (cat rel "/" f))
-        (s/contains haystack (cat word " ")) (s/contains haystack (cat word ";")) (s/contains haystack (cat word "\n")))))
-
-;; In-memory check of names-test-p: every accepted spelling, then longer names, bare tails and messages that must not count;
-;; and of unwired with touch-test-p: a named test, one in a folder, test_ names in folders (one named bare) and a helper.
-(def- names-self-check () -> i64 !io
-  (let ((ok (lambda ((hay str)) -> bool (names-test-p hay "tests/w" "x/a_test.aln"))))
-    (if (and (ok "(\"x/a_test.aln\")") (ok "(job \"x/a_test\")") (ok "'tests/w/x/a_test.aln'") (ok "run tests/w/x/a_test.aln; fi")
-             (not (ok "\"x/a_test.aln.bak\" \"x/a_test_old\"")) (not (ok "\"a_test.aln\" \"y/x/a_test.aln\""))
-             (not (ok "run tests/w/x/a_test.aln.bak; echo \"[SKIP] tests/w/x/a_test.aln: no node\""))
-             (equal (unwired (list "a_test.aln" "x/a_test.aln" "x/y/test_b.aln" "x/test_c.aln" "x/sweep.aln") touch-test-p "tests/w" "\"a_test.aln\" \"tests/w/x/test_c.aln\" \"test_b\" (cat \"tests/w/x/y/\" name \".aln\")")
-                    (list "unwired file 'x/a_test.aln'" "unwired file 'x/y/test_b.aln'")))
-      0
-      (progn (print-err "[FAIL] check-test-hygiene: internal test-name matching self-check failed") 1))))
-
-;; One message for each of the files of tests tree rel that test? takes for a test and the text does not name.
-(def- unwired ((files (list str)) (test? (fn (str) bool)) (rel str) (haystack str)) -> (list str)
-  (cond ((null files) nil)
-        ((or (not (funcall test? (car files))) (names-test-p haystack rel (car files))) (unwired (cdr files) test? rel haystack))
-        (t (cons (cat "unwired file '" (car files) "'") (unwired (cdr files) test? rel haystack)))))
-
-;; Check that the text names every *_test.aln file of tests tree rel and its folders. Anything test_tree cannot vouch for
-;; fails too, repeated file names included, so a stray copy cannot pass as the wired test whose name it shares.
-(def- check-wired-tree ((root str) (rel str) (haystack str) (fails i64)) -> i64 (!io !fs-ro !try)
-  (let ((w (tt/tree (sh/path-join root rel) "_test.aln")))
-    (fx+ (fx+ fails (report-diags rel (cdr w))) (report-diags rel (unwired (car w) (lambda ((f str)) -> bool (s/ends-with f "_test.aln")) rel haystack)))))
-
-;; The files that touch-test-p takes for tests.
-(def- test-files ((files (list str))) -> (list str)
-  (cond ((null files) nil) ((touch-test-p (car files)) (cons (car files) (test-files (cdr files)))) (t (test-files (cdr files)))))
-
-;; The same for *_test.aln and test_*.aln files at any depth below rel. A flat copy of one of them fails too.
-(def- check-wired-any ((root str) (rel str) (haystack str) (fails i64)) -> i64 (!io !fs-ro !try)
-  (let* ((w (tt/walk (sh/path-join root rel))) (tests (s/sort-strings (test-files (car w)))))
-    (flat-copies-loop rel tests (nested-names tests (make-map)) (fx+ fails (report-diags rel (append (cdr w) (unwired tests touch-test-p rel haystack)))))))
-
-;; True when basename-bearing path p names a test file of Touch or AlienMVC (test_*.aln or *_test.aln).
-(def- touch-test-p ((p str)) -> bool
-  (let ((b (sh/basename p)))
-    (or (and (s/starts-with b "test_") (s/ends-with b ".aln")) (s/ends-with b "_test.aln"))))
 
 ;; True when relative path k is canonical: non-empty segments separated by single "/", none "." or "..".
 (def- canonical-rel-p ((k str)) -> bool
@@ -502,7 +405,7 @@
     errs
     (let ((f (car files)))
       (touch-orphans (cdr files) set
-        (if (and (not (s/ends-with f "/")) (touch-test-p f) (not (has set (sub f 12 (len f)))))
+        (if (and (not (s/ends-with f "/")) (test-file-p f) (not (has set (sub f 12 (len f)))))
           (cons (cat "unwired file '" (sub f 12 (len f)) "'") errs)
           errs)))))
 
@@ -2282,7 +2185,7 @@
 (def- mc-unwired ((files (list str)) (man (map str bool)) (acc (list str))) -> (list str)
   (cond
     ((null files) acc)
-    ((and (touch-test-p (car files)) (not (has man (car files))))
+    ((and (test-file-p (car files)) (not (has man (car files))))
      (mc-unwired (cdr files) man
        (cons (cat "unwired test '" (car files)
                   "': tests/multicore/run_multicore_tests.aln never executes it") acc)))
@@ -2972,12 +2875,12 @@
              (f0 (check-flat-copies root "tests/compiler" (check-flat-copies root "tests/multi_target" ftv)))
              (f1 (check-wired-paths "tests/compiler" (dir-matching (sh/path-join root "tests/compiler") "_test.aln") xrt f0))
              (f2 (check-wired-tree root "tests/web" web-r (fx+ f1 (names-self-check))))
-             (f3 (check-wired-list "tests/browser" (dir-either (sh/path-join root "tests/browser") "test_" ".aln" "_test.aln") br-r f2))
+             (f3 (check-wired-any root "tests/browser" br-r f2))
              (f4 (check-touch-tree root f3))
              (f5 (check-wired-any root "tests/mvc" mvc-r f4))
              (f5s (check-wired-list "tests/surface" (dir-either (sh/path-join root "tests/surface") "test_" ".aln" "_test.aln") surf-r f5))
              (f5a (check-wired-tree root "tests/audio_rt" art-r f5s))
-             (f5b (check-wired-list "tests/media" (dir-either (sh/path-join root "tests/media") "test_" ".aln" "_test.aln") media-r f5a))
+             (f5b (check-wired-any root "tests/media" media-r f5a))
              (f5m (fx+ f5b (check-mlm-manifest root)))
              (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5m))
              (f6w (check-wired-paths "tests/multi_target"

@@ -1276,6 +1276,7 @@
                            "lib/os/svc_mods/vfs_cap.aln" "lib/os/ui_caps.aln" "lib/os/hal_mods/hal_otp.aln" "lib/os/rng.aln"
                            "lib/os/net_radio_mods/net_wpa3.aln" "tools/alienkey.aln" ".githooks/pre-push" ".github/workflows/ci.yml"
                            "tools/ci/run.aln" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln"
+                           "tools/scripts/check-test-hygiene.aln" "tools/scripts/test_hygiene/wired.aln" "tools/scripts/test_hygiene/other.aln"
                            "tools/scripts/history/bench_history_debt.aln" "tools/scripts/check-pure-aln-gpu.aln" "tools/scripts/ml_guard/ptx_scan.aln"
                            "tools/scripts/deploy_oss_playground.aln" "bench/perf_guard/budgets.json" "bench/history/perf_guard.jsonl"
                            "bench/verify/lean_gate.aln" "bench/verify/header_guard_mutants.sexp" "bench/verify/foo.pins"

@@ -1,0 +1,169 @@
+;;; Usage: (import test_hygiene.wired :only (check-wired-any))   ; with tools/scripts on the script path
+;;; Which test files a runner names, for check-test-hygiene.aln. The runner is read as text with its comments already
+;;; stripped, so a test counts as wired when the text names it exactly: a stem, a quoted path, or a whole shell word.
+;;; A longer name that merely contains the path does not count, and neither does a diagnostic that only mentions it
+;;; before a colon. A diagnostic that ends with the path before its closing quote still counts, though, because a command
+;;; string ends that way too and text alone cannot tell them apart. Walking goes through test_tree, which fails closed on
+;;; anything it cannot vouch for.
+
+(module test_hygiene.wired
+  (import sh :as sh)
+  (import str :as s)
+  (import test_tree :as tt)
+  (export names-path-p check-wired-paths flat-copies-loop report-diags names-self-check check-wired-tree
+          check-wired-any test-file-p)
+
+  ;; True when basename-bearing path p names a test file (test_*.aln or *_test.aln).
+  (def test-file-p ((p str)) -> bool
+    (let ((b (sh/basename p)))
+      (or (and (s/starts-with b "test_") (s/ends-with b ".aln")) (s/ends-with b "_test.aln"))))
+
+  ;; True when the runner text quotes the complete path, with or without a leading "./": as a string literal, or in single
+  ;; or escaped double quotes inside a shell command. A partial match would let a stray test pass as wired when its path is
+  ;; the tail of a wired one, or when only a longer name such as x_test.aln.bak is listed.
+  (def names-path-p ((haystack str) (path str)) -> bool
+    (names-quoted-p haystack path (list "\"" "'" "\\\"")))
+
+  ;; names-path-p for each quote mark in quotes.
+  (def- names-quoted-p ((haystack str) (path str) (quotes (list str))) -> bool
+    (if (null quotes)
+      nil
+      (let ((q (car quotes)))
+        (or (s/contains haystack (cat q path q)) (s/contains haystack (cat q "./" path q))
+            (names-quoted-p haystack path (cdr quotes))))))
+
+  ;; Check that the runner text names every test by its full path label/f.
+  (def check-wired-paths ((label str) (files (list str)) (haystack str) (fails i64)) -> i64 !io
+    (cond
+      ((null files) fails)
+      ((names-path-p haystack (cat label "/" (car files))) (check-wired-paths label (cdr files) haystack fails))
+      (t
+       (progn
+         (print-err (diag-line label (cat "unwired file '" (car files) "'")))
+         (check-wired-paths label (cdr files) haystack (fx+ fails 1))))))
+
+  ;; Map the basename of every path in a subfolder to that path.
+  (def- nested-names ((files (list str)) (m (map str str))) -> (map str str)
+    (cond
+      ((null files) m)
+      ((s/contains (car files) "/") (nested-names (cdr files) (put m (sh/basename (car files)) (car files))))
+      (t (nested-names (cdr files) m))))
+
+  ;; One message per top-level name that nested holds.
+  (def- flat-copy-diags-of ((files (list str)) (nested (map str str))) -> (list str)
+    (if (null files)
+      nil
+      (let ((hit (get-or nested (car files) nil)))
+        (if (null hit)
+          (flat-copy-diags-of (cdr files) nested)
+          (cons (cat "'" (car files) "' is a flat copy of '" hit "'") (flat-copy-diags-of (cdr files) nested))))))
+
+  ;; One message per test at the top of files whose name a subfolder also holds.
+  (def- flat-copy-diags ((files (list str))) -> (list str)
+    (flat-copy-diags-of files (nested-names files (make-map))))
+
+  ;; Print the flat copies among files; returns fails plus their count.
+  (def flat-copies-loop ((rel str) (files (list str)) (fails i64)) -> i64 !io
+    (fx+ fails (report-diags rel (flat-copy-diags files))))
+
+  ;; The line that reports diagnostic d under label. Line breaks are escaped in both, because a diagnostic names the
+  ;; file it is about and such a name must never start a line of its own in the report.
+  (def- diag-line ((label str) (d str)) -> str
+    (cat "[FAIL] " (tt/printable label) ": " (tt/printable d)))
+
+  ;; Print every diagnostic as "[FAIL] label: d" in sorted order (only the report is sorted); returns their count.
+  (def report-diags ((label str) (ds (list str))) -> i64 !io
+    (report-sorted label (s/sort-strings ds) 0))
+
+  ;; Print each sorted diagnostic of ds under label; returns n plus their count.
+  (def- report-sorted ((label str) (ds (list str)) (n i64)) -> i64 !io
+    (if (null ds)
+      n
+      (progn
+        (print-err (diag-line label (car ds)))
+        (report-sorted label (cdr ds) (fx+ n 1)))))
+
+  ;; True when haystack has prefixed followed by one of tails.
+  (def- names-word-tail-p ((haystack str) (prefixed str) (tails (list str))) -> bool
+    (if (null tails)
+      nil
+      (or (s/contains haystack (cat prefixed (car tails)))
+          (names-word-tail-p haystack prefixed (cdr tails)))))
+
+  ;; True when path appears as a whole shell word: whitespace or "=" before it, and whitespace, a newline, ";", the ")"
+  ;; that closes a command substitution or the closing quote of the command string after it. ":" is deliberately not a
+  ;; tail, so a "[SKIP] <path>: ..." diagnostic does not make a test look wired.
+  (def- names-shell-word-p ((haystack str) (path str) (heads (list str))) -> bool
+    (if (null heads)
+      nil
+      (or (names-word-tail-p haystack (cat (car heads) path) (list " " "\t" "\n" ";" ")" "\""))
+          (names-shell-word-p haystack path (cdr heads)))))
+
+  ;; True when the runner or Makefile text names test f of tests tree rel exactly: quoted, as its path under rel with or
+  ;; without .aln or as its full path, or as a whole shell word. A longer name that contains it does not count.
+  (def- names-test-p ((haystack str) (rel str) (f str)) -> bool
+    (or (s/contains haystack (cat "\"" f "\""))
+        (s/contains haystack (cat "\"" (sub f 0 (fx- (len f) 4)) "\""))
+        (names-path-p haystack (cat rel "/" f))
+        (names-shell-word-p haystack (cat rel "/" f) (list " " "\t" "="))))
+
+  ;; One message for each of the files of tests tree rel that test? takes for a test and the text does not name.
+  (def- unwired ((files (list str)) (test? (fn (str) bool)) (rel str) (haystack str)) -> (list str)
+    (cond ((null files) nil)
+          ((or (not (funcall test? (car files))) (names-test-p haystack rel (car files)))
+           (unwired (cdr files) test? rel haystack))
+          (t (cons (cat "unwired file '" (car files) "'") (unwired (cdr files) test? rel haystack)))))
+
+  ;; What is wrong with a listing w of tests tree rel that holds *_test.aln tests: what the walk could not vouch for,
+  ;; then the tests the text does not name.
+  (def- wired-tree-diags ((w (pair (list str) (list str))) (rel str) (haystack str)) -> (list str)
+    (append (cdr w) (unwired (car w) (lambda ((f str)) -> bool (s/ends-with f "_test.aln")) rel haystack)))
+
+  ;; Check that the text names every *_test.aln file of tests tree rel and its folders. Anything test_tree cannot vouch for
+  ;; fails too, repeated file names included, so a stray copy cannot pass as the wired test whose name it shares.
+  (def check-wired-tree ((root str) (rel str) (haystack str) (fails i64)) -> i64 (!io !fs-ro !try)
+    (fx+ fails (report-diags rel (wired-tree-diags (tt/tree (sh/path-join root rel) "_test.aln") rel haystack))))
+
+  ;; The files that test-file-p takes for tests, in the order they were walked.
+  (def- test-files ((files (list str))) -> (list str)
+    (cond ((null files) nil)
+          ((test-file-p (car files)) (cons (car files) (test-files (cdr files))))
+          (t (test-files (cdr files)))))
+
+  ;; The same for *_test.aln and test_*.aln files at any depth below rel, for trees that test_tree's one-level layout
+  ;; rules do not fit: their support folders may be deeper, and a test with either name may sit in any of them. The one
+  ;; sorted walk finds the unwired files and the flat copies: a test at the top whose name a subfolder also holds fails,
+  ;; as does anything the walk cannot vouch for (an empty or unreadable folder, a symlink, a special file).
+  (def check-wired-any ((root str) (rel str) (haystack str) (fails i64)) -> i64 (!io !fs-ro !try)
+    (fx+ fails (report-diags rel (wired-any-diags (tt/walk (sh/path-join root rel)) rel haystack))))
+
+  ;; What is wrong with a walk w of tests tree rel: what the walk could not vouch for, the tests the text does not name,
+  ;; and the flat copies. Nothing here is dropped, so an unreadable folder fails as surely as an unwired test.
+  (def- wired-any-diags ((w (pair (list str) (list str))) (rel str) (haystack str)) -> (list str)
+    (let ((tests (test-files (car w))))
+      (append (cdr w) (append (unwired tests test-file-p rel haystack) (flat-copy-diags tests)))))
+
+  ;; In-memory check of names-test-p: every accepted spelling, then longer names, bare tails and messages that must not
+  ;; count; the diagnostics of both walks, with a named test, unnamed tests in folders and deeper (one whose bare name
+  ;; and folder appear only apart), a helper, a walk error and a flat copy; and a diagnostic line whose name holds line breaks.
+  (def names-self-check () -> i64 !io
+    (let ((ok (lambda ((hay str)) -> bool (names-test-p hay "tests/w" "x/a_test.aln"))))
+      (if (and (ok "(\"x/a_test.aln\")") (ok "(job \"x/a_test\")") (ok "'tests/w/x/a_test.aln'") (ok "run tests/w/x/a_test.aln; fi")
+               (ok "out=$(run tests/w/x/a_test.aln) && echo ok") (ok "run tests/w/x/a_test.aln\"")
+               (ok "f=tests/w/x/a_test.aln && run $f") (ok "\trun\ttests/w/x/a_test.aln\t-x")
+               (ok "run tests/w/x/a_test.aln\nnext")
+               (not (ok "\"x/a_test.aln.bak\" \"x/a_test_old\"")) (not (ok "\"a_test.aln\" \"y/x/a_test.aln\""))
+               (not (ok "run tests/w/x/a_test.aln.bak; echo \"[SKIP] tests/w/x/a_test.aln: no node\""))
+               (not (ok "out=$(run tests/w/x/a_test.aln.bak)")) (not (ok "f=tests/w/x/a_test.aln.bak && run $f"))
+               (not (ok "run xtests/w/x/a_test.aln; run tests/w/x/a_test.aln_old;"))
+               (equal (wired-any-diags (cons (list "a_test.aln" "x/a_test.aln" "x/y/test_b.aln" "x/test_c.aln" "x/sweep.aln" "x/test_d.als")
+                                             (list "z: empty directory"))
+                                       "tests/w" "\"a_test.aln\" \"tests/w/x/test_c.aln\" \"test_b\" (cat \"tests/w/x/y/\" name \".aln\")")
+                      (list "z: empty directory" "unwired file 'x/a_test.aln'" "unwired file 'x/y/test_b.aln'"
+                            "'a_test.aln' is a flat copy of 'x/a_test.aln'"))
+               (equal (wired-tree-diags (cons (list "x/a_test.aln" "x/test_b.aln") (list "z: empty directory")) "tests/w" "")
+                      (list "z: empty directory" "unwired file 'x/a_test.aln'"))
+               (equal (flat-copy-diags (list "a_test.aln" "x/a_test.aln")) (list "'a_test.aln' is a flat copy of 'x/a_test.aln'"))
+               (equal (diag-line "tests/w\nx" "bad\r\n[FAIL] forged") "[FAIL] tests/w\\nx: bad\\r\\n[FAIL] forged"))
+        0
+        (progn (print-err "[FAIL] check-test-hygiene: internal test-name matching self-check failed") 1)))))

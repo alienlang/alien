@@ -6,7 +6,7 @@
 (module test_tree
   (import sh :as sh)
   (import str :as s)
-  (export walk tree suites listed by-name report)
+  (export walk tree suites listed by-name report printable)
 
   ;; Sorted (paths . errors).
   (type Listing (pair (list str) (list str)))
@@ -131,7 +131,7 @@
 
   ;; Text with its line breaks written as \\n and \\r, so a file or folder name holding one can never start a line of
   ;; its own (such as a forged [FAIL] marker) in a listing report.
-  (def- printable ((text str)) -> str
+  (def printable ((text str)) -> str
     (s/replace-all (s/replace-all text "\n" "\\n") "\r" "\\r"))
 
   ;; Print each error of label as a [FAIL] line and return how many there are. Both the label and the error text are

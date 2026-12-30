@@ -143,7 +143,7 @@
 (struct Check (name str) (script str) (opts (list str)) (libs str) (needs str) (pass str) (sum str) (end str) (own (list str)))
 (def- checks () -> (list Check)
   (list (make-check "test-hygiene" "tools/scripts/check-test-hygiene.aln" nil "/tests/acr" "tests/compiler" "[PASS] check-test-hygiene: " "[FAIL] check-test-hygiene: " " violation(s)"
-          (list "tools/scripts/check-test-hygiene.aln" "tools/scripts/make_cache_macros.aln" "tools/scripts/test_tree.aln" "tests/acr/acr_fixture_registry.aln"))
+          (list "tools/scripts/check-test-hygiene.aln" "tools/scripts/make_cache_macros.aln" "tools/scripts/test_tree.aln" "tools/scripts/test_hygiene/" "tests/acr/acr_fixture_registry.aln"))
     (make-check "bench-docs" "tools/scripts/update-bench-docs.aln" (list "--check" "--root") "/tools/scripts" "docs/assets/bench" "[OK] All " "[FAIL] " " Run `./tools/scripts/update-bench-docs.aln` (or `make update-bench-docs`)."
       (list "tools/scripts/update-bench-docs.aln" "tools/scripts/bench_docs/" "tools/scripts/gen-recsys-svgs.aln" "bench/gen_stdlib_verif_charts.aln" "bench/awfy/gen_" "bench/audio_rt/adsp_fetch.aln"
             "bench/audio_rt/gen_" "bench/embedded/gen_" "bench/ml/train/gen_" "bench/otel/gen_" "bench/rattle/gen_" "bench/touch/gen_"))))
@@ -249,6 +249,9 @@
     (and (equal (st-find 0 "[PASS] check-test-hygiene: x\n" "") (vec "clean" nil)) (equal (at (st-find 0 "" "") 0) "broken") (equal (st-find 1 "" "[FAIL] a in /t/b\n[FAIL] check-test-hygiene: 1 violation(s)\n") (vec "report" (list "[FAIL] a in /b")))
          (equal (at (st-find 1 "" "[FAIL] check-test-hygiene: 1 violation(s)\n") 0) "broken") (equal (at (st-find 1 "" "[FAIL] a\n[FAIL] check-test-hygiene: x violation(s)\n") 0) "broken") (equal (at (st-find 139 "" "[FAIL] a\n[FAIL] check-test-hygiene: 1 violation(s)\n") 0) "broken")
          (equal (settle (list "a" "b" "a") (tally (list "a" "c") (make-map)) nil nil) (vec (list "b" "a") (list "a")))
+         ;; The module of the hygiene check is part of the check, so changing it alone means the pushed copy judges.
+         (own-p (list (st-change "tools/scripts/test_hygiene/wired.aln")) (car (checks)))
+         (not (own-p (list (st-change "tools/scripts/test_hygiene2/wired.aln")) (car (checks))))
          (equal (at rep 0) "report") (equal (at rep 1) (list d e)) (equal (at (read-report 0 (cat ok "\n")) 0) "clean")
          ;; Silence, other text, a problem before the summary's exit code, a trap, a usage error and a lost summary are no result.
          (equal (at (read-report 0 "") 0) "broken") (equal (at (read-report 0 "[OK]") 0) "broken") (equal (at (read-report 0 (cat d "\n" sum)) 0) "broken") (equal (at (read-report 1 ok) 0) "broken")
