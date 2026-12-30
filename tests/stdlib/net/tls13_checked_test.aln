@@ -237,7 +237,9 @@
          (fx= (t13/tls13-validate-handshake ee-bad 0 (u8-vec-len ee-bad)) -7))))
 
 ;; Test: RFC 8446 Section 4.2.4 certificate_authorities (type 47): uint16 length covering
-;; `authorities<3..2^16-1>` exactly, each name `DistinguishedName<1..2^16-1>`.
+;; `authorities<3..2^16-1>` exactly, each name `DistinguishedName<1..2^16-1>`. The names in
+;; the outer-short and outer-long bodies tile the body exactly, so only the outer length
+;; check can refuse either one.
 (def- test-certificate-authorities () -> bool
   (let* ((ca-min (u8-from-list (list 0 3 0 1 65))) (ca-long (u8-from-list (list 0 7 0 1 65 0 2 66 67)))
          (ca-empty (u8-from-list nil)) (ca-list0 (u8-from-list (list 0 0))) (ca-1b (u8-from-list (list 0)))
@@ -246,8 +248,10 @@
          (ca-3names (u8-from-list (list 0 9 0 1 65 0 1 66 0 1 67)))
          (ca-zero-after (u8-from-list (list 0 5 0 1 65 0 0))) (ca-trail1 (u8-from-list (list 0 4 0 1 65 99)))
          (ca-outer-short (u8-from-list (list 0 3 0 1 65 0 1 66)))
+         (ca-outer-long (u8-from-list (list 0 5 0 1 65)))
          (ch-ok (make-ch-ext (list 0 43 0 3 2 3 4 0 47 0 5 0 3 0 1 65)))
-         (ch-bad (make-ch-ext (list 0 43 0 3 2 3 4 0 47 0 5 0 3 0 2 65))))
+         (ch-bad (make-ch-ext (list 0 43 0 3 2 3 4 0 47 0 5 0 3 0 2 65)))
+         (ch-outer-long (make-ch-ext (list 0 43 0 3 2 3 4 0 47 0 5 0 5 0 1 65))))
     (and (t13/tls13-validate-ext-body ca-min 47 0 5 1) (t13/tls13-validate-ext-body ca-long 47 0 9 1)
          (not (t13/tls13-validate-ext-body ca-min 47 0 5 4))
          (not (t13/tls13-validate-ext-body ca-empty 47 0 0 1)) (not (t13/tls13-validate-ext-body ca-list0 47 0 2 1))
@@ -258,8 +262,11 @@
          (not (t13/tls13-validate-ext-body ca-zero-after 47 0 7 1))
          (not (t13/tls13-validate-ext-body ca-trail1 47 0 6 1))
          (not (t13/tls13-validate-ext-body ca-outer-short 47 0 8 1))
+         (not (t13/tls13-validate-ext-body ca-outer-long 47 0 5 1))
          (t13/tls13-valid-handshake? ch-ok 0 (u8-vec-len ch-ok)) (not (t13/tls13-valid-handshake? ch-bad 0 (u8-vec-len ch-bad)))
-         (fx= (t13/tls13-validate-handshake ch-bad 0 (u8-vec-len ch-bad)) -7))))
+         (fx= (t13/tls13-validate-handshake ch-bad 0 (u8-vec-len ch-bad)) -7)
+         (not (t13/tls13-valid-handshake? ch-outer-long 0 (u8-vec-len ch-outer-long)))
+         (fx= (t13/tls13-validate-handshake ch-outer-long 0 (u8-vec-len ch-outer-long)) -7))))
 
 ;; Test: RFC 8446 Section 4.2.3 signature_algorithms_cert (type 50): same shape as type 13.
 (def- test-sig-algs-cert () -> bool
