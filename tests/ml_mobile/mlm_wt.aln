@@ -653,7 +653,7 @@
   ;; Leaves that both arms link: math, structure checks, and the row exponential of the text operators.
   (def- shared-objs ((tgt str) (dir str)) -> (list str) (!io !fs-ro !exec)
     (let ((text (cat dir "/text-" tgt ".o")))
-      (checked (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text.aln" tgt text))
+      (checked (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text.aln" tgt text "--test-leaves"))
       (list (math-obj tgt dir) (tc/view-obj tgt dir) text)))
 
   ;; Reference marker only; speech and tokenizer constants come from the historical headers.
@@ -667,8 +667,7 @@
     (let* ((out (cat dir "/" mode (if ref "-base" "-shipping"))) (input (cat dir "/requests"))
            (ref-cmd (cons (car cmd) (cons (cat "-I" ref-inc) (cdr cmd))))
            (legacy (if ref (c-objs (append ref-cmd (reference-defs)) old (cat out "-reference") 0) nil))
-           (srcs (cons "ext/ml_mobile/ampk_ops_text.c"
-                       (if ref nil (list "ext/ml_mobile/ampk_run.c"))))
+           (srcs (if ref nil (list "ext/ml_mobile/ampk_run.c")))
            (objs (append legacy (append shared leaves))))
       (if (equal mode "wasm32")
         (let ((flags (list ld "--no-entry" "--import-memory" "--global-base=67108864" "--gc-sections"

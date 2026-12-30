@@ -40,13 +40,11 @@
   ;; Runtime C sources for native builds.
   (def- runtime-c-units () -> (list str)
     (list "ext/ml_mobile/ampk_cpu.c"
-          "ext/ml_mobile/ampk_ops_text.c"
           "ext/ml_mobile/ampk_run.c"))
 
   ;; Freestanding C units for AArch64 static E2E build.
   (def- a64-c-units () -> (list str)
     (list "ext/ml_mobile/ampk_cpu.c"
-          "ext/ml_mobile/ampk_ops_text.c"
           "ext/ml_mobile/ampk_run.c"))
 
   ;; Compile one pure-Alien harness file to a host target object file; returns path or "".
@@ -302,7 +300,8 @@
             (let* ((fbin (build-one-alien-bin "rt_ffi_e2e" cc tgt (list "--caps" "ffi,io") e2e-src
                                               (cat dir "/rt_ffi_e2e.o") (cat dir "/rt_ffi_rt") objs aux))
                    (ubin (build-one-alien-bin "rt_kernel_unit" cc tgt (list "--caps" "ffi,io,fs-ro") unit-src
-                                              (cat dir "/rt_kernel_unit.o") (cat dir "/rt_unit_bin") objs aux))
+                                              (cat dir "/rt_kernel_unit.o") (cat dir "/rt_unit_bin") objs
+                                              (cons (text-test-obj tgt dir) (drop-obj aux "/ampk_ops_text_s.o"))))
                    (f1
                      (if (equal fbin "")
                        1
@@ -385,13 +384,13 @@
 
   ;; Link the direct text operator test with the compiled ampk_ops_text_s.als of the "open" worker alone, so that cc is only the
   ;; linker, and run it. A host without an object target or a linker is the only skip.
-  (def run-ops-text ((src str) (cc str) (tgt str) (open-dir str) (dir str)) -> i64 (!io !fs-ro !exec)
+  (def run-ops-text ((src str) (cc str) (tgt str) (_open-dir str) (dir str)) -> i64 (!io !fs-ro !exec)
     (if (or (equal tgt "") (equal cc ""))
       (tc/skip (cat "ops-text adversarial: " (if (equal cc "") "clang or cc not found" "unsupported host target for Alien native object link")))
       (let ((obj (compile-alien-obj "ops-text adversarial" "ffi,io" src (cat dir "/ops_text.o") tgt)) (bin (cat dir "/ops_text")))
         (if (equal obj "") 1
           (let* ((gc (if (s/contains tgt "apple") "-Wl,-dead_strip" "-Wl,--gc-sections"))
-                 (l (sh/exec-cmd (append (list cc obj (cat open-dir "/ampk_ops_text_s.o") gc) (tc/host-link-libs) (list "-o" bin)) ""))
+                 (l (sh/exec-cmd (append (list cc obj (text-test-obj tgt dir) gc) (tc/host-link-libs) (list "-o" bin)) ""))
                  (r (if (fx= (at l 0) 0) (run-expect-marker "ops-text adversarial" "[PASS] ops-text adversarial:" (list bin))
                       (progn (print-err (cat "[FAIL] ops-text adversarial link: " (at l 1) (at l 2))) (cons nil "")))))
             (if (car r) (progn (print (cdr r)) 0) 1))))))
@@ -636,7 +635,8 @@
                 (e10d (cat dir "/rt_e10a")) (_em (sh/mkdir-p e10d))
                 (e10r (if (fx= (at c2e 0) 0) (tc/build-e10-leaves "aarch64-none" "all" e10d) (cons c2e nil)))
                 (c3 (if (fx= (at (car e10r) 0) 0)
-                      (let ((tail (append (cdr e10r) (tc/nolibc-objs mem-src io-src dir)
+                      (let ((tail (append (cons (text-test-obj "aarch64-none" e10d) (drop-obj (cdr e10r) "/ampk_ops_text_s.o"))
+                                          (tc/nolibc-objs mem-src io-src dir)
                                           (tc/runtime-leaves open-native-src "aarch64-linux" dir nil)
                                           (list (cp/probe "math" dir) (tc/fenv-obj fenv-src "aarch64-linux" dir)
                                                 alno mobj m3obj i8 "-o" bin))))
@@ -832,6 +832,14 @@
             (cons (cat "-Wl,--defsym=__wrap_" (car names) "=mlm_wrap_" (car names)) (wrap-flags (cdr names))))))
 
   ;; objs without the one that ends with suffix.
+  ;; Link test-only entry points together with the production arithmetic they exercise.
+  (def- text-test-obj ((tgt str) (dir str)) -> str (!fs-ro !exec)
+    (let* ((out (cat dir "/ampk_ops_text_test.o"))
+           (r (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text.aln"
+                                         (tc/e10-target tgt) out "--test-leaves")
+                                   (if (s/contains tgt "apple") (list "--minos" "14.0") nil)) "")))
+      (if (fx= (at r 0) 0) out (error (cat "text test leaves: " (at r 1) (at r 2))))))
+
   (def- drop-obj ((objs (list str)) (suffix str)) -> (list str)
     (cond ((null objs) nil) ((s/ends-with (car objs) suffix) (cdr objs)) (t (cons (car objs) (drop-obj (cdr objs) suffix)))))
 

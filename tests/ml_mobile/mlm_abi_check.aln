@@ -371,29 +371,34 @@
       (let ((r (car records)))
         (append (text-field-facts (s/split-ws (nth 2 r)) (car r) (cadr r)) (text-record-facts (cdr records))))))
 
-  ;; The records that ampk_ops_text.c shares with the text leaf, with the fields that C names and the first and last leaf-only word.
-  (def- text-call-structs () -> (list (list str))
-    (list (list "tx" "tx_op" "total dyn meta=words[0] plan=words[1]")
-          (list "job" "tx_job" "p q dst ps qs hs qst g ng m nb tid=words[0] err=words[14]")))
+  ;; Keep the companion's compiler-derived offsets without redeclaring the arithmetic records.
+  (def- text-call-defines ((lines (list str))) -> str
+    (if (null lines) ""
+      (let ((ln (car lines)))
+        (cat (if (or (s/starts-with ln "#define textcall_") (s/starts-with ln "#define textmodel_")
+                     (s/starts-with ln "#define textop_")) (cat ln "\n") "")
+             (text-call-defines (cdr lines))))))
 
-  ;; The kernel numbers that the text leaf spells out, counted up from 16.
-  (def- kernel-facts ((names (list str)) (n i64)) -> (list str)
-    (if (null names) nil
-      (cons (fact/expr (cat "TX_" (car names) " == " (str n))) (kernel-facts (cdr names) (fx+ n 1)))))
+  ;; Compare each compiler-derived offset with the matching arithmetic or C record.
+  (def- text-offset-facts ((fields (list str)) (ty str) (prefix str)) -> (list str)
+    (if (null fields) nil
+      (let ((f (car fields)))
+        (cons (fact/expr (cat "offsetof(" ty ", " f ") == " prefix "_OFF_" f))
+              (text-offset-facts (cdr fields) ty prefix)))))
 
-  ;; The sizes of those records, the arrays that end a job, whose y follows its 16 pointers, and the numbers. Every fact
-  ;; also has to fail negated, which the static assertions that this replaced did not ask for.
+  ;; Pin the shared Job prefix, its trailing arrays, the callback model fields and the Tx prefix.
   (def- text-call-facts () -> (list str)
-    (append (text-record-facts (text-call-structs))
-            (list (fact/expr "sizeof(tx) == sizeof(tx_op)")
-                  (fact/expr "offsetof(job, a) == offsetof(tx_job, a) && sizeof(cell) == sizeof(void *)")
-                  (fact/type-of "((tx_job *)0)->a" "const uint8_t *[16]")
-                  (fact/type-of "((tx_job *)0)->y" "float[552]")
-                  (fact/expr "offsetof(tx_job, y) == offsetof(job, a) + 16 * sizeof(cell)")
-                  (fact/expr "sizeof(tx_job) == offsetof(job, a) + 16 * sizeof(cell) + 2208")
-                  (fact/expr "TX_SERIAL == 2"))
-            (kernel-facts (s/split-ws (cat "RUN QUANT_32 QUANT_256 Q8_L2_RG Q4_K_4R Q6_K_4R Q4_K_MT Q6_K_MT Q8_L2 Q4_L2 Q8_L1 Q4_L1 "
-                                           "Q8_L1_MT Q4_L1_MT Q8_4R Q8 Q4 F32 RULES")) 16)))
+    (append (text-offset-facts (s/split-ws "p q dst ps qs hs qst g ng m nb a") "job" "textcall")
+            (text-offset-facts (s/split-ws "eff_threads tier pool par_run par_run_dyn record_sp") "ampk_model" "textmodel")
+            (text-offset-facts (list "total" "dyn") "tx" "textop")
+            (list (fact/expr "sizeof(tx) == 816")
+                  (fact/expr "sizeof(cell) == sizeof(void *)")
+                  (fact/expr "textmodel_SIZEOF >= sizeof(model)")
+                  (fact/expr "textop_SIZEOF == sizeof(tx)")
+                  (fact/expr "offsetof(job, tid) == textcall_OFF_own")
+                  (fact/expr "offsetof(job, err) + 8 == textcall_OFF_a")
+                  (fact/expr "textcall_OFF_y == offsetof(job, a) + 16 * sizeof(cell)")
+                  (fact/expr "textcall_SIZEOF == textcall_OFF_y + 2208"))))
 
   ;; Whether a table of fields states name, as a whole or by element.
   (def- states-p ((fields (list str)) (name str)) -> bool
@@ -489,23 +494,24 @@
                 (t (print (cat "[PASS] " label ": every field of TokCtx, the size of TokTrieNode, and the records and prototypes "
                                "of the C ABI match C")) 0))))))))
 
-  ;; The records of the text leaf against ampk_ops_text.c and the C headers, for one target, with the ampk_tx_ prototypes
-  ;; that the C file declares. C passes each slice as a void pointer, so the emitted byte pointers are read as void ones.
-  ;; No runtime C declares ampk_decode_op_rec, ampk_gemm_f32_rows, ampk_expdiff_row_f32, ampk_tx_rope_head or
-  ;; ampk_tx_dot_f16, so none of them is compared here. The leaf's header must also compile as C++20.
+  ;; Pin the arithmetic records against the companion layout and the runtime C headers.
+  ;; The emitted arithmetic header must also compile as C++20.
   (def- check-text-leaf ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((label (cat "abi pins text leaf " c-target)) (stem (cat dir "/text_leaf_" c-target)) (abi (cat stem ".h")))
+    (let* ((label (cat "abi pins text leaf " c-target)) (stem (cat dir "/text_leaf_" c-target)) (abi (cat stem ".h"))
+           (call (cat stem "_call.h")))
       (if (null cc)
         (tc/skip (cat label ": clang not found"))
-        (let ((b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text.aln" tgt (cat stem ".o")
-                                    "--emit-header" abi "--emit-struct-defs") "")))
+        (let* ((b0 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text.aln" tgt (cat stem ".o")
+                                     "--emit-header" abi "--emit-struct-defs") ""))
+               (b (if (fx= (at b0 0) 0)
+                    (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text_host.aln" tgt
+                                      (cat stem "_call.o") "--emit-header" call "--emit-struct-defs") "") b0)))
           (if (not (fx= (at b 0) 0))
             (progn (print-err (cat "[FAIL] " label ": " (at b 1) (at b 2))) 1)
             (let* ((flags (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) "")) (wasm (equal c-target "wasm32"))
-                   (void-h (cat stem "_void.h"))
-                   (_ (write-file void-h (s/replace-all (read-file abi) "uint8_t *" "void *")))
-                   (errs (judge-leaf cc (append flags (list "-I."))
-                           (list void-h "ext/ml_mobile/ampk_ops_text.c")
+                   (defines (cat stem "_defines.h"))
+                   (_ (write-file defines (text-call-defines (s/split-lines (read-file call)))))
+                   (errs (judge-leaf cc flags (list abi "ampk_rt_internal.h" defines)
                            (append (text-record-facts (text-structs)) (text-call-facts)) stem))
                    (x (sh/exec-cmd (append (list cc "-x" "c++" "-std=c++20" "-ffreestanding" "-fsyntax-only")
                                            (append (if wasm (list "--target=wasm32-unknown-unknown") nil) (list abi))) ""))
@@ -514,8 +520,7 @@
                 ((not (equal errs "")) (print-err (cat "[FAIL] " label ": " errs)) 1)
                 ((not (fx= (at x 0) 0)) (print-err (cat "[FAIL] " label " as C++20: " (at x 2))) 1)
                 ((not (equal miss "")) (print-err (cat "[FAIL] " label ": no pin for " miss)) 1)
-                (t (print (cat "[PASS] " label ": every field of TxTok and Model, the records and numbers of ampk_ops_text.c and "
-                               "the prototypes of ampk_tx_{init,next,start,work,kv_row,q8_row} match C"))
+                (t (print (cat "[PASS] " label ": every field of TxTok and Model matches C; the companion Job layout matches the leaf"))
                    0))))))))
 
   ;; Write the prototypes of each Alien-S module of the native open to a header in dir, up to the first error. Returns

@@ -13,7 +13,6 @@
     (list (cons "ext/ml_mobile/ampk_tier_i8mm.c" "dotprod+i8mm")
           (cons "ext/ml_mobile/ampk_tier_wasm.c" "")
           (cons "ext/ml_mobile/ampk_cpu.c" "")
-          (cons "ext/ml_mobile/ampk_ops_text.c" "")
           (cons "ext/ml_mobile/ampk_run.c" "")
           (cons "ext/ml_mobile/ampk_wasm.c" "")))
 

@@ -3,21 +3,21 @@
 ;;; call: embedding lookup, norms, activations, RoPE, KV rows, attention, F32 and F16 tiles, and tile stores. All
 ;;; products and sums round separately (zero FMA) in the 8-partial order of Section 5.5, so results match every tier
 ;;; bit for bit, except for the sign and payload of a NaN that arithmetic gives. EMBED keeps the bits of every encoding.
-;;; A leaf cannot call a function pointer. ampk_tx_next returns to ampk_ops_text.c when workers must run an operation,
-;;; and ampk_tx_work when the next step needs a CPU tier kernel: it fills the call in its job, returns the kernel
-;;; number, and resumes from the job on the next entry.
+;;; This unit makes no indirect call. ampk_tx_next returns to ampk_text_call_s.als when workers must run an operation, and
+;;; ampk_tx_work to ampk_text_host_s.als when the next step needs a CPU tier kernel: it fills the call in its job, returns
+;;; the kernel number, and resumes from the job on the next entry.
 ;;; Nor can a leaf test its target. text/build_text.aln appends half_dots and half_sums, the binary16 kernels of one
 ;;; target, to this file.
 ;;; Addresses are plain i64 values taken from the C records below. Validation has already bounded every view.
 ;;; Operation numbers, META offsets and tensor types are those of lib/ml_mobile/ampk_defs.aln and ampk_run.c,
-;;; and kernel numbers TX_ in ampk_ops_text.c. Results below 16 are AMPK_ERR_ codes: 5 is a value that is not finite.
+;;; and kernel numbers in ampk_text_call_s.als. Results below 16 are AMPK_ERR_ codes: 5 is a value that is not finite.
 ;;;
 ;;; Three habits keep both targets small and fast. A leaf proves its record lengths once on entry, because one field
 ;;; left unproven makes the compiler duplicate the loop around it. Vector loops step addresses and use constant
 ;;; indices, which leaves one null check per pointer. The second operand of a lane operation is a computed value or
 ;;; has -0.0 added, because AArch64 needs a quiet one there to pick the same NaN as the other targets.
 
-;; ---- Records in natural C layout. ampk_ops_text.c sizes Tx and Job, and each entry checks those sizes. ----
+;; ---- Records in natural C layout. ampk_text_call_s.als sizes Tx and Job, and each entry checks those sizes. ----
 
 ;; One weight matrix: row r starts at p + r*ps and q + r*qs. hs and qst step between K-quant super-blocks.
 (struct-layout Mat (dt u64) (layout u64) (d0 u64) (rows u64) (bias u64) (p u64) (q u64) (inp u64) (outp u64) (ps u64)
@@ -26,7 +26,7 @@
 ;; KV rows of one cache: its address and the strides between layers, keys and values, heads, and rows.
 (struct-layout KvRows (at u64) (layer u64) (side u64) (head u64) (row u64))
 
-;; One operation, written by the planner and then shared read-only by the workers. C reads total and dyn. op to f0 is an
+;; One operation, written by the planner and then shared read-only by the workers. The caller reads total and dyn. op to f0 is an
 ;; ampk_op_rec. A program runs records idx up to count from address ops on, and ops is 0 for a single record. feat has
 ;; bits for batched kernels: 1 Q8_0 4 rows, 2 Q8_0 row groups, 4 those with 8 activations, 8 Q4_K and 16 Q6_K. blocks
 ;; is 1 when items are parts of rows, and 2 while LOGITS quantizes its input. own is the cache of the text model, enc the
@@ -40,7 +40,7 @@
   (i0 u32) (i1 u32) (i2 u32) (i3 u32) (i4 u32) (i5 u32) (f0 u32)
   (m0 Mat) (m1 Mat) (m2 Mat))
 
-;; One worker's position and its pending tier call. C reads p to nb, a and the temporaries. a holds 16 activation rows,
+;; One worker's position and its pending tier call. The callback unit reads p to nb, a and the temporaries. a holds 16 activation rows,
 ;; and 2,208 bytes of temporaries follow.
 (struct-layout Job
   (p c-ptr) (q c-ptr) (dst c-ptr) (ps u64) (qs u64) (hs u64) (qst u64) (g u64) (ng u64) (m u64) (nb u64)
@@ -135,19 +135,6 @@
   (let ((v i64 (call-leaf view_rec (field-get Tx plan c 0) vid)))
     (return (call-leaf ten_data (call-leaf ten_rec (field-get Tx tensors c 0) v) v (field-get Tx weights c 0)))))
 
-;; Decode a 64-byte operation record into an ampk_op_rec. The views, the integers and f0 move up by one
-;; word. Every word goes through an f32 lane, which keeps its bits. Production encoders decode in
-;; ampk_enc_op, beside the spans, so this scalar form serves the direct tests.
-(def ampk_decode_op_rec ((o (ptr f32)) (r (ptr f32 mut))) -> usize
-  (let ((head i64 (f32->bits (load-f32 o 0))) (i i64 2))
-    (put-f32! r 0 (bits->f32 (bit-and head 0xffff)))
-    (put-f32! r 1 (bits->f32 (shr head 16)))
-    (put-f32! r 2 (bits->f32 (bit-and (f32->bits (load-f32 o 1)) 255)))
-    (while (< i 15)
-      (put-f32! r (+ i 1) (load-f32 o i))
-      (set! i (+ i 1)))
-    (return 0)))
-
 ;; ---- Binary32 exponential ----
 
 ;; exp(a - b): 1 for equal operands, 0 for a non-finite or tiny difference, and infinity past the largest result.
@@ -211,27 +198,6 @@
       (let-mv ((s (ptr f32 mut)) (_s (ptr f32 mut))) (call-leaf act_ptrs (+ sa (shl j 2)) 0)
         (put-f32! s 0 (call-leaf expdiff1 (load-f32 s 0) m)))
       (set! j (+ j 1)))
-    (return 0)))
-
-;; The same for up to 64 scores with any differences. One that is not finite makes the sum of zero products NaN.
-(def- exp_tile ((sa i64) (m f32) (n i64)) -> i64
-  (let ((low f32 0.0) (top f32 0.0) (bad f32 0.0) (k i64 0))
-    (while (< k n)
-      (let-mv ((s (ptr f32 mut)) (_s (ptr f32 mut))) (call-leaf act_ptrs (+ sa (shl k 2)) 0)
-        (let ((x f32 (f32- (load-f32 s 0) m)))
-          (set! low (f32-min x low))
-          (set! top (f32-max x top))
-          (set! bad (f32+ bad (f32* x 0.0)))))
-      (set! k (+ k 1)))
-    (return (call-leaf exp_row sa m n (bit-and (f32-ge (f32+ low bad) -103.0) (f32-le top 44.0))))))
-
-;; Replace n scores by exp(score - m) in tiles of 64, so that an extreme one only slows its tile.
-(def ampk_expdiff_row_f32 ((sc (ptr f32 mut)) (m f32) (n i64)) -> i64
-  (let ((sa i64 (ptr-addr sc)))
-    (while (> n 0)
-      (call-leaf exp_tile sa m (if (< n 64) n 64))
-      (set! sa (+ sa 256))
-      (set! n (- n 64)))
     (return 0)))
 
 ;; ---- Row maps over whole blocks of 4 lanes ----
@@ -528,7 +494,8 @@
     (return rc)))
 
 ;; Repack nb A8_32 blocks (scale, sum, 32 lanes) as Q8_0 KV blocks (scale, 32 lanes).
-(def ampk_tx_q8_row ((src i64) (dst i64) (nb i64)) -> i64
+(def ampk_tx_q8_row ((from (ptr u8)) (dst i64) (nb i64)) -> i64
+  (let ((src i64 (ptr-addr from)))
   (while (> nb 0)
     (let-mv ((s (ptr u8 mut)) (_s i64)) (call-leaf u8_ptr src)
       (let-mv ((d (ptr u8 mut)) (_d i64)) (call-leaf u8_ptr dst)
@@ -539,7 +506,7 @@
     (set! src (+ src 36))
     (set! dst (+ dst 34))
     (set! nb (- nb 1)))
-  (return 0))
+  (return 0)))
 
 ;; Store n lanes as a KV row of tensor type fmt: binary16 for 1. For 8, Q8_0, check the lanes and ask for their quantizer,
 ;; whose blocks ampk_tx_q8_row then takes. No other type is supported.
@@ -896,28 +863,28 @@
            (ng i64 0)
            (inp i64 (field-get Mat inp c mo)))
       (cond
-        ((<= dt 1) (set! fn (if (and (= dt 0) (= m 1)) 33 16)))
+        ((<= dt 1) (set! fn (if (and (= dt 0) (= m 1)) 344 16)))
         ((= layout 2)
          (set! g 8)
          (if (and (!= paired 0) (>= span 4))
-           (progn (set! fn 19) (if (and (>= span 8) (= wide 1)) (set! tm 8))
+           (progn (set! fn 178) (if (and (>= span 8) (= wide 1)) (set! tm 8))
                   (set! most (if (and (= tm 4) (<= nb 32)) 16 8)))
-           (progn (set! fn (+ 24 q4)) (set! tm 16))))
-        ((= layout 1) (set! fn (+ 26 q4)) (set! g 4))
+           (progn (set! fn (+ 166 (shl q4 5))) (set! tm 16))))
+        ((= layout 1) (set! fn (+ 101 (shl q4 5))) (set! g 4))
         ((>= dt 12)
-         (set! fn (+ 22 (shr (- dt 12) 1)))
-         (if (= four 1) (progn (set! fn (- fn 2)) (set! g 4) (set! most 16) (set! tm 8))))
-        ((= four 1) (set! fn 30) (set! g 4))
-        (t (set! fn (+ 31 q4))))
+         (set! fn (if (= dt 12) 244 292))
+         (if (= four 1) (progn (set! fn (if (= dt 12) 307 323)) (set! g 4) (set! most 16) (set! tm 8))))
+        ((= four 1) (set! fn 71) (set! g 4))
+        (t (set! fn (+ 56 (shl q4 5)))))
       (if (> m tm) (set! m tm))
-      (if (and (= layout 1) (> m 1)) (set! fn (+ fn 2)))
+      (if (and (= layout 1) (> m 1)) (set! fn (+ fn 17)))
       ;; A tile holds up to 512 results. Every tile of a row block takes the same rows, so size it for the widest.
       (if (> tm span) (set! tm span))
       (set! ng (udiv 512 (* g tm)))
       (if (> ng most) (set! ng most))
       (let ((whole i64 (udiv left g))) (if (> ng whole) (set! ng whole)))
       ;; Kernels for a single weight row take all rows of the tile as one group.
-      (if (or (= fn 16) (>= fn 31)) (progn (set! g ng) (set! ng 1)))
+      (if (= (bit-and fn 7) 0) (progn (set! g ng) (set! ng 1)))
       (field-put! Job r j 0 r)
       (field-put! Job tk j 0 tk)
       (field-put! Job tb j 0 tb)
@@ -926,7 +893,7 @@
       (field-put! Job ng j 0 ng)
       (field-put! Job m j 0 m)
       (field-put! Job nb j 0 nb)
-      (field-put! Job hs j 0 (if (or (= fn 16) (>= fn 31)) g (field-get Mat hs c mo)))
+      (field-put! Job hs j 0 (if (= (bit-and fn 7) 0) g (field-get Mat hs c mo)))
       (field-put! Job qst j 0 (field-get Mat qst c mo))
       (let* ((qs i64 (field-get Mat qs c mo)) (ps i64 (field-get Mat ps c mo)) (wa i64 (+ (field-get Mat p c mo) (* r ps))) (oa i64 ya))
         (field-put! Job ps j 0 ps)
@@ -978,7 +945,7 @@
 (def- ask_quant ((j (slice u8 mut)) (src i64) (n i64) (dst i64) (wide i64)) -> i64
   (if (!= (len j) (+ (offsetof Job a) (+ (* 16 (sizeof Cell)) 2208))) (return 1))
   (field-put! Job p j 0 src) (field-put! Job nb j 0 n) (field-put! Job dst j 0 dst)
-  (return (+ 17 wide)))
+  (return (+ 17 (shl wide 4))))
 
 ;; Mean and scale of one normalized row. Returns 5 when the variance is not finite.
 (def- norm_stats ((c (slice u8)) (j (slice u8 mut)) (x i64) (dim i64) (tmp i64)) -> i64
@@ -1027,7 +994,8 @@
                         (* row (field-get KvRows row c kv))))))
     (if (!= (field-get Job phase j 0) 0)
       (progn (field-put! Job phase j 0 0)
-             (return (call-leaf ampk_tx_q8_row (+ ya 1024) dst (shr hd 5)))))
+             (let-mv ((s (ptr u8 mut)) (_s i64)) (call-leaf u8_ptr (+ ya 1024))
+               (return (call-leaf ampk_tx_q8_row s dst (shr hd 5))))))
     (set! src (+ src (if (= value 1) (call-leaf row_at c (field-get Tx v1 c 0) r) x)))
     (if (and (= value 0) (!= t1 0))
       (progn (call-leaf ampk_tx_rope_head src ya (+ (field-get Tx t0 c 0) ang) (+ t1 ang) hd (call-leaf meta32 c 80))
@@ -1045,7 +1013,7 @@
   (let*
     ((op i64 (field-get Tx op c 0)) (fl i64 (field-get Tx fl c 0)) (i0 i64 (field-get Tx i0 c 0))
      (t0 i64 (field-get Tx t0 c 0)) (t1 i64 (field-get Tx t1 c 0)) (hd i64 (call-leaf meta32 c 60))
-     (solo i64 (field-get Tx blocks c 0)) (quant i64 (if (or (= op 10) (<= op 3)) (bit-and fl 3) 0))
+     (solo i64 (if (= (sizeof Cell) 4) 0 (field-get Tx blocks c 0))) (quant i64 (if (or (= op 10) (<= op 3)) (bit-and fl 3) 0))
      ;; Norms, sums and products (operators 2, 3, 7, 8 and 17) write view 2, activations and quantizers view 1. The
      ;; other operators work in place.
      (vout i64 (if (= (bit-and (shr 0x2018c op) 1) 1) (field-get Tx v2 c 0) (field-get Tx v1 c 0))) (out i64 0))
@@ -1165,8 +1133,9 @@
   (if (or (!= (len c) (sizeof Tx)) (!= (len j) (+ (offsetof Job a) (+ (* 16 (sizeof Cell)) 2208)))) (return 1))
   (let* ((heads i64 (call-leaf meta32 c 52)) (kvh i64 (call-leaf meta32 c 56)) (hd i64 (call-leaf meta32 c 60))
          (half i64 (if (= (call-leaf meta32 c 76) 1) 1 0)) (qpk i64 (udiv heads kvh))
-         (solo i64 (field-get Tx blocks c 0)) (per i64 (if (= solo 1) heads kvh)) (group i64 (if (= solo 1) 1 qpk))
-         (sca i64 (+ (field-get Tx scratch c 0) (* (field-get Job tid j 0) (field-get Tx per_thread c 0))))
+         (solo i64 (if (= (sizeof Cell) 4) 0 (field-get Tx blocks c 0))) (per i64 (if (= solo 1) heads kvh)) (group i64 (if (= solo 1) 1 qpk))
+         (sca i64 (+ (field-get Tx scratch c 0)
+                    (if (= (sizeof Cell) 8) (* (field-get Job tid j 0) (field-get Tx per_thread c 0)) 0)))
          (mxa i64 (+ sca (shl qpk 8))) (oa i64 (+ mxa (shl qpk 3))) (fa i64 (+ ya 2176)) (a8 i64 (+ ya 1024))
          (self i64 (if (= (field-get Tx op c 0) 20) 1 0)) (kv i64 (offsetof Tx kv))
          (kv_row i64 (field-get KvRows row c kv)))
@@ -1200,7 +1169,7 @@
                  (field-put! Job qs j 0 0) (field-put! Job g j 0 tlen) (field-put! Job ng j 0 1)
                  (field-put! Job m j 0 qc) (field-put! Job nb j 0 (if (= half 1) hd (shr hd 5)))
                  (field-put! Job hs j 0 64)
-                 (if (= half 0) (return 31))
+                 (if (= half 0) (return 56))
                  (call-leaf half_dots ko kv_row tlen qc hd ya 64)))
              (while (< q qc)
                (if (= phase 1)
@@ -1374,7 +1343,7 @@
   (let* ((op i64 (field-get Tx op c 0))
          (fl i64 (field-get Tx fl c 0))
          (n i64 (field-get Tx n c 0))
-         (threads i64 (field-get Tx threads c 0))
+         (threads i64 (if (= (sizeof Cell) 8) (field-get Tx threads c 0) 1))
          (dyn i64 0)
          (rc i64 0)
          (v1 i64 (field-get Tx v1 c 0))
@@ -1402,12 +1371,13 @@
        (let ((mo i64 (offsetof Tx m0)))
          (set! rc (call-leaf matmul_init c mo fl (field-get Tx v0 c 0) v1 v2 v3))
          (field-put! Tx total c 0 (field-get Mat items c mo))
-         (if (and (= rc 0) (> threads 1)) (call-leaf fuse c))))
+         (if (and (= (sizeof Cell) 8) (= rc 0) (> threads 1)) (call-leaf fuse c))))
       ((and (> op 6) (< op 20))
        (let ((nb i64 (shr (field-get Tx i0 c 0) (if (= (bit-and fl 1) 1) 5 8))))
-         (if (< n (if (>= op 18) 4 2)) (set! dyn 2))
+         (if (and (= (sizeof Cell) 8) (< n (if (>= op 18) 4 2))) (set! dyn 2))
          ;; A single quantized SwiGLU row splits into its blocks.
-         (if (and (= op 10)
+         (if (and (= (sizeof Cell) 8)
+               (= op 10)
                (= n 1)
                (!= quant 0)
                (> threads 1)
@@ -1415,17 +1385,17 @@
            (progn (set! dyn 0) (field-put! Tx blocks c 0 1) (field-put! Tx total c 0 nb)))))
       ((= op 21)
        (set! rc (call-leaf plan_logits c v1))
-       (if (= (field-get Tx blocks c 0) 2) (set! dyn 2)))
+       (if (and (= (sizeof Cell) 8) (= (field-get Tx blocks c 0) 2)) (set! dyn 2)))
       ((>= op 20)
        (let* ((heads i64 (call-leaf meta32 c 52))
               (kvh i64 (call-leaf meta32 c 56))
               (total i64 (* n kvh)))
-         (if (and (> threads 1) (< total threads) (> heads kvh))
+         (if (and (= (sizeof Cell) 8) (> threads 1) (< total threads) (> heads kvh))
            (progn (set! total (* n heads)) (field-put! Tx blocks c 0 1)))
          (field-put! Tx total c 0 total)
-         (if (and (= op 20) (>= n 4)) (set! dyn 1)))))
+         (if (and (= (sizeof Cell) 8) (= op 20) (>= n 4)) (set! dyn 1)))))
     (if (and (>= op 19) (!= op 21)) (set! rc (call-leaf plan_kv c (if (= op 28) 1 0))))
-    (field-put! Tx dyn c 0 dyn)
+    (if (= (sizeof Cell) 8) (field-put! Tx dyn c 0 dyn))
     (return (if (= rc 0) 16 rc))))
 
 ;; Copy the 64-byte record at address a to byte offset o of an operation.
@@ -1442,8 +1412,8 @@
   (return (+ (+ (if (= a 0) 0 1) (if (= b 0) 0 2)) (+ (if (= c 0) 0 8) (if (= d 0) 0 16)))))
 (def- tier_feat ((tier i64)) -> i64
   (if (= (sizeof Cell) 4)
-    (return (call-leaf tier_bits (call-leaf u32_at tier 4) (call-leaf u32_at tier 11) (call-leaf u32_at tier 19)
-              (call-leaf u32_at tier 20))))
+    (let-mv ((p (ptr u32)) (_p i64)) (call-leaf u32_ptr tier)
+      (return (call-leaf tier_bits (ptr-load-u32 p 4) (ptr-load-u32 p 11) (ptr-load-u32 p 19) (ptr-load-u32 p 20)))))
   (let-mv ((p (ptr u64)) (_p i64)) (call-leaf u64_ptr tier)
     (return (+ 4 (call-leaf tier_bits (ptr-load-u64 p 4) (ptr-load-u64 p 11) (ptr-load-u64 p 19)
                    (ptr-load-u64 p 20))))))
@@ -1470,9 +1440,10 @@
     (field-put! KvRows head c own (field-get Model kv_head m 0))
     (field-put! KvRows row c own (field-get Model kv_row m 0))
     (field-put! Tx enc c 0 (field-get Model encoder_kv m 0))
-    (field-put! Tx threads c 0
-      (if (or (= (field-get Model par_run m 0) 0) (= (field-get Model pool m 0) 0)) 1
-        (field-get Model eff_threads m 0)))
+    (if (= (sizeof Cell) 8)
+      (field-put! Tx threads c 0
+        (if (or (= (field-get Model par_run m 0) 0) (= (field-get Model pool m 0) 0)) 1
+          (field-get Model eff_threads m 0))))
     (field-put! Tx pos c 0 pos)
     (field-put! Tx n c 0 n)
     (field-put! Tx last c 0 last)
@@ -1493,7 +1464,7 @@
   (if (= (field-get Tx blocks c 0) 2)
     ;; The LOGITS input is quantized, so its rows are next.
     (progn (field-put! Tx blocks c 0 0)
-           (field-put! Tx dyn c 0 0)
+           (if (= (sizeof Cell) 8) (field-put! Tx dyn c 0 0))
            (field-put! Tx total c 0 (field-get Mat items c (offsetof Tx m0)))
            (return 16)))
   (while (< (field-get Tx idx c 0) (field-get Tx count c 0))
@@ -1516,15 +1487,16 @@
 ;; Point job j of worker tid at items begin to end.
 (def ampk_tx_start ((j (slice u8 mut)) (tid i64) (begin i64) (end i64)) -> i64
   (if (!= (len j) (+ (offsetof Job a) (+ (* 16 (sizeof Cell)) 2208))) (return 1))
-  (field-put! Job tid j 0 tid) (field-put! Job begin j 0 begin) (field-put! Job end j 0 end)
+  (if (= (sizeof Cell) 8) (field-put! Job tid j 0 tid))
+  (field-put! Job begin j 0 begin) (field-put! Job end j 0 end)
   (field-put! Job r j 0 begin) (field-put! Job h j 0 0) (field-put! Job k j 0 0) (field-put! Job phase j 0 0)
   (field-put! Job x0 j 0 0) (field-put! Job tk j 0 0) (field-put! Job tb j 0 0) (field-put! Job te j 0 0)
   (field-put! Job rb j 0 0) (field-put! Job re j 0 0) (field-put! Job ng j 0 0) (field-put! Job err j 0 0)
   (return 0))
 
-;; Advance a started worker. y points at the job's temporaries. Returns 0 when it is done, an error, or
+;; Advance a started worker. ya is the address of the job's temporaries. Returns 0 when it is done, an error, or
 ;; the number of a tier kernel to call before the next entry.
-(def ampk_tx_work ((c (slice u8)) (j (slice u8 mut)) (y (ptr f32 mut))) -> i64
+(def ampk_tx_work ((c (slice u8)) (j (slice u8 mut)) (ya i64)) -> i64
   (if (!= (len c) (sizeof Tx)) (return 1))
   (if (!= (len j) (+ (offsetof Job a) (+ (* 16 (sizeof Cell)) 2208))) (return 1))
   (if (= (field-get Tx blocks c 0) 2)
@@ -1532,7 +1504,7 @@
            (field-put! Job phase j 0 1)
            (return (call-leaf ask_quant j (field-get Tx t0 c 0) (field-get Tx i0 c 0) (field-get Tx t1 c 0)
                      (if (>= (field-get Mat dt c (offsetof Tx m0)) 12) 1 0)))))
-  (let ((op i64 (field-get Tx op c 0)) (ya i64 (ptr-addr y)))
+  (let ((op i64 (field-get Tx op c 0)))
     (if (or (= op 6) (= op 21)) (return (call-leaf mat_work c j ya)))
     (if (>= op 20) (return (call-leaf attn_work c j ya)))
     (return (call-leaf row_work c j ya))))

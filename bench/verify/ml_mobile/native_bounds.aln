@@ -172,16 +172,15 @@
                         "-c" entry "-o" (cat dir "/entry.o"))))))
 
   ;; Compile the whole translation unit from the same snapshot for clean, mutant and restored runs.
-  (def- execute ((dir str) (arm bool) (cc str) (ld str) (text str)) -> str (!io !fs !exec)
-    (let ((src (cat dir "/ampk_ops_text_s.als")) (leaf (cat dir "/ops_s.o")) (obj (cat dir "/ops.o")) (exe (cat dir "/kv")))
+  (def- execute ((dir str) (arm bool) (ld str) (text str)) -> str (!io !fs !exec)
+    (let ((src (cat dir "/ampk_ops_text_s.als")) (leaf (cat dir "/ops_s.o")) (exe (cat dir "/kv"))
+          (target (if arm "aarch64-none" "x86-64-none")))
       (write-file src text)
-      (if (and (build (list cc "-std=c11" "-O2" "-ffp-contract=off" "-ffreestanding" "-fno-stack-protector"
-                             "-ffunction-sections" "-fdata-sections" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
-                             "-c" "ext/ml_mobile/ampk_ops_text.c" "-o" obj))
-               (build (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" (if arm "aarch64-none" "x86-64-none") "-Os"
+      (if (and (build (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" target "-Os"
                              "--verify-ir" "--file" src "--out-obj" leaf))
                (build (list ld "-static" "--gc-sections" "--threads=1" "-e" "start" (cat dir "/entry.o")
-                            obj leaf (cat dir "/finish.o") (cat dir "/seed.o") "-o" exe)))
+                            (cat dir "/text-call.o") (cat dir "/text-host.o") leaf
+                            (cat dir "/finish.o") (cat dir "/seed.o") "-o" exe)))
         (let ((r (sh/exec-cmd (list exe) "")))
           (if (and (fx= (at r 0) 0) (fx= (len (at r 1)) 2112)) (at r 1)
             (progn (print-err (cat "[FAIL] KV_WRITE exit=" (str (at r 0)) ", bytes=" (str (len (at r 1))))) "")))
@@ -214,8 +213,8 @@
 
   ;; A kill must be the exact one-row shift, including the last value row in the guard. Never
   ;; change any RoPE or embedding subscript, or let a stale binary satisfy the restored check.
-  (def- stores ((dir str) (arm bool) (cc str) (ld str) (text str) (self bool)) -> bool (!io !fs !exec)
-    (let* ((want (expected 0 nil)) (clean (execute dir arm cc ld text))
+  (def- stores ((dir str) (arm bool) (ld str) (text str) (self bool)) -> bool (!io !fs !exec)
+    (let* ((want (expected 0 nil)) (clean (execute dir arm ld text))
            (old "(* row (field-get KvRows row c kv))") (new "(* (+ row 1) (field-get KvRows row c kv))"))
       (cond
         ((not (equal clean want))
@@ -224,8 +223,8 @@
                       "[FAIL] KV_WRITE: cache bytes or offsets differ from the FP16 row oracle")) nil)
         ((not self) t)
         ((not (fx= (len (s/split-str text old)) 2)) (print-err "[FAIL] ambiguous KV_WRITE mutation site") nil)
-        (t (let ((fault (execute dir arm cc ld (s/replace-all text old new))))
-             (if (and (equal fault (cat (row 32 0 nil) (sub want 0 2048))) (equal (execute dir arm cc ld text) want))
+        (t (let ((fault (execute dir arm ld (s/replace-all text old new))))
+             (if (and (equal fault (cat (row 32 0 nil) (sub want 0 2048))) (equal (execute dir arm ld text) want))
                (progn (print "[PASS] KV_WRITE +1 rejected: sentinel overwritten at byte 2048 (one past eff_ctx)") t)
                (progn (print-err "[FAIL] expected exact KV_WRITE +1 fault and clean restoration") nil)))))))
 
@@ -270,17 +269,31 @@
          "example (p : List I8mmTier) (hv : i8mmValidPath p) : i8mmPathStack frame p <= 8192 :=\n"
          "  i8mm_dag_call_chain_stack_bound frame (frame .core) rfl (by decide) (by decide) (by decide) p hv\n"))
 
-  ;; Check the actual probe ceiling, not just a constant duplicated in the model.
-  (def- stack ((dir str) (cc str) (text str) (emit bool)) -> str (!io !fs-ro !exec !try)
-    (let* ((i (measure dir cc)) (f (if (fx= (len i) 5) (put i 4 (dotprod-limit dir)) i)))
+  ;; Compile the real callback objects for AArch64 and certify post-lowering stack use, even on x86-64.
+  (def- text-companion ((target str) (out str) (flags (list str))) -> bool (!io !exec)
+    (build (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text_host.aln" target out) flags)))
+
+  ;; Include the call frames in the existing 8 KiB ceiling below &job. The job occupies 2,544 bytes above that
+  ;; address, so subtract it from the worker's certified frame; do not subtract anything from the dispatch frame.
+  (def- stack ((dir str) (cc str) (emit bool)) -> str (!io !fs-ro !exec !try)
+    (let* ((target "aarch64-none") (worker-cap 2704) (host-cap 256) (call-cap 256) (job 2544)
+           (below-job (fx+ (fx- worker-cap job) (fx+ host-cap call-cap)))
+           (header (cat dir "/a64-worker.h"))
+           (i (measure dir cc)) (f (if (fx= (len i) 5) (put i 4 (dotprod-limit dir)) i)))
       (if (or (not (fx= (len f) 5)) (fx<= (at f 0) 0) (fx<= (at f 4) 0)
-              (not (s/contains text "\n#define AMPK_BATCH_KERNEL_STACK_BOUND 8192u\n"))) ""
+              (not (s/contains (read-file "ext/ml_mobile/text/ampk_text_host_s.als") "(if (u> sp 8192) (- sp 8192) 0)"))
+              (not (text-companion target (cat dir "/a64-worker-call.o")
+                       (list "--worker-only" "--max-stack-bytes" (str worker-cap) "--emit-header" header "--emit-struct-defs")))
+              (not (s/contains (read-file header) (cat "#define textcall_SIZEOF " (str job) "\n")))
+              (not (text-companion target (cat dir "/a64-kernels-call.o") (list "--kernels-only" "--max-stack-bytes" (str call-cap))))
+              (not (text-companion target (cat dir "/a64-text-host.o") (list "--max-stack-bytes" (str host-cap))))) ""
         (let* ((front (fx+ (at f 1) (at f 2))) (rest (fx+ front (at f 3))) (core (fx+ rest (at f 0)))
-               (dp (fx+ front (at f 4))))
-          (if (or (fx> core 8192) (fx> rest 4096) (fx> (at f 4) 4096)) ""
+               (dp (fx+ front (at f 4))) (peak (fx+ below-job (if (fx> core dp) core dp))))
+          (if (or (fx> peak 8192) (fx> rest 4096) (fx> (at f 4) 4096))
+            (progn (print-err (cat "[FAIL] AArch64 text stack: " (str peak) " bytes below job")) "")
             (progn
-              (if emit nil (print (cat "[PASS] KV_WRITE 12 rows + guard; I8MM core/fallback stack "
-                                       (str core) "/" (str dp) " bytes <= 8192")))
+              (if emit nil (print (cat "[PASS] KV_WRITE 12 rows + guard; AArch64 worker and call frames certified; "
+                                       "I8MM core/fallback " (str core) "/" (str dp) ", total <= " (str peak) " / 8192 bytes")))
               (stack-guards f core dp)))))))
 
   ;; Return the Lean appendix only after both live checks, never on a build error or partial run.
@@ -290,6 +303,10 @@
           (leaf (cat (read-file "ext/ml_mobile/text/ampk_ops_text_s.als") "\n"
                      (read-file "ext/ml_mobile/text/ampk_half_s.als") "\n"
                      (read-file (if arm "ext/ml_mobile/text/ampk_half_a64_s.als" "ext/ml_mobile/text/ampk_half_x64_s.als")))))
-      (if (and (prepare dir arm cc) (stores dir arm cc (cdr pair) leaf self))
-        (stack dir cc (read-file "ext/ml_mobile/ampk_ops_text.c") emit) "")))
+      (let ((target (if arm "aarch64-none" "x86-64-none")))
+        (if (and (prepare dir arm cc)
+                 (text-companion target (cat dir "/text-call.o") nil)
+                 (text-companion target (cat dir "/text-host.o") nil)
+                 (stores dir arm (cdr pair) leaf self))
+          (stack dir cc emit) ""))))
 )

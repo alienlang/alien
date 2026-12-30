@@ -46,12 +46,32 @@
           ((equal kind "macho") (list "_ampk_tier_dotprod" "_ampk_tier_i8mm" "_ampk_tier_neon" "_ampk_tier_scalar"))
           (t nil)))
 
-  ;; The Typed Alien-S callback frame imports only the register save/restore entries (plus Wasm stack/table).
-  (def- fenv-call-imports ((kind str)) -> (list str)
-    (cond ((equal kind "macho") (list "_ampk_fenv_enter" "_ampk_fenv_leave"))
-          ((equal kind "wasm")
-           (list "__indirect_function_table" "__stack_pointer" "ampk_fenv_enter" "ampk_fenv_leave"))
-          (t (list "ampk_fenv_enter" "ampk_fenv_leave"))))
+  ;; The leaves that a unit with C calls may import. The FP frame calls the register save and restore entries, the call unit of
+  ;; the text operators their planner, workers and rows, and the exec unit the worker steps and the kernel calls.
+  (def- call-imports ((path str) (wasm bool)) -> (list str)
+    (cond
+      ((s/ends-with path "ampk_fenv_call_s.o") (list "ampk_fenv_enter" "ampk_fenv_leave"))
+      ((s/ends-with path "ampk_text_call_s.o")
+       (cons "ampk_exec_logit_rules"
+         (append (if wasm nil (list "ampk_run_par")) (list "ampk_text_job" "ampk_tx_init" "ampk_tx_kv_row" "ampk_tx_next" "ampk_tx_q8_row"))))
+      ((s/ends-with path "ampk_text_host_s.o")
+       (append (if wasm (list "ampk_text_4r" "ampk_text_dots" "ampk_text_k4" "ampk_text_kmt" "ampk_text_l1" "ampk_text_mt" "ampk_text_quant" "ampk_text_rg")
+                 (list "ampk_text_call" "ampk_text_dots" "ampk_text_kmt_native" "ampk_text_quant"))
+               (list "ampk_tx_start" "ampk_tx_work")))
+      (t nil)))
+
+  ;; Those names as the symbol table of a target has them. A Wasm32 unit also imports the function table, and the stack
+  ;; pointer when it owns a frame.
+  (def- call-symbols ((path str) (kind str)) -> (list str)
+    (let ((names (call-imports path (equal kind "wasm"))))
+      (cond ((null names) nil)
+            ((equal kind "macho") (underscored names))
+            ((equal kind "wasm")
+             (append (if (s/ends-with path "ampk_text_host_s.o") (list "__indirect_function_table")
+                       (list "__indirect_function_table" "__stack_pointer")) names))
+            (t names))))
+  (def- underscored ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "_" (car names)) (underscored (cdr names)))))
 
   ;; Compare the entire symbol set, rejecting missing, extra and duplicate names.
   (def- import-set-ok ((text str) (imports (list str))) -> bool
@@ -106,30 +126,34 @@
                            (member val imports)))
                      (t nil))))))
 
-  ;; Allowlisted call relocations for ampk_fenv_call_s.o against ampk_fenv_enter/ampk_fenv_leave and indirect call table.
-  (def- fenv-call-reloc-ok ((line str) (kind str) (imports (list str))) -> bool
+  ;; Relocations of a unit with C calls: calls of its imports, and on Wasm32 the types and the table of indirect calls. The
+  ;; call unit also takes the address of one leaf, its pool task.
+  (def- call-reloc-ok ((line str) (kind str) (imports (list str)) (task bool)) -> bool
     (let* ((ws (s/split-ws (s/trim line))) (ty (cadr ws)) (val (nth 2 ws)))
       (or (reloc-line-ok line kind)
           (and (fx= (len ws) 3) (pairp imports)
                (cond ((equal kind "elf-x64")
-                      (and (equal ty "R_X86_64_PLT32")
-                           (or (equal val "ampk_fenv_enter-0x4") (equal val "ampk_fenv_leave-0x4"))))
+                      (and (equal ty "R_X86_64_PLT32") (s/ends-with val "-0x4")
+                           (pairp (member (sub val 0 (fx- (len val) 4)) imports))))
                      ((equal kind "elf-a64")
-                      (and (equal ty "R_AARCH64_CALL26") (member val imports)))
+                      (or (and (equal ty "R_AARCH64_CALL26") (pairp (member val imports)))
+                          (and task (pairp (member ty (list "R_AARCH64_ADR_PREL_PG_HI21" "R_AARCH64_ADD_ABS_LO12_NC")))
+                               (s/starts-with val ".text+0x"))))
                      ((equal kind "macho")
-                      (and (equal ty "ARM64_RELOC_BRANCH26") (member val imports)))
+                      (and (equal ty "ARM64_RELOC_BRANCH26") (pairp (member val imports))))
                      ((equal kind "wasm")
                       (or (equal ty "R_WASM_TYPE_INDEX_LEB")
                           (equal ty "R_WASM_TABLE_NUMBER_LEB")
+                          (and task (equal ty "R_WASM_TABLE_INDEX_SLEB") (equal val "text_worker+0"))
                           (and (equal ty "R_WASM_GLOBAL_INDEX_LEB")
                                (or (equal val "__stack_pointer") (equal val "__stack_pointer+0")))))
                      (t nil))))))
 
   ;; Verify every relocation line in llvm-objdump -r output matches the allowlist.
-  (def- relocs-ok-loop ((lines (list str)) (kind str) (imports (list str)) (fenv-call bool)) -> bool
+  (def- relocs-ok-loop ((lines (list str)) (kind str) (imports (list str)) (calls bool) (task bool)) -> bool
     (or (null lines)
-        (and (if fenv-call (fenv-call-reloc-ok (car lines) kind imports) (cpu-reloc-ok (car lines) kind imports))
-             (relocs-ok-loop (cdr lines) kind imports fenv-call))))
+        (and (if calls (call-reloc-ok (car lines) kind imports task) (cpu-reloc-ok (car lines) kind imports))
+             (relocs-ok-loop (cdr lines) kind imports calls task))))
 
   ;; The scalar dispatch table occupies 22 eight-byte slots, including four null entries.
   (def- scalar-table-slots () -> (list str)
@@ -159,10 +183,10 @@
     (let* ((r (sh/exec-cmd (list od "-r" path) ""))
            (lines (s/split-lines (at r 1)))
            (scalar-elf (and (s/starts-with kind "elf-") (s/ends-with path "ampk_scalar_s.o")))
-           (fenv-call (s/ends-with path "ampk_fenv_call_s.o"))
+           (calls (pairp (call-imports path nil))) (task (s/ends-with path "ampk_text_call_s.o"))
            (ok (and (fx= (at r 0) 0)
                     (if scalar-elf (scalar-table-relocs-ok lines kind (scalar-table-slots) nil)
-                        (relocs-ok-loop lines kind imports fenv-call)))))
+                        (relocs-ok-loop lines kind imports calls task)))))
       (if (not ok) (print-err (cat "[FAIL] disallowed relocation in FP leaf (" kind "): " path "\n" (at r 1) (at r 2))))
       ok))
 
@@ -241,8 +265,7 @@
     (if (null objs) t
       (let* ((p (car objs)) (apple (equal kind "macho")) (wasm (equal kind "wasm"))
              (imports (cond ((s/ends-with p "cpu-tiers.o") (cpu-imports kind))
-                            ((s/ends-with p "ampk_fenv_call_s.o") (fenv-call-imports kind))
-                            (t nil)))
+                            (t (call-symbols p kind))))
              (ok (and (arch-ok p kind)
                       (zero-und nm p imports)
                       (globals nm p apple nil)
@@ -285,6 +308,17 @@
          (canary "reloc-macho-page-rodata-bad" (not (reloc-line-ok "0000000000000010 ARM64_RELOC_PAGE21 .rodata" "macho")))
          (canary "reloc-wasm-func-ok" (reloc-line-ok "0000000000000010 R_WASM_FUNCTION_INDEX_LEB 0" "wasm"))
          (canary "reloc-wasm-global-bad" (not (reloc-line-ok "0000000000000010 R_WASM_GLOBAL_INDEX_LEB 0" "wasm")))
+         (canary "x64-own-text_call" (call-reloc-ok "0000000000000010 R_X86_64_PLT32 ampk_run_par-0x4" "elf-x64" (call-symbols "ampk_text_call_s.o" "elf-x64") t))
+         (canary "x64-foreign-text_call" (not (call-reloc-ok "0000000000000010 R_X86_64_PLT32 ampk_tx_work-0x4" "elf-x64" (call-symbols "ampk_text_call_s.o" "elf-x64") t)))
+         (canary "a64-own-text_host" (call-reloc-ok "0000000000000010 R_AARCH64_CALL26 ampk_tx_work" "elf-a64" (call-symbols "ampk_text_host_s.o" "elf-a64") nil))
+         (canary "a64-foreign-text_host" (not (call-reloc-ok "0000000000000010 R_AARCH64_CALL26 ampk_run_par" "elf-a64" (call-symbols "ampk_text_host_s.o" "elf-a64") nil)))
+         (canary "a64-task-text_call" (call-reloc-ok "0000000000000010 R_AARCH64_ADR_PREL_PG_HI21 .text+0x40" "elf-a64" (call-symbols "ampk_text_call_s.o" "elf-a64") t))
+         (canary "a64-task-text_host" (not (call-reloc-ok "0000000000000010 R_AARCH64_ADR_PREL_PG_HI21 .text+0x40" "elf-a64" (call-symbols "ampk_text_host_s.o" "elf-a64") nil)))
+         (canary "wasm-task-text_call" (call-reloc-ok "0000000000000010 R_WASM_TABLE_INDEX_SLEB text_worker+0" "wasm" (call-symbols "ampk_text_call_s.o" "wasm") t))
+         (canary "wasm-other-text_call" (not (call-reloc-ok "0000000000000010 R_WASM_TABLE_INDEX_SLEB ampk_text_dots+0" "wasm" (call-symbols "ampk_text_call_s.o" "wasm") t)))
+         (canary "wasm-task-text_host" (not (call-reloc-ok "0000000000000010 R_WASM_TABLE_INDEX_SLEB text_worker+0" "wasm" (call-symbols "ampk_text_host_s.o" "wasm") nil)))
+         (canary "macho-own-text_host" (call-reloc-ok "0000000000000010 ARM64_RELOC_BRANCH26 _ampk_text_dots" "macho" (call-symbols "ampk_text_host_s.o" "macho") nil))
+         (canary "import-missing" (not (import-set-ok "ampk_tx_start\n" (call-symbols "ampk_text_host_s.o" "elf-x64"))))
          (canary "elf-x64-good" (elf-machine-ok (s/hex-to-bytes "7f454c4602010000000000000000000001003e00") "elf-x64"))
          (canary "elf-x64-class-bad" (not (elf-machine-ok (s/hex-to-bytes "7f454c4601010000000000000000000001003e00") "elf-x64")))
          (canary "elf-x64-data-bad" (not (elf-machine-ok (s/hex-to-bytes "7f454c4602020000000000000000000001003e00") "elf-x64")))

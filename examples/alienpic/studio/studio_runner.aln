@@ -177,9 +177,7 @@
          (progn (print "[SKIP] AlienPic Studio v9 ml_mobile Wasm32 parity: wasm-ld not found") 0)
          (let* ((odir (cat dir "/mlw_objs"))
                 (_ (sh/mkdir-p odir))
-                (hot (list "ext/ml_mobile/ampk_tier_wasm.c"
-                           "ext/ml_mobile/ampk_cpu.c"
-                           "ext/ml_mobile/ampk_ops_text.c"))
+                (hot (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_cpu.c"))
                 (cold (list "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_wasm.c"))
                 (protocol (mwb/protocol-obj odir))
                 (r1 (compile-ml-wasm-objs clang "-O2" hot odir nil))
@@ -187,7 +185,7 @@
                 (e10w-objs (list (cat odir "/ampk_scalar_s.o") (cat odir "/e10_math_w32.o")
                                  (cat odir "/e10_sample_w32.o") (cat odir "/cpu-tiers.o") (cat odir "/ampk_wasm_fp_s.o")
                                  (cat odir "/ampk_ops_text_s.o") (cat odir "/ampk_fenv_s.o")
-                                 (cat odir "/ampk_fenv_call_s.o")))
+                                 (cat odir "/ampk_fenv_call_s.o") (cat odir "/ampk_text_call_s.o") (cat odir "/ampk_text_host_s.o")))
                 (r3 (if (= (+ (car r1) (car r2)) 0)
                       (build-mlm-e10-leaves "wasm32-none"
                         (list (list "ampk_scalar_s.o" "ext/ml_mobile/ampk_scalar_s.als" "" (nth 0 e10w-objs))
@@ -197,8 +195,9 @@
                               (list "ampk_wasm_fp_s.o" "ext/ml_mobile/wasm/ampk_wasm_fp_s.als" "" (nth 4 e10w-objs))
                               (list "ampk_ops_text_s.o" "ext/ml_mobile/text/ampk_ops_text_s.als" "" (nth 5 e10w-objs))
                               (list "ampk_fenv_s.o" "ext/ml_mobile/runtime/ampk_fenv_wasm_s.als" "" (nth 6 e10w-objs))
-                              (list "ampk_fenv_call_s.o" "ext/ml_mobile/runtime/ampk_fenv_call_s.als" ""
-                                    (nth 7 e10w-objs))))
+                              (list "ampk_fenv_call_s.o" "ext/ml_mobile/runtime/ampk_fenv_call_s.als" "" (nth 7 e10w-objs))
+                              (list "ampk_text_call_s.o" "ext/ml_mobile/text/ampk_text_call_s.als" "" (nth 8 e10w-objs))
+                              (list "ampk_text_host_s.o" "ext/ml_mobile/text/ampk_text_host_s.als" "" (nth 9 e10w-objs))))
                       1))
                 (out-w (cat dir "/ampk_text_simd128.wasm"))
                 (view (cat odir "/ampk_validate_plan_s.o"))
@@ -409,6 +408,8 @@
                     (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_cpu.aln" tgt out))
                    ((equal src "ext/ml_mobile/text/ampk_ops_text_s.als")
                     (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text.aln" tgt out))
+                   ((or (equal src "ext/ml_mobile/text/ampk_text_call_s.als") (equal src "ext/ml_mobile/text/ampk_text_host_s.als"))
+                    (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text_host.aln" tgt out))
                    (t (append (list "build/alien" "--alien-s"
                                     (if (equal src "ext/ml_mobile/runtime/ampk_fenv_call_s.als") "--allow-extern-c"
                                       "--allow-fp-simd")
@@ -577,6 +578,7 @@
              (cpu (cat dir "/cpu-tiers.o")) (pool (cat dir "/pool.o")) (pool-host (cat dir "/pool_host.o"))
              (e10-ma (cat dir "/mlm_e10_math.o"))
              (e10-sm (cat dir "/mlm_e10_sample.o")) (e10-tx (cat dir "/ampk_ops_text_s.o")) (fenv (cat dir "/ampk_fenv_s.o"))
+             (text-call (cat dir "/ampk_text_call_s.o")) (text-host (cat dir "/ampk_text_host_s.o"))
              (fenv-call (cat dir "/ampk_fenv_call_s.o")) (tok (cat dir "/tok_native.o")) (tok-api (cat dir "/tok_api.o"))
              (xxh (cat dir "/xxh64_native.o")) (state (cat dir "/ampk_run_s.o"))
              (emit (run "Emit AlienPic Studio app AMBC"
@@ -602,6 +604,8 @@
                                   (list "math.o" "ext/ml_mobile/ampk_math_e10_s.als" "" e10-ma)
                                   (list "sample.o" "ext/ml_mobile/ampk_sample_s.als" "" e10-sm)
                                   (list "ampk_ops_text_s.o" "ext/ml_mobile/text/ampk_ops_text_s.als" "" e10-tx)
+                                  (list "ampk_text_call_s.o" "ext/ml_mobile/text/ampk_text_call_s.als" "" text-call)
+                                  (list "ampk_text_host_s.o" "ext/ml_mobile/text/ampk_text_host_s.als" "" text-host)
                                   (list "ampk_fenv_s.o"
                                         (if (equal (host-e10-target) "x86-64-none") "ext/ml_mobile/runtime/ampk_fenv_x64_s.als"
                                           "ext/ml_mobile/runtime/ampk_fenv_a64_s.als") "" fenv)
@@ -618,9 +622,9 @@
              (srcs (append (touch-core-srcs)
                            (append (ios-adapter dir)
                                    (list "ext/ml_mobile/ampk_cpu.c"
-                                         "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_ops_text.c"
+                                         "ext/ml_mobile/ampk_run.c"
                                          op-f op-p op-r op-api op-host op-os op-m op-m3 op-h3 ffi-state view tok tok-api xxh state
-                                         packed e10-ma e10-sm e10-tx fenv fenv-call cpu pool pool-host
+                                         packed e10-ma e10-sm e10-tx text-call text-host fenv fenv-call cpu pool pool-host
                                          aud-c lim-c bq-c dfb-c agc2-c
                                          (cat dir "/studio_ml_host.o")))))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"

@@ -756,7 +756,6 @@
 ;; Hosted runtime C sources (text + speech + vision).
 (def- hosted-c-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_ops_text.c"
             "ext/ml_mobile/ampk_run.c"))
 
 ;; The I8MM object every hosted build links, compiled with cc, opt and extra flags:
@@ -1153,7 +1152,6 @@
                                           "--file" (input-of "a64-aln") "--out-obj" alno) "")
                        c2))
                 (srcs (list "ext/ml_mobile/ampk_cpu.c"
-                            "ext/ml_mobile/ampk_ops_text.c"
                             "ext/ml_mobile/ampk_run.c"
                             (cp/probe "math" dir)))
                 (e10r (if (fx= (at c2b 0) 0)
@@ -1211,7 +1209,6 @@
 (def- wasm-text-units ((defs (list str))) -> (list (pair str (list str)))
   (list (cons "ext/ml_mobile/ampk_tier_wasm.c" (list "-Os"))
         (cons "ext/ml_mobile/ampk_cpu.c" (cons "-Oz" defs))
-        (cons "ext/ml_mobile/ampk_ops_text.c" (list "-Oz"))
         (cons "ext/ml_mobile/ampk_run.c" (list "-Oz")) (cons "ext/ml_mobile/ampk_wasm.c" (list "-Oz"))))
 
 ;; Exports of a wasm module: the text set, plus the speech entry points when speech is linked and image embedding

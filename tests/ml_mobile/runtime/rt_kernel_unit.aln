@@ -1374,6 +1374,45 @@
   (ffi-write-i32 pool 0 (fx+ 1 (ffi-read-u32 pool 0)))
   0)
 
+(extern-c c-run-par "ampk_run_par" ((m c-ptr) (n u32) (task c-ptr) (ctx c-ptr) (dyn i32)) -> i32)
+
+;; Distinguish the dynamic runner from both the static runner and direct serial work.
+(def- count-dynamic ((pool int) (_total i64) (_task int) (_ctx int)) -> i64 !ffi
+  (ffi-write-i32 pool 4 (fx+ 1 (ffi-read-u32 pool 4)))
+  9)
+
+;; Record the exact direct call arguments; a status returned by the worker must reach the caller.
+(def- count-serial ((ctx int) (tid i64) (begin i64) (end i64)) -> i64 !ffi
+  (ffi-write-i32 ctx 0 (fx+ (fx* tid 100) (fx+ (fx* begin 10) end)))
+  7)
+
+;; Check zero work, both optional callback slots, static fallback, and the serial bypasses.
+(def- optional-runners-ok ((t TextModel)) -> bool !ffi
+  (let* ((m (TextModel-m t)) (pool (xalloc 8)) (ctx (xalloc 4))
+         (task (ffi-callback count-serial ((ctx c-ptr) (tid u32) (begin u32) (end u32)) -> i32))
+         (static (ffi-callback count-run ((pool c-ptr) (total u32) (task c-ptr) (ctx c-ptr)) -> i32))
+         (dynamic (ffi-callback count-dynamic ((pool c-ptr) (total u32) (task c-ptr) (ctx c-ptr)) -> i32)))
+    (ffi-write-i32 m 12 4)
+    (put-ptrs m (list (cons 2408 pool) (cons 2416 static) (cons 2424 dynamic)))
+    (let* ((both (and (fx= (c-run-par m 0 task ctx 1) 0) (fx= (ffi-read-u32 pool 4) 0)
+                      (fx= (c-run-par m 1 task ctx 1) 7) (fx= (ffi-read-u32 ctx 0) 1)
+                      (fx= (c-run-par m 3 task ctx 0) 0) (fx= (ffi-read-u32 pool 0) 1)
+                      (fx= (c-run-par m 3 task ctx 1) 9) (fx= (c-run-par m 3 task ctx 2) 9)
+                      (fx= (ffi-read-u32 pool 4) 2)))
+           (_ (ffi-write-ptr m 2424 0))
+           (static-only (and (fx= (c-run-par m 3 task ctx 1) 0) (fx= (ffi-read-u32 pool 0) 2)))
+           (_static (ffi-write-ptr m 2416 0))
+           (neither (and (fx= (c-run-par m 4 task ctx 1) 7) (fx= (ffi-read-u32 ctx 0) 4)))
+           (_dynamic (ffi-write-ptr m 2424 dynamic))
+           (dynamic-only (fx= (c-run-par m 3 task ctx 1) 9))
+           (_pool (ffi-write-ptr m 2408 0))
+           (no-pool (and (fx= (c-run-par m 5 task ctx 1) 7) (fx= (ffi-read-u32 ctx 0) 5))))
+      (ffi-write-ptr m 2424 0)
+      (ffi-write-i32 m 12 1)
+      (xfree pool)
+      (xfree ctx)
+      (and both static-only neither dynamic-only no-pool))))
+
 ;; Parallel runs for two MATMULs that read view 1 and write separate views, with n rows.
 (def- fused-runs ((t TextModel) (pool int) (n i64)) -> i64 (!ffi)
   (ffi-write-i32 pool 0 0)
@@ -1422,6 +1461,7 @@
                   (text-check (expdiff-ok) "exp clamp boundary")
                   (text-check (terminal-ok t) "LOGITS outside a terminal run")
                   (text-check (reject-ok t) "quantized LOGITS after a rejected input")
+                  (text-check (optional-runners-ok t) "optional runners and serial fallback")
                   (text-check (fusion-ok t) "MATMUL fusion"))))
     (free-all (text-parts t))
     (if ok

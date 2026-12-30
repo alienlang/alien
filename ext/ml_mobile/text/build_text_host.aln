@@ -1,0 +1,36 @@
+#!/usr/bin/env alien-run
+;;; Build the two text callback units while keeping the arithmetic unit free of external calls.
+;;; Usage: build_text_host.aln TARGET OUT [--worker-only|--kernels-only] [COMPILER-OPTION...]
+(import sh :as sh)
+(import str :as s)
+
+;; Select named source sections. Both units use the same target-specific records.
+(def- sections ((parts (list str)) (names (list str))) -> str
+  (if (null parts) ""
+    (let ((end (s/index-of (car parts) " ----")))
+      (cat (if (and (>= end 0) (member (sub (car parts) 0 end) names)) (sub (car parts) (+ end 5) (len (car parts))) "")
+           (sections (cdr parts) names)))))
+
+(def- split ((part str)) -> (list str) !fs-ro
+  (s/split-str (read-file (cat "ext/ml_mobile/text/ampk_text_" part "_s.als")) "\n;;; ---- "))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv))) (target (car args)) (name (sh/basename (cadr args)))
+         (part (if (or (s/ends-with name "call_s.o") (s/ends-with name "call.o")) "call" "host"))
+         (kind (if (s/starts-with target "wasm32") "wasm" "native"))
+         (worker (and (pairp (cddr args)) (equal (nth 2 args) "--worker-only")))
+         (kernels (and (pairp (cddr args)) (equal (nth 2 args) "--kernels-only")))
+         (flags (if (or worker kernels) (cdr (cddr args)) (cddr args)))
+         (parts (cond (worker (list "frames" (cat "frames, " kind)))
+                      (kernels (list kind "all"))
+                      (t (list kind "all" "frames" "entries" (cat "frames, " kind))))))
+    (if (and (or worker kernels) (not (equal part "call"))) (error "section check requires a call object"))
+    (sh/with-temp-dir "ampk-text-host"
+      (lambda ((dir str))
+        (let ((unit (cat dir "/ampk_text_" part "_s.als")))
+          (write-file unit (cat (sections (split "call") (list (cat "records, " kind)))
+                                (sections (split part) parts)))
+          (let ((r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--allow-extern-c" "--hidden" "-Os" "--verify-ir"
+                                              "--file" unit "--target" target "--out-obj" (cadr args)) flags) "")))
+            (if (not (= (at r 0) 0)) (print-err (cat (at r 1) (at r 2))))
+            (at r 0)))))))

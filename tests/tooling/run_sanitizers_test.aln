@@ -180,7 +180,6 @@
 (def- mlm-rt-common-srcs ((wd str)) -> (list str)
   (append (mlm-validator-srcs wd)
     (list "ext/ml_mobile/ampk_cpu.c"
-          "ext/ml_mobile/ampk_ops_text.c"
           "ext/ml_mobile/ampk_run.c")))
 
 ;; The ml_mobile rt_runtime_state inputs, with the pool-audit callbacks and the C entries that give them a checked type.
@@ -279,10 +278,12 @@
            (target (cond ((equal host "aarch64-apple-darwin") (list host "--minos" "14.0"))
                          ((equal host "aarch64-linux") (list "aarch64-none")) (t (list "x86-64-none"))))
            (out (sh/path-join wd (cat "mlm_fp_" name ".o")))
-           (args (if (or (equal name "scalar") (equal name "text"))
-                   (append (list "build/alien-run" "--lib-dir" "lib"
-                                 (if (equal name "text") "ext/ml_mobile/text/build_text.aln" "ext/ml_mobile/build_scalar.aln")
-                                 (car target) out) (cdr target))
+           (joiner (cond ((equal name "scalar") "ext/ml_mobile/build_scalar.aln")
+                         ((equal name "text") "ext/ml_mobile/text/build_text.aln")
+                         ((s/starts-with name "text_") "ext/ml_mobile/text/build_text_host.aln") (t "")))
+           (args (if (not (equal joiner ""))
+                   (append (list "build/alien-run" "--lib-dir" "lib" joiner (car target) out)
+                           (if (equal name "text") (list "--test-leaves") nil) (cdr target))
                    (append (list "build/alien" "--alien-s"
                                  (if (equal name "fenv_call") "--allow-extern-c" "--allow-fp-simd")
                                  "--hidden" "--verify-ir")
@@ -302,7 +303,7 @@
 
 ;; Runtime harnesses include the full set of FP/SIMD leaves.
 (def- mlm-fp-names () -> (list str)
-  (list "scalar" "math" "sample" "vision" "speech" "text" "full_attn" "fenv" "fenv_call"))
+  (list "scalar" "math" "sample" "vision" "speech" "text" "text_call" "text_host" "full_attn" "fenv" "fenv_call"))
 
 ;; The pure-Alien ml_mobile tests/ml_mobile/<stem>.aln harness objects as (stem flags caps), in build order.
 (def- mlm-rt-rows () -> (list (list any))

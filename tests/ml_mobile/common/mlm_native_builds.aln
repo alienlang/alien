@@ -8,7 +8,7 @@
   (import common.mlm_toolchain :as tc)
   (export build-direct-leaf build-whisper build-open-leaf-one view-obj validators-obj compile-validators ship-validators
           validator-parts validator-defs tok-parts tok-src scanner-obj nolibc-objs nolibc-objs-with-clang leaf-obj counters-obj counters-path
-          audit-gap wasm-mem-objs wasm-fp-obj fenv-obj layout-obj archive-symbols-ok fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
+          audit-gap e10-target wasm-mem-objs wasm-fp-obj fenv-obj layout-obj archive-symbols-ok fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
           e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj tok-objs runtime-leaves fs-core-objs
           text-native-objs open-native-objs metal-objs build-metal-native-obj build-metal-e3-obj
           build-metal-test-helpers build-fs-core-pair build-open-host build-open-native-pair run-defs with-run-obj)
@@ -188,7 +188,7 @@
       (if (fx= (at r 0) 0) obj (error (cat "slab layout " tgt ": " (at r 1) (at r 2))))))
 
   ;; Map mlm target string to Wave E10 Alien-S --target string.
-  (def- e10-target ((tgt str)) -> str
+  (def e10-target ((tgt str)) -> str
     (cond
       ((or (equal tgt "x86_64-linux") (equal tgt "x86-64-linux") (equal tgt "x86-64-none")) "x86-64-none")
       ((or (equal tgt "aarch64-linux") (equal tgt "aarch64-none")) "aarch64-none")
@@ -260,13 +260,17 @@
           (sp (list "ext/ml_mobile/ampk_ops_speech_s.als" "" "ampk_ops_speech_s.o"))
           (tx (list "ext/ml_mobile/text/ampk_ops_text_s.als" "" "ampk_ops_text_s.o"))
           (fa (list "ext/ml_mobile/leaves/ampk_ops_full_attn_s.als" "" "ampk_ops_full_attn_s.o")))
-      (cond
-        ((equal prof "scalar") (list sc ma cpu))
-        ((equal prof "rows") (list sc ma sp cpu tx))
-        ((equal prof "text") (list sc ma sm cpu tx))
-        ((equal prof "vision") (list sc ma sm vi cpu tx fa))
-        ((equal prof "speech") (list sc ma sm sp cpu tx fa))
-        (t (list sc ma sm vi sp cpu tx fa)))))
+      (append
+        (cond
+          ((equal prof "scalar") (list sc ma cpu))
+          ((equal prof "rows") (list sc ma sp cpu tx))
+          ((equal prof "text") (list sc ma sm cpu tx))
+          ((equal prof "vision") (list sc ma sm vi cpu tx fa))
+          ((equal prof "speech") (list sc ma sm sp cpu tx fa))
+          (t (list sc ma sm vi sp cpu tx fa)))
+        (if (or (equal prof "scalar") (equal prof "rows")) nil
+          (list (list "ext/ml_mobile/text/ampk_text_call_s.als" "" "ampk_text_call_s.o")
+                (list "ext/ml_mobile/text/ampk_text_host_s.als" "" "ampk_text_host_s.o"))))))
 
   ;; Every profile links the FP environment last; Wasm32 implements the fixed environment in an allocation-free leaf.
   (def- fenv-specs ((etgt str)) -> (list (list str))
@@ -284,6 +288,8 @@
   (def- joiner ((src str)) -> str
     (cond ((equal src "ext/ml_mobile/ampk_scalar_s.als") "ext/ml_mobile/build_scalar.aln")
           ((equal src "ext/ml_mobile/text/ampk_ops_text_s.als") "ext/ml_mobile/text/build_text.aln")
+          ((or (equal src "ext/ml_mobile/text/ampk_text_host_s.als") (equal src "ext/ml_mobile/text/ampk_text_call_s.als"))
+           "ext/ml_mobile/text/build_text_host.aln")
           ((equal src "ext/ml_mobile/runtime/ampk_cpu_s.als") "ext/ml_mobile/runtime/build_cpu.aln")
           (t "")))
 
@@ -339,18 +345,17 @@
   (def e10-shipping-objs ((dir str)) -> (list str)
     (e10-paths dir (append (e10-specs-for "shipping") (fenv-specs "wasm32-none"))))
 
-  ;; Shipping order: scalar, math, sample, vision, speech, CPU dispatch, text operators, full attention, then the
-  ;; FP environment, which belongs to the core and not to the kernels.
+  ;; Every profile that includes STEP also needs its text dispatch companions.
   (def e10-prof-objs ((e10 (list str)) (prof str)) -> (list str)
-    (cond
-      ((equal prof "kernels") (list (car e10) (nth 1 e10) (nth 5 e10) (nth 6 e10)))
-      ((equal prof "text") (append (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 6 e10)) (e10-fenv e10)))
-      ((equal prof "vision")
-       (append (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 3 e10) (nth 6 e10) (nth 7 e10)) (e10-fenv e10)))
-      ((equal prof "speech")
-       (append (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 4 e10) (nth 6 e10) (nth 7 e10)) (e10-fenv e10)))
-      (t e10)))
-  (def- e10-fenv ((e10 (list str))) -> (list str) (cddr (cddr (cddr (cddr e10)))))
+    (let ((tail (cddr (cddr (cddr (cddr e10))))))
+      (cond
+        ((equal prof "kernels") (append (list (car e10) (nth 1 e10) (nth 5 e10) (nth 6 e10)) (list (car tail) (cadr tail))))
+        ((equal prof "text") (append (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 6 e10)) tail))
+        ((equal prof "vision")
+         (append (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 3 e10) (nth 6 e10) (nth 7 e10)) tail))
+        ((equal prof "speech")
+         (append (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 4 e10) (nth 6 e10) (nth 7 e10)) tail))
+        (t e10))))
 
   ;; Match the AArch64 GNU/Linux Clang driver and size_report: one GNU symbol hash, not LLD's two tables.
   (def fp-link-a64 ((lld str) (out str) (fsc (list str)) (e10 (list str)) (prof str) (objs (list str)))

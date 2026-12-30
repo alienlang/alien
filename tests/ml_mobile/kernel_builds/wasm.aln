@@ -315,7 +315,8 @@
   ;; The combined scalar object includes the vector f32 dot, so import its kernels in the isolated link.
   (def- audit-scalar-tier ((ld str) (dir str) (full str) (objs (list str)) (leaves (list str))) -> i64 (!io !fs-ro !exec)
     (let* ((scalar (cat dir "/ampk-scalar.wasm")) (r (tc/wasm-opcode-counts (read-file full)))
-           (plain (list (nth 1 leaves) (nth 5 leaves) (nth 8 leaves) (nth 9 leaves))) (vectors (wasm-object-simd leaves 0))
+           (plain (list (nth 1 leaves) (nth 5 leaves) (nth 8 leaves) (nth 9 leaves) (nth 10 leaves) (nth 11 leaves)))
+           (vectors (wasm-object-simd leaves 0))
            (exports (scalar-isolation-exports (wasm-exports)))
            (link (tc/fp-link-wasm (list ld "--no-entry" "--import-undefined") exports scalar objs plain "full")))
       (cond

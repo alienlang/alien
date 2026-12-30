@@ -12,7 +12,7 @@
           host-i8mm native-tiers opt-list host-cc host-cc-p link-exe-env find-clang find-clang-strict find-lld find-wasm-clang
           find-wasm-clang-strict find-wasm-ld wasm-ld-has-flag-p
           wasm-ld-no-stack-first-flags wasm-compile-objs wasm-replay wasm-exec wasm-harness-argv-p wasm-relaxed-p
-          build-open-host build-open-native-pair build-fs-core-pair fs-core-objs build-e10-leaves build-e10-leaves-pfx
+          build-open-host build-open-native-pair build-fs-core-pair fs-core-objs build-e10-leaves build-e10-leaves-pfx e10-target
           e10-prof-objs e10-shipping-objs e10-member-names fs-member-names fp-link-a64 fp-link-wasm archive-symbols-ok
           run-defs with-run-obj
           metal-objs build-metal-native-obj build-metal-e3-obj open-native-objs
@@ -150,6 +150,8 @@
 
   (def fs-core-objs ((dir str)) -> (list str)
     (native/fs-core-objs dir))
+
+  (def e10-target ((tgt str)) -> str (native/e10-target tgt))
 
   (def build-e10-leaves ((tgt str) (prof str) (dir str)) -> (pair (vec any) (list str)) (!io !fs-ro !exec)
     (native/build-e10-leaves tgt prof dir))

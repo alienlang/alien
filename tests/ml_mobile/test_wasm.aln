@@ -38,7 +38,6 @@
 (def- wasm-text-spec () -> (list (pair str str))
   (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
         (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")
-        (cons "ext/ml_mobile/ampk_ops_text.c" "-Oz")
         (cons "ext/ml_mobile/ampk_run.c" "-Oz") (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")))
 
 ;; Feed synthetic results to the real harness in a child so expected failure diagnostics stay captured.
@@ -469,7 +468,6 @@
 ;; build/ml_mobile/libampk.a).
 (def- native-oracle-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_ops_text.c"
         "ext/ml_mobile/ampk_run.c"))
 
 ;; Compile each fresh oracle unit with its original ISA flags, including the I8MM tier.

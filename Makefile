@@ -2867,7 +2867,7 @@ MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wext
 # One Typed Alien-S module: structural and META leaves, PLAN operation leaves, then the C ABI over both.
 MLM_ABI_SRC := $(MLM_DIR)/ampk_validate_plan_s.als
 MLM_VALIDATORS := $(MLM_DIR)/ampk_view_s.aln $(MLM_DIR)/ampk_plan_s.aln $(MLM_ABI_SRC)
-MLM_UNITS := ampk_tier_wasm ampk_ops_text
+MLM_UNITS := ampk_tier_wasm
 # The cold scalar/dispatch, state and sampler units, built for size (Section 7.1).
 MLM_COLD_UNITS := ampk_cpu ampk_run ampk_wasm
 # Match the freestanding leaves: cold C adapters return status codes and do not need asynchronous stack traces.
@@ -2982,6 +2982,10 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_ops_speech_s.als --out-obj $(MLM_BUILD)/ampk_ops_speech_s.o
 	build/alien-run --lib-dir lib $(MLM_DIR)/text/build_text.aln $(MLM_FP_TARGET) $(MLM_BUILD)/ampk_ops_text_s.o \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
+	build/alien-run --lib-dir lib $(MLM_DIR)/text/build_text_host.aln $(MLM_FP_TARGET) $(MLM_BUILD)/ampk_text_call_s.o \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
+	build/alien-run --lib-dir lib $(MLM_DIR)/text/build_text_host.aln $(MLM_FP_TARGET) $(MLM_BUILD)/ampk_text_host_s.o \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien-run --lib-dir lib $(MLM_DIR)/build_ffi_state.aln $(MLM_WT_TARGET) $(MLM_BUILD)/ampk_ffi_state_s.o \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien-run --lib-dir lib $(MLM_DIR)/build_tok_api.aln $(MLM_WT_TARGET) $(MLM_BUILD)/tok_api.o \
@@ -3013,6 +3017,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(MLM_BUILD)/open_native_fits.o $(MLM_BUILD)/open_native_proc.o $(MLM_BUILD)/metal_meta_native.o \
 		$(MLM_BUILD)/metal_e3_native.o $(MLM_BUILD)/host_e3_native.o $(MLM_BUILD)/ampk_validate_plan_s.o \
 		$(MLM_BUILD)/ampk_run_s.o $(MLM_BUILD)/ampk_scalar_s.o $(MLM_BUILD)/sample_e10_native.o $(MLM_BUILD)/ampk_ops_speech_s.o $(MLM_BUILD)/ampk_ops_vision_s.o $(MLM_BUILD)/ampk_ops_text_s.o \
+		$(MLM_BUILD)/ampk_text_call_s.o $(MLM_BUILD)/ampk_text_host_s.o \
 		$(MLM_BUILD)/ampk_ffi_state_s.o $(MLM_BUILD)/ampk_open_s.o \
 		$(MLM_BUILD)/ampk_open_api_s.o $(MLM_BUILD)/ampk_open_host_s.o $(MLM_BUILD)/ampk_open_os_s.o \
 		$(MLM_TYPED_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_BUILD)/math_e10_native.o $(MLM_BUILD)/ampk_ops_full_attn_s.o \

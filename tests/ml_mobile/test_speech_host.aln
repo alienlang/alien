@@ -16,7 +16,6 @@
   ;; Hosted runtime C sources including Wave 5 speech + Whisper units.
   (def- hosted-c-srcs () -> (list str)
     (list "ext/ml_mobile/ampk_cpu.c"
-          "ext/ml_mobile/ampk_ops_text.c"
           "ext/ml_mobile/ampk_run.c"))
 
   ;; Skip horizontal spaces/tabs in s starting at i.

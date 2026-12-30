@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; Build the text operators for one target: ampk_ops_text_s.als and the binary16 kernels of that target as one unit.
-;;; Usage: build_text.aln TARGET OUT [COMPILER-OPTION...]
+;;; Usage: build_text.aln TARGET OUT [--test-leaves] [COMPILER-OPTION...]
 ;;; TARGET wasm32-scalar is wasm32-none with the small scalar kernels, for C units built without SIMD128.
 
 (import sh :as sh)
@@ -17,13 +17,15 @@
   (if (null names) "" (cat (read-file (cat "ext/ml_mobile/text/ampk_" (car names) "_s.als")) "\n" (joined (cdr names)))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv))) (target (car args)))
+  (let* ((args (cdr (sys-argv))) (target (car args))
+         (test (and (pairp (cddr args)) (equal (nth 2 args) "--test-leaves")))
+         (flags (if test (cdr (cddr args)) (cddr args))))
     (sh/with-temp-dir "ampk-text"
       (lambda ((dir str))
         (let ((unit (sh/path-join dir "ampk_ops_text_s.als")))
-          (write-file unit (joined (parts target)))
+          (write-file unit (joined (if test (append (parts target) (list "text_test")) (parts target))))
           (let ((r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
                                               "--file" unit "--target" (if (equal target "wasm32-scalar") "wasm32-none" target)
-                                              "--out-obj" (cadr args)) (cddr args)) "")))
+                                              "--out-obj" (cadr args)) flags) "")))
             (if (not (= (at r 0) 0)) (print-err (cat (at r 1) (at r 2))))
             (at r 0)))))))

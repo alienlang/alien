@@ -176,11 +176,12 @@ included.
       with `-DAMPK_VISION_STRONG=1` on `ampk_run.c`.
     - `ampk_ops_text_s.o` from `ext/ml_mobile/text/ampk_ops_text_s.als` walks the `STEP` program and runs its text
       operators: view resolution, `EMBED`, norms, activations, RoPE, KV rows, self and cross attention, F32 and F16
-      tiles, tile stores and `MATMUL` fusion. A leaf cannot call a function pointer, so it returns the number of the
-      tier kernel it needs with the arguments in a job record, and `ext/ml_mobile/ampk_ops_text.c` makes the call and
-      re-enters it. That file also keeps the pool entry and the stack probe, and forwards `LOGIT_RULES` to
-      `ampk_run.c`.
-      A leaf cannot test its target either, so `ext/ml_mobile/text/build_text.aln` appends the binary16 kernels of
+      tiles, tile stores and `MATMUL` fusion. The arithmetic leaf returns the tier request and job arguments to
+      `ext/ml_mobile/text/ampk_text_host_s.als`, which selects the tier slot and runs the scheduler.
+      `ampk_text_call_s.als` owns the worker frames, makes the indirect kernel calls and forwards `LOGIT_RULES`.
+      Native scheduler and stack-recording callbacks
+      remain optional, and Wasm32 always runs the worker on the calling thread.
+      `ext/ml_mobile/text/build_text.aln` appends the binary16 kernels of
       the target to the source: `ampk_half_s.als` with `ampk_half_a64_s.als` or `ampk_half_x64_s.als` on native
       targets, and `ampk_half_wasm_s.als` on Wasm32. A Wasm32 module whose C units have no SIMD128 takes the smaller
       `ampk_half_scalar_s.als`, under the target name `wasm32-scalar`.

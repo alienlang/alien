@@ -80,7 +80,6 @@
                                             "--file" (tc/input-from "a64-aln" inputs) "--out-obj" alno) "")
                          c2))
                   (srcs (list "ext/ml_mobile/ampk_cpu.c"
-                              "ext/ml_mobile/ampk_ops_text.c"
                               "ext/ml_mobile/ampk_run.c"
                               (cp/probe "math" dir)))
                   (e10r (if (fx= (at c2b 0) 0)
@@ -170,7 +169,6 @@
         ((and (null nd) (null bn)) (skip-wasm-speech "neither node nor bun found"))
         (t (let* ((us (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
                             (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")
-                            (cons "ext/ml_mobile/ampk_ops_text.c" "-Oz")
                             (cons "ext/ml_mobile/ampk_run.c" "-Oz") (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")))
                   (protocol (mwb/protocol-obj dir))
                   (co (wasm-speech-objs cl us dir nil))

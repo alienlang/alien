@@ -2,7 +2,7 @@
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.2, 5.5, 5.6, 6.1, 7.2, 9.2 and 9.3).
 ;;;
 ;;; Pure (--caps none --strict-types). Mirrors ext/ml_mobile/ampk_math_e10_s.als, ext/ml_mobile/include/ampk_rt_internal.h
-;;; and ext/ml_mobile/ampk_ops_text.c bit for bit using single-rounded IEEE-754 binary32 operations.
+;;; and ext/ml_mobile/text/ampk_ops_text_s.als bit for bit using single-rounded IEEE-754 binary32 operations.
 (module ml_mobile.ref_speech
   (import ml.math_pure :as mp)
   (import ml.num :as num)

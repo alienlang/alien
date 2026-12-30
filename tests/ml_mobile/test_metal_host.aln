@@ -283,7 +283,6 @@
 ;; Runtime C sources linked with rt_metal_host.
 (def- runtime-c-units () -> (list str)
   (list "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_ops_text.c"
         "ext/ml_mobile/ampk_run.c"))
 
 ;; Compile a list of C source files into per-tier .o files linked into rt_metal_host.
