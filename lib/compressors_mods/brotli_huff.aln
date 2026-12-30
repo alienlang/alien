@@ -222,7 +222,7 @@
 
   ;; Count the code lengths of the coded symbols syms[i..n), each symbol << 4 | length, into a 16-slot !i32-vec.
   (def- count-lens ((syms i32-vec) (i i64) (n i64) (cnt !i32-vec)) -> !i32-vec
-    (if (fx>= i n)
+    (if (or (fx>= i n) (fx< (i32-vec-len cnt) 16) (fx> n (i32-vec-len syms)))
       cnt
       (let ((l (fxand (i32-vec-ref syms i) 15)))
         (count-lens syms (fx+ i 1) n (i32-vec-set cnt l (fx+ (i32-vec-ref cnt l) 1))))))
@@ -261,6 +261,7 @@
   ;; Copies tb[i..n) to tb[n + i..2n).
   (def- double-table ((tb !i32-vec) (i i64) (n i64)) -> !i32-vec
     (cond
+      ((or (fx< i 0) (fx> (fxshl n 1) (i32-vec-len tb))) tb)
       ((fx<= (fx+ i 4) n)
        (let* ((d (fx+ i n)) (a (i32-vec-ref tb i)) (b (i32-vec-ref tb (fx+ i 1))) (c (i32-vec-ref tb (fx+ i 2))) (e (i32-vec-ref tb (fx+ i 3))))
          (double-table (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set tb d a) (fx+ d 1) b) (fx+ d 2) c) (fx+ d 3) e) (fx+ i 4) n)))
@@ -407,16 +408,16 @@
       ((fx= kind 3) (fxor v (fxshl (br-ctx-fact (fx+ (fxshl (fxand a 3) 9) 1792) (fxand v 255)) 8)))
       (t v)))
 
-  ;; Replaces symbols syms[i..n) by their facts.
-  (def- facts-syms ((syms !i32-vec) (i i64) (n i64) (kind i64) (a i64) (b i64)) -> !i32-vec
-    (if (or (fx>= i n) (fx= kind 0)) syms
-      (facts-syms (i32-vec-set syms i (sym-facts (i32-vec-ref syms i) kind a b)) (fx+ i 1) n kind a b)))
+  ;; Replaces symbols syms[i..) by their facts.
+  (def- facts-syms ((syms !i32-vec) (i i64) (kind i64) (a i64) (b i64)) -> !i32-vec
+    (if (or (fx>= i (i32-vec-len syms)) (fx= kind 0)) syms
+      (facts-syms (i32-vec-set syms i (sym-facts (i32-vec-ref syms i) kind a b)) (fx+ i 1) kind a b)))
 
-  ;; Replaces the symbols of the finished table entries tb[i..n) by their facts.
-  (def- facts-table ((tb !i32-vec) (i i64) (n i64) (kind i64) (a i64) (b i64)) -> !i32-vec
-    (if (or (fx>= i n) (fx= kind 0)) tb
+  ;; Replaces the symbols of the finished table entries tb[i..) by their facts.
+  (def- facts-table ((tb !i32-vec) (i i64) (kind i64) (a i64) (b i64)) -> !i32-vec
+    (if (or (fx>= i (i32-vec-len tb)) (fx= kind 0)) tb
       (let ((e (i32-vec-ref tb i)))
-        (facts-table (i32-vec-set tb i (fxor (fxshl (sym-facts (fxshr e 5) kind a b) 5) (fxand e 31))) (fx+ i 1) n kind a b))))
+        (facts-table (i32-vec-set tb i (fxor (fxshl (sym-facts (fxshr e 5) kind a b) 5) (fxand e 31))) (fx+ i 1) kind a b))))
 
   ;; Build a canonical Huffman table from the n coded symbols syms of a complete code, each symbol << 4 | length, enforcing
   ;; aux and table-fill work budgets. kind, a and b say what the entries hold (see sym-facts).
@@ -441,7 +442,7 @@
            ((res/Err e) (res/Err e))
            ((res/Ok st2)
             (let* (((offs !i32-vec) (len-offsets cnt 1 max-b 0 (i32-vec-make (fx+ max-b 1) 0)))
-                   (sorted (facts-syms (sort-syms syms 0 n offs (i32-vec-make n 0)) 0 n kind a b))
+                   (sorted (facts-syms (sort-syms syms 0 n offs (i32-vec-make n 0)) 0 kind a b))
                    ((tb0 !i32-vec) (fill-root-all cnt sorted 0 0 rbits 0 0 0 (i32-vec-make tot-sz 0)))
                    ((tb1 !i32-vec)
                     (if (fx= sub-sz 0)
@@ -508,7 +509,7 @@
                               ((t2 !i32-vec) (i32-vec-set t1 5 e1))
                               ((t3 !i32-vec) (i32-vec-set t2 3 (fxor (fxshl c 5) 3))))
                          (i32-vec-set t3 7 (fxor (fxshl d 5) 3)))))))
-              (res/Ok (cons (make-hufftable (facts-table tb 0 sz kind a b) rbits sz) st2)))))))))
+              (res/Ok (cons (make-hufftable (facts-table tb 0 kind a b) rbits sz) st2)))))))))
 
   ;; @opt-hot Read nsym simple-code symbols (each albits wide) with register-carried bits (zero per-symbol allocs).
   (def- read-simple-syms ((syms !i32-vec) (st BrBits) (slen i64) (i i64) (nsym i64) (albits i64) (alpha i64)
@@ -560,16 +561,10 @@
   (def- cl-order () -> (vec i64)
     #(1 2 3 4 0 5 17 6 16 7 8 9 10 11 12 13 14 15))
 
-  ;; Decode fixed RFC 7932 section 3.5 code-length-of-code-length value and bit width packed as (val << 4) | bits.
+  ;; Decode fixed RFC 7932 section 3.5 code-length-of-code-length value and bit width packed as (val << 4) | bits. The
+  ;; 16-byte table, indexed by the low four bits, stores each entry plus 35 so every byte stays printable ASCII.
   (def- decode-cl-entry ((bb i64)) -> i64
-    (let ((lo2 (fxand bb 3)))
-      (cond
-        ((fx= lo2 0) 2)
-        ((fx= lo2 1) 66)
-        ((fx= lo2 2) 50)
-        ((fx= (fxand bb 4) 0) 35)
-        ((fx= (fxand bb 8) 0) 20)
-        (t 84))))
+    (fx- (byte "%eUF%eU7%eUF%eUw" (fxand bb 15)) 35))
 
   ;; @opt-hot Read code-length code lengths starting at hskip with register-carried bits (zero per-entry allocs).
   ;; Returns them listed by pack-lens, with their count and the last code read. A single one has no use for the list.
@@ -605,10 +600,10 @@
   ;; @opt-hot Decode alphabet code lengths with 5-bit code-length table in registers (zero cur alloc, zero PWF kills).
   ;; Lists the nz coded symbols in ascending order, each symbol << 4 | length, and returns them with their count.
   ;; meta packs (prev & 15) | ((rep-cl & 15) << 4) | (cl-mask << 8).
-  (def- read-sym-lens-cur ((syms !i32-vec) (st BrBits) (slen i64) (cl-tb i32-vec) (alpha i64) (sym i64) (space i64)
+  (def- read-sym-lens-cur ((syms !i32-vec) (st BrBits) (slen i64) (cl-tb i32-vec) (sym i64) (space i64)
                            (meta i64) (rep i64) (nz i64) (pos i64) (bb i64) (bc i64) (work i64))
     -> (res/Result (pair (pair i32-vec i64) BrBits) HuffErr)
-    (if (or (fx>= sym alpha) (fx<= space 0))
+    (if (or (fx>= sym (i32-vec-len syms)) (fx<= space 0))
       (cond
         ((fx< space 0) (res/Err (HuffCorrupt "sym-oversubscribed")))
         ((fx= nz 0) (res/Err (HuffCorrupt "sym-empty")))
@@ -621,17 +616,17 @@
                 (values pos bb bc))
           (if (fx< work 1)
             (res/Err (HuffWork))
-            (let* ((e (i32-vec-ref cl-tb (if (fx= cl-mask 0) 0 (fxand b1 cl-mask))))
-                   (bits (if (fx= cl-mask 0) 0 (fxand e 31)))
+            (let* ((e (i32-vec-ref cl-tb (fxand b1 cl-mask)))
+                   (bits (fxand e 31))
                    (code (fxshr e 5)))
               (if (fx> bits k1)
                 (res/Err (HuffCorrupt "huff-eof"))
                 (let ((b2 (fxshr b1 bits)) (k2 (fx- k1 bits)) (w2 (fx- work 1)) (prev (fxand meta 15)))
                   (cond
                     ((fx= code 0)
-                     (read-sym-lens-cur syms st slen cl-tb alpha (fx+ sym 1) space meta 0 nz p1 b2 k2 w2))
+                     (read-sym-lens-cur syms st slen cl-tb (fx+ sym 1) space meta 0 nz p1 b2 k2 w2))
                     ((fx< code 16)
-                     (read-sym-lens-cur (i32-vec-set syms nz (fxor (fxshl sym 4) code)) st slen cl-tb alpha (fx+ sym 1)
+                     (read-sym-lens-cur (i32-vec-set syms nz (fxor (fxshl sym 4) code)) st slen cl-tb (fx+ sym 1)
                                         (fx- space (fxshr 32768 code))
                                         (fxor code (fxand meta -16)) 0 (fx+ nz 1) p1 b2 k2 w2))
                     (t
@@ -648,13 +643,13 @@
                             (let* ((r1 (if (fx> r0 0) (fxshl (fx- r0 2) eb) 0))
                                    (r2 (fx+ (fx+ r1 ex) 3))
                                    (delta (fx- r2 r0)))
-                              (if (fx> (fx+ sym delta) alpha)
+                              (if (fx> (fx+ sym delta) (i32-vec-len syms))
                                 (res/Err (HuffCorrupt "cl-repeat-oob"))
                                 (let* ((nspace (if (fx= nlen 0) space (fx- space (fx* delta (fxshr 32768 nlen)))))
                                        (nnz (if (fx= nlen 0) nz (fx+ nz delta)))
                                        (nmeta (fxor (fxor prev (fxshl nlen 4)) (fxshl cl-mask 8)))
                                        ((l2 !i32-vec) (if (fx= nlen 0) syms (fill-lens-run syms nz delta (fxor (fxshl sym 4) nlen)))))
-                                  (read-sym-lens-cur l2 st slen cl-tb alpha (fx+ sym delta) nspace nmeta r2
+                                  (read-sym-lens-cur l2 st slen cl-tb (fx+ sym delta) nspace nmeta r2
                                                      nnz p3 b3 k3 w3))))))))))))))))))
 
   ;; List the code-length codes i..17 with a nonzero length in syms as code << 4 | length in syms[k..), where k <= i.
@@ -689,7 +684,7 @@
                           (meta0 (fxor 8 (fxshl cl-mask 8)))
                           (st-base (with-aux st1w saved-aux)))
                      (match (read-sym-lens-cur (i32-vec-make alpha 0) st-base (br-safe-slen st-base)
-                                               (hufftable-table cl-ht) alpha 0 32768 meta0 0 0
+                                               (hufftable-table cl-ht) 0 32768 meta0 0 0
                                                (brbits-pos st-base) (brbits-bb st-base) (brbits-bc st-base)
                                                (brbits-work st-base))
                        ((res/Err e) (res/Err e))
@@ -750,10 +745,10 @@
 
   ;; @opt-hot Decode context-map entries using RLE-zero encoding in registers (zero per-entry allocs, zero PWF kills).
   (def- cmap-decode-loop ((cmap !i32-vec) (st BrBits) (slen i64) (tb i32-vec) (rbits i64) (rle-max i64)
-                          (num-trees i64) (i i64) (n i64) (base-aux i64) (pos i64) (bb i64) (bc i64) (work i64))
+                          (num-trees i64) (i i64) (base-aux i64) (pos i64) (bb i64) (bc i64) (work i64))
     -> (res/Result (pair i32-vec BrBits) HuffErr)
-    (if (fx>= i n)
-      (cmap-finish (with-pos st pos bb bc work) base-aux n num-trees cmap)
+    (if (fx>= i (i32-vec-len cmap))
+      (cmap-finish (with-pos st pos bb bc work) base-aux (i32-vec-len cmap) num-trees cmap)
       (bind ((code i64) (p1 i64) (b1 i64) (k1 i64) (w1 i64))
             (huff-dec-regs (brbits-src st) slen tb rbits pos bb bc work)
         (cond
@@ -763,7 +758,7 @@
           ((fx= code 0)
            (if (fx< w1 1)
              (res/Err (HuffWork))
-             (cmap-decode-loop cmap st slen tb rbits rle-max num-trees (fx+ i 1) n base-aux p1 b1 k1 (fx- w1 1))))
+             (cmap-decode-loop cmap st slen tb rbits rle-max num-trees (fx+ i 1) base-aux p1 b1 k1 (fx- w1 1))))
           ((fx<= code rle-max)
            (bind ((ex i64) (p2 i64) (b2 i64) (k2 i64) (w2 i64))
                  (br-read-bits-regs (brbits-src st) slen p1 b1 k1 w1 code)
@@ -773,16 +768,16 @@
                (t
                 (let ((run (fx+ (fxshl 1 code) ex)))
                   (cond
-                    ((fx> (fx+ i run) n) (res/Err (HuffCorrupt "cmap-run-oob")))
+                    ((fx> (fx+ i run) (i32-vec-len cmap)) (res/Err (HuffCorrupt "cmap-run-oob")))
                     ((fx> run w2) (res/Err (HuffWork)))
-                    (t (cmap-decode-loop cmap st slen tb rbits rle-max num-trees (fx+ i run) n base-aux
+                    (t (cmap-decode-loop cmap st slen tb rbits rle-max num-trees (fx+ i run) base-aux
                                          p2 b2 k2 (fx- w2 run)))))))))
           (t
            (let ((val (fx- code rle-max)))
              (cond
                ((fx>= val num-trees) (res/Err (HuffCorrupt "cmap-tree-oob")))
                ((fx< w1 1) (res/Err (HuffWork)))
-               (t (cmap-decode-loop (i32-vec-set cmap i val) st slen tb rbits rle-max num-trees (fx+ i 1) n base-aux
+               (t (cmap-decode-loop (i32-vec-set cmap i val) st slen tb rbits rle-max num-trees (fx+ i 1) base-aux
                                     p1 b1 k1 (fx- w1 1))))))))))
 
   ;; Decode an RFC 7932 section 7.3 context map of map-size entries over 1..num-trees (<= 256) prefix codes.
@@ -811,7 +806,7 @@
                        (let ((ht (car p2)) (st2 (cdr p2)))
                          ;; The decode loop releases the temporary prefix table (keeping map-size in aux) before IMTF.
                          (cmap-decode-loop (i32-vec-make map-size 0) st2 (br-safe-slen st2) (hufftable-table ht)
-                                           (hufftable-root-bits ht) rle-max num-trees 0 map-size base-aux
+                                           (hufftable-root-bits ht) rle-max num-trees 0 base-aux
                                            (brbits-pos st2) (brbits-bb st2) (brbits-bc st2) (brbits-work st2))))))))))))))))
 
   ;; RFC 7932 section 6 block-count base table (symbols 0..25).
@@ -922,11 +917,11 @@
              c2
              (i64-vec-set c2 19 (fx+ (vec-ref (bcount-base) sym) ex))))))))
 
-  ;; Copy k i32 entries from src[0..k) into dst[off..off+k).
-  (def- copy-i32-slice ((src i32-vec) (dst !i32-vec) (i i64) (k i64) (off i64)) -> !i32-vec
-    (if (fx>= i k)
+  ;; Copy src[i..) into dst[off + i..).
+  (def- copy-i32-slice ((src i32-vec) (dst !i32-vec) (i i64) (off i64)) -> !i32-vec
+    (if (fx>= i (i32-vec-len src))
       dst
-      (copy-i32-slice src (i32-vec-set dst (fx+ off i) (i32-vec-ref src i)) (fx+ i 1) k off)))
+      (copy-i32-slice src (i32-vec-set dst (fx+ off i) (i32-vec-ref src i)) (fx+ i 1) off)))
 
   ;; Join finished tree tables, newest first, into flat by filling backwards from off. Stops at offset 0, so ts may go on
   ;; with the tables of another alphabet.
@@ -934,7 +929,7 @@
     (if (or (null ts) (fx<= off 0))
       flat
       (let* ((tb (car ts)) (sz (i32-vec-len tb)) (o1 (fx- off sz)))
-        (join-tables (cdr ts) o1 (copy-i32-slice tb flat 0 sz o1)))))
+        (join-tables (cdr ts) o1 (copy-i32-slice tb flat 0 o1)))))
 
   ;; Read trees i..count-1 in front of the tables ts, whose sizes add up to off. info receives one (base << 10) | rmask
   ;; descriptor per tree, where base is the tree's place once br-join-trees has joined all tables in stream order. Every
@@ -985,18 +980,18 @@
     -> (res/Result (pair (pair i32-vec i32-vec) BrBits) HuffErr)
     (br-read-prefix-trees-flat-rb st count alpha 8))
 
-  ;; Rewrite context-map indices cmap[i..n) to packed (base << 10) | rmask descriptors from info in dst[off..). info holds
-  ;; exactly one descriptor per tree, so ilen is the tree count and any index outside 0..ilen-1 maps to descriptor 0.
-  (def- pack-cmap-loop ((cmap i32-vec) (info i32-vec) (ilen i64) (i i64) (n i64) (off i64) (dst !i32-vec)) -> !i32-vec
-    (if (fx>= i n)
+  ;; Rewrite context-map indices cmap[i..) to packed (base << 10) | rmask descriptors from info in dst[off..). info holds
+  ;; exactly one descriptor per tree, so any index outside its length maps to descriptor 0.
+  (def- pack-cmap-loop ((cmap i32-vec) (info i32-vec) (i i64) (off i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i (i32-vec-len cmap))
       dst
       (let* ((idx (i32-vec-ref cmap i))
-             (desc (if (and (fx>= idx 0) (fx< idx ilen)) (i32-vec-ref info idx) 0)))
-        (pack-cmap-loop cmap info ilen (fx+ i 1) n off (i32-vec-set dst (fx+ off i) desc)))))
+             (desc (if (and (fx>= idx 0) (fx< idx (i32-vec-len info))) (i32-vec-ref info idx) 0)))
+        (pack-cmap-loop cmap info (fx+ i 1) off (i32-vec-set dst (fx+ off i) desc)))))
 
   ;; Pack a context map with tree descriptors into dst[off..) so each lookup needs one i32-vec-ref.
   (def br-pack-cmap-into ((cmap i32-vec) (info i32-vec) (off i64) (dst !i32-vec)) -> !i32-vec
-    (pack-cmap-loop cmap info (i32-vec-len info) 0 (i32-vec-len cmap) off dst))
+    (pack-cmap-loop cmap info 0 off dst))
 
   ;; Pack a context map with flattened tree descriptors so each lookup needs one i32-vec-ref.
   (def br-pack-cmap ((cmap i32-vec) (info i32-vec) (multi bool)) -> i32-vec

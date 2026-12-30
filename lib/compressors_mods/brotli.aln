@@ -357,10 +357,10 @@
         (let (((c2 !i64-vec) (i64-vec-set c1 20 (fx- ins-rem batch))))
           (br-pack-exit! out c2 pos bb bc 1 0)))))
 
-  ;; Compact 7-param zero-root-BCE 6-lit/iter u64-store single-tree literal burst loop (`rmask == 255`, `len(flat) >= 256`, BMI2 `shrx`!).
-  (def- emit-lit-single-fast! ((out !u8-vec) (src str) (flat &i32-vec) (lim-bit i64)
-                               (bitpos i64) (olen i64) (n i64)) -> !u8-vec
-    (if (or (fx< n 6) (fx> bitpos lim-bit) (fx< (i32-vec-len flat) 256))
+  ;; Compact 6-param zero-root-BCE 6-lit/iter u64-store single-tree literal burst loop (`rmask == 255`, `len(flat) >= 256`, BMI2 `shrx`!).
+  (def- emit-lit-single-fast! ((out !u8-vec) (src str) (flat &i32-vec) (bitpos i64) (olen i64) (n i64)) -> !u8-vec
+    (let ((lim-bit (fxshl (fx- (len src) 8) 3)))
+    (if (or (fx< n 6) (fx> bitpos lim-bit) (fx< (i32-vec-len flat) 256) (fx< olen 0) (fx> olen (fx- (u8-vec-len out) 8)))
       (let* ((u (u8-vec-len out))
              ((o0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 out (fx- u 208) bitpos) (fx- u 204) olen)))
         (u8-vec-set-u32 o0 (fx- u 200) n))
@@ -371,14 +371,14 @@
              (bp1 (fx+ bitpos (fx+ b0 (fx+ b1 b2))))
              (lo24 (fxor (fxshr p0 5) (fxor (fxshl (fxshr p1 5) 8) (fxshl (fxshr p2 5) 16)))))
         (if (fx> bp1 lim-bit)
-          (emit-lit-single-fast! (u8-vec-set-u32 out olen lo24) src flat lim-bit bp1 (fx+ olen 3) (fx- n 3))
+          (emit-lit-single-fast! (u8-vec-set-u32 out olen lo24) src flat bp1 (fx+ olen 3) (fx- n 3))
           (let* ((v0 (u64-shr (bytes-u64-at src (fxshr bp1 3)) (u64-and (u64-or bp1 0) 7)))
                  (p3 (br-huff-u64 flat v0)) (b3 (fxand p3 31)) (v1 (u64-shr v0 (u64-or b3 0)))
                  (p4 (br-huff-u64 flat v1)) (b4 (fxand p4 31)) (v2 (u64-shr v1 (u64-or b4 0)))
                  (p5 (br-huff-u64 flat v2)) (b5 (fxand p5 31))
                  (hi24 (fxor (fxshr p3 5) (fxor (fxshl (fxshr p4 5) 8) (fxshl (fxshr p5 5) 16)))))
             (emit-lit-single-fast! (u8-vec-set-u64 out olen (u64-or (u64-or lo24 0) (u64-shl (u64-or hi24 0) 24)))
-                                   src flat lim-bit (fx+ bp1 (fx+ b3 (fx+ b4 b5))) (fx+ olen 6) (fx- n 6)))))))
+                                   src flat (fx+ bp1 (fx+ b3 (fx+ b4 b5))) (fx+ olen 6) (fx- n 6))))))))
 
   ;; The low bits of the u64 x under mask m, as an unboxed fixnum.
   (defmacro br-fx (x m) `(let ((bf# (u64-and ,x ,m))) (if (fixnump bf#) bf# 0)))
@@ -512,7 +512,7 @@
                    (if (and (fx>= batch 8) (fx= rmask 255) (fx>= bitpos 0) (fx<= bitpos lim-bit)
                             (fx< lim-bit 536870912) (fx<= (fx+ olen batch) (fx- (u8-vec-len o0) 216)))
                      (let* (((o1 !u8-vec) (emit-lit-single-fast! o0 (metacfg-src cfg) (metacfg-tab-l cfg)
-                                                                 lim-bit bitpos olen batch))
+                                                                 bitpos olen batch))
                             (u1 (u8-vec-len o1))
                             (bp1 (u8-vec-u32-at o1 (fx- u1 208))) (ol1 (u8-vec-u32-at o1 (fx- u1 204)))
                             (n1 (u8-vec-u32-at o1 (fx- u1 200)))
@@ -706,7 +706,7 @@
 
   ;; Continues the leaf with new loop state.
   (defmacro br-next (o bp ol pw n0 n1 n23 qc ins cl cx)
-    `(fast-meta-leaf! ,o src ftab dict fcfg cw lmode imd plim ocap end ,bp ,ol ,pw ,n0 ,n1 ,n23 ,qc ,ins ,cl ,cx))
+    `(fast-meta-leaf! ,o src ftab dict fcfg cw lmode imd end ,bp ,ol ,pw ,n0 ,n1 ,n23 ,qc ,ins ,cl ,cx))
 
   ;; Resumes with the next command after a copy whose result is o. Its last two bytes come from their source, which the
   ;; processor has at hand sooner than the copy.
@@ -757,11 +757,12 @@
   ;; ins counts the literals that come next, below 0 when they use contexts. cl is what follows them: a copy length, plus
   ;; 2^30 when it reuses the last distance, or 0 for the next command. cx is the context state of the next literal, or the last two
   ;; output bytes before a command. pw is work + olen | commands left << 34, and qc literals left | distances left << 25. r0, r1 and r23 are the last four distances. A
-  ;; command is charged for a distance with extra bits, and the rarer copies without one get the difference back.
+  ;; command is charged for a distance with extra bits, and the rarer copies without one get the difference back. Limits
+  ;; come from src and out so loads and copies prove in bounds; imd carries distance context 3, fcfg its map base above bit 3.
   (def- fast-meta-leaf! ((out !u8-vec) (src str) (ftab &i32-vec) (dict str) (fcfg i64) (cw i64) (lmode i64) (imd i64)
-                         (plim i64) (ocap i64) (end i64) (bitpos i64) (olen i64) (pw i64)
+                         (end i64) (bitpos i64) (olen i64) (pw i64)
                          (r0 i64) (r1 i64) (r23 i64) (qc i64) (ins i64) (cl i64) (cx i64)) -> !u8-vec
-    (let ((p (fxand (fxshr bitpos 3) 268435455)))
+    (let ((p (fxand (fxshr bitpos 3) 268435455)) (plim (fx- (len src) 8)) (ocap (fx- (u8-vec-len out) 240)))
      (cond
        ((or (fx> p plim) (fx< olen 0) (fx> olen ocap))
         (let ((n (br-abs ins)))
@@ -804,8 +805,8 @@
              (bind ((cpy i64) (bp4 i64) (dist i64) (pw3 i64) (qc1 i64) (n1 i64) (n23 i64))
                    (if (fx>= kl 1073741824)
                      (values (fxand kl 1073741823) bc r0 (fx+ wk 2) (fx+ ql 33554432) r1 r23)
-                     (let* ((e (if (fx= (fxand fcfg 4) 0) (br-entry-at ftab (fxshr imd 42) (fxand (fxshr imd 32) 1023) wd)
-                                 (br-entry-of ftab (fx+ (fxshr imd 32) dx) wd)))
+                     (let* ((e (if (or (fx< fcfg 4) (fx= dx 3)) (br-entry-at ftab (fxshr imd 42) (fxand (fxshr imd 32) 1023) wd)
+                                 (br-entry-of ftab (fx+ (fxshr fcfg 3) dx) wd)))
                             (n (u64-and e 31)))
                        (if (u64= (u64-and e 786432) 0)
                          (let* ((nb (u64-and (u64-shr e 5) 31)))
@@ -876,11 +877,10 @@
                                (fx- -1 (fxor (fxshl (fx+ (metacfg-off-lf cfg) (fxshl tl 6)) 2) (i32-vec-ref (metacfg-cmodes cfg) tl)))))))
                   (imeta (i32-vec-ref (metacfg-info-i cfg) (i64-vec-ref cur 9)))
                   (multi-d (metacfg-multi-d cfg))
-                  (d-hi (if multi-d
-                          (fx+ (metacfg-off-cd cfg) (fxshl (i64-vec-ref cur 12) 2))
-                          (metacfg-d0-meta cfg)))
+                  (dbase (fx+ (metacfg-off-cd cfg) (fxshl (i64-vec-ref cur 12) 2)))
+                  (d-hi (if multi-d (i32-vec-ref ftab (fx+ dbase 3)) (metacfg-d0-meta cfg)))
                   (imd (fxor imeta (fxshl d-hi 32)))
-                  (fcfg (fxor (metacfg-npostfix cfg) (if multi-d 4 0)))
+                  (fcfg (fxor (metacfg-npostfix cfg) (if multi-d (fxor 4 (fxshl dbase 3)) 0)))
                   (cw (fxor cap-lim (fxshl win 27)))
                   (r01 (fxor (i64-vec-ref cur 15) (fxshl (i64-vec-ref cur 16) 25)))
                   (r23 (fxor (i64-vec-ref cur 17) (fxshl (i64-vec-ref cur 18) 25)))
@@ -1193,7 +1193,7 @@
               (fx> cap ocap))
         (fast-meta-exit! out src bitpos pw olen qc r01 r23 0 0 16)
         (let ((lv (cond ((fx>= olen 2) (u8-vec-u16-at out (fx- olen 2))) ((fx= olen 1) (fxshl (u8-vec-ref out 0) 8)) (t 0))))
-          (fast-meta-leaf! out src ftab dict fcfg cw lmode imd (fx- (len src) 8) ocap (fx+ olen rem)
+          (fast-meta-leaf! out src ftab dict fcfg cw lmode imd (fx+ olen rem)
                            bitpos olen (fx+ pw olen) (fxand r01 33554431) (fxshr r01 25) r23 qc 0 0 lv)))))
 
   ;; Write the true rem (end - olen) into slot 4 after a leaf exit in phase ph. A finished block goes straight to phase 4,
