@@ -2339,6 +2339,219 @@
       (w19-r2-boundary-and-mutants lim)
       (w19-r3-planted-fault-edges lim))))
 
+;; The canonical quiet NaN every stored NaN lane holds (ingest/decode canonicalize; runtime 0/0 is negative).
+(def- w20-cnan () -> f64 (g/bits->f64 9221120237041090560))
+
+;; W20: sealed-head join and multi-part concat parity
+
+;; Options cutting chunks purely by count (cs samples; no time partition cuts).
+(def- w20-opts ((cs i64)) -> db/TsdbOptions
+  (db/make-tsdboptions cs 1000000000000000000 (g/default-limits) 0))
+
+;; True when lanes i.. hold exactly ets with value lanes bit-equal to evs elementwise (raw NaN payloads included).
+(def- w20-lanes-eq ((ts i64-vec) (vs f64-vec) (ets (list int)) (evs (list f64)) (i i64)) -> bool
+  (or (null ets)
+      (and (= (i64-vec-ref ts i) (car ets))
+           (u64= (tb/raw-f64-bits (f64-vec-ref vs i)) (tb/raw-f64-bits (car evs)))
+           (w20-lanes-eq ts vs (cdr ets) (cdr evs) (fx+ i 1)))))
+
+;; True when sm holds exactly timestamps ts with value lanes bit-equal to vs elementwise.
+(def- w20-sm-eq ((sm g/Samples) (ts (list int)) (vs (list f64))) -> bool
+  (let ((n (q/samples-len sm)))
+    (and (fx= n (length ts)) (fx= n (length vs)) (w20-lanes-eq (g/samples-ts sm) (g/samples-vals sm) ts vs 0))))
+
+;; True when the range result holds one series of exactly ts/vs.
+(def- w20-range-is ((x (r/Result (list db/SeriesData) str)) (ts (list int)) (vs (list f64))) -> bool
+  (match x
+    ((r/Ok ds) (and (pairp ds) (null (cdr ds)) (w20-sm-eq (db/seriesdata-samples (car ds)) ts vs)))
+    (_ nil)))
+
+;; 8-byte little-endian value bytes for vs appended to sb.
+(def- w20-bits-of ((vs (list f64)) (sb !strbuf)) -> str
+  (if (null vs) (strbuf-to-str sb) (w20-bits-of (cdr vs) (strbuf-push-u64! sb (u64 (tb/raw-f64-bits (car vs)))))))
+
+;; Full, head-trimmed, head-only, gap-empty and flushed sealed-only ranges over 3 sealed chunks plus a 2-sample
+;; head agree lane-for-lane (edge values, -0.0, subnormal, infinities, NaN); single sliced parts, k = 0 gaps and
+;; mid-store first-chunk skips agree; NaN payloads round-trip bit-exact through one-chunk and multi-chunk joins.
+(def- w20-range-join-parity () -> bool
+  (let* ((o (w20-opts 4))
+         (ts (list 1000 2000 3000 4000 5000 6000 7000 8000 9000 10000))
+         (vs (list 1.0 -0.0 (f64/ 1.0 0.0) (f64/ -1.0 0.0) 1.0e-320 1.0e308 -1.0e308 0.0 (w20-cnan) 42.5))
+         (ps (list (cons "__name__" "s")))
+         (d0 (match (db/tsdb-ingest-series (db/tsdb-new-with o) ps (i64-vec-from-list ts) (f64-vec-from-list vs))
+               ((r/Ok x) x) (_ (db/tsdb-new-with o))))
+         (dH (match (db/tsdb-append d0 ps 11000 1.5) ((r/Ok a)
+                 (match (db/tsdb-append a ps 12000 -0.0) ((r/Ok b) b) (_ a))) (_ d0)))
+         (ms (sel "s"))
+         (dF (match (db/tsdb-flush dH) ((r/Ok x) x) (_ dH)))
+         (p1 9221120237041090561)
+         (p2 9221120237041090577)
+         (pv (list (g/bits->f64 p1) 1.0 (g/bits->f64 p2)))
+         (pbits (w20-bits-of pv (strbuf-new 24)))
+         (pts (i64-vec-from-list (list 100 200 300)))
+         (dP1 (match (db/tsdb-ingest-bits (db/tsdb-new-with o) ps pts pbits) ((r/Ok x) x) (_ (db/tsdb-new-with o))))
+         (dP1h (match (db/tsdb-append-bits dP1 ps 400 p1) ((r/Ok x) x) (_ dP1)))
+         (o2 (w20-opts 2))
+         (dP2 (match (db/tsdb-ingest-bits (db/tsdb-new-with o2) ps pts pbits) ((r/Ok x) x) (_ (db/tsdb-new-with o2))))
+         (dP2h (match (db/tsdb-append-bits dP2 ps 400 p1) ((r/Ok x) x) (_ dP2)))
+         (gts (list 1 100 1000 1100))
+         (gvs (list 1.0 2.0 3.0 4.0))
+         (dG0 (match (db/tsdb-ingest-series (db/tsdb-new-with o2) ps (i64-vec-from-list gts) (f64-vec-from-list gvs))
+                ((r/Ok x) x) (_ (db/tsdb-new-with o2))))
+         (dG (match (db/tsdb-append dG0 ps 2000 7.5) ((r/Ok x) x) (_ dG0)))
+         (gap-sm (only (db/tsdb-range dH ms 10500 10500)))
+         (gg-sm (only (db/tsdb-range dG ms 150 500))))
+    (and
+      (w20-range-is (db/tsdb-range dH ms 1000 12000)
+                    (list 1000 2000 3000 4000 5000 6000 7000 8000 9000 10000 11000 12000)
+                    (list 1.0 -0.0 (f64/ 1.0 0.0) (f64/ -1.0 0.0) 1.0e-320 1.0e308 -1.0e308 0.0 (w20-cnan) 42.5 1.5 -0.0))
+      (w20-range-is (db/tsdb-range dH ms 2500 10500)
+                    (list 3000 4000 5000 6000 7000 8000 9000 10000)
+                    (list (f64/ 1.0 0.0) (f64/ -1.0 0.0) 1.0e-320 1.0e308 -1.0e308 0.0 (w20-cnan) 42.5))
+      (w20-range-is (db/tsdb-range dH ms 11000 12000) (list 11000 12000) (list 1.5 -0.0))
+      (not (null gap-sm))
+      (fx= (q/samples-len gap-sm) 0)
+      (w20-range-is (db/tsdb-range dF ms 1000 12000)
+                    (list 1000 2000 3000 4000 5000 6000 7000 8000 9000 10000 11000 12000)
+                    (list 1.0 -0.0 (f64/ 1.0 0.0) (f64/ -1.0 0.0) 1.0e-320 1.0e308 -1.0e308 0.0 (w20-cnan) 42.5 1.5 -0.0))
+      (w20-range-is (db/tsdb-range dF ms 1500 3500) (list 2000 3000) (list -0.0 (f64/ 1.0 0.0)))
+      (w20-range-is (db/tsdb-range dP1h ms 100 400) (list 100 200 300 400)
+                    (list (g/bits->f64 p1) 1.0 (g/bits->f64 p2) (g/bits->f64 p1)))
+      (w20-range-is (db/tsdb-range dP2h ms 100 400) (list 100 200 300 400)
+                    (list (g/bits->f64 p1) 1.0 (g/bits->f64 p2) (g/bits->f64 p1)))
+      (not (null gg-sm))
+      (fx= (q/samples-len gg-sm) 0)
+      (w20-range-is (db/tsdb-range dG ms 150 2000) (list 1000 1100 2000) (list 3.0 4.0 7.5)))))
+
+;; Fills 0, 1000, ... and 0.0, 1.0, ... of length n for the >8M fallback check.
+(def- w21-fill-big ((ts !i64-vec) (vs !f64-vec) (j i64) (n i64)) -> (values i64-vec f64-vec)
+  (if (fx>= j n) (values ts vs)
+    (w21-fill-big (i64-vec-set ts j (fx* j 1000)) (f64-vec-set vs j (f64 j)) (fx+ j 1) n)))
+
+;; The >8M uniform-loop fallback: 8388609 sealed samples plus one head sample round-trip exactly through the
+;; multi-part join (count, ends, and interior lanes of both vectors).
+(def- w21-gt8m-loop () -> bool
+  (let* ((n 8388609)
+         (o (db/make-tsdboptions 512 1000000000000000000 (g/default-limits) 0))
+         (ps (list (cons "__name__" "big"))))
+    (bind ((ts i64-vec) (vs f64-vec)) (w21-fill-big (i64-vec-make n 0) (f64-vec-make n 0.0) 0 n)
+      (match (db/tsdb-ingest-series (db/tsdb-new-with o) ps ts vs)
+        ((r/Ok d0) (match (db/tsdb-append d0 ps 8388609000 (f64 8388609))
+                     ((r/Ok d) (let ((sm (only (db/tsdb-range d (sel "big") 0 8388609000))))
+                                 (and (not (null sm))
+                                      (fx= (q/samples-len sm) (fx+ n 1))
+                                      (= (i64-vec-ref (g/samples-ts sm) 0) 0)
+                                      (= (i64-vec-ref (g/samples-ts sm) 1) 1000)
+                                      (= (i64-vec-ref (g/samples-ts sm) 4194304) 4194304000)
+                                      (= (i64-vec-ref (g/samples-ts sm) n) 8388609000)
+                                      (f64= (f64-vec-ref (g/samples-vals sm) 1) 1.0)
+                                      (f64= (f64-vec-ref (g/samples-vals sm) 4194304) 4194304.0)
+                                      (f64= (f64-vec-ref (g/samples-vals sm) n) 8388609.0))))
+                     (_ nil)))
+        (_ nil)))))
+
+;; W21: attempt-only fast path with slow retry on BigInt bounds and out-of-window chunk starts
+
+;; BigInt chunk bounds (INT64_MIN and INT64_MAX stores), single and trailing chunk starts past 2^56, and
+;; sealed-outside ranges agree lane-for-lane through the retry-to-slow fallback, with and without an open head.
+(def- w21-slow-retry-paths () -> bool
+  (let* ((ps (list (cons "__name__" "s")))
+         (ms (sel "s"))
+         (o2 (w20-opts 2))
+         (m0 -9223372036854775808)
+         (bts (list m0 (+ m0 1000) (+ m0 2000) (+ m0 3000) (+ m0 4000) (+ m0 5000)))
+         (bvs (list 1.0 2.0 3.0 4.0 5.0 6.0))
+         (dB0 (match (db/tsdb-ingest-series (db/tsdb-new-with o2) ps (i64-vec-from-list bts) (f64-vec-from-list bvs))
+                ((r/Ok x) x) (_ (db/tsdb-new-with o2))))
+         (dB1 (match (db/tsdb-append dB0 ps (+ m0 6000) 7.0) ((r/Ok x) x) (_ dB0)))
+         (dB (match (db/tsdb-append dB1 ps (+ m0 7000) 8.0) ((r/Ok x) x) (_ dB1)))
+         (mx 9223372036854775807)
+         (dM0 (match (db/tsdb-ingest-series (db/tsdb-new-with o2) ps
+                        (i64-vec-from-list (list (- mx 3000) (- mx 2000))) (f64-vec-from-list (list 1.0 2.0)))
+                ((r/Ok x) x) (_ (db/tsdb-new-with o2))))
+         (dM1 (match (db/tsdb-append dM0 ps (- mx 1000) 3.0) ((r/Ok x) x) (_ dM0)))
+         (dM (match (db/tsdb-append dM1 ps mx 4.0) ((r/Ok x) x) (_ dM1)))
+         (big 144115188075855872)
+         (sts (list big (+ big 1000) (+ big 2000) (+ big 3000) (+ big 4000)
+                    (+ big 5000) (+ big 6000) (+ big 7000) (+ big 8000) (+ big 9000)))
+         (svs (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0))
+         (dS0 (match (db/tsdb-ingest-series (db/tsdb-new-with (w20-opts 16)) ps
+                        (i64-vec-from-list sts) (f64-vec-from-list svs))
+                ((r/Ok x) x) (_ (db/tsdb-new-with (w20-opts 16)))))
+         (dS1 (match (db/tsdb-append dS0 ps (+ big 10000) 11.0) ((r/Ok x) x) (_ dS0)))
+         (dS (match (db/tsdb-append dS1 ps (+ big 11000) 12.0) ((r/Ok x) x) (_ dS1)))
+         (dT0 (match (db/tsdb-ingest-series (db/tsdb-new-with (w20-opts 4)) ps
+                        (i64-vec-from-list sts) (f64-vec-from-list svs))
+                ((r/Ok x) x) (_ (db/tsdb-new-with (w20-opts 4)))))
+         (dT1 (match (db/tsdb-append dT0 ps (+ big 10000) 11.0) ((r/Ok x) x) (_ dT0)))
+         (dT (match (db/tsdb-append dT1 ps (+ big 11000) 12.0) ((r/Ok x) x) (_ dT1)))
+         (dN0 (match (db/tsdb-ingest-series (db/tsdb-new-with o2) ps
+                        (i64-vec-from-list (list 1 2 3 4)) (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
+                ((r/Ok x) x) (_ (db/tsdb-new-with o2))))
+         (gn-sm (only (db/tsdb-range dN0 ms 100 200))))
+    (and
+      (w20-range-is (db/tsdb-range dB ms m0 (+ m0 7000))
+                    (list m0 (+ m0 1000) (+ m0 2000) (+ m0 3000) (+ m0 4000) (+ m0 5000) (+ m0 6000) (+ m0 7000))
+                    (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0))
+      (w20-range-is (db/tsdb-range dB ms (+ m0 1500) (+ m0 6500))
+                    (list (+ m0 2000) (+ m0 3000) (+ m0 4000) (+ m0 5000) (+ m0 6000))
+                    (list 3.0 4.0 5.0 6.0 7.0))
+      (w20-range-is (db/tsdb-range dM ms (- mx 3000) mx)
+                    (list (- mx 3000) (- mx 2000) (- mx 1000) mx) (list 1.0 2.0 3.0 4.0))
+      (w20-range-is (db/tsdb-range dS ms big (+ big 11000))
+                    (list big (+ big 1000) (+ big 2000) (+ big 3000) (+ big 4000) (+ big 5000)
+                          (+ big 6000) (+ big 7000) (+ big 8000) (+ big 9000) (+ big 10000) (+ big 11000))
+                    (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0))
+      (w20-range-is (db/tsdb-range dT ms big (+ big 6500))
+                    (list big (+ big 1000) (+ big 2000) (+ big 3000) (+ big 4000) (+ big 5000) (+ big 6000))
+                    (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0))
+      (not (null gn-sm))
+      (fx= (q/samples-len gn-sm) 0)
+      (w21-gt8m-loop))))
+
+;; W22: big-t0 Gorilla tail through the shared zero-words helper
+
+;; True when bits holds exactly the raw value bits of vs in order.
+(def- w22-bits-eq ((bits str) (vs (list f64)) (i i64)) -> bool
+  (or (null vs)
+      (and (u64= (bytes-u64-at bits (fxshl i 3)) (tb/raw-f64-bits (car vs)))
+           (w22-bits-eq bits (cdr vs) (fx+ i 1)))))
+
+;; Chunks starting past the 2^58 fixnum-decode window (fixnum and BigInt t0) decode exactly on both the Samples
+;; and the raw-bits APIs, pinning the shared zero-words tail in tsdb_bits.
+(def- w22-big-t0-tail () -> bool
+  (let* ((lim (g/default-limits))
+         (vs (list 1.0 -0.0 (w20-cnan) 4.0 5.0))
+         (fvs (f64-vec-from-list vs))
+         (t3 300000000000000000)
+         (ts3 (i64-vec-from-list (list t3 (+ t3 1000) (+ t3 2000) (+ t3 3000) (+ t3 4000))))
+         (m0 -9223372036854775808)
+         (tsm (i64-vec-from-list (list m0 (+ m0 1000) (+ m0 2000) (+ m0 3000) (+ m0 4000)))))
+    (and (match (g/gorilla-encode ts3 fvs lim)
+           ((r/Ok c3)
+            (and (match (g/gorilla-decode c3 lim)
+                   ((r/Ok sm) (w20-sm-eq sm (list t3 (+ t3 1000) (+ t3 2000) (+ t3 3000) (+ t3 4000)) vs))
+                   (_ nil))
+                 (match (g/gorilla-decode-bits c3 lim)
+                   ((r/Ok bs) (and (fx= (len (g/bitsamples-bits bs)) 40)
+                                        (w22-bits-eq (g/bitsamples-bits bs) vs 0)
+                                        (= (i64-vec-ref (g/bitsamples-ts bs) 0) t3)
+                                        (= (i64-vec-ref (g/bitsamples-ts bs) 4) (+ t3 4000))))
+                   (_ nil))))
+           (_ nil))
+         (match (g/gorilla-encode tsm fvs lim)
+           ((r/Ok cm)
+            (and (match (g/gorilla-decode cm lim)
+                   ((r/Ok sm) (w20-sm-eq sm (list m0 (+ m0 1000) (+ m0 2000) (+ m0 3000) (+ m0 4000)) vs))
+                   (_ nil))
+                 (match (g/gorilla-decode-bits cm lim)
+                   ((r/Ok bs) (and (fx= (len (g/bitsamples-bits bs)) 40)
+                                        (w22-bits-eq (g/bitsamples-bits bs) vs 0)
+                                        (= (i64-vec-ref (g/bitsamples-ts bs) 0) m0)
+                                        (= (i64-vec-ref (g/bitsamples-ts bs) 4) (+ m0 4000))))
+                   (_ nil))))
+           (_ nil)))))
+
 ;; The checks by name.
 (def- checks () -> (list (pair str (fn () bool)))
   (list (cons "c1-step-cap" c1-step-cap) (cons "c1-eval-direct" c1-eval-direct) (cons "c2-big-chunk" c2-big-chunk)
@@ -2363,7 +2576,10 @@
         (cons "w16-tsdb-opt-parity" w16-tsdb-opt-parity)
         (cons "w17-no1-opt-parity" w17-no1-opt-parity)
         (cons "w18-packed-rollup-index-varint" w18-packed-rollup-index-varint)
-        (cons "w19-swar-int-varint-edges" w19-swar-int-varint-edges)))
+        (cons "w19-swar-int-varint-edges" w19-swar-int-varint-edges)
+        (cons "w20-range-join-parity" w20-range-join-parity)
+        (cons "w21-slow-retry-paths" w21-slow-retry-paths)
+        (cons "w22-big-t0-tail" w22-big-t0-tail)))
 
 ;; Runs every check (or only the one named only) and counts failures.
 (def- run-all ((cs (list (pair str (fn () bool)))) (only str) (fails i64) (ran i64)) -> (pair i64 i64) (!io !try)

@@ -2,7 +2,7 @@
 ;;; encode/decode kernels for tsdb_gorilla (which exports NaN-canonicalizing f64->bits/bits->f64 under the same names).
 ;;; Pure (--caps none --strict-types).
 (module store.tsdb_bits
-  (export raw-f64-bits raw-bits-f64 raw-hi-lo-f64
+  (export raw-f64-bits raw-bits-f64 raw-hi-lo-f64 zero-words
           gorilla-enc-raw-fx gorilla-enc-vec-fx gorilla-enc-raw-u8 gorilla-enc-vec-u8
           gorilla-dec-fast gorilla-dec-tail gorilla-dec-many gorilla-dec-many-tail
           gorilla-dec-one gorilla-dec-one-tail gorilla-dec-two-tail)
@@ -674,7 +674,7 @@
     (make-dr code (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
 
   ;; Appends k zero u64 words to sb.
-  (def- zero-words ((sb !strbuf) (k i64)) -> !strbuf
+  (def zero-words ((sb !strbuf) (k i64)) -> !strbuf
     (if (fx<= k 0) sb (zero-words (strbuf-push-u64! sb 0) (fx- k 1))))
 
   ;; Wraps x into signed int64 (within one wrap of 2^64).

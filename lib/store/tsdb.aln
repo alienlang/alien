@@ -459,29 +459,15 @@
       (let* ((pt (car ps)) (a (part-a pt)) (m (fx- (part-b pt) a)))
         (concat-ts (cdr ps) (fx+ o m) (copy-ts (g/samples-ts (part-sm pt)) a o 0 m out)))))
 
-  ;; Unit-step copy of fixnum v[a..a+m) into out[o..o+m) (compact cold fallback for series-range-slow).
+  ;; Zero-BCE unit-step inner copy of v[a..a+m) into out[o..o+m), exact for every int64 lane.
+  (def- copy-ts-loop ((v i64-vec) (a i64) (o i64) (k i64) (m i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= k m) out (copy-ts-loop v a o (fx+ k 1) m (i64-vec-set out (fx+ o k) (i64-vec-ref v (fx+ a k))))))
+
+  ;; Dominating 0-BCE preheader proving 0 <= k <= m, a+m <= len(v) and o+m <= len(out) for copy-ts-loop.
   (def- copy-ts ((v i64-vec) (a i64) (o i64) (k i64) (m i64) (out !i64-vec)) -> !i64-vec
-    (if (fx>= k m) out
-      (let ((x (i64-vec-ref v (fx+ a k))))
-        (copy-ts v a o (fx+ k 1) m (i64-vec-set out (fx+ o k) (if (fixnump x) x 0))))))
-
-  ;; True when every kept timestamp of parts is a fixnum (checking endpoints suffices since timestamps increase).
-  (def- parts-fix-p ((ps (list (pair g/Samples (pair i64 i64))))) -> bool
-    (cond
-      ((null ps) t)
-      ((let* ((pt (car ps)) (v (g/samples-ts (part-sm pt))))
-         (or (fx>= (part-a pt) (part-b pt)) (and (fixnump (i64-vec-ref v (part-a pt))) (fixnump (i64-vec-ref v (fx- (part-b pt) 1))))))
-       (parts-fix-p (cdr ps)))
-      (t nil)))
-
-  ;; Conses v[i..b) onto acc (newest last element first, BigInt fallback path).
-  (def- iv-rev ((v i64-vec) (i i64) (b i64) (acc (list int))) -> (list int)
-    (if (fx>= i b) acc (iv-rev v (fx+ i 1) b (cons (i64-vec-ref v i) acc))))
-
-  ;; Every kept timestamp of parts as one list (BigInt fallback path).
-  (def- parts-ts-list ((ps (list (pair g/Samples (pair i64 i64)))) (acc (list int))) -> (list int)
-    (if (null ps) (reverse acc)
-      (let ((pt (car ps))) (parts-ts-list (cdr ps) (iv-rev (g/samples-ts (part-sm pt)) (part-a pt) (part-b pt) acc)))))
+    (if (or (fx< k 0) (fx< m k) (fx< a 0) (fx< o 0) (fx> (fx+ a m) (i64-vec-len v)) (fx> (fx+ o m) (i64-vec-len out)))
+      out
+      (copy-ts-loop v a o k m out)))
 
   ;; Copies the kept values of parts into one vector from offset o (unit-step %zmm vectorizable copy!).
   (def- concat-vals ((ps (list (pair g/Samples (pair i64 i64)))) (o i64) (out !f64-vec)) -> f64-vec
@@ -489,9 +475,15 @@
       (let* ((pt (car ps)) (a (part-a pt)) (m (fx- (part-b pt) a)))
         (concat-vals (cdr ps) (fx+ o m) (copy-vals (g/samples-vals (part-sm pt)) a o 0 m out)))))
 
-  ;; Unit-step copy of v[a..a+m) into out[o..o+m) (auto-vectorizes to 8-wide %zmm vmovupd!).
+  ;; Zero-BCE unit-step inner copy of v[a..a+m) into out[o..o+m) (auto-vectorizes to 8-wide %zmm vmovupd!).
+  (def- copy-vals-loop ((v f64-vec) (a i64) (o i64) (k i64) (m i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k m) out (copy-vals-loop v a o (fx+ k 1) m (f64-vec-set out (fx+ o k) (f64-vec-ref v (fx+ a k))))))
+
+  ;; Dominating 0-BCE preheader proving 0 <= k <= m, a+m <= len(v) and o+m <= len(out) for copy-vals-loop.
   (def- copy-vals ((v f64-vec) (a i64) (o i64) (k i64) (m i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= k m) out (copy-vals v a o (fx+ k 1) m (f64-vec-set out (fx+ o k) (f64-vec-ref v (fx+ a k))))))
+    (if (or (fx< k 0) (fx< m k) (fx< a 0) (fx< o 0) (fx> (fx+ a m) (f64-vec-len v)) (fx> (fx+ o m) (f64-vec-len out)))
+      out
+      (copy-vals-loop v a o k m out)))
 
   ;; Appends raw 8-byte little-endian timestamps for parts into sb via AVX2 bytes-from-tvec.
   (def- concat-ts-bytes ((ps (list (pair g/Samples (pair i64 i64)))) (sb !strbuf)) -> str
@@ -501,7 +493,7 @@
           (if (fx> m 0) (strbuf-push-str! sb (bytes-from-tvec (g/samples-ts (part-sm pt)) a m)) sb)))))
 
   ;; One Samples from parts in order: single whole part zero-copy, single sliced part via iv-slice/fv-slice,
-  ;; multi-part timestamps via bulk AVX2 bytes-from-tvec + bytes-to-i64-vec up to 64 MiB (handles fixnum & BigInt).
+  ;; multi-part timestamps via bulk bytes up to 64 MiB else one 0-BCE pass, values via one 0-BCE pass.
   (def- concat-parts ((ps (list (pair g/Samples (pair i64 i64))))) -> g/Samples
     (cond
       ((null ps) (g/make-samples (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
@@ -512,12 +504,10 @@
            ((and (fx= a 0) (fx= b (q/samples-len sm))) sm)
            (t (g/make-samples (q/iv-slice (g/samples-ts sm) a b) (q/fv-slice (g/samples-vals sm) a b))))))
       (t (let ((n (parts-len ps 0)))
-           (g/make-samples
-             (cond
-               ((fx<= n 8388608) (bytes-to-i64-vec (concat-ts-bytes ps (strbuf-new (fxshl n 3))) 0 n))
-               ((parts-fix-p ps) (concat-ts ps 0 (i64-vec-make n 0)))
-               (t (i64-vec-from-list (parts-ts-list ps nil))))
-             (concat-vals ps 0 (f64-vec-make n 0.0)))))))
+           (g/make-samples (if (fx<= n 8388608)
+                             (bytes-to-i64-vec (concat-ts-bytes ps (strbuf-new (fxshl n 3))) 0 n)
+                             (concat-ts ps 0 (i64-vec-make n 0)))
+                           (concat-vals ps 0 (f64-vec-make n 0.0)))))))
 
   ;; Fixnum binary search for first chunk index in [lo-i, hi-i) whose chunk-end is >= lo (zero BigInt compares).
   (def- chunk-first-ge-fx ((cs (pvec Chunk)) (lo i64) (lo-i i64) (hi-i i64)) -> i64
@@ -554,12 +544,12 @@
       ((u64<= (u64+ (u64 (i64-vec-ref lts j)) 144115188075855872) (u64+ (u64 hi) 144115188075855872)) (fx+ j 1))
       (t (ub-tail-fx lts hi (fx- j 1) lim-j))))
 
-  ;; Decodes k >= 2 overlapping chunks where cs[i0..i0+k-1) are whole and cs[i0+k-1] is trimmed at hi (shared by all k).
+  ;; Decodes k >= 2 overlapping chunks (cs[i0..i0+k-1) whole, last trimmed at hi); attempt-only, slow-retry error on failure.
   (def- dec-trailing-tail ((s Series) (cs (pvec Chunk)) (i0 i64) (k i64) (nc i64) (lo i64) (hi i64)
                            (tot-pre i64) (last-data str) (last-cnt i64) (lim g/TsdbLimits)) -> (r/Result SeriesData str)
     (bind ((st1 i64) (lts i64-vec) (lvs f64-vec)) (tb/gorilla-dec-one last-data last-cnt)
       (if (not (fx= st1 1))
-        (series-range-slow s cs i0 nc lo hi lim)
+        (r/Err "tsdb: range slow retry")
         (let* ((ln (i64-vec-len lts))
                (bl (if (and (fx> ln 0) (fx= (fxshr (fx+ hi 144115188075855872) 58) 0)
                             (u64< (u64+ (u64-or (i64-vec-ref lts 0) 0) 144115188075855872) 288230376151711744)
@@ -576,10 +566,9 @@
                   (t (tb/gorilla-dec-many-tail (fill-chunk-vec cs i0 0 (fx- k 1) (vec-make (fx- k 1) "")) fn lts lvs bl)))
               (if (fx= st2 1)
                 (r/Ok (make-seriesdata (series-labels s) (g/make-samples tso vso)))
-                (series-range-slow s cs i0 nc lo hi lim))))))))
+                (r/Err "tsdb: range slow retry"))))))))
 
-  ;; Decodes sealed fixnum chunks cs[i0..i1) directly into one exact-size (tso, vso) via overlap-scan-fx
-  ;; and shared trailing-tail / 1-chunk / multi-chunk direct Gorilla decoders.
+  ;; Decodes sealed fixnum chunks cs[i0..i1) directly into one exact-size (tso, vso); attempt-only, slow-retry error on fallback.
   (def- series-range-fast ((s Series) (cs (pvec Chunk)) (c0 Chunk) (i0 i64) (nc i64) (lo i64) (hi i64)
                           (lim g/TsdbLimits)) -> (r/Result SeriesData str)
     (let* ((ms0 (g/tsdblimits-max-samples lim)) (vc (g/vec-cap)) (ms (if (fx< ms0 vc) ms0 vc))
@@ -587,7 +576,7 @@
       (bind ((ok bool) (i1 i64) (tot i64) (last-cnt i64) (whole bool))
           (overlap-scan-fx cs i0 nc lo hi ms mb 0 0 t)
         (if (not (and ok (fx> tot 0)))
-          (series-range-slow s cs i0 nc lo hi lim)
+          (r/Err "tsdb: range slow retry")
           (let* ((k (fx- i1 i0))
                  (c-first (if (fx= i0 0) c0 (pvec-ref cs i0)))
                  (st0 (chunk-start c-first))
@@ -599,7 +588,7 @@
                     (tb/gorilla-dec-one (chunk-data c-first) tot)
                     (tb/gorilla-dec-many-tail (fill-chunk-vec cs i0 0 k (vec-make k "")) tot (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0))
                 (cond
-                  ((not (fx= st 1)) (series-range-slow s cs i0 nc lo hi lim))
+                  ((not (fx= st 1)) (r/Err "tsdb: range slow retry"))
                   (whole (r/Ok (make-seriesdata (series-labels s) (g/make-samples tso vso))))
                   (t (let* ((a (if first-in 0 (q/lower-bound tso lo 0 tot)))
                             (b (q/upper-bound tso hi a tot)))
@@ -617,20 +606,34 @@
        (let ((hd (if (fx> (series-head-n s) 0) (cons (head-range s lo hi) parts) parts)))
          (r/Ok (make-seriesdata (series-labels s) (concat-parts (reverse hd))))))))
 
-  ;; The samples of series s within [lo, hi]: zero-copy exact-size multi-chunk direct decode when sealed fixnum chunks
-  ;; suffice, falling back seamlessly to per-chunk chunks-range + concat-parts for open heads or BigInt timestamps.
+  ;; Appends the trimmed open head of s to already-trimmed sealed samples d (skips the join when empty).
+  (def- sealed-head-join ((d SeriesData) (s Series) (lo int) (hi int)) -> SeriesData
+    (let* ((hp (head-range s lo hi)) (sm (seriesdata-samples d)))
+      (if (fx= (part-b hp) (part-a hp)) d
+        (make-seriesdata (series-labels s) (concat-parts (list (make-part sm 0 (q/samples-len sm)) hp))))))
+
+  ;; The samples of series s within [lo, hi]: direct multi-chunk decode of sealed fixnum chunks (exact-size,
+  ;; zero per-chunk copies) with the trimmed open head appended when present, else per-chunk slow fallback.
   (def- series-range ((s Series) (lo int) (hi int) (lim g/TsdbLimits)) -> (r/Result SeriesData str)
     (let* ((cs (series-chunks s))
            (nc (pvec-len cs)))
-      (if (and (fx= (series-head-n s) 0) (fx> nc 0) (fixnump lo) (fixnump hi) (g/limits-raw-ok? lim))
-        (let* ((lf (fx+ lo 0)) (hf (fx+ hi 0))
-               (c0 (pvec-ref cs 0)) (e0 (chunk-end c0))
+      (if (and (fx> nc 0) (fixnump lo) (fixnump hi) (g/limits-raw-ok? lim))
+        (let* ((lf (fx+ lo 0))
+               (hf (fx+ hi 0))
+               (c0 (pvec-ref cs 0))
+               (e0 (chunk-end c0))
                (i0 (if (fixnump e0)
                      (if (fx>= (fx+ e0 0) lf) 0 (chunk-first-ge-fx cs lf 1 nc))
                      (chunk-first-ge-fx cs lf 0 nc))))
-          (if (fx< i0 nc)
-            (series-range-fast s cs c0 i0 nc lf hf lim)
-            (r/Ok (make-seriesdata (series-labels s) (g/make-samples (i64-vec-make 0 0) (f64-vec-make 0 0.0))))))
+          (cond
+            ((fx< i0 nc)
+             (match (series-range-fast s cs c0 i0 nc lf hf lim)
+               ((r/Err _) (series-range-slow s cs i0 nc lo hi lim))
+               ((r/Ok d) (if (fx= (series-head-n s) 0) (r/Ok d) (r/Ok (sealed-head-join d s lo hi))))))
+            ((fx= (series-head-n s) 0)
+             (r/Ok (make-seriesdata (series-labels s) (g/make-samples (i64-vec-make 0 0) (f64-vec-make 0 0.0)))))
+            (t
+             (r/Ok (make-seriesdata (series-labels s) (concat-parts (list (head-range s lo hi))))))))
         (let ((i0 (if (fixnump lo) (chunk-first-ge-fx cs (fx+ lo 0) 0 nc) (chunk-first-ge cs lo 0 nc))))
           (series-range-slow s cs i0 nc lo hi lim)))))
 

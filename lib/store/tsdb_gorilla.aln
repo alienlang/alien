@@ -391,10 +391,6 @@
           ((fx> (fx* (fx- n 1) 2) (fx* (fx- sz 24) 8)) (r/Err "tsdb: truncated chunk"))
           (t (r/Ok n))))))
 
-  ;; Appends k zero words to sb.
-  (def- zero-words ((sb !strbuf) (k i64)) -> !strbuf
-    (if (fx<= k 0) sb (zero-words (strbuf-push-u64! sb 0) (fx- k 1))))
-
   ;; Decodes a Gorilla chunk into exact timestamps and bit-exact f64 values (NaN payloads included).
   (def gorilla-decode ((chunk str) (lim TsdbLimits)) -> (r/Result Samples str)
     (match (dec-check chunk lim)
@@ -437,7 +433,7 @@
                    ((fx= st -2) (r/Err "tsdb: truncated chunk"))
                    ((fx= st -3) (r/Err "tsdb: trailing chunk data"))
                    (t (let* ((sz (len chunk))
-                             (dc (make-dc (strbuf-to-str (zero-words (strbuf-push-slice! (strbuf-new (fx+ (fx- sz 24) 64)) chunk 24 sz) 8))
+                             (dc (make-dc (strbuf-to-str (tb/zero-words (strbuf-push-slice! (strbuf-new (fx+ (fx- sz 24) 64)) chunk 24 sz) 8))
                                           (fx* (fx- sz 24) 8) n))
                              (lo (bytes-u32-at chunk 16)) (hi (bytes-u32-at chunk 20))
                              ((out !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-new (fx* n 8)) lo) hi)))
