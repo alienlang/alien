@@ -248,22 +248,19 @@
   ;; @opt-hot
   (def- dx-tc-kstep ((dt sym) (ksub i64)) -> (list str)
     (let ((mty (tc-mma-ty dt)) (kadd (if (fx= ksub 0) 0 2048)))
-      (pk/cat-lines
-        (list
-          (if (fx= ksub 0)
-            (list (ins "add.u32 %r19, %r94, %r12")
-                  (ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r30, %r31, %r32, %r33}, [%r19]"))
-            (list (ins "xor.b32 %r19, %r12, 32") (ins "add.u32 %r19, %r94, %r19")
-                  (ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r30, %r31, %r32, %r33}, [%r19]")))
-          (pk/for-n 2
-            (lambda ((p i64))
-              (let* ((j0 (fx* p 2)) (j1 (fx+ j0 1)) (c0 (fx* j0 4)) (c1 (fx* j1 4)))
-                (append
-                  (if (fx= p 0)
-                    (list (ins "mov.u32 %r20, %r13"))
-                    (list (ins "xor.b32 %r20, %r13, 32")))
-                  (if (fx> kadd 0) (list (ins (cat "add.u32 %r20, %r20, " (str kadd)))) nil)
-                  (list (cat "  add.u32 %r20, %r94, %r20;\n  ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r34, %r35, %r36, %r37}, [%r20];\n  mma.sync.aligned.m16n8k16.row.col.f32." mty "." mty ".f32 {" (pk/rg "f" c0) ", " (pk/rg "f" (fx+ c0 1)) ", " (pk/rg "f" (fx+ c0 2)) ", " (pk/rg "f" (fx+ c0 3)) "}, {%r30, %r31, %r32, %r33}, {%r34, %r35}, {" (pk/rg "f" c0) ", " (pk/rg "f" (fx+ c0 1)) ", " (pk/rg "f" (fx+ c0 2)) ", " (pk/rg "f" (fx+ c0 3)) "};\n  mma.sync.aligned.m16n8k16.row.col.f32." mty "." mty ".f32 {" (pk/rg "f" c1) ", " (pk/rg "f" (fx+ c1 1)) ", " (pk/rg "f" (fx+ c1 2)) ", " (pk/rg "f" (fx+ c1 3)) "}, {%r30, %r31, %r32, %r33}, {%r36, %r37}, {" (pk/rg "f" c1) ", " (pk/rg "f" (fx+ c1 1)) ", " (pk/rg "f" (fx+ c1 2)) ", " (pk/rg "f" (fx+ c1 3)) "};"))))))))))
+      (pk/for-n 3
+        (lambda ((step i64))
+          (if (fx= step 0)
+            (if (fx= ksub 0)
+              (list (ins "add.u32 %r19, %r94, %r12")
+                    (ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r30, %r31, %r32, %r33}, [%r19]"))
+              (list (ins "xor.b32 %r19, %r12, 32") (ins "add.u32 %r19, %r94, %r19")
+                    (ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r30, %r31, %r32, %r33}, [%r19]")))
+            (let* ((p (fx- step 1)) (j0 (fx* p 2)) (j1 (fx+ j0 1)) (c0 (fx* j0 4)) (c1 (fx* j1 4)))
+              (append
+                (if (fx= p 0) (list (ins "mov.u32 %r20, %r13")) (list (ins "xor.b32 %r20, %r13, 32")))
+                (if (fx> kadd 0) (list (ins (cat "add.u32 %r20, %r20, " (str kadd)))) nil)
+                (list (cat "  add.u32 %r20, %r94, %r20;\n  ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r34, %r35, %r36, %r37}, [%r20];\n  mma.sync.aligned.m16n8k16.row.col.f32." mty "." mty ".f32 {" (pk/rg "f" c0) ", " (pk/rg "f" (fx+ c0 1)) ", " (pk/rg "f" (fx+ c0 2)) ", " (pk/rg "f" (fx+ c0 3)) "}, {%r30, %r31, %r32, %r33}, {%r34, %r35}, {" (pk/rg "f" c0) ", " (pk/rg "f" (fx+ c0 1)) ", " (pk/rg "f" (fx+ c0 2)) ", " (pk/rg "f" (fx+ c0 3)) "};\n  mma.sync.aligned.m16n8k16.row.col.f32." mty "." mty ".f32 {" (pk/rg "f" c1) ", " (pk/rg "f" (fx+ c1 1)) ", " (pk/rg "f" (fx+ c1 2)) ", " (pk/rg "f" (fx+ c1 3)) "}, {%r30, %r31, %r32, %r33}, {%r36, %r37}, {" (pk/rg "f" c1) ", " (pk/rg "f" (fx+ c1 1)) ", " (pk/rg "f" (fx+ c1 2)) ", " (pk/rg "f" (fx+ c1 3)) "};")))))))))
 
   ;; Emits precomputed SMEM offsets (%r10, %r11, %r12, %r13) for 16-bit TC mmoe_dxgate_add_dx.
   (def- dx-tc-offsets () -> (list str)
