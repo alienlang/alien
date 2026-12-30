@@ -1,6 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Build the runtime XCFrameworks ext/touch/Package.swift links: one per configuration,
-;;; because a debug app needs the dev runtime and a release app must not carry it. Each
+;;; because a debug app needs the dev runtime and a release app must not carry it. SwiftPM
+;;; conditions build settings on the configuration but not target dependencies, so the
+;;; manifest gives each framework its own product rather than choosing between them. Each
 ;;; framework holds device and simulator slices of build_runtime.aln's object alone; the
 ;;; leaves stay in AlienTouchCoreLeafS, whose archive a release app already prunes.
 ;;; Prints [SKIP] and exits 0 when run off macOS or when Xcode tools are absent.

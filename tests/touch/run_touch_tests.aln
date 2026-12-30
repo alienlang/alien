@@ -2038,13 +2038,101 @@
 (def- ambp-stream-alien () -> (list str)
   (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/unit/test_ambp_stream.aln"))
 
-;; Whether an object's symbol table names a libc memory function, bare or with Mach-O's underscore.
-;; Symbol names sit between NUL bytes in both formats, so am_memcpy doesn't count.
+;; A little-endian integer of n bytes at off, and whether a range fits the object.
+(def- obj-rd ((bs str) (off i64) (n i64)) -> i64
+  (if (= n 0) 0 (fxor (byte bs off) (fxshl (obj-rd bs (+ off 1) (- n 1)) 8))))
+(def- obj-span? ((bs str) (off i64) (n i64)) -> bool
+  (and (>= off 0) (>= n 0) (<= off (len bs)) (<= n (- (len bs) off))))
+
+;; The NUL-terminated name at off, bounded by the string table that contains it.
+(def- obj-name-end ((bs str) (p i64) (lim i64)) -> i64
+  (if (or (>= p lim) (= (byte bs p) 0)) p (obj-name-end bs (+ p 1) lim)))
+(def- obj-name ((bs str) (stro i64) (strl i64) (at i64)) -> str
+  (if (>= at strl) "" (sub bs (+ stro at) (obj-name-end bs (+ stro at) (+ stro strl)))))
+
+;; Whether a symbol name is a libc memory function, with Mach-O's underscore when pfx says so.
+(def- libc-mem-name? ((nm str) (pfx str)) -> bool
+  (or (equal nm (cat pfx "memcpy")) (equal nm (cat pfx "memset"))
+      (equal nm (cat pfx "memcmp")) (equal nm (cat pfx "memmove"))))
+
+;; Walk symbol entries of es bytes, whose first word is the name's offset into the string
+;; table in both formats. Answer 1 for a libc memory function and 0 for none.
+(def- obj-syms ((bs str) (so i64) (es i64) (n i64) (stro i64) (strl i64) (i i64) (pfx str)) -> i64
+  (cond ((>= i n) 0)
+        ((libc-mem-name? (obj-name bs stro strl (obj-rd bs (+ so (* i es)) 4)) pfx) 1)
+        (t (obj-syms bs so es n stro strl (+ i 1) pfx))))
+
+;; The ELF64 symbol table at section i or a later one: 1, 0, or -1 when the object doesn't parse.
+(def- obj-elf-shdrs ((bs str) (sho i64) (she i64) (shn i64) (i i64)) -> i64
+  (if (>= i shn) -1
+    (let ((h (+ sho (* i she))))
+      (if (not (= (obj-rd bs (+ h 4) 4) 2)) (obj-elf-shdrs bs sho she shn (+ i 1))
+        (let* ((so (obj-rd bs (+ h 24) 8)) (sz (obj-rd bs (+ h 32) 8)) (es (obj-rd bs (+ h 56) 8))
+               (link (obj-rd bs (+ h 40) 4)) (sh2 (+ sho (* link she))))
+          (if (not (and (< link shn) (>= es 24) (= (mod sz es) 0) (obj-span? bs so sz))) -1
+            (let ((stro (obj-rd bs (+ sh2 24) 8)) (strl (obj-rd bs (+ sh2 32) 8)))
+              (if (obj-span? bs stro strl) (obj-syms bs so es (/ sz es) stro strl 0 "") -1))))))))
+
+;; The Mach-O64 symbol table among the load commands from p, with the same answers.
+(def- obj-macho-cmds ((bs str) (p i64) (end i64) (k i64)) -> i64
+  (if (or (<= k 0) (> (+ p 8) end)) -1
+    (let ((c (obj-rd bs (+ p 4) 4)))
+      (cond ((or (< c 8) (> (+ p c) end)) -1)
+            ((not (= (obj-rd bs p 4) 2)) (obj-macho-cmds bs (+ p c) end (- k 1)))
+            ((< c 24) -1)
+            (t (let ((so (obj-rd bs (+ p 8) 4)) (n (obj-rd bs (+ p 12) 4))
+                     (stro (obj-rd bs (+ p 16) 4)) (strl (obj-rd bs (+ p 20) 4)))
+                 (if (and (obj-span? bs so (* n 16)) (obj-span? bs stro strl))
+                   (obj-syms bs so 16 n stro strl 0 "_") -1)))))))
+
+;; Whether an object's symbol table names a libc memory function. This reads each name
+;; where its symbol points, because the bytes alone can't answer it: a string table may
+;; merge a libc memcpy into the tail of am_memcpy, leaving no NUL in front of it, while
+;; am_memcpy on its own holds those same bytes. An object that doesn't parse counts as
+;; carrying one, so the gate below fails rather than passes on something it couldn't read.
 (def- obj-has-libc-mem? ((obj str)) -> bool
-  (let ((z (bytes-byte 0)))
-    (or (s/contains obj (cat z "memcpy" z)) (s/contains obj (cat z "_memcpy" z))
-        (s/contains obj (cat z "memcmp" z)) (s/contains obj (cat z "_memcmp" z))
-        (s/contains obj (cat z "memmove" z)) (s/contains obj (cat z "_memmove" z)))))
+  (not (= (cond
+            ((and (>= (len obj) 64) (= (obj-rd obj 0 4) 1179403647) (= (byte obj 4) 2) (= (byte obj 5) 1))
+             (let ((sho (obj-rd obj 40 8)) (she (obj-rd obj 58 2)) (shn (obj-rd obj 60 2)))
+               (if (and (>= she 64) (> shn 0) (obj-span? obj sho (* she shn))) (obj-elf-shdrs obj sho she shn 0) -1)))
+            ((and (>= (len obj) 32) (= (obj-rd obj 0 4) 4277009103))
+             (let ((cmds (obj-rd obj 20 4)))
+               (if (obj-span? obj 32 cmds) (obj-macho-cmds obj 32 (+ 32 cmds) (obj-rd obj 16 4)) -1)))
+            (t -1)) 0)))
+
+;; Bytes for a synthetic object: zeros, a splice at an offset, and an integer of n bytes.
+(def- obj-zeros ((n i64)) -> str (if (<= n 0) "" (cat (bytes-byte 0) (obj-zeros (- n 1)))))
+(def- obj-put ((bs str) (off i64) (t str)) -> str
+  (cat (sub bs 0 off) t (sub bs (+ off (len t)) (len bs))))
+(def- obj-putn ((bs str) (off i64) (v i64) (n i64)) -> str
+  (if (= n 0) bs (obj-putn (obj-put bs off (bytes-byte (fxand v 255))) (+ off 1) (fxshr v 8) (- n 1))))
+
+;; A bare ELF64 object whose one symbol names offset at of a table holding only the am_
+;; names, so an offset inside one of them is the suffix merging a byte scan can't see.
+(def- obj-elf-case ((at i64)) -> str
+  (let* ((z (bytes-byte 0)) (strs (cat z "am_memcpy" z "am_memset" z "am_memmove" z))
+         (bs (obj-put (obj-zeros (+ 304 (len strs))) 0 (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1))))
+         (bs (obj-putn (obj-putn (obj-putn bs 40 64 8) 58 64 2) 60 3 2))
+         (bs (obj-putn (obj-putn (obj-putn (obj-putn (obj-putn bs 132 2 4) 152 256 8) 160 48 8) 168 2 4) 184 24 8))
+         (bs (obj-putn (obj-putn (obj-putn bs 196 3 4) 216 304 8) 224 (len strs) 8)))
+    (obj-put (obj-putn bs 280 at 4) 304 strs)))
+
+;; The same object as Mach-O64, where the names carry their underscore.
+(def- obj-macho-case ((at i64)) -> str
+  (let* ((z (bytes-byte 0)) (strs (cat z "_am_memcpy" z "_am_memset" z))
+         (bs (obj-putn (obj-putn (obj-putn (obj-zeros (+ 72 (len strs))) 0 4277009103 4) 16 1 4) 20 24 4))
+         (bs (obj-putn (obj-putn (obj-putn (obj-putn (obj-putn (obj-putn bs 32 2 4) 36 24 4) 40 56 4) 44 1 4) 48 72 4)
+                       52 (len strs) 4)))
+    (obj-put (obj-putn bs 56 at 4) 72 strs)))
+
+;; The controls: a merged libc name counts in either format, the am_ name it hides in
+;; doesn't, and bytes no parser accepts don't pass either.
+(def- obj-libc-controls? () -> bool
+  (and (obj-has-libc-mem? (obj-elf-case 4)) (obj-has-libc-mem? (obj-elf-case 14))
+       (obj-has-libc-mem? (obj-elf-case 24)) (not (obj-has-libc-mem? (obj-elf-case 1)))
+       (not (obj-has-libc-mem? (obj-elf-case 11))) (obj-has-libc-mem? (obj-macho-case 4))
+       (obj-has-libc-mem? (obj-macho-case 15)) (not (obj-has-libc-mem? (obj-macho-case 1)))
+       (obj-has-libc-mem? "not an object")))
 
 ;; Verify -Os AOT-only C11 builds (default and mixed -O2/-Os link) under -Wmissing-prototypes.
 (def- aot-only-os-gate ((dir str) (cc str) (core-ios (list str))) -> i64 (!io !exec !fs !fs-ro)
@@ -2074,14 +2162,7 @@
          (c4 (run "Compile freestanding AOT-only runtime"
                   (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln" "build/alien"
                         "free-aot-release" (dbm-host-alien-target) fs-s)))
-         (z (bytes-byte 0))
-         (neg-ok (and (obj-has-libc-mem? (cat z "memcpy" z))
-                      (obj-has-libc-mem? (cat z "_memcpy" z))
-                      (obj-has-libc-mem? (cat z "_memcmp" z))
-                      (obj-has-libc-mem? (cat z "memmove" z))
-                      (obj-has-libc-mem? (cat z "_memmove" z))
-                      (not (obj-has-libc-mem? (cat z "am_memcpy" z)))
-                      (not (obj-has-libc-mem? (cat z "am_memmove" z)))))
+         (neg-ok (obj-libc-controls?))
          (r4
            (cond
              ((not neg-ok)
@@ -2091,7 +2172,7 @@
              ((= c4 0)
               (if (obj-has-libc-mem? (read-file fs-s))
                 (progn
-                  (print "[FAIL] freestanding runtime referenced libc memcpy/memcmp/memmove")
+                  (print "[FAIL] freestanding runtime referenced libc memcpy/memset/memcmp/memmove, or its object did not parse")
                   1)
                 0))
              (t c4))))

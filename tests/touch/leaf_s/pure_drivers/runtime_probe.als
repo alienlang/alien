@@ -600,6 +600,60 @@
       (set! k (+ k 1)))
     (return n)))
 
+;; The node of the tree with this kind, as an offset into the tree, or 0.
+(def- node-of-kind ((tree (slice u8)) (kind i64)) -> i64
+  (let ((n i64 (load-u32 tree 4)) (k i64 0) (p i64 64) (found i64 0))
+    (while (< k n)
+      (if (= (load-u8 tree (+ p (offsetof AmTNode kind))) kind) (set! found p))
+      (set! p (+ p (sizeof AmTNode)))
+      (set! k (+ k 1)))
+    (return found)))
+
+;; One viewport batch, so a fresh app lays its tree out. Return its length.
+(def am_probe_oom_viewport ((app (slice u8)) (b (slice u8 mut))) -> i64
+  (call-leaf batch-header b 0 (load-u32 app (offsetof AmApp committed_view_epoch))
+    (load-u32 app (offsetof AmApp committed_frame_seq)) 1)
+  (slice-sub e b 20 44)
+  (slice-memset! e 0 0 44)
+  (put-u8! e 0 1)
+  (put-u32! e 12 (call-leaf tick 0))
+  (put-u64! e 16 48)
+  (put-u32! e 24 6400)
+  (put-u32! e 28 3200)
+  (put-u32! e 40 (+ (load-u32 app (offsetof AmApp committed_measure_env_gen)) 1))
+  (return 64))
+
+;; One batch holding a 40,000-byte text change for the bound text field and then a small
+;; scroll of the unbound lazy list, which stays inside the rows already on screen.
+;; The widget frame arena cannot hold the text, so only the scroll could make the batch
+;; look like one the in-place path may commit. Return the length, or 0 without both nodes.
+(def am_probe_oom_batch ((app (slice u8)) (tree (slice u8)) (b (slice u8 mut))) -> i64
+  (let ((field i64 (call-leaf node-of-kind tree 6)) (list i64 (call-leaf node-of-kind tree 9))
+        (epoch i64 (load-u32 app (offsetof AmApp committed_view_epoch))))
+    (if (or (= field 0) (= list 0)) (return 0))
+    (call-leaf batch-header b 0 epoch (load-u32 app (offsetof AmApp committed_frame_seq)) 2)
+    (slice-sub e b 20 44)
+    (slice-memset! e 0 0 44)
+    (put-u8! e 0 4)
+    (put-u16! e 2 40000)
+    (put-u32! e 4 (load-u32 tree (+ field (offsetof AmTNode node_id))))
+    (put-u32! e 8 (call-leaf binding tree field 4))
+    (put-u32! e 12 (call-leaf tick 0))
+    (put-u32! e 24 2)
+    (put-u32! e 32 epoch)
+    (slice-sub text b 64 40000)
+    (slice-memset! text 0 97 40000)
+    (slice-sub s b 40064 44)
+    (slice-memset! s 0 0 44)
+    (put-u8! s 0 6)
+    (put-u32! s 4 (load-u32 tree (+ list (offsetof AmTNode node_id))))
+    (put-u32! s 12 (call-leaf tick 0))
+    (put-u64! s 16 (+ (load-u64 tree (+ list (offsetof AmTNode eff_scroll))) 16))
+    (put-u32! s 32 epoch)
+    (put-u32! s 36 (load-u32 tree (+ list (offsetof AmTNode scroll_gen))))
+    (put-u32! s 40 1)
+    (return 40108)))
+
 ;;; Symbols whose address the driver passes to C.
 
 (extern-object slab-widget "am_slab_widget" u8 :linker)

@@ -476,6 +476,12 @@
       (error (cat name " runtime trace mismatch\nOriginal C:\n" old "Current runtime:\n" now))
       (progn
         (print (cat "[PASS] " name " runtime ABI matched the original C across 24,576 deterministic cases and 6,000 turns"))
+        ;; A text change the widget frame arena refuses, with an in-place scroll behind it. The
+        ;; probe itself refuses any answer but AM_ERR_OOM with nothing emitted or committed.
+        (let ((oom (run-ok "oom text edit with a trailing in-place scroll" (list (cat dir "/probe") "oom"))))
+          (if (not (equal oom "oom scroll: boot 2 commit 0 batch 40108, rc -7, patch 0 text revs 0 scroll acks 0, epoch 0 seq 0 turn 0\n"))
+            (error (cat name " runtime swallowed an out-of-memory text edit\n" oom))
+            (print (cat "[PASS] " name " runtime returned AM_ERR_OOM for a 40,000-byte text edit with a trailing in-place scroll, committing nothing"))))
         (check-tagged dir name aot)
         (if isolated
           (let ((n (check-adapter-faults cc dir defs common leaves source (s/split-lines now) (adapter-faults))))

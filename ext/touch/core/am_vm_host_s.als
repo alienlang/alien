@@ -126,7 +126,7 @@
     (call-leaf put8 slot (offsetof AmCodeSlot loaded) 0)
     (call-leaf put8 slot (offsetof AmCodeSlot is_aot) 0)
     (call-leaf putw slot (offsetof AmCodeSlot aot) 0)
-    (call-leaf copy (call-leaf getw slot (offsetof AmCodeSlot bc)) buf n)
+    (call-leaf copy-at (call-leaf getw slot (offsetof AmCodeSlot bc)) (ptr-addr buf) n)
     (let ((rc i64 (call-leaf load-verify (+ v 112) v (call-leaf c8 app (- (offsetof AmApp profile) (offsetof AmApp code_active)))
                                (call-leaf getw slot (offsetof AmCodeSlot bc)) n
                                (call-leaf get32 app (offsetof AmApp host_policy_mask))

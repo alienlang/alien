@@ -4,7 +4,7 @@
 ;;; kept static visible to it. runtime_probe.als writes the inputs, and knows every offset.
 ;;; Then an app whose state is made of strings runs in a slab that this program allocates, with its last bytes in use. Its
 ;;; lines spell out what they saw.
-;;; Usage: runtime_probe [current | tagged]. Table counts that wrapped in the original C, and full tables, where it did not
+;;; Usage: runtime_probe [current | tagged | oom]. Table counts that wrapped in the original C, and full tables, where it did not
 ;;; stop, are only tried on the current runtime. tagged runs only that app, at an address with the top byte 0xb4.
 (import probe_host :only (alloc quit))
 
@@ -41,6 +41,8 @@
 (extern-c c-commits "am_probe_commits" () -> i64)
 (extern-c c-answer "am_probe_answer" ((app c-ptr) (n i64) (b c-ptr) (bn i64)) -> i64)
 (extern-c c-symbol "am_probe_symbol" ((k i64)) -> c-ptr)
+(extern-c c-oom-viewport "am_probe_oom_viewport" ((app c-ptr) (n i64) (b c-ptr) (bn i64)) -> i64)
+(extern-c c-oom-batch "am_probe_oom_batch" ((app c-ptr) (n i64) (tree c-ptr) (tn i64) (b c-ptr) (bn i64)) -> i64)
 
 ;; Public runtime functions. Tokens are 64-bit words, read and passed as signed numbers.
 (extern-c am-create "am_app_create_with_config_profile" ((profile u32) (caps u32) (config c-ptr)) -> c-ptr)
@@ -669,6 +671,57 @@
   (if (not (and (install 11 "ag_tbi_on_fault") (install 7 "ag_tbi_on_fault") (install 5 "ag_tbi_on_step"))) 5
     (run-strings packet patch measure tmp 180)))
 
+
+;;; One text field and one lazy list with no scroll handler, in the widget tier.
+;;; The update only counts, so a text change that the frame arena refuses is the
+;;; one thing that can make its batch fail.
+
+;; Count the event, with no effects.
+(def- oom-update ((ctx int) (state int) (event int) (out int)) -> i64 !ffi
+  (let ((m (fresh ctx))) (val! out 0 (rt-pair ctx (num (+ (/ state 8) 1)) 1 m)) (status m)))
+
+;; A bound field, then list 33 with 50 rows of height 128 and an overscan of 1.
+(def- oom-screen ((ctx int) (state int) (out int)) -> i64 !ffi
+  (let* ((m (fresh ctx)) (kids (+ m 320)) (rows (+ m 384)))
+    (let ((id (entry ctx m 16 (num 23)))) (val! kids 0 (element ctx m 6 3 id (entry ctx m 4 (num 8)) 1 320 1)))
+    (val! rows 0 (num 33)) (val! rows 1 (num 50)) (val! rows 2 (num 128)) (val! rows 3 (num 1)) (val! rows 4 (num 1))
+    (val! rows 5 0) (val! rows 6 0)
+    (let ((list (rt-vec ctx rows 7 m)))
+      (val! kids 1 (element ctx m 9 5 1 1 1 600 list)))
+    (val! out 0 (element ctx m 1 0 1 1 (rt-vec ctx kids 2 m) 0 1))
+    (status m)))
+
+;; The screen's table with that view and update in place of its own.
+(def- oom-table () -> int !ffi
+  (let ((vt (screen-table)))
+    (ffi-write-ptr vt 40 (ffi-callback oom-update ((ctx c-ptr) (state u64) (event u64) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 48 (ffi-callback oom-screen ((ctx c-ptr) (state u64) (out c-ptr)) -> i32))
+    vt))
+
+;; Lay the app out and commit it, then send a 40,000-byte text change with a small
+;; in-window scroll behind it. The text doesn't fit the 32 KiB widget frame arena,
+;; so the batch has to come back AM_ERR_OOM with no patch, and the committed epoch,
+;; frame and turn state have to stand where they were. The scroll on its own takes
+;; the in-place path, which is what used to hide the failure and commit half the batch.
+(def- run-oom ((reply int) (patch int) (measure int)) -> i64 (!ffi !io)
+  (let* ((app (am-create 2 3 (c-symbol 0))) (packet (alloc 40108))
+         (boot (if (or (= app 0) (not (fx= (am-register app (oom-table)) 0))) -1
+                 (car (finish-measures app reply patch measure
+                        (am-step app packet (c-oom-viewport app (app-size) packet 40108) patch measure) 0))))
+         (committed (if (fx= boot 2) (am-commit app (ffi-read-i64 patch 0)) -1))
+         (tree (if (= app 0) 0 (tree-of app (field app 1))))
+         (n (if (fx= committed 0) (c-oom-batch app (app-size) tree (ffi-read-u32 tree 28) packet 40108) 0))
+         (epoch (if (= app 0) 0 (am-view-epoch app))) (seq (if (= app 0) 0 (am-frame-seq app)))
+         (rc (if (fx> n 0) (am-step app packet n patch measure) -1)))
+    (print (cat "oom scroll: boot" (show boot) " commit" (show committed) " batch" (show n)
+                ", rc" (show rc) ", patch" (show (ffi-read-u32 patch 24))
+                " text revs" (show (ffi-read-u32 patch 40)) " scroll acks" (show (ffi-read-u32 patch 56))
+                ", epoch" (show (- (am-view-epoch app) epoch)) " seq" (show (- (am-frame-seq app) seq))
+                " turn" (show (field app 0))))
+    (if (and (fx= rc -7) (fx= (ffi-read-u32 patch 24) 0) (fx= (ffi-read-u32 patch 40) 0)
+             (fx= (ffi-read-u32 patch 56) 0) (fx= (field app 0) 0)
+             (= (am-view-epoch app) epoch) (= (am-frame-seq app) seq)) 0 6)))
+
 ;; The six families on one small app.
 (def- run-cases ((app int) (packet int) (reply int) (patch int) (measure int) (tmp int)) -> i64 (!ffi !io)
   (let ((index (alloc 64)) (node (alloc 144)) (event (alloc 64)) (text (alloc 5)))
@@ -697,6 +750,7 @@
         (measure (alloc 32)) (tmp (alloc 16)) (current (equal mode "current")))
     (cond
       ((equal mode "tagged") (run-tagged packet patch measure tmp))
+      ((equal mode "oom") (run-oom reply patch measure))
       ((or (= app 0) (not (admission app))) 2)
       ((and current (not (refused-tables app tmp 8))) 3)
       (t (progn

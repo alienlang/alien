@@ -25,12 +25,6 @@
 ;; Every target here is little-endian, and byte access needs no alignment check.
 (def- get8-b ((p (ptr u8) :borrowed) (off i64)) -> i64 (return (ptr-load-u8 p off)))
 ;; Load a u16, u32 or u64 field.
-(def- rd16-b ((p (ptr u8) :borrowed) (off i64)) -> i64
-  (return (bit-or (ptr-load-u8 p off) (shl (ptr-load-u8 p (+ off 1)) 8))))
-(def- rd32-b ((p (ptr u8) :borrowed) (off i64)) -> i64
-  (return (bit-or (call-leaf rd16-b p off) (shl (call-leaf rd16-b p (+ off 2)) 16))))
-(def- rd64-b ((p (ptr u8) :borrowed) (off i64)) -> i64
-  (return (bit-or (call-leaf rd32-b p off) (shl (call-leaf rd32-b p (+ off 4)) 32))))
 (def- get16-b ((p (ptr u8) :borrowed) (off i64)) -> i64
   (return (ptr-load-u16 (ptr-cast (ptr-cast (ptr-add p off) (ptr void)) (ptr u16)) 0)))
 (def- get32-b ((p (ptr u8) :borrowed) (off i64)) -> i64
@@ -48,7 +42,6 @@
 (def- at32 ((p (ptr u8 mut)) (off i64)) -> (ptr u32 mut)
   (return (ptr-cast (ptr-cast (ptr-add p off) c-ptr) (ptr u32 mut))))
 ;; Store bytes of a value, low end first.
-(def- put8-b ((p (ptr u8 mut) :borrowed) (off i64) (v i64)) -> void (ptr-put-u8! p off (bit-and v 255)) (return))
 (def- put16-b ((p (ptr u8 mut) :borrowed) (off i64) (v i64)) -> void
   (ptr-put-u16! (ptr-cast (ptr-cast (ptr-add p off) c-ptr) (ptr u16 mut)) 0 (bit-and v 65535))
   (return))
@@ -80,14 +73,33 @@
 (def- copy64 ((to i64) (o i64) (from i64) (f i64)) -> void (call-leaf put64 to o (call-leaf get64 from f)) (return))
 (def- copyw ((to i64) (o i64) (from i64) (f i64)) -> void (call-leaf putw to o (call-leaf getw from f)) (return))
 
-;; Clear n bytes.
-(def- clear ((a i64) (n i64)) -> void
-  (let ((i i64 0))
-    (while (< i n) (call-leaf put8 a i 0) (set! i (+ i 1))))
+;; Fill n bytes with the low byte of v, a word at a time. The views below take any
+;; address, so a span needs no alignment, and the last word overlaps the ones before
+;; it rather than leaving a byte tail. This is the runtime's memset: it links no libc
+;; symbol on any target, which the freestanding object isn't allowed to carry, and a
+;; turn clears its whole record and the forwarding tables through here.
+(def- fill-bytes ((a i64) (v i64) (n i64)) -> void
+  (if (>= n 8)
+    (let-mv ((d (ptr u64 mut)) (e (ptr u64 mut))) (call-leaf v64 a (- (+ a n) 8) 0 0)
+      (let ((i i64 0) (w i64 (shr n 3)) (word i64 (* (bit-and v 255) 0x0101010101010101)))
+        (while (<= (+ i 8) w)
+          (ptr-put-u64! d i word) (ptr-put-u64! d (+ i 1) word) (ptr-put-u64! d (+ i 2) word)
+          (ptr-put-u64! d (+ i 3) word) (ptr-put-u64! d (+ i 4) word) (ptr-put-u64! d (+ i 5) word)
+          (ptr-put-u64! d (+ i 6) word) (ptr-put-u64! d (+ i 7) word) (set! i (+ i 8)))
+        (while (< i w) (ptr-put-u64! d i word) (set! i (+ i 1)))
+        (ptr-put-u64! e 0 word)))
+    (let-mv ((d (ptr u8 mut)) (z (ptr u8 mut))) (call-leaf v8 a 0 0 0)
+      (let ((i i64 0))
+        (while (< i n) (ptr-put-u8! d i (bit-and v 255)) (set! i (+ i 1))))))
   (return))
+;; Clear n bytes.
+(def- clear ((a i64) (n i64)) -> void (call-leaf fill-bytes a 0 n) (return))
+;; Clear a stack record, whose address may not escape. Those records are whole words
+;; and aligned for them, as the word fields read back out of them already need.
 (def- clear-b ((p (ptr u8 mut) :borrowed) (n i64)) -> void
   (let ((i i64 0))
-    (while (< i n) (call-leaf put8-b p i 0) (set! i (+ i 1))))
+    (while (<= (+ i 8) n) (call-leaf put64-b p i 0) (set! i (+ i 8)))
+    (while (< i n) (ptr-put-u8! p i 0) (set! i (+ i 1))))
   (return))
 
 ;; A record at an address. The runtime's own helpers take addresses for every record but
@@ -115,17 +127,33 @@
 (def- put64 ((a i64) (off i64) (v i64)) -> void (if (= a 0) (call-leaf get8 a 0)) (let-mv ((q (ptr u64 mut)) (z (ptr u64 mut))) (call-leaf v64 (+ a off) 0 0 0) (ptr-put-u64! q 0 v)) (return))
 (def- putw ((a i64) (off i64) (v i64)) -> void (if (= (sizeof RtWord) 8) (call-leaf put64 a off v) (call-leaf put32 a off v)) (return))
 
+;; Copy n bytes between spans that do not overlap, as am_memcpy requires, a word at
+;; a time through the same unaligned views fill-bytes uses. The last word loads first and
+;; overlaps the ones before it, so no span of eight bytes or more ends in bytes. The
+;; codec leaf copies its packets this way too, for the same reason.
 (def- copy-at ((dst i64) (src i64) (n i64)) -> void
-  (let ((i i64 0))
-    (while (< i n) (call-leaf put8 dst i (call-leaf get8 src i)) (set! i (+ i 1))))
+  (if (>= n 8)
+    (let-mv ((d (ptr u64 mut)) (s (ptr u64 mut))) (call-leaf v64 dst src 0 0)
+      (let-mv ((e (ptr u64 mut)) (r (ptr u64 mut))) (call-leaf v64 (- (+ dst n) 8) (- (+ src n) 8) 0 0)
+        (let ((last i64 (ptr-load-u64 r 0)) (i i64 0) (w i64 (shr n 3)))
+          (while (<= (+ i 4) w)
+            (ptr-put-u64! d i (ptr-load-u64 s i)) (ptr-put-u64! d (+ i 1) (ptr-load-u64 s (+ i 1)))
+            (ptr-put-u64! d (+ i 2) (ptr-load-u64 s (+ i 2))) (ptr-put-u64! d (+ i 3) (ptr-load-u64 s (+ i 3)))
+            (set! i (+ i 4)))
+          (while (< i w) (ptr-put-u64! d i (ptr-load-u64 s i)) (set! i (+ i 1)))
+          (ptr-put-u64! e 0 last))))
+    (let-mv ((d (ptr u8 mut)) (s (ptr u8 mut))) (call-leaf v8 dst src 0 0)
+      (let ((i i64 0))
+        (while (< i n) (ptr-put-u8! d i (ptr-load-u8 s i)) (set! i (+ i 1))))))
   (return))
 
-;; Copy n bytes between spans that do not overlap, as am_memcpy requires.
+;; Copy the slab configuration, the one span that may be a stack record whose address
+;; may not escape and whose alignment is only a configuration's. Bytecode and the Wasm
+;; memory helpers hold plain addresses, so they copy through copy-at above.
 (def- copy ((dst i64) (s (ptr u8) :borrowed) (n i64)) -> void
-  (let ((i i64 0))
-    (while (< i n)
-      (call-leaf put8 dst i (call-leaf get8-b s i))
-      (set! i (+ i 1))))
+  (let-mv ((d (ptr u8 mut)) (z (ptr u8 mut))) (call-leaf v8 dst 0 0 0)
+    (let ((i i64 0))
+      (while (< i n) (ptr-put-u8! d i (ptr-load-u8 s i)) (set! i (+ i 1)))))
   (return))
 
 ;;; The leaves and codecs the runtime orders.
@@ -887,10 +915,13 @@
 ;; The event value update receives: its ids and arguments as fixnums, then the text of a
 ;; text change, effect result, deep link or native event, and nil for the rest.
 
+;; The error slot is a C int in a u32 word, so it sign-extends on the way out: -7
+;; widened unsigned reads as a positive status, which the dispatch drops as an
+;; event it won't fire.
 (def- mk-str ((app i64) (ctx i64) (str i64) (n i64)) -> (values i64 i64)
   (let ((err u32 0))
     (let ((v i64 (c-mk-str (bit-and ctx @AM_RT_ADDR_MASK@) (bit-and str @AM_RT_ADDR_MASK@) (bit-and n 4294967295) (slot-addr err))))
-      (return (values v err)))))
+      (return (values v (sar (shl err 32) 32))))))
 
 ;; Build that value in the frame arena.
 (def- ev-in ((ctx i64) (r-addr i64) (outv i64) (f (ptr u8 mut) :borrowed)) -> (values i64 i64)
@@ -908,7 +939,7 @@
     (if (or (= kind 4) (= kind 9) (= kind 14) (= kind 18))
       (call-leaf put64-b f 56 (c-mk-str (bit-and ctx @AM_RT_ADDR_MASK@) (bit-and (call-leaf getw r-addr (offsetof AmEvRec str)) @AM_RT_ADDR_MASK@) (bit-and (call-leaf get16 r-addr (offsetof AmEvRec str_len)) 4294967295) (slot-addr err))))
     (let ((v i64 (if (= err 0) (c-mk-struct (bit-and ctx @AM_RT_ADDR_MASK@) (bit-and (bit-or (shl 0x7d00 16) kind) 4294967295) f (bit-and 8 4294967295) (slot-addr err)) outv)))
-      (return (values err v)))))
+      (return (values (sar (shl err 32) 32) v)))))
 (def- ev-val ((ctx i64) (r-addr i64) (outv i64)) -> (values i64 i64)
   (alloca-fixed f (array u8 64)
     (let-mv ((a i64) (b i64)) (call-leaf ev-in ctx r-addr outv f) (return (values a b)))))

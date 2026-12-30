@@ -24,15 +24,10 @@
 
 ;; Copy bytes that do not overlap, and answer the destination.
 (def am_memcpy ((d (ptr u8 mut)) (s (ptr u8)) (n u32)) -> (ptr u8 mut)
-  (if (!= n 0) (call-leaf copy (ptr-addr d) s n))
+  (if (!= n 0) (call-leaf copy-at (ptr-addr d) (ptr-addr s) n))
   (return d))
 
 ;; Fill bytes with the low byte of a value.
 (def am_memset ((d (ptr u8 mut)) (v i32) (n u32)) -> (ptr u8 mut)
-  (if (= (bit-and v 255) 0)
-    (if (!= n 0) (call-leaf clear (ptr-addr d) n))
-    (let ((i i64 0))
-      (while (< i n)
-        (call-leaf put8-b d i v)
-        (set! i (+ i 1)))))
+  (if (!= n 0) (call-leaf fill-bytes (ptr-addr d) v n))
   (return d))

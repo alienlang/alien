@@ -22,6 +22,26 @@
         (let ((b (string-find s "\"" (+ a 1))))
           (if (< b 0) (reverse acc) (quoted-loop s (+ b 1) (cons (sub s (+ a 1) b) acc)))))))
 
+
+  ;; The index just past the bracketed list that opens at i, or -1 when it never closes.
+  ;; Strings can't hold a bracket in these manifests, so plain depth is enough.
+  (def- list-end ((mf str) (i i64) (depth i64)) -> i64
+    (if (>= i (len mf)) -1
+      (let ((b (byte mf i)))
+        (cond ((= b 91) (list-end mf (+ i 1) (+ depth 1)))
+              ((= b 93) (if (= depth 1) (+ i 1) (list-end mf (+ i 1) (- depth 1))))
+              (t (list-end mf (+ i 1) depth))))))
+
+  ;; Whether no dependencies list from i on conditions a dependency on the configuration.
+  ;; SwiftPM's TargetDependencyCondition takes platforms and traits, never a configuration,
+  ;; so a manifest that asks for one doesn't evaluate at all. Build settings are another
+  ;; type and do take it, which is why this looks inside the lists and nowhere else.
+  (def- deps-clean? ((mf str) (i i64)) -> bool
+    (let ((a (string-find mf "dependencies:" i)))
+      (if (< a 0) t
+        (let* ((open (string-find mf "[" a)) (end (if (< open 0) -1 (list-end mf open 0))))
+          (and (> end 0) (not (s/contains (sub mf a end) ".when(configuration:")) (deps-clean? mf end))))))
+
   ;; Compile the Typed Alien-S leaves the iOS XCFrameworks carry, for this host.
   (def- ios-test-leaves ((dir str) (specs (list (tuple str str))) (acc (list str))) -> (list str) (!io !exec)
     (if (null specs) (reverse acc)
@@ -32,11 +52,12 @@
         (ios-test-leaves dir (cdr specs) (if (= (at r 0) 0) (cons o acc) acc)))))
 
   ;; The runtime object the manifest's Release binary target carries, built for this host.
-  ;; A manifest that stops naming that target, or stops tying it to Release, gets nothing.
+  ;; A manifest that stops naming that target, or stops tying it to the Release product, gets nothing.
   (def- manifest-runtime ((dir str) (mf str)) -> (list str) (!io !exec)
     (if (not (and (s/contains mf ".binaryTarget(name: \"AlienTouchRuntimeRelease\"")
-                  (s/contains mf ".byName(name: \"AlienTouchRuntimeRelease\", condition: .when(configuration: .release))")
-                  (s/contains mf ".byName(name: \"AlienTouchRuntimeDebug\", condition: .when(configuration: .debug))")))
+                  (s/contains mf ".library(name: \"AlienTouchUIKit\", targets: [\"AlienTouchUIKit\", \"AlienTouchRuntimeRelease\"])")
+                  (s/contains mf ".library(name: \"AlienTouchUIKitDebug\", targets: [\"AlienTouchUIKit\", \"AlienTouchRuntimeDebug\"])")
+                  (deps-clean? mf 0)))
       nil
       (let* ((o (cat dir "/am_runtime.o"))
              (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln"
@@ -491,7 +512,10 @@
                            (not (s/contains published "publicHeadersPath: \".\""))
                            (s/contains published "publicHeadersPath: \"ios/include\"")
                            (s/contains published ".headerSearchPath(\"core\")")
-                           (s/contains published "dependencies: [\"AlienTouchCoreLeafS\", \"AlienTouchIosLeafS\",")
+                           (s/contains published "dependencies: [\"AlienTouchCoreLeafS\", \"AlienTouchIosLeafS\"]")
+                           (deps-clean? published 0)
+                           (not (deps-clean? "dependencies: [.byName(name: \"X\", condition: .when(configuration: .debug))]" 0))
+                           (deps-clean? "dependencies: [\"X\"], cSettings: [.define(\"Y\", .when(configuration: .release))], linkerSettings: [.linkedLibrary(\"z\", .when(configuration: .debug))]" 0)
                            (equal (manifest-sources published)
                                   (list "ios/AMUIKitHost.m"))
                            (not (s/contains published "Security"))
