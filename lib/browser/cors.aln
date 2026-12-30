@@ -385,10 +385,21 @@
       ((fx>= (_cu/hex-val (lim/lim-b-at s i)) 0) (hex-chars-ok? s (fx+ i 1) n))
       (t nil)))
 
-  ;; Validate a single SRI metadata token (`sha256-<44-char-canonical-base64>` or `sha256-<64-char-hex>`).
+  ;; Length of the digest core of tok: the whole token, or the part before its first '?'.
+  (def- sri-core-len ((tok str)) -> i64
+    (let ((q (bytes-find-byte tok 0 63))) (if (fx< q 0) (len tok) q)))
+
+  ;; True when s[i..n) is all VCHAR (0x21..0x7e). W3C SRI makes an option-expression *VCHAR, so slashes,
+  ;; colons, extra '=' and further '?' are all ordinary option bytes; controls and non-ASCII aren't.
+  (def- sri-options-ok? ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fx>= (byte s i) 33) (fx<= (byte s i) 126) (sri-options-ok? s (fx+ i 1) n))))
+
+  ;; Validate a single SRI metadata token: a `sha256-<44-char-canonical-base64>` or `sha256-<64-char-hex>`
+  ;; digest core, followed by any W3C `?option` expressions.
   (def sri-token-valid? ((tok str)) -> bool
-    (let ((n (len tok)))
+    (let ((n (sri-core-len tok)))
       (and (string-eq-at tok 0 "sha256-")
+           (or (fx= n (len tok)) (sri-options-ok? tok n (len tok)))
            (or (and (fx= n 51) (fx= (byte tok 50) 61) (b64-chars-ok? tok 7 50)
                     (fx= (fxand (b64-data-val (byte tok 49)) 3) 0))
                (and (fx= n 71) (hex-chars-ok? tok 7 71))))))
@@ -438,8 +449,9 @@
              (res/Err "ERR_SRI_STRONGER_UNSUPPORTED: stronger sha384/sha512 token present; refusing sha256 downgrade")
              (let* ((valid? (sri-token-valid? tok))
                     (ok? (and valid?
-                              (or (ct-str-eq? tok want-b64)
-                                  (ct-str-eq? (bytes-ascii-downcase tok) want-hex)))))
+                              (let ((core (sub tok 0 (sri-core-len tok))))
+                                (or (ct-str-eq? core want-b64)
+                                    (ct-str-eq? (bytes-ascii-downcase core) want-hex))))))
                (sri-scan-loop s e n want-b64 want-hex
                  (if valid? (fx+ seen-valid 1) seen-valid)
                  (or matched ok?)
