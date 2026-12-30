@@ -343,9 +343,20 @@
       ((equal h "__xa_newtype_meta") (if (fx>= ml 5) (list (nth 4 f)) nil))
       (t nil))))
 
+;; True when raw text may carry a compound length or `#L:` descriptor once the reader has folded it. The text
+;; scan only decides whether parsing can be skipped, and the reader folds symbol case and resolves escapes, so
+;; `F64-VEC`, `|VEC|` and `|v\ec|` all read back as a vector head even though none of them contains "vec".
+;; Folding the text first covers every case spelling, and any backslash forces the parse because an escape can
+;; hide a head or a descriptor (`"#\L:"`) behind bytes the scan cannot match.
+(def xal-t21-may-carry-p ((s str)) -> bool
+  (let ((low (string-downcase s)))
+    (or (fx>= (string-find low "vec" 0) 0)
+        (fx>= (string-find low "#l:" 0) 0)
+        (fx>= (bytes-find-byte s 0 92) 0))))
+
 ;; True when one XIF1 `M` metadata text requires the `t21` marker (compound length or `#L:` descriptor).
 (def xal-t21-meta-needs-marker-p ((m str)) -> bool
-  (if (and (fx< (string-find m "vec" 0) 0) (fx< (string-find m "#L:" 0) 0))
+  (if (not (xal-t21-may-carry-p m))
     nil
     (let ((r (try-parse-lisp m)))
       (if (not (and (eq (at r 0) 'ok) (pairp (at r 1)) (pairp (car (at r 1)))))
@@ -354,7 +365,7 @@
 
 ;; True when one XIF1 `S` stub text requires the `t21` marker (compound length in parameter, return, or `:where` types).
 (def xal-t21-stub-needs-marker-p ((stub str)) -> bool
-  (if (fx< (string-find stub "vec" 0) 0)
+  (if (not (xal-t21-may-carry-p stub))
     nil
     (let ((r (try-parse-lisp stub)))
       (if (not (and (eq (at r 0) 'ok) (pairp (at r 1)) (pairp (car (at r 1)))))
@@ -411,7 +422,7 @@
 (def xal-t21-metas-vlin-ok-p ((ms xal-StrList)) -> bool
   (cond
     ((null ms) t)
-    ((and (fx< (string-find (car ms) "vec" 0) 0) (fx< (string-find (car ms) "#L:" 0) 0))
+    ((not (xal-t21-may-carry-p (car ms)))
      (xal-t21-metas-vlin-ok-p (cdr ms)))
     (t
      (let ((r (try-parse-lisp (car ms))))
@@ -487,6 +498,12 @@
          (xif-no-s (bytes-concat (list "XIF1\nT\nS grow 1 " st-t21 "\n")))
          (xif-no-m (bytes-concat (list "XIF1\nT vplus\nM " m-t21 "\n")))
          (xif-bad-m (bytes-concat (list "XIF1\nT vplus\nM " m-t21-feat "\nM (__xa_type_meta \"vplus\" 1 (\"n\") (f64-vec (* 1048576 (* 2 n))))\n")))
+         ;; The reader folds these heads to `f64-vec` and `vec`, so the raw-text scan must not skip them.
+         (xif-bad-m-up (bytes-concat (list "XIF1\nT vplus\nM " m-t21-feat "\nM (__xa_type_meta \"vplus\" 1 (\"n\") (F64-VEC (* 1048576 (* 2 n))))\n")))
+         (xif-bad-m-bar (bytes-concat (list "XIF1\nT vplus\nM " m-t21-feat "\nM (__xa_type_meta \"vplus\" 1 (\"n\") (|VEC| i64 (* 1048576 (* 2 n))))\n")))
+         (xif-bad-m-esc (bytes-concat (list "XIF1\nT vplus\nM " m-t21-feat "\nM (__xa_type_meta \"vplus\" 1 (\"n\") (|v\\\\ec| i64 (* 1048576 (* 2 n))))\n")))
+         (xif-no-m-up "XIF1\nT vplus\nM (__xa_type_meta \"vplus\" 1 (\"n\") (F64-VEC (+ 1 n)))\n")
+         (xif-no-s-up "XIF1\nT\nS grow 1 (def (grow n) ((v (F64-VEC n))) -> (F64-VEC (+ 1 n)) nil)\n")
          (r-a (vec nil (list m-t21-feat) (list (vec "grow" 1 st-t21))))
          (r-b-bad (vec nil nil (list (vec "grow2" 1 "(def (grow2 n) ((v (f64-vec n))) -> (f64-vec (+ 1 n)) nil)"))))
          (r-b-ok (vec nil nil (list (vec "idv" 1 st-plain))))
@@ -521,7 +538,12 @@
        "Self-test failed: XIF1 rejected valid Pillar C interface with t21 marker")
       ((not (and (xal-err-of (xal-xif-parse xif-no-s))
                  (xal-err-of (xal-xif-parse xif-no-m))
-                 (xal-err-of (xal-xif-parse xif-bad-m))))
+                 (xal-err-of (xal-xif-parse xif-bad-m))
+                 (xal-err-of (xal-xif-parse xif-bad-m-up))
+                 (xal-err-of (xal-xif-parse xif-bad-m-bar))
+                 (xal-err-of (xal-xif-parse xif-bad-m-esc))
+                 (xal-err-of (xal-xif-parse xif-no-m-up))
+                 (xal-err-of (xal-xif-parse xif-no-s-up))))
        "Self-test failed: XIF1 accepted missing t21 marker or malformed Pillar C metadata")
       ((or (fx< (string-find txt-ab "(xif-unit 0 t)\n(xif-sig \"grow\" 1 " 0) 0)
            (fx< (string-find txt-ab "(xif-unit 1 nil)\n(xif-sig \"idv\" 1 " 0) 0)
