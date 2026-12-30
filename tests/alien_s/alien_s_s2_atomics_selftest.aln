@@ -199,6 +199,77 @@
             (set! i (+ i 1))))
         (return acc)))
 
+    ;; Independent popcount reference: count the 64 bits one at a time. It shares no SWAR
+    ;; constants, no hardware popcnt, and no helper with either routine under test.
+    (def s2_popcnt_ref ((x i64)) -> i64
+      (let ((i i64 0) (n i64 0))
+        (while (< i 64)
+          (set! n (+ n (bit-and (shr x i) 1)))
+          (set! i (+ i 1)))
+        (return n)))
+
+    ;; 1 when either popcount routine disagrees with the bit-by-bit reference on x.
+    (def s2_popcnt_bad ((x i64)) -> i64
+      (let ((r i64 (call-leaf s2_popcnt_ref x)))
+        (if (!= (call-leaf s2_popcnt_swar x) r) (return 1))
+        (if (!= (call-leaf s2_popcnt_hw x) r) (return 1))
+        (return 0)))
+
+    ;; All 8 edge values (0, -1, 1, 1<<63, 0x5555.., 0xAAAA.., 0x0123456789ABCDEF,
+    ;; 0x8000000000000001), the XOR-alias regression input 8938239608317503105 (25 bits;
+    ;; a wrong 51 must fail rather than alias the success code), then xorshift64* with
+    ;; seed 0x9e3779b97f4a7c15 for 10000 values. Mismatches return 1 or 2, never 42.
+    (def s2_popcnt_parity () -> i64
+      (if (!= (call-leaf s2_popcnt_bad 0) 0) (return 1))
+      (if (!= (call-leaf s2_popcnt_bad -1) 0) (return 1))
+      (if (!= (call-leaf s2_popcnt_bad 1) 0) (return 1))
+      (if (!= (call-leaf s2_popcnt_bad -9223372036854775808) 0) (return 1))
+      (if (!= (call-leaf s2_popcnt_bad 6148914691236517205) 0) (return 1))
+      (if (!= (call-leaf s2_popcnt_bad -6148914691236517206) 0) (return 1))
+      (if (!= (call-leaf s2_popcnt_bad 81985529216486895) 0) (return 1))
+      (if (!= (call-leaf s2_popcnt_bad -9223372036854775807) 0) (return 1))
+      (if (!= (call-leaf s2_popcnt_bad 8938239608317503105) 0) (return 1))
+      (let ((st i64 -7046029254386353131) (i i64 0))
+        (while (< i 10000)
+          (set! st (bit-xor st (shr st 12)))
+          (set! st (bit-xor st (shl st 25)))
+          (set! st (bit-xor st (shr st 27)))
+          (let ((v i64 (* st 2685821657736338717)))
+            (if (!= (call-leaf s2_popcnt_bad v) 0) (return 2)))
+          (set! i (+ i 1)))
+        (return 42)))
+
+    ;; ISR functional check: the isr_entry result formula plus a second nontrivial invocation.
+    ;; Separate assembly probes check register preservation on x86-64 and AArch64.
+    (def s2_isr_check ((buf (slice u8 mut))) -> i64
+      (atomic-store-rel-u64! buf 0 0)
+      (atomic-store-rel-u64! buf 8 0)
+      (atomic-store-rel-u64! buf 16 0)
+      (atomic-store-rel-u64! buf 24 0)
+      (let ((r1 i64 (call-leaf s2_isr_entry buf 6148914691236517205 3689348814741910323))
+            (r2 i64 (call-leaf s2_isr_helper 6148914691236517205 3689348814741910323))
+            (pc i64 (call-leaf s2_popcnt_swar (bit-xor 6148914691236517205 3689348814741910323))))
+        (if (!= r1 (+ r2 (+ 1 pc))) (return 1)))
+      (atomic-store-rel-u64! buf 0 0)
+      (let ((r3 i64 (call-leaf s2_isr_entry buf -1 1)))
+        (if (= r3 0) (return 2)))
+      (return 42))
+
+    ;; Single-thread exact spinlock and xadd check at 50000 iterations each. The clone
+    ;; stress ELFs cover shared-memory contention with 4 real OS threads on both targets.
+    (def s2_spinlock_xadd_exact ((buf (slice u8 mut))) -> i64
+      (atomic-store-rel-u64! buf 0 0)
+      (atomic-store-rel-u64! buf 8 0)
+      (atomic-store-rel-u64! buf 16 0)
+      (let ((sc i64 (call-leaf s2_spinlock_inc buf 50000))
+            (xc i64 (call-leaf s2_xadd_loop buf 16 50000))
+            (v0 i64 (atomic-load-acq-u64 buf 8))
+            (v1 i64 (atomic-load-acq-u64 buf 16)))
+        (if (!= sc 50000) (return 1))
+        (if (!= xc 50000) (return 2))
+        (if (or (!= v0 50000) (!= v1 50000)) (return 3)))
+      (return 42))
+
     ;; A literal misaligned offset (the guard always traps) and locals the AIR-L optimizer folds to a constant offset
     ;; must still pass the AIR verifier's atomic alignment rule pre- and post-opt on both targets.
     (def s2_atomic_lit4 ((buf (slice u8)) (off i64)) -> i64
@@ -383,18 +454,19 @@
     "ok"))
 
 ;; Emits a standalone native ELF for `target` running `entry-x64`/`entry-a64` with `rt_prim_oob` exit 99.
+;; The trap uses exit_group (231 on x86-64, 94 on AArch64) so a worker-thread trap kills the whole process.
 (def xa-s2-emit-elf (target m labels entry-x64 entry-a64 data out) !fs-rw
   (let* ((packed
            (if (equal target "x86-64")
              (let* ((res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
                     (irs (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))
                     (ir (xa-s2-flatten irs nil))
-                    (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall)))))
+                    (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 231) (syscall)))))
                (xa-emit-elf-packed (append entry-x64 ir trap) data 0))
              (let* ((res (xa-be-a64-compile-mod-opts m labels (xa-cmod-new) nil t))
                     (irs (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))
                     (ir (xa-s2-flatten irs nil))
-                    (trap '((lbl "rt_prim_oob") (movz 0 99 0) (movz 8 93 0) (svc 0))))
+                    (trap '((lbl "rt_prim_oob") (movz 0 99 0) (movz 8 94 0) (svc 0))))
                (xa-be-a64-emit-elf (append entry-a64 ir trap) (xa-be-a64-x86data-to-a64-loop data nil) 0)))))
     (xa-write-elf-raw out packed)
     "ok"))
@@ -408,6 +480,43 @@
                         (call "s2_e2e") (mov-rr 7 0) (mov-ri 0 60) (syscall))))
          (ea '((lbl "_start") (adr-lbl 0 "s2_buf") (movz 1 64 0)
                (bl "s2_e2e") (movz 8 93 0) (svc 0)))
+         (data (list (list 0 "s2_buf") (list 49 64))))
+    (xa-s2-emit-elf arch m lbls ex ea data out)))
+
+;; Emits a popcnt parity ELF (8 edges, alias regression, xorshift64* seed 0x9e3779b97f4a7c15, 10000 cases) on `arch`; exits 42 on match, 1 or 2 on divergence.
+(def xa-s2-emit-popcnt-parity (arch out) !fs-rw
+  (let* ((rs (xa-air-rt-s-expand-mod (xa-s2-atomics-mod-src)))
+         (lbls (xa-s2-build-labels rs (map)))
+         (m (xa-s2-lower-and-verify rs arch))
+         (ex (reverse (xa-asm nil (label "_start")
+                        (lea-rip 7 "s2_buf") (mov-ri 6 64)
+                        (call "s2_popcnt_parity") (mov-rr 7 0) (mov-ri 0 60) (syscall))))
+         (ea '((lbl "_start") (adr-lbl 0 "s2_buf") (movz 1 64 0)
+               (bl "s2_popcnt_parity") (movz 8 93 0) (svc 0)))
+         (data (list (list 0 "s2_buf") (list 49 64))))
+    (xa-s2-emit-elf arch m lbls ex ea data out)))
+
+;; Emits an ISR functional-check ELF on `arch` calling `s2_isr_check`; exits 42 on match, 1/2 on divergence.
+(def xa-s2-emit-isr-check (arch out) !fs-rw
+  (let* ((rs (xa-air-rt-s-expand-mod (xa-s2-atomics-mod-src)))
+         (lbls (xa-s2-build-labels rs (map)))
+         (m (xa-s2-lower-and-verify rs arch))
+         (ex (reverse (xa-asm nil (label "_start") (lea-rip 7 "s2_buf") (mov-ri 6 64)
+                        (call "s2_isr_check") (mov-rr 7 0) (mov-ri 0 60) (syscall))))
+         (ea '((lbl "_start") (adr-lbl 0 "s2_buf") (movz 1 64 0)
+               (bl "s2_isr_check") (movz 8 93 0) (svc 0)))
+         (data (list (list 0 "s2_buf") (list 49 64))))
+    (xa-s2-emit-elf arch m lbls ex ea data out)))
+
+;; Emits a single-thread exact spinlock+xadd ELF on `arch` calling `s2_spinlock_xadd_exact`; exits 42 on match.
+(def xa-s2-emit-spinlock-exact (arch out) !fs-rw
+  (let* ((rs (xa-air-rt-s-expand-mod (xa-s2-atomics-mod-src)))
+         (lbls (xa-s2-build-labels rs (map)))
+         (m (xa-s2-lower-and-verify rs arch))
+         (ex (reverse (xa-asm nil (label "_start") (lea-rip 7 "s2_buf") (mov-ri 6 64)
+                        (call "s2_spinlock_xadd_exact") (mov-rr 7 0) (mov-ri 0 60) (syscall))))
+         (ea '((lbl "_start") (adr-lbl 0 "s2_buf") (movz 1 64 0)
+               (bl "s2_spinlock_xadd_exact") (movz 8 93 0) (svc 0)))
          (data (list (list 0 "s2_buf") (list 49 64))))
     (xa-s2-emit-elf arch m lbls ex ea data out)))
 
@@ -477,6 +586,82 @@
          (data (list (list 0 "s2_buf") (list 49 64))))
     (xa-s2-emit-elf "aarch64" m lbls nil ea data out)))
 
+;; Emits an x86-64 ELF that loads canaries into rdi, rsi, rdx, rcx, and r8..r11, calls
+;; `s2_isr_entry`, and requires every one of those caller/scratch registers back intact
+;; (plus the counter at buf[0] equal to 1). Exit 42 on success, 77 on any loss.
+(def xa-s2-emit-x64-isr-gpr-probe (out) !fs-rw
+  (let* ((rs (xa-air-rt-s-expand-mod (xa-s2-atomics-mod-src)))
+         (lbls (xa-s2-build-labels rs (map)))
+         (m (xa-s2-lower-and-verify rs "x86-64"))
+         (ex (reverse (xa-asm nil (label "_start")
+                        (lea-rip 7 "s2_buf") (mov-ri 6 32)
+                        (mov-ri 2 1311768467463790320) (mov-ri 1 1147797409030816545)
+                        (mov-ri 8 1229801703532086340) (mov-ri 9 6148933456521300104)
+                        (mov-ri 10 -7378678864199037748) (mov-ri 11 -2459547111209893887)
+                        (call "s2_isr_entry")
+                        (lea-rip 0 "s2_buf") (cmp-rr 7 0) (jcc "ne" "gpr_fail")
+                        (cmp-ri 6 32) (jcc "ne" "gpr_fail")
+                        (mov-ri 0 1311768467463790320) (cmp-rr 2 0) (jcc "ne" "gpr_fail")
+                        (mov-ri 0 1147797409030816545) (cmp-rr 1 0) (jcc "ne" "gpr_fail")
+                        (mov-ri 0 1229801703532086340) (cmp-rr 8 0) (jcc "ne" "gpr_fail")
+                        (mov-ri 0 6148933456521300104) (cmp-rr 9 0) (jcc "ne" "gpr_fail")
+                        (mov-ri 0 -7378678864199037748) (cmp-rr 10 0) (jcc "ne" "gpr_fail")
+                        (mov-ri 0 -2459547111209893887) (cmp-rr 11 0) (jcc "ne" "gpr_fail")
+                        (lea-rip 0 "s2_buf") (mov-rm 0 0 0) (cmp-ri 0 1) (jcc "ne" "gpr_fail")
+                        (mov-ri 7 42) (mov-ri 0 60) (syscall)
+                        (label "gpr_fail") (mov-ri 7 77) (mov-ri 0 60) (syscall))))
+         (data (list (list 0 "s2_buf") (list 49 64))))
+    (xa-s2-emit-elf "x86-64" m lbls ex nil data out)))
+
+;; Emits a 4-thread x86-64 ELF (Linux clone syscall 56) whose 4 real OS threads each run
+;; 50000 spinlock increments on one shared lock and 50000 xadds, for 200000 of each in
+;; total. The main thread waits on the done counter (bounded at 1000000000 spins, exit_group 72
+;; on timeout), then requires both exact totals. The finite bound is deliberately far
+;; above what a healthy run needs, so a late-starting worker shouldn't fail one. A
+;; genuine hang still ends promptly, either at this bound or at the 5s exec-timeout
+;; in alien_s_kit.aln when contention slows the spins.
+;; Exit 42 on success, 71 (spinlock), 72 (xadd/timeout), or 73 (clone) on failure.
+(def xa-s2-emit-x64-mt-stress (out) !fs-rw
+  (let* ((rs (xa-air-rt-s-expand-mod (xa-s2-atomics-mod-src)))
+         (lbls (xa-s2-build-labels rs (map)))
+         (m (xa-s2-lower-and-verify rs "x86-64"))
+         ;; Data layout: s2_buf (64B): [0]=lock, [8]=spinlock_cnt, [16]=xadd_cnt, [24]=done_cnt;
+         ;; s2_stacks holds 4 stacks of 65536 bytes. rbx is the spawn index, because the
+         ;; clone syscall only clobbers rcx and r11.
+         (ex (reverse (xa-asm nil (label "_start") (mov-ri 3 0) (mov-ri 12 0)
+                        (label "spawn_lp") (cmp-ri 3 4) (jcc "ge" "wait_lp")
+                        (lea-rip 6 "s2_stacks") (mov-rr 0 3) (add-ri 0 1) (shl-ri 0 16)
+                        (add-rr 6 0) (and-ri 6 -16)
+                        ;; clone(CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM
+                        ;; = 0x50F00, child_stack, 0, 0, 0)
+                        (mov-ri 7 331520) (mov-ri 2 0) (mov-ri 10 0) (mov-ri 8 0)
+                        (mov-ri 0 56) (syscall)
+                        (test-rr 0 0) (jcc "e" "worker_entry") (jcc "s" "mt_fail3")
+                        (add-ri 3 1) (jmp "spawn_lp")
+                        (label "worker_entry")
+                        (lea-rip 7 "s2_buf") (mov-ri 6 64) (mov-ri 2 50000) (call "s2_spinlock_inc")
+                        (lea-rip 7 "s2_buf") (mov-ri 6 64) (mov-ri 2 16) (mov-ri 1 50000) (call "s2_xadd_loop")
+                        (lea-rip 7 "s2_buf") (mov-ri 6 64) (mov-ri 2 24) (mov-ri 1 1) (call "s2_atomic_xadd")
+                        (mov-ri 7 0) (mov-ri 0 60) (syscall)
+                        (label "wait_lp")
+                        (lea-rip 7 "s2_buf") (mov-ri 6 64) (mov-ri 2 24) (call "s2_atomic_load_acq")
+                        (cmp-ri 0 4) (jcc "ge" "wait_done")
+                        (add-ri 12 1) (cmp-ri 12 1000000000) (jcc "ge" "mt_timeout") (jmp "wait_lp")
+                        (label "wait_done")
+                        (lea-rip 7 "s2_buf") (mov-ri 6 64) (mov-ri 2 8) (call "s2_atomic_load_acq")
+                        (cmp-ri 0 200000) (jcc "ne" "mt_fail1")
+                        (lea-rip 7 "s2_buf") (mov-ri 6 64) (mov-ri 2 16) (call "s2_atomic_load_acq")
+                        (cmp-ri 0 200000) (jcc "ne" "mt_fail2")
+                        ;; exit_group (231), because a worker's exit(0) must not win the status.
+                        (mov-ri 7 42) (mov-ri 0 231) (syscall)
+                        (label "mt_fail1") (mov-ri 7 71) (mov-ri 0 231) (syscall)
+                        (label "mt_fail2") (mov-ri 7 72) (mov-ri 0 231) (syscall)
+                        (label "mt_fail3") (mov-ri 7 73) (mov-ri 0 231) (syscall)
+                        (label "mt_timeout") (mov-ri 7 72) (mov-ri 0 231) (syscall))))
+         (data (list (list 0 "s2_buf") (list 49 64)
+                     (list 0 "s2_stacks") (list 49 262144))))
+    (xa-s2-emit-elf "x86-64" m lbls ex nil data out)))
+
 ;; Emits a 4-thread AArch64 ELF (using Linux clone syscall 220) hammering s2_spinlock_inc + s2_xadd_loop under QEMU.
 (def xa-s2-emit-a64-mt-stress (out) !fs-rw
   (let* ((rs (xa-air-rt-s-expand-mod (xa-s2-atomics-mod-src)))
@@ -531,6 +716,10 @@
                (movz 8 93 0)
                (svc 0)
                ;; Main thread body: also runs 1000 iters of both, then waits for done_cnt == 3
+               ;; Bounded wait: at most 100000000 spins, then exit_group(72). This wait
+               ;; previously had no spin cap at all, and the new finite bound sits far
+               ;; above what a healthy run needs. The 5s exec-timeout in
+               ;; alien_s_kit.aln ends a genuine hang under qemu first.
                (lbl "run_work")
                (adr-lbl 0 "s2_buf")
                (movz 1 64 0)
@@ -541,13 +730,21 @@
                (movz 2 16 0)
                (movz 3 1000 0)
                (bl "s2_xadd_loop")
+               (movz 21 0 0)
                (lbl "wait_lp")
                (adr-lbl 0 "s2_buf")
                (movz 1 64 0)
                (movz 2 24 0)
                (bl "s2_atomic_load_acq")
                (cmp-i 0 3)
-               (bcond "lt" "wait_lp")
+               (bcond "ge" "wait_done")
+               (add-i 21 21 1)
+               (movz 20 57600 0)
+               (movk 20 1525 1)
+               (cmp-r 21 20)
+               (bcond "ge" "mt_timeout")
+               (b "wait_lp")
+               (lbl "wait_done")
                ;; Verify spinlock_cnt == 4000 and xadd_cnt == 4000
                (adr-lbl 0 "s2_buf")
                (movz 1 64 0)
@@ -564,21 +761,25 @@
                (cmp-r 0 20)
                (bcond "ne" "mt_fail2")
                (movz 0 42 0)
-               (movz 8 93 0)
+               (movz 8 94 0)
                (svc 0)
                (lbl "mt_fail1")
                (movz 0 71 0)
-               (movz 8 93 0)
+               (movz 8 94 0)
                (svc 0)
                (lbl "mt_fail2")
                (movz 0 72 0)
-               (movz 8 93 0)
+               (movz 8 94 0)
+               (svc 0)
+               (lbl "mt_timeout")
+               (movz 0 72 0)
+               (movz 8 94 0)
                (svc 0)))
          (data (list (list 0 "s2_buf") (list 49 64)
                      (list 0 "s2_stacks") (list 49 12288))))
     (xa-s2-emit-elf "aarch64" m lbls nil ea data out)))
 
-;; Emits a relocatable x86-64 ELF `.o` object exporting all S2 atomics and ISR functions for C/pthread linking.
+;; Emits a relocatable x86-64 ELF `.o` object exporting all S2 atomics and ISR functions for the objdump audit.
 (def xa-s2-emit-x64-obj (out) !fs-rw
   (let* ((rs (xa-air-rt-s-expand-mod (xa-s2-atomics-mod-src)))
          (lbls (xa-s2-build-labels rs (map)))
@@ -586,10 +787,11 @@
          (res (xa-be-x64-compile-mod-opts m lbls (xa-cmod-new) nil t))
          (irs (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))
          (ir (xa-s2-flatten irs nil))
-         (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall))))
+         (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 231) (syscall))))
          (gdefs '("s2_atomic_load_acq" "s2_atomic_store_rel" "s2_atomic_cas" "s2_atomic_xadd"
                   "s2_spinlock_inc" "s2_xadd_loop" "s2_bce_atomic_pair" "s2_sync_caller"
-                  "s2_popcnt_hw" "s2_popcnt_swar" "s2_isr_helper" "s2_isr_entry" "s2_e2e"))
+                  "s2_popcnt_hw" "s2_popcnt_swar" "s2_isr_helper" "s2_isr_entry" "s2_e2e"
+                  "s2_popcnt_ref" "s2_popcnt_parity" "s2_isr_check" "s2_spinlock_xadd_exact"))
          (obj (xa-emit-x64-obj-bundle (append ir trap) nil 0 gdefs nil nil)))
     (xa-obj-write-file out (xa-obj-elf-emit obj))
     "ok"))
@@ -644,7 +846,7 @@
 (def xa-s2-str-set (xs m)
   (if (null xs) m (xa-s2-str-set (cdr xs) (put m (car xs) t))))
 
-;; Emits AArch64 (all 13 S2 functions incl. ISR caller+callee) and x86-64 (10 standalone leaves incl. ISR leaves) MIR dumps for `--strict-unpriv`.
+;; Emits AArch64 (all S2 functions incl. ISR caller+callee) and x86-64 (10 standalone leaves incl. ISR leaves) MIR dumps for `--strict-unpriv`.
 (def xa-s2-emit-mirs (dir) !fs-rw
   (let* ((rs (xa-air-rt-s-expand-mod (xa-s2-atomics-mod-src)))
          (lbls (xa-s2-build-labels rs (map)))

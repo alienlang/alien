@@ -7,10 +7,11 @@
 ;;; 2. Eager-only negative check: zero `xa_qs*`/`xqp_*` symbols in ELF64 & Mach-O 64 `.o`, and zero dead NOP triplets
 ;;;    (`nop; nop; nop; adrp; ldr`) in AArch64 ELF64 `--bin` (`-O1` and `-O2`).
 ;;; 3. AArch64 Linux `--out-obj` (`-O1`, `-O2 --verify-ir`, `--lib --lib-prefix p3_`): ELF64 SHT_NOBITS + local-only +
-;;;    exact `bl xa_qs_chk` target audit, plus live C link & run when an AArch64 C linker is present (else `[SKIP]`).
+;;;    exact `bl xa_qs_chk` target audit, plus a live link and run of the audited objects when a runner and an
+;;;    AArch64 linker exist. The `--lib` object uses real libc when one is present and runs freestanding otherwise.
 ;;; 4. Apple Silicon Mach-O 64 `--out-obj` (`aarch64-apple-darwin` & `aarch64-apple-ios`, `-O1`, `-O2`, `--lib`):
 ;;;    `__DATA,__bss` `S_ZEROFILL` (fileoff 0), `PAGE21`/`PAGEOFF12` to `__bss`, `ARM64_RELOC_UNSIGNED`, zero `N_EXT`
-;;;    leaks, plus live `clang -arch arm64` link & run on Darwin arm64 hosts (else `[SKIP]`).
+;;;    leaks, plus a live `clang -arch arm64` link and run on Darwin arm64 hosts.
 ;;; 5. `opus_r16_static_quote_split_parts.aln` on `aarch64-linux` exact output + init-prefix `ALLOC_BYTES` regression.
 ;;; Usage: [ALIEN=...] ./tests/compiler/binary_size/p3_a64_static_quote_test.aln [work-dir]
 
@@ -19,6 +20,8 @@
 (import compiler_test_util :only (extract-u64-after gen-pad-fns))
 (import compiler_test_io :only (env-or))
 (import compiler_test_check :only (ck find-tool))
+(import ml.cabi_harness :as ch)
+(import ml.cabi_callee_guard :only (plain-guards build-guards check-guard-faults))
 
 ;; Return trimmed `uname -sm` host identification string (e.g. `"Linux aarch64"`, `"Darwin arm64"`).
 (def- host-uname-sm () -> str !exec
@@ -34,6 +37,27 @@
   (if (equal runner "native")
     (sh/exec-cmd argv "")
     (sh/exec-cmd (cons runner argv) "")))
+
+;; True when a missing optional tool or host capability must fail instead of skipping.
+;; Only explicit requests count: --no-skip in argv, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS
+;; set to a non-empty value other than "0". Plain CI=true or CI=1 still prints [SKIP].
+(def- no-skip? () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
+;; Print [SKIP] and return 0, or [FAIL] and return 1 under the explicit no-skip rule above.
+(def- skip-or-fail ((lbl str) (why str)) -> i64 (!io !exec)
+  (if (no-skip?)
+    (progn (print (cat "[FAIL] " lbl ": " why " (under --no-skip/ALIEN_NO_SKIP/ALIEN_STRICT_TESTS)")) 1)
+    (progn (print (cat "[SKIP] " lbl ": " why)) 0)))
+
+;; First CLI arg that is not --no-skip, or nil (work-dir selector honoring --no-skip).
+(def- cli-workdir ((args (list str))) -> (? str)
+  (cond ((null args) nil)
+        ((equal (car args) "--no-skip") (cli-workdir (cdr args)))
+        (t (car args))))
 
 ;; Read little-endian unsigned 16-bit integer from byte string `b` at offset `o`.
 (def- u16-at ((b str) (o i64)) -> i64
@@ -171,21 +195,59 @@
     "(def lib-qs-entry ((x i64)) -> i64 (fx+ x (len (lib-qs-data))))\n"
     "(export-c \"p3_lib_qs_entry\" lib-qs-entry ((x i64)) -> i64)\n"))
 
-;; Build a small C99 driver that initializes, invokes, and shuts down `--lib --lib-prefix p3_`.
-(def- lib-qs-c-host () -> str
+;; Pure Alien driver for the audited `--lib --lib-prefix p3_` object. Every call goes through
+;; a register guard from lib/ml/cabi_callee_guard.aln. The driver requires init, entry,
+;; detach, and shutdown to agree with fixed values, and it prints exactly the entry result.
+(def- lib-qs-driver () -> str
   (cat
-    "#include <stdint.h>\n"
-    "#include <stdio.h>\n"
-    "extern int32_t p3_alien_lib_init(void);\n"
-    "extern int32_t p3_alien_lib_shutdown(void);\n"
-    "extern int64_t p3_lib_qs_entry(int64_t x);\n"
-    "int main(void) {\n"
-    "  if (p3_alien_lib_init() != 0) return 2;\n"
-    "  int64_t r = p3_lib_qs_entry(38);\n"
-    "  printf(\"%lld\\n\", (long long)r);\n"
-    "  if (p3_alien_lib_shutdown() != 0) return 3;\n"
-    "  return r == 42 ? 0 : 1;\n"
-    "}\n"))
+    "(extern-c lib-init \"guard_p3_alien_lib_init\" () -> i32)\n"
+    "(extern-c lib-detach \"guard_p3_alien_lib_thread_detach\" () -> i32)\n"
+    "(extern-c lib-shutdown \"guard_p3_alien_lib_shutdown\" () -> i32)\n"
+    "(extern-c lib-entry \"guard_p3_lib_qs_entry\" ((x i64)) -> i64)\n"
+    "(def main () -> i64 (!io !ffi)\n"
+    "  (if (not (fx= (lib-init) 0))\n"
+    "    2\n"
+    "    (let* ((r (lib-entry 38)) (r0 (lib-entry 0)))\n"
+    "      (print (str r))\n"
+    "      (cond ((not (fx= (lib-detach) 0)) 4)\n"
+    "            ((not (fx= (lib-shutdown) 0)) 3)\n"
+    "            ((and (fx= r 42) (fx= r0 4)) 0)\n"
+    "            (t 1)))))\n"))
+
+;; Freestanding AArch64 Linux startup and single-threaded pthread stubs, used only when no
+;; AArch64 libc is present. Thread creation returns ENOSYS, so pmap falls back inline;
+;; the --bin runs above cover real concurrent pmap with kernel threads.
+(def- a64-rt-stub () -> str
+  (cat
+    ".text\n.globl _start\n_start:\n"
+    "  mov x0, sp\n  adrp x1, g_sp0\n  str x0, [x1, :lo12:g_sp0]\n"
+    "  ldr x0, [sp]\n  add x1, sp, #8\n  add x2, x1, x0, lsl #3\n  add x2, x2, #8\n"
+    "  bl main\n  mov x8, #94\n  svc 0\n"
+    ".globl pthread_self\npthread_self: mov x0, #1\n  ret\n"
+    ".globl pthread_getattr_np\npthread_getattr_np: mov x0, #0\n  ret\n"
+    ".globl pthread_attr_destroy\npthread_attr_destroy: mov x0, #0\n  ret\n"
+    ".globl pthread_attr_getstack\npthread_attr_getstack:\n"
+    "  mov x3, #4194304\n  str x3, [x2]\n  adrp x3, g_sp0\n  ldr x3, [x3, :lo12:g_sp0]\n"
+    "  and x3, x3, #-4096\n  sub x3, x3, #1024, lsl #12\n  str x3, [x1]\n  mov x0, #0\n  ret\n"
+    ".globl pthread_key_create\npthread_key_create:\n"
+    "  adrp x2, g_nk\n  ldr w3, [x2, :lo12:g_nk]\n  cmp w3, #64\n  b.ge 1f\n"
+    "  str w3, [x0]\n  add w3, w3, #1\n  str w3, [x2, :lo12:g_nk]\n  mov x0, #0\n  ret\n"
+    "1: mov x0, #11\n  ret\n"
+    ".globl pthread_key_delete\npthread_key_delete: mov x0, #0\n  ret\n"
+    ".globl pthread_getspecific\npthread_getspecific:\n"
+    "  adrp x1, g_tls\n  add x1, x1, :lo12:g_tls\n  ldr x0, [x1, x0, lsl #3]\n  ret\n"
+    ".globl pthread_setspecific\npthread_setspecific:\n"
+    "  adrp x2, g_tls\n  add x2, x2, :lo12:g_tls\n  str x1, [x2, x0, lsl #3]\n  mov x0, #0\n  ret\n"
+    ".globl pthread_join\npthread_join:\n  cbz x1, 1f\n  str xzr, [x1]\n1: mov x0, #0\n  ret\n"
+    ".globl pthread_attr_init\npthread_attr_init: mov x0, #0\n  ret\n"
+    ".globl pthread_attr_setstack\npthread_attr_setstack: mov x0, #0\n  ret\n"
+    ".globl pthread_create\npthread_create: mov x0, #38\n  ret\n"
+    ".section .bss\ng_sp0: .zero 8\ng_nk: .zero 4\n  .p2align 3\ng_tls: .zero 512\n"
+    ".section .note.GNU-stack,\"\",%progbits\n"))
+
+;; The guarded lifecycle and export names of the p3 library object.
+(def- lib-guard-names () -> (list str)
+  (list "p3_alien_lib_init" "p3_lib_qs_entry" "p3_alien_lib_thread_detach" "p3_alien_lib_shutdown"))
 
 ;; Count `nop; nop; nop; adrp; ldr` 5-word sequences inside byte range `[off, end)` of an AArch64 ELF code segment.
 (def- scan-nop3-adrp-loop ((b str) (pos i64) (lim i64) (cnt i64)) -> i64
@@ -226,8 +288,7 @@
     (cond
       ((fx> f0 0) f0)
       ((fx= (len runner) 0)
-       (print (cat "[SKIP] a64-" tag "-run: qemu-aarch64 not found"))
-       0)
+       (skip-or-fail (cat "a64-" tag "-run") "qemu-aarch64 not found"))
       (t
        (let* ((r1 (run-a64 runner (list b1 "--call" "main")))
               (r2 (run-a64 runner (list b2 "--call" "main")))
@@ -447,93 +508,169 @@
       (cat lbl " eager-only Mach-O 64 .o has 0 xa_qs/xqp symbols")
       (cat "hdr=" (str hdr-ok) " qs_syms=" (str (at sr 1))))))
 
-;; Probe whether a C linker command prefix can link a trivial AArch64 executable in `wd`.
-(def- probe-cc-cmd ((cmd (list str)) (wd str)) -> bool (!exec !fs)
-  (let* ((pc (cat wd "/cc_probe.c"))
-         (po (cat wd "/cc_probe_out"))
-         (_w (write-file pc "int main(void) { return 0; }\n"))
-         (r (sh/exec-cmd (append cmd (list pc "-o" po)) "")))
+;; True when a compiler command can link a trivial AArch64 main against a real libc,
+;; pthread, and libm. The probe is assembly, so the compiler never compiles C here.
+(def- probe-libc-cc ((cmd (list str)) (wd str)) -> bool (!exec !fs)
+  (let* ((src (cat wd "/cc_probe.s"))
+         (out (cat wd "/cc_probe_out"))
+         (_w (write-file src ".text\n.globl main\nmain: mov w0, #0\n  ret\n"))
+         (r (sh/exec-cmd (append cmd (list src "-lpthread" "-lm" "-o" out)) "")))
     (fx= (at r 0) 0)))
 
-;; Discover a working Linux AArch64 C linker prefix (`cc` on native arm64, `aarch64-linux-gnu-gcc`, or `clang`+`lld`).
-(def- find-a64-linux-cc ((host-sm str) (wd str)) -> (list str) (!exec !fs)
+;; AArch64 Linux compiler commands worth trying, in order. A native host honors CC
+;; through cc. A cross host ignores CC on purpose, because a host compiler can't link
+;; AArch64 objects, and tries aarch64-linux-gnu-gcc and then clang with ld.lld.
+(def- a64-linux-ccs ((host-sm str) (cc (list str))) -> (list (list str)) (!fs-ro !exec)
   (if (equal host-sm "Linux aarch64")
-    (let ((cc (find-tool "cc")))
-      (if (and (fx> (len cc) 0) (probe-cc-cmd (list cc) wd)) (list cc) nil))
-    (let ((agcc (find-tool "aarch64-linux-gnu-gcc")))
-      (if (and (fx> (len agcc) 0) (probe-cc-cmd (list agcc) wd))
-        (list agcc)
-        (let ((cl (find-tool "clang"))
-              (lld (find-tool "ld.lld")))
-          (if (and (fx> (len cl) 0) (fx> (len lld) 0)
-                   (probe-cc-cmd (list cl "--target=aarch64-linux-gnu" "-fuse-ld=lld") wd))
-            (list cl "--target=aarch64-linux-gnu" "-fuse-ld=lld")
-            nil))))))
+    (if (null cc) nil (list cc))
+    (let* ((agcc (find-tool "aarch64-linux-gnu-gcc"))
+           (cl (find-tool "clang"))
+           (lld (find-tool "ld.lld"))
+           (g (if (fx> (len agcc) 0) (list (list agcc)) nil))
+           (c (if (and (fx> (len cl) 0) (fx> (len lld) 0))
+                (list (list cl "--target=aarch64-linux-gnu" "-fuse-ld=lld"))
+                nil)))
+      (append g c))))
 
-;; Link and execute AArch64 Linux `--out-obj` (`-O1`, `-O2`) and `--lib --lib-prefix p3_` objects via a C linker.
-(def- link-run-a64-linux-objs ((host-sm str) (runner str) (wd str) (e1 str) (e2 str) (el str)) -> i64 (!io !exec !fs)
+;; The first command that links against a real AArch64 libc, or nil.
+(def- find-libc-cc ((cmds (list (list str))) (wd str)) -> (list str) (!exec !fs)
+  (cond
+    ((null cmds) nil)
+    ((probe-libc-cc (car cmds) wd) (car cmds))
+    (t (find-libc-cc (cdr cmds) wd))))
+
+;; Compile the guarded library driver for target and assemble its guards with cc.
+;; Returns true when both objects exist.
+(def- build-lib-driver ((alien str) (cc (list str)) (target str) (wd str) (tag str)) -> bool (!io !exec !fs !try)
+  (let* ((src (cat wd "/" tag "_lib_drv.aln"))
+         (_w (write-file src (lib-qs-driver)))
+         (bd (sh/exec-cmd (list alien "-O2" "--verify-ir" "--caps" "ffi,io" "--target" target
+                                "--file" src "--out-obj" (cat wd "/" tag "_lib_drv.o")) "")))
+    (if (not (fx= (at bd 0) 0))
+      (progn (print (cat "[FAIL] " tag " library driver build: " (cat (at bd 1) (at bd 2)))) nil)
+      (build-guards cc target (plain-guards (lib-guard-names)) (cat wd "/" tag "_lib_guards.o")))))
+
+;; Run a linked library executable, require exit 0 and exactly 42, then lose each
+;; callee-saved register in turn. link holds everything but the guards, and run is the
+;; runner prefix, so the faults prove the program reaches every guarded export.
+(def- check-lib-exe ((cc (list str)) (target str) (exe str) (link (list str)) (run (list str))
+                     (wd str) (lbl str)) -> i64 (!io !exec !fs !try)
+  (let* ((r (sh/exec-cmd (append run (list exe)) ""))
+         (f (ck (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "42"))
+                (cat lbl " run == 42 (init, entry, detach, shutdown)")
+                (cat "rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2))))
+         (missed (check-guard-faults cc target (plain-guards (lib-guard-names)) link run wd)))
+    (+ f (ck (equal missed "") (cat lbl " guards see every lost callee-saved register") missed))))
+
+;; Link and run the audited AArch64 Linux objects, with a real libc when one is present
+;; and freestanding otherwise.
+(def- link-run-a64-linux-objs ((alien str) (host-sm str) (runner str) (wd str) (cc (list str))
+                               (e1 str) (e2 str) (el str)) -> i64 (!io !exec !fs !fs-ro !try)
   (cond
     ((fx= (len runner) 0)
-     (print "[SKIP] a64-obj-link-run: qemu-aarch64 not found")
-     0)
+     (skip-or-fail "a64-obj-link-run" "qemu-aarch64 not found"))
     (t
-     (let ((cc-cmd (find-a64-linux-cc host-sm wd)))
-       (if (null cc-cmd)
-         (progn
-           (print "[SKIP] a64-obj-link-run: aarch64 C linker not found")
-           0)
-         (let* ((x1 (cat wd "/a64_obj_o1_exe"))
-                (x2 (cat wd "/a64_obj_o2_exe"))
-                (xl (cat wd "/a64_lib_qs_exe"))
-                (hc (cat wd "/a64_lib_host.c"))
-                (_w (write-file hc (lib-qs-c-host)))
-                (l1 (sh/exec-cmd (append cc-cmd (list e1 "-lpthread" "-lm" "-o" x1)) ""))
-                (l2 (sh/exec-cmd (append cc-cmd (list e2 "-lpthread" "-lm" "-o" x2)) ""))
-                (ll (sh/exec-cmd (append cc-cmd (list hc el "-lpthread" "-lm" "-o" xl)) ""))
-                (f0 (+ (ck (fx= (at l1 0) 0) "a64 ELF64 --out-obj -O1 C link" (cat (at l1 1) (at l1 2)))
-                       (ck (fx= (at l2 0) 0) "a64 ELF64 --out-obj -O2 C link" (cat (at l2 1) (at l2 2)))
-                       (ck (fx= (at ll 0) 0) "a64 ELF64 --lib --out-obj C link" (cat (at ll 1) (at ll 2))))))
-           (if (fx> f0 0)
-             f0
-             (let ((r1 (run-a64 runner (list x1)))
-                   (r2 (run-a64 runner (list x2)))
-                   (rl (run-a64 runner (list xl))))
-               (+ (ck (fx= (at r1 0) 42) "a64 ELF64 --out-obj -O1 run exit == 42" (cat (at r1 1) (at r1 2)))
-                  (ck (fx= (at r2 0) 42) "a64 ELF64 --out-obj -O2 run exit == 42" (cat (at r2 1) (at r2 2)))
-                  (ck (and (fx= (at rl 0) 0) (equal (s/trim (at rl 1)) "42"))
-                      "a64 ELF64 --lib --out-obj C host run == 42" (cat (at rl 1) (at rl 2))))))))))))
+     (let* ((cmds (a64-linux-ccs host-sm cc))
+            (libc (find-libc-cc cmds wd))
+            (tool (if (null libc) (if (null cmds) nil (car cmds)) libc)))
+       (if (null tool)
+         (if (no-skip?)
+           (ck nil "a64 ELF64 --lib link and run" "no aarch64-linux-gnu-gcc or clang with ld.lld, under --no-skip/ALIEN_NO_SKIP/ALIEN_STRICT_TESTS")
+           (progn (print "[SKIP] a64-obj-link-run: aarch64-linux-gnu-gcc and clang with ld.lld not found") 0))
+         (let* ((run (if (equal runner "native") nil (list runner)))
+                (ok (build-lib-driver alien tool "aarch64-linux" wd "a64"))
+                (drv (cat wd "/a64_lib_drv.o"))
+                (guards (cat wd "/a64_lib_guards.o"))
+                (xl (cat wd "/a64_lib_qs_exe")))
+           (cond
+             ((not ok) (ck nil "a64 ELF64 --lib driver and guards build" ""))
+             ((null libc)
+              (let* ((rsrc (cat wd "/a64_rt_stub.s"))
+                     (robj (cat wd "/a64_rt_stub.o"))
+                     (_w (write-file rsrc (a64-rt-stub)))
+                     (ba (sh/exec-cmd (append tool (list "-c" rsrc "-o" robj)) ""))
+                     (x1 (cat wd "/a64_obj_o1_exe"))
+                     (x2 (cat wd "/a64_obj_o2_exe"))
+                     (link (list "-nostdlib" "-static" robj drv el))
+                     (mk (lambda (objs out)
+                           (if (fx= (at ba 0) 0)
+                             (sh/exec-cmd (append tool (append (list "-nostdlib" "-static" robj) (append objs (list "-o" out)))) "")
+                             ba)))
+                     (l1 (mk (list e1) x1))
+                     (l2 (mk (list e2) x2))
+                     (ll (mk (list guards drv el) xl))
+                     ;; The libc run that did not take place counts on its own in s0, never in
+                     ;; f0. A strict skip failure therefore can't suppress the freestanding
+                     ;; object runs, the library run, or the register guards below, although
+                     ;; s0 still makes the suite exit non-zero at the end.
+                     (s0 (skip-or-fail "a64-libc-run" "AArch64 libc not found"))
+                     (f0 (+ (ck (fx= (at l1 0) 0) "a64 ELF64 --out-obj -O1 freestanding link (no AArch64 libc present)" (cat (at l1 1) (at l1 2)))
+                            (ck (fx= (at l2 0) 0) "a64 ELF64 --out-obj -O2 freestanding link" (cat (at l2 1) (at l2 2)))
+                            (ck (fx= (at ll 0) 0) "a64 ELF64 --lib freestanding link" (cat (at ll 1) (at ll 2))))))
+                (if (fx> f0 0)
+                  (+ s0 f0)
+                  (let ((r1 (run-a64 runner (list x1)))
+                        (r2 (run-a64 runner (list x2))))
+                    (+ s0
+                       (ck (fx= (at r1 0) 42) "a64 ELF64 --out-obj -O1 freestanding run exit == 42 (pmap inline)" (cat (at r1 1) (at r1 2)))
+                       (ck (fx= (at r2 0) 42) "a64 ELF64 --out-obj -O2 freestanding run exit == 42 (pmap inline)" (cat (at r2 1) (at r2 2)))
+                       (check-lib-exe tool "aarch64-linux" xl link run wd "a64 ELF64 --lib freestanding"))))))
+             (t
+              (let* ((x1 (cat wd "/a64_obj_o1_exe"))
+                     (x2 (cat wd "/a64_obj_o2_exe"))
+                     (link (list drv el "-lpthread" "-lm"))
+                     (l1 (sh/exec-cmd (append libc (list e1 "-lpthread" "-lm" "-o" x1)) ""))
+                     (l2 (sh/exec-cmd (append libc (list e2 "-lpthread" "-lm" "-o" x2)) ""))
+                     (ll (sh/exec-cmd (append libc (cons guards (append link (list "-o" xl)))) ""))
+                     (f0 (+ (ck (fx= (at l1 0) 0) "a64 ELF64 --out-obj -O1 link" (cat (at l1 1) (at l1 2)))
+                            (ck (fx= (at l2 0) 0) "a64 ELF64 --out-obj -O2 link" (cat (at l2 1) (at l2 2)))
+                            (ck (fx= (at ll 0) 0) "a64 ELF64 --lib link" (cat (at ll 1) (at ll 2))))))
+                (if (fx> f0 0)
+                  f0
+                  (let ((r1 (run-a64 runner (list x1)))
+                        (r2 (run-a64 runner (list x2))))
+                    (+ (ck (fx= (at r1 0) 42) "a64 ELF64 --out-obj -O1 run exit == 42" (cat (at r1 1) (at r1 2)))
+                       (ck (fx= (at r2 0) 42) "a64 ELF64 --out-obj -O2 run exit == 42" (cat (at r2 1) (at r2 2)))
+                       (check-lib-exe libc "aarch64-linux" xl link run wd "a64 ELF64 --lib")))))))))))))
 
-;; Link and execute Apple Silicon Mach-O 64 `--out-obj` and `--lib` objects natively on Darwin arm64 hosts.
-(def- link-run-darwin-objs ((host-sm str) (wd str) (m1 str) (m2 str) (ml str)) -> i64 (!io !exec !fs)
+;; Link and run the audited Mach-O objects natively on a Darwin arm64 host. Other hosts
+;; skip this check by platform, because the Mach-O audits above already ran there.
+(def- link-run-darwin-objs ((alien str) (host-sm str) (wd str) (cc (list str))
+                            (m1 str) (m2 str) (ml str)) -> i64 (!io !exec !fs !fs-ro !try)
   (if (not (equal host-sm "Darwin arm64"))
-    (progn
-      (print "[SKIP] macho-obj-link-run: Darwin arm64 host / clang -arch arm64 not available")
-      0)
-    (let ((cl (find-tool "clang")))
-      (if (fx= (len cl) 0)
-        (progn
-          (print "[SKIP] macho-obj-link-run: clang not found")
-          0)
-        (let* ((x1 (cat wd "/macho_obj_o1_exe"))
+    (progn (print "[SKIP] macho-obj-link-run: Darwin arm64 host not available") 0)
+    (let* ((cl (find-tool "clang"))
+           ;; An explicit CC wins on the native host; otherwise clang -arch arm64 is the linker.
+           (base (cond ((stringp (sh/getenv "CC")) cc)
+                       ((fx> (len cl) 0) (list cl))
+                       (t nil)))
+           (tool (if (null base) nil (append base (list "-arch" "arm64")))))
+      (if (null tool)
+        (if (no-skip?)
+          (ck nil "darwin Mach-O link and run" "clang not found, under --no-skip/ALIEN_NO_SKIP/ALIEN_STRICT_TESTS")
+          (progn (print "[SKIP] macho-obj-link-run: clang not found") 0))
+        (let* ((ok (build-lib-driver alien tool "aarch64-apple-darwin" wd "macho"))
+               (drv (cat wd "/macho_lib_drv.o"))
+               (guards (cat wd "/macho_lib_guards.o"))
+               (x1 (cat wd "/macho_obj_o1_exe"))
                (x2 (cat wd "/macho_obj_o2_exe"))
                (xl (cat wd "/macho_lib_qs_exe"))
-               (hc (cat wd "/macho_lib_host.c"))
-               (_w (write-file hc (lib-qs-c-host)))
-               (l1 (sh/exec-cmd (list cl "-arch" "arm64" m1 "-o" x1) ""))
-               (l2 (sh/exec-cmd (list cl "-arch" "arm64" m2 "-o" x2) ""))
-               (ll (sh/exec-cmd (list cl "-arch" "arm64" hc ml "-o" xl) ""))
-               (f0 (+ (ck (fx= (at l1 0) 0) "darwin Mach-O --out-obj -O1 link" (cat (at l1 1) (at l1 2)))
-                      (ck (fx= (at l2 0) 0) "darwin Mach-O --out-obj -O2 link" (cat (at l2 1) (at l2 2)))
-                      (ck (fx= (at ll 0) 0) "darwin Mach-O --lib --out-obj link" (cat (at ll 1) (at ll 2))))))
-          (if (fx> f0 0)
-            f0
-            (let ((r1 (sh/exec-cmd (list x1) ""))
-                  (r2 (sh/exec-cmd (list x2) ""))
-                  (rl (sh/exec-cmd (list xl) "")))
-              (+ (ck (fx= (at r1 0) 42) "darwin Mach-O --out-obj -O1 run exit == 42" (cat (at r1 1) (at r1 2)))
-                 (ck (fx= (at r2 0) 42) "darwin Mach-O --out-obj -O2 run exit == 42" (cat (at r2 1) (at r2 2)))
-                 (ck (and (fx= (at rl 0) 0) (equal (s/trim (at rl 1)) "42"))
-                     "darwin Mach-O --lib --out-obj C host run == 42" (cat (at rl 1) (at rl 2)))))))))))
+               (link (list drv ml)))
+          (if (not ok)
+            (ck nil "darwin Mach-O --lib driver and guards build" "")
+            (let* ((l1 (sh/exec-cmd (append tool (list m1 "-o" x1)) ""))
+                   (l2 (sh/exec-cmd (append tool (list m2 "-o" x2)) ""))
+                   (ll (sh/exec-cmd (append tool (cons guards (append link (list "-o" xl)))) ""))
+                   (f0 (+ (ck (fx= (at l1 0) 0) "darwin Mach-O --out-obj -O1 link" (cat (at l1 1) (at l1 2)))
+                          (ck (fx= (at l2 0) 0) "darwin Mach-O --out-obj -O2 link" (cat (at l2 1) (at l2 2)))
+                          (ck (fx= (at ll 0) 0) "darwin Mach-O --lib link" (cat (at ll 1) (at ll 2))))))
+              (if (fx> f0 0)
+                f0
+                (let ((r1 (sh/exec-cmd (list x1) ""))
+                      (r2 (sh/exec-cmd (list x2) "")))
+                  (+ (ck (fx= (at r1 0) 42) "darwin Mach-O --out-obj -O1 run exit == 42" (cat (at r1 1) (at r1 2)))
+                     (ck (fx= (at r2 0) 42) "darwin Mach-O --out-obj -O2 run exit == 42" (cat (at r2 1) (at r2 2)))
+                     (check-lib-exe tool "aarch64-apple-darwin" xl link nil wd "darwin Mach-O --lib")))))))))))
 
 ;; Verify eager-only AArch64 builds contain zero `xa_qs*`/`xqp_*` symbols and zero dead NOP triplets.
 (def- check-a64-eager-only ((alien str) (runner str) (wd str)) -> i64 (!io !exec !fs)
@@ -561,9 +698,7 @@
                         (cat "a64 eager-only --bin zero dead NOP triplets (-O1=" (str n1) ", -O2=" (str n2) ")")
                         (cat "n1=" (str n1) " n2=" (str n2))))))
         (if (fx= (len runner) 0)
-          (progn
-            (print "[SKIP] a64-eager-run: qemu-aarch64 not found")
-            f1)
+          (+ f1 (skip-or-fail "a64-eager-run" "qemu-aarch64 not found"))
           (let ((r1 (run-a64 runner (list b1 "--call" "main")))
                 (r2 (run-a64 runner (list b2 "--call" "main"))))
             (+ f1
@@ -573,7 +708,7 @@
                    "a64 eager-only -O2 run == 42" (cat (at r2 1) (at r2 2))))))))))
 
 ;; Check AArch64 ELF64 `.o` and Apple Mach-O 64 `.o` (macOS, iOS, and `--lib --lib-prefix p3_`) plus live linking.
-(def- check-a64-objs ((alien str) (host-sm str) (runner str) (wd str)) -> i64 (!io !exec !fs)
+(def- check-a64-objs ((alien str) (host-sm str) (runner str) (wd str) (cc (list str))) -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((src (cat wd "/a64_obj_dag.aln"))
          (lsrc (cat wd "/a64_lib_qs.aln"))
          (e1 (cat wd "/a64_dag_o1.o"))
@@ -608,8 +743,8 @@
          (audit-macho-obj m2 "darwin-dag-o2" 3000)
          (audit-macho-obj mi "ios-dag-o1" 3000)
          (audit-macho-obj ml "darwin-lib-qs" 600)
-         (link-run-a64-linux-objs host-sm runner wd e1 e2 el)
-         (link-run-darwin-objs host-sm wd m1 m2 ml)))))
+         (link-run-a64-linux-objs alien host-sm runner wd cc e1 e2 el)
+         (link-run-darwin-objs alien host-sm wd cc m1 m2 ml)))))
 
 ;; Compile and verify `opus_r16_static_quote_split_parts.aln` on `aarch64-linux` (exact output + init ALLOC_BYTES).
 (def- check-split-parts ((alien str) (runner str) (wd str)) -> i64 (!io !exec !fs)
@@ -623,8 +758,7 @@
     (cond
       ((fx> f0 0) f0)
       ((fx= (len runner) 0)
-       (print "[SKIP] a64-split-parts-run: qemu-aarch64 not found")
-       0)
+       (skip-or-fail "a64-split-parts-run" "qemu-aarch64 not found"))
       (t
        (let* ((exp "(t 880 440 30 1320 t t t t 8128 8001 14 182 2415)")
               (r1 (run-a64 runner (list b1 "--gc-stats" "--call" "main")))
@@ -639,23 +773,26 @@
                 (at r1 2))))))))
 
 ;; Run all AArch64 & Mach-O static-quote DAG tests.
-(def- run-all ((alien str) (wd str)) -> i64 (!io !exec !fs)
+(def- run-all ((alien str) (wd str) (cc (list str))) -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((host-sm (host-uname-sm))
          (runner (a64-linux-runner host-sm)))
     (+ (check-a64-bin-dag alien runner wd "small" 0)
        (check-a64-bin-dag alien runner wd "fused" 66)
        (check-a64-eager-only alien runner wd)
-       (check-a64-objs alien host-sm runner wd)
+       (check-a64-objs alien host-sm runner wd cc)
        (check-split-parts alien runner wd))))
 
 ;; Entry point: create isolated scratch dir (or use CLI work-dir) and run all checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien (env-or "ALIEN" "./build/alien"))
+         ;; Resolving CC first means an invalid explicit CC fails before any temp dir exists.
+         (cc (ch/cc-command))
          (args (cli-args))
-         (fails (if (pairp args)
-                  (let ((_m (sh/mkdir-p (car args))))
-                    (run-all alien (car args)))
-                  (sh/with-temp-dir "p3_a64_qs" (lambda (wd) (run-all alien wd))))))
+         (wd (cli-workdir args))
+         (fails (if (not (null wd))
+                  (let ((_m (sh/mkdir-p wd)))
+                    (run-all alien wd cc))
+                  (sh/with-temp-dir "p3_a64_qs" (lambda (wd) (run-all alien wd cc))))))
     (print (if (fx= fails 0)
              "p3_a64_static_quote_test: PASS"
              (cat "p3_a64_static_quote_test: FAIL (" (str fails) ")")))

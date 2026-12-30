@@ -12,14 +12,32 @@
 
 (import sh :as sh)
 (import str :as s)
-(import compiler_test_io :only (skip-chk))
 (import compiler_test_util :only (count-str))
+(import ml.cabi_harness :as ch)
+(import ml.cabi_callee_guard :only (plain-guards build-guards check-guard-faults))
 
 ;; Check `ok`, printing `[PASS]` or `[FAIL]` and returning updated failure count.
 (def- chk ((lbl str) (ok bool) (detail str) (fail i64)) -> i64 !io
   (if ok
     (progn (print (cat "  [PASS] " lbl)) fail)
     (progn (print (cat "  [FAIL] " lbl " :: " detail)) (fx+ fail 1))))
+
+;; True when a missing optional tool or host capability must fail instead of skipping.
+;; Only explicit requests count: --no-skip in argv, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS
+;; set to a non-empty value other than "0". Plain CI=true or CI=1 still prints [SKIP].
+(def- no-skip? () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
+;; Print [SKIP] for an unavailable optional host tool and keep the failure count, or
+;; count one failure under the explicit no-skip rule above. This local copy replaces
+;; the unconditional shared skip helper, which this file leaves untouched.
+(def- skip-chk ((lbl str) (tool str) (fail i64)) -> i64 (!io !exec)
+  (if (no-skip?)
+    (progn (print (cat "  [FAIL] " lbl ": " tool " not found under --no-skip/ALIEN_NO_SKIP/ALIEN_STRICT_TESTS")) (fx+ fail 1))
+    (progn (print (cat "  [SKIP] " lbl ": " tool " not found")) fail)))
 
 ;; Extract the user-code disassembly slice strictly preceding `<xa_init_program>:` (excludes all runtime routines).
 (def- user-code-disasm ((dt str)) -> str
@@ -156,33 +174,66 @@
       "  (if (and (> p 0) (fx>= n 0) (fx<= n 4096)) (scan-loop p 0 n 7) 0))"
       "(export-c \"s6_leaf_hash\" s6-leaf-hash ((p c-ptr) (n i32)) -> u64)"
       "(def s6-leaf-mix ((a int) (b int)) -> int"
-      "  (u64* (u64-rotl (u64+ a b) 13) 11400714819323198485))"
+      "  (u64* (u64-rotl (u64+ (u64* a 3) b) 13) 11400714819323198485))"
       "(export-c \"s6_leaf_mix\" s6-leaf-mix ((a u64) (b u64)) -> u64)")
     "\n"))
 
-;; Minimal C driver linking against the leaf C-ABI `.o` to assert exact runtime return values for both exports.
-(def- leaf-c-driver () -> str
+;; Pure Alien driver for the compiled leaf `--lib` object. Every call goes through a
+;; register guard from lib/ml/cabi_callee_guard.aln, and the driver only prints what the
+;; real exported s6_leaf_hash and s6_leaf_mix returned; this suite compares that line
+;; against fixed values computed independently of the fixture.
+(def- leaf-driver-src () -> str
   (string-join
     (list
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "extern uint64_t s6_leaf_hash(const uint8_t *p, int32_t n);"
-      "extern uint64_t s6_leaf_mix(uint64_t a, uint64_t b);"
-      "static uint64_t rotl64(uint64_t x, unsigned r) { return (x << r) | (x >> (64 - r)); }"
-      "int main(void) {"
-      "  const uint8_t buf[4] = {10, 20, 30, 40};"
-      "  uint64_t eh = 7;"
-      "  for (int i = 0; i < 4; i++) eh = rotl64(eh + buf[i], 5) * 31ULL;"
-      "  uint64_t em = rotl64(11ULL + 22ULL, 13) * 11400714819323198485ULL;"
-      "  uint64_t gh = s6_leaf_hash(buf, 4);"
-      "  uint64_t gm = s6_leaf_mix(11ULL, 22ULL);"
-      "  if (gh != eh || gm != em || s6_leaf_hash(buf, -1) != 0) {"
-      "    printf(\"MISMATCH gh=%llu eh=%llu gm=%llu em=%llu\\n\", (unsigned long long)gh, (unsigned long long)eh, (unsigned long long)gm, (unsigned long long)em);"
-      "    return 1;"
-      "  }"
-      "  printf(\"OK\\n\"); return 0;"
-      "}")
+      "(extern-c lib-init \"guard_alien_lib_init\" () -> i32)"
+      "(extern-c lib-detach \"guard_alien_lib_thread_detach\" () -> i32)"
+      "(extern-c lib-shutdown \"guard_alien_lib_shutdown\" () -> i32)"
+      "(extern-c leaf-hash \"guard_s6_leaf_hash\" ((p c-ptr) (n i32)) -> u64)"
+      "(extern-c leaf-mix \"guard_s6_leaf_mix\" ((a u64) (b u64)) -> u64)"
+      "(def main () -> i64 (!io !ffi)"
+      "  (let* ((i (lib-init)) (buf (ffi-alloc-buf 4))"
+      "         (_a (ffi-write-u8 buf 0 10)) (_b (ffi-write-u8 buf 1 20))"
+      "         (_c (ffi-write-u8 buf 2 30)) (_d (ffi-write-u8 buf 3 40))"
+      "         (gh (leaf-hash buf 4)) (gm (leaf-mix 11 22)) (neg (leaf-hash buf -1))"
+      "         (gm2 (leaf-mix 123 456)) (gh0 (leaf-hash buf 0))"
+      "         (d (lib-detach)) (s (lib-shutdown)))"
+      "    (print (cat (str i) \" \" (str gh) \" \" (str gm) \" \" (str neg) \" \""
+      "                (str gm2) \" \" (str gh0) \" \" (str d) \" \" (str s)))"
+      "    (ffi-free-buf buf 4)"
+      "    0))")
     "\n"))
+
+;; Link the audited x86-64 leaf `--lib` object with the guarded Pure Alien driver and run
+;; it. The expected line is init, hash(10 20 30 40), mix(11, 22), hash(-1), mix(123, 456),
+;; hash(0), detach, shutdown, with the hash and mix constants fixed here. The guard
+;; faults then lose each callee-saved register in turn, which proves the program really
+;; reaches every guarded export. The C compiler only assembles guards and links.
+(def- test-leaf-live ((alien str) (dir str) (cc (list str)) (lx str) (fail i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null cc)
+    (if (no-skip?)
+      (chk "T7 leaf C-ABI live execution" nil "no C compiler (cc, gcc or clang) to link it, under --no-skip/ALIEN_NO_SKIP/ALIEN_STRICT_TESTS" fail)
+      (skip-chk "T7 leaf C-ABI live execution" "cc, gcc or clang" fail))
+    (let* ((dsrc (cat dir "/s6_leaf_drv.aln"))
+           (_w (write-file dsrc (leaf-driver-src)))
+           (dobj (cat dir "/s6_leaf_drv.o"))
+           (guards (cat dir "/s6_leaf_guards.o"))
+           (exe (cat dir "/s6_leaf_drv"))
+           (names (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown" "s6_leaf_hash" "s6_leaf_mix"))
+           (bd (run-alien alien (list "-O2" "--verify-ir" "--caps" "ffi,io" "--target" "x86-64-linux" "--file" dsrc "--out-obj" dobj)))
+           (bg (and (fx= (at bd 0) 0) (build-guards cc "x86-64-linux" (plain-guards names) guards)))
+           (link (list "-O2" dobj lx "-lpthread" "-lm"))
+           (lc (if bg (sh/exec-cmd (append cc (cons guards (append link (list "-o" exe)))) "") (vec 1 "" "guards or driver did not build")))
+           (f1 (chk "T7 leaf driver links against the audited --lib object" (fx= (at lc 0) 0)
+                 (cat (cat (at bd 1) (at bd 2)) (cat (at lc 1) (at lc 2))) fail)))
+      (if (not (fx= (at lc 0) 0))
+        f1
+        (let* ((rc (sh/exec-cmd (list exe) ""))
+               (want "0 16482046644992 7267485024856858624 0 16778555004305121280 7 0 0")
+               (f2 (chk "T7 leaf C-ABI live execution (real s6_leaf_hash + s6_leaf_mix == fixed values)"
+                     (and (fx= (at rc 0) 0) (equal (s/trim (at rc 1)) want))
+                     (cat "rc=" (str (at rc 0)) " out=" (at rc 1) " want=" want " err=" (at rc 2)) f1))
+               (missed (check-guard-faults cc "x86-64-linux" (plain-guards names) link nil dir)))
+          (chk "T7 leaf guards see every lost callee-saved register" (equal missed "") missed f2))))))
 
 ;; Wasm32 fixture exercising all 5 wide load offsets (22/35/43/51/59), subtag-120 `vecp`, and `neon_a_n11` cons/vec match.
 (def- wasm-fixture-src () -> str
@@ -326,7 +377,7 @@
       (test-f64-box-sink-os alien dir))))
 
 ;; Verify T3 (AIR-L dead `(data ...)` shaking + M4b literal shaking) and T7 (Leaf C-ABI shaking + live C-ABI run).
-(def- test-dead-data-and-leaf ((alien str) (dir str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+(def- test-dead-data-and-leaf ((alien str) (dir str) (cc (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((dsrc (cat dir "/s6_dead.aln"))
          (_w1 (write-file dsrc (dead-data-fixture-src)))
          (airp (cat dir "/s6_dead.airl"))
@@ -360,19 +411,8 @@
                       (ok-a (and (fx= (at na 0) 0) (not (s/contains (at na 1) "rt_cstr_to_num")) (s/contains (at na 1) "xa_lf_fast_s6_leaf_hash"))))
                  (chk "T7 x86-64 + aarch64 leaf .o shake rt_cstr_to_num & keep fast leaf" (and ok-x ok-a) (cat (at nx 1) (at na 1)) f3))
                (skip-chk "T7 nm symbol shake audit" "nm" f3)))
-         (cc-bin (sh/which "cc")))
-    (cond
-      ((not (fx= (at blx 0) 0)) f4)
-      ((stringp cc-bin)
-       (let* ((csrc (cat dir "/leaf_drv.c"))
-              (cexe (cat dir "/leaf_drv"))
-              (_wc (write-file csrc (leaf-c-driver)))
-              (lc (sh/exec-cmd (list cc-bin "-O2" csrc lx "-o" cexe) ""))
-              (rc (if (fx= (at lc 0) 0) (sh/exec-cmd (list cexe) "") lc)))
-         (chk "T7 leaf C-ABI live execution (s6_leaf_hash + s6_leaf_mix)"
-           (and (fx= (at rc 0) 0) (equal (s/trim (at rc 1)) "OK"))
-           (cat "rc=" (str (at rc 0)) " out=" (at rc 1) " err=" (at rc 2)) f4)))
-      (t (skip-chk "T7 leaf C-ABI live C execution" "cc" f4)))))
+         )
+    (if (not (fx= (at blx 0) 0)) f4 (test-leaf-live alien dir cc lx f4))))
 
 ;; Node.js WASI preview1 runner that executes a standalone wasm32-wasi module's `_start`.
 (def- wasi-node-runner () -> str
@@ -444,9 +484,11 @@
 ;; Entry point for Wave S6 regression test suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien "./build/alien")
+         ;; Resolving CC first means an invalid explicit CC fails before any temp dir exists.
+         (cc (ch/cc-command))
          (dir (sh/mktemp-dir "wave_s6_test"))
          (f1 (test-native-parity alien dir 0))
-         (f2 (test-dead-data-and-leaf alien dir f1))
+         (f2 (test-dead-data-and-leaf alien dir cc f1))
          (fail (test-wasm32 alien dir f2))
          (_rm (sh/rm-rf dir)))
     (print (cat "=== wave_s6_size_opt_test: FAIL=" (str fail) " ==="))

@@ -25,9 +25,10 @@
           nil))))
 
   ;; Execute an emitted native ELF (optionally under qemu) and check exact exit code.
+  ;; Bounded by sh/exec-timeout (5s) so a hung ELF turns RED instead of wedging the suite.
   (def run-elf-expect ((elf str) (runner (? str)) (desc str) (want i64)) -> bool (!io !exec)
     (let* ((argv (if (null runner) (list elf) (list runner elf)))
-           (res (sh/exec-cmd argv ""))
+           (res (sh/exec-timeout 5 nil argv ""))
            (rc (at res 0)))
       (if (fx= rc want)
         t

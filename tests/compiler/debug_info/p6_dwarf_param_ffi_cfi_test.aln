@@ -6,6 +6,7 @@
 ;; 4) Android aarch64-linux-android & x86-64-linux-android .eh_frame + .rela.eh_frame parity with 0-byte .text/.data/.bss drift
 
 (import sh)
+(import ml.cabi_harness :as ch)
 (import compiler_test_util :only (count-str rd-u-loop))
 
 ;; Run `argv` via sys-exec and return `(rc . combined-stdout-stderr)`.
@@ -23,21 +24,55 @@
     ((sh/safe-exe-p (car cands)) (car cands))
     (t (find-tool (cdr cands)))))
 
+;; First of `names` that the vetted resolver finds, or nil. It searches the vetted
+;; absolute PATH entries in order before it falls back to `sh/which`, so a toolchain
+;; the caller put on PATH wins over whatever a fixed location happens to hold.
+(def- find-tool-name ((names (list str))) -> any (!fs-ro !exec !try)
+  (if (null names)
+    nil
+    (let ((hit (ch/resolve-exe-path (car names))))
+      (if (null hit) (find-tool-name (cdr names)) hit))))
+
+;; Resolve an LLVM tool by name first and by fixed location only after that. Strict
+;; mode turns a missing tool into a failure, so a host that carries LLVM on PATH
+;; under some other prefix, or only under a versioned name such as
+;; `llvm-dwarfdump-21`, has to count as having the tool rather than as lacking it.
+(def- find-llvm-tool ((name str)) -> any (!fs-ro !exec !try)
+  (let ((hit (find-tool-name (list name (cat name "-23") (cat name "-22") (cat name "-21")
+                                   (cat name "-20") (cat name "-19") (cat name "-18")
+                                   (cat name "-17")))))
+    (if (null hit)
+      (find-tool (list (cat "/opt/llvm/bin/" name) (cat "/usr/bin/" name) (cat "/usr/local/bin/" name)))
+      hit)))
+
 ;; Locate `llvm-dwarfdump` if installed.
 (def- find-dwarfdump () -> any (!fs-ro !exec !try)
-  (find-tool (list "/opt/llvm/bin/llvm-dwarfdump" "/usr/bin/llvm-dwarfdump" "/usr/local/bin/llvm-dwarfdump")))
+  (find-llvm-tool "llvm-dwarfdump"))
 
 ;; Locate `llvm-readobj` if installed.
 (def- find-readobj () -> any (!fs-ro !exec !try)
-  (find-tool (list "/opt/llvm/bin/llvm-readobj" "/usr/bin/llvm-readobj" "/usr/local/bin/llvm-readobj")))
+  (find-llvm-tool "llvm-readobj"))
 
-;; Locate `gdb` if installed.
+;; True when a missing optional tool or host capability must fail instead of skipping.
+;; Only explicit requests count: --no-skip in argv, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS
+;; set to a non-empty value other than "0". Plain CI=true or CI=1 still prints [SKIP].
+(def- no-skip? () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
+;; Print [SKIP] for an unavailable optional host tool and return 0, or return 1
+;; under the explicit no-skip rule above.
+(def- skip-or-fail ((msg str)) -> i64 (!io !exec)
+  (if (no-skip?)
+    (progn (print (cat "[FAIL] " msg " under --no-skip/ALIEN_NO_SKIP/ALIEN_STRICT_TESTS")) 1)
+    (progn (print (cat "[SKIP] " msg)) 0)))
+
+;; Locate `gdb` if installed, by name on PATH first and by fixed location after that.
 (def- find-gdb () -> any (!fs-ro !exec !try)
-  (find-tool (list "/usr/local/bin/gdb" "/usr/bin/gdb")))
-
-;; Locate `cc` if installed.
-(def- find-cc () -> any (!fs-ro !exec !try)
-  (find-tool (list "/usr/bin/cc" "/usr/bin/gcc" "/usr/local/bin/cc")))
+  (let ((hit (find-tool-name (list "gdb"))))
+    (if (null hit) (find-tool (list "/usr/local/bin/gdb" "/usr/bin/gdb")) hit)))
 
 ;; Record a pass or fail with diagnostic detail; returns 0 on pass, 1 on fail.
 (def- chk ((name str) (ok bool) (detail str)) -> i64 !io
@@ -211,23 +246,27 @@
     "(export-c \"alien_get_cb\" get-cb () -> i64)\n"))
 
 ;; Sample C host exercising C callee-saved registers across an Alien export-c call.
+;; The one C caller in this suite, at 15 lines: gdb needs an independently compiled
+;; frame that holds callee-saved c1..c4 across alien_exported_entry.
 (def- c-host-source () -> str
-  (cat
-    "#include <stdint.h>\n"
-    "#include <stdio.h>\n"
-    "extern int64_t alien_lib_init(void);\n"
-    "extern int64_t alien_exported_entry(int64_t a, int64_t b);\n"
-    "__attribute__((noinline))\n"
-    "static int64_t c_caller(int64_t a, int64_t b, int64_t c1, int64_t c2, int64_t c3, int64_t c4) {\n"
-    "    int64_t r = alien_exported_entry(a, b);\n"
-    "    return r + c1 + c2 + c3 + c4;\n"
-    "}\n"
-    "int main(void) {\n"
-    "    alien_lib_init();\n"
-    "    int64_t res = c_caller(10, 20, 1111, 2222, 3333, 4444);\n"
-    "    printf(\"res=%lld\\n\", (long long)res);\n"
-    "    return 0;\n"
-    "}\n"))
+  (string-join
+    (list
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "extern int64_t alien_lib_init(void);"
+      "extern int64_t alien_exported_entry(int64_t a, int64_t b);"
+      "__attribute__((noinline))"
+      "static int64_t c_caller(int64_t a, int64_t b, int64_t c1, int64_t c2, int64_t c3, int64_t c4) {"
+      "  int64_t r = alien_exported_entry(a, b);"
+      "  return r + c1 + c2 + c3 + c4;"
+      "}"
+      "int main(void) {"
+      "  alien_lib_init();"
+      "  int64_t res = c_caller(10, 20, 1111, 2222, 3333, 4444);"
+      "  printf(\"res=%lld\\n\", (long long)res);"
+      "  return 0;"
+      "}")
+    "\n"))
 
 ;; Sample Wasm32 program with tail-position AND non-tail sibling shadowed inner let bindings in live Wasm locals.
 (def- wasm-shadow-program () -> str
@@ -303,7 +342,7 @@
                        (equal (coff-sec-bytes wb ".data") (coff-sec-bytes wbp ".data")))
                   ""))
          (f2 (if (null dd)
-               (progn (print "[SKIP] multi-block param llvm-dwarfdump --verify: llvm-dwarfdump not found") 0)
+               (skip-or-fail "multi-block param llvm-dwarfdump --verify: llvm-dwarfdump not found")
                (let* ((v1 (run-cmd (list dd "--verify" b1)))
                       (v2 (run-cmd (list dd "--verify" b2)))
                       (va (run-cmd (list dd "--verify" a64b)))
@@ -318,7 +357,7 @@
                              (fx+ (check-l1-no-stale-loc dd wino "Win64 COFF")
                                   (check-l1-no-stale-loc dd a64b "AArch64"))))))))
          (f3 (if (null gdb)
-               (progn (print "[SKIP] live gdb multi-block param test: gdb not found") 0)
+               (skip-or-fail "live gdb multi-block param test: gdb not found")
                (let* ((g1 (run-cmd (list gdb "-batch" "-ex" "break p1.aln:13" "-ex" "break p1.aln:7" "-ex" "run"
                                          "-ex" "p *p" "-ex" "p scale" "-ex" "p flag"
                                          "-ex" "continue" "-ex" "p *p" "-ex" "p scale" "-ex" "p i" "-ex" "p acc"
@@ -355,6 +394,319 @@
                                (not (has-str (cdr g4) "= 5\n")))
                           (cat (cdr g3) "\n" (cdr g4)))))))))
     (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
+
+;; Parse a decimal integer at `pos` in `s`, skipping leading spaces and stopping at
+;; the first character that is neither a space nor a digit.
+(def- parse-dec-loop ((s str) (pos i64) (acc i64)) -> i64
+  (if (fx>= pos (len s))
+    acc
+    (let ((c (char-code-at s pos)))
+      (cond
+        ((fx= c 32) (parse-dec-loop s (fx+ pos 1) acc))
+        ((and (fx>= c 48) (fx<= c 57)) (parse-dec-loop s (fx+ pos 1) (fx+ (fx* acc 10) (fx- c 48))))
+        (t acc)))))
+
+;; PC range `(low . high)` of exact symbol `name` in an llvm-readobj --symbols dump,
+;; or nil when the symbol or its Value/Size fields aren't there. The trailing " ("
+;; in the search keeps `alien_exported_entry` from matching the slow wrapper whose
+;; name merely ends with it.
+(def- symbol-range ((syms str) (name str)) -> any
+  (let ((i (string-find syms (cat "Name: " name " (") 0)))
+    (if (fx< i 0)
+      nil
+      (let* ((v (find-hex-after syms "Value:" i))
+             (si (if (null v) -1 (string-find syms "Size:" (cdr v)))))
+        (if (or (null v) (fx< si 0) (fx> (fx- si i) 256))
+          nil
+          (let ((size (parse-dec-loop syms (fx+ si 5) 0)))
+            (if (fx<= size 0) nil (cons (car v) (fx+ (car v) size)))))))))
+
+;; Accumulate the 8 lowercase hex digits of `n`, least-significant nibble first, in
+;; the shape llvm-dwarfdump prints FDE program counters.
+(def- hex8-loop ((n i64) (k i64) (acc (list str))) -> str
+  (if (fx= k 0)
+    (bytes-concat acc)
+    (let ((d (fxand n 15)))
+      (hex8-loop (fxshr n 4) (fx- k 1) (cons (substring "0123456789abcdef" d (fx+ d 1)) acc)))))
+
+;; `n` as exactly 8 lowercase hex digits.
+(def- hex8 ((n i64)) -> str
+  (hex8-loop n 8 nil))
+
+;; Earlier of two search hits `a` and `b`, treating -1 as absent and falling back to
+;; `lim` when both are absent.
+(def- earlier-or ((a i64) (b i64) (lim i64)) -> i64
+  (cond
+    ((and (fx< a 0) (fx< b 0)) lim)
+    ((fx< a 0) b)
+    ((fx< b 0) a)
+    (t (if (fx< a b) a b))))
+
+;; Only the `name` section of a frame dump, or nil when the dump has no such header.
+;; This slicing does the real separation, because llvm-dwarfdump aliases --eh-frame
+;; to --debug-frame and prints both sections for either flag.
+(def- frame-section ((txt str) (name str)) -> any
+  (let ((i (string-find txt (cat name " contents:") 0)))
+    (if (fx< i 0)
+      nil
+      (substring txt i
+        (earlier-or (string-find txt "\n.debug_frame contents:" (fx+ i 1))
+                    (string-find txt "\n.eh_frame contents:" (fx+ i 1))
+                    (len txt))))))
+
+;; The one FDE record in section `sec` whose PC range equals `rng` exactly, or nil
+;; when that range is missing or appears twice. The record runs to the next FDE or
+;; CIE, so no check below can borrow a line from a neighbouring function.
+(def- fde-block ((sec str) (rng any)) -> any
+  (let* ((needle (cat " pc=" (hex8 (car rng)) "..." (hex8 (cdr rng)) "\n"))
+         (i (string-find sec needle 0))
+         (again (if (fx< i 0) -1 (string-find sec needle (fx+ i 1)))))
+    (if (or (fx< i 0) (fx>= again 0))
+      nil
+      (let ((from (fx+ i (len needle))))
+        (substring sec i
+          (earlier-or (string-find sec " FDE cie=" from)
+                      (string-find sec " CIE\n" from)
+                      (len sec)))))))
+
+;; Split `txt` into newline-terminated lines, dropping empty lines.
+(def- fde-rows-loop ((blk str) (pos i64) (acc (list any))) -> (list any)
+  (let ((nl (string-find blk "\n" pos)))
+    (if (fx< nl 0)
+      (reverse acc)
+      (let* ((ln (substring blk pos nl))
+             (c (string-find ln ": CFA=" 0)))
+        (if (and (fx>= c 4) (equal (substring ln 0 4) "  0x"))
+          (let ((pc (parse-hex-loop ln 4 c 0))
+                (rule (substring ln (fx+ c 2) (len ln))))
+            (fde-rows-loop blk (fx+ nl 1) (cons (cons pc rule) acc)))
+          (fde-rows-loop blk (fx+ nl 1) acc))))))
+
+;; Check that decoded unwind rows have strictly increasing PCs inside [lo, hi), starting at lo.
+(def- rows-pcs-ok ((rows (list any)) (lo i64) (hi i64) (first bool) (prev i64)) -> bool
+  (cond
+    ((null rows) (not first))
+    (t (let ((pc (car (car rows))))
+         (and (if first (fx= pc lo) (fx> pc prev))
+              (fx< pc hi)
+              (rows-pcs-ok (cdr rows) lo hi nil pc))))))
+
+;; Convert decoded `(pc . rule)` rows into wrapper-relative `(rel-pc . rule)` pairs,
+;; and extract the rule strings and relative PCs for exact lockstep comparison.
+(def- rows-rel-pcs ((rows (list any)) (lo i64) (acc (list i64))) -> (list i64)
+  (if (null rows) (reverse acc) (rows-rel-pcs (cdr rows) lo (cons (fx- (car (car rows)) lo) acc))))
+
+(def- rows-rules ((rows (list any)) (acc (list str))) -> (list str)
+  (if (null rows) (reverse acc) (rows-rules (cdr rows) (cons (cdr (car rows)) acc))))
+
+;; Exact decoded unwind row sequence for a framed AArch64 wrapper with frame size `frame`.
+(def- a64-framed-rows ((frame i64)) -> (list str)
+  (let* ((p (cat "CFA=WSP+" (str frame) ": "))
+         (r0 "W29=[CFA-448], W30=[CFA-440]")
+         (r1 "W19=[CFA-432], W20=[CFA-424], W29=[CFA-448], W30=[CFA-440]")
+         (r2 "W19=[CFA-432], W20=[CFA-424], W21=[CFA-416], W22=[CFA-408], W29=[CFA-448], W30=[CFA-440]")
+         (r3 "W19=[CFA-432], W20=[CFA-424], W21=[CFA-416], W22=[CFA-408], W23=[CFA-400], W24=[CFA-392], W29=[CFA-448], W30=[CFA-440]")
+         (r4 "W19=[CFA-432], W20=[CFA-424], W21=[CFA-416], W22=[CFA-408], W23=[CFA-400], W24=[CFA-392], W25=[CFA-384], W26=[CFA-376], W29=[CFA-448], W30=[CFA-440]")
+         (r5 "W19=[CFA-432], W20=[CFA-424], W21=[CFA-416], W22=[CFA-408], W23=[CFA-400], W24=[CFA-392], W25=[CFA-384], W26=[CFA-376], W27=[CFA-368], W28=[CFA-360], W29=[CFA-448], W30=[CFA-440]")
+         (b0 (cat r5 ", B8=[CFA-352], B9=[CFA-344]"))
+         (b1 (cat b0 ", B10=[CFA-336], B11=[CFA-328]"))
+         (b2 (cat b1 ", B12=[CFA-320], B13=[CFA-312]"))
+         (b3 (cat b2 ", B14=[CFA-304], B15=[CFA-296]"))
+         (e0 (cat r5 ", B10=[CFA-336], B11=[CFA-328], B12=[CFA-320], B13=[CFA-312], B14=[CFA-304], B15=[CFA-296]"))
+         (e1 (cat r5 ", B12=[CFA-320], B13=[CFA-312], B14=[CFA-304], B15=[CFA-296]"))
+         (e2 (cat r5 ", B14=[CFA-304], B15=[CFA-296]")))
+    (list "CFA=WSP: W30=same"
+          (cat p "W30=same")
+          (cat p r0) (cat p r1) (cat p r2) (cat p r3) (cat p r4) (cat p r5)
+          (cat p b0) (cat p b1) (cat p b2) (cat p b3)
+          (cat p e0) (cat p e1) (cat p e2) (cat p r5)
+          (cat p "W19=[CFA-432], W20=[CFA-424], W21=[CFA-416], W22=[CFA-408], W23=[CFA-400], W24=[CFA-392], W25=[CFA-384], W26=[CFA-376], W27=[CFA-368], W28=[CFA-360], W30=same")
+          (cat p "W21=[CFA-416], W22=[CFA-408], W23=[CFA-400], W24=[CFA-392], W25=[CFA-384], W26=[CFA-376], W27=[CFA-368], W28=[CFA-360], W30=same")
+          (cat p "W23=[CFA-400], W24=[CFA-392], W25=[CFA-384], W26=[CFA-376], W27=[CFA-368], W28=[CFA-360], W30=same")
+          (cat p "W25=[CFA-384], W26=[CFA-376], W27=[CFA-368], W28=[CFA-360], W30=same")
+          (cat p "W27=[CFA-368], W28=[CFA-360], W30=same")
+          (cat p "W30=same")
+          "CFA=WSP: W30=same")))
+
+;; Exact decoded unwind row sequence for a framed x86-64 wrapper (`tail` adds the trailing RBP+216 row).
+(def- x64-framed-rows ((tail bool)) -> (list str)
+  (let* ((s0 "RIP=[CFA-8]")
+         (s1 "RBX=[CFA-16], RIP=[CFA-8]")
+         (s2 "RBX=[CFA-16], RBP=[CFA-24], RIP=[CFA-8]")
+         (s3 "RBX=[CFA-16], RBP=[CFA-24], R12=[CFA-32], RIP=[CFA-8]")
+         (s4 "RBX=[CFA-16], RBP=[CFA-24], R12=[CFA-32], R13=[CFA-40], RIP=[CFA-8]")
+         (s5 "RBX=[CFA-16], RBP=[CFA-24], R12=[CFA-32], R13=[CFA-40], R14=[CFA-48], RIP=[CFA-8]")
+         (s6 "RBX=[CFA-16], RBP=[CFA-24], R12=[CFA-32], R13=[CFA-40], R14=[CFA-48], R15=[CFA-56], RIP=[CFA-8]")
+         (base (list (cat "CFA=RSP+8: " s0) (cat "CFA=RSP+16: " s1) (cat "CFA=RSP+24: " s2)
+                     (cat "CFA=RSP+32: " s3) (cat "CFA=RSP+40: " s4) (cat "CFA=RSP+48: " s5)
+                     (cat "CFA=RSP+56: " s6) (cat "CFA=RSP+208: " s6) (cat "CFA=RSP+216: " s6)
+                     (cat "CFA=RBP+216: " s6) (cat "CFA=RSP+208: " s6) (cat "CFA=RSP+56: " s6)
+                     (cat "CFA=RSP+48: " s5) (cat "CFA=RSP+40: " s4) (cat "CFA=RSP+32: " s3)
+                     (cat "CFA=RSP+24: " s2) (cat "CFA=RSP+16: " s1) (cat "CFA=RSP+8: " s0)
+                     (cat "CFA=RBP+216: " s6) (cat "CFA=RSP+208: " s6))))
+    (if tail (append base (list (cat "CFA=RBP+216: " s6))) base)))
+
+;; Number of entries in `xs`.
+(def- list-len-loop ((xs (list any)) (n i64)) -> i64
+  (if (null xs) n (list-len-loop (cdr xs) (fx+ n 1))))
+
+;; True when every line in `lines` occurs exactly `n` times in `blk`. Exact counts
+;; matter here, because changing one of two identical offset lines shouldn't pass
+;; on the strength of the line that's still right.
+(def- lines-exact ((blk str) (lines (list str)) (n i64)) -> bool
+  (cond
+    ((null lines) t)
+    ((not (fx= (count-str blk (car lines) 0 0) n)) nil)
+    (t (lines-exact blk (cdr lines) n))))
+
+;; True when decoded row rules AND exact wrapper-relative PC offsets match the
+;; full per-PC CFA register, offset, and saved-register transition table for this
+;; wrapper spec (every row checked at its exact byte offset from symbol start).
+(def- wrapper-rows-match ((pcs (list i64)) (rules (list str)) (frame i64) (want-pcs (list i64)) (tail bool) (a64 bool)) -> bool
+  (and (equal pcs want-pcs)
+       (cond
+         ((fx= frame 0)
+          (equal rules (list (if a64 "CFA=WSP: W30=same" "CFA=RSP+8: RIP=[CFA-8]"))))
+         (a64 (equal rules (a64-framed-rows frame)))
+         (t (equal rules (x64-framed-rows tail))))))
+
+;; True when the FDE for one `(name frame rel-pcs tail)` spec in `sec` matches both
+;; its exact decoded unwind row table (every wrapper-relative PC, CFA register,
+;; CFA offset, and saved register) AND its raw DW_CFA_offset/restore instructions.
+(def- wrapper-fde-ok ((sec str) (syms str) (spec any) (offsets (list str)) (restores (list str)) (off-n i64) (a64 bool)) -> bool
+  (let* ((rng (symbol-range syms (nth 0 spec)))
+         (blk (if (null rng) nil (fde-block sec rng)))
+         (frame (nth 1 spec))
+         (want-pcs (nth 2 spec))
+         (tail (nth 3 spec))
+         (rows (if (stringp blk) (fde-rows-loop blk 0 nil) nil)))
+    (and (stringp blk)
+         (rows-pcs-ok rows (car rng) (cdr rng) t -1)
+         (wrapper-rows-match (rows-rel-pcs rows (car rng) nil) (rows-rules rows nil) frame want-pcs tail a64)
+         (if (fx= frame 0)
+           (and (fx= (count-str blk "DW_CFA_def_cfa" 0 0) 0)
+                (fx= (count-str blk "DW_CFA_offset" 0 0) 0)
+                (fx= (count-str blk "DW_CFA_restore" 0 0) 0))
+           (and (lines-exact blk offsets off-n)
+                (lines-exact blk restores 1)
+                (fx= (count-str blk "DW_CFA_offset" 0 0) (fx* off-n (list-len-loop offsets 0)))
+                (fx= (count-str blk "DW_CFA_restore" 0 0) (list-len-loop restores 0)))))))
+
+;; True when every wrapper spec matches its own FDE in `sec` and matches `other`
+;; row-for-row (proving .debug_frame and .eh_frame carry identical unwind tables).
+(def- wrappers-ok ((sec any) (other any) (syms str) (specs (list any)) (offsets (list str)) (restores (list str)) (off-n i64) (a64 bool)) -> bool
+  (cond
+    ((or (not (stringp sec)) (not (stringp other))) nil)
+    ((null specs) t)
+    (t (let* ((rng (symbol-range syms (nth 0 (car specs))))
+              (b1 (if (null rng) nil (fde-block sec rng)))
+              (b2 (if (null rng) nil (fde-block other rng))))
+         (and (stringp b1) (stringp b2)
+              (equal (fde-rows-loop b1 0 nil) (fde-rows-loop b2 0 nil))
+              (wrapper-fde-ok sec syms (car specs) offsets restores off-n a64)
+              (wrappers-ok sec other syms (cdr specs) offsets restores off-n a64))))))
+
+;; True when both frame sections of `obj` carry every wrapper's exact FDE row table.
+;; The two sections get separate llvm-dwarfdump invocations and separate slicing,
+;; while llvm-readobj supplies the symbol PC ranges that key each record to its wrapper.
+(def- object-frames-ok ((dd str) (ro str) (obj str) (specs (list any)) (offsets (list str)) (restores (list str)) (off-n i64) (a64 bool)) -> bool (!io !exec !try)
+  (let* ((df (run-cmd (list dd "--debug-frame" obj)))
+         (eh (run-cmd (list dd "--eh-frame" obj)))
+         (sy (run-cmd (list ro "--symbols" obj)))
+         (df-sec (frame-section (cdr df) ".debug_frame"))
+         (eh-sec (frame-section (cdr eh) ".eh_frame")))
+    (and (fx= (car df) 0) (fx= (car eh) 0) (fx= (car sy) 0)
+         (wrappers-ok df-sec eh-sec (cdr sy) specs offsets restores off-n a64)
+         (wrappers-ok eh-sec df-sec (cdr sy) specs offsets restores off-n a64))))
+
+;; Build an AArch64 framed wrapper's 23 exact wrapper-relative PCs: 12 prologue rows
+;; at +0..+44 (every 4 bytes) and 11 epilogue rows starting at `epi` (every 4 bytes).
+(def- a64-rel-pcs ((epi i64)) -> (list i64)
+  (list 0 4 8 12 16 20 24 28 32 36 40 44
+        epi (fx+ epi 4) (fx+ epi 8) (fx+ epi 12) (fx+ epi 16) (fx+ epi 20)
+        (fx+ epi 24) (fx+ epi 28) (fx+ epi 32) (fx+ epi 36) (fx+ epi 40)))
+
+;; Build an x86-64 framed wrapper's exact wrapper-relative PCs: prologue pushes at
+;; +0,+1,+2,+4,+6,+8,+10,+17, frame switch at `p1`,`p1+3`, epilogue at `e0`..`e0+18`,
+;; and cold-path tail rows at `c0` (plus `c1` when `c1 > 0`).
+(def- x64-rel-pcs ((p1 i64) (e0 i64) (c0 i64) (c1 i64)) -> (list i64)
+  (let ((base (list 0 1 2 4 6 8 10 17 p1 (fx+ p1 3)
+                    e0 (fx+ e0 7) (fx+ e0 9) (fx+ e0 11) (fx+ e0 13)
+                    (fx+ e0 15) (fx+ e0 16) (fx+ e0 17) (fx+ e0 18) c0)))
+    (if (fx> c1 0) (append base (list c1)) base)))
+
+;; AArch64 wrappers with exact `(name frame rel-pcs tail)` specs (shared by Linux & Android).
+(def- a64-wrapper-specs () -> (list any)
+  (list (list "alien_exported_entry" 0 (list 0) nil)
+        (list "xa_lf_fast_alien_exported_entry" 0 (list 0) nil)
+        (list "xa_lf_slow_alien_exported_entry" 496 (a64-rel-pcs 268) nil)
+        (list "alien_leaf_add" 0 (list 0) nil)
+        (list "xa_lf_fast_alien_leaf_add" 0 (list 0) nil)
+        (list "xa_lf_slow_alien_leaf_add" 496 (a64-rel-pcs 268) nil)
+        (list "alien_get_cb" 480 (a64-rel-pcs 224) nil)
+        (list "__alien_cb_0_cb_body" 480 (a64-rel-pcs 248) nil)))
+
+;; Linux x86-64 -O1 wrappers with exact `(name frame rel-pcs tail)` specs.
+(def- x64-wrapper-specs () -> (list any)
+  (list (list "alien_exported_entry" 0 (list 0) nil)
+        (list "xa_lf_fast_alien_exported_entry" 0 (list 0) nil)
+        (list "xa_lf_slow_alien_exported_entry" 216 (x64-rel-pcs 113 252 414 421) t)
+        (list "alien_leaf_add" 0 (list 0) nil)
+        (list "xa_lf_fast_alien_leaf_add" 0 (list 0) nil)
+        (list "xa_lf_slow_alien_leaf_add" 216 (x64-rel-pcs 113 252 414 0) nil)
+        (list "alien_get_cb" 216 (x64-rel-pcs 104 201 251 0) nil)
+        (list "__alien_cb_0_cb_body" 216 (x64-rel-pcs 108 1686 2303 0) nil)))
+
+;; Android x86-64 -O2 wrappers with exact `(name frame rel-pcs tail)` specs.
+(def- x64-android-wrapper-specs () -> (list any)
+  (list (list "alien_exported_entry" 0 (list 0) nil)
+        (list "xa_lf_fast_alien_exported_entry" 0 (list 0) nil)
+        (list "xa_lf_slow_alien_exported_entry" 216 (x64-rel-pcs 73 223 391 398) t)
+        (list "alien_leaf_add" 0 (list 0) nil)
+        (list "xa_lf_fast_alien_leaf_add" 0 (list 0) nil)
+        (list "xa_lf_slow_alien_leaf_add" 216 (x64-rel-pcs 73 223 391 398) t)
+        (list "alien_get_cb" 216 (x64-rel-pcs 64 168 219 0) nil)
+        (list "__alien_cb_0_cb_body" 216 (x64-rel-pcs 68 1460 1941 0) nil)))
+
+;; Exact AArch64 callee-saved CFA offset lines of a framed wrapper: X29/X30, then
+;; X19..X28, then D8..D15, each 8 bytes below the one before it.
+(def- a64-cfa-offsets () -> (list str)
+  (list "DW_CFA_offset: W29 -448\n" "DW_CFA_offset: W30 -440\n"
+        "DW_CFA_offset: W19 -432\n" "DW_CFA_offset: W20 -424\n"
+        "DW_CFA_offset: W21 -416\n" "DW_CFA_offset: W22 -408\n"
+        "DW_CFA_offset: W23 -400\n" "DW_CFA_offset: W24 -392\n"
+        "DW_CFA_offset: W25 -384\n" "DW_CFA_offset: W26 -376\n"
+        "DW_CFA_offset: W27 -368\n" "DW_CFA_offset: W28 -360\n"
+        "DW_CFA_offset_extended: B8 -352\n" "DW_CFA_offset_extended: B9 -344\n"
+        "DW_CFA_offset_extended: B10 -336\n" "DW_CFA_offset_extended: B11 -328\n"
+        "DW_CFA_offset_extended: B12 -320\n" "DW_CFA_offset_extended: B13 -312\n"
+        "DW_CFA_offset_extended: B14 -304\n" "DW_CFA_offset_extended: B15 -296\n"))
+
+;; Exact AArch64 restore lines matching those twenty saves.
+(def- a64-cfa-restores () -> (list str)
+  (list "DW_CFA_restore: W29\n" "DW_CFA_restore: W30\n"
+        "DW_CFA_restore: W19\n" "DW_CFA_restore: W20\n"
+        "DW_CFA_restore: W21\n" "DW_CFA_restore: W22\n"
+        "DW_CFA_restore: W23\n" "DW_CFA_restore: W24\n"
+        "DW_CFA_restore: W25\n" "DW_CFA_restore: W26\n"
+        "DW_CFA_restore: W27\n" "DW_CFA_restore: W28\n"
+        "DW_CFA_restore_extended: B8\n" "DW_CFA_restore_extended: B9\n"
+        "DW_CFA_restore_extended: B10\n" "DW_CFA_restore_extended: B11\n"
+        "DW_CFA_restore_extended: B12\n" "DW_CFA_restore_extended: B13\n"
+        "DW_CFA_restore_extended: B14\n" "DW_CFA_restore_extended: B15\n"))
+
+;; Exact x86-64 callee-saved CFA offset lines of a framed wrapper. Each one appears
+;; twice in the FDE, once in the prologue and again after the epilogue restores.
+(def- x64-cfa-offsets () -> (list str)
+  (list "DW_CFA_offset: RBX -16\n" "DW_CFA_offset: RBP -24\n"
+        "DW_CFA_offset: R12 -32\n" "DW_CFA_offset: R13 -40\n"
+        "DW_CFA_offset: R14 -48\n" "DW_CFA_offset: R15 -56\n"))
+
+;; Exact x86-64 restore lines matching those six saves.
+(def- x64-cfa-restores () -> (list str)
+  (list "DW_CFA_restore: RBX\n" "DW_CFA_restore: RBP\n"
+        "DW_CFA_restore: R12\n" "DW_CFA_restore: R13\n"
+        "DW_CFA_restore: R14\n" "DW_CFA_restore: R15\n"))
 
 ;; Verify Features 2 & 4: C callee-saved CFI in export-c wrappers + Android .eh_frame parity + live gdb C->Alien unwind.
 (def- test-ffi-cfi-and-android-eh ((alien str) (tmp str) (dd any) (ro any) (gdb any) (cc any)) -> i64 (!io !fs !exec !try)
@@ -395,7 +747,7 @@
                        (equal (elf-sec-bytes bx ".bss") (elf-sec-bytes bxp ".bss")))
                   ""))
          (f2 (if (null ro)
-               (progn (print "[SKIP] Android .eh_frame section check: llvm-readobj not found") 0)
+               (skip-or-fail "Android .eh_frame section check: llvm-readobj not found")
                (let* ((sa (run-cmd (list ro "--sections" aa64)))
                       (sx (run-cmd (list ro "--sections" ax64))))
                  (chk "Android aarch64 & x86-64 emit .eh_frame (SHF_ALLOC) and .rela.eh_frame"
@@ -403,52 +755,32 @@
                            (fx= (car sx) 0) (has-str (cdr sx) "Name: .eh_frame") (has-str (cdr sx) "Name: .rela.eh_frame")
                            (has-str (cdr sx) "SHT_X86_64_UNWIND"))
                       (cat (cdr sa) "\n" (cdr sx))))))
-         (f3 (if (null dd)
-               (progn (print "[SKIP] FFI CFI & Android .eh_frame llvm-dwarfdump check: llvm-dwarfdump not found") 0)
-               (let* ((ex (run-cmd (list dd "--eh-frame" x64o)))
-                      (ea (run-cmd (list dd "--eh-frame" a64o)))
-                      (eaa (run-cmd (list dd "--eh-frame" aa64)))
-                      (eax (run-cmd (list dd "--eh-frame" ax64)))
-                      (vaa (run-cmd (list dd "--verify" aa64)))
+         ;; Each object gets its .debug_frame and .eh_frame sliced apart and checked
+         ;; wrapper by wrapper, because a search of the whole dump passed even with
+         ;; .eh_frame stripped or one wrapper's frame size wrong.
+         (f3 (if (or (null dd) (null ro))
+               (skip-or-fail "FFI CFI & Android frame check: llvm-dwarfdump or llvm-readobj not found")
+               (let* ((vaa (run-cmd (list dd "--verify" aa64)))
                       (vax (run-cmd (list dd "--verify" ax64))))
                  (fx+
-                   (chk "x86-64 export-c + ffi-callback .eh_frame saves & restores RBX/RBP/R12..R15 (multiple FFI FDEs)"
-                        (and (fx= (car ex) 0)
-                             (fx>= (count-str (cdr ex) "DW_CFA_offset: RBX -16" 0 0) 3)
-                             (has-str (cdr ex) "DW_CFA_offset: RBP -24")
-                             (has-str (cdr ex) "DW_CFA_offset: R12 -32")
-                             (has-str (cdr ex) "DW_CFA_offset: R13 -40")
-                             (has-str (cdr ex) "DW_CFA_offset: R14 -48")
-                             (has-str (cdr ex) "DW_CFA_offset: R15 -56")
-                             (has-str (cdr ex) "DW_CFA_restore: R15")
-                             (has-str (cdr ex) "DW_CFA_restore: RBX"))
-                        (cdr ex))
+                   (chk "x86-64 each wrapper's own FDE in .debug_frame AND .eh_frame: CFA+216, RBX/RBP/R12..R15 exact offsets+restores, dispatch+fast frameless"
+                        (object-frames-ok dd ro x64o (x64-wrapper-specs) (x64-cfa-offsets) (x64-cfa-restores) 2 nil)
+                        (cat "per-wrapper FDE mismatch in " x64o))
                    (fx+
-                     (chk "AArch64 export-c (full + leaf fast-path) + ffi-callback .eh_frame saves & restores X19..X28, X29/X30, D8..D15"
-                          (and (fx= (car ea) 0)
-                               (fx>= (count-str (cdr ea) "DW_CFA_offset_extended: B8" 0 0) 3)
-                               (has-str (cdr ea) "DW_CFA_def_cfa_offset: +464")
-                               (has-str (cdr ea) "DW_CFA_offset: W29")
-                               (has-str (cdr ea) "DW_CFA_offset: W30")
-                               (has-str (cdr ea) "DW_CFA_offset: W19")
-                               (has-str (cdr ea) "DW_CFA_offset: W28")
-                               (has-str (cdr ea) "DW_CFA_offset_extended: B15")
-                               (has-str (cdr ea) "DW_CFA_restore_extended: B8")
-                               (has-str (cdr ea) "DW_CFA_restore: W28"))
-                          (cdr ea))
-                     (chk "Android aarch64 & x86-64 .eh_frame and --verify pass with 0 errors"
-                          (and (fx= (car eaa) 0) (fx= (car eax) 0) (fx= (car vaa) 0) (fx= (car vax) 0)
-                               (has-str (cdr eaa) ".eh_frame contents:")
-                               (has-str (cdr eax) ".eh_frame contents:")
-                               (has-str (cdr eaa) "DW_CFA_offset_extended: B8")
-                               (has-str (cdr eax) "DW_CFA_offset: R12 -32"))
-                          (cat (cdr vaa) "\n" (cdr vax))))))))
+                     (chk "AArch64 each wrapper's own FDE in .debug_frame AND .eh_frame: slow CFA+496, get_cb+callback CFA+480, X19..X30+D8..D15 exact offsets+restores, dispatch+fast frameless"
+                          (object-frames-ok dd ro a64o (a64-wrapper-specs) (a64-cfa-offsets) (a64-cfa-restores) 1 t)
+                          (cat "per-wrapper FDE mismatch in " a64o))
+                     (chk "Android aarch64 & x86-64 each wrapper's own FDE in both frame sections, and --verify passes with 0 errors"
+                          (and (fx= (car vaa) 0) (fx= (car vax) 0)
+                               (object-frames-ok dd ro aa64 (a64-wrapper-specs) (a64-cfa-offsets) (a64-cfa-restores) 1 t)
+                               (object-frames-ok dd ro ax64 (x64-android-wrapper-specs) (x64-cfa-offsets) (x64-cfa-restores) 2 nil))
+                          (cat "per-wrapper FDE mismatch or --verify failure: " (cdr vaa) "\n" (cdr vax))))))))
          (f4 (if (or (null gdb) (null cc))
-               (progn (print "[SKIP] live gdb C->Alien FFI callee-saved unwind: gdb or cc not found") 0)
+               (skip-or-fail "live gdb C->Alien FFI callee-saved unwind: gdb or cc not found")
                (let* ((csrc (cat tmp "/c_host.c"))
                       (_ (write-file csrc (c-host-source)))
                       (cexe (cat tmp "/c_host"))
-                      (rc (run-cmd (list cc "-O2" "-g" csrc x64o "-o" cexe "-lpthread" "-lm")))
+                      (rc (run-cmd (append cc (list "-O2" "-g" csrc x64o "-o" cexe "-lpthread" "-lm"))))
                       (rr (if (fx= (car rc) 0) (run-cmd (list cexe)) (cons 1 "cc failed")))
                       (rg (if (fx= (car rc) 0)
                             (run-cmd (list gdb "-batch" "-nx" "-ex" "break inner-work" "-ex" "run" "-ex" "bt 5"
@@ -481,7 +813,7 @@
                   (and (not (null cp)) (equal cp cd))
                   ""))
          (f2 (if (null dd)
-               (progn (print "[SKIP] Wasm32 shadowed locals llvm-dwarfdump check: llvm-dwarfdump not found") 0)
+               (skip-or-fail "Wasm32 shadowed locals llvm-dwarfdump check: llvm-dwarfdump not found")
                (let* ((vd (run-cmd (list dd "--verify" wd)))
                       (vw (run-cmd (list dd "--verify" ww)))
                       (di (run-cmd (list dd "--debug-info" wd)))
@@ -540,7 +872,8 @@
          (dd (find-dwarfdump))
          (ro (find-readobj))
          (gdb (find-gdb))
-         (cc (find-cc))
+         ;; Resolving CC first means an invalid explicit CC fails before any temp dir exists.
+         (cc (ch/cc-command))
          (fails (sh/with-temp-dir "p6-dwarf-param-cfi"
                   (lambda ((tmp str)) -> i64
                     (fx+ (test-multiblock-params alien tmp dd gdb)

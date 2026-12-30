@@ -4,7 +4,23 @@
 
 (import str :as s)
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import alien_s_kit :only (env-nonempty run-driver-ok run-elf-expect))
+
+;; True when a missing optional tool or host capability must fail instead of skipping.
+;; Only explicit requests count: --no-skip in argv, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS
+;; set to a non-empty value other than "0". Plain CI=true or CI=1 still prints [SKIP].
+(def no-skip? () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
+;; Arguments with --no-skip removed, so the flag never becomes a work directory.
+(def drop-no-skip (args)
+  (cond ((null args) nil)
+        ((equal (car args) "--no-skip") (drop-no-skip (cdr args)))
+        (t (cons (car args) (drop-no-skip (cdr args))))))
 
 ;; Run one alignment/OOB trap probe on `arch` and verify expected exit code (42 = ok, 99 = bounds trap).
 (def run-trap-probe (st-bin work arch runner fn-name base-adj slen off want desc) (!io !exec)
@@ -107,99 +123,21 @@
          (check-a64-isr-mir (cat work "/s2_a64.mir"))
          (run-mir-verify verifier (cat work "/s2_x64.mir") "x86-64 S2 atomics + ISR"))))
 
-;; C/pthread source for x86-64 4-thread contention stress, popcnt-swar parity, and inline-asm ISR GPR preservation.
-(def x64-c-harness-src () -> str
-  (cat
-    "#include <stdint.h>\n"
-    "#include <stdio.h>\n"
-    "#include <stdlib.h>\n"
-    "#include <pthread.h>\n\n"
-    "extern int64_t s2_spinlock_inc(uint8_t *buf, int64_t len, int64_t iters);\n"
-    "extern int64_t s2_xadd_loop(uint8_t *buf, int64_t len, int64_t off, int64_t iters);\n"
-    "extern int64_t s2_atomic_load_acq(const uint8_t *buf, int64_t len, int64_t off);\n"
-    "extern int64_t s2_popcnt_swar(int64_t x);\n"
-    "extern int64_t s2_popcnt_hw(int64_t x);\n"
-    "extern int64_t s2_isr_entry(uint8_t *buf, int64_t len, int64_t x, int64_t y);\n\n"
-    "static uint64_t g_buf[8] __attribute__((aligned(64)));\n"
-    "#define NTHREADS 4\n"
-    "#define ITERS 50000\n\n"
-    "static void *worker(void *arg) {\n"
-    "  (void)arg;\n"
-    "  s2_spinlock_inc((uint8_t *)g_buf, 64, ITERS);\n"
-    "  s2_xadd_loop((uint8_t *)g_buf, 64, 16, ITERS);\n"
-    "  return NULL;\n"
-    "}\n\n"
-    "static int check_isr_gprs(void) {\n"
-    "  uint64_t isr_buf[4] __attribute__((aligned(64))) = {0, 0, 0, 0};\n"
-    "  uint64_t *buf_ptr = isr_buf;\n"
-    "  uint64_t failed = 0;\n"
-    "  __asm__ volatile(\n"
-    "    \"movq %[buf], %%rdi\\n\\t\"\n"
-    "    \"movq $32, %%rsi\\n\\t\"\n"
-    "    \"movq $0x123456789abcdef0, %%rdx\\n\\t\"\n"
-    "    \"movq $0x0fedcba987654321, %%rcx\\n\\t\"\n"
-    "    \"movq $0x1111222233334444, %%r8\\n\\t\"\n"
-    "    \"movq $0x5555666677778888, %%r9\\n\\t\"\n"
-    "    \"movq $0x9999aaaabbbbcccc, %%r10\\n\\t\"\n"
-    "    \"movq $0xddddeeeeffff0001, %%r11\\n\\t\"\n"
-    "    \"call s2_isr_entry\\n\\t\"\n"
-    "    \"cmpq %[buf], %%rdi; jne 1f\\n\\t\"\n"
-    "    \"cmpq $32, %%rsi; jne 1f\\n\\t\"\n"
-    "    \"movabsq $0x123456789abcdef0, %%rax; cmpq %%rax, %%rdx; jne 1f\\n\\t\"\n"
-    "    \"movabsq $0x0fedcba987654321, %%rax; cmpq %%rax, %%rcx; jne 1f\\n\\t\"\n"
-    "    \"movabsq $0x1111222233334444, %%rax; cmpq %%rax, %%r8; jne 1f\\n\\t\"\n"
-    "    \"movabsq $0x5555666677778888, %%rax; cmpq %%rax, %%r9; jne 1f\\n\\t\"\n"
-    "    \"movabsq $0x9999aaaabbbbcccc, %%rax; cmpq %%rax, %%r10; jne 1f\\n\\t\"\n"
-    "    \"movabsq $0xddddeeeeffff0001, %%rax; cmpq %%rax, %%r11; jne 1f\\n\\t\"\n"
-    "    \"xorq %%rax, %%rax; jmp 2f\\n\\t\"\n"
-    "    \"1: movq $1, %%rax\\n\\t\"\n"
-    "    \"2: movq %%rax, %[fail]\\n\\t\"\n"
-    "    : [fail] \"=m\"(failed)\n"
-    "    : [buf] \"m\"(buf_ptr)\n"
-    "    : \"rax\", \"rdi\", \"rsi\", \"rdx\", \"rcx\", \"r8\", \"r9\", \"r10\", \"r11\", \"cc\", \"memory\");\n"
-    "  if (failed != 0 || isr_buf[0] != 1) {\n"
-    "    fprintf(stderr, \"ISR GPR preservation failed (failed=%llu, cnt=%llu)\\n\",\n"
-    "            (unsigned long long)failed, (unsigned long long)isr_buf[0]);\n"
-    "    return 1;\n"
-    "  }\n"
-    "  return 0;\n"
-    "}\n\n"
-    "int main(void) {\n"
-    "  uint64_t edges[] = {0ULL, ~0ULL, 1ULL, 1ULL << 63, 0x5555555555555555ULL,\n"
-    "                      0xAAAAAAAAAAAAAAAAULL, 0x0123456789ABCDEFULL, 0x8000000000000001ULL};\n"
-    "  for (size_t i = 0; i < sizeof(edges)/sizeof(edges[0]); i++) {\n"
-    "    int64_t a = s2_popcnt_swar((int64_t)edges[i]);\n"
-    "    int64_t b = s2_popcnt_hw((int64_t)edges[i]);\n"
-    "    int64_t c = __builtin_popcountll(edges[i]);\n"
-    "    if (a != b || a != c) { fprintf(stderr, \"popcnt edge mismatch\\n\"); return 1; }\n"
-    "  }\n"
-    "  uint64_t st = 0x9e3779b97f4a7c15ULL;\n"
-    "  for (int i = 0; i < 10000; i++) {\n"
-    "    st ^= st >> 12; st ^= st << 25; st ^= st >> 27;\n"
-    "    uint64_t v = st * 2685821657736338717ULL;\n"
-    "    int64_t a = s2_popcnt_swar((int64_t)v);\n"
-    "    int64_t b = __builtin_popcountll(v);\n"
-    "    if (a != b) { fprintf(stderr, \"popcnt random mismatch\\n\"); return 2; }\n"
-    "  }\n"
-    "  if (check_isr_gprs() != 0) return 3;\n"
-    "  pthread_t th[NTHREADS];\n"
-    "  for (int i = 0; i < NTHREADS; i++) pthread_create(&th[i], NULL, worker, NULL);\n"
-    "  for (int i = 0; i < NTHREADS; i++) pthread_join(th[i], NULL);\n"
-    "  int64_t sc = s2_atomic_load_acq((const uint8_t *)g_buf, 64, 8);\n"
-    "  int64_t xc = s2_atomic_load_acq((const uint8_t *)g_buf, 64, 16);\n"
-    "  if (sc != NTHREADS * ITERS || xc != NTHREADS * ITERS) {\n"
-    "    fprintf(stderr, \"MT lost increments: spin=%lld xadd=%lld want=%d\\n\",\n"
-    "            (long long)sc, (long long)xc, NTHREADS * ITERS);\n"
-    "    return 4;\n"
-    "  }\n"
-    "  return 0;\n"
-    "}\n"))
+;; The x86-64 runtime checks run as Typed Alien-S and assembly ELFs emitted by the
+;; driver: popcount against a bit-by-bit reference, ISR register canaries, and 4 real
+;; clone threads contending on one shared lock. A separately emitted ELF can't prove
+;; anything about `s2_x64.o`, though, so the assembly hosts below link against that
+;; audited object itself. One calls every symbol it exports, and the other contends
+;; 4 pthreads on the object's own spinlock and xadd loop. AArch64 gets the same
+;; runtime shapes under qemu.
 
 ;; Audit objdump disassembly of `s2_x64.o` confirming zero xmm/ymm/zmm/popcnt instructions inside ISR functions.
 (def check-x64-isr-disasm (obj-path) (!fs-ro !io !exec)
   (let ((objdump (sh/which "objdump")))
     (if (null objdump)
-      (progn (print "[SKIP] x86-64 objdump ISR disassembly check: objdump not found") t)
+      (if (no-skip?)
+        (progn (print "FAIL: x86-64 objdump ISR disassembly check: objdump not found under --no-skip/ALIEN_NO_SKIP/ALIEN_STRICT_TESTS") nil)
+        (progn (print "[SKIP] x86-64 objdump ISR disassembly check: objdump not found") t))
       (let* ((res (sh/exec-cmd (list objdump "-d" obj-path) ""))
              (txt (at res 1)))
         (if (not (fx= (at res 0) 0))
@@ -210,7 +148,10 @@
 (def check-disasm-lines (lines in-isr) !io
   (if (null lines)
     t
-    (let ((ln (car lines)))
+    (let* ((ln (car lines))
+           ;; Instruction text only: a jump target like <s2_popcnt_swar+0xbe> is a name, not an instruction.
+           (lt (string-find ln "<" 0))
+           (code (if (fx>= lt 0) (sub ln 0 lt) ln)))
       (cond
         ((fx>= (string-find ln ">:" 0) 0)
          (let ((is-isr (or (fx>= (string-find ln "<s2_popcnt_swar>:" 0) 0)
@@ -218,42 +159,203 @@
                            (fx>= (string-find ln "<s2_isr_entry>:" 0) 0)
                            (fx>= (string-find ln "<s2_isr_all_ops>:" 0) 0))))
            (check-disasm-lines (cdr lines) is-isr)))
-        ((and in-isr (or (fx>= (string-find ln "xmm" 0) 0) (fx>= (string-find ln "ymm" 0) 0)
-                         (fx>= (string-find ln "zmm" 0) 0) (fx>= (string-find ln "popcnt" 0) 0)))
+        ((and in-isr (or (fx>= (string-find code "xmm" 0) 0) (fx>= (string-find code "ymm" 0) 0)
+                         (fx>= (string-find code "zmm" 0) 0) (fx>= (string-find code "popcnt" 0) 0)))
          (print (cat "FAIL: forbidden FP/SIMD/popcnt instruction in x64 ISR disasm: " ln))
          nil)
         (t (check-disasm-lines (cdr lines) in-isr))))))
 
-;; Build and run the x86-64 C/pthread contention + ISR GPR preservation + popcnt-swar parity + objdump audit.
-(def run-x64-c-suite (st-bin work) (!fs-ro !fs !io !exec)
+;; Freestanding assembly host that calls all 17 symbols `s2_x64.o` exports, so the
+;; assembler puts a call relocation against every one of them and the link can't
+;; succeed when any export goes missing or turns local. Each call checks an exact
+;; result (distinct exit codes 11..28), and the `s2_isr_entry` call also requires
+;; rdi, rsi, rdx, rcx, and r8..r11 back intact, the counter at buf[0] equal to 1,
+;; and the exact return value, because that register check has to run against the
+;; audited object rather than a separately built program. Exit 42 on success.
+(def x64-obj-host-src () -> str
+  (cat
+    ".text\n.globl _start\n"
+    ".macro BUF\n  lea s2_host_buf(%rip), %rdi\n  mov $64, %rsi\n.endm\n"
+    ".macro EXPECT val, code\n  cmp $\\val, %rax\n  je 1f\n  mov $\\code, %edi\n  jmp .Lexit\n1:\n.endm\n"
+    "_start:\n"
+    "  BUF\n  mov $0, %rdx\n  mov $100, %rcx\n  call s2_atomic_store_rel\n  EXPECT 0, 11\n"
+    "  BUF\n  mov $0, %rdx\n  call s2_atomic_load_acq\n  EXPECT 100, 12\n"
+    "  BUF\n  mov $0, %rdx\n  mov $100, %rcx\n  mov $200, %r8\n  call s2_atomic_cas\n  EXPECT 100, 13\n"
+    "  BUF\n  mov $0, %rdx\n  mov $25, %rcx\n  call s2_atomic_xadd\n  EXPECT 200, 14\n"
+    "  BUF\n  call s2_sync_caller\n  EXPECT 225, 15\n"
+    "  BUF\n  call s2_bce_atomic_pair\n  EXPECT 16, 16\n"
+    "  BUF\n  mov $0, %rdx\n  mov $0, %rcx\n  call s2_atomic_store_rel\n"
+    "  BUF\n  mov $8, %rdx\n  mov $0, %rcx\n  call s2_atomic_store_rel\n"
+    "  BUF\n  mov $50000, %rdx\n  call s2_spinlock_inc\n  EXPECT 50000, 17\n"
+    "  BUF\n  mov $16, %rdx\n  mov $50000, %rcx\n  call s2_xadd_loop\n  EXPECT 50000, 18\n"
+    "  movabs $0x8000000000000001, %rdi\n  call s2_popcnt_hw\n  EXPECT 2, 19\n"
+    "  movabs $0x5555555555555555, %rdi\n  call s2_popcnt_swar\n  EXPECT 32, 20\n"
+    "  mov $-1, %rdi\n  call s2_popcnt_ref\n  EXPECT 64, 21\n"
+    "  movabs $0x5555555555555555, %rdi\n  movabs $0x3333333333333333, %rsi\n"
+    "  call s2_isr_helper\n  EXPECT 231, 22\n"
+    "  BUF\n  mov $0, %rdx\n  mov $0, %rcx\n  call s2_atomic_store_rel\n"
+    "  lea s2_host_buf(%rip), %rdi\n  mov $32, %rsi\n"
+    "  movabs $0x123456789abcdef0, %rdx\n  movabs $0x0fedcba987654321, %rcx\n"
+    "  movabs $0x1111222233334444, %r8\n  movabs $0x5555666677778888, %r9\n"
+    "  movabs $0x9999aaaabbbbcccc, %r10\n  movabs $0xddddeeeeffff0001, %r11\n"
+    "  call s2_isr_entry\n  mov %rax, s2_host_ret(%rip)\n"
+    "  lea s2_host_buf(%rip), %rax\n  cmp %rax, %rdi\n  jne .Lgpr_fail\n"
+    "  cmp $32, %rsi\n  jne .Lgpr_fail\n"
+    "  movabs $0x123456789abcdef0, %rax\n  cmp %rax, %rdx\n  jne .Lgpr_fail\n"
+    "  movabs $0x0fedcba987654321, %rax\n  cmp %rax, %rcx\n  jne .Lgpr_fail\n"
+    "  movabs $0x1111222233334444, %rax\n  cmp %rax, %r8\n  jne .Lgpr_fail\n"
+    "  movabs $0x5555666677778888, %rax\n  cmp %rax, %r9\n  jne .Lgpr_fail\n"
+    "  movabs $0x9999aaaabbbbcccc, %rax\n  cmp %rax, %r10\n  jne .Lgpr_fail\n"
+    "  movabs $0xddddeeeeffff0001, %rax\n  cmp %rax, %r11\n  jne .Lgpr_fail\n"
+    "  mov s2_host_buf(%rip), %rax\n  EXPECT 1, 23\n"
+    "  mov s2_host_ret(%rip), %rax\n  EXPECT 139, 24\n"
+    "  call s2_popcnt_parity\n  EXPECT 42, 25\n"
+    "  BUF\n  call s2_isr_check\n  EXPECT 42, 26\n"
+    "  BUF\n  call s2_spinlock_xadd_exact\n  EXPECT 42, 27\n"
+    "  BUF\n  call s2_e2e\n  EXPECT 42, 28\n"
+    "  mov $42, %edi\n  jmp .Lexit\n"
+    ".Lgpr_fail:\n  mov $77, %edi\n"
+    ".Lexit:\n  mov $231, %eax\n  syscall\n"
+    ".bss\n  .align 64\ns2_host_buf:\n  .skip 64\ns2_host_ret:\n  .skip 8\n"
+    ".section .note.GNU-stack,\"\",@progbits\n"))
+
+;; Assembly host whose 4 pthreads contend on the audited object's own atomics. The
+;; workers meet at a gate through `s2_atomic_xadd` before each phase, because
+;; thread-start skew could otherwise let an early worker finish before a late one
+;; starts, and the spinlock phase would then stagger them again before the xadds.
+;; Between those gates they run the object's `s2_spinlock_inc` and `s2_xadd_loop`
+;; for 50000 iterations each on one shared buffer, and main joins all 4 before it
+;; requires exactly 200000 in both counters. Exit 42 on success, or 71
+;; (spinlock total), 72 (xadd total), 73 (gate), 74 (create), 75 (join) on failure.
+;; The host is assembly throughout, so the C compiler only assembles it and links it
+;; against `s2_x64.o` and pthread, which adds no C at all.
+(def x64-obj-mt-src () -> str
+  (cat
+    ".text\n.globl main\n"
+    ".macro MTBUF arg\n  lea s2_mt_buf(%rip), %rdi\n  mov $64, %rsi\n  mov $\\arg, %rdx\n.endm\n"
+    "main:\n  push %rbp\n  mov %rsp, %rbp\n  push %rbx\n  push %r12\n"
+    "  xor %ebx, %ebx\n"
+    ".Lcreate:\n  cmp $4, %rbx\n  jge .Ljoin_init\n"
+    "  lea s2_mt_threads(%rip), %rdi\n  lea (%rdi,%rbx,8), %rdi\n"
+    "  xor %esi, %esi\n  lea s2_mt_worker(%rip), %rdx\n  xor %ecx, %ecx\n"
+    "  call pthread_create@PLT\n  test %eax, %eax\n  jne .Lfail_create\n"
+    "  inc %rbx\n  jmp .Lcreate\n"
+    ".Ljoin_init:\n  xor %ebx, %ebx\n"
+    ".Ljoin:\n  cmp $4, %rbx\n  jge .Lcheck\n"
+    "  lea s2_mt_threads(%rip), %rax\n  mov (%rax,%rbx,8), %rdi\n  xor %esi, %esi\n"
+    "  call pthread_join@PLT\n  test %eax, %eax\n  jne .Lfail_join\n"
+    "  inc %rbx\n  jmp .Ljoin\n"
+    ".Lcheck:\n  MTBUF 8\n  call s2_atomic_load_acq\n"
+    "  cmp $200000, %rax\n  jne .Lfail_spin\n"
+    "  MTBUF 16\n  call s2_atomic_load_acq\n"
+    "  cmp $200000, %rax\n  jne .Lfail_xadd\n"
+    "  MTBUF 24\n  call s2_atomic_load_acq\n"
+    "  cmp $4, %rax\n  jne .Lfail_gate\n"
+    "  MTBUF 32\n  call s2_atomic_load_acq\n"
+    "  cmp $4, %rax\n  jne .Lfail_gate\n"
+    "  mov $42, %eax\n  jmp .Lout\n"
+    ".Lfail_spin:\n  mov $71, %eax\n  jmp .Lout\n"
+    ".Lfail_xadd:\n  mov $72, %eax\n  jmp .Lout\n"
+    ".Lfail_gate:\n  mov $73, %eax\n  jmp .Lout\n"
+    ".Lfail_create:\n  mov $74, %eax\n  jmp .Lout\n"
+    ".Lfail_join:\n  mov $75, %eax\n"
+    ".Lout:\n  pop %r12\n  pop %rbx\n  pop %rbp\n  ret\n"
+    "s2_mt_worker:\n  push %rbp\n  mov %rsp, %rbp\n"
+    "  mov $24, %edi\n  call s2_mt_gate\n"
+    "  MTBUF 50000\n  call s2_spinlock_inc\n"
+    "  mov $32, %edi\n  call s2_mt_gate\n"
+    "  MTBUF 16\n  mov $50000, %rcx\n  call s2_xadd_loop\n"
+    "  xor %eax, %eax\n  pop %rbp\n  ret\n"
+    "s2_mt_gate:\n  push %rbx\n  mov %rdi, %rbx\n"
+    "  lea s2_mt_buf(%rip), %rdi\n  mov $64, %rsi\n  mov %rbx, %rdx\n  mov $1, %rcx\n"
+    "  call s2_atomic_xadd\n"
+    ".Lgate:\n  lea s2_mt_buf(%rip), %rdi\n  mov $64, %rsi\n  mov %rbx, %rdx\n"
+    "  call s2_atomic_load_acq\n"
+    "  cmp $4, %rax\n  jge .Lgate_done\n  pause\n  jmp .Lgate\n"
+    ".Lgate_done:\n  pop %rbx\n  ret\n"
+    ".bss\n  .align 64\ns2_mt_buf:\n  .skip 64\n"
+    "  .align 8\ns2_mt_threads:\n  .skip 32\n"
+    ".section .note.GNU-stack,\"\",@progbits\n"))
+
+;; Assemble the pthread host, link it against the audited `s2_x64.o` itself, and run
+;; it. Contention in a separately emitted ELF says nothing about this object, since a
+;; lost `lock` prefix in its `s2_xadd_loop` would leave that ELF untouched. Here the
+;; 4 threads call the object's own loop, so the same fault loses increments and the
+;; exact 200000 total fails.
+(def run-x64-mt-link (work obj cc) (!fs-ro !fs !io !exec !try)
+  (let* ((src (cat work "/s2_obj_mt.s"))
+         (host (cat work "/s2_obj_mt.o"))
+         (exe (cat work "/s2_obj_mt.elf"))
+         (_w (write-file src (x64-obj-mt-src)))
+         (ba (sh/exec-cmd (append cc (list "-c" src "-o" host)) "")))
+    (if (not (fx= (at ba 0) 0))
+      (progn (print (cat "FAIL: assemble x86-64 s2_x64.o pthread host: " (cat (at ba 1) (at ba 2)))) nil)
+      (let ((bl (sh/exec-cmd (append cc (list "-pthread" "-no-pie" host obj "-o" exe)) "")))
+        (if (not (fx= (at bl 0) 0))
+          (progn (print (cat "FAIL: link x86-64 pthread host against audited s2_x64.o: " (cat (at bl 1) (at bl 2)))) nil)
+          (run-elf-expect exe nil "x86-64 audited s2_x64.o 4-pthread contention (4 x 50000 = 200000 spinlock + 200000 xadd, 0 lost)" 42))))))
+
+;; Assemble the assembly host, link it against the audited `s2_x64.o` itself, and run
+;; the result. The host object carries a call relocation for every export, so a lost
+;; or localized export fails this link instead of passing on separately built ELFs.
+;; The C compiler only assembles and links here, and it honors CC through cc-command.
+(def run-x64-obj-link (work obj) (!fs-ro !fs !io !exec !try)
+  (let ((cc (ch/cc-command)))
+    (if (null cc)
+      (if (no-skip?)
+        (progn (print "FAIL: x86-64 s2_x64.o link and run: cc/gcc/clang not found under --no-skip/ALIEN_NO_SKIP/ALIEN_STRICT_TESTS") nil)
+        (progn (print "[SKIP] x86-64 s2_x64.o link and run: cc/gcc/clang not found") t))
+      (let* ((src (cat work "/s2_obj_host.s"))
+             (host (cat work "/s2_obj_host.o"))
+             (exe (cat work "/s2_obj_host.elf"))
+             (_w (write-file src (x64-obj-host-src)))
+             (ba (sh/exec-cmd (append cc (list "-c" src "-o" host)) "")))
+        (if (not (fx= (at ba 0) 0))
+          (progn (print (cat "FAIL: assemble x86-64 s2_x64.o host: " (cat (at ba 1) (at ba 2)))) nil)
+          (let ((bl (sh/exec-cmd (append cc (list "-nostdlib" "-no-pie" host obj "-o" exe)) "")))
+            (if (not (fx= (at bl 0) 0))
+              (progn (print (cat "FAIL: link x86-64 host against audited s2_x64.o: " (cat (at bl 1) (at bl 2)))) nil)
+              (and (run-elf-expect exe nil "x86-64 audited s2_x64.o linked and run (all 17 exports called, ISR canaries)" 42)
+                   (run-x64-mt-link work obj cc)))))))))
+
+;; Build and run the x86-64 objdump audit, the linked audited object, popcount
+;; parity, ISR checks, and 4-thread clone contention.
+(def run-x64-suite (st-bin work) (!fs-ro !fs !io !exec !try)
   (let* ((obj (cat work "/s2_x64.o"))
-         (csrc (cat work "/s2_harness.c"))
-         (bin (cat work "/s2_harness"))
-         (gcc (sh/which "gcc")))
-    (if (not (run-driver-ok st-bin "xa-s2-emit-x64-obj" (cat "(\"" obj "\")")))
-      nil
-      (and (check-x64-isr-disasm obj)
-           (if (null gcc)
-             (progn (print "[SKIP] x86-64 C/pthread contention & GPR test: gcc not found") t)
-             (progn
-               (write-file csrc (x64-c-harness-src))
-               (let ((cc (sh/exec-cmd (list gcc "-O2" "-pthread" "-no-pie" csrc obj "-o" bin) "")))
-                 (if (not (fx= (at cc 0) 0))
-                   (progn (print (cat "FAIL: gcc link x64 harness: " (at cc 2))) nil)
-                   (run-elf-expect bin nil "x86-64 4-thread pthread + ISR GPR + popcnt-swar" 0)))))))))
+         (pp (cat work "/s2_popcnt_parity.elf"))
+         (ic (cat work "/s2_isr_check.elf"))
+         (gpr (cat work "/s2_x64_gpr.elf"))
+         (mt (cat work "/s2_x64_mt.elf"))
+         (sx (cat work "/s2_spin_exact.elf")))
+    (and (run-driver-ok st-bin "xa-s2-emit-x64-obj" (cat "(\"" obj "\")"))
+         (check-x64-isr-disasm obj)
+         (run-x64-obj-link work obj)
+         (run-driver-ok st-bin "xa-s2-emit-popcnt-parity" (cat "(\"x86-64\" \"" pp "\")"))
+         (run-elf-expect pp nil "x86-64 popcount vs bit-by-bit reference (8 edges + alias + 10000 xorshift64* seed 0x9e3779b97f4a7c15)" 42)
+         (run-driver-ok st-bin "xa-s2-emit-isr-check" (cat "(\"x86-64\" \"" ic "\")"))
+         (run-elf-expect ic nil "x86-64 ISR functional check" 42)
+         (run-driver-ok st-bin "xa-s2-emit-x64-isr-gpr-probe" (cat "(\"" gpr "\")"))
+         (run-elf-expect gpr nil "x86-64 ISR caller/scratch preservation (rdi rsi rdx rcx r8..r11)" 42)
+         (run-driver-ok st-bin "xa-s2-emit-x64-mt-stress" (cat "(\"" mt "\")"))
+         (run-elf-expect mt nil "x86-64 4-thread clone contention (4 x 50000 = 200000 on one lock + 200000 xadd)" 42)
+         (run-driver-ok st-bin "xa-s2-emit-spinlock-exact" (cat "(\"x86-64\" \"" sx "\")"))
+         (run-elf-expect sx nil "x86-64 exact spinlock+xadd 50000 each" 42))))
 
 ;; Run AArch64-specific ISR GPR preservation and 4-thread Linux clone contention stress under qemu-aarch64.
 (def run-a64-extra (st-bin work qemu) (!io !exec)
   (let ((gpr-elf (cat work "/s2_a64_gpr.elf"))
+        (pp (cat work "/s2_a64_popcnt.elf"))
         (mt-elf (cat work "/s2_a64_mt.elf")))
-    (and (run-driver-ok st-bin "xa-s2-emit-a64-isr-gpr-probe" (cat "(\"" gpr-elf "\")"))
+    (and (run-driver-ok st-bin "xa-s2-emit-popcnt-parity" (cat "(\"aarch64\" \"" pp "\")"))
+         (run-elf-expect pp qemu "aarch64 popcount vs bit-by-bit reference (8 edges + alias + 10000 xorshift64*)" 42)
+         (run-driver-ok st-bin "xa-s2-emit-a64-isr-gpr-probe" (cat "(\"" gpr-elf "\")"))
          (run-elf-expect gpr-elf qemu "aarch64 ISR GPR preservation (x1..x17, x19..x25)" 42)
          (run-driver-ok st-bin "xa-s2-emit-a64-mt-stress" (cat "(\"" mt-elf "\")"))
          (run-elf-expect mt-elf qemu "aarch64 4-thread clone contention stress" 42))))
 
 ;; Build combined compiler+test driver, run static S2 checks, MIR verification, and native x86-64 + AArch64 suites.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
-  (let* ((args (cdr (sys-argv)))
+  (let* ((args (drop-no-skip (cdr (sys-argv))))
          (comp (env-nonempty "COMPILER" "build/alien-compiler"))
          (verifier (env-nonempty "IR_VERIFY" "build/alien-ir-verify"))
          (work (if (pairp args) (car args) (sh/mktemp-dir "alien-s-s2-atomics")))
@@ -277,10 +379,13 @@
           (let* ((ok-static (run-driver-ok st-bin "xa-s2-check-static" ""))
                  (ok-mir (if ok-static (run-mir-suite st-bin work verifier) nil))
                  (ok-x64 (if ok-mir (and (run-arch-probes st-bin work "x86-64" nil)
-                                         (run-x64-c-suite st-bin work)) nil))
+                                         (run-x64-suite st-bin work)) nil))
                  (ok-a64 (cond
                            ((not ok-x64) nil)
-                           ((null qemu) (progn (print "[SKIP] Alien-S S2 aarch64 execution: qemu-aarch64 not found") t))
+                           ((null qemu)
+                            (if (no-skip?)
+                              (progn (print "FAIL: Alien-S S2 aarch64 execution: qemu-aarch64 not found under --no-skip/ALIEN_NO_SKIP/ALIEN_STRICT_TESTS") nil)
+                              (progn (print "[SKIP] Alien-S S2 aarch64 execution: qemu-aarch64 not found") t)))
                            (t (and (run-arch-probes st-bin work "aarch64" qemu)
                                    (run-a64-extra st-bin work qemu))))))
             (if own-work (sh/rm-rf work))
