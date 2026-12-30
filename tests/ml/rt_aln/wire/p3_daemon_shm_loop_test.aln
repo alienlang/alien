@@ -1,0 +1,577 @@
+;;; tests/ml/rt_aln/wire/p3_daemon_shm_loop_test.aln -- The daemon ring loop across a fork.
+;;;
+;;; The child is a real daemon in miniature: it owns a runtime state with a live tensor, opens the
+;;; compat bulk session in a private temporary directory, and serves the ring through
+;;; wire.daemon_shm_loop. The parent is the client, and a socket pair stands in for the daemon socket,
+;;; because the interesting failures only show up between processes. A bulk session that never heard
+;;; about the ring refuses DOWNLOAD_MULTI_INLINE, a detach that unmapped too much can't re-enter, and
+;;; a client that vanishes mid-wait has to end the loop rather than hang it.
+;;;
+;;; One run covers the whole lifecycle twice, with a clamped tiny ring, a clamped enormous one and an
+;;; unaligned size in between, plus framing errors, an oversized request planted in the header, binary
+;;; and bulk frames in their working and refused forms, poison refusing a detach while still allowing
+;;; a shutdown, and a standalone timeout. Every wait has a deadline, a wedged child is killed and
+;;; reaped, and the private directory has to be empty before the suite calls itself done.
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;          --lib-dir ext/ml/rt_aln/submods --file tests/ml/rt_aln/wire/p3_daemon_shm_loop_test.aln \
+;;;          --link-exe /tmp/p3_daemon_shm_loop_test --link-lib dl --link-lib pthread --link-lib m \
+;;;          && /tmp/p3_daemon_shm_loop_test
+
+(import wire.daemon_shm_loop :as shm)
+(import wire.shm_ring :as ring)
+(import wire.transport :as tr)
+(import submods_daemon_cli :as d)
+(import cpu.rt_iface :as rt)
+(import io.compat_arrow_ckpt_bulk :as compat)
+(import core.error :as e)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-exit-now "_exit" ((rc i32)) -> void)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-access "access" ((path c-str) (mode i32)) -> i32)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-poll "poll" ((fds c-ptr) (n u64) (timeout-ms i32)) -> i32)
+(extern-c c-signal "signal" ((sig i32) (handler i64)) -> i64)
+(extern-c c-socketpair "socketpair" ((domain i32) (kind i32) (proto i32) (fds c-ptr)) -> i32)
+
+;; Records one check, with failures packed above a million so one integer carries the whole run.
+(def- chk ((st i64) (ok bool) (label str)) -> i64 !io
+  (if ok (fx+ st 1) (progn (print (cat "[FAIL] " label)) (fx+ st 1000001))))
+
+;; An exact-text check that shows what arrived, since a wrong wire spelling is hard to guess at.
+(def- same ((st i64) (got str) (want str) (label str)) -> i64 !io (if (equal got want) (fx+ st 1)
+    (progn (print (cat "[FAIL] " label ": got " (if (fx> (len got) 160) (cat (sub got 0 160) "...") got)
+                       " want " want))
+           (fx+ st 1000001))))
+
+;; Open descriptors of this process, including the listing's own.
+(def- fd-count () -> i64 (!io !fs-ro) (len (sys-readdir-result "/proc/self/fd")))
+
+;; Entries in a directory, or -1 when it can't be read.
+(def- dir-count ((dir str)) -> i64 (!io !fs-ro)
+  (let ((xs (sys-readdir-result dir))) (if (numberp xs) -1 (len xs))))
+
+;; A C string the caller frees.
+(def- cstr ((x str)) -> i64 !ffi (let ((p (c-malloc (fx+ (len x) 1)))) (ffi-write-bytes p (len x) x)
+    (ffi-write-u8 p (len x) 0)
+    p))
+
+;; Two descriptors from pipe or socketpair, or -1 for both.
+(def- fd-pair ((socket bool)) -> (pair i64 i64) !ffi (let* ((fds (ffi-alloc-buf 8))
+         (made (if socket (c-socketpair 1 1 0 fds) (c-pipe fds)))
+         (a (if (fx= made 0) (ffi-read-i32 fds 0) -1))
+         (b (if (fx= made 0) (ffi-read-i32 fds 4) -1)))
+    (ffi-free-buf fds 8)
+    (cons a b)))
+
+;; True when a descriptor has something to say in time, so a wedged child fails instead of hanging.
+(def- readable? ((fd i64) (ms i64)) -> bool !ffi (let ((pfd (ffi-alloc-buf 8))) (ffi-write-i32 pfd 0 fd)
+    (ffi-write-i32 pfd 4 1)
+    (let ((ready (c-poll pfd 1 ms))) (ffi-free-buf pfd 8) (fx> ready 0))))
+
+;; Bytes with the values that break careless text handling, used as a bulk payload throughout.
+(def- payload () -> str (cat "MLB1" (bytes-byte 0) (bytes-byte 255) (bytes-byte 10) (bytes-byte 13) "tail"))
+
+;; One bulk frame that has to exist, with "" standing in when the writer refused it.
+(def- frame! ((flags i64) (body str) (chain str)) -> str
+  (let ((f (shm/shm-bulk-write-frame 65536 flags body chain))) (if (null f) "" f)))
+
+;; Pure bulk framing: one exact round trip, then every way the envelope can be wrong.
+(def- test-framing ((st i64)) -> i64 !io (let* ((frame (frame! 1 (payload) "V1 1 PING"))
+         (back (shm/shm-bulk-read-frame frame))
+         (st1 (chk st (and (fx> (len frame) 0) (eq (car back) 'ok) (fx= (shm/shmbulkframe-flags (cdr back)) 1)
+                           (equal (shm/shmbulkframe-payload (cdr back)) (payload))
+                           (equal (shm/shmbulkframe-chain (cdr back)) "V1 1 PING"))
+                   "a bulk frame round-trips its exact bytes"))
+         (st2 (chk st1 (and (null (shm/shm-bulk-write-frame 65536 2 (payload) ""))
+                            (null (shm/shm-bulk-write-frame 65536 0 "" ""))
+                            (null (shm/shm-bulk-write-frame 65536 0 "1234567" ""))
+                            (null (shm/shm-bulk-write-frame 999999999 0 (s/repeat "x" 262145) ""))
+                            (null (shm/shm-bulk-write-frame 20 0 (payload) "V1 1 PING"))
+                            (null (shm/shm-bulk-write-frame 11 0 "" "V1 1 PING"))
+                            (shm/shm-bulk-payload-ok? 8) (shm/shm-bulk-payload-ok? 262144)
+                            (not (shm/shm-bulk-payload-ok? 7)) (not (shm/shm-bulk-payload-ok? 262145)))
+                   "the writer refuses flags, sizes and capacities the daemon would"))
+         (bad "ERR 0 0 ERR_PARSE invalid binary bulk header\n"))
+    (chk st2 (and (equal (cdr (shm/shm-bulk-read-frame (sub frame 0 11))) bad)
+                  (equal (cdr (shm/shm-bulk-read-frame (cat (bytes-byte 3) (sub frame 1 8)
+                                                            (bytes-byte 1) (sub frame 9 (len frame))))) bad)
+                  (equal (cdr (shm/shm-bulk-read-frame (cat (bytes-byte 3) (bytes-byte 2)
+                                                            (sub frame 2 (len frame))))) bad)
+                  (equal (cdr (shm/shm-bulk-read-frame (sub frame 0 16))) bad)
+                  (equal (cdr (shm/shm-bulk-read-frame (cat (bytes-byte 4) (sub frame 1 (len frame))))) bad)
+                  (equal (cdr (shm/shm-bulk-read-frame (cat (bytes-byte 3) (s/repeat (bytes-byte 0) 11))))
+                         "ERR 0 0 ERR_PARSE empty binary bulk frame\n"))
+         "the reader names a truncated, reserved, misflagged and empty frame")))
+
+;; The child's session
+;;
+;; A cell holds what the callbacks share: whether a capture or a poison is open, how many pings and
+;; staged-bulk guards ran, how often the ring attached and detached, and the last bulk payload.
+
+;; One value from the child's cell.
+(def- cell-get ((cell i64) (key sym)) -> any !ffi (get (ffi-handle-get cell) key))
+
+;; Saves one value in the child's cell.
+(def- cell-put! ((cell i64) (key sym) (val any)) -> nil !ffi
+  (ffi-handle-set cell (put (ffi-handle-get cell) key val))
+  nil)
+
+;; Adds one to a counter in the child's cell.
+(def- cell-bump! ((cell i64) (key sym)) -> nil !ffi (cell-put! cell key (fx+ (cell-get cell key) 1)))
+
+;; An error line for a request id.
+(def- err-line ((req int) (code str) (msg str)) -> str (cat "ERR " (str req) " 0 " code " " msg "\n"))
+
+;; The inline download from the real compat bulk session; its frame ends with a dot, not an LF.
+(def- inline ((st rt/RtState) (req int) (handle str)) -> str !ffi
+  (let ((r (compat/compat-io-call st "DOWNLOAD_MULTI_INLINE" (list handle)))) (if (eq (car r) 'ok)
+      (cat "OK " (str req) " " (cdr r))
+      (err-line req (rt/rterr-code (cdr r)) (rt/rterr-msg (cdr r))))))
+
+;; The child's dispatcher for non-control lines. It owns the header error and the poison gate for its
+;; own verbs, which is the contract the loop asks of cli_entry too.
+(def- dispatch ((cell i64) (st rt/RtState) (tensor i64) (line str)) -> str !ffi
+  (let* ((h (d/daemon-parse-header line)) (req (d/daemonheader-req-id h)) (verb (d/daemonheader-verb h))) (cond
+      ((or (not (d/daemonheader-ok h)) (not (d/daemonheader-v1 h)) (not (d/daemonheader-req-ok h)))
+       "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n")
+      ((cell-get cell 'poisoned) (err-line req "ERR_SESSION_POISONED" "session is poisoned"))
+      ((equal verb "PING") (cell-bump! cell 'pings) (cat "OK " (str req) " PONG\n"))
+      ((equal verb "COUNT")
+       (cat "OK " (str req) " " (str (cell-get cell 'pings)) " " (str (cell-get cell 'guards)) " "
+            (str (cell-get cell 'attach)) " " (str (cell-get cell 'detach)) "\n"))
+      ((equal verb "CAPTURE") (cell-put! cell 'capturing t) (cat "OK " (str req) "\n"))
+      ((equal verb "BIG") (s/repeat "x" 70000))
+      ((equal verb "BIG77") (cat "OK " (str req) " 77 " (s/repeat "x" 65520) "\n"))
+      ((equal verb "HANDLE") (cat "OK " (str req) " 77\n"))
+      ((equal verb "TENSOR") (cat "OK " (str req) " " (str tensor) "\n"))
+      ((equal verb "DOWNLOAD_MULTI_INLINE") (inline st req (d/daemonheader-rest h)))
+      ((equal verb "UPLOAD_MULTI_RING")
+       (let ((r (compat/compat-io-call st verb (s/split-ws (d/daemonheader-rest h)))))
+         (if (eq (car r) 'ok) (cat "OK " (str req) " " (cdr r) "\n")
+           (err-line req (rt/rterr-code (cdr r)) (rt/rterr-msg (cdr r))))))
+      ((equal verb "POISON") (cell-put! cell 'poisoned t)
+       (err-line req "ERR_SESSION_POISONED" "session is poisoned"))
+      (t (err-line req "ERR_PARSE" "unknown verb")))))
+
+;; Binary frames. The upload and download keep their legacy reply shapes, and the bulk update stores
+;; its payload so the append step can prove the same bytes came back.
+(def- binary ((cell i64) (tag sym) (frame str) (cap i64)) -> str !ffi (cond
+    ((eq tag 'stage-guard) (cell-bump! cell 'guards) "")
+    ((eq tag 'upload) (cond ((fx< (len frame) 12) "ERR 0 0 ERR_PARSE binary upload header truncated\n")
+       ((fx> (len frame) 16) (s/repeat "x" 65537)) (t "OK 4242\n")))
+    ((eq tag 'download) (if (not (fx= (len frame) 12))
+       (cat (bytes-byte 255) "ERR_PARSE binary download expects 12-byte request")
+       (cat (s/repeat (bytes-byte 0) 4) (bytes-byte 3) (s/repeat (bytes-byte 0) 7) "PAY")))
+    ((eq tag 'bulk-into) (if (s/starts-with frame "BAD!") "ERR 0 0 ERR_INVALID_ARG bad bulk payload\n"
+       (progn (cell-put! cell 'payload frame) "OK 77\n")))
+    ((eq tag 'append-output)
+     (if (or (s/contains frame " 77") (s/contains frame "BYE"))
+       (cat frame (cell-get cell 'payload))
+       frame))
+    (t "")))
+
+;; One child, with everything its command loop needs in one place.
+(struct Child (loop shm/ShmLoop) (state rt/RtState) (tensor i64) (cell i64) (dir-fd i64) (cli-fd i64))
+
+;; The hooks a daemon would supply, with attach and detach going to the real compat bulk session.
+(def- hooks ((c Child)) -> (shm/ShmLoopHooks !ffi) !ffi (shm/make-shmloophooks
+    (lambda ((line str)) (dispatch (child-cell c) (child-state c) (child-tensor c) line))
+    (lambda ((tag sym) (frame str) (cap i64)) (binary (child-cell c) tag frame cap))
+    (lambda ((line str)) (let* ((h (d/daemon-parse-header line)) (verb (d/daemonheader-verb h)))
+        (compat/compat-io-guard! (child-state c) verb)
+        (if (and (cell-get (child-cell c) 'poisoned) (not (equal verb "SHUTDOWN")))
+          (err-line (d/daemonheader-req-id h) "ERR_SESSION_POISONED" "session is poisoned")
+          "")))
+    (lambda ((reply str) (text bool)) (if (not (cell-get (child-cell c) 'capturing)) reply
+        (progn (cell-put! (child-cell c) 'capturing nil)
+               (if (and text (fx> (len reply) 0) (fx= (byte reply (fx- (len reply) 1)) 10))
+                 (cat (sub reply 0 (fx- (len reply) 1)) " (CUDA Graph capture aborted)\n")
+                 (cat reply " (CUDA Graph capture aborted)")))))
+    (lambda ((req i64) (cap i64) (reply i64)) (cell-bump! (child-cell c) 'attach)
+      (eq (car (compat/compat-io-ring! (child-state c) req cap reply)) 'ok))
+    (lambda () (cell-bump! (child-cell c) 'detach)
+      (eq (car (compat/compat-io-ring! (child-state c) 0 0 0)) 'ok))))
+
+;; The child's command loop. Commands are a control line, a serve with its timeout and socket choice,
+;; a cleanup, an inline download outside the ring, a descriptor count, and quit.
+(def- command-loop ((c Child) (reader i64) (wr i64)) -> i64 (!io !ffi !fs-ro)
+  (let* ((got (tr/fd-read-line! reader 1048576)) (line (tr/WireLine-text got))) (cond
+      ((not (fx= (tr/WireLine-status got) (tr/wire-line-ok))) 6)
+      ((equal line "Q") 0)
+      ((s/starts-with line "C ")
+       (let ((ctl (shm/shm-loop-handle-control! (child-loop c) (sub line 2 (len line)) (hooks c))))
+         (tr/fd-write-str wr (if (null ctl) "nil\n"
+                               (cat (str (shm/shmcontrol-action ctl)) " " (shm/shmcontrol-reply ctl)))))
+       (command-loop c reader wr))
+      ((s/starts-with line "S ") (let* ((parts (s/split-ws line)) (ms (if (equal (nth 1 parts) "-1") -1 150))
+              (cli (if (equal (nth 2 parts) "1") (child-cli-fd c) -1))
+              (outcome (shm/shm-loop-serve-timeout! (child-loop c) cli ms (hooks c))))
+         (tr/fd-write-str wr (cat (str outcome) "\n")))
+       (command-loop c reader wr))
+      ((equal line "X") (tr/fd-write-str wr (cat (if (shm/shm-loop-cleanup! (child-loop c)) "t" "nil") "\n"))
+       (command-loop c reader wr))
+      ((equal line "I") (let ((r (compat/compat-io-call (child-state c) "DOWNLOAD_MULTI_INLINE"
+                                       (list (str (child-tensor c))))))
+         (tr/fd-write-str wr (cat (if (eq (car r) 'ok) "ok" (rt/rterr-code (cdr r))) "\n")))
+       (command-loop c reader wr))
+      ((equal line "F") (tr/fd-write-str wr (cat (str (fd-count)) "\n")) (command-loop c reader wr))
+      (t 7))))
+
+;; Sets the child up and runs it to a clean teardown, answering its exit code.
+(def- child-main ((dir str) (rd i64) (wr i64) (cli-fd i64)) -> i64 (!io !ffi !fs-ro)
+  (let* ((dir-fd (tr/dir-open-safe dir)) (state (rt/rt-state-new 1))
+         (opened (compat/compat-io-open! state dir nil))
+         (made (rt/rt-tensor-alloc-from-bytes! state (rt/dtype-from-str "u8") (list 3) "xyz"))
+         (loop (shm/shm-loop-new dir-fd dir))
+         (cell (ffi-handle-new (map 'pings 0 'guards 0 'attach 0 'detach 0
+                                    'capturing nil 'poisoned nil 'payload ""))))
+    (if (or (fx< dir-fd 0) (not (eq (car opened) 'ok)) (not (eq (car made) 'ok)) (null loop) (fx<= cell 0)) 3
+      (let* ((c (make-child loop state (rt/tensorslot-handle (cdr made)) cell dir-fd cli-fd))
+             (reader (tr/fd-reader-new rd))
+             (rc (command-loop c reader wr)))
+        (tr/fd-reader-free! reader)
+        (shm/shm-loop-destroy! loop)
+        (compat/compat-io-close! state)
+        (rt/rt-state-destroy! state)
+        (ffi-handle-free cell)
+        (c-close dir-fd)
+        (c-close rd)
+        (c-close wr)
+        (c-close cli-fd)
+        rc))))
+
+;; The parent's end of the pipes, plus the child it has to reap however things go.
+(struct Parent (reader i64) (rd i64) (wr i64) (pid i64) (dir str))
+
+;; Sends one command without waiting for its answer.
+(def- send! ((p Parent) (cmd str)) -> nil !ffi (tr/fd-write-str (parent-wr p) (cat cmd "\n")) nil)
+
+;; One pipe reply, or a marker when the child didn't answer in time.
+(def- reply ((p Parent)) -> str (!io !ffi) (if (not (readable? (parent-rd p) 7000)) "TIMEOUT"
+    (let ((got (tr/fd-read-line! (parent-reader p) 1048576)))
+      (if (fx= (tr/WireLine-status got) (tr/wire-line-ok)) (tr/WireLine-text got) "EOF"))))
+
+;; One command and its answer.
+(def- ask ((p Parent) (cmd str)) -> str (!io !ffi) (send! p cmd) (reply p))
+
+;; A control line through the child, answering the action and the wire reply on one line.
+(def- ctl ((p Parent) (line str)) -> str (!io !ffi) (ask p (cat "C " line)))
+
+;; One whole ring exchange, answering the reply bytes or a marker naming the status.
+(def- exchange ((cli ring/ShmRing) (frame str)) -> str !ffi
+  (let* ((buf (if (fx= (len frame) 0) 0 (c-malloc (len frame))))
+         (sent (progn (if (fx> (len frame) 0) (ffi-write-bytes buf (len frame) frame))
+                      (ring/shm-ring-exchange! cli buf (len frame) 5000))))
+    (c-free buf)
+    (cond ((not (fx= (ring/ShmFrame-status sent) (ring/shm-ok)))
+       (cat "STATUS " (str (ring/ShmFrame-status sent))))
+      ((fx= (ring/ShmFrame-nbytes sent) 0) "")
+      (t (ffi-read-str (ring/shm-ring-resp-ptr cli) (ring/ShmFrame-nbytes sent))))))
+
+;; Runs a list of frame, expected reply and label, which is most of what a phase does.
+(def- exchanges ((st i64) (cli ring/ShmRing) (cases (list (list str)))) -> i64 (!io !ffi) (if (null cases) st
+    (exchanges (same st (exchange cli (nth 0 (car cases))) (nth 1 (car cases)) (nth 2 (car cases)))
+               cli (cdr cases))))
+
+;; Plants an oversized request length straight in the header, the way only a hostile peer can, and
+;; reads the answer by hand. The honest client refuses to push this frame in the first place.
+(def- raw-oversized ((cli ring/ShmRing) (deadline i64)) -> str (!io !ffi) (let* ((base (ring/shm-ring-base cli))
+         (seq (ffi-atomic-load-acq-u32 base 32))
+         (want (fxand (fx+ seq 1) 2147483647)))
+    (ffi-atomic-store-rel-u32! base 36 (fx+ (ring/shm-ring-req-cap cli) 1))
+    (ffi-atomic-store-rel-u32! base 32 want)
+    (raw-wait cli want deadline)))
+
+;; Waits for one response sequence by hand, with a deadline.
+(def- raw-wait ((cli ring/ShmRing) (want i64) (deadline i64)) -> str (!io !ffi)
+  (let* ((base (ring/shm-ring-base cli)) (seq (ffi-atomic-load-acq-u32 base 44))) (cond
+      ((fx= (fxand seq 2147483647) want)
+       (ffi-read-str (ring/shm-ring-resp-ptr cli) (ffi-atomic-load-acq-u32 base 48)))
+      ((fx> (sys-time-ns) deadline) "TIMEOUT")
+      (t (c-usleep 1000) (raw-wait cli want deadline)))))
+
+;; Attaches a fresh client end, or nil.
+(def- open-client ((p Parent)) -> any !ffi (let ((opened (ring/shm-ring-open (cat (parent-dir p) "/rpc.shm"))))
+    (if (e/rt-ok? opened) (e/rt-val opened) nil)))
+
+;; Uploads the inline frame back through the request ring's tail, with its handle zeroed and a
+;; ticket stamped in front. Only the right request pointer and capacity can land this.
+(def- ring-upload ((cli ring/ShmRing) (inline str)) -> str !ffi (let* ((got (sub inline 6 (fx- (len inline) 1)))
+         (frame (cat (sub got 0 32) (s/repeat (bytes-byte 0) 8) (sub got 40 (len got))))
+         (base (fx+ (ring/shm-ring-req-ptr cli) (fx- (fx- (ring/shm-ring-req-cap cli) (len frame)) 8))))
+    (ffi-write-i64 base 0 7) (ffi-write-bytes (fx+ base 8) (len frame) frame)
+    (exchange cli (cat "V1 12 UPLOAD_MULTI_RING " (str (len frame)) " 7\n"))))
+
+;; The first ring, from a clamped tiny capacity through a detach, a re-entry and a dead client.
+(def- phase-one ((st i64) (p Parent) (sock i64)) -> (pair i64 any) (!io !ffi !fs-ro) (let* ((dir (parent-dir p))
+         (st1 (same st (ctl p "V1 1 SHM_ENTER")
+                    "reply ERR 1 0 ERR_INVALID_ARG SHM ring not initialized or already active"
+                    "entering before init is refused"))
+         (st2 (same st1 (ctl p "V1 2 SHM_DETACH")
+                    "reply ERR 2 0 ERR_INVALID_ARG SHM_DETACH requires active SHM session"
+                    "detaching before init is refused"))
+         (st3 (same st2 (ctl p "V1 3 SHM_INIT x")
+                    "reply ERR 3 0 ERR_PARSE SHM_INIT expects optional cap_bytes" "a bad capacity"))
+         (st4 (same st3 (ctl p "V1 4 SHM_INIT 1 2")
+                    "reply ERR 4 0 ERR_PARSE SHM_INIT expects optional cap_bytes" "a path isn't accepted"))
+         (st5 (same st4 (ctl p "V1 5 SHM_INIT 1")
+                    (cat "reply OK 5 SHM " dir "/rpc.shm 131136") "a tiny capacity clamps to 64 KiB"))
+         (st6 (same st5 (ctl p "V1 6 SHM_INIT")
+                    "reply ERR 6 0 ERR_IO SHM ring already initialized" "a second init"))
+         (st7 (same st6 (ctl p "V1 7 SHM_ENTER now")
+                    "reply ERR 7 0 ERR_PARSE SHM_ENTER takes no args" "enter arguments"))
+         (st8 (same st7 (ctl p "V1 8 SHM_ENTER") "enter OK 8 SHM_READY" "the ready line"))
+         (cli (open-client p)))
+    (if (null cli) (cons (chk st8 nil "the client attaches") nil) (phase-one-serving st8 p sock cli))))
+
+;; The serving half of the first phase, once the client is attached.
+(def- phase-one-serving ((st i64) (p Parent) (sock i64) (cli0 ring/ShmRing)) -> (pair i64 any) (!io !ffi !fs-ro)
+  (send! p "S -1 1")
+  (let* ((base (ring/shm-ring-base cli0)) (st1 (chk st (and (fx= (ffi-atomic-load-acq-u32 base 0) 1313620312)
+                           (fx= (ffi-read-u32 base 8) 2)
+                           (fx= (ring/shm-ring-req-cap cli0) 65536)
+                           (fx= (ring/shm-ring-validate-header base (ring/shm-ring-size cli0)) (ring/shm-ok)))
+                   "the header keeps its magic, version and clamped geometry"))
+         (st2 (same st1 (raw-oversized cli0 (fx+ (sys-time-ns) 5000000000))
+                    "ERR 0 0 ERR_PARSE request exceeds shm_req_cap\n"
+                    "an oversized request is answered, not read"))
+         (cli (progn (ring/shm-ring-close! cli0) (open-client p))))
+    (if (null cli) (cons (chk st2 nil "the client reattaches after the oversized frame") nil)
+      (let* ((tensor (nth 2 (s/split-ws (exchange cli "V1 10 TENSOR\n"))))
+             (inline (exchange cli (cat "V1 11 DOWNLOAD_MULTI_INLINE " tensor "\n")))
+             (st3 (chk st2 (and (s/starts-with inline "OK 11 MLB1") (s/contains inline "xyz")
+                                (equal (sub inline (fx- (len inline) 1) (len inline)) "."))
+                       "the bulk session sees the live ring and downloads inline"))
+             (up (ring-upload cli inline))
+             (st3b (chk st3 (s/starts-with up "OK 12 ") "the ring tail upload lands a new tensor"))
+             (st3c (same st3b (exchange cli "V1 13 UPLOAD_MULTI_RING 43 7\n")
+                         "ERR 13 0 ERR_INVALID_ARG stale bulk upload ticket\n" "its ticket is spent"))
+             (before (nth 2 (s/split-ws (exchange cli "V1 14 COUNT\n"))))
+             (st4 (exchanges st3c cli (phase-one-cases)))
+             (after (s/split-ws (exchange cli "V1 60 COUNT\n")))
+             (st5 (chk st4 (and (equal before "0") (equal (nth 2 after) "3")
+                                (equal (nth 3 after) "4") (equal (nth 4 after) "1")
+                                (equal (nth 5 after) "0"))
+                       "three pings and four guards ran, with one attachment"))
+             (st6 (same st5 (exchange cli "V1 61 SHM_DETACH\n") "OK 61 SHM_DETACHED\n" "the detach line"))
+             (st7 (same st6 (reply p) "detached" "the loop returns to its socket"))
+             (st8 (same st7 (ask p "I") "ERR_UNSUPPORTED" "the bulk session loses the ring at detach"))
+             (st9 (same st8 (ctl p "V1 62 SHM_ENTER") "enter OK 62 SHM_READY"
+                        "a detached ring can be entered again")))
+        (send! p "S -1 1")
+        (let* ((st10 (same st9 (exchange cli "V1 63 PING\n") "OK 63 PONG\n" "sequences survive a detach"))
+               (st10b (same st10 (exchange cli "V1 64 UPLOAD_MULTI_RING 43 7\n")
+                            "ERR 64 0 ERR_INVALID_ARG stale bulk upload ticket\n"
+                            "a spent ticket stays spent across detach and re-entry"))
+               (st11 (progn (c-close sock) (same st10b (reply p) "peer-dead" "a dead client ends the wait"))))
+          (cons (same st11 (ask p "I") "ERR_UNSUPPORTED" "a dead client also detaches the bulk session")
+                cli))))))
+
+;; The frames of the first phase. A failed bulk update chains a ping that must not run, which the
+;; counter around this list is there to catch.
+(def- phase-one-cases () -> (list (list str)) (let ((bulk (frame! 0 (payload) ""))
+        (chain (frame! 0 "" "V1 40 PING\n"))
+        (bad (frame! 0 "BAD!1234" "V1 41 PING\n"))
+        (read (frame! 1 (payload) "V1 42 HANDLE\n"))
+        (chain-ping (frame! 0 (payload) "V1 43 PING\n")) (note " (CUDA Graph capture aborted)\n"))
+    (list (list "V1 20 PING\n" "OK 20 PONG\n" "an ordinary ping")
+      (list "V1 21 PING" "OK 21 PONG\n" "the trailing LF is optional")
+      (list "" "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n" "an empty frame reaches the dispatcher")
+      (list (cat "V1 22 PING" (bytes-byte 0)) "ERR 0 0 ERR_PARSE NUL byte not allowed\n" "a NUL byte")
+      (list "V1 23 PING\r\n" "ERR 0 0 ERR_PARSE CR not allowed\n" "a CR byte")
+      (list "V1 24 PING\nV1 25 PING\n" "ERR 0 0 ERR_PARSE embedded LF not allowed\n" "an embedded LF")
+      (list "V1 26 CAPTURE\n" "OK 26\n" "a capture opens")
+      (list (cat "V1 27 PING" (bytes-byte 0))
+            (cat "ERR 0 0 ERR_PARSE NUL byte not allowed" note) "a framing error aborts the capture")
+      (list (cat "V1 28 PING" (bytes-byte 0)) "ERR 0 0 ERR_PARSE NUL byte not allowed\n"
+            "and the capture stayed aborted")
+      (list "V1 29 BIG\n" "ERR 0 0 ERR_INTERNAL response exceeds shm_resp_cap\n" "an oversized reply")
+      (list "V1 30 SHM_INIT x\n" "ERR 30 0 ERR_INVALID_ARG SHM_INIT cannot be called while SHM is active\n"
+            "the active check beats the arguments")
+      (list "V1 31 SHM_ENTER\n" "ERR 31 0 ERR_INVALID_ARG SHM ring not initialized or already active\n"
+            "entering twice")
+      (list "V1 32 SHM_DETACH x\n" "ERR 32 0 ERR_PARSE SHM_DETACH takes no args\n" "detach arguments")
+      (list (cat "V1 33 SHM_DETACH" (s/repeat " 0" 254) "\n")
+            "ERR 33 0 ERR_PARSE too many command tokens\n" "the token cap")
+      (list "V1 34 NOPE\n" "ERR 34 0 ERR_PARSE unknown verb\n" "the dispatcher owns unknown verbs")
+      (list (cat (bytes-byte 1) (s/repeat (bytes-byte 0) 11) "abcd") "OK 4242\n" "a binary upload")
+      (list (bytes-byte 1) "ERR 0 0 ERR_PARSE binary upload header truncated\n" "a truncated upload")
+      (list (cat (bytes-byte 2) (s/repeat (bytes-byte 0) 11))
+            (cat (s/repeat (bytes-byte 0) 4) (bytes-byte 3) (s/repeat (bytes-byte 0) 7) "PAY")
+            "a binary download keeps its NUL bytes")
+      (list (bytes-byte 2) (cat (bytes-byte 255) "ERR_PARSE binary download expects 12-byte request")
+            "a truncated download keeps its error shape")
+      (list (sub bulk 0 16) "ERR 0 0 ERR_PARSE invalid binary bulk header\n" "a truncated bulk frame")
+      (list (cat (bytes-byte 3) (s/repeat (bytes-byte 0) 11))
+            "ERR 0 0 ERR_PARSE empty binary bulk frame\n" "an empty bulk frame")
+      (list bulk "OK 77\n" "a bulk update on its own")
+      (list chain "OK 40 PONG\n" "a chain-only bulk frame")
+      (list bad "ERR 0 0 ERR_INVALID_ARG bad bulk payload\n" "a failed update keeps its line from running")
+      (list read (cat "OK 42 77\n" (payload)) "the read flag appends the exact output bytes")
+      (list (cat (sub chain-ping 0 2) (bytes-byte 1) (sub chain-ping 3 (len chain-ping)))
+            "ERR 0 0 ERR_PARSE invalid binary bulk header\n" "reserved byte 2 refuses its chained ping")
+      (list "V1 44 CAPTURE\n" "OK 44\n" "a capture for the upload error")
+      (list (bytes-byte 1) (cat "ERR 0 0 ERR_PARSE binary upload header truncated" note)
+            "an upload error aborts the capture")
+      (list "V1 45 CAPTURE\n" "OK 45\n" "a capture for the download error")
+      (list (bytes-byte 2) (cat (bytes-byte 255) "ERR_PARSE binary download expects 12-byte request"
+                                " (CUDA Graph capture aborted)")
+            "a download error aborts it in binary shape")
+      (list (cat (bytes-byte 1) (s/repeat (bytes-byte 0) 11) "abcdefgh") (s/repeat "x" 65536)
+            "a 65537-byte binary reply clips to the ring")
+      (list (frame! 1 (payload) "V1 46 BIG77\n") (cat "OK 46 77 " (s/repeat "x" 65520) "\n")
+            "an append that wouldn't fit leaves the plain reply")
+      (list (frame! 0 (payload) (cat "V1 43 PING" (bytes-byte 0)))
+            "ERR 0 0 ERR_PARSE NUL byte not allowed\n" "a malformed chained line"))))
+
+;; Cleanup, a clamped enormous ring, then a third ring for the timeout, poison and shutdown.
+(def- phase-two ((st i64) (p Parent) (cli ring/ShmRing)) -> i64 (!io !ffi !fs-ro)
+  (let* ((base (ring/shm-ring-base cli)) (st1 (same st (ask p "X") "t" "cleanup unmaps and unlinks"))
+         (st2 (chk st1 (and (not (fx= (c-access (cat (parent-dir p) "/rpc.shm") 0) 0))
+                            (fx= (ffi-atomic-load-acq-u32 base 12) 27)
+                            (not (fx= (fxand (ffi-atomic-load-acq-u32 base 44) 2147483648) 0)))
+                   "cleanup leaves the legacy close, not a supervisor stop"))
+         (st3 (progn (ring/shm-ring-close! cli) (same st2 (ctl p "V1 70 SHM_INIT 18446744073709551615")
+                           (cat "reply OK 70 SHM " (parent-dir p) "/rpc.shm 67108928")
+                           "the largest u64 clamps to 32 MiB a side")))
+         (st4 (same st3 (ask p "X") "t" "the enormous ring cleans up"))
+         (st5 (same st4 (ctl p "V1 71 SHM_INIT 65537") (cat "reply OK 71 SHM " (parent-dir p) "/rpc.shm 131264")
+                    "an unaligned capacity rounds to 64 bytes and a second life begins"))
+         (st6 (same st5 (ctl p "V1 72 SHM_ENTER") "enter OK 72 SHM_READY" "entering the new ring")))
+    (send! p "S 150 0")
+    (let* ((st7 (same st6 (reply p) "timeout" "a standalone timeout publishes nothing"))
+           (st8 (same st7 (ask p "I") "ERR_UNSUPPORTED" "a timeout detaches the bulk session too"))
+           (st9 (same st8 (ctl p "V1 73 SHM_ENTER") "enter OK 73 SHM_READY" "entering after a timeout"))
+           (cli2 (open-client p)))
+      (if (null cli2) (chk st9 nil "the client attaches to the new ring") (phase-two-serving st9 p cli2)))))
+
+;; Poison, then a shutdown with far too many arguments, which the legacy daemon also accepted.
+(def- phase-two-serving ((st i64) (p Parent) (cli ring/ShmRing)) -> i64 (!io !ffi !fs-ro) (send! p "S -1 0")
+  (let* ((st1 (exchanges st cli (list (list "V1 80 PING\n" "OK 80 PONG\n" "the new ring serves")
+                      (list "V1 81 POISON\n" "ERR 81 0 ERR_SESSION_POISONED session is poisoned\n"
+                            "the session poisons")
+                      (list "V1 82 SHM_DETACH\n" "ERR 82 0 ERR_SESSION_POISONED session is poisoned\n"
+                            "poison refuses a detach")
+                      (list (frame! 1 (payload) (cat "V1 83 SHUTDOWN" (s/repeat " x" 300) "\n"))
+                            "OK 83 BYE\n" "a poisoned shutdown appends nothing, arguments and all"))))
+         (st2 (same st1 (reply p) "shutdown" "the loop ends for good"))
+         (base (ring/shm-ring-base cli))
+         (flags (ffi-atomic-load-acq-u32 base 12))
+         (resp (ffi-atomic-load-acq-u32 base 44))
+         (st2b (chk st2 (and (fx= flags 27) (not (fx= (fxand resp 2147483648) 0)))
+                    "the closed bit is set before shutdown returns, before cleanup"))
+         (st3 (same st2b (ask p "I") "ERR_UNSUPPORTED" "shutdown detaches the bulk session"))
+         (st4 (same st3 (ask p "X") "t" "the final cleanup")))
+    (ring/shm-ring-close! cli)
+    (chk st4 (and (fx= flags 27) (not (shm/shm-loop-keep-running? 'shutdown))
+                  (shm/shm-loop-keep-running? 'detached) (shm/shm-loop-keep-running? 'timeout)
+                  (not (shm/shm-loop-keep-running? 'peer-dead)))
+         "the legacy close flags and the keep-running answers")))
+
+;; Reaps the child, killing it first when the deadline passes. True only for a clean exit of its own.
+(def- reap ((pid i64) (deadline i64)) -> bool (!io !ffi)
+  (let* ((status (ffi-alloc-buf 8)) (rc (c-waitpid pid status 1)) (raw (ffi-read-i32 status 0)))
+    (ffi-free-buf status 8)
+    (cond ((fx= rc pid) (fx= raw 0)) ((fx< rc 0) nil) ((fx> (sys-time-ns) deadline) (c-kill pid 9)
+       (let ((st (ffi-alloc-buf 8))) (c-waitpid pid st 0) (ffi-free-buf st 8) nil))
+      (t (c-usleep 1000) (reap pid deadline)))))
+
+
+;; A loop in this process, for the failures a fork can't schedule: hooks that raise, the caller's
+;; own timeout, and a ring name somebody else removed. The cell says which hook should trap.
+(def- local-hooks ((cell i64)) -> (shm/ShmLoopHooks !ffi) !ffi (shm/make-shmloophooks
+    (lambda ((line str)) (if (cell-get cell 'dispatch) (error "dispatch trap") "OK 1\n"))
+    (lambda ((tag sym) (x str) (c i64)) "")
+    (lambda ((line str)) "") (lambda ((x str) (b bool)) x)
+    (lambda ((a i64) (b i64) (c i64)) (if (cell-get cell 'attach) (error "attach trap") t))
+    (lambda ()
+      (cell-put! cell 'detach-n (fx+ 1 (cell-get cell 'detach-n)))
+      (if (cell-get cell 'detach) (error "detach trap") t))))
+
+;; Timed serve in milliseconds, answering the outcome and how long it took.
+(def- timed-serve ((loop shm/ShmLoop) (cell i64) (ms i64)) -> (pair sym i64) (!io !ffi)
+  (let* ((t0 (sys-time-ns)) (out (shm/shm-loop-serve-timeout! loop -1 ms (local-hooks cell))))
+    (cons out (fx/ (fx- (sys-time-ns) t0) 1000000))))
+
+;; Hook traps clear active, timeouts are the caller's, and ENOENT counts as gone.
+(def- test-local ((st i64) (dir str)) -> i64 (!io !ffi !try)
+  (let* ((dir-fd (tr/dir-open-safe dir)) (loop (shm/shm-loop-new dir-fd dir))
+         (cell (ffi-handle-new (map 'attach nil 'detach nil 'dispatch nil 'detach-n 0))))
+    (if (or (fx< dir-fd 0) (null loop) (fx<= cell 0)) (chk st nil "the local loop")
+      (let* ((init (shm/shm-loop-handle-control! loop "V1 1 SHM_INIT 65536" (local-hooks cell)))
+             (quick (timed-serve loop cell 0)) (slow (timed-serve loop cell 200))
+             (st1 (chk st (and (not (null init)) (eq (car quick) 'timeout) (fx< (cdr quick) 100)
+                               (eq (car slow) 'timeout) (fx>= (cdr slow) 150) (fx< (cdr slow) 3000))
+                       "the caller's timeout is honored, short and long"))
+             (a (progn (cell-put! cell 'attach t)
+                       (xa-try (lambda () (shm/shm-loop-serve-timeout! loop -1 0 (local-hooks cell))))))
+             (st2 (chk st1 (and (not (eq (at a 0) 'ok)) (not (shm/shm-loop-active? loop))
+                                (shm/shm-loop-initialized? loop))
+                       "an attach trap clears active and keeps the ring"))
+             (b (progn (cell-put! cell 'attach nil) (cell-put! cell 'detach t)
+                       (xa-try (lambda () (shm/shm-loop-serve-timeout! loop -1 0 (local-hooks cell))))))
+             (st3 (chk st2 (and (not (eq (at b 0) 'ok)) (not (shm/shm-loop-active? loop)))
+                       "a detach trap still clears active"))
+             (d-res (progn
+                      (cell-put! cell 'detach nil) (cell-put! cell 'dispatch t) (cell-put! cell 'detach-n 0)
+                      (let ((opened (ring/shm-ring-open (cat dir "/rpc.shm"))))
+                        (if (not (e/rt-ok? opened)) (list 'open-err 0)
+                          (let* ((cli (e/rt-val opened)) (base (ring/shm-ring-base cli))
+                                 (seq (ffi-atomic-load-acq-u32 base 32))
+                                 (want (fxand (fx+ seq 1) 2147483647)))
+                            (ffi-write-bytes (ring/shm-ring-req-ptr cli) 5 "PING\n")
+                            (ffi-atomic-store-rel-u32! base 36 5)
+                            (ffi-atomic-store-rel-u32! base 32 want)
+                            (ring/shm-ring-close! cli)
+                            (xa-try (lambda () (shm/shm-loop-serve-timeout! loop -1 100 (local-hooks cell)))))))))
+             (st3b (chk st3 (and (not (eq (at d-res 0) 'ok))
+                                 (fx= (cell-get cell 'detach-n) 1)
+                                 (not (shm/shm-loop-active? loop)))
+                        "a dispatch trap still runs detach and clears active"))
+             (st4 (progn (cell-put! cell 'dispatch nil) (c-unlink (cat dir "/rpc.shm"))
+                         (chk st3b (shm/shm-loop-destroy! loop)
+                              "an externally removed ring destroys cleanly"))))
+        (ffi-handle-free cell) (c-close dir-fd) st4))))
+
+;; Forks the child and runs both phases, with the pipes and directory swept whatever happens.
+(def- run ((dir str) (st i64)) -> i64 (!io !ffi !fs-ro)
+  (let* ((down (fd-pair nil)) (up (fd-pair nil)) (sock (fd-pair t)) (pid (c-fork))) (cond
+      ((fx< pid 0) (chk st nil "the fork"))
+      ((fx= pid 0) (c-close (cdr down)) (c-close (car up)) (c-close (car sock))
+       (c-exit-now (child-main dir (car down) (cdr up) (cdr sock)))
+       0)
+      (t (c-close (car down)) (c-close (cdr up)) (c-close (cdr sock))
+         (let ((p (make-parent (tr/fd-reader-new (car up)) (car up) (cdr down) pid dir))) (unwind-protect
+             (let* ((fds0 (ask p "F")) (one (phase-one st p (car sock)))
+                    (st1 (if (null (cdr one)) (car one) (phase-two (car one) p (cdr one))))
+                    (st2 (same st1 (ask p "F") fds0 "the child leaked no descriptors"))
+                    (st3 (chk st2 (fx= (dir-count dir) 0) "the private directory is empty")))
+               (send! p "Q")
+               (chk st3 (reap pid (fx+ (sys-time-ns) 5000000000)) "the child exits cleanly"))
+             (progn (reap pid 0) (tr/fd-reader-free! (parent-reader p)) (c-close (car up))
+                    (c-close (cdr down)))))))))
+
+;; A private directory, the pure framing, the forked run, and the parent's own descriptor count.
+(def main () -> i64 (!io !ffi !fs-ro !try) (c-signal 13 1) (let* ((tmpl (cstr "/tmp/alien-shm-loop-XXXXXX"))
+         (made (c-mkdtemp tmpl))
+         (raw (if (fx= made 0) nil (ffi-read-cstr tmpl 256)))
+         (dir (if (stringp raw) raw "")))
+    (c-free tmpl)
+    (if (fx= (len dir) 0) (progn (print "[FAIL] temporary directory") 1) (let* ((fds0 (fd-count))
+             (st (run dir (test-local (test-framing 0) dir)))
+             (st1 (chk st (fx= (c-rmdir dir) 0) "the private directory goes away"))
+             (st2 (chk st1 (fx= (fd-count) fds0) "the parent leaked no descriptors"))
+             (fails (fx/ st2 1000000)) (total (fxmod st2 1000000)))
+        (print (if (fx= fails 0) (cat "P3_DAEMON_SHM_LOOP_PASSED " (str total) " checks")
+                 (cat "P3_DAEMON_SHM_LOOP failed " (str fails) " of " (str total) " checks")))
+        (if (fx= fails 0) 0 1)))))

@@ -81,7 +81,7 @@
           shm-ring-push! shm-ring-wait-response! shm-ring-exchange!
           shm-ring-wait-request! shm-ring-snapshot-request shm-ring-free-snapshot!
           shm-ring-publish! shm-ring-publish-bytes! shm-ring-publish-text!
-          shm-ring-parent-release-lock! shm-ring-mark-closed! shm-ring-close!)
+          shm-ring-parent-release-lock! shm-ring-mark-closed! shm-ring-mark-legacy-closed! shm-ring-close!)
   (import wire.transport :as tr)
   (import core.error :only (rt-ok rt-err ERR-IO ERR-STALE-HANDLE ERR-STOPPED))
 
@@ -1031,6 +1031,13 @@
   ;; answers ERR_STALE_HANDLE and stops nothing at all.
   (def shm-ring-mark-closed! ((r ShmRing)) -> i64 !ffi
     (mark-terminal! r t))
+
+  ;; Marks the legacy close a daemon makes when its client asks for shutdown, without unmapping yet:
+  ;; the closed flag first, then the closed bit of resp_seq, then a wake for every response waiter.
+  ;; The low sequence bits survive, so the BYE published just before this still arrives in full, while
+  ;; nobody is told a supervisor stopped them. Close repeats it harmlessly when the mapping goes.
+  (def shm-ring-mark-legacy-closed! ((r ShmRing)) -> i64 !ffi
+    (mark-terminal! r nil))
 
   ;; Closes this end, however many times it is asked. A daemon takes the legacy close first, as the C
   ;; cleanup does, and a client withdraws its stop capability, so the same file can never claim that

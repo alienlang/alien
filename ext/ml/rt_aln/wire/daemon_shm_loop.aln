@@ -1,0 +1,492 @@
+;;; ext/ml/rt_aln/wire/daemon_shm_loop.aln -- The concrete shared-memory serving loop for the daemon.
+;;;
+;;; wire.shm_ring already owns the hard part of the ring itself: the 64-byte header, the magic and
+;;; version, the compare-and-swap sequence words, the spin before each futex slice, the liveness flock
+;;; and the hangup probe on the paired socket. This module sits directly above it and owns the part the
+;;; socket loop in cli_entry still needs, which is the daemon lifecycle around one ring. It answers
+;;; SHM_INIT, SHM_ENTER and SHM_DETACH in the legacy spellings, serves frames until the client detaches,
+;;; shuts down, dies or asks for a stop, and leaves tensor work to callbacks the caller supplies. No
+;;; verb table lives here, so the ring and the socket cannot drift on what a verb means.
+;;;
+;;; The legacy contract is worth stating plainly, because two parts of it surprise people. SHM_INIT
+;;; takes no path and does not refuse odd sizes: the ring is always rpc.shm inside the session
+;;; directory, and an optional capacity clamps into [64 KiB, 32 MiB] at 64-byte alignment, with no
+;;; argument, 0, a tiny value and the largest u64 all landing on a usable ring. SHM_DETACH also does
+;;; not tear the ring down. It publishes SHM_DETACHED and returns control to the socket with the
+;;; mapping, the lock and the sequences intact, so a later SHM_ENTER picks the conversation up and a
+;;; later SHM_INIT is still refused as already initialized. Only shm-loop-cleanup!, the daemon
+;;; shutdown step, marks the header closed, unmaps, drops the lock and unlinks the name; a fresh
+;;; SHM_INIT works after that, which is how the tests prove the whole lifecycle twice.
+;;;
+;;; Frames keep the legacy split. A first byte of 1 or 2 is a binary upload or download and goes to
+;;; the binary callback whole. A first byte of 3 is the bulk frame below, and this module runs its
+;;; choreography itself: the 12-byte header is checked before anything else, an in-place update runs
+;;; before its chained line, a failed update keeps that line from running, and the read flag may
+;;; append output bytes to a chained reply that kept the daemon going. Everything else is one text
+;;; request, copied out of shared memory before validation, with one trailing LF allowed and NUL, CR
+;;; or an embedded LF refused in that priority. A request past the private capacity and a reply past
+;;; the response capacity each earn their legacy error line instead of a hang, because the client is
+;;; owed an answer for every sequence the ring books.
+;;;
+;;; The hooks carry the session facts this module cannot know. Dispatch runs every non-control line
+;;; and returns its whole reply, including header errors and the poison and capture gates for its own
+;;; verbs. Admit-control runs the staged-bulk guard and the poison gate for a control line, in the
+;;; legacy order and before the token cap, returning "" to allow it or the finished error line; it
+;;; must always allow SHUTDOWN, since a poisoned session still has to acknowledge its shutdown.
+;;; Error-cleanup aborts an open graph capture and joins auxiliary work for an error this module
+;;; composed, appending the capture note when one was open. Binary callbacks return replies without
+;;; that note, because the loop applies it exactly where the legacy loop did. Existing tensor-side
+;;; frame code can sit behind the binary callback unchanged, while a CPU-only caller can refuse those
+;;; opcodes explicitly in its own callback rather than have this module guess.
+;;;
+;;; Attachment is a hook pair for a reason. The bulk session in io.compat_arrow_ckpt_bulk refuses the
+;;; ring and inline verbs until compat-io-ring! has seen the request area, so a loop that served
+;;; frames without telling it would break DOWNLOAD_MULTI_INLINE in a way no framing test would catch.
+;;; The loop therefore calls on-ring-attach with the live request pointer and both private capacities
+;;; before it waits for anything, and on-ring-detach on every way out, detach, shutdown, timeout,
+;;; dead client and raised error included. That's also the legacy shape: the ring counted as active
+;;; only inside the serving loop, never from SHM_INIT alone, and a detached bulk session can never
+;;; hold a pointer into a mapping cleanup is about to drop. The compat session keeps its spent
+;;; upload-ticket water-mark across that pair, so a detach can't revive a ticket either.
+;;;
+;;; One thread owns a ShmLoop, and the directory descriptor is borrowed and never closed here. Ring
+;;; creation failures answer ERR_IO with the transport's message rather than the legacy per-syscall
+;;; strerror text, because wire.shm_ring doesn't surface which step failed; every refusal a client can
+;;; provoke with arguments or state keeps its exact code and message. Linux only.
+
+(module wire.daemon_shm_loop
+  (export ShmLoop shmloop-p
+          ShmLoopHooks make-shmloophooks shmloophooks-p
+          ShmControl shmcontrol-p shmcontrol-action shmcontrol-reply
+          ShmBulkFrame shmbulkframe-p shmbulkframe-flags shmbulkframe-payload shmbulkframe-chain
+          shm-loop-new shm-loop-destroy! shm-loop-cleanup! shm-loop-active? shm-loop-initialized?
+          shm-loop-ring shm-loop-path shm-loop-handle-control! shm-loop-serve! shm-loop-serve-timeout!
+          shm-loop-keep-running? shm-bulk-max-payload shm-bulk-payload-ok?
+          shm-bulk-write-frame shm-bulk-read-frame)
+  (import wire.shm_ring :as ring)
+  (import wire.transport :as tr)
+  (import submods_daemon_cli :as d)
+  (import core.error :as e)
+
+  ;; The session facts the loop calls back for. Binary tags are 'upload, 'download, 'bulk-into,
+  ;; 'append-output and 'stage-guard, and its last argument is always the response capacity.
+  (struct (ShmLoopHooks !e)
+    (dispatch (fn (str) str !e))
+    (binary (fn (sym str i64) str !e))
+    (admit-control (fn (str) str !e))
+    (error-cleanup (fn (str bool) str !e))
+    (on-ring-attach (fn (i64 i64 i64) bool !e))
+    (on-ring-detach (fn () bool !e)))
+
+  ;; One control answer: 'reply for a finished line, 'enter when the caller should send SHM_READY and
+  ;; then serve, and 'shutdown for a BYE the caller still has to send.
+  (struct ShmControl (action sym) (reply str))
+
+  ;; One decoded bulk frame: flag 1 asks for appended output, the payload may be empty only when a
+  ;; chained line follows, and the chain is still raw because text validation belongs to the loop.
+  (struct ShmBulkFrame (flags i64) (payload str) (chain str))
+
+  ;; Ring state behind the cell. Owned stays true when an unlink fails, so cleanup can be retried
+  ;; instead of forgetting a name this daemon still owes the directory.
+  (struct LoopState (ring (? ring/ShmRing)) (active bool) (owned bool))
+
+  ;; A daemon's one ring, plus the borrowed session directory it lives in.
+  (struct ShmLoop (cell i64) (dir-fd i64) (dir str))
+
+  ;; A fresh loop with no ring, or nil when this thread already holds its FFI handles.
+  (def shm-loop-new ((dir-fd i64) (dir str)) -> (? ShmLoop) !ffi
+    (let ((cell (ffi-handle-new (make-loopstate nil nil nil))))
+      (if (fx<= cell 0) nil (make-shmloop cell dir-fd dir))))
+
+  ;; The live state, or nil for a destroyed loop. Every call checks this before touching anything.
+  (def- state-of ((l ShmLoop)) -> (? LoopState) !ffi
+    (if (fx= (ffi-handle-valid-p (shmloop-cell l)) 1) (ffi-handle-get (shmloop-cell l)) nil))
+
+  ;; Saves the state a call just changed.
+  (def- save! ((l ShmLoop) (st LoopState)) -> nil !ffi
+    (ffi-handle-set (shmloop-cell l) st)
+    nil)
+
+  ;; True while shm-loop-serve! is inside the ring, which is the state SHM_INIT and SHM_ENTER refuse.
+  (def shm-loop-active? ((l ShmLoop)) -> bool !ffi
+    (let ((st (state-of l))) (and (not (null st)) (loopstate-active st))))
+
+  ;; True once SHM_INIT has made a ring that cleanup hasn't taken away yet.
+  (def shm-loop-initialized? ((l ShmLoop)) -> bool !ffi
+    (let ((st (state-of l))) (and (not (null st)) (not (null (loopstate-ring st))))))
+
+  ;; The daemon ring end for INFO-style reporting, or nil. Geometry comes from wire.shm_ring, never
+  ;; from a fresh read of the shared header a peer could have rewritten.
+  (def shm-loop-ring ((l ShmLoop)) -> (? ring/ShmRing) !ffi
+    (let ((st (state-of l))) (if (null st) nil (loopstate-ring st))))
+
+  ;; Where the ring lives. The name is fixed, so a client can never talk the daemon into another file.
+  (def shm-loop-path ((l ShmLoop)) -> str
+    (cat (shmloop-dir l) "/rpc.shm"))
+
+  ;; True when rpc.shm is gone, whether this unlink took it or somebody else already had. Only a
+  ;; real failure stays retryable, because an absent name can't become present by asking again.
+  (def- unlink-gone? ((l ShmLoop)) -> bool !ffi
+    (or (tr/blob-unlink-safe (shmloop-dir-fd l) "rpc.shm")
+        (and (fx>= (shmloop-dir-fd l) 0) (fx= (tr/transport-errno) 2))))
+
+  ;; The daemon shutdown step: the legacy close marks the header and wakes a parked client, then the
+  ;; mapping and lock go, and the name comes last. It refuses while serving, since only the loop may
+  ;; end that, and an already-clean loop answers true.
+  (def shm-loop-cleanup! ((l ShmLoop)) -> bool !ffi
+    (let ((st (state-of l)))
+      (cond
+        ((null st) nil)
+        ((loopstate-active st) nil)
+        (t (let* ((r (loopstate-ring st))
+                  (closed (if (null r) t (fx= (ring/shm-ring-close! r) (ring/shm-ok)))))
+             (save! l (make-loopstate nil nil (loopstate-owned st)))
+             (let ((gone (or (not (loopstate-owned st))
+                             (unlink-gone? l))))
+               (if gone (save! l (make-loopstate nil nil nil)))
+               (and closed gone)))))))
+
+  ;; Cleanup plus the cell itself. A failed cleanup keeps the loop, so the caller can retry it
+  ;; rather than lose track of a ring file that is still there.
+  (def shm-loop-destroy! ((l ShmLoop)) -> bool !ffi
+    (and (shm-loop-cleanup! l) (fx= (ffi-handle-free (shmloop-cell l)) 1)))
+
+  ;; Control lines start here. Only a well-formed three-token V1 header naming one of the four
+  ;; verbs is one at all; anything else stays with the caller's dispatcher and its header error.
+  ;;
+  ;; The first argument and how many there were, counted only as far as the token cap cares. A line
+  ;; can carry a great many tokens, and none of them beyond the first can change a control answer.
+  (struct Args (count i64) (first str))
+
+  ;; True for the two header separators. Other controls stay inside tokens, as in the legacy splitter.
+  (def- sep? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+
+  ;; Skips separators from i.
+  (def- skip-sep ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (sep? (byte s i))) (skip-sep s (fx+ i 1)) i))
+
+  ;; The end of the token starting at i.
+  (def- tok-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (not (sep? (byte s i)))) (tok-end s (fx+ i 1)) i))
+
+  ;; Counts argument tokens up to 254, keeping only the first one. The walk is linear and allocates
+  ;; at most one substring, however hostile the line is.
+  (def- args-loop ((s str) (i i64) (n i64) (first str)) -> Args
+    (let ((a (skip-sep s i)))
+      (cond
+        ((or (fx>= a (len s)) (fx>= n 254)) (make-args n first))
+        (t (let ((b (tok-end s a)))
+             (args-loop s b (fx+ n 1) (if (fx= n 0) (sub s a b) first)))))))
+
+  ;; The arguments of a header's rest.
+  (def- args-of ((rest str)) -> Args (args-loop rest 0 0 ""))
+
+  ;; An error line this module composed, put through the caller's capture cleanup.
+  (def- (control-err !e) ((hooks (ShmLoopHooks !e)) (req int) (code str) (msg str)) -> ShmControl !e
+    (make-shmcontrol 'reply
+      (funcall (shmloophooks-error-cleanup hooks) (d/daemon-fmt-err req 0 code msg nil) t)))
+
+  ;; SHM_INIT [cap_bytes]. The active check comes before the arguments, as the legacy control leaf
+  ;; ordered it, and the capacity itself goes to wire.shm_ring so the clamp has exactly one home.
+  (def- (init! !e) ((l ShmLoop) (st LoopState) (hooks (ShmLoopHooks !e)) (req int) (args Args))
+      -> ShmControl (!ffi !e)
+    (let ((want (cond ((fx= (args-count args) 0) 0)
+                      ((fx= (args-count args) 1)
+                       (d/daemon-parse-bounded-u64 (args-first args) 18446744073709551615))
+                      (t nil))))
+      (cond
+        ((loopstate-active st)
+         (control-err hooks req "ERR_INVALID_ARG" "SHM_INIT cannot be called while SHM is active"))
+        ((null want) (control-err hooks req "ERR_PARSE" "SHM_INIT expects optional cap_bytes"))
+        ((not (null (loopstate-ring st)))
+         (control-err hooks req "ERR_IO" "SHM ring already initialized"))
+        ((or (fx< (shmloop-dir-fd l) 0) (equal (shmloop-dir l) ""))
+         (control-err hooks req "ERR_IO" "session directory not initialized"))
+        ((fx>= (len (shm-loop-path l)) 4096)
+         (control-err hooks req "ERR_IO" "rpc.shm path exceeds PATH_MAX"))
+        (t (let* ((cap (if (or (> want 33554432) (not (fixnump want))) 33554432 want))
+                  (made (ring/shm-ring-create (shmloop-dir-fd l) "rpc.shm" cap)))
+             (if (not (e/rt-ok? made))
+               (control-err hooks req "ERR_IO" (e/rt-err-msg made))
+               (let ((r (e/rt-val made)))
+                 (save! l (make-loopstate r nil t))
+                 (make-shmcontrol 'reply
+                   (d/daemon-fmt-ok req (cat "SHM " (shm-loop-path l) " " (str (ring/shm-ring-size r))))))))))))
+
+  ;; SHM_ENTER and SHM_DETACH, with the argument form judged before the state. Detach only succeeds
+  ;; inside the ring, and the serving loop is what acts on it once the reply is published.
+  (def- (switch !e) ((st LoopState) (hooks (ShmLoopHooks !e)) (req int) (args Args) (enter bool)
+                     (in-ring bool)) -> ShmControl !e
+    (cond
+      ((fx> (args-count args) 0)
+       (control-err hooks req "ERR_PARSE" (cat (if enter "SHM_ENTER" "SHM_DETACH") " takes no args")))
+      ((and enter (or (null (loopstate-ring st)) (loopstate-active st)))
+       (control-err hooks req "ERR_INVALID_ARG" "SHM ring not initialized or already active"))
+      ((and (not enter) (not (and in-ring (loopstate-active st))))
+       (control-err hooks req "ERR_INVALID_ARG" "SHM_DETACH requires active SHM session"))
+      (enter (make-shmcontrol 'enter (d/daemon-fmt-ok req "SHM_READY")))
+      (t (make-shmcontrol 'detached (d/daemon-fmt-ok req "SHM_DETACHED")))))
+
+  ;; One control line, or nil when the line isn't one. Admit-control runs first, so a staged bulk
+  ;; update still aborts and a poisoned session still refuses SHM verbs before the token cap; the
+  ;; legacy daemon ordered those gates that way, and clients can tell the difference. SHUTDOWN skips
+  ;; the token cap entirely, arguments and all, because it never reached the generic splitter.
+  (def- (control! !e) ((l ShmLoop) (line str) (hooks (ShmLoopHooks !e)) (in-ring bool))
+      -> (? ShmControl) (!ffi !e)
+    (let* ((st (state-of l)) (h (d/daemon-parse-header line)) (verb (d/daemonheader-verb h)))
+      (if (or (null st) (not (d/daemonheader-ok h)) (not (d/daemonheader-v1 h))
+              (not (d/daemonheader-req-ok h))
+              (not (or (equal verb "SHM_INIT") (equal verb "SHM_ENTER")
+                       (equal verb "SHM_DETACH") (equal verb "SHUTDOWN"))))
+        nil
+        (let ((refused (funcall (shmloophooks-admit-control hooks) line))
+              (req (d/daemonheader-req-id h)))
+          (cond
+            ((not (equal refused "")) (make-shmcontrol 'reply refused))
+            ((equal verb "SHUTDOWN") (make-shmcontrol 'shutdown (d/daemon-fmt-ok req "BYE")))
+            (t (let ((args (args-of (d/daemonheader-rest h))))
+                 (cond
+                   ((fx> (args-count args) 253)
+                    (control-err hooks req "ERR_PARSE" "too many command tokens"))
+                   ((equal verb "SHM_INIT") (init! l st hooks req args))
+                   (t (switch st hooks req args (equal verb "SHM_ENTER") in-ring))))))))))
+
+  ;; The socket side's control step. An 'enter answer means the caller sends the SHM_READY reply on
+  ;; the socket first and then calls shm-loop-serve!, which is the only order a client can use.
+  (def (shm-loop-handle-control! !e) ((l ShmLoop) (line str) (hooks (ShmLoopHooks !e)))
+      -> (? ShmControl) (!ffi !e)
+    (control! l line hooks nil))
+
+  ;; The bulk envelope is [3, flags, 0, 0, payload length u32, 0 u32, payload, chained line]. These
+  ;; helpers own that much and nothing inside the payload, which belongs to the tensor code.
+
+  ;; The largest in-place update the daemon accepts. A nonempty payload also needs its 8-byte table
+  ;; head, while an empty one means only the chained line runs.
+  (def shm-bulk-max-payload () -> i64 262144)
+
+  ;; True for a nonempty payload the daemon could accept. The loop deliberately doesn't apply this
+  ;; itself, because the backend, capture and poison checks all come before the size check.
+  (def shm-bulk-payload-ok? ((n i64)) -> bool (and (fx>= n 8) (fx<= n (shm-bulk-max-payload))))
+
+  ;; Four little-endian bytes of a value the caller has already bounded.
+  (def- le32 ((n i64)) -> str
+    (cat (bytes-byte (fxand n 255)) (bytes-byte (fxand (fxshr n 8) 255))
+         (bytes-byte (fxand (fxshr n 16) 255)) (bytes-byte (fxand (fxshr n 24) 255))))
+
+  ;; One little-endian u32, widened so its value can't wrap a length comparison.
+  (def- read-u32 ((s str) (i i64)) -> i64
+    (fx+ (byte s i) (fx+ (fxshl (byte s (fx+ i 1)) 8)
+                         (fx+ (fxshl (byte s (fx+ i 2)) 16) (fxshl (byte s (fx+ i 3)) 24)))))
+
+  ;; A whole bulk frame for a ring whose request capacity is cap, or nil. The checks run from the
+  ;; capacity inward, so no length here can overflow however large the strings claim to be.
+  (def shm-bulk-write-frame ((cap i64) (flags i64) (payload str) (chain str)) -> (? str)
+    (cond
+      ((or (not (or (fx= flags 0) (fx= flags 1))) (fx< cap 12)
+           (and (fx= (len payload) 0) (fx= (len chain) 0))
+           (and (fx> (len payload) 0) (not (shm-bulk-payload-ok? (len payload))))
+           (fx> (len payload) (fx- cap 12))
+           (fx> (len chain) (fx- (fx- cap 12) (len payload))))
+       nil)
+      (t (cat (bytes-byte 3) (bytes-byte flags) (bytes-byte 0) (bytes-byte 0)
+              (le32 (len payload)) (le32 0) payload chain))))
+
+  ;; Decodes the envelope of a private frame. A refusal is the exact error line the daemon publishes,
+  ;; keeping the empty frame distinct from a merely invalid header, as clients already match on.
+  (def shm-bulk-read-frame ((frame str)) -> (pair sym any)
+    (if (fx< (len frame) 12)
+      (cons 'err "ERR 0 0 ERR_PARSE invalid binary bulk header\n")
+      (let* ((flags (byte frame 1)) (flen (read-u32 frame 4)) (room (fx- (len frame) 12)))
+        (cond
+          ((or (not (fx= (byte frame 0) 3)) (not (or (fx= flags 0) (fx= flags 1)))
+               (not (fx= (byte frame 2) 0)) (not (fx= (byte frame 3) 0))
+               (not (fx= (read-u32 frame 8) 0)) (fx> flen room))
+           (cons 'err "ERR 0 0 ERR_PARSE invalid binary bulk header\n"))
+          ((and (fx= flen 0) (fx= room 0))
+           (cons 'err "ERR 0 0 ERR_PARSE empty binary bulk frame\n"))
+          (t (cons 'ok (make-shmbulkframe flags (sub frame 12 (fx+ 12 flen))
+                                          (sub frame (fx+ 12 flen) (len frame)))))))))
+
+  ;; Every served frame becomes a reply plus what the loop should do after publishing it, so a
+  ;; client always reads its SHM_DETACHED or BYE in full.
+
+  ;; One frame's answer and its aftermath: 'continue, 'detached or 'shutdown.
+  (struct Served (action sym) (reply str))
+
+  ;; An error this module composed for a frame, cleaned up through the caller's capture hook.
+  (def- (frame-err !e) ((hooks (ShmLoopHooks !e)) (msg str) (text bool)) -> str !e
+    (funcall (shmloophooks-error-cleanup hooks) msg text))
+
+  ;; True for a text error line, which is how the legacy loop knows a binary handler failed.
+  (def- err-line? ((s str)) -> bool
+    (and (fx>= (len s) 4) (equal (sub s 0 4) "ERR ")))
+
+  ;; A reply that kept the daemon going, with appended output when the bulk flag asked for it and the
+  ;; callback's bytes actually fit. A shutdown never appends, and neither does an oversized append;
+  ;; the client can still download by handle, as it could before.
+  (def- (maybe-append !e) ((hooks (ShmLoopHooks !e)) (served Served) (append bool) (cap i64))
+      -> Served !e
+    (if (or (not append) (eq (served-action served) 'shutdown))
+      served
+      (let ((more (funcall (shmloophooks-binary hooks) 'append-output (served-reply served) cap)))
+        (if (fx> (len more) cap) served (make-served (served-action served) more)))))
+
+  ;; One text request, whether it filled the frame or rode behind a bulk update. A dispatcher reply
+  ;; past the response capacity becomes the legacy internal error, because the client sees a failure
+  ;; and an open capture mustn't keep the request's work.
+  (def- (serve-text !e) ((l ShmLoop) (hooks (ShmLoopHooks !e)) (frame str) (append bool) (cap i64))
+      -> Served (!ffi !e)
+    (let* ((text (d/daemon-shm-text frame)) (kind (d/daemonframe-kind text)))
+      (if (not (eq kind 'line))
+        (make-served 'continue
+          (frame-err hooks
+            (cond ((eq kind 'nul) "ERR 0 0 ERR_PARSE NUL byte not allowed\n")
+                  ((eq kind 'cr) "ERR 0 0 ERR_PARSE CR not allowed\n")
+                  (t "ERR 0 0 ERR_PARSE embedded LF not allowed\n"))
+            t))
+        (let* ((line (d/daemonframe-line text)) (ctl (control! l line hooks t)))
+          (cond
+            ((not (null ctl))
+             (maybe-append hooks
+               (make-served
+                 (cond ((eq (shmcontrol-action ctl) 'detached) 'detached)
+                       ((eq (shmcontrol-action ctl) 'shutdown) 'shutdown)
+                       (t 'continue))
+                 (shmcontrol-reply ctl))
+               append cap))
+            (t (let ((reply (funcall (shmloophooks-dispatch hooks) line)))
+                 (if (fx> (len reply) cap)
+                   (make-served 'continue
+                     (frame-err hooks "ERR 0 0 ERR_INTERNAL response exceeds shm_resp_cap\n" t))
+                   (maybe-append hooks (make-served 'continue reply) append cap)))))))))
+
+  ;; The bulk choreography. A bad envelope and a chain-only frame both run the staged-bulk guard,
+  ;; an update's own callback owns its abort, and a chained line runs only after that update worked.
+  (def- (serve-bulk !e) ((l ShmLoop) (hooks (ShmLoopHooks !e)) (frame str) (cap i64))
+      -> Served (!ffi !e)
+    (let ((decoded (shm-bulk-read-frame frame)))
+      (if (eq (car decoded) 'err)
+        (progn (funcall (shmloophooks-binary hooks) 'stage-guard "SHM_BIN_BULK_INTO" cap)
+               (make-served 'continue (frame-err hooks (cdr decoded) t)))
+        (let* ((bulk (cdr decoded)) (append (fx= (shmbulkframe-flags bulk) 1)))
+          (if (fx= (len (shmbulkframe-payload bulk)) 0)
+            (progn (funcall (shmloophooks-binary hooks) 'stage-guard "SHM_BIN_BULK_INTO" cap)
+                   (serve-text l hooks (shmbulkframe-chain bulk) append cap))
+            (let ((reply (funcall (shmloophooks-binary hooks) 'bulk-into
+                                  (shmbulkframe-payload bulk) cap)))
+              (cond
+                ((not (and (fx>= (len reply) 3) (equal (sub reply 0 3) "OK ")))
+                 (make-served 'continue (frame-err hooks reply t)))
+                ((fx= (len (shmbulkframe-chain bulk)) 0) (make-served 'continue reply))
+                (t (serve-text l hooks (shmbulkframe-chain bulk) append cap)))))))))
+
+  ;; One private frame. Upload and download errors take the capture note in their own shapes, a text
+  ;; line for the upload and a 0xFF-led body for the download.
+  (def- (serve-frame !e) ((l ShmLoop) (hooks (ShmLoopHooks !e)) (frame str) (cap i64))
+      -> Served (!ffi !e)
+    (let ((op (if (fx= (len frame) 0) 0 (byte frame 0))))
+      (cond
+        ((fx= op 1)
+         (let ((reply (funcall (shmloophooks-binary hooks) 'upload frame cap)))
+           (make-served 'continue (if (err-line? reply) (frame-err hooks reply t) reply))))
+        ((fx= op 2)
+         (let ((reply (funcall (shmloophooks-binary hooks) 'download frame cap)))
+           (make-served 'continue
+             (if (and (fx> (len reply) 0) (fx= (byte reply 0) 255))
+               (frame-err hooks reply nil)
+               reply))))
+        ((fx= op 3) (serve-bulk l hooks frame cap))
+        (t (serve-text l hooks frame nil cap)))))
+
+  ;; The outcome a wait or publish status names when the loop can't go on.
+  (def- status-outcome ((status i64)) -> sym
+    (cond
+      ((fx= status (ring/shm-timeout)) 'timeout)
+      ((fx= status (ring/shm-peer-dead)) 'peer-dead)
+      ((fx= status (ring/shm-stopped)) 'stopped)
+      ((fx= status (ring/shm-closed)) 'closed)
+      ((fx= status (ring/shm-protocol)) 'protocol)
+      (t 'invalid)))
+
+  ;; Publishes one reply, clipped to a private-capacity string before any FFI write sees it, and
+  ;; answers 'ok or the outcome that ended the loop. Bytes go through the response buffer directly,
+  ;; so a download or appended tensor keeps its NUL bytes.
+  (def- publish! ((r ring/ShmRing) (reply str) (cap i64)) -> sym !ffi
+    (let ((n (if (fx> (len reply) cap) cap (len reply))))
+      (if (fx> n 0) (ffi-write-bytes (ring/shm-ring-resp-ptr r) n (sub reply 0 n)))
+      (let ((status (ring/shm-ring-publish! r n)))
+        (if (fx= status (ring/shm-ok)) 'ok (status-outcome status)))))
+
+  ;; The loop proper. wire.shm_ring checks the flags, a pending stop signal and the paired socket
+  ;; before its spin, around every 50 ms futex slice and again before booking a request, so traffic
+  ;; can't starve a SIGTERM and a dead client ends things within a slice. An oversized request is
+  ;; booked without its bytes, answered, and the ring carries on. A served frame costs two bounded
+  ;; copies, one into the ring's checked snapshot and one into a private string, which is the honest
+  ;; price of validating geometry and bytes the peer can't rewrite underneath the dispatcher.
+  (def- (serve-loop !e) ((l ShmLoop) (r ring/ShmRing) (cli-fd i64) (timeout-ms i64)
+                         (hooks (ShmLoopHooks !e))) -> sym (!ffi !e)
+    (let* ((frame (ring/shm-ring-wait-request! r timeout-ms cli-fd))
+           (status (ring/ShmFrame-status frame))
+           (cap (ring/shm-ring-resp-cap r)))
+      (cond
+        ((fx= status (ring/shm-too-large))
+         (let ((sent (publish! r (frame-err hooks
+                                   "ERR 0 0 ERR_PARSE request exceeds shm_req_cap\n" t) cap)))
+           (if (eq sent 'ok) (serve-loop l r cli-fd timeout-ms hooks) sent)))
+        ((not (fx= status (ring/shm-ok))) (status-outcome status))
+        (t (let ((snap (ring/shm-ring-snapshot-request r frame)))
+             (if (fx= snap 0)
+               (let ((sent (publish! r (frame-err hooks
+                                         "ERR 0 0 ERR_OOM failed to allocate line buffer\n" t) cap)))
+                 (if (eq sent 'ok) (serve-loop l r cli-fd timeout-ms hooks) sent))
+               (let* ((bytes (if (fx= (ring/ShmFrame-nbytes frame) 0)
+                               ""
+                               (ffi-read-str snap (ring/ShmFrame-nbytes frame))))
+                      (done (progn (ring/shm-ring-free-snapshot! snap)
+                                   (serve-frame l hooks bytes cap)))
+                      (sent (publish! r (served-reply done) cap)))
+                 (cond
+                   ((not (eq sent 'ok)) sent)
+                   ;; The BYE is out, so the legacy close can set its flag and closed bit and
+                   ;; wake any waiter before this returns, exactly as the old loop ordered it.
+                   ((eq (served-action done) 'shutdown)
+                    (ring/shm-ring-mark-legacy-closed! r)
+                    'shutdown)
+                   ((eq (served-action done) 'detached) 'detached)
+                   (t (serve-loop l r cli-fd timeout-ms hooks))))))))))
+
+  ;; Serves until the client detaches or something ends the ring, waiting at most timeout-ms for each
+  ;; request. A negative timeout waits for good. A timeout is a standalone caller's tool rather than
+  ;; a wire event: nothing is published, the ring stays initialized, and entering again works. The
+  ;; bulk session hears about the live ring before the first wait and about its loss on every exit,
+  ;; so inline bulk verbs work exactly while this call is serving and never a moment longer. Hooks may
+  ;; raise: attach and detach traps still clear the active flag, while a dispatch trap leaves its
+  ;; request owed a reply, so re-entry answers 'invalid and cleanup is the only honest next step.
+  (def (shm-loop-serve-timeout! !e) ((l ShmLoop) (cli-fd i64) (timeout-ms i64)
+                                     (hooks (ShmLoopHooks !e))) -> sym (!ffi !e)
+    (let* ((st (state-of l)) (r (if (null st) nil (loopstate-ring st))))
+      (if (or (null st) (null r) (loopstate-active st) (fx> timeout-ms 3600000))
+        'invalid
+        (progn
+          (save! l (make-loopstate r t (loopstate-owned st)))
+          ;; Two guards, because each hook can raise. The inner one detaches a ring that attached,
+          ;; and the outer one clears active even when attach or that detach was what raised.
+          (unwind-protect
+            (if (not (funcall (shmloophooks-on-ring-attach hooks) (ring/shm-ring-req-ptr r)
+                              (ring/shm-ring-req-cap r) (ring/shm-ring-resp-cap r)))
+              'attach-failed
+              (unwind-protect (serve-loop l r cli-fd timeout-ms hooks)
+                (funcall (shmloophooks-on-ring-detach hooks))))
+            (let ((now (state-of l)))
+              (if (not (null now))
+                (save! l (make-loopstate (loopstate-ring now) nil (loopstate-owned now))))))))))
+
+  ;; The daemon's own entry: no deadline, with the paired socket as the hangup detector. Send the
+  ;; SHM_READY reply before calling this.
+  (def (shm-loop-serve! !e) ((l ShmLoop) (cli-fd i64) (hooks (ShmLoopHooks !e))) -> sym (!ffi !e)
+    (shm-loop-serve-timeout! l cli-fd -1 hooks))
+
+  ;; Whether the daemon goes back to its socket. A detach and a standalone timeout do; a shutdown, a
+  ;; dead client, a stop and a broken ring don't, which is the legacy loop's keep-running answer.
+  (def shm-loop-keep-running? ((outcome sym)) -> bool
+    (or (eq outcome 'detached) (eq outcome 'timeout))))

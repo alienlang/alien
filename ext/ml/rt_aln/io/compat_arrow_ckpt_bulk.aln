@@ -158,7 +158,7 @@
   (struct BulkRing (req i64) (cap i64) (reply i64) (ticket int))
   ;; up and down total prepare, slots, copy and publish nanoseconds, then the calls.
   (struct BulkState (in (? BulkArena)) (out (? BulkArena)) (bufs (map i64 BulkArena)) (last-buf i64)
-                    (ring (? BulkRing)) (stamp i64) (token i64) (wait-size i64) (wait-token i64)
+                    (ring (? BulkRing)) (ring-ticket int) (stamp i64) (token i64) (wait-size i64) (wait-token i64)
                     (part (? BulkPart)) (pipe (list i64)) (pipe-first i64) (profile bool) (up (list i64)) (down (list i64)))
 
   ;; Everything the verbs remember about one RtState.
@@ -173,7 +173,7 @@
   (def- fresh-session ((root str) (roots (list str))) -> CompatSession
     (make-compatsession root -1 roots (map) 0
       (make-ckptstate 0 0 nil 0 (map) nil (map) 0 0 0 (map))
-      (make-bulkstate nil nil (map) 0 nil 0 0 0 0 nil nil 0 nil (list 0 0 0 0 0) (list 0 0 0 0 0))))
+      (make-bulkstate nil nil (map) 0 nil 0 0 0 0 0 nil nil 0 nil (list 0 0 0 0 0) (list 0 0 0 0 0))))
 
   ;; Shorthand for a wire error.
   (def- bad ((code str) (msg str)) -> Res (rt/err-val code msg))
@@ -2174,7 +2174,9 @@
         (let ((base (fx+ (bulkring-req ring) (fx- (fx- (bulkring-cap ring) size) 8))))
           (if (not (fresh-ticket? base (bulkargs-ticket a) (bulkring-ticket ring)))
             (stale-ticket)
-            (rt/ok-val (cons (save-bulk! st ses (bulkstate-with-ring bk (bulkring-with-ticket ring (bulkargs-ticket a))))
+            (rt/ok-val (cons (save-bulk! st ses (bulkstate-with-ring-ticket
+                                                  (bulkstate-with-ring bk (bulkring-with-ticket ring (bulkargs-ticket a)))
+                                                  (bulkargs-ticket a)))
                              (fx+ base 8))))))))
 
   ;; Claims bulk-in.bin, which can be used once: its name goes away as soon as it's open. Returns the fd or -1.
@@ -2810,12 +2812,16 @@
                  (rt/ok-val 0))))))))
 
   ;; Describes the attached request ring: its request area, that area's size, and how many bytes a reply may take.
-  ;; Pass zeros to detach. The memory must stay mapped until then.
+  ;; Pass zeros to detach. The memory must stay mapped until then. The spent-ticket water-mark lives in
+  ;; the session rather than the attachment, so detaching and re-entering can't revive an upload ticket;
+  ;; only closing the session forgets it, as the legacy process-wide ticket outlived a detach.
   (def compat-io-ring! ((st rt/RtState) (req i64) (cap i64) (reply i64)) -> (pair sym any) !ffi
     (let ((r (session-get! st)))
       (if (eq (car r) 'err) r
         (let (((ses CompatSession) (cdr r)))
-          (save-bulk! st ses (bulkstate-with-ring (compatsession-bulk ses) (if (= req 0) nil (make-bulkring req cap reply 0))))
+          (let ((bk (compatsession-bulk ses)))
+            (save-bulk! st ses (bulkstate-with-ring bk
+                                 (if (= req 0) nil (make-bulkring req cap reply (bulkstate-ring-ticket bk))))))
           (rt/ok-val 0)))))
 
   ;; Closes every Arrow file.
