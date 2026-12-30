@@ -565,7 +565,7 @@
 ;;;   basic_auth_checked basic_auth_checked RFC 7617 HTTP Basic Authorization & WWW-Authenticate challenge
 ;;;         zero-GC wire validator, Base64 + strict RFC 3629 UTF-8 user/pass decoder, and canonical
 ;;;         emitter (--strict-types --caps none, -O1/-O2/-Os/GC64K, --check-contracts,
-;;;         -O2 --fail-on-opt-fallback, 0 B gc-probe delta at -O1/-O2/-Os, < 30 ms 1 MiB early-room
+;;;         -O2 --fail-on-opt-fallback, 0 B gc-probe delta at -O1/-O2/-Os, <= 30 ms 1 MiB early-room
 ;;;         decode/encode timing guards, AArch64, and Wasm32 compact).
 ;;;   sri_checked sri_checked W3C Subresource Integrity strict zero-GC wire validator, streaming scanner,
 ;;;            strongest-algorithm selector and canonical emitter: -O1/-O2/GC64K, --check-contracts,
@@ -2639,50 +2639,83 @@
                         (list bin "--call" "main" "--gc-size" "65536") nil "\"SOCKS5_CHECKED_OK ALL_TESTS_PASSED\"" built))) built)))
       (run-socks5-native repo alien tmp file (cdr modes) ran))))
 
-;; Real monotonic-clock gates time only production validation, not buffer setup.
+;; Native Linux probes charge the calling thread, not time spent waiting for a CPU.
+;; Keep the clock out of the pure cross-target conformance binaries.
+(def- checked-net-clock-source () -> str
+  (cat "\n;; Parse the first schedstat field, this thread's running time in nanoseconds.\n"
+       "(def- schedstat-ns ((raw str) (i i64) (ns i64)) -> i64\n"
+       " (if (>= i (len raw)) -1 (let ((c (byte raw i)))\n"
+       "  (cond ((and (= c 32) (> i 0)) ns)\n"
+       "        ((and (< i 18) (>= c 48) (<= c 57)) (schedstat-ns raw (+ i 1) (+ (* ns 10) (- c 48))))\n"
+       "        (t -1)))))\n"
+       ";; Choose the clock once; hosts without a readable Linux counter keep wall timing.\n"
+       "(def- schedstat-path () -> str \"/proc/thread-self/schedstat\")\n"
+       "(def- timing-clock () -> bool (!io !fs-ro !try)\n"
+       " (let* ((r (xa-try (lambda () -> str (read-file (schedstat-path)))))\n"
+       "        (cpu (and (eq (at r 0) 'ok) (>= (schedstat-ns (at r 1) 0 0) 0))))\n"
+       "  (print (if cpu \"Timing clock: thread CPU\" \"Timing clock: monotonic wall\")) cpu))\n"
+       "(def- clock-ns ((cpu bool)) -> i64 (!io !fs-ro)\n"
+       " (if (not cpu) (sys-time-ns)\n"
+       "  (let ((ns (schedstat-ns (read-file (schedstat-path)) 0 0)))\n"
+       "   (if (>= ns 0) ns (error \"timing clock: invalid thread CPU counter\")))))\n"
+       ";; Read only between exponentially growing batches. Round up fractional ns.\n"
+       "(def- sample-ns ((start i64) (prev i64) (now i64) (runs i64) (wall i64)) -> i64 !io\n"
+       " (let ((dt (- now start)))\n"
+       "  (cond ((or (< now prev) (< start 0)) (error \"timing clock moved backwards or failed\"))\n"
+       "        ((>= dt 16000000) (+ 1 (fx/ (- dt 1) runs)))\n"
+       "        ((>= (- (sys-time-ns) wall) 5000000000) (error \"timing clock stalled: window not reached in 5 s\"))\n"
+       "        (t 0))))\n"))
+
+;; Build a native benchmark by appending its clock and entrypoints to the pure test.
+(def- build-checked-net-timing (repo alien tmp file name source tally) (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tmp (cat name "_timing.aln"))) (bin (sh/path-join tmp (cat name "_timing")))
+         (_ (write-file src (cat (read-file (sh/path-join repo file)) (checked-net-clock-source) source))))
+    (run-marker-check repo (cat name " timing build")
+      (list alien "-O2" "--strict-types" "--caps" "io,fs-ro,try" "--lib-dir" "lib" "--file" src "--bin" bin) nil nil tally)))
+
+;; Gate both refusal sizes and every accepted stream on actual CPU work.
 (def- socks5-timing-source () -> str
-  (cat "\n;; Measure best of five independently timed early refusals.\n"
-       "(def early-best ((b &u8-vec) (n i64) (best i64)) -> i64 !io\n"
-       " (if (= n 0) best (let* ((t0 (sys-time-ns)) (ok (early-work b 1)) (dt (- (sys-time-ns) t0)))\n"
-       "  (if ok (early-best b (- n 1) (if (< dt best) dt best)) -1))))\n"
-       ";; Measure every packet in each stream, best of five.\n"
-       "(def linear-best ((b &u8-vec) (n i64) (best i64)) -> i64 !io\n"
-       " (if (= n 0) best (let* ((t0 (sys-time-ns)) (ok (stream-work b 0)) (dt (- (sys-time-ns) t0)))\n"
-       "  (if ok (linear-best b (- n 1) (if (< dt best) dt best)) -1))))\n"
-       ";; Time six accepted protocol shapes, with setup outside each interval.\n"
-       "(def shape-best ((b &u8-vec) (w i64) (k i64) (n i64) (best i64)) -> i64 !io\n"
-       " (if (= n 0) best (let* ((t0 (sys-time-ns)) (ok (shape-work b 0 w k)) (dt (- (sys-time-ns) t0)))\n"
-       "  (if ok (shape-best b w k (- n 1) (if (< dt best) dt best)) -1))))\n"
+  (cat "\n;; Keep the 25 ms cap for 64 refusals, amplifying any scan.\n"
+       "(def- socks5-work ((b &u8-vec) (w i64) (k i64)) -> bool\n"
+       " (cond ((= k -1) (early-work b 64)) ((= k 0) (stream-work b 0)) (t (shape-work b 0 w k))))\n"
+       "(def- socks5-batch ((b &u8-vec) (w i64) (k i64) (reps i64)) -> bool\n"
+       " (or (= reps 0) (and (socks5-work b w k) (socks5-batch b w k (- reps 1)))))\n"
+       "(def- socks5-sample ((b &u8-vec) (w i64) (k i64) (cpu bool) (start i64) (prev i64)\n"
+       "                    (wall i64) (runs i64) (reps i64)) -> i64 (!io !fs-ro)\n"
+       " (if (not (socks5-batch b w k reps)) (error (cat \"SOCKS5 wrong validator return code for kind \" (str k)))\n"
+       "  (let* ((now (clock-ns cpu)) (total (+ runs reps)) (ns (sample-ns start prev now total wall)))\n"
+       "   (if (= ns 0) (socks5-sample b w k cpu start now wall total (* reps 2)) ns))))\n"
+       "(def- socks5-best ((b &u8-vec) (w i64) (k i64) (cpu bool) (n i64) (best i64)) -> i64 (!io !fs-ro)\n"
+       " (if (= n 0) best (let* ((wall (sys-time-ns)) (start (clock-ns cpu))\n"
+       "                         (ns (socks5-sample b w k cpu start start wall 0 1)))\n"
+       "  (socks5-best b w k cpu (- n 1) (if (< ns best) ns best)))))\n"
        ";; Four times the packet count must cost less than eight times the work.\n"
-       "(def shapes-gate ((ks (list i64))) -> bool !io\n"
+       "(def- scaling-ok ((kind i64) (lo i64) (hi i64)) -> bool !io\n"
+       " (let ((msg (cat \"SOCKS5 stream \" (str kind) \" ns (small/large): \" (str lo) \"/\" (str hi))))\n"
+       "  (if (< hi (* lo 8)) (progn (print msg) t) (error (cat \"SOCKS5 exceeded <8x scaling limit: \" msg)))))\n"
+       ";; Time all six accepted protocol shapes, with setup outside each sample.\n"
+       "(def- shapes-gate ((ks (list i64)) (cpu bool)) -> bool (!io !fs-ro)\n"
        " (or (null ks) (let* ((k (car ks)) (a (shape-wire k)) (w (u8-vec-len a))\n"
        " (small (shape-fill (u8-vec-make (* w 16384) 0) a 0))\n"
-       " (large (shape-fill (u8-vec-make (* w 65536) 0) a 0))\n"
-       " (lo (shape-best small w k 5 1152921504606846975)) (hi (shape-best large w k 5 1152921504606846975)))\n"
-       " (and (> lo 0) (> hi 0) (< hi (* lo 8)) (shapes-gate (cdr ks))))))\n"
-       ";; Setup 1 MiB and 64 MiB refusal and accepted streams outside timing.\n"
-       "(def timing-values () -> (list i64) !io\n"
-       " (let* ((one (u8-vec-make 1048576 97)) (huge (u8-vec-make 67108864 97))\n"
-       " (small (stream-fill (u8-vec-make 65536 0) 0)) (large (stream-fill (u8-vec-make 262144 0) 0))\n"
-       " (early (early-best huge 5 1152921504606846975))\n"
-       " (lo (linear-best small 5 1152921504606846975)) (hi (linear-best large 5 1152921504606846975)))\n"
-       " (list early lo hi (early-best one 5 1152921504606846975))))\n"
-       ";; Fail closed on clock, validation, absolute latency or scaling failure.\n"
-       "(def timing-gate () -> str !io\n"
-       " (let* ((v (timing-values)) (early (car v)) (lo (cadr v)) (hi (nth 2 v)))\n"
-       " (if (and (>= early 0) (<= early 25000000) (>= (nth 3 v) 0) (<= (nth 3 v) 25000000)\n"
-       " (> lo 0) (> hi 0) (< hi (* lo 8)) (shapes-gate (list 1 3 5 6 7 8)))\n"
-       "  \"SOCKS5_TIMING_OK\" \"SOCKS5_TIMING_FAIL\")))\n"))
+       " (large (shape-fill (u8-vec-make (* w 65536) 0) a 0)))\n"
+       " (and (scaling-ok k (socks5-best small w k cpu 5 1152921504606846975) (socks5-best large w k cpu 5 1152921504606846975)) (shapes-gate (cdr ks) cpu)))))\n"
+       "(def timing-gate () -> str (!io !fs-ro !try)\n"
+       " (let* ((cpu (timing-clock)) (best 1152921504606846975)\n"
+       "        (one (socks5-best (u8-vec-make 1048576 97) 0 -1 cpu 5 best))\n"
+       "        (huge (socks5-best (u8-vec-make 67108864 97) 0 -1 cpu 5 best))\n"
+       "        (small (stream-fill (u8-vec-make 65536 0) 0)) (large (stream-fill (u8-vec-make 262144 0) 0))\n"
+       "        (msg (cat \"SOCKS5 refusal ns (1/64 MiB): \" (str one) \"/\" (str huge))))\n"
+       "  (if (or (> one 25000000) (> huge 25000000)) (error (cat \"SOCKS5 exceeded 25 ms refusal limit: \" msg))\n"
+       "   (progn (print msg)\n"
+       "    (if (and (scaling-ok 0 (socks5-best small 4 0 cpu 5 best) (socks5-best large 4 0 cpu 5 best))\n"
+       "             (shapes-gate (list 1 3 5 6 7 8) cpu)) \"SOCKS5_TIMING_OK\" \"SOCKS5_TIMING_FAIL\")))))\n"))
 
 ;; Time both required resource gates directly in the package runner.
-(def- run-socks5-timing (repo alien tmp file tally) (!io !fs !exec)
-  (let* ((src (sh/path-join tmp "socks5_timing.aln")) (bin (sh/path-join tmp "socks5_timing"))
-         (_ (write-file src (cat (read-file (sh/path-join repo file)) (socks5-timing-source)))))
-    (->> tally
-      (run-marker-check repo "socks5_checked real timed gates build"
-        (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" src "--bin" bin) nil nil)
+(def- run-socks5-timing (repo alien tmp file tally) (!io !fs !fs-ro !exec)
+  (let ((built (build-checked-net-timing repo alien tmp file "socks5_checked" (socks5-timing-source) tally)))
+    (if (fx> (cdr built) (cdr tally)) built
       (run-line-check repo "socks5_checked 1/64 MiB <=25 ms refusal and six-shape <8x scaling, best-of-5"
-        (list bin "--call" "timing-gate") nil "\"SOCKS5_TIMING_OK\""))))
+        (list (sh/path-join tmp "socks5_checked_timing") "--call" "timing-gate") nil "\"SOCKS5_TIMING_OK\"" built))))
 
 ;; Respect PATH for optional tools, then verify the selected executable's ownership.
 (def- socks5-tool (name) (!fs-ro !exec)
@@ -6686,33 +6719,51 @@
                     ", v2000=" v2 ", alloc0=" (str a0) ", alloc2000=" (str a2) ", delta=" (str (fx- a2 a0))))
         (if ok (cons (fx+ (car t1) 1) (cdr t1)) (cons (car t1) (fx+ (cdr t1) 1)))))))
 
-;; Time one 1 MiB early-room refusal entrypoint on prebuilt -O2 binary `bin`, requiring exit 0, exact `-64`, and `ms <= max-ms`.
-(def- run-basic-auth-room-case ((bin str) (fn str) (max-ms i64)
-                                (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (let* ((t0 (sys-time-ns))
-         (rr (sh/exec-timeout 15 nil (list bin "--call" fn) ""))
-         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
-         (out (s/trim (at rr 1)))
-         (ok (and (fx= (at rr 0) 0) (equal out "-64") (fx<= ms max-ms))))
-    (print (cat (if ok "[PASS] " "[FAIL] ")
-                "basic_auth_checked " fn " (<= " (str max-ms) " ms): rc="
-                (str (at rr 0)) ", out=" out ", ms=" (str ms)))
-    (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
+;; Allocate the 1 MiB inputs before sampling the original 64-call workloads.
+(def- basic-auth-timing-source () -> str
+  (cat "\n;; Keep the exact -64 result on every work unit and retain the 30 ms budget.\n"
+       "(def- room-timing-result ((ns i64)) -> str !io\n"
+       " (let ((msg (cat \"Basic Auth refusal ns: \" (str ns))))\n"
+       "  (if (> ns 30000000) (error (cat \"Basic Auth exceeded 30 ms refusal limit: \" msg))\n"
+       "   (progn (print msg) \"BASIC_AUTH_TIMING_OK\"))))\n"
+       "(def- room-batch ((b &u8-vec) (u &u8-vec) (encode bool) (size i64) (reps i64)) -> bool\n"
+       " (or (= reps 0)\n"
+       "  (and (= (if encode (bench-enc-no-room-loop 64 u b size 0) (bench-dec-no-room-loop 64 b size 0)) -64)\n"
+       "       (room-batch b u encode size (- reps 1)))))\n"
+       "(def- room-sample ((b &u8-vec) (u &u8-vec) (encode bool) (cpu bool) (start i64) (prev i64)\n"
+       "                  (wall i64) (runs i64) (reps i64)) -> i64 (!io !fs-ro)\n"
+       " (if (not (room-batch b u encode (u8-vec-len b) reps)) (error \"Basic Auth wrong refusal return code: expected -1 on every call\")\n"
+       "  (let* ((now (clock-ns cpu)) (total (+ runs reps)) (ns (sample-ns start prev now total wall)))\n"
+       "   (if (= ns 0) (room-sample b u encode cpu start now wall total (* reps 2)) ns))))\n"
+       "(def- room-best ((b &u8-vec) (u &u8-vec) (encode bool) (cpu bool) (n i64) (best i64)) -> i64 (!io !fs-ro)\n"
+       " (if (= n 0) best (let* ((wall (sys-time-ns)) (start (clock-ns cpu))\n"
+       "                         (ns (room-sample b u encode cpu start start wall 0 1)))\n"
+       "  (room-best b u encode cpu (- n 1) (if (< ns best) ns best)))))\n"
+       "(def bench-decode-no-room-1m () -> str (!io !fs-ro !try)\n"
+       " (let* ((cpu (timing-clock)) ((raw !u8-vec) (u8-vec-make 1048582 65))\n"
+       "        ((buf !u8-vec) (copy-into-loop raw 0 (u8-str \"Basic \") 0 6)))\n"
+       "  (room-timing-result (room-best buf buf nil cpu 5 1152921504606846975))))\n"
+       "(def bench-encode-no-room-1m () -> str (!io !fs-ro !try)\n"
+       " (let ((cpu (timing-clock)))\n"
+       "  (room-timing-result (room-best (u8-vec-make 1048576 97) (u8-str \"u\") t cpu 5 1152921504606846975))))\n"))
 
-;; Assert O(1) early-room refusal for both 1 MiB decode and 1 MiB encode on prebuilt `basic_auth_gc_O2`.
-(def- run-basic-auth-no-room-timing ((tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let ((bin (sh/path-join tmp-dir "basic_auth_gc_O2")))
-    (if (not (sh/file-p bin))
-      (progn
-        (print "[FAIL] basic_auth_checked early-room timing: basic_auth_gc_O2 missing")
-        (cons (car tally) (fx+ (cdr tally) 1)))
-      (->> tally
-        (run-basic-auth-room-case bin "bench-decode-no-room-1m" 30)
-        (run-basic-auth-room-case bin "bench-encode-no-room-1m" 30)))))
+;; Keep a separate wall timeout for a hung probe; only in-process samples are compared to the budget.
+(def- run-basic-auth-room-case ((bin str) (fn str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (check-exec-result (cat "basic_auth_checked " fn " (<=30 ms, best-of-5)")
+    (sh/exec-timeout 15 nil (list bin "--call" fn) "") "\"BASIC_AUTH_TIMING_OK\"" t tally))
+
+;; Assert O(1) early-room refusal for both 1 MiB decode and encode without timing process startup.
+(def- run-basic-auth-no-room-timing (repo alien tmp file tally) (!io !fs !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "basic_auth_checked_timing"))
+         (built (build-checked-net-timing repo alien tmp file "basic_auth_checked" (basic-auth-timing-source) tally)))
+    (if (fx> (cdr built) (cdr tally)) built
+      (->> built
+        (run-basic-auth-room-case bin "bench-decode-no-room-1m")
+        (run-basic-auth-room-case bin "bench-encode-no-room-1m")))))
 
 ;; Section basic_auth_checked: RFC 7617 Basic Auth & Challenge validator, decoder, and canonical emitter
 ;; across -O1/-O2/-Os/GC64K, --check-contracts, -O2 --fail-on-opt-fallback, AArch64, Wasm32 compact,
-;; -O1/-O2/-Os gc-probe, and < 30 ms 1 MiB early-room decode/encode timing guards.
+;; -O1/-O2/-Os gc-probe, and <= 30 ms 1 MiB early-room decode/encode timing guards.
 (def run-basic-auth-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (let ((file "tests/stdlib/checked/net/basic_auth_checked_test.aln"))
     (->> tally
@@ -6727,7 +6778,7 @@
         nil nil)
       (run-basic-auth-gc-probe repo-dir alien tmp-dir "-O1")
       (run-basic-auth-gc-probe repo-dir alien tmp-dir "-O2")
-      (run-basic-auth-no-room-timing tmp-dir)
+      (run-basic-auth-no-room-timing repo-dir alien tmp-dir file)
       (run-basic-auth-gc-probe repo-dir alien tmp-dir "-Os"))))
 
 ;; Compare identical Host setups with and without the hot calls under GC64K.

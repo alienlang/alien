@@ -786,33 +786,21 @@
          (fx= (u8-vec-ref d16 16385) 97)
          (fx= (ba/basic-challenge-validate c16 0 16400 0 65536) 0))))
 
-;; Timing loop running `rem` iterations of 1 MiB decode-check with `dlen = 0, wp = 0`.
+;; The native timing harness checks every 1 MiB decode refusal individually.
 (def- bench-dec-no-room-loop ((rem i64) (big-b64 &u8-vec) (n i64) (acc i64)) -> i64
-  (if (fx<= rem 0)
-    acc
-    (bench-dec-no-room-loop (fx- rem 1) big-b64 n
-      (fx+ acc (ba/basic-auth-decode-check big-b64 0 n 0 2000000 0 0)))))
+  (cond
+    ((fx<= rem 0) acc)
+    ((fx= (ba/basic-auth-decode-check big-b64 0 n 0 2000000 0 0) -1)
+     (bench-dec-no-room-loop (fx- rem 1) big-b64 n (fx- acc 1)))
+    (t -999)))
 
-;; Timing loop running `rem` iterations of 1 MiB encode-check with `dlen = 0, wp = 0`.
+;; The native timing harness checks every 1 MiB encode refusal individually.
 (def- bench-enc-no-room-loop ((rem i64) (u1 &u8-vec) (big-pw &u8-vec) (n i64) (acc i64)) -> i64
-  (if (fx<= rem 0)
-    acc
-    (bench-enc-no-room-loop (fx- rem 1) u1 big-pw n
-      (fx+ acc (ba/basic-auth-encode-check u1 0 1 big-pw 0 n 0 0)))))
-
-;; Exported timing entrypoint: 64x 1 MiB decode no-room refusal (must return `-64` in O(1)).
-(def bench-decode-no-room-1m () -> i64
-  (let* ((big-n 1048576)
-         ((bb0 !u8-vec) (u8-vec-make (fx+ 6 big-n) 65))
-         ((bb1 !u8-vec) (copy-into-loop bb0 0 (u8-str "Basic ") 0 6)))
-    (bench-dec-no-room-loop 64 bb1 (u8-vec-len bb1) 0)))
-
-;; Exported timing entrypoint: 64x 1 MiB encode no-room refusal (must return `-64` in O(1)).
-(def bench-encode-no-room-1m () -> i64
-  (let* ((big-n 1048576)
-         (big-pw (u8-vec-make big-n 97))
-         (u1 (u8-str "u")))
-    (bench-enc-no-room-loop 64 u1 big-pw big-n 0)))
+  (cond
+    ((fx<= rem 0) acc)
+    ((fx= (ba/basic-auth-encode-check u1 0 1 big-pw 0 n 0 0) -1)
+     (bench-enc-no-room-loop (fx- rem 1) u1 big-pw n (fx- acc 1)))
+    (t -999)))
 
 ;; ============================================================================
 ;; Zero-GC Allocation Probe (`gc-probe-0` vs `gc-probe-2000`, 0 B delta)
