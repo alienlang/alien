@@ -93,24 +93,18 @@
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (module uuid_v7_checked
-  (export UUID_META_LEN UUID_LIST_META_LEN
-    FLAG-ALLOW-COMPACT FLAG-ALLOW-BRACES FLAG-ALLOW-URN FLAG-STRICT-RFC9562 FLAG-LOWERCASE-ONLY FLAG-FORBID-DUP
-    FMT-HYPHENATED FMT-COMPACT FMT-BRACED FMT-URN FMT-UPPERCASE
-    KIND-OTHER KIND-NIL KIND-MAX KIND-RFC
-    VARIANT-NIL VARIANT-RFC9562 VARIANT-NCS VARIANT-MICROSOFT VARIANT-FUTURE VARIANT-MAX
-    uuid-meta-new uuid-meta-rc uuid-err-msg uuid-validate-into uuid-validate uuid-valid?
-    uuid-parse-bytes-check uuid-parse-bytes-into uuid-inspect-bytes-into uuid-v7-unix-ms
-    uuid-wire-size uuid-emit-check uuid-emit-into uuid-emit-from-bytes-into uuid-emit-from-meta-into
-    uuid-version-at uuid-variant-class-at uuid-v1-v6-timestamp-at uuid-v1-v6-clockseq-at
-    uuid-version-of-meta uuid-variant-class-of-meta uuid-v1-v6-timestamp-of-meta uuid-v1-v6-clockseq-of-meta
-    uuid-compare-bytes-at uuid-compare-text
-    uuid-list-meta-new uuid-list-meta-rc uuid-list-validate-into uuid-list-validate uuid-list-valid? uuid-list-count-of-meta)
+  (export UUID_META_LEN UUID_LIST_META_LEN FLAG-ALLOW-COMPACT FLAG-ALLOW-BRACES FLAG-ALLOW-URN FLAG-STRICT-RFC9562
+    FLAG-LOWERCASE-ONLY FLAG-FORBID-DUP FMT-HYPHENATED FMT-COMPACT FMT-BRACED FMT-URN FMT-UPPERCASE KIND-OTHER
+    KIND-NIL KIND-MAX KIND-RFC VARIANT-NIL VARIANT-RFC9562 VARIANT-NCS VARIANT-MICROSOFT VARIANT-FUTURE VARIANT-MAX
+    uuid-meta-new uuid-meta-rc uuid-err-msg uuid-validate-into uuid-validate uuid-valid? uuid-parse-bytes-check
+    uuid-parse-bytes-into uuid-inspect-bytes-into uuid-v7-unix-ms uuid-wire-size uuid-emit-check uuid-emit-into
+    uuid-emit-from-bytes-into uuid-emit-from-meta-into uuid-version-at uuid-variant-class-at uuid-v1-v6-timestamp-at
+    uuid-v1-v6-clockseq-at uuid-version-of-meta uuid-variant-class-of-meta uuid-v1-v6-timestamp-of-meta
+    uuid-v1-v6-clockseq-of-meta uuid-compare-bytes-at uuid-compare-text uuid-list-meta-new uuid-list-meta-rc
+    uuid-list-validate-into uuid-list-validate uuid-list-valid? uuid-list-count-of-meta)
   (import uuid_checked :as uc)
 
-  ;; ============================================================================
   ;; 1. Flags, formats, kinds, and variant classes
-  ;; ============================================================================
-
   ;; Required !i64-vec length for single-UUID meta.
   (def UUID_META_LEN () -> i64 12)
   ;; Required !i64-vec length for list-walker meta.
@@ -157,533 +151,370 @@
   (def VARIANT-FUTURE () -> i64 4)
   ;; All 128 bits set.
   (def VARIANT-MAX () -> i64 5)
+  ;; True iff flags holds only the six bits (0..63) for the list walker. Single-UUID flag range (0..31) and bit tests
+  ;; are the shared helpers uc/uuid-shared-flags-ok? and uc/uuid-shared-flag?.
+  (def- list-flags-ok? ((flags i64)) -> bool (and (fx>= flags 0) (fx<= flags 63)))
 
-  ;; True iff flags holds only the six bits (0..63) for the list walker.
-  ;; Single-UUID flag range (0..31) and bit tests are the shared helpers
-  ;; uc/uuid-shared-flags-ok? and uc/uuid-shared-flag?.
-  (def- list-flags-ok? ((flags i64)) -> bool
-    (and (fx>= flags 0) (fx<= flags 63)))
-
-  ;; ============================================================================
   ;; 2. Cast and metadata helpers (bounds, bytes and binary words are shared)
-  ;; ============================================================================
-
-  ;; Bounds, byte access and binary words are the shared helpers
-  ;; uc/uuid-shared-check-bounds, uc/uuid-shared-check-span,
-  ;; uc/uuid-shared-get-u8, uc/uuid-shared-put-u8, uc/uuid-shared-get-be32,
-  ;; uc/uuid-shared-put-be32, uc/uuid-shared-put-words,
-  ;; uc/uuid-shared-put-i64 and uc/uuid-shared-clear-loop. This section keeps
-  ;; only the 12 slot forged guards below.
-
-  ;; Identity cast from a to b keeping the checker from seeing a direct
-  ;; narrow while staying pure and zero-alloc.
+  ;; Bounds, byte access and binary words are the shared helpers uc/uuid-shared-check-bounds,
+  ;; uc/uuid-shared-check-span, uc/uuid-shared-get-u8, uc/uuid-shared-put-u8, uc/uuid-shared-get-be32,
+  ;; uc/uuid-shared-put-be32, uc/uuid-shared-put-words, uc/uuid-shared-put-i64 and uc/uuid-shared-clear-loop. This
+  ;; section keeps only the 12 slot forged guards below.
+  ;; Identity cast from a to b keeping the checker from seeing a direct narrow while staying pure and zero-alloc.
   (def- (cast a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
-
-  ;; True iff slot i of meta lies in [lo hi], with an unboxed u64 gate
-  ;; before any fx test so huge or negative wide slots fail closed at 0 B.
-  ;; The slot is read inside the helper (never across a typed scalar
-  ;; parameter), exactly like the inlined accessors, so a forged wide value
-  ;; cannot trap a fixnum conversion before the gate runs.
+  ;; True iff slot i of meta lies in [lo hi], with an unboxed u64 gate before any fx test so huge or negative wide
+  ;; slots fail closed at 0 B. The slot is read inside the helper (never across a typed scalar parameter), exactly
+  ;; like the inlined accessors, so a forged wide value cannot trap a fixnum conversion before the gate runs.
   (def- slot-in-range? ((meta &i64-vec) (i i64) (lo i64) (hi i64)) -> bool
     (let ((raw (i64-vec-ref meta i)))
-      (if (not (u64<= (u64+ (u64 raw) 1152921504606846976) 2305843009213693951)) nil
-        (let ((v (cast (u64->i64 (u64 raw)))))
+      (if (not (u64<= (u64+ (u64 raw) 1152921504606846976) 2305843009213693951)) nil (let ((v
+              (cast (u64->i64 (u64 raw)))))
           (and (fx>= v lo) (fx<= v hi))))))
   ;; True iff slot i of meta holds a 32-bit word (0..2^32-1), u64 gated.
-  (def- word-ok? ((meta &i64-vec) (i i64)) -> bool
-    (slot-in-range? meta i 0 4294967295))
-  ;; True iff every single-UUID payload slot 2..11 of meta is in domain;
-  ;; called by every raw single-UUID meta consumer before any conversion
-  ;; or field arithmetic.
+  (def- word-ok? ((meta &i64-vec) (i i64)) -> bool (slot-in-range? meta i 0 4294967295))
+  ;; True iff every single-UUID payload slot 2..11 of meta is in domain; called by every raw single-UUID meta consumer
+  ;; before any conversion or field arithmetic.
   (def- meta-payload-ok? ((meta &i64-vec)) -> bool
-    (and (word-ok? meta 2)
-         (word-ok? meta 3)
-         (word-ok? meta 4)
-         (word-ok? meta 5)
-         (slot-in-range? meta 6 0 15)
-         (slot-in-range? meta 7 0 3)
-         (slot-in-range? meta 8 0 3)
-         (slot-in-range? meta 9 0 4)
-         (slot-in-range? meta 10 -1 281474976710655)
-         (slot-in-range? meta 11 0 45)))
-  ;; True iff every list payload slot 2..11 of a successful list meta is in
-  ;; domain; called by the list count before it reads slot 2. Slot domains
-  ;; mirror list-write success values: count and offsets are non-negative
-  ;; fixnums, flags are 0..63, reserved slots are -1, occupancy is 0..16,
-  ;; consumed is non-negative and the last reserved slot is 0.
+    (and (word-ok? meta 2) (word-ok? meta 3) (word-ok? meta 4) (word-ok? meta 5) (slot-in-range? meta 6 0 15)
+      (slot-in-range? meta 7 0 3) (slot-in-range? meta 8 0 3) (slot-in-range? meta 9 0 4)
+      (slot-in-range? meta 10 -1 281474976710655) (slot-in-range? meta 11 0 45)))
+  ;; True iff every list payload slot 2..11 of a successful list meta is in domain; called by the list count before it
+  ;; reads slot 2. Slot domains mirror list-write success values: count and offsets are non-negative fixnums, flags
+  ;; are 0..63, reserved slots are -1, occupancy is 0..16, consumed is non-negative and the last reserved slot is 0.
   (def- list-payload-ok? ((meta &i64-vec)) -> bool
-    (and (slot-in-range? meta 2 0 1152921504606846975)
-         (slot-in-range? meta 3 0 1152921504606846975)
-         (slot-in-range? meta 4 0 1152921504606846975)
-         (slot-in-range? meta 5 0 63)
-         (slot-in-range? meta 6 -1 -1)
-         (slot-in-range? meta 7 -1 -1)
-         (slot-in-range? meta 8 -1 -1)
-         (slot-in-range? meta 9 0 16)
-         (slot-in-range? meta 10 0 1152921504606846975)
-         (slot-in-range? meta 11 0 0)))
-
+    (and (slot-in-range? meta 2 0 1152921504606846975) (slot-in-range? meta 3 0 1152921504606846975)
+      (slot-in-range? meta 4 0 1152921504606846975) (slot-in-range? meta 5 0 63) (slot-in-range? meta 6 -1 -1)
+      (slot-in-range? meta 7 -1 -1) (slot-in-range? meta 8 -1 -1) (slot-in-range? meta 9 0 16)
+      (slot-in-range? meta 10 0 1152921504606846975) (slot-in-range? meta 11 0 0)))
   ;; Fresh 12-slot metadata buffer, all -1.
-  (def uuid-meta-new () -> !i64-vec
-    (i64-vec-make 12 -1))
-
-  ;; Result code in meta (0 or -1..-14), guarding the raw slot with unboxed
-  ;; u64 bias before any fx test so forged wide slots fail closed at 0 B.
+  (def uuid-meta-new () -> !i64-vec (i64-vec-make 12 -1))
+  ;; Result code in meta (0 or -1..-14), guarding the raw slot with unboxed u64 bias before any fx test so forged wide
+  ;; slots fail closed at 0 B.
   (def uuid-meta-rc ((meta &i64-vec)) -> i64
-    (if (fx< (i64-vec-len meta) 12)
-      -1
-      (let ((raw (i64-vec-ref meta 0)))
-        (if (not (u64<= (u64+ (u64 raw) 1152921504606846976) 2305843009213693937))
-          -1
-          (let ((v (cast (u64->i64 (u64 raw)))))
-            (if (and (fx<= v 0) (fx>= v -14)) v -1))))))
+    (if (fx< (i64-vec-len meta) 12) -1 (let ((raw (i64-vec-ref meta 0)))
+        (if (not (u64<= (u64+ (u64 raw) 1152921504606846976) 2305843009213693937)) -1
+          (let ((v (cast (u64->i64 (u64 raw))))) (if (and (fx<= v 0) (fx>= v -14)) v -1))))))
   ;; Record error rc at offset off and clear the other slots.
   (def- meta-fail ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec
-    (if (fx< (i64-vec-len meta) 12)
-      (uc/uuid-shared-clear-loop meta 0 12)
-      (uc/uuid-shared-put-i64 (uc/uuid-shared-put-i64 (uc/uuid-shared-clear-loop meta 2 10) 0 rc) 1 off)))
+    (if (fx< (i64-vec-len meta) 12) (uc/uuid-shared-clear-loop meta 0 12) (uc/uuid-shared-put-i64
+      (uc/uuid-shared-put-i64 (uc/uuid-shared-clear-loop meta 2 10) 0 rc) 1 off)))
 
-  ;; ============================================================================
   ;; 3. Value classification over four 32-bit words a b c d
-  ;; ============================================================================
-
-  ;; Version, legacy variant, kind, strict verdict and v7 milliseconds are
-  ;; the shared helpers uc/uuid-shared-version-of, uc/uuid-shared-variant-of,
-  ;; uc/uuid-shared-kind-of, uc/uuid-shared-strict-code and
-  ;; uc/uuid-shared-v7-ms. This section keeps only the 0..5 classes and the
-  ;; v1 and v6 Gregorian extractors below.
-
+  ;; Version, legacy variant, kind, strict verdict and v7 milliseconds are the shared helpers
+  ;; uc/uuid-shared-version-of, uc/uuid-shared-variant-of, uc/uuid-shared-kind-of, uc/uuid-shared-strict-code and
+  ;; uc/uuid-shared-v7-ms. This section keeps only the 0..5 classes and the v1 and v6 Gregorian extractors below.
   ;; True iff the 128-bit value (a b c d) is NIL.
-  (def- is-nil? ((a i64) (b i64) (c i64) (d i64)) -> bool
-    (and (fx= a 0) (fx= b 0) (fx= c 0) (fx= d 0)))
+  (def- is-nil? ((a i64) (b i64) (c i64) (d i64)) -> bool (and (fx= a 0) (fx= b 0) (fx= c 0) (fx= d 0)))
   ;; True iff the 128-bit value (a b c d) is MAX.
   (def- is-max? ((a i64) (b i64) (c i64) (d i64)) -> bool
     (and (fx= a 4294967295) (fx= b 4294967295) (fx= c 4294967295) (fx= d 4294967295)))
   ;; Variant class 0..5 for words (a b c d).
   (def- variant-class-of ((a i64) (b i64) (c i64) (d i64)) -> i64
-    (cond
-      ((is-nil? a b c d) 0)
-      ((is-max? a b c d) 5)
-      ((fx= (uc/uuid-shared-variant-of c) 1) 1)
-      ((fx= (uc/uuid-shared-variant-of c) 0) 2)
-      ((fx= (uc/uuid-shared-variant-of c) 2) 3)
-      (t 4)))
-  ;; Minimal wrapper keeping the timestamp formula explicit and bounded.
-  ;; time_low is bits 0..31 of a, time_mid bits 32..47, time_hi bits 48..59.
-  ;; For v6 a holds the top 32 bits time_hi, b holds time_mid + time_low.
-  (def- greg-v1 ((a i64) (b i64)) -> i64
-    (fx+ (fxshl (fxand b 4095) 48)
-         (fx+ (fxshl (fx/ b 65536) 32) a)))
+    (cond ((is-nil? a b c d) 0) ((is-max? a b c d) 5) ((fx= (uc/uuid-shared-variant-of c) 1) 1)
+      ((fx= (uc/uuid-shared-variant-of c) 0) 2) ((fx= (uc/uuid-shared-variant-of c) 2) 3) (t 4)))
+  ;; Minimal wrapper keeping the timestamp formula explicit and bounded. time_low is bits 0..31 of a, time_mid bits
+  ;; 32..47, time_hi bits 48..59. For v6 a holds the top 32 bits time_hi, b holds time_mid + time_low.
+  (def- greg-v1 ((a i64) (b i64)) -> i64 (fx+ (fxshl (fxand b 4095) 48) (fx+ (fxshl (fx/ b 65536) 32) a)))
   ;; Clock sequence 14 bits from c (variant bits masked off).
-  (def- clockseq-of ((c i64)) -> i64
-    (fxand (fxshr c 16) 16383))
-  ;; Gregorian timestamp for version 1 or 6 from (a b c); the RFC 9562
-  ;; variant (10xx) is required, so NCS, Microsoft, and future variants
-  ;; return -1 even when the version nibble is 1 or 6.
+  (def- clockseq-of ((c i64)) -> i64 (fxand (fxshr c 16) 16383))
+  ;; Gregorian timestamp for version 1 or 6 from (a b c); the RFC 9562 variant (10xx) is required, so NCS, Microsoft,
+  ;; and future variants return -1 even when the version nibble is 1 or 6.
   (def- greg-ts ((a i64) (b i64) (c i64)) -> i64
     (let ((v (uc/uuid-shared-version-of b)))
-      (cond
-        ((not (fx= (uc/uuid-shared-variant-of c) 1)) -1)
-        ((fx= v 1) (greg-v1 a b))
-        ((fx= v 6)
-         (let ((hi (fxand a 4294967295))
-               (mid (fx/ b 65536))
-               (lo (fxand b 4095)))
-           (fx+ (fxshl hi 28)
-                (fx+ (fxshl mid 12) lo))))
-        (t -1))))
+      (cond ((not (fx= (uc/uuid-shared-variant-of c) 1)) -1) ((fx= v 1) (greg-v1 a b))
+        ((fx= v 6) (let ((hi (fxand a 4294967295)) (mid (fx/ b 65536)) (lo (fxand b 4095)))
+            (fx+ (fxshl hi 28) (fx+ (fxshl mid 12) lo)))) (t -1))))
   ;; True iff (b c) is a v1 or v6 value with the RFC 9562 variant.
   (def- v1v6-rfc? ((b i64) (c i64)) -> bool
     (and (or (fx= (uc/uuid-shared-version-of b) 1) (fx= (uc/uuid-shared-version-of b) 6))
-         (fx= (uc/uuid-shared-variant-of c) 1)))
+      (fx= (uc/uuid-shared-variant-of c) 1)))
   ;; Apply strict rules, then fill all 12 slots.
-  (def- meta-finish ((meta !i64-vec) (a i64) (b i64) (c i64) (d i64) (flags i64) (vp i64) (rp i64)
-                     (fmt i64) (start i64) (end i64)) -> !i64-vec
+  (def- meta-finish
+    ((meta !i64-vec) (a i64) (b i64) (c i64) (d i64) (flags i64) (vp i64) (rp i64) (fmt i64) (start i64) (end i64))
+      -> !i64-vec
     (let ((rc (uc/uuid-shared-strict-code a b c d flags)))
-      (if (fx< rc 0)
-        (meta-fail meta rc (if (fx= rc -10) vp rp))
-        (let* (((m0 !i64-vec) (uc/uuid-shared-put-i64 meta 0 0))
-               ((m1 !i64-vec) (uc/uuid-shared-put-i64 m0 1 end))
-               ((m2 !i64-vec) (uc/uuid-shared-put-i64 m1 2 a))
-               ((m3 !i64-vec) (uc/uuid-shared-put-i64 m2 3 b))
-               ((m4 !i64-vec) (uc/uuid-shared-put-i64 m3 4 c))
-               ((m5 !i64-vec) (uc/uuid-shared-put-i64 m4 5 d))
-               ((m6 !i64-vec) (uc/uuid-shared-put-i64 m5 6 (uc/uuid-shared-version-of b)))
-               ((m7 !i64-vec) (uc/uuid-shared-put-i64 m6 7 (uc/uuid-shared-variant-of c)))
-               ((m8 !i64-vec) (uc/uuid-shared-put-i64 m7 8 (uc/uuid-shared-kind-of a b c d)))
-               ((m9 !i64-vec) (uc/uuid-shared-put-i64 m8 9 fmt))
-               ((m10 !i64-vec) (uc/uuid-shared-put-i64 m9 10 (uc/uuid-shared-v7-ms a b c))))
+      (if (fx< rc 0) (meta-fail meta rc (if (fx= rc -10) vp rp)) (let* (((m0 !i64-vec)
+              (uc/uuid-shared-put-i64 meta 0 0)) ((m1 !i64-vec) (uc/uuid-shared-put-i64 m0 1 end))
+            ((m2 !i64-vec) (uc/uuid-shared-put-i64 m1 2 a)) ((m3 !i64-vec) (uc/uuid-shared-put-i64 m2 3 b))
+            ((m4 !i64-vec) (uc/uuid-shared-put-i64 m3 4 c)) ((m5 !i64-vec) (uc/uuid-shared-put-i64 m4 5 d))
+            ((m6 !i64-vec) (uc/uuid-shared-put-i64 m5 6 (uc/uuid-shared-version-of b)))
+            ((m7 !i64-vec) (uc/uuid-shared-put-i64 m6 7 (uc/uuid-shared-variant-of c)))
+            ((m8 !i64-vec) (uc/uuid-shared-put-i64 m7 8 (uc/uuid-shared-kind-of a b c d)))
+            ((m9 !i64-vec) (uc/uuid-shared-put-i64 m8 9 fmt)) ((m10 !i64-vec) (uc/uuid-shared-put-i64 m9 10
+                (uc/uuid-shared-v7-ms a b c))))
           (uc/uuid-shared-put-i64 m10 11 (fx- end start))))))
 
-  ;; ============================================================================
   ;; 4. Shared scanner and word codec (delegated to uuid_checked)
-  ;; ============================================================================
+  ;; Hex and hyphen scanning, fault packing, four word text decoding, binary pack and unpack, value classification and
+  ;; canonical emission live once in lib/checked_mods/uuid_checked.aln as uuid-shared-* and are reached below as
+  ;; uc/uuid-shared-*. This section holds no copy of that code: a fault is the shared offset * 16 + (0 - code)
+  ;; packing, at least 2, with 0 valid.
 
-  ;; Hex and hyphen scanning, fault packing, four word text decoding, binary
-  ;; pack and unpack, value classification and canonical emission live once in
-  ;; lib/checked_mods/uuid_checked.aln as uuid-shared-* and are reached below as
-  ;; uc/uuid-shared-*. This section holds no copy of that code: a fault is the
-  ;; shared offset * 16 + (0 - code) packing, at least 2, with 0 valid.
-
-  ;; ============================================================================
   ;; 5. Text validators and the text to binary decoder
-  ;; ============================================================================
-
   ;; Validate UUID text in src[start..end) and fill the 12 slots of meta.
   (def uuid-validate-into ((src &u8-vec) (start i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
-    (if (or (fx< (i64-vec-len meta) 12) (not (uc/uuid-shared-flags-ok? flags)) (not (uc/uuid-shared-check-bounds (u8-vec-len src) start end)))
-      (meta-fail meta -1 -1)
-      (let* ((fmt (uc/uuid-shared-form-of src start end flags))
-             (r (uc/uuid-shared-scan-text src start end flags fmt)))
-        (if (fx> r 0)
-          (meta-fail meta (fx- 0 (fxmod r 16)) (fx/ r 16))
-          (let ((p (fx+ start (uc/uuid-shared-form-lead fmt))) (h (uc/uuid-shared-form-hyphens fmt)))
-            (meta-finish meta (uc/uuid-shared-text-a src p) (uc/uuid-shared-text-b src p h) (uc/uuid-shared-text-c src p h) (uc/uuid-shared-text-d src p h) flags
-                         (fx+ p (fx+ 12 (fx* h 2))) (fx+ p (fx+ 16 (fx* h 3))) fmt start end))))))
+    (if (or (fx< (i64-vec-len meta) 12) (not (uc/uuid-shared-flags-ok? flags)) (not (uc/uuid-shared-check-bounds
+            (u8-vec-len src) start end))) (meta-fail meta -1 -1) (let* ((fmt (uc/uuid-shared-form-of src start end
+              flags)) (r (uc/uuid-shared-scan-text src start end flags fmt)))
+        (if (fx> r 0) (meta-fail meta (fx- 0 (fxmod r 16)) (fx/ r 16)) (let ((p (fx+ start
+                  (uc/uuid-shared-form-lead fmt))) (h (uc/uuid-shared-form-hyphens fmt)))
+            (meta-finish meta (uc/uuid-shared-text-a src p) (uc/uuid-shared-text-b src p h)
+              (uc/uuid-shared-text-c src p h) (uc/uuid-shared-text-d src p h) flags (fx+ p (fx+ 12 (fx* h 2)))
+              (fx+ p (fx+ 16 (fx* h 3))) fmt start end))))))
   ;; Result code only: 0 or -1..-11.
   (def uuid-validate ((src &u8-vec) (start i64) (end i64) (flags i64)) -> i64
     (if (or (not (uc/uuid-shared-flags-ok? flags)) (not (uc/uuid-shared-check-bounds (u8-vec-len src) start end))) -1
-      (let* ((fmt (uc/uuid-shared-form-of src start end flags))
-             (r (uc/uuid-shared-scan-text src start end flags fmt)))
-        (if (fx> r 0) (fx- 0 (fxmod r 16))
-          (let ((p (fx+ start (uc/uuid-shared-form-lead fmt))) (h (uc/uuid-shared-form-hyphens fmt)))
-            (uc/uuid-shared-strict-code (uc/uuid-shared-text-a src p) (uc/uuid-shared-text-b src p h) (uc/uuid-shared-text-c src p h) (uc/uuid-shared-text-d src p h) flags))))))
+      (let* ((fmt (uc/uuid-shared-form-of src start end flags)) (r (uc/uuid-shared-scan-text src start end flags
+              fmt)))
+        (if (fx> r 0) (fx- 0 (fxmod r 16)) (let ((p (fx+ start (uc/uuid-shared-form-lead fmt)))
+              (h (uc/uuid-shared-form-hyphens fmt)))
+            (uc/uuid-shared-strict-code (uc/uuid-shared-text-a src p) (uc/uuid-shared-text-b src p h)
+              (uc/uuid-shared-text-c src p h) (uc/uuid-shared-text-d src p h) flags))))))
   ;; True iff src[start..end) is exactly one UUID accepted under flags.
   (def uuid-valid? ((src &u8-vec) (start i64) (end i64) (flags i64)) -> bool
     (fx= (uuid-validate src start end flags) 0))
   ;; Code uuid-parse-bytes-into would act on.
   (def uuid-parse-bytes-check ((out-len i64) (wp i64) (src &u8-vec) (start i64) (end i64) (flags i64)) -> i64
-    (cond
-      ((or (fx< wp 0) (not (uc/uuid-shared-flags-ok? flags)) (not (uc/uuid-shared-check-bounds (u8-vec-len src) start end))) -1)
-      ((not (uc/uuid-shared-check-span out-len wp 16)) -12)
-      (t (uuid-validate src start end flags))))
-  ;; Four word binary packing is the shared uc/uuid-shared-put-words.
-  ;; Decode UUID text to 16 big-endian bytes at out[wp..wp+16).
+    (cond ((or (fx< wp 0) (not (uc/uuid-shared-flags-ok? flags)) (not (uc/uuid-shared-check-bounds (u8-vec-len src)
+              start end))) -1) ((not (uc/uuid-shared-check-span out-len wp 16)) -12) (t
+        (uuid-validate src start end flags))))
+  ;; Four word binary packing is the shared uc/uuid-shared-put-words. Decode UUID text to 16 big-endian bytes at
+  ;; out[wp..wp+16).
   (def uuid-parse-bytes-into ((out !u8-vec) (wp i64) (src &u8-vec) (start i64) (end i64) (flags i64)) -> !u8-vec
-    (if (fx< (uuid-parse-bytes-check (u8-vec-len out) wp src start end flags) 0) out
-      (let* ((fmt (uc/uuid-shared-form-of src start end flags))
-             (p (fx+ start (uc/uuid-shared-form-lead fmt)))
-             (h (uc/uuid-shared-form-hyphens fmt)))
-        (uc/uuid-shared-put-words out wp (uc/uuid-shared-text-a src p) (uc/uuid-shared-text-b src p h) (uc/uuid-shared-text-c src p h) (uc/uuid-shared-text-d src p h)))))
+    (if (fx< (uuid-parse-bytes-check (u8-vec-len out) wp src start end flags) 0) out (let* ((fmt
+            (uc/uuid-shared-form-of src start end flags)) (p (fx+ start (uc/uuid-shared-form-lead fmt)))
+          (h (uc/uuid-shared-form-hyphens fmt)))
+        (uc/uuid-shared-put-words out wp (uc/uuid-shared-text-a src p) (uc/uuid-shared-text-b src p h)
+          (uc/uuid-shared-text-c src p h) (uc/uuid-shared-text-d src p h)))))
 
-  ;; ============================================================================
   ;; 6. Binary inspector and field extractors
-  ;; ============================================================================
-
   ;; Check that src[start..end) is exactly 16 bytes and fill meta.
   (def uuid-inspect-bytes-into ((src &u8-vec) (start i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
-    (cond
-      ((or (fx< (i64-vec-len meta) 12) (not (uc/uuid-shared-flags-ok? flags)) (not (uc/uuid-shared-check-bounds (u8-vec-len src) start end)))
-       (meta-fail meta -1 -1))
-      ((fx< (fx- end start) 16) (meta-fail meta -2 end))
-      ((fx> (fx- end start) 16) (meta-fail meta -9 (fx+ start 16)))
-      (t (meta-finish meta (uc/uuid-shared-get-be32 src start) (uc/uuid-shared-get-be32 src (fx+ start 4)) (uc/uuid-shared-get-be32 src (fx+ start 8))
-                      (uc/uuid-shared-get-be32 src (fx+ start 12)) flags (fx+ start 6) (fx+ start 8) 0 start end))))
+    (cond ((or (fx< (i64-vec-len meta) 12) (not (uc/uuid-shared-flags-ok? flags)) (not
+            (uc/uuid-shared-check-bounds (u8-vec-len src) start end))) (meta-fail meta -1 -1))
+      ((fx< (fx- end start) 16) (meta-fail meta -2 end)) ((fx> (fx- end start) 16) (meta-fail meta -9 (fx+ start 16)))
+      (t (meta-finish meta (uc/uuid-shared-get-be32 src start) (uc/uuid-shared-get-be32 src (fx+ start 4))
+          (uc/uuid-shared-get-be32 src (fx+ start 8)) (uc/uuid-shared-get-be32 src (fx+ start 12)) flags (fx+ start 6)
+          (fx+ start 8) 0 start end))))
   ;; Unix ms (0..2^48-1) of the 16-byte version 7 UUID at sp, or -1.
   (def uuid-v7-unix-ms ((src &u8-vec) (sp i64)) -> i64
-    (if (not (uc/uuid-shared-check-span (u8-vec-len src) sp 16)) -1
-      (uc/uuid-shared-v7-ms (uc/uuid-shared-get-be32 src sp) (uc/uuid-shared-get-be32 src (fx+ sp 4)) (uc/uuid-shared-get-be32 src (fx+ sp 8)))))
+    (if (not (uc/uuid-shared-check-span (u8-vec-len src) sp 16)) -1 (uc/uuid-shared-v7-ms
+        (uc/uuid-shared-get-be32 src sp) (uc/uuid-shared-get-be32 src (fx+ sp 4)) (uc/uuid-shared-get-be32 src
+          (fx+ sp 8)))))
   ;; Version 0..15 of the 16-byte value at start, or -1.
   (def uuid-version-at ((src &u8-vec) (start i64)) -> i64
-    (if (not (uc/uuid-shared-check-span (u8-vec-len src) start 16)) -1
-      (uc/uuid-shared-version-of (uc/uuid-shared-get-be32 src (fx+ start 4)))))
+    (if (not (uc/uuid-shared-check-span (u8-vec-len src) start 16)) -1 (uc/uuid-shared-version-of
+        (uc/uuid-shared-get-be32 src (fx+ start 4)))))
   ;; Variant class 0..5 of the 16-byte value at start, or -1.
   (def uuid-variant-class-at ((src &u8-vec) (start i64)) -> i64
-    (if (not (uc/uuid-shared-check-span (u8-vec-len src) start 16)) -1
-      (variant-class-of (uc/uuid-shared-get-be32 src start) (uc/uuid-shared-get-be32 src (fx+ start 4))
-                        (uc/uuid-shared-get-be32 src (fx+ start 8)) (uc/uuid-shared-get-be32 src (fx+ start 12)))))
-  ;; 60-bit 100ns Gregorian timestamp for version 1/6 at start; the RFC
-  ;; variant is required, else -1.
+    (if (not (uc/uuid-shared-check-span (u8-vec-len src) start 16)) -1 (variant-class-of
+        (uc/uuid-shared-get-be32 src start) (uc/uuid-shared-get-be32 src (fx+ start 4))
+        (uc/uuid-shared-get-be32 src (fx+ start 8)) (uc/uuid-shared-get-be32 src (fx+ start 12)))))
+  ;; 60-bit 100ns Gregorian timestamp for version 1/6 at start; the RFC variant is required, else -1.
   (def uuid-v1-v6-timestamp-at ((src &u8-vec) (start i64)) -> i64
-    (if (not (uc/uuid-shared-check-span (u8-vec-len src) start 16)) -1
-      (greg-ts (uc/uuid-shared-get-be32 src start) (uc/uuid-shared-get-be32 src (fx+ start 4)) (uc/uuid-shared-get-be32 src (fx+ start 8)))))
-  ;; 14-bit clock sequence for version 1/6 at start; the RFC variant is
-  ;; required, else -1.
+    (if (not (uc/uuid-shared-check-span (u8-vec-len src) start 16)) -1 (greg-ts (uc/uuid-shared-get-be32 src start)
+        (uc/uuid-shared-get-be32 src (fx+ start 4)) (uc/uuid-shared-get-be32 src (fx+ start 8)))))
+  ;; 14-bit clock sequence for version 1/6 at start; the RFC variant is required, else -1.
   (def uuid-v1-v6-clockseq-at ((src &u8-vec) (start i64)) -> i64
-    (if (not (uc/uuid-shared-check-span (u8-vec-len src) start 16)) -1
-      (let ((b (uc/uuid-shared-get-be32 src (fx+ start 4))) (c (uc/uuid-shared-get-be32 src (fx+ start 8))))
+    (if (not (uc/uuid-shared-check-span (u8-vec-len src) start 16)) -1 (let ((b (uc/uuid-shared-get-be32 src
+              (fx+ start 4))) (c (uc/uuid-shared-get-be32 src (fx+ start 8))))
         (if (v1v6-rfc? b c) (clockseq-of c) -1))))
 
-  ;; ============================================================================
   ;; 7. Canonical emitters
-  ;; ============================================================================
-
   ;; Exact output length for fmt: 36, 32, 38, or 45, or -1, via the shared core.
-  (def uuid-wire-size ((fmt i64)) -> i64
-    (uc/uuid-wire-size fmt))
+  (def uuid-wire-size ((fmt i64)) -> i64 (uc/uuid-wire-size fmt))
   ;; Output length if fmt fits at wp in a buffer of out-len, via the shared core.
-  (def uuid-emit-check ((out-len i64) (wp i64) (fmt i64)) -> i64
-    (uc/uuid-emit-check out-len wp fmt))
+  (def uuid-emit-check ((out-len i64) (wp i64) (fmt i64)) -> i64 (uc/uuid-emit-check out-len wp fmt))
   ;; Validate text src[start..end) and rewrite it as fmt at out[wp..).
   (def uuid-emit-into ((out !u8-vec) (wp i64) (src &u8-vec) (start i64) (end i64) (flags i64) (fmt i64)) -> !u8-vec
-    (if (fx< (uuid-validate src start end flags) 0) out
-      (let* ((form (uc/uuid-shared-form-of src start end flags))
-             (p (fx+ start (uc/uuid-shared-form-lead form)))
-             (h (uc/uuid-shared-form-hyphens form)))
-        (uc/uuid-shared-emit-words out wp (uc/uuid-shared-text-a src p) (uc/uuid-shared-text-b src p h) (uc/uuid-shared-text-c src p h) (uc/uuid-shared-text-d src p h) fmt))))
+    (if (fx< (uuid-validate src start end flags) 0) out (let* ((form (uc/uuid-shared-form-of src start end flags))
+          (p (fx+ start (uc/uuid-shared-form-lead form))) (h (uc/uuid-shared-form-hyphens form)))
+        (uc/uuid-shared-emit-words out wp (uc/uuid-shared-text-a src p) (uc/uuid-shared-text-b src p h)
+          (uc/uuid-shared-text-c src p h) (uc/uuid-shared-text-d src p h) fmt))))
   ;; Emit 16 bytes at src[sp..sp+16) as fmt at out[wp..).
   (def uuid-emit-from-bytes-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (fmt i64)) -> !u8-vec
-    (if (not (uc/uuid-shared-check-span (u8-vec-len src) sp 16)) out
-      (uc/uuid-shared-emit-words out wp (uc/uuid-shared-get-be32 src sp) (uc/uuid-shared-get-be32 src (fx+ sp 4)) (uc/uuid-shared-get-be32 src (fx+ sp 8))
-                  (uc/uuid-shared-get-be32 src (fx+ sp 12)) fmt)))
-  ;; Emit the value in a successful meta as fmt at out[wp..). Every payload
-  ;; slot is validated in domain before any word is emitted, so a forged
-  ;; meta leaves out untouched.
+    (if (not (uc/uuid-shared-check-span (u8-vec-len src) sp 16)) out (uc/uuid-shared-emit-words out wp
+        (uc/uuid-shared-get-be32 src sp) (uc/uuid-shared-get-be32 src (fx+ sp 4)) (uc/uuid-shared-get-be32 src
+          (fx+ sp 8)) (uc/uuid-shared-get-be32 src (fx+ sp 12)) fmt)))
+  ;; Emit the value in a successful meta as fmt at out[wp..). Every payload slot is validated in domain before any
+  ;; word is emitted, so a forged meta leaves out untouched.
   (def uuid-emit-from-meta-into ((out !u8-vec) (wp i64) (meta &i64-vec) (fmt i64)) -> !u8-vec
-    (if (or (not (fx= (uuid-meta-rc meta) 0)) (not (meta-payload-ok? meta))) out
-      (uc/uuid-shared-emit-words out wp
-                  (cast (u64->i64 (u64 (i64-vec-ref meta 2))))
-                  (cast (u64->i64 (u64 (i64-vec-ref meta 3))))
-                  (cast (u64->i64 (u64 (i64-vec-ref meta 4))))
-                  (cast (u64->i64 (u64 (i64-vec-ref meta 5)))) fmt)))
-
+    (if (or (not (fx= (uuid-meta-rc meta) 0)) (not (meta-payload-ok? meta))) out (uc/uuid-shared-emit-words out wp
+        (cast (u64->i64 (u64 (i64-vec-ref meta 2)))) (cast (u64->i64 (u64 (i64-vec-ref meta 3))))
+        (cast (u64->i64 (u64 (i64-vec-ref meta 4)))) (cast (u64->i64 (u64 (i64-vec-ref meta 5)))) fmt)))
   ;; Short description of a result code.
   (def uuid-err-msg ((rc i64)) -> str
-    (case rc
-      (0 "ok") (-1 "bad bounds, flags, format or metadata buffer") (-2 "UUID ends early")
+    (case rc (0 "ok") (-1 "bad bounds, flags, format or metadata buffer") (-2 "UUID ends early")
       (-3 "braced or URN form not allowed") (-4 "bad urn:uuid: prefix") (-5 "hyphen expected")
       (-6 "hex digit expected") (-7 "uppercase letter not allowed") (-8 "closing brace expected")
       (-9 "unexpected bytes after the UUID") (-10 "version is not 1 to 8") (-11 "variant is not RFC 9562")
       (-12 "destination too small") (-13 "duplicate UUID in list") (-14 "too many list items")
       (else "unknown uuid_v7_checked error")))
 
-  ;; ============================================================================
   ;; 8. Field extractors over meta (every payload slot validated in domain)
-  ;; ============================================================================
-
-  ;; Version 0..15 from a successful meta slot 6, else -1. Every payload slot
-  ;; is validated in domain before the guarded slot 6 read, so a forged meta
-  ;; refuses even when the version slot alone is in range.
+  ;; Version 0..15 from a successful meta slot 6, else -1. Every payload slot is validated in domain before the
+  ;; guarded slot 6 read, so a forged meta refuses even when the version slot alone is in range.
   (def uuid-version-of-meta ((meta &i64-vec)) -> i64
-    (if (or (not (fx= (uuid-meta-rc meta) 0)) (not (meta-payload-ok? meta))) -1
-      (cast (u64->i64 (u64 (i64-vec-ref meta 6))))))
-  ;; Variant class 0..5 recomputed from words in slots 2..5, else -1.
-  ;; Every payload slot is validated in domain before any word is read.
+    (if (or (not (fx= (uuid-meta-rc meta) 0)) (not (meta-payload-ok? meta))) -1 (cast
+        (u64->i64 (u64 (i64-vec-ref meta 6))))))
+  ;; Variant class 0..5 recomputed from words in slots 2..5, else -1. Every payload slot is validated in domain before
+  ;; any word is read.
   (def uuid-variant-class-of-meta ((meta &i64-vec)) -> i64
-    (if (or (not (fx= (uuid-meta-rc meta) 0)) (not (meta-payload-ok? meta))) -1
-      (variant-class-of (cast (u64->i64 (u64 (i64-vec-ref meta 2))))
-                        (cast (u64->i64 (u64 (i64-vec-ref meta 3))))
-                        (cast (u64->i64 (u64 (i64-vec-ref meta 4))))
-                        (cast (u64->i64 (u64 (i64-vec-ref meta 5)))))))
-  ;; 60-bit 100ns Gregorian timestamp for version 1 or 6 with the RFC
-  ;; variant, from a successful meta, else -1. Every payload slot is
-  ;; validated before any field arithmetic.
+    (if (or (not (fx= (uuid-meta-rc meta) 0)) (not (meta-payload-ok? meta))) -1 (variant-class-of
+        (cast (u64->i64 (u64 (i64-vec-ref meta 2)))) (cast (u64->i64 (u64 (i64-vec-ref meta 3))))
+        (cast (u64->i64 (u64 (i64-vec-ref meta 4)))) (cast (u64->i64 (u64 (i64-vec-ref meta 5)))))))
+  ;; 60-bit 100ns Gregorian timestamp for version 1 or 6 with the RFC variant, from a successful meta, else -1. Every
+  ;; payload slot is validated before any field arithmetic.
   (def uuid-v1-v6-timestamp-of-meta ((meta &i64-vec)) -> i64
-    (if (or (not (fx= (uuid-meta-rc meta) 0)) (not (meta-payload-ok? meta))) -1
-      (greg-ts (cast (u64->i64 (u64 (i64-vec-ref meta 2))))
-               (cast (u64->i64 (u64 (i64-vec-ref meta 3))))
-               (cast (u64->i64 (u64 (i64-vec-ref meta 4)))))))
-  ;; 14-bit clock sequence for version 1 or 6 with the RFC variant, from a
-  ;; successful meta, else -1. Every payload slot is validated first.
+    (if (or (not (fx= (uuid-meta-rc meta) 0)) (not (meta-payload-ok? meta))) -1 (greg-ts
+        (cast (u64->i64 (u64 (i64-vec-ref meta 2)))) (cast (u64->i64 (u64 (i64-vec-ref meta 3))))
+        (cast (u64->i64 (u64 (i64-vec-ref meta 4)))))))
+  ;; 14-bit clock sequence for version 1 or 6 with the RFC variant, from a successful meta, else -1. Every payload
+  ;; slot is validated first.
   (def uuid-v1-v6-clockseq-of-meta ((meta &i64-vec)) -> i64
-    (if (or (not (fx= (uuid-meta-rc meta) 0)) (not (meta-payload-ok? meta))) -1
-      (let ((b (cast (u64->i64 (u64 (i64-vec-ref meta 3)))))
-            (c (cast (u64->i64 (u64 (i64-vec-ref meta 4))))))
+    (if (or (not (fx= (uuid-meta-rc meta) 0)) (not (meta-payload-ok? meta))) -1 (let ((b
+            (cast (u64->i64 (u64 (i64-vec-ref meta 3))))) (c (cast (u64->i64 (u64 (i64-vec-ref meta 4))))))
         (if (v1v6-rfc? b c) (clockseq-of c) -1))))
 
-  ;; ============================================================================
   ;; 9. Exact bytewise and case-insensitive text comparators
-  ;; ============================================================================
-
   ;; Bytewise compare of 16-byte values at a and b: -1, 0, or 1; -100 on bad span.
-  (def- cmp16-loop ((a &u8-vec) (sa i64) (b &u8-vec) (sb i64) (k i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (if (fx<= rem 0) 0
-      (let ((x (uc/uuid-shared-get-u8 a (fx+ sa k))) (y (uc/uuid-shared-get-u8 b (fx+ sb k))))
-        (cond
-          ((fx< x y) -1)
-          ((fx> x y) 1)
-          (t (cmp16-loop a sa b sb (fx+ k 1) (fx- rem 1)))))))
+  (def- cmp16-loop
+    ((a &u8-vec) (sa i64) (b &u8-vec) (sb i64) (k i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
+    (if (fx<= rem 0) 0 (let ((x (uc/uuid-shared-get-u8 a (fx+ sa k))) (y (uc/uuid-shared-get-u8 b (fx+ sb k))))
+        (cond ((fx< x y) -1) ((fx> x y) 1) (t (cmp16-loop a sa b sb (fx+ k 1) (fx- rem 1)))))))
   ;; Bytewise compare of 16-byte spans; -100 when either span is out of range.
   (def uuid-compare-bytes-at ((a &u8-vec) (sa i64) (b &u8-vec) (sb i64)) -> i64
-    (if (or (not (uc/uuid-shared-check-span (u8-vec-len a) sa 16)) (not (uc/uuid-shared-check-span (u8-vec-len b) sb 16))) -100
-      (cmp16-loop a sa b sb 0 16)))
-  ;; Case-insensitive text compare: decode both under flags then byte-compare.
-  ;; -100 on bad bounds or flags, -101 when either side is not a valid UUID,
-  ;; else -1, 0, or 1 by decoded bytes.
+    (if (or (not (uc/uuid-shared-check-span (u8-vec-len a) sa 16)) (not (uc/uuid-shared-check-span (u8-vec-len b) sb
+            16))) -100 (cmp16-loop a sa b sb 0 16)))
+  ;; Case-insensitive text compare: decode both under flags then byte-compare. -100 on bad bounds or flags, -101 when
+  ;; either side is not a valid UUID, else -1, 0, or 1 by decoded bytes.
   (def uuid-compare-text ((a &u8-vec) (sa i64) (ea i64) (b &u8-vec) (sb i64) (eb i64) (flags i64)) -> i64
     (let ((ra (uuid-validate a sa ea flags)) (rb (uuid-validate b sb eb flags)))
-      (cond
-        ((or (not (uc/uuid-shared-check-bounds (u8-vec-len a) sa ea)) (not (uc/uuid-shared-check-bounds (u8-vec-len b) sb eb)) (not (uc/uuid-shared-flags-ok? flags))) -100)
-        ((or (fx< ra 0) (fx< rb 0)) -101)
-        (t
-         (let* ((fa (uc/uuid-shared-form-of a sa ea flags)) (pa (fx+ sa (uc/uuid-shared-form-lead fa))) (ha (uc/uuid-shared-form-hyphens fa))
-                (fb (uc/uuid-shared-form-of b sb eb flags)) (pb (fx+ sb (uc/uuid-shared-form-lead fb))) (hb (uc/uuid-shared-form-hyphens fb))
-                (a1 (uc/uuid-shared-text-a a pa)) (b1 (uc/uuid-shared-text-b a pa ha)) (c1 (uc/uuid-shared-text-c a pa ha)) (d1 (uc/uuid-shared-text-d a pa ha))
-                (a2 (uc/uuid-shared-text-a b pb)) (b2 (uc/uuid-shared-text-b b pb hb)) (c2 (uc/uuid-shared-text-c b pb hb)) (d2 (uc/uuid-shared-text-d b pb hb)))
-           (cond
-             ((fx< a1 a2) -1) ((fx> a1 a2) 1)
-             ((fx< b1 b2) -1) ((fx> b1 b2) 1)
-             ((fx< c1 c2) -1) ((fx> c1 c2) 1)
-             ((fx< d1 d2) -1) ((fx> d1 d2) 1)
-             (t 0)))))))
+      (cond ((or (not (uc/uuid-shared-check-bounds (u8-vec-len a) sa ea)) (not (uc/uuid-shared-check-bounds
+                (u8-vec-len b) sb eb)) (not (uc/uuid-shared-flags-ok? flags))) -100) ((or (fx< ra 0) (fx< rb 0)) -101)
+        (t (let* ((fa (uc/uuid-shared-form-of a sa ea flags)) (pa (fx+ sa (uc/uuid-shared-form-lead fa)))
+              (ha (uc/uuid-shared-form-hyphens fa)) (fb (uc/uuid-shared-form-of b sb eb flags))
+              (pb (fx+ sb (uc/uuid-shared-form-lead fb))) (hb (uc/uuid-shared-form-hyphens fb))
+              (a1 (uc/uuid-shared-text-a a pa)) (b1 (uc/uuid-shared-text-b a pa ha)) (c1
+                (uc/uuid-shared-text-c a pa ha)) (d1 (uc/uuid-shared-text-d a pa ha))
+              (a2 (uc/uuid-shared-text-a b pb)) (b2 (uc/uuid-shared-text-b b pb hb)) (c2
+                (uc/uuid-shared-text-c b pb hb)) (d2 (uc/uuid-shared-text-d b pb hb)))
+            (cond ((fx< a1 a2) -1) ((fx> a1 a2) 1) ((fx< b1 b2) -1) ((fx> b1 b2) 1) ((fx< c1 c2) -1) ((fx> c1 c2) 1)
+              ((fx< d1 d2) -1) ((fx> d1 d2) 1) (t 0)))))))
   ;; True iff byte b is a list delimiter (comma or whitespace).
-  (def- delim? ((b i64)) -> bool
-    (or (fx= b 44) (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+  (def- delim? ((b i64)) -> bool (or (fx= b 44) (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
   ;; Skip delimiters from p toward end; fuel is end - p.
-  (def- skip-delims ((src &u8-vec) (p i64) (end i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
+  (def- skip-delims ((src &u8-vec) (p i64) (end i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
     (if (or (fx<= rem 0) (fx>= p end) (not (delim? (uc/uuid-shared-get-u8 src p)))) p
       (skip-delims src (fx+ p 1) end (fx- rem 1))))
   ;; End of the item starting at s (first delimiter or end), fuel is end - s.
-  (def- item-end ((src &u8-vec) (s i64) (end i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (if (or (fx<= rem 0) (fx>= s end) (delim? (uc/uuid-shared-get-u8 src s))) s
-      (item-end src (fx+ s 1) end (fx- rem 1))))
+  (def- item-end ((src &u8-vec) (s i64) (end i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
+    (if (or (fx<= rem 0) (fx>= s end) (delim? (uc/uuid-shared-get-u8 src s))) s (item-end src (fx+ s 1) end
+        (fx- rem 1))))
   ;; True iff decoded words of two spans are equal (case-insensitive).
   (def- same-uuid? ((src &u8-vec) (s1 i64) (e1 i64) (s2 i64) (e2 i64) (flags i64)) -> bool
-    (let* ((f1 (uc/uuid-shared-form-of src s1 e1 flags)) (p1 (fx+ s1 (uc/uuid-shared-form-lead f1))) (h1 (uc/uuid-shared-form-hyphens f1))
-           (f2 (uc/uuid-shared-form-of src s2 e2 flags)) (p2 (fx+ s2 (uc/uuid-shared-form-lead f2))) (h2 (uc/uuid-shared-form-hyphens f2)))
-      (and (fx= (uc/uuid-shared-text-a src p1) (uc/uuid-shared-text-a src p2))
-           (fx= (uc/uuid-shared-text-b src p1 h1) (uc/uuid-shared-text-b src p2 h2))
-           (fx= (uc/uuid-shared-text-c src p1 h1) (uc/uuid-shared-text-c src p2 h2))
-           (fx= (uc/uuid-shared-text-d src p1 h1) (uc/uuid-shared-text-d src p2 h2)))))
+    (let* ((f1 (uc/uuid-shared-form-of src s1 e1 flags)) (p1 (fx+ s1 (uc/uuid-shared-form-lead f1)))
+        (h1 (uc/uuid-shared-form-hyphens f1)) (f2 (uc/uuid-shared-form-of src s2 e2 flags))
+        (p2 (fx+ s2 (uc/uuid-shared-form-lead f2))) (h2 (uc/uuid-shared-form-hyphens f2)))
+      (and (fx= (uc/uuid-shared-text-a src p1) (uc/uuid-shared-text-a src p2)) (fx= (uc/uuid-shared-text-b src p1 h1)
+          (uc/uuid-shared-text-b src p2 h2)) (fx= (uc/uuid-shared-text-c src p1 h1) (uc/uuid-shared-text-c src p2 h2))
+        (fx= (uc/uuid-shared-text-d src p1 h1) (uc/uuid-shared-text-d src p2 h2)))))
   ;; Step left over delimiters from p toward start; fuel is p - start.
-  (def- back-delims ((src &u8-vec) (p i64) (start i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
+  (def- back-delims ((src &u8-vec) (p i64) (start i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
     (if (or (fx<= rem 0) (fx<= p start) (not (delim? (uc/uuid-shared-get-u8 src (fx- p 1))))) p
       (back-delims src (fx- p 1) start (fx- rem 1))))
   ;; Step left over item bytes from q toward start; fuel is q - start.
-  (def- back-item ((src &u8-vec) (q i64) (start i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
+  (def- back-item ((src &u8-vec) (q i64) (start i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
     (if (or (fx<= rem 0) (fx<= q start) (delim? (uc/uuid-shared-get-u8 src (fx- q 1)))) q
       (back-item src (fx- q 1) start (fx- rem 1))))
-  ;; True iff cur duplicates one of the last steps items before it, found by
-  ;; walking back at most steps items from cur-s. O(1) per item: each walk
-  ;; covers at most steps bounded items and never rescans the whole prefix.
-  (def- dup-back-loop ((src &u8-vec) (start i64) (pos i64) (cur-s i64) (cur-e i64) (flags i64) (steps i64)) -> bool
-    (requires (fx>= steps 0))
-    (decreases steps)
-    (if (fx<= steps 0)
-      nil
-      (let* ((pe (back-delims src pos start (fx- pos start)))
-             (ps (back-item src pe start (fx- pe start))))
-        (cond
-          ((fx>= ps pe) nil)
-          ((same-uuid? src ps pe cur-s cur-e (fxand flags 31)) t)
+  ;; True iff cur duplicates one of the last steps items before it, found by walking back at most steps items from
+  ;; cur-s. O(1) per item: each walk covers at most steps bounded items and never rescans the whole prefix.
+  (def- dup-back-loop
+    ((src &u8-vec) (start i64) (pos i64) (cur-s i64) (cur-e i64) (flags i64) (steps i64)) -> bool
+    (requires (fx>= steps 0)) (decreases steps)
+    (if (fx<= steps 0) nil (let* ((pe (back-delims src pos start (fx- pos start))) (ps
+            (back-item src pe start (fx- pe start))))
+        (cond ((fx>= ps pe) nil) ((same-uuid? src ps pe cur-s cur-e (fxand flags 31)) t)
           (t (dup-back-loop src start ps cur-s cur-e flags (fx- steps 1)))))))
   ;; Write all 12 list slots, or clear every slot when len is short.
-  (def- list-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)
-                    (s6 i64) (s7 i64) (s8 i64) (s9 i64) (s10 i64) (s11 i64)) -> !i64-vec
-    (if (fx< (i64-vec-len meta) 12)
-      (uc/uuid-shared-clear-loop meta 0 12)
-      (let* (((m0 !i64-vec) (uc/uuid-shared-put-i64 meta 0 s0))
-             ((m1 !i64-vec) (uc/uuid-shared-put-i64 m0 1 s1))
-             ((m2 !i64-vec) (uc/uuid-shared-put-i64 m1 2 s2))
-             ((m3 !i64-vec) (uc/uuid-shared-put-i64 m2 3 s3))
-             ((m4 !i64-vec) (uc/uuid-shared-put-i64 m3 4 s4))
-             ((m5 !i64-vec) (uc/uuid-shared-put-i64 m4 5 s5))
-             ((m6 !i64-vec) (uc/uuid-shared-put-i64 m5 6 s6))
-             ((m7 !i64-vec) (uc/uuid-shared-put-i64 m6 7 s7))
-             ((m8 !i64-vec) (uc/uuid-shared-put-i64 m7 8 s8))
-             ((m9 !i64-vec) (uc/uuid-shared-put-i64 m8 9 s9))
-             ((m10 !i64-vec) (uc/uuid-shared-put-i64 m9 10 s10)))
+  (def- list-write
+    ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)
+      (s10 i64) (s11 i64)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 12) (uc/uuid-shared-clear-loop meta 0 12) (let* (((m0 !i64-vec)
+            (uc/uuid-shared-put-i64 meta 0 s0)) ((m1 !i64-vec) (uc/uuid-shared-put-i64 m0 1 s1))
+          ((m2 !i64-vec) (uc/uuid-shared-put-i64 m1 2 s2)) ((m3 !i64-vec) (uc/uuid-shared-put-i64 m2 3 s3))
+          ((m4 !i64-vec) (uc/uuid-shared-put-i64 m3 4 s4)) ((m5 !i64-vec) (uc/uuid-shared-put-i64 m4 5 s5))
+          ((m6 !i64-vec) (uc/uuid-shared-put-i64 m5 6 s6)) ((m7 !i64-vec) (uc/uuid-shared-put-i64 m6 7 s7))
+          ((m8 !i64-vec) (uc/uuid-shared-put-i64 m7 8 s8)) ((m9 !i64-vec) (uc/uuid-shared-put-i64 m8 9 s9))
+          ((m10 !i64-vec) (uc/uuid-shared-put-i64 m9 10 s10)))
         (uc/uuid-shared-put-i64 m10 11 s11))))
   ;; Record list error rc at off, keeping the rewritten count as -1.
   (def- list-fail ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec
     (list-write meta rc off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
   ;; Fresh 12-slot list metadata buffer, all -1.
-  (def uuid-list-meta-new () -> !i64-vec
-    (i64-vec-make 12 -1))
+  (def uuid-list-meta-new () -> !i64-vec (i64-vec-make 12 -1))
   ;; Result code in a list meta, guarding the raw slot with unboxed u64.
   (def uuid-list-meta-rc ((meta &i64-vec)) -> i64
-    (if (fx< (i64-vec-len meta) 12)
-      -1
-      (let ((raw (i64-vec-ref meta 0)))
-        (if (not (u64<= (u64+ (u64 raw) 1152921504606846976) 2305843009213693937))
-          -1
-          (let ((v (cast (u64->i64 (u64 raw)))))
-            (if (and (fx<= v 0) (fx>= v -14)) v -1))))))
-  ;; Item count from a successful list meta, else -1. Every list payload slot
-  ;; is validated in domain before the slot 2 read, so a forged meta refuses
-  ;; even when the count slot alone is in range.
+    (if (fx< (i64-vec-len meta) 12) -1 (let ((raw (i64-vec-ref meta 0)))
+        (if (not (u64<= (u64+ (u64 raw) 1152921504606846976) 2305843009213693937)) -1
+          (let ((v (cast (u64->i64 (u64 raw))))) (if (and (fx<= v 0) (fx>= v -14)) v -1))))))
+  ;; Item count from a successful list meta, else -1. Every list payload slot is validated in domain before the slot 2
+  ;; read, so a forged meta refuses even when the count slot alone is in range.
   (def uuid-list-count-of-meta ((meta &i64-vec)) -> i64
-    (if (or (not (fx= (uuid-list-meta-rc meta) 0)) (not (list-payload-ok? meta))) -1
-      (cast (u64->i64 (u64 (i64-vec-ref meta 2))))))
+    (if (or (not (fx= (uuid-list-meta-rc meta) 0)) (not (list-payload-ok? meta))) -1 (cast
+        (u64->i64 (u64 (i64-vec-ref meta 2))))))
   ;; Fault of one list item span; 0 when valid, else off * 16 + code.
   (def- item-fault ((src &u8-vec) (s i64) (e i64) (flags i64)) -> i64
     (let* ((fmt (uc/uuid-shared-form-of src s e flags)) (r (uc/uuid-shared-scan-text src s e flags fmt)))
-      (if (fx> r 0) r
-        (let* ((p (fx+ s (uc/uuid-shared-form-lead fmt))) (h (uc/uuid-shared-form-hyphens fmt))
-               (a (uc/uuid-shared-text-a src p)) (b (uc/uuid-shared-text-b src p h)) (c (uc/uuid-shared-text-c src p h)) (d (uc/uuid-shared-text-d src p h))
-               (sc (uc/uuid-shared-strict-code a b c d flags)))
-          (if (fx= sc 0) 0
-            (uc/uuid-shared-fault (if (fx= sc -10) (fx+ p (fx+ 12 (fx* h 2))) (fx+ p (fx+ 16 (fx* h 3)))) (fx- 0 sc)))))))
-  ;; Single-pass tail loop validating the delimited list starting at pos.
-  ;; Duplicate detection walks back at most 16 items from the current item.
-  (def- list-loop ((src &u8-vec) (pos i64) (end i64) (flags i64) (max-items i64) (meta !i64-vec)
-                  (start i64) (count i64) (first-s i64) (last-s i64) (rem i64)) -> !i64-vec
-    (requires (fx>= rem 0))
-    (decreases rem)
+      (if (fx> r 0) r (let* ((p (fx+ s (uc/uuid-shared-form-lead fmt))) (h (uc/uuid-shared-form-hyphens fmt))
+            (a (uc/uuid-shared-text-a src p)) (b (uc/uuid-shared-text-b src p h)) (c (uc/uuid-shared-text-c src p h))
+            (d (uc/uuid-shared-text-d src p h)) (sc (uc/uuid-shared-strict-code a b c d flags)))
+          (if (fx= sc 0) 0 (uc/uuid-shared-fault (if (fx= sc -10) (fx+ p (fx+ 12 (fx* h 2)))
+                (fx+ p (fx+ 16 (fx* h 3)))) (fx- 0 sc)))))))
+  ;; Single-pass tail loop validating the delimited list starting at pos. Duplicate detection walks back at most 16
+  ;; items from the current item.
+  (def- list-loop
+    ((src &u8-vec) (pos i64) (end i64) (flags i64) (max-items i64) (meta !i64-vec) (start i64) (count i64)
+      (first-s i64) (last-s i64) (rem i64)) -> !i64-vec (requires (fx>= rem 0)) (decreases rem)
     (let ((s (skip-delims src pos end (if (fx< pos end) (fx- end pos) 0))))
-      (cond
-        ((fx>= s end)
-         (if (fx= count 0) (list-fail meta -2 end)
-           (list-write meta 0 end count first-s last-s flags -1 -1 -1
-                       (if (fx< count 16) count 16) (fx- end start) 0)))
-        ((fx<= rem 0) (list-fail meta -1 -1))
-        (t
-         (let ((e (item-end src s end (if (fx< s end) (fx- end s) 0))))
-           (cond
-             ((fx>= count max-items) (list-fail meta -14 s))
-             (t
-              (let ((f (item-fault src s e (fxand flags 31))))
-                (cond
-                  ((fx> f 0) (list-fail meta (fx- 0 (fxmod f 16)) (fx/ f 16)))
-                  ((and (uc/uuid-shared-flag? flags 32) (dup-back-loop src start s s e flags (if (fx< count 16) count 16)))
-                   (list-fail meta -13 s))
-                  (t
-                   (list-loop src (fx+ e 1) end flags max-items meta start
-                              (fx+ count 1) (if (fx= count 0) s first-s) s (fx- rem 1))))))))))))
-  ;; Single-pass tail loop validating the delimited list starting at pos and
-  ;; returning only the result code (0 or -1..-14); zero-alloc core for the
-  ;; rc helpers, mirroring list-loop without meta writes so the rc helpers
-  ;; never allocate a list meta buffer.
-  (def- list-loop-rc ((src &u8-vec) (pos i64) (end i64) (flags i64) (max-items i64)
-                      (start i64) (count i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
+      (cond ((fx>= s end) (if (fx= count 0) (list-fail meta -2 end) (list-write meta 0 end count first-s last-s flags
+              -1 -1 -1 (if (fx< count 16) count 16) (fx- end start) 0))) ((fx<= rem 0) (list-fail meta -1 -1))
+        (t (let ((e (item-end src s end (if (fx< s end) (fx- end s) 0))))
+            (cond ((fx>= count max-items) (list-fail meta -14 s)) (t (let ((f (item-fault src s e (fxand flags 31))))
+                  (cond ((fx> f 0) (list-fail meta (fx- 0 (fxmod f 16)) (fx/ f 16))) ((and
+                        (uc/uuid-shared-flag? flags 32) (dup-back-loop src start s s e flags
+                          (if (fx< count 16) count 16))) (list-fail meta -13 s)) (t (list-loop src (fx+ e 1) end flags
+                        max-items meta start (fx+ count 1) (if (fx= count 0) s first-s) s (fx- rem 1))))))))))))
+  ;; Single-pass tail loop validating the delimited list starting at pos and returning only the result code (0 or
+  ;; -1..-14); zero-alloc core for the rc helpers, mirroring list-loop without meta writes so the rc helpers never
+  ;; allocate a list meta buffer.
+  (def- list-loop-rc
+    ((src &u8-vec) (pos i64) (end i64) (flags i64) (max-items i64) (start i64) (count i64) (rem i64)) -> i64
+    (requires (fx>= rem 0)) (decreases rem)
     (let ((s (skip-delims src pos end (if (fx< pos end) (fx- end pos) 0))))
-      (cond
-        ((fx>= s end) (if (fx= count 0) -2 0))
-        ((fx<= rem 0) -1)
-        (t
-         (let ((e (item-end src s end (if (fx< s end) (fx- end s) 0))))
-           (cond
-             ((fx>= count max-items) -14)
-             (t
-              (let ((f (item-fault src s e (fxand flags 31))))
-                (cond
-                  ((fx> f 0) (fx- 0 (fxmod f 16)))
-                  ((and (uc/uuid-shared-flag? flags 32) (dup-back-loop src start s s e flags (if (fx< count 16) count 16))) -13)
-                  (t
-                   (list-loop-rc src (fx+ e 1) end flags max-items start (fx+ count 1) (fx- rem 1))))))))))))
-  ;; Validate buf[start..end) as a comma or whitespace separated UUID list.
-  ;; max-len is checked before scanning (-2 at start + max-len). Duplicate
-  ;; detection walks back at most 16 items, so cost stays linear and -into
-  ;; stays zero-alloc with no extra buffer.
-  (def uuid-list-validate-into ((src &u8-vec) (start i64) (end i64) (max-len i64) (max-items i64)
-                                (flags i64) (meta !i64-vec)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len meta) 12) (uc/uuid-shared-clear-loop meta 0 12))
-      ((or (not (uc/uuid-shared-check-bounds (u8-vec-len src) start end)) (fx< max-len 0) (fx< max-items 0)
-           (not (list-flags-ok? flags))) (list-fail meta -1 -1))
-      ((fx> (fx- end start) max-len) (list-fail meta -2 (fx+ start max-len)))
-      (t (list-loop src start end flags max-items meta start 0 -1 -1 (fx+ (fx- end start) 4)))))
-  ;; Result code only for the list walker: 0 or -1..-14. Zero-alloc: the
-  ;; rc core walks the list directly with no meta buffer, so this helper
-  ;; (and uuid-list-valid?) allocate nothing.
+      (cond ((fx>= s end) (if (fx= count 0) -2 0)) ((fx<= rem 0) -1) (t (let ((e (item-end src s end
+                  (if (fx< s end) (fx- end s) 0))))
+            (cond ((fx>= count max-items) -14) (t (let ((f (item-fault src s e (fxand flags 31))))
+                  (cond ((fx> f 0) (fx- 0 (fxmod f 16))) ((and (uc/uuid-shared-flag? flags 32)
+                        (dup-back-loop src start s s e flags (if (fx< count 16) count 16))) -13)
+                    (t (list-loop-rc src (fx+ e 1) end flags max-items start (fx+ count 1) (fx- rem 1))))))))))))
+  ;; Validate buf[start..end) as a comma or whitespace separated UUID list. max-len is checked before scanning (-2 at
+  ;; start + max-len). Duplicate detection walks back at most 16 items, so cost stays linear and -into stays
+  ;; zero-alloc with no extra buffer.
+  (def uuid-list-validate-into
+    ((src &u8-vec) (start i64) (end i64) (max-len i64) (max-items i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len meta) 12) (uc/uuid-shared-clear-loop meta 0 12)) ((or (not
+            (uc/uuid-shared-check-bounds (u8-vec-len src) start end)) (fx< max-len 0) (fx< max-items 0)
+          (not (list-flags-ok? flags))) (list-fail meta -1 -1)) ((fx> (fx- end start) max-len)
+        (list-fail meta -2 (fx+ start max-len))) (t (list-loop src start end flags max-items meta start 0 -1 -1
+          (fx+ (fx- end start) 4)))))
+  ;; Result code only for the list walker: 0 or -1..-14. Zero-alloc: the rc core walks the list directly with no meta
+  ;; buffer, so this helper (and uuid-list-valid?) allocate nothing.
   (def uuid-list-validate ((src &u8-vec) (start i64) (end i64) (max-len i64) (max-items i64) (flags i64)) -> i64
-    (cond
-      ((or (not (uc/uuid-shared-check-bounds (u8-vec-len src) start end)) (fx< max-len 0) (fx< max-items 0)
-           (not (list-flags-ok? flags))) -1)
-      ((fx> (fx- end start) max-len) -2)
-      (t (list-loop-rc src start end flags max-items start 0 (fx+ (fx- end start) 4)))))
+    (cond ((or (not (uc/uuid-shared-check-bounds (u8-vec-len src) start end)) (fx< max-len 0) (fx< max-items 0)
+          (not (list-flags-ok? flags))) -1) ((fx> (fx- end start) max-len) -2) (t (list-loop-rc src start end flags
+          max-items start 0 (fx+ (fx- end start) 4)))))
   ;; True iff the list walker accepts the span with zero items refused.
   (def uuid-list-valid? ((src &u8-vec) (start i64) (end i64) (max-len i64) (max-items i64) (flags i64)) -> bool
-    (fx= (uuid-list-validate src start end max-len max-items flags) 0)))
+    (fx= (uuid-list-validate src start end max-len max-items flags) 0))
+)
