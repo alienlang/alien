@@ -27,17 +27,14 @@ int64_t adm_sp_s_retire(const uint8_t *a_base, int64_t a_len, uint8_t *ops_base,
 int64_t adm_sp_s_name_dir_plan(int64_t mode, int64_t step, int64_t k);
 int64_t adm_sp_s_pinned_fd(const uint8_t *nm_base, int64_t nm_len, int64_t m0, int64_t m1, int64_t lfd, int64_t lseq);
 int64_t adm_sp_s_rows_copy(uint8_t *d_base, int64_t d_len, const uint8_t *s_base, int64_t s_len, int64_t n, int64_t w);
-int64_t adm_sp_s_scan(const uint8_t *nm_base, int64_t nm_len, int64_t kind, int64_t lazy);
 int64_t adm_sp_s_name_class(const uint8_t *nm_base, int64_t nm_len);
-int64_t adm_sp_s_list(uint8_t *r_base, int64_t r_len, int64_t cnt, int64_t w, const uint8_t *nm_base, int64_t nm_len);
 int64_t adm_sp_s_delete(const uint8_t *nm_base, int64_t nm_len, int64_t active, int64_t pois, int64_t wr, int64_t prep);
 int64_t adm_sp_s_errno_status(int64_t site, int64_t err, const uint8_t *errs_base, int64_t errs_len);
 int64_t adm_sp_s_comp_next(uint8_t *comp_base, int64_t comp_len, const uint8_t *rel_base, int64_t rel_len, int64_t pos);
 int64_t adm_sp_s_boot_ok(const uint8_t *b_base, int64_t b_len);
-int64_t adm_sp_s_intent_active(const uint8_t *nm_base, int64_t nm_len, const uint8_t *b_base, int64_t b_len);
 int64_t adm_sp_s_intent_name(uint8_t *out_base, int64_t out_len, const uint8_t *b_base, int64_t b_len);
 int64_t adm_sp_s_boot_take(uint8_t *out_base, int64_t out_len, const uint8_t *raw_base, int64_t raw_len);
-int64_t adm_sp_s_fault(uint32_t *countdown, const uint8_t *name, const uint8_t *pattern, int64_t err);
+int64_t adm_sp_s_fault(uint8_t *s_base, int64_t s_len, int64_t op, const uint8_t *name, uint32_t *out);
 int64_t adm_sp_s_handle_state(uint8_t *h_base, int64_t h_len, int64_t op);
 int64_t adm_sp_s_ed_verdict(uint8_t *cls_base, int64_t cls_len, int64_t lk, int64_t lsz, int64_t scan, int64_t unr);
 int64_t adm_sp_s_man_plan(const uint8_t *rows_base, int64_t rows_len);
@@ -45,7 +42,6 @@ int64_t adm_sp_s_log_step(uint8_t *logs_base, int64_t logs_len, int64_t idx, int
 int64_t adm_sp_s_log_plan(int64_t seq, int64_t pin, int64_t app, int64_t lsn, int64_t n, int64_t pois, int64_t wr);
 int64_t adm_sp_s_pick(int64_t prev, int64_t i, int64_t n, int64_t state, int64_t fd, int64_t known);
 int64_t adm_sp_s_ascend(uint8_t *ids_base, int64_t ids_len, int64_t stage, int64_t d, int64_t dev, int64_t ino);
-int64_t adm_sp_s_read_stat(int64_t marker, int64_t reg, int64_t sz, int64_t max, int64_t cap);
 int64_t adm_sp_s_vec_stat(int64_t op, int64_t kind, int64_t sz, int64_t arg);
 int64_t adm_sp_s_reg_stat(int64_t site, int64_t kind, int64_t links, int64_t sz, uint64_t *out);
 int64_t adm_sp_s_record(uint8_t *ed_base, int64_t ed_len, int64_t k, int64_t rs, int64_t n, int64_t ok);
@@ -57,7 +53,13 @@ int64_t adm_sp_s_identity_matches(const uint8_t *ed_base, int64_t ed_len, int64_
 int64_t adm_sp_s_open_pins(const uint8_t *h_base, int64_t h_len, uint8_t *w_base, int64_t w_len, int64_t saw);
 int64_t adm_sp_s_log_route(int64_t app, int64_t plan);
 int64_t adm_sp_s_marker_rec(uint8_t *rec_base, int64_t rec_len, int64_t destroy, int64_t mode, int64_t cls, int64_t budget, const uint8_t *id_base, int64_t id_len, const uint8_t *name_base, int64_t name_len);
-int64_t adm_sp_s_boot_len(const uint8_t *boot_base, int64_t boot_len, int64_t mode, int64_t known);
+int64_t adm_sp_s_eff_boot(const uint8_t *s_base, int64_t s_len, uint64_t *out);
+int64_t adm_sp_s_fd_count(const uint8_t *h_base, int64_t h_len);
+int64_t adm_sp_s_cstr_class(const uint8_t *s);
+int64_t adm_sp_s_visit_intent(const uint8_t *nm_base, int64_t nm_len, uint8_t *tab_base, int64_t tab_len, uint8_t *boot_base, int64_t boot_len);
+int64_t adm_sp_s_visit_use(const uint8_t *nm_base, int64_t nm_len, uint8_t *ed_base, int64_t ed_len, uint8_t *st_base, int64_t st_len);
+int64_t adm_sp_s_visit_list(const uint8_t *nm_base, int64_t nm_len, uint8_t *rows_base, int64_t rows_len, uint8_t *st_base, int64_t st_len);
+int64_t adm_sp_s_visit_scan(const uint8_t *nm_base, int64_t nm_len, uint8_t *eng_base, int64_t eng_len, uint8_t *st_base, int64_t st_len);
 
 /* Core leaves with no production C caller; drivers bind them with extern-c. */
 int64_t adm_s_copy_cstr(uint8_t *dst_base, int64_t dst_len, int64_t off, int64_t max_ch, const uint8_t *src_base, int64_t src_len);

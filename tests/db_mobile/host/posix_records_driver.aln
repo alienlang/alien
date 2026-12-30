@@ -19,7 +19,6 @@
 (extern-c fsync-real "fsync" ((fd i32)) -> i32)
 (extern-c process-id "getpid" () -> i32)
 
-(extern-c read-stat "adm_sp_s_read_stat" ((unknown i64) (regular i64) (size i64) (max i64) (cap i64)) -> i64)
 (extern-c man-stat "adm_sp_s_man_stat"
   ((row c-ptr) (n i64) (regular i64) (dev u64) (ino u64) (secs u64) (nsecs i64)) -> i64)
 (extern-c record-decoder "adm_sp_s_record_decoder" ((kind i64) (rs i64) (n u64) (slot i64)) -> i64)
@@ -102,6 +101,14 @@
   (callback-guard (lambda () -> i64 (observed-fstat fd st))))
 (export-c "records_fstat" records-fstat ((fd i32) (st c-ptr)) -> i32 :on-error -2)
 
+;; Independent model of the retired stat policy. A marker read (no size) reports only overflow. Sizes compare unsigned.
+(def- read-plan ((marker bool) (reg i64) (size int) (max int) (cap int)) -> i64
+  (let ((n (if (< size 0) (+ size 18446744073709551616) size)))
+    (cond ((fx= reg 0) -6)
+          (marker (if (> n cap) 1 0))
+          ((or (< size 0) (> n max)) -6)
+          (t (if (> n cap) -11 0)))))
+
 ;; The retired stat branch writes the size except on corruption, then implements the returned read action.
 (def- retired-stat ((fd i64) (buf int) (cap int) (max int) (size int) (got int) (tmp int)) -> i64 !ffi
   (if (not (fx= (observed-fstat fd tmp) 0))
@@ -109,7 +116,7 @@
     (let* ((st-size (ffi-read-i64 tmp 48))
            (mode (ffi-read-i32 tmp (at (abi-off "struct stat" "st_mode") (tf/i64-of (tf/word 6)))))
            (reg (if (fx= (fxand mode 61440) (abi-const "S_IFREG")) 1 0))
-           (plan (read-stat (if (= size 0) 1 0) reg st-size max cap)))
+           (plan (read-plan (= size 0) reg st-size max cap)))
       (if (and (not (= size 0)) (not (fx= plan -6))) (ffi-write-i64 size 0 st-size))
       (cond ((fx< plan 0) plan)
             ((not (= size 0))

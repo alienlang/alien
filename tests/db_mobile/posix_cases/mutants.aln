@@ -143,7 +143,7 @@
   (def- leaf-catalog () -> (list (vec any))
     (append (w-mutants) (plf/scan-mutants) (pm/pick-mutants) (pm/path-mutants) (plf/z-leaf-mutants) (plf/q-leaf-mutants)
             (pm/h-leaf-mutants) (pm/n-leaf-mutants) (pm/f-leaf-mutants) (pm/io-leaf-mutants) (pst/vec-stat-mutants)
-            (pst/reg-mutants) (ps/state-mutants)))
+            (pst/reg-mutants) (ps/state-mutants) (pm/visit-mutants)))
   (def- adapter-catalog () -> (list (vec any))
     (append (plf/z-c-mutants) (plf/scan-c-mutants) (pm/pick-c-mutants) (pm/path-c-mutants) (plf/q-c-mutants)
             (pm/h-c-mutants) (pm/n-c-mutants) (pm/f-c-mutants) (pst/vec-stat-c-mutants) (pst/reg-c-mutants)))

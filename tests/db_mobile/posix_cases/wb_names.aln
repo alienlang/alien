@@ -10,7 +10,7 @@
   (import posix_fixtures.leaf_rows :as rows)
   (export run-names run-files run-marker open-manifest! new-pref)
 
-  (extern-c names-name-class "name_class" ((nm c-ptr)) -> i64)
+  (extern-c names-name-class "adm_sp_s_cstr_class" ((nm c-ptr)) -> i64)
   (extern-c names-edition-dir? "adm_edition_dir_valid" ((nm c-str)) -> bool)
   (extern-c names-engine-file? "adm_engine_file_name_valid" ((nm c-str)) -> bool)
   (extern-c names-later-file? "adm_post_create_engine_file" ((nm c-str)) -> bool)
@@ -30,7 +30,7 @@
   (def- retired-class ((nm (? str))) -> i64 !ffi
     (cond ((null nm) 0) ((names-edition-dir? nm) 1) ((not (names-engine-file? nm)) 0) ((names-later-file? nm) 3) (t 2)))
 
-  ;; name_class agrees with them, and both with the generated case #(name length class), on every case from i on.
+  ;; The class leaf agrees with them, and both with the generated case #(name length class), on every case from i on.
   (def- check-classes ((cases (list (vec any))) (i i64)) -> i64 (!io !ffi)
     (if (null cases) 0
       (let* ((nm (at (car cases) 0)) (want (retired-class nm))

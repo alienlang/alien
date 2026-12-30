@@ -84,7 +84,7 @@
     (if (equal tag "unit")
       (cat "[PASS] posix_leaf_s unit+parity+NULL/bounds/overflow (" (if freestanding "220149" "220164") " checks)")
       (cat "[PASS] posix_leaf_s w12f+w12l+w12s+w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e+w16k+w16r+w16x ("
-           (if freestanding "2831389 checks, 0 guards" "2831521 checks, 48 guards")
+           (if freestanding "2843518 checks, 0 guards" "2843650 checks, 58 guards")
            " vs Alien-generated expectations + pre-W12F/W12L oracles + GC store.aln)")))
 
   ;; The first stdout line starting with "[MISMATCH]" exactly as printed (untrimmed), or "" when there is none.

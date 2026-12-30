@@ -376,7 +376,7 @@
   (def- q-wb-pref () -> str
     (cat "static int q_pref_one(int dfd, uint32_t sm, int *f) {\n"
          "  AdmStoreHandle h;\n"
-         "  handle_init(&h, NULL);\n"
+         "  (void)adm_sp_s_handle_state(RW_BYTES(h), 1);\n  h.store = NULL;\n"
          "  EdManPref p = { .fd = { -1, -1 }, .idx_sfd = -1, .m = { { 2 }, { 2 } } };\n"
          "  ed_prefetch_manifest_and_seg(dfd, sm, true, \"\", &h, &p);\n"
          "  f[0] = p.fd[0];\n"
@@ -515,7 +515,7 @@
                "w13c overlap boot_take case 0 got -1 want 1")))
 
   ;; Mutant prefix that puts a full 4,736-byte AdmStoreHandle back on an S4 create or S9 destroy frame.
-  (def- q-big () -> str "    AdmStoreHandle big;\n    handle_init(&big, store);\n")
+  (def- q-big () -> str "    AdmStoreHandle big;\n    (void)adm_sp_s_handle_state(RW_BYTES(big), 1);\n")
 
   ;; The S9 destroy name-dir scope open (mode 2), unique in adm_store_posix.c.
   (def- q-dscope () -> str "    AdmStatus st = store_open_locked_name_dir(&nd, raw_name, 2")
@@ -535,9 +535,9 @@
           (vec "a missing component maps through the write policy" "(next_fd == -2) ?" "(next_fd < 0) ?" "431")
           (vec "a missing component is never created" "(mkdirat(cur_fd, comp, 0700) == 0 || errno == EEXIST)"
                "(errno == EEXIST)" "432")
-          (vec "the listing cache stays valid" "    h->cached_eng_valid = false;\n    ListRowsCtx" "    ListRowsCtx"
+          (vec "the listing cache stays valid" "    h->cached_eng_valid = false;\n    int64_t c[4]" "    int64_t c[4]"
                "441")
-          (vec "a cached listing reports no rows" "(cr > 0) ? (int32_t)cr : 0," "0," "441")
+          (vec "a cached listing reports no rows" "(cr > 0) ? cr : 0," "0," "441")
           (vec "a short destination keeps the cache copy" "(cr >= 0) ? 0 : walk_dir_entries"
                "(cr >= -3) ? 0 : walk_dir_entries" "442")
           (vec "manifest.1 prefetched from manifest.0" "k ? \"manifest.1\" : \"manifest.0\";\n    int fd = want_rw"

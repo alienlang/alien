@@ -12,6 +12,8 @@
 ;;; (Wave 14S) engine-file deletion and log descriptor routing, and (Wave 14W) S7 edition selection and fd adoption.
 ;;; Waves 15D, 16E, 16K and 16R cover bounded reads, vector ancestry, directory scans/listing and file admission.
 ;;; Wave 16X publishes marker and manifest read outcomes and selects cacheable slots.
+;;; Whole adapter functions live here too: the fault hook check, the effective boot id, the C string name class, the
+;;; open descriptor count, the fresh handle, and the four directory visitors (adm_sp_s_visit_*).
 ;;; Syscalls stay in adm_store_posix.c. All C11 prototypes are verbatim --emit-header lines in adm_leaf_s.h.
 ;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
 
@@ -242,7 +244,7 @@
 ;; The C classifier holds one scan's listing, premmap, pinned manifest fds and cached slot buffers.
 ;; Its seen mask follows the order .destroying, .created, .stable, .write-failed, vec_staging,
 ;; manifest.0, manifest.1, log-1.adml. With no scan, all eight bits request on-disk probes.
-(def adm_sp_s_scan ((nm (slice u8)) (kind i64) (lazy i64)) -> i64
+(def- adm_sp_s_scan ((nm (slice u8)) (kind i64) (lazy i64)) -> i64
   (if (!= kind 0) (return 0))
   (let ((k i64 (call-leaf adm_sp_s_entry nm lazy)))
     (if (u<= k 1) (return -1))
@@ -258,7 +260,7 @@
 
 ;; Directory listing policy: editions (20), engine files (64), or all names for deletion (256).
 ;; Never classify arbitrary delete entries. The shared push skips dot names and checks row bounds.
-(def adm_sp_s_list ((r (slice u8 mut)) (cnt i64) (w i64) (nm (slice u8))) -> i64
+(def- adm_sp_s_list ((r (slice u8 mut)) (cnt i64) (w i64) (nm (slice u8))) -> i64
   (if (!= w 256)
     (let ((k i64 (call-leaf adm_sp_s_name_class nm)))
       (if (and (!= w 20) (!= w 64)) (return -2))
@@ -400,7 +402,7 @@
 ;; active for the current boot b, i.e. b is NULL (boot unknown), b or the suffix is not a valid boot id (a bare prefix,
 ;; "unknown" in any case, over 128 bytes, a bad byte), or the suffix equals b; 0 for a NULL or non-marker nm and for a
 ;; valid suffix naming a different valid boot. O(len nm + len b).
-(def adm_sp_s_intent_active ((nm (slice u8)) (b (slice u8))) -> i64
+(def- adm_sp_s_intent_active ((nm (slice u8)) (b (slice u8))) -> i64
   (let ((n i64 (len nm)))
     (if (or (slice-null? nm) (< n 15)) (return 0))
     (if (or (!= (load-u64 nm 0) 3275364211029338414) (!= (load-u64 nm 7) 3270850745676686893)) (return 0))
@@ -471,15 +473,27 @@
       (set! i (+ i 1)))
     (return 0)))
 
-;; Return zero on a miss or countdown, and the configured error (or EIO) when the rule fires.
-(def adm_sp_s_fault ((countdown (ptr u32 mut)) (name (ptr u8)) (pattern (ptr u8)) (err i64)) -> i64
-  (if (or (ptr-null? countdown) (= (call-leaf adm_sp_s_fault_match name pattern) 0)) (return 0))
-  (let ((count i64 (ptr-load-u32 countdown 0)))
-    (if (and (!= count 0) (<= count 2147483647))
-      (progn (ptr-put-u32! countdown 0 (- count 1)) (return 0))))
-  (return (if (= err 0) 5 err)))
+;; View a word that a C caller stored in a record as a borrowed C string; the match checks it for NULL.
+(def- adm_sp_s_cstr ((addr i64)) -> (values (ptr u8) i64) (return (values addr 0)))
 
-;; Reset the cache at open (1) or close (0), publish the creation barrier (2/3),
+;; Fault hook check of one POSIX operation. The 240-byte AdmFaultHooks block ends the store s, so its place needs no
+;; platform mutex size. A NULL store, another armed op, a selector miss or a running countdown returns 0. A rule that
+;; fires returns its errno (EIO when unset), also through out, and disarms itself when it is one-shot.
+(def adm_sp_s_fault ((s (slice u8 mut)) (op i64) (name (ptr u8)) (out (ptr u32 mut))) -> i64
+  (if (or (slice-null? s) (< (len s) 240)) (return 0))
+  (let ((f (slice u8 mut) (slice-sub s (- (len s) 240) 240)))
+    (if (!= (load-u32 f 160) op) (return 0))
+    (let-mv ((pattern (ptr u8)) (_p i64)) (call-leaf adm_sp_s_cstr (load-u64 f 168))
+      (if (= (call-leaf adm_sp_s_fault_match name pattern) 0) (return 0)))
+    (let ((count i64 (load-u32 f 180)) (err i64 (sar (shl (load-u32 f 176) 32) 32)))
+      (if (and (!= count 0) (<= count 2147483647))
+        (progn (put-u32! f 180 (- count 1)) (return 0)))
+      (set! err (if (= err 0) 5 err))
+      (if (!= (at f 184) 0) (put-u32! f 160 0))
+      (if (not (ptr-null? out)) (ptr-put-u32! out 0 (bit-and err 4294967295)))
+      (return err))))
+
+;; Zero a handle and set each fd to -1 at open (1), reset the cache at close (0), publish the creation barrier (2/3),
 ;; release the name scope (4), or clear the manifest products (5). Close returns the detached log fd.
 (def adm_sp_s_handle_state ((h (slice u8 mut)) (op i64)) -> i64
   (if (or (slice-null? h) (< (len h) 4736) (u> op 5)) (return -1))
@@ -506,6 +520,7 @@
       (return -9)))
   (if (= op 1)
     (progn
+      (slice-memset! h 0 0 4736)
       (put-u64! h 420 -1)
       (put-u64! h 428 -1)
       (put-u64! h 436 -1)
@@ -644,7 +659,7 @@
 
 ;; Stat fallback for a bounded read. Markers report cap + 1 on overflow, even for a negative stat size.
 ;; Small engine reads publish a valid size on capacity failure but not for a corrupt or oversized file.
-(def adm_sp_s_read_stat ((marker i64) (reg i64) (sz i64) (max i64) (cap i64)) -> i64
+(def- adm_sp_s_read_stat ((marker i64) (reg i64) (sz i64) (max i64) (cap i64)) -> i64
   (if (= reg 0) (return -6))
   (if (!= marker 0) (return (if (u> sz cap) 1 0)))
   (if (or (< sz 0) (u> sz max)) (return -6))
@@ -756,7 +771,6 @@
     (put-u64! w 24 (shl saw 8))
     (return (if (and (!= wr 0) (!= (bit-and saw 16) 0)) 1 0))))
 
-
 ;; Choose admission and sync operations together. A borrowed pin must never be closed by a flush.
 ;; bits 0..3 are admission, bits 4..7 are sync, bits 8..9 are the successful ledger commit operation.
 (def adm_sp_s_log_route ((app i64) (plan i64)) -> i64
@@ -784,13 +798,97 @@
         (set! i (+ i 1))))
     (return 0)))
 
-;; Measure the borrowed boot ID. Reject unknown boots and invalid or unterminated overrides.
-(def adm_sp_s_boot_len ((boot (slice u8)) (mode i64) (known i64)) -> i64
-  (if (or (slice-null? boot) (< (len boot) 0) (= mode 2) (and (!= mode 1) (= known 0))) (return -1))
-  (let ((n i64 0))
-    (while (and (< n (len boot)) (!= (at boot n) 0))
-      (set! n (+ n 1)))
-    (if (= mode 1)
-      (let ((id (slice u8) (slice-sub boot 0 n)))
-        (if (= (call-leaf adm_sp_s_boot_ok id) 0) (return -1))))
+;; Borrow the effective boot id of store s: the override in mode 1, unknown in mode 2, else the cached boot. Return its
+;; length and its address in out, or -1 and NULL when it is unknown (an invalid or unterminated override also reads as
+;; unknown). The 240 bytes of fault hooks end the store, as for adm_sp_s_fault.
+(def adm_sp_s_eff_boot ((s (slice u8)) (out (ptr u64 mut))) -> i64
+  (if (ptr-null? out) (return -1))
+  (ptr-put-u64! out 0 0)
+  (if (or (slice-null? s) (< (len s) 2418)) (return -1))
+  (let* ((f i64 (- (len s) 240)) (mode i64 (load-u32 s (+ f 16))) (p i64 (if (= mode 1) (+ f 20) 2049)) (n i64 0))
+    (if (or (= mode 2) (and (!= mode 1) (= (at s 2048) 0))) (return -1))
+    (while (and (< n 129) (!= (at s (+ p n)) 0)) (set! n (+ n 1)))
+    (let ((id (slice u8) (slice-sub s p n)))
+      (if (and (= mode 1) (= (call-leaf adm_sp_s_boot_ok id) 0)) (return -1)))
+    (ptr-put-u64! out 0 (+ (slice-addr s) p))
     (return n)))
+
+;; Count the open descriptors of a handle: its six pinned ones and the used cache slots. A NULL handle has none.
+(def adm_sp_s_fd_count ((h (slice u8))) -> i64
+  (if (or (slice-null? h) (< (len h) 4736)) (return 0))
+  (let ((c i64 0) (i i64 0) (p i64 480))
+    (while (< i 6)
+      (if (<= (load-u32 h (+ 420 (* 4 i))) 2147483647) (set! c (+ c 1)))
+      (set! i (+ i 1)))
+    (while (< p 1888)
+      (if (and (!= (at h p) 0) (<= (load-u32 h (+ p 4)) 2147483647)) (set! c (+ c 1)))
+      (set! p (+ p 88)))
+    (return c)))
+
+;; Name class of a NUL-terminated name, or 0 for NULL. A name over 32 bytes has no class, so 33 bytes are enough.
+(def adm_sp_s_cstr_class ((s (ptr u8))) -> i64
+  (if (ptr-null? s) (return 0))
+  (let ((n i64 0))
+    (while (and (< n 33) (!= (ptr-load-u8 s n) 0)) (set! n (+ n 1)))
+    (let ((nm (slice u8) (slice-from-addr (ptr-addr s) n)))
+      (return (call-leaf adm_sp_s_name_class nm)))))
+
+;; Directory visitors share one C callback type: an entry name, a table and a state slice. They return 0 to continue, 1 to
+;; stop, or a negative failure. This one stops a quarantine walk (-1) at a marker active for the effective boot.
+(def adm_sp_s_visit_intent ((nm (slice u8)) (tab (slice u8 mut)) (boot (slice u8 mut))) -> i64
+  (return (- 0 (call-leaf adm_sp_s_intent_active nm boot))))
+
+;; Stop at the first engine file that creation did not write, and record it as evidence of use in the AdmEdClass row.
+;; Return -2 for a NULL name or a NULL or short row, which stays untouched, so the walk reads as unreadable.
+(def adm_sp_s_visit_use ((nm (slice u8)) (ed (slice u8 mut)) (st (slice u8 mut))) -> i64
+  (if (or (slice-null? nm) (slice-null? ed) (< (len ed) 944)) (return -2))
+  (if (!= (call-leaf adm_sp_s_name_class nm) 3) (return 0))
+  (put! ed 856 1)
+  (return 1))
+
+;; Append one entry to a listing table. The state words are the row count, the row stride that selects the name policy, and
+;; the address and length of a name to omit (address 0: none). Return -2 for bad arguments, -3 full, -4 name too long.
+(def adm_sp_s_visit_list ((nm (slice u8)) (rows (slice u8 mut)) (st (slice u8 mut))) -> i64
+  (if (or (slice-null? nm) (slice-null? st) (< (len st) 32)) (return -2))
+  (if (!= (load-u64 st 16) 0)
+    (let ((keep (slice u8) (slice-from-addr (load-u64 st 16) (load-u64 st 24))))
+      (if (= (call-leaf adm_sp_s_prefix_eq nm (len nm) keep) 1) (return 0))))
+  (let ((r i64 (call-leaf adm_sp_s_list rows (load-u64 st 0) (load-u64 st 8) nm)))
+    (if (< r 0) (return r))
+    (put-u64! st 0 r)
+    (return 0)))
+
+;; Fixed edition names in seen-mask order: 1 .destroying, 2 .created, 3 .stable, 4 .write-failed, 5 vec_staging,
+;; 6 manifest.0, 7 manifest.1, 8 log-1.adml, and 0 for anything else.
+(def- adm_sp_s_fixed ((nm (slice u8))) -> i64
+  (let ((n i64 (len nm)))
+    (if (= n 7) (return (if (and (= (load-u32 nm 0) 1635021614) (= (load-u32 nm 3) 1701601889)) 3 0)))
+    (if (< n 8) (return 0))
+    (let ((a i64 (load-u64 nm 0)) (z i64 (load-u64 nm (- n 8))))
+      (cond
+        ((= n 8) (return (if (= a 7234316338103214894) 2 0)))
+        ((= n 11)
+         (if (and (= a 8750338445481960494) (= z 7453010403626480755)) (return 1))
+         (return (if (and (= a 7449363297517921654) (= z 7453010326082319199)) 5 0)))
+        ((= n 13) (return (if (and (= a 7362652516480349998) (= z 7234307576302021989)) 4 0)))
+        ((= n 10)
+         (if (and (= a 7233113265283755884) (= (at nm 8) 109)) (return (if (= (at nm 9) 108) 8 0)))
+         (return (if (and (= a 8391162021251277165) (= (at nm 8) 46) (= (bit-and (at nm 9) 254) 48)) (- (at nm 9) 42) 0)))
+        (t (return 0))))))
+
+;; One S7 scan entry. eng is the 32 x 64-byte engine listing. The state words are the seen mask, the row count, a full
+;; flag, the best row sequence and the lazy flag, then the 64-byte name of the best row. Markers set only their bit.
+(def adm_sp_s_visit_scan ((nm (slice u8)) (eng (slice u8 mut)) (st (slice u8 mut))) -> i64
+  (if (or (slice-null? nm) (slice-null? eng) (slice-null? st) (!= (len eng) 2048) (< (len st) 104)) (return -2))
+  (let* ((k i64 (call-leaf adm_sp_s_fixed nm)) (row i64 (call-leaf adm_sp_s_scan nm k (load-u64 st 32))))
+    (if (< row 0) (return 0))
+    (if (!= k 0) (put-u64! st 0 (bit-or (load-u64 st 0) (shl 1 (- k 1)))))
+    (if (and (>= k 1) (<= k 5)) (return 0))
+    (if (= (load-u64 st 16) 0)
+      (let ((r i64 (call-leaf adm_sp_s_row_push eng (load-u64 st 8) 64 nm)))
+        (if (< r 0) (put-u64! st 16 1) (put-u64! st 8 r))))
+    (if (u> row (load-u64 st 24))
+      (let ((best (slice u8 mut) (slice-sub st 40 64)))
+        (put-u64! st 24 row)
+        (call-leaf adm_sp_s_row_push best 0 64 nm)))
+    (return 0)))

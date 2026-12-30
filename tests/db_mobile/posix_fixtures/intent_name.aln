@@ -100,7 +100,7 @@
          "  closedir(d);\n"
          "  return n;\n}\n"
          "static void z_handle(AdmStoreHandle *h, AdmStore *st, int efd, uint8_t dm) {\n"
-         "  handle_init(h, st);\n"
+         "  (void)adm_sp_s_handle_state(RW_BYTES(*h), 1);\n  h->store = st;\n"
          "  h->writable = true;\n"
          "  h->dur_mode = dm;\n"
          "  h->ed_fd = dup(efd);\n}\n"
@@ -112,11 +112,11 @@
          "  const uint8_t *b = NULL;\n"
          "  char out[8];\n"
          "  z_boot(st, 1, \"bootZ\");\n"
-         "  if (eff_boot(st, &b) != 5 || b == NULL || memcmp(b, \"bootZ\", 5) != 0) return 301;\n"
+         "  if (adm_sp_s_eff_boot(RO_BYTES(*st), (uint64_t *)&b) != 5 || b == NULL || memcmp(b, \"bootZ\", 5) != 0) return 301;\n"
          "  if (!adm_store_boot_id(st, out, 3u) || out[0] != 0) return 302; /* known, too long for 3 bytes */\n"
          "  if (!adm_store_boot_id(st, out, 6u) || strcmp(out, \"bootZ\") != 0) return 303;\n"
          "  z_boot(st, 1, \"bad/boot\");\n"
-         "  if (eff_boot(st, &b) != -1 || b != NULL) return 304;\n"
+         "  if (adm_sp_s_eff_boot(RO_BYTES(*st), (uint64_t *)&b) != -1 || b != NULL) return 304;\n"
          "  /* mode 2 over a seeded valid cached boot: a mode-2-reads-known bug fails on every host, with or\n"
          "   * without a kernel boot id; the real cached boot is restored before any other check */\n"
          "  bool known0 = st->boot_known;\n"
@@ -125,7 +125,7 @@
          "  st->boot_known = true;\n"
          "  snprintf(st->boot_id, sizeof(st->boot_id), \"%s\", \"bootK\");\n"
          "  z_boot(st, 2, \"bootZ\");\n"
-         "  int rc = (eff_boot(st, &b) != -1 || b != NULL) ? 305 : 0;\n"
+         "  int rc = (adm_sp_s_eff_boot(RO_BYTES(*st), (uint64_t *)&b) != -1 || b != NULL) ? 305 : 0;\n"
          "  if (rc == 0 && (adm_store_boot_id(st, out, sizeof(out)) || out[0] != 0)) rc = 313;\n"
          "  st->boot_known = known0;\n"
          "  memcpy(st->boot_id, id0, sizeof(id0));\n"
@@ -167,7 +167,7 @@
          "  z_handle(&h, st, efd, ADM_DUR_MODE_NONE);\n"
          "  h.writable = wr;\n"
          "  ZPin r = { ADM_ERR_IO, false, false, false, false, 0u, 0u };\n"
-         "  int64_t w[7] = { wr ? IO_PIN : IO_UNPIN, -1, 0, (int64_t)saw << 8 };\n"
+         "  int64_t w[7] = { wr ? 12 : 11, -1, 0, (int64_t)saw << 8 };\n"
          "  if (h.ed_fd >= 0) r.s = run_io(&h, \"\", w, NULL, 0, 1);\n"
          "  r.m0 = h.m0_fd >= 0;\n"
          "  r.m1 = h.m1_fd >= 0;\n"
@@ -228,7 +228,7 @@
          "  if (efd < 0 || mk(o) != 0) return 330;\n"
          "  int rc = (mkdirat(efd, \"vec_staging\", 0700) == 0 && mkdirat(efd, \"sub\", 0700) == 0) ? 0 : 330;\n"
          "  AdmStoreHandle h;\n"
-         "  handle_init(&h, st);\n"
+         "  (void)adm_sp_s_handle_state(RW_BYTES(h), 1);\n  h.store = st;\n"
          "  h.ed_fd = efd;\n"
          "  int fds0 = z_nfds();\n"
          "  if (rc == 0) rc = z_vec_pass(&h, e, o); /* identity probed by fstat(ed_fd) */\n"
@@ -390,8 +390,8 @@
          "      unlinkat(fd, \"dir\", AT_REMOVEDIR)) return 841;\n"
          "  if (adm_store_vec_export_commit(fd, \"pass\", &b, 1) != ADM_OK) return 842;\n"
          "  uint8_t row[256];\n"
-         "  ListRowsCtx c = {row, NULL, sizeof(row), 0, sizeof(row)};\n"
-         "  if (walk_dir_entries(fd, true, list_rows_visit, &c) || c.cnt != 1 || z_nfds() != nf) return 843;\n"
+         "  int64_t c[4] = {0, sizeof(row)};\n"
+         "  if (walk_dir_entries(fd, true, adm_sp_s_visit_list, RW_BYTES(row), c, sizeof(c)) || c[0] != 1 || z_nfds() != nf) return 843;\n"
          "  int out = open_ro_nf(fd, \"pass\");\n"
          "  if (out < 0 || read(out, &got, 1) != 1 || got != b) return 844;\n"
          "  close(out);\n"
@@ -408,11 +408,12 @@
          "    if (z_put(fd, entries[i], 1)) return 831;\n"
          "  AdmStoreHandle h = {0};\n"
          "  for (int lazy = 0; lazy < 2; lazy++) {\n"
-         "    char best[64] = {0};\n"
-         "    EdScanVisitCtx c = { &h, best, lazy != 0, {0} };\n"
-         "    if (walk_dir_entries(fd, true, ed_scan_visit, &c) || c.st[0] != 66) return 832;\n"
-         "    if (c.st[1] != 5 || c.st[2]) return 833;\n"
-         "    if (c.st[3] != 12 * lazy || strcmp(best, lazy ? \"seg-12-0.adms\" : \"\")) return 834 + lazy;\n"
+         "    int64_t c[13] = { [4] = lazy };\n"
+         "    const char *best = (const char *)&c[5];\n"
+         "    if (walk_dir_entries(fd, true, adm_sp_s_visit_scan, RW_BYTES(h.cached_eng_files), c, sizeof(c)) || c[0] != 66)\n"
+         "      return 832;\n"
+         "    if (c[1] != 5 || c[2]) return 833;\n"
+         "    if (c[3] != 12 * lazy || strcmp(best, lazy ? \"seg-12-0.adms\" : \"\")) return 834 + lazy;\n"
          "  }\n"
          "  char files[5][64];\n"
          "  size_t count = 0;\n"
@@ -451,13 +452,7 @@
 
   ;; Exercise scan wiring and transient close ownership in the slim real-directory driver.
   (def scan-c-mutants () -> (list (vec any))
-    (list (vec "skip lazy nomination" "c->st[4], c->lazy" "c->st[4], false" "835")
-          (vec "force eager nomination" "c->st[4], c->lazy" "c->st[4], true" "834")
-          (vec "drop best name" "memcpy(c->best_row_seg, nm, n + 1);" "(void)nm;" "835")
-          (vec "list skipped names" "if (c->st[5] < 0) return 0;" "" "833")
-          (vec "discard fixed kind" "nm, n, c->st[4], c->lazy" "nm, n, 0, c->lazy" "592")
-          (vec "wrong scan length" "adm_sp_s_scan(nm, n," "adm_sp_s_scan(nm, n - 1," "833")
-          (vec "listing bypasses policy" "adm_sp_s_list(c->rows" "adm_sp_s_row_push(c->rows" "836")
+    (list (vec "wrong entry length" "dbuf + ge[0], ge[1], tab" "dbuf + ge[0], ge[1] - 1, tab" "382")
           (vec "transient not closed" "if (fd >= 0) close(fd);\n    return result;" "return result;" "327")
           (vec "lost transient result" "    return result;" "    return 0;" "322")
           (vec "ignore write failure" "== 0 && fsync(tfd)" "<= 0 && fsync(tfd)" "840")
@@ -468,7 +463,7 @@
           (vec "invert sync result" "fsync(tfd) == 0" "fsync(tfd) != 0" "841")
           (vec "report commit failure" "fsync(parent_fd) < 0 ? errno_status(19, errno) : ADM_OK;"
                "fsync(parent_fd) < 0 ? errno_status(19, errno) : ADM_ERR_IO;" "842")
-          (vec "wrong getdents length" "dbuf + ge[0], ge[1], ctx" "dbuf + ge[0], 0, ctx" "382")))
+          (vec "wrong getdents length" "dbuf + ge[0], ge[1], tab" "dbuf + ge[0], 0, tab" "382")))
 
   ;; All W12Z whitebox C (needs the whitebox prelude helpers) and its wb_w12z runner.
   (def z-wb () -> str
@@ -509,9 +504,7 @@
   ;; Wave 12Z C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
   ;; exact first failure line the slim whitebox driver must print for it).
   (def z-c-mutants () -> (list (vec any))
-    (list (vec "unknown boot keeps its pointer" "*out = n < 0 ? NULL : (const uint8_t *)src;"
-               "*out = (const uint8_t *)src;" "304")
-          (vec "known boot named as unknown" "RW_BYTES(fname), b, bl) > 0)"
+    (list (vec "known boot named as unknown" "RW_BYTES(fname), b, bl) > 0)"
                "RW_BYTES(fname), NULL, bl) > 0)" "306")
           (vec ".write-failed records an unknown boot"
                "rec.boot_known = adm_store_boot_id(store, rec.boot_id, sizeof(rec.boot_id));" "rec.boot_known = false;"

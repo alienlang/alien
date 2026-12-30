@@ -12,7 +12,9 @@
           ancestry-step row-push seq-name destroy-actions retire name-dir-plan pinned-fd rows-copy scan name-class
           list-rows delete-plan errno-status comp-next boot-ok intent-active intent-name boot-take fault
           handle-state ed-verdict man-plan log-step log-plan pick ascend read-stat vec-stat reg-stat record
-          io-seed identity-matches open-pins log-route marker-rec boot-len
+          io-seed identity-matches open-pins log-route marker-rec
+          fault-hooks eff-boot fd-count cstr-class visit-intent visit-use visit-list visit-scan
+          legacy-scan-step
           legacy-classify legacy-log-eq legacy-next-comp legacy-boot-op legacy-fast-slot legacy-handle-guard
           legacy-classify-state legacy-op-guard legacy-log-update legacy-policy)
 
@@ -38,17 +40,14 @@
   (extern-c x-ndp "adm_sp_s_name_dir_plan" ((a i64) (b i64) (c i64)) -> i64)
   (extern-c x-pin "adm_sp_s_pinned_fd" ((a c-ptr) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
   (extern-c x-rows "adm_sp_s_rows_copy" ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64) (f i64)) -> i64)
-  (extern-c x-scan "adm_sp_s_scan" ((a c-ptr) (b i64) (c i64) (d i64)) -> i64)
   (extern-c x-cls "adm_sp_s_name_class" ((a c-ptr) (b i64)) -> i64)
-  (extern-c x-list "adm_sp_s_list" ((a c-ptr) (b i64) (c i64) (d i64) (e c-ptr) (f i64)) -> i64)
   (extern-c x-delete "adm_sp_s_delete" ((a c-ptr) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
   (extern-c x-errno "adm_sp_s_errno_status" ((a i64) (b i64) (c c-ptr) (d i64)) -> i64)
   (extern-c x-comp "adm_sp_s_comp_next" ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64)) -> i64)
   (extern-c x-boot-ok "adm_sp_s_boot_ok" ((a c-ptr) (b i64)) -> i64)
-  (extern-c x-active "adm_sp_s_intent_active" ((a c-ptr) (b i64) (c c-ptr) (d i64)) -> i64)
   (extern-c x-iname "adm_sp_s_intent_name" ((a c-ptr) (b i64) (c c-ptr) (d i64)) -> i64)
   (extern-c x-take "adm_sp_s_boot_take" ((a c-ptr) (b i64) (c c-ptr) (d i64)) -> i64)
-  (extern-c x-fault "adm_sp_s_fault" ((a c-ptr) (b c-ptr) (c c-ptr) (d i64)) -> i64)
+  (extern-c x-fault "adm_sp_s_fault" ((a c-ptr) (b i64) (c i64) (d c-ptr) (e c-ptr)) -> i64)
   (extern-c x-hstate "adm_sp_s_handle_state" ((a c-ptr) (b i64) (c i64)) -> i64)
   (extern-c x-verdict "adm_sp_s_ed_verdict" ((a c-ptr) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
   (extern-c x-man "adm_sp_s_man_plan" ((a c-ptr) (b i64)) -> i64)
@@ -56,7 +55,7 @@
   (extern-c x-log-plan "adm_sp_s_log_plan" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)
   (extern-c x-pick "adm_sp_s_pick" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
   (extern-c x-ascend "adm_sp_s_ascend" ((a c-ptr) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
-  (extern-c x-read-stat "adm_sp_s_read_stat" ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64)
+  (extern-c x-read-bound "adm_sp_s_read_bound" ((a i64) (b i64) (c i64) (d i64) (e c-ptr) (f c-ptr) (g i64)) -> i64)
   (extern-c x-vec-stat "adm_sp_s_vec_stat" ((a i64) (b i64) (c i64) (d i64)) -> i64)
   (extern-c x-reg-stat "adm_sp_s_reg_stat" ((a i64) (b i64) (c i64) (d i64) (e c-ptr)) -> i64)
   (extern-c x-record "adm_sp_s_record" ((a c-ptr) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
@@ -65,8 +64,15 @@
   (extern-c x-open-pins "adm_sp_s_open_pins" ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64)) -> i64)
   (extern-c x-log-route "adm_sp_s_log_route" ((a i64) (b i64)) -> i64)
   (extern-c x-marker-rec "adm_sp_s_marker_rec" ((a c-ptr) (b i64) (c i64) (d i64) (e i64) (f i64) (g c-ptr) (h i64) (i c-ptr) (j i64)) -> i64)
-  (extern-c x-boot-len "adm_sp_s_boot_len" ((a c-ptr) (b i64) (c i64) (d i64)) -> i64)
+  (extern-c x-eff-boot "adm_sp_s_eff_boot" ((a c-ptr) (b i64) (c c-ptr)) -> i64)
+  (extern-c x-fd-count "adm_sp_s_fd_count" ((a c-ptr) (b i64)) -> i64)
+  (extern-c x-cstr-class "adm_sp_s_cstr_class" ((a c-ptr)) -> i64)
+  (extern-c x-visit-intent "adm_sp_s_visit_intent" ((a c-ptr) (b i64) (c c-ptr) (d i64) (e c-ptr) (f i64)) -> i64)
+  (extern-c x-visit-use "adm_sp_s_visit_use" ((a c-ptr) (b i64) (c c-ptr) (d i64) (e c-ptr) (f i64)) -> i64)
+  (extern-c x-visit-list "adm_sp_s_visit_list" ((a c-ptr) (b i64) (c c-ptr) (d i64) (e c-ptr) (f i64)) -> i64)
+  (extern-c x-visit-scan "adm_sp_s_visit_scan" ((a c-ptr) (b i64) (c c-ptr) (d i64) (e c-ptr) (f i64)) -> i64)
   (extern-c o-classify "adm_s_ed_scan_classify_name" ((a c-ptr) (b i64)) -> i64)
+  (extern-c o-scan-step "adm_s_ed_scan_step" ((a c-ptr) (b i64) (c c-ptr) (d i64) (e c-ptr)) -> i64)
   (extern-c o-log-eq "adm_s_log_name_eq" ((a c-ptr) (b i64) (c i64)) -> i64)
   (extern-c o-next-comp "adm_s_path_next_comp" ((a c-ptr) (b i64) (c i64) (d c-ptr)) -> i64)
   (extern-c o-boot-op "adm_s_boot_id_op" ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64) (f i64)) -> i64)
@@ -89,17 +95,14 @@
   (def name-dir-plan ((a int) (b int) (c int)) -> i64 !ffi (x-ndp a b c))
   (def pinned-fd ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-pin a b c d e f))
   (def rows-copy ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-rows a b c d e f))
-  (def scan ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-scan a b c d))
   (def name-class ((a int) (b int)) -> i64 !ffi (x-cls a b))
-  (def list-rows ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-list a b c d e f))
   (def delete-plan ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-delete a b c d e f))
   (def errno-status ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-errno a b c d))
   (def comp-next ((a int) (b int) (c int) (d int) (e int)) -> i64 !ffi (x-comp a b c d e))
   (def boot-ok ((a int) (b int)) -> i64 !ffi (x-boot-ok a b))
-  (def intent-active ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-active a b c d))
   (def intent-name ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-iname a b c d))
   (def boot-take ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-take a b c d))
-  (def fault ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-fault a b c d))
+  (def fault-hooks ((a int) (b int) (c int) (d int) (e int)) -> i64 !ffi (x-fault a b c d e))
   (def handle-state ((a int) (b int) (c int)) -> i64 !ffi (x-hstate a b c))
   (def ed-verdict ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-verdict a b c d e f))
   (def man-plan ((a int) (b int)) -> i64 !ffi (x-man a b))
@@ -107,7 +110,6 @@
   (def log-plan ((a int) (b int) (c int) (d int) (e int) (f int) (g int)) -> i64 !ffi (x-log-plan a b c d e f g))
   (def pick ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-pick a b c d e f))
   (def ascend ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-ascend a b c d e f))
-  (def read-stat ((a int) (b int) (c int) (d int) (e int)) -> i64 !ffi (x-read-stat a b c d e))
   (def vec-stat ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-vec-stat a b c d))
   (def reg-stat ((a int) (b int) (c int) (d int) (e int)) -> i64 !ffi (x-reg-stat a b c d e))
   (def record ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-record a b c d e f))
@@ -116,10 +118,58 @@
   (def open-pins ((a int) (b int) (c int) (d int) (e int)) -> i64 !ffi (x-open-pins a b c d e))
   (def log-route ((a int) (b int)) -> i64 !ffi (x-log-route a b))
   (def marker-rec ((a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int) (i int) (j int)) -> i64 !ffi (x-marker-rec a b c d e f g h i j))
-  (def boot-len ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-boot-len a b c d))
+  (def eff-boot ((a int) (b int) (c int)) -> i64 !ffi (x-eff-boot a b c))
+  (def fd-count ((a int) (b int)) -> i64 !ffi (x-fd-count a b))
+  (def cstr-class ((a int)) -> i64 !ffi (x-cstr-class a))
+  (def visit-intent ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-visit-intent a b c d e f))
+  (def visit-use ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-visit-use a b c d e f))
+  (def visit-list ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-visit-list a b c d e f))
+  (def visit-scan ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-visit-scan a b c d e f))
+
+  ;; The private planners under these leaves, reached through the public leaf that calls each one. Every result maps
+  ;; back without loss, so the older case tables and their mutants keep their exact expectations.
+
+  ;; Marker activity: the visitor stops with -1 where the planner says 1.
+  (def intent-active ((nm int) (n int) (b int) (bl int)) -> i64 !ffi (fx- 0 (x-visit-intent nm n 0 0 b bl)))
+
+  ;; Listing admission of row cnt with stride w: the new count, or the failure, which must leave the state alone.
+  (def list-rows ((r int) (rl int) (cnt int) (w int) (nm int) (n int)) -> i64 (!io !ffi)
+    (let* ((st (words (vec cnt w 0 0))) (rc (x-visit-list nm n r rl st 32)) (got (if (fx= rc 0) (small (word st 0)) rc)))
+      (if (and (not (fx= rc 0)) (not (= (word st 0) cnt))) (bad "visit_list state" rc (word st 0) cnt) 0)
+      (free st)
+      got))
+
+  ;; Scan nomination on an empty listing: -1 when nothing was seen or listed, else the best row sequence.
+  (def scan ((nm int) (n int) (lazy int)) -> int (!io !ffi)
+    (let* ((eng (buf 2048)) (st (words (vec 0 0 0 0 lazy 0 0 0 0 0 0 0 0))) (rc (x-visit-scan nm n eng 2048 st 104))
+           (got (cond ((not (fx= rc 0)) rc) ((and (= (word st 0) 0) (= (word st 1) 0)) -1) (t (word st 3)))))
+      (free-all (list eng st))
+      got))
+
+  ;; Bounded-read status: a marker read (no size) plans 2 for a fit, and any other read plans 1 for a nonempty fit.
+  (def read-stat ((marker int) (reg int) (sz int) (max int) (cap int)) -> i64 (!io !ffi)
+    (let* ((size (words (vec 0))) (rc (x-read-bound reg sz max cap (if (= marker 0) size 0) 0 0)))
+      (free size)
+      (cond ((fx< rc 0) rc) ((= marker 0) 0) ((fx= rc 2) 0) (t 1))))
+
+  ;; Fault selection over a zeroed 240-byte hook block with op 1 armed. The countdown word goes in and comes back.
+  (def fault ((count int) (nm int) (pattern int) (err int)) -> i64 (!io !ffi)
+    (if (= count 0)
+      (x-fault 0 240 1 nm 0)
+      (let ((f (buf 240)))
+        (fill f 0 240)
+        (ffi-write-i32 f 160 1)
+        (ffi-write-u64 f 168 pattern)
+        (ffi-write-i32 f 176 (small err))
+        (ffi-write-i32 f 180 (ffi-read-i32 count 0))
+        (let ((got (x-fault f 240 1 nm 0)))
+          (ffi-write-i32 count 0 (ffi-read-i32 f 180))
+          (free f)
+          got))))
 
   ;; The retired oracle leaves the bridge still compares against, linked from the core and store leaf objects.
   (def legacy-classify ((a int) (b int)) -> i64 !ffi (o-classify a b))
+  (def legacy-scan-step ((a int) (b int) (c int) (d int) (e int)) -> i64 !ffi (o-scan-step a b c d e))
   (def legacy-log-eq ((a int) (b int) (c int)) -> i64 !ffi (o-log-eq a b c))
   (def legacy-next-comp ((a int) (b int) (c int) (d int)) -> i64 !ffi (o-next-comp a b c d))
   (def legacy-boot-op ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (o-boot-op a b c d e f))
