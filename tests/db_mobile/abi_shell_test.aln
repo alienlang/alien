@@ -8,7 +8,8 @@
 ;;;     host queue in tests/db_mobile/abi_shell_hosts/abi_serve_host.aln, and verifies adm_serve_loop live across open,
 ;;;     exec, pending-reply exec, short-read, read, exact i61/u32 boundaries (2^60, -2^60 - 1, 1 << 32, INT64_MAX,
 ;;;     INT64_MIN), op 23 mlen=292/293 on full, close, and clean shutdown (prints [SKIP] when cc or node is unavailable).
-;;; (3) Runs paired accept/refuse checks of the shared handle table natively and as wasm32-wasi.
+;;; (3) Runs paired accept/refuse checks of the shared handle table and FFI shells natively and as wasm32-wasi.
+;;; (4) Links the JNI leaf with a small driver that runs the same slot scenario on exact and longer tables.
 
 (import devtools.mod_path :as mp)
 (import sh :as sh)
@@ -323,7 +324,7 @@
 ;; Driver over the handle table both shells share. Each line shows an accepted, then a refused case.
 (def- slot-driver-src () -> str
   (cat
-    "(import db_mobile.ffi_slot :as sl)\n(import db_mobile.proto :as pr)\n"
+    "(import db_mobile.ffi_slot :as sl)\n(import db_mobile.proto :as pr)\n(import db_mobile.ffi_lib :as fl)\n(import result :as res)\n"
     ;; Try n opens and report how many took a slot, then the last result code.
     "(def- fill ((tb (sl/FfiSlotTable i64)) (n i64) (ok i64) (last i64)) -> (list i64)\n"
     "  (if (fx= n 0) (list ok last)\n"
@@ -345,7 +346,87 @@
     ;; Read with a valid capacity. The open idle handle supplies the control.
     "(def- read-code ((tb (sl/FfiSlotTable i64)) (h i64)) -> i64\n"
     "  (car (sl/ffi-table-check-read tb h 64)))\n"
-    "(def xa-cli-main () -> i64 !io\n"
+    ";; A response of exactly n bytes, built by doubling so the 4 MiB cases stay fast.\n"
+    "(def- big ((n i64)) -> str\n"
+    "  (cond ((fx<= n 0) \"\") ((fx= n 1) \"r\")\n"
+    "        (t (let ((h (big (fx/ n 2)))) (cat h h (if (fx= (fxand n 1) 0) \"\" \"r\"))))))\n"
+    ";; The smallest ADMR envelope, and callbacks that reach corners a real engine reply rarely reaches.\n"
+    "(def- resp21 () -> str \"rrrrrrrrrrrrrrrrrrrrr\")\n"
+    "(def- step-fake ((p i64) (raw str)) -> (pair i64 (pair str bool))\n"
+    "  (cons p (cons (resp21) (fx= p 1))))\n"
+    "(def- no-sel ((p i64) (slot i64) (pre str)) -> (? (pair i64 (pair str bool))) nil)\n"
+    "(def- get-body ((p i64) (tid i64) (pk i64)) -> (res/Result str i64)\n"
+    "  (res/Ok (if (fx= tid 0) \"\" \"x\")))\n"
+    "(def- prep-fake ((p i64) (tid i64) (pk i64)) -> (values (? i64) i64 i64 i64)\n"
+    "  (values nil tid 0 0))\n"
+    "(def- emit-corrupt ((p i64) (tid i64) (pk i64) (st i64) (o0 i64) (o1 i64)) -> (res/Result str i64)\n"
+    "  (res/Err -14))\n"
+    "(def- fallback-fake ((p i64) (tid i64) (pk i64)) -> (pair (? i64) (res/Result str i64))\n"
+    "  (cons nil (res/Ok \"F\")))\n"
+    "(def- stage-fake ((p i64) (raw str)) -> (values (? i64) i64 i64 (? i64))\n"
+    "  (values p 0 21 7))\n"
+    "(def- emit-write ((w i64)) -> str \"WWWWWWWWWWWWWWWWWWWWW\")\n"
+    "(def- step-slow ((p i64) (raw str)) -> (pair i64 (pair str bool))\n"
+    "  (cons p (cons \"SSSSSSSSSSSSSSSSSSSSS\" nil)))\n"
+    "\n"
+    ";; Wasm budget, signed word, poison latch and response-size boundaries, each beside its control.\n"
+    "(def- slot-cases () -> str\n"
+    "  (let* ((o (sl/ffi-table-open (sl/ffi-table-empty 2) 10))\n"
+    "         (pois (car (sl/ffi-table-commit-exec (car o) 1 11 (resp21) t)))\n"
+    "         (twice (sl/ffi-table-consume-read (sl/ffi-table-consume-read pois 1) 1))\n"
+    "         (clean (car (sl/ffi-table-commit-exec (car o) 1 11 (resp21) nil)))\n"
+    "         (clean2 (sl/ffi-table-consume-read (sl/ffi-table-consume-read clean 1) 1))\n"
+    "         (max (sl/ffi-table-commit-exec (car o) 1 11 (big 4194304) nil))\n"
+    "         (over (sl/ffi-table-commit-exec (car o) 1 11 (big 4194305) nil)))\n"
+    "    (bind (neg ok-neg) (sl/ffi-read-i61 (bytes-u64 -4294967296) 0)\n"
+    "      (bind (pos ok-pos) (sl/ffi-read-i61 (bytes-u64 4294967296) 0)\n"
+    "        (show (list (sl/ffi-check-exec-len 12582848 t) (sl/ffi-check-exec-len 12582849 t)\n"
+    "                    (if ok-neg neg 999) (if ok-pos pos 999)\n"
+    "                    (car (sl/ffi-table-get-for-exec twice 1))\n"
+    "                    (car (sl/ffi-table-get-for-exec clean2 1))\n"
+    "                    (cdr max) (car (sl/ffi-table-check-read (car max) 1 4194304))\n"
+    "                    (cdr over) (car (sl/ffi-table-get-for-exec (car over) 1)))\n"
+    "              \"ffi-slot\")))))\n"
+    "\n"
+    ";; Wasm capacity, direct-read, null/short output and fast-write boundaries with fake step callbacks.\n"
+    "(def- lib-cases () -> str !ffi\n"
+    "  (let* ((q (ffi-alloc-buf 64)) (r (ffi-alloc-buf 64))\n"
+    "         (w1 (fl/wasm-adm-open 10)) (w2 (fl/wasm-adm-open 20))\n"
+    "         (w3 (fl/wasm-adm-open 30)) (w4 (fl/wasm-adm-open 40))\n"
+    "         (w5 (fl/wasm-adm-open 50)) (wc (fl/wasm-adm-close w4))\n"
+    "         (w6 (fl/wasm-adm-open 60))\n"
+    "         (h (fl/r1-adm-open 0))\n"
+    "         (empty (fl/r1-adm-get-pk h 0 2 r 0 get-body))\n"
+    "         (nullx (fl/r1-adm-get-pk h 1 2 0 1 get-body))\n"
+    "         (cor1 (fl/r1-adm-get-pk-arena h 1 2 r 64 prep-fake emit-corrupt fallback-fake))\n"
+    "         (cor0 (fl/r1-adm-get-pk-arena h 0 2 r 64 prep-fake emit-corrupt fallback-fake))\n"
+    "         (fb (ffi-read-u8 r 0))\n"
+    "         (null-exact (fl/r1-adm-exec-into-open h q 21 0 21 step-fake no-sel))\n"
+    "         (read-back (fl/r1-adm-read h r 21))\n"
+    "         (hp (fl/r1-adm-open 1))\n"
+    "         (short (fl/r1-adm-exec-into-open hp q 21 r 20 step-fake no-sel))\n"
+    "         (drain (fl/r1-adm-read hp r 21))\n"
+    "         (again (fl/r1-adm-exec-into-open hp q 21 r 64 step-fake no-sel))\n"
+    "         (hd (fl/r1-adm-open 0)) (pois (ffi-handle-poison hd))\n"
+    "         (direct-pois (fl/r1-adm-get-pk hd 1 2 r 64 get-body))\n"
+    "         (closed (fl/r1-adm-close hd))\n"
+    "         (direct-gone (fl/r1-adm-get-pk hd 1 2 r 64 get-body)))\n"
+    "    (ffi-zeroize! q 64) (ffi-write-u8 q 12 16)\n"
+    "    (let* ((slow (fl/r1-adm-exec-into-fast h q 35 r 64 step-slow no-sel stage-fake emit-write))\n"
+    "           (slow-b (ffi-read-u8 r 0))\n"
+    "           (fast (fl/r1-adm-exec-into-fast h q 36 r 64 step-slow no-sel stage-fake emit-write))\n"
+    "           (fast-b (ffi-read-u8 r 0))\n"
+    "           (xs (list w1 w2 w3 w4 w5 wc w6 empty nullx cor1 cor0 fb null-exact read-back\n"
+    "                     short drain again pois direct-pois closed direct-gone slow slow-b fast fast-b)))\n"
+    "      (fl/r1-adm-close h) (fl/r1-adm-close hp)\n"
+    "      (ffi-free-buf q 64) (ffi-free-buf r 64)\n"
+    "      (show xs \"ffi-lib\"))))\n"
+    "\n"
+    ";; Exact boundary lines; main returns nonzero unless both lines match.\n"
+    "(def- ffi-want () -> (list str)\n"
+    "  (list \"ffi-slot 12582848 -2 -4294967296 4294967296 -7 0 4194304 4194304 -7 -7\"\n"
+    "        \"ffi-lib 1 2 3 4 -9 0 5 0 -2 -14 1 70 -2 21 -85 21 -7 1 -7 0 -1 21 83 21 87\"))\n"
+    "(def xa-cli-main () -> i64 (!io !ffi)\n"
     "  (let* ((lo (pr/ADMP-MIN-BYTES)) (top (pr/ADMQ-MAX-BYTES))\n"
     "         (o1 (sl/ffi-table-open (sl/ffi-table-empty 3) 100))\n"
     "         (o2 (sl/ffi-table-open (car o1) 200)) (c1 (sl/ffi-table-close (car o2) 1))\n"
@@ -365,13 +446,17 @@
     "    (print (cat \"read-handle \" (str (read-code tb 2)) \" \" (str (read-code tb -1)) \" \"\n"
     "                (str (read-code tb 0)) \" \" (str (read-code tb 9)) \" \"\n"
     "                (str (read-code tb 99)) \" \" (str (read-code tb 1))))\n"
-    "    0))\n"))
+    "    (let ((xs (list (slot-cases) (lib-cases))))\n"
+    "      (print (car xs)) (print (car (cdr xs)))\n"
+    "      (if (equal xs (ffi-want)) 0 1))))\n"))
 
 ;; Expected output for the request boundaries, stale handle, capacity, and response reads.
 (def- slot-lines () -> (list str)
   (list "smallest-request 21 -2" "largest-request 16777216 -2"
         "stale-handle 0 3 300 200 -1" "handle-capacity 4 -9"
-        "read-handle -5 -1 -1 -1 -1 -1"))
+        "read-handle -5 -1 -1 -1 -1 -1"
+        "ffi-slot 12582848 -2 -4294967296 4294967296 -7 0 4194304 4194304 -7 -7"
+        "ffi-lib 1 2 3 4 -9 0 5 0 -2 -14 1 70 -2 21 -85 21 -7 1 -7 0 -1 21 83 21 87"))
 
 ;; Compare the driver's lines with the expected ones and report the first that differs.
 (def- check-lines ((tier str) (got (list str)) (want (list str))) -> i64 !io
@@ -426,6 +511,70 @@
       (t (run-slot-tier root wd "wasm32-wasi" (list "--target" "wasm32-wasi" "-O2" "--out-obj")
                         (list node "--no-warnings" mjs))))))
 
+;; Driver over the compiled JNI leaf. It runs one slot scenario on an exact table and on a longer slice,
+;; because the entry guard admits any length from the table size up and the helpers must do the same.
+(def- jni-driver-src () -> str
+  (cat
+    "(extern-c slot-op \"adm_jni_s_slot_op\" ((st c-ptr) (n i64) (op i64) (a0 i64) (a1 i64) (io c-ptr)) -> i64)\n"
+    "(def- show ((xs (list i64)) (acc str)) -> str\n"
+    "  (if (null xs) acc (show (cdr xs) (cat acc \" \" (str (car xs))))))\n"
+    "(def- words ((io int) (a i64) (b i64) (c i64) (d i64)) -> i64 !ffi\n"
+    "  (ffi-write-i64 io 0 a) (ffi-write-i64 io 8 b) (ffi-write-i64 io 16 c) (ffi-write-i64 io 24 d) 0)\n"
+    ";; Install, pin, publish, record a loss and poll it on a table of n bytes.\n"
+    "(def- scenario ((n i64)) -> (list i64) !ffi\n"
+    "  (let* ((t (ffi-alloc-buf 4504)) (io (ffi-alloc-buf 32)))\n"
+    "    (ffi-zeroize! t 4504) (words io -9 -9 -9 -9)\n"
+    "    (let* ((install (slot-op t n 0 32768 0 io)) (sh (ffi-read-i64-fx io 0))\n"
+    "           (pin (slot-op t n 5 sh 0 io)))\n"
+    "      (words io 32769 0 0 0)\n"
+    "      (let* ((db (slot-op t n 3 sh 1 io)) (own (ffi-read-i64-fx io 8)))\n"
+    "        (words io 20 25 0 0)\n"
+    "        (let ((rec (slot-op t n 2 db 0 io)))\n"
+    "          (words io 5 5 5 5)\n"
+    "          (let* ((poll (slot-op t n 10 db 1 io))\n"
+    "                 (xs (list install sh pin db own rec poll (ffi-read-i64-fx io 0)\n"
+    "                           (ffi-read-i64-fx io 8) (ffi-read-i64-fx io 16))))\n"
+    "            (ffi-free-buf t 4504) (ffi-free-buf io 32) xs))))))\n"
+    ";; The exact table is the control; a longer slice must behave the same way.\n"
+    "(def xa-cli-main () -> i64 (!io !ffi)\n"
+    "  (let ((line (show (append (scenario 4496) (scenario 4504)) \"jni-table\")))\n"
+    "    (if (equal line \"jni-table 0 129 0 257 1 1 1 1 20 25 0 129 0 257 1 1 1 1 20 25\")\n"
+    "      (progn (print \"[PASS] JNI table length boundaries\") 0)\n"
+    "      (progn (print-err (cat \"[FAIL] \" line)) 1))))\n"))
+
+;; Compile the JNI leaf at the tier's optimization level and the driver with the full tier flags, then run
+;; the linked program. The freestanding leaf has no GC, so the GC64K tier sizes only the driver's heap.
+(def- run-jni-tier ((root str) (wd str) (cc str) (flags (list str))) -> i64 (!io !fs-ro !exec)
+  (let* ((alien (sh/path-join root "build/alien")) (leaf (sh/path-join wd "jni_leaf.o"))
+         (drv (sh/path-join wd "jni_driver.o")) (label (if (fx> (len flags) 1) "GC64K" (car flags)))
+         (r1 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" "x86-64-linux" (car flags)
+                                "--verify-ir" "--file" (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln")
+                                "--out-obj" leaf) ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (append (list alien "--target" "x86-64-linux" "--strict-types") flags
+                                    (list "--lib-dir" (sh/path-join root "lib")
+                                          "--file" (sh/path-join wd "jni_driver.aln") "--out-obj" drv)) "")
+               r1)))
+    (if (not (fx= (at r2 0) 0))
+      (progn (print-err (cat "[FAIL] JNI table " label " compile: " (at r2 1) (at r2 2))) 1)
+      (link-run cc (list drv leaf) (sh/path-join wd "jni_table") nil "[PASS] JNI table length boundaries"
+                (cat "JNI table " label)))))
+
+;; Run the JNI table driver in every native tier, stopping at the first failure.
+(def- run-jni-tiers ((root str) (wd str) (cc str) (tiers (list (list str)))) -> i64 (!io !fs-ro !exec)
+  (cond ((null tiers) 0)
+        ((not (fx= (run-jni-tier root wd cc (car tiers)) 0)) 1)
+        (t (run-jni-tiers root wd cc (cdr tiers)))))
+
+;; Run the JNI table checks where the native leaf can be linked and executed.
+(def- run-jni-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (sh/sys-which "cc")) (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (if (or (null cc) (not (equal arch "x86_64")))
+      (progn (print "[SKIP] abi_shell_test JNI table: cc or x86_64 host unavailable") 0)
+      (progn (write-file (sh/path-join wd "jni_driver.aln") (jni-driver-src))
+             (run-jni-tiers root wd cc
+                            (list (list "-O1") (list "-O2") (list "-Os") (list "-O2" "--gc-size" "65536")))))))
+
 ;; CLI entrypoint: run live Wasm32, native serve-loop, native R1 C-ABI, Wasm32 M2/M3+R1, ACR reject,
 ;; and handle table tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -439,7 +588,8 @@
              (r3 (if (fx= r2 0) (run-r1-cabi-check root wd) r2))
              (r4 (if (fx= r3 0) (run-wasm-diet-r1-check root wd) r3))
              (r5 (if (fx= r4 0) (run-r1-acr-reject-check root wd) r4))
-             (r6 (if (fx= r5 0) (run-slot-tiers root wd) r5)))
+             (r6 (if (fx= r5 0) (run-slot-tiers root wd) r5))
+             (r7 (if (fx= r6 0) (run-jni-check root wd) r6)))
         (sh/rm-rf wd)
-        (print r6)
-        r6))))
+        (print r7)
+        r7))))

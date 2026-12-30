@@ -6,6 +6,7 @@
 ;;; target passes the IR verifier and needs no symbol from outside, and runs the iOS build script with stand-in Apple
 ;;; tools to look at the object it really makes. The AArch64 code runs only on an AArch64 host.
 ;;; direct/codec_s_boundaries.aln checks exact mountinfo and record boundaries against expected ABI results.
+;;; A small driver below also pins reference-codec boundaries the differential corpus never reaches, in every tier.
 
 (import elf :as elf)
 (import macho :as mo)
@@ -153,8 +154,81 @@
              (progn (print (s/trim (at r 1))) t)
              (progn (print-err (cat "[FAIL] codec_s driver " driver " rc=" (str (at r 0)) ":\n" (at r 1) (at r 2))) nil))))))
 
+;; Driver over the reference codec alone. Each refusal sits beside the closest accepted case, and main
+;; returns nonzero unless every result matches, so a planted boundary fault can't hide in printed output.
+(def- host-codec-driver-src () -> str
+  (cat
+    "(extern-c crc \"adm_crc32c\" ((p c-ptr) (n u64)) -> u32)\n"
+    "(extern-c crcu \"adm_crc32c_update\" ((c u32) (p c-ptr) (n u64)) -> u32)\n"
+    "(extern-c raw-valid \"adm_raw_name_valid\" ((p c-ptr)) -> bool)\n"
+    "(extern-c slot-header \"adm_admn_slot_header\" ((b c-ptr) (n u64) (out c-ptr)) -> i32)\n"
+    "(extern-c mount \"adm_hc_parse_mountinfo_class\" ((p c-ptr) (n u64) (maj u64) (min u64)) -> u32)\n"
+    "(def- byt ((n i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) n)))\n"
+    "(def- le ((v int) (w i64)) -> str (if (fx= w 0) \"\" (cat (byt (mod v 256)) (le (/ v 256) (fx- w 1)))))\n"
+    "(def- show ((xs (list int)) (acc str)) -> str\n"
+    "  (if (null xs) acc (show (cdr xs) (cat acc \" \" (str (car xs))))))\n"
+    "(def- put ((b int) (s str)) -> i64 !ffi (ffi-zeroize! b 256) (ffi-write-bytes b (len s) s) (len s))\n"
+    ";; Slot length, mountinfo NUL and option, name-byte and empty-CRC boundaries with controls.\n"
+    "(def xa-cli-main () -> i64 (!io !ffi)\n"
+    "  (let* ((b (ffi-alloc-buf 65544)) (o (ffi-alloc-buf 24)) (s (ffi-alloc-buf 256))\n"
+    "         (good \"36 35 8:1 / /m rw - ext4 /dev/x rw\\n\"))\n"
+    "    (ffi-zeroize! b 65544)\n"
+    "    (ffi-write-bytes b 4 \"ADMN\") (ffi-write-i32 b 4 1) (ffi-write-u64 b 8 5)\n"
+    "    (ffi-write-u8 b 16 1) (ffi-write-u8 b 17 2) (ffi-write-u64 b 20 99)\n"
+    "    (ffi-write-bytes (+ b 65532) 4 (le (crc b 65532) 4))\n"
+    "    (let* ((over (slot-header b 65537 o)) (under (slot-header b 65535 o))\n"
+    "           (exact (slot-header b 65536 o)) (gen (ffi-read-u64 o 0)) (bud (ffi-read-u64 o 16))\n"
+    "           (n1 (put s (cat (byt 0) \"\\n\" good))) (nul0 (mount s n1 8 1))\n"
+    "           (n2 (put s good)) (plain (mount s n2 8 1))\n"
+    "           (n3 (put s \"36 35 8:1 / /m fsync_mode=strict - f2fs /dev/x checkpoint=disable:\\n\"))\n"
+    "           (colon (mount s n3 8 1))\n"
+    "           (n4 (put s \"36 35 8:1 / /m fsync_mode=strict - f2fs /dev/x rw\\n\"))\n"
+    "           (f2 (mount s n4 8 1))\n"
+    "           (n5 (put s (cat \"a\" (byt 176) (byt 0)))) (hi (if (raw-valid s) 1 0))\n"
+    "           (n6 (put s (cat \"a9\" (byt 0)))) (ok9 (if (raw-valid s) 1 0))\n"
+    "           (n7 (put s \"abc\"))\n"
+    "           (line (show (list over under exact gen bud nul0 plain colon f2 hi ok9\n"
+    "                             (crcu 4294967295 0 5) (crcu 4294967295 s 0) (crcu 4294967295 s 3))\n"
+    "                       \"host-codec\")))\n"
+    "      (ffi-free-buf b 65544) (ffi-free-buf o 24) (ffi-free-buf s 256)\n"
+    "      (if (equal line \"host-codec -2 -2 0 5 99 1 2 1 2 0 1 4294967295 4294967295 2849006386\")\n"
+    "        (progn (print \"[PASS] host codec boundaries\") 0)\n"
+    "        (progn (print-err (cat \"[FAIL] \" line)) 1)))))\n"))
+
+;; Compile the reference codec and the boundary driver with one tier's flags, link them with the host
+;; linker, and require a clean exit plus the driver's own pass line.
+(def- run-host-codec-tier ((root str) (wd str) (ld str) (crt str) (loader str) (tgt str)
+                           (flags (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((alien (sh/path-join root "build/alien")) (lib (sh/path-join root "lib"))
+         (src (sh/path-join wd "host_codec_driver.aln")) (ref (sh/path-join wd "host_ref.o"))
+         (drv (sh/path-join wd "host_driver.o")) (exe (sh/path-join wd "host_codec"))
+         (label (if (fx> (len flags) 1) "GC64K" (car flags))))
+    (write-file src (host-codec-driver-src))
+    (and (ok (cat "host reference " label)
+             (append (list alien "--target" tgt "--strict-types" "--strict-c-abi") flags
+                     (list "--lib" "--lib-prefix" "adm_hc_" "--lib-dir" lib
+                           "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln") "--out-obj" ref)))
+         (ok (cat "host driver " label)
+             (append (list alien "--target" tgt "--strict-types") flags
+                     (list "--lib-dir" lib "--file" src "--out-obj" drv)))
+         (ok (cat "host link " label)
+             (list ld "-z" "noexecstack" "--dynamic-linker" loader "-L" crt "-o" exe
+                   (sh/path-join crt "crt1.o") (sh/path-join crt "crti.o") drv ref
+                   "-lm" "-lpthread" "-lc" (sh/path-join crt "crtn.o")))
+         (let ((r (sh/exec-cmd (list exe) "")))
+           (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] host codec boundaries"))
+             (progn (print (cat "[PASS] host codec boundaries " label)) t)
+             (progn (print-err (cat "[FAIL] host codec " label " rc=" (str (at r 0)) ":\n" (at r 1) (at r 2))) nil))))))
+
+;; Run the reference boundary driver in every native tier, stopping at the first failure.
+(def- run-host-codec-tiers ((root str) (wd str) (ld str) (crt str) (loader str) (tgt str)
+                            (tiers (list (list str)))) -> bool (!io !fs !fs-ro !exec)
+  (or (null tiers)
+      (and (run-host-codec-tier root wd ld crt loader tgt (car tiers))
+           (run-host-codec-tiers root wd ld crt loader tgt (cdr tiers)))))
+
 ;; Build the reference and the prefixed leaf, then run differential and exact-boundary tests.
-(def- run-diff ((root str) (wd str) (ld str) (crt str) (loader str) (tgt str)) -> bool (!io !fs-ro !exec)
+(def- run-diff ((root str) (wd str) (ld str) (crt str) (loader str) (tgt str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((alien (sh/path-join root "build/alien")) (lib (sh/path-join root "lib"))
          (ref (sh/path-join wd "ref.o")) (new (sh/path-join wd "new.o"))
          (info (read-file "/proc/cpuinfo"))
@@ -165,10 +239,13 @@
          (run-driver root wd ld crt loader tgt "tests/db_mobile/c_core/codec_s_driver.aln"
                      (list new ref) hw "[PASS] codec_s: ")
          (run-driver root wd ld crt loader tgt "tests/db_mobile/direct/codec_s_boundaries.aln"
-                     (list new) hw "[PASS] codec_s boundaries"))))
+                     (list new) hw "[PASS] codec_s boundaries")
+         (run-host-codec-tiers root wd ld crt loader tgt
+                               (list (list "-O1") (list "-O2") (list "-Os")
+                                     (list "-O2" "--gc-size" "65536"))))))
 
 ;; Link the compiled Alien objects directly using the Linux host linker and startup objects.
-(def- check-host ((root str) (wd str) (arch str)) -> bool (!io !fs-ro !exec)
+(def- check-host ((root str) (wd str) (arch str)) -> bool (!io !fs !fs-ro !exec)
   (if (not (or (equal arch "Linux x86_64") (equal arch "Linux aarch64")))
     (progn (print (cat "[SKIP] codec_s differential run: Linux host required (detected " arch ")")) t)
     (let* ((a64 (equal arch "Linux aarch64")) (ld (or (sh/which "ld") (sh/which "ld.lld")))
