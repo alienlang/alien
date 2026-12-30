@@ -1,7 +1,6 @@
 ;;; Verifies Section 8.2 across all 9 target languages + compact verbatim, including Rust derives gated
 ;;; by base, Go non-generic conversions + generic `u.Val`, Kotlin `@JvmInline value class`, `->>` mirror,
 ;;; disappearance of broken `newtype(...)` calls, and live toolchain checks (`[SKIP]` when a tool is absent).
-
 ;; Render Alien source string `src` to `lang` (`compact-src` / `compact-ast` supported).
 (def- xar-t21a-test-render ((src str) (lang str)) -> str
   (let ((pres (xar-parse-lisp src)))
@@ -12,18 +11,15 @@
           ((equal lang "compact-src") (xar-st-m-rcmp-src src forms (map)))
           ((equal lang "compact-ast") (xar-st-m-rcmp forms "" (map)))
           (t (xar-st-m-rs src forms lang nil)))))))
-
 ;; True when none of `needles` occurs in `hay`.
 (def- xar-t21a-has-none ((hay str) needles) -> bool
   (cond
     ((null needles) t)
     ((xar-str-contains-p hay (car needles)) nil)
     (t (xar-t21a-has-none hay (cdr needles)))))
-
 ;; Compile and execute a rendered Go program with a custom `main` driver body, reporting `[SKIP]` if `go` is absent.
 (def- xar-t21a-run-go (td (tag str) (src str) (driver str) (want str)) -> bool (!io !fs !exec)
   (xar-st-run-go-driver td tag src driver "" want))
-
 ;; Run `tsc --noEmit` on `ts` when `tsc` is installed, reporting `[SKIP]` otherwise.
 (def- xar-t21a-check-tsc (td (stem str) (ts str)) -> bool (!io !fs !exec)
   (let ((tsc (xar-which-cached "tsc" td)))
@@ -34,15 +30,12 @@
         (let ((r (sys-exec (list tsc "--noEmit" "--strict" "--target" "ES2022" fp) "")))
           (xar-safe-unlink fp)
           (fx= (car r) 0))))))
-
 ;; Run `swiftc -parse` when `swiftc` is installed, reporting `[SKIP]` otherwise.
 (def- xar-t21a-check-swift (td (stem str) (code str)) -> bool (!io !fs !exec)
   (xar-st-check-swift-src td stem code (cat "t21a " stem " swift")))
-
 ;; Run `kotlinc` when installed, reporting `[SKIP]` otherwise.
 (def- xar-t21a-check-kotlin (td (stem str) (code str)) -> bool (!io !fs !exec)
   (xar-st-check-kotlin-src td stem code (cat "t21a " stem " kotlin")))
-
 ;; Canonical Section 2.1 / 8.2 newtype fixture covering primitive, custom-field, string, heap, affine, refined, and generic
 ;; newtypes, plus a `&Scores` borrow of a plain heap newtype.
 (def- xar-t21a-fixture-src () -> str
@@ -64,7 +57,6 @@
        "(def run-nt () -> i64\n"
        "  (+ (userid-val (add-ids (make-userid 20) (make-userid 22)))\n"
        "     (unwrap-tag (make-tagged 0))))\n"))
-
 ;; Check exact Section 8.2 text expectations and absence of broken `newtype(` calls across all 9 views.
 (def- xar-t21a-text-ok ((py str) (js str) (ts str) (rs str) (go str) (cpp str) (sw str) (kt str) (erl str)) -> bool
   (let ((no-broken (list "newtype(" "al_toplevel")))
@@ -117,7 +109,6 @@
               "-opaque price() :: float()."
               "-opaque tagged(A) :: A."))
       (xar-t21a-has-none erl no-broken))))
-
 ;; Run live toolchain compilation/execution checks on all 9 rendered views + compact verbatim + `->>` mirror.
 (def xar-t21a-test-run (td) -> bool (!io !fs !exec !try)
   (let* ((src (xar-t21a-fixture-src))

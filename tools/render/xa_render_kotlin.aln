@@ -1,10 +1,8 @@
 ;;; Kotlin keywords, type predicates, and Kotlin-specific builtins/lambdas on top of the shared
 ;;; Swift/Kotlin core in xa_render_swift.aln.
-
 ;; Return 4-space indentation for a Kotlin nesting level, fast-pathing depths 0..6.
 (def xar-kt-indent ((lvl i64)) -> str
   (xar-indent lvl))
-
 ;; Return the set of Kotlin hard reserved keywords, backtick-escaped when used as identifiers.
 (def xar-kt-kw-map () -> map
   (xar-list-to-set
@@ -12,27 +10,22 @@
           "if" "in" "interface" "is" "null" "object" "package" "return"
           "super" "this" "throw" "true" "try" "typealias" "typeof"
           "val" "var" "when" "while")))
-
 ;; Build the per-program Kotlin keyword, `scache`, and injective mangling table.
 (def xar-kt-build-mangle (forms stbl) -> map
   (xar-sk-build-mangle forms stbl (xar-kt-kw-map)))
-
 ;; Fetch the prebuilt Kotlin mangling/keyword table from `stbl`, falling back to the base keyword set.
 (def xar-kt-stbl-kw (stbl) -> map
   (let ((k (if (null stbl) nil (get stbl "__kw_kotlin"))))
     (if (null k) (xar-kt-kw-map) k)))
-
 ;; Create a fresh Kotlin lexical scope environment backed by the symbol table's mangling map.
 (def xar-kt-env-empty (stbl)
   (vec (map) (map) (xar-kt-stbl-kw stbl) nil (map) (map)))
-
 ;; Check whether a rendered Kotlin type spelling represents a `String` (including refined or nullable strings).
 (def xar-kt-is-string-ty-p ((ty str)) -> bool
   (or (equal ty "String")
       (and (fx>= (len ty) 7)
            (or (string-eq-at ty 0 "String ")
                (string-eq-at ty 0 "String?")))))
-
 ;; Check whether a built-in Alien operation always returns a `String` in Kotlin.
 (def- xar-kt-str-builtin-p ((hn str)) -> bool
   (or (equal hn "cat") (equal hn "string-append") (equal hn "str-cat")
@@ -42,7 +35,6 @@
       (equal hn "string-join") (equal hn "bytes-concat") (equal hn "string-trim")
       (equal hn "string-replace") (equal hn "format-sexp") (equal hn "char->str")
       (equal hn "read-file") (equal hn "read-line")))
-
 ;; Check whether an expression statically produces a Kotlin `String` (so `len` emits `.length` instead of `.size`).
 (def xar-kt-str-expr-p (expr env stbl) -> bool
   (cond
@@ -76,7 +68,6 @@
          ((not (null (xar-sw-prescan-lookup "__kt_sfns" hn env stbl))) t)
          (t nil))))
     (t nil)))
-
 ;; Check whether a rendered Kotlin type spelling represents a non-nullable numeric primitive.
 (def xar-kt-is-num-ty-p ((ty str)) -> bool
   (or (equal ty "Double") (equal ty "Float") (equal ty "Long") (equal ty "Int")
@@ -84,13 +75,11 @@
       (and (fx>= (len ty) 6) (string-eq-at ty 0 "Float "))
       (and (fx>= (len ty) 5) (string-eq-at ty 0 "Long "))
       (and (fx>= (len ty) 4) (string-eq-at ty 0 "Int "))))
-
 ;; Check whether a built-in Alien operation always returns a Kotlin numeric type (`Double` or `Long`).
 (def- xar-kt-num-builtin-p ((hn str)) -> bool
   (or (equal hn "f32-round") (equal hn "f64-floor") (equal hn "f64-ceil") (equal hn "f64-trunc")
       (equal hn "f64") (equal hn "int") (equal hn "string-to-number")
       (equal hn "f64-fma") (equal hn "f32-fma") (equal hn "f16-bits->f32") (equal hn "f32->f16-bits")))
-
 ;; Check whether an expression statically produces a non-nullable Kotlin `Number` subtype.
 (def xar-kt-num-expr-p (expr env stbl) -> bool
   (cond
@@ -113,7 +102,6 @@
           (and (xar-kt-num-expr-p (cadr args) env stbl) (xar-kt-num-expr-p (car (cddr args)) env stbl)))
          (t nil))))
     (t nil)))
-
 ;; Pair alternating key/value expressions into Kotlin `k to v` map entries.
 (def- xar-kt-map-pairs (vals acc)
   (if (null vals)
@@ -122,19 +110,16 @@
            (v (list-head-or (cdr vals) "null"))
            (rem (if (pairp (cdr vals)) (cddr vals) nil)))
       (xar-kt-map-pairs rem (cons (cat k " to " v) acc)))))
-
 ;; Render `(map k1 v1 ...)` as Kotlin `emptyMap()` or `mapOf(k1 to v1, ...)`.
 (def xar-kt-render-map-expr (args env stbl) -> str
   (if (null args)
     "emptyMap()"
     (xar-fmt-delim "mapOf(" ")"
       (xar-kt-map-pairs (xar-sw-render-expr-list args env stbl nil) nil) "    " nil 96)))
-
 ;; Wrap a statement-oriented Alien form in a Kotlin `run { ... }` expression block.
 (def xar-kt-render-iife (expr env stbl) -> str
   (let ((bstr (xar-sw-render-stmts (list expr) "expr" 1 env stbl nil)))
     (cat "run {\n" bstr "}")))
-
 ;; Format Kotlin lambda parameters (`x: Long, y: String` or bare `x, y` when untyped).
 (def- xar-kt-fmt-lambda-params (pnames ptypes acc) -> str
   (if (null pnames)
@@ -143,7 +128,6 @@
            (ty (car ptypes))
            (entry (if (equal ty "Any?") nm (cat nm ": " ty))))
       (xar-kt-fmt-lambda-params (cdr pnames) (cdr ptypes) (cons entry acc)))))
-
 ;; Render a Kotlin lambda expression `{ x -> ... }`, keeping simple 1-expression lambdas inline.
 (def xar-kt-render-lambda-expr (params rest env stbl) -> str
   (bind (_has-ret _raw-ret body) (xar-split-defun-body rest)
@@ -160,7 +144,6 @@
                    "    " (xar-indent-cont es "    ") "\n}")))
           (cat "{" (if (fx= (len hdr) 0) "" (cat " " hdr)) "\n"
                (xar-sw-render-stmts b1 "expr" 1 env2 stbl2 nil) "}"))))))
-
 ;; Render a Kotlin multi-value constructor (`Pair`, `Triple`, or `listOf`).
 (def xar-kt-render-values-expr (vals) -> str
   (let ((n (xar-proper-list-len vals)))
@@ -170,13 +153,11 @@
       ((fx= n 2) (cat "Pair(" (car vals) ", " (cadr vals) ")"))
       ((fx= n 3) (cat "Triple(" (car vals) ", " (cadr vals) ", " (nth 2 vals) ")"))
       (t (xar-fmt-delim-packed "listOf(" ")" vals "    " nil 96)))))
-
 ;; Render a Kotlin array/list index expression as `Int` (`0` for literals, `idx.toInt()` for expressions).
 (def xar-kt-render-idx-expr (e env stbl) -> str
   (if (and (numberp e) (>= e -2147483648) (<= e 2147483647))
     (str e)
     (cat (xar-sk-wrap-recv (xar-sw-render-expr e env stbl) t) ".toInt()")))
-
 ;; Render a typed-vector or generic `vec-make` call as an idiomatic Kotlin array/list constructor.
 (def xar-kt-render-vec-make ((hn str) cnt fill env stbl) -> str
   (let ((nstr (xar-kt-render-idx-expr cnt env stbl)))
@@ -193,7 +174,6 @@
        (cat "ByteArray(" nstr ") { " (xar-sk-wrap-recv (xar-sw-render-expr fill env stbl) t)
             ".toByte() }"))
       (t (cat "List(" nstr ") { " (xar-sw-render-expr fill env stbl) " }")))))
-
 ;; Resolve a first-class reference to an inline module function as a Kotlin `Mod::fn` callable reference.
 (def xar-kt-lookup-mod-fun ((raw str) env stbl)
   (let ((fns (if (null stbl) nil (get stbl "__kt_fns"))))

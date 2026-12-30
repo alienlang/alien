@@ -1,7 +1,6 @@
 ;;; Verifies all 10 targets (py, js, ts, rust, go, erl, cpp, swift, kotlin, compact),
 ;;; live host execution, optional strict tsc/swiftc/kotlinc checks with explicit [SKIP],
 ;;; and fail-closed collision/ambiguity diagnostics.
-
 ;; Render Alien source to one target, returning the rendered text or empty string on parse error.
 (def- xar-t15-test-render ((src str) (lang str)) -> str
   (let ((pres (xar-parse-lisp src)))
@@ -12,7 +11,6 @@
           ((equal lang "compact-src") (xar-st-m-rcmp-src src forms (map)))
           ((equal lang "compact-ast") (xar-st-m-rcmp forms "" (map)))
           (t (xar-st-m-rs src forms lang nil)))))))
-
 ;; Render Alien source inside `xa-try` so diagnostic tests can assert fail-closed error messages.
 (def- xar-t15-test-try-render ((src str) (lang str)) !try
   (let ((pres (xar-parse-lisp src)))
@@ -27,19 +25,16 @@
         (if (and (vecp tr) (eq (at tr 0) 'ok))
           (values t (str (at tr 1)))
           (values nil (str (if (vecp tr) (at tr 1) tr))))))))
-
 ;; Check that every needle substring appears in `hay`.
 (def- xar-t15-test-has-list ((hay str) needles) -> bool
   (cond
     ((null needles) t)
     ((xar-str-contains-p hay (car needles)) (xar-t15-test-has-list hay (cdr needles)))
     (t nil)))
-
 ;; Confirm that internal Wave-T15 resolution markers never leak into target code.
 (def- xar-t15-test-no-markers-p ((out str)) -> bool
   (and (fx> (len out) 0)
        (xar-st-m-has-none out "__xar_t15_call" "__xar_t15_generic")))
-
 ;; Type-check rendered TypeScript with `tsc --noEmit --strict` when installed, else emit `[SKIP]`.
 (def- xar-t15-test-check-tsc (td (stem str) (ts str)) (!io !fs !exec)
   (let ((tsc (xar-which-cached "tsc" td)))
@@ -55,7 +50,6 @@
         (if (fx= (car r) 0)
           (values t "")
           (progn (print (cat "  " stem " tsc: " err)) (values nil err)))))))
-
 ;; Compile and execute a rendered Rust file with an optional prelude and `main` tail under `rustc`.
 (def- xar-t15-test-run-rust (td (stem str) (hdr str) (rs str) (tail str) (want str)) -> bool (!io !fs !exec)
   (let ((rc (xar-which-cached "rustc" td)))
@@ -72,7 +66,6 @@
           (let ((rr (sys-exec (list exe) "")))
             (xar-safe-unlink exe)
             (and (fx= (car rr) 0) (equal (xar-trim (cadr rr)) want))))))))
-
 ;; Build, vet, and execute a rendered Go view alongside a separate `main` driver file in an offline module.
 (def- xar-t15-test-run-go (td (tag str) (go-src str) (driver-body str) (want str)) -> bool (!io !fs !exec)
   (let ((gob (xar-which-cached "go" (cat td "/x"))))
@@ -97,15 +90,12 @@
           (progn
             (print (cat "  " tag " go run: rc=" (str (car r)) " out=" (xar-trim (cadr r)) " err=" (xar-trim (nth 2 r))))
             nil))))))
-
 ;; Run optional `swiftc -parse` syntax validation, emitting `[SKIP]` when `swiftc` is absent.
 (def- xar-t15-test-swift-tool (td (stem str) (code str)) -> bool (!io !fs !exec)
   (xar-st-check-swift-src td stem code (cat stem " swift syntax check")))
-
 ;; Run optional `kotlinc` syntax validation, emitting `[SKIP]` when `kotlinc` is absent.
 (def- xar-t15-test-kotlin-tool (td (stem str) (code str)) -> bool (!io !fs !exec)
   (xar-st-check-kotlin-src td stem code (cat stem " kotlin syntax check")))
-
 ;; Verify Swift and Kotlin delimiter balance, determinism, target needles, clean markers, and optional compilers.
 (def- xar-t15-test-check-sk (td (stem str) (src str) sw-needles kt-needles) (!io !fs !exec)
   (let* ((sw1 (xar-t15-test-render src "swift"))
@@ -124,7 +114,6 @@
     (vec ok (cat " sk:"
                  (xar-st-m-flags ("sw-d" sw-det) ("sw-b" sw-bal) ("sw-t" sw-txt) ("sw-c" sw-tool)
                                  ("kt-d" kt-det) ("kt-b" kt-bal) ("kt-t" kt-txt) ("kt-c" kt-tool))))))
-
 ;; Verify both source-preserving and AST compact views preserve Wave-T15 forms and re-parse cleanly.
 (def- xar-t15-test-check-compact ((src str) src-needles ast-needles) -> bool
   (let* ((cs (xar-t15-test-render src "compact-src"))
@@ -135,7 +124,6 @@
          (not (null (car pa)))
          (xar-t15-test-has-list cs src-needles)
          (xar-t15-test-has-list ca ast-needles))))
-
 ;; Core two-result Convert fixture with three concrete impls (including def-) and return-only resolution contexts.
 (def- xar-t15-test-conv-src () -> str
   (cat
@@ -157,7 +145,6 @@
     "(def conv-bind ((n i64)) -> str\n"
     "  (bind ((s str) (b bool)) (values (convert n) (convert n))\n"
     "    (if b s (str \"no\"))))\n"))
-
 ;; Check multi-parameter Convert rendering idioms and marker erasure across the 7 compiled/interpreted targets.
 (def- xar-t15-test-conv-text-ok ((py str) (js str) (ts str) (rs str) (go str) (erl str) (cpp str)) -> bool
   (and (xar-t15-test-no-markers-p py) (xar-t15-test-no-markers-p js)
@@ -173,7 +160,6 @@
        (xar-has-all erl "convert_i64_str" "convert_i64_f64" "convert_i64_bool")
        (xar-has-all cpp "struct Convert" "template <>"
          "Convert<int64_t, std::string>" "Convert<int64_t, double>" "Convert<int64_t, bool>")))
-
 ;; Build the Rust main driver exercising all Convert impls and return-only call sites.
 (def- xar-t15-test-conv-rs-tail () -> str
   (cat
@@ -184,7 +170,6 @@
     "        conv_str(42), conv_str(7), conv_f64(42), conv_f64(7), b1, b0,\n"
     "        conv_let(42), conv_arg(42), conv_lam()(42), conv_bind(42), conv_bind(7));\n"
     "}\n"))
-
 ;; Build the Go driver body exercising all Convert impls and return-only call sites.
 (def- xar-t15-test-conv-go-body () -> str
   (cat
@@ -192,7 +177,6 @@
     "fmt.Printf(\"%s|%s|%.1f|%.1f|%d|%d|%s|%s|%s|%s|%s\\n\",\n"
     "  convStr(42), convStr(7), convF64(42), convF64(7), b2i(convBool(42)), b2i(convBool(7)),\n"
     "  convLet(42), convArg(42), convLam()(42), convBind(42), convBind(7))"))
-
 ;; Build the C++20 main driver exercising all Convert impls and return-only call sites.
 (def- xar-t15-test-conv-cpp-tail () -> str
   (cat
@@ -204,7 +188,6 @@
     "            << \"|\" << conv_bind(42) << \"|\" << conv_bind(7) << \"\\n\";\n"
     "  return 0;\n"
     "}\n"))
-
 ;; Self-test: two-result Convert (i64 -> str, f64, bool) across all 10 targets with live execution.
 (def- xar-t15-test-conv-run (td) -> bool (!io !fs !exec)
   (let* ((src (xar-t15-test-conv-src))
@@ -240,7 +223,6 @@
             "two-result Convert (i64->str/f64/bool, return/let/arg/lambda/bind) across all 10 targets + live py/js/ts/rust/go/erl/cpp ok"
             (cat (xar-st-m-flags ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("rs" ok-rs) ("go" ok-go) ("erl" ok-erl) ("cpp" ok-cpp) ("txt" txt) ("cmp" cmp))
                  " tsc=" (xar-okstr ok-tsc tsc-err) (at sk 1))))))))
-
 ;; Associated-type Seq/Elem fixture with two concrete impls, :where projection, and equality constraint.
 (def- xar-t15-test-seq-src () -> str
   (cat
@@ -265,7 +247,6 @@
     "(def use-i64-head () -> str (seq-head 5 (str \"z\")))\n"
     "(def use-first-or () -> i64 (first-or \"abcd\" 0))\n"
     "(def use-sum-seq () -> i64 (sum-seq \"abc\"))\n"))
-
 ;; Check associated-type Seq/Elem rendering idioms and marker erasure across the 7 core code targets.
 (def- xar-t15-test-seq-text-ok ((py str) (js str) (ts str) (rs str) (go str) (erl str) (cpp str)) -> bool
   (and (xar-t15-test-no-markers-p py) (xar-t15-test-no-markers-p js)
@@ -279,7 +260,6 @@
        (xar-has-all go "type Seq[" "interface")
        (xar-has-all erl "seq_head_str" "seq_head_i64" "Elem")
        (xar-has-all cpp "struct Seq" "using Elem = int64_t;" "using Elem = std::string;")))
-
 ;; Self-test: associated types Seq/Elem and :where constraints across all 10 targets with live execution.
 (def- xar-t15-test-seq-run (td) -> bool (!io !fs !exec)
   (let* ((src (xar-t15-test-seq-src))
@@ -318,7 +298,6 @@
             "associated Seq/Elem + :where + equality constraint across all 10 targets + live py/js/ts/rust/go/erl/cpp ok"
             (cat (xar-st-m-flags ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("rs" ok-rs) ("go" ok-go) ("erl" ok-erl) ("cpp" ok-cpp) ("txt" txt) ("cmp" cmp))
                  " tsc=" (xar-okstr ok-tsc tsc-err) (at sk 1))))))))
-
 ;; Parameterized multi-parameter impl and constructor expected-type fixture kept separate for attribution.
 (def- xar-t15-test-param-src () -> str
   (cat
@@ -343,7 +322,6 @@
     "(def use-pair-bool () -> (pair i64 bool) (to-pair 42))\n"
     "(def use-to-str () -> str (to-str 42))\n"
     "(def use-to-bool () -> bool (to-bool 42))\n"))
-
 ;; Self-test: parameterized (Convert (pair a b) str), :where generic, and cons expected-type across 10 targets.
 (def- xar-t15-test-param-run (td) -> bool (!io !fs !exec)
   (let* ((src (xar-t15-test-param-src))
@@ -382,7 +360,6 @@
                    ("rs" ok-rs) ("erl-live" ok-erl-live) ("cmp" cmp))
                  " " (xar-st-m-okstrs ("go" go-ok go-err) ("erl" erl-ok erl-err) ("cpp" cpp-ok cpp-err))
                  (at sk 1))))))))
-
 ;; Full typed structural record fixture exercising unsorted keys, optional absent, present nil, open numeric key, and !record.
 (def- xar-t15-test-rec-src () -> str
   (cat
@@ -402,7 +379,6 @@
     "(def keep-uniq ((c (!record (:host str) (:port i64)))) -> (!record (:host str) (:port i64)) c)\n"
     "(def uniq-host ((c (!record (:host str) (:port i64)))) -> str (get c ':host))\n"
     "(def mk-uniq () -> (!record (:host str) (:port i64)) (map ':host \"u\" ':port 9000))\n"))
-
 ;; Go and C++20 live-executable record fixture using universal map returns compatible with heterogeneous AlMap/map[any]any.
 (def- xar-t15-test-rec-native-src () -> str
   (cat
@@ -422,7 +398,6 @@
     "(def keep-uniq ((c (!record (:host str) (:port i64)))) -> (!record (:host str) (:port i64)) c)\n"
     "(def uniq-host ((c (!record (:host str) (:port i64)))) -> any (get c ':host))\n"
     "(def mk-uniq () -> (!record (:host str) (:port i64)) (map ':host \"u\" ':port 9000))\n"))
-
 ;; Rust live-executable record signature fixture checking closed, open, row-polymorphic, and !record types.
 (def- xar-t15-test-rec-rs-src () -> str
   (cat
@@ -431,7 +406,6 @@
     "(def keep-open ((m (record (:host str) &open))) -> (record (:host str) &open) m)\n"
     "(def (keep-row r) ((m (record (:host str) &open r))) -> (record (:host str) &open r) m)\n"
     "(def keep-uniq ((c (!record (:host str) (:port i64)))) -> (!record (:host str) (:port i64)) c)\n"))
-
 ;; Check canonical record type spellings and annotations across the 7 core code targets.
 (def- xar-t15-test-rec-text-ok ((py str) (js str) (ts str) (rs str) (go str) (erl str) (cpp str)) -> bool
   (and (xar-t15-test-no-markers-p py) (xar-t15-test-no-markers-p js)
@@ -447,7 +421,6 @@
        (xar-has-all go "map[any]any /* record {:host string" "/* record {:host string} open */")
        (xar-has-all erl "#{':host' := string()" "':timeout' => integer()" "_ => term()")
        (xar-has-all cpp "AlMap /* record {:host: std::string" "/* record {:host: std::string} open */")))
-
 ;; Build the Rust driver exercising closed, open (with numeric key), row-polymorphic, and unique records.
 (def- xar-t15-test-rec-rs-tail () -> str
   (cat
@@ -468,7 +441,6 @@
     "    let u2 = keep_uniq(u);\n"
     "    println!(\"{}|{}|{}|{}\", c2.len(), o2.len(), r2.len(), u2.len());\n"
     "}\n"))
-
 ;; Build the C++20 main driver verifying optional absent, present nil, get-or presence, open numeric key, and !record.
 (def- xar-t15-test-rec-cpp-tail () -> str
   (cat
@@ -489,7 +461,6 @@
     "            << \"|\" << static_cast<std::string>(uniq_host(u)) << \"\\n\";\n"
     "  return 0;\n"
     "}\n"))
-
 ;; Run the Python, JS, TS (Node + optional strict tsc), and Erlang live record checks.
 (def- xar-t15-test-rec-dyn (td (py str) (js str) (ts str) (erl str)) (!io !fs !exec)
   (let* ((py-drv (cat "a = mk_absent(); b = mk_present(); o = mk_open(); u = keep_uniq(mk_uniq())\n"
@@ -517,7 +488,6 @@
       (vec (and ok-py ok-js ok-ts ok-tsc ok-erl)
            (cat (xar-st-m-flags ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("erl" ok-erl))
                 " tsc=" (xar-okstr ok-tsc tsc-err))))))
-
 ;; Self-test: structural records (optional absent, present nil, get-or presence, open numeric key, !record) across 10 targets.
 (def- xar-t15-test-rec-run (td) -> bool (!io !fs !exec)
   (let* ((src (xar-t15-test-rec-src))
@@ -554,7 +524,6 @@
       (if ok
         "records (optional absent/present nil, get-or presence, open numeric key, &open r, !record) across all 10 targets + live py/js/ts/erl/go/cpp/rust ok"
         (cat (at dyn 1) (xar-st-m-flags ("go" ok-go) ("cpp" ok-cpp) ("rs" ok-rs) ("txt" txt) ("cmp" cmp)) (at sk 1))))))
-
 ;; Assert that rendering `src` fails closed with an error containing `needle` for every language in `langs`.
 (def- xar-t15-test-diag-raises-all ((src str) langs (needle str)) -> bool !try
   (if (null langs)
@@ -563,7 +532,6 @@
       (if (and (not ok) (xar-str-contains-p msg needle))
         (xar-t15-test-diag-raises-all src (cdr langs) needle)
         nil))))
-
 ;; Self-test: fail-closed erasure collision, return-only ambiguity, and duplicate record key diagnostics.
 (def- xar-t15-test-diag-run () -> bool (!io !try)
   (let* ((col-lbl-src (cat
@@ -604,7 +572,6 @@
         "erasure collision (label + native alias), return-only ambiguity (9 targets, compact kept), and duplicate record key fail closed"
         (cat "diag:" (xar-st-m-flags ("col-lbl" ok-col-lbl) ("col-nat" ok-col-nat)
                                      ("ambig" ok-ambig) ("ambig-cmp" ok-ambig-cmp) ("dup" ok-dup)))))))
-
 ;; Render both record-call fixtures on every target so row and refinement metadata reach their type printers.
 (def- xar-t15-test-record-calls () -> bool !io
   (let* ((port-src (cat "(type Port (i64 port (>= port 1)))\n"
@@ -620,7 +587,6 @@
                     (xar-t15-test-no-markers-p (xar-t15-test-render src lang)))))))
     (and (xar-st-report "t15-record-refinement-call" (funcall check port-src) "refinement binder shares its alias name")
          (xar-st-report "t15-record-row-call" (funcall check row-src) "row-polymorphic record call across all 10 targets"))))
-
 ;; Check that C++ aliases and flattened witness names get an explicit collision diagnostic.
 (def- xar-t15-test-cpp-collisions () -> bool (!io !try)
   (let* ((alias-src (cat "(trait (Conv a b) (conv ((p a)) -> b))\n"
@@ -636,7 +602,6 @@
          (label-ok (xar-t15-test-diag-raises-all label-src (list "cpp") needle)))
     (xar-st-report "t15-cpp-collisions" (and alias-ok label-ok)
       (xar-st-m-flags ("int-alias" alias-ok) ("witness-label" label-ok)))))
-
 ;; Compile and execute a C++ constraint using a module-qualified associated type and method.
 (def- xar-t15-test-cpp-qualified-projection (td) -> bool (!io !fs !exec)
   (let* ((src (cat "(module sq (export Seq hd Elem)\n"
@@ -652,7 +617,6 @@
                    "#include <iostream>\nint main() { std::cout << g(int64_t{1}) << '|' << from_alias(int64_t{2}) << '\\n'; }" "3|3")))
     (xar-st-report "t15-cpp-qualified-projection" (and text-ok run-ok)
       (xar-st-m-flags ("text" text-ok) ("cpp" run-ok)))))
-
 ;; Run Wave-T15 renderer self-tests, including the merge-review regressions.
 (def xar-t15-test-run (td) -> bool (!io !fs !exec !try)
   (let* ((ok1 (xar-t15-test-conv-run td))

@@ -2905,14 +2905,14 @@ Rendered Alien-H/Python/JS/TS/Rust/Go/Erlang/C++20/Swift/Kotlin (plus `compact`,
 - Function-level type/effect parameters `(def (name a b !e) ... !e)`, 3-arg `(fn (A ...) R eff)`, exact numeric types `int`/`num`, `trait` (`:super`, defaults) and concrete/parameterized `impl`, `(type ...)` aliases, inline modules, `par-let`/`future`/`pmap-vec`/`pfold`, `!caps`/`!dyn`/`!unique`, inline refinements, and contracts.
 
 - **Safe stdlib lookup helpers**:
-  - [`al_map_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L471), [`al_vec_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L484), and [`al_list_head_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L491) cover all 6 pure stdlib helpers (`map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`; see [API Reference](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)).
+  - [`al_map_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L439), [`al_vec_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L452), and [`al_list_head_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L459) cover all 6 pure stdlib helpers (`map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`; see [API Reference](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)).
   - Match Alien's strict container/index type guards, preserve `nil` map values when a key is present, and support negative vector indices.
 
-- **Truthiness ([`al_truthy`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L331) / [`alTruthy`](../tools/render/xa_render_go_forms.aln#L1319))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
-- **Floored integer division ([`al_div`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L504), [`al_mod`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L513))**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
-- **Structural equality ([`al_equal`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L422))**: Preserves structural [`equal`](api-reference.md#predicates--equality) comparisons.
+- **Truthiness ([`al_truthy`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L300) / [`alTruthy`](../tools/render/xa_render_go_forms.aln#L1253))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
+- **Floored integer division ([`al_div`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L472), [`al_mod`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L481))**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
+- **Structural equality ([`al_equal`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L390))**: Preserves structural [`equal`](api-reference.md#predicates--equality) comparisons.
 - **Negative indexing**: [`at`](api-reference.md#1-1-token-type-directed-polymorphic-operations) preserves negative-index access.
-- **61-bit fixnum wrap ([`al_wrap`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L401))**: [`fx+`](api-reference.md#7-unchecked-61-bit-fixnum--bitwise-operations-16), `fx-`, `fx*`, and `fxshl` wrap at 61 bits.
+- **61-bit fixnum wrap ([`al_wrap`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L370))**: [`fx+`](api-reference.md#7-unchecked-61-bit-fixnum--bitwise-operations-16), `fx-`, `fx*`, and `fxshl` wrap at 61 bits.
 - **Closed unions, typed actors, typed `&rest`, multi-parameter traits, and structural records**:
   - **Unions & actors:** `(or T1 T2 ...)` renders as PEP 604 `T1 | T2` (Python), JSDoc alternatives, TS union, Rust `AlienVal<(T1, T2)>`, Erlang `-type`, or `any`/`AlVal` + `/* T1 | T2 */` comment (Go/C++20). `(pid M)` renders as `Pid[M]`/`Pid<M>`/`AlPid[M]`/`AlPid<M>` (erased to `pid()` in Erlang).
   - **Variadics, traits & records:** Typed `&rest (xs (list T))` uses native variadics (`*xs: T`, `...xs`,

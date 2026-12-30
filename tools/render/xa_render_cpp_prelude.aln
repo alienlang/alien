@@ -8,7 +8,6 @@
 ;;; - Only programs that use `unwind-protect` convert an `AlVal` to a floating-point type directly. In other programs an
 ;;;   untyped f64 returned as `f64` passes through `int64_t` and loses its fraction.
 ;;; - The C++20 view requires a 64-bit target (sizeof(std::size_t) >= 8).
-
 ;; Declare foundational C++20 value types selected by the dependency set. `Strbuf` keeps Alien's value semantics: each
 ;; builder sees only its own `len` bytes of a shared buffer, and `grow` copies unless the builder ends where it ends.
 (def- xar-cpp-prelude-base-types ((used map)) -> str
@@ -66,7 +65,6 @@
                           "  bool is_null() const { return ptr == nullptr; }\n"
                           "  operator const T&() const { return *ptr; }\n"
                           "};\n\n")))
-
 ;; Define the dynamic value and hash implementation when AlVal is needed.
 (def- xar-cpp-prelude-dynamic-value ((used map)) -> str
   (xar-cge-m-prelude used
@@ -208,7 +206,6 @@
              "    return std::hash<int64_t>{}(v.iv) ^ std::hash<std::string>{}(v.sv);\n"
              "  }\n"
              "};\n\n")))
-
 ;; Emit pair/map types, truthiness, conversions and branching helpers.
 (def- xar-cpp-prelude-value-helpers ((used map)) -> str
   (xar-cge-m-prelude used
@@ -301,7 +298,6 @@
                     "}\n")
     ("al_unbox" "template <typename T> inline const T& al_unbox(const T& x) { return x; }\n"
                 "template <typename... Alts> inline const std::variant<Alts...>& al_unbox(const AlBox<std::variant<Alts...>>& x) { return *x.ptr; }\n")))
-
 ;; Emit fixnum arithmetic and equality in operator dependency order.
 (def- xar-cpp-prelude-arithmetic ((used map)) -> str
   (xar-cge-m-prelude used
@@ -420,7 +416,6 @@
                 "  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);\n"
                 "  else { (void)a; (void)b; return false; }\n"
                 "}\n")))
-
 ;; Emit list operations, predicates and scalar conversions.
 (def- xar-cpp-prelude-list-and-scalar ((used map)) -> str
   (xar-cge-m-prelude used
@@ -557,7 +552,6 @@
               "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_str(*x) : std::string(\"nil\");\n"
               "  else { (void)x; return {}; }\n"
               "}\n")))
-
 ;; Emit sequence indexing, vector construction and vector operations.
 (def- xar-cpp-prelude-sequences ((used map)) -> str
   (xar-cge-m-prelude used
@@ -697,7 +691,6 @@
               "  (out.append(al_str(args)), ...);\n"
               "  return out;\n"
               "}\n")))
-
 ;; Emit map operations after their key and value types are available.
 (def- xar-cpp-prelude-maps ((used map)) -> str
   (xar-cge-m-prelude used
@@ -778,7 +771,6 @@
                    "    throw std::runtime_error(\"Expected map\");\n"
                    "  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error(\"Expected map\"); }\n"
                    "}\n")))
-
 ;; Emit call, contract, future and return helpers.
 (def- xar-cpp-prelude-control ((used map)) -> str
   (xar-cge-m-prelude used
@@ -815,7 +807,6 @@
                   "  else return AlVal(xs);\n"
                   "}\n")
     ("al_format_sexp" "inline std::string al_format_sexp(const AlVal&) { return {}; }\n")))
-
 ;; Emit text and byte helpers after the sequence and scalar primitives.
 (def- xar-cpp-prelude-text-and-bytes ((used map)) -> str
   (xar-cge-m-prelude used
@@ -892,7 +883,6 @@
     ("al_bytes_i64" "inline std::string al_bytes_i64(int64_t) { return std::string(8, '\\0'); }\n")
     ("al_bytes_write_file" "inline AlVal al_bytes_write_file(const std::string&, const std::string&) { return nullptr; }\n")
     ("al_bytes_read_file" "inline std::string al_bytes_read_file(const std::string&) { return {}; }\n")))
-
 ;; Emit string builder helpers. Each push consumes its by-value `Strbuf` argument and returns the extended builder.
 (def- xar-cpp-prelude-strbuf ((used map)) -> str
   (xar-cge-m-prelude used
@@ -929,7 +919,6 @@
                           "  else f = x.is_int() ? static_cast<float>(static_cast<int64_t>(x)) : static_cast<float>(static_cast<double>(x));\n"
                           "  return std::move(sb.add_le(std::bit_cast<uint32_t>(f), 4));\n"
                           "}\n")))
-
 ;; Emit parser, system, actor, parallel and math runtime helpers.
 (def- xar-cpp-prelude-runtime ((used map)) -> str
   (xar-cge-m-prelude used
@@ -971,7 +960,6 @@
     ("al_ceil" "inline double al_ceil(double x) { return std::ceil(x); }\n")
     ("al_round" "inline double al_round(double x) { return std::round(x); }\n")
     ("al_jit_call" "template <typename... Args> inline AlVal al_jit_call(Args&&...) { return {}; }\n")))
-
 ;; Emit variant access and predicates after dynamic values and boxes.
 (def- xar-cpp-prelude-variants ((used map)) -> str
   (xar-cge-m-prelude used
@@ -1008,7 +996,6 @@
                  "}\n")
     ("al_is" "template <typename T, typename U> inline bool al_is(const U& x) { return al_get_if<T>(x) != nullptr; }\n"
              "template <template <typename...> class V, typename U> inline bool al_is(const U& x) { return al_get_if<V>(x) != nullptr; }\n")))
-
 ;; Emit selected C++20 helpers in declaration dependency order.
 (def xar-cpp-prelude-code (used)
   (cat
@@ -1024,13 +1011,11 @@
     (xar-cpp-prelude-strbuf used)
     (xar-cpp-prelude-runtime used)
     (xar-cpp-prelude-variants used)))
-
 ;; Advance `i` past C++ identifier characters `[A-Za-z0-9_]` starting inside `s`.
 (def xar-cpp-scan-ident-end (s i n)
   (if (and (fx< i n) (xar-is-alnum-or-under (at s i)))
     (xar-cpp-scan-ident-end s (fx+ i 1) n)
     i))
-
 ;; Single linear scan over `body` jumping directly between `"al_"` tokens via `string-find` to detect all referenced `al_*` helpers in one pass.
 (def xar-cpp-scan-al-loop (body pos n hset acc)
   (let ((hit (string-find body "al_" pos)))
@@ -1044,7 +1029,6 @@
                        (if (and (has hset tok) (or next-ok (xar-fpx-helper-name-p tok))) (put acc tok t) acc))
                      acc)))
         (xar-cpp-scan-al-loop body end n hset acc2)))))
-
 ;; Single linear scan over `body` jumping between `pfx` hits to detect the prelude types in `tset`, all of which start
 ;; with `pfx`: `"Al"` for `AlVal`/`AlSym`/`AlPid`/`AlPair`/`AlMap`/`AlBox`, `"Strbuf"` for the string builder.
 (def xar-cpp-scan-altypes-loop (body pos n (pfx str) tset acc)
@@ -1058,7 +1042,6 @@
                        (if (has tset tok) (put acc tok t) acc))
                      acc)))
         (xar-cpp-scan-altypes-loop body end n pfx tset acc2)))))
-
 ;; Emit typed IEEE floating-point helpers, using the float overload for the binary32 FMA.
 (def- xar-cpp-fpx-prelude ((used map)) -> str
   (xar-cge-m-prelude used
@@ -1091,7 +1074,6 @@
       "  // Add half minus one, plus the retained bit for ties-to-even.\n"
       "  uint32_t rounded = (mant + ((1u << (shift - 1)) - 1) + ((mant >> shift) & 1)) >> shift;\n"
       "  return sign | (base + rounded);\n}\n")))
-
 ;; Return the index just past the quoted C++ literal whose opening `q` precedes `i`, honoring backslash escapes.
 (def- xar-cpp-literal-end ((s str) (i i64) (n i64) (q i64)) -> i64
   (cond
@@ -1099,11 +1081,9 @@
     ((fx= (at s i) q) (fx+ i 1))
     ((fx= (at s i) 92) (xar-cpp-literal-end s (fx+ i 2) n q))
     (t (xar-cpp-literal-end s (fx+ i 1) n q))))
-
 ;; Return the index just past the next `pat` at or after `i`, or `n` when there is none.
 (def- xar-cpp-past ((s str) (pat str) (i i64) (n i64)) -> i64
   (let ((hit (string-find s pat i))) (if (fx< hit 0) n (fx+ hit (len pat)))))
-
 ;; Copy rendered C++ `s` with every comment and quoted literal replaced by a space, so a scan for prelude names sees
 ;; code only. A `'` after an identifier character is a digit separator, not a quote.
 (def- xar-cpp-code-only ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> str
@@ -1120,7 +1100,6 @@
       (if (fx= end i)
         (xar-cpp-code-only s (fx+ i 1) n seg acc)
         (xar-cpp-code-only s end n end (cons " " (xar-cge-flush s seg i acc)))))))
-
 ;; Compute transitive helper/type dependencies via single-pass linear scanning and emit the selective C++20 runtime prelude.
 (def xar-cpp-render-prelude (text)
   (let* ((body (xar-cpp-code-only text 0 (len text) 0 nil))
@@ -1177,11 +1156,9 @@
         "static_assert(sizeof(std::size_t) >= 8, \"Alien C++20 render prelude requires a 64-bit target\");\n"
         (xar-cpp-prelude-code u8)
         (xar-cpp-fpx-prelude u8) t21 "\n"))))
-
 ;; Check whether `needle` appears in the tiny `prelude` first before scanning `body`.
 (def xar-cpp-has-in-either (prelude body needle)
   (or (xar-str-contains-p prelude needle) (xar-str-contains-p body needle)))
-
 ;; Emit minimal standard C++20 `#include` headers, probing the small prelude before scanning `body`.
 (def xar-cpp-render-includes (prelude body)
   (let* ((need-any (xar-str-contains-p prelude "std::any"))
@@ -1229,7 +1206,6 @@
       "#include <utility>\n"
       "#include <variant>\n"
       "#include <vector>\n\n")))
-
 ;; Emit the C++20 view summary header comment and optional file-level effect summary.
 (def xar-cpp-render-banner (stats)
   (let* ((df (at stats 0))
@@ -1242,21 +1218,18 @@
          (eff (xar-format-effects stats))
          (eff-line (if (null eff) "" (cat "// effects: " eff "\n"))))
     (cat head eff-line "\n")))
-
 ;; Record a PascalCase declared type name in `stbl`'s scope-keyed `__cpp_decl_types_*` set for C-C3 template-param disambiguation.
 (def xar-cpp-record-decl-type (mod-pfx pname stbl)
   (let* ((key (if (null mod-pfx) "__cpp_decl_types_top" (cat "__cpp_decl_types_" mod-pfx)))
          (cur (get stbl key))
          (m (if (null cur) (map) cur)))
     (put stbl key (put m pname t))))
-
 ;; Extract field type expressions (or `nil` for untyped fields) from a struct/variant field list.
 (def xar-cpp-extract-field-tys (fields acc)
   (if (not (pairp fields))
     (reverse acc)
     (bind (_fs has-ty ty) (xar-split-typed-item (car fields))
       (xar-cpp-extract-field-tys (cdr fields) (cons (if has-ty ty nil) acc)))))
-
 ;; Register `<struct>-<field>` accessor mappings (and boxed field flags for `->` access) in `stbl`.
 (def xar-cpp-prescan-struct-accs (mod-pfx slow fields box-set kw stbl)
   (if (not (pairp fields))
@@ -1276,16 +1249,13 @@
                                     (has box-set hn))))))
              (s2 (if is-bx (xar-cpp-put-in s1 "__cpp_acc_boxed" akey t) s1)))
         (xar-cpp-prescan-struct-accs mod-pfx slow (cdr fields) box-set kw s2)))))
-
 ;; Set `key` to `val` in the nested prescan table `stbl[tbl]`, creating that table on first use.
 (def- xar-cpp-put-in (stbl tbl key val)
   (let ((m0 (get stbl tbl)))
     (put stbl tbl (put (if (null m0) (map) m0) key val))))
-
 ;; Register a qualified predicate entry `(cons mod-pfx pshort)` under `pkey` in `stbl["__cpp_preds"]`.
 (def xar-cpp-put-pred (pkey mod-pfx pshort stbl)
   (xar-cpp-put-in stbl "__cpp_preds" pkey (cons mod-pfx pshort)))
-
 ;; Collect lowercased names of all `struct`/`defstruct`/`data`/`deftype` declared in a scope for boxed-accessor prescan.
 (def xar-cpp-prescan-scope-types (forms acc)
   (if (null forms)
@@ -1299,7 +1269,6 @@
         (bind (_ts traw _tps) (xar-split-type-hdr (cadr f))
           (xar-cpp-prescan-scope-types (cdr forms) (put acc (string-downcase traw) t)))
         (xar-cpp-prescan-scope-types (cdr forms) acc)))))
-
 ;; Record C++20 generic/single/renamed ADT variant metadata, owner types, field types, qualified predicates, and declared type names in `stbl`.
 (def xar-cpp-prescan-data-variants (vs mod-pfx tlow tname tps is-multi tarity box-set kw stbl)
   (if (not (pairp vs))
@@ -1336,7 +1305,6 @@
            (pkey (if (null mod-pfx) (cat vlow "-p") (cat mod-pfx "/" vlow "-p")))
            (s4 (xar-cpp-put-pred pkey mod-pfx vshort s3)))
       (xar-cpp-prescan-data-variants (cdr vs) mod-pfx tlow tname tps is-multi tarity box-set kw s4))))
-
 ;; Prescan C++20 structs, ADTs, type aliases, field accessors, qualified predicates, `-> bool` functions, and param types into `stbl`.
 ;; `undef-tys` holds this scope's types that aren't defined yet, so each declaration only removes its own name.
 (def xar-cpp-prescan-extras-loop (forms mod-pfx kw stbl cases undef-tys)
@@ -1437,12 +1405,10 @@
                                   s4)))
                        (xar-cpp-prescan-extras-loop rem mod-pfx kw s5 cases undef-tys)))))))
             (t (xar-cpp-prescan-extras-loop rem mod-pfx kw stbl cases undef-tys))))))))
-
 ;; Entrypoint for C++20 extra prescan collecting scope types, aliases, accessors, predicates, and function signatures.
 (def xar-cpp-prescan-extras (forms mod-pfx kw stbl cases)
   (let ((stys (xar-cpp-prescan-scope-types forms (map))))
     (xar-cpp-prescan-extras-loop forms mod-pfx kw stbl cases stys)))
-
 ;; Full C++20 rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling, scope ordering, forward
 ;; decls, single-pass prelude, the checked exact-numeric preamble, includes, and UTF-8 hygiene.
 (def xar-render-cpp-program-full (forms0 annotate cases docs)

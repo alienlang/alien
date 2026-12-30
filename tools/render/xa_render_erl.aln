@@ -1,12 +1,10 @@
 ;;; Erlang names, types, expressions and patterns.
-
 ;; Erlang reserved keywords (OTP 27+, including maybe/else)
 (def xar-erl-kw () -> map
   (xar-list-to-set
     (list "after" "and" "andalso" "band" "begin" "bnot" "bor" "bsl" "bsr" "bxor"
           "case" "catch" "cond" "div" "end" "fun" "if" "let" "not" "of" "or"
           "orelse" "receive" "rem" "try" "when" "xor" "maybe" "else")))
-
 ;; Auto-imported Erlang BIFs that user-defined top-level functions must not shadow
 (def xar-erl-bifs ()
   (xar-list-to-set
@@ -31,7 +29,6 @@
           "setelement" "size" "spawn" "spawn_link" "spawn_monitor" "spawn_opt"
           "split_binary" "statistics" "term_to_binary" "throw" "time" "tl"
           "trunc" "tuple_size" "tuple_to_list" "unlink" "unregister" "whereis")))
-
 ;; Reserved helper names emitted by this renderer
 (def xar-erl-helper-names ()
   (list "al_truthy" "al_assert" "al_div" "al_mod" "al_wrap" "al_equal" "al_eq"
@@ -40,27 +37,23 @@
         "al_str" "al_int" "al_f64" "al_f64_trunc" "al_f32_round" "al_is_f64" "al_sym" "al_vec_sum" "al_apply" "al_future"
         "al_force" "al_try" "al_while" "al_pairp" "al_null" "al_vecp" "al_futurep"
         "al_toplevel"))
-
 ;; Check whether an ASCII byte is a lowercase letter `a`..`z` for Erlang atom/variable classification.
 (def xar-erl-is-lower (cc) (and (fx>= cc 97) (fx<= cc 122)))
 ;; Check whether an ASCII byte is an uppercase letter `A`..`Z` for Erlang variable classification.
 (def xar-erl-is-upper (cc) (and (fx>= cc 65) (fx<= cc 90)))
 ;; Check whether an ASCII byte is an ASCII digit `0`..`9`.
 (def xar-erl-is-digit (cc) (and (fx>= cc 48) (fx<= cc 57)))
-
 ;; Lowercase an ASCII uppercase byte and return it as a 1-byte string for Erlang atom sanitization.
 (def xar-erl-low-cc (cc)
   (if (xar-erl-is-upper cc)
     (bytes-byte (fx+ cc 32))
     (bytes-byte cc)))
-
 ;; Format a byte as an Erlang `\x{NN}` escape for control characters or non-UTF-8 raw bytes.
 (def xar-erl-hex-esc (cc)
   (cat "\\x{"
        (xar-hex-nibble (fxand (fxshr cc 4) 15))
        (xar-hex-nibble (fxand cc 15))
        "}"))
-
 ;; Valid Erlang string / single-quoted atom escaper (handles UTF-8 and raw bytes)
 (def xar-erl-escape-quoted-loop (s i n qcc seg acc)
   (if (fx>= i n)
@@ -87,15 +80,12 @@
              (xar-erl-escape-quoted-loop s (fx+ i 1) n qcc (fx+ i 1)
                (cons (xar-erl-hex-esc cc) (xar-cge-flush s seg i acc))))))
         (t (xar-erl-escape-quoted-loop s (fx+ i 1) n qcc seg acc))))))
-
 ;; Wrap a byte string as a double-quoted Erlang string literal with lossless UTF-8 and raw-byte escaping.
 (def xar-erl-escape-str (s)
   (xar-erl-escape-quoted-loop s 0 (len s) 34 0 nil))
-
 ;; Wrap a raw symbol string as a single-quoted Erlang atom literal with lossless escaping.
 (def xar-erl-escape-atom-q (s)
   (xar-erl-escape-quoted-loop s 0 (len s) 39 0 nil))
-
 ;; Check if raw string is a valid bare unquoted Erlang atom
 (def xar-erl-bare-atom-chars-p (s i n)
   (if (fx>= i n)
@@ -104,7 +94,6 @@
       (if (or (xar-erl-is-lower cc) (xar-erl-is-digit cc) (fx= cc 95))
         (xar-erl-bare-atom-chars-p s (fx+ i 1) n)
         nil))))
-
 ;; Check whether a raw string is a valid unquoted Erlang atom that does not collide with Erlang keywords.
 (def xar-erl-bare-atom-p (s kw)
   (let ((n (len s)))
@@ -112,14 +101,12 @@
          (xar-erl-is-lower (at s 0))
          (xar-erl-bare-atom-chars-p s 1 n)
          (not (has kw s)))))
-
 ;; Compute a deterministic 32-bit FNV-1a hash of byte string `s` using 61-bit fixnum arithmetic.
 (def xar-fnv1a-loop (s i n h)
   (if (fx>= i n)
     h
     (xar-fnv1a-loop s (fx+ i 1) n
       (fxand (fx* (fxxor h (at s i)) 16777619) 4294967295))))
-
 ;; Format a 32-bit FNV-1a hash as 8 lowercase hexadecimal digits for deterministic long-atom suffixes.
 (def xar-hash-hex8 (s)
   (let ((h (xar-fnv1a-loop s 0 (len s) 2166136261)))
@@ -131,7 +118,6 @@
          (xar-hex-nibble (fxand (fxshr h 8) 15))
          (xar-hex-nibble (fxand (fxshr h 4) 15))
          (xar-hex-nibble (fxand h 15)))))
-
 ;; Measure the BEAM UTF-8 byte length of an escaped Erlang atom (valid UTF-8 sequences keep their
 ;; byte length; ill-formed bytes `>= 128` escape to `\x{XX}` which occupies 2 UTF-8 bytes in BEAM).
 (def xar-erl-atom-utf8-len (s i n acc)
@@ -144,7 +130,6 @@
           (if (fx> k 0)
             (xar-erl-atom-utf8-len s (fx+ i k) n (fx+ acc k))
             (xar-erl-atom-utf8-len s (fx+ i 1) n (fx+ acc 2))))))))
-
 ;; Find the largest raw byte prefix offset of `s` whose BEAM UTF-8 atom length does not exceed `lim`,
 ;; never splitting a valid multi-byte UTF-8 sequence.
 (def xar-erl-atom-utf8-cut (s i n lim acc)
@@ -163,7 +148,6 @@
                (xar-erl-atom-utf8-cut s (fx+ i k) n lim (fx+ acc k))))
             ((fx> (fx+ acc 2) lim) i)
             (t (xar-erl-atom-utf8-cut s (fx+ i 1) n lim (fx+ acc 2)))))))))
-
 ;; Cap an Erlang atom or identifier string to `max-len` BEAM UTF-8 bytes (below BEAM's 255-byte hard
 ;; limit) by keeping a sequence-safe prefix plus a deterministic `_h<8hex>` suffix.
 (def xar-erl-cap-atom (s max-len)
@@ -172,7 +156,6 @@
       s
       (let ((cut (xar-erl-atom-utf8-cut s 0 n (fx- max-len 10) 0)))
         (cat (sub s 0 cut) "_h" (xar-hash-hex8 s))))))
-
 ;; Render an Alien symbol as a bare Erlang atom when valid, or a single-quoted Erlang atom otherwise,
 ;; capping BEAM UTF-8 atom length safely below BEAM's 255-byte limit.
 (def xar-erl-atom-lit (raw kw)
@@ -180,7 +163,6 @@
     (if (xar-erl-bare-atom-p r kw)
       r
       (xar-erl-escape-atom-q r))))
-
 ;; Sanitize raw Alien identifier to lowercase unquoted Erlang atom base
 (def xar-erl-san-atom-loop (s i n acc)
   (if (fx>= i n)
@@ -198,7 +180,6 @@
         (t
          (let ((tok (xar-san-special cc nil (not (null acc)))))
            (xar-erl-san-atom-loop s (fx+ i 1) n (cons tok acc))))))))
-
 ;; Ensure a sanitized Erlang atom starts with a lowercase letter (prefixing `a_`), stays safely below
 ;; BEAM's 255-char atom cap, and avoids Erlang keywords by appending `_`.
 (def xar-erl-fix-atom-head (s kw)
@@ -207,25 +188,21 @@
          (s2 (if (xar-erl-is-lower c0) s1 (cat "a_" s1)))
          (s3 (xar-erl-cap-atom s2 220)))
     (if (has kw s3) (cat s3 "_") s3)))
-
 ;; Compute the base lowercase unquoted Erlang atom name for an Alien identifier, mapping `_` to `a_wild`.
 (def xar-erl-san-atom-base (raw kw)
   (if (equal raw "_")
     "a_wild"
     (xar-erl-fix-atom-head (xar-erl-san-atom-loop raw 0 (len raw) nil) kw)))
-
 ;; Sanitize and `_`-join dot-separated module path segments into a single lowercase Erlang atom.
 (def xar-erl-mod-segs-loop (segs kw acc)
   (if (null segs)
     (xar-erl-fix-atom-head (string-join (reverse acc) "_") kw)
     (xar-erl-mod-segs-loop (cdr segs) kw
       (cons (xar-erl-san-atom-base (car segs) kw) acc))))
-
 ;; Convert a dotted Alien module name into a valid unquoted Erlang module atom.
 (def xar-erl-mod-atom (mraw kw)
   (let ((segs (xar-split-dot-loop mraw 0 (len mraw) 0 nil)))
     (xar-erl-mod-segs-loop segs kw nil)))
-
 ;; Precompute base Erlang atom identifiers and a raw-to-base map in one pass so collision assignment avoids re-sanitizing symbols.
 (def xar-erl-mangle-bases-and-map (names kw bases bmap)
   (if (null names)
@@ -233,7 +210,6 @@
     (let* ((raw (car names))
            (b (xar-erl-san-atom-base raw kw)))
       (xar-erl-mangle-bases-and-map (cdr names) kw (put bases b t) (put bmap raw b)))))
-
 ;; Assign unique Erlang atom identifiers across all symbols while populating the `scache` memo table.
 (def xar-erl-mangle-assign2 (names kw bases bmap taken ov scache udefs)
   (if (null names)
@@ -247,13 +223,11 @@
         (let ((cand (xar-mangle-fresh b 2 taken bases)))
           (xar-erl-mangle-assign2 (cdr names) kw bases bmap (put taken cand raw)
             (put ov (cat "mg: " raw) cand) (put scache raw cand) udefs))))))
-
 ;; Seed the Erlang mangling table with auto-imported BIF names marked `'bif` so only user-defined functions of the same name get suffixed.
 (def xar-erl-mark-bifs (ks taken)
   (if (null ks)
     taken
     (xar-erl-mark-bifs (cdr ks) (put taken (car ks) 'bif))))
-
 ;; Collect user-defined function, macro, and `defvar` names across top-level and module forms to protect Erlang BIFs and helpers.
 (def xar-erl-collect-all-udefs (stk acc)
   (if (null stk)
@@ -271,7 +245,6 @@
         ((and (eq (car f) 'module) (pairp (cdr f)))
          (xar-erl-collect-all-udefs (xar-append-fast (cddr f) rest) acc))
         (t (xar-erl-collect-all-udefs rest acc))))))
-
 ;; Build the per-program Erlang keyword, `scache`, and injective atom mangling map preventing symbol, BIF, and `al_*` helper collisions.
 (def xar-erl-build-mangle (forms stbl)
   (let* ((kw00 (put (xar-erl-kw) "qm-on" t))
@@ -283,7 +256,6 @@
     (bind (bases bmap) (xar-erl-mangle-bases-and-map names kw0 (map) (map))
       (bind (taken ov scache) (xar-erl-mangle-assign2 names kw0 bases bmap taken0 (map) (map) udefs)
         (put (xar-mangle-marks (map-keys taken) (xar-merge-map kw0 ov)) 'scache scache)))))
-
 ;; Look up the injective mangled Erlang atom via `scache` fast path, `mg:` override, or base atom sanitization.
 (def xar-erl-atom-ident (raw kw)
   (let* ((sc (get kw 'scache))
@@ -294,7 +266,6 @@
         (if (not (null hit))
           hit
           (xar-erl-san-atom-base raw kw))))))
-
 ;; Sanitize Alien variable name to valid Erlang variable ([A-Z_][A-Za-z0-9_]*)
 (def xar-erl-var-loop (s i n cap-next acc)
   (if (fx>= i n)
@@ -313,7 +284,6 @@
         (t
          (let ((tok (xar-san-special cc t (not (null acc)))))
            (xar-erl-var-loop s (fx+ i 1) n t (cons tok acc))))))))
-
 ;; Convert an Alien variable name into a valid Erlang variable base matching `[A-Z_][A-Za-z0-9_]*`,
 ;; capping length safely below BEAM's 255-char limit.
 (def xar-erl-var-base (raw)
@@ -331,11 +301,9 @@
                     ((xar-erl-is-lower (at b 0)) (cat (xar-cap-cc (at b 0)) (sub b 1 (len b))))
                     (t (cat "V" b))))))))
     (if (fx> (len res) 220) (xar-erl-cap-atom res 220) res)))
-
 ;; Erlang env: (vec rmap used kw curmod aliases unqual funs vars)
 (def xar-erl-env-make (rmap used kw curmod aliases unqual funs vars)
   (vec rmap used kw curmod aliases unqual funs vars))
-
 ;; Read the local variable rename map slot from an Erlang renderer environment vector.
 (def xar-erl-env-rmap (e) (at e 0))
 ;; Read the set of already-allocated Erlang variable names from an Erlang environment vector.
@@ -352,7 +320,6 @@
 (def xar-erl-env-funs (e) (at e 6))
 ;; Read the prescanned zero-arity `defvar` thunk table slot from an Erlang environment vector.
 (def xar-erl-env-vars (e) (at e 7))
-
 ;; Return a copy of an Erlang environment with an updated set of allocated variable names, reusing `e` when unchanged.
 (def xar-erl-env-with-used (e used)
   (if (eq (xar-erl-env-used e) used)
@@ -360,12 +327,10 @@
     (xar-erl-env-make (xar-erl-env-rmap e) used (xar-erl-env-kw e)
       (xar-erl-env-curmod e) (xar-erl-env-aliases e) (xar-erl-env-unqual e)
       (xar-erl-env-funs e) (xar-erl-env-vars e))))
-
 ;; Return a copy of an Erlang environment with updated current module, import aliases, and unqualified imports.
 (def xar-erl-env-with-mod (e curmod aliases unqual)
   (xar-erl-env-make (xar-erl-env-rmap e) (xar-erl-env-used e) (xar-erl-env-kw e)
     curmod aliases unqual (xar-erl-env-funs e) (xar-erl-env-vars e)))
-
 ;; Allocate a fresh single-assignment Erlang variable for a binding (keeping `_` blank) and record it in the scope.
 (def xar-erl-alloc-var (raw-sym env)
   (let ((raw (if (symbolp raw-sym) (str raw-sym) "_v")))
@@ -380,20 +345,17 @@
           (xar-erl-env-make nrmap nused (xar-erl-env-kw env)
             (xar-erl-env-curmod env) (xar-erl-env-aliases env) (xar-erl-env-unqual env)
             (xar-erl-env-funs env) (xar-erl-env-vars env)))))))
-
 ;; Allocate a fresh synthetic Erlang temporary variable (e.g. `AlCond_1`, `Result_1`) and mark it used.
 (def xar-erl-fresh-tmp (pfx env)
   (let* ((used (xar-erl-env-used env))
          (chosen (xar-ts-fresh-imp-id pfx 1 used)))
     (values chosen (xar-erl-env-with-used env (put used chosen t)))))
-
 ;; Float literal normalizer (Erlang requires digits on both sides of '.', no NaN/Inf literals)
 (def xar-erl-find-char-loop (s i n cc)
   (cond
     ((fx>= i n) -1)
     ((fx= (at s i) cc) i)
     (t (xar-erl-find-char-loop s (fx+ i 1) n cc))))
-
 ;; Normalize numeric string syntax to satisfy Erlang's strict float grammar requiring digits on both sides of `.`.
 (def xar-erl-fix-float-str (s)
   (let* ((n (len s))
@@ -415,7 +377,6 @@
       ((and (fx>= epos 0) (fx= (fx+ dot 1) epos))
        (cat (sub s 0 (fx+ dot 1)) "0" (sub s epos n)))
       (t s))))
-
 ;; Render an f64 literal for Erlang, mapping NaN and +/-Inf to tagged `{'$al_nf', ...}` tuples since BEAM rejects non-finite floats.
 (def xar-erl-f64-lit (x)
   (let ((t0 (str x)))
@@ -424,7 +385,6 @@
       ((equal t0 "inf") "{'$al_nf', pos_inf}")
       ((equal t0 "-inf") "{'$al_nf', neg_inf}")
       (t (xar-erl-fix-float-str t0)))))
-
 ;; Render a compacted single-line `% Alien: (...)` source annotation comment for `--annotate` mode.
 (def xar-erl-annotate-line (form)
   (if (xar-t11-synth-def-p form)
@@ -432,7 +392,6 @@
     (let* ((raw (format-sexp (xar-t11-src-view form)))
            (cmp (xar-compact-str-loop raw 0 (len raw) 0 nil nil)))
       (cat "% Alien: " cmp "\n"))))
-
 ;; Verify whether a file contains exactly one top-level `(module ...)` form and no sibling top-level forms.
 (def xar-erl-detect-single-mod-loop (forms found)
   (if (null forms)
@@ -446,22 +405,18 @@
             (null found))
         (xar-erl-detect-single-mod-loop (cdr forms) (string-downcase (str (cadr f))))
         nil))))
-
 ;; Return the lowercased name of the sole top-level `(module ...)` form, or nil if the file has multiple/other top-level forms.
 (def xar-erl-single-mod (forms)
   (xar-erl-detect-single-mod-loop forms nil))
-
 ;; Check whether a module name is the file's sole top-level module so its definitions omit redundant `mod__` prefixes.
 (def xar-erl-is-single-mod-p (mlow stbl)
   (and (not (null mlow)) (not (null stbl)) (equal (get stbl "__erl_single_mod") mlow)))
-
 ;; Compute a function or record's Erlang atom name, prefixing `mod__` when multiple modules share one Erlang module.
 (def xar-erl-flat-fn-name (raw curmod kw stbl)
   (let ((base (xar-erl-atom-ident raw kw)))
     (if (or (null curmod) (xar-erl-is-single-mod-p curmod stbl))
       base
       (xar-erl-fix-atom-head (cat (xar-erl-mod-atom curmod kw) "__" base) kw))))
-
 ;; Compute a function's Erlang arity from its parameter list, skipping the `&rest` marker itself so a
 ;; variadic tail counts as the single list argument callers pack it into.
 (def xar-erl-count-params-loop (ps is-macro acc)
@@ -473,7 +428,6 @@
        (xar-erl-count-params-loop (cdr ps) is-macro (fx+ acc 1))))
     ((symbolp ps) (fx+ acc 1))
     (t acc)))
-
 ;; Return the number of fixed leading parameters of a variadic function or `defmacro`, or -1 when the
 ;; parameter list is fixed-arity. A dotted tail `(a . xs)` counts as variadic only for `defmacro`, so
 ;; ordinary dotted-tail functions keep the same shape Python, JS, TS, Rust, and Go give them.
@@ -486,7 +440,6 @@
        (xar-fn-fixed-arity (cdr ps) allow-dot (fx+ acc 1))))
     ((symbolp ps) (if allow-dot acc -1))
     (t -1)))
-
 ;; Bind function or lambda parameters to fresh Erlang variables while collecting `-spec` types,
 ;; refinement predicates, and `!unique` notes (skipping the `&rest` marker itself).
 (def xar-erl-bind-params-ex (ps is-macro env stbl acc-n acc-t acc-p acc-u)
@@ -510,14 +463,12 @@
        (values (reverse (cons nm acc-n)) (reverse (cons nil acc-t)) (reverse acc-p) (reverse acc-u) env2)))
     (t
      (values (reverse acc-n) (reverse acc-t) (reverse acc-p) (reverse acc-u) env))))
-
 ;; Render a list of Alien type expressions into Erlang `-type`/`-spec` syntax strings.
 (def xar-erl-render-type-list (tys env stbl tpset acc)
   (if (not (pairp tys))
     (reverse acc)
     (xar-erl-render-type-list (cdr tys) env stbl tpset
       (cons (xar-erl-render-type (car tys) env stbl tpset) acc))))
-
 ;; Resolve a user type reference in Erlang across module-qualified, module-local, and imported scopes,
 ;; returning `(values rendered-name is-remote)`.
 (def xar-erl-resolve-type-atom (raw env stbl)
@@ -548,12 +499,10 @@
                   (xar-mod-has-type-p tm low stbl)))
            (values (xar-erl-flat-fn-name raw (get (xar-erl-env-unqual env) low) kw stbl) nil))
           (t (values (xar-erl-atom-ident low kw) nil)))))))
-
 ;; Convert a type parameter name to a valid Erlang type variable, mapping bare `_` to `_V` so `erlc` never rejects `-type t(_)`.
 (def xar-erl-tvar-name (tp)
   (let ((v (xar-erl-var-base tp)))
     (if (equal v "_") "_V" v)))
-
 ;; Translate an Alien gradual type expression into idiomatic Erlang Dialyzer type syntax (`integer()`, `list(...)`, `fun(...)`, etc.).
 (def xar-erl-render-type (ty0 env stbl tpset)
   (let ((ty (xar-canon-or-nil-ty ty0))
@@ -648,7 +597,6 @@
                 (let ((ts (xar-erl-render-type-list args env stbl eff-tp nil)))
                   (cat tatom "(" (string-join ts ", ") ")"))))))))
       (t "any()"))))
-
 ;; Return the declared parameter count of a `(fn (T1 ... Tk) R)` or `(function ...)` type, or -1 otherwise.
 (def- xar-erl-fn-type-arity (ty) -> i64
   (let ((t0 (xar-t21-bor-erase ty)))
@@ -658,7 +606,6 @@
              (or (null (cadr t0)) (xar-proper-list-p (cadr t0))))
       (xar-erl-count-params-loop (cadr t0) nil 0)
       -1)))
-
 ;; Collect a map of `param-index -> fn-arity` for function-typed parameters in `ps` (skipping `&rest`).
 (def- xar-erl-param-fn-arities (ps (idx i64) acc)
   (cond
@@ -670,7 +617,6 @@
        (let ((ar (if has-ty (xar-erl-fn-type-arity ty) -1)))
          (xar-erl-param-fn-arities (cdr ps) (fx+ idx 1)
            (if (fx>= ar 0) (put (if (null acc) (map) acc) idx ar) acc)))))))
-
 ;; Prescan declarations for arity/thunk tables and the deduplicated `-export([...])` list.
 ;; Impl members and trait forwarders are public independently of the enclosing module's exports.
 (def xar-erl-collect-funs-loop (forms curmod mod-ctx kw stbl funs vars exps exp-seen)
@@ -747,11 +693,9 @@
                     (vars1 (put vars key ename)))
                (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl funs1 vars1 exps exp-seen)))
             (t (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl funs vars exps exp-seen))))))))
-
 ;; Insert a list of exported `name/arity` keys into the export deduplication map.
 (def xar-erl-add-seen-list (xs m)
   (if (null xs) m (xar-erl-add-seen-list (cdr xs) (put m (car xs) t))))
-
 ;; Resolve a symbol call target to an Erlang local function, flattened inline-module function, or remote `mod:fn` call.
 (def xar-erl-resolve-call-target (raw env stbl)
   (let* ((kw (xar-erl-env-kw env))
@@ -781,7 +725,6 @@
                (xar-erl-flat-fn-name raw tm kw stbl)
                (cat (xar-erl-mod-atom tm kw) ":" (xar-erl-atom-ident raw kw)))))
           (t (xar-erl-atom-ident raw kw)))))))
-
 ;; Look up a prescanned metadata entry (`pfx` + module-qualified or bare key) in `env`'s `funs` table.
 (def- xar-erl-lookup-fun-meta ((pfx str) (raw str) env stbl)
   (let* ((funs (xar-erl-env-funs env))
@@ -809,12 +752,10 @@
              (if (not (null tm))
                (get funs (cat pfx tm "/" low))
                (get funs (cat pfx low))))))))))
-
 ;; Look up the fixed leading parameter count of a variadic function or `defmacro` (`&rest` or dotted
 ;; tail) in scope, returning nil for fixed-arity callees.
 (def xar-erl-lookup-var-macro (raw env stbl)
   (xar-erl-lookup-fun-meta "__var_macro_" raw env stbl))
-
 ;; Split rendered call arguments into `k` fixed leading arguments (padding with `nil` if short) plus
 ;; one Erlang list packing all remaining variadic arguments for a `&rest` macro call.
 (def xar-erl-pack-var-args (avals k acc)
@@ -825,14 +766,12 @@
      (xar-erl-pack-var-args nil (fx- k 1) (cons "nil" acc)))
     (t
      (xar-erl-pack-var-args (cdr avals) (fx- k 1) (cons (car avals) acc)))))
-
 ;; Pack an Erlang call's trailing arguments into one list after `k` fixed leading arguments, leaving
 ;; a fixed-arity callee and an under-applied call untouched.
 (def xar-erl-pack-rest-args (avals k)
   (if (or (fx< k 0) (fx< (xar-proper-list-len avals) k))
     avals
     (xar-erl-pack-var-args avals k nil)))
-
 ;; Look up a `defvar` binding in scope so value references emit a zero-arity thunk call `var()`.
 (def xar-erl-lookup-var-def (raw env)
   (let* ((vars (xar-erl-env-vars env))
@@ -848,11 +787,9 @@
          (if (not (null tm))
            (get vars (cat tm "/" low))
            (get vars low)))))))
-
 ;; Resolve ADT variant tag atom (clean idiomatic lowercase atom: None -> none, WorkResult -> work_result)
 (def xar-erl-adt-tag (vmem kw)
   (xar-erl-atom-ident vmem kw))
-
 ;; Resolve struct record name atom, keeping a top-level name whose own text contains a slash
 ;; (`|S/a|` -> `s_div_a`) intact instead of reading it as a `module/member` record.
 (def xar-erl-struct-rec-name (raw env stbl)
@@ -867,7 +804,6 @@
                 (mem (sub key (fx+ sl 1) (len key))))
             (xar-erl-flat-fn-name mem tm kw stbl))
           (xar-erl-atom-ident (if (equal (string-downcase raw) key) raw key) kw))))))
-
 ;; Render a quoted list as an Erlang `[...]` list literal, using `[... | Tail]` syntax on improper/dotted tails.
 (def xar-erl-quote-list (xs kw acc)
   (cond
@@ -877,7 +813,6 @@
     (t
      (let ((tail-s (xar-erl-render-quote xs kw)))
        (cat "[" (string-join (reverse acc) ", ") " | " tail-s "]")))))
-
 ;; Render a scalar quoted Alien datum into Erlang syntax.
 (def- xar-erl-render-quote-atom (q kw) -> str
   (cond
@@ -888,7 +823,6 @@
     ((stringp q) (xar-erl-escape-str q))
     ((symbolp q) (xar-erl-atom-lit (str q) kw))
     (t (xar-erl-escape-str (format-sexp q)))))
-
 ;; Render quoted Alien data into Erlang literals iteratively without stack overflow or O(D^3) indentation blowup.
 (def xar-erl-render-quote (q kw)
   (let ((cfg (vec "[" "]" "{al_vec, [" "]}" "[]" 'erl-bar "[" " | " "]")))
@@ -898,14 +832,12 @@
         (let ((s (xar-fmt-delim "[" "]" items "    " nil 100)))
           (if is-vec (cat "{al_vec, " s "}") s)))
       cfg)))
-
 ;; Quasiquote renderer: tracks nesting depth so (unquote x) and (unquote-splicing xs) evaluate only at depth 1.
 (def xar-erl-qq-list-has-splice-p (xs)
   (cond
     ((not (pairp xs)) nil)
     ((and (pairp (car xs)) (symbolp (car (car xs))) (eq (car (car xs)) 'unquote-splicing)) t)
     (t (xar-erl-qq-list-has-splice-p (cdr xs)))))
-
 ;; Render a splice-free quasiquoted list as an Erlang `[...]` (or `[... | Tail]`) list expression while
 ;; threading quasiquote nesting depth.
 (def xar-erl-qq-plain-list (xs env stbl depth acc)
@@ -917,7 +849,6 @@
     (t
      (bind (ts u1) (xar-erl-render-qq-depth xs env stbl depth)
        (values (cat "[" (string-join (reverse acc) ", ") " | " ts "]") u1)))))
-
 ;; Render a depth-1 quasiquoted list containing `unquote-splicing` by concatenating singleton lists and
 ;; spliced subexpressions with `++`.
 (def xar-erl-qq-splice-parts (xs env stbl depth acc)
@@ -934,7 +865,6 @@
     (t
      (bind (ts u1) (xar-erl-render-qq-depth xs env stbl depth)
        (values (cat "(" (string-join (reverse (cons ts acc)) " ++ ") ")") u1)))))
-
 ;; Render a quasiquoted template into Erlang expressions while tracking nesting depth so nested
 ;; quasiquotes emit `[quasiquote, ...]` / `[unquote, ...]` data rather than undefined calls.
 (def xar-erl-render-qq-depth (q env stbl depth)
@@ -972,11 +902,9 @@
           (xar-erl-qq-splice-parts q env stbl depth nil))
          (t (xar-erl-qq-plain-list q env stbl depth nil))))
       (t (values (xar-erl-escape-str (format-sexp q)) u)))))
-
 ;; Render a top-level quasiquoted template (starting at nesting depth 1) into Erlang expressions.
 (def xar-erl-render-qq (q env stbl)
   (xar-erl-render-qq-depth q env stbl 1))
-
 ;; Zero-allocation check whether an Alien head name is guaranteed to evaluate to an Erlang boolean.
 (def- xar-erl-bool-head-p ((hn str)) -> bool
   (if (fx= (len hn) 0)
@@ -998,7 +926,6 @@
       (105 (or (equal hn "i64-vecp") (equal hn "i32-vecp")))
       (117 (equal hn "u8-vecp"))
       (else nil))))
-
 ;; Determine whether an expression statically produces an Erlang boolean so `al_truthy(...)` wrapping can be omitted.
 (def xar-erl-static-bool-p (expr env)
   (cond
@@ -1012,14 +939,12 @@
          ((xar-str-eq2 hn "and" "or")
           (and (xar-proper-list-p (cdr expr)) (xar-erl-all-static-bool-p (cdr expr) env)))
          (t (xar-erl-bool-head-p hn)))))))
-
 ;; Check that every operand in an `and`/`or` argument list is statically boolean so Erlang `andalso`/`orelse` suffices.
 (def xar-erl-all-static-bool-p (xs env)
   (cond
     ((null xs) t)
     ((xar-erl-static-bool-p (car xs) env) (xar-erl-all-static-bool-p (cdr xs) env))
     (t nil)))
-
 ;; Zero-allocation check whether an Alien operator lowers to a legal Erlang `when` guard expression in value position.
 (def- xar-erl-guard-op-p ((hn str)) -> bool
   (if (fx= (len hn) 0)
@@ -1036,12 +961,10 @@
                (equal hn "f64<") (equal hn "f64>") (equal hn "f64<=") (equal hn "f64>=") (equal hn "f64=")
                (equal hn "f64+") (equal hn "f64-") (equal hn "f64*")))
       (else nil))))
-
 ;; Zero-allocation check whether a unary predicate head maps directly to a 1-arg Erlang guard BIF.
 (def- xar-erl-guard-unary-pred-p ((hn str)) -> bool
   (or (equal hn "numberp") (equal hn "symbolp")
       (equal hn "mapp") (equal hn "pidp") (equal hn "stringp")))
-
 ;; Recursively verify that every argument to a candidate Erlang guard operation is itself guard-safe
 ;; under the requested boolean-vs-value guard context.
 (def xar-erl-guard-args-safe-in-p (xs env bool-ctx)
@@ -1050,7 +973,6 @@
     ((pairp xs) (and (xar-erl-guard-safe-in-p (car xs) env bool-ctx)
                      (xar-erl-guard-args-safe-in-p (cdr xs) env bool-ctx)))
     (t nil)))
-
 ;; Check whether an expression is safe in an Erlang `when` guard under `bool-ctx` (`t` for top-level
 ;; boolean guard position where `not`/`and`/`or` lower directly; `nil` for value position).
 (def xar-erl-guard-safe-in-p (expr env bool-ctx)
@@ -1080,19 +1002,16 @@
           (xar-erl-guard-args-safe-in-p args env nil))
          (t nil))))
     (t nil)))
-
 ;; Check whether a `:when` guard expression can be emitted directly in an Erlang `when` clause without
 ;; violating BEAM guard restrictions.
 (def xar-erl-guard-safe-p (expr env)
   (xar-erl-guard-safe-in-p expr env t))
-
 ;; Render a boolean condition expression (always evaluates to true/false)
 (def xar-erl-cond-list (xs env stbl acc)
   (if (null xs)
     (values (reverse acc) (xar-erl-env-used env))
     (bind (s u1) (xar-erl-cond (car xs) env stbl)
       (xar-erl-cond-list (cdr xs) (xar-erl-env-with-used env u1) stbl (cons s acc)))))
-
 ;; Render an expression in Erlang boolean context using `not`/`andalso`/`orelse` and wrapping non-booleans in `al_truthy(...)`.
 (def xar-erl-cond (expr env stbl)
   (let* ((hn (if (and (pairp expr) (symbolp (car expr))) (str (car expr)) ""))
@@ -1113,14 +1032,12 @@
          (if (xar-erl-static-bool-p expr env)
            (values s u1)
            (values (cat "al_truthy(" s ")") u1)))))))
-
 ;; Render each operand of an `and`/`or` guard list in BEAM-legal Erlang `when` guard context.
 (def xar-erl-guard-expr-list (xs env stbl acc)
   (if (null xs)
     (values (reverse acc) (xar-erl-env-used env))
     (bind (s u1) (xar-erl-guard-expr (car xs) env stbl)
       (xar-erl-guard-expr-list (cdr xs) (xar-erl-env-with-used env u1) stbl (cons s acc)))))
-
 ;; Render a guard-safe expression in Erlang `when` context without ever calling local `al_truthy(...)`,
 ;; using inline `((X =/= nil) andalso (X =/= false))` for non-statically-boolean subexpressions.
 (def xar-erl-guard-expr (expr env stbl)
@@ -1147,27 +1064,23 @@
          (if (xar-erl-static-bool-p expr env)
            (values s u1)
            (values (cat "((" s " =/= nil) andalso (" s " =/= false))") u1)))))))
-
 ;; Compute the Cartesian expansion of a pattern argument list so nested `(or ...)` patterns flatten into separate Erlang clauses.
 (def xar-erl-pat-expand-list (pats acc)
   (if (not (pairp pats))
     (list (reverse acc))
     (let ((alts (xar-erl-expand-or-pat (car pats))))
       (xar-erl-pat-expand-list-alts alts (cdr pats) acc nil))))
-
 ;; Helper folding each alternative of a head sub-pattern across the expanded tails of the remaining pattern arguments.
 (def xar-erl-pat-expand-list-alts (alts rem acc out)
   (if (null alts)
     out
     (let ((sub (xar-erl-pat-expand-list rem (cons (car alts) acc))))
       (xar-erl-pat-expand-list-alts (cdr alts) rem acc (xar-append-fast out sub)))))
-
 ;; Flatten all branches of an `(or p1 p2 ...)` pattern into a single list of expanded alternative patterns.
 (def xar-erl-expand-or-list (xs acc)
   (if (null xs)
     acc
     (xar-erl-expand-or-list (cdr xs) (xar-append-fast acc (xar-erl-expand-or-pat (car xs))))))
-
 ;; Expand any `(or ...)` sub-patterns inside an Alien pattern into a list of concrete patterns Erlang `case`/`receive` accepts.
 (def xar-erl-expand-or-pat (pat)
   (cond
@@ -1180,20 +1093,17 @@
      (let ((arg-lists (xar-erl-pat-expand-list (cdr pat) nil)))
        (xar-erl-prepend-head (car pat) arg-lists nil)))
     (t (list pat))))
-
 ;; Re-attach a constructor head symbol to each expanded argument tuple produced by `(or ...)` pattern expansion.
 (def xar-erl-prepend-head (hd arg-lists acc)
   (if (null arg-lists)
     (reverse acc)
     (xar-erl-prepend-head hd (cdr arg-lists) (cons (cons hd (car arg-lists)) acc))))
-
 ;; Render a sequence of sub-patterns into Erlang patterns while threading pattern-local variable bindings for non-linear checks.
 (def xar-erl-pat-list (pats env stbl is-adt pvars acc)
   (if (not (pairp pats))
     (values (reverse acc) env pvars)
     (bind (ps env1 pv1) (xar-erl-render-pat (car pats) env stbl is-adt pvars)
       (xar-erl-pat-list (cdr pats) env1 stbl is-adt pv1 (cons ps acc)))))
-
 ;; Render struct pattern fields as Erlang `#rec{field = Pat}` matches, omitting wildcard `_` slots.
 (def xar-erl-pat-struct-fields (fields args env stbl is-adt pvars kw acc)
   (if (or (not (pairp fields)) (not (pairp args)))
@@ -1205,7 +1115,6 @@
         (bind (ps env1 pv1) (xar-erl-render-pat apat env stbl is-adt pvars)
           (xar-erl-pat-struct-fields (cdr fields) (cdr args) env1 stbl is-adt pv1 kw
             (cons (cat fname " = " ps) acc)))))))
-
 ;; Render an Alien pattern (literals, variables, cons/list/vec, ADT tagged tuples, or `#record{}`) into native Erlang pattern syntax.
 (def xar-erl-render-pat (pat env stbl is-adt pvars)
   (let ((kw (xar-erl-env-kw env)))
@@ -1263,7 +1172,6 @@
                 (values (cat "#" rname "{" (string-join fls ", ") "}") env1 pv1))))
            (t (values "_" env pvars)))))
       (t (values "_" env pvars)))))
-
 ;; Render a list of argument expressions into Erlang expression strings while threading the used-variable set.
 (def xar-erl-expr-list (xs env stbl acc)
   (cond
@@ -1274,13 +1182,11 @@
     (t
      (bind (s u1) (xar-erl-expr xs env stbl nil 0)
        (values (reverse (cons s acc)) u1)))))
-
 ;; Left-fold rendered operands with an Erlang binary infix operator, parenthesizing each step to preserve Lisp precedence.
 (def xar-erl-fold-bin (op vals acc)
   (if (null vals)
     acc
     (xar-erl-fold-bin op (cdr vals) (cat "(" acc " " op " " (car vals) ")"))))
-
 ;; Expand 2+ comparison operands into pairwise Erlang `andalso`-chained comparisons.
 (def xar-erl-fold-cmp (op vals acc)
   (if (or (null vals) (null (cdr vals)))
@@ -1290,7 +1196,6 @@
       (t (cat "(" (string-join (reverse acc) " andalso ") ")")))
     (xar-erl-fold-cmp op (cdr vals)
       (cons (cat "(" (car vals) " " op " " (cadr vals) ")") acc))))
-
 ;; Map Alien arithmetic and bitwise primitives to Erlang infix operators (`+`, `-`, `*`, `/`, `band`, `bor`, `bxor`, `bsl`, `bsr`).
 (def xar-erl-infix-op (hn)
   (cond
@@ -1304,7 +1209,6 @@
     ((equal hn "fxshl") "bsl")
     ((equal hn "fxshr") "bsr")
     (t nil)))
-
 ;; Map Alien ordering and equality primitives to Erlang comparison operators (`<`, `=<`, `>`, `>=`, `==`, `=:=`).
 (def xar-erl-cmp-op (hn)
   (cond
@@ -1315,7 +1219,6 @@
     ((or (equal hn "=") (equal hn "f64=")) "==")
     ((or (equal hn "fx=") (equal hn "eq") (equal hn "equal")) "=:=")
     (t nil)))
-
 ;; Render sequence of expressions (progn / body). If in-seq is nil and >1 expr, wrap in begin..end.
 (def xar-erl-render-seq-items (exprs env stbl lvl acc)
   (if (not (pairp exprs))
@@ -1323,7 +1226,6 @@
     (let ((is-last (not (pairp (cdr exprs)))))
       (bind (s u1) (xar-erl-expr (car exprs) env stbl is-last lvl)
         (xar-erl-render-seq-items (cdr exprs) (xar-erl-env-with-used env u1) stbl lvl (cons s acc))))))
-
 ;; Render a sequence of expressions as comma-separated Erlang statements, wrapping multi-expression bodies in `begin ... end` when needed.
 (def xar-erl-render-body (exprs env stbl in-seq lvl)
   (let ((pad (xar-indent lvl)))
@@ -1336,7 +1238,6 @@
            (if in-seq
              (values (string-join items sep) u1)
              (values (cat "begin\n" (xar-indent (fx+ lvl 1)) (string-join items sep) "\n" pad "end") u1))))))))
-
 ;; let / par-let (parallel RHS evaluation in outer-env, fresh LHS vars)
 (def xar-erl-let-prep (bnds outer-env bind-env stbl lvl acc)
   (if (null bnds)
@@ -1349,7 +1250,6 @@
           (bind (sym _ht _ty) (xar-split-let-lhs lhs)
             (bind (nm benv2) (xar-erl-alloc-var sym benv1)
               (xar-erl-let-prep (cdr bnds) outer-env benv2 stbl lvl (cons (cat nm " = " rstr) acc)))))))))
-
 ;; Render `(let ...)` / `(par-let ...)` in Erlang by evaluating RHS forms in the outer scope before binding fresh LHS variables.
 (def xar-erl-render-let (bnds body is-par env stbl in-seq lvl)
   (if (or (null bnds) (not (xar-proper-list-p bnds)))
@@ -1364,7 +1264,6 @@
             (if in-seq
               (values seq u2)
               (values (cat "begin\n" pad seq "\n" (xar-indent lvl) "end") u2))))))))
-
 ;; let* (sequential bindings)
 (def xar-erl-letstar-loop (bnds env stbl lvl acc)
   (if (null bnds)
@@ -1377,7 +1276,6 @@
           (bind (sym _ht _ty) (xar-split-let-lhs lhs)
             (bind (nm env2) (xar-erl-alloc-var sym env1)
               (xar-erl-letstar-loop (cdr bnds) env2 stbl lvl (cons (cat nm " = " rstr) acc)))))))))
-
 ;; Render sequential `(let* ...)` bindings in Erlang, wrapping in `begin ... end` when outside a statement sequence.
 (def xar-erl-render-letstar (bnds body env stbl in-seq lvl)
   (if (or (null bnds) (not (xar-proper-list-p bnds)))
@@ -1391,7 +1289,6 @@
             (if in-seq
               (values seq u2)
               (values (cat "begin\n" pad seq "\n" (xar-indent lvl) "end") u2))))))))
-
 ;; bind / mv-let (multiple values via {values, A, B, ...})
 (def xar-erl-bind-vars-loop (vars env acc)
   (if (null vars)
@@ -1399,7 +1296,6 @@
     (bind (sym _ht _ty) (xar-split-let-lhs (car vars))
       (bind (nm env1) (xar-erl-alloc-var sym env)
         (xar-erl-bind-vars-loop (cdr vars) env1 (cons nm acc))))))
-
 ;; Render `(mv-let ...)` / `(bind ...)` in Erlang by pattern-matching single results or `{values, ...}` tuples.
 (def xar-erl-render-mvlet (vars prod body env stbl in-seq lvl)
   (let ((ilvl (if in-seq lvl (fx+ lvl 1))))
@@ -1422,23 +1318,19 @@
                 (if in-seq
                   (values seq u2)
                   (values (cat "begin\n" pad seq "\n" (xar-indent lvl) "end") u2))))))))))
-
 ;; if / cond (using case ... of true -> ...; false -> ... end so ANY expression is valid!)
 ;; Cap Erlang nested-case indentation at 200 levels (800 spaces, above all real files) to prevent O(N^2) space DoS.
 (def- xar-erl-indent ((lvl i64)) -> str
   (xar-indent (if (fx> lvl 200) 200 lvl)))
-
 ;; Tail-recursively prepend elements of REVS in reverse order onto TAIL.
 (def- xar-erl-rev-append ((revs xar-StrList) (tail xar-StrList)) -> xar-StrList
   (if (null revs)
     tail
     (xar-erl-rev-append (cdr revs) (cons (car revs) tail))))
-
 (def xar-erl-fmt-branch (cpad head bstr blvl)
   (if (xar-str-contains-p bstr "\n")
     (cat cpad head " ->\n" (xar-erl-indent blvl) bstr)
     (cat cpad head " -> " bstr)))
-
 ;; True when `(cond . cls)` is guaranteed to emit a multi-line `case ... of\n...\nend` expression.
 (def- xar-erl-cond-multiline-p (cls env) -> bool
   (cond
@@ -1449,7 +1341,6 @@
        (not (or (and (eq tst t) (null (get (xar-erl-env-rmap env) "t")))
                 (and (eq tst 'else) (null (get (xar-erl-env-rmap env) "else")))
                 (and (pairp tst) (eq (car tst) 'quote) (eq (cadr tst) t))))))))
-
 ;; Push an Erlang `if` branch (`true`/`false`), unpacking nested `if`/multiline `cond` in O(1) stack.
 (def- xar-erl-push-if-branch ((cpad str) (head str) expr (blvl i64) env rest)
   (let ((ip (xar-if-parts expr)))
@@ -1461,7 +1352,6 @@
        (cons (vec 'raw (cat cpad head " ->\n" (xar-erl-indent blvl)))
          (cons (vec 'cond-node (cdr expr) blvl) rest)))
       (t (cons (vec 'branch cpad head expr blvl) rest)))))
-
 ;; Tail-recursively render arbitrarily deep nested Erlang `if`/`cond` expressions in O(1) stack and O(N) time.
 (def- xar-erl-ifcond-loop (work env stbl acc)
   (if (null work)
@@ -1538,26 +1428,21 @@
                                 (cons (vec 'cond-node crem clvl) (cons (vec 'raw (cat "\n" pad "end")) rem))))
                             env1 stbl
                             (cons (cat "case " (xar-indent-cont cstr pad) " of\n" cpad "true -> ") acc))))))))))))))))
-
 ;; Render `(if ...)` as an Erlang `case <cond> of true -> ...; false -> ... end` in O(1) stack and O(N) time.
 (def xar-erl-render-if (tst thn els env stbl lvl)
   (xar-erl-ifcond-loop (list (vec 'if-node tst thn els lvl)) env stbl nil))
-
 ;; Render `(cond ...)` clauses as nested Erlang `case` expressions in O(1) stack and O(N) time.
 (def xar-erl-render-cond-loop (clauses env stbl lvl)
   (xar-erl-ifcond-loop (list (vec 'cond-node clauses lvl)) env stbl nil))
-
 ;; Format an Erlang delimited list or argument list (never emitting a trailing comma) aligned to indent LVL.
 (def xar-erl-fmt-delim ((open str) (close str) (items xar-StrList) (lvl i64) (limit i64)) -> str
   (xar-indent-cont (xar-fmt-delim open close items "    " nil limit) (xar-erl-indent lvl)))
-
 ;; Find the index right after the last non-static-bool operand in an `and`/`or` list (O(N), tail-recursive).
 (def- xar-erl-bool-tail-start (xs env (idx i64) (last-nb i64)) -> i64
   (if (not (pairp xs))
     (fx+ last-nb 1)
     (let ((nxt (if (xar-erl-static-bool-p (car xs) env) last-nb idx)))
       (xar-erl-bool-tail-start (cdr xs) env (fx+ idx 1) nxt))))
-
 ;; Assemble outer multiline `and`/`or` frames in O(N) using prefix/reversed-suffix lists and one bytes-concat.
 (def- xar-erl-andor-ml-fold (frames (mid str) (pfxs xar-StrList) (rev-sfxs xar-StrList)) -> str
   (if (null frames)
@@ -1576,7 +1461,6 @@
         (xar-erl-andor-ml-fold (cdr frames) mid
           (cons (cat "case " a " of\n" cpad b " when " b " =/= nil, " b " =/= false -> " b ";\n" cpad "_ ->\n" bpad) pfxs)
           (cons (cat "\n" pad "end") rev-sfxs))))))
-
 ;; Tail-recursively fold inner `and`/`or` frames inline while <= 96 chars with no newline, then switch to O(N) multiline assembly.
 (def- xar-erl-andor-fold (frames (acc str)) -> str
   (if (null frames)
@@ -1603,7 +1487,6 @@
                      (cat ";\n" cpad "false -> nil\n" pad "end")
                      (cat "\n" pad "end"))))
           (xar-erl-andor-ml-fold (cdr frames) acc (list pfx) (list sfx)))))))
-
 ;; Tail-recursively evaluate `and`/`or` operands left-to-right and collect wrapper frames.
 (def- xar-erl-andor-fwd ((hn str) args env stbl (lvl i64) (idx i64) (bt-start i64) frames)
   (let ((pad (xar-erl-indent lvl))
@@ -1629,20 +1512,17 @@
          (bind (vnm env1) (xar-erl-fresh-tmp "AlOr" (xar-erl-env-with-used env u1))
            (xar-erl-andor-fwd hn (cdr args) env1 stbl (fx+ lvl 2) (fx+ idx 1) bt-start
              (cons (vec 'or fstr vnm pad cpad bpad) frames))))))))
-
 ;; and / or in value position (preserves Alien deciding-operand semantics)
 (def xar-erl-render-andor (hn args env stbl lvl)
   (let* ((fargs (xar-flatten-andor-args hn args env))
          (bt-start (xar-erl-bool-tail-start fargs env 0 -1)))
     (xar-erl-andor-fwd hn fargs env stbl lvl 0 bt-start nil)))
-
 ;; case (Alien multi-key equality dispatch)
 (def xar-erl-case-guard-list (vnm keys kw acc)
   (if (not (pairp keys))
     (string-join (reverse acc) "; ")
     (xar-erl-case-guard-list vnm (cdr keys) kw
       (cons (cat vnm " =:= " (xar-erl-render-quote (car keys) kw)) acc))))
-
 ;; Render `(case ...)` datum arms into Erlang `case` clauses, using `when V =:= ...` guards for multi-key clauses and stopping at defaults.
 (def xar-erl-render-case-clauses (clauses env stbl lvl has-def acc)
   (if (or (not (pairp clauses)) has-def)
@@ -1676,7 +1556,6 @@
                      (bind (bstr u1) (xar-erl-render-body body env1 stbl t (fx+ lvl 1))
                        (xar-erl-render-case-clauses rem (xar-erl-env-with-used env1 u1) stbl lvl nil
                          (cons (cat cpad vnm " when " grd " -> " bstr) acc))))))))))))))
-
 ;; Render `(case ...)` as an Erlang `case <scrut> of ... end` expression, falling back to `nil` when clauses are empty.
 (def xar-erl-render-case (scrut clauses env stbl lvl)
   (bind (sstr u1) (xar-erl-expr scrut env stbl nil 0)
@@ -1686,7 +1565,6 @@
         (values (cat "begin _ = " sstr ", nil end") u1)
         (bind (cls u2) (xar-erl-render-case-clauses clauses env1 stbl lvl nil nil)
           (values (cat "case " sstr " of\n" (string-join cls ";\n") "\n" pad "end") u2))))))
-
 ;; match (Alien structural/ADT pattern matching with :when guards and or-patterns)
 (def xar-erl-pat-is-wild-p (pat env stbl is-adt)
   (cond
@@ -1699,7 +1577,6 @@
             (not (equal nm "t"))
             (not (xar-adt-zero-field-in-p pat env stbl)))))
     (t nil)))
-
 ;; Emit Erlang `case` (`is-recv = nil`) or `receive` (`is-recv = t`) clauses for expanded
 ;; pattern alternatives.
 (def- xar-erl-render-alts (alts has-g guard body fall-arg env stbl is-adt
@@ -1749,7 +1626,6 @@
                          (xar-erl-render-alts (cdr alts) has-g guard body fall-arg
                            (xar-erl-env-with-used env u4) stbl is-adt is-recv lvl
                            (cons cl-s acc)))))))))))))))
-
 ;; Walk `(match ...)` clauses expanding `(or ...)` patterns, stopping after an unguarded wildcard, and appending `_ -> nil` if non-exhaustive.
 (def xar-erl-render-match-clauses (clauses env stbl is-adt lvl has-wild acc)
   (if (or (not (pairp clauses)) has-wild)
@@ -1768,13 +1644,11 @@
                 (xar-erl-render-alts alts has-g guard body rem env stbl is-adt nil lvl acc)
               (xar-erl-render-match-clauses (if wild-now nil rem)
                 (xar-erl-env-with-used env u1) stbl is-adt lvl wild-now acc1))))))))
-
 ;; Emit a fallback `case Var of ... end` over remaining match clauses when a non-guard-safe `:when` predicate evaluates false.
 (def xar-erl-render-match-on-var (vnm clauses env stbl is-adt lvl)
   (let ((pad (xar-indent lvl)))
     (bind (cls u1) (xar-erl-render-match-clauses clauses env stbl is-adt lvl nil nil)
       (values (cat "case " vnm " of\n" (string-join cls ";\n") "\n" pad "end") u1))))
-
 ;; Render `(match ...)` as a native Erlang `case` expression with ADT-aware pattern matching and `:when` guards.
 (def xar-erl-render-match (scrut clauses env stbl lvl)
   (bind (sstr u1) (xar-erl-expr scrut env stbl nil 0)
@@ -1785,7 +1659,6 @@
         (let ((is-adt (xar-match-adt-in-p clauses env1 stbl)))
           (bind (cls u2) (xar-erl-render-match-clauses clauses env1 stbl is-adt lvl nil nil)
             (values (cat "case " sstr " of\n" (string-join cls ";\n") "\n" pad "end") u2)))))))
-
 ;; recv-match -> native Erlang `receive ... after ... end`!
 (def xar-erl-find-wild-clause (clauses env stbl is-adt)
   (if (not (pairp clauses))
@@ -1797,7 +1670,6 @@
             (if (null raw-body) (list nil) raw-body)
             (xar-erl-find-wild-clause (cdr clauses) env stbl is-adt)))
         (xar-erl-find-wild-clause (cdr clauses) env stbl is-adt)))))
-
 ;; Walk `recv-match` pattern clauses, expanding `(or ...)` patterns and rendering each into Erlang `receive` arms.
 (def xar-erl-render-recv-clauses (clauses wild-body env stbl is-adt lvl acc)
   (if (not (pairp clauses))
@@ -1812,7 +1684,6 @@
                 (xar-erl-render-alts alts has-g guard body wild-body env stbl is-adt t lvl acc)
               (xar-erl-render-recv-clauses rem wild-body
                 (xar-erl-env-with-used env u1) stbl is-adt lvl acc1))))))))
-
 ;; Render `(recv-match ...)` as a native Erlang `receive ... [after Timeout -> ...] end` block.
 (def xar-erl-render-recv-match (args env stbl lvl)
   (bind (pcls has-after to-e abody) (xar-split-recv-clauses args nil)
@@ -1830,7 +1701,6 @@
               (bind (tstr u2) (xar-erl-expr to-e env1 stbl nil 0)
                 (bind (astr u3) (xar-erl-render-body abody (xar-erl-env-with-used env1 u2) stbl t (fx+ lvl 1))
                   (values (cat "receive" pstr "\n" pad "after " tstr " ->\n" cpad astr "\n" pad "end") u3))))))))))
-
 ;; Pair alternating key/value expressions into `K => V` entries for an Erlang `#{...}` map literal.
 (def xar-erl-map-pairs ((vals xar-StrList) (acc xar-StrList)) -> xar-StrList
   (if (null vals)
@@ -1839,7 +1709,6 @@
           (v (list-head-or (cdr vals) "nil"))
           (rem (if (pairp (cdr vals)) (cddr vals) nil)))
       (xar-erl-map-pairs rem (cons (cat k " => " v) acc)))))
-
 ;; Render `(spawn fn [args])` as an Erlang `spawn(fun() -> ... end)` expression, unboxing literal `(list ...)` arg lists directly.
 (def xar-erl-render-spawn (args env stbl)
   (let ((n (xar-proper-list-len args)))
@@ -1866,13 +1735,11 @@
            (bind (fs u1) (xar-erl-expr fn-e env stbl nil 0)
              (bind (as u2) (xar-erl-expr alst (xar-erl-env-with-used env u1) stbl nil 0)
                (values (cat "spawn(fun() -> al_apply(" fs ", " as ") end)") u2)))))))))
-
 ;; True when `raw` is shadowed in Erlang `env`/`stbl` by a local, def, defvar, or unqualified import.
 (def- xar-erl-fpx-shadowed-p ((raw str) env stbl) -> bool
   (or (xar-fpx-shadowed-p raw env stbl)
       (not (null (xar-erl-lookup-var-def raw env)))
       (not (null (xar-erl-lookup-fun-meta "" raw env stbl)))))
-
 ;; Return Erlang `mod:fn` when `raw` is an unqualified external import not shadowed by a local or module-local def.
 (def- xar-erl-ext-unqual-target ((raw str) env stbl)
   (let* ((low (string-downcase raw))
@@ -1892,7 +1759,6 @@
           (let ((kw (xar-erl-env-kw env)))
             (cat (xar-erl-mod-atom tm kw) ":" (xar-erl-atom-ident raw kw)))
           nil)))))
-
 ;; Render call arguments while honoring declared `(fn (...) R)` parameter arities for external `:only` import symbols.
 (def- xar-erl-call-arg-list (xs (idx i64) pfar env stbl acc)
   (cond
@@ -1911,7 +1777,6 @@
     (t
      (bind (s u1) (xar-erl-expr xs env stbl nil 0)
        (values (reverse (cons s acc)) u1)))))
-
 ;; Render any Alien expression to Erlang syntax (atoms, vars, zero-field ADTs, `defvar` thunks, `fun f/n` refs, higher-order calls) threading used vars.
 (def xar-erl-expr (expr env stbl in-seq lvl)
   (let ((kw (xar-erl-env-kw env))
@@ -1954,12 +1819,10 @@
            (values (cat "(" fs ")(" (string-join avals ", ") ")") u2))))
       (t
        (xar-erl-call-expr expr env stbl in-seq lvl)))))
-
 ;; Render one `xar-cge-m-cond` dispatch row as `pre` + comma-joined Erlang arguments + `suf`, threading used vars.
 (def- xar-erl-m-call (pre suf args env stbl)
   (bind (avals u1) (xar-erl-expr-list args env stbl nil)
     (values (cat pre (string-join avals ", ") suf) u1)))
-
 ;; Render actor, higher-order and control calls while threading used variables.
 (def- xar-erl-render-control-call ((hn str) args (n i64) env stbl (lvl i64) kw u)
   (xar-cge-m-cond hn n (xar-erl-m-call args env stbl)
@@ -2050,7 +1913,6 @@
                        (xar-erl-env-with-used env u1) stbl t (fx+ lvl 1))
          (values (cat "al_while(fun() -> " cs " end, fun() -> " bs " end)") u2))))
     (t (xar-erl-render-numeric-call hn args n env stbl lvl kw u))))
-
 ;; Render arithmetic and predicates before considering collections and user calls.
 (def- xar-erl-render-numeric-call ((hn str) args (n i64) env stbl (lvl i64) kw u)
   (xar-cge-m-cond hn n (xar-erl-m-call args env stbl)
@@ -2129,7 +1991,6 @@
          (values (cat "(is_tuple(" a0 ") andalso element(1, " a0 ") =:= al_vec)") u1)
          (values (cat "al_vecp(" a0 ")") u1))))
     (t (xar-erl-render-collection-call hn args n env stbl lvl kw u))))
-
 ;; Render collections, conversions, ADT constructors and the final scoped call fallback.
 (def- xar-erl-render-collection-call ((hn str) args (n i64) env stbl (lvl i64) kw u)
   (xar-cge-m-cond hn n (xar-erl-m-call args env stbl)
@@ -2247,7 +2108,6 @@
        (bind (avals u1) (xar-erl-call-arg-list args 0 pfar env stbl nil)
          (let ((fvals (if (null vk) avals (xar-erl-pack-var-args avals vk nil))))
            (values (xar-erl-fmt-delim (cat target "(") ")" fvals lvl 100) u1)))))))
-
 ;; Resolve Erlang local call shadowing and syntactic forms before runtime calls.
 (def xar-erl-call-expr (expr env stbl in-seq lvl)
   (let* ((hd (car expr))
@@ -2337,7 +2197,6 @@
          (values "nil" u)
          (xar-erl-render-match (car args) (cdr args) env stbl lvl)))
       (t (xar-erl-render-control-call hn args n env stbl lvl kw u)))))
-
 ;; Render `requires` or `ensures` contract predicates as indented `al_assert(..., kind)` Erlang expressions.
 (def xar-erl-render-asserts (exprs kind env stbl acc)
   (if (null exprs)

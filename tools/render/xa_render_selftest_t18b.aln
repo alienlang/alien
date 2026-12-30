@@ -1,17 +1,14 @@
 ;;; Verifies all 10 targets (py, js, ts, rust, go, erl, cpp, swift, kotlin, compact),
 ;;; live host execution across available toolchains, and fail-closed diagnostics for
 ;;; non-object-safe traits, unbound associated types, `!dyn`, and unlowerable `pack-dyn`.
-
 ;; Check that no internal T18B markers or leaked `BangE` effect-parameter tokens appear in rendered code.
 (def- xar-t18b-test-clean-p ((out str)) -> bool
   (and (fx> (len out) 0)
        (xar-st-m-has-none out "__xar_t18b_dyn_pack" "__xar_t18b_dyn_call"
          ":alien-eff-params" ":alien-t18b-dyn" "BangE" "bang_e")))
-
 ;; Compile and run a rendered Rust view with a custom `main` tail via `rustc` (`[SKIP]` when absent).
 (def- xar-t18b-test-run-rust (td (stem str) (rs str) (tail str) (want str)) -> bool (!io !fs !exec)
   (xar-st-run-rust-src td stem (cat rs "\n" tail "\n") want t))
-
 ;; Run optional `tsc --noEmit --strict` on rendered TypeScript, emitting `[SKIP]` when `tsc` is absent.
 (def- xar-t18b-test-check-tsc (td (stem str) (ts str)) -> bool (!io !fs !exec)
   (let ((tsc (xar-which-cached "tsc" td)))
@@ -22,7 +19,6 @@
              (r (sys-exec (list tsc "--noEmit" "--strict" "--target" "ES2022" "--module" "ES2022" tp) "")))
         (xar-safe-unlink tp)
         (fx= (car r) 0)))))
-
 ;; Verify Swift and Kotlin balance, determinism, clean markers, needles, and optional compiler checks (`[SKIP]` if absent).
 (def- xar-t18b-test-check-sk (td (stem str) (src str) (sw str) (kt str)) -> bool (!io !fs !exec)
   (let* ((sw2 (xar-t15-test-render src "swift"))
@@ -30,7 +26,6 @@
          (sw-ok (and (equal sw sw2) (xar-st-sk-balanced-p sw) (xar-t15-test-swift-tool td stem sw)))
          (kt-ok (and (equal kt kt2) (xar-st-sk-balanced-p kt) (xar-t15-test-kotlin-tool td stem kt))))
     (and sw-ok kt-ok)))
-
 ;; Verify compact-src and compact-ast both preserve all expected syntax substrings and re-parse cleanly.
 (def- xar-t18b-test-check-compact ((src str) src-needles ast-needles) -> bool
   (let* ((csrc (xar-t15-test-render src "compact-src"))
@@ -40,7 +35,6 @@
     (and (not (null (car p1))) (not (null (car p2)))
          (xar-t15-test-has-list csrc src-needles)
          (xar-t15-test-has-list cast ast-needles))))
-
 ;; Executable effect-polymorphic trait fixture covering pure, `!io`, `(!io !fs)`, parameterized `:where`, and default methods.
 (def- xar-t18b-test-eff-src () -> str
   (cat
@@ -68,7 +62,6 @@
     "(def run-eff () -> i64 (!io !fs)\n"
     "  (+ (run-concrete 3)\n"
     "     (lookup (make-Wrap (make-Adder 10)) 3)))\n"))
-
 ;; Check rendered text across all 9 code views for effect-polymorphic traits.
 (def- xar-t18b-test-eff-text-ok ((py str) (js str) (ts str) (rs str) (go str) (erl str) (cpp str) (sw str) (kt str)) -> bool
   (and (xar-t18b-test-clean-p py) (xar-t18b-test-clean-p js) (xar-t18b-test-clean-p ts)
@@ -83,7 +76,6 @@
        (xar-has-all cpp "concept Store =" "template <Store A>" "int64_t lookup(A st, int64_t k)")
        (xar-has-all sw "// Effects: !e" "protocol Store {" "func lookup<A>(_ st: A, _ k: Int64) -> Int64")
        (xar-has-all kt "// Effects: !e" "interface Store<S> {" "fun <A> lookup(st: A, k: Long): Long")))
-
 ;; Self-test: effect-polymorphic traits across all 10 targets with live py/js/ts/erl/go/cpp/rust execution.
 (def- xar-t18b-test-eff-run (td) -> bool (!io !fs !exec)
   (let* ((src (xar-t18b-test-eff-src))
@@ -147,7 +139,6 @@
       (if ok
         "effect-polymorphic traits (pure/!io/(!io !fs)/param :where/defaults) across all 10 targets + live py/js/ts/erl/rs/go/cpp ok"
         (xar-st-m-flags ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("erl" ok-erl) ("rs" ok-rs) ("go" ok-go) ("cpp" ok-cpp) ("tsc" ok-tsc) ("sk" ok-sk) ("txt" txt) ("cmp" cmp))))))
-
 ;; Executable `dyn` fixture covering unary effect-polymorphic `dyn`, supertraits, defaults, and assoc types.
 (def- xar-t18b-test-dyn-src () -> str
   (cat
@@ -183,7 +174,6 @@
     "  (+ (sum-two (pack-dyn (Source !fs) (make-Fixed 10))\n"
     "              (pack-dyn (Source !fs) (make-Bias 5)) 3)\n"
     "     (get-head (pack-dyn (Seq !io (= (Elem) i64)) (make-Boxed 42)))))\n"))
-
 ;; Check Section 10.2 spellings across all 9 non-compact views for `dyn` and `pack-dyn`.
 (def- xar-t18b-test-dyn-text-ok ((py str) (js str) (ts str) (rs str) (go str) (erl str) (cpp str) (sw str) (kt str)) -> bool
   (and (xar-t18b-test-clean-p py) (xar-t18b-test-clean-p js) (xar-t18b-test-clean-p ts)
@@ -198,7 +188,6 @@
        (xar-has-all cpp "struct SourceDyn {" "std::shared_ptr<SourceDyn>" "make_source_dyn(" "d->read_val(k)" "std::shared_ptr<SeqDyn<int64_t>>")
        (xar-has-all sw "protocol Source: Tagged {" "any Source" "as any Source" "any Seq<Int64>" "d.readVal(k)")
        (xar-has-all kt "interface Source : Tagged {" "d: Source" "as Source" "d: Seq<Long>" "d.readVal(k)")))
-
 ;; Self-test: `dyn` existentials (unary, supertraits, defaults, assoc types) across all 10 targets + live execution.
 (def- xar-t18b-test-dyn-run (td) -> bool (!io !fs !exec)
   (let* ((src (xar-t18b-test-dyn-src))
@@ -251,7 +240,6 @@
       (if ok
         "dyn existentials (unary/supertraits/defaults/assoc types) across all 10 targets + live py/js/ts/erl/rs/go/cpp ok"
         (xar-st-m-flags ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("erl" ok-erl) ("rs" ok-rs) ("go" ok-go) ("cpp" ok-cpp) ("tsc" ok-tsc) ("sk" ok-sk) ("txt" txt) ("cmp" cmp))))))
-
 ;; Assert that rendering `src` fails closed with an error containing `needle` for every language in `langs`.
 (def- xar-t18b-test-raises-all ((src str) langs (needle str)) -> bool !try
   (if (null langs)
@@ -260,7 +248,6 @@
       (if (and (not ok) (xar-str-contains-p msg needle))
         (xar-t18b-test-raises-all src (cdr langs) needle)
         nil))))
-
 ;; Self-test: fail-closed diagnostics for non-object-safe traits, unbound assoc types, `!dyn`, and unlowerable `pack-dyn`.
 (def- xar-t18b-test-diag-run () -> bool (!io !try)
   (let* ((all9 (list "py" "js" "ts" "rust" "go" "erl" "cpp" "swift" "kotlin"))
@@ -288,7 +275,6 @@
       (if ok
         "object safety (O1/O2/O3, compact kept), unbound assoc, !dyn, untyped assoc pack-dyn, non-unary impl :where, and Go generic-struct Self-returning impl fail closed"
         (xar-st-m-flags ("o1" ok-o1) ("o2" ok-o2) ("o3" ok-o3) ("o3-cmp" ok-o3-cmp) ("assoc" ok-assoc) ("bdyn" ok-bdyn) ("unk" ok-unk) ("pimpl" ok-pimpl) ("godep" ok-godep))))))
-
 ;; Run all Wave-T18B renderer self-tests.
 (def xar-t18b-test-run (td) -> bool (!io !fs !exec !try)
   (let* ((ok1 (xar-t18b-test-eff-run td))

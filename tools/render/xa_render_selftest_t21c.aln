@@ -1,9 +1,7 @@
 ;;; Concatenated after xa_render_selftest_t18b.aln into build/xa_render_all.aln (Makefile RENDER_MODULES).
-
 ;; Check that no internal `__xar_t21_vecop` marker leaked into rendered output.
 (def- xar-t21-st-clean-p ((out str)) -> bool
   (and (fx> (len out) 0) (not (xar-str-contains-p out "__xar_t21_vecop"))))
-
 ;; Build the six-family compound-length and six-builtin Alien fixture rendered across all 10 targets.
 (def- xar-t21-st-fixture-src () -> str
   (cat
@@ -33,7 +31,6 @@
     "  (vec-tail v))\n"
     "(def (bor-join M N) ((a (&f64-vec M)) (b (&f64-vec N))) -> (f64-vec (+ M N))\n"
     "  (vec-append a b))\n"))
-
 ;; Verify all 10 targets render compound linear lengths and six-family checked helpers with zero marker leaks.
 (def- xar-t21-st-all-targets () -> bool !try
   (let* ((src (xar-t21-st-fixture-src)))
@@ -96,7 +93,6 @@
                                                        "(vec-append a b)" "(vec-push v x)"
                                                        "(vec-sub v lo hi)" "(vec-take v k)"
                                                        "(vec-drop v k)" "(vec-tail v)")))))))))))))))
-
 ;; Execute rendered Python fixture and verify all six families, fresh results, and checked range/bounds/type traps.
 (def- xar-t21-st-run-py (td) -> bool (!io !fs !exec !try)
   (bind (ok py) (xar-t15-test-try-render (xar-t21-st-fixture-src) "py")
@@ -126,7 +122,6 @@
                    "print(f'{r1}|{r2}|{r3}|{len(r4)}|{r4[1] != 0.1}|{r5}|{r6}|{r7}|{r8}|{r9}|{r10}|{e_u8}|{e_i32}|{e_i64}|{e_neg}|{e_bool}|{e_empty}|{e_kind}')\n")))
         (xar-st-run-py td "t21c-py" py tail
           "[1, 2, 3]|[10, 20, 30]|[1.5, 2.0]|2|True|[1, -2147483648]|[0, 255]|[20, 30]|[1.0, 2.0]|[2, 3]|[8, 7]|ValueError|ValueError|ValueError|IndexError|TypeError|IndexError|TypeError")))))
-
 ;; Execute rendered JS fixture in Node and verify TypedArray family preservation, fresh copies, and checked traps.
 (def- xar-t21-st-run-js (td) -> bool (!io !fs !exec !try)
   (let ((nb (xar-which-cached "node" (cat td "/x"))))
@@ -162,7 +157,6 @@
             (if (and (fx= (car r) 0) (equal (xar-trim (cadr r)) want))
               t
               (progn (print (cat "  t21c js run: rc=" (str (car r)) " out=" (xar-trim (cadr r)) " err=" (xar-trim (nth 2 r)))) nil))))))))
-
 ;; Build and execute rendered Go fixture (`go vet` + `go build`), verifying all six families and checked panics.
 (def- xar-t21-st-run-go (td) -> bool (!io !fs !exec !try)
   (let ((gob (xar-which-cached "go" (cat td "/x"))))
@@ -200,7 +194,6 @@
             (if (and (fx= (car r) 0) (equal (xar-trim (cadr r)) want))
               t
               (progn (print (cat "  t21c go run: rc=" (str (car r)) " out=" (xar-trim (cadr r)) " err=" (xar-trim (nth 2 r)))) nil))))))))
-
 ;; Compile and execute rendered C++20 fixture via `g++ -std=c++20`, verifying all six families and checked exceptions.
 (def- xar-t21-st-run-cpp (td) -> bool (!io !fs !exec !try)
   (let ((gpp (xar-which-cached "g++" (cat td "/x"))))
@@ -237,7 +230,6 @@
                 (if (and (fx= (car rr) 0) (equal (xar-trim (cadr rr)) want))
                   t
                   (progn (print (cat "  t21c cpp run: got=" (xar-trim (cadr rr)) " want=" want)) nil))))))))))
-
 ;; Verify every non-compact target fails closed with exact `render: <op> on <fam> is not supported in <target>`.
 (def- xar-t21-st-fail-closed-one ((src str) (expect-pfx str) langs) -> bool (!io !try)
   (if (null langs)
@@ -250,7 +242,6 @@
             (progn
               (print (cat "  t21c fail-closed [" lang "]: ok=" (str ok) " got=" msg " want=" want))
               nil)))))))
-
 ;; Test fail-closed diagnostics for unknown family, mismatched families, and non-vector operand, plus shadowing.
 (def- xar-t21-st-fail-closed-and-shadow () -> bool (!io !try)
   (let* ((langs '("py" "js" "ts" "rust" "go" "cpp" "erl" "swift" "kotlin"))
@@ -270,7 +261,6 @@
                ok-sh-py (xar-t21-st-clean-p sh-py) (not (xar-str-contains-p sh-py "al_vec_push("))
                ok-sh-go (xar-t21-st-clean-p sh-go) (not (xar-str-contains-p sh-go "alVecPush("))
                ok-cmp-unk (xar-str-contains-p cmp-unk "(vec-push v 1)")))))))
-
 ;; Run optional `tsc --noEmit --strict` and `rustc` checks on rendered TS/Rust views (`[SKIP]` when absent).
 (def- xar-t21-st-run-opt-tools (td) -> bool (!io !fs !exec !try)
   (let ((src (xar-t21-st-fixture-src)))
@@ -309,7 +299,6 @@
                             t
                             (progn (print (cat "  t21c rust run: " (xar-trim (cadr rr)))) nil)))))))))
           (and ok-tsc ok-rc))))))
-
 ;; Run all Wave-T21 Pillar C renderer self-tests (10 targets, live execution, fail-closed diagnostics, shadowing).
 (def xar-st-t21c (td) -> bool (!io !fs !exec !try)
   (let* ((ok-all (xar-t21-st-all-targets))

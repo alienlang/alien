@@ -10,7 +10,6 @@
     "(def caller () -> i64\n"
     "  (let* (((p !i64-vec) (i64-vec-from-list '(1 2 3))))\n"
     "    (sum-i64 p 1)))\n"))
-
 ;; Self-contained runnable fixture exercising borrowed `&vec`, `&i64-vec`, re-lending, slice indexing, and `par-let`.
 (def- xar-t21b-live-src () -> str
   (cat
@@ -22,7 +21,6 @@
     "         ((v (!vec i64)) (vec 7 8)))\n"
     "    (par-let ((a (relend-slice p v)) (c (pick-i64 p 1)))\n"
     "      (+ a c))))\n"))
-
 ;; Rust-specific live fixture verifying `i64-vec-sum`, negative literal/runtime slice indices, `match` binder
 ;; shadowing of a borrowed param, `&Buf` lending, re-lending, and `par-let` under `rustc`.
 (def- xar-t21b-rust-extra-src () -> str
@@ -42,7 +40,6 @@
     "              (c (last-el p))\n"
     "              (d (shadow-match p (OneVec q))))\n"
     "      (+ a (+ c d)))))\n"))
-
 ;; Go-runnable live fixture using `len` / `i64-vec-len` + re-lending + `par-let` (`alLen` returns typed `int64` in Go).
 (def- xar-t21b-go-live-src () -> str
   (cat
@@ -51,7 +48,6 @@
     "(def run-go-bor ((p !i64-vec) (v (!vec i64))) -> i64\n"
     "  (par-let ((a (relend-go p v)) (c (len-slice p)))\n"
     "    (+ a c)))\n"))
-
 ;; Check Python, TypeScript, Rust, and C++20 rendered text for every Section 3.5 borrow spelling.
 (def- xar-t21b-chk-primary ((py str) (ts str) (rs str) (cpp str)) -> bool
   (and
@@ -77,7 +73,6 @@
       "const std::vector<int32_t>& i32v" "const std::vector<double>& f64v"
       "const std::vector<float>& f32v" "const Strbuf& s"
       "const AlMap& /* record {" "const Buf& b")))
-
 ;; Check Go, Swift, Kotlin, Erlang, and compact rendered text for every Section 3.5 borrow spelling.
 (def- xar-t21b-chk-secondary ((go-s str) (sw str) (kt str) (erl str) (cpt str)) -> bool
   (and
@@ -100,7 +95,6 @@
       "(&vec i64)" "(&vec Pt)" "(&map str i64)" "&i64-vec" "&u8-vec" "&i32-vec"
       "&f64-vec" "&f32-vec" "&strbuf" "(&record (:k i64))" "&Buf")
     (not (null (car (xar-parse-lisp cpt))))))
-
 ;; Compile and run the live C++20 borrow fixture under `g++ -std=c++20`, or emit `[SKIP]` if absent.
 (def- xar-t21b-run-cpp (td (cpp str) (want str)) -> bool (!io !fs !exec)
   (let ((gp (xar-which-cached "g++" td)))
@@ -119,7 +113,6 @@
             (if (and (fx= (car rr) 0) (equal (xar-trim (cadr rr)) want))
               t
               (progn (print (cat "  t21b-borrows cpp run: got=" (xar-trim (cadr rr)) " want=" want)) nil))))))))
-
 ;; C++20 fixture whose borrowed element types carry their own record/length comments inside template arguments.
 (def- xar-t21b-cpp-nested-src () -> str
   (cat
@@ -134,7 +127,6 @@
     "(def run-bor () -> i64\n"
     "  (let* (((rs (vec (record (:k i64)))) (vec (mk-k 5) (mk-k 6))))\n"
     "    (+ (nrec rs) (nrec1 (mk-k 3)))))\n"))
-
 ;; A borrowed C++20 parameter is `const T&` around the whole type: the `&` goes before a top-level trailing comment
 ;; only, never into a nested `std::vector<AlMap /* record */>` argument (which formed `std::vector<AlMap&>`).
 (def- xar-t21b-chk-cpp-nested (td) -> bool (!io !fs !exec)
@@ -153,7 +145,6 @@
                         (not (xar-str-contains-p cpp "int64_t>& /* len=3 */>")))))
     (if (not shape-ok) (print "  t21b-borrows cpp nested: a borrow `&` landed inside a template argument") nil)
     (and shape-ok (xar-t21b-run-cpp td cpp "10"))))
-
 ;; Verify singleton symbol types and JSDoc docblocks containing `*/`, `/*`, `opt/*/bin`, `/*/*/`, and `/**/*/`
 ;; are sanitized across Rust, Go, C++20, JS, and TS and pass live toolchains (`rustc`, `gofmt`, `g++`, `node`).
 (def- xar-t21b-chk-sym-cmt (td) -> bool (!io !fs !exec)
@@ -190,7 +181,6 @@
          (rs-pre "type Symbol = &'static str;\nfn sym(s: &'static str) -> Symbol { s }\n")
          (rs-ok (xar-t18-st-run-rust td "t21b_symcmt" rs-pre rs "fn main() { println!(\"{}\", run_bor()); }\n" "10")))
     (and txt-ok js-ok gf-ok cpp-ok rs-ok)))
-
 ;; Verify record-field key comments containing overlapping `/*`/`*/` (such as `:p/*/q`, `:/*/*/`, `:/**/*/`, `:*/*`)
 ;; use the 1-byte advance in `xar-cpp-sanitize-comment` across Rust, Go, C++20, Swift, and Kotlin and pass live toolchains.
 (def- xar-t21b-chk-rec-cmt (td) -> bool (!io !fs !exec)
@@ -225,7 +215,6 @@
          (rs-pre "use std::collections::HashMap;\n#[derive(Clone, Eq, PartialEq, Hash)] struct Val;\n")
          (rs-ok (xar-t18-st-run-rust td "t21b_reccmt" rs-pre rs "fn main() { println!(\"{}\", run_bor()); }\n" "10")))
     (and txt-ok gf-ok cpp-ok rs-ok)))
-
 ;; Syntax/type-check the live Swift and Kotlin borrow views when their optional compilers exist, else emit `[SKIP]`.
 (def- xar-t21b-check-swift-kotlin (td (sw str) (kt str)) -> bool (!io !fs !exec)
   (let* ((swb (xar-which-cached "swiftc" td))
@@ -249,7 +238,6 @@
                (xar-safe-unlink jar)
                (fx= (car r) 0)))))
     (and sw-ok kt-ok)))
-
 ;; Run live host toolchain checks on the rendered borrow views (`python3`, `node`, `tsc`, `rustc`, `g++`, `gofmt`/`go`, `erlc`, `swiftc`, `kotlinc`).
 (def- xar-t21b-check-toolchains (td (py str) (js str) (ts str) (rs str) (cpp str) (go-s str) (erl str) (sw str) (kt str)) -> bool (!io !fs !exec)
   (let* ((py-ok (xar-t18-st-run-py td "t21b-borrows" py "print(run_bor())" "48" t))
@@ -284,7 +272,6 @@
                   " gf=" (str gf-ok) " go=" (str go-ok) " erl=" (str erl-ok) " sk=" (str sk-ok)))
       nil)
     ok))
-
 ;; Wave-T21 Pillar B render check: idiomatic `&T` borrow views across all 9 targets, exact compact round-trip,
 ;; and live toolchain verification (`rustc`, `g++ -std=c++20`, `tsc`, `python3`, `node`, `gofmt`/`go`, `erlc`, `swiftc`, `kotlinc`).
 (def xar-st-t18c-borrows (td) -> bool (!io !fs !exec !try)

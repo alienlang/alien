@@ -1,7 +1,6 @@
 ;;; Erases trait/impl/constraint effect parameters across all 9 non-compact targets while preserving
 ;;; syntax verbatim in compact mode, validates object safety and associated-type bindings for `(dyn ...)`
 ;;; and `(pack-dyn ...)`, and lowers `dyn` types, packs, and method calls per Design Section 10.2.
-
 ;; Return true when a lowercased name (without leading `!`) is an FBIP unique container base type.
 (def xar-t18b-fbip-base-p ((nm str)) -> bool
   (or (xar-str-eq2 nm "vec" "map")
@@ -9,28 +8,23 @@
       (xar-str-eq2 nm "i64-vec" "f64-vec")
       (xar-str-eq2 nm "f32-vec" "i32-vec")
       (xar-str-eq2 nm "u8-vec" "pvec")))
-
 ;; Return true when `x` is an effect symbol (`!pure`, `!cap`, or `!e`), excluding `!`-prefixed FBIP types.
 (def xar-t18b-eff-sym-p (x) -> bool
   (and (symbolp x) (not (null x))
        (let ((s (string-downcase (str x))))
          (and (fx> (len s) 1) (fx= (at s 0) 33)
               (not (xar-t18b-fbip-base-p (sub s 1 (len s))))))))
-
 ;; Return true when `x` is a trait/impl/constraint effect argument: `!e`, `!pure`, `!cap`, or `(!cap ...)`.
 (def xar-t18b-eff-arg-p (x) -> bool
   (or (xar-t18b-eff-sym-p x)
       (and (pairp x) (xar-proper-list-p x) (xar-all-p x xar-t18b-eff-sym-p))))
-
 ;; Remove all effect arguments from a trait target, supertrait, or constraint argument list.
 (def xar-t18b-strip-eff-args (xs)
   (xar-filter xs (lambda (x) (not (xar-t18b-eff-arg-p x)))))
-
 ;; Recognize a parameterized impl parameter list, including T18B `!e` effect vars and `:where` tails.
 (def xar-t18b-impl-cons-shape-p (x) -> bool
   (and (pairp x) (xar-proper-list-p x)
        (xar-t18b-impl-cons-tail-p x)))
-
 ;; Walk a parameterized impl header list, validating bare params, shorthand groups, and an optional `:where` tail.
 (def- xar-t18b-impl-cons-tail-p (xs) -> bool
   (cond
@@ -44,13 +38,11 @@
     ((and (pairp (car xs)) (xar-proper-list-p (car xs)) (symbolp (car (car xs))) (xar-all-syms-p (cdr (car xs))))
      (xar-t18b-impl-cons-tail-p (cdr xs)))
     (t nil)))
-
 ;; Extract normalized non-effect type parameters from a parameterized impl header, stopping at `:where`.
 (def xar-t18b-impl-params (f)
   (if (not (xar-t15-param-impl-p f))
     nil
     (xar-t18b-impl-params-loop (cadr f) nil)))
-
 ;; Collect normalized `(var Trait...)` impl type-parameter entries while skipping `!e` and stopping at `:where`.
 (def- xar-t18b-impl-params-loop (xs acc)
   (cond
@@ -59,23 +51,19 @@
     ((xar-t18b-eff-sym-p (car xs)) (xar-t18b-impl-params-loop (cdr xs) acc))
     (t (xar-t18b-impl-params-loop (cdr xs)
          (cons (if (pairp (car xs)) (car xs) (list (car xs))) acc)))))
-
 ;; Recognize a `(dyn <spec>)` existential type expression.
 (def xar-t18b-dyn-type-p (ty) -> bool
   (and (pairp ty) (xar-proper-list-p ty) (symbolp (car ty))
        (equal (string-downcase (str (car ty))) "dyn")
        (pairp (cdr ty)) (null (cddr ty))))
-
 ;; Recognize a `(pack-dyn <spec> <expr>)` existential coercion form.
 (def xar-t18b-pack-dyn-p (e) -> bool
   (and (pairp e) (xar-proper-list-p e) (symbolp (car e))
        (equal (string-downcase (str (car e))) "pack-dyn")
        (pairp (cdr e)) (pairp (cddr e)) (null (cdr (cddr e)))))
-
 ;; Recognize renderer-internal T18B `dyn` pack and call markers.
 (def xar-t18b-dyn-form-p ((h str)) -> bool
   (xar-str-eq2 h "__xar_t18b_dyn_pack" "__xar_t18b_dyn_call"))
-
 ;; Return the inferred Alien type carried by a `__xar_t18b_dyn_pack` or `__xar_t18b_dyn_call` marker.
 (def xar-t18b-marker-ty (e)
   (if (and (pairp e) (symbolp (car e)) (pairp (cdr e)) (pairp (cadr e)))
@@ -86,26 +74,22 @@
         ((equal hn "__xar_t18b_dyn_call") (nth 4 meta))
         (t nil)))
     nil))
-
 ;; Walk child expressions of a `__xar_t18b_dyn_pack` or `__xar_t18b_dyn_call` inside `xar-t15-expr`.
 (def xar-t18b-walk-t15-dyn (x walk-fn)
   (values (cons (car x) (cons (cadr x) (xar-map-list (cddr x) walk-fn)))
     (xar-t18b-marker-ty x)))
-
 ;; Recognize an associated-type binding `(= (Assoc) T)` inside a `dyn` spec.
 (def- xar-t18b-dyn-assoc-p (x) -> bool
   (and (pairp x) (xar-proper-list-p x) (eq (car x) '=)
        (fx= (xar-proper-list-len x) 3)
        (pairp (cadr x)) (xar-proper-list-p (cadr x))
        (symbolp (caar (cdr x))) (null (cdr (cadr x)))))
-
 ;; Check whether an effect argument list contains the forbidden `!dyn` capability.
 (def- xar-t18b-has-bang-dyn-p (e) -> bool
   (cond
     ((symbolp e) (equal (string-downcase (str e)) "!dyn"))
     ((pairp e) (or (xar-t18b-has-bang-dyn-p (car e)) (xar-t18b-has-bang-dyn-p (cdr e))))
     (t nil)))
-
 ;; Partition trailing items of `(Trait E ... (= (Assoc) T) ...)` into effect args and assoc bindings.
 (def- xar-t18b-parse-dyn-items (xs effs assocs)
   (cond
@@ -118,7 +102,6 @@
        (values nil nil nil "!dyn is not a valid effect argument")
        (xar-t18b-parse-dyn-items (cdr xs) (cons (car xs) effs) assocs)))
     (t (values nil nil nil (cat "invalid dyn argument " (format-sexp (car xs)))))))
-
 ;; Parse a `dyn-spec` (`Trait` or `(Trait E ... (= (Assoc) T) ...)`) into `(values ok trait-sym effs assocs err)`.
 (def xar-t18b-parse-dyn-spec (spec)
   (cond
@@ -128,14 +111,12 @@
      (bind (ok effs assocs err) (xar-t18b-parse-dyn-items (cdr spec) nil nil)
        (values ok (car spec) effs assocs err)))
     (t (values nil nil nil nil (cat "malformed dyn spec " (format-sexp spec))))))
-
 ;; Build a lowercased `assoc-name -> type` lookup map from parsed `dyn` associated-type bindings.
 (def xar-t18b-assoc-bind-map (assocs acc)
   (if (not (pairp assocs))
     acc
     (xar-t18b-assoc-bind-map (cdr assocs)
       (put acc (string-downcase (str (car (car assocs)))) (cdr (car assocs))))))
-
 ;; Return the list of erased effect-parameter symbols recorded on a trait form, or `nil`.
 (def xar-t18b-trait-effs (f)
   (if (not (and (pairp f) (pairp (cddr f))))
@@ -143,7 +124,6 @@
     (let ((hit (car (xar-filter (cddr f)
                       (lambda (x) (and (pairp x) (symbolp (car x)) (equal (str (car x)) ":alien-eff-params")))))))
       (if (null hit) nil (cdr hit)))))
-
 ;; Format a sanitized single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
 (def xar-t18b-trait-eff-comment (f (pfx str)) -> str
   (let ((es (xar-t18b-trait-effs f)))
@@ -152,31 +132,26 @@
       (let ((raw (string-join (xar-map-list es (lambda (e) (str e))) " "))
             (is-blk (equal pfx " * ")))
         (cat pfx "Effects: " (xar-cpp-sanitize-comment raw is-blk) "\n")))))
-
 ;; Return true when a trait form was marked `(:alien-t18b-dyn)` by the T18B pre-pass.
 (def xar-t18b-trait-is-dyn-p (f) -> bool
   (and (pairp f) (pairp (cddr f))
        (not (null (car (xar-filter (cddr f)
                          (lambda (x) (and (pairp x) (symbolp (car x)) (equal (str (car x)) ":alien-t18b-dyn")))))))))
-
 ;; Return true when a trait form resolved via `tkey` in `stbl` is marked `(:alien-t18b-dyn)`.
 (def xar-t18b-tkey-is-dyn-p ((tkey str) stbl) -> bool
   (let ((tf (xar-trait-form-of tkey stbl)))
     (and (not (null tf)) (xar-t18b-trait-is-dyn-p tf))))
-
 ;; Return true when a raw method name in `env`/`stbl` belongs to a dyn-used trait.
 (def xar-t18b-method-is-dyn-p ((raw str) env stbl) -> bool
   (if (null stbl)
     nil
     (bind (tl _mlow) (xar-method-trait-in raw env stbl)
       (and (not (null tl)) (xar-t18b-tkey-is-dyn-p tl stbl)))))
-
 ;; Collect all methods of trait `tkey` and its transitive supertraits in canonical DFS pre-order
 ;; (first-visit deduplication per Design Section 4.3), returning `((owner-tkey . method-decl) ...)`.
 (def xar-t18b-dyn-all-methods ((tkey str) stbl)
   (bind (ms _seen) (xar-t18b-dyn-methods-dfs tkey stbl (map) nil)
     (reverse ms)))
-
 ;; Recursive DFS pre-order collector over a trait and its `:super` headers using `stbl`.
 (def- xar-t18b-dyn-methods-dfs ((tkey str) stbl seen acc)
   (if (or (null tkey) (has seen tkey))
@@ -189,20 +164,17 @@
                (skeys (xar-map-list (xar-trait-super-raws tf)
                         (lambda (r) (xar-t18b-resolve-key-in-mod r (xar-key-mod tkey) stbl)))))
           (xar-t18b-dyn-methods-supers skeys stbl seen1 acc1))))))
-
 ;; Prepend `(owner-tkey . method-decl)` pairs onto `acc` in declaration order.
 (def- xar-t18b-add-owner-methods ((tkey str) ms acc)
   (if (null ms)
     acc
     (xar-t18b-add-owner-methods tkey (cdr ms) (cons (cons tkey (car ms)) acc))))
-
 ;; Visit supertrait keys left-to-right for `xar-t18b-dyn-methods-dfs`.
 (def- xar-t18b-dyn-methods-supers (skeys stbl seen acc)
   (if (null skeys)
     (values acc seen)
     (bind (acc1 seen1) (xar-t18b-dyn-methods-dfs (car skeys) stbl seen acc)
       (xar-t18b-dyn-methods-supers (cdr skeys) stbl seen1 acc1))))
-
 ;; Resolve a supertrait name relative to `tmod` in `stbl`.
 (def- xar-t18b-resolve-key-in-mod ((raw str) tmod stbl) -> str
   (let ((low (string-downcase raw)))
@@ -211,7 +183,6 @@
       ((and (not (null tmod)) (not (null (xar-trait-form-of (cat tmod "/" low) stbl))))
        (cat tmod "/" low))
       (t low))))
-
 ;; Fast AST scan returning true when `forms` contains any T18B trait effect, impl effect, `:where` effect,
 ;; `(dyn ...)`, or `(pack-dyn ...)` construct.
 (def xar-t18b-active-p (todo) -> bool
@@ -228,36 +199,30 @@
         ((and (xar-impl-form-p x) (xar-t18b-impl-has-eff-p x)) t)
         ((and (symbolp (car x)) (xar-t15-def-head-p (car x)) (pairp (cdr x)) (xar-t18b-hdr-has-where-eff-p (cadr x))) t)
         (t (xar-t18b-active-p (xar-push-list-rev x rest)))))))
-
 ;; Check whether a trait header or `:super` spec carries any effect parameter or effect argument.
 (def- xar-t18b-trait-has-eff-p (f) -> bool
   (or (and (pairp (cadr f)) (xar-t18b-any-p (cdr (cadr f)) xar-t18b-eff-sym-p))
       (xar-t18b-any-p (xar-trait-supers f) (lambda (s) (and (pairp s) (xar-t18b-any-p (cdr s) xar-t18b-eff-arg-p))))))
-
 ;; Check whether any list element satisfies predicate `pred`.
 (def- xar-t18b-any-p (xs pred) -> bool
   (cond
     ((not (pairp xs)) nil)
     ((funcall pred (car xs)) t)
     (t (xar-t18b-any-p (cdr xs) pred))))
-
 ;; Check whether an impl form carries effect parameters, `:where`, or target effect arguments.
 (def- xar-t18b-impl-has-eff-p (f) -> bool
   (or (xar-t18b-any-p (xar-t15-impl-types f) xar-t18b-eff-arg-p)
       (and (xar-t15-param-impl-p f)
            (xar-t18b-any-p (cadr f) (lambda (p) (or (eq p ':where) (xar-t18b-eff-sym-p p)))))))
-
 ;; Check whether a `def` header's `:where` tail carries any effect argument.
 (def- xar-t18b-hdr-has-where-eff-p (hdr) -> bool
   (let ((cs (xar-t15-where hdr)))
     (and (not (null cs))
          (xar-t18b-any-p cs (lambda (c) (and (pairp c) (not (eq (car c) '=)) (xar-t18b-any-p (cdr c) xar-t18b-eff-arg-p)))))))
-
 ;; Attach lexical module scope to a raw declaration name unless already slash-qualified.
 (def- xar-t18b-scope-key ((scope str) (raw str)) -> str
   (let ((low (string-downcase raw)))
     (if (or (equal scope "") (fx>= (bytes-find-byte low 0 47) 0)) low (cat scope "/" low))))
-
 ;; Resolve a trait name within `scope` against an indexed trait map `tmap`.
 (def- xar-t18b-resolve-tkey ((raw str) (scope str) tmap) -> str
   (let* ((low (string-downcase raw))
@@ -266,7 +231,6 @@
       ((fx>= (bytes-find-byte low 0 47) 0) low)
       ((has tmap loc) loc)
       (t low))))
-
 ;; Index every `trait` form in `forms` (including inside inline modules) by canonical scope key.
 (def- xar-t18b-index-traits (forms (scope str) acc)
   (if (not (pairp forms))
@@ -280,25 +244,21 @@
          (bind (traw _tv) (xar-trait-hdr f)
            (xar-t18b-index-traits (cdr forms) scope (put acc (xar-t18b-scope-key scope traw) f))))
         (t (xar-t18b-index-traits (cdr forms) scope acc))))))
-
 ;; Value type parameters of a trait header (with effect parameters removed).
 (def- xar-t18b-trait-vparams (tf)
   (if (pairp (cadr tf))
     (xar-filter (cdr (cadr tf)) (lambda (p) (not (xar-t18b-eff-sym-p p))))
     nil))
-
 ;; Effect parameter symbols of a trait header.
 (def- xar-t18b-trait-eparams (tf)
   (if (pairp (cadr tf))
     (xar-filter (cdr (cadr tf)) xar-t18b-eff-sym-p)
     nil))
-
 ;; True when trait `tf` stays a Wave-T15 trait after effect erasure (>= 2 value params or >= 1 associated type).
 (def- xar-t18b-trait-is-t15-p (tf) -> bool
   (and (not (null tf))
        (or (pairp (cdr (xar-t18b-trait-vparams tf)))
            (pairp (xar-t15-assocs tf)))))
-
 ;; Check whether raw type expression `ty` mentions lowercased symbol `tv` outside associated-type projections in `aset`.
 (def- xar-t18b-ty-mentions-p (ty (tv str) aset) -> bool
   (cond
@@ -309,7 +269,6 @@
      nil)
     ((pairp ty) (or (xar-t18b-ty-mentions-p (car ty) tv aset) (xar-t18b-ty-mentions-p (cdr ty) tv aset)))
     (t nil)))
-
 ;; Check object safety rules O2 and O3 on each method of trait `tf` with Self variable `tv` and assoc set `aset`.
 (def- xar-t18b-chk-methods-safe (ms (tv str) aset) -> str
   (if (not (pairp ms))
@@ -328,7 +287,6 @@
               ((and has-ret (xar-t18b-ty-mentions-p ret tv aset))
                (cat "method " mraw " mentions Self outside its receiver"))
               (t (xar-t18b-chk-methods-safe (cdr ms) tv aset)))))))))
-
 ;; Validate object safety (O1-O4) for trait `tkey` and its transitive supertraits; returns `""` on ok or error reason.
 (def- xar-t18b-chk-obj-safe ((tkey str) tmap seen) -> str
   (if (has seen tkey)
@@ -346,7 +304,6 @@
               (if (fx> (len merr) 0)
                 merr
                 (xar-t18b-chk-supers-safe (xar-trait-super-raws tf) (or (xar-key-mod tkey) "") tmap (put seen tkey t))))))))))
-
 ;; Validate object safety on every supertrait in `raws`.
 (def- xar-t18b-chk-supers-safe (raws (scope str) tmap seen) -> str
   (if (not (pairp raws))
@@ -356,7 +313,6 @@
       (if (fx> (len err) 0)
         (cat "supertrait " (car raws) " is not object safe (" err ")")
         (xar-t18b-chk-supers-safe (cdr raws) scope tmap seen)))))
-
 ;; Collect all associated-type names declared on `tkey` and its transitive supertraits.
 (def- xar-t18b-trait-all-assocs ((tkey str) tmap seen acc)
   (if (has seen tkey)
@@ -368,7 +324,6 @@
                (acc1 (xar-rev-append (xar-map-list (xar-t15-assocs tf) (lambda (a) (cadr a))) acc))
                (scope (or (xar-key-mod tkey) "")))
           (xar-t18b-trait-all-assocs-supers (xar-trait-super-raws tf) scope tmap seen1 acc1))))))
-
 ;; Accumulate associated types across supertrait names.
 (def- xar-t18b-trait-all-assocs-supers (raws (scope str) tmap seen acc)
   (if (not (pairp raws))
@@ -376,7 +331,6 @@
     (let ((sk (xar-t18b-resolve-tkey (car raws) scope tmap)))
       (xar-t18b-trait-all-assocs-supers (cdr raws) scope tmap seen
         (xar-t18b-trait-all-assocs sk tmap seen acc)))))
-
 ;; Mark `tkey` and all its transitive supertraits in `dset` as dyn-used.
 (def- xar-t18b-mark-dyn-closure ((tkey str) tmap dset)
   (if (has dset tkey)
@@ -386,14 +340,12 @@
       (if (null tf)
         dset1
         (xar-t18b-mark-dyn-supers (xar-trait-super-raws tf) (or (xar-key-mod tkey) "") tmap dset1)))))
-
 ;; Mark every supertrait in `raws` as dyn-used.
 (def- xar-t18b-mark-dyn-supers (raws (scope str) tmap dset)
   (if (not (pairp raws))
     dset
     (xar-t18b-mark-dyn-supers (cdr raws) scope tmap
       (xar-t18b-mark-dyn-closure (xar-t18b-resolve-tkey (car raws) scope tmap) tmap dset))))
-
 ;; Validate one `dyn-spec` and register its trait (and supertraits) in `dset`. As in the compiler, a `(dyn X)` list
 ;; whose `X` names no declared trait (a binding of a variable named `dyn`) is not a dyn type and is skipped.
 (def- xar-t18b-validate-dyn-spec (spec (scope str) (lang str) tmap dset)
@@ -410,7 +362,6 @@
             (if (pairp miss)
               (error (cat "render: (dyn " (str tsym) ") is not supported in " lang ": must bind associated type " (str (car miss))))
               (xar-t18b-mark-dyn-closure tkey tmap dset))))))))
-
 ;; Scan `forms` for all `(dyn ...)` and `(pack-dyn ...)` sites, validating object safety and building `dset`.
 (def- xar-t18b-collect-dyn-traits (forms (scope str) (lang str) tmap dset)
   (if (not (pairp forms))
@@ -431,7 +382,6 @@
          (let ((d1 (xar-t18b-validate-dyn-spec (cadr x) scope lang tmap dset)))
            (xar-t18b-collect-dyn-traits (cons (nth 2 x) rest) scope lang tmap d1)))
         (t (xar-t18b-collect-dyn-traits (xar-push-list-rev x rest) scope lang tmap dset))))))
-
 ;; Remove erased effect variables in `evset` from a function's capability/effect clause, keeping concrete caps.
 (def- xar-t18b-strip-evset-from-cap (c0 evset)
   (cond
@@ -444,7 +394,6 @@
          ((null (cdr kept)) (values t (car kept)))
          (t (values t kept)))))
     (t (values t c0))))
-
 ;; Strip erased trait/impl effect variables `evset` from a `def` form's header capability clause.
 (def- xar-t18b-erase-def-effvars (d evset)
   (if (or (null evset) (not (and (pairp d) (xar-t15-def-head-p (car d)) (pairp (cddr d)))))
@@ -458,7 +407,6 @@
                  (nrest (if has-ret (cons (car rest) (cons (cadr rest) tail)) tail)))
             (cons (car d) (cons (cadr d) (cons (nth 2 d) nrest)))))
         d))))
-
 ;; Erase effect arguments from one `:super` specification (single header or list of headers).
 (def- xar-t18b-erase-super-spec (sp)
   (cond
@@ -467,7 +415,6 @@
     ((and (pairp sp) (xar-proper-list-p sp))
      (xar-map-list sp (lambda (h) (if (and (pairp h) (symbolp (car h))) (cons (car h) (xar-t18b-strip-eff-args (cdr h))) h))))
     (t sp)))
-
 ;; Rewrite trait body entries: strip effect args from `:super` and strip trait effect vars from method clauses.
 (def- xar-t18b-erase-trait-body (xs evset acc)
   (cond
@@ -478,7 +425,6 @@
     ((and (pairp (car xs)) (xar-t15-def-head-p (car (car xs))) (pairp (cddr (car xs))))
      (xar-t18b-erase-trait-body (cdr xs) evset (cons (xar-t18b-erase-def-effvars (car xs) evset) acc)))
     (t (xar-t18b-erase-trait-body (cdr xs) evset (cons (car xs) acc)))))
-
 ;; Rewrite a trait declaration: erase header effect params, record `(:alien-eff-params ...)` and `(:alien-t18b-dyn)`.
 (def- xar-t18b-erase-trait (f (scope str) dset)
   (bind (traw _tv) (xar-trait-hdr f)
@@ -491,14 +437,12 @@
            (nbody1 (if (null eps) nbody0 (xar-append-fast nbody0 (list (cons (sym ":alien-eff-params") eps)))))
            (nbody (if (has dset tkey) (xar-append-fast nbody1 (list (list (sym ":alien-t18b-dyn")))) nbody1)))
       (cons (car f) (cons nhdr nbody)))))
-
 ;; Split a list at `:where` into `(values before after-where)`.
 (def- xar-t18b-split-where (xs acc)
   (cond
     ((not (pairp xs)) (values (reverse acc) nil))
     ((eq (car xs) ':where) (values (reverse acc) (cdr xs)))
     (t (xar-t18b-split-where (cdr xs) (cons (car xs) acc)))))
-
 ;; Erase effect arguments from every non-equality constraint in a `:where` list.
 (def- xar-t18b-erase-where (cs)
   (xar-map-list cs
@@ -506,7 +450,6 @@
       (if (and (pairp c) (symbolp (car c)) (not (eq (car c) '=)))
         (cons (car c) (xar-t18b-strip-eff-args (cdr c)))
         c))))
-
 ;; Check whether a single erased `:where` constraint `(Trait v)` can fold into shorthand on a declared param `v`.
 (def- xar-t18b-foldable-unary-c-p (c pset (scope str) tmap allow-t15) -> bool
   (and (pairp c) (symbolp (car c)) (not (eq (car c) '=))
@@ -516,7 +459,6 @@
        (or allow-t15
            (let ((tf (get tmap (xar-t18b-resolve-tkey (str (car c)) scope tmap))))
              (not (xar-t18b-trait-is-t15-p tf))))))
-
 ;; Add trait `tr` to parameter `v`'s shorthand constraint list in `ps`.
 (def- xar-t18b-add-shorthand-c (ps (vlow str) tr)
   (xar-map-list ps
@@ -524,7 +466,6 @@
       (let* ((pn (xar-tparam-elt-name p))
              (cur (if (pairp p) p (list p))))
         (if (equal pn vlow) (xar-append-fast cur (list tr)) p)))))
-
 ;; Fold every unary `:where` constraint in `cs` onto the matching parameter in `ps`.
 (def- xar-t18b-fold-where-into-params (ps cs)
   (if (not (pairp cs))
@@ -533,7 +474,6 @@
       (xar-t18b-fold-where-into-params
         (xar-t18b-add-shorthand-c ps (string-downcase (str (cadr c))) (car c))
         (cdr cs)))))
-
 ;; Rewrite a generic `def` header: erase effect arguments from `:where`, folding pure-unary non-T15 constraints into shorthand.
 (def- xar-t18b-erase-def-hdr (hdr (scope str) tmap)
   (if (not (pairp hdr))
@@ -548,7 +488,6 @@
           (if can-fold
             (cons (car hdr) (xar-t18b-fold-where-into-params ps0 cs))
             (cons (car hdr) (xar-append-fast ps0 (cons ':where cs)))))))))
-
 ;; Rewrite an `impl` declaration: strip target effect args, fold parameterized impl `:where`, strip impl effect vars from members.
 (def- xar-t18b-erase-impl (f (scope str) (lang str) tmap)
   (let* ((is-param (xar-t15-param-impl-p f))
@@ -571,7 +510,6 @@
               (if (null folded)
                 (cons (car f) (cons nhdr nbody))
                 (cons (car f) (cons folded (cons nhdr nbody)))))))))))
-
 ;; Rewrite top-level and inline-module forms in `xar-t18b-prepare-pre`.
 (def- xar-t18b-erase-forms (forms (scope str) (lang str) tmap dset acc)
   (if (not (pairp forms))
@@ -588,7 +526,6 @@
                   (cons (car f) (cons (xar-t18b-erase-def-hdr (cadr f) scope tmap) (cddr f))))
                  (t f))))
       (xar-t18b-erase-forms (cdr forms) scope lang tmap dset (cons nf acc)))))
-
 ;; Wave-T18B Phase 1 pre-pass (runs before `xar-t11-desugar`): erase effects from traits, impls, and `:where`
 ;; constraints, validate object safety for all `dyn` traits, and mark dyn-used traits.
 (def xar-t18b-prepare-pre (forms (lang str))
@@ -597,7 +534,6 @@
     (let* ((tmap (xar-t18b-index-traits forms "" (map)))
            (dset (xar-t18b-collect-dyn-traits forms "" lang tmap (map))))
       (xar-t18b-erase-forms forms "" lang tmap dset nil))))
-
 ;; Fast scan returning true when `forms` contains any `(dyn ...)` type or `(pack-dyn ...)` expression.
 (def- xar-t18b-has-dyn-p (todo) -> bool
   (if (not (pairp todo))
@@ -610,7 +546,6 @@
          (xar-t18b-has-dyn-p rest))
         ((or (xar-t18b-dyn-type-p x) (xar-t18b-pack-dyn-p x)) t)
         (t (xar-t18b-has-dyn-p (xar-push-list-rev x rest)))))))
-
 ;; Index traits, struct constructors/accessors, ADT constructors, aliases, and function return types for dyn lowering.
 (def- xar-t18b-dyn-index (forms (scope str) idx)
   (if (not (pairp forms))
@@ -634,13 +569,11 @@
                       (if (null rt) idx (put idx (cat "ret/" (xar-t18b-scope-key scope nm)) rt))))
                    (t idx))))
       (xar-t18b-dyn-index (cdr forms) scope idx1))))
-
 ;; Index a trait form and its method declarations into `idx`.
 (def- xar-t18b-dyn-idx-trait (f (scope str) idx)
   (bind (traw _tv) (xar-trait-hdr f)
     (let ((tkey (xar-t18b-scope-key scope traw)))
       (put idx (cat "trait/" tkey) f))))
-
 ;; Index struct constructors (`S`, `make-S`) and field accessors (`S-field`) into `idx`.
 (def- xar-t18b-dyn-idx-struct (hdr fields (scope str) idx)
   (let* ((nm (str (if (pairp hdr) (car hdr) hdr)))
@@ -648,7 +581,6 @@
          (k2 (xar-t18b-scope-key scope (cat "make-" nm)))
          (i1 (put (put idx (cat "ret/" k1) hdr) (cat "ret/" k2) hdr)))
     (xar-t18b-dyn-idx-sfields nm fields scope i1)))
-
 ;; Index each field accessor `S-field -> field-type` into `idx`.
 (def- xar-t18b-dyn-idx-sfields ((snm str) fields (scope str) idx)
   (if (not (pairp fields))
@@ -656,7 +588,6 @@
     (bind (fsym ht fty) (xar-split-typed-item (car fields))
       (let ((idx1 (if ht (put idx (cat "ret/" (xar-t18b-scope-key scope (cat snm "-" (str fsym)))) fty) idx)))
         (xar-t18b-dyn-idx-sfields snm (cdr fields) scope idx1)))))
-
 ;; Index ADT variant constructors into `idx`.
 (def- xar-t18b-dyn-idx-data (hdr vs (scope str) idx)
   (if (not (pairp vs))
@@ -665,7 +596,6 @@
            (nm (str (if (pairp v) (car v) v)))
            (k (xar-t18b-scope-key scope nm)))
       (xar-t18b-dyn-idx-data hdr (cdr vs) scope (put idx (cat "ret/" k) hdr)))))
-
 ;; Look up an entry under `ns` in `idx`, checking lexical `scope` first then top level.
 (def- xar-t18b-idx-get (idx (ns str) (raw str) (scope str))
   (let* ((low (string-downcase raw))
@@ -674,14 +604,12 @@
       ((fx>= (bytes-find-byte low 0 47) 0) (get idx (cat ns low)))
       ((has idx (cat ns loc)) (get idx (cat ns loc)))
       (t (get idx (cat ns low))))))
-
 ;; Expand top-level or scoped type aliases up to `lim` hops so `(type MyDyn (dyn Source))` resolves cleanly.
 (def- xar-t18b-expand-alias (ty idx (scope str) (lim i64))
   (if (or (fx<= lim 0) (not (symbolp ty)))
     ty
     (let ((hit (xar-t18b-idx-get idx "alias/" (str ty) scope)))
       (if (null hit) ty (xar-t18b-expand-alias hit idx scope (fx- lim 1))))))
-
 ;; Unwrap aliases and optional `(? T)` around a `(dyn ...)` type when resolving a method receiver.
 (def- xar-t18b-as-dyn-type (ty idx (scope str))
   (let ((t1 (xar-t18b-expand-alias ty idx scope 8)))
@@ -691,7 +619,6 @@
        (let ((t2 (xar-t18b-expand-alias (cadr t1) idx scope 8)))
          (if (xar-t18b-dyn-type-p t2) t2 nil)))
       (t nil))))
-
 ;; Find method `mlow` on trait `tkey` or any transitive supertrait in `idx`, returning `(values owner-tkey method-decl)`.
 (def- xar-t18b-find-dyn-method ((tkey str) (mlow str) idx seen)
   (if (has seen tkey)
@@ -704,7 +631,6 @@
           (if (not (null hit))
             (values tkey hit)
             (xar-t18b-find-dyn-method-supers (xar-trait-super-raws tf) (or (xar-key-mod tkey) "") mlow idx (put seen tkey t))))))))
-
 ;; Search supertraits for method `mlow` in `xar-t18b-find-dyn-method`.
 (def- xar-t18b-find-dyn-method-supers (raws (scope str) (mlow str) idx seen)
   (if (not (pairp raws))
@@ -719,7 +645,6 @@
         (if (not (null ok))
           (values ok d)
           (xar-t18b-find-dyn-method-supers (cdr raws) scope mlow idx seen))))))
-
 ;; Substitute associated-type projections `(Elem s)` or bare `Elem` in `ty` using `dyn` spec bindings `bmap`.
 (def xar-t18b-subst-assocs (ty bmap)
   (cond
@@ -732,7 +657,6 @@
          (cons (car ty) (xar-map-list (cdr ty) (lambda (x) (xar-t18b-subst-assocs x bmap)))))))
     ((pairp ty) (cons (xar-t18b-subst-assocs (car ty) bmap) (xar-t18b-subst-assocs (cdr ty) bmap)))
     (t ty)))
-
 ;; Bind parameter types into `vmap` (`var-low -> raw-type-or-nil`) for `xar-t18b-dyn-walk-expr`.
 (def- xar-t18b-bind-params (ps vmap)
   (cond
@@ -742,7 +666,6 @@
     (t
      (bind (psym ht ty) (xar-split-typed-item (car ps))
        (xar-t18b-bind-params (cdr ps) (put vmap (string-downcase (str psym)) (if ht ty nil)))))))
-
 ;; Infer element type of a container type expression for `car`, `at`, `vec-ref`, `get`, etc.
 (def- xar-t18b-elem-type ((hn str) cty0 idx (scope str))
   (let ((cty (xar-t18b-expand-alias cty0 idx scope 8)))
@@ -760,14 +683,12 @@
            (nth 2 cty))
           (t nil)))
       nil)))
-
 ;; Walk a list of expressions under `vmap`, returning `(values new-exprs inferred-types)`.
 (def- xar-t18b-walk-exprs (xs vmap idx (scope str) (lang str) acc-e acc-t)
   (if (not (pairp xs))
     (values (reverse acc-e) (reverse acc-t))
     (bind (e ty) (xar-t18b-dyn-walk-expr (car xs) vmap idx scope lang)
       (xar-t18b-walk-exprs (cdr xs) vmap idx scope lang (cons e acc-e) (cons ty acc-t)))))
-
 ;; Walk `let` / `let*` / `par-let` bindings, threading inferred local types into `inner`.
 (def- xar-t18b-walk-let (bs outer inner (star bool) idx (scope str) (lang str) acc)
   (if (not (pairp bs))
@@ -780,7 +701,6 @@
             (let ((ty (if ht dty ity)))
               (xar-t18b-walk-let (cdr bs) outer (put inner (string-downcase (str sym)) ty) star idx scope lang
                 (cons (cons (car b) (cons e (cddr b))) acc)))))))))
-
 ;; Walk `match` / `cond` / `case` clauses while clearing shadowed match binders.
 (def- xar-t18b-walk-clauses (cls (mode str) vmap idx (scope str) (lang str) acc)
   (if (not (pairp cls))
@@ -791,7 +711,6 @@
         (bind (hd _ht) (if (equal mode "cond") (xar-t18b-dyn-walk-expr (car c) vmap idx scope lang) (values (car c) nil))
           (bind (bs _ts) (xar-t18b-walk-exprs (cdr c) vmap idx scope lang nil nil)
             (xar-t18b-walk-clauses (cdr cls) mode vmap idx scope lang (cons (cons hd bs) acc))))))))
-
 ;; Lower a `(pack-dyn spec expr)` expression into `(__xar_t18b_dyn_pack meta expr2)`.
 (def- xar-t18b-lower-pack (x vmap idx (scope str) (lang str))
   (let ((spec (cadr x)))
@@ -808,7 +727,6 @@
                (cty (if (null cty0) nil (xar-t18b-expand-alias cty0 idx scope 8)))
                (ret-ty (list 'dyn spec)))
           (values (list '__xar_t18b_dyn_pack (list tkey cty spec ret-ty) e2) ret-ty))))))
-
 ;; Lower a call expression, emitting `__xar_t18b_dyn_call` when arg 0 has a `(dyn ...)` type and callee is its method.
 (def- xar-t18b-lower-call (x vmap idx (scope str) (lang str))
   (let* ((hd (car x))
@@ -836,7 +754,6 @@
                       (values (cons '__xar_t18b_dyn_call (cons (list tkey owner (sym mraw) (cadr dty) rty) es)) rty)))
                   (values (cons hd es) (xar-t18b-infer-call-ty hn ts idx scope))))))
           (values (cons hd es) (xar-t18b-infer-call-ty hn ts idx scope)))))))
-
 ;; Infer the result type of a non-dyn call expression from builtins, container accessors, and indexed signatures.
 (def- xar-t18b-infer-call-ty ((hn str) ts idx (scope str))
   (cond
@@ -858,7 +775,6 @@
     ((or (equal hn "f64+") (equal hn "f64-")) 'f64)
     ((or (equal hn "=") (equal hn "not") (equal hn "null")) 'bool)
     (t (xar-t18b-idx-get idx "ret/" hn scope))))
-
 ;; Walk one expression in `xar-t18b-prepare-dyn`, lowering `pack-dyn` and `dyn` method calls.
 (def- xar-t18b-dyn-walk-expr (x vmap idx (scope str) (lang str))
   (cond
@@ -907,7 +823,6 @@
           (bind (sc _st) (xar-t18b-dyn-walk-expr (cadr x) vmap idx scope lang)
             (values (cons (car x) (cons sc (xar-t18b-walk-clauses (cddr x) h vmap idx scope lang nil))) nil)))
          (t (xar-t18b-lower-call x vmap idx scope lang)))))))
-
 ;; Walk a `def` / `def-` / `defun` / `defun-local` form in `xar-t18b-prepare-dyn`.
 (def- xar-t18b-dyn-walk-def (f idx (scope str) (lang str))
   (let* ((ps (nth 2 f))
@@ -923,7 +838,6 @@
         (let* ((t1 (if has-cap (cons cap-spec body) body))
                (t2 (if has-ret (cons (car rest) (cons (cadr rest) t1)) t1)))
           (cons (car f) (cons (cadr f) (cons ps t2))))))))
-
 ;; Walk top-level and module forms in `xar-t18b-prepare-dyn`.
 (def- xar-t18b-dyn-walk-forms (forms idx (scope str) (lang str) acc)
   (if (not (pairp forms))
@@ -947,7 +861,6 @@
                       (xar-str-eq2 (str (car f)) "export" "import") (equal (str (car f)) "defmacro")) f)
                  (t (bind (e _ty) (xar-t18b-dyn-walk-expr f (map) idx scope lang) e)))))
       (xar-t18b-dyn-walk-forms (cdr forms) idx scope lang (cons nf acc)))))
-
 ;; Wave-T18B Phase 2 pass (runs after `xar-t11-desugar` and `xar-t11-num-pass`, before `xar-t15-prepare`):
 ;; lower `(pack-dyn ...)` and trait method calls on `(dyn ...)` receivers into target-consumed markers.
 (def xar-t18b-prepare-dyn (forms (lang str))
@@ -955,7 +868,6 @@
     forms
     (let ((idx (xar-t18b-dyn-index forms "" (map))))
       (xar-t18b-dyn-walk-forms forms idx "" lang nil))))
-
 ;; Render a `(dyn <spec>)` existential type in `lang` per Design Section 10.2.
 (def xar-t18b-render-dyn-type (ty (lang str) kw env stbl tpset) -> str
   (bind (ok tsym _effs assocs err) (xar-t18b-parse-dyn-spec (cadr ty))
@@ -995,7 +907,6 @@
                  (aargs (xar-t18b-render-assoc-vals anames bmap "kotlin" kw env stbl tpset)))
              (cat tname (if (null aargs) "" (cat "<" (string-join aargs ", ") ">")))))
           (t (format-sexp ty)))))))
-
 ;; Render bound associated-type values in declaration order for generic `dyn` interfaces.
 (def- xar-t18b-render-assoc-vals (anames bmap (lang str) kw env stbl tpset)
   (xar-map-list anames
@@ -1004,7 +915,6 @@
         (if (null at)
           (xar-t15-type-in 'any lang kw env stbl tpset)
           (xar-t15-type-in at lang kw env stbl tpset))))))
-
 ;; Render Rust `Assoc = Type` bindings inside `Box<dyn Trait<Assoc = Type>>`.
 (def- xar-t18b-render-rust-assoc-eqs (anames bmap kw env stbl tpset)
   (xar-map-list anames
@@ -1012,7 +922,6 @@
       (let* ((at (get bmap (string-downcase (str a))))
              (rt (xar-render-type-in (if (null at) 'any at) "rust" kw env (xar-stbl-with-tpset stbl tpset))))
         (cat (xar-pascal-ident (str a) kw) " = " rt)))))
-
 ;; Render a TypeScript receiver-bound `export interface <Trait>Dyn` companion for a dyn-used trait.
 (def xar-t18b-ts-dyn-iface (f env stbl) -> str
   (if (not (xar-t18b-trait-is-dyn-p f))
@@ -1030,13 +939,11 @@
         (cat "export interface " tname "Dyn"
           (if (null avars) "" (cat "<" (string-join (xar-map-list avars (lambda (v) (cat v " = unknown"))) ", ") ">"))
           " {\n" lines "}\n\n")))))
-
 ;; Build `assoc-low -> RenderedVar` map for dyn interface rendering.
 (def- xar-t18b-assoc-tpset (anames avars acc)
   (if (or (null anames) (null avars))
     acc
     (xar-t18b-assoc-tpset (cdr anames) (cdr avars) (put acc (string-downcase (str (car anames))) (car avars)))))
-
 ;; Render receiver-less TypeScript method signatures for `<Trait>Dyn`.
 (def- xar-t18b-ts-dyn-methods (oms env stbl-tp kw acc) -> str
   (if (null oms)
@@ -1047,7 +954,6 @@
                (rstr (if has-ret (xar-render-type-in ret "ts" kw env stbl-tp) "unknown")))
           (xar-t18b-ts-dyn-methods (cdr oms) env stbl-tp kw
             (cons (cat "  " (xar-sanitize-ident mraw "ts" kw) "(" pstr "): " rstr ";\n") acc)))))))
-
 ;; Format `name<sep>type` parameter lists joined by `jsep`.
 (def- xar-t18b-fmt-typed-params (fs ts (dflt str) (sep str) (jsep str) acc) -> str
   (if (null fs)
@@ -1055,7 +961,6 @@
     (let ((ty (if (or (null ts) (null (car ts))) dflt (car ts))))
       (xar-t18b-fmt-typed-params (cdr fs) (if (pairp ts) (cdr ts) nil) dflt sep jsep
         (cons (cat (car fs) sep ty) acc)))))
-
 ;; Render a dyn-used Rust trait with `&self` receiver methods so `Box<dyn Trait>` is object safe.
 (def xar-t18b-rust-dyn-trait (f env stbl) -> str
   (bind (traw tyvar) (xar-trait-hdr f)
@@ -1075,20 +980,17 @@
         (xar-t18b-trait-eff-comment f "// ")
         "pub trait " tname (if (null sups) "" (cat ": " (string-join sups " + "))) " {\n"
         adcls body "}\n\n" fwd))))
-
 ;; Bind `Self` and `Self::Assoc` into `stbl` for Rust dyn-trait method rendering.
 (def- xar-t18b-rust-assoc-stbl (stbl (tyvar str) anames kw)
   (->> (if (equal tyvar "") (map) (put (map) tyvar "Self"))
     (xar-t18b-add-self-assocs anames kw)
     (xar-stbl-with-tpset stbl)))
-
 ;; Map each associated type name to `Self::<Assoc>` in a Rust trait type-parameter set.
 (def- xar-t18b-add-self-assocs (anames kw m)
   (if (null anames)
     m
     (let ((a (car anames)))
       (xar-t18b-add-self-assocs (cdr anames) kw (put m (string-downcase (str a)) (cat "Self::" (xar-pascal-ident (str a) kw)))))))
-
 ;; Emit `&self` method items (required and default) inside a dyn-used Rust trait.
 (def- xar-t18b-rust-dyn-trait-methods (ms tf env stbl-tp kw acc) -> str
   (if (null ms)
@@ -1108,7 +1010,6 @@
                            (let ((bstr (xar-t18b-rust-dyn-method-body tf dd p0 nil env stbl-tp)))
                              (cat "    fn " nm "(" sig-ps ") -> " rstr " {\n" bstr "    }\n")))))
               (xar-t18b-rust-dyn-trait-methods (cdr ms) tf env stbl-tp kw (cons line acc)))))))))
-
 ;; Render a Rust `&self` trait default or impl method body, binding the original receiver param `p0` to `self` or `self.clone()`.
 (def- xar-t18b-rust-dyn-method-body (tf dd (p0 str) (do-clone bool) env stbl) -> str
   (let* ((st0 (del (del stbl "__cur_trait_form") "__cur_tpset"))
@@ -1128,7 +1029,6 @@
          (inner2 (if (and (fx>= n 2) (equal (sub inner (fx- n 2) n) "}\n")) (sub inner 0 (fx- n 2)) inner))
          (bind-line (cat "        let " p0 " = " (if do-clone "self.clone()" "self") ";\n")))
     (cat bind-line (xar-indent-block inner2 "    "))))
-
 ;; Render a Rust `impl Trait for Type` block for a dyn-used trait, emitting `&self` methods and associated type bindings.
 (def xar-t18b-rust-dyn-impl (f env stbl) -> str
   (bind (traw ty) (xar-impl-hdr f)
@@ -1152,7 +1052,6 @@
                (items (xar-t18b-rust-dyn-impl-items ds tf env st-m kw nil)))
           (cat "// " note "\nimpl" (xar-br-tgen tvars bounds env stbl kw "rust" nil) " " tname " for " tystr " {\n"
             as-lines items "}\n\n" fwd))))))
-
 ;; Render each `&self` method item inside a dyn-used Rust `impl` block.
 (def- xar-t18b-rust-dyn-impl-items (ds tf env stbl kw acc) -> str
   (if (null ds)
@@ -1170,19 +1069,16 @@
                    (bstr (xar-t18b-rust-dyn-method-body tf d p0 t env stbl)))
               (xar-t18b-rust-dyn-impl-items (cdr ds) tf env stbl kw
                 (cons (cat "    fn " nm "(" sig-ps ") -> " rstr " {\n" bstr "    }\n") acc)))))))))
-
 ;; Emit `#[derive(Clone)]\n` on a Rust struct when it has no `dyn` fields and a dyn trait exists in the program.
 (def xar-t18b-rust-struct-derive (f env stbl) -> str
   (if (and (not (null stbl)) (xar-t18b-stbl-has-dyn-p stbl) (not (xar-t18b-has-dyn-p (cddr f))))
     "#[derive(Clone)]\n"
     ""))
-
 ;; Return true when the prescan recorded a dyn-used trait under integer key -2. Struct emission
 ;; asks once per struct, so the check must stay O(1) instead of rescanning every symbol-table key.
 (def- xar-t18b-stbl-has-dyn-p (stbl) -> bool
   (let ((m (get stbl -2)))
     (and (mapp m) (fx> (map-len m) 0))))
-
 ;; Adjust Rust bound-call arguments when calling a `&self` method on a dyn-used trait bound (`&recv` for arg 0).
 (def xar-t18b-rust-bound-args ((raw-hd str) vals env stbl)
   (if (and (pairp vals) (xar-t18b-method-is-dyn-p raw-hd env stbl))
@@ -1191,13 +1087,11 @@
            (base (if (and (fx> n 8) (equal (sub a0 (fx- n 8) n) ".clone()")) (sub a0 0 (fx- n 8)) a0)))
       (cons (cat "&" base) (cdr vals)))
     vals))
-
 ;; Adjust Rust monomorphic forwarder call expression when `tf` is a dyn-used trait (`x.m(args...)`).
 (def xar-t18b-rust-fwd-call (tf (tv str) (nm str) pn) -> str
   (if (and (xar-t18b-trait-is-dyn-p tf) (pairp pn))
     (cat (car pn) "." nm "(" (string-join (cdr pn) ", ") ")")
     (cat tv "::" nm "(" (string-join pn ", ") ")")))
-
 ;; Resolve the JS/TS impl dictionary expression for `(owner-tkey, concrete-ty)`, or `nil` when none matches.
 (def- xar-t18b-jsts-impl-obj ((owner-tkey str) cty env stbl kw (lang str))
   (if (null cty)
@@ -1225,7 +1119,6 @@
                                  (xar-map-list cs (lambda (_c) "any")))))
                     (cat lbl "<" (string-join targs ", ") ">()"))
                   lbl)))))))))
-
 ;; Locate the impl record in `recs` matching exact type label `want`, or parameterized head `want-head`.
 (def- xar-t18b-find-impl-for-ty (recs (want str) (want-head str))
   (let ((exact (car (xar-filter recs (lambda (r) (bind (_t ity) (xar-impl-hdr (xar-impl-rec-form r))
@@ -1234,7 +1127,6 @@
       exact
       (car (xar-filter recs (lambda (r) (bind (_t ity) (xar-impl-hdr (xar-impl-rec-form r))
                                           (equal (xar-t15-nat-pattern-label ity) want-head))))))))
-
 ;; Render JS/TS method closure entries `{ m1: (a, b) => Impl.m1(__d, a, b), ... }` for `pack-dyn`.
 (def- xar-t18b-jsts-pack-entries (oms cty env stbl kw (lang str) (traw str) acc) -> str
   (if (null oms)
@@ -1261,7 +1153,6 @@
              (xar-t18b-jsts-pack-entries (cdr oms) cty env stbl kw lang traw
                (cons (cat mnm ": (" pstr ") => " mnm "(" call-args ")") acc)))
             (t (error (cat "render: (pack-dyn " traw ") requires a statically known receiver type in " lang)))))))))
-
 ;; Render `(__xar_t18b_dyn_pack meta expr)` in Python, JavaScript, TypeScript, or Rust.
 (def xar-t18b-pjtr-dyn-pack (args env stbl (lang str)) -> str
   (let* ((meta (car args))
@@ -1291,7 +1182,6 @@
                 (dty (if (and (equal lang "ts") (not (null cty))) (cat ": " (xar-render-type-in cty "ts" kw env stbl)) ""))
                 (tann (if (equal lang "ts") (cat ": " (xar-t18b-render-dyn-type ret-ty "ts" kw env stbl nil)) "")))
            (cat "((__d" dty ")" tann " => ({ " ents " }))(" e-str ")")))))))
-
 ;; Coerce string literals to `String` on Rust `dyn` method call arguments whose trait method param is `str`.
 (def- xar-t18b-rust-dyn-call-args (raw-args vals params stbl acc)
   (if (null vals)
@@ -1306,7 +1196,6 @@
                   v)))
       (xar-t18b-rust-dyn-call-args (if (pairp raw-args) (cdr raw-args) nil) (cdr vals)
         (if (pairp params) (cdr params) nil) stbl (cons out acc)))))
-
 ;; Render `(__xar_t18b_dyn_call meta recv args...)` in Python, JavaScript, TypeScript, or Rust.
 (def xar-t18b-pjtr-dyn-call (args env stbl (lang str)) -> str
   (let* ((meta (car args))
@@ -1337,7 +1226,6 @@
               (vals (xar-t18b-rust-dyn-call-args call-asts vals0 ps stbl nil)))
          (cat (xar-wrap-recv recv) "." mnm "(" (string-join vals ", ") ")")))
       (t (cat (xar-wrap-recv recv) "." mnm "(" (string-join vals0 ", ") ")")))))
-
 ;; Return true when `ty` is a non-generic local struct defined in this Go package (can hold Go receiver methods directly).
 (def- xar-t18b-go-local-struct-p (ty env stbl) -> bool
   (if (or (null stbl) (not (symbolp ty)))
@@ -1347,11 +1235,9 @@
            (key (if (and (not (null cm)) (has stbl (cat "__is_struct_" cm "/" low))) (cat cm "/" low) low)))
       (and (has stbl (cat "__is_struct_" key))
            (null (get stbl (cat "__type_tparams_" key)))))))
-
 ;; Go wrapper struct name for a non-local or T15 impl packed into `dyn` (`sourceDynI64`).
 (def- xar-t18b-go-wrap-name ((tname str) ty env stbl kw) -> str
   (xar-go-sanitize-ident (cat tname "-dyn-" (xar-go-impl-ty-label ty env stbl)) kw))
-
 ;; Render a Go non-generic `type Source interface { readKey(k string) *string }` for a unary dyn-used trait.
 (def xar-t18b-go-dyn-trait (f env stbl) -> str
   (bind (traw _tyvar) (xar-trait-hdr f)
@@ -1362,7 +1248,6 @@
       (cat "// " (xar-sanitize-comment (xar-trait-note tname) nil) "\n"
         (xar-t18b-trait-eff-comment f "// ")
         "type " tname " interface {\n" (bytes-concat sups) body "}\n\n"))))
-
 ;; Render a companion `type SeqDyn[Elem any] interface { seqHead() Elem }` after a T15 dyn-used Go trait.
 (def xar-t18b-go-t15-dyn-iface (f env stbl) -> str
   (if (not (xar-t18b-trait-is-dyn-p f))
@@ -1380,7 +1265,6 @@
         (cat "type " tname "Dyn"
           (if (null avars) "" (cat "[" (string-join (xar-map-list avars (lambda (v) (cat v " any"))) ", ") "]"))
           " interface {\n" body "}\n\n")))))
-
 ;; Emit receiver-less Go interface method signatures for a `dyn` interface.
 (def- xar-t18b-go-dyn-iface-methods (ms env stbl kw tpset acc) -> str
   (if (null ms)
@@ -1392,7 +1276,6 @@
                   "(" (xar-go-sig-params rest-ps env stbl kw tpset nil) ") "
                   (if has-ret (xar-go-render-ret-type-tp ret kw env stbl tpset) "any") "\n")
             acc))))))
-
 ;; Render Go receiver methods (on local structs) or a wrapper struct (for builtins/non-local/T15 types) for a dyn impl.
 (def xar-t18b-go-dyn-impl-extra (f env stbl) -> str
   (bind (traw ty) (xar-impl-hdr f)
@@ -1418,7 +1301,6 @@
                    (iface (if (not is-t15) tname (cat tname "Dyn[" (string-join aargs ", ") "]")))
                    (ms-code (xar-t18b-go-wrap-methods oms wn ty bmap env stbl kw nil)))
               (cat "type " wn " struct{ recv " tystr " }\n\n" ms-code "var _ " iface " = " wn "{}\n\n"))))))))
-
 ;; Emit direct Go value-receiver methods on local struct `tystr` forwarding to per-impl functions.
 (def- xar-t18b-go-direct-methods (ds (tystr str) (base str) env stbl kw acc) -> str
   (if (null ds)
@@ -1435,7 +1317,6 @@
                     "(" (xar-go-sig-params rest-ps env stbl kw nil nil) ") "
                     (if has-ret (xar-go-render-ret-type ret kw env stbl) "any") " {\n"
                     "\treturn " fn "(" all-args ")\n}\n\n") acc)))))))
-
 ;; Emit wrapper methods on Go struct `wn` for all trait + supertrait methods.
 (def- xar-t18b-go-wrap-methods (oms (wn str) ty bmap env stbl kw acc) -> str
   (if (null oms)
@@ -1460,7 +1341,6 @@
                     "(" (xar-go-sig-params rest-ps env stbl kw nil nil) ") "
                     (if has-ret (xar-go-render-ret-type ret kw env stbl) "any") " {\n"
                     "\treturn " call "\n}\n\n") acc)))))))
-
 ;; Render `(__xar_t18b_dyn_pack meta expr)` in Go as `Source(e)` (or `Source(sourceDynI64{recv: e})`).
 (def xar-t18b-go-dyn-pack (args env stbl) -> str
   (let* ((meta (car args))
@@ -1480,7 +1360,6 @@
       (t
        (let ((wn (xar-t18b-go-wrap-name (xar-go-trait-name-in tkey env stbl kw) cty env stbl kw)))
          (cat iface "(" wn "{recv: " e-str "})"))))))
-
 ;; Render `(__xar_t18b_dyn_call meta recv args...)` in Go as `d.readKey(k)` (direct slice index for `vec-ref`/`at`, narrowing `any` expressions when needed).
 (def xar-t18b-go-dyn-call (args env stbl) -> str
   (let* ((meta (car args))
@@ -1501,7 +1380,6 @@
                  (t (cat "alNarrow[" iface "](" (xar-go-render-expr recv-ast env stbl) ")"))))
          (vals (xar-go-render-expr-list (cddr args) env stbl nil)))
     (cat recv "." (xar-go-sanitize-ident mraw kw) "(" (string-join vals ", ") ")")))
-
 ;; Return the Go element type string when every element of a `list`/`vec` literal is a `__xar_t18b_dyn_pack` of the same dyn type.
 (def xar-t18b-go-dyn-list-elem (args env stbl)
   (if (not (pairp args))
@@ -1510,7 +1388,6 @@
       (if (and (not (null t0)) (xar-all-p (cdr args) (lambda (a) (equal (xar-t18b-pack-ret-ty a) t0))))
         (xar-t18b-render-dyn-type t0 "go" (xar-env-kw env) env stbl nil)
         nil))))
-
 ;; Return true when `f` is a parameterized impl targeting a local generic struct `(StructName t1 ...)`.
 (def xar-t18b-go-pstruct-impl-p (f env stbl) -> bool
   (let ((cs (xar-impl-cons f)))
@@ -1524,11 +1401,9 @@
             (and (has stbl (cat "__is_struct_" key))
                  (not (null (get stbl (cat "__type_tparams_" key))))))
           nil)))))
-
 ;; Return true when `ty` mentions any type parameter declared in `cs`.
 (def- xar-t18b-ty-mentions-any-p (ty cs) -> bool
   (xar-t18b-any-p cs (lambda (c) (xar-t18b-ty-mentions-p ty (string-downcase (str (if (pairp c) (car c) c))) nil))))
-
 ;; Return true when impl method `d` can dispatch via a monomorphic Go interface method on receiver param 0.
 (def- xar-t18b-go-pstruct-method-ok-p (d ty cs) -> bool
   (bind (params has-ret ret) (xar-def-sig-parts d)
@@ -1538,11 +1413,9 @@
          (not (xar-t18b-any-p (cdr params)
                 (lambda (p) (bind (_pn ht pt) (xar-split-typed-item p) (and ht (xar-t18b-ty-mentions-any-p pt cs))))))
          (or (not has-ret) (not (xar-t18b-ty-mentions-any-p ret cs))))))
-
 ;; Go interface-method name for a parameterized generic struct impl (`alDispStoreStoreGet`).
 (def- xar-t18b-go-pstruct-mname ((tkey str) (mlow str) kw) -> str
   (xar-go-sanitize-ident (cat "al-disp-" (xar-slash-to-dash tkey) "-" mlow) kw))
-
 ;; Format bare Go parameter types (`int64, string`) for an inline interface assertion signature.
 (def- xar-t18b-go-param-types (ps env stbl kw acc) -> str
   (if (not (pairp ps))
@@ -1550,7 +1423,6 @@
     (bind (_ps ht ty) (xar-split-typed-item (car ps))
       (xar-t18b-go-param-types (cdr ps) env stbl kw
         (cons (if ht (xar-go-render-type ty kw env stbl) "any") acc)))))
-
 ;; Go receiver declarations can name positional type variables, not partial or repeated type patterns.
 (def- xar-t18b-go-pstruct-bare-args-p (args cs seen) -> bool
   (if (null args)
@@ -1560,7 +1432,6 @@
       (and (not (equal nm "")) (not (has seen nm))
            (xar-t18b-any-p cs (lambda (c) (equal nm (string-downcase (str (if (pairp c) (car c) c))))))
            (xar-t18b-go-pstruct-bare-args-p (cdr args) cs (put seen nm t))))))
-
 ;; Emit Go receiver methods on a local generic struct for a parameterized impl so multi-impl forwarders
 ;; dispatch any instantiation (`Wrap[Adder]`, `Wrap[Fixed]`) safely, or fail closed if Go cannot express the pattern.
 (def xar-t18b-go-pstruct-methods (f (tkey str) (base str) tvars stbl-ip env stbl kw) -> str
@@ -1575,7 +1446,6 @@
           (let ((recv-ty (xar-go-render-type ty kw env stbl-ip))
                 (targs (cat "[" (string-join tvars ", ") "]")))
             (xar-t18b-go-pstruct-methods-loop ds tkey base recv-ty targs env stbl kw nil)))))))
-
 ;; Emit one Go receiver method per member of a parameterized generic struct impl.
 (def- xar-t18b-go-pstruct-methods-loop (ds (tkey str) (base str) (recv-ty str) (targs str) env stbl kw acc) -> str
   (if (null ds)
@@ -1593,7 +1463,6 @@
                     "(" (xar-go-sig-params rest-ps env stbl kw nil nil) ") "
                     (if has-ret (xar-go-render-ret-type ret kw env stbl) "any") " {\n"
                     "\treturn " fn "(" all-args ")\n}\n\n") acc)))))))
-
 ;; Emit a Go forwarder clause dispatching a parameterized generic struct impl through its monomorphic interface method,
 ;; or `nil` when `f` is not a local generic struct impl.
 (def xar-t18b-go-pstruct-fwd-clause (f d (tkey str) (mlow str) fnames (vn str) (last bool) ienv stbl kw)
@@ -1613,19 +1482,15 @@
               (if last
                 (cat "\treturn " vn ".(" iface ")." dm "(" aargs ")\n")
                 (cat "\tif __w, ok := " vn ".(" iface "); ok {\n\t\treturn __w." dm "(" aargs ")\n\t}\n")))))))))
-
 ;; Return the `(dyn ...)` result type of `e` when `e` is a `__xar_t18b_dyn_pack`, else `nil`.
 (def- xar-t18b-pack-ret-ty (e)
   (if (and (pairp e) (eq (car e) '__xar_t18b_dyn_pack) (pairp (cdr e))) (nth 3 (cadr e)) nil))
-
 ;; Canonical Erlang atom tag identifying `(tkey, concrete-ty)` inside `{dyn, Tag, Recv}` (e.g. `source_mem`).
 (def- xar-t18b-erl-dyn-tag ((tkey str) ty env stbl kw) -> str
   (xar-erl-flat-fn-name (cat (xar-key-base tkey) "-" (xar-ty-expr-label ty)) nil kw stbl))
-
 ;; Canonical Erlang dispatcher function name `al_dyn_<trait>_<method>` for a dyn-used trait method.
 (def- xar-t18b-erl-dyn-fn ((tkey str) (mraw str) kw stbl) -> str
   (xar-erl-flat-fn-name (cat "al-dyn-" (xar-key-base tkey) "-" (string-downcase mraw)) nil kw stbl))
-
 ;; Emit `al_dyn_<trait>_<method>({dyn, Tag, Recv}, ...)` Erlang dispatchers for a dyn-used trait at its last impl.
 (def xar-t18b-erl-dyn-dispatchers ((tkey str) recs env stbl) -> str
   (let ((tf (xar-trait-form-of tkey stbl)))
@@ -1634,7 +1499,6 @@
       (let ((oms (xar-t18b-dyn-all-methods tkey stbl))
             (kw (xar-erl-env-kw env)))
         (xar-t18b-erl-dyn-disp-loop oms tkey recs env stbl kw nil)))))
-
 ;; Emit one `al_dyn_<trait>_<method>` function per method in `oms`.
 (def- xar-t18b-erl-dyn-disp-loop (oms (tkey str) recs env stbl kw acc) -> str
   (if (null oms)
@@ -1648,7 +1512,6 @@
                (pvars (xar-erl-param-vars (if (pairp params) (cdr params) nil) nil))
                (clauses (xar-t18b-erl-dyn-clauses dname tkey owner (string-downcase mraw) is-t15 recs pvars kw stbl nil)))
           (xar-t18b-erl-dyn-disp-loop (cdr oms) tkey recs env stbl kw (cons clauses acc)))))))
-
 ;; Build the clauses of one `al_dyn_<trait>_<method>` Erlang dispatcher over every impl record in `recs`.
 (def- xar-t18b-erl-dyn-clauses ((dname str) (tkey str) (owner str) (mlow str) (is-t15 bool) recs pvars kw stbl acc) -> str
   (if (null recs)
@@ -1666,7 +1529,6 @@
                (h-args (if (null pvars) (cat "{dyn, " tag ", Recv}") (cat "{dyn, " tag ", Recv}, " (string-join pvars ", "))))
                (cl (cat dname "(" h-args ") ->\n    " call-fn "(" a-list ")" (if last ".\n\n" ";\n"))))
           (xar-t18b-erl-dyn-clauses dname tkey owner mlow is-t15 (cdr recs) pvars kw stbl (cons cl acc)))))))
-
 ;; Render `(__xar_t18b_dyn_pack meta expr)` in Erlang as `{dyn, <tag>, <E>}` per Design Section 10.2.
 (def xar-t18b-erl-dyn-pack (args env stbl)
   (let* ((meta (car args))
@@ -1683,7 +1545,6 @@
           (bind (_t ity) (xar-impl-hdr (xar-impl-rec-form hit))
             (bind (es u1) (xar-erl-expr (cadr args) env stbl nil 0)
               (values (cat "{dyn, " (xar-t18b-erl-dyn-tag tkey ity env stbl kw) ", " es "}") u1))))))))
-
 ;; Render `(__xar_t18b_dyn_call meta recv args...)` in Erlang as `al_dyn_<trait>_<method>(Recv, Args...)`.
 (def xar-t18b-erl-dyn-call (args env stbl)
   (let* ((meta (car args))
@@ -1693,7 +1554,6 @@
          (dname (xar-t18b-erl-dyn-fn tkey mraw kw stbl)))
     (bind (avals u1) (xar-erl-expr-list (cdr args) env stbl nil)
       (values (cat dname "(" (string-join avals ", ") ")") u1))))
-
 ;; Build the C++20 `make_<trait>_dyn` factory function name for trait `traw` in `env`/`stbl`.
 (def- xar-t18b-cpp-make-dyn-name ((traw str) env stbl kw) -> str
   (let* ((tkey (xar-resolve-trait-key-env traw env stbl))
@@ -1703,7 +1563,6 @@
     (if (or (null tmod) (equal tmod cm))
       fn
       (cat (xar-cpp-fmt-mod-path tmod kw) "::" fn))))
-
 ;; Emit C++20 `SourceDyn` base class, `SourceDynModel<T>` wrapper, and `make_source_dyn<T>` factory for a dyn-used trait.
 (def xar-t18b-cpp-dyn-companion (f env stbl) -> str
   (if (not (xar-t18b-trait-is-dyn-p f))
@@ -1739,7 +1598,6 @@
           "[[nodiscard]] inline std::shared_ptr<" base-inst "> " mk "(T x) {\n"
           "  return std::make_shared<" mname "<std::decay_t<T>>>(std::move(x));\n"
           "}\n\n")))))
-
 ;; Render pure-virtual method declarations inside C++20 `struct <Trait>Dyn`.
 (def- xar-t18b-cpp-dyn-vdecls (oms abmap env stbl kw tpset acc) -> str
   (if (null oms)
@@ -1751,7 +1609,6 @@
              (rstr (if has-ret (xar-cpp-render-type-tp ret kw env stbl tpset) "AlVal")))
         (xar-t18b-cpp-dyn-vdecls (cdr oms) abmap env stbl kw tpset
           (cons (cat "  virtual " rstr " " (xar-cpp-sanitize-ident mraw kw) "(" pstr ") const = 0;\n") acc))))))
-
 ;; Render override method definitions inside C++20 `struct <Trait>DynModel<T>`.
 (def- xar-t18b-cpp-dyn-overrides (oms (cname str) (tyvar str) (is-t15 bool) anames env stbl kw tpset acc) -> str
   (if (null oms)
@@ -1774,7 +1631,6 @@
           (xar-t18b-cpp-dyn-overrides (cdr oms) cname tyvar is-t15 anames env stbl kw tpset
             (cons (cat "  " rstr " " mnm "(" pstr ") const override {\n"
                     "    return " callee "(" call-args ");\n  }\n") acc)))))))
-
 ;; Build `assoc-low -> typename Trait<T>::Assoc` substitution map for C++20 `DynModel<T>` overrides.
 (def- xar-t18b-cpp-model-tpset (anames (cname str) acc)
   (if (null anames)
@@ -1782,7 +1638,6 @@
     (let ((a (car anames)))
       (xar-t18b-cpp-model-tpset (cdr anames) cname
         (put acc (string-downcase (str a)) (cat "typename " cname "<T>::" (xar-pascal-ident (str a) (map))))))))
-
 ;; Format parameter declarations for a C++20 virtual method signature.
 (def- xar-t18b-cpp-dyn-params (ps abmap env stbl kw tpset acc) -> str
   (if (not (pairp ps))
@@ -1792,7 +1647,6 @@
              (tstr (if ht (xar-cpp-render-type-tp ty kw env stbl tpset) "AlVal")))
         (xar-t18b-cpp-dyn-params (cdr ps) abmap env stbl kw tpset
           (cons (cat tstr " " (xar-cpp-sanitize-ident (str psym) kw)) acc))))))
-
 ;; Render `(__xar_t18b_dyn_pack meta expr)` in C++20 as `make_<trait>_dyn(expr)` per Design Section 10.2.
 (def xar-t18b-cpp-dyn-pack (args env stbl) -> str
   (let* ((meta (car args))
@@ -1800,7 +1654,6 @@
          (kw (xar-env-kw env))
          (mk (xar-t18b-cpp-make-dyn-name tkey env stbl kw)))
     (cat mk "(" (xar-cpp-render-expr (cadr args) env stbl) ")")))
-
 ;; Render `(__xar_t18b_dyn_call meta recv args...)` in C++20 as `d->method(args...)`.
 (def xar-t18b-cpp-dyn-call (args env stbl) -> str
   (let* ((meta (car args))
@@ -1809,7 +1662,6 @@
          (recv (xar-cpp-wrap-recv (xar-cpp-render-expr (cadr args) env stbl)))
          (vals (xar-cpp-render-expr-list (cddr args) env stbl nil)))
     (cat recv "->" (xar-cpp-sanitize-ident mraw kw) "(" (string-join vals ", ") ")")))
-
 ;; Return the C++20 element type when every element of a `list`/`vec` literal is a `__xar_t18b_dyn_pack` of the same dyn type.
 (def xar-t18b-cpp-dyn-list-elem (args env stbl)
   (if (not (pairp args))
@@ -1818,7 +1670,6 @@
       (if (and (not (null t0)) (xar-all-p (cdr args) (lambda (a) (equal (xar-t18b-pack-ret-ty a) t0))))
         (xar-t18b-render-dyn-type t0 "cpp" (xar-env-kw env) env stbl nil)
         nil))))
-
 ;; Render a dyn-used Swift `protocol` or Kotlin `interface` with receiver-less methods.
 (def- xar-t18b-sk-dyn-trait (f (lvl i64) env stbl (kt bool)) -> str
   (bind (traw _tyvar) (xar-trait-hdr f)
@@ -1842,7 +1693,6 @@
         (if (null avars) "" (cat "<" (string-join avars ", ") ">"))
         (if (null sups) "" (cat (if kt " : " ": ") (string-join sups ", "))) " {\n"
         at-lines ms-code pad "}\n\n"))))
-
 ;; Render receiver-less Swift or Kotlin method signatures for a dyn-used trait.
 (def- xar-t18b-sk-dyn-methods (ms (lvl i64) env stbl kw tpset (kt bool) acc) -> str
   (if (null ms)
@@ -1860,14 +1710,12 @@
                          (xar-sw-sanitize-ident mraw kw)
                       "(" (xar-sk-fmt-fn-params pn pt nil kt nil) ")" (if kt ": " " -> ") rty
                          "\n") acc))))))))
-
 ;; Render `(__xar_t18b_dyn_pack meta expr)` in Swift or Kotlin.
 (def- xar-t18b-sk-dyn-pack (args env stbl (lang str)) -> str
   (let* ((meta (car args))
          (e-str (xar-sw-render-expr (cadr args) env stbl))
          (dty (xar-t18b-render-dyn-type (nth 3 meta) lang (xar-env-kw env) env stbl nil)))
     (cat "(" e-str " as " dty ")")))
-
 ;; Render `(__xar_t18b_dyn_call meta recv args...)` in Swift or Kotlin as `d.method(args...)`.
 (def xar-t18b-sw-dyn-call (args env stbl) -> str
   (let* ((meta (car args))
@@ -1876,14 +1724,12 @@
          (recv (xar-sw-render-expr (cadr args) env stbl))
          (vals (xar-sw-render-expr-list (cddr args) env stbl nil)))
     (cat recv "." (xar-sw-sanitize-ident mraw kw) "(" (string-join vals ", ") ")")))
-
 ;; Render each method of a Kotlin dyn-used T15 witness object/class without `override`.
 (def- xar-t18b-kt-dyn-impl-methods (ds (lvl i64) env stbl acc) -> str
   (if (not (pairp ds))
     (xar-t15-sk-trim-trail-nl (bytes-concat (reverse acc)))
     (xar-t18b-kt-dyn-impl-methods (cdr ds) lvl env stbl
       (cons (xar-sw-render-defun-env (car ds) "pub" lvl nil env stbl) acc))))
-
 ;; Render a T15 `(impl ...)` for a dyn-used trait (such as `Seq` with `(:type Elem)`) as a plain Kotlin witness
 ;; `object`/`class` so it does not clash with the receiver-less `interface Seq<Elem>` dyn surface.
 (def xar-t18b-kt-dyn-t15-impl (f (lvl i64) env stbl) -> str

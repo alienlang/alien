@@ -1,21 +1,17 @@
 ;;; Implements Section 8.2: declarations, `make-<n>` / `<n>-<field>` / `<n>-with-<field>` / `<n>-p` calls,
 ;;; base-gated Rust derives, Go non-generic conversions + generic `u.Val` structs, and Kotlin `@JvmInline value class`.
-
 ;;; T21A.1 Prescan, Base Unwrapping, and Scoped Helper Resolution
-
 ;; True when `f` is a well-formed `(newtype Hdr Base [field])` declaration.
 (def xar-t21a-newtype-form-p (f) -> bool
   (and (pairp f) (symbolp (car f))
        (equal (str (car f)) "newtype")
        (fx>= (xar-proper-list-len f) 3)
        (xar-core-m-type-hdr-p (cadr f))))
-
 ;; Extract the lowercased field name of a `(newtype Hdr Base [field])` form (default `"val"`).
 (def xar-t21a-field-name (f) -> str
   (if (and (fx>= (xar-proper-list-len f) 4) (symbolp (nth 3 f)) (not (null (nth 3 f))))
     (string-downcase (str (nth 3 f)))
     "val"))
-
 ;; Unwrap a refinement `(Base x pred ...)` and detect `!`-prefixed affine bases, returning `(values base-clean is-affine)`.
 (def xar-t21a-unwrap-base (base stbl mod-ctx)
   (let* ((b1 (if (xar-t12-refine-p base stbl mod-ctx) (xar-t12-refine-base base) base))
@@ -26,7 +22,6 @@
                     (let ((s (str (car b1)))) (and (fx> (len s) 1) (fx= (at s 0) 33))))
                    (t nil))))
     (values b1 is-aff)))
-
 ;; Prescan a `(newtype Hdr Base [field])` declaration into `stbl` with its type header and generated helper keys.
 (def xar-t21a-prescan-newtype (f stbl cases mod-pfx)
   (bind (_nsym nraw tps) (xar-split-type-hdr (cadr f))
@@ -59,7 +54,6 @@
                     mod-pfx (cat nlow "-" field))
                   mod-pfx (cat nlow "-with-" field))))
       st2)))
-
 ;; Register newtype helper names in the compact-mode top-level shadow set so they are never renamed.
 (def xar-t21a-compact-add-topfns (f acc)
   (bind (_nsym nraw _tps) (xar-split-type-hdr (cadr f))
@@ -70,7 +64,6 @@
         (put (put (put (put acc (cat "make-" sn) t) (cat sn "-p") t)
                   (cat sn "-" fn) t)
              (cat sn "-with-" fn) t)))))
-
 ;; Look up canonical key `k` across `__nt_make_`, `__nt_acc_`, `__nt_with_`, `__nt_pred_` in `stbl`.
 (def- xar-t21a-lookup-helper-key ((k str) stbl)
   (cond
@@ -83,7 +76,6 @@
     ((has stbl (cat "__nt_pred_" k))
      (let ((nk (get stbl (cat "__nt_pred_" k)))) (vec 'pred nk (get stbl (cat "__is_newtype_" nk)))))
     (t nil)))
-
 ;; Resolve a call head `hn` (qualified, module-local, unqualified import, or top-level) to `#(kind nt-key nt-rec)` or nil.
 (def xar-t21a-resolve-call ((hn str) env stbl)
   (if (or (null stbl) (not (has stbl "__has_newtype")) (not (stringp hn)))
@@ -105,19 +97,16 @@
                    (tm (if (null uq) nil (get uq low)))
                    (h2 (if (null tm) nil (xar-t21a-lookup-helper-key (cat tm "/" low) stbl))))
               (if (not (null h2)) h2 (xar-t21a-lookup-helper-key low stbl)))))))))
-
 ;; True when `hn` is an unshadowed call to a declared newtype helper (`make-<n>`, `<n>-<f>`, `<n>-with-<f>`, `<n>-p`).
 (def xar-t21a-call-p ((hn str) env stbl) -> bool
   (and (not (null stbl)) (has stbl "__has_newtype")
        (null (get (xar-env-rmap env) hn))
        (not (null (xar-t21a-resolve-call hn env stbl)))))
-
 ;; True when `hn` is an unshadowed Erlang call to a declared newtype helper.
 (def xar-t21a-erl-call-p ((hn str) env stbl) -> bool
   (and (not (null stbl)) (has stbl "__has_newtype")
        (null (get (xar-erl-env-rmap env) hn))
        (not (null (xar-t21a-resolve-erl-call hn env stbl)))))
-
 ;; Resolve an Erlang call head `hn` against Erlang's `env` aliases/curmod/unqual to `#(kind nt-key nt-rec)` or nil.
 (def xar-t21a-resolve-erl-call ((hn str) env stbl)
   (if (or (null stbl) (not (has stbl "__has_newtype")) (not (stringp hn)))
@@ -139,9 +128,7 @@
                    (tm (if (null uq) nil (get uq low)))
                    (h2 (if (null tm) nil (xar-t21a-lookup-helper-key (cat tm "/" low) stbl))))
               (if (not (null h2)) h2 (xar-t21a-lookup-helper-key low stbl)))))))))
-
 ;;; T21A.2 Base Classification (Rust Derives, Swift Conformance, Predicates, Phantoms)
-
 ;; Classify a clean newtype base type into `'int`, `'bool`, `'float`, `'str`, `'fn`, `'tparam`, or `'heap`.
 (def- xar-t21a-base-kind (base tpset stbl (depth i64)) -> sym
   (cond
@@ -171,21 +158,18 @@
             (xar-t21a-base-kind (at nr 2) (map) stbl (fx+ depth 1))))
          (t 'heap))))
     (t 'heap)))
-
 ;; True when `tvlow` occurs as a free type symbol inside `expr`.
 (def- xar-t21a-sym-occurs-p ((tvlow str) expr) -> bool
   (cond
     ((and (symbolp expr) (not (null expr))) (equal (string-downcase (str expr)) tvlow))
     ((pairp expr) (or (xar-t21a-sym-occurs-p tvlow (car expr)) (xar-t21a-sym-occurs-p tvlow (cdr expr))))
     (t nil)))
-
 ;; Return the rendered PascalCase type vars of `tparams` that do not appear in `base` (Rust PhantomData slots).
 (def- xar-t21a-phantom-tvars (vtps tvars base acc)
   (if (or (null vtps) (null tvars))
     (reverse acc)
     (xar-t21a-phantom-tvars (cdr vtps) (cdr tvars) base
       (if (xar-t21a-sym-occurs-p (string-downcase (car vtps)) base) acc (cons (car tvars) acc)))))
-
 ;; Build the Rust `#[derive(...)]` attribute line gated by Section 8.2 rules for `base-clean` and `is-affine`.
 (def- xar-t21a-rust-derive-line (base-clean (is-affine bool) tpset stbl) -> str
   (let ((bk (xar-t21a-base-kind base-clean tpset stbl 0)))
@@ -196,14 +180,12 @@
       ((eq bk 'float) "#[derive(Clone, Copy, Debug, PartialEq)]\n")
       ((eq bk 'str) "#[derive(Clone, Debug, PartialEq, Eq, Hash)]\n")
       (t "#[derive(Clone, Debug, PartialEq)]\n"))))
-
 ;; Format a Rust `PhantomData<...>` tuple field suffix for unused generic type parameters, or `""` when none.
 (def- xar-t21a-rust-phantom-field (ptvs) -> str
   (cond
     ((null ptvs) "")
     ((null (cdr ptvs)) (cat ", pub std::marker::PhantomData<" (car ptvs) ">"))
     (t (cat ", pub std::marker::PhantomData<(" (string-join ptvs ", ") ")>"))))
-
 ;; True when a declared newtype has any phantom value type parameters (for Rust constructor calls).
 (def- xar-t21a-has-phantom-p (nt-rec stbl mod-ctx) -> bool
   (let ((vtps (xar-value-tparams (at nt-rec 1))))
@@ -211,9 +193,7 @@
       nil
       (bind (bclean _aff) (xar-t21a-unwrap-base (at nt-rec 2) stbl mod-ctx)
         (not (null (xar-t21a-phantom-tvars vtps vtps bclean nil)))))))
-
 ;;; T21A.3 Declaration Emitters (Py, JS, TS, Rust, Go, C++20, Swift, Kotlin, Erlang)
-
 ;; Render `(newtype Hdr Base [field])` in Python, JavaScript, TypeScript, or Rust.
 (def xar-t21a-render-pjtr-decl (form env stbl lang) -> str
   (bind (_nsym nraw tparams) (xar-split-type-hdr (cadr form))
@@ -239,7 +219,6 @@
                       (ptvs (xar-t21a-phantom-tvars (xar-value-tparams tparams) tvars bclean nil))
                       (ph (xar-t21a-rust-phantom-field ptvs)))
                  (cat "#[repr(transparent)]\n" drv "pub struct " cname tgen "(pub " rhs0 ph ");\n\n"))))))))))
-
 ;; Render `(newtype Hdr Base [field])` in Go (`type UserId int64`, or generic `type Tagged[A any] struct{ Val A }` + constructor).
 (def xar-t21a-render-go-decl (form env stbl) -> str
   (bind (_nsym nraw tparams) (xar-split-type-hdr (cadr form))
@@ -259,7 +238,6 @@
                 (cat "type " cname tdecl " struct{ " fnm " " rhs " }\n\n"
                      "func " mk-name tdecl "(v " rhs ") " cname targs " {\n"
                      "\treturn " cname targs "{" fnm ": v}\n}\n\n")))))))))
-
 ;; Render `(newtype Hdr Base [field])` in C++20 (`struct UserId { int64_t val; bool operator==(...) const = default; };`).
 (def xar-t21a-render-cpp-decl (form env stbl) -> str
   (bind (_nsym nraw tparams) (xar-split-type-hdr (cadr form))
@@ -277,7 +255,6 @@
                           ""
                           (cat " bool operator==(const " cname "&) const = default;"))))
             (cat tdecl "struct " cname " { " rhs " " fnm ";" eq-op " };\n\n")))))))
-
 ;; Render `(newtype Hdr Base [field])` in Swift (`struct UserId: Hashable { var val: Int64 }`, `Equatable` for floats).
 (def xar-t21a-render-sw-decl (form (lvl i64) env stbl) -> str
   (bind (_nsym nraw tparams) (xar-split-type-hdr (cadr form))
@@ -297,13 +274,11 @@
                           ((eq bk 'float) ": Equatable")
                           (t ": Hashable"))))
             (cat pad "struct " cname tgen proto " { var " fnm ": " rhs " }\n\n")))))))
-
 ;; Format a Kotlin newtype property name, backtick-quoting `val` (and other Kotlin keywords) per Section 8.2.
 (def- xar-t21a-kt-field-ident ((fraw str) kw) -> str
   (if (or (equal fraw "val") (has kw fraw))
     (cat "`" fraw "`")
     (xar-sw-sanitize-ident fraw kw)))
-
 ;; Render `(newtype Hdr Base [field])` in Kotlin (`@JvmInline value class UserId(val \`val\`: Long)`).
 (def xar-t21a-render-kt-decl (form (lvl i64) env stbl) -> str
   (bind (_nsym nraw tparams) (xar-split-type-hdr (cadr form))
@@ -318,7 +293,6 @@
                  (rhs (xar-strip-blk-cmts (xar-sw-render-type-tp bclean kw env stbl-tp tpset)))
                  (tgen (if (null tvars) "" (cat "<" (string-join tvars ", ") ">"))))
             (cat pad "@JvmInline value class " cname tgen "(val " fnm ": " rhs ")\n\n")))))))
-
 ;; Render `(newtype Hdr Base [field])` in Erlang (`-opaque userid() :: integer().`).
 (def xar-t21a-render-erl-decl (form env stbl doc annotate pos-key) -> str
   (bind (_nsym nraw tparams0) (xar-split-type-hdr (cadr form))
@@ -335,9 +309,7 @@
                (spos (if (null stbl) nil (get stbl "__erl_safe_pos")))
                (pfx (if (and (not (null spos)) (has spos pos-key)) "-opaque " "%% -opaque ")))
           (cat ann doc pfx tatom "(" (string-join tvars ", ") ") :: " rhs ".\n\n"))))))
-
 ;;; T21A.4 Helper Call Emitters (`make-<n>`, `<n>-<field>`, `<n>-with-<field>`, `<n>-p`)
-
 ;; Render a base representation predicate check in Python/JS/TS for `(<n>-p v)`.
 (def- xar-t21a-pjtr-pred ((v str) base-clean tpset stbl (lang str)) -> str
   (let ((bk (xar-t21a-base-kind base-clean tpset stbl 0)))
@@ -358,7 +330,6 @@
          ((eq bk 'str) (cat "(typeof " v " === \"string\")"))
          (t "true")))
       (t "true"))))
-
 ;; Render a newtype helper call (`make-<n>`, `<n>-<field>`, `<n>-with-<field>`, `<n>-p`) in Python, JS, TS, or Rust.
 (def xar-t21a-pjtr-call ((hn str) args env stbl (lang str)) -> str
   (let* ((hit (xar-t21a-resolve-call hn env stbl))
@@ -397,7 +368,6 @@
               (cat "(" a0 " as " bstr ")")))
            (t (cat (xar-wrap-recv a0) ".0"))))
         (t (xar-t21a-pjtr-pred a0 bclean tpset stbl lang))))))
-
 ;; Render a newtype helper call in Go (`UserId(x)` / `int64(u)` for non-generic; `makeTagged(x)` / `u.Val` for generic).
 (def xar-t21a-go-call ((hn str) args env stbl) -> str
   (let* ((hit (xar-t21a-resolve-call hn env stbl))
@@ -432,7 +402,6 @@
            (let ((bstr (xar-strip-blk-cmts (xar-go-render-type bclean kw env stbl))))
              (cat bstr "(" a0 ")"))))
         (t "true")))))
-
 ;; Render a newtype helper call in C++20 (`UserId{x}` / `u.val`).
 (def xar-t21a-cpp-call ((hn str) args env stbl) -> str
   (let* ((hit (xar-t21a-resolve-call hn env stbl))
@@ -455,7 +424,6 @@
          (cat cname targs "{" v "}")))
       ((eq kind 'acc) (cat (xar-cpp-wrap-recv a0) "." fnm))
       (t "true"))))
-
 ;; Render a newtype helper call in Swift or Kotlin.
 (def- xar-t21a-sk-call ((hn str) args env stbl (kt bool)) -> str
   (let* ((hit (xar-t21a-resolve-call hn env stbl))
@@ -476,7 +444,6 @@
          (if kt (cat cname "(" v ")") (cat cname "(" fnm ": " v ")"))))
       ((eq kind 'acc) (cat (xar-sk-wrap-recv a0 kt) "." fnm))
       (t "true"))))
-
 ;; Render a newtype helper call in Erlang (`make`/`acc`/`with` erase to identity, `pred` to base guard).
 (def xar-t21a-erl-call ((hn str) args env stbl)
   (let* ((hit (xar-t21a-resolve-erl-call hn env stbl))

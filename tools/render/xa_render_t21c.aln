@@ -1,24 +1,19 @@
 ;;; Concatenated after xa_render_t18b.aln into build/xa_render_all.aln (Makefile RENDER_MODULES).
-
 ;; Recognize an exact non-negative surface length integer literal in 0..1048576.
 (def- xar-t21-len-lit-p (x) -> bool
   (and (numberp x) (not (f64p x)) (>= x 0) (<= x 1048576)))
-
 ;; Recognize a linear length arithmetic operator head (`+`, `-`, or `*`).
 (def- xar-t21-len-op-p (x) -> bool
   (and (symbolp x) (not (null x)) (not (eq x t))
        (let ((s (string-downcase (str x))))
          (or (equal s "+") (equal s "-") (equal s "*")))))
-
 ;; Syntactic shape check for a compound length slot (`(+ ...)`, `(- ...)`, or `(* ...)`), used during header pre-scan.
 (def xar-t21-len-shape-p (x) -> bool
   (and (pairp x) (xar-proper-list-p x) (xar-t21-len-op-p (car x))
        (pairp (cdr x)) (pairp (cddr x))))
-
 ;; Collect every symbol inside a compound length expression into the length-parameter set `lens`.
 (def xar-t21-collect-len-vars (x lens)
   (xar-t21-collect-len-vars-loop (list x) lens 64))
-
 ;; Explicit-stack walk recording every variable symbol occurring inside a compound length slot into `lens`.
 (def- xar-t21-collect-len-vars-loop (stk lens (fuel i64))
   (cond
@@ -32,14 +27,12 @@
          ((and (pairp cur) (xar-proper-list-p cur) (xar-t21-len-op-p (car cur)))
           (xar-t21-collect-len-vars-loop (xar-push-list-rev (cdr cur) rem) lens (fx- fuel 1)))
          (t (xar-t21-collect-len-vars-loop rem lens (fx- fuel 1))))))))
-
 ;; Validate a list of operands of a `(+ ...)` compound length expression within depth/node budgets.
 (def- xar-t21-len-args-ok-p (xs stbl tpset (depth i64) (budget i64)) -> (pair bool i64)
   (if (null xs)
     (cons t budget)
     (let ((r (xar-t21-len-node-ok-p (car xs) stbl tpset depth budget)))
       (if (null (car r)) r (xar-t21-len-args-ok-p (cdr xs) stbl tpset depth (cdr r))))))
-
 ;; Validate one length AST node against Section 4.1 grammar (`n`, `N`, `(+ ...)`, `(- l1 l2)`, `(* k l)` / `(* l k)`).
 (def- xar-t21-len-node-ok-p (x stbl tpset (depth i64) (budget i64)) -> (pair bool i64)
   (let ((b1 (fx- budget 1)))
@@ -66,12 +59,10 @@
                 (t (cons nil b1)))))
            (t (cons nil b1)))))
       (t (cons nil b1)))))
-
 ;; Return true when `x` is a compound linear length expression (`+`/`-`/`*`) valid under `stbl`/`tpset`.
 (def xar-t21-compound-len-p (x stbl tpset) -> bool
   (and (xar-t21-len-shape-p x)
        (car (xar-t21-len-node-ok-p x stbl tpset 0 32))))
-
 ;; Print a compound length expression in lowercase canonical S-exp form (`(+ m n)`) for `xar-t12-len-ident`.
 (def xar-t21-len-raw-str (x) -> str
   (cond
@@ -81,20 +72,17 @@
      (cat "(" (string-downcase (str (car x))) " "
           (string-join (xar-map-list (cdr x) xar-t21-len-raw-str) " ") ")"))
     (t "")))
-
 ;; Check whether byte `b` is an ASCII identifier character inside a printed compound length string.
 (def- xar-t21-ident-byte-p ((b i64)) -> bool
   (or (and (fx>= b 97) (fx<= b 122))
       (and (fx>= b 65) (fx<= b 90))
       (and (fx>= b 48) (fx<= b 57))
       (fx= b 95) (fx= b 45)))
-
 ;; Advance past one identifier token inside a printed compound length string.
 (def- xar-t21-scan-ident-end ((s str) (i i64) (n i64)) -> i64
   (if (and (fx< i n) (xar-t21-ident-byte-p (at s i)))
     (xar-t21-scan-ident-end s (fx+ i 1) n)
     i))
-
 ;; Pascal-case every variable identifier token inside a printed compound length string `(+ m n)` -> `(+ M N)`.
 (def- xar-t21-len-ident-loop ((s str) (i i64) (n i64) kw (acc (list str))) -> str
   (if (fx>= i n)
@@ -105,7 +93,6 @@
                (tok (sub s i j)))
           (xar-t21-len-ident-loop s j n kw (cons (xar-pascal-ident tok kw) acc)))
         (xar-t21-len-ident-loop s (fx+ i 1) n kw (cons (sub s i (fx+ i 1)) acc))))))
-
 ;; Format a symbolic or compound length string for target provenance comments, keeping compound structure intact.
 (def xar-t21-len-ident ((s str) kw) -> str
   (cond
@@ -113,7 +100,6 @@
      (xar-t21-len-ident-loop s 0 (len s) kw nil))
     ((fx= (len s) 0) s)
     (t (xar-pascal-ident s kw))))
-
 ;; Recognize the six Pillar C vector builtins and return their fixed arity, or -1 for any other head.
 (def- xar-t21-vecop-arity ((hn str)) -> i64
   (cond
@@ -122,7 +108,6 @@
     ((equal hn "vec-sub") 3)
     ((equal hn "vec-tail") 1)
     (t -1)))
-
 ;; Fast O(N) scan checking whether `forms` mentions any of the six Pillar C vector builtins outside quotes.
 (def- xar-t21-forms-has-vecop-p (stk) -> bool
   (if (null stk)
@@ -141,18 +126,15 @@
            (xar-t21-forms-has-vecop-p rem)
            (xar-t21-forms-has-vecop-p (cons (car cur) (cons (cdr cur) rem)))))
         (t (xar-t21-forms-has-vecop-p rem))))))
-
 ;; Qualify a lowercased declaration name with the enclosing module scope when inside a `(module ...)` body.
 (def- xar-t21-scope-key ((scope str) (nm str)) -> str
   (if (equal scope "") nm (cat scope "/" nm)))
-
 ;; Look up an indexed key (`"alias/"`, `"ret/"`, `"def/"`) in current module scope first, then top level.
 (def- xar-t21-idx-get (idx (pfx str) (nm str) (scope str))
   (let ((hit (if (or (equal scope "") (fx>= (bytes-find-byte nm 0 47) 0))
                nil
                (get idx (cat pfx scope "/" nm)))))
     (if (not (null hit)) hit (get idx (cat pfx nm)))))
-
 ;; Register struct field accessors (`<skey>-<field> -> fty`) in `idx` for family inference on field reads.
 (def- xar-t21-index-struct-fields (fields (skey str) idx)
   (if (not (pairp fields))
@@ -161,7 +143,6 @@
       (let* ((fl (string-downcase (str fsym)))
              (i1 (if has-ty (put idx (cat "ret/" skey "-" fl) ty) idx)))
         (xar-t21-index-struct-fields (cdr fields) skey i1)))))
-
 ;; Index top-level and module declarations (`type` aliases, `def` return types & shadow defs, `struct` fields, `trait` methods).
 (def- xar-t21-build-idx (forms (scope str) idx)
   (if (not (pairp forms))
@@ -197,13 +178,11 @@
             ((xar-impl-form-p f)
              (xar-t21-build-idx rem scope (xar-t21-build-idx (xar-impl-members f) scope idx)))
             (t (xar-t21-build-idx rem scope idx))))))))
-
 ;; Strip a leading `!` or `&` qualifier sigil from a lowercased type name.
 (def- xar-t21-strip-sigil ((s str)) -> str
   (if (and (fx> (len s) 1) (or (fx= (at s 0) 33) (fx= (at s 0) 38)))
     (sub s 1 (len s))
     s))
-
 ;; Map a bare lowercased type head (after stripping `!`/`&`) to one of the six vector family names, or nil.
 (def- xar-t21-head-to-family ((nm str))
   (cond
@@ -211,7 +190,6 @@
     ((or (equal nm "i64-vec") (equal nm "f64-vec") (equal nm "f32-vec")
          (equal nm "i32-vec") (equal nm "u8-vec")) nm)
     (t nil)))
-
 ;; Resolve a raw Alien type expression (following aliases and unwrapping refinements) to one of the six vector families, or nil.
 (def- xar-t21-type-family (ty idx (scope str) (depth i64))
   (cond
@@ -236,7 +214,6 @@
               (xar-t21-type-family (car ty) idx scope (fx+ depth 1)))
              (t nil))))))
     (t nil)))
-
 ;; Human-readable label for a non-vector or unknown operand type in fail-closed diagnostics.
 (def- xar-t21-nonvec-label (ty idx (scope str) (depth i64)) -> str
   (cond
@@ -250,7 +227,6 @@
     ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))))
      (string-downcase (str (car ty))))
     (t "unknown")))
-
 ;; Infer the vector family produced by a built-in vector constructor or vector-preserving builtin head, or nil.
 (def- xar-t21-builtin-ret-ty ((hn str))
   (cond
@@ -266,14 +242,12 @@
          (equal hn "i32-vec-add")) 'i32-vec)
     ((or (equal hn "u8-vec-make") (equal hn "u8-vec-from-list") (equal hn "u8-vec-set")) 'u8-vec)
     (t nil)))
-
 ;; Bind a list of `bind`/`mv-let` variables (possibly typed) into `vmap`.
 (def- xar-t21-bind-vars (vs vmap)
   (if (not (pairp vs))
     vmap
     (bind (sym ht ty) (xar-split-let-lhs (car vs))
       (xar-t21-bind-vars (cdr vs) (put vmap (string-downcase (str sym)) (if ht ty nil))))))
-
 ;; Clear pattern-bound symbols from `vmap` (setting them to nil so they shadow outer names cleanly).
 (def- xar-t21-shadow-pat (pat vmap)
   (cond
@@ -285,18 +259,15 @@
        vmap
        (xar-t21-shadow-pat-list (cdr pat) vmap)))
     (t vmap)))
-
 ;; Shadow every pattern variable across a sub-pattern list.
 (def- xar-t21-shadow-pat-list (ps vmap)
   (if (not (pairp ps)) vmap (xar-t21-shadow-pat-list (cdr ps) (xar-t21-shadow-pat (car ps) vmap))))
-
 ;; Walk a list of expressions under `vmap`, returning `(values new-exprs inferred-types)`.
 (def- xar-t21-walk-exprs (xs vmap idx (scope str) (lang str) acc-e acc-t)
   (if (not (pairp xs))
     (values (reverse acc-e) (reverse acc-t))
     (bind (e ty) (xar-t21-walk-expr (car xs) vmap idx scope lang)
       (xar-t21-walk-exprs (cdr xs) vmap idx scope lang (cons e acc-e) (cons ty acc-t)))))
-
 ;; Walk `let` / `let*` / `par-let` bindings, propagating declared or inferred RHS types into `inner`.
 (def- xar-t21-walk-let (bs outer inner (star bool) idx (scope str) (lang str) acc)
   (if (not (pairp bs))
@@ -309,7 +280,6 @@
             (let ((ty (if ht dty ity)))
               (xar-t21-walk-let (cdr bs) outer (put inner (string-downcase (str sym)) ty) star idx scope lang
                 (cons (cons (car b) (cons e (cddr b))) acc)))))))))
-
 ;; Walk `cond`, `case`, or `match` clauses, respecting pattern binder shadowing in `match`.
 (def- xar-t21-walk-clauses (cls (mode str) vmap idx (scope str) (lang str) acc)
   (if (not (pairp cls))
@@ -321,13 +291,11 @@
           (bind (hd _ht) (if (equal mode "cond") (xar-t21-walk-expr (car c) vmap idx scope lang) (values (car c) nil))
             (bind (bs _ts) (xar-t21-walk-exprs (cdr c) vm1 idx scope lang nil nil)
               (xar-t21-walk-clauses (cdr cls) mode vmap idx scope lang (cons (cons hd bs) acc)))))))))
-
 ;; Unwrap a nullable `(? T)` type when passing through `__xar_t18_nonnil`.
 (def- xar-t21-unwrap-opt (ty)
   (if (and (pairp ty) (symbolp (car ty)) (equal (string-downcase (str (car ty))) "?") (pairp (cdr ty)))
     (cadr ty)
     ty))
-
 ;; Lower an unshadowed Pillar C vector builtin call into `(__xar_t21_vecop op fam args...)`, failing closed when unknown or mismatched.
 (def- xar-t21-lower-vecop ((hn str) es ts idx (scope str) (lang str))
   (let ((want (xar-t21-vecop-arity hn))
@@ -349,7 +317,6 @@
                 (error (cat "render: vec-append on " fam0 " and " fam1 " is not supported in " lang)))
                (t (values (cons '__xar_t21_vecop (cons hn (cons fam0 es))) t0)))))
           (t (values (cons '__xar_t21_vecop (cons hn (cons fam0 es))) t0)))))))
-
 ;; Walk one expression for Pillar C vector builtins, preserving all metadata slots of T15/T18/T18B markers.
 (def- xar-t21-walk-expr (x vmap idx (scope str) (lang str))
   (cond
@@ -425,7 +392,6 @@
                       ((not (null bty)) bty)
                       ((has vmap hn) nil)
                       (t (xar-t21-idx-get idx "ret/" hn scope))))))))))))))
-
 ;; Split a `def` tail past optional `-> ret`, `!caps`, and `requires`/`ensures`/`decreases` clauses into `(values pre body)`.
 (def- xar-t21-split-def-prefix (rest acc)
   (cond
@@ -443,7 +409,6 @@
             (or (equal ch "requires") (equal ch "ensures") (equal ch "decreases"))))
      (xar-t21-split-def-prefix (cdr rest) (cons (car rest) acc)))
     (t (values (reverse acc) rest))))
-
 ;; Walk a `def`/`def-`/`defun`/`defun-local` body under its declared parameter types.
 (def- xar-t21-walk-def (f idx (scope str) (lang str))
   (let* ((params (nth 2 f))
@@ -452,7 +417,6 @@
     (bind (pre body) (xar-t21-split-def-prefix rest nil)
       (bind (b2 _ts) (xar-t21-walk-exprs body vmap idx scope lang nil nil)
         (cons (car f) (cons (cadr f) (cons params (xar-append-fast pre b2))))))))
-
 ;; Walk top-level and inline-module forms for Pillar C vector builtins.
 (def- xar-t21-walk-forms (forms idx (scope str) (lang str) acc)
   (if (not (pairp forms))
@@ -488,14 +452,12 @@
              (t
               (bind (e2 _t) (xar-t21-walk-expr f (map) idx scope lang)
                 (xar-t21-walk-forms rem idx scope lang (cons e2 acc)))))))))))
-
 ;; Entry point called by `xar-t11-prepare`: lower Pillar C vector builtins with six-family checking and fail-closed diagnostics.
 (def xar-t21-prepare-vecops (forms (lang str))
   (if (not (xar-t21-forms-has-vecop-p (list forms)))
     forms
     (let ((idx (xar-t21-build-idx forms "" (map))))
       (xar-t21-walk-forms forms idx "" lang nil))))
-
 ;; Map `(op, fam)` to the checked Python or Erlang helper function name.
 (def- xar-t21-snake-helper ((op str) (fam str) (is-erl bool)) -> str
   (cond
@@ -522,7 +484,6 @@
     ((equal op "vec-take") "al_vec_take")
     ((equal op "vec-drop") "al_vec_drop")
     (t "al_vec_tail")))
-
 ;; Map `(op, fam)` to the checked Rust helper function name.
 (def- xar-t21-rust-helper ((op str) (fam str)) -> str
   (cond
@@ -539,7 +500,6 @@
     ((equal op "vec-take") "al_vec_take")
     ((equal op "vec-drop") "al_vec_drop")
     (t "al_vec_tail")))
-
 ;; Map `(op, fam)` to the checked camelCase helper name for JS/TS, Go, Swift, or Kotlin.
 (def- xar-t21-camel-helper ((op str) (fam str) (lang str)) -> str
   (cond
@@ -555,7 +515,6 @@
     ((equal op "vec-take") "alVecTake")
     ((equal op "vec-drop") "alVecDrop")
     (t "alVecTail")))
-
 ;; Render `(__xar_t21_vecop op fam args...)` for Python, JavaScript, TypeScript, and Rust.
 (def xar-t21-render-pjtr (args env stbl (lang str)) -> str
   (let* ((op (car args))
@@ -580,14 +539,12 @@
               (cat fn "(" a0 ", " a1 ")")))
            ((equal op "vec-tail") (cat fn "(" a0 ")"))
            (t (cat fn "(" a0 ", " (string-join (cdr vals) ", ") ")"))))))))
-
 ;; Render `(__xar_t21_vecop op fam args...)` for Go.
 (def xar-t21-render-go (args env stbl) -> str
   (let* ((op (car args))
          (fam (cadr args))
          (vals (xar-go-render-expr-list (cddr args) env stbl nil)))
     (cat (xar-t21-camel-helper op fam "go") "(" (string-join vals ", ") ")")))
-
 ;; Render `(__xar_t21_vecop op fam args...)` for C++20.
 (def xar-t21-render-cpp (args env stbl) -> str
   (let* ((op (car args))
@@ -599,32 +556,27 @@
                    ((equal op "vec-drop") "al_vec_drop")
                    (t "al_vec_tail"))))
     (cat fn "(" (string-join vals ", ") ")")))
-
 ;; Render `(__xar_t21_vecop op fam args...)` for Erlang, returning `(values code used)`.
 (def xar-t21-render-erl (args env stbl)
   (let ((op (car args))
         (fam (cadr args)))
     (bind (vals u1) (xar-erl-expr-list (cddr args) env stbl nil)
       (values (cat (xar-t21-snake-helper op fam t) "(" (string-join vals ", ") ")") u1))))
-
 ;; Render `(__xar_t21_vecop op fam args...)` for Swift.
 (def xar-t21-render-swift (args env stbl) -> str
   (let* ((op (car args))
          (fam (cadr args))
          (vals (xar-sw-render-expr-list (cddr args) env stbl nil)))
     (cat (xar-t21-camel-helper op fam "swift") "(" (string-join vals ", ") ")")))
-
 ;; Render `(__xar_t21_vecop op fam args...)` for Kotlin.
 (def xar-t21-render-kotlin (args env stbl) -> str
   (let* ((op (car args))
          (fam (cadr args))
          (vals (xar-sw-render-expr-list (cddr args) env stbl nil)))
     (cat (xar-t21-camel-helper op fam "kotlin") "(" (string-join vals ", ") ")")))
-
 ;; Test whether `body` calls helper `name(` so preludes emit only referenced helpers.
 (def- xar-t21-uses-p ((body str) (name str)) -> bool
   (xar-str-contains-p body (cat name "(")))
-
 ;; Emit checked Python prelude helpers for all six vector families used in `body`.
 (def- xar-t21-py-prelude ((body str)) -> str
   (let* ((u-app (xar-t21-uses-p body "al_vec_append"))
@@ -715,7 +667,6 @@
         (cat "def al_vec_tail(v):\n"
              "    if not isinstance(v, list): raise TypeError(\"vec-tail: expected vector\")\n"
              "    return al_vec_sub(v, 1, len(v))\n") ""))))
-
 ;; Emit checked family-preserving JavaScript or TypeScript prelude helpers for `alVecAppend` / `alVecPush*` / `alVecSub*`.
 (def- xar-t21-jsts-prelude ((body str) (ts bool)) -> str
   (let* ((u-app (xar-t21-uses-p body "alVecAppend"))
@@ -835,7 +786,6 @@
              "  if (_alVecMax(v) < 0) throw new TypeError(\"vec-tail: expected vector\");\n"
              "  return alVecSub(v, 1n, BigInt(v.length));\n"
              "}\n") ""))))
-
 ;; Emit checked family-preserving Rust prelude helpers for `al_vec_*` used in `body`.
 (def- xar-t21-rust-prelude ((body str)) -> str
   (let* ((u-a (xar-t21-uses-p body "al_vec_append"))
@@ -863,7 +813,6 @@
       (if u-tk "fn al_vec_take<T: Clone>(v: &[T], k: i64) -> Vec<T> { al_vec_sub(v, 0, k) }\n" "")
       (if u-dr "fn al_vec_drop<T: Clone>(v: &[T], k: i64) -> Vec<T> { al_vec_sub(v, k, v.len() as i64) }\n" "")
       (if u-tl "fn al_vec_tail<T: Clone>(v: &[T]) -> Vec<T> { al_vec_sub(v, 1, v.len() as i64) }\n" ""))))
-
 ;; Dispatch Pillar C prelude emission for Python, JavaScript, TypeScript, and Rust.
 (def xar-t21-pjtr-prelude ((body str) (lang str)) -> str
   (cond
@@ -871,7 +820,6 @@
     ((equal lang "js") (xar-t21-jsts-prelude body nil))
     ((equal lang "ts") (xar-t21-jsts-prelude body t))
     (t (xar-t21-rust-prelude body))))
-
 ;; Emit checked family-preserving Go prelude helpers for `alVecAppend`, `alVecPush*`, and `alVecSub*`.
 (def xar-t21-go-prelude ((body str)) -> str
   (let* ((u-app (xar-t21-uses-p body "alVecAppend"))
@@ -925,7 +873,6 @@
       (if u-tk "func alVecTake[T any](v []T, k int64) []T { return alVecSub(v, 0, k) }\n" "")
       (if u-dr "func alVecDrop[T any](v []T, k int64) []T { return alVecSub(v, k, int64(len(v))) }\n" "")
       (if u-tl "func alVecTail[T any](v []T) []T { return alVecSub(v, 1, int64(len(v))) }\n" ""))))
-
 ;; Checked C++20 `al_vec_push` definition validating six-family lane conversions, types, and max sizes.
 (def xar-t21-cpp-vec-push-def () -> str
   (cat "template <typename C, typename V> inline C al_vec_push(C c, const V& v) {\n"
@@ -961,7 +908,6 @@
        "    return c;\n"
        "  } else { (void)v; throw std::runtime_error(\"vec-push: expected vector\"); }\n"
        "}\n"))
-
 ;; Emit checked C++20 prelude helpers for `al_vec_append`, `al_vec_sub`, `al_vec_take`, `al_vec_drop`, and `al_vec_tail`.
 (def xar-t21-cpp-prelude ((body str)) -> str
   (let* ((u-app (xar-t21-uses-p body "al_vec_append"))
@@ -987,7 +933,6 @@
       (if u-tk "template <typename E> inline std::vector<E> al_vec_take(const std::vector<E>& v, int64_t k) { return al_vec_sub(v, 0, k); }\n" "")
       (if u-dr "template <typename E> inline std::vector<E> al_vec_drop(const std::vector<E>& v, int64_t k) { return al_vec_sub(v, k, static_cast<int64_t>(v.size())); }\n" "")
       (if u-tl "template <typename E> inline std::vector<E> al_vec_tail(const std::vector<E>& v) { return al_vec_sub(v, 1, static_cast<int64_t>(v.size())); }\n" ""))))
-
 ;; Emit checked Erlang prelude helpers for all six vector families used in `body`.
 (def xar-t21-erl-prelude ((body str)) -> str
   (let* ((u-a (xar-t21-uses-p body "al_vec_append"))
@@ -1049,7 +994,6 @@
       (if u-tl
         (cat "al_vec_tail({al_vec, V}) when is_list(V) -> al_vec_sub({al_vec, V}, 1, length(V));\n"
              "al_vec_tail(_) -> erlang:error(badarg).\n\n") ""))))
-
 ;; Emit checked family-preserving Swift prelude helpers for `alVecAppend`, `alVecPush*`, and `alVecSub*`.
 (def xar-t21-swift-prelude ((body str)) -> str
   (let* ((u-app (xar-t21-uses-p body "alVecAppend"))
@@ -1094,7 +1038,6 @@
              (if u-dr "private func alVecDrop<T>(_ v: [T], _ k: Int64) -> [T] { alVecSub(v, k, Int64(v.count)) }\n" "")
              (if u-tl "private func alVecTail<T>(_ v: [T]) -> [T] { alVecSub(v, 1, Int64(v.count)) }\n" ""))))
     (if (fx= (len code) 0) "" (cat code "\n"))))
-
 ;; Emit Kotlin six-family overloads for `alVecAppend` and `alVecPush`.
 (def- xar-t21-kotlin-prelude-ap ((u-app bool) (u-p bool)) -> str
   (cat
@@ -1112,7 +1055,6 @@
            "private fun alVecPush(v: FloatArray, x: Double): FloatArray { if (v.size >= 134217724) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return v + x.toFloat() }\n"
            "private fun alVecPush(v: IntArray, x: Long): IntArray { if (x < Int.MIN_VALUE || x > Int.MAX_VALUE) throw IllegalArgumentException(\"i32 out of range\"); if (v.size >= 134217724) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return v + x.toInt() }\n"
            "private fun alVecPush(v: ByteArray, x: Long): ByteArray { if (x < 0L || x > 255L) throw IllegalArgumentException(\"u8 out of range\"); if (v.size >= 268435456) throw IndexOutOfBoundsException(\"vector size limit exceeded\"); return v + x.toByte() }\n") "")))
-
 ;; Emit Kotlin six-family overloads for `alVecSub`, `alVecTake`, `alVecDrop`, and `alVecTail`.
 (def- xar-t21-kotlin-prelude-slice ((u-sub bool) (u-tk bool) (u-dr bool) (u-tl bool)) -> str
   (cat
@@ -1144,7 +1086,6 @@
            "private fun alVecTail(v: FloatArray): FloatArray = alVecSub(v, 1L, v.size.toLong())\n"
            "private fun alVecTail(v: IntArray): IntArray = alVecSub(v, 1L, v.size.toLong())\n"
            "private fun alVecTail(v: ByteArray): ByteArray = alVecSub(v, 1L, v.size.toLong())\n") "")))
-
 ;; Emit checked six-family Kotlin prelude helpers referenced by `body`.
 (def xar-t21-kotlin-prelude ((body str)) -> str
   (let* ((u-app (xar-t21-uses-p body "alVecAppend"))

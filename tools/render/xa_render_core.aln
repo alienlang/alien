@@ -1,8 +1,6 @@
 ;;; First in `RENDER_MODULES`, so the common macros are available to all later shards.
-
 (import surface.sexpr :as sx)
 (import surface.alien_h :as ah)
-
 ;; Hygienic 3-way language dispatch (evaluates lang once): py | js/ts | rust.
 (defmacro xar-lang-case (lang py-expr js-expr rs-expr)
   `(let ((lang# ,lang))
@@ -11,16 +9,13 @@
        (if (or (equal lang# "js") (equal lang# "ts"))
          ,js-expr
          ,rs-expr))))
-
 ;; Discovered pure macro (via alien-fmt --discover-macros)
 ;; Two-way string-equality shorthand used across dispatch checks to avoid repeating `equal`.
 (defmacro xar-str-eq2 (x a b)
   `(or (equal ,x ,a) (equal ,x ,b)))
-
 ;; Flush the pending source span [seg, i) of a byte-slicing scanner onto its reversed output list.
 (defmacro xar-core-m-flush (s seg i acc)
   `(if (fx> ,i ,seg) (cons (sub ,s ,seg ,i) ,acc) ,acc))
-
 ;; Hygienic multi-substring assertion helper (evaluates hay once).
 (defmacro xar-has-all-in (h &rest needles)
   (if (null needles)
@@ -29,14 +24,12 @@
       `(xar-str-contains-p ,h ,(car needles))
       `(and (xar-str-contains-p ,h ,(car needles))
             (xar-has-all-in ,h ,@(cdr needles))))))
-
 ;; Evaluate the haystack once and assert that every listed substring appears in it.
 (defmacro xar-has-all (hay &rest needles)
   (if (null needles)
     `(progn ,hay (not nil))
     `(let ((h# ,hay))
        (xar-has-all-in h# ,@needles))))
-
 ;; Self-test parse-and-report wrapper (single-eval, 0-body safe).
 (defmacro xar-with-parsed (label forms-var src-expr &rest body)
   (let ((bforms (if (null body) (list nil) body)))
@@ -46,7 +39,6 @@
          (xar-st-report lbl# nil (cdr pres#))
          (let ((,forms-var (cdr pres#)))
            ,@bforms)))))
-
 ;; Write rendered py/js to temp dir, validate with python3/node, unlink, run body.
 (defmacro xar-with-py-js-check (td stem py-out js-out py-ok py-err js-ok js-err &rest body)
   (let ((bforms (if (null body) (list nil) body)))
@@ -65,7 +57,6 @@
                (xar-safe-unlink pyp#)
                (xar-safe-unlink jsp#)
                ,@bforms)))))))
-
 ;; Shared type aliases for common renderer containers and pure higher-order callbacks.
 (type xar-StrList (list str))
 (type xar-StrSet (map str bool))
@@ -73,11 +64,9 @@
 (type xar-ParseRes (pair bool any))
 (type (xar-MapFn a b) (fn (a) b))
 (type (xar-Pred a) (fn (a) bool))
-
 ;; Write rendered output bytes directly to stdout (fd 1) without appending an extraneous trailing newline.
 (def xar-write-stdout ((s str)) !io
   (if (fx= (len s) 0) nil (write-stdout s)))
-
 ;; Write a diagnostic directly to stderr (fd 2), never falling back to stdout.
 (def xar-write-stderr ((s str)) !io
   (let ((n (len s)))
@@ -85,41 +74,34 @@
       ((fx= n 0) nil)
       ((fx= (at s -1) 10) (print-err (sub s 0 (fx- n 1))))
       (t (print-err s)))))
-
 ;; Emit a prefixed `alien-render: error:` message to stderr and return CLI exit code 1.
 (def xar-err ((msg str)) -> i64 (!io !fs)
   (progn
     (xar-write-stderr (cat "alien-render: error: " msg "\n"))
     1))
-
 ;; Tail-recursive `rev-append` prepending reversed list elements onto an existing tail without stack
 ;; growth.
 (def (xar-rev-append a) ((rxs (list a)) tail)
   (if (null rxs)
     tail
     (xar-rev-append (cdr rxs) (cons (car rxs) tail))))
-
 ;; Tail-recursive list concatenation built on `xar-rev-append` for pure-by-default stack safety.
 (def (xar-append-fast a) ((xs (list a)) (ys (list a))) -> (list a)
   (xar-rev-append (reverse xs) ys))
-
 ;; Tail-recursively apply a pure transform function to every element of a list.
 (def (xar-map-list-loop a b) ((xs (list a)) (f (xar-MapFn a b)) (acc (list b))) -> (list b)
   (if (null xs)
     (reverse acc)
     (xar-map-list-loop (cdr xs) f (cons (f (car xs)) acc))))
-
 ;; Map a pure checked function over a list preserving element order.
 (def (xar-map-list a b) ((xs (list a)) (f (xar-MapFn a b))) -> (list b)
   (xar-map-list-loop xs f nil))
-
 ;; Check whether a pure predicate holds for every element of a list.
 (def (xar-all-p a) ((xs (list a)) (pred (xar-Pred a))) -> bool
   (cond
     ((null xs) t)
     ((pred (car xs)) (xar-all-p (cdr xs) pred))
     (t nil)))
-
 ;; Tail-recursive accumulator keeping only the list elements a pure predicate accepts.
 (def (xar-filter-loop a) ((xs (list a)) (pred (xar-Pred a)) (acc (list a))) -> (list a)
   (cond
@@ -127,11 +109,9 @@
     ((pairp xs)
      (xar-filter-loop (cdr xs) pred (if (pred (car xs)) (cons (car xs) acc) acc)))
     (t (reverse acc))))
-
 ;; Keep the elements of a list a pure predicate accepts, preserving order and tolerating a dotted tail.
 (def (xar-filter a) ((xs (list a)) (pred (xar-Pred a))) -> (list a)
   (xar-filter-loop xs pred nil))
-
 ;; Tail-recursive accumulator measuring a proper list's length, returning -1 if a dotted tail is
 ;; encountered.
 (def xar-proper-list-len-loop (xs acc)
@@ -139,30 +119,24 @@
     ((null xs) acc)
     ((pairp xs) (xar-proper-list-len-loop (cdr xs) (fx+ acc 1)))
     (t -1)))
-
 ;; Return the length of a proper list, or -1 for improper/dotted lists.
 (def xar-proper-list-len (xs)
   (xar-proper-list-len-loop xs 0))
-
 ;; Predicate checking that a value is nil or a nil-terminated proper list.
 (def xar-proper-list-p (xs)
   (fx>= (xar-proper-list-len xs) 0))
-
 ;; Tail-recursively collect the proper-list prefix of a possibly dotted list.
 (def- xar-proper-prefix-loop (xs acc)
   (if (pairp xs)
     (xar-proper-prefix-loop (cdr xs) (cons (car xs) acc))
     (reverse acc)))
-
 ;; Return the proper-list prefix of a possibly dotted list (preserving proper lists without allocation).
 (def xar-proper-prefix (xs)
   (if (xar-proper-list-p xs) xs (xar-proper-prefix-loop xs nil)))
-
 ;; Compute non-negative elapsed milliseconds since a monotonic nanosecond timestamp.
 (def xar-ms-since (t0) !io
   (let ((dt (- (sys-time-ns) t0)))
     (if (< dt 0) 0 (/ dt 1000000))))
-
 ;; Format a nanosecond duration as rounded milliseconds with one decimal digit (e.g. `12.3`).
 (def xar-format-ms (dt-ns)
   (let* ((safe-dt (if (< dt-ns 0) 0 dt-ns))
@@ -170,13 +144,11 @@
          (whole (/ tenths 10))
          (frac (mod tenths 10)))
     (cat (str whole) "." (str frac))))
-
 ;; Return true if a path exists on disk and is not a directory.
 (def xar-regular-file-p (path) !fs-ro
   (let ((st (sys-stat path)))
     (and (not (null st))
          (not (nth 3 st)))))
-
 ;; Return true if a path exists on disk and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES).
 (def xar-try-regular-file-p ((path str)) -> bool (!fs-ro !try)
   (let ((r (xa-try (lambda () (sys-stat path)))))
@@ -186,27 +158,23 @@
         (and (not (null st))
              (not (nth 3 st))
              (fx= (fxand (nth 2 st) 61440) 32768))))))
-
 ;; Unlink a temporary file only if the path is non-nil and refers to an existing regular file.
 (def xar-safe-unlink (path) !fs
   (if (and (not (null path)) (xar-regular-file-p path))
     (sys-unlink path)
     nil))
-
 ;; Join a directory prefix and child path with `/`, avoiding duplicate slashes.
 (def xar-path-join ((dir str) (name str)) -> str
   (cond
     ((fx= (len dir) 0) name)
     ((fx= (at dir (fx- (len dir) 1)) 47) (cat dir name))
     (t (cat dir "/" name))))
-
 ;; Tail-recursively count newline bytes in a buffer using SSE2 `bytes-find-byte`.
 (def xar-count-lines-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
   (let ((hit (bytes-find-byte s i 10)))
     (if (fx< hit 0)
       acc
       (xar-count-lines-loop s (fx+ hit 1) n (fx+ acc 1)))))
-
 ;; Count logical lines in a rendered source string, counting a final unterminated line as one.
 (def xar-count-lines ((s str)) -> i64
   (let ((n (len s)))
@@ -214,20 +182,17 @@
       0
       (let ((nls (xar-count-lines-loop s 0 n 0)))
         (if (fx= (at s (fx- n 1)) 10) nls (fx+ nls 1))))))
-
 ;; Return true if a haystack byte string contains the given substring.
 (def xar-str-contains-p ((hay str) (needle str)) -> bool
   (if (fx= (len needle) 0)
     t
     (fx>= (string-find hay needle 0) 0)))
-
 ;; Build a run of spaces in 8-space chunks for deep indentation levels beyond the precomputed cache.
 (def xar-spaces-loop ((n i64) (acc xar-StrList)) -> str
   (cond
     ((fx<= n 0) (bytes-concat acc))
     ((fx>= n 8) (xar-spaces-loop (fx- n 8) (cons "        " acc)))
     (t (xar-spaces-loop (fx- n 1) (cons " " acc)))))
-
 ;; Return 4-space indentation for Python and Rust output, fast-pathing depths 0..6 and capping at 256 levels.
 (def xar-indent ((lvl i64)) -> str
   (let ((clvl (if (fx> lvl 256) 256 lvl)))
@@ -240,7 +205,6 @@
       (5 "                    ")
       (6 "                        ")
       (else (xar-spaces-loop (fx* clvl 4) nil)))))
-
 ;; Return 2-space indentation for JS/TS output, fast-pathing depths 0..6 and capping at 256 levels.
 (def xar-indent2 ((lvl i64)) -> str
   (let ((clvl (if (fx> lvl 256) 256 lvl)))
@@ -253,20 +217,17 @@
       (5 "          ")
       (6 "            ")
       (else (xar-spaces-loop (fx* clvl 2) nil)))))
-
 ;; Select 2-space indentation for JS/TS and 4-space indentation for Python/Rust.
 (def xar-lang-indent ((lang str) (lvl i64)) -> str
   (if (xar-str-eq2 lang "js" "ts")
     (xar-indent2 lvl)
     (xar-indent lvl)))
-
 ;; Return one indentation step string for any supported human target language.
 (def xar-lang-unit ((lang str)) -> str
   (cond
     ((xar-str-eq2 lang "js" "ts") "  ")
     ((equal lang "go") "\t")
     (t "    ")))
-
 ;; Tail-recursively prepend PAD after every non-trailing newline that is not followed by another newline.
 (def xar-indent-cont-loop ((s str) (i i64) (n i64) (pad str) (seg i64) (acc xar-StrList)) -> str
   (let ((pos (string-find s "\n" i)))
@@ -276,19 +237,16 @@
         (if (or (fx>= nxt n) (fx= (at s nxt) 10))
           (xar-indent-cont-loop s nxt n pad nxt (cons (sub s seg nxt) acc))
           (xar-indent-cont-loop s nxt n pad nxt (cons pad (cons (sub s seg nxt) acc))))))))
-
 ;; Align continuation lines (lines 2..N) of a multi-line expression string S to indent prefix PAD.
 (def xar-indent-cont ((s str) (pad str)) -> str
   (if (or (fx= (len pad) 0) (fx< (string-find s "\n" 0) 0))
     s
     (xar-indent-cont-loop s 0 (len s) pad 0 nil)))
-
 ;; Tail-recursively prepend elements of REVS in reverse order onto TAIL.
 (def xar-chain-rev-append ((revs xar-StrList) (tail xar-StrList)) -> xar-StrList
   (if (null revs)
     tail
     (xar-chain-rev-append (cdr revs) (cons (car revs) tail))))
-
 ;; Return DEPTH copies of LANG's indent unit, capped at CAP units to prevent O(N^2) space DoS.
 (def xar-chain-pad ((lang str) (depth i64) (cap i64)) -> str
   (let ((d (if (fx> depth cap) cap depth)))
@@ -297,7 +255,6 @@
       ((xar-str-eq2 lang "js" "ts") (xar-spaces-loop (fx* d 2) nil))
       ((equal lang "cpp") (xar-spaces-loop (fx* d 2) nil))
       (t (xar-spaces-loop (fx* d 4) nil)))))
-
 ;; Format one inline candidate for a chained `and`/`or`/conditional frame around ACC.
 (def- xar-andor-frame-inline (kind (a str) (b str) (acc str) (lang str)) -> str
   (cond
@@ -313,7 +270,6 @@
        (cat "(" b " if " a " else " acc ")")
        (cat "(" a " ? " b " : " acc ")")
        (cat "(if " a " { " b " } else { " acc " })")))))
-
 ;; Build multiline prefix, suffix, and next indent depth for one outer `and`/`or`/conditional frame.
 (def- xar-andor-frame-ml (kind (a str) (b str) (lang str) (depth i64))
   (let* ((is-js (xar-str-eq2 lang "js" "ts"))
@@ -351,7 +307,6 @@
          (values (cat "if " (xar-indent-cont a p1) " {\n" p1 (xar-indent-cont b p1) "\n" p0 "} else {\n" p1)
                  (cat "\n" p0 "}")
                  (if is-js (fx+ depth 2) (fx+ depth 1))))))))
-
 ;; Assemble outer multiline `and`/`or`/conditional frames in O(N) with a single `bytes-concat`.
 (def- xar-andor-chain-ml (frames (acc str) (lang str) (depth i64) (rev-pfxs xar-StrList) (sfxs xar-StrList)) -> str
   (if (null frames)
@@ -360,7 +315,6 @@
     (let ((fr (car frames)))
       (bind (pfx sfx nxt-d) (xar-andor-frame-ml (vec-ref fr 0) (vec-ref fr 1) (vec-ref fr 2) lang depth)
         (xar-andor-chain-ml (cdr frames) acc lang nxt-d (cons pfx rev-pfxs) (cons sfx sfxs))))))
-
 ;; Fold inner `and`/`or`/conditional frames inline while <= 96 chars with no newline, then assemble outer frames in O(N).
 (def xar-andor-chain (frames (acc str) (lang str)) -> str
   (if (null frames)
@@ -373,7 +327,6 @@
       (if (and can-in (fx<= (len inline) 96) (fx< (string-find inline "\n" 0) 0))
         (xar-andor-chain (cdr frames) inline lang)
         (xar-andor-chain-ml (reverse frames) acc lang 0 nil nil)))))
-
 ;; Assemble outer multiline Python IIFE lambda frames in O(N) with a single `bytes-concat`, capping at 512 4-space units.
 (def- xar-py-iife-chain-ml (frames (acc str) (depth i64) (rev-pfxs xar-StrList) (sfxs xar-StrList)) -> str
   (if (null frames)
@@ -388,7 +341,6 @@
            (pfx (cat "(\n" p1 "lambda " ps-s ":\n" p2))
            (sfx (cat "\n" p0 ")(" (xar-indent-cont arg-s p1) ")")))
       (xar-py-iife-chain-ml (cdr frames) acc (fx+ depth 2) (cons pfx rev-pfxs) (cons sfx sfxs)))))
-
 ;; Fold Python expression-mode IIFE lambda frames inline while <= 96 chars with no newline, then assemble in O(N).
 (def xar-py-iife-chain (frames (acc str)) -> str
   (if (null frames)
@@ -401,7 +353,6 @@
       (if (and can-in (fx<= (len inline) 96) (fx< (string-find inline "\n" 0) 0))
         (xar-py-iife-chain (cdr frames) inline)
         (xar-py-iife-chain-ml (reverse frames) acc 0 nil nil)))))
-
 ;; Check whether a sequence of rendered items contains any newline or exceeds LIMIT columns on one line.
 (def xar-list-needs-wrap-p ((items xar-StrList) (total i64) (limit i64)) -> bool
   (if (null items)
@@ -413,7 +364,6 @@
           (if (fx> next-tot limit)
             t
             (xar-list-needs-wrap-p (cdr items) next-tot limit)))))))
-
 ;; Render wrapped delimited items one per indented line, optionally omitting the trailing comma on the last item.
 (def xar-fmt-delim-items-loop ((items xar-StrList) (unit str) (trail bool) (acc xar-StrList)) -> str
   (if (null items)
@@ -422,14 +372,12 @@
            (rem (cdr items))
            (end-s (if (or (not (null rem)) trail) ",\n" "\n")))
       (xar-fmt-delim-items-loop rem unit trail (cons (cat unit it end-s) acc)))))
-
 ;; Return true when any rendered item exceeds `cap` bytes (preventing O(D^3) repeated indentation on deep trees).
 (def- xar-any-item-over-p ((items xar-StrList) (cap i64)) -> bool
   (cond
     ((null items) nil)
     ((fx> (len (car items)) cap) t)
     (t (xar-any-item-over-p (cdr items) cap))))
-
 ;; Format OPEN + ITEMS + CLOSE inline when short and single-line, or wrapped across indented lines when long.
 (def xar-fmt-delim ((open str) (close str) (items xar-StrList) (unit str) (trail bool) (limit i64)) -> str
   (cond
@@ -441,7 +389,6 @@
     ((xar-list-needs-wrap-p items (fx+ (len open) (len close)) limit)
      (cat open "\n" (xar-fmt-delim-items-loop items unit trail nil) close))
     (t (cat open (string-join items ", ") close))))
-
 ;; Scan bytes of a rendered token to reject whitespace, commas, semicolons, and bracket delimiters.
 (def- xar-simple-scalar-atom-loop ((s str) (i i64) (n i64)) -> bool
   (if (fx>= i n)
@@ -452,19 +399,16 @@
               (fx= cc 91) (fx= cc 93) (fx= cc 123) (fx= cc 125))
         nil
         (xar-simple-scalar-atom-loop s (fx+ i 1) n)))))
-
 ;; True when S is a short (1..24 byte), single-line scalar token free of delimiters and whitespace.
 (def xar-simple-scalar-atom-p ((s str)) -> bool
   (let ((n (len s)))
     (and (fx> n 0) (fx<= n 24) (xar-simple-scalar-atom-loop s 0 n))))
-
 ;; True when every rendered item in ITEMS satisfies `xar-simple-scalar-atom-p`.
 (def- xar-all-simple-scalar-atoms-p ((items xar-StrList)) -> bool
   (cond
     ((null items) t)
     ((xar-simple-scalar-atom-p (car items)) (xar-all-simple-scalar-atoms-p (cdr items)))
     (t nil)))
-
 ;; Pack short scalar items onto indented lines up to PLIM columns per line, preserving commas and trailing-comma policy.
 (def- xar-fmt-delim-packed-loop ((items xar-StrList) (unit str) (trail bool) (plim i64) (ulen i64) (cur xar-StrList) (cur-len i64) (lines xar-StrList)) -> str
   (if (null items)
@@ -483,7 +427,6 @@
             (xar-fmt-delim-packed-loop rem unit trail plim ulen (cons it cur) cand-len lines)
             (let ((line (cat unit (string-join (reverse cur) ", ") ",\n")))
               (xar-fmt-delim-packed-loop rem unit trail plim ulen (cons it nil) (fx+ ulen ilen) (cons line lines)))))))))
-
 ;; Format OPEN + ITEMS + CLOSE like `xar-fmt-delim`, packing 4+ short scalar items onto compact wrapped lines.
 (def xar-fmt-delim-packed ((open str) (close str) (items xar-StrList) (unit str) (trail bool) (limit i64)) -> str
   (cond
@@ -498,7 +441,6 @@
      (let ((plim (if (fx> limit 80) 80 limit)))
        (cat open "\n" (xar-fmt-delim-packed-loop items unit trail plim (len unit) nil 0 nil) close)))
     (t (cat open "\n" (xar-fmt-delim-items-loop items unit trail nil) close))))
-
 ;; Render wrapped binary-operator operands with trailing OP and no newline before `)` so Go ASI, JS/TS, Rust, Python, and Erlang all parse cleanly.
 (def xar-fmt-bin-chain-loop ((parts xar-StrList) (op str) (unit str) (first bool) (acc xar-StrList)) -> str
   (if (null parts)
@@ -508,7 +450,6 @@
            (pfx (if first "(" unit))
            (end-s (if (null rem) ")" (cat " " op "\n"))))
       (xar-fmt-bin-chain-loop rem op unit nil (cons (cat pfx it end-s) acc)))))
-
 ;; Format an n-ary logical operator chain inline when short, or wrapped inside parens with trailing operators when long.
 (def xar-fmt-bin-chain ((parts xar-StrList) (op str) (unit str) (limit i64)) -> str
   (let* ((sep (cat " " op " "))
@@ -517,7 +458,6 @@
     (if (not (xar-list-needs-wrap-p parts (fx+ 2 (fx* (len op) gaps)) limit))
       (cat "(" (string-join parts sep) ")")
       (xar-fmt-bin-chain-loop parts op unit t nil))))
-
 ;; Scan string S for any newline occurring at delimiter depth 0 outside quoted string literals.
 (def xar-has-depth0-nl-loop ((s str) (i i64) (n i64) (depth i64) (in-str i64) (esc bool)) -> bool
   (if (fx>= i n)
@@ -538,7 +478,6 @@
          (xar-has-depth0-nl-loop s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) 0 nil))
         ((and (fx= cc 10) (fx= depth 0)) t)
         (t (xar-has-depth0-nl-loop s (fx+ i 1) n depth 0 nil))))))
-
 ;; Parenthesize a multi-line Python condition whenever a newline occurs at delimiter depth 0 so `if`/`elif`/`case` headers stay syntax-valid.
 (def xar-wrap-py-cond ((c str)) -> str
   (cond
@@ -546,13 +485,11 @@
     ((xar-has-depth0-nl-loop c 0 (len c) 0 0 nil)
      (cat "(\n    " (xar-indent-cont c "    ") "\n)"))
     (t c)))
-
 ;; Convert a 0..15 nibble into its lowercase ASCII hexadecimal byte.
 (def xar-hex-nibble ((v i64)) -> str
   (if (fx< v 10)
     (bytes-byte (fx+ 48 v))
     (bytes-byte (fx+ 87 v))))
-
 ;; Escape quotes, backslashes, and ASCII control bytes for double-quoted target string literals.
 (def xar-escape-ctrl ((cc i64)) -> str
   (case cc
@@ -565,7 +502,6 @@
      (cat "\\x"
        (xar-hex-nibble (fxand (fxshr cc 4) 15))
        (xar-hex-nibble (fxand cc 15))))))
-
 ;; Tail-recursively slice and escape a byte string into a double-quoted host string literal.
 (def xar-escape-str-loop ((s str) (i i64) (n i64) (seg i64) (acc xar-StrList)) -> str
   (if (fx>= i n)
@@ -577,12 +513,10 @@
           (xar-escape-str-loop s (fx+ i 1) n (fx+ i 1)
             (cons (xar-escape-ctrl cc) acc2)))
         (xar-escape-str-loop s (fx+ i 1) n seg acc)))))
-
 ;; Render an Alien string as a double-quoted literal with standard escapes for quotes, backslashes,
 ;; and control bytes.
 (def xar-escape-str ((s str)) -> str
   (xar-escape-str-loop s 0 (len s) 0 nil))
-
 ;; Alien strings are byte strings. Python/JS/TS/Rust source must be valid UTF-8, so every byte of the rendered text that
 ;; is not part of a well-formed UTF-8 sequence is written as an escape: Python/JS/TS use the surrogateescape convention
 ;; the views' al_* helpers already assume (byte 0xB -> U+DC<B>, `\udcXX`); Rust (str literals cannot hold raw bytes)
@@ -590,7 +524,6 @@
 ;; Verify that a byte at the given index is in bounds and within an inclusive UTF-8 byte range.
 (def xar-cont-p (s i n lo hi)
   (and (fx< i n) (fx>= (at s i) lo) (fx<= (at s i) hi)))
-
 ;; Return the valid UTF-8 sequence length (1..4) starting at the current offset, or 0 for
 ;; ill-formed/surrogate/overlong bytes.
 (def xar-utf8-seq-len (s i n)
@@ -605,13 +538,11 @@
       ((and (fx>= c 241) (fx<= c 243)) (if (and (xar-cont-p s (fx+ i 1) n 128 191) (xar-cont-p s (fx+ i 2) n 128 191) (xar-cont-p s (fx+ i 3) n 128 191)) 4 0))
       ((fx= c 244) (if (and (xar-cont-p s (fx+ i 1) n 128 143) (xar-cont-p s (fx+ i 2) n 128 191) (xar-cont-p s (fx+ i 3) n 128 191)) 4 0))
       (t 0))))
-
 ;; Format an isolated non-UTF-8 byte as `\udcXX` surrogateescape (Py/JS/TS) or `\u{FFFD}` (Rust).
 (def xar-bad-byte-esc (c lang)
   (if (equal lang "rust")
     "\\u{FFFD}"
     (cat "\\udc" (xar-hex-nibble (fxand (fxshr c 4) 15)) (xar-hex-nibble (fxand c 15)))))
-
 ;; Format a 2- or 3-byte UTF-8 bidi control sequence as a Rust `\u{XXXX}` or Py/JS/TS `\uXXXX` escape.
 (def- xar-bidi-esc ((s str) (i i64) (bk i64) (lang str)) -> str
   (let* ((c0 (at s i))
@@ -625,7 +556,6 @@
                  (xar-hex-nibble (fxand (fxshr cp 4) 15))
                  (xar-hex-nibble (fxand cp 15)))))
     (if (equal lang "rust") (cat "\\u{" h "}") (cat "\\u" h))))
-
 ;; SWAR fast-path scanning 4 bytes at a time with `0x80808080` to skip pure-ASCII spans in string literals.
 (def xar-ascii-scan4 (s i lim)
   (cond
@@ -633,24 +563,20 @@
     ((fx= (fxand (bytes-u32-at s i) 2155905152) 0)
      (xar-ascii-scan4 s (fx+ i 4) lim))
     (t i)))
-
 ;; Find the first non-ASCII byte (>= 128) at or after `i` by combining 4-byte SWAR scanning with a scalar tail scan.
 (def xar-find-non-ascii (s i n)
   (let ((i0 (xar-ascii-scan4 s i (fx- n 4))))
     (xar-find-non-ascii-tail s i0 n)))
-
 ;; Finish scanning for a byte >= 128 one byte at a time after `xar-ascii-scan4` stops at a high bit or the final <4 bytes.
 (def xar-find-non-ascii-tail (s i n)
   (cond
     ((fx>= i n) n)
     ((fx>= (at s i) 128) i)
     (t (xar-find-non-ascii-tail s (fx+ i 1) n))))
-
 ;; Find the next NUL once per span; n is the sentinel when no more remain.
 (def- xar-find-nul ((s str) (i i64) (n i64)) -> i64
   (let ((p (bytes-find-byte s i 0)))
     (if (fx< p 0) n p)))
-
 ;; Preserve valid UTF-8, escaping malformed bytes and replacing raw NULs without rescanning the suffix.
 (def- xar-fix-bytes-loop ((s str) (i i64) (n i64) (seg i64) (nul i64) (lang str) (acc xar-StrList)) -> str
   (if (fx>= i n)
@@ -676,7 +602,6 @@
                  (xar-fix-bytes-loop s (fx+ i 1) n (fx+ i 1) nul lang
                    (cons (xar-bad-byte-esc c lang)
                          (xar-core-m-flush s seg i acc))))))))))))
-
 ;; Sanitize rendered target source so every non-UTF-8 byte becomes a valid host escape sequence and
 ;; zero raw NUL bytes remain.
 (def xar-fix-bytes ((s str) (lang str)) -> str
@@ -686,34 +611,28 @@
     (if (fx>= p n)
       s
       (xar-fix-bytes-loop s p n 0 nul lang nil))))
-
 ;; Tail-recursively populate a unique map-backed membership set from a list of keys.
 (def (xar-list-to-set-loop a) ((xs (list a)) (m (!map a bool))) -> (!map a bool)
   (if (null xs)
     m
     (xar-list-to-set-loop (cdr xs) (put m (car xs) t))))
-
 ;; Convert a list of keys into an O(1)-lookup map set.
 (def (xar-list-to-set a) ((xs (list a))) -> (map a bool)
   (xar-list-to-set-loop xs (map)))
-
 ;; Tail-recursively copy vector elements from back to front into a cons list.
 (def (xar-vec-to-list-loop a) ((v (vec a)) (i i64) (acc (list a))) -> (list a)
   (if (fx< i 0)
     acc
     (xar-vec-to-list-loop v (fx- i 1) (cons (at v i) acc))))
-
 ;; Convert a vector into a proper list preserving element order.
 (def (xar-vec-to-list a) ((v (vec a))) -> (list a)
   (xar-vec-to-list-loop v (fx- (len v) 1) nil))
-
 ;; Detect the 3-byte UTF-8 U+2028/U+2029 line/paragraph separators (E2 80 A8/A9) that start at byte I.
 (def- xar-core-m-ls-ps-p (s i n cc) -> bool
   (and (fx= cc 226)
        (fx< (fx+ i 2) n)
        (fx= (at s (fx+ i 1)) 128)
        (or (fx= (at s (fx+ i 2)) 168) (fx= (at s (fx+ i 2)) 169))))
-
 ;; Collapse whitespace (including UTF-8 U+2028/U+2029), replace NUL and ill-formed UTF-8 bytes, and
 ;; truncate to 120 bytes for `--annotate` comments.
 (def xar-compact-str-loop (s i n seg acc last-ws)
@@ -744,7 +663,6 @@
                    (xar-compact-str-loop s (fx+ i 1) n (fx+ i 1) (cons "?" acc2) nil)))))))
         (t
          (xar-compact-str-loop s (fx+ i 1) n seg acc nil))))))
-
 ;; Strip line breaks (including U+2028/U+2029), NUL bytes, bidi control characters, and ill-formed UTF-8 bytes, and break `*/`
 ;; and `/*` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
 (def xar-sanitize-comment-loop (s i n seg is-block acc)
@@ -779,11 +697,9 @@
                    (xar-sanitize-comment-loop s (fx+ i 1) n (fx+ i 1) is-block (cons "?" acc2))))))))
         (t
          (xar-sanitize-comment-loop s (fx+ i 1) n seg is-block acc))))))
-
 ;; Make arbitrary text safe to embed inside a single-line or block comment in any target language.
 (def xar-sanitize-comment (s is-block)
   (xar-sanitize-comment-loop s 0 (len s) 0 is-block nil))
-
 ;; Format a single-line source annotation comment showing the original Alien S-expression for
 ;; `--annotate`.
 (def xar-annotate-line (form lang)
@@ -797,14 +713,12 @@
            (raw (format-sexp (xar-t11-src-view form)))
            (cmp (xar-compact-str-loop raw 0 (len raw) 0 nil nil)))
       (cat pfx cmp "\n"))))
-
 ;; True for a shared default function the Wave-T11 desugaring synthesized (a `def-` whose name has the
 ;; `-default-` stem), which `--annotate` must never present as user source.
 (def xar-t11-synth-def-p (form) -> bool
   (and (pairp form) (symbolp (car form)) (equal (str (car form)) "def-") (pairp (cdr form))
        (let ((h (cadr form)))
          (fx>= (string-find (string-downcase (str (if (pairp h) (car h) h))) "-default-" 0) 0))))
-
 ;; Source view of a prepared form for `--annotate`: drop internal markers and synthesized default
 ;; stubs, and spell checked numeric helper calls back as the arithmetic they stand for.
 (def xar-t11-src-view (form)
@@ -824,14 +738,12 @@
           (cons (car (car args)) (xar-append-fast (cdr (car args)) (cdr args))))
          (t (cons (sym op) args)))))
     (t (xar-t11-src-view-list form nil))))
-
 ;; Map `xar-t11-src-view` over a proper or dotted list while dropping internal Wave-T11 markers.
 (def- xar-t11-src-view-list (xs acc)
   (cond
     ((not (pairp xs)) (xar-rev-append acc (xar-t11-src-view xs)))
     ((xar-t11-marker-p (car xs)) (xar-t11-src-view-list (cdr xs) acc))
     (t (xar-t11-src-view-list (cdr xs) (cons (xar-t11-src-view (car xs)) acc)))))
-
 ;; Source operator of a checked numeric helper name (`al-int-add` -> `+`), or `nil`.
 (def- xar-t11-helper-op ((nm str))
   (cond
@@ -844,14 +756,12 @@
     ((equal nm "al-num-le") "<=")
     ((equal nm "al-num-ge") ">=")
     (t nil)))
-
 ;; Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
 (def xar-skip-shebang (s n)
   (if (and (fx>= n 2) (fx= (at s 0) 35) (fx= (at s 1) 33))
     (let ((nl (bytes-find-byte s 2 10)))
       (if (fx< nl 0) n (fx+ nl 1)))
     0))
-
 ;; Advance past ASCII whitespace and `;`-to-newline comments during raw-source scanning.
 (def xar-skip-ws (s idx n)
   (let ((p (bytes-skip-ws s idx)))
@@ -863,7 +773,6 @@
            n
            (xar-skip-ws s (fx+ nl 1) n))))
       (t p))))
-
 ;; Locate the first backslash before a closing quote, or return -1 when the string needs no
 ;; unescaping.
 (def xar-find-bs-before (s idx end)
@@ -871,7 +780,6 @@
     ((fx>= idx end) -1)
     ((fx= (at s idx) 92) idx)
     (t (xar-find-bs-before s (fx+ idx 1) end))))
-
 ;; |...| raw-text token scanner for the span-preserving rewriters below: at a token start `|` the token runs to the matching
 ;; unescaped `|` (backslash escapes the next byte), exactly like the compiler's reader; elsewhere `|` is an ordinary atom byte.
 (def xar-bar-end (s i n)
@@ -882,14 +790,12 @@
         ((fx= c 92) (xar-bar-end s (fx+ i 2) n))
         ((fx= c 124) (fx+ i 1))
         (t (xar-bar-end s (fx+ i 1) n))))))
-
 ;; Return the end offset of an atom token, matching `|...|` escaped symbols identically to the
 ;; compiler reader.
 (def xar-atom-end (s i n from)
   (if (fx= (at s i) 124)
     (xar-bar-end s (fx+ i 1) n)
     (bytes-scan-atom s from)))
-
 ;; Skip a balanced S-expression body (starting with `depth >= 1` inside `(`) using native scanners.
 (def- xar-fast-skip-sexpr ((src str) (idx i64) (n i64) (depth i64)) -> i64
   (let ((p (bytes-skip-ws src idx)))
@@ -920,7 +826,6 @@
           (t
            (let ((end (bytes-scan-atom src (fx+ p 1))))
              (xar-fast-skip-sexpr src (if (fx<= end p) (fx+ p 1) end) n depth))))))))
-
 ;; Reader: the compiler's own builtin parse-lisp (authoritative). The only adaptation is the renderer's AST convention for
 ;; vector literals: #(a b) is carried as (__xa_vec_lit a b).
 ;; Tail-recursively rewrite vector literals inside a cons list (preserving dotted tails) into
@@ -929,13 +834,11 @@
   (if (pairp x)
     (xar-vl-list (cdr x) (cons (xar-vl (car x)) acc))
     (xar-rev-append acc (xar-vl x))))
-
 ;; Rewrite a parsed vector literal into the renderer's `(__xa_vec_lit elem ...)` AST representation.
 (def xar-vl-vec (v i acc)
   (if (fx< i 0)
     (cons '__xa_vec_lit acc)
     (xar-vl-vec v (fx- i 1) (cons (xar-vl (at v i)) acc))))
-
 ;; Recursively adapt `parse-lisp` output by converting vector literals into `(__xa_vec_lit ...)` AST
 ;; nodes.
 (def xar-vl (x)
@@ -943,13 +846,11 @@
     ((pairp x) (xar-vl-list x nil))
     ((vecp x) (xar-vl-vec x (fx- (len x) 1) nil))
     (t x)))
-
 ;; the compiler's error messages start with a capital letter; this tool reports them lower-cased (its historical wording)
 (def xar-lc-first (msg)
   (if (and (stringp msg) (fx> (len msg) 0))
     (cat (string-downcase (sub msg 0 1)) (sub msg 1 (len msg)))
     msg))
-
 ;; Zero-allocation check: does parsed AST contain any vector literal #( ... )?
 (def xar-has-vec-loop (x)
   (cond
@@ -960,7 +861,6 @@
          (xar-has-vec-loop (cdr x)))))
     ((vecp x) t)
     (t nil)))
-
 ;; Push vector elements onto an explicit `#(expr call-depth total-depth)` worklist in O(1) stack.
 (def- xar-ast-depth-push-vec (v (i i64) (d i64) (t1 i64) stk)
   (if (fx< i 0)
@@ -968,11 +868,9 @@
     (let ((el (at v i)))
       (xar-ast-depth-push-vec v (fx- i 1) d t1
         (if (or (pairp el) (vecp el)) (cons (vec el d t1) stk) stk)))))
-
 ;; Push compound child `x` onto worklist `stk` at `(d, tot)` if it is a list or vector.
 (def- xar-ast-depth-push (x (d i64) (tot i64) stk)
   (if (or (pairp x) (vecp x)) (cons (vec x d tot) stk) stk))
-
 ;; Push every `(cond ...)` clause onto worklist `stk`: tests increment call depth, clause bodies stay tail-flattened.
 (def- xar-ast-depth-push-cond (cs (d i64) (t1 i64) stk)
   (if (not (pairp cs))
@@ -982,7 +880,6 @@
         (if (pairp cl)
           (xar-ast-depth-push (car cl) (fx+ d 1) t1 (xar-ast-depth-push (cdr cl) d t1 stk))
           (xar-ast-depth-push cl (fx+ d 1) t1 stk))))))
-
 ;; Return true when non-flattened AST call depth exceeds `cap` (2048) or total nesting exceeds `tot-cap` (8192) (O(1) stack).
 ;; Tail-flattened `if`/`cond` bodies, `cons` tails, `quote` payloads, and `#(...)` vectors count against `tot-cap` only.
 (def- xar-ast-depth-exceeds-p (stk (cap i64) (tot-cap i64)) -> bool
@@ -1020,7 +917,6 @@
         ((vecp x)
          (xar-ast-depth-exceeds-p (xar-ast-depth-push-vec x (fx- (len x) 1) d (fx+ tot 1) rest) cap tot-cap))
         (t (xar-ast-depth-exceeds-p rest cap tot-cap))))))
-
 ;; Parse Alien source via pure `try-parse-lisp`, enforcing AST nesting caps (2048 call / 8192 total), normalizing vector literals, and
 ;; lower-casing error text.
 (def xar-parse-lisp ((src str)) -> xar-ParseRes
@@ -1033,7 +929,6 @@
                     ast
                     (xar-vl ast)))))
       (cons nil (xar-lc-first (at r 1))))))
-
 ;; Reserved Python 3 keywords (including soft keywords `match`/`case`/`type`) that cannot be emitted
 ;; as bare identifiers.
 (def xar-kw-py () -> map
@@ -1043,7 +938,6 @@
           "finally" "for" "from" "global" "if" "import" "in" "is"
           "lambda" "nonlocal" "not" "or" "pass" "raise" "return" "try"
           "while" "with" "yield" "match" "case" "type")))
-
 ;; Reserved JavaScript/TypeScript keywords and strict-mode forbidden identifiers.
 (def xar-kw-js () -> map
   (xar-list-to-set
@@ -1054,7 +948,6 @@
           "with" "yield" "await" "async" "enum" "interface" "package"
           "private" "protected" "public" "static" "implements" "debugger"
           "arguments" "eval" "extends" "instanceof")))
-
 ;; Reserved Rust keywords (including strict and reserved-for-future keywords).
 (def xar-kw-rust () -> map
   (xar-list-to-set
@@ -1064,31 +957,26 @@
           "where" "as" "break" "continue" "true" "false" "async" "await"
           "dyn" "box" "extern" "unsafe" "abstract" "become" "do" "final"
           "macro" "override" "priv" "try" "typeof" "unsized" "virtual" "yield")))
-
 ;; Return the reserved-keyword map for the selected target language.
 (def xar-kw-map ((lang str)) -> map
   (cond
     ((equal lang "py") (xar-kw-py))
     ((xar-str-eq2 lang "js" "ts") (xar-kw-js))
     (t (xar-kw-rust))))
-
 ;; Test whether an ASCII byte is alphanumeric or an underscore.
 (def xar-is-alnum-or-under (cc)
   (or (and (fx>= cc 97) (fx<= cc 122))
       (and (fx>= cc 65) (fx<= cc 90))
       (and (fx>= cc 48) (fx<= cc 57))
       (fx= cc 95)))
-
 ;; Uppercase an ASCII lowercase letter byte while leaving other bytes unchanged.
 (def xar-cap-cc (cc)
   (if (and (fx>= cc 97) (fx<= cc 122))
     (bytes-byte (fx- cc 32))
     (bytes-byte cc)))
-
 ;; Return true for targets that use camelCase identifier sanitization (JS and TS).
 (def xar-is-camel (lang)
   (xar-str-eq2 lang "js" "ts"))
-
 ;; Map Lisp punctuation (`?`, `!`, `+`, `*`, `/`, `<`, `>`, `=`, `.`, `:`) to valid snake_case or
 ;; camelCase identifier tokens.
 (def xar-san-special (cc camel has-out)
@@ -1104,7 +992,6 @@
     (46 (if camel "Dot" "_dot_"))
     (58 "_")
     (else (if has-out "_" "_"))))
-
 ;; Tail-recursively sanitize an Alien symbol into a valid snake_case or camelCase identifier, turning
 ;; `->` into `to`/`_to_`.
 (def xar-san-loop (s i n seg camel cap-next acc)
@@ -1132,7 +1019,6 @@
          (let* ((acc2 (xar-core-m-flush s seg i acc))
                 (tok (xar-san-special cc camel (not (null acc2)))))
            (xar-san-loop s (fx+ i 1) n (fx+ i 1) camel nil (cons tok acc2))))))))
-
 ;; Ensure a sanitized identifier is non-empty, does not start with a digit, and does not collide with
 ;; a target keyword.
 (def xar-fix-ident-head (s kw)
@@ -1140,13 +1026,11 @@
          (c0 (at s1 0))
          (s2 (if (and (fx>= c0 48) (fx<= c0 57)) (cat "_" s1) s1)))
     (if (has kw s2) (cat s2 "_") s2)))
-
 ;; Find the byte index of the last `/` in a symbol name, or -1 if none exists.
 (def xar-last-slash-loop (s i n last)
   (if (fx>= i n)
     last
     (xar-last-slash-loop s (fx+ i 1) n (if (fx= (at s i) 47) i last))))
-
 ;; Return the `mod/member` split index of a symbol name (its last `/`), or -1 for slash-free names and
 ;; the division operators `/`, `fx/` and `f64/`.
 (def- xar-core-m-sym-slash (raw n)
@@ -1154,7 +1038,6 @@
           (fx< (bytes-find-byte raw 0 47) 0))
     -1
     (xar-last-slash-loop raw 0 n -1)))
-
 ;; Split an optional `alias/` qualifier from head symbol HN, returning `(values prefix bare)` with `""` when unqualified.
 (def xar-bare-head ((hn str))
   (let* ((n (len hn))
@@ -1162,7 +1045,6 @@
     (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
       (values (sub hn 0 sl) (sub hn (fx+ sl 1) n))
       (values "" hn))))
-
 ;; Split a dotted module path (e.g. `a.b.c`) into its component segment strings.
 (def xar-split-dot-loop ((s str) (i i64) (n i64) (start i64) (acc xar-StrList)) -> xar-StrList
   (cond
@@ -1170,27 +1052,23 @@
     ((fx= (at s i) 46)
      (xar-split-dot-loop s (fx+ i 1) n (fx+ i 1) (cons (sub s start i) acc)))
     (t (xar-split-dot-loop s (fx+ i 1) n start acc))))
-
 ;; Sanitize each segment of a dotted module path into a target-valid identifier.
 (def xar-fmt-mod-segs ((segs xar-StrList) (lang str) (kw map) (acc xar-StrList)) -> xar-StrList
   (if (null acc)
     (xar-map-list segs (lambda (seg) (xar-sanitize-ident seg lang kw)))
     (xar-append-fast (reverse acc) (xar-map-list segs (lambda (seg) (xar-sanitize-ident seg lang kw))))))
-
 ;; Render a dotted Alien module path using `::` in Rust and `.` in Python/JS/TS.
 (def xar-fmt-mod-path ((modraw str) (lang str) (kw map)) -> str
   (let* ((sep (if (equal lang "rust") "::" "."))
          (segs (xar-split-dot-loop modraw 0 (len modraw) 0 nil))
          (fsegs (xar-fmt-mod-segs segs lang kw nil)))
     (string-join fsegs sep)))
-
 ;; Infer the target language (`rust`, `py`, or `ts`) from sentinel keys present in a keyword map.
 (def xar-kw-lang-from-map (kw)
   (cond
     ((has kw "mut") "rust")
     ((has kw "elif") "py")
     (t "ts")))
-
 ;; Sanitize a raw symbol using the precomputed injective mangling override (`mg:`) when available,
 ;; preserving `_`.
 (def xar-sanitize-ident (raw lang kw)
@@ -1204,7 +1082,6 @@
           (if (not (null mg))
             mg
             (xar-sanitize-ident-base raw lang kw)))))))
-
 ;; `p/m` is a module-qualified reference only when p names a module or import alias declared by the program
 ;; (the keyword map built by xar-build-mangle carries "qm: <lowercase name>") and the whole symbol is not itself
 ;; a top-level declaration or one of its helpers ("tl: <lowercase name>", e.g. accessor `|m/s-x|` of struct `|m/s|`).
@@ -1214,12 +1091,10 @@
   (and (not (xar-top-slash-sym-p raw kw))
        (or (not (has kw "qm-on"))
            (has kw (cat "qm: " (string-downcase pfx))))))
-
 ;; Test whether a whole symbol was marked as a top-level slash-bearing declaration (or a derived
 ;; helper of one), so splitting it at the slash would resolve it to the wrong entity.
 (def xar-top-slash-sym-p (raw kw)
   (and (not (null kw)) (has kw (cat "tl: " (string-downcase raw)))))
-
 ;; Base non-injective identifier sanitizer that splits declared `mod/member` paths and sanitizes bare
 ;; Lisp names.
 (def xar-sanitize-ident-base (raw lang kw)
@@ -1238,7 +1113,6 @@
           (if (and (equal lang "rust") (equal fixed "_"))
             "_wild"
             fixed))))))
-
 ;; Tail-recursively convert an Alien type or variant name into PascalCase, expanding `->` to `To`.
 (def xar-pascal-loop (s i n cap-next acc)
   (if (fx>= i n)
@@ -1255,19 +1129,16 @@
         (t
          (let ((tok (xar-san-special cc t (not (null acc)))))
            (xar-pascal-loop s (fx+ i 1) n t (cons tok acc))))))))
-
 ;; Sanitize a raw type or variant name into a keyword-safe PascalCase identifier.
 (def xar-pascal-ident (raw kw)
   (let ((base (xar-pascal-loop raw 0 (len raw) t nil)))
     (xar-fix-ident-head base kw)))
-
 ;; Sanitize dotted module segments and join them with `_` for flattened single-file Py/JS prefixes.
 (def xar-mod-flat-segs-loop ((segs xar-StrList) (lang str) (kw map) (acc xar-StrList)) -> str
   (if (null segs)
     (string-join (reverse acc) "_")
     (xar-mod-flat-segs-loop (cdr segs) lang kw
       (cons (xar-sanitize-ident (car segs) lang kw) acc))))
-
 ;; Convert dotted module segments into concatenated PascalCase tokens for flattened Py/JS type
 ;; prefixes.
 (def xar-mod-pascal-segs-loop ((segs xar-StrList) (kw map) (acc xar-StrList)) -> str
@@ -1275,26 +1146,21 @@
     (bytes-concat (reverse acc))
     (let ((p (xar-pascal-loop (car segs) 0 (len (car segs)) t nil)))
       (xar-mod-pascal-segs-loop (cdr segs) kw (cons (xar-fix-ident-head p kw) acc)))))
-
 ;; Build the flattened `mod_sub` value prefix used when lowering inline modules into top-level Py/JS
 ;; code.
 (def xar-mod-flat-pfx ((mlow str) (lang str) (kw map)) -> str
   (let ((segs (xar-split-dot-loop mlow 0 (len mlow) 0 nil)))
     (xar-mod-flat-segs-loop segs lang kw nil)))
-
 ;; Build the flattened PascalCase type prefix used when lowering inline module types into Py/JS.
 (def xar-mod-pascal-pfx ((mlow str) (kw map)) -> str
   (let ((segs (xar-split-dot-loop mlow 0 (len mlow) 0 nil)))
     (xar-mod-pascal-segs-loop segs kw nil)))
-
 ;; Check whether a lowercased module name was declared inline in the current file's symbol table.
 (def xar-inline-mod-p (mlow stbl)
   (and (not (null stbl)) (not (null mlow)) (has stbl (cat "__inline_mod_" mlow))))
-
 ;; Check whether a lowercased alias name collides with the root namespace segment of any inline module.
 (def xar-inline-mod-root-p (alow stbl)
   (and (not (null stbl)) (not (null alow)) (has stbl (cat "__inline_mod_root_" alow))))
-
 ;; Resolve a TypeScript qualified `alias/member` reference to its effective prefix (`alias` rename for
 ;; disambiguated external ES imports, or full `a.b` namespace path when an inline alias collides with
 ;; an inline module root).
@@ -1317,22 +1183,18 @@
                 (values (xar-fmt-mod-path tm "ts" (xar-env-kw env)) mem)
                 (values nil nil)))))
         (values nil nil)))))
-
 ;; Check whether an inline module defines a given value/function/accessor symbol.
 (def xar-mod-has-def-p (mlow syml stbl)
   (and (not (null stbl)) (not (null mlow))
        (let ((md (get stbl (cat "__mod_defs_" mlow))))
          (and (not (null md)) (has md syml)))))
-
 ;; Check whether an inline module declares a given struct, type alias, or algebraic data type/variant.
 (def xar-mod-has-type-p (mlow syml stbl)
   (and (not (null stbl)) (not (null mlow))
        (has stbl (cat "__mod_type_" mlow "/" syml))))
-
 ;; Return true when a raw type/variant name was declared directly at top level (never a module member).
 (def xar-top-type-p (raw stbl)
   (and (not (null stbl)) (has stbl (cat "__top_type_" (string-downcase raw)))))
-
 ;; Resolve a qualified, module-local, or unqualified-imported symbol to its owning inline module and
 ;; bare member name.
 (def xar-resolve-mod-sym (raw is-type env stbl)
@@ -1366,13 +1228,11 @@
                   (if (xar-inline-mod-p tm stbl)
                     (values tm raw)
                     (values nil nil)))))))))))
-
 ;; Return the collision-resolved `__pascal_<key>` base recorded by the pre-scan, or NAME's plain
 ;; PascalCase spelling when the symbol table has no entry.
 (def- xar-core-m-pascal-base (stbl key name)
   (let ((hit (if (null stbl) nil (get stbl (cat "__pascal_" key)))))
     (if (null hit) (xar-pascal-loop name 0 (len name) t nil) hit)))
-
 ;; Look up the PascalCase base the enclosing inline module declared for a type name, or nil outside a
 ;; module or when the module declares no such type.
 (def- xar-core-m-curmod-pascal (raw env stbl)
@@ -1380,7 +1240,6 @@
     (if (and (not (null cm)) (not (null stbl)))
       (get stbl (cat "__pascal_" cm "/" (string-downcase raw)))
       nil)))
-
 ;; Resolve a type/variant name to its collision-free PascalCase identifier, prefixing inline-module
 ;; types in Py/JS and honoring module-local declaration casing and colliding TS namespace aliases.
 (def xar-lookup-pascal-in (raw env stbl kw lang)
@@ -1412,7 +1271,6 @@
        (if (not (null hit-cm))
          (xar-fix-ident-head hit-cm kw)
          (xar-lookup-pascal raw stbl kw))))))
-
 ;; Look up a type or variant's collision-resolved PascalCase name in the symbol table, supporting
 ;; `mod/Type` paths only when the prefix is a declared module/alias and the name is not a top-level bare type.
 (def xar-lookup-pascal (raw stbl kw)
@@ -1428,17 +1286,14 @@
              (mbase (xar-core-m-pascal-base stbl (string-downcase raw) mem)))
         (cat (xar-fmt-mod-path pfx lang kw) sep (xar-fix-ident-head mbase kw)))
       (xar-fix-ident-head (xar-core-m-pascal-base stbl (string-downcase raw) raw) kw))))
-
 ;; Scope env: (vec rmap used kw curmod aliases unqual)
 ;; Create a fresh scope environment initialized with the target language's plain keyword map.
 (def xar-env-empty (lang)
   (vec (map) (map) (xar-kw-map lang) nil (map) (map)))
-
 ;; Create a fresh scope environment initialized with the program's injective-mangled keyword map from
 ;; the symbol table.
 (def xar-env-empty-s (lang stbl)
   (vec (map) (map) (xar-stbl-kw stbl lang) nil (map) (map)))
-
 ;; Read the raw-symbol-to-rendered-identifier rename map from a scope environment vector.
 (def xar-env-rmap ((env vec)) (at env 0))
 ;; Read the set of rendered identifiers already bound in the current lexical scope.
@@ -1451,23 +1306,19 @@
 (def xar-env-aliases ((env vec)) (vec-get-or env 4 nil))
 ;; Read the unqualified-import map (`member -> module`) from a scope environment.
 (def xar-env-unqual ((env vec)) (vec-get-or env 5 nil))
-
 ;; Return a copy of the scope environment updated with a new module context, import aliases, and
 ;; unqualified imports.
 (def xar-env-with-mod ((env vec) curmod aliases unqual) -> vec
   (vec (xar-env-rmap env) (xar-env-used env) (xar-env-kw env) curmod aliases unqual))
-
 ;; Return a copy of the scope environment with an updated set of used rendered names.
 (def xar-env-with-used ((env vec) used) -> vec
   (vec (xar-env-rmap env) used (xar-env-kw env)
        (xar-env-curmod env) (xar-env-aliases env) (xar-env-unqual env)))
-
 ;; Merge a list of rendered identifier names into a `used` set to prevent inner shadow collisions.
 (def xar-merge-used-loop ((ks xar-StrList) (dst xar-StrSet)) -> xar-StrSet
   (if (null ks)
     dst
     (xar-merge-used-loop (cdr ks) (put dst (car ks) t))))
-
 ;; Pick the lowest unused `base_N` suffix that collides with neither local bindings nor program-wide
 ;; mangled names.
 (def xar-env-fresh-loop (base k used kw)
@@ -1475,7 +1326,6 @@
     (if (or (has used cand) (has kw (cat "out: " cand)))
       (xar-env-fresh-loop base (fx+ k 1) used kw)
       cand)))
-
 ;; Allocate a lexical binder in the scope environment, deduplicating shadows and renaming away from
 ;; renderer-internal names.
 (def xar-env-alloc (raw-sym env lang dedup-always)
@@ -1493,7 +1343,6 @@
          ;; mistaken for a call to a same-named global (variadic packing checks this marker).
          (nused (put (put used chosen t) (cat "__xar_loc_" raw) t)))
     (values chosen (vec nrmap nused kw (xar-env-curmod env) (xar-env-aliases env) (xar-env-unqual env)))))
-
 ;; Collect the `__xar_loc_*` shadow markers from a `used` map so a rebuilt body scope keeps knowing
 ;; which raw names a binder masks.
 (def xar-env-loc-marks-loop (ks acc)
@@ -1502,11 +1351,9 @@
     ((and (fx>= (len (car ks)) 10) (equal (sub (car ks) 0 10) "__xar_loc_"))
      (xar-env-loc-marks-loop (cdr ks) (cons (car ks) acc)))
     (t (xar-env-loc-marks-loop (cdr ks) acc))))
-
 ;; Return the `__xar_loc_*` marker keys of a `used` map.
 (def xar-env-loc-marks (used)
   (if (null used) nil (xar-env-loc-marks-loop (map-keys used) nil)))
-
 ;; Allocate a binder like `xar-env-alloc`, keeping wildcard `_` unrenamed unless deduplication is
 ;; forced.
 (def xar-env-alloc-wild (raw-sym env lang dedup-always)
@@ -1514,7 +1361,6 @@
     (if (and (equal raw "_") (not dedup-always))
       (values "_" env)
       (xar-env-alloc raw-sym env lang dedup-always))))
-
 ;; Resolve a symbol reference through lexical renames and module scoping, optionally qualifying a
 ;; bare Rust trait method with an unambiguous bound in scope.
 (def xar-env-lookup-in-opt (raw env stbl lang (qual-bound bool))
@@ -1567,21 +1413,17 @@
             (cat "crate::" id))
            (t id))))
       (t (xar-sanitize-ident raw lang (xar-env-kw env))))))
-
 ;; Resolve a symbol reference through lexical renames first, then inline-module flattening (Py/JS) or
 ;; colliding TS namespace alias expansion, then base sanitization.
 (def xar-env-lookup-in (raw env stbl lang)
   (xar-env-lookup-in-opt raw env stbl lang t))
-
 ;; Look up a symbol's rendered identifier in the current lexical environment without inline-module
 ;; resolution.
 (def xar-env-lookup (sym env lang)
   (xar-env-lookup-in (str sym) env nil lang))
-
 ;; Look up a raw symbol string's rendered identifier in the current lexical environment.
 (def xar-env-lookup-str (raw env lang)
   (xar-env-lookup-in raw env nil lang))
-
 ;;; Injective identifier mangling.  Sanitizing alone is not injective (`foo-bar` and
 ;;; `foo_bar` both become foo_bar; `a?` and `a-p` both become a_p; `class` and `class_`
 ;;; both become class_), which would let two different callees look identical in a
@@ -1590,11 +1432,9 @@
 ;;; name a deterministic `_2`, `_3`, ... suffix.  The result is stored as "mg: <raw>"
 ;;; entries in the keyword map (so every sanitize call sees it) and "out: <name>"
 ;;; marks for every final name (so fresh local names never reuse one).
-
 ;; Exclude the reader's two distinguished constants from identifier mangling.
 (def- xar-mangle-symbol-p (x) -> bool
   (and (symbolp x) (not (null x)) (not (eq x t))))
-
 ;; Walk list spines directly, saving a continuation only for a compound child with remaining siblings.
 (def- xar-collect-syms (x (stk (list any)) (seen (!map any bool)) (acc xar-StrList)) -> xar-StrList
   (cond
@@ -1615,7 +1455,6 @@
          (found
           (xar-collect-syms (car stk) (cdr stk) (put seen x t) (cons (str x) acc)))
          (t (xar-collect-syms (car stk) (cdr stk) seen acc)))))))
-
 ;; Find the lowest `base_N` candidate unused by both already-assigned names and every symbol's base
 ;; form.
 (def xar-mangle-fresh ((base str) (k i64) (taken map) (bases xar-StrSet)) -> str
@@ -1623,12 +1462,10 @@
     (if (or (has taken cand) (has bases cand))
       (xar-mangle-fresh base (fx+ k 1) taken bases)
       cand)))
-
 ;; Seed the taken-name table with all `al_*` runtime helper names so user identifiers never shadow
 ;; emitted helpers.
 (def xar-mangle-reserved ((lang str)) -> map
   (xar-list-to-set (xar-helper-names)))
-
 ;; Identifiers the renderer itself emits (quote/cons helpers, prelude names, host-language builtins it calls). A user
 ;; name that sanitizes onto one of them is renamed (`sym` -> `sym_2`), so user code can never capture or forge a helper;
 ;; the builtin that legitimately owns the name (not defined by the program) keeps it.
@@ -1641,14 +1478,12 @@
           "Float32Array" "Float64Array" "Int32Array" "Uint8Array" "Infinity" "NaN" "undefined"
           "vec" "Vec" "Some" "None" "Ok" "Err" "Box" "Val" "Option" "Result" "String" "f64" "i64"
           "AlienTruthy" "is_alien_truthy" "alien_truthy_always")))
-
 ;; Record every final program-wide mangled identifier under `out: <name>` so local fresh-name
 ;; allocation avoids them.
 (def xar-mangle-marks ((ks xar-StrList) (kw map)) -> map
   (if (null ks)
     kw
     (xar-mangle-marks (cdr ks) (put kw (cat "out: " (car ks)) t))))
-
 ;; Names of top-level defs (raw), anywhere in the program including module bodies.
 (def xar-user-defs-loop (stk acc)
   (if (null stk)
@@ -1665,7 +1500,6 @@
         ((and (eq (car f) 'module) (pairp (cdr f)))
          (xar-user-defs-loop (xar-append-fast (cddr f) rest) acc))
         (t (xar-user-defs-loop rest acc))))))
-
 ;; Declared module names and import aliases (lowercase), for the `p/m` qualification rule.
 (def xar-qual-mods-loop (stk acc)
   (if (null stk)
@@ -1683,13 +1517,11 @@
              (xar-qual-mods-loop rest
                (if (and has-al (symbolp alias)) (put a1 (cat "qm: " (string-downcase (str alias))) t) a1)))))
         (t (xar-qual-mods-loop rest acc))))))
-
 ;; Insert a list of keys into a map under a shared string prefix (e.g. `int: ` for internal names).
 (def xar-mangle-marks-pfx ((ks xar-StrList) (pfx str) (kw map)) -> map
   (if (null ks)
     kw
     (xar-mangle-marks-pfx (cdr ks) pfx (put kw (cat pfx (car ks)) t))))
-
 ;; Precompute sanitized target-language base identifiers in one pass, returning both the occupied base set and raw-to-base map for collision avoidance.
 (def xar-mangle-bases-and-map ((names xar-StrList) (lang str) (kw map) (bases xar-StrSet) (bmap xar-StrMap))
   (if (null names)
@@ -1697,7 +1529,6 @@
     (let* ((raw (car names))
            (b (xar-sanitize-ident-base raw lang kw)))
       (xar-mangle-bases-and-map (cdr names) lang kw (put bases b t) (put bmap raw b)))))
-
 ;; Assign injective `mg:` renames across all program symbols while allowing non-redefined builtins to
 ;; keep internal host names.
 (def xar-mangle-assign2 ((names xar-StrList) (lang str) (kw map) (bases xar-StrSet) (bmap xar-StrMap) (taken map) (ov xar-StrMap) (scache xar-StrMap) (udefs xar-StrSet) (inames xar-StrSet))
@@ -1714,14 +1545,12 @@
           (xar-mangle-assign2 (cdr names) lang kw bases bmap (put taken cand raw)
             (put ov (cat "mg: " raw) cand)
             (if cacheable (put scache raw cand) scache) udefs inames))))))
-
 ;; Tag renderer-internal and host-builtin names in the taken map so user defs colliding with them get
 ;; renamed.
 (def xar-mark-internal ((ks xar-StrList) (taken map)) -> map
   (if (null ks)
     taken
     (xar-mark-internal (cdr ks) (put taken (car ks) 'internal))))
-
 ;; Record one `tl:` mark for a slash-bearing top-level name, unless the module its prefix names
 ;; defines that exact member itself, so genuine `module/member` references keep splitting.
 (def xar-top-slash-mark-one (nm stbl kw)
@@ -1733,7 +1562,6 @@
              (not (xar-mod-has-type-p (sub low 0 sl) (sub low (fx+ sl 1) n) stbl)))
       (put kw (cat "tl: " low) t)
       kw)))
-
 ;; Mark a top-level struct's field accessors and updaters (`X-field`, `X-with-field`) so they stay
 ;; whole names when the struct's own name contains a slash.
 (def xar-top-slash-field-marks (base fields stbl kw)
@@ -1743,7 +1571,6 @@
       (xar-top-slash-field-marks base (cdr fields) stbl
         (xar-top-slash-mark-one (cat base "-with-" f) stbl
           (xar-top-slash-mark-one (cat base "-" f) stbl kw))))))
-
 ;; Walk the symbol table and mark every slash-bearing top-level declaration plus its derived
 ;; `make-`/`-p`/field helpers, so `|m/s-x|` reads as an accessor of top-level `|m/s|`, not module `m`.
 (def xar-top-slash-marks-loop (ks stbl kw)
@@ -1759,12 +1586,10 @@
           (xar-top-slash-marks-loop (cdr ks) stbl
             (xar-top-slash-field-marks base (get stbl base) stbl kw3)))
         (xar-top-slash-marks-loop (cdr ks) stbl kw)))))
-
 ;; Seed a keyword table with the program's top-level slash-name marks before any identifier is
 ;; sanitized, so mangling and rendering agree on which names are module-qualified.
 (def xar-top-slash-marks (stbl kw)
   (if (null stbl) kw (xar-top-slash-marks-loop (map-keys stbl) stbl kw)))
-
 ;; Collect the raw `make-<struct>` constructor names the Rust backend synthesizes. They never appear as symbols in
 ;; the source, so without them the mangling table is not injective over the names actually emitted: `(struct a-b ...)`
 ;; beside `(struct a_b ...)`, or `(struct point ...)` beside a user `make_point` def, would collide on one `pub fn`.
@@ -1783,11 +1608,9 @@
                (xar-synth-ctor-names rest seen acc)
                (xar-synth-ctor-names rest (put seen nm t) (cons nm acc))))))
         (t (xar-synth-ctor-names rest seen acc))))))
-
 ;; Build the seen-set of already-collected program symbols so a synthesized constructor name is never mangled twice.
 (def xar-name-set ((names xar-StrList) (acc xar-StrSet)) -> xar-StrSet
   (if (null names) acc (xar-name-set (cdr names) (put acc (car names) t))))
-
 ;; Build the per-target keyword + injective-mangling table (`qm:`, `tl:`, `int:`, `mg:`, `out:`) for
 ;; an entire parsed program.
 (def xar-build-mangle (forms (lang str) stbl) -> map
@@ -1806,28 +1629,23 @@
     (bind (bases bmap) (xar-mangle-bases-and-map names lang kw0 (map) (map))
       (bind (taken ov scache) (xar-mangle-assign2 names lang kw0 bases bmap taken0 (map) (map) udefs inames)
         (put (xar-mangle-marks (map-keys taken) (xar-merge-map kw1 ov)) 'scache scache)))))
-
 ;; Return a map containing all entries of the base map overlaid with entries from an extra map.
 (def (xar-merge-map k v) ((m (map k v)) (extra (map k v))) -> (map k v)
   (xar-merge-keys m extra (map-keys extra)))
-
 ;; Tail-recursively copy a key list from an overlay map into a target map.
 (def (xar-merge-keys k v) ((m (map k v)) (extra (map k v)) (ks (list k))) -> (map k v)
   (if (null ks)
     m
     (xar-merge-keys (put m (car ks) (get extra (car ks))) extra (cdr ks))))
-
 ;; Keyword map for LANG that carries the program's mangling table (falls back to plain).
 (def xar-stbl-kw (stbl (lang str)) -> map
   (let ((k (if (null stbl) nil (get stbl (cat "__kw_" lang)))))
     (if (null k) (xar-kw-map lang) k)))
-
 ;; Type / variant names go through PascalCase, which is not injective either
 ;; (`foo-bar` and `foo_bar` -> FooBar).  Disambiguate with a numeric suffix.
 ;; Check whether a symbol-table key is a recorded PascalCase type or variant entry (`__pascal_*`).
 (def xar-pascal-key-p ((k str)) -> bool
   (and (fx> (len k) 9) (equal (sub k 0 9) "__pascal_")))
-
 ;; Extract the unqualified lowercased type/variant name from a `__pascal_*` symbol-table key,
 ;; preserving slashes inside top-level bare symbols while stripping inline module prefixes.
 (def xar-pascal-ulow ((k str) (stbl map)) -> str
@@ -1838,7 +1656,6 @@
         (if (and (fx> sl 0) (fx< (fx+ sl 1) (len low)) (xar-inline-mod-p (sub low 0 sl) stbl))
           (sub low (fx+ sl 1) (len low))
           low)))))
-
 ;; Collect unique unqualified PascalCase keys and their base rendered names to detect case-folding
 ;; collisions.
 (def xar-pascal-collect ((ks xar-StrList) (stbl map) (bases map) (order xar-StrList))
@@ -1851,7 +1668,6 @@
             (put (put bases (cat "low: " ul) (get stbl k)) (cat "all: " (get stbl k)) t)
             (cons ul order)))
         (xar-pascal-collect (cdr ks) stbl bases order)))))
-
 ;; Pick the first unused numeric suffix (`Name2`, `Name3`, ...) that avoids both assigned and base
 ;; PascalCase names.
 (def xar-pascal-fresh ((b str) (k i64) (taken xar-StrSet) (all map)) -> str
@@ -1859,7 +1675,6 @@
     (if (or (has taken cand) (has all (cat "all: " cand)))
       (xar-pascal-fresh b (fx+ k 1) taken all)
       cand)))
-
 ;; Assign disambiguated PascalCase names for any distinct Alien types/variants that collapse to the
 ;; same PascalCase spelling.
 (def xar-pascal-assign ((lows xar-StrList) (bases map) (taken xar-StrSet) (final xar-StrMap)) -> xar-StrMap
@@ -1871,7 +1686,6 @@
         (let ((cand (xar-pascal-fresh b 2 taken bases)))
           (xar-pascal-assign (cdr lows) bases (put taken cand t) (put final low cand)))
         (xar-pascal-assign (cdr lows) bases (put taken b t) final)))))
-
 ;; Rewrite colliding `__pascal_*` entries in the symbol table with their disambiguated names.
 (def xar-pascal-apply ((ks xar-StrList) (stbl map) (final xar-StrMap)) -> map
   (if (null ks)
@@ -1879,7 +1693,6 @@
     (let* ((k (car ks))
            (hit (if (and (stringp k) (xar-pascal-key-p k)) (get final (xar-pascal-ulow k stbl)) nil)))
       (xar-pascal-apply (cdr ks) (if (null hit) stbl (put stbl k hit)) final))))
-
 ;; Make PascalCase type and variant rendering injective across the whole file so distinct types never
 ;; share a class/enum name.
 (def xar-fix-pascal-collisions (stbl)
@@ -1887,7 +1700,6 @@
     (bind (bases lows) (xar-pascal-collect ks stbl (map) nil)
       (let ((final (xar-pascal-assign lows bases (map) (map))))
         (xar-pascal-apply ks stbl final)))))
-
 ;; Strip a leading `!` uniqueness sigil from a type-name string, returning `(values had-bang
 ;; base-name)`.
 (def xar-strip-bang (s)
@@ -1896,12 +1708,10 @@
     ;; Wave-T18: a read-only borrow `&vec` / `&strbuf` ... renders as its base type in every view.
     ((xar-t18c-bor-head-p s) (values nil (sub s 1 (len s))))
     (t (values nil s))))
-
 ;; True for any `&`-prefixed borrow head (`&vec`, `&strbuf`, `&Buf`, ...), excluding `&rest` and `&open`.
 (def xar-t18c-bor-head-p (s) -> bool
   (and (stringp s) (fx> (len s) 1) (fx= (at s 0) 38)
        (not (equal s "&rest")) (not (equal s "&open"))))
-
 ;; Scan `s[i..last)` tracking double-quoted strings and `(open, close)` nesting depth to verify `s[0]` matches `s[last]`.
 (def xar-balanced-wrap-loop (s (i i64) (last i64) (depth i64) (open i64) (close i64) in-str esc) -> bool
   (if (fx>= i last)
@@ -1922,7 +1732,6 @@
              nil
              (xar-balanced-wrap-loop s (fx+ i 1) last nd open close nil nil))))
         (t (xar-balanced-wrap-loop s (fx+ i 1) last depth open close nil nil))))))
-
 ;; True only when `s` is wrapped in one balanced `(open, close)` delimiter pair spanning `s[0]` to `s[n-1]`.
 (def xar-balanced-wrap-p (s (open i64) (close i64)) -> bool
   (let ((n (len s)))
@@ -1930,9 +1739,7 @@
          (fx= (at s 0) open)
          (fx= (at s (fx- n 1)) close)
          (xar-balanced-wrap-loop s 1 (fx- n 1) 1 open close nil nil))))
-
 ;; Deep-Nesting O(N) / O(1)-Stack Rendering Helpers (Quotes, Vecs, Cons, And/Or)
-
 ;; Split a quoted list into leading elements, improper-tail flag, and tail datum (stopping before `__xa_vec_lit`).
 (def- xar-quote-split-list (xs acc)
   (cond
@@ -1940,11 +1747,9 @@
     ((and (pairp xs) (not (and (symbolp (car xs)) (eq (car xs) '__xa_vec_lit))))
      (xar-quote-split-list (cdr xs) (cons (car xs) acc)))
     (t (values (reverse acc) t xs))))
-
 ;; Push `n` copies of `item` onto `ops` in O(n) tail-recursively.
 (def- xar-push-repeat ((n i64) item ops)
   (if (fx<= n 0) ops (xar-push-repeat (fx- n 1) item (cons item ops))))
-
 ;; Push comma-separated `('val . e)` stream ops onto `tail-ops` from reversed elements `relems`.
 (def- xar-quote-push-seq (relems (sep str) tail-ops (first bool))
   (if (null relems)
@@ -1952,14 +1757,12 @@
     (let* ((op1 (cons 'val (car relems)))
            (ops1 (if first (cons op1 tail-ops) (cons op1 (cons (cons 'lit sep) tail-ops)))))
       (xar-quote-push-seq (cdr relems) sep ops1 nil))))
-
 ;; Push nested `dot-open e dot-sep ... tail dot-close...` stream ops onto `tail-ops` from reversed elements `relems`.
 (def- xar-quote-push-cons-ops (relems (dopen str) (dsep str) tail-ops)
   (if (null relems)
     tail-ops
     (xar-quote-push-cons-ops (cdr relems) dopen dsep
       (cons (cons 'lit dopen) (cons (cons 'val (car relems)) (cons (cons 'lit dsep) tail-ops))))))
-
 ;; Flat O(N) explicit-stack quote fragment streamer used beyond nesting depth 16 to avoid O(D^3) indentation blowup.
 ;; cfg = #(open close vopen vclose empty-list dot-mode dot-open dot-sep dot-close)
 (def- xar-quote-stream-loop (ops atom-fn cfg (rev-frags xar-StrList)) -> str
@@ -2005,14 +1808,12 @@
                        (ops2 (cons (cons 'val tail) ops1))
                        (ops3 (xar-quote-push-cons-ops (reverse elems) (at cfg 6) (at cfg 7) ops2)))
                   (xar-quote-stream-loop ops3 atom-fn cfg rev-frags)))))))))))
-
 ;; Fold reversed leading elements of a dotted quoted list onto `tail-s` according to `cfg`.
 (def- xar-quote-fold-dot (cfg (is-vec bool) (racc xar-StrList) (tail-s str)) -> str
   (if (eq (at cfg 5) 'erl-bar)
     (let ((inner (cat (at cfg 6) (string-join (reverse racc) ", ") (at cfg 7) tail-s (at cfg 8))))
       (if is-vec (cat "{al_vec, " inner "}") inner))
     (xar-wrap-cons-chain (at cfg 6) (at cfg 7) (at cfg 8) (reverse racc) tail-s)))
-
 ;; Explicit-stack iterative quote renderer: preserves exact `fmt-list-fn` formatting for depth < 16 and switches to O(N) streaming at depth >= 16.
 (def- xar-render-quote-loop ((mode sym) cur stk (depth i64) atom-fn fmt-list-fn cfg) -> str
   (cond
@@ -2060,11 +1861,9 @@
                 (cons (vec 'qtail is-vec nacc) rest) depth atom-fn fmt-list-fn cfg))
              (t
               (xar-render-quote-loop 'ret (funcall fmt-list-fn (reverse nacc) is-vec) rest (fx- depth 1) atom-fn fmt-list-fn cfg)))))))))
-
 ;; Entry point for O(N) stack-safe quoted-datum rendering across all target languages.
 (def xar-render-quote-iter (q atom-fn fmt-list-fn cfg) -> str
   (xar-render-quote-loop 'enter q nil 0 atom-fn fmt-list-fn cfg))
-
 ;; Peel nested 1-element `#(...)` / `(__xa_vec_lit x)` wrappers iteratively in O(1) stack.
 (def xar-peel-singleton-vec (expr (count i64))
   (cond
@@ -2074,13 +1873,11 @@
           (pairp (cdr expr)) (null (cddr expr)))
      (xar-peel-singleton-vec (cadr expr) (fx+ count 1)))
     (t (values count expr))))
-
 ;; Wrap `inner` with `count` nested copies of `open` and `close` in one O(N) `bytes-concat`.
 (def xar-repeat-wrap ((open str) (close str) (count i64) (inner str)) -> str
   (let* ((sfxs (xar-push-repeat count close nil))
          (parts (xar-push-repeat count open (cons inner sfxs))))
     (bytes-concat parts)))
-
 ;; Peel a right-nested unshadowed `(cons h1 (cons h2 ... tail))` chain iteratively in O(1) stack.
 (def xar-peel-cons-chain (expr env heads-rev (count i64))
   (if (and (pairp expr) (symbolp (car expr)) (equal (str (car expr)) "cons")
@@ -2088,7 +1885,6 @@
            (fx= (xar-proper-list-len (cdr expr)) 2))
     (xar-peel-cons-chain (car (cddr expr)) env (cons (cadr expr) heads-rev) (fx+ count 1))
     (values count (reverse heads-rev) expr)))
-
 ;; Assemble `open h1 sep open h2 sep ... tail-s close...` in O(N) with a single `bytes-concat`.
 (def- xar-wrap-cons-loop ((open str) (sep str) (close str) (hs xar-StrList) (rev-pfxs xar-StrList) (sfxs xar-StrList) (tail-s str)) -> str
   (if (null hs)
@@ -2096,11 +1892,9 @@
     (xar-wrap-cons-loop open sep close (cdr hs)
       (cons sep (cons (car hs) (cons open rev-pfxs)))
       (cons close sfxs) tail-s)))
-
 ;; Render a peeled right-nested `cons` chain as one O(N) `bytes-concat`.
 (def xar-wrap-cons-chain ((open str) (sep str) (close str) (heads xar-StrList) (tail-s str)) -> str
   (xar-wrap-cons-loop open sep close heads nil nil tail-s))
-
 ;; Check whether an unshadowed `and`/`or` expression nests the same head `limit` or more levels deep.
 (def- xar-andor-deep-loop ((hn str) xs (limit i64)) -> bool
   (cond
@@ -2115,7 +1909,6 @@
          ((and (pairp first-e) (symbolp (car first-e)) (equal (str (car first-e)) hn) (pairp (cdr first-e)))
           (xar-andor-deep-loop hn (cdr first-e) (fx- limit 1)))
          (t nil))))))
-
 ;; Iteratively flatten associative nested `(hn ...)` operands via an explicit worklist in O(N) time and O(1) stack.
 (def- xar-flatten-andor-wl ((hn str) wl acc)
   (if (null wl)
@@ -2126,7 +1919,6 @@
                (pairp (cdr cur)) (xar-proper-list-p (cdr cur)))
         (xar-flatten-andor-wl hn (xar-append-fast (cdr cur) rem) acc)
         (xar-flatten-andor-wl hn rem (cons cur acc))))))
-
 ;; Flatten deeply nested unshadowed `(and ...)` / `(or ...)` trees (depth >= 8) to prevent O(D^3) indentation DoS.
 (def xar-flatten-andor-args ((hn str) args env)
   (if (and (null (get (xar-env-rmap env) hn)) (xar-andor-deep-loop hn args 8))

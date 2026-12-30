@@ -7,11 +7,9 @@
         (cat pad s2 "\n")
         (cat pad "_ = " s2 "\n"))
       (cat pad "return " s2 "\n"))))
-
 ;; Emit a fallback return statement for empty return-mode blocks, or empty text in void mode.
 (def xar-go-emit-pass (mode lvl multi-ret)
   (xar-go-emit-nil-fallback mode lvl multi-ret))
-
 ;; Format a single Go local binding as `_ =`, typed `var`, or short `:=` declaration with optional `// !unique` marker.
 (def xar-go-emit-let-line (nm rstr ty-s is-u pad)
   (let ((r2 (xar-indent-cont rstr pad))
@@ -20,7 +18,6 @@
       ((equal nm "_") (cat pad "_ = " r2 ucmt "\n"))
       ((not (null ty-s)) (cat pad "var " nm " " ty-s " = " r2 ucmt "\n"))
       (t (cat pad nm " := " r2 ucmt "\n")))))
-
 ;; Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Go names for the LHS bindings.
 (def xar-go-let-prep-loop (bnds outer-env env stbl acc)
   (if (null bnds)
@@ -40,7 +37,6 @@
                  (is-u (and has-ty (xar-ty-is-unique-p ty))))
             (xar-go-let-prep-loop (cdr bnds) outer-env env2 stbl2
               (cons (vec nm rstr ty-s is-u) acc))))))))
-
 ;; Emit prepared `let`/`par-let` variable declarations at the requested Go indentation level.
 (def xar-go-emit-let-bnds (pbnds lvl acc)
   (if (null pbnds)
@@ -48,7 +44,6 @@
     (let* ((b (car pbnds))
            (line (xar-go-emit-let-line (at b 0) (at b 1) (at b 2) (at b 3) (xar-go-indent lvl))))
       (xar-go-emit-let-bnds (cdr pbnds) lvl (cons line acc)))))
-
 ;; Emit sequential `let*` bindings in Go, extending the lexical scope after each binding so later RHS forms see earlier names.
 (def xar-go-letstar-emit-loop (bnds lvl env stbl acc)
   (if (null bnds)
@@ -67,14 +62,12 @@
                             stbl))
                    (line (xar-go-emit-let-line nm rstr ty-s is-u (xar-go-indent lvl))))
               (xar-go-letstar-emit-loop (cdr bnds) lvl env2 stbl2 (cons line acc)))))))))
-
 ;; Check whether raw symbol `sym` appears anywhere inside AST `x` so unused Go `bind` variables can emit `_`.
 (def- xar-go-sym-in-body-p (sym x) -> bool
   (cond
     ((symbolp x) (eq x sym))
     ((pairp x) (or (xar-go-sym-in-body-p sym (car x)) (xar-go-sym-in-body-p sym (cdr x))))
     (t nil)))
-
 ;; Allocate Go target variable names for `mv-let`/`bind` and track whether at least one non-blank variable requires `:=`.
 (def xar-go-mvlet-bind-loop (vars body env acc has-nonwild)
   (if (null vars)
@@ -85,7 +78,6 @@
         (bind (nm env2) (xar-go-env-alloc-wild use-sym env)
           (xar-go-mvlet-bind-loop (cdr vars) body env2 (cons nm acc)
             (or has-nonwild (not (equal nm "_")))))))))
-
 ;; Emit a Go multi-value destructuring assignment for `mv-let`/`bind`, unpacking direct `(values ...)` producers cleanly.
 (def xar-go-emit-mvlet (vars prod body lvl env stbl)
   (let ((pad (xar-go-indent lvl)))
@@ -98,23 +90,19 @@
                       (string-join (xar-go-render-expr-list (cdr prod) env stbl nil) ", ")
                       (xar-go-render-expr prod env stbl))))
           (values env2 (cat pad (string-join nms ", ") op rhs "\n")))))))
-
 ;; Emit a Go or C++20 indentation string for level `lvl`.
 (def- xar-gc-indent ((lvl i64) (cpp bool)) -> str
   (xar-cge-m-alt cpp xar-cpp-indent xar-go-indent lvl))
-
 ;; Emit a Go or C++20 nil/empty-block fallback statement.
 (def- xar-gc-nil-fallback (mode (lvl i64) env stbl multi-ret (cpp bool)) -> str
   (if cpp
     (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret)
     (xar-go-emit-nil-fallback mode lvl multi-ret)))
-
 ;; Emit a Go or C++20 empty-statement pass fallback.
 (def- xar-gc-pass (mode (lvl i64) env stbl multi-ret (cpp bool)) -> str
   (if cpp
     (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret)
     (xar-go-emit-pass mode lvl multi-ret)))
-
 ;; Render a Go or C++20 boolean condition string (stripping outer parens for C++ `if (...)`).
 (def- xar-gc-cond (tst env stbl (pad str) (cpp bool)) -> str
   (xar-indent-cont
@@ -122,7 +110,6 @@
       (xar-cpp-strip-outer-parens (xar-cpp-render-cond tst env stbl))
       (xar-go-render-cond tst env stbl))
     pad))
-
 ;; Render arbitrarily deep nested Go/C++20 `if`/`cond` statements in O(1) stack and O(N) time.
 (def xar-gc-ifcond-loop (work mode stbl multi-ret (cpp bool) acc) -> str
   (if (null work)
@@ -234,13 +221,11 @@
                         (xar-gc-ifcond-loop (cons bfr (cons (vec 'cond-chain crem lvl nil env)
                                                             rem))
                           mode stbl multi-ret cpp (cons hdr acc)))))))))))))))
-
 ;; Render a list of `(case ...)` datum keys as comma-separated Go `case` literal expressions.
 (def xar-go-switch-keys-list (ks acc)
   (if (not (pairp ks))
     (string-join (reverse acc) ", ")
     (xar-go-switch-keys-list (cdr ks) (cons (xar-go-render-quote (car ks)) acc))))
-
 ;; Emit Go `switch` `case`/`default` arms, dropping unreachable clauses after the first `t`/`else` default and filling missing returns.
 (def xar-go-render-switch-clauses (clauses mode lvl env stbl has-def multi-ret acc)
   (if (not (pairp clauses))
@@ -272,7 +257,6 @@
                ;; Alien stops at the first t/else clause; drop unreachable clauses after default:.
                (xar-go-render-switch-clauses (if is-else nil rem) mode lvl env stbl (or has-def is-else) multi-ret
                  (cons bstr (cons lbl acc)))))))))))
-
 ;; Render `(case ...)` as a Go `switch`, binding the key to a local variable first so composite literals cannot collide with `{`.
 (def xar-go-render-case-stmt (key clauses mode lvl env stbl multi-ret)
   (let* ((pad (xar-go-indent lvl))
@@ -283,7 +267,6 @@
         pad "switch " kv " {\n"
         (xar-go-render-switch-clauses clauses mode lvl env2 stbl nil multi-ret nil)
         pad "}\n"))))
-
 ;; Render `(match ...)` in Go by binding the scrutinee once (widening direct ADT constructor
 ;; literals to `any` so Go type assertions stay valid), propagating any known local struct type,
 ;; and emitting the clause `if`/`else if` chain.
@@ -305,7 +288,6 @@
                        (is-adt-lit (cat pad "var " mv " any = " sstr "\n"))
                        (t (cat pad mv " := " sstr "\n")))))
         (cat bind-s mstr)))))
-
 ;; Render `(recv-match ...)` in Go or C++20 using `alRecv`/`al_recv` and timeout variants.
 (def xar-gc-render-recv-match-stmt (clauses mode (lvl i64) env stbl multi-ret (cpp bool))
   -> str
@@ -362,7 +344,6 @@
                 mstr
                 pad
                 "}\n"))))))))
-
 ;; Render Go/C++20 statement tail forms (`error`, `setq`, `while`, `catch-return`,
 ;; `return-val`, `values`, default expr).
 (def- xar-gc-render-stmt-tail ((hn str) args cur mode (lvl i64) env stbl multi-ret (cpp bool)
@@ -460,7 +441,6 @@
               (line (xar-cge-m-alt cpp xar-cpp-emit-ret-str xar-go-emit-ret-str estr mode lvl
                       multi-ret)))
          (bytes-concat (reverse (cons line acc))))))))
-
 ;; Render a sequence of Alien body forms into Go (`cpp = nil`) or C++20 (`cpp = t`) statements.
 (def xar-gc-render-stmts (stmts mode (lvl i64) env stbl multi-ret (cpp bool) acc) -> str
   (if (not (pairp stmts))
@@ -563,11 +543,9 @@
                                              stbl multi-ret cpp) acc))))
              (t (xar-gc-render-stmt-tail hn args cur mode lvl env stbl multi-ret cpp acc)))))
         (t (xar-gc-render-stmt-tail "" nil cur mode lvl env stbl multi-ret cpp acc))))))
-
 ;; Render a sequence of Alien body forms into Go statements in either `ret` or `void` mode.
 (def xar-go-render-stmts (stmts mode lvl env stbl multi-ret acc)
   (xar-gc-render-stmts stmts mode lvl env stbl multi-ret nil acc))
-
 (xar-cge-m-twin
   ;; Bind function or lambda parameters into Go/C++20 scope, collecting parameter types, `&rest`/dotted
   ;; variadic flags, refinements, and `!unique` notes.
@@ -602,7 +580,6 @@
              (reverse acc-p) (reverse acc-u) env2)))
         (t
          (values (reverse acc-n) (reverse acc-t) nil (reverse acc-p) (reverse acc-u) env))))))
-
 (xar-cge-m-twin
   ;; Bind a parameter list in a fresh local used-set and merge those few param names into `top-used`
   ;; (O(|params|) instead of O(|globals|), honoring `&rest` only when `is-macro` is true).
@@ -614,7 +591,6 @@
         (let ((env1 (xar-env-with-used env1-raw
                       (xar-merge-used-loop (map-keys (xar-env-used env1-raw)) top-used))))
           (values pnames ptypes has-rest preqs uniq-ps env1))))))
-
 ;; Record rendered Go parameter types in the function-local symbol table so `match` can recognize
 ;; concrete 1-variant struct scrutinees.
 (def xar-go-record-param-types (pnames ptypes stbl)
@@ -626,7 +602,6 @@
         (if (and (stringp ty) (not (equal ty "any")))
           (put stbl (cat "__go_ltype_" nm) ty)
           stbl)))))
-
 ;; Format bound parameter names and Go types into a parameter list, emitting `...T` for variadic `&rest` parameters.
 (def xar-go-fmt-params (pnames ptypes has-rest acc)
   (if (null pnames)
@@ -638,7 +613,6 @@
                     (cat nm " ..." ty)
                     (cat nm " " ty))))
       (xar-go-fmt-params (cdr pnames) (cdr ptypes) has-rest (cons entry acc)))))
-
 (xar-cge-m-twin
   ;; Emit Go `alAssert` / C++20 `al_assert` statements for `requires` preconditions or `ensures` postconditions.
   (def xar-L-render-contract-asserts (exprs kind env stbl acc)
@@ -647,7 +621,6 @@
       (let* ((es (xar-L-render-cond (car exprs) env stbl))
              (line (cat (xar-L-pick "\talAssert(" "  al_assert(") es ", \"" kind (xar-L-pick "\")\n" "\");\n"))))
         (xar-L-render-contract-asserts (cdr exprs) kind env stbl (cons line acc)))))
-
   ;; Emit Go/C++20 `// kind: expr` comments for `decreases` measures or multi-return `ensures` contracts.
   (def xar-L-render-contract-comments (exprs kind env stbl acc)
     (if (null exprs)
@@ -655,7 +628,6 @@
       (let* ((es ((xar-L-pick xar-sanitize-comment xar-L-sanitize-comment) (xar-L-render-expr (car exprs) env stbl) nil))
              (line (cat (xar-L-pick "\t// " "  // ") kind ": " es "\n")))
         (xar-L-render-contract-comments (cdr exprs) kind env stbl (cons line acc))))))
-
 ;; Render a top-level or module `def`/`defun`/`def-`/`defmacro` as a Go `func` (with optional generic type params) or `var` constant.
 (def xar-go-render-defun-env (form kind-tag env0 stbl)
   (bind (_fn-sym fn-raw tparams0) (xar-split-fn-hdr (cadr form))
@@ -747,13 +719,11 @@
                       (cat kind-cmt req-note cap-cmt uniq-cmt bor-cmt
                         "func " fn-name tdecl "(" pstr ")" ret-sp " {\n"
                         dec-s req-s bstr "}\n\n"))))))))))))))
-
 ;; Format Go generic type parameter declarations as `[T any, U any]` when non-empty.
 (def xar-go-fmt-tparams-decl (tvars acc)
   (if (null tvars)
     (if (null acc) "" (cat "[" (string-join (reverse acc) ", ") "]"))
     (xar-go-fmt-tparams-decl (cdr tvars) (cons (cat (car tvars) " any") acc))))
-
 ;; Exported Go name of a trait resolved in `env`, prefixing non-sole inline modules (`M__Ord`)
 ;; and honoring the declaration's own casing.
 (def xar-go-trait-name-in ((traw str) env stbl kw) -> str
@@ -764,7 +734,6 @@
     (if (and (not (null tmod)) (not (xar-go-sole-mod-p tmod stbl)))
       (xar-go-fix-head (cat (xar-go-mod-pascal-pfx tmod kw) "__" pbase) kw)
       pbase)))
-
 ;; Format the `name Type` parameters of a Go trait method or generated forwarder.
 (def xar-go-sig-params (params env stbl kw tpset (acc xar-StrList)) -> str
   (if (not (pairp params))
@@ -774,14 +743,12 @@
         (cons (cat (xar-go-sanitize-ident (str psym) kw) " "
                 (if has-ty (xar-go-render-type-tp ty kw env stbl tpset) "any"))
           acc)))))
-
 ;; Argument list of a generated Go forwarder, the parameter names in declaration order.
 (def xar-go-sig-args (params kw (acc xar-StrList)) -> str
   (if (not (pairp params))
     (string-join (reverse acc) ", ")
     (bind (psym _ht _ty) (xar-split-typed-item (car params))
       (xar-go-sig-args (cdr params) kw (cons (xar-go-sanitize-ident (str psym) kw) acc)))))
-
 ;; Emit the method set of a Go trait interface.
 (def xar-go-trait-methods (ms env stbl kw tpset (acc xar-StrList)) -> str
   (if (null ms)
@@ -792,7 +759,6 @@
                 "(" (xar-go-sig-params params env stbl kw tpset nil) ") "
                 (if has-ret (xar-go-render-ret-type-tp ret kw env stbl tpset) "any") "\n")
           acc)))))
-
 ;; Render a Wave-T9C trait as a Go constraint interface embedding its supertraits, plus the defaults
 ;; struct its impls embed.
 (def xar-go-render-trait-env (f env stbl)
@@ -814,16 +780,13 @@
         (xar-t18b-trait-eff-comment f "// ")
         "type " tname (if (equal tv "") "" (cat "[" tv " any]")) " interface {\n" (bytes-concat sups) body "}\n\n"
         (xar-go-trait-defaults f tname tv env stbl-tp kw tpset)))))))
-
 ;; Go spelling of the reference a trait's defaults struct makes to one default's shared function,
 ;; resolved through the scope like any call so a module-homed function gets its flattened name.
 (def xar-go-default-ref (tf (mlow str) env stbl kw) -> str
   (xar-go-render-expr (xar-trait-default-ref tf mlow) env stbl))
-
 ;; Collision-free Go name of the struct carrying a trait's default methods (`OrdDefaults`).
 (def xar-go-defaults-name ((tname str) stbl) -> str
   (xar-t11-fresh (cat tname "Defaults") stbl))
-
 ;; Emit a trait's Go default-method helper: an empty generic struct whose methods forward to the
 ;; shared default functions, which every impl struct embeds so an omitted method is promoted from it.
 (def xar-go-trait-defaults (f (tname str) (tv str) env stbl kw tpset) -> str
@@ -845,7 +808,6 @@
                       (if has-ret (xar-go-render-ret-type-tp ret kw env stbl tpset) "any") " {\n"
                       "\treturn " (xar-go-default-ref f (string-downcase (str (cadr d))) env stbl kw)
                       "(" (xar-go-sig-args params kw nil) ")\n}\n\n")))))))))))
-
 ;; Resolve a per-impl or forwarder function name in Go for module `mod`, applying the flattened
 ;; inline-module prefix when `mod` is non-nil and not the sole package module.
 (def xar-go-mod-fn-name-for ((raw str) mod stbl kw) -> str
@@ -853,11 +815,9 @@
     (if (and (not (null mod)) (not (xar-go-sole-mod-p mod stbl)))
       (xar-go-fix-head (cat (xar-go-mod-flat-pfx mod kw) "__" base) kw)
       base)))
-
 ;; Resolve a per-impl function name in Go using the active scope's enclosing module.
 (def xar-go-mod-fn-name ((raw str) env stbl kw) -> str
   (xar-go-mod-fn-name-for raw (xar-env-curmod env) stbl kw))
-
 ;; Emit the Go dictionary methods of one impl, each forwarding to the per-impl function that carries
 ;; the rendered body (instantiated explicitly with a parameterized impl's type parameters).
 (def xar-go-impl-methods (ds (recv str) (base str) env stbl kw (acc xar-StrList)) -> str
@@ -874,7 +834,6 @@
                   (if has-ret (xar-go-render-ret-type ret kw env stbl) "any") " {\n"
                   "\treturn " fn "(" (xar-go-sig-args params kw nil) ")\n}\n\n")
             acc))))))
-
 ;; Format the `x any, y any` parameter list a Go forwarder declares: one forwarder spans every impl
 ;; of the method, so its parameters stay dynamically typed and each clause asserts its own types.
 (def xar-go-any-params (params kw (acc xar-StrList)) -> str
@@ -883,7 +842,6 @@
     (bind (psym _ht _ty) (xar-split-typed-item (car params))
       (xar-go-any-params (cdr params) kw
         (cons (cat (xar-go-sanitize-ident (str psym) kw) " any") acc)))))
-
 ;; Format one impl clause's arguments using the forwarder's own parameter names `fnames`, asserting
 ;; each argument to the type that impl declares so impls with different parameter names stay valid.
 (def xar-go-assert-args ((fnames xar-StrList) params env stbl kw (acc xar-StrList)) -> str
@@ -893,7 +851,6 @@
       (let ((nm (car fnames)))
         (xar-go-assert-args (cdr fnames) (cdr params) env stbl kw
           (cons (if has-ty (cat nm ".(" (xar-go-render-type ty kw env stbl) ")") nm) acc))))))
-
 ;; Emit one type-asserted `if` clause per impl record in a Go multi-impl forwarder, resolving each
 ;; impl's helper function and target type in that impl's own module scope, adding a `len(...)` check
 ;; for a length-indexed vector impl, instantiating a parameterized impl's function at `any` explicitly
@@ -926,7 +883,6 @@
                         (t (cat "\tif _, ok := " vn ".(" gty "); ok" lchk " {\n"
                              "\t\treturn " call "\n\t}\n")))
                   acc)))))))))
-
 ;; Symbol table spelling a parameterized impl's type parameters as `any`, the element type a Go
 ;; forwarder asserts (`x.([]any)`) since a type switch cannot name a generic instantiation.
 (def xar-go-any-tparams-stbl (impl stbl)
@@ -934,7 +890,6 @@
     (if (null cs)
       stbl
       (xar-stbl-with-tpset stbl (xar-go-impl-tpset cs (xar-map-list cs (lambda (_c) "any")) (map))))))
-
 ;; Check whether every impl record in `recs` renders the same Go return type for `mlow`; return that
 ;; common type, or `"any"` when impls disagree (such as a method returning the trait's type parameter `a`).
 (def xar-go-common-ret-type (recs (mlow str) (cur str) env stbl kw) -> str
@@ -952,7 +907,6 @@
             ((equal (xar-strip-blk-cmts cur) (xar-strip-blk-cmts rty))
              (xar-go-common-ret-type (cdr recs) mlow cur env stbl kw))
             (t "any")))))))
-
 ;; Emit the Go monomorphic forwarders of a trait: one package-level function per method (prefixed with
 ;; the trait's declaring module when non-sole), forwarding to the single impl or asserting types across several.
 (def xar-go-trait-forwarders (mlows (tkey str) tf recs env stbl kw (acc xar-StrList)) -> str
@@ -989,7 +943,6 @@
                         (xar-go-forwarder-clauses ordered tkey mlow names vn env stbl kw nil)
                         "}\n\n")
                   acc)))))))))
-
 ;; Flatten an impl target type into a Go label resolved in `env`/`stbl`, qualifying non-sole module
 ;; types (`m-pt` -> `MPt`, `n-pt` -> `NPt`) so Go impl dict types never collide across modules.
 (def xar-go-impl-ty-label (ty env stbl) -> str
@@ -1006,7 +959,6 @@
     ((null ty) "nil")
     ((pairp ty) (string-join (xar-map-list ty (lambda (x) (xar-go-impl-ty-label x env stbl))) "-"))
     (t (string-downcase (str ty)))))
-
 ;; Render a Wave-T9C impl in Go: the per-impl functions, a dictionary type (generic for a parameterized
 ;; impl, embedding supertrait impls and inherited defaults) carrying the trait methods and prefixed by
 ;; the trait's and target type's modules when non-sole, a compile-time conformance check (concrete
@@ -1052,13 +1004,11 @@
             (if (null embeds) " struct{}\n\n" (cat " struct {\n" (bytes-concat (xar-map-list embeds (lambda (e) (cat "\t" e "\n")))) "}\n\n"))
             (xar-go-impl-methods ds recv base env stbl-ip kw nil)))
         conf dyn-extra fwd)))))
-
 ;; Map each lowercased parameterized-impl type parameter to its Go name.
 (def- xar-go-impl-tpset (cs tvars m)
   (if (or (null cs) (null tvars))
     m
     (xar-go-impl-tpset (cdr cs) (cdr tvars) (put m (string-downcase (str (car (car cs)))) (car tvars)))))
-
 ;; Fields a Go impl struct embeds: the same type's impl structs of every supertrait (so the struct
 ;; satisfies the embedded interfaces) and the trait's defaults struct when the impl inherits a default.
 (def xar-go-impl-embeds (f tf ty (tystr str) gen tpset env stbl kw)
@@ -1079,7 +1029,6 @@
                  (bind (traw _tv) (xar-trait-hdr tf)
                    (list (cat (xar-go-defaults-name (xar-go-trait-name-in traw env stbl kw) stbl) (if gen (cat "[" tystr "]") "")))))))
     (xar-append-fast sup-fields dflt)))
-
 ;; For each supertrait, the impl record of it for the same type (matched by type label) resolved in
 ;; `env`, when one exists, so a module-scoped supertrait's impl is found under its canonical key.
 (def- xar-go-super-impl-recs (raws (lab str) env stbl acc)
@@ -1088,7 +1037,6 @@
     (let ((hit (car (xar-filter (xar-trait-impl-recs (xar-resolve-trait-key-env (car raws) env stbl) stbl)
                       (lambda (r) (bind (_t ity) (xar-impl-hdr (xar-impl-rec-form r)) (equal (xar-ty-expr-label ity) lab)))))))
       (xar-go-super-impl-recs (cdr raws) lab env stbl (if (null hit) acc (cons hit acc))))))
-
 ;; Collision-free Go name of an impl's dictionary struct resolved in `env` (`OrdI64`, `M__OrdPt`),
 ;; qualifying a non-sole module's trait and target type so dict types never collide across modules.
 (def xar-go-impl-recv-in (impl env stbl kw) -> str
@@ -1097,18 +1045,15 @@
       (xar-go-fix-head (cat (xar-go-trait-name-in traw env stbl kw)
                          (xar-go-pascal-ident (xar-go-impl-ty-label ty env stbl) kw)) kw)
       stbl)))
-
 ;; Render the per-impl member functions of an impl with the ordinary Go function renderer.
 (def xar-go-render-impl-bodies (ds env stbl (acc xar-StrList)) -> str
   (if (null ds)
     (bytes-concat (reverse acc))
     (xar-go-render-impl-bodies (cdr ds) env stbl
       (cons (xar-go-render-defun-env (car ds) "pub" env stbl) acc))))
-
 ;; Format Go generic type argument applications as `[T, U]` when non-empty.
 (def xar-go-fmt-tparams-use (tvars)
   (if (null tvars) "" (cat "[" (string-join tvars ", ") "]")))
-
 ;; Prepare deduplicated exported Go field names, constructor param names, and field types, adding `*` on direct self-recursive fields.
 (def xar-go-prep-struct-fields (fields env stbl kw slow tpset acc-fn acc-pn acc-t seen-f)
   (if (not (pairp fields))
@@ -1124,14 +1069,12 @@
              (fty (if is-self (cat "*" fty0) fty0)))
         (xar-go-prep-struct-fields (cdr fields) env stbl kw slow tpset
           (cons fnm acc-fn) (cons pnm acc-pn) (cons fty acc-t) (put seen-f fnm t))))))
-
 ;; Format Go struct field declarations as tab-indented `Field Type` lines.
 (def xar-go-struct-field-lines (fnames ftypes acc)
   (if (null fnames)
     (bytes-concat (reverse acc))
     (xar-go-struct-field-lines (cdr fnames) (cdr ftypes)
       (cons (cat "\t" (car fnames) " " (car ftypes) "\n") acc))))
-
 (xar-cge-m-twin
   ;; Format constructor parameter declarations as comma-separated Go `name Type` / C++20 `Type name` pairs.
   (def xar-L-ctor-params (pnames ftypes acc)
@@ -1139,7 +1082,6 @@
       (string-join (reverse acc) ", ")
       (xar-L-ctor-params (cdr pnames) (cdr ftypes)
         (cons (xar-L-pick (cat (car pnames) " " (car ftypes)) (cat (car ftypes) " " (car pnames))) acc)))))
-
 ;; Render `(struct ...)` / `(defstruct ...)` as a Go `type ... struct` declaration plus a `make*` constructor unless user-defined.
 (def xar-go-render-defstruct-env (form env stbl)
   (bind (_ssym sname-raw tparams) (xar-split-type-hdr (cadr form))
@@ -1171,7 +1113,6 @@
                              "\treturn " cname tuse "{" (xar-fmt-rust-closure-params fnames pnames nil) "}\n"
                              "}\n\n"))))
               (cat tdef ctor))))))))
-
 ;; Render each `(data ...)` ADT variant as a Go struct type, omitting the marker method for 1-variant
 ;; same-name ADTs and disambiguating any colliding variant struct name in multi-variant ADTs.
 (def xar-go-render-data-variants (variants env tname tvars tpset stbl kw omit-iface acc)
@@ -1194,7 +1135,6 @@
                          (xar-go-struct-field-lines fnames ftypes nil)
                          "}\n\n" mdef))))
           (xar-go-render-data-variants (cdr variants) env tname tvars tpset stbl kw omit-iface (cons vdef acc)))))))
-
 ;; Render an algebraic `(data ...)` type as a Go sealed marker interface followed by concrete variant
 ;; struct types, or directly as a concrete struct when a single variant shares the ADT's exact name.
 (def xar-go-render-data-env (form env stbl)
@@ -1212,7 +1152,6 @@
                (iface (if single-same "" (cat "type " tname tdecl " interface {\n\tis" tname "()\n}\n\n")))
                (vdefs (xar-go-render-data-variants vs env tname tvars tpset stbl-tp kw single-same nil)))
           (cat iface vdefs))))))
-
 ;; Render a `(type Alias Target)` or generic `(type (Alias tp1 ...) Target)` declaration as a Go type alias.
 (def xar-go-render-type-alias-env (form env stbl)
   (bind (_tsym tname-raw tparams) (xar-split-type-hdr (cadr form))
@@ -1223,7 +1162,6 @@
                (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams))
                (rhs (xar-go-render-type-tp (car (cddr form)) kw env stbl-tp tpset)))
           (cat "type " cname tdecl " = " rhs "\n\n"))))))
-
 ;; Render external `(import ...)` forms as Go comments while eliding imports of inline modules defined in the same file.
 (def xar-go-render-import (args stbl)
   (if (or (null args) (not (symbolp (car args))))
@@ -1239,7 +1177,6 @@
                        (cat " (" (string-join (xar-export-names onlys nil) ", ") ")")
                        "")))
             (cat "// import " (xar-sanitize-comment (cat mraw ap op) nil) "\n\n")))))))
-
 ;; Render a `(module ...)` block in Go by seeding a module-scoped environment and emitting its comment header and flattened body.
 (def xar-go-render-module-env (form env stbl annotate docmap doc-pfx)
   (let* ((mname (str (cadr form)))
@@ -1250,7 +1187,6 @@
          (menv (xar-go-env-seed-top-defs body menv0 stbl))
          (bstr (xar-go-render-top-loop body stbl annotate menv docmap doc-pfx 0 nil)))
     (cat "// module " (xar-sanitize-comment mname nil) "\n\n" bstr)))
-
 ;; Dispatch a top-level or module form to its Go renderer, wrapping bare expressions in `func init()` blocks.
 (def xar-go-render-top-form (f env stbl annotate docmap doc-pfx idx)
   (if (and (pairp f) (symbolp (car f)))
@@ -1293,7 +1229,6 @@
         (t
          (cat "func init() {\n" (xar-go-render-stmts (list f) "void" 1 env stbl nil nil) "}\n\n"))))
     (cat "func init() {\n" (xar-go-render-stmts (list f) "void" 1 env stbl nil nil) "}\n\n")))
-
 ;; Walk top-level or module forms in order, applying imports to the scope and prepending positional docblocks and optional `--annotate` lines.
 (def xar-go-render-top-loop (forms stbl annotate env docmap doc-pfx idx acc)
   (if (null forms)
@@ -1308,7 +1243,6 @@
               (doc (xar-render-docblock-for f docmap doc-pfx idx "go")))
           (xar-go-render-top-loop (cdr forms) stbl annotate env2 docmap doc-pfx (fx+ idx 1)
             (cons code (cons doc (cons ann acc)))))))))
-
 ;; Emit Go value types, truthiness, equality and fixnum helpers.
 (def- xar-go-prelude-values ((used map)) -> str
   (xar-cge-m-prelude used
@@ -1368,7 +1302,6 @@
     ("alWrap" "func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap\n")
     ("alShl" "func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }\n")
     ("alShr" "func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }\n")))
-
 ;; Emit indexing and vector construction before vector operations.
 (def- xar-go-prelude-vector-access ((used map)) -> str
   (xar-cge-m-prelude used
@@ -1413,7 +1346,6 @@
                      "\t}\n"
                      "\treturn out\n"
                      "}\n")))
-
 ;; Emit vector reduction, safe lookup, length and slicing helpers.
 (def- xar-go-prelude-vector-ops ((used map)) -> str
   (xar-cge-m-prelude used
@@ -1548,7 +1480,6 @@
              "\t\treturn nil\n"
              "\t}\n"
              "}\n")))
-
 ;; Emit conversions, list/map operations and control helpers.
 (def- xar-go-prelude-runtime ((used map)) -> str
   (xar-cge-m-prelude used
@@ -1678,7 +1609,6 @@
     ("alUnquote" "func alUnquote(x any) any { return x }\n")
     ("alUnquoteSplice" "func alUnquoteSplice(x any) any { return x }\n")
     ("alValues" "func alValues(xs ...any) []any { return xs }\n")))
-
 ;; Emit selected Go helpers in declaration dependency order.
 (def xar-go-prelude-code (used)
   (cat
@@ -1688,7 +1618,6 @@
     (xar-go-prelude-runtime used)
     (xar-go-fpx-prelude used)
     (xar-t15-go-prelude-narrow used)))
-
 ;; Emit native binary64 FMA, exact binary32 FMA via round-to-odd, and binary16 bit converters.
 (def- xar-go-fpx-prelude ((used map)) -> str
   (xar-cge-m-prelude used
@@ -1728,7 +1657,6 @@
       "\t// Add half minus one, plus the retained bit for ties-to-even.\n"
       "\trounded := (mant + ((1<<(shift-1))-1) + ((mant>>shift)&1)) >> shift\n"
       "\treturn int64(sign | (base + rounded))\n}\n")))
-
 ;; Scan rendered Go body text for referenced helpers and types before emitting the selective prelude.
 (def xar-go-render-prelude (body)
   (let* ((names (xar-helpers-used-loop (xar-go-helper-names) body nil))
@@ -1745,7 +1673,6 @@
     (if (and (fx= (len (map-keys u5)) 0) (fx= (len t21) 0))
       ""
       (cat "// Alien semantics helpers used below\n" (xar-go-prelude-code u5) t21 "\n"))))
-
 ;; Emit the Go view summary header comment, optional effect list, and `package <name>` declaration.
 (def xar-go-render-banner (stats pkg-name)
   (let* ((df (at stats 0))
@@ -1758,7 +1685,6 @@
          (eff (xar-format-effects stats))
          (eff-line (if (null eff) "" (cat "// effects: " eff "\n"))))
     (cat head eff-line "package " pkg-name "\n\n")))
-
 ;; Extract raw parameter type annotations (or nil for untyped params) from a Go function parameter list.
 (def xar-go-extract-param-tys (ps stbl acc)
   (cond
@@ -1771,7 +1697,6 @@
     (t
      (bind (_sym has-ty ty _hp _pred) (xar-split-typed-param (car ps))
        (xar-go-extract-param-tys (cdr ps) stbl (cons (if has-ty ty nil) acc))))))
-
 ;; Record Go generic-ADT parent links and colliding multi-variant `<Name>Variant` renames for every
 ;; variant of a `(data ...)` declaration in `stbl`.
 (def xar-go-prescan-data-variants (vs mod-pfx tlow tname is-multi is-gen menv kw stbl)
@@ -1789,7 +1714,6 @@
                  (t stbl)))
            (s2 (if is-gen (put s1 (cat "__go_vgeneric___adt_" vkey) tname) s1)))
       (xar-go-prescan-data-variants (cdr vs) mod-pfx tlow tname is-multi is-gen menv kw s2))))
-
 ;; Prescan Go single-variant and multi-variant same-name ADTs, generic ADT variant links, and function
 ;; parameter type lists into `stbl` so constructors and matches emit `go vet`-clean Go code.
 (def xar-go-prescan-extras (forms mod-pfx kw stbl)
@@ -1830,7 +1754,6 @@
                       (s1 (if (null wcs) s0 (put s0 (cat "__go_fn_where_" fkey) wcs))))
                  (xar-go-prescan-extras rem mod-pfx kw s1))))
             (t (xar-go-prescan-extras rem mod-pfx kw stbl))))))))
-
 ;; Full Go rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling, sole-module package
 ;; detection, selective prelude, the checked exact-numeric preamble, and UTF-8 sanitization.
 (def xar-render-go-program-full (forms0 annotate cases docs)
@@ -1856,7 +1779,6 @@
                                prelude numpre body)))))
                (vec out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out)))))))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))
-
 ;; Render an Alien file to Go using raw source text to preserve declaration casing and `;;` docblocks.
 (def xar-render-go-program-src (src forms annotate)
   (xar-render-go-program-full forms annotate (xar-scan-decl-cases src) (xar-scan-docblocks src)))

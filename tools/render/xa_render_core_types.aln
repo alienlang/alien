@@ -2,7 +2,6 @@
 ;; returning `(values uses-int uses-num)` straight from the AST (comments and strings never count).
 (def xar-num-type-uses (forms)
   (xar-num-uses-loop forms nil nil))
-
 ;; Worklist walk of `xar-num-type-uses`.
 (def- xar-num-uses-loop (todo ui un)
   (cond
@@ -20,11 +19,9 @@
           (xar-num-uses-loop (xar-append-fast (xar-strip-nonlist0 (cdr x)) (cdr todo)) ui un))
          ((pairp x) (xar-num-uses-loop (xar-append-fast (xar-strip-nonlist0 x) (cdr todo)) ui un))
          (t (xar-num-uses-loop (cdr todo) ui un)))))))
-
 ;; Proper-list prefix of a possibly dotted list.
 (def- xar-strip-nonlist0 (xs)
   (if (pairp xs) (cons (car xs) (xar-strip-nonlist0 (cdr xs))) nil))
-
 ;; Header name of a definition form, lowercased, or `""`.
 (def- xar-np-def-name (f) -> str
   (let ((h (cadr f)))
@@ -32,13 +29,11 @@
       ((symbolp h) (string-downcase (str h)))
       ((and (pairp h) (symbolp (car h))) (string-downcase (str (car h))))
       (t ""))))
-
 ;; True for a `def`/`def-`/`defun`/`defun-local` form with a parameter list.
 (def- xar-np-def-p (f) -> bool
   (and (pairp f) (symbolp (car f))
        (or (xar-str-eq2 (str (car f)) "def" "def-") (xar-str-eq2 (str (car f)) "defun" "defun-local"))
        (pairp (cdr f)) (pairp (cddr f))))
-
 ;; Return kind and per-parameter kinds of a definition, the call-site facts the pass needs.
 (def- xar-np-sig (f)
   (let* ((params (car (cddr f)))
@@ -47,7 +42,6 @@
                (xar-num-kind-of-type (cadr rest))
                nil)))
     (vec rk (xar-np-param-kinds params nil))))
-
 ;; Kinds of a parameter list (stopping at `&rest`, whose collected list is never numeric).
 (def- xar-np-param-kinds (params acc)
   (cond
@@ -56,7 +50,6 @@
     ((and (pairp (car params)) (pairp (cdr (car params))))
      (xar-np-param-kinds (cdr params) (cons (xar-num-kind-of-type (cadr (car params))) acc)))
     (t (xar-np-param-kinds (cdr params) (cons nil acc)))))
-
 ;; Collect `fn-low -> #(ret-kind param-kinds)` for every definition (top level and in modules).
 (def- xar-np-ftbl (forms tbl)
   (cond
@@ -66,7 +59,6 @@
     ((and (pairp (car forms)) (symbolp (car (car forms))) (equal (str (car (car forms))) "module"))
      (xar-np-ftbl (cdr forms) (xar-np-ftbl (cddr (car forms)) tbl)))
     (t (xar-np-ftbl (cdr forms) tbl))))
-
 ;; Bind typed parameters to their numeric kinds and shadow untyped ones.
 (def- xar-np-bind-params (params env)
   (cond
@@ -77,39 +69,32 @@
            (nm (string-downcase (str (car (car params))))))
        (xar-np-bind-params (cdr params) (if (null k) (del env nm) (put env nm k)))))
     (t (xar-np-bind-params (cdr params) env))))
-
 ;; Helper symbol for one checked operation (`al-int-add`, `al-num-mul`, ...).
 (def- xar-np-op-sym ((kind str) (op str))
   (sym (cat "al-" kind "-" (xar-np-op-name op))))
-
 ;; Name of an arithmetic operator inside a helper symbol.
 (def- xar-np-op-name ((op str)) -> str
   (cond ((equal op "+") "add") ((equal op "-") "sub") (t "mul")))
-
 ;; Fold operands left-associatively into nested binary helper calls.
 (def- xar-np-fold (hs args)
   (if (null (cdr args))
     (car args)
     (xar-np-fold hs (cons (list hs (car args) (cadr args)) (cddr args)))))
-
 ;; Wrap a Rust value bound for a `num` slot in `al-num-from` unless it is already a `num`.
 (def- xar-np-num-arg (e k (lang str))
   (if (and (equal lang "rust") (not (eq k 'num))) (list (sym "al-num-from") e) e))
-
 ;; Rewrite a list of expressions, returning `(values exprs kinds)`.
 (def- xar-np-list (xs env ftbl (lang str) acc-e acc-k)
   (if (not (pairp xs))
     (values (reverse acc-e) (reverse acc-k))
     (bind (e k) (xar-np-expr (car xs) env ftbl lang)
       (xar-np-list (cdr xs) env ftbl lang (cons e acc-e) (cons k acc-k)))))
-
 ;; Rewrite call arguments for a callee whose parameters have numeric kinds (Rust `num` slots).
 (def- xar-np-call-args (es ks pks (lang str) acc)
   (cond
     ((null es) (reverse acc))
     (t (xar-np-call-args (cdr es) (cdr ks) (if (pairp pks) (cdr pks) nil) lang
          (cons (if (and (pairp pks) (eq (car pks) 'num)) (xar-np-num-arg (car es) (car ks) lang) (car es)) acc)))))
-
 ;; Rewrite `let`/`let*`/`par-let` bindings, threading numeric kinds into the body environment.
 (def- xar-np-bindings (bs env0 env ftbl (lang str) (seq bool) acc)
   (if (not (pairp bs))
@@ -130,7 +115,6 @@
                        ((null k) (del env nm))
                        (t (put env nm k)))))
               (xar-np-bindings (cdr bs) env0 env2 ftbl lang seq (cons (cons lhs (cons ie2 (cddr b))) acc)))))))))
-
 ;; Rewrite one expression, returning `(values expr kind)`: arithmetic touching a `num` operand calls
 ;; the checked `al-num-*` helpers in every non-JS target, arithmetic touching an `int` operand calls the
 ;; checked `al-int-*` helpers in the fixed-width targets (Rust, Go, C++20), and Rust `num` slots get
@@ -184,7 +168,6 @@
          ((xar-proper-list-p e)
           (bind (es _ks) (xar-np-list (cdr e) env ftbl lang nil nil) (values (cons (car e) es) nil)))
          (t (values e nil)))))))
-
 ;; Rewrite one definition's body under its typed parameters, converting a Rust `num` function's
 ;; non-`num` tail value with `al-num-from`.
 (def xar-np-def (f env ftbl (lang str))
@@ -200,11 +183,9 @@
                    (xar-append-fast (xar-np-butlast es nil) (list (list (sym "al-num-from") (xar-list-last es))))
                    es)))
         (cons (car f) (cons (cadr f) (cons params (xar-append-fast pre es2))))))))
-
 ;; All elements of a proper list except its last.
 (def- xar-np-butlast (xs acc)
   (if (or (null xs) (null (cdr xs))) (reverse acc) (xar-np-butlast (cdr xs) (cons (car xs) acc))))
-
 ;; Rewrite the definitions of one scope: top-level and module definitions, impl members and trait
 ;; default bodies.
 (def- xar-np-forms (forms ftbl (lang str))
@@ -217,7 +198,6 @@
         ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "module") (pairp (cdr f)) (xar-proper-list-p (cddr f)))
          (cons (car f) (cons (cadr f) (xar-np-forms (cddr f) ftbl lang))))
         (t f)))))
-
 ;; Wave-T11 numeric pass: route arithmetic on `int` / `num` values through checked helpers so no
 ;; target silently wraps or mixes an exact integer with an f64 (only when the program uses them).
 (def xar-t11-num-pass (forms (lang str))
@@ -227,13 +207,11 @@
       (if (not (or ui un))
         forms
         (xar-np-forms forms (xar-np-ftbl forms (map)) lang)))))
-
 ;; Stable reorder moving dispatch entries whose head label (read by `label-of`) is `num`/`number`
 ;; after all others, so the any-number impl never shadows an `int`, `i64` or `f64` impl.
 (def xar-num-impls-last (xs label-of)
   (xar-append-fast (xar-filter xs (lambda (x) (not (xar-str-eq2 (funcall label-of x) "num" "number"))))
     (xar-filter xs (lambda (x) (xar-str-eq2 (funcall label-of x) "num" "number")))))
-
 ;; Collect only this scope's export clauses. Nil means no clause; an empty map means `(export)`.
 ;; Export names are literal, and nested modules never contribute to their parent.
 (def- xar-def-export-set (forms exps)
@@ -244,7 +222,6 @@
         (if (and (pairp f) (eq (car f) 'export) (xar-proper-list-p f))
           (xar-def-export-items (cdr f) (if (null exps) (map) exps))
           exps)))))
-
 ;; Insert case-folded literal symbol exports, including the ordinary function name `*`.
 (def- xar-def-export-items (xs exps)
   (if (null xs)
@@ -255,13 +232,11 @@
           (let ((nm (string-downcase (str x))))
             (put exps nm t))
           exps)))))
-
 ;; Enter a module with its own export policy in renderer state, never in the program AST.
 ;; The dedicated integer key cannot collide with source names, which the prescan stores as strings
 ;; even for escaped symbols. Immutable state restores the parent policy on return.
 (def- xar-def-scope-stbl (stbl body)
   (put (if (null stbl) (map) stbl) -1 (xar-def-export-set body nil)))
-
 ;; Only declaration emitters consult the current scope's policy. Macros are never local functions;
 ;; without an explicit module export clause, retain the original declaration head's visibility.
 (def- xar-def-local-p (f stbl) -> bool
@@ -270,7 +245,6 @@
          (if (null exps)
            (xar-str-eq2 (str (car f)) "def-" "defun-local")
            (not (has exps (xar-np-def-name f)))))))
-
 ;; Prepare a program for one target: desugar default methods, route `int`/`num` arithmetic through
 ;; checked helpers, and return `(values forms info)`, where `info` maps `norms` (user names), `ui` /
 ;; `un` (whether `int` / `num` types appear) and `helpers` (checked helpers called) read off the AST.
@@ -280,7 +254,6 @@
     (bind (ui un) (xar-num-type-uses pre)
       (let ((out (xar-t21-prepare-vecops (xar-t15-prepare (xar-t18b-prepare-dyn (xar-t11-num-pass (xar-t11-desugar pre lang) lang) lang) lang) lang)))
         (values out (put (put (put (put (map) "norms" norms) "ui" ui) "un" un) "helpers" (xar-t11-helper-uses out (map))))))))
-
 ;; Set of checked-helper stems (`int_add`, `num_from`, ...) called anywhere in the prepared forms,
 ;; read from call heads only, so a string or comment naming a helper never emits it.
 (def- xar-t11-helper-uses (todo acc)
@@ -296,13 +269,11 @@
        (if (and (symbolp hd) (xar-str-eq2 (str hd) "quote" "quasiquote"))
          (xar-t11-helper-uses (cdr todo) acc2)
          (xar-t11-helper-uses (xar-append-fast (xar-strip-nonlist0 x) (cdr todo)) acc2))))))
-
 ;; Helper stem of a checked helper symbol (`al-int-add` -> `int_add`).
 (def- xar-t11-helper-stem ((nm str)) -> str
   (let* ((rest (sub nm 3 (len nm)))
          (d (string-find rest "-" 0)))
     (cat (sub rest 0 d) "_" (sub rest (fx+ d 1) (len rest)))))
-
 ;; Record the user-name set, the AST facts and the collision-free numeric type names of one target.
 (def xar-t11-stbl (stbl info (lang str))
   (let* ((norms (get info "norms"))
@@ -312,19 +283,15 @@
          (int-base (if (equal lang "rust") "AlienInt" "AlInt")))
     (put (put s0 "__t11_int_name" (xar-fresh-name int-base norms))
       "__t11_num_name" (xar-fresh-name "AlienNum" norms))))
-
 ;; Collision-free spelling of a synthesized top-level name in the target (`OrdDefaults`, `Ord_i64`).
 (def xar-t11-fresh ((base str) stbl) -> str
   (xar-fresh-name base (if (null stbl) nil (get stbl "__user_norms"))))
-
 ;; Rendered name of the exact-integer type alias in Rust, Go and C++20.
 (def xar-t11-int-name (stbl (lang str)) -> str
   (map-get-or (if (null stbl) (map) stbl) "__t11_int_name" (if (equal lang "rust") "AlienInt" "AlInt")))
-
 ;; Rendered name of the Rust any-number type.
 (def xar-t11-num-name (stbl) -> str
   (map-get-or (if (null stbl) (map) stbl) "__t11_num_name" "AlienNum"))
-
 ;; Exact-numeric preamble of one target: the `int`/`num` type aliases the program's types use and the
 ;; checked helpers the prepared AST calls, each stating the target's limit so no answer is silently wrong.
 (def xar-t11-num-prelude ((lang str) stbl) -> str
@@ -340,7 +307,6 @@
       ((equal lang "go") (xar-t11-go-prelude stbl ui any-int any-num used))
       ((equal lang "py") (if any-num (xar-t11-py-num-helpers) ""))
       (t ""))))
-
 ;; Rust `int`/`num` aliases and checked helpers: `int` is `i128`, `num` an enum of exact integer or f64.
 (def- xar-t11-rust-prelude (stbl ui un any-int any-num) -> str
   (let ((iname (xar-t11-int-name stbl "rust"))
@@ -382,23 +348,19 @@
           (xar-t11-rust-num-fn "add" "+" "Add" nname) (xar-t11-rust-num-fn "sub" "-" "Sub" nname) (xar-t11-rust-num-fn "mul" "*" "Mul" nname))
         "")
       (if (or ui un) "\n" ""))))
-
 ;; One checked Rust `int` helper.
 (def- xar-t11-rust-int-fn ((op str) (chk str) (iname str)) -> str
   (cat "pub fn al_int_" op "(a: impl Into<" iname ">, b: impl Into<" iname ">) -> " iname " {\n"
     "    a.into()." chk "(b.into()).expect(\"Alien int overflow: exceeds the Rust view's i128 range\")\n}\n"))
-
 ;; One `From` conversion into the Rust `num` enum.
 (def- xar-t11-rust-from ((nname str) (src str) (a str)) -> str
   (cat "impl From<" src "> for " nname " {\n    fn from(x: " src ") -> Self {\n        " nname "::" a "\n    }\n}\n"))
-
 ;; One Rust `num` helper plus its operator impl.
 (def- xar-t11-rust-num-fn ((op str) (sym-op str) (tr str) (nname str)) -> str
   (cat "pub fn al_num_" op "(a: impl Into<" nname ">, b: impl Into<" nname ">) -> " nname " {\n"
     "    al_num_arith(a.into(), b.into(), '" sym-op "')\n}\n"
     "impl std::ops::" tr " for " nname " {\n    type Output = " nname ";\n"
     "    fn " op "(self, o: " nname ") -> " nname " {\n        al_num_arith(self, o, '" sym-op "')\n    }\n}\n"))
-
 ;; C++20 `int` alias and checked helpers: `int` is a 64-bit `AlInt`, `num` an `AlVal`.
 (def- xar-t11-cpp-prelude (stbl ui any-int any-num) -> str
   (let ((iname (xar-t11-int-name stbl "cpp")))
@@ -424,14 +386,12 @@
           "[[nodiscard]] inline AlVal al_num_mul(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '*'); }\n")
         "")
       (if ui "\n" ""))))
-
 ;; One checked C++20 `int` helper.
 (def- xar-t11-cpp-int-fn ((op str) (iname str)) -> str
   (cat "[[nodiscard]] inline " iname " al_int_" op "(" iname " a, " iname " b) {\n"
     "  " iname " r;\n"
     "  if (__builtin_" op "_overflow(a, b, &r)) throw std::overflow_error(\"Alien int overflow: exceeds the C++20 view's 64-bit range\");\n"
     "  return r;\n}\n"))
-
 ;; Go `int` alias and checked helpers: `int` is a 64-bit `AlInt`, `num` an `any`.
 (def- xar-t11-go-prelude (stbl ui any-int any-num used) -> str
   (let ((iname (xar-t11-int-name stbl "go")))
@@ -466,7 +426,6 @@
           "func alNumLe(a, b any) bool { return alNumCmp(a, b) <= 0 }\n\n"
           "func alNumGe(a, b any) bool { return alNumCmp(a, b) >= 0 }\n\n")
         ""))))
-
 ;; Python checked `num` helpers: mixing an int with a float raises TypeError, as Alien does.
 (def- xar-t11-py-num-helpers () -> str
   (cat "def _al_num_chk(a, b):  # Alien `num`: an exact int or a float; mixing the two is a type error as in Alien\n"
@@ -475,7 +434,6 @@
     "def al_num_add(a, b): _al_num_chk(a, b); return a + b\n"
     "def al_num_sub(a, b): _al_num_chk(a, b); return a - b\n"
     "def al_num_mul(a, b): _al_num_chk(a, b); return a * b\n"))
-
 ;; Erlang checked `num` helpers appended after the module's functions when the prepared AST calls them.
 (def xar-t11-erl-num-helpers (info) -> str
   (if (not (let ((h (get info "helpers"))) (or (has h "num_add") (has h "num_sub") (has h "num_mul"))))
@@ -487,7 +445,6 @@
       "al_num_sub(A, B) -> erlang:error({badarith, {cannot_mix_int_and_f64, A, B}}).\n\n"
       "al_num_mul(A, B) when is_integer(A), is_integer(B); is_float(A), is_float(B) -> A * B;\n"
       "al_num_mul(A, B) -> erlang:error({badarith, {cannot_mix_int_and_f64, A, B}}).\n\n")))
-
 ;; Parameter list, return marker and return type of a definition, the pieces a generated forwarder or
 ;; interface method reuses verbatim.
 (def xar-def-sig-parts (d)
@@ -495,37 +452,31 @@
         (rest (cdr (cddr d))))
     (bind (has-ret raw-ret _hc _cs _rq _en _dc _body) (xar-split-defun-parts-ev rest nil)
       (values params has-ret raw-ret))))
-
 ;; Recognize a `!`-prefixed symbol in a type-argument position (a static capability `!io`, a declared
 ;; `!e` effect variable, or a `!Type` uniqueness sigil), which is the only shape an effect argument takes.
 (def xar-bang-sym-p (x) -> bool
   (and (symbolp x)
        (let ((s (str x)))
          (and (fx> (len s) 1) (fx= (at s 0) 33)))))
-
 ;; Lowercased name of a `!`-prefixed symbol with the sigil removed (`!fs-ro` -> `fs-ro`).
 (def xar-bang-sym-name (x) -> str
   (let ((s (str x)))
     (string-downcase (sub s 1 (len s)))))
-
 ;; Recognize a static capability argument (`!io`, `!fs-ro`, ...) applied to an effect-parameterized type.
 (def xar-cap-type-arg-p (x) -> bool
   (and (xar-bang-sym-p x) (xar-cap-name-valid-p (xar-bang-sym-name x))))
-
 ;; Recognize an effect argument filling a slot the applied header does not resolve: when the type constructor is
 ;; imported or otherwise unknown, a `!`-symbol naming one of the enclosing function's declared effect variables is
 ;; an effect argument, never a value type (a `!Node` uniqueness sigil names no effect variable and stays a value).
 (def xar-evset-eff-arg-p (a tp evset) -> bool
   (and (equal tp "") (not (null evset)) (xar-bang-sym-p a)
        (has evset (string-downcase (str a)))))
-
 ;; Recognize built-in Alien type constructors whose arguments must never be stripped as user effect arguments.
 (def xar-builtin-type-ctor-p ((hn str)) -> bool
   (or (equal hn "?") (equal hn "or") (equal hn "tuple") (equal hn "values")
       (equal hn "future") (equal hn "pid") (equal hn "list") (equal hn "vec")
       (equal hn "pvec") (equal hn "map") (equal hn "pair") (equal hn "fn")
       (equal hn "function") (equal hn "struct") (xar-prim-vec-head-p hn)))
-
 ;; Recognize one erased effect argument of a type application: a capability (`!io`), a capability set
 ;; (`(!io !fs)`), the pure spec `()` (on declared effect slots or unresolved constructors), any `!`-symbol
 ;; filling a declared `!e` slot of the applied header, or a declared effect variable applied to an unresolved constructor.
@@ -537,7 +488,6 @@
       ((null a) (or tp-eff (equal tp "")))
       ((and (pairp a) (xar-proper-list-p a) (xar-all-p a xar-eff-sym-valid-p)) t)
       (t nil))))
-
 ;; Walk a type application's arguments against the applied declaration's header parameters in
 ;; lockstep, dropping every argument that fills an `!e` effect slot (or names a capability directly).
 (def xar-strip-eff-args-loop (args tps evset acc)
@@ -549,7 +499,6 @@
       (if (xar-eff-type-arg-p a tp evset)
         (xar-strip-eff-args-loop (cdr args) rem-tps evset acc)
         (xar-strip-eff-args-loop (cdr args) rem-tps evset (cons a acc))))))
-
 ;; Cheap guard: could any argument be an effect spec at all (so the applied header is resolved only
 ;; for the rare effect-parameterized application)?
 (def xar-any-eff-shaped-arg-p (args) -> bool
@@ -561,7 +510,6 @@
               (xar-all-p (car args) xar-eff-sym-valid-p)))
      t)
     (t (xar-any-eff-shaped-arg-p (cdr args)))))
-
 ;; Erase effect arguments from `(Router !io)` / `(Route str i64 !io)` / `(Router ())` so every target's
 ;; type parameter list carries value types only; built-in constructors, uniqueness sigils (`!vec`, `!Node`),
 ;; and the `compact` view are untouched.
@@ -570,34 +518,28 @@
     args
     (xar-strip-eff-args-loop args (xar-resolve-type-tparams hn stbl mod-ctx)
       (xar-cur-evset stbl) nil)))
-
 ;; Literal natural-number length of a length-indexed vector annotation, or -1 when the argument is
 ;; missing, is not an integer literal, is negative, or exceeds i64 (`(vec T n)` with a symbolic `n`
 ;; stays unindexed).
 (def xar-vec-len-lit (x) -> i64
   (if (and (numberp x) (not (f64p x)) (>= x 0) (<= x 9223372036854775807)) x -1))
-
 ;; Declared length of `(vec T N)` / `(pvec T N)`, or -1 for a plain one-argument vector annotation.
 (def xar-vec-tail-len (args) -> i64
   (if (and (pairp args) (pairp (cdr args)) (null (cddr args)))
     (xar-vec-len-lit (cadr args))
     -1))
-
 ;; Declared length of a primitive `(f64-vec N)`-style annotation, or -1 when it carries no literal length.
 (def xar-prim-vec-len (args) -> i64
   (if (and (pairp args) (null (cdr args)))
     (xar-vec-len-lit (car args))
     -1))
-
 ;; Recognize the five length-indexable primitive vector heads (`f64-vec`, `i64-vec`, `f32-vec`, `i32-vec`, `u8-vec`).
 (def xar-prim-vec-head-p ((nm str)) -> bool
   (or (equal nm "f64-vec") (equal nm "i64-vec") (equal nm "f32-vec")
       (equal nm "i32-vec") (equal nm "u8-vec")))
-
 ;; `/* len=N */` provenance comment appended to targets whose type system cannot carry the length itself.
 (def xar-len-cmt ((n i64)) -> str
   (cat " /* len=" (str n) " */"))
-
 ;; Element type of a primitive length-indexed vector in Python, JS/TS, or Rust (Rust uses it to build `[T; N]`).
 (def xar-prim-vec-elem ((nm str) (lang str)) -> str
   (cond
@@ -606,7 +548,6 @@
     ((equal nm "i64-vec") (xar-lang-case lang "int" "bigint" "i64"))
     ((equal nm "i32-vec") (xar-lang-case lang "int" "number" "i32"))
     (t (xar-lang-case lang "int" "number" "u8"))))
-
 ;; Go element type of a primitive length-indexed vector, used to build `[]T /* len=N */`.
 (def xar-go-prim-vec-elem ((nm str)) -> str
   (cond
@@ -615,7 +556,6 @@
     ((equal nm "i64-vec") "int64")
     ((equal nm "i32-vec") "int32")
     (t "uint8")))
-
 ;; C++20 element type of a primitive length-indexed vector, used to build `std::vector<T> /* len=N */`.
 (def xar-cpp-prim-vec-elem ((nm str)) -> str
   (cond
@@ -624,19 +564,16 @@
     ((equal nm "i64-vec") "int64_t")
     ((equal nm "i32-vec") "int32_t")
     (t "uint8_t")))
-
 ;; Erlang element type of a primitive length-indexed vector: Erlang lists carry no length, so
 ;; `(f64-vec N)` is the same `list(float())` its unindexed spelling renders as.
 (def xar-erl-prim-vec-elem ((nm str)) -> str
   (if (or (equal nm "f64-vec") (equal nm "f32-vec")) "float()" "integer()"))
-
 ;; Convert a declaration's generic type parameters (excluding `!`-prefixed effect variables) into collision-free target identifiers and a scoped lookup map.
 (def xar-disambig-tparams (tps kw is-go)
   (bind (vtps _evs) (xar-partition-tparams tps)
     (if (null vtps)
       (values nil nil)
       (xar-disambig-tparams-loop vtps kw is-go (map) nil (map)))))
-
 ;; Recognize Alien's built-in primitive and container type names (ignoring any leading `!` uniqueness
 ;; sigil).
 (def xar-known-prim-type-p (nm0)
@@ -656,13 +593,11 @@
         (equal nm "tuple") (equal nm "future")
         (equal nm "fn") (equal nm "function")
         (equal nm "values") (equal nm "struct"))))
-
 ;; Check whether a lowercased symbol was declared as a generic type parameter anywhere in the file.
 (def xar-all-tparams-has-p (nm stbl)
   (and (not (null stbl))
        (let ((atp (get stbl "__all_tparams")))
          (and (not (null atp)) (has atp nm)))))
-
 ;; Look up the declared type-parameter list for a generic type across qualified, module-local,
 ;; imported, and top-level scopes.
 (def xar-resolve-type-tparams (hn stbl mod-ctx)
@@ -686,7 +621,6 @@
               (if (not (null hit-uq))
                 hit-uq
                 (get stbl (cat "__type_tparams_" hn))))))))))
-
 ;; Check whether a type name resolves to a known non-generic (0-arity) struct or ADT in the current
 ;; module context.
 (def xar-has-zero-type-in-ctx-p (nm stbl mod-ctx)
@@ -715,7 +649,6 @@
                 t
                 (and (or (has stbl nm) (has stbl (cat "__type_" nm)))
                      (null (get stbl (cat "__type_tparams_" nm))))))))))))
-
 ;; Return true when every element of a list is a valid Alien type expression in the current module
 ;; context.
 (def xar-is-type-expr-list-ctx-p (xs stbl tpset mod-ctx)
@@ -724,7 +657,6 @@
     ((and (pairp xs) (xar-is-type-expr-ctx-p (car xs) stbl tpset mod-ctx))
      (xar-is-type-expr-list-ctx-p (cdr xs) stbl tpset mod-ctx))
     (t nil)))
-
 ;; Validate whether an S-expression is a well-formed Alien type annotation (primitive, generic param,
 ;; compound, or user type).
 (def xar-is-type-expr-ctx-p (ty stbl tpset mod-ctx)
@@ -797,7 +729,6 @@
                         (xar-proper-list-len (xar-value-tparams tps)))
                    (xar-is-type-expr-list-ctx-p vargs stbl tpset mod-ctx))))))))
     (t nil)))
-
 ;; Destructure a parameter or field item into `(values sym has-ty ty has-pred pred)` supporting `(x
 ;; T)` and `(x T pred)` refinements.
 (def xar-split-typed-param (item)
@@ -810,19 +741,16 @@
        (t (values '_ nil nil nil nil))))
     ((symbolp item) (values item nil nil nil nil))
     (t (values '_ nil nil nil nil))))
-
 ;; Destructure a possibly typed field/parameter `(name Type)` into `(values sym has-ty ty)`.
 (def xar-split-typed-item (item)
   (bind (sym has-ty ty _hp _p) (xar-split-typed-param item)
     (values sym has-ty ty)))
-
 ;; Split a `let` binder into `(values lhs has-ty ty)` when written with a gradual type annotation `(x
 ;; Type)`.
 (def xar-split-let-lhs (lhs)
   (if (and (pairp lhs) (symbolp (car lhs)) (pairp (cdr lhs)) (null (cddr lhs)))
     (values (car lhs) t (cadr lhs))
     (values lhs nil nil)))
-
 ;; Find the index closing the parenthesis opened at index 0, or -1 when it is never closed.
 (def xar-paren-close-idx (s i n depth)
   (cond
@@ -831,7 +759,6 @@
     ((fx= (at s i) 41)
      (if (fx<= depth 1) i (xar-paren-close-idx s (fx+ i 1) n (fx- depth 1))))
     (t (xar-paren-close-idx s (fx+ i 1) n depth))))
-
 ;; True only when a rendered type string is wrapped in ONE outer parenthesis pair, so a union of two
 ;; parenthesized function types is still parenthesized before `[]` or `| null` is appended.
 (def xar-paren-wrapped-p (s)
@@ -839,7 +766,6 @@
     (and (fx>= n 2)
          (fx= (at s 0) 40)
          (fx= (xar-paren-close-idx s 0 n 0) (fx- n 1)))))
-
 ;; Splice a nested closed union's members into its parent so `(or i64 (or str bool))` renders as one
 ;; flat set of alternatives on every target (unions are associative, and Go block comments cannot
 ;; nest).
@@ -851,28 +777,23 @@
      (xar-flatten-or-args-loop (cdr xs)
        (xar-rev-append (xar-flatten-or-args (cdr (car xs))) acc)))
     (t (xar-flatten-or-args-loop (cdr xs) (cons (car xs) acc)))))
-
 ;; Flatten the member list of a closed union, recursively splicing nested `(or ...)` members.
 (def xar-flatten-or-args (xs)
   (if (xar-proper-list-p xs) (xar-flatten-or-args-loop xs nil) xs))
-
 ;; Recognize the `nil` member of a closed union, written either as the empty list or as the bare
 ;; symbol `nil`, so `(or T nil)` can be hoisted into the nullable wrapper every target spells itself.
 (def xar-ty-nil-member-p (x)
   (or (null x) (and (symbolp x) (equal (string-downcase (str x)) "nil"))))
-
 ;; Partition a flattened union member list into "saw a nil member" plus the surviving members.
 (def xar-or-split-nil-loop (xs has acc)
   (cond
     ((not (pairp xs)) (values has (reverse acc)))
     ((xar-ty-nil-member-p (car xs)) (xar-or-split-nil-loop (cdr xs) t acc))
     (t (xar-or-split-nil-loop (cdr xs) has (cons (car xs) acc)))))
-
 ;; Recognize the nullable wrapper `(? T)` so a canonicalized union never nests two of them.
 (def xar-ty-opt-p (ty)
   (and (pairp ty) (symbolp (car ty)) (not (null (car ty)))
        (equal (str (car ty)) "?") (pairp (cdr ty))))
-
 ;; Canonicalize a closed union that lists `nil` among its members into the nullable wrapper `(? T)`,
 ;; so every target emits its own idiomatic nullable spelling instead of falling back to the dynamic
 ;; `Any`/`unknown`/`AlienVal`/`any` type that a literal `nil` alternative would otherwise force.
@@ -897,7 +818,6 @@
              ((eq inner (cadr ty)) ty)
              (t (list '? inner)))))
         (t ty)))))
-
 ;; Resolve a bare, non-generic type-alias name to the type expression it was declared with, honoring
 ;; module-qualified names, the enclosing module, and unqualified imports; nil when it names no alias.
 (def xar-type-alias-target (ty env stbl)
@@ -921,7 +841,6 @@
                    (tm (if (null uq) nil (get uq low)))
                    (hit-uq (if (null tm) nil (get stbl (cat "__type_target_" tm "/" low)))))
               (if (not (null hit-uq)) hit-uq (get stbl (cat "__type_target_" low))))))))))
-
 ;; Follow a chain of bare type aliases to the underlying type expression, bounded so a cyclic
 ;; declaration can never spin, and returning the original expression when nothing resolves.
 (def xar-expand-ty-alias (ty env stbl depth)
@@ -929,7 +848,6 @@
     ty
     (let ((tgt (xar-type-alias-target ty env stbl)))
       (if (null tgt) ty (xar-expand-ty-alias tgt env stbl (fx- depth 1))))))
-
 ;; Drop duplicate rendered union alternatives, preserving first-occurrence order, so targets that
 ;; collapse several Alien types onto one spelling (`sym` and `str` both become `str` in Python) do
 ;; not print that spelling twice.
@@ -938,23 +856,19 @@
     ((null xs) (reverse acc))
     ((has seen (car xs)) (xar-dedup-strs-loop (cdr xs) seen acc))
     (t (xar-dedup-strs-loop (cdr xs) (put seen (car xs) t) (cons (car xs) acc)))))
-
 ;; Deduplicate a list of rendered type strings in declaration order.
 (def xar-dedup-strs (xs)
   (xar-dedup-strs-loop xs (map) nil))
-
 ;; Skip ASCII spaces and tabs forward from `i` inside `s[0..end)` for O(N) block-comment stripping.
 (def- xar-strip-ws-fwd ((s str) (i i64) (end i64)) -> i64
   (if (and (fx< i end) (let ((c (at s i))) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))))
     (xar-strip-ws-fwd s (fx+ i 1) end)
     i))
-
 ;; Skip ASCII spaces and tabs backward from `end` inside `s[lo..end)` for O(N) block-comment stripping.
 (def- xar-strip-ws-bwd ((s str) (lo i64) (end i64)) -> i64
   (if (and (fx> end lo) (let ((c (at s (fx- end 1)))) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))))
     (xar-strip-ws-bwd s lo (fx- end 1))
     end))
-
 ;; Single-pass O(N) scanner stripping every closed `/* ... */` span while matching iterative prefix trimming.
 (def- xar-strip-blk-cmts-loop ((s str) (pos i64) (n i64) (have-text bool) acc) -> str
   (let ((i (string-find s "/*" pos)))
@@ -971,32 +885,27 @@
                  (hi (xar-strip-ws-bwd s lo i))
                  (acc1 (if (fx< lo hi) (cons (sub s lo hi) acc) acc)))
             (xar-strip-blk-cmts-loop s (fx+ e 2) n (or have-text (fx< lo hi)) acc1)))))))
-
 ;; Remove `/* ... */` spans from a rendered type string so a nested union comment never lands inside
 ;; an enclosing union comment (block comments nest in neither Go nor C++).
 (def xar-strip-blk-cmts (s)
   (xar-strip-blk-cmts-loop s 0 (len s) nil nil))
-
 ;; Strip embedded block comments from every rendered union alternative in order.
 (def xar-strip-blk-cmts-list (xs acc)
   (if (null xs)
     (reverse acc)
     (xar-strip-blk-cmts-list (cdr xs) (cons (xar-strip-blk-cmts (car xs)) acc))))
-
 ;; Render a list of Alien type expressions into target-language type strings in order.
 (def xar-render-type-list-in (tys lang kw env stbl acc)
   (if (not (pairp tys))
     (reverse acc)
     (xar-render-type-list-in (cdr tys) lang kw env stbl
       (cons (xar-render-type-in (car tys) lang kw env stbl) acc))))
-
 ;; Synthesize positional TypeScript function-type parameter lists (`a0: T0, a1: T1`).
 (def xar-ts-fn-args-loop (tys idx acc)
   (if (null tys)
     (string-join (reverse acc) ", ")
     (xar-ts-fn-args-loop (cdr tys) (fx+ idx 1)
       (cons (cat "a" (str idx) ": " (car tys)) acc))))
-
 ;; Render atomic types, resolving type parameters before primitive and scoped names.
 (def- xar-render-type-symbol (ty (lang str) kw env stbl) -> str
   (let ((is-js (xar-str-eq2 lang "js" "ts")))
@@ -1048,7 +957,6 @@
            (xar-lang-case lang "tuple[Any, ...]" "readonly unknown[]" "Vec<Val>"))
           ((null env) (xar-lookup-pascal raw-sym stbl kw))
           (t (xar-lookup-pascal-in raw-sym env stbl kw lang)))))))
-
 ;; Render a normalized type application with effect arguments erased.
 (def- xar-render-type-application (ty (lang str) kw env stbl) -> str
   (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
@@ -1177,7 +1085,6 @@
              ((null ts) cname)
              ((equal lang "py") (cat cname "[" (string-join ts ", ") "]"))
              (t (cat cname "<" (string-join ts ", ") ">")))))))))
-
 ;; Normalize Alien type syntax and select the shared target's atomic or applied type renderer.
 (def xar-render-type-in (ty0 lang kw env stbl)
   (let ((ty (xar-canon-or-nil-ty ty0)))
@@ -1194,13 +1101,11 @@
       ((and (pairp ty) (symbolp (car ty)))
        (xar-render-type-application ty lang kw env stbl))
       (t (xar-render-type-in 'any lang kw env stbl)))))
-
 ;; Insert a list of generic type-parameter names into a lookup set.
 (def xar-tparam-strs-to-set ((tps xar-StrList) (m xar-StrSet)) -> xar-StrSet
   (if (null tps)
     m
     (xar-tparam-strs-to-set (cdr tps) (put m (car tps) t))))
-
 ;; Check whether a compound type application carries a module-qualified constructor or an effect-shaped argument
 ;; (e.g. `(ExtRouter !e)`, `(ExtRouter !io)`, `(ExtRouter ())`, `(m/ExtBox i64)`) so single-field structs using
 ;; imported/external parameterized types are never split into two untyped fields.
@@ -1210,7 +1115,6 @@
        (let ((hs (str (car ty))))
          (or (fx>= (string-find hs "/" 0) 0)
              (xar-any-eff-arg-for-evset-p (cdr ty) evset)))))
-
 ;; True when any argument of a type application is a concrete capability, `()`, capability list, or active `!e`.
 (def xar-any-eff-arg-for-evset-p (args evset) -> bool
   (cond
@@ -1222,7 +1126,6 @@
            (and (pairp a) (xar-proper-list-p a) (xar-all-p a xar-eff-sym-valid-p))))
      t)
     (t (xar-any-eff-arg-for-evset-p (cdr args) evset))))
-
 ;; Stats vec: (vec defuns structs eff-fns sys-exec jit spawn pmap stbl io)
 ;; Normalize both `(struct S f1 f2)` and `(struct S (f1 f2))` field syntax, distinguishing a single
 ;; typed field `(x i64)` (including imported effect-parameterized types) from a field list.
@@ -1243,25 +1146,21 @@
               r2
               f0))
            (t r2)))))))
-
 ;; Extract normalized struct field specs using a local type-parameter set and no module context.
 (def xar-struct-fields-with (form stbl tpset)
   (xar-struct-fields-ctx form stbl tpset nil))
-
 ;; Extract normalized struct field specs by deriving the type- and effect-parameter sets from the struct header.
 (def xar-struct-fields (form stbl)
   (bind (_sym _raw tps) (xar-split-type-hdr (cadr form))
     (let* ((tpset (xar-tparam-strs-to-set (xar-value-tparams tps) (map)))
            (stbl-tp (xar-stbl-with-hdr-params stbl tpset tps)))
       (xar-struct-fields-with form stbl-tp tpset))))
-
 ;; Strip optional type annotations from struct/variant field specs, returning bare field name symbols.
 (def xar-field-names-loop (fields acc)
   (if (not (pairp fields))
     (reverse acc)
     (bind (fnm _has _ty) (xar-split-typed-item (car fields))
       (xar-field-names-loop (cdr fields) (cons fnm acc)))))
-
 ;; Extract raw field type expressions (`nil` for untyped or type-parameterized fields) from struct/variant specs.
 (def xar-field-tys-loop (fields tpset acc)
   (if (not (pairp fields))
@@ -1272,7 +1171,6 @@
                            (bind (_isb nm) (xar-strip-bang (string-downcase (str ty)))
                              (not (has tpset nm)))))))
         (xar-field-tys-loop (cdr fields) tpset (cons (if keep ty nil) acc))))))
-
 ;; Peel leading `(requires ...)`, `(ensures ...)`, and `(decreases ...)` contract clauses off a
 ;; function body.
 (def xar-split-contracts-loop (forms reqs-rev ens-rev decs-rev)
@@ -1291,7 +1189,6 @@
            reqs-rev ens-rev (xar-rev-append (cdr (car forms)) decs-rev)))
         (t (values (reverse reqs-rev) (reverse ens-rev) (reverse decs-rev) forms))))
     (values (reverse reqs-rev) (reverse ens-rev) (reverse decs-rev) (if (null forms) (list nil) forms))))
-
 ;; Recognize the thirteen static capability/effect names (`io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`,
 ;; `actors`, `jit`, `try`, `dyn`, `ffi`, `trace`, `pure`).
 (def xar-cap-name-valid-p (low)
@@ -1299,7 +1196,6 @@
       (equal low "fs") (equal low "net") (equal low "exec")
       (equal low "actors") (equal low "jit") (equal low "try")
       (equal low "dyn") (equal low "ffi") (equal low "trace") (equal low "pure")))
-
 ;; Validate a single static `!cap` capability annotation symbol.
 (def xar-cap-sym-valid-p (x)
   (and (symbolp x)
@@ -1307,37 +1203,31 @@
          (and (fx> (len s) 1)
               (fx= (at s 0) 33)
               (xar-cap-name-valid-p (string-downcase (sub s 1 (len s))))))))
-
 ;; Validate a single `!`-prefixed capability or declared effect-variable symbol in a `def` header.
 (def xar-cap-sym-valid-ev-p (x evset)
   (or (xar-cap-sym-valid-p x)
       (and (not (null evset))
            (symbolp x)
            (has evset (string-downcase (str x))))))
-
 ;; Validate that every element of a capability/effect list is a static capability or declared effect variable.
 (def xar-cap-list-valid-ev-p (xs evset) -> bool
   (and (xar-proper-list-p xs)
        (xar-all-p xs (lambda (x) (xar-cap-sym-valid-ev-p x evset)))))
-
 ;; Check whether a form is a valid `def` capability/effect spec under the function's declared effect-variable set.
 (def xar-cap-spec-valid-ev-p (c0 evset)
   (or (xar-cap-sym-valid-ev-p c0 evset)
       (and (pairp c0) (xar-proper-list-p c0) (xar-cap-list-valid-ev-p c0 evset))))
-
 ;; Validate a single `!`-prefixed effect/capability symbol in `(fn (A ...) R eff)` type position.
 (def xar-eff-sym-valid-p (x)
   (and (symbolp x)
        (let ((s (str x)))
          (and (fx> (len s) 1)
               (fx= (at s 0) 33)))))
-
 ;; Check whether a form is a valid 3rd-argument `(fn ...)` effect spec (`()`, `!pure`, `!cap`, `!e`, or `(!cap !e ...)`).
 (def xar-eff-spec-valid-p (c0)
   (or (null c0)
       (xar-eff-sym-valid-p c0)
       (and (pairp c0) (xar-proper-list-p c0) (xar-all-p c0 xar-eff-sym-valid-p))))
-
 ;; Return true if a capability spec denotes pure-only (`!pure` or `(!pure ...)`).
 (def xar-cap-spec-pure-p (c0)
   (cond
@@ -1345,7 +1235,6 @@
     ((and (pairp c0) (xar-proper-list-p c0))
      (xar-all-p c0 (lambda (x) (and (symbolp x) (equal (string-downcase (str x)) "!pure")))))
     (t nil)))
-
 ;; Peel an optional static capability or declared effect-variable spec from a function header when followed by a body.
 (def xar-split-defun-cap-ev (rest evset)
   (if (and (pairp rest) (pairp (cdr rest)))
@@ -1354,20 +1243,17 @@
         (values t c0 (cdr rest))
         (values nil nil rest)))
     (values nil nil rest)))
-
 ;; Format a multi-capability spec list back into `(!a !b)` text for rendered doc comments.
 (def xar-fmt-cap-spec-list (xs acc)
   (if (null xs)
     (cat "(" (string-join (reverse acc) " ") ")")
     (xar-fmt-cap-spec-list (cdr xs) (cons (str (car xs)) acc))))
-
 ;; Render a single or list capability spec as readable Alien text for header comments.
 (def xar-fmt-cap-spec (c0)
   (cond
     ((symbolp c0) (str c0))
     ((pairp c0) (xar-fmt-cap-spec-list c0 nil))
     (t "")))
-
 ;; Split a refined return type `(T pred)` from a compound type expression while honoring local type parameters.
 (def xar-split-ret-refinement-tp (rawret stbl tpset mod-ctx)
   (if (and (pairp rawret) (xar-proper-list-p rawret)
@@ -1380,21 +1266,18 @@
          (values rawret nil nil))
         (t (values t0 t p0))))
     (values rawret nil nil)))
-
 ;; Peel an optional `-> RetType` annotation off the start of a function's body forms.
 (def xar-split-defun-body (rest)
   (if (and (pairp rest) (symbolp (car rest)) (eq (car rest) '->)
            (pairp (cdr rest)) (pairp (cddr rest)))
     (values t (cadr rest) (cddr rest))
     (values nil nil (if (null rest) (list nil) rest))))
-
 ;; Parse a function header's optional return type, capability/effect spec (honoring declared `evset`), contract clauses, and body.
 (def xar-split-defun-parts-ev (rest evset)
   (bind (has-ret ret-ty after-ret) (xar-split-defun-body rest)
     (bind (has-cap cap-spec rem) (xar-split-defun-cap-ev after-ret evset)
       (bind (reqs ens decs body) (xar-split-contracts-loop rem nil nil nil)
         (values has-ret ret-ty has-cap cap-spec reqs ens decs body)))))
-
 ;; Push elements of a (possibly dotted) S-expression onto an explicit worklist stack for
 ;; tail-recursive traversal.
 (def xar-push-list-rev (xs stk)
@@ -1402,7 +1285,6 @@
     ((null xs) stk)
     ((pairp xs) (xar-push-list-rev (cdr xs) (cons (car xs) stk)))
     (t (cons xs stk))))
-
 ;; Test whether a callee name is an mmap, Unix-socket, or streaming subprocess pipe I/O primitive
 ;; counted in the render summary banner.
 (def xar-is-io-builtin-p (hn)
@@ -1412,7 +1294,6 @@
       (equal hn "unix-close") (equal hn "proc-spawn")
       (equal hn "proc-write") (equal hn "proc-read-line")
       (equal hn "proc-wait")))
-
 ;; Tail-recursive AST walk counting effectful primitives (`sys-exec`, JIT, `spawn`, `pmap`,
 ;; mmap/socket I/O) outside quotes.
 (def xar-prescan-expr-loop (stk sx jt sp pm io)
@@ -1435,7 +1316,6 @@
                       (nio (if (xar-is-io-builtin-p hn) (fx+ io 1) io)))
                   (xar-prescan-expr-loop (xar-push-list-rev (cdr e) rem)
                     nsx njt nsp npm nio))))))))))
-
 ;; Check whether any field of a `data` variant sanitizes to a candidate JS/TS discriminant property
 ;; name.
 (def xar-data-fields-have-name-p (fields target kw)
@@ -1446,7 +1326,6 @@
         (if (equal fnm target)
           t
           (xar-data-fields-have-name-p (cdr fields) target kw))))))
-
 ;; Check whether any variant of an ADT already uses a candidate discriminant property name.
 (def xar-data-variants-have-field-p (variants target kw)
   (if (not (pairp variants))
@@ -1455,18 +1334,15 @@
       (if (and (pairp v) (xar-data-fields-have-name-p (cdr v) target kw))
         t
         (xar-data-variants-have-field-p (cdr variants) target kw)))))
-
 ;; Prepend `_` to the JS/TS ADT discriminant tag (`tag`, `_tag`, ...) until it avoids every variant
 ;; field name.
 (def xar-data-pick-dtag-loop (variants cand kw)
   (if (xar-data-variants-have-field-p variants cand kw)
     (xar-data-pick-dtag-loop variants (cat "_" cand) kw)
     cand))
-
 ;; Choose a collision-free discriminant property name (`tag` by default) for a JS/TS tagged-union ADT.
 (def xar-data-pick-dtag (variants)
   (xar-data-pick-dtag-loop variants "tag" (xar-kw-js)))
-
 ;; Mark which variant fields recursively reference the enclosing ADT so Rust rendering wraps them in
 ;; `Box<T>`.
 (def xar-data-self-flags (fields tlow acc)
@@ -1477,12 +1353,10 @@
                           (or (and (symbolp ty) (equal (string-downcase (str ty)) tlow))
                               (and (pairp ty) (symbolp (car ty)) (equal (string-downcase (str (car ty))) tlow))))))
         (xar-data-self-flags (cdr fields) tlow (cons is-self acc))))))
-
 ;; Record the original spelling only for tokens that contribute to the casing map.
 (def- xar-decl-case-put ((src str) (start i64) (end i64) (cases map)) -> map
   (let ((tok (sub src start end)))
     (put cases (string-downcase tok) tok)))
-
 ;; Single-pass raw-source scanner capturing original declaration casing of `data`, `struct`, and
 ;; variant names before reader case-folding.
 (def- xar-scan-decl-cases-loop ((src str) (idx i64) (n i64) (depth i64) (kind i64) (inmod bool) (quoted bool) (cases map)) -> map
@@ -1566,7 +1440,6 @@
                 (xar-scan-decl-cases-loop src end n depth 6 inmod nil (xar-decl-case-put src p end cases)))
                (t
                 (xar-scan-decl-cases-loop src end n depth kind inmod nil cases))))))))))
-
 ;; Build a lowercased-to-original-case map for type and variant declarations from raw Alien source
 ;; text.
 (def xar-scan-decl-cases (src)
@@ -1574,19 +1447,16 @@
     (map)
     (let ((n (len src)))
       (xar-scan-decl-cases-loop src (xar-skip-shebang src n) n 0 0 nil nil (map)))))
-
 ;; Advance past leading `;` comment delimiters so extracted docblock text begins at the comment body.
 (def xar-doc-strip-semi (s i end)
   (if (and (fx< i end) (fx= (at s i) 59))
     (xar-doc-strip-semi s (fx+ i 1) end)
     i))
-
 ;; Trim trailing CR bytes from CRLF comment lines so scanned docblocks stay LF-normalized.
 (def xar-doc-strip-cr (s i end)
   (if (and (fx> end i) (fx= (at s (fx- end 1)) 13))
     (xar-doc-strip-cr s i (fx- end 1))
     end))
-
 ;; Detect decorative divider lines (`===`, `---`, `***`, etc.) so section rules never attach as docblocks.
 (def xar-doc-divider-loop (s i n cnt)
   (if (fx>= i n)
@@ -1598,7 +1468,6 @@
         ((or (fx= c 61) (fx= c 45) (fx= c 95) (fx= c 42) (fx= c 126) (fx= c 35))
          (xar-doc-divider-loop s (fx+ i 1) n (fx+ cnt 1)))
         (t nil)))))
-
 ;; Strip comment delimiters and one optional space from a comment line, resetting pending lines on divider banners.
 (def xar-doc-add-comment-line (src i end pending)
   (let* ((e (xar-doc-strip-cr src i end))
@@ -1608,7 +1477,6 @@
     (if (xar-doc-divider-loop line 0 (len line) 0)
       nil
       (cons line pending))))
-
 ;; Tail-recursively check whether a slice contains only spaces, tabs, or CR bytes for docblock trimming.
 (def xar-doc-blank-loop (s i n)
   (if (fx>= i n)
@@ -1617,32 +1485,27 @@
       (if (or (fx= c 32) (fx= c 9) (fx= c 13))
         (xar-doc-blank-loop s (fx+ i 1) n)
         nil))))
-
 ;; Check whether a scanned docblock line is whitespace-only so outer blank lines can be stripped.
 (def xar-doc-blank-line-p (s)
   (xar-doc-blank-loop s 0 (len s)))
-
 ;; Drop leading blank lines from an accumulated docblock line list before finalizing it.
 (def xar-doc-trim-head (xs)
   (cond
     ((null xs) nil)
     ((xar-doc-blank-line-p (car xs)) (xar-doc-trim-head (cdr xs)))
     (t xs)))
-
 ;; Trim outer blank lines and restore top-to-bottom order for a collected docblock, returning nil if empty.
 (def xar-doc-finalize (pending)
   (let ((t1 (xar-doc-trim-head pending)))
     (if (null t1)
       nil
       (xar-doc-trim-head (reverse t1)))))
-
 ;; Finalize pending docblock lines and store them under a form's positional key when non-empty.
 (def xar-doc-put (docmap key pending)
   (let ((lines (xar-doc-finalize pending)))
     (if (null lines)
       docmap
       (put docmap key lines))))
-
 ;; Advance past whitespace and comments at docblock-eligible depths, collecting contiguous comment lines and resetting on blank lines.
 (def xar-doc-skip-ws (src i n at-bol pending)
   (if (fx>= i n)
@@ -1663,7 +1526,6 @@
            (xar-doc-skip-ws src nxt n t npend)))
         (t
          (values i pending))))))
-
 ;; Walk raw Alien source tracking paren depth and top-level `(module ...)` state to index contiguous docblocks
 ;; under `t:<idx>` (top-level) and `m:<mod>:<subidx>` (module-level) positional keys.
 (def xar-scan-docblocks-loop (src idx n depth mod-st top-idx sub-idx quoted at-bol pending docmap)
@@ -1741,14 +1603,12 @@
                   (xar-scan-docblocks-loop src end n 1 3 top-idx (fx+ sub-idx 1) nil nil nil docmap))
                  (t
                   (xar-scan-docblocks-loop src end n depth mod-st top-idx sub-idx nil nil nil docmap)))))))))))
-
 ;; Build a positional docblock map from raw Alien source text, returning an empty map for non-string or nil input.
 (def xar-scan-docblocks (src)
   (if (or (null src) (not (stringp src)))
     (map)
     (let ((n (len src)))
       (xar-scan-docblocks-loop src (xar-skip-shebang src n) n 0 0 0 0 nil t nil (map)))))
-
 ;; Compute the base PascalCase identifier for a type or variant, honoring original source casing when
 ;; scanned.
 (def xar-pascal-base-for (raw cases)
@@ -1756,7 +1616,6 @@
          (orig (let ((c (if (null cases) nil (get cases low))))
                  (if (null c) raw c))))
     (xar-pascal-loop orig 0 (len orig) t nil)))
-
 ;; Record declared generic value type parameters (excluding `!e` effect vars) and their Python TypeVar names in the symbol table.
 (def xar-add-tparams-map (tps stbl)
   (bind (vtps _evs) (xar-partition-tparams tps)
@@ -1770,7 +1629,6 @@
                (v0 (if (null oldv) (map) oldv))
                (v1 (xar-tparam-strs-to-set tvars v0)))
           (put (put (put stbl "__all_tparams" m1) "__all_tvar_names" v1) "__has_generics" t))))))
-
 ;; Register generated `<struct>-<field>` getters and `<struct>-with-<field>` updaters in an inline
 ;; module's definition set.
 (def xar-mod-add-struct-def-names (mdefs slow fnames)
@@ -1779,7 +1637,6 @@
     (let* ((fn (string-downcase (str (car fnames))))
            (d1 (put (put mdefs (cat slow "-" fn) t) (cat slow "-with-" fn) t)))
       (xar-mod-add-struct-def-names d1 slow (cdr fnames)))))
-
 ;; Register ADT variant constructors, `-p` predicates, and `<variant>-<field>` accessors in an inline
 ;; module's definition set.
 (def xar-mod-add-data-var-defs (mdefs variants)
@@ -1799,7 +1656,6 @@
                 (d1 (xar-mod-add-variant-field-defs d0 vlow fnames)))
            (xar-mod-add-data-var-defs d1 (cdr variants))))
         (t (xar-mod-add-data-var-defs mdefs (cdr variants)))))))
-
 ;; Register `<variant>-<field>` accessor names for one ADT variant in an inline module's definition
 ;; set.
 (def xar-mod-add-variant-field-defs (mdefs vlow fnames)
@@ -1807,7 +1663,6 @@
     mdefs
     (let ((fn (string-downcase (str (car fnames)))))
       (xar-mod-add-variant-field-defs (put mdefs (cat vlow "-" fn) t) vlow (cdr fnames)))))
-
 ;; Record an inline module's `(export ...)` symbols (or `*`/`:all` wildcard export) in the symbol
 ;; table.
 (def xar-prescan-mod-exps (args stbl mlow)
@@ -1822,7 +1677,6 @@
                    (m1 (put (if (null cur) (map) cur) low t)))
               (xar-prescan-mod-exps (cdr args) (put stbl (cat "__mod_exps_" mlow) m1) mlow))))
         (xar-prescan-mod-exps (cdr args) stbl mlow)))))
-
 ;; Add a lowercased value/function name to an inline module's `__mod_defs_<mod>` registry when inside
 ;; a module.
 (def xar-mod-put-def (stbl mod-pfx sym-low)
@@ -1830,7 +1684,6 @@
     stbl
     (let ((cur (get stbl (cat "__mod_defs_" mod-pfx))))
       (put stbl (cat "__mod_defs_" mod-pfx) (put (if (null cur) (map) cur) sym-low t)))))
-
 ;; Collect raw variant names of a `(data ...)` declaration in source order so renderers can emit
 ;; tag/class runtime dispatch checks across multi-impl trait forwarders.
 (def xar-data-var-raws (vs acc)
@@ -1842,7 +1695,6 @@
           ((symbolp v) (cons (str v) acc))
           ((and (pairp v) (symbolp (car v))) (cons (str (car v)) acc))
           (t acc))))))
-
 ;; Register every variant of a `data` ADT in the symbol table with its fields, owning ADT, recursion
 ;; flags, and PascalCase base.
 (def xar-prescan-data-variants (tlow variants stbl cases mod-pfx)
@@ -1880,27 +1732,21 @@
                 (st0 (put st00 (cat (if (null mod-pfx) "__top_type_" "__mod_type_") key) t)))
            (xar-prescan-data-variants tlow (cdr variants) st0 cases mod-pfx)))
         (t (xar-prescan-data-variants tlow (cdr variants) stbl cases mod-pfx))))))
-
 ;; Extract the `(impl ...)` form from a prescanned impl record vector `#(form impl-mod aliases unqual)`.
 (def xar-impl-rec-form (r)
   (if (vecp r) (at r 0) r))
-
 ;; Extract the enclosing inline module name (or `nil`) from a prescanned impl record.
 (def xar-impl-rec-mod (r)
   (if (vecp r) (at r 1) nil))
-
 ;; Extract the import-alias map from a prescanned impl record.
 (def xar-impl-rec-al (r)
   (if (vecp r) (at r 2) (map)))
-
 ;; Extract the unqualified-import map from a prescanned impl record.
 (def xar-impl-rec-uq (r)
   (if (vecp r) (at r 3) (map)))
-
 ;; Rebuild a scope env matching the module and import scope where impl record `r` was written.
 (def xar-impl-rec-env (r env)
   (vec (map) (map) (xar-env-kw env) (xar-impl-rec-mod r) (xar-impl-rec-al r) (xar-impl-rec-uq r)))
-
 ;; Extract alias (`__al_*`) or unqualified-import (`__uq_*`) submaps from a prescan `mod-ctx` map.
 (def xar-ctx-extract-pfx-loop (ks mod-ctx (pfx str) (plen i64) acc)
   (if (null ks)
@@ -1910,15 +1756,12 @@
         (if (and (fx> (len k) plen) (equal (sub k 0 plen) pfx))
           (put acc (sub k plen (len k)) (get mod-ctx k))
           acc)))))
-
 ;; Extract the alias map (`alias -> mod`) from a prescan `mod-ctx`.
 (def xar-ctx-aliases (mod-ctx)
   (if (null mod-ctx) (map) (xar-ctx-extract-pfx-loop (map-keys mod-ctx) mod-ctx "__al_" 5 (map))))
-
 ;; Extract the unqualified-import map (`sym -> mod`) from a prescan `mod-ctx`.
 (def xar-ctx-unqual (mod-ctx)
   (if (null mod-ctx) (map) (xar-ctx-extract-pfx-loop (map-keys mod-ctx) mod-ctx "__uq_" 5 (map))))
-
 ;; Resolve a surface trait name (`Ord`, `m/Ord`, `o/Ord`, or a bare slash-containing trait `|S/a|`) to its canonical key.
 (def xar-resolve-trait-key-raw ((traw str) curmod aliases unqual stbl) -> str
   (let* ((low (string-downcase traw))
@@ -1952,13 +1795,11 @@
            ((and (not (null uq-m)) (not (null stbl)) (xar-inline-mod-p uq-m stbl))
             (cat uq-m "/" low))
            (t low)))))))
-
 ;; Resolve a surface trait name in a rendering scope `env` to its canonical trait key.
 (def xar-resolve-trait-key-env ((traw str) env stbl) -> str
   (if (null env)
     (xar-resolve-trait-key-raw traw nil nil nil stbl)
     (xar-resolve-trait-key-raw traw (xar-env-curmod env) (xar-env-aliases env) (xar-env-unqual env) stbl)))
-
 ;; Resolve a surface trait name in a prescan `mod-ctx` to its canonical trait key.
 (def xar-resolve-trait-key-ctx ((traw str) mod-ctx stbl) -> str
   (if (null mod-ctx)
@@ -1995,7 +1836,6 @@
              ((and (not (null uq-m)) (not (null stbl)) (xar-inline-mod-p uq-m stbl))
               (cat uq-m "/" low))
              (t low))))))))
-
 ;; Resolve a surface method call head (`cmp`, `m/cmp`, `o/cmp`, or a bare slash method) to `(values canonical-trait-key bare-method-low)`.
 (def xar-method-trait-in ((raw str) env stbl)
   (if (null stbl)
@@ -2032,7 +1872,6 @@
                      (tm (if (null al) pfx (get-or al pfx pfx))))
                 (values (get stbl (cat "__trait_of_" tm "/" mem)) mem)))
              (t (values nil low)))))))))
-
 ;; Record each trait method's owning canonical trait key, module def entry, and lowercased name list.
 (def xar-prescan-trait-methods ((tkey str) mod-pfx ms stbl macc)
   (if (null ms)
@@ -2043,7 +1882,6 @@
            (s1 (if (has stbl k) stbl (put stbl k tkey)))
            (s2 (xar-mod-put-def s1 mod-pfx mlow)))
       (xar-prescan-trait-methods tkey mod-pfx (cdr ms) s2 (cons mlow macc)))))
-
 ;; Register a Wave-T9C `trait` declaration under its canonical key (`ord` or `m/ord`), its PascalCase
 ;; base, its method index, and its module's defs; dyn-used keys use integer key -2, out of source reach.
 (def xar-prescan-trait (f stbl cases mod-pfx)
@@ -2067,15 +1905,12 @@
                  (put s0 "__synth_defs" (xar-rev-set-add syn (map-get-or s0 "__synth_defs" (map)))))))
       (xar-prescan-trait-methods tkey mod-pfx (xar-trait-methods f)
         (xar-t15-register-projections f tkey s1) nil))))
-
 ;; Add every string of a list to a set map, the shape `__synth_defs` keeps its names in.
 (def- xar-rev-set-add (xs m)
   (if (null xs) m (xar-rev-set-add (cdr xs) (put m (car xs) t))))
-
 ;; Add a list of lowercased method names into an inline module's export map `exps`.
 (def xar-put-exp-list (ms exps)
   (if (null ms) exps (xar-put-exp-list (cdr ms) (put exps (car ms) t))))
-
 ;; Extend `__mod_exps_<mpfx>` with the methods of every exported trait declared in `mpfx`, matching
 ;; the compiler rule that `(export Ord)` exports `Ord`'s methods with it.
 (def xar-prescan-expand-trait-exps-loop (ks (mpfx str) stbl exps)
@@ -2084,7 +1919,6 @@
     (let ((ms (get stbl (cat "__trait_methods_" mpfx "/" (car ks)))))
       (xar-prescan-expand-trait-exps-loop (cdr ks) mpfx stbl
         (if (null ms) exps (xar-put-exp-list ms exps))))))
-
 ;; Apply trait-method export expansion to `__mod_exps_<mpfx>` after a module body finishes Pass 1.
 (def xar-prescan-expand-trait-exps (stbl (mpfx str))
   (let ((exps (get stbl (cat "__mod_exps_" mpfx))))
@@ -2092,7 +1926,6 @@
       stbl
       (put stbl (cat "__mod_exps_" mpfx)
         (xar-prescan-expand-trait-exps-loop (map-keys exps) mpfx stbl exps)))))
-
 ;; Register the per-impl function names an impl expands into, so module-scope resolution and name
 ;; mangling treat them exactly like hand-written top-level definitions.
 (def xar-prescan-impl-names (ds stbl mod-pfx)
@@ -2101,11 +1934,9 @@
     (bind (_fs fraw _tps) (xar-split-fn-hdr (cadr (car ds)))
       (xar-prescan-impl-names (cdr ds)
         (xar-mod-put-def stbl mod-pfx (string-downcase fraw)) mod-pfx))))
-
 ;; Length-prefixed sub-map key pairing a canonical trait key with its enclosing module name ("" at top level).
 (def- xar-impl-mod-key ((tkey str) mod-pfx) -> str
   (cat (str (len tkey)) ":" tkey ":" (if (null mod-pfx) "" mod-pfx)))
-
 ;; Prepend one `impl` record (carrying its source module and import context) to its canonical trait's
 ;; implementation list in O(1) (reversed once by `xar-finalize-prescan-impls`), update O(1) caches
 ;; under integer keys -3 (keys), -4 (last rec), -5 (last rec per mod), and -7 (impl lists) -- all
@@ -2127,7 +1958,6 @@
            (s1 (xar-mark-stub-defs (xar-impl-default-stub-lows f)
                  (xar-impl-base-raw-in tkey mod-pfx ty) s0)))
       (xar-prescan-impl-names (xar-impl-renamed-members-in f tkey mod-pfx) s1 mod-pfx))))
-
 ;; Reverse each accumulated impl list in sub-map `-7` back into source order once after prescan.
 (def- xar-rev-impl-lists ((keys xar-StrList) impls-m)
   (if (null keys)
@@ -2135,7 +1965,6 @@
     (let* ((tk (car keys))
            (xs (get impls-m tk)))
       (xar-rev-impl-lists (cdr keys) (put impls-m tk (reverse xs))))))
-
 ;; Finalize prescan impl lists in O(total impls) so source order is preserved without quadratic appends.
 (def- xar-finalize-prescan-impls (stats)
   (let* ((stbl (at stats 7))
@@ -2148,7 +1977,6 @@
              (stbl2 (put (put stbl -7 impls1) -3 rkeys)))
         (vec (at stats 0) (at stats 1) (at stats 2) (at stats 3)
           (at stats 4) (at stats 5) (at stats 6) stbl2 (vec-get-or stats 8 0))))))
-
 ;; O(1) check whether `(f, impl-mod)` is the last registered impl record of `tkey` in `stbl`.
 (def xar-impl-is-last-rec-stbl-p (f impl-mod (tkey str) stbl) -> bool
   (let* ((m (if (null stbl) nil (get stbl -4)))
@@ -2156,7 +1984,6 @@
     (or (null last)
         (and (equal f (xar-impl-rec-form last))
              (equal impl-mod (xar-impl-rec-mod last))))))
-
 ;; O(1) check whether `(f, impl-mod)` is the last registered impl record of `tkey` in `want-mod`.
 (def xar-impl-is-last-in-mod-stbl-p (f impl-mod want-mod (tkey str) stbl) -> bool
   (let* ((m (if (null stbl) nil (get stbl -5)))
@@ -2164,50 +1991,40 @@
     (and (not (null last))
          (equal f (xar-impl-rec-form last))
          (equal impl-mod (xar-impl-rec-mod last)))))
-
 ;; Record the expanded names of an impl's synthesized default stubs (`ord-i64-le`) under
 ;; `__stub_def_<name>`, so annotations can leave them out.
 (def- xar-mark-stub-defs (lows (base str) stbl)
   (if (null lows) stbl (xar-mark-stub-defs (cdr lows) base (put stbl (cat "__stub_def_" base "-" (car lows)) t))))
-
 ;; Trait declaration form registered under a canonical trait key (`"ord"` or `"m/ord"`), or `nil`.
 (def xar-trait-form-of (tkey stbl)
   (if (null stbl) nil (get stbl (cat "__trait_" tkey))))
-
 ;; Impl records `#(form impl-mod aliases unqual)` registered for a canonical trait key, in source order.
 (def xar-trait-impl-recs (tkey stbl)
   (let ((m (if (null stbl) nil (get stbl -7))))
     (if (mapp m) (get m tkey) nil)))
-
 ;; Impl AST forms registered for a canonical trait key, in source order.
 (def xar-trait-impls (tkey stbl)
   (xar-map-list (xar-trait-impl-recs tkey stbl) (lambda (r) (xar-impl-rec-form r))))
-
 ;; Accept a `struct`/`type`/`data` header that is a bare name symbol or a `(Name tparam ...)` list.
 (def- xar-core-m-type-hdr-p (hdr) -> bool
   (or (symbolp hdr) (and (pairp hdr) (symbolp (car hdr)))))
-
 ;; True when `recs` contains at least one impl record written inside `want-mod`.
 (def xar-trait-has-impl-in-mod-p (want-mod recs) -> bool
   (not (null (xar-filter recs (lambda (r) (equal (xar-impl-rec-mod r) want-mod))))))
-
 ;; Lowercased canonical trait key declaring a method key (`"cmp"` or `"m/cmp"`), or `nil`.
 (def xar-method-trait (mkey stbl)
   (if (null stbl) nil (get stbl (cat "__trait_of_" mkey))))
-
 ;; Enclosing inline module of canonical trait key `tkey` (nil for top-level traits, even when the trait name contains `/`).
 (def xar-trait-key-mod ((tkey str) stbl)
   (if (and (not (null stbl)) (has stbl (cat "__trait_mod_" tkey)))
     (let ((m (get stbl (cat "__trait_mod_" tkey))))
       (if (equal m "") nil m))
     (xar-key-mod tkey)))
-
 ;; Unqualified base name of canonical trait key `tkey`, preserving literal `/` inside a declared trait name.
 (def xar-trait-key-base ((tkey str) stbl) -> str
   (if (and (not (null stbl)) (has stbl (cat "__trait_base_" tkey)))
     (get stbl (cat "__trait_base_" tkey))
     (xar-key-base tkey)))
-
 ;; True when a trait `tkey` may own the monomorphic forwarder of method `mlow` in its declaring module:
 ;; that module must not define `mlow` as an ordinary function, and no earlier trait in that module
 ;; may declare the same method.
@@ -2217,7 +2034,6 @@
     (and (not (has stbl (cat "__def_name_" mkey)))
          (let ((owner (xar-method-trait mkey stbl)))
            (or (null owner) (equal owner tkey))))))
-
 ;; Rendered trait name for a target identifier namespace, honoring module qualification in Py/JS
 ;; (`M__Ord`), TS (`Ord` / `m.Ord`), and Rust (`Ord` / `crate::m::Ord` / `crate::Ord`).
 (def xar-trait-pascal-in ((traw str) env stbl kw (lang str)) -> str
@@ -2238,7 +2054,6 @@
       ((equal lang "rust")
        (if (equal cm tmod) pbase (cat "crate::" (xar-fmt-mod-path tmod "rust" kw) "::" pbase)))
       (t pbase))))
-
 ;; First pre-scan pass registering inline modules, exports, defs, `struct`/`data` headers, type
 ;; parameters, and ADT variants.
 (def xar-prescan-type-hdrs-loop (forms stbl cases mod-pfx)
@@ -2319,11 +2134,9 @@
                       (st4 (xar-prescan-data-variants tlow (cddr f) st3 cases mod-pfx)))
                  (xar-prescan-type-hdrs-loop rem (put st4 "__has_adt" t) cases mod-pfx))))
             (t (xar-prescan-type-hdrs-loop rem stbl cases mod-pfx))))))))
-
 ;; Create a module-resolution context map seeded with the current inline module name (if any).
 (def xar-mod-ctx-empty (curmod)
   (if (null curmod) (map) (put (map) "__curmod" curmod)))
-
 ;; Bind explicitly listed `:only` imported symbols to their source module in a pre-scan module
 ;; context.
 (def xar-mod-ctx-add-only (ctx tm xs)
@@ -2334,20 +2147,17 @@
        (put ctx (cat "__uq_" (string-downcase (str (car xs)))) tm)
        tm (cdr xs)))
     (t ctx)))
-
 ;; Bind all exported or defined symbols of an imported inline module into a pre-scan module context.
 (def xar-mod-ctx-add-all-mod (ctx tm mdefs)
   (if (null mdefs)
     ctx
     (xar-mod-ctx-add-only-keys ctx tm (map-keys mdefs))))
-
 ;; Tail-recursively register a list of lowercased member keys as unqualified imports from a target
 ;; module.
 (def xar-mod-ctx-add-only-keys (ctx tm ks)
   (if (null ks)
     ctx
     (xar-mod-ctx-add-only-keys (put ctx (cat "__uq_" (car ks)) tm) tm (cdr ks))))
-
 ;; Update a pre-scan module context with an `(import ...)` form's alias (`:as`), `:only` filter, or
 ;; whole-module exports.
 (def xar-mod-ctx-apply-import (ctx f stbl)
@@ -2367,7 +2177,6 @@
                (if (not (null exps))
                  (xar-mod-ctx-add-all-mod c1 tm exps)
                  (xar-mod-ctx-add-all-mod c1 tm (if (null stbl) nil (get stbl (cat "__mod_defs_" tm)))))))))))))
-
 ;; Second pre-scan pass resolving `struct` field lists (now that all type headers are known) and
 ;; registering struct accessors.
 (def xar-prescan-type-fields-loop (forms stbl mod-ctx mod-pfx)
@@ -2406,7 +2215,6 @@
                                  (xar-mod-add-struct-def-names md0 slow fnames))))))
                  (xar-prescan-type-fields-loop rem st0 mod-ctx mod-pfx))))
             (t (xar-prescan-type-fields-loop rem stbl mod-ctx mod-pfx))))))))
-
 ;; Extract refinement predicate expressions from typed function parameters so effect pre-scanning
 ;; inspects them too.
 (def xar-prescan-param-preds (ps acc)
@@ -2416,7 +2224,6 @@
      (bind (_sym _ht _ty hp pred) (xar-split-typed-param (car ps))
        (xar-prescan-param-preds (cdr ps) (if hp (cons pred acc) acc))))
     (t (reverse acc))))
-
 ;; Third pre-scan pass counting functions, types, effectful definitions, and effectful primitives
 ;; across top-level and module bodies.
 (def xar-prescan-top-loop-mod (forms df st ef sx jt sp pm io stbl cases mod-ctx mod-pfx)
@@ -2478,13 +2285,11 @@
                  (bind (nsx njt nsp npm nio)
                      (xar-prescan-expr-loop (list f) sx jt sp pm io)
                    (xar-prescan-top-loop-mod rem df st ef nsx njt nsp npm nio stbl cases mod-ctx mod-pfx)))))))))))
-
 ;; Continue the top-level pre-scan over REM from the counters and symbol table a nested module or
 ;; impl-body pre-scan returned as #(df st ef sx jt sp pm stbl io).
 (def- xar-core-m-prescan-resume (rem mres cases mod-ctx mod-pfx)
   (xar-prescan-top-loop-mod rem (at mres 0) (at mres 1) (at mres 2) (at mres 3) (at mres 4) (at mres 5) (at mres 6)
     (at mres 8) (at mres 7) cases mod-ctx mod-pfx))
-
 ;; Record every variadic `&rest` function as `__varfn_<key>` -> fixed leading parameter count, so a
 ;; target without variadics (Rust) can pack a call's trailing arguments into the single tail argument
 ;; its rendered parameter list declares.
@@ -2513,7 +2318,6 @@
                    (if (fx>= k 0) (put stbl (cat "__varfn_" key) k) stbl)
                    mod-pfx))))
             (t (xar-prescan-varfns-loop rem stbl mod-pfx))))))))
-
 ;; Fixed leading parameter count of a `(lambda (... &rest tail) ...)` form, or -1 when the
 ;; expression is not a variadic lambda, so a target without variadic closures can pack its tail.
 (def xar-lambda-rest-k (e)
@@ -2522,7 +2326,6 @@
            (pairp (cdr e)) (pairp (cadr e)))
     (xar-fn-fixed-arity (cadr e) nil 0)
     -1))
-
 ;; Record one local binder in the `__lamvar_` table, poisoning the entry to -1 as soon as the same
 ;; name is bound twice with different shapes so no call site is ever packed on a guess.
 (def xar-prescan-lamvars-put (stbl nm k)
@@ -2532,7 +2335,6 @@
       ((null prev) (put stbl key k))
       ((fx= prev k) stbl)
       (t (put stbl key -1)))))
-
 ;; Record every `let`/`let*`/`bind` binder, mapping a name bound to a variadic `&rest` lambda to its
 ;; fixed arity and poisoning every other binder of that name.
 (def xar-prescan-lamvars-binds (bs stbl)
@@ -2545,7 +2347,6 @@
                  ((and (symbolp b) (not (null b))) (xar-prescan-lamvars-put stbl (str b) -1))
                  (t stbl))))
       (xar-prescan-lamvars-binds (cdr bs) s1))))
-
 ;; Poison every function or lambda parameter name, since a parameter holding a closure carries no
 ;; statically known rest arity.
 (def xar-prescan-lamvars-params (ps stbl)
@@ -2558,12 +2359,10 @@
                  (t nil)))
            (s1 (if (null nm) stbl (xar-prescan-lamvars-put stbl nm -1))))
       (xar-prescan-lamvars-params (cdr ps) s1))))
-
 ;; Push a form's children onto the pre-scan work list, skipping the improper lists the typed
 ;; append rejects (quoted dotted pairs reach this walk as ordinary data).
 (def xar-prescan-lamvars-push (xs rem)
   (if (xar-proper-list-p xs) (xar-append-fast xs rem) rem))
-
 ;; Walk every form recording which local names always hold a variadic `&rest` lambda, so Rust, C++20
 ;; and Erlang can pack the trailing arguments of a `funcall` on such a name into the single list or
 ;; vector parameter their rendered closure signature declares.
@@ -2594,7 +2393,6 @@
                 (xar-prescan-lamvars-params (car (cddr f)) stbl)))
              ((xar-str-eq2 hn "quote" "quasiquote") (xar-prescan-lamvars-loop rem stbl))
              (t (xar-prescan-lamvars-loop (xar-prescan-lamvars-push (cdr f) rem) stbl)))))))))
-
 ;; Fixed leading parameter count of the variadic `&rest` lambda a `funcall` targets, whether written
 ;; inline or named by a local binding the pre-scan proved always holds one; -1 when neither applies.
 (def xar-lamvar-call-k (callee stbl)
@@ -2604,13 +2402,11 @@
       ((or (null stbl) (null callee) (not (symbolp callee))) -1)
       (t (let ((hit (get stbl (cat "__lamvar_" (string-downcase (str callee))))))
            (if (null hit) -1 hit))))))
-
 ;; Push every element of a form onto the length-indexed-vector scan worklist paired with its active type-param set.
 (def xar-sized-vec-push (f tpset stk)
   (if (not (pairp f))
     stk
     (xar-sized-vec-push (cdr f) tpset (cons (cons (car f) tpset) stk))))
-
 ;; Extract the enclosing declaration's value type-parameter set when a form introduces a generic header,
 ;; so `(vec a 4)` inside `(def (f a) ...)` / `(struct (S a) ...)` / `(data (D a) ...)` / `(type (T a) ...)`
 ;; is recognized as a length-indexed vector and emits Python's `from typing import Annotated`.
@@ -2632,7 +2428,6 @@
            cur-tpset))
         (t cur-tpset)))
     cur-tpset))
-
 ;; Recognize a length-indexed vector annotation (`(vec T N)`, `(pvec T N)`, `(f64-vec N)`, ...), using
 ;; the element type (under the active generic `tpset`) to reject value forms such as `(vec 1 2)`.
 (def xar-sized-vec-form-p (f stbl tpset)
@@ -2649,7 +2444,6 @@
                        (fx> (len (xar-t12-vec-tail-len-sym args stbl tpset)) 0))
                    (xar-is-type-expr-ctx-p (car args) stbl (if (null tpset) (map) tpset) nil)))
              (t nil))))))
-
 ;; Flag programs that annotate a length-indexed vector anywhere, so the Python view imports
 ;; `Annotated` exactly when its `Annotated[list[T], N]` annotations need the name.
 (def xar-prescan-sized-vec-loop (stk stbl)
@@ -2663,7 +2457,6 @@
         ((not (pairp f)) (xar-prescan-sized-vec-loop rem stbl))
         ((xar-sized-vec-form-p f stbl tpset) (put stbl "__has_sized_vec" t))
         (t (xar-prescan-sized-vec-loop (xar-sized-vec-push f (xar-sized-vec-child-tpset f tpset) rem) stbl))))))
-
 ;; Run the four-phase pre-scan (type headers, struct fields, variadic functions, effect/def counts)
 ;; and return the summary stats vector.
 (def xar-prescan-top-loop (forms df st ef sx jt sp pm io stbl cases)
@@ -2675,15 +2468,12 @@
          (s5 (xar-prescan-sized-vec-loop (list (cons forms nil)) s4))
          (s6 (xar-t12-prescan-flags forms s5)))
     (xar-prescan-top-loop-mod forms df st ef sx jt sp pm io s6 cases (map) nil)))
-
 ;; Pre-scan parsed forms using a pre-extracted raw-source declaration casing table.
 (def xar-prescan-with-cases (forms cases)
   (xar-finalize-prescan-impls (xar-prescan-top-loop forms 0 0 0 0 0 0 0 0 (map) cases)))
-
 ;; Pre-scan parsed forms with an empty casing table when original source text is unavailable.
 (def xar-prescan (forms)
   (xar-prescan-with-cases forms (map)))
-
 ;; Format non-zero effect counts (`sys-exec`, `xa-jit-call`, `spawn`, `pmap`, `io`) into a
 ;; comma-separated banner summary.
 (def xar-format-effects ((stats vec))
@@ -2700,14 +2490,12 @@
     (if (null p1)
       nil
       (string-join p1 ", "))))
-
 ;; Emit deduplicated `T = TypeVar("T")` declarations for all generic TypeVar names used in a Python rendering.
 (def xar-render-py-tvar-names ((vs xar-StrList) (acc xar-StrList)) -> str
   (if (null vs)
     (bytes-concat (reverse acc))
     (let ((tv (car vs)))
       (xar-render-py-tvar-names (cdr vs) (cons (cat tv " = TypeVar(\"" tv "\")\n") acc)))))
-
 ;; Emit the target-language file header banner (summary stats, effects, JS BigInt note, and Python
 ;; dataclass/typing imports).
 (def xar-render-banner (stats lang)

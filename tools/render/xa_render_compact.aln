@@ -1,6 +1,5 @@
 ;;; Mechanical Alien-to-Alien rerenderer that reflows source into the compact dialect
 ;;; while preserving comments and semantics.
-
 ;; Return true when symbol `x` equals any of the listed quoted symbols (evaluating `x` once).
 (defmacro xar-cs-m-sym-in (x &rest syms)
   (let ((go (lambda (self v xs acc)
@@ -9,7 +8,6 @@
                 (funcall self self v (cdr xs) (cons `(eq ,v ',(car xs)) acc))))))
     `(let ((x# ,x))
        (or ,@(funcall go go `x# syms nil)))))
-
 ;; Only aliases whose behaviour is identical for EVERY input (including ill-typed ones and
 ;; error messages) may be canonicalized: verified against the compiler.  The polymorphic
 ;; 1-token forms len/at/put/str/sym/int are NOT equivalent to the typed builtins
@@ -21,20 +19,17 @@
     ("string-append" 'cat) ("substring" 'sub) ("map-get" 'get)
     ("map-get-or" 'get-or) ("map-has" 'has) ("map-del" 'del)
     (else nil)))
-
 ;; Record a non-wildcard bound symbol in the compact rewriter's lexical shadow set.
 (def xar-compact-bind-sym (sym bound)
   (if (symbolp sym)
     (let ((nm (str sym)))
       (if (equal nm "_") bound (put bound nm t)))
     bound))
-
 ;; Extract the variable symbol from a possibly typed `let` binder and add it to the lexical shadow
 ;; set.
 (def xar-compact-bind-lhs (lhs bound)
   (bind (sym _ht _ty) (xar-split-let-lhs lhs)
     (xar-compact-bind-sym sym bound)))
-
 ;; Add all parameter symbols (including rest parameters) of a `def`/`lambda` to the compact rewriter's
 ;; shadow set.
 (def xar-compact-bind-params (ps bound)
@@ -45,7 +40,6 @@
        (xar-compact-bind-params (cdr ps) (xar-compact-bind-sym sym bound))))
     ((symbolp ps) (xar-compact-bind-sym ps bound))
     (t bound)))
-
 ;; Recursively compact refinement predicates inside typed parameter declarations while leaving plain
 ;; parameters untouched.
 (def xar-compact-params-list-ctx (ps bound stbl mod-ctx acc)
@@ -58,7 +52,6 @@
            (cons (list sym ty (xar-compact-expr-ctx pred bound stbl mod-ctx)) acc))
          (xar-compact-params-list-ctx (cdr ps) bound stbl mod-ctx (cons (car ps) acc)))))
     (t (xar-rev-append acc ps))))
-
 ;; Add all destructured binder variables of an `mv-let`/`bind` form to the compact rewriter's shadow
 ;; set.
 (def xar-compact-bind-var-list (vars bound)
@@ -68,7 +61,6 @@
      (xar-compact-bind-var-list (cdr vars) (xar-compact-bind-lhs (car vars) bound)))
     ((symbolp vars) (xar-compact-bind-sym vars bound))
     (t bound)))
-
 ;; Collect lexical binders introduced by a list of match sub-patterns for the compact rewriter.
 (def xar-compact-pat-bind-list (pats bound)
   (cond
@@ -76,7 +68,6 @@
     ((pairp pats)
      (xar-compact-pat-bind-list (cdr pats) (xar-compact-pat-bind (car pats) bound)))
     (t (xar-compact-pat-bind pats bound))))
-
 ;; Record bindings introduced by `(record (:k) (:k pat) (:k :opt pat [dflt]) (:k :default e) &open rest)` field specs.
 (def- xar-compact-rec-pat-bind (fs bound)
   (if (not (pairp fs))
@@ -102,7 +93,6 @@
           ((and (symbolp f) (not (null f)) (not (equal (string-downcase (str f)) "&open")))
            (xar-compact-pat-bind f bound))
           (t bound))))))
-
 ;; Record variable symbols bound by a `match` pattern (skipping literals, quotes, `_`, `nil`, `t`) so
 ;; body rewrites respect shadowing.
 (def xar-compact-pat-bind (pat bound)
@@ -121,14 +111,12 @@
      (xar-compact-rec-pat-bind (cdr pat) bound))
     ((symbolp (car pat)) (xar-compact-pat-bind-list (cdr pat) bound))
     (t bound)))
-
 ;; Apply semantics-preserving compact canonicalization to every expression in a list.
 (def xar-compact-expr-list-ctx (xs bound stbl mod-ctx acc)
   (if (null xs)
     (reverse acc)
     (xar-compact-expr-list-ctx (cdr xs) bound stbl mod-ctx
       (cons (xar-compact-expr-ctx (car xs) bound stbl mod-ctx) acc))))
-
 ;; Compact parallel `let`/`par-let` binding RHS expressions under the outer shadow set while
 ;; accumulating newly bound names.
 (def xar-compact-let-bnds-ctx (bnds outer-bound cur-bound stbl mod-ctx acc)
@@ -142,7 +130,6 @@
                (nbound (xar-compact-bind-lhs lhs cur-bound)))
           (xar-compact-let-bnds-ctx (cdr bnds) outer-bound nbound stbl mod-ctx (cons nb acc)))
         (xar-compact-let-bnds-ctx (cdr bnds) outer-bound (xar-compact-bind-lhs b cur-bound) stbl mod-ctx (cons b acc))))))
-
 ;; Compact sequential `let*` bindings, extending the lexical shadow set after each binding.
 (def xar-compact-letstar-bnds-ctx (bnds bound stbl mod-ctx acc)
   (if (null bnds)
@@ -155,7 +142,6 @@
                (nbound (xar-compact-bind-lhs lhs bound)))
           (xar-compact-letstar-bnds-ctx (cdr bnds) nbound stbl mod-ctx (cons nb acc)))
         (xar-compact-letstar-bnds-ctx (cdr bnds) (xar-compact-bind-lhs b bound) stbl mod-ctx (cons b acc))))))
-
 ;; Compact every test and body expression across all `(cond ...)` clauses.
 (def xar-compact-cond-clauses-ctx (clauses bound stbl mod-ctx acc)
   (if (null clauses)
@@ -165,7 +151,6 @@
         (xar-compact-cond-clauses-ctx (cdr clauses) bound stbl mod-ctx
           (cons (xar-compact-expr-list-ctx cl bound stbl mod-ctx nil) acc))
         (xar-compact-cond-clauses-ctx (cdr clauses) bound stbl mod-ctx (cons cl acc))))))
-
 ;; Compact `case` clause bodies while leaving the literal key patterns in clause heads untouched.
 (def xar-compact-case-clauses-ctx (clauses bound stbl mod-ctx acc)
   (if (null clauses)
@@ -175,7 +160,6 @@
         (let ((ncl (cons (car cl) (xar-compact-expr-list-ctx (cdr cl) bound stbl mod-ctx nil))))
           (xar-compact-case-clauses-ctx (cdr clauses) bound stbl mod-ctx (cons ncl acc)))
         (xar-compact-case-clauses-ctx (cdr clauses) bound stbl mod-ctx (cons cl acc))))))
-
 ;; Compact `match` clause `:when` guards and bodies under each clause's pattern-extended shadow set.
 (def xar-compact-match-clauses-ctx (clauses bound stbl mod-ctx acc)
   (if (null clauses)
@@ -190,7 +174,6 @@
                         (cons pat body2))))
             (xar-compact-match-clauses-ctx (cdr clauses) bound stbl mod-ctx (cons ncl acc))))
         (xar-compact-match-clauses-ctx (cdr clauses) bound stbl mod-ctx (cons cl acc))))))
-
 ;; Compact `recv-match` `:after` timeout clauses and pattern-guarded message clauses.
 (def xar-compact-recv-clauses-ctx (clauses bound stbl mod-ctx acc)
   (if (null clauses)
@@ -213,7 +196,6 @@
                           (cons pat body2))))
               (xar-compact-recv-clauses-ctx (cdr clauses) bound stbl mod-ctx (cons ncl acc)))))
         (xar-compact-recv-clauses-ctx (cdr clauses) bound stbl mod-ctx (cons cl acc))))))
-
 ;; Compact a function/lambda's optional return refinement predicate (with `result` bound and local
 ;; type parameters), capability/effect header, and body forms.
 (def xar-compact-ret-rest-tp-ev (rest bound stbl tpset evset mod-ctx)
@@ -237,17 +219,14 @@
                         (list rbase (xar-compact-expr-ctx rpred (put bound "result" t) stbl mod-ctx))
                         raw-ret)))
             (cons '-> (cons nret with-cap))))))))
-
 ;; Compact a function/lambda's optional return refinement predicate (with `result` bound and local
 ;; type parameters), static capability header, and body forms.
 (def xar-compact-ret-rest-tp (rest bound stbl tpset mod-ctx)
   (xar-compact-ret-rest-tp-ev rest bound stbl tpset nil mod-ctx))
-
 ;; Compact a function/lambda's optional return refinement predicate (with `result` bound), capability
 ;; header, and body forms.
 (def xar-compact-ret-rest-ctx (rest bound stbl mod-ctx)
   (xar-compact-ret-rest-tp rest bound stbl nil mod-ctx))
-
 ;; Quasiquote depth-aware walker for AST compact rewriting (Sol-5):
 ;; never rewrites heads or keywords inside quasiquoted data; only rewrites active unquoted code at depth 1.
 (def xar-compact-qq-ctx (expr depth bound stbl mod-ctx)
@@ -268,20 +247,17 @@
     (t
      (cons (xar-compact-qq-ctx (car expr) depth bound stbl mod-ctx)
            (xar-compact-qq-ctx (cdr expr) depth bound stbl mod-ctx)))))
-
 ;; AST-level compact canonicalizer rewriting exact aliases (`mv-let`->`bind`, 0-arg `make-map`->`map`,
 ;; Strip any leading `mod/` prefix from a symbol name so qualified `lib/macros.aln` binders are recognized.
 (def- xar-compact-base-name ((s str)) -> str
   (let ((n (len s)))
     (xar-compact-base-name-loop s (fx- n 1) n)))
-
 ;; Tail-recursive backward scan for `/` in `xar-compact-base-name`.
 (def- xar-compact-base-name-loop ((s str) (i i64) (n i64)) -> str
   (cond
     ((fx< i 0) s)
     ((fx= (byte s i) 47) (sub s (fx+ i 1) n))
     (t (xar-compact-base-name-loop s (fx- i 1) n))))
-
 ;; Rewrite `let-some` / `let-result` (both standard and 2-ctor forms) with sequential `let*` scoping.
 (def- xar-compact-let-adt-ctx (hd args bound stbl mod-ctx)
   (cond
@@ -292,7 +268,6 @@
      (bind (bnds2 bound2) (xar-compact-letstar-bnds-ctx (cadr args) bound stbl mod-ctx nil)
        (cons hd (cons (car args) (cons bnds2 (xar-compact-expr-list-ctx (cddr args) bound2 stbl mod-ctx nil))))))
     (t (cons hd (xar-compact-expr-list-ctx args bound stbl mod-ctx nil)))))
-
 ;; Compact single-binding `(x e)` or multi-binding `((x e) ((y T) e2) ...)` `if-some`/`when-some`/`if-let`/`when-let`.
 (def- xar-compact-some-form-ctx (hd bhn args bound stbl mod-ctx)
   (let* ((bnds (car args))
@@ -309,7 +284,6 @@
                          (cons (xar-compact-expr-ctx (cadr rest) bound stbl mod-ctx)
                                (xar-compact-expr-list-ctx (cddr rest) bound stbl mod-ctx nil)))))
         (cons hd (cons nbnds (xar-compact-expr-list-ctx rest bound2 stbl mod-ctx nil)))))))
-
 ;; Canonicalize an expression AST by rewriting long-form builtins (`defun`->`def`, `mv-let`->`bind`,
 ;; `string-append`->`cat`, etc.) while respecting lexical shadowing.
 (def xar-compact-expr-ctx (expr bound stbl mod-ctx)
@@ -400,7 +374,6 @@
                            ren
                            hd)))
                (cons nhd (xar-compact-expr-list-ctx args bound stbl mod-ctx nil))))))))))
-
 ;; Canonicalize top-level declarations (`defun`->`def`, `defun-local`->`def-`, `defstruct`->`struct`)
 ;; with top-level shadow bindings seeded in `top-bound`.
 (def xar-compact-top-form-ctx-b (f top-bound stbl mod-ctx)
@@ -458,7 +431,6 @@
          (let ((mpfx (string-downcase (str (cadr f)))))
            (cons 'module (cons (cadr f) (xar-compact-forms-ctx-loop (cddr f) top-bound stbl (xar-mod-ctx-empty mpfx) nil)))))
         (t (xar-compact-expr-ctx f top-bound stbl mod-ctx))))))
-
 ;; Inner loop for `xar-compact-forms-ctx` carrying top-level shadow bindings across forms.
 (def xar-compact-forms-ctx-loop (forms top-bound stbl mod-ctx acc)
   (if (null forms)
@@ -469,12 +441,10 @@
                     mod-ctx)))
       (xar-compact-forms-ctx-loop (cdr forms) top-bound stbl mctx2
         (cons (xar-compact-top-form-ctx-b f top-bound stbl mod-ctx) acc)))))
-
 ;; Canonicalize a sequence of top-level forms while propagating `(import ...)` context and
 ;; top-level user definitions (`def`/`defmacro`/`data`/`struct`) for shadow-safe renaming.
 (def xar-compact-forms-ctx (forms stbl mod-ctx acc)
   (xar-compact-forms-ctx-loop forms (xar-cs-collect-topfns forms) stbl mod-ctx acc))
-
 ;; Tail-recursive flat formatter (handles strings with escapes, 'quote, #(vec), dotted pairs)
 ;; Split a cons chain into its reversed proper elements and dotted tail, stopping before
 ;; `__xa_vec_lit` tails.
@@ -482,7 +452,6 @@
   (if (and (pairp cur) (not (and (symbolp (car cur)) (eq (car cur) '__xa_vec_lit))))
     (xar-fmt-collect-list (cdr cur) (cons (car cur) acc))
     (cons acc cur)))
-
 ;; Push reversed list elements separated by spaces onto the flat formatter's explicit work stack.
 (def xar-fmt-push-rev-elems (relems stk)
   (if (null relems)
@@ -491,7 +460,6 @@
            (s1 (cons (cons 1 (car relems)) stk))
            (s2 (if (null nxt) s1 (cons (cons 0 " ") s1))))
       (xar-fmt-push-rev-elems nxt s2))))
-
 ;; Tail-recursive stack machine serializing an S-expression onto a single line with escaped strings,
 ;; `'quote`, `#(vec)`, and dotted pairs.
 (def xar-fmt-compact-flat-loop (stk out)
@@ -568,11 +536,9 @@
               (xar-fmt-compact-flat-loop s3 (cons "(" out))))))
         (t
          (xar-fmt-compact-flat-loop rem (cons (format-sexp item) out)))))))
-
 ;; Format an S-expression as a single flat canonical line.
 (def xar-fmt-compact-flat (val)
   (xar-fmt-compact-flat-loop (list (cons 1 val)) nil))
-
 ;; Prevent single-line collapsing when an empty parameter/binding list (`nil`) must print as `()` via
 ;; multi-line formatting.
 (def xar-fmt-compact-has-empty-bindlist-p (node)
@@ -586,18 +552,15 @@
          (and (pairp (cdr node)) (null (cadr node))))
         (t nil)))
     nil))
-
 ;; Format a parameter or binder list, printing empty `nil` as `()` instead of `nil`.
 (def xar-fmt-compact-params (ps)
   (if (null ps) "()" (xar-fmt-compact-flat ps)))
-
 ;; Format a sequence of indented child forms separated by a precomputed newline-and-padding string.
 (def xar-fmt-compact-items (items col sep acc)
   (if (null items)
     (bytes-concat (reverse acc))
     (let ((s (xar-fmt-compact-node (car items) col)))
       (xar-fmt-compact-items (cdr items) col sep (cons s (cons sep acc))))))
-
 ;; Pretty-print a `let`/`let*` binding pair on one line if it fits within column limits, or break
 ;; before its RHS.
 (def xar-fmt-compact-binding (b bcol)
@@ -613,7 +576,6 @@
            (cat "(" lhs-s "\n" (xar-spaces-loop (fx+ bcol 2) nil)
              (xar-fmt-compact-node rhs (fx+ bcol 2)) ")"))))
       (t bflat))))
-
 ;; Pretty-print a `let`/`let*` binding list with each binding aligned at the opening binding column.
 (def xar-fmt-compact-bindings (bnds bcol first acc)
   (if (null bnds)
@@ -621,7 +583,6 @@
     (let* ((bs (xar-fmt-compact-binding (car bnds) bcol))
            (pfx (if first "" (cat "\n" (xar-spaces-loop bcol nil)))))
       (xar-fmt-compact-bindings (cdr bnds) bcol nil (cons bs (cons pfx acc))))))
-
 ;; Pretty-print a `cond`/`case`/`match` clause flat when short, or with indented body lines when long.
 (def xar-fmt-compact-clause (cl col)
   (let ((cflat (xar-fmt-compact-flat cl)))
@@ -633,14 +594,12 @@
               (body-s (xar-fmt-compact-items (cdr cl) (fx+ col 2) sep nil)))
          (cat "(" head-s body-s ")")))
       (t cflat))))
-
 ;; Pretty-print a sequence of `cond`/`case`/`match` clauses separated by a newline and indentation.
 (def xar-fmt-compact-clauses (clauses col sep acc)
   (if (null clauses)
     (bytes-concat (reverse acc))
     (let ((cs (xar-fmt-compact-clause (car clauses) col)))
       (xar-fmt-compact-clauses (cdr clauses) col sep (cons cs (cons sep acc))))))
-
 ;; Pretty-print `def`/`def-`/`defun`/`lambda` keeping name, params, optional `-> RetType`, and
 ;; capability/effect spec on the header line.
 (def xar-fmt-compact-defun (hn node col)
@@ -673,7 +632,6 @@
          (bcol (fx+ col 2))
          (sep (cat "\n" (xar-spaces-loop bcol nil))))
     (cat hdr (xar-fmt-compact-items body bcol sep nil) ")")))
-
 ;; Pretty-print `let`/`par-let`/`let*` with column-aligned bindings and 2-space indented body forms.
 (def xar-fmt-compact-let (hn node col)
   (let* ((bnds (cadr node))
@@ -690,7 +648,6 @@
          (body-col (fx+ col 2))
          (sep (cat "\n" (xar-spaces-loop body-col nil))))
     (cat "(" hn " " bnds-s (xar-fmt-compact-items body body-col sep nil) ")")))
-
 ;; Pretty-print `bind`/`mv-let`, keeping short producer expressions on the header line and wrapping
 ;; long ones.
 (def xar-fmt-compact-bind (hn node col)
@@ -706,7 +663,6 @@
                    (cat " " pflat)
                    (cat sep (xar-fmt-compact-node prod bcol)))))
     (cat "(" hn " " vars-s prod-s (xar-fmt-compact-items body bcol sep nil) ")")))
-
 ;; Pretty-print `(if test then else)` with the test on the header line and branches indented by 2
 ;; spaces.
 (def xar-fmt-compact-if (node col)
@@ -724,7 +680,6 @@
                   ""
                   (cat sep (xar-fmt-compact-node (car els-rest) bcol)))))
     (cat "(if " tst-s thn-s els-s ")")))
-
 ;; Break a `trait` or `impl` across lines while keeping its header flat on the first line: the trait
 ;; header with any `:super` operand, or the impl header with a parameterized impl's constraint list.
 (def xar-fmt-compact-trait-impl (node col) -> str
@@ -739,17 +694,14 @@
          (sep (cat "\n" (xar-spaces-loop bcol nil))))
     (cat "(" (string-join (xar-map-list (xar-take-n node nhead nil) (lambda (x) (xar-fmt-compact-flat x))) " ")
       (xar-fmt-compact-items (xar-drop-n node nhead) bcol sep nil) ")")))
-
 ;; List remaining after dropping the first `n` elements.
 (def- xar-drop-n (xs (n i64))
   (if (or (fx<= n 0) (not (pairp xs))) xs (xar-drop-n (cdr xs) (fx- n 1))))
-
 ;; First `n` elements of a list, in order.
 (def- xar-take-n (xs (n i64) acc)
   (if (or (fx<= n 0) (not (pairp xs)))
     (reverse acc)
     (xar-take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
 ;; Pretty-print any compact S-expression node, keeping forms under 72 chars (and column 96) flat and
 ;; breaking special forms idiomatically.
 (def xar-fmt-compact-node (node col)
@@ -862,7 +814,6 @@
                     (sep (cat "\n" (xar-spaces-loop bcol nil))))
                (cat "(" hd-s
                  (xar-fmt-compact-items (cdr node) bcol sep nil) ")")))))))))
-
 ;; Pretty-print all compacted top-level forms separated by blank lines with optional `; Alien:` source
 ;; annotations.
 (def xar-fmt-compact-top-loop (raw-forms cmp-forms annotate acc)
@@ -875,7 +826,6 @@
            (tail (if (null (cdr cmp-forms)) "\n" "\n\n")))
       (xar-fmt-compact-top-loop (cdr raw-forms) (cdr cmp-forms) annotate
         (cons tail (cons code (cons ann acc)))))))
-
 ;; Run AST-based compact canonicalization and pretty-printing (used when comments/layout do not need
 ;; to be preserved).
 (def xar-render-compact (forms _path opts)
@@ -888,7 +838,6 @@
          (out (xar-fmt-compact-top-loop forms cforms annotate nil))
          (lines (xar-count-lines out)))
     (values out df st ef lines)))
-
 ;; Source-preserving, comment-preserving, indentation-preserving lexical-scope-aware rewriter
 ;; Map exact 1:1 long builtin names to their short Alien aliases as strings for in-place source
 ;; rewriting.
@@ -901,7 +850,6 @@
     ((equal hn "map-has") "has")
     ((equal hn "map-del") "del")
     (t nil)))
-
 ;; Collect top-level and inline-module user function names so the source rewriter never renames
 ;; shadowed builtins.
 ;; Record generated struct accessor (`S-field`) and updater (`S-with-field`) names in the top-level shadow map.
@@ -911,7 +859,6 @@
     (let ((fn (string-downcase (str (car fnames)))))
       (xar-cs-add-struct-fields sn (cdr fnames)
         (put (put acc (cat sn "-" fn) t) (cat sn "-with-" fn) t)))))
-
 ;; Record generated data variant field accessor (`V-field`) names in the top-level shadow map.
 (def xar-cs-add-data-fields (vn fnames acc)
   (if (null fnames)
@@ -919,7 +866,6 @@
     (let ((fn (string-downcase (str (car fnames)))))
       (xar-cs-add-data-fields vn (cdr fnames)
         (put acc (cat vn "-" fn) t)))))
-
 ;; Record generated data constructor, predicate (`V-p`), and field accessor names in the top-level shadow map.
 (def xar-cs-add-data-variants (vs acc)
   (if (not (pairp vs))
@@ -937,7 +883,6 @@
              (xar-cs-add-data-fields vn (xar-field-names-loop (cdr v) nil))
              (xar-cs-add-data-variants (cdr vs)))))
         (t (xar-cs-add-data-variants (cdr vs) acc))))))
-
 ;; Record a list of imported symbol names in the top-level shadow map.
 (def xar-cs-add-sym-list (syms acc)
   (if (not (pairp syms))
@@ -945,20 +890,17 @@
     (let ((s (car syms)))
       (xar-cs-add-sym-list (cdr syms)
         (if (symbolp s) (put acc (string-downcase (str s)) t) acc)))))
-
 ;; Record a trait's method names as user definitions, so the compact rewriter never canonicalizes a
 ;; trait method that happens to share a name with a builtin alias.
 (def xar-cs-add-trait-methods (ms acc)
   (if (null ms)
     acc
     (xar-cs-add-trait-methods (cdr ms) (put acc (string-downcase (str (car (car ms)))) t))))
-
 ;; Record an impl's member names as user definitions for the same reason.
 (def xar-cs-add-impl-members (ds acc)
   (if (null ds)
     acc
     (xar-cs-add-impl-members (cdr ds) (put acc (string-downcase (xar-impl-member-name (car ds))) t))))
-
 ;; Collect all top-level and module-nested definition, macro, struct, data, and `:only`-imported names that shadow builtin aliases.
 (def xar-cs-collect-topfns-loop (forms acc)
   (if (not (pairp forms))
@@ -1011,12 +953,10 @@
                (xar-cs-add-impl-members (xar-impl-members f) acc))))
           (t (xar-cs-collect-topfns-loop rem acc)))
         (xar-cs-collect-topfns-loop rem acc)))))
-
 ;; Build the set of user-defined top-level function names for shadowing checks in the
 ;; source-preserving compact rewriter.
 (def xar-cs-collect-topfns (forms)
   (xar-cs-collect-topfns-loop forms (map)))
-
 ;; Advance past a backslash-escaped string literal during raw-source compact rewriting.
 (def xar-cs-skip-str-esc (s idx n)
   (if (fx>= idx n)
@@ -1027,7 +967,6 @@
         ((and (fx= cc 92) (fx< (fx+ idx 1) n))
          (xar-cs-skip-str-esc s (fx+ idx 2) n))
         (t (xar-cs-skip-str-esc s (fx+ idx 1) n))))))
-
 ;; Skip over a string literal verbatim so comments and text inside strings are never rewritten.
 (def xar-cs-skip-str (s start n)
   (let ((q (bytes-find-byte s start 34)))
@@ -1037,7 +976,6 @@
         (if (fx< bs 0)
           (fx+ q 1)
           (xar-cs-skip-str-esc s bs n))))))
-
 ;; Decode a |...| pipe-escaped symbol token using Alien's One Reader rules (\n, \t, \r, \x -> x)
 (def xar-cs-bar-name-loop (s i end acc)
   (cond
@@ -1047,15 +985,12 @@
        (xar-cs-bar-name-loop s (fx+ i 2) end
          (cons (cond ((fx= e 110) "\n") ((fx= e 116) "\t") ((fx= e 114) "\r") (t (sub s (fx+ i 1) (fx+ i 2)))) acc))))
     (t (xar-cs-bar-name-loop s (fx+ i 1) end (cons (sub s i (fx+ i 1)) acc)))))
-
 (def xar-cs-bar-tok-p (s i end)
   (and (fx>= (fx- end i) 2) (fx= (at s i) 124) (fx= (at s (fx- end 1)) 124)))
-
 (def xar-cs-decode-sym (s i end)
   (if (xar-cs-bar-tok-p s i end)
     (string-downcase (xar-cs-bar-name-loop s (fx+ i 1) (fx- end 1) nil))
     (string-downcase (sub s i end))))
-
 ;; Return the lowercased identifier name if a raw token can introduce a lexical binding (rejecting
 ;; numbers, `#`, `.`, `_`, `nil`, `t`).
 (def xar-cs-bindable-sym (s i end)
@@ -1083,7 +1018,6 @@
               (if (xar-str-eq2 low "nil" "t")
                 nil
                 low)))))))))
-
 ;; Apply pending reader prefixes ('q, 'qq, 'uq) in source order to parent (fq, qq) -> (values nfq nqq)
 (def xar-cs-apply-pending-loop (ops fq qq)
   (if (null ops)
@@ -1095,12 +1029,10 @@
         ((eq op 'qq) (xar-cs-apply-pending-loop (cdr ops) 0 (fx+ qq 1)))
         ((eq op 'uq) (xar-cs-apply-pending-loop (cdr ops) 0 (if (fx> qq 0) (fx- qq 1) 0)))
         (t (xar-cs-apply-pending-loop (cdr ops) fq qq))))))
-
 (def xar-cs-apply-pending (pending fq qq)
   (if (null pending)
     (values fq qq)
     (xar-cs-apply-pending-loop (reverse pending) fq qq)))
-
 ;; Increment a parser-stack frame's element index and clear transient `ret-ty` state after consuming
 ;; one form, reusing the frame untouched once `expr` argument index >= 1 or in `raw` mode.
 (def xar-cs-bump (fr)
@@ -1113,7 +1045,6 @@
            (at fr 3) (at fr 4)
            (if (eq ctx 'ret-ty) nil ctx)
            (at fr 6)))))
-
 ;; Pop a completed S-expression frame in the source rewriter and propagate bound variables (`params`,
 ;; `bnds`, `pat`) into its parent.
 (def xar-cs-close-frame (stk)
@@ -1160,7 +1091,6 @@
                          ((and (or (eq fk 'rec-field) (eq fk 'rec-def)) (eq pk 'pat)) fextra)
                          (t pextra))))
               (cons (vec pk pidx pq nb ne pctx pqq) (cdr rem)))))))))
-
 ;; Push a context-typed frame (`expr`, `params`, `bnds`, `pat`, `raw`, etc.) on `(` to track lexical
 ;; scope and quote nesting.
 (def xar-cs-push-open (stk pending)
@@ -1234,7 +1164,6 @@
                                    fbound)))
                      (vec 'expr 0 0 ebound nil nil 0))))))
           (cons child stk))))))
-
 ;; Update a `pat` or `rec-field` frame on one raw atom token (handling `:opt`, `:default`, and record field puns).
 (def- xar-cs-step-pat-frame (src i end fr)
   (let ((fk (at fr 0))
@@ -1281,12 +1210,10 @@
            (xar-cs-bump fr)
            (vec fk (fx+ fidx 1) fq fbound (put fextra nm t) fctx fqq))))
       (t (xar-cs-bump fr)))))
-
 ;; Flush the unmodified raw-source slice up to the current token and append its canonical replacement.
 (def xar-cs-emit (src span-start i rep out)
   (let ((out1 (if (fx< span-start i) (cons (sub src span-start i) out) out)))
     (cons rep out1)))
-
 ;; Process one raw atom token: update binding frames, track `->` return types, and rewrite unshadowed
 ;; aliases (`defun`, `mv-let`, `string-append`, etc.).
 (def xar-cs-handle-atom (src i end n topfns stk pending span-start out)
@@ -1436,7 +1363,6 @@
                     (values (cons nfr rem) span-start out)))))))
           (t
            (values (cons (xar-cs-bump fr) rem) span-start out)))))))))
-
 ;; Single-pass streaming source rewriter preserving comments, whitespace, and indentation while
 ;; canonicalizing exact aliases and optionally emitting `; Alien:` annotations before top-level forms.
 (def xar-cs-loop-ann (src idx n topfns stk pending span-start out annotate rem-forms)
@@ -1475,18 +1401,15 @@
              (bind (nstk nspan nout)
                  (xar-cs-handle-atom src i end n topfns stk pending span0 out0)
                (xar-cs-loop-ann src end n topfns nstk nil nspan nout annotate rem0)))))))))
-
 ;; Entry point rewriting raw Alien source text in place with lexical-scope-aware compact alias
 ;; canonicalization and optional `; Alien:` top-level form annotations.
 (def xar-compact-src-rewrite-opts (src forms annotate)
   (let ((n (len src)))
     (xar-cs-loop-ann src (xar-skip-shebang src n) n (xar-cs-collect-topfns forms) nil nil 0 nil annotate forms)))
-
 ;; Entry point rewriting raw Alien source text in place with lexical-scope-aware compact alias
 ;; canonicalization.
 (def xar-compact-src-rewrite (src forms)
   (xar-compact-src-rewrite-opts src forms nil))
-
 ;; Render compact Alien by preserving original layout/comments via `xar-compact-src-rewrite-opts`
 ;; inside a temporary arena, honoring `--annotate`.
 (def xar-render-compact-src (src forms opts)
@@ -1496,7 +1419,6 @@
                      (out (xar-compact-src-rewrite-opts src forms annotate)))
                 (vec out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out))))))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))
-
 ;; Insert a header banner into rendered Alien-H text while keeping any leading `#!` shebang on line 1.
 (def- xar-alien-h-insert-banner ((out str) (hdr str)) -> str
   (let ((n (len out)))
@@ -1506,7 +1428,6 @@
           (cat out "\n" hdr)
           (cat (sub out 0 (fx+ nl 1)) hdr "\n" (sub out (fx+ nl 1) n))))
       (cat hdr "\n" out))))
-
 ;; Register one `(type ...)`, `(struct ...)`, `(defstruct ...)`, or `(data ...)` declaration header into `stbl`
 ;; in O(1) without touching variant fields or impl tables (dotted-list-safe).
 (def- xar-alien-h-reg-type-hdr (f (is-alias bool) stbl mod-pfx)
@@ -1523,7 +1444,6 @@
                   (is-alias (put st1 (cat "__type_tparams_" key) tps))
                   (t (xar-add-tparams-map tps (put st1 (cat "__type_tparams_" key) tps))))))
       (xar-mod-put-def st2 mod-pfx tlow))))
-
 ;; Register generated `<struct>-<field>` getters and `<struct>-with-<field>` updaters in an inline
 ;; module's definition set (dotted-list-safe).
 (def- xar-alien-h-reg-struct-fields (flds (slow str) mdefs)
@@ -1539,7 +1459,6 @@
         (let ((fn (string-downcase (str fsym))))
           (xar-alien-h-reg-struct-fields (cdr flds) slow
             (put (put mdefs (cat slow "-" fn) t) (cat slow "-with-" fn) t)))))))
-
 ;; Register `<variant>-<field>` accessors for one ADT variant in an inline module's definition set
 ;; (dotted-list-safe).
 (def- xar-alien-h-reg-var-fields (flds (vlow str) mdefs)
@@ -1554,7 +1473,6 @@
         (xar-alien-h-reg-var-fields (cdr flds) vlow mdefs)
         (xar-alien-h-reg-var-fields (cdr flds) vlow
           (put mdefs (cat vlow "-" (string-downcase (str fsym))) t))))))
-
 ;; Register each variant name (plus generated `-p` predicate and `<variant>-<field>` accessors in
 ;; inline modules) of a `(data ...)` declaration in `stbl` (dotted-list-safe, O(|variants + fields|)).
 (def- xar-alien-h-reg-data-vars (variants stbl mod-pfx)
@@ -1578,7 +1496,6 @@
                             (md2 (if (pairp v) (xar-alien-h-reg-var-fields (cdr v) vlow md1) md1)))
                        (put s0 (cat "__mod_defs_" mod-pfx) md2)))))
           (xar-alien-h-reg-data-vars (cdr variants) s1 mod-pfx))))))
-
 ;; Register generated struct constructors/predicates/accessors (supporting both flat `(struct S (x T) ...)`
 ;; and grouped `(struct S ((x T) ...))` layouts) or data `-p` predicate in `__mod_defs_<mpfx>` (dotted-list-safe).
 (def- xar-alien-h-reg-mod-type-gen (f (is-struct bool) stbl mod-pfx)
@@ -1600,7 +1517,6 @@
                       (xar-alien-h-reg-struct-fields flds tlow (put md1 (cat "make-" tlow) t)))
                     md1)))
         (put stbl (cat "__mod_defs_" mod-pfx) md2)))))
-
 ;; Index one heavy module's exported/defined member names into the global inverted index `ebys`
 ;; (`sym -> (count . mod-list)`) once per module so bare `(import M)` stays O(1) per importer.
 (def- xar-alien-h-index-mod-syms (ks (mpfx str) ebys)
@@ -1610,7 +1526,6 @@
            (prev (get ebys sym))
            (nentry (if (null prev) (cons 1 (list mpfx)) (cons (fx+ (car prev) 1) (cons mpfx (cdr prev))))))
       (xar-alien-h-index-mod-syms (cdr ks) mpfx (put ebys sym nentry)))))
-
 ;; Single-pass O(N), dotted-list-safe type/module/trait header collector for Alien-H stats so
 ;; `xar-split-ret-refinement-tp` has exact type & module resolution context without running `xar-prescan`.
 ;; Modules with `<= 64` effective members are tagged `__ah_msmall_` for O(1) direct apply on bare import;
@@ -1664,7 +1579,6 @@
                     (s3 (xar-alien-h-reg-data-vars (cddr f) s2 mod-pfx)))
                (xar-alien-h-type-hdrs rem s3 mod-pfx)))
             (t (xar-alien-h-type-hdrs rem stbl mod-pfx))))))))
-
 ;; Record explicitly listed `:only` imported symbols with import sequence `seq` in O(|onlys|),
 ;; keeping sequence numbers in a separate nested map `__ah_seq_map` so no identifier can collide with `__uq_`.
 (def- xar-alien-h-add-only (ctx smap (tm str) xs (seq i64))
@@ -1673,7 +1587,6 @@
     (let ((nm (string-downcase (str (car xs)))))
       (xar-alien-h-add-only
         (put ctx (cat "__uq_" nm) tm) (put smap nm seq) tm (cdr xs) seq))))
-
 ;; Directly record a small module's (`<= 64` members) already-lowercased member strings into `ctx`
 ;; and `__ah_seq_map` in O(1) without touching the heavy wildcard epoch or invalidating `__ah_rcache`.
 (def- xar-alien-h-add-small-strs (ctx smap (tm str) ks (seq i64))
@@ -1682,7 +1595,6 @@
     (let ((nm (car ks)))
       (xar-alien-h-add-small-strs
         (put ctx (cat "__uq_" nm) tm) (put smap nm seq) tm (cdr ks) seq))))
-
 ;; Apply an `(import ...)` form to `mod-ctx`: O(1) direct-apply for light modules (`<= 64`),
 ;; O(1) no-op for empty/external modules, O(1) append for heavy modules (`> 64`, deduplicated on
 ;; demand before scanning via `xar-alien-h-compact-wlist`), and O(|:only|) for explicit `:only` filters.
@@ -1714,7 +1626,6 @@
                                    "__ah_wild_list" (cons (cons tm seq) wlist))
                               "__ah_wild_uniq" nwuniq)
                          "__ah_wild_last_seq" seq))))))))))))
-
 ;; Compact the newest-first prefix (`seq > cseq`) of `wlist` against `wmap` so every distinct heavy
 ;; module appears at most once in the prefix (pass `cseq = 0` for full deduplication down to `wuniq`
 ;; entries), returning `(values compacted-wlist kept-count)`.
@@ -1725,13 +1636,11 @@
       (if (fx= (cdr item) (map-get-or wmap (car item) -1))
         (xar-alien-h-compact-wlist (cdr wlist) wmap cseq (cons item acc) (fx+ kept 1))
         (xar-alien-h-compact-wlist (cdr wlist) wmap cseq acc kept)))))
-
 ;; Check whether module `tm` exports (or, absent exports, defines) symbol `nm` in O(1).
 (def- xar-alien-h-mod-exports-p (stbl (tm str) (nm str)) -> bool
   (let* ((ex (get stbl (cat "__mod_exps_" tm)))
          (mset (if (not (null ex)) ex (get stbl (cat "__mod_defs_" tm)))))
     (and (not (null mset)) (has mset nm))))
-
 ;; Scan only the newest prefix of `wlist` (`(tm . seq)` pairs) newer than `stop-seq`, falling back
 ;; to `prev-hit` if none of the newly added bare imports exports `nm`.
 (def- xar-alien-h-wild-scan-delta (wlist stbl (nm str) (stop-seq i64) prev-hit)
@@ -1745,7 +1654,6 @@
         ((xar-alien-h-mod-exports-p stbl tm nm) item)
         (t
          (xar-alien-h-wild-scan-delta (cdr wlist) stbl nm stop-seq prev-hit))))))
-
 ;; Find the most recent bare-imported module exporting `nm` by scanning `nm`'s exporter list.
 (def- xar-alien-h-wild-scan-exps (emods wmap (best-m any) (best-s i64))
   (if (not (pairp emods))
@@ -1755,7 +1663,6 @@
       (if (fx> s best-s)
         (xar-alien-h-wild-scan-exps (cdr emods) wmap tm s)
         (xar-alien-h-wild-scan-exps (cdr emods) wmap best-m best-s)))))
-
 ;; Lazily materialize `__uq_<nm>` entries for unqualified symbols in a candidate 2-element compound
 ;; return type, caching hits and misses per bare-import epoch in `__ah_rcache` and incrementally
 ;; scanning only `min(delta_wild, |exporters(nm)|)` when new bare imports arrive.
@@ -1791,7 +1698,6 @@
                        (put ctx (cat "__uq_" nm) (car hit)) (put smap nm (cdr hit)) nrc)
                      (xar-alien-h-resolve-rty-ctx-loop rem stbl ebys wlist wmap wcnt wlen wlast ctx smap nrc))))))))
         (t (xar-alien-h-resolve-rty-ctx-loop rem stbl ebys wlist wmap wcnt wlen wlast ctx smap rcache))))))
-
 ;; Resolve return refinement on `rty`, compacting any newly appended heavy bare-import prefix once
 ;; (and fully deduplicating `wlist` whenever `wlen > 2 * wuniq`, O(1) amortized per import) before
 ;; threading the updated lazy bare-import cache `rctx` back to the caller.
@@ -1830,7 +1736,6 @@
         (values rbase hrp rpred rctx)))
     (bind (rbase hrp rpred) (xar-split-ret-refinement-tp rty stbl tpset mod-ctx)
       (values rbase hrp rpred mod-ctx))))
-
 ;; Count one `def`/`def-`/`defun`/`defun-local` form in O(|form|), extending pre-indexed parent
 ;; `base-tpset`/`base-evset` maps (from an enclosing `impl`) and threading updated `mod-ctx` cache.
 (def- xar-alien-h-count-def (f base-tpset base-evset stbl mod-ctx df ef sx jt sp pm io)
@@ -1854,7 +1759,6 @@
                    (is-eff (and hc (not (xar-cap-spec-pure-p cs)))))
               (bind (nsx njt nsp npm nio) (xar-prescan-expr-loop all-e sx jt sp pm io)
                 (values (fx+ df 1) (if is-eff (fx+ ef 1) ef) nsx njt nsp npm nio nctx)))))))))
-
 ;; Count all member definitions of one `impl` in O(M + K) by reusing pre-indexed `impl-tpset`/`impl-evset`.
 (def- xar-alien-h-stats-impl-loop (ms impl-tpset impl-evset stbl mod-ctx df ef sx jt sp pm io)
   (if (not (pairp ms))
@@ -1862,7 +1766,6 @@
     (bind (ndf nef nsx njt nsp npm nio nctx)
       (xar-alien-h-count-def (car ms) impl-tpset impl-evset stbl mod-ctx df ef sx jt sp pm io)
       (xar-alien-h-stats-impl-loop (cdr ms) impl-tpset impl-evset stbl nctx ndf nef nsx njt nsp npm nio))))
-
 ;; Linear, dotted-list-safe counter producing the 9-slot stats vector `#(df st ef sx jt sp pm stbl io)`
 ;; for Alien-H `--annotate` / `--stats` with O(M + K) parameterized `impl`s, O(1) bare `(import M)`
 ;; plus incremental epoch-cached wildcard resolution, `!e` effect vars, inline modules, and return refinements.
@@ -1910,14 +1813,12 @@
                 (t
                  (bind (nsx njt nsp npm nio) (xar-prescan-expr-loop (list f) sx jt sp pm io)
                    (xar-alien-h-stats-loop rem stbl mod-ctx df st ef nsx njt nsp npm nio)))))))))))
-
 ;; Render plain Alien-H (`.alh`) directly via `surface.alien_h/from-aln` with zero pre-scan or duplicate parse.
 (def xar-render-alien-h-plain ((src str)) -> str
   (let ((ar (ah/from-aln src)))
     (if (not (eq (at ar 0) 'ok))
       (error (cat "alien-h render failed: " (str (at ar 1))))
       (at ar 1))))
-
 ;; Render canonical Alien-H (`.alh`) via the pure `surface.alien_h` pretty-printer, using an O(N) stats
 ;; counter for `--annotate`/`--stats` and preserving any leading `#!` shebang on line 1.
 (def xar-render-alien-h-src ((src str) forms annotate)
@@ -1931,11 +1832,9 @@
                     (xar-alien-h-insert-banner raw (xar-render-banner stats "alien-h"))
                     raw)))
         (values out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out))))))
-
 ;;; Compiler match semantics for the language renderers: a bare top-level `else` clause head is the non-binding
 ;;; catch-all (rewritten to `_` here), any other `else` in a pattern is an ordinary binder, and an empty `or` or `or`
 ;;; alternatives binding different variables are compile errors (raised here, so no output can read an outer binding).
-
 ;; Collects every declared ADT variant name (lowercased), descending into module bodies.
 (def xar-mnorm-variants (forms acc)
   (cond
@@ -1949,7 +1848,6 @@
            ((and (equal hn "module") (pairp (cdr f))) (xar-mnorm-variants (cddr f) acc))
            (t acc)))))
     (t (xar-mnorm-variants (cdr forms) acc))))
-
 ;; Adds the names of a `data` form's variant specs (bare symbols or `(Name fields...)`).
 (def xar-mnorm-variant-names (vs acc)
   (cond
@@ -1959,7 +1857,6 @@
     ((and (pairp (car vs)) (symbolp (car (car vs))) (not (null (car (car vs)))))
      (xar-mnorm-variant-names (cdr vs) (put acc (string-downcase (str (car (car vs)))) t)))
     (t (xar-mnorm-variant-names (cdr vs) acc))))
-
 ;; Collects the variables one `or` alternative binds (a nested `or` contributes its first alternative).
 (def xar-mnorm-alt-vars (pat vars acc)
   (cond
@@ -1976,11 +1873,9 @@
        ((eq (car pat) 'or) (if (pairp (cdr pat)) (xar-mnorm-alt-vars (cadr pat) vars acc) acc))
        (t (xar-mnorm-alt-vars-list (cdr pat) vars acc))))
     (t acc)))
-
 ;; Folds `xar-mnorm-alt-vars` over the sub-patterns of a compound pattern.
 (def xar-mnorm-alt-vars-list (pats vars acc)
   (if (pairp pats) (xar-mnorm-alt-vars-list (cdr pats) vars (xar-mnorm-alt-vars (car pats) vars acc)) acc))
-
 ;; Raises the compiler's error for an empty `or` or for `or` alternatives binding different variables, at any depth.
 (def xar-mnorm-check-pat (pat vars)
   (cond
@@ -1994,11 +1889,9 @@
            (xar-mnorm-check-alts (cddr pat) vars ref)
            (xar-mnorm-check-pats (cdr pat) vars)))))
     (t (xar-mnorm-check-pats (cdr pat) vars))))
-
 ;; Checks every sub-pattern of a compound pattern.
 (def xar-mnorm-check-pats (pats vars)
   (if (pairp pats) (progn (xar-mnorm-check-pat (car pats) vars) (xar-mnorm-check-pats (cdr pats) vars)) t))
-
 ;; Compares each remaining `or` alternative's bound-variable set with the first alternative's.
 (def xar-mnorm-check-alts (alts vars ref)
   (if (null alts)
@@ -2007,7 +1900,6 @@
       (if (and (fx= (len vs) (len ref)) (xar-map-same-keys-loop (map-keys vs) ref))
         (xar-mnorm-check-alts (cdr alts) vars ref)
         (error "Match error: or-pattern alternatives must bind identical variables")))))
-
 ;; Returns the ADT constructor an alternative requires (a declared variant name), or nil.
 (def xar-mnorm-ctor (pat vars)
   (cond
@@ -2015,7 +1907,6 @@
     ((and (pairp pat) (symbolp (car pat)) (not (null (car pat))) (has vars (string-downcase (str (car pat)))))
      (string-downcase (str (car pat))))
     (t nil)))
-
 ;; Proves two patterns can never match the same value (different constructors, literals or vector arities at some
 ;; common position); nil means they may overlap.
 (def xar-mnorm-disjoint-p (p1 p2 vars)
@@ -2046,33 +1937,28 @@
            (and (xar-mnorm-seq-kind-p p1 'vec) (xar-mnorm-seq-kind-p p2 'list)))
        t)
       (t nil))))
-
 ;; Classifies a pattern as matching only lists (`cons`/`list`) or only vectors (`vec`), so the two never overlap.
 (def xar-mnorm-seq-kind-p (p kind)
   (and (pairp p) (symbolp (car p))
        (if (eq kind 'vec) (eq (car p) 'vec) (or (eq (car p) 'cons) (eq (car p) 'list)))))
-
 ;; Tests whether some pair of corresponding sub-patterns is disjoint.
 (def xar-mnorm-disjoint-list-p (ps1 ps2 vars)
   (cond
     ((or (not (pairp ps1)) (not (pairp ps2))) nil)
     ((xar-mnorm-disjoint-p (car ps1) (car ps2) vars) t)
     (t (xar-mnorm-disjoint-list-p (cdr ps1) (cdr ps2) vars))))
-
 ;; Tests whether the alternatives of an `or` pattern are pairwise disjoint.
 (def xar-mnorm-alts-disjoint-p (alts vars)
   (cond
     ((null alts) t)
     ((xar-mnorm-disjoint-all-p (car alts) (cdr alts) vars) (xar-mnorm-alts-disjoint-p (cdr alts) vars))
     (t nil)))
-
 ;; Tests whether an alternative is disjoint from every alternative in a list.
 (def xar-mnorm-disjoint-all-p (p ps vars)
   (cond
     ((null ps) t)
     ((xar-mnorm-disjoint-p p (car ps) vars) (xar-mnorm-disjoint-all-p p (cdr ps) vars))
     (t nil)))
-
 ;; Finds a variable-binding `or` the target cannot render faithfully: a guarded overlapping one in
 ;; Rust/Erlang (they re-run the guard per alternative, while Alien runs it only on the first match).
 (def xar-mnorm-bad-or-p (pat vars lang hasg)
@@ -2085,14 +1971,12 @@
           (not (xar-mnorm-alts-disjoint-p (cdr pat) vars)))
      t)
     (t (xar-mnorm-bad-or-list-p (cdr pat) vars lang hasg))))
-
 ;; Tests whether any sub-pattern contains an unsupported binding `or`.
 (def xar-mnorm-bad-or-list-p (pats vars lang hasg)
   (cond
     ((not (pairp pats)) nil)
     ((xar-mnorm-bad-or-p (car pats) vars lang hasg) t)
     (t (xar-mnorm-bad-or-list-p (cdr pats) vars lang hasg))))
-
 ;; Normalizes and validates the clause patterns of a `match`/`recv-match` clause list (`:after` arms kept).
 (def xar-mnorm-clauses (cls vars lang racc)
   (cond
@@ -2117,14 +2001,12 @@
                           " with overlapping alternatives"))
               nil)
             (xar-mnorm-clauses (cdr cls) vars lang (cons cl racc)))))))))
-
 ;; Normalizes the clause patterns of one `match`/`recv-match` form.
 (def xar-mnorm-match-form (e vars lang)
   (cond
     ((eq (car e) 'recv-match) (cons (car e) (xar-mnorm-clauses (cdr e) vars lang nil)))
     ((pairp (cdr e)) (cons (car e) (cons (cadr e) (xar-mnorm-clauses (cddr e) vars lang nil))))
     (t e)))
-
 ;; Walk proper lists in depth-first order, retaining the original spine unless a descendant changed.
 (def- xar-mnorm-eval (e (vars map) (lang str) (kstk (list vec)))
   (if (or (not (pairp e)) (not (xar-proper-list-p e))
@@ -2132,7 +2014,6 @@
     (xar-mnorm-cont e vars lang kstk)
     (let ((forms (if (or (eq (car e) 'match) (eq (car e) 'recv-match)) (xar-mnorm-match-form e vars lang) e)))
       (xar-mnorm-items forms forms nil vars lang kstk))))
-
 ;; Visit only compound children; atoms never need match normalization or a continuation frame.
 (def- xar-mnorm-items (forms rest (edits (list pair)) (vars map) (lang str) (kstk (list vec)))
   (cond
@@ -2141,7 +2022,6 @@
     ((pairp (car rest))
      (xar-mnorm-eval (car rest) vars lang (cons (vec forms rest edits) kstk)))
     (t (xar-mnorm-items forms (cdr rest) edits vars lang kstk))))
-
 ;; Record just the changed child and the identity of its original list cell.
 (def- xar-mnorm-cont (val (vars map) (lang str) (kstk (list vec)))
   (if (null kstk)
@@ -2151,7 +2031,6 @@
            (edits (at fr 2))
            (next (if (eq val (car cell)) edits (cons (cons cell val) edits))))
       (xar-mnorm-items (at fr 0) (cdr cell) next vars lang (cdr kstk)))))
-
 ;; Rebuild through the last edited cell, sharing the untouched suffix with the input.
 (def- xar-mnorm-patch (forms (edits (list pair)) (acc (list any)))
   (cond
@@ -2159,7 +2038,6 @@
     ((eq forms (caar edits))
      (xar-mnorm-patch (cdr forms) (cdr edits) (cons (cdar edits) acc)))
     (t (xar-mnorm-patch (cdr forms) edits (cons (car forms) acc)))))
-
 ;; Zero-allocation check whether an AST subtree contains any unquoted `match` or `recv-match` form.
 (def- xar-mnorm-has-match-p (x) -> bool
   (if (not (pairp x))
@@ -2170,7 +2048,6 @@
         ((or (eq a 'match) (eq a 'recv-match)) t)
         ((and (pairp a) (xar-mnorm-has-match-p a)) t)
         (t (xar-mnorm-has-match-p (cdr x)))))))
-
 ;; Normalize top-level forms, running the continuation-passing rewriter only on forms containing `match`/`recv-match`.
 (def- xar-mnorm-top-loop (forms vars lang acc chg)
   (if (null forms)
@@ -2178,7 +2055,6 @@
     (let* ((f (car forms))
            (nf (if (xar-mnorm-has-match-p f) (xar-mnorm-eval f vars lang nil) f)))
       (xar-mnorm-top-loop (cdr forms) vars lang (cons nf acc) (or chg (not (eq nf f)))))))
-
 ;; Normalizes every match clause pattern of a program before rendering it in `lang`.
 (def xar-mnorm-forms (forms lang)
   (if (not (xar-mnorm-has-match-p forms))
@@ -2186,7 +2062,6 @@
     (let* ((vars (xar-mnorm-variants forms (map)))
            (res (xar-mnorm-top-loop forms vars lang nil nil)))
       (if (null res) forms res))))
-
 ;; Return true when every byte in `s[i..end)` is a Python ASCII identifier character (`[A-Za-z0-9_]`).
 (def xar-py-ident-span-p (s i end)
   (if (fx>= i end)
@@ -2198,7 +2073,6 @@
               (fx= b 95))
         (xar-py-ident-span-p s (fx+ i 1) end)
         nil))))
-
 ;; Scan rendered Python lines for function parameter annotations (`def ...(...: ...):`) or top-level
 ;; annotated assignments (`ident: Type = ...`) that require `from __future__ import annotations`.
 (def xar-py-has-param-ann-loop (body i n)
@@ -2230,7 +2104,6 @@
              (xar-py-has-param-ann-loop body (fx+ eol 1) n))))
         (t
          (xar-py-has-param-ann-loop body (fx+ eol 1) n))))))
-
 ;; Detect whether rendered Python code references postponed annotations (`Any`, `Pid`, `Callable`,
 ;; type aliases, parameter/return annotations, or top-level annotated bindings) requiring
 ;; `from __future__ import annotations`.
@@ -2249,7 +2122,6 @@
       (xar-str-contains-p body ", Pid")
       (xar-str-contains-p body ") -> ")
       (xar-py-has-param-ann-loop body 0 (len body))))
-
 ;; Full rendering pipeline: match normalization, then per target the Wave-T11 preparation, pre-scan,
 ;; injective mangling, PascalCase collision fix, TS import disambiguation, banner, body, minimal
 ;; `al_*` prelude, and UTF-8 byte escaping.
@@ -2257,7 +2129,6 @@
   (let ((forms (if (equal lang "compact") forms0
                  (xar-mnorm-forms (xar-ffi-cb-norm-forms (xar-t18-forms forms0 lang)) lang))))
     (xar-render-program-dispatch forms lang annotate cases docmap)))
-
 ;; Dispatches a (normalized) program to the compact, Go, Erlang, C++20, Swift, Kotlin, or shared py/js/ts/rust renderer.
 (def xar-render-program-dispatch (forms lang annotate cases docmap)
   (cond
@@ -2299,7 +2170,6 @@
                               lang)))
                   (vec out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out)))))))
        (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))))
-
 ;; Render a parsed program while scanning raw source text first to preserve original type/variant
 ;; casing and positional docblocks across all rendered target languages.
 (def xar-render-program-src (src forms lang annotate)
@@ -2309,7 +2179,6 @@
                     (map)
                     (xar-scan-docblocks src))))
       (xar-render-program-with-cases forms lang annotate (xar-scan-decl-cases src) docmap))))
-
 ;; Render a parsed program without raw source casing metadata.
 (def xar-render-program (forms lang annotate)
   (if (equal lang "alien-h")

@@ -1,5 +1,4 @@
 ;;; Go types, expressions and patterns, plus dispatch macros shared with Erlang and C++20.
-
 ;; Builtin dispatch `cond` shared by the Go, Erlang and C++20 shards: a row `(helper arity name...)` becomes
 ;; `((and <hn names> <n arity>) (call-fn pre suf call-args...))`, any other clause passes through unchanged.
 (defmacro xar-cge-m-cond (hn n call &rest clauses)
@@ -20,7 +19,6 @@
          (walk (lambda (self cs acc)
                  (if (null cs) (reverse acc) (self self (cdr cs) (cons (expand (car cs)) acc))))))
     (cons 'cond (walk walk clauses nil))))
-
 ;; Define each wrapped form twice, once per Go and C++20 backend: `xar-L-` symbols become `xar-go-` / `xar-cpp-`
 ;; and `(xar-L-pick go-form cpp-form)` keeps only the backend's own form, so identical helpers live once.
 (defmacro xar-cge-m-twin (&rest forms)
@@ -56,11 +54,9 @@
                      (cons (walk walk (list (list (car fs))) nil "cpp" 1)
                        (cons (walk walk (list (list (car fs))) nil "go" 0) acc)))))))
     (cons 'progn (each each forms nil))))
-
 ;; Call `then-fn` or `else-fn` on the same arguments, picking the backend by `flag`.
 (defmacro xar-cge-m-alt (flag then-fn else-fn &rest args)
   (list 'if flag (cons then-fn args) (cons else-fn args)))
-
 ;; Selective prelude builder shared by the Go, Erlang and C++20 shards: each `(keys snippet...)` entry emits its
 ;; concatenated snippet only when the `used` set has one of `keys` (a string or a list of strings).
 (defmacro xar-cge-m-prelude (used &rest entries)
@@ -75,18 +71,15 @@
          (walk (lambda (self es acc)
                  (if (null es) (reverse acc) (self self (cdr es) (cons (entry (car es)) acc))))))
     (cons 'cat (walk walk entries nil))))
-
 ;; Flush the pending unescaped run `s[seg..i)` onto the reversed escape-loop accumulator (shared by Go, Erlang and C++20).
 (def- xar-cge-flush (s seg i acc)
   (if (fx> i seg) (cons (sub s seg i) acc) acc))
-
 ;; Build tab indentation strings in 4-tab chunks for Go nesting depths beyond the fast-path cache.
 (def xar-go-tabs-loop (n acc)
   (cond
     ((fx<= n 0) (bytes-concat acc))
     ((fx>= n 4) (xar-go-tabs-loop (fx- n 4) (cons "\t\t\t\t" acc)))
     (t (xar-go-tabs-loop (fx- n 1) (cons "\t" acc)))))
-
 ;; Return gofmt-style tab indentation for a Go nesting level, fast-pathing depths 0..6 and capping at 256 tabs.
 (def xar-go-indent (lvl)
   (let ((clvl (if (fx> lvl 256) 256 lvl)))
@@ -99,13 +92,11 @@
       (5 "\t\t\t\t\t")
       (6 "\t\t\t\t\t\t")
       (else (xar-go-tabs-loop clvl nil)))))
-
 ;; Format a byte as a two-digit Go `\xNN` escape for ASCII control bytes or invalid UTF-8 sequences.
 (def xar-go-hex-byte (cc)
   (cat "\\x"
     (xar-hex-nibble (fxand (fxshr cc 4) 15))
     (xar-hex-nibble (fxand cc 15))))
-
 (xar-cge-m-twin
   ;; Map ASCII control characters, quotes, and backslashes to canonical Go (hex) / C++20 (octal) string escapes.
   (def xar-L-esc-ascii (cc)
@@ -116,7 +107,6 @@
       (34 "\\\"")
       (92 "\\\\")
       (else ((xar-L-pick xar-L-hex-byte xar-L-oct-byte) cc)))))
-
 ;; Go double-quoted string literal: valid UTF-8 passes verbatim, ASCII ctrl/quote/backslash
 ;; and any non-UTF-8 raw byte are escaped as \n/\r/\t/\"/\\/\xNN (100% lossless in Go).
 (def xar-go-escape-str-loop (s i n seg acc)
@@ -133,11 +123,9 @@
             (xar-go-escape-str-loop s (fx+ i k) n seg acc)
             (xar-go-escape-str-loop s (fx+ i 1) n (fx+ i 1)
               (cons (xar-go-hex-byte cc) (xar-cge-flush s seg i acc)))))))))
-
 ;; Wrap a byte string in a lossless Go double-quoted literal, preserving valid UTF-8 and escaping raw bytes.
 (def xar-go-escape-str (s)
   (xar-go-escape-str-loop s 0 (len s) 0 nil))
-
 ;; Ensure final Go source has zero raw NUL bytes and zero invalid UTF-8 bytes anywhere
 ;; (including comments/docblocks/annotations).
 (def xar-go-fix-utf8-loop (s i n seg acc)
@@ -156,18 +144,15 @@
              (xar-go-fix-utf8-loop s (fx+ i k) n seg acc)
              (xar-go-fix-utf8-loop s (fx+ i 1) n (fx+ i 1)
                (cons "?" (xar-cge-flush s seg i acc))))))))))
-
 ;; Replace NUL and invalid UTF-8 bytes in rendered Go output with `?` so `gofmt` accepts comments and annotations.
 (def xar-go-fix-utf8 (s)
   (xar-go-fix-utf8-loop s 0 (len s) 0 nil))
-
 ;; Return the set of Go reserved keywords that mangled identifiers must avoid colliding with.
 (def xar-go-kw-map () -> map
   (xar-list-to-set
     (list "break" "case" "chan" "const" "continue" "default" "defer" "else"
           "fallthrough" "for" "func" "go" "goto" "if" "import" "interface"
           "map" "package" "range" "return" "select" "struct" "switch" "type" "var")))
-
 ;; List all `al*` runtime helper functions that the selective Go prelude can emit on demand.
 (def xar-go-helper-names () -> xar-StrList
   (list "alSym" "alTruthy" "alAnd" "alOr" "alEq" "alEqual" "alDiv" "alMod" "alWrap" "alShl" "alShr"
@@ -178,7 +163,6 @@
         "alF64Fma" "alF32Fma" "alF64Floor" "alF64Ceil" "alF64Trunc" "alF32Round" "alF16Widen" "alF16Narrow"
         "alFuture" "alForce" "alRecv" "alRecvTimeout"
         "alQuasiquote" "alUnquote" "alUnquoteSplice" "alValues"))
-
 ;; Return Go predeclared types, constants, builtins, and renderer helpers that user definitions must not shadow.
 (def xar-go-internal-names () -> xar-StrSet
   (xar-list-to-set
@@ -191,7 +175,6 @@
             "append" "cap" "clear" "close" "complex" "copy" "delete" "imag"
             "len" "make" "max" "min" "new" "panic" "print" "println" "real" "recover")
       (xar-go-helper-names))))
-
 ;; Map Lisp punctuation (`?`, `!`, `+`, `/`, etc.) to readable camelCase tokens for Go identifiers.
 (def xar-go-san-special (cc)
   (case cc
@@ -207,7 +190,6 @@
     (46 "Dot")
     (58 "_")
     (else "_")))
-
 ;; Convert raw Alien symbol bytes into lowerCamelCase Go identifier chunks, translating `->` to `to`/`To`.
 (def xar-go-san-loop (s i n cap-next acc)
   (if (fx>= i n)
@@ -226,7 +208,6 @@
            (xar-go-san-loop s (fx+ i 1) n nil (cons ch acc))))
         (t
          (xar-go-san-loop s (fx+ i 1) n nil (cons (xar-go-san-special cc) acc)))))))
-
 (xar-cge-m-twin
   ;; Check whether every byte of a Go/C++20 identifier candidate is `_` so non-wildcard symbols never collapse to `_`.
   (def xar-L-all-under-p (s i n)
@@ -234,28 +215,24 @@
       ((fx>= i n) t)
       ((fx= (at s i) 95) (xar-L-all-under-p s (fx+ i 1) n))
       (t nil))))
-
 ;; Ensure a Go identifier is non-empty, not underscore-only, does not start with a digit, and appends `_` on keyword collisions.
 (def xar-go-fix-head (s kw)
   (let* ((s1 (if (or (fx= (len s) 0) (xar-go-all-under-p s 0 (len s))) "v_" s))
          (c0 (at s1 0))
          (s2 (if (and (fx>= c0 48) (fx<= c0 57)) (cat "_" s1) s1)))
     (if (has kw s2) (cat s2 "_") s2)))
-
 (xar-cge-m-twin
   ;; Sanitize each dot-separated segment of an Alien module path for Go `.` / C++20 `::` path formatting.
   (def xar-L-fmt-mod-segs (segs kw acc)
     (if (null segs)
       (reverse acc)
       (xar-L-fmt-mod-segs (cdr segs) kw (cons (xar-L-sanitize-ident (car segs) kw) acc)))))
-
 (xar-cge-m-twin
   ;; Format a dotted Alien module path as a `.` (Go) or `::` (C++20) joined sequence of sanitized identifiers.
   (def xar-L-fmt-mod-path (modraw kw)
     (let* ((segs (xar-split-dot-loop modraw 0 (len modraw) 0 nil))
            (fsegs (xar-L-fmt-mod-segs segs kw nil)))
       (string-join fsegs (xar-L-pick "." "::")))))
-
 (xar-cge-m-twin
   ;; Compute the base Go/C++20 identifier for a raw symbol, preserving qualified `mod/member`
   ;; paths when valid.
@@ -276,7 +253,6 @@
           (xar-L-fix-head
             (xar-L-pick (xar-go-san-loop raw 0 n nil nil) (xar-san-loop raw 0 n 0 nil nil nil))
             kw))))))
-
 (xar-cge-m-twin
   ;; Look up the injective mangled Go/C++20 identifier via `scache` fast path, `mg:` override, or base sanitization.
   (def xar-L-sanitize-ident (raw kw)
@@ -290,12 +266,10 @@
             (if (not (null mg))
               mg
               (xar-L-sanitize-ident-base raw kw)))))))
-
   ;; Convert a raw Alien name to a keyword-safe PascalCase Go/C++20 identifier for types and generic parameters.
   (def xar-L-pascal-ident (raw kw)
     (let ((base (xar-pascal-loop raw 0 (len raw) t nil)))
       (xar-L-fix-head base kw))))
-
 ;; Uppercase an ASCII leading lowercase letter so Go struct fields are exported.
 (def xar-go-ucfirst (s)
   (if (fx= (len s) 0)
@@ -304,14 +278,12 @@
       (if (and (fx>= c0 97) (fx<= c0 122))
         (cat (bytes-byte (fx- c0 32)) (sub s 1 (len s)))
         s))))
-
 ;; Format an Alien struct or ADT variant field name as an exported PascalCase Go field identifier.
 (def xar-go-field-name (raw kw)
   (let ((base (xar-go-sanitize-ident raw kw)))
     (if (equal base "_")
       "_"
       (xar-go-fix-head (xar-go-ucfirst base) kw))))
-
 (xar-cge-m-twin
   ;; Precompute base Go/C++20 identifiers and a raw-to-base map in one pass so collision assignment avoids re-sanitizing symbols.
   (def xar-L-mangle-bases-and-map (names kw bases bmap)
@@ -320,7 +292,6 @@
       (let* ((raw (car names))
              (b (xar-L-sanitize-ident-base raw kw)))
         (xar-L-mangle-bases-and-map (cdr names) kw (put bases b t) (put bmap raw b)))))
-
   ;; Assign unique Go/C++20 identifiers across all symbols while populating the `scache` memo table for slash-free names.
   (def xar-L-mangle-assign2 (names kw bases bmap taken ov scache udefs)
     (if (null names)
@@ -336,7 +307,6 @@
             (xar-L-mangle-assign2 (cdr names) kw bases bmap (put taken cand raw)
               (put ov (cat "mg: " raw) cand)
               (if cacheable (put scache raw cand) scache) udefs)))))))
-
 ;; Build the per-program Go keyword, `scache`, and injective mangling map preventing symbol, builtin, and helper collisions.
 (def xar-go-build-mangle (forms stbl)
   (let* ((kw00 (put (xar-go-kw-map) "qm-on" t))
@@ -350,13 +320,11 @@
     (bind (bases bmap) (xar-go-mangle-bases-and-map names kw0 (map) (map))
       (bind (taken ov scache) (xar-go-mangle-assign2 names kw0 bases bmap taken0 (map) (map) udefs)
         (put (xar-mangle-marks (map-keys taken) (xar-merge-map kw1 ov)) 'scache scache)))))
-
 (xar-cge-m-twin
   ;; Fetch the prebuilt Go/C++20 mangling/keyword table from the symbol table, falling back to the base keyword set.
   (def xar-L-stbl-kw (stbl)
     (let ((k (if (null stbl) nil (get stbl (xar-L-pick "__kw_go" "__kw_cpp")))))
       (if (null k) (xar-L-kw-map) k))))
-
 ;; Detect when a file consists of a single top-level `(module ...)` form so its name can drive the Go `package` clause.
 (def xar-go-detect-sole-mod (forms)
   (if (and (pairp forms) (null (cdr forms))
@@ -365,11 +333,9 @@
            (pairp (cdr (car forms))) (symbolp (cadr (car forms))))
     (string-downcase (str (cadr (car forms))))
     nil))
-
 ;; Return the final segment of a dot-split module name list.
 (def xar-go-last-dot-seg (segs)
   (if (null (cdr segs)) (car segs) (xar-go-last-dot-seg (cdr segs))))
-
 ;; Filter a module segment down to lowercase ASCII letters, digits, and underscores for a valid Go package name.
 (def xar-go-pkg-clean-loop (s i n acc)
   (if (fx>= i n)
@@ -385,7 +351,6 @@
         ((or (fx= cc 95) (fx= cc 45))
          (xar-go-pkg-clean-loop s (fx+ i 1) n (cons "_" acc)))
         (t (xar-go-pkg-clean-loop s (fx+ i 1) n acc))))))
-
 ;; Derive a valid Go `package` identifier from a sole top-level module, defaulting to `alien` when absent or invalid.
 (def xar-go-pkg-name (sole-mod kw)
   (if (null sole-mod)
@@ -399,36 +364,29 @@
               (has kw clean))
         "alien"
         clean))))
-
 ;; Check whether a module name is the file's sole top-level module so its declarations omit redundant prefixes.
 (def xar-go-sole-mod-p (mlow stbl)
   (and (not (null mlow)) (not (null stbl)) (equal mlow (get stbl "__go_sole_mod"))))
-
 ;; Join sanitized dot-separated module segments with `_` for flattened multi-module Go function prefixes.
 (def xar-go-mod-flat-segs (segs kw acc)
   (if (null segs)
     (string-join (reverse acc) "_")
     (xar-go-mod-flat-segs (cdr segs) kw (cons (xar-go-sanitize-ident (car segs) kw) acc))))
-
 ;; Compute the flattened lowercase module prefix placed before `__` for Go functions outside a sole module.
 (def xar-go-mod-flat-pfx (mlow kw)
   (xar-go-mod-flat-segs (xar-split-dot-loop mlow 0 (len mlow) 0 nil) kw nil))
-
 ;; Concatenate PascalCase segments of a module path for flattened Go type prefixes.
 (def xar-go-mod-pascal-segs (segs kw acc)
   (if (null segs)
     (bytes-concat (reverse acc))
     (xar-go-mod-pascal-segs (cdr segs) kw (cons (xar-go-pascal-ident (car segs) kw) acc))))
-
 ;; Compute the flattened PascalCase module prefix placed before `__` for Go structs and ADTs outside a sole module.
 (def xar-go-mod-pascal-pfx (mlow kw)
   (xar-go-mod-pascal-segs (xar-split-dot-loop mlow 0 (len mlow) 0 nil) kw nil))
-
 (xar-cge-m-twin
   ;; Create a fresh Go/C++20 lexical scope environment backed by the symbol table's mangling map.
   (def xar-L-env-empty (stbl)
     (vec (map) (map) (xar-L-stbl-kw stbl) nil (map) (map))))
-
 (xar-cge-m-twin
   ;; Allocate a collision-free Go/C++20 local variable name, appending numeric suffixes when shadowing an in-scope or internal name.
   (def xar-L-env-alloc (raw-sym env)
@@ -442,7 +400,6 @@
            (nrmap (put rmap raw chosen))
            (nused (put used chosen t)))
       (values chosen (vec nrmap nused kw (xar-env-curmod env) (xar-env-aliases env) (xar-env-unqual env))))))
-
 (xar-cge-m-twin
   ;; Allocate a fresh Go/C++20 local variable name while keeping `_` intact as the blank identifier.
   (def xar-L-env-alloc-wild (raw-sym env)
@@ -450,7 +407,6 @@
       (if (equal raw "_")
         (values "_" env)
         (xar-L-env-alloc raw-sym env)))))
-
 ;; Resolve a type or ADT variant name to its Go PascalCase identifier, applying module prefixes and scanned source casing.
 (def xar-go-lookup-pascal (raw env stbl kw)
   (bind (tmod mem) (xar-resolve-mod-sym raw t env stbl)
@@ -478,7 +434,6 @@
                  (hit (if (null stbl) nil (get stbl (cat "__pascal_" low))))
                  (base (if (null hit) (xar-pascal-loop raw 0 (len raw) t nil) hit)))
             (xar-go-fix-head base kw)))))))
-
 ;; Resolve a symbol reference in Go by checking local bindings, module-qualified targets, and injective mangling in order.
 (def xar-go-env-lookup (raw env stbl)
   (let ((hit (get (xar-env-rmap env) raw)))
@@ -491,14 +446,12 @@
               (xar-go-sanitize-ident mem kw)
               (xar-go-fix-head (cat (xar-go-mod-flat-pfx tmod kw) "__" (xar-go-sanitize-ident mem kw)) kw))
             (xar-go-sanitize-ident raw kw)))))))
-
 (xar-cge-m-twin
   ;; Mark sanitized imported symbol names as used in the Go/C++20 scope environment to prevent local shadowing collisions.
   (def xar-L-add-used-idents (ks kw used)
     (if (null ks)
       used
       (xar-L-add-used-idents (cdr ks) kw (put used (xar-L-sanitize-ident (car ks) kw) t))))
-
   ;; Update Go/C++20 scope aliases, unqualified imports, and reserved names from an `(import ...)` form.
   (def xar-L-env-apply-import (env f stbl)
     (if (not (and (pairp (cdr f)) (symbolp (cadr f))))
@@ -516,7 +469,6 @@
                  (u1 (xar-L-add-used-idents added kw (xar-env-used env)))
                  (u2 (put u1 (xar-L-sanitize-ident apfx kw) t)))
             (xar-env-with-mod (xar-env-with-used env u2) (xar-env-curmod env) al1 uq1)))))))
-
 ;; Record flattened Go function names inside a `(module ...)` body as used identifiers so locals never shadow them.
 (def xar-go-collect-mod-flat-defs (forms kw mlow stbl used)
   (if (null forms)
@@ -536,7 +488,6 @@
                             (xar-go-fix-head (cat (xar-go-mod-flat-pfx mlow kw) "__" base-fn) kw))))
             (xar-go-collect-mod-flat-defs rem kw mlow stbl (put used flat-fn t))))
         (xar-go-collect-mod-flat-defs rem kw mlow stbl used)))))
-
 ;; Pre-register top-level and nested module function names in the Go used-identifier set before rendering bodies.
 (def xar-go-collect-top-defs (forms kw curmod stbl used)
   (if (null forms)
@@ -565,7 +516,6 @@
                     (u1 (xar-go-collect-mod-flat-defs (cddr f) kw mlow stbl used)))
                (xar-go-collect-top-defs rem kw curmod stbl u1)))
             (t (xar-go-collect-top-defs rem kw curmod stbl used))))))))
-
 ;; Populate the Go lexical rename map with top-level function and macro bindings for calls within the current scope.
 (def xar-go-seed-def-names (forms rmap kw curmod stbl)
   (if (null forms)
@@ -584,7 +534,6 @@
                        base)))
             (xar-go-seed-def-names (cdr forms) (put rmap raw nm) kw curmod stbl)))
         (xar-go-seed-def-names (cdr forms) rmap kw curmod stbl)))))
-
 ;; Seed a Go scope environment with top-level definition names and used-identifier reservations before rendering.
 (def xar-go-env-seed-top-defs (forms0 env stbl)
   (let* ((forms (xar-expand-impl-forms-in forms0 env stbl nil))
@@ -593,7 +542,6 @@
          (u1 (xar-go-collect-top-defs forms kw cm stbl (xar-env-used env)))
          (rm (xar-go-seed-def-names forms (xar-env-rmap env) kw cm stbl)))
     (vec rm u1 kw cm (xar-env-aliases env) (xar-env-unqual env))))
-
 (xar-cge-m-twin
   ;; Translate a list of Alien type expressions into Go/C++20 type strings while respecting generic type parameters in scope.
   (def xar-L-render-type-list (tys kw env stbl tpset acc)
@@ -601,7 +549,6 @@
       (reverse acc)
       (xar-L-render-type-list (cdr tys) kw env stbl tpset
         (cons (xar-L-render-type-tp (car tys) kw env stbl tpset) acc)))))
-
 ;; Translate an Alien gradual type (primitives, slices, maps, pairs, closed unions, typed actor
 ;; handles, funcs, generic ADTs) into Go type syntax.
 (def xar-go-render-type-tp (ty0 kw env stbl tpset)
@@ -722,12 +669,10 @@
                 cname
                 (cat cname "[" (string-join ts ", ") "]"))))))))
     (t "any"))))
-
 (xar-cge-m-twin
   ;; Translate an Alien type expression into Go/C++20 syntax without active generic type parameters.
   (def xar-L-render-type (ty kw env stbl)
     (xar-L-render-type-tp ty kw env stbl nil)))
-
 ;; Format a Go function return type, mapping `(values ...)` annotations to native Go multi-return tuple syntax.
 (def xar-go-render-ret-type-tp (ty kw env stbl tpset)
   (if (and (pairp ty) (symbolp (car ty)) (equal (string-downcase (str (car ty))) "values"))
@@ -738,24 +683,20 @@
         ((fx= n 1) (car ts))
         (t (cat "(" (string-join ts ", ") ")"))))
     (xar-go-render-type-tp ty kw env stbl tpset)))
-
 (xar-cge-m-twin
   ;; Format a Go/C++20 function return type without active generic type parameters.
   (def xar-L-render-ret-type (ty kw env stbl)
     (xar-L-render-ret-type-tp ty kw env stbl nil))
-
   ;; Check whether a return type annotation is a multi-value `(values ...)` of arity >= 2 for native multi-value returns.
   (def xar-L-multi-ret-ty-p (ty)
     (and (pairp ty) (symbolp (car ty))
          (equal (string-downcase (str (car ty))) "values")
          (fx>= (xar-proper-list-len (cdr ty)) 2))))
-
 ;; Build a parenthesized Go multi-return tuple type of `any` slots for unannotated multi-value functions.
 (def xar-go-any-tuple (n acc)
   (if (fx<= n 0)
     (cat "(" (string-join acc ", ") ")")
     (xar-go-any-tuple (fx- n 1) (cons "any" acc))))
-
 (xar-cge-m-twin
   ;; Detect tail `(values e1 e2 ...)` arity of unannotated functions for multi-return.
   (def xar-L-expr-values-arity (e)
@@ -792,7 +733,6 @@
           ((and (xar-L-pick nil t) (equal hn "unwind-protect") (pairp args))
            (xar-L-expr-values-arity (car args)))
           (t 0))))))
-
 (xar-cge-m-twin
   ;; Inspect a function body's tail expression to infer multi-return `(values ...)` arity when unannotated.
   (def xar-L-body-values-arity (body)
@@ -800,13 +740,11 @@
       ((not (pairp body)) 0)
       ((not (pairp (cdr body))) (xar-L-expr-values-arity (car body)))
       (t (xar-L-body-values-arity (cdr body))))))
-
 ;; Render an integer literal for Go, wrapping values outside signed 64-bit range in `alBigInt("...")`.
 (def xar-go-int-lit (q)
   (if (or (> q 9223372036854775807) (< q -9223372036854775808))
     (cat "alBigInt(\"" (str q) "\")")
     (str q)))
-
 (xar-cge-m-twin
   ;; Render IEEE literals with runtime helpers when the host cannot preserve them as constants.
   (def xar-L-f64-lit (x)
@@ -817,14 +755,12 @@
         ((equal t0 "-inf") (xar-L-pick "alInf(-1)" "al_inf(-1.0)"))
         ((equal t0 "-0.0") (xar-L-pick "alNegZero()" t0))
         (t t0)))))
-
 (xar-cge-m-twin
   ;; Fold reversed element expressions into nested `alCons(...)` / `al_cons(...)` calls to preserve dotted list tails.
   (def xar-L-fold-cons (ritems tail-str)
     (if (null ritems)
       tail-str
       (xar-L-fold-cons (cdr ritems) (cat (xar-L-pick "alCons(" "al_cons(") (car ritems) ", " tail-str ")")))))
-
 (xar-cge-m-twin
   ;; Render a scalar quoted Alien datum into Go/C++20 syntax.
   (def- xar-L-render-quote-atom (q) -> str
@@ -836,7 +772,6 @@
       ((stringp q) (xar-L-escape-str q))
       ((symbolp q) (cat (xar-L-pick "alSym(" "al_sym(") (xar-L-escape-str (str q)) ")"))
       (t (xar-L-escape-str (format-sexp q))))))
-
 (xar-cge-m-twin
   ;; Render quoted Alien data into Go/C++20 literals iteratively without stack overflow or O(D^3) blowup.
   (def xar-L-render-quote (q)
@@ -850,7 +785,6 @@
         xar-L-render-quote-atom
         (lambda (items _is-vec) (xar-fmt-delim opn cls items u tr lim))
         cfg))))
-
 (xar-cge-m-twin
   ;; Render a quasiquoted list via `alList(...)` / `sexp(...)` or cons chains, threading depth.
   (def xar-L-render-qq-list (xs env stbl depth acc)
@@ -864,7 +798,6 @@
          (cons (xar-L-render-qq (car xs) env stbl depth) acc)))
       (t
        (xar-L-fold-cons acc (xar-L-render-qq xs env stbl depth))))))
-
 (xar-cge-m-twin
   ;; Render a quasiquoted template into Go/C++20 expressions while tracking nesting depth so `unquote` and
   ;; `unquote-splicing` evaluate only at depth 1 and nested quasiquotes remain quoted data.
@@ -893,7 +826,6 @@
           (xar-L-render-qq-list (cdr q) env stbl depth nil))
          (t (xar-L-render-qq-list q env stbl depth nil))))
       (t (xar-L-escape-str (format-sexp q))))))
-
 (xar-cge-m-twin
   ;; Parenthesize a Go/C++20 subexpression when needed so unary operators or calls bind safely.
   (def xar-L-wrap-recv (s)
@@ -908,7 +840,6 @@
                        (not (xar-balanced-wrap-p s 91 93))))
             (cat "(" s ")")
             s))))))
-
 (xar-cge-m-twin
   ;; Render each operand of a boolean `and`/`or` condition into Go/C++20 boolean expressions.
   (def xar-L-render-cond-list (xs env stbl acc)
@@ -916,7 +847,6 @@
       (reverse acc)
       (xar-L-render-cond-list (cdr xs) env stbl
         (cons (xar-L-render-cond (car xs) env stbl) acc)))))
-
 ;; Render an expression in Go boolean context using native `!`/`&&`/`||` and wrapping non-booleans in `alTruthy(...)`.
 (def xar-go-render-cond (expr env stbl)
   (let* ((hn (if (and (pairp expr) (symbolp (car expr))) (str (car expr)) ""))
@@ -933,13 +863,11 @@
       (t
        (let ((s (xar-go-render-expr expr env stbl)))
          (if (xar-static-bool-p expr env) s (cat "alTruthy(" s ")")))))))
-
 (xar-cge-m-twin
   ;; Return capped Go/C++20 indentation (<= 200 levels) for chained `alAnd`/`alOr`
   ;; (`al_and`/`al_or`) assembly.
   (def- xar-L-andor-pad ((depth i64)) -> str
     (xar-L-indent (if (fx> depth 200) 200 depth)))
-
   ;; Assemble outer multiline Go/C++20 `and`/`or` thunk frames with one O(N) `bytes-concat`.
   (def- xar-L-andor-ml ((fn str) frames (acc str) (depth i64) (rev-pfxs xar-StrList)
                         (sfxs xar-StrList)) -> str
@@ -957,7 +885,6 @@
              (sfx (cat (xar-L-pick "\n" ";\n") p1 (xar-L-pick "},\n" "}\n") p0 ")")))
         (xar-L-andor-ml fn (cdr frames) acc (fx+ depth 2) (cons pfx rev-pfxs)
           (cons sfx sfxs)))))
-
   ;; Fold inner Go/C++20 `and`/`or` thunk frames inline while <= width limit with no newline,
   ;; then assemble in O(N).
   (def- xar-L-andor-fold ((fn str) frames (acc str)) -> str
@@ -976,7 +903,6 @@
         (if (and can-in (fx<= (len inline) lim) (fx< (string-find inline "\n" 0) 0))
           (xar-L-andor-fold fn (cdr frames) inline)
           (xar-L-andor-ml fn (reverse frames) acc 0 nil nil)))))
-
   ;; Collect Go/C++20 `and`/`or` operand frames left-to-right up to any static-bool suffix.
   (def- xar-L-andor-collect (hn (fn str) args env stbl (idx i64) (bt-start i64) frames) -> str
     (cond
@@ -993,7 +919,6 @@
               (fr (xar-L-pick first-s (vec first-s (xar-cpp-cap-ref stbl)))))
          (xar-L-andor-collect hn fn (cdr args) env stbl-in (fx+ idx 1) bt-start
            (cons fr frames)))))))
-
 ;; Render value-producing `and`/`or` in Go, using native `&&`/`||` when statically boolean and lazy `alAnd`/`alOr` thunks otherwise.
 (def xar-go-render-andor (hn args env stbl)
   (let ((fargs (xar-flatten-andor-args hn args env)))
@@ -1003,7 +928,6 @@
       (t
        (xar-go-andor-collect hn (if (equal hn "and") "alAnd" "alOr") fargs env stbl 0
          (xar-andor-bool-tail-start fargs env 0 -1) nil)))))
-
 ;; Map Alien arithmetic, bitwise, and comparison primitives to their corresponding Go infix operator tokens.
 (def xar-go-infix-op (hn)
   (cond
@@ -1022,11 +946,9 @@
     ((or (equal hn ">=") (equal hn "fx>=") (equal hn "f64>=")) ">=")
     ((or (equal hn "=") (equal hn "fx=") (equal hn "f64=")) "==")
     (t nil)))
-
 ;; Check whether a Go infix operator is a comparison requiring chained `&&` expansion for 3+ operands.
 (def xar-go-cmp-op-p (op)
   (or (equal op "<") (equal op "<=") (equal op ">") (equal op ">=") (equal op "==")))
-
 (xar-cge-m-twin
   ;; Expand variadic Alien comparisons into pairwise Go/C++20 `&&` conjunctions.
   (def xar-L-render-cmp-chain (op vals acc)
@@ -1034,7 +956,6 @@
       (cat "(" (string-join (reverse acc) " && ") ")")
       (xar-L-render-cmp-chain op (cdr vals)
         (cons (cat "(" (car vals) " " op " " (cadr vals) ")") acc)))))
-
 ;; Render an Alien infix call in Go, handling 0-ary identities, unary negation, and variadic comparison chains.
 (def xar-go-render-infix-raw (hn args env stbl)
   (let ((op (xar-go-infix-op hn))
@@ -1064,14 +985,12 @@
       (t
        (let ((vals (xar-go-render-expr-list args env stbl nil)))
          (cat "(" (string-join vals (cat " " op " ")) ")"))))))
-
 ;; Render a Go infix expression, wrapping fixnum arithmetic ops in `alWrap(...)` to preserve 61-bit wrap semantics.
 (def xar-go-render-infix (hn args env stbl)
   (let ((s (xar-go-render-infix-raw hn args env stbl)))
     (if (and (xar-fx-wrap-op-p hn) (fx>= (xar-proper-list-len args) 1))
       (cat "alWrap(" s ")")
       s)))
-
 (xar-cge-m-twin
   ;; Render a list of argument expressions into Go/C++20 expression strings, tolerating improper tails.
   (def xar-L-render-expr-list (xs env stbl acc)
@@ -1081,7 +1000,6 @@
        (xar-L-render-expr-list (cdr xs) env stbl
          (cons (xar-L-render-expr (car xs) env stbl) acc)))
       (t (reverse (cons (xar-L-render-expr xs env stbl) acc))))))
-
 (xar-cge-m-twin
   ;; Pair alternating key/value Go/C++20 expressions into map literal entries.
   (def xar-L-render-map-pairs ((vals xar-StrList) (acc xar-StrList)) -> xar-StrList
@@ -1092,7 +1010,6 @@
              (rem (if (pairp (cdr vals)) (cddr vals) nil)))
         (xar-L-render-map-pairs rem
           (cons (xar-L-pick (cat k ": " v) (cat "{" k ", " v "}")) acc)))))
-
   ;; Render `(map k1 v1 ...)` as a Go `map[any]any{...}` or C++20 `AlMap{...}` literal.
   (def xar-L-render-map-expr (args env stbl)
     (if (null args)
@@ -1101,7 +1018,6 @@
              (pairs (xar-L-render-map-pairs vals nil)))
         (xar-fmt-delim (xar-L-pick "map[any]any{" "AlMap{") "}" pairs
           (xar-L-pick "\t" "  ") t (xar-L-pick 96 88))))))
-
 ;; Format struct or ADT variant constructor arguments as exported `Field: val` Go composite-literal entries.
 (def xar-go-struct-lit-fields (fnames vals kw acc)
   (if (or (null fnames) (null vals))
@@ -1109,7 +1025,6 @@
     (let ((fnm (xar-go-field-name (str (car fnames)) kw)))
       (xar-go-struct-lit-fields (cdr fnames) (cdr vals) kw
         (cons (cat fnm ": " (car vals)) acc)))))
-
 (xar-cge-m-twin
   ;; Resolve a Go/C++20 ADT variant struct name, applying any disambiguated `<Name>Variant` rename recorded
   ;; for multi-variant ADTs that share a variant name with their parent interface.
@@ -1119,7 +1034,6 @@
                    (get stbl (cat (xar-L-pick "__go_vrename_" "__cpp_vrename_") ak))
                    nil)))
         (if (stringp ren) ren (xar-L-lookup-pascal hn env stbl kw)))))
-
   ;; Extract the `[T1, T2]` generic type-argument suffix (`[...]` in Go, `<...>` in C++20) from type string `ty-str`
   ;; when it instantiates `adt-name`, or return `""` otherwise.
   (def xar-L-extract-targs (ty-str adt-name)
@@ -1128,7 +1042,6 @@
              (string-eq-at ty-str 0 (cat adt-name (xar-L-pick "[" "<"))))
       (sub ty-str (len adt-name) (len ty-str))
       "")))
-
 ;; Render an ADT variant constructor call as a Go composite struct literal, applying any multi-variant
 ;; rename and expected generic type-argument instantiation (e.g. `GBoxVariant[int64]`).
 (def xar-go-render-adt-lit-ty (hn args env stbl exp-ty)
@@ -1151,12 +1064,10 @@
         ((fx= vn fn)
          (cat vname "{" (xar-go-struct-lit-fields fnames vals kw nil) "}"))
         (t (cat vname "{" (string-join vals ", ") "}"))))))
-
 (xar-cge-m-twin
   ;; Render an ADT variant constructor call as a Go/C++20 composite struct literal, naming fields when arity matches.
   (def xar-L-render-adt-lit (hn args env stbl)
     (xar-L-render-adt-lit-ty hn args env stbl nil)))
-
 ;; Render function call arguments in Go while passing expected parameter types to direct generic ADT
 ;; constructor calls and bare zero-field ADT constructors so Go structs receive their type instantiation.
 (def xar-go-render-call-args (xs ptys env stbl acc)
@@ -1181,14 +1092,12 @@
                  (t (xar-go-render-expr a env stbl)))))
        (xar-go-render-call-args (cdr xs) rem-pt env stbl (cons s acc))))
     (t (reverse (cons (xar-go-render-expr xs env stbl) acc)))))
-
 (xar-cge-m-twin
   ;; Identify special form heads that local variables must not shadow as ordinary Go/C++20 function calls.
   (def xar-L-special-head-p (hn)
     (or (xar-special-head-p hn)
         (equal hn "quasiquote") (equal hn "unquote") (equal hn "unquote-splicing")
         (equal hn "catch-return") (equal hn "return-val") (equal hn "values")))
-
   ;; Detect statement-like compound forms so postcondition wrappers know when to use an IIFE instead of a simple binding.
   (def xar-L-compound-form-p (e)
     (and (pairp e) (symbolp (car e))
@@ -1200,14 +1109,12 @@
                (equal hn "error") (equal hn "catch-return") (equal hn "return-val")
                (equal hn "setq") (equal hn "while") (equal hn "->>")
                (and (xar-L-pick nil t) (equal hn "unwind-protect")))))))
-
 ;; Wrap a statement-oriented Alien form in an immediately invoked Go `func() any { ... }()` expression,
 ;; clearing any enclosing concrete return type so nested ADT literals are not mis-instantiated.
 (def xar-go-render-iife (expr env stbl)
   (let* ((stbl-any (if (null stbl) nil (put stbl "__go_cur_ret_ty" nil)))
          (bstr (xar-go-render-stmts (list expr) "ret" 1 env stbl-any nil nil)))
     (cat "func() any {\n" bstr "}()")))
-
 ;; Render a `(lambda ((x T) y) [-> RetType] body...)` form as a Go anonymous `func(...) RetType { ... }` literal.
 (def xar-go-render-lambda-expr (params rest env stbl)
   (bind (has-ret raw-ret body) (xar-split-defun-body rest)
@@ -1234,7 +1141,6 @@
                (b1 (if (null body) (list nil) body))
                (bstr (xar-go-render-stmts b1 ret-mode 1 env2 stbl-body multi-ret nil)))
           (cat "func(" pstr ")" ret-sp " {\n" bstr "}"))))))
-
 ;; Render a Go expression in tail return position, propagating the enclosing function's concrete
 ;; return type into direct and zero-field generic ADT constructors when present, and rendering a
 ;; value-position `and`/`or` in boolean context when the function returns `bool` (the lazy
@@ -1259,7 +1165,6 @@
        (let ((t15-hit (xar-t15-go-render-ret-hook expr rty env stbl)))
          (if (not (null t15-hit)) t15-hit (xar-go-render-expr expr env stbl))))
       (t (xar-go-render-expr expr env stbl)))))
-
 ;; Render a user function call in Go, passing any prescanned parameter types so direct generic ADT
 ;; constructor arguments receive their expected Go type instantiation.
 (def xar-go-render-user-call (hn args env stbl)
@@ -1274,12 +1179,10 @@
                  (xar-go-render-expr-list args env stbl nil)
                  (xar-go-render-call-args args ptys env stbl nil))))
     (xar-fmt-delim (cat fn "(") ")" vals "\t" t 96)))
-
 (xar-cge-m-twin
   ;; Render one `xar-cge-m-cond` dispatch row as `pre` + comma-joined Go/C++20 argument expressions + `suf`.
   (def- xar-L-m-call (pre suf args env stbl)
     (cat pre (string-join (xar-L-render-expr-list args env stbl nil) ", ") suf)))
-
 ;; Dispatch symbol-headed call expressions to Go special forms, runtime helpers, ADT constructors, or ordinary function calls.
 (def xar-go-render-builtin-expr (expr env stbl)
   (let* ((hd (car expr))
@@ -1428,7 +1331,6 @@
        (xar-t21a-go-call hn args env stbl))
       (t
        (xar-go-render-user-call hn args env stbl)))))
-
 ;; Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls.
 (def xar-go-render-expr (expr env stbl)
   (cond
@@ -1459,7 +1361,6 @@
                (vals (xar-go-render-expr-list (cdr expr) env stbl nil)))
            (xar-fmt-delim (cat fn "(") ")" vals "\t" t 96)))))
     (t "nil")))
-
 (xar-cge-m-twin
   ;; Compile an `(or p1 p2 ...)` match pattern into a parenthesized Go/C++20 `||` disjunction of sub-pattern predicates.
   (def xar-L-pat-or (pats scrut env stbl acc)
@@ -1467,7 +1368,6 @@
       (if (null acc) "false" (cat "(" (string-join (reverse acc) " || ") ")"))
       (xar-L-pat-or (cdr pats) scrut env stbl
         (cons (xar-L-pat-cond (car pats) scrut env stbl) acc)))))
-
 ;; Compile a fixed-length `(list ...)` match pattern into nested Go `alIsPair`/`alHead`/`alTail` checks ending in `== nil`.
 (def xar-go-pat-list (pats scrut env stbl)
   (if (not (pairp pats))
@@ -1478,7 +1378,6 @@
                     (list (cat "alIsPair(" scrut ")") c1)
                     (list (cat "alIsPair(" scrut ")") c0 c1))))
       (xar-fmt-bin-chain parts "&&" "\t" 96))))
-
 ;; Compile a `(vec ...)` match pattern into a Go `alIsVec` + length check conjoined with indexed element predicates.
 (def xar-go-pat-vec (pats idx n scrut env stbl acc)
   (if (not (pairp pats))
@@ -1486,7 +1385,6 @@
       (cat "(" (string-join (cons hdr (reverse acc)) " && ") ")"))
     (xar-go-pat-vec (cdr pats) (fx+ idx 1) n scrut env stbl
       (cons (xar-go-pat-cond (car pats) (cat "alAt(" scrut ", " (str idx) ")") env stbl) acc))))
-
 (xar-cge-m-twin
   ;; Check whether a Go/C++20 scrutinee variable already has static struct type matching `sname` (either exact
   ;; `sname` or an instantiated generic `sname[...]` / `sname<...>`), enabling direct field access on 1-variant structs.
@@ -1498,13 +1396,11 @@
              (or (equal lt sname)
                  (and (fx> (len lt) (len sname))
                       (string-eq-at lt 0 (cat sname (xar-L-pick "[" "<")))))))))
-
   ;; Check whether an ADT variant belongs to a single-variant same-name ADT emitted as a concrete Go/C++20 struct
   ;; without a wrapper interface.
   (def xar-L-single-adt-p (hn env stbl)
     (bind (ak _bk _m _tm) (xar-resolve-adt-var hn env stbl)
       (and (not (null ak)) (not (null stbl)) (has stbl (cat (xar-L-pick "__go_single_" "__cpp_single_") ak))))))
-
 ;; Compile struct or ADT pattern sub-patterns into Go field predicates, using direct field selection
 ;; when the scrutinee already has the concrete struct type and type assertions otherwise.
 (def xar-go-pat-struct-fields (sname direct wrap-any fields args scrut env stbl acc)
@@ -1518,7 +1414,6 @@
            (sub (xar-go-pat-cond (car args) facc env stbl)))
       (xar-go-pat-struct-fields sname direct wrap-any (cdr fields) (cdr args) scrut env stbl
         (if (equal sub "true") acc (cons sub acc))))))
-
 (xar-cge-m-twin
   ;; Resolve the Go/C++20 struct/variant type name for a `match` pattern, applying any multi-variant rename
   ;; and propagating generic type arguments from the scrutinee's static type when available.
@@ -1533,7 +1428,6 @@
                         ((xar-L-pick xar-L-extract-targs xar-L-extract-targs-any) lt adt-tname)
                         "")))
           (cat vname0 targs))))))
-
 ;; Compile a struct or ADT variant pattern into a zero-import Go type-assertion check (or direct match
 ;; when the scrutinee already holds a 1-variant concrete struct) conjoined with field predicates.
 (def xar-go-pat-struct (hn fields args scrut env stbl)
@@ -1550,7 +1444,6 @@
       ((null subs) hdr)
       (direct (if (null (cdr subs)) (car subs) (cat "(" (string-join subs " && ") ")")))
       (t (cat "(" (string-join (cons hdr subs) " && ") ")")))))
-
 ;; Compile a quoted literal pattern into a Go `==` test for scalars/symbols or `alEqual` for compound values.
 (def xar-go-pat-quote-eq (q scrut)
   (cond
@@ -1559,7 +1452,6 @@
     ((or (numberp q) (xar-finite-f64-p q) (stringp q) (symbolp q))
      (cat "(" scrut " == " (xar-go-render-quote q) ")"))
     (t (cat "alEqual(" scrut ", " (xar-go-render-quote q) ")"))))
-
 ;; Compile a single Alien `match` pattern into a Go boolean predicate expression over the scrutinee.
 (def xar-go-pat-cond (pat scrut env stbl)
   (cond
@@ -1603,7 +1495,6 @@
           (xar-go-pat-struct hn (xar-stbl-get-fields-in hn env stbl) args scrut env stbl))
          (t "false"))))
     (t "false")))
-
 (xar-cge-m-twin
   ;; Collect pattern variable bindings from a `(list ...)` pattern by walking nested head/tail accessors.
   (def xar-L-pat-collect-list-binds (pats access env stbl acc)
@@ -1611,7 +1502,6 @@
       acc
       (xar-L-pat-collect-list-binds (cdr pats) (cat (xar-L-pick "alTail(" "al_tail(") access ")") env stbl
         (xar-L-pat-collect-binds (car pats) (cat (xar-L-pick "alHead(" "al_head(") access ")") env stbl acc)))))
-
 (xar-cge-m-twin
   ;; Collect pattern variable bindings from a `(vec ...)` pattern using indexed accessors.
   (def xar-L-pat-collect-vec-binds (pats idx access env stbl acc)
@@ -1622,7 +1512,6 @@
           (xar-L-pick (cat "alAt(" access ", " (str idx) ")")
             (cat "al_at_c<" (str idx) ">(" access ")"))
           env stbl acc)))))
-
 ;; Collect pattern variable bindings from struct or ADT pattern fields via Go field selectors.
 (def xar-go-pat-collect-struct-binds (sname direct wrap-any fields args access env stbl acc)
   (if (or (not (pairp fields)) (not (pairp args)))
@@ -1634,7 +1523,6 @@
                    (t (cat access ".(" sname ")." f)))))
       (xar-go-pat-collect-struct-binds sname direct wrap-any (cdr fields) (cdr args) access env stbl
         (xar-go-pat-collect-binds (car args) facc env stbl acc)))))
-
 ;; Walk a `match` pattern and accumulate `(var . access-expr)` pairs for every non-wildcard pattern variable.
 (def xar-go-pat-collect-binds (pat access env stbl acc)
   (cond
@@ -1666,7 +1554,6 @@
             (xar-go-pat-collect-struct-binds sname direct is-single (xar-stbl-get-fields-in hn env stbl) args access env stbl acc)))
          (t acc))))
     (t acc)))
-
 ;; Collect struct sub-field predicates directly from a bound typed variable SV instead of repeating type assertions.
 (def xar-go-pat-struct-fields-direct (fields args sv env stbl acc)
   (if (or (not (pairp fields)) (not (pairp args)))
@@ -1675,7 +1562,6 @@
            (sub (xar-go-pat-cond (car args) (cat sv "." f) env stbl)))
       (xar-go-pat-struct-fields-direct (cdr fields) (cdr args) sv env stbl
         (if (equal sub "true") acc (cons sub acc))))))
-
 ;; Collect pattern variable bindings directly from a bound typed variable SV instead of repeating type assertions.
 (def xar-go-pat-collect-struct-binds-direct (fields args sv env stbl acc)
   (if (or (not (pairp fields)) (not (pairp args)))
@@ -1684,7 +1570,6 @@
            (facc (cat sv "." f)))
       (xar-go-pat-collect-struct-binds-direct (cdr fields) (cdr args) sv env stbl
         (xar-go-pat-collect-binds (car args) facc env stbl acc)))))
-
 ;; Detect whether PAT is a direct struct or ADT variant pattern, returning
 ;; `(values t sname fields pargs is-single direct)` with generic/multi-variant resolution.
 (def xar-go-match-struct-pat-info (pat scrut env stbl)
@@ -1703,7 +1588,6 @@
               (direct (and is-single (xar-go-scrut-is-struct-p scrut sname stbl))))
          (values t sname (xar-stbl-get-fields-in hn env stbl) (cdr pat) is-single direct)))
       (t (values nil nil nil nil nil nil)))))
-
 ;; Emit Go `:=` (or `_ =`) binding statements for collected pattern variables (with `_ = nm` so unused
 ;; pattern binders never fail `go vet`) and return the extended lexical scope.
 (def xar-go-emit-pat-binds (bnds lvl env acc)
@@ -1718,7 +1602,6 @@
                       (cat pad "_ = " a2 "\n")
                       (cat pad nm " := " a2 "\n" pad "_ = " nm "\n"))))
           (xar-go-emit-pat-binds (cdr bnds) lvl env2 (cons line acc)))))))
-
 ;; Build typed local `:=` binding statements (with `_ = nm` guards against unused-var errors) for
 ;; a zero-arg Go `:when` guard IIFE so bound pattern fields keep their static Go types.
 (def xar-go-guard-bind-stmts (bnds env2 acc)
@@ -1731,7 +1614,6 @@
                    (cat "_ = " ax)
                    (cat nm " := " ax "; _ = " nm))))
       (xar-go-guard-bind-stmts (cdr bnds) env2 (cons stmt acc)))))
-
 ;; Render a `:when` match guard in Go, wrapping it in a zero-arg `func() bool { ... }()` IIFE when
 ;; pattern variables are in scope so Go preserves concrete inferred field types.
 (def xar-go-render-guard-with-binds (guard bnds env2 stbl)
@@ -1739,7 +1621,6 @@
     (if (null bnds)
       gstr
       (cat "func() bool { " (xar-go-guard-bind-stmts bnds env2 nil) "; return " gstr " }()"))))
-
 ;; Emit a fallback return statement for empty/non-exhaustive Go value paths (`return nil` for `any`,
 ;; `panic("non-exhaustive")` for concrete typed functions where `nil` is not assignable).
 (def xar-go-emit-nil-fallback (mode lvl multi-ret)
@@ -1747,7 +1628,6 @@
     ((equal mode "void") "")
     ((equal mode "ret-typed") (cat (xar-go-indent lvl) "panic(\"non-exhaustive\")\n"))
     (t (xar-go-emit-ret-str "nil" mode lvl multi-ret))))
-
 ;; Render a Go match-arm body at depth `blvl` after the `pre` bindings, nesting it under `if <guard>`
 ;; when the clause carries a `:when` guard.
 (def- xar-go-guarded-body (pre has-g guard body mode blvl env stbl multi-ret)
@@ -1757,7 +1637,6 @@
            (bstr (xar-go-render-stmts body mode (fx+ blvl 1) env stbl multi-ret nil)))
       (cat pre padk "if " gstr " {\n" bstr padk "}\n"))
     (cat pre (xar-go-render-stmts body mode blvl env stbl multi-ret nil))))
-
 ;; Emit Go `if`/`else if` arms for expanded alternatives of a guarded `(or ...)` pattern in return
 ;; mode, negating prior alternative predicates before falling through to remaining clauses.
 (def xar-go-render-ret-match-or-guarded (scrut alts guard body rem mode lvl env stbl first is-adt multi-ret prev-conds acc)
@@ -1779,7 +1658,6 @@
           (xar-go-render-ret-match-or-guarded scrut (cdr alts) guard body rem mode lvl env stbl nil is-adt multi-ret
             (cons cond-base prev-conds)
             (cons bstr (cons bnd-s (cons hdr acc)))))))))
-
 ;; Emit sequential return-mode Go `if` blocks for Alien `match` clauses using native `if v, ok := scrut.(T); ok`
 ;; checks, concrete 1-variant direct struct access, and `(or ...)` binding expansion.
 (def xar-go-render-ret-match-clauses (scrut clauses mode lvl env stbl is-adt multi-ret acc)
@@ -1883,7 +1761,6 @@
                                     (xar-go-guarded-body bnd-s has-g guard body mode (fx+ lvl 1) env2 stbl multi-ret))
                                   (blk (cat pad "if " (xar-indent-cont cond-base pad) " {\n" inner pad "}\n")))
                              (xar-go-render-ret-match-clauses scrut rem mode lvl env stbl is-adt multi-ret (cons blk acc)))))))))))))))))
-
 ;; Emit Go `if`/`else if` arms for expanded alternatives of a guarded `(or ...)` pattern that binds
 ;; variables in void/if-chain mode, negating prior alternative predicates so the first match owns the guard.
 (def xar-go-render-match-or-guarded (scrut alts guard body rem mode lvl env stbl first is-adt multi-ret prev-conds acc)
@@ -1904,7 +1781,6 @@
           (xar-go-render-match-or-guarded scrut (cdr alts) guard body rem mode lvl env stbl nil is-adt multi-ret
             (cons cond-base prev-conds)
             (cons bstr (cons bnd-s (cons hdr acc)))))))))
-
 ;; Emit an `if` / `else if` / `else` chain (or sequential `if` blocks in return mode) for Alien `match`
 ;; clauses with pattern predicates, bindings, `(or ...)` binding expansion, and `:when` guards.
 (def xar-go-render-match-clauses (scrut clauses mode lvl env stbl first is-adt multi-ret acc)
@@ -1958,7 +1834,6 @@
                            (bytes-concat (reverse (cons (cat pad "}\n") (cons bstr (cons bnd-s (cons hdr acc))))))
                            (xar-go-render-match-clauses scrut rem mode lvl env stbl nil is-adt multi-ret
                              (cons bstr (cons bnd-s (cons hdr acc))))))))))))))))))
-
 ;; True when S is a simple call expression safe as a bare void Go statement (no leading parens/ops).
 (def xar-go-call-stmt-p (s)
   (let ((n (len s)))

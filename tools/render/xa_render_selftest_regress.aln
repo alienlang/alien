@@ -137,7 +137,6 @@
                                                " py_run=" (if py-run "t" (cat "nil:" py-det))
                                                " js_run=" (if js-run "t" (cat "nil:" js-det))
                                                (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts" ts-chk) ("rs" rs-chk) ("go" go-chk) ("erl" erl-chk) ("cmp_src" cmp-src-ok) ("cmp_ast" cmp-ast-ok)) " " edge-err))))))))))))))))
-
 ;; Sol-1 + Rev-H1: CLI compact stdout must preserve EOF-only `#!` (exact bytes 23 21) on pipe, file, compound redirect, unlinked fd (0 files created), and socketpair.
 (def xar-st-sol-1-shebang-eof (td) (!io !fs !exec !try)
   (let* ((self-r (xa-try (lambda () (sys-readlink "/proc/self/exe"))))
@@ -180,7 +179,6 @@
         (cat "pipe=" (format-sexp (cadr r-pipe)) " file=" (format-sexp file-bytes)
              " cmp=" (format-sexp cmp-bytes) " unlk=" (format-sexp (cadr r-unlk))
              " u-ent=" (format-sexp u-entries) " sock-rc=" (str (car r-sock)))))))
-
 ;; Regression check for N-23 (`defmacro` in Py/JS/TS/Rust), N-24 (TS hoisted ES `import` outside
 ;; `export namespace` with docblock preservation & dedup), and N-25 (Rust typed `let`/`let*` of `fn`).
 (def xar-st-neon-n23-n24-n25 (td) (!io !fs !exec !try)
@@ -283,7 +281,6 @@
                                         "N-23 defmacro (Py/JS/TS/Rust), N-24 TS hoisted imports + dedup + docs, N-25 Rust let/let* fn bindings"
                                         (cat (xar-st-m-okstrs ("py" py-ok py-err) ("js" js-ok js-err) ("mts" mts-ok mts-err) ("ts" ts-ok ts-err) ("mrs" mrs-ok mrs-err) ("lrs" lrs-ok lrs-err))
                                              (xar-st-m-flags ("n23" n23-chk) ("n24" n24-chk) ("n25" n25-chk)) " errs=" py-err "|" js-err "|" mts-err "|" ts-err "|" mrs-err "|" lrs-err)))))))))))
-
 ;; Check Wave-T7 tuple, binding, narrowing, callable and future types across the seven original targets.
 ;; Exercise effect polymorphism and validate output with the host tools when available.
 (def xar-st-t7-types-all-langs (td) (!io !fs !exec)
@@ -409,7 +406,6 @@
                          " py-run=" (if py-run "t" (cat "nil(" py-det ")"))
                          " js-run=" (if js-run "t" (cat "nil(" js-det ")"))
                          (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cmp" cmp-ok)) ))))))))))))))
-
 ;; Compute the longest single line length in a rendered output string for readability checks.
 (def xar-st-max-line-len-loop ((s str) (i i64) (n i64) (mx i64)) -> i64
   (if (fx>= i n)
@@ -419,7 +415,6 @@
            (ln (fx- end i))
            (mx2 (if (fx> ln mx) ln mx)))
       (xar-st-max-line-len-loop s (fx+ end 1) n mx2))))
-
 ;; Verify multi-line formatting across Go, JS, TS, Python, Rust, and Erlang avoids giant single-line match/guard/list/and chains.
 (def xar-st-readable-multiline (td) (!io !fs !exec)
   (let* ((src (cat
@@ -468,7 +463,6 @@
                                      " syn=" (xar-okstr py-ok py-err) "/" (xar-okstr js-ok js-err)
                                      "/" (xar-okstr go-ok go-err) "/" (xar-okstr er-ok er-err)
                                      " clean=" (xar-st-m-tf go-clean) "/" (xar-st-m-tf js-clean) "/" (xar-st-m-tf py-clean))))))))))))
-
 ;; Verify improper `case` key lists raise a clean error (never uncaught `Expected pair`) across all 6
 ;; non-compact targets.
 (def xar-st-r17-improper-case-ok (forms langs) !try
@@ -480,11 +474,9 @@
                (xar-str-contains-p (str (at tr 1)) "proper list"))
         (xar-st-r17-improper-case-ok forms (cdr langs))
         nil))))
-
 ;; Validate an Erlang rendered string by writing it to `alien_mod.erl`, running `erlc`, and cleaning up.
 (def xar-st-check-erl-str (td src-erl) (!io !fs !exec)
   (xar-st-m-with-val td ((ok err "alien_mod.erl" src-erl "erl")) (values ok err)))
-
 ;; Check R1..R9 renderer regressions across Py/JS/TS/Rust/Go/Erlang with live tool validation.
 (def xar-st-neon-r1-r9 (td) (!io !fs !exec !try)
   (let* ((s-r1 "(def main () (let ((x 1)) x) (let ((x 2)) x))\n")
@@ -563,7 +555,6 @@
 " 3t=" (xar-okstr ok3t e3t) " 456=" (xar-okstr ok456 e456)
 " 8e=" (xar-okstr ok8e e8e) " 9e=" (xar-okstr ok9e e9e)
 (xar-st-m-flags ("7" ok7) ("8p" ok8p) ("8j" ok8j) ("txt" txt-ok)) "]"))))))))))))))))))))
-
 ;; Compile and execute an Erlang rendered module via `erlc` + `erl -noshell`, checking output equals
 ;; `want` (reporting `[SKIP]` when `erlc` or `erl` is absent).
 (def xar-st-run-erl (td label src-erl eval-expr want) (!io !fs !exec)
@@ -585,13 +576,11 @@
                                    (cat "io:format(\"~0p~n\", [" eval-expr "]), halt(0).")) "")))
                (xar-safe-unlink (xar-path-join td "alien_mod.beam"))
                (and (fx= (car rr) 0) (equal (xar-trim (cadr rr)) want))))))))))
-
 ;; Build a repeated ASCII string of length `n` for testing >255-byte Erlang atom truncation.
 (def xar-st-repeat-a (n acc)
   (if (fx<= n 0)
     (bytes-concat acc)
     (xar-st-repeat-a (fx- n 1) (cons "a" acc))))
-
 ;; Check R10..R17 renderer regressions across Py/JS/TS/Go/Erlang/compact with live tool validation.
 (def xar-st-neon-r10-r17 (td) (!io !fs !exec !try)
   (let* ((long-nm (xar-st-repeat-a 300 nil))
@@ -676,7 +665,6 @@
                 " 12p=" (xar-okstr ok12p e12p) " 12e=" (xar-okstr ok12e e12e)
                 " 13g=" (xar-okstr ok13g e13g) " 16g=" (xar-okstr ok16g e16g)
                 " 16e=" (xar-okstr ok16e e16e) (xar-st-m-flags ("13p" ok13p) ("14p" ok14p) ("15j" ok15j) ("17b" ok17b) ("txt" txt-ok)) "]")))))))))))))))))))
-
 ;; Regression suite covering all 17 renderer audit findings (R1 through R17) across Py/JS/TS/Rust/Go/Erlang/compact.
 (def xar-st-neon-r1-r17 (td) (!io !fs !exec !try)
   (bind (ok1 err1) (xar-st-neon-r1-r9 td)
@@ -686,13 +674,11 @@
           (if ok
             "R1-R17 block scoping, qq/macros/rust-top, TS ns-alias, Erl guards/structs/atoms/f64/cons, Py wild/f64/ann, f64-vec, &rest, Go or-binds/GBox, NUL/UTF-8, JS quote-match, shift mask, compact --annotate & case error ok"
             (cat err1 " " err2)))))))
-
 ;; Repeat a single-byte string `ch` `n` times for constructing long/non-UTF-8 Erlang atom fixtures.
 (def xar-st-repeat-byte (ch n acc)
   (if (fx<= n 0)
     (bytes-concat acc)
     (xar-st-repeat-byte ch (fx- n 1) (cons ch acc))))
-
 ;; Verify adversarial review findings H1..H6 (bound `t`, TS tags/imports, multi-variant ADTs, Erlang
 ;; struct raw-field helpers and non-UTF-8 atom cap, Rust `||` -> `_wild`).
 (def xar-st-neon-adv-h1-h6 (td) (!io !fs !exec !try)
@@ -788,7 +774,6 @@
                                          " 2c=" (xar-okstr ok2c e2c) " 3g=" (xar-okstr ok3g e3g)
                                          " 4e=" (xar-okstr ok4e e4e) " 5e=" (xar-okstr ok5e e5e)
                                          (xar-st-m-flags ("1p" ok1p) ("3p" ok3p) ("txt" txt-ok)) "]")))))))))))))))))))
-
 ;; Verify adversarial review findings M1..M4 and L1..L2 (top/mod JS/TS let blocks, Python int f64/,
 ;; Go negative/63 shift helpers, Go typed guard IIFE, Go vec-sum, Python param-only annotations).
 (def xar-st-neon-adv-m1-l2 (td) (!io !fs !exec !try)
@@ -829,7 +814,6 @@
                                         (cat "m1-l2[1j=" (xar-okstr ok1j e1j) " 1t=" (xar-okstr ok1t e1t)
                                              " 3g=" (xar-okstr ok3g e3g) " 4g=" (xar-okstr ok4g e4g)
                                              " l1=" (xar-okstr okl1 el1) (xar-st-m-flags ("m2" okm2) ("l2" okl2) ("txt" txt-ok)) "]"))))))))))
-
 ;; Verify extra review regressions: TS overlapping `:only` & inline-vs-external alias collision,
 ;; Go `ret-typed` 2-arg `if` + return-position generic ADT, and Python top-level annotated `let`.
 (def xar-st-neon-adv-extra (td) (!io !fs !exec !try)
@@ -875,7 +859,6 @@
                   (if all-ok ""
                     (cat "extra[t1=" (xar-okstr okt1 et1) " t2=" (xar-okstr okt2 et2)
                          " go=" (xar-okstr okg eg) (xar-st-m-flags ("py" okp) ("txt" txt-ok)) "]")))))))))))
-
 ;; Verify flat statement-level and expression-position rendering for `os-let`, `os-try`, `let-result`, and `let-some`.
 (def- xar-st-monadic-macros (td) (!io !fs !exec !try)
   (let* ((s-motd (cat "(import os :as os)\n"
@@ -940,7 +923,6 @@
                     (cat "monadic[py=" (xar-okstr py-ok py-err) " js=" (xar-okstr js-ok js-err)
                          " ts=" (xar-okstr ts-ok ts-err)
                          (xar-st-m-flags ("rs" rs-ok) ("pyt" py-txt) ("jst" js-txt)) "]")))))))))))
-
 ;; Regression suite covering all adversarial review findings (H1-H6, M1-M4, L1-L2, plus rebase/extra fixes).
 (def xar-st-neon-adv-12 (td) (!io !fs !exec !try)
   (bind (ok1 err1) (xar-st-neon-adv-h1-h6 td)
@@ -952,12 +934,10 @@
               (if ok
                 "H1-H6/M1-M4/L1-L2 + TS :only/inline-alias + Go ret-typed if/ADT + Py top-let + monadic macros ok"
                 (cat err1 " " err2 " " err3 " " err4)))))))))
-
 ;; Render one self-test source across all seven targets, returning the views in
 ;; py/js/ts/rust/go/erl/compact order so one case can assert on every target at once.
 (def xar-st-render-all7 (src forms)
   (xar-st-m-render-src src forms ((py "py") (js "js") (ts "ts") (rs "rust") (go "go") (er "erl") (cp :cmp-src nil)) (vec py js ts rs go er cp)))
-
 ;; Live-validate the rendered views of one self-test source with python3, node, Node TS stripping,
 ;; rustc, gofmt and erlc, skipping only the Rust check for sources using unmodelled Rust helpers.
 (def xar-st-validate-all7 (td tag rv rust-live) (!io !fs !exec !try)
@@ -986,7 +966,6 @@
                   (cat tag ": py=" (xar-okstr okp ep) " js=" (xar-okstr okj ej)
                        " ts=" (xar-okstr okt et) " rs=" (xar-okstr okr er)
                        " go=" (xar-okstr okg eg) " erl=" (xar-okstr oke ee)))))))))))
-
 ;; Assert that the rendered views of the bar-escaped slash struct/ADT reproducer name the right
 ;; struct record, enum and variants on every target (AdvRev-B R1 regression).
 (def xar-st-w8-slash-adt-ok (rv)
@@ -1004,7 +983,6 @@
        (not (xar-str-contains-p (at rv 5) "{a, Y}"))
        (xar-has-all (at rv 6) "(struct |S/a| (x i64))" "(data |D/a| (|V/a| (y i64)) (|W/a| (z i64)))"
          "(|make-S/a| 10)")))
-
 ;; Assert that top-level slash names coexisting with a same-named `(module m ...)` resolve to the
 ;; top-level entity while genuine module members keep their module qualification (AdvRev-B R1b).
 (def xar-st-w8-slash-mod-ok (rv rva)
@@ -1018,7 +996,6 @@
        (not (xar-str-contains-p (at rva 3) "m::s_x"))
        (xar-has-all (at rva 5) "m_div_s_x(#m_div_s{x = Val}) -> Val." "m_div_s_x(make_m_div_s(6))" "m__foo()")
        (not (xar-str-contains-p (at rva 5) "m__s_x"))))
-
 ;; Rust `make-<struct>` constructors are synthesized rather than declared, so they must pass through the same
 ;; injective mangling as source names: two structs differing only in `-` vs `_`, and a user `make_x` def beside
 ;; `(struct x ...)`, must render as distinct `pub fn`s that `rustc` accepts (W8-Rev-BugTools-Merge R3).
@@ -1048,7 +1025,6 @@
                    (ok (and ok4 ok5 names-ok)))
               (vec ok (cat (xar-st-m-okstrs ("ctor-dash-underscore" ok4 e4) ("ctor-vs-userdef" ok5 e5))
                            " distinct_names=" (xar-st-m-tf names-ok))))))))))
-
 ;; Verify bar-escaped slash type/struct names across all 7 targets plus module-qualified types and compact `|->|` return types.
 (def xar-st-w8-bug-render (td) (!io !fs !exec !try)
   (let* ((s1 "(type |T/a| (? i64))\n(struct |S/a| (x i64))\n(def main () -> i64 42)\n")
@@ -1169,7 +1145,6 @@
                                     (cat (xar-st-m-okstrs ("py" okp ep) ("js" okj ej) ("ts" okt et) ("rs" okr er) ("go" okg eg) ("erl" oke ee) ("mts" okmt emt) ("mrs" okmr emr) ("mgo" okmg emg))
                                          (xar-st-m-flags ("t1" t1-ok) ("tm" tm-ok) ("c2" c2-ok)) " [" e3 "] [" e3m "] [" e3a "]"
                                          (xar-st-m-flags ("sa" sa-ok) ("sm" sm-ok)) " [" (at cm 1) "]")))))))))))))))))))))))
-
 ;; Alien source exercising every Wave-T9A typing form: closed unions `(or T1 T2 ...)` (bare, nested,
 ;; generic, and inside `list`/`fn`/`pid`), typed actor handles `(pid M)`, and typed plus untyped
 ;; `&rest` variadics.
@@ -1200,7 +1175,6 @@
     "  (+ (+ (t9a-count-rest 1 2 3 4) (t9a-str-rest \"a\" \"b\"))\n"
     "     (+ (+ (t9a-union-len (list 1 \"x\" 2)) (len (t9a-tag 7)))\n"
     "        (t9a-plain-rest 5 7 8))))\n"))
-
 ;; Fully typed Wave-T9A source whose Rust view is self-contained, so `rustc` can type-check the
 ;; rendered `AlienVal` union, `Pid<M>` handle, and `Vec<T>` variadic signatures for real.
 (def xar-st-t9a-rs-src ()
@@ -1214,7 +1188,6 @@
     "(def t9a-rs-union ((x (or i64 str))) -> (or i64 str) x)\n"
     "(def t9a-rs-rest ((a i64) &rest (xs (list i64))) -> i64 a)\n"
     "(def t9a-rs-call () -> i64 (+ (t9a-rs-rest 1 2 3 4) (t9a-rs-rest 5)))\n"))
-
 ;; Host-view shim supplying the ambient `Pid<M>` handle and `AlienVal` closed-union value the Rust
 ;; view is written against (the Rust target is a view over the host's value type, as `Val` already is).
 (def xar-st-t9a-rs-shim ()
@@ -1224,7 +1197,6 @@
     "pub struct Pid<M>(pub i64, pub PhantomData<M>);\n"
     "#[derive(Debug, Clone, PartialEq)]\n"
     "pub struct AlienVal<T>(pub i64, pub PhantomData<T>);\n"))
-
 ;; Python/JavaScript definitions for the Alien predicates the Wave-T9A source narrows unions with, so
 ;; the rendered views run end to end under python3 and node.
 (def xar-st-t9a-py-tail ()
@@ -1232,29 +1204,24 @@
     "def stringp(x): return isinstance(x, str)\n"
     "def pidp(x): return isinstance(x, int)\n"
     "print(t9a_demo())\n"))
-
 ;; Node tail defining the same narrowing predicates before invoking the rendered demo.
 (def xar-st-t9a-js-tail ()
   (cat
     "const stringp = (x) => typeof x === \"string\";\n"
     "const pidp = (x) => typeof x === \"bigint\";\n"
     "console.log(String(t9aDemo()));\n"))
-
 ;; Assert the Python view renders unions as PEP 604 alternatives, typed actors as `Pid[M]`, and typed
 ;; `&rest` as a per-element `*xs: T` variadic (never the old `_rest` placeholder parameter).
 (def xar-st-t9a-py-ok (py)
   (xar-st-m-chk py (:has "type IntOrStr = int | str" "type IntWorker = Pid[int]" "type OrFirst[A] = A | int" "type PidOf[A] = Pid[A]" "type UnionList = list[int | str]" "type SymOrStr = str" "def t9a_tag(x: int | str) -> str:" "def t9a_echo_pid(p: Pid[int]) -> Pid[int]:" "def t9a_pid_ok(p: Pid[int | str]) -> bool:" "def t9a_count_rest(a: int, *xs: int) -> int:" "def t9a_str_rest(*ss: str) -> int:" "def t9a_plain_rest(a: int, *xs) -> int:" "def t9a_first_or[A](x: A | int) -> A | int:") (:no ", _rest" "Or[")))
-
 ;; Assert the JSDoc view spells unions as parenthesized alternatives, typed actors as `Pid<M>`, and
 ;; variadics with the native `...xs` rest form.
 (def xar-st-t9a-js-ok (js)
   (xar-st-m-chk js (:has "@typedef {(bigint | string)} IntOrStr" "@typedef {Pid<bigint>} IntWorker" "@typedef {Pid<A>} PidOf" "@param {(bigint | string)} x" "@param {Pid<bigint>} p" "function t9aCountRest(a, ...xs)" "@param {...bigint} xs" "function t9aStrRest(...ss)" "function t9aPlainRest(a, ...xs)") (:no ", _rest")))
-
 ;; Assert the TypeScript view renders unions as `T1 | T2` (parenthesized inside array element
 ;; position), typed actors as `Pid<M>`, and typed `&rest` as `...xs: readonly T[]`.
 (def xar-st-t9a-ts-ok (ts)
   (xar-st-m-chk ts (:has "export type IntOrStr = bigint | string;" "export type IntWorker = Pid<bigint>;" "export type OrFirst<A> = A | bigint;" "export type PidOf<A> = Pid<A>;" "export type UnionList = readonly (bigint | string)[];" "export type UnionFn = ((a0: bigint | string) => bigint | string);" "export type SymOrStr = string;" "export function t9aTag(x: bigint | string): string {" "export function t9aPidOk(p: Pid<bigint | string>): boolean {" "export function t9aCountRest(a: bigint, ...xs: readonly bigint[]): bigint {" "export function t9aStrRest(...ss: readonly string[]): bigint {" "export function t9aPlainRest(a: bigint, ...xs: readonly unknown[]): bigint {") (:no ", _rest")))
-
 ;; Assert the Rust view renders unions as a commented `AlienVal`, typed actors as `Pid<M>`, and typed
 ;; `&rest` as an owned `Vec<T>` tail.
 (def xar-st-t9a-rs-ok (rs)
@@ -1265,17 +1232,14 @@
     "pub fn t9a_pid_ok(p: Pid<AlienVal<(i64, String)>>) -> bool {"
     "pub fn t9a_count_rest(a: i64, xs: Vec<i64>) -> i64 {"
     "pub fn t9a_str_rest(ss: Vec<String>) -> i64 {"))
-
 ;; Assert the Go view documents unions in an `any` comment, instantiates the generic `AlPid[M]`
 ;; handle, and emits native `xs ...T` variadics.
 (def xar-st-t9a-go-ok (go-out)
   (xar-st-m-chk go-out (:has "type AlPid[M any] any" "type IntOrStr = any /* int64 | string */" "type IntWorker = AlPid[int64]" "type OrFirst[A any] = any /* A | int64 */" "type PidOf[A any] = AlPid[A]" "type UnionList = []any /* int64 | string */" "type SymOrStr = any /* AlSym | string */" "func t9aPidOk(p AlPid[any /* int64 | string */]) bool {" "func t9aCountRest(a int64, xs ...int64) int64 {" "func t9aStrRest(ss ...string) int64 {" "func t9aPlainRest(a int64, xs ...any) int64 {") (:no "type AlPid any")))
-
 ;; Assert the Erlang view emits real `-type` attributes for unions, erases the message type of
 ;; `(pid M)` to `pid()`, and packs a variadic tail into the single list argument its arity declares.
 (def xar-st-t9a-erl-ok (erl-out)
   (xar-st-m-chk erl-out (:has "-type intorstr() :: integer() | string()." "-type intworker() :: pid()." "-type orfirst(A) :: A | integer()." "-type pidof(_A) :: pid()." "-type unionlist() :: list(integer() | string())." "-type unionfn() :: fun((integer() | string()) -> integer() | string())." "-type symorstr() :: atom() | string()." "t9a_count_rest/2" "t9a_str_rest/1" "% -spec t9a_count_rest(integer(), list(integer())) -> integer()." "% -spec t9a_echo_pid(pid()) -> pid()." "t9a_count_rest(1, [2, 3, 4])" "t9a_str_rest([\"a\", \"b\"])" "t9a_plain_rest(5, [7, 8])") (:no "pid(integer())" "%% -type intorstr")))
-
 ;; Extra Alien source pinning the two Wave-T9A spellings the shared fixture never reaches in the
 ;; C++20 view: the untyped `pid` handle (`AlPid<>`) and a nested union, which flattens into one
 ;; comment because C++ block comments do not nest.
@@ -1285,7 +1249,6 @@
     "(type Nested (or i64 (or str bool)))\n"
     "(def t9a-cpp-any-pid ((p pid)) -> pid p)\n"
     "(def t9a-cpp-nested ((x (or i64 (or str bool)))) -> (or i64 (or str bool)) x)\n"))
-
 ;; Assert the C++20 view spells closed unions as an `AlVal` value plus an alternatives comment,
 ;; typed actors as the generic `AlPid<M>` handle, and a typed `&rest` tail as one
 ;; `const std::vector<T>&` parameter the call site fills with a braced list.
@@ -1293,7 +1256,6 @@
   (and (xar-st-m-chk cpp-out (:has "template <typename M = void>\nstruct AlPid {" "using IntOrStr = AlVal /* int64_t | std::string */;" "using IntWorker = AlPid<int64_t>;" "template <typename A = AlVal>\nusing OrFirst = AlVal /* A | int64_t */;" "template <typename A = AlVal>\nusing PidOf = AlPid<A>;" "using UnionList = std::vector<AlVal /* int64_t | std::string */>;" "using UnionFn = std::function<AlVal /* int64_t | std::string */(AlVal /* int64_t | std::string */)>;" "using SymOrStr = AlVal /* AlSym | std::string */;" "[[nodiscard]] std::string t9a_tag(AlVal /* int64_t | std::string */ x) {" "[[nodiscard]] AlPid<int64_t> t9a_echo_pid(AlPid<int64_t> p) {" "[[nodiscard]] bool t9a_pid_ok(AlPid<AlVal /* int64_t | std::string */> p) {" "al_is_pid(p)" "[[nodiscard]] int64_t t9a_count_rest(int64_t a, const std::vector<int64_t>& xs) {" "[[nodiscard]] int64_t t9a_str_rest(const std::vector<std::string>& ss) {" "[[nodiscard]] int64_t t9a_plain_rest(int64_t a, const std::vector<AlVal>& xs) {" "t9a_count_rest(int64_t{1}, {int64_t{2}, int64_t{3}, int64_t{4}})" "t9a_str_rest({\"a\", \"b\"})" "t9a_plain_rest(int64_t{5}, {int64_t{7}, int64_t{8}})") (:no "Or<" ", _rest" "using AlPid = int64_t;")) (xar-has-all cpp-x "using AnyWorker = AlPid<>;"
          "using Nested = AlVal /* int64_t | std::string | bool */;"
          "[[nodiscard]] AlPid<> t9a_cpp_any_pid(AlPid<> p) {")))
-
 ;; Assert both compact rewriters round-trip every Wave-T9A form verbatim and still re-read as Alien.
 (def xar-st-t9a-cmp-ok (cmp-src cmp-ast)
   (and (not (null (car (xar-parse-lisp cmp-src))))
@@ -1306,7 +1268,6 @@
          "(type (orfirst a) (or a i64))" "&rest (xs (list i64))"
          "(def t9a-str-rest (&rest (ss (list str))) -> i64"
          "(def t9a-plain-rest ((a i64) &rest xs) -> i64")))
-
 ;; Check Wave-T9A closed unions, typed actor handles and variadics across the render targets.
 ;; Validate with host tools and confirm compact round-trip and Python/JS results.
 (def xar-st-t9a-types-all-langs (td) (!io !fs !exec)
@@ -1356,11 +1317,9 @@
                                                    " py-run=" (xar-st-m-tf py-run)
                                                    " js-run=" (if js-run "t" (cat "nil(" js-det ")"))
                                                    (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs-c" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cpp-c" cpp-chk) ("cmp" cmp-ok)) ))))))))))))))
-
 ;; Write one rendered C++20 test program to a temporary `.cpp` file, syntax-check via `g++ -std=c++20 -fsyntax-only`, and unlink it.
 (def xar-st-cpp-check-one (td stem src-cpp) (!io !fs !exec)
   (xar-st-m-with-val td ((ok err (cat stem ".cpp") src-cpp "cpp")) (values ok err)))
-
 ;; Self-test verifying the C++20 renderer across `cpp`/`c++`/`cxx` aliases, namespaces, structs, `std::variant` ADTs,
 ;; `std::optional`, `std::get_if` matching, infix/bitwise ops, `sexp(...)` GPU AST literals, docblocks, and `g++ -std=c++20`.
 (def xar-st-cpp (td) (!io !fs !exec)
@@ -1465,7 +1424,6 @@
                              ", cpp/c++/cxx norm, namespace/variant/optional/get_if/sexp/docblocks ok")
                         (cat "norm=" (xar-st-m-tf norm-ok)
                              (xar-st-m-flags ("ok1" ok1) ("ok2" ok2) ("ok3" ok3) ("syn" syn-chk) ("rich" rich-chk) ("doc" doc-chk) ("ann" ann-chk)) " e1=" err1 " e2=" err2 " e3=" err3))))))))))))
-
 ;; Alien source pinning the Wave-T9A renderer fixes: a type alias on a `&rest` binder (H14), narrowed
 ;; closed-union and nullable returns (H15), `&rest` lambdas packed at their call sites (H16), and
 ;; `(or T nil)` / `(or nil T)` canonicalized to the nullable wrapper (H17).
@@ -1497,7 +1455,6 @@
     "         (v8 (t9af-opt-union nil))\n"
     "         (v9 (t9af-lam 1)))\n"
     "    (fx+ v1 (fx+ v2 (fx+ v3 (fx+ v4 (fx+ v5 (fx+ v6 (fx+ v7 (fx+ v8 v9))))))))))\n"))
-
 ;; Self-contained Wave-T9A fix source whose Rust view type-checks under `rustc` on its own: aliased
 ;; and plain `&rest` tails, nullable unions in both member orders, and packed `&rest` lambda calls.
 (def xar-st-t9a-fix-rs-src ()
@@ -1508,7 +1465,6 @@
     "(def t9af-rs-lam ((n i64)) -> i64\n"
     "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 a)))\n"
     "    (fx+ (funcall f n 1 2 3) (t9af-rs-rest n 4 5))))\n"))
-
 ;; Wave-T9A closed-union regression source (`tests/regress/t9a-t9b/or_types/t9a_or_basic_ok.aln`) whose C++20 view must
 ;; pass `g++ -std=c++20 -fsyntax-only` with zero errors now that narrowed union returns convert.
 (def xar-st-t9a-fix-or-src ()
@@ -1526,58 +1482,48 @@
     "  (if (numberp x) x 0))\n"
     "(def pick ((n i64)) -> (or i64 str)\n"
     "  (cond ((> n 0) n) ((equal n 0) \"zero\") (t -1)))\n"))
-
 ;; Python tail defining the narrowing predicates the fix fixture uses before printing the demo total.
 (def xar-st-t9a-fix-py-tail ()
   (cat
     "def stringp(x): return isinstance(x, str)\n"
     "def numberp(x): return isinstance(x, int) and not isinstance(x, bool)\n"
     "print(t9af_demo())\n"))
-
 ;; Node tail defining the same predicates over the BigInt integer model before printing the total.
 (def xar-st-t9a-fix-js-tail ()
   (cat
     "const stringp = (x) => typeof x === \"string\";\n"
     "const numberp = (x) => typeof x === \"bigint\";\n"
     "console.log(String(t9afDemo()));\n"))
-
 ;; Assert the Python view unwraps an aliased `&rest` element type and spells both nil-union orders
 ;; with `| None` instead of the dynamic `Any` fallback.
 (def xar-st-t9a-fix-py-ok (py)
   (xar-st-m-chk py (:has "type T9afIds = list[int]" "type T9afNullI = int | None" "def t9af_head_alias(a: int, *xs: int) -> int:" "def t9af_or_nil(x: int | None) -> int:" "def t9af_nil_or(x: str | None) -> int:" "def t9af_opt_union(x: int | str | None) -> int:") (:no "T9afIds]" "*xs: T9afIds" "| Any")))
-
 ;; Assert the JSDoc view documents the aliased variadic per element and both nil-union orders as
 ;; `| null`, never the dynamic `*` / `unknown` fallback.
 (def xar-st-t9a-fix-js-ok (js)
   (xar-st-m-chk js (:has "@typedef {(bigint | null)} T9afNullI" "@param {bigint} a @param {...bigint} xs" "@param {(bigint | null)} x" "@param {(string | null)} x" "@param {((bigint | string) | null)} x") (:no "...T9afIds")))
-
 ;; Assert the TypeScript view spells the aliased variadic as `...xs: readonly bigint[]` and the
 ;; nil unions as `T | null`.
 (def xar-st-t9a-fix-ts-ok (ts)
   (xar-st-m-chk ts (:has "export type T9afNullI = bigint | null;" "export function t9afHeadAlias(a: bigint, ...xs: readonly bigint[]): bigint {" "export function t9afOrNil(x: bigint | null): bigint {" "export function t9afNilOr(x: string | null): bigint {") (:no "readonly T9afIds[]")))
-
 ;; Assert the Rust view owns the aliased `&rest` tail as `Vec<i64>`, renders both nil-union orders as
 ;; `Option<T>`, and packs every variadic call (top level, let-bound lambda, inline lambda).
 (def xar-st-t9a-fix-rs-ok (rs rs-live)
   (and (xar-st-m-chk rs (:has "pub type T9afIds = Vec<i64>;" "pub type T9afNullI = Option<i64>;" "pub fn t9af_head_alias(a: i64, xs: Vec<i64>) -> i64 {" "pub fn t9af_or_nil(x: Option<i64>) -> i64 {" "pub fn t9af_nil_or(x: Option<String>) -> i64 {" "f(n, vec![1, 2, 3])" "})(n, vec![4, 5])") (:no "Vec<T9afIds>")) (xar-has-all rs-live "pub fn t9af_rs_rest(a: i64, xs: Vec<i64>) -> i64 {"
          "pub fn t9af_rs_null(x: Option<i64>) -> Option<i64> {" "t9af_rs_rest(n, vec![4, 5])")))
-
 ;; Assert the Go view keeps the aliased `&rest` tail as a native `...int64` variadic and renders both
 ;; nil-union orders as pointer nullables.
 (def xar-st-t9a-fix-go-ok (go-out)
   (xar-st-m-chk go-out (:has "type T9afIds = []int64" "type T9afNullI = *int64" "func t9afHeadAlias(a int64, xs ...int64) int64 {" "func t9afOrNil(x *int64) int64 {" "func t9afNilOr(x *string) int64 {") (:no "...T9afIds")))
-
 ;; Assert the Erlang view declares the nil unions through its `nil` alternative and packs every
 ;; `&rest` lambda call into the single list argument the rendered `fun` takes.
 (def xar-st-t9a-fix-erl-ok (erl-out)
   (xar-has-all erl-out "-type t9afnulli() :: integer() | nil." "t9af_head_alias(1, [2, 3])"
     "F(N, [1, 2, 3])" "end)(N, [4, 5])"))
-
 ;; Assert the C++20 view unwraps the aliased `&rest` element type, spells both nil-union orders as
 ;; `std::optional<T>`, narrows every dynamic return through `al_narrow`, and packs `&rest` lambdas.
 (def xar-st-t9a-fix-cpp-ok (cpp-out)
   (xar-st-m-chk cpp-out (:has "using T9afIds = std::vector<int64_t>;" "using T9afNullI = std::optional<int64_t>;" "template <typename R, typename T> inline R al_narrow(T&& x) {" "[[nodiscard]] int64_t t9af_head_alias(int64_t a, const std::vector<int64_t>& xs) {" "[[nodiscard]] int64_t t9af_or_nil(std::optional<int64_t> x) {" "[[nodiscard]] int64_t t9af_nil_or(std::optional<std::string> x) {" "return al_narrow<int64_t>(x);" "f(n, {int64_t{1}, int64_t{2}, int64_t{3}})" "})(n, {int64_t{4}, int64_t{5}})") (:no "std::vector<T9afIds>")))
-
 ;; Check the Wave-T9A rest-argument, union and nullable fixes across all eight targets.
 ;; Validate with host tools, covering aliases, narrowed C++20 returns and packed variadic lambdas.
 (def xar-st-t9a-fixes (td) (!io !fs !exec)
@@ -1622,13 +1568,11 @@
                                                          " py-run=" (xar-st-m-tf py-run)
                                                          " js-run=" (if js-run "t" (cat "nil(" js-det ")"))
                                                          (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs-c" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cpp-c" cpp-chk) ("cmp" cmp-chk)) ))))))))))))))
-
 ;; Build a `depth`-deep nested `(pt-x (pt-x ... p))` Alien expression to verify O(N) rendering (C-C7 regression guard).
 (def xar-st-cpp-nest-acc (depth inner)
   (if (fx<= depth 0)
     inner
     (xar-st-cpp-nest-acc (fx- depth 1) (cat "(pt-x " inner ")"))))
-
 ;; Build the fixture for forward declarations, generic matches and closure captures.
 (def- xar-st-cpp-regress-scope () -> str
   (cat
@@ -1665,7 +1609,6 @@
     "  (lambda ((x i64)) -> i64 (+ x k)))\n"
     "(def use-future ((k i64)) (force (future (+ k 5))))\n"
     "(+ 1 2)\n\n"))
-
 ;; Build arithmetic, recursive-type and escaping regressions for the C++20 fixture.
 (def- xar-st-cpp-regress-values ((nul-str str) (bidi-rlo str)) -> str
   (cat
@@ -1751,7 +1694,6 @@
     "                 cmp-ok (= calls 1) (= (len nul-s) 3) (= (byte nul-s 2) 98)\n"
     "                 (= (len tri-s) 6) (> (len bidi-s) 2))\n"
     "          1 0)))))\n\n"))
-
 ;; Build the remaining C++20 fixture for conversions, recursive variants and mixed returns.
 (def- xar-st-cpp-regress-interop () -> str
   (cat
@@ -1817,7 +1759,6 @@
     "(def packed-tup () -> (tuple i64 i64) (vec 7 8))\n"
     "(def hide-val (x) x)\n"
     "(def check-tup-not-int () -> bool (eq (hide-val (packed-tup)) 7))\n"))
-
 ;; Build the C++20 driver that executes the fixture and checks each expected result.
 (def- xar-st-cpp-regress-driver () -> str
   (cat
@@ -1864,7 +1805,6 @@
     "  std::printf(ok ? \"CPP20_REGRESS_OK\\n\" : \"CPP20_REGRESS_FAIL\\n\");\n"
     "  return ok ? 0 : 1;\n"
     "}\n"))
-
 ;; Render one small Alien program to C++20 with DRIVER appended, then compile and run it under
 ;; both host compilers, expecting exactly WANT on stdout. A missing compiler skips cleanly.
 (def- xar-st-cpp-exec-ok (td stem src driver want) (!io !fs !exec)
@@ -1877,7 +1817,6 @@
           (bind (c-ok _c-err) (xar-compile-run-cpp "clang++" cp td want)
             (xar-safe-unlink cp)
             (and g-ok c-ok)))))))
-
 ;; Check that the C++20 string helpers read a string literal, not only a typed string. A literal
 ;; arrives as a char array, so `at`, `sub`, `int` and `stringp` each need their own branch for it,
 ;; while the typed-parameter forms and `len` pin the behaviour that already worked. The lenient
@@ -1900,7 +1839,6 @@
            "  try { std::cout << int_of(\"9223372036854775808\"); } catch (const std::overflow_error&) { std::cout << \"over\"; }\n"
            "  std::cout << \" \" << int_of(\"-9223372036854775808\") << \"\\n\";\n}\n")
       "98 99 195 bcd 12 0 -7 98 bcd 3 1 9223372036854775807 over -9223372036854775808\n")))
-
 ;; Check that `str` spells nil and t the Alien way in Python and C++20. Python used to call the
 ;; host `str()` directly, which produced None and True, including for the value a predicate
 ;; returned. A literal nil in C++ arrives as `std::nullptr_t` and used to produce nothing at all.
@@ -1934,7 +1872,6 @@
          (xar-st-cpp-exec-ok td "cpp_str_nil" src
            (cat "\n#include <iostream>\nint main() { std::cout << probe() << \"\\n\"; }\n")
            (cat want "\n")))))
-
 ;; Check C++20 regression text, execution under both host compilers, and deep-render time.
 (def xar-st-cpp-regress (td) (!io !fs !exec)
   (let* ((bidi-rlo (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)))
@@ -1976,7 +1913,6 @@
                        " g++=" (xar-okstr g-ok g-err) " clang++=" (xar-okstr c-ok c-err)
                        " str_lit=" (xar-st-m-tf lit-ok) " str_nil=" (xar-st-m-tf nil-ok)
                        " ge=" g-err " ce=" c-err))))))))))
-
 ;; Verify live py/js/go parity for nil-length, IEEE NaN self-equality in scalars and shared containers,
 ;; and Go AlPair length and structural equality over slice-bearing pairs.
 (def xar-st-audit-len-nan (td) (!io !fs !exec !try)
@@ -2029,7 +1965,6 @@
                       (if ok
                         (cat "py/js al_len(nil) + NaN al_equal + go AlPair len/equal ok" (xar-live-skip-note py-det js-det))
                         (cat "py=" py-det " js=" js-det " go_txt=" (xar-st-m-tf go-txt) " go=" go-det)))))))))))))
-
 ;; Verify FFI code-injection guards (Rust export-c/extern-c), cross-language comment/JSDoc breakout
 ;; neutralization (extern-c/export-c, T18B effects, T12/T15 JSDoc), C++20 trigraph/line-splice/bidi safety.
 (def xar-st-render-esc-inject (td) (!io !fs !exec !try)
@@ -2100,7 +2035,6 @@
                  " cpp=" (xar-st-m-tf cpp-ok) " other=" (xar-st-m-tf other-ok)
                  " pysyn=" (xar-st-m-tf py-syn) " jssyn=" (xar-st-m-tf js-syn)
                  " fs=" (xar-st-m-tf fs-ok))))))))
-
 ;; Render every malformed/dotted AST probe across `langs` under `xa-try`, returning `""` on full pass or the first failure label.
 (def- xar-st-malformed-loop (cases langs) (!try)
   (if (null cases)
@@ -2113,7 +2047,6 @@
         (cat cname ": parse failed")
         (let ((fail (xar-st-malformed-langs cname src (cdr pres) langs)))
           (if (fx> (len fail) 0) fail (xar-st-malformed-loop (cdr cases) langs)))))))
-
 ;; Render one malformed/dotted probe across all target languages and return `""` when none crash or stack-overflow.
 (def- xar-st-malformed-langs ((cname str) (src str) forms langs) (!try)
   (if (null langs)
@@ -2127,14 +2060,12 @@
       (if (and (vecp tr) (eq (at tr 0) 'ok))
         (xar-st-malformed-langs cname src forms (cdr langs))
         (cat cname "[" lang "]: " (str (if (vecp tr) (at tr 1) tr)))))))
-
 ;; Verify rendering `src` fails with an error message containing `want` (not a raw host exception) across every target in `langs`.
 (def- xar-st-clean-err-all ((src str) (langs xar-StrList) (want str)) -> bool !try
   (let ((pres (xar-parse-lisp src)))
     (if (null (car pres))
       nil
       (xar-st-clean-err-loop src (cdr pres) langs want))))
-
 ;; Tail-recursive helper checking clean error message substring across `langs`.
 (def- xar-st-clean-err-loop ((src str) forms (langs xar-StrList) (want str)) -> bool !try
   (if (null langs)
@@ -2143,7 +2074,6 @@
       (if (and (vecp r) (not (eq (at r 0) 'ok)) (xar-str-contains-p (str (at r 1)) want))
         (xar-st-clean-err-loop src forms (cdr langs) want)
         nil))))
-
 ;; Verify `--annotate` succeeds and preserves `needle` across every target language in `langs`.
 (def- xar-st-ann-all-ok ((src str) forms (langs xar-StrList) (needle str)) -> bool !try
   (if (null langs)
@@ -2156,7 +2086,6 @@
       (if (and (eq (at r 0) 'ok) (xar-str-contains-p (at r 1) needle))
         (xar-st-ann-all-ok src forms (cdr langs) needle)
         nil))))
-
 ;; Verify malformed short forms and dotted AST lists never trigger stack overflow, Expected pair, or Runtime type error
 ;; in any of the 10 renderer targets (`py`, `js`, `ts`, `rust`, `go`, `erl`, `cpp`, `swift`, `kotlin`, `compact`).
 ;; Repeat a string chunk N times tail-recursively for wide-AST self-test fixtures.
@@ -2164,7 +2093,6 @@
   (if (fx<= n 0)
     (bytes-concat acc)
     (xar-st-rep-str chunk (fx- n 1) (cons chunk acc))))
-
 ;; Verify Erlang renderer handles wide flat cond/and/or forms (2500 arms) in O(1) stack without overflow.
 (def- xar-st-erl-wide-ok () -> bool !try
   (let* ((cs (cat "(def wc (x) (cond " (xar-st-rep-str "((= x 1) 1) " 2500 nil) "(t 0)))\n"))
@@ -2176,25 +2104,21 @@
     (and (eq (at rc 0) 'ok) (xar-str-contains-p (at rc 1) "wc(X) ->")
          (eq (at ra 0) 'ok) (xar-str-contains-p (at ra 1) "wa(X) ->")
          (eq (at ro 0) 'ok) (xar-str-contains-p (at ro 1) "wo(X) ->"))))
-
 ;; Build an N-deep nested `(lambda (a) ...)` fixture tail-recursively.
 (def- xar-st-nest-lam ((n i64) (acc str)) -> str
   (if (fx<= n 0)
     (cat "(def nl (x) " acc ")\n")
     (xar-st-nest-lam (fx- n 1) (cat "(lambda (a) " acc ")"))))
-
 ;; Build an N-deep expression-position `if`-`else` chain fixture tail-recursively.
 (def- xar-st-nest-if ((n i64) (acc str)) -> str
   (if (fx<= n 0)
     (cat "(def ni (x) (+ 1 " acc "))\n")
     (xar-st-nest-if (fx- n 1) (cat "(if (= x 1) 1 " acc ")"))))
-
 ;; Build a wide N-arm expression-position `match` fixture tail-recursively.
 (def- xar-st-wide-match-arms ((i i64) (n i64) (acc xar-StrList)) -> str
   (if (fx>= i n)
     (bytes-concat (reverse acc))
     (xar-st-wide-match-arms (fx+ i 1) n (cons (cat "(" (str i) " " (str i) ") ") acc))))
-
 ;; Check that wide `and` and `or` sources render cleanly for every language in LANGS.
 (def- xar-st-wide-ao-ok ((langs xar-StrList) (as str) af (os str) of) -> bool !try
   (if (null langs)
@@ -2205,7 +2129,6 @@
       (if (and (eq (at ra 0) 'ok) (eq (at ro 0) 'ok))
         (xar-st-wide-ao-ok (cdr langs) as af os of)
         nil))))
-
 ;; Check that deep expression-mode `if` chains render cleanly for every language in LANGS.
 (def- xar-st-wide-if-ok ((langs xar-StrList) (is str) ifm) -> bool !try
   (if (null langs)
@@ -2214,7 +2137,6 @@
       (if (eq (at r 0) 'ok)
         (xar-st-wide-if-ok (cdr langs) is ifm)
         nil))))
-
 ;; Verify non-Erlang renderers handle deep lambdas (Swift/Kotlin O(N) vs O(2^N)), wide and/or/let*/match,
 ;; deep expr-mode if-chains in O(1) stack / O(N) time, and C++20 used `_` parameter naming.
 (def- xar-st-wide-deep-ok () -> bool !try
@@ -2242,21 +2164,18 @@
          (eq (at rlt 0) 'ok) (xar-str-contains-p (at rlt 1) "def wl(")
          (eq (at rm 0) 'ok) (xar-str-contains-p (at rm 1) "def wm(")
          (eq (at ru 0) 'ok) (xar-str-contains-p (at ru 1) "f(auto _)"))))
-
 ;; Build `n` independent two-field struct declarations for renderer scaling checks.
 (def- xar-st-scale-structs ((i i64) (n i64) (acc xar-StrList)) -> str
   (if (fx>= i n)
     (bytes-concat (reverse acc))
     (xar-st-scale-structs (fx+ i 1) n
       (cons (cat "(struct S" (str i) " (a i64) (b str))\n") acc))))
-
 ;; Render one parsed program `k` times, requiring non-empty output every time.
 (def- xar-st-scale-render-loop ((src str) forms (lang str) (k i64)) -> bool
   (if (fx<= k 0)
     t
     (and (fx> (len (xar-st-m-rs src forms lang nil)) 0)
          (xar-st-scale-render-loop src forms lang (fx- k 1)))))
-
 ;; Measure the minimum elapsed nanoseconds across `trials` runs of `k` renders.
 (def- xar-st-scale-min-ns ((src str) forms (lang str) (k i64) (trials i64) (best i64)) -> i64 (!io)
   (if (fx<= trials 0)
@@ -2269,7 +2188,6 @@
         (let ((d (if (fx< dt 1) 1 dt)))
           (xar-st-scale-min-ns src forms lang k (fx- trials 1)
             (if (or (fx< best 0) (fx< d best)) d best)))))))
-
 ;; Verify linear scaling: one render of an 8x program takes at most 3x eight renders of the
 ;; small program, which a per-declaration rescan of the whole program cannot satisfy.
 (def- xar-st-scale-linear-ok ((small str) (big str) (lang str)) -> bool (!io)
@@ -2280,7 +2198,6 @@
          (ts (xar-st-scale-min-ns small sf lang 8 3 -1))
          (tb (xar-st-scale-min-ns big bf lang 1 3 -1)))
     (and (fx> ts 0) (fx> tb 0) (fx<= (fx* tb 10) (fx* ts 30)))))
-
 ;; Rust struct emission must not rescan the symbol table per struct, and a dyn-used trait
 ;; must still derive Clone for plain structs while leaving dyn-carrying structs alone.
 (def- xar-st-rust-struct-scale-ok () -> bool (!io)
@@ -2298,7 +2215,6 @@
              "pub struct S1999")
            (xar-st-scale-linear-ok (xar-st-scale-structs 0 250 nil) big "rust"))
       "2000 Rust structs scale linearly and dyn Clone derives stay exact")))
-
 ;; The C++ prescan must not rebuild the undefined-types set per declaration, and fields that
 ;; name the struct itself or a later type must stay boxed while earlier types stay direct.
 (def- xar-st-cpp-struct-scale-ok () -> bool (!io)
@@ -2317,7 +2233,6 @@
              "struct S1999")
            (xar-st-scale-linear-ok (xar-st-scale-structs 0 250 nil) big "cpp"))
       "2000 C++ structs scale linearly and forward fields stay boxed")))
-
 ;; Build `n` one-export inline modules followed by an import of every one of them.
 (def- xar-st-scale-imports ((i i64) (n i64) (mods xar-StrList) (imps xar-StrList)) -> str
   (if (fx>= i n)
@@ -2325,14 +2240,12 @@
     (xar-st-scale-imports (fx+ i 1) n
       (cons (cat "(module m" (str i) " (export f" (str i) ") (def f" (str i) " () " (str i) "))\n") mods)
       (cons (cat "(import m" (str i) ")\n") imps))))
-
 ;; Require linear scaling for one pair of sources in every language in `langs`.
 (def- xar-st-scale-langs-ok ((small str) (big str) (langs xar-StrList)) -> bool (!io)
   (if (null langs)
     t
     (and (xar-st-scale-linear-ok small big (car langs))
          (xar-st-scale-langs-ok small big (cdr langs)))))
-
 ;; Applying an import must only reserve the names that import adds, in the shared, Go/C++,
 ;; and Swift/Kotlin scopes, while whole-module and :only imports keep reserving theirs.
 (def- xar-st-import-scale-ok () -> bool (!io)
@@ -2351,7 +2264,6 @@
              "g(int64_t foo_bar_2)" "h(int64_t baz_qux_2)")
            (xar-st-scale-langs-ok small big (list "py" "go" "cpp" "swift")))
       "4000 imports scale linearly and imported names stay reserved")))
-
 (def xar-st-render-malformed () (!io !try)
   (let* ((langs (list "py" "js" "ts" "rust" "go" "erl" "cpp" "swift" "kotlin" "compact"))
          (cases (list
@@ -2452,20 +2364,17 @@
          "malformed, dotted & compact bar-sym/ctrl-str round-trip clean across all 10 targets")
         ((fx> (len fail) 0) fail)
         (t "compact flat bar-symbol or ctrl-char string round-trip mismatch")))))
-
 ;; Build a D-deep nested form `open...open + leaf + close...close` in O(D) for deep-nesting renderer tests.
 (def- xar-st-nest-src ((open str) (d i64) (leaf str) (close str) (pfxs xar-StrList) (sfxs xar-StrList)) -> str
   (if (fx<= d 0)
     (bytes-concat (xar-chain-rev-append pfxs (cons leaf sfxs)))
     (xar-st-nest-src open (fx- d 1) leaf close (cons open pfxs) (cons close sfxs))))
-
 ;; Render SRC across every language in LANGS and verify each succeeds cleanly with non-empty output.
 (def- xar-st-deep-all-langs-ok ((src str) forms (langs xar-StrList)) -> bool
   (if (null langs)
     t
     (let ((out (xar-st-m-rs src forms (car langs) nil)))
       (and (stringp out) (fx> (len out) 0) (xar-st-deep-all-langs-ok src forms (cdr langs))))))
-
 ;; Verify 4000-deep then-nested `if` and 1500-deep nested `cond` render in O(1) stack & O(N) time across all 9 backends.
 (def- xar-st-deep-ifcond-ok () -> bool
   (let* ((langs '("py" "js" "ts" "rust" "go" "cpp" "swift" "kotlin" "erl"))
@@ -2491,7 +2400,6 @@
          (xar-st-deep-all-langs-ok s-cs (cdr p-cs) langs)
          (xar-st-deep-all-langs-ok s-an (cdr p-an) langs)
          (xar-st-deep-all-langs-ok s-or (cdr p-or) langs))))
-
 ;; `map-fold` must close its Swift closure call with `}())` and its Kotlin `run` with `}`.
 (def- xar-st-map-fold-ok () -> bool
   (let* ((src "(def mf (f m) (map-fold f 0 m))\n")
@@ -2504,7 +2412,6 @@
                   "mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }\n")))
     (and (xar-str-contains-p (xar-st-m-rs src forms "swift" nil) it)
          (xar-str-contains-p (xar-st-m-rs src forms "kotlin" nil) kt))))
-
 ;; Verify slash-containing trait/method names render cleanly across Py/TS/Rust/Go/C++20 and `xar-strip-blk-cmts` handles edge cases in O(N).
 (def- xar-st-slash-trait-and-strip-ok () -> bool
   (let* ((src (cat "(module m\n"
@@ -2538,7 +2445,6 @@
          (xar-has-all cpp "struct BStarDivA;" "concept SStarDivA =" "struct BoxStarDivS;" "concept TopStarDivTr =")
          (not (xar-str-contains-p cpp "s_star_::"))
          (not (xar-str-contains-p cpp "top_star_::")))))
-
 ;; Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`
 ;; declarations and their `!io` applications, plus all six length-indexed vector annotations.
 (def xar-st-t9b-src ()

@@ -5,7 +5,6 @@
     ((fx= (at s i) 92) (xar-st-sk-skip-str s (fx+ i 2) n))
     ((fx= (at s i) 34) (fx+ i 1))
     (t (xar-st-sk-skip-str s (fx+ i 1) n))))
-
 ;; Skip a backtick-quoted Swift/Kotlin identifier, returning -1 if unterminated.
 (def- xar-st-sk-skip-bt ((s str) (i i64) (n i64)) -> i64
   (cond
@@ -13,7 +12,6 @@
     ((fx= (at s i) 96) (fx+ i 1))
     ((fx= (at s i) 10) -1)
     (t (xar-st-sk-skip-bt s (fx+ i 1) n))))
-
 ;; Skip a nestable `/* ... */` block comment in Swift/Kotlin, returning -1 if unterminated.
 (def- xar-st-sk-skip-blk ((s str) (i i64) (n i64) (depth i64)) -> i64
   (cond
@@ -24,12 +22,10 @@
     ((and (fx= (at s i) 42) (fx= (at s (fx+ i 1)) 47))
      (xar-st-sk-skip-blk s (fx+ i 2) n (fx- depth 1)))
     (t (xar-st-sk-skip-blk s (fx+ i 1) n depth))))
-
 ;; Skip a `// ...` line comment to the next newline or EOF.
 (def- xar-st-sk-skip-line ((s str) (i i64) (n i64)) -> i64
   (let ((nl (bytes-find-byte s i 10)))
     (if (fx< nl 0) n (fx+ nl 1))))
-
 ;; Scan Swift/Kotlin source verifying balanced `()`, `[]`, `{}` delimiters outside strings, backticks, and comments.
 (def- xar-st-sk-bal-loop ((s str) (i i64) (n i64) stk) -> bool
   (if (fx>= i n)
@@ -57,11 +53,9 @@
         ((fx= cc 125)
          (if (and (pairp stk) (fx= (car stk) 123)) (xar-st-sk-bal-loop s (fx+ i 1) n (cdr stk)) nil))
         (t (xar-st-sk-bal-loop s (fx+ i 1) n stk))))))
-
 ;; Verify that rendered Swift or Kotlin source has balanced delimiters and zero NUL bytes.
 (def xar-st-sk-balanced-p ((s str)) -> bool
   (and (fx> (len s) 0) (xar-st-sk-bal-loop s 0 (len s) nil)))
-
 ;; Build a standalone compile-clean Alien fixture suitable for external `swiftc -parse` and `kotlinc` verification.
 (def- xar-st-sk-standalone-src () -> str
   (cat
@@ -106,7 +100,6 @@
     "  (if (> (len xs) 0)\n"
     "    (get-or m (car p) 0)\n"
     "    nil))\n"))
-
 ;; Build the extended regression fixture covering nested sub-patterns, partial ADT match, quasiquote, recv-match, and bare top-level forms.
 (def- xar-st-sk-edge-src () -> str
   (cat
@@ -132,7 +125,6 @@
     "      ((cons h tail) (+ h (+ tail c)))\n"
     "      (_ (if ok 1 0)))))\n"
     "(print \"top\")\n"))
-
 ;; Build the mobile UI fixture modeled on `examples/touch/counter.aln`.
 (def- xar-st-sk-touch-src () -> str
   (cat
@@ -149,7 +141,6 @@
     "    (v-vstack 1 st\n"
     "      (vec (v-text 2 (default-style) (str-cat \"Count: \" (int->str (State-count s))))\n"
     "           (v-button 3 button-style \"Increment\" 1)))))\n"))
-
 ;; Build the regression fixture covering H1-H3, M6-M8, and L1 across Swift and Kotlin.
 (def- xar-st-sk-regress-src () -> str
   (cat
@@ -200,7 +191,6 @@
     "(def prec-cond-if ((a (? i64)) (x (? i64)) (y (? i64))) -> i64 (if (if a x y) 1 2))\n"
     "(def prec-cat-null ((s str) (x (? i64))) -> str (cat s (null x)))\n"
     "(def prec-str-paren ((a (? i64)) (b (? i64))) -> i64 (if (equal (if a \"(a\" \"b\") (if b \"c\" \")\")) 1 2))\n"))
-
 ;; Verify Swift H1/H2/M7/M8/L1 and nested optional regressions against the rendered regression fixture.
 (def- xar-st-swift-regress-ok ((s str)) -> bool
   (and (xar-st-sk-balanced-p s)
@@ -236,7 +226,6 @@
        (not (xar-str-contains-p s "_ _:"))
        (not (xar-str-contains-p s "[String? /* 'a | 'b */: Int64]"))
        (not (xar-str-contains-p s "opt/ */bin"))))
-
 ;; Verify Kotlin H2/H3/M6/M7/M8 and nested optional regressions against the rendered regression fixture.
 (def- xar-st-kotlin-regress-ok ((s str)) -> bool
   (and (xar-st-sk-balanced-p s)
@@ -288,15 +277,12 @@
        (not (xar-str-contains-p s "error(\"non-exhaustive\")"))
        (not (xar-str-contains-p s "Map<String? /* 'a | 'b */, Long>"))
        (not (xar-str-contains-p s "opt/ */bin"))))
-
 ;; Optional external `swiftc -parse` check; emits `[SKIP]` when `swiftc` is unavailable.
 (def- xar-st-swift-tool-check (td (code str)) -> bool (!io !fs !exec)
   (xar-st-check-swift-src td "st_check" code "swift syntax check"))
-
 ;; Optional external `kotlinc` check on the standalone fixture; emits `[SKIP]` when `kotlinc` is unavailable.
 (def- xar-st-kotlin-tool-check (td (code str)) -> bool (!io !fs !exec)
   (xar-st-check-kotlin-src td "st_check" code "kotlin syntax check"))
-
 ;; Self-test case 50: Swift renderer (`--lang swift`) core language, regressions (H1-H5/M1-M9), mobile UI, `--annotate`, determinism, and balanced syntax.
 (def xar-st-swift (td) (!io !fs !exec)
   (let* ((csrc (xar-st-sk-standalone-src))
@@ -371,7 +357,6 @@
                       (if ok
                         "swift struct/indirect-enum/switch-where/nested-pat/let/cond/lambda/private/effects/refinements/keywords/annotate/mobile-UI/regressions balanced and deterministic"
                         (cat (xar-st-m-flags ("det" det) ("bal" bal) ("core" core-ok) ("edge" edge-ok) ("reg" reg-ok) ("ann" ann-ok) ("mob" mob-ok) ("tool" tool-ok)))))))))))))))
-
 ;; Verify standalone alien-render --out rejects symlinks, input aliasing, and directories without clobbering targets.
 (def- xar-st-out-guard-ok (td) -> bool (!io !fs !exec)
   (let* ((src-p (xar-path-join td "og_src.aln"))
@@ -393,7 +378,6 @@
     (xar-safe-unlink tgt-p)
     (xar-safe-unlink src-p)
     ok))
-
 ;; Self-test case 51: Kotlin renderer (`--lang kotlin` / `kt`) core language, regressions (H2-H5/M2-M9), mobile UI, `--annotate`, determinism, and balanced syntax.
 (def xar-st-kotlin (td) (!io !fs !exec)
   (let* ((csrc (xar-st-sk-standalone-src))
@@ -471,7 +455,6 @@
                       (if ok
                         "kotlin data-class/sealed-interface/when/nested-pat/val/lambda/private/effects/refinements/keywords/dollar-escape/annotate/mobile-UI/regressions balanced and deterministic"
                         (cat (xar-st-m-flags ("det" det) ("bal" bal) ("core" core-ok) ("edge" edge-ok) ("reg" reg-ok) ("ann" ann-ok) ("mob" mob-ok) ("tool" tool-ok) ("out" out-ok)))))))))))))))
-
 ;; Verify an Alien-H rendered string parses back to the exact same canonical S-expression AST as `orig-src`.
 (def- xar-st-ah-rt-ok-p ((orig-src str) (al-src str)) -> bool
   (let ((tr (ah/to-aln al-src)))
@@ -481,7 +464,6 @@
             (p2 (xar-parse-lisp (at tr 1))))
         (and (car p1) (car p2)
              (sx/ast-exact-eq (cdr p1) (cdr p2)))))))
-
 ;; Fixture exercising concrete `!exec`/`!fs-ro` impls, parameterized impls, effect-polymorphic
 ;; `!e` top-level defs, refined type-alias return types, and return-refinement effect expressions.
 (def- xar-st-ah-stats-src () -> str
@@ -495,7 +477,6 @@
        "(def (wrap a !e :where (Store a !e)) ((x a)) -> i64 !e (load x))\n"
        "(def pos-list () -> (list Positive) nil)\n"
        "(def ref-chk ((x i64)) -> (i64 (not (null (spawn (lambda () x))))) x)\n"))
-
 ;; Fixture verifying bare-imported refined aliases, `:only` + `seq_*` non-collision, interleaved
 ;; bare/`:only`/empty-import cache epochs, and export-less flat & grouped struct/def shadowing match Python.
 (def- xar-st-ah-alias-ret-src () -> str
@@ -519,13 +500,11 @@
        "(def sx-grouped-shadow () -> (list (sys-exec i64)) nil)\n"
        "(def fp-flat-shadow () -> (list (foo-p (spawn (lambda () 1)))) nil)\n"
        "(def sp-shadow () -> (list (spawn i64)) nil)\n"))
-
 ;; Fixture verifying a parameterized `impl` declaring an effect variable `!e` counts its `!e` method
 ;; as effectful (`defuns=1, effectful=1`).
 (def- xar-st-ah-param-eff-impl-src () -> str
   (cat "(trait (Store s !e) (load ((x s)) -> i64 !e))\n"
        "(impl (s !e :where (Store s !e)) (Store (list s) !e) (def load ((x (list s))) -> i64 !e 1))\n"))
-
 ;; Extract the first `effects:` banner tail from rendered `--annotate` text, or `""` when absent.
 (def- xar-st-banner-eff-line ((txt str)) -> str
   (let ((i (string-find txt "effects: " 0)))
@@ -534,7 +513,6 @@
       (let* ((s (fx+ i 9))
              (nl (string-find txt "\n" s)))
         (if (fx< nl 0) (sub txt s (len txt)) (sub txt s nl))))))
-
 ;; Self-test case 53: Alien-H renderer (`--lang alien-h` / `alien_h` / `alh` / `al`) canonical delegation,
 ;; determinism, exact AST round-trip via `surface.alien_h/to-aln`, LF/CRLF `#!` `--annotate`, dotted safety,
 ;; exact impl/`!e`/refinement/type-alias stats & banner parity against Python, and alias norm.

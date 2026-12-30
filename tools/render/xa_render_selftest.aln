@@ -1,5 +1,4 @@
 ;;; The renderer suite checks eight targets, skipping external validations only when their tools are absent.
-
 ;; Assert that none of `needles` appear in pre-bound haystack `h`.
 (defmacro xar-st-m-has-none-in (h &rest needles)
   (if (null needles)
@@ -8,14 +7,12 @@
       `(not (xar-str-contains-p ,h ,(car needles)))
       `(and (not (xar-str-contains-p ,h ,(car needles)))
             (xar-st-m-has-none-in ,h ,@(cdr needles))))))
-
 ;; Evaluate `hay` once and assert that none of the listed substrings appear in it.
 (defmacro xar-st-m-has-none (hay &rest needles)
   (if (null needles)
     `(progn ,hay (not nil))
     `(let ((h# ,hay))
        (xar-st-m-has-none-in h# ,@needles))))
-
 ;; Evaluate `hay` once and check `(:has s1 ...)` and `(:no s1 ...)` substring assertions.
 (defmacro xar-st-m-chk (hay &rest clauses)
   (let ((go (lambda (self h cls acc)
@@ -30,7 +27,6 @@
       `(progn ,hay (not nil))
       `(let ((h# ,hay))
          (and ,@(funcall go go `h# clauses nil))))))
-
 ;; Render `forms` to one or more targets `(var lang [ann])`, binding each output string in a flat `let`.
 (defmacro xar-st-m-render (forms specs &rest body)
   (let ((bforms (if (null body) (list nil) body))
@@ -45,7 +41,6 @@
     `(let ((fs# ,forms))
        (let ,(funcall go go `fs# specs nil)
          ,@bforms))))
-
 ;; Render `forms` with original `src` to one or more targets, binding each output string in a flat `let`.
 (defmacro xar-st-m-render-src (src forms specs &rest body)
   (let ((bforms (if (null body) (list nil) body))
@@ -65,7 +60,6 @@
     `(let ((src# ,src) (fs# ,forms))
        (let ,(funcall go go `src# `fs# specs nil)
          ,@bforms))))
-
 ;; Validate one or more `(ok-var err-var fname content kind)` specs in `td` with automatic unlink.
 (defmacro xar-st-m-with-val (td specs &rest body)
   (let* ((bforms (if (null body) (list nil) body))
@@ -82,7 +76,6 @@
                       ,(funcall self self tdv (cdr sp))))))))
     `(let ((td# ,td))
        ,(funcall go go `td# specs))))
-
 ;; Format boolean diagnostic flags `((label expr) ...)` into `" k1=<t|nil> k2=<t|nil>..."`.
 (defmacro xar-st-m-flags (&rest pairs)
   (let ((go (lambda (self ps acc)
@@ -93,7 +86,6 @@
                     (cons `(xar-st-m-tf ,(cadr p))
                       (cons (cat " " (car p) "=") acc))))))))
     `(cat ,@(funcall go go pairs nil))))
-
 ;; Format validator result triples `((label ok err) ...)` using `xar-okstr`.
 (defmacro xar-st-m-okstrs (&rest triples)
   (let ((go (lambda (self ts first acc)
@@ -105,31 +97,24 @@
                     (cons `(xar-okstr ,(cadr it) ,(car (cddr it)))
                       (cons lbl acc))))))))
     `(cat ,@(funcall go go triples t nil))))
-
 ;; Return `"t"` for truthy and `"nil"` for nil in self-test diagnostic strings.
 (def- xar-st-m-tf (b)
   (if b "t" "nil"))
-
 ;; Render `forms` to `lang` and return only the rendered output string.
 (def- xar-st-m-r (forms lang ann)
   (bind (out _d _s _i _l) (xar-render-program forms lang ann) out))
-
 ;; Render `forms` with original `src` to `lang` and return only the rendered output string.
 (def- xar-st-m-rs (src forms lang ann)
   (bind (out _d _s _i _l) (xar-render-program-src src forms lang ann) out))
-
 ;; Render `forms` with original `src` to Go and return only the rendered output string.
 (def- xar-st-m-rgo (src forms ann)
   (bind (out _d _s _i _l) (xar-render-go-program-src src forms ann) out))
-
 ;; Render `forms` with original `src` to Compact Alien and return only the rendered output string.
 (def- xar-st-m-rcmp-src (src forms docmap)
   (bind (out _d _s _i _l) (xar-render-compact-src src forms docmap) out))
-
 ;; Render `forms` from AST to Compact Alien and return only the rendered output string.
 (def- xar-st-m-rcmp (forms pfx docmap)
   (bind (out _d _s _i _l) (xar-render-compact forms pfx docmap) out))
-
 ;; Write `content` to `td/fname`, validate with `kind`, unlink temp files, and return `(values ok err)`.
 (def- xar-st-m-val (td fname content kind) (!io !fs !exec)
   (let ((p (xar-path-join td fname)))
@@ -148,7 +133,6 @@
         (xar-safe-unlink (xar-path-join td (cat (sub fname 0 (fx- (len fname) 4)) ".beam")))
         nil)
       (values ok err))))
-
 ;; Print a `[PASS]` or `[FAIL]` self-test status line with optional detail text and return the boolean
 ;; outcome.
 (def xar-st-report (name ok detail) !io
@@ -156,7 +140,6 @@
     (print (cat (if ok "[PASS] " "[FAIL] ") name
                           (if (fx= (len detail) 0) "" (cat " -- " detail))))
     ok))
-
 ;; ---- Optional-tool preflight (python3/node are OPTIONAL; missing => explicit [SKIP]) ----
 ;; sys-exec resolves bare names only in /usr/bin:/bin:/usr/local/bin: probe those dirs in that
 ;; exact order (preferring Python >= 3.10 for PEP 634 match/case checks) plus validated
@@ -164,14 +147,12 @@
 (def xar-exec-file-p (p) !fs-ro
   (let ((st (sys-stat p)))
     (and (not (null st)) (not (nth 3 st)) (not (fx= (fxand (nth 2 st) 73) 0)))))
-
 ;; Check that a system directory/binary (e.g. /usr/local/bin/python3) is not world-writable and
 ;; (if group-writable) is owned by root or current user's group.
 (def xar-trusted-sys-path-p (p) !exec
   (let* ((sh-cmd "chk() { m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; [ \"$4\" = root ] || [ -O \"$1\" ] || return 1;; esac; return 0; }; d=$(dirname -- \"$1\"); [ -f \"$1\" ] && [ -x \"$1\" ] && chk \"$d\" && chk \"$1\"")
          (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" p) "")))
     (fx= (car ex) 0)))
-
 ;; Probe a list of standard binary directories for an executable regular file matching the requested
 ;; tool name.
 (def xar-which-loop (name dirs) !fs-ro
@@ -181,19 +162,16 @@
       (if (xar-exec-file-p p)
         p
         (xar-which-loop name (cdr dirs))))))
-
 ;; Safely locate an executable in `$HOME/.local/bin` only if both directory and binary pass ownership
 ;; and non-world-writable checks.
 (def xar-which-local (name) !exec
   (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac")
          (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" name) "")))
     (if (fx= (car ex) 0) (cadr ex) "")))
-
 ;; Probe a candidate Python binary to ensure its version is >= 3.10 as required by rendered Python code.
 (def xar-py310-ok-p (p) !exec
   (let ((ex (sys-exec (list p "-c" "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)") "")))
     (fx= (car ex) 0)))
-
 ;; Scan candidate Python paths with executable and optional `/usr/local/` trust checks, preferring the first >= 3.10 interpreter while keeping an older fallback.
 (def xar-which-py-loop (cands first-any check-trust) (!fs-ro !exec)
   (if (null cands)
@@ -208,7 +186,6 @@
           (values t p)
           (xar-which-py-loop (cdr cands) (if (equal first-any "") p first-any) check-trust))
         (xar-which-py-loop (cdr cands) first-any check-trust)))))
-
 ;; Resolve the best available `python3` binary across trusted system paths first, then user-owned `~/.local/bin` versioned candidates.
 (def xar-which-py () (!fs-ro !exec)
   (bind (ok0 p0) (xar-which-py-loop (list "/usr/bin/python3" "/bin/python3" "/usr/local/bin/python3") "" t)
@@ -220,7 +197,6 @@
                              (xar-which-local "python3.10"))))
         (bind (_ok1 p1) (xar-which-py-loop loc-cands p0 nil)
           p1)))))
-
 ;; Resolve an optional host tool (`python3`/`node`) to its absolute path across standard bin dirs and
 ;; validated `$HOME/.local/bin`.
 (def xar-which (name) (!fs-ro !exec)
@@ -228,7 +204,6 @@
     (xar-which-py)
     (let ((p (xar-which-loop name (list "/usr/bin" "/bin" "/usr/local/bin"))))
       (if (equal p "") (xar-which-local name) p))))
-
 ;; Verify that a cached tool path from the self-test temp directory still points to a trusted system or owned `~/.local/bin` executable.
 (def xar-trusted-cached-tool-p (name p) (!fs-ro !exec)
   (cond
@@ -243,18 +218,15 @@
          (equal p (xar-which-local "python3.11"))
          (equal p (xar-which-local "python3.10"))))
     (t (equal p (xar-which-local name)))))
-
 ;; Confirm that a self-test cache directory is a non-symlink, user-owned `0700` directory before trusting cached tool paths inside it.
 (def xar-cache-dir-safe-p (td) !exec
   (let* ((sh-cmd "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -O \"$1\" ] && [ \"$(stat -c '%a' -- \"$1\" 2>/dev/null)\" = 700 ]")
          (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" td) "")))
     (fx= (car ex) 0)))
-
 ;; Atomically write a resolved tool path (`chmod 600` + rename) into `td` so parallel self-test workers skip redundant tool discovery.
 (def xar-write-tool-cache (td name p) !exec
   (let ((sh-cmd "t=$(mktemp \"$1/.tmp.tool.XXXXXX\") || exit 1; printf '%s' \"$3\" > \"$t\" && chmod 600 -- \"$t\" && mv -f -- \"$t\" \"$1/tool_$2.path\" || { rm -f -- \"$t\"; exit 1; }"))
     (sys-exec (list "/bin/sh" "-c" sh-cmd "_" td name p) "")))
-
 ;; Read-only cached lookup inside self-test temp dir (written atomically by xar-preflight-td before
 ;; spawning workers). Strictly validates both td ownership/mode and the cached executable against
 ;; the trusted system/$HOME/.local/bin allowlist; refuses any untrusted path.
@@ -269,7 +241,6 @@
           p
           (xar-which name)))
       (xar-which name))))
-
 ;; Extract the `xa_render_st_*` self-test temporary directory prefix from a test file path for skip
 ;; logging.
 (def xar-td-of (path)
@@ -278,7 +249,6 @@
       ""
       (let ((sl (string-find path "/" pos)))
         (if (fx< sl 0) path (sub path 0 sl))))))
-
 ;; Extract the enclosing self-test temp directory (including per-case `c_<idx>` subdirectories) from a path so `[SKIP]` notices log to the right `skips.log`.
 (def xar-skip-td-of (path)
   (let ((pos (string-find path "xa_render_st_" 0)))
@@ -292,7 +262,6 @@
               (let ((sl2 (string-find path "/" nxt)))
                 (if (fx< sl2 0) path (sub path 0 sl2)))
               (sub path 0 sl))))))))
-
 ;; Emit an explicit `[SKIP]` line for a missing optional tool and record it in the self-test
 ;; `skips.log`.
 (def xar-skip (tool label ref-path) (!io !fs)
@@ -304,26 +273,22 @@
              (old (if (null (sys-stat lp)) "" (read-file lp))))
         (write-file lp (cat old tool "|" label "\n"))))
     nil))
-
 ;; Count newline characters in a string (used to tally recorded `[SKIP]` entries in `skips.log`).
 (def xar-count-nl (s idx acc)
   (if (fx>= idx (len s))
     acc
     (xar-count-nl s (fx+ idx 1) (if (fx= (at s idx) 10) (fx+ acc 1) acc))))
-
 ;; Read `skips.log` from the self-test temp directory and return the total number of skipped
 ;; optional-tool checks.
 (def xar-skip-count (td) !fs
   (let ((lp (cat td "/skips.log")))
     (if (null (sys-stat lp)) 0 (xar-count-nl (read-file lp) 0 0))))
-
 ;; "t" / "nil" / "skip" for report details
 (def xar-okstr (ok err)
   (cond
     ((equal err "SKIPPED") "skip")
     (ok "t")
     (t "nil")))
-
 ;; Run an optional tool and compare trimmed stdout against `want`, returning (values ok-p detail-str).
 ;; When `tool-path` is empty, logs `[SKIP]` and returns `(values t "SKIPPED")` without substituting expected stdout.
 (def xar-exec-expect (tool-name tool-path argv stdin-s want label ref-path) (!io !fs !exec)
@@ -338,18 +303,15 @@
       (if (and (fx= rc 0) (equal got want))
         (values t got)
         (values nil (cat "rc=" (str rc) " got=" got " err=" err))))))
-
 ;; Boolean form of `xar-exec-expect` for `let*` bindings: true when the live run matched `want` or the
 ;; optional tool is absent (an explicit `[SKIP]` is logged; expected stdout is never substituted).
 (def xar-exec-expect-ok (tool-name tool-path argv stdin-s want label ref-path) (!io !fs !exec)
   (bind (ok _det) (xar-exec-expect tool-name tool-path argv stdin-s want label ref-path) ok))
-
 ;; Return a parenthetical note when either optional live-execution detail is "SKIPPED", or "" when both ran.
 (def xar-live-skip-note (d1 d2)
   (if (or (equal d1 "SKIPPED") (equal d2 "SKIPPED"))
     " (optional live exec SKIPPED)"
     ""))
-
 ;; Run dependency preflight for optional external validator tools, print availability, and cache resolved paths in `td` for parallel workers.
 (def xar-preflight-td (td) (!io !fs !exec)
   (print "--- dependency preflight (python3/node/tsc/gofmt/erlc/erl/rustc/g++/go/swiftc/kotlinc are optional; checks needing them [SKIP] when missing) ---")
@@ -387,7 +349,6 @@
     (print (cat "  swiftc: " (if (equal sw "") "MISSING" sw)))
     (print (cat "  kotlinc: " (if (equal kt "") "MISSING" kt))))
   (print "--- end preflight ---"))
-
 ;; Print the startup dependency preflight banner reporting whether optional host validator tools
 ;; were found.
 (def xar-preflight () (!io !fs-ro !exec)
@@ -411,7 +372,6 @@
     (print (cat "  swiftc: " (if (equal sw "") "MISSING" sw)))
     (print (cat "  kotlinc: " (if (equal kt "") "MISSING" kt))))
   (print "--- end preflight ---"))
-
 ;; Syntax-check a rendered Python file via `python3 -c 'import ast...'`, returning `(values t
 ;; "SKIPPED")` if `python3` is absent.
 (def xar-validate-py (path) (!io !fs !exec)
@@ -423,7 +383,6 @@
                                  path)
                            "")))
         (values (fx= (car res) 0) (nth 2 res))))))
-
 ;; Syntax-check a rendered JS file via `node --check`, returning `(values t "SKIPPED")` if `node` is
 ;; absent.
 (def xar-validate-js (path) (!io !fs !exec)
@@ -432,7 +391,6 @@
       (progn (xar-skip "node" (cat "javascript syntax check " path) path) (values t "SKIPPED"))
       (let ((res (sys-exec (list node "--check" path) "")))
         (values (fx= (car res) 0) (nth 2 res))))))
-
 ;; Validate rendered TypeScript via Node `stripTypeScriptTypes` plus ESM `--check`, returning
 ;; `(values t "SKIPPED")` if `node` or `stripTypeScriptTypes` is unavailable.
 (def xar-validate-ts (path) (!io !fs !exec)
@@ -448,7 +406,6 @@
         (if (and (fx= (car res) 0) (equal (nth 1 res) "NO_STRIP_TS"))
           (progn (xar-skip "node(stripTypeScriptTypes)" (cat "typescript syntax check " path) path) (values t "SKIPPED"))
           (values (fx= (car res) 0) (nth 2 res)))))))
-
 ;; Validate self-contained rendered Rust via `rustc --edition=2021 --crate-type=lib --emit=metadata`,
 ;; returning `(values t "SKIPPED")` if `rustc` is absent.
 (def xar-validate-rust (path td) (!io !fs !exec)
@@ -459,7 +416,6 @@
              (res (sys-exec (list rs "--edition=2021" "--crate-type=lib" "--emit=metadata" "-o" rmeta path) "")))
         (xar-safe-unlink rmeta)
         (values (fx= (car res) 0) (nth 2 res))))))
-
 ;; Validate rendered Go output syntax via `gofmt -e`, reporting an explicit `[SKIP]` when `gofmt` is absent.
 (def xar-validate-go (path) (!io !fs !exec)
   (let ((gf (xar-which-cached "gofmt" path)))
@@ -467,7 +423,6 @@
       (progn (xar-skip "gofmt" "go syntax check" path) (values t "SKIPPED"))
       (let ((res (sys-exec (list gf "-e" path) "")))
         (values (fx= (car res) 0) (nth 2 res))))))
-
 ;; Validate rendered Erlang output by compiling with `erlc` into a temp directory, reporting an explicit `[SKIP]` when `erlc` is absent.
 (def xar-validate-erl (path td) (!io !fs !exec)
   (let ((erlc (xar-which-cached "erlc" path)))
@@ -475,7 +430,6 @@
       (progn (xar-skip "erlc" "erlang erlc check" path) (values t "SKIPPED"))
       (let ((res (sys-exec (list erlc "-o" td path) "")))
         (values (fx= (car res) 0) (cat (nth 1 res) (nth 2 res)))))))
-
 ;; Validate rendered C++20 output via `g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only`, reporting an explicit `[SKIP]` when `g++` is absent.
 (def xar-validate-cpp (path) (!io !fs !exec)
   (let ((gpp (xar-which-cached "g++" path)))
@@ -483,7 +437,6 @@
       (progn (xar-skip "g++" "c++20 syntax check" path) (values t "SKIPPED"))
       (let ((res (sys-exec (list gpp "-std=c++20" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" path) "")))
         (values (fx= (car res) 0) (nth 2 res))))))
-
 ;; Compile a rendered C++20 program with `tool` (`g++` or `clang++`) under `-std=c++20 -Wall -Wextra -Werror` and execute it, expecting exit 0 and `want-out`.
 (def xar-compile-run-cpp (tool path td want-out) (!io !fs !exec)
   (let ((bin (xar-which-cached tool path)))
@@ -498,7 +451,6 @@
             (if (and (fx= (car rres) 0) (equal (nth 1 rres) want-out))
               (values t "")
               (values nil (cat tool " run rc=" (str (car rres)) " out=" (nth 1 rres) " err=" (nth 2 rres))))))))))
-
 ;; Compile and run an already assembled Rust fixture, with the caller selecting the run failure diagnostic.
 (def xar-st-run-rust-src (td (stem str) (source str) (want str) (report-run-failure bool)) -> bool (!io !fs !exec)
   (let ((rc (xar-which-cached "rustc" td)))
@@ -518,7 +470,6 @@
               (report-run-failure
                (progn (print (cat "  " stem " rust run: got=" (xar-trim (cadr rr)) " want=" want)) nil))
               (t nil))))))))
-
 ;; Run an optional `swiftc` syntax check without changing the caller's fixture name or skip label.
 (def xar-st-check-swift-src (td (stem str) (code str) (skip-label str)) -> bool (!io !fs !exec)
   (let ((swb (xar-which-cached "swiftc" td)))
@@ -529,7 +480,6 @@
              (r (sys-exec (list swb "-parse" p) "")))
         (xar-safe-unlink p)
         (fx= (car r) 0)))))
-
 ;; Run an optional `kotlinc` syntax check without changing the caller's fixture name or skip label.
 (def xar-st-check-kotlin-src (td (stem str) (code str) (skip-label str)) -> bool (!io !fs !exec)
   (let ((ktb (xar-which-cached "kotlinc" td)))
@@ -542,7 +492,6 @@
         (xar-safe-unlink p)
         (xar-safe-unlink jar)
         (fx= (car r) 0)))))
-
 ;; Synthetic Alien program exercising exports, structs, shadowing `let*`, `mv-let`, `case`, `cond`,
 ;; `match`, f64, vectors, and quotes.
 (def xar-st-synthetic-src ()
@@ -578,7 +527,6 @@
     "                   (_ (error \"bad box\")))))\n"
     "        (let ((e1 (+ 1 (let ((z 2)) (if (fx= z 2) (fx+ m1 c2) (error \"never\"))))))\n"
     "          (values e1 v0 fv c1 (helper-inc 4) #(1 2 3) '(a 1 \"x\")))))))\n"))
-
 ;; Strip trailing ASCII whitespace and newlines from a string.
 (def xar-trim-ws-end (s i)
   (if (fx<= i 0)
@@ -587,10 +535,8 @@
       (if (or (fx= cc 10) (fx= cc 13) (fx= cc 32) (fx= cc 9))
         (xar-trim-ws-end s (fx- i 1))
         (sub s 0 i)))))
-
 ;; Convenience wrapper trimming trailing whitespace from a string (e.g. `sys-exec` stdout).
 (def xar-trim (s) (xar-trim-ws-end s (len s)))
-
 ;; Create a scratch `/tmp/xa_render_st_XXXXXX` directory via `mktemp -d` for self-test syntax and
 ;; execution checks.
 (def xar-make-temp-dir () !exec
@@ -600,13 +546,11 @@
              (td (xar-trim-ws-end raw (len raw))))
         (if (fx> (len td) 0) td nil))
       nil)))
-
 ;; Remove `skips.log` and the self-test temporary directory once all checks complete.
 (def xar-rm-temp-dir (td) (!fs-rw !exec)
   (if (not (null td))
     (sys-exec (list "/bin/rm" "-rf" "--" td) "")
     nil))
-
 ;; Self-test rendering the synthetic all-features program to py/js/ts/rust and validating Python/JS
 ;; syntax and idioms.
 (def xar-st-synthetic (td) (!io !fs !exec)
@@ -623,7 +567,6 @@
                     "py ast.parse=0, js node--check=0, ts/rust idioms ok"
                     (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
                          (xar-st-m-flags ("pure" has-pure) ("idioms" has-idioms)) " py_err=" py-err " js_err=" js-err))))))))
-
 ;; Self-test verifying pure-by-default banners, static capability comments/tags (`!io`, `!fs-ro`,
 ;; `!dyn`, `!exec`), and absence of legacy `!pure`/`!IMPURE` markers.
 (def xar-st-effects-pure-by-default (td) (!io !fs !exec)
@@ -656,7 +599,6 @@
                         "py ast.parse=0, js node--check=0, pure-by-default & !io/!fs-ro/!dyn/!exec ok"
                         (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
                              (xar-st-m-flags ("leg" no-legacy) ("bnr" has-banner) ("caps" has-caps)) " py_err=" py-err " js_err=" js-err)))))))))))
-
 ;; Stress self-test rendering `bench/mini_alien.aln` (when present) to Python and JS and
 ;; syntax-checking both.
 (def xar-st-mini-alien (td) (!io !fs !exec)
@@ -676,7 +618,6 @@
                       (cat "defuns=" (str df) " py_lines=" (str pyl) " js_lines=" (str jsl) " render_ms=" dt-ms)
                       (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
                            " py_err=" py-err " js_err=" js-err))))))))))))
-
 ;; Self-test checking gradual type hints, PEP 484 / JSDoc / TS / Rust signatures, typed containers,
 ;; and short alias ops across all 4 target languages.
 (def xar-st-typed-hints (td) (!io !fs !exec)
@@ -734,7 +675,6 @@
                       "py ast.parse=0 + PEP484, js node--check=0 + JSDoc, ts/rust typed ok"
                       (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
                            (xar-st-m-flags ("py_chk" py-chk) ("js_chk" js-chk) ("ts_chk" ts-chk) ("rs_chk" rs-chk)) " py_err=" py-err " js_err=" js-err)))))))))
-
 ;; Self-test verifying source-preserving compact rewriting: canonical renames, preserved
 ;; comments/quotes, shadowing safety, size shrink, and re-parse parity.
 (def xar-st-compact () !io
@@ -779,7 +719,6 @@
           (if ok
             "renames, comments, f64-vec, quote-safety, shadowing, shrink, and parse-lisp ok"
             (cat "renames=" (xar-st-m-tf has-renames) (xar-st-m-flags ("comment" has-comment) ("quote" has-quote) ("f64vec" has-f64vec) ("shadow" has-shadow) ("types" has-types) ("shrink" shrank-ok) ("parse" parse-ok)) )))))))
-
 ;; Self-test checking `(requires ...)` / `(ensures ...)` contract emission plus `i64-vec`, `f64-vec`,
 ;; and `xa-jit-sandbox` rendering across all 5 targets.
 (def xar-st-contracts (td) (!io !fs !exec)
@@ -820,7 +759,6 @@
                         "py/js/ts/rust/compact contracts + i64-vec/f64-vec/sandbox ok"
                         (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
                              (xar-st-m-flags ("py_chk" py-chk) ("js_chk" js-chk) ("ts_chk" ts-chk) ("rs_chk" rs-chk) ("cmp_chk" cmp-chk)) " py_err=" py-err " js_err=" js-err))))))))))
-
 ;; Self-test checking `(data ...)` ADTs, recursive Rust `Box<T>`, `t`/`else` match defaults,
 ;; `(decreases ...)` comments, and mmap/Unix-socket I/O accounting.
 (def xar-st-adt-and-decreases (td) (!io !fs !exec)
@@ -893,7 +831,6 @@
                         "py ast.parse=0, js node--check=0, ts/rust/compact data + decreases + wave1 ok"
                         (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
                              (xar-st-m-flags ("py_chk" py-chk) ("js_chk" js-chk) ("ts_chk" ts-chk) ("rs_chk" rs-chk) ("cmp_chk" cmp-chk)) " py_err=" py-err " js_err=" js-err))))))))))
-
 ;; Self-test checking 0-field ADT constructors, original-case PascalCase preservation, collision-free
 ;; JS/TS `_tag`, comment `*/`/newline sanitization, and `_xa_m0` hygiene.
 (def xar-st-security-fixes (td) (!io !fs !exec)
@@ -929,7 +866,6 @@
                       "0-field ADT, CamelCase TagNode/EmptyVal, JS/TS _tag, comment sanitize, py _xa_m0 ok"
                       (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
                            (xar-st-m-flags ("py_chk" py-chk) ("js_chk" js-chk) ("ts_chk" ts-chk) ("rs_chk" rs-chk)) " py_err=" py-err " js_err=" js-err)))))))))
-
 ;; Self-test covering generic ADTs/structs, parameter/return refinements, `:when` guards,
 ;; `with-arena`, `par-let`, `recv-match`, typed arrays, and `(module ...)`.
 (def xar-st-sprint234 (td) (!io !fs !exec)
@@ -1003,7 +939,6 @@
                           "py ast.parse=0, js node--check=0, generics/caps/refinements/vecs/when/arena/recv/module ok"
                           (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
                                (xar-st-m-flags ("py_chk" py-chk) ("js_chk" js-chk) ("ts_chk" ts-chk) ("rs_chk" rs-chk) ("cmp_chk" cmp-chk)) " py_err=" py-err " js_err=" js-err))))))))))
-
 ;; Alien fixture program exercising injective mangling, floored `/`/`mod`, parallel `let`, Alien
 ;; truthiness, `eq`/`equal`, negative `at`, `fx` wrap, and BigInt literals.
 (def xar-st-fid-src ()
@@ -1024,7 +959,6 @@
     "(def fxs (a) (list (fx+ a 1) (fx* a a) (fxshl a 3) (fx- a)))\n"
     "(def eqs (a b) (list (equal a b) (eq a b) (= a b)))\n"
     "(def big () 100000000000000000000)\n"))
-
 ;; Self-test verifying semantics-preserving rendering of injective mangling, floored division/modulo,
 ;; parallel `let`, truthiness, equality, indexing, 61-bit wrap, and BigInts.
 (def xar-st-fidelity (td) (!io !fs !exec)
@@ -1062,19 +996,16 @@
                          " truthy=" (xar-st-m-tf t-py) (xar-st-m-tf t-js) (xar-st-m-tf t-ts)
                          " eq=" (xar-st-m-tf e-js) (xar-st-m-tf e-py)
                          (xar-st-m-flags ("at" i-all) ("wrap" w-all) ("big" b-all)) " py_err=" py-err " js_err=" js-err))))))))
-
 ;; Assert that typed builtins (`string-length`, `vec-ref`, `number-to-string`, etc.) are never
 ;; rewritten to non-equivalent polymorphic aliases.
 (def xar-st-cf-kept (o)
   (xar-has-all o "(number-to-string a)" "(symbol-to-string a)" "(string-length s)" "(vec-ref a 0)"
     "(char-code-at s 0)" "(map-put a b 1)" "(vec-set a 0 1)" "(string-to-number s)" "(f64->str a)"
     "(f64->int a)" "(string-to-symbol s)" "(map-len a)" "(vec-len a)"))
-
 ;; Assert that provably identical aliases (`string-append`->`cat`, `substring`->`sub`,
 ;; `map-get`/`has`/`del`) still canonicalize.
 (def xar-st-cf-safe (o)
   (xar-has-all o "(cat s s)" "(sub s 0 1)" "(get a b)" "(has a b)" "(del a b)"))
-
 ;; Self-test confirming both source and AST compact rewriters preserve typed builtins, canonicalize
 ;; exact aliases, and respect pattern-bound shadowing.
 (def xar-st-compact-fidelity () !io
@@ -1093,7 +1024,6 @@
               (if ok
                 "typed builtins are never rewritten to polymorphic ops; provably identical aliases still canonicalize"
                 (cat "src-rewriter=" out " ast-rewriter=" out2))))))))
-
 ;; Self-test verifying inline module flattening/scoping in Py/JS, TS namespaces, Rust `pub mod`, and
 ;; generic-arity vs refinement return-type disambiguation.
 (def xar-st-mod-scope-and-refinements (td) (!io !fs !exec)
@@ -1140,7 +1070,6 @@
                         "inline module scoping (py/js) & generic-arity refinements ok"
                         (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
                              (xar-st-m-flags ("py_chk" py-chk) ("js_chk" js-chk) ("trc" ts-rs-cmp-chk)) " py_err=" py-err " js_err=" js-err))))))))))
-
 ;; Review fix: byte-string semantics for len/at/byte/sub and `case` with a nil key.
 ;; Alien fixture program exercising finite/subnormal/signed-zero f64 literals, quoted floats, float
 ;; match patterns, and non-literal symbol tokens.
@@ -1151,7 +1080,6 @@
     "(def odd () (list 'a.b '1e 'e5 '1. '.5 '1.2.3 '1/2 '0x1f))\n"
     "(def pick ((x f64)) (match x (1.5 'half) (_ 'other)))\n"
     "(def plain () (list 1.5 1e22 5e-324 0.1 100000.0 0.25))\n"))
-
 ;; f64 literals render as host float literals in every language, quoted floats stay floats, tokens that are not
 ;; literals (a.b 1e e5 1. .5 1.2.3 1/2 0x1f) stay symbols; python3 / node execution checks SKIP when the tool is missing.
 (def xar-st-float-literals (td) (!io !fs !exec)
@@ -1160,7 +1088,6 @@
       (let ((lits-ok (xar-st-float-check td py js ts rs))
             (builtins-ok (xar-st-fpx-check td)))
         (and lits-ok builtins-ok)))))
-
 ;; Syntax-check and optionally execute rendered Python and JS float-literal output, asserting exact
 ;; literal rendering and non-literal symbol preservation.
 (def xar-st-float-check (td py js ts rs) (!io !fs !exec)
@@ -1205,7 +1132,6 @@
                              (xar-live-skip-note py-det js-det))
                         (cat "txt=" (xar-st-m-tf txt-ok) " run=" (xar-st-m-tf run-ok) " py_err=" py-err " js_err=" js-err
                              " py=" py-det " js=" js-det "\n" py)))))))))))))
-
 ;; Verify an imported `f32-round` binding shadows first-class and call-site builtin helpers across all 9 targets,
 ;; and binds external `:only` imports to `m:f32_round(X)` and `fun m:f32_round/1` in Erlang.
 (def- xar-st-f32-shadow-ok ((td str) (src str)) -> bool (!io !fs !exec)
@@ -1230,7 +1156,6 @@
                  (not (xar-str-contains-p erl "'f32-round'"))
                  (not (xar-str-contains-p erl "'F32-ROUND'"))
                  (not (xar-str-contains-p erl "fun f32_round/1")))))))))
-
 ;; Verify module-scoped external `:only` imports beat outer top-level defs in Erlang calls, `funcall`, and
 ;; value references, while module-local defs/params/`let` win and local untyped `use2` never inherits top-level arities.
 (def- xar-st-erl-mod-import-shadow-ok ((td str)) -> bool (!io !fs !exec)
@@ -1277,7 +1202,6 @@
                  "fun client_local__f32_round/1"
                  "client_untyped__call_untyped() ->\n    client_untyped__use2(fun m:f32_round/1).")
                (not (xar-str-contains-p erl "client_untyped__use2(fun m:f32_round/2)"))))))))
-
 ;; Verify Kotlin emits callable references (`M::f32Round`) for first-class imported module functions.
 (def- xar-st-kt-import-fn-ref-ok ((src str) (want str) (bad str)) -> bool
   (let ((pres (xar-parse-lisp src)))
@@ -1286,7 +1210,6 @@
         (and (xar-str-contains-p kt want)
              (not (xar-str-contains-p kt bad))
              (not (xar-str-contains-p kt ".toFloat().toDouble()")))))))
-
 ;; Verify typed and untyped Kotlin `f32-round` emission and run under live `kotlinc`/`java` when present.
 (def- xar-st-f32-kt-exec-ok ((td str) (kt str)) -> bool (!io !fs !exec)
   (let ((txt-ok (xar-has-all kt "x.toDouble().toFloat().toDouble()"
@@ -1315,7 +1238,6 @@
          (xar-safe-unlink jar)
          (and (fx= (car run) 0)
               (equal (xar-trim (cadr run)) "true|true|true|true|true|true|true|true|true|true|true|true|true")))))))
-
 ;; Validate `f32-round` fixtures under strict `tsc`, live `kotlinc`, and live `erlc`/`erl`, plus import shadowing.
 (def- xar-st-f32-round-exec-check (td) (!io !fs !exec)
   (let* ((src-ts (cat "(def r32 ((x f64)) -> f64 (f32-round x))\n"
@@ -1392,7 +1314,6 @@
                            "{true,true,false,true,true,true,false,ok}")))
             (xar-safe-unlink ts-f)
             (values (and ts-syn ts-clean tsc-ok) (and erl-ok1 erl-ok2) (and sh1 sh2 sh3 kt1 kt2 kt-ok))))))))
-
 ;; Exercise each float builtin in every supported renderer, and run the double-rounding traps on Node and Python.
 (def- xar-st-fpx-check (td) (!io !fs !exec)
   (xar-with-parsed "float-builtins" forms
@@ -1475,7 +1396,6 @@
                   (xar-st-report "float-builtins" (and txt-ok ts-syn tsc-ok erl-ok sh-ok js-ok py-ok dfma-ok)
                     (cat "mappings=" (xar-st-m-tf txt-ok) "; TS=" (xar-st-m-tf (and ts-syn tsc-ok))
                       "; Erl=" (xar-st-m-tf erl-ok) "; Shadow=" (xar-st-m-tf sh-ok) "; Python=" py-det "; Node=" js-det)))))))))))
-
 ;; JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, 61-bit fx wrap,
 ;; and mixing an integer with an f64 is an error as in Alien.  Executes the rendered JS with node (SKIP when absent).
 (def xar-st-js-ints (td) (!io !fs !exec)
@@ -1509,7 +1429,6 @@
                     (cat "js/ts integers are exact BigInt (fact 25, 2^53+1, floored negative div/mod, index use, fx wrap); int+f64 throws"
                          (xar-live-skip-note js-det ""))
                     (cat "js=" js-det)))))))))))
-
 ;; Self-test verifying UTF-8 byte-string semantics for `len`/`at`/`byte`/`sub` under Python/Node and
 ;; confirming a `nil` `case` key never matches.
 (def xar-st-bytes-case (td) (!io !fs !exec)
@@ -1538,7 +1457,6 @@
                     (cat "py/js len/at/byte/sub use UTF-8 byte semantics; rust marks sub approximate; nil case key never matches"
                          (xar-live-skip-note py-det js-det))
                     (cat "py=" py-det " js=" js-det)))))))))))
-
 ;; Self-test verifying that `let`/`par-let` bindings never capture outer top-level or imported module
 ;; defs and deduplicate across all 4 targets.
 (def xar-st-shadowing (td) (!io !fs !exec)
@@ -1569,7 +1487,6 @@
                       "top-level/module def shadowing & Rust let dedup ok"
                       (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
                            (xar-st-m-flags ("py_chk" py-chk) ("js_chk" js-chk) ("ts_chk" ts-chk) ("rs_chk" rs-chk)) " py_err=" py-err " js_err=" js-err)))))))))
-
 ;; Self-test checking `->>` thread-last desugaring order in Python execution, hygienic `__th_1` temps
 ;; in JS/Rust, compact preservation, and bad-step rejection.
 (def xar-st-thread-last (td) (!io !fs !exec)
@@ -1604,7 +1521,6 @@
               (xar-st-report "thread-last-render" ok
                 (if ok (cat "py=15,1,2,3,85 js/rs/compact/bad-step ok" (xar-live-skip-note py-det ""))
                   (cat "py=" py-det (xar-st-m-flags ("js" js-chk) ("rs" rs-chk) ("cmp" cmp-chk) ("bad" bad-chk))))))))))))
-
 ;; ---- Reader parity: the renderer reads source with the compiler's own reader (vector literals only re-shaped to the
 ;; renderer's (__xa_vec_lit ...) convention) and keeps its raw-text scanners (decl-case scan, compact rewrite) in step
 ;; with |...| tokens. tests/tooling/reader_corpus.aln is rendered to every target and syntax-checked where python3/node exist.
@@ -1617,11 +1533,9 @@
         "(a . b) (a |.| b) '|x| #(|y| 1.5) ''q"
         "\"str \\\" ; | (\" (x) ; comment | \" ( \n (y)"
         "(a" "\"abc" "(a |b)" ")" "#(a . b)" "'" "(a '(" "|"))
-
 ;; Check that two parsed ASTs are structurally equal and format identically via `format-program`.
 (def xar-rc-same (a b)
   (and (equal a b) (equal (format-program a) (format-program b))))
-
 ;; Verify that `xar-parse-lisp` accepts/rejects an input identically to builtin `parse-lisp` and
 ;; yields the exact adapted AST.
 (def xar-rc-check (txt) !try
@@ -1635,7 +1549,6 @@
          (t "AST differs from the compiler's reader")))
       ((car m) "tool accepts input the compiler rejects")
       (t nil))))
-
 ;; Run `xar-rc-check` across every snippet in the reader-parity test list, returning the first
 ;; mismatch or nil.
 (def xar-rc-check-all (items i) !try
@@ -1645,14 +1558,12 @@
       (if (null e)
         (xar-rc-check-all (cdr items) (fx+ i 1))
         (cat "snippet " (str i) ": " e)))))
-
 ;; Locate `tests/tooling/reader_corpus.aln` relative to either the repo root or a subdirectory.
 (def xar-rc-corpus-path () !fs-ro
   (cond
     ((not (null (sys-stat "tests/tooling/reader_corpus.aln"))) "tests/tooling/reader_corpus.aln")
     ((not (null (sys-stat "../tests/tooling/reader_corpus.aln"))) "../tests/tooling/reader_corpus.aln")
     (t nil)))
-
 ;; names defined by "def NAME(" lines of a python rendering
 (def xar-rc-py-def-names ((py str) (i i64) (n i64) (acc xar-StrList)) -> xar-StrList
   (let ((p (string-find py "\ndef " i)))
@@ -1662,14 +1573,12 @@
         (if (fx< q 0)
           (reverse acc)
           (xar-rc-py-def-names py q n (cons (sub py (fx+ p 5) q) acc)))))))
-
 ;; Return true when all rendered Python `def` names in a list are pairwise distinct.
 (def xar-rc-distinct-p ((names xar-StrList) (seen xar-StrSet)) -> bool
   (cond
     ((null names) t)
     ((has seen (car names)) nil)
     (t (xar-rc-distinct-p (cdr names) (put seen (car names) t)))))
-
 ;; Self-test checking reader parity on snippets and `tests/tooling/reader_corpus.aln`, distinct mangling of
 ;; `|a b|`/`a_b`/`|a-b|`/`|a;b|`, and compact AST roundtrip.
 (def xar-st-reader-parity (td) (!io !fs !exec !try)
@@ -1715,7 +1624,6 @@
                                       (if all
                                         "corpus rendered to py/js/ts/rust, compact rewrite re-reads to the same AST, code after |;| |\"| kept"
                                         (cat "compact=" (xar-st-m-tf ok4) " py_err=" py-err " js_err=" js-err "\n" py))))))))))))))))))
-
 ;; Fix round 3: `/` in binder names, user defs shadowing builtins/helpers, +-inf literals, non-UTF-8 string bytes.
 ;; Helper rendering an Alien snippet to Python, JS, and Rust for the round-3 regression checks.
 (def xar-st-render-py ((src str)) !io
@@ -1723,7 +1631,6 @@
     (if (null (car pres))
       (cons nil (cdr pres))
       (xar-st-m-render (cdr pres) ((py "py") (js "js") (rs "rust")) (cons t (list py js rs))))))
-
 ;; Execute rendered Python code plus a driver tail under `python3` (skipping cleanly when absent) and
 ;; compare stdout against expected output.
 (def xar-st-run-py (td label py tail want) (!io !fs !exec)
@@ -1732,7 +1639,6 @@
       (progn (xar-skip "python3" label (cat td "/x")) t)
       (let ((r (sys-exec (list pyb "-") (cat py "\n" tail "\n"))))
         (and (fx= (car r) 0) (equal (xar-trim (cadr r)) want))))))
-
 ;; Self-test verifying `/` inside binder names, user defs shadowing builtins/helpers, `+-inf`
 ;; literals, and non-UTF-8 byte escaping across Py/JS/Rust.
 (def xar-st-fix3 (td) (!io !fs !exec)
@@ -1771,7 +1677,6 @@
     (xar-st-report "fix3-slash-shadow-inf-bytes" ok
       (if ok "slash binders, builtin shadowing, inf literals, non-UTF-8 bytes"
         (cat "slash=" (xar-st-m-tf ok1) (xar-st-m-flags ("shadow" ok2) ("inf" ok3) ("bytes" ok4)) )))))
-
 ;; Symbol `case` keys, a `t`/`else` default that is not the last clause, and the JS `int` helper on VT / FF / NUL.
 ;; The rendered code is executed under python3 / node and compared with what Alien itself returns.
 (def xar-st-sym-case (td) (!io !fs !exec)
@@ -1806,7 +1711,6 @@
                       (cat "symbol case keys (single and list) and a non-last t/else default behave as in Alien under python3/node; js int skips only space/tab/CR/LF (VT, FF, leading NUL give 0; embedded NUL stops the number)"
                            (xar-live-skip-note py-det js-det))
                       (cat "py=" py-det " js=" js-det))))))))))))
-
 ;; Self-test verifying `;;` docblock preservation, escaping, indentation, `--annotate` interplay, and banner/header filtering across py/js/ts/rust.
 (def xar-st-docblocks (td) (!io !fs !exec)
   (let ((src (cat
@@ -1885,11 +1789,9 @@
                                   "docblocks preserved in py/js/ts/rust/go/erl (nested module indent, */ escape, |pipe-fn|, --annotate, banners/dividers/trailing skipped)"
                                   (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err) ("pya_ok" pya-ok pya-err) ("jsa_ok" jsa-ok jsa-err))
                                        (xar-st-m-flags ("py_chk" py-chk) ("js_chk" js-chk) ("ts_chk" ts-chk) ("rs_chk" rs-chk) ("go_chk" go-chk) ("erl_chk" erl-chk)) " py_err=" py-err " js_err=" js-err))))))))))
-
 ;; Write one rendered Go test program to a temporary `.go` file, syntax-check it via `gofmt`, and unlink it.
 (def xar-st-go-check-one (td stem src-go) (!io !fs !exec)
   (xar-st-m-with-val td ((ok err (cat stem ".go") src-go "go")) (values ok err)))
-
 ;; Self-test verifying the Go renderer across `go`/`golang` aliases, ADTs, generics, injective mangling, docblocks, actors, contracts, and `gofmt`.
 (def xar-st-go (td) (!io !fs !exec)
   (let* ((norm-ok (and (equal (xar-norm-lang "go") "go")
@@ -1965,7 +1867,6 @@
                         (cat "norm=" (xar-st-m-tf norm-ok)
                              " ok1=" (xar-okstr ok1 err1) " ok2=" (xar-okstr ok2 err2) " ok3=" (xar-okstr ok3 err3)
                              (xar-st-m-flags ("syn" syn-chk) ("rich" rich-chk) ("doc" doc-chk)) " e1=" err1 " e2=" err2 " e3=" err3))))))))))))
-
 ;; Self-test verifying the Erlang renderer across `-module`/`-export`, records, ADTs, shadowing, actors, injective mangling, docblocks, and `erlc`.
 (def xar-st-erl (td) (!io !fs !exec)
   (let* ((src
@@ -2046,7 +1947,6 @@
                          " actors=" (str ok-actors) " exprs=" (str ok-exprs)
                          " unused=" (str ok-no-unused-helpers) " docs=" (str ok-docs)
                          " counts=" (str ok-counts))))))))))))
-
 ;; Verify that both AST-level and source-preserving compact renderers keep `map-get-or` un-renamed when `get-or` is shadowed.
 (def xar-st-compact-shadow-kept-p ((src str)) -> bool
   (let ((pres (xar-parse-lisp src)))
@@ -2055,7 +1955,6 @@
       (let ((forms (cdr pres)))
         (bind (cmp _a _b _c _d) (xar-render-compact forms "" nil)
           (let ((cs (xar-st-m-rcmp-src src forms nil))) (and (xar-str-contains-p cmp "(map-get-or m") (xar-str-contains-p cs "(map-get-or m") )))))))
-
 ;; Self-test verifying parameterized containers (`pvec`/`!vec`/`!map`/`pair`), `@unique` annotations,
 ;; container/index guards for `map-get-or`/`get-or`/`vec-get-or`/`pvec-get-or`/`list-head-or`/`try-parse-lisp`,
 ;; compact shadow protection across 7 targets, and the Wave-T15 renderer self-test suite.
@@ -2155,7 +2054,6 @@
                                          (ok-t18b (xar-t18b-test-run td))
                                          (ok-t21a (xar-t21a-test-run td)))
                                     (and ok-orig ok-t15 ok-t18b ok-t21a))))))))))))
-
 ;; R4-10: match or-patterns with bindings (py/js/ts/rust + expr + guarded), nested cons-patterns, Rust non-ADT fallback.
 (def xar-st-r4-10-match (td) (!io !fs !exec)
   (let* ((src (cat
@@ -2199,19 +2097,16 @@
                               (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
                                    " py_run=" py-det " js_run=" js-det
                                    (xar-st-m-flags ("rs" rs-ok) ("ts" ts-ok) ("py_txt" py-txt)))))))))))))))
-
 ;; Tests whether rendering a parsed program in `lang` fails closed (raises) instead of producing output.
 (def xar-st-render-raises-p (forms lang) !try
   (let ((r (xa-try (lambda () (let ((out (xar-st-m-r forms lang nil))) out)))))
     (not (eq (at r 0) 'ok))))
-
 ;; Tests whether rendering fails closed for every language in a list.
 (def xar-st-render-raises-all-p (forms langs) !try
   (cond
     ((null langs) t)
     ((xar-st-render-raises-p forms (car langs)) (xar-st-render-raises-all-p forms (cdr langs)))
     (t nil)))
-
 ;; Neon-audit #5: nested `else` binds and a top-level `else` head stays the catch-all (live py/node values match the
 ;; compiler); asymmetric or-patterns and binding ors a target cannot express faithfully fail closed.
 (def xar-st-else-or-patterns (td) (!io !fs !exec !try)
@@ -2264,7 +2159,6 @@
                                 (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
                                      " py_run=" py-det " js_run=" js-det
                                      (xar-st-m-flags ("rs" rs-ok) ("erl" er-ok) ("go" go-ok) ("rej_asym" rej-asym) ("rej_guard" rej-guard))))))))))))))))
-
 ;; R4-11: live py + node execution parity for nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63.
 (def xar-st-r4-11-sem (td) (!io !fs !exec)
   (let* ((src (cat
@@ -2307,7 +2201,6 @@
                                  (xar-live-skip-note py-det js-det))
                             (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
                                  " py=" py-det " js=" js-det " ts=" (xar-st-m-tf ts-ok))))))))))))))
-
 ;; Rev-FixR5R4Tools H5, M1, M3, M4, L1, L2: live Python + Node parity for numeric match patterns,
 ;; dict-key al_equal, shadowed-builtin expr-mode :when guards, IEEE 754 f64 div-by-zero, *rest -> None, and strict `=`.
 (def xar-st-rev-parity (td) (!io !fs !exec)
@@ -2363,7 +2256,6 @@
                                (xar-live-skip-note py-det js-det))
                           (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
                                " py=" py-det " js=" js-det " txt=" (xar-st-m-tf py-txt))))))))))))))
-
 ;; Sol-5: compact mode must track quasiquote/unquote nesting depth and decode pipe-escaped binders like |cat|.
 (def xar-st-sol-5-compact () !io
   (let ((src (cat
@@ -2383,7 +2275,6 @@
                 "compact source & AST rewriters preserve quasiquote depth and decode |cat|/|\\c\\aT|/|CAT| binders"
                 (cat "src_ok=" (xar-st-m-tf src-ok) " ast_ok=" (xar-st-m-tf ast-ok)
                      "\nSRC:\n" out-src "\nAST:\n" out-ast))))))))
-
 ;; Regression helper for Wave 2 adversarial findings (H1-H3, M4-M8): nested-module Erlang types,
 ;; colliding type params with Python `compile()`, `_`/arity-mismatch/built-in Erlang types, `!a` unique params, multiline `(fn () R)`, and Rust `Box<dyn Fn>`.
 (def xar-st-wave2-edge-checks (td) (!io !fs !exec)
