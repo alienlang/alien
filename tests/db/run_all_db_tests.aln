@@ -115,12 +115,15 @@
     (append (db-filter (lambda ((n str)) -> bool (not (null (member n files)))) long nil)
             (db-filter (lambda ((n str)) -> bool (null (member n long))) files nil))))
 
+;; The directory in memory for the suites of this run, named like its scratch directory; quick-dir in pager_helpers makes it.
+(def- memory-dir ((tmp str)) -> str (cat "/dev/shm/" (sh/basename tmp)))
+
 ;; Each suite gets private scratch while retaining the checkout cwd for repository-relative fixtures.
 (def- isolate-db-job ((job db-job) (tmp str) (i i64)) -> db-job
   (let ((scratch (sh/path-join tmp (str i))))
     (vec (at job 0)
          (append (list "/bin/sh" "-c" "mkdir -m 700 -- \"$TMPDIR\" && exec \"$@\"" "_") (at job 1))
-         (cons (cons "TMPDIR" scratch) (at job 2)) (at job 3) (at job 4))))
+         (append (list (cons "TMPDIR" scratch) (cons "ALIEN_DB_MEMORY_DIR" (memory-dir tmp))) (at job 2)) (at job 3) (at job 4))))
 
 ;; Job of the Lean mutant suite: `jobs` workers (at most 8). Its private TMPDIR is assigned like every other job.
 (def- make-lean-job ((runner str) (root str) (env db-env) (jobs i64)) -> db-job
@@ -324,4 +327,8 @@
           ((null root)
            (print-err "[FAIL] AlienDB: run from the Alien checkout") 1)
           (t (sh/with-temp-dir "alien-db-suites"
-               (lambda ((tmp str)) -> i64 (run-db-suite root jobs filt (get opts "skip-lean-mutants") tmp)))))))))
+               (lambda ((tmp str)) -> i64
+                 ;; A suite that was killed can't clean up in memory.
+                 (let* ((rc (run-db-suite root jobs filt (get opts "skip-lean-mutants") tmp))
+                        (_rm (sys-exec (list "rm" "-rf" "--" (memory-dir tmp)) "")))
+                   rc)))))))))

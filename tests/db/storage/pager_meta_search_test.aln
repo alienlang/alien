@@ -9,13 +9,13 @@
 ;;; - then the faulty pages are put back, unless the open wrote them, and the file is opened again: it is refused, or gives
 ;;;   the table, and one more commit survives a crash. So the first open wrote nothing wrong for good.
 ;;; One case can't be told from an honest file and may keep a wrong count: the newer meta page is damaged and a page is old.
-;;; Its number is checked, so that no other case hides in it. Without /dev/shm only two steps, 1,900 files: each
+;;; Its number is checked, so that no other case hides in it. Without room in /dev/shm only two steps, 1,900 files: each
 ;;; open syncs.
 
 (import db.pager :as pg)
 (import db.pager_wb :as wb)
 (import db.pager_vacuum :as pv)
-(import pager_helpers :only (chk scratch))
+(import pager_helpers :only (chk scratch quick-dir))
 
 
 ;; The n integers from a on.
@@ -177,7 +177,7 @@
   (if (fx>= k n) c (all dir (fx+ k 1) n l (history dir k l 1 (history dir k l 0 c)))))
 
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((shm (scratch "/dev/shm/alien-pager-search.XXXXXXXX")) (dir (if (equal shm "") (scratch "/tmp/alien-pager-search.XXXXXXXX") shm)) (l (if (equal shm "") 2 3)) (n (if (equal shm "") 100 1000))
+  (let* ((dir (scratch (cat (quick-dir 8) "/alien-pager-search.XXXXXXXX"))) (mem (fx= (string-find dir "/dev/shm/" 0) 0)) (l (if mem 3 2)) (n (if mem 1000 100))
          (c (if (equal dir "") (error "no scratch directory") (all dir 0 n l (make-sum 0 0 0 0 0)))) (_r (sys-exec (list "rm" "-rf" "--" dir) "")) (h (fx* 2 n)))
     (if (and (chk (cat (str (sum-files c)) " files, " (str h) " histories: every one refused unchanged or right, also after the repair; wrong: " (str (sum-bad c))) (and (fx= (sum-bad c) 0) (fx> (sum-files c) (fx* 8 h))))
              (chk (cat "only the older meta page damaged: all " (str (sum-older c)) " open") (fx= (sum-older c) h))

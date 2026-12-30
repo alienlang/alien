@@ -3,7 +3,7 @@
 (module pager_helpers
   (import db.pager :as pg)
   (import db.pager_wb :as wb)
-  (export say chk chk-failure rnd in-storage-scratch scratch
+  (export say chk chk-failure rnd in-storage-scratch scratch quick-dir
           file-size file-peek file-poke file-truncate count-present audit-pages set-gen)
 
   ;; Write the pager suite's line without changing the caller's success value.
@@ -32,6 +32,15 @@
            (raw (nth 1 mk))
            (n (len raw)))
       (if (and (fx= (nth 0 mk) 0) (fx> n 1)) (sub raw 0 (fx- n 1)) "")))
+
+  ;; Where a test makes its scratch directory when no case needs a disk: in memory if /dev/shm can be written and has mb MB
+  ;; free, else TMPDIR or /tmp. A container often has 64 MB there and several suites run at once, so ask for 512 unless the
+  ;; test takes next to nothing. The runner of all suites names a directory in /dev/shm and removes it at the end, so that a
+  ;; suite it had to kill leaves nothing there.
+  (def quick-dir ((mb i64)) -> str !exec
+    (nth 1 (sys-exec (list "/bin/sh" "-c" (cat "m=/dev/shm; need=$1; d=${ALIEN_DB_MEMORY_DIR:-$m}; set -- $(df -Pk $m 2>/dev/null | tail -n 1); "
+      "if [ -d $m ] && [ -w $m ] && [ \"${4:-0}\" -ge \"$need\" ] 2>/dev/null && { [ \"$d\" = $m ] || mkdir -m 700 -- \"$d\" 2>/dev/null || "
+      "{ [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ -O \"$d\" ]; }; }; then printf %s \"$d\"; else printf %s \"${TMPDIR:-/tmp}\"; fi") "sh" (str (fx* mb 1024))) "")))
 
   ;; Use the suite's path prefix and trim mktemp output only if it ends in a newline.
   (def- storage-scratch-dir ((prefix str) (label str)) -> str !exec

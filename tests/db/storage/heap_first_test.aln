@@ -16,6 +16,7 @@
 (import db.pager_schema_jsonb :as pj)
 (import db.pager_vacuum :as pv)
 (import sh :as sh)
+(import pager_helpers :only (quick-dir))
 (import str :as s)
 
 (def- open-at ((dir str) (frames i64) (sync i64)) -> !i64-vec (!fs !fs-ro !try)
@@ -268,10 +269,6 @@
 
 (def- run-all ((cs (list str)) (root str) (ok bool)) -> bool (!io !fs !fs-ro !exec) (if (null cs) ok (let* ((x (run-case (car cs) root)) (_ (sys-exec (list "rm" "-rf" "--" (cat root "/" (car cs)) (cat root "/" (car cs) ".log")) ""))) (run-all (cdr cs) root (and ok x)))))
 
-;; In memory where that is possible, also when TMPDIR names a disk: every case is about the order of calls and about injected errors, and
-;; the syncs took a minute on a busy disk. Else the usual place, TMPDIR or /tmp.
-(def- place () -> str !exec (if (fx= 0 (car (sys-exec (list "/bin/sh" "-c" "test -d /dev/shm && test -w /dev/shm") ""))) "/dev/shm" ""))
-
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
   (let ((a (cdr (sys-argv))))
     (cond
@@ -280,6 +277,6 @@
          ((equal (nth 1 a) "locked") (locked-child (nth 2 a))) ((equal (nth 1 a) "full") (full-child (nth 2 a))) ((equal (nth 1 a) "again") (again-child (nth 2 a)))
          ((s/starts-with (nth 1 a) "fresh") (fresh-child (nth 1 a) (nth 2 a)))
          (t (child (nth 1 a) (nth 2 a)))))
-      ((and (fx= (len a) 2) (equal (car a) "healthy")) (if (sh/with-temp-dir-in (place) "alien_heap_first" (lambda ((root str)) -> bool (healthy root 0 (s/parse-int-strict (nth 1 a)) 0))) 0 1))
+      ((and (fx= (len a) 2) (equal (car a) "healthy")) (if (sh/with-temp-dir-in (quick-dir 512) "alien_heap_first" (lambda ((root str)) -> bool (healthy root 0 (s/parse-int-strict (nth 1 a)) 0))) 0 1))
       ((not (fx= 0 (car (sys-exec (list "strace" "-qq" "-o" "/dev/null" "/bin/true") "")))) (print "[FAIL] heap_first_test needs strace, and strace is missing or may not trace a child here. Install it (apt-get install strace).") 1)
-      (t (if (sh/with-temp-dir-in (place) "alien_heap_first" (lambda ((root str)) -> bool (run-all (if (fx= (len a) 0) (append (CASES) (FRESH)) a) root (if (fx= (len a) 0) (let* ((l (locked-case root)) (m (missing-case root)) (f (full-case root)) (k (and (marker-case root) (again-case root))) (h (healthy root 0 60 0))) (and l (and m (and f (and k h))))) t)))) 0 1)))))
+      (t (if (sh/with-temp-dir-in (quick-dir 512) "alien_heap_first" (lambda ((root str)) -> bool (run-all (if (fx= (len a) 0) (append (CASES) (FRESH)) a) root (if (fx= (len a) 0) (let* ((l (locked-case root)) (m (missing-case root)) (f (full-case root)) (k (and (marker-case root) (again-case root))) (h (healthy root 0 60 0))) (and l (and m (and f (and k h))))) t)))) 0 1)))))
