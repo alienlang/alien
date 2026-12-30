@@ -676,6 +676,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **A TCP Raft node refuses another number of nodes:** nothing compared the length of `--ports` with anything. Nodes started with
   a shorter list formed majorities of their own, and rows that they had acknowledged were gone once all nodes ran again. Each
   node records the number in `raft_size.bin` now. See [docs/db.md](db.md#the-number-of-nodes-is-fixed).
+- **One slow disk no longer unsettles a TCP Raft cluster:** a follower counted the ticks that had queued while it wrote and synced
+  as silence of its leader, and campaigned against it after every append. With one of three disks slow, the term rose from 1 to
+  77 in 45 s of light writing. Waiting ticks count as one now. A slow leader is still voted out. See
+  [docs/db.md](db.md#what-a-node-does-when-its-disk-fails).
 - **A TCP Raft node that runs out of memory says so:** its ticker is an actor, and one that gets no memory ends before its first line. The
   node of `db.acr_raft_tcp` then stayed alive without elections or heartbeats, and printed nothing. It now ends with a message. A
   leader notices at its next heartbeat when a request to another node is lost this way; before, that cost an election. The

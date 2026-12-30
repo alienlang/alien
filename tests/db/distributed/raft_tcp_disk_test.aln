@@ -1,7 +1,7 @@
 ;;; tests/db/distributed/raft_tcp_disk_test.aln -- Real Raft node processes on a disk that fails, or whose files are damaged
 ;;; Run with:
 ;;;   build/alien --acr -O2 --lib-dir lib --file tests/db/distributed/raft_tcp_disk_test.aln --run main
-;;; raft_tcp_disk_helpers says how the faults are made. One case, for syncs, needs strace, and says [SKIP] without it, as do two checks of how much is read and one of the number of nodes.
+;;; raft_tcp_disk_helpers says how the faults are made. Two cases, for syncs and for a slow follower, need strace, and say [SKIP] without it, as do two checks of how much is read and one of the number of nodes.
 ;;; Most cases drive one node with crafted peer requests, or play its two peers, so they don't depend on timing.
 ;;; To run single cases: build with --out-elf <file>, then <file> --call main -- --case <case> (or <case> <case>).
 
@@ -689,8 +689,40 @@
       (and c1 c2 c3))))
 
 ;; Longest-running cases first so the 3-worker streaming pool starts the 12.4 s critical path immediately.
+
+;; A node counts its waiting time in ticks, and they queue up while it writes. Waiting ones count as one, so a follower whose
+;; syncs take longer than an election timeout doesn't campaign against its leader, which it did after every append. Nodes 1
+;; and 2 don't sync at all here, so that the disk of this machine has no part; then every sync of node 0 takes 600 ms. Node 0
+;; waits the shortest of the three, 5 ticks, so also half of the ticks of one sync would be enough to campaign.
+(def- case-slow-follower ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((quick "strace -f -qq -o /dev/null -e trace=fsync,fdatasync -e inject=fsync,fdatasync:retval=0")
+         (n1 (start-under c 1 quick)) (n2 (start-under c 2 quick)) (l0 (leader-of c (list 1 2) 200)) (l (if (fx< l0 0) 1 l0)) (k (puts c l 1 3))
+         (n0 (start-under c 0 (cat quick ":delay_exit=600000"))) (up (rows-within c (list 0) 3 10000000000)) (t0 (node-term c 1))
+         (k2 (spaced c l 4 13 0)) (ok (and up (rows-within c (list 0 1 2) 13 45000000000))) (_w (nap 3000)) (t1 (node-term c 1))
+         (c1 (chk (cat "a follower with slow syncs: " (str k2) " of 10 rows acknowledged, and the term stays: " (str t0) " before, " (str t1) " after")
+                  (and (not (null n0)) (not (null n1)) (not (null n2)) (fx= k 3) (fx= k2 10) ok (fx> t0 0) (fx= t0 t1))))
+         (_e (progn (kill9 n0) (kill9 n1) (kill9 n2))))
+    c1))
+
+;; Write rows k..hi to node l, one every 700 ms and each one once, and count the acknowledged ones.
+(def- spaced ((c Ctx) (l i64) (k i64) (hi i64) (n i64)) -> i64 (!io !actors)
+  (if (fx> k hi) n (progn (nap 700) (spaced c l (fx+ k 1) hi (if (fx= (car (put-once c l k)) 0) (fx+ n 1) n)))))
+
+;; True when the nodes of ids have rows rows within ns nanoseconds. A node that campaigns all the time answers slowly, so the
+;; wait has to end by the clock.
+(def- rows-within ((c Ctx) (ids (list i64)) (rows i64) (ns i64)) -> bool (!io !actors) (rows-until c ids rows (fx+ (net/acr-monotonic-ns) ns)))
+(def- rows-until ((c Ctx) (ids (list i64)) (rows i64) (until i64)) -> bool (!io !actors)
+  (cond ((null ids) t)
+        ((rows-p (at (ctx-ports c) (car ids)) rows) (rows-until c (cdr ids) rows until))
+        ((fx> (net/acr-monotonic-ns) until) nil) (t (progn (nap 100) (rows-until c ids rows until)))))
+
+;; The term in the metadata of node i, which doesn't disturb the node.
+(def- node-term ((c Ctx) (i i64)) -> i64 (!exec)
+  (dec (must-sh "od -An -t d8 -j 4 -N 8 \"$1/raft_meta.bin\" | tr -d ' \\n'" (node-dir c i))))
+
+;; Longest-running cases first so the 3-worker streaming pool starts them early. slow-follower takes about 45 s.
 (def- priority-cases () -> (list str)
-  (list "no-memory" "stand-back" "all-short" "lost-row" "full-leader" "own-monitor"
+  (list "slow-follower" "no-memory" "stand-back" "all-short" "lost-row" "full-leader" "own-monitor"
         "leader-sync" "wal-any" "tails" "copy-leader" "best-log-full" "lost-sender"
         "damaged" "syncs" "writes-all" "missing" "log-sync" "snap-checks" "snap-refused"))
 
@@ -808,6 +840,8 @@
           ((not (and run-p (has sel name))) t)
           ((and (equal name "syncs") (not (strace-p)))
            (progn (print "[SKIP] raft_tcp_disk_test, syncs that fail or are missing: strace not found or cannot trace") t))
+          ((and (equal name "slow-follower") (not (strace-p)))
+           (progn (print "[SKIP] a follower with slow syncs: strace not found or cannot trace") t))
           (t (run-guarded-case base name f)))))
 
 ;; Every case in suite definition order (single source of truth for case-name discovery and leaf --case execution).
@@ -856,6 +890,7 @@
         (case-slot run-p base sel "lost-helper" case-lost-helper)
         (case-slot run-p base sel "lost-sender" case-lost-sender)
         (case-slot run-p base sel "own-monitor" case-own-monitor)
+        (case-slot run-p base sel "slow-follower" case-slow-follower)
         (case-slot run-p base sel "unknown-word" case-unknown-word)
         (case-slot run-p base sel "node-count" case-node-count)
         (case-slot run-p base sel "clean-[up]" case-clean-up)

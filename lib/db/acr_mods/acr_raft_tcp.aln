@@ -1718,14 +1718,27 @@
                                    -1) 'candidate) me) ntm)))
                   (broadcast-votes ns1 core-pid 0 n)))))))))
 
+  ;; Shortest time, in ns of the monotonic clock, between two ticks that a follower or candidate counts: half of the
+  ;; ticker's period.
+  (def- TICK-GAP-NS () -> i64 25000000)
+
   ;; Main TCO actor loop owning Raft state and Tier 2 DiskDb handle. It runs in the main actor, so an error in it ends the
   ;; process instead of leaving one that answers nothing.
-  (def- core-actor-loop ((ns NodeState)) -> bool (!io !fs !try !actors)
+  ;; counted: when the last tick was handled. Ticks queue up while the node is busy, for example while it writes and syncs, and
+  ;; then each would count as 50 ms in which the leader was silent: a follower with a slow disk campaigned against a leader
+  ;; whose request it had just handled. So a follower or candidate counts a tick only when TICK-GAP-NS have passed since the
+  ;; last that it counted. Those that waited are handled within microseconds of each other and count as one. This is safe:
+  ;; fewer counted ticks only make a node campaign later, by about the time that it was busy. No vote and no commit reads the
+  ;; count, so it can't give a term a second leader. A leader handles every tick, which sends its heartbeats.
+  (def- core-actor-loop ((ns NodeState) (counted i64)) -> bool (!io !fs !try !actors)
     (let ((me (self)))
       (recv-match
-        (CoreTick (core-actor-loop (handle-tick ns me)))
-        ((CoreRpc rpc reply-to) (core-actor-loop (handle-core-rpc ns rpc reply-to me)))
-        ((CorePeerReply fid who resp) (core-actor-loop (handle-peer-reply ns fid who resp me)))
+        (CoreTick
+          (if (and (not (eq (nodestate-role ns) 'leader)) (fx< (fx- (net/acr-monotonic-ns) counted) (TICK-GAP-NS)))
+            (core-actor-loop ns counted)
+            (let ((ns1 (handle-tick ns me))) (core-actor-loop ns1 (net/acr-monotonic-ns)))))
+        ((CoreRpc rpc reply-to) (core-actor-loop (handle-core-rpc ns rpc reply-to me) counted))
+        ((CorePeerReply fid who resp) (core-actor-loop (handle-peer-reply ns fid who resp me) counted))
         ((CoreFail why) (node-stop (nodestate-dir ns) why))
         ;; Without its listener or its ticker the node is deaf or does nothing. A program that runs a node in an actor of its
         ;; own can have monitors too; their messages stay in the mailbox. A notice has the pid only: one about an earlier
@@ -1882,7 +1895,7 @@
                (_ma (monitor acc)) (_mt (monitor tkr))
                (r (xa-try (lambda () (sys-readlink "/proc/self")))))
           (print (cat "READY " (if (and (vecp r) (eq (vec-ref r 0) 'ok) (stringp (vec-ref r 1))) (vec-ref r 1) "0")))
-          (core-actor-loop (nodestate-with-helpers ns (list acc tkr)))
+          (core-actor-loop (nodestate-with-helpers ns (list acc tkr)) 0)
           0))))
 
   ;; Open and renew the files of node node-id, once start-node has found nothing wrong with them, write the rows of the
