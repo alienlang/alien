@@ -1,0 +1,391 @@
+(import server_timing_checked :as st)
+(import observe :as o)
+
+;; Observe the policy flags and the per-metric parameter bound.
+(def- constants () -> any !io
+  (print (cat "constants=" (str (st/FLAG-NONE)) "," (str (st/FLAG-STRICT-LIST)) ","
+           (str (st/FLAG-STRICT-DUR)) "," (str (st/FLAG-NO-DUPLICATES)) ","
+           (str (st/MAX-PARAMS)))))
+
+;; Follow metric cursors to the end status, keeping every raw slot.
+(def- metric-chain ((src &u8-vec) (pos i64) (end i64) (flags i64) (mp i64) (left i64) (acc str)) -> str
+  (if (fx= left 0) acc
+    (let* ((m (st/server-timing-next-metric-into src pos end flags mp (i64-vec-make 15 73)))
+           (next (if (equal acc "") (o/meta-image m) (cat acc "/" (o/meta-image m)))))
+      (if (fx<= (st/server-timing-metric-ref m 0) 0) next
+        (metric-chain src (st/server-timing-metric-ref m 12) end flags mp (fx- left 1) next)))))
+
+;; Follow parameter cursors inside one metric, keeping every raw slot.
+(def- param-chain ((src &u8-vec) (pos i64) (end i64) (flags i64) (left i64) (acc str)) -> str
+  (if (fx= left 0) acc
+    (let* ((m (st/server-timing-next-param-into src pos end flags (i64-vec-make 9 73)))
+           (next (if (equal acc "") (o/meta-image m) (cat acc "/" (o/meta-image m)))))
+      (if (fx<= (st/server-timing-param-ref m 0) 0) next
+        (param-chain src (st/server-timing-param-ref m 6) end flags (fx- left 1) next)))))
+
+;; Walk the first metric's parameters, or say there was no first metric.
+(def- first-params ((src &u8-vec) (start i64) (end i64) (flags i64) (mp i64)) -> str
+  (let ((m (st/server-timing-next-metric-into src start end flags mp (i64-vec-make 15 73))))
+    (if (fx= (st/server-timing-metric-ref m 0) 1)
+      (param-chain src (st/server-timing-metric-ref m 10) (st/server-timing-metric-ref m 11) flags 20 "")
+      "none")))
+
+;; Read the validator workspace through its guarded reader.
+(def- meta-refs ((m &i64-vec)) -> str
+  (cat (str (st/server-timing-meta-ref m 0)) "," (str (st/server-timing-meta-ref m 1)) ","
+    (str (st/server-timing-meta-ref m 2)) "," (str (st/server-timing-meta-ref m 3)) ","
+    (str (st/server-timing-meta-ref m 4)) "," (str (st/server-timing-meta-ref m 5))))
+
+;; Show validation, both iterator chains, sizing, and both whole destinations.
+(def- span ((name str) (text str) (start i64) (end i64) (flags i64) (ml i64) (mm i64)
+            (mp i64) (cap i64) (wp i64) (slots i64)) -> any !io
+  (let* ((src (o/bytes text))
+         (meta (st/server-timing-validate-into src start end flags ml mm mp (i64-vec-make slots 73)))
+         (metric (st/server-timing-emit-metric-into src start end flags mp (u8-vec-make cap 197) wp cap))
+         (param (st/server-timing-emit-param-into src start end flags (u8-vec-make cap 165) wp cap)))
+    (print (cat name "=" (o/meta-image meta) ":" (meta-refs meta) ":"
+             (metric-chain src start end flags mp 20 "") ":"
+             (first-params src start end flags mp) ":"
+             (str (st/server-timing-metric-wire-size src start end flags mp)) ":"
+             (str (st/server-timing-param-wire-size src start end flags)) ":"
+             (str (st/server-timing-emit-metric-check src start end flags mp wp cap)) ":"
+             (str (st/server-timing-emit-param-check src start end flags wp cap)) ":"
+             (o/byte-image metric) ":" (o/byte-image param)))))
+
+;; Keep canaries outside the span and behind the nonzero write position.
+(def- row ((name str) (text str) (flags i64)) -> any !io
+  (span name (cat "x?!" text "73") 3 (fx+ 3 (len text)) flags 100000 100 16 (fx+ (len text) 12) 5 8))
+
+;; Size and emit one metric or parameter against a logical destination window.
+(def- emit-row ((name str) (text str) (flags i64) (wp i64) (dlen i64) (cap i64)) -> any !io
+  (let* ((src (o/bytes text)) (end (len text))
+         (metric (st/server-timing-emit-metric-into src 0 end flags 16 (u8-vec-make cap 197) wp dlen))
+         (param (st/server-timing-emit-param-into src 0 end flags (u8-vec-make cap 165) wp dlen)))
+    (print (cat name "=" (str (st/server-timing-metric-wire-size src 0 end flags 16)) ":"
+             (str (st/server-timing-emit-metric-check src 0 end flags 16 wp dlen)) ":"
+             (str (st/server-timing-param-wire-size src 0 end flags)) ":"
+             (str (st/server-timing-emit-param-check src 0 end flags wp dlen)) ":"
+             (o/byte-image metric) ":" (o/byte-image param)))))
+
+;; Read one slot through the three guarded readers at once.
+(def- ref-row ((name str) (n i64) (i i64) (v i64)) -> any !io
+  (let ((m (if (and (fx>= i 0) (fx< i n)) (i64-vec-set (i64-vec-make n 73) i v) (i64-vec-make n 73))))
+    (print (cat name "=" (str (st/server-timing-meta-ref m i)) ":"
+             (str (st/server-timing-metric-ref m i)) ":" (str (st/server-timing-param-ref m i)) ":"
+             (o/meta-image m)))))
+
+;; Read a workspace built inline, whose slot may hold a boxed integer.
+(def- ref-raw ((name str) (m &i64-vec) (i i64)) -> any !io
+  (print (cat name "=" (str (st/server-timing-meta-ref m i)) ":"
+           (str (st/server-timing-metric-ref m i)) ":" (str (st/server-timing-param-ref m i)) ":"
+           (o/meta-image m))))
+
+;; Offer the same short workspace to the validator and both iterators.
+(def- short-row ((name str) (n i64)) -> any !io
+  (let ((src (o/bytes "a;dur=1")))
+    (print (cat name "="
+             (o/meta-image (st/server-timing-validate-into src 0 7 0 100 10 16 (i64-vec-make n 73))) ":"
+             (o/meta-image (st/server-timing-next-metric-into src 0 7 0 16 (i64-vec-make n 73))) ":"
+             (o/meta-image (st/server-timing-next-param-into src 1 7 0 (i64-vec-make n 73)))))))
+
+;; Show one diagnostic label as hex, so its spaces stay visible.
+(def- err-row ((name str) (rc i64)) -> any !io
+  (print (cat name "=" (o/hex (st/server-timing-err-msg rc)))))
+
+;; Direct param cursor with bad flags on a valid param position.
+(def- direct-row ((name str) (flags i64)) -> any !io
+  (let* ((src (o/bytes "a;dur=1")) (m (st/server-timing-next-param-into src 1 7 flags (i64-vec-make 9 73))))
+    (print (cat name "=" (o/meta-image m) ":" (str (st/server-timing-param-ref m 0)) ":" (str (st/server-timing-param-ref m 6))))))
+
+;; Direct param cursor with an out-of-bounds upper source span.
+(def- direct-span-row ((name str) (pos i64) (end i64)) -> any !io
+  (let* ((src (o/bytes "a;dur=1")) (m (st/server-timing-next-param-into src pos end 0 (i64-vec-make 9 73))))
+    (print (cat name "=" (o/meta-image m) ":" (str (st/server-timing-param-ref m 0)) ":" (str (st/server-timing-param-ref m 6))))))
+
+;; Direct standalone param emit with bad flags and oversize dlen.
+(def- direct-emit-row ((name str) (flags i64) (dlen i64) (cap i64)) -> any !io
+  (let* ((src (o/bytes ";dur=1")) (dst (st/server-timing-emit-param-into src 0 6 flags (u8-vec-make cap 165) 0 dlen)))
+    (print (cat name "=" (str (st/server-timing-param-wire-size src 0 6 flags)) ":" (str (st/server-timing-emit-param-check src 0 6 flags 0 dlen)) ":" (o/byte-image dst)))))
+
+
+;; List shape, names, separators, and optional whitespace.
+(def- grammar-rows () -> any !io
+  (progn
+    (row "simple" "a" 0)
+    (row "one-param" "a;dur=1" 0)
+    (row "example" "db;dur=53.2, app;dur=47.2" 0)
+    (row "cache" "cache;desc=\"Cache Read\";dur=23.2" 0)
+    (row "empty" "" 0)
+    (row "ows-only" (cat " " (bytes-byte 9)) 0)
+    (row "commas" ",," 0)
+    (row "lenient-edges" ",a,,b," 0)
+    (row "lenient-ows" " , a , , b , " 0)
+    (row "strict-ok" "a,b" 1)
+    (row "strict-leading" ",a" 1)
+    (row "strict-trailing" "a," 1)
+    (row "strict-trailing-ows" (cat "a, " (bytes-byte 9)) 1)
+    (row "strict-double" "a,,b" 1)
+    (row "strict-double-ows" "a, ,b" 1)
+    (row "strict-empty" "" 1)
+    (row "strict-ows-empty" "  " 1)
+    (row "name-punct" "a!#$%&'*+-.^_`|~;dur=1" 0)
+    (row "name-digits" "123;dur=1" 0)
+    (row "name-at" "@a" 0)
+    (row "name-slash" "a/b" 0)
+    (row "name-colon" "a:b" 0)
+    (row "name-high" (cat "a" (bytes-byte 128) "b") 0)
+    (row "name-del" (cat "a" (bytes-byte 127)) 0)
+    (row "two-names" "a b" 0)
+    (row "bare-param" "a;x" 0)
+    (row "param-eof" "a;x=" 0)
+    (row "junk-after-value" "a;x=y z" 0)
+    (row "trailing-semi" "a;x=y;" 0)
+    (row "double-semi" "a;x=y;;z=1" 0)
+    (row "semi-only" "a;" 0)
+    (row "empty-param-name" "a; =x" 0)
+    (row "no-equals" (cat "a; x " (bytes-byte 9)) 0)
+    (row "bad-value" "a;x=@" 0)
+    (row "junk-value" "a;x=y@" 0)
+    (row "quoted-junk" "a; x = 'a'@" 0)
+    (row "ows-8" (cat (bytes-byte 8) "a") 0)
+    (row "ows-9" (cat (bytes-byte 9) "a") 0)
+    (row "ows-10" (cat (bytes-byte 10) "a") 0)
+    (row "ows-31" (cat (bytes-byte 31) "a") 0)
+    (row "ows-32" " a" 0)
+    (row "ows-33" "!a" 0)
+    (row "ows-everywhere" (cat " " (bytes-byte 9) "fOo ; DuR = 12.5 ; DeSc = x , z" (bytes-byte 9)) 0)
+    (row "ows-equals" (cat "a;x" (bytes-byte 9) "=" (bytes-byte 9) "y") 0)
+    (row "ows-before-comma" "a;x=y   ,b" 0)
+    (row "crlf" (cat "a" (bytes-byte 13) (bytes-byte 10) ",b") 0)
+    (row "metric-case" "FoO;DUR=1;DeSc=Bar" 0)
+    (row "many-metrics" "a,b,c,d,e,f,g,h,i,j" 0)
+    (row "extensions" "a;x=1;y=two;z=3.4" 0)
+    (row "desc-token" "a;desc=hello" 0)
+    (row "seen-dur" "a;dur=1,b" 0)
+    (row "seen-desc" "a,b;desc=x" 0)
+    (row "seen-both" "a;dur=1,b;desc=x" 0)
+    (row "first-trailing-ows" "a;x=y   ,b;dur=2" 0)
+    ))
+
+;; Quoted values, escapes, and the bytes a quoted string may hold.
+(def- quoted-rows () -> any !io
+  (progn
+    (row "quoted-empty" "a;x=\"\"" 0)
+    (row "quoted-spaces" "a;x=\"a b  c\"" 0)
+    (row "quoted-comma-semi" "a;x=\"a,b;c\"" 0)
+    (row "quoted-escapes" "a;x=\"a\\\"b\\\\c\"" 0)
+    (row "quoted-redundant" "a;x=\"\\a\\b\\;\"" 0)
+    (row "quoted-tab" (cat "a;x=\"a" (bytes-byte 9) "b\"") 0)
+    (row "quoted-high" (cat "a;x=\"a" (bytes-byte 128) (bytes-byte 255) "b\"") 0)
+    (row "quoted-del" (cat "a;x=\"a" (bytes-byte 127) "b\"") 0)
+    (row "quoted-31" (cat "a;x=\"a" (bytes-byte 31) "b\"") 0)
+    (row "quoted-lf" (cat "a;x=\"a" (bytes-byte 10) "b\"") 0)
+    (row "quoted-cr" (cat "a;x=\"a" (bytes-byte 13) "b\"") 0)
+    (row "quoted-unterminated" "a;x=\"a" 0)
+    (row "quoted-escape-eof" "a;x=\"\\" 0)
+    (row "quoted-escape-cr" (cat "a;x=\"\\" (bytes-byte 13) "\"") 0)
+    (row "quoted-escape-high" (cat "a;x=\"\\" (bytes-byte 128) "\"") 0)
+    (row "quoted-then-junk" "a;x=\"v\"y" 0)
+    (row "quoted-then-semi" "a;x=\"v\";y=z" 0)
+    (row "quoted-desc" "a;desc=\"\\a,;\\\"\\\\\"" 0)
+    (row "quoted-bounds" "a;x=\" ~\"" 0)
+    (row "quoted-dur" "a;dur=\"12.5\"" 2)
+    (row "quoted-dur-escape" "a;dur=\"12.0\\3\"" 2)
+    (row "quoted-dur-empty" "a;dur=\"\"" 2)
+    (row "quoted-dur-plus" (cat "a;dur=\"+" (bytes-byte 13) "\"") 2)
+    (row "quoted-dur-dot" "a;dur=\".\"" 2)
+    (row "quoted-dur-slash" "a;dur=\"/\"" 2)
+    (row "quoted-dur-esc-slash" "a;dur=\"\\/\"" 2)
+    ))
+
+;; Exact durations, invalid forms, overflow, and first occurrence.
+(def- duration-rows () -> any !io
+  (progn
+    (row "dur-zero" "a;dur=0" 2)
+    (row "dur-one" "a;dur=1" 2)
+    (row "dur-leading-zeros" "a;dur=00012.500" 2)
+    (row "dur-us" "a;dur=1.001" 2)
+    (row "dur-frac" "a;dur=12.030" 2)
+    (row "dur-extra-zero" "a;dur=1.0000" 2)
+    (row "dur-extra-zeros" "a;dur=1.123000" 2)
+    (row "dur-extra-digit" "a;dur=1.0001" 2)
+    (row "dur-extra-digit-soft" "a;dur=1.0001" 0)
+    (row "dur-4-frac" "a;dur=1.1234" 2)
+    (row "dur-leading-dot" "a;dur=.1" 2)
+    (row "dur-trailing-dot" "a;dur=1." 2)
+    (row "dur-plus" "a;dur=+1" 2)
+    (row "dur-minus" "a;dur=-1" 2)
+    (row "dur-junk" "a;dur=1junk" 2)
+    (row "dur-word" "a;dur=soon" 2)
+    (row "dur-two-dots" "a;dur=1.2.3" 2)
+    (row "dur-dash" "a;dur=1-2" 2)
+    (row "dur-underscore" "a;dur=1_000" 2)
+    (row "dur-max" "a;dur=999999999999999.999" 2)
+    (row "dur-max-int" "a;dur=999999999999999" 2)
+    (row "dur-max-extra-zero" "a;dur=999999999999999.9990" 2)
+    (row "dur-overflow" "a;dur=1000000000000000" 2)
+    (row "dur-overflow-junk" "a;dur=1000000000000000junk" 2)
+    (row "dur-overflow-soft" "a;dur=1000000000000000" 0)
+    (row "dur-many-digits" "a;dur=9999999999999999" 2)
+    (row "dur-first-bad" "a;dur=soon;dur=5" 0)
+    (row "dur-first-good" "a;dur=5;dur=soon" 0)
+    (row "dur-first-bad-strict" "a;dur=soon;dur=5" 2)
+    (row "desc-first" "a;desc=one;desc=two" 0)
+    (row "desc-first-quoted" "a;desc=\"one two\";desc=two" 0)
+    (row "dur-case" "a;DuR=3.25" 2)
+    (row "durx" "a;durx=3" 2)
+    (row "du" "a;du=3" 2)
+    (row "descx" "a;descx=y" 0)
+    (row "des" "a;des=y" 0)
+    (row "dur-later-fault" "a;dur=1junk;x=@" 2)
+    (row "dur-wire-fault" "a;dur=@" 2)
+    (row "dur-soft-wire" "a;dur=@" 0)
+    (row "dur-half-us" "a;dur=0.0005" 2)
+    (row "dur-999us" "a;dur=0.999" 2)
+    ))
+
+;; Length, metric, and parameter caps, duplicates, and policy ranges.
+(def- limit-rows () -> any !io
+  (progn
+    (row "params-16" "a;p0=1;p1=1;p2=1;p3=1;p4=1;p5=1;p6=1;p7=1;p8=1;p9=1;p10=1;p11=1;p12=1;p13=1;p14=1;p15=1" 0)
+    (row "params-17" "a;p0=1;p1=1;p2=1;p3=1;p4=1;p5=1;p6=1;p7=1;p8=1;p9=1;p10=1;p11=1;p12=1;p13=1;p14=1;p15=1;p16=1" 0)
+    (span "param-cap-0" "a;x=1" 0 5 0 100000 100 0 17 5 8)
+    (span "param-cap-1" "a;x=1;y=2" 0 9 0 100000 100 1 21 5 8)
+    (span "param-cap-exact" "a;x=1;y=2" 0 9 0 100000 100 2 21 5 8)
+    (span "param-cap-none" "a" 0 1 0 100000 100 0 13 5 8)
+    (row "dup-off" "a;x=1;X=2" 0)
+    (row "dup-on" "a;x=1;X=2" 4)
+    (row "dup-desc" "a;DesC=x;desc=y" 4)
+    (row "dup-dur" "a;dur=0;DuR=1" 4)
+    (row "dup-nonadjacent" "a;x=1;y=2;z=3;X=4" 4)
+    (row "dup-similar" "a;x=1;xy=2;yx=3" 4)
+    (row "dup-quoted" "a;xyz=\";,\\\"\";p=0;XyZ=1" 4)
+    (row "dup-other-metric" "a;x=1,b;x=2" 4)
+    (span "metrics-0-empty" "" 0 0 0 100000 0 16 12 5 8)
+    (span "metrics-0" "a" 0 1 0 100000 0 16 13 5 8)
+    (span "metrics-1-two" "a,b" 0 3 0 100000 1 16 15 5 8)
+    (span "metrics-exact" "a,b" 0 3 0 100000 2 16 15 5 8)
+    (span "metrics-cap-fault" "a, @" 0 4 0 100000 1 16 16 5 8)
+    (span "length-exact" "a;dur=1" 0 7 0 7 100 16 19 5 8)
+    (span "length-short" "a;dur=1" 0 7 0 6 100 16 19 5 8)
+    (span "length-zero" "a" 0 1 0 0 100 16 13 5 8)
+    (span "length-empty" "" 0 0 0 0 100 16 12 5 8)
+    (span "length-before-grammar" "@" 0 1 0 0 100 16 13 5 8)
+    (row "flags-minus-1" "a;dur=1" -1)
+    (row "flags-0" "a;dur=1" 0)
+    (row "flags-7" "a;dur=1" 7)
+    (row "flags-8" "a;dur=1" 8)
+    (span "max-params-neg" "a" 0 1 0 100000 100 -1 13 5 8)
+    (span "max-params-0" "a" 0 1 0 100000 100 0 13 5 8)
+    (span "max-params-16" "a" 0 1 0 100000 100 16 13 5 8)
+    (span "max-params-17" "a" 0 1 0 100000 100 17 13 5 8)
+    (span "bad-ml" "a" 0 1 0 -1 100 16 13 5 8)
+    (span "bad-mm" "a" 0 1 0 100000 -1 16 13 5 8)
+    (span "bounds-start-neg" "a;dur=1" -1 7 0 100000 100 16 19 5 8)
+    (span "bounds-end-past" "a;dur=1" 0 8 0 100000 100 16 19 5 8)
+    (span "bounds-reversed" "a;dur=1" 4 3 0 100000 100 16 19 5 8)
+    (span "bounds-empty" "a;dur=1" 3 3 0 100000 100 16 19 5 8)
+    (span "bounds-at-end" "a;dur=1" 7 7 0 100000 100 16 19 5 8)
+    (span "bounds-both-past" "a" 3 3 0 100000 100 16 13 5 8)
+    (span "bounds-large" "a" 0 1000000 0 100000 100 16 13 5 8)
+    (span "meta-slots-6" "a;dur=1" 0 7 0 100000 100 16 19 5 6)
+    (span "meta-slots-7" "a;dur=1" 0 7 0 100000 100 16 19 5 7)
+    ))
+
+;; Canonical emission, standalone parameters, and destination windows.
+(def- emit-rows () -> any !io
+  (progn
+    (row "emit-spacing" "  FoO ; DUR = 12.5 ; DeSc = x  " 0)
+    (row "emit-escapes" "a;x=\"\\a\\\"\\\\\\;\"" 0)
+    (row "emit-token-kept" "a;X=AbC-._~" 0)
+    (row "emit-list" "a;dur=1,b;dur=2" 0)
+    (row "emit-trailing-junk" "a;x=y z" 0)
+    (row "param-simple" ";dur=1" 0)
+    (row "param-spaced" "  ; DUR = \"1.5\"  " 0)
+    (row "param-escapes" ";x=\"\\a\\\"\\\\\"" 0)
+    (row "param-bare" ";x" 0)
+    (row "param-semi" ";" 0)
+    (row "param-no-semi" "x=1" 0)
+    (row "param-extra" ";x=y;z=1" 0)
+    (row "param-junk" ";x=y z" 0)
+    (row "param-dur-bad" ";dur=soon" 2)
+    (row "param-dur-soft" ";dur=soon" 0)
+    (row "param-empty-quoted" ";x=\"\"" 0)
+    (row "param-ows" (cat (bytes-byte 9) ";" (bytes-byte 9) "x" (bytes-byte 9) "=" (bytes-byte 9) "y" (bytes-byte 9)) 0)
+    (emit-row "window-wp-neg" "a;dur=1" 0 -1 12 12)
+    (emit-row "window-wp-zero" "a;dur=1" 0 0 7 7)
+    (emit-row "room-one-short" "a;dur=1" 0 0 6 12)
+    (emit-row "room-exact-offset" "a;dur=1" 0 5 12 12)
+    (emit-row "room-short-offset" "a;dur=1" 0 5 11 12)
+    (emit-row "room-roomy" "a;dur=1" 0 5 13 16)
+    (emit-row "window-wp-at" "a;dur=1" 0 5 5 12)
+    (emit-row "window-wp-past" "a;dur=1" 0 5 4 12)
+    (emit-row "window-dlen-neg" "a;dur=1" 0 0 -1 12)
+    (emit-row "window-dlen-past-cap" "a;dur=1" 0 5 20 12)
+    (emit-row "param-window-exact" ";DUR=1" 0 0 6 6)
+    (emit-row "param-window-short" ";DUR=1" 0 0 5 12)
+    (emit-row "param-window-at" ";DUR=1" 0 4 4 12)
+    (emit-row "emit-cap-zero" "a;dur=1" 0 0 0 0)
+    (emit-row "emit-bad-source" "a;x=@" 0 0 12 12)
+    (emit-row "emit-dur-strict" "a;dur=1.0001" 2 0 20 20)
+    ))
+
+;; Short workspaces, guarded slot readers, and diagnostic labels.
+(def- reader-rows () -> any !io
+  (progn
+    (short-row "short-0" 0)
+    (short-row "short-5" 5)
+    (short-row "short-6" 6)
+    (short-row "short-7" 7)
+    (short-row "short-12" 12)
+    (short-row "short-13" 13)
+    (short-row "short-15" 15)
+    (ref-row "ref-neg-index" 15 -1 41)
+    (ref-row "ref-0" 15 0 41)
+    (ref-row "ref-5" 15 5 41)
+    (ref-row "ref-6" 15 6 41)
+    (ref-row "ref-7" 15 7 41)
+    (ref-row "ref-12" 15 12 41)
+    (ref-row "ref-13" 15 13 41)
+    (ref-row "ref-short-5" 5 0 41)
+    (ref-row "ref-short-6" 6 0 41)
+    (ref-row "ref-short-12" 12 0 41)
+    (ref-row "ref-max-fixnum" 15 0 1152921504606846975)
+    (ref-raw "ref-boxed" (i64-vec-set (i64-vec-make 15 73) 0 1152921504606846976) 0)
+    (ref-row "ref-min-fixnum" 15 0 -1152921504606846976)
+    (ref-raw "ref-below-min" (i64-vec-set (i64-vec-make 15 73) 0 -1152921504606846977) 0)
+    (ref-row "ref-negative" 15 0 -11)
+    (err-row "err-m12" -12)
+    (err-row "err-m11" -11)
+    (err-row "err-m10" -10)
+    (err-row "err-m9" -9)
+    (err-row "err-m8" -8)
+    (err-row "err-m7" -7)
+    (err-row "err-m6" -6)
+    (err-row "err-m5" -5)
+    (err-row "err-m4" -4)
+    (err-row "err-m3" -3)
+    (err-row "err-m2" -2)
+    (err-row "err-m1" -1)
+    (err-row "err-0" 0)
+    (err-row "err-1" 1)
+    (err-row "err-2" 2)
+    ))
+
+;; Direct param iterator and emit entry points that first-params never reaches.
+(def- direct-rows () -> any !io
+  (progn
+    (direct-row "direct-flag-minus-1" -1)
+    (direct-row "direct-flag-8" 8)
+    (direct-row "direct-flag-0" 0)
+    (direct-row "direct-flag-7" 7)
+    (direct-span-row "direct-span-past" 8 8)
+    (direct-emit-row "direct-emit-flag-0" 0 6 6)
+    (direct-emit-row "direct-emit-flag-minus-1" -1 6 6)
+    (direct-emit-row "direct-emit-flag-8" 8 6 6)
+    (direct-emit-row "direct-emit-dlen-past" 0 20 6)
+    ))
+
+;; End the transcript after the last result.
+(def xa-cli-main () -> i64 !io
+  (progn (constants) (grammar-rows) (quoted-rows) (duration-rows) (limit-rows) (emit-rows) (reader-rows) (direct-rows) (print "complete") 0))
