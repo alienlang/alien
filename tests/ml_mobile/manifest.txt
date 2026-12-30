@@ -63,6 +63,7 @@
 # source-checks: ext/ml_mobile/runtime/ampk_pool_wasm_s.als fmt,size
 # source-checks: ext/ml_mobile/runtime/ampk_wasm_s.als fmt,size
 # source-checks: ext/ml_mobile/wasm/ampk_wasm_fp_s.als fmt,size
+# source-checks: ext/ml_mobile/wasm/ampk_wasm_relaxed_s.als fmt,size
 # source-checks: ext/ml_mobile/text/ampk_half_a64_s.als fmt,size
 # source-checks: ext/ml_mobile/text/ampk_half_s.als fmt,size
 # source-checks: ext/ml_mobile/text/ampk_half_scalar_s.als fmt,size

@@ -70,7 +70,7 @@
     (if (null objs)
       total
       (let* ((o (car objs)) (r (tc/wasm-opcode-counts (read-file o)))
-             (relaxed (equal (sh/basename o) "wr-ampk_tier_wasm_relaxed.c.o")))
+             (relaxed (equal (sh/basename o) "ampk_wasm_relaxed_s.o")))
         (cond
           ((null r) (print-err (cat "[FAIL] wasm object decode: " o)) -1)
           ((not (fx= (at r 2) (if relaxed (at r 4) 0)))
@@ -156,7 +156,8 @@
                                     (cons "ext/ml_mobile/ampk_cpu.c" ""))))
                (mem (tc/wasm-mem-objs mem-src region-src dir))
                (typed (cp/probes (list "quant" "dots") dir))
-               (fp (tc/wasm-fp-obj dir))
+               (fp (tc/wasm-kernel-obj dir nil))
+               (rel (tc/wasm-kernel-obj dir t))
                (s-ob (wasm-objs-tag s-us dir "ts")) (r-ob (wasm-objs-tag r-us dir "tr"))
                (c1 (wasm-compile-var cl base (list "-msimd128") nil s-us s-ob))
                (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl base (list "-msimd128") t r-us r-ob) c1))
@@ -182,7 +183,7 @@
                (l1 (if (fx= (at ca 0) 0)
                      (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s fp) typed-o mem sc-w32 s-ob))) "") ca))
                (l2 (if (fx= (at l1 0) 0)
-                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-r fp) typed-o mem sc-w32 r-ob))) "") l1))
+                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-r fp rel) typed-o mem sc-w32 r-ob))) "") l1))
                (mut-src (cat dir "/dispatch-cpu-mutant.als")) (mut-obj (cat dir "/dispatch-cpu-mutant.o"))
                (mut-text (tc/mutate-source (read-file "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als")
                                            "(return (- count 1))"
@@ -195,7 +196,7 @@
                                         "--out-obj" mut-obj) "") l2))
                (dw-m (cat dir "/dispatch-rel-mutant.wasm"))
                (l3 (if (fx= (at cm 0) 0)
-                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-m fp) typed-o mem
+                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-m fp rel) typed-o mem
                                                                 (replace-cpu sc-w32 mut-obj) r-ob))) "") cm)))
           (fx+ (if (null nd) 0 (run-wasm-disp-eng nd driver aw l1 dw-s l2 dw-r l3 dw-m))
                (if (null bn) 0 (run-wasm-disp-eng bn driver aw l1 dw-s l2 dw-r l3 dw-m)))))))
@@ -227,10 +228,11 @@
           (if (not (fx= (at c3 0) 0))
             (progn (print-err (cat "[FAIL] wasm32 compile: " (at c3 2))) 1)
             (progn (print "[PASS] wasm32 freestanding compile of every unit (scalar, SIMD128, Relaxed-SIMD)")
-                   (let ((simd (cons (tc/wasm-fp-obj dir) leaves)))
+                   (let ((simd (cons (tc/wasm-kernel-obj dir nil) leaves))
+                         (rel (tc/wasm-kernel-obj dir t)))
                      (wasm-link-run cl dir (append leaves objs)
                                     (append simd sobjs)
-                                    (append simd robjs)
+                                    (cons rel (append simd robjs))
                                     region-src mem-src dispatch-src driver))))))))
 
   ;; Link the pool leaf src with its test and return the number of the check that fails, 0, or nil after printing an error.

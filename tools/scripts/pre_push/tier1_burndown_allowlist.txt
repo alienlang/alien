@@ -81,8 +81,6 @@ ext/ml_mobile/include/ampk_kernels.h
 ext/ml_mobile/include/ampk_neon_f16.h
 ext/ml_mobile/include/ampk_neon_impl.h
 ext/ml_mobile/include/ampk_numerics.h
-ext/ml_mobile/include/ampk_wasm_f16.h
-ext/ml_mobile/include/ampk_wasm_impl.h
 
 # Touch layout, reconciler and widget leaves
 ext/touch/core/am_layout_v2.c

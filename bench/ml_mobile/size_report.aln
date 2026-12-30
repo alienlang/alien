@@ -51,7 +51,7 @@
 (struct WasmPlan (dir str) (e10-ids (list str)) (e10-outs (list str))
                  (view-id str) (view-out str)
                  (layout-id str) (layout-out str) (proto-id str) (proto-out str)
-                 (fp-id str) (fp-out str) (wt-ids (list str)) (wt-outs (list str))
+                 (fp-id str) (fp-out str) (rel-id str) (rel-out str) (wt-ids (list str)) (wt-outs (list str))
                  (comps (list CompPlan)) (profs (list ProfPlan)))
 
 ;; A planned Apple target (macos or ios).
@@ -778,10 +778,12 @@
                  (list "--optimize-size"))
                 (t nil))))
 
-;; Full attention is built for speed within a fixed frame size, and every other leaf for size.
+;; Keep full attention within its stack budget and compile the hot Wasm kernels for speed.
 (def- e10-opt-flags ((src str)) -> (list str)
-  (if (s/ends-with src "/ampk_ops_full_attn_s.als")
-    (list "-O2" "--allow-bounded-recursion" "--max-stack-bytes" "768") (list "-Os")))
+  (cond ((s/ends-with src "/ampk_ops_full_attn_s.als")
+         (list "-O2" "--allow-bounded-recursion" "--max-stack-bytes" "768"))
+        ((s/starts-with src "ext/ml_mobile/wasm/") (list "-O2"))
+        (t (list "-Os"))))
 
 ;; The script that joins the files of a unit for its target, or an empty string for a unit of one file.
 (def- joiner ((src str)) -> str
@@ -1034,12 +1036,16 @@
          (layout-out (cat (mk-job-dir wdir "w32_layout") "/layout.o"))
          (proto-out (cat (mk-job-dir wdir "w32_proto") "/ampk_wasm_s.o"))
          (fp-out (cat (mk-job-dir wdir "w32_fp") "/ampk_wasm_fp_s.o"))
+         (rel-out (cat (mk-job-dir wdir "w32_rel") "/ampk_wasm_relaxed_s.o"))
          (view-job (make-job "w32_view" (wasm-view-cmd (validator-src wdir) (validator-defs t) view-out)))
          (layout-job (make-job "w32_layout"
                                (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
                                      "--verify-ir" "--file" "ext/ml_mobile/ampk_open_wasm_s.als" "--out-obj" layout-out)))
          (proto-job (make-job "w32_proto" (mwb/protocol-command (mwb/protocol-source) proto-out)))
          (fp-job (make-job "w32_fp" (e10-leaf-cmd "ext/ml_mobile/wasm/ampk_wasm_fp_s.als" "" "wasm32-none" fp-out)))
+         (rel-job (make-job "w32_rel" (list "build/alien" "--alien-s" "--allow-fp-simd" "--wasm-relaxed-simd"
+                                            "--hidden" "-O2" "--verify-ir" "--target" "wasm32-none"
+                                            "--file" "ext/ml_mobile/wasm/ampk_wasm_relaxed_s.als" "--out-obj" rel-out)))
          (wt (plan-wt-jobs wdir "w32" "wasm32-none" "" (tok-src wdir) (wt-names) nil nil nil))
          (all-comps (append (wasm-components) (list (cons "speech-ops-whisper" nil) (cons "vision-ops" nil))))
          (cp-pair (plan-wasm-comp-jobs cl wdir all-comps 0 nil nil))
@@ -1056,9 +1062,9 @@
          (pp-pair (plan-wasm-prof-jobs cl wdir all-specs nil nil))
          (plan (make-wasmplan wdir (at e10 1) (at e10 2)
                               "w32_view" view-out "w32_layout" layout-out
-                              "w32_proto" proto-out "w32_fp" fp-out
+                              "w32_proto" proto-out "w32_fp" fp-out "w32_rel" rel-out
                               (at wt 1) (at wt 2) (cdr cp-pair) (cdr pp-pair)))
-         (jobs (append (at e10 0) (list view-job layout-job proto-job fp-job)
+         (jobs (append (at e10 0) (list view-job layout-job proto-job fp-job rel-job)
                        (at wt 0) (car cp-pair) (car pp-pair))))
     (cons jobs plan)))
 
@@ -1074,12 +1080,13 @@
                        (fx= (at (res-lookup cm (wasmplan-layout-id plan)) 1) 0)
                        (fx= (at (res-lookup cm (wasmplan-proto-id plan)) 1) 0)
                        (fx= (at (res-lookup cm (wasmplan-fp-id plan)) 1) 0)
+                       (fx= (at (res-lookup cm (wasmplan-rel-id plan)) 1) 0)
                        wt-ok e10-ok))
          (wleaves (wasm-plan-leaves plan))
-         (fp (wasmplan-fp-out plan)) (wt (wasmplan-wt-outs plan)) (e10 (wasmplan-e10-outs plan)))
+         (fp (wasmplan-fp-out plan)) (rel (wasmplan-rel-out plan)) (wt (wasmplan-wt-outs plan)) (e10 (wasmplan-e10-outs plan)))
     (if (not base-ok) nil
       (append (plan-wasm-comp-links wld cm wleaves fp wt e10 (wasmplan-comps plan) nil)
-              (plan-wasm-prof-links wld cm wleaves fp wt e10 (wasmplan-profs plan) nil)))))
+              (plan-wasm-prof-links wld cm wleaves fp rel wt e10 (wasmplan-profs plan) nil)))))
 
 ;; Build wasm32 component link jobs for components whose compiles all succeeded.
 (def- plan-wasm-comp-links ((wld str) (cm SrMap) (wleaves (list str)) (fp str) (wt (list str))
@@ -1097,7 +1104,7 @@
       (plan-wasm-comp-links wld cm wleaves fp wt e10 (cdr cps) nacc))))
 
 ;; Build wasm32 shipping profile link jobs for profiles whose compiles all succeeded.
-(def- plan-wasm-prof-links ((wld str) (cm SrMap) (wleaves (list str)) (fp str) (wt (list str))
+(def- plan-wasm-prof-links ((wld str) (cm SrMap) (wleaves (list str)) (fp str) (rel str) (wt (list str))
                             (e10 (list str)) (pps (list ProfPlan)) (acc (list SrJob))) -> (list SrJob)
   (if (null pps) (reverse acc)
     (let* ((pp (car pps))
@@ -1105,13 +1112,14 @@
            (nacc (if ok
                    (let* ((nm (profplan-name pp))
                           (speech (or (s/contains nm "speech") (s/contains nm "full")))
-                          (leaves (append (cons fp wleaves) (if speech wt (runtime-int wt))))
+                          (fpk (if (s/ends-with nm "_relaxed") (list fp rel) (list fp)))
+                          (leaves (append (append fpk wleaves) (if speech wt (runtime-int wt))))
                           (all-o (append (reverse leaves) (unit-outs (profplan-units pp) nil)
                                          (e10-prof-objs e10 (profplan-prof pp)))))
                      (cons (make-job (profplan-link-id pp)
                                      (wasm-mod-cmd wld all-o (profplan-exps pp) (profplan-out pp))) acc))
                    acc)))
-      (plan-wasm-prof-links wld cm wleaves fp wt e10 (cdr pps) nacc))))
+      (plan-wasm-prof-links wld cm wleaves fp rel wt e10 (cdr pps) nacc))))
 
 ;; Emit wasm32 component results in exact original order; returns failure count.
 (def- emit-wasm-comps ((cm SrMap) (lm SrMap) (tsecs i64) (cps (list CompPlan))) -> i64 (!io !fs-ro)
@@ -1189,11 +1197,13 @@
          (layout (res-lookup cm (wasmplan-layout-id plan)))
          (proto (res-lookup cm (wasmplan-proto-id plan)))
          (fp (res-lookup cm (wasmplan-fp-id plan)))
+         (rel (res-lookup cm (wasmplan-rel-id plan)))
          (_wt (check-wt-results cm "wasm32-none" tsecs (wt-names) (wasmplan-wt-ids plan) (wasmplan-wt-outs plan) nil))
          (fc (cond ((not (fx= (at view 1) 0)) (error (cat "Wasm32 validators: " (job-fail-reason view tsecs))))
                    ((not (fx= (at layout 1) 0)) (error (cat "Wasm32 slab layout: " (job-fail-reason layout tsecs))))
                    ((not (fx= (at proto 1) 0)) (error (cat "AMPK Wasm32 protocol build: " (job-fail-reason proto tsecs))))
                    ((not (fx= (at fp 1) 0)) (error (cat "Wasm32 binary32 kernels: " (job-fail-reason fp tsecs))))
+                   ((not (fx= (at rel 1) 0)) (error (cat "Wasm32 relaxed kernels: " (job-fail-reason rel tsecs))))
                    (e10-ok (emit-wasm-comps cm lm tsecs (wasmplan-comps plan)))
                    (t (print-err (cat "[FAIL] size_report wasm32 E10 leaves: " (vec-fail-reason e10-fail tsecs))) 1)))
          (szs (if (fx> fc 0) (list -1) (collect-wasm-prof-sizes cm lm tsecs (wasmplan-profs plan) nil)))

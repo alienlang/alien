@@ -5,17 +5,24 @@
 #include "ampk_kernels.h"
 
 #if defined(__wasm_simd128__) && defined(__wasm_relaxed_simd__)
-#define AMPK_WASM_TIER wasm_relaxed
-#define AMPK_WASM_RELAXED 1
-#include "ampk_wasm_impl.h"
+ampk_dot_qa8_fn ampk_dot_q4_0_a8_32_wasm_relaxed, ampk_dot_q4_k_a8_256_wasm_relaxed, ampk_dot_q6_k_a8_256_wasm_relaxed;
+ampk_dot_qa8_l1_fn ampk_dot_q4_0_l1_a8_32_wasm_relaxed;
+ampk_dot_qa8_l1_mt_fn ampk_dot_q4_0_l1_mt_a8_32_wasm_relaxed, ampk_dot_q4_0_l2_a8_32_wasm_relaxed;
+ampk_dot_qa8_l3_fn ampk_dot_q4_k_l3_a8_256_wasm_relaxed, ampk_dot_q6_k_l3_a8_256_wasm_relaxed;
+ampk_dot_qk_mt_fn ampk_dot_q4_k_mt_a8_256_wasm_relaxed, ampk_dot_q6_k_mt_a8_256_wasm_relaxed;
+ampk_dot_qk_4r_fn ampk_dot_q4_k_4r_a8_256_wasm_relaxed, ampk_dot_q6_k_4r_a8_256_wasm_relaxed;
 
 const ampk_tier ampk_tier_wasm_relaxed = AMPK_TIER_INIT(
     "wasm_relaxed", wasm, wasm, ampk_dot_q8_0_4r_a8_32_wasm, wasm_relaxed,
     ampk_dot_q8_0_l2_a8_32_wasm, ampk_dot_q8_0_l2_rg_a8_32_wasm, ampk_dot_q4_0_l2_a8_32_wasm_relaxed,
     wasm_relaxed, ampk_dot_q4_k_4r_a8_256_wasm_relaxed, ampk_dot_q6_k_4r_a8_256_wasm_relaxed);
 #elif defined(__wasm_simd128__)
-#define AMPK_WASM_TIER wasm
-#include "ampk_wasm_impl.h"
+ampk_dot_qa8_fn ampk_dot_q4_0_a8_32_wasm, ampk_dot_q4_k_a8_256_wasm, ampk_dot_q6_k_a8_256_wasm;
+ampk_dot_qa8_l1_fn ampk_dot_q4_0_l1_a8_32_wasm;
+ampk_dot_qa8_l1_mt_fn ampk_dot_q4_0_l1_mt_a8_32_wasm, ampk_dot_q4_0_l2_a8_32_wasm;
+ampk_dot_qa8_l3_fn ampk_dot_q4_k_l3_a8_256_wasm, ampk_dot_q6_k_l3_a8_256_wasm;
+ampk_dot_qk_mt_fn ampk_dot_q4_k_mt_a8_256_wasm, ampk_dot_q6_k_mt_a8_256_wasm;
+ampk_dot_qk_4r_fn ampk_dot_q4_k_4r_a8_256_wasm, ampk_dot_q6_k_4r_a8_256_wasm;
 
 const ampk_tier ampk_tier_wasm = AMPK_TIER_INIT(
     "wasm_simd128", wasm, wasm, ampk_dot_q8_0_4r_a8_32_wasm, wasm,

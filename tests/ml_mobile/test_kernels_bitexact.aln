@@ -159,7 +159,7 @@
        (let* ((wo (cat dir "/la_wasm_fp.o"))
               (wm (cat dir "/la_wasm_fp.wasm"))
               (js (cat dir "/la_wasm_adv.js"))
-              (c1 (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
+              (c1 (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-O2" "--verify-ir"
                                      "--target" "wasm32-none" "--file" "ext/ml_mobile/wasm/ampk_wasm_fp_s.als" "--out-obj" wo) ""))
               (c2 (if (fx= (at c1 0) 0)
                     (sh/exec-cmd (list ld "--no-entry" "--import-memory" "--global-base=65536" "-z" "stack-size=65536"

@@ -408,7 +408,8 @@
                    (t (append (list "build/alien" "--alien-s"
                                     (if (equal src "ext/ml_mobile/runtime/ampk_fenv_call_s.als") "--allow-extern-c"
                                       "--allow-fp-simd")
-                                    "--target" tgt "--hidden" "-Os"
+                                    "--target" tgt "--hidden"
+                                    (if (equal src "ext/ml_mobile/wasm/ampk_wasm_fp_s.als") "-O2" "-Os")
                                  "--verify-ir" "--file" src "--out-obj" out)
                            (if (equal qdef "") nil (list "--quoted-def" qdef))))))
            (rc (run (cat "Build ml_mobile " (nth 0 s))

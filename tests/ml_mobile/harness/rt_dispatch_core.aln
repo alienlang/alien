@@ -331,7 +331,7 @@
                 (want (x-dot1 ref op (ffi-ptr-add l0 (fx* (fx+ (fx* rg 4) k) rs)) (ffi-ptr-add qa (fx* tk 828)) 3)))
            (chk-qk-4r-l0 ref op l0 rs qa out4 rg tk (fx+ k 1) (if (fx= got want) bad (fx+ bad 1)))))))
 
-  ;; Sweep nrg={9,16} x m={1,4,5,8} for dot_q4_k_4r and dot_q6_k_4r.
+  ;; Sweep nrg={9,16} x m={1,5,7,8} for dot_q4_k_4r and dot_q6_k_4r; m=7 leaves three tokens after the first tile.
   (def- chk-qk-4r-sweep ((tr int) (ref int) (h4 int) (q4 int) (h6 int) (q6 int) (qa int) (ap8 int) (out4 int)
                          (has4 bool) (has6 bool) (rgs (vec i64)) (ms (vec i64)) (ri i64) (mi i64) (bad i64)) -> i64 !ffi
     (cond
@@ -381,7 +381,7 @@
                    (if (and (not has4) (not has6))
                      b3
                      (let* ((b4 (chk-qk-4r-sweep tr ref h4 q4 h6 q6 qa ap8 out4
-                                                 has4 has6 (vec 9 16) (vec 1 4 5 8) 0 0 b3))
+                                                 has4 has6 (vec 9 16) (vec 1 5 7 8) 0 0 b3))
                             (b5 (if (not has4) b4
                                   (progn
                                     (x-dot-qk-4r tr 0 l0-4 144 432 (ffi-ptr-add l0-4 16) 144 432 2 ap8 8 3 out4)

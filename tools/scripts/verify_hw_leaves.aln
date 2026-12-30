@@ -174,7 +174,8 @@
             "ext/ml_mobile/ampk_tier_scalar_s.als"
             "ext/ml_mobile/neon/ampk_neon_fp_s.als" "ext/ml_mobile/neon/ampk_neon_dot_s.als"
             "ext/ml_mobile/neon/ampk_neon_rows8_s.als" "ext/ml_mobile/neon/ampk_neon_sdot_s.als" "ext/ml_mobile/ampk_tier_i8mm.c"
-            "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/wasm/ampk_wasm_fp_s.als")
+            "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/wasm/ampk_wasm_fp_s.als"
+            "ext/ml_mobile/wasm/ampk_wasm_relaxed_s.als")
       "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als" "ampk_find_tier_s"
       (list "bench/verify/ml_mobile/MlMobileQuantProofs.lean"
             "bench/verify/ml_mobile/MlMobileLayoutProofs.lean"
