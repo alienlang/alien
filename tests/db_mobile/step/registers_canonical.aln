@@ -271,6 +271,34 @@
            (f64< neg-sub 0.0)
            (not (sl/dbm-neg-zero-p neg-sub)))))
 
+  ;; A bottom version has both fields at exactly zero, a table carries exactly one
+  ;; limit per column, and version equality doesn't accept a merely newer register.
+  (def- shape-and-version-edges-p () -> bool
+    (let* ((tbl (mk-tbl4 (val/SyncCell) 'cell)) (ver (rg/make-regver 13107200 1))
+           (lims (vec (val/col-limit-int-range -1000 1000) (val/col-limit-none)
+                      (val/col-limit-none) (val/col-limit-none) (val/col-limit-none)))
+           (wide (val/make-mobiletable (val/mobiletable-schema tbl)
+                   (val/mobiletable-col-ids tbl) lims (val/SyncCell) nil 0))
+           (cells (deleted-cells 10 ver (map)))
+           (row (rg/make-rowgranrow 10 ver (rg/RowRegDeleted)))
+           (vals (vec (dbt/DbText "a") (dbt/DbInt 10) (dbt/DbText "b") (dbt/DbText "c")))
+           (nonkey (rg/extract-nonkey-vals vals 1 0 4 0 (vec-make 3 (dbt/DbNull))))
+           (live (rg/make-livereg ver (rg/LiveAlive)))
+           (older (rg/make-livereg (rg/make-regver 6553600 1) (rg/LiveAlive))))
+      (and (rg/regver-bottom-p (rg/regver-bottom))
+           (not (rg/regver-bottom-p (rg/make-regver -1 0)))
+           (not (rg/regver-bottom-p (rg/make-regver 0 -1)))
+           ;; An extra limit looks harmless beside a deleted row, which is exactly why
+           ;; both validators have to refuse the table shape before they look at it.
+           (err= (rg/cell-row-validate-pk tbl 0 cells) 0)
+           (err= (rg/cell-row-validate-pk wide 0 cells) 5)
+           (err= (rg/row-gran-validate-pk tbl 0 row) 0)
+           (err= (rg/row-gran-validate-pk wide 0 row) 5)
+           (fx= (rg/vec-vals-est-bytes (vec (dbt/DbBytes "abc") (dbt/DbText "de")) 0 2 0) 15)
+           (equal nonkey (vec (dbt/DbText "a") (dbt/DbText "b") (dbt/DbText "c")))
+           (rg/livereg-eq-p live live) (not (rg/livereg-eq-p live older))
+           (not (rg/livereg-eq-p older live)))))
+
   ;; Group 17: mutation gaps. Each check pairs a control with a damaged edge; exact text or code.
   (def g-mutation-gaps () -> bool
     (let* ((tbl (mk-tbl4 (val/SyncCell) 'cell))
@@ -300,4 +328,4 @@
            (err= (rg/cell-row-validate tbl row-last) 0)
            (err= (rg/cell-row-validate tbl row-ceil) 5)
            (clock-and-ver-gaps-p)
-           (cell-schema-scalar-gaps-p)))))
+           (cell-schema-scalar-gaps-p) (shape-and-version-edges-p)))))

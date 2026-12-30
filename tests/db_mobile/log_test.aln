@@ -122,6 +122,50 @@
          (seeded-offsets-p raw (salt-b) (crc32c-str 0 (salt-b) 0 8) -1 10)
          (seeded-cuts-p raw salt seed (len raw)))))
 
+;; The side of each comparison the other groups don't reach: smaller magic and version
+;; words, manifest identity below the header, rescue bounds and a zero frame budget.
+(def- g-directional-edges () -> bool
+  (let* ((hdr (header 1 (salt-a) 10)) (raw (log-a 10 (list "a"))) (empty (log-a 10 nil))
+         (one (frame (salt-a) 1 1 "abcd"))
+         (msg (lambda ((seq i64) (first i64)) -> str
+                (match (lg/adml-scan raw seq (salt-a) first 0 10 -1 nil 10)
+                  ((res/Err e) (lg/log-err-msg e)) (_ "")))))
+    (and (res/ok-p (lg/adml-header-decode hdr))
+         ;; A magic word below the real one is still bad magic, and version zero is
+         ;; unsupported. Neither reaches the checksum error behind it.
+         (equal (lg/adml-header-decode (poke hdr 0 64)) (res/Err "bad magic"))
+         (equal (lg/adml-header-decode (poke hdr 4 0)) (res/Err "unsupported version"))
+         ;; A frame whose payload the given bytes cut short yields no payload at all.
+         (match (lg/adml-next one 0 (salt-a) 1)
+           ((lg/NextFrame f)
+            (and (equal (lg/adml-frame-payload one f) "abcd")
+                 (equal (lg/adml-frame-payload (sub one 0 22) f) "")))
+           (_ nil))
+         ;; Seed zero at offset zero of an empty log is a clean end, not an invalid frame.
+         (fx= (lg/adml-frame-end-at "" 0 0 1) -2)
+         ;; Only a required LSN of exactly -1 rescues a recorded end. Below it, the
+         ;; recorded end still has to be present, and a rescue needs no first frame.
+         (equal (scan-x raw 0 -1 12 t 10) (ok-clean 61))
+         (equal (scan-x raw 0 -2 12 t 10) "log-truncated")
+         (equal (scan-x empty 0 -1 -1 nil 10) (ok-clean 36))
+         ;; A chunk scan with no frame budget finishes an empty log and names the budget
+         ;; when a frame is present, rather than refusing the header.
+         (ok-with (lg/adml-scan-chunk empty 0 1 (salt-a) 10 0 0 0 -1 nil 0 t)
+           (lambda (pr) (fx= (cdr pr) -1)))
+         (chunk-err= (lg/adml-scan-chunk raw 0 1 (salt-a) 10 0 0 0 -1 nil 0 t)
+           "adml: more frames than the admitted budget")
+         ;; An expected LSN below zero doesn't turn a resume into a fresh header scan.
+         (chunk-err= (lg/adml-scan-chunk raw 0 1 (salt-a) 10 -1 0 10 -1 nil 10 t)
+           "adml: header mismatch")
+         ;; Chunk and whole-log scans refuse a manifest identity below the header too.
+         (chunk-err= (lg/adml-scan-chunk raw 0 0 (salt-a) 10 0 0 10 -1 nil 10 t)
+           "adml: header mismatch")
+         (chunk-err= (lg/adml-scan-chunk raw 0 1 (salt-a) 9 0 0 10 -1 nil 10 t)
+           "adml: header mismatch")
+         (equal (msg 0 10) "adml: sequence number mismatch")
+         (equal (msg 1 9) "adml: first LSN differs from the manifest")
+         (equal (msg 1 10) ""))))
+
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
   (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
@@ -133,4 +177,4 @@
                     g-gap-precut g-gap-seed g-gap-lsn g-gap-frame20 g-gap-skip20 g-gap-chunk-end
                     g-gap-recorded g-gap-chunk36 g-gap-top-tail g-overlap-resume g-chunk-end-floor g-precut-top-end g-ends-at-stop
                     g-mutation-gaps-log g-wire-error-priority g-scan-error-priority g-resume-identity
-                    g-frame-field-priority g-torn-frame-budget g-seeded-validity) 1))
+                    g-frame-field-priority g-torn-frame-budget g-seeded-validity g-directional-edges) 1))

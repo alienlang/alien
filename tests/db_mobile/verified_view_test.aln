@@ -436,8 +436,60 @@
          (equal (vv/vblkresult-val (vv/vv-i61-at w vc 8)) (res/Ok 0))
          (equal (vv/vblkresult-val (vv/vv-to-str w vc 16 0)) (res/Ok "")))))
 
+;; Group 14: opens name the first thing that's wrong even when a later check would
+;; refuse the same bytes, and searches keep signed keys and duplicate lower bounds apart.
+(def- g-directional-edges () -> bool
+  (let* ((vc (vv/vv-cache-new 1)) (raw1 (rows-seg 1 20)) (raw2 (rows-seg 2 9))
+         (b1 (ext-bytes-from-str raw1)) (b2 (ext-bytes-from-str raw2))
+         (hdr0 (sg/make-segheader (sg/SEG-KIND-ROWS) "0123456789abcdef0123456789abcdef" 1 0 0 1 0 1))
+         (eager (lambda ((pay str)) -> vv/VerifiedView
+                  (let ((hdr (sg/make-segheader (sg/SEG-KIND-ROWS)
+                               "0123456789abcdef0123456789abcdef" 1 0 0 1 (len pay) 1)))
+                    (match (sg/adms-encode hdr pay)
+                      ((res/Ok raw)
+                       (match (vv/vv-open-eager-any (ext-bytes-from-str raw) (sg/SEG-KIND-ROWS))
+                         ((res/Ok pr) (cdr pr)) (_ (error "directional eager"))))
+                      (_ (error "directional encode"))))))
+         (signed (hurt-view (cat (bytes-u64 -10) (bytes-u64 0) (bytes-u64 10)) -1))
+         (dup (eager (cat (bytes-u64 1) (bytes-u64 3) (bytes-u64 3) (bytes-u64 8))))
+         (zero (hurt-view (bytes-u64 0) -1)))
+    (and ;; An expected kind below the segment's and a checksum one below the real one
+         ;; are mismatches, not merely smaller values the open can accept.
+         (fx= (err-code (vv/vv-open-eager-any b1 (sg/SEG-KIND-ROWS))) 0)
+         (fx= (err-code (vv/vv-open-eager-any b1 (sg/SEG-KIND-GENESIS))) 5)
+         (fx= (err-code (vv/vv-open-eager b1 (seg-crc raw1) (sg/SEG-KIND-ROWS))) 0)
+         (fx= (err-code (vv/vv-open-eager b1 (fx- (seg-crc raw1) 1) (sg/SEG-KIND-ROWS))) 4)
+         (fx= (err-code (vv/vv-open-lazy b2 "s" (fx- (seg-crc raw2) 1) vc)) 4)
+         ;; A short lazy input is a length error before it's a version error, an intact
+         ;; version one segment keeps the version error, and an empty version two
+         ;; segment sits exactly on the length floor and opens.
+         (fx= (err-code (vv/vv-open-lazy (ext-bytes-from-str "x") "s" 0 vc)) 1)
+         (fx= (err-code (vv/vv-open-lazy b1 "s" (seg-crc raw1) vc)) 3)
+         (match (sg/adms-encode-v2 hdr0 "")
+           ((res/Ok empty)
+            (match (vv/vv-open-lazy (ext-bytes-from-str empty) "empty" (seg-crc empty) vc)
+              ((res/Ok o) (and (fx= (len empty) 100) (fx= (vv/vv-payload-len (car (cdr o))) 0)
+                               (vv/vv-is-lazy-p (car (cdr o)))))
+              (_ nil)))
+           (_ nil))
+         ;; Zero is a stored word, not the failure marker the unboxed read uses.
+         (equal (vv/vblkresult-val (vv/vv-u32-at (car zero) (cdr zero) 0)) (res/Ok 0))
+         ;; The left neighbor of a zero key is negative here, so it isn't bounded by the
+         ;; zero that stands for "no pivot yet" at the start of a lazy search.
+         (bind (idx ok _v _d cid) (vv/vv-bsearch-exact-i61 (car signed) (cdr signed) 0 3 0)
+           (and ok (fx= idx 1) (null cid)))
+         (bind (idx ok _v _d cid) (vv/vv-bsearch-exact-i61 (car signed) (cdr signed) 0 3 -10)
+           (and ok (fx= idx 0) (null cid)))
+         ;; A lower bound over duplicates is the first of them. An eager search that
+         ;; treated its pivot as an exact hit would return the second instead.
+         (bind (idx ok _v _d _c) (vv/vv-bsearch-lower-i61 dup vc 0 4 3)
+           (and ok (fx= idx 1)))
+         ;; Only format two stays two; a later number falls back to one.
+         (fx= (vv/eng-v2-seg-format (vv/eng-v2-make (map) 2 vc 0 0)) 2)
+         (fx= (vv/eng-v2-seg-format (vv/eng-v2-make (map) 3 vc 0 0)) 1))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-lazy-crc g-eager-kind g-block-edge g-search-pivots g-scan-offs g-cross-block
                     g-neighbor-checksum g-row-span g-three-blocks g-damaged-blocks g-search-bounds
-                    g-cache-sweeps g-unboxed-cores) 1))
+                    g-cache-sweeps g-unboxed-cores g-directional-edges) 1))

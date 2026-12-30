@@ -280,9 +280,72 @@
            (err= (sg/admn-decode (reseal (flip s 7))) 3)
            (both-err= sealed8 newer 8) (picks newer (flip sealed8 10) 0 2))))
 
+  ;; Negative durability fields, near-miss segment names and the entry rules that only one
+  ;; kind or one side of a bound can break. Each refusal sits beside the value that passes.
+  (def- entry-admission-edges-p () -> bool
+    (let* ((l1 (list (log-at 1 1 0))) (g1 (list (genesis-entry)))
+           (feat (lambda ((gen-len i64) (other sg/SegEntry)) -> sg/Manifest
+                   (sg/make-manifest-feat 3 2 2 1000 (fp32) 1 0 0 1 nil
+                     (list (sg/make-segentry 1 "genesis.adms" gen-len 1 0 0 0) other) l1 1)))
+           (rows (sg/make-segentry 2 "seg-1-0.adms" 100 1 0 0 0))
+           (regs (sg/make-segentry 3 "seg-1-0.adms" 100 1 0 0 0))
+           ;; The record decoder itself accepts a one-byte name and a zero length. The
+           ;; manifest checks above it are what give those fields their meaning.
+           (raw-entries (list (sg/make-segentry 2 "a" 100 1 0 0 0)
+                              (sg/make-segentry 2 "seg-1-0.adms" 0 1 0 0 0)))
+           (wire (strbuf-to-str (sg/push-segs! (strbuf-new 144) raw-entries))))
+      (and (sg/durability-valid-p 0 0) (not (sg/durability-valid-p -1 0))
+           (not (sg/durability-valid-p 0 -1))
+           (sg/seg-filename-valid-p 2 "seg-1-0.adms") (sg/seg-filename-valid-p 1 "genesis.adms")
+           ;; A dash where the zero belongs, a comma where the dash belongs, and a genesis
+           ;; name under kind zero are all near misses, not segment names.
+           (not (sg/seg-filename-valid-p 2 "seg-1--.adms"))
+           (not (sg/seg-filename-valid-p 2 "seg-1,1.adms"))
+           (not (sg/seg-filename-valid-p 0 "genesis.adms"))
+           ;; The longer ADMS v2 cap belongs to row segments alone, and a registers segment
+           ;; doesn't satisfy the feature flag that asks for one.
+           (err= (sg/admn-encode (feat 67108948 rows)) 0)
+           (err= (sg/admn-encode (feat 67108949 rows)) 10)
+           (err= (sg/admn-encode (feat 100 regs)) 8)
+           ;; A last log above the active sequence is missing its active log, just as one
+           ;; below it would be.
+           (err= (sg/admn-encode (std-manifest 0 0 2 nil g1 (list (log-at 2 1 0)))) 0)
+           (err= (sg/admn-encode (std-manifest 0 0 1 nil g1 (list (log-at 2 1 0)))) 13)
+           (ok= (sg/dec-segs wire 0 2 nil) raw-entries))))
+
+  ;; A compact prefix keeps its own error order: version zero is a bad header, while a
+  ;; zero generation under a sound durability pair keeps the durability error.
+  (def- prefix-refusal-edges-p () -> bool
+    (let* ((m (base-manifest 5 2 2)) (prefix (sub (admn m) 0 232)))
+      (and (ok= (sg/admn-decode-prefix prefix) m)
+           (err= (sg/admn-decode-prefix (set-byte prefix 4 0)) 5)
+           (err= (sg/admn-decode-prefix (zero8 prefix 8)) 6))))
+
   ;; Group 24: padding scans, segment names, smallest manifest values and resealed field errors.
   (def g-manifest-wire-edges () -> bool
-    (and (scan-and-name-edges-p) (manifest-value-edges-p) (manifest-wire-edges-p)))
+    (and (scan-and-name-edges-p) (manifest-value-edges-p) (manifest-wire-edges-p)
+         (entry-admission-edges-p) (prefix-refusal-edges-p)))
+
+  ;; Unowned headers refuse negative owner fields, the encoder refuses a payload longer
+  ;; than its header claims, and a version or kind the envelope doesn't own fails by name.
+  (def- envelope-refusal-edges-p () -> bool
+    (let* ((rows (sg/make-segheader 2 (fp32) 1 0 0 0 0 1))
+           (raw-rows (ok-str (sg/adms-encode rows "")))
+           (genesis (sg/make-segheader 1 (fp32) 1 0 0 0 0 0))
+           (raw-genesis (ok-str (sg/adms-encode genesis "")))
+           (empty-v2 (ok-str (sg/adms-encode-v2 rows ""))))
+      (and (err= (sg/adms-encode rows "") 0)
+           (err= (sg/adms-encode (sg/make-segheader 2 (fp32) 1 -1 0 0 0 1) "") 5)
+           (err= (sg/adms-encode (sg/make-segheader 2 (fp32) 1 0 -1 0 0 1) "") 5)
+           (err= (sg/adms-encode rows "x") 1)
+           ;; One byte short of a sound empty footer is a length error. The footer checks
+           ;; behind it would call the same bytes a checksum error instead.
+           (err= (sg/adms-v2-verify-footer-ext (ext-bytes-from-str empty-v2) rows) 0)
+           (err= (sg/adms-v2-verify-footer-ext (ext-bytes-from-str (sub empty-v2 0 99)) rows) 1)
+           (err= (sg/adms-header-decode (set-byte raw-rows 4 3)) 3)
+           ;; Version two is for rows alone, so a genesis header doesn't slip in under it.
+           (err= (sg/adms-header-decode raw-genesis) 0)
+           (err= (sg/adms-header-decode (set-byte raw-genesis 4 2)) 5))))
 
   ;; An owned header keeps every byte of its owner and definition version apart. Version tracking acts only
   ;; on version two and only on a name the caller really gave, and a negative payload has no valid footer.
@@ -299,7 +362,8 @@
            (short-v2 (cat body (bytes-u32 mcrc)))
            (empty-hdr (sg/make-segheader 2 (fp32) 1 0 0 0 0 1))
            (empty-v2 (ok-str (sg/adms-encode-v2 empty-hdr ""))))
-      (and (ok-with (sg/adms-decode raw)
+      (and (envelope-refusal-edges-p)
+           (ok-with (sg/adms-decode raw)
              (lambda (seg) (and (equal (sg/segment-header seg) hdr) (equal (sg/segment-payload seg) "terms"))))
            (fx= (sg/compute-feat-flags (list row-seg) (put (map) "seg-1-0.adms" 2)) 1)
            (all-of (list 0 1 3 4)
