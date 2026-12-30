@@ -929,6 +929,23 @@
          (fx= (rc/sum-replaceable-segs (list rows128) 0) 128)
          (fx= (rc/sum-replaceable-segs (list gs rows128) 0) 128))))
 
+;; The decimal prefix itself can exceed the u60 cutoff before the final digit is consumed.
+(def- g-recover-decimal-overflow () -> bool
+  (and (fx= (rc/parse-log-seq "log-1152921504606846980.adml") -1)
+       (fx= (rc/parse-log-seq "log-1152921504606846969.adml") 1152921504606846969)))
+
+;; Keep caller-visible recovery diagnostics and the verified segment count independent of success tags.
+(def- g-recovery-reports () -> bool
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1))
+         (gs (seg-entry (sg/SEG-KIND-GENESIS) "genesis.adms" gb 0 0 0))
+         (l1 (log-at 1 1 0)) (m (manifest 1 (fp32 42) 1 0 0 1 nil (list gs) (list l1)))
+         (rep (rc/make-replayresult nil 0 nil nil)))
+    (and (equal (rc/rec-err-msg (rc/RecSlotConflict)) "admr: conflicting manifest slots at equal generation")
+         (equal (rc/rec-err-msg (rc/RecLogTruncated)) "admr: listed log truncated before required LSN")
+         (ok-with (rc/verify-segments m (put (map) "genesis.adms" gb)) (lambda (n) (fx= n 1)))
+         (err= (rc/build-open-end-manifest 0 m rep 0 2 "SALT0002") 0)
+         (err= (rc/build-open-end-manifest 0 m rep -1 2 "SALT0002") 1))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end
@@ -939,4 +956,4 @@
                     g-rotation-recorded-end g-checkpoint-segment-split g-replay-end-empty-logs
                     g-genesis-min-budget g-replay-end-sources g-higher-log-seq
                     g-replaceable-byte-limit g-replaced-segs g-inspect-reserved-and-adrg
-                    g-wave2-mutation-gaps) 1))
+                    g-wave2-mutation-gaps g-recover-decimal-overflow g-recovery-reports) 1))

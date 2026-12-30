@@ -8,7 +8,7 @@
 (import db_mobile.segment :as sg)
 (import db_mobile.store :as st)
 (import step_cases.store_kit :only (steps chk ed1 create open-rw open-any destroy seed drop pend dur
-    destroying))
+    destroying err=))
 (import step_cases.store_lows :only (g-store-boundaries))
 (import step_cases.store_records :only (g-errors-validators g-records g-record-boundaries))
 (import step_cases.store_classify :only (g-classify-gate g-quar-hcache g-mutation-gaps
@@ -122,8 +122,31 @@
 (def- g-store-crash-fault-gaps () -> bool
   (and (web-quar-crash-ok) (fault-disarm-ok) (clear-and-scan-ok)))
 
+;; Keep inclusive ASCII endpoints separate from neighboring disallowed bytes.
+(def- g-name-endpoints () -> bool
+  (and (st/enc-name-valid-p "+z9") (not (st/enc-name-valid-p "+{"))
+       (not (st/enc-name-valid-p "a:"))
+       (st/boot-id-valid-p "Z") (not (st/boot-id-valid-p "["))
+       (st/engine-file-name-p "log-1000000000000000009.adml")
+       (not (st/engine-file-name-p "log-100000000000000000:.adml"))))
+
+;; Reject out-of-range durability arguments even when an existing intent could supply a gate.
+(def- g-gate-argument-priority () -> bool
+  (let* ((ed (ed1)) (nm "notes") (absent (st/ReadAbsent))
+         (intent (st/ReadOk (destroying nm ed 2 2)))
+         (gate (lambda ((adapter i64) (strongest i64))
+                 (st/destroy-gate-class ed nm adapter strongest intent absent absent absent absent))))
+    (and (err= (gate 2 2) 0) (err= (gate 1 2) 0)
+         (err= (gate 2 3) 1) (err= (gate 2 1) 1) (err= (gate 3 3) 1))))
+
+;; Keep the two open outcomes distinct at the public diagnostic boundary.
+(def- g-store-error-messages () -> bool
+  (and (equal (st/store-err-msg (st/StoreNotFound)) "adms: database not found")
+       (equal (st/store-err-msg (st/StoreDurabilityDegraded)) "adms: durability degraded")))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-errors-validators g-records g-classify-gate g-quar-hcache g-sim-core g-sim-quar-dest
                     g-crash-matrix g-record-boundaries g-mutation-gaps
-                    g-lifecycle-mutation-gaps g-sibling-editions g-store-crash-fault-gaps) 1))
+                    g-lifecycle-mutation-gaps g-sibling-editions g-store-crash-fault-gaps
+                    g-name-endpoints g-gate-argument-priority g-store-error-messages) 1))

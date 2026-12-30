@@ -45,6 +45,54 @@
            (lambda (pr) (fx= (cdr pr) -1)))
          (chunk-err= (lg/adml-scan-chunk log1 36 1 (salt-a) 10 9 0 10 -1 nil 10 t) "adml: header mismatch"))))
 
+;; When a header has multiple faults, the earliest wire check owns the diagnostic.
+(def- g-wire-error-priority () -> bool
+  (let* ((hdr (header 1 (salt-a) 10)) (bad-version (poke hdr 4 2))
+         (bad-magic (poke bad-version 0 88)))
+    (and (res/ok-p (lg/adml-header-decode hdr))
+         (equal (lg/adml-header-decode bad-magic) (res/Err "bad magic"))
+         (equal (lg/adml-header-decode bad-version) (res/Err "unsupported version"))
+         (equal (lg/adml-header-decode (poke hdr 32 (fxxor (byte hdr 32) 1))) (res/Err "header CRC mismatch")))))
+
+;; Match the manifest identity before reporting scan-bound errors, in sequence/salt/first-LSN order.
+(def- g-scan-error-priority () -> bool
+  (let* ((raw (log-a 10 nil))
+         (msg (lambda ((seq i64) (salt str) (first i64)) -> str
+                (match (lg/adml-scan raw seq salt first 0 10 -2 nil 1)
+                  ((res/Err e) (lg/log-err-msg e)) (_ "")))))
+    (and (equal (msg 2 (salt-b) 11) "adml: sequence number mismatch")
+         (equal (msg 1 (salt-b) 11) "adml: salt mismatch")
+         (equal (msg 1 (salt-a) 11) "adml: first LSN differs from the manifest")
+         (equal (msg 1 (salt-a) 10) "adml: bad bounds: end below -1"))))
+
+;; A resumed scanner still requires manifest identity fields without a fresh header to validate them.
+(def- g-resume-identity () -> bool
+  (let ((f (frame (salt-a) 1 1 "a")))
+    (and (ok-with (lg/adml-scan-chunk f 0 1 (salt-a) 1 1 0 1 1 t 1 t)
+           (lambda (pr) (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 1))))
+         (chunk-err= (lg/adml-scan-chunk f 0 0 (salt-a) 1 1 0 1 -1 nil 1 t) "adml: header mismatch")
+         (chunk-err= (lg/adml-scan-chunk f 0 1 (salt-a) 0 1 0 1 -1 nil 1 t) "adml: header mismatch")
+         (chunk-err= (lg/adml-scan-chunk "" 0 1 (salt-a) 0 0 0 0 0 t 1 nil) "adml: header mismatch"))))
+
+;; Invalid header fields take priority over a gap between otherwise legitimate LSNs.
+(def- g-frame-field-priority () -> bool
+  (let* ((zero (raw-frame (salt-a) 1 1 (bytes-u64 0) "a"))
+         (bad-op (raw-frame (salt-a) 1 6 (bytes-u64 2) "a"))
+         (gap (raw-frame (salt-a) 1 1 (bytes-u64 2) "a"))
+         (hdr (header 1 (salt-a) 1)))
+    (and (equal (scan-x (cat hdr zero) 0 1 -1 nil 1) "log-corrupt: frame header invalid")
+         (equal (scan-x (cat hdr bad-op) 0 1 -1 nil 1) "log-corrupt: frame header invalid")
+         (equal (scan-x (cat hdr gap) 0 1 -1 nil 1) "log-corrupt: nonconsecutive LSN")
+         (match (lg/adml-next "" 0 (salt-a) 1) ((lg/NextEnd) t) (_ nil))
+         (match (lg/adml-next "" 0 (salt-a) 0) ((lg/NextInvalid r) (equal r "frame header invalid")) (_ nil)))))
+
+;; An incomplete frame does not consume budget, even when there is none left.
+(def- g-torn-frame-budget () -> bool
+  (let* ((raw (log-a 1 (list "a"))) (torn (sub raw 0 (fx- (len raw) 1))))
+    (and (equal (scan-x torn 0 1 -1 nil 0) "log-truncated")
+         (equal (scan-x torn 0 0 -1 nil 0) (ok-tail 36))
+         (equal (scan-x raw 0 1 -1 nil 0) "adml: more frames than the admitted budget"))))
+
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
   (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
@@ -55,4 +103,5 @@
                     g-precut-overlap-crc g-precut-overlap-stream g-frame-trailer g-gap-payload
                     g-gap-precut g-gap-seed g-gap-lsn g-gap-frame20 g-gap-skip20 g-gap-chunk-end
                     g-gap-recorded g-gap-chunk36 g-gap-top-tail g-overlap-resume g-chunk-end-floor g-precut-top-end g-ends-at-stop
-                    g-mutation-gaps-log) 1))
+                    g-mutation-gaps-log g-wire-error-priority g-scan-error-priority g-resume-identity
+                    g-frame-field-priority g-torn-frame-budget) 1))

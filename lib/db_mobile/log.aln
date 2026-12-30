@@ -157,7 +157,7 @@
           (cond
             ((or (not (adml-op-valid-p (bytes-u32-at raw (fx+ off 4))))
                  (fx> n (fx- (ADML-MAX-FRAME-BYTES) (ADML-FRAME-OVERHEAD)))
-                 (fx< lsn 0))
+                 (fx<= lsn 0))
              (values 0 0 -3))
             ((fx= lsn expected) (values n hcrc 0))
             (t (values 0 0 -5)))))))
