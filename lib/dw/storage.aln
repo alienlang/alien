@@ -204,13 +204,14 @@
 
   ;; The rights of the first files of a table (0644), before the umask.
   (def- RIGHTS-NEW () -> i64 420)
-  ;; Of the rights r, those that the file name in dir has too, so that a new file next to it is never open to more people. Its owner can
-  ;; always read and write it. Nothing here shows the group of a file, and the new one can have another. So the group never gets more
-  ;; than everybody has: where others can't read the old file, the new one is 0600. Only a regular file passes its rights on, and it
+  ;; The rights of a new file next to the file name in dir, so that nobody can read it who can't read that one. Its owner can always
+  ;; read and write it. It is r when the group and the others can both read the old file, so that everybody can, and else 0600. Half
+  ;; of that is not enough, since the new file can have another group, which is not shown here: with 0640 a new group gets what the
+  ;; others don't have, and with 0604 the members of the old group count as others. Only a regular file passes its rights on, and it
   ;; is looked at itself, not at what a link in its place leads to; anything else, or nothing, leaves 0600.
   (def- rights-like ((r i64) (dir str) (name str)) -> i64 (!fs-ro !try)
     (match (res/from-try (xa-try (lambda () -> i64 (let ((st (sys-lstat (pjoin dir name)))) (if (null st) 0 (nth 2 st))))))
-      ((res/Ok m) (if (or (not (fx= (fxand m 61440) 32768)) (fx= (fxand (fxand r m) 4) 0)) 384 (fxor 384 (fxand r m))))
+      ((res/Ok m) (if (and (fx= (fxand m 61440) 32768) (fx= (fxand m 36) 36)) r 384))
       ((res/Err _) 384)))
   ;; The same for the last of the files names in dir, if there is one.
   (def- rights-like-last ((r i64) (dir str) (names (pvec str))) -> i64 (!fs-ro !try)

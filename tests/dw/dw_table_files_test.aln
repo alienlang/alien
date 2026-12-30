@@ -52,8 +52,9 @@
     (chk (cat "new files next to old ones: " name) (and a (fx= cur want) b (fx= (rights (cat d "/CURRENT")) want) (res/ok-p (ds/dw-verify-table! d))))))
 
 ;; The same under each umask, in a process of its own: files with the rights m next to which a new one is made, from an empty stripes/ and deletes/ on.
-;; A group that isn't everybody never keeps a right, also not in directories that give their group to new files.
-(def- wanted ((m i64)) -> i64 (if (fx= (fxand m 4) 0) 384 (fxor 384 (fxand m 420))))
+;; A group that isn't everybody never keeps a right, also not in directories that give their group to new files. Nor do the others
+;; get one where the group has none (0604).
+(def- wanted ((m i64)) -> i64 (if (fx= (fxand m 36) 36) 420 384))
 ;; Commit v of three: a baseline without a delete vector, a delta with one, and a compaction.
 (def- commit-kind ((w str) (d str) (mode i64) (v i64)) -> i64 (!io !fs !fs-ro !try)
   (cond ((fx= v 0) (th/ok-or-err (ds/dw-commit-cdc-delta! w d mode 0 (stripes 1) (pvec-empty) (f/CODEC-LZ4) t 1 7 1))) ((fx= v 1) (commit w d mode 1)) (t (compact w d mode 2))))
@@ -85,6 +86,33 @@
   (let* ((d (table w (f/LOCK-MODE-M2))) (old (files d)) (_s (set-all (named old part nil) 384)) (_c (commit w d (f/LOCK-MODE-M2) 2)))
     (chk (cat "one private file keeps the new ones private: " part) (and (new-have-p (files d) old 384 0) (fx= (rights (cat d "/CURRENT")) 384)))))
 (def- named ((ps (list str)) (part str) (acc (list str))) -> (list str) (if (null ps) (if (null acc) (error part) acc) (named (cdr ps) part (if (has-p (car ps) part) (cons (car ps) acc) acc))))
+
+;; Old files of one group that everybody but that group can read (0604), in directories that give their new files another group:
+;; there the members of the old group count as others, so the new files must be private. Needs two groups to give files to.
+(def- run ((args (list str))) -> str !exec (let ((r (sys-exec args ""))) (if (fx= (at r 0) 0) (str (at r 1)) "")))
+(def- chgrp-p ((g str) (p str)) -> bool !exec (fx= (at (sys-exec (list "chgrp" g p) "") 0) 0))
+(def- words ((s str) (i i64) (from i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i (len s))
+     (reverse (if (fx> i from) (cons (sub s from i) acc) acc)))
+    ((or (fx= (at s i) 32) (fx= (at s i) 10))
+     (words s (fx+ i 1) (fx+ i 1) (if (fx> i from) (cons (sub s from i) acc) acc)))
+    (t (words s (fx+ i 1) from acc))))
+;; The groups of gs that p can be given to, with 1 and 2 behind them for root, which is in one group only.
+(def- usable ((gs (list str)) (p str) (acc (list str))) -> (list str) !exec
+  (if (null gs) (reverse acc) (usable (cdr gs) p (if (and (null (member (car gs) acc)) (chgrp-p (car gs) p)) (cons (car gs) acc) acc))))
+(def- in-group-p ((p str) (g str)) -> bool !exec (has-p (run (list "find" p "-prune" "-group" g)) p))
+(def- all-of-group-p ((ps (list str)) (old (list str)) (g str)) -> bool !exec
+  (or (null ps) (and (or (pairp (member (car ps) old)) (in-group-p (car ps) g)) (all-of-group-p (cdr ps) old g))))
+(def- give ((ps (list str)) (g str)) -> bool !exec (or (null ps) (and (chgrp-p g (car ps)) (give (cdr ps) g))))
+(def- two-groups ((w str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((d (table w (f/LOCK-MODE-M2))) (gs (usable (append (words (run (list "id" "-G")) 0 0 nil) (list "1" "2")) (cat d "/TABLE_META") nil)))
+    (if (or (null gs) (null (cdr gs)))
+      (progn (print "[SKIP] files of two groups: there is only one group to give a file to") t)
+      (let* ((old (files d)) (g1 (car gs)) (g2 (cadr gs)) (dirs (list d (cat d "/stripes") (cat d "/deletes") (cat d "/snapshots")))
+             (a (give (data-files old nil) g1)) (b (give dirs g2)) (_s (set-all (data-files old nil) 388)) (_d (set-all dirs 1512)) (_c (commit w d (f/LOCK-MODE-M2) 2)))
+        (chk "files with 0604 of one group give private ones in directories of another group"
+             (and a b (new-have-p (files d) old 384 0) (all-of-group-p (files d) old g2) (fx= (rights (cat d "/CURRENT")) 384)))))))
 
 ;; TABLE_META is written anew by an upgrade, and by the first commit after a create that couldn't finish.
 (def- meta ((w str)) -> bool (!io !fs !fs-ro !try)
@@ -150,7 +178,7 @@
          (b (or (not usual) (all-ok (list (in-dir "0644" (lambda ((w str)) -> bool (like w m2 "0644" 420 493 420))) (in-dir "0666" (lambda ((w str)) -> bool (like w m2 "0666 gives 0644" 438 511 420))) (in-dir "0444" (lambda ((w str)) -> bool (like w m2 "0444, and its owner can write" 292 448 420)))
                                          ))))
          (d (all-ok (list (in-dir "TABLE_META" (lambda ((w str)) -> bool (one-private w "TABLE_META"))) (in-dir "CURRENT" (lambda ((w str)) -> bool (one-private w "CURRENT"))) (in-dir "manifest" (lambda ((w str)) -> bool (one-private w "/v_2."))) (in-dir "stripe" (lambda ((w str)) -> bool (one-private w "/s_2_"))) (in-dir "deletes" (lambda ((w str)) -> bool (one-private w "/d_2_")))
-                          (in-dir "umasks" umasks) (in-dir "old lock 0644" (lambda ((w str)) -> bool (old-lock w 420 384))) (in-dir "old lock 0664" (lambda ((w str)) -> bool (old-lock w 436 432))) (in-dir "old lock 0666" (lambda ((w str)) -> bool (old-lock w 438 438)))
+                          (in-dir "umasks" umasks) (in-dir "two groups" two-groups) (in-dir "old lock 0644" (lambda ((w str)) -> bool (old-lock w 420 384))) (in-dir "old lock 0664" (lambda ((w str)) -> bool (old-lock w 436 432))) (in-dir "old lock 0666" (lambda ((w str)) -> bool (old-lock w 438 438)))
                           (in-dir "raised" raised) (in-dir "meta" meta) (in-dir "actor" actor) (in-dir "locks" locks) (in-dir "stuck" stuck))))
          (e (all-ok (list (in-dir "too large" (lambda ((w str)) -> bool (large w 67108865 "64 MiB"))) (in-dir "largest" (lambda ((w str)) -> bool (large w 67108864 "corrupt"))) (in-dir "far too large" (lambda ((w str)) -> bool (large w 209715200 "64 MiB")))))))
     (if (and a b d e) (progn (print "DW_TABLE_FILES_OK ALL_TESTS_PASSED") 0) (progn (print "DW_TABLE_FILES FAILED") 1))))

@@ -317,14 +317,17 @@ not read ALNNMB1 or Parquet files directly.
 ### Who can read the files of a table (`dw.storage`)
 
 The first files of a table have the rights `0644` less the umask. After that, no commit, flush, compaction or upgrade opens a
-table to more people: a new file can be read by the group and by others only when `TABLE_META`, `CURRENT` and the newest
-snapshot, stripe and delete vector all can. So `chmod 0600` on the files of a table is enough to keep it private, and to open it again, all of
+table to more people: a new file can be read by more than its owner only when `TABLE_META`, `CURRENT` and the newest snapshot,
+stripe and delete vector can all be read by everybody. So `chmod 0600` on the files of a table is enough to keep it private, and to open it again, all of
 them need the new rights.
 
-- **Groups:** a program can't see here which group a file has, and a new file can get another one. So the group never gets more
-  than everybody has: next to files with `0640` a new one is `0600`, next to `0664` it is `0644`, in every directory. To share a
-  table with a group alone, give the rights again after each commit and flush. This also concerns a table that was made under
-  the umask `0027`: its first files are `0640`, and those of the next commit `0600`.
+- **Groups:** a program can't see here which group a file has, and a new file can get another one. So the rights of a group alone
+  are never passed on, in any directory: next to files with `0640` a new one is `0600`. So it is next to `0604`, where the group is
+  shut out: in a file of another group its members would count as others. Next to `0664` a new file is `0644`. To share a table
+  with a group alone, give the rights again after each commit and flush. This also concerns a table that was made under the umask
+  `0027`: its first files are `0640`, and those of the next commit `0600`.
+- **Access control lists** are not looked at. A user whom only the list of an old file shuts out can read a new file that
+  everybody can read, unless a default list of the directory shuts that user out too.
 - **Locks:** lock and lease files are made `0600`. They hold no data. Earlier versions made lock files `0644`, and whoever can
   read such a file can hold its lock and block the writers, so the next use by its owner takes that read right away. A lock file
   that a group or others may write keeps their rights: to share a table with writers, `chmod` the lock files too.
