@@ -90,7 +90,7 @@
           (progn (print-err (cat "build_leaf_xcframework: libtool failed for " stem " " slice-name ":\n" (at r2 2)))
                  1))))))
 
-;; Concatenate generated prototypes, except those that am_anim.h and am_runtime.h declare and the internal AMBS gate.
+;; am_anim.h retains only 6 compatibility declarations; full animation prototypes come from am_anim_abi.als --emit-header.
 ;; The compiler derives include guards from the probe basename, so include the framework stem in that name.
 (def- collect-emitted-hdrs ((alien-bin str) (xs (list str)) (probe str) (idx i64) (body str)) -> (? str)
   (!exec !fs-ro !io)

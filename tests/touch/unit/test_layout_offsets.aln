@@ -21,7 +21,7 @@
         "amvarlist" "amvarlistwindow" "amanimengine" "amanimout" "amspringconfig" "amprimsection" "amprimpinned"
         "ambpop" "amwave3envblock" "amtreehdr" "amtprop" "amtbind" "amtpresent" "ammkey" "ambcview" "amflexitem"
         "amlazyin" "amlazyout" "amstructobj" "amlayoutstyle" "ampropentry" "ambindentry" "amvnodeobj" "nodeidx"
-        "amdecayconfig" "amherorect"))
+        "amherorect"))
 
 ;; The native handle and iOS host records are not part of the Wasm bridge.
 (def- native-records () -> (list str)
@@ -33,7 +33,8 @@
 
 ;; Records without a C declaration. String and vector payloads start just after AmObjHdr. am_ios_leaf_s.aln reads an index
 ;; entry as two u32 words, and the iOS test ABI writes the service arguments. The AMBS records belong to am_ambp_stream.als.
-(def- alien-records () -> (list str) '("amstrobj" "amvecobj" "amiosindexentry" "amnativeserviceargs" "amambpstreamreader" "amambshostgate"))
+(def- alien-records () -> (list str)
+  '("amstrobj" "amvecobj" "amiosindexentry" "amnativeserviceargs" "amambpstreamreader" "amambshostgate" "amdecayconfig"))
 
 ;; Their full inventory in bytes, as (name offset size) with offset -1 for the record itself. w is the size of a usize.
 (def- alien-rows ((w i64)) -> (list (tuple str i64 i64))
@@ -56,7 +57,11 @@
         (vec "amambshostgate.applied_seq" (+ 32 (* 3 w)) 4) (vec "amambshostgate.inflight_epoch" (+ 36 (* 3 w)) 4)
         (vec "amambshostgate.inflight_seq" (+ 40 (* 3 w)) 4) (vec "amambshostgate.has_applied" (+ 44 (* 3 w)) 1)
         (vec "amambshostgate.has_inflight" (+ 45 (* 3 w)) 1) (vec "amambshostgate.chunk0_full_reset" (+ 46 (* 3 w)) 1)
-        (vec "amambshostgate._pad" (+ 47 (* 3 w)) 1)))
+        (vec "amambshostgate._pad" (+ 47 (* 3 w)) 1)
+        (vec "amdecayconfig" -1 56) (vec "amdecayconfig.decel_per_ms" 0 8) (vec "amdecayconfig.vel_eps" 8 8)
+        (vec "amdecayconfig.min_bound" 16 8) (vec "amdecayconfig.max_bound" 24 8)
+        (vec "amdecayconfig.rubber_dim" 32 8) (vec "amdecayconfig.rubber_coeff" 40 8)
+        (vec "amdecayconfig.has_bounds" 48 1) (vec "amdecayconfig.bounce_back" 49 1)))
 
 ;; The same rows as the bit facts that `layout` reads from debug info.
 (def- alien-facts ((rows (list (tuple str i64 i64))) (m (map str i64))) -> (map str i64)

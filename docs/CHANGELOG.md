@@ -149,6 +149,41 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - Retained float constants (`AM_ANIM_DEFAULT_POS_EPS`, `AM_ANIM_DEFAULT_VEL_EPS`) are NOT checked against
     `ext/touch/core/am_anim_abi.als`.
   Removed pins and their replacements:
+- **Touch SDK C header break (object ABI unchanged):** `am_anim.h` retains six host declarations and no longer
+  declares `am_anim_s_is_active`, `am_anim_s_get_state`, `am_anim_s_spring_preset`, `am_anim_s_decay_default`,
+  `am_anim_s_pick_detent`, `am_anim_s_hero_eval`, `am_anim_s_to_fixed`, `am_anim_s_decay_start`,
+  `am_anim_s_snap_detent`, `am_anim_s_hero_start`, `am_anim_s_hero_get_rect`, `am_anim_s_tick_spring`,
+  `am_anim_rubber_band`, or `am_anim_project_resting`. It drops `AmDecayConfig`, the `AmAnimValueFormat` typedef
+  (the Q4/Q8 constants remain), and the transitive `<stddef.h>` and `<stdbool.h>` includes. Include those standard
+  headers directly if you use them. `AmAnimHandle` remains `int64_t` on Wasm32 and a packed slot/generation record on native hosts.
+  - `am_layout_v2.h` no longer declares `am_varlist_clamp_height`, `am_varlist_set_height`, `am_varlist_prefix`,
+    `am_varlist_total_height`, `am_varlist_find_offset`, `am_varlist_window`, or `am_varlist_anchor_scroll`.
+  - Animation migration (retained and removed functions in one C11 translation unit): generate `am_anim_abi.h` with
+    `alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --file ext/touch/core/am_anim_abi.als --emit-header am_anim_abi.h --out-obj am_anim_abi.o`.
+    Define `AM_ANIM_RECORDS_ONLY` before `#include "am_anim.h"`, then `#include "am_anim_abi.h"`. The first header
+    supplies `AmAnimEngine`, `AmSpringConfig`, `AmAnimOut` and `AmHeroRect` without conflicting prototypes; the emitted
+    header supplies all 20 functions. Cast record addresses to `uint8_t *` or `const uint8_t *`, pass byte lengths,
+    and use `int64_t` handles and format values, not native `AmAnimHandle` records, for these declarations.
+    `AmDecayConfig` is not defined by either header: use a separate struct or a suitably aligned 56-byte raw buffer.
+    Its layout in `ext/touch/core/am_layouts.als` is six doubles (decel_rate, vel_eps, min_bound, max_bound, rubber_dim,
+    rubber_coeff) at 0, 8, 16, 24, 32, 40, then `uint8_t` has_bounds and bounce_back at 48 and 49, plus six padding bytes.
+  - Layout migration: generate `am_layout_leaf_s.h` with
+    `alien --alien-s --hidden -O2 --verify-ir --file ext/touch/core/am_layout_leaf_s.als --emit-header am_layout_leaf_s.h --out-obj am_layout_leaf_s.o`.
+    Define `AM_LAYOUT_V2_RECORDS_ONLY` before `#include "am_layout_v2.h"`, then `#include "am_layout_leaf_s.h"`.
+    The records and constants remain available without conflicting `am_varlist_*` prototypes. Use the emitted
+    declarations for retained and removed functions alike: narrow integer arguments become `size_t`, `int` returns
+    become `ptrdiff_t`. Cast `AmVarList *` to `uint64_t *` for init and `const uint64_t *` for other varlist calls,
+    height buffers to `uint32_t *`/`const uint32_t *`, and `AmVarListWindow *` to `int64_t *` for window output.
+    Storage layouts are unchanged; update typed function pointers too.
+    `--emit-struct-defs` is optional for the emitted lowercase records, not needed for either migration above.
+    Both include sequences and calls to retained plus removed functions compile with GCC and Clang under
+    `-std=c11 -Wall -Wextra -Werror`.
+  - The animation unit test and benchmark ABI check compare all six retained signatures with the emitted declarations.
+    The C11 audit independently compares all 14 removed animation rows in `touch_abi.aln` with `am_anim_abi.als`
+    emitted signatures, checking return, arity, width and signedness with only exact named pointer/handle substitutions.
+    It also checks the underlying Wasm32 handle type. The comment at `ext/touch/ios/build_leaf_xcframework.aln:93`
+    is updated: `am_anim.h` retains only six compatibility declarations; full animation prototypes are emitted from `am_anim_abi.als`.
+- **Earlier Touch animation pin removals and their replacements:**
   - `AM_ANIM_DECEL_NORMAL` (0.998): pass 0.998 to `am_anim_s_decay_default`; the engine default stays 0.998.
   - `AM_ANIM_DECEL_FAST` (0.990): dropped, not in `am_anim_abi.als`; pass 0.990 explicitly where needed.
   - `AM_ANIM_RUBBER_COEFF` (0.55): pass 0.55 explicitly; `am_anim_s_decay_default` still seeds dim 400.0 and coeff 0.55.

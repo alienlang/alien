@@ -1,6 +1,6 @@
 ;;; ext/touch/core/am_anim_abi.als -- Native 120 Hz spring, fling and hero animation engine for AlienTouch.
-;;; Freestanding and hidden, over one engine record that the caller owns. am_anim.h declares the entry points and the
-;;; records that hosts share.
+;;; Freestanding and hidden, over one engine record that the caller owns. am_anim.h keeps six native-host declarations;
+;;; use --emit-header for all 20 functions.
 ;;; Speeds are in units per second, decay rates are per millisecond, and a tick advances by microseconds.
 ;;; Bit-exact results hold in the default IEEE-754 environment (round to nearest even, exceptions masked), for valid
 ;;; start inputs and outputs that do not overlap the engine, and for slots as a start or a tick can have written them.

@@ -8,7 +8,8 @@
 ;;; Types: u8 u16 i16 u32 i32 u64 i64 size f64 bool void, "Name" for a C type of that name, (enum "Name"), (* T),
 ;;; (*c T) for a pointer to const T, and (fn ret arg ...) for a function pointer.
 ;;; A condition says which builds have the thing: nil (all), dev (not release), vm (not AOT-only) or both (dev and vm). A record
-;;; that only Alien declares says alien: touch_abi_check.aln compares it with am_layouts.als and not with C. A row
+;;; that only Alien declares says alien: touch_abi_check.aln compares it with am_layouts.als and not with C.
+;;; An alien animation function row keeps the native driver's call types; test_touch_anim checks the emitted signature. A row
 ;;; for the Phase 0 build, which has only the inline helpers and frozen constants, says phase0, or all if others have it too.
 
 (module touch_abi
@@ -169,7 +170,7 @@
        ("slot" 0 u16) ("generation" 2 u16))
       ("AmSpringConfig" nil 40
        ("stiffness" 0 f64) ("damping" 8 f64) ("mass" 16 f64) ("pos_eps" 24 f64) ("vel_eps" 32 f64))
-      ("AmDecayConfig" nil 56
+      ("AmDecayConfig" alien 56
        ("decel_per_ms" 0 f64) ("vel_eps" 8 f64) ("min_bound" 16 f64) ("max_bound" 24 f64)
        ("rubber_dim" 32 f64) ("rubber_coeff" 40 f64) ("has_bounds" 48 bool) ("bounce_back" 49 bool))
       ("AmAnimOut" nil 12
@@ -277,26 +278,26 @@
       ("am_reload_client_mac" dev void (*c u8) (*c u8) (*c u8) u64 (*c u8) u32 (* u8))
       ("am_anim_s_init" nil i64 (* "AmAnimEngine") i64)
       ("am_anim_s_active_count" nil i64 (*c "AmAnimEngine") i64)
-      ("am_anim_s_is_active" nil i64 (*c "AmAnimEngine") i64 "AmAnimHandle")
+      ("am_anim_s_is_active" alien i64 (*c "AmAnimEngine") i64 "AmAnimHandle")
       ("am_anim_s_cancel" nil i64 (* "AmAnimEngine") i64 "AmAnimHandle")
-      ("am_anim_s_get_state" nil i64 (*c "AmAnimEngine") i64 "AmAnimHandle" (* f64) (* f64))
-      ("am_anim_s_spring_preset" nil i64 i64 (* "AmSpringConfig") i64)
-      ("am_anim_s_decay_default" nil i64 f64 (* "AmDecayConfig") i64)
-      ("am_anim_rubber_band" nil f64 f64 f64 f64)
-      ("am_anim_project_resting" nil f64 f64 f64 f64)
-      ("am_anim_s_pick_detent" nil i64 f64 f64 f64 (*c f64) i64)
-      ("am_anim_s_hero_eval" nil i64 (*c "AmHeroRect") i64 (*c "AmHeroRect") i64 f64 (* "AmHeroRect") i64)
-      ("am_anim_s_to_fixed" nil i64 f64 i64)
+      ("am_anim_s_get_state" alien i64 (*c "AmAnimEngine") i64 "AmAnimHandle" (* f64) (* f64))
+      ("am_anim_s_spring_preset" alien i64 i64 (* "AmSpringConfig") i64)
+      ("am_anim_s_decay_default" alien i64 f64 (* "AmDecayConfig") i64)
+      ("am_anim_rubber_band" alien f64 f64 f64 f64)
+      ("am_anim_project_resting" alien f64 f64 f64 f64)
+      ("am_anim_s_pick_detent" alien i64 f64 f64 f64 (*c f64) i64)
+      ("am_anim_s_hero_eval" alien i64 (*c "AmHeroRect") i64 (*c "AmHeroRect") i64 f64 (* "AmHeroRect") i64)
+      ("am_anim_s_to_fixed" alien i64 f64 i64)
       ("am_anim_s_spring_start" nil "AmAnimHandle" (* "AmAnimEngine") i64 i64 i64 i64 f64 f64 f64 (*c "AmSpringConfig") i64)
       ("am_anim_s_spring_retarget" nil i64 (* "AmAnimEngine") i64 "AmAnimHandle" f64)
-      ("am_anim_s_decay_start" nil "AmAnimHandle" (* "AmAnimEngine") i64 i64 i64 i64 f64 f64 (*c "AmDecayConfig") i64)
-      ("am_anim_s_snap_detent" nil "AmAnimHandle" (* "AmAnimEngine") i64 i64 i64 i64 f64 f64 f64 (*c f64) i64
+      ("am_anim_s_decay_start" alien "AmAnimHandle" (* "AmAnimEngine") i64 i64 i64 i64 f64 f64 (*c "AmDecayConfig") i64)
+      ("am_anim_s_snap_detent" alien "AmAnimHandle" (* "AmAnimEngine") i64 i64 i64 i64 f64 f64 f64 (*c f64) i64
        (*c "AmSpringConfig") i64 (* u32))
-      ("am_anim_s_hero_start" nil "AmAnimHandle" (* "AmAnimEngine") i64 i64 (*c "AmHeroRect") i64 (*c "AmHeroRect") i64
+      ("am_anim_s_hero_start" alien "AmAnimHandle" (* "AmAnimEngine") i64 i64 (*c "AmHeroRect") i64 (*c "AmHeroRect") i64
        f64 f64 f64 (*c "AmSpringConfig") i64)
-      ("am_anim_s_hero_get_rect" nil i64 (*c "AmAnimEngine") i64 "AmAnimHandle" (* "AmHeroRect") i64)
+      ("am_anim_s_hero_get_rect" alien i64 (*c "AmAnimEngine") i64 "AmAnimHandle" (* "AmHeroRect") i64)
       ("am_anim_s_tick" nil i64 (* "AmAnimEngine") i64 i64 (* "AmAnimOut") i64)
-      ("am_anim_s_tick_spring" nil i64 (* "AmAnimEngine") i64 i64 (* "AmAnimOut") i64)
+      ("am_anim_s_tick_spring" alien i64 (* "AmAnimEngine") i64 i64 (* "AmAnimOut") i64)
       ("am_i_mob_in_range" phase0 bool i64)
       ("am_mob_add" phase0 bool i64 i64 (* i64))
       ("am_mob_sub" phase0 bool i64 i64 (* i64))
@@ -444,7 +445,7 @@
 
   ;; Build parts that a row's condition needs, as am_t_build names them: 1 for dev, 2 for the VM.
   (def- needs ((c any)) -> i64
-    (cond ((or (null c) (member c '(phase0))) 0) ((eq c 'dev) 1) ((eq c 'vm) 2) ((eq c 'both) 3)
+    (cond ((or (null c) (member c '(phase0 alien))) 0) ((eq c 'dev) 1) ((eq c 'vm) 2) ((eq c 'both) 3)
           (t (error (cat "touch_abi: unknown condition " (str c))))))
 
   ;; f, the address that am_t_fn found for name. 0 is an error unless the build leaves out a part that the function needs.

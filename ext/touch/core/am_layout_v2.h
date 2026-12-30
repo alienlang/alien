@@ -49,22 +49,15 @@ _Static_assert(AM_LAZY_ITEM_H_MIN == 16 && AM_LAZY_ITEM_H_MAX == 65536 && AM_LAZ
 #define AM_VARLIST_COORD_MAX       (INT64_C(1) << 46)
 #define AM_PRIM_MAX_EXTENT_Q4      INT64_C(1000000000)
 
-int32_t am_varlist_clamp_height(int32_t h);
+#ifndef AM_LAYOUT_V2_RECORDS_ONLY
 int am_varlist_init(AmVarList *vl, int32_t *heights_buf, int64_t *bit_buf, uint32_t cap, uint32_t count,
                     const int32_t *init_heights, int32_t default_h_q4);
-int am_varlist_set_height(AmVarList *vl, uint32_t idx, int32_t new_h_q4, int64_t *out_delta);
-int64_t am_varlist_prefix(const AmVarList *vl, uint32_t k);
-int64_t am_varlist_total_height(const AmVarList *vl);
-uint32_t am_varlist_find_offset(const AmVarList *vl, int64_t y_q4);
-int am_varlist_window(const AmVarList *vl, int64_t scroll_y_q4, int64_t viewport_h_q4,
-                      uint32_t overscan, AmVarListWindow *out);
-int64_t am_varlist_anchor_scroll(int64_t old_scroll_q4, int64_t anchor_old_y_q4, int64_t anchor_new_y_q4,
-                                 int64_t total_h_q4, int64_t viewport_h_q4);
 int am_varlist_set_height_anchored(AmVarList *vl, uint32_t idx, int32_t new_h_q4, uint32_t anchor_idx,
                                    int64_t old_scroll_q4, int64_t viewport_h_q4, int64_t *out_delta,
                                    int64_t *out_new_scroll);
 int am_varlist_window_checked(const AmVarList *vl, int64_t scroll_y_q4, int64_t viewport_h_q4,
                               uint32_t overscan, AmVarListWindow *out);
+#endif
 #endif
 
 #ifdef __cplusplus

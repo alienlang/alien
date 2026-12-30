@@ -268,13 +268,35 @@
       ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
       (t "x86-64-linux"))))
 
-;; Source of the engine, and the functions that am_anim.h declares.
+;; The shipped implementation.
 (def- engine-src () -> str "ext/touch/core/am_anim_abi.als")
-(def- entry-points () -> (list str)
-  (list "am_anim_s_init" "am_anim_s_active_count" "am_anim_s_is_active" "am_anim_s_cancel" "am_anim_s_get_state" "am_anim_s_spring_preset"
-        "am_anim_s_decay_default" "am_anim_rubber_band" "am_anim_project_resting" "am_anim_s_pick_detent" "am_anim_s_hero_eval"
-        "am_anim_s_to_fixed" "am_anim_s_spring_start" "am_anim_s_spring_retarget" "am_anim_s_decay_start" "am_anim_s_snap_detent"
-        "am_anim_s_hero_start" "am_anim_s_hero_get_rect" "am_anim_s_tick" "am_anim_s_tick_spring"))
+
+;; Independent ABI inventory: result followed by ordered parameters, including the byte-slice base/length pairs.
+(def- leaf-signatures () -> (list (list str))
+  '(("am_anim_s_init" "int64_t" "uint8_t*" "int64_t")
+    ("am_anim_s_active_count" "int64_t" "constuint8_t*" "int64_t")
+    ("am_anim_s_is_active" "int64_t" "constuint8_t*" "int64_t" "int64_t")
+    ("am_anim_s_cancel" "int64_t" "uint8_t*" "int64_t" "int64_t")
+    ("am_anim_s_get_state" "int64_t" "constuint8_t*" "int64_t" "int64_t" "double*" "double*")
+    ("am_anim_s_spring_preset" "int64_t" "int64_t" "uint8_t*" "int64_t")
+    ("am_anim_s_decay_default" "int64_t" "double" "uint8_t*" "int64_t")
+    ("am_anim_rubber_band" "double" "double" "double" "double")
+    ("am_anim_project_resting" "double" "double" "double" "double")
+    ("am_anim_s_pick_detent" "int64_t" "double" "double" "double" "constuint8_t*" "int64_t")
+    ("am_anim_s_hero_eval" "int64_t" "constuint8_t*" "int64_t" "constuint8_t*" "int64_t" "double" "uint8_t*" "int64_t")
+    ("am_anim_s_to_fixed" "int64_t" "double" "int64_t")
+    ("am_anim_s_spring_start" "int64_t" "uint8_t*" "int64_t" "int64_t" "int64_t" "int64_t"
+     "double" "double" "double" "constuint8_t*" "int64_t")
+    ("am_anim_s_spring_retarget" "int64_t" "uint8_t*" "int64_t" "int64_t" "double")
+    ("am_anim_s_decay_start" "int64_t" "uint8_t*" "int64_t" "int64_t" "int64_t" "int64_t"
+     "double" "double" "constuint8_t*" "int64_t")
+    ("am_anim_s_snap_detent" "int64_t" "uint8_t*" "int64_t" "int64_t" "int64_t" "int64_t"
+     "double" "double" "double" "constuint8_t*" "int64_t" "constuint8_t*" "int64_t" "uint32_t*")
+    ("am_anim_s_hero_start" "int64_t" "uint8_t*" "int64_t" "int64_t" "constuint8_t*" "int64_t" "constuint8_t*" "int64_t"
+     "double" "double" "double" "constuint8_t*" "int64_t")
+    ("am_anim_s_hero_get_rect" "int64_t" "constuint8_t*" "int64_t" "int64_t" "uint8_t*" "int64_t")
+    ("am_anim_s_tick" "int64_t" "uint8_t*" "int64_t" "int64_t" "uint8_t*" "int64_t")
+    ("am_anim_s_tick_spring" "int64_t" "uint8_t*" "int64_t" "int64_t" "uint8_t*" "int64_t")))
 
 ;; Run a command that must succeed, and return its output.
 (def- must ((argv (list str)) (label str)) -> str !exec
@@ -286,24 +308,12 @@
 
 ;; Remove the parameter identifier but retain qualifiers, integer width/signedness and pointer type.
 (def- param-type ((p str)) -> str
-  (let* ((text (s/trim p)) (star (s/last-index-of text "*")) (space (s/last-index-of text " ")))
-    (cond (star (s/replace-all (sub text 0 (+ star 1)) " " "")) (space (sub text 0 space)) (t text))))
-
-;; The only substitutions from the pinned host types to the compiler's byte-slice ABI.
-(def- leaf-type ((ty str)) -> str
-  (cond
-    ((equal ty "AmAnimHandle") "int64_t")
-    ((member ty '("constAmAnimEngine*" "constAmHeroRect*" "constAmSpringConfig*" "constAmDecayConfig*" "constdouble*")) "constuint8_t*")
-    ((member ty '("AmAnimEngine*" "AmSpringConfig*" "AmDecayConfig*" "AmHeroRect*" "AmAnimOut*")) "uint8_t*")
-    (t ty)))
+  (let* ((tokens (reverse (s/split-ws (s/replace-all p "*" " * ")))))
+    (s/join-nonempty (reverse (cdr tokens)) "")))
 
 ;; Read types in source order from the comma-delimited parameter declarations.
 (def- param-types ((ps (list str))) -> (list str)
   (if (null ps) nil (cons (param-type (car ps)) (param-types (cdr ps)))))
-
-;; Normalize the host spellings across the entire signature.
-(def- leaf-types ((ts (list str))) -> (list str)
-  (if (null ts) nil (cons (leaf-type (car ts)) (leaf-types (cdr ts)))))
 
 ;; Read the full result and ordered parameter types of the named declaration.
 (def- signature ((txt str) (name str)) -> (list str)
@@ -312,12 +322,39 @@
       (let* ((p (+ a (+ (len name) 2))) (start (+ 1 (or (s/last-index-of (sub txt 0 a) "\n") -1))))
         (cons (s/trim (sub txt start a)) (param-types (s/split-str (sub txt p (string-find txt ")" p)) ",")))))))
 
-;; Compare the exact types after accounting for the C convenience types pinned by touch_abi_check.aln.
-(def- check-signatures ((label str) (want str) (got str) (names (list str))) -> i64
-  (if (null names) 0
-    (let ((a (leaf-types (signature want (car names)))) (b (signature got (car names))))
-      (check (and (not (null a)) (equal a b)) (cat label ": " (car names) " is " (str b) ", expected " (str a)))
-      (check-signatures label want got (cdr names)))))
+;; Compare the full result and ordered parameters with the independent ABI inventory.
+(def- check-signatures ((label str) (want (list (list str))) (got str)) -> i64
+  (if (null want) 0
+    (let* ((row (car want)) (name (car row)) (types (signature got name)))
+      (check (equal (cdr row) types) (cat label ": " name " is " (str types) ", expected " (str (cdr row))))
+      (check-signatures label (cdr want) got))))
+
+;; The only permitted C host substitutions, keyed by function and type slot (return = 0).
+(def- host-slots () -> (list (list any))
+  '(("am_anim_s_init" (1 "AmAnimEngine*" "uint8_t*"))
+    ("am_anim_s_active_count" (1 "constAmAnimEngine*" "constuint8_t*"))
+    ("am_anim_s_cancel" (1 "AmAnimEngine*" "uint8_t*") (3 "AmAnimHandle" "int64_t"))
+    ("am_anim_s_spring_start" (0 "AmAnimHandle" "int64_t") (1 "AmAnimEngine*" "uint8_t*")
+      (9 "constAmSpringConfig*" "constuint8_t*"))
+    ("am_anim_s_spring_retarget" (1 "AmAnimEngine*" "uint8_t*") (3 "AmAnimHandle" "int64_t"))
+    ("am_anim_s_tick" (1 "AmAnimEngine*" "uint8_t*") (4 "AmAnimOut*" "uint8_t*"))))
+
+;; All other result and argument types must agree verbatim.
+(def- host-types-match? ((host (list str)) (leaf (list str)) (slots (list any)) (i i64)) -> bool
+  (cond ((null host) (and (null leaf) (null slots)))
+        ((null leaf) nil)
+        ((and (not (null slots)) (= (car (car slots)) i))
+         (and (equal (car host) (cadr (car slots))) (equal (car leaf) (nth 2 (car slots)))
+              (host-types-match? (cdr host) (cdr leaf) (cdr slots) (+ i 1))))
+        (t (and (equal (car host) (car leaf)) (host-types-match? (cdr host) (cdr leaf) slots (+ i 1))))))
+
+;; Compare the live compatibility header with the compiler's output, independently of touch_abi.aln.
+(def- check-host-signatures ((label str) (rows (list (list any))) (host str) (leaf str)) -> i64
+  (if (null rows) 0
+    (let* ((row (car rows)) (name (car row)) (a (signature host name)) (b (signature leaf name)))
+      (check (and (not (null a)) (not (null b)) (host-types-match? a b (cdr row) 0))
+             (cat label ": am_anim.h vs emitted header for " name ": " (str a) " vs " (str b)))
+      (check-host-signatures label (cdr rows) host leaf))))
 
 ;; Compare live animation declarations and layouts without linking the floating-point helpers.
 (def- verify-animation-abi ((cc str)) -> i64 (!io !exec)
@@ -333,30 +370,41 @@
       (check-syntax cc (cdr flags) file))))
 
 ;; Check the emitted declarations for each target at this optimization level.
-(def- check-target-headers ((dir str) (cc str) (stem str) (specs (list (tuple str (list str) i64 i64))) (want str)) -> i64 (!exec !fs-ro)
+(def- check-target-headers ((dir str) (cc str) (stem str) (specs (list (tuple str (list str) i64 i64)))
+                            (want (list (list str))) (host str) (wasm str)) -> i64 (!exec !fs-ro)
   (if (null specs) 0
-    (let* ((target (at (car specs) 0)) (hdr (cat dir "/" stem "_" target ".h")))
-      (check-signatures (cat stem " " target) want (read-file hdr) (entry-points))
+    (let* ((target (at (car specs) 0)) (hdr (cat dir "/" stem "_" target ".h")) (label (cat stem " " target))
+           (leaf (read-file hdr)))
+      (check-signatures label want leaf)
+      (check-host-signatures label (host-slots) (if (equal target "wasm32-none") wasm host) leaf)
       (check-syntax cc (list (list "-std=c11" "-Wpedantic" "-x" "c")) hdr)
-      (check-target-headers dir cc stem (cdr specs) want))))
+      (check-target-headers dir cc stem (cdr specs) want host wasm))))
+
+;; Use the same independent inventory for the object audit and signature checks.
+(def- entry-points ((rows (list (list str)))) -> (list str)
+  (if (null rows) nil (cons (car (car rows)) (entry-points (cdr rows)))))
 
 ;; Symbols, headers and reserved registers on the 8 shipped targets. Returns the number of skipped checks.
-(def- check-profile ((dir str) (cc str) (opt str)) -> i64 (!io !fs-ro !exec)
-  (let* ((specs (oa/target-specs)) (stem (cat "anim" opt)) (want (read-file "ext/touch/core/am_anim.h")))
-    (check (= (oa/run-targets "build/alien" (vec (engine-src) stem (vec "am_anim_" (entry-points))
+(def- check-profile ((dir str) (cc str) (opt str) (host str) (wasm str)) -> i64 (!io !fs-ro !exec)
+  (let* ((specs (oa/target-specs)) (stem (cat "anim" opt)) (want (leaf-signatures)))
+    (check (= (len want) 20) "animation ABI signature inventory")
+    (check (= (oa/run-targets "build/alien" (vec (engine-src) stem (vec "am_anim_" (entry-points want))
                        (list opt "--allow-fp-simd" "--verify-ir")) dir specs 0) 0) (cat opt " engine objects"))
-    (check-target-headers dir cc stem specs want)
-    (print (cat "[PASS] animation engine " opt ": 20 hidden entry points, zero undefined symbols and exact headers on 8 targets"))
+    (check-target-headers dir cc stem specs want host wasm)
+    (print (cat "[PASS] animation engine " opt ": 20 hidden entry points, zero undefined symbols and exact headers on 8 targets (6 live host matches)"))
     (let ((r (oa/check-a64-regs dir stem))) (check (>= r 0) "reserved registers") r)))
 
-;; Compare all three ABIs and co-include the actual XCFramework and animation headers.
+;; Check remaining native declarations and co-include the actual XCFramework and animation headers.
 (def- check-targets ((dir str) (cc str)) -> i64 (!io !fs-ro !exec)
   (let ((hdr (cat dir "/am_core_leaf_s.h")))
     (must (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/touch/ios/build_leaf_xcframework.aln" "--headers-only" hdr)
           "XCFramework header generator")
     (check-syntax cc (list (list "-std=c11" "-Wpedantic" "-include" hdr "-include" "am_anim.h" "-x" "c")) "/dev/null")
-    (print "[PASS] animation C11 declarations on 3 ABIs; XCFramework and animation headers co-include")
-    (+ (verify-animation-abi cc) (check-profile dir cc "-O2") (check-profile dir cc "-Os"))))
+    (print "[PASS] native animation C11 declarations; XCFramework and animation headers co-include")
+    (let* ((argv (list cc "-E" "-P" "-ffreestanding" "-x" "c" "ext/touch/core/am_anim.h"))
+           (host (must argv "native am_anim.h"))
+           (wasm (must (append argv (list "--target=wasm32")) "Wasm32 am_anim.h")))
+      (+ (check-profile dir cc "-O2" host wasm) (check-profile dir cc "-Os" host wasm) (verify-animation-abi cc)))))
 
 ;; ---- The same work on each target ----
 

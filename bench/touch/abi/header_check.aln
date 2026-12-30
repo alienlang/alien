@@ -1,6 +1,7 @@
 ;;; Live header inspection without generating a C translation unit or assertion.
 (module abi.header_check
   (import sh :as sh)
+  (import str :as s)
   (import abi.toolchain :as tc)
   (export check-app check-engine check-anim check-edit
           inspect-app inspect-engine inspect-anim inspect-edit dump record-key
@@ -204,15 +205,17 @@
         (if (member "-DAM_TEST_WITH_IOS" flags) '("-include" "am_ios_reconciler.h") nil)
         (if (member "-DAM_TEST_WITH_POSIX" flags) '("-D_GNU_SOURCE" "-include" "time.h") '("-D_POSIX_C_SOURCE=200809L")))))
 
-  ;; Inspect live declarations, never synthesized C or an executable adapter.
-  (def dump ((cc str) (flags (list str)) (options (list str))) -> str (!exec !io)
-    (if (equal cc "")
-      ""
+  ;; Inspect declarations, never synthesized C or an executable adapter.
+  (def- inspect-headers ((cc str) (flags (list str))) -> str (!exec !io)
+    (if (equal cc "") ""
       (let ((r (sh/exec-cmd (append (list cc "-std=c11" "-Iext/touch/core" "-Iext/touch/ios")
-                                    flags (headers flags) options '("-x" "c" "/dev/null")) "")))
-        (if (fx= (at r 0) 0)
-          (at r 1)
+                                    flags '("-x" "c" "/dev/null")) "")))
+        (if (fx= (at r 0) 0) (at r 1)
           (progn (print-err (cat "[FAIL] live ABI header inspection: " (at r 2))) "")))))
+
+  ;; Read the compatibility headers selected by the caller.
+  (def dump ((cc str) (flags (list str)) (options (list str))) -> str (!exec !io)
+    (inspect-headers cc (append flags (headers flags) options)))
 
   ;; Verify the envelope offsets and widths shared by the hosted drivers.
   (def- envelopes ((d str)) -> bool (!fs-ro !io)
@@ -527,21 +530,21 @@
       ("am_ammr_write_header" "int" "uint8_t *" "size_t" "uint16_t" "uint64_t" "uint32_t" "uint32_t")
       ("clock_gettime" "int" "clockid_t" "struct timespec *")))
 
-  ;; Expected C prototypes for anim_bench.aln.
+  ;; Expected libc and compiler-emitted leaf prototypes for anim_bench.aln.
   (def anim-slots () -> (list (list str))
     '(("malloc" "void *" "size_t") ("free" "void" "void *") ("clock_gettime" "int" "clockid_t" "struct timespec *")
-      ("am_anim_s_init" "int64_t" "AmAnimEngine *" "int64_t")
-      ("am_anim_s_tick" "int64_t" "AmAnimEngine *" "int64_t" "int64_t" "AmAnimOut *" "int64_t")
-      ("am_anim_s_spring_preset" "int64_t" "int64_t" "AmSpringConfig *" "int64_t")
-      ("am_anim_s_decay_default" "int64_t" "double" "AmDecayConfig *" "int64_t")
-      ("am_anim_s_spring_start" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "int64_t" "int64_t"
-        "double" "double" "double" "const AmSpringConfig *" "int64_t")
-      ("am_anim_s_decay_start" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "int64_t" "int64_t"
-        "double" "double" "const AmDecayConfig *" "int64_t")
-      ("am_anim_s_snap_detent" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "int64_t" "int64_t"
-        "double" "double" "double" "const double *" "int64_t" "const AmSpringConfig *" "int64_t" "uint32_t *")
-      ("am_anim_s_hero_start" "AmAnimHandle" "AmAnimEngine *" "int64_t" "int64_t" "const AmHeroRect *" "int64_t"
-        "const AmHeroRect *" "int64_t" "double" "double" "double" "const AmSpringConfig *" "int64_t")))
+      ("am_anim_s_init" "int64_t" "uint8_t *" "int64_t")
+      ("am_anim_s_tick" "int64_t" "uint8_t *" "int64_t" "int64_t" "uint8_t *" "int64_t")
+      ("am_anim_s_spring_preset" "int64_t" "int64_t" "uint8_t *" "int64_t")
+      ("am_anim_s_decay_default" "int64_t" "double" "uint8_t *" "int64_t")
+      ("am_anim_s_spring_start" "int64_t" "uint8_t *" "int64_t" "int64_t" "int64_t" "int64_t"
+        "double" "double" "double" "const uint8_t *" "int64_t")
+      ("am_anim_s_decay_start" "int64_t" "uint8_t *" "int64_t" "int64_t" "int64_t" "int64_t"
+        "double" "double" "const uint8_t *" "int64_t")
+      ("am_anim_s_snap_detent" "int64_t" "uint8_t *" "int64_t" "int64_t" "int64_t" "int64_t"
+        "double" "double" "double" "const uint8_t *" "int64_t" "const uint8_t *" "int64_t" "uint32_t *")
+      ("am_anim_s_hero_start" "int64_t" "uint8_t *" "int64_t" "int64_t" "const uint8_t *" "int64_t"
+        "const uint8_t *" "int64_t" "double" "double" "double" "const uint8_t *" "int64_t")))
 
   ;; Alien-owned link leaves referenced by anim_bench.aln.
   (def anim-leaves () -> (list str) '("bench_abi_clock_id"))
@@ -562,13 +565,19 @@
     (cond
       ((equal ty "c-ptr") (fx>= (string-find header "*" 0) 0))
       ((equal ty "u16") (equal header "uint16_t"))
-      ((equal ty "u32") (not (null (member header '("uint32_t" "AmAnimHandle")))))
+      ((equal ty "u32") (equal header "uint32_t"))
       ((equal ty "u64") (not (null (member header '("uint64_t" "size_t")))))
       ((equal ty "i32") (not (null (member header '("int32_t" "int" "clockid_t")))))
       ((equal ty "i64") (equal header "int64_t"))
       ((equal ty "f64") (equal header "double"))
       ((equal ty "void") (equal header "void"))
       (t nil)))
+
+  ;; The benchmark reads the packed 32-bit handle from the low bits of those four native result registers.
+  (def- host-return-match? ((name str) (driver str) (header str)) -> bool
+    (if (member name '("am_anim_s_spring_start" "am_anim_s_decay_start" "am_anim_s_snap_detent" "am_anim_s_hero_start"))
+      (and (equal driver "u32") (equal header "int64_t"))
+      (c-type-match? driver header)))
 
   ;; Collect normalized strings in linear time from constant-time indexed reads.
   (def- collect-source ((n i64) (read-at (fn (i64) str)) (acc (list str))) -> (list str)
@@ -633,7 +642,7 @@
                   (if (null row)
                     (progn (fail-msg diag (cat "unchecked host extern: " name)) nil)
                     (let* ((ret-s (str ret)) (ret-c (cadr row)))
-                      (if (not (c-type-match? ret-s ret-c))
+                      (if (not (host-return-match? name ret-s ret-c))
                         (progn (fail-msg diag (cat "host ABI return mismatch on " name ": " ret-s " / " ret-c)) nil)
                         (let ((arg-str (check-c-args name (source-args (str args)) (cddr row) nil diag)))
                           (if (null arg-str)
@@ -694,6 +703,77 @@
                (or release (macros-ok m (list "#define AM_RELOAD_KEY_BYTES 32U" "#define AM_RELOAD_NONCE_BYTES 16U"
                                               "#define AM_RELOAD_REQ_HDR (16U + 8U + 4U + 32U)") t)))))))
 
+  ;; Prefer the checkout compiler as run_touch_bench does; resolve PATH before sys-exec.
+  (def- host-alien () -> str (!exec !fs-ro)
+    (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "")))
+
+  ;; Emit a real header; discard the object after the compiler facts have been inspected.
+  (def- emit-anim-header ((alien str) (out str) (src str) (options (list str)) (input str)) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd (append (list alien "--alien-s" "--target" "x86-64-linux" "-O2") options
+                                 (list "--file" src "--emit-header" out "--out-obj" (cat out ".o"))) input)))
+      (or (fx= (at r 0) 0) (fail-msg t (cat "animation header emission: " (at r 2))))))
+
+  ;; Translate only the exact emitted type at each listed result/argument slot (return = 0).
+  (def- anim-host-slots () -> (list (list any))
+    '(("am_anim_s_init" (1 "uint8_t *" "AmAnimEngine *"))
+      ("am_anim_s_active_count" (1 "const uint8_t *" "const AmAnimEngine *"))
+      ("am_anim_s_cancel" (1 "uint8_t *" "AmAnimEngine *") (3 "int64_t" "AmAnimHandle"))
+      ("am_anim_s_spring_start" (0 "int64_t" "AmAnimHandle") (1 "uint8_t *" "AmAnimEngine *")
+        (9 "const uint8_t *" "const AmSpringConfig *"))
+      ("am_anim_s_spring_retarget" (1 "uint8_t *" "AmAnimEngine *") (3 "int64_t" "AmAnimHandle"))
+      ("am_anim_s_tick" (1 "uint8_t *" "AmAnimEngine *") (4 "uint8_t *" "AmAnimOut *"))))
+
+  ;; Obtain the spelled function type from the live compiler AST, not the driver table.
+  (def- anim-ast-type ((lines (list str)) (needle str)) -> str
+    (if (null lines) ""
+      (let* ((line (car lines)) (pos (string-find line needle 0)))
+        (if (and (fx>= pos 0) (has-sub line "FunctionDecl "))
+          (let* ((start (fx+ pos (len needle))) (end (string-find line "'" start)))
+            (if (fx>= end start) (sub line start end) ""))
+          (anim-ast-type (cdr lines) needle)))))
+
+  ;; Missing or changed substitution slots fail closed; all unlisted types pass through unchanged.
+  (def- adapt-anim-types ((types (list str)) (slots (list any)) (i i64) (acc (list str))) -> (list str)
+    (cond ((null types) (if (null slots) (reverse acc) nil))
+          ((and (not (null slots)) (fx= (car (car slots)) i))
+           (if (equal (car types) (cadr (car slots)))
+             (adapt-anim-types (cdr types) (cdr slots) (fx+ i 1) (cons (nth 2 (car slots)) acc)) nil))
+          (t (adapt-anim-types (cdr types) slots (fx+ i 1) (cons (car types) acc)))))
+
+  ;; Check each native declaration against the emitted signature, not a second hand-written prototype.
+  (def- anim-host-fns-ok ((host (list str)) (leaf (list str)) (rows (list (list any)))) -> bool !io
+    (if (null rows) t
+      (let* ((row (car rows)) (name (car row)) (sig (anim-ast-type leaf (cat " " name " '")))
+             (open (string-find sig "(" 0)) (end (string-find sig ")" 0))
+             (types (if (and (fx> open 0) (fx= end (fx- (len sig) 1)))
+                      (adapt-anim-types (cons (trim (sub sig 0 open))
+                        (s/split-str (sub sig (fx+ open 1) end) ", ")) (cdr row) 0 nil) nil)))
+        (if (null types) (fail-msg t (cat "missing or unexpected emitted signature: " name " '" sig "'"))
+          (and (fns-lines-ok host (list (cons name (cat (car types) " (" (string-join (cdr types) ", ") ")"))) "" t)
+               (anim-host-fns-ok host leaf (cdr rows)))))))
+
+  ;; Bench declarations, retained host prototypes and decay storage are checked against their Alien-S owners.
+  (def- inspect-anim-leaf ((c str) (flags (list str)) (macros str) (protos (list (pair str str)))) -> bool (!io !exec !fs-ro)
+    (let ((dir (sh/mktemp-dir "touch-bench-anim-abi")))
+      (if (null dir) (fail-msg t "cannot create an animation ABI scratch directory")
+        (let* ((alien (host-alien)) (anim (cat dir "/anim.h")) (layouts (cat dir "/layouts.h"))
+               (src (cat (read-file "ext/touch/core/am_layouts.als")
+                         "\n(def bench_layout_probe () -> i64 (return (sizeof AmDecayConfig)))\n"))
+               (ast-opts '("-Xclang" "-ast-dump" "-fsyntax-only"))
+               (ok (and (or (not (equal alien "")) (fail-msg t "alien compiler not found in build/ or PATH"))
+                        (emit-anim-header alien anim "ext/touch/core/am_anim_abi.als" '("--hidden" "--allow-fp-simd" "--verify-ir") "")
+                        (emit-anim-header alien layouts "/dev/stdin" '("--emit-struct-defs") src)
+                        (let ((leaf (split-lines (inspect-headers c (append flags (cons "-include" (cons anim ast-opts))))))
+                              (host (split-lines (dump c (cons "-DAM_TEST_ONLY_ANIM" flags) ast-opts))))
+                          (and (fns-lines-ok leaf protos macros t) (anim-host-fns-ok host leaf (anim-host-slots))))
+                        (record-ok (inspect-headers c (list "--target=x86_64-linux-gnu" "-ffreestanding" "-include" layouts
+                                                           "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only"))
+                                   "struct amdecayconfig" 56
+                                   '("16 | double min_bound" "24 | double max_bound" "48 | uint8_t has_bounds" "49 | uint8_t bounce_back")
+                                   "AmDecayConfig" t)))
+               (clean (sh/rm-rf dir)))
+          (and clean ok)))))
+
   ;; Check live animation record fields, timespec, CLOCK_MONOTONIC, and live host extern declarations.
   (def inspect-anim ((c str) (want-clock i64)) -> bool (!io !exec !fs-ro)
     (progn
@@ -702,17 +782,16 @@
         (let ((protos (host-prototypes "bench/touch/anim_bench.aln" (anim-slots) (anim-leaves) 12 t)))
           (if (null protos)
             nil
-            (let* ((flags (list "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM"
-                                "-D_POSIX_C_SOURCE=200809L" "-include" "stdlib.h" "-include" "time.h"))
+            (let* ((posix '("-D_POSIX_C_SOURCE=200809L" "-include" "stdlib.h" "-include" "time.h"))
+                   (flags (cons "-DAM_TEST_ONLY_ANIM" posix))
                    (d (dump c flags (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only")))
                    (m (dump c flags (list "-dM" "-E")))
                    (e (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=AM_" "-fsyntax-only")))
                    (ts-ast (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=timespec" "-fsyntax-only")))
                    (clk-ast (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=clockid_t" "-fsyntax-only")))
-                   (cm-ast (fetch-clock-ast c flags m))
-                   (ast (dump c flags (list "-Xclang" "-ast-dump" "-fsyntax-only"))))
+                   (cm-ast (fetch-clock-ast c flags m)))
               (and (not (equal d "")) (not (equal m "")) (not (equal e ""))
-                   (not (equal ts-ast "")) (not (equal clk-ast "")) (not (equal ast ""))
+                   (not (equal ts-ast "")) (not (equal clk-ast ""))
                    (clock-monotonic-ok m cm-ast want-clock t)
                    (timespec-ok d ts-ast m t)
                    (clockid-ok clk-ast m t)
@@ -721,9 +800,6 @@
                      (list "0 | uint16_t slot" "2 | uint16_t generation") "AmAnimHandle" t)
                    (record-ok d (record-key "ext/touch/core/am_anim.h" "AmSpringConfig") 40
                      (list "24 | double pos_eps" "32 | double vel_eps") "AmSpringConfig" t)
-                   (record-ok d (record-key "ext/touch/core/am_anim.h" "AmDecayConfig") 56
-                     (list "16 | double min_bound" "24 | double max_bound"
-                           "48 | _Bool has_bounds" "49 | _Bool bounce_back") "AmDecayConfig" t)
                    (record-ok d (record-key "ext/touch/core/am_anim.h" "AmHeroRect") 24
                      (list "0 | float x" "4 | float y" "8 | float w" "12 | float h"
                            "16 | float radius" "20 | float opacity") "AmHeroRect" t)
@@ -731,7 +807,7 @@
                      (list "8 | int32_t value") "AmAnimOut" t)
                    (enum-ok e "AM_ANIM_FMT_Q4" 0 t)
                    (macros-ok m (list "#define AM_ANIM_MAX_SLOTS 64U") t)
-                   (fns-ok ast protos m t))))))))
+                   (inspect-anim-leaf c posix m protos))))))))
 
   ;; Public entry points validate the exact caller driver; suites use inspect-* after resolving once.
   (def check-app ((cc str) (release bool)) -> bool (!io !exec !fs-ro)

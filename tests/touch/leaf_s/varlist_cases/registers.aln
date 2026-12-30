@@ -1,5 +1,5 @@
-;;; Call the variable-height list API of am_layout_v2.h the way a 64-bit C caller may: with garbage above every int32_t
-;;; and uint32_t argument in its register. test_layout_v2_leaf_s.aln links this driver to the leaf and to its mutants.
+;;; Call the varlist leaves with garbage above each historically narrow 32-bit argument, as a 64-bit C caller may pass.
+;;; test_layout_v2_leaf_s.aln pins the whole-register declarations from --emit-header and links this driver to the leaf and its mutants.
 ;;; Exits with the number of the first check that fails.
 
 (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)

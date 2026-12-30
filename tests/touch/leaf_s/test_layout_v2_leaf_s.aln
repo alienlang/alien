@@ -126,23 +126,16 @@
     (print (cat "[PASS] layout_v2 leaf " opt ": garbage above every narrow argument is ignored"))
     drv))
 
-;; Keep the narrow compatibility prototypes pinned independently of the compiler's whole-register declarations.
+;; Keep the three live JNI prototypes pinned separately from the whole-register exports.
 (def- varlist-c-abi () -> (list (tuple str str (list str)))
-  (list (vec "am_varlist_clamp_height" "int32_t" '("int32_t"))
-        (vec "am_varlist_init" "int"
+  (list (vec "am_varlist_init" "int"
              '("AmVarList *" "int32_t *" "int64_t *" "uint32_t" "uint32_t" "const int32_t *" "int32_t"))
-        (vec "am_varlist_set_height" "int" '("AmVarList *" "uint32_t" "int32_t" "int64_t *"))
-        (vec "am_varlist_prefix" "int64_t" '("const AmVarList *" "uint32_t"))
-        (vec "am_varlist_total_height" "int64_t" '("const AmVarList *"))
-        (vec "am_varlist_find_offset" "uint32_t" '("const AmVarList *" "int64_t"))
-        (vec "am_varlist_window" "int" '("const AmVarList *" "int64_t" "int64_t" "uint32_t" "AmVarListWindow *"))
-        (vec "am_varlist_anchor_scroll" "int64_t" '("int64_t" "int64_t" "int64_t" "int64_t" "int64_t"))
         (vec "am_varlist_set_height_anchored" "int"
              '("AmVarList *" "uint32_t" "int32_t" "uint32_t" "int64_t" "int64_t" "int64_t *" "int64_t *"))
         (vec "am_varlist_window_checked" "int"
              '("const AmVarList *" "int64_t" "int64_t" "uint32_t" "AmVarListWindow *"))))
 
-;; Canonical --emit-header prototypes emitted by am_layout_leaf_s.als for those same 10 exports.
+;; Pin all 10 exports to the canonical --emit-header prototypes, not to the compatibility header.
 (def- varlist-leaf-abi () -> (list (tuple str str (list str)))
   (list (vec "am_varlist_clamp_height" "ptrdiff_t" '("size_t"))
         (vec "am_varlist_init" "ptrdiff_t"
@@ -229,7 +222,7 @@
   (let* ((label "layout_v2 compatibility header")
          (got (collect-varlist-protos (s/split-str (compat/public-protos cc) ";") label nil)))
     (check-proto-table label got (varlist-c-abi))
-    (print "[PASS] layout_v2 C header prototypes: 10/10 exact (return, arity, width, signedness, const, ptr)")
+    (print "[PASS] layout_v2 JNI header prototypes: 3/3 exact (return, arity, width, signedness, const, ptr)")
     t))
 
 ;; Verify the exact C field types and order emitted for the two host-visible layouts.

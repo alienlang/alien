@@ -99,9 +99,9 @@
         ((eq condition 'both) (= bits 0))
         (t (error (cat "unknown ABI build condition " (str condition))))))
 
-;; The animation-only adapter included only am_anim.h, including its Wasm-specific handle.
+;; Only records that still have C declarations belong to the standalone animation check.
 (def- anim-record? ((name str)) -> bool
-  (member name '("AmAnimEngine" "AmAnimOut" "AmAnimHandle" "AmSpringConfig" "AmDecayConfig" "AmHeroRect")))
+  (member name '("AmAnimEngine" "AmAnimOut" "AmAnimHandle" "AmSpringConfig" "AmHeroRect")))
 
 ;; These former inline C helpers now belong only to the Phase 0 Alien-S adapter.
 (def- retired-helper? ((name str)) -> bool
@@ -112,7 +112,7 @@
   (if (null rows) nil
     (let* ((r (car rows)) (keep (if (eq phase 'anim)
                          (cond ((eq which 'record) (anim-record? (car r)))
-                               ((eq which 'fn) (s/starts-with (car r) "am_anim_")) (t nil))
+                               ((eq which 'fn) (and (not (eq (nth 1 r) 'alien)) (s/starts-with (car r) "am_anim_"))) (t nil))
                          (built? (nth 1 r) bits phase)))
            (tail (selected (cdr rows) phase bits which)))
       (if (and keep (not (and (eq which 'fn) (retired-helper? (car r))))) (cons r tail) tail))))
@@ -213,8 +213,8 @@
 ;; Exact baseline counts from preprocessing the former assertions, per active build.
 (def- expected-counts ((phase sym) (bits i64) (wasm bool)) -> (list i64)
   (cond ((eq phase 'phase0) '(2 7 42 28))
-        ((eq phase 'anim) (if wasm '(6 32 0 20) '(6 34 0 20)))
-        (t (nth bits '((49 351 56 73) (45 341 54 55) (49 351 56 64) (45 341 54 54))))))
+        ((eq phase 'anim) (if wasm '(5 24 0 6) '(5 26 0 6)))
+        (t (nth bits '((48 343 56 59) (44 333 54 41) (48 343 56 50) (44 333 54 40))))))
 
 ;; Each header is forced into the compiler's input in dependency order.
 (def- includes ((names (list str))) -> (list str)
@@ -258,7 +258,8 @@
 (def- alien-drift-rows () -> (list any)
   '((size "AmAmbpStreamReader" 36) (member "AmAmbsHostGate" "applied_seq" 56 i32) (member "AmAmbsHostGate" "has_inflight" 68 u8)
     (size "AmIosIndexEntry" 9) (member "AmIosIndexEntry" "value" 0 u32) (member "AmNativeServiceArgs" "has_url" 2 u16)
-    (member "AmNativeServiceArgs" "text_len" 7952 size)))
+    (member "AmNativeServiceArgs" "text_len" 7952 size)
+    (size "AmDecayConfig" 50) (member "AmDecayConfig" "max_bound" 16 f64) (member "AmDecayConfig" "has_bounds" 48 u16)))
 
 ;; A valid baseline must reject each mutated offset, size, type, value or prototype.
 (def- drift-rejected? ((info dw/Info) (ptr i64) (alien bool) (m (map str str)) (decls (map str (list any))) (r any)) -> bool
@@ -325,6 +326,10 @@
   (let ((rows (macro-rows cs)))
     (if (null rows) nil (list (list 'value (car (car rows)) (+ 1 (nth 2 (car rows)))) (list 'gone (car (car rows)))))))
 
+;; On Wasm32 the handle is a scalar, not a struct passed indirectly or returned through sret.
+(def- wasm-handle-row ((r any)) -> any
+  (if (equal (car r) "AmAnimHandle") '("AmAnimHandle" nil 8) r))
+
 ;; Read actual C declarations and compare the selected baseline. No generated C is compiled.
 (def- check-c ((dir str) (cc h/Compiler) (tb any) (label str) (flags (list str)) (phase sym) (bits i64) (wasm bool))
   -> i64 (!exec !fs-ro !io)
@@ -336,10 +341,13 @@
          (queries (cons "__SIZEOF_POINTER__" (constant-names (append cs pins))))
          (m (h/expanded-macros name flags queries)) (ptr (or (dw/integer (get-or m "__SIZEOF_POINTER__" "")) -1))
          (fns (selected (nth 2 tb) phase bits 'fn)) (enums (if (eq phase 'full) 2 0))
-         (rs (if wasm (probe/each (lambda ((r any)) -> any (if (equal (car r) "AmAnimHandle") '("AmAnimHandle" nil 8) r)) rs) rs))
+         (rs (if wasm (probe/each wasm-handle-row rs) rs))
          (actual (counts rs cs fns enums))
          (bad (+ (same (cat label " row counts") (expected-counts phase bits wasm) actual)
                  (same (cat label " pointer width") (if wasm 4 8) ptr)
+                 (if (and wasm full)
+                   (same "Wasm32 AmAnimHandle scalar type" (dw/type-by-name info "int64_t")
+                         (dw/value-type info (record-id info "AmAnimHandle"))) 0)
                  (sum-check (lambda ((r any)) -> i64 (if full (check-record info ptr nil r) 0)) rs 0)
                  (sum-check (lambda ((r any)) -> i64 (if full (check-constant m info ptr r) (check-macro m info r))) cs 0)
                  (sum-check (lambda ((r any)) -> i64 (if full (check-kind m r) 0)) (append cs pins) 0)
@@ -351,7 +359,7 @@
                  (if (or (not full) (= enums 0)) 0 (+ (check-enum-size info "AmTurnState" ptr) (check-enum-size info "AmViewKind" ptr)))
                  (if (eq phase 'full)
                    (sum-check (lambda ((r any)) -> i64
-                     (if (and (member (nth 1 r) '(dev vm both)) (not (built? (nth 1 r) bits phase)))
+                     (if (and (member (nth 1 r) '(dev vm both alien)) (not (built? (nth 1 r) bits phase)))
                        (same (cat "inactive prototype " (car r)) nil (get decls (car r))) 0)) (nth 2 tb) 0) 0))))
     (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") name " " label ": "
                 (if full (cat (str (apply + actual)) " rows (size/member/constant/prototype " (str actual) ")")
@@ -395,6 +403,71 @@
 (def- alien-rows ((rows (list any))) -> (list any)
   (cond ((null rows) nil) ((eq (nth 1 (car rows)) 'alien) (cons (car rows) (alien-rows (cdr rows)))) (t (alien-rows (cdr rows)))))
 
+;; Only these named slots may replace record pointers, byte-backed detents or packed handles.
+;; Index 0 is the result; every unlisted scalar and pointer must match the emitted declaration exactly.
+(def- anim-alien-slots () -> (list any)
+  '(("am_anim_s_is_active" (1 (*c "AmAnimEngine") (*c u8)) (3 "AmAnimHandle" i64))
+    ("am_anim_s_get_state" (1 (*c "AmAnimEngine") (*c u8)) (3 "AmAnimHandle" i64))
+    ("am_anim_s_spring_preset" (2 (* "AmSpringConfig") (* u8)))
+    ("am_anim_s_decay_default" (2 (* "AmDecayConfig") (* u8)))
+    ("am_anim_rubber_band") ("am_anim_project_resting")
+    ("am_anim_s_pick_detent" (4 (*c f64) (*c u8)))
+    ("am_anim_s_hero_eval" (1 (*c "AmHeroRect") (*c u8)) (3 (*c "AmHeroRect") (*c u8)) (6 (* "AmHeroRect") (* u8)))
+    ("am_anim_s_to_fixed")
+    ("am_anim_s_decay_start" (0 "AmAnimHandle" i64) (1 (* "AmAnimEngine") (* u8)) (8 (*c "AmDecayConfig") (*c u8)))
+    ("am_anim_s_snap_detent" (0 "AmAnimHandle" i64) (1 (* "AmAnimEngine") (* u8)) (9 (*c f64) (*c u8))
+      (11 (*c "AmSpringConfig") (*c u8)))
+    ("am_anim_s_hero_start" (0 "AmAnimHandle" i64) (1 (* "AmAnimEngine") (* u8)) (4 (*c "AmHeroRect") (*c u8))
+      (6 (*c "AmHeroRect") (*c u8)) (11 (*c "AmSpringConfig") (*c u8)))
+    ("am_anim_s_hero_get_rect" (1 (*c "AmAnimEngine") (*c u8)) (3 "AmAnimHandle" i64) (4 (* "AmHeroRect") (* u8)))
+    ("am_anim_s_tick_spring" (1 (* "AmAnimEngine") (* u8)) (4 (* "AmAnimOut") (* u8)))))
+
+;; A changed or missing named slot is not a substitution; it must fail the signature comparison.
+(def- anim-adapt ((types (list any)) (slots (list any)) (i i64)) -> (list any)
+  (cond ((null types) (if (null slots) nil '(invalid-slot)))
+        ((and (not (null slots)) (= i (car (car slots))))
+         (if (equal (car types) (cadr (car slots)))
+           (cons (nth 2 (car slots)) (anim-adapt (cdr types) (cdr slots) (+ i 1))) '(invalid-slot)))
+        (t (cons (car types) (anim-adapt (cdr types) slots (+ i 1))))))
+
+;; Emitted scalar typedefs encode width and signedness even on a host without a DWARF dumper.
+(def- anim-spelling ((type any)) -> str
+  (cond ((and (pairp type) (eq (car type) '*)) (cat (anim-spelling (cadr type)) "*"))
+        ((and (pairp type) (eq (car type) '*c)) (cat "const" (anim-spelling (cadr type)) "*"))
+        ((member type '(i8 i16 i32 i64 u8 u16 u32 u64))
+         (cat (if (member type '(u8 u16 u32 u64)) "uint" "int") (sub (str type) 1 (len (str type))) "_t"))
+        ((eq type 'f64) "double") ((eq type 'f32) "float") ((eq type 'void) "void") ((eq type 'size) "size_t")
+        (t (cat "unadapted-type:" (str type)))))
+
+;; Select all alien animation rows, not just the symbols that still have C declarations.
+(def- anim-alien-rows ((rows (list any))) -> (list any)
+  (if (null rows) nil
+    (let ((r (car rows)) (tail (anim-alien-rows (cdr rows))))
+      (if (and (eq (cadr r) 'alien) (s/starts-with (car r) "am_anim_")) (cons r tail) tail))))
+
+;; Inspect every alien animation row directly against --emit-header, including result, arity and all scalar slots.
+(def- check-anim-alien ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs !fs-ro !io)
+  (let* ((hdr (cat dir "/anim-abi.h")) (stem (cat dir "/anim-abi"))
+         (slots (anim-alien-slots))
+         (rows (anim-alien-rows (nth 2 tb))))
+    (probe/run (list "build/alien" "--alien-s" "--target" "x86-64-linux" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                     "--file" "ext/touch/core/am_anim_abi.als" "--emit-header" hdr "--out-obj" (cat stem "-leaf.o")) "")
+    (h/compile-info cc (list "-include" hdr) stem (not (h/compiler-clang cc)))
+    (let* ((decls (h/prototypes cc (list "-include" hdr) stem))
+           (bad (+ (same "alien animation row count" 14 (len rows))
+                   (sum-check (lambda ((spec any)) -> i64
+                     (same (cat "alien animation row " (car spec)) t (not (null (assoc (car spec) rows))))) slots 0)
+                   (sum-check (lambda ((r any)) -> i64
+                     (let* ((name (car r)) (spec (assoc name slots))
+                            (types (anim-adapt (cddr r) (cdr spec) 0))
+                            (want (probe/each anim-spelling types)) (found (get-or decls name nil)))
+                       (if (null found) (same (cat "emitted animation prototype " name) want nil)
+                         (sum-check (lambda ((sig any)) -> i64
+                           (same (cat "emitted animation prototype " name) want
+                             (probe/each (lambda ((x str)) -> str (string-join (s/split-ws x) "")) (cons (car sig) (cadr sig))))) found 0)))) rows 0))))
+      (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") (h/compiler-path cc) ": all 14 alien animation rows vs am_anim_abi.als emitted signatures"))
+      bad)))
+
 ;; Verify the entire duplicate driver projection, including nested and indexed members.
 (def- check-alien-layouts ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs !fs-ro !io)
   (let* ((os (s/trim (probe/run '("uname" "-s") ""))) (arch (s/trim (probe/run '("uname" "-m") "")))
@@ -402,7 +475,7 @@
                        ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux") (t "x86-64-linux")))
          (hdr (probe/emit-layouts dir target))
          (info (dw/read-info (or (h/compile-info cc (list "-include" hdr) (cat dir "/alien") nil) "")))
-         (bad (+ (same "Alien-only row counts" '(4 17 0 0) (counts (alien-rows (nth 0 tb)) nil nil 0))
+         (bad (+ (same "Alien-only row counts" '(5 25 0 0) (counts (alien-rows (nth 0 tb)) nil nil 0))
                  (sum-check (lambda ((r any)) -> i64 (check-record info 8 t r)) (append (nth 0 tb) (pin-structs)) 0)
                  (sum-check (lambda ((r any)) -> i64
                    (let ((value (layout-value info (car r) 8 t)))
@@ -450,7 +523,7 @@
          (check-c dir cc tb (cat label " Phase 0") flags 'phase0 bits nil)
          (hosted dir cc tb (+ bits 1))))))
 
-;; Animation uses both the native handle and the Wasm scalar ABI; GCC checks the native side too.
+;; Native hosts pass the packed handle in a register. Wasm32 uses the scalar slice ABI.
 (def- animation ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs-ro !io)
   (+ (check-c dir cc tb "animation host" '("-Wpedantic") 'anim 0 nil)
      (if (h/compiler-clang cc)
@@ -474,7 +547,8 @@
 (def- check-ccs ((dir str) (ccs (list str)) (tb any) (mode sym)) -> i64 (!exec !fs !fs-ro !io)
   (if (null ccs) 0
     (let ((cc (h/look-up (car ccs))))
-      (+ (cond ((eq mode 'anim) (+ (check-alien dir cc tb) (animation dir cc tb)))
+      (+ (check-anim-alien dir cc tb)
+         (cond ((eq mode 'anim) (+ (check-alien dir cc tb) (animation dir cc tb)))
                ((eq mode 'dev) (+ (check-alien dir cc tb)
                                  (check-c dir cc tb "dev" '("-D_GNU_SOURCE") 'full 0 nil)))
                ((eq mode 'release) (+ (check-alien dir cc tb)
