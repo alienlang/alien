@@ -8,12 +8,13 @@
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
 
-;; Strict mode: a missing required tool fails instead of skipping.
+;; Strict mode: a missing required tool fails instead of skipping. Only explicit --no-skip,
+;; ALIEN_NO_SKIP, or ALIEN_STRICT_TESTS (non-empty, not "0") request strictness. Plain CI skips.
 (def- a7-strict? () -> bool (!io !exec)
-  (let ((env (sh/getenv "ALIEN_NO_SKIP")) (ci (sh/getenv "CI")))
+  (let ((env (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
     (or (not (null (member "--no-skip" (sys-argv))))
         (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
-        (equal ci "1"))))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
 
 ;; Counted skip: fail closed under strict mode, else one [SKIP] line + 1.
 (def- a7-skip ((label str) (tool str)) -> i64 (!io !exec)

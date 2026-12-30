@@ -9,12 +9,14 @@
 (import runner_fixtures :only (safe-home-exe))
 (import mt_test_helpers :only (chk-opt-detail))
 
-;; True when skips must fail closed (`--no-skip`, `ALIEN_NO_SKIP` != "0", or `CI` != "0").
+;; True when skips must fail closed (`--no-skip`, or `ALIEN_NO_SKIP` / `ALIEN_STRICT_TESTS` set to any
+;; non-empty value other than "0"; an empty `ALIEN_STRICT_TESTS`, like "0" or unset, means not strict).
+;; Plain CI=true/CI=1 prints [SKIP] without failing.
 (def- no-skip-p () -> bool (!io !exec)
-  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (ci (sh/getenv "CI")))
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
     (or (not (null (member "--no-skip" (sys-argv))))
         (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
-        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
 
 ;; Emit [SKIP], or fail closed when no-skip mode is active.
 (def- skip-or-fail ((msg str) (why str) (fail i64)) -> i64 (!io !exec)

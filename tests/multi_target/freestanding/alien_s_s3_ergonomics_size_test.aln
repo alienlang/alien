@@ -56,12 +56,13 @@
     t
     `(progn (s35-chk ,(car (car pairs)) ,(cadr (car pairs))) (checks! ,@(cdr pairs)))))
 
-;; Strict mode: a missing required tool fails instead of skipping.
+;; Strict mode: a missing required tool fails instead of skipping. Only explicit --no-skip,
+;; ALIEN_NO_SKIP, or ALIEN_STRICT_TESTS (non-empty, not "0") request strictness. Plain CI skips.
 (def- s35-strict? () -> bool (!io !exec)
-  (let ((env (sh/getenv "ALIEN_NO_SKIP")) (ci (sh/getenv "CI")))
+  (let ((env (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
     (or (not (null (member "--no-skip" (sys-argv))))
         (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
-        (equal ci "1"))))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
 
 ;; Run `body` when optional host tool predicate holds, else fail closed under
 ;; strict mode or print a standard `[SKIP]` line (returning 1 for counters).

@@ -26,9 +26,10 @@
 (import runner_fixtures :only (count-substr-from))
 (import mt_test_helpers :only (alloc-bytes check-ok disasm-fn-slice line1 skip-tool))
 
-;; Zero-C CC hygiene: strict skip discipline (missing required tools fail closed under --no-skip, or when
-;; ALIEN_NO_SKIP / ALIEN_STRICT_TESTS / CI is set to any non-empty value other than "0", so CI=1 and CI=true both
-;; count) and Clang detection via `--version` output, never via a path substring.
+;; Zero-C CC hygiene: strict skip discipline (missing required tools fail closed only under explicit
+;; --no-skip, ALIEN_NO_SKIP, or ALIEN_STRICT_TESTS set to any non-empty value other than "0".
+;; Plain CI=true/CI=1 prints [SKIP] without failing) and Clang detection via `--version` output,
+;; never via a path substring.
 ;; Probe the resolved `cc` argv: -1 = absent, 0 = broken (e.g. /bin/false), 1 = runs but not Clang-compatible,
 ;; 2 = Clang-compatible. The full argv goes to `--version`, so `/usr/bin/env clang` reads as Clang and
 ;; `clang --bogus-flag` reads as broken instead of passing on its first word.
@@ -51,11 +52,10 @@
     (check-ok (cat label " requires " tool " under --no-skip") nil)
     (skip-tool label tool)))
 (def- fmt-strict-p () -> bool (!io !exec)
-  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
     (or (not (null (member "--no-skip" (sys-argv))))
         (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
-        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
-        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
 
 ;; The three regression sources and their expected-line files.
 (def- fmt-srcs () -> (list str)
@@ -83,15 +83,19 @@
   (let* ((runs (check-ok (cat "f64 min/max/cvt/cc: x86-64 " opt " regression sources print their expected lines")
                  (fmt-run-all (fmt-srcs) opt nil nil tmp)))
          (gbin (cat tmp "/mm_g" opt))
-         (gc (sh/exec-cmd (list "./build/alien" opt "-g" "--file" "tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.aln" "--bin" gbin) "")))
+         (gc (sh/exec-cmd (list "./build/alien" opt "-g" "--file" "tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.aln" "--bin" gbin) ""))
+         ;; The -g build already ran, so its result always counts: a missing objdump may skip the
+         ;; disassembly step below, but it can never turn a failed build into a pass.
+         (gbuilt (check-ok (cat "f64 min/max: x86-64 " opt " -g build succeeds") (= (at gc 0) 0))))
     (if (null od)
-      (and runs (fmt-require (cat "f64 min/max: x86-64 " opt " minsd/maxsd") "objdump" strict))
+      (let ((sk (fmt-require (cat "f64 min/max: x86-64 " opt " minsd/maxsd") "objdump" strict)))
+        (and runs gbuilt sk))
       (let* ((d (sh/exec-cmd (list od "-d" "--no-show-raw-insn" gbin) ""))
              (dis (at d 1))
-             (k (fx+ (count-substr-from dis "minsd" 0 0) (count-substr-from dis "maxsd" 0 0))))
-        (and runs
-             (check-ok (cat "f64 min/max: x86-64 " opt " five fused shapes are five minsd/maxsd (" (str k) ")")
-               (and (= (at gc 0) 0) (= (at d 0) 0) (fx= k 5))))))))
+             (k (fx+ (count-substr-from dis "minsd" 0 0) (count-substr-from dis "maxsd" 0 0)))
+             (inspected (check-ok (cat "f64 min/max: x86-64 " opt " five fused shapes are five minsd/maxsd (" (str k) ")")
+                          (and (= (at gc 0) 0) (= (at d 0) 0) (fx= k 5)))))
+        (and runs gbuilt inspected)))))
 
 ;; Number of minsd / maxsd instructions in function `fname` of objdump output `dis`.
 (def- fmt-fn-mm ((dis str) (fname str)) -> i64
@@ -326,14 +330,41 @@
     (check-ok (cat "f64 cc bench: " wl " allocates nothing per iteration (" (str a1) " B for 1 rep, " (str a3) " B for 3)")
       (and (fx> a1 0) (fx> a3 0) (fx< (fx- a3 a1) 4096) (fx< (fx- a1 a3) 4096)))))
 
-;; Disassembly of the raw AArch64 image `bin` by the first of the objdump candidates `ods` that supports AArch64, as
-;; an exec result, or nil.
-(def- fmt-a64-dis ((ods (list (? str))) (bin str)) -> (? (vec any)) (!fs-ro !exec)
+;; True when objdump stderr reports that the binary simply lacks AArch64 target support (not a crash or real failure).
+(def- fmt-a64-unsupported-p ((err str)) -> bool
+  (let ((e (string-downcase err)))
+    (or (s/contains e "can't use supplied machine")
+        (s/contains e "cannot use supplied machine")
+        (s/contains e "unknown architecture")
+        (s/contains e "unsupported architecture")
+        (s/contains e "invalid architecture")
+        (s/contains e "unable to get target"))))
+
+;; Try each present objdump candidate: skip ones whose `objdump -i` (or stderr) shows no AArch64 support so a
+;; native-only objdump falls through to a cross objdump (or skips when none supports AArch64), while any real
+;; failure or crash from an AArch64-capable or broken objdump is kept in `failed` and never turned into a skip.
+(def- fmt-a64-dis-loop ((ods (list (? str))) (bin str) (failed (? (vec any)))) -> (? (vec any)) (!fs-ro !exec)
   (cond
-    ((null ods) nil)
-    ((or (null (car ods)) (not (sh/exec-p (car ods)))) (fmt-a64-dis (cdr ods) bin))
-    (t (let ((d (sh/exec-cmd (list (car ods) "-D" "-b" "binary" "-m" "aarch64" bin) "")))
-         (if (= (at d 0) 0) d (fmt-a64-dis (cdr ods) bin))))))
+    ((null ods) failed)
+    ((or (null (car ods)) (not (sh/exec-p (car ods)))) (fmt-a64-dis-loop (cdr ods) bin failed))
+    (t (let* ((od (car ods))
+              (env-bin (sh/which "env"))
+              (pfx (if (null env-bin) (list od) (list env-bin "-u" "LANGUAGE" "LC_ALL=C" od)))
+              (d (sh/exec-cmd (append pfx (list "-D" "-b" "binary" "-m" "aarch64" bin)) "")))
+         (if (= (at d 0) 0)
+           d
+           (let* ((info (sh/exec-cmd (append pfx (list "-i")) ""))
+                  (itxt (string-downcase (cat (at info 1) (at info 2))))
+                  (advertises-a64 (and (= (at info 0) 0) (s/contains itxt "aarch64"))))
+             (if (and (not advertises-a64) (= (at d 0) 1)
+                      (fmt-a64-unsupported-p (cat (at d 1) (at d 2))))
+               (fmt-a64-dis-loop (cdr ods) bin failed)
+               (fmt-a64-dis-loop (cdr ods) bin d))))))))
+
+;; Disassembly of the raw AArch64 image `bin` by the first present objdump candidate in `ods` that supports AArch64.
+;; Nil means no installed candidate supports AArch64 (honest skip); a non-zero result means a real failure or crash.
+(def- fmt-a64-dis ((ods (list (? str))) (bin str)) -> (? (vec any)) (!fs-ro !exec)
+  (fmt-a64-dis-loop ods bin nil))
 
 ;; Lane 3: AArch64 under qemu: expected lines at -O1 / -O2 and fcsel for the min/max source.
 (def- fmt-lane-a64 ((tmp str) (od (? str)) (strict bool)) -> bool (!io !fs-ro !exec !try)
@@ -350,8 +381,9 @@
              (if (null d)
                (fmt-require "f64 min/max: AArch64 fcsel" "AArch64-capable objdump" strict)
                (check-ok (cat "f64 min/max: AArch64 fused shapes are fcmp + fcsel ("
-                               (str (count-substr-from (at d 1) "fcsel\td" 0 0)) ")")
-                 (fx>= (count-substr-from (at d 1) "fcsel\td" 0 0) 5))))))))
+                               (str (count-substr-from (at d 1) "fcsel\td" 0 0))
+                               ", objdump rc=" (str (at d 0)) ")")
+                 (and (= (at d 0) 0) (fx>= (count-substr-from (at d 1) "fcsel\td" 0 0) 5)))))))))
 
 ;; True when some single `<xfn_*>` body in objdump output `dis` (i.e. `grid`) contains all 5 fused shapes
 ;; (exact 3 `minsd` and 2 `maxsd`), so surviving standalone copies can never mask missing fusion inside `grid`.

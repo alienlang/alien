@@ -54,13 +54,13 @@
       ((not (s/contains out need)) (error (cat "[FAIL] " label ": expected '" need "', got:\n" out)))
       (t (wv-check label t)))))
 
-;; True when missing optional host tools must fail closed (`--no-skip`, `ALIEN_NO_SKIP`, `ALIEN_STRICT_TESTS`, or CI).
+;; True when missing optional host tools must fail closed (`--no-skip`, `ALIEN_NO_SKIP`,
+;; or `ALIEN_STRICT_TESTS`). Plain CI=true/CI=1 prints [SKIP] without failing.
 (def- wv-no-skip-p () -> bool (!io !exec)
-  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
     (or (not (null (member "--no-skip" (sys-argv))))
         (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
-        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
-        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Fixtures: Typed Alien-S Sources

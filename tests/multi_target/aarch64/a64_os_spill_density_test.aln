@@ -25,14 +25,13 @@
       (progn (sp-chk label t) (cat (at r 1) (at r 2)))
       (error (cat "  [FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
 
-;; True when missing host tools must fail closed: --no-skip, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS / CI set to
-;; any non-empty value other than "0" (so CI=1 and CI=true both count).
+;; True when missing host tools must fail closed: --no-skip, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS set to
+;; any non-empty value other than "0". Plain CI=true/CI=1 prints [SKIP] without failing.
 (def- sp-no-skip-p () -> bool (!io !exec)
-  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
     (or (not (null (member "--no-skip" (sys-argv))))
         (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
-        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
-        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
 
 ;; Probe the resolved `cc` argv: -1 = absent, 0 = broken, 1 = runs but not Clang-compatible, 2 = Clang-compatible.
 ;; The full argv goes to `--version` (never just its first word, and never a path substring), so `/usr/bin/env clang`

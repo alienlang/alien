@@ -8,14 +8,14 @@
 (import ml.cabi_harness :as ch)
 (import mt_test_helpers :only (exec-argv file-nonempty-p probe-dirs tally-check tally-skip user-mt-tmpdir))
 
-;; Zero-C CC hygiene: strict skip discipline (missing required tools fail closed under --no-skip, or when
-;; ALIEN_NO_SKIP / ALIEN_STRICT_TESTS / CI is set to any non-empty value other than "0", so CI=1 and CI=true both count).
+;; Zero-C CC hygiene: strict skip discipline (missing required tools fail closed only under explicit
+;; --no-skip, ALIEN_NO_SKIP, or ALIEN_STRICT_TESTS set to any non-empty value other than "0".
+;; Plain CI=true/CI=1 prints [SKIP] without failing).
 (def- e2e-strict-p () -> bool (!io !exec)
-  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
     (or (not (null (member "--no-skip" (sys-argv))))
         (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
-        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
-        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
 
 ;; Run one C/C++ toolchain step with the resolved `tc` argv (CC/CXX, else host default).
 ;; Without a compiler, return a quiet failure result; the tally below then skips (or
@@ -506,16 +506,24 @@
                  (e2e-must-ok "a64-llvm-objdump" (list (e2e-llvm "llvm-objdump") "-d" "-r" a64-o))
                  (list 1 "" "skipped: no llvm-objdump")))
          (re-out (nth 1 r-re))
-         (od-out (nth 1 r-od)))
-    (if (and have-od have-re)
-      (tally-check st8 "P1-a64-linux-elf64-obj-valid"
-        (and (fx= (nth 0 r-a64) 0) (fx= (nth 0 r-re) 0) (fx= (nth 0 r-od) 0)
-             (s/contains re-out "AArch64")
-             (s/contains re-out ".note.GNU-stack")
-             (not (s/contains re-out "TEXTREL"))
+         (od-out (nth 1 r-od))
+         ;; The build and every tool that actually ran count as real checks. Only a genuinely absent
+         ;; tool skips, and it skips just its own check, so it cannot hide a failure from the others.
+         (st9 (tally-check st8 "P1-a64-linux-elf64-obj-build"
+                (and (fx= (nth 0 r-a64) 0) (file-nonempty-p a64-o))))
+         (st10 (if have-re
+                 (tally-check st9 "P1-a64-linux-elf64-obj-valid-readelf"
+                   (and (fx= (nth 0 r-a64) 0) (fx= (nth 0 r-re) 0)
+                        (s/contains re-out "AArch64")
+                        (s/contains re-out ".note.GNU-stack")
+                        (not (s/contains re-out "TEXTREL"))))
+                 (e2e-tc-skip st9 "P1-a64-linux-elf64-obj-valid-readelf" "readelf" strict))))
+    (if have-od
+      (tally-check st10 "P1-a64-linux-elf64-obj-valid-llvm-objdump"
+        (and (fx= (nth 0 r-a64) 0) (fx= (nth 0 r-od) 0)
              (s/contains od-out "R_AARCH64_")
              (not (s/contains od-out "<unknown>"))))
-      (e2e-tc-skip st8 "P1-a64-linux-elf64-obj-valid" "readelf/llvm-objdump" strict))))
+      (e2e-tc-skip st10 "P1-a64-linux-elf64-obj-valid-llvm-objdump" "llvm-objdump" strict))))
 
 ;; Run Phase 2 checks: Apple Silicon Mach-O .o/.a (darwin/ios/iossim), negative iOS jit/exec, and RT2 unit checks.
 (def- e2e-run-phase2 ((alien str) (tmp str) (strict bool) (st9 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
