@@ -2,15 +2,12 @@
 ;;; bridge in ampk_metal_s.als names. The bridge picks each operation, judges its result and owns the handles. This module
 ;;; only turns an operation into calls, so it holds no policy.
 ;;;
-;;; Alien-S can take the address of a C function but not call it. ampk_metal_calls in ampk_pool.c makes the calls: until
-;;; ampk_metal_step returns 0, it calls the function in fn with the words w and passes the result back. A message is a call of
-;;; objc_msgSend with the receiver and selector first. Every argument here is an integer or a pointer. An MTLSize has 24
-;;; bytes, so the arm64 ABI passes it as the address of a copy.
+;;; The loop in run makes the calls: until ampk_metal_step returns 0, it calls the function in fn with the words w and passes
+;;; the result back. A message is a call of objc_msgSend with the receiver and selector first. Every argument here is an
+;;; integer or a pointer. An MTLSize has 24 bytes, so the arm64 ABI passes it as the address of a copy.
 ;;;
 ;;; build-host in lib/devtools/ml_mobile_metal.aln puts the table apple-platform in front: the platform number of macOS or
 ;;; iOS, and its first version that can turn off MSL contraction.
-
-(extern-leaf ampk_metal_calls ((s (slice u8 mut)) (step i64)) -> i64)
 
 (extern-data msg-send "objc_msgSend")
 (extern-data sel-register "sel_registerName")
@@ -100,7 +97,7 @@ plan outside Metal eligibility or envelope")
 (static-buf text 1280)
 (static-buf names 256)
 (static-i64 ready 0)
-(static-data addrs (array u64 2) ((leaf-addr ampk_metal_step) (static-addr text)) :ro)
+(static-data addrs (array u64 1) ((static-addr text)) :ro)
 
 ;; The record of one entry. The run record of the bridge follows it, and an open adds its HostWork.
 ;;   fn is the function to call with the words w, then the case that reads its result, and in the end fn is the result.
@@ -147,7 +144,7 @@ plan outside Metal eligibility or envelope")
     (while (and (> i 0) (>= at 0) (< at (len lines)))
       (if (= (at lines at) 10) (set! i (- i 1)))
       (set! at (+ at 1)))
-    (return (+ (table-ref addrs 1) at))))
+    (return (+ (table-ref addrs 0) at))))
 
 ;; Store a code and the message on line i through e, unless it is absent.
 (def- say ((e i64) (code i64) (i i64)) -> i64
@@ -513,6 +510,25 @@ plan outside Metal eligibility or envelope")
         (else (call-leaf finish s then)))))
   (return 1))
 
+;; A function pointer has to come from a typed field in memory. The step takes the record as a pointer, as from C, because its
+;; calls keep addresses in there, and the record lives until run returns. ampk_mtl_qual_next takes all 15 words of a call.
+(struct-layout Step (f (c-fn ((record (ptr u64 mut) :borrowed) (n i64) (rc i64)) -> i64)))
+(struct-layout Call
+  (f (c-fn ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)
+            (i i64) (j i64) (k i64) (l i64) (m i64) (n i64) (o i64)) -> i64)))
+
+;; Make each call that the steps name, then return the result of the entry.
+(def- run ((s (slice u8 mut))) -> i64
+  (if (< (len s) (+ (sizeof HostCall) (sizeof HostRun))) (return 0))
+  (let ((rc i64 0) (step i64 (ptr-addr (leaf-addr ampk_metal_step))))
+    (while (!= (call-fn-ptr (field-get Step f (ptr-cast (ptr-cast (slot-addr step) (ptr void)) (ptr Step))) s (len s) rc) 0)
+      (let ((fn i64 (field-get HostCall fn s 0)))
+        (set! rc (call-fn-ptr (field-get Call f (ptr-cast (ptr-cast (slot-addr fn) (ptr void)) (ptr Call)))
+                   (load-u64 s 8) (load-u64 s 16) (load-u64 s 24) (load-u64 s 32) (load-u64 s 40)
+                   (load-u64 s 48) (load-u64 s 56) (load-u64 s 64) (load-u64 s 72) (load-u64 s 80)
+                   (load-u64 s 88) (load-u64 s 96) (load-u64 s 104) (load-u64 s 112) (load-u64 s 120))))))
+  (return (field-get HostCall fn s 0)))
+
 ;; The Metal entry points, whose emulated and weak versions are in ampk_run.c. A command (40) and a close (27) name the step at which the bridge starts them.
 (def ampk_metal_init ((m i64) (qe i64) (made i64) (err i64)) -> i64
   (local-buf s 22272)
@@ -520,7 +536,7 @@ plan outside Metal eligibility or envelope")
   (field-put! HostRun model s 272 m)
   (field-put! HostRun qe s 272 qe)
   (field-put! HostRun made s 272 made)
-  (return (call-leaf ampk_metal_calls s (table-ref addrs 0))))
+  (return (call-leaf run s)))
 
 ;; Run a command with flags unless the model has no context. fault names its test error.
 (def- command ((m i64) (pos i64) (rows i64) (flags i64) (fault i64) (token i64)) -> i64
@@ -538,7 +554,7 @@ plan outside Metal eligibility or envelope")
   (field-put! HostRun rows s 272 (bit-and rows 4294967295))
   (field-put! HostRun flags s 272 flags)
   (field-put! HostRun token s 272 token)
-  (return (call-leaf ampk_metal_calls s (table-ref addrs 0))))
+  (return (call-leaf run s)))
 
 (def ampk_metal_exec_step ((m i64) (pos i64) (n i64) (terminal i64)) -> i64
   (return (call-leaf command m pos n (if (= (bit-and terminal 4294967295) 0) 0 1) 1 0)))
@@ -554,4 +570,4 @@ plan outside Metal eligibility or envelope")
   (field-put! HostCall then s 0 15)
   (field-put! HostRun pc s 272 27)
   (field-put! HostRun model s 272 m)
-  (return (call-leaf ampk_metal_calls s (table-ref addrs 0))))
+  (return (call-leaf run s)))

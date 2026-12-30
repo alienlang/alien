@@ -219,7 +219,7 @@ Description: --allow-syscall / POSIX/Linux/Mach/Win32/pthread/mmap/driver FFI ca
      384 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/linux/adsp_rt_interpose.c | signals=[extern_fn/call_indirect,syscall/os/threading,cross_mod_typed_s_link,arch_boot_asm_mmio]
      361 LOC | ML & GPU | ext_ml_serve           | ext/ml/serve/alien_serve_cuda.h | signals=[syscall/os/threading]
      345 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/android/adsp_aaudio_core.c | signals=[syscall/os/threading,cross_mod_typed_s_link]
-     292 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_pool.c | signals=[syscall/os/threading]
+     292 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_pool.c (deleted after this inventory; see ext/ml_mobile/runtime/ampk_pool_host_s.als) | signals=[syscall/os/threading]
      288 LOC | ML & GPU | ext_ml_moe             | ext/ml/moe/alien_moe_cuda.h | signals=[cuda_driver_ffi]
      286 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/android/adsp_aaudio_duplex.c | signals=[syscall/os/threading,cross_mod_typed_s_link]
      283 LOC | ML & GPU | ext_ml_root_c          | ext/ml/test_rt_ptx_codec.c | signals=[extern_fn/call_indirect,bss/data_static(4),syscall/os/threading]

@@ -88,8 +88,8 @@ included.
     probes, the STEP scheduler, the bridge that picks every call of the Metal SDK and the shader emitted from
     `lib/ml_mobile/metal_kernels_gpu.aln`. It also builds the scalar and math leaves with the link signatures that
     `ampk_metal_s.o` imports, and `ampk_metal_host_s.o`, which turns the choices of the bridge into calls of the
-    Objective-C runtime. Alien-S cannot call through a pointer, so a loop in `ampk_pool.c` makes those calls. A Metal app
-    links these four objects, `ampk_apple.m` and the Metal and Foundation frameworks ahead of `libampk.a`.
+    Objective-C runtime and makes them. A Metal app links these four objects, `ampk_apple.m` and the Metal and Foundation
+    frameworks ahead of `libampk.a`.
   - 11 zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
     relocations on native ELF, with permitted internal branch/function-index relocations on Mach-O and Wasm32).
     Every symbol is hidden except the seven C entry points of the validators:
@@ -98,9 +98,9 @@ included.
       - `ampk_open_s.o` decides every step of a native budget, open and close, including admission, cleanup after errors
         and the Metal fallback. `open_native_proc.o` does the same for Linux headroom probing. `ampk_open_host_s.o` turns the
         operations that they ask for into calls and has the messages, `ampk_open_os_s.o` has what differs between Linux
-        and Apple systems, and `ampk_open_api_s.o` holds the public open functions and the ledger with its lock. The compiler
-        cannot verify the IR of modules that take addresses of C functions, so these three only prepare calls. Alien-S has
-        no indirect call either, so `ampk_open_run` in `ampk_pool.c` calls the function that each step names.
+        and Apple systems, and `ampk_open_api_s.o` holds the public open functions and the ledger with its lock. A loop
+        in that last module calls the function that each step names. The compiler cannot verify the IR of modules that take
+        addresses of C functions, so the other two only prepare calls.
       - `metal_meta_native.o` from `ext/ml_mobile/ampk_metal_meta_s.als`: qualification, eligibility, plan gate,
         stats and the steps of the emulated init. `ampk_run.c` runs the hooks that those steps ask for. It keeps the Metal
         open and hook mutexes, the Metal test hooks and the host probe.

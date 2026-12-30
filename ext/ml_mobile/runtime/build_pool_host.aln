@@ -12,12 +12,12 @@
                          (let ((os (sh/exec-cmd (list "uname" "-s") "")))
                            (if (not (fx= (at os 0) 0)) (error "build_pool_host: uname -s failed"))
                            (equal (s/trim (at os 1)) "Darwin")))))
+         (libc (if (s/ends-with target "-android") "bionic" "glibc"))
          (parts (cond
                   (apple (list "posix" "darwin"))
-                  (posix (list "linux" "posix" (cat "posix-" arm)))
-                  (t (list "linux" "futex" "errno" (cat "futex-" arm)
-                           (if (s/ends-with target "-android") "bionic" "glibc"))))))
-    (cat "xa-mlm-pool-host-" (string-join (append parts (list arm "common")) ",xa-mlm-pool-host-"))))
+                  (posix (list "linux" "posix" (cat "posix-" arm) libc))
+                  (t (list "linux" "futex" (cat "futex-" arm) libc)))))
+    (cat "xa-mlm-pool-host-" (string-join (append parts (list "common")) ",xa-mlm-pool-host-"))))
 
 ;; Only this object takes native symbol addresses. The scheduling object uses --verify-ir.
 (def xa-cli-main () -> i64 (!io !exec)
@@ -27,7 +27,7 @@
                         (and (or (s/starts-with target "x86-64-linux") (s/starts-with target "aarch64-linux")
                                  (s/starts-with target "aarch64-apple-")) t)))
          (_ (if (not supported) (error (cat "build_pool_host: unsupported target " target))))
-         (argv (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--allow-extern-c"
+         (argv (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--allow-extern-c" "--verify-ir"
                      "--emit-leaf-sigs" "--file" "ext/ml_mobile/runtime/ampk_pool_host_s.als" "--quoted-def"
                      (host-groups target posix) "--out-obj" (cadr args)))
          (r (sh/exec-cmd (append argv (if posix (cdr opts) opts)) "")))

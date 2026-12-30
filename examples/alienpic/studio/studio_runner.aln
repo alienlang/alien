@@ -619,7 +619,6 @@
                            (append (ios-adapter dir)
                                    (list "ext/ml_mobile/ampk_cpu.c"
                                          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_ops_text.c"
-                                         "ext/ml_mobile/ampk_pool.c"
                                          op-f op-p op-r op-api op-host op-os op-m op-m3 op-h3 ffi-state view tok tok-api xxh state
                                          packed e10-ma e10-sm e10-tx fenv fenv-call cpu pool pool-host
                                          aud-c lim-c bq-c dfb-c agc2-c

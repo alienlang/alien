@@ -1,15 +1,13 @@
 ;;; Calls of the native open (Sections 4.4, 7.3 and 7.4). ampk_open_s.als decides every step of a budget, open or close,
 ;;; and ampk_open_proc_s.als those of a Linux headroom probe. This module turns each operation that those steps name
 ;;; into calls of libc, the runtime and the caller's callbacks. ampk_open_api_s.als holds the public functions, the
-;;; ledger and the hooks.
-;;;
-;;; Alien-S can take the address of a C function but not call it. A loop in ampk_pool.c makes the calls: until
-;;; ampk_open_step returns 0, it calls the function in fn with the words a to j and passes the result back.
+;;; ledger, the hooks and the loop that makes the calls: until ampk_open_step returns 0, it calls the function in
+;;; fn with the words a to j and passes the result back.
 
 ;; The lock, optional services and constants of the operating system, in ampk_open_linux_s.als and its Apple siblings.
 (extern-leaf ampk_open_os ((i i64)) -> i64)
 (extern-leaf ampk_open_file_size ((st (slice u8))) -> i64)
-(extern-leaf ampk_open_run ((a i64) (b i64) (c i64) (d i64) (kind i64) (first i64)) -> i64)
+(extern-leaf ampk_open_path ((path i64) (opts i64) (out i64) (err i64)) -> i64)
 
 (extern-data ledger "ampk_open_ledger")
 (extern-data hooks "ampk_open_hooks")
@@ -118,7 +116,7 @@ PLAN/MEMPLAN validation failed")
 (static-buf text 2048)
 (static-data addrs (array u64 1) ((static-addr text)) :ro)
 
-;; The record of one entry, 23584 bytes on the stack of the C loop. A struct stat or vm_statistics64 follows at 160, the
+;; The record of one entry, 23584 bytes on the stack of the loop. A struct stat or vm_statistics64 follows at 160, the
 ;; run record of ampk_open_s.als at 320 and the probe record of ampk_open_proc_s.als at 2896.
 ;;   fn is the function to call with a to j, or 0 to resume the steps with save, the result of their operation. A new
 ;;   entry has its kind there, and a finished one its result.
@@ -577,4 +575,4 @@ PLAN/MEMPLAN validation failed")
 
 ;; ampk_open_path for callers that also declare that one with a string. It is here because this module is hidden.
 (def ampk_open_path_raw ((path i64) (opts i64) (out i64) (err i64)) -> i64
-  (return (call-leaf ampk_open_run path opts out err 3 0)))
+  (return (call-leaf ampk_open_path path opts out err)))

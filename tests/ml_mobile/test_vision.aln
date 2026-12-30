@@ -757,8 +757,7 @@
 (def- hosted-c-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_cpu.c"
         "ext/ml_mobile/ampk_ops_text.c"
-            "ext/ml_mobile/ampk_run.c"
-        "ext/ml_mobile/ampk_pool.c"))
+            "ext/ml_mobile/ampk_run.c"))
 
 ;; The I8MM object every hosted build links, compiled with cc, opt and extra flags:
 ;; (i8) or nil after printing the compiler error.

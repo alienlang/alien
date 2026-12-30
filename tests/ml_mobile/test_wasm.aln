@@ -470,7 +470,7 @@
 (def- native-oracle-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_cpu.c"
         "ext/ml_mobile/ampk_ops_text.c"
-        "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_pool.c"))
+        "ext/ml_mobile/ampk_run.c"))
 
 ;; Compile each fresh oracle unit with its original ISA flags, including the I8MM tier.
 ;; Result binding and nonempty object checks are shared with the shipping compiler pool.

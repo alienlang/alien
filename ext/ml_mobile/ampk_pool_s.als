@@ -1,5 +1,5 @@
 ;;; AMPK worker scheduling and ownership of the caller-provided pool slab.
-;;; The Alien-S host supplies pthread, futex, clock, affinity and FP control through thin C callback thunks.
+;;; The Alien-S host supplies pthread, futex, clock, affinity and FP control through ampk_pool_host.
 ;;; Cache lines: configuration at 0, generation and job at 64, claims at 128,
 ;;; work waiters at 192, and completion waiters at 256. Slots begin at 320,
 ;;; followed by worker arguments at 4416. During init the slots double as affinity scratch. The
@@ -185,8 +185,9 @@
       (return 0))
 
     ;; Initialize the slab, launch workers, and wait for their placement and stack preflight.
-    (def ampk_pool_init_s ((p (slice u8 mut)) (n i64) (stack i64) (flags i64)
-                          (used (ptr u32 mut)) (attr i64) (base i64)) -> i64
+    ;; attr is a buffer on the host's stack, so its address needs an argument register on x86-64.
+    (def ampk_pool_init_s ((p (slice u8 mut)) (attr i64) (n i64) (stack i64) (flags i64)
+                          (used (ptr u32 mut)) (base i64)) -> i64
       (if (<= n 1)
         (progn
           (if (not (ptr-null? used)) (ptr-put-u32! used 0 0))

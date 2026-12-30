@@ -181,7 +181,7 @@
   (append (mlm-validator-srcs wd)
     (list "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c"
-          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_pool.c")))
+          "ext/ml_mobile/ampk_run.c")))
 
 ;; The ml_mobile rt_runtime_state inputs, with the pool-audit callbacks and the C entries that give them a checked type.
 (def- mlm-rt-state-srcs ((wd str)) -> (list str)

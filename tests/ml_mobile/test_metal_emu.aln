@@ -239,17 +239,16 @@
            (audit-apple-object objcopy "aarch64-apple-darwin" "14.0" dir expected)))))
 
 ;; Every symbol that ampk_metal_host_s.o imports: Metal and the Objective-C runtime, libc, the version check of the Clang
-;; runtime, the functions of libampk.a, ampk_apple.m and ampk_metal_s.o, and the loop that makes the calls.
+;; runtime, and the functions of libampk.a, ampk_apple.m and ampk_metal_s.o.
 (def- host-call-imports () -> (list str)
   (s/split-ws (cat "_MTLCreateSystemDefaultDevice ___isPlatformVersionAtLeast _ampk_apple_phys_footprint _ampk_fenv_enter _ampk_fenv_leave "
-                   "_ampk_metal_calls _ampk_metal_fill_stats _ampk_metal_msl_copy _ampk_metal_open_lock _ampk_metal_open_unlock "
+                   "_ampk_metal_fill_stats _ampk_metal_msl_copy _ampk_metal_open_lock _ampk_metal_open_unlock "
                    "_ampk_metal_plan_eligible _ampk_metal_qual_entry_valid _ampk_metal_test_consume_cmd_err "
                    "_ampk_metal_test_get_live_device_mock _ampk_metal_test_get_max_buf_hook _ampk_metal_test_has_footprint_hook "
                    "_ampk_metal_test_measure_footprint _ampk_metal_test_notify_create _ampk_metal_test_skip_msl_hash _ampk_mtl_bridge_next "
                    "_ampk_mtl_close _ampk_mtl_e3_fp_over_limit _ampk_mtl_init_check_bufs _ampk_mtl_match _ampk_mtl_pipe_name "
                    "_ampk_mtl_qual_next _ampk_xxh64_final _ampk_xxh64_init _ampk_xxh64_update _calloc _free _objc_autoreleasePoolPop "
-                   "_objc_autoreleasePoolPush _objc_getClass _objc_msgSend _objc_release _sel_registerName "
-                   "_xa_leafsig_ampk_metal_calls_9fd382f40bb27037")))
+                   "_objc_autoreleasePoolPush _objc_getClass _objc_msgSend _objc_release _sel_registerName")))
 
 ;; The last words of the nm -m lines with or without mark, sorted.
 (def- marked-symbols ((lines (list str)) (mark str) (want bool) (acc (list str))) -> (list str)
@@ -271,7 +270,7 @@
                  (equal exports (marked-symbols lines "private external" t nil))
                  (equal (list "_ampk_metal_close" "_ampk_metal_exec_step" "_ampk_metal_init" "_ampk_metal_sample_argmax" "_ampk_metal_step")
                         (without-signatures exports)))
-          (progn (print (cat "[PASS] metal calls " tgt " " minos ": 38 imports, five private exports and the platform")) 0)
+          (progn (print (cat "[PASS] metal calls " tgt " " minos ": 36 imports, five private exports and the platform")) 0)
           (progn (print-err (cat "[FAIL] metal calls " tgt ": " (at r 1) (at r 2) (at h 1))) 1))))))
 
 ;; names without the link signatures of the exports.

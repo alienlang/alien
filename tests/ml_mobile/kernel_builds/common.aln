@@ -15,7 +15,6 @@
           (cons "ext/ml_mobile/ampk_cpu.c" "")
           (cons "ext/ml_mobile/ampk_ops_text.c" "")
           (cons "ext/ml_mobile/ampk_run.c" "")
-          (cons "ext/ml_mobile/ampk_pool.c" "")
           (cons "ext/ml_mobile/ampk_wasm.c" "")))
 
   ;; The units of a wasm32 module. A relaxed one adds the second object of the wasm source, with -mrelaxed-simd.
@@ -108,7 +107,7 @@
     (let ((cold (mk-flags "" "MLM_COLD_UNITS"))
           (hot (mk-flags "" "MLM_UNITS"))
           (mk (read-file "Makefile"))
-          (want (list "ampk_cpu" "ampk_run" "ampk_pool" "ampk_wasm"))
+          (want (list "ampk_cpu" "ampk_run" "ampk_wasm"))
           (rule
               (cat "COLD_F=\"$(MLM_COLD_FLAGS)\"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o"
                    " /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do"

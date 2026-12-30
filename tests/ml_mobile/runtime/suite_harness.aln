@@ -41,7 +41,7 @@
   (def- runtime-c-units () -> (list str)
     (list "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c"
-          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_pool.c"))
+          "ext/ml_mobile/ampk_run.c"))
 
   ;; Freestanding C units for AArch64 static E2E build.
   (def- a64-c-units () -> (list str)
@@ -766,12 +766,11 @@
   (def- run-pool-variant ((cl str) (dir str) (tag str) (objs (list str)) (pool str) (host str)
                           (marker str) (args (list str))) -> (pair bool str) (!io !fs-ro !exec)
     (let* ((bin (cat dir "/pool-host-probe-" tag))
-           ;; The probe opens no model, so it needs no steps for ampk_open_run.
-           (link (list "-pthread" "-Wl,--defsym=ampk_open_step=0" "-Wl,--wrap=ampk_pool_host"
+           (link (list "-pthread" "-Wl,--wrap=ampk_pool_host"
                        "-Wl,--defsym=__wrap_ampk_pool_host=mlm_wrap_pool_host"
                        "-Wl,--defsym=mlm_real_pool_host=__real_ampk_pool_host"
                        "-Wl,--defsym=xa_leafsig_mlm_real_pool_host_975a923d94cd522e=xa_leafsig_ampk_pool_host_975a923d94cd522e"
-                       "ext/ml_mobile/ampk_pool.c" pool host "-lm" "-o" bin))
+                       pool host "-lm" "-o" bin))
            (r (sh/exec-cmd (cons cl (append (tc/prod-flags) objs link)) "")))
       (if (fx= (at r 0) 0)
         (run-expect-marker (cat "pool host probe " tag) marker (cons bin args))

@@ -12,8 +12,8 @@
   ;; Host-sysroot-stubbed Apple/Android glue reserve (Section 7.11, 4,000 B).
   (def- kernel-unlanded-reserve () -> i64 4000)
 
-  ;; Fixed hosted POSIX open+pool+ffi reserve. It covers ampk_pool.c, the five Alien-S objects of the native open,
-  ;; the FFI state and the pool bridge; gate-hosted measures all eight against it.
+  ;; Fixed hosted POSIX open+pool+ffi reserve. It covers the five Alien-S objects of the native open, the
+  ;; FFI state and the two of the pool; gate-hosted measures all eight against it.
   (def- core-unlanded-reserve () -> i64 25500)
 
   ;; Combined unlanded host-sysroot component reserves charged to every profile budget.
@@ -25,30 +25,15 @@
 
   (def- core-budget () -> i64 92000)
 
-  ;; Hosted POSIX units reserved via core-unlanded-reserve (25,500 B; excluded from freestanding AArch64 .so links).
-  (def- hosted-unit-p ((path str)) -> bool
-    (s/contains path "ampk_pool"))
-
   ;; Landed units belonging to core + sampler/tokenizer + Metal metadata (charged to core, never text kernels).
   (def- core-unit-p ((path str)) -> bool
     (or (s/contains path "ampk_fenv")
-        (s/contains path "ampk_run") (s/contains path "ampk_sample")
-        (hosted-unit-p path)))
-
-  ;; Filter hosted units from freestanding profiles and core units from the kernel subset.
-  (def- unit-drop-p ((p str) (k i64)) -> bool
-    (cond ((fx= k 0) (hosted-unit-p p)) (t (core-unit-p p))))
-
-  ;; Filter unit list us, removing entries matching unit-drop-p for profile kind k.
-  (def- drop-units ((us (list (pair str str))) (k i64)) -> (list (pair str str))
-    (cond ((null us) nil) ((unit-drop-p (car (car us)) k) (drop-units (cdr us) k))
-          (t (cons (car us) (drop-units (cdr us) k)))))
-
-  ;; Keep footprint-measured units (all landed units except hosted-only POSIX units).
-  (def- fp-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 0))
+        (s/contains path "ampk_run") (s/contains path "ampk_sample")))
 
   ;; Keep text kernel+ops units alone.
-  (def- kernel-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 2))
+  (def- kernel-units ((us (list (pair str str)))) -> (list (pair str str))
+    (cond ((null us) nil) ((core-unit-p (car (car us))) (kernel-units (cdr us)))
+          (t (cons (car us) (kernel-units (cdr us))))))
 
   ;; Both the native open sequence and Linux headroom probe serve the hosted open unit.
   (def- landed-leaves ((objs (list str))) -> (list str)
@@ -65,30 +50,29 @@
   ;; Add up the rows of several objects.
   (def- size-rows ((rows (list str))) -> i64 (if (null rows) 0 (fx+ (size-row (car rows)) (size-rows (cdr rows)))))
 
-  ;; Charge all hosted code and data, including the seven Alien-S objects, to the existing hosted reserve.
-  (def- gate-hosted ((cl str) (fdir str) (dir str)) -> i64 (!io !fs-ro !exec)
-    (let* ((sz (sh/sys-which "size")) (obj (cat dir "/hosted.o"))
-           (cc (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-r" "-nostdlib" "ext/ml_mobile/ampk_pool.c" "-o" obj))) ""))
+  ;; Build one hosted object with the script of ext/ml_mobile that ships it.
+  (def- hosted-leaf ((script str) (out str)) -> (vec any) !exec
+    (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" (cat "ext/ml_mobile/" script) "aarch64-none" out) ""))
+
+  ;; Charge all hosted code and data, which are eight Alien-S objects, to the existing hosted reserve.
+  (def- gate-hosted ((fdir str) (dir str)) -> i64 (!io !fs-ro !exec)
+    (let* ((sz (sh/sys-which "size"))
            (api (list (cat dir "/hosted_api.o") (cat dir "/hosted_host.o") (cat dir "/hosted_os.o")))
            (hr (tc/build-open-host "aarch64-linux" api))
-           (ffi (cat dir "/hosted_ffi.o"))
-           (fr (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" "aarch64-none" ffi) ""))
-           (host (cat dir "/hosted_pool_bridge.o"))
-           (br (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool_host.aln"
-                                  "aarch64-none" host) ""))
-           (r (cond ((not (fx= (at fr 0) 0)) fr) ((not (fx= (at hr 0) 0)) hr) ((not (fx= (at br 0) 0)) br)
-                    ((null sz) (vec 1 "" ""))
-                    (t (sh/exec-cmd (append (list (str sz) obj (cat fdir "/ampk_open_s.o")
-                                                  (cat fdir "/open_native_proc.o") ffi host) api) ""))))
+           (ffi (cat dir "/hosted_ffi.o")) (pool (cat dir "/hosted_pool.o")) (host (cat dir "/hosted_pool_bridge.o"))
+           (fr (hosted-leaf "build_ffi_state.aln" ffi)) (pr (hosted-leaf "runtime/build_pool.aln" pool))
+           (br (hosted-leaf "runtime/build_pool_host.aln" host))
+           (r (cond ((not (fx= (at fr 0) 0)) fr) ((not (fx= (at hr 0) 0)) hr) ((not (fx= (at pr 0) 0)) pr)
+                    ((not (fx= (at br 0) 0)) br) ((null sz) (vec 1 "" ""))
+                    (t (sh/exec-cmd (append (list (str sz) (cat fdir "/ampk_open_s.o") (cat fdir "/open_native_proc.o")
+                                                  ffi pool host) api) ""))))
            (rows (s/split-lines (at r 1)))
-           (c (if (fx= (at r 0) 0) (size-row (nth 1 rows)) 0))
-           (a (if (fx= (at r 0) 0) (size-rows (cddr rows)) 0))
-           (need (fx+ (fx/ (fx* c 110) 100) a))
-           (line (cat "footprint hosted reserve: 1.10 x " (str c) " B pool C + " (str a)
-                      " B open, headroom, FFI state and pool bridge = " (str need) " B of " (str (core-unlanded-reserve)))))
+           (need (if (fx= (at r 0) 0) (size-rows (cdr rows)) 0))
+           (line (cat "footprint hosted reserve: " (str need) " B open, headroom, FFI state, pool and pool bridge of "
+                      (str (core-unlanded-reserve)))))
       (cond ((null sz) (skip "footprint hosted reserve: 'size' tool not found"))
-            ((and (fx= (at cc 0) 0) (fx> c 0) (fx> a 0) (fx<= need (core-unlanded-reserve))) (print (cat "[PASS] " line)) 0)
-            (t (print-err (cat "[FAIL] " line ": " (at cc 2) (at r 2))) 1))))
+            ((and (fx> need 0) (fx<= need (core-unlanded-reserve))) (print (cat "[PASS] " line)) 0)
+            (t (print-err (cat "[FAIL] " line ": " (at r 2))) 1))))
 
   ;; Sum byte reserves across an unlanded-components association list.
   (def- budget-sum ((cs (list (pair str i64)))) -> i64 (if (null cs) 0 (fx+ (cdr (car cs)) (budget-sum (cdr cs)))))
@@ -133,7 +117,7 @@
            (fsr (tc/build-fs-core-pair open-src metal-src "aarch64-linux" fdir))
            (fsobjs (landed-leaves (tc/fs-core-objs fdir))) (base (landed-leaves (tc/text-native-objs fdir)))
            (e10r (if (fx= (at fsr 0) 0) (tc/build-e10-leaves "aarch64-none" "shipping" fdir) (cons fsr nil)))
-           (e10 (cdr e10r)) (fus (fp-units (units)))
+           (e10 (cdr e10r)) (fus (units))
            (objs (fp-objs cl fus "full" dir)) (tobjs (fp-objs cl fus "text" dir))
            (sobjs (fp-objs cl fus "speech" dir)) (vobjs (fp-objs cl fus "vision" dir))
            (kobjs (fp-objs cl (kernel-units fus) "text" dir))
@@ -147,7 +131,7 @@
               (vl (tc/fp-link-a64 lld vso base e10 "vision" vobjs))
               (kl (tc/fp-link-a64 lld kso nil e10 "kernels" kobjs)))
           (if (and (fx= (at l 0) 0) (fx= (at tl 0) 0) (fx= (at sl 0) 0) (fx= (at vl 0) 0) (fx= (at kl 0) 0))
-            (fx+ (gate-hosted cl fdir dir)
+            (fx+ (gate-hosted fdir dir)
                  (gate-footprint "linux-aarch64 (stripped shared libraries)" (file-bytes kso) (file-bytes tso)
                                  (file-bytes sso) (file-bytes vso) (file-bytes so)))
             (progn (print-err (cat "[FAIL] footprint linux-aarch64 link: " (cat (at l 2) (cat (at tl 2) (cat (at sl 2)

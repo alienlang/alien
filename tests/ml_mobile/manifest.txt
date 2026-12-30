@@ -13,6 +13,7 @@
 # source-checks: tests/ml_mobile/runtime/hosts_w114/jni_threads.als fmt,size
 # source-checks: tests/ml_mobile/kernel_builds/attn_probe.als fmt,size
 # source-checks: tests/ml_mobile/kernel_builds/attn_asan.als fmt,size
+# source-checks: tests/ml_mobile/kernel_builds/rt_pool_wasm.als fmt,size
 # source-checks: examples/ml_mobile/android/ampk_jni_s.als fmt,size
 # source-checks: examples/ml_mobile/ios/ampk_timing_host_s.als fmt,size
 # source-checks: examples/ml_mobile/ios/ampk_timing_main.als fmt,size
@@ -54,6 +55,7 @@
 # source-checks: ext/ml_mobile/runtime/ampk_fenv_x64_s.als fmt,size
 # source-checks: ext/ml_mobile/runtime/ampk_fenv_call_s.als fmt,size
 # source-checks: ext/ml_mobile/runtime/ampk_pool_host_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_pool_wasm_s.als fmt,size
 # source-checks: ext/ml_mobile/runtime/ampk_wasm_s.als fmt,size
 # source-checks: ext/ml_mobile/wasm/ampk_wasm_fp_s.als fmt,size
 # source-checks: ext/ml_mobile/text/ampk_half_a64_s.als fmt,size
@@ -138,6 +140,7 @@ tests/ml_mobile/harness/wt_abi_native.aln builds,fmt,size
 tests/ml_mobile/harness/wt_abi_wasm.aln builds,fmt,size
 tests/ml_mobile/mlm_c_probes.aln abi,kernels,builds,format,plan,runtime,packer,tokenizer,mobile,wasm,metal_emu,metal_host,speech,vision,w7_kernels,fmt,size
 tests/ml_mobile/harness/rt_numerics_scalar.als kernels,metal_emu
+tests/ml_mobile/kernel_builds/rt_pool_wasm.als builds
 tests/ml_mobile/harness/rt_kernels_core.aln kernels,fmt,size
 tests/ml_mobile/harness/rt_tier_calls.aln kernels,builds,fmt,size
 tests/ml_mobile/harness/rt_fenv_bracket.aln kernels,builds,runtime,speech,vision,w7_kernels,fmt,size

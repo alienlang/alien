@@ -200,16 +200,14 @@
   ;; Only the native pool and open members carry cross-module Typed Alien-S signature companions.
   (def- pool-signature-p ((stem str) (member-path str)) -> bool
     (cond
-      ((s/ends-with member-path ":ampk_pool.o")
-       (member stem '("xa_leafsig_ampk_pool_call_ed7b9ff70cba5a21" "xa_leafsig_ampk_pool_call_buf_0fa1fafc1280040d"
-                      "xa_leafsig_ampk_pool_task_aeaab8f9a13e30e6" "xa_leafsig_ampk_open_run_975a923d94cd522e")))
       ((s/ends-with member-path ":pool_host.o")
-       (member stem '("xa_leafsig_ampk_pool_host_975a923d94cd522e" "xa_leafsig_ampk_pool_destroy_c6f6ee9bf84c171c"
+       (member stem '("xa_leafsig_ampk_host_errno_a65ee89f5846f493" "xa_leafsig_ampk_pool_host_975a923d94cd522e"
+                      "xa_leafsig_ampk_pool_destroy_c6f6ee9bf84c171c"
                       "xa_leafsig_ampk_pool_init_206685c529c992e2" "xa_leafsig_ampk_pool_max_stack_used_d00f867d929803c1"
                       "xa_leafsig_ampk_pool_record_sp_afcf71fd22a5f8d2" "xa_leafsig_ampk_pool_run_56ba6ae526d88b96"
                       "xa_leafsig_ampk_pool_run_dyn_56ba6ae526d88b96" "xa_leafsig_ampk_pool_struct_bytes_0f746e98e1b1d37b")))
       ((s/ends-with member-path ":pool.o")
-       (member stem '("xa_leafsig_ampk_pool_destroy_s_9fd382f40bb27037" "xa_leafsig_ampk_pool_init_s_31b62097997658e1"
+       (member stem '("xa_leafsig_ampk_pool_destroy_s_9fd382f40bb27037" "xa_leafsig_ampk_pool_init_s_d6750d2946e2492d"
                       "xa_leafsig_ampk_pool_record_s_fe5485aedde84d87" "xa_leafsig_ampk_pool_run_s_19e4b272d77e949b"
                       "xa_leafsig_ampk_pool_stack_s_e6bef49e2f2440f8" "xa_leafsig_ampk_pool_worker_s_881c02e06d6976a2")))
       ((s/ends-with member-path ":ampk_open_os_s.o")

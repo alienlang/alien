@@ -42,7 +42,7 @@
                 (wt-ids (list str)) (wt-outs (list str))
                 (tail-id str) (tail-out str) (ffi-id str) (ffi-out str)
                 (enc-id str) (enc-out str) (enc-nm-id str) (nm-bin (? str))
-                (open-h-id str) (open-h-outs (list str)) (pool-h-id str) (pool-h-out str)
+                (open-h-id str) (open-h-outs (list str))
                 (pool-hs-id str) (pool-hs-out str) (pool-bridge-id str) (pool-bridge-out str)
                 (size-c-id str) (size-a-id str) (sz-bin (? str))
                 (fs-so-id str) (fs-so-out str) (comps (list CompPlan)) (profs (list ProfPlan)))
@@ -501,11 +501,8 @@
                             (native-compile-cmd cl "a64" nil (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")
                                                 nil nil t enc-out)))
          (open-h (plan-open-host "aarch64-none" adir "a64_open_h" nil))
-         (pool-h-out (cat (mk-job-dir adir "a64_pool_h") "/pool_h.o"))
          (pool-hs-out (cat (mk-job-dir adir "a64_pool_hs") "/pool_h_s.o"))
          (hpt (host-pool-target))
-         (pool-h-job (make-job "a64_pool_h"
-                               (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_pool.c" "-o" pool-h-out)))))
          (pool-hs-job (make-job "a64_pool_hs" (pool-cmd (car hpt) pool-hs-out (cdr hpt))))
          (pool-bridge-out (cat adir "/pool_bridge.o"))
          (pool-bridge-job (make-job "a64_pool_bridge" (pool-bridge-cmd (car hpt) pool-bridge-out (cdr hpt))))
@@ -520,10 +517,10 @@
          (plan (make-a64plan adir (at fs 1) (at fs 2) (at e10 1) (at e10 2) (at wt 1) (at wt 2)
                              "a64_tail" tail-out "a64_ffi" ffi-out
                              "a64_enc" enc-out "a64_enc_nm" (sh/sys-which "nm")
-                             "a64_open_h" (cdr open-h) "a64_pool_h" pool-h-out "a64_pool_hs" pool-hs-out
+                             "a64_open_h" (cdr open-h) "a64_pool_hs" pool-hs-out
                              "a64_pool_bridge" pool-bridge-out "a64_size_c" "a64_size_a" (sh/sys-which "size")
                              "a64_fs_so" fs-so-out (cdr cp-pair) (cdr pp-pair)))
-         (extra (list tail-job ffi-job enc-job (car open-h) pool-h-job pool-hs-job pool-bridge-job))
+         (extra (list tail-job ffi-job enc-job (car open-h) pool-hs-job pool-bridge-job))
          (jobs (append (at fs 0) (at e10 0) (at wt 0) extra (car cp-pair) (car pp-pair))))
     (cons jobs plan)))
 
@@ -555,11 +552,10 @@
              ((null sb) nil)
              ((and op-ok
                    (fx= (at (res-lookup cm (a64plan-open-h-id plan)) 1) 0)
-                   (fx= (at (res-lookup cm (a64plan-pool-h-id plan)) 1) 0)
                    (fx= (at (res-lookup cm (a64plan-pool-hs-id plan)) 1) 0)
                    (fx= (at (res-lookup cm (a64plan-pool-bridge-id plan)) 1) 0))
               (list (make-job (a64plan-size-c-id plan)
-                              (list sb (a64plan-pool-h-out plan) (a64plan-pool-hs-out plan) (a64plan-pool-bridge-out plan)))
+                              (list sb (a64plan-pool-hs-out plan) (a64plan-pool-bridge-out plan)))
                     (make-job (a64plan-size-a-id plan)
                               (append (list sb (nth 6 landed) (nth 1 landed)) (a64plan-open-h-outs plan)))))
              (t nil)))
@@ -676,14 +672,11 @@
 ;; Emit hosted open+pool result from precomputed compile and `size` results.
 (def- emit-hosted-open-pool ((plan A64Plan) (cm SrMap) (lm SrMap) (tsecs i64)) -> (pair bool i64) (!io)
   (let ((c1 (res-lookup cm (a64plan-open-h-id plan)))
-        (c2 (res-lookup cm (a64plan-pool-h-id plan)))
         (c4 (res-lookup cm (a64plan-pool-hs-id plan)))
         (c5 (res-lookup cm (a64plan-pool-bridge-id plan))))
     (cond
       ((not (fx= (at c1 1) 0))
        (print-err (cat "[FAIL] size_report hosted open+pool compile open_h: " (job-fail-reason c1 tsecs))) (cons nil -1))
-      ((not (fx= (at c2 1) 0))
-       (print-err (cat "[FAIL] size_report hosted open+pool compile pool_h: " (job-fail-reason c2 tsecs))) (cons nil -1))
       ((not (fx= (at c4 1) 0))
        (print-err (cat "[FAIL] size_report hosted open+pool compile pool_h_s: " (job-fail-reason c4 tsecs))) (cons nil -1))
       ((not (fx= (at c5 1) 0))
@@ -694,7 +687,7 @@
                (ar (res-lookup lm (a64plan-size-a-id plan))))
            (cond
              ((not (fx= (at cr 1) 0))
-              (print-err (cat "[FAIL] size_report hosted open+pool size C: " (job-fail-reason cr tsecs))) (cons nil -1))
+              (print-err (cat "[FAIL] size_report hosted pool size: " (job-fail-reason cr tsecs))) (cons nil -1))
              ((not (fx= (at ar 1) 0))
               (print-err (cat "[FAIL] size_report hosted open+pool size AArch64: " (job-fail-reason ar tsecs))) (cons nil -1))
              (t (let ((c (parse-size-sum (s/split-lines (at cr 2)) 0 0))
@@ -1275,8 +1268,7 @@
   (list (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
         (list "ext/ml_mobile/ampk_cpu.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_pool.c" "-Oz" "-march=armv8-a")))
+        (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")))
 
 ;; Parse Apple `size -m` output: sum all `Section ...: <bytes>` values; returns bytes or -1.
 (def- parse-apple-size-m ((lines (list str)) (acc i64) (seen i64)) -> i64

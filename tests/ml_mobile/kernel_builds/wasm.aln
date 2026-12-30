@@ -1,6 +1,6 @@
 ;;; Wasm kernel compilation, opcode checks and dispatch audits.
 (module kernel_builds.wasm
-  (export wasm-objs-tag wasm-run-obj run-wasm wasm-kernel-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports)
+  (export wasm-objs-tag wasm-run-obj run-wasm run-wasm-pool wasm-kernel-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports)
 
   (import devtools.mlm_wasm_build :as mwb)
   (import sh :as sh)
@@ -232,6 +232,36 @@
                                     (append simd sobjs)
                                     (append simd robjs)
                                     region-src mem-src dispatch-src driver))))))))
+
+  ;; Link the pool leaf src with its test and return the number of the check that fails, 0, or nil after printing an error.
+  (def- wasm-pool-result ((ld str) (eng str) (src str) (test-obj str) (stem str)) -> (? i64) (!io !exec)
+    (let* ((obj (cat stem ".o")) (wasm (cat stem ".wasm"))
+           (b (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--allow-extern-c" "--verify-ir" "--target" "wasm32-none"
+                                 "--file" src "--out-obj" obj) ""))
+           (l (if (fx= (at b 0) 0)
+                (sh/exec-cmd (list ld "--no-entry" "--fatal-warnings" "--gc-sections" "--export=mlm_pool_wasm_check" "-o" wasm test-obj obj) "") b))
+           (r (if (fx= (at l 0) 0)
+                (sh/exec-cmd (list eng "-e" (cat "WebAssembly.instantiate(require('fs').readFileSync(process.argv[1]))"
+                                                 ".then(m => console.log(m.instance.exports.mlm_pool_wasm_check()))") wasm) "") l))
+           (n (s/parse-uint (s/trim (at r 1)))))
+      (if (or (not (fx= (at r 0) 0)) (null n)) (progn (print-err (cat (at r 1) (at r 2))) nil) n)))
+
+  ;; Run the Wasm32 pool of ampk_pool_wasm_s.als through its C ABI, and a copy whose jobs start at the wrong item, which the
+  ;; test has to refuse. The linker compares the types of both objects.
+  (def run-wasm-pool ((dir str) (test-src str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((ld (tc/find-wasm-ld)) (eng (or (sh/which "node") (sh/which "bun"))) (src "ext/ml_mobile/runtime/ampk_pool_wasm_s.als"))
+      (cond
+        ((null ld) (skip "wasm32 pool: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)"))
+        ((null eng) (skip "wasm32 pool: neither node nor bun found"))
+        (t (let* ((obj (tc/leaf-obj test-src "wasm32-none" dir (list "--allow-extern-c" "--allow-static-mut")))
+                  (mut (cat dir "/pool-wasm-mutant.als"))
+                  (text (tc/mutate-source (read-file src) "(call-fn-ptr fn ctx 0 0 n)" "(call-fn-ptr fn ctx 0 1 n)"))
+                  (_ (write-file mut (or text (error "wasm32 pool: the job call drifted"))))
+                  (good (wasm-pool-result ld eng src obj (cat dir "/pool-wasm")))
+                  (bad (wasm-pool-result ld eng mut obj (cat dir "/pool-wasm-mutant"))))
+             (if (and (equal good 0) (equal bad 4))
+               (progn (print "[PASS] wasm32 pool: seven checks of its C ABI pass, and a job with a wrong first item fails") 0)
+               (progn (print-err (cat "[FAIL] wasm32 pool: check " (str good) " fails, and with a wrong first item " (str bad) ", want 0 and 4")) 1)))))))
 
   ;; The wasm-ld exports of the text kernels' entry points: scalar + dispatch + text ops. The dispatch keeps the tier tables,
   ;; and those keep every SIMD128 and Relaxed-SIMD kernel.

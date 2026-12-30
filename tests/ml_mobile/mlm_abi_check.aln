@@ -581,6 +581,22 @@
             (progn (print (cat "[PASS] " label ": the Alien-S definition has the pinned type")) 0)
             (progn (print-err (cat "[FAIL] " label ": " bad)) 1))))))
 
+  ;; Compare the Wasm32 pool with its pins. The header comes from the Alien-S definitions, whose types neither a C declaration
+  ;; nor the linker compares.
+  (def- check-pool-wasm ((dir str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
+    (let ((label "abi pins pool wasm32") (stem (cat dir "/pool_wasm")) (abi (cat dir "/pool_wasm.h")))
+      (if (null cc) (tc/skip (cat label ": clang not found"))
+        (let* ((b (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--allow-extern-c" "--target" "wasm32-none"
+                                     "--file" "ext/ml_mobile/runtime/ampk_pool_wasm_s.als" "--emit-header" abi
+                                     "--out-obj" (cat stem ".o")) ""))
+               (bad (if (fx= (at b 0) 0)
+                      (judge-facts (compiler-argv cc "wasm32") (probe-flags (ap/make-probe "wasm32" "c" "ampk.h" nil) "")
+                                   (list "ampk_rt_internal.h" abi) (ap/pool-wasm-facts) stem)
+                      (cat (at b 1) (at b 2)))))
+          (if (equal bad "")
+            (progn (print (cat "[PASS] " label ": the Alien-S definitions have the pinned types")) 0)
+            (progn (print-err (cat "[FAIL] " label ": " bad)) 1))))))
+
   ;; The source text of the top-level form that starts at i.
   (def- form-text ((src str) (i i64) (j i64) (depth i64)) -> str
     (let ((c (byte src j)))
@@ -725,6 +741,7 @@
               (h/worker-job exe root "tok-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins tokenizer leaf wasm32:")
               (h/worker-job exe root "open-steps" (list (or cl "")) 1 1 "abi pins native open steps:")
               (h/worker-job exe root "pool-host" (list (or cl "")) 1 1 "abi pins pool host source:")
+              (h/worker-job exe root "pool-wasm" (list (or wcl "")) 1 1 "abi pins pool wasm32:")
               (h/worker-job exe root "scalar-host" (list (or cl "") "x86-64-none" "host") 1 1 "abi pins scalar leaf host:")
               (h/worker-job exe root "scalar-ios" (list (or cl "") "aarch64-apple-ios" "ios") 1 1 "abi pins scalar leaf ios:")
               (h/worker-job exe root "scalar-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins scalar leaf wasm32:")
@@ -750,6 +767,8 @@
                 (check-open-steps dir (if (equal (car args) "") nil (car args))))
                ((and (equal id "pool-host") (fx= (len args) 1))
                 (check-pool-host (absolute dir) (if (equal (car args) "") nil (car args))))
+               ((and (equal id "pool-wasm") (fx= (len args) 1))
+                (check-pool-wasm (absolute dir) (if (equal (car args) "") nil (car args))))
                ((and (equal id "sdkroot") (fx= (len args) 1))
                 (check-sdkroot (absolute dir) (if (equal (car args) "") nil (car args))))
                ((and (member id (list "bridge-host" "bridge-ios" "bridge-macos")) (fx= (len args) 3))

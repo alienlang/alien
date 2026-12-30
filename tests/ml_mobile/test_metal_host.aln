@@ -284,7 +284,7 @@
 (def- runtime-c-units () -> (list str)
   (list "ext/ml_mobile/ampk_cpu.c"
         "ext/ml_mobile/ampk_ops_text.c"
-        "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_pool.c"))
+        "ext/ml_mobile/ampk_run.c"))
 
 ;; Compile a list of C source files into per-tier .o files linked into rt_metal_host.
 (def- compile-c-objs ((cc str) (flags (list str)) (srcs (list str)) (dir str) (tag str) (acc (list str)))
@@ -545,7 +545,7 @@
               (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (input-of "rt-calls"))
                                "--strict-types" "--verify-ir" "--caps" "ffi,io,fs" "--target" tgt
                                "--file" driver "--out-obj" main) "")))
-         (objs (if (fx= (at m 0) 0) (runtime-objs cc "-O1" (cons "-DAMPK_METAL_CALLS=1" extra) scratch "calls" dir) (cons nil (list (at m 2)))))
+         (objs (if (fx= (at m 0) 0) (runtime-objs cc "-O1" extra scratch "calls" dir) (cons nil (list (at m 2)))))
          (link (if (car objs)
                  (sh/exec-cmd (cons cc (append extra (list main host services) (cdr objs)
                                                (wrap-flags (list "ampk_mtl_qual_next" "ampk_fenv_enter" "ampk_fenv_leave"))

@@ -26,7 +26,7 @@ static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local char last_error[160];
 
 /* The leaf reads the buffers, checks arguments, tracks the lease and plans the reply. Alien-S cannot call through a
- * pointer, so C makes each call it asks for. As in ampk_pool.c, every argument is one word of the platform ABI.
+ * pointer, so C makes each call it asks for. Every argument is one word of the platform ABI.
  * No prototype matches call_fn, so this loop opts out of Clang's CFI-icall and KCFI checks. */
 #ifdef __clang__
 __attribute__((no_sanitize("cfi-icall", "kcfi")))
