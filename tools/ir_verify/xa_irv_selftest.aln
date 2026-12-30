@@ -16,9 +16,13 @@
 (defmacro xav-amir-pos (name fn-lbl meta-ngc noguard &rest insts)
   `(cons ,name (list 'xa-air-mir-dump "pos" nil nil (list (list ,fn-lbl ,meta-ngc 80 ,noguard (list ,@insts))))))
 
-;; Positive MIR fixtures 01, entries 1-22 of xav-air-mir-positive-tests, in original suite order.
+;; Positive MIR fixtures 01, entries 1-23 of xav-air-mir-positive-tests, in original suite order.
 (def- xav-air-mir-pos-group-01 () -> list
   (list
+    ;; a leaf that never writes rsp needs no entry stack guard (negative 14 pushes without one)
+    (cons "air-mir-pos-no-rsp-write-leaf"
+      (list 'xa-air-mir-dump "pos" nil nil
+        (list (list "xfn_apos_leaf" 0 0 nil (list (list 0 "xfn_apos_leaf") (list 4 0 8) (list 21))))))
     ;; t10 `rt_mul2` shape: a fixnum guard proves an imul-by-odd (raw) result a fixnum GC root (negative 123)
     (xav-amir-pos "air-mir-pos-fx-guard-raw-producer" "xfn_apos1" 2 t
       (list 0 "xfn_apos1")
@@ -920,6 +924,11 @@
     (cons "air-mir-neg-fallthrough-eof" "xfn_aneg12@1: control falls off end of function")
     (cons "air-mir-neg-bad-jmp-target" "xfn_aneg13@1: jmp target neither local nor valid fn entry")
     (cons "air-mir-neg-missing-guard" "xfn_aneg14: missing entry stack guard")
+    (cons "air-mir-neg-unguarded-truncated" "xfn_aneg14t@1: invalid reg-reg operand in op 1")
+    (cons "air-mir-neg-unguarded-bad-reg" "xfn_aneg14b@1: invalid reg-reg operand in op 1")
+    (cons "air-mir-neg-unguarded-truncated-xadd" "xfn_aneg14x@1: invalid mem-reg operand/disp in op 72")
+    (cons "air-mir-neg-unguarded-reg-range" "xfn_aneg14r@1: invalid reg-reg operand in op 1")
+    (cons "air-mir-neg-unguarded-raw-bytes" "xfn_aneg14p@1: data pseudo-op 48 reached by control flow")
     (cons "air-mir-neg-stack-merge" "xfn_aneg15 blk#2: MIR stack depth mismatch at merge")
     (cons "air-mir-neg-r1-raw-gc-slot" "xfn_aneg16@10: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-r1-raw-root-reg" "xfn_aneg17@7: R1 violation: raw unboxed value in callee-saved GC root reg")
@@ -2312,7 +2321,7 @@
 ;; Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
 ;; defined twice under one name silently runs only its later definition, which this count (and the expected-reason
 ;; check of xav-st-suite-integrity-err) turns into a self-test failure.
-(def- xav-air-mir-pos-count () -> i64 185)
+(def- xav-air-mir-pos-count () -> i64 186)
 
 ;; First string of `xs` already in `seen` (a repeated fixture name), or nil.
 (def- xav-st-first-dup ((xs list) (seen xai-str-set)) -> (? str)

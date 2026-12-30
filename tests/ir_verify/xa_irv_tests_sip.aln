@@ -240,14 +240,15 @@
       ((not (equal (read-file stock) (read-file checked))) "the --verify-ir -O2 ELF differs from the stock -O2 ELF")
       (t ""))))
 
-;; Each final x86-64 IR case is `(args-tail expected-output-prefix)`: a guarded function passes, while a lost entry
-;; stack guard, a dangling local label and a compile result without frame facts are rejected.
+;; Each final x86-64 IR case is `(args-tail expected-output-prefix)`: guarded and no-growth functions pass, while a
+;; lost guard around a push, a dangling local label and a compile result without frame facts are rejected.
 (def- xav-sip-final-ir-cases () -> list
   (let ((g "(70 11 504) (22 4 11) (5 \"be\" \"rt_sb_stack_err\")")
         (facts " (0 0 0 full (nil 0 nil 0))")
         (fail "\"Post-peephole IR check failed in f: "))
     (list (list (cat "((0 \"xfn_f\") " g " (4 0 7) (21))" facts) "nil")
-          (list (cat "((0 \"xfn_f\") (4 0 7) (21))" facts) (cat fail "missing entry stack guard"))
+          (list (cat "((0 \"xfn_f\") (4 0 7) (21))" facts) "nil")
+          (list (cat "((0 \"xfn_f\") (18 0) (19 0) (4 0 7) (21))" facts) (cat fail "missing entry stack guard"))
           (list (cat "((0 \"xfn_f\") " g " (7 77) (21))" facts) (cat fail "undefined local numeric label: 77"))
           (list (cat "((0 \"xfn_f\") " g " (4 0 7) (21)) (0 0 0 full)") (cat fail "no post-emission frame facts")))))
 

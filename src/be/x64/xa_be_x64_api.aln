@@ -795,24 +795,27 @@
 ;; Stack-guard sinking. Every stack growth in emitted x86-64 code starts with a frame `push rbp; mov rbp, rsp`
 ;; (frameless paths never call or push), so the entry `gs:[504]` fast guard can move in front of each frame push:
 ;; trap frames of frameless leaves, cold-call bridges, shrink-wrapped mini-frames and the main prologue. Paths that
-;; never build a frame (hot frameless loops, early exits) then run guard-free. Applied only when a forward walk proves
-;; that no stack-growing instruction is reachable from the entry without first passing a frame push, and that r11
-;; and RFLAGS (which the guard clobbers) are dead at every frame push.
+;; never build a frame (hot frameless loops, early exits) then run guard-free, as does a function with no stack growth at all.
+;; Framed functions take the pass only when a forward walk proves no growth is reachable without a frame push and r11/RFLAGS are dead there.
 
-;; True when `ins` may grow the stack: a call, push, push-imm, `sub rsp`, `add rsp` with a negative or unknown
-;; immediate, or any other instruction writing rsp (fail closed).
+;; True when `ins` may grow the stack. Opaque data bytes, privileged stack transfers and unknown opcodes fail closed;
+;; the long nil arm is every other valid opcode, so a new opcode keeps its guard until someone classifies it.
 (def xa-be-x64-gs-grow-p (ins)
   (let ((op (car ins)))
     (case op
-      ((9 59 18 20) t)
+      ((9 59 18 20 425) t)
       (12 (fx= (nth 1 ins) 4))
       (11 (and (fx= (nth 1 ins) 4) (not (and (numberp (nth 2 ins)) (fx>= (nth 2 ins) 0)))))
       ((72 73 146 440 441 442 443 444) (fx= (nth 3 ins) 4))
       ((76 140 145) (fx= (nth 2 ins) 4))
       ((1 2 4 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 245 246 247 56 57 58 61 62 67 69 70 77 78 189 80 84 93
-        120 132 135 137 183 138 207 139 141 143 148 163 177 260 261 266 271 272 279 280 281 282 283 284 285 286 287 288 384 385 386 391 392 396 397 405 410)
+        120 132 135 137 183 138 207 139 141 143 148 163 177 235 236 260 261 266 271 272 279 280 281 282 283 284 285 286 287 288 383 384 385 386 391 392 396 397 405 410 428 433)
        (or (fx= (nth 1 ins) 4) (and (fx= op 410) (fx= (nth 2 ins) 4))))
-      (else nil))))
+      ((0 3 5 6 7 8 10 13 17 21 22 28 39 41 43 45 51 52 53 54 55 60 63 64 65 66 68 71 74 75 79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 121 122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 147 150 151 152 153 154
+        155 156 157 158 159 160 161 162 164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181 184 185 186 188 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 237 238 239 240 241 242 243 244 248 249 250 251 252 253 254 255 256
+        257 258 259 262 263 264 265 267 268 269 270 273 274 275 276 277 278 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361
+        362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 387 388 389 390 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 419 420 421 422 423 424 429 430 431 432 434 435 436 437 438 439 445 446 447 448 449 450 451 452 453 454 464 465 466 467 468 469 470 471 476 477 478) nil)
+      (else t))))
 
 ;; Worklist walk over instruction indices reachable from the entry without crossing a frame push `(18 5)`: true when
 ;; none of them grows the stack and every transfer is understood (body labels, external error/tail exits, returns).
@@ -936,16 +939,13 @@
        (cons (vec-ref iv i) (cons '(5 "be" "rt_sb_stack_err") (cons '(22 4 11) (cons '(70 11 504) acc))))))
     (t (xa-be-x64-gs-rebuild iv (fx+ i 1) n g0 (cons (vec-ref iv i) acc)))))
 
-;; Cheap list precheck for guard sinking: the entry labels are followed by the fast guard, something other than the
-;; frame push comes next, and some frame push exists later.
-(def- xa-be-x64-gs-precheck (xs)
-  (cond
-    ((null xs) nil)
-    ((fx= (car (car xs)) 0) (xa-be-x64-gs-precheck (cdr xs)))
-    (t
-     (and (pairp (cdr xs)) (pairp (cdr (cdr xs))) (pairp (cdr (cdr (cdr xs))))
-          (xa-be-x64-gs-fast-guard-p (car xs) (nth 1 xs) (nth 2 xs)) (not (xa-be-x64-gs-push-rbp-p (nth 3 xs)))
-          (xa-be-x64-gs-has-push-p (cdr (cdr (cdr xs))))))))
+;; Body after an entry fast guard when labels precede it and something other than a frame push follows; nil leaves it alone.
+(def- xa-be-x64-gs-body (xs)
+  (cond ((null xs) nil) ((fx= (car (car xs)) 0) (xa-be-x64-gs-body (cdr xs)))
+    ((and (pairp (cdr xs)) (pairp (cdr (cdr xs))) (pairp (cdr (cdr (cdr xs)))) (xa-be-x64-gs-fast-guard-p (car xs) (nth 1 xs) (nth 2 xs))
+          (not (xa-be-x64-gs-push-rbp-p (nth 3 xs)))) (cdr (cdr (cdr xs)))) (t nil)))
+;; True when no instruction in `xs` may grow the stack.
+(def xa-be-x64-gs-no-grow-p (xs) (cond ((null xs) t) ((xa-be-x64-gs-grow-p (car xs)) nil) (t (xa-be-x64-gs-no-grow-p (cdr xs)))))
 
 ;; True when `xs` contains a frame push `(18 5)`.
 (def- xa-be-x64-gs-has-push-p (xs)
@@ -963,13 +963,11 @@
 (def- xa-be-x64-gs-skip-lbls (iv i n)
   (if (and (fx< i n) (fx= (car (vec-ref iv i)) 0)) (xa-be-x64-gs-skip-lbls iv (fx+ i 1) n) i))
 
-;; Sink a function's entry fast guard onto its frame pushes when that leaves some path guard-free (outside sandbox
-;; builds); otherwise return `ir` unchanged.
+;; Drop the entry guard when nothing grows the stack, or sink it onto frame pushes outside sandbox builds; else keep `ir`.
 (def xa-be-x64-guard-sink (ir cmod)
-  (cond
-    ((or (null ir) (null cmod) (xa-cmod-sandbox-p cmod) (not (xa-be-x64-gs-precheck ir))) ir)
-    ((xa-be-x64-gs-traps-only-p ir) (xa-be-x64-gs-sink-list ir nil nil))
-    (t (xa-be-x64-guard-sink-cfg ir))))
+  (let ((body (if (or (null ir) (null cmod) (xa-cmod-sandbox-p cmod)) nil (xa-be-x64-gs-body ir))))
+    (cond ((null body) ir) ((not (xa-be-x64-gs-has-push-p body)) (if (xa-be-x64-gs-no-grow-p body) (xa-be-x64-gs-sink-list ir nil nil) ir))
+      ((xa-be-x64-gs-traps-only-p ir) (xa-be-x64-gs-sink-list ir nil nil)) (t (xa-be-x64-guard-sink-cfg ir)))))
 
 ;; True when every stack-growing instruction of `xs` sits inside a trap frame `push rbp; mov rbp, rsp; call trap;
 ;; pause` (a frameless function whose only growth is its noreturn trap paths): there r11 and RFLAGS are dead at the

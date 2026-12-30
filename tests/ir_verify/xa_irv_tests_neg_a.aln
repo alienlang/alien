@@ -148,7 +148,12 @@
     (xav-amir-neg-rows "air-mir-neg-" nil 0
       '(("fallthrough-eof" "xfn_aneg12" ((4 0 8))) ;; --- B. AIR Lowered x86-64 MIR CFG & R1-R4 Fault Injections (14 cases) --- 12. Fallthrough off end of function without ret/jmp/trap
         ("bad-jmp-target" "xfn_aneg13" ((7 9999) (21))) ;; 13. Jump to undefined local label
-        ("missing-guard" "xfn_aneg14" 0 nil ((4 0 8) (21))) ;; 14. Missing entry stack guard when noguard-p is nil
+        ("missing-guard" "xfn_aneg14" 0 nil ((18 0) (19 0) (4 0 8) (21))) ;; 14. Missing entry stack guard around a push when noguard-p is nil
+        ("unguarded-truncated" "xfn_aneg14t" 0 nil ((1) (21))) ;; 14t. Bounds run before the no-rsp-write scan, so truncated unguarded MIR rejects instead of crashing
+        ("unguarded-bad-reg" "xfn_aneg14b" 0 nil ((1 "bad" 0) (21))) ;; 14b. A non-fixnum register in unguarded MIR rejects instead of crashing the write superset
+        ("unguarded-truncated-xadd" "xfn_aneg14x" 0 nil ((72 0) (21))) ;; 14x. A truncated lock xadd rejects before any rsp-write mask is built
+        ("unguarded-reg-range" "xfn_aneg14r" 0 nil ((1 100 0) (21))) ;; 14r. An out-of-range register rejects before the verifier can shift by it
+        ("unguarded-raw-bytes" "xfn_aneg14p" 0 nil ((48 "PX") (21))) ;; 14p. Opaque push/pop bytes can't prove a leaf guardless
         ("stack-merge" "xfn_aneg15" ((10 7 0) (5 "e" 1) (18 0) (0 1) (21))) ;; 15. Unbalanced stack depth across CFG merge
         ) nil)
     (append

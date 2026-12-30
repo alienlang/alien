@@ -2593,7 +2593,7 @@
            (ref-lbls (nth 5 sr))
            (e0 (nth 6 sr))
            (uses-neg-rbp (nth 7 sr))
-           (e1 (if (or noguard-p has-guard) e0 (cons "missing entry stack guard (gs:[504])" e0)))
+           (e1 (if (or noguard-p has-guard (and (null e0) (xa-be-x64-gs-no-grow-p body))) e0 (cons "missing entry stack guard (gs:[504])" e0)))
            (e1b (if (and uses-neg-rbp (not (and has-push has-mov)))
                   (cons "frameless function accesses negative [rbp-k] frame offset" e1)
                   e1))
@@ -2609,7 +2609,7 @@
       (cons (null final-errs) final-errs)))))
 
 ;; Run post-emission structural verification on a compiled x86-64 IR function (entry label,
-;; stack guard, frameless safety, counted frame header >= n-gc-slots, and resolved local labels).
+;; stack guard (or no stack growth at all), frameless safety, counted frame header >= n-gc-slots, and resolved local labels).
 (def xa-be-x64-check-ir-opts (x86-ir-list counted-p n-gc-slots noguard-p)
   (xa-be-x64-check-ir-full x86-ir-list counted-p n-gc-slots noguard-p 0))
 

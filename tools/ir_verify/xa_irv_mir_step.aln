@@ -1664,6 +1664,12 @@
                        (if (not (null err-p)) (values nil err-p) (let ((wl2 (at is2 nb)))
                            (xav-amir-wl-loop wl2 nb bmap imap llist l2b is2 fn-name meta-ngc rt-tbls code-lbls
                            has-jtbl-meta jtbl-map jspan-map seen2 (fx- steps 1) eq-m need bcache2)))))))))))))))
+;; True when no instruction may write rsp under the conservative write superset, so calls, pushes, pops, stack
+;; adjustments, rsp destinations and unknown ops all still need an entry guard.
+(def xav-amir-no-rsp-write-p ((insts list)) -> bool
+  (cond ((null insts) t)
+        ((not (fx= (fxand (xav-gpr-write-superset (car insts)) 16) 0)) nil)
+        (t (xav-amir-no-rsp-write-p (cdr insts)))))
 ;; Check entry stack guard covering `min-frame` bytes: fast 3-instruction `gs:[504]` guard for frames <= 4096 B,
 ;; or the 7-instruction frame-sized guard (or 4-instruction huge-frame trap) with verified size and skip target.
 (def xav-amir-has-guard-p ((insts list) min-frame) -> bool (cond
