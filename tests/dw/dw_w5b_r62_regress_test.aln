@@ -2,12 +2,14 @@
 ;;;   1. dw-hll-fast-build-range full 61-bit bijective avalanche on high-bit / power-of-2-aligned / upper-bit keys
 ;;;   2. dw-cbo-plan-joins dangling edge rejection, star-join connected anchor tracking, cyclic multi-edge combine, overflow handling
 ;;;   3. Multi-chunk (>2048 rows) DwStrDict stripe dictionary sharing across NONE/SNAPPY/LZMA codecs + hostile bomb caps
-;;;   4. Window engine Van Herk NaN/Inf/cancellation parity, dense-vs-sparse DESC tie parity, and sketch edge cases
+;;;   4. Window engine Van Herk NaN/Inf/cancellation parity, dense-vs-sparse DESC tie parity, and sketch edge cases,
+;;;      with dw-tdigest-build-f64 bit for bit equal to one sk/td-add per value
 ;;; Pure + fail-closed !try trap checks: runs with --strict-types --caps try across -O1, -O2, GC64K, AArch64 & Wasm32.
 
 (import result :as res)
 (import compress.snappy :as snappy)
 (import compress.lzma :as lzma)
+(import query.sketch :as sk)
 (import dw.schema :as s)
 (import dw.column :as c)
 (import dw.format :as f)
@@ -219,6 +221,61 @@
          (assert-true (res/err-p (ew/dw-hll-fast-merge h0 h1)) "hll-fast mismatched precision merge")
          (assert-true td-nan "tdigest NaN rejected")
          (assert-true td-e "empty tdigest quantile == 0.0"))))
+
+;; One sk/td-add per value: the reference that dw-tdigest-build-f64 has to match.
+(def- td-ref ((r (res/Result f64-vec str)) (v f64-vec) (i i64)) -> (res/Result f64-vec str)
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok td) (if (fx>= i (f64-vec-len v)) r (td-ref (sk/td-add td (f64-vec-ref v i)) v (fx+ i 1))))))
+
+;; True when both sketches have the same bits, so 0.0 and -0.0 differ.
+(def- same-bits ((a f64-vec) (b f64-vec) (i i64)) -> bool
+  (cond ((not (fx= (f64-vec-len a) (f64-vec-len b))) nil)
+        ((fx>= i (f64-vec-len a)) t)
+        ((u64= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i))) (same-bits a b (fx+ i 1)))
+        (t nil)))
+
+;; Builds v with compression c and compares the sketch bits, or the error text, with td-ref.
+(def- td-check ((v f64-vec) (c i64) (label str)) -> bool
+  (assert-true
+    (match (td-ref (sk/td-new c) v 0)
+      ((res/Ok want) (match (ew/dw-tdigest-build-f64 v c) ((res/Ok got) (same-bits got want 0)) ((res/Err _) nil)))
+      ((res/Err want) (match (ew/dw-tdigest-build-f64 v c) ((res/Ok _) nil) ((res/Err e) (equal (s/dw-err-msg e) (s/dw-err-msg (s/DwErrInvalidArg want)))))))
+    (cat "tdigest " label " n=" (str (f64-vec-len v)) " c=" (str c))))
+
+;; Value i of layout k: 0 shuffled, 1 falling, 2 rising from below zero, 3 the 96 values that fill compression 10 exactly
+;; and then repeats of them, 4 infinities, both zeros and extremes, 5 infinities only.
+(def- td-val ((k i64) (i i64)) -> f64
+  (cond
+    ((fx= k 0) (f64/ (f64 (fxmod (fx* i 7919) 10007)) 7.0))
+    ((fx= k 1) (f64 (fx- 500 i)))
+    ((fx= k 2) (f64 (fx- i 300)))
+    ((fx= k 3) (f64 (fxmod (fx* i 5) 96)))
+    ((fx= k 4) (f64-vec-ref (f64-vec-from-list (list -0.0 (s/dw-f64-inf) -3.5 1.7976931348623157e308 0.0 (f64- 0.0 (s/dw-f64-inf))
+                                                     -1.7976931348623157e308 5e-324 2.0 -5e-324 2.0)) (fxmod i 11)))
+    (t (if (fx= (fxmod i 3) 0) (f64- 0.0 (s/dw-f64-inf)) (s/dw-f64-inf)))))
+
+;; Layout k, with value x written at index at (none when at is negative).
+(def- td-input ((v !f64-vec) (k i64) (i i64) (at i64) (x f64)) -> f64-vec
+  (if (fx>= i (f64-vec-len v)) v
+    (td-input (f64-vec-set v i (if (fx= i at) x (td-val k i))) k (fx+ i 1) at x)))
+
+;; Every layout at the sizes around the 96 and 176 slots of compressions 10 and 20, and after several compactions.
+(def- td-sizes ((k i64) (ns (list i64))) -> bool
+  (or (null ns)
+      (let ((v (td-input (s/dw-make-f64-vec-mut (car ns) 0.0) k 0 -1 0.0)))
+        (and (td-check v 10 (cat "layout " (str k))) (td-check v 20 (cat "layout " (str k))) (td-sizes k (cdr ns))))))
+
+;; dw-tdigest-build-f64 fills the sketch in place, so compare it with sk/td-add in every branch of that loop.
+(def- test-tdigest-matches-td-add ((k i64)) -> bool
+  (if (fx< k 6)
+    (and (td-sizes k (list 0 1 2 3 11 95 96 97 98 175 176 177 700)) (test-tdigest-matches-td-add (fx+ k 1)))
+    (let ((nan (f64/ 0.0 0.0)) (inf (s/dw-f64-inf)) (mk (lambda ((n i64) (at i64) (x f64)) -> f64-vec
+                                                          (td-input (s/dw-make-f64-vec-mut n 0.0) 0 0 at x))))
+      (and (td-check (mk 1 0 nan) 10 "only NaN") (td-check (mk 50 0 nan) 10 "leading NaN") (td-check (mk 50 49 nan) 10 "last NaN")
+           (td-check (mk 97 96 nan) 10 "NaN on a full buffer") (td-check (mk 300 200 nan) 10 "NaN after compaction")
+           (td-check (mk 97 96 inf) 10 "+inf on a full buffer") (td-check (mk 98 96 (f64- 0.0 inf)) 10 "-inf, then compaction")
+           (td-check (mk 4 0 inf) 10 "leading +inf") (td-check (mk 4 1 nan) 9 "compression 9") (td-check (mk 0 0 nan) 257 "compression 257")))))
 
 ;; Helpers for Group 5: 16-byte SIMD SwissTable high-load (87.5%) & collision probing regressions.
 (def- sw-ins-i64 ((ks !i64-vec) (us !u8-vec) (i i64) (n i64) (mask i64)) -> (pair i64-vec u8-vec)
@@ -1011,6 +1068,7 @@
            (test-cbo-hardening)
            (test-codecs-and-multichunk-dict)
            (test-window-and-sketch-edges)
+           (test-tdigest-matches-td-add 0)
            (test-simd16-swisstable-probing)
            (test-simd16-hardening)
            (test-substr-filter-edges)
