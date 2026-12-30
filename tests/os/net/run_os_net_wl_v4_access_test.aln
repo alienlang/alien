@@ -77,6 +77,24 @@
                                               (v6/V6FLAG-ALLOW-IPV4-GATEWAY))
                          (list ifc1 ifc2))))
 
+;; Build failover policy with hostile ifc1 v4 prefix length and gateway (plen regression).
+(def- mk-v7-failover-plen ((plen i64) (gw str)) -> v7/NetPolicyV7
+  (let* ((wf1 (fxor (v6/V5-IFC-FLAG-IS-WIRELESS) (v6/V5-IFC-FLAG-HAS-V4)))
+         (ifc1 (v7/make-netinterfacespecv7
+                 (v6/make-netinterfacespecv5 1 1 wf1 1500 (ip4 10 0 1 2) plen gw "" 0 "" "")
+                 0 (mac6 0 0 0 0 0 0)))
+         (wf2 (fxor (v6/V5-IFC-FLAG-IS-WIRELESS) (v6/V5-IFC-FLAG-DYNAMIC-WWAN-IP)))
+         (ifc2 (v7/make-netinterfacespecv7
+                 (v6/make-netinterfacespecv5 2 2 wf2 1400 "" 0 "" "" 0 "" "")
+                 0 (mac6 0 0 0 0 0 0))))
+    (v7/make-netpolicyv7 (mk-v6-base-envelope (fxor (v6/GFLAG-ALLOW-WIRELESS) (nprof/GFLAG-ALLOW-IPV6))
+                                              (v6/V6FLAG-ALLOW-IPV4-GATEWAY))
+                         (list ifc1 ifc2))))
+
+;; Patch one byte of a wire blob.
+(def- patch-byte ((w str) (pos i64) (val i64)) -> str
+  (cat (sub w 0 pos) (cat (bytes-byte val) (sub w (fx+ pos 1) (len w)))))
+
 ;; Build canonical AOSN1 v7 IPv4 OWE single-interface fixture.
 (def- mk-v7-owe-v4-policy () -> v7/NetPolicyV7
   (let* ((wf (fxor (v6/V5-IFC-FLAG-IS-WIRELESS)
@@ -342,7 +360,31 @@
                            (list (nprof/make-netdomainspec 5 nil t)) nil nil nil nil (list bad-grant)
                            (v6/make-netpolicyv6ext (v6/V6FLAG-ALLOW-IPV4-GATEWAY) nil nil nil)))
          (ok (chk-err (v7/os-net-policy-v7-validate (v7/make-netpolicyv7 bad-grant-base (v7/netpolicyv7-ifcs powe)))
-                      "V5" "v7 forged base grant rejected" ok)))
+                      "V5" "v7 forged base grant rejected" ok))
+         ;; V15-v7 IPv4 prefix_len must be 8..30 even with a zero gateway (failover shape)!
+         (p-gw0 (mk-v7-failover-plen 24 (ip4 0 0 0 0)))
+         (ok (chk (res/ok-p (v7/os-net-policy-v7-validate p-gw0)) "v7 gw0 plen24 ok" ok))
+         (ok (chk-err (v7/os-net-policy-v7-validate (mk-v7-failover-plen 0 (ip4 0 0 0 0)))
+                      "prefix_len" "v7 gw0 plen0 rej" ok))
+         (ok (chk-err (v7/os-net-policy-v7-validate (mk-v7-failover-plen 7 (ip4 0 0 0 0)))
+                      "prefix_len" "v7 gw0 plen7 rej" ok))
+         (ok (chk-err (v7/os-net-policy-v7-validate (mk-v7-failover-plen 33 (ip4 0 0 0 0)))
+                      "prefix_len" "v7 gw0 plen33 rej" ok))
+         (ok (chk-err (v7/os-net-policy-v7-validate (mk-v7-failover-plen 255 (ip4 0 0 0 0)))
+                      "prefix_len" "v7 gw0 plen255 rej" ok))
+         (ok (chk (res/ok-p (v7/os-net-policy-v7-validate (mk-v7-failover-plen 8 (ip4 0 0 0 0))))
+                  "v7 gw0 plen8 ok" ok))
+         (ok (chk (res/ok-p (v7/os-net-policy-v7-validate (mk-v7-failover-plen 30 (ip4 0 0 0 0))))
+                  "v7 gw0 plen30 ok" ok))
+         ;; Same hole via hostile wire: patch first-row prefix_len byte (ifc-off 107 + 9)!
+         (w-gw0 (res/ok-val (v7/os-net-policy-v7-encode p-gw0)))
+         (ok (chk (fx= (byte w-gw0 116) 24) "v7 plen wire offset sanity" ok))
+         (ok (chk-v7err (v7/os-net-policy-v7-decode-and-validate (patch-byte w-gw0 116 0))
+                        "prefix_len" "v7 wire plen0 rej" ok))
+         (ok (chk-v7err (v7/os-net-policy-v7-decode-and-validate (patch-byte w-gw0 116 33))
+                        "prefix_len" "v7 wire plen33 rej" ok))
+         (ok (chk-v7err (v7/os-net-policy-v7-decode-and-validate (patch-byte w-gw0 116 255))
+                        "prefix_len" "v7 wire plen255 rej" ok)))
     ok))
 
 ;; Test spec-exact AOSWL1 v2 wire, width checks, WV13..WV16, and bound joint boot gate.

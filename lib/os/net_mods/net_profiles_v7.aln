@@ -348,9 +348,12 @@
                          (let ((a4 (v6/netinterfacespecv5-addr-v4 b))
                                (p4 (v6/netinterfacespecv5-prefix-len-v4 b))
                                (g4 (v6/netinterfacespecv5-gateway-v4 b)))
-                           (if (not (v6/v6-v4-host-addr-ok-p a4 p4))
-                             (res/Err "ERR_ARG: V15-v7 invalid IPv4 host address")
-                             (v6/v6-validate-ipv4-gateway v6-flags (nprof/BACKEND-NATIVE) a4 p4 g4)))
+                           (cond
+                             ((or (fx< p4 8) (fx> p4 30))
+                              (res/Err "ERR_ARG: V15-v7 IPv4 prefix_len out of 8..30"))
+                             ((not (v6/v6-v4-host-addr-ok-p a4 p4))
+                              (res/Err "ERR_ARG: V15-v7 invalid IPv4 host address"))
+                             (t (v6/v6-validate-ipv4-gateway v6-flags (nprof/BACKEND-NATIVE) a4 p4 g4))))
                          (res/Ok t))))
               (if (or (res/err-p r4) (not hv6))
                 r4
