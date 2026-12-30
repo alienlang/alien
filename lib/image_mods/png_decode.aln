@@ -54,9 +54,10 @@
   (def- be16 ((s str) (p i64)) -> i64
     (bytes-u16be-at s p))
 
-  ;; True iff byte b is an ASCII letter (A-Z or a-z), required for PNG chunk type codes.
-  (def- ascii-alpha? ((b i64)) -> bool
-    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+  ;; True iff all four bytes of a big-endian chunk type tag are ASCII letters (SWAR: with bit 5 set, each lies in 97..122).
+  (def- alpha-tag? ((tag i64)) -> bool
+    (let ((x (fxor tag 538976288)))
+      (fx= (fxand (fxor x (fxor (fx+ x 84215045) (fxxor (fx+ x 522133279) 2155905152))) 2155905152) 0)))
 
   ;; Verifies the 8-byte PNG signature at offset 0 of data.
   (def- valid-png-sig? ((s str)) -> bool
@@ -191,7 +192,7 @@
              (res/Ok (make-pngst s1 (pngst-plte st) (pngst-trns st) next-idats)))))))
 
   ;; Dispatches one post-IHDR non-IDAT/non-IEND PNG chunk by 32-bit tag.
-  (def- dispatch-chunk ((tag i64) (t0 i64) (st PngSt) (data str) (off i64) (clen i64)
+  (def- dispatch-chunk ((tag i64) (st PngSt) (data str) (off i64) (clen i64)
                         (lim img/ImageLimits)) -> (res/Result PngSt str)
     (let* ((s (pngst-s st))
            (st0 (if (fx= (i64-vec-ref s 13) 1) (pngst-with-s st (i64-vec-set s 13 2)) st)))
@@ -201,23 +202,20 @@
         ((fx= tag 1951551059) (handle-trns st0 data off clen lim))
         ((fx= tag 1732332865) (handle-meta st0 data off clen 10))
         ((fx= tag 1934772034) (handle-meta st0 data off clen 11))
-        ((fx= (fxand t0 32) 0) (err-r "png: unknown critical chunk"))
+        ((fx= (fxand tag 536870912) 0) (err-r "png: unknown critical chunk"))
         (t (res/Ok st0)))))
 
   ;; Scans all PNG chunks sequentially from pos, verifying every length, type code, CRC-32, and chunk ordering rule.
   (def- scan-chunks ((data str) (n i64) (pos i64) (st PngSt) (lim img/ImageLimits)) -> (res/Result PngSt str)
     (if (fx> (fx+ pos 12) n)
       (err-r "png: truncated chunk header or missing IEND")
-      (let ((clen (be32 data pos)) (t0 (byte data (fx+ pos 4))) (t1 (byte data (fx+ pos 5)))
-            (t2 (byte data (fx+ pos 6))) (t3 (byte data (fx+ pos 7))))
+      (let ((clen (be32 data pos)) (tag (be32 data (fx+ pos 4))))
         (cond
           ((fx> clen 2147483647) (err-r "png: chunk length exceeds 2^31 - 1"))
           ((fx> clen (fx- (fx- n pos) 12)) (err-r "png: truncated chunk payload"))
-          ((not (and (ascii-alpha? t0) (ascii-alpha? t1) (ascii-alpha? t2) (ascii-alpha? t3)))
-           (err-r "png: invalid chunk type bytes"))
+          ((not (alpha-tag? tag)) (err-r "png: invalid chunk type bytes"))
           (t (let* ((off (fx+ pos 8)) (cend (fx+ off clen)) (next-pos (fx+ cend 4))
                     (want-crc (be32 data cend)) (got-crc (pz/crc32-range 0 data (fx+ pos 4) cend))
-                    (tag (fxor (fxor (fxshl t0 24) (fxshl t1 16)) (fxor (fxshl t2 8) t3)))
                     (has-ihdr (st-flag? st 1)))
                (cond
                  ((not (fx= want-crc got-crc)) (err-r "png: chunk CRC mismatch"))
@@ -232,7 +230,7 @@
                                  (if (fx= tag 1229472850) (handle-ihdr st data off clen lim)
                                    (err-r "png: first chunk must be IHDR")))
                                 ((fx= tag 1229209940) (handle-idat st off clen))
-                                (t (dispatch-chunk tag t0 st data off clen lim)))))
+                                (t (dispatch-chunk tag st data off clen lim)))))
                       (if (res/err-p hr) (re-err hr) (scan-chunks data n next-pos (ok-get hr) lim)))))))))))
 
   ;; Builds a PngSpec descriptor from parsed header and chunk state for pixel decoding.
@@ -270,11 +268,11 @@
                 (not (fx= (fx+ 41 clen) idat-end)) (not (fx= (be32 data (fx- n 12)) 0))
                 (not (fx= (be32 data (fx- n 8)) 1229278788)) (not (fx= (be32 data (fx- n 4)) 2923585666)))
           (err-r "")
-          (let ((w (be32 data 16)) (h (be32 data 20)) (bd (byte data 24)) (ct (byte data 25))
-                (cm (byte data 26)) (fm (byte data 27)) (im (byte data 28)))
+          (let ((w (be32 data 16)) (h (be32 data 20)) (ct (byte data 25)))
+            ;; One test for depth 8, colour type 0, 2, 4 or 6, compression 0 and filter 0; image-check-dims bounds w and h.
+            ;; Dims outside 1..2147483647, as in handle-ihdr, are turned away before the IDAT checksum, so they never pay for it.
             (if (or (fx<= w 0) (fx> w 2147483647) (fx<= h 0) (fx> h 2147483647)
-                    (not (fx= cm 0)) (not (fx= fm 0)) (not (fx= im 0)) (not (fx= bd 8))
-                    (not (or (fx= ct 0) (fx= ct 2) (fx= ct 4) (fx= ct 6)))
+                    (not (fx= (fxand (be32 data 24) 4294574079) 134217728)) (not (fx= (byte data 28) 0))
                     (not (fx= (be32 data 29) (pz/crc32-range 0 data 12 29)))
                     (not (fx= (be32 data idat-end) (pz/crc32-range 0 data 37 idat-end))))
               (err-r "")
@@ -308,13 +306,12 @@
            (pal8-stream-ok (and (fx= im 0) (fx= bd 8) (fx= ct 3)
                                 (fx> expected 65536) (fx<= tot 67108864)))
            (idats (reverse (pngst-idats st)))
-           (sr (cond
-                 (direct-stream-ok
-                  (pz/zlib-inflate-stream-work data idats itot w h obpp (u8-vec-make 0 0) 0 0 work))
-                 (pal8-stream-ok
-                  (pz/zlib-inflate-stream-work data idats itot w h 1 (ps/build-pal8-tab (pngst-plte st) (pngst-trns st) has-t pn)
-                                               och (if has-t pn 256) work))
-                 (t (res/Err work)))))
+           ;; One call for both shapes: a second one makes -Os emit a second copy of the whole stream setup.
+           (sr (if (or direct-stream-ok pal8-stream-ok)
+                 (pz/zlib-inflate-stream-work data idats itot w h (if pal8-stream-ok 1 obpp)
+                                              (if pal8-stream-ok (ps/build-pal8-tab (pngst-plte st) (pngst-trns st) has-t pn) (u8-vec-make 0 0))
+                                              (if pal8-stream-ok och 0) (if pal8-stream-ok (if has-t pn 256) 0) work)
+                 (res/Err work))))
       (match sr
         ((res/Ok pix) (wrap-decoded (img/image-make-cs w h och od (ch-colorspace och) pix) gam srgb nil ct bd))
         ((res/Err left)

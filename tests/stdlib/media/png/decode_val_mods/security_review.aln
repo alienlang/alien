@@ -1,13 +1,14 @@
 ;;; tests/stdlib/media/png/decode_val_mods/security_review.aln -- security rejection checks and review regression checks.
-;;; The checks live in security_rejections.aln and review_regressions.aln; this facade keeps the original exports.
+;;; The checks live in security_rejections.aln, header_bytes.aln and review_regressions.aln; this facade keeps the original exports.
 
 (module png.decode_val_mods.security_review
   (export test-security-rejections test-review-regressions)
   (import png.decode_val_mods.security_rejections :as rejections)
+  (import png.decode_val_mods.header_bytes :as header_bytes)
   (import png.decode_val_mods.review_regressions :as regressions)
 
-  ;; Checks that malformed, oversized and hostile PNG files are rejected.
-  (def test-security-rejections () -> bool (rejections/test-security-rejections))
+  ;; Checks that malformed, oversized and hostile PNG files are rejected, and every value of the chunk type and format bytes.
+  (def test-security-rejections () -> bool (and (rejections/test-security-rejections) (header_bytes/test-header-bytes)))
 
   ;; Checks the checksum, empty tRNS, error prefix and split IDAT regressions.
   (def test-review-regressions () -> bool (regressions/test-review-regressions)))

@@ -1,0 +1,90 @@
+;;; tests/stdlib/media/png/decode_val_mods/header_bytes.aln -- every value of each chunk type byte and of each IHDR format byte,
+;;; and wrong lengths of stored blocks.
+
+(module png.decode_val_mods.header_bytes
+  (export test-header-bytes)
+  (import result :as res)
+  (import deflate :as z)
+  (import image :as img)
+  (import png :as png)
+  (import png.common :only (mk-chunk mk-ihdr ok-any? err-eq? png-sig zeros))
+
+  ;; Replaces byte i of s with b.
+  (def- set-byte ((s str) (i i64) (b i64)) -> str
+    (cat (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) (len s))))
+
+  ;; True iff b is an ASCII letter.
+  (def- letter? ((b i64)) -> bool (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; A chunk whose type is "teXt" with byte k mod 4 set to k / 4: only letters pass, and an upper case first one is critical.
+  (def- type-bytes-ok? ((k i64) (ihdr str) (tail str)) -> bool
+    (if (fx>= k 1024) t
+      (let* ((i (fxand k 3)) (b (fxshr k 2)) (r (png/png-decode (cat ihdr (mk-chunk (set-byte "teXt" i b) "k") tail))))
+        (if (cond ((not (letter? b)) (err-eq? r "png: invalid chunk type bytes"))
+                  ((and (fx= i 0) (fx< b 97)) (err-eq? r "png: unknown critical chunk"))
+                  (t (ok-any? r)))
+          (type-bytes-ok? (fx+ k 1) ihdr tail)
+          nil))))
+
+  ;; True iff both decodes give equal pixels and format, or the same error.
+  (def- same? ((a (res/Result png/PngDecoded str)) (b (res/Result png/PngDecoded str))) -> bool
+    (match a
+      ((res/Err e) (err-eq? b e))
+      ((res/Ok x)
+       (match b
+         ((res/Err _) nil)
+         ((res/Ok y) (and (img/image-equal? (png/pngdecoded-image x) (png/pngdecoded-image y))
+                          (fx= (png/pngdecoded-color-type x) (png/pngdecoded-color-type y))
+                          (fx= (png/pngdecoded-bit-depth x) (png/pngdecoded-bit-depth y))))))))
+
+  ;; IHDR byte 8 + k mod 5 (depth, colour type, compression, filter, interlace) set to k / 5: a file of three chunks, which the
+  ;; fast path may take, decodes like the same file with a text chunk, which it never takes.
+  (def- format-bytes-same? ((k i64) (ihdr str) (tail str)) -> bool
+    (if (fx>= k 1280) t
+      (let ((hd (cat (png-sig) (mk-chunk "IHDR" (set-byte ihdr (fx+ 8 (fxmod k 5)) (fx/ k 5))))))
+        (if (same? (png/png-decode (cat hd tail)) (png/png-decode (cat hd (mk-chunk "teXt" "k") tail)))
+          (format-bytes-same? (fx+ k 1) ihdr tail)
+          nil))))
+
+  ;; IDAT and IEND of a w x h image of bpp zero bytes per pixel, stored so that the file is long enough for the fast path.
+  (def- zero-tail ((w i64) (h i64) (bpp i64)) -> str
+    (cat (mk-chunk "IDAT" (z/zlib-compress-level (zeros (fx* h (fx+ 1 (fx* w bpp)))) 0)) (mk-chunk "IEND" "")))
+
+  ;; format-bytes-same? for one colour type that decodes at depth 8.
+  (def- format-ok? ((ct i64) (bpp i64)) -> bool
+    (let ((ihdr (mk-ihdr 5 4 8 ct 0)) (tail (zero-tail 5 4 bpp)))
+      (and (ok-any? (png/png-decode (cat (png-sig) (mk-chunk "IHDR" ihdr) tail))) (format-bytes-same? 0 ihdr tail))))
+
+  ;; True iff flipping one bit of the NLEN byte at zs[q] makes the w x h gray image fail with invalid stored block lengths.
+  (def- bad-nlen-rejected? ((zs str) (w i64) (h i64) (q i64)) -> bool
+    (err-eq? (png/png-decode (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr w h 8 0 0))
+                                                 (mk-chunk "IDAT" (set-byte zs q (fxxor (byte zs q) 16))) (mk-chunk "IEND" "")))
+             "png: deflate: invalid stored block lengths"))
+
+  ;; Flips one bit of each of the two NLEN bytes in each stored block of zlib data zs in turn, from the block at p on: every such w x h gray image fails.
+  (def- stored-nlen-checked? ((zs str) (w i64) (h i64) (p i64)) -> bool
+    (let ((nx (fx+ (fx+ p 5) (fxor (byte zs (fx+ p 1)) (fxshl (byte zs (fx+ p 2)) 8)))))
+      (cond ((not (bad-nlen-rejected? zs w h (fx+ p 3))) nil)
+            ((not (bad-nlen-rejected? zs w h (fx+ p 4))) nil)
+            ((fx= (byte zs p) 1) t)
+            (t (stored-nlen-checked? zs w h nx)))))
+
+  ;; stored-nlen-checked? over the scanlines of a gray image; the size picks the one-shot or the streaming decoder.
+  (def- stored-ok? ((w i64) (h i64)) -> bool
+    (stored-nlen-checked? (z/zlib-compress-level (zeros (fx* h (fx+ w 1))) 0) w h 2))
+
+  ;; True iff zero width and zero height gray images (shaped like the 3-chunk fast path) are refused with invalid image dimensions.
+  (def- zero-dims-ok? () -> bool
+    (and (err-eq? (png/png-decode (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 0 5 8 0 0)) (zero-tail 0 5 1))) "png: invalid image dimensions")
+         (err-eq? (png/png-decode (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 0 8 0 0)) (zero-tail 5 0 1))) "png: invalid image dimensions")))
+
+  ;; True iff 2147483648 x 1 and 1 x 2147483648 gray images (shaped like the 3-chunk fast path) are refused with invalid image dimensions.
+  (def- huge-dims-ok? () -> bool
+    (and (err-eq? (png/png-decode (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 2147483648 1 8 0 0)) (zero-tail 5 4 1))) "png: invalid image dimensions")
+         (err-eq? (png/png-decode (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 2147483648 8 0 0)) (zero-tail 5 4 1))) "png: invalid image dimensions")))
+
+  ;; Checks all chunk type bytes, all format bytes and the length check of stored blocks against their plain definitions.
+  (def test-header-bytes () -> bool
+    (and (type-bytes-ok? 0 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 4 8 0 0))) (zero-tail 5 4 1))
+         (format-ok? 0 1) (format-ok? 2 3) (format-ok? 4 2) (format-ok? 6 4)
+         (stored-ok? 30 20) (stored-ok? 400 300) (stored-ok? 800 700) (zero-dims-ok?) (huge-dims-ok?))))
