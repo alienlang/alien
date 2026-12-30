@@ -1126,7 +1126,7 @@
   (if (null cases)
     (values t cnt nil)
     (let* ((c (car cases)) (nm (nth 0 c)) (strict-only (nth 1 c)) (dump (nth 2 c)) (want (nth 3 c))
-           (tbls (cond ((eq strict-only 'fp) (xav-rt-with-allow-fp-simd rt-b)) (strict-only rt-b) (t rt-a))))
+           (tbls (cond ((eq strict-only 'fp) (xav-rt-with-allow-fp-simd rt-b)) ((eq strict-only 'ec) (xav-rt-with-allow-extern-c rt-b)) (strict-only rt-b) (t rt-a))))
       (bind (ok msg _a _f _i) (xav-a64-verify-form-rt dump tbls)
         (cond
           (ok (values nil cnt (cat "A64 negative unexpectedly passed: " nm)))

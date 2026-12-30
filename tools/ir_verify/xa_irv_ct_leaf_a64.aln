@@ -3,19 +3,14 @@
 ;;; 80 flags. Only the integer, load/store (no writeback), branch, Advanced SIMD, AES, SHA-2/SHA-512 and SHA-3
 ;;; forms that hand-written leaves use are modeled; every other word (literal pools, system instructions,
 ;;; exclusives, pre/post-index writeback, structure loads, divides, calls, indirect branches) fails closed.
-
 ;; Unsigned bit field w[lo, lo + n).
 (def xcl-ab ((w i64) (lo i64) (n i64)) -> i64 (fxand (fxshr w lo) (fx- (fxshl 1 n) 1)))
-
 ;; Sign extension of the n-bit value v.
 (def xcl-asx ((v i64) (n i64)) -> i64 (if (fx>= v (fxshl 1 (fx- n 1))) (fx- v (fxshl 1 n)) v))
-
 ;; Source key list of a zero-register-capable GPR field.
 (def xcl-az ((r i64)) (if (fx= r 31) nil (list r)))
-
 ;; Key of vector register n.
 (def xcl-avk ((n i64)) -> i64 (fx+ 32 n))
-
 ;; Generic 4-byte data instruction.
 (def xcl-a4 (ds ss (txt str)) (xcl-ins 4 0 ds ss nil -1 txt))
 
@@ -1363,7 +1358,7 @@
 (def- xav-a64-raw-blk-at ((bmap vec) (idx i64) (blk i64)) -> i64
   (if (or (fx>= blk (vec-len bmap)) (fx< idx (cdr (at bmap blk)))) blk (xav-a64-raw-blk-at bmap idx (fx+ blk 1))))
 (def- xav-a64-raw-s-ins-ok-p ((ins list) (prev1 any) (prev2 any) (live bool) (ll xai-str-set) (fn-entries xai-str-set) (allow-ext bool)) -> bool (let ((op (car ins))) (cond
-  ((eq op 'br) (and live (xav-a64-raw-jtbl-br-p prev1 prev2 (xav-i1 ins))))
+  ((eq op 'br) nil)
   ((eq op 'blr) (and live allow-ext (fixnump (xav-i1 ins)) (fx= (xav-i1 ins) 9)))
   ((not (fx= (fxand (fxor (xav-a64-gpr-val-read-mask ins) (xav-a64-gpr-write-mask ins)) (xav-bit 28)) 0)) nil)
   ((and (xav-a64-any-mem-p ins) (let ((mb (xav-a64-any-mem-base ins)) (mi (xav-a64-any-mem-idx-reg ins)))
