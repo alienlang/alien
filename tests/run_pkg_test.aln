@@ -10587,10 +10587,11 @@
 (def- crypto-sections () -> (list str)
   (list "crypto_core" "crypto_pqc" "crypto_guard_o1" "crypto_guard_o1gc"))
 
-;; AlienDW sub-suites expanded by umbrella selector "dw", longest first so that a parallel run doesn't end with one
-;; worker still busy on a long suite. Parallel "all" keeps its own order (all-individual-sections).
+;; AlienDW sub-suites expanded by umbrella selector "dw", longest first by CI time, so that a parallel run doesn't end with one
+;; worker still busy on a long suite. The halves of the cut suites (split-suites) stand here one by one, because their times
+;; differ. Parallel "all" keeps its own order (all-individual-sections).
 (def- dw-sections () -> (list str)
-  (list "dw_hot" "dw_suite" "dw_core" "dw_gpu" "dw_lake" "dw_regress" "dw_codec"))
+  (list "dw_hot_b" "dw_hot_a" "dw_suite" "dw_gpu_a" "dw_core_b" "dw_regress" "dw_core_a" "dw_lake_b" "dw_lake_a" "dw_gpu_b" "dw_codec"))
 
 ;; The suites cut into sub-suites, (suite sub-suite ...). Every section row of a listed suite also carries exactly one of
 ;; its sub-suite names. The suite name still selects all of its rows, and expands to its sub-suites for parallel dispatch.
