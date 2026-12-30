@@ -442,6 +442,23 @@
       (and (not (dt/datetime-valid-frac-span? (with-raw-byte "x123456Z" i 58) 1 7))
            (bad-six-digit-lanes? (fx+ i 1)))))
 
+;; True when the parser named by kind (0 date, 1 time, 2 timestamp) rejects s.
+(def- parser-rejects? ((kind i64) (s str)) -> bool
+  (cond ((fx= kind 0) (err? (dt/date-parse s)))
+        ((fx= kind 1) (err? (dt/time-parse s)))
+        (t (err? (dt/datetime-parse s)))))
+
+;; Rejects '/' and ':' independently in every digit slot of s. Those bytes sit one
+;; below '0' and one above '9', so they are exactly what a dropped SWAR digit mask
+;; would let through: without that mask, date-parse accepted "20:4-02-01".
+(def- bad-digit-lanes? ((kind i64) (s str) (i i64)) -> bool
+  (or (fx= i (len s))
+      (and (or (fx< (byte s i) 48)
+               (fx> (byte s i) 57)
+               (and (parser-rejects? kind (with-raw-byte s i 47))
+                    (parser-rejects? kind (with-raw-byte s i 58))))
+           (bad-digit-lanes? kind s (fx+ i 1)))))
+
 ;; Regression tests for fast-path boundaries, error precedence, 63-bit duration limits, and raw non-ASCII bytes.
 (def- fastpath-regress-cases () -> str
   (let* ((huge 123456789012345678901234567890)
@@ -489,6 +506,12 @@
        "error precedence and raw bytes")
       ((not (and (dt/datetime-valid-frac-span? "x123456Z" 1 7) (bad-six-digit-lanes? 1)))
        "six-digit fraction mask")
+      ((not (and (err= (dt/date-parse "20:4-02-01") "datetime: invalid civil date")
+                 (bad-digit-lanes? 0 "2024-02-29" 0)
+                 (bad-digit-lanes? 1 "12:34:56.123456789" 0)
+                 (bad-digit-lanes? 2 "2024-02-29T12:34:56.123456+05:30" 0)
+                 (bad-digit-lanes? 2 "1969-12-31T23:59:59.999999999Z" 0)))
+       "non-digit bytes in SWAR digit slots")
       ((not (and (ok= (dt/time-format (dt/make-civiltime 0 0 0 700000000)) "00:00:00.7")
                  (ok= (dt/time-format (dt/make-civiltime 0 0 0 120000000)) "00:00:00.12")
                  (ok= (dt/time-format (dt/make-civiltime 0 0 0 125000000)) "00:00:00.125")
@@ -497,7 +520,16 @@
                  (ok= (dt/time-format (dt/make-civiltime 0 0 0 123456000)) "00:00:00.123456")
                  (ok= (dt/time-format (dt/make-civiltime 0 0 0 123456700)) "00:00:00.1234567")
                  (ok= (dt/time-format (dt/make-civiltime 0 0 0 123456780)) "00:00:00.12345678")
-                 (ok= (dt/time-format (dt/make-civiltime 0 0 0 123456789)) "00:00:00.123456789")))
+                 (ok= (dt/time-format (dt/make-civiltime 0 0 0 123456789)) "00:00:00.123456789")
+                 (ok= (dt/time-format (dt/make-civiltime 0 0 0 100100100)) "00:00:00.1001001")
+                 (ok= (dt/time-format (dt/make-civiltime 0 0 0 101010101)) "00:00:00.101010101")
+                 (ok= (dt/time-format (dt/make-civiltime 0 0 0 100000001)) "00:00:00.100000001")
+                 (ok= (dt/datetime-format (dt/make-datetime (dt/make-civildate 2024 2 29)
+                                                            (dt/make-civiltime 12 34 56 100100100) 19800))
+                      "2024-02-29T12:34:56.1001001+05:30")
+                 (duration-case "P9DT8H7M6.1001001S" "P9DT8H7M6.1001001S")
+                 (duration-case "P99DT23H59M59S" "P99DT23H59M59S")
+                 (duration-case "P100DT100H100M100S" "P104DT5H41M40S")))
        "fraction format trimming")
       ((not (and (duration-case "PT1152921504606846975S" "P13343998895912DT13H56M15S")
                  (duration-case "PT1152921504606846976S" "P13343998895912DT13H56M16S")

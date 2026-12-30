@@ -438,20 +438,6 @@
   (def- digit? ((b i64)) -> bool
     (and (fx>= b 48) (fx<= b 57)))
 
-  ;; Decodes a bounds-checked span of ASCII decimal digits without per-byte bounds checks, returning -1 on error.
-  (def- fast-digits ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx= i end) acc
-      (let ((d (fx- (byte s i) 48)))
-        (if (and (fx>= d 0) (fx<= d 9))
-          (fast-digits s (fx+ i 1) end (fx+ (fx* acc 10) d))
-          -1))))
-
-  ;; Scales a decimal fraction of width 1..9 digits directly to nanoseconds.
-  (def- nanos-scale ((width i64)) -> i64
-    (case width
-      (1 100000000) (2 10000000) (3 1000000) (4 100000)
-      (5 10000) (6 1000) (7 100) (8 10) (else 1)))
-
   ;; Validates eight ASCII digit lanes after XOR with the 0x30 byte broadcast.
   (defmacro d8-valid? (d)
     `(u64= (u64-and (u64-or ,d (u64+ ,d 434041037028460038)) 17361641481138401520) 0))
@@ -460,11 +446,21 @@
   (def- parse-d2 ((s str) (idx i64)) -> i64
     (parse-d2-m s idx))
 
-  ;; Requires one through nine digits so no fractional precision is silently lost.
+  ;; Appends one ASCII digit at idx onto acc*10 and scales by mul, returning -1 on error.
+  (def- add-d1 ((s str) (idx i64) (acc i64) (mul i64)) -> i64
+    (if (fx< acc 0) -1
+      (let ((d (fx- (byte s idx) 48)))
+        (if (and (fx>= d 0) (fx<= d 9))
+          (fx* (fx+ (fx* acc 10) d) mul)
+          -1))))
+
+  ;; Requires one through nine digits so no fractional precision is silently lost; widths
+  ;; 1..7 decode with at most one 4-digit SWAR load, one 2-digit load, and one tail byte.
   (def- read-nanos ((s str) (start i64) (end i64)) -> i64
     (let ((width (fx- end start)))
       (cond
-        ((or (fx= width 8) (fx= width 9))
+        ((or (fx< width 1) (fx> width 9)) -1)
+        ((fx>= width 8)
          (let* ((dw (u64-xor (bytes-u64-at s start) 3472328296227680304))
                 (d8 (if (fx= width 9) (fx- (byte s (fx+ start 8)) 48) 0)))
            (if (and (d8-valid? dw) (fx>= d8 0) (fx<= d8 9))
@@ -473,13 +469,25 @@
                     (v8 (u64->i64 (u64-and (u64+ (u64* (u64-and m2 4294967295) 10000) (u64-shr m2 32)) 134217727))))
                (fx+ (fx* (if (fixnump v8) v8 0) 10) d8))
              -1)))
-        ((and (fx> width 0) (fx< width 8))
-         (let* ((w4 (fx>= width 4))
-                (k (cond (w4 4) ((fx>= width 2) 2) (t 0)))
-                (v (cond (w4 (parse-d4-m s start)) ((fx= k 2) (parse-d2-m s start)) (t 0)))
-                (n (if (fx< v 0) -1 (fast-digits s (fx+ start k) end v))))
-           (if (fx< n 0) -1 (fx* n (nanos-scale width)))))
-        (t -1))))
+        ((fx>= width 4)
+         (let ((v4 (parse-d4-m s start)))
+           (cond
+             ((fx< v4 0) -1)
+             ((fx= width 6)
+              (let ((v2 (parse-d2 s (fx+ start 4))))
+                (if (fx< v2 0) -1 (fx* (fx+ (fx* v4 100) v2) 1000))))
+             ((fx= width 4) (fx* v4 100000))
+             ((fx= width 5) (add-d1 s (fx+ start 4) v4 10000))
+             (t
+              (let ((v2 (parse-d2 s (fx+ start 4))))
+                (if (fx< v2 0) -1 (add-d1 s (fx+ start 6) (fx+ (fx* v4 100) v2) 100)))))))
+        ((fx= width 1) (add-d1 s start 0 100000000))
+        (t
+         (let ((v2 (parse-d2 s start)))
+           (cond
+             ((fx< v2 0) -1)
+             ((fx= width 3) (add-d1 s (fx+ start 2) v2 1000000))
+             (t (fx* v2 10000000))))))))
 
   ;; Decodes a bounds-checked 10-byte YYYY-MM-DD using pure-fixnum SWAR (u32@4 checks both dashes + decodes MM in 1 load).
   (def- parse-date-prefix ((s str)) -> (res/Result (CivilDate i64) str)
