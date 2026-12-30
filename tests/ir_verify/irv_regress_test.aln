@@ -50,6 +50,40 @@
     (write-file q (cat "(def fp-callee-src () '(" (read-file src) "))\n"))
     (if (fx= rc 0) (irv-fp-builds tmp q '("--quoted-def" "fp-callee-src") "quoted-def" cases) rc)))
 
+;; Build the same recursive probes with both native verifier backends.
+(def- irv-recursive-builds ((tmp str) (src str) (label str) (cases (list (pair str str)))) -> i64 (!io !exec !try)
+  (if (null cases)
+    (progn (print (cat "[PASS] " label " on both native targets")) 0)
+    (let* ((arch (car (car cases))) (opt (cdr (car cases)))
+           (r (sh/exec-cmd (list "./build/alien" "--file" src opt
+                             "--target" arch "--alien-s" "--hidden" "--allow-bounded-recursion" "--verify-ir"
+                             "--ir-verify-bin" "./build/alien-ir-verify" "--out-obj" (cat tmp "/recursive.o")) "")))
+      (if (fx= (at r 0) 0) (irv-recursive-builds tmp src label (cdr cases))
+        (progn (print-err (cat "[FAIL] " label " " arch " " opt ": " (at r 2))) (at r 0))))))
+
+;; Re-run the three-member fixture after moving its high-fanout leaf first.
+(def- irv-delayed-orders ((tmp str) (cases (list (pair str str)))) -> i64 (!io !fs !exec !try)
+  (let* ((src "tests/ir_verify/recursive_span_delayed_param.als") (dst (cat tmp "/reordered.als"))
+         (rc (irv-recursive-builds tmp src "late finite span in a three-function component" cases)))
+    (if (not (fx= rc 0)) rc
+      (let ((fs (parse-lisp (read-file src))))
+        (write-file dst (cat (str (car fs)) "\n" (str (nth 3 fs)) "\n" (str (nth 1 fs)) "\n" (str (nth 2 fs)) "\n"))
+        (irv-recursive-builds tmp dst "late finite span after source reordering" cases)))))
+
+;; Pin finite spans, a separate call graph, and stable lanes inside a growing SCC.
+(def- irv-recursive-suite ((tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((cases '(("x86-64-linux" . "-O1") ("x86-64-linux" . "-O2")
+                  ("aarch64-linux" . "-O1") ("aarch64-linux" . "-O2")))
+         (rc (irv-recursive-builds tmp "tests/ir_verify/recursive_span_positive.als"
+               "finite write spans through a five-function ring" cases))
+         (rc2 (if (fx= rc 0)
+                (irv-recursive-builds tmp "tests/ir_verify/recursive_span_isolation.als" "growing recursive spans stay isolated" cases)
+                rc))
+         (rc3 (if (fx= rc2 0)
+                (irv-recursive-builds tmp "tests/ir_verify/recursive_span_stable_param.als" "growing recursive spans preserve a stable parameter" cases)
+                rc2)))
+    (if (fx= rc3 0) (irv-delayed-orders tmp cases) rc3)))
+
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((rc (sh/with-temp-dir "irv-summaries" (lambda ((tmp str)) -> i64
                (irv-summary-builds tmp '(("x86-64-linux" . "-O1") ("x86-64-linux" . "-O2") ("x86-64-linux" . "-Os")
@@ -59,5 +93,6 @@
                          (irv-ro-loop-builds tmp '(("aarch64-linux" . "-O1") ("aarch64-linux" . "-O2") ("aarch64-linux" . "-Os")
                                                   ("x86-64-linux" . "-O2") ("x86-64-linux" . "-Os")))))
                        rc))
-                (rc3 (if (fx= rc2 0) (sh/with-temp-dir "irv-fp" (lambda ((tmp str)) -> i64 (irv-fp-suite tmp))) rc2)))
-    (if (fx= rc3 0) (irv-shared-regress) rc3)))
+                (rc3 (if (fx= rc2 0) (sh/with-temp-dir "irv-fp" (lambda ((tmp str)) -> i64 (irv-fp-suite tmp))) rc2))
+                (rc4 (if (fx= rc3 0) (sh/with-temp-dir "irv-recursive" (lambda ((tmp str)) -> i64 (irv-recursive-suite tmp))) rc3)))
+    (if (fx= rc4 0) (irv-shared-regress) rc4)))

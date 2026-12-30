@@ -1783,19 +1783,22 @@
   (let* ((r (xav-amir-s-sum-fn insts fn psm pem prm mc-m (xav-s-st-join init (get-or lm (xav-lbl-key (at fn 0)) nil) 16) lm ps pe pr))
          (conv (and (equal (at r 0) lm) (fx= (at r 1) ps) (fx= (at r 2) pe) (fx= (at r 3) pr))))
     (cond (conv r) ((fx<= fuel 0) (vec lm 767 767 (fxor 767 (xav-r0-lost)))) (t (xav-amir-s-sum-fn-fix insts fn psm pem prm mc-m init (at r 0) (at r 1) (at r 2) (at r 3) (fx- fuel 1))))))
-;; Caller-adjacency worklist fixpoint for x86-64 `(pstore, pesc, pret)` summaries (fail-closed to 767 on fuel exhaustion).
-(def- xav-amir-s-sum-wl ((mir-fns list) (insts-m map) (callers map) (psm xai-str-int-map) (pem xai-str-int-map)
-                         (prm xai-str-int-map) (rcm xai-str-int-map) (mir-ipra xai-str-int-map) (mc-m xai-str-int-map) (wl list) (in-wl map) (fuel i64)) -> (values xai-str-int-map xai-str-int-map xai-str-int-map)
-  (cond ((null wl) (values psm pem prm))
-        ((fx<= fuel 0) (let ((all (xav-list-fold (lambda ((m xai-str-int-map) fe) -> xai-str-int-map (put m (str (nth 0 fe)) (fxor 767 (xav-r0-lost)))) (map) mir-fns))) (values all all all)))
-        (t (let* ((fn (car wl)) (rest (cdr wl)) (iw1 (del in-wl fn))
-                  (init (vec (vec 512 8 4 64 0 0 2 1 16 32 0 0 64 64 64 64) 0 (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 48 (xav-p3-css-init) (xav-s-ostk-init)))
-                  (r (xav-amir-s-sum-fn-fix (get insts-m fn) (vec fn rcm mir-ipra) psm pem prm mc-m init (map) 0 0 0 12))
-                  (ops (get-or psm fn 0)) (ope (get-or pem fn 0)) (opr (get-or prm fn 0))
-                  (ps (fxor ops (at r 1))) (pe (fxor ope (at r 2))) (pr (fxor opr (at r 3))))
-             (if (and (fx= ps ops) (fx= pe ope) (fx= pr opr)) (xav-amir-s-sum-wl mir-fns insts-m callers psm pem prm rcm mir-ipra mc-m rest iw1 (fx- fuel 1))
-               (bind (wl2 iw2) (xav-s-pw-enq (get-or callers fn nil) rest iw1)
-                 (xav-amir-s-sum-wl mir-fns insts-m callers (put psm fn ps) (put pem fn pe) (put prm fn pr) rcm mir-ipra mc-m wl2 iw2 (fx- fuel 1))))))))
+;; Solve x86-64 store, escape and return masks on the shared call-graph plan.
+(def- xav-amir-s-sum-solve ((insts-m map) (plan pair) (psm xai-str-int-map) (pem xai-str-int-map)
+                           (prm xai-str-int-map) (rcm xai-str-int-map) (mir-ipra xai-str-int-map) (mc-m xai-str-int-map) (work i64))
+  -> (values xai-str-int-map xai-str-int-map xai-str-int-map)
+  (let* ((init (vec (vec 512 8 4 64 0 0 2 1 16 32 0 0 64 64 64 64) 0 (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 48 (xav-p3-css-init) (xav-s-ostk-init)))
+         (step (lambda ((fn str) (s vec) (_widen bool)) -> any
+                 (let* ((ps (at s 0)) (pe (at s 1)) (pr (at s 2))
+                        (r (xav-amir-s-sum-fn-fix (get insts-m fn) (vec fn rcm mir-ipra) ps pe pr mc-m init (map) 0 0 0 12))
+                        (a (get-or ps fn 0)) (b (get-or pe fn 0)) (c (get-or pr fn 0))
+                        (na (fxor a (at r 1))) (nb (fxor b (at r 2))) (nc (fxor c (at r 3))))
+                   (if (and (fx= a na) (fx= b nb) (fx= c nc)) nil
+                     (vec (put ps fn na) (put pe fn nb) (put pr fn nc))))))
+         ;; Set all may-escape argument and forwarding lanes, and no positive FP-return evidence.
+         (top (vec 767 (fxor 767 (fxshl 63 10)) (fxor 767 (xav-r0-lost))))
+         (s (xav-s-summary-solve plan (vec psm pem prm) top step work nil)))
+    (values (at s 0) (at s 1) (at s 2))))
 ;; Seed allowlisted `extern-leaf` targets into initial `pw`/`pr` map `z` (params unbounded `-1`, callee-saved slot = 0).
 (def- xav-s-seed-ext-pw ((z map) ext-m (is-x64 bool)) -> map
   (if (or (not (mapp ext-m)) (fx= (map-len ext-m) 0))
@@ -1807,7 +1810,6 @@
 (def xav-amir-compute-s-sum-ext ((mir-fns list) ext-m fents (allow-fp bool) (mir-ipra xai-str-int-map) rcm0
                                  (allow-ext bool) (ecbm map) ec fpa-m) -> vec
   (let* ((im (xav-list-fold (lambda ((m map) fe) -> map (let ((ip (xav-amir-s-isr-pro (nth 4 fe) 0 0 0 nil))) (if (null ip) m (put m (str (nth 0 fe)) ip)))) (map) mir-fns))
-         (nf (xav-list-len mir-fns))
          (rcm
            (cond
              ((mapp rcm0) rcm0)
@@ -1815,18 +1817,18 @@
              (t (map))))
          (fpm (xav-raw-s-fp-in-map mir-fns (if (pairp fents) fents mir-fns) allow-fp ext-m rcm mir-ipra ec fpa-m))
          (mc-m (xav-s-seed-fpa-mc (xav-raw-s-mc-map "x64" (if (pairp fents) fents mir-fns) allow-fp ext-m) fpa-m mir-fns)) (mcf (xav-s-seed-fpa-mc (xav-s-fwd-seed mc-m ec -1) fpa-m mir-fns)) (ffs (xav-s-fwd-spills mir-fns t mcf))
-         (ix (xav-s-pw-index ffs t)) (callers (at ix 1)))
-      (bind (insts-m z0 wl in-wl) (xav-s-esc-prep ffs (map) (map) nil (map))
+         (ix (xav-s-pw-index ffs t)) (plan (at ix 2)))
+      (bind (insts-m z0) (xav-s-esc-prep ffs (map) (map))
         (let* ((z1 (xav-s-seed-ext-esc-x64 z0 ext-m t)) (z (if allow-ext (put z1 "\next" 1) z1)) (zr (xav-s-fp-ret-seed z ext-m rcm))
                (zs1 (xav-s-seed-ext-esc-x64 z0 ext-m nil)) (zs (if allow-ext (put zs1 "\next" 1) zs1)))
-          (bind (psm0 pem0 _prm0) (xav-amir-s-sum-wl mir-fns insts-m callers zs z zr rcm mir-ipra mc-m wl in-wl (fx+ 32 (fx* 16 nf)))
+          (bind (psm0 pem0 _prm0) (xav-amir-s-sum-solve insts-m plan zs z zr rcm mir-ipra mc-m 64)
             (let ((psm (if allow-ext (del psm0 "\next") psm0)) (pem (if allow-ext (del pem0 "\next") pem0)) (fl (xav-s-pw-flows mir-fns _prm0 mir-ipra)))
-             (bind (pwm prm) (xav-s-compute-pw-mod-ext ffs t ext-m 0 allow-ext nil ix fl)
-             (bind (pwf prf) (if allow-ext (xav-s-compute-pw-mod-ext ffs t ext-m 0 t ec ix fl) (values pwm prm))
+             (bind (pwm prm) (xav-s-compute-pw-mod-ext t ext-m 0 allow-ext nil ix fl)
+             (bind (pwf prf) (if allow-ext (xav-s-compute-pw-mod-ext t ext-m 0 t ec ix fl) (values pwm prm))
               (bind (cbrm reqm) (if allow-ext (xav-s-compute-cb-summaries mir-fns t ecbm) (values (map) (map)))
                 (bind (_ps pal fpr) (if allow-ext
-                                      (xav-amir-s-sum-wl mir-fns insts-m callers (xav-s-fwd-seed z ec 0) (xav-s-fwd-seed z ec 134217728) (xav-s-fwd-ret-seed zr ec t)
-                                        rcm mir-ipra mcf wl in-wl (fx+ 32 (fx* 16 nf)))
+                                      (xav-amir-s-sum-solve insts-m plan (xav-s-fwd-seed z ec 0)
+                                        (xav-s-fwd-seed z ec 134217728) (xav-s-fwd-ret-seed zr ec t) rcm mir-ipra mcf 64)
                                       (values psm pem _prm0))
                   ;; Slots 12..15 (`--allow-extern-c`): escape, bounds, and return-flow summaries for stack buffers & wrappers.
                   (vec psm pem im pwm prm cbrm nil reqm ecbm
@@ -1953,18 +1955,22 @@
 (def- xav-a64-s-esc-fn-fix ((insts list) (fn (pair (pair str i64) xai-str-int-map)) (pem xai-str-int-map) (prm xai-str-int-map) (mc-m xai-str-int-map) init (lm map) (pe i64) (pr i64) (fuel i64)) -> vec
   (let* ((r (xav-a64-s-esc-fn insts fn pem prm mc-m init lm pe pr)) (conv (and (equal (at r 0) lm) (fx= (at r 1) pe) (fx= (at r 2) pr))))
     (cond (conv r) ((fx<= fuel 0) (vec lm 268435455 (fxor 268435455 (xav-r0-lost)))) (t (xav-a64-s-esc-fn-fix insts fn pem prm mc-m init (at r 0) (at r 1) (at r 2) (fx- fuel 1))))))
-;; Caller-adjacency worklist fixpoint for AArch64 `(pesc, pret)` summaries (fail-closed to 268435455 on fuel exhaustion).
-(def- xav-a64-s-esc-wl ((mir-fns list) (insts-m map) (callers map) (pem xai-str-int-map) (prm xai-str-int-map) (rmv-m xai-str-int-map) (mc-m xai-str-int-map) (wl list) (in-wl map) (fuel i64) (sys-kill i64)) -> (values xai-str-int-map xai-str-int-map)
-  (cond ((null wl) (values pem prm))
-        ((fx<= fuel 0) (let ((all (xav-list-fold (lambda ((m xai-str-int-map) fe) -> xai-str-int-map (put m (str (nth 0 fe)) (fxor 268435455 (xav-r0-lost)))) (map) mir-fns))) (values all all)))
-        (t (let* ((fn (car wl)) (rest (cdr wl)) (iw1 (del in-wl fn))
-                  (init (vec (vec 1 2 4 8 16 32 64 128 0 0 0 0 0 0 0 0 0 0 0 256 256 256 256 256 256 256 256 256 0 0 0) 0 (vec 1024 1024 1024 1024 1024 1024 1024 1024 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048)
-                          2684354560 (xav-p3-css-init) (xav-s-ostk-init) (xav-p3-css-init)))
-                  (r (xav-a64-s-esc-fn-fix (get insts-m fn) (cons (cons fn sys-kill) rmv-m) pem prm mc-m init (map) 0 0 12))
-                  (ope (get-or pem fn 0)) (opr (get-or prm fn 0)) (pe (fxor ope (at r 1))) (pr (fxor opr (at r 2))))
-             (if (and (fx= pe ope) (fx= pr opr)) (xav-a64-s-esc-wl mir-fns insts-m callers pem prm rmv-m mc-m rest iw1 (fx- fuel 1) sys-kill)
-               (bind (wl2 iw2) (xav-s-pw-enq (get-or callers fn nil) rest iw1)
-                 (xav-a64-s-esc-wl mir-fns insts-m callers (put pem fn pe) (put prm fn pr) rmv-m mc-m wl2 iw2 (fx- fuel 1) sys-kill)))))))
+;; Solve AArch64 escape and return masks on the shared call-graph plan.
+(def- xav-a64-s-esc-solve ((insts-m map) (plan pair) (pem xai-str-int-map) (prm xai-str-int-map)
+                          (rmv-m xai-str-int-map) (mc-m xai-str-int-map) (sys-kill i64) (work i64))
+  -> (values xai-str-int-map xai-str-int-map)
+  (let* ((init (vec (vec 1 2 4 8 16 32 64 128 0 0 0 0 0 0 0 0 0 0 0 256 256 256 256 256 256 256 256 256 0 0 0) 0 (vec 1024 1024 1024 1024 1024 1024 1024 1024 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048 2048)
+                    2684354560 (xav-p3-css-init) (xav-s-ostk-init) (xav-p3-css-init)))
+         (step (lambda ((fn str) (s vec) (_widen bool)) -> any
+                 (let* ((pe (at s 0)) (pr (at s 1))
+                        (r (xav-a64-s-esc-fn-fix (get insts-m fn) (cons (cons fn sys-kill) rmv-m) pe pr mc-m init (map) 0 0 12))
+                        (a (get-or pe fn 0)) (b (get-or pr fn 0))
+                        (na (fxor a (at r 1))) (nb (fxor b (at r 2))))
+                   (if (and (fx= a na) (fx= b nb)) nil (vec (put pe fn na) (put pr fn nb))))))
+         ;; Include the opaque-forwarding lanes and the incoming stack reads/stores.
+         (top (vec (fxor 268435455 (fxshl 255 29)) (fxor 268435455 (xav-r0-lost))))
+         (s (xav-s-summary-solve plan (vec pem prm) top step work nil)))
+    (values (at s 0) (at s 1))))
 ;; True when `[lo, hi)` (entry-rsp-relative) lies inside a verified zero-init span recorded in `fpm[46]`.
 (def xav-amir-zinit-hit-p ((fpm xai-fp-map) (lo i64) (hi i64)) -> bool (let ((zs (get-or fpm 46 nil)))
   (and (pairp zs) (xav-list-fold (lambda ((ok bool) sp) -> bool (or ok (and (fx>= lo (car sp)) (fx<= hi (cdr sp))))) nil zs))))
@@ -2338,22 +2344,22 @@
 ;; Compute `(vec pesc-map isr-map pw-map pr-map cb-ret-map nil cb-req-map ext-cb-ret-map pure-map mc-map fwd-esc fwd-pw fwd-pr)` for raw `a64-alien-s`.
 (def xav-a64-compute-s-esc-ext ((mir-fns list) ext-m (allow-fp bool) (sys-kill i64) (allow-ext bool) (ecbm map) (rmv-m xai-str-int-map) ec fpa-m def-m) -> vec
   (let* ((im (xav-list-fold (lambda ((m map) fe) -> map (let ((ip (xav-a64-s-isr-pro (nth 4 fe) 0 0 0 nil))) (if (null ip) m (put m (str (nth 0 fe)) ip)))) (map) mir-fns))
-        (nf (xav-list-len mir-fns)) (rcm (xav-fs-p3-raw-s-ret-cls-map mir-fns allow-fp))
+        (rcm (xav-fs-p3-raw-s-ret-cls-map mir-fns allow-fp))
         (mc-m (xav-s-seed-fpa-mc (xav-raw-s-mc-map "a64" mir-fns allow-fp ext-m) fpa-m mir-fns)) (mcf (xav-s-seed-fpa-mc (xav-s-fwd-seed mc-m ec -1) fpa-m mir-fns)) (ffs (xav-s-fwd-spills mir-fns nil mcf))
-        (ix (xav-s-pw-index ffs nil)) (callers (at ix 1)))
-      (bind (insts-m z0 wl in-wl) (xav-s-esc-prep ffs (map) (map) nil (map))
+        (ix (xav-s-pw-index ffs nil)) (plan (at ix 2)))
+      (bind (insts-m z0) (xav-s-esc-prep ffs (map) (map))
         (let* ((z1 (xav-s-seed-ext-esc-a64 z0 ext-m)) (z (if allow-ext (put z1 "\next" 1) z1)) (zr (xav-s-fp-ret-seed z ext-m rcm))
                ;; FP-only returns do not escape the incidental x0 value; keep the void-return policy unchanged.
                (rmv-x (map-fold (lambda ((m xai-str-int-map) (k str) (c i64)) -> xai-str-int-map
                          (if (or (fx= c 1) (fx= c 3)) (put m (cat "\nfp:" k) 1) m)) rmv-m rcm)))
-          (bind (pem0 prm0) (xav-a64-s-esc-wl mir-fns insts-m callers z zr rmv-x mc-m wl in-wl (fx+ 32 (fx* 16 nf)) sys-kill)
+          (bind (pem0 prm0) (xav-a64-s-esc-solve insts-m plan z zr rmv-x mc-m sys-kill 64)
             (let ((pem (if allow-ext (del pem0 "\next") pem0)) (fl (xav-s-pw-flows mir-fns prm0 nil)))
-             (bind (pwm prm) (xav-s-compute-pw-mod-ext ffs nil ext-m sys-kill allow-ext nil ix fl)
-             (bind (pwf prf) (if allow-ext (xav-s-compute-pw-mod-ext ffs nil ext-m sys-kill t ec ix fl) (values pwm prm))
+             (bind (pwm prm) (xav-s-compute-pw-mod-ext nil ext-m sys-kill allow-ext nil ix fl)
+             (bind (pwf prf) (if allow-ext (xav-s-compute-pw-mod-ext nil ext-m sys-kill t ec ix fl) (values pwm prm))
               (bind (cbrm reqm) (if allow-ext (xav-s-compute-cb-summaries mir-fns nil ecbm) (values (map) (map)))
                 (bind (pal fpr) (if allow-ext
-                                  (xav-a64-s-esc-wl mir-fns insts-m callers (xav-s-fwd-seed z ec 1099511628800) (xav-s-fwd-ret-seed zr ec nil) rmv-x
-                                    mcf wl in-wl (fx+ 32 (fx* 16 nf)) sys-kill)
+                                  (xav-a64-s-esc-solve insts-m plan (xav-s-fwd-seed z ec 1099511628800)
+                                    (xav-s-fwd-ret-seed zr ec nil) rmv-x mcf sys-kill 64)
                                   (values pem prm0))
                   ;; Slots 10..13 (`--allow-extern-c`): escape, bounds, and return-flow summaries for stack buffers & wrappers. Slots 14 and
                   ;; 15: return classes, and the FP registers that each leaf sets on every path (`xav-a64-r0-exit-bits`).
@@ -2379,14 +2385,18 @@
   (if (has pwm tgt) (get pwm tgt)
     (let ((ti (xav-tsan-hook-info tgt)))
       (cond ((null ti) dfl) ((cdr ti) (put (xav-pw-mk np 0) 0 -1)) (t (xav-pw-mk np 0))))))
-;; Elementwise join of two `pw`/`pr` vectors of length `n` (`widen-p` widens growing constant spans on revisit to `-1`).
-(def- xav-pw-widen-join ((a vec) (b vec) (widen-p bool) (i i64) (n i64)) -> vec
-  (if (fx>= i n) a
-    (let* ((va (at a i)) (j (xav-pw-join va (at b i)))
-           (ma (if (fx>= va 0) (fxand va 2097151) 0))
-           (mj (if (fx>= j 0) (fxand j 2097151) 0))
-           (nv (if (and widen-p (fx> ma 0) (fx>= j 0) (fx> mj ma)) -1 j)))
-      (xav-pw-widen-join (put a i nv) b widen-p (fx+ i 1) n))))
+;; After exact work, allow three further finite increases per lane before
+;; widening the fourth. Count only that lane's real span increases, not visits,
+;; other lanes, a first finite span, or acquisition of the slice flag.
+(def- xav-pw-join-vec ((a vec) (b vec) (widen bool) (counts i64) (i i64) (n i64)) -> (values vec i64)
+  (if (fx>= i n) (values a counts)
+    (let* ((old (at a i)) (j (xav-pw-join old (at b i)))
+           (span (if (and widen (fx> old 0) (fx>= j 0)) (fxand old 2097151) 0)))
+      (if (and (fx> span 0) (fx> (fxand j 2097151) span))
+        (let* ((shift (fx* i 2)) (age (fxand (fxshr counts shift) 3))
+               (c (if (fx= age 3) counts (fx+ counts (fxshl 1 shift)))))
+          (xav-pw-join-vec (put a i (if (fx= age 3) -1 j)) b widen c (fx+ i 1) n))
+        (xav-pw-join-vec (if (fx= old j) a (put a i j)) b widen counts (fx+ i 1) n)))))
 ;; Delete any `padd` entries whose source register equals `r` (plus key `r`).
 (def- xav-ws-del-padd ((pm map) (r i64)) -> map
   (if (fx= (map-len pm) 0) pm (map-fold (lambda ((m map) (k i64) v) -> map (if (or (fx= k r) (fx= (car v) r)) (del m k) m)) pm pm)))
@@ -2910,15 +2920,15 @@
            (c1 (if (and (stringp tgt) (not (equal tgt "rt_prim_oob")) (not (equal tgt "rt_div_zero")) (or is-call (equal tgt fn) (not (has l2b (xav-lbl-key tgt)))))
                  (let ((prev (get-or callers tgt nil))) (if (and (pairp prev) (equal (car prev) fn)) callers (put callers tgt (cons fn prev)))) callers)))
       (xav-s-pw-scan-callees v (fx+ i 1) n l2b fn is-x64 c1))))
-;; Pre-index every function CFG ONCE outside the `pw`/`pr` fixpoint, building `(values cfg-m callers pwm wl in-wl)`.
-(def- xav-s-pw-preindex ((fents list) (np i64) (is-x64 bool) (cfg-m map) (callers map) (pwm map) (wl list) (in-wl map)) -> (values map map map list map)
-  (if (null fents) (values cfg-m callers pwm (reverse wl) in-wl)
+;; Pre-index each CFG once, with the reverse call graph and local names.
+(def- xav-s-pw-preindex ((fents list) (np i64) (is-x64 bool) (cfg-m map) (callers map) (pwm map) (names list)) -> (values map map map list)
+  (if (null fents) (values cfg-m callers pwm (reverse names))
     (let* ((fe (car fents)) (fn (str (nth 0 fe))) (insts (nth 4 fe))
            (cfg (if is-x64 (let* ((ix (xav-index-fn insts)) (bmap (nth 2 ix))) (vec (nth 1 ix) bmap (nth 4 ix) (vec-len bmap)))
                   (let* ((v (apply vec insts)) (ix (xav-a64-index-impl insts 0 0 0 nil nil (map) (map) t))
                          (bmap (apply vec (nth 0 ix)))) (vec v bmap (nth 1 ix) (vec-len bmap)))))
            (v (at cfg 0)) (c1 (xav-s-pw-scan-callees v 0 (vec-len v) (at cfg 2) fn is-x64 callers)))
-      (xav-s-pw-preindex (cdr fents) np is-x64 (put cfg-m fn cfg) c1 (put pwm fn (xav-pw-mk np 0)) (cons fn wl) (put in-wl fn t)))))
+      (xav-s-pw-preindex (cdr fents) np is-x64 (put cfg-m fn cfg) c1 (put pwm fn (xav-pw-mk np 0)) (cons fn names)))))
 ;; Build initial entry write/read-safety state `ws0` once per target (with `cs-bit` seeded in callee-saved GPRs and empty `css`).
 (def- xav-s-pw-init-ws ((is-x64 bool)) -> vec
   (if is-x64
@@ -2932,30 +2942,34 @@
     (cond ((fx<= nb 0) (values (xav-pw-mk np 0) (xav-pw-mk np 0)))
           (is-x64 (xav-amir-pw-wl (at cfg 0) (at cfg 1) (at cfg 2) nb pwm prm (list 0) (put (map) 0 ws0) (xav-pw-mk 6 0) (xav-pw-mk 6 0) (fx+ 64 (fx* nb 16))))
           (t (xav-a64-pw-wl (at cfg 0) (at cfg 1) (cons (at cfg 2) sys-kill) nb pwm prm (list 0) (put (map) 0 ws0) (xav-pw-mk 8 0) (xav-pw-mk 8 0) (fx+ 64 (fx* nb 16)))))))
-;; Enqueue all callers in `cs` not already present in `in-wl` onto `wl`.
-(def- xav-s-pw-enq ((cs list) (wl list) (in-wl map)) -> (values list map)
-  (if (null cs) (values wl in-wl) (let ((c (car cs))) (if (has in-wl c) (xav-s-pw-enq (cdr cs) wl in-wl) (xav-s-pw-enq (cdr cs) (cons c wl) (put in-wl c t))))))
-;; Worklist-driven inter-procedural `(pw, pr)` fixpoint with revisit widening (fail-closed to `-1` on fuel exhaustion).
-(def- xav-s-pw-mod-wl ((mir-fns list) (cfg-m map) (callers map) (ws0 vec) (pwm map) (prm map) (wl list) (in-wl map) (vis map) (np i64) (is-x64 bool) (fuel i64) (sys-kill i64)) -> (values map map)
-  (cond ((null wl) (values pwm prm))
-        ((fx<= fuel 0) (let ((all (xav-list-fold (lambda ((m map) fe) -> map (put m (str (nth 0 fe)) (xav-pw-mk np -1))) (map) mir-fns))) (values all all)))
-        (t (let* ((fn (car wl)) (rest (cdr wl)) (iw1 (del in-wl fn)) (vc (get-or vis fn 0)) (vis1 (put vis fn (fx+ vc 1))) (widen-p (fx>= vc 3))
-                  (oldw (get-or pwm fn (xav-pw-mk np 0))) (oldr (get-or prm fn (xav-pw-mk np 0))))
-             (bind (fw fr) (xav-s-pw-fn-cfg (get cfg-m fn) ws0 pwm prm is-x64 sys-kill)
-               (let ((nw (xav-pw-widen-join oldw fw widen-p 0 (fx+ np 1))) (nr (xav-pw-widen-join oldr fr widen-p 0 (fx+ np 1))))
-                 (if (and (equal nw oldw) (equal nr oldr)) (xav-s-pw-mod-wl mir-fns cfg-m callers ws0 pwm prm rest iw1 vis1 np is-x64 (fx- fuel 1) sys-kill)
-                   (bind (wl2 iw2) (xav-s-pw-enq (get-or callers fn nil) rest iw1)
-                     (xav-s-pw-mod-wl mir-fns cfg-m callers ws0 (put pwm fn nw) (put prm fn nr) wl2 iw2 vis1 np is-x64 (fx- fuel 1) sys-kill)))))))))
-;; Index all of `mir-fns` once for the `pw`/`pr` summaries: `(vec cfg-m callers pwm wl in-wl)`.
+;; Solve native read and write bounds, widening only slots whose spans keep growing.
+(def- xav-s-pw-solve ((cfg-m map) (plan pair) (pwm map) (prm map) (is-x64 bool) (sys-kill i64)) -> (values map map)
+  (let* ((np (if is-x64 6 8)) (ws0 (xav-s-pw-init-ws is-x64)) (zero (xav-pw-mk np 0)) (age0 (cons 0 0))
+         (step (lambda ((fn str) (s vec) (widen bool)) -> any
+                 (let* ((w (at s 0)) (r (at s 1)) (ages (at s 2))
+                        (oldw (get-or w fn zero)) (oldr (get-or r fn zero))
+                        (age (if widen (get-or ages fn age0) age0)))
+                   (bind (fw fr) (xav-s-pw-fn-cfg (get cfg-m fn) ws0 w r is-x64 sys-kill)
+                     (bind (nw aw) (xav-pw-join-vec oldw fw widen (car age) 0 (fx+ np 1))
+                       (bind (nr ar) (xav-pw-join-vec oldr fr widen (cdr age) 0 (fx+ np 1))
+                         (if (and (equal nw oldw) (equal nr oldr)) nil
+                           (vec (put w fn nw) (put r fn nr)
+                                (if (and (fx= aw (car age)) (fx= ar (cdr age))) ages (put ages fn (cons aw ar)))))))))))
+         (unbounded (xav-pw-mk np -1))
+         (s (xav-s-summary-solve plan (vec pwm prm (map)) (vec unbounded unbounded) step 64 t)))
+    (values (at s 0) (at s 1))))
+
+;; Index the CFGs and schedule all interprocedural summaries once per module.
 (def- xav-s-pw-index ((mir-fns list) (is-x64 bool)) -> vec
-  (bind (cfg-m callers z wl in-wl) (xav-s-pw-preindex mir-fns (if is-x64 6 8) is-x64 (map) (map) (map) nil (map)) (vec cfg-m callers z wl in-wl)))
-;; Entry point computing `(values pw-map pr-map)` for a raw Alien-S dump (`is-x64 = t` for x86-64, `nil` for AArch64, optional `ext-m`) from its
-;; `xav-s-pw-index` `ix` and `xav-s-pw-flows` `fl`. Non-nil `fwd-ec` drops the accesses made by those declared `extern-c` callees, leaving
-;; only the local ones.
-(def- xav-s-compute-pw-mod-ext ((mir-fns list) (is-x64 bool) ext-m (sys-kill i64) (allow-ext bool) fwd-ec (ix vec) (fl pair)) -> (values map map)
-  (let* ((np (if is-x64 6 8)) (nf (xav-list-len mir-fns)) (z1 (xav-s-seed-ext-pw (at ix 2) ext-m is-x64))
+  (bind (cfg-m callers z names) (xav-s-pw-preindex mir-fns (if is-x64 6 8) is-x64 (map) (map) (map) nil)
+    (vec cfg-m z (xav-s-summary-plan names callers))))
+
+;; Compute read/write summaries, optionally ignoring declared extern-c accesses in
+;; forwarding mode. The return-flow side table is input only, not a summary row.
+(def- xav-s-compute-pw-mod-ext ((is-x64 bool) ext-m (sys-kill i64) (allow-ext bool) fwd-ec (ix vec) (fl pair)) -> (values map map)
+  (let* ((np (if is-x64 6 8)) (z1 (xav-s-seed-ext-pw (at ix 1) ext-m is-x64))
          (z (xav-s-fwd-seed (if allow-ext (put z1 "\next" 1) z1) fwd-ec (xav-pw-mk np 0))))
-    (bind (pwm0 prm0) (xav-s-pw-mod-wl mir-fns (at ix 0) (at ix 1) (xav-s-pw-init-ws is-x64) z (put z "\nrf" fl) (at ix 3) (at ix 4) (map) np is-x64 (fx+ 32 (fx* 16 nf)) sys-kill)
+    (bind (pwm0 prm0) (xav-s-pw-solve (at ix 0) (at ix 2) z (put z "\nrf" fl) is-x64 sys-kill)
       (let ((prm1 (del prm0 "\nrf"))) (values (if allow-ext (del pwm0 "\next") pwm0) (if allow-ext (del prm1 "\next") prm1))))))
 
 ;; (Typed Alien-S Wave B3 Shared & AArch64 FP/SIMD + ISR Audits live in `tools/ir_verify/xa_irv_wasm_fs_br.aln`.)

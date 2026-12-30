@@ -1389,85 +1389,44 @@
               (if (and deps is-compact) (put compact-set nm t) compact-set)
               (if (and deps has-entry-sg) (put entry-sg-set nm t) entry-sg-set) allow-sys tsan-p)))))))
 
-;; True when every callee label in `ds` remains in `cands`.
-(def- xav-amir-nhr-deps-ok-p ((ds list) (cands xai-str-int-map)) -> bool
-  (cond
-    ((null ds) t)
-    ((not (has cands (car ds))) nil)
-    (t (xav-amir-nhr-deps-ok-p (cdr ds) cands))))
+;; Index reverse edges, including calls to names that failed the local NHR scan.
+(def- xav-amir-nhr-callers ((edges list)) -> map
+  (xav-list-fold (lambda ((rev map) (e pair)) -> map
+    (xav-list-fold (lambda ((m map) (callee str)) -> map
+      (put m callee (cons (car e) (get-or m callee nil)))) rev (cdr e))) (map) edges))
 
-;; One GFP pruning sweep over MIR no-heap-regs call-graph edges.
-(def- xav-amir-nhr-prune-pass ((edges list) (cands xai-str-int-map) (keep list) (chg bool))
-  (if (null edges)
-    (list cands keep chg)
-    (let* ((e (car edges))
-           (nm (car e)))
-      (cond
-        ((not (has cands nm)) (xav-amir-nhr-prune-pass (cdr edges) cands keep chg))
-        ((xav-amir-nhr-deps-ok-p (cdr e) cands) (xav-amir-nhr-prune-pass (cdr edges) cands (cons e keep) chg))
-        (t (xav-amir-nhr-prune-pass (cdr edges) (del cands nm) keep t))))))
+;; The lattice is body trap kind 0 < 1 < 2 < disqualified (3). Compact
+;; functions cannot use kind-2 body traps, so they jump straight to 3.
+(def- xav-amir-nhr-raise ((cs list) (tk i64) (compact xai-str-set) (cands xai-str-int-map) (wl list))
+  -> (values xai-str-int-map list)
+  (if (null cs) (values cands wl)
+    (let* ((fn (car cs)) (old (get-or cands fn 3))
+           (next (if (and (fx= tk 2) (has compact fn)) 3 tk)))
+      (if (fx> next old)
+        (xav-amir-nhr-raise (cdr cs) tk compact (put cands fn next) (cons fn wl))
+        (xav-amir-nhr-raise (cdr cs) tk compact cands wl)))))
 
-;; Iterate MIR no-heap-regs GFP pruning to convergence, returning `(values surviving-cands surviving-edges)`.
-(def- xav-amir-nhr-fix ((edges list) (cands xai-str-int-map)) -> (values xai-str-int-map list)
-  (let ((pr (xav-amir-nhr-prune-pass edges cands nil nil)))
-    (if (nth 2 pr) (xav-amir-nhr-fix (nth 1 pr) (nth 0 pr)) (values (nth 0 pr) (nth 1 pr)))))
+;; A label is queued once initially and at most three more times. Every edge
+;; is therefore visited a bounded number of times, including on recursive graphs.
+(def- xav-amir-nhr-propagate ((wl list) (callers map) (cands xai-str-int-map) (compact xai-str-set) (guards xai-str-set))
+  -> xai-str-int-map
+  (if (null wl) cands
+    (let* ((fn (car wl)) (body (get-or cands fn 3))
+           (tk (if (and (fx< body 2) (has guards fn)) 2 body)))
+      (bind (next work) (xav-amir-nhr-raise (get-or callers fn nil) tk compact cands (cdr wl))
+        (xav-amir-nhr-propagate work callers next compact guards)))))
 
-;; Maximum caller-visible transitive trap kind (`0` < `1` < `2`) across callee labels `ds` in `cands`; callees
-;; carrying a pre-prologue entry stack guard (`entry-sg-set`) expose caller-visible `tk=2`.
-(def- xav-amir-nhr-max-tk ((ds list) (cands xai-str-int-map) (entry-sg-set xai-str-set) (acc i64)) -> i64
-  (if (null ds)
-    acc
-    (let ((v (if (has entry-sg-set (car ds)) 2 (get-or cands (car ds) 2))))
-      (xav-amir-nhr-max-tk (cdr ds) cands entry-sg-set (if (fx> v acc) v acc)))))
-
-;; One LFP pass propagating caller-visible transitive trap kinds (`0`=trap-free, `1`=IPRA-noreturn fatal, `2`=framed-NHR fatal).
-(def- xav-amir-nhr-tk-pass ((edges list) (cands xai-str-int-map) (entry-sg-set xai-str-set) (chg bool)) -> (values xai-str-int-map bool)
-  (if (null edges)
-    (values cands chg)
-    (let* ((e (car edges))
-           (nm (car e))
-           (ov (get-or cands nm 2))
-           (nv (xav-amir-nhr-max-tk (cdr e) cands entry-sg-set ov)))
-      (if (fx= nv ov)
-        (xav-amir-nhr-tk-pass (cdr edges) cands entry-sg-set chg)
-        (xav-amir-nhr-tk-pass (cdr edges) (put cands nm nv) entry-sg-set t)))))
-
-;; Iterate NHR trap-kind LFP to convergence, failing closed to empty map if step cap expires.
-(def- xav-amir-nhr-tk-fix ((edges list) (cands xai-str-int-map) (entry-sg-set xai-str-set) (steps i64)) -> xai-str-int-map
-  (if (fx<= steps 0)
-    (map)
-    (bind (c2 chg) (xav-amir-nhr-tk-pass edges cands entry-sg-set nil)
-      (if chg (xav-amir-nhr-tk-fix edges c2 entry-sg-set (fx- steps 1)) c2))))
-
-;; Prune any compact `r12`/`r13`-borrowing candidate in `ks` whose converged body trap kind reached `2`
-;; (header-dependent traps / `rt-nhr-safe`), returning `(values pruned-cands changed-p)`.
-(def- xav-amir-nhr-drop-compact-tk2 ((ks list) (cands xai-str-int-map) (chg bool)) -> (values xai-str-int-map bool)
-  (cond
-    ((null ks) (values cands chg))
-    ((and (has cands (car ks)) (fx>= (get-or cands (car ks) 0) 2))
-     (xav-amir-nhr-drop-compact-tk2 (cdr ks) (del cands (car ks)) t))
-    (t (xav-amir-nhr-drop-compact-tk2 (cdr ks) cands chg))))
-
-;; Promote every surviving entry-stack-guard function in `ks` to caller-visible `tk=2` in the final `mir-nhr` map
-;; so `xav-amir-nhr-call-err` allows framed NHR callers while rejecting compact unframed `push r12/r13` callers.
-(def- xav-amir-nhr-mark-entry-sg-tk2 ((ks list) (cands xai-str-int-map)) -> xai-str-int-map
-  (cond
-    ((null ks) cands)
-    ((has cands (car ks)) (xav-amir-nhr-mark-entry-sg-tk2 (cdr ks) (put cands (car ks) 2)))
-    (t (xav-amir-nhr-mark-entry-sg-tk2 (cdr ks) cands))))
-
-;; Joint GFP+LFP fixpoint: prune unreachable/disqualified callees, propagate transitive trap kinds, then drop any
-;; compact `r12`/`r13` candidate with body `tk == 2` and re-prune cascading callers until convergence (fail closed on cap).
-(def- xav-amir-nhr-joint-fix ((edges list) (cands xai-str-int-map) (compact-set xai-str-set)
-                              (entry-sg-set xai-str-set) (steps i64)) -> xai-str-int-map
-  (if (fx<= steps 0)
-    (map)
-    (bind (c1 e1) (xav-amir-nhr-fix edges cands)
-      (let ((c2 (if (null e1) c1 (xav-amir-nhr-tk-fix e1 c1 entry-sg-set (fx+ 2 (fx* 4 (map-len c1)))))))
-        (if (fx= (map-len compact-set) 0)
-          c2
-          (bind (c3 chg) (xav-amir-nhr-drop-compact-tk2 (map-keys compact-set) c2 nil)
-            (if chg (xav-amir-nhr-joint-fix e1 c3 compact-set entry-sg-set (fx- steps 1)) c3)))))))
+;; A guarded entry exposes kind 2 to callers without raising its own body kind.
+;; Unknown callees and compact kind-2 bodies seed disqualification, which
+;; propagates to every transitive caller alongside the two trap kinds.
+(def- xav-amir-nhr-solve ((edges list) (cands xai-str-int-map) (compact xai-str-set) (guards xai-str-set)) -> xai-str-int-map
+  (let* ((rev (xav-amir-nhr-callers edges))
+         (start (map-fold (lambda ((m xai-str-int-map) (fn str) _v) -> xai-str-int-map
+                  (if (fx= (get-or m fn 3) 2) (put m fn 3) m)) cands compact))
+         (wl (map-fold (lambda ((ls list) (fn str) _v) -> list (cons fn ls)) nil rev))
+         (solved (xav-amir-nhr-propagate wl rev start compact guards)))
+    (map-fold (lambda ((m xai-str-int-map) (fn str) (tk i64)) -> xai-str-int-map
+                (cond ((fx= tk 3) (del m fn)) ((has guards fn) (put m fn 2)) (t m))) solved solved)))
 
 ;; Independently compute the map of MIR functions in `fents` proven free of allocation, unwinding traps, and unsaved
 ;; `r12`/`r13` use, mapping each qualifying function name to its caller-visible transitive trap kind (`0`=trap-free,
@@ -1475,12 +1434,7 @@
 ;; `r12`/`r13` candidates whose body transitive trap kind reaches `2` (and their cascading callers) are pruned.
 (def xav-amir-compute-nhr-set ((fents list) (strict-noalloc xai-str-set) (icache map) (allow-sys bool) (tsan-p bool)) -> xai-str-int-map
   (bind (c0 e0 cmp0 esg0) (xav-amir-nhr-init fents strict-noalloc icache (map) nil (map) (map) allow-sys tsan-p)
-    (let ((res (if (null e0)
-                 (if (fx= (map-len cmp0) 0)
-                   c0
-                   (bind (c1 _chg) (xav-amir-nhr-drop-compact-tk2 (map-keys cmp0) c0 nil) c1))
-                 (xav-amir-nhr-joint-fix e0 c0 cmp0 esg0 (fx+ 2 (map-len c0))))))
-      (if (fx= (map-len esg0) 0) res (xav-amir-nhr-mark-entry-sg-tk2 (map-keys esg0) res)))))
+    (xav-amir-nhr-solve e0 c0 cmp0 esg0)))
 
 ;; True when no instruction in `insts` writes `gs:` (TC/catch/sandbox state) or calls any sandbox/unwind routine.
 (def- xav-amir-insts-no-tc-p ((insts list)) -> bool

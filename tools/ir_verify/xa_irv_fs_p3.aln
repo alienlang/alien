@@ -2536,12 +2536,70 @@
     ((fx= (fxand m 1) 0) (xav-amir-s-sum-or-mask t0 (fxshr m 1) (fx+ r 1) acc))
     (t (xav-amir-s-sum-or-mask t0 (fxshr m 1) (fx+ r 1) (fxor acc (at t0 r))))))
 
-;; Build `(values insts-m z-map wl in-wl)` once for worklist-driven non-escape fixpoint solvers.
-(def xav-s-esc-prep ((fents list) (im map) (zm xai-str-int-map) (wl list) (in-wl map)) -> (values map xai-str-int-map list map)
-  (if (null fents)
-    (values im zm (reverse wl) in-wl)
+;; Schedule SCCs callee-first using the transposed call graph. Its lists contain
+;; only local callers; the separate key space can also contain external targets.
+(def xav-s-summary-plan ((names list) (callers map)) -> pair
+  (let* ((comps (reverse (xav-fs-p3-tarjan-loop names callers 0 (map) (map) nil (map) nil)))
+         (ids (xav-fs-p3-index-sccs comps 0 (map)))
+         (local (xav-list-fold (lambda ((m map) (fn str)) -> map
+                   (let* ((id (get ids fn))
+                          (cs (xav-list-fold (lambda ((a list) (c str)) -> list
+                                (if (fx= (get ids c) id) (cons c a) a)) nil (get-or callers fn nil))))
+                     (if (null cs) m (put m fn (reverse cs))))) (map) names)))
+    (cons comps local)))
+
+;; Append to the reversed queue tail, skipping callers already pending.
+(def- xav-s-summary-enqueue ((cs list) (back list) (pending map)) -> (values list map)
+  (if (null cs) (values back pending)
+    (let ((c (car cs)))
+      (if (has pending c) (xav-s-summary-enqueue (cdr cs) back pending)
+        (xav-s-summary-enqueue (cdr cs) (cons c back) (put pending c t))))))
+
+;; FIFO lets every queued member run before any newly woken caller. Moving the
+;; reversed tail to the front costs amortized O(1) per wake.
+(def- xav-s-summary-component ((front list) (back list) (pending map) (local map) (state vec)
+                                (step (fn (str vec bool) any)) (fuel i64) (slot-widen bool)) -> any
+  (cond ((null front)
+         (if (null back) state
+           (xav-s-summary-component (reverse back) nil pending local state step fuel slot-widen)))
+        ((and (fx= fuel 0) (not slot-widen)) nil)
+        (t (let* ((fn (car front)) (rest (cdr front)) (p (del pending fn))
+                  (widen (fx= fuel 0)) (remaining (if widen 0 (fx- fuel 1)))
+                  (next (funcall step fn state widen)))
+             (if (null next) (xav-s-summary-component rest back p local state step remaining slot-widen)
+               (bind (rear queued) (xav-s-summary-enqueue (get-or local fn nil) back p)
+                 (xav-s-summary-component rest rear queued local next step remaining slot-widen)))))))
+
+;; Set one member's rows to the conservative values of the active analyses.
+(def- xav-s-summary-widen-row ((fn str) (state vec) (top vec) (i i64)) -> vec
+  (if (fx>= i (vec-len top)) state
+    (xav-s-summary-widen-row fn (put state i (put (at state i) fn (at top i))) top (fx+ i 1))))
+
+;; Settle each component before visiting callers. Bounds enable slot widening;
+;; escape analyses instead replace the component with explicit top rows.
+(def- xav-s-summary-batches ((comps list) (local map) (state vec) (top vec)
+                             (step (fn (str vec bool) any)) (work i64) (slot-widen bool)) -> vec
+  (if (null comps) state
+    (let* ((members (car comps))
+           (next (if (and (null (cdr members)) (not (has local (car members))))
+                   (or (funcall step (car members) state nil) state)
+                   (xav-s-summary-component members nil
+                     (xav-list-fold (lambda ((m map) (fn str)) -> map (put m fn t)) (map) members)
+                     local state step (fx* work (xav-list-len members)) slot-widen)))
+           (settled (if (vecp next) next
+                      (xav-list-fold (lambda ((s vec) (fn str)) -> vec (xav-s-summary-widen-row fn s top 0)) state members))))
+      (xav-s-summary-batches (cdr comps) local settled top step work slot-widen))))
+
+;; Acyclic leaves run once. Recursive leaves use exact joins for the first
+;; `work` evaluations per member in aggregate; callers see only settled facts.
+(def xav-s-summary-solve ((plan pair) (state vec) (top vec) (step (fn (str vec bool) any)) (work i64) (slot-widen bool)) -> vec
+  (xav-s-summary-batches (car plan) (cdr plan) state top step work slot-widen))
+
+;; Index instructions and bottom escape summaries for the already scheduled leaves.
+(def xav-s-esc-prep ((fents list) (im map) (zm xai-str-int-map)) -> (values map xai-str-int-map)
+  (if (null fents) (values im zm)
     (let* ((fe (car fents)) (fn (str (nth 0 fe))))
-      (xav-s-esc-prep (cdr fents) (put im fn (nth 4 fe)) (put zm fn 0) (cons fn wl) (put in-wl fn t)))))
+      (xav-s-esc-prep (cdr fents) (put im fn (nth 4 fe)) (put zm fn 0)))))
 
 ;; Join two taint vectors `a` and `b` elementwise (`fxor`) across `[i..n)`.
 (def xav-s-vec-or ((a vec) (b vec) (i i64) (n i64)) -> vec

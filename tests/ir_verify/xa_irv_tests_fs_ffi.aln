@@ -919,13 +919,96 @@
 ;; An unknown control-flow successor must not produce a no-escape or clean-return guarantee.
 (def- xav-indirect-summary-err () -> any
   (let ((z (map)))
-    (bind (pe pr) (xav-a64-s-esc-wl '(("leaf")) (put (map) "leaf" '((br 9))) z (map) (map) (map) (map) '("leaf") (map) 8 0)
+    (bind (pe pr) (xav-a64-s-esc-solve (put (map) "leaf" '((br 9)))
+                   (xav-s-summary-plan '("leaf") z) z z z z 0 64)
       (if (and (fx= (get-or pe "leaf" 0) 268435455) (not (fx= (fxand (get-or pr "leaf" 0) (xav-r0-lost)) 0)))
         nil "computed successor gave an escape or return guarantee"))))
+
+;; Generate a caller-first chain without copying its accumulated node list.
+(def- xav-summary-chain ((i i64) (names list) (callers map)) -> pair
+  (if (fx<= i 0) (cons names callers)
+    (xav-summary-chain (fx- i 1) (cons (str i) names) (put callers (str (fx+ i 1)) (list (str i))))))
+
+;; Count transfers and ensure every DAG caller sees its settled callee.
+(def- xav-summary-schedule-err () -> any
+  (let* ((n 512) (chain (xav-summary-chain (fx- n 1) (list (str n)) (map)))
+         (plan (xav-s-summary-plan (car chain) (cdr chain)))
+         (r (xav-s-summary-solve plan (vec 0 -1) (vec)
+              (lambda ((fn str) (st vec) (_widen bool)) -> any
+                (vec (fx+ (at st 0) 1) (if (equal fn (str (fx- n (at st 0)))) (at st 1) (at st 0)))) 64 nil))
+         (callers (put (put (put (put (map) "a" '("root" "b" "c")) "b" '("a")) "c" '("a")) "extern" '("root")))
+         (cp (xav-s-summary-plan '("root" "b" "c" "a") callers)))
+    (cond ((not (equal r (vec n -1))) "caller-first DAG did not run exactly once per leaf in callee-first order")
+          ((not (equal (get-or (cdr cp) "a" nil) '("b" "c"))) "summary plan did not keep both intra-component callers and only those callers")
+          ((has (cdr cp) "extern") "summary plan retained an external edge")
+          (t nil))))
+
+;; Force an exhausted escape component on each architecture. Its callers must
+;; see conservative facts, while other leaves and exterior seeds stay precise.
+(def- xav-summary-escape-fuel-err ((x64 bool)) -> any
+  (let* ((z (put (map) "extern" 16))
+         (pl (xav-s-summary-plan '("root" "precise" "loop") (put (map) "loop" '("loop" "root"))))
+         (insts (put (put (map) "precise" (if x64 '((1 0 7) (21)) '((ret))))
+                     "root" (if x64 '((7 "loop")) '((b "loop"))))))
+    (bind (pe pr) (if x64
+                    (bind (_ps pe pr) (xav-amir-s-sum-solve insts pl z z z (map) (map) (map) 0) (values pe pr))
+                    (xav-a64-s-esc-solve insts pl z z (map) (map) 0 0))
+      (let ((fwd (if x64 10 29)) (args (if x64 63 255)) (lost (xav-r0-lost)))
+        (cond ((not (fx= (fxand (fxshr (get-or pe "loop" 0) fwd) args) args)) "exhausted escape component lost forwarding lanes")
+              ((fx= (fxand (get-or pr "loop" 0) lost) 0) "exhausted escape component kept a return guarantee")
+              ((or (fx= (fxand (get-or pe "root" 0) args) 0) (fx= (fxand (get-or pr "root" 0) lost) 0)) "caller did not see exhausted escape component")
+              ((or (not (fx= (fxand (get-or pr "precise" 0) args) 1))
+                   (not (fx= (fxand (get-or pr "precise" 0) lost) 0))
+                   (not (fx= (get-or pr "extern" 0) 16))) "exhausted escape component overwrote other summary rows")
+              (t nil))))))
+
+;; Each lap adds eight bytes to lane zero's write span. Lane one remains
+;; finite even in the recursive component and read requirements stay zero.
+(def- xav-summary-span-fuel-err ((x64 bool)) -> any
+  (let* ((fs (if x64
+               '(("caller" 0 0 t ((0 "caller") (9 "grow") (21)))
+                 ("grow" 0 0 t ((0 "grow") (39 7 0 0) (39 6 7 0) (14 7 7 8) (9 "repeat") (21)))
+                 ("repeat" 0 0 t ((0 "repeat") (9 "grow") (21)))
+                 ("precise" 0 0 t ((0 "precise") (39 7 7 0) (21))))
+               '(("caller" 0 0 t ((lbl "caller") (bl "grow") (ret)))
+                 ("grow" 0 0 t ((lbl "grow") (stur-b 1 0 0) (stur-b 2 1 7) (add-i 0 0 8) (bl "repeat") (ret)))
+                 ("repeat" 0 0 t ((lbl "repeat") (bl "grow") (ret)))
+                 ("precise" 0 0 t ((lbl "precise") (stur-b 1 0 7) (ret))))))
+         (ix (xav-s-pw-index fs x64)))
+    (bind (pw pr) (xav-s-compute-pw-mod-ext x64 nil 0 nil nil ix (cons (map) (map)))
+      (cond ((or (not (fx= (at (get pw "grow") 0) -1)) (not (fx= (at (get pw "repeat") 0) -1))) "growth exhaustion published partial rows")
+            ((not (fx= (at (get pw "caller") 0) -1)) "caller did not inherit unbounded write")
+            ((or (not (fx= (at (get pw "grow") 1) 8)) (not (fx= (at (get pw "repeat") 1) 8))
+                 (not (fx= (at (get pw "caller") 1) 8)) (not (fx= (at (get pr "grow") 0) 0))) "widening lost a stable recursive slot")
+            ((or (not (fx= (at (get pw "precise") 0) 8)) (not (fx= (at (get pr "precise") 0) 0))) "growth exhaustion poisoned an independent writer")
+            (t nil)))))
+
+;; A late first increase survives even while a different slot widens. The
+;; first finite span and a slice-only flag update do not spend growth credits.
+(def- xav-summary-late-increase-err () -> any
+  (bind (row ages) (xav-pw-join-vec (vec 7 0 12 9) (vec 15 8 2097164 10) t 192 0 4)
+    (if (and (equal row (vec 15 8 2097164 -1)) (fx= ages 193)) nil
+      "late first increase or slice flag incorrectly consumed another slot's growth credits")))
+
+;; A guarded compact leaf stays eligible itself, but its compact transitive
+;; callers cannot borrow heap registers across the exposed kind-2 trap.
+(def- xav-nhr-propagation-err () -> any
+  (let* ((names '("outer" "compact" "middle" "guard" "missing_user" "clean" "fatal" "fatal_user"))
+         (c (put (xav-list-fold (lambda ((m map) (k str)) -> map (put m k 0)) (map) names) "fatal" 1))
+         (edges '(("outer" "compact") ("compact" "middle") ("middle" "guard") ("guard" "clean")
+                  ("missing_user" "absent") ("fatal_user" "fatal")))
+         (compact (put (put (map) "compact" t) "guard" t)) (guards (put (map) "guard" t))
+         (r (xav-amir-nhr-solve edges c compact guards)))
+    (if (and (equal r (xav-amir-nhr-solve (reverse edges) c compact guards))
+             (fx= (map-len r) 5) (fx= (get-or r "guard" -1) 2) (fx= (get-or r "middle" -1) 2)
+             (fx= (get-or r "clean" -1) 0) (fx= (get-or r "fatal_user" -1) 1))
+      nil "no-heap-register propagation confused a body trap, a guarded entry, or a disqualified callee")))
 
 ;; Every row of this file for `xav-extc-run-cases`.
 (def xav-extc-r0-rows () -> list
   (let ((e (or (xav-own-window-err) (xav-ro-write-summary-err) (xav-far-summary-err) (xav-indirect-summary-err)
+              (xav-summary-schedule-err) (xav-summary-escape-fuel-err t) (xav-summary-escape-fuel-err nil)
+              (xav-summary-span-fuel-err t) (xav-summary-span-fuel-err nil) (xav-summary-late-increase-err) (xav-nhr-propagation-err)
               (xav-cb-claim-sweep) (xav-cp-parse-err) (xav-cp-params-err) (xav-cp-step-err) (xav-cp-call-err) (xav-cp-origin-err))))
     (if (stringp e) (list (list (cat "ffi-unit " e) "x64" nil (xav-make-rt-tables-opts t) t ""))
       (append (append (append (xav-cb-claim-rows) (xav-cb-param-rows)) (append (xav-own-rows) (xav-own-alias-rows))) (append (xav-sw-flow-rows) (append (xav-may-write-rows) (append (xav-no-arg-rows) (append (xav-r0-argument-rows)
