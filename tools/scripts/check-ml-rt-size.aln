@@ -59,8 +59,8 @@
 (def- aln-ptx-combined-budget () -> i64 1966080)
 ;; Per-file PTX template ceiling for any single Pure-Alien .aln emitter (blocks smuggling giant raw PTX dumps).
 (def- max-aln-emitter-ptx-budget () -> i64 65536)
-;; Extension-agnostic aggregate ceiling on ALL non-.aln, non-flat-.h files under ext/ml/** (measured 2,943,964 B after P2-W3D + P2-W3E).
-(def- all-non-aln-non-flat-h-budget () -> i64 3932160)
+;; Extension-agnostic aggregate ceiling on ALL non-.aln, non-flat-.h files under ext/ml/** (ratcheted down from 3,932,160 B to 3,670,016 B after recognizing Typed Alien-S .als top-level form heads; measured 3,552,724 B).
+(def- all-non-aln-non-flat-h-budget () -> i64 3670016)
 ;; Extension-agnostic per-file cap on any untracked non-.aln, non-flat-.h file under ext/ml/**.
 (def- max-untracked-non-flat-h-budget () -> i64 1310720)
 ;; Shared per-artifact budget for packed legacy builds and stripped -Os emitter builds.
@@ -91,6 +91,14 @@
            (eq sym 'enum) (eq sym 'newtype) (eq sym 'trait) (eq sym 'impl) (eq sym 'const) (eq sym 'defconst)
            (eq sym 'defvar) (eq sym 'let) (eq sym 'let*) (eq sym 'progn) (eq sym 'export) (eq sym 'export-c)
            (eq sym 'provide) (eq sym 'require) (eq sym 'extern-c) (eq sym 'extern) (eq sym 'air-module))))
+;; True when symbol `sym` is a compiler-canonical Typed Alien-S (.als-only) top-level declaration head
+;; (matching xa-air-rt-s-scan-mod, xa-fs-s3-decl-p, and xa-fs-p3-hdr-decl-form-p).
+(def- als-top-sym-p ((sym any)) -> bool (and (symbolp sym)
+       (or (eq sym 'struct-layout) (eq sym 'extern-leaf) (eq sym 'const-table) (eq sym 'const-bytes)
+           (eq sym 'const-cstr) (eq sym 'const-ptr-table) (eq sym 'extern-object) (eq sym 'extern-data)
+           (eq sym 'extern-blob) (eq sym 'static-buf) (eq sym 'static-data) (eq sym 'static-i64)
+           (eq sym 'static-u32) (eq sym 'static-u16) (eq sym 'static-u8) (eq sym 'header-enum)
+           (eq sym 'header-define) (eq sym 'opaque-struct) (eq sym 'header-decl))))
 ;; True when `xs` is a proper list of symbols (generic type parameters or trait-bound atoms).
 (def- aln-sym-list-p ((xs any)) -> bool
   (cond ((null xs) t) ((and (pairp xs) (symbolp (car xs))) (aln-sym-list-p (cdr xs))) (t nil)))
@@ -106,8 +114,10 @@
 (def- aln-params-p ((ps any)) -> bool (cond ((null ps) t) ((not (pairp ps)) nil)
     ((or (symbolp (car ps)) (and (pairp (car ps)) (symbolp (car (car ps))))) (aln-params-p (cdr ps)))
     (t nil)))
-;; Validates one parsed Alien declaration form (non-`module`).
-(def- valid-aln-leaf-form-p ((f any)) -> bool (if (not (pairp f)) nil (let ((hd (car f)) (tl (cdr f))) (cond
+;; Validates one parsed Alien declaration form (non-`module`). Typed Alien-S-only heads are accepted only when `als-p`
+;; with a lightweight `(pairp tl)` shape check; semantic validation belongs to the Alien-S compiler.
+(def- valid-aln-leaf-form-p ((f any) (als-p bool)) -> bool (if (not (pairp f)) nil (let ((hd (car f)) (tl (cdr f))) (cond
+        ((and als-p (als-top-sym-p hd)) (pairp tl))
         ((not (aln-top-sym-p hd)) nil)
         ((or (eq hd 'def) (eq hd 'def-) (eq hd 'defun) (eq hd 'defun-local) (eq hd 'defmacro))
          (and (pairp tl) (aln-decl-head-p (car tl)) (pairp (cdr tl)) (aln-params-p (car (cdr tl)))
@@ -124,16 +134,16 @@
          (and (pairp tl) (symbolp (car tl))))
         (t (pairp tl))))))
 ;; True when every parsed top-level form in `forms` is a valid Alien top-level declaration or expression.
-(def- valid-aln-forms-wl ((wl (list (pair bool any)))) -> bool (if (null wl) t (let* ((item (car wl))
+(def- valid-aln-forms-wl ((wl (list (pair bool any))) (als-p bool)) -> bool (if (null wl) t (let* ((item (car wl))
            (in-mod (car item))
            (f (cdr item))
            (rest (cdr wl)))
       (cond ((not (pairp f)) nil) ((eq (car f) 'module) (let ((tl (cdr f)))
-           (if (and (pairp tl) (symbolp (car tl)) (pairp (cdr tl))) (valid-aln-forms-wl (tag-forms-mod (cdr tl) rest))
+           (if (and (pairp tl) (symbolp (car tl)) (pairp (cdr tl))) (valid-aln-forms-wl (tag-forms-mod (cdr tl) rest) als-p)
              nil)))
-        ((and in-mod (symbolp (car f)) (null (cdr f)) (not (aln-top-sym-p (car f)))) (valid-aln-forms-wl rest))
-        ((not (valid-aln-leaf-form-p f)) nil)
-        (t (valid-aln-forms-wl rest))))))
+        ((and in-mod (symbolp (car f)) (null (cdr f)) (not (aln-top-sym-p (car f)))) (valid-aln-forms-wl rest als-p))
+        ((not (valid-aln-leaf-form-p f als-p)) nil)
+        (t (valid-aln-forms-wl rest als-p))))))
 ;; Prepends `forms` tagged with `in-mod = t` onto worklist `rest` (tail-recursive).
 (def- tag-forms-mod-rev ((rev (list any)) (acc (list (pair bool any)))) -> (list (pair bool any))
   (if (null rev) acc (tag-forms-mod-rev (cdr rev) (cons (cons t (car rev)) acc))))
@@ -175,8 +185,8 @@
            ((vecp x) (ast-proper-lists-wl (push-vec-depth x (fx- (len x) 1) d rest)))
            (t (ast-proper-lists-wl rest))))))))
 ;; Entry wrapper for `valid-aln-forms-wl` + `ast-proper-lists-wl`.
-(def- valid-aln-forms-p ((forms (list any))) -> bool (and (ast-proper-lists-wl (tag-depth0-loop forms nil))
-       (valid-aln-forms-wl (tag-forms-top-rev (reverse forms) nil))))
+(def- valid-aln-forms-p ((forms (list any)) (als-p bool)) -> bool (and (ast-proper-lists-wl (tag-depth0-loop forms nil))
+       (valid-aln-forms-wl (tag-forms-top-rev (reverse forms) nil) als-p)))
 ;; Advances past an Alien double-quoted string literal starting after its opening `"`, returning `(end . suspect-p)` where `suspect-p` is true when the literal spans any physical line break (`\n`, `\r`, `\\\n`, or `\\\r`) and exceeds 4096 bytes (blocking hidden C arrays inside multiline Alien strings).
 (def- skip-aln-str-check ((src str) (i i64) (n i64) (s0 i64) (has-nl bool)) -> (pair i64 bool) (cond
     ((fx>= i n) (cons n (and has-nl (fx> (fx- n s0) 4096))))
@@ -259,7 +269,7 @@
            (mi (if parsed (aln-extract-mods-wl (at pr 1) nil nil (make-map)) nil))
            (cmt-cap (let ((scaled (fx/ (fx* n 3) 10))) (if (fx> scaled 16384) scaled 16384)))
            (valid-aln (and parsed within-aln-cap (not (has-suspect-aln-p src 0 n 1024 0 cmt-cap))
-                           (valid-aln-forms-p (at pr 1)))))
+                           (valid-aln-forms-p (at pr 1) (s/ends-with rel ".als")))))
       (if valid-aln (let* ((ar (aln-ast-ptx-loop (push-list-tagged (at pr 1) nil nil) 0 nil "" 0 0)) (hp (car ar))
                (sb (cdr ar)))
           (list (if hp 1 0) (if hp sb 0) sb hp (make-map) inc-cache mi))

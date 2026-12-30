@@ -198,6 +198,78 @@
                                              "[OK]   Pure-Alien .aln PTX-connected total: 65,549 B / budget 1,966,080 B (3.3%)"))))
     (+ r-em-at r-em-over r-smug r-frag r-kwrap r-comb-at r-comb-over r-rt-at r-rt-over r-rt-file-cap)))
 
+;; Pins Typed Alien-S (.als) head recognition, anti-smuggling guards, and the ratcheted non-Alien ceiling.
+(def- exercise-als-forms ((cmd (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (sh/path-join dir "als-root"))
+         (ml (sh/path-join root "ext/ml"))
+         (_mk (progn (sh/mkdir-p ml) (sh/write-atomic (sh/path-join root "Makefile") "all:\n" 420)
+                     (write-tracked-headers! ml (tracked-headers))))
+         (probe (sh/path-join ml "als_forms_probe.als"))
+         (_wp1 (sh/write-atomic probe
+                                (cat "(struct-layout Pair (a u32) (b u32))\n"
+                                     "(opaque-struct OpaqueCtx)\n"
+                                     "(header-enum (\"E_OK\" 0) (\"E_ERR\" 1))\n"
+                                     "(header-define \"MAX_N\" u32 64)\n"
+                                     "(header-decl api_fn ((x i64)) -> i64)\n"
+                                     "(extern-leaf ext_fn ((x i64)) -> i64)\n"
+                                     "(extern-object ext_obj \"sym\" u8 :linker)\n"
+                                     "(extern-data ext_dat \"dat\")\n"
+                                     "(extern-blob ext_blb)\n"
+                                     "(const-table tbl (array u16 0x4) (0 0x0000ffff 65535 1))\n"
+                                     "(const-bytes raw_b \"abc\")\n"
+                                     "(const-cstr tag_s \"ok\")\n"
+                                     "(const-ptr-table ptbl (ext_fn) :export)\n"
+                                     "(static-buf scratch 0x1000 :align 16)\n"
+                                     "(static-data coef (array f32 2) (1.5 0.25) :ro)\n"
+                                     "(static-data vtbl (array u64 1) ((leaf-addr ext_fn)) :ro)\n"
+                                     "(static-i64 rng 0x9e3779b97f4a7c15)\n"
+                                     "(static-u32 flag 1 :atomic)\n"
+                                     "(static-u16 cnt 2)\n"
+                                     "(static-u8 b0 3)\n"
+                                     "(def probe_leaf () -> i64 (return 0))\n")
+                                420))
+         (r-ok (expect-legacy cmd dir "all 19 compiler-canonical Alien-S heads in .als are exempted"
+                              (list "--check" "--root" root) 0
+                              (list "all non-.aln non-flat-.h files (ext/ml/**): 0 B / budget 3,670,016 B")))
+         (_wp2 (sh/write-atomic probe "int smuggled_c(void) { return 42; }\n" 420))
+         (r-c (expect-legacy cmd dir "raw C inside .als is charged as non-Alien"
+                             (list "--check" "--root" root) 0
+                             (list "all non-.aln non-flat-.h files (ext/ml/**): 36 B")))
+         (_wp3 (sh/write-atomic probe
+                                (cat "(const-bytes ptx_a \".version 8.0\\n" (s/repeat "a" 200) "\")\n"
+                                     (s/repeat (cat "(const-bytes ptx_b \"" (s/repeat "b" 200) "\")\n") 330)
+                                     "(def probe_leaf () -> i64 (return 0))\n")
+                                420))
+         (r-ptx (expect-legacy cmd dir ".als with >64 KiB PTX strings fails per-file PTX emitter cap"
+                               (list "--check" "--root" root) 1
+                               (list "[FAIL] als_forms_probe.als: Pure-Alien .aln PTX emitter exceeds per-file ceiling"
+                                     "/ budget 65,536 B")))
+         (_rmp (sh/rm-rf probe))
+         (aln-probe (sh/path-join ml "als_only_in_aln.aln"))
+         (_wp4 (sh/write-atomic aln-probe
+                                (cat "(const-table tbl (array u16 4) (0 1 2 3))\n"
+                                     "(def probe_leaf () -> i64 (return 0))\n")
+                                420))
+         (r-aln (expect-legacy cmd dir "Typed Alien-S head inside .aln is charged as non-Alien"
+                               (list "--check" "--root" root) 0
+                               (list "all non-.aln non-flat-.h files (ext/ml/**): 80 B")))
+         (_rma (sh/rm-rf aln-probe))
+         (c1 (sh/path-join ml "cap_a.c"))
+         (c2 (sh/path-join ml "cap_b.c"))
+         (c3 (sh/path-join ml "cap_c.c"))
+         (chunk (s/repeat "a" 1223338))
+         (_wc1 (sh/write-atomic c1 chunk 420))
+         (_wc2 (sh/write-atomic c2 chunk 420))
+         (_wc3 (sh/write-atomic c3 (cat chunk "aa") 420))
+         (r-eq (expect-legacy cmd dir "ratcheted non-Alien ceiling passes at exact 3,670,016 B"
+                              (list "--check" "--root" root) 0
+                              (list "[OK]   all non-.aln non-flat-.h files (ext/ml/**): 3,670,016 B / budget 3,670,016 B")))
+         (_wc4 (sh/write-atomic c3 (cat chunk "aaa") 420))
+         (r-ov (expect-legacy cmd dir "ratcheted non-Alien ceiling fails one byte over at 3,670,017 B"
+                              (list "--check" "--root" root) 1
+                              (list "[FAIL] all non-.aln non-flat-.h files (ext/ml/**): 3,670,017 B / budget 3,670,016 B"))))
+    (+ r-ok r-c r-ptx r-aln r-eq r-ov)))
+
 ;; Runs from a temporary directory with no ext/ml and passes artifact paths relative to it.
 (def- exercise ((cmd (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((legacy (append cmd (list "--check")))
@@ -231,7 +303,8 @@
                "--emitter-only cannot be combined with --root")
        (expect-duplicates emitter dir "emitter mode")
        (expect-duplicates legacy dir "legacy mode")
-       (exercise-aln-ceilings cmd dir))))
+       (exercise-aln-ceilings cmd dir)
+       (exercise-als-forms cmd dir))))
 
 ;; Runs the cases in an isolated directory and returns a failing process status on any mismatch.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
