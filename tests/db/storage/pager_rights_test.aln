@@ -8,7 +8,8 @@
 ;;; - vacuum: a table with its rows in pager.db (inline), and plain: db.pager alone   - index: a new index
 ;;; - heap: heap.dat is gone, and an open makes it again.   Under strace each new file is made with 0600, also when the rights can't
 ;;;   be set afterwards. An interrupted vacuum of an older version can have left pager.db.vac with 0644; the next one replaces it.
-;;; - the files change while the table is open: a vacuum gives a file that opens again, or it fails and the handle still works.
+;;; - the files change while the table is open: a vacuum gives a file that opens again, or it fails and the handle still works. That
+;;;   includes a pager.wal that is no regular file any more, and another pager.db that comes while the vacuum writes.
 ;;; - a link in the place of heap.dat: no row goes through it.
 ;;; - files that are gone: what an open makes in their place beside a table with 0600 has 0600. A new table follows the umask.
 ;;; It needs strace and fails without it.
@@ -26,13 +27,19 @@
   (if (fx= i 2000) st (puts (if plain (pg/pager-put st i i) (ps/pschema-put st (dbt/make-dbrow i (vec (dbt/DbInt i))))) plain (fx+ i 1))))
 (def- dels ((st !i64-vec) (plain bool) (i i64)) -> !i64-vec (!fs !fs-ro !try) (if (fx= i 1900) st (dels (if plain (pg/pager-del st i) (ps/pschema-del st i)) plain (fx+ i 1))))
 (def- close-at ((st !i64-vec) (plain bool)) -> i64 (!fs !fs-ro !try) (if plain (pg/pager-close st) (ps/pschema-close st)))
-;; 0 when the keys 1900 to 1999, which make leaves, are all there.
+;; 0 when the keys 1900 to 1999, which make leaves, are all there with their values, a row decoded from heap.dat or from its page.
 (def- whole ((st !i64-vec) (plain bool) (i i64)) -> i64 (!fs !fs-ro !try)
   (if (fx= i 2000) (let ((_ (pg/pager-crash-close st))) 0)
-    (let* (((s1 !i64-vec) (if plain (pg/pager-get st i) (ps/pschema-get st i))) (f (i64-vec-ref s1 (if plain (pg/pager-ix-found) (ps/pschema-ix-found))))) (if (fx= f 1) (whole s1 plain (fx+ i 1)) (let ((_ (pg/pager-crash-close s1))) 95)))))
+    (let* (((s1 !i64-vec) (if plain (pg/pager-get st i) (ps/pschema-get st i))) (f (i64-vec-ref s1 (if plain (pg/pager-ix-found) (ps/pschema-ix-found))))
+           (row (if (or plain (not (fx= f 1))) nil (ps/pschema-row (i64-vec-ref s1 (ps/pschema-ix-fd)) (i64-vec-ref s1 (ps/pschema-ix-loc)) i)))
+           (same (if plain (fx= (i64-vec-ref s1 (pg/pager-ix-val)) i) (equal row (dbt/make-dbrow i (vec (dbt/DbInt i)))))))
+      (if (and (fx= f 1) same) (whole s1 plain (fx+ i 1)) (let ((_ (pg/pager-crash-close s1))) 95)))))
+;; 97 when an open is refused and leaves no descriptor open, 96 when it leaves one.
+(def- refused ((what str) (dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((n (len (sys-readdir "/proc/self/fd"))) ((s !i64-vec) (open-at what dir)) (e (i64-vec-ref s (ps/pschema-ix-err))) (m (len (sys-readdir "/proc/self/fd")))) (cond ((fx= e 0) (close-at s nil)) ((fx= n m) 97) (t 96))))
 (def- child ((what str) (step str) (dir str)) -> i64 (!fs !fs-ro !try)
   (let ((plain (equal what "plain")))
-    (cond ((equal step "whole") (whole (open-at what dir) plain 1900)) ((equal step "touch") (let (((s !i64-vec) (open-at what dir))) (if plain (pg/pager-crash-close (pg/pager-commit (pg/pager-put s 1 1))) (ps/pschema-close (ps/pschema-put s (dbt/make-dbrow 1 (vec (dbt/DbInt 1))))))))
+    (cond ((equal step "whole") (whole (open-at what dir) plain 1900)) ((equal step "refused") (refused what dir)) ((equal step "touch") (let (((s !i64-vec) (open-at what dir))) (if plain (pg/pager-crash-close (pg/pager-commit (pg/pager-put s 1 1))) (ps/pschema-close (ps/pschema-put s (dbt/make-dbrow 1 (vec (dbt/DbInt 1))))))))
       ((and (equal step "make") (equal what "empty")) (close-at (open-at what dir) nil))
       ((equal step "make") (close-at (dels (puts (open-at what dir) plain 0) plain 0) plain))
       (t (let* (((s0 !i64-vec) (open-at what dir)) ((s1 !i64-vec) (cond (plain (pv/pager-vacuum s0)) ((equal what "vacuum") (pv/pschema-vacuum s0)) ((equal what "index") (ps/pschema-idx-create s0 0)) (t s0)))
@@ -40,12 +47,12 @@
         (cond ((not ok) 90) ((fx= rows 0) 91) (t rc)))))))
 
 ;; A table is open, script changes its files, and then comes a vacuum. When that fails, the same handle must still take a row. The
-;; exit code is 0 after a vacuum that worked, 50 after one that failed and left a working handle.
+;; exit code is 0 after a vacuum that worked, 50 after one that failed and left a working handle, 98 when it left a descriptor open.
 (def- late ((what str) (dir str) (script str)) -> i64 (!fs !fs-ro !try !exec)
-  (let* ((plain (equal what "plain")) ((s0 !i64-vec) (open-at what dir)) (e (car (sys-exec (list "/bin/sh" "-c" (cat "cd \"$0\" && " script) dir) "")))
-         ((s1 !i64-vec) (if plain (pv/pager-vacuum s0) (pv/pschema-vacuum s0))) (ok (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1))
+  (let* ((plain (equal what "plain")) ((s0 !i64-vec) (open-at what dir)) (e (car (sys-exec (list "/bin/sh" "-c" (cat "cd \"$0\" && " script) dir) ""))) (n (len (sys-readdir "/proc/self/fd")))
+         ((s1 !i64-vec) (if plain (pv/pager-vacuum s0) (pv/pschema-vacuum s0))) (ok (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1)) (m (len (sys-readdir "/proc/self/fd")))
          ((s2 !i64-vec) (if plain (pg/pager-commit (pg/pager-put s1 1 1)) (ps/pschema-commit (ps/pschema-put s1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1))))))) (e2 (i64-vec-ref s2 (pg/pager-ix-err))) (rc (close-at s2 plain)))
-    (cond ((not (fx= e 0)) 92) ((not (fx= e2 0)) 93) ((not (fx= rc 0)) 94) (ok 0) (t 50))))
+    (cond ((not (fx= e 0)) 92) ((not (fx= n m)) 98) ((not (fx= e2 0)) 93) ((not (fx= rc 0)) 94) (ok 0) (t 50))))
 (def- say ((id str) (why str)) -> bool !io (if (equal why "") (progn (print (cat "[PASS] " id)) t) (progn (print (cat "[FAIL] " id ": " why)) nil)))
 (def- sh-do ((script str) (args (list str))) -> (list any) (!fs-ro !exec) (sys-exec (append (list "/bin/sh" "-c" script (or (sys-readlink "/proc/self/exe") "")) args) ""))
 (def- mode-at ((path str)) -> i64 (!fs-ro) (let ((st (sys-lstat path))) (if (null st) -1 (fxand (nth 2 st) 511))))
@@ -105,6 +112,24 @@
 (def- vacuumed ((root str) (what str) (script str) (code i64) (want i64)) -> bool (!io !fs !fs-ro !exec)
   (let* ((d (cat root "/late")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" \"$2\" make \"$1\" && chmod 644 \"$1\"/* && umask 022 && \"$0\" \"$2\" late \"$1\" \"$3\"; e=$?; ls \"$1\"; chmod u+rw \"$1\"/*; exit $e" (list d what script))) (m (mode-at (cat d "/pager.db"))))
     (say (cat what ", while it is open: " script) (cond ((not (fx= (car r) code)) (cat "status " (str (car r)) ", not " (str code))) ((s/contains (nth 1 r) "pager.db.vac") "pager.db.vac is left") ((not (fx= m want)) (cat "pager.db has " (str m) ", not " (str want))) (t "")))))
+;; What has the name pager.wal while the table is open is no log that the new pager.db could have: the vacuum fails before the rename, the
+;; old handle takes a row, and pager.db is the same file. A link to a regular file is fine, and rows go through it.
+(def- odd-log ((root str) (id str) (script str) (code i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/odd")) (r (sh-do "rm -rf \"$1\" \"$1.w\" && mkdir \"$1\" \"$1.w\" && \"$0\" plain make \"$1\" && a=$(stat -c %i \"$1/pager.db\"); \"$0\" plain late \"$1\" \"$2\"; echo $?; [ $a = $(stat -c %i \"$1/pager.db\") ] && echo same; ls \"$1\" | grep -c vac; [ -f \"$1/pager.wal\" ] && \"$0\" plain whole \"$1\" && echo whole" (list d script))) (o (nth 1 r)))
+    (say (cat "while it is open, pager.wal becomes " id) (if (s/starts-with o (if (fx= code 0) "0\n0\nwhole\n" "50\nsame\n0\n")) "" (cat "says " o (nth 2 r))))))
+;; root can open every file. The owner of pager.wal can't, so the vacuum has to fail for root too.
+(def- as-root ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/asroot")) (r (sh-do "unshare -r true 2>/dev/null || { echo none; exit 0; }; rm -rf \"$1\" && mkdir \"$1\" && \"$0\" plain make \"$1\" && unshare -r \"$0\" plain late \"$1\" 'chmod 0400 pager.wal'; echo $?" (list d))) (o (nth 1 r)))
+    (if (equal o "none\n") (progn (print "[SKIP] pager.wal with 0400 for root: unshare -r doesn't work here") t) (say "pager.wal with 0400 for root" (if (equal o "50\n") "" (cat "says " o (nth 2 r)))))))
+;; Another file gets the name pager.db while the vacuum writes the new one (strace holds its sync until that is done): it stays.
+(def- swapped ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/swapped")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" plain make \"$1\" && strace -f -qq -o \"$1.log\" -P \"$1/pager.db.vac\" -e trace=fdatasync -e inject=fdatasync:delay_enter=3000000:when=1 \"$0\" plain late \"$1\" \"$2\"; echo $?; cmp \"$1/copy\" \"$1/pager.db\" && echo mine; ls \"$1\" | grep -c vac"
+                                          (list d "cp pager.db copy; (while [ ! -e pager.db.vac ]; do sleep 0.01; done; cp copy other; mv other pager.db) >/dev/null 2>&1 &"))) (o (nth 1 r)))
+    (say "another pager.db appears during the vacuum" (if (equal o "50\nmine\n0\n") "" (cat "says " o (nth 2 r))))))
+;; The new heap.dat can't be opened by its name: the open is refused, with no descriptor left.
+(def- no-fd-left ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/fds")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" index make \"$1\" && rm \"$1/heap.dat\" && strace -f -qq -o \"$1.log\" -P \"$1/heap.dat\" -e trace=openat -e inject=openat:error=EACCES:when=3 \"$0\" index refused \"$1\"; echo $?" (list d))) (o (nth 1 r)))
+    (say "a new heap.dat that can't be opened again" (if (equal o "97\n") "" (cat "says " o (nth 2 r))))))
 ;; heap.dat is gone, and a link to nothing has its name, there from the start or planted between the look and the creation (strace makes
 ;; the look say that there is nothing). No row may go through it.
 (def- planted ((root str) (how str)) -> bool (!io !fs !fs-ro !exec)
@@ -173,6 +198,8 @@
                   (owner root "plain" "") (owner root "index" "") (owner root "index" "pager.wal") (owner root "index" "heap.dat") (taken root "pager.db" "1+2") (taken root "pager.wal" "1+2") (taken root "heap.dat" "1+2") (taken root "pager.db" "1+3") (taken root "pager.wal" "1+3") (elsewhere root)
                   (empties root "plain" "pager.db") (empties root "plain" "pager.wal") (empties root "plain" "pager.db pager.wal") (empties root "index" "pager.db") (empties root "index" "heap.dat") (empties root "index" "pager.db pager.wal heap.dat")
                   (narrowed root "vacuum" "pager.db") (narrowed root "index" "schema.aps") (narrowed root "heap" "heap.dat") (planted root "true") (planted root ": > \"$2\"")
+                  (odd-log root "a FIFO" "rm pager.wal && mkfifo pager.wal" 50) (odd-log root "a device" "rm pager.wal && ln -s /dev/null pager.wal" 50) (odd-log root "a folder" "rm pager.wal && mkdir pager.wal" 50) (odd-log root "a link to a FIFO" "rm pager.wal && mkfifo ../odd.w/f && ln -s ../odd.w/f pager.wal" 50)
+                  (odd-log root "a link to nothing" "rm pager.wal && ln -s ../odd.w/none pager.wal" 50) (odd-log root "a file with bytes" "cp pager.db other && mv other pager.wal" 50) (odd-log root "a link to a file" "mv pager.wal ../odd.w/w && ln -s ../odd.w/w pager.wal" 0) (as-root root) (swapped root) (no-fd-left root)
                   (vacuumed root "vacuum" "true" 0 420) (vacuumed root "plain" "mv pager.db other && cp other pager.db" 50 420) (vacuumed root "vacuum" "chmod 0400 pager.db" 0 384) (vacuumed root "vacuum" "chmod 0444 pager.db schema.aps" 0 420) (vacuumed root "vacuum" "chmod 0400 pager.wal" 50 420) (vacuumed root "plain" "chmod 0400 pager.db" 0 384) (vacuumed root "plain" "chmod 0000 pager.wal pager.db" 50 384) (first root "plain" "022" 420) (first root "plain" "027" 416) (first root "plain" "002" 420) (first root "index" "022" 420) (first root "index" "027" 416) (first root "vacuum" "077" 384) (first root "index" "002" 420))))
 (def- all-true ((bs (list bool))) -> bool (or (null bs) (and (car bs) (all-true (cdr bs)))))
 (def- part ((root str) (what str)) -> bool (!io !fs !fs-ro !exec)
