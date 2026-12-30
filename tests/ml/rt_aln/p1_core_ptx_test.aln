@@ -492,6 +492,277 @@
     (c-free a)
     out))
 
+;; True when a lookup of name in a fresh cache comes back as a refused-name error value. The fault boundary
+;; matters here: a name that slips past the check reaches the FFI layer as a C string, and that layer traps
+;; on an interior NUL byte instead of returning anything a caller could report.
+(def- refused-name! ((rec i64) (name str)) -> bool (!ffi !try)
+  (let ((r (xa-try (lambda () (find! (pm/ptx-cache-new) "m" rec name)))))
+    (and (eq (at r 0) 'ok)
+         (step-err? (at r 1) "ptx-get-fn!: invalid function name for module m")
+         (code? (pm/ptxstep-res (at r 1)) "ERR_INVALID_ARG")
+         (equal (sizes (at r 1)) '(0 0)))))
+
+;; Function names at the edges of the name check: a NUL byte would trap at the FFI layer, and a colon anywhere
+;; would make the last colon of a cache key stop separating the module key from the name. The colon cases put
+;; it first, because a name like "a:f" does not tell a check for position 0 from one that only looks past it.
+(def- fn-name-edge-checks () -> (list Check) (!ffi !try)
+  (let* ((a (rec-new))
+         (b (rec-new))
+         (nul (ffi-read-str (fx+ a 8000) 1))
+         (nuls (list (refused-name! a (cat nul "f")) (refused-name! a (cat "f" nul "x"))
+                     (refused-name! a (cat "f" nul)) (refused-name! a nul)))
+         (a-calls (list (rd a (w-thunk-n)) (rd a (w-load-n)) (rd a (w-fn-n))))
+         (colons (list (refused-name! b ":f") (refused-name! b ":")))
+         (b-calls (list (rd b (w-thunk-n)) (rd b (w-load-n)) (rd b (w-fn-n))))
+         (out (list
+                (cons "cache: a NUL byte anywhere in a function name is refused before the thunk"
+                      (and (equal nuls '(t t t t)) (equal a-calls '(0 0 0))))
+                (cons "cache: a colon at the start of a function name is refused before the thunk"
+                      (and (equal colons '(t t)) (equal b-calls '(0 0 0)))))))
+    (c-free a)
+    (c-free b)
+    out))
+
+;; The colon in a function cache key is what keeps module "a" with function "bc" apart from module "ab" with
+;; function "c". Without it both keys read "abc", and the second lookup would return the first module's
+;; function without ever asking the driver about its own. Each function has a block of its own, distinct from
+;; its module, so returning or caching a module handle where a function handle belongs can't pass either.
+(def- cache-key-edge-checks () -> (list Check) !ffi
+  (let* ((a (rec-new))
+         (b (rec-new))
+         (fa (rec-new))
+         (fb (rec-new))
+         (_1 (wr! a (w-fn-h) fa))
+         (_2 (wr! b (w-fn-h) fb))
+         (s1 (load! (pm/ptx-cache-new) "a" a))
+         (s2 (load! (pm/ptxstep-cache s1) "ab" b))
+         (s3 (find! (pm/ptxstep-cache s2) "a" a "bc"))
+         (s4 (find! (pm/ptxstep-cache s3) "ab" b "c"))
+         (s5 (find! (pm/ptxstep-cache s4) "a" a "bc"))
+         (s6 (find! (pm/ptxstep-cache s5) "ab" b "c"))
+         (calls (list (rd a (w-load-n)) (rd a (w-fn-n)) (rd b (w-load-n)) (rd b (w-fn-n))))
+         (out (list
+                (cons "cache: the key separator keeps a/bc and ab/c apart, with each function handle exact"
+                      (and (not (fx= a fa)) (not (fx= b fb)) (fx= (step-ok s1) a) (fx= (step-ok s2) b)
+                           (fx= (step-ok s3) fa) (fx= (step-ok s4) fb) (fx= (step-ok s5) fa) (fx= (step-ok s6) fb)
+                           (equal (sizes s4) '(2 2)) (equal calls '(1 1 1 1)))))))
+    (c-free a)
+    (c-free b)
+    (c-free fa)
+    (c-free fb)
+    out))
+
+;; A new module joins the cache beside the functions that are already resolved, and a hit after that needs
+;; neither the thunk nor a resolved driver entry point. A session that lost its driver symbols can still
+;; read what it cached, while every miss keeps failing in the checks above. The function handle is a block
+;; of its own here too, so a hit has to prove it cached the function, not the module it came from.
+(def- cache-hit-edge-checks () -> (list Check) !ffi
+  (let* ((a (rec-new))
+         (b (rec-new))
+         (fa (rec-new))
+         (_1 (wr! a (w-fn-h) fa))
+         (s1 (find! (pm/ptx-cache-new) "a" a "f"))
+         (s2 (load! (pm/ptxstep-cache s1) "b" b))
+         (s3 (find! (pm/ptxstep-cache s2) "a" a "f"))
+         (before (list (rd a (w-thunk-n)) (rd a (w-load-n)) (rd a (w-fn-n))))
+         (mod-hit (load-with! (pm/ptxstep-cache s3) "a" a 0))
+         (fn-hit (pm/ptx-get-fn! (pm/ptxstep-cache mod-hit) "a"
+                                 (lambda () (progn (bump! a (w-thunk-n)) (image-of a))) "f" 0 0))
+         (after (list (rd a (w-thunk-n)) (rd a (w-load-n)) (rd a (w-fn-n))))
+         (out (list
+                (cons "cache: loading a new module keeps the functions already resolved"
+                      (and (not (fx= a fa)) (fx= (step-ok s1) fa) (fx= (step-ok s2) b) (equal (sizes s2) '(2 1))
+                           (fx= (step-ok s3) fa) (equal before '(1 1 1))))
+                (cons "cache: module and function hits need no driver entry points"
+                      (and (fx= (step-ok mod-hit) a) (fx= (step-ok fn-hit) fa) (equal (sizes fn-hit) '(2 1))
+                           (equal before after))))))
+    (c-free a)
+    (c-free b)
+    (c-free fa)
+    out))
+
+;; True when a scenario returns true. A trap becomes a false named check instead of ending the suite, because
+;; answering a bad driver result with an error value is what these scenarios are here to test.
+(def- true-without-trap? ((scenario (fn () bool !ffi))) -> bool (!ffi !try)
+  (let ((r (xa-try scenario))) (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
+;; True when a function lookup that has to load its module first reports the load failure itself, asks the
+;; driver for no function, caches nothing, and then succeeds in full once the driver accepts the load.
+(def- failed-load-fn! () -> bool !ffi
+  (let* ((a (rec-new))
+         (fa (rec-new))
+         (_1 (wr! a (w-fn-h) fa))
+         (_2 (wr! a (w-load-rc) 218))
+         (s1 (find! (pm/ptx-cache-new) "m" a "f"))
+         (before (list (rd a (w-thunk-n)) (rd a (w-load-n)) (rd a (w-fn-n))))
+         (_3 (wr! a (w-load-rc) 0))
+         (s2 (find! (pm/ptxstep-cache s1) "m" a "f"))
+         (after (list (rd a (w-thunk-n)) (rd a (w-load-n)) (rd a (w-fn-n))))
+         (out (and (equal (e/rt-err-msg (pm/ptxstep-res s1)) "cuModuleLoadDataEx failed for m: CUresult 218")
+                   (code? (pm/ptxstep-res s1) "ERR_CUDA") (equal (sizes s1) '(0 0)) (equal before '(1 1 0))
+                   (fx= (step-ok s2) fa) (equal (sizes s2) '(1 1)) (equal after '(2 2 1)))))
+    (c-free a)
+    (c-free fa)
+    out))
+
+;; True when a module handle whose bits are all ones, which reads back above the 61-bit fixnum range the cache
+;; maps hold, is refused by name while the driver returns 0. Nothing is cached, so a retry can load for real.
+(def- invalid-mod-handle! () -> bool !ffi
+  (let* ((a (rec-new))
+         (_1 (wr! a (w-load-h) -1))
+         (s1 (load! (pm/ptx-cache-new) "m" a))
+         (_2 (wr! a (w-load-h) a))
+         (s2 (load! (pm/ptxstep-cache s1) "m" a))
+         (calls (list (rd a (w-thunk-n)) (rd a (w-load-n)) (rd a (w-fn-n))))
+         (out (and (equal (e/rt-err-msg (pm/ptxstep-res s1)) "cuModuleLoadDataEx returned an invalid handle for m")
+                   (code? (pm/ptxstep-res s1) "ERR_CUDA") (equal (sizes s1) '(0 0))
+                   (fx= (step-ok s2) a) (equal (sizes s2) '(1 0)) (equal calls '(2 2 0)))))
+    (c-free a)
+    out))
+
+;; The same refusal for a function handle, where the module that loaded cleanly has to stay cached. The retry
+;; therefore resolves the function without running the thunk or loading anything again.
+(def- invalid-fn-handle! () -> bool !ffi
+  (let* ((a (rec-new))
+         (fa (rec-new))
+         (_1 (wr! a (w-fn-h) -1))
+         (s1 (find! (pm/ptx-cache-new) "m" a "f"))
+         (_2 (wr! a (w-fn-h) fa))
+         (s2 (find! (pm/ptxstep-cache s1) "m" a "f"))
+         (calls (list (rd a (w-thunk-n)) (rd a (w-load-n)) (rd a (w-fn-n))))
+         (out (and (equal (e/rt-err-msg (pm/ptxstep-res s1)) "cuModuleGetFunction returned an invalid handle for m:f")
+                   (code? (pm/ptxstep-res s1) "ERR_CUDA") (equal (sizes s1) '(1 0))
+                   (fx= (step-ok s2) fa) (equal (sizes s2) '(1 1)) (equal calls '(1 1 2)))))
+    (c-free a)
+    (c-free fa)
+    out))
+
+;; Refusals that reach the cache through another call, or through a handle it can't hold at all.
+(def- refusal-edge-checks () -> (list Check) (!ffi !try)
+  (list
+    (cons "cache: a failed module load inside a function lookup is the reported error"
+          (true-without-trap? (lambda () (failed-load-fn!))))
+    (cons "cache: a module handle outside fixnum range is refused although the driver returns 0"
+          (true-without-trap? (lambda () (invalid-mod-handle!))))
+    (cons "cache: a function handle outside fixnum range is refused and its module stays cached"
+          (true-without-trap? (lambda () (invalid-fn-handle!))))))
+
+;; True when CUresult rc on unload keeps the module as an orphan under wire code, and a retry that the driver
+;; then accepts unloads it. The gone set is exact, so codes beside it must behave like any other refusal.
+(def- kept-one! ((rc i64) (wire str)) -> bool !ffi
+  (let* ((a (rec-new))
+         (_1 (wr! a (w-unload-rc) rc))
+         (s1 (load! (pm/ptx-cache-new) "m" a))
+         (u1 (pm/ptx-unload-all! (pm/ptxstep-cache s1) (unload-fn)))
+         (_2 (wr! a (w-unload-rc) 0))
+         (u2 (pm/ptx-unload-all! (pm/ptxstep-cache u1) (unload-fn)))
+         (out (and (fx= (step-ok s1) a)
+                   (step-err? u1 (cat "cuModuleUnload failed for m: CUresult " (str rc)))
+                   (code? (pm/ptxstep-res u1) wire) (equal (sizes u1) '(0 0)) (fx= (orphans u1) 1)
+                   (fx= (step-ok u2) 1) (fx= (orphans u2) 0) (fx= (rd a (w-unload-n)) 2))))
+    (c-free a)
+    out))
+
+;; True when one handle cached under two keys is asked about only once even though the driver refuses it.
+;; The handle stays as a single orphan, and the retry that the driver accepts is the second call, not a third.
+(def- refused-shared! () -> bool !ffi
+  (let* ((img-a (rec-new))
+         (img-b (rec-new))
+         (shared (rec-new))
+         (_1 (wr! img-a (w-load-h) shared))
+         (_2 (wr! img-b (w-load-h) shared))
+         (_3 (wr! shared (w-unload-rc) 201))
+         (d1 (load! (pm/ptx-cache-new) "a" img-a))
+         (d2 (load! (pm/ptxstep-cache d1) "b" img-b))
+         (u1 (pm/ptx-unload-all! (pm/ptxstep-cache d2) (unload-fn)))
+         (n1 (rd shared (w-unload-n)))
+         (_4 (wr! shared (w-unload-rc) 0))
+         (u2 (pm/ptx-unload-all! (pm/ptxstep-cache u1) (unload-fn)))
+         (out (and (fx= (step-ok d1) shared) (fx= (step-ok d2) shared) (equal (sizes d2) '(2 0))
+                   (equal (e/rt-err-msg (pm/ptxstep-res u1)) "cuModuleUnload failed for a: CUresult 201")
+                   (code? (pm/ptxstep-res u1) "ERR_CUDA") (fx= n1 1) (equal (sizes u1) '(0 0)) (fx= (orphans u1) 1)
+                   (fx= (step-ok u2) 1) (fx= (orphans u2) 0) (fx= (rd shared (w-unload-n)) 2))))
+    (c-free img-a)
+    (c-free img-b)
+    (c-free shared)
+    out))
+
+;; True when a handle that repeats under the first and third of three keys is unloaded once. Keys come back
+;; sorted, so "b" really does sit between the two copies of the shared handle under "a" and "c".
+(def- nonadjacent-shared! () -> bool !ffi
+  (let* ((img-a (rec-new))
+         (img-b (rec-new))
+         (img-c (rec-new))
+         (shared (rec-new))
+         (other (rec-new))
+         (_1 (wr! img-a (w-load-h) shared))
+         (_2 (wr! img-b (w-load-h) other))
+         (_3 (wr! img-c (w-load-h) shared))
+         (d1 (load! (pm/ptx-cache-new) "a" img-a))
+         (d2 (load! (pm/ptxstep-cache d1) "b" img-b))
+         (d3 (load! (pm/ptxstep-cache d2) "c" img-c))
+         (u (pm/ptx-unload-all! (pm/ptxstep-cache d3) (unload-fn)))
+         (out (and (not (fx= shared other)) (fx= (step-ok d1) shared) (fx= (step-ok d2) other)
+                   (fx= (step-ok d3) shared) (equal (sizes d3) '(3 0)) (fx= (step-ok u) 2)
+                   (fx= (rd shared (w-unload-n)) 1) (fx= (rd other (w-unload-n)) 1)
+                   (equal (sizes u) '(0 0)) (fx= (orphans u) 0))))
+    (c-free img-a)
+    (c-free img-b)
+    (c-free img-c)
+    (c-free shared)
+    (c-free other)
+    out))
+
+;; Cleanup at its edges. The driver may hand one handle out for two module keys, and unloading that handle
+;; twice would unload whatever the driver put in its place. When a live module and an orphan both refuse,
+;; both stay for a retry and the reported error is the first one, from the module.
+(def- unload-edge-checks () -> (list Check) !ffi
+  (let* ((img-a (rec-new))
+         (img-b (rec-new))
+         (shared (rec-new))
+         (_1 (wr! img-a (w-load-h) shared))
+         (_2 (wr! img-b (w-load-h) shared))
+         (d1 (load! (pm/ptx-cache-new) "a" img-a))
+         (d2 (load! (pm/ptxstep-cache d1) "b" img-b))
+         (du (pm/ptx-unload-all! (pm/ptxstep-cache d2) (unload-fn)))
+         (img (rec-new))
+         (old (rec-new))
+         (new (rec-new))
+         (_3 (wr! img (w-load-h) old))
+         (_4 (wr! old (w-unload-rc) 500))
+         (s1 (load! (pm/ptx-cache-new) "m" img))
+         (u1 (pm/ptx-unload-all! (pm/ptxstep-cache s1) (unload-fn)))
+         (_5 (wr! img (w-load-h) new))
+         (_6 (wr! new (w-unload-rc) 201))
+         (s2 (load! (pm/ptxstep-cache u1) "m" img))
+         (u2 (pm/ptx-unload-all! (pm/ptxstep-cache s2) (unload-fn)))
+         (calls (list (rd old (w-unload-n)) (rd new (w-unload-n))))
+         (kept (list (kept-one! 2 "ERR_OOM") (kept-one! 5 "ERR_CUDA") (kept-one! 399 "ERR_CUDA")
+                     (kept-one! 401 "ERR_CUDA") (kept-one! 708 "ERR_CUDA") (kept-one! 710 "ERR_CUDA")))
+         (refused (refused-shared!))
+         (nonadjacent (nonadjacent-shared!))
+         (out (list
+                (cons "unload: one handle cached under two keys is unloaded once"
+                      (and (fx= (step-ok d1) shared) (fx= (step-ok d2) shared) (equal (sizes d2) '(2 0))
+                           (fx= (step-ok du) 1) (fx= (rd shared (w-unload-n)) 1)
+                           (equal (sizes du) '(0 0)) (fx= (orphans du) 0)))
+                (cons "unload: a refused handle cached under two keys is asked about once" refused)
+                (cons "unload: a handle repeating under the first and third keys is unloaded once"
+                      nonadjacent)
+                (cons "unload: the first error wins when a module and an orphan both refuse"
+                      (and (step-err? u1 "cuModuleUnload failed for m: CUresult 500") (fx= (step-ok s2) new)
+                           (step-err? u2 "cuModuleUnload failed for m: CUresult 201") (equal calls '(2 1))
+                           (equal (sizes u2) '(0 0)) (fx= (orphans u2) 2)))
+                (cons "gone handles: every neighbour of 3, 4, 400 and 709 keeps the module for a retry"
+                      (equal kept '(t t t t t t))))))
+    (c-free img-a)
+    (c-free img-b)
+    (c-free shared)
+    (c-free img)
+    (c-free old)
+    (c-free new)
+    out))
+
 ;; ---- argument marshaling ----
 
 ;; One argument, its slot bytes in hex.
@@ -799,8 +1070,9 @@
       (print (cat (if (cdr c) "[PASS] " "[FAIL] ") (car c)))
       (report! (cdr cs) (if (cdr c) failed (fx+ failed 1))))))
 
-(def main () -> i64 (!ffi !fs-ro !io)
+(def main () -> i64 (!ffi !fs-ro !io !try)
   (let* ((cs (append (cache-checks) (unload-retry-checks) (orphan-checks) (gone-checks) (many-orphan-checks) (cache-error-checks)
+                     (fn-name-edge-checks) (cache-key-edge-checks) (cache-hit-edge-checks) (refusal-edge-checks) (unload-edge-checks)
                      (marshal-checks) (launch-checks) (cluster-checks) (leak-checks) (hello-checks)))
          (failed (report! cs 0)))
     (print (cat (if (fx= failed 0) "[PASS]" "[FAIL]") " p1_core_ptx: " (str (fx- (length cs) failed)) " checks passed, "
