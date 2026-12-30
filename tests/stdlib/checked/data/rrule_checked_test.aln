@@ -1,0 +1,1302 @@
+;;; Comprehensive tests for lib/checked_data_mods/rrule_checked.aln
+;;; (zero-GC RFC 5545 Section 3.3.10 RRULE validator, iterators,
+;;; metadata extractor and canonical emitter; --caps none --strict-types
+;;; --fail-on-opt-fallback). Covers every rule part with exact codes and
+;;; absolute offsets at start 0 and behind non-NUL 0xFF sentinels, window
+;;; isolation behind end, short metas, forged 64-bit lanes (2^60,
+;;; INT64_MAX, INT64_MIN, -19) on every accessor, emitter canaries and dst
+;;; preservation on every refusal, and a 5,000-item Wasm32 compact stress.
+;;; Every check that goes through rc, rcb or rcbv runs both public
+;;; validators and requires them to agree, so no refusal rule, forbidden
+;;; combination, budget or boundary is pinned through only one of them.
+(import rrule_checked :as rr)
+
+;; Assert got == want for test name, failing loudly on mismatch.
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean ok holds for test name.
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Assert string equality for test name.
+(def- check-str ((name str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "FAIL " name ": string mismatch"))))
+
+;; Copy bytes of string s into !u8-vec out in reverse index order.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str->u8-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert a byte string into a fresh u8-vec.
+(def- str->u8 ((s str)) -> u8-vec
+  (let* ((n (len s))) (str->u8-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Append v[i..n) into !strbuf sb and freeze to a string.
+(def- u8->str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert v[p..n) into an exact byte string.
+(def- u8->str ((v &u8-vec) (p i64) (n i64)) -> str
+  (u8->str-loop v p n (strbuf-new (fx- n p))))
+
+;; Copy n bytes from src[soff..) into dst[doff..).
+(def- clone-into-loop ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (clone-into-loop src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+;; Copy n bytes from src[soff..) into dst[doff..).
+(def- clone-into ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (n i64)) -> !u8-vec
+  (clone-into-loop src soff dst doff 0 n))
+
+;; Fill out[0..n) with byte b.
+(def- fill-loop ((out !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec
+  (if (fx>= i n) out (fill-loop (u8-vec-set out i b) (fx+ i 1) n b)))
+
+;; True iff every byte in v[lo..hi) equals b.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (u8-vec-ref v lo) b) (all-byte? v (fx+ lo 1) hi b))
+    (t nil)))
+
+;; Build buffer with plen leading 0xFF bytes, then s, then 3 trailing 0xFF.
+(def- framed ((s str) (plen i64)) -> u8-vec
+  (let* ((d (str->u8 s))
+         (n (u8-vec-len d))
+         ((v !u8-vec) (fill-loop (u8-vec-make (fx+ (fx+ plen n) 3) 255) 0 (fx+ (fx+ plen n) 3) 255)))
+    (clone-into d 0 v plen n)))
+
+;; Return a copy of s bytes with byte at idx overwritten to b.
+(def- with-byte ((s str) (idx i64) (b i64)) -> u8-vec
+  (let* ((d (str->u8 s))
+         (n (u8-vec-len d))
+         ((v !u8-vec) (clone-into d 0 (u8-vec-make n 0) 0 n)))
+    (u8-vec-set v idx b)))
+
+;; True iff meta slots [i..14) all hold -1, as an error must leave them.
+(def- meta-reset? ((m &i64-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i 14) t)
+    ((fx= (i64-vec-ref m i) -1) (meta-reset? m (fx+ i 1)))
+    (t nil)))
+
+;; Run rrule-validate and rrule-validate-into over the same window and
+;; budgets, require the same code from both, and return it. The meta
+;; starts polluted with 77 in every slot, so the check also proves that
+;; an error resets slots 0..13 and that success rewrites the interval
+;; and the end offset rather than leaving either behind.
+(def- both-rc ((v &u8-vec) (start i64) (end i64) (ml i64) (mp i64) (mv i64) (flags i64)) -> i64
+  (let* ((a (rr/rrule-validate v start end ml mp mv flags))
+         ((m !i64-vec) (rr/rrule-validate-into v start end ml mp mv flags (i64-vec-make 16 77)))
+         (b (rr/rrule-meta-rc m)))
+    (cond
+      ((not (fx= a b))
+       (error (cat "FAIL validator mismatch: validate=" (str a) " validate-into=" (str b))))
+      ((not (fx= (i64-vec-ref m 14) a)) (error "FAIL meta slot 14 does not hold the code"))
+      ((and (fx< a 0) (not (meta-reset? m 0))) (error "FAIL error left a value slot set"))
+      ((and (fx= a 0)
+            (not (and (fx>= (i64-vec-ref m 1) 1) (fx<= (i64-vec-ref m 1) 100000)
+                      (fx= (i64-vec-ref m 15) end))))
+       (error "FAIL success left a bad interval or end offset"))
+      (t a))))
+
+;; Validate string s at 0 with flags through both validators; return rc.
+(def- rc ((s str) (flags i64)) -> i64
+  (let* ((v (str->u8 s)))
+    (both-rc v 0 (u8-vec-len v) 1000 20 100 flags)))
+
+;; Validate string s with budgets through both validators; return rc.
+(def- rcb ((s str) (flags i64) (ml i64) (mp i64) (mv i64)) -> i64
+  (let* ((v (str->u8 s)))
+    (both-rc v 0 (u8-vec-len v) ml mp mv flags)))
+
+;; Validate buffer v at start..end through both validators; return rc.
+(def- rcbv ((v &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+  (both-rc v start end 1000 20 100 flags))
+
+;; Validate string s and return meta[slot].
+(def- slot ((s str) (flags i64) (k i64)) -> i64
+  (let* ((v (str->u8 s))
+         ((m !i64-vec) (rr/rrule-validate-into v 0 (u8-vec-len v) 1000 20 100 flags (rr/rrule-meta-new))))
+    (i64-vec-ref m k)))
+
+;; Validate string s in a plen-prefixed frame and return meta[slot].
+(def- slotp ((s str) (plen i64) (flags i64) (k i64)) -> i64
+  (let* ((v (framed s plen))
+         ((m !i64-vec) (rr/rrule-validate-into v plen (fx+ plen (len s)) 1000 20 100 flags (rr/rrule-meta-new))))
+    (i64-vec-ref m k)))
+
+;; Validate string s with budgets and return meta[slot].
+(def- slotb ((s str) (flags i64) (ml i64) (mp i64) (mv i64) (k i64)) -> i64
+  (let* ((v (str->u8 s))
+         ((m !i64-vec) (rr/rrule-validate-into v 0 (u8-vec-len v) ml mp mv flags (i64-vec-make 16 77))))
+    (i64-vec-ref m k)))
+
+;; Read one value-list item from s under part pid and return output slot k.
+(def- val ((s str) (pid i64) (k i64)) -> i64
+  (let* ((v (str->u8 s))
+         ((o !i64-vec) (rr/rrule-next-value-into v 0 (u8-vec-len v) pid (rr/rrule-value-new))))
+    (rr/rrule-value-get o k)))
+
+;; Valid FREQ values, flag gating and prefix handling.
+(def test-freq () -> i64
+  (progn
+    (check-eq "freq-secondly" (rc "FREQ=SECONDLY" 0) 0)
+    (check-eq "freq-minutely" (rc "FREQ=MINUTELY" 0) 0)
+    (check-eq "freq-hourly" (rc "FREQ=HOURLY" 0) 0)
+    (check-eq "freq-daily" (rc "FREQ=DAILY" 0) 0)
+    (check-eq "freq-weekly" (rc "FREQ=WEEKLY" 0) 0)
+    (check-eq "freq-monthly" (rc "FREQ=MONTHLY" 0) 0)
+    (check-eq "freq-yearly" (rc "FREQ=YEARLY" 0) 0)
+    (check-eq "freq-flag" (rr/FLAG-ALLOW-PREFIX) 1)
+    (check-eq "freq-prefix" (rc "RRULE:FREQ=DAILY" 1) 0)
+    (check-eq "freq-prefix-noflag" (rc "RRULE:FREQ=DAILY" 0) -5)
+    (check-eq "freq-prefix-alone" (rc "RRULE:" 1) -3)
+    (check-eq "freq-bad-empty" (rc "FREQ=" 0) -3)
+    (check-eq "freq-bad-lower" (rc "FREQ=daily" 0) -6)
+    (check-eq "freq-bad-partial" (rc "FREQ=DAIL" 0) -6)
+    (check-eq "freq-bad-long" (rc "FREQ=DAILYY" 0) -6)
+    (check-eq "freq-missing" (rc "COUNT=5" 0) -3)
+    (check-eq "freq-missing-off" (slot "COUNT=5" 0 15) 7)
+    0))
+
+;; Valid UNTIL dates and date-times including leap years.
+(def test-until-valid () -> i64
+  (progn
+    (check-eq "until-date" (rc "FREQ=DAILY;UNTIL=20230101" 0) 0)
+    (check-eq "until-date-y" (slot "FREQ=DAILY;UNTIL=20230101" 0 5) 2023)
+    (check-eq "until-date-m" (slot "FREQ=DAILY;UNTIL=20230101" 0 6) 1)
+    (check-eq "until-date-d" (slot "FREQ=DAILY;UNTIL=20230101" 0 7) 1)
+    (check-eq "until-date-hms" (slot "FREQ=DAILY;UNTIL=20230101" 0 8) -1)
+    (check-eq "until-dt" (rc "FREQ=DAILY;UNTIL=20230101T000000" 0) 0)
+    (check-eq "until-dt-hms" (slot "FREQ=DAILY;UNTIL=20230101T000000" 0 8) 0)
+    (check-eq "until-dtz" (rc "FREQ=DAILY;UNTIL=20230101T235959Z" 0) 0)
+    (check-eq "until-dtz-hms" (slot "FREQ=DAILY;UNTIL=20230101T235959Z" 0 8) 235959)
+    (check-eq "until-leapsec" (rc "FREQ=DAILY;UNTIL=20230101T235960Z" 0) 0)
+    (check-eq "until-leapsec-hms" (slot "FREQ=DAILY;UNTIL=20230101T235960Z" 0 8) 235960)
+    (check-eq "until-feb-leap" (rc "FREQ=YEARLY;UNTIL=20240229" 0) 0)
+    (check-eq "until-feb-leap400" (rc "FREQ=YEARLY;UNTIL=20000229" 0) 0)
+    (check-eq "until-y0" (rc "FREQ=YEARLY;UNTIL=00000101" 0) 0)
+    (check-eq "until-span-start" (slot "FREQ=DAILY;UNTIL=20230101" 0 3) 17)
+    (check-eq "until-span-end" (slot "FREQ=DAILY;UNTIL=20230101" 0 4) 25)
+    0))
+
+;; Invalid UNTIL shapes, ranges and leap failures.
+(def test-until-invalid () -> i64
+  (progn
+    (check-eq "until-feb" (rc "FREQ=DAILY;UNTIL=20230229" 0) -8)
+    (check-eq "until-feb1900" (rc "FREQ=YEARLY;UNTIL=19000229" 0) -8)
+    (check-eq "until-month0" (rc "FREQ=DAILY;UNTIL=20230001" 0) -8)
+    (check-eq "until-month13" (rc "FREQ=DAILY;UNTIL=20231301" 0) -8)
+    (check-eq "until-day0" (rc "FREQ=DAILY;UNTIL=20230100" 0) -8)
+    (check-eq "until-day32" (rc "FREQ=DAILY;UNTIL=20230132" 0) -8)
+    (check-eq "until-apr31" (rc "FREQ=DAILY;UNTIL=20230431" 0) -8)
+    (check-eq "until-h24" (rc "FREQ=DAILY;UNTIL=20230101T240000" 0) -8)
+    (check-eq "until-m60" (rc "FREQ=DAILY;UNTIL=20230101T006000" 0) -8)
+    (check-eq "until-s61" (rc "FREQ=DAILY;UNTIL=20230101T235961Z" 0) -8)
+    (check-eq "until-badT" (rc "FREQ=DAILY;UNTIL=20230101X000000" 0) -8)
+    (check-eq "until-dateZ" (rc "FREQ=DAILY;UNTIL=20230101Z" 0) -8)
+    (check-eq "until-short" (rc "FREQ=DAILY;UNTIL=2023010" 0) -8)
+    (check-eq "until-long" (rc "FREQ=DAILY;UNTIL=202301011" 0) -8)
+    (check-eq "until-dash" (rc "FREQ=DAILY;UNTIL=2023-01-01" 0) -8)
+    (check-eq "until-colon" (rc "FREQ=DAILY;UNTIL=20230101T00:00:00" 0) -8)
+    (check-eq "until-lowerz" (rc "FREQ=DAILY;UNTIL=20230101T000000z" 0) -8)
+    (check-eq "until-off" (slot "FREQ=DAILY;UNTIL=20231301" 0 15) 17)
+    0))
+
+;; Valid INTERVAL and COUNT boundaries.
+(def test-interval-count-valid () -> i64
+  (progn
+    (check-eq "int-1" (rc "FREQ=DAILY;INTERVAL=1" 0) 0)
+    (check-eq "int-max" (rc "FREQ=DAILY;INTERVAL=100000" 0) 0)
+    (check-eq "int-slot" (slot "FREQ=DAILY;INTERVAL=100000" 0 1) 100000)
+    (check-eq "count-1" (rc "FREQ=DAILY;COUNT=1" 0) 0)
+    (check-eq "count-max" (rc "FREQ=DAILY;COUNT=1000000" 0) 0)
+    (check-eq "count-slot" (slot "FREQ=DAILY;COUNT=1000000" 0 2) 1000000)
+    (check-eq "count-absent" (slot "FREQ=DAILY" 0 2) -1)
+    (check-eq "int-absent" (slot "FREQ=DAILY" 0 1) 1)
+    0))
+
+;; Invalid INTERVAL and COUNT: zero, leading zeros, overflow, signs.
+(def test-interval-count-invalid () -> i64
+  (progn
+    (check-eq "int0" (rc "FREQ=DAILY;INTERVAL=0" 0) -7)
+    (check-eq "count0" (rc "FREQ=DAILY;COUNT=0" 0) -7)
+    (check-eq "int-lead" (rc "FREQ=DAILY;INTERVAL=01" 0) -7)
+    (check-eq "int-lead00" (rc "FREQ=DAILY;INTERVAL=00" 0) -7)
+    (check-eq "count-lead" (rc "FREQ=DAILY;COUNT=007" 0) -7)
+    (check-eq "int-plus" (rc "FREQ=DAILY;INTERVAL=+1" 0) -7)
+    (check-eq "int-neg" (rc "FREQ=DAILY;INTERVAL=-1" 0) -7)
+    (check-eq "int-over" (rc "FREQ=DAILY;INTERVAL=100001" 0) -7)
+    (check-eq "count-over" (rc "FREQ=DAILY;COUNT=1000001" 0) -7)
+    (check-eq "int-alpha" (rc "FREQ=DAILY;INTERVAL=1A" 0) -7)
+    (check-eq "int-empty" (rc "FREQ=DAILY;INTERVAL=" 0) -3)
+    (check-eq "count-off" (slot "FREQ=DAILY;COUNT=0" 0 15) 17)
+    0))
+
+;; Valid BYSECOND, BYMINUTE and BYHOUR boundaries.
+(def test-by-time-valid () -> i64
+  (progn
+    (check-eq "bysec-0" (rc "FREQ=MINUTELY;BYSECOND=0" 0) 0)
+    (check-eq "bysec-60" (rc "FREQ=MINUTELY;BYSECOND=60" 0) 0)
+    (check-eq "bysec-list" (rc "FREQ=MINUTELY;BYSECOND=0,30,60" 0) 0)
+    (check-eq "bymin-0" (rc "FREQ=HOURLY;BYMINUTE=0" 0) 0)
+    (check-eq "bymin-59" (rc "FREQ=HOURLY;BYMINUTE=59" 0) 0)
+    (check-eq "byhour-0" (rc "FREQ=DAILY;BYHOUR=0" 0) 0)
+    (check-eq "byhour-23" (rc "FREQ=DAILY;BYHOUR=23" 0) 0)
+    (check-eq "byhour-plus-reject" (rc "FREQ=DAILY;BYHOUR=+5" 0) -10)
+    (check-eq "bysec-plus-reject" (rc "FREQ=MINUTELY;BYSECOND=+5" 0) -10)
+    0))
+
+;; Invalid BY time values: ranges, signs, leading zeros, plus zero.
+(def test-by-time-invalid () -> i64
+  (progn
+    (check-eq "bysec-61" (rc "FREQ=MINUTELY;BYSECOND=61" 0) -10)
+    (check-eq "bysec-neg" (rc "FREQ=MINUTELY;BYSECOND=-1" 0) -10)
+    (check-eq "bymin-60" (rc "FREQ=HOURLY;BYMINUTE=60" 0) -10)
+    (check-eq "byhour-24" (rc "FREQ=DAILY;BYHOUR=24" 0) -10)
+    (check-eq "byhour-neg" (rc "FREQ=DAILY;BYHOUR=-1" 0) -10)
+    (check-eq "byhour-plus0" (rc "FREQ=DAILY;BYHOUR=+0" 0) -10)
+    (check-eq "byhour-neg0" (rc "FREQ=DAILY;BYHOUR=-0" 0) -10)
+    (check-eq "byhour-lead" (rc "FREQ=DAILY;BYHOUR=01" 0) -10)
+    (check-eq "byhour-neglead" (rc "FREQ=DAILY;BYHOUR=-01" 0) -10)
+    (check-eq "byhour-empty" (rc "FREQ=DAILY;BYHOUR=" 0) -3)
+    (check-eq "byhour-comma" (rc "FREQ=DAILY;BYHOUR=,1" 0) -10)
+    (check-eq "byhour-trail" (rc "FREQ=DAILY;BYHOUR=1," 0) -10)
+    (check-eq "byhour-double" (rc "FREQ=DAILY;BYHOUR=1,,2" 0) -10)
+    0))
+
+;; Valid BYDAY, BYMONTHDAY, BYYEARDAY, BYWEEKNO, BYMONTH, BYSETPOS.
+(def test-by-calendar-valid () -> i64
+  (progn
+    (check-eq "byday-mo" (rc "FREQ=MONTHLY;BYDAY=MO" 0) 0)
+    (check-eq "byday-neg" (rc "FREQ=MONTHLY;BYDAY=-1MO" 0) 0)
+    (check-eq "byday-plus" (rc "FREQ=MONTHLY;BYDAY=+1MO" 0) 0)
+    (check-eq "byday-53" (rc "FREQ=MONTHLY;BYDAY=53SU" 0) 0)
+    (check-eq "byday-list" (rc "FREQ=MONTHLY;BYDAY=MO,-1FR,2SU" 0) 0)
+    (check-eq "bymday-31" (rc "FREQ=MONTHLY;BYMONTHDAY=31" 0) 0)
+    (check-eq "bymday-neg" (rc "FREQ=MONTHLY;BYMONTHDAY=-31" 0) 0)
+    (check-eq "byyday-366" (rc "FREQ=YEARLY;BYYEARDAY=366" 0) 0)
+    (check-eq "byyday-neg" (rc "FREQ=YEARLY;BYYEARDAY=-366" 0) 0)
+    (check-eq "bywk-53" (rc "FREQ=YEARLY;BYWEEKNO=53" 0) 0)
+    (check-eq "bywk-neg" (rc "FREQ=YEARLY;BYWEEKNO=-53" 0) 0)
+    (check-eq "bymonth-12" (rc "FREQ=YEARLY;BYMONTH=12" 0) 0)
+    (check-eq "byset-366-alone" (rc "FREQ=DAILY;BYSETPOS=366" 0) -10)
+    (check-eq "byset-neg-alone" (rc "FREQ=DAILY;BYSETPOS=-366" 0) -10)
+    (check-eq "byset-366-ok" (rc "FREQ=YEARLY;BYMONTH=1;BYSETPOS=366" 0) 0)
+    (check-eq "byset-neg-ok" (rc "FREQ=YEARLY;BYMONTH=1;BYSETPOS=-366" 0) 0)
+    (check-eq "wkst-sa" (rc "FREQ=DAILY;WKST=SA" 0) 0)
+    (check-eq "wkst-slot" (slot "FREQ=DAILY;WKST=SA" 0 9) 6)
+    0))
+
+;; Invalid calendar BY values and WKST.
+(def test-by-calendar-invalid () -> i64
+  (progn
+    (check-eq "byday-54" (rc "FREQ=MONTHLY;BYDAY=54SU" 0) -9)
+    (check-eq "byday-0" (rc "FREQ=MONTHLY;BYDAY=0SU" 0) -9)
+    (check-eq "byday-bad" (rc "FREQ=MONTHLY;BYDAY=XX" 0) -9)
+    (check-eq "byday-lower" (rc "FREQ=MONTHLY;BYDAY=mo" 0) -9)
+    (check-eq "byday-noweekday" (rc "FREQ=MONTHLY;BYDAY=1" 0) -9)
+    (check-eq "bymday-0" (rc "FREQ=MONTHLY;BYMONTHDAY=0" 0) -10)
+    (check-eq "bymday-32" (rc "FREQ=MONTHLY;BYMONTHDAY=32" 0) -10)
+    (check-eq "byyday-0" (rc "FREQ=YEARLY;BYYEARDAY=0" 0) -10)
+    (check-eq "byyday-367" (rc "FREQ=YEARLY;BYYEARDAY=367" 0) -10)
+    (check-eq "bywk-0" (rc "FREQ=YEARLY;BYWEEKNO=0" 0) -10)
+    (check-eq "bywk-54" (rc "FREQ=YEARLY;BYWEEKNO=54" 0) -10)
+    (check-eq "bymonth-0" (rc "FREQ=YEARLY;BYMONTH=0" 0) -10)
+    (check-eq "bymonth-13" (rc "FREQ=YEARLY;BYMONTH=13" 0) -10)
+    (check-eq "bymonth-neg" (rc "FREQ=YEARLY;BYMONTH=-1" 0) -10)
+    (check-eq "byset-0" (rc "FREQ=YEARLY;BYMONTH=1;BYSETPOS=0" 0) -10)
+    (check-eq "byset-367" (rc "FREQ=YEARLY;BYMONTH=1;BYSETPOS=367" 0) -10)
+    (check-eq "byset-neg367" (rc "FREQ=YEARLY;BYMONTH=1;BYSETPOS=-367" 0) -10)
+    (check-eq "wkst-bad" (rc "FREQ=DAILY;WKST=XX" 0) -9)
+    (check-eq "wkst-long" (rc "FREQ=DAILY;WKST=SUN" 0) -9)
+    0))
+
+;; Structural failures: empty, stray semicolons, duplicates, budgets.
+(def test-structure () -> i64
+  (progn
+    (check-eq "empty" (rc "" 0) -3)
+    (check-eq "noeq" (rc "FREQ" 0) -3)
+    (check-eq "emptyval" (rc "FREQ=" 0) -3)
+    (check-eq "trailsemi" (rc "FREQ=DAILY;" 0) -3)
+    (check-eq "leadsemi" (rc ";FREQ=DAILY" 0) -3)
+    (check-eq "doublesemi" (rc "FREQ=DAILY;;COUNT=5" 0) -3)
+    (check-eq "unknown" (rc "FREQ=DAILY;FOO=1" 0) -5)
+    (check-eq "unknown-off" (slot "FREQ=DAILY;FOO=1" 0 15) 11)
+    (check-eq "dup" (rc "FREQ=DAILY;FREQ=WEEKLY" 0) -4)
+    (check-eq "dup-off" (slot "FREQ=DAILY;FREQ=WEEKLY" 0 15) 11)
+    (check-eq "dup-by" (rc "FREQ=DAILY;BYHOUR=1;BYHOUR=2" 0) -4)
+    (check-eq "both-cu" (rc "FREQ=DAILY;COUNT=5;UNTIL=20230101" 0) -11)
+    (check-eq "both-uc" (rc "FREQ=DAILY;UNTIL=20230101;COUNT=5" 0) -11)
+    (check-eq "both-off" (slot "FREQ=DAILY;COUNT=5;UNTIL=20230101" 0 15) 19)
+    (check-eq "maxlen" (rcb "FREQ=DAILY;COUNT=5" 0 5 20 100) -2)
+    (check-eq "maxlen-off" (slot "FREQ=DAILY;COUNT=5" 0 15) 18)
+    (check-eq "maxparts" (rcb "FREQ=DAILY;COUNT=5;INTERVAL=2" 0 1000 2 100) -12)
+    (check-eq "maxvals" (rcb "FREQ=DAILY;BYHOUR=1,2,3" 0 1000 20 2) -12)
+    (check-eq "bad-args" (both-rc (str->u8 "FREQ=DAILY") 3 1 1000 20 100 0) -1)
+    (check-eq "bad-flags" (rc "FREQ=DAILY" 2) -1)
+    (check-eq "bad-flags-neg" (rc "FREQ=DAILY" -1) -1)
+    (check-eq "bad-maxlen" (rcb "FREQ=DAILY" 0 -1 20 100) -1)
+    0))
+
+;; start > 0 sentinels and end window isolation.
+(def test-windows () -> i64
+  (progn
+    (check-eq "win-ok" (rcbv (framed "FREQ=DAILY" 3) 3 13 0) 0)
+    (check-eq "win-err-rc" (rcbv (framed "FREQ=DAILY;FOO=1" 3) 3 19 0) -5)
+    (check-eq "win-err-off" (slotp "FREQ=DAILY;FOO=1" 3 0 15) 14)
+    (check-eq "win-missing" (rcbv (framed "COUNT=5" 4) 4 11 0) -3)
+    (check-eq "win-missing-off" (slotp "COUNT=5" 4 0 15) 11)
+    (check-eq "win-end-ignore" (rcbv (str->u8 "FREQ=DAILY;FOO=1") 0 10 0) 0)
+    (check-eq "win-end-cut" (rcbv (str->u8 "FREQ=DAILY") 0 5 0) -3)
+    (check-eq "win-nul" (rcbv (with-byte "FREQ=DAILY" 9 0) 0 10 0) -6)
+    (check-eq "win-hff" (rcbv (with-byte "FREQ=DAILY" 9 255) 0 10 0) -6)
+    (check-eq "win-start-neg" (both-rc (str->u8 "FREQ=DAILY") -1152921504606846976 10 1000 20 100 0) -1)
+    (check-eq "win-end-max" (both-rc (str->u8 "FREQ=DAILY") 0 1152921504606846975 1000 20 100 0) -1)
+    0))
+
+;; Short metas, reset on reuse, and untouched tails.
+(def test-meta () -> i64
+  (let* (((m0 !i64-vec) (rr/rrule-validate-into (str->u8 "FREQ=DAILY") 0 10 1000 20 100 0 (rr/rrule-meta-new)))
+         (rc0 (rr/rrule-meta-rc m0))
+         (f0 (i64-vec-ref m0 0))
+         ((m1 !i64-vec) (rr/rrule-validate-into (str->u8 "FREQ") 0 4 1000 20 100 0 m0)))
+    (progn
+      (check-eq "meta-ok" rc0 0)
+      (check-eq "meta-freq-slot" f0 3)
+      (check-eq "meta-err" (rr/rrule-meta-rc m1) -3)
+      (check-eq "meta-err-reset" (i64-vec-ref m1 0) -1)
+      (check-eq "meta-err-off" (i64-vec-ref m1 15) 0)
+      (let* (((m11 !i64-vec) (i64-vec-set (i64-vec-make 17 0) 16 999))
+             ((m11a !i64-vec) (rr/rrule-validate-into (str->u8 "FREQ=DAILY") 0 10 1000 20 100 0 m11)))
+        (progn
+          (check-eq "meta-tail-ok" (i64-vec-ref m11a 16) 999)
+          (let* (((sm !i64-vec) (rr/rrule-validate-into (str->u8 "FREQ=DAILY") 0 10 1000 20 100 0 (i64-vec-make 15 77))))
+            (progn
+              (check-eq "meta-short-rc" (rr/rrule-meta-rc sm) -1)
+              (check-eq "meta-short0" (i64-vec-ref sm 0) 77)
+              (check-eq "meta-get-short" (rr/rrule-meta-get sm 0) -1)
+              (check-eq "meta-get-badslot" (rr/rrule-meta-get (rr/rrule-meta-new) 99) -1)
+              (check-str "err-msg-ok" (rr/rrule-err-msg 0) "ok")
+              (check-true "err-msg-1" (fx> (len (rr/rrule-err-msg -1)) 0))
+              (check-str "err-msg-unk" (rr/rrule-err-msg 99) "unknown rrule_checked error")
+              0)))))))
+
+;; Forged 64-bit lanes fail closed on every accessor.
+(def test-forged () -> i64
+  (let* (((m1 !i64-vec) (i64-vec-set (rr/rrule-meta-new) 14 1152921504606846976))
+         ((m2 !i64-vec) (i64-vec-set (rr/rrule-meta-new) 14 9223372036854775807))
+         ((m3 !i64-vec) (i64-vec-set (rr/rrule-meta-new) 14 -9223372036854775808))
+         ((m4 !i64-vec) (i64-vec-set (rr/rrule-meta-new) 14 -19))
+         ((m5 !i64-vec) (i64-vec-set (rr/rrule-meta-new) 0 1152921504606846976))
+         ((m6 !i64-vec) (i64-vec-set (rr/rrule-meta-new) 0 -19)))
+    (progn
+      (check-eq "forge-rc-pow" (rr/rrule-meta-rc m1) -1)
+      (check-eq "forge-rc-max" (rr/rrule-meta-rc m2) -1)
+      (check-eq "forge-rc-min" (rr/rrule-meta-rc m3) -1)
+      (check-eq "forge-rc-19" (rr/rrule-meta-rc m4) -1)
+      (check-eq "forge-get-rc" (rr/rrule-meta-get m1 14) -1)
+      (check-eq "forge-get-freq-pow" (rr/rrule-meta-get m5 0) -1)
+      (check-eq "forge-get-freq-19" (rr/rrule-meta-get m6 0) -1)
+      (let* (             ((p1 !i64-vec) (i64-vec-set (rr/rrule-part-new) 0 1152921504606846976))
+             ((p2 !i64-vec) (i64-vec-set (rr/rrule-part-new) 6 -19))
+             ((v1 !i64-vec) (i64-vec-set (rr/rrule-value-new) 0 9223372036854775807))
+             ((v2 !i64-vec) (i64-vec-set (rr/rrule-value-new) 5 -19)))
+        (progn
+          (check-eq "forge-part-pow" (rr/rrule-part-get p1 0) -1)
+          (check-eq "forge-part-rc" (rr/rrule-part-get p2 6) -1)
+          (check-eq "forge-value-max" (rr/rrule-value-get v1 0) -1)
+          (check-eq "forge-value-rc" (rr/rrule-value-get v2 5) -1)
+          (check-eq "forge-part-slot" (rr/rrule-part-get (rr/rrule-part-new) 99) -1)
+          (check-eq "forge-value-slot" (rr/rrule-value-get (rr/rrule-value-new) 99) -1)
+          0)))))
+
+;; Part and value streaming plus EOF and error propagation.
+(def test-iterators () -> i64
+  (let* ((v (str->u8 "FREQ=DAILY;COUNT=5"))
+         ((o !i64-vec) (rr/rrule-part-new))
+         ((o1 !i64-vec) (rr/rrule-next-part-into v 0 18 0 o)))
+    (progn
+      (check-eq "part0-id" (rr/rrule-part-get o1 0) 0)
+      (check-eq "part0-rc" (rr/rrule-part-get o1 6) 0)
+      (check-eq "part0-next" (rr/rrule-part-get o1 5) 11)
+      (let* (((o2 !i64-vec) (rr/rrule-next-part-into v 11 18 0 o1)))
+        (progn
+          (check-eq "part1-id" (rr/rrule-part-get o2 0) 2)
+          (check-eq "part1-rc" (rr/rrule-part-get o2 6) 0)
+          (let* (((o3 !i64-vec) (rr/rrule-next-part-into v 18 18 0 o2)))
+            (check-eq "part-eof" (rr/rrule-part-get o3 6) 1))))
+      (let* ((vv (str->u8 "FREQ=DAILY;BYHOUR=1,2,3"))
+             ((w !i64-vec) (rr/rrule-value-new))
+             ((w1 !i64-vec) (rr/rrule-next-value-into vv 18 23 6 w)))
+        (progn
+          (check-eq "val0" (rr/rrule-value-get w1 0) 1)
+          (check-eq "val0-rc" (rr/rrule-value-get w1 5) 0)
+          (let* (((w2 !i64-vec) (rr/rrule-next-value-into vv 20 23 6 w1)))
+            (progn
+              (check-eq "val1" (rr/rrule-value-get w2 0) 2)
+              (let* (((w3 !i64-vec) (rr/rrule-next-value-into vv 22 23 6 w2)))
+                (progn
+                  (check-eq "val2" (rr/rrule-value-get w3 0) 3)
+                  (let* (((w4 !i64-vec) (rr/rrule-next-value-into vv 23 23 6 w3)))
+                    (check-eq "val-eof" (rr/rrule-value-get w4 5) 1))))))
+      (let* ((bd (str->u8 "FREQ=MONTHLY;BYDAY=-1MO"))
+             ((d !i64-vec) (rr/rrule-value-new))
+             ((d1 !i64-vec) (rr/rrule-next-value-into bd 19 23 7 d)))
+        (progn
+          (check-eq "bd-ord" (rr/rrule-value-get d1 0) -1)
+          (check-eq "bd-wday" (rr/rrule-value-get d1 1) 1)
+          (check-eq "bd-rc" (rr/rrule-value-get d1 5) 0)))
+      (let* ((bad (str->u8 "FREQ=DAILY;FOO=1"))
+             ((e !i64-vec) (rr/rrule-part-new))
+             ((e1 !i64-vec) (rr/rrule-next-part-into bad 11 16 0 e)))
+        (check-eq "part-unknown" (rr/rrule-part-get e1 6) -5))
+      0)))))
+
+;; Canonical emitter, size helper, canaries and refusals.
+(def test-emitter () -> i64
+  (let* ((v (str->u8 "WKST=SU;COUNT=10;INTERVAL=2;FREQ=WEEKLY"))
+         (sz (rr/rrule-canonical-size v 0 (u8-vec-len v) 1000 20 100 0))
+         ((dst !u8-vec) (fill-loop (u8-vec-make 64 170) 0 64 170))
+         ((d1 !u8-vec) (rr/rrule-emit-canonical-into dst 2 v 0 (u8-vec-len v) 1000 20 100 0)))
+    (progn
+      (check-eq "canon-sz" sz 39)
+      (check-eq "canon-pre" (u8-vec-ref d1 0) 170)
+      (check-eq "canon-pre2" (u8-vec-ref d1 1) 170)
+      (check-eq "canon-f" (u8-vec-ref d1 2) 70)
+      (check-str "canon-str" (u8->str d1 2 (fx+ 2 sz)) "FREQ=WEEKLY;COUNT=10;INTERVAL=2;WKST=SU")
+      (check-eq "canon-rt" (both-rc d1 2 (fx+ 2 sz) 1000 20 100 0) 0)
+      (check-eq "emit-check-ok" (rr/rrule-emit-check 64 2 v 0 (u8-vec-len v) 1000 20 100 0) 39)
+      (check-eq "emit-check-noroom" (rr/rrule-emit-check 10 2 v 0 (u8-vec-len v) 1000 20 100 0) -13)
+      (check-true "emit-wp-neg" (all-byte? (rr/rrule-emit-canonical-into (fill-loop (u8-vec-make 16 170) 0 16 170) -1 v 0 (u8-vec-len v) 1000 20 100 0) 0 16 170))
+      (check-true "emit-wp-max" (all-byte? (rr/rrule-emit-canonical-into (fill-loop (u8-vec-make 16 170) 0 16 170) 1152921504606846975 v 0 (u8-vec-len v) 1000 20 100 0) 0 16 170))
+      (check-true "emit-wp-min" (all-byte? (rr/rrule-emit-canonical-into (fill-loop (u8-vec-make 16 170) 0 16 170) -1152921504606846976 v 0 (u8-vec-len v) 1000 20 100 0) 0 16 170))
+      (check-true "emit-small" (all-byte? (rr/rrule-emit-canonical-into (fill-loop (u8-vec-make 5 170) 0 5 170) 0 v 0 (u8-vec-len v) 1000 20 100 0) 0 5 170))
+      (check-true "emit-badsrc" (all-byte? (rr/rrule-emit-canonical-into (fill-loop (u8-vec-make 32 170) 0 32 170) 3 (str->u8 "FREQ=DAILY;;COUNT=5") 0 16 1000 20 100 0) 0 32 170))
+      (check-eq "emit-size-bad" (rr/rrule-canonical-size (str->u8 "FREQ=DAILY;;COUNT=5") 0 16 1000 20 100 0) -3)
+      (let* ((pv (str->u8 "RRULE:FREQ=DAILY;COUNT=5"))
+             (ps (rr/rrule-canonical-size pv 0 (u8-vec-len pv) 1000 20 100 1))
+             ((pd !u8-vec) (rr/rrule-emit-canonical-into (fill-loop (u8-vec-make 32 170) 0 32 170) 1 pv 0 (u8-vec-len pv) 1000 20 100 1)))
+        (progn
+          (check-eq "emit-prefix-sz" ps 18)
+          (check-str "emit-prefix-str" (u8->str pd 1 (fx+ 1 ps)) "FREQ=DAILY;COUNT=5")
+          0)))))
+
+;; Write repeated ASCII token tok into !u8-vec starting at pos.
+(def- repeat-into ((out !u8-vec) (pos i64) (tok &u8-vec) (tlen i64) (j i64) (count i64)) -> !u8-vec
+  (cond
+    ((fx<= count 0) out)
+    ((fx>= j tlen) (repeat-into out pos tok tlen 0 (fx- count 1)))
+    (t (repeat-into (u8-vec-set out pos (u8-vec-ref tok j)) (fx+ pos 1) tok tlen (fx+ j 1) count))))
+
+;; 5,000-item BYHOUR stress: constant stack on compact Wasm32.
+(def test-stress-5000 () -> i64
+  (let* ((hdr (str->u8 "FREQ=DAILY;BYHOUR="))
+         (tok (str->u8 "1,"))
+         (last (str->u8 "1"))
+         (hlen (u8-vec-len hdr))
+         (tlen (u8-vec-len tok))
+         (total (fx+ hlen (fx+ (fx* 4999 tlen) 1)))
+         ((b0 !u8-vec) (repeat-into (u8-vec-make total 0) 0 hdr hlen 0 1))
+         ((b1 !u8-vec) (repeat-into b0 hlen tok tlen 0 4999))
+         ((b2 !u8-vec) (clone-into last 0 b1 (fx+ hlen (fx* 4999 tlen)) 1))
+         ((m !i64-vec) (rr/rrule-validate-into b2 0 total 65536 20 5000 0 (rr/rrule-meta-new))))
+    (progn
+      (check-eq "stress-rc" (rr/rrule-meta-rc m) 0)
+      (check-eq "stress-vals" (i64-vec-ref m 13) 5000)
+      (check-eq "stress-parts" (i64-vec-ref m 12) 2)
+      (check-eq "stress-interval" (i64-vec-ref m 1) 1)
+      (check-eq "stress-cap" (both-rc b2 0 total 65536 20 4999 0) -12)
+      0)))
+
+;; Truncated BYDAY items refuse without reading past the value end,
+;; and the emitter never writes a 1-char weekday. Offsets are at the item.
+(def test-byday-truncated () -> i64
+  (progn
+    (check-eq "byday-M" (rc "FREQ=MONTHLY;BYDAY=M" 0) -9)
+    (check-eq "byday-M-off" (slot "FREQ=MONTHLY;BYDAY=M" 0 15) 19)
+    (check-eq "byday-M-sz" (rr/rrule-canonical-size (str->u8 "FREQ=MONTHLY;BYDAY=M") 0 20 1000 20 100 0) -9)
+    (check-eq "byday-plus" (rc "FREQ=MONTHLY;BYDAY=+" 0) -9)
+    (check-eq "byday-plus-off" (slot "FREQ=MONTHLY;BYDAY=+" 0 15) 19)
+    (check-eq "byday-neg1M" (rc "FREQ=MONTHLY;BYDAY=-1M" 0) -9)
+    (check-eq "byday-neg1M-off" (slot "FREQ=MONTHLY;BYDAY=-1M" 0 15) 19)
+    (check-eq "byday-1M" (rc "FREQ=MONTHLY;BYDAY=1M" 0) -9)
+    (check-eq "byday-1M-off" (slot "FREQ=MONTHLY;BYDAY=1M" 0 15) 19)
+    (check-eq "byday-trail" (rc "FREQ=MONTHLY;BYDAY=MO," 0) -9)
+    (check-eq "byday-trail-off" (slot "FREQ=MONTHLY;BYDAY=MO," 0 15) 22)
+    (check-eq "byday-M-list" (rc "FREQ=MONTHLY;BYDAY=M,MO" 0) -9)
+    (check-eq "byday-M-list-off" (slot "FREQ=MONTHLY;BYDAY=M,MO" 0 15) 19)
+    (check-eq "byday-window" (rcbv (str->u8 "FREQ=MONTHLY;BYDAY=MO") 0 20 0) -9)
+    (check-eq "byday-window-sz" (rr/rrule-canonical-size (str->u8 "FREQ=MONTHLY;BYDAY=MO") 0 20 1000 20 100 0) -9)
+    (check-true "byday-emit-refuse" (all-byte? (rr/rrule-emit-canonical-into (fill-loop (u8-vec-make 32 170) 0 32 170) 0 (str->u8 "FREQ=MONTHLY;BYDAY=M") 0 20 1000 20 100 0) 0 32 170))
+    (check-true "byday-emit-valid" (fx= (rr/rrule-canonical-size (str->u8 "FREQ=MONTHLY;BYDAY=MO") 0 21 1000 20 100 0) 21))
+    0))
+
+;; RFC 5545 3.3.10 numeric BYDAY refuses with HOURLY, DAILY and WEEKLY;
+;; bare BYDAY stays valid there and numeric BYDAY stays valid with MONTHLY/YEARLY.
+(def test-byday-ordinal-rfc () -> i64
+  (progn
+    (check-eq "ord-hourly" (rc "FREQ=HOURLY;BYDAY=1MO" 0) -9)
+    (check-eq "ord-hourly-off" (slot "FREQ=HOURLY;BYDAY=1MO" 0 15) 18)
+    (check-eq "ord-daily" (rc "FREQ=DAILY;BYDAY=1MO" 0) -9)
+    (check-eq "ord-daily-off" (slot "FREQ=DAILY;BYDAY=1MO" 0 15) 17)
+    (check-eq "ord-weekly" (rc "FREQ=WEEKLY;BYDAY=1MO" 0) -9)
+    (check-eq "ord-weekly-off" (slot "FREQ=WEEKLY;BYDAY=1MO" 0 15) 18)
+    (check-eq "ord-weekly-list" (rc "FREQ=WEEKLY;BYDAY=MO,1SU" 0) -9)
+    (check-eq "ord-weekly-list-off" (slot "FREQ=WEEKLY;BYDAY=MO,1SU" 0 15) 21)
+    (check-eq "ord-before-freq" (rc "BYDAY=1MO;FREQ=DAILY" 0) -9)
+    (check-eq "ord-before-freq-off" (slot "BYDAY=1MO;FREQ=DAILY" 0 15) 6)
+    (check-eq "ord-monthly" (rc "FREQ=MONTHLY;BYDAY=1MO" 0) 0)
+    (check-eq "ord-yearly" (rc "FREQ=YEARLY;BYDAY=-1MO" 0) 0)
+    (check-eq "bare-weekly" (rc "FREQ=WEEKLY;BYDAY=MO" 0) 0)
+    (check-eq "bare-daily" (rc "FREQ=DAILY;BYDAY=MO" 0) 0)
+    0))
+
+;; Every RFC 5545 3.3.10 rule pins its exact code and absolute offset.
+(def test-offsets () -> i64
+  (progn
+    (check-eq "off-freq" (slot "FREQ=daily" 0 15) 5)
+    (check-eq "off-int" (slot "FREQ=DAILY;INTERVAL=0" 0 15) 20)
+    (check-eq "off-count" (slot "FREQ=DAILY;COUNT=0" 0 15) 17)
+    (check-eq "off-until" (slot "FREQ=DAILY;UNTIL=20231301" 0 15) 17)
+    (check-eq "off-wkst" (slot "FREQ=DAILY;WKST=XX" 0 15) 16)
+    (check-eq "off-byday-bad" (slot "FREQ=MONTHLY;BYDAY=XX" 0 15) 19)
+    (check-eq "off-bysec" (slot "FREQ=MINUTELY;BYSECOND=61" 0 15) 23)
+    (check-eq "off-bymin" (slot "FREQ=HOURLY;BYMINUTE=60" 0 15) 21)
+    (check-eq "off-byhour" (slot "FREQ=DAILY;BYHOUR=24" 0 15) 18)
+    (check-eq "off-bymday" (slot "FREQ=MONTHLY;BYMONTHDAY=0" 0 15) 24)
+    (check-eq "off-byyday" (slot "FREQ=YEARLY;BYYEARDAY=0" 0 15) 22)
+    (check-eq "off-bywk" (slot "FREQ=YEARLY;BYWEEKNO=0" 0 15) 21)
+    (check-eq "off-bymonth" (slot "FREQ=YEARLY;BYMONTH=0" 0 15) 20)
+    (check-eq "off-byset" (slot "FREQ=DAILY;BYSETPOS=0" 0 15) 20)
+    (check-eq "off-dup" (slot "FREQ=DAILY;FREQ=WEEKLY" 0 15) 11)
+    (check-eq "off-unknown" (slot "FREQ=DAILY;FOO=1" 0 15) 11)
+    (check-eq "off-both" (slot "FREQ=DAILY;COUNT=5;UNTIL=20230101" 0 15) 19)
+    (check-eq "off-missing-freq" (slot "COUNT=5" 0 15) 7)
+    (check-eq "off-maxlen" (slot "FREQ=DAILY;COUNT=5" 0 15) 18)
+    0))
+
+;; Exact min and max boundaries, off-by-one lengths, and meta slot bounds.
+(def test-boundaries () -> i64
+  (progn
+    (check-eq "bsec-min" (rc "FREQ=MINUTELY;BYSECOND=0" 0) 0)
+    (check-eq "bsec-max" (rc "FREQ=MINUTELY;BYSECOND=60" 0) 0)
+    (check-eq "bsec-over" (rc "FREQ=MINUTELY;BYSECOND=61" 0) -10)
+    (check-eq "bmin-max" (rc "FREQ=HOURLY;BYMINUTE=59" 0) 0)
+    (check-eq "bmin-over" (rc "FREQ=HOURLY;BYMINUTE=60" 0) -10)
+    (check-eq "bhour-min" (rc "FREQ=DAILY;BYHOUR=0" 0) 0)
+    (check-eq "bhour-max" (rc "FREQ=DAILY;BYHOUR=23" 0) 0)
+    (check-eq "bymday-min" (rc "FREQ=MONTHLY;BYMONTHDAY=1" 0) 0)
+    (check-eq "bymday-negmin" (rc "FREQ=MONTHLY;BYMONTHDAY=-1" 0) 0)
+    (check-eq "bymday-max" (rc "FREQ=MONTHLY;BYMONTHDAY=31" 0) 0)
+    (check-eq "bymday-negmax" (rc "FREQ=MONTHLY;BYMONTHDAY=-31" 0) 0)
+    (check-eq "byyday-min" (rc "FREQ=YEARLY;BYYEARDAY=1" 0) 0)
+    (check-eq "byyday-max" (rc "FREQ=YEARLY;BYYEARDAY=366" 0) 0)
+    (check-eq "bywk-min" (rc "FREQ=YEARLY;BYWEEKNO=1" 0) 0)
+    (check-eq "bywk-max" (rc "FREQ=YEARLY;BYWEEKNO=53" 0) 0)
+    (check-eq "bymonth-min" (rc "FREQ=YEARLY;BYMONTH=1" 0) 0)
+    (check-eq "bymonth-max" (rc "FREQ=YEARLY;BYMONTH=12" 0) 0)
+    (check-eq "byset-min" (rc "FREQ=YEARLY;BYMONTH=1;BYSETPOS=1" 0) 0)
+    (check-eq "byset-max" (rc "FREQ=YEARLY;BYMONTH=1;BYSETPOS=366" 0) 0)
+    (check-eq "byset-negmax" (rc "FREQ=YEARLY;BYMONTH=1;BYSETPOS=-366" 0) 0)
+    (check-eq "byday-ord-min" (rc "FREQ=MONTHLY;BYDAY=-53SU" 0) 0)
+    (check-eq "byday-ord-max" (rc "FREQ=MONTHLY;BYDAY=53SU" 0) 0)
+    (check-eq "byday-ord-over" (rc "FREQ=MONTHLY;BYDAY=54SU" 0) -9)
+    (check-eq "byday-ord-neg-over" (rc "FREQ=MONTHLY;BYDAY=-54SU" 0) -9)
+    (check-eq "int-min" (rc "FREQ=DAILY;INTERVAL=1" 0) 0)
+    (check-eq "int-max" (rc "FREQ=DAILY;INTERVAL=100000" 0) 0)
+    (check-eq "int-over" (rc "FREQ=DAILY;INTERVAL=100001" 0) -7)
+    (check-eq "cnt-max" (rc "FREQ=DAILY;COUNT=1000000" 0) 0)
+    (check-eq "cnt-over" (rc "FREQ=DAILY;COUNT=1000001" 0) -7)
+    (check-eq "meta-slot-15" (slot "FREQ=DAILY" 0 15) 10)
+    (check-eq "meta-slot-0" (slot "FREQ=DAILY" 0 0) 3)
+    (check-eq "maxparts-ok" (rcb "FREQ=DAILY;COUNT=5" 0 1000 2 100) 0)
+    (check-eq "maxparts-over" (rcb "FREQ=DAILY;COUNT=5;INTERVAL=2" 0 1000 2 100) -12)
+    (check-eq "maxvals-ok" (rcb "FREQ=DAILY;BYHOUR=1,2" 0 1000 20 2) 0)
+    (check-eq "maxvals-over" (rcb "FREQ=DAILY;BYHOUR=1,2,3" 0 1000 20 2) -12)
+    0))
+
+;; Negative indices fail closed on every getter.
+(def test-value-neg () -> i64
+  (progn
+    (check-eq "val-neg1" (rr/rrule-value-get (rr/rrule-value-new) -1) -1)
+    (check-eq "val-neg2" (rr/rrule-value-get (rr/rrule-value-new) -2) -1)
+    (check-eq "val-neg100" (rr/rrule-value-get (rr/rrule-value-new) -100) -1)
+    (check-eq "part-neg1" (rr/rrule-part-get (rr/rrule-part-new) -1) -1)
+    (check-eq "part-neg2" (rr/rrule-part-get (rr/rrule-part-new) -2) -1)
+    (check-eq "part-neg100" (rr/rrule-part-get (rr/rrule-part-new) -100) -1)
+    (check-eq "meta-neg1" (rr/rrule-meta-get (rr/rrule-meta-new) -1) -1)
+    (check-eq "meta-neg2" (rr/rrule-meta-get (rr/rrule-meta-new) -2) -1)
+    (check-eq "meta-neg100" (rr/rrule-meta-get (rr/rrule-meta-new) -100) -1)
+    (check-eq "val-wide-slot" (rr/rrule-value-get (rr/rrule-value-new) 1000000) -1)
+    (check-eq "part-wide-slot" (rr/rrule-part-get (rr/rrule-part-new) 1000000) -1)
+    (check-eq "meta-wide-slot" (rr/rrule-meta-get (rr/rrule-meta-new) 1000000) -1)
+    (check-eq "val-slot6" (rr/rrule-value-get (rr/rrule-value-new) 6) -1)
+    (check-eq "part-slot7" (rr/rrule-part-get (rr/rrule-part-new) 7) -1)
+    (check-eq "meta-slot16" (rr/rrule-meta-get (rr/rrule-meta-new) 16) -1)
+    (check-eq "val-slot5" (rr/rrule-value-get (rr/rrule-value-new) 5) -1)
+    (check-eq "part-slot6" (rr/rrule-part-get (rr/rrule-part-new) 6) -1)
+    (check-eq "meta-slot15" (rr/rrule-meta-get (rr/rrule-meta-new) 15) -1)
+    (check-eq "val-forged-pow" (rr/rrule-value-get (i64-vec-set (rr/rrule-value-new) 0 1152921504606846976) 0) -1)
+    (check-eq "part-forged-max" (rr/rrule-part-get (i64-vec-set (rr/rrule-part-new) 0 9223372036854775807) 0) -1)
+    (check-eq "meta-forged-min" (rr/rrule-meta-get (i64-vec-set (rr/rrule-meta-new) 0 -9223372036854775808) 0) -1)
+    0))
+
+;; Steady-state spin exercising every public zero-alloc entry point the
+;; loop can reuse buffers for: validate-into, validate, valid?,
+;; canonical-size, emit-check and emit-canonical-into, the part and value
+;; iterators, and every getter on good, negative and forged-wide slots.
+;; Each round that passes every exact check adds a checksum built from
+;; the values those calls actually returned, and the loop returns the
+;; accumulator itself, so the result proves how many rounds ran: a
+;; round contributes 311 (94 from the metadata, 23 from the part, 22
+;; from the value, 1 each from validate and valid?, 21 each from the
+;; canonical size and the emit check, 120 from the first and last
+;; emitted bytes, and 1 from each of the eight fail-closed getters).
+;; A skipped loop or an early return therefore cannot print the figure
+;; the runner pins for the requested round count.
+(def- spin-loop ((n i64) (buf &u8-vec) (nbuf i64) (out !u8-vec) (pout !i64-vec) (vout !i64-vec) (meta !i64-vec) (pMax &i64-vec) (pMin &i64-vec) (pPow &i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((m1 !i64-vec) (rr/rrule-validate-into buf 0 nbuf 1000 20 100 0 meta))
+           ((o2 !i64-vec) (rr/rrule-next-part-into buf 0 nbuf 0 pout))
+           ((o3 !i64-vec) (rr/rrule-next-value-into buf 18 21 6 vout))
+           (rc (rr/rrule-validate buf 0 nbuf 1000 20 100 0))
+           (ok (rr/rrule-valid? buf 0 nbuf 1000 20 100 0))
+           (sz (rr/rrule-canonical-size buf 0 nbuf 1000 20 100 0))
+           (chk (rr/rrule-emit-check (u8-vec-len out) 0 buf 0 nbuf 1000 20 100 0))
+           ((o4 !u8-vec) (rr/rrule-emit-canonical-into out 0 buf 0 nbuf 1000 20 100 0))
+           (mrc (rr/rrule-meta-rc m1))
+           (mfreq (rr/rrule-meta-get m1 0))
+           (mseen (rr/rrule-meta-get m1 10))
+           (mparts (rr/rrule-meta-get m1 12))
+           (mvals (rr/rrule-meta-get m1 13))
+           (mend (rr/rrule-meta-get m1 15))
+           (pid (rr/rrule-part-get o2 0))
+           (pvalend (rr/rrule-part-get o2 4))
+           (pnext (rr/rrule-part-get o2 5))
+           (prc (rr/rrule-part-get o2 6))
+           (vval (rr/rrule-value-get o3 0))
+           (vnext (rr/rrule-value-get o3 4))
+           (vrc (rr/rrule-value-get o3 5))
+           (fmax (rr/rrule-meta-rc pMax))
+           (fmin (rr/rrule-meta-rc pMin))
+           (fpow (rr/rrule-meta-rc pPow))
+           (fpart (rr/rrule-part-get pMax 0))
+           (fval (rr/rrule-value-get pMin 0))
+           (nval (rr/rrule-value-get o3 -1))
+           (npart (rr/rrule-part-get o2 -1))
+           (nmeta (rr/rrule-meta-get m1 -1))
+           (wmeta (fx+ (fx- 1 mrc) (fx+ mfreq (fx+ mseen (fx+ mparts (fx+ mvals mend))))))
+           (wpart (fx+ (fx- 1 prc) (fx+ (fx+ pid 1) (fx+ pvalend pnext))))
+           (wval (fx+ (fx- 1 vrc) (fx+ vval vnext)))
+           (wclosed (fx+ (fx- 0 fmax) (fx+ (fx- 0 fmin) (fx+ (fx- 0 fpow)
+                     (fx+ (fx- 0 fpart) (fx+ (fx- 0 fval) (fx+ (fx- 0 nval)
+                     (fx+ (fx- 0 npart) (fx- 0 nmeta)))))))))
+           (work (fx+ wmeta (fx+ wpart (fx+ wval (fx+ (fx- 1 rc)
+                 (fx+ (if ok 1 0) (fx+ sz (fx+ chk (fx+ (u8-vec-ref o4 0)
+                 (fx+ (u8-vec-ref o4 20) wclosed)))))))))))
+      (if (and (fx= mrc 0) (fx= mfreq 3) (fx= mseen 65) (fx= mparts 2) (fx= mvals 2) (fx= mend 21)
+               (fx= pid 0) (fx= pvalend 10) (fx= pnext 11) (fx= prc 0)
+               (fx= vval 1) (fx= vnext 20) (fx= vrc 0)
+               (fx= rc 0) ok (fx= sz 21) (fx= chk 21)
+               (fx= (u8-vec-ref o4 0) 70) (fx= (u8-vec-ref o4 20) 50)
+               (fx= fmax -1) (fx= fmin -1) (fx= fpow -1) (fx= fpart -1) (fx= fval -1)
+               (fx= nval -1) (fx= npart -1) (fx= nmeta -1)
+               (fx= work 311))
+        (spin-loop (fx- n 1) buf nbuf o4 o2 o3 m1 pMax pMin pPow (fx+ acc work))
+        -1))))
+
+;; Polluted 16-slot meta with raw lane v in slot 14.
+(def- polluted-meta ((v int)) -> !i64-vec
+  (let* (((m0 !i64-vec) (rr/rrule-meta-new))
+         ((m1 !i64-vec) (i64-vec-set m0 14 v)))
+    m1))
+
+;; Shared probe setup, identical for every round count, so the difference
+;; between two runs under --gc-stats is exactly the rounds themselves.
+;; The accumulator starts at 1000000, which keeps every pinned result at
+;; seven digits and leaves the printed result the same size in each run.
+(def- spin-probe ((n i64)) -> i64
+  (let* ((pMax (polluted-meta 9223372036854775807))
+         (pMin (polluted-meta -9223372036854775808))
+         (pPow (polluted-meta 1152921504606846976))
+         (buf (str->u8 "FREQ=DAILY;BYHOUR=1,2"))
+         ((out !u8-vec) (u8-vec-make 64 0))
+         ((pout !i64-vec) (rr/rrule-part-new))
+         ((vout !i64-vec) (rr/rrule-value-new))
+         ((meta !i64-vec) (rr/rrule-meta-new)))
+    (spin-loop n buf (u8-vec-len buf) out pout vout meta pMax pMin pPow 1000000)))
+
+;; Zero-alloc baseline: the shared setup and no steady-state rounds.
+(def gc-probe-0 () -> i64 (spin-probe 0))
+
+;; Zero-alloc probe: 2000 rounds, so 1000000 plus 2000 times 311.
+(def gc-probe-2000 () -> i64 (spin-probe 2000))
+
+;; Zero-alloc probe: 10 rounds, so 1000000 plus 10 times 311.
+(def gc-probe () -> i64 (spin-probe 10))
+
+;; Planted positive control: every round allocates a fresh vector and
+;; reads it back into the returned sum, so the measurement has to see it.
+(def- planted-loop ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let ((m (i64-vec-make 6 n)))
+      (planted-loop (fx- n 1) (fx+ acc (i64-vec-ref m 0))))))
+
+;; Planted control for the runner: 2000 allocating rounds, so 1000000
+;; plus the sum of 1 through 2000.
+(def gc-probe-planted () -> i64 (planted-loop 2000 1000000))
+
+;; Every negative stored value keeps its sign through rrule-value-get
+;; and through the streaming value iterator. Forged wide lanes still fail
+;; closed through the shifted u64 guard.
+(def test-negative-values () -> i64
+  (progn
+    ;; direct getter: manually stored negatives return exactly
+    (check-eq "neg-get--2" (rr/rrule-value-get (i64-vec-set (rr/rrule-value-new) 0 -2) 0) -2)
+    (check-eq "neg-get--53" (rr/rrule-value-get (i64-vec-set (rr/rrule-value-new) 0 -53) 0) -53)
+    (check-eq "neg-get--5" (rr/rrule-value-get (i64-vec-set (rr/rrule-value-new) 0 -5) 0) -5)
+    (check-eq "neg-get--366" (rr/rrule-value-get (i64-vec-set (rr/rrule-value-new) 0 -366) 0) -366)
+    (check-eq "neg-get--3" (rr/rrule-value-get (i64-vec-set (rr/rrule-value-new) 0 -3) 0) -3)
+    (check-eq "neg-get-366" (rr/rrule-value-get (i64-vec-set (rr/rrule-value-new) 0 366) 0) 366)
+    (check-eq "neg-get-0" (rr/rrule-value-get (i64-vec-set (rr/rrule-value-new) 0 0) 0) 0)
+    (check-eq "neg-get-forge-pow" (rr/rrule-value-get (i64-vec-set (rr/rrule-value-new) 0 1152921504606846976) 0) -1)
+    (check-eq "neg-get-forge-max" (rr/rrule-value-get (i64-vec-set (rr/rrule-value-new) 0 9223372036854775807) 0) -1)
+    (check-eq "neg-get-forge-min" (rr/rrule-value-get (i64-vec-set (rr/rrule-value-new) 0 -9223372036854775808) 0) -1)
+    ;; iterator path for the same six repros (isolated value strings)
+    (let* ((buf (str->u8 "-2MO"))
+          ((o !i64-vec) (rr/rrule-next-value-into buf 0 4 7 (rr/rrule-value-new))))
+      (check-eq "neg-it--2" (rr/rrule-value-get o 0) -2))
+    (let* ((buf (str->u8 "-53SU"))
+          ((o !i64-vec) (rr/rrule-next-value-into buf 0 5 7 (rr/rrule-value-new))))
+      (check-eq "neg-it--53" (rr/rrule-value-get o 0) -53))
+    (let* ((buf (str->u8 "-5"))
+          ((o !i64-vec) (rr/rrule-next-value-into buf 0 2 8 (rr/rrule-value-new))))
+      (check-eq "neg-it--5" (rr/rrule-value-get o 0) -5))
+    (let* ((buf (str->u8 "-366"))
+          ((o !i64-vec) (rr/rrule-next-value-into buf 0 4 9 (rr/rrule-value-new))))
+      (check-eq "neg-it--366" (rr/rrule-value-get o 0) -366))
+    (let* ((buf (str->u8 "-3"))
+          ((o !i64-vec) (rr/rrule-next-value-into buf 0 2 10 (rr/rrule-value-new))))
+      (check-eq "neg-it--3" (rr/rrule-value-get o 0) -3))
+    (let* ((buf (str->u8 "-3"))
+          ((o !i64-vec) (rr/rrule-next-value-into buf 0 2 12 (rr/rrule-value-new))))
+      (check-eq "neg-it-setpos--3" (rr/rrule-value-get o 0) -3))
+    0))
+
+;; Every RFC 5545 3.3.10 MUST NOT combination is rejected and every
+;; listed valid control stays valid.
+(def test-rfc-must-not () -> i64
+  (progn
+    ;; numeric BYDAY ordinal only MONTHLY or YEARLY
+    (check-eq "ord-secondly" (rc "FREQ=SECONDLY;BYDAY=1MO" 0) -9)
+    (check-eq "ord-secondly-plus" (rc "FREQ=SECONDLY;BYDAY=+1MO" 0) -9)
+    (check-eq "ord-minutely" (rc "FREQ=MINUTELY;BYDAY=-1MO" 0) -9)
+    (check-eq "ord-minutely-plus" (rc "FREQ=MINUTELY;BYDAY=+1MO" 0) -9)
+    (check-eq "ord-hourly2" (rc "FREQ=HOURLY;BYDAY=-1MO" 0) -9)
+    (check-eq "ord-daily2" (rc "FREQ=DAILY;BYDAY=1MO" 0) -9)
+    (check-eq "ord-weekly2" (rc "FREQ=WEEKLY;BYDAY=-1MO" 0) -9)
+    (check-eq "ord-monthly-ok" (rc "FREQ=MONTHLY;BYDAY=-2MO" 0) 0)
+    (check-eq "ord-yearly-ok" (rc "FREQ=YEARLY;BYDAY=1MO" 0) 0)
+    ;; numeric BYDAY MUST NOT with BYWEEKNO in YEARLY
+    (check-eq "byday-wkno" (rc "FREQ=YEARLY;BYWEEKNO=1;BYDAY=1MO" 0) -9)
+    (check-eq "byday-wkno-rev" (rc "FREQ=YEARLY;BYDAY=-1MO;BYWEEKNO=1" 0) -9)
+    (check-eq "byday-wkno-bare-ok" (rc "FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO" 0) 0)
+    ;; BYWEEKNO only YEARLY
+    (check-eq "bywk-daily" (rc "FREQ=DAILY;BYWEEKNO=1" 0) -10)
+    (check-eq "bywk-monthly" (rc "FREQ=MONTHLY;BYWEEKNO=1" 0) -10)
+    (check-eq "bywk-weekly" (rc "FREQ=WEEKLY;BYWEEKNO=1" 0) -10)
+    (check-eq "bywk-hourly" (rc "FREQ=HOURLY;BYWEEKNO=1" 0) -10)
+    (check-eq "bywk-minutely" (rc "FREQ=MINUTELY;BYWEEKNO=1" 0) -10)
+    (check-eq "bywk-secondly" (rc "FREQ=SECONDLY;BYWEEKNO=1" 0) -10)
+    (check-eq "bywk-yearly-ok" (rc "FREQ=YEARLY;BYWEEKNO=1" 0) 0)
+    ;; BYMONTHDAY MUST NOT with WEEKLY
+    (check-eq "bymday-weekly" (rc "FREQ=WEEKLY;BYMONTHDAY=1" 0) -10)
+    (check-eq "bymday-weekly-rev" (rc "BYMONTHDAY=1;FREQ=WEEKLY" 0) -10)
+    (check-eq "bymday-daily-ok" (rc "FREQ=DAILY;BYMONTHDAY=1" 0) 0)
+    ;; BYYEARDAY MUST NOT with DAILY, WEEKLY, MONTHLY
+    (check-eq "byyday-daily" (rc "FREQ=DAILY;BYYEARDAY=1" 0) -10)
+    (check-eq "byyday-weekly" (rc "FREQ=WEEKLY;BYYEARDAY=1" 0) -10)
+    (check-eq "byyday-monthly" (rc "FREQ=MONTHLY;BYYEARDAY=1" 0) -10)
+    (check-eq "byyday-yearly-ok" (rc "FREQ=YEARLY;BYYEARDAY=1" 0) 0)
+    ;; BYSETPOS only with another BYxxx
+    (check-eq "byset-alone1" (rc "FREQ=DAILY;BYSETPOS=1" 0) -10)
+    (check-eq "byset-alone2" (rc "FREQ=DAILY;BYSETPOS=-366" 0) -10)
+    (check-eq "byset-alone3" (rc "FREQ=YEARLY;BYSETPOS=1" 0) -10)
+    (check-eq "byset-with-ok" (rc "FREQ=YEARLY;BYMONTH=1;BYSETPOS=-1" 0) 0)
+    ;; unsigned-only parts forbid plus
+    (check-eq "byhour-plus2" (rc "FREQ=DAILY;BYHOUR=+5" 0) -10)
+    (check-eq "bymin-plus2" (rc "FREQ=HOURLY;BYMINUTE=+5" 0) -10)
+    (check-eq "bymonth-plus2" (rc "FREQ=YEARLY;BYMONTH=+5" 0) -10)
+    (check-eq "bysec-plus2" (rc "FREQ=MINUTELY;BYSECOND=+5" 0) -10)
+    ;; valid controls from the spec
+    (check-eq "valid-monthly-neg2" (rc "FREQ=MONTHLY;BYDAY=-2MO" 0) 0)
+    (check-eq "valid-byset" (rc "FREQ=YEARLY;BYMONTH=1;BYSETPOS=-1" 0) 0)
+    (check-eq "valid-wkno-bare" (rc "FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO" 0) 0)
+    0))
+
+;; Signed lower bounds, max-len exact in both validators, meta slot 2,
+;; and every error message string pinned exactly.
+(def test-exact-bounds-and-messages () -> i64
+  (progn
+    (check-eq "bymday--31-ok" (rc "FREQ=MONTHLY;BYMONTHDAY=-31" 0) 0)
+    (check-eq "bymday--32" (rc "FREQ=MONTHLY;BYMONTHDAY=-32" 0) -10)
+    (check-eq "byyday--366-ok" (rc "FREQ=YEARLY;BYYEARDAY=-366" 0) 0)
+    (check-eq "byyday--367" (rc "FREQ=YEARLY;BYYEARDAY=-367" 0) -10)
+    (check-eq "bywk--53-ok" (rc "FREQ=YEARLY;BYWEEKNO=-53" 0) 0)
+    (check-eq "bywk--54" (rc "FREQ=YEARLY;BYWEEKNO=-54" 0) -10)
+    (check-eq "byset--366-ok" (rc "FREQ=YEARLY;BYMONTH=1;BYSETPOS=-366" 0) 0)
+    (check-eq "byset--367" (rc "FREQ=YEARLY;BYMONTH=1;BYSETPOS=-367" 0) -10)
+    ;; max-len exact: len == max-len ok, len == max-len+1 rejected, both validators
+    (check-eq "maxlen-exact-rc" (rcb "FREQ=DAILY" 0 10 20 100) 0)
+    (check-eq "maxlen-over-rc" (rcb "FREQ=DAILY" 0 9 20 100) -2)
+    (check-eq "maxlen-exact-into" (rr/rrule-meta-rc (rr/rrule-validate-into (str->u8 "FREQ=DAILY") 0 10 10 20 100 0 (rr/rrule-meta-new))) 0)
+    (check-eq "maxlen-over-into" (rr/rrule-meta-rc (rr/rrule-validate-into (str->u8 "FREQ=DAILY") 0 10 9 20 100 0 (rr/rrule-meta-new))) -2)
+    ;; meta slot 2 exact value (count)
+    (check-eq "meta-slot2-count5" (slot "FREQ=DAILY;COUNT=5" 0 2) 5)
+    (check-eq "meta-slot2-absent" (slot "FREQ=DAILY" 0 2) -1)
+    (check-eq "meta-slot2-get" (rr/rrule-meta-get (rr/rrule-validate-into (str->u8 "FREQ=DAILY;COUNT=42") 0 19 1000 20 100 0 (rr/rrule-meta-new)) 2) 42)
+    ;; every error message pinned exactly
+    (check-str "err-0" (rr/rrule-err-msg 0) "ok")
+    (check-str "err--1" (rr/rrule-err-msg -1) "bad bounds, budgets, flags, write offset or meta buffer")
+    (check-str "err--2" (rr/rrule-err-msg -2) "longer than max-len")
+    (check-str "err--3" (rr/rrule-err-msg -3) "empty rule or part, missing equals, value or FREQ, or stray semicolon")
+    (check-str "err--4" (rr/rrule-err-msg -4) "duplicate rule part")
+    (check-str "err--5" (rr/rrule-err-msg -5) "unknown rule-part name or refused RRULE: prefix")
+    (check-str "err--6" (rr/rrule-err-msg -6) "bad FREQ value")
+    (check-str "err--7" (rr/rrule-err-msg -7) "bad INTERVAL or COUNT value")
+    (check-str "err--8" (rr/rrule-err-msg -8) "bad UNTIL value")
+    (check-str "err--9" (rr/rrule-err-msg -9) "bad WKST or BYDAY, or forbidden numeric BYDAY combination")
+    (check-str "err--10" (rr/rrule-err-msg -10) "bad BY list value or forbidden BY combination")
+    (check-str "err--11" (rr/rrule-err-msg -11) "COUNT and UNTIL are mutually exclusive")
+    (check-str "err--12" (rr/rrule-err-msg -12) "part or value budget exceeded")
+    (check-str "err--13" (rr/rrule-err-msg -13) "canonical text does not fit")
+    (check-str "err-unk" (rr/rrule-err-msg 99) "unknown rrule_checked error")
+    0))
+
+;; The value iterator rejects out-of-range BYMONTHDAY items, the part
+;; iterator rejects a trailing semicolon, ordinal windows never run
+;; past the end, and part-get covers the full part range.
+(def test-iterator-refusals () -> i64
+  (let* ((bad0 (str->u8 "0"))
+         ((o0 !i64-vec) (rr/rrule-next-value-into bad0 0 1 8 (rr/rrule-value-new)))
+         (bad1 (str->u8 "-32"))
+         ((o1 !i64-vec) (rr/rrule-next-value-into bad1 0 3 8 (rr/rrule-value-new)))
+         (bad2 (str->u8 "+32"))
+         ((o2 !i64-vec) (rr/rrule-next-value-into bad2 0 3 8 (rr/rrule-value-new)))
+         (bad3 (str->u8 "-99"))
+         ((o3 !i64-vec) (rr/rrule-next-value-into bad3 0 3 8 (rr/rrule-value-new)))
+         (bad4 (str->u8 "99"))
+         ((o4 !i64-vec) (rr/rrule-next-value-into bad4 0 2 8 (rr/rrule-value-new))))
+    (progn
+      (check-eq "val-bymday-0" (rr/rrule-value-get o0 5) -10)
+      (check-eq "val-bymday--32" (rr/rrule-value-get o1 5) -10)
+      (check-eq "val-bymday-+32" (rr/rrule-value-get o2 5) -10)
+      (check-eq "val-bymday--99" (rr/rrule-value-get o3 5) -10)
+      (check-eq "val-bymday-99" (rr/rrule-value-get o4 5) -10)
+      (let* ((v (str->u8 "FREQ=DAILY;"))
+             ((o !i64-vec) (rr/rrule-next-part-into (str->u8 "FREQ=DAILY;") 0 11 0 (rr/rrule-part-new))))
+        (check-eq "part-trail-semi" (rr/rrule-part-get o 6) -3))
+      ;; ordinal end window: 1MO at 20 and 21 fail, -1MO at 21 fails
+      (check-eq "win-1mo-20" (rcbv (str->u8 "FREQ=MONTHLY;BYDAY=1MO") 0 20 0) -9)
+      (check-eq "win-1mo-21" (rcbv (str->u8 "FREQ=MONTHLY;BYDAY=1MO") 0 21 0) -9)
+      (check-eq "win--1mo-21" (rcbv (str->u8 "FREQ=MONTHLY;BYDAY=-1MO") 0 21 0) -9)
+      (let* ((v (str->u8 "FREQ=MONTHLY;BYDAY=1MO"))
+             ((o !i64-vec) (rr/rrule-next-value-into v 19 20 7 (rr/rrule-value-new))))
+        (check-eq "val-window-20" (rr/rrule-value-get o 5) -9))
+      (let* ((v (str->u8 "FREQ=MONTHLY;BYDAY=1MO"))
+             ((o !i64-vec) (rr/rrule-next-value-into v 19 21 7 (rr/rrule-value-new))))
+        (check-eq "val-window-21" (rr/rrule-value-get o 5) -9))
+      (let* ((v (str->u8 "FREQ=MONTHLY;BYDAY=-1MO"))
+             ((o !i64-vec) (rr/rrule-next-value-into v 19 21 7 (rr/rrule-value-new))))
+        (check-eq "val-window--1mo21" (rr/rrule-value-get o 5) -9))
+      ;; part-get full range 0..13
+      (check-eq "part-get-0" (rr/rrule-part-get (i64-vec-set (rr/rrule-part-new) 0 0) 0) 0)
+      (check-eq "part-get-4" (rr/rrule-part-get (i64-vec-set (rr/rrule-part-new) 0 4) 0) 4)
+      (check-eq "part-get-6" (rr/rrule-part-get (i64-vec-set (rr/rrule-part-new) 0 6) 0) 6)
+      (check-eq "part-get-7" (rr/rrule-part-get (i64-vec-set (rr/rrule-part-new) 0 7) 0) 7)
+      (check-eq "part-get-11" (rr/rrule-part-get (i64-vec-set (rr/rrule-part-new) 0 11) 0) 11)
+      (check-eq "part-get-10" (rr/rrule-part-get (i64-vec-set (rr/rrule-part-new) 0 10) 0) 10)
+      (check-eq "part-get-12" (rr/rrule-part-get (i64-vec-set (rr/rrule-part-new) 0 12) 0) 12)
+      (check-eq "part-get-13" (rr/rrule-part-get (i64-vec-set (rr/rrule-part-new) 0 13) 0) 13)
+      (check-eq "part-get-14bad" (rr/rrule-part-get (i64-vec-set (rr/rrule-part-new) 0 14) 0) -1)
+      0)))
+
+;; The value iterator rejects a trailing comma in both list shapes.
+(def test-trailing-comma () -> i64
+  (let* ((v (str->u8 "1,"))
+         ((o !i64-vec) (rr/rrule-next-value-into v 0 2 6 (rr/rrule-value-new)))
+         (w (str->u8 "MO,"))
+         ((p !i64-vec) (rr/rrule-next-value-into w 0 3 7 (rr/rrule-value-new))))
+    (progn
+      (check-eq "trail-bhour" (rr/rrule-value-get o 5) -10)
+      (check-eq "trail-byday" (rr/rrule-value-get p 5) -9)
+      0)))
+
+;; An absent INTERVAL reads as 1 in slot 1 for every frequency and every
+;; company it keeps, because RFC 5545 Section 3.3.10 makes 1 the
+;; default. Slot 10 still says the part was absent, and an explicit
+;; INTERVAL keeps its own value and its bit.
+(def test-interval-default () -> i64
+  (progn
+    (check-eq "dflt-secondly" (slot "FREQ=SECONDLY" 0 1) 1)
+    (check-eq "dflt-minutely" (slot "FREQ=MINUTELY" 0 1) 1)
+    (check-eq "dflt-hourly" (slot "FREQ=HOURLY" 0 1) 1)
+    (check-eq "dflt-daily" (slot "FREQ=DAILY" 0 1) 1)
+    (check-eq "dflt-weekly" (slot "FREQ=WEEKLY" 0 1) 1)
+    (check-eq "dflt-monthly" (slot "FREQ=MONTHLY" 0 1) 1)
+    (check-eq "dflt-yearly" (slot "FREQ=YEARLY" 0 1) 1)
+    (check-eq "dflt-count" (slot "FREQ=DAILY;COUNT=5" 0 1) 1)
+    (check-eq "dflt-until" (slot "FREQ=DAILY;UNTIL=20230101" 0 1) 1)
+    (check-eq "dflt-by" (slot "FREQ=MONTHLY;BYDAY=-1MO;BYSETPOS=1" 0 1) 1)
+    (check-eq "dflt-wkst" (slot "WKST=SU;FREQ=WEEKLY" 0 1) 1)
+    (check-eq "dflt-prefix" (slot "RRULE:FREQ=DAILY;COUNT=5" 1 1) 1)
+    (check-eq "dflt-framed" (slotp "COUNT=5;FREQ=DAILY" 5 0 1) 1)
+    (check-eq "dflt-get" (rr/rrule-meta-get (rr/rrule-validate-into (str->u8 "FREQ=DAILY") 0 10 1000 20 100 0 (i64-vec-make 16 77)) 1) 1)
+    ;; the seen mask separates an absent part from an explicit 1
+    (check-eq "dflt-seen" (slot "FREQ=DAILY" 0 10) 1)
+    (check-eq "dflt-seen-count" (slot "FREQ=DAILY;COUNT=5" 0 10) 5)
+    (check-eq "dflt-seen-explicit-1" (slot "FREQ=DAILY;INTERVAL=1" 0 10) 9)
+    (check-eq "dflt-explicit-1" (slot "FREQ=DAILY;INTERVAL=1" 0 1) 1)
+    (check-eq "dflt-explicit-2" (slot "FREQ=DAILY;INTERVAL=2" 0 1) 2)
+    (check-eq "dflt-explicit-before" (slot "INTERVAL=7;FREQ=DAILY" 0 1) 7)
+    ;; the default never rescues a bad or repeated part, in either validator
+    (check-eq "dflt-zero" (rc "FREQ=DAILY;INTERVAL=0" 0) -7)
+    (check-eq "dflt-negative" (rc "FREQ=DAILY;INTERVAL=-1" 0) -7)
+    (check-eq "dflt-alpha" (rc "FREQ=DAILY;INTERVAL=ABC" 0) -7)
+    (check-eq "dflt-plus" (rc "FREQ=DAILY;INTERVAL=+1" 0) -7)
+    (check-eq "dflt-lead" (rc "FREQ=DAILY;INTERVAL=01" 0) -7)
+    (check-eq "dflt-over" (rc "FREQ=DAILY;INTERVAL=100001" 0) -7)
+    (check-eq "dflt-long" (rc "FREQ=DAILY;INTERVAL=1000000" 0) -7)
+    (check-eq "dflt-dup" (rc "FREQ=DAILY;INTERVAL=1;INTERVAL=1" 0) -4)
+    (check-eq "dflt-dup-before" (rc "INTERVAL=2;INTERVAL=3;FREQ=DAILY" 0) -4)
+    ;; canonical text keeps an absent INTERVAL absent
+    (check-eq "dflt-canon-sz" (rr/rrule-canonical-size (str->u8 "FREQ=DAILY") 0 10 1000 20 100 0) 10)
+    (check-eq "dflt-canon-rt" (rc "FREQ=DAILY;INTERVAL=1" 0) 0)
+    0))
+
+;; Metadata read back from a rule whose parts arrive out of order. Every
+;; slot is pinned, so the extractor cannot swap two fields or leave one
+;; at its polluted starting value.
+(def test-meta-out-of-order () -> i64
+  (let ((s "WKST=MO;BYHOUR=1,2;UNTIL=20240229T235960Z;INTERVAL=7;FREQ=YEARLY"))
+    (progn
+      (check-eq "ooo-rc" (rc s 0) 0)
+      (check-eq "ooo-freq" (slot s 0 0) 6)
+      (check-eq "ooo-interval" (slot s 0 1) 7)
+      (check-eq "ooo-count" (slot s 0 2) -1)
+      (check-eq "ooo-until-start" (slot s 0 3) 25)
+      (check-eq "ooo-until-end" (slot s 0 4) 41)
+      (check-eq "ooo-year" (slot s 0 5) 2024)
+      (check-eq "ooo-month" (slot s 0 6) 2)
+      (check-eq "ooo-day" (slot s 0 7) 29)
+      (check-eq "ooo-hms" (slot s 0 8) 235960)
+      (check-eq "ooo-wkst" (slot s 0 9) 1)
+      (check-eq "ooo-seen" (slot s 0 10) 8267)
+      (check-eq "ooo-flags" (slot s 0 11) 0)
+      (check-eq "ooo-parts" (slot s 0 12) 5)
+      (check-eq "ooo-vals" (slot s 0 13) 2)
+      (check-eq "ooo-code" (slot s 0 14) 0)
+      (check-eq "ooo-end" (slot s 0 15) 64)
+      ;; the same shape with COUNT instead, and no UNTIL, WKST or INTERVAL
+      (check-eq "ooo2-freq" (slot "COUNT=42;FREQ=MONTHLY;BYDAY=-1MO" 0 0) 5)
+      (check-eq "ooo2-interval" (slot "COUNT=42;FREQ=MONTHLY;BYDAY=-1MO" 0 1) 1)
+      (check-eq "ooo2-count" (slot "COUNT=42;FREQ=MONTHLY;BYDAY=-1MO" 0 2) 42)
+      (check-eq "ooo2-until" (slot "COUNT=42;FREQ=MONTHLY;BYDAY=-1MO" 0 3) -1)
+      (check-eq "ooo2-hms" (slot "COUNT=42;FREQ=MONTHLY;BYDAY=-1MO" 0 8) -1)
+      (check-eq "ooo2-wkst" (slot "COUNT=42;FREQ=MONTHLY;BYDAY=-1MO" 0 9) -1)
+      (check-eq "ooo2-seen" (slot "COUNT=42;FREQ=MONTHLY;BYDAY=-1MO" 0 10) 133)
+      (check-eq "ooo2-parts" (slot "COUNT=42;FREQ=MONTHLY;BYDAY=-1MO" 0 12) 3)
+      (check-eq "ooo2-vals" (slot "COUNT=42;FREQ=MONTHLY;BYDAY=-1MO" 0 13) 1)
+      (check-eq "ooo2-end" (slot "COUNT=42;FREQ=MONTHLY;BYDAY=-1MO" 0 15) 32)
+      ;; a prefix moves the UNTIL span, and the flags slot records it
+      (check-eq "ooo3-until-start" (slot "RRULE:UNTIL=20230101;FREQ=DAILY" 1 3) 12)
+      (check-eq "ooo3-flags" (slot "RRULE:UNTIL=20230101;FREQ=DAILY" 1 11) 1)
+      0)))
+
+;; BYSETPOS accepts every BY partner on either side of it, not only
+;; BYMONTH. Parts that are not BY parts never count as company.
+(def test-bysetpos-partners () -> i64
+  (progn
+    (check-eq "set-byday" (rc "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1" 0) 0)
+    (check-eq "set-byday-rev" (rc "FREQ=MONTHLY;BYSETPOS=1;BYDAY=MO" 0) 0)
+    (check-eq "set-byday-ord" (rc "FREQ=MONTHLY;BYDAY=1MO;BYSETPOS=-1" 0) 0)
+    (check-eq "set-bymday" (rc "FREQ=MONTHLY;BYMONTHDAY=1;BYSETPOS=-1" 0) 0)
+    (check-eq "set-bymday-rev" (rc "FREQ=MONTHLY;BYSETPOS=-1;BYMONTHDAY=1" 0) 0)
+    (check-eq "set-byyday" (rc "FREQ=YEARLY;BYYEARDAY=1;BYSETPOS=366" 0) 0)
+    (check-eq "set-byyday-rev" (rc "FREQ=YEARLY;BYSETPOS=366;BYYEARDAY=1" 0) 0)
+    (check-eq "set-bywkno" (rc "FREQ=YEARLY;BYWEEKNO=1;BYSETPOS=1" 0) 0)
+    (check-eq "set-bywkno-rev" (rc "FREQ=YEARLY;BYSETPOS=1;BYWEEKNO=1" 0) 0)
+    (check-eq "set-byhour" (rc "FREQ=DAILY;BYHOUR=1;BYSETPOS=1" 0) 0)
+    (check-eq "set-byhour-rev" (rc "FREQ=DAILY;BYSETPOS=1;BYHOUR=1" 0) 0)
+    (check-eq "set-bymin" (rc "FREQ=HOURLY;BYMINUTE=1;BYSETPOS=-366" 0) 0)
+    (check-eq "set-bymin-rev" (rc "FREQ=HOURLY;BYSETPOS=-366;BYMINUTE=1" 0) 0)
+    (check-eq "set-bysec" (rc "FREQ=MINUTELY;BYSECOND=0;BYSETPOS=1" 0) 0)
+    (check-eq "set-bysec-rev" (rc "FREQ=MINUTELY;BYSETPOS=1;BYSECOND=0" 0) 0)
+    (check-eq "set-bymonth" (rc "FREQ=YEARLY;BYMONTH=1;BYSETPOS=1" 0) 0)
+    (check-eq "set-bymonth-rev" (rc "FREQ=YEARLY;BYSETPOS=1;BYMONTH=1" 0) 0)
+    (check-eq "set-partner-interval" (slot "FREQ=DAILY;BYHOUR=1;BYSETPOS=1" 0 1) 1)
+    ;; no other part can stand in for a BY partner
+    (check-eq "set-alone-wkst" (rc "FREQ=DAILY;WKST=MO;BYSETPOS=1" 0) -10)
+    (check-eq "set-alone-count" (rc "FREQ=DAILY;COUNT=5;BYSETPOS=1" 0) -10)
+    (check-eq "set-alone-interval" (rc "FREQ=DAILY;INTERVAL=2;BYSETPOS=1" 0) -10)
+    (check-eq "set-alone-until" (rc "FREQ=DAILY;UNTIL=20230101;BYSETPOS=1" 0) -10)
+    (check-eq "set-alone-all" (rc "FREQ=DAILY;COUNT=5;INTERVAL=2;WKST=MO;BYSETPOS=1" 0) -10)
+    (check-eq "set-alone-off" (slot "FREQ=DAILY;BYSETPOS=1" 0 15) 11)
+    (check-eq "set-alone-rev" (rc "BYSETPOS=1;FREQ=DAILY" 0) -10)
+    (check-eq "set-alone-rev-off" (slot "BYSETPOS=1;FREQ=DAILY" 0 15) 0)
+    0))
+
+;; Budgets, mutual exclusion and the forbidden combinations, each with
+;; the offset rrule-validate-into reports. rc and rcb already require
+;; both validators to agree on the code.
+(def test-budgets-and-combos () -> i64
+  (progn
+    (check-eq "bud-parts-off" (slotb "FREQ=DAILY;COUNT=5;INTERVAL=2" 0 1000 2 100 15) 19)
+    (check-eq "bud-parts-0" (rcb "FREQ=DAILY" 0 1000 0 100) -12)
+    (check-eq "bud-parts-0-off" (slotb "FREQ=DAILY" 0 1000 0 100 15) 0)
+    (check-eq "bud-parts-exact" (rcb "FREQ=DAILY;COUNT=5;INTERVAL=2" 0 1000 3 100) 0)
+    (check-eq "bud-vals-off" (slotb "FREQ=DAILY;BYHOUR=1,2,3" 0 1000 20 2 15) 11)
+    (check-eq "bud-vals-0" (rcb "FREQ=DAILY;BYHOUR=1" 0 1000 20 0) -12)
+    (check-eq "bud-vals-none-ok" (rcb "FREQ=DAILY;COUNT=5" 0 1000 20 0) 0)
+    (check-eq "bud-vals-byday" (rcb "FREQ=MONTHLY;BYDAY=MO,TU,WE" 0 1000 20 2) -12)
+    (check-eq "bud-vals-byday-off" (slotb "FREQ=MONTHLY;BYDAY=MO,TU,WE" 0 1000 20 2 15) 13)
+    ;; values accumulate across parts, so a part that fits alone can overflow
+    (check-eq "bud-vals-sum" (rcb "FREQ=DAILY;BYHOUR=1,2;BYMINUTE=1" 0 1000 20 2) -12)
+    (check-eq "bud-vals-sum-off" (slotb "FREQ=DAILY;BYHOUR=1,2;BYMINUTE=1" 0 1000 20 2 15) 22)
+    (check-eq "bud-vals-sum-ok" (rcb "FREQ=DAILY;BYHOUR=1,2;BYMINUTE=1" 0 1000 20 3) 0)
+    (check-eq "bud-vals-setpos" (rcb "FREQ=DAILY;BYHOUR=1,2;BYSETPOS=1,2" 0 1000 20 3) -12)
+    (check-eq "bud-len-off" (slotb "FREQ=DAILY;COUNT=5" 0 5 20 100 15) 5)
+    (check-eq "bud-neg-len" (rcb "FREQ=DAILY" 0 -1 20 100) -1)
+    (check-eq "bud-neg-parts" (rcb "FREQ=DAILY" 0 1000 -1 100) -1)
+    (check-eq "bud-neg-vals" (rcb "FREQ=DAILY" 0 1000 20 -1) -1)
+    (check-eq "bud-end-past" (both-rc (str->u8 "FREQ=DAILY") 0 11 1000 20 100 0) -1)
+    (check-eq "bud-start-past" (both-rc (str->u8 "FREQ=DAILY") 11 11 1000 20 100 0) -1)
+    (check-eq "bud-flags-3" (rc "FREQ=DAILY" 3) -1)
+    ;; COUNT against UNTIL in both orders, reported at the second part
+    (check-eq "combo-cu-off" (slot "FREQ=DAILY;COUNT=5;UNTIL=20230101" 0 15) 19)
+    (check-eq "combo-uc" (rc "FREQ=DAILY;UNTIL=20230101;COUNT=5" 0) -11)
+    (check-eq "combo-uc-off" (slot "FREQ=DAILY;UNTIL=20230101;COUNT=5" 0 15) 26)
+    (check-eq "combo-uc-before" (rc "UNTIL=20230101;COUNT=5;FREQ=DAILY" 0) -11)
+    ;; a trailing semicolon points at the end, wherever the rule stops
+    (check-eq "combo-trail-off" (slot "FREQ=DAILY;" 0 15) 11)
+    (check-eq "combo-trail2" (rc "FREQ=DAILY;COUNT=5;" 0) -3)
+    (check-eq "combo-trail2-off" (slot "FREQ=DAILY;COUNT=5;" 0 15) 19)
+    (check-eq "combo-trail-by" (rc "FREQ=DAILY;BYHOUR=1;" 0) -3)
+    ;; forbidden combinations carry the part that completes them
+    (check-eq "combo-weekly-mday-off" (slot "FREQ=WEEKLY;BYMONTHDAY=1" 0 15) 12)
+    (check-eq "combo-weekly-mday-rev-off" (slot "BYMONTHDAY=1;FREQ=WEEKLY" 0 15) 13)
+    (check-eq "combo-yday-daily-off" (slot "FREQ=DAILY;BYYEARDAY=1" 0 15) 11)
+    (check-eq "combo-wkno-daily-off" (slot "FREQ=DAILY;BYWEEKNO=1" 0 15) 11)
+    (check-eq "combo-ord-wkno-off" (slot "FREQ=YEARLY;BYWEEKNO=1;BYDAY=1MO" 0 15) 29)
+    (check-eq "combo-ord-wkno-rev-off" (slot "FREQ=YEARLY;BYDAY=-1MO;BYWEEKNO=1" 0 15) 18)
+    ;; frequencies the RFC does not restrict stay valid
+    (check-eq "combo-yday-hourly-ok" (rc "FREQ=HOURLY;BYYEARDAY=1" 0) 0)
+    (check-eq "combo-yday-secondly-ok" (rc "FREQ=SECONDLY;BYYEARDAY=-1" 0) 0)
+    (check-eq "combo-mday-yearly-ok" (rc "FREQ=YEARLY;BYMONTHDAY=1" 0) 0)
+    (check-eq "combo-mday-hourly-ok" (rc "FREQ=HOURLY;BYMONTHDAY=1" 0) 0)
+    0))
+
+;; A repeated part refuses for all fourteen names, and the case and
+;; whitespace rules hold for the prefix as well as the parts.
+(def test-duplicates-and-case () -> i64
+  (progn
+    (check-eq "dup-freq" (rc "FREQ=DAILY;FREQ=DAILY" 0) -4)
+    (check-eq "dup-until" (rc "FREQ=DAILY;UNTIL=20230101;UNTIL=20230102" 0) -4)
+    (check-eq "dup-count" (rc "FREQ=DAILY;COUNT=1;COUNT=2" 0) -4)
+    (check-eq "dup-interval" (rc "FREQ=DAILY;INTERVAL=1;INTERVAL=2" 0) -4)
+    (check-eq "dup-bysec" (rc "FREQ=MINUTELY;BYSECOND=1;BYSECOND=2" 0) -4)
+    (check-eq "dup-bymin" (rc "FREQ=HOURLY;BYMINUTE=1;BYMINUTE=2" 0) -4)
+    (check-eq "dup-byhour" (rc "FREQ=DAILY;BYHOUR=1;BYHOUR=2" 0) -4)
+    (check-eq "dup-byday" (rc "FREQ=MONTHLY;BYDAY=MO;BYDAY=TU" 0) -4)
+    (check-eq "dup-bymday" (rc "FREQ=MONTHLY;BYMONTHDAY=1;BYMONTHDAY=2" 0) -4)
+    (check-eq "dup-byyday" (rc "FREQ=YEARLY;BYYEARDAY=1;BYYEARDAY=2" 0) -4)
+    (check-eq "dup-bywkno" (rc "FREQ=YEARLY;BYWEEKNO=1;BYWEEKNO=2" 0) -4)
+    (check-eq "dup-bymonth" (rc "FREQ=YEARLY;BYMONTH=1;BYMONTH=2" 0) -4)
+    (check-eq "dup-byset" (rc "FREQ=YEARLY;BYMONTH=1;BYSETPOS=1;BYSETPOS=2" 0) -4)
+    (check-eq "dup-wkst" (rc "FREQ=DAILY;WKST=MO;WKST=SU" 0) -4)
+    (check-eq "dup-interval-off" (slot "FREQ=DAILY;INTERVAL=1;INTERVAL=2" 0 15) 22)
+    ;; upper case only, prefix and UNTIL separators included
+    (check-eq "case-prefix-lower" (rc "rrule:FREQ=DAILY" 1) -5)
+    (check-eq "case-prefix-mixed" (rc "Rrule:FREQ=DAILY" 1) -5)
+    (check-eq "case-key-lower" (rc "freq=DAILY" 0) -5)
+    (check-eq "case-key-mixed" (rc "Freq=DAILY" 0) -5)
+    (check-eq "case-byday-lower" (rc "FREQ=MONTHLY;BYDAY=Mo" 0) -9)
+    (check-eq "case-wkst-lower" (rc "FREQ=DAILY;WKST=mo" 0) -9)
+    (check-eq "case-until-t" (rc "FREQ=DAILY;UNTIL=20230101t000000" 0) -8)
+    (check-eq "case-until-z" (rc "FREQ=DAILY;UNTIL=20230101T000000z" 0) -8)
+    (check-eq "case-double-prefix" (rc "RRULE:RRULE:FREQ=DAILY" 1) -5)
+    (check-eq "case-prefix-alone-noflag" (rc "RRULE:" 0) -5)
+    (check-eq "case-prefix-junk-noflag" (rc "RRULE:FOO" 0) -5)
+    (check-eq "case-prefix-junk-flag" (rc "RRULE:FOO" 1) -3)
+    (check-eq "case-space-end" (rc "FREQ=DAILY " 0) -6)
+    (check-eq "case-space-start" (rc " FREQ=DAILY" 0) -5)
+    (check-eq "case-space-eq" (rc "FREQ =DAILY" 0) -5)
+    (check-eq "case-space-part" (rc "FREQ=DAILY; COUNT=5" 0) -5)
+    (check-eq "case-tab" (rcbv (with-byte "FREQ=DAILY" 9 9) 0 10 0) -6)
+    ;; UNTIL keeps its fixed-width leading zeros while integers lose them
+    (check-eq "case-until-zeros" (rc "FREQ=YEARLY;UNTIL=00010101T010101Z" 0) 0)
+    (check-eq "case-until-zeros-y" (slot "FREQ=YEARLY;UNTIL=00010101T010101Z" 0 5) 1)
+    (check-eq "case-int-zeros" (rc "FREQ=DAILY;COUNT=01" 0) -7)
+    0))
+
+;; Both sides of every BY range through both validators.
+(def test-by-range-edges () -> i64
+  (progn
+    (check-eq "edge-sec-lo" (rc "FREQ=MINUTELY;BYSECOND=0" 0) 0)
+    (check-eq "edge-sec-hi" (rc "FREQ=MINUTELY;BYSECOND=60" 0) 0)
+    (check-eq "edge-sec-under" (rc "FREQ=MINUTELY;BYSECOND=-1" 0) -10)
+    (check-eq "edge-sec-over" (rc "FREQ=MINUTELY;BYSECOND=61" 0) -10)
+    (check-eq "edge-min-lo" (rc "FREQ=HOURLY;BYMINUTE=0" 0) 0)
+    (check-eq "edge-min-hi" (rc "FREQ=HOURLY;BYMINUTE=59" 0) 0)
+    (check-eq "edge-min-under" (rc "FREQ=HOURLY;BYMINUTE=-1" 0) -10)
+    (check-eq "edge-min-over" (rc "FREQ=HOURLY;BYMINUTE=60" 0) -10)
+    (check-eq "edge-hour-lo" (rc "FREQ=DAILY;BYHOUR=0" 0) 0)
+    (check-eq "edge-hour-hi" (rc "FREQ=DAILY;BYHOUR=23" 0) 0)
+    (check-eq "edge-hour-under" (rc "FREQ=DAILY;BYHOUR=-1" 0) -10)
+    (check-eq "edge-hour-over" (rc "FREQ=DAILY;BYHOUR=24" 0) -10)
+    (check-eq "edge-mday-neg" (rc "FREQ=MONTHLY;BYMONTHDAY=-31" 0) 0)
+    (check-eq "edge-mday-neg-over" (rc "FREQ=MONTHLY;BYMONTHDAY=-32" 0) -10)
+    (check-eq "edge-mday-hi" (rc "FREQ=MONTHLY;BYMONTHDAY=31" 0) 0)
+    (check-eq "edge-mday-over" (rc "FREQ=MONTHLY;BYMONTHDAY=32" 0) -10)
+    (check-eq "edge-yday-neg" (rc "FREQ=YEARLY;BYYEARDAY=-366" 0) 0)
+    (check-eq "edge-yday-neg-over" (rc "FREQ=YEARLY;BYYEARDAY=-367" 0) -10)
+    (check-eq "edge-yday-hi" (rc "FREQ=YEARLY;BYYEARDAY=366" 0) 0)
+    (check-eq "edge-yday-over" (rc "FREQ=YEARLY;BYYEARDAY=367" 0) -10)
+    (check-eq "edge-wk-neg" (rc "FREQ=YEARLY;BYWEEKNO=-53" 0) 0)
+    (check-eq "edge-wk-neg-over" (rc "FREQ=YEARLY;BYWEEKNO=-54" 0) -10)
+    (check-eq "edge-wk-hi" (rc "FREQ=YEARLY;BYWEEKNO=53" 0) 0)
+    (check-eq "edge-wk-over" (rc "FREQ=YEARLY;BYWEEKNO=54" 0) -10)
+    (check-eq "edge-month-lo" (rc "FREQ=YEARLY;BYMONTH=1" 0) 0)
+    (check-eq "edge-month-hi" (rc "FREQ=YEARLY;BYMONTH=12" 0) 0)
+    (check-eq "edge-month-under" (rc "FREQ=YEARLY;BYMONTH=0" 0) -10)
+    (check-eq "edge-month-neg" (rc "FREQ=YEARLY;BYMONTH=-1" 0) -10)
+    (check-eq "edge-month-over" (rc "FREQ=YEARLY;BYMONTH=13" 0) -10)
+    (check-eq "edge-set-neg" (rc "FREQ=DAILY;BYHOUR=1;BYSETPOS=-366" 0) 0)
+    (check-eq "edge-set-neg-over" (rc "FREQ=DAILY;BYHOUR=1;BYSETPOS=-367" 0) -10)
+    (check-eq "edge-set-hi" (rc "FREQ=DAILY;BYHOUR=1;BYSETPOS=366" 0) 0)
+    (check-eq "edge-set-over" (rc "FREQ=DAILY;BYHOUR=1;BYSETPOS=367" 0) -10)
+    (check-eq "edge-day-neg" (rc "FREQ=MONTHLY;BYDAY=-53SU" 0) 0)
+    (check-eq "edge-day-neg-over" (rc "FREQ=MONTHLY;BYDAY=-54SU" 0) -9)
+    (check-eq "edge-day-hi" (rc "FREQ=MONTHLY;BYDAY=53SA" 0) 0)
+    (check-eq "edge-day-over" (rc "FREQ=MONTHLY;BYDAY=54SA" 0) -9)
+    0))
+
+;; The value iterator at the unsigned boundaries, with the value it
+;; returns as well as the code.
+(def test-value-edges-unsigned () -> i64
+  (progn
+    (check-eq "vi-sec-lo-rc" (val "0" 4 5) 0)
+    (check-eq "vi-sec-lo" (val "0" 4 0) 0)
+    (check-eq "vi-sec-hi-rc" (val "60" 4 5) 0)
+    (check-eq "vi-sec-hi" (val "60" 4 0) 60)
+    (check-eq "vi-sec-under" (val "-1" 4 5) -10)
+    (check-eq "vi-sec-over" (val "61" 4 5) -10)
+    (check-eq "vi-sec-plus" (val "+1" 4 5) -10)
+    (check-eq "vi-min-lo-rc" (val "0" 5 5) 0)
+    (check-eq "vi-min-lo" (val "0" 5 0) 0)
+    (check-eq "vi-min-hi" (val "59" 5 0) 59)
+    (check-eq "vi-min-hi-rc" (val "59" 5 5) 0)
+    (check-eq "vi-min-under" (val "-1" 5 5) -10)
+    (check-eq "vi-min-over" (val "60" 5 5) -10)
+    (check-eq "vi-min-plus" (val "+1" 5 5) -10)
+    (check-eq "vi-hour-lo-rc" (val "0" 6 5) 0)
+    (check-eq "vi-hour-lo" (val "0" 6 0) 0)
+    (check-eq "vi-hour-hi" (val "23" 6 0) 23)
+    (check-eq "vi-hour-hi-rc" (val "23" 6 5) 0)
+    (check-eq "vi-hour-under" (val "-1" 6 5) -10)
+    (check-eq "vi-hour-over" (val "24" 6 5) -10)
+    (check-eq "vi-hour-lead" (val "01" 6 5) -10)
+    (check-eq "vi-hour-plus" (val "+1" 6 5) -10)
+    (check-eq "vi-month-lo" (val "1" 11 0) 1)
+    (check-eq "vi-month-lo-rc" (val "1" 11 5) 0)
+    (check-eq "vi-month-hi" (val "12" 11 0) 12)
+    (check-eq "vi-month-hi-rc" (val "12" 11 5) 0)
+    (check-eq "vi-month-under" (val "0" 11 5) -10)
+    (check-eq "vi-month-neg" (val "-1" 11 5) -10)
+    (check-eq "vi-month-over" (val "13" 11 5) -10)
+    (check-eq "vi-month-plus" (val "+1" 11 5) -10)
+    ;; spans and the next cursor stay exact at a boundary inside a list
+    (check-eq "vi-list-val" (val "60,0" 4 0) 60)
+    (check-eq "vi-list-start" (val "60,0" 4 2) 0)
+    (check-eq "vi-list-end" (val "60,0" 4 3) 2)
+    (check-eq "vi-list-next" (val "60,0" 4 4) 3)
+    (check-eq "vi-list-wday" (val "60,0" 4 1) -1)
+    ;; a part with no value list, and a clean end before the id matters
+    (check-eq "vi-freq-pid" (val "1" 0 5) -10)
+    (check-eq "vi-wkst-pid" (val "1" 13 5) -10)
+    (check-eq "vi-interval-pid" (val "1" 3 5) -10)
+    (check-eq "vi-eof" (val "" 0 5) 1)
+    (check-eq "vi-eof-by" (val "" 6 5) 1)
+    0))
+
+;; The value iterator at the signed and BYDAY boundaries.
+(def test-value-edges-signed () -> i64
+  (progn
+    (check-eq "vs-mday-neg" (val "-31" 8 0) -31)
+    (check-eq "vs-mday-neg-rc" (val "-31" 8 5) 0)
+    (check-eq "vs-mday-neg1" (val "-1" 8 0) -1)
+    (check-eq "vs-mday-lo" (val "1" 8 0) 1)
+    (check-eq "vs-mday-hi" (val "31" 8 0) 31)
+    (check-eq "vs-mday-under" (val "-32" 8 5) -10)
+    (check-eq "vs-mday-zero" (val "0" 8 5) -10)
+    (check-eq "vs-mday-over" (val "32" 8 5) -10)
+    (check-eq "vs-mday-plus-hi" (val "+31" 8 0) 31)
+    (check-eq "vs-yday-neg" (val "-366" 9 0) -366)
+    (check-eq "vs-yday-neg-rc" (val "-366" 9 5) 0)
+    (check-eq "vs-yday-lo" (val "1" 9 0) 1)
+    (check-eq "vs-yday-hi" (val "366" 9 0) 366)
+    (check-eq "vs-yday-under" (val "-367" 9 5) -10)
+    (check-eq "vs-yday-zero" (val "0" 9 5) -10)
+    (check-eq "vs-yday-over" (val "367" 9 5) -10)
+    (check-eq "vs-wk-neg" (val "-53" 10 0) -53)
+    (check-eq "vs-wk-lo" (val "1" 10 0) 1)
+    (check-eq "vs-wk-hi" (val "53" 10 0) 53)
+    (check-eq "vs-wk-under" (val "-54" 10 5) -10)
+    (check-eq "vs-wk-zero" (val "0" 10 5) -10)
+    (check-eq "vs-wk-over" (val "54" 10 5) -10)
+    (check-eq "vs-set-neg" (val "-366" 12 0) -366)
+    (check-eq "vs-set-lo" (val "1" 12 0) 1)
+    (check-eq "vs-set-hi" (val "366" 12 0) 366)
+    (check-eq "vs-set-under" (val "-367" 12 5) -10)
+    (check-eq "vs-set-zero" (val "0" 12 5) -10)
+    (check-eq "vs-set-over" (val "367" 12 5) -10)
+    (check-eq "vs-day-neg" (val "-53SU" 7 0) -53)
+    (check-eq "vs-day-neg-wday" (val "-53SU" 7 1) 0)
+    (check-eq "vs-day-neg-rc" (val "-53SU" 7 5) 0)
+    (check-eq "vs-day-hi" (val "53SA" 7 0) 53)
+    (check-eq "vs-day-hi-wday" (val "53SA" 7 1) 6)
+    (check-eq "vs-day-plus" (val "+53MO" 7 0) 53)
+    (check-eq "vs-day-bare" (val "MO" 7 0) 0)
+    (check-eq "vs-day-bare-wday" (val "MO" 7 1) 1)
+    (check-eq "vs-day-under" (val "-54SU" 7 5) -9)
+    (check-eq "vs-day-zero" (val "0SU" 7 5) -9)
+    (check-eq "vs-day-over" (val "54SU" 7 5) -9)
+    (check-eq "vs-day-lead" (val "01MO" 7 5) -9)
+    (check-eq "vs-day-neglead" (val "-01MO" 7 5) -9)
+    (check-eq "vs-day-lower" (val "mo" 7 5) -9)
+    0))
+
+;; Run every RRULE suite.
+(def main () -> str
+  (progn (test-freq) (test-until-valid) (test-until-invalid)
+         (test-interval-count-valid) (test-interval-count-invalid)
+         (test-by-time-valid) (test-by-time-invalid)
+         (test-by-calendar-valid) (test-by-calendar-invalid)
+         (test-structure) (test-windows) (test-meta)
+         (test-forged) (test-iterators) (test-emitter)
+         (test-stress-5000) (test-byday-truncated)
+         (test-byday-ordinal-rfc) (test-offsets) (test-boundaries)
+         (test-value-neg) (test-negative-values) (test-rfc-must-not)
+         (test-exact-bounds-and-messages) (test-iterator-refusals) (test-trailing-comma)
+         (test-interval-default) (test-meta-out-of-order)
+         (test-bysetpos-partners) (test-budgets-and-combos)
+         (test-duplicates-and-case) (test-by-range-edges)
+         (test-value-edges-unsigned) (test-value-edges-signed)
+         (check-eq "gc-probe-0" (gc-probe-0) 1000000)
+         (check-eq "gc-probe-2000" (gc-probe-2000) 1622000)
+         (check-eq "gc-probe" (gc-probe) 1003110)
+         (check-eq "gc-probe-planted" (gc-probe-planted) 3001000))
+  "RRULE_CHECKED_OK ALL_TESTS_PASSED")
