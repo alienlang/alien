@@ -6,10 +6,15 @@
 ;;;   --update   rewrite the block
 ;;;   --mutants  plant each fault of native_plan_mutants.sexp in a private copy of the shipped source.
 ;;;              app_bind/bind_gate.aln decides whether Lean refutes the claims, and tests/audio_rt/native_plan_ref_test.aln
-;;;              must fail on the compiled fault. A control changes the text and not the behavior: nothing fails, and Lean
-;;;              cannot refute the claims. Every public theorem needs a fault that kills it.
-;;;   --self-test attack the duplex plan home gate with the bypasses a textual version of it accepted. Every other
-;;;              mode also runs the same cases, so the gate can't go quiet about one of them.
+;;;              must fail on the compiled fault, in the group its claims belong to. A control changes the text and not
+;;;              the behavior: nothing fails, and Lean cannot refute the claims. Every public theorem needs a fault that
+;;;              kills it.
+;;;   --native-mutants
+;;;              plant the same faults and run only the native half above, for hosts without Lean. It says so in every
+;;;              line it prints, and it never stands in for --mutants.
+;;;   --self-test attack the duplex plan home gate with the bypasses a textual version of it accepted, and pin the parser
+;;;              that judges native runs. Every other mode also runs the same cases, so the gate can't go quiet about
+;;;              one of them.
 ;;; Threat model: this gate protects against accidental drift and single-file migration mismatches, ensuring
 ;;; the duplex plan call lives in exactly one active home with matching shipped forms. It doesn't defend
 ;;; against adversarial edits to transitive callees such as admit-typed, gate-enter, run-hook,
@@ -1376,23 +1381,25 @@ int adsp_aa_duplex_ctx_init(void) { return 0; }
           (cat "self-test case \"" (HomeCase-name c) "\": expected " (if (equal want "") "the gate to accept it" (cat "a complaint holding \"" want "\""))
             ", and got " (if (null errs) "acceptance" (string-join errs " | ")))
           acc)))))
-;; Run the attacks on the home gate and report them.
+;; Run the attacks on the home gate and the cases that pin the native-run parser, and report them.
 (def- run-self-test () -> i64 !io
-  (let* ((cases (home-cases)) (errs (home-case-errors cases nil)))
+  (let* ((cases (home-cases)) (errs (append (home-case-errors cases nil) (native-case-errors))))
     (if (fx> (bg/print-errors "native-plan" errs 0) 0) 1
-      (progn (print (cat "[PASS] native-plan self-test: " (str (len cases)) " plan-home cases, and the gate refuses every bypass among them")) 0))))
+      (progn (print (cat "[PASS] native-plan self-test: " (str (len cases)) " plan-home cases and " (str (native-case-count))
+                         " native-run cases, and the gate refuses every bypass among them")) 0))))
 
 ;; Complaints about calls that are gone or changed.
 (def- call-errors ((xs (list (pair str str))) (acc (list str))) -> (list str) (!fs-ro !try)
   (if (null xs) (reverse acc)
     (call-errors (cdr xs) (if (fx>= (only-at (sh/read-file-or (car (car xs)) "") (cdr (car xs))) 0) acc
                             (cons (cat (car (car xs)) " no longer holds this call exactly once: " (cdr (car xs))) acc)))))
-;; Complaints about the fixed calls, the attacks on the home gate and the plan call's home. Running the attacks
-;; on every gate keeps them wired in wherever the extraction check itself runs.
+;; Complaints about the fixed calls, the attacks on the home gate, the native-run cases and the plan call's home.
+;; Running the cases on every gate keeps them wired in wherever the extraction check itself runs.
 (def- all-call-errors () -> (list str) (!fs-ro !try)
   (append (call-errors (calls) nil)
     (append (home-case-errors (home-cases) nil)
-      (plan-home-errors (sh/file-p (c-home-file)) (sh/read-file-or (c-home-file) "") (sh/read-file-or (leaf-home-file) "")))))
+      (append (native-case-errors)
+        (plan-home-errors (sh/file-p (c-home-file)) (sh/read-file-or (c-home-file) "") (sh/read-file-or (leaf-home-file) ""))))))
 ;; Compare the checked-in block with a fresh extraction, or rewrite it, and check the calls.
 (def- check-fresh ((update bool) (dir str)) -> i64 (!io !fs !exec !try)
   (let* ((r (extract "." dir)) (old (sh/read-file-or (proof-file) "")) (new (if (car r) (splice old (cdr r)) "")) (bad (bg/print-errors "native-plan" (all-call-errors) 0)))
@@ -1436,35 +1443,351 @@ int adsp_aa_duplex_ctx_init(void) { return 0; }
       (bind ((ok bool) (text str)) (vm/replace-unique (sh/read-file-or (bl/Case-file c) "") (bl/Case-needle c) (bl/Case-repl c))
         (if (and ok (sh/write-atomic source text 420)) (as-module (extract dir dir) dir) "the edit does not match the shipped source exactly once")))))
 
-;; The native test over the tree at root.
-(def- native-job ((id str) (root str)) -> any !fs-ro
+;; The native test over the tree at root, with TMPDIR pinned to the private work directory so the compiler stages
+;; its binary under a path the checker knows before the run starts.
+(def- native-job ((id str) (root str) (tmp str)) -> any !fs-ro
   (vec id (list (sh/abs-path "build/alien") "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt")
                 "--file" (sh/path-join root "tests/audio_rt/native_plan_ref_test.aln") "--run" "main" "-O2")
-       (list (cons "ALIEN_AUDIO_RT_ROOT" root)) nil 300))
+       (list (cons "ALIEN_AUDIO_RT_ROOT" root) (cons "TMPDIR" tmp)) nil 300))
 (def- native-jobs ((tmp str) (cs (list bl/Case)) (acc (list any))) -> (list any) !fs-ro
-  (if (null cs) (reverse acc) (native-jobs tmp (cdr cs) (cons (native-job (bl/Case-id (car cs)) (sh/path-join tmp (bl/Case-id (car cs)))) acc))))
-;; "pass", "fail" when the native driver named a group that disagrees, or the reason it is neither. A skip, a crash, a time limit and a
-;; fault that does not build are neither.
-;; True when the text names group g or a later one of the four.
-(def- disagrees-p ((all str) (g i64)) -> bool
-  (and (fx<= g 4) (or (s/contains all (cat "[FAIL] native_plan_driver (leaves): group " (str g) " disagrees\n")) (disagrees-p all (fx+ g 1)))))
-(def- outcome ((r any)) -> str
-  (let ((out (at r 2)) (all (cat (at r 2) (at r 3))))
-    (cond ((s/contains all "[SKIP]") "INVALID native test skipped")
-          ((and (fx= (at r 1) 0) (s/ends-with (s/trim out) "\n0")) "pass")
-          ((and (fx= (at r 1) 0) (s/ends-with (s/trim out) "\n1") (not (s/contains all "[INVALID]")) (disagrees-p all 1)) "fail")
-          (t (cat "INVALID native run rc=" (str (at r 1)) ": " (s/trunc (s/trim all) 400 "..."))))))
-(def- outcomes ((rs (list any)) (acc (map str str))) -> (map str str) (if (null rs) acc (outcomes (cdr rs) (put acc (at (car rs) 0) (outcome (car rs))))))
+  (if (null cs) (reverse acc) (native-jobs tmp (cdr cs) (cons (native-job (bl/Case-id (car cs)) (sh/path-join tmp (bl/Case-id (car cs))) tmp) acc))))
+;; The native test's half of the protocol lives in tests/audio_rt/native_plan_ref_test.aln, which links two drivers in
+;; turn and returns 0 when every group passes, 1 when a group disagrees (naming that one group on stderr), and 2 when
+;; there is no answer (a build failure, or a driver that crashed or said something else). On Linux --run main prints
+;; that return value and exits 0 either way, so the process status alone can't tell a fault from a pass, and a nonzero
+;; status means the run itself broke: a crash, the time limit, or a compiler that never produced the test. Linux
+;; stdout holds exactly the compiler's one build line and the return value, with the skip line in between when the
+;; host has no linker. macOS doesn't go through that runtime at all. The CLI links a temporary Mach-O executable and
+;; runs it, and the object's _main hands main's integer straight to libc without printing it, so the return value
+;; arrives as the process status and a clean run says nothing on either stream. A skip still prints its one line on
+;; stdout and returns 0. The parser below
+;; knows which host it is on and accepts that host's shapes and no others. It
+;; once searched both streams for a driver line the test no longer prints, which turned every real failure into an
+;; INVALID run, so the cases beside it pin the shapes the test prints today.
+;; Every group the two drivers can name, in the order they run in.
+(def- native-groups () -> (list str)
+  (list "queue reference" "drift reference" "clock reference" "channel reference"
+        "FIFO initialization" "FIFO plan" "shim FIFO validation" "duplex bounds" "copy bounds" "parameter bounds" "AU buffer bounds"))
+;; The host target the native test supports here, or "" anywhere else. The test reads
+;; the same uname answer, so the two can't disagree about which shapes to expect.
+(def- native-host () -> str !exec
+  (let ((h (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond ((equal h "Linux x86_64") "x86-64-linux")
+          ((equal h "Linux aarch64") "aarch64-linux")
+          ((equal h "Darwin arm64") "aarch64-apple-darwin")
+          (t ""))))
+;; True when every byte from i on is an ASCII letter or digit.
+(def- alnum-p ((s str) (i i64)) -> bool
+  (or (fx>= i (len s))
+      (let ((c (at s i)))
+        (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)))
+             (alnum-p s (fx+ i 1))))))
+;; True when ln is the compiler's build line for host. A Linux x86-64 build of this
+;; invocation names "backend=x86-64", because no --fast, ACR or cache mode is in play
+;; and a cache hit repeats the line the fresh build printed. A Linux AArch64 binary
+;; defaults its target to the host, so it names "target=aarch64-linux" instead. The
+;; size and time vary by run, and everything else has to match exactly: the "Built "
+;; prefix, the staged path, the parenthesized size, that one description, and a time
+;; with one fractional digit. The job pins TMPDIR to the private work directory, so
+;; the compiler can only have staged its binary as TMPDIR/xa_cli_bin.XXXXXX/out_bin,
+;; where the six characters are mktemp's random suffix (a cache hit names the first
+;; six of a uuid there instead, which the same rule covers). Validating the whole
+;; path is what refuses text glued or appended around a genuine banner, because the
+;; parser takes the last " (" as the start of the fields.
+(def- built-line-p ((host str) (tmp str) (ln str)) -> bool
+  (let* ((open (s/last-index-of ln " (")) (tail (if (fx>= open 0) (sub ln (fx+ open 2) (len ln)) ""))
+         (path (if (fx> open 6) (sub ln 6 open) "")) (pfx (cat tmp "/xa_cli_bin."))
+         (b (s/index-of tail " B, ")) (close (s/index-of tail ") in "))
+         (desc (if (and (fx>= b 0) (fx> close b)) (sub tail (fx+ b 4) close) ""))
+         (want (cond ((equal host "x86-64-linux") "backend=x86-64")
+                     ((equal host "aarch64-linux") "target=aarch64-linux")
+                     (t "")))
+         (ms (if (and (fx>= close 0) (s/ends-with tail " ms")) (sub tail (fx+ close 5) (fx- (len tail) 3)) ""))
+         (dot (s/index-of ms ".")))
+    (and (not (equal want "")) (s/starts-with ln "Built ") (fx> open 6)
+         (fx= (len path) (fx+ (len pfx) 14)) (s/starts-with path pfx) (s/ends-with path "/out_bin")
+         (alnum-p (sub path (len pfx) (fx+ (len pfx) 6)) 0)
+         (fx> b 0) (s/digits-p (sub tail 0 b))
+         (equal desc want)
+         (fx> dot 0) (fx= (fx- (len ms) dot) 2) (s/digits-p (sub ms 0 dot)) (s/digits-p (sub ms (fx+ dot 1) (len ms))))))
+;; The group stderr names when it holds exactly that group's failure line, else "". Comparing the whole stream is what
+;; refuses a second failure, a warning beside the marker, and a marker for a test or group that doesn't exist.
+(def- fail-group ((err str) (gs (list str))) -> str
+  (cond ((null gs) "")
+        ((equal err (cat "[FAIL] native_plan_ref_test (leaves): " (car gs) "\n")) (car gs))
+        (t (fail-group err (cdr gs)))))
+;; Why a run is neither a pass nor a failure, with both streams quoted so a log shows the shape that was refused.
+(def- invalid-run ((r any)) -> str
+  (cat "INVALID native run rc=" (str (at r 1)) " stdout=" (s/trunc (format-sexp (at r 2)) 300 "...")
+       " stderr=" (s/trunc (format-sexp (at r 3)) 300 "...")))
+;; "pass", "fail:<group>", or the reason the run is neither. A skip, a crash, a time limit, a fault that doesn't build
+;; and any other output shape are neither, and none of them can ever count as a kill.
+(def- outcome ((host str) (tmp str) (r any)) -> str
+  (let* ((out (at r 2))
+         (err (at r 3))
+         (lines (s/split-lines out))
+         (darwin (equal host "aarch64-apple-darwin"))
+         (shape (and (s/ends-with out "\n") (not (s/contains out "\r")) (pairp lines)
+                     (built-line-p host tmp (car lines))))
+         (rest (if (pairp lines) (cdr lines) nil))
+         (ret (if (fx= (len rest) 1) (car rest) ""))
+         (group (fail-group err (native-groups))))
+    (cond
+          ;; Darwin accepts exactly three shapes by status: (0, "", "") passes,
+          ;; (1, "", one known marker) disagrees, and (0, the skip line, "") is a
+          ;; skip. A status of 2, a crash, a timeout, a build failure wearing
+          ;; status 1, any warning or extra output, and every Linux shape fall
+          ;; through to INVALID.
+          ((and darwin (fx= (at r 1) 0) (equal out "") (equal err "")) "pass")
+          ((and darwin (fx= (at r 1) 1) (equal out "") (not (equal group ""))) (cat "fail:" group))
+          ((and darwin (fx= (at r 1) 0)
+                (equal out "[SKIP] native_plan_ref_test: no host linker\n") (equal err ""))
+           "INVALID native test skipped")
+          (darwin (invalid-run r))
+          ((not (fx= (at r 1) 0)) (invalid-run r))
+          ((and shape (fx= (len rest) 2) (equal (car rest) "[SKIP] native_plan_ref_test: no host linker")
+                (equal (cadr rest) "0") (equal err "")) "INVALID native test skipped")
+          ((and shape (equal ret "0") (equal err "")) "pass")
+          ((and shape (equal ret "1") (not (equal group ""))) (cat "fail:" group))
+          (t (invalid-run r)))))
+;; True when every name in xs is in ys.
+(def- all-in-p ((xs (list str)) (ys (list str))) -> bool
+  (or (null xs) (and (pairp (member (car xs) ys)) (all-in-p (cdr xs) ys))))
+;; The group a case's claims belong to, or "" when they name no group or more than one. The clock claims cover the
+;; plugin leaf's event time and block end, and the drift claims cover the shim leaf's duplex plan, so a fault that
+;; fails anywhere else -- a queue group, or the boundary driver -- didn't die for the reason its claims give.
+(def- expected-group ((thms (list str))) -> str
+  (cond ((null thms) "")
+        ((all-in-p thms (list "event_time_exact" "event_time_in_block" "block_end_exact")) "clock reference")
+        ((all-in-p thms (list "drift_plan_exact" "drift_plan_fills_block")) "drift reference")
+        (t "")))
+;; What the native half holds against a case, or "" when it did what the case's kind and claims require.
+(def- native-why ((fault bool) (thms (list str)) (n str)) -> str
+  (let ((want (expected-group thms)) (got (if (s/starts-with n "fail:") (sub n 5 (len n)) "")))
+    (cond ((s/starts-with n "INVALID") n)
+          ((equal want "") (cat "INVALID claims do not name one native group: " (string-join thms " ")))
+          ((and fault (equal n "pass")) "SURVIVED the native test")
+          ((and fault (not (equal got want))) (cat "fails in " got ", and its claims belong to " want))
+          ((and (not fault) (not (equal n "pass"))) (cat "the native test fails on this control in " got))
+          (t ""))))
+
+;; One native run as run-parallel reports it, and the outcome it has to get. "INVALID" means any INVALID reason, and
+;; anything else has to match exactly, group included.
+(struct NativeCase (name str) (host str) (rc i64) (out str) (err str) (want str))
+;; One case's kind, claims and native outcome, and text the complaint has to hold. An empty want has to be accepted.
+(struct VerdictCase (name str) (fault bool) (claims (list str)) (native str) (want str))
+
+;; The output shapes a native run can take, each differing from a real one in one way. Most carry a genuine failure
+;; somewhere in them, because that's the shape a substring search would have accepted.
+(def- native-run-cases () -> (list NativeCase)
+  (let* ((built "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, backend=x86-64) in 5.3 ms\n")
+         (o0 (cat built "0\n")) (o1 (cat built "1\n")) (o2 (cat built "2\n"))
+         (clock "[FAIL] native_plan_ref_test (leaves): clock reference\n")
+         (drift "[FAIL] native_plan_ref_test (leaves): drift reference\n") (bad "INVALID")
+         (x64 (lambda ((nm str) (rc i64) (out str) (err str) (want str)) -> NativeCase
+                (make-NativeCase nm "x86-64-linux" rc out err want))))
+    (list
+      (funcall x64 "a clean pass" 0 o0 "" "pass")
+      (funcall x64 "a clock fault" 0 o1 clock "fail:clock reference")
+      (funcall x64 "a drift fault" 0 o1 drift "fail:drift reference")
+      (funcall x64 "a boundary fault, which the verdict then refuses" 0 o1
+        "[FAIL] native_plan_ref_test (leaves): duplex bounds\n" "fail:duplex bounds")
+      (funcall x64 "the marker the test used to print" 0 o1 "[FAIL] native_plan_driver (leaves): group 3 disagrees\n" bad)
+      (funcall x64 "a group that doesn't exist" 0 o1 "[FAIL] native_plan_ref_test (leaves): clock\n" bad)
+      (funcall x64 "a group with text after it" 0 o1 "[FAIL] native_plan_ref_test (leaves): clock reference (twice)\n" bad)
+      (funcall x64 "another archive's failure" 0 o1 "[FAIL] native_plan_ref_test (other): clock reference\n" bad)
+      (funcall x64 "a failure with no marker" 0 o1 "" bad)
+      (funcall x64 "the same marker twice" 0 o1 (cat clock clock) bad)
+      (funcall x64 "two failing groups" 0 o1 (cat clock drift) bad)
+      (funcall x64 "a marker without its line break" 0 o1 (sub clock 0 (fx- (len clock) 1)) bad)
+      (funcall x64 "a marker on stdout" 0 (cat built clock "1\n") "" bad)
+      (funcall x64 "a warning beside the marker" 0 o1 (cat "warning: something\n" clock) bad)
+      (funcall x64 "build noise before the answer" 0 (cat built "warning: something\n1\n") clock bad)
+      (funcall x64 "noise after the answer" 0 (cat o1 "done\n") clock bad)
+      (funcall x64 "a blank line after the answer" 0 (cat o1 "\n") clock bad)
+      (funcall x64 "no build line" 0 "1\n" clock bad)
+      (funcall x64 "two build lines" 0 (cat built built "1\n") clock bad)
+      (funcall x64 "a build line with no size" 0 "Built /tmp/xa_cli_bin.abc123/out_bin (big B, backend=x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a build line with no backend" 0 "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a build line with a vague time" 0 "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, backend=x86-64) in a while ms\n1\n" clock bad)
+      (funcall x64 "a pass that complains on stderr" 0 o0 "warning: something\n" bad)
+      (funcall x64 "a marker under a passing answer" 0 o0 clock bad)
+      (funcall x64 "a marker under no answer" 0 o2 clock bad)
+      (funcall x64 "an answer the test never returns" 0 (cat built "10\n") clock bad)
+      (funcall x64 "a pass without its line break" 0 (cat built "0") "" bad)
+      (funcall x64 "carriage returns throughout" 0 (cat (sub built 0 (fx- (len built) 1)) "\r\n1\r\n") clock bad)
+      (funcall x64 "nothing at all" 0 "" "" bad)
+      (funcall x64 "a skip" 0 (cat built "[SKIP] native_plan_ref_test: no host linker\n0\n") "" bad)
+      (funcall x64 "a skip beside a marker" 0 (cat built "[SKIP] native_plan_ref_test: no host linker\n0\n") clock bad)
+      (funcall x64 "a fault that doesn't build" 0 o2 "[INVALID] native_plan_ref_test: does not build: error: no such leaf\n" bad)
+      (funcall x64 "a driver that crashed" 0 o2 "[INVALID] native_plan_ref_test (leaves): exit status 139, output \"\" \n" bad)
+      (funcall x64 "a compiler failure wearing a failure's output" 1 o1 clock bad)
+      (funcall x64 "the time limit" 124 o1 clock bad)
+      (funcall x64 "killed after the time limit" 137 o1 clock bad)
+      (funcall x64 "a crashed test process" 139 o1 clock bad)
+      (funcall x64 "no timeout binary" 127 "" "run-parallel: timeout not found (refusing to run without a time limit)" bad)
+      (funcall x64 "a build line without its Built prefix" 0
+        "/tmp/xa_cli_bin.abc123/out_bin (245360 B, backend=x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a warning glued to the backend" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, backend=x86-64)warning:) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a backend with a suffix" 0 "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, backend=x86-64extra) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a spaced backend delimiter" 0 "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, backend= x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a missing backend comma" 0 "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B backend=x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a daemon backend this invocation can't produce" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, backend=daemon) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a time with two fractional digits" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, backend=x86-64) in 5.30 ms\n1\n" clock bad)
+      (funcall x64 "a whole-millisecond time" 0 "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, backend=x86-64) in 5 ms\n1\n" clock bad)
+      (funcall x64 "a time with no whole part" 0 "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, backend=x86-64) in .3 ms\n1\n" clock bad)
+      (funcall x64 "a Linux AArch64 banner on x86-64" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, target=aarch64-linux) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a warning appended to a genuine banner" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, backend=x86-64) in 5.3 mswarning: timing sample (1 B, backend=x86-64) in 0.0 ms\n1\n" clock bad)
+      (funcall x64 "a spaced warning appended to a genuine banner" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, backend=x86-64) in 5.3 ms warning: timing sample (1 B, backend=x86-64) in 0.0 ms\n1\n" clock bad)
+      (funcall x64 "a second parenthesized suffix" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, backend=x86-64) in 5.3 ms (1 B, backend=x86-64) in 0.0 ms\n1\n" clock bad)
+      (funcall x64 "a warning parenthesized before the fields" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin (warning) (245360 B, backend=x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a wrong executable path" 0 "Built /tmp/x (245360 B, backend=x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a binary staged under another temporary directory" 0
+        "Built /var/tmp/xa_cli_bin.abc123/out_bin (245360 B, backend=x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "extra text after the staged path" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin extra (245360 B, backend=x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "text glued to the staged path" 0
+        "Built /tmp/xa_cli_bin.abc123/out_binextra (245360 B, backend=x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a staged path nested one level deeper" 0
+        "Built /tmp/xa_cli_bin.abc123/sub/out_bin (245360 B, backend=x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "the daemon's staged name" 0
+        "Built /tmp/xa_cli_bin.abc123/out_fast (245360 B, backend=x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a short staging suffix" 0 "Built /tmp/xa_cli_bin.abc12/out_bin (245360 B, backend=x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a long staging suffix" 0 "Built /tmp/xa_cli_bin.abc1234/out_bin (245360 B, backend=x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a staging suffix with punctuation" 0
+        "Built /tmp/xa_cli_bin.abc-23/out_bin (245360 B, backend=x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a relative staged path" 0 "Built xa_cli_bin.abc123/out_bin (245360 B, backend=x86-64) in 5.3 ms\n1\n" clock bad)
+      (funcall x64 "a cache hit's uuid staging suffix" 0
+        "Built /tmp/xa_cli_bin.1a2b3c/out_bin (245360 B, backend=x86-64) in 0.4 ms\n1\n" clock "fail:clock reference")
+      (make-NativeCase "a clean Linux AArch64 pass" "aarch64-linux" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, target=aarch64-linux) in 5.3 ms\n0\n" "" "pass")
+      (make-NativeCase "a Linux AArch64 clock fault" "aarch64-linux" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, target=aarch64-linux) in 5.3 ms\n1\n" clock "fail:clock reference")
+      (make-NativeCase "a Linux AArch64 skip" "aarch64-linux" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, target=aarch64-linux) in 5.3 ms\n[SKIP] native_plan_ref_test: no host linker\n0\n" "" bad)
+      (make-NativeCase "an x86-64 banner on Linux AArch64" "aarch64-linux" 0 o1 clock bad)
+      (make-NativeCase "a bare AArch64 target" "aarch64-linux" 0 "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, target=aarch64) in 5.3 ms\n1\n" clock bad)
+      (make-NativeCase "a warning glued to the AArch64 target" "aarch64-linux" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, target=aarch64-linux)warning:) in 5.3 ms\n1\n" clock bad)
+      (make-NativeCase "a warning appended to an AArch64 banner" "aarch64-linux" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, target=aarch64-linux) in 5.3 mswarning: timing sample (1 B, target=aarch64-linux) in 0.0 ms\n1\n" clock bad)
+      (make-NativeCase "no build line on Linux AArch64" "aarch64-linux" 0 "1\n" clock bad)
+      (make-NativeCase "a clean macOS pass, silent on both streams" "aarch64-apple-darwin" 0 "" "" "pass")
+      (make-NativeCase "a macOS clock fault" "aarch64-apple-darwin" 1 "" clock "fail:clock reference")
+      (make-NativeCase "a macOS drift fault" "aarch64-apple-darwin" 1 "" drift "fail:drift reference")
+      (make-NativeCase "a macOS boundary fault, which the verdict then refuses" "aarch64-apple-darwin" 1 ""
+        "[FAIL] native_plan_ref_test (leaves): duplex bounds\n" "fail:duplex bounds")
+      (make-NativeCase "a macOS skip" "aarch64-apple-darwin" 0 "[SKIP] native_plan_ref_test: no host linker\n" "" bad)
+      (make-NativeCase "a macOS skip beside a marker" "aarch64-apple-darwin" 0
+        "[SKIP] native_plan_ref_test: no host linker\n" clock bad)
+      (make-NativeCase "macOS status 1 without a marker" "aarch64-apple-darwin" 1 "" "" bad)
+      (make-NativeCase "a macOS build failure wearing status 1" "aarch64-apple-darwin" 1 ""
+        "xa_cli: compile failed: error: no such leaf\n" bad)
+      (make-NativeCase "a macOS group that doesn't exist" "aarch64-apple-darwin" 1 ""
+        "[FAIL] native_plan_ref_test (leaves): clock\n" bad)
+      (make-NativeCase "a macOS marker with text after the group" "aarch64-apple-darwin" 1 ""
+        "[FAIL] native_plan_ref_test (leaves): clock reference (twice)\n" bad)
+      (make-NativeCase "two macOS markers" "aarch64-apple-darwin" 1 "" (cat clock drift) bad)
+      (make-NativeCase "a macOS fault that doesn't build" "aarch64-apple-darwin" 2 ""
+        "[INVALID] native_plan_ref_test: does not build: error: no such leaf\n" bad)
+      (make-NativeCase "macOS status 2 wearing a clean marker" "aarch64-apple-darwin" 2 "" clock bad)
+      (make-NativeCase "macOS noise on stdout beside a fault" "aarch64-apple-darwin" 1 "warning: something\n" clock bad)
+      (make-NativeCase "a macOS pass that says something" "aarch64-apple-darwin" 0 "done\n" "" bad)
+      (make-NativeCase "a macOS pass that complains on stderr" "aarch64-apple-darwin" 0 "" "warning: something\n" bad)
+      (make-NativeCase "a macOS warning beside the marker" "aarch64-apple-darwin" 1 ""
+        (cat "warning: something\n" clock) bad)
+      (make-NativeCase "a marker under a clean macOS status" "aarch64-apple-darwin" 0 "" clock bad)
+      (make-NativeCase "the macOS time limit wearing a clean marker" "aarch64-apple-darwin" 124 "" clock bad)
+      (make-NativeCase "macOS killed after the time limit" "aarch64-apple-darwin" 137 "" clock bad)
+      (make-NativeCase "a crashed macOS test process" "aarch64-apple-darwin" 139 "" clock bad)
+      (make-NativeCase "a macOS crash with empty streams" "aarch64-apple-darwin" 139 "" "" bad)
+      (make-NativeCase "no timeout binary on macOS" "aarch64-apple-darwin" 127 ""
+        "run-parallel: timeout not found (refusing to run without a time limit)" bad)
+      (make-NativeCase "the Linux return value on macOS" "aarch64-apple-darwin" 0 "0\n" "" bad)
+      (make-NativeCase "the Linux failure value on macOS" "aarch64-apple-darwin" 0 "1\n" clock bad)
+      (make-NativeCase "a Linux banner on macOS" "aarch64-apple-darwin" 0 o1 clock bad)
+      (make-NativeCase "a Darwin banner the temporary link never prints" "aarch64-apple-darwin" 0
+        "Built /tmp/xa_cli_bin.abc123/out_bin (245360 B, target=aarch64-apple-darwin) in 5.3 ms\n1\n" clock bad)
+      (make-NativeCase "a macOS skip with a printed return value" "aarch64-apple-darwin" 0
+        "[SKIP] native_plan_ref_test: no host linker\n0\n" "" bad)
+      (make-NativeCase "an unsupported host" "" 0 o0 "" bad))))
+;; What a case's kind and claims require of the native outcome.
+(def- native-verdict-cases () -> (list VerdictCase)
+  (let ((clock (list "event_time_exact" "event_time_in_block")) (drift (list "drift_plan_exact")))
+    (list
+      (make-VerdictCase "a clock fault in the clock group" t clock "fail:clock reference" "")
+      (make-VerdictCase "a drift fault in the drift group" t drift "fail:drift reference" "")
+      (make-VerdictCase "a block-end fault in the clock group" t (list "block_end_exact") "fail:clock reference" "")
+      (make-VerdictCase "a control that passes" nil drift "pass" "")
+      (make-VerdictCase "a clock fault that fails on drift" t clock "fail:drift reference"
+        "fails in drift reference, and its claims belong to clock reference")
+      (make-VerdictCase "a drift fault that only reaches the boundary driver" t drift "fail:duplex bounds"
+        "fails in duplex bounds, and its claims belong to drift reference")
+      (make-VerdictCase "a fault that survives" t clock "pass" "SURVIVED")
+      (make-VerdictCase "a control that fails" nil drift "fail:drift reference" "fails on this control")
+      (make-VerdictCase "claims from both groups" t (append clock drift) "fail:clock reference" "do not name one native group")
+      (make-VerdictCase "a claim with no group" t (list "queue_exact") "fail:queue reference" "do not name one native group")
+      (make-VerdictCase "no claims at all" t nil "fail:clock reference" "do not name one native group")
+      (make-VerdictCase "an invalid run under a fault" t clock "INVALID native test skipped" "INVALID native test skipped")
+      (make-VerdictCase "an invalid run under a control" nil drift "INVALID native run rc=124" "INVALID native run rc=124"))))
+;; Complaints about native runs the parser judged some other way.
+(def- native-run-errors ((cases (list NativeCase)) (acc (list str))) -> (list str)
+  (if (null cases) (reverse acc)
+    (let* ((c (car cases)) (got (outcome (NativeCase-host c) "/tmp" (vec (NativeCase-name c) (NativeCase-rc c) (NativeCase-out c) (NativeCase-err c) 0)))
+           (want (NativeCase-want c)) (held (if (equal want "INVALID") (s/starts-with got "INVALID") (equal got want))))
+      (native-run-errors (cdr cases)
+        (bad-if (not held) (cat "native-run case \"" (NativeCase-name c) "\": expected " want ", and got " got) acc)))))
+;; Complaints about case verdicts the native half judged some other way.
+(def- native-verdict-errors ((cases (list VerdictCase)) (acc (list str))) -> (list str)
+  (if (null cases) (reverse acc)
+    (let* ((c (car cases)) (got (native-why (VerdictCase-fault c) (VerdictCase-claims c) (VerdictCase-native c)))
+           (want (VerdictCase-want c)) (held (if (equal want "") (equal got "") (s/contains got want))))
+      (native-verdict-errors (cdr cases)
+        (bad-if (not held) (cat "native-verdict case \"" (VerdictCase-name c) "\": expected " (if (equal want "") "acceptance" want)
+                                ", and got " (if (equal got "") "acceptance" got)) acc)))))
+;; Every complaint the native-run and verdict cases raise, and how many cases there are.
+(def- native-case-errors () -> (list str)
+  (append (native-run-errors (native-run-cases) nil) (native-verdict-errors (native-verdict-cases) nil)))
+(def- native-case-count () -> i64 (fx+ (len (native-run-cases)) (len (native-verdict-cases))))
+(def- outcomes ((host str) (tmp str) (rs (list any)) (acc (map str str))) -> (map str str)
+  (if (null rs) acc (outcomes host tmp (cdr rs) (put acc (at (car rs) 0) (outcome host tmp (car rs))))))
 
 ;; Add names to a set.
 (def- mark ((xs (list str)) (m (map str bool))) -> (map str bool) (if (null xs) m (mark (cdr xs) (put m (car xs) t))))
-;; Print every verdict. Returns the number of cases that hold and the theorems killed.
-(def- report ((cs (list bl/Case)) (vs (map str str)) (ns (map str str)) (held i64) (killed (map str bool))) -> (pair i64 (map str bool)) !io
+;; Print every verdict, with Lean's complaint and the native one together when both halves object. lean-p is nil for
+;; the native-only mode, whose lines say that Lean didn't run instead of borrowing its verdict. Returns the number of
+;; cases that hold and the theorems killed.
+(def- report ((cs (list bl/Case)) (vs (map str str)) (ns (map str str)) (lean-p bool) (held i64) (killed (map str bool))) -> (pair i64 (map str bool)) !io
   (if (null cs) (cons held killed)
-    (let* ((c (car cs)) (id (bl/Case-id c)) (fault (equal (bl/Case-kind c) "fault")) (thms (bl/refuted-names (bl/Case-refutes c) nil)) (v (get-or vs id "INVALID not judged")) (n (get-or ns id "INVALID native run missing"))
-           (why (cond ((not (equal v "")) v) ((s/starts-with n "INVALID") n) ((and fault (equal n "pass")) "SURVIVED the native test") ((and (not fault) (equal n "fail")) "the native test fails on this control") (t ""))) (ok (equal why "")))
-      (print (cond ((not ok) (cat "[FAIL] " id ": " why)) (fault (cat "[KILLED] " id " natively, and refutes " (string-join thms ", "))) (t (cat "[CONTROL] " id " passes natively and cannot be refuted: " (string-join thms ", ")))))
-      (report (cdr cs) vs ns (if ok (fx+ held 1) held) (if (and ok fault) (mark thms killed) killed)))))
+    (let* ((c (car cs)) (id (bl/Case-id c)) (fault (equal (bl/Case-kind c) "fault")) (thms (bl/refuted-names (bl/Case-refutes c) nil))
+           (v (if lean-p (get-or vs id "INVALID not judged") "")) (nw (native-why fault thms (get-or ns id "INVALID native run missing")))
+           (why (cond ((and (not (equal v "")) (not (equal nw ""))) (cat v "; " nw)) ((not (equal v "")) v) (t nw))) (ok (equal why ""))
+           (group (expected-group thms)) (names (string-join thms ", ")))
+      (print (cond ((not ok) (cat "[FAIL] " id ": " why))
+                   ((and fault lean-p) (cat "[KILLED] " id " natively in " group ", and refutes " names))
+                   (fault (cat "[KILLED-NATIVELY] " id " in " group "; claims " names ", and Lean didn't run"))
+                   (lean-p (cat "[CONTROL] " id " passes natively and cannot be refuted: " names))
+                   (t (cat "[CONTROL] " id " passes natively; claims " names ", and Lean didn't run"))))
+      (report (cdr cs) vs ns lean-p (if ok (fx+ held 1) held) (if (and ok fault) (mark thms killed) killed)))))
+;; Print what the cases held and killed, and return the exit status.
+(def- summarize ((b bg/Bound) (x (pair i64 (map str bool))) (lean-p bool)) -> i64 !io
+  (let* ((cs (bg/Bound-cases b)) (claims (bg/Bound-claims b)) (open (bg/missing claims (cdr x) nil)))
+    (if (null open) nil (print-err (cat "[FAIL] claims without a " (if lean-p "kill" "native kill") ": " (string-join open " "))))
+    (print (cat "native-plan" (if lean-p "" " native-only") ": " (str (car x)) "/" (str (len cs)) " cases held, "
+                (str (fx- (len claims) (len open))) "/" (str (len claims))
+                (if lean-p " claims killed" " claims have a native kill, and Lean didn't run")))
+    (if (and (null open) (fx= (car x) (len cs))) 0 1)))
+;; The native test on the shipped tree, which has to pass before any fault means anything.
+(def- clean-native ((tmp str)) -> str (!io !fs-ro !exec !actors !try)
+  (outcome (native-host) tmp (nth 0 (sh/run-parallel 1 (list (native-job "clean" (or (sh/cwd) ".") tmp))))))
 
 ;; Judge the fault list over a proof file that passed every static check.
 (def- run-judged ((b bg/Bound) (proof str) (lean str) (jobs i64) (tmp str)) -> i64 (!io !fs !exec !actors !try)
@@ -1473,32 +1796,62 @@ int adsp_aa_duplex_ctx_init(void) { return 0; }
                (let* ((x (extract "." dir)) (e (as-module x dir)))
                  (cond ((not (equal e "")) e) ((not (equal (cdr x) (between proof (begin-mark) (end-mark)))) "the block is stale (rerun with --update)") (t (share-model lean dir)))))
              extract-edited (lambda ((ext str)) -> str (splice proof ext))))
-        (clean (outcome (nth 0 (sh/run-parallel 1 (list (native-job "clean" (or (sh/cwd) "."))))))))
+        (clean (clean-native tmp)))
     (cond
       ((not (equal (car r) "")) (fail (cat "clean control: " (car r))))
       ((not (equal clean "pass")) (fail (cat "clean control: " clean)))
-      (t (let* ((cs (bg/Bound-cases b)) (claims (bg/Bound-claims b)) (x (report cs (cdr r) (outcomes (sh/run-parallel jobs (native-jobs tmp cs nil)) (map)) 0 (map))) (open (bg/missing claims (cdr x) nil)))
-           (if (null open) nil (print-err (cat "[FAIL] claims without a kill: " (string-join open " "))))
-           (print (cat "native-plan: " (str (car x)) "/" (str (len cs)) " cases held, " (str (fx- (len claims) (len open))) "/" (str (len claims)) " claims killed"))
-           (if (and (null open) (fx= (car x) (len cs))) 0 1))))))
-;; Check the proof file, the fault list and the calls, then judge.
-(def- run-mutants ((lean str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+      (t (summarize b (report (bg/Bound-cases b) (cdr r) (outcomes (native-host) tmp (sh/run-parallel jobs (native-jobs tmp (bg/Bound-cases b) nil)) (map)) t 0 (map)) t)))))
+;; Plant every case in its own copy, the way the Lean judge prepares one. Returns "" or an INVALID reason by id, so a
+;; copy that couldn't be made or an edit that changed nothing judged is never run as though it were the fault.
+(def- plant-cases ((tmp str) (block str) (cs (list bl/Case)) (acc (map str str))) -> (map str str) (!fs !exec !try)
+  (if (null cs) acc
+    (let* ((c (car cs)) (id (bl/Case-id c)) (dir (sh/path-join tmp id))
+           (e (if (sh/mkdir-p dir) (extract-edited c dir) "cannot create the case directory"))
+           (ext (sh/read-file-or (sh/path-join dir (cat (ext-module) ".lean")) ""))
+           (why (cond ((not (equal e "")) e) ((equal ext "") "no extraction")
+                      ((equal ext block) "the edit does not change the extraction") (t ""))))
+      (plant-cases tmp block (cdr cs) (put acc id (if (equal why "") "" (cat "INVALID " why)))))))
+;; The cases whose copies were planted cleanly.
+(def- planted ((cs (list bl/Case)) (preps (map str str)) (acc (list bl/Case))) -> (list bl/Case)
+  (cond ((null cs) (reverse acc))
+        ((equal (get-or preps (bl/Case-id (car cs)) "unprepared") "") (planted (cdr cs) preps (cons (car cs) acc)))
+        (t (planted (cdr cs) preps acc))))
+;; Run the native half alone, over a block that first has to match a fresh extraction. This is the same planting, the
+;; same native jobs and the same verdicts as --mutants, without Lean's refutations, so a host with no Lean can still
+;; show that every fault dies in its own group and that the control passes.
+(def- run-native-judged ((b bg/Bound) (proof str) (jobs i64) (tmp str)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((block (between proof (begin-mark) (end-mark))) (dir (sh/path-join tmp "clean"))
+         (x (if (sh/mkdir-p dir) (extract "." dir) (cons nil "cannot create the clean directory"))))
+    (cond
+      ((not (car x)) (fail (cdr x)))
+      ((not (equal (cdr x) block)) (fail "the block is stale (rerun with --update)"))
+      (t (let ((clean (clean-native tmp)))
+           (if (not (equal clean "pass")) (fail (cat "clean control: " clean))
+             (let* ((cs (bg/Bound-cases b)) (preps (plant-cases tmp block cs (map)))
+                    (ns (outcomes (native-host) tmp (sh/run-parallel jobs (native-jobs tmp (planted cs preps nil) nil)) preps)))
+               (summarize b (report cs (map) ns nil 0 (map)) nil))))))))
+;; Check the proof file, the fault list and the calls, then judge with Lean or run the native half alone.
+(def- run-faults ((lean str) (jobs i64) (lean-p bool)) -> i64 (!io !fs !exec !actors !try)
   (let* ((proof (sh/read-file-or (proof-file) "")) (b (bound-of proof))
          (errs (append (if (equal (between proof (support-mark) (claims-mark)) "") (list "proof file markers are missing or repeated") nil)
                  (append (bl/static-errors (bg/Bound-body b) (between proof (begin-mark) (end-mark)) (list (sh/read-file-or (model-file) "")) "" (bg/Bound-cases b) (list "fault" "control")) (all-call-errors)))))
     (cond ((fx> (bg/print-errors "native-plan" errs 0) 0) 1)
-          ((equal lean "") (fail "lean not found"))
-          (t (sh/with-temp-dir "native-plan" (lambda ((dir str)) -> i64 (run-judged b proof lean jobs dir)))))))
+          ((and lean-p (equal lean "")) (fail "lean not found"))
+          (t (sh/with-temp-dir "native-plan"
+               (lambda ((dir str)) -> i64 (if lean-p (run-judged b proof lean jobs dir) (run-native-judged b proof jobs dir))))))))
 
 ;; Entry point: one mode per run. Fails closed on missing tools.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv))) (jobs (let ((n (s/parse-pos-int (bg/flag args "--jobs")))) (if (null n) 4 n))) (asked (bg/flag args "--lean"))
          (env (if (equal asked "") (or (sh/getenv "LEAN_BIN") "") asked)) (lean (if (equal env "") (or (sh/find-lean) "") env))
          (modes (fx+ (if (member "--check" args) 1 0)
-             (fx+ (if (member "--update" args) 1 0) (fx+ (if (member "--mutants" args) 1 0) (if (member "--self-test" args) 1 0))))))
+             (fx+ (if (member "--update" args) 1 0)
+               (fx+ (if (member "--mutants" args) 1 0)
+                 (fx+ (if (member "--native-mutants" args) 1 0) (if (member "--self-test" args) 1 0)))))))
     (cond
-      ((not (fx= modes 1)) (progn (print-err "usage: check-native-plan-extraction.aln (--check | --update | --mutants | --self-test) [--jobs N] [--lean PATH]") 2))
+      ((not (fx= modes 1)) (progn (print-err "usage: check-native-plan-extraction.aln (--check | --update | --mutants | --native-mutants | --self-test) [--jobs N] [--lean PATH]") 2))
       ((member "--self-test" args) (run-self-test))
       ((not (and (sh/exec-p (sh/abs-path "build/alien")) (sh/exec-p (sh/abs-path "build/alien-lean")))) (fail "build/alien or build/alien-lean not found"))
-      ((member "--mutants" args) (run-mutants lean jobs))
+      ((member "--mutants" args) (run-faults lean jobs t))
+      ((member "--native-mutants" args) (run-faults lean jobs nil))
       (t (sh/with-temp-dir "native-plan" (lambda ((dir str)) -> i64 (check-fresh (pairp (member "--update" args)) dir)))))))

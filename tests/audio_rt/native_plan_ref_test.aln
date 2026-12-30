@@ -3,6 +3,14 @@
 ;;; Queue plans, capture drift, host clock steps and channel copies are compared with whole-number references. A second caller checks
 ;;; rejected arguments, bounded writes and parameter bits.
 ;;; Needs a host C compiler and ar. Prints [SKIP] without them and 0 on pass.
+;;; bench/verify/app_bind/check-native-plan-extraction.aln parses this test's output exactly. On Linux --run main
+;;; prints the return value and exits 0 either way, so stdout holds the compiler's build line and then 0, 1 or 2
+;;; (with the [SKIP] line in between on a host with no linker). A native macOS temporary link runs an ordinary Mach-O
+;;; _main instead, which returns the integer as the process status and prints no build line or answer, so a clean
+;;; run is silent and a skip prints only its [SKIP] line. Either way a
+;;; failure names its one group on stderr as
+;;; "[FAIL] native_plan_ref_test (leaves): <group>". Renaming a group or printing anything else has to update that parser
+;;; in the same change, or the fault gate fails closed on runs it can't read.
 
 (import sh :as sh)
 (import str :as s)
@@ -300,20 +308,38 @@
 (def- leaf ((root str) (dir str) (tgt str) (src str) (out str)) -> bool (!io !exec)
   (build-ok (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--allow-fp-simd" "--target" tgt "--file" (sh/path-join root src) "--out-obj" (sh/path-join dir out)) "")))
 
-;; Links the driver with the archive of the given objects and runs it. A failed group prints its number and exits with it. Anything else, such as
-;; a crash, says nothing about the shims and is reported as invalid.
-(def- run-driver ((root str) (dir str) (name str) (src str) (groups (vec str))) -> i64 (!io !exec)
+;; Links the driver with the archive of the given objects and runs it. A driver says exactly one thing: it prints its
+;; group number (or 0) on stdout, exits with that number, and writes nothing to stderr. Anything else, such as a
+;; crash or a warning beside an otherwise clean answer, says nothing about the shims and is reported as invalid.
+;; quiet suppresses the report for the self-test below, which expects the invalid answer.
+(def- run-driver ((root str) (dir str) (name str) (src str) (groups (vec str)) (quiet bool)) -> i64 (!io !exec)
   (let ((bin (sh/path-join dir (cat "plan_" name))))
     (if (build-ok (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
                                    "-O2" "--strict-types" "--caps" "ffi,io" "--file" src
                                    "--link-exe" bin "--link-dir" dir "--link-lib" name) ""))
-      (let* ((r (sh/exec-cmd (list bin) "")) (rc (at r 0)) (said (equal (at r 1) (cat (str rc) "\n"))))
+      (let* ((r (sh/exec-cmd (list bin) "")) (rc (at r 0))
+             (said (and (equal (at r 1) (cat (str rc) "\n")) (equal (at r 2) ""))))
         (cond ((and said (fx= rc 0)) 0)
               ((and said (fx>= rc 1) (fx<= rc (len groups)))
-               (progn (print-err (cat "[FAIL] native_plan_ref_test (" name "): " (at groups (fx- rc 1)))) 1))
-              (t (progn (print-err (cat "[INVALID] native_plan_ref_test (" name "): exit status " (str rc)
-                                        ", output " (format-sexp (at r 1)) " " (at r 2))) 2))))
+               (progn (if quiet nil (print-err (cat "[FAIL] native_plan_ref_test (" name "): " (at groups (fx- rc 1))))) 1))
+              (t (progn (if quiet nil (print-err (cat "[INVALID] native_plan_ref_test (" name "): exit status " (str rc)
+                                        ", output " (format-sexp (at r 1)) " " (format-sexp (at r 2))))) 2))))
       2)))
+
+;; True when the wrapper still refuses a driver that warns on stderr. The drivers here go through the same link and
+;; run path as the real ones, against the same archive, because a parser fixture can't show that the warning survived
+;; the child process. One warns beside a failing group and one beside a pass, and a clean driver still has to pass.
+;; Write one self-test driver and run it through the real wrapper, quietly.
+(def- try-driver ((root str) (dir str) (body str)) -> i64 (!io !fs !exec)
+  (let ((src (sh/path-join dir "native_plan_warn_driver.aln")))
+    (write-file src body)
+    (run-driver root dir "leaves" src (vec "queue reference" "drift reference" "clock reference" "channel reference") t)))
+(def- driver-stderr-selftest ((root str) (dir str)) -> bool (!io !fs !exec)
+  (let ((warn (lambda ((rc i64)) -> str
+                (cat "(def main () -> i64 !io (progn (print-err \"warning: driver\") (print " (str rc) ") " (str rc) "))\n"))))
+    (and (fx= (try-driver root dir "(def main () -> i64 !io (progn (print 0) 0))\n") 0)
+         (fx= (try-driver root dir (funcall warn 3)) 2)
+         (fx= (try-driver root dir (funcall warn 0)) 2))))
 
 ;; Compile the shipped leaves once and exercise them against the reference and boundary drivers.
 (def- run-in ((root str) (tgt str) (dir str)) -> i64 (!io !fs !exec)
@@ -321,14 +347,16 @@
     (if (and (leaf root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "a.o") (leaf root dir tgt "ext/audio_rt/native/adsp_shim_leaf_s.aln" "b.o")
              (leaf root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "c.o")
              (build-ok (sh/exec-cmd (list "ar" "rcs" (obj "libleaves.a") (obj "a.o") (obj "b.o") (obj "c.o")) "")))
-      (let ((rc (run-driver root dir "leaves" (sh/path-join root "tests/audio_rt/native_plan_driver.aln")
-                            (vec "queue reference" "drift reference" "clock reference" "channel reference"))))
-        (write-file bounds (bounds-driver))
-        (if (fx= rc 0)
-          (run-driver root dir "leaves" bounds
-                      (vec "FIFO initialization" "FIFO plan" "shim FIFO validation" "duplex bounds"
-                           "copy bounds" "parameter bounds" "AU buffer bounds"))
-          rc))
+      (if (not (driver-stderr-selftest root dir))
+        (progn (print-err "[INVALID] native_plan_ref_test: a driver that warns on stderr wasn't refused") 2)
+        (let ((rc (run-driver root dir "leaves" (sh/path-join root "tests/audio_rt/native_plan_driver.aln")
+                              (vec "queue reference" "drift reference" "clock reference" "channel reference") nil)))
+          (write-file bounds (bounds-driver))
+          (if (fx= rc 0)
+            (run-driver root dir "leaves" bounds
+                        (vec "FIFO initialization" "FIFO plan" "shim FIFO validation" "duplex bounds"
+                             "copy bounds" "parameter bounds" "AU buffer bounds") nil)
+            rc)))
       2)))
 
 ;; Entry point: 0 on pass, 1 when a group disagrees, 2 when there is no answer.
