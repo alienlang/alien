@@ -1,7 +1,7 @@
 ;;; macOS and iOS charged-bound runner.
 ;;; Build from the repository root with build/alien and a libampk.a built for the
-;;; same Apple target. The archive must include the Apple footprint and Metal host
-;;; support. Set target to aarch64-apple-darwin, aarch64-apple-ios, or
+;;; same Apple target. Set metal_dir to a dedicated output directory from
+;;; ext/ml_mobile/metal/build_metal.aln for that target. Set target to aarch64-apple-darwin, aarch64-apple-ios, or
 ;;; aarch64-apple-ios-sim. Set sdk to macosx, iphoneos, or
 ;;; iphonesimulator, respectively. Set triple to the corresponding Clang
 ;;; triple (arm64-apple-macos14.0, arm64-apple-ios16.0, or
@@ -14,7 +14,7 @@
 ;;;
 ;;; macOS emits the command-line entry directly.
 ;;;
-;;; xcrun --sdk "$sdk" clang -target "$triple" timing.o timing-leaf.o "$libampk" \
+;;; xcrun --sdk "$sdk" clang -target "$triple" timing.o timing-leaf.o "$metal_dir"/*.o "$libampk" \
 ;;;   -framework Foundation -framework Metal -o ampk_apple_host
 ;;;
 ;;; On iOS, Alien emits a library object. The launcher supplies the command-line
@@ -24,7 +24,7 @@
 ;;; build/alien --target "$target" --verify-ir -O2 \
 ;;;   --allow-extern-leaf timing_runtime_init:0,timing_runtime_shutdown:0,ampk_apple_timing_host_run:2 \
 ;;;   --file examples/ml_mobile/ios/ampk_timing_main.als --out-obj timing-main.o
-;;; xcrun --sdk "$sdk" clang -target "$triple" timing-main.o timing.o timing-leaf.o "$libampk" \
+;;; xcrun --sdk "$sdk" clang -target "$triple" timing-main.o timing.o timing-leaf.o "$metal_dir"/*.o "$libampk" \
 ;;;   -Wl,-alias,_ampk_apple_timing_main,_main \
 ;;;   -Wl,-alias,_alien_lib_init,_timing_runtime_init \
 ;;;   -Wl,-alias,_alien_lib_shutdown,_timing_runtime_shutdown \

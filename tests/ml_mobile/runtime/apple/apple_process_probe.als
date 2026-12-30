@@ -1,0 +1,122 @@
+;;; Script the SDK calls for the unmodified Apple process leaves, compiled as ELF for this test.
+;;; The test builder supplies an apple-case byte: 1 macOS, 2 physical iOS, 3 simulator.
+(extern-c footprint ((cur (ptr u64 mut)) (peak (ptr u64 mut)) (valid (ptr i32 mut))) -> i32 "ampk_apple_phys_footprint")
+(extern-c paging ((pageins (ptr u64 mut)) (faults (ptr u64 mut)) (decomp (ptr u64 mut)) (compressed (ptr u64 mut))) -> i32 "ampk_apple_paging_counters")
+(extern-c on-mac () -> i32 "ampk_apple_is_ios_on_mac")
+(static-data mach_task_self_ (array u32 1) (0xfedcba98) :ro :export)
+(static-data mock_class (array u64 1) (0) :ro :export)
+(static-data class_pointer (array u64 1) ((static-addr mock_class)) :ro)
+(static-i64 vm-count 84)
+(static-i64 vm-peak 150)
+(static-i64 event-ok 1)
+(static-i64 rusage-ok 0)
+(static-i64 want-vm-count 84)
+(static-i64 calls 0)
+(static-i64 objc-step 0)
+(static-i64 objc-answer 0)
+
+;; Reject a wrong Mach port, flavor, or supplied word count. Leave high return bits dirty like a narrow C result can.
+(def task_info ((port u32) (flavor i32) (info c-ptr) (count (ptr u32 mut))) -> i64
+  (static-set! calls (+ (static-get calls) 1))
+  (if (!= port 0xfedcba98) (return 1))
+  (if (= flavor 2)
+    (progn
+      (if (or (!= (ptr-load-u32 count 0) 8) (= (static-get event-ok) 0)) (return 1))
+      (let ((out (ptr i32 mut) (ptr-cast info (ptr i32 mut))))
+        (ptr-put-i32! out 0 9)
+        (ptr-put-i32! out 1 -2))
+      (return 0xdeadbeef00000000)))
+  (if (or (!= flavor 22) (!= (ptr-load-u32 count 0) (static-get want-vm-count)) (= (static-get vm-count) 0)) (return 1))
+  (ptr-put-u32! count 0 (static-get vm-count))
+  (let ((out (ptr u64 mut) (ptr-cast info (ptr u64 mut))))
+    (if (>= (static-get vm-count) 38) (ptr-put-u64! out 18 200))
+    (if (>= (static-get vm-count) 84) (ptr-put-u64! out 21 (static-get vm-peak)))
+    (if (>= (static-get vm-count) 87)
+      (let ((dc (ptr i32 mut) (ptr-cast info (ptr i32 mut))))
+        (ptr-put-u64! out 15 0x123456789a)
+        (ptr-put-i32! dc 86 -3))))
+  (return 0xdeadbeef00000000))
+
+;; Don't override getpid for libc. The linker wraps just calls made by the process probe.
+(def mock_getpid () -> i64 (return 0xdeadbeef00000011))
+(def proc_pid_rusage ((pid i32) (flavor i32) (info c-ptr)) -> i64
+  (if (or (!= pid 17) (!= flavor 4) (= (static-get rusage-ok) 0)) (return 1))
+  (let ((out (ptr u64 mut) (ptr-cast info (ptr u64 mut))))
+    (ptr-put-u64! out 9 250)
+    (ptr-put-u64! out 30 300))
+  (return 0xdeadbeef00000000))
+
+;; Check full selector strings, the class and receiver, and pool order. The BOOL has dirty high bits.
+(def pool_push () -> i64 (attrs (link-name "objc_autoreleasePoolPush"))
+  (static-set! objc-step 1)
+  (return 0x100000001))
+(def register_name ((name (ptr u8))) -> i64 (attrs (link-name "sel_registerName"))
+  (let ((text (slice u8) (slice-from-addr (ptr-addr name) (if (= (static-get objc-step) 1) 12 14))))
+    (cond
+      ((and (= (static-get objc-step) 1) (= (load-u64 text 0) 0x49737365636f7270) (= (load-u32 text 8) 0x006f666e)) (return 7))
+      ((and (= (static-get objc-step) 2) (= (load-u64 text 0) 0x707041534f697369) (= (load-u32 text 8) 0x614d6e4f)
+            (= (load-u16 text 12) 0x0063)) (return 9))
+      (t (return 0)))))
+(def msg_send ((receiver i64) (sel i64)) -> i64 (attrs (link-name "objc_msgSend"))
+  (cond
+    ((and (= (static-get objc-step) 1) (= receiver (table-ref class_pointer 0)) (= sel 7))
+     (static-set! objc-step 2) (return 0x200000002))
+    ((and (= (static-get objc-step) 2) (= receiver 0x200000002) (= sel 9))
+     (static-set! objc-step 3) (return (+ 0xdeadbeef12340080 (static-get objc-answer))))
+    (t (return 0))))
+(def pool_pop ((pool i64)) -> void (attrs (link-name "objc_autoreleasePoolPop"))
+  (if (and (= (static-get objc-step) 3) (= pool 0x100000001)) (static-set! objc-step 4))
+  (return))
+
+;; The C valid flag writes exactly four bytes. Keep a canary in the adjacent field.
+(def- check-footprint ((rc i64) (current i64) (peak i64) (valid i64)) -> i64
+  (let ((c u64 99) (p u64 99))
+    (alloca-fixed flags (array i32 2)
+      (ptr-put-i32! flags 0 99)
+      (ptr-put-i32! flags 1 456)
+      (return (if (and (= (footprint (slot-addr c) (slot-addr p) flags) rc) (= c current) (= p peak)
+                       (= (ptr-load-i32 flags 0) valid) (= (ptr-load-i32 flags 1) 456)) 0 1)))))
+
+;; Paging only uses the complete VM revision, but preserves events on a short successful VM reply.
+(def- check-paging ((rc i64) (pi i64) (fl i64) (dc i64) (cb i64) (n i64)) -> i64
+  (let ((p u64 99) (f u64 99) (d u64 99) (b u64 99))
+    (static-set! calls 0)
+    (return (if (and (= (paging (slot-addr p) (slot-addr f) (slot-addr d) (slot-addr b)) rc)
+                     (= p pi) (= f fl) (= d dc) (= b cb) (= (static-get calls) n)) 0 1))))
+
+;; Distinct exit codes identify the failed boundary even without a hosted runtime.
+(def mlm_apple_probe () -> i32
+  (if (!= (call-leaf check-footprint 1 200 200 1) 0) (return 1))
+  (static-set! vm-peak -1)
+  (if (!= (call-leaf check-footprint 1 200 0 0) 0) (return 2))
+  (static-set! vm-count 38)
+  (if (!= (call-leaf check-footprint 1 200 0 0) 0) (return 3))
+  (static-set! vm-count 37)
+  (if (!= (call-leaf check-footprint 0 0 0 0) 0) (return 4))
+  (static-set! vm-count 0)
+  (static-set! rusage-ok 1)
+  (if (= (table-ref apple-case 0) 1)
+    (progn
+      (if (!= (call-leaf check-footprint 1 250 300 1) 0) (return 5))
+      (static-set! vm-count 84) (static-set! vm-peak 400)
+      (if (!= (call-leaf check-footprint 1 250 400 1) 0) (return 6)))
+    (if (!= (call-leaf check-footprint 0 0 0 0) 0) (return 7)))
+  (static-set! rusage-ok 0)
+  (static-set! vm-count 84)
+  (if (!= (footprint (null-ptr) (null-ptr) (null-ptr)) 1) (return 8))
+  (static-set! want-vm-count 87) (static-set! vm-count 87)
+  (if (!= (call-leaf check-paging 1 -2 9 -3 0x123456789a 2) 0) (return 9))
+  (if (!= (paging (null-ptr) (null-ptr) (null-ptr) (null-ptr)) 1) (return 10))
+  (static-set! vm-count 86)
+  (if (!= (call-leaf check-paging 0 -2 9 0 0 2) 0) (return 11))
+  (static-set! vm-count 0)
+  (if (!= (call-leaf check-paging 0 0 0 0 0 2) 0) (return 12))
+  (static-set! event-ok 0)
+  (if (!= (call-leaf check-paging 0 0 0 0 0 1) 0) (return 13))
+  (if (!= (on-mac) 0) (return 14))
+  (static-set! objc-answer 1)
+  (if (= (table-ref apple-case 0) 2)
+    (progn (if (!= (static-get objc-step) 4) (return 15))
+           (if (or (!= (on-mac) 1) (!= (static-get objc-step) 4)) (return 16)))
+    (if (or (!= (on-mac) 0) (!= (static-get objc-step) 0)) (return 17)))
+  (return 0))

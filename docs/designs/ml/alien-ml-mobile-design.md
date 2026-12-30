@@ -76,7 +76,7 @@ included.
 
 ## 7. The Executor
 
-- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{cpu,fenv,ops_text,run,pool,tok,wasm}.c`, `ampk_tier_{i8mm,wasm}.c`, `ampk_apple.m`; internal headers in `ext/ml_mobile/include/`.
+- **Sources:** C11 units and Typed Alien-S leaves in `ext/ml_mobile/`; internal headers in `ext/ml_mobile/include/`.
   - `ampk_tier_wasm.c` builds the SIMD128 and Relaxed-SIMD tiers. The ISA flags of each object select its tier.
   - The NEON and DotProd tiers are Typed Alien-S leaves in `ext/ml_mobile/neon/`. `build_scalar.aln` adds them to the portable scalar object and derives the baseline copy of the shared kernels. Only leaves with the `(attrs a64-dotprod)` contract contain SDOT. `ampk_cpu.c` holds both tables.
   - The Typed Alien-S protocol leaf `runtime/ampk_wasm_s.als` owns the WASI preview1 transport, including both reader
@@ -88,8 +88,8 @@ included.
     probes, the STEP scheduler, the bridge that picks every call of the Metal SDK and the shader emitted from
     `lib/ml_mobile/metal_kernels_gpu.aln`. It also builds the scalar and math leaves with the link signatures that
     `ampk_metal_s.o` imports, and `ampk_metal_host_s.o`, which turns the choices of the bridge into calls of the
-    Objective-C runtime and makes them. A Metal app links these four objects, `ampk_apple.m` and the Metal and Foundation
-    frameworks ahead of `libampk.a`.
+    Objective-C runtime and makes them. It also builds `ampk_apple_s.o` for the Apple process counters and the
+    physical iOS-on-Mac check. Link all five objects ahead of `libampk.a`, with Metal and Foundation.
   - 11 zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
     relocations on native ELF, with permitted internal branch/function-index relocations on Mach-O and Wasm32).
     Every symbol is hidden except the seven C entry points of the validators:

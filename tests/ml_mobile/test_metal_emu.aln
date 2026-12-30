@@ -239,7 +239,7 @@
            (audit-apple-object objcopy "aarch64-apple-darwin" "14.0" dir expected)))))
 
 ;; Every symbol that ampk_metal_host_s.o imports: Metal and the Objective-C runtime, libc, the version check of the Clang
-;; runtime, and the functions of libampk.a, ampk_apple.m and ampk_metal_s.o.
+;; runtime, and the functions of libampk.a, ampk_apple_s.o and ampk_metal_s.o.
 (def- host-call-imports () -> (list str)
   (s/split-ws (cat "_MTLCreateSystemDefaultDevice ___isPlatformVersionAtLeast _ampk_apple_phys_footprint _ampk_fenv_enter _ampk_fenv_leave "
                    "_ampk_metal_fill_stats _ampk_metal_msl_copy _ampk_metal_open_lock _ampk_metal_open_unlock "
@@ -287,9 +287,10 @@
   (let* ((top (cat dir "/build-metal")) (out (cat top "/new/dir")) (_ (sh/rm-rf top))
          (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/metal/build_metal.aln" "aarch64-apple-ios" "15.0" out) ""))
          (missing (if (fx= (at r 0) 0)
-                    (non-objects out (list "ampk_metal_s.o" "ampk_metal_host_s.o" "scalar_linked.o" "math_linked.o")) (list (at r 2)))))
+                    (non-objects out (list "ampk_metal_s.o" "ampk_metal_host_s.o" "scalar_linked.o" "math_linked.o" "ampk_apple_s.o"))
+                    (list (at r 2)))))
     (if (null missing)
-      (progn (print "[PASS] metal build script: creates its directory and writes four arm64 Mach-O objects") 0)
+      (progn (print "[PASS] metal build script: creates its directory and writes five arm64 Mach-O objects") 0)
       (progn (print-err (cat "[FAIL] metal build script: " (string-join missing " "))) 1))))
 
 ;; The names in dir that are not arm64 Mach-O relocatable objects.

@@ -6,7 +6,7 @@
   (import devtools.ml_mobile_metal :as shader)
   (import common.mlm_toolchain :as tc)
   (import common.mlm_native_builds :as native)
-  (export disasm-audit-ok-p obj-symtab-hidden-ok-p audit-freestanding-targets)
+  (export disasm-audit-ok-p obj-symtab-hidden-ok-p audit-freestanding-targets audit-apple-process)
 
   ;; True iff ASCII string s consists solely of decimal digits (non-empty) with value <= lim.
   (def- digits-le-p ((s0 str) (i i64) (n i64) (acc i64) (lim i64)) -> bool
@@ -1368,6 +1368,74 @@
                 (progn (print-err (cat "[FAIL] shipped Metal audit " tgt
                                       " layout=" (str layout) " code=" (str code) " imports=" (str deps) " " (at ur 2)))
                        (cons 1 0)))))))))
+
+  ;; Use a synthetic link so the object-level dead-strip contract is checked even without an Apple SDK.
+  (def- apple-process-link ((ld str) (nm str) (platform str) (minos str) (entry str) (obj str) (bin str)
+                            (root str) (imports (list str))) -> bool !exec
+    (let* ((link (sh/exec-cmd (list ld "-arch" "arm64" "-platform_version" platform minos minos "-dead_strip"
+                                   "-e" "_ampk_footprint_main" "-u" root "-undefined" "dynamic_lookup" entry obj "-o" bin) ""))
+           (und (if (fx= (at link 0) 0) (sh/exec-cmd (list nm "-u" bin) "") link))
+           (defs (if (fx= (at und 0) 0) (sh/exec-cmd (list nm "--defined-only" "-j" bin) "") und)))
+      (and (fx= (at defs 0) 0) (equal (s/sort-strings (s/split-ws (at und 1))) (s/sort-strings imports))
+           (equal (apple-process-symbols (s/split-ws (at defs 1))) (list root)))))
+
+  ;; Only the API entries are of interest in the stripped executable's defined symbols.
+  (def- apple-process-symbols ((names (list str))) -> (list str)
+    (cond ((null names) nil)
+          ((s/starts-with (car names) "_ampk_apple_") (cons (car names) (apple-process-symbols (cdr names))))
+          (t (apple-process-symbols (cdr names)))))
+
+  ;; Every SDK call must be an arm64 branch relocation; the task port and class are GOT loads.
+  (def- apple-process-relocs ((imports (list str)) (relocs str)) -> bool
+    (or (null imports)
+        (let* ((sym (car imports)) (got (or (equal sym "_mach_task_self_") (s/starts-with sym "_OBJC_CLASS_"))))
+          (and (s/contains relocs (cat (if got "ARM64_RELOC_GOT_LOAD_PAGE21 " "ARM64_RELOC_BRANCH26     ") sym "\n"))
+               (or (not got) (s/contains relocs (cat "ARM64_RELOC_GOT_LOAD_PAGEOFF12 " sym "\n")))
+               (apple-process-relocs (cdr imports) relocs)))))
+
+  ;; Pin the three C exports and target-specific SDK imports, then root one API at a time.
+  (def- audit-apple-process-target ((dir str) (ld str) (nm str) (od str) (tgt str) (platform str) (pid i64) (minos str))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let* ((wd (cat dir "/apple-process-" platform)) (_ (sh/mkdir-p wd))
+           (obj (shader/build-apple tgt minos wd nil))
+           (obj-data (read-file obj)) (lc (macho64-hdr-cmds obj-data nil t))
+           (mach (list "_mach_task_self_" "_task_info"))
+           (process (if (fx= pid 1) (append mach (list "_getpid" "_proc_pid_rusage")) mach))
+           (objc (if (fx= pid 2) (list "_OBJC_CLASS_$_NSProcessInfo" "_objc_autoreleasePoolPop" "_objc_autoreleasePoolPush"
+                                    "_objc_msgSend" "_sel_registerName") nil))
+           (imports (s/sort-strings (append process objc)))
+           (on-mac "_ampk_apple_is_ios_on_mac") (footprint "_ampk_apple_phys_footprint")
+           (dis (sh/exec-cmd (list od "-d" "--disassemble-zeroes" obj) ""))
+           (rel (sh/exec-cmd (list od "-r" obj) ""))
+           (und (sh/exec-cmd (list nm "-u" obj) ""))
+           (defs (sh/exec-cmd (list nm "--extern-only" "--defined-only" "-j" obj) ""))
+           (entry (cat wd "/entry.o"))
+           (built (sh/exec-cmd (list "build/alien" "-Os" "--verify-ir" "--target" tgt "--minos" minos
+                                     "--file" "bench/ml_mobile/apple_footprint_gate.als" "--out-obj" entry) ""))
+           (linked (and (fx= (at built 0) 0)
+                        (apple-process-link ld nm platform minos entry obj (cat wd "/footprint") footprint process)
+                        (apple-process-link ld nm platform minos entry obj (cat wd "/on-mac") on-mac objc))))
+      (if (and linked (not (null lc)) (macho64-symtab-hidden-ok-p obj-data nil t)
+               (macho64-hdr-flags-eq-p obj-data nil 8192)
+               (macho64-buildver-ok-p obj-data nil t pid (if (fx= pid 1) 917504 983040))
+               (fx= (at und 0) 0) (equal imports (s/sort-strings (s/split-ws (at und 1))))
+               (fx= (at defs 0) 0) (equal (s/sort-strings (s/split-ws (at defs 1)))
+                                         (list on-mac "_ampk_apple_paging_counters" footprint))
+               (fx= (at rel 0) 0) (apple-process-relocs imports (at rel 1))
+               (fx= (at dis 0) 0) (disasm-coverage-ok-p (s/split-lines (at dis 1)) nil t 0 (nth 2 lc) ""))
+        (progn (print (cat "[PASS] Apple process probes " tgt " " minos
+                           ": three private exports, exact imports/relocations, -dead_strip, 0 x18/w18/FMA")) 0)
+        (progn (print-err (cat "[FAIL] Apple process probes " tgt " linked=" (str linked) "\n" (at defs 1) (at rel 1) (at dis 2))) 1))))
+
+  ;; Cross-build and link the Apple process probes for all three shipping Mach-O platforms.
+  (def audit-apple-process ((dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+    (let ((ld (tc/find-llvm-bin "LD64_LLD" "ld64.lld")) (nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm"))
+          (od (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump")))
+      (if (or (null ld) (null nm) (null od))
+        (progn (print "[SKIP] Apple process object audit: ld64.lld, llvm-nm or llvm-objdump not found") (cons 0 1))
+        (cons (fx+ (audit-apple-process-target dir ld nm od "aarch64-apple-ios" "ios" 2 "15.0")
+                   (fx+ (audit-apple-process-target dir ld nm od "aarch64-apple-darwin" "macos" 1 "14.0")
+                        (audit-apple-process-target dir ld nm od "aarch64-apple-ios-sim" "ios-simulator" 7 "15.0"))) 0))))
 
   ;; Build and audit objs for one target, adding to (fails . skips).
   (def- audit-objs ((objs (list (list str))) (tgt str) (dir str) (lnm (? str)) (gnm (? str)) (lod (? str))

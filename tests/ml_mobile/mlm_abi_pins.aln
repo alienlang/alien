@@ -408,10 +408,6 @@
           (FieldTypes "ampk_reader" (list "read_seq") "int (*)(void *, uint8_t *, size_t, size_t *)")
           (FieldTypes "ampk_reader" (list "size") "int (*)(void *, uint64_t *)")))
 
-  ;; The same for the one that ampk_apple.m defines without a header.
-  (def- file-rows ((target str)) -> (list Row)
-    (if (equal target "a64") (list (FnTypes (list "ampk_apple_is_ios_on_mac") "int (*)(void)")) nil))
-
   ;; The pool of a Wasm32 build, whose addresses and sizes are 32-bit words. ampk_par_task_fn is the task that both pools
   ;; call. The native pool has no C declaration either, and mlm_native_builds.aln pins its types by their signature symbols.
   (def- pool-wasm-rows () -> (list Row)
@@ -519,6 +515,8 @@
                                    "MTLCommandBufferStatusCompleted 4")) nil)
       (list (Size "MTLSize" 24) (Size "MTLCommandBufferStatus" 8) (Size "BOOL" 1) (CallType "MTLCreateSystemDefaultDevice()" "id<MTLDevice>")
             (FnTypes (list "sel_registerName") "SEL (*)(const char *)") (CallType "objc_getClass((const char *)0)" "id"))
+      (list (CallType "[NSProcessInfo processInfo]" "NSProcessInfo *")
+            (CallType "[(NSProcessInfo *)0 isiOSAppOnMac]" "BOOL"))
       (sdk-messages)))
 
   ;; Exact types of the C library functions that the native open and the Metal backend call with plain words, in basic types: a typedef such as
@@ -556,7 +554,22 @@
               (FnTypes (list "mach_host_self") "unsigned int (*)(void)")
               (FnTypes (list "host_page_size") "int (*)(unsigned int, unsigned long *)")
               (FnTypes (list "host_statistics64") "int (*)(unsigned int, int, int *, unsigned int *)"))
-        (if (equal os "iOS") (list (FnTypes (list "os_proc_available_memory") "unsigned long (*)(void)")) nil))))
+        (list (FnTypes (list "task_info") "kern_return_t (*)(task_name_t, task_flavor_t, task_info_t, mach_msg_type_number_t *)")
+              (Size "mach_msg_type_number_t" 4) (Size "kern_return_t" 4)
+              (CallType "mach_task_self()" "unsigned int")
+              (Const "TASK_EVENTS_INFO" 2) (Const "TASK_EVENTS_INFO_COUNT" 8) (Const "TASK_VM_INFO" 22)
+              (Const "TASK_VM_INFO_REV1_COUNT" 38) (Const "TASK_VM_INFO_REV3_COUNT" 84) (Const "TASK_VM_INFO_REV5_COUNT" 87)
+              (Field "task_events_info_data_t" "faults" 0 4) (Field "task_events_info_data_t" "pageins" 4 4)
+              (Field "task_vm_info_data_t" "compressed" 120 8) (Field "task_vm_info_data_t" "phys_footprint" 144 8)
+              (Field "task_vm_info_data_t" "ledger_phys_footprint_peak" 168 8) (Field "task_vm_info_data_t" "decompressions" 344 4)
+              (FieldTypes "task_events_info_data_t" (list "pageins" "faults") "int")
+              (FieldTypes "task_vm_info_data_t" (list "decompressions") "int"))
+        (if (equal os "iOS") (list (FnTypes (list "os_proc_available_memory") "unsigned long (*)(void)"))
+          (list (FnTypes (list "getpid") "int (*)(void)")
+                (FnTypes (list "proc_pid_rusage") "int (*)(int, int, rusage_info_t *)")
+                (Const "RUSAGE_INFO_V4" 4) (MaxSize "struct rusage_info_v4" 336)
+                (Field "struct rusage_info_v4" "ri_phys_footprint" 72 8)
+                (Field "struct rusage_info_v4" "ri_lifetime_max_phys_footprint" 240 8))))))
 
   ;; The operating system values in ampk_open_linux_s.als, its Apple siblings and ampk_open_host_s.als. The two Linux
   ;; layouts of struct stat differ in size, by which ampk_open_file_size tells them apart.
@@ -656,7 +669,7 @@
                (consts (const-rows (s/split-ws (string-join words " "))
                          (append (if (equal (probe-target p) "host") (posix-rows) nil) (wire-rows) (type-rows) (open-rows) (leaf-rows) (api-rows) (adapter-rows)
                                  (fn-rows (probe-lang p)) (bound-rows) (if wasm (wasm-rows) nil)
-                                 (if c (cons (MaxAlign "ampk_xxh64_state" 8) (append (file-rows (probe-target p)) (if wasm nil (metal-rows)))) nil) status)))
+                                 (if c (cons (MaxAlign "ampk_xxh64_state" 8) (if wasm nil (metal-rows))) nil) status)))
                (common (struct-rows (append (if c (append (attn-structs) (bridge-structs w) (file-structs)) nil) (fixed-structs))
                                     (tier-rows (s/split-ws (tier-slots)) 0 w
                                                (cons (PointerBits (fx* 8 w)) (cons (Size "uintptr_t" w) consts)))))
@@ -700,8 +713,7 @@
     (if (null rs) acc (render (cdr rs) (render-row (car rs) acc))))
 
   ;; The ampk headers of a C probe or the system headers of an os or sdk probe, in the order of their inclusion. The C probes
-  ;; include the C files too, for the constants, records and functions that are private to one. Without an Apple compiler
-  ;; target ampk_apple.m is C too, and the a64 probe pins its definitions. The C++ consumer includes the ampk headers itself.
+  ;; also include implementation files for their private ABI facts. The C++ consumer includes the ampk headers itself.
   (def- order-headers ((p Probe)) -> (list str)
     (cond
       ((equal (probe-order p) "ampk_numerics.h") (list "ampk_numerics.h"))
@@ -710,12 +722,13 @@
        (append (list "errno.h" "fcntl.h" "pthread.h" "stdlib.h" "time.h" "string.h" "sys/mman.h" "sys/stat.h" "unistd.h")
                (if (or (equal (probe-target p) "Linux") (equal (probe-target p) "Android"))
                  (list "linux/futex.h" "sched.h" "sys/syscall.h") (list "mach/mach.h" "os/lock.h" "pthread/qos.h"))
-               (if (equal (probe-target p) "iOS") (list "os/proc.h") nil)))
+               (cond ((equal (probe-target p) "iOS") (list "os/proc.h"))
+                     ((equal (probe-target p) "Darwin") (list "sys/resource.h" "libproc.h"))
+                     (t nil))))
       ((equal (probe-lang p) "c++") nil)
       (t (append (list "ampk.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_rt_internal.h"
                        "ampk_run.c")
-                 (cond ((equal (probe-target p) "a64") (list "ampk_apple.m")) ((equal (probe-target p) "wasm32") (list "ampk_wasm.c"))
-                       (t nil))))))
+                 (if (equal (probe-target p) "wasm32") (list "ampk_wasm.c") nil)))))
 
   ;; The C types of the shader's scalar types.
   (def- shader-type ((ty any)) -> str

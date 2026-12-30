@@ -3,7 +3,7 @@
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.11 and Section 12).
 ;;; Measures per-component stripped binary bytes on Linux AArch64 (via ld.lld) and wasm32 (via wasm-ld),
 ;;; hosted -Os object sizes of the open and pool objects (including the host bridge), real Apple -dead_strip
-;;; (size -m section sum + otool -l __LINKEDIT growth with ampk_apple.m) when running on macOS, and
+;;; (size -m section sum + otool -l __LINKEDIT growth with the Apple process probes) when running on macOS, and
 ;;; real Android NDK aarch64-linux-android35 stripped libampk.so (with ampk_jni.c and 16 KiB LOAD
 ;;; alignment) when ANDROID_NDK_HOME / ANDROID_NDK is set. Missing optional toolchains print [SKIP].
 ;;; Usage: size_report.aln [--check] [--jobs N] [--print-jobs]
@@ -60,7 +60,7 @@
                      (fs-ids (list str)) (fs-outs (list str)) (wt-ids (list str)) (wt-outs (list str))
                      (mtl-nat-id str) (mtl-nat-out str) (mtl-q-out str) (math-l-out str)
                      (e10-ids (list str)) (e10-outs (list str))
-                     (ap-id str) (ap-out str) (mtl-out str) (entry-id str) (entry-out str))
+                     (ap-out str) (mtl-out str) (entry-id str) (entry-out str))
 
 ;; A planned Android NDK report.
 (struct AndroidPlan (dir str) (acc-cc str) (strip-bin str) (ro-bin str)
@@ -1425,11 +1425,13 @@
     (gate-set-eq-p (gate-declared text) (list "ampk_other" "ampk_extonly" "ampk_def" "ampk_newAPI"))))
 
 ;; Verify Apple gate roots match declarations and cover every public Apple entry point.
-(def- check-apple-gate-symbols ((cl str)) -> i64 (!io !fs-ro !exec)
+(def- check-apple-gate-symbols ((cl str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((pub-text (gate-ast cl (list "-x" "c" "ext/ml_mobile/ampk.h")))
          (stats "ampk_metal_open_stats_get") ; defined by a leaf alone
          (leaf (if (s/contains (read-file "ext/ml_mobile/ampk_metal_meta_s.als") (cat "(def " stats " (")) (list stats) nil))
-         (apple-text (gate-ast cl (list "-U__APPLE__" "-x" "c" "ext/ml_mobile/ampk_apple.m"))))
+         (header (cat dir "/ampk_apple_s.h"))
+         (_ (shader/build-apple "aarch64-apple-ios" "15.0" dir (list "--emit-header" header)))
+         (apple-text (gate-ast cl (list "-x" "c" header))))
     (if (or (null pub-text) (null apple-text) (not (gate-ast-ok-p)))
       (progn (print-err "[FAIL] size_report apple gate symbols: couldn't compile the headers, or the AST self-check failed") 1)
       (let* ((pub (gate-declared pub-text))
@@ -1463,12 +1465,7 @@
          (mtl-q-out (if (fx= (at mtl-nat-r 0) 0) (shader/build-linked-scalar apple-tgt op-min tdir) ""))
          (math-l-out (if (fx= (at mtl-nat-r 0) 0) (shader/build-linked-math apple-tgt op-min tdir) ""))
          (e10 (plan-e10-jobs apple-tgt tdir tag (e10-shipping-specs nil) 0 nil nil nil))
-         (ap-id (cat tag "_apple_m"))
-         (ap-out (cat (mk-job-dir tdir ap-id) "/ampk_apple.o"))
-         (ap-job (make-job ap-id
-                           (cons cl (append sdk-flags
-                                            (list "-Oz" "-fno-objc-arc" "-fobjc-abi-version=2"
-                                                  "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-out)))))
+         (ap-out (shader/build-apple apple-tgt op-min tdir nil))
          (mtl-out (shader/build-host apple-tgt op-min tdir nil))
          (entry-id (cat tag "_entry"))
          (entry-out (sh/path-join (mk-job-dir tdir entry-id) (cat "gate_entry_" tag ".o")))
@@ -1480,8 +1477,8 @@
                                   (cdr tu) (cdr su) (cdr vu) (cdr fu)
                                   (at fs 1) (at fs 2) (at wt 1) (at wt 2)
                                   mtl-ok-id mtl-nat-out mtl-q-out math-l-out (at e10 1) (at e10 2)
-                                  ap-id ap-out mtl-out entry-id entry-out))
-         (jobs (append (at fs 0) (at wt 0) (at e10 0) (list entry-job ap-job)
+                                  ap-out mtl-out entry-id entry-out))
+         (jobs (append (at fs 0) (at wt 0) (at e10 0) (list entry-job)
                        (car tu) (car su) (car vu) (car fu))))
     (cons jobs plan)))
 
@@ -1505,7 +1502,6 @@
          (raw-e10 (appletgtplan-e10-outs p))
          (e10 (if (fx= (at ce10 0) 0)
                 (cons (nth 0 raw-e10) (cons (appletgtplan-math-l-out p) (cddr raw-e10))) nil))
-         (ca (if (fx= (at ce10 0) 0) (res-exec-vec (res-lookup cm (appletgtplan-ap-id p))) ce10))
          (ap-obj (appletgtplan-ap-out p)) (mtl-obj (appletgtplan-mtl-out p))
          (mtl-nat (appletgtplan-mtl-nat-out p)) (mtl-q (appletgtplan-mtl-q-out p))
          (lib-t (cat dir (cat "/libampk_text_" (cat tag ".a"))))
@@ -1513,7 +1509,7 @@
          (lib-v (cat dir (cat "/libampk_vision_" (cat tag ".a"))))
          (lib-f (cat dir (cat "/libampk_full_" (cat tag ".a"))))
          (ar-ok (and (not (null t-objs)) (not (null s-objs)) (not (null v-objs)) (not (null f-objs))
-                     (fx= (at ca 0) 0)))
+                     (fx= (at ce10 0) 0)))
          (ar-map (if ar-ok
                    (run-job-batch jobs tbin tsecs
                      (list (make-job "ar_t" (cons ar-bin (append (list "rcs" lib-t ap-obj mtl-obj mtl-nat mtl-q)
@@ -1563,7 +1559,7 @@
                            (and (fx= (at lp 0) 0) (fx= (at nr 0) 0) (s/contains (at nr 1) "ampk_apple_is_ios_on_mac"))))))
     (cond
       ((not (and (car m0) (fx> g-text 0) (fx> g-speech 0) (fx> g-vision 0) (fx> g-full 0) ios-probe-ok))
-       (let ((reason (cond ((not (fx= (at ca 0) 0)) (vec-fail-reason ca tsecs))
+       (let ((reason (cond ((not (fx= (at ce10 0) 0)) (vec-fail-reason ce10 tsecs))
                            ((not (fx= (at l0 0) 0)) (vec-fail-reason l0 tsecs))
                            (t "one or more link/measure jobs failed"))))
          (print-err (cat "[FAIL] size_report apple-" (cat tag (cat " build/measure: " reason)))) 1))
@@ -1843,11 +1839,12 @@
                       (print "[SKIP] size_report apple gate symbols: clang not found")
                       (print "[SKIP] size_report: clang not found")
                       (print "[PASS-WITH-SKIPS] size_report: 1 skipped check above is NOT verified") 0)
-                     ((fx> (check-apple-gate-symbols cl) 0) 1)
                      (t (let ((dir (sh/mktemp-dir "mlm-size")))
                           (if (null dir)
                             (progn (print-err "[FAIL] size_report: mktemp-dir failed") 1)
-                            (let ((tr (xa-try (lambda () -> (pair i64 i64) (run-all-reports cl lld wld dir jobs tsecs)))))
+                            (let ((tr (xa-try (lambda () -> (pair i64 i64)
+                                        (if (fx> (check-apple-gate-symbols cl dir) 0) (cons 1 0)
+                                          (run-all-reports cl lld wld dir jobs tsecs))))))
                               (sh/rm-rf dir)
                               (if (eq (at tr 0) 'ok)
                                 (finish-report-tally (at tr 1))
