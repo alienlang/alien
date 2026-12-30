@@ -195,9 +195,46 @@
          (rc (cb/classic-gemm d closed st q v1 v2 v5)))
     (+ (check "[A] poisoned refuses before plan" (cbt rp 'ERR_POISONED))
        (check "[A] closed refuses before plan" (cbt rc 'ERR_CLOSED)))))
+
+;; [A] Plain GEMM and BMM keep the narrow classic ABI: half inputs do not
+;; widen to an f32 output, and alpha stays one. BMM_EX is the entry that
+;; accepts both, so each refusal sits beside the call that should work.
+;; The stream makes the session non-trivial, and a refusal returns it as-is.
+(def- a-plain-limits () -> int
+  (let* ((d (drv)) (sr (cb/stream-create d (mkdrv-sess (map 'bmm-ex t 'gemm-ex t))))
+         (s (cb/CbResult-session sr))
+         (ha (view s 1 (base1) 128 'f16)) (hb (view s 2 (base2) 128 'f16))
+         (ho (view s 3 (base3) 128 'f16)) (fo (view s 3 (base3) 256 'f32))
+         (fa (view s 1 (base1) 256 'f32)) (fb (view s 2 (base2) 256 'f32))
+         (gemm-wide (cb/classic-plan s (map 'kind 'gemm 'm 4 'n 4 'k 4 'alpha 1.0) ha hb fo))
+         (bmm-wide (cb/classic-plan s (map 'kind 'bmm 'm 4 'n 4 'k 4 'batch 2 'alpha 1.0) ha hb fo))
+         (ex-wide (cb/classic-plan s (map 'kind 'bmm-ex 'm 4 'n 4 'k 4 'batch 2 'alpha 0.5) ha hb fo))
+         (gemm-half (cb/classic-plan s (map 'kind 'gemm 'm 4 'n 4 'k 4 'alpha 1.0) ha hb ho))
+         (gemm-alpha (cb/classic-plan s (map 'kind 'gemm 'm 4 'n 4 'k 4 'alpha 0.5) fa fb fo))
+         (bmm-alpha (cb/classic-plan s (map 'kind 'bmm 'm 4 'n 4 'k 4 'batch 2 'alpha 0.5) fa fb fo))
+         (gemm-one (cb/classic-plan s (map 'kind 'gemm 'm 4 'n 4 'k 4 'alpha 1.0) fa fb fo)))
+    (+ (check "[A] plain GEMM half to f32 refused"
+              (and (cbt gemm-wide 'ERR_INVALID_ARG) (= (cb/CbResult-status gemm-wide) 0)
+                   (eq (cb/CbResult-site gemm-wide) 'classic-dtype) (null (cb/CbResult-value gemm-wide))
+                   (equal (cb/CbResult-session gemm-wide) s)))
+       (check "[A] plain BMM half to f32 refused untouched"
+              (and (cbt bmm-wide 'ERR_INVALID_ARG) (eq (cb/CbResult-site bmm-wide) 'classic-dtype)
+                   (equal (cb/CbResult-session bmm-wide) s)))
+       (check "[A] BMM_EX half to f32 accepted"
+              (and (cb/ok? ex-wide) (eq (get (cb/CbResult-value ex-wide) 'tag) 'bmm-ex)
+                   (eq (get (cb/CbResult-value ex-wide) 'out-dt) 'f32)))
+       (check "[A] plain GEMM half to half accepted" (cb/ok? gemm-half))
+       (check "[A] plain GEMM alpha below one refused"
+              (and (cbt gemm-alpha 'ERR_INVALID_ARG) (= (cb/CbResult-status gemm-alpha) 0)
+                   (eq (cb/CbResult-site gemm-alpha) 'classic-shape) (null (cb/CbResult-value gemm-alpha))
+                   (equal (cb/CbResult-session gemm-alpha) s)))
+       (check "[A] plain BMM alpha below one refused untouched"
+              (and (cbt bmm-alpha 'ERR_INVALID_ARG) (eq (cb/CbResult-site bmm-alpha) 'classic-shape)
+                   (equal (cb/CbResult-session bmm-alpha) s)))
+       (check "[A] plain GEMM alpha one accepted" (cb/ok? gemm-one)))))
 (def xa-cli-main () -> int !io
   (let ((n (+ (c-classic-ok) (c-classic-refuse) (c-bmmex-precedence) (c-float-bits)
-              (c-int-bounds) (c-fp4-geometry) (a-routing) (a-precedence))))
+              (c-int-bounds) (c-fp4-geometry) (a-routing) (a-precedence) (a-plain-limits))))
     (print (cat "[PASS] cuda_cublas_oracle: " (str n) " checks passed"))
     0))
 (def main () -> int !io (xa-cli-main))
