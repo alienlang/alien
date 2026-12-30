@@ -79,7 +79,16 @@
           (make-case "insert near the end" (call "insert" 1001 1 (list 1000 99)) 7664 8256 (call "insert" 10001 1 (list 10000 99)) 367 1070)
           (make-case "insert at the end" (call "insert" 1001 1 (list 1000 100)) 5733 8256 (call "insert" 10001 1 (list 10000 100)) 127 1070))))
 
-(def- suites () -> (list Suite) (list (csv) (xlsx) (arrow) (jpeg) (jsonpatch)))
+;; Four times the packets of each kind that the codec accepts. A packet must not pay for those before it or for the length of the
+;; stream. The codec allocates nothing, so a base of one byte lets no allocation pass.
+(def- socks5 () -> Suite
+  (make-suite "socks5" "tests/stdlib/checked/net" "growth.socks5_cost" (list (cons "accept-all" 3))
+    (list (packets "greetings" 1 16384 18858000) (packets "logins" 3 16384 9994256) (packets "requests, IPv4" 5 16384 7225360)
+          (packets "replies, IPv6" 6 16384 6651920) (packets "UDP data" 7 16384 6504464) (packets "requests, name" 8 16384 74760208))))
+(def- packets ((name str) (kind i64) (n i64) (fuel i64)) -> Case
+  (let ((n4 (fx* 4 n))) (make-case name (call "accept-all" n n (list kind n)) fuel 1 (call "accept-all" n4 n4 (list kind n4)) 440 100)))
+
+(def- suites () -> (list Suite) (list (csv) (xlsx) (arrow) (jpeg) (jsonpatch) (socks5)))
 
 (def- find ((name str) (xs (list Suite))) -> Suite
   (cond ((null xs) (error (cat "no growth suite " name))) ((equal (suite-name (car xs)) name) (car xs)) (t (find name (cdr xs)))))

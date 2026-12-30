@@ -1,0 +1,30 @@
+;;; tests/stdlib/checked/net/growth/socks5_cost.aln -- Cost function of socks5_checked for tests/stdlib/growth/growth_test.aln
+(module growth.socks5_cost
+  (import socks5_checked :as s)
+  (export accept-all)
+
+  ;; Validate a stream of n equal packets one by one and return how many are accepted. kind is 1 for a greeting, 3 for a login,
+  ;; 5 and 8 for a request with an IPv4 address and with a name of 63 bytes, 6 for a reply with an IPv6 address, 7 for UDP data.
+  (def accept-all ((kind i64) (n i64) (run i64)) -> i64
+    (let* ((packet (wire kind)) (w (u8-vec-len packet)) (b (fill (u8-vec-make (fx* n w) 0) packet 0)))
+      (if (fx= run 0) (u8-vec-len b) (accepted b w kind 0))))
+
+  (def- wire ((kind i64)) -> !u8-vec
+    (cond ((fx= kind 1) (u8-vec-from-list (list 5 2 0 2)))
+          ((fx= kind 3) (u8-vec-from-list (list 1 1 97 1 98)))
+          ((fx= kind 5) (u8-vec-from-list (list 5 1 0 1 127 0 0 1 1 187)))
+          ((fx= kind 6) (u8-vec-from-list (list 5 0 0 4 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 187)))
+          ((fx= kind 7) (u8-vec-from-list (list 0 0 0 1 127 0 0 1 0 53 4 5)))
+          (t (s/socks5-request-into (u8-vec-make 63 97) 0 63 3 80 1 16 (u8-vec-make 70 0) 0 70))))
+  (def- fill ((b !u8-vec) (packet &u8-vec) (i i64)) -> !u8-vec
+    (if (fx= i (u8-vec-len b)) b (fill (u8-vec-set b i (u8-vec-ref packet (fxmod i (u8-vec-len packet)))) packet (fx+ i 1))))
+  (def- accepted ((b &u8-vec) (w i64) (kind i64) (n i64)) -> i64
+    (let* ((p (fx* n w)) (end (fx+ p w)))
+      (cond ((fx= p (u8-vec-len b)) n)
+            ((fx= 0 (cond ((fx= kind 1) (s/socks5-greeting-validate b p end 1 w))
+                          ((fx= kind 3) (s/socks5-auth-req-validate b p end 12 w))
+                          ((fx= kind 6) (s/socks5-reply-validate b p end 16 w))
+                          ((fx= kind 7) (s/socks5-udp-validate b p end 16 w))
+                          (t (s/socks5-request-validate b p end 16 w))))
+             (accepted b w kind (fx+ n 1)))
+            (t n)))))

@@ -408,8 +408,10 @@
 ;;;         (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64,
 ;;;         and Wasm32 compact).
 ;;;   socks5_checked RFC 1928/1929 strict zero-GC codec, exact probes and error offsets,
-;;;         60000-case independent Python oracle, six-shape timed resource gates, AArch64,
-;;;         and compact Wasm32 5000-batch stress on a 200 KiB host stack.
+;;;         60000-case independent Python oracle, AArch64, and compact Wasm32 5000-batch
+;;;         stress on a 200 KiB host stack. Counted, in Wasm fuel and bytes: how the work for six
+;;;         kinds of accepted packets grows. Timed natively: the refusal of 1 and 64 MiB, and the
+;;;         six accepted streams against a loose absolute limit.
 ;;;         Optional python3, qemu-aarch64 and node checks emit [SKIP] when absent from PATH.
 ;;;   mqtt_checked mqtt_checked OASIS MQTT 3.1.1 and 5.0 checked framing and canonical encoders.
 ;;;   modbus_checked Modbus TCP MBAP plus PDU and RTU address plus PDU plus CRC-16/MODBUS
@@ -2986,23 +2988,43 @@
        "  (cond ((and (= c 32) (> i 0)) ns)\n"
        "        ((and (< i 18) (>= c 48) (<= c 57)) (schedstat-ns raw (+ i 1) (+ (* ns 10) (- c 48))))\n"
        "        (t -1)))))\n"
-       ";; Choose the clock once; hosts without a readable Linux counter keep wall timing.\n"
+       ";; sys-time-ns returns zero when its read fails, so a zero there is a failure and never a reading. The CPU counter\n"
+       ";; is different: a fresh thread really can read zero, before the kernel charges it anything, so text that is no\n"
+       ";; counter fails here and a counter that stays where it was fails the window in sample-ns.\n"
+       "(def- clock-checked ((ns i64) (what str)) -> i64\n"
+       " (if (> ns 0) ns (error (cat \"timing clock: \" what \" failed or gave nonsense\"))))\n"
+       "(def- wall-ns () -> i64 !io (clock-checked (sys-time-ns) \"the monotonic clock\"))\n"
+       "(def- cpu-ns-of ((raw str)) -> i64\n"
+       " (let ((ns (schedstat-ns raw 0 0))) (if (>= ns 0) ns (error \"timing clock: the thread CPU counter failed or gave nonsense\"))))\n"
+       ";; Choose the clock once. A host without the Linux counter keeps wall timing; a counter that is there but unreadable,\n"
+       ";; empty or nonsense is a failure, not a reason to change clocks.\n"
        "(def- schedstat-path () -> str \"/proc/thread-self/schedstat\")\n"
        "(def- timing-clock () -> bool (!io !fs-ro !try)\n"
-       " (let* ((r (xa-try (lambda () -> str (read-file (schedstat-path)))))\n"
-       "        (cpu (and (eq (at r 0) 'ok) (>= (schedstat-ns (at r 1) 0 0) 0))))\n"
+       " (let ((cpu (if (null (sys-lstat (schedstat-path))) nil (progn (cpu-ns-of (read-file (schedstat-path))) t))))\n"
        "  (print (if cpu \"Timing clock: thread CPU\" \"Timing clock: monotonic wall\")) cpu))\n"
        "(def- clock-ns ((cpu bool)) -> i64 (!io !fs-ro)\n"
-       " (if (not cpu) (sys-time-ns)\n"
-       "  (let ((ns (schedstat-ns (read-file (schedstat-path)) 0 0)))\n"
-       "   (if (>= ns 0) ns (error \"timing clock: invalid thread CPU counter\")))))\n"
-       ";; Read only between exponentially growing batches. Round up fractional ns.\n"
+       " (if (not cpu) (wall-ns) (cpu-ns-of (read-file (schedstat-path)))))\n"
+       ";; Read only between exponentially growing batches. Round up fractional ns. Zero from here means only that the window\n"
+       ";; is not reached yet: a measurement comes back only after the clock has moved 16 ms, and one that never moves fails\n"
+       ";; when five seconds of wall time have gone. The wall reading itself must be a real one, or that guard means nothing.\n"
        "(def- sample-ns ((start i64) (prev i64) (now i64) (runs i64) (wall i64)) -> i64 !io\n"
        " (let ((dt (- now start)))\n"
-       "  (cond ((or (< now prev) (< start 0)) (error \"timing clock moved backwards or failed\"))\n"
+       "  (cond ((or (< start 0) (< prev 0) (< now 0) (<= runs 0) (<= wall 0) (< prev start) (< now prev))\n"
+       "         (error \"timing clock moved backwards or failed\"))\n"
        "        ((>= dt 16000000) (+ 1 (fx/ (- dt 1) runs)))\n"
-       "        ((>= (- (sys-time-ns) wall) 5000000000) (error \"timing clock stalled: window not reached in 5 s\"))\n"
-       "        (t 0))))\n"))
+       "        ((>= (- (wall-ns) wall) 5000000000) (error \"timing clock stalled: window not reached in 5 s\"))\n"
+       "        (t 0))))\n"
+       ";; Plant the failed reads, because a limit that a zero satisfies is no limit at all. The last two are a counter that\n"
+       ";; never moved while the wall time ran out, and a window whose wall reading failed.\n"
+       "(def timing-clock-self-check () -> str (!io !try)\n"
+       " (if (and (= (cpu-ns-of \"123 4 5\") 123) (= (cpu-ns-of \"0 0 1\") 0)\n"
+       "          (eq (at (xa-try (lambda () -> i64 (clock-checked 0 \"the monotonic clock\"))) 0) 'err)\n"
+       "          (eq (at (xa-try (lambda () -> i64 (cpu-ns-of \"\"))) 0) 'err)\n"
+       "          (eq (at (xa-try (lambda () -> i64 (cpu-ns-of \"nonsense 0 0\"))) 0) 'err)\n"
+       "          (eq (at (xa-try (lambda () -> i64 (cpu-ns-of \"-1 0 0\"))) 0) 'err)\n"
+       "          (eq (at (xa-try (lambda () -> i64 (sample-ns 0 0 0 1 (- (wall-ns) 6000000000)))) 0) 'err)\n"
+       "          (eq (at (xa-try (lambda () -> i64 (sample-ns 1 1 20000001 1 0))) 0) 'err))\n"
+       "  \"TIMING_CLOCK_SELF_CHECK_OK\" (error \"timing clock: a planted failed read was not refused\")))\n"))
 
 ;; Build a native benchmark by appending its clock and entrypoints to the pure test.
 (def- build-checked-net-timing (repo alien tmp file name source tally) (!io !fs !fs-ro !exec)
@@ -3011,11 +3033,13 @@
     (run-marker-check repo (cat name " timing build")
       (list alien "-O2" "--strict-types" "--caps" "io,fs-ro,try" "--lib-dir" "lib" "--file" src "--bin" bin) nil nil tally)))
 
-;; Gate both refusal sizes and every accepted stream on actual CPU work.
+;; Gate both refusal sizes and every accepted stream on actual CPU work. How the work grows is counted by the growth test,
+;; which is of a Wasm build and can't see that only native code got slower, so each stream of 65,536 packets also keeps a loose
+;; limit of its own here. The names take under 20 ms and the others under 4, so 250 ms are for a slowdown by a large factor.
 (def- socks5-timing-source () -> str
   (cat "\n;; Keep the 25 ms cap for 64 refusals, amplifying any scan.\n"
        "(def- socks5-work ((b &u8-vec) (w i64) (k i64)) -> bool\n"
-       " (cond ((= k -1) (early-work b 64)) ((= k 0) (stream-work b 0)) (t (shape-work b 0 w k))))\n"
+       " (if (= k -1) (early-work b 64) (shape-work b 0 w k)))\n"
        "(def- socks5-batch ((b &u8-vec) (w i64) (k i64) (reps i64)) -> bool\n"
        " (or (= reps 0) (and (socks5-work b w k) (socks5-batch b w k (- reps 1)))))\n"
        "(def- socks5-sample ((b &u8-vec) (w i64) (k i64) (cpu bool) (start i64) (prev i64)\n"
@@ -3024,36 +3048,38 @@
        "  (let* ((now (clock-ns cpu)) (total (+ runs reps)) (ns (sample-ns start prev now total wall)))\n"
        "   (if (= ns 0) (socks5-sample b w k cpu start now wall total (* reps 2)) ns))))\n"
        "(def- socks5-best ((b &u8-vec) (w i64) (k i64) (cpu bool) (n i64) (best i64)) -> i64 (!io !fs-ro)\n"
-       " (if (= n 0) best (let* ((wall (sys-time-ns)) (start (clock-ns cpu))\n"
+       " (if (= n 0) best (let* ((wall (wall-ns)) (start (clock-ns cpu))\n"
        "                         (ns (socks5-sample b w k cpu start start wall 0 1)))\n"
        "  (socks5-best b w k cpu (- n 1) (if (< ns best) ns best)))))\n"
-       ";; Four times the packet count must cost less than eight times the work.\n"
-       "(def- scaling-ok ((kind i64) (lo i64) (hi i64)) -> bool !io\n"
-       " (let ((msg (cat \"SOCKS5 stream \" (str kind) \" ns (small/large): \" (str lo) \"/\" (str hi))))\n"
-       "  (if (< hi (* lo 8)) (progn (print msg) t) (error (cat \"SOCKS5 exceeded <8x scaling limit: \" msg)))))\n"
-       ";; Time all six accepted protocol shapes, with setup outside each sample.\n"
+       ";; A stream that was really timed takes some time, and at most 250 ms of it.\n"
+       "(def- stream-ok ((kind i64) (ns i64)) -> bool !io\n"
+       " (let ((msg (cat \"SOCKS5 stream \" (str kind) \" ns: \" (str ns))))\n"
+       "  (if (and (> ns 0) (<= ns 250000000)) (progn (print msg) t) (error (cat \"SOCKS5 exceeded 250 ms stream limit: \" msg)))))\n"
+       ";; Time all six accepted protocol shapes at 65,536 packets, with setup outside each sample.\n"
        "(def- shapes-gate ((ks (list i64)) (cpu bool)) -> bool (!io !fs-ro)\n"
        " (or (null ks) (let* ((k (car ks)) (a (shape-wire k)) (w (u8-vec-len a))\n"
-       " (small (shape-fill (u8-vec-make (* w 16384) 0) a 0))\n"
-       " (large (shape-fill (u8-vec-make (* w 65536) 0) a 0)))\n"
-       " (and (scaling-ok k (socks5-best small w k cpu 5 1152921504606846975) (socks5-best large w k cpu 5 1152921504606846975)) (shapes-gate (cdr ks) cpu)))))\n"
+       " (b (shape-fill (u8-vec-make (* w 65536) 0) a 0)))\n"
+       " (and (stream-ok k (socks5-best b w k cpu 5 1152921504606846975)) (shapes-gate (cdr ks) cpu)))))\n"
        "(def timing-gate () -> str (!io !fs-ro !try)\n"
        " (let* ((cpu (timing-clock)) (best 1152921504606846975)\n"
        "        (one (socks5-best (u8-vec-make 1048576 97) 0 -1 cpu 5 best))\n"
        "        (huge (socks5-best (u8-vec-make 67108864 97) 0 -1 cpu 5 best))\n"
-       "        (small (stream-fill (u8-vec-make 65536 0) 0)) (large (stream-fill (u8-vec-make 262144 0) 0))\n"
        "        (msg (cat \"SOCKS5 refusal ns (1/64 MiB): \" (str one) \"/\" (str huge))))\n"
-       "  (if (or (> one 25000000) (> huge 25000000)) (error (cat \"SOCKS5 exceeded 25 ms refusal limit: \" msg))\n"
-       "   (progn (print msg)\n"
-       "    (if (and (scaling-ok 0 (socks5-best small 4 0 cpu 5 best) (socks5-best large 4 0 cpu 5 best))\n"
-       "             (shapes-gate (list 1 3 5 6 7 8) cpu)) \"SOCKS5_TIMING_OK\" \"SOCKS5_TIMING_FAIL\")))))\n"))
+       "  (if (or (<= one 0) (<= huge 0) (> one 25000000) (> huge 25000000))\n"
+       "   (error (cat \"SOCKS5 exceeded 25 ms refusal limit: \" msg))\n"
+       "   (progn (print msg) (if (shapes-gate (list 1 3 5 6 7 8) cpu) \"SOCKS5_TIMING_OK\" \"SOCKS5_TIMING_FAIL\")))))\n"))
 
-;; Time both required resource gates directly in the package runner.
+;; Time both required resource gates directly in the package runner, beside the self-check that plants a failed clock read.
+;; How the work for accepted packets grows is counted by the growth test.
 (def- run-socks5-timing (repo alien tmp file tally) (!io !fs !fs-ro !exec)
-  (let ((built (build-checked-net-timing repo alien tmp file "socks5_checked" (socks5-timing-source) tally)))
+  (let ((built (build-checked-net-timing repo alien tmp file "socks5_checked" (socks5-timing-source) tally))
+        (bin (sh/path-join tmp "socks5_checked_timing")))
     (if (fx> (cdr built) (cdr tally)) built
-      (run-line-check repo "socks5_checked 1/64 MiB <=25 ms refusal and six-shape <8x scaling, best-of-5"
-        (list (sh/path-join tmp "socks5_checked_timing") "--call" "timing-gate") nil "\"SOCKS5_TIMING_OK\"" built))))
+      (->> built
+        (run-line-check repo "socks5_checked planted failed and nonsense clock reads fail"
+          (list bin "--call" "timing-clock-self-check") nil "\"TIMING_CLOCK_SELF_CHECK_OK\"")
+        (run-line-check repo "socks5_checked 1/64 MiB <=25 ms refusal and six accepted streams <=250 ms each, best-of-5"
+          (list bin "--call" "timing-gate") nil "\"SOCKS5_TIMING_OK\"")))))
 
 ;; Respect PATH for optional tools, then verify the selected executable's ownership.
 (def- socks5-tool (name) (!fs-ro !exec)
@@ -7193,7 +7219,7 @@
        "  (let* ((now (clock-ns cpu)) (total (+ runs reps)) (ns (sample-ns start prev now total wall)))\n"
        "   (if (= ns 0) (room-sample b u encode cpu start now wall total (* reps 2)) ns))))\n"
        "(def- room-best ((b &u8-vec) (u &u8-vec) (encode bool) (cpu bool) (n i64) (best i64)) -> i64 (!io !fs-ro)\n"
-       " (if (= n 0) best (let* ((wall (sys-time-ns)) (start (clock-ns cpu))\n"
+       " (if (= n 0) best (let* ((wall (wall-ns)) (start (clock-ns cpu))\n"
        "                         (ns (room-sample b u encode cpu start start wall 0 1)))\n"
        "  (room-best b u encode cpu (- n 1) (if (< ns best) ns best)))))\n"
        "(def bench-decode-no-room-1m () -> str (!io !fs-ro !try)\n"
@@ -11397,7 +11423,8 @@
         nil "BROTLI_MALFORMED_MATRIX_CI_OK")))
     ;; Section tiff_checked: checked TIFF 6.0 & EXIF IFD cycle-free hardened codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "tiff_checked" '((rat run-checked-codec "tiff_checked" "tests/stdlib/checked/tiff_checked_test.aln" "TIFF_CHECKED_OK ALL_TESTS_PASSED")))
-    (sec "socks5_checked" '((rat run-socks5-checked)))
+    (sec "socks5_checked" '((rat run-socks5-checked)
+      (ra run-growth "socks5_checked: how the work grows" "tests/stdlib/growth/growth_test.aln" ("socks5") "GROWTH_OK")))
     (sec "mqtt_checked" '((rat run-checked-codec "mqtt_checked" "tests/stdlib/checked/mqtt_checked_test.aln" "MQTT_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "modbus_checked" '((rat run-modbus-checked)))
     ;; Section ntp_checked: RFC 5905 NTPv4 with RFC 7822 extension fields and legacy MACs.

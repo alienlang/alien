@@ -285,17 +285,6 @@
 ;; Compact no-tail-call Wasm exercises 5000 batches on a tiny host stack.
 (def stress () -> str (probe 5000))
 
-;; Linear stream walker validates every four-byte greeting, retaining no continuation.
-(def stream-work ((b &u8-vec) (p i64)) -> bool
-  (or (= p (u8-vec-len b))
-      (and (= (s/socks5-greeting-validate b p (+ p 4) 1 4) 0) (stream-work b (+ p 4)))))
-
-;; Generate the stream in O(n) once, outside the measured interval.
-(def stream-fill ((b !u8-vec) (i i64)) -> !u8-vec
-  (if (= i (u8-vec-len b)) b
-    (stream-fill (u8-vec-set b i (cond ((= (fxmod i 4) 0) 5) ((= (fxmod i 4) 1) 2)
-                                    ((= (fxmod i 4) 2) 0) (t 1))) (+ i 1))))
-
 ;; Six accepted shapes include credential scans, fixed addresses, DNS and UDP payload.
 (def shape-wire ((k i64)) -> !u8-vec
   (cond ((= k 1) (u8-vec-from-list (list 5 2 0 2)))
