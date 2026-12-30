@@ -198,6 +198,7 @@
     "(export-c \"al_host_gs\" host-gs () -> u64)\n"))
 
 ;; c-str buffers marshaled before a trap that an xa-try catches on the host thread and inside an actor.
+;; Time the post-trap scratch-arena work on the calling thread.
 (def h-tr-src () -> str
   (cat
     "(extern-c c-strcmp \"strcmp\" ((a c-str) (b c-str)) -> i32)\n"
@@ -219,7 +220,7 @@
     "  (let* ((t0 (c-now-ns))\n"
     "         (v (loop-strlen \"hello-alien-ffi-benchmark-string\" m 0))\n"
     "         (t1 (c-now-ns)))\n"
-    "    (if (= v (* m 32)) (- t1 t0) -1)))\n"
+    "    (if (and (>= t0 0) (>= t1 t0) (= v (* m 32))) (- t1 t0) -1)))\n"
     "(def trap-bench ((n i64) (k i64) (m i64)) -> i64 (!ffi !try)\n"
     "  (let* ((c (try-traps n k))\n"
     "         (ns (bench-ns m)))\n"
