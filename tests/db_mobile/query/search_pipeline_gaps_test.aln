@@ -1,7 +1,7 @@
 ;;; Surviving single-site faults across the search pipeline of AlienDB Mobile.
 ;;; Each group pins faults that survive all covering search suites at -O2, pairing
 ;;; every refusal with its exact valid control. Pure (--caps none --strict-types).
-;;; Nonzero result identifies the first failing group (1..12).
+;;; Nonzero result identifies the first failing group (1..14).
 
 (import result :as res)
 (import db.types :as dbt)
@@ -442,6 +442,93 @@
              (and (null (sa/mseg-take-k-pref12 att (map) "a" 0))
                   (equal (sa/mseg-take-k-pref12 att (map) "a" 1) (list 7))))))))
 
+;; Fill an i32 vector from a list, starting at index i.
+(def- i32-fill ((xs (list i64)) (i i64) (out !i32-vec)) -> !i32-vec
+  (if (null xs) out (i32-fill (cdr xs) (fx+ i 1) (i32-vec-set out i (car xs)))))
+
+;; Build an exactly sized i32 vector, so a walk past its end can't hide in spare capacity.
+(def- i32-of ((xs (list i64))) -> i32-vec (i32-fill xs 0 (i32-vec-make (len xs) 0)))
+
+;; Read ordinals i..n of an i32 vector as a list.
+(def- i32-list ((v i32-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (i32-list v (fx+ i 1) n (cons (i32-vec-ref v i) acc))))
+
+;; Unpack a packed heap of tc entries into an exactly sized ordinal vector.
+(def- heap-ords ((hp i64-vec) (tc i64)) -> (list i64)
+  (i32-list (su/hp-unpack-ords! (i32-vec-make tc 99) hp 0 tc 0) 0 tc nil))
+
+;; Read the bytes of a string as a list.
+(def- byte-list ((s str) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i (len s)) (reverse acc) (byte-list s (fx+ i 1) (cons (char-code-at s i) acc))))
+
+;; Encode one unsigned varint and return its bytes.
+(def- uvarint-bytes ((v i64)) -> (list i64)
+  (byte-list (strbuf-to-str (su/push-uvarint! (strbuf-new 8) v)) 0 nil))
+
+;; Group 13: the packed heap heapifies its root and stops at every exact end, a full
+;; top-k refuses a worse row while equal keys stay in input order, varints grow at
+;; their exact power-of-two borders, and the ASCII tail accepts the digit zero.
+(def- g13 () -> bool
+  (let* ((ords (i32-of (list 0 1 2 3 4 5)))
+         ;; Five slots for six ranks force heapify, then one streamed admission.
+         ;; The largest rank starts at a leaf in the first case and at the root in
+         ;; the second, so sifting has to stop at both ends of the heap.
+         (leaf (su/heap-top-k64! (i64-vec-make 5 0) ords (i32-of (list 10 50 40 30 20 25)) 0 6 5))
+         (root (su/heap-top-k64! (i64-vec-make 5 0) ords (i32-of (list 50 10 40 30 20 25)) 0 6 5))
+         ((kept !i64-vec) (i64-vec-set (i64-vec-make 2 7) 0 (fxor (fxshl 5 28) 9)))
+         (cmp (lambda ((a (pair i64 str)) (b (pair i64 str))) -> i64 (fx- (car a) (car b)))))
+    (and (equal (heap-ords leaf 5) (list 0 4 5 3 2))
+         (equal (heap-ords root 5) (list 1 4 5 3 2))
+         ;; A zero-size selection leaves a reusable buffer exactly as it found it.
+         (fx= (i64-vec-ref (su/heap-top-k64! kept ords (i32-of (list 3 1 2 4 5 6)) 0 6 0) 0)
+              (fxor (fxshl 5 28) 9))
+         ;; The same ranks at a size of one do select their best ordinal.
+         (equal (heap-ords (su/heap-top-k64! (i64-vec-make 1 0) ords
+                                             (i32-of (list 3 1 2 4 5 6)) 0 6 1) 1)
+                (list 1))
+         ;; Once two rows fill the top-k, a worse third row can't displace either.
+         (equal (su/select-topk-by (list (cons 1 "a") (cons 2 "b") (cons 3 "c")) cmp 2)
+                (list (cons 1 "a") (cons 2 "b")))
+         ;; Equal keys keep their input order inside the worst-first list.
+         (equal (su/select-topk-by (list (cons 1 "a") (cons 1 "b") (cons 1 "c")) cmp 2)
+                (list (cons 1 "a") (cons 1 "b")))
+         ;; 2^21 needs a fourth byte and 2^28 a fifth; the length helper agrees.
+         (equal (uvarint-bytes 2097151) (list 255 255 127))
+         (equal (uvarint-bytes 2097152) (list 128 128 128 1))
+         (equal (uvarint-bytes 268435455) (list 255 255 255 127))
+         (equal (uvarint-bytes 268435456) (list 128 128 128 128 1))
+         (fx= (su/uvarint-hdr-len 2097151) 3) (fx= (su/uvarint-hdr-len 2097152) 4)
+         ;; The scalar tail, rather than the eight-byte path, reads this digit zero.
+         (su/ascii-lower-space-p "0a z" 0 4)
+         (not (su/ascii-lower-space-p "/a z" 0 4))
+         ;; A table already holding twice the candidates doesn't double again.
+         (fx= (i64-vec-len (su/tab-make 4 8)) 8)
+         (fx= (i64-vec-len (su/tab-make 5 8)) 16)
+         (fx= (i64-vec-ref (su/tab-make 4 8) 7) -1))))
+
+;; Clean prices with IDs n..i, each filling a ten-doc merge budget by itself.
+(def- full-prices ((i i64) (n i64) (acc (list smg/MergePrice))) -> (list smg/MergePrice)
+  (if (fx> i n) acc (full-prices (fx+ i 1) n (cons (smg/make-mergeprice i 10 1 1 1 0 0 nil) acc))))
+
+;; Group 14: merge selection with no false-start tries, a dirty segment that fits
+;; alone, and the exact pair budget of one sweep.
+(def- g14 () -> bool
+  (let* ((dirty (smg/make-mergeprice 2 5 1 1 1 0 0 t))
+         (clean (smg/make-mergeprice 1 4 1 1 1 0 0 nil))
+         (ps (list dirty clean)))
+    (and ;; Zero tries only stops speculative clean starts. A dirty start still
+         ;; collects every partner that fits, unlike the -1 probe.
+         (fx= (len (smg/merge-picks ps 9 (map) 0)) 2)
+         (fx= (len (smg/merge-picks ps 9 (map) -1)) 1)
+         ;; The sweep must report the lone dirty segment as a hit, not merely
+         ;; finish with the same (1 . 1) mark an exhausted scan would leave.
+         (bind (hit mark) (smg/merge-sweep (list (smg/make-mergeprice 1 10 1 1 1 0 0 t)) nil 10 1)
+           (and hit (equal mark (cons 10 (cons 1 1)))))
+         ;; Thirty-six segments give one call 64 + 16*36 = 640 pairs. Pair 640
+         ;; is (36 . 10), so looking at one pair more would move the mark.
+         (bind (hit mark) (smg/merge-sweep (full-prices 1 36 nil) nil 10 36)
+           (and (not hit) (equal mark (cons 10 (cons 36 10))))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -457,4 +544,6 @@
     ((not (g10)) 10)
     ((not (g11)) 11)
     ((not (g12)) 12)
+    ((not (g13)) 13)
+    ((not (g14)) 14)
     (t 0)))

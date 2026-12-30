@@ -1042,6 +1042,53 @@
                  (and (code-is (scan-agg input sid 1 (qr/QPredTrue) (list op) big) 3)
                       (code-is (qr/qry-exec-group input sid 1 (qr/AccScan) (qr/QPredTrue) 1 (list op) big) 3)))))))))
 
+;; A connective that would spend the last plan-work unit fails for work before
+;; its bad column is read, a sparse range may return exactly the row cap, and a
+;; sum may land exactly on the signed maximum.
+(def- exact-caps-p ((snap en/DbSnap)) -> bool
+  (let* ((sid (qr/make-snapid 99 1)) (big (generous)) (hi (dbt/DB-I61-MAX))
+         (pred (qr/QPredAnd (qr/QPredEq 1 (dbt/DbText "abc")) (qr/QPredNot (qr/QPredIsNull 99))))
+         (sparse (items-snap (list (item 1 "a" 1 nil nil) (item 10 "a" 2 nil nil)
+                                   (item 20 "a" 3 nil nil) (item 30 "a" 4 nil nil))))
+         (edge (items-snap (list (item 1 "edge" (fx- hi 1) 0.0 nil) (item 2 "edge" 1 0.0 nil)
+                                 (item 3 "edge" 1 0.0 nil))))
+         (capped (qr/make-qrybudget 10000000 10000000 3)))
+    (and (not (null sparse)) (not (null edge))
+         ;; The outer connective and the text literal spend five units between
+         ;; them. One unit more reaches the bad column and changes the error.
+         (chk-codes
+           ((unpaged snap sid 1 (qr/AccScan) pred nil (qr/make-qrybudget 5 1000000 10)) 5)
+           ((unpaged snap sid 1 (qr/AccScan) pred nil (qr/make-qrybudget 6 1000000 10)) 3))
+         ;; The table and the key span both pass the three-row cap, but only
+         ;; three rows live in the range. Widening it to the fourth row fails.
+         (with-ok ((r (unpaged sparse sid 1 (qr/AccPkRange 1 20) (qr/QPredTrue) nil capped)))
+           (and (pks-are r (list 1 10 20)) (not (qr/qryresult-has-more r))))
+         (code-is (unpaged sparse sid 1 (qr/AccPkRange 1 30) (qr/QPredTrue) nil capped) 5)
+         ;; (MAX - 1) + 1 is MAX itself; the third row alone pushes it out.
+         (with-ok ((r (qr/qry-exec-agg edge sid 1 (qr/AccPkRange 1 2) (qr/QPredTrue)
+                                       (list (qr/AggSumInt 2)) big)))
+           (equal (qr/aggresult-values r) (list (dbt/DbInt hi))))
+         (code-is (scan-agg edge sid 1 (qr/QPredTrue) (list (qr/AggSumInt 2)) big) 4)
+         ;; Zero is a nonnegative range end, even beside the signed minimum.
+         (equal (list (qr/narrow-span-or-neg (dbt/DB-I61-MIN) 0 1) (qr/narrow-span-or-neg -5 0 6)
+                      (qr/narrow-span-or-neg -5 0 5))
+                (list -1 6 -1))
+         ;; A cursor at either end of the range stays inside it. Starting on
+         ;; the first key still leaves rows behind the page, and ending on
+         ;; the last key keeps the direct range path, so its work stays tiny
+         ;; even when that last key is the largest signed PK.
+         (with-ok ((a (qr/qry-exec snap sid 1 (qr/AccPkRange 1 6) (qr/QPredTrue) nil nil
+                                   (qr/PagePkCursor t 1 2) big))
+                   (b (qr/qry-exec snap sid 1 (qr/AccPkRange 1 6) (qr/QPredTrue) nil nil
+                                   (qr/PagePkCursor t 6 2) big))
+                   (c (qr/qry-exec snap sid 1 (qr/AccPkRange (fx- hi 5) hi) (qr/QPredTrue) nil nil
+                                   (qr/PagePkCursor t hi 2) big)))
+           (and (pks-are a (list 2 3)) (qr/qryresult-has-more a)
+                (pks-are b nil) (not (qr/qryresult-has-more b))
+                (fx<= (qr/qryresult-work-charged b) 17)
+                (pks-are c nil) (not (qr/qryresult-has-more c))
+                (fx<= (qr/qryresult-work-charged c) 100))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (let ((snap (mk-fixture-snap)))
@@ -1058,6 +1105,7 @@
       ((not (aggregate-shapes-p snap)) 33)
       ((not (raw-not-p snap)) 34)
       ((not (raw-predicate-controls-p snap)) 35)
+      ((not (exact-caps-p snap)) 36)
       ((not (handle-fence-p snap)) 8)
       ((not (projection-edge-p snap)) 9)
       ((not (empty-sum-p snap)) 10)
