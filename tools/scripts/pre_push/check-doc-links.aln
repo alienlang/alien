@@ -153,10 +153,12 @@
     (cond ((and (fx= rc 0) (s/contains (cat "\n" out) (cat "\n" (check-pass c)))) (vec "clean" nil))
           ((and (fx= rc 1) (pairp (cdr rv)) (s/starts-with end (check-sum c)) (s/ends-with end (check-end c)) (s/digits-p (sub end n (fx+ n 1)))) (vec "report" (reverse (cdr rv))))
           (t (vec "broken" (cons (cat "no complete report, exit code " (str rc)) ls))))))
-;; Split findings into #(new old). Each one of the base excuses one, so the same line twice is a new one.
-(def- drop-one ((x str) (ls (list str))) -> (list str) (if (equal x (car ls)) (cdr ls) (cons (car ls) (drop-one x (cdr ls)))))
-(def- settle ((ls (list str)) (base (list str)) (bad (list str)) (old (list str))) -> (vec any)
-  (cond ((null ls) (vec (reverse bad) (reverse old))) ((null (member (car ls) base)) (settle (cdr ls) base (cons (car ls) bad) old)) (t (settle (cdr ls) (drop-one (car ls) base) bad (cons (car ls) old)))))
+;; Split findings into #(new old). Each one of the base excuses one, so the same line twice is a new one. `left` counts what the base has.
+(def- left-of ((left (map str i64)) (x str)) -> i64 (if (has left x) (get left x) 0))
+(def- tally ((ls (list str)) (m (map str i64))) -> (map str i64) (if (null ls) m (tally (cdr ls) (put m (car ls) (fx+ (left-of m (car ls)) 1)))))
+(def- settle ((ls (list str)) (left (map str i64)) (bad (list str)) (old (list str))) -> (vec any)
+  (if (null ls) (vec (reverse bad) (reverse old))
+    (let* ((x (car ls)) (n (left-of left x))) (if (fx= n 0) (settle (cdr ls) left (cons x bad) old) (settle (cdr ls) (put left x (fx- n 1)) bad (cons x old))))))
 ;; Command that runs the copy of the check below `from` for the tree in `dir`, as a job for run-parallel. A pushed copy gets no environment.
 (def- job ((id i64) (run str) (c Check) (from str) (td str) (dir str)) -> (vec any) !exec
   (let ((path (cat (sh/dirname run) ":/usr/bin:/bin")) (own (not (equal from (trusted-root)))))
@@ -178,7 +180,7 @@
   (if (null cs) 0
     (let* ((c (car cs)) (x (car xs)) (h (read-run c dir (at x 1) (at x 2) (at x 3))) (bd (cat td "/base-" (check-name c))) (e (if (equal (at h 0) "report") (unpack base td bd) "not needed"))
            (jb (job 0 run c (trusted-root) td bd)) (y (if (equal e "") (sh/exec-in-dir bd (at jb 2) (at jb 1) "") (vec 1 "" ""))) (b (read-run c bd (at y 0) (at y 1) (at y 2)))
-           (j (settle (at h 1) (if (equal (at b 0) "report") (at b 1) nil) nil nil)))
+           (j (settle (at h 1) (tally (if (equal (at b 0) "report") (at b 1) nil) (make-map)) nil nil)))
       (progn (print-all (cat "[WARN] " (check-name c) ": already there before this push: ") (at j 1) 0)
         (fx+ (print-all (cat "[FAIL] " (check-name c) ": ") (at j 0) (if (null (at j 0)) 0 1)) (judge-checks (cdr cs) (cdr xs) run td base dir))))))
 
@@ -242,7 +244,7 @@
          (all (list d e n)) (rep (read-report 1 (cat d "\n\n" e "\n" sum "\n"))))
     (and (equal (st-find 0 "[PASS] check-test-hygiene: x\n" "") (vec "clean" nil)) (equal (at (st-find 0 "" "") 0) "broken") (equal (st-find 1 "" "[FAIL] a in /t/b\n[FAIL] check-test-hygiene: 1 violation(s)\n") (vec "report" (list "[FAIL] a in /b")))
          (equal (at (st-find 1 "" "[FAIL] check-test-hygiene: 1 violation(s)\n") 0) "broken") (equal (at (st-find 1 "" "[FAIL] a\n[FAIL] check-test-hygiene: x violation(s)\n") 0) "broken") (equal (at (st-find 139 "" "[FAIL] a\n[FAIL] check-test-hygiene: 1 violation(s)\n") 0) "broken")
-         (equal (settle (list "a" "b" "a") (list "a" "c") nil nil) (vec (list "b" "a") (list "a")))
+         (equal (settle (list "a" "b" "a") (tally (list "a" "c") (make-map)) nil nil) (vec (list "b" "a") (list "a")))
          (equal (at rep 0) "report") (equal (at rep 1) (list d e)) (equal (at (read-report 0 (cat ok "\n")) 0) "clean")
          ;; Silence, other text, a problem before the summary's exit code, a trap, a usage error and a lost summary are no result.
          (equal (at (read-report 0 "") 0) "broken") (equal (at (read-report 0 "[OK]") 0) "broken") (equal (at (read-report 0 (cat d "\n" sum)) 0) "broken") (equal (at (read-report 1 ok) 0) "broken")
