@@ -1384,8 +1384,9 @@
 
   ;; Take the lock of the store in dir: the fd of <dir>/LOCK with an exclusive flock, or -errno: -11 when somebody else has it, -40 when
   ;; LOCK is a link, -22 when it is no regular file. LOCK is never removed and its rights are never changed: a name can't be removed
-  ;; only while it still means our file, and whoever takes the lock relies on the name. A new one is made exclusively, its owner
-  ;; gets read and write. When the rights can't be given, it stays as it is, and a later open says that it can't be opened.
+  ;; only while it still means our file, and whoever takes the lock relies on the name. A new one is made exclusively, and its
+  ;; owner gets read and write. When those can't be given, the call is an error before anything else is made: nobody could open
+  ;; the store again. That LOCK stays.
   ;; With byte an empty LOCK (db.storage makes it so, and a kill can) gets the one byte that the token of WalDb is a map
   ;; of, under the lock.
   (def wal-take-lock ((dir str)) -> i64 (!fs) (take-lock dir nil))
@@ -1394,7 +1395,8 @@
       (if (not (fx= old -2)) (locked old byte)
         (let ((new (fd-open p 14 420)))
           (if (fx= new -17) (locked (wal-open-regular p) byte)
-            (let ((_ (if (fx< new 0) 0 (wal-owner-rw new)))) (locked new byte)))))))
+            (let ((e (if (fx< new 0) 0 (wal-owner-rw new))))
+              (if (fx< e 0) (let ((_ (fd-close new))) e) (locked new byte))))))))
   (def- locked ((fd i64) (byte bool)) -> i64 (!fs)
     (if (fx< fd 0) fd
       (let* ((rc (fd-flock fd 6)) (w (if (and byte (fx= rc 0) (fx= (fd-size fd) 0)) (fd-pwrite fd "L" 0) 1)))

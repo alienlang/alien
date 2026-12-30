@@ -521,8 +521,6 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     file can't be seen, so `0640` and `0660` become `0600`, and `0664` becomes `0644`. This also hits a program with umask `0027`,
     whose database files are `0640`. Set the rights again after each checkpoint, or let the group read through the program that
     has the database open. On Windows rights are not kept.
-  - **Source change:** `wal-db-create`, `wal-db-checkpoint` and `wal-db-checkpoint-checked` need the capability `!fs-ro` besides
-    `!fs` and `!try`, and so does each function that calls them.
   - A `LOCK` of `WalDb` or `wal_fast` that is a link, or no regular file, is refused now.
 - The database design points to the known problems of change streams and rejoins.
 - **A TCP Raft node looks at the length of its metadata and of a stored snapshot before it reads them:** with a `raft_meta.bin` or

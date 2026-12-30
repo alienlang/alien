@@ -15,6 +15,7 @@
 ;;; that names the store, by a path or an fd, and that the model does not know, is an error, never ignored.
 ;;; Limits: a shared mapping that is only partly unmapped, or moved with mremap, could become writable unseen (lib/db maps whole
 ;;; files, read-only). An fd that one thread closes while another gets the same number can cause a false alarm, no silent pass.
+;;; The rights of files are not modeled: fchmod changes nothing here, so what a power failure does to them is not tested.
 
 (module power_disk_helpers
   (import str :as s)
